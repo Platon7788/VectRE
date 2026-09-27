@@ -4,7 +4,7 @@ use rustc_hash::FxHashSet;
 use smallvec::smallvec;
 use vect_analysis::CodeSource;
 use vect_decomp::high::{
-    AliasClass, CallTarget, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarOrigin,
+    AliasClass, CallTarget, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarId, VarOrigin,
 };
 use vect_decomp::{Budget, DiagnosticKind, Meter, Profile};
 use vect_ir::{BlockId, OpCode, RegisterLayout, SsaFunc, Varnode};
@@ -111,13 +111,21 @@ fn stack_load(h: &mut HighFunc) -> vect_decomp::ExprId {
     h.intern(ExprKind::Load { addr, size: 4, class: AliasClass::Unknown })
 }
 
-fn byte_load(h: &mut HighFunc) -> vect_decomp::ExprId {
+/// `code[pc]`: байт байткода по счётчику `pc`.
+fn byte_load(h: &mut HighFunc, pc: VarId) -> vect_decomp::ExprId {
     let base = h.intern(ExprKind::Const { value: BYTECODE, size: 8 });
-    let pc = h.intern_var("pc".to_owned(), TypeHint::Unknown { size: 4 }, VarOrigin::Scratch);
     let pc_e = h.intern(ExprKind::Var(pc));
     let addr =
         h.intern(ExprKind::Op { code: OpCode::IntAdd, args: smallvec![base, pc_e], size: 8 });
     h.intern(ExprKind::Load { addr, size: 1, class: AliasClass::Global { addr: BYTECODE } })
+}
+
+/// `pc = pc + 1`.
+fn pc_step(h: &mut HighFunc, pc: VarId, at: u64) -> Stmt {
+    let pc_e = h.intern(ExprKind::Var(pc));
+    let one = h.intern(ExprKind::Const { value: 1, size: 4 });
+    let src = h.intern(ExprKind::Op { code: OpCode::IntAdd, args: smallvec![pc_e, one], size: 4 });
+    Stmt::Assign { dst: pc, src, addr: at }
 }
 
 fn vm_high() -> (HighFunc, Vec<BlockId>) {
@@ -127,7 +135,10 @@ fn vm_high() -> (HighFunc, Vec<BlockId>) {
     h.intern_var("a0".to_owned(), TypeHint::Unknown { size: 4 }, VarOrigin::Param { index: 0 });
     h.intern_var("ret".to_owned(), TypeHint::Unknown { size: 4 }, VarOrigin::LiveOut { slot: 0 });
     push(&mut h, id[0], 0x100, vec![id[1]], vec![], vec![br(id[1], 0x108)]);
-    let op = byte_load(&mut h);
+    // Счётчик байткода: `PUSH` двигает его за операнд, общий хвост
+    // хендлеров — за опкод.
+    let pc = h.intern_var("pc".to_owned(), TypeHint::Unknown { size: 4 }, VarOrigin::Scratch);
+    let op = byte_load(&mut h, pc);
     let wide = h.intern(ExprKind::Op { code: OpCode::IntZExt, args: smallvec![op], size: 8 });
     let four = h.intern(ExprKind::Const { value: 4, size: 8 });
     let tidx =
@@ -142,8 +153,9 @@ fn vm_high() -> (HighFunc, Vec<BlockId>) {
     });
     let disp_ret = Stmt::JumpInd { target: dest, addr: 0x128 };
     push(&mut h, id[1], 0x120, id[2..8].to_vec(), vec![id[0], id[8]], vec![disp_ret]);
-    let byte = byte_load(&mut h);
+    let byte = byte_load(&mut h, pc);
     let st_addr = scaled(&mut h);
+    let operand = pc_step(&mut h, pc, 0x134);
     push(
         &mut h,
         id[2],
@@ -158,6 +170,7 @@ fn vm_high() -> (HighFunc, Vec<BlockId>) {
                 class: AliasClass::Unknown,
                 addr_insn: 0x130,
             },
+            operand,
             br(id[8], 0x138),
         ],
     );
@@ -244,13 +257,14 @@ fn vm_high() -> (HighFunc, Vec<BlockId>) {
         ],
     );
     push(&mut h, id[7], 0x180, vec![id[9]], vec![id[1]], vec![br(id[9], 0x188)]);
+    let next = pc_step(&mut h, pc, 0x190);
     push(
         &mut h,
         id[8],
         0x190,
         vec![id[1]],
         vec![id[2], id[3], id[4], id[5], id[6]],
-        vec![br(id[1], 0x194)],
+        vec![next, br(id[1], 0x194)],
     );
     // Эпилог: проверка кадра — вызов, который перепись обязана сохранить.
     let ep = ret(&mut h, 0x1a8);
@@ -556,4 +570,43 @@ fn an_exhausted_budget_never_leaves_a_half_done_rewrite() {
             assert_eq!(high, original, "ops={ops}: {diags:?}");
         }
     }
+}
+
+/// H1c: индекс таблицы — байт из образа, но не по счётчику (`pc` нигде не
+/// двигается): это таблица индексов двухуровневого `switch` MSVC (lua
+/// `lua_rawlen`, `basicgetobjname`), а не байткод. Машиной не называется —
+/// ни «recovered», ни «suspected».
+#[test]
+fn a_fetch_index_that_is_not_a_counter_is_not_a_vm() {
+    let (mut high, _) = vm_high();
+    for b in &mut high.blocks {
+        b.stmts.retain(|s| !matches!(s, Stmt::Assign { .. }));
+    }
+    let before = high.clone();
+    let diags = apply(&mut high, Some(&pages()));
+    assert!(!diags.iter().any(|d| d.kind == DiagnosticKind::VmDispatcher), "{diags:?}");
+    assert_eq!(high.blocks, before.blocks);
+}
+
+/// H1c: ни один хендлер не возвращается в диспетчер — `switch` исполняется
+/// один раз, машины нет.
+#[test]
+fn handlers_that_never_return_to_the_dispatcher_are_not_a_vm() {
+    let (mut high, id) = vm_high();
+    let latch = high.blocks.iter_mut().find(|b| b.id == id[8]).expect("latch");
+    let at = 0x194;
+    *latch.stmts.last_mut().expect("jump back") = br(id[9], at);
+    latch.succs = vec![id[9]];
+    for b in &mut high.blocks {
+        if b.id == id[1] {
+            b.preds.retain(|&p| p != id[8]);
+        }
+        if b.id == id[9] {
+            b.preds.push(id[8]);
+        }
+    }
+    let before = high.clone();
+    let diags = apply(&mut high, Some(&pages()));
+    assert!(!diags.iter().any(|d| d.kind == DiagnosticKind::VmDispatcher), "{diags:?}");
+    assert_eq!(high.blocks, before.blocks);
 }

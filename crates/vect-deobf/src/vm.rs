@@ -12,6 +12,17 @@
 //! больше [`MAX_EXPR_NODES`] узлов (DAG `dup; mul` раздувается вдвое на шаг)
 //! — тоже отказ, а не экспонента.
 //!
+//! **Машина ли это (H1c).** Байт из образа, индексирующий таблицу
+//! переходов, — ещё не байткод: двухуровневый `switch` MSVC (таблица
+//! индексов в образе, lua `lua_rawlen`, `luaK_goiftrue`, `basicgetobjname`)
+//! читает такой же байт, но по самому значению `switch` и без цикла.
+//! Машиной функция называется (и «suspected» тоже) только при двух уликах:
+//! хендлер возвращается в диспетчер, и байт читается по счётчику —
+//! локальному слоту или регистру, которому функция присваивает его же плюс
+//! малую константу (`code[pc++]`). Интерпретатор lua (`luaV_execute`) сюда
+//! не доходит: его инструкции читаются через указатель из кучи, база
+//! байткода — не адрес образа.
+//!
 //! RV-H: перепись делается на копии и принимается целиком или не
 //! применяется (находка 9); параметр 0 не выдумывается (находка 36); пролог
 //! и эпилог остаются, выбрасывается только машина, а вызов или запись в
@@ -336,6 +347,14 @@ fn detect(
     if code.bytes_at(base, 1).is_none() {
         return Detect::None;
     }
+    // Улики машины (H1c): хендлер возвращается в диспетчер, а индекс
+    // таблицы — байт байткода по счётчику. Двухуровневая таблица MSVC
+    // (lua `lua_rawlen`, `basicgetobjname`) тоже читает байт из образа
+    // (таблицу индексов), но по самому значению `switch`, и цикла нет.
+    let disp = high.blocks[disp_i].id;
+    if !loops_back(high, defs, &cases, disp) || !counted_dispatch(high, defs, disp_i, base, w) {
+        return Detect::None;
+    }
     let (by_op, table) = match opcode_map(high, defs, &cases, disp_i, base, code, w) {
         Ok(found) => found,
         Err(why) => return Detect::Suspected { addr, why },
@@ -358,7 +377,6 @@ fn detect(
     }
     let mut proof = vec![(base, 2 * MAX_STEPS as u64)];
     proof.extend(table);
-    let disp = high.blocks[disp_i].id;
     let plan = Plan { addr, base, ops, handlers, disp, proof };
     // Байткод — тоже доказательство: в записываемой памяти программа могла
     // его переписать до исполнения (RV-H, находка 4).
@@ -372,6 +390,90 @@ fn detect(
         None => return Detect::Suspected { addr, why: "the bytecode cannot be traced" },
     }
     Detect::Plan(plan)
+}
+
+/// Наибольший шаг счётчика байткода за одну запись (`pc += k`): опкод и
+/// операнды одной инструкции.
+const MAX_PC_STEP: i64 = 16;
+
+/// Хоть один хендлер возвращается в диспетчер: диспетчер стоит в цикле.
+fn loops_back(high: &HighFunc, defs: &Defs, cases: &[BlockId], disp: BlockId) -> bool {
+    let mut seen: FxHashSet<BlockId> = FxHashSet::default();
+    let mut stack: Vec<BlockId> = cases.to_vec();
+    while let Some(b) = stack.pop() {
+        if b == disp {
+            return true;
+        }
+        if !seen.insert(b) {
+            continue;
+        }
+        if let Some(blk) = high_util::block(high, defs, b) {
+            stack.extend_from_slice(&blk.succs);
+        }
+    }
+    false
+}
+
+/// Индекс таблицы диспетчера — байт `Load1(base + pc)`, где `pc` —
+/// счётчик ([`is_counter`]), в том числе через временные слоты `/Od`.
+fn counted_dispatch(high: &HighFunc, defs: &Defs, disp_i: usize, base: u64, w: &mut Work) -> bool {
+    let Some(Stmt::JumpInd { target: v, .. }) = high.blocks[disp_i].stmts.last() else {
+        return false;
+    };
+    let Some((load_addr, _)) = jump_load(high, defs, *v) else {
+        return false;
+    };
+    let (_, terms) = high_util::linear(high, load_addr, defs, w, Peel::Whole, &|_| None);
+    let [(index, 4)] = terms.as_slice() else {
+        return false;
+    };
+    high_util::through_slot_copies(high, defs, *index, &mut |e| {
+        let e = high_util::peel(high, e, defs, Peel::Low);
+        let ExprKind::Load { addr, size: 1, .. } = high.expr(e) else {
+            return false;
+        };
+        let (c, terms) = high_util::linear(high, *addr, defs, w, Peel::Low, &|_| None);
+        c == base && matches!(terms.as_slice(), [(t, 1)] if is_counter(high, defs, *t, w))
+    })
+}
+
+/// `t` — счётчик байткода: локальный слот кадра или регистр, которому
+/// функция присваивает его же плюс `0 < k ≤` [`MAX_PC_STEP`] (`pc++`; у φ —
+/// аргумент с ребра). Параметр и память за указателем — не счётчик.
+fn is_counter(high: &HighFunc, defs: &Defs, t: ExprId, w: &mut Work) -> bool {
+    fn steps(
+        high: &HighFunc,
+        defs: &Defs,
+        src: ExprId,
+        w: &mut Work,
+        same: &dyn Fn(ExprId) -> bool,
+    ) -> bool {
+        let (k, terms) = high_util::linear(high, src, defs, w, Peel::Low, &|_| None);
+        (1..=MAX_PC_STEP).contains(&(k as i64)) && matches!(terms.as_slice(), [(u, 1)] if same(*u))
+    }
+    if let Some(off) = high_util::frame_slot_of(high, defs, t) {
+        let same = |u: ExprId| high_util::frame_slot_of(high, defs, u) == Some(off);
+        return high_util::slot_writes(high, off)
+            .into_iter()
+            .any(|v| steps(high, defs, v, w, &same));
+    }
+    let ExprKind::Var(v) = *high.expr(high_util::peel(high, t, defs, Peel::Low)) else {
+        return false;
+    };
+    if matches!(high.vars.get(v.index()).map(|x| x.origin), Some(VarOrigin::Param { .. }) | None) {
+        return false;
+    }
+    let same = |u: ExprId| matches!(high.expr(high_util::peel(high, u, defs, Peel::Low)), ExprKind::Var(x) if *x == v);
+    let phi_step = high
+        .phi_args
+        .iter()
+        .filter(|(p, _, _)| *p == v)
+        .any(|&(_, _, a)| defs.def(a).is_some_and(|d| steps(high, defs, d.src, w, &same)));
+    phi_step
+        || high.blocks.iter().flat_map(|b| &b.stmts).any(|s| match s {
+            Stmt::Assign { dst, src, .. } if *dst == v => steps(high, defs, *src, w, &same),
+            _ => false,
+        })
 }
 
 /// Прогнать байткод: выражение вершины стека на `Ret` и опкод этого `Ret`.
