@@ -58,6 +58,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "open",
             "patch",
             "patches",
+            "perf",
             "project_close",
             "project_open",
             "project_save",
@@ -664,4 +665,63 @@ async fn an_all_wildcard_pattern_is_refused_and_bytes_at_the_top_of_memory_do_no
     // Ответ — отказ «не в образе», не паника сервера.
     let r = r.expect("bytes at the top of memory answers");
     assert_eq!(r.is_error, Some(true), "{}", text(&r));
+}
+
+/// Отчёты LOG-1 из `_meta["vectre/perf"]` ответа: `(phase, machine)`.
+fn perf_of(r: &rmcp::model::CallToolResult) -> Vec<(String, String)> {
+    let Some(items) = r.meta.as_ref().and_then(|m| m.0.get("vectre/perf")) else {
+        return Vec::new();
+    };
+    items
+        .as_array()
+        .expect("an array of reports")
+        .iter()
+        .map(|i| {
+            let machine = i["machine"].as_str().expect("machine line").to_owned();
+            assert!(i["human"].as_str().is_some_and(|h| h.starts_with("notepad.exe: ")), "{i}");
+            (i["phase"].as_str().expect("phase").to_owned(), machine)
+        })
+        .collect()
+}
+
+/// LOG-1: `open`, первый `functions` и `census` несут отчёты о времени в
+/// `_meta` (текст и структура — зеркало `vectre`, их не трогают), а `perf`
+/// отдаёт последние отчёты процесса.
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_carry_their_timing_reports_and_perf_lists_them() {
+    let Some(path) = notepad() else { return };
+    let live = start().await;
+    let opened = call(&live, "open", serde_json::json!({ "path": path })).await;
+    let open = perf_of(&opened);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].0, "open");
+    assert!(
+        open[0].1.starts_with("perf v=1 phase=open image=notepad.exe sha=- outcome=completed ")
+    );
+    assert!(open[0].1.contains(" kind=pe bits=64 "), "{}", open[0].1);
+    let image = opened.structured_content.unwrap()["image"].as_str().unwrap().to_owned();
+
+    let page = call(&live, "functions", serde_json::json!({ "image": image, "limit": 1 })).await;
+    let total = page.structured_content.as_ref().unwrap()["total"].as_u64().unwrap();
+    let discovery = perf_of(&page);
+    assert_eq!(discovery.len(), 1, "the first list runs discovery: {discovery:?}");
+    assert!(discovery[0].1.contains(&format!(" functions={total} cached=0 src_pdata=")));
+    let again = call(&live, "functions", serde_json::json!({ "image": image, "limit": 1 })).await;
+    assert!(perf_of(&again).is_empty(), "a memo hit is not a discovery");
+
+    let census = call(&live, "census", serde_json::json!({ "image": image })).await;
+    let walk = perf_of(&census);
+    assert_eq!(walk.len(), 1, "{walk:?}");
+    assert_eq!(walk[0].0, "census");
+    let done = format!(" done={total} failed=0 cancelled=0 total={total} ");
+    assert!(walk[0].1.contains(&done), "{}", walk[0].1);
+    assert!(walk[0].1.contains(" cpu_scope=thread "), "{}", walk[0].1);
+
+    let listed = call(&live, "perf", serde_json::json!({ "limit": 64 })).await;
+    let reports = listed.structured_content.clone().unwrap()["reports"].as_array().unwrap().clone();
+    let machines: Vec<&str> = reports.iter().map(|r| r["machine"].as_str().unwrap()).collect();
+    for (_, line) in open.iter().chain(&discovery).chain(&walk) {
+        assert!(machines.contains(&line.as_str()), "perf does not list {line}");
+    }
+    assert!(text(&listed).contains(&walk[0].1));
 }

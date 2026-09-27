@@ -313,6 +313,17 @@ async fn a_finished_task_carries_the_plain_answer_and_the_last_progress() {
             .unwrap();
     assert_eq!(text(&from_task), text(&from_plain));
     assert_eq!(from_task.structured_content, from_plain.structured_content);
+    // LOG-1: итог задачи и обычный ответ несут отчёт об обходе в `_meta`
+    // (поиск функций уже был — его отчёта нет).
+    for r in [&from_task, &from_plain] {
+        let items = r.meta.as_ref().and_then(|m| m.0.get("vectre/perf")).expect("_meta perf");
+        let items = items.as_array().expect("an array");
+        assert_eq!(items.len(), 1, "{items:?}");
+        let machine = items[0]["machine"].as_str().expect("machine line");
+        assert!(machine.starts_with("perf v=1 phase=ssa_census image=kernel32.dll "), "{machine}");
+        let done = format!(" done={total} failed=0 cancelled=0 total={total} ");
+        assert!(machine.contains(&done), "{machine}");
+    }
     plain.cancel().await.unwrap();
 }
 

@@ -5604,6 +5604,7 @@ dependencies = [
  "vect-image",
  "vect-lift",
  "vect-mcp",
+ "vect-perf",
  "vect-print",
  "vect-project",
  "vect-symbols",

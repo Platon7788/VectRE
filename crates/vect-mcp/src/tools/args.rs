@@ -777,3 +777,32 @@ pub struct TypesOut {
     pub done: bool,
     pub diagnostics: Vec<DiagnosticOut>,
 }
+
+/// `perf(limit?)`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PerfArgs {
+    /// Сколько последних отчётов вернуть (по умолчанию 20, не больше 64).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Отчёт о времени фазы анализа (LOG-1): открытие, поиск функций, перепись.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PerfItem {
+    /// `open`, `discovery`, `census`, `ssa_census`.
+    pub phase: String,
+    /// Имя файла образа.
+    pub image: String,
+    /// `completed`, `failed`, `cancelled`.
+    pub outcome: String,
+    /// Строка человеку (EN).
+    pub human: String,
+    /// Машинная строка `perf v=1 key=value …` (ключи — `docs/perf-log.md`).
+    pub machine: String,
+}
+
+/// Ответ `perf`: последние отчёты процесса сервера, старые первыми.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PerfOut {
+    pub reports: Vec<PerfItem>,
+}

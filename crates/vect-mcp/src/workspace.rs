@@ -206,6 +206,9 @@ pub struct ImageSlot {
     /// [`Self::hold_next_read`]).
     #[cfg(feature = "test-hooks")]
     read_hold: Mutex<Option<Arc<crate::test_hooks::ReadHold>>>,
+    /// LOG-1: отчёт об открытии этого слота (чтение и разбор) — в `_meta`
+    /// ответа `open`.
+    open_report: vect_perf::PerfReport,
 }
 
 /// Счёт живого снимка: вычитается на выходе блокирующего замыкания, и при
@@ -238,9 +241,28 @@ impl fmt::Debug for ImageSlot {
 impl ImageSlot {
     fn open(path: &Path, key: PathBuf) -> Result<Self, OpenFailure> {
         let shown = path.to_string_lossy().into_owned();
+        // LOG-1: чтение и разбор в блокирующем потоке — CPU этого потока.
+        let meter = vect_perf::PhaseMeter::start(vect_perf::CpuSource::Thread);
+        let file_size = std::fs::metadata(&key).ok().map(|m| m.len());
         let pdb = vect_db::sidecar_pdb(path);
-        let (db, img) = vect_db::open_path_with_pdb(path, pdb.as_deref())
-            .map_err(|source| OpenFailure::Parse { path: shown.clone(), source })?;
+        let opened = vect_db::open_path_with_pdb(path, pdb.as_deref());
+        let (outcome, parsed) = match &opened {
+            Ok((db, img)) => {
+                (vect_perf::Outcome::Completed, Some(vect_db::open_stats(img.parsed(db))))
+            }
+            Err(_) => (vect_perf::Outcome::Failed, None),
+        };
+        let open_report = vect_perf::PerfReport::measured(
+            vect_perf::Phase::Open,
+            vect_perf::image_name(path),
+            None,
+            outcome,
+            &meter.finish(),
+            vect_perf::Detail::Open(vect_perf::OpenStats { file_size, parsed }),
+        );
+        vect_perf::publish(open_report.clone());
+        let (db, img) =
+            opened.map_err(|source| OpenFailure::Parse { path: shown.clone(), source })?;
         let image = img.parsed(&db).clone();
         Ok(ImageSlot {
             path: shown,
@@ -252,7 +274,13 @@ impl ImageSlot {
             live: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "test-hooks")]
             read_hold: Mutex::new(None),
+            open_report,
         })
+    }
+
+    /// Отчёт об открытии слота (LOG-1).
+    pub fn open_report(&self) -> &vect_perf::PerfReport {
+        &self.open_report
     }
 
     /// Сколько снимков [`Self::with_db`] живо прямо сейчас: от клона базы до

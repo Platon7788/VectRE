@@ -66,6 +66,8 @@ async fn serve() -> anyhow::Result<()> {
         .with_ansi(std::io::stderr().is_terminal())
         .init();
     install_panic_hook();
+    // LOG-1: версия, коммит и профиль в машинной строке отчётов.
+    vect_perf::set_build_from_env!();
     let cli = Cli::parse();
     // Один токен на остановку: транспорт SDK (дочерний, в `router`),
     // переписи обычных инструментов (смотрят между функциями) и задачи

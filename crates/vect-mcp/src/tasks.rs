@@ -51,7 +51,7 @@ use crate::VectServer;
 use crate::tools::args::{CensusArgs, SsaCensusArgs};
 use crate::tools::{
     DEFAULT_TOP, Stop, both, census_out, census_walk, read_failed, ssa_census_out, ssa_census_walk,
-    states_arg,
+    states_arg, with_perf,
 };
 use crate::workspace::{ImageSlot, ReadError};
 
@@ -216,15 +216,16 @@ impl VectServer {
                     slot.with_db(ct.clone(), move |db, img| {
                         let bits = img.parsed(db).bits();
                         match kind {
+                            // LOG-1: отчёты о поиске и обходе — в `_meta` итога.
                             CensusKind::Ssa { states } => {
-                                let c = ssa_census_walk(db, img, states, &stop, &progress)?;
-                                let (text, out) = ssa_census_out(&path, bits, c);
-                                Some(both(text, &out))
+                                let w = ssa_census_walk(db, img, &path, states, &stop, &progress);
+                                let (text, out) = ssa_census_out(&path, bits, w.out?);
+                                Some(both(text, &out).map(|r| with_perf(r, &w.reports)))
                             }
                             CensusKind::Lifter { top, intrinsics } => {
-                                let c = census_walk(db, img, &stop, &progress)?;
-                                let (text, out) = census_out(&path, bits, c, top, intrinsics);
-                                Some(both(text, &out))
+                                let w = census_walk(db, img, &path, &stop, &progress);
+                                let (text, out) = census_out(&path, bits, w.out?, top, intrinsics);
+                                Some(both(text, &out).map(|r| with_perf(r, &w.reports)))
                             }
                         }
                     })

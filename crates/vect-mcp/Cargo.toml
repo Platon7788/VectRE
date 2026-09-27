@@ -27,6 +27,8 @@ vect-symbols.workspace = true
 vect-decomp.workspace = true
 vect-image.workspace = true
 vect-lift.workspace  = true
+# LOG-1: отчёт о времени анализа — в `_meta` ответов и в инструменте `perf`.
+vect-perf = { workspace = true, features = ["measure"] }
 rmcp = { workspace = true, features = ["server", "macros", "schemars", "transport-streamable-http-server", "transport-io"] }
 tokio.workspace              = true
 tokio-util.workspace         = true
@@ -41,6 +43,10 @@ thiserror.workspace          = true
 tracing.workspace            = true
 tracing-subscriber.workspace = true
 rand.workspace               = true
+
+# Коммит сборки в отчёт (`vect_perf::stamp`); без замера Win32.
+[build-dependencies]
+vect-perf.workspace = true
 
 [features]
 # Крючки тестов сервера (`test_hooks::WalkGate` — засов обхода переписи).

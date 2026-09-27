@@ -261,6 +261,7 @@ async fn exercise(
     .await;
     checked(live, schemas, seen, "census", json!({ "image": image, "intrinsics": false })).await;
     checked(live, schemas, seen, "ssa_census", json!({ "image": image, "states": 1 })).await;
+    checked(live, schemas, seen, "perf", json!({ "limit": 5 })).await;
 
     // Проект: сохранить открытые образы в новый `.vectre`, открыть его,
     // записать имя и комментарий, закрыть.
