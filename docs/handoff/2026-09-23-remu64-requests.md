@@ -10,6 +10,41 @@
 
 ---
 
+## Сверка статусов 2026-09-27 (EXT-1)
+
+Сверено с `../remu64/docs/VECTRE-REQUESTS-STATUS.md` на рабочем `main` rdex
+`4407a1d` (он же `refs/facts/published`, фасад версии 11; `origin/main` =
+`d25bd4a`). «У rdex» — последняя колонка их реестра; «у VectRE» — где
+ответ rdex уже в нашем коде (хэш коммита VectRE) или почему ещё нет.
+Новые и повторные просьбы этого раунда — в конце файла (R19′…R24).
+
+| № | У rdex | У VectRE |
+|---|---|---|
+| R1 | done (task R1) | в коде: семена scope/C++ EH и таблицы указателей — `*_from_parsed_with` над одним `ParsedImage` |
+| R2 | done (task R2) | в коде: импорты модулей дампа (`imports_of_dump_module`) |
+| R3 | queued — Phase 3 | ждём; PE читается целиком, потолок `MAX_PE_FILE_SIZE` |
+| R4 | done (task R4) | в коде: секции дампа — ровно `captured_regions()` |
+| R5 | done (task R5) | в коде; замер VectRE ниже («R5: замер VectRE») |
+| R6 | = строка 25, queued — Phase 2 | ждём (потолки на счётчики — ваш task 9) |
+| R7 | done (task R7) | частично: `function_map` — запрос только для чтения, имена rdex (`rdex_names`); семена обнаружения из карты — стадия P7.3 плана rdex-интеграции |
+| R8 | done (task R8) | в коде: `Cancel` во всех `_with`-дверях; без двери — `rebuild_imports_from_memory*`, `thread_stacks_all` (повтор ниже) |
+| R9 | in progress — T0, T1 merged; T2 pending review | ждём T3c–T5 для стадии CS (приоритет ниже) |
+| R10 | queued — order pending owner | **закрыть**: демангл один — `rdex::demangle` через фасад (R18); у VectRE своего нет (ниже) |
+| R11 | done (task R11) | в коде: ограда `rdex_facade_only`, пин `FACTS_VERSION == 11` |
+| R12 | answered (task DEPS) | — |
+| R13 | done, awaiting review (task R13, rounds 1–3) | в коде: EXT-1 `99c1783` — `disjoint_functions` удалён, `PE0068` в диагностике |
+| R14 | done (FACADE2/3) | в коде (п. 1–4, 6); п. 5 `ImageSource` не нужен — дамп различаем по `DumpMeta` |
+| R15 | done (FACADE3) | в коде (RV-B) |
+| R16 | в реестре нет | не дошла — повторяем без изменений (стратегическая, PX-стадии) |
+| R17 | done (FACADE3) | в коде: (1) RV-F2, (2) EXT-1 `d2a163c` |
+| R18 | done (FACADE3) | в коде (RV-A), `rdex_gap.rs` удалён |
+| R19 | в реестре нет | не дошла; заменена **R19′** (ниже) |
+| R20 | в реестре нет | не дошла; **повтор** ниже |
+| п. 19 (`module_image_from_disk`) | done (wave 6 task 8) | в коде: EXT-1 `5796b3e` — `memory_with_disk_images()` для дампов `MiniDumpNormal`; фасаду не хватает двух имён (**R24**) |
+| п. 48 (первый `resolve_address` `PeSymbolizer` не отменяется) | open — решение владельца | VectRE `PeSymbolizer` не зовёт; нам не мешает |
+
+---
+
 ## R1. Seed-читатели принимают уже разобранную таблицу исключений (IMG-5)
 
 **Что.** `rdex::pe_seeds::scope_seeds`, `cxx_seeds` и
@@ -216,6 +251,18 @@ module.functions` → `Unit::decode`) декодируют диапазон **к
 с именем, или потолок декодирования на образ, привязанный к его размеру
 (`min(256 МиБ, k × SizeOfImage)`), а не только абсолютный.
 
+**Закрыто у VectRE (2026-09-27, EXT-1, `99c1783`).** rdex ответил в
+`d25bd4a` (`PE0068`, бюджет `MAX_DECODE_BYTES_PER_IMAGE_BYTE × SizeOfImage`).
+`seeds::disjoint_functions` и его строка «N .pdata entries overlap…»
+удалены, `pointer_tables_from_parsed_with` получает полную таблицу;
+`clamp_overlapping_bounds` (предел обхода обнаружения) — наш, остаётся.
+Находки `PE0068` идут в диагностику образа; rdex перечисляет до 64 на код и
+итог «…and N more (of M)» — VectRE оставляет первую дословно, счёт
+остальных и итог rdex (было 40 КБ баннера на slow-unit, стало 1,2–1,6 КБ).
+Три slow-unit в release: 10–13 мс на открытие (у вас 6–10 мс).
+`corpus_gate --test-threads=1` — вывод байт в байт как до перехода;
+`rdex_parity` — 665/665.
+
 ---
 
 ## R5: замер VectRE (2026-09-24, P5)
@@ -390,6 +437,19 @@ heap flags, RDTSC/QPC-тайминги, исключения-ловушки) —
 `vect-ui` `chunk_build::tests::msvc_rtti_vftables_and_unwind_info_render_as_named_structures`
 — те же ответы после перехода на реэкспорт.
 
+**Переход (2) сделан (2026-09-27, EXT-1, `d2a163c`).** `vect_db::module_layout`
+берёт RTTI из `recover_types_with` (PE) / `recover_types_from_memory_with`
+(модуль дампа, без копии `SizeOfImage`), прочие структуры — из общей карты
+`function_map` у PE и из карты модуля дампа с готовыми типами (двери без
+карты для них нет — **R23**). mshtml.dll: раскладка 1,27–1,32 с → 0,17–0,18 с
+(карта уже построена свёрткой имён); одни типы 109 мс против 740 мс карты с
+восстановлением типов. Расхождение с прежним путём одно, в нашу пользу: на
+адресе, где карта держит и vftable, и экспорт данных с тем же именем
+(msvcp140 экспортирует 42 vftable'а), ваш `data()` оставляет экспорт (без
+экстента) — мы теперь держим vftable с концом слотов. Если это не
+намеренно в `FunctionMap::data()` (дедуп по `(start, name)` берёт первую
+запись — `ExportedData`), возможно, стоит предпочесть `VTable`.
+
 **Статус (2026-09-26, RV-B).** (1) закрыт блоком 10 фасада:
 `relocation_blocks_of_typed`, `RelocationSource`, `RelocationBlock`,
 `IMAGE_REL_BASED_*`. VectRE ещё не перешёл: `relocs::pointer_sites` —
@@ -431,6 +491,8 @@ heap flags, RDTSC/QPC-тайминги, исключения-ловушки) —
 
 ## R19. Разбор `UNWIND_INFO` и вид обработчика в фасаде (2026-09-26)
 
+**Заменена R19′ (2026-09-27, ниже)** — до вас не дошла; R19′ шире.
+
 **Что.** Реэкспорт в `rdex::facts` (additive): `pe_exception::{read_unwind_info,
 identify_handler_by_code, HandlerKind}` и то, что называют их сигнатуры.
 
@@ -464,3 +526,232 @@ identify_handler_by_code, HandlerKind}` и то, что называют их с
 **Проверка.** `vect-image` `minidump_test::listing_sections_of_a_dump_module_follow_its_section_table`
 и `pe::tests::region_pieces_follow_the_first_section_like_the_linear_search`
 — те же куски.
+
+**Повтор 2026-09-27.** В вашем реестре R20 нет — просьба до вас не дошла.
+Повторяем без изменений: `pe::module_section_spans` по-прежнему читает
+таблицу секций модуля дампа своим кодом. Для модулей `MiniDumpNormal` с
+образом с диска (EXT-1) секции берутся из того, что отдаёт ваш вид
+`memory_with_disk_images`, но у модулей с захваченными заголовками — по-старому.
+
+---
+
+# Раунд EXT-1 (2026-09-27): новые и повторные просьбы
+
+Порядок — по тому, что ждёт следующая большая стадия VectRE: **CS** —
+сводки функций (сохраняемые регистры, входы, «может записать», purge x86,
+noreturn) как фундамент декомпилятора (`docs/superpowers/plans/2026-09-27-sequence.md`,
+раздел «CS — граница с rdex»). Граница: факты о байтах — rdex, следствия
+для программы (SSA, неподвижная точка по графу вызовов) — VectRE.
+
+## R19′. Факты кадра из `UNWIND_INFO` одной дверью (заменяет R19)
+
+**Что.** В `rdex::facts` дверь вида
+
+```rust
+frame_facts(memory: &dyn MemoryTrait, base: u64, function: &PeRuntimeFunction)
+    -> Result<FrameFacts, FrameFactsError>
+```
+
+где `FrameFacts` (`#[non_exhaustive]`) — то, что `UNWIND_INFO` доказывает о
+функции, **с цепочкой `UNW_FLAG_CHAININFO` уже свёрнутой** (первичная запись
+и все фрагменты — один ответ):
+- сохранённые целые регистры со слотами (`UWOP_PUSH_NONVOL` — порядок
+  push'ей и смещение от входного `rsp`; `UWOP_SAVE_NONVOL[_FAR]` — смещение
+  слота) и сохранённые xmm (`UWOP_SAVE_XMM128[_FAR]`);
+- регистр рамки и его смещение (`UWOP_SET_FPREG`, `FrameRegister`,
+  `FrameOffset`);
+- размер выделения стека (сумма `UWOP_ALLOC_*` и push'ей), размер пролога
+  (`SizeOfProlog`), версия (1/2), эпилоги v2 (`UWOP_EPILOG`), если есть;
+- обработчик: есть ли `UNW_FLAG_EHANDLER`/`UHANDLER`, его RVA и **вид**
+  (`HandlerKind`: голая проверка `/GS` отдельно от `__C_specific_handler`,
+  `__CxxFrameHandler3/4`, `__GSHandlerCheck_SEH/_EH` — как уже умеет
+  `identify_handler_by_code` / `resolve_handler_kind`);
+- отказ — типизированный (`RUNTIME_FUNCTION_INDIRECT` не разрешён, код за
+  `CountOfCodes`, `UWOP_SPARE_CODE`, цикл цепочки…), с кодом `PE00xx`.
+
+**Либо** — если одна дверь не ложится на ваш дизайн — реэкспорт
+существующего: `pe_exception::{read_unwind_info, UnwindInfo, UnwindCode,
+UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER, UNW_FLAG_CHAININFO, HandlerKind,
+identify_handler_by_code, resolve_handler_kind}`, `unwind::{virtual_unwind,
+ContextPointers, epilogue_at}` и то, что называют их сигнатуры. Тогда
+свёртку цепочки и сводку сделаем сами поверх ваших читателей (своего
+разбора байтов не будет).
+
+**Зачем.**
+1. Стадия CS: «функция сохраняет rbx, rsi, rdi, r12–r15» из `UNWIND_INFO`
+   x64 — *доказанный* факт, сильнее любого вывода по SSA; purge/`sp_delta`,
+   рамка, выделение — входы сводки. Без двери VectRE будет выводить то же по
+   коду, дольше и слабее.
+2. `vect-image` `directories::has_handler` читает сам **один байт**
+   `UNWIND_INFO` (`Version | Flags << 3`) и считает «с обработчиком» и
+   функцию, чей обработчик — голая проверка куки `/GS`; модель `noreturn`
+   такие функции не выводит (массово на `/GS`-коде). С `HandlerKind` байт
+   уходит.
+3. `vect-ui` `chunk_build.rs` (~стр. 855) держит свой декодер `UWOP_*` для
+   листинга структуры `UNWIND_INFO` — копия вашего `UnwindCode`; с дверью
+   (или реэкспортом `UnwindCode`) удаляется.
+
+**Сейчас у нас.** Байт флагов в `directories.rs:227`; декодер `UWOP_*` в
+`chunk_build.rs`; сохраняемые регистры — только из ABI по умолчанию.
+
+**Проверка.** На System32 (kernelbase, ntdll, combase, mshtml) и корпусе
+VectRE (`corpus/build/*-x64-*.exe`): для каждой первичной записи набор
+сохранённых регистров и выделение равны тому, что даёт ваш
+`virtual_unwind` из середины тела (регистры, которые он восстанавливает из
+стека); `HandlerKind` на `/GS`-only функциях — `GsHandlerCheck`. У VectRE:
+`vect-analysis` `noreturn` и `vect-db` `noreturn_test` — те же ответы на
+`__try`, больше выведенных `noreturn` на `/GS`-only;
+`chunk_build::tests::msvc_rtti_vftables_and_unwind_info_render_as_named_structures`
+— та же разметка `UNWIND_INFO` без своего декодера.
+
+## R20 (повтор). Таблица секций модуля в памяти без копии образа
+
+См. R20 выше — без изменений (до вас не дошла).
+
+## R21. Проба функции в эмуляторе — оракул сводок CS (за фичей `oracle`)
+
+**Что.** В фасаде, за фичей `oracle` (не в сборке по умолчанию VectRE):
+
+```rust
+probe_function(
+    process: &dyn ProcessTrait,      // или образ + среда, как у FunctionExecutor
+    va: u64,
+    abi: ProbeAbi,                   // Win64 / cdecl / stdcall / fastcall / thiscall
+    sentinels: &ProbeSentinels,      // значения регистров и стека на входе
+    budget: ProbeBudget,             // инструкции / время
+    cancel: &CancelProbe,
+) -> ProbeReport {
+    regs_after,                      // все целые и xmm регистры на выходе
+    sp_delta,                        // rsp после ret относительно входа
+    stop,                            // Returned / Budget / UnknownApi { name } /
+                                     // Exception { code, at } / Cancelled
+    api_calls,                       // (va, модуль!имя) по порядку; без shim — помечены
+}
+```
+
+Запуск с сигнальными значениями во всех регистрах и слотах стека,
+остановка на `ret` к адресу-сигналу. Вызов API без модели (shim) — не
+отказ: вызов записан как «не проверено», результат пробы для регистров,
+которые этот вызов мог испортить, VectRE считает непроверенным.
+
+**Зачем.** Оракул стадии CS: сводка VectRE утверждает «сохраняет rbx», «читает
+rcx, rdx», «снимает 8 байт стека» — проба проверяет это на реальном
+исполнении по сотням функций корпуса и System32 (как ваш оракул
+`call_stack` сверяет раскрутку с хостом). Без неё ошибка сводки видна
+только по плохому C.
+
+**Сейчас у нас.** `oracle_mode64/32` сверяют лифтер по инструкции; на уровне
+функции оракула нет.
+
+**Проверка.** На корпусе VectRE (lua-x64-O2, calls-*, recursion-*) проба
+каждой функции без API-вызовов возвращается `Returned`; сохраняемые
+регистры по пробе ⊇ сохраняемых по `UNWIND_INFO` (R19′); `sp_delta` x86
+`stdcall` = `N` из `ret N`. Отмена — за 100 мс, как R8.
+
+## R22. Статические CRT-хелперы по форме кода
+
+**Что.** Опознание по форме кода (как `identify_handler_by_code` для
+EH-обработчиков) статически слинкованных хелперов CRT, у которых в образе
+без PDB нет имени:
+- `__chkstk` (x64: проба страниц стека по `rax`, `rsp` не двигает) и
+  `_chkstk` / `_alloca_probe` x86 (**двигает `esp` на `eax`**: после вызова
+  стек меньше на `eax` байт — без знания об этом анализ стека x86 врёт);
+- `__security_check_cookie` (сравнение с `__security_cookie`, при
+  несовпадении — `__report_gsfailure`, noreturn-ветка);
+- `__GSHandlerCheck`, `__GSHandlerCheck_SEH`, `__GSHandlerCheck_EH` (уже
+  есть как `HandlerKind` — нужен и как «эта функция — хелпер», не только как
+  «обработчик этой записи»).
+
+Ответ — `Vec<(rva, CrtHelper)>` по образу (или по карте функций), с
+доказательством (какой шаблон совпал), отказ — по имени.
+
+**Зачем.** Сводки CS: `__chkstk` не портит ничего, кроме `rax`/`r10`/`r11`;
+`_alloca_probe` меняет `esp` на `eax` — особый эффект вызова, без него
+кадр x86 после вызова теряется; `__security_check_cookie` — не noreturn, но
+его ветка `__report_gsfailure` — noreturn. Сейчас без PDB это `sub_…` с
+выведенной по SSA сводкой, часто неверной (`done=false` на вызовах).
+
+**Проверка.** Корпус VectRE (MSVC `/GS`, `/O2`, функции с большим кадром)
+против PDB корпуса: каждое опознанное — то, что называет PDB, и все
+экземпляры из PDB опознаны; на System32 без PDB — ни одного опознания в
+функции с другим именем по символам Microsoft (сверка через ваш symbol
+store, как HOS).
+
+## R23. Именованные структуры модуля без карты функций
+
+**Что.** Дверь, отдающая то, что `FunctionMap::data()` называет **кроме
+RTTI** — `_load_config_used`, таблицы Guard (`__guard_fids_table`, …),
+`__safe_se_handler_table`, `_tls_used` и массив TLS-callback'ов,
+`ExportDirectory`, экспортируемые данные, слоты IAT — без обхода
+обнаружения: над `ParsedImage` (PE) и над памятью модуля дампа
+(`memory, base`), с `_with`-вариантом под `CancelProbe`.
+
+**Зачем.** После R17.2 `vect_db::module_layout` берёт RTTI из
+`recover_types_*` без карты. Прочие структуры у PE приходят из общей карты
+(её строит свёртка имён), а у **модуля дампа** VectRE по-прежнему строит
+карту над его памятью (`FunctionMap::of_mapped_memory_with` с готовыми
+типами) только ради этих десятков записей: копия `SizeOfImage` и обход на
+модуль (`Image::dump_module_map`, удаляется с дверью).
+
+**Проверка.** Для kernelbase, combase, msvcp140, mshtml (файл и модуль
+дампа из тех же байтов): записи двери равны не-RTTI записям
+`FunctionMap::of(...).data()` (те же `start`, `extent`, `name`, `kind`).
+У VectRE — `facts_query_test::module_layout_equals_the_map_with_type_recovery`.
+
+## R24. Образы модулей с диска — имена в фасаде
+
+**Что.** В `rdex::facts`: `DiskImageOptions` (чтобы звать
+`module_image_from_disk_with` со своими хранилищами и получать `PE0070`,
+`PE0071`, `PE0077`) и `DumpWithDiskImages` — а у него, если можно:
+1. **какой файл** стал образом модуля (путь и где найден: записанный путь /
+   хранилище N) — `disk_image(base)` отдаёт `PeImage`, но не путь;
+2. куски, которые вид отдаёт с диска (`served` у `DiskImage`), по модулю —
+   сейчас VectRE узнаёт их, обходя `find_region` по страницам;
+3. владеющий вариант (без заимствования загрузчика, например над
+   `Arc<MinidumpLoader>`), который можно положить в структуру как
+   `VmMemory`.
+
+**Зачем.** EXT-1 (`5796b3e`) включил ваш вид для дампов `MiniDumpNormal`:
+на реальном дампе `cmd.exe` 6 модулей из 6 пришли с диска — 20 289 записей
+`.pdata`, 8 657 экспортов, 3 082 импорта вместо нуля. Без имён в фасаде
+VectRE держит вид как `Box<dyn MemoryTrait>` рядом с загрузчиком
+(`self_cell`), не может сказать аналитику, *какой* файл взят, и выводит
+секции модуля обходом страниц. С (1) UI покажет путь, с (2) обход уйдёт,
+с (3) — и `self_cell`.
+
+**Проверка.** Дамп `MiniDumpNormal` своего процесса (как в вашем
+`call_stack_host_oracle`): путь каждого модуля равен пути, который
+`GetModuleFileNameExW` дал при записи; `served` модуля — его заголовки и
+секции без `IMAGE_SCN_MEM_WRITE` минус IAT, те же, что `find_region`
+отдаёт вне захваченного.
+
+## Приоритет R9 для CS
+
+Из ваших срезов R9 стадии CS нужны раньше остальных: **T3c → T4 → T5a/T5b**
+(число параметров импортов из метаданных Windows, кто чистит стек —
+`__stdcall` vs `__cdecl` у импортов x86 — для DQ-10 «аргументы вызовов в
+High» и purge x86 в сводках), затем T6; T7/T8 — после. Если это ломает
+вашу зависимость между срезами — скажите, подстроимся.
+
+**Вопрос.** NoReturn из метаданных WDK/Win32: кроме четырёх методов с
+`DoesNotReturn` (ваш подсчёт) — есть ли ещё источник (`__declspec(noreturn)`
+в заголовках SDK, `ExitProcess`/`RaiseException`/`FatalExit`…, атрибуты
+`[DoesNotReturn]` в других winmd)? Модель `noreturn` VectRE сейчас держит
+свой короткий список имён импортов; хотим брать его у вас.
+
+## Повтор: отменяемые `rebuild_imports_from_memory*` и `thread_stacks_all`
+
+Из плана rdex-интеграции (раздел R8): у `rebuild_imports_from_memory*`
+(по модулю дампа) и `MinidumpLoader::thread_stacks_all` нет `_with`-двери с
+`CancelProbe`. Они короткие (50–200 мс `thread_stacks_all` на дамп), но на
+дампах в 10^4–10^5 регионов и сотни модулей (трек BD) — нет; VectRE
+спрашивает пробу только после каждого вызова. Просьба — `_with`-варианты с
+`ReadOptions`, контракт R8 (отмена — `Cancelled`, не частичный ответ).
+
+## Закрыть R10
+
+`rdex::demangle` — единственный демангл обеих сторон: VectRE зовёт
+`rdex::facts::any` (R18, блок 10 фасада), `vect_db::demangle` — обёртка над
+ним; своего демангла (и зависимостей `msvc-demangler` / `cpp_demangle` /
+`rustc-demangle`) в крейтах VectRE нет. В вашем реестре R10 — «queued —
+order pending owner»: просим отметить закрытым.
