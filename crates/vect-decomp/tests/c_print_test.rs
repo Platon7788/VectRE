@@ -451,3 +451,30 @@ fn types_for_func_keeps_recursive_node_and_prints_fields() {
     assert!(d.text.contains("struct node *"), "{}", d.text);
     assert!(d.text.contains("a0->value"), "{}", d.text);
 }
+
+/// Константа печатается в своей ширине: `Const { value: u64::MAX, size: 1 }`
+/// — это 255. Прежде печаталось сырое 18446744073709551615, и `a0 == …` у
+/// `uint8_t` в C не выполнялось никогда (lua x86-Od `skipcomment`: `c == EOF`
+/// при `uint32_t c`).
+#[test]
+fn a_constant_prints_in_its_width() {
+    let (mut h, e0, sig) = a_param();
+    let k = h.intern(ExprKind::Const { value: u64::MAX, size: 1 });
+    let eq = h.intern(ExprKind::Op {
+        code: OpCode::IntEqual,
+        args: [e0, k].into_iter().collect(),
+        size: 1,
+    });
+    let add = h.intern(ExprKind::Op {
+        code: OpCode::IntAdd,
+        args: [e0, k].into_iter().collect(),
+        size: 1,
+    });
+    let mut st = Structured::empty();
+    let then = st.intern(Region::Return { val: Some(add) });
+    st.root = Some(st.intern(Region::If { cond: eq, then, els: None }));
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64, None);
+    assert!(d.text.contains("a0 == 255"), "{}", d.text);
+    assert!(d.text.contains("(uint8_t)255"), "{}", d.text);
+    assert!(!d.text.contains("18446744073709551615"), "{}", d.text);
+}

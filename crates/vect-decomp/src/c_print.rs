@@ -1085,7 +1085,7 @@ fn emit_expr(p: &mut Printer, high: &HighFunc, id: ExprId) {
 fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
     match high.expr(id) {
         ExprKind::Var(vid) => p.write(&var_c_name(&high.vars[vid.index()])),
-        ExprKind::Const { value, .. } => p.write(&value.to_string()),
+        ExprKind::Const { value, size } => p.write(&const_in_width(*value, *size).to_string()),
         ExprKind::Load { addr, size, class } => {
             if !try_emit_typed_mem(p, high, *addr, *size) {
                 if let Some(offset) = frame_slot(high, *addr, *class, &p.abi) {
@@ -1284,14 +1284,24 @@ fn emit_operand(
         }
         return;
     }
-    if arith && let ExprKind::Const { value, .. } = high.expr(id) {
+    if arith && let ExprKind::Const { value, size: own } = high.expr(id) {
         p.write("(");
         p.write(tname(&p.abi, false, size));
         p.write(")");
-        p.write(&value.to_string());
+        p.write(&const_in_width(*value, *own).to_string());
         return;
     }
     emit_expr(p, high, id);
+}
+
+/// Значение константы в её ширине: лифтер может оставить биты выше неё
+/// (`cmp eax, -1` — `u64::MAX` шириной 4), а C сравнил бы `uint32_t` с
+/// 64-битным числом и не совпал бы никогда.
+fn const_in_width(value: u64, size: u16) -> u64 {
+    match size {
+        1..=7 => value & ((1u64 << (8 * u32::from(size))) - 1),
+        _ => value,
+    }
 }
 
 fn is_arith(code: OpCode) -> bool {
