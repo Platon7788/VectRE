@@ -586,6 +586,13 @@ struct Builder<'a> {
     depth: u32,
     /// Предел [`MAX_STRUCTURE_DEPTH`] уже назван в диагностиках.
     depth_capped: bool,
+    /// Сколько ещё операторов High можно разобрать повторно — копией хвоста
+    /// уже разобранного блока (см. [`dup_budget`]). Исчерпан — повторный
+    /// вход в разобранный блок становится `goto` на его метку.
+    dup_left: u64,
+    /// Регион цикла по его заголовку (первый разбор) — цель `goto`, когда
+    /// повторный вход в цикл упирается в [`dup_budget`].
+    loop_regions: FxHashMap<BlockId, RegionId>,
     /// Определения переменных — лениво, только для вопросов диспетчера.
     var_defs: std::cell::OnceCell<VarDefs>,
     /// Индекс SSA для чтения таблиц `switch` — лениво.
@@ -638,6 +645,8 @@ impl<'a> Builder<'a> {
             code,
             depth: 0,
             depth_capped: false,
+            dup_left: dup_budget(high),
+            loop_regions: FxHashMap::default(),
             var_defs: std::cell::OnceCell::new(),
             ssa_view: std::cell::OnceCell::new(),
             ktrue: std::cell::OnceCell::new(),
@@ -685,6 +694,28 @@ impl<'a> Builder<'a> {
                 false
             }
         }
+    }
+
+    /// Повторный вход в уже разобранный блок или цикл `id` копирует его
+    /// хвост. Копии малых хвостов (эпилог, `return`) читаются лучше `goto`,
+    /// но без предела ветви без общего продолжения копировали хвосты до
+    /// исчерпания бюджета операций: kernel32 `0x1800066c0` печатал 3,3 ГБ C,
+    /// а UI держал такие тексты в снимках (RV-F4). В пределах
+    /// [`dup_budget`] — `None` (копировать, `cost` операторов списано);
+    /// сверх — `goto` на метку первого разбора (у цикла — на его регион).
+    fn dup_goto(&mut self, id: BlockId, cost: u64) -> Option<RegionId> {
+        let cost = cost.max(1);
+        if self.dup_left >= cost {
+            self.dup_left -= cost;
+            return None;
+        }
+        self.dup_left = 0;
+        let label = Self::label(id);
+        if !self.st.labels.contains_key(&label) {
+            let r = *self.loop_regions.get(&id)?;
+            self.st.labels.insert(label, r);
+        }
+        Some(self.intern(Region::Goto(label)))
     }
 
     fn intern(&mut self, r: Region) -> RegionId {
@@ -1044,6 +1075,16 @@ impl<'a> Builder<'a> {
             let table_dispatcher = matches!(terminator(self.block(id)), Some(Stmt::JumpInd { .. }))
                 && self.discover_switch(id).is_some();
             if !table_dispatcher {
+                if self.loop_regions.contains_key(&id) {
+                    let cost = self.loops[li]
+                        .nodes
+                        .iter()
+                        .map(|&n| self.block(n).stmts.len() as u64)
+                        .sum();
+                    if let Some(r) = self.dup_goto(id, cost) {
+                        return Step::Done(r);
+                    }
+                }
                 return self.structure_loop(li, stop, ctx, pending);
             }
         }
@@ -1065,6 +1106,12 @@ impl<'a> Builder<'a> {
         }
         if self.in_progress.contains(&id) {
             return Some(self.intern(Region::Goto(Self::label(id))));
+        }
+        if self.seen.contains(&id) && self.st.labels.contains_key(&Self::label(id)) {
+            let cost = self.block(id).stmts.len() as u64;
+            if let Some(r) = self.dup_goto(id, cost) {
+                return Some(r);
+            }
         }
         self.in_progress.insert(id);
         self.seen.insert(id);
@@ -1149,6 +1196,7 @@ impl<'a> Builder<'a> {
                 None => self.structure_cfg(header, stop, outer),
             },
         };
+        self.loop_regions.entry(header).or_insert(loop_r);
         let after = after.or_else(|| self.latch_exit(li));
         match after {
             Some(a) => {
@@ -2583,6 +2631,21 @@ fn doomed_postdoms(
 }
 
 const MAX_SWITCH_SLOTS: usize = 1024;
+
+/// Операторов High на повторный разбор уже разобранных блоков (копии
+/// хвостов, см. [`Builder::dup_goto`]): операторы самой функции плюс
+/// [`DUP_BASE`]. Предел плоский, не кратный размеру: копии нужны и
+/// небольшим функциям (lua `pmain` — 885 операторов, 108 557 в копиях,
+/// без `goto`; ворота `structure_gate` держат его без `goto`), а большие
+/// без предела доходили до бюджета операций (kernel32 `0x1800066c0` —
+/// 4 302 оператора, 3,3 ГБ C; с пределом 88 МБ).
+fn dup_budget(high: &HighFunc) -> u64 {
+    let stmts: u64 = high.blocks.iter().map(|b| b.stmts.len() as u64).sum();
+    stmts.saturating_add(DUP_BASE)
+}
+
+/// См. [`dup_budget`].
+const DUP_BASE: u64 = 1 << 17;
 
 /// Предел рекурсии построителя по вложенности (цепочка блоков тоже
 /// вкладывается: `Seq[leaf, хвост]`). Глубже — Opaque и диагностика.
