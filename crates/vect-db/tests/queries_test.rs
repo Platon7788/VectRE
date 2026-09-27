@@ -205,3 +205,18 @@ fn discovery_sources_partition_the_found_functions() {
         assert_eq!(o.sections, image.sections().len());
     });
 }
+
+/// LOG-1: `functions_measured` отдаёт замер только тому вызову, в котором
+/// поиск исполнился; второй вызов — из мемо, замера нет.
+#[test]
+fn functions_measured_reports_the_run_once() {
+    each_image(|path, db, img| {
+        let (found, run) = vect_db::queries::functions_measured(&db, img);
+        assert!(!found.is_empty(), "{path}");
+        let run = run.unwrap_or_else(|| panic!("{path}: the first call runs discovery"));
+        assert!(run.wall > std::time::Duration::ZERO && run.paused.is_zero(), "{path}: {run:?}");
+        let (again, none) = vect_db::queries::functions_measured(&db, img);
+        assert_eq!(again, found, "{path}");
+        assert!(none.is_none(), "{path}: memo hit is not a run");
+    });
+}

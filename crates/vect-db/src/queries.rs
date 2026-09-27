@@ -82,6 +82,8 @@ pub fn image_map(db: &dyn Db, img: ImageInput) -> ImageMap {
 #[salsa::tracked(returns(ref))]
 pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
     let _prof = prof_core::profile_scope!("db::functions", category = "db");
+    // LOG-1: замер исполнения — на поток, для `functions_measured`.
+    let meter = vect_perf::PhaseMeter::start(vect_perf::CpuSource::Thread);
     let image = img.parsed(db);
     let sets = seed_sets(db, img);
     let seeds = sets.trusted();
@@ -94,7 +96,10 @@ pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
         function_bounds(db, img),
     );
     match found {
-        Ok(found) => found,
+        Ok(found) => {
+            DISCOVERY_RUN.with(|r| *r.borrow_mut() = Some(meter.finish()));
+            found
+        }
         // UI-C-14: отмена обнаружения — отмена запроса в понятиях salsa.
         // Раскрутка с `salsa::Cancelled` в грузе: memo не пишется (следующий
         // вызов посчитает заново и целиком), а `catch_cancelled` у
@@ -103,6 +108,28 @@ pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
             std::panic::resume_unwind(Box::new(salsa::Cancelled::Local))
         }
     }
+}
+
+thread_local! {
+    /// Замер последнего исполнения [`functions`] на этом потоке (LOG-1).
+    static DISCOVERY_RUN: std::cell::RefCell<Option<vect_perf::Measured>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`functions`] и замер поиска, если он исполнился **в этом вызове** на
+/// этом потоке (не взят из мемо и не посчитан другим потоком, пока этот
+/// ждал): стена, CPU потока, пик памяти процесса. Так отчёт о поиске
+/// функций (LOG-1) пишет тот, кто его вызвал, — один раз на исполнение, а
+/// не на каждый вопрос к списку.
+pub fn functions_measured(
+    db: &dyn Db,
+    img: ImageInput,
+) -> (&Vec<u64>, Option<vect_perf::Measured>) {
+    // Замер, оставленный на потоке чужим вызовом (запрос, спросивший список
+    // изнутри), к этому не относится.
+    DISCOVERY_RUN.with(|r| r.borrow_mut().take());
+    let found = functions(db, img);
+    (found, DISCOVERY_RUN.with(|r| r.borrow_mut().take()))
 }
 
 /// Семена обнаружения [`functions`] по источникам. Доверенные — в порядке,
