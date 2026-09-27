@@ -397,7 +397,7 @@ fn twins_by_lists(defs: &[(usize, VarId, Option<VarId>)]) -> FxHashMap<usize, Ve
 
 #[test]
 fn twins_answer_like_the_per_copy_lists() {
-    let mut rng = Lcg(0x7717_5f3);
+    let mut rng = Lcg(0x0771_75f3);
     for round in 0..4000 {
         let vars = 2 + rng.below(8) as u32;
         let len = rng.below(40) as usize;
