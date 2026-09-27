@@ -15,8 +15,8 @@ use vect_decomp::abi::Abi;
 use vect_decomp::high::{HighFunc, Stmt, build_high};
 use vect_decomp::out_of_ssa::{OutOfSsa, c_semantics, out_of_ssa};
 use vect_decomp::{
-    Confidence, Region, Signature, Structured, ValueKind, analyze_frame, build_structure, emit_c,
-    eval_structure,
+    Confidence, Region, Signature, Structured, SwitchArm, ValueKind, analyze_frame,
+    build_structure, emit_c, eval_structure,
 };
 use vect_ir::{SsaFunc, Varnode};
 use vect_vir_interp::states::states;
@@ -250,4 +250,225 @@ fn a_direct_jump_out_of_the_function_is_a_leave_not_a_return() {
     assert!(d.diagnostics.is_empty(), "{:?}\n{}", d.diagnostics, d.text);
     assert!(d.text.contains(&format!("goto *({FAR});")), "{}", d.text);
     assert!(!d.text.contains("return"), "{}", d.text);
+}
+
+/// `switch` с `case 5..=12` через таблицу со сдвигом: `edx = ecx - 5; if
+/// (edx >u 7) default;` затем переход по слоту `edx`. x86 — таблица
+/// абсолютных адресов (`jmp [edx*4 + table]`), x64 — таблица RVA, как у
+/// MSVC (`mov ecx, [r8 + rdx*4 + rva]; add rcx, r8; jmp rcx`, `r8` — база
+/// образа, здесь за 0x1000 до кода). Перед таблицей — пять слов-приманок (рука
+/// `case 12`), как чужие данные перед таблицей в образе. `labels`: восемь
+/// рук, `default`, начало приманок. `table` — адрес (x86) или RVA (x64).
+fn offset_table_switch(
+    a: &mut CodeAssembler,
+    bits: u32,
+    table: u32,
+) -> Result<Vec<CodeLabel>, IcedError> {
+    let mut cases: Vec<CodeLabel> = (0..8).map(|_| a.create_label()).collect();
+    let mut default = a.create_label();
+    let mut decoy = a.create_label();
+    if bits == 32 {
+        a.lea(edx, dword_ptr(ecx - 5))?;
+    } else {
+        // Таблицу RVA `recover_cfg` без базы образа не проходит; тела рук
+        // становятся блоками функции через `bt r9d, i; jc case_i` (`r9 = 0`
+        // в прогонах — не берутся).
+        for (i, c) in cases.iter().enumerate() {
+            a.bt(r9d, i as u32)?;
+            a.jc(*c)?;
+        }
+        a.lea(edx, dword_ptr(rcx - 5))?;
+    }
+    a.cmp(edx, 7u32)?;
+    a.ja(default)?;
+    if bits == 32 {
+        a.jmp(dword_ptr(edx * 4 + table))?;
+    } else {
+        a.mov(r8, origin(64) - 0x1000)?;
+        a.mov(ecx, dword_ptr(r8 + rdx * 4 + table))?;
+        a.add(rcx, r8)?;
+        a.jmp(rcx)?;
+    }
+    for (i, c) in cases.iter_mut().enumerate() {
+        a.set_label(c)?;
+        a.mov(eax, 0x10 * (i as u32 + 1))?;
+        a.ret()?;
+    }
+    a.set_label(&mut default)?;
+    a.xor(eax, eax)?;
+    a.ret()?;
+    a.set_label(&mut decoy)?;
+    cases.push(default);
+    cases.push(decoy);
+    Ok(cases)
+}
+
+/// Находка 30: число слотов — от константы сравнения (`edx >u 7` — восемь),
+/// и слот `r` — значение сравниваемого `edx = ecx - 5`. Прежде граница
+/// считалась в терминах базы `ecx` (`7 + 5`): на x64 читались 13 слотов от
+/// `table - 20`, и приманки становились `case 0..4`; на x86 селектором был
+/// весь 64-битный слот `rdx`.
+fn offset_jump_table_reads_exactly_the_compared_range(bits: u32) {
+    let base = origin(bits);
+    // Слово таблицы: адрес (x86) или RVA от базы образа за 0x1000 до кода
+    // (x64): RVA не влезает в disp8, и оба прохода сборки кодируют одинаково.
+    let word = |ip: u64| if bits == 32 { ip as u32 } else { (ip - (base - 0x1000)) as u32 };
+    let mut a = CodeAssembler::new(bits).unwrap();
+    let labels = offset_table_switch(&mut a, bits, 0x1_0000).unwrap();
+    a.dd(&[0; 13]).unwrap();
+    let r = a.assemble_options(base, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+    let ip: Vec<u64> = labels.iter().map(|l| r.label_ip(l).unwrap()).collect();
+    let table = word(ip[9]) + 20;
+    let mut words = vec![word(ip[7]); 5];
+    words.extend(ip[..8].iter().map(|&x| word(x)));
+    let emit = move |a: &mut CodeAssembler| {
+        offset_table_switch(a, bits, table)?;
+        a.dd(&words)
+    };
+    let mut a = CodeAssembler::new(bits).unwrap();
+    emit(&mut a).unwrap();
+    let code = Slice { base, bytes: a.assemble(base).unwrap() };
+    let ssa = build(bits, emit);
+    let (high, st, _) = pipeline(&ssa, bits, Some(&code));
+
+    // Ключ и начало первого блока руки. Ключи — восемь подряд (значения
+    // `edx` 0..=7 или `ecx` 5..=12, смотря что стало селектором), и ключ `k`
+    // ведёт в руку номер `k - первый`, а не в приманку.
+    let arms: Vec<(i64, u64)> = st
+        .regions
+        .iter()
+        .filter_map(|r| match r {
+            Region::Switch { cases, .. } => Some(cases),
+            _ => None,
+        })
+        .flatten()
+        .flat_map(|(arm, body)| {
+            let start = first_leaf(&st, *body).map_or(0, |b| high.block(b).expect("блок").start);
+            let ks: Vec<i64> = match arm {
+                SwitchArm::Dense(v) => vec![*v],
+                SwitchArm::Range { lo, hi } => (*lo..=*hi).collect(),
+                SwitchArm::Cluster(xs) => xs.clone(),
+            };
+            ks.into_iter().map(move |k| (k, start))
+        })
+        .collect();
+    assert_eq!(arms.len(), 8, "x{bits}: восемь слотов, не 13: {arms:x?}\n{st:#?}");
+    let first = arms.iter().map(|&(k, _)| k).min().unwrap();
+    for &(k, start) in &arms {
+        let i = usize::try_from(k - first).unwrap();
+        assert!(i < 8, "x{bits}: ключ {k} вне восьми: {arms:x?}");
+        assert_eq!(start, ip[i], "x{bits}: case {k}: рука {start:#x}, ждали {:#x}", ip[i]);
+    }
+    // C: селектор — 32-битное сравниваемое значение, не слот регистра.
+    let d = emit_c(&high, &st, &signature(&Abi::for_bits(bits)), ssa.entry_addr, bits, None);
+    assert!(d.text.contains("switch ("), "{}", d.text);
+
+    let image = ImageMap::from_segments(vec![Segment {
+        base: code.base,
+        bytes: code.bytes.clone().into(),
+        writable: false,
+    }]);
+    let eax_slot = Varnode::reg(0, 4);
+    for x in (0u64..=16).chain([0xffff_ffff, 0x8000_0005, 0x1_0000_0006]) {
+        let mut s = states()[0].clone();
+        s.gp[1] = x;
+        s.gp[9] = 0;
+        let mut m_ssa = seed_machine(&s, bits, Some(&image));
+        let mut m_tree = seed_machine(&s, bits, Some(&image));
+        let a = m_ssa.run_ssa(&ssa, ssa.entry_addr, ssa.end, oracle2::FUEL);
+        let b = eval_structure(&mut m_tree, &st, &high, ssa.entry_addr, ssa.end);
+        assert_eq!(a, b, "x{bits} ecx={x:#x}: исход SSA {a:?}, дерево {b:?}");
+        let (p, q) = (m_ssa.read(&eax_slot).unwrap(), m_tree.read(&eax_slot).unwrap());
+        assert_eq!(p, q, "x{bits} ecx={x:#x}: eax SSA {p:#x}, дерево {q:#x}\n{st:#?}");
+    }
+}
+
+#[test]
+fn an_offset_jump_table_reads_exactly_the_compared_range_x86() {
+    offset_jump_table_reads_exactly_the_compared_range(32);
+}
+
+#[test]
+fn an_offset_jump_table_reads_exactly_the_compared_range_x64() {
+    offset_jump_table_reads_exactly_the_compared_range(64);
+}
+
+/// Первый лист региона (обход в глубину).
+fn first_leaf(st: &Structured, id: vect_decomp::RegionId) -> Option<vect_ir::BlockId> {
+    match st.region(id) {
+        Region::Leaf(b) => Some(*b),
+        Region::Seq(xs) => xs.iter().find_map(|&x| first_leaf(st, x)),
+        _ => None,
+    }
+}
+
+/// Охрана `cl >u 7`, переход `jmp [ecx*4 + table]`; с `zext` перед ней —
+/// `movzx ecx, cl`. `labels`: восемь рук, `default`, начало таблицы.
+fn low_byte_table_switch(
+    a: &mut CodeAssembler,
+    table: u32,
+    zext: bool,
+) -> Result<Vec<CodeLabel>, IcedError> {
+    let mut cases: Vec<CodeLabel> = (0..8).map(|_| a.create_label()).collect();
+    let mut default = a.create_label();
+    let mut tbl = a.create_label();
+    if zext {
+        a.movzx(ecx, cl)?;
+    }
+    a.cmp(cl, 7u32)?;
+    a.ja(default)?;
+    a.jmp(dword_ptr(ecx * 4 + table))?;
+    for (i, c) in cases.iter_mut().enumerate() {
+        a.set_label(c)?;
+        a.mov(eax, 0x10 * (i as u32 + 1))?;
+        a.ret()?;
+    }
+    a.set_label(&mut default)?;
+    a.xor(eax, eax)?;
+    a.ret()?;
+    a.set_label(&mut tbl)?;
+    cases.push(default);
+    cases.push(tbl);
+    Ok(cases)
+}
+
+/// Индекс слота обязан быть тем значением, что проверила охрана. `cl >u 7`
+/// ограничивает младший байт, а `jmp [ecx*4 + table]` берёт весь `ecx`:
+/// при `ecx = 0x103` процессор читает слот далеко за таблицей, и `switch
+/// ((uint8_t)ecx)` с `case 3` — неправда; таблицы нет. После `movzx ecx,
+/// cl` старшие байты — доказанно нули, и это та же таблица.
+#[test]
+fn a_table_indexed_by_more_than_the_guarded_byte_is_not_a_switch() {
+    for zext in [false, true] {
+        let base = origin(32);
+        let mut a = CodeAssembler::new(32).unwrap();
+        let labels = low_byte_table_switch(&mut a, 0x1_0000, zext).unwrap();
+        a.dd(&[0; 8]).unwrap();
+        let r =
+            a.assemble_options(base, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+        let ip: Vec<u32> = labels.iter().map(|l| r.label_ip(l).unwrap() as u32).collect();
+        let (table, slots) = (ip[9], ip[..8].to_vec());
+        let emit = move |a: &mut CodeAssembler| {
+            low_byte_table_switch(a, table, zext)?;
+            a.dd(&slots)
+        };
+        let mut a = CodeAssembler::new(32).unwrap();
+        emit(&mut a).unwrap();
+        let code = Slice { base, bytes: a.assemble(base).unwrap() };
+        let ssa = build(32, emit);
+        let (_, st, _) = pipeline(&ssa, 32, Some(&code));
+        let switches: Vec<usize> = st
+            .regions
+            .iter()
+            .filter_map(|r| match r {
+                Region::Switch { cases, .. } => Some(cases.len()),
+                _ => None,
+            })
+            .collect();
+        if zext {
+            assert_eq!(switches, vec![8], "movzx: таблица из восьми рук\n{st:#?}");
+        } else {
+            assert!(switches.is_empty(), "индекс шире охраны — не switch: {switches:?}\n{st:#?}");
+        }
+    }
 }

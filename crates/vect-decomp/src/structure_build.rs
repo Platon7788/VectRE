@@ -21,6 +21,8 @@ use crate::budget::{Budget, Meter};
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::high::{AliasClass, ExprId, ExprKind, HighBlock, HighFunc, Stmt, VarId, VarOrigin};
 use crate::structure::{Label, Region, RegionId, Structured, SwitchArm};
+use crate::structure_eval::expr_signed;
+use crate::switch_sel::{Chain, Cmp, Rel, case_key, mask, sign_ext};
 
 /// Deopt §4.1.1: пустой блок и константный `cbranch` схлопываются в ребро.
 /// High после прохода даёт тот же 2′ (смысл не меняется).
@@ -552,6 +554,9 @@ enum Fin {
 
 struct SwitchShape {
     val: ExprId,
+    /// Сравниваемое выражение первого звена, как оно стоит в условии, —
+    /// для классификации диспетчера ([`Builder::dispatcher_kind`]).
+    raw: ExprId,
     chain: Vec<BlockId>,
     cases: Vec<(SwitchArm, BlockId)>,
     /// Cmp-tree blocks after the head that High executed before this arm.
@@ -599,6 +604,8 @@ struct Builder<'a> {
     ssa_view: std::cell::OnceCell<SsaView<'a>>,
     /// [`Self::ktrue`] — лениво.
     ktrue: std::cell::OnceCell<Option<ExprId>>,
+    /// φ-переменные по блоку их φ ([`HighFunc::phi_blocks`]) — лениво.
+    phi_at: std::cell::OnceCell<FxHashMap<BlockId, Vec<VarId>>>,
 }
 
 impl<'a> Builder<'a> {
@@ -650,6 +657,7 @@ impl<'a> Builder<'a> {
             var_defs: std::cell::OnceCell::new(),
             ssa_view: std::cell::OnceCell::new(),
             ktrue: std::cell::OnceCell::new(),
+            phi_at: std::cell::OnceCell::new(),
         }
     }
 
@@ -1536,51 +1544,88 @@ impl<'a> Builder<'a> {
         self.discover_cmp_switch(id)
     }
 
+    /// φ-переменные, чей φ стоит на входе блока `id` (см. [`Chain::enter`]).
+    fn phis_at(&self, id: BlockId) -> &[VarId] {
+        self.phi_at
+            .get_or_init(|| {
+                let mut m: FxHashMap<BlockId, Vec<VarId>> = FxHashMap::default();
+                for &(v, b) in &self.high.phi_blocks {
+                    m.entry(b).or_default().push(v);
+                }
+                m
+            })
+            .get(&id)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Войти в блок цепочки: φ и операторы до терминатора.
+    fn enter_chain(&self, chain: &mut Chain, id: BlockId) {
+        let stmts = &self.block(id).stmts;
+        let end = stmts.iter().rposition(is_terminator).unwrap_or(stmts.len());
+        chain.enter(self.high, &stmts[..end], self.phis_at(id));
+    }
+
+    /// Селектор `switch` и сдвиг ключей: лист, если сравниваемое — `лист −
+    /// off` без обёрток (ключ `r` становится `r + off`), иначе само
+    /// сравниваемое выражение. Ключ в представлении [`case_key`].
+    fn switch_selector(&self, cmp: &Cmp) -> (ExprId, impl Fn(u64) -> i64 + use<>) {
+        let (val, shift) = match cmp.sel.plain_leaf() {
+            Some(leaf) => (leaf, cmp.sel.off),
+            None => (cmp.raw, 0),
+        };
+        let width = cmp.sel.width;
+        let signed = expr_signed(self.high, val);
+        (val, move |r: u64| case_key(r.wrapping_add(shift), width, signed))
+    }
+
+    /// Таблица переходов за охраной диапазона: `raw ◇ k` отсекает всё, кроме
+    /// `raw ∈ 0..=hi`, и слот `r` таблицы — значение самого `raw` (RV-H,
+    /// находка 30). Связь сравнения и индекса — в SSA: сравниваемое
+    /// значение условия перехода и индекс адреса слота раскладываются в одни
+    /// и те же термы ([`SelTerms`]); иначе это не доказанная таблица.
     fn discover_table_switch(&self, id: BlockId) -> Option<SwitchShape> {
         let ssa = self.ssa?;
         let code = self.code?;
         let cond = self.cond_of(id)?;
-        let env = FxHashMap::default();
-        let cmp = parse_cmp(self.high, cond, &env)?;
-        let (base, bound, out_is_taken) = match cmp {
-            CmpKind::UGt { raw, bound, .. } => (raw, bound, true),
-            CmpKind::UGe { raw, bound, .. } => (raw, bound.saturating_sub(1), true),
-            CmpKind::ULt { raw, bound, .. } => (raw, bound.saturating_sub(1), false),
-            CmpKind::ULe { raw, bound, .. } => (raw, bound, false),
-            _ => return None,
-        };
-        if bound < 0 || bound >= MAX_SWITCH_SLOTS as i64 {
+        let mut chain = Chain::default();
+        self.enter_chain(&mut chain, id);
+        let cmp = chain.parse(self.high, cond)?;
+        let (hi, out_is_taken) = cmp.in_range()?;
+        if hi >= MAX_SWITCH_SLOTS as u64 {
             return None;
         }
-        let nslots = usize::try_from(bound + 1).ok()?;
+        let nslots = usize::try_from(hi).ok()? + 1;
         let taken = self.taken_of(id)?;
         let fall = match terminator(self.block(id)) {
             Some(Stmt::Branch { fall: Some(f), .. }) => follow(self.high, *f),
             _ => return None,
         };
         let (default, table_blk) = if out_is_taken { (taken, fall) } else { (fall, taken) };
-        let table_start = self.block(table_blk).start;
         let view = self.ssa_view(ssa);
-        let ssa_blk = view.block_at(table_start)?;
-        let slots = read_jump_table(view, code, ssa_blk, nslots)?;
+        let head_ssa = view.block_at(self.block(id).start)?;
+        let sel = ssa_selector(view, head_ssa, hi, cmp.sel.width)?;
+        let ssa_blk = view.block_at(self.block(table_blk).start)?;
+        let sel = with_load_aliases(view, sel, head_ssa, ssa_blk);
+        let slots = read_jump_table(view, code, ssa_blk, &sel, nslots)?;
         // DEC-17: граница таблицы доказана сравнением, но само сравнение
         // может быть неверно прочитано (или таблица — чужие данные): первая
         // цель вне исполняемой секции обрывает таблицу — дальше не адреса.
         // Диапазон функции как граница не годится: тела `case`, до которых
         // CFG не дошёл (переход по `BranchInd` он не прослеживает), лежат вне
         // её блоков законно.
-        let slots: Vec<(i64, u64)> =
+        let slots: Vec<(u64, u64)> =
             slots.into_iter().take_while(|&(_, addr)| code.is_executable(addr)).collect();
         if slots.len() < 2 {
             return None;
         }
+        let (val, key) = self.switch_selector(&cmp);
         let mut pairs: Vec<(i64, BlockId)> = Vec::new();
         let mut missing: Vec<(i64, u64)> = Vec::new();
-        for (i, addr) in slots {
+        for (r, addr) in slots {
             if let Some(b) = self.block_at(addr) {
-                pairs.push((i, follow(self.high, b)));
+                pairs.push((key(r), follow(self.high, b)));
             } else {
-                missing.push((i, addr));
+                missing.push((key(r), addr));
             }
         }
         let cases = coalesce_arms(pairs);
@@ -1591,7 +1636,8 @@ impl<'a> Builder<'a> {
         let join = self.switch_join(id, &cases, Some(default));
         let prefixes = vec![Vec::new(); cases.len()];
         Some(SwitchShape {
-            val: base,
+            val,
+            raw: cmp.raw,
             chain: vec![id, table_blk],
             cases,
             prefixes,
@@ -1601,31 +1647,40 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// Цепочка сравнений одного значения с константами (RV-H, находка 25).
+    /// Звено входит в цепочку, только если сравнивает то же значение, что
+    /// первое ([`Sel::same_value`]: обёртки, ширина, версии переменных и
+    /// эпоха памяти). Первым звеном может быть охрана диапазона: сравнения,
+    /// которые она делает невозможными, рук не дают; её `default` обязан
+    /// совпасть с концом цепочки, а блоки после неё — не менять ничего,
+    /// что видно на пути охраны в `default` (там они не исполняются, а в
+    /// дереве `default` идёт после них). Повтор значения недостижим и руки
+    /// не даёт.
     fn discover_cmp_switch(&self, id: BlockId) -> Option<SwitchShape> {
+        struct Guard {
+            /// Значения охраны (в её собственных терминах), что идут дальше.
+            hi: u64,
+            off: u64,
+            default: BlockId,
+        }
+        let mut chain_state = Chain::default();
         let mut chain = Vec::new();
-        let mut pairs: Vec<(i64, BlockId, usize)> = Vec::new();
-        let mut env: FxHashMap<u32, (ExprId, i64)> = FxHashMap::default();
-        let mut val: Option<ExprId> = None;
-        let mut key: Option<ExprId> = None;
-        // Сдвиг `val` (первого сравниваемого выражения) от базы: значения
-        // `pairs` — в терминах базы (`raw = база − сдвиг`), а `switch`
-        // сравнивает `val`. `add ecx, 3; cmp ecx, 4` давал `case 1` при
-        // `val = ecx + 3` — и дерево всегда уходило в `default`.
-        let mut raw_off = 0i64;
+        let mut pairs: Vec<(u64, BlockId, usize)> = Vec::new();
+        let mut key: Option<Cmp> = None;
+        let mut guard: Option<Guard> = None;
+        let mut taken_vals: FxHashSet<u64> = FxHashSet::default();
         let mut cur = id;
         let mut default = None;
-        let mut guard = 0usize;
-        while guard < 256 {
-            guard += 1;
+        for _ in 0..256 {
             if chain.contains(&cur) {
                 break;
             }
-            self.feed_env(cur, &mut env);
+            self.enter_chain(&mut chain_state, cur);
             let Some(cond) = self.cond_of(cur) else {
                 default = Some(cur);
                 break;
             };
-            let Some(cmp) = parse_cmp(self.high, cond, &env) else {
+            let Some(cmp) = chain_state.parse(self.high, cond) else {
                 default = Some(cur);
                 break;
             };
@@ -1637,43 +1692,37 @@ impl<'a> Builder<'a> {
                     break;
                 }
             };
-            match cmp {
-                CmpKind::Eq { base, value, raw } | CmpKind::Ne { base, value, raw } => {
-                    if let Some(k) = key {
-                        if !expr_eq(self.high, k, base) {
-                            default = Some(cur);
-                            break;
-                        }
-                    } else {
-                        key = Some(base);
-                        val = Some(raw);
-                        raw_off = expr_offset(self.high, raw, &env).1;
-                    }
+            if let Some(k) = &key
+                && !k.sel.same_value(self.high, &cmp.sel)
+            {
+                default = Some(cur);
+                break;
+            }
+            let key_cmp = key.get_or_insert_with(|| cmp.clone());
+            let (w, key_off) = (key_cmp.sel.width, key_cmp.sel.off);
+            let m = mask(w);
+            match cmp.rel {
+                Rel::Eq | Rel::Ne => {
                     chain.push(cur);
-                    let equal_taken = matches!(cmp, CmpKind::Eq { .. });
-                    let (case_t, other) = if equal_taken { (taken, fall) } else { (fall, taken) };
-                    pairs.push((value, case_t, chain.len() - 1));
+                    let (case_t, other) =
+                        if cmp.rel == Rel::Eq { (taken, fall) } else { (fall, taken) };
+                    // v_i = u + off_key − off_i: `v_i == k` ⇔ `u == k − off_key + off_i`.
+                    let u = cmp.k.wrapping_sub(key_off).wrapping_add(cmp.sel.off) & m;
+                    let admitted = guard
+                        .as_ref()
+                        .is_none_or(|g| (u.wrapping_add(key_off).wrapping_sub(g.off) & m) <= g.hi);
+                    if admitted && taken_vals.insert(u) {
+                        pairs.push((u, case_t, chain.len() - 1));
+                    }
                     cur = other;
                 }
-                CmpKind::UGt { base, raw, .. }
-                | CmpKind::UGe { base, raw, .. }
-                | CmpKind::ULt { base, raw, .. }
-                | CmpKind::ULe { base, raw, .. }
-                    if pairs.is_empty() =>
+                Rel::UGt | Rel::UGe | Rel::ULt | Rel::ULe
+                    if pairs.is_empty() && guard.is_none() =>
                 {
-                    if let Some(k) = key {
-                        if !expr_eq(self.high, k, base) {
-                            break;
-                        }
-                    } else {
-                        key = Some(base);
-                        val = Some(raw);
-                        raw_off = expr_offset(self.high, raw, &env).1;
-                    }
+                    let (hi, out_is_taken) = cmp.in_range()?;
                     chain.push(cur);
-                    let out_is_taken = matches!(cmp, CmpKind::UGt { .. } | CmpKind::UGe { .. });
                     let (def, next) = if out_is_taken { (taken, fall) } else { (fall, taken) };
-                    default = Some(def);
+                    guard = Some(Guard { hi, off: cmp.sel.off, default: def });
                     cur = next;
                 }
                 _ => {
@@ -1685,30 +1734,49 @@ impl<'a> Builder<'a> {
         if pairs.len() < 2 {
             return None;
         }
-        let val = val?;
-        if default.is_none() {
-            default = Some(cur);
-        }
-        if raw_off != 0 {
-            for p in &mut pairs {
-                p.0 = p.0.saturating_sub(raw_off);
+        let key_cmp = key?;
+        let default = default.unwrap_or(cur);
+        if let Some(g) = &guard {
+            // Путь охраны в `default` минует блоки цепочки после неё.
+            let quiet = chain.iter().skip(1).all(|&b| self.is_quiet_chain_block(b));
+            if g.default != default || !quiet {
+                return None;
             }
         }
+        let (val, case) = self.switch_selector(&key_cmp);
+        let pairs: Vec<(i64, BlockId, usize)> =
+            pairs.into_iter().map(|(u, b, i)| (case(u), b, i)).collect();
         let (cases, prefixes) = coalesce_arms_prefixed(&chain, pairs);
-        if cases.len() + usize::from(default.is_some()) < 2 {
-            return None;
-        }
+        let default = Some(default);
         let join = self.switch_join(id, &cases, default);
-        Some(SwitchShape { val, chain, cases, prefixes, missing: Vec::new(), default, join })
+        Some(SwitchShape {
+            val,
+            raw: key_cmp.raw,
+            chain,
+            cases,
+            prefixes,
+            missing: Vec::new(),
+            default,
+            join,
+        })
     }
 
-    fn feed_env(&self, id: BlockId, env: &mut FxHashMap<u32, (ExprId, i64)>) {
-        for s in &self.block(id).stmts {
-            if let Stmt::Assign { dst, src, .. } = s {
-                let (base, off) = expr_offset(self.high, *src, env);
-                env.insert(dst.index() as u32, (base, off));
+    /// Блок цепочки, лишний прогон которого не виден: ни записи, ни вызова,
+    /// присваивания — только временным (не регистр на выходе, не параметр,
+    /// не слот кадра), а у временной одно определение — читать её там, где
+    /// блок не исполнялся, некому.
+    fn is_quiet_chain_block(&self, id: BlockId) -> bool {
+        self.block(id).stmts.iter().all(|s| match s {
+            Stmt::Assign { dst, .. } => {
+                matches!(
+                    self.high.vars.get(dst.index()).map(|v| v.origin),
+                    Some(VarOrigin::Scratch)
+                ) && !self.high.phi.get(dst.index()).copied().unwrap_or(true)
+                    && self.defs().assigns(*dst).len() == 1
             }
-        }
+            Stmt::Branch { .. } | Stmt::Return { .. } | Stmt::JumpInd { .. } => true,
+            Stmt::Store { .. } | Stmt::Call { .. } => false,
+        })
     }
 
     fn switch_join(
@@ -2250,9 +2318,9 @@ impl<'a> Builder<'a> {
         if !(in_loop || (table && arms_stop)) {
             return None;
         }
-        if self.flows_from_const(shape.val) || self.is_state_var(shape.val) {
+        if self.flows_from_const(shape.raw) || self.is_state_var(shape.raw) {
             Some(DiagnosticKind::Flattening)
-        } else if self.selector_is_array_load(shape.val) {
+        } else if self.selector_is_array_load(shape.raw) {
             Some(DiagnosticKind::VmDispatcher)
         } else {
             None
@@ -2651,15 +2719,6 @@ const DUP_BASE: u64 = 1 << 17;
 /// вкладывается: `Seq[leaf, хвост]`). Глубже — Opaque и диагностика.
 const MAX_STRUCTURE_DEPTH: u32 = 512;
 
-enum CmpKind {
-    Eq { base: ExprId, value: i64, raw: ExprId },
-    Ne { base: ExprId, value: i64, raw: ExprId },
-    UGt { base: ExprId, bound: i64, raw: ExprId },
-    UGe { base: ExprId, bound: i64, raw: ExprId },
-    ULt { base: ExprId, bound: i64, raw: ExprId },
-    ULe { base: ExprId, bound: i64, raw: ExprId },
-}
-
 fn peel_expr(high: &HighFunc, e: ExprId) -> ExprId {
     peel_expr_in(high, e, &mut EQ_BUDGET.clone())
 }
@@ -2744,108 +2803,6 @@ fn expr_eq_step(high: &HighFunc, a: ExprId, b: ExprId, budget: &mut EqBudget) ->
 fn const_i64(high: &HighFunc, e: ExprId) -> Option<i64> {
     match high.expr(peel_expr(high, e)) {
         ExprKind::Const { value, size } => Some(sign_ext(*value, *size)),
-        _ => None,
-    }
-}
-
-fn sign_ext(value: u64, size: u16) -> i64 {
-    let bits = u32::from(size).saturating_mul(8).min(64);
-    if bits == 0 {
-        0
-    } else if bits == 64 {
-        value as i64
-    } else {
-        let shift = 64 - bits;
-        ((value << shift) as i64) >> shift
-    }
-}
-
-fn expr_offset(high: &HighFunc, e: ExprId, env: &FxHashMap<u32, (ExprId, i64)>) -> (ExprId, i64) {
-    let e = peel_expr(high, e);
-    match high.expr(e) {
-        ExprKind::Var(v) => env.get(&(v.index() as u32)).copied().unwrap_or((e, 0)),
-        ExprKind::Op { code: OpCode::Piece, args, .. } if args.len() == 2 => {
-            expr_offset(high, args[1], env)
-        }
-        ExprKind::Op { code: OpCode::IntSub, args, .. } if args.len() == 2 => {
-            if let Some(k) = const_i64(high, args[1]) {
-                let (b, o) = expr_offset(high, args[0], env);
-                return (b, o.saturating_add(k));
-            }
-            (e, 0)
-        }
-        ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
-            if let Some(k) = const_i64(high, args[1]) {
-                let (b, o) = expr_offset(high, args[0], env);
-                return (b, o.saturating_sub(k));
-            }
-            if let Some(k) = const_i64(high, args[0]) {
-                let (b, o) = expr_offset(high, args[1], env);
-                return (b, o.saturating_sub(k));
-            }
-            (e, 0)
-        }
-        _ => (e, 0),
-    }
-}
-
-fn parse_cmp(
-    high: &HighFunc,
-    cond: ExprId,
-    env: &FxHashMap<u32, (ExprId, i64)>,
-) -> Option<CmpKind> {
-    let cond = peel_expr(high, cond);
-    let ExprKind::Op { code, args, .. } = high.expr(cond) else {
-        return None;
-    };
-    if args.len() != 2 {
-        return None;
-    }
-    let (a, b) = (args[0], args[1]);
-    let pair = |lhs: ExprId, rhs: ExprId| -> Option<(ExprId, i64, ExprId)> {
-        if const_i64(high, rhs).is_some() {
-            let k = const_i64(high, rhs)?;
-            let (base, off) = expr_offset(high, lhs, env);
-            return Some((base, k.saturating_add(off), lhs));
-        }
-        if const_i64(high, lhs).is_some() {
-            let k = const_i64(high, lhs)?;
-            let (base, off) = expr_offset(high, rhs, env);
-            return Some((base, k.saturating_add(off), rhs));
-        }
-        None
-    };
-    match *code {
-        OpCode::IntEqual => {
-            let (base, value, raw) = pair(a, b)?;
-            Some(CmpKind::Eq { base, value, raw })
-        }
-        OpCode::IntNotEqual => {
-            let (base, value, raw) = pair(a, b)?;
-            Some(CmpKind::Ne { base, value, raw })
-        }
-        OpCode::IntLess => {
-            if let Some(k) = const_i64(high, a) {
-                let (base, off) = expr_offset(high, b, env);
-                Some(CmpKind::UGt { base, bound: k.saturating_add(off), raw: b })
-            } else if let Some(k) = const_i64(high, b) {
-                let (base, off) = expr_offset(high, a, env);
-                Some(CmpKind::ULt { base, bound: k.saturating_add(off), raw: a })
-            } else {
-                None
-            }
-        }
-        OpCode::IntLessEqual => {
-            if let Some(k) = const_i64(high, a) {
-                let (base, off) = expr_offset(high, b, env);
-                Some(CmpKind::UGe { base, bound: k.saturating_add(off), raw: b })
-            } else if let Some(k) = const_i64(high, b) {
-                let (base, off) = expr_offset(high, a, env);
-                Some(CmpKind::ULe { base, bound: k.saturating_add(off), raw: a })
-            } else {
-                None
-            }
-        }
         _ => None,
     }
 }
@@ -3025,6 +2982,8 @@ fn read_u64(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u64> {
 struct SsaView<'a> {
     f: &'a SsaFunc,
     defs: Vec<Option<(u32, u32)>>,
+    /// φ по значению: (блок, индекс φ).
+    phis: FxHashMap<ValueId, (u32, u32)>,
     by_start: FxHashMap<u64, usize>,
 }
 
@@ -3032,8 +2991,12 @@ impl<'a> SsaView<'a> {
     fn new(f: &'a SsaFunc) -> Self {
         let mut defs = vec![None; f.values.len()];
         let mut by_start = FxHashMap::default();
+        let mut phis = FxHashMap::default();
         for (bi, b) in f.blocks.iter().enumerate() {
             by_start.entry(b.start).or_insert(bi);
+            for (pi, p) in b.phis.iter().enumerate() {
+                phis.entry(p.output).or_insert((bi as u32, pi as u32));
+            }
             for (oi, op) in b.ops.iter().enumerate() {
                 if let Some(slot) = op.output.and_then(|o| defs.get_mut(o.index())) {
                     // Первое определение, как у прежнего поиска `find`.
@@ -3043,7 +3006,12 @@ impl<'a> SsaView<'a> {
                 }
             }
         }
-        SsaView { f, defs, by_start }
+        SsaView { f, defs, phis, by_start }
+    }
+
+    fn phi(&self, v: ValueId) -> Option<&'a vect_ir::Phi> {
+        let &(bi, pi) = self.phis.get(&v)?;
+        self.f.blocks.get(bi as usize)?.phis.get(pi as usize)
     }
 
     fn def(&self, v: ValueId) -> Option<&'a SsaOp> {
@@ -3102,55 +3070,72 @@ struct FlatBudget {
 const FLAT_NODES: u32 = 256;
 const FLAT_DEPTH: u32 = 64;
 
-fn flatten(ssa: &SsaView, v: ValueId, terms: &mut Vec<(ValueId, i64)>, k: &mut i64) {
+/// Разложить `v` в `Σ coeff·term + k` по модулю 2^64. Значение с той же
+/// канонической формой ([`Canon`]), что сравниваемое охраной (`sel`), не
+/// раскладывается: это терм `sel.id` — так индекс слота связывается со
+/// сравнением.
+fn flatten(ssa: &SsaView, v: ValueId, sel: &SelKey, terms: &mut Vec<(ValueId, i64)>, k: &mut i64) {
     let mut budget = FlatBudget { nodes: FLAT_NODES, depth: 0 };
-    flatten_value(ssa, v, 1, terms, k, &mut budget);
+    flatten_value(ssa, v, sel, 1, terms, k, &mut budget);
 }
 
 fn flatten_term(
     ssa: &SsaView,
     op: &Operand,
+    sel: &SelKey,
     coeff: i64,
     terms: &mut Vec<(ValueId, i64)>,
     k: &mut i64,
     budget: &mut FlatBudget,
 ) {
     match *op {
-        Operand::Const { value, .. } => *k = k.saturating_add(coeff.saturating_mul(value as i64)),
-        Operand::Value(v) => flatten_value(ssa, v, coeff, terms, k, budget),
+        Operand::Const { value, size } => {
+            *k = k.wrapping_add(coeff.wrapping_mul(sign_ext(value, size)));
+        }
+        Operand::Value(v) => flatten_value(ssa, v, sel, coeff, terms, k, budget),
     }
 }
 
 fn flatten_value(
     ssa: &SsaView,
     v: ValueId,
+    sel: &SelKey,
     coeff: i64,
     terms: &mut Vec<(ValueId, i64)>,
     k: &mut i64,
     budget: &mut FlatBudget,
 ) {
     let v = skip_copy(ssa, v);
-    let open = budget.nodes > 0 && budget.depth < FLAT_DEPTH;
-    if open && let Some(op) = ssa.def(v) {
-        budget.nodes -= 1;
-        budget.depth += 1;
-        let done = flatten_op(ssa, op, coeff, terms, k, budget);
-        budget.depth -= 1;
-        if done {
-            return;
+    let v = if sel_matches(ssa, sel, v) {
+        sel.id
+    } else {
+        let open = budget.nodes > 0 && budget.depth < FLAT_DEPTH;
+        if open && let Some(op) = ssa.def(v) {
+            budget.nodes -= 1;
+            budget.depth += 1;
+            let done = flatten_op(ssa, op, sel, coeff, terms, k, budget);
+            budget.depth -= 1;
+            if done {
+                return;
+            }
         }
-    }
+        v
+    };
     if let Some(t) = terms.iter_mut().find(|(id, _)| *id == v) {
-        t.1 = t.1.saturating_add(coeff);
+        t.1 = t.1.wrapping_add(coeff);
     } else {
         terms.push((v, coeff));
     }
 }
 
 /// Разложить операцию `op`; `false` — не линейная, значение остаётся термом.
+/// Расширение и сужение к младшим байтам — как тождество: индекс слота
+/// в границах охраны мал, и они его не меняют; сужение со смещением —
+/// другое значение, терм.
 fn flatten_op(
     ssa: &SsaView,
     op: &SsaOp,
+    sel: &SelKey,
     coeff: i64,
     terms: &mut Vec<(ValueId, i64)>,
     k: &mut i64,
@@ -3158,50 +3143,82 @@ fn flatten_op(
 ) -> bool {
     match op.code {
         OpCode::IntAdd if op.inputs.len() == 2 => {
-            flatten_term(ssa, &op.inputs[0], coeff, terms, k, budget);
-            flatten_term(ssa, &op.inputs[1], coeff, terms, k, budget);
+            flatten_term(ssa, &op.inputs[0], sel, coeff, terms, k, budget);
+            flatten_term(ssa, &op.inputs[1], sel, coeff, terms, k, budget);
             true
         }
         OpCode::IntSub if op.inputs.len() == 2 => {
-            flatten_term(ssa, &op.inputs[0], coeff, terms, k, budget);
-            flatten_term(ssa, &op.inputs[1], -coeff, terms, k, budget);
+            flatten_term(ssa, &op.inputs[0], sel, coeff, terms, k, budget);
+            flatten_term(ssa, &op.inputs[1], sel, coeff.wrapping_neg(), terms, k, budget);
             true
         }
         OpCode::IntMult if op.inputs.len() == 2 => {
-            if let Some(c) = operand_const(ssa, &op.inputs[1]) {
-                flatten_term(ssa, &op.inputs[0], coeff.saturating_mul(c as i64), terms, k, budget);
-                return true;
-            }
-            if let Some(c) = operand_const(ssa, &op.inputs[0]) {
-                flatten_term(ssa, &op.inputs[1], coeff.saturating_mul(c as i64), terms, k, budget);
-                return true;
+            for (c, x) in [(1, 0), (0, 1)] {
+                if let Some(m) = operand_const(ssa, &op.inputs[c]) {
+                    let coeff = coeff.wrapping_mul(m as i64);
+                    flatten_term(ssa, &op.inputs[x], sel, coeff, terms, k, budget);
+                    return true;
+                }
             }
             false
         }
-        OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece | OpCode::Copy
-            if !op.inputs.is_empty() =>
-        {
-            flatten_term(ssa, &op.inputs[0], coeff, terms, k, budget);
+        OpCode::SubPiece if op.inputs.len() == 2 => {
+            if operand_const(ssa, &op.inputs[1]) != Some(0) {
+                return false;
+            }
+            // Младшие байты `Piece(hi, lo)` или расширения шириной своего
+            // аргумента — сам аргумент (точно, старшая часть не входит).
+            let w = op.output.map_or(0, |o| value_size(ssa, o));
+            let inner = match op.inputs[0] {
+                Operand::Value(x) => ssa.def(skip_copy(ssa, x)).and_then(|d| match d.code {
+                    OpCode::Piece if d.inputs.len() == 2 => d.inputs.get(1),
+                    OpCode::IntZExt | OpCode::IntSExt if d.inputs.len() == 1 => d.inputs.first(),
+                    _ => None,
+                }),
+                Operand::Const { .. } => None,
+            };
+            match inner {
+                Some(i @ Operand::Value(y)) if value_size(ssa, skip_copy(ssa, *y)) == w => {
+                    flatten_term(ssa, i, sel, coeff, terms, k, budget);
+                }
+                _ => flatten_term(ssa, &op.inputs[0], sel, coeff, terms, k, budget),
+            }
+            true
+        }
+        OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy if op.inputs.len() == 1 => {
+            flatten_term(ssa, &op.inputs[0], sel, coeff, terms, k, budget);
             true
         }
         _ => false,
     }
 }
 
+fn value_size(ssa: &SsaView, v: ValueId) -> u16 {
+    ssa.f.values.get(v.index()).map_or(0, |d| d.size)
+}
+
+/// Значение, прочитанное `Load` (сквозь расширения, `Copy` и сужение к
+/// младшим байтам): адрес и ширина чтения. Сужение со смещением — не то же
+/// чтение.
 fn as_load(ssa: &SsaView, v: ValueId) -> Option<(ValueId, u16)> {
     let mut v = skip_copy(ssa, v);
     for _ in 0..4 {
         let Some(op) = ssa.def(v) else { break };
-        if matches!(op.code, OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece | OpCode::Copy)
-            && let Some(Operand::Value(u)) = op.inputs.first()
-        {
+        let through = match op.code {
+            OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy => op.inputs.len() == 1,
+            OpCode::SubPiece => {
+                op.inputs.len() == 2 && operand_const(ssa, &op.inputs[1]) == Some(0)
+            }
+            _ => false,
+        };
+        if through && let Some(Operand::Value(u)) = op.inputs.first() {
             v = skip_copy(ssa, *u);
             continue;
         }
         if op.code == OpCode::Load
             && let Some(Operand::Value(addr)) = op.inputs.first()
         {
-            let size = ssa.f.values[op.output.unwrap_or(v).index()].size;
+            let size = value_size(ssa, op.output.unwrap_or(v));
             return Some((skip_copy(ssa, *addr), size));
         }
         break;
@@ -3209,27 +3226,296 @@ fn as_load(ssa: &SsaView, v: ValueId) -> Option<(ValueId, u16)> {
     None
 }
 
-/// Младшая половина регистра x86: `Piece(hi, lo)` → `lo` (32-битная запись
-/// в 64-битный слот), до четырёх раз.
+/// Младшая половина регистра x86: `Piece(0, lo)` → `lo` (запись младшей
+/// части в обнулённый регистр), до четырёх раз. Старшая половина не ноль —
+/// значение не равно младшей.
 fn low_half(ssa: &SsaView, mut v: ValueId) -> ValueId {
     for _ in 0..4 {
         match ssa.def(v) {
-            Some(op) if op.code == OpCode::Piece => match op.inputs.get(1) {
-                Some(Operand::Value(lo)) => v = *lo,
-                _ => break,
-            },
+            Some(op)
+                if op.code == OpCode::Piece
+                    && op.inputs.first().and_then(|hi| operand_const(ssa, hi)) == Some(0) =>
+            {
+                match op.inputs.get(1) {
+                    Some(Operand::Value(lo)) => v = skip_copy(ssa, *lo),
+                    _ => break,
+                }
+            }
             _ => break,
         }
     }
     v
 }
 
+/// Каноническая форма значения с точностью до точных тождеств той же
+/// ширины `w`: `Copy`; `SubPiece(x, 0):w` — младшие `w` байт `x`, а они
+/// сквозь `Piece(hi, lo)` с `lo` не уже `w` и расширение аргумента не уже
+/// `w` — младшие байты аргумента; ровно `w` байт — само значение. Что не
+/// свелось — пара (источник, ширина): два `SubPiece(rcx, 0):4` в разных
+/// блоках — одно значение.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Canon {
+    Val(ValueId),
+    Low(ValueId, u16),
+}
+
+fn canon(ssa: &SsaView, v: ValueId) -> Canon {
+    let w = value_size(ssa, v);
+    let mut cur = skip_copy(ssa, v);
+    'value: for _ in 0..8 {
+        let Some(op) = ssa.def(cur) else { break };
+        if op.code != OpCode::SubPiece
+            || op.inputs.len() != 2
+            || operand_const(ssa, &op.inputs[1]) != Some(0)
+        {
+            break;
+        }
+        let Some(Operand::Value(x)) = op.inputs.first() else { break };
+        // Младшие `w` байт `x`: сквозь `Piece(hi, lo)` с `lo` не уже `w`
+        // и расширение не уже `w` — к младшим байтам их аргумента.
+        let mut x = skip_copy(ssa, *x);
+        for _ in 0..8 {
+            if value_size(ssa, x) == w {
+                cur = x;
+                continue 'value;
+            }
+            let inner = ssa.def(x).and_then(|d| match d.code {
+                OpCode::IntZExt | OpCode::IntSExt if d.inputs.len() == 1 => d.inputs.first(),
+                OpCode::Piece if d.inputs.len() == 2 => d.inputs.get(1),
+                _ => None,
+            });
+            match inner {
+                Some(Operand::Value(y)) if value_size(ssa, skip_copy(ssa, *y)) >= w => {
+                    x = skip_copy(ssa, *y);
+                }
+                _ => return Canon::Low(x, w),
+            }
+        }
+        return Canon::Low(x, w);
+    }
+    Canon::Val(cur)
+}
+
+/// Сравниваемое значение охраны в SSA: его канонические формы (сама и —
+/// если это чтение памяти — повторные чтения того же адреса, между которыми
+/// память не менялась, [`with_load_aliases`]) и терм, которым оно входит в
+/// разложение адреса слота.
+#[derive(Clone, Debug)]
+struct SelKey {
+    canons: Vec<Canon>,
+    id: ValueId,
+}
+
+/// Значение `v` — сравниваемое охраной: та же каноническая форма, или
+/// охрана сравнивает младшие `w` байт `x`, а `v` — весь `x`, у которого
+/// старшие байты доказанно нули ([`high_zero`]).
+fn sel_matches(ssa: &SsaView, sel: &SelKey, v: ValueId) -> bool {
+    let c = canon(ssa, v);
+    sel.canons.iter().any(|&s| {
+        s == c
+            || matches!((s, c), (Canon::Low(x, w), Canon::Val(y))
+                if x == y && high_zero(ssa, x, w, &mut FxHashSet::default()))
+    })
+}
+
+/// Старшие байты `v` выше младших `w` — нули на любом пути: расширение нулём
+/// из не шире `w`, константа, `x & m` с узкой маской-константой, φ из таких
+/// (цикл φ сам по себе нулей не портит — ответ по наибольшей неподвижной
+/// точке; любая неудача — сразу `false` всего ответа).
+fn high_zero(ssa: &SsaView, v: ValueId, w: u16, seen: &mut FxHashSet<ValueId>) -> bool {
+    let v = skip_copy(ssa, v);
+    if value_size(ssa, v) <= w {
+        return true;
+    }
+    if !seen.insert(v) {
+        return true;
+    }
+    if seen.len() > 64 {
+        return false;
+    }
+    let operand = |o: &Operand, seen: &mut FxHashSet<ValueId>| match *o {
+        Operand::Const { value, .. } => value & !mask(w) == 0,
+        Operand::Value(x) => high_zero(ssa, x, w, seen),
+    };
+    if let Some(p) = ssa.phi(v) {
+        return p.args.iter().all(|&(_, a)| high_zero(ssa, a, w, seen));
+    }
+    let Some(op) = ssa.def(v) else { return false };
+    match op.code {
+        OpCode::IntZExt | OpCode::Copy if op.inputs.len() == 1 => operand(&op.inputs[0], seen),
+        // Только маска-константа: неудачная ветка оставила бы в `seen`
+        // значения, которые дальше сочлись бы за «нули».
+        OpCode::IntAnd if op.inputs.len() == 2 => op.inputs.iter().any(|i| {
+            matches!(*i, Operand::Const { value, .. } if value & !mask(w) == 0)
+                || operand_const(ssa, i).is_some_and(|m| m & !mask(w) == 0)
+        }),
+        _ => false,
+    }
+}
+
+/// Одно и то же значение по построению: тот же `ValueId` (сквозь `Copy`)
+/// или одна и та же чистая операция той же ширины над равными входами
+/// (x86 /Od пересчитывает `ebp - 4` перед каждым чтением слота). Чтение
+/// памяти равно только самому себе.
+fn ssa_value_eq(ssa: &SsaView, a: ValueId, b: ValueId, depth: u32) -> bool {
+    let (a, b) = (skip_copy(ssa, a), skip_copy(ssa, b));
+    if a == b {
+        return true;
+    }
+    if depth >= 8 || value_size(ssa, a) != value_size(ssa, b) {
+        return false;
+    }
+    let (Some(x), Some(y)) = (ssa.def(a), ssa.def(b)) else { return false };
+    let pure = matches!(
+        x.code,
+        OpCode::IntAdd
+            | OpCode::IntSub
+            | OpCode::IntMult
+            | OpCode::IntAnd
+            | OpCode::IntOr
+            | OpCode::IntXor
+            | OpCode::IntLeft
+            | OpCode::IntZExt
+            | OpCode::IntSExt
+            | OpCode::SubPiece
+            | OpCode::Piece
+    );
+    pure && x.code == y.code
+        && x.inputs.len() == y.inputs.len()
+        && x.inputs.iter().zip(&y.inputs).all(|(p, q)| match (p, q) {
+            (Operand::Const { value: u, size: s }, Operand::Const { value: v, size: z }) => {
+                s == z && u & mask(*s) == v & mask(*z)
+            }
+            (Operand::Value(u), Operand::Value(v)) => ssa_value_eq(ssa, *u, *v, depth + 1),
+            _ => false,
+        })
+}
+
+/// Операция может менять память.
+fn clobbers_memory(op: &SsaOp) -> bool {
+    matches!(op.code, OpCode::Store | OpCode::Call | OpCode::CallInd | OpCode::Intrinsic(_))
+}
+
+/// Сравниваемое — чтение `Load(addr)` в блоке охраны: повторное чтение того
+/// же адреса той же ширины в блоке таблицы (его единственный
+/// предшественник — охрана), если между ними нет записи, вызова и
+/// интринсика, — то же значение (/Od: `cmp dword [rsp+x], k; ja; movsxd rax,
+/// dword [rsp+x]`).
+fn with_load_aliases(
+    ssa: &SsaView,
+    mut sel: SelKey,
+    head: &vect_ir::SsaBlock,
+    table: &vect_ir::SsaBlock,
+) -> SelKey {
+    let Some(&first) = sel.canons.first() else { return sel };
+    let base = match first {
+        Canon::Val(v) | Canon::Low(v, _) => v,
+    };
+    let Some(ld) = ssa.def(base).filter(|o| o.code == OpCode::Load) else { return sel };
+    let Some(Operand::Value(addr)) = ld.inputs.first() else { return sel };
+    let addr = *addr;
+    let size = value_size(ssa, base);
+    let Some(at) = head.ops.iter().position(|o| o.output == Some(base)) else { return sel };
+    if head.ops[at + 1..].iter().any(clobbers_memory) || table.preds[..] != [head.id] {
+        return sel;
+    }
+    for op in &table.ops {
+        if clobbers_memory(op) {
+            break;
+        }
+        if op.code == OpCode::Load
+            && let (Some(out), Some(Operand::Value(a))) = (op.output, op.inputs.first())
+            && ssa_value_eq(ssa, *a, addr, 0)
+            && value_size(ssa, out) == size
+        {
+            sel.canons.push(match first {
+                Canon::Val(_) => Canon::Val(out),
+                Canon::Low(_, w) => Canon::Low(out, w),
+            });
+        }
+    }
+    sel
+}
+
+/// Сравниваемое значение охраны диапазона в SSA: условие последнего
+/// `CBranch` блока `head` сквозь булевы `Copy`/`BoolNot`/`BoolOr`/`BoolAnd`
+/// сводится к беззнаковым сравнениям одного и того же значения ширины
+/// `width` с константой `hi` или `hi + 1` (флаги `cmp` до свёртки или
+/// свёрнутое условие). Ответ — это значение с его точными тождествами.
+fn ssa_selector(ssa: &SsaView, head: &vect_ir::SsaBlock, hi: u64, width: u16) -> Option<SelKey> {
+    let br = head.ops.iter().rev().find(|o| o.code == OpCode::CBranch)?;
+    let Some(Operand::Value(cond)) = br.inputs.get(1) else {
+        return None;
+    };
+    // Байтовый селектор со знаковым расширением на пути к адресу слота:
+    // ключ от 128 и выше стал бы отрицательным индексом.
+    if width == 1 && hi >= 0x80 {
+        return None;
+    }
+    let mut stack = vec![*cond];
+    let mut seen: FxHashSet<ValueId> = FxHashSet::default();
+    let mut found: Option<ValueId> = None;
+    while let Some(v) = stack.pop() {
+        let v = skip_copy(ssa, v);
+        if !seen.insert(v) || seen.len() > 64 {
+            if seen.len() > 64 {
+                return None;
+            }
+            continue;
+        }
+        let Some(op) = ssa.def(v) else { continue };
+        match op.code {
+            OpCode::Copy | OpCode::BoolNot | OpCode::BoolOr | OpCode::BoolAnd => {
+                stack.extend(op.inputs.iter().filter_map(|i| match i {
+                    Operand::Value(x) => Some(*x),
+                    Operand::Const { .. } => None,
+                }));
+            }
+            OpCode::IntLess | OpCode::IntLessEqual if op.inputs.len() == 2 => {
+                let (a, b) = (&op.inputs[0], &op.inputs[1]);
+                let (x, c) = match (operand_const(ssa, a), operand_const(ssa, b)) {
+                    (None, Some(c)) => (a, c),
+                    (Some(c), None) => (b, c),
+                    _ => continue,
+                };
+                let Operand::Value(x) = *x else { continue };
+                let x = skip_copy(ssa, x);
+                let c = c & mask(width);
+                if value_size(ssa, x) != width || (c != hi && Some(c) != hi.checked_add(1)) {
+                    return None;
+                }
+                if found.is_some_and(|f| f != x) {
+                    return None;
+                }
+                found = Some(x);
+            }
+            _ => {}
+        }
+    }
+    found.map(|x| SelKey { canons: vec![canon(ssa, x)], id: x })
+}
+
+/// Ненулевые термы.
+fn nonzero(terms: &[(ValueId, i64)]) -> Vec<(ValueId, i64)> {
+    terms.iter().copied().filter(|&(_, c)| c != 0).collect()
+}
+
+/// Адрес `base + scale·r` в ширине адреса `aw` байт.
+fn slot_addr(base: i64, scale: i64, r: u64, aw: u16) -> Option<u64> {
+    let r = i64::try_from(r).ok()?;
+    Some((base.wrapping_add(scale.wrapping_mul(r)) as u64) & mask(aw))
+}
+
+/// Слоты `r = 0..nslots` таблицы за блоком `block`: `(r, цель)`. `sel` —
+/// сравниваемое значение охраны ([`ssa_selector`]); индекс адреса слота
+/// обязан быть им самим, иначе таблица не связана с охраной.
 fn read_jump_table(
     ssa: &SsaView,
     code: &dyn vect_analysis::CodeSource,
     block: &vect_ir::SsaBlock,
+    sel: &SelKey,
     nslots: usize,
-) -> Option<Vec<(i64, u64)>> {
+) -> Option<Vec<(u64, u64)>> {
     let op = block.ops.iter().rev().find(|o| o.code == OpCode::BranchInd)?;
     let target = match op.inputs.first()? {
         Operand::Value(v) => skip_copy(ssa, *v),
@@ -3240,19 +3526,20 @@ fn read_jump_table(
         return None;
     }
     // x64 RVA: jmp base + load32(base + idx*4 + disp)
-    if let Some(slots) = table_rva(ssa, code, target, nslots) {
+    if let Some(slots) = table_rva(ssa, code, target, sel, nslots) {
         return Some(slots);
     }
     // x86 abs: jmp [table + idx*4]
-    table_abs(ssa, code, target, nslots)
+    table_abs(ssa, code, target, sel, nslots)
 }
 
 fn table_rva(
     ssa: &SsaView,
     code: &dyn vect_analysis::CodeSource,
     target: ValueId,
+    sel: &SelKey,
     nslots: usize,
-) -> Option<Vec<(i64, u64)>> {
+) -> Option<Vec<(u64, u64)>> {
     let op = ssa.def(target)?;
     if op.code != OpCode::IntAdd || op.inputs.len() != 2 {
         return None;
@@ -3265,66 +3552,73 @@ fn table_rva(
         (c, a)
     };
     let Operand::Value(lv) = *loaded else { return None };
-    if let Some((addr, size)) = as_load(ssa, lv) {
-        if size == 4 {
-            return read_rva_slots(ssa, code, addr, base, nslots);
-        }
-        if size == 1 {
-            return two_level_table(ssa, code, addr, base, nslots);
-        }
+    let (addr, size) = as_load(ssa, lv)?;
+    match size {
+        4 => read_rva_slots(ssa, code, addr, base, sel, nslots),
+        1 => byte_offset_table(ssa, code, addr, base, sel, nslots),
+        _ => None,
     }
-    None
 }
 
+/// Таблица RVA: слот `r` — `load32(table + 4·r)`, цель — `image_base + rva`;
+/// или двухуровневая: индекс записи — байт из таблицы индексов.
 fn read_rva_slots(
     ssa: &SsaView,
     code: &dyn vect_analysis::CodeSource,
     addr: ValueId,
     image_base: u64,
+    sel: &SelKey,
     nslots: usize,
-) -> Option<Vec<(i64, u64)>> {
+) -> Option<Vec<(u64, u64)>> {
+    let aw = value_size(ssa, addr);
     let mut terms = Vec::new();
     let mut k = 0i64;
-    flatten(ssa, addr, &mut terms, &mut k);
-    // two-level: index term is itself a byte load
-    if let Some(&(idx_v, scale)) = terms.iter().find(|(_, c)| *c != 0)
-        && let Some((baddr, bsz)) = as_load(ssa, idx_v)
-        && bsz == 1
-        && (scale == 4 || scale == 1)
+    flatten(ssa, addr, sel, &mut terms, &mut k);
+    let nz = nonzero(&terms);
+    // Двухуровневая: индекс записи — байт из таблицы индексов.
+    if let [(idx_v, 4)] = nz[..]
+        && idx_v != sel.id
+        && let Some((baddr, 1)) = as_load(ssa, idx_v)
     {
-        return two_level_from_loads(ssa, code, baddr, image_base, k, nslots);
+        return two_level_from_loads(ssa, code, baddr, image_base, k, sel, nslots);
     }
-    let table = (image_base as i64).saturating_add(k) as u64;
-    // If k already includes image_base (addr = base + idx*4 + disp, flatten puts base in k)
+    if nz[..] != [(sel.id, 4)] {
+        return None;
+    }
     let table =
-        if terms.iter().any(|(v, _)| operand_const(ssa, &Operand::Value(*v)) == Some(image_base)) {
-            k as u64
-        } else if k >= 0 && (k as u64) < 0x1_0000_0000 {
-            table
-        } else {
-            k as u64
-        };
+        if (0..1i64 << 32).contains(&k) { image_base.wrapping_add(k as u64) as i64 } else { k };
     let mut out = Vec::new();
-    for i in 0..nslots {
-        let slot = table.checked_add((i as u64).checked_mul(4)?)?;
-        let Some(rva) = read_u32(code, slot) else { break };
+    for r in 0..nslots as u64 {
+        let Some(rva) = slot_addr(table, 4, r, aw).and_then(|s| read_u32(code, s)) else { break };
         let Some(dest) = image_base.checked_add(u64::from(rva)) else { break };
-        out.push((i as i64, dest));
+        out.push((r, dest));
     }
     (out.len() >= 2).then_some(out)
 }
 
-fn two_level_table(
+/// Таблица смещений в байт: цель — `image_base + byte[table + r]`.
+fn byte_offset_table(
     ssa: &SsaView,
     code: &dyn vect_analysis::CodeSource,
     addr: ValueId,
     image_base: u64,
+    sel: &SelKey,
     nslots: usize,
-) -> Option<Vec<(i64, u64)>> {
+) -> Option<Vec<(u64, u64)>> {
+    let aw = value_size(ssa, addr);
     let mut terms = Vec::new();
     let mut k = 0i64;
-    flatten(ssa, addr, &mut terms, &mut k);
-    two_level_from_loads(ssa, code, addr, image_base, k, nslots)
+    flatten(ssa, addr, sel, &mut terms, &mut k);
+    if nonzero(&terms)[..] != [(sel.id, 1)] {
+        return None;
+    }
+    let mut out = Vec::new();
+    for r in 0..nslots as u64 {
+        let Some(b) = slot_addr(k, 1, r, aw).and_then(|s| read_u8(code, s)) else { break };
+        let Some(dest) = image_base.checked_add(u64::from(b)) else { break };
+        out.push((r, dest));
+    }
+    (out.len() >= 2).then_some(out)
 }
 
 fn two_level_from_loads(
@@ -3333,26 +3627,32 @@ fn two_level_from_loads(
     byte_addr: ValueId,
     image_base: u64,
     rva_disp: i64,
+    sel: &SelKey,
     nslots: usize,
-) -> Option<Vec<(i64, u64)>> {
+) -> Option<Vec<(u64, u64)>> {
+    let aw = value_size(ssa, byte_addr);
     let mut terms = Vec::new();
     let mut k = 0i64;
-    flatten(ssa, byte_addr, &mut terms, &mut k);
-    let byte_table = if k > 0 { k as u64 } else { image_base.wrapping_add(k as u64) };
+    flatten(ssa, byte_addr, sel, &mut terms, &mut k);
+    if nonzero(&terms)[..] != [(sel.id, 1)] {
+        return None;
+    }
+    let byte_table = if k > 0 { k } else { image_base.wrapping_add(k as u64) as i64 };
     // rva table: image_base + rva_disp, or rva_disp already absolute
-    let rva_table = if rva_disp >= 0 && (rva_disp as u64) < 0x1_0000_0000 {
+    let rva_table = if (0..1i64 << 32).contains(&rva_disp) {
         image_base.wrapping_add(rva_disp as u64)
     } else {
         rva_disp as u64
     };
     let mut out = Vec::new();
-    for i in 0..nslots {
-        let Some(bi) = byte_table.checked_add(i as u64) else { break };
-        let Some(idx) = read_u8(code, bi).map(u64::from) else { break };
-        let Some(slot) = rva_table.checked_add(idx.saturating_mul(4)) else { break };
+    for r in 0..nslots as u64 {
+        let Some(idx) = slot_addr(byte_table, 1, r, aw).and_then(|a| read_u8(code, a)) else {
+            break;
+        };
+        let Some(slot) = rva_table.checked_add(u64::from(idx) * 4) else { break };
         let Some(rva) = read_u32(code, slot) else { break };
         let Some(dest) = image_base.checked_add(u64::from(rva)) else { break };
-        out.push((i as i64, dest));
+        out.push((r, dest));
     }
     (out.len() >= 2).then_some(out)
 }
@@ -3361,53 +3661,64 @@ fn table_abs(
     ssa: &SsaView,
     code: &dyn vect_analysis::CodeSource,
     target: ValueId,
+    sel: &SelKey,
     nslots: usize,
-) -> Option<Vec<(i64, u64)>> {
+) -> Option<Vec<(u64, u64)>> {
     let (addr, size) = as_load(ssa, target)?;
     if size != 4 && size != 8 {
         return None;
     }
+    let aw = value_size(ssa, addr);
     let mut terms = Vec::new();
     let mut k = 0i64;
-    flatten(ssa, addr, &mut terms, &mut k);
-    let table = k as u64;
-    let width = u64::from(size);
+    flatten(ssa, addr, sel, &mut terms, &mut k);
+    let width = i64::from(size);
+    let nz = nonzero(&terms);
     // Двухуровневая таблица x86 (`movzx eax, byte [eax + idx]; jmp [eax*4 +
     // dest]`): индекс записи — байт из таблицы индексов, а не само значение
     // `switch`. Раньше записи читались подряд, и руки `case` получали чужие
     // цели, а за концом таблицы — мусор.
-    let byte_table = terms
-        .iter()
-        .find(|(_, c)| *c == width as i64)
-        .and_then(|&(v, _)| as_load(ssa, low_half(ssa, v)))
-        .filter(|&(_, bsz)| bsz == 1)
-        .map(|(baddr, _)| {
+    let byte_table = match nz[..] {
+        [(v, c)] if v == sel.id && c == width => None,
+        [(v, c)] if c == width => {
+            let (baddr, bsz) = as_load(ssa, low_half(ssa, v))?;
+            if bsz != 1 {
+                return None;
+            }
             let mut bt = Vec::new();
             let mut bk = 0i64;
-            flatten(ssa, baddr, &mut bt, &mut bk);
-            bk as u64
-        })
-        // `switch (*p)` по байту из памяти — не таблица индексов: у той база
-        // — адрес образа, и она читается.
-        .filter(|&bt| bt >= 0x10000 && code.bytes_at(bt, 1).is_some());
+            flatten(ssa, baddr, sel, &mut bt, &mut bk);
+            if nonzero(&bt)[..] != [(sel.id, 1)] {
+                return None;
+            }
+            // `switch (*p)` по байту из памяти — не таблица индексов: у той
+            // база — адрес образа, и она читается.
+            let bt_addr = bk as u64 & mask(value_size(ssa, baddr));
+            if bt_addr < 0x10000 || code.bytes_at(bt_addr, 1).is_none() {
+                return None;
+            }
+            Some((bk, value_size(ssa, baddr)))
+        }
+        _ => return None,
+    };
     let mut out = Vec::new();
-    for i in 0..nslots {
+    for r in 0..nslots as u64 {
         let entry = match byte_table {
-            Some(bt) => {
-                let Some(b) = bt.checked_add(i as u64).and_then(|a| read_u8(code, a)) else {
+            Some((bt, bw)) => {
+                let Some(b) = slot_addr(bt, 1, r, bw).and_then(|a| read_u8(code, a)) else {
                     break;
                 };
                 u64::from(b)
             }
-            None => i as u64,
+            None => r,
         };
-        let Some(slot) = table.checked_add(entry.saturating_mul(width)) else { break };
+        let Some(slot) = slot_addr(k, width, entry, aw) else { break };
         let Some(dest) =
             (if size == 4 { read_u32(code, slot).map(u64::from) } else { read_u64(code, slot) })
         else {
             break;
         };
-        out.push((i as i64, dest));
+        out.push((r, dest));
     }
     (out.len() >= 2).then_some(out)
 }

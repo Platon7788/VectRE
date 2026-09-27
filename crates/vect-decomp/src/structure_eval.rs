@@ -545,7 +545,7 @@ fn is_nonzero_const(high: &HighFunc, id: ExprId) -> bool {
     matches!(high.expr(id), ExprKind::Const { value, .. } if *value != 0)
 }
 
-fn expr_signed(high: &HighFunc, id: ExprId) -> bool {
+pub(crate) fn expr_signed(high: &HighFunc, id: ExprId) -> bool {
     match high.expr(id) {
         ExprKind::Var(v) => {
             matches!(high.vars.get(v.index()).map(|x| x.hint), Some(TypeHint::Signed { .. }))

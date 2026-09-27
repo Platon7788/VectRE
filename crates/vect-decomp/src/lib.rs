@@ -32,6 +32,7 @@ pub mod signature;
 pub mod structure;
 mod structure_build;
 mod structure_eval;
+mod switch_sel;
 
 pub use abi::{Abi, Convention};
 pub use budget::{Budget, Exhausted, Meter, Profile};

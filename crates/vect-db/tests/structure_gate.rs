@@ -63,16 +63,13 @@ fn is_named_leftover(bin: &str, func: &str) -> bool {
 /// Именной остаток 2″: `(why, what)` — `what` обязан совпасть с полем
 /// расхождения (`r8`/`rax`/память/исход). Смена регистра — безымянный fail.
 fn named_2pp_spec(bin: &str, func: &str) -> Option<(&'static str, &'static str)> {
-    match (bin, func.trim_start_matches('_')) {
-        // changedline, forstat (x64-O2) сошлись с RV-F3: `Opaque` ухода
-        // `leave` исполнял свой блок второй раз; runargs (x86-Od) сошёлся
-        // ещё раньше.
-        ("lua-x86-Od.exe", "luaE_resetthread") => Some((
-            "luaE_resetthread память: extra header leaf / store High did not execute",
-            "память",
-        )),
-        _ => None,
-    }
+    // Остатка нет. changedline, forstat (x64-O2) сошлись с RV-F3: `Opaque`
+    // ухода `leave` исполнял свой блок второй раз; runargs (x86-Od) сошёлся
+    // ещё раньше; luaE_resetthread (x86-Od) — с RV-H H1b: `switch` из
+    // цепочки сравнений склеивал чтения через запись между ними. Новая
+    // запись — `(bin, func) => Some((why, поле))`.
+    let _ = (bin, func);
+    None
 }
 
 fn named_2pp_why(bin: &str, func: &str) -> Option<&'static str> {
@@ -102,7 +99,8 @@ fn cfg_class(h: &HighFunc) -> &'static str {
 }
 
 /// Именной остаток lua с `Goto` (спек §2.3): бинарь, функция, класс и число
-/// `goto` — ровно факт прогона RV-G (2026-09-27, 38 функций, 141 `goto`).
+/// `goto` — ровно факт прогона RV-H H1b (2026-09-27, 35 функций, 102 `goto`;
+/// было 38 и 141 до точного селектора `switch`).
 /// Храповик в обе стороны: `goto` больше — провал; меньше, ноль или пара
 /// не сравнена — запись устарела, провал, пока её не сузят. Прежний список
 /// (117 пар) держал 79 пар без `goto` в прогоне (или вовсе не сравненных).
@@ -113,7 +111,6 @@ const NAMED_LUA_GOTO: &[(&str, &str, LuaGotoClass, usize)] = &[
     ("lua-x64-O2.exe", "adjustlocalvars", Cfg, 1),
     ("lua-x64-O2.exe", "close_func", Cfg, 1),
     ("lua-x64-O2.exe", "forlist", Cfg, 1),
-    ("lua-x64-O2.exe", "funcargs", Cfg, 1),
     ("lua-x64-O2.exe", "funcstat", Cfg, 1),
     ("lua-x64-O2.exe", "leaveblock", Cfg, 1),
     ("lua-x64-O2.exe", "retstat", Cfg, 1),
@@ -123,7 +120,6 @@ const NAMED_LUA_GOTO: &[(&str, &str, LuaGotoClass, usize)] = &[
     ("lua-x64-O2.exe", "luaH_next", Cfg, 1),
     ("lua-x64-O2.exe", "utflen", Cfg, 2),
     ("lua-x64-O2.exe", "codepoint", Cfg, 2),
-    ("lua-x64-Od.exe", "skipcomment", Cfg, 1),
     ("lua-x64-Od.exe", "str_gsub", Cfg, 7),
     ("lua-x86-O2.exe", "skipcomment", Cfg, 1),
     ("lua-x86-O2.exe", "warnfoff", Cfg, 1),
@@ -133,7 +129,7 @@ const NAMED_LUA_GOTO: &[(&str, &str, LuaGotoClass, usize)] = &[
     ("lua-x86-O2.exe", "lua_resume", Cfg, 11),
     ("lua-x86-O2.exe", "os_date", Cfg, 2),
     ("lua-x86-O2.exe", "close_func", Cfg, 1),
-    ("lua-x86-O2.exe", "localstat", Cfg, 40),
+    ("lua-x86-O2.exe", "localstat", Cfg, 4),
     ("lua-x86-O2.exe", "singlevaraux", Cfg, 1),
     ("lua-x86-O2.exe", "test_then_block", Cfg, 1),
     ("lua-x86-O2.exe", "luaS_eqlngstr", Cfg, 1),
@@ -144,11 +140,10 @@ const NAMED_LUA_GOTO: &[(&str, &str, LuaGotoClass, usize)] = &[
     ("lua-x86-O2.exe", "checkliteral", Cfg, 1),
     ("lua-x86-O2.exe", "byteoffset", Cfg, 17),
     ("lua-x86-O2.exe", "utf8_decode", Cfg, 1),
-    ("lua-x86-Od.exe", "skipcomment", Cfg, 1),
 ];
 
 /// Потолок `goto` на lua — сумма [`NAMED_LUA_GOTO`].
-const LUA_GOTO_CEILING: usize = 141;
+const LUA_GOTO_CEILING: usize = 102;
 
 fn named_lua_goto(bin: &str, func: &str) -> Option<(LuaGotoClass, usize)> {
     let func = func.trim_start_matches('_');
@@ -458,7 +453,7 @@ impl Opened {
     }
 }
 
-const NAMED_2PP_PAIRS: &[(&str, &str)] = &[("lua-x86-Od.exe", "luaE_resetthread")];
+const NAMED_2PP_PAIRS: &[(&str, &str)] = &[];
 
 #[test]
 fn named_2pp_pairs_pin_dump_backed_what() {

@@ -6,8 +6,8 @@ use iced_x86::code_asm::*;
 use vect_analysis::oracle2::seed_machine;
 use vect_decomp::high::{ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarOrigin, build_high};
 use vect_decomp::{
-    Abi, Budget, DiagnosticKind, Frame, Profile, Region, Signature, Structured, build_structure,
-    eval_high, eval_structure, stmt_coverage,
+    Abi, Budget, DiagnosticKind, Frame, Profile, Region, Signature, Structured, SwitchArm,
+    build_structure, eval_high, eval_structure, stmt_coverage,
 };
 use vect_ir::{CfgBuilder, SsaFunc, Varnode};
 use vect_vir_interp::states::states;
@@ -487,4 +487,267 @@ fn an_unresolved_leave_does_not_run_its_block_twice() {
         stops.push(t.unwrap());
     }
     assert!(stops.contains(&Stop::Left(FAR)), "ни одно состояние не ушло по `je`: {stops:?}");
+}
+
+// ── RV-H H1b: точный селектор `switch` из цепочки сравнений ─────────────────
+
+/// Состояние `states()[0]` с `rcx = x` (и `rdx = r8 = DATA`, первые четыре
+/// байта страницы — `mem`).
+fn seeded(x: u64, mem: u32) -> vect_vir_interp::states::State {
+    let mut st = states()[0].clone();
+    st.gp[1] = x;
+    st.gp[2] = vect_vir_interp::states::DATA;
+    st.gp[8] = vect_vir_interp::states::DATA;
+    st.page[..4].copy_from_slice(&mem.to_le_bytes());
+    st
+}
+
+/// SSA, High и дерево на каждом из `seeds`: один исход и один EAX.
+fn agree_on(ssa: &SsaFunc, high: &HighFunc, tree: &Structured, seeds: &[(u64, u32)]) {
+    for &(x, mem) in seeds {
+        let st = seeded(x, mem);
+        let mut m_ssa = seed_machine(&st, 64, None);
+        let ssa_stop = m_ssa.run_ssa(ssa, ssa.entry_addr, ssa.end, vect_analysis::oracle2::FUEL);
+        let (high_stop, tree_stop, m_high, m_tree) = run_pair(ssa, high, tree, &st);
+        let ssa_eax = m_ssa.read(&EAX).expect("eax ssa");
+        let high_eax = m_high.read(&EAX).expect("eax high");
+        let tree_eax = m_tree.read(&EAX).expect("eax tree");
+        assert_eq!(ssa_stop, high_stop, "x={x:#x} mem={mem:#x}: исход SSA и High");
+        assert_eq!(ssa_eax, high_eax, "x={x:#x} mem={mem:#x}: EAX SSA и High");
+        assert_eq!(high_stop, tree_stop, "x={x:#x} mem={mem:#x}: исход High и дерева\n{tree:#?}");
+        assert_eq!(
+            high_eax, tree_eax,
+            "x={x:#x} mem={mem:#x}: EAX High {high_eax:#x} дерево {tree_eax:#x}\n{tree:#?}"
+        );
+    }
+}
+
+/// Ключи `case` каждого `switch` дерева.
+fn switch_keys(st: &Structured) -> Vec<Vec<i64>> {
+    st.regions
+        .iter()
+        .filter_map(|r| match r {
+            Region::Switch { cases, .. } => Some(
+                cases
+                    .iter()
+                    .flat_map(|(arm, _)| match arm {
+                        SwitchArm::Dense(v) => vec![*v],
+                        SwitchArm::Range { lo, hi } => (*lo..=*hi).collect(),
+                        SwitchArm::Cluster(xs) => xs.clone(),
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+fn structured(ssa: &SsaFunc) -> (HighFunc, Structured) {
+    let high = from_ssa(ssa);
+    let p = build_structure(&high, None, None, budget());
+    stmt_coverage(&high, &p.value).unwrap();
+    (high, p.value)
+}
+
+/// Находка 25: `x == 257` и `(u8)x == 1` — разные значения. Прежде база
+/// после снятия `SubPiece` была одна, и цепочка сливалась в `switch (x)`
+/// с `case 257`/`case 1`: `x = 0x201` уходил в `default`, а не во вторую
+/// руку (`(u8)0x201 == 1`).
+#[test]
+fn a_full_width_compare_and_a_low_byte_compare_are_not_one_switch() {
+    let ssa = build(64, |a| {
+        let mut ca = a.create_label();
+        let mut cb = a.create_label();
+        a.cmp(ecx, 257u32)?;
+        a.je(ca)?;
+        a.cmp(cl, 1u32)?;
+        a.je(cb)?;
+        a.mov(eax, 7u32)?;
+        a.ret()?;
+        a.set_label(&mut ca)?;
+        a.mov(eax, 0x10u32)?;
+        a.ret()?;
+        a.set_label(&mut cb)?;
+        a.mov(eax, 0x20u32)?;
+        a.ret()
+    });
+    let (high, tree) = structured(&ssa);
+    let seeds: Vec<(u64, u32)> =
+        [0x101u64, 0x201, 1, 0, 0x301, 0x100].iter().map(|&x| (x, 0)).collect();
+    agree_on(&ssa, &high, &tree, &seeds);
+}
+
+/// Находка 25: два чтения одного адреса с записью между ними (через другой
+/// указатель — псевдоним не доказан) — разные значения. Прежде `Load` с
+/// равным адресом сливались: `switch (*p)` с `case 2`, хотя второе чтение
+/// видит уже записанное 7.
+#[test]
+fn two_loads_of_one_address_with_a_store_between_are_not_one_switch() {
+    let ssa = build(64, |a| {
+        let mut ca = a.create_label();
+        let mut cb = a.create_label();
+        a.mov(eax, dword_ptr(rdx))?;
+        a.cmp(eax, 1u32)?;
+        a.je(ca)?;
+        a.mov(dword_ptr(r8), 7u32)?;
+        a.mov(eax, dword_ptr(rdx))?;
+        a.cmp(eax, 2u32)?;
+        a.je(cb)?;
+        a.mov(eax, 9u32)?;
+        a.ret()?;
+        a.set_label(&mut ca)?;
+        a.mov(eax, 0x10u32)?;
+        a.ret()?;
+        a.set_label(&mut cb)?;
+        a.mov(eax, 0x20u32)?;
+        a.ret()
+    });
+    let (high, tree) = structured(&ssa);
+    let seeds: Vec<(u64, u32)> = [1u32, 2, 7, 0].iter().map(|&m| (0, m)).collect();
+    agree_on(&ssa, &high, &tree, &seeds);
+}
+
+/// Охрана диапазона отсекает невозможные сравнения: после `x >u 5 → D`
+/// сравнение `x == 7` не выполняется никогда. Прежде оно становилось
+/// `case 7` при `default` = D, и `x = 7` шёл в руку, а не в D.
+#[test]
+fn a_range_guard_prunes_a_compare_it_makes_impossible() {
+    let ssa = build(64, |a| {
+        let mut d = a.create_label();
+        let mut ca = a.create_label();
+        let mut cb = a.create_label();
+        a.cmp(ecx, 5u32)?;
+        a.ja(d)?;
+        a.cmp(ecx, 7u32)?;
+        a.je(ca)?;
+        a.cmp(ecx, 2u32)?;
+        a.je(cb)?;
+        a.cmp(ecx, 3u32)?;
+        a.je(cb)?;
+        a.set_label(&mut d)?;
+        a.mov(eax, 1u32)?;
+        a.ret()?;
+        a.set_label(&mut ca)?;
+        a.mov(eax, 2u32)?;
+        a.ret()?;
+        a.set_label(&mut cb)?;
+        a.mov(eax, 3u32)?;
+        a.ret()
+    });
+    let (high, tree) = structured(&ssa);
+    let keys = switch_keys(&tree);
+    assert!(keys.iter().all(|ks| !ks.contains(&7)), "case 7 невозможен: {keys:?}\n{tree:#?}");
+    let seeds: Vec<(u64, u32)> = [7u64, 2, 3, 5, 6, 0x107, 0].iter().map(|&x| (x, 0)).collect();
+    agree_on(&ssa, &high, &tree, &seeds);
+}
+
+/// Две охраны с разными `default` не сливаются в одну: `x >u 10 → D1`,
+/// `x <u 3 → D2`, затем `case 5`/`case 6`, иначе D3. Прежде вторая охрана
+/// переписывала `default`, а в итоге им становился D3: `x = 11` и `x = 1`
+/// уходили в D3.
+#[test]
+fn two_range_guards_with_different_defaults_keep_both_defaults() {
+    let ssa = build(64, |a| {
+        let mut d1 = a.create_label();
+        let mut d2 = a.create_label();
+        let mut ca = a.create_label();
+        let mut cb = a.create_label();
+        a.cmp(ecx, 10u32)?;
+        a.ja(d1)?;
+        a.cmp(ecx, 3u32)?;
+        a.jb(d2)?;
+        a.cmp(ecx, 5u32)?;
+        a.je(ca)?;
+        a.cmp(ecx, 6u32)?;
+        a.je(cb)?;
+        a.mov(eax, 0x33u32)?;
+        a.ret()?;
+        a.set_label(&mut d1)?;
+        a.mov(eax, 0x11u32)?;
+        a.ret()?;
+        a.set_label(&mut d2)?;
+        a.mov(eax, 0x22u32)?;
+        a.ret()?;
+        a.set_label(&mut ca)?;
+        a.mov(eax, 0x55u32)?;
+        a.ret()?;
+        a.set_label(&mut cb)?;
+        a.mov(eax, 0x66u32)?;
+        a.ret()
+    });
+    let (high, tree) = structured(&ssa);
+    let seeds: Vec<(u64, u32)> = [11u64, 1, 5, 6, 7, 3, 0x105].iter().map(|&x| (x, 0)).collect();
+    agree_on(&ssa, &high, &tree, &seeds);
+}
+
+/// Охрана с `default` D1, а цепочка кончается другим блоком: `switch` с
+/// одним `default` это не выразит — охрана остаётся `if`, `switch` — по
+/// цепочке за ней.
+#[test]
+fn a_guard_whose_default_differs_from_the_chain_end_stays_an_if() {
+    let ssa = build(64, |a| {
+        let mut d1 = a.create_label();
+        let mut ca = a.create_label();
+        let mut cb = a.create_label();
+        a.cmp(ecx, 10u32)?;
+        a.ja(d1)?;
+        a.cmp(ecx, 5u32)?;
+        a.je(ca)?;
+        a.cmp(ecx, 6u32)?;
+        a.je(cb)?;
+        a.mov(eax, 0x33u32)?;
+        a.ret()?;
+        a.set_label(&mut d1)?;
+        a.mov(eax, 0x11u32)?;
+        a.ret()?;
+        a.set_label(&mut ca)?;
+        a.mov(eax, 0x55u32)?;
+        a.ret()?;
+        a.set_label(&mut cb)?;
+        a.mov(eax, 0x66u32)?;
+        a.ret()
+    });
+    let (high, tree) = structured(&ssa);
+    assert_eq!(switch_keys(&tree), vec![vec![5, 6]], "{tree:#?}");
+    let seeds: Vec<(u64, u32)> = [11u64, 5, 6, 7, 0x105].iter().map(|&x| (x, 0)).collect();
+    agree_on(&ssa, &high, &tree, &seeds);
+}
+
+/// Значение, сравненное дважды: второе сравнение недостижимо, его рука не
+/// становится вторым `case 5` (C не компилирует повтор метки).
+#[test]
+fn a_value_compared_twice_is_one_case() {
+    let ssa = build(64, |a| {
+        let mut ca = a.create_label();
+        let mut cb = a.create_label();
+        let mut cc = a.create_label();
+        a.cmp(ecx, 5u32)?;
+        a.je(ca)?;
+        a.cmp(ecx, 5u32)?;
+        a.je(cb)?;
+        a.cmp(ecx, 6u32)?;
+        a.je(cc)?;
+        a.mov(eax, 0x33u32)?;
+        a.ret()?;
+        a.set_label(&mut ca)?;
+        a.mov(eax, 0x55u32)?;
+        a.ret()?;
+        a.set_label(&mut cb)?;
+        a.mov(eax, 0x5bu32)?;
+        a.ret()?;
+        a.set_label(&mut cc)?;
+        a.mov(eax, 0x66u32)?;
+        a.ret()
+    });
+    let (high, tree) = structured(&ssa);
+    let keys = switch_keys(&tree);
+    assert!(!keys.is_empty(), "{tree:#?}");
+    for ks in keys {
+        let mut u = ks.clone();
+        u.sort_unstable();
+        u.dedup();
+        assert_eq!(u.len(), ks.len(), "повтор ключа: {ks:?}\n{tree:#?}");
+    }
+    let seeds: Vec<(u64, u32)> = [5u64, 6, 7].iter().map(|&x| (x, 0)).collect();
+    agree_on(&ssa, &high, &tree, &seeds);
 }

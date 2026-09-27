@@ -15,7 +15,7 @@ use vect_decomp::{
 };
 use vect_ir::{
     CfgBuilder, Location, OpCode, Operand, Origin, RegisterLayout, SsaBlock, SsaFunc, SsaOp,
-    Varnode,
+    ValueId, Varnode,
 };
 use vect_vir_interp::Stop;
 use vect_vir_interp::states::states;
@@ -584,12 +584,13 @@ fn table_missing_arm_is_jump_dest_not_break() {
     let v_scale = ssa.new_value(Location::Scratch, 8, Origin::Op);
     let v_addr = ssa.new_value(Location::Scratch, 8, Origin::Op);
     let v_load = ssa.new_value(Location::Scratch, 8, Origin::Op);
+    let (guard, v_z) = table_guard(&mut ssa, v_idx, 3);
     ssa.add_block(SsaBlock {
         id: head,
         start: ORIGIN,
         end: ORIGIN + 0x10,
         phis: vec![],
-        ops: vec![],
+        ops: guard,
         succs: vec![table, default],
         preds: vec![],
         live_out_candidates: vec![],
@@ -603,7 +604,7 @@ fn table_missing_arm_is_jump_dest_not_break() {
             SsaOp {
                 code: OpCode::IntMult,
                 output: Some(v_scale),
-                inputs: smallvec![Operand::Value(v_idx), Operand::Const { value: 8, size: 8 }],
+                inputs: smallvec![Operand::Value(v_z), Operand::Const { value: 8, size: 8 }],
                 addr: ORIGIN + 0x10,
             },
             SsaOp {
@@ -743,12 +744,13 @@ fn table_dest_in_high_is_case_body_not_return_dest() {
     let v_scale = ssa.new_value(Location::Scratch, 8, Origin::Op);
     let v_addr = ssa.new_value(Location::Scratch, 8, Origin::Op);
     let v_load = ssa.new_value(Location::Scratch, 8, Origin::Op);
+    let (guard, v_z) = table_guard(&mut ssa, v_idx, 1);
     ssa.add_block(SsaBlock {
         id: head,
         start: ORIGIN,
         end: ORIGIN + 0x10,
         phis: vec![],
-        ops: vec![],
+        ops: guard,
         succs: vec![table, default],
         preds: vec![],
         live_out_candidates: vec![],
@@ -762,7 +764,7 @@ fn table_dest_in_high_is_case_body_not_return_dest() {
             SsaOp {
                 code: OpCode::IntMult,
                 output: Some(v_scale),
-                inputs: smallvec![Operand::Value(v_idx), Operand::Const { value: 8, size: 8 }],
+                inputs: smallvec![Operand::Value(v_z), Operand::Const { value: 8, size: 8 }],
                 addr: ORIGIN + 0x10,
             },
             SsaOp {
@@ -951,12 +953,13 @@ fn table_dest_outside_function_is_missing_arm() {
     let v_scale = ssa.new_value(Location::Scratch, 8, Origin::Op);
     let v_addr = ssa.new_value(Location::Scratch, 8, Origin::Op);
     let v_load = ssa.new_value(Location::Scratch, 8, Origin::Op);
+    let (guard, v_z) = table_guard(&mut ssa, v_idx, 3);
     ssa.add_block(SsaBlock {
         id: head,
         start: ORIGIN,
         end: ORIGIN + 0x10,
         phis: vec![],
-        ops: vec![],
+        ops: guard,
         succs: vec![table, default],
         preds: vec![],
         live_out_candidates: vec![],
@@ -970,7 +973,7 @@ fn table_dest_outside_function_is_missing_arm() {
             SsaOp {
                 code: OpCode::IntMult,
                 output: Some(v_scale),
-                inputs: smallvec![Operand::Value(v_idx), Operand::Const { value: 8, size: 8 }],
+                inputs: smallvec![Operand::Value(v_z), Operand::Const { value: 8, size: 8 }],
                 addr: ORIGIN + 0x10,
             },
             SsaOp {
@@ -1315,4 +1318,45 @@ fn code_with_table(table: u64, table_bytes: Vec<u8>, dest: &[u64]) -> Slice {
     let off = (table - ORIGIN) as usize;
     bytes[off..off + table_bytes.len()].copy_from_slice(&table_bytes);
     Slice { base: ORIGIN, bytes }
+}
+
+/// Охрана таблицы в SSA, как её даёт `cmp eax, bound; ja default` на x64:
+/// `lo = SubPiece(idx, 0):4`, `IntLess(bound, lo)`, `CBranch` в `default`
+/// (`ORIGIN + 0x20`); индекс слота — `ZExt(lo)` (запись в `eax` обнуляет
+/// старшую половину). Без неё таблица не связана со сравнением (RV-H,
+/// находка 30), и построитель её не читает.
+fn table_guard(ssa: &mut SsaFunc, idx: ValueId, bound: u64) -> (Vec<SsaOp>, ValueId) {
+    let lo = ssa.new_value(Location::Scratch, 4, Origin::Op);
+    let cmp = ssa.new_value(Location::Scratch, 1, Origin::Op);
+    let z = ssa.new_value(Location::Scratch, 8, Origin::Op);
+    let ops = vec![
+        SsaOp {
+            code: OpCode::SubPiece,
+            output: Some(lo),
+            inputs: smallvec![Operand::Value(idx), Operand::Const { value: 0, size: 1 }],
+            addr: ORIGIN,
+        },
+        SsaOp {
+            code: OpCode::IntLess,
+            output: Some(cmp),
+            inputs: smallvec![Operand::Const { value: bound, size: 4 }, Operand::Value(lo)],
+            addr: ORIGIN + 2,
+        },
+        SsaOp {
+            code: OpCode::IntZExt,
+            output: Some(z),
+            inputs: smallvec![Operand::Value(lo)],
+            addr: ORIGIN + 4,
+        },
+        SsaOp {
+            code: OpCode::CBranch,
+            output: None,
+            inputs: smallvec![
+                Operand::Const { value: ORIGIN + 0x20, size: 8 },
+                Operand::Value(cmp)
+            ],
+            addr: ORIGIN + 6,
+        },
+    ];
+    (ops, z)
 }
