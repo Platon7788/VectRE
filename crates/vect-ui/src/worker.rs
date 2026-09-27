@@ -1834,6 +1834,14 @@ fn build_banner_lines(slot: &Opened) -> Vec<Line> {
 /// дампа зафиксировал о процессе. Пропускаем пустые поля, чтобы блок
 /// не расплывался у дампов, где писатель включил только заголовки.
 fn push_dump_meta(texts: &mut Vec<String>, meta: &vect_image::DumpMeta) {
+    // EXT-1: модули без страниц в дампе — сколько пришло с диска.
+    if !meta.headerless_modules.is_empty() {
+        let disk = meta.headerless_modules.iter().filter(|m| m.from_disk).count();
+        let missing = meta.headerless_modules.len() - disk;
+        texts.push(format!(
+            "Module images   : {disk} read from disk, {missing} not found (no page in the dump)"
+        ));
+    }
     let has_extras = meta.exception.is_some()
         || !meta.thread_ids.is_empty()
         || !meta.handles.is_empty()
@@ -3624,6 +3632,28 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
+
+    /// EXT-1: шапка дампа говорит, сколько образов модулей пришло с диска и
+    /// скольким образа нет; у полного дампа строки нет.
+    #[test]
+    fn the_dump_header_counts_module_images_read_from_disk() {
+        let module = |base: u64, from_disk: bool| vect_image::HeaderlessModule {
+            base,
+            size: 0x1000,
+            name: format!(r"C:\x\m{base:x}.dll"),
+            from_disk,
+        };
+        let mut meta = vect_image::DumpMeta::default();
+        let mut texts = Vec::new();
+        push_dump_meta(&mut texts, &meta);
+        assert!(texts.is_empty(), "{texts:?}");
+        meta.headerless_modules = vec![module(0x1000, true), module(0x9000, false)];
+        push_dump_meta(&mut texts, &meta);
+        assert_eq!(
+            texts,
+            ["Module images   : 1 read from disk, 1 not found (no page in the dump)"]
+        );
+    }
 
     #[test]
     fn exception_code_label_covers_the_top_ntstatus() {

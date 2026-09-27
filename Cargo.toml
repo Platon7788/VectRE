@@ -121,6 +121,10 @@ rodio = { version = "0.22.2", default-features = false, features = ["playback", 
 # инструкция» в «другая семантика» в оракуле стадии A2.
 iced-x86   = "1.21"
 thiserror  = "2.0"
+# Дамп `MiniDumpNormal` (EXT-1): загрузчик rdex и его вид памяти с образами
+# модулей с диска (`memory_with_disk_images`, заимствует загрузчик) живут
+# вместе, без `unsafe`. Уже был в графе (1.3.0).
+self_cell  = "1.3"
 anyhow     = "1.0"
 rustc-hash = "2.1"
 smallvec   = "1.16"

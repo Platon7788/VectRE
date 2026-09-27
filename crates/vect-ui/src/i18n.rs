@@ -387,6 +387,12 @@ pub enum Key {
     /// T8: пустая секция «Hidden modules» — писатель не дал `PEB.Ldr` /
     /// memory-info list, либо действительно ничего не спрятано.
     DebugNoHidden,
+    /// EXT-1: модули без страницы заголовков в дампе (`MiniDumpNormal`) и
+    /// откуда их байты — с диска или ниоткуда.
+    DebugHeaderlessHeader,
+    DebugNoHeaderless,
+    DebugImageFromDisk,
+    DebugImageMissing,
     /// T8: короткие ярлыки для колонки `Evidence` таблицы hidden modules.
     /// Все — существительные без глагола, помещаются в узкую ячейку.
     HiddenEvInLdrNotInList,
@@ -760,6 +766,10 @@ impl Key {
         Self::DebugNoHandles,
         Self::DebugNoUnloaded,
         Self::DebugNoHidden,
+        Self::DebugHeaderlessHeader,
+        Self::DebugNoHeaderless,
+        Self::DebugImageFromDisk,
+        Self::DebugImageMissing,
         Self::HiddenEvInLdrNotInList,
         Self::HiddenEvInListNotInLdr,
         Self::HiddenEvUnlinkedInLoad,
@@ -1252,6 +1262,14 @@ impl Key {
             ),
             Self::DebugNoUnloaded => ("Нет выгруженных модулей", "No unloaded modules"),
             Self::DebugNoHidden => ("Скрытых модулей нет", "No hidden modules"),
+            Self::DebugHeaderlessHeader => {
+                ("Модули без страниц в дампе", "Modules without pages in the dump")
+            }
+            Self::DebugNoHeaderless => {
+                ("Заголовки всех модулей — в дампе", "Every module's headers are in the dump")
+            }
+            Self::DebugImageFromDisk => ("образ с диска", "image from disk"),
+            Self::DebugImageMissing => ("образа нет — не читается", "no image — not read"),
             Self::HiddenEvInLdrNotInList => ("В Ldr, не в списке", "In Ldr, not in list"),
             Self::HiddenEvInListNotInLdr => ("В списке, не в Ldr", "In list, not in Ldr"),
             Self::HiddenEvUnlinkedInLoad => ("Отвязан из InLoadOrder", "Unlinked from InLoadOrder"),
@@ -1419,7 +1437,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 336);
+        assert_eq!(Key::ALL.len(), 340);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

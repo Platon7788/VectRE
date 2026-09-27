@@ -374,7 +374,10 @@ impl Image {
             dump_meta: Some(meta),
             pe_directories: None,
         };
-        let (exports, bounds, imports, diagnostics) = image.dump_directories(cancel)?;
+        let (exports, bounds, imports, mut diagnostics) = image.dump_directories(cancel)?;
+        if let Some(meta) = &image.dump_meta {
+            diagnostics.extend(minidump::headerless_lines(&meta.headerless_modules));
+        }
         image.exports = exports;
         image.bounds = bounds;
         image.imports = imports;
@@ -383,9 +386,10 @@ impl Image {
     }
 
     /// Экспорты, `.pdata` и импорты каждого модуля дампа, у которого
-    /// захвачена заголовочная страница — все через rdex. Модуль без неё пропускается
-    /// молча: `MiniDumpNormal` страниц модулей не пишет вовсе, и сотня «does
-    /// not begin with MZ» была бы шумом. В диагностику попадает только
+    /// читаются заголовки — захваченные или с диска (EXT-1, `minidump.rs`) —
+    /// все через rdex. Модуль без них пропускается здесь молча: сколько таких
+    /// и почему, говорит одна строка `minidump::headerless_lines`, а не сотня
+    /// «does not begin with MZ». В диагностику попадает только
     /// директория, которая есть и отвергнута. Экспорты — по возрастанию
     /// ординала (как у PE); импорты — по возрастанию `iat_addr` (слоты разных
     /// модулей не пересекаются: не пересекаются сами модули).

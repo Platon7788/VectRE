@@ -51,6 +51,8 @@ pub(crate) fn show(
         unloaded_section(ui, loc, bits, meta);
         ui.add_space(8.0);
         hidden_section(ui, loc, bits, meta);
+        ui.add_space(8.0);
+        headerless_section(ui, loc, bits, meta);
     });
     ev
 }
@@ -461,6 +463,50 @@ fn unloaded_section(ui: &mut Ui, loc: Locale, bits: u32, meta: &DumpMeta) {
             }
         },
     );
+}
+
+/// EXT-1: модули, чьих заголовков нет в дампе (`MiniDumpNormal` — все), и
+/// откуда их байты: образ с диска (rdex сверил файл с записью дампа) или
+/// ниоткуда — тогда модуль не читается. Пусто у полного дампа.
+fn headerless_section(ui: &mut Ui, loc: Locale, bits: u32, meta: &DumpMeta) {
+    section_header(
+        ui,
+        &format!("{} · {}", loc.t(Key::DebugHeaderlessHeader), meta.headerless_modules.len()),
+    );
+    if meta.headerless_modules.is_empty() {
+        empty_line(ui, loc.t(Key::DebugNoHeaderless));
+        return;
+    }
+    egui::Grid::new("debug_headerless_grid")
+        .num_columns(4)
+        .striped(true)
+        .spacing([12.0, 2.0])
+        .show(ui, |ui| {
+            for h in &["Base", "Size", "Bytes", "Name"] {
+                ui.label(RichText::new(*h).strong().size(BODY_SIZE).color(muted()));
+            }
+            ui.end_row();
+            for m in &meta.headerless_modules {
+                ui.label(
+                    RichText::new(format_va(m.base, bits)).monospace().size(BODY_SIZE).color(ink()),
+                );
+                ui.label(
+                    RichText::new(format!("0x{:X}", m.size))
+                        .monospace()
+                        .size(BODY_SIZE)
+                        .color(ink()),
+                );
+                let (key, color) = if m.from_disk {
+                    (Key::DebugImageFromDisk, ink())
+                } else {
+                    (Key::DebugImageMissing, warn())
+                };
+                ui.label(RichText::new(loc.t(key)).size(BODY_SIZE).color(color));
+                ui.label(RichText::new(&m.name).size(BODY_SIZE).color(ink()))
+                    .on_hover_text(&m.name);
+                ui.end_row();
+            }
+        });
 }
 
 fn grid_cell(ui: &mut Ui, label: &str) {

@@ -5456,6 +5456,7 @@ dependencies = [
  "iced-x86",
  "proptest",
  "rdex",
+ "self_cell",
  "sha2",
  "thiserror 2.0.20",
  "vect-analysis",

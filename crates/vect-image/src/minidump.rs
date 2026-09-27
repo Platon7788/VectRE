@@ -6,6 +6,19 @@
 //! файл. Страницы, которых в дампе нет, в диапазонах отсутствуют:
 //! [`bytes_at`](crate::Image::bytes_at) возвращает `None`, не выдумывает
 //! нули и не виснет. Пересечение диапазонов отвергает сам загрузчик.
+//!
+//! **Модули без страниц в дампе** (`MiniDumpNormal`, EXT-1): такой дамп не
+//! пишет страниц модулей вовсе — ни заголовков, ни `.pdata`, ни кода (кроме
+//! окна вокруг `rip` потоков). Если хоть у одного модуля из списка дампа нет
+//! захваченной страницы заголовков, память образа — вид rdex
+//! `MinidumpLoader::memory_with_disk_images`: байты дампа, а где их нет —
+//! внутри модуля, в его заголовках и секциях без права записи, мимо IAT —
+//! байты файла модуля с диска (путь, записанный в дампе, если он
+//! drive-absolute, затем локальные хранилища `_NT_SYMBOL_PATH`; файл
+//! принимается, только если его `TimeDateStamp`, `SizeOfImage` и `RSDS`
+//! совпадают с записью дампа — проверяет rdex). Такие куски становятся
+//! секциями модуля; какие модули пришли с диска, а каким образа не нашлось,
+//! — в [`DumpMeta::headerless_modules`] и строкой диагностики образа.
 
 use std::path::Path;
 
@@ -13,7 +26,7 @@ use rdex::facts::{
     CapturedRegion, CrashSummary, ExceptionRecord, Frame, HandleEntry,
     HiddenEvidence as RdexHiddenEvidence, HiddenModule, LdrList as RdexLdrList, MemoryTrait,
     MinidumpLoader, MiscInfo, Permission, ProcessArchitecture, ProcessTrait, ProtectionSource,
-    VmMemory, is_cancelled, mapped_headers,
+    VmMemory, iat_range_from_memory, is_cancelled, mapped_headers,
 };
 
 use crate::cancel::{Cancel, Cancelled};
@@ -140,6 +153,24 @@ pub struct DumpMeta {
     /// memory-info stream (синтетика тестов, часть писателей) догадка — все
     /// регионы; баннер UI решает, как это показать.
     pub guessed_protection: GuessedProtection,
+    /// EXT-1: модули списка дампа, у которых дамп не захватил страницу
+    /// заголовков (`MiniDumpNormal` — все), по возрастанию базы: пришёл ли
+    /// образ модуля с диска. Пусто у полного дампа.
+    pub headerless_modules: Vec<HeaderlessModule>,
+}
+
+/// Модуль дампа без захваченной страницы заголовков (см. модуль).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderlessModule {
+    pub base: u64,
+    pub size: u64,
+    /// Путь, как его записал дамп.
+    pub name: String,
+    /// Байты модуля (заголовки и секции без права записи, кроме IAT) — из
+    /// его файла на диске, принятого rdex по `TimeDateStamp`, `SizeOfImage`
+    /// и `RSDS`. `false` — файла на этой машине нет или он не тот: модуль
+    /// не читается, как и раньше.
+    pub from_disk: bool,
 }
 
 /// Права регионов дампа, взятые догадкой, а не из `MemoryInfoListStream`.
@@ -158,9 +189,25 @@ pub struct GuessedProtection {
 /// глубокие C++/Rust panic и Windows dispatch без хвоста.
 const STACK_FRAMES_CAP: usize = 32;
 
+/// Вид памяти с образами модулей с диска: загрузчик rdex и его
+/// `memory_with_disk_images()`, который его заимствует, — одним значением.
+type DiskView<'a> = Box<dyn MemoryTrait + Send + Sync + 'a>;
+
+self_cell::self_cell!(
+    struct DiskBacked {
+        owner: MinidumpLoader<'static>,
+        #[covariant]
+        dependent: DiskView,
+    }
+);
+
 /// Память дампа как её отдал rdex, плюс то, что образу нужно знать о ней.
 pub(crate) struct DumpImage {
+    /// Только захваченные страницы (`create_memory`).
     memory: VmMemory,
+    /// Они же и образы модулей с диска там, где страниц нет (см. модуль);
+    /// `None` — у всех модулей заголовки захвачены.
+    with_disk: Option<DiskBacked>,
     bits: u32,
     base: u64,
     end: u64,
@@ -187,9 +234,13 @@ impl DumpImage {
         self.entry_point
     }
 
-    /// Память для читателей rdex по адресу (`.pdata` модуля).
+    /// Память для читателей rdex по адресу (`.pdata` модуля): байты дампа,
+    /// а у дампа с модулями без страниц — и образы этих модулей с диска.
     pub(crate) fn memory(&self) -> &dyn MemoryTrait {
-        &*self.memory
+        match &self.with_disk {
+            Some(view) => view.borrow_dependent().as_ref(),
+            None => &*self.memory,
+        }
     }
 
     /// `len` байт по `addr`, если `[addr, addr + len)` лежит внутри **одного**
@@ -197,7 +248,7 @@ impl DumpImage {
     /// дампа, так что дырка между страницами — `None`.
     pub(crate) fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
         let end = addr.checked_add(len as u64)?;
-        let region = self.memory.find_region(addr)?;
+        let region = self.memory().find_region(addr)?;
         let region_end = region.address.checked_add(region.data.len() as u64)?;
         if end > region_end {
             return None;
@@ -218,11 +269,156 @@ pub(crate) fn open_path(
     let loader = MinidumpLoader::load(path)
         .map_err(|e| ImageError::NotAMinidump(format!("{}: {e:#}", path.display())))?;
     cancel.check()?;
-    let (dump, sections, modules, guessed) = from_loader(&loader)?;
+    let (mut dump, mut sections, modules, guessed) = from_loader(&loader)?;
     cancel.check()?;
     let mut meta = meta_from_loader(&loader, cancel)?;
     meta.guessed_protection = guessed;
+    meta.headerless_modules = with_disk_images(&mut dump, &mut sections, &modules, loader, cancel)?;
     Ok((dump, sections, modules, meta))
+}
+
+/// EXT-1: модули без захваченной страницы заголовков получают образ с диска
+/// (см. модуль). Вид rdex ставится, только если такой модуль есть; каждый
+/// такой модуль — куски, которые вид отдаёт с диска, секциями модуля (по
+/// правам своей секции файла, без права записи — «только чтение»). Проба
+/// `cancel` — между модулями (загрузка образа с диска — чтение файла).
+fn with_disk_images(
+    dump: &mut DumpImage,
+    sections: &mut Vec<Section>,
+    modules: &[Module],
+    loader: MinidumpLoader<'static>,
+    cancel: &Cancel,
+) -> Result<Vec<HeaderlessModule>, Cancelled> {
+    let headerless: Vec<&Module> =
+        modules.iter().filter(|m| mapped_headers(&*dump.memory, m.base).is_err()).collect();
+    if headerless.is_empty() {
+        return Ok(Vec::new());
+    }
+    let view = DiskBacked::new(loader, |loader| Box::new(loader.memory_with_disk_images()));
+    let mut captured: Vec<(u64, u64)> = sections.iter().map(|s| (s.start, s.end)).collect();
+    captured.sort_unstable();
+    let mut out = Vec::with_capacity(headerless.len());
+    for m in headerless {
+        cancel.check()?;
+        let memory = view.borrow_dependent().as_ref();
+        let from_disk = mapped_headers(memory, m.base).is_ok();
+        if from_disk {
+            let name = file_name_of(&m.name);
+            for (start, end, permissions) in disk_pieces(memory, &captured, m.base, m.size) {
+                sections.push(Section {
+                    name: name.to_string(),
+                    start,
+                    end,
+                    executable: permissions.contains(Permission::EXEC),
+                });
+                if !permissions.contains(Permission::WRITE) {
+                    dump.read_only.push((start, end));
+                }
+                dump.end = dump.end.max(end);
+            }
+        }
+        out.push(HeaderlessModule { base: m.base, size: m.size, name: m.name.clone(), from_disk });
+    }
+    out.sort_by_key(|m| m.base);
+    // Секции модулей — по адресу внутри своей группы (см. `from_loader`):
+    // куски с диска встают среди захваченных диапазонов своих модулей.
+    let (mut named, anon): (Vec<Section>, Vec<Section>) =
+        std::mem::take(sections).into_iter().partition(|s| !s.name.is_empty());
+    named.sort_by_key(|s| s.start);
+    named.extend(anon);
+    *sections = named;
+    dump.read_only.sort_unstable();
+    dump.with_disk = Some(view);
+    if dump.entry_point.is_none() {
+        dump.entry_point = modules.first().and_then(|m| dump.mapped_entry_point(m.base));
+    }
+    Ok(out)
+}
+
+/// Строки диагностики образа о модулях без страницы заголовков: сколько
+/// пришло с диска и скольким образа не нашлось — по строке, до восьми имён
+/// в каждой. Пусто у полного дампа.
+pub(crate) fn headerless_lines(modules: &[HeaderlessModule]) -> Vec<String> {
+    let names = |from_disk: bool| -> (usize, String) {
+        let all: Vec<&str> = modules
+            .iter()
+            .filter(|m| m.from_disk == from_disk)
+            .map(|m| file_name_of(&m.name))
+            .collect();
+        let mut list = all.iter().take(8).copied().collect::<Vec<_>>().join(", ");
+        if all.len() > 8 {
+            list.push_str(&format!(", …and {} more", all.len() - 8));
+        }
+        (all.len(), list)
+    };
+    let mut out = Vec::new();
+    let (n, list) = names(true);
+    if n > 0 {
+        out.push(format!(
+            "{n} module(s) read from their image on disk — the dump holds no page of their \
+             headers; rdex matched the file's TimeDateStamp, SizeOfImage and RSDS to the dump's \
+             record, writable sections and the IAT stay unmapped: {list}"
+        ));
+    }
+    let (n, list) = names(false);
+    if n > 0 {
+        out.push(format!(
+            "{n} module(s) have no page of their headers in the dump and no matching image on \
+             this machine (the recorded path, then _NT_SYMBOL_PATH's local stores) — not read: \
+             {list}"
+        ));
+    }
+    out
+}
+
+/// Куски `[base, base + size)`, которые `memory` отдаёт **не** из дампа
+/// (`captured` — захваченные диапазоны, по возрастанию): образ модуля с
+/// диска, с правами своей секции. Где вид молчит — секция с правом записи,
+/// IAT (её байты в файле — не байты процесса), зазоры — шаг к следующей
+/// странице, а из IAT — сразу за её конец.
+fn disk_pieces(
+    memory: &dyn MemoryTrait,
+    captured: &[(u64, u64)],
+    base: u64,
+    size: u64,
+) -> Vec<(u64, u64, Permission)> {
+    let end = base.saturating_add(size);
+    let iat = iat_range_from_memory(memory, base).ok().flatten().and_then(|(rva, len)| {
+        let start = base.checked_add(u64::from(rva))?;
+        Some((start, start.checked_add(u64::from(len))?))
+    });
+    let mut out: Vec<(u64, u64, Permission)> = Vec::new();
+    let mut at = base;
+    while at < end {
+        let i = captured.partition_point(|&(s, _)| s <= at);
+        if let Some(&(_, e)) = i.checked_sub(1).map(|i| &captured[i]).filter(|r| at < r.1) {
+            at = e;
+            continue;
+        }
+        if let Some(region) = memory.find_region(at) {
+            let stop = region
+                .address
+                .saturating_add(region.data.len() as u64)
+                .min(end)
+                .min(captured.get(i).map_or(u64::MAX, |r| r.0));
+            if stop <= at {
+                break;
+            }
+            match out.last_mut() {
+                Some(last) if last.1 == at && last.2.bits() == region.permissions.bits() => {
+                    last.1 = stop;
+                }
+                _ => out.push((at, stop, region.permissions)),
+            }
+            at = stop;
+            continue;
+        }
+        at = match iat {
+            Some((s, e)) if (s..e).contains(&at) => e,
+            _ => (at | 0xFFF).saturating_add(1),
+        };
+    }
+    out
 }
 
 /// Прочитать три инфо-потока писателя дампа. Битые/усечённые тексты
@@ -278,6 +474,8 @@ fn meta_from_loader(
         hidden_modules,
         // Заполняет `open_path` из того же прохода, что строит секции.
         guessed_protection: GuessedProtection::default(),
+        // Заполняет `open_path` (`with_disk_images`).
+        headerless_modules: Vec::new(),
     })
 }
 
@@ -386,7 +584,8 @@ fn from_loader(
     let end = regions.last().map_or(base, |r| r.end());
     drop(regions);
 
-    let mut dump = DumpImage { memory, bits, base, end, entry_point: None, read_only };
+    let mut dump =
+        DumpImage { memory, with_disk: None, bits, base, end, entry_point: None, read_only };
     dump.entry_point = modules.first().and_then(|m| dump.mapped_entry_point(m.base));
     Ok((dump, sections, modules, guessed))
 }

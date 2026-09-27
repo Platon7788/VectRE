@@ -131,11 +131,21 @@ fn a_minidump_fixture_yields_mapped_bytes_without_copying_the_file() {
         image.sections()
     );
     assert_eq!(image.bits(), 64);
-    assert!(
-        image.diagnostics().is_empty(),
-        "no module header is captured, so nothing to diagnose: {:?}",
-        image.diagnostics()
+    // EXT-1: модуль без страницы заголовков и без файла на диске — одна
+    // строка, не молчание (и не строка на каждую директорию).
+    assert_eq!(
+        image.diagnostics(),
+        [no_image_line()],
+        "no module header is captured and C:\\app.exe is no file here"
     );
+}
+
+/// Строка диагностики о единственном модуле фикстуры без заголовков и без
+/// файла на этой машине.
+fn no_image_line() -> String {
+    "1 module(s) have no page of their headers in the dump and no matching image on this \
+     machine (the recorded path, then _NT_SYMBOL_PATH's local stores) — not read: app.exe"
+        .to_owned()
 }
 
 #[test]
@@ -472,7 +482,7 @@ fn a_dump_module_without_captured_headers_has_no_import_line() {
     ));
     let image = Image::open_path(&dump.0).expect("rdex must accept this dump");
     assert!(image.imports_slice().is_empty());
-    assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
+    assert_eq!(image.diagnostics(), [no_image_line()]);
 }
 
 /// P2c: дескриптор импорта без таблицы имён (`OriginalFirstThunk = 0`, как
@@ -628,4 +638,132 @@ fn listing_sections_of_a_dump_module_follow_its_section_table() {
         vec![(0, text, false), (text, pdata, true), (pdata, edata, false), (edata, end, false)]
     );
     assert!(image.listing_sections().iter().all(|s| s.name == "mapped.exe"));
+}
+
+/// Файл образа модуля для дампа — на диске, по drive-absolute пути (такой
+/// путь rdex открывает сам); удаляется при drop.
+struct ModuleFile(std::path::PathBuf);
+
+impl ModuleFile {
+    fn write(bytes: &[u8]) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("vect-image-test-module-{}-{seq}.dll", std::process::id()));
+        std::fs::write(&path, bytes).expect("write module file");
+        Self(path)
+    }
+}
+
+impl Drop for ModuleFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// EXT-1: `MiniDumpNormal` — у модуля в дампе нет ни одной страницы, кроме
+/// окна вокруг `rip` потока. Его заголовки, `.text`, `.pdata` и экспорты
+/// приходят из файла модуля на диске (rdex сверил `TimeDateStamp` и
+/// `SizeOfImage` с записью дампа), байты дампа — поверх; куски с диска —
+/// секции модуля, только для чтения; `DumpMeta::headerless_modules` и
+/// строка диагностики говорят, что пришло с диска и чему образа нет.
+#[test]
+fn a_module_without_pages_in_the_dump_is_read_from_its_image_on_disk() {
+    let text: Vec<u8> = (0..0x80u8).map(|i| 0x90 ^ i).collect();
+    let pe_file = pe_fixture::x64()
+        .with_text(text.clone())
+        .with_pdata(vec![
+            pe_fixture::RuntimeFunction { begin_rva: 0x1000, end_rva: 0x1020 },
+            pe_fixture::RuntimeFunction { begin_rva: 0x1020, end_rva: 0x1080 },
+        ])
+        .with_exports(vec![
+            pe_fixture::Export::code("parse_header", 0x1000),
+            pe_fixture::Export::code("free_header", 0x1040),
+        ])
+        .build();
+    let module = ModuleFile::write(&pe_file);
+    let path = module.0.to_string_lossy().into_owned();
+    assert!(path.as_bytes().get(1) == Some(&b':'), "drive-absolute: {path}");
+    let base = pe_fixture::PREFERRED_BASE_64;
+    let gone = base + 0x0010_0000;
+    // Окно вокруг `rip` — байты процесса, не файла: они и должны читаться.
+    let window_at = base + u64::from(pe_fixture::TEXT_RVA) + 0x10;
+    let window = [0xCCu8; 0x10];
+    let dump = DumpFile::write(&minidump_with_modules(
+        &[(window_at, &window)],
+        &[(base, pe_fixture::SIZE_OF_IMAGE, &path), (gone, 0x2000, r"C:\nowhere\gone.dll")],
+    ));
+    let image = Image::open_path(&dump.0).expect("the dump opens");
+
+    // Байты: заголовки и `.text` — из файла, окно — из дампа.
+    assert_eq!(image.bytes_at(base, 2), Some(&b"MZ"[..]));
+    let text_at = base + u64::from(pe_fixture::TEXT_RVA);
+    assert_eq!(image.bytes_at(text_at, 0x10), Some(&text[..0x10]));
+    assert_eq!(image.bytes_at(window_at, 0x10), Some(&window[..]));
+    assert_eq!(image.bytes_at(window_at + 0x10, 0x10), Some(&text[0x20..0x30]));
+
+    // Секции модуля: куски с диска вокруг захваченного окна, `.text` —
+    // исполняемый, всё с диска — только для чтения.
+    let name = module.0.file_name().unwrap().to_string_lossy().into_owned();
+    let mine: Vec<&vect_image::Section> =
+        image.sections().iter().filter(|s| s.name == name).collect();
+    assert!(mine.iter().any(|s| s.start == base), "headers: {mine:?}");
+    assert!(mine.iter().any(|s| s.executable && s.start == text_at && s.end == window_at));
+    assert!(mine.iter().any(|s| s.executable && s.start == window_at + 0x10));
+    assert!(image.is_executable(text_at) && image.is_executable(window_at + 0x10));
+    assert!(image.is_read_only(text_at, 0x10));
+    let mut sorted: Vec<(u64, u64)> = mine.iter().map(|s| (s.start, s.end)).collect();
+    sorted.sort_unstable();
+    assert!(sorted.windows(2).all(|w| w[0].1 <= w[1].0), "no overlap: {sorted:x?}");
+    assert!(image.end() >= base + u64::from(pe_fixture::SIZE_OF_IMAGE) - 0x1000);
+
+    // Директории модуля читаются: `.pdata`, экспорты, точка входа.
+    let bounds: Vec<(u64, u64)> =
+        image.function_bounds_slice().iter().map(|b| (b.start, b.end)).collect();
+    assert_eq!(bounds, [(text_at, text_at + 0x20), (text_at + 0x20, text_at + 0x80)]);
+    let exports: Vec<&str> = image.exports_slice().iter().map(|e| e.name.as_str()).collect();
+    assert!(exports.contains(&"parse_header") && exports.contains(&"free_header"), "{exports:?}");
+    assert_eq!(image.entry_point(), Some(text_at));
+
+    // Видно, что пришло с диска и чему образа нет.
+    let meta = image.dump_meta().expect("a dump");
+    assert_eq!(
+        meta.headerless_modules,
+        [
+            vect_image::HeaderlessModule {
+                base,
+                size: u64::from(pe_fixture::SIZE_OF_IMAGE),
+                name: path.clone(),
+                from_disk: true,
+            },
+            vect_image::HeaderlessModule {
+                base: gone,
+                size: 0x2000,
+                name: r"C:\nowhere\gone.dll".to_owned(),
+                from_disk: false,
+            },
+        ]
+    );
+    let diag = image.diagnostics().join("\n");
+    assert!(diag.contains("1 module(s) read from their image on disk"), "{diag}");
+    assert!(diag.contains(&name) && diag.contains("not read: gone.dll"), "{diag}");
+}
+
+/// Полный дамп (заголовки модуля захвачены) диска не касается: вида с
+/// образами нет, секции — ровно захваченные диапазоны.
+#[test]
+fn a_dump_with_every_header_captured_reads_nothing_from_disk() {
+    let pe_file = pe_fixture::x64().build();
+    let mapped = rdex::facts::PeImage::load(&pe_file).expect("fixture is a PE").image().to_vec();
+    let base = pe_fixture::PREFERRED_BASE_64;
+    let dump = DumpFile::write(&minidump_with_ranges(
+        &[(base, &mapped)],
+        base,
+        pe_fixture::SIZE_OF_IMAGE,
+        r"C:\nowhere\full.dll",
+    ));
+    let image = Image::open_path(&dump.0).expect("the dump opens");
+    assert!(image.dump_meta().expect("a dump").headerless_modules.is_empty());
+    assert_eq!(image.sections().len(), 1);
+    assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
 }
