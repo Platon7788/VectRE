@@ -20,7 +20,8 @@ use vect_analysis::oracle2::{self, seed_machine};
 use vect_db::oracle::{PatchPlan, plan_patches};
 use vect_db::queries::{Function, call_purges, functions, image_map, stack_purge, vir_ssa};
 use vect_db::{
-    Database, ImageInput, cap_cycle, decompile, frame, high, open_with_pdb, patch, signature, types,
+    Database, ImageInput, cap_cycle, decompile, frame, high, open_with_pdb, patch, signature,
+    structure, types,
 };
 use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::frame::SlotKind;
@@ -1175,4 +1176,66 @@ fn callee_reads_come_from_the_callee_ssa() {
         assert!(!reads.regs.iter().any(rdx), "{}: {reads:?}", t.arch);
         assert!(vect_db::callee_reads(&t.db, t.img, 0x10).is_none());
     });
+}
+
+/// H1c: обычные `switch` lua — не диспетчеры. Прежде классификатор метил
+/// их по форме селектора, и функция теряла `done`: состояние в памяти за
+/// указателем (`singlestep`: `g->gcstate`, `codenot`: `e->k`,
+/// `luaC_runtilstate`), байт «из массива» где-то в дереве селектора
+/// (`str_format`: `*strfrmt++`, `luaV_concat`, `luaK_posfix`), таблица
+/// индексов двухуровневого `switch` MSVC (`lua_rawlen`, `luaK_goiftrue`,
+/// `basicgetobjname` — деобфускатор звал её байткодом). Интерпретатор
+/// `luaV_execute` (x64; x86 лифтер отказывает на x87) — тоже не машина
+/// корпуса: инструкции читаются через указатель из кучи. У него `done`
+/// ложен по бюджету e-графа, не по диспетчеру.
+#[test]
+fn ordinary_lua_switches_are_not_dispatchers() {
+    let cases: [(&str, &[&str]); 4] = [
+        ("lua-x64-O2", &["singlestep", "str_format", "luaV_execute"]),
+        ("lua-x64-Od", &["singlestep", "codenot", "luaV_concat", "luaV_execute"]),
+        (
+            "lua-x86-O2",
+            &[
+                "singlestep",
+                "luaC_runtilstate",
+                "luaV_concat",
+                "luaK_posfix",
+                "lua_rawlen",
+                "luaK_goiftrue",
+            ],
+        ),
+        ("lua-x86-Od", &["basicgetobjname"]),
+    ];
+    for (bin, names) in cases {
+        let exe = corpus_dir().join("build").join(format!("{bin}.exe"));
+        let file = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+        let (db, img) = vect_db::open(&file).unwrap();
+        let base = img.parsed(&db).base();
+        let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+        for &name in names {
+            let f = Function::new(&db, addr_of(&pdb, base, name));
+            let st = structure(&db, img, f);
+            assert!(
+                st.value.regions.iter().any(|r| matches!(r, vect_decomp::Region::Switch { .. })),
+                "{bin} {name}: no switch"
+            );
+            let dispatch: Vec<&Diagnostic> = st
+                .diagnostics
+                .iter()
+                .filter(|d| {
+                    matches!(d.kind, DiagnosticKind::Flattening | DiagnosticKind::VmDispatcher)
+                })
+                .collect();
+            assert!(dispatch.is_empty(), "{bin} {name}: {dispatch:?}");
+            if name == "luaV_execute" {
+                assert!(
+                    st.diagnostics.iter().all(|d| d.kind == DiagnosticKind::BudgetExhausted),
+                    "{bin} {name}: {:?}",
+                    st.diagnostics
+                );
+            } else {
+                assert!(st.done, "{bin} {name}: {:?}", st.diagnostics);
+            }
+        }
+    }
 }
