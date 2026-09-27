@@ -9,19 +9,19 @@
 
 #![forbid(unsafe_code)]
 
+mod perf;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use vect_db::oracle::{PatchPlan, SEED, plan_patches, step, warm};
-use vect_db::queries::{
-    Function, cfg as cfg_of, disassembler, functions as functions_of, vir_low, vir_ssa, vir_ssa_raw,
-};
+use vect_db::queries::{Function, cfg as cfg_of, disassembler, vir_low, vir_ssa, vir_ssa_raw};
 use vect_db::{
     Database, ImageInput, PageSource, abi_of, decompile as decompile_of, decompile_with_names,
-    frame as frame_of, high as high_of, open_path_with_pdb, sidecar_pdb, signature as signature_of,
-    structure as structure_of, types as types_of,
+    frame as frame_of, high as high_of, signature as signature_of, structure as structure_of,
+    types as types_of,
 };
 use vect_lift::x86::X86Lifter;
 use vect_project::{Project, overlay_rva};
@@ -35,8 +35,39 @@ struct Cli {
     /// базу) или `prof` из `useful-lib/prof-cli`; см. `docs/profiling.md`.
     #[arg(long, global = true, value_name = "FILE")]
     prof: Option<PathBuf>,
+    /// Отчёт о времени анализа (LOG-1) после вывода команды, в stderr: по
+    /// фазе (открытие, поиск функций, перепись) строка человеку и машинная
+    /// `perf v=1 …` с версией и коммитом; см. `docs/perf-log.md`. stdout
+    /// команды не меняется.
+    #[arg(long, global = true)]
+    perf: bool,
     #[command(subcommand)]
     command: Command,
+}
+
+impl Command {
+    /// Образ, который команда открывает (для SHA-256 в отчёте `--perf`).
+    fn image_path(&self) -> Option<&str> {
+        match self {
+            Command::Functions { path, .. }
+            | Command::Cfg { path, .. }
+            | Command::Xrefs { path, .. }
+            | Command::Search { path, .. }
+            | Command::Vir { path, .. }
+            | Command::Ssa { path, .. }
+            | Command::Signature { path, .. }
+            | Command::Frame { path, .. }
+            | Command::High { path, .. }
+            | Command::Structure { path, .. }
+            | Command::Decompile { path, .. }
+            | Command::Deobf { path, .. }
+            | Command::Types { path, .. }
+            | Command::Census { path, .. }
+            | Command::SsaCensus { path, .. }
+            | Command::Incremental { path, .. } => Some(path),
+            Command::Project { .. } => None,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -287,9 +318,18 @@ fn install_panic_hook() {
 fn main() -> Result<()> {
     init_tracing();
     install_panic_hook();
+    vect_perf::set_build_from_env!();
     let cli = Cli::parse();
     let profiler = cli.prof.as_deref().map(start_profile).transpose()?;
+    let perf = cli.perf.then(|| perf::Collector::start(cli.command.image_path()));
     let result = run(cli.command);
+    // После вывода команды и при ошибке тоже: отчёт об отказе открытия —
+    // тоже отчёт.
+    if let Some(perf) = perf {
+        for line in perf.lines() {
+            eprintln!("{line}");
+        }
+    }
     if let Some((profiler, path)) = profiler {
         // Слить кольца и закрыть файл (индекс и подвал); без этого файл
         // тоже читается — до последнего целого кадра.
@@ -359,11 +399,7 @@ fn run(command: Command) -> Result<()> {
 /// Телеметрия исполнений (`take_executed`) команде не нужна — её читает
 /// только оракул (`incremental`), который включает её сам.
 fn open(path: &str) -> Result<(Database, ImageInput)> {
-    let pdb = sidecar_pdb(Path::new(path));
-    let (db, img) = open_path_with_pdb(Path::new(path), pdb.as_deref())
-        .with_context(|| format!("parsing {path}"))?;
-    db.set_telemetry(false);
-    Ok((db, img))
+    perf::open(path)
 }
 
 fn image_paths_match(stored: &Path, given: &Path) -> bool {
@@ -520,7 +556,7 @@ fn functions(path: &str, project: Option<&str>) -> Result<()> {
     let (mut db, img) = open(path)?;
     apply_seeds(&mut db, img, view.as_ref());
     let image = img.parsed(&db);
-    let found = functions_of(&db, img);
+    let found = perf::functions(&db, img, path);
 
     match view {
         Some(view) => {
@@ -552,7 +588,7 @@ fn cfg(path: &str, addr: u64) -> Result<()> {
 /// в граф не входит — как у запроса.
 fn xrefs(path: &str, addr: u64) -> Result<()> {
     let (db, img) = open(path)?;
-    let found = functions_of(&db, img);
+    let found = perf::functions(&db, img, path);
     if found.binary_search(&addr).is_err() {
         bail!("{addr:#x} is not a function in {path}");
     }
@@ -575,7 +611,7 @@ fn search(
     let (mut db, img) = open(path)?;
     apply_seeds(&mut db, img, view.as_ref());
     let overlay = view.map(|v| v.overlay).unwrap_or_default();
-    let found = functions_of(&db, img);
+    let found = perf::functions(&db, img, path);
     let names = vect_db::fold_names(&db, img, found, &overlay);
     let q = vect_db::SearchQuery { mode, query, insn_addr: addr, names: &names, overlay: &overlay };
     let hits = match vect_db::search(&db, img, &q) {
@@ -724,7 +760,8 @@ fn decompile(path: &str, addr: u64, project: Option<&str>) -> Result<()> {
     let bits = img.parsed(&db).bits();
     let printed = match view {
         Some(view) => {
-            let names = vect_db::fold_names(&db, img, functions_of(&db, img), &view.overlay);
+            let names =
+                vect_db::fold_names(&db, img, perf::functions(&db, img, path), &view.overlay);
             let p = decompile_with_names(&db, img, f, Some(&names));
             vect_print::decompile_text(path, bits, addr, &p)
         }
@@ -764,7 +801,11 @@ fn types(path: &str, addr: u64) -> Result<()> {
 /// всем блокам всех найденных функций образа.
 fn census(path: &str, top: usize, intrinsics: bool) -> Result<()> {
     let (db, img) = open(path)?;
-    let c = vect_db::census(&db, img);
+    let total = perf::functions(&db, img, path).len();
+    let c = perf::walk(vect_perf::Phase::Census, path, total, || {
+        let c = vect_db::census(&db, img);
+        (c, c.functions)
+    });
 
     print!("{}", vect_print::census(path, img.parsed(&db).bits(), c, top, intrinsics));
     Ok(())
@@ -775,8 +816,13 @@ fn census(path: &str, top: usize, intrinsics: bool) -> Result<()> {
 /// разошлись (обязано быть ноль), и что стало с флагами.
 fn ssa_census(path: &str, states: usize) -> Result<()> {
     let (db, img) = open(path)?;
+    // Время в выводе — как было: поиск функций и перепись вместе.
     let started = std::time::Instant::now();
-    let c = vect_db::ssa_census(&db, img, vect_db::clamp_states(states));
+    let total = perf::functions(&db, img, path).len();
+    let c = perf::walk(vect_perf::Phase::SsaCensus, path, total, || {
+        let c = vect_db::ssa_census(&db, img, vect_db::clamp_states(states));
+        (c, c.functions)
+    });
     let elapsed = started.elapsed();
 
     print!("{}", vect_print::ssa_census(path, img.parsed(&db).bits(), c, Some(elapsed)));

@@ -73,7 +73,9 @@ vect-types    = { path = "crates/vect-types" }
 vect-project  = { path = "crates/vect-project" }
 vect-ui       = { path = "crates/vect-ui" }
 vect-theme    = { path = "crates/vect-theme" }
-vect-perf     = { path = "crates/vect-perf" }
+# Без умолчаний: build-скриптам бинарей (`stamp`) замер Win32 не нужен;
+# остальные берут `features = ["measure"]`.
+vect-perf     = { path = "crates/vect-perf", default-features = false }
 
 # GUI (архитектура §11). Свой цикл winit + egui-wgpu, не eframe.
 egui       = "=0.36.2"

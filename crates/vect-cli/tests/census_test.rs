@@ -93,3 +93,52 @@ fn the_stage_gate_is_zero_refusals_on_every_sample() {
     }
     assert!(any, "ни одного образа на хосте");
 }
+
+/// LOG-1: `--perf` печатает отчёт о времени анализа в stderr — по фазе
+/// строку человеку и машинную `perf v=1` с ключами схемы, по порядку; stdout
+/// команды тот же, что без флага.
+#[test]
+fn perf_flag_prints_the_timing_report_to_stderr_and_leaves_stdout_alone() {
+    use std::process::Command;
+    let path = SAMPLES[0];
+    if !Path::new(path).exists() {
+        vect_image::test_input::missing(format_args!("{path}: not present on this host"));
+        return;
+    }
+    let run = |perf: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vectre"));
+        if perf {
+            cmd.arg("--perf");
+        }
+        let out = cmd.args(["census", path, "--top", "3"]).output().expect("vectre runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (plain, quiet) = run(false);
+    let (stdout, stderr) = run(true);
+    assert_eq!(stdout, plain, "--perf must not touch stdout");
+    assert!(!quiet.contains("perf v="), "{quiet}");
+    let machine: Vec<&str> = stderr.lines().filter(|l| l.starts_with("perf v=1 ")).collect();
+    let phases: Vec<&str> = machine
+        .iter()
+        .map(|l| l.split(' ').find_map(|w| w.strip_prefix("phase=")).expect("phase"))
+        .collect();
+    assert_eq!(phases, ["open", "discovery", "census"], "{stderr}");
+    for (line, phase) in machine.iter().zip([
+        vect_perf::Phase::Open,
+        vect_perf::Phase::Discovery,
+        vect_perf::Phase::Census,
+    ]) {
+        let keys: Vec<&str> =
+            line.split(' ').skip(1).map(|w| w.split_once('=').expect("key=value").0).collect();
+        assert_eq!(keys, vect_perf::keys_of(phase), "{line}");
+        assert!(line.contains(" image=notepad.exe ") && line.contains(" outcome=completed "));
+        // `--perf` хеширует образ: sha — 16 цифр, не `-`.
+        let sha = line.split(' ').find_map(|w| w.strip_prefix("sha=")).expect("sha");
+        assert_eq!(sha.len(), 16, "{line}");
+    }
+    let census = machine[2];
+    let total = census.split(' ').find_map(|w| w.strip_prefix("total=")).expect("total");
+    assert!(census.contains(&format!(" done={total} failed=0 cancelled=0 ")), "{census}");
+    assert!(stderr.contains("notepad.exe: census — "), "{stderr}");
+}
