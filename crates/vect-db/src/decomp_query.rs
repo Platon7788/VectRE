@@ -53,8 +53,8 @@ use vect_decomp::signature::{
     CallerSite, Signature, caller_sites as caller_sites_at, infer_signature,
 };
 use vect_decomp::{
-    Budget, Decompiled, Diagnostic, DiagnosticKind, Meter, Partial, Profile, Structured,
-    build_structure, emit_c_named, infer, simplify, types_for_func,
+    Budget, CalleeReads, Decompiled, Diagnostic, DiagnosticKind, Meter, Partial, Profile,
+    Structured, build_structure, emit_c_named, infer, simplify, types_for_func,
 };
 use vect_ir::{OpCode, Operand, SsaFunc};
 use vect_types::{Field, Type, TypeId, TypeStore};
@@ -201,12 +201,82 @@ pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<
     // Свой счётчик: e-graph `simplify` исчерпывал общий, и deobf молча не шёл.
     let mut deobf_meter = Meter::new(budget);
     let bits = img.parsed(db).bits();
-    let extra = vect_deobf::run(&mut p.value, ssa, Some(&pages), bits, &mut deobf_meter);
+    // Сверка переписи CFF/VM сравнивает у вызова то, что вызываемая
+    // читает на входе (её SSA и кадр), а не аргументы выведенной сигнатуры.
+    let callee = |target: u64| callee_reads(db, img, target);
+    let extra = vect_deobf::run_with_callees(
+        &mut p.value,
+        ssa,
+        Some(&pages),
+        bits,
+        &callee,
+        &mut deobf_meter,
+    );
     if !extra.done {
         p.done = false;
     }
     p.diagnostics.extend(extra.diagnostics);
     p
+}
+
+/// Входы функции `target` — то, что она читает до первой записи: регистры
+/// (значения `Origin::Entry` её SSA, у которых есть использования) и слоты
+/// стека выше адреса возврата, которые её кадр читает. `None` — функции нет
+/// среди найденных, её SSA не построен, кадр не сбалансирован или стек выше
+/// адреса возврата читается по неизвестному индексу: тогда сверка
+/// сравнивает все аргументы вызова.
+pub fn callee_reads(db: &dyn Db, img: ImageInput, target: u64) -> Option<CalleeReads> {
+    if functions(db, img).binary_search(&target).is_err() {
+        return None;
+    }
+    let f = Function::new(db, target);
+    if !vir_low(db, img, f).refused.is_empty() {
+        return None;
+    }
+    let Ok(ssa) = vir_ssa(db, img, f) else {
+        return None;
+    };
+    let mut used = vec![false; ssa.values.len()];
+    for b in &ssa.blocks {
+        for phi in &b.phis {
+            for (_, v) in &phi.args {
+                used[v.index()] = true;
+            }
+        }
+        for op in &b.ops {
+            for input in &op.inputs {
+                if let Operand::Value(v) = input {
+                    used[v.index()] = true;
+                }
+            }
+        }
+    }
+    let mut regs: Vec<vect_ir::Varnode> = ssa
+        .values
+        .iter()
+        .enumerate()
+        .filter(|&(i, d)| used[i] && d.origin == vect_ir::Origin::Entry)
+        .filter_map(|(_, d)| match d.location {
+            vect_ir::Location::Slot(vn) => Some(vn),
+            _ => None,
+        })
+        .collect();
+    regs.sort_by_key(|vn| (vn.offset, vn.size));
+    regs.dedup();
+    let fr = frame(db, img, f);
+    if !fr.done || !fr.value.balanced {
+        return None;
+    }
+    let mut stack = Vec::new();
+    for slot in fr.value.slots.iter().filter(|s| s.offset > 0) {
+        if slot.indexed {
+            return None;
+        }
+        if slot.reads > 0 && slot.kind != vect_decomp::frame::SlotKind::ReturnAddress {
+            stack.push((slot.offset, u16::try_from(slot.size).ok()?));
+        }
+    }
+    Some(CalleeReads { regs, stack })
 }
 
 /// Дерево регионов функции `f` (B3, задача 8): [`high`] + [`build_structure`]

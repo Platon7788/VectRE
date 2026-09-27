@@ -891,13 +891,13 @@ fn trap_flatten_decompile_is_3x_plus_1() {
         let text = &d.value.text;
         assert!(!text.contains("switch"), "{} trap_flatten: диспетчер жив:\n{text}", t.arch);
         assert!(d.done, "{} trap_flatten: done=false {:?}", t.arch, d.diagnostics);
-        // DEOBF-3: перепись доказана перебором всех шести состояний
-        // диспетчера, а не выборкой входов.
+        // DEOBF-3: перепись сверена исполнением из каждого из шести
+        // состояний диспетчера, а не только выборкой входов.
         let diag = d.diagnostics.iter().find(|diag| {
             diag.kind == DiagnosticKind::Flattening && diag.message.contains("recovered")
         });
         assert!(
-            diag.is_some_and(|diag| diag.message.contains("proven for all 6 dispatcher states")),
+            diag.is_some_and(|diag| diag.message.contains("from each of all 6 dispatcher states")),
             "{} trap_flatten: нет Flattening recovered перебором: {:?}",
             t.arch,
             d.diagnostics
@@ -916,30 +916,68 @@ fn trap_vm_decompile_is_x_plus_2_times_3() {
         let d = decompile(&t.db, t.img, t.function("trap_vm"));
         let text = &d.value.text;
         assert!(!text.contains("switch"), "{} trap_vm: диспетчер жив:\n{text}", t.arch);
-        assert!(d.done, "{} trap_vm: done=false {:?}", t.arch, d.diagnostics);
-        // DEOBF-3: перепись доказана на каждом из пяти шагов байткода
-        // (`PUSH 2, ADD, PUSH 3, MUL, RET`), а не только выборкой входов.
+        // RV-H (10): перепись сохраняет эпилог с вызовом проверки кадра. Выход
+        // из SSA по модели вызова считает регистр возврата после него
+        // испорченным, а второй аргумент вызова (выведенная сигнатура шире
+        // настоящих входов, DQ-10) — неопределённым: `done == false` только
+        // по этим диагностикам `OutOfSsa`.
+        assert!(
+            d.done
+                || d.diagnostics.iter().all(|x| {
+                    x.kind != DiagnosticKind::OutOfSsa
+                        || x.message.contains("испорченный вызовом")
+                        || x.message.contains("аргумент вызова")
+                }),
+            "{} trap_vm: done=false {:?}",
+            t.arch,
+            d.diagnostics
+        );
+        // DEOBF-3: перепись сверена исполнением после каждого из пяти шагов
+        // байткода (`PUSH 2, ADD, PUSH 3, MUL, RET`), а не только выборкой.
         let diag = d.diagnostics.iter().find(|diag| {
             diag.kind == DiagnosticKind::VmDispatcher && diag.message.contains("recovered")
         });
         assert!(
-            diag.is_some_and(|diag| diag.message.contains("proven for all 5 bytecode steps")),
+            diag.is_some_and(|diag| diag.message.contains("from each of all 5 bytecode steps")),
             "{} trap_vm: нет VmDispatcher recovered перебором: {:?}",
             t.arch,
             d.diagnostics
         );
         eprintln!("{} trap_vm: {:?}", t.arch, diag);
+        // RV-H (10): эпилог с проверкой кадра (вызов) переписью сохранён.
+        let h = high(&t.db, t.img, t.function("trap_vm"));
+        let live = live_blocks(&h.value);
+        let calls = h
+            .value
+            .blocks
+            .iter()
+            .filter(|b| live.contains(&b.id))
+            .flat_map(|b| &b.stmts)
+            .filter(|s| matches!(s, vect_decomp::high::Stmt::Call { .. }))
+            .count();
+        assert_eq!(calls, 1, "{} trap_vm: epilogue call lost", t.arch);
         let has_loop = text.contains("for (") || text.contains("while (") || text.contains("do {");
         assert!(!has_loop, "{} trap_vm: цикл диспетчера жив:\n{text}", t.arch);
-        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        let times3 = compact.contains("*3")
-            || compact.contains("*(int32_t)3")
-            || compact.contains("*(uint32_t)3");
-        let plus2 = compact.contains("+2")
-            || compact.contains("+(int32_t)2")
-            || compact.contains("+(uint32_t)2");
-        assert!(times3 && plus2, "{} trap_vm: нет (x+2)*3:\n{text}", t.arch);
-        assert_no_unused_c_locals(t.arch, "trap_vm", text);
+        // Результат VM — в High переписанного пути: `(a0 + 2) * 3` пишется в
+        // регистр возврата перед эпилогом. В C его теряет выход из SSA: по
+        // модели вызова регистр возврата после проверки кадра испорчен
+        // (эффекты вызываемой не моделируются — DQ-10), и печатается
+        // `return ret`. Это сказано диагностикой `OutOfSsa`, не скрыто.
+        let bits = t.image().bits();
+        let ht = vect_print::high("x", bits, t.addr("trap_vm"), h);
+        let compact: String = ht.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(compact.contains("+2:4)*3:4"), "{} trap_vm: нет (x+2)*3 в High:\n{ht}", t.arch);
+        let c: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let result_in_c =
+            (c.contains("*3") || c.contains("*(uint32_t)3") || c.contains("*(int32_t)3"))
+                && (c.contains("+2") || c.contains("+(uint32_t)2") || c.contains("+(int32_t)2"));
+        assert!(
+            result_in_c
+                || d.diagnostics.iter().any(|x| x.kind == DiagnosticKind::OutOfSsa
+                    && x.message.contains("испорченный вызовом")),
+            "{} trap_vm: результат пропал из C без диагностики:\n{text}",
+            t.arch
+        );
         eprintln!("{} trap_vm: done={} bytes={} recovered", t.arch, d.done, text.len());
     });
 }
@@ -992,6 +1030,21 @@ fn pin_live_out_eax(t: &Traps, func: &str) {
     let f = t.function(func);
     let h = high(&t.db, t.img, f);
     let ssa = vir_ssa(&t.db, t.img, f).as_ref().expect("ssa");
+    // `trap_vm`: эпилог (проверка кадра — вызов, по модели портящий
+    // регистр возврата) перепись сохраняет; результат VM сверяется у его
+    // начала — с обеих сторон.
+    let exit = if func == "trap_vm" {
+        let live = live_blocks(&h.value);
+        h.value
+            .blocks
+            .iter()
+            .filter(|b| live.contains(&b.id))
+            .find(|b| b.stmts.iter().any(|s| matches!(s, vect_decomp::high::Stmt::Call { .. })))
+            .map(|b| b.start)
+            .expect("epilogue with the frame check call")
+    } else {
+        ssa.end
+    };
     let image = image_map(&t.db, t.img);
     let bits = if t.arch == "x86" { 32 } else { 64 };
     let eax = Varnode { space: vect_ir::Space::Register, offset: 0, size: 4 };
@@ -999,8 +1052,8 @@ fn pin_live_out_eax(t: &Traps, func: &str) {
     for (i, st) in states().iter().take(8).enumerate() {
         let mut m_high = seed_machine(st, bits, Some(image));
         let mut m_ssa = seed_machine(st, bits, Some(image));
-        let hs = eval_high(&mut m_high, &h.value, ssa.entry_addr, ssa.end);
-        let ss = m_ssa.run_ssa(ssa, ssa.entry_addr, ssa.end, oracle2::FUEL);
+        let hs = eval_high(&mut m_high, &h.value, ssa.entry_addr, exit);
+        let ss = m_ssa.run_ssa(ssa, ssa.entry_addr, exit, oracle2::FUEL);
         assert!(hs.is_ok(), "{} {func} #{i}: High={hs:?}", t.arch);
         assert!(ss.is_ok(), "{} {func} #{i}: SSA={ss:?}", t.arch);
         // `int x` — первый параметр по соглашению: Win64 — rcx, x86 cdecl —
@@ -1079,4 +1132,47 @@ fn an_indirect_call_through_the_iat_is_printed_by_import_name() {
         }
     }
     assert!(named > 0, "no function prints GetModuleHandleW(...)");
+}
+
+fn live_blocks(h: &vect_decomp::HighFunc) -> std::collections::HashSet<vect_ir::BlockId> {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<vect_ir::BlockId> = h.entry.into_iter().collect();
+    while let Some(id) = stack.pop() {
+        if seen.insert(id)
+            && let Some(b) = h.block(id)
+        {
+            stack.extend(b.succs.iter().copied());
+        }
+    }
+    seen
+}
+
+/// RV-H (10): входы вызываемой — из её SSA. Проверка кадра в эпилоге
+/// `trap_vm` читает первый аргумент (`rcx`/`ecx`) и не читает второй
+/// (`rdx`/`edx`), который выведенная сигнатура ей приписывает. Функции вне
+/// найденных — `None` (сверка сравнит все аргументы).
+#[test]
+fn callee_reads_come_from_the_callee_ssa() {
+    Traps::each(|t| {
+        let h = high(&t.db, t.img, t.function("trap_vm"));
+        let target = h
+            .value
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .find_map(|s| match s {
+                vect_decomp::high::Stmt::Call {
+                    target: vect_decomp::high::CallTarget::Direct(a),
+                    ..
+                } => Some(*a),
+                _ => None,
+            })
+            .expect("epilogue call");
+        let reads = vect_db::callee_reads(&t.db, t.img, target).expect("callee in the image");
+        let rcx = |vn: &vect_ir::Varnode| vn.space == vect_ir::Space::Register && vn.offset == 8;
+        let rdx = |vn: &vect_ir::Varnode| vn.space == vect_ir::Space::Register && vn.offset == 16;
+        assert!(reads.regs.iter().any(rcx), "{}: {reads:?}", t.arch);
+        assert!(!reads.regs.iter().any(rdx), "{}: {reads:?}", t.arch);
+        assert!(vect_db::callee_reads(&t.db, t.img, 0x10).is_none());
+    });
 }

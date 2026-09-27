@@ -14,7 +14,7 @@ mod validate;
 mod vm;
 
 use vect_analysis::CodeSource;
-use vect_decomp::{Diagnostic, DiagnosticKind, Exhausted, HighFunc, Meter};
+use vect_decomp::{CalleeReads, Diagnostic, DiagnosticKind, Exhausted, HighFunc, Meter};
 use vect_ir::SsaFunc;
 
 /// Пробить обфускацию в `high`. MBA — пакет именованных тождеств; opaque —
@@ -26,6 +26,7 @@ use vect_ir::SsaFunc;
 ///
 /// Без сверки переписи CFF/VM исполнением — разрядность образа тут не
 /// известна; сверяет [`run`].
+#[doc(hidden)]
 pub fn deobf(
     high: &mut HighFunc,
     ssa: &SsaFunc,
@@ -43,7 +44,7 @@ fn deobf_with(
     high: &mut HighFunc,
     ssa: &SsaFunc,
     code: Option<&dyn CodeSource>,
-    check: Option<u32>,
+    check: Option<validate::Check>,
     meter: &mut Meter,
 ) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
@@ -119,7 +120,25 @@ pub fn run(
     bits: u32,
     meter: &mut Meter,
 ) -> DeobfOutcome {
-    let diagnostics = deobf_with(high, ssa, code, Some(bits), meter);
+    run_with_callees(high, ssa, code, bits, &|_| None, meter)
+}
+
+/// [`run`], которому известны входы вызываемых функций: `callee(target)` —
+/// регистры и слоты стека, которые функция `target` читает до записи
+/// ([`CalleeReads`], из её SSA и кадра). Сверка переписи сравнивает у
+/// вызова только их, а не все аргументы выведенной (бывает — слишком
+/// широкой) сигнатуры. `None` — входы неизвестны, сравниваются все
+/// аргументы.
+pub fn run_with_callees(
+    high: &mut HighFunc,
+    ssa: &SsaFunc,
+    code: Option<&dyn CodeSource>,
+    bits: u32,
+    callee: &dyn Fn(u64) -> Option<CalleeReads>,
+    meter: &mut Meter,
+) -> DeobfOutcome {
+    let check = validate::Check { bits, callee };
+    let diagnostics = deobf_with(high, ssa, code, Some(check), meter);
     let done = !diagnostics.iter().any(|d| {
         d.kind == DiagnosticKind::BudgetExhausted
             || (matches!(d.kind, DiagnosticKind::Flattening | DiagnosticKind::VmDispatcher)
@@ -130,6 +149,10 @@ pub fn run(
 
 /// Слово в сообщении диагностики «опознано, но не доказано».
 pub(crate) const SUSPECTED: &str = "suspected";
+
+/// Хвост «recovered» без сверки исполнением: [`deobf`] разрядности образа не
+/// знает, и перепись CFF/VM стоит только на доказательстве таблицы.
+pub(crate) const UNCHECKED: &str = "not checked by execution: image bitness unknown";
 
 /// Ложное `mba-add-andor`: `(x&y)+(x|y) → x`. Оракул 2′ обязан разойтись.
 #[doc(hidden)]

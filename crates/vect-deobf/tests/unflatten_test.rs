@@ -377,3 +377,21 @@ fn a_dispatcher_table_in_writable_memory_is_not_proof() {
     );
     assert_eq!(high.blocks, before.blocks);
 }
+
+/// RV-H (9): бюджет, кончившийся на любом шаге (в том числе сразу после
+/// переписи), оставляет High исходным или переписанным целиком.
+#[test]
+fn an_exhausted_budget_never_leaves_a_half_done_rewrite() {
+    let (original, _) = flatten_high(true);
+    let table = Table::new(&case_starts());
+    let ssa = dummy_ssa();
+    let full = budget();
+    for ops in 0..400u64 {
+        let mut high = original.clone();
+        let mut meter = Meter::new(Budget { ops, ..full });
+        let diags = vect_deobf::deobf(&mut high, &ssa, Some(&table), &mut meter);
+        if !recovered(&diags) {
+            assert_eq!(high, original, "ops={ops}: {diags:?}");
+        }
+    }
+}

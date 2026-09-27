@@ -11,16 +11,24 @@
 //! переписывается, подозрение названо диагностикой. Выражение результата
 //! больше [`MAX_EXPR_NODES`] узлов (DAG `dup; mul` раздувается вдвое на шаг)
 //! — тоже отказ, а не экспонента.
+//!
+//! RV-H: перепись делается на копии и принимается целиком или не
+//! применяется (находка 9); параметр 0 не выдумывается (находка 36); пролог
+//! и эпилог остаются, выбрасывается только машина, а вызов или запись в
+//! глобал внутри неё — отказ (находка 10, [`rewrite`],
+//! [`crate::validate::lost_effects`]).
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::smallvec;
 use vect_analysis::CodeSource;
-use vect_decomp::high::{CallTarget, ExprId, ExprKind, HighFunc, Stmt, TypeHint, VarId, VarOrigin};
+use vect_decomp::high::{
+    CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarId, VarOrigin,
+};
 use vect_decomp::{Diagnostic, DiagnosticKind, Exhausted, Meter};
 use vect_ir::{BlockId, OpCode, SsaFunc};
 
 use crate::high_util::{self, Defs, Peel, Work};
-use crate::validate::{self, Cmp, Verdict};
+use crate::validate::{self, Check, Cmp, Verdict};
 
 /// Шесть `case` корпуса; больше — не цель G.
 const MAX_OPS: usize = 6;
@@ -47,7 +55,7 @@ pub(crate) fn apply(
     high: &mut HighFunc,
     ssa: &SsaFunc,
     code: Option<&dyn CodeSource>,
-    check: Option<u32>,
+    check: Option<Check>,
     meter: &mut Meter,
 ) -> Result<Vec<Diagnostic>, Exhausted> {
     meter.tick()?;
@@ -74,53 +82,55 @@ pub(crate) fn apply(
         }
         Detect::Plan(plan) => plan,
     };
-    // Снимок до `interpret`: он заводит в `high` выражения и, быть может,
-    // переменную `a0` — откат несогласной переписи обязан убрать и их.
-    // (Отказы `interpret` ниже их оставляют, как и раньше: вывод тот же.)
-    let before = check.map(|_| high.clone());
-    let Some(expr) = interpret(high, code, &plan, meter)? else {
+    // Перепись — на копии (RV-H, находки 9 и 36): `interpret` заводит узлы,
+    // отказ или исчерпание бюджета на любом шаге оставляют `high` исходным;
+    // `high` меняется только принятой переписью.
+    let mut after = high.clone();
+    meter.spend_ops(crate::unflatten::clone_cost(high))?;
+    let Some((expr, ret_op)) = interpret(&mut after, code, &plan, meter)? else {
         spend_blocks(high, meter)?;
         return Ok(Vec::new());
     };
     // Jump table that is not a VM (lua `getunopr`): interpret may yield
     // widened a0. Rewriting that to `return a0` lies to C and 2′.
-    if is_identity_param0(high, expr) || tree_size(high, expr) > MAX_EXPR_NODES {
+    if is_identity_param0(&after, expr) || tree_size(&after, expr) > MAX_EXPR_NODES {
         spend_blocks(high, meter)?;
         return Ok(Vec::new());
     }
     let addr = plan.addr;
-    rewrite(high, expr);
+    let suspected = |why: String| {
+        vec![Diagnostic {
+            kind: DiagnosticKind::VmDispatcher,
+            addr,
+            message: format!("vm dispatcher {}, not rewritten: {why}", crate::SUSPECTED),
+        }]
+    };
+    let exits = match rewrite(&mut after, expr, &plan, ret_op, ssa.end) {
+        Ok(exits) => exits,
+        Err(why) => {
+            spend_blocks(high, meter)?;
+            return Ok(suspected(why.to_owned()));
+        }
+    };
     spend_blocks(high, meter)?;
+    if let Some(why) = validate::lost_effects(high, &after) {
+        return Ok(suspected(why));
+    }
     let mut how = None;
-    if let (Some(bits), Some(before)) = (check, before) {
-        // Бюджет кончился посреди сверки — непроверенная перепись не
-        // остаётся.
-        let verdict = match verify(&before, high, ssa, bits, code, &plan, meter) {
-            Ok(v) => v,
-            Err(e) => {
-                *high = before;
-                return Err(e);
-            }
-        };
+    if let Some(chk) = check {
+        let verdict = verify(high, &after, ssa, chk, code, &plan, &exits, meter)?;
         if let Verdict::Disagrees(at) = &verdict {
-            *high = before;
-            return Ok(vec![Diagnostic {
-                kind: DiagnosticKind::VmDispatcher,
-                addr,
-                message: format!(
-                    "vm dispatcher {}, not rewritten: the rewrite disagrees with the original {at}",
-                    crate::SUSPECTED
-                ),
-            }]);
+            return Ok(suspected(format!("the rewrite disagrees with the original {at}")));
         }
         how = Some(verdict.how());
     }
+    *high = after;
     Ok(vec![Diagnostic {
         kind: DiagnosticKind::VmDispatcher,
         addr,
         message: match how {
             Some(how) => format!("vm dispatcher recovered ({how})"),
-            None => "vm dispatcher recovered".to_owned(),
+            None => format!("vm dispatcher recovered ({})", crate::UNCHECKED),
         },
     }])
 }
@@ -134,17 +144,19 @@ pub(crate) fn apply(
 /// переписанный — выражение, которое [`interpret`] строит по тем же
 /// байтам. Совпасть обязана вершина стека после каждого шага, а не только
 /// итог: ошибка хендлера, которую поздний шаг случайно гасит, тоже видна.
+#[allow(clippy::too_many_arguments)]
 fn verify(
     before: &HighFunc,
     after: &HighFunc,
     ssa: &SsaFunc,
-    bits: u32,
+    chk: Check,
     code: &dyn CodeSource,
     plan: &Plan,
+    exits: &[u64],
     meter: &mut Meter,
 ) -> Result<Verdict, Exhausted> {
     let image = validate::image_of(code, &plan.proof);
-    if !validate::sampled(before, after, ssa, bits, &image, plan.exit, meter)? {
+    if !validate::sampled(before, after, ssa, chk, &image, exits, meter)? {
         return Ok(Verdict::Disagrees("on sample inputs".to_owned()));
     }
     let Some(steps) = trace(code, plan) else {
@@ -172,12 +184,15 @@ fn verify(
         bytes.push(ret_op);
         let patched = Patched { inner: code, base: plan.base, bytes };
         let image_k = validate::image_of(&patched, &plan.proof);
+        meter.spend_ops(crate::unflatten::clone_cost(before))?;
         let mut probe = before.clone();
-        let Some(expr) = interpret(&mut probe, &patched, plan, meter)? else {
+        let Some((expr, op)) = interpret(&mut probe, &patched, plan, meter)? else {
             return Ok(Verdict::Sampled(format!("bytecode step {k} cannot be interpreted")));
         };
-        rewrite(&mut probe, expr);
-        match validate::probe(before, &probe, ssa, bits, &image_k, plan.exit, &[], meter)? {
+        let Ok(exits_k) = rewrite(&mut probe, expr, plan, op, ssa.end) else {
+            return Ok(Verdict::Sampled(format!("bytecode step {k} cannot be rewritten")));
+        };
+        match validate::probe(before, &probe, ssa, chk, &image_k, &exits_k, &[], meter)? {
             Cmp::Same => {}
             Cmp::Differ => {
                 return Ok(Verdict::Disagrees(format!("after bytecode step {k}")));
@@ -189,7 +204,7 @@ fn verify(
             }
         }
     }
-    Ok(Verdict::Proven { n, of: "bytecode steps" })
+    Ok(Verdict::Checked { n, of: "bytecode steps" })
 }
 
 /// Шаги байткода от начала до первого `Ret`: где кончается каждый (pc
@@ -249,12 +264,13 @@ struct Plan {
     addr: u64,
     base: u64,
     ops: FxHashMap<u64, Kind>,
+    /// Опкод → хендлер (блок) по таблице.
+    handlers: FxHashMap<u64, BlockId>,
+    /// Блок диспетчера (`JumpInd` по таблице опкодов).
+    disp: BlockId,
     /// Байты образа, на которых стоит доказательство: байткод (не дальше
     /// [`MAX_STEPS`] шагов по два байта) и таблица опкодов.
     proof: Vec<crate::validate::Range>,
-    /// Где остановить исходный High при сверке: начало эпилога, в который
-    /// уходит хендлер `Ret`, или конец функции (см. [`crate::validate::agrees`]).
-    exit: u64,
 }
 
 enum Detect {
@@ -328,20 +344,13 @@ fn detect(
         return Detect::None;
     }
     let mut ops = FxHashMap::default();
+    let handlers: FxHashMap<u64, BlockId> = by_op.iter().map(|(&op, &id)| (op, id)).collect();
     let mut by_op: Vec<(u64, BlockId)> = by_op.into_iter().collect();
     by_op.sort_unstable_by_key(|(op, _)| *op);
-    let mut exit = ssa.end;
     for (op, id) in by_op {
         let Some(kind) = classify(high, defs, id, w) else {
             continue;
         };
-        if kind == Kind::Ret
-            && let Some(Stmt::Branch { cond: None, taken, leave: None, .. }) =
-                high_util::block(high, defs, id).and_then(|b| b.stmts.last())
-            && let Some(epilogue) = high_util::block(high, defs, *taken)
-        {
-            exit = epilogue.start;
-        }
         ops.insert(op, kind);
     }
     if !ops.values().any(|k| *k == Kind::Push) || !ops.values().any(|k| *k == Kind::Ret) {
@@ -349,7 +358,8 @@ fn detect(
     }
     let mut proof = vec![(base, 2 * MAX_STEPS as u64)];
     proof.extend(table);
-    let plan = Plan { addr, base, ops, proof, exit };
+    let disp = high.blocks[disp_i].id;
+    let plan = Plan { addr, base, ops, handlers, disp, proof };
     // Байткод — тоже доказательство: в записываемой памяти программа могла
     // его переписать до исполнения (RV-H, находка 4).
     match trace(code, &plan) {
@@ -364,19 +374,27 @@ fn detect(
     Detect::Plan(plan)
 }
 
+/// Прогнать байткод: выражение вершины стека на `Ret` и опкод этого `Ret`.
+/// Начальный стек — `[a0]`; у функции без параметра 0 его нет, и
+/// выдумывать `a0` нельзя (RV-H, находка 36) — отказ.
 fn interpret(
     high: &mut HighFunc,
     code: &dyn CodeSource,
     plan: &Plan,
     meter: &mut Meter,
-) -> Result<Option<ExprId>, Exhausted> {
-    let param = param0(high).unwrap_or_else(|| {
-        high.intern_var(
+) -> Result<Option<(ExprId, u64)>, Exhausted> {
+    // Переменной параметра 0 может не быть (x86: параметр читается из кадра
+    // `[ebp + 8]`), но сигнатура знает, где он лежит, — тогда заводится
+    // переменная этого параметра. Нет параметра 0 и в сигнатуре — отказ.
+    let param = match param0(high) {
+        Some(p) => p,
+        None if high.params.iter().any(|(i, _)| *i == 0) => high.intern_var(
             "a0".to_owned(),
             TypeHint::Unknown { size: 4 },
             VarOrigin::Param { index: 0 },
-        )
-    });
+        ),
+        None => return Ok(None),
+    };
     let mut x = high.intern(ExprKind::Var(param));
     if expr_size(high, x) > 4 {
         let z = high.intern(ExprKind::Const { value: 0, size: 1 });
@@ -424,32 +442,115 @@ fn interpret(
                 };
                 stack.push(top);
             }
-            Kind::Ret => return Ok(stack.last().copied()),
+            Kind::Ret => return Ok(stack.last().map(|&e| (e, u64::from(op)))),
         }
     }
     Ok(None)
 }
 
-fn rewrite(high: &mut HighFunc, expr: ExprId) {
-    let Some(entry) = high.entry else {
-        return;
+/// Переписать VM в прямой поток, не теряя ничего вне машины (RV-H,
+/// находка 10). Вход остаётся — пролог с его записями и вызовами; его
+/// переход в машину ведёт в новый блок, в котором по порядку: операторы
+/// пути от входа в машину до диспетчера (заголовок цикла, выборка опкода —
+/// они определяют переменные, которые читают хендлер `Ret` и эпилог),
+/// операторы хендлера `Ret` этого байткода, запись результата `expr` в
+/// регистр возврата и переход хендлера `Ret` — в эпилог (или его `return`).
+/// Эпилог остаётся как был: вызов проверки кадра и прочее исполняются.
+/// Машина (диспетчер и хендлеры) становится недостижимой.
+///
+/// Возвращает точки сверки: начало эпилога (там регистр возврата — ещё
+/// результат VM) и `end` — конец функции.
+fn rewrite(
+    high: &mut HighFunc,
+    expr: ExprId,
+    plan: &Plan,
+    ret_op: u64,
+    end: u64,
+) -> Result<Vec<u64>, &'static str> {
+    let entry = high.entry.ok_or("no entry block")?;
+    let ret_block = *plan.handlers.get(&ret_op).ok_or("no handler for the ret opcode")?;
+    let pi = high.blocks.iter().position(|b| b.id == entry).ok_or("no entry block")?;
+    let [into] = high.blocks[pi].succs.as_slice() else {
+        return Err("the entry block does not enter the machine unconditionally");
     };
-    let Some(i) = high.blocks.iter().position(|b| b.id == entry) else {
-        return;
+    if !matches!(
+        high.blocks[pi].stmts.iter().rev().find(|s| s.is_terminator()),
+        None | Some(Stmt::Branch { cond: None, leave: None, .. })
+    ) {
+        return Err("the entry block does not enter the machine unconditionally");
+    }
+    let handlers: FxHashSet<BlockId> = plan.handlers.values().copied().collect();
+    let path = path_to(high, *into, plan.disp, &handlers)
+        .ok_or("no path from the entry into the dispatcher")?;
+    let ret = high.block(ret_block).ok_or("no ret handler block")?.clone();
+    let mut stmts: Vec<Stmt> = Vec::new();
+    for id in path.iter().chain(std::iter::once(&ret_block)) {
+        let b = high.block(*id).ok_or("missing block")?;
+        stmts.extend(b.stmts.iter().filter(|s| !s.is_terminator()).cloned());
+    }
+    // Регистр возврата: переменная, которую пишет хендлер `Ret`, иначе любая
+    // переменная регистра 0, иначе новая.
+    let ret_var = ret
+        .stmts
+        .iter()
+        .rev()
+        .find_map(|s| match s {
+            Stmt::Assign { dst, .. }
+                if matches!(
+                    high.vars.get(dst.index()).map(|v| v.origin),
+                    Some(VarOrigin::LiveOut { slot: 0 })
+                ) =>
+            {
+                Some(*dst)
+            }
+            _ => None,
+        })
+        .or_else(|| live_out0(high))
+        .unwrap_or_else(|| {
+            let size = expr_size(high, expr);
+            high.intern_var(
+                "ret".to_owned(),
+                TypeHint::Unknown { size },
+                VarOrigin::LiveOut { slot: 0 },
+            )
+        });
+    let src = widen_to(high, expr, var_size(high, ret_var));
+    stmts.push(Stmt::Assign { dst: ret_var, src, addr: ret.start });
+    let (tail, succs, exits) = match ret.stmts.iter().rev().find(|s| s.is_terminator()) {
+        Some(t @ Stmt::Branch { cond: None, taken, leave: None, .. }) => {
+            let epilogue = high.block(*taken).ok_or("no epilogue block")?.start;
+            let exits = if epilogue == end { vec![end] } else { vec![epilogue, end] };
+            (t.clone(), vec![*taken], exits)
+        }
+        Some(t @ Stmt::Return { .. }) => (t.clone(), Vec::new(), vec![end]),
+        None => match ret.succs.as_slice() {
+            [next] => {
+                let epilogue = high.block(*next).ok_or("no epilogue block")?.start;
+                let exits = if epilogue == end { vec![end] } else { vec![epilogue, end] };
+                let t = Stmt::Branch {
+                    cond: None,
+                    taken: *next,
+                    fall: None,
+                    leave: None,
+                    addr: ret.end,
+                };
+                (t, vec![*next], exits)
+            }
+            _ => return Err("the ret handler does not end in a plain exit"),
+        },
+        Some(_) => return Err("the ret handler does not end in a plain exit"),
     };
-    let addr = high.blocks[i].start;
-    let size = expr_size(high, expr);
-    let ret = live_out0(high).unwrap_or_else(|| {
-        high.intern_var(
-            "ret".to_owned(),
-            TypeHint::Unknown { size },
-            VarOrigin::LiveOut { slot: 0 },
-        )
-    });
-    let src = widen_to(high, expr, var_size(high, ret));
-    high.blocks[i].stmts =
-        vec![Stmt::Assign { dst: ret, src, addr }, Stmt::Return { val: Some(src), addr }];
-    high.blocks[i].succs.clear();
+    stmts.push(tail);
+    let id = BlockId::after(high.blocks.iter().map(|b| b.id));
+    let start = high.blocks.iter().map(|b| b.end.max(b.start)).max().unwrap_or(0).saturating_add(1);
+    high.blocks.push(HighBlock { id, start, end: start, succs, preds: Vec::new(), stmts });
+    let at = high.blocks[pi].stmts.last().map_or(high.blocks[pi].start, stmt_addr);
+    let goto = Stmt::Branch { cond: None, taken: id, fall: None, leave: None, addr: at };
+    match high.blocks[pi].stmts.iter().rposition(Stmt::is_terminator) {
+        Some(i) => high.blocks[pi].stmts[i] = goto,
+        None => high.blocks[pi].stmts.push(goto),
+    }
+    high.blocks[pi].succs = vec![id];
     let live = high_util::reachable(high);
     for b in &mut high.blocks {
         if !live.contains(&b.id) {
@@ -459,6 +560,49 @@ fn rewrite(high: &mut HighFunc, expr: ExprId) {
     }
     high_util::rebuild_preds(high);
     high.keep_reachable_vars();
+    Ok(exits)
+}
+
+/// Кратчайший путь (по блокам) от `from` до `to`, не заходя в хендлеры.
+fn path_to(
+    high: &HighFunc,
+    from: BlockId,
+    to: BlockId,
+    handlers: &FxHashSet<BlockId>,
+) -> Option<Vec<BlockId>> {
+    let mut parent: FxHashMap<BlockId, BlockId> = FxHashMap::default();
+    let mut queue = std::collections::VecDeque::from([from]);
+    let mut seen: FxHashSet<BlockId> = FxHashSet::from_iter([from]);
+    while let Some(cur) = queue.pop_front() {
+        if cur == to {
+            let mut path = vec![cur];
+            let mut at = cur;
+            while let Some(&p) = parent.get(&at) {
+                path.push(p);
+                at = p;
+            }
+            path.reverse();
+            return Some(path);
+        }
+        for &n in &high.block(cur)?.succs {
+            if !handlers.contains(&n) && seen.insert(n) {
+                parent.insert(n, cur);
+                queue.push_back(n);
+            }
+        }
+    }
+    None
+}
+
+fn stmt_addr(s: &Stmt) -> u64 {
+    match s {
+        Stmt::Assign { addr, .. }
+        | Stmt::Call { addr, .. }
+        | Stmt::Branch { addr, .. }
+        | Stmt::Return { addr, .. }
+        | Stmt::JumpInd { addr, .. } => *addr,
+        Stmt::Store { addr_insn, .. } => *addr_insn,
+    }
 }
 
 fn classify(high: &HighFunc, defs: &Defs, id: BlockId, w: &mut Work) -> Option<Kind> {

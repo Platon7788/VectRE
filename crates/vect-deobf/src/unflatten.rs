@@ -24,7 +24,7 @@ use vect_decomp::{Diagnostic, DiagnosticKind, Exhausted, Meter};
 use vect_ir::{BlockId, OpCode, SsaFunc};
 
 use crate::high_util::{self, Defs, Peel, Work};
-use crate::validate::{self, Cmp, Verdict};
+use crate::validate::{self, Check, Cmp, Verdict};
 
 /// Малое состояние CFF: шесть `case` плюс запас.
 const MAX_STATE: u64 = 32;
@@ -39,7 +39,7 @@ pub(crate) fn apply(
     high: &mut HighFunc,
     ssa: &SsaFunc,
     code: Option<&dyn CodeSource>,
-    check: Option<u32>,
+    check: Option<Check>,
     meter: &mut Meter,
 ) -> Result<Vec<Diagnostic>, Exhausted> {
     meter.tick()?;
@@ -65,22 +65,24 @@ pub(crate) fn apply(
     let addr = plan.addr;
     let proof = plan.proof.clone();
     let shape = plan.shape.clone();
-    let before = check.map(|_| high.clone());
-    rewrite(high, plan);
+    // Перепись — на копии; `high` меняется только принятой переписью.
+    // Исчерпание бюджета после переписи (RV-H, находка 9) или посреди
+    // сверки оставляет `high` исходным.
+    let mut after = high.clone();
+    meter.spend_ops(clone_cost(high))?;
+    rewrite(&mut after, plan);
     spend_blocks(high, meter)?;
+    if let Some(why) = validate::lost_effects(high, &after) {
+        return Ok(vec![Diagnostic {
+            kind: DiagnosticKind::Flattening,
+            addr,
+            message: format!("flattening {}, not rewritten: {why}", crate::SUSPECTED),
+        }]);
+    }
     let mut how = None;
-    if let (Some(bits), Some(before), Some(code)) = (check, before, code) {
-        // Бюджет кончился посреди сверки — непроверенная перепись не
-        // остаётся.
-        let verdict = match verify(&before, high, ssa, bits, code, &proof, shape.as_ref(), meter) {
-            Ok(v) => v,
-            Err(e) => {
-                *high = before;
-                return Err(e);
-            }
-        };
+    if let (Some(chk), Some(code)) = (check, code) {
+        let verdict = verify(high, &after, ssa, chk, code, &proof, shape.as_ref(), meter)?;
         if let Verdict::Disagrees(at) = &verdict {
-            *high = before;
             return Ok(vec![Diagnostic {
                 kind: DiagnosticKind::Flattening,
                 addr,
@@ -92,12 +94,13 @@ pub(crate) fn apply(
         }
         how = Some(verdict.how());
     }
+    *high = after;
     Ok(vec![Diagnostic {
         kind: DiagnosticKind::Flattening,
         addr,
         message: match how {
             Some(how) => format!("flattening recovered ({how})"),
-            None => "flattening recovered".to_owned(),
+            None => format!("flattening recovered ({})", crate::UNCHECKED),
         },
     }])
 }
@@ -121,14 +124,14 @@ fn verify(
     before: &HighFunc,
     after: &HighFunc,
     ssa: &SsaFunc,
-    bits: u32,
+    chk: Check,
     code: &dyn CodeSource,
     proof: &[validate::Range],
     shape: Option<&Shape>,
     meter: &mut Meter,
 ) -> Result<Verdict, Exhausted> {
     let image = validate::image_of(code, proof);
-    if !validate::sampled(before, after, ssa, bits, &image, ssa.end, meter)? {
+    if !validate::sampled(before, after, ssa, chk, &image, &[ssa.end], meter)? {
         return Ok(Verdict::Disagrees("on sample inputs".to_owned()));
     }
     let Some(shape) = shape else {
@@ -149,12 +152,14 @@ fn verify(
         let live = after.block(arm).is_some_and(|b| !b.stmts.is_empty());
         let keeps: &[Option<BlockId>] = if live { &[None, Some(arm)] } else { &[None] };
         for &keep in keeps {
+            // Две копии High на пробу — их цена.
+            meter.spend_ops(clone_cost(before).saturating_add(clone_cost(after)))?;
             let (Some(b), Some(a)) =
                 (force(before, shape, s, None, keep), force(after, shape, s, Some(arm), keep))
             else {
                 return Ok(Verdict::Sampled(format!("dispatcher state {s} cannot be forced")));
             };
-            match validate::probe(&b, &a, ssa, bits, &image, ssa.end, &mid, meter)? {
+            match validate::probe(&b, &a, ssa, chk, &image, &[ssa.end], &mid, meter)? {
                 Cmp::Same => {}
                 Cmp::Differ => {
                     return Ok(Verdict::Disagrees(format!("from dispatcher state {s}")));
@@ -167,7 +172,7 @@ fn verify(
             }
         }
     }
-    Ok(Verdict::Proven { n, of: "dispatcher states" })
+    Ok(Verdict::Checked { n, of: "dispatcher states" })
 }
 
 /// Проба: копия `high`, где начальная запись слота состояния пишет `s`,
@@ -232,6 +237,12 @@ enum Detect {
         why: &'static str,
     },
     Plan(Plan),
+}
+
+/// Цена копии High: узлы выражений и операторы.
+pub(crate) fn clone_cost(high: &HighFunc) -> u64 {
+    let stmts: usize = high.blocks.iter().map(|b| b.stmts.len()).sum();
+    u64::try_from(high.exprs.len().saturating_add(stmts)).unwrap_or(u64::MAX)
 }
 
 fn spend_blocks(high: &HighFunc, meter: &mut Meter) -> Result<(), Exhausted> {

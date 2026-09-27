@@ -227,14 +227,18 @@ fn flattening(diags: &[vect_decomp::Diagnostic]) -> Vec<String> {
         .collect()
 }
 
-/// Чистый CFF: перепись доказана для всех шести состояний.
+/// Чистый CFF: перепись сверена исполнением на выборке и из каждого из
+/// шести состояний диспетчера — и сообщение говорит ровно это, не
+/// «доказано» (RV-H, находка 26).
 #[test]
-fn a_clean_flattening_is_proven_for_every_dispatcher_state() {
+fn a_clean_flattening_is_checked_from_every_dispatcher_state() {
     let mut high = flatten(false);
     let out = vect_deobf::run(&mut high, &ssa(), Some(&table()), 64, &mut meter());
     let msgs = flattening(&out.diagnostics);
     assert!(
-        msgs.iter().any(|m| m == "flattening recovered (proven for all 6 dispatcher states)"),
+        msgs.iter().any(|m| m
+            == "flattening recovered (checked by execution on 8 sample inputs and from each of \
+                all 6 dispatcher states on 2 inputs)"),
         "{msgs:?}"
     );
     assert!(out.done);
@@ -251,7 +255,12 @@ fn a_divergence_that_eight_samples_miss_is_rejected_by_the_state_sweep() {
     // Перепись без сверки (`deobf`) делается — и она неверна на `x == K`.
     let mut rewritten = original.clone();
     let diags = vect_deobf::deobf(&mut rewritten, &ssa(), Some(&table()), &mut meter());
-    assert!(flattening(&diags).iter().any(|m| m == "flattening recovered"), "{diags:?}");
+    assert!(
+        flattening(&diags)
+            .iter()
+            .any(|m| m == "flattening recovered (not checked by execution: image bitness unknown)"),
+        "{diags:?}"
+    );
     assert_ne!(rewritten.blocks, original.blocks);
     assert_ne!(
         eax(&original, 0, Some(K)),
