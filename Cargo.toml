@@ -73,6 +73,7 @@ vect-types    = { path = "crates/vect-types" }
 vect-project  = { path = "crates/vect-project" }
 vect-ui       = { path = "crates/vect-ui" }
 vect-theme    = { path = "crates/vect-theme" }
+vect-perf     = { path = "crates/vect-perf" }
 
 # GUI (архитектура §11). Свой цикл winit + egui-wgpu, не eframe.
 egui       = "=0.36.2"
@@ -170,8 +171,9 @@ rand               = "0.10"
 notify             = "8"
 
 [workspace.lints.rust]
-# Небезопасный код — только там, где без него нельзя (Win32 в `vect-ui`, у
-# него своя таблица `[lints]` с `deny` и точечными `#[allow(unsafe_code)]`).
+# Небезопасный код — только там, где без него нельзя (Win32 в `vect-ui` и
+# счётчики CPU/памяти в `vect-perf`; у них своя таблица `[lints]` с `deny` и
+# точечными `#[allow(unsafe_code)]`).
 # Остальные члены берут эту таблицу через `[lints] workspace = true`.
 unsafe_code = "forbid"
 

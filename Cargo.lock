@@ -5608,6 +5608,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vect-perf"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "vect-print"
 version = "0.1.0"
 dependencies = [

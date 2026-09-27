@@ -51,7 +51,7 @@ for the architecture.
   untracked `.cargo/config.toml`; without it use `cargo run -p xtask --`.
 
 ## Layout
-- `crates/` — 17 workspace members, one responsibility each
+- `crates/` — 18 workspace members, one responsibility each
   (see the crate table in `docs/VectRE-Concept-v2.4.md`)
 - `xtask/` — housekeeping tools (`functions-audit`, `ghidra`)
 - `docs/` — architecture, MCP reference, stage journals

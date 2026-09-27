@@ -101,6 +101,7 @@ Seventeen crates, each single-responsibility:
 | `vect-print`       | Text printers used by both CLI and MCP so their outputs match        |
 | `vect-cli`         | `vectre` CLI subcommands                                             |
 | `vect-mcp`         | MCP server, read + write tools, task manager                         |
+| `vect-perf`        | Analysis timing report (LOG-1): phase meter, human + `perf v=1` line |
 | `vect-theme`       | Night Rider palette + font install (Noto + system CJK fallback)      |
 | `vect-ui`          | egui shell: nav, listing, graph, hex, xrefs, project hub             |
 

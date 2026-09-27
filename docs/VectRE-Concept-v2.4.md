@@ -65,6 +65,7 @@ egui-native GUI. AI-интеграция — через встроенный **M
 | `vect-print` | Текстовые принтеры (общий вывод CLI и MCP) | unit |
 | `vect-cli` | `vectre` CLI-подкоманды | unit |
 | `vect-mcp` | MCP-сервер, read / write инструменты, менеджер задач | `mirror_test`, `tools_test` |
+| `vect-perf` | Отчёт о времени анализа (LOG-1): фазы, замер (стена, пауза, CPU потоков, пик памяти), строка человеку RU/EN и машинная `perf v=1` | unit |
 | `vect-theme` | Палитра `Night Rider` + шрифты (Noto + system CJK fallback) | unit |
 | `vect-ui` | egui-native shell: nav, listing, graph, hex, xrefs, project hub | `view_state_test`, ~285 unit |
 

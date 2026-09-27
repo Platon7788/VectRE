@@ -1,0 +1,36 @@
+[package]
+name = "vect-perf"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+license.workspace      = true
+publish.workspace      = true
+
+# LOG-1: отчёт о времени анализа образа — один тип на UI, CLI и MCP, две
+# его печати (строка человеку RU/EN и машинная `perf v=1 key=value`) и
+# замер фазы (стена, пауза, CPU потоков, пик частных байт процесса).
+# Зависимостей — `tracing` (отчёт уходит в журнал) и Win32 для CPU потоков
+# и памяти процесса. Своя таблица `[lints]`, как у `vect-ui`: чтение
+# счётчиков Win32 требует `unsafe` (модуль `sys`).
+[dependencies]
+tracing.workspace = true
+
+[features]
+default = ["measure"]
+# Замер через Win32. Без него (build-зависимость бинарей, которой нужен
+# только `stamp`) CPU и память — `None`, и `windows-sys` не собирается.
+measure = ["dep:windows-sys"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+# Своя таблица вместо `workspace = true`: `forbid` воркспейса не снимается
+# локальным `#[allow]`, а `sys.rs` зовёт Win32. `deny` + точечные
+# `#[allow(unsafe_code)]` там; остальное как в `[workspace.lints]`.
+[lints.rust]
+unsafe_code = "deny"
