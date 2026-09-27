@@ -249,6 +249,23 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // PR-6: цена профайлера в CPU на пути UI — потоки пула и процесс,
+    // off / зоны / учёт памяти, каждый прогон отдельным процессом
+    // (`vect-ui/src/app_cpu_cost.rs`, `docs/profiling.md`).
+    step(
+        "profiler_cpu_cost",
+        &[
+            "test",
+            "-p",
+            "vect-ui",
+            "--release",
+            "--lib",
+            "app::cpu_cost",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // DQ-1/DQ-20: строки и копии напечатанного C на lua.
     step(
         "out_of_ssa_metrics",

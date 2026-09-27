@@ -5183,6 +5183,10 @@ fn sidecar_pdb_path(image: &Path) -> Option<PathBuf> {
 #[path = "app_autoanalyze_memory.rs"]
 mod autoanalyze_memory;
 
+#[cfg(all(test, windows))]
+#[path = "app_cpu_cost.rs"]
+mod cpu_cost;
+
 #[cfg(test)]
 mod tests {
     use super::*;

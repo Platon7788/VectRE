@@ -7,12 +7,17 @@
 //! (см. [`Profiling::install`]); до того и при выключенной записи зона
 //! (`prof_core::profile_scope!`) и блокировка `prof_core::sync` стоят
 //! одной relaxed-загрузки флага, аргументы зон не вычисляются; потоков
-//! профайлера нет — коллектор и поток приёма появляются с первым открытием
-//! окна. Обёртка аллокатора ([`ALLOC`]) без
-//! учёта — одна загрузка того же слова на выделение.
+//! профайлера нет — коллектор, поток приёма и поток символов появляются с
+//! первым открытием окна. Обёртка аллокатора ([`ALLOC`]) без
+//! учёта — одна загрузка того же слова на выделение. Замер цены в CPU —
+//! `cargo xtask measure profiler_cpu_cost` (`app_cpu_cost.rs`).
 //!
 //! **F11** открывает окно «Профайлер» и включает запись; закрытие окна её
-//! выключает (история остаётся до следующего открытия). Окно перерисовывается
+//! выключает и отцепляет историю от профайлера
+//! ([`ProfPanel::set_visible`]): история остаётся до следующего открытия, а
+//! с `VECTRE_PROF_SHM` скрытое окно не пишет в неё — только во внешний
+//! вьюер. Стеки памяти подписываются по PDB (`ProfSymbols`, фоновый
+//! поток), строки панели — на языке программы. Окно перерисовывается
 //! только по событиям панели — публикация новой истории, результат анализа;
 //! записи самого потока UI кадров не заказывают (`ProfPanel` регистрирует
 //! поток UI), поэтому в простое кадров нет, открыто окно или нет.
@@ -29,14 +34,12 @@
 //!   или открыто окно.
 
 use std::alloc::System;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread::JoinHandle;
 
 use egui::{Color32, RichText};
 use egui_material_icons::icons::ICON_MONITORING;
-use egui_prof::{ProfEvents, ProfPanel};
-use prof_core::{Capture, LiveCollector, Profiler, Retention};
+use egui_prof::{IoOp, ProfEvents, ProfPanel, ProfStrings, ProfSymbols};
+use prof_core::{LiveCollector, Profiler, Retention};
 
 use crate::dialogs;
 use crate::i18n::{Key, Locale};
@@ -61,10 +64,11 @@ pub(crate) const DEFAULT_STACK_DEPTH: u32 = 16;
 const HISTORY: Retention =
     Retention { max_age_ns: Some(600_000_000_000), max_zones: Some(20_000_000) };
 
-/// Кольцо записи потока, байт (см. [`Profiling::install`]).
-const RING_BYTES: usize = 4 << 20;
-/// Бюджет колец и очередей синков, байт: 8 потоков пула, UI и служебные
-/// с запасом; сверх него новый поток получает кольцо меньше, но не пропадает.
+/// Бюджет колец и очередей синков, байт. Кольцо потока — умолчание ядра
+/// (256 КиБ, зонам с запасом); поток, пишущий учёт памяти, ядро само
+/// переводит на кольцо `mem_ring_bytes` (4 МиБ): 8 потоков пула, UI и
+/// служебные с запасом; сверх бюджета новый поток получает кольцо меньше,
+/// но не пропадает.
 const MEMORY_BUDGET: usize = 128 << 20;
 
 const ENV_PROF: &str = "VECTRE_PROF";
@@ -135,13 +139,6 @@ fn alloc_depth(v: &str) -> Option<u32> {
     }
 }
 
-/// Итог фоновой операции окна (сохранение, экспорт, загрузка базы).
-enum Outcome {
-    Written(PathBuf),
-    Baseline(Arc<Capture>, String),
-    Failed(String),
-}
-
 /// Профайлер процесса и его окно (F11).
 pub(crate) struct Profiling {
     opts: Options,
@@ -154,19 +151,19 @@ pub(crate) struct Profiling {
     /// Транспорт во внешний `prof-viewer` (`VECTRE_PROF_SHM`).
     #[cfg(windows)]
     shm: Option<prof_shm::ShmProducer>,
-    /// Сохранение / экспорт / загрузка базы — вне потока UI.
-    jobs: Vec<JoinHandle<Outcome>>,
+    /// Язык строк панели (меняется в настройках без перезапуска).
+    strings: Option<Locale>,
     /// Последний итог для строки над панелью.
     status: Option<(String, bool)>,
 }
 
 impl Profiling {
     /// Профайлер процесса по `opts`. Устанавливается **лениво** — при первом
-    /// открытии окна: часы TSC ядра (`quanta`) калибруются при создании до
-    /// 200 мс на потоке-создателе, и на этой машине упираются в предел —
-    /// ровно столько прибавлял запуск до первого кадра. С `VECTRE_PROF` или
-    /// `VECTRE_PROF_SHM` — сразу (запись нужна с запуска). До установки
-    /// зоны и блокировки — та же одна загрузка флага.
+    /// открытии окна: до того нечего ни держать, ни платить (колец, потоков,
+    /// истории нет; создание профайлера — десятки микросекунд, калибровка
+    /// TSC ядра отложенная). С `VECTRE_PROF` или `VECTRE_PROF_SHM` — сразу
+    /// (запись нужна с запуска). До установки зоны и блокировки — та же
+    /// одна загрузка флага.
     pub(crate) fn install(opts: Options) -> Self {
         // Учёт памяти ядро по умолчанию разрешает, а программе он нужен
         // только по просьбе; флаг — до любой записи.
@@ -202,7 +199,7 @@ impl Profiling {
             open: false,
             #[cfg(windows)]
             shm: None,
-            jobs: Vec::new(),
+            strings: None,
             status: None,
         }
     }
@@ -215,11 +212,6 @@ impl Profiling {
             let built = Profiler::builder()
                 .app_name("VectRE")
                 .app_version(env!("CARGO_PKG_VERSION"))
-                // Кольцо потока берётся с его первой записью, то есть только
-                // пока пишем. 256 КиБ ядра хватает зонам, но не учёту памяти:
-                // автоанализ kernel32 терял ~400 тыс. событий выделений за
-                // прогон (кольца пула полны между сливами); 4 МиБ — без потерь.
-                .ring_bytes(RING_BYTES)
                 .memory_budget(MEMORY_BUDGET)
                 .on_demand(opts.shm)
                 .build();
@@ -264,23 +256,68 @@ impl Profiling {
         self.profiler.as_ref().is_some_and(Profiler::is_enabled_requested)
     }
 
-    /// Итог записи для отчётов замеров (`app_autoanalyze_memory`).
+    /// Крупнейшие группы живых выделений записи (по стеку, со символами) —
+    /// для отчётов замеров: что держит процесс.
     #[cfg(test)]
-    pub(crate) fn summary(&self) -> String {
+    pub(crate) fn top_live(&self, n: usize, frames: usize) -> Vec<String> {
+        use prof_core::analysis::{MemoryQuery, callstack_text_with, fmt_bytes, memory_report};
+        let Some(live) = self.panel.as_ref().and_then(ProfPanel::live) else {
+            return Vec::new();
+        };
+        live.flush();
+        let capture = live.read();
+        let mut q = MemoryQuery::new(prof_core::TimeRange::all());
+        q.leak_frames = 0;
+        let r = memory_report(&capture, &q);
+        let sym = egui_prof::prof_symbols::Symbolizer::new(
+            egui_prof::prof_symbols::SymbolConfig::default(),
+        );
+        let names = egui_prof::prof_symbols::CaptureSymbols::new(&capture, &sym);
+        let mut groups = r.leaks;
+        groups.sort_by_key(|g| std::cmp::Reverse(g.bytes));
+        groups
+            .iter()
+            .take(n)
+            .map(|g| {
+                format!(
+                    "{} in {} blocks: {}",
+                    fmt_bytes(g.bytes as f64),
+                    g.count,
+                    callstack_text_with(&capture, g.stack, frames, &names)
+                )
+            })
+            .collect()
+    }
+
+    /// Итог записи для отчётов замеров (`app_autoanalyze_memory`,
+    /// `app_cpu_cost`): зоны, выделения учёта памяти, потери.
+    #[cfg(test)]
+    pub(crate) fn record_counts(&self) -> String {
         let (Some(live), Some(profiler)) =
             (self.panel.as_ref().and_then(ProfPanel::live), self.profiler.as_ref())
         else {
-            return "no history".into();
+            return "nothing recorded".into();
         };
         live.flush();
         let capture = live.read();
         let mem = capture.mem();
+        let totals = mem.totals();
+        let s = live.stats();
         format!(
-            "{} zones, {} live blocks / {} bytes in the memory record, dropped events {}",
+            "{} zones, {} allocations / {} frees recorded, {} live blocks / {} bytes in the \
+             memory record, dropped events {} (producer) / {} backlog blocks; ingest {} MB in \
+             {:.0} ms, {} publishes (last {:.1} ms)",
             capture.zone_count(),
+            totals.allocs,
+            totals.frees,
             mem.live_count(),
             mem.live_bytes(),
             profiler.recorder_stats().dropped_events,
+            s.backlog_dropped_blocks,
+            s.bytes >> 20,
+            s.ingest_ns as f64 / 1e6,
+            s.publishes,
+            s.last_publish_ns as f64 / 1e6,
         )
     }
 
@@ -293,9 +330,15 @@ impl Profiling {
             match LiveCollector::new(profiler) {
                 Ok(live) => {
                     live.set_retention(HISTORY);
-                    let panel = ProfPanel::new(egui::Id::new("vect_profiler_panel"))
+                    let mut panel = ProfPanel::new(egui::Id::new("vect_profiler_panel"))
                         .with_live(live)
                         .with_theme(crate::theme::prof_theme());
+                    // Стеки учёта памяти — `функция (файл:строка)` по PDB, а
+                    // не `модуль+смещение`; символы — в своём потоке.
+                    match ProfSymbols::local() {
+                        Ok(symbols) => panel = panel.with_symbols(Arc::new(symbols)),
+                        Err(e) => tracing::warn!("profiler: symbol thread not started: {e}"),
+                    }
                     self.panel = Some(panel);
                 }
                 Err(e) => {
@@ -305,6 +348,11 @@ impl Profiling {
             }
         }
         self.open = open;
+        if let Some(panel) = &mut self.panel {
+            // Скрытая история не пишется (с `VECTRE_PROF_SHM` запись идёт
+            // только во внешний вьюер), но остаётся до следующего открытия.
+            panel.set_visible(open);
+        }
         let record = open || self.shm_active();
         if let Some(profiler) = &self.profiler {
             profiler.set_enabled(record);
@@ -317,13 +365,14 @@ impl Profiling {
         prof_core::profile_frame!();
     }
 
-    /// Окно профайлера (если открыто) и итоги фоновых операций.
+    /// Окно профайлера (если открыто); закрытые диалоги сохранения и
+    /// загрузки.
     pub(crate) fn show(&mut self, ctx: &egui::Context, locale: Locale) {
-        self.poll_jobs(locale);
-        self.poll_dialogs(ctx);
+        self.poll_dialogs();
         if !self.open {
             return;
         }
+        self.set_strings(locale);
         let default_pos = {
             let r = ctx.content_rect();
             [r.left() + 40.0, (r.bottom() - 660.0).max(60.0)]
@@ -409,71 +458,55 @@ impl Profiling {
             ctx.copy_text(place.clone());
             self.status = Some((format!("{} {place}", locale.t(Key::ProfilerSourceCopied)), true));
         }
-    }
-
-    /// Закрытые диалоги окна → фоновая запись или загрузка.
-    fn poll_dialogs(&mut self, ctx: &egui::Context) {
-        let capture =
-            |me: &Self| me.panel.as_ref().and_then(ProfPanel::live).map(LiveCollector::read);
-        if let Some(Some(path)) = dialogs::take_one(DLG_SAVE)
-            && let Some(capture) = capture(self)
-        {
-            self.spawn_job(ctx, move || {
-                write_file(&path, |w| prof_core::export::save_capture(&capture, w))
+        // Итоги фоновых операций панели (база сравнения уже применена).
+        for done in ev.io {
+            let path = done.path.display().to_string();
+            self.status = Some(match (&done.result, done.op) {
+                (Err(e), _) => {
+                    tracing::warn!("profiler: {path}: {e}");
+                    (format!("{path}: {e}"), false)
+                }
+                (Ok(_), IoOp::Load) => (path, true),
+                (Ok(_), IoOp::Save | IoOp::ExportChromeTrace) => {
+                    (format!("{} {path}", locale.t(Key::ProfilerSaved)), true)
+                }
             });
         }
-        if let Some(Some(path)) = dialogs::take_one(DLG_EXPORT)
-            && let Some(capture) = capture(self)
-        {
-            self.spawn_job(ctx, move || {
-                write_file(&path, |w| prof_core::export::write_chrome_trace(&capture, w))
-            });
-        }
-        if let Some(Some(path)) = dialogs::take_one(DLG_BASELINE) {
-            self.spawn_job(ctx, move || load_baseline(&path));
-        }
     }
 
-    fn spawn_job(&mut self, ctx: &egui::Context, job: impl FnOnce() -> Outcome + Send + 'static) {
-        let ctx = ctx.clone();
-        // Работа профайлера, не программы: в учёт памяти не пишется.
-        let spawned = std::thread::Builder::new().name("vect-ui-prof-io".into()).spawn(move || {
-            let _quiet = prof_core::mem::quiet();
-            let outcome = job();
-            ctx.request_repaint();
-            outcome
-        });
-        match spawned {
-            Ok(handle) => self.jobs.push(handle),
-            Err(e) => self.status = Some((e.to_string(), false)),
+    /// Строки панели на языке программы.
+    fn set_strings(&mut self, locale: Locale) {
+        let Some(panel) = &mut self.panel else { return };
+        if self.strings == Some(locale) {
+            return;
         }
+        self.strings = Some(locale);
+        panel.theme.strings = match locale {
+            Locale::Ru => ProfStrings::ru(),
+            Locale::En => ProfStrings::en(),
+        };
     }
 
-    fn poll_jobs(&mut self, locale: Locale) {
-        let mut i = 0;
-        while i < self.jobs.len() {
-            if !self.jobs[i].is_finished() {
-                i += 1;
-                continue;
+    /// Закрытые диалоги окна → фоновая запись или загрузка панели
+    /// (`ProfPanel::save_to` / `export_chrome_trace` / `load_baseline`,
+    /// поток ввода-вывода панели; итог — [`ProfEvents::io`]).
+    fn poll_dialogs(&mut self) {
+        let pending = [
+            (DLG_SAVE, IoOp::Save),
+            (DLG_EXPORT, IoOp::ExportChromeTrace),
+            (DLG_BASELINE, IoOp::Load),
+        ];
+        for (id, op) in pending {
+            let Some(Some(path)) = dialogs::take_one(id) else { continue };
+            let Some(panel) = &mut self.panel else { continue };
+            let started = match op {
+                IoOp::Save => panel.save_to(path.clone()),
+                IoOp::ExportChromeTrace => panel.export_chrome_trace(path.clone()),
+                IoOp::Load => panel.load_baseline(path.clone()),
+            };
+            if let Err(e) = started {
+                self.status = Some((format!("{}: {e}", path.display()), false));
             }
-            let outcome = self.jobs.swap_remove(i).join().unwrap_or_else(|payload| {
-                Outcome::Failed(crate::panic_hook::payload_as_str(&*payload).to_owned())
-            });
-            self.status = Some(match outcome {
-                Outcome::Written(path) => {
-                    (format!("{} {}", locale.t(Key::ProfilerSaved), path.display()), true)
-                }
-                Outcome::Baseline(capture, name) => {
-                    if let Some(panel) = &mut self.panel {
-                        panel.state.set_baseline(Some((capture, name.clone())));
-                    }
-                    (name, true)
-                }
-                Outcome::Failed(err) => {
-                    tracing::warn!("profiler: {err}");
-                    (err, false)
-                }
-            });
         }
     }
 }
@@ -502,31 +535,6 @@ fn default_name(ext: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     format!("vectre-{secs}.{ext}")
-}
-
-fn write_file(
-    path: &Path,
-    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>,
-) -> Outcome {
-    let res = std::fs::File::create(path).and_then(|f| {
-        let mut w = std::io::BufWriter::new(f);
-        write(&mut w)?;
-        std::io::Write::flush(&mut w)
-    });
-    match res {
-        Ok(()) => Outcome::Written(path.to_owned()),
-        Err(e) => Outcome::Failed(format!("{}: {e}", path.display())),
-    }
-}
-
-fn load_baseline(path: &Path) -> Outcome {
-    let loaded = std::fs::read(path)
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| prof_core::export::load_capture(&bytes).map_err(|e| e.to_string()));
-    match loaded {
-        Ok(capture) => Outcome::Baseline(Arc::new(capture), path.display().to_string()),
-        Err(e) => Outcome::Failed(format!("{}: {e}", path.display())),
-    }
 }
 
 #[cfg(test)]
@@ -589,10 +597,26 @@ mod tests {
         assert!(!p.is_open() && !p.is_recording());
         let live = p.panel.as_ref().and_then(ProfPanel::live).expect("history kept");
         assert_eq!(live.read().zone_count(), 1);
+        // PR-4: закрытое окно отцепляет историю от профайлера (с
+        // `VECTRE_PROF_SHM` запись шла бы и в скрытую историю).
+        assert!(!live.is_attached(), "a hidden history is not a sink");
+        p.toggle();
+        assert!(p.panel.as_ref().is_some_and(ProfPanel::is_visible), "reopened — attached again");
     }
 
-    /// Без переменных запуск профайлер не ставит: калибровка часов TSC
-    /// (до 200 мс) — только при первом F11.
+    /// PR-5: строки панели — на языке программы, смена без перезапуска.
+    #[test]
+    fn panel_strings_follow_the_locale() {
+        let mut p = local();
+        p.toggle();
+        p.set_strings(Locale::En);
+        assert_eq!(p.panel.as_ref().expect("panel").theme.strings, ProfStrings::en());
+        p.set_strings(Locale::Ru);
+        assert_eq!(p.panel.as_ref().expect("panel").theme.strings, ProfStrings::ru());
+    }
+
+    /// Без переменных запуск профайлер не ставит: ни колец, ни потоков до
+    /// первого F11.
     #[test]
     fn start_up_without_variables_installs_nothing() {
         let p = Profiling::install(Options::default());
@@ -729,6 +753,6 @@ mod tests {
         measure("recording, window open     ", &mut app, &mut p);
         p.toggle();
         measure("off again, window closed   ", &mut app, &mut p);
-        eprintln!("{}", p.summary());
+        eprintln!("{}", p.record_counts());
     }
 }

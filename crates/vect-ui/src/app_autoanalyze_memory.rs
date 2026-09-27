@@ -104,6 +104,6 @@ fn autoanalyze_memory_report() {
         peak - m0
     );
     if let Some(p) = &profiling {
-        eprintln!("profiler: {}", p.summary());
+        eprintln!("profiler: {}", p.record_counts());
     }
 }

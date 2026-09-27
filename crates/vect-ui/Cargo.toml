@@ -89,6 +89,15 @@ notify.workspace     = true
 # Хаб: перетаскивание мышью по кадрам (`project_hub` тесты).
 egui-test-rig.workspace = true
 
+[target.'cfg(windows)'.dev-dependencies]
+# Замер цены профайлера (`app_cpu_cost.rs`, PR-6): CPU потоков пула по
+# имени — Toolhelp + `GetThreadTimes` / `GetThreadDescription`.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
+
 [build-dependencies]
 embed-resource = "3"
 
