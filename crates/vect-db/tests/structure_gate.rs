@@ -80,8 +80,6 @@ fn named_2pp_why(bin: &str, func: &str) -> Option<&'static str> {
 }
 
 /// Класс именного остатка `Goto` на lua (спек §2.3). Безымянный — fail.
-/// `HighIncomplete` = пересечение с 23 leftover B2; такие функции 2″
-/// пропускает целиком и в остаток не кладёт.
 ///
 /// `Cfg` — `goto` от формы графа, не от исходника. Руками он больше не
 /// делится на «неприводимый» и прочее: прежний ярлык `Irreducible` стоял на
@@ -92,11 +90,8 @@ fn named_2pp_why(bin: &str, func: &str) -> Option<&'static str> {
 enum LuaGotoClass {
     SourceGoto,
     Cfg,
-    #[allow(dead_code)]
-    VmDispatcher,
-    #[allow(dead_code)]
-    HighIncomplete,
 }
+use LuaGotoClass::{Cfg, SourceGoto};
 
 /// Точный класс `goto` от формы графа: `Irreducible` — в CFG есть цикл с
 /// двумя входами (Havlak); `BuilderLimit` — граф приводим, и `goto` —
@@ -106,142 +101,58 @@ fn cfg_class(h: &HighFunc) -> &'static str {
     if has_irreducible_loop(h) { "Irreducible" } else { "BuilderLimit" }
 }
 
-/// Именной остаток lua с `Goto`. Класс на каждой паре (спек §2.3).
-/// Список — факт прогона: только функции, у которых было `Goto` (104).
-fn named_lua_goto(bin: &str, func: &str) -> Option<LuaGotoClass> {
-    use LuaGotoClass::{Cfg, SourceGoto};
-    match (bin, func.trim_start_matches('_')) {
-        ("lua-x64-O2.exe", "luaL_argerror") => Some(Cfg), // CFG
-        ("lua-x64-O2.exe", "luaL_typeerror") => Some(Cfg), // CFG
-        ("lua-x64-O2.exe", "warnfon") => Some(Cfg),       // CFG
-        ("lua-x64-O2.exe", "changedline") => Some(Cfg),   // CFG
-        ("lua-x64-O2.exe", "luaD_pretailcall") => Some(SourceGoto), // ldo.c retry
-        ("lua-x64-O2.exe", "searchpath") => Some(Cfg),    // CFG
-        ("lua-x64-O2.exe", "adjustlocalvars") => Some(Cfg), // CFG
-        ("lua-x64-O2.exe", "close_func") => Some(Cfg),    // CFG
-        ("lua-x64-O2.exe", "forlist") => Some(Cfg),       // CFG
-        ("lua-x64-O2.exe", "funcstat") => Some(Cfg),      // CFG
-        ("lua-x64-O2.exe", "leaveblock") => Some(Cfg),    // CFG
-        ("lua-x64-O2.exe", "retstat") => Some(Cfg),       // CFG
-        ("lua-x64-O2.exe", "str_match") => Some(Cfg),     // CFG
-        ("lua-x64-O2.exe", "str_format") => Some(SourceGoto), // lstrlib.c intcase
-        ("lua-x64-O2.exe", "luaH_getstr") => Some(Cfg),   // CFG
-        ("lua-x64-O2.exe", "utflen") => Some(Cfg),        // CFG
-        ("lua-x64-O2.exe", "codepoint") => Some(Cfg),     // CFG
-        ("lua-x64-O2.exe", "iter_aux") => Some(Cfg),      // CFG
-        ("lua-x64-O2.exe", "iter_auxlax") => Some(Cfg),   // CFG
-        ("lua-x64-O2.exe", "iter_auxstrict") => Some(Cfg), // CFG
-        ("lua-x64-O2.exe", "l_strcmp") => Some(Cfg),      // CFG
-        ("lua-x64-Od.exe", "findfield") => Some(Cfg),     // CFG
-        ("lua-x64-Od.exe", "finaltarget") => Some(Cfg),   // CFG
-        ("lua-x64-Od.exe", "need_value") => Some(Cfg),    // CFG
-        ("lua-x64-Od.exe", "changedline") => Some(Cfg),   // CFG
-        ("lua-x64-Od.exe", "findpcall") => Some(Cfg),     // CFG
-        ("lua-x64-Od.exe", "searchpath") => Some(Cfg),    // CFG
-        ("lua-x64-Od.exe", "l_str2int") => Some(Cfg),     // CFG
-        ("lua-x64-Od.exe", "checkoption") => Some(Cfg),   // CFG
-        ("lua-x64-Od.exe", "reglevel") => Some(Cfg),      // CFG
-        ("lua-x64-Od.exe", "searchvar") => Some(Cfg),     // CFG
-        ("lua-x64-Od.exe", "statlist") => Some(Cfg),      // CFG
-        ("lua-x64-Od.exe", "luaS_new") => Some(Cfg),      // CFG
-        ("lua-x64-Od.exe", "str_gsub") => Some(Cfg),      // CFG
-        ("lua-x64-Od.exe", "str_format") => Some(SourceGoto), // lstrlib.c intcase
-        ("lua-x64-Od.exe", "capture_to_close") => Some(Cfg), // CFG
-        ("lua-x64-Od.exe", "gmatch_aux") => Some(Cfg),    // CFG
-        ("lua-x64-Od.exe", "matchbalance") => Some(Cfg),  // CFG
-        ("lua-x64-Od.exe", "matchbracketclass") => Some(Cfg), // CFG
-        ("lua-x64-Od.exe", "min_expand") => Some(Cfg),    // CFG
-        ("lua-x64-Od.exe", "nospecials") => Some(Cfg),    // CFG
-        ("lua-x64-Od.exe", "str_find_aux") => Some(Cfg),  // CFG
-        ("lua-x64-Od.exe", "getfreepos") => Some(Cfg),    // CFG
-        ("lua-x64-Od.exe", "getgeneric") => Some(Cfg),    // CFG
-        ("lua-x64-Od.exe", "hash_search") => Some(Cfg),   // CFG
-        ("lua-x64-Od.exe", "luaH_next") => Some(Cfg),     // CFG
-        ("lua-x64-Od.exe", "runargs") => Some(Cfg),       // CFG
-        ("lua-x64-Od.exe", "utflen") => Some(Cfg),        // CFG
-        ("lua-x64-Od.exe", "codepoint") => Some(Cfg),     // CFG
-        ("lua-x64-Od.exe", "l_strcmp") => Some(Cfg),      // CFG
-        ("lua-x86-O2.exe", "warnfoff") => Some(Cfg),      // CFG
-        ("lua-x86-O2.exe", "warnfon") => Some(Cfg),       // CFG
-        ("lua-x86-O2.exe", "luaB_tonumber") => Some(Cfg), // CFG
-        ("lua-x86-O2.exe", "luaK_finish") => Some(Cfg),   // CFG
-        ("lua-x86-O2.exe", "auxgetinfo") => Some(Cfg),    // CFG
-        ("lua-x86-O2.exe", "basicgetobjname") => Some(Cfg), // CFG
-        ("lua-x86-O2.exe", "isEnv") => Some(Cfg),         // CFG
-        ("lua-x86-O2.exe", "lua_resume") => Some(Cfg),    // CFG, no C goto in lua_resume
-        ("lua-x86-O2.exe", "deletelist") => Some(Cfg),    // CFG
-        ("lua-x86-O2.exe", "propagateall") => Some(Cfg),  // CFG
-        ("lua-x86-O2.exe", "g_read") => Some(Cfg),        // CFG
-        ("lua-x86-O2.exe", "searchpath") => Some(Cfg),    // CFG
-        ("lua-x86-O2.exe", "close_func") => Some(Cfg),    // CFG
-        ("lua-x86-O2.exe", "singlevaraux") => Some(Cfg),  // CFG
-        ("lua-x86-O2.exe", "luaS_eqlngstr") => Some(Cfg), // CFG
-        ("lua-x86-O2.exe", "luaS_new") => Some(Cfg),      // CFG
-        ("lua-x86-O2.exe", "str_format") => Some(SourceGoto), // lstrlib.c intcase
-        ("lua-x86-O2.exe", "luaH_getn") => Some(Cfg),     // CFG
-        ("lua-x86-O2.exe", "luaH_getstr") => Some(Cfg),   // CFG
-        ("lua-x86-O2.exe", "luaH_next") => Some(Cfg),     // CFG
-        ("lua-x86-O2.exe", "utf8_decode") => Some(Cfg),   // CFG
-        ("lua-x86-O2.exe", "l_strcmp") => Some(Cfg),      // CFG
-        // Защёлка do-while — дерево cmp (`c != EOF && c != '\n'`), default ведёт в голову
-        // switch: до DEC-3 она структурировалась заново до предела вложенности.
-        ("lua-x86-O2.exe", "skipcomment") => Some(Cfg), // CFG
-        ("lua-x86-Od.exe", "findfield") => Some(Cfg),   // CFG
-        ("lua-x86-Od.exe", "need_value") => Some(Cfg),  // CFG
-        ("lua-x86-Od.exe", "changedline") => Some(Cfg), // CFG
-        ("lua-x86-Od.exe", "getupvalname") => Some(Cfg), // CFG
-        ("lua-x86-Od.exe", "findpcall") => Some(Cfg),   // CFG
-        ("lua-x86-Od.exe", "luaF_getlocalname") => Some(Cfg), // CFG
-        ("lua-x86-Od.exe", "g_read") => Some(Cfg),      // CFG
-        ("lua-x86-Od.exe", "searchpath") => Some(Cfg),  // CFG
-        ("lua-x86-Od.exe", "l_str2int") => Some(Cfg),   // CFG
-        ("lua-x86-Od.exe", "checkoption") => Some(Cfg), // CFG
-        ("lua-x86-Od.exe", "reglevel") => Some(Cfg),    // CFG
-        ("lua-x86-Od.exe", "searchupvalue") => Some(Cfg), // CFG
-        ("lua-x86-Od.exe", "searchvar") => Some(Cfg),   // CFG
-        ("lua-x86-Od.exe", "statlist") => Some(Cfg),    // CFG
-        ("lua-x86-Od.exe", "luaS_new") => Some(Cfg),    // CFG
-        ("lua-x86-Od.exe", "str_format") => Some(SourceGoto), // lstrlib.c intcase
-        ("lua-x86-Od.exe", "capture_to_close") => Some(Cfg), // CFG
-        ("lua-x86-Od.exe", "gmatch_aux") => Some(Cfg),  // CFG
-        ("lua-x86-Od.exe", "matchbalance") => Some(Cfg), // CFG
-        ("lua-x86-Od.exe", "min_expand") => Some(Cfg),  // CFG
-        ("lua-x86-Od.exe", "nospecials") => Some(Cfg),  // CFG
-        ("lua-x86-Od.exe", "str_find_aux") => Some(Cfg), // CFG
-        ("lua-x86-Od.exe", "getfreepos") => Some(Cfg),  // CFG
-        ("lua-x86-Od.exe", "getgeneric") => Some(Cfg),  // CFG
-        ("lua-x86-Od.exe", "luaH_next") => Some(Cfg),   // CFG
-        ("lua-x86-Od.exe", "runargs") => Some(Cfg),     // CFG
-        ("lua-x86-Od.exe", "utflen") => Some(Cfg),      // CFG
-        ("lua-x86-Od.exe", "codepoint") => Some(Cfg),   // CFG
-        ("lua-x86-Od.exe", "utf8_decode") => Some(Cfg), // CFG
-        ("lua-x86-Od.exe", "l_strcmp") => Some(Cfg),    // CFG
-        ("lua-x86-Od.exe", "luaV_finishget") => Some(Cfg), // CFG
-        ("lua-x86-Od.exe", "skipcomment") => Some(Cfg), // CFG (см. x86-O2)
-        // Видны с моделью `noreturn` (CFG режет блок на вызове, который не
-        // возвращается): кадр этих функций теперь сходится, SSA сверяется, и
-        // функция впервые попадает в 2″. Граф приводим (класс считают
-        // ворота); `goto` — предел построителя на циклах с выходами в ошибку
-        // и общими хвостами, не следствие модели.
-        ("lua-x64-O2.exe", "funcargs") => Some(Cfg),
-        ("lua-x64-O2.exe", "str_gsub") => Some(Cfg),
-        ("lua-x86-O2.exe", "byteoffset") => Some(Cfg),
-        ("lua-x86-O2.exe", "checkliteral") => Some(Cfg),
-        ("lua-x86-O2.exe", "localstat") => Some(Cfg),
-        ("lua-x86-O2.exe", "os_date") => Some(Cfg),
-        ("lua-x86-O2.exe", "str_gsub") => Some(Cfg),
-        ("lua-x86-O2.exe", "test_then_block") => Some(Cfg),
-        // Видны с RV-F3: перепись оракула 2 сверяет функцию за указателем
-        // `-1` и за интринсиками, `ssa_verdict` стал `Same`, и функция
-        // впервые попадает в 2″. Те же функции на других сборках — уже в
-        // списке (skipcomment x86, singlevaraux x86-O2, luaH_next x64-Od);
-        // граф приводим, `goto` — предел построителя.
-        ("lua-x64-O2.exe", "skipcomment") => Some(Cfg),
-        ("lua-x64-O2.exe", "singlevaraux") => Some(Cfg),
-        ("lua-x64-O2.exe", "luaH_next") => Some(Cfg),
-        ("lua-x64-Od.exe", "skipcomment") => Some(Cfg),
-        _ => None,
-    }
+/// Именной остаток lua с `Goto` (спек §2.3): бинарь, функция, класс и число
+/// `goto` — ровно факт прогона RV-G (2026-09-27, 38 функций, 141 `goto`).
+/// Храповик в обе стороны: `goto` больше — провал; меньше, ноль или пара
+/// не сравнена — запись устарела, провал, пока её не сузят. Прежний список
+/// (117 пар) держал 79 пар без `goto` в прогоне (или вовсе не сравненных).
+const NAMED_LUA_GOTO: &[(&str, &str, LuaGotoClass, usize)] = &[
+    ("lua-x64-O2.exe", "skipcomment", Cfg, 1),
+    ("lua-x64-O2.exe", "changedline", Cfg, 1),
+    ("lua-x64-O2.exe", "luaD_pretailcall", SourceGoto, 1), // ldo.c `retry`
+    ("lua-x64-O2.exe", "adjustlocalvars", Cfg, 1),
+    ("lua-x64-O2.exe", "close_func", Cfg, 1),
+    ("lua-x64-O2.exe", "forlist", Cfg, 1),
+    ("lua-x64-O2.exe", "funcargs", Cfg, 1),
+    ("lua-x64-O2.exe", "funcstat", Cfg, 1),
+    ("lua-x64-O2.exe", "leaveblock", Cfg, 1),
+    ("lua-x64-O2.exe", "retstat", Cfg, 1),
+    ("lua-x64-O2.exe", "singlevaraux", Cfg, 1),
+    ("lua-x64-O2.exe", "str_match", Cfg, 1),
+    ("lua-x64-O2.exe", "luaH_getstr", Cfg, 2),
+    ("lua-x64-O2.exe", "luaH_next", Cfg, 1),
+    ("lua-x64-O2.exe", "utflen", Cfg, 2),
+    ("lua-x64-O2.exe", "codepoint", Cfg, 2),
+    ("lua-x64-Od.exe", "skipcomment", Cfg, 1),
+    ("lua-x64-Od.exe", "str_gsub", Cfg, 7),
+    ("lua-x86-O2.exe", "skipcomment", Cfg, 1),
+    ("lua-x86-O2.exe", "warnfoff", Cfg, 1),
+    ("lua-x86-O2.exe", "warnfon", Cfg, 4),
+    ("lua-x86-O2.exe", "luaB_tonumber", Cfg, 1),
+    ("lua-x86-O2.exe", "isEnv", Cfg, 1),
+    ("lua-x86-O2.exe", "lua_resume", Cfg, 11),
+    ("lua-x86-O2.exe", "os_date", Cfg, 2),
+    ("lua-x86-O2.exe", "close_func", Cfg, 1),
+    ("lua-x86-O2.exe", "localstat", Cfg, 40),
+    ("lua-x86-O2.exe", "singlevaraux", Cfg, 1),
+    ("lua-x86-O2.exe", "test_then_block", Cfg, 1),
+    ("lua-x86-O2.exe", "luaS_eqlngstr", Cfg, 1),
+    ("lua-x86-O2.exe", "luaS_new", Cfg, 2),
+    ("lua-x86-O2.exe", "str_gsub", Cfg, 15),
+    ("lua-x86-O2.exe", "luaH_getn", Cfg, 11),
+    ("lua-x86-O2.exe", "luaH_next", Cfg, 1),
+    ("lua-x86-O2.exe", "checkliteral", Cfg, 1),
+    ("lua-x86-O2.exe", "byteoffset", Cfg, 17),
+    ("lua-x86-O2.exe", "utf8_decode", Cfg, 1),
+    ("lua-x86-Od.exe", "skipcomment", Cfg, 1),
+];
+
+/// Потолок `goto` на lua — сумма [`NAMED_LUA_GOTO`].
+const LUA_GOTO_CEILING: usize = 141;
+
+fn named_lua_goto(bin: &str, func: &str) -> Option<(LuaGotoClass, usize)> {
+    let func = func.trim_start_matches('_');
+    NAMED_LUA_GOTO.iter().find(|(b, f, _, _)| *b == bin && *f == func).map(|&(_, _, c, n)| (c, n))
 }
 
 /// Общие регистры в порядке регистрового файла (`n * 8`) — те же, что у
@@ -719,6 +630,10 @@ fn structure_agrees_with_high_inner() {
     let mut lua_denom = 0usize;
     let mut lua_named: Vec<String> = Vec::new();
     let mut lua_unnamed: Vec<String> = Vec::new();
+    // Пары именного остатка, сравненные с тем же числом `goto`, и
+    // расхождения с записью (рост — провал, спад — сузить запись).
+    let mut lua_named_seen: Vec<(String, String)> = Vec::new();
+    let mut lua_named_off: Vec<String> = Vec::new();
 
     for (exe, pdb) in pairs {
         let name = exe.file_name().unwrap().to_str().unwrap().to_owned();
@@ -771,15 +686,22 @@ fn structure_agrees_with_high_inner() {
                 let (g, d) = metric_parts(&p.value);
                 lua_gotos += g;
                 lua_denom += d;
+                let pair = format!("{name} {func}");
+                let named = named_lua_goto(&name, &pf.name);
+                if let Some((_, want)) = named {
+                    lua_named_seen.push((name.clone(), func.to_owned()));
+                    if g != want {
+                        lua_named_off.push(format!("{pair}: Goto={g}, в записи {want}"));
+                    }
+                }
                 if g > 0 {
-                    let pair = format!("{name} {func}");
                     // Класс `Cfg` уточняется по графу, не руками.
                     let class = cfg_class(&h.value);
-                    match named_lua_goto(&name, &pf.name) {
-                        Some(LuaGotoClass::Cfg) => {
-                            lua_named.push(format!("{pair} {class} Goto={g}"))
+                    match named {
+                        Some((Cfg, _)) => lua_named.push(format!("{pair} {class} Goto={g}")),
+                        Some((SourceGoto, _)) => {
+                            lua_named.push(format!("{pair} SourceGoto Goto={g}"))
                         }
-                        Some(other) => lua_named.push(format!("{pair} {other:?} Goto={g}")),
                         None => lua_unnamed.push(format!("{pair} Goto={g} ({class})")),
                     }
                 }
@@ -870,6 +792,17 @@ fn structure_agrees_with_high_inner() {
         lua_unnamed.len(),
         lua_unnamed.iter().take(20).collect::<Vec<_>>()
     );
+    // Храповик именного остатка: каждая запись сравнена и совпала.
+    let unseen: Vec<String> = NAMED_LUA_GOTO
+        .iter()
+        .filter(|(b, f, _, _)| !lua_named_seen.iter().any(|(sb, sf)| sb == b && sf == f))
+        .map(|(b, f, _, n)| format!("{b} {f}: не сравнена (в записи Goto={n})"))
+        .collect();
+    assert!(
+        lua_named_off.is_empty() && unseen.is_empty(),
+        "именной остаток lua устарел — сузить NAMED_LUA_GOTO: {lua_named_off:#?} {unseen:#?}"
+    );
+    assert!(lua_gotos <= LUA_GOTO_CEILING, "lua Goto {lua_gotos} > потолка {LUA_GOTO_CEILING}");
     assert!(compared > 0, "ни одной функции с Compared/Same — оракулу 2″ нечего сверять");
 }
 
