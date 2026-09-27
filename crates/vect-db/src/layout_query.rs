@@ -4,15 +4,17 @@
 //! `UNWIND_INFO` x64.
 //!
 //! Граница с rdex: что за байты — RTTI, vftable, их экстенты и имена
-//! (`??_7Foo@@6B@`), — говорит rdex (`FunctionMap::of_with_type_recovery`
-//! через [`vect_image::Image::module_type_map`]); цепочку релокаций читает
+//! (`??_7Foo@@6B@`), — говорит rdex: типы — `recover_types_*` без карты
+//! функций ([`vect_image::Image::module_types`], R17.2), прочие именованные
+//! структуры — карта функций (у PE — общая [`crate::function_map`], у модуля
+//! дампа — [`vect_image::Image::dump_module_map`]); цепочку релокаций читает
 //! `vect-image`. Что из этого следует для программы — «этот слот —
 //! указатель на те данные, и значит, у тех данных есть ссылка», — здесь.
 //!
 //! Всё считается один раз на образ (или на модуль дампа — RTTI), лениво:
 //! листинг спрашивает только то, что видно.
 
-use rdex::facts::DataKind;
+use rdex::facts::{DataKind, DataSymbol, TypeInfo};
 
 use crate::data_query::{DataRef, DataRefKind, DataRefs};
 use crate::{Db, ImageInput};
@@ -231,23 +233,41 @@ fn layout_kind(kind: DataKind, symbol: &str) -> Option<LayoutKind> {
     })
 }
 
-/// vftable'ы, RTTI и прочие именованные структуры модуля с базой `m` — по
-/// карте rdex с восстановлением типов. Модуль, которого rdex не принял, —
-/// пусто.
+/// vftable'ы, RTTI и прочие именованные структуры модуля с базой `m`.
+/// Модуль, которого rdex не принял, — пусто.
+///
+/// R17.2: RTTI — из типов rdex (`recover_types_*`, [`rtti_items`]) без
+/// сборки карты функций ради них: прежде здесь строилась вторая, полная
+/// карта с восстановлением типов (`FunctionMap::of_with_type_recovery`) —
+/// 740 мс на mshtml.dll против 109 мс одних типов. Прочие структуры
+/// (конфигурация загрузки, таблицы Guard/SafeSEH, TLS, каталог экспорта,
+/// экспортируемые данные) типов не требуют: у PE они из общей
+/// [`crate::function_map`] (её строит и свёртка имён), у модуля дампа — из
+/// его карты над памятью с уже готовыми типами (двери без карты у rdex нет,
+/// просьба R23). Ответ тот же, что у прежней карты с типами, кроме одного:
+/// на адресе, который карта знает дважды — структурой RTTI и экспортом
+/// данных, — остаётся структура RTTI
+/// (`facts_query_test::module_layout_equals_the_map_with_type_recovery`).
 #[salsa::tracked(returns(ref))]
 pub fn module_layout<'db>(db: &'db dyn Db, img: ImageInput, m: ModuleBase<'db>) -> LayoutItems {
     let base = m.base(db);
-    // R8: сборка карты с RTTI — секунды на большом модуле; отменяема
-    // (`crate::cancel`), отказ — отмена запроса без memo.
-    let Some(map) = crate::cancel::rdex(db, |cancel| img.parsed(db).module_type_map(base, cancel))
-    else {
+    let image = img.parsed(db);
+    let Some(module) = image.module_at(base).filter(|x| x.base == base) else {
         return LayoutItems::default();
     };
-    let at = |rva: u32| map.base().saturating_add(u64::from(rva));
-    let mut items: Vec<LayoutItem> = map
-        .data()
-        .iter()
-        .filter_map(|d| {
+    let end = module.base.saturating_add(module.size);
+    // R8: отменяемо (`crate::cancel`), отказ — отмена запроса без memo.
+    let types = crate::cancel::rdex(db, |cancel| image.module_types(base, cancel));
+    // RTTI — первыми: на одном адресе структура из типов (vftable с концом
+    // слотов) сильнее записи карты о том же месте — экспортируемых данных
+    // (msvcp140 экспортирует свои vftable'ы: прежняя карта оставляла от них
+    // `Other` без конца). Сортировка устойчива, дедуп — первое по адресу.
+    let mut items = types.as_ref().map(|t| rtti_items(t, end)).unwrap_or_default();
+    items.sort_by(|a, b| a.start.cmp(&b.start).then(a.symbol.cmp(&b.symbol)));
+    let rtti = items.len();
+    let mut other = |map_base: u64, data: &[DataSymbol]| {
+        let at = |rva: u32| map_base.saturating_add(u64::from(rva));
+        items.extend(data.iter().filter(|d| !is_rtti(d.kind)).filter_map(|d| {
             let kind = layout_kind(d.kind, &d.name)?;
             Some(LayoutItem {
                 start: at(d.start),
@@ -255,11 +275,83 @@ pub fn module_layout<'db>(db: &'db dyn Db, img: ImageInput, m: ModuleBase<'db>) 
                 symbol: d.name.clone(),
                 kind,
             })
-        })
-        .collect();
-    items.sort_by(|a, b| a.start.cmp(&b.start).then(a.symbol.cmp(&b.symbol)));
+        }));
+    };
+    if image.dump_meta().is_none() {
+        if let Some(map) = crate::function_map(db, img) {
+            other(map.base(), map.data());
+        }
+    } else if let Some(map) =
+        crate::cancel::rdex(db, |cancel| image.dump_module_map(base, types.as_ref(), cancel))
+    {
+        other(map.base(), map.data());
+    }
+    items[rtti..].sort_by(|a, b| a.start.cmp(&b.start).then(a.symbol.cmp(&b.symbol)));
+    items.sort_by_key(|x| x.start);
     items.dedup_by_key(|x| x.start);
     LayoutItems { items }
+}
+
+/// Структура RTTI в карте rdex — её даёт [`rtti_items`] из типов.
+fn is_rtti(kind: DataKind) -> bool {
+    matches!(kind, DataKind::VTable | DataKind::Rtti | DataKind::TypeDescriptor)
+}
+
+/// vftable'ы, объекты RTTI и дескрипторы типов из `TypeInfo` rdex — те же
+/// символы и экстенты, что карта rdex выводит из тех же типов (её
+/// `rtti_data`): vftable — от символа до конца слотов, объект RTTI — его
+/// длина, `TypeDescriptor` MSVC (`??_R0`) — `pVFTable`, `spare`, имя с NUL;
+/// дескриптор, который уже объект класса, второй раз не идёт. Адрес вне
+/// модуля `[image_base, end)` отброшен, как у карты.
+fn rtti_items(types: &TypeInfo, end: u64) -> Vec<LayoutItem> {
+    let base = types.image_base;
+    let width: u64 = if types.is_64_bit { 8 } else { 4 };
+    let inside = |va: u64| (base..end).contains(&va);
+    let mut out = Vec::new();
+    for v in &types.vtables {
+        let Some(symbol) = &v.symbol else { continue };
+        if !inside(v.symbol_va) {
+            continue;
+        }
+        let slots = u64::try_from(v.slots.len()).unwrap_or(u64::MAX);
+        let stop =
+            slots.checked_mul(width).and_then(|n| v.va.checked_add(n)).filter(|_| inside(v.va));
+        out.push(LayoutItem {
+            start: v.symbol_va,
+            end: stop.filter(|&e| e > v.symbol_va),
+            symbol: symbol.clone(),
+            kind: LayoutKind::VTable,
+        });
+    }
+    let mut owned = std::collections::BTreeSet::new();
+    for object in types.classes.iter().flat_map(|c| &c.rtti_objects) {
+        owned.insert(object.va);
+        let Some(kind) = layout_kind(DataKind::Rtti, &object.symbol) else { continue };
+        if inside(object.va) {
+            out.push(LayoutItem {
+                start: object.va,
+                end: object.va.checked_add(u64::from(object.len)).filter(|&e| e > object.va),
+                symbol: object.symbol.clone(),
+                kind,
+            });
+        }
+    }
+    for d in &types.type_descriptors {
+        if owned.contains(&d.va) || !inside(d.va) {
+            continue;
+        }
+        let Some(kind) = layout_kind(DataKind::TypeDescriptor, &d.symbol) else { continue };
+        let len = (kind == LayoutKind::TypeDescriptor)
+            .then(|| u64::try_from(d.raw_name.len()).ok()?.checked_add(1 + 2 * width))
+            .flatten();
+        out.push(LayoutItem {
+            start: d.va,
+            end: len.and_then(|n| d.va.checked_add(n)).filter(|&e| e > d.va),
+            symbol: d.symbol.clone(),
+            kind,
+        });
+    }
+    out
 }
 
 /// Структуры модуля, которому принадлежит `addr` (PE — сам образ), или

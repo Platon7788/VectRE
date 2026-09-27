@@ -33,7 +33,8 @@ fuzz_target!(|data: &[u8]| {
     let Ok(image) = Image::open_path(scratch()) else { return };
     exercise_layout(&image);
     if let Some(m) = image.modules().first() {
-        let _ = image.module_type_map(m.base, &Cancel::none());
+        let types = image.module_types(m.base, &Cancel::none()).ok().flatten();
+        let _ = image.dump_module_map(m.base, types.as_ref(), &Cancel::none());
     }
     // Отображение файла держит `image`: отпустить до следующей записи.
     drop(image);

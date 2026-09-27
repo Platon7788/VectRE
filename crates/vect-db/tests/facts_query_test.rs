@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rdex::facts::FunctionMap;
-use vect_db::{function_map, open, patch};
+use vect_db::{LayoutItems, LayoutKind, function_map, open, patch};
 
 fn corpus(name: &str) -> Option<Vec<u8>> {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build").join(name);
@@ -222,4 +222,102 @@ fn export_names_pick_the_highest_ordinal_like_the_function_map() {
     }
     assert!(aliased > 0, "ntdll has aliased exports (NtClose/ZwClose)");
     eprintln!("{aliased} aliased export addresses agree");
+}
+
+#[path = "../../vect-image/tests/common/minidump.rs"]
+mod minidump;
+
+/// Раскладка по карте rdex с восстановлением типов — прежний путь
+/// `module_layout` до R17.2, здесь только эталон: `(начало, конец, символ)`
+/// каждой структуры карты кроме слотов IAT, по адресу, первая по символу.
+fn layout_of_the_map_with_types(map: &FunctionMap) -> Vec<(u64, Option<u64>, String)> {
+    let at = |rva: u32| map.base() + u64::from(rva);
+    let mut out: Vec<(u64, Option<u64>, String)> = map
+        .data()
+        .iter()
+        .filter(|d| d.kind != rdex::facts::DataKind::IatSlot)
+        .map(|d| {
+            let end = d.extent.as_ref().map(|r| at(r.end)).filter(|&e| e > at(d.start));
+            (at(d.start), end, d.name.clone())
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+    out.dedup_by_key(|x| x.0);
+    out
+}
+
+/// Новая раскладка против эталона: те же структуры (начало и символ), те же
+/// концы — кроме vftable, который модуль экспортирует как данные (msvcp140):
+/// карта rdex сводит две записи одного адреса и имени в первую — экспорт без
+/// конца, вид `Other`, — а типы дают vftable с концом слотов. Ответ — число
+/// таких vftable.
+fn same_layout(what: &str, got: &LayoutItems, want: &[(u64, Option<u64>, String)]) -> usize {
+    let got = got.all();
+    let g: Vec<(u64, &str)> = got.iter().map(|x| (x.start, x.symbol.as_str())).collect();
+    let w: Vec<(u64, &str)> = want.iter().map(|x| (x.0, x.2.as_str())).collect();
+    assert_eq!(g, w, "{what}: the same structures");
+    let mut exported_vftables = 0;
+    for (g, w) in got.iter().zip(want) {
+        if g.end == w.1 {
+            continue;
+        }
+        assert!(
+            w.1.is_none() && g.kind == LayoutKind::VTable && g.end.is_some(),
+            "{what}: {:#x} {}: {:?} against {:?}",
+            g.start,
+            g.symbol,
+            g.end,
+            w.1
+        );
+        exported_vftables += 1;
+    }
+    exported_vftables
+}
+
+/// R17.2: `module_layout` берёт RTTI из `recover_types_*` без карты функций,
+/// прочие структуры — из общей карты (PE) или карты модуля дампа с готовыми
+/// типами — и отвечает то же, что прежняя карта с восстановлением типов
+/// (`FunctionMap::of_with_type_recovery_with`): у PE System32 с RTTI MSVC и
+/// у того же образа модулем дампа (страницы — копия отображённого файла).
+#[test]
+fn module_layout_equals_the_map_with_type_recovery() {
+    let mut checked = 0;
+    for name in ["msvcp140.dll", "concrt140.dll", "combase.dll"] {
+        let path = Path::new(r"C:\Windows\System32").join(name);
+        if !vect_image::test_input::present(&path) {
+            continue;
+        }
+        let file = std::fs::read(&path).unwrap();
+        let pe = rdex::facts::PeImage::load(&file).unwrap();
+        let options = rdex::facts::FunctionMapOptions::new();
+        let want = layout_of_the_map_with_types(
+            &FunctionMap::of_with_type_recovery_with(&pe, &options).unwrap(),
+        );
+        assert!(want.iter().any(|x| x.2.starts_with("??_7")), "{name}: has MSVC vftables");
+
+        let (db, img) = open(&file).unwrap();
+        let base = img.parsed(&db).base();
+        let got = vect_db::layout_near(&db, img, base).expect("the image is a module");
+        let exported = same_layout(&format!("{name} file"), got, &want);
+        eprintln!("{name}: {} structures, {exported} exported vftables with slots", want.len());
+
+        // Тот же образ модулем дампа: один диапазон — отображённый файл.
+        let mapped = pe.image().to_vec();
+        let size = u32::try_from(mapped.len()).unwrap();
+        let dump = minidump::DumpFile::write(&minidump::minidump_with_ranges(
+            &[(base, &mapped)],
+            base,
+            size,
+            &format!(r"C:\nowhere\{name}"),
+        ));
+        let (db, img) = vect_db::open_path(&dump.0).unwrap();
+        let got = vect_db::layout_near(&db, img, base).expect("the dump module");
+        let from_memory = rdex::facts::PeImage::from_mapped_memory(&pe.as_memory(), base).unwrap();
+        let want = layout_of_the_map_with_types(
+            &FunctionMap::of_with_type_recovery_with(&from_memory, &options).unwrap(),
+        );
+        assert_eq!(same_layout(&format!("{name} dump"), got, &want), exported);
+        checked += 1;
+    }
+    eprintln!("checked {checked} images");
 }

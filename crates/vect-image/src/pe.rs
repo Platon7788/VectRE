@@ -1,8 +1,9 @@
 use std::path::Path;
 
 use rdex::facts::{
-    FunctionMap, MAX_IMAGE_SIZE, ModuleInfo, ParsedImage, PeImage, PeLoadError, is_cancelled,
-    read_pe_exports_from_memory,
+    FunctionMap, MAX_IMAGE_SIZE, ModuleInfo, ParsedImage, PeImage, PeLoadError, PeRttiError,
+    TypeInfo, is_cancelled, read_pe_exports_from_memory, recover_types_from_memory_with,
+    recover_types_with,
 };
 
 use crate::cancel::{Cancel, Cancelled};
@@ -866,44 +867,66 @@ impl Image {
         Ok(out)
     }
 
-    /// Карта функций rdex модуля с базой `module_base` вместе с его RTTI
-    /// (`FunctionMap::of_with_type_recovery`): её `data()` — vftable'ы
-    /// (`??_7`) и объекты RTTI (`??_R0`..`??_R4`) с экстентами. PE — сам
-    /// файл (база — его); дамп — модуль, прочитанный из захваченных
-    /// страниц (`PeImage::from_mapped_memory`). `None` — нет такого модуля
-    /// или rdex не принял его заголовки. Дорого (копия `SizeOfImage` у
-    /// дампа, скан секций): кэш — у вызывающего (`vect_db::module_layout`).
+    /// Типы модуля с базой `module_base` — vftable'ы и объекты RTTI трёх ABI
+    /// (`TypeInfo` rdex) **без карты функций** (R17.2): PE —
+    /// `recover_types_with` над самим файлом (база — его), дамп —
+    /// `recover_types_from_memory_with` над захваченными страницами модуля,
+    /// без копии `SizeOfImage`. `None` — нет такого модуля или rdex отказал
+    /// в восстановлении (заголовки, потолки): у прежней карты с RTTI это
+    /// тоже было «без vtable'ов». Отмена (R8) — `Err(Cancelled)`, не `None`.
     ///
-    /// R8: самый долгий читатель, которого зовёт листинг UI (0,6 с на
-    /// mshtml.dll, 9,6 с на msedge.dll по замеру rdex), — через
-    /// `of_with_type_recovery_with` и `from_mapped_memory_with` с пробой
-    /// `cancel`. Отмена — `Err(Cancelled)`; никогда не «карта без vtable-ов»
-    /// и не `None` (которое значит «модуля нет»).
-    pub fn module_type_map(
+    /// Замер (release, 2026-09-27): mshtml.dll — 109 мс против 740 мс карты с
+    /// восстановлением типов (`FunctionMap::of_with_type_recovery_with`),
+    /// combase — 21 против 110. Кэш — у вызывающего (`vect_db::module_layout`).
+    pub fn module_types(
         &self,
         module_base: u64,
         cancel: &Cancel,
-    ) -> Result<Option<FunctionMap>, Cancelled> {
-        let options = cancel.map_options();
-        match &self.inner {
+    ) -> Result<Option<TypeInfo>, Cancelled> {
+        let options = cancel.recover_options();
+        let recovered = match &self.inner {
             Inner::Pe(pe) => {
                 if module_base != self.base() {
                     return Ok(None);
                 }
-                Ok(Some(FunctionMap::of_with_type_recovery_with(pe, &options)?))
+                recover_types_with(pe, None, &options)
             }
             Inner::Dump(d) => {
-                let pe = match PeImage::from_mapped_memory_with(
-                    d.memory(),
-                    module_base,
-                    &cancel.read_options(),
-                ) {
-                    Ok(pe) => pe,
-                    Err(e) if is_cancelled(&e) => return Err(Cancelled),
-                    Err(_) => return Ok(None),
-                };
-                Ok(Some(FunctionMap::of_with_type_recovery_with(&pe, &options)?))
+                recover_types_from_memory_with(d.memory(), module_base, None, &options)
             }
+        };
+        match recovered {
+            Ok(types) => Ok(Some(types)),
+            Err(PeRttiError::Cancelled) => Err(Cancelled),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Карта функций rdex модуля дампа с базой `module_base` над его
+    /// захваченными страницами, с уже восстановленными типами `types`
+    /// ([`module_types`](Self::module_types)) — ради именованных структур
+    /// без RTTI (конфигурация загрузки, таблицы Guard и SafeSEH, каталог
+    /// TLS, каталог экспорта, экспортируемые данные): отдельной двери без
+    /// карты у rdex для них нет (просьба R23). У PE те же структуры даёт общая
+    /// карта `vect_db::function_map`, и эта функция отвечает `None`. Дорого
+    /// (копия `SizeOfImage`, обход): кэш — у вызывающего. Отмена —
+    /// `Err(Cancelled)`.
+    pub fn dump_module_map(
+        &self,
+        module_base: u64,
+        types: Option<&TypeInfo>,
+        cancel: &Cancel,
+    ) -> Result<Option<FunctionMap>, Cancelled> {
+        let Inner::Dump(d) = &self.inner else { return Ok(None) };
+        match FunctionMap::of_mapped_memory_with(
+            d.memory(),
+            module_base,
+            types,
+            &cancel.map_options(),
+        ) {
+            Ok(map) => Ok(Some(map)),
+            Err(e) if is_cancelled(&e) => Err(Cancelled),
+            Err(_) => Ok(None),
         }
     }
 

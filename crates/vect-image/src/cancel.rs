@@ -3,8 +3,8 @@
 //!
 //! Открытие PE зовёт долгие двери rdex — таблицы указателей
 //! (`pointer_tables_from_parsed`: 0,7 с на mshtml.dll, 11 с на msedge.dll),
-//! семена scope/C++ EH; карта модуля с RTTI
-//! ([`crate::Image::module_type_map`]) — ещё 0,6–9,6 с. Без отмены
+//! семена scope/C++ EH; типы модуля ([`crate::Image::module_types`], R17.2)
+//! и карта модуля дампа ([`crate::Image::dump_module_map`]). Без отмены
 //! закрытая вкладка ждала их до конца. Здесь — одна проба на всё чтение:
 //! [`Cancel`] несёт `rdex::facts::CancelProbe` в `_with`-двери rdex и
 //! спрашивается между модулями дампа в наших собственных циклах.
@@ -16,7 +16,9 @@
 
 use std::fmt;
 
-use rdex::facts::{CancelProbe, FunctionMapOptions, PointerTableOptions, ReadOptions};
+use rdex::facts::{
+    CancelProbe, FunctionMapOptions, PointerTableOptions, ReadOptions, RecoverOptions,
+};
 
 /// Чтение отменено пробой [`Cancel`]: частичного результата нет, и
 /// принимать его за полный нельзя.
@@ -78,6 +80,13 @@ impl Cancel {
         match &self.0 {
             Some(probe) => FunctionMapOptions::new().with_cancel(probe.clone()),
             None => FunctionMapOptions::new(),
+        }
+    }
+
+    pub(crate) fn recover_options(&self) -> RecoverOptions {
+        match &self.0 {
+            Some(probe) => RecoverOptions::new().with_cancel(probe.clone()),
+            None => RecoverOptions::new(),
         }
     }
 

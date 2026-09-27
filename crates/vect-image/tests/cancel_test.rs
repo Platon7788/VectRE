@@ -80,22 +80,26 @@ fn a_probe_raised_mid_open_refuses_the_whole_open() {
     assert_eq!(ImageError::Cancelled.to_string(), "opening was cancelled");
 }
 
+/// R17.2: типы модуля — без карты функций; отмена — отказ, а не «типы без
+/// vtable'ов».
 #[test]
-fn a_cancelled_type_map_is_a_refusal_not_a_map_without_types() {
+fn a_cancelled_type_recovery_is_a_refusal_not_types_without_vtables() {
     let Some(path) = corpus("lua-x64-O2.exe") else { return };
     let image = Image::open_path(&path).expect("open");
-    let plain = image.module_type_map(image.base(), &Cancel::none()).expect("no probe");
+    let plain = image.module_types(image.base(), &Cancel::none()).expect("no probe");
     let plain = plain.expect("the image is its own module");
     let (cancel, asks) = counting(None);
-    let probed = image.module_type_map(image.base(), &cancel).expect("silent probe");
+    let probed = image.module_types(image.base(), &cancel).expect("silent probe");
     assert_eq!(probed.as_ref(), Some(&plain), "no probe, no change");
     let total = asks.load(Ordering::Relaxed);
     assert!(total > 1, "rdex asked {total} times");
     let (cancel, _) = counting(Some(total / 2));
-    assert_eq!(image.module_type_map(image.base(), &cancel), Err(Cancelled));
+    assert_eq!(image.module_types(image.base(), &cancel), Err(Cancelled));
     // Не модуль образа — `None`, без вопросов к пробе.
     let (cancel, _) = counting(Some(1));
-    assert_eq!(image.module_type_map(image.base() + 1, &cancel), Ok(None));
+    assert_eq!(image.module_types(image.base() + 1, &cancel), Ok(None));
+    // У PE карты модуля дампа нет: структуры без RTTI даёт общая карта.
+    assert!(matches!(image.dump_module_map(image.base(), None, &Cancel::none()), Ok(None)));
 
     let map = image.function_map(&Cancel::none()).expect("no probe").expect("a PE has a map");
     let (cancel, _) = counting(Some(2));
