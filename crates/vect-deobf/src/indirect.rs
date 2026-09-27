@@ -159,7 +159,7 @@ fn load_sites(high: &HighFunc, block: &HighBlock) -> FxHashMap<ExprId, usize> {
                 v
             }
             Stmt::Branch { cond: Some(c), .. } => vec![*c],
-            Stmt::Return { val: Some(v), .. } => vec![*v],
+            Stmt::Return { val: Some(v), .. } | Stmt::JumpInd { target: v, .. } => vec![*v],
             _ => Vec::new(),
         };
         let mut stack = roots;
@@ -397,7 +397,7 @@ fn rewrite(high: &mut HighFunc, bi: usize, job: TableCall) {
 
     let mut join_stmts = suffix;
     let mut join_succs = orig.succs.clone();
-    if join_stmts.iter().all(|s| !matches!(s, Stmt::Branch { .. } | Stmt::Return { .. }))
+    if join_stmts.iter().all(|s| !s.is_terminator())
         && let Some(&s) = orig.succs.first()
     {
         join_stmts.push(Stmt::Branch { cond: None, taken: s, fall: None, leave: None, addr });

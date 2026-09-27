@@ -131,7 +131,7 @@ fn vm_high() -> (HighFunc, Vec<BlockId>) {
         size: 4,
         class: AliasClass::Global { addr: TABLE },
     });
-    let disp_ret = Stmt::Return { val: Some(dest), addr: 0x128 };
+    let disp_ret = Stmt::JumpInd { target: dest, addr: 0x128 };
     push(&mut h, id[1], 0x120, id[2..8].to_vec(), vec![id[0], id[8]], vec![disp_ret]);
     let byte = byte_load(&mut h);
     let st_addr = scaled(&mut h);

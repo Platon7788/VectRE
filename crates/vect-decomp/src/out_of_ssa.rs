@@ -712,8 +712,7 @@ impl<'a> Cx<'a> {
         lifted: &mut FxHashSet<(usize, VarId)>,
     ) -> Option<()> {
         let blk = &self.high.blocks[p];
-        let empty =
-            blk.stmts.iter().all(|s| matches!(s, Stmt::Branch { .. } | Stmt::Return { .. }));
+        let empty = blk.stmts.iter().all(Stmt::is_terminator);
         let printed = self.leaves.contains(&p) || self.opaque.contains(&p);
         if printed
             || !empty
@@ -1186,6 +1185,10 @@ impl<'a> Cx<'a> {
                                     u.push((m, false));
                                 }
                             }
+                            // `goto *(target)` читает цель; в блоке таблицы
+                            // `switch` её не печатают — чтение лишь держит
+                            // определения живыми.
+                            Stmt::JumpInd { target, .. } => add(*target, false, &mut u),
                             Stmt::Branch { cond: None, .. } => {}
                         }
                     }
@@ -2197,7 +2200,7 @@ pub fn c_semantics(o: &OutOfSsa, abi: &Abi, ret: Option<Varnode>) -> Option<High
 fn follow_empty(h: &HighFunc, mut id: BlockId) -> BlockId {
     for _ in 0..64 {
         let Some(b) = h.block(id) else { return id };
-        if b.stmts.iter().any(|s| !matches!(s, Stmt::Branch { .. } | Stmt::Return { .. })) {
+        if b.stmts.iter().any(|s| !s.is_terminator()) {
             return id;
         }
         match b.stmts.last() {
@@ -2242,12 +2245,13 @@ fn var_size(v: &Var) -> u16 {
     }
 }
 
-/// Начало хвоста переходов блока (`Branch`/`Return`); без перехода — длина.
+/// Начало хвоста переходов блока (`Branch`/`Return`/`JumpInd`); без
+/// перехода — длина.
 /// Копии рёбер встают перед ним: условие перехода печать выводит в дереве,
 /// после операторов листа.
 fn terminator_start(stmts: &[Stmt]) -> usize {
     let mut k = stmts.len();
-    while k > 0 && matches!(stmts[k - 1], Stmt::Branch { .. } | Stmt::Return { .. }) {
+    while k > 0 && stmts[k - 1].is_terminator() {
         k -= 1;
     }
     k
@@ -2270,7 +2274,8 @@ fn stmt_addr(s: &Stmt) -> Option<u64> {
         Stmt::Assign { addr, .. }
         | Stmt::Call { addr, .. }
         | Stmt::Branch { addr, .. }
-        | Stmt::Return { addr, .. } => Some(*addr),
+        | Stmt::Return { addr, .. }
+        | Stmt::JumpInd { addr, .. } => Some(*addr),
         Stmt::Store { addr_insn, .. } => Some(*addr_insn),
     }
 }
@@ -2309,7 +2314,9 @@ fn mulh_products(high: &HighFunc) -> FxHashMap<VarId, Vec<VarId>> {
                     stack.extend(args.iter().copied());
                 }
                 Stmt::Branch { cond: Some(c), .. } => stack.push(*c),
-                Stmt::Return { val: Some(v), .. } => stack.push(*v),
+                Stmt::Return { val: Some(v), .. } | Stmt::JumpInd { target: v, .. } => {
+                    stack.push(*v)
+                }
                 Stmt::Branch { cond: None, .. } | Stmt::Return { val: None, .. } => {}
             }
         }
@@ -2357,7 +2364,7 @@ fn stmt_uses(high: &HighFunc, s: &Stmt) -> Vec<VarId> {
             roots.extend(args.iter().copied());
         }
         Stmt::Branch { cond: Some(c), .. } => roots.push(*c),
-        Stmt::Return { val: Some(v), .. } => roots.push(*v),
+        Stmt::Return { val: Some(v), .. } | Stmt::JumpInd { target: v, .. } => roots.push(*v),
         Stmt::Branch { cond: None, .. } | Stmt::Return { val: None, .. } => {}
     }
     let mut out = Vec::new();
@@ -2509,7 +2516,8 @@ fn expr_pure(high: &HighFunc, id: ExprId) -> bool {
     true
 }
 
-/// Выражения дерева регионов: условия, значения `switch`, возвраты.
+/// Выражения дерева регионов: условия, значения `switch`, возвраты, цели
+/// косвенных переходов.
 fn region_exprs(st: &Structured) -> Vec<ExprId> {
     let mut out = Vec::new();
     for r in &st.regions {
@@ -2523,7 +2531,7 @@ fn region_exprs(st: &Structured) -> Vec<ExprId> {
                 out.extend(*step);
             }
             Region::Switch { val, .. } => out.push(*val),
-            Region::Return { val: Some(v) } => out.push(*v),
+            Region::Return { val: Some(v) } | Region::JumpInd { target: v } => out.push(*v),
             _ => {}
         }
     }
@@ -2578,20 +2586,24 @@ fn printed_blocks(
                     }
                 }
             }
-            Region::Break | Region::Continue | Region::Return { .. } | Region::Goto(_) => {}
+            Region::Break
+            | Region::Continue
+            | Region::Return { .. }
+            | Region::JumpInd { .. }
+            | Region::Goto(_) => {}
         }
     }
     (leaves, opaque)
 }
 
-/// Блок `Return`-региона — лист прямо перед ним в `Seq` (как строит
-/// `structure_build`: `seq([leaf, ret])`).
+/// Блок `Return`/`JumpInd`-региона — лист прямо перед ним в `Seq` (как
+/// строит `structure_build`: `seq([leaf, ret])`).
 pub(crate) fn return_blocks(st: &Structured) -> FxHashMap<RegionId, BlockId> {
     let mut out = FxHashMap::default();
     for r in &st.regions {
         let Region::Seq(ids) = r else { continue };
         for w in ids.windows(2) {
-            if !matches!(st.region(w[1]), Region::Return { .. }) {
+            if !matches!(st.region(w[1]), Region::Return { .. } | Region::JumpInd { .. }) {
                 continue;
             }
             if let Some(b) = last_leaf(st, w[0]) {

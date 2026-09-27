@@ -6,8 +6,8 @@
 //! [`Machine::step_op`] — та же семантика, что у [`Machine::run_ssa`].
 //! Переменная со слотом (`LiveOut` / регистровый `Param`) пишется сквозь в
 //! регистровый файл; `Call` портит волатильные слоты [`Machine::clobber`]
-//! по адресу инструкции; `Return` — переход, если dest равен `start`
-//! преемника текущего блока (как SSA `BranchInd`); иначе `Stop::Left`.
+//! по адресу инструкции; `JumpInd` (и `Return`) — переход, если цель равна
+//! `start` преемника текущего блока (как SSA `BranchInd`); иначе `Stop::Left`.
 //! Не взятый `CBranch` в середине блока (`rep`) продолжает операторы:
 //! latch пишет счётчик, иначе φ читает старое rcx и `OutOfFuel`.
 
@@ -144,7 +144,7 @@ impl<'a> Eval<'a> {
                 Stmt::Call { target, args, ret, addr } => {
                     self.eval_call(target, args, *ret, *addr)?;
                 }
-                Stmt::Branch { .. } | Stmt::Return { .. } => break,
+                Stmt::Branch { .. } | Stmt::Return { .. } | Stmt::JumpInd { .. } => break,
             }
         }
         Ok(())
@@ -178,7 +178,7 @@ impl<'a> Eval<'a> {
             let stmts = self.high.blocks[bi].stmts.clone();
             let mut taken: Option<BlockId> = None;
             for (si, stmt) in stmts.iter().enumerate() {
-                if skip_body && !matches!(stmt, Stmt::Branch { .. } | Stmt::Return { .. }) {
+                if skip_body && !stmt.is_terminator() {
                     continue;
                 }
                 if is_control(stmt) {
@@ -218,6 +218,13 @@ impl<'a> Eval<'a> {
                         break;
                     }
                     Stmt::Return { val, .. } => match self.return_dest(cur, *val)? {
+                        Dest::Block(b) => {
+                            taken = Some(b);
+                            break;
+                        }
+                        Dest::Stop(s) => return Ok(Some(s)),
+                    },
+                    Stmt::JumpInd { target, .. } => match self.return_dest(cur, Some(*target))? {
                         Dest::Block(b) => {
                             taken = Some(b);
                             break;
@@ -322,6 +329,13 @@ impl<'a> Eval<'a> {
                         }
                         Dest::Stop(s) => return Ok(s),
                     },
+                    Stmt::JumpInd { target, .. } => match self.return_dest(cur, Some(*target))? {
+                        Dest::Block(b) => {
+                            taken = Some(b);
+                            break;
+                        }
+                        Dest::Stop(s) => return Ok(s),
+                    },
                 }
             }
             let dest = match taken {
@@ -360,8 +374,8 @@ impl<'a> Eval<'a> {
         Ok(())
     }
 
-    /// Цель `Return` — переход, если это начало преемника текущего блока
-    /// (`BranchInd` в High); иначе `Left`. `Call` сюда не ходит.
+    /// Цель `Return`/`JumpInd` — переход, если это начало преемника
+    /// текущего блока (таблица `switch`); иначе `Left`. `Call` сюда не ходит.
     fn return_dest(&mut self, cur: BlockId, val: Option<ExprId>) -> Result<Dest, InterpError> {
         let target = match val {
             Some(e) => self.eval_expr(e)?.0 as u64,
@@ -586,7 +600,7 @@ enum Dest {
 }
 
 fn is_control(stmt: &Stmt) -> bool {
-    matches!(stmt, Stmt::Branch { .. } | Stmt::Call { .. } | Stmt::Return { .. })
+    matches!(stmt, Stmt::Call { .. }) || stmt.is_terminator()
 }
 
 /// Маска адреса разрядности: на x86 `esp + 4` считается в 32 битах.

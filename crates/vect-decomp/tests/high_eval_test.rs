@@ -255,9 +255,9 @@ fn agree_on_eight(ssa: &SsaFunc, high: &HighFunc) {
 const SUCC: u64 = ORIGIN + 0x10;
 const EXIT: u64 = ORIGIN + 0x20;
 
-/// Два блока: `Return { Const(succ.start) }` в голове. `with_edge` — дуга
+/// Два блока: `JumpInd { Const(succ.start) }` в голове. `with_edge` — дуга
 /// b0 → b1, как у SSA `BranchInd` после recover_cfg.
-fn two_block_return(with_edge: bool) -> HighFunc {
+fn two_block_jump(with_edge: bool) -> HighFunc {
     let mut high = HighFunc::empty();
     let v0 = high.intern_var(
         "v0".to_owned(),
@@ -276,7 +276,7 @@ fn two_block_return(with_edge: bool) -> HighFunc {
         end: SUCC,
         succs: if with_edge { vec![succ_id] } else { Vec::new() },
         preds: Vec::new(),
-        stmts: vec![Stmt::Return { val: Some(dest), addr: ORIGIN }],
+        stmts: vec![Stmt::JumpInd { target: dest, addr: ORIGIN }],
     });
     high.blocks.push(HighBlock {
         id: succ_id,
@@ -289,20 +289,20 @@ fn two_block_return(with_edge: bool) -> HighFunc {
     high
 }
 
-/// `Return` dest = начало преемника и dest в `succs` — вход в блок, не Left.
+/// Цель `JumpInd` = начало преемника и он в `succs` — вход в блок, не Left.
 #[test]
-fn a_return_dest_along_a_cfg_edge_enters_the_successor() {
-    let high = two_block_return(true);
+fn a_jump_target_along_a_cfg_edge_enters_the_successor() {
+    let high = two_block_jump(true);
     let mut m = Machine::new(64);
     let stop = eval_high(&mut m, &high, ORIGIN, EXIT).expect("runs");
     assert_eq!(stop, Stop::Exit, "преемник по дуге исполняется до exit");
     assert_eq!(m.read(&EAX).unwrap(), 1, "блок-преемник исполнился");
 }
 
-/// Тот же dest, дуги нет — Left, преемник не исполняется.
+/// Та же цель, дуги нет — Left, преемник не исполняется.
 #[test]
-fn a_return_dest_that_is_not_a_successor_start_leaves() {
-    let high = two_block_return(false);
+fn a_jump_target_that_is_not_a_successor_start_leaves() {
+    let high = two_block_jump(false);
     let mut m = Machine::new(64);
     let stop = eval_high(&mut m, &high, ORIGIN, EXIT).expect("runs");
     assert_eq!(stop, Stop::Left(SUCC), "нет дуги — Left(цель)");

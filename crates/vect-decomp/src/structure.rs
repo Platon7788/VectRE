@@ -72,6 +72,12 @@ pub enum Region {
     Return {
         val: Option<ExprId>,
     },
+    /// Косвенный переход без собранного `switch` (`Stmt::JumpInd`): цель —
+    /// преемник блока, если это его начало, иначе уход из функции. Не
+    /// возврат: значения возврата у него нет. Печать — `goto *(target);`.
+    JumpInd {
+        target: ExprId,
+    },
     Goto(Label),
     Leaf(BlockId),
     Opaque {

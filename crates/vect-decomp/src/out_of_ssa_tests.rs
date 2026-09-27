@@ -15,7 +15,7 @@ fn place_all_paths(
     path: &mut Vec<usize>,
 ) -> Option<()> {
     let blk = &cx.high.blocks[p];
-    let empty = blk.stmts.iter().all(|s| matches!(s, Stmt::Branch { .. } | Stmt::Return { .. }));
+    let empty = blk.stmts.iter().all(Stmt::is_terminator);
     let printed = cx.leaves.contains(&p) || cx.opaque.contains(&p);
     if printed || !empty || cx.pred[p].is_empty() || path.contains(&p) || path.len() >= 64 {
         plan.push((p, a));

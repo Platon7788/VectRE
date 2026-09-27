@@ -158,7 +158,7 @@ fn flatten_high_biased(case0_writes_next: bool, bias: u64) -> (HighFunc, Vec<Blo
     }];
     push(&mut h, id[1], 0x110, vec![id[9], id[2]], vec![id[0], id[10]], hdr);
     let val = dispatch_val(&mut h, bias);
-    let disp_ret = Stmt::Return { val: Some(val), addr: 0x128 };
+    let disp_ret = Stmt::JumpInd { target: val, addr: 0x128 };
     push(&mut h, id[2], 0x120, id[3..9].to_vec(), vec![id[1]], vec![disp_ret]);
     let nexts = [3u64, 4, 5, 2, 0, 1].map(|n| n + bias);
     for (i, &nxt) in nexts.iter().enumerate() {

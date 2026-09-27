@@ -112,6 +112,7 @@ pub fn emit_c_named(
     p.returns = lowered.returns.clone();
     p.void_returns = lowered.void_returns.clone();
     p.ret_blocks = out_of_ssa::return_blocks(st);
+    p.tail_jumps = tail_jumps(orig);
     if let Some(imports) = imports.filter(|m| !m.is_empty()) {
         p.imports = Some(imports);
         p.single_defs = single_defs(high);
@@ -568,6 +569,7 @@ fn emit_header(p: &mut Printer, high: &HighFunc, sig: &Signature, addr: u64) {
         Some(r) => c_type(TypeHint::Unknown { size: r.size }, &p.abi),
         None => "void".to_owned(),
     };
+    p.ret_ty = sig.ret.map(|_| ret_ty.clone());
     p.write(&ret_ty);
     p.write(" ");
     let name = p.func_name(addr);
@@ -756,6 +758,41 @@ fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, 
             }
             p.write(";");
             p.push_span(line, col_start, Vec::new(), val);
+            p.write("\n");
+        }
+        Region::JumpInd { target } => {
+            // Косвенный переход без собранного `switch` — не `return` своего
+            // значения (RV-G). Блок без преемников уходит из функции:
+            // хвостовой вызов цели, её результат — наш (`jmp [__imp_X]`).
+            // Внутри функции (цели — преемники, таблица не собрана) —
+            // вычисляемый `goto` (GNU C), цель — адрес, как у машины.
+            p.indent(indent);
+            let line = p.line;
+            let col_start = p.col;
+            if p.tail_jumps.contains(&target) {
+                let ret_ty = p.ret_ty.clone();
+                if ret_ty.is_some() {
+                    p.write("return ");
+                }
+                match p.import_name(high, target) {
+                    Some(name) => p.write(name),
+                    None => {
+                        let ty = ret_ty.as_deref().unwrap_or("void");
+                        p.write(&format!("(({ty} (*)())("));
+                        emit_expr(p, high, target);
+                        p.write("))");
+                    }
+                }
+                p.write("();");
+                if ret_ty.is_none() {
+                    p.write(" return;");
+                }
+            } else {
+                p.write("goto *(");
+                emit_expr(p, high, target);
+                p.write(");");
+            }
+            p.push_span(line, col_start, Vec::new(), Some(target));
             p.write("\n");
         }
         Region::Goto(label) => {
@@ -950,9 +987,30 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                 p.push_span(line, col_start, vec![*addr], None);
                 p.write("\n");
             }
-            Stmt::Branch { .. } | Stmt::Return { .. } => {}
+            Stmt::Branch { .. } | Stmt::Return { .. } | Stmt::JumpInd { .. } => {}
         }
     }
+}
+
+/// Цели косвенных переходов, которые уходят из функции: `JumpInd` блока без
+/// преемников (хвостовой `jmp` через указатель). Цель, стоящая и в блоке с
+/// преемниками (переход внутри функции), сюда не входит.
+fn tail_jumps(high: &HighFunc) -> HashSet<ExprId> {
+    let mut tail = HashSet::new();
+    let mut inner = HashSet::new();
+    for b in &high.blocks {
+        for s in &b.stmts {
+            if let Stmt::JumpInd { target, .. } = s {
+                if b.succs.is_empty() {
+                    tail.insert(*target)
+                } else {
+                    inner.insert(*target)
+                };
+            }
+        }
+    }
+    tail.retain(|t| !inner.contains(t));
+    tail
 }
 
 /// Блок таблицы `switch` сам не печатается (адрес таблицы образа — не C).
@@ -1458,7 +1516,9 @@ fn collect_slots(high: &HighFunc, st: &Structured, abi: &Abi) -> BTreeMap<i64, u
                 }
             }
             Region::Switch { val, .. } => collect_slot_expr(high, abi, val, &mut m),
-            Region::Return { val: Some(e) } => collect_slot_expr(high, abi, e, &mut m),
+            Region::Return { val: Some(e) } | Region::JumpInd { target: e } => {
+                collect_slot_expr(high, abi, e, &mut m)
+            }
             Region::Leaf(bid) => {
                 if let Some(b) = high.block(bid) {
                     for s in &b.stmts {
@@ -1504,7 +1564,9 @@ fn collect_slots_stmt(high: &HighFunc, abi: &Abi, s: &Stmt, m: &mut BTreeMap<i64
             }
         }
         Stmt::Branch { cond: Some(c), .. } => collect_slot_expr(high, abi, *c, m),
-        Stmt::Return { val: Some(v), .. } => collect_slot_expr(high, abi, *v, m),
+        Stmt::Return { val: Some(v), .. } | Stmt::JumpInd { target: v, .. } => {
+            collect_slot_expr(high, abi, *v, m)
+        }
         Stmt::Branch { cond: None, .. } | Stmt::Return { val: None, .. } => {}
     }
 }
@@ -1562,7 +1624,9 @@ fn reachable_print_vars(high: &HighFunc, st: &Structured, abi: &Abi) -> HashSet<
                     }
                 }
             }
-            Region::Return { val: Some(e) } => mark_expr_print_vars(high, e, abi, &mut used),
+            Region::Return { val: Some(e) } | Region::JumpInd { target: e } => {
+                mark_expr_print_vars(high, e, abi, &mut used)
+            }
             Region::Leaf(bid) => {
                 if let Some(b) = high.block(bid) {
                     for s in &b.stmts {
@@ -1614,7 +1678,9 @@ fn mark_stmt_print_vars(high: &HighFunc, s: &Stmt, abi: &Abi, used: &mut HashSet
             }
         }
         Stmt::Branch { cond: Some(c), .. } => mark_expr_print_vars(high, *c, abi, used),
-        Stmt::Return { val: Some(v), .. } => mark_expr_print_vars(high, *v, abi, used),
+        Stmt::Return { val: Some(v), .. } | Stmt::JumpInd { target: v, .. } => {
+            mark_expr_print_vars(high, *v, abi, used)
+        }
         Stmt::Branch { cond: None, .. } | Stmt::Return { val: None, .. } => {}
     }
 }
@@ -1779,10 +1845,15 @@ struct Printer<'a> {
     cur_leaf: Option<BlockId>,
     /// Значение возврата блока с `Return` ([`out_of_ssa::OutOfSsa::returns`]).
     returns: rustc_hash::FxHashMap<BlockId, VarId>,
-    /// `Return`-регион → блок листа перед ним.
+    /// `Return`/`JumpInd`-регион → блок листа перед ним.
     ret_blocks: rustc_hash::FxHashMap<RegionId, BlockId>,
     /// Блоки, чей `Return` значения не несёт ([`out_of_ssa::OutOfSsa::void_returns`]).
     void_returns: rustc_hash::FxHashSet<BlockId>,
+    /// Тип возврата функции в C; `None` — `void`. Хвостовой косвенный
+    /// переход печатается `return f();` или `f(); return;`.
+    ret_ty: Option<String>,
+    /// Цели `JumpInd`, которые уходят из функции ([`tail_jumps`]).
+    tail_jumps: HashSet<ExprId>,
     /// Заглушка выражения уже названа диагностикой.
     elided_noted: bool,
     last_src: HashMap<VarId, ExprId>,
@@ -1841,6 +1912,8 @@ impl<'a> Printer<'a> {
             returns: rustc_hash::FxHashMap::default(),
             ret_blocks: rustc_hash::FxHashMap::default(),
             void_returns: rustc_hash::FxHashSet::default(),
+            ret_ty: None,
+            tail_jumps: HashSet::new(),
             elided_noted: false,
             last_src: HashMap::new(),
             emitted_labels: HashSet::new(),

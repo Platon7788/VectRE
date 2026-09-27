@@ -477,7 +477,9 @@ fn classify(high: &HighFunc, defs: &Defs, id: BlockId, w: &mut Work) -> Option<K
                     _ => {}
                 }
             }
-            Stmt::Return { val: Some(v), .. } if has_byte_load(high, *v, defs, w) => {
+            Stmt::Return { val: Some(v), .. } | Stmt::JumpInd { target: v, .. }
+                if has_byte_load(high, *v, defs, w) =>
+            {
                 byte_load = true;
             }
             _ => {}
@@ -509,10 +511,10 @@ fn goes_to_ret(high: &HighFunc, defs: &Defs, id: BlockId) -> bool {
         return false;
     };
     match b.stmts.last() {
-        Some(Stmt::Return { .. }) => true,
+        Some(Stmt::Return { .. } | Stmt::JumpInd { .. }) => true,
         Some(Stmt::Branch { cond: None, taken, leave: None, .. }) => matches!(
             high_util::block(high, defs, *taken).and_then(|n| n.stmts.last()),
-            Some(Stmt::Return { .. })
+            Some(Stmt::Return { .. } | Stmt::JumpInd { .. })
         ),
         _ => false,
     }
@@ -535,7 +537,9 @@ fn find_bytecode_base(high: &HighFunc, defs: &Defs, w: &mut Work) -> Option<u64>
                     }
                 }
                 Stmt::Branch { cond: Some(c), .. } => roots.push(*c),
-                Stmt::Return { val: Some(v), .. } => roots.push(*v),
+                Stmt::Return { val: Some(v), .. } | Stmt::JumpInd { target: v, .. } => {
+                    roots.push(*v)
+                }
                 _ => {}
             }
         }
@@ -658,7 +662,7 @@ fn opcode_map(
     w: &mut Work,
 ) -> Option<(FxHashMap<u64, BlockId>, u64)> {
     let disp = &high.blocks[disp_i];
-    let Stmt::Return { val: Some(v), .. } = disp.stmts.last()? else {
+    let Stmt::JumpInd { target: v, .. } = disp.stmts.last()? else {
         return None;
     };
     let (load_addr, rva_base) = jump_load(high, defs, *v)?;

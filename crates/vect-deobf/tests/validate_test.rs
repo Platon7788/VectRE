@@ -156,7 +156,7 @@ fn flatten(leak: bool) -> HighFunc {
         0x120,
         arms.clone(),
         vec![header],
-        vec![Stmt::Return { val: Some(target), addr: 0x128 }],
+        vec![Stmt::JumpInd { target, addr: 0x128 }],
     ));
 
     let next = [3u64, 4, 5, 2, 0, 1];

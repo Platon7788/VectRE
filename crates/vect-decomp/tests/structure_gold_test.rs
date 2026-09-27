@@ -562,10 +562,11 @@ fn sub_je_fall_does_not_rerun_dispatch_prefixes() {
     }
 }
 
-/// Таблица: CFG не растит тела case из `BranchInd`. Missing arm —
-/// `Return { Some(const dest) }`, не `Break` (тот же `Stop::Left`, что High).
+/// Таблица: CFG не растит тела case из `BranchInd`. Missing arm — косвенный
+/// переход таблицы `JumpInd`, не `Break` и не `return` (тот же `Stop::Left`,
+/// что High; значения возврата у перехода нет — RV-G).
 #[test]
-fn table_missing_arm_is_return_dest_not_break() {
+fn table_missing_arm_is_jump_dest_not_break() {
     const TABLE: u64 = ORIGIN + 0x80;
     const DEST: [u64; 4] = [ORIGIN + 0x30, ORIGIN + 0x40, ORIGIN + 0x50, ORIGIN + 0x60];
     let mut cfg = CfgBuilder::new(ORIGIN);
@@ -675,7 +676,7 @@ fn table_missing_arm_is_return_dest_not_break() {
         end: ORIGIN + 0x20,
         succs: Vec::new(),
         preds: vec![head],
-        stmts: vec![Stmt::Return { val: Some(dest_ids[0]), addr: ORIGIN + 0x16 }],
+        stmts: vec![Stmt::JumpInd { target: dest_ids[0], addr: ORIGIN + 0x16 }],
     });
     high.blocks.push(HighBlock {
         id: default,
@@ -713,8 +714,8 @@ fn table_missing_arm_is_return_dest_not_break() {
         );
         let r = skip_seq(&p.value, *body);
         assert!(
-            matches!(r, Region::Return { val: Some(_) }),
-            "слот {i}: Return dest, не {r:?}: {:?}",
+            matches!(r, Region::JumpInd { .. }),
+            "слот {i}: JumpInd dest, не {r:?}: {:?}",
             p.value
         );
     }
@@ -845,7 +846,7 @@ fn table_dest_in_high_is_case_body_not_return_dest() {
         preds: vec![head],
         stmts: vec![
             Stmt::Assign { dst: v_rcx, src: e_ib, addr: ORIGIN + 0x10 },
-            Stmt::Return { val: Some(dest_ids[0]), addr: ORIGIN + 0x16 },
+            Stmt::JumpInd { target: dest_ids[0], addr: ORIGIN + 0x16 },
         ],
     });
     high.blocks.push(HighBlock {
@@ -1042,7 +1043,7 @@ fn table_dest_outside_function_is_missing_arm() {
         end: ORIGIN + 0x20,
         succs: Vec::new(),
         preds: vec![head],
-        stmts: vec![Stmt::Return { val: Some(dest_ids[0]), addr: ORIGIN + 0x16 }],
+        stmts: vec![Stmt::JumpInd { target: dest_ids[0], addr: ORIGIN + 0x16 }],
     });
     high.blocks.push(HighBlock {
         id: default,

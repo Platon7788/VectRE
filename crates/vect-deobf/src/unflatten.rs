@@ -184,8 +184,7 @@ fn force(
     validate::set_frame_store(&mut h, shape.init.0, shape.init.1, s)?;
     if let Some(to) = redirect {
         let b = h.blocks.iter_mut().find(|b| b.id == shape.redirect)?;
-        let i =
-            b.stmts.iter().rposition(|s| matches!(s, Stmt::Branch { .. } | Stmt::Return { .. }))?;
+        let i = b.stmts.iter().rposition(Stmt::is_terminator)?;
         match &mut b.stmts[i] {
             Stmt::Branch { cond: None, leave: None, taken, .. } => *taken = to,
             _ => return None,
@@ -365,7 +364,7 @@ fn loops_back(high: &HighFunc, defs: &Defs, id: BlockId, back: &FxHashSet<BlockI
 /// безусловный переход внутри функции.
 fn plain_jump(b: &HighBlock) -> bool {
     matches!(
-        b.stmts.iter().rev().find(|s| matches!(s, Stmt::Branch { .. } | Stmt::Return { .. })),
+        b.stmts.iter().rev().find(|s| s.is_terminator()),
         None | Some(Stmt::Branch { cond: None, leave: None, .. })
     )
 }
@@ -391,7 +390,7 @@ pub(crate) fn dispatcher_index(high: &HighFunc, ssa: &SsaFunc) -> Option<usize> 
         if b.succs.len() < 3 {
             continue;
         }
-        if !matches!(b.stmts.last(), Some(Stmt::Return { .. })) {
+        if !matches!(b.stmts.last(), Some(Stmt::JumpInd { .. })) {
             continue;
         }
         if let Some(&si) = ssa_by_start.get(&b.start)
@@ -556,7 +555,7 @@ fn table_map(
 ) -> Option<(FxHashMap<u64, BlockId>, u64)> {
     let code = code?;
     let disp = &high.blocks[disp_i];
-    let Stmt::Return { val: Some(v), .. } = disp.stmts.last()? else {
+    let Stmt::JumpInd { target: v, .. } = disp.stmts.last()? else {
         return None;
     };
     let (load_addr, rva_base) = jump_load(high, defs, *v)?;
@@ -648,13 +647,14 @@ fn is_exit(high: &HighFunc, defs: &Defs, id: BlockId) -> bool {
     let Some(b) = high_util::block(high, defs, id) else {
         return false;
     };
-    if matches!(b.stmts.last(), Some(Stmt::Return { .. })) {
+    if matches!(b.stmts.last(), Some(Stmt::Return { .. } | Stmt::JumpInd { .. })) {
         return true;
     }
     match b.succs.as_slice() {
         [] => true,
-        [s] => high_util::block(high, defs, *s)
-            .is_some_and(|n| matches!(n.stmts.last(), Some(Stmt::Return { .. }))),
+        [s] => high_util::block(high, defs, *s).is_some_and(|n| {
+            matches!(n.stmts.last(), Some(Stmt::Return { .. } | Stmt::JumpInd { .. }))
+        }),
         _ => false,
     }
 }
@@ -744,7 +744,7 @@ fn rewrite(high: &mut HighFunc, plan: Plan) {
 
 fn set_goto(block: &mut HighBlock, dest: BlockId, addr: u64) {
     let stmt = Stmt::Branch { cond: None, taken: dest, fall: None, leave: None, addr };
-    match block.stmts.iter().rposition(|s| matches!(s, Stmt::Branch { .. } | Stmt::Return { .. })) {
+    match block.stmts.iter().rposition(Stmt::is_terminator) {
         Some(i) => block.stmts[i] = stmt,
         None => block.stmts.push(stmt),
     }
@@ -760,7 +760,8 @@ fn stmt_addr(s: &Stmt) -> u64 {
         Stmt::Assign { addr, .. }
         | Stmt::Call { addr, .. }
         | Stmt::Branch { addr, .. }
-        | Stmt::Return { addr, .. } => *addr,
+        | Stmt::Return { addr, .. }
+        | Stmt::JumpInd { addr, .. } => *addr,
         Stmt::Store { addr_insn, .. } => *addr_insn,
     }
 }

@@ -5,9 +5,9 @@
 //! дереве). Арифметика не переписывается: [`ExprKind::Op`] и `Load` идут в
 //! [`crate::high_eval::Eval`] и [`Machine::step_op`]. φ не пишется на
 //! невзятом преемнике: исполняется выбранная ветка, write-through — как High.
-//! `Region::Return`: dest = `start` преемника текущего High-блока — переход,
-//! как [`crate::eval_high`]; иначе `Stop::Left`. `Switch.dispatch` — Assigns
-//! таблицы до руки (не терминатор); в C их нет.
+//! `Region::JumpInd` (и `Region::Return`): цель = `start` преемника текущего
+//! High-блока — переход, как [`crate::eval_high`]; иначе `Stop::Left`.
+//! `Switch.dispatch` — Assigns таблицы до руки (не терминатор); в C их нет.
 
 use vect_ir::BlockId;
 use vect_vir_interp::{InterpError, Machine, Stop};
@@ -90,6 +90,7 @@ impl Walker<'_, '_> {
             // While(true)+If+Continue vs High's cbranch+jmp.
             Region::Continue => Ok(Flow::Continue),
             Region::Return { val } => self.eval_return(val),
+            Region::JumpInd { target } => self.eval_return(Some(target)),
             Region::Goto(label) => self.eval_goto(label),
             Region::Leaf(block) => self.eval_leaf(block),
             Region::Opaque { blocks, reason: _ } => self.eval_opaque(&blocks),
@@ -398,7 +399,7 @@ impl Walker<'_, '_> {
         if let Some((_, body)) = cases.iter().find(|(arm, _)| arm_hit(arm, v, size, signed)) {
             // High: table-block Assigns (lea rcx=ImageBase) then BranchInd dest.
             // Print ignores `dispatch` so C does not load the PE table. Eval
-            // follows the table `Return dest` (dest_succ), not the structured
+            // follows the table `JumpInd dest` (dest_succ), not the structured
             // arm: lua two-level tables arm dest-table slots 1:1, High jumps
             // to the loaded dest. C still prints dest bodies (oracle3).
             if let Some(d) = dispatch {
@@ -451,7 +452,7 @@ impl Walker<'_, '_> {
         // его `end`, как у High (`fall_off`).
         if let Some(b) = self.high_block(block)
             && b.succs.is_empty()
-            && !b.stmts.iter().any(|s| matches!(s, Stmt::Branch { .. } | Stmt::Return { .. }))
+            && !b.stmts.iter().any(Stmt::is_terminator)
         {
             let end = b.end;
             return Ok(Flow::Stop(if end == self.exit { Stop::Exit } else { Stop::Left(end) }));
@@ -461,14 +462,14 @@ impl Walker<'_, '_> {
 
     fn table_return_val(&self, id: BlockId) -> Option<ExprId> {
         match self.high_block(id)?.stmts.last() {
-            Some(Stmt::Return { val, .. }) => *val,
+            Some(Stmt::JumpInd { target, .. }) => Some(*target),
             _ => None,
         }
     }
 
-    /// Dest = `start` преемника блока с этим `Return` — доигрываем как High.
-    /// Голый `Return` (таблица без Leaf) не берёт `succs` последнего Leaf
-    /// (диспетчер / latch цикла).
+    /// Dest = `start` преемника блока с этим `Return`/`JumpInd` — доигрываем
+    /// как High. Голый переход (таблица без Leaf) не берёт `succs`
+    /// последнего Leaf (диспетчер / latch цикла).
     fn eval_return(&mut self, val: Option<ExprId>) -> Result<Flow, InterpError> {
         self.ev.burn()?;
         let target = match val {
@@ -535,8 +536,9 @@ impl Walker<'_, '_> {
     }
 }
 
+/// Блок уходит по адресу (`Return` или `JumpInd`), а не условным переходом.
 fn block_returns(b: &HighBlock) -> bool {
-    b.stmts.iter().any(|s| matches!(s, Stmt::Return { .. }))
+    b.stmts.iter().any(|s| matches!(s, Stmt::Return { .. } | Stmt::JumpInd { .. }))
 }
 
 fn is_nonzero_const(high: &HighFunc, id: ExprId) -> bool {

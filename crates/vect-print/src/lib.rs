@@ -700,6 +700,7 @@ pub fn high_stmt(h: &HighFunc, stmt: &Stmt) -> String {
             Some(e) => format!("return {}", expr_text(h, *e, false)),
             None => "return".to_owned(),
         },
+        Stmt::JumpInd { target, .. } => format!("jump *{}", expr_text(h, *target, false)),
     }
 }
 
@@ -763,6 +764,7 @@ pub fn structure_region(h: &HighFunc, r: &Region) -> String {
             Some(e) => format!("return {}", expr_text(h, *e, false)),
             None => "return".to_owned(),
         },
+        Region::JumpInd { target } => format!("jump *{}", expr_text(h, *target, false)),
         Region::Goto(label) => format!("goto L{}", label.0),
         Region::Leaf(id) => format!("leaf {:#x}", block_start(h, *id)),
         Region::Opaque { reason, .. } => format!("opaque {reason:?}"),
@@ -777,12 +779,7 @@ fn leaf_stmts(h: &HighFunc, id: vect_ir::BlockId) -> Vec<&Stmt> {
     h.blocks
         .iter()
         .find(|b| b.id == id)
-        .map(|b| {
-            b.stmts
-                .iter()
-                .filter(|s| !matches!(s, Stmt::Branch { .. } | Stmt::Return { .. }))
-                .collect()
-        })
+        .map(|b| b.stmts.iter().filter(|s| !s.is_terminator()).collect())
         .unwrap_or_default()
 }
 
@@ -793,6 +790,7 @@ fn is_simple(st: &Structured, h: &HighFunc, id: RegionId, depth: usize) -> bool 
     match st.region(id) {
         Region::Seq(xs) if xs.len() == 1 => is_simple(st, h, xs[0], depth + 1),
         Region::Return { .. }
+        | Region::JumpInd { .. }
         | Region::Break
         | Region::Continue
         | Region::Goto(_)
@@ -812,6 +810,7 @@ fn region_inline(st: &Structured, h: &HighFunc, id: RegionId, depth: usize) -> S
             Some(e) => format!("return {}", expr_text(h, *e, false)),
             None => "return".to_owned(),
         },
+        Region::JumpInd { target } => format!("jump *{}", expr_text(h, *target, false)),
         Region::Break => "break".to_owned(),
         Region::Continue => "continue".to_owned(),
         Region::Goto(label) => format!("goto L{}", label.0),
@@ -945,6 +944,7 @@ fn region_text_at(
             Some(e) => format!("{pad}return {}\n", expr_text(h, *e, false)),
             None => format!("{pad}return\n"),
         },
+        Region::JumpInd { target } => format!("{pad}jump *{}\n", expr_text(h, *target, false)),
         Region::Goto(label) => format!("{pad}goto L{}\n", label.0),
         Region::Leaf(bid) => {
             let stmts = leaf_stmts(h, *bid);

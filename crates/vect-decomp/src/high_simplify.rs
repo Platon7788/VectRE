@@ -336,6 +336,7 @@ fn collect_roots(high: &HighFunc) -> Vec<ExprId> {
                 }
                 Stmt::Branch { cond: Some(c), .. } => push(*c, &mut roots, &mut seen),
                 Stmt::Return { val: Some(v), .. } => push(*v, &mut roots, &mut seen),
+                Stmt::JumpInd { target, .. } => push(*target, &mut roots, &mut seen),
                 _ => {}
             }
         }
@@ -556,6 +557,7 @@ fn remap(high: &mut HighFunc, map: &FxHashMap<ExprId, ExprId>) {
                 }
                 Stmt::Branch { cond: Some(c), .. } => rewrite(c),
                 Stmt::Return { val: Some(v), .. } => rewrite(v),
+                Stmt::JumpInd { target, .. } => rewrite(target),
                 _ => {}
             }
         }

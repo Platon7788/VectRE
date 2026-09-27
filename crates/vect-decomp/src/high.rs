@@ -131,6 +131,22 @@ pub enum Stmt {
         val: Option<ExprId>,
         addr: u64,
     },
+    /// Косвенный переход `jmp target` (`BranchInd` VIR): не возврат. Цель —
+    /// начало преемника блока (таблица `switch`, собранная CFG), иначе
+    /// управление уходит из функции (`Stop::Left`: хвостовой переход через
+    /// указатель). Выход из SSA не ставит здесь значение возврата.
+    JumpInd {
+        target: ExprId,
+        addr: u64,
+    },
+}
+
+impl Stmt {
+    /// Оператор передачи управления в конце блока: `Branch`, `Return`,
+    /// `JumpInd`.
+    pub fn is_terminator(&self) -> bool {
+        matches!(self, Stmt::Branch { .. } | Stmt::Return { .. } | Stmt::JumpInd { .. })
+    }
 }
 
 /// Цель вызова: прямой адрес или вычисленное выражение.
@@ -374,6 +390,7 @@ fn stmt_exprs(s: &Stmt) -> Vec<ExprId> {
         }
         Stmt::Branch { cond: Some(c), .. } => vec![*c],
         Stmt::Return { val: Some(v), .. } => vec![*v],
+        Stmt::JumpInd { target, .. } => vec![*target],
         Stmt::Branch { cond: None, .. } | Stmt::Return { val: None, .. } => Vec::new(),
     }
 }
@@ -982,13 +999,17 @@ impl<'a> Builder<'a> {
     }
 
     fn emit_branch(&mut self, bi: usize, op: &SsaOp) {
-        // BranchInd остаётся Return (печать; тела switch — позже).
-        // eval_high идёт по dest, если это начало преемника в succs;
-        // иначе Left (настоящий ret). Branch { taken: self } при пустых
-        // succs зацикливался.
+        // BranchInd — свой оператор, не `Return` (RV-G, ревью 8): выход из
+        // SSA иначе считал блок таблицы `switch` возвратом (копии
+        // `ret = rax`). eval_high идёт по цели, если это начало преемника в
+        // succs; иначе Left. Branch { taken: self } при пустых succs
+        // зацикливался.
         if op.code == OpCode::BranchInd {
-            let val = op.inputs.first().map(|o| self.intern_operand(o));
-            self.blocks[bi].stmts.push(Stmt::Return { val, addr: op.addr });
+            let target = match op.inputs.first() {
+                Some(o) => self.intern_operand(o),
+                None => self.intern(ExprKind::Const { value: 0, size: self.abi.ptr }),
+            };
+            self.blocks[bi].stmts.push(Stmt::JumpInd { target, addr: op.addr });
             return;
         }
         let target = match op.inputs.first() {

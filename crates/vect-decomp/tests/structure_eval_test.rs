@@ -428,7 +428,7 @@ fn switch_dispatch_assigns_run_before_arm_not_default() {
 const SUCC: u64 = ORIGIN + 0x10;
 const SUCC_EXIT: u64 = ORIGIN + 0x20;
 
-/// Два блока: `Return { Const(succ.start) }` в голове. `with_edge` — дуга
+/// Два блока: `JumpInd { Const(succ.start) }` в голове. `with_edge` — дуга
 /// b0 → b1, как у SSA `BranchInd` после recover_cfg.
 fn two_block_high(with_edge: bool) -> (HighFunc, BlockId, ExprId) {
     let mut high = HighFunc::empty();
@@ -449,7 +449,7 @@ fn two_block_high(with_edge: bool) -> (HighFunc, BlockId, ExprId) {
         end: SUCC,
         succs: if with_edge { vec![succ_id] } else { Vec::new() },
         preds: Vec::new(),
-        stmts: vec![Stmt::Return { val: Some(dest), addr: ORIGIN }],
+        stmts: vec![Stmt::JumpInd { target: dest, addr: ORIGIN }],
     });
     high.blocks.push(HighBlock {
         id: succ_id,
@@ -462,19 +462,19 @@ fn two_block_high(with_edge: bool) -> (HighFunc, BlockId, ExprId) {
     (high, entry_id, dest)
 }
 
-fn two_block_return(with_edge: bool) -> (HighFunc, Structured) {
+fn two_block_jump(with_edge: bool) -> (HighFunc, Structured) {
     let (high, entry_id, dest) = two_block_high(with_edge);
     let mut tree = Structured::empty();
     let leaf = tree.intern(Region::Leaf(entry_id));
-    let ret = tree.intern(Region::Return { val: Some(dest) });
+    let ret = tree.intern(Region::JumpInd { target: dest });
     tree.root = Some(tree.intern(Region::Seq(vec![leaf, ret])));
     (high, tree)
 }
 
-/// `Return` dest = начало преемника и dest в `succs` — как High: преемник, не Left.
+/// Цель `JumpInd` = начало преемника и он в `succs` — как High: преемник, не Left.
 #[test]
-fn a_return_dest_along_a_cfg_edge_matches_eval_high() {
-    let (high, tree) = two_block_return(true);
+fn a_jump_target_along_a_cfg_edge_matches_eval_high() {
+    let (high, tree) = two_block_jump(true);
     let mut m_high = Machine::new(64);
     let mut m_tree = Machine::new(64);
     let high_stop = eval_high(&mut m_high, &high, ORIGIN, SUCC_EXIT).expect("High");
@@ -485,12 +485,12 @@ fn a_return_dest_along_a_cfg_edge_matches_eval_high() {
     assert_eq!(m_tree.read(&EAX).unwrap(), 1, "дерево: блок-преемник исполнился");
 }
 
-/// Таблица без Leaf: `Return` один, `cur` нет — всё равно преемник по дуге.
+/// Таблица без Leaf: `JumpInd` один, `cur` нет — всё равно преемник по дуге.
 #[test]
-fn a_bare_region_return_still_follows_cfg_successor() {
+fn a_bare_region_jump_still_follows_cfg_successor() {
     let (high, _, dest) = two_block_high(true);
     let mut tree = Structured::empty();
-    tree.root = Some(tree.intern(Region::Return { val: Some(dest) }));
+    tree.root = Some(tree.intern(Region::JumpInd { target: dest }));
     let mut m_high = Machine::new(64);
     let mut m_tree = Machine::new(64);
     let high_stop = eval_high(&mut m_high, &high, ORIGIN, SUCC_EXIT).expect("High");
@@ -500,10 +500,10 @@ fn a_bare_region_return_still_follows_cfg_successor() {
     assert_eq!(m_tree.read(&EAX).unwrap(), 1, "преемник исполнился без Leaf");
 }
 
-/// Тот же dest, дуги нет — Left, преемник не исполняется (как High).
+/// Та же цель, дуги нет — Left, преемник не исполняется (как High).
 #[test]
-fn a_return_dest_that_is_not_a_successor_start_leaves() {
-    let (high, tree) = two_block_return(false);
+fn a_jump_target_that_is_not_a_successor_start_leaves() {
+    let (high, tree) = two_block_jump(false);
     let mut m_high = Machine::new(64);
     let mut m_tree = Machine::new(64);
     let high_stop = eval_high(&mut m_high, &high, ORIGIN, SUCC_EXIT).expect("High");

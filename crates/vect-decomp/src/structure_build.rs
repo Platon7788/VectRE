@@ -212,7 +212,7 @@ fn key(id: BlockId, si: usize) -> (u32, usize) {
 }
 
 fn is_terminator(s: &Stmt) -> bool {
-    matches!(s, Stmt::Branch { .. } | Stmt::Return { .. })
+    s.is_terminator()
 }
 
 fn stmt_expr(s: &Stmt) -> Option<ExprId> {
@@ -1041,7 +1041,7 @@ impl<'a> Builder<'a> {
         {
             // BranchInd-диспетчер (flatten/vm): Switch, не While+If.
             // Цикл с таблицей в теле (`apply_all`) — обычный While.
-            let table_dispatcher = matches!(terminator(self.block(id)), Some(Stmt::Return { .. }))
+            let table_dispatcher = matches!(terminator(self.block(id)), Some(Stmt::JumpInd { .. }))
                 && self.discover_switch(id).is_some();
             if !table_dispatcher {
                 return self.structure_loop(li, stop, ctx, pending);
@@ -1199,6 +1199,10 @@ impl<'a> Builder<'a> {
             Some(Stmt::Return { val, .. }) => {
                 let ret = self.intern(Region::Return { val });
                 self.seq([leaf, ret])
+            }
+            Some(Stmt::JumpInd { target, .. }) => {
+                let jump = self.intern(Region::JumpInd { target });
+                self.seq([leaf, jump])
             }
             Some(Stmt::Branch { cond, taken, fall, leave, .. }) => {
                 if let Some(addr) = leave {
@@ -1390,6 +1394,13 @@ impl<'a> Builder<'a> {
                 match self.leaf(id) {
                     Some(l) => self.seq([l, ret]),
                     None => ret,
+                }
+            }
+            Some(Stmt::JumpInd { target, .. }) => {
+                let jump = self.intern(Region::JumpInd { target });
+                match self.leaf(id) {
+                    Some(l) => self.seq([l, jump]),
+                    None => jump,
                 }
             }
             Some(Stmt::Branch { leave: Some(addr), cond: None, .. }) => {
@@ -1708,7 +1719,10 @@ impl<'a> Builder<'a> {
             match ss {
                 [] => return true,
                 [s] => {
-                    if matches!(terminator(self.block(*s)), Some(Stmt::Return { .. })) {
+                    if matches!(
+                        terminator(self.block(*s)),
+                        Some(Stmt::Return { .. } | Stmt::JumpInd { .. })
+                    ) {
                         return true;
                     }
                     body = *s;
@@ -1725,16 +1739,16 @@ impl<'a> Builder<'a> {
         shape
             .chain
             .get(1)
-            .is_some_and(|&b| matches!(terminator(self.block(b)), Some(Stmt::Return { .. })))
+            .is_some_and(|&b| matches!(terminator(self.block(b)), Some(Stmt::JumpInd { .. })))
     }
 
     /// CFG succs exist since G; dest blocks are High copies of SSA. Arm a
     /// constructor dest body (returns, or unique succ is a Return epilogue /
     /// fall-through chain of those). Dummy `Return dest` if dest is missing
-    /// from High or jumps back to the dispatcher (lua). Table Assigns live on
-    /// `Switch.dispatch` (eval only) — do not seq the dispatcher leaf into the
-    /// arm (C would load the PE-absolute table; terminator `Return dest` `Left`s
-    /// the slot address).
+    /// from High or jumps back to the dispatcher (lua): the table's own
+    /// `JumpInd dest`. Table Assigns live on `Switch.dispatch` (eval only) —
+    /// do not seq the dispatcher leaf into the arm (C would load the
+    /// PE-absolute table).
     fn emit_table_arm(
         &mut self,
         table: BlockId,
@@ -1753,7 +1767,7 @@ impl<'a> Builder<'a> {
             }
         }
         match terminator(self.block(table)).cloned() {
-            Some(Stmt::Return { val, .. }) => self.intern(Region::Return { val }),
+            Some(Stmt::JumpInd { target, .. }) => self.intern(Region::JumpInd { target }),
             _ => match dest.and_then(|a| self.const_of(a)) {
                 Some(val) => self.intern(Region::Return { val: Some(val) }),
                 None => match dest {
@@ -1918,7 +1932,7 @@ impl<'a> Builder<'a> {
             && default.as_ref().is_none_or(|d| region_exits_fn(&self.st, *d));
         let dispatch = self.dispatcher_kind(&shape, ctx.is_some(), arms_stop);
         let table_dispatch = shape.chain.get(1).copied().filter(|&b| {
-            jump_table && matches!(terminator(self.block(b)), Some(Stmt::Return { .. }))
+            jump_table && matches!(terminator(self.block(b)), Some(Stmt::JumpInd { .. }))
         });
         let sw = self.intern(Region::Switch {
             val: shape.val,
@@ -2006,9 +2020,9 @@ impl<'a> Builder<'a> {
                     blocks.insert(*b);
                 }
                 Region::Opaque { blocks: bs, .. } => blocks.extend(bs.iter().copied()),
-                // `return` кончает свой путь и выхода не даёт (цель
-                // `BranchInd`-«возврата» — преемник его листа, он учтён ниже).
-                Region::Return { .. } => {}
+                // `return` кончает свой путь и выхода не даёт; цель косвенного
+                // перехода — преемник его листа, он учтён ниже.
+                Region::Return { .. } | Region::JumpInd { .. } => {}
                 Region::Break | Region::Continue | Region::Goto(_) => return None,
             }
         }
@@ -2142,7 +2156,7 @@ impl<'a> Builder<'a> {
         self.note(kind.clone(), self.block(id).start);
         let opaque = self.intern(Region::Opaque { blocks: vec![id], reason: kind });
         Step::Done(match terminator(self.block(id)).cloned() {
-            Some(Stmt::Return { .. }) => opaque,
+            Some(Stmt::Return { .. } | Stmt::JumpInd { .. }) => opaque,
             Some(Stmt::Branch { cond: None, taken, leave: None, .. }) => {
                 pending.push(Fin::Seq(smallvec::smallvec![opaque]));
                 return Step::Tail(Tail::Arm(follow(self.high, taken)));
@@ -2843,15 +2857,27 @@ fn seq_tail(st: &Structured, mut id: RegionId) -> Option<&Region> {
 fn region_stops(st: &Structured, id: RegionId) -> bool {
     matches!(
         seq_tail(st, id),
-        Some(Region::Return { .. } | Region::Break | Region::Continue | Region::Goto(_))
+        Some(
+            Region::Return { .. }
+                | Region::JumpInd { .. }
+                | Region::Break
+                | Region::Continue
+                | Region::Goto(_)
+        )
     )
 }
 
-/// Arm ends the function (`Return`/`Goto`), not just the `switch` (`Break`).
+/// Arm ends the function (`Return`/`JumpInd`/`Goto`), not just the `switch`
+/// (`Break`).
 fn region_exits_fn(st: &Structured, id: RegionId) -> bool {
     matches!(
         seq_tail(st, id),
-        Some(Region::Return { .. } | Region::Goto(_) | Region::Opaque { .. })
+        Some(
+            Region::Return { .. }
+                | Region::JumpInd { .. }
+                | Region::Goto(_)
+                | Region::Opaque { .. }
+        )
     )
 }
 

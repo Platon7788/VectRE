@@ -90,7 +90,7 @@ fn cond_branch(
 
 fn rewrite_uncond(block: &mut vect_decomp::high::HighBlock, dest: BlockId, addr: u64) {
     let stmt = Stmt::Branch { cond: None, taken: dest, fall: None, leave: None, addr };
-    match block.stmts.iter().rposition(|s| matches!(s, Stmt::Branch { .. } | Stmt::Return { .. })) {
+    match block.stmts.iter().rposition(Stmt::is_terminator) {
         Some(i) => block.stmts[i] = stmt,
         None => block.stmts.push(stmt),
     }
@@ -633,7 +633,9 @@ fn join_blocks(high: &HighFunc) -> FxHashMap<VarId, usize> {
                 Stmt::Store { addr, val, .. } => stack.extend([*addr, *val]),
                 Stmt::Call { args, .. } => stack.extend(args.iter().copied()),
                 Stmt::Branch { cond: Some(c), .. } => stack.push(*c),
-                Stmt::Return { val: Some(e), .. } => stack.push(*e),
+                Stmt::Return { val: Some(e), .. } | Stmt::JumpInd { target: e, .. } => {
+                    stack.push(*e)
+                }
                 _ => {}
             }
             // Стеком и с множеством обойдённых: DAG без этого — экспонента.
