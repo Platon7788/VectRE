@@ -21,6 +21,11 @@ impl Drop for Guard {
     fn drop(&mut self) {
         for p in &self.0 {
             let _ = std::fs::remove_file(p);
+            // Миграция копирует файл старой схемы в `<файл>.v<N>.bak`:
+            // без этого каждый прогон оставлял копии во временном каталоге.
+            for v in 1..=3 {
+                let _ = std::fs::remove_file(vect_project::backup_path(p, v));
+            }
         }
     }
 }

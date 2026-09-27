@@ -19,6 +19,10 @@ struct Guard<'a>(&'a Path);
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(self.0);
+        // Миграция схемы 1 оставляет `<файл>.v1.bak` рядом — тоже наш.
+        for v in 1..=3 {
+            let _ = std::fs::remove_file(vect_project::backup_path(self.0, v));
+        }
     }
 }
 
