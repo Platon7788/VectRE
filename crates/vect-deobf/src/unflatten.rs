@@ -281,10 +281,10 @@ fn detect(
     }
     states.sort_unstable();
     states.dedup();
-    let Some((by_state, table)) =
-        table_map(high, defs, &cases, disp_i, state_off, &states, code, w)
-    else {
-        return Detect::Suspected { addr, why: "state-to-case table not proven" };
+    let (by_state, proof) = match table_map(high, defs, &cases, disp_i, state_off, &states, code, w)
+    {
+        Ok(found) => found,
+        Err(why) => return Detect::Suspected { addr, why },
     };
     let Some(chain) = walk_chain(init, &by_state, &next, &exits) else {
         return Detect::None;
@@ -312,10 +312,6 @@ fn detect(
     if dispatcher_still_live(high, defs, disp_id, &gotos) {
         return Detect::None;
     }
-    // Записи таблицы для каждого состояния `0..=max`: исходный High читает
-    // запись того состояния, в котором он сейчас.
-    let max = states.last().copied().unwrap_or(0);
-    let proof = vec![(table, max.saturating_add(1).saturating_mul(4))];
     let mut by: Vec<(u64, BlockId)> = by_state.into_iter().collect();
     by.sort_unstable_by_key(|&(s, _)| s);
     let shape = (from != first && !cases.contains(&from)).then(|| Shape {
@@ -538,10 +534,15 @@ fn entry_state(
     last
 }
 
-/// Состояние → рука по таблице переходов диспетчера: адрес записи —
-/// `table + state·4` после раскрытия индекса (`state - k` сдвигает базу), и
-/// индекс — сам слот состояния. Каждое состояние из `states` обязано
-/// попасть в руку диспетчера; иначе соответствие не доказано.
+/// Состояние → рука по таблице переходов диспетчера. Индекс таблицы — сам
+/// слот состояния (линейная форма адреса находит его); адрес записи для
+/// каждого состояния считается точно ([`high_util::eval_exact`]) с индексом,
+/// равным состоянию — `state - k`, расширения и перенос учтены. Каждое
+/// состояние из `states` обязано попасть в руку диспетчера, а его запись —
+/// лежать в неизменяемой памяти (RV-H, находка 4: таблицу в `.data`
+/// программа могла переписать). Второе — байты доказательства для сверки:
+/// записи всех состояний `0..=max`, которые удалось посчитать (исходный High
+/// читает запись того состояния, в котором он сейчас).
 #[allow(clippy::too_many_arguments)]
 fn table_map(
     high: &HighFunc,
@@ -552,37 +553,48 @@ fn table_map(
     states: &[u64],
     code: Option<&dyn CodeSource>,
     w: &mut Work,
-) -> Option<(FxHashMap<u64, BlockId>, u64)> {
-    let code = code?;
+) -> Result<(FxHashMap<u64, BlockId>, Vec<validate::Range>), &'static str> {
+    const NOT_PROVEN: &str = "state-to-case table not proven";
+    let code = code.ok_or(NOT_PROVEN)?;
     let disp = &high.blocks[disp_i];
-    let Stmt::JumpInd { target: v, .. } = disp.stmts.last()? else {
-        return None;
+    let Some(Stmt::JumpInd { target: v, .. }) = disp.stmts.last() else {
+        return Err(NOT_PROVEN);
     };
-    let (load_addr, rva_base) = jump_load(high, defs, *v)?;
-    let (table, terms) = high_util::linear(high, load_addr, defs, w, Peel::Whole, &|_| None);
+    let (load_addr, rva_base) = jump_load(high, defs, *v).ok_or(NOT_PROVEN)?;
+    let (_, terms) = high_util::linear(high, load_addr, defs, w, Peel::Whole, &|_| None);
     let [(index, 4)] = terms.as_slice() else {
-        return None;
+        return Err(NOT_PROVEN);
     };
-    if !is_state_slot(high, defs, *index, state_off) {
-        return None;
+    let index = *index;
+    if !is_state_slot(high, defs, index, state_off) {
+        return Err(NOT_PROVEN);
     }
+    let slot_of = |s: u64, w: &mut Work| {
+        let leaf = |e: ExprId| (e == index).then_some(s);
+        high_util::eval_exact(high, load_addr, defs, &leaf, w)
+    };
     let by_start: FxHashMap<u64, BlockId> = high.blocks.iter().map(|b| (b.start, b.id)).collect();
     let case_set: FxHashSet<BlockId> = cases.iter().copied().collect();
     let mut map = FxHashMap::default();
     for &s in states {
-        let slot = table.wrapping_add(s.checked_mul(4)?);
-        let raw = read_u32(code, slot)?;
+        let slot = slot_of(s, w).ok_or(NOT_PROVEN)?;
+        let raw = read_u32(code, slot).ok_or(NOT_PROVEN)?;
+        if !code.is_read_only(slot, 4) {
+            return Err("state-to-case table is in writable memory");
+        }
         let dest = match rva_base {
             Some(base) => base.wrapping_add(u64::from(raw)),
             None => u64::from(raw),
         };
-        let id = *by_start.get(&dest)?;
+        let id = *by_start.get(&dest).ok_or(NOT_PROVEN)?;
         if !case_set.contains(&id) {
-            return None;
+            return Err(NOT_PROVEN);
         }
         map.insert(s, id);
     }
-    Some((map, table))
+    let max = states.last().copied().unwrap_or(0);
+    let proof = (0..=max).filter_map(|s| slot_of(s, w)).map(|slot| (slot, 4)).collect();
+    Ok((map, proof))
 }
 
 /// Индекс таблицы — значение слота состояния (чтение слота кадра или
@@ -597,7 +609,7 @@ fn is_state_slot(high: &HighFunc, defs: &Defs, index: ExprId, off: i64) -> bool 
 }
 
 fn jump_load(high: &HighFunc, defs: &Defs, val: ExprId) -> Option<(ExprId, Option<u64>)> {
-    let v = high_util::peel(high, val, defs, Peel::Whole);
+    let v = high_util::peel_value(high, val, defs);
     if let ExprKind::Load { addr, size: 4, .. } = high.expr(v) {
         return Some((*addr, None));
     }
@@ -607,8 +619,8 @@ fn jump_load(high: &HighFunc, defs: &Defs, val: ExprId) -> Option<(ExprId, Optio
     if args.len() != 2 {
         return None;
     }
-    let a = high_util::peel(high, args[0], defs, Peel::Whole);
-    let b = high_util::peel(high, args[1], defs, Peel::Whole);
+    let a = high_util::peel_value(high, args[0], defs);
+    let b = high_util::peel_value(high, args[1], defs);
     if let ExprKind::Load { addr, size: 4, .. } = high.expr(a) {
         return Some((*addr, high_util::const_val(high, b, defs)));
     }

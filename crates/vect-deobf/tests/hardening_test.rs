@@ -453,3 +453,28 @@ fn mba_keeps_operand_widths() {
     deobf(&mut h);
     assert_eq!(h.expr(sum), &before, "MBA mixed operand widths");
 }
+
+/// Точный ключ адреса видит тождества сужения: `SubPiece(Piece(a1, p), 0)`
+/// шириной `p` — это `p`, и `[lo(Piece(a1, p)) + 8]` с `[p + 8]` — одно
+/// чтение (x86 `/Od`: `ebp` — младшая половина `Piece`).
+#[test]
+fn loads_through_the_low_half_of_a_piece_are_one_atom() {
+    let mut h = HighFunc::empty();
+    let a1 = param(&mut h, 1, 4);
+    let p = param(&mut h, 2, 4);
+    let (a1e, pe) = (h.intern(ExprKind::Var(a1)), h.intern(ExprKind::Var(p)));
+    let wide = op(&mut h, OpCode::Piece, &[a1e, pe], 8);
+    let z = k(&mut h, 0, 1);
+    let lo = op(&mut h, OpCode::SubPiece, &[wide, z], 4);
+    let eight = k(&mut h, 8, 4);
+    let ad0 = op(&mut h, OpCode::IntAdd, &[lo, eight], 4);
+    let ad1 = op(&mut h, OpCode::IntAdd, &[pe, eight], 4);
+    let l0 = h.intern(ExprKind::Load { addr: ad0, size: 4, class: AliasClass::Unknown });
+    let l1 = h.intern(ExprKind::Load { addr: ad1, size: 4, class: AliasClass::Unknown });
+    let x = op(&mut h, OpCode::IntXor, &[l0, l1], 4);
+    let cond = lsb_is_zero(&mut h, x);
+    let [e, t, _] = diamond(&mut h, vec![], cond);
+    let diags = deobf(&mut h);
+    assert!(folded(&diags), "{diags:?}");
+    assert_eq!(h.blocks.iter().find(|b| b.id == e).expect("entry").succs, vec![t]);
+}

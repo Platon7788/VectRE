@@ -34,6 +34,11 @@ impl CodeSource for Table {
     fn is_executable(&self, _addr: u64) -> bool {
         false
     }
+
+    /// Таблица и байткод — в неизменяемой памяти (`.rdata`/`.text`).
+    fn is_read_only(&self, _addr: u64, _len: u64) -> bool {
+        true
+    }
 }
 
 /// `Load(TABLE + (state - bias)*4)` — выборка записи по слоту состояния.
@@ -339,4 +344,36 @@ fn a_case_arm_with_a_conditional_exit_is_not_rewritten() {
     let diags = apply_with(&mut high, Some(&table));
     assert!(!recovered(&diags), "{diags:?}");
     assert_eq!(high.blocks, before.blocks, "conditional arm rewritten");
+}
+
+/// Те же байты, но в записываемой памяти (`.data`): программа могла их
+/// переписать до чтения.
+struct Writable<'a>(&'a dyn CodeSource);
+
+impl CodeSource for Writable<'_> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        self.0.bytes_at(addr, len)
+    }
+
+    fn is_executable(&self, addr: u64) -> bool {
+        self.0.is_executable(addr)
+    }
+}
+
+/// RV-H (4): таблица переходов диспетчера в записываемой памяти — не
+/// доказательство: CFG не трогается, подозрение названо.
+#[test]
+fn a_dispatcher_table_in_writable_memory_is_not_proof() {
+    let (mut high, _) = flatten_high(true);
+    let before = high.clone();
+    let table = Table::new(&case_starts());
+    let diags = apply_with(&mut high, Some(&Writable(&table)));
+    assert!(!recovered(&diags), "{diags:?}");
+    assert!(
+        diags.iter().any(|d| d.kind == DiagnosticKind::Flattening
+            && d.message.contains("suspected")
+            && d.message.contains("writable memory")),
+        "{diags:?}"
+    );
+    assert_eq!(high.blocks, before.blocks);
 }

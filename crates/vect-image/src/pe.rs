@@ -68,6 +68,10 @@ pub struct Image {
     /// Исполняемые диапазоны по возрастанию, слитые встык (IMG-2):
     /// `is_executable` зовут на каждую инструкцию, а секций у дампа — тысячи.
     exec: Vec<(u64, u64)>,
+    /// Память, которую программа писать не может, по возрастанию, слитая:
+    /// секции PE без `IMAGE_SCN_MEM_WRITE`, регионы дампа без права записи
+    /// с известными правами ([`Self::is_read_only`]).
+    read_only: Vec<(u64, u64)>,
     modules: Vec<Module>,
     /// Модуль по адресу (RV-B, находки 20 и 22): двоичный поиск, верный и
     /// при вложенных модулях битого дампа.
@@ -105,6 +109,7 @@ type DumpDirectories =
     (Vec<ExportedSymbol>, Vec<FunctionBounds>, Vec<crate::imports::Import>, Vec<String>);
 
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 /// Самый большой PE-файл, который [`Image::open_path`] читает в память:
 /// дважды `rdex::limits::MAX_IMAGE_SIZE` (1 GiB) — образ больше этого rdex
@@ -167,6 +172,39 @@ fn merged_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 
 /// `addr` внутри одного из [`merged_ranges`]: последний диапазон,
 /// начинающийся не позже `addr`, — единственный кандидат.
+/// `a` без `b` (оба слиты и по возрастанию, [`merged_ranges`]).
+fn ranges_minus(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::with_capacity(a.len());
+    for &(start, end) in a {
+        let mut at = start;
+        for &(bs, be) in b {
+            if be <= at || bs >= end {
+                continue;
+            }
+            if bs > at {
+                out.push((at, bs));
+            }
+            at = at.max(be);
+            if at >= end {
+                break;
+            }
+        }
+        if at < end {
+            out.push((at, end));
+        }
+    }
+    out
+}
+
+/// `[addr, addr + len)` целиком внутри одного диапазона `ranges` (слитых).
+fn span_in_ranges(ranges: &[(u64, u64)], addr: u64, len: u64) -> bool {
+    let Some(last) = addr.checked_add(len.max(1) - 1) else {
+        return false;
+    };
+    let i = ranges.partition_point(|&(start, _)| start <= addr);
+    i.checked_sub(1).is_some_and(|i| last < ranges[i].1)
+}
+
 fn in_ranges(ranges: &[(u64, u64)], addr: u64) -> bool {
     let i = ranges.partition_point(|&(start, _)| start <= addr);
     i.checked_sub(1).is_some_and(|i| addr < ranges[i].1)
@@ -316,9 +354,11 @@ impl Image {
 
     fn open_minidump_path(path: &Path, cancel: &Cancel) -> Result<Self, ImageError> {
         let (dump, sections, modules, meta) = minidump::open_path(path, cancel)?;
+        let read_only = merged_ranges(dump.read_only.clone());
         let mut image = Self {
             inner: Inner::Dump(dump),
             exec: exec_ranges(&sections),
+            read_only,
             sections,
             module_index: ModuleIndex::new(&modules),
             modules,
@@ -495,6 +535,7 @@ impl Image {
         // не помещается в адресное пространство, недостижима, и молчаливое
         // выбрасывание заставило бы `is_executable` врать про остальной файл.
         let mut sections = Vec::with_capacity(pe.sections().len());
+        let (mut ro, mut rw) = (Vec::new(), Vec::new());
         for s in pe.sections() {
             let start = base.checked_add(u64::from(s.rva)).ok_or_else(|| {
                 ImageError::NotAPe(format!(
@@ -508,6 +549,11 @@ impl Image {
                     s.name
                 ))
             })?;
+            if s.characteristics & IMAGE_SCN_MEM_WRITE != 0 {
+                rw.push((start, end));
+            } else {
+                ro.push((start, end));
+            }
             sections.push(Section {
                 name: s.name.clone(),
                 start,
@@ -515,6 +561,7 @@ impl Image {
                 executable: s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0,
             });
         }
+        let read_only = ranges_minus(&merged_ranges(ro), &merged_ranges(rw));
 
         let size = pe.image().len() as u64;
         // IMG-7: конец образа — тоже из файла (`ImageBase + SizeOfImage`);
@@ -558,6 +605,7 @@ impl Image {
         Ok(Self {
             inner: Inner::Pe(Box::new(pe)),
             exec: exec_ranges(&sections),
+            read_only,
             sections,
             module_index: ModuleIndex::new(&modules),
             modules,
@@ -862,6 +910,13 @@ impl Image {
     pub fn is_executable(&self, addr: u64) -> bool {
         in_ranges(&self.exec, addr)
     }
+
+    /// `[addr, addr + len)` целиком в памяти, которую программа писать не
+    /// может: секции PE без `IMAGE_SCN_MEM_WRITE` (и не перекрытые
+    /// записываемой), регионы дампа без права записи с известными правами.
+    pub fn is_read_only(&self, addr: u64, len: u64) -> bool {
+        span_in_ranges(&self.read_only, addr, len)
+    }
 }
 
 /// Образ как источник кода для анализов.
@@ -876,6 +931,10 @@ impl vect_analysis::CodeSource for Image {
 
     fn is_executable(&self, addr: u64) -> bool {
         Image::is_executable(self, addr)
+    }
+
+    fn is_read_only(&self, addr: u64, len: u64) -> bool {
+        Image::is_read_only(self, addr, len)
     }
 
     /// Только «read-only-ish»-секции — там живут vtable-ы и статические
@@ -984,6 +1043,22 @@ mod tests {
 
     /// IMG-2: двоичный поиск по слитым диапазонам отвечает так же, как
     /// линейный `any` по секциям.
+    /// RV-H (4): неизменяемая память — секции без `MEM_WRITE` за вычетом
+    /// записываемых, что на них налезли; диапазон — целиком внутри.
+    #[test]
+    fn read_only_ranges_exclude_writable_overlap_and_need_the_whole_span() {
+        let ro = merged_ranges(vec![(0x1000, 0x3000), (0x5000, 0x6000)]);
+        let rw = merged_ranges(vec![(0x2000, 0x2400), (0x5800, 0x7000)]);
+        let r = ranges_minus(&ro, &rw);
+        assert_eq!(r, vec![(0x1000, 0x2000), (0x2400, 0x3000), (0x5000, 0x5800)]);
+        assert!(span_in_ranges(&r, 0x1000, 0x1000));
+        assert!(!span_in_ranges(&r, 0x1ffc, 8), "straddles the writable hole");
+        assert!(!span_in_ranges(&r, 0x2100, 4));
+        assert!(span_in_ranges(&r, 0x57fc, 4));
+        assert!(!span_in_ranges(&r, 0x57fc, 5));
+        assert!(!span_in_ranges(&r, u64::MAX, 2));
+    }
+
     #[test]
     fn exec_ranges_answer_like_a_linear_scan() {
         let sec = |start, end, executable| Section { name: String::new(), start, end, executable };

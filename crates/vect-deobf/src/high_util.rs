@@ -291,10 +291,22 @@ pub(crate) fn peel_at(high: &HighFunc, at: At, defs: &Defs, mode: Peel) -> At {
             ExprKind::Op {
                 code: OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy, args, ..
             } if args.len() == 1 => args[0],
-            ExprKind::Op { code: OpCode::SubPiece, args, .. }
+            ExprKind::Op { code: OpCode::SubPiece, args, size }
                 if args.len() == 2 && const_val(high, args[1], defs) == Some(0) =>
             {
-                args[0]
+                // `SubPiece(Piece(hi, lo), 0)` шириной `lo` — это `lo` и для
+                // [`Peel::Whole`]: старшая половина отрезана. Место `lo` —
+                // место `Piece` (оно могло прийти из определения переменной).
+                let inner = peek_at(high, At { e: args[0], def: cur.def }, defs);
+                match high.expr(inner.e) {
+                    ExprKind::Op { code: OpCode::Piece, args: pa, .. }
+                        if pa.len() == 2 && size_of(high, pa[1]) == *size =>
+                    {
+                        cur = peek_at(high, At { e: pa[1], def: inner.def }, defs);
+                        continue;
+                    }
+                    _ => args[0],
+                }
             }
             ExprKind::Op { code: OpCode::Piece, args, .. }
                 if args.len() == 2 && mode == Peel::Low =>
@@ -610,19 +622,9 @@ fn linear_exact_rec(
 ) {
     let mut id = peek(high, id, defs);
     for _ in 0..MAX_DEPTH {
-        id = match high.expr(id) {
-            ExprKind::Op { code: OpCode::Copy, args, .. } if args.len() == 1 => {
-                peek(high, args[0], defs)
-            }
-            ExprKind::Op { code: OpCode::SubPiece, args, size }
-                if args.len() == 2
-                    && *size == width
-                    && const_val(high, args[1], defs) == Some(0)
-                    && size_of(high, peek(high, args[0], defs)) >= width =>
-            {
-                peek(high, args[0], defs)
-            }
-            _ => break,
+        id = match congruent_arg(high, id, defs, width) {
+            Some(next) => peek(high, next, defs),
+            None => break,
         };
     }
     if !budget.enter() {
@@ -683,6 +685,176 @@ fn linear_exact_rec(
         _ => terms.push((id, scale)),
     }
     budget.leave();
+}
+
+/// Аргумент обёртки `id`, равный ей по модулю `2^(8·width)`: `Copy`;
+/// `SubPiece(x, 0)`, `ZExt`/`SExt` и `Piece(hi, lo) → lo`, если аргумент не
+/// уже `width` (младшие `width` байт у них — младшие байты аргумента).
+fn congruent_arg(high: &HighFunc, id: ExprId, defs: &Defs, width: u16) -> Option<ExprId> {
+    let wide = |x: ExprId| size_of(high, peek(high, x, defs)) >= width;
+    match high.expr(id) {
+        ExprKind::Op { code: OpCode::Copy, args, .. } if args.len() == 1 => Some(args[0]),
+        ExprKind::Op { code: OpCode::IntZExt | OpCode::IntSExt, args, .. }
+            if args.len() == 1 && wide(args[0]) =>
+        {
+            Some(args[0])
+        }
+        ExprKind::Op { code: OpCode::SubPiece, args, .. }
+            if args.len() == 2 && const_val(high, args[1], defs) == Some(0) && wide(args[0]) =>
+        {
+            Some(args[0])
+        }
+        ExprKind::Op { code: OpCode::Piece, args, .. } if args.len() == 2 && wide(args[1]) => {
+            Some(args[1])
+        }
+        _ => None,
+    }
+}
+
+/// Точное значение `id` по семантике P-code (ширины, перенос, сдвиг не
+/// меньше ширины — ноль), когда неизвестные листья заданы `leaf`: узел, для
+/// которого `leaf` вернул значение, дальше не раскрывается. `None` — есть
+/// неизвестный лист (чтение памяти, переменная без единственного
+/// определения, φ), операция вне списка или ширина больше восьми байт.
+///
+/// Так доказательства таблиц (индекс переходов, цель вызова) считают адрес
+/// записи для каждого значения индекса точно, а не по линейной форме,
+/// которая теряет перенос узкой арифметики и старшие половины `Piece`.
+pub(crate) fn eval_exact(
+    high: &HighFunc,
+    id: ExprId,
+    defs: &Defs,
+    leaf: &dyn Fn(ExprId) -> Option<u64>,
+    w: &mut Work,
+) -> Option<u64> {
+    let mut budget = Budget::new();
+    let r = eval_exact_rec(high, id, defs, leaf, &mut budget);
+    w.add(u64::from(budget.used()));
+    r
+}
+
+fn eval_exact_rec(
+    high: &HighFunc,
+    id: ExprId,
+    defs: &Defs,
+    leaf: &dyn Fn(ExprId) -> Option<u64>,
+    budget: &mut Budget,
+) -> Option<u64> {
+    if let Some(v) = leaf(id) {
+        return Some(v & mask(size_of(high, id)));
+    }
+    if !budget.enter() {
+        return None;
+    }
+    let r = eval_exact_step(high, id, defs, leaf, budget);
+    budget.leave();
+    r
+}
+
+fn eval_exact_step(
+    high: &HighFunc,
+    id: ExprId,
+    defs: &Defs,
+    leaf: &dyn Fn(ExprId) -> Option<u64>,
+    budget: &mut Budget,
+) -> Option<u64> {
+    let size = size_of(high, id);
+    if size == 0 || size > 8 {
+        return None;
+    }
+    let bits = u32::from(size) * 8;
+    let mut ev = |e: ExprId| eval_exact_rec(high, e, defs, leaf, budget);
+    let v = match high.expr(id) {
+        ExprKind::Const { value, .. } => *value,
+        ExprKind::Var(v) if high.phi.get(v.index()) != Some(&true) => {
+            let d = defs.def(*v)?;
+            ev(d.src)?
+        }
+        ExprKind::Var(_) | ExprKind::Load { .. } => return None,
+        ExprKind::Op { code, args, .. } => {
+            let in_size = args.first().map_or(0, |&a| size_of(high, a));
+            match (*code, args.as_slice()) {
+                (OpCode::Copy, [a]) => ev(*a)?,
+                (OpCode::IntZExt, [a]) => ev(*a)?,
+                (OpCode::IntSExt, [a]) => sext(ev(*a)?, in_size),
+                (OpCode::IntNegate, [a]) => ev(*a)?.wrapping_neg(),
+                (OpCode::IntNot, [a]) => !ev(*a)?,
+                (OpCode::IntAdd, [a, b]) => ev(*a)?.wrapping_add(ev(*b)?),
+                (OpCode::IntSub, [a, b]) => ev(*a)?.wrapping_sub(ev(*b)?),
+                (OpCode::IntMult, [a, b]) => ev(*a)?.wrapping_mul(ev(*b)?),
+                (OpCode::IntAnd, [a, b]) => ev(*a)? & ev(*b)?,
+                (OpCode::IntOr, [a, b]) => ev(*a)? | ev(*b)?,
+                (OpCode::IntXor, [a, b]) => ev(*a)? ^ ev(*b)?,
+                (OpCode::IntLeft, [a, b]) => {
+                    let (x, s) = (ev(*a)?, ev(*b)?);
+                    if s >= u64::from(bits) { 0 } else { x << s }
+                }
+                (OpCode::IntRight, [a, b]) => {
+                    let (x, s) = (ev(*a)? & mask(in_size), ev(*b)?);
+                    if s >= u64::from(u32::from(in_size) * 8) { 0 } else { x >> s }
+                }
+                // Младшие байты не требуют старших: `SubPiece(Piece(hi, lo),
+                // 0)` шириной `lo` — это `lo`, даже если `hi` неизвестна.
+                (OpCode::SubPiece, [a, b])
+                    if const_val(high, *b, defs) == Some(0)
+                        && let Some(x) = congruent_arg(high, peek(high, *a, defs), defs, size) =>
+                {
+                    ev(x)?
+                }
+                (OpCode::SubPiece, [a, b]) => {
+                    let (x, off) = (ev(*a)?, ev(*b)?);
+                    let sh = off.checked_mul(8)?;
+                    if sh >= 64 { 0 } else { x >> sh }
+                }
+                (OpCode::Piece, [a, b]) => {
+                    let (hi, lo) = (ev(*a)?, ev(*b)?);
+                    let lo_size = size_of(high, *b);
+                    let sh = u32::from(lo_size) * 8;
+                    (if sh >= 64 { 0 } else { hi << sh }) | (lo & mask(lo_size))
+                }
+                _ => return None,
+            }
+        }
+    };
+    Some(v & mask(size))
+}
+
+/// Снять только то, что значение не меняет: подстановки, `Copy`, `ZExt`
+/// (беззнаковое значение то же) и `SubPiece(x, 0)` не уже `x`. `SExt`,
+/// сужение и `Piece` значение меняют — на них остановка.
+pub(crate) fn peel_value(high: &HighFunc, id: ExprId, defs: &Defs) -> ExprId {
+    let mut cur = peek(high, id, defs);
+    for _ in 0..MAX_DEPTH {
+        cur = match high.expr(cur) {
+            ExprKind::Op { code: OpCode::Copy | OpCode::IntZExt, args, .. } if args.len() == 1 => {
+                peek(high, args[0], defs)
+            }
+            ExprKind::Op { code: OpCode::SubPiece, args, size }
+                if args.len() == 2 && const_val(high, args[1], defs) == Some(0) =>
+            {
+                let inner = peek(high, args[0], defs);
+                if size_of(high, inner) <= *size {
+                    inner
+                } else {
+                    // Сужение — тождество, только если отрезать нечего:
+                    // `SubPiece(Piece(hi, lo), 0)` шириной `lo`,
+                    // `SubPiece(ext(x), 0)` шириной `x`.
+                    match high.expr(inner) {
+                        ExprKind::Op {
+                            code: OpCode::Piece | OpCode::IntZExt | OpCode::IntSExt,
+                            args: ia,
+                            ..
+                        } if size_of(high, *ia.last().expect("non-empty")) == *size => {
+                            peek(high, *ia.last().expect("non-empty"), defs)
+                        }
+                        _ => return cur,
+                    }
+                }
+            }
+            _ => return cur,
+        };
+    }
+    cur
 }
 
 /// Собрать предшественников заново по `succs`.

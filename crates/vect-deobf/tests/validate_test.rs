@@ -44,6 +44,11 @@ impl CodeSource for Table {
     fn is_executable(&self, _addr: u64) -> bool {
         false
     }
+
+    /// Таблица и байткод — в неизменяемой памяти (`.rdata`/`.text`).
+    fn is_read_only(&self, _addr: u64, _len: u64) -> bool {
+        true
+    }
 }
 
 fn arm_start(state: u64) -> u64 {

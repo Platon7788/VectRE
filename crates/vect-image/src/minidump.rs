@@ -165,6 +165,9 @@ pub(crate) struct DumpImage {
     base: u64,
     end: u64,
     entry_point: Option<u64>,
+    /// Регионы без права записи, чьи права известны (не угаданы), по
+    /// возрастанию: [`crate::Image::is_read_only`].
+    pub(crate) read_only: Vec<(u64, u64)>,
 }
 
 impl DumpImage {
@@ -348,6 +351,7 @@ fn from_loader(
     let mut named: Vec<Section> = Vec::with_capacity(modules.len() * 4);
     let mut anon: Vec<Section> = Vec::with_capacity(regions.len());
     let mut guessed = GuessedProtection::default();
+    let mut read_only: Vec<(u64, u64)> = Vec::new();
     for region in &regions {
         let (start, end) = (region.start(), region.end());
         let executable = region.permissions().contains(Permission::EXEC);
@@ -357,6 +361,9 @@ fn from_loader(
             guessed.executable += usize::from(executable);
         }
         guessed.no_info_stream |= matches!(source, ProtectionSource::NoInfoStream);
+        if !source.is_guess() && !region.permissions().contains(Permission::WRITE) {
+            read_only.push((start, end));
+        }
         let name = by_base
             .find(&modules, start)
             .map(|i| file_name_of(&modules[i].name).to_string())
@@ -379,7 +386,7 @@ fn from_loader(
     let end = regions.last().map_or(base, |r| r.end());
     drop(regions);
 
-    let mut dump = DumpImage { memory, bits, base, end, entry_point: None };
+    let mut dump = DumpImage { memory, bits, base, end, entry_point: None, read_only };
     dump.entry_point = modules.first().and_then(|m| dump.mapped_entry_point(m.base));
     Ok((dump, sections, modules, guessed))
 }

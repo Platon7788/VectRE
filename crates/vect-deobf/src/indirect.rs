@@ -7,9 +7,19 @@
 //!
 //! Доказательства (DEOBF-5): граница индекса — маска `x & (2^k - 1)`; без
 //! неё таблица не раскрывается (раньше бралось «4 слота» наугад). Каждая
-//! цель — ненулевой исполняемый адрес образа. Таблицу могли переписать в
-//! рантайме (данные, не код), поэтому последняя рука — не «иначе слот
-//! n-1», а исходный `CallInd`: при несовпадении индекса поведение прежнее.
+//! цель — ненулевой исполняемый адрес образа. Последняя рука — не «иначе
+//! слот n-1», а исходный `CallInd`: при несовпадении индекса поведение
+//! прежнее.
+//!
+//! RV-H (находка 4): маска доказывает границу всего индекса, только если
+//! индекс — значение целиком: [`Peel::Low`] снимал `Piece`, и `and al, 3`
+//! при мусоре в старших байтах `rax` «доказывал» четыре слота. Теперь цель —
+//! чтение без меняющих значение обёрток ([`high_util::peel_value`]), адрес
+//! каждой записи считается точно ([`high_util::eval_exact`]) с индексом,
+//! равным её номеру, а таблица обязана лежать в неизменяемой памяти
+//! ([`CodeSource::is_read_only`]): запись в `.data` программа могла
+//! переписать, и тогда вызов остаётся косвенным, а цели названы
+//! кандидатами (`IndirectUnresolved`).
 //!
 //! Синтетические блоки (DEOBF-8) получают начала за концом последнего
 //! блока функции — ни одно не совпадает с настоящим началом, и `eval`/печать
@@ -58,9 +68,24 @@ pub(crate) fn apply(
         return Ok(Vec::new());
     }
     let mut diags = Vec::new();
+    let mut rewritten = false;
     for (i, job) in jobs {
         let addr = job.addr;
         let n = job.targets.len();
+        if job.writable {
+            let list: Vec<String> = job.targets.iter().map(|t| format!("{t:#x}")).collect();
+            diags.push(Diagnostic {
+                kind: DiagnosticKind::IndirectUnresolved,
+                addr,
+                message: format!(
+                    "indirect call table at {:#x} is in writable memory, not rewritten; candidate targets: {}",
+                    job.table,
+                    list.join(", ")
+                ),
+            });
+            continue;
+        }
+        rewritten = true;
         rewrite(high, i, job);
         diags.push(Diagnostic {
             kind: DiagnosticKind::IndirectRecovered,
@@ -68,7 +93,9 @@ pub(crate) fn apply(
             message: format!("indirect call table recovered ({n} targets)"),
         });
     }
-    high_util::rebuild_preds(high);
+    if rewritten {
+        high_util::rebuild_preds(high);
+    }
     let n = u64::try_from(high.blocks.len()).unwrap_or(u64::MAX);
     meter.spend_ops(n)?;
     Ok(diags)
@@ -79,6 +106,11 @@ struct TableCall {
     targets: Vec<u64>,
     stmt: usize,
     addr: u64,
+    /// Адрес первой записи таблицы.
+    table: u64,
+    /// Таблица — в записываемой памяти: программа могла её переписать, и
+    /// прочитанные цели — только кандидаты.
+    writable: bool,
 }
 
 fn find_table_call(
@@ -93,7 +125,10 @@ fn find_table_call(
         Stmt::Call { target: CallTarget::Indirect(e), addr, .. } => Some((i, *e, *addr)),
         _ => None,
     })?;
-    let load = high_util::peel(high, target, defs, Peel::Low);
+    // Цель вызова — значение чтения как есть: снимаются только обёртки,
+    // значения не меняющие ([`high_util::peel_value`]). `sext`, сужение
+    // и `Piece` меняют адрес — такую цель таблица не доказывает.
+    let load = high_util::peel_value(high, target, defs);
     let ExprKind::Load { addr: ea, size, .. } = high.expr(load) else {
         return None;
     };
@@ -106,17 +141,19 @@ fn find_table_call(
     // и индекс проверяются по месту их `Load`, а не по месту вызова.
     let loads = load_sites(high, block);
     let frame_const = |e: ExprId| frame_base_const(high, block, &loads, e);
-    let (table, terms) = high_util::linear(high, *ea, defs, w, Peel::Low, &frame_const);
-    if table == 0 {
-        return None;
-    }
+    // Линейная форма — только чтобы найти индекс; адрес каждой записи ниже
+    // считается точно ([`high_util::eval_exact`]) с индексом, равным её
+    // номеру: перенос узкой арифметики и старшие половины `Piece` линейная
+    // форма теряет (RV-H, находка 4).
+    let (_, terms) = high_util::linear(high, *ea, defs, w, Peel::Whole, &frame_const);
     let index = match terms.as_slice() {
         [(ix, scale)] if *scale == width as i64 => *ix,
         _ => return None,
     };
     // Индекс сравнивается на месте вызова: взятый из определения
-    // переменной, он не должен читать память (DEOBF-6).
-    if !movable_to(high, block, &loads, index, stmt) {
+    // переменной, он не должен читать память (DEOBF-6) и не должен зависеть
+    // от места (переменная с несколькими определениями).
+    if !movable_to(high, block, &loads, index, stmt) || defs.has_multi_var(high, index) {
         return None;
     }
     // Граница — только доказанная маской; без неё таблицу не читаем.
@@ -125,12 +162,17 @@ fn find_table_call(
         return None;
     }
     let mut targets = Vec::with_capacity(nslots);
+    let mut table = Vec::with_capacity(nslots);
+    let mut writable = false;
     for i in 0..nslots {
-        let slot = table.checked_add((i as u64).checked_mul(width)?)?;
+        let leaf = |e: ExprId| if e == index { Some(i as u64) } else { frame_const(e) };
+        let slot = high_util::eval_exact(high, *ea, defs, &leaf, w)?;
         let dest = read_ptr(code, slot, size)?;
         if dest == 0 || !code.is_executable(dest) {
             return None;
         }
+        writable |= !code.is_read_only(slot, width);
+        table.push(slot);
         targets.push(dest);
     }
     let mut uniq = targets.clone();
@@ -139,7 +181,7 @@ fn find_table_call(
     if uniq.len() < 2 {
         return None;
     }
-    Some(TableCall { index, targets, stmt, addr })
+    Some(TableCall { index, targets, stmt, addr, table: table[0], writable })
 }
 
 /// Оператор блока, в котором вычисляется каждый узел `Load` деревьев этого
@@ -278,7 +320,7 @@ fn frame_base_const(
 }
 
 fn masked_slots(high: &HighFunc, index: ExprId, defs: &Defs) -> Option<usize> {
-    let p = high_util::peel(high, index, defs, Peel::Low);
+    let p = high_util::peel_value(high, index, defs);
     let ExprKind::Op { code: OpCode::IntAnd, args, .. } = high.expr(p) else {
         return None;
     };
@@ -325,7 +367,10 @@ fn rewrite(high: &mut HighFunc, bi: usize, job: TableCall) {
 
     let eqs: Vec<ExprId> = (0..n)
         .map(|i| {
-            let c = high.intern(ExprKind::Const { value: i as u64, size: 4 });
+            let c = high.intern(ExprKind::Const {
+                value: i as u64,
+                size: high_util::size_of(high, job.index),
+            });
             high.intern(ExprKind::Op {
                 code: OpCode::IntEqual,
                 args: smallvec![job.index, c],

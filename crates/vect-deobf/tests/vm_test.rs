@@ -27,6 +27,11 @@ impl CodeSource for Slice {
     fn is_executable(&self, _addr: u64) -> bool {
         false
     }
+
+    /// Таблица и байткод — в неизменяемой памяти (`.rdata`/`.text`).
+    fn is_read_only(&self, _addr: u64, _len: u64) -> bool {
+        true
+    }
 }
 
 struct Hole;
@@ -425,4 +430,36 @@ fn without_an_opcode_table_the_vm_is_only_suspected() {
     assert_eq!(high.blocks, before.blocks);
     let disp = high.blocks.iter().find(|b| b.id == id[1]).expect("disp");
     assert_eq!(disp.succs.len(), 6);
+}
+
+/// Те же байты, но в записываемой памяти (`.data`): программа могла их
+/// переписать до чтения.
+struct Writable<'a>(&'a dyn CodeSource);
+
+impl CodeSource for Writable<'_> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        self.0.bytes_at(addr, len)
+    }
+
+    fn is_executable(&self, addr: u64) -> bool {
+        self.0.is_executable(addr)
+    }
+}
+
+/// RV-H (4): байткод и таблица опкодов в записываемой памяти — программа
+/// могла их переписать: не переписывается, подозрение названо.
+#[test]
+fn a_vm_in_writable_memory_is_only_suspected() {
+    let (mut high, _) = vm_high();
+    let before = high.clone();
+    let pages = pages();
+    let diags = apply(&mut high, Some(&Writable(&pages)));
+    assert!(
+        diags.iter().any(|d| d.kind == DiagnosticKind::VmDispatcher
+            && d.message.contains("suspected")
+            && d.message.contains("writable memory")),
+        "{diags:?}"
+    );
+    assert!(!diags.iter().any(|d| d.message.contains("recovered")), "{diags:?}");
+    assert_eq!(high.blocks, before.blocks);
 }

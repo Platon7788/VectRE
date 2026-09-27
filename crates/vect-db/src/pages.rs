@@ -318,4 +318,10 @@ impl CodeSource for PageSource<'_> {
     fn data_ranges(&self) -> Vec<(u64, u64)> {
         vect_analysis::CodeSource::data_ranges(self.image)
     }
+
+    /// Права — образа: патч страниц кода — правка пользователя, не запись
+    /// программы.
+    fn is_read_only(&self, addr: u64, len: u64) -> bool {
+        self.image.is_read_only(addr, len)
+    }
 }

@@ -14,6 +14,8 @@ const ORIGIN: u64 = 0x1_4000_1000;
 struct Slice {
     base: u64,
     bytes: Vec<u8>,
+    /// Образ неизменяем (как `.text`/`.rdata`), иначе — как `.data`.
+    read_only: bool,
 }
 
 impl CodeSource for Slice {
@@ -25,6 +27,12 @@ impl CodeSource for Slice {
 
     fn is_executable(&self, addr: u64) -> bool {
         (self.base..self.base + self.bytes.len() as u64).contains(&addr)
+    }
+
+    fn is_read_only(&self, addr: u64, len: u64) -> bool {
+        self.read_only
+            && addr >= self.base
+            && addr.saturating_add(len) <= self.base + self.bytes.len() as u64
     }
 }
 
@@ -39,16 +47,36 @@ fn from_ssa(ssa: &SsaFunc) -> HighFunc {
     p.value
 }
 
-#[test]
-fn callind_through_a_four_slot_table_becomes_direct_calls() {
+/// Как собран индекс таблицы.
+#[derive(Clone, Copy, PartialEq)]
+enum Index {
+    /// `mov eax, ecx; and eax, 3` — старшая половина `rax` обнулена.
+    Masked32,
+    /// `mov rax, rcx; and al, 3` — маска на младшем байте, старшие байты
+    /// `rax` — мусор из `rcx`, и вызов читает `[rdx + rax*8]` по всему
+    /// `rax`.
+    MaskedLowByte,
+}
+
+/// Функция `tbl[x & 3](x)` с четырьмя целями и таблицей за ними; образ
+/// (не)изменяем по `read_only`. Возвращает High, SSA, образ и цели.
+fn table_call(index: Index, read_only: bool) -> (HighFunc, SsaFunc, Slice, [u64; 4]) {
     let mut a = CodeAssembler::new(64).expect("assembler");
     let mut ind_a = a.create_label();
     let mut ind_b = a.create_label();
     let mut ind_c = a.create_label();
     let mut ind_d = a.create_label();
     let mut table = a.create_label();
-    a.mov(eax, ecx).expect("arg");
-    a.and(eax, 3i32).expect("mask");
+    match index {
+        Index::Masked32 => {
+            a.mov(eax, ecx).expect("arg");
+            a.and(eax, 3i32).expect("mask");
+        }
+        Index::MaskedLowByte => {
+            a.mov(rax, rcx).expect("arg");
+            a.and(al, 3i32).expect("mask");
+        }
+    }
     a.lea(rdx, ptr(table)).expect("table");
     a.call(qword_ptr(rdx + rax * 8)).expect("callind");
     a.ret().expect("ret");
@@ -95,7 +123,7 @@ fn callind_through_a_four_slot_table_becomes_direct_calls() {
         let off = table_off + i * 8;
         bytes[off..off + 8].copy_from_slice(&t.to_le_bytes());
     }
-    let code = Slice { base: ORIGIN, bytes };
+    let code = Slice { base: ORIGIN, bytes, read_only };
     let cfg = recover_cfg(&code, &dis, ORIGIN, None);
     let lifter = X86Lifter::new(64);
     let lifted = lift_function(&code, &dis, &cfg, &lifter);
@@ -104,7 +132,25 @@ fn callind_through_a_four_slot_table_becomes_direct_calls() {
         .expect("builds");
     run_passes(&mut ssa);
     ssa.validate().expect("valid SSA");
-    let mut high = from_ssa(&ssa);
+    let high = from_ssa(&ssa);
+    (high, ssa, code, starts)
+}
+
+fn has_indirect(high: &HighFunc) -> bool {
+    high.blocks.iter().any(|b| {
+        b.stmts.iter().any(|s| matches!(s, Stmt::Call { target: CallTarget::Indirect(_), .. }))
+    })
+}
+
+fn has_direct(high: &HighFunc) -> bool {
+    high.blocks.iter().any(|b| {
+        b.stmts.iter().any(|s| matches!(s, Stmt::Call { target: CallTarget::Direct(_), .. }))
+    })
+}
+
+#[test]
+fn callind_through_a_four_slot_table_becomes_direct_calls() {
+    let (mut high, ssa, code, starts) = table_call(Index::Masked32, true);
     let before = high.blocks.iter().any(|b| {
         b.stmts.iter().any(|s| matches!(s, Stmt::Call { target: CallTarget::Indirect(_), .. }))
     });
@@ -165,7 +211,7 @@ fn callind_without_a_proven_bound_is_left_alone() {
         let off = table_off + i as usize * 8;
         bytes[off..off + 8].copy_from_slice(&(ORIGIN + i).to_le_bytes());
     }
-    let code = Slice { base: ORIGIN, bytes };
+    let code = Slice { base: ORIGIN, bytes, read_only: true };
     let dis = Disassembler::new(64).expect("valid bitness");
     let cfg = recover_cfg(&code, &dis, ORIGIN, None);
     let lifter = X86Lifter::new(64);
@@ -180,4 +226,40 @@ fn callind_without_a_proven_bound_is_left_alone() {
     assert!(!high.blocks.iter().any(|b| {
         b.stmts.iter().any(|s| matches!(s, Stmt::Call { target: CallTarget::Direct(_), .. }))
     }));
+}
+
+/// RV-H (4): таблица в записываемой памяти (`.data`) — программа могла её
+/// переписать. Вызов остаётся косвенным, цели — только кандидаты в
+/// диагностике.
+#[test]
+fn a_table_in_writable_memory_is_only_annotated() {
+    let (mut high, ssa, code, starts) = table_call(Index::Masked32, false);
+    let before = high.blocks.clone();
+    let mut meter = Meter::new(budget());
+    let diags = vect_deobf::deobf(&mut high, &ssa, Some(&code), &mut meter);
+    assert!(!diags.iter().any(|d| d.message.contains("recovered")), "diags={diags:?}");
+    let note = diags
+        .iter()
+        .find(|d| d.kind == vect_decomp::DiagnosticKind::IndirectUnresolved)
+        .unwrap_or_else(|| panic!("no candidate note: {diags:?}"));
+    assert!(note.message.contains("writable"), "{}", note.message);
+    for t in starts {
+        assert!(note.message.contains(&format!("{t:#x}")), "{}", note.message);
+    }
+    assert_eq!(high.blocks, before, "CFG rewritten from a writable table");
+    assert!(has_indirect(&high) && !has_direct(&high));
+}
+
+/// RV-H (4): маска на младшем байте, старшие байты индекса — мусор
+/// (`Piece(hi, al & 3)`). `Peel::Low` снимал `Piece`, и четыре слота
+/// «доказывались», хотя вызов читает `[table + rax*8]` по всему `rax`.
+#[test]
+fn a_mask_on_the_low_byte_does_not_bound_the_whole_index() {
+    let (mut high, ssa, code, _) = table_call(Index::MaskedLowByte, true);
+    let before = high.blocks.clone();
+    let mut meter = Meter::new(budget());
+    let diags = vect_deobf::deobf(&mut high, &ssa, Some(&code), &mut meter);
+    assert!(!diags.iter().any(|d| d.message.contains("recovered")), "diags={diags:?}");
+    assert_eq!(high.blocks, before);
+    assert!(has_indirect(&high) && !has_direct(&high));
 }

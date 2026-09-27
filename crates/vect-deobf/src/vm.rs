@@ -64,13 +64,12 @@ pub(crate) fn apply(
             spend_blocks(high, meter)?;
             return Ok(Vec::new());
         }
-        Detect::Suspected { addr } => {
+        Detect::Suspected { addr, why } => {
             spend_blocks(high, meter)?;
             return Ok(vec![Diagnostic {
                 kind: DiagnosticKind::VmDispatcher,
                 addr,
-                message: "vm dispatcher suspected, not rewritten: opcode table not proven"
-                    .to_owned(),
+                message: format!("vm dispatcher suspected, not rewritten: {why}"),
             }]);
         }
         Detect::Plan(plan) => plan,
@@ -240,6 +239,10 @@ impl CodeSource for Patched<'_> {
     fn is_executable(&self, addr: u64) -> bool {
         self.inner.is_executable(addr)
     }
+
+    fn is_read_only(&self, addr: u64, len: u64) -> bool {
+        self.inner.is_read_only(addr, len)
+    }
 }
 
 struct Plan {
@@ -256,9 +259,10 @@ struct Plan {
 
 enum Detect {
     None,
-    /// Байткод и диспетчер есть, таблицы опкодов нет.
+    /// Байткод и диспетчер есть, соответствие не доказано — почему.
     Suspected {
         addr: u64,
+        why: &'static str,
     },
     Plan(Plan),
 }
@@ -316,8 +320,9 @@ fn detect(
     if code.bytes_at(base, 1).is_none() {
         return Detect::None;
     }
-    let Some((by_op, table)) = opcode_map(high, defs, &cases, disp_i, base, code, w) else {
-        return Detect::Suspected { addr };
+    let (by_op, table) = match opcode_map(high, defs, &cases, disp_i, base, code, w) {
+        Ok(found) => found,
+        Err(why) => return Detect::Suspected { addr, why },
     };
     if by_op.len() < 3 {
         return Detect::None;
@@ -342,8 +347,21 @@ fn detect(
     if !ops.values().any(|k| *k == Kind::Push) || !ops.values().any(|k| *k == Kind::Ret) {
         return Detect::None;
     }
-    let proof = vec![(base, 2 * MAX_STEPS as u64), (table, 4 * cases.len() as u64)];
-    Detect::Plan(Plan { addr, base, ops, proof, exit })
+    let mut proof = vec![(base, 2 * MAX_STEPS as u64)];
+    proof.extend(table);
+    let plan = Plan { addr, base, ops, proof, exit };
+    // Байткод — тоже доказательство: в записываемой памяти программа могла
+    // его переписать до исполнения (RV-H, находка 4).
+    match trace(code, &plan) {
+        Some(steps) => {
+            let end = steps.last().map_or(0, |&(pc, _)| pc);
+            if !code.is_read_only(base, end) {
+                return Detect::Suspected { addr, why: "the bytecode is in writable memory" };
+            }
+        }
+        None => return Detect::Suspected { addr, why: "the bytecode cannot be traced" },
+    }
+    Detect::Plan(plan)
 }
 
 fn interpret(
@@ -650,7 +668,10 @@ fn has_scaled(high: &HighFunc, addr: ExprId, defs: &Defs, w: &mut Work) -> bool 
 }
 
 /// Опкод → хендлер по таблице диспетчера: индекс таблицы — байт, прочитанный
-/// из байткода `base` (выборка `code[pc]`), а не что угодно.
+/// из байткода `base` (выборка `code[pc]`), а не что угодно. Адрес записи
+/// опкода `i` считается точно ([`high_util::eval_exact`]) с индексом `i`, и
+/// запись обязана лежать в неизменяемой памяти. Второе — диапазоны
+/// прочитанных записей (байты доказательства).
 #[allow(clippy::too_many_arguments)]
 fn opcode_map(
     high: &HighFunc,
@@ -660,48 +681,56 @@ fn opcode_map(
     base: u64,
     code: &dyn CodeSource,
     w: &mut Work,
-) -> Option<(FxHashMap<u64, BlockId>, u64)> {
+) -> Result<(FxHashMap<u64, BlockId>, Vec<crate::validate::Range>), &'static str> {
+    const NOT_PROVEN: &str = "opcode table not proven";
     let disp = &high.blocks[disp_i];
-    let Stmt::JumpInd { target: v, .. } = disp.stmts.last()? else {
-        return None;
+    let Some(Stmt::JumpInd { target: v, .. }) = disp.stmts.last() else {
+        return Err(NOT_PROVEN);
     };
-    let (load_addr, rva_base) = jump_load(high, defs, *v)?;
-    let (table, terms) = high_util::linear(high, load_addr, defs, w, Peel::Low, &|_| None);
-    if table == 0 {
-        return None;
-    }
+    let (load_addr, rva_base) = jump_load(high, defs, *v).ok_or(NOT_PROVEN)?;
+    let (_, terms) = high_util::linear(high, load_addr, defs, w, Peel::Whole, &|_| None);
     let [(index, 4)] = terms.as_slice() else {
-        return None;
+        return Err(NOT_PROVEN);
     };
+    let index = *index;
     // Индекс — выбранный байт `code[pc]`, в том числе через временные слоты
     // `/Od` (`mov [tmp],eax; ... movsxd rax,[tmp]`).
-    let fetch = high_util::through_slot_copies(high, defs, *index, &mut |e| {
+    let fetch = high_util::through_slot_copies(high, defs, index, &mut |e| {
         byte_base(high, e, defs, w) == Some(base)
     });
     if !fetch {
-        return None;
+        return Err(NOT_PROVEN);
     }
     let by_start: FxHashMap<u64, BlockId> = high.blocks.iter().map(|b| (b.start, b.id)).collect();
     let case_set: FxHashSet<BlockId> = cases.iter().copied().collect();
     let mut map = FxHashMap::default();
-    for i in 0..cases.len() {
-        let slot = table.checked_add((i as u64).saturating_mul(4))?;
-        let raw = read_u32(code, slot)?;
+    let mut proof = Vec::with_capacity(cases.len());
+    for i in 0..cases.len() as u64 {
+        let leaf = |e: ExprId| (e == index).then_some(i);
+        let slot = high_util::eval_exact(high, load_addr, defs, &leaf, w).ok_or(NOT_PROVEN)?;
+        let raw = read_u32(code, slot).ok_or(NOT_PROVEN)?;
+        if !code.is_read_only(slot, 4) {
+            return Err("opcode table is in writable memory");
+        }
         let dest = match rva_base {
             Some(base) => base.wrapping_add(u64::from(raw)),
             None => u64::from(raw),
         };
-        let id = *by_start.get(&dest)?;
+        let id = *by_start.get(&dest).ok_or(NOT_PROVEN)?;
         if !case_set.contains(&id) {
-            return None;
+            return Err(NOT_PROVEN);
         }
-        map.insert(i as u64, id);
+        map.insert(i, id);
+        proof.push((slot, 4));
     }
-    (map.len() == cases.len()).then_some((map, table))
+    Ok((map, proof))
 }
 
+/// Цель перехода диспетчера — чтение таблицы (`zext` его) или `база + чтение`
+/// (RVA-таблица x64). [`Peel::Whole`]: `Piece` со старшей половиной — не
+/// чтение таблицы.
 fn jump_load(high: &HighFunc, defs: &Defs, val: ExprId) -> Option<(ExprId, Option<u64>)> {
-    let v = high_util::peel(high, val, defs, Peel::Low);
+    let v = high_util::peel_value(high, val, defs);
     if let ExprKind::Load { addr, size: 4, .. } = high.expr(v) {
         return Some((*addr, None));
     }
@@ -711,8 +740,8 @@ fn jump_load(high: &HighFunc, defs: &Defs, val: ExprId) -> Option<(ExprId, Optio
     if args.len() != 2 {
         return None;
     }
-    let a = high_util::peel(high, args[0], defs, Peel::Low);
-    let b = high_util::peel(high, args[1], defs, Peel::Low);
+    let a = high_util::peel_value(high, args[0], defs);
+    let b = high_util::peel_value(high, args[1], defs);
     if let ExprKind::Load { addr, size: 4, .. } = high.expr(a) {
         return Some((*addr, high_util::const_val(high, b, defs)));
     }
