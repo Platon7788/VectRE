@@ -233,6 +233,22 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // RV-F3: ускорение восьми `ssa` kernel32 параллельно против подряд —
+    // бывший порог по часам `eight_readers_share_one_cache`.
+    step(
+        "concurrency_speedup",
+        &[
+            "test",
+            "-p",
+            "vect-mcp",
+            "--release",
+            "--test",
+            "concurrency_speedup",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // DQ-1/DQ-20: строки и копии напечатанного C на lua.
     step(
         "out_of_ssa_metrics",

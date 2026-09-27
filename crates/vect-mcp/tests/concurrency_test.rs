@@ -17,9 +17,9 @@ const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
 /// Предохранитель ожиданий по сигналу: граница зависания, не мера скорости.
 const HANG: Duration = Duration::from_secs(300);
 
-/// Тесты этого файла — замеры времени; друг под другом (у каждого свой
-/// сервер на восьми потоках и свой kernel32) они шумят на четверть.
-/// Поэтому по одному: бинари cargo и так гоняет по очереди.
+/// Тесты этого файла гоняют каждый свой сервер на восьми потоках и свой
+/// kernel32; друг под другом они только мешают друг другу (и держат
+/// память двух серверов сразу). Поэтому по одному.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn sample(path: &'static str) -> Option<&'static str> {
@@ -79,10 +79,36 @@ async fn ssa_parallel(live: &Arc<Live>, image: &str, addrs: &[u64]) -> Vec<CallT
     out
 }
 
-/// Ворота 2: восемь клиентов, восемь разных функций kernel32, время по стене
-/// ≤ 0.75× тех же восьми подряд, ответы равны. Последовательный и
-/// параллельный прогон — на двух серверах с холодным SSA: на одном втором
-/// прогону достался бы готовый кэш, и измерялся бы он, а не параллельность.
+/// Счётчики журнала слота: сколько `cfg` и `vir_ssa` исполнилось после
+/// первого патча образа (`patches` → `reexecuted_since`).
+async fn executed_since_first_patch(live: &Live, image: &str) -> (u64, u64) {
+    let p = call(live, "patches", json!({ "image": image })).await;
+    let r = &p.structured_content.unwrap()["patches"][0]["reexecuted_since"];
+    (r["cfg"].as_u64().unwrap(), r["vir_ssa"].as_u64().unwrap())
+}
+
+/// Патч входа теми же байтами: ничего не меняет, но заводит журнал
+/// исполнений слота — дальше `patches` считает каждое исполнение `cfg` и
+/// `vir_ssa`, в том числе первое.
+async fn start_the_ledger(live: &Live, image: &str) {
+    let e = entry(live, image).await;
+    let byte = call(live, "bytes", json!({ "image": image, "addr": e, "len": 1 })).await;
+    let hex = byte.structured_content.unwrap()["hex"].as_str().unwrap().to_owned();
+    call(live, "patch", json!({ "image": image, "addr": e, "hex": hex })).await;
+    assert_eq!(executed_since_first_patch(live, image).await, (0, 0));
+}
+
+/// Ворота 2: восемь клиентов делят один кэш. Свойство — механизмом, не
+/// часами (RV-F3; замер ускорения — `concurrency_speedup`, `cargo xtask
+/// measure`): журнал исполнений слота считает каждое исполнение `cfg` и
+/// `vir_ssa`.
+///
+/// - Восемь разных функций kernel32 параллельно исполняют ровно те же
+///   запросы, что подряд на другом сервере, и отвечают так же: ни одна
+///   функция не считается дважды, ответы не зависят от порядка.
+/// - Восемь читателей **одной** ещё не считанной функции — одно
+///   исполнение: счёт растёт ровно на столько, на сколько его поднимает
+///   один читатель (salsa: остальные ждут готового мемо), и не ноль.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn eight_readers_share_one_cache() {
     let _serial = SERIAL.lock().await;
@@ -91,54 +117,47 @@ async fn eight_readers_share_one_cache() {
     let seq = start().await;
     let image = open(&seq, path).await;
     let (after_entry, largest) = two_eights(&seq, &image).await;
+    let one = after_entry[0];
+    start_the_ledger(&seq, &image).await;
     let mut sequential = Vec::new();
-    let mut t_seq = Vec::new();
-    for eight in [&after_entry, &largest] {
-        let started = Instant::now();
-        let mut answers = Vec::new();
-        for &a in eight {
-            answers.push(ssa(&seq, &image, a).await);
-        }
-        t_seq.push(started.elapsed());
-        sequential.push(answers);
+    for &a in &largest {
+        sequential.push(ssa(&seq, &image, a).await);
     }
+    let seq_eight = executed_since_first_patch(&seq, &image).await;
+    let single = ssa(&seq, &image, one).await;
+    let seq_one = executed_since_first_patch(&seq, &image).await;
     drop(seq);
 
     let par = Arc::new(start().await);
     let image = open(&par, path).await;
     assert_eq!(two_eights(&par, &image).await, (after_entry.clone(), largest.clone()));
-    let mut parallel = Vec::new();
-    let mut t_par = Vec::new();
-    for eight in [&after_entry, &largest] {
-        let started = Instant::now();
-        parallel.push(ssa_parallel(&par, &image, eight).await);
-        t_par.push(started.elapsed());
-    }
+    start_the_ledger(&par, &image).await;
+    let parallel = ssa_parallel(&par, &image, &largest).await;
+    let par_eight = executed_since_first_patch(&par, &image).await;
+    let same_one = ssa_parallel(&par, &image, &[one; 8]).await;
+    let par_one = executed_since_first_patch(&par, &image).await;
 
-    for (i, (eight, what)) in
-        [(&after_entry, "after the entry"), (&largest, "largest")].into_iter().enumerate()
-    {
-        for ((a, s), p) in eight.iter().zip(&sequential[i]).zip(&parallel[i]) {
-            assert_eq!(text(s), text(p), "{a:#x}: parallel answer differs");
-            assert_eq!(s.structured_content, p.structured_content, "{a:#x}");
-            assert_eq!(s.is_error, p.is_error, "{a:#x}");
-        }
-        let ok = sequential[i].iter().filter(|r| r.is_error != Some(true)).count();
-        eprintln!(
-            "eight ssa on kernel32 ({what}): sequential {:?}, parallel {:?} ({:.2}×), {ok}/8 without is_error",
-            t_seq[i],
-            t_par[i],
-            t_par[i].as_secs_f64() / t_seq[i].as_secs_f64()
-        );
+    for ((a, s), p) in largest.iter().zip(&sequential).zip(&parallel) {
+        assert_eq!(text(s), text(p), "{a:#x}: parallel answer differs");
+        assert_eq!(s.structured_content, p.structured_content, "{a:#x}");
+        assert_eq!(s.is_error, p.is_error, "{a:#x}");
     }
-    // Порог — на больших функциях: восемь после входа считаются за
-    // десятки миллисекунд, и там 0.75 — бросок монеты на шуме HTTP (0.3–0.76
-    // от прогона к прогону); их число печатается.
-    assert!(
-        t_par[1] <= t_seq[1].mul_f64(0.75),
-        "largest: parallel {:?} vs sequential {:?}",
-        t_par[1],
-        t_seq[1]
+    for p in &same_one {
+        assert_eq!(text(p), text(&single), "{one:#x}: one of eight readers differs");
+    }
+    eprintln!(
+        "kernel32 cfg/vir_ssa executions: eight largest sequential {seq_eight:?}, parallel {par_eight:?}; one more function, one reader +{:?}, eight readers +{:?}",
+        (seq_one.0 - seq_eight.0, seq_one.1 - seq_eight.1),
+        (par_one.0 - par_eight.0, par_one.1 - par_eight.1)
+    );
+    assert!(seq_eight.1 >= 8, "each of the eight functions runs vir_ssa: {seq_eight:?}");
+    assert_eq!(par_eight, seq_eight, "parallel readers ran a query twice (or skipped one)");
+    let one_reader = (seq_one.0 - seq_eight.0, seq_one.1 - seq_eight.1);
+    let eight_readers = (par_one.0 - par_eight.0, par_one.1 - par_eight.1);
+    assert!(one_reader.1 >= 1, "the new function ran no vir_ssa: {one_reader:?}");
+    assert_eq!(
+        eight_readers, one_reader,
+        "eight readers of one function computed it more than once"
     );
 }
 
