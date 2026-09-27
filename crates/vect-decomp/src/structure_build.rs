@@ -6,8 +6,10 @@
 //! (в petgraph его нет); доминаторы — [`petgraph::algo::dominators::simple_fast`].
 //! Неприводимый цикл — [`Region::Goto`] или [`Region::Opaque`], не притворный
 //! [`Region::While`]. Таблицы `switch` — SSA + [`vect_analysis::CodeSource`].
-//! Диспетчер: переменная состояния + `switch` в цикле — [`DiagnosticKind::Flattening`];
-//! выборка байткода — [`DiagnosticKind::VmDispatcher`]. Не G.
+//! Диспетчер конечного автомата — `switch` в цикле по локальной переменной
+//! состояния, которую руки пишут метками `case`, —
+//! [`DiagnosticKind::Flattening`]; по байту байткода из образа со счётчиком —
+//! [`DiagnosticKind::VmDispatcher`] ([`crate::dispatcher`]). Не G.
 
 use petgraph::algo::dominators::simple_fast;
 use petgraph::graph::DiGraph;
@@ -19,7 +21,7 @@ use vect_ir::{BlockId, OpCode, Operand, SsaFunc, SsaOp, ValueId};
 use crate::Partial;
 use crate::budget::{Budget, Meter};
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
-use crate::high::{AliasClass, ExprId, ExprKind, HighBlock, HighFunc, Stmt, VarId, VarOrigin};
+use crate::high::{ExprId, ExprKind, HighBlock, HighFunc, Stmt, VarId, VarOrigin};
 use crate::structure::{Label, Region, RegionId, Structured, SwitchArm};
 use crate::structure_eval::expr_signed;
 use crate::switch_sel::{Chain, Cmp, Rel, case_key, mask, sign_ext};
@@ -598,8 +600,10 @@ struct Builder<'a> {
     /// Регион цикла по его заголовку (первый разбор) — цель `goto`, когда
     /// повторный вход в цикл упирается в [`dup_budget`].
     loop_regions: FxHashMap<BlockId, RegionId>,
-    /// Определения переменных — лениво, только для вопросов диспетчера.
-    var_defs: std::cell::OnceCell<VarDefs>,
+    /// Определения переменных — лениво.
+    var_defs: std::cell::OnceCell<crate::dispatcher::Defs>,
+    /// Класс диспетчера по голове `switch` — см. [`Self::dispatcher_kind`].
+    dispatch_memo: FxHashMap<BlockId, Option<DiagnosticKind>>,
     /// Индекс SSA для чтения таблиц `switch` — лениво.
     ssa_view: std::cell::OnceCell<SsaView<'a>>,
     /// [`Self::ktrue`] — лениво.
@@ -655,6 +659,7 @@ impl<'a> Builder<'a> {
             dup_left: dup_budget(high),
             loop_regions: FxHashMap::default(),
             var_defs: std::cell::OnceCell::new(),
+            dispatch_memo: FxHashMap::default(),
             ssa_view: std::cell::OnceCell::new(),
             ktrue: std::cell::OnceCell::new(),
             phi_at: std::cell::OnceCell::new(),
@@ -1772,7 +1777,7 @@ impl<'a> Builder<'a> {
                     self.high.vars.get(dst.index()).map(|v| v.origin),
                     Some(VarOrigin::Scratch)
                 ) && !self.high.phi.get(dst.index()).copied().unwrap_or(true)
-                    && self.defs().assigns(*dst).len() == 1
+                    && self.defs().assign_count(*dst) == 1
             }
             Stmt::Branch { .. } | Stmt::Return { .. } | Stmt::JumpInd { .. } => true,
             Stmt::Store { .. } | Stmt::Call { .. } => false,
@@ -1897,7 +1902,7 @@ impl<'a> Builder<'a> {
     fn emit_switch(
         &mut self,
         id: BlockId,
-        mut leaf: Option<RegionId>,
+        leaf: Option<RegionId>,
         mut shape: SwitchShape,
         stop: &FxHashSet<BlockId>,
         ctx: Option<LoopCtx>,
@@ -2044,9 +2049,7 @@ impl<'a> Builder<'a> {
                 cases[i] = (arm, self.seq([r, dr]));
             }
         }
-        let arms_stop = cases.iter().all(|(_, r)| region_exits_fn(&self.st, *r))
-            && default.as_ref().is_none_or(|d| region_exits_fn(&self.st, *d));
-        let dispatch = self.dispatcher_kind(&shape, ctx.is_some(), arms_stop);
+        let dispatch = self.dispatcher_kind(&shape);
         let table_dispatch = shape.chain.get(1).copied().filter(|&b| {
             jump_table && matches!(terminator(self.block(b)), Some(Stmt::JumpInd { .. }))
         });
@@ -2056,27 +2059,9 @@ impl<'a> Builder<'a> {
             default,
             dispatch: table_dispatch,
         });
-        let sw = if let Some(kind) = dispatch {
+        if let Some(kind) = dispatch {
             self.note(kind, self.block(id).start);
-            // CFG often has no back-edge: recover_cfg does not follow
-            // BranchInd, so Havlak sees no loop. Wrap only when every arm
-            // stops — a falling arm would make While(true) burn fuel.
-            if ctx.is_none() && arms_stop {
-                if let Some(k) = self.ktrue() {
-                    let body = match leaf.take() {
-                        Some(l) => self.seq([l, sw]),
-                        None => sw,
-                    };
-                    self.intern(Region::While { cond: k, body })
-                } else {
-                    sw
-                }
-            } else {
-                sw
-            }
-        } else {
-            sw
-        };
+        }
         let mut parts: Vec<RegionId> = Vec::new();
         if let Some(l) = leaf {
             parts.push(l);
@@ -2305,269 +2290,45 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn dispatcher_kind(
-        &self,
-        shape: &SwitchShape,
-        in_loop: bool,
-        arms_stop: bool,
-    ) -> Option<DiagnosticKind> {
-        let table = self.is_jump_table(shape);
-        // Spec §2.4 / plan step 2: switch in a loop, or a jump-table dispatcher
-        // whose arms all exit (CFG has no back-edge: recover_cfg skips BranchInd).
-        // A Break-joining MSVC table is not Flattening/VmDispatcher.
-        if !(in_loop || (table && arms_stop)) {
-            return None;
+    /// Класс `switch` ([`crate::dispatcher`]): диспетчер конечного автомата
+    /// или обычный `switch`. Цикл — самый внутренний, в котором стоит голова
+    /// `switch` (не `ctx`: заголовок-диспетчер `JumpInd` разбирается вне
+    /// своего цикла); вне цикла автомата нет — руки не возвращаются к
+    /// диспетчеру. Ответ кэшируется по голове: хвост, разобранный копией,
+    /// спрашивает о том же `switch` снова.
+    fn dispatcher_kind(&mut self, shape: &SwitchShape) -> Option<DiagnosticKind> {
+        let head = *shape.chain.first()?;
+        if let Some(k) = self.dispatch_memo.get(&head) {
+            return k.clone();
         }
-        if self.flows_from_const(shape.raw) || self.is_state_var(shape.raw) {
-            Some(DiagnosticKind::Flattening)
-        } else if self.selector_is_array_load(shape.raw) {
-            Some(DiagnosticKind::VmDispatcher)
-        } else {
-            None
-        }
-    }
-
-    /// Состояние CFF пишут константами (`state = 0`); копия слота — тоже.
-    ///
-    /// Поиск достижимости стеком, не рекурсией: цепочка `v1 = v0 + …` —
-    /// вход, и её длина не константа кода. Определения переменных и записи
-    /// слотов — из [`VarDefs`], не скан всей функции на каждый шаг.
-    fn flows_from_const(&self, e: ExprId) -> bool {
-        let high = self.high;
-        let defs = self.defs();
-        let mut seen: FxHashSet<u32> = FxHashSet::default();
-        let mut stack = vec![e];
-        // Ребро в `src`: константа — ответ сразу, иначе идти дальше.
-        let follow = |src: ExprId, stack: &mut Vec<ExprId>| {
-            if const_i64(high, src).is_some() {
-                return true;
-            }
-            stack.push(src);
-            false
-        };
-        while let Some(e) = stack.pop() {
-            let e = peel_expr(high, e);
-            if !seen.insert(e.0) {
-                continue;
-            }
-            match *high.expr(e) {
-                ExprKind::Var(v) => {
-                    for &src in defs.assigns(v) {
-                        if follow(src, &mut stack) {
-                            return true;
-                        }
-                    }
-                }
-                ExprKind::Load { addr, class, .. } => {
-                    for &(a, val, sc) in &defs.stores {
-                        let same = expr_eq(high, a, addr)
-                            || matches!(
-                                (class, sc),
-                                (AliasClass::Frame { offset: x }, AliasClass::Frame { offset: y })
-                                    if x == y
-                            );
-                        if same && follow(val, &mut stack) {
-                            return true;
-                        }
-                    }
-                    if let AliasClass::Frame { offset } = class {
-                        for &src in defs.frame_assigns(offset) {
-                            if follow(src, &mut stack) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                ExprKind::Op {
-                    code: OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy,
-                    ref args,
-                    ..
-                } => stack.extend(args.first().copied()),
-                // Piece(high, low): x86 /Od writes the 32-bit state in the low half;
-                // args[0] is leftover register high bits, a different slot.
-                ExprKind::Op { code: OpCode::Piece, ref args, .. } => {
-                    stack.extend(args.get(1).copied());
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-
-    /// Селектор — байт из статического массива (`code[pc]`), в том числе
-    /// через переменные и слот кадра. Достижимость стеком, как у
-    /// [`Self::flows_from_const`].
-    fn selector_is_array_load(&self, e: ExprId) -> bool {
-        let high = self.high;
-        let defs = self.defs();
-        let mut seen: FxHashSet<u32> = FxHashSet::default();
-        let mut stack = vec![e];
-        while let Some(e) = stack.pop() {
-            let e = peel_expr(high, e);
-            if !seen.insert(e.0) {
-                continue;
-            }
-            match high.expr(e) {
-                ExprKind::Load { addr, size, class } => match class {
-                    AliasClass::Global { .. } | AliasClass::Unknown => {
-                        if is_bytecode_fetch(high, defs, *addr, *size) {
-                            return true;
-                        }
-                    }
-                    AliasClass::Frame { offset } => {
-                        stack.extend(defs.frame_stores(*offset).iter().copied());
-                        stack.extend(defs.frame_assigns(*offset).iter().copied());
-                    }
-                },
-                ExprKind::Op { args, .. } => stack.extend(args.iter().copied()),
-                ExprKind::Var(v) => stack.extend(defs.assigns(*v).iter().copied()),
-                _ => {}
-            }
-        }
-        false
-    }
-
-    fn is_state_var(&self, e: ExprId) -> bool {
-        let e = peel_expr(self.high, e);
-        let ExprKind::Var(v) = *self.high.expr(e) else {
-            return false;
-        };
-        if matches!(self.high.vars.get(v.index()).map(|x| x.origin), Some(VarOrigin::Param { .. }))
-        {
-            return false;
-        }
-        assigned_const(self.high, self.defs(), v, 0)
+        let kind = self.innermost.get(&head).copied().and_then(|li| {
+            let lp = &self.loops[li];
+            let site = crate::dispatcher::Site {
+                val: shape.val,
+                raw: shape.raw,
+                arms: &shape.cases,
+                head,
+                header: lp.header,
+                nodes: &lp.nodes,
+            };
+            let succs = |b: BlockId| self.overlay.succs(b).to_vec();
+            crate::dispatcher::classify(self.high, self.defs(), &succs, self.code, &site)
+        });
+        self.dispatch_memo.insert(head, kind.clone());
+        kind
     }
 
     fn ssa_view(&self, ssa: &'a SsaFunc) -> &SsaView<'a> {
         self.ssa_view.get_or_init(|| SsaView::new(ssa))
     }
 
-    fn defs(&self) -> &VarDefs {
-        self.var_defs.get_or_init(|| VarDefs::new(self.high))
+    fn defs(&self) -> &crate::dispatcher::Defs {
+        self.var_defs.get_or_init(|| crate::dispatcher::Defs::new(self.high))
     }
-}
-
-/// Определения High одним проходом: источники `Assign` по переменной, записи
-/// в память и в слоты кадра — в порядке блоков и операторов. Раньше каждый
-/// вопрос «чем определена `v`» сканировал всю функцию (DEC-12).
-struct VarDefs {
-    assigns: FxHashMap<VarId, Vec<ExprId>>,
-    /// Источники `Assign`, чей `dst` — переменная слота кадра.
-    frame_assigns: FxHashMap<i64, Vec<ExprId>>,
-    /// Значения `Store` в слот кадра.
-    frame_stores: FxHashMap<i64, Vec<ExprId>>,
-    /// Все `Store`: адрес, значение, класс.
-    stores: Vec<(ExprId, ExprId, AliasClass)>,
-}
-
-impl VarDefs {
-    fn new(high: &HighFunc) -> Self {
-        let mut d = VarDefs {
-            assigns: FxHashMap::default(),
-            frame_assigns: FxHashMap::default(),
-            frame_stores: FxHashMap::default(),
-            stores: Vec::new(),
-        };
-        for b in &high.blocks {
-            for s in &b.stmts {
-                match s {
-                    Stmt::Assign { dst, src, .. } => {
-                        d.assigns.entry(*dst).or_default().push(*src);
-                        if let Some(VarOrigin::Frame { offset }) =
-                            high.vars.get(dst.index()).map(|v| v.origin)
-                        {
-                            d.frame_assigns.entry(offset).or_default().push(*src);
-                        }
-                    }
-                    Stmt::Store { addr, val, class, .. } => {
-                        d.stores.push((*addr, *val, *class));
-                        if let AliasClass::Frame { offset } = class {
-                            d.frame_stores.entry(*offset).or_default().push(*val);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        d
-    }
-
-    fn assigns(&self, v: VarId) -> &[ExprId] {
-        self.assigns.get(&v).map_or(&[], Vec::as_slice)
-    }
-
-    fn frame_assigns(&self, offset: i64) -> &[ExprId] {
-        self.frame_assigns.get(&offset).map_or(&[], Vec::as_slice)
-    }
-
-    fn frame_stores(&self, offset: i64) -> &[ExprId] {
-        self.frame_stores.get(&offset).map_or(&[], Vec::as_slice)
-    }
-}
-
-/// Opcode fetch: byte from a static array (`code[pc]`), not `argv[i][1]` /
-/// `optsnum[i]`. Base is an image address; the other addend varies.
-fn is_bytecode_fetch(high: &HighFunc, defs: &VarDefs, addr: ExprId, size: u16) -> bool {
-    if size != 1 {
-        return false;
-    }
-    let addr = peel_expr(high, addr);
-    let ExprKind::Op { code: OpCode::IntAdd | OpCode::IntSub, args, .. } = high.expr(addr) else {
-        return false;
-    };
-    if args.len() != 2 {
-        return false;
-    }
-    let a = folded_image_const(high, defs, args[0]);
-    let b = folded_image_const(high, defs, args[1]);
-    matches!((a, b), (true, false) | (false, true))
-}
-
-fn folded_image_const(high: &HighFunc, defs: &VarDefs, e: ExprId) -> bool {
-    folded_const_u64(high, defs, e).is_some_and(|k| k >= 0x10000)
-}
-
-fn folded_const_u64(high: &HighFunc, defs: &VarDefs, mut e: ExprId) -> Option<u64> {
-    // Цепочка `Piece` → младшая половина: одна ветка на шаг, петлёй.
-    for _ in 0..MAX_PEEL_CHAIN {
-        if let Some(k) = const_i64(high, e) {
-            return Some(k as u64);
-        }
-        e = match *high.expr(peel_expr(high, e)) {
-            ExprKind::Var(v) => {
-                let mut k = None;
-                for &src in defs.assigns(v) {
-                    k = Some(const_i64(high, src)? as u64);
-                }
-                return k;
-            }
-            ExprKind::Op { code: OpCode::Piece, ref args, .. } => *args.get(1)?,
-            _ => return None,
-        };
-    }
-    None
 }
 
 /// Шагов по цепочке одной ветки (`Piece` → младшая половина и т. п.).
 const MAX_PEEL_CHAIN: usize = 4096;
-
-fn assigned_const(high: &HighFunc, defs: &VarDefs, v: VarId, depth: u32) -> bool {
-    if depth > 8 {
-        return false;
-    }
-    for &src in defs.assigns(v) {
-        if const_i64(high, src).is_some() {
-            return true;
-        }
-        if let ExprKind::Var(u) = *high.expr(peel_expr(high, src))
-            && assigned_const(high, defs, u, depth + 1)
-        {
-            return true;
-        }
-    }
-    false
-}
 
 /// Тупик: блок без преемников и без оператора выхода (`Return`, хвостовой
 /// `Branch`) — он кончается вызовом, который не возвращается (CFG режет на
@@ -2723,7 +2484,7 @@ fn peel_expr(high: &HighFunc, e: ExprId) -> ExprId {
     peel_expr_in(high, e, &mut EQ_BUDGET.clone())
 }
 
-/// Сколько пар узлов вправе сравнить один [`expr_eq`] (с вложенными
+/// Сколько пар узлов вправе сравнить один [`expr_eq_in`] (с вложенными
 /// `peel_expr`). Рекурсия по двум деревьям сразу: без предела глубокое
 /// дерево — переполнение стека, DAG с общими поддеревьями — экспонента.
 /// Исчерпание — «не равны»: осторожный ответ, `switch` не соберётся.
@@ -2756,10 +2517,6 @@ fn peel_expr_in(high: &HighFunc, mut e: ExprId, budget: &mut EqBudget) -> ExprId
         }
     }
     e
-}
-
-fn expr_eq(high: &HighFunc, a: ExprId, b: ExprId) -> bool {
-    expr_eq_in(high, a, b, &mut EQ_BUDGET.clone())
 }
 
 fn expr_eq_in(high: &HighFunc, a: ExprId, b: ExprId, budget: &mut EqBudget) -> bool {
@@ -2797,13 +2554,6 @@ fn expr_eq_step(high: &HighFunc, a: ExprId, b: ExprId, budget: &mut EqBudget) ->
                 && aa.iter().zip(ab.iter()).all(|(x, y)| expr_eq_in(high, *x, *y, budget))
         }
         _ => false,
-    }
-}
-
-fn const_i64(high: &HighFunc, e: ExprId) -> Option<i64> {
-    match high.expr(peel_expr(high, e)) {
-        ExprKind::Const { value, size } => Some(sign_ext(*value, *size)),
-        _ => None,
     }
 }
 
@@ -2943,20 +2693,6 @@ fn region_stops(st: &Structured, id: RegionId) -> bool {
                 | Region::Break
                 | Region::Continue
                 | Region::Goto(_)
-        )
-    )
-}
-
-/// Arm ends the function (`Return`/`JumpInd`/`Goto`), not just the `switch`
-/// (`Break`).
-fn region_exits_fn(st: &Structured, id: RegionId) -> bool {
-    matches!(
-        seq_tail(st, id),
-        Some(
-            Region::Return { .. }
-                | Region::JumpInd { .. }
-                | Region::Goto(_)
-                | Region::Opaque { .. }
         )
     )
 }

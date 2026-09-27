@@ -22,6 +22,7 @@ pub mod abi;
 mod budget;
 pub mod c_print;
 mod diagnostic;
+mod dispatcher;
 pub mod frame;
 pub mod high;
 mod high_eval;
