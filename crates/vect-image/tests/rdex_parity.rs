@@ -184,5 +184,11 @@ fn opening_every_image_gives_the_recorded_answers() {
         return;
     }
     eprintln!("rdex_parity: {compared} fields equal to the baseline, {} differ", diverged.len());
-    assert!(diverged.is_empty(), "differs from the baseline:\n{}", diverged.join("\n"));
+    assert!(
+        diverged.is_empty(),
+        "differs from the baseline:\n{}\n(a new field of a digested type, or a Windows update of \
+         System32, changes a digest without changing an answer: check which, then re-record on \
+         the unchanged code with VECTRE_PARITY_RECORD=1 before the edit — see the module docs)",
+        diverged.join("\n")
+    );
 }

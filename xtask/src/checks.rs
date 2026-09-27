@@ -211,6 +211,13 @@ const GATES: &[Step] = &[
     step("memory_gate", &["test", "-p", "vect-db", "--release", "--test", "memory_gate"]),
     step("mirror_test", &["test", "-p", "vect-mcp", "--release", "--test", "mirror_test"]),
     step("ssa_census_test", &["test", "-p", "vect-cli", "--release", "--test", "ssa_census_test"]),
+    // Отпечаток открытия образа (rdex_parity.recorded): без шага в воротах он
+    // устарел незамеченным — FunctionBounds получил поля handler и
+    // unwind_info, а эталон не перезаписали (найдено в EXT-1).
+    step(
+        "rdex_parity",
+        &["test", "-p", "vect-image", "--release", "--test", "rdex_parity", "--", "--ignored"],
+    ),
 ];
 
 /// Замеры, не ворота: файлы, где каждый тест `#[ignore]` и только печатает
