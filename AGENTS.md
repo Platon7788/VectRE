@@ -27,7 +27,15 @@ for the architecture.
   warning if `../remu64` is behind or dirty (it never pulls). Both print
   a pass/fail table; step names narrow a run
   (`cargo xtask gates corpus_gate`). `cargo xtask measure` runs the
-  `#[ignore]` measurement files (tables, no thresholds) in release. A new
+  `#[ignore]` measurement files (tables, no thresholds) in release.
+  `cargo xtask outdated` lists direct deps (every workspace manifest) and
+  transitive crates behind crates.io, with who declares / holds them and
+  what catching up takes (`cargo update`, `manifest`, `pinned`, `held`).
+  It works in place (not `cargo-outdated`, which copies the workspace and
+  breaks on the sibling path deps): `cargo update --dry-run` refreshes the
+  index cache, then `cargo metadata` + that cache; `--offline` skips the
+  refresh. Transitive `held` rows are upstream's call — no forks or
+  `[patch]`. A
   file under any excluded crate's `tests/` must be added to one of the
   three lists in `xtask/src/checks.rs` — an xtask test fails otherwise.
   Before every step the disk guard (`xtask/src/disk.rs`) checks free
