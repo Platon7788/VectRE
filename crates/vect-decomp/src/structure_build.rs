@@ -1769,7 +1769,7 @@ impl<'a> Builder<'a> {
         match terminator(self.block(table)).cloned() {
             Some(Stmt::JumpInd { target, .. }) => self.intern(Region::JumpInd { target }),
             _ => match dest.and_then(|a| self.const_of(a)) {
-                Some(val) => self.intern(Region::Return { val: Some(val) }),
+                Some(target) => self.intern(Region::JumpInd { target }),
                 None => match dest {
                     Some(a) => self.leave_region(table, a),
                     None => self.intern(Region::Return { val: None }),
@@ -2090,9 +2090,11 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// Уход `leave` на адрес вне блоков High: переход, не возврат (RV-G) —
+    /// `JumpInd` на константу адреса, иначе `Opaque`.
     fn leave_region(&mut self, id: BlockId, addr: u64) -> RegionId {
         if let Some(val) = self.const_of(addr) {
-            return self.intern(Region::Return { val: Some(val) });
+            return self.intern(Region::JumpInd { target: val });
         }
         if !self.noted.contains(&(DiagnosticKind::IndirectUnresolved, addr)) {
             self.push_diagnostic(Diagnostic {

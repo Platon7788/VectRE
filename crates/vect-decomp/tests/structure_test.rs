@@ -73,7 +73,8 @@ fn cmp_jz_is_an_if_not_two_gotos() {
     agree_eax_eight(&ssa, &high, &p.value);
 }
 
-/// `leave: Some(addr)` — не молчаливый `Return { val: None }`; Stop как у High.
+/// `leave: Some(addr)` — переход `JumpInd` на адрес, не `Return` (ни
+/// молчаливый, ни `return <адрес>;` в C); Stop как у High.
 #[test]
 fn leave_is_not_a_silent_return() {
     const LEAVE: u64 = ORIGIN + 0x100;
@@ -104,10 +105,15 @@ fn leave_is_not_a_silent_return() {
         p.value
     );
     assert!(
-        has_kind(&p.value, |r| matches!(r, Region::Return { val: Some(v) } if *v == dest)),
-        "leave с Const адреса — Return {{ Some }}: {:?}",
+        has_kind(&p.value, |r| matches!(r, Region::JumpInd { target } if *target == dest)),
+        "leave с Const адреса — JumpInd: {:?}",
         p.value
     );
+    assert!(!has_kind(&p.value, |r| matches!(r, Region::Return { .. })), "{:?}", p.value);
+    let abi = Abi::for_bits(64);
+    let c = vect_decomp::emit_c(&high, &p.value, &Signature::bottom(&abi), ORIGIN, 64, None);
+    assert!(c.text.contains(&format!("goto *({LEAVE});")), "{}", c.text);
+    assert!(!c.text.contains("return"), "{}", c.text);
 
     let st = &states()[0];
     let mut m_high = seed_machine(st, 64, None);

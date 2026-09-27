@@ -221,3 +221,33 @@ fn a_void_tail_jump_calls_then_returns() {
     assert!(d.text.contains("((void (*)())("), "{}", d.text);
     assert!(d.text.contains("))(); return;"), "{}", d.text);
 }
+
+/// Прямой `jmp` на адрес вне функции (блока там нет) — уход `leave`, не
+/// `Return`: ни значения возврата у выхода из SSA, ни `return <адрес>;` в
+/// C; модель C уходит туда же, что SSA.
+#[test]
+fn a_direct_jump_out_of_the_function_is_a_leave_not_a_return() {
+    const FAR: u64 = common::ORIGIN + 0x10_0000;
+    let ssa = build(64, |a| {
+        a.mov(eax, 7u32)?;
+        a.jmp(FAR)
+    });
+    let (high, st, sig) = pipeline(&ssa, 64, None);
+    let stmts: Vec<&Stmt> = high.blocks.iter().flat_map(|b| &b.stmts).collect();
+    assert!(!stmts.iter().any(|s| matches!(s, Stmt::Return { .. })), "{stmts:#?}");
+    assert!(
+        stmts.iter().any(|s| matches!(s, Stmt::Branch { cond: None, leave: Some(FAR), .. })),
+        "{stmts:#?}"
+    );
+    assert!(
+        st.regions.iter().any(|r| matches!(r, Region::JumpInd { .. })),
+        "уход на константу адреса — JumpInd: {st:#?}"
+    );
+    let o = lowered_matches_ssa(&ssa, &high, &st, 64, None);
+    assert!(o.returns.is_empty(), "{:?}", o.returns);
+    assert!(o.diagnostics.is_empty(), "{:?}", o.diagnostics);
+    let d = emit_c(&high, &st, &sig, ssa.entry_addr, 64, None);
+    assert!(d.diagnostics.is_empty(), "{:?}\n{}", d.diagnostics, d.text);
+    assert!(d.text.contains(&format!("goto *({FAR});")), "{}", d.text);
+    assert!(!d.text.contains("return"), "{}", d.text);
+}

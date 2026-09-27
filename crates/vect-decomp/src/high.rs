@@ -1032,9 +1032,22 @@ impl<'a> Builder<'a> {
                 leave: None,
                 addr: op.addr,
             }),
+            // Прямой `jmp` на адрес вне блоков — уход `leave`, как у условного
+            // перехода, не `Return` (RV-G): выход из SSA ставил в такой блок
+            // значение возврата, печать — `return <адрес>;`, а на адрес конца
+            // функции исполнитель уходил `Left`, где SSA даёт `Exit`. Константа
+            // адреса — в арене: дерево строит по ней `JumpInd`.
             None if cond.is_none() => {
-                let val = op.inputs.first().map(|o| self.intern_operand(o));
-                self.blocks[bi].stmts.push(Stmt::Return { val, addr: op.addr });
+                if let Some(o) = op.inputs.first() {
+                    self.intern_operand(o);
+                }
+                self.blocks[bi].stmts.push(Stmt::Branch {
+                    cond: None,
+                    taken: self.ssa.blocks[bi].id,
+                    fall: None,
+                    leave: Some(target),
+                    addr: op.addr,
+                });
             }
             None => self.blocks[bi].stmts.push(Stmt::Branch {
                 cond,
