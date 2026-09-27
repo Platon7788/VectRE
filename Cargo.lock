@@ -5383,7 +5383,9 @@ version = "0.1.0"
 dependencies = [
  "iced-x86",
  "object",
+ "prof-alloc",
  "prof-core",
+ "prof-symbols",
  "rdex",
  "remu64",
  "rustc-hash 2.1.3",

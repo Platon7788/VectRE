@@ -266,6 +266,22 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // PR-1: клики декомпиляции по combase под `prof-alloc` — удержанное и
+    // churn по местам выделения (вход BD-11b/d).
+    step(
+        "decompile_clicks_alloc",
+        &[
+            "test",
+            "-p",
+            "vect-db",
+            "--release",
+            "--test",
+            "decompile_clicks_alloc",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // DQ-1/DQ-20: строки и копии напечатанного C на lua.
     step(
         "out_of_ssa_metrics",

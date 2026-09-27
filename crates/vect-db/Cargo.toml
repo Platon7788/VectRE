@@ -46,6 +46,12 @@ object.workspace = true
 remu64.workspace = true
 # Ворота памяти автоанализа (`memory_gate`): частные байты процесса.
 sysinfo.workspace = true
+# Учёт памяти кликов декомпиляции (`decompile_clicks_alloc`, PR-1): свой
+# `#[global_allocator]` только в этом тест-бинарнике, `.prof` в файл (lz4),
+# символы стеков для отчёта.
+prof-alloc.workspace   = true
+prof-core              = { workspace = true, features = ["compress"] }
+prof-symbols.workspace = true
 
 [lints]
 workspace = true

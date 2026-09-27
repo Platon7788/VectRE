@@ -109,6 +109,9 @@ sysinfo = { version = "0.39.6", default-features = false, features = ["system"] 
 prof-core  = { path = "../useful-lib/prof-core", default-features = false, features = ["enabled"] }
 prof-alloc = { path = "../useful-lib/prof-alloc" }
 prof-shm   = { path = "../useful-lib/prof-shm" }
+# Символы стеков `.prof` (PDB): отчёт замера `decompile_clicks_alloc`
+# (`vect-db`, dev) называет места выделений функциями, а не смещениями.
+prof-symbols = { path = "../useful-lib/prof-symbols" }
 egui-prof  = { path = "../egui-custom-mods/egui-prof" }
 # Звуковые сигналы UI (`sound.rs`): только вывод (cpal/WASAPI) и декодер
 # mp3 — ни записи, ни остальных кодеков, ни dither. Файлы вшиты в бинарник.
