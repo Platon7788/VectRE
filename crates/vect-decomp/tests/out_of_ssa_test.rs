@@ -12,7 +12,8 @@ use vect_decomp::DiagnosticKind;
 use vect_decomp::abi::Abi;
 use vect_decomp::high::build_high;
 use vect_decomp::out_of_ssa::{
-    LIVENESS_BITS, OutOfSsa, OutOfSsaLimits, c_semantics, out_of_ssa, out_of_ssa_with,
+    INTERFERENCE_WORK, LIVENESS_BITS, OutOfSsa, OutOfSsaLimits, c_semantics, out_of_ssa,
+    out_of_ssa_with,
 };
 use vect_decomp::{
     Confidence, Signature, Structured, ValueKind, analyze_frame, build_structure, emit_c,
@@ -352,5 +353,47 @@ fn the_slot_model_respects_the_reaching_defs_limit() {
             "{who}: {:?}",
             z.diagnostics
         );
+    }
+}
+
+/// RV-F3: предел работы графа интерференции. Выше — слияния нет (копии как
+/// вставлены, модель C совпадает с SSA), и это названо `BudgetExhausted`,
+/// а не молча (прежде `coalescing_skipped` без диагностики). Удаление
+/// мёртвых и живость — как обычно.
+#[test]
+fn over_the_interference_limit_copies_stay_correct_and_are_named() {
+    let none = OutOfSsaLimits { interference_work: 0, ..OutOfSsaLimits::default() };
+    let cases: [(Asm, &str); 4] = [
+        (swap64, "swap64"),
+        (lost_copy64, "lost copy64"),
+        (rotate3_64, "rotate3_64"),
+        (sum, "sum"),
+    ];
+    for (asm, who) in cases {
+        let o = c_model_matches_ssa_with(asm, who, none);
+        assert!(o.stats.coalescing_skipped && !o.stats.liveness_skipped, "{who}: {:?}", o.stats);
+        let budget: Vec<_> =
+            o.diagnostics.iter().filter(|d| d.kind == DiagnosticKind::BudgetExhausted).collect();
+        assert_eq!(budget.len(), 1, "{who}: {:?}", o.diagnostics);
+        assert!(budget[0].message.contains("интерференции"), "{who}: {}", budget[0].message);
+    }
+}
+
+/// Под пределом интерференции — ответ тот же, что без предела.
+#[test]
+fn under_the_interference_limit_the_output_is_unchanged() {
+    assert_eq!(OutOfSsaLimits::default().interference_work, INTERFERENCE_WORK);
+    for asm in [swap64 as Asm, lost_copy64, rotate3_64, sum] {
+        let ssa = build(64, asm);
+        let (high, st, _) = pipeline(&ssa);
+        let abi = Abi::for_bits(64);
+        let ret = Some(abi.ret_int);
+        let d = out_of_ssa(&high, &st, &abi, ret, ssa.entry_addr);
+        let wide = OutOfSsaLimits { interference_work: u64::MAX, ..OutOfSsaLimits::default() };
+        let e = out_of_ssa_with(&high, &st, &abi, ret, ssa.entry_addr, wide);
+        assert!(!d.stats.coalescing_skipped);
+        assert_eq!(d.high, e.high);
+        assert_eq!(d.diagnostics, e.diagnostics);
+        assert_eq!(d.stats, e.stats);
     }
 }

@@ -129,10 +129,15 @@ use crate::high::{CallTarget, ExprId, ExprKind, HighFunc, Stmt, TypeHint, Var, V
 use crate::signature::ParamLoc;
 use crate::structure::{Region, RegionId, Structured};
 
-/// Предел работы построения графа интерференции (обход живых переменных в
-/// точках определений). Выше — слияние не делается: копии остаются, смысл
-/// тот же.
-const INTERFERENCE_WORK: u64 = 60_000_000;
+/// Предел работы построения графа интерференции по умолчанию (обход живых
+/// связанных переменных в точках определений). Выше — слияние не делается:
+/// копии остаются, смысл тот же, и это названо `BudgetExhausted`.
+///
+/// Замер RV-F3: на корпусе (4 сборки lua, 4339 функций O4-lite) и на
+/// kernel32 + ntdll предел не задет ни разу; наибольшая работа — 78 036
+/// (lua-x64-O2 `0x14002b710`, 8458 переменных × 770 блоков) — в 770 раз ниже.
+/// Предел — страховка от вырожденного графа, а не рабочая граница.
+pub const INTERFERENCE_WORK: u64 = 60_000_000;
 
 /// Глубина подъёма копии ребра через пустые блоки вне дерева ([`Cx::place`]):
 /// держит глубину рекурсии; глубже копия встаёт в сам пустой блок (и
@@ -284,6 +289,9 @@ pub struct OutOfSsaLimits {
     /// остаются φ (их чтение названо `check`), возврат печатается
     /// выражением региона.
     pub reaching_defs: usize,
+    /// Предел работы графа интерференции ([`INTERFERENCE_WORK`]). Выше —
+    /// без слияния копий (удаление мёртвых и проверка чтений — как обычно).
+    pub interference_work: u64,
 }
 
 /// Предел записей достигающих определений по умолчанию: 2^22 — 64 МиБ
@@ -297,7 +305,11 @@ pub const LIVENESS_BITS: u64 = 1 << 28;
 
 impl Default for OutOfSsaLimits {
     fn default() -> Self {
-        OutOfSsaLimits { liveness_bits: LIVENESS_BITS, reaching_defs: REACHING_DEFS }
+        OutOfSsaLimits {
+            liveness_bits: LIVENESS_BITS,
+            reaching_defs: REACHING_DEFS,
+            interference_work: INTERFERENCE_WORK,
+        }
     }
 }
 
@@ -345,7 +357,7 @@ pub fn out_of_ssa_with(
         return cx.finish();
     }
     cx.dce();
-    cx.coalesce();
+    cx.coalesce(limits.interference_work);
     cx.drop_class_copies();
     cx.dce();
     cx.check();
@@ -1376,7 +1388,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn coalesce(&mut self) {
+    fn coalesce(&mut self, work_limit: u64) {
         let n = self.vars.len();
         // Кандидаты — копии, оставшиеся в коде после удаления мёртвых:
         // сначала вставленные выходом из SSA, потом копии самого High.
@@ -1415,8 +1427,18 @@ impl<'a> Cx<'a> {
         }
 
         let values = self.values();
-        let Some(adj) = self.interference(&related, &values) else {
+        let Some(adj) = self.interference(&related, &values, work_limit) else {
+            // Прежде пропуск был молчаливым: текст верен, но не упрощён, и
+            // об этом обязана сказать диагностика, как у остальных пределов.
             self.stats.coalescing_skipped = true;
+            self.diagnostics.push(Diagnostic {
+                kind: DiagnosticKind::BudgetExhausted,
+                addr: self.func_addr,
+                message: format!(
+                    "выход из SSA: работа графа интерференции больше {work_limit}: слияние                      копий не сделано ({} кандидатов), копии остаются как вставлены",
+                    copies.len()
+                ),
+            });
             return;
         };
         let mut adj: Vec<FxHashSet<u32>> = adj;
@@ -1507,7 +1529,12 @@ impl<'a> Cx<'a> {
 
     /// Рёбра интерференции между связанными копиями переменными. `None` —
     /// предел работы.
-    fn interference(&self, related: &BitSet, values: &[u32]) -> Option<Vec<FxHashSet<u32>>> {
+    fn interference(
+        &self,
+        related: &BitSet,
+        values: &[u32],
+        work_limit: u64,
+    ) -> Option<Vec<FxHashSet<u32>>> {
         let n = self.vars.len();
         let (_, live_out) = self.liveness();
         let mut adj: Vec<FxHashSet<u32>> = vec![FxHashSet::default(); n];
@@ -1536,7 +1563,7 @@ impl<'a> Cx<'a> {
                 adj[d.index()].insert(y as u32);
                 adj[y].insert(d.0);
             }
-            *work < INTERFERENCE_WORK
+            *work < work_limit
         };
         for b in 0..=self.nb {
             let mut live = live_out[b].clone();
