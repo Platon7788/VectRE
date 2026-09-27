@@ -83,62 +83,14 @@ pub fn image_map(db: &dyn Db, img: ImageInput) -> ImageMap {
 pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
     let _prof = prof_core::profile_scope!("db::functions", category = "db");
     let image = img.parsed(db);
-    let mut seeds: Vec<u64> = image.exports_slice().iter().map(|e| e.addr).collect();
-    seeds.extend(image.entry_point());
-    // C3: семена из таблиц загрузчика. `GuardCFFunctionTable` перечисляет
-    // все функции с взятым адресом (обычно 600–1000 записей на средний
-    // MSVC-бинарь). TLS-callbacks, SafeSEH и __try/__finally funclet-ы
-    // читает `rdex::pe_seeds` через `Image::seed_entries()`;
-    // discover_functions дедуп берёт на себя. Точки возобновления
-    // (EH-continuation, long-jump-targets, отделённые сегменты C++ EH) —
-    // не начала функций (R7, расхождения 1–2): не сеются
-    // (`SeedKind::starts_a_function`). Код за ними обход находит сам — это
-    // продолжение функции, куда управление приходит и обычным путём.
-    let loader_seeds = || image.seed_entries().iter().filter(|s| s.kind.starts_a_function());
-    seeds.extend(loader_seeds().map(|s| s.addr));
-    // C4: начала функций из `.pdata` — но НЕ фрагменты с `UNW_FLAG_CHAININFO`
-    // (их семя дало бы отдельную функцию вместо продолжения родителя).
-    // `discover_functions` больше не авто-сеет из `bounds`, поэтому этот
-    // extend теперь обязателен. R7 расхождение 4: `BeginAddress` внутри
-    // `int3`-заполнителя сеется с первого байта после него, запись из одного
-    // заполнителя — не сеется вовсе (`pdata_start`, правило rdex); границы
-    // остаются как объявлены. RV-B (2): RVA записи — от базы её модуля
-    // (`Image::module_at`), не от `image.base()`: у дампа это база первого
-    // модуля списка, и записи модулей ниже него прежде молча терялись.
-    seeds.extend(
-        image
-            .function_bounds_slice()
-            .iter()
-            .filter(|b| b.parent.is_none())
-            .filter_map(|b| pdata_seed(image, b)),
-    );
-    // B9b: пользовательские семена «Make function here». В исполняемых
-    // секциях (defense-in-depth: битый `.vectre` не должен уронить
-    // discovery на чтении данных); дедуп берёт на себя `discover_functions`.
-    seeds.extend(img.user_seeds(db).iter().copied().filter(|&addr| image.is_executable(addr)));
-    // ANA-5: семена-эвристики (слоты таблиц указателей) — только через
-    // проверку кода в discovery, если адреса нет ни в одном доверенном
-    // источнике выше.
-    let mut checked: Vec<u64> =
-        loader_seeds().filter(|s| s.kind.needs_code_check()).map(|s| s.addr).collect();
-    if !checked.is_empty() {
-        // `seed_entries` без дублей по адресу, так что адрес семени-эвристики
-        // встречается в `seeds` ещё раз, только если его назвал доверенный
-        // источник (экспорт, вход, `.pdata`, пользователь).
-        checked.sort_unstable();
-        let mut hits: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
-        for a in seeds.iter().filter(|a| checked.binary_search(a).is_ok()) {
-            *hits.entry(*a).or_default() += 1;
-        }
-        checked.retain(|a| hits.get(a).copied().unwrap_or(0) <= 1);
-        checked.dedup();
-    }
+    let sets = seed_sets(db, img);
+    let seeds = sets.trusted();
     let dis = disassembler(image.bits());
     let found = discover_functions_cancellable(
         &PageSource::new(db, img),
         &dis,
         &seeds,
-        &checked,
+        &sets.checked,
         function_bounds(db, img),
     );
     match found {
@@ -151,6 +103,100 @@ pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
             std::panic::resume_unwind(Box::new(salsa::Cancelled::Local))
         }
     }
+}
+
+/// Семена обнаружения [`functions`] по источникам. Доверенные — в порядке,
+/// в каком они идут в `discover_functions` ([`Self::trusted`]); `checked` —
+/// семена-эвристики, которые обход пропускает только через проверку кода.
+/// Раскладка найденных функций по источникам в отчёте LOG-1
+/// ([`crate::discovery_sources`]) берёт те же списки.
+pub(crate) struct SeedSets {
+    pub(crate) exports: Vec<u64>,
+    pub(crate) entry: Option<u64>,
+    /// Таблицы загрузчика, начинающие функцию (в том числе эвристики — они
+    /// и в `checked`).
+    pub(crate) loader: Vec<u64>,
+    /// Эвристики среди `loader` (слоты таблиц указателей).
+    pub(crate) pointers: Vec<u64>,
+    pub(crate) pdata: Vec<u64>,
+    pub(crate) user: Vec<u64>,
+    pub(crate) checked: Vec<u64>,
+}
+
+impl SeedSets {
+    /// Доверенные семена одним списком — экспорты, вход, загрузчик, `.pdata`,
+    /// пользователь.
+    pub(crate) fn trusted(&self) -> Vec<u64> {
+        let mut seeds = Vec::with_capacity(
+            self.exports.len() + 1 + self.loader.len() + self.pdata.len() + self.user.len(),
+        );
+        seeds.extend_from_slice(&self.exports);
+        seeds.extend(self.entry);
+        seeds.extend_from_slice(&self.loader);
+        seeds.extend_from_slice(&self.pdata);
+        seeds.extend_from_slice(&self.user);
+        seeds
+    }
+}
+
+/// Семена [`functions`] образа (не запрос: читает только входы и
+/// [`function_bounds`], дешевле обхода на порядки).
+pub(crate) fn seed_sets(db: &dyn Db, img: ImageInput) -> SeedSets {
+    let image = img.parsed(db);
+    let exports: Vec<u64> = image.exports_slice().iter().map(|e| e.addr).collect();
+    let entry = image.entry_point();
+    // C3: семена из таблиц загрузчика. `GuardCFFunctionTable` перечисляет
+    // все функции с взятым адресом (обычно 600–1000 записей на средний
+    // MSVC-бинарь). TLS-callbacks, SafeSEH и __try/__finally funclet-ы
+    // читает `rdex::pe_seeds` через `Image::seed_entries()`;
+    // discover_functions дедуп берёт на себя. Точки возобновления
+    // (EH-continuation, long-jump-targets, отделённые сегменты C++ EH) —
+    // не начала функций (R7, расхождения 1–2): не сеются
+    // (`SeedKind::starts_a_function`). Код за ними обход находит сам — это
+    // продолжение функции, куда управление приходит и обычным путём.
+    let loader_seeds = || image.seed_entries().iter().filter(|s| s.kind.starts_a_function());
+    let loader: Vec<u64> = loader_seeds().map(|s| s.addr).collect();
+    // C4: начала функций из `.pdata` — но НЕ фрагменты с `UNW_FLAG_CHAININFO`
+    // (их семя дало бы отдельную функцию вместо продолжения родителя).
+    // `discover_functions` больше не авто-сеет из `bounds`, поэтому этот
+    // extend теперь обязателен. R7 расхождение 4: `BeginAddress` внутри
+    // `int3`-заполнителя сеется с первого байта после него, запись из одного
+    // заполнителя — не сеется вовсе (`pdata_start`, правило rdex); границы
+    // остаются как объявлены. RV-B (2): RVA записи — от базы её модуля
+    // (`Image::module_at`), не от `image.base()`: у дампа это база первого
+    // модуля списка, и записи модулей ниже него прежде молча терялись.
+    let pdata: Vec<u64> = image
+        .function_bounds_slice()
+        .iter()
+        .filter(|b| b.parent.is_none())
+        .filter_map(|b| pdata_seed(image, b))
+        .collect();
+    // B9b: пользовательские семена «Make function here». В исполняемых
+    // секциях (defense-in-depth: битый `.vectre` не должен уронить
+    // discovery на чтении данных); дедуп берёт на себя `discover_functions`.
+    let user: Vec<u64> =
+        img.user_seeds(db).iter().copied().filter(|&addr| image.is_executable(addr)).collect();
+    // ANA-5: семена-эвристики (слоты таблиц указателей) — только через
+    // проверку кода в discovery, если адреса нет ни в одном доверенном
+    // источнике выше.
+    let pointers: Vec<u64> =
+        loader_seeds().filter(|s| s.kind.needs_code_check()).map(|s| s.addr).collect();
+    let mut sets = SeedSets { exports, entry, loader, pointers, pdata, user, checked: Vec::new() };
+    let mut checked = sets.pointers.clone();
+    if !checked.is_empty() {
+        // `seed_entries` без дублей по адресу, так что адрес семени-эвристики
+        // встречается в доверенных семенах ещё раз, только если его назвал
+        // доверенный источник (экспорт, вход, `.pdata`, пользователь).
+        checked.sort_unstable();
+        let mut hits: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+        for a in sets.trusted().iter().filter(|a| checked.binary_search(a).is_ok()) {
+            *hits.entry(*a).or_default() += 1;
+        }
+        checked.retain(|a| hits.get(a).copied().unwrap_or(0) <= 1);
+        checked.dedup();
+    }
+    sets.checked = checked;
+    sets
 }
 
 /// Сколько байт записи `.pdata` смотрит [`pdata_seed`]: заполнитель у rdex —

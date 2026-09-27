@@ -35,6 +35,9 @@ sha2.workspace          = true
 # декомпиляции). Без установленного и включённого профайлера (CLI, MCP,
 # ворота) зона — одна relaxed-загрузка, аргументы не вычисляются.
 prof-core.workspace     = true
+# LOG-1: факты образа для отчёта о времени анализа (`open_stats`,
+# `discovery_sources`) — типы отчёта общие у UI, CLI и сервера.
+vect-perf.workspace     = true
 
 [dev-dependencies]
 # Тест листинга сверяет его с текстом `vect_print::vir`: `vect-print` зависит

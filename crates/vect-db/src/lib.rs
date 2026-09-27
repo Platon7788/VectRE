@@ -131,6 +131,7 @@ mod listing_query;
 mod names_query;
 pub mod oracle;
 mod pages;
+mod perf_facts;
 pub mod queries;
 mod search;
 mod ssa_census_query;
@@ -162,6 +163,7 @@ pub use names_query::{
     rdex_names,
 };
 pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, patch};
+pub use perf_facts::{discovery_sources, open_stats};
 pub use search::{
     HitKind, MAX_HITS, SearchError, SearchHit, SearchMode, SearchOptions, SearchQuery, search,
     search_with,

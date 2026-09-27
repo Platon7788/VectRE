@@ -184,3 +184,24 @@ fn a_function_is_interned_by_its_entry() {
         assert_eq!(Function::new(&db, entry).entry(&db), entry, "{path}");
     });
 }
+
+/// LOG-1: раскладка найденных функций по источникам — разбиение: сумма рядов
+/// равна числу функций; у 64-битного notepad большинство названо `.pdata`,
+/// вход — одна функция; `open_stats` видит PE.
+#[test]
+fn discovery_sources_partition_the_found_functions() {
+    each_image(|path, db, img| {
+        let found = functions(&db, img).len();
+        let s = vect_db::discovery_sources(&db, img);
+        assert_eq!(s.total(), found, "{path}: {s:?}");
+        assert!(s.entry <= 1, "{path}: {s:?}");
+        let image = img.parsed(&db);
+        if image.bits() == 64 {
+            assert!(s.pdata > found / 2, "{path}: {s:?}");
+        }
+        let o = vect_db::open_stats(image);
+        assert_eq!(o.kind, vect_perf::ImageKind::Pe);
+        assert_eq!((o.bits, o.modules, o.disk_modules), (image.bits(), 1, 0));
+        assert_eq!(o.sections, image.sections().len());
+    });
+}
