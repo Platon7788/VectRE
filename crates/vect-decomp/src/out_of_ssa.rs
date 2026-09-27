@@ -1496,37 +1496,13 @@ impl<'a> Cx<'a> {
     /// **и** разные значения). Нужна копиям двух φ из одного
     /// предшественника (`M_loop = x; M_exit = x` в конце защёлки цикла):
     /// простая ценностная проверка ниже видит только переменные с одним
-    /// определением. Ответ — номер инструкции → двойники.
-    fn same_value_twins(&self, b: usize) -> FxHashMap<usize, Vec<VarId>> {
-        let mut out: FxHashMap<usize, Vec<VarId>> = FxHashMap::default();
-        // Источник → назначения копий из него, ещё держащие его значение.
-        let mut holders: FxHashMap<VarId, Vec<VarId>> = FxHashMap::default();
-        // Назначение → источник, из которого оно скопировано.
-        let mut src_of: FxHashMap<VarId, VarId> = FxHashMap::default();
-        for (k, &ins) in self.code[b].iter().enumerate() {
-            let Some(d) = self.ins_def(b, ins) else { continue };
-            // Старое значение `d` ушло: `d` больше не двойник, а копии из `d`
-            // больше не держат значение `d`.
-            if let Some(s) = src_of.remove(&d)
-                && let Some(list) = holders.get_mut(&s)
-            {
-                list.retain(|&x| x != d);
-            }
-            if let Some(list) = holders.remove(&d) {
-                for x in list {
-                    src_of.remove(&x);
-                }
-            }
-            if let Some((_, s)) = self.as_copy(b, ins).filter(|&(_, s)| s != d) {
-                let list = holders.entry(s).or_default();
-                if !list.is_empty() {
-                    out.insert(k, list.clone());
-                }
-                list.push(d);
-                src_of.insert(d, s);
-            }
-        }
-        out
+    /// определением. Ответ — [`Twins`]: вопрос «двойник ли `y` у
+    /// инструкции `k`» без списков на каждую инструкцию.
+    fn same_value_twins(&self, b: usize) -> Twins {
+        Twins::build(self.code[b].iter().enumerate().filter_map(|(k, &ins)| {
+            let d = self.ins_def(b, ins)?;
+            Some((k, d, self.as_copy(b, ins).map(|(_, s)| s)))
+        }))
     }
 
     /// Рёбра интерференции между связанными копиями переменными. `None` —
@@ -1541,7 +1517,7 @@ impl<'a> Cx<'a> {
                        live: &BitSet,
                        d: VarId,
                        except: Option<VarId>,
-                       twins: &[VarId],
+                       twins: Option<(&Twins, usize)>,
                        work: &mut u64|
          -> bool {
             if !related.contains(d.index()) {
@@ -1552,7 +1528,9 @@ impl<'a> Cx<'a> {
                 if y == d.index() || Some(y) == except.map(|e| e.index()) {
                     continue;
                 }
-                if values[y] == values[d.index()] || twins.contains(&VarId(y as u32)) {
+                if values[y] == values[d.index()]
+                    || twins.is_some_and(|(t, k)| t.is_twin(k, VarId(y as u32)))
+                {
                     continue;
                 }
                 adj[d.index()].insert(y as u32);
@@ -1566,8 +1544,7 @@ impl<'a> Cx<'a> {
             for (k, &ins) in self.code[b].iter().enumerate().rev() {
                 if let Some(d) = self.ins_def(b, ins) {
                     let except = self.as_copy(b, ins).map(|(_, s)| s);
-                    let tw = twins.get(&k).map_or(&[][..], Vec::as_slice);
-                    if !add_def(&mut adj, &live, d, except, tw, &mut work) {
+                    if !add_def(&mut adj, &live, d, except, Some((&twins, k)), &mut work) {
                         return None;
                     }
                     live.remove(d.index());
@@ -1581,7 +1558,7 @@ impl<'a> Cx<'a> {
             if b == self.nb {
                 // Параметры определены в начале функции.
                 for (i, p) in self.param.iter().enumerate() {
-                    if *p && !add_def(&mut adj, &live, VarId(i as u32), None, &[], &mut work) {
+                    if *p && !add_def(&mut adj, &live, VarId(i as u32), None, None, &mut work) {
                         return None;
                     }
                 }
@@ -2610,6 +2587,76 @@ fn last_leaf(st: &Structured, mut id: RegionId) -> Option<BlockId> {
 }
 
 // ── Битовое множество ──────────────────────────────────────────────────────
+
+/// Двойники одного блока ([`Cx::same_value_twins`]): кто в точке
+/// определения держит то же значение, что и назначение копии.
+///
+/// Прежде ответ был списком на каждую копию — клоном списка держателей
+/// источника, O(k²) при k копиях из одного источника в блоке. Теперь
+/// держатели одного значения — «группа» (источник до его переопределения),
+/// у переменной — её членства по времени, и вопрос решается двоичным
+/// поиском по членствам этой переменной. Ответы те же.
+#[derive(Default)]
+struct Twins {
+    /// Инструкция-копия → группа значения её источника в этот момент.
+    at: FxHashMap<usize, u32>,
+    /// Переменная → членства по возрастанию входа: (вход, выход, группа).
+    /// Членства одной переменной во времени не пересекаются.
+    member: FxHashMap<VarId, Vec<(usize, usize, u32)>>,
+}
+
+impl Twins {
+    /// По определениям блока по порядку: (номер инструкции, назначение,
+    /// источник копии).
+    fn build(defs: impl Iterator<Item = (usize, VarId, Option<VarId>)>) -> Twins {
+        let mut t = Twins::default();
+        // Источник → текущая группа; группа → её члены (в порядке входа).
+        let mut group_of: FxHashMap<VarId, u32> = FxHashMap::default();
+        let mut members: Vec<Vec<VarId>> = Vec::new();
+        for (k, d, src) in defs {
+            // Старое значение `d` ушло: `d` больше не двойник…
+            if let Some(last) = t.member.get_mut(&d).and_then(|m| m.last_mut())
+                && last.1 == usize::MAX
+            {
+                last.1 = k;
+            }
+            // …а копии из `d` больше не держат значение `d`.
+            if let Some(g) = group_of.remove(&d) {
+                for &x in &members[g as usize] {
+                    if let Some(last) = t.member.get_mut(&x).and_then(|m| m.last_mut())
+                        && last.2 == g
+                        && last.1 == usize::MAX
+                    {
+                        last.1 = k;
+                    }
+                }
+            }
+            if let Some(s) = src.filter(|&s| s != d) {
+                let g = *group_of.entry(s).or_insert_with(|| {
+                    members.push(Vec::new());
+                    (members.len() - 1) as u32
+                });
+                t.at.insert(k, g);
+                members[g as usize].push(d);
+                t.member.entry(d).or_default().push((k, usize::MAX, g));
+            }
+        }
+        t
+    }
+
+    /// Держит ли `y` в точке инструкции `k` то же значение, что назначение
+    /// копии `k` (и не само назначение).
+    fn is_twin(&self, k: usize, y: VarId) -> bool {
+        let (Some(&g), Some(m)) = (self.at.get(&k), self.member.get(&y)) else {
+            return false;
+        };
+        let i = m.partition_point(|&(join, _, _)| join < k);
+        i > 0 && {
+            let (_, leave, gy) = m[i - 1];
+            gy == g && leave > k
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BitSet {

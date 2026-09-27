@@ -365,3 +365,77 @@ fn random_small_graphs_place_like_the_all_paths_walk() {
     // Выборка покрывает оба исхода.
     assert!(lowered > 300 && refused > 100, "lowered {lowered}, refused {refused}");
 }
+
+/// Прежний `same_value_twins` (до RV-F3): список двойников на каждую
+/// копию — клоном списка держателей источника.
+fn twins_by_lists(defs: &[(usize, VarId, Option<VarId>)]) -> FxHashMap<usize, Vec<VarId>> {
+    let mut out: FxHashMap<usize, Vec<VarId>> = FxHashMap::default();
+    let mut holders: FxHashMap<VarId, Vec<VarId>> = FxHashMap::default();
+    let mut src_of: FxHashMap<VarId, VarId> = FxHashMap::default();
+    for &(k, d, src) in defs {
+        if let Some(s) = src_of.remove(&d)
+            && let Some(list) = holders.get_mut(&s)
+        {
+            list.retain(|&x| x != d);
+        }
+        if let Some(list) = holders.remove(&d) {
+            for x in list {
+                src_of.remove(&x);
+            }
+        }
+        if let Some(s) = src.filter(|&s| s != d) {
+            let list = holders.entry(s).or_default();
+            if !list.is_empty() {
+                out.insert(k, list.clone());
+            }
+            list.push(d);
+            src_of.insert(d, s);
+        }
+    }
+    out
+}
+
+#[test]
+fn twins_answer_like_the_per_copy_lists() {
+    let mut rng = Lcg(0x7717_5f3);
+    for round in 0..4000 {
+        let vars = 2 + rng.below(8) as u32;
+        let len = rng.below(40) as usize;
+        let mut defs = Vec::new();
+        for k in 0..len {
+            // Не каждая инструкция пишет переменную.
+            if rng.chance(15) {
+                continue;
+            }
+            let d = VarId(rng.below(u64::from(vars)) as u32);
+            let src = rng.chance(70).then(|| VarId(rng.below(u64::from(vars)) as u32));
+            defs.push((k, d, src));
+        }
+        let lists = twins_by_lists(&defs);
+        let twins = Twins::build(defs.iter().copied());
+        for &(k, _, _) in &defs {
+            for y in 0..vars {
+                let y = VarId(y);
+                let want = lists.get(&k).is_some_and(|l| l.contains(&y));
+                assert_eq!(twins.is_twin(k, y), want, "round {round}, k {k}, y {y:?}: {defs:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn many_copies_of_one_source_build_in_linear_time() {
+    // 200 000 копий из одного источника в одном блоке: списками это 2·10^10
+    // клонированных элементов.
+    let n = 200_000usize;
+    let src = VarId(0);
+    let defs = (0..n).map(|k| (k, VarId(k as u32 + 1), Some(src)));
+    let started = std::time::Instant::now();
+    let twins = Twins::build(defs);
+    assert!(twins.is_twin(n - 1, VarId(1)));
+    assert!(twins.is_twin(n - 1, VarId(n as u32 - 1)));
+    assert!(!twins.is_twin(n - 1, VarId(n as u32)), "назначение не двойник самому себе");
+    assert!(!twins.is_twin(0, VarId(1)));
+    // Страховка от зависания, не замер: линейный проход — миллисекунды.
+    assert!(started.elapsed().as_secs() < 60);
+}
