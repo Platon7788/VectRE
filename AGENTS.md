@@ -73,7 +73,10 @@ F11 in the GUI opens the profiler window (recording while open);
 accounting (leaks / churn), `vectre --prof run.prof <cmd>` profiles a CLI
 run. New hot code: `let _prof = prof_core::profile_scope!("area::what");`
 at query / job granularity; contended locks — `prof_core::sync`. Details and
-overhead numbers: [docs/profiling.md](docs/profiling.md).
+overhead numbers: [docs/profiling.md](docs/profiling.md). How long a whole
+analysis took (per image and phase, `perf v=1 key=value` with the build):
+`<exe>/logs/perf.log` in the GUI, `vectre --perf <cmd>`, MCP `_meta["vectre/perf"]`
+and the `perf` tool — [docs/perf-log.md](docs/perf-log.md).
 
 ## Conventions
 Learned in this workspace — these came from real corrections, not guesses.

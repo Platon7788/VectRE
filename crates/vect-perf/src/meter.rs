@@ -359,6 +359,37 @@ mod tests {
         assert!(g.cpu().expect("cpu") >= Duration::from_millis(30), "{:?}", g.cpu());
     }
 
+    /// Цена границ фазы (замер, не проверка): `start` + `finish` на поток
+    /// и на пул из восьми потоков, мкс на пару.
+    /// `cargo test -p vect-perf --release -- --ignored --nocapture phase_boundary_cost`
+    #[test]
+    #[ignore = "measurement"]
+    fn phase_boundary_cost() {
+        let pool = Arc::new(ThreadGroup::new());
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let pool = pool.clone();
+                std::thread::spawn(move || pool.register_current())
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("join");
+        }
+        for (name, source) in [("thread", CpuSource::Thread), ("pool of 8", CpuSource::Group(pool))]
+        {
+            const N: u32 = 2_000;
+            let t = Instant::now();
+            for _ in 0..N {
+                let m = PhaseMeter::start(source.clone());
+                std::hint::black_box(m.finish());
+            }
+            eprintln!(
+                "{name}: {:.1} us per phase (start + finish)",
+                t.elapsed().as_secs_f64() * 1e6 / f64::from(N)
+            );
+        }
+    }
+
     #[cfg(all(windows, feature = "measure"))]
     #[test]
     fn the_peak_of_a_phase_sees_a_block_freed_before_its_end() {

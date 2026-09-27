@@ -13,6 +13,12 @@ All four are live path-deps, like `egui-custom-mods`: `useful-lib` must be
 checked out next to `VectRE` and `egui-custom-mods`. Problems found while
 using them go to `../egui-custom-mods/docs/VECTRE-FEEDBACK.md`.
 
+For how long a whole analysis took — per image and phase (open, discovery,
+autoanalyze, census), in the GUI log, the CLI (`--perf`) and the MCP answers —
+see [perf-log.md](perf-log.md) (LOG-1): always on, a few system calls per
+phase, one `perf v=1 key=value` line to compare builds. The profiler below is
+for *where* the time goes.
+
 ## What it costs when nobody looks
 
 The profiler is installed at start-up, switched off (EXT-1, 2026-09-27; it
