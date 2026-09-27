@@ -53,6 +53,13 @@ fn is_named_leftover(bin: &str, func: &str) -> bool {
             | ("lua-x64-O2.exe", "luaX_token2str")
             // rax: не fuel
             | ("lua-x64-O2.exe", "getfield")
+            // Видны с RV-F3 (перепись сверяет их целиком, `ssa_verdict`
+            // стал `Same`). rax: φ в волатильном регистре (rcx входа
+            // luaK_code, слитого хвостом; `p` цикла sweeplist) читается
+            // после вызова — `eval_high` перечитывает её из испорченного
+            // регистра (`refresh_clobbered`), SSA держит значение.
+            | ("lua-x64-O2.exe", "luaK_int")
+            | ("lua-x64-O2.exe", "sweeptolive")
     )
 }
 

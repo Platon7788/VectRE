@@ -310,3 +310,175 @@ fn run_pair(
     let tree_stop = eval_structure(&mut m_tree, tree, high, ssa.entry_addr, ssa.end);
     (high_stop, tree_stop, m_high, m_tree)
 }
+
+/// RV-F3 (lua_tolstring x64-Od): рука `switch` из нескольких блоков (`if`
+/// внутри) падает последним блоком в тело следующей руки. Проверка «падает
+/// ли рука» смотрела только на голову руки (у неё два преемника) и ставила
+/// `break` — дерево и C уходили за `switch` мимо тела `case 4`.
+#[test]
+fn a_multi_block_switch_arm_falls_into_the_next_arm_not_out_of_the_switch() {
+    let ssa = build(64, |a| {
+        let mut c3 = a.create_label();
+        let mut c4 = a.create_label();
+        let mut skip = a.create_label();
+        let mut end = a.create_label();
+        a.mov(edx, 0x10u32)?;
+        a.and(ecx, 1u32)?;
+        a.add(ecx, 3u32)?;
+        a.cmp(ecx, 4u32)?;
+        a.je(c4)?;
+        a.cmp(ecx, 3u32)?;
+        a.je(c3)?;
+        a.mov(edx, 7u32)?;
+        a.jmp(end)?;
+        a.set_label(&mut c3)?;
+        a.test(r8d, r8d)?;
+        a.jz(skip)?;
+        a.add(edx, 1u32)?;
+        a.set_label(&mut skip)?;
+        a.add(edx, 2u32)?;
+        a.set_label(&mut c4)?;
+        a.add(edx, 0x100u32)?;
+        a.set_label(&mut end)?;
+        a.mov(eax, edx)?;
+        a.ret()
+    });
+    let high = from_ssa(&ssa);
+    let p = build_structure(&high, None, None, budget());
+    stmt_coverage(&high, &p.value).unwrap();
+    assert!(has_kind(&p.value, |r| matches!(r, Region::Switch { .. })), "{:?}", p.value);
+    // Оба значения селектора (3 и 4) встречаются на восьми состояниях.
+    let sels: std::collections::BTreeSet<u64> =
+        states().iter().take(STATES).map(|st| (st.gp[1] & 1) + 3).collect();
+    assert_eq!(sels.len(), 2, "{sels:?}");
+    agree_eax_eight(&ssa, &high, &p.value);
+}
+
+/// RV-F3: значения рук цепочки сравнений считаются от базы селектора
+/// (`raw = база − сдвиг`), а `switch` сравнивает первое сравниваемое
+/// выражение. При `add ecx, 3; cmp ecx, 4` руки были `case 1`/`case 0`
+/// при `val = ecx + 3` — дерево на любом селекторе уходило в `default`.
+#[test]
+fn a_compare_chain_on_an_offset_selector_dispatches_by_the_selector_value() {
+    let ssa = build(64, |a| {
+        let mut c3 = a.create_label();
+        let mut c4 = a.create_label();
+        let mut end = a.create_label();
+        a.and(ecx, 1u32)?;
+        a.add(ecx, 3u32)?;
+        a.cmp(ecx, 4u32)?;
+        a.je(c4)?;
+        a.cmp(ecx, 3u32)?;
+        a.je(c3)?;
+        a.mov(eax, 7u32)?;
+        a.jmp(end)?;
+        a.set_label(&mut c3)?;
+        a.mov(eax, 0x30u32)?;
+        a.jmp(end)?;
+        a.set_label(&mut c4)?;
+        a.mov(eax, 0x40u32)?;
+        a.set_label(&mut end)?;
+        a.ret()
+    });
+    let high = from_ssa(&ssa);
+    let p = build_structure(&high, None, None, budget());
+    stmt_coverage(&high, &p.value).unwrap();
+    assert!(has_kind(&p.value, |r| matches!(r, Region::Switch { .. })), "{:?}", p.value);
+    agree_eax_eight(&ssa, &high, &p.value);
+}
+
+/// RV-F3 (luaV_lessthan x64-O2): путь внутри руки `switch` уходит в тело
+/// `default` (`lessthanothers`), остальные пути руки кончаются `return`.
+/// Выход руки по листьям — одно тело `default`, а `return` выхода не даёт;
+/// прежде такой путь печатался пустым `then:` + `break` и падал за `switch`
+/// (дерево — `Exit`, High — `ret`).
+#[test]
+fn a_switch_arm_path_into_the_default_body_runs_the_default() {
+    let ssa = build(64, |a| {
+        let mut c3 = a.create_label();
+        let mut c4 = a.create_label();
+        let mut dflt = a.create_label();
+        let mut dsmall = a.create_label();
+        a.and(ecx, 1u32)?;
+        a.add(ecx, 3u32)?;
+        a.cmp(ecx, 3u32)?;
+        a.je(c3)?;
+        a.cmp(ecx, 4u32)?;
+        a.je(c4)?;
+        a.set_label(&mut dflt)?;
+        a.mov(eax, 7u32)?;
+        a.test(r9b, 1u32)?;
+        a.jz(dsmall)?;
+        a.add(eax, 0x100u32)?;
+        a.set_label(&mut dsmall)?;
+        a.add(eax, 1u32)?;
+        a.ret()?;
+        a.set_label(&mut c3)?;
+        a.test(dl, 1u32)?;
+        a.jz(dflt)?;
+        a.mov(eax, 0x30u32)?;
+        a.ret()?;
+        a.set_label(&mut c4)?;
+        a.test(r8b, 1u32)?;
+        a.jz(dflt)?;
+        a.mov(eax, 0x40u32)?;
+        a.ret()
+    });
+    let high = from_ssa(&ssa);
+    let p = build_structure(&high, None, None, budget());
+    stmt_coverage(&high, &p.value).unwrap();
+    assert!(has_kind(&p.value, |r| matches!(r, Region::Switch { .. })), "{:?}", p.value);
+    // Хотя бы одно состояние идёт из руки в `default`.
+    let into_default = states().iter().take(STATES).any(|st| {
+        let sel = (st.gp[1] & 1) + 3;
+        (sel == 3 && st.gp[2] & 1 == 0) || (sel == 4 && st.gp[8] & 1 == 0)
+    });
+    assert!(into_default, "ни одно из восьми состояний не проходит путь руки в default");
+    agree_eax_eight(&ssa, &high, &p.value);
+}
+
+/// RV-F3 (lua loadFunction x64-O2): `je` за пределы функции без `Const`
+/// адреса в High — `Opaque` из самого блока (`leave_region`). Дерево уже
+/// исполнило лист этого блока; непрозрачный регион входил в блок заново:
+/// φ `eax` перечитывалась из регистра, который блок успел переписать, и
+/// `edx = φ` (там: запись `[a1 + 12]`) получал не то значение.
+#[test]
+fn an_unresolved_leave_does_not_run_its_block_twice() {
+    const FAR: u64 = ORIGIN + 0x10_0000;
+    const EDX: Varnode = Varnode { space: vect_ir::Space::Register, offset: 16, size: 4 };
+    let ssa = build(64, |a| {
+        let mut p2 = a.create_label();
+        let mut b = a.create_label();
+        a.test(cl, 1u32)?;
+        a.jz(p2)?;
+        a.mov(eax, 3u32)?;
+        a.jmp(b)?;
+        a.set_label(&mut p2)?;
+        a.mov(eax, 4u32)?;
+        a.set_label(&mut b)?;
+        a.mov(edx, eax)?;
+        a.mov(eax, 9u32)?;
+        a.test(r8b, 1u32)?;
+        a.je(FAR)?;
+        a.mov(eax, 7u32)?;
+        a.ret()
+    });
+    let high = from_ssa(&ssa);
+    let p = build_structure(&high, None, None, budget());
+    assert!(
+        has_kind(&p.value, |r| matches!(
+            r,
+            Region::Opaque { reason: DiagnosticKind::IndirectUnresolved, .. }
+        )),
+        "{:?}",
+        p.value
+    );
+    let mut stops = Vec::new();
+    for (i, st) in states().iter().take(STATES).enumerate() {
+        let (h, t, m_high, m_tree) = run_pair(&ssa, &high, &p.value, st);
+        assert_eq!(h, t, "состояние #{i}: Stop");
+        assert_eq!(m_high.read(&EDX).unwrap(), m_tree.read(&EDX).unwrap(), "состояние #{i}: EDX");
+        stops.push(t.unwrap());
+    }
+    assert!(stops.contains(&Stop::Left(FAR)), "ни одно состояние не ушло по `je`: {stops:?}");
+}

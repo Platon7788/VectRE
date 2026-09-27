@@ -36,7 +36,7 @@ pub fn eval_structure(
     let Some(root) = st.root else {
         return Ok(if entry == exit { Stop::Exit } else { Stop::Left(entry) });
     };
-    let mut w = Walker { ev: &mut ev, st, high, exit, cur: None, loops: 0 };
+    let mut w = Walker { ev: &mut ev, st, high, exit, cur: None, loops: 0, entered: None };
     match w.region(root)? {
         Flow::Stop(s) => Ok(s),
         Flow::Goto(id) => match w.resume_goto(id)? {
@@ -65,6 +65,9 @@ struct Walker<'e, 'a> {
     cur: Option<BlockId>,
     /// Вложенность While/DoWhile/For: Break из Switch внутри цикла — latch.
     loops: usize,
+    /// Блок High, чей лист (или непрозрачный регион) дерево исполнило
+    /// последним: `Opaque` ухода из него же не входит в него заново.
+    entered: Option<BlockId>,
 }
 
 impl Walker<'_, '_> {
@@ -441,6 +444,7 @@ impl Walker<'_, '_> {
 
     fn eval_leaf(&mut self, block: BlockId) -> Result<Flow, InterpError> {
         self.cur = Some(block);
+        self.entered = Some(block);
         self.ev.exec_leaf(block)?;
         // Блок без преемников и без управляющего оператора кончается
         // вызовом, который не возвращается: дальше поток не идёт — уход на
@@ -519,10 +523,12 @@ impl Walker<'_, '_> {
 
     fn eval_opaque(&mut self, blocks: &[BlockId]) -> Result<Flow, InterpError> {
         self.ev.burn()?;
+        let resume = blocks.first().is_some_and(|&b| self.entered == Some(b));
         if let Some(&b) = blocks.last() {
             self.cur = Some(b);
+            self.entered = Some(b);
         }
-        match self.ev.run_opaque(blocks, self.exit)? {
+        match self.ev.run_opaque(blocks, self.exit, resume)? {
             Some(s) => Ok(Flow::Stop(s)),
             None => Ok(Flow::Fall),
         }

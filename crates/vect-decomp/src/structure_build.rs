@@ -1548,6 +1548,11 @@ impl<'a> Builder<'a> {
         let mut env: FxHashMap<u32, (ExprId, i64)> = FxHashMap::default();
         let mut val: Option<ExprId> = None;
         let mut key: Option<ExprId> = None;
+        // Сдвиг `val` (первого сравниваемого выражения) от базы: значения
+        // `pairs` — в терминах базы (`raw = база − сдвиг`), а `switch`
+        // сравнивает `val`. `add ecx, 3; cmp ecx, 4` давал `case 1` при
+        // `val = ecx + 3` — и дерево всегда уходило в `default`.
+        let mut raw_off = 0i64;
         let mut cur = id;
         let mut default = None;
         let mut guard = 0usize;
@@ -1583,6 +1588,7 @@ impl<'a> Builder<'a> {
                     } else {
                         key = Some(base);
                         val = Some(raw);
+                        raw_off = expr_offset(self.high, raw, &env).1;
                     }
                     chain.push(cur);
                     let equal_taken = matches!(cmp, CmpKind::Eq { .. });
@@ -1603,6 +1609,7 @@ impl<'a> Builder<'a> {
                     } else {
                         key = Some(base);
                         val = Some(raw);
+                        raw_off = expr_offset(self.high, raw, &env).1;
                     }
                     chain.push(cur);
                     let out_is_taken = matches!(cmp, CmpKind::UGt { .. } | CmpKind::UGe { .. });
@@ -1622,6 +1629,11 @@ impl<'a> Builder<'a> {
         let val = val?;
         if default.is_none() {
             default = Some(cur);
+        }
+        if raw_off != 0 {
+            for p in &mut pairs {
+                p.0 = p.0.saturating_sub(raw_off);
+            }
         }
         let (cases, prefixes) = coalesce_arms_prefixed(&chain, pairs);
         if cases.len() + usize::from(default.is_some()) < 2 {
@@ -1815,10 +1827,16 @@ impl<'a> Builder<'a> {
                 let r = self.arm(*body, &body_stop, ctx);
                 // `arm` on a Return in `stop` already inlined the tail; baking
                 // the next case would run that leaf twice.
-                let falls = self.falls_to_next(*body, next) && !region_stops(&self.st, r);
+                // По выходам всего региона руки, не только её головы: рука из
+                // нескольких блоков (`if` внутри) падает в следующую своим
+                // последним блоком (lua_tolstring: case 3 → case 4), и
+                // `break` там уводил за `switch` мимо тела следующей руки.
+                let exit = self.sole_exit(r);
+                let falls = !region_stops(&self.st, r)
+                    && (self.falls_to_next(*body, next) || (next.is_some() && exit == next));
                 let to_default = !falls
                     && default_body.is_some()
-                    && self.unique_succ(*body) == default_body
+                    && (self.unique_succ(*body) == default_body || exit == default_body)
                     && !region_stops(&self.st, r);
                 let r = if falls || to_default {
                     r
@@ -1871,7 +1889,9 @@ impl<'a> Builder<'a> {
                     // typeerror then the shared continuation) must bake that
                     // arm; `stop` would otherwise emit an empty Seq and Exit.
                     let r = if !jump_table
-                        && let Some(succ) = self.unique_succ(d)
+                        && let Some(succ) = self.unique_succ(d).or_else(|| {
+                            (!region_stops(&self.st, r)).then(|| self.sole_exit(r)).flatten()
+                        })
                         && let Some(i) = shape.cases.iter().position(|(_, b)| *b == succ)
                     {
                         self.seq([r, cases[i].1])
@@ -1958,6 +1978,54 @@ impl<'a> Builder<'a> {
         }
         parts.push(body);
         self.seq(parts)
+    }
+
+    /// Единственный блок, в который выходит регион `r`: преемники его
+    /// листьев вне самого региона. `None` — выходов нет, их несколько или
+    /// в регионе есть `goto`/`break`/`continue` (куда уходит такой путь,
+    /// листья не говорят).
+    fn sole_exit(&self, r: RegionId) -> Option<BlockId> {
+        let mut blocks: FxHashSet<BlockId> = FxHashSet::default();
+        let mut stack = vec![r];
+        while let Some(id) = stack.pop() {
+            match self.st.region(id) {
+                Region::Seq(xs) => stack.extend(xs.iter().copied()),
+                Region::If { then, els, .. } => {
+                    stack.push(*then);
+                    stack.extend(*els);
+                }
+                Region::While { body, .. }
+                | Region::DoWhile { body, .. }
+                | Region::For { body, .. } => stack.push(*body),
+                Region::Switch { cases, default, dispatch, .. } => {
+                    stack.extend(cases.iter().map(|&(_, c)| c));
+                    stack.extend(*default);
+                    blocks.extend(*dispatch);
+                }
+                Region::Leaf(b) => {
+                    blocks.insert(*b);
+                }
+                Region::Opaque { blocks: bs, .. } => blocks.extend(bs.iter().copied()),
+                // `return` кончает свой путь и выхода не даёт (цель
+                // `BranchInd`-«возврата» — преемник его листа, он учтён ниже).
+                Region::Return { .. } => {}
+                Region::Break | Region::Continue | Region::Goto(_) => return None,
+            }
+        }
+        let mut exit = None;
+        for &b in &blocks {
+            for &s in self.overlay.succs(b) {
+                if blocks.contains(&s) {
+                    continue;
+                }
+                match exit {
+                    None => exit = Some(s),
+                    Some(e) if e == s => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        exit
     }
 
     fn unique_succ(&self, body: BlockId) -> Option<BlockId> {

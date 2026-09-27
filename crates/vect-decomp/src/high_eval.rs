@@ -151,22 +151,36 @@ impl<'a> Eval<'a> {
     }
 
     /// [`crate::eval_high`] на `blocks` до выхода из множества.
+    ///
+    /// `resume` — первый блок уже исполнен деревом (его лист, затем условие
+    /// `Branch`): продолжить с его операторов управления, не входя в него
+    /// заново — ни φ из регистров, ни повтора присваиваний и записей.
+    /// Так исполняется `Opaque` ухода `leave` без `Const` адреса
+    /// (`leave_region`): это блок, чей лист дерево уже прошло (RV-F3, lua
+    /// loadFunction: запись `[a1 + 12]` исполнялась дважды).
     pub(crate) fn run_opaque(
         &mut self,
         blocks: &[BlockId],
         exit: u64,
+        mut resume: bool,
     ) -> Result<Option<Stop>, InterpError> {
         let allowed: FxHashSet<BlockId> = blocks.iter().copied().collect();
         let Some(mut cur) = blocks.iter().copied().find(|b| self.by_id.contains_key(b)) else {
             return Ok(None);
         };
         loop {
-            self.refresh_unassigned()?;
+            let skip_body = std::mem::take(&mut resume);
+            if !skip_body {
+                self.refresh_unassigned()?;
+            }
             let bi = self.by_id[&cur];
             let end = self.high.blocks[bi].end;
             let stmts = self.high.blocks[bi].stmts.clone();
             let mut taken: Option<BlockId> = None;
             for (si, stmt) in stmts.iter().enumerate() {
+                if skip_body && !matches!(stmt, Stmt::Branch { .. } | Stmt::Return { .. }) {
+                    continue;
+                }
                 if is_control(stmt) {
                     self.burn()?;
                 }

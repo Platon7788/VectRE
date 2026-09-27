@@ -64,17 +64,13 @@ fn is_named_leftover(bin: &str, func: &str) -> bool {
 /// расхождения (`r8`/`rax`/память/исход). Смена регистра — безымянный fail.
 fn named_2pp_spec(bin: &str, func: &str) -> Option<(&'static str, &'static str)> {
     match (bin, func.trim_start_matches('_')) {
-        ("lua-x64-O2.exe", "changedline") => {
-            Some(("changedline r8: extra header leaf / store High did not execute", "r8"))
-        }
-        ("lua-x64-O2.exe", "forstat") => {
-            Some(("forstat память: extra header leaf / store High did not execute", "память"))
-        }
+        // changedline, forstat (x64-O2) сошлись с RV-F3: `Opaque` ухода
+        // `leave` исполнял свой блок второй раз; runargs (x86-Od) сошёлся
+        // ещё раньше.
         ("lua-x86-Od.exe", "luaE_resetthread") => Some((
             "luaE_resetthread память: extra header leaf / store High did not execute",
             "память",
         )),
-        ("lua-x86-Od.exe", "runargs") => Some(("runargs rax: extra header leaf", "rax")),
         _ => None,
     }
 }
@@ -235,6 +231,15 @@ fn named_lua_goto(bin: &str, func: &str) -> Option<LuaGotoClass> {
         ("lua-x86-O2.exe", "os_date") => Some(Cfg),
         ("lua-x86-O2.exe", "str_gsub") => Some(Cfg),
         ("lua-x86-O2.exe", "test_then_block") => Some(Cfg),
+        // Видны с RV-F3: перепись оракула 2 сверяет функцию за указателем
+        // `-1` и за интринсиками, `ssa_verdict` стал `Same`, и функция
+        // впервые попадает в 2″. Те же функции на других сборках — уже в
+        // списке (skipcomment x86, singlevaraux x86-O2, luaH_next x64-Od);
+        // граф приводим, `goto` — предел построителя.
+        ("lua-x64-O2.exe", "skipcomment") => Some(Cfg),
+        ("lua-x64-O2.exe", "singlevaraux") => Some(Cfg),
+        ("lua-x64-O2.exe", "luaH_next") => Some(Cfg),
+        ("lua-x64-Od.exe", "skipcomment") => Some(Cfg),
         _ => None,
     }
 }
@@ -542,12 +547,7 @@ impl Opened {
     }
 }
 
-const NAMED_2PP_PAIRS: &[(&str, &str)] = &[
-    ("lua-x64-O2.exe", "changedline"),
-    ("lua-x64-O2.exe", "forstat"),
-    ("lua-x86-Od.exe", "luaE_resetthread"),
-    ("lua-x86-Od.exe", "runargs"),
-];
+const NAMED_2PP_PAIRS: &[(&str, &str)] = &[("lua-x86-Od.exe", "luaE_resetthread")];
 
 #[test]
 fn named_2pp_pairs_pin_dump_backed_what() {
@@ -578,7 +578,12 @@ fn named_2pp_pairs_pin_dump_backed_what() {
             }
         }
         match hit {
-            None => dumps.push(format!("{bin} {func}: AGREED")),
+            // Именной остаток, который сошёлся, — устаревшая запись: храповик
+            // не должен молча держать место под будущую регрессию.
+            None => {
+                dumps.push(format!("{bin} {func}: AGREED"));
+                fails.push(format!("{bin} {func}: сошёлся — убрать из именного остатка"));
+            }
             Some((i, what, hv, tv)) => {
                 dumps.push(format!("{bin} {func} #{i} {what}: High {hv}, дерево {tv}"));
                 match named_2pp_spec(bin, func) {
