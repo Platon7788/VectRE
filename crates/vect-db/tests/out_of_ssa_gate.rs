@@ -139,20 +139,17 @@ fn compare_one(
     entry: u64,
     end: u64,
 ) -> Verdict {
-    let mut m_ssa = seed_machine(st, bits, image);
-    // Адрес возврата вызывающему: `[SP]` на входе.
-    let abi = Abi::for_bits(bits);
-    let sp = m_ssa.read(&abi.sp).expect("sp") & if bits == 64 { u64::MAX } else { 0xFFFF_FFFF };
-    let ret_addr = m_ssa.read(&Varnode::ram(sp, abi.ptr)).ok();
+    let mut m_ssa = seeded(st, bits, image);
+    let ret_addr = Some(ret_sentinel(bits));
     let stop = m_ssa.run_ssa(ssa, entry, end, FUEL);
     let r_ssa = Run { stop, m: m_ssa };
-    let mut m_c = seed_machine(st, bits, image);
+    let mut m_c = seeded(st, bits, image);
     let stop = eval_structure(&mut m_c, tree, c_model, entry, end);
     let r_c = Run { stop, m: m_c };
     let Some(what) = visible_diff(&r_ssa, &r_c, ret, ret_addr) else {
         return Verdict::Same;
     };
-    let mut m_tree = seed_machine(st, bits, image);
+    let mut m_tree = seeded(st, bits, image);
     let stop = eval_structure(&mut m_tree, tree, high, entry, end);
     let r_tree = Run { stop, m: m_tree };
     match visible_diff(&r_tree, &r_c, ret, ret_addr) {
@@ -161,6 +158,24 @@ fn compare_one(
             Verdict::Diverged(format!("SSA против C: {what}; дерево против C: {vs_tree}"))
         }
     }
+}
+
+/// Адрес возврата вызывающему, записанный в `[SP]` на входе: не адрес
+/// образа и не значение состояний. Без него `[SP]` ленивой памяти — ноль, и
+/// хвостовой переход на регистр, равный нулю в каком-то состоянии, выглядел
+/// возвратом: ворота сверяли `rax`, которого C не хранит (RV-G: `jmp rcx`
+/// в `apply_ptr` fptr, состояние #2).
+fn ret_sentinel(bits: u32) -> u64 {
+    if bits == 64 { 0x0000_7ffe_c0de_0000 } else { 0x7ec0_de00 }
+}
+
+/// Машина состояния `st` с адресом возврата [`ret_sentinel`] в `[SP]`.
+fn seeded(st: &State, bits: u32, image: Option<&vect_analysis::oracle2::ImageMap>) -> Machine {
+    let mut m = seed_machine(st, bits, image);
+    let abi = Abi::for_bits(bits);
+    let sp = m.read(&abi.sp).expect("sp") & if bits == 64 { u64::MAX } else { 0xFFFF_FFFF };
+    m.write(&Varnode::ram(sp, abi.ptr), ret_sentinel(bits)).expect("[SP]");
+    m
 }
 
 fn overlay_diff(a: &Machine, b: &Machine) -> Option<String> {
