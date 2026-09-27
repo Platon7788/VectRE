@@ -5711,6 +5711,7 @@ dependencies = [
  "vect-decomp",
  "vect-disasm",
  "vect-image",
+ "vect-perf",
  "vect-print",
  "vect-project",
  "vect-symbols",

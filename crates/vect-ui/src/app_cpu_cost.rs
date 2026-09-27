@@ -188,6 +188,7 @@ fn child(mode: Mode) {
     let clicks = env_usize(ENV_CLICKS, 100);
     // Как `main`: установка по переменным — до окна и до пула, вне фаз.
     let profiling = Profiling::install(mode.options());
+    vect_perf::set_build_from_env!();
 
     let s0 = Sample::now();
     let mut app = App::new(|| {});
@@ -222,6 +223,14 @@ fn child(mode: Mode) {
     let s3 = Sample::now();
 
     let costs = [s0.until(&s1), s1.until(&s2), s2.until(&s3)];
+    // LOG-1: отчёты прогона (открытие, поиск, автоанализ и — после выхода —
+    // итог вкладки) обеими печатями: пример для docs/perf-log.md.
+    app.shutdown();
+    for r in vect_perf::recent(vect_perf::RECENT_CAPACITY) {
+        eprintln!("perf-line: {}", r.human_line(vect_perf::Lang::Ru));
+        eprintln!("perf-line: {}", r.human_line(vect_perf::Lang::En));
+        eprintln!("perf-line: {}", r.machine_line());
+    }
     let workers = s3.workers.len();
     let counts = profiling.record_counts();
     if std::env::var_os("VECTRE_CPU_TOP_LIVE").is_some() {

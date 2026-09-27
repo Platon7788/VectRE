@@ -141,12 +141,60 @@ struct AutoanalyzeState {
     /// Пауза: очередь и полоса на месте, новые задания не уходят; уже
     /// отправленные дорабатывают.
     paused: bool,
+    /// Задания, вернувшиеся во время паузы: полоса на паузе замирает
+    /// (D2-B5), а продолжение досчитывает их в `done` — иначе прогон,
+    /// поставленный на паузу с работой в полёте, кончался бы на «N−k / N».
+    held: usize,
+    /// LOG-1: замер прогона — `None` у пустого прогона и после отчёта.
+    run: Option<AaRun>,
     /// Persist the function index into the project when this run drains.
     autosave: bool,
     /// Play [`Cue::AutoanalysisComplete`] when this run drains — once per
     /// run: a later settle of the same image (an interactive snapshot after
     /// the run) must not replay it.
     cue: bool,
+}
+
+/// LOG-1: замер прогона автоанализа образа — стена с вычетом пауз, CPU
+/// пула, пик памяти; отказы снимков — отдельно от сделанных.
+#[derive(Debug)]
+struct AaRun {
+    meter: vect_perf::PhaseMeter,
+    image: String,
+    sha: Option<String>,
+    failed: usize,
+}
+
+/// LOG-1: итог вкладки — открытие, поиск, прогоны автоанализа; пишется,
+/// когда вкладку закрывают (или программа выходит), если образ
+/// анализировался.
+#[derive(Debug)]
+struct PerfSession {
+    image: String,
+    sha: Option<String>,
+    started: Instant,
+    stats: vect_perf::SessionStats,
+    peak: Option<u64>,
+}
+
+impl PerfSession {
+    fn add_peak(&mut self, peak: Option<u64>) {
+        self.peak = self.peak.max(peak);
+    }
+
+    fn report(&self, outcome: vect_perf::Outcome) -> Option<vect_perf::PerfReport> {
+        let analysed = self.stats.discovery.is_some() || self.stats.autoanalyze_runs > 0;
+        analysed.then(|| vect_perf::PerfReport {
+            phase: vect_perf::Phase::Session,
+            image: self.image.clone(),
+            sha: self.sha.clone(),
+            outcome,
+            wall: self.started.elapsed(),
+            cpu: None,
+            peak_private: self.peak,
+            detail: vect_perf::Detail::Session(self.stats.clone()),
+        })
+    }
 }
 
 /// Detected sample facts shown after open + autoanalyze offer.
@@ -259,6 +307,8 @@ pub struct App {
     /// гаснет, когда пусты и его очередь, и его часть этого множества — не
     /// на первом же ответе после последней отправки.
     autoanalyze_inflight: HashSet<(u64, u64)>,
+    /// LOG-1: итог вкладки на образ (с первого `LoadFunctions`).
+    perf_sessions: HashMap<u64, PerfSession>,
     /// D2-B3 (аудит 2026-09-23): счётчик открытия образа на `image_id`.
     /// Бампается на каждом `Msg::Opened`. `image_id` = SHA-256 файла,
     /// close+reopen того же файла даёт **тот же** id, но light-снимки
@@ -421,6 +471,7 @@ impl App {
             sample_offer: None,
             autoanalyze: HashMap::new(),
             autoanalyze_inflight: HashSet::new(),
+            perf_sessions: HashMap::new(),
             image_open_gen: HashMap::new(),
             image_epoch: HashMap::new(),
             next_epoch: 0,
@@ -521,6 +572,7 @@ impl App {
     pub(crate) fn tick_background(&mut self) {
         self.poll_worker();
         self.request_missing();
+        self.console_state.autosave_tick(self.settings.application.autosave_logs);
     }
 
     /// One egui frame on the root `Ui`. Returns any chrome action the
@@ -531,6 +583,9 @@ impl App {
             let _prof = prof_core::profile_scope!("app::poll_worker", category = "ui");
             self.poll_worker();
         }
+        // LOG-1: строка отчёта о времени — на языке интерфейса.
+        crate::perf_log::set_locale(self.locale());
+        self.console_state.autosave_tick(self.settings.application.autosave_logs);
         self.poll_dialogs();
         self.flush_settings(false);
         if self.settings_dirty_at.is_some() {
@@ -1065,7 +1120,6 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let autosave_logs = self.settings.application.autosave_logs;
         tool_window(
             "vect_console_v2",
             locale.t(Key::ConsoleTitle),
@@ -1074,7 +1128,7 @@ impl App {
             CONSOLE_WINDOW,
         )
         .show(&ctx, |ui| {
-            crate::console::show(ui, tokens, &mut self.console_state, locale, autosave_logs);
+            crate::console::show(ui, tokens, &mut self.console_state, locale);
         });
     }
 
@@ -3677,6 +3731,22 @@ impl App {
                     self.enqueue_autoanalyze(image_id);
                 }
             }
+            Msg::Perf { image_id, report } => {
+                // Воркер уже опубликовал отчёт; здесь — итог вкладки.
+                if let Some(session) = self.perf_sessions.get_mut(&image_id) {
+                    session.add_peak(report.peak_private);
+                    if report.outcome == vect_perf::Outcome::Completed {
+                        match &report.detail {
+                            vect_perf::Detail::Open(_) => session.stats.open = Some(report.wall),
+                            vect_perf::Detail::Discovery(d) => {
+                                session.stats.discovery = Some(report.wall);
+                                session.stats.functions = Some(d.functions);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             Msg::FunctionIndexSaved { .. } | Msg::Renamed { .. } | Msg::CommentSet { .. } => {
                 // Разобраны в `handle_write_result`.
             }
@@ -3714,7 +3784,7 @@ impl App {
                 self.view.set_snapshot(image_id, rva, snap);
                 if light {
                     // Autoanalyze map fill.
-                    self.autoanalyze_job_returned(image_id, rva);
+                    self.autoanalyze_job_returned(image_id, rva, false);
                 } else {
                     // Interactive full snapshot: it does not drive the strip.
                     self.kick_autoanalyze();
@@ -3736,14 +3806,14 @@ impl App {
                 // visit asks again (F7 in docs/superpowers/plans/2026-09-18-stage-cleanup.md).
                 self.view.clear_snapshot_if_loading(image_id, rva);
                 self.view.clear_full_upgrade_pending(image_id, rva);
-                self.autoanalyze_job_returned(image_id, rva);
+                self.autoanalyze_job_returned(image_id, rva, false);
             }
             Msg::Failed { image_id, rva, err } => {
                 match rva {
                     Some(rva) => {
                         self.view.set_snapshot_failed(image_id, rva, err);
                         // A failure is finished work for the map too.
-                        self.autoanalyze_job_returned(image_id, rva);
+                        self.autoanalyze_job_returned(image_id, rva, true);
                     }
                     None => {
                         self.view.set_functions_failed(image_id, err);
@@ -3890,6 +3960,14 @@ impl App {
     /// бегущий discovery прервать нельзя, он умрёт с процессом).
     /// `false` — пул не остановился за `SHUTDOWN_WAIT`.
     pub(crate) fn shutdown(&mut self) -> bool {
+        // LOG-1: идущие прогоны и итоги открытых вкладок — до остановки пула.
+        let mut sessions: Vec<u64> = self.perf_sessions.keys().copied().collect();
+        sessions.extend(self.autoanalyze.keys().copied());
+        sessions.sort_unstable();
+        sessions.dedup();
+        for image_id in sessions {
+            self.finish_perf_session(image_id, vect_perf::Outcome::AppExit);
+        }
         let dirty: Vec<u64> = self.dirty_tabs.iter().copied().collect();
         for image_id in dirty {
             let _ = self.persist_function_index(image_id);
@@ -3973,8 +4051,16 @@ impl App {
             let path = img.path.clone();
             let pdb = sidecar_pdb_path(&img.path);
             let project = self.view.project_path().map(PathBuf::from);
+            let sha = vect_perf::sha_prefix(&img.sha256);
+            self.perf_sessions.entry(id).or_insert_with(|| PerfSession {
+                image: img.name.clone(),
+                sha: sha.clone(),
+                started: Instant::now(),
+                stats: vect_perf::SessionStats::default(),
+                peak: None,
+            });
             self.view.set_functions_loading(id);
-            self.send_job(Job::LoadFunctions { image_id: id, path, pdb, overlay, project });
+            self.send_job(Job::LoadFunctions { image_id: id, path, pdb, overlay, project, sha });
         }
         if let Some((image_id, addr, rva)) = self.view.needs_snapshot() {
             // Keep a displayable (light) listing on screen while the full
@@ -4109,6 +4195,7 @@ impl App {
     ///
     /// Новое поле «на образ» в `App` обязано чиститься здесь.
     fn forget_image(&mut self, image_id: u64) {
+        self.finish_perf_session(image_id, vect_perf::Outcome::TabClosed);
         self.search_state.forget(image_id);
         if let Some(epoch) = self.image_epoch.remove(&image_id) {
             self.worker.send_tagged(epoch, Job::CloseImage { image_id });
@@ -4204,6 +4291,19 @@ impl App {
             }
         }
         let total = queue.len();
+        // LOG-1: прежний прогон, ещё не кончившийся, — перезапущен.
+        self.finish_autoanalyze_run(image_id, vect_perf::Outcome::Restarted);
+        let run = (total > 0).then(|| {
+            let tab = self.view.images().iter().find(|i| i.image_id == image_id);
+            AaRun {
+                meter: vect_perf::PhaseMeter::start(vect_perf::CpuSource::Group(Arc::clone(
+                    self.worker.pool(),
+                ))),
+                image: tab.map(|t| t.name.clone()).unwrap_or_default(),
+                sha: tab.and_then(|t| vect_perf::sha_prefix(&t.sha256)),
+                failed: 0,
+            }
+        });
         // A fresh run for this image only: other images' jobs stay in flight.
         self.autoanalyze_inflight.retain(|(img, _)| *img != image_id);
         // An empty queue is not a run: nothing to save, nothing to announce.
@@ -4214,6 +4314,8 @@ impl App {
                 total,
                 done: 0,
                 paused: false,
+                held: 0,
+                run,
                 autosave: total > 0,
                 cue: total > 0,
             },
@@ -4344,13 +4446,19 @@ impl App {
     /// бампился на этих возвратах — полоса `autoanalyze N/M` двигалась
     /// после клика Pause, «пауза выглядит как не сработала».
     /// Теперь бампим только когда `!paused` — прогресс замирает мгновенно.
-    fn autoanalyze_job_returned(&mut self, image_id: u64, rva: u64) {
+    fn autoanalyze_job_returned(&mut self, image_id: u64, rva: u64, failed: bool) {
         if self.autoanalyze_inflight.remove(&(image_id, rva))
             && let Some(state) = self.autoanalyze.get_mut(&image_id)
-            && !state.paused
         {
-            state.done = (state.done + 1).min(state.total);
-            self.report_autoanalyze_progress(image_id);
+            if failed && let Some(run) = &mut state.run {
+                run.failed += 1;
+            }
+            if state.paused {
+                state.held += 1;
+            } else {
+                state.done = (state.done + 1).min(state.total);
+                self.report_autoanalyze_progress(image_id);
+            }
         }
         self.kick_autoanalyze();
         self.autoanalyze_settle(image_id);
@@ -4361,9 +4469,68 @@ impl App {
     fn set_autoanalyze_paused(&mut self, image_id: u64, paused: bool) {
         if let Some(state) = self.autoanalyze.get_mut(&image_id) {
             state.paused = paused;
+            if let Some(run) = &mut state.run {
+                if paused {
+                    run.meter.pause();
+                } else {
+                    run.meter.resume();
+                }
+            }
+            if !paused && state.held > 0 {
+                // Вернувшиеся на паузе — сделанная работа (D2-B5 их только
+                // придерживал, чтобы полоса замерла).
+                state.done = (state.done + std::mem::take(&mut state.held)).min(state.total);
+                self.report_autoanalyze_progress(image_id);
+            }
         }
         if !paused {
+            // Досчитанный прогон без работы кончается здесь же (settle).
             self.kick_autoanalyze();
+        }
+    }
+
+    /// LOG-1: отчёт о прогоне автоанализа образа — завершён (очередь и
+    /// полёт пусты) или остановлен (вкладка, выход, новый прогон). Один на
+    /// прогон: замер снимается.
+    fn finish_autoanalyze_run(&mut self, image_id: u64, outcome: vect_perf::Outcome) {
+        let Some(state) = self.autoanalyze.get_mut(&image_id) else { return };
+        let Some(run) = state.run.take() else { return };
+        let m = run.meter.finish();
+        let processed = (state.done + state.held).min(state.total);
+        let failed = run.failed.min(processed);
+        let report = vect_perf::PerfReport::measured(
+            vect_perf::Phase::Autoanalyze,
+            run.image,
+            run.sha,
+            outcome,
+            &m,
+            vect_perf::Detail::Walk(vect_perf::WalkStats {
+                paused: m.paused,
+                done: processed - failed,
+                failed,
+                cancelled: state.total - processed,
+                total: state.total,
+            }),
+        );
+        if let Some(session) = self.perf_sessions.get_mut(&image_id) {
+            session.stats.autoanalyze_runs += 1;
+            session.stats.autoanalyzed += processed;
+            session.stats.autoanalyze_active += report.active();
+            if let Some(cpu) = report.cpu {
+                session.stats.pool_cpu =
+                    Some(session.stats.pool_cpu.unwrap_or_default() + cpu.time);
+            }
+            session.add_peak(report.peak_private);
+        }
+        vect_perf::publish(report);
+    }
+
+    /// LOG-1: итог вкладки — при её закрытии или выходе, если образ
+    /// анализировался; идущий прогон автоанализа пишется первым.
+    fn finish_perf_session(&mut self, image_id: u64, outcome: vect_perf::Outcome) {
+        self.finish_autoanalyze_run(image_id, outcome);
+        if let Some(report) = self.perf_sessions.remove(&image_id).and_then(|s| s.report(outcome)) {
+            vect_perf::publish(report);
         }
     }
 
@@ -4383,6 +4550,10 @@ impl App {
     /// его задания в полёте — и только если полоса сейчас про автоанализ, а
     /// не про загрузку функций или поиск.
     fn autoanalyze_settle(&mut self, image_id: u64) {
+        // Прогон кончился — отчёт, какой бы задачей ни была занята полоса.
+        if !self.aa_active(image_id) {
+            self.finish_autoanalyze_run(image_id, vect_perf::Outcome::Completed);
+        }
         let aa_running = matches!(
             self.image_analysis.get(&image_id).and_then(|s| s.current.as_ref()).map(|c| c.task),
             Some(crate::analysis::AnalysisTask::Snapshot { .. })
@@ -5067,6 +5238,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::ListingChunkFailed { image_id, .. }
         | Msg::ChecksumVerified { image_id, .. }
         | Msg::SeedsUnreadable { image_id, .. }
+        | Msg::Perf { image_id, .. }
         | Msg::Xrefs { image_id, .. } => Some(*image_id),
         Msg::Opened { image_id, .. } => Some(*image_id),
         Msg::OpenedProject { .. }
@@ -5338,6 +5510,185 @@ mod tests {
         (1..=6u64)
             .map(|i| crate::view::FunctionRow::folded(base + i * 0x1000, base, None, None, None))
             .collect()
+    }
+
+    /// LOG-1: отчёты, опубликованные для образа `image` (слушатель процесса
+    /// общий — тесты различают свои по имени образа).
+    struct PerfCapture {
+        seen: Arc<std::sync::Mutex<Vec<vect_perf::PerfReport>>>,
+        id: vect_perf::ListenerId,
+    }
+
+    impl PerfCapture {
+        fn of(image: &'static str) -> Self {
+            let seen: Arc<std::sync::Mutex<Vec<vect_perf::PerfReport>>> = Arc::default();
+            let id = vect_perf::add_listener({
+                let seen = Arc::clone(&seen);
+                move |r: &vect_perf::PerfReport| {
+                    if r.image == image {
+                        seen.lock().unwrap().push(r.clone());
+                    }
+                }
+            });
+            Self { seen, id }
+        }
+
+        fn of_phase(&self, phase: vect_perf::Phase) -> Vec<vect_perf::PerfReport> {
+            self.seen.lock().unwrap().iter().filter(|r| r.phase == phase).cloned().collect()
+        }
+    }
+
+    impl Drop for PerfCapture {
+        fn drop(&mut self) {
+            vect_perf::remove_listener(self.id);
+        }
+    }
+
+    fn walk_of(r: &vect_perf::PerfReport) -> vect_perf::WalkStats {
+        match &r.detail {
+            vect_perf::Detail::Walk(w) => w.clone(),
+            other => panic!("not a walk: {other:?}"),
+        }
+    }
+
+    fn light_reply(app: &mut App, image_id: u64, rva: u64) {
+        app.handle_msg(Msg::Snapshot { image_id, rva, snap: light_snapshot(), open_gen: 0 });
+    }
+
+    /// Прогон автоанализа пишет один отчёт, когда кончается: пауза — отдельно
+    /// от активного времени, отказ снимка — `failed`, а ответы, вернувшиеся
+    /// во время паузы, досчитываются после продолжения (раньше прогон,
+    /// поставленный на паузу с работой в полёте, кончался на «N−k / N»).
+    #[test]
+    fn an_autoanalyze_run_reports_once_with_the_pause_apart_and_replies_held_over_it() {
+        const NAME: &str = "log1-run.exe";
+        let perf = PerfCapture::of(NAME);
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let id = crate::SCRATCH_IMAGE_ID;
+        app.analysis_unlocked.insert(id);
+        app.view.add_scratch(scratch_tab(NAME));
+        app.view.set_functions(id, six_rows(), None);
+        app.enqueue_autoanalyze(id);
+        assert_eq!(inflight_of(&app, id), 4);
+
+        app.set_autoanalyze_paused(id, true);
+        light_reply(&mut app, id, 0x1000);
+        app.handle_msg(Msg::Failed { image_id: id, rva: Some(0x2000), err: "boom".into() });
+        assert_eq!(app.autoanalyze[&id].done, 0, "the strip is frozen while paused (D2-B5)");
+        thread::sleep(Duration::from_millis(40));
+        app.set_autoanalyze_paused(id, false);
+        assert_eq!(app.autoanalyze[&id].done, 2, "replies held over the pause count on resume");
+        assert!(perf.of_phase(vect_perf::Phase::Autoanalyze).is_empty(), "not finished yet");
+
+        for rva in [0x3000, 0x4000, 0x5000, 0x6000] {
+            light_reply(&mut app, id, rva);
+        }
+        assert!(!app.aa_active(id));
+        assert_eq!(app.autoanalyze[&id].done, 6, "the run ends at N / N");
+        let runs = perf.of_phase(vect_perf::Phase::Autoanalyze);
+        assert_eq!(runs.len(), 1, "one report per run: {runs:?}");
+        let r = &runs[0];
+        assert_eq!(r.outcome, vect_perf::Outcome::Completed);
+        let w = walk_of(r);
+        assert_eq!((w.done, w.failed, w.cancelled, w.total), (5, 1, 0, 6));
+        assert!(w.paused >= Duration::from_millis(40), "{w:?}");
+        assert_eq!(r.active(), r.wall - w.paused);
+        assert!(r.machine_line().contains(" outcome=completed "));
+        // Позднее обновление полосы (settle) второго отчёта не пишет.
+        app.autoanalyze_settle(id);
+        assert_eq!(perf.of_phase(vect_perf::Phase::Autoanalyze).len(), 1);
+    }
+
+    /// Вкладка, закрытая посреди прогона, — отчёт `tab_closed` со сделанным
+    /// и оставшимся, затем итог вкладки; новый прогон поверх идущего —
+    /// `restarted`.
+    #[test]
+    fn a_tab_closed_mid_run_reports_the_run_and_the_session() {
+        const NAME: &str = "log1-close.exe";
+        let perf = PerfCapture::of(NAME);
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let id = crate::SCRATCH_IMAGE_ID;
+        app.analysis_unlocked.insert(id);
+        app.view.add_scratch(scratch_tab(NAME));
+        app.view.set_functions(id, six_rows(), None);
+        // Итог вкладки начинается с `LoadFunctions`; открытие и поиск App
+        // узнаёт из `Msg::Perf` воркера.
+        app.perf_sessions.insert(
+            id,
+            PerfSession {
+                image: NAME.into(),
+                sha: None,
+                started: Instant::now(),
+                stats: vect_perf::SessionStats::default(),
+                peak: None,
+            },
+        );
+        let worker_report = |phase, detail| vect_perf::PerfReport {
+            phase,
+            image: NAME.into(),
+            sha: None,
+            outcome: vect_perf::Outcome::Completed,
+            wall: Duration::from_millis(30),
+            cpu: None,
+            peak_private: Some(64 << 20),
+            detail,
+        };
+        app.handle_msg(Msg::Perf {
+            image_id: id,
+            report: Box::new(worker_report(
+                vect_perf::Phase::Open,
+                vect_perf::Detail::Open(vect_perf::OpenStats { file_size: None, parsed: None }),
+            )),
+        });
+        app.handle_msg(Msg::Perf {
+            image_id: id,
+            report: Box::new(worker_report(
+                vect_perf::Phase::Discovery,
+                vect_perf::Detail::Discovery(vect_perf::DiscoveryStats {
+                    functions: 6,
+                    cached: false,
+                    sources: None,
+                }),
+            )),
+        });
+
+        app.enqueue_autoanalyze(id);
+        light_reply(&mut app, id, 0x1000);
+        app.enqueue_autoanalyze(id);
+        let runs = perf.of_phase(vect_perf::Phase::Autoanalyze);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].outcome, vect_perf::Outcome::Restarted);
+        assert_eq!(walk_of(&runs[0]).done, 1);
+
+        // Второй прогон: функции, чьи снимки ещё в полёте у первого, в его
+        // очередь не попали; ответ такого снимка второму не засчитывается.
+        let total = app.autoanalyze[&id].total;
+        assert!(total >= 2, "{total}");
+        light_reply(&mut app, id, 0x1000);
+        light_reply(&mut app, id, 0x2000);
+        app.forget_image(id);
+        let runs = perf.of_phase(vect_perf::Phase::Autoanalyze);
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert_eq!(runs[1].outcome, vect_perf::Outcome::TabClosed);
+        let w = walk_of(&runs[1]);
+        assert_eq!((w.done, w.failed, w.cancelled, w.total), (1, 0, total - 1, total), "{w:?}");
+        assert!(runs[1].human_line(vect_perf::Lang::En).contains("tab closed after"));
+
+        let sessions = perf.of_phase(vect_perf::Phase::Session);
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        let s = &sessions[0];
+        assert_eq!(s.outcome, vect_perf::Outcome::TabClosed);
+        let vect_perf::Detail::Session(st) = &s.detail else { panic!("{s:?}") };
+        assert_eq!(st.open, Some(Duration::from_millis(30)));
+        assert_eq!(st.discovery, Some(Duration::from_millis(30)));
+        assert_eq!(st.functions, Some(6));
+        assert_eq!((st.autoanalyze_runs, st.autoanalyzed), (2, 2));
+        assert!(s.peak_private >= Some(64 << 20));
+        assert!(!app.perf_sessions.contains_key(&id), "the session is forgotten with the tab");
+        app.forget_image(id);
+        assert_eq!(perf.of_phase(vect_perf::Phase::Session).len(), 1, "one summary per tab");
     }
 
     fn inflight_of(app: &App, image_id: u64) -> usize {

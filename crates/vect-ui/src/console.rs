@@ -341,13 +341,7 @@ fn log_columns(locale: Locale) -> [ColumnDef; 4] {
 }
 
 /// Draw the console body (below the shared title strip).
-pub fn show(
-    ui: &mut Ui,
-    tokens: &Tokens,
-    state: &mut ConsoleState,
-    locale: Locale,
-    autosave_logs: bool,
-) {
+pub fn show(ui: &mut Ui, tokens: &Tokens, state: &mut ConsoleState, locale: Locale) {
     let Some(ring) = logs::global_ring() else {
         empty_placeholder(ui, tokens, locale);
         return;
@@ -375,13 +369,8 @@ pub fn show(
         // делала ручная реализация до A14.
         state.table.clear_selection();
     }
-    if autosave_logs {
-        state.tick_autosave(ring);
-    } else {
-        state.autosave_path = None;
-        state.autosave_written_rev = 0;
-        state.autosave = None;
-    }
+    // Автосохранение — не здесь: его тикает App каждый кадр
+    // (`ConsoleState::autosave_tick`), и при закрытой консоли тоже.
 
     if state.filtered.is_empty() {
         empty_placeholder(ui, tokens, locale);
@@ -587,7 +576,23 @@ impl AutosaveWriter {
 }
 
 impl ConsoleState {
-    fn tick_autosave(&mut self, ring: &logs::LogRing) {
+    /// Автосохранение журнала за кадр — открыта консоль или нет (раньше его
+    /// тикал только кадр открытой консоли: при закрытой файл не писался, а
+    /// кольцо на 10 000 строк вытесняло записи до того, как их сохранят).
+    /// Простой — одна атомарная загрузка ревизии.
+    pub(crate) fn autosave_tick(&mut self, enabled: bool) {
+        if !enabled {
+            self.autosave_path = None;
+            self.autosave_written_rev = 0;
+            self.autosave = None;
+            return;
+        }
+        if let Some(ring) = logs::global_ring() {
+            self.tick_autosave(ring, &logs::default_logs_dir());
+        }
+    }
+
+    fn tick_autosave(&mut self, ring: &logs::LogRing, dir: &std::path::Path) {
         if self.autosave_failed {
             return;
         }
@@ -607,8 +612,7 @@ impl ConsoleState {
             return;
         }
         if self.autosave.is_none() {
-            let dir = logs::default_logs_dir();
-            if let Err(err) = std::fs::create_dir_all(&dir) {
+            if let Err(err) = std::fs::create_dir_all(dir) {
                 self.autosave_failed = true;
                 tracing::warn!(error = %err, path = %dir.display(), "cannot create logs dir");
                 return;
@@ -616,18 +620,17 @@ impl ConsoleState {
             let path = dir.join(timestamped_log_name());
             self.autosave = AutosaveWriter::start(path.clone());
             self.autosave_path = Some(path);
-            // Новый файл начинается со всего, что сейчас в снимке.
-            self.autosave_written_rev = rev.saturating_sub(self.cached.len() as u64);
+            // Новый файл начинается со всего, что сейчас в кольце.
+            self.autosave_written_rev = 0;
         }
-        // Ревизия растёт на каждую запись: новых — не больше разницы.
-        let new = usize::try_from(rev.saturating_sub(self.autosave_written_rev))
-            .unwrap_or(usize::MAX)
-            .min(self.cached.len());
-        if new > 0
+        // Новые записи и ревизия — одним снимком кольца: запись, пришедшая
+        // между ними, не теряется и не пишется дважды.
+        let (now, new) = ring.since(self.autosave_written_rev);
+        if !new.is_empty()
             && let Some(w) = &self.autosave
         {
             let mut chunk = String::new();
-            for e in &self.cached[self.cached.len() - new..] {
+            for e in &new {
                 chunk.push_str(&format_entry_line(e));
                 chunk.push('\n');
             }
@@ -635,7 +638,7 @@ impl ConsoleState {
                 self.autosave_failed = true;
             }
         }
-        self.autosave_written_rev = rev;
+        self.autosave_written_rev = now;
     }
 }
 
@@ -708,6 +711,44 @@ mod tests {
         assert!(!f.matches(LogLevel::Info));
         assert!(!f.matches(LogLevel::Debug));
         assert!(!f.matches(LogLevel::Trace));
+    }
+
+    /// Автосохранение пишет журнал, хотя консоль ни разу не открывали:
+    /// тик не зависит от окна, каждая запись — в файле один раз.
+    #[test]
+    fn autosave_writes_without_the_console_window_and_each_entry_once() {
+        let dir = std::env::temp_dir().join(format!("vect-ui-autosave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ring = logs::LogRing::new(100);
+        let line = |i: u64| LogEntry {
+            timestamp_unix_ms: i,
+            level: LogLevel::Info,
+            target: "t".into(),
+            message: format!("entry {i}"),
+        };
+        ring.push_entry(line(1));
+        let mut state = ConsoleState::default();
+        state.tick_autosave(&ring, &dir);
+        ring.push_entry(line(2));
+        ring.push_entry(line(3));
+        state.tick_autosave(&ring, &dir);
+        state.tick_autosave(&ring, &dir);
+        let path = state.autosave_path.clone().expect("autosave file");
+        drop(state); // писатель дописывает и закрывает файл
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let text = loop {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            if text.lines().count() >= 3 || std::time::Instant::now() > deadline {
+                break text;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let got: Vec<&str> = text.lines().collect();
+        assert_eq!(got.len(), 3, "{text}");
+        for (l, want) in got.iter().zip(["entry 1", "entry 2", "entry 3"]) {
+            assert!(l.ends_with(want), "{l}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -818,7 +859,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = ConsoleState::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
-            show(ui, &vect_theme::NXT_DARK, &mut state, Locale::En, false);
+            show(ui, &vect_theme::NXT_DARK, &mut state, Locale::En);
         })
         .drop_without_applying_deltas();
         assert!(state.filtered.is_empty());
@@ -850,7 +891,7 @@ mod tests {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.set_min_size(size);
                 ui.set_max_size(size);
-                show(ui, &vect_theme::NXT_DARK, &mut state, Locale::Ru, false);
+                show(ui, &vect_theme::NXT_DARK, &mut state, Locale::Ru);
             })
             .drop_without_applying_deltas();
         }

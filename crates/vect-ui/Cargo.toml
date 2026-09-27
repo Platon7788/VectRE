@@ -70,6 +70,8 @@ prof-alloc.workspace = true
 egui-prof.workspace  = true
 vect-print.workspace = true
 vect-project.workspace = true
+# LOG-1: отчёт о времени анализа — замер фаз, консоль и `logs/perf.log`.
+vect-perf = { workspace = true, features = ["measure"] }
 vect-image.workspace = true
 vect-types.workspace = true
 rdex.workspace = true
@@ -100,6 +102,8 @@ windows-sys = { workspace = true, features = [
 
 [build-dependencies]
 embed-resource = "3"
+# Коммит сборки в отчёт (`vect_perf::stamp`); без замера Win32.
+vect-perf.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # `VECTRE_PROF_SHM=1`: запись и во внешний `prof-viewer` (разделяемая

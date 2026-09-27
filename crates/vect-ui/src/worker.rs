@@ -41,6 +41,7 @@ use vect_disasm::Flow;
 
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 
+mod perf;
 mod slots;
 use crate::chunk_build::{ChunkCtx, OVERFLOW, walk_chunk};
 use crate::data_items::DataIndex;
@@ -75,6 +76,8 @@ pub(crate) fn analysis_thread(name: impl Into<String>) -> thread::Builder {
 
 pub struct Worker {
     jobs: Arc<JobInbox>,
+    /// LOG-1: потоки пула — их CPU за время автоанализа образа.
+    pool: Arc<vect_perf::ThreadGroup>,
     msgs: Receiver<(u64, Msg)>,
     /// Потоки пула — `shutdown` ждёт их на выходе (UI-C-11 / ENG-7).
     threads: Vec<thread::JoinHandle<()>>,
@@ -128,6 +131,9 @@ pub enum Job {
         overlay: BTreeMap<u64, String>,
         /// When set, try `.vectre` function_index before full discovery.
         project: Option<PathBuf>,
+        /// LOG-1: первые 16 цифр SHA-256 файла (`ImageTab::sha256`) для
+        /// отчёта о времени; `None` — не посчитан.
+        sha: Option<String>,
     },
     /// Persist function index into an open `.vectre` (fire-and-forget).
     PersistFunctionIndex {
@@ -450,6 +456,12 @@ pub enum Msg {
         phase: AnalysisPhase,
         frac: Option<f32>,
         detail: String,
+    },
+    /// LOG-1: фаза образа (открытие, поиск функций) кончилась — отчёт уже
+    /// опубликован воркером; App копит итог вкладки.
+    Perf {
+        image_id: u64,
+        report: Box<vect_perf::PerfReport>,
     },
     /// `.vectre` function_index write finished (ok or logged failure).
     FunctionIndexSaved {
@@ -925,19 +937,25 @@ impl Worker {
         let project =
             ProjectSink { writer: writer.handle(), tx: msg_tx.clone(), wake: Arc::clone(&waker) };
         let mut threads = Vec::with_capacity(n);
+        let pool = Arc::new(vect_perf::ThreadGroup::new());
         for i in 0..n {
+            let group = Arc::clone(&pool);
             let jobs = Arc::clone(&inbox);
             let msgs = msg_tx.clone();
             let opened = Arc::clone(&opened);
             let wake = Arc::clone(&waker);
             let project = project.clone();
             let handle = analysis_thread(format!("vect-ui-worker-{i}"))
-                .spawn(move || run_one(jobs, opened, msgs, project, move || wake()))
+                .spawn(move || {
+                    group.register_current();
+                    run_one(jobs, opened, msgs, project, move || wake())
+                })
                 .unwrap_or_else(|e| panic!("vect-ui worker thread {i}: {e}"));
             threads.push(handle);
         }
         Self {
             jobs: inbox,
+            pool,
             msgs: msg_rx,
             threads,
             writer,
@@ -945,6 +963,11 @@ impl Worker {
             #[cfg(test)]
             opened,
         }
+    }
+
+    /// Потоки пула (LOG-1: CPU пула за время автоанализа).
+    pub(crate) fn pool(&self) -> &Arc<vect_perf::ThreadGroup> {
+        &self.pool
     }
 
     /// Задание без эпохи вкладки (открытие файла, проект, тесты).
@@ -1342,9 +1365,10 @@ fn handle_job(
             );
             Msg::SampleProbed { image_id, probe: SampleProbe::probe(&path) }
         }
-        Job::LoadFunctions { image_id, path, pdb, overlay, project: project_path } => {
+        Job::LoadFunctions { image_id, path, pdb, overlay, project: project_path, sha } => {
             let project_io = project;
             let project = project_path;
+            let perf = perf::Sink::new(image_id, &path, sha, msgs, jobs, wake);
             let task = AnalysisTask::Functions { image_id };
             let epoch = msgs.epoch;
             // UI-C-14: вкладку закрыли, пока задание шло — дальше не
@@ -1428,6 +1452,9 @@ fn handle_job(
                 wake();
             };
             let should_stop = || cancelled() || slot_refused.get();
+            // LOG-1: «поиск» из индекса проекта — чтение индекса и строк,
+            // открытие слота внутри не считается (у него свой отчёт).
+            let mut index_phase = Some(perf.begin(vect_perf::Phase::Discovery));
             let cached = match project.as_ref() {
                 Some(project_path) => try_load_function_index(project_io, project_path, image_id),
                 None => Ok(None),
@@ -1446,9 +1473,22 @@ fn handle_job(
             }
             let cached = match cached {
                 Ok(Some(cached)) => {
-                    let slot = match open_slot(&path, pdb.as_deref(), Arc::clone(&user_seeds)) {
+                    if let Some(g) = &mut index_phase {
+                        g.pause();
+                    }
+                    let slot = perf
+                        .open(&path, || open_slot(&path, pdb.as_deref(), Arc::clone(&user_seeds)));
+                    if let Some(g) = &mut index_phase {
+                        g.resume();
+                    }
+                    let slot = match slot {
                         Ok(s) => s,
-                        Err(err) => return Msg::Failed { image_id, rva: None, err },
+                        Err(err) => {
+                            if let Some(g) = index_phase.take() {
+                                g.discard();
+                            }
+                            return Msg::Failed { image_id, rva: None, err };
+                        }
                     };
                     let facts = vect_db::discovery_facts(&slot.db, slot.img);
                     if cached.facts == facts {
@@ -1468,6 +1508,11 @@ fn handle_job(
                 Cached::Stale(slot) => (None, Some(slot)),
                 Cached::Absent => (None, None),
             };
+            if cached.is_none()
+                && let Some(g) = index_phase.take()
+            {
+                g.discard();
+            }
             let out = if let Some((cached, mut slot, facts)) = cached {
                 slot.epoch = epoch;
                 // Кэш = список функций уже финальный: клон в карте и
@@ -1476,6 +1521,9 @@ fn handle_job(
                 // пути.
                 slot.functions_final.store(true, Ordering::Relaxed);
                 if !opened.insert(jobs, image_id, slot) {
+                    if let Some(g) = index_phase.take() {
+                        g.finish(perf.stopped(), vect_perf::Detail::Discovery(stopped_discovery()));
+                    }
                     return closed_msg();
                 }
                 let _ = msgs.send(Msg::Opened {
@@ -1510,6 +1558,16 @@ fn handle_job(
                         bits: cached.bits,
                     })
                     .collect();
+                if let Some(g) = index_phase.take() {
+                    g.finish(
+                        vect_perf::Outcome::Completed,
+                        vect_perf::Detail::Discovery(vect_perf::DiscoveryStats {
+                            functions: rows.len(),
+                            cached: true,
+                            sources: None,
+                        }),
+                    );
+                }
                 Ok(Loaded { rows, bits: cached.bits, base: cached.base, entry: cached.entry })
             } else {
                 load_functions(
@@ -1520,6 +1578,7 @@ fn handle_job(
                     reopened,
                     task,
                     msgs,
+                    &perf,
                     &mut report,
                     on_slot_open,
                     on_partial,
@@ -3054,6 +3113,7 @@ fn load_functions<F, P, O>(
     opened: Option<Opened>,
     task: AnalysisTask,
     msgs: &Out,
+    perf: &perf::Sink<'_>,
     report: &mut F,
     on_slot_open: O,
     mut on_partial: P,
@@ -3073,7 +3133,7 @@ where
             let size_bit = file_size.map(format_bytes_short).unwrap_or_else(|| "…".to_string());
             report(AnalysisPhase::Reading, Some(0.08), format!("read · {size_bit}"));
             report(AnalysisPhase::Parsing, Some(0.18), format!("PE headers · {size_bit}"));
-            open_slot(path, pdb, user_seeds)?
+            perf.open(path, || open_slot(path, pdb, user_seeds))?
         }
     };
     let parsed = slot.img.parsed(&slot.db);
@@ -3089,10 +3149,16 @@ where
     // Слот со свежим `functions_final=false` (`open_slot`): линейная
     // развёртка (D3) уже может собирать чанки, пока salsa считает discovery.
     on_slot_open(&slot, base, entry);
+    // LOG-1: поиск функций — обход и именование строк.
+    let phase = perf.begin(vect_perf::Phase::Discovery);
+    let stop = |phase: perf::Guard<'_>| {
+        phase.finish(perf.stopped(), vect_perf::Detail::Discovery(stopped_discovery()));
+        Err("image closed while loading".to_owned())
+    };
     // UI-C-14: вкладку закрыли (или слот отдан вкладке новее) — discovery
     // на минуты не запускаем.
     if should_stop() {
-        return Err("image closed while loading".into());
+        return stop(phase);
     }
     report(
         AnalysisPhase::Functions,
@@ -3110,9 +3176,10 @@ where
         vect_db::catch_cancelled(|| functions_of(&slot.db, slot.img).clone())
     });
     if should_stop() {
-        return Err("image closed while loading".into());
+        return stop(phase);
     }
     let Some(found) = found else {
+        phase.finish(perf.stopped(), vect_perf::Detail::Discovery(stopped_discovery()));
         return Err("function discovery was cancelled".into());
     };
     let parsed = slot.img.parsed(&slot.db);
@@ -3139,7 +3206,7 @@ where
         );
         if (i + 1) % PARTIAL_EVERY == 0 {
             if should_stop() {
-                return Err("image closed while loading".into());
+                return stop(phase);
             }
             on_partial(&rows);
             let frac = 0.55 + 0.40 * ((i + 1) as f32 / found.len().max(1) as f32);
@@ -3154,7 +3221,20 @@ where
     // Все клоны слота (в карте воркера, в pending ListingChunk-jobах) видят
     // тот же Arc<AtomicBool>: следующий `build_chunk` пойдёт по полному пути.
     slot.functions_final.store(true, Ordering::Relaxed);
+    phase.finish(
+        vect_perf::Outcome::Completed,
+        vect_perf::Detail::Discovery(vect_perf::DiscoveryStats {
+            functions: rows.len(),
+            cached: false,
+            sources: Some(vect_db::discovery_sources(&slot.db, slot.img)),
+        }),
+    );
     Ok(Loaded { rows, bits, base, entry })
+}
+
+/// Подробности остановленного поиска: ничего не найдено до конца.
+fn stopped_discovery() -> vect_perf::DiscoveryStats {
+    vect_perf::DiscoveryStats { functions: 0, cached: false, sources: None }
 }
 
 /// R8: открыть базу образа в задании. Разбор (таблицы указателей, семена
@@ -3753,6 +3833,7 @@ mod tests {
             pdb: None,
             overlay: BTreeMap::new(),
             project: None,
+            sha: None,
         });
         recv_until(&worker, |m| matches!(m, Msg::Functions { .. })).expect("functions");
         assert!(worker.is_open(id), "LoadFunctions keeps the image open for snapshots and chunks");
@@ -3912,6 +3993,7 @@ mod tests {
                 pdb: None,
                 overlay: BTreeMap::new(),
                 project: None,
+                sha: None,
             },
         );
         std::thread::sleep(full_open / 3);
@@ -3965,6 +4047,7 @@ mod tests {
                 pdb: None,
                 overlay: BTreeMap::new(),
                 project: None,
+                sha: None,
             },
         );
         std::thread::sleep(full_open / 3);
@@ -3995,6 +4078,7 @@ mod tests {
             pdb: None,
             overlay: BTreeMap::new(),
             project: None,
+            sha: None,
         };
         let next = |epoch: u64, want: &dyn Fn(&Msg) -> bool| -> Msg {
             let deadline = Instant::now() + REPLY_BOUND;
@@ -4007,19 +4091,38 @@ mod tests {
             }
         };
         worker.send_tagged(7, load());
+        // LOG-1: отчёт об открытии приходит до `Opened`.
+        let Msg::Perf { report: open, .. } = next(7, &|m| matches!(m, Msg::Perf { .. })) else {
+            unreachable!()
+        };
+        assert_eq!(
+            (open.phase, open.outcome),
+            (vect_perf::Phase::Open, vect_perf::Outcome::Completed)
+        );
         // `Opened` — слот в карте, discovery начинается.
         next(7, &|m| matches!(m, Msg::Opened { .. }));
         worker.send_tagged(7, Job::CloseImage { image_id: id });
         // `ImageClosed` может прийти раньше ответа discovery — ждём оба.
-        let (mut end, mut closed) = (None, false);
+        let (mut end, mut closed, mut perf) = (None, false, Vec::new());
         while end.is_none() || !closed {
             match next(7, &|m| {
-                matches!(m, Msg::Functions { .. } | Msg::Failed { .. } | Msg::ImageClosed { .. })
+                matches!(
+                    m,
+                    Msg::Functions { .. }
+                        | Msg::Failed { .. }
+                        | Msg::ImageClosed { .. }
+                        | Msg::Perf { .. }
+                )
             }) {
                 Msg::ImageClosed { .. } => closed = true,
+                Msg::Perf { report, .. } => perf.push(report),
                 msg => end = Some(msg),
             }
         }
+        // LOG-1: остановленный поиск — отчёт `tab_closed`, без списка.
+        assert_eq!(perf.len(), 1, "{perf:?}");
+        assert_eq!(perf[0].phase, vect_perf::Phase::Discovery);
+        assert_eq!(perf[0].outcome, vect_perf::Outcome::TabClosed, "{:?}", perf[0]);
         assert!(
             matches!(&end, Some(Msg::Failed { err, .. }) if err == "image closed while loading"),
             "a closed tab gets no function list (nothing to persist)"
@@ -4027,12 +4130,32 @@ mod tests {
         assert!(!worker.is_open(id), "the closed epoch leaves no slot");
 
         worker.send_tagged(8, load());
-        let Msg::Functions { rows, .. } = next(8, &|m| matches!(m, Msg::Functions { .. })) else {
-            unreachable!()
+        let mut perf = Vec::new();
+        let rows = loop {
+            match next(8, &|m| matches!(m, Msg::Functions { .. } | Msg::Perf { .. })) {
+                Msg::Functions { rows, .. } => break rows,
+                Msg::Perf { report, .. } => perf.push(report),
+                _ => unreachable!(),
+            }
         };
         let file = std::fs::read(&path).expect("read");
         let (db, img) = vect_db::open(&file).expect("open");
         assert_eq!(rows.len(), functions_of(&db, img).len(), "the reopened tab has the full list");
+        // LOG-1: открытие и полный поиск с раскладкой по источникам.
+        let phases: Vec<_> = perf.iter().map(|r| (r.phase, r.outcome)).collect();
+        assert_eq!(
+            phases,
+            [
+                (vect_perf::Phase::Open, vect_perf::Outcome::Completed),
+                (vect_perf::Phase::Discovery, vect_perf::Outcome::Completed)
+            ]
+        );
+        let vect_perf::Detail::Discovery(d) = &perf[1].detail else { unreachable!() };
+        assert_eq!(d.functions, rows.len());
+        assert_eq!(d.sources.map(|s| s.total()), Some(rows.len()));
+        assert!(
+            perf[1].cpu.is_some_and(|c| c.scope == vect_perf::CpuScope::Thread) || !cfg!(windows)
+        );
     }
 
     #[test]
@@ -4136,6 +4259,7 @@ mod tests {
             pdb: None,
             overlay: BTreeMap::new(),
             project: None,
+            sha: None,
         };
         inbox.push_tagged(5, load(1));
         inbox.push_tagged(5, Job::LoadStrings { image_id: 1 });
@@ -4216,7 +4340,10 @@ mod tests {
             // Тесту важен финальный ответ.
             if matches!(
                 msg,
-                Msg::Progress { .. } | Msg::FunctionsPartial { .. } | Msg::Opened { .. }
+                Msg::Progress { .. }
+                    | Msg::FunctionsPartial { .. }
+                    | Msg::Opened { .. }
+                    | Msg::Perf { .. }
             ) {
                 continue;
             }
@@ -4297,6 +4424,7 @@ mod tests {
             pdb: Some(path.with_extension("pdb")),
             overlay: BTreeMap::new(),
             project: None,
+            sha: None,
         });
         let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
             panic!("LoadFunctions");
@@ -4420,6 +4548,7 @@ mod tests {
             pdb: Some(path.with_extension("pdb")),
             overlay: BTreeMap::new(),
             project: None,
+            sha: None,
         });
         // lua-x64 has hundreds of functions: `FunctionsPartial` comes first.
         let Some(Msg::Functions { rows, .. }) =
@@ -4772,6 +4901,7 @@ mod tests {
             pdb: None,
             overlay: BTreeMap::new(),
             project: Some(project.clone()),
+            sha: None,
         });
         let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
             panic!("LoadFunctions");
@@ -4813,6 +4943,7 @@ mod tests {
             pdb: None,
             overlay: BTreeMap::new(),
             project: Some(project.clone()),
+            sha: None,
         });
         let rows = loop {
             match recv_reply(&worker).expect("functions") {
@@ -4891,6 +5022,7 @@ mod tests {
             pdb: Some(path.with_extension("pdb")),
             overlay: BTreeMap::new(),
             project: None,
+            sha: None,
         });
         let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
             panic!("LoadFunctions");
@@ -4934,6 +5066,7 @@ mod tests {
             pdb: Some(path.with_extension("pdb")),
             overlay: BTreeMap::new(),
             project: None,
+            sha: None,
         });
         let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
             panic!("LoadFunctions");
@@ -4983,6 +5116,7 @@ mod tests {
             pdb: Some(path.with_extension("pdb")),
             overlay: BTreeMap::new(),
             project: None,
+            sha: None,
         });
         let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
             panic!("LoadFunctions");
@@ -5249,6 +5383,7 @@ mod tests {
             pdb: None,
             overlay: BTreeMap::new(),
             project: None,
+            sha: None,
         });
         // Ждём Msg::Functions, чтобы слот был в карте воркера.
         let _ = recv_until(&worker, |m| matches!(m, Msg::Functions { .. })).expect("functions");
@@ -5529,6 +5664,7 @@ mod tests {
             pdb: pdb.clone(),
             overlay: BTreeMap::new(),
             project: None,
+            sha: None,
         });
         let Msg::Functions { rows, .. } =
             recv_until(&worker_sample, |m| matches!(m, Msg::Functions { .. })).expect("functions")
@@ -5567,6 +5703,7 @@ mod tests {
             pdb: pdb.clone(),
             overlay: BTreeMap::new(),
             project: None,
+            sha: None,
         });
         // LoadFunctions прогревает discovery, но не сигнатуры/декомпайл —
         // ровно то же, что до D1 делал первый LoadFunctions в UI.
@@ -5748,6 +5885,7 @@ mod exit_tests {
                 pdb: None,
                 overlay: BTreeMap::new(),
                 project: None,
+                sha: None,
             },
         );
         // Ждать не время, а доклад heartbeat: discovery внутри спуска по

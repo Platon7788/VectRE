@@ -38,6 +38,10 @@ const MIN_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 pub fn run(paths: Vec<std::path::PathBuf>) -> Result<()> {
     crate::panic_hook::install();
     init_tracing();
+    // LOG-1: версия и коммит в машинной строке; отчёты — в консоль и
+    // `logs/perf.log`.
+    vect_perf::set_build_from_env!();
+    crate::perf_log::install();
     // До окна и воркера: `VECTRE_PROF=1` пишет и их запуск.
     let profiling = Profiling::install(ProfOptions::from_env());
     let result = run_inner(paths, profiling);

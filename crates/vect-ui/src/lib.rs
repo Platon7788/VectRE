@@ -32,6 +32,7 @@ mod logs;
 mod nav;
 mod navmap;
 mod panic_hook;
+mod perf_log;
 mod profiling;
 mod project_hub;
 mod project_writer;

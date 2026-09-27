@@ -27,7 +27,7 @@ vect_ui=trace,vect_theme=trace,vect_analysis=trace,vect_db=trace,\
 vect_decomp=trace,vect_deobf=trace,vect_disasm=trace,vect_image=trace,\
 vect_ir=trace,vect_lift=trace,vect_print=trace,vect_project=trace,\
 vect_symbols=trace,vect_types=trace,vect_vir_interp=trace,vect_cli=trace,\
-vect_mcp=trace";
+vect_mcp=trace,vect_perf=trace";
 
 pub fn global_ring() -> Option<&'static LogRing> {
     GLOBAL_RING.get()
@@ -134,8 +134,20 @@ impl LogRing {
     }
 
     pub fn clear(&self) {
-        lock(&self.inner.entries).clear();
+        let mut guard = lock(&self.inner.entries);
+        guard.clear();
+        // Под замком: `since` видит ревизию и записи согласованными.
         self.inner.revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Записи, пришедшие после ревизии `rev`, и текущая ревизия — одним
+    /// снимком под замком (ревизия растёт на каждую запись и на `clear`;
+    /// вытесненные кольцом записи не возвращаются).
+    pub(crate) fn since(&self, rev: u64) -> (u64, Vec<Arc<LogEntry>>) {
+        let guard = lock(&self.inner.entries);
+        let now = self.inner.revision.load(Ordering::Acquire);
+        let n = usize::try_from(now.saturating_sub(rev)).unwrap_or(usize::MAX).min(guard.len());
+        (now, guard.iter().skip(guard.len() - n).cloned().collect())
     }
 
     pub(crate) fn push_entry(&self, entry: LogEntry) {
@@ -149,8 +161,9 @@ impl LogRing {
                 guard.pop_front();
             }
             guard.push_back(entry);
+            // Под замком: `since` видит ревизию и записи согласованными.
+            self.inner.revision.fetch_add(1, Ordering::AcqRel);
         }
-        self.inner.revision.fetch_add(1, Ordering::AcqRel);
         if self.inner.wake_enabled.load(Ordering::Relaxed)
             && let Some(wake) = self.inner.waker.get()
         {
@@ -290,6 +303,8 @@ mod tests {
     fn ring_filter_is_off_then_vect_crates() {
         assert!(RING_ENV_FILTER.starts_with("off,"));
         assert!(RING_ENV_FILTER.contains("vect_ui=trace"));
+        // LOG-1: машинная строка отчёта о времени — цель `vect_perf`.
+        assert!(RING_ENV_FILTER.contains(&format!("{}=trace", vect_perf::TRACING_TARGET)));
         assert!(!RING_ENV_FILTER.contains("wgpu"));
     }
 
@@ -348,6 +363,27 @@ mod tests {
         ring.clear();
         assert!(ring.revision() > rev_before);
         assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn since_returns_what_came_after_a_revision() {
+        let ring = LogRing::new(3);
+        ring.push(entry(1));
+        let (rev, all) = ring.since(0);
+        assert_eq!((rev, all.len()), (1, 1));
+        for i in 2..=6 {
+            ring.push(entry(i));
+        }
+        // Пять новых, кольцо держит три — отдаёт три последних.
+        let (rev2, new) = ring.since(rev);
+        assert_eq!(rev2, 6);
+        let msgs: Vec<&str> = new.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(msgs, ["msg 4", "msg 5", "msg 6"]);
+        assert!(ring.since(rev2).1.is_empty());
+        ring.clear();
+        ring.push(entry(7));
+        let (_, after_clear) = ring.since(rev2);
+        assert_eq!(after_clear.len(), 1, "clear bumps the revision, not the entries");
     }
 
     #[test]

@@ -1,7 +1,10 @@
 //! Windows: embed `app/VectRE.ico` + VERSIONINFO + asInvoker manifest.
-//! Task Manager, Explorer, and the taskbar read the exe resource.
+//! Task Manager, Explorer, and the taskbar read the exe resource. Also the
+//! build commit for the timing report (LOG-1).
 
 fn main() {
+    // LOG-1: коммит сборки (`VECTRE_COMMIT`) для отчёта о времени анализа.
+    vect_perf::stamp::emit();
     let ico = std::path::Path::new("../../app/VectRE.ico");
     let manifest = std::path::Path::new("../../app/VectRE.manifest");
     println!("cargo:rerun-if-changed={}", ico.display());
