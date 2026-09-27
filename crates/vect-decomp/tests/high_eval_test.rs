@@ -8,7 +8,7 @@ use common::{ORIGIN, budget, build};
 use iced_x86::code_asm::*;
 use vect_analysis::oracle2::{self, seed_machine};
 use vect_decomp::high::{ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarOrigin, build_high};
-use vect_decomp::{Abi, Frame, Signature, eval_high};
+use vect_decomp::{Abi, Frame, Signature, eval_high, eval_high_traced};
 use vect_ir::{CfgBuilder, OpCode, SsaFunc, Varnode};
 use vect_vir_interp::states::states;
 use vect_vir_interp::{InterpError, Machine, Stop};
@@ -307,4 +307,46 @@ fn a_jump_target_that_is_not_a_successor_start_leaves() {
     let stop = eval_high(&mut m, &high, ORIGIN, EXIT).expect("runs");
     assert_eq!(stop, Stop::Left(SUCC), "нет дуги — Left(цель)");
     assert_eq!(m.read(&EAX).unwrap(), 0, "преемник не исполняется");
+}
+
+/// RV-H (10): журнал вызовов. С входами вызываемой (`CalleeReads`) пишутся
+/// значения именно её регистров на момент вызова; без них — значения всех
+/// аргументов `Call` (осторожный путь).
+#[test]
+fn traced_calls_record_callee_live_ins_or_all_arguments() {
+    const CALLEE: u64 = ORIGIN + 0x1000;
+    let ssa = build(64, |a| {
+        a.mov(ecx, 5u32)?;
+        a.mov(edx, 7u32)?;
+        a.call(CALLEE)?;
+        a.ret()
+    });
+    let high = from_ssa(&ssa);
+    let st = &states()[0];
+    let rcx_slot = Varnode::reg(8, 8);
+    let run = |callee: &dyn Fn(u64) -> Option<vect_decomp::CalleeReads>| {
+        let mut m = seed_machine(st, 64, None);
+        let (stop, trace) = eval_high_traced(&mut m, &high, ssa.entry_addr, ssa.end, callee);
+        assert!(stop.is_ok(), "{stop:?}");
+        assert!(trace.work > 0);
+        trace.calls
+    };
+    let reads = |t: u64| {
+        (t == CALLEE).then(|| vect_decomp::CalleeReads { regs: vec![rcx_slot], stack: vec![] })
+    };
+    assert_eq!(run(&reads), vec![(CALLEE, vec![5])]);
+    let all = run(&|_| None);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].0, CALLEE);
+    let n_args = high
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .find_map(|s| match s {
+            Stmt::Call { args, .. } => Some(args.len()),
+            _ => None,
+        })
+        .unwrap_or(0);
+    assert_eq!(all[0].1.len(), n_args, "all Call arguments recorded");
+    assert!(n_args >= 2, "rcx and rdx are placed arguments: {n_args}");
 }

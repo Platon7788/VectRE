@@ -46,6 +46,51 @@ pub fn eval_high(
     Eval::new(machine, high).run(entry, exit)
 }
 
+/// Что исполнение сделало помимо регистров и памяти машины: вызовы по
+/// порядку — цель (адрес прямого вызова или значение косвенной цели) и то,
+/// что вызываемая функция на входе читает ([`CalleeReads`]), — и сколько
+/// работы оно стоило (узлы выражений и передачи управления). Сверка
+/// переписи деобфускатором сравнивает вызовы (вызов, который перепись
+/// потеряла или с другими входами, — расхождение) и платит бюджетом за
+/// работу по факту.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EvalTrace {
+    pub calls: Vec<(u64, Vec<u128>)>,
+    pub work: u64,
+}
+
+/// Что вызываемая функция читает до первой записи: регистры (её SSA —
+/// значения `Origin::Entry` с использованиями) и слоты стека выше адреса
+/// возврата (смещение от SP на её входе и ширина). Это её настоящие входы —
+/// в отличие от выведенной сигнатуры, которая бывает шире (DQ-10).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CalleeReads {
+    pub regs: Vec<Varnode>,
+    pub stack: Vec<(i64, u16)>,
+}
+
+/// [`eval_high`] с журналом [`EvalTrace`]; журнал есть и при ошибке.
+///
+/// `callee(target)` — входы вызываемой функции: для такого вызова журнал
+/// пишет значения этих регистров и слотов на машине в момент вызова (SP
+/// машины — SP на входе вызываемой: адрес возврата High кладёт сам).
+/// `None` — входы неизвестны (функции нет в образе, её SSA не построен), и
+/// журнал пишет значения всех аргументов `Call` — осторожно, с лишними.
+pub fn eval_high_traced(
+    machine: &mut Machine,
+    high: &HighFunc,
+    entry: u64,
+    exit: u64,
+    callee: &dyn Fn(u64) -> Option<CalleeReads>,
+) -> (Result<Stop, InterpError>, EvalTrace) {
+    let mut ev = Eval::new(machine, high);
+    ev.calls = Some(Vec::new());
+    ev.callee = Some(callee);
+    let stop = ev.run(entry, exit);
+    let trace = EvalTrace { calls: ev.calls.take().unwrap_or_default(), work: ev.work };
+    (stop, trace)
+}
+
 pub(crate) struct Eval<'a> {
     machine: &'a mut Machine,
     high: &'a HighFunc,
@@ -57,6 +102,12 @@ pub(crate) struct Eval<'a> {
     by_start: FxHashMap<u64, BlockId>,
     next_temp: u64,
     spent: usize,
+    /// Узлы выражений и передачи управления: цена исполнения.
+    work: u64,
+    /// Журнал вызовов ([`eval_high_traced`]); `None` — не ведётся.
+    calls: Option<Vec<(u64, Vec<u128>)>>,
+    /// Входы вызываемых функций для журнала.
+    callee: Option<&'a dyn Fn(u64) -> Option<CalleeReads>>,
     /// SP на входе (снят [`Eval::seed_slots`]): от него стоят стековые
     /// параметры ([`ParamLoc::Stack`]).
     entry_sp: Option<u64>,
@@ -92,6 +143,9 @@ impl<'a> Eval<'a> {
             by_start,
             next_temp: 0,
             spent: 0,
+            work: 0,
+            calls: None,
+            callee: None,
             entry_sp: None,
         }
     }
@@ -124,6 +178,7 @@ impl<'a> Eval<'a> {
             return Err(InterpError::OutOfFuel { fuel: FUEL, at: None });
         }
         self.spent += 1;
+        self.work += 1;
         Ok(())
     }
 
@@ -447,6 +502,7 @@ impl<'a> Eval<'a> {
     }
 
     pub(crate) fn eval_expr(&mut self, id: ExprId) -> Result<(u128, u16), InterpError> {
+        self.work += 1;
         match self.high.expr(id) {
             ExprKind::Const { value, size } => Ok((u128::from(*value), *size)),
             ExprKind::Var(v) => {
@@ -491,14 +547,23 @@ impl<'a> Eval<'a> {
         ret: Option<VarId>,
         addr: u64,
     ) -> Result<(), InterpError> {
-        match target {
-            CallTarget::Indirect(e) => {
-                let _ = self.eval_expr(*e)?;
-            }
-            CallTarget::Direct(_) => {}
-        }
+        let dest = match target {
+            CallTarget::Indirect(e) => self.eval_expr(*e)?.0 as u64,
+            CallTarget::Direct(t) => *t,
+        };
+        let mut vals = Vec::with_capacity(args.len());
         for &a in args {
-            let _ = self.eval_expr(a)?;
+            vals.push(self.eval_expr(a)?.0);
+        }
+        if self.calls.is_some() {
+            let reads = self.callee.and_then(|f| f(dest));
+            let seen = match reads {
+                Some(r) => self.callee_inputs(&r),
+                None => vals,
+            };
+            if let Some(calls) = &mut self.calls {
+                calls.push((dest, seen));
+            }
         }
         self.machine.clobber(addr)?;
         // SSA в этот момент определяет все `Origin::Call`. High держит
@@ -511,6 +576,24 @@ impl<'a> Eval<'a> {
             self.define(dst, clobber::synthetic(addr, &vn))?;
         }
         Ok(())
+    }
+
+    /// Значения входов вызываемой на машине сейчас. Нечитаемый слот —
+    /// `u128::MAX` с обеих сторон одинаково (сравнение не падает).
+    fn callee_inputs(&self, r: &CalleeReads) -> Vec<u128> {
+        let mut out = Vec::with_capacity(r.regs.len() + r.stack.len());
+        for vn in &r.regs {
+            out.push(self.machine.read_wide(vn).unwrap_or(u128::MAX));
+        }
+        let abi = Abi::for_bits(self.machine.bits());
+        let sp = self.machine.read(&abi.sp).ok().map(|v| v & addr_mask(abi.bits));
+        for &(off, size) in &r.stack {
+            let v = sp
+                .map(|sp| sp.wrapping_add(off as u64) & addr_mask(abi.bits))
+                .and_then(|a| self.machine.read_wide(&Varnode::ram(a, size)).ok());
+            out.push(v.unwrap_or(u128::MAX));
+        }
+        out
     }
 
     fn read_var(&mut self, id: VarId) -> Result<u128, InterpError> {

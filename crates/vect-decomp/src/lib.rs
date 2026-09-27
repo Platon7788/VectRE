@@ -44,7 +44,7 @@ pub use high::{
     AliasClass, CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, Var, VarId,
     VarOrigin, build_high,
 };
-pub use high_eval::eval_high;
+pub use high_eval::{CalleeReads, EvalTrace, eval_high, eval_high_traced};
 pub use high_simplify::{simplify, simplify_wrong_add0_to_zero};
 pub use infer::infer;
 pub use signature::{
