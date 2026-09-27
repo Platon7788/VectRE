@@ -122,18 +122,51 @@ fn verify_exception_directory_size_offset() {
 /// fuzz `slow-unit` (image_open, 2026-09-23): `.pdata`, отсортированная по
 /// `begin`, где каждая запись тянется до конца `.text`. rdex
 /// `pointer_tables` декодировал код каждой записи целиком — на 240-КБ входе
-/// с 1064 записями ~140 МБ декодирования, 3,5 с в release. Перекрытые
-/// записи в `pointer_tables` не идут, и это названо в диагностике; границы
-/// функций (`function_bounds`) — как объявлены.
+/// с 1064 записями ~140 МБ декодирования, 3,5 с в release. С R13 таблица
+/// идёт в rdex целиком: он сам декодирует общий код один раз и называет
+/// перекрытие — `PE0068`, по находке на запись, свёрнутые у нас в первую и
+/// счёт; границы функций (`function_bounds`) — как объявлены.
 #[test]
-fn overlapping_pdata_entries_are_not_decoded_for_pointer_tables_and_are_named() {
+fn overlapping_pdata_entries_go_to_rdex_whole_and_come_back_as_pe0068() {
     let entries: Vec<RuntimeFunction> =
         (0..40).map(|i| RuntimeFunction { begin_rva: 0x1000 + i, end_rva: 0x1100 }).collect();
     let file = pe_fixture::x64().with_text(vec![0xC3; 0x100]).with_pdata(entries).build();
     let image = Image::open(&file).expect("the image itself is fine");
     assert_eq!(image.function_bounds_slice().len(), 40);
     let diag = image.diagnostics().join("\n");
-    assert!(diag.contains("39 .pdata entries overlap the entry before them"), "{diag}");
+    assert!(!diag.contains("overlap the entry before them"), "VectRE's own filter is gone: {diag}");
+    assert_eq!(diag.matches("PE0068: the entry").count(), 1, "one finding verbatim: {diag}");
+    assert!(diag.contains("PE0068: 38 more such finding(s) listed by rdex"), "{diag}");
+}
+
+/// Три fuzz `slow-unit` входа (`fuzz/artifacts/image_open`, 245 КБ, 1064
+/// записи `.pdata` до конца `.text`): без фильтра VectRE открытие быстрое
+/// сторонами rdex (бюджет декодирования по размеру образа, R13; у rdex
+/// 6–10 мс, до R13 — 2,6–3,9 с в release), а перекрытие названо `PE0068`
+/// с итогом rdex. Предел — с запасом на debug и занятую машину; регрессия
+/// R13 в debug — десятки секунд.
+#[test]
+fn the_fuzz_slow_units_open_fast_and_name_the_overlap() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/artifacts/image_open");
+    let mut inputs: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    inputs.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("slow-unit-")));
+    if inputs.is_empty() {
+        vect_image::test_input::missing(format_args!("{}: no slow-unit inputs", dir.display()));
+        return;
+    }
+    for p in inputs {
+        let started = std::time::Instant::now();
+        let image = Image::open_path(&p).expect("a slow unit opens");
+        let spent = started.elapsed();
+        let diag = image.diagnostics().join("\n");
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(spent < std::time::Duration::from_secs(5), "{name}: {spent:?}");
+        assert_eq!(diag.matches("PE0068: the entry").count(), 1, "{name}: {diag}");
+        assert!(diag.contains("more pdata overlap findings under PE0068"), "{name}: {diag}");
+        assert!(diag.len() < 8_000, "{name}: the banner stays readable ({} bytes)", diag.len());
+    }
 }
 
 /// R1: таблица `.pdata`, которую VectRE прочитал и отдал в `ParsedImage`, —

@@ -70,8 +70,8 @@ impl PeDirectories {
     /// - в `with_imports` — только обычные импорты: старая дверь
     ///   `pointer_tables_with_diagnostics` видела лишь `read_pe_imports`;
     ///   склейка с delay (IMG-3) — только в `HandlerNames` (`seeds.rs`);
-    /// - `.pdata` — полная таблица, не `disjoint_functions`: контекст сверяет
-    ///   её длину и концы с директорией.
+    /// - `.pdata` — полная таблица (как и срез функций `pointer_tables`,
+    ///   R13): контекст сверяет её длину и концы с директорией.
     pub(crate) fn parsed<'a>(&'a self, pe: &'a PeImage) -> ParsedImage<'a> {
         let mut parsed =
             ParsedImage::new(pe).with_exception_directory_result(self.pdata.as_deref());

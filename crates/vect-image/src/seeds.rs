@@ -23,10 +23,9 @@
 //! не код). Соответствует C3 / C6 ida-parity плана.
 
 use rdex::facts::{
-    CxxFuncletKind, Diagnostics, EntryKind, HandlerNames, ParsedImage, PeRuntimeFunction,
-    PointerTablesError, Seed, Severity, TableShape, cxx_seeds_from_parsed_with,
-    entry_points_with_diagnostics, is_cancelled, pointer_tables_from_parsed_with,
-    scope_seeds_from_parsed_with,
+    CxxFuncletKind, Diagnostics, EntryKind, HandlerNames, ParsedImage, PointerTablesError, Refusal,
+    Seed, Severity, TableShape, cxx_seeds_from_parsed_with, entry_points_with_diagnostics,
+    is_cancelled, pointer_tables_from_parsed_with, scope_seeds_from_parsed_with,
 };
 
 use crate::cancel::{Cancel, Cancelled};
@@ -284,6 +283,14 @@ fn append_diagnostic_lines(refused: &mut Vec<String>, diagnostics: &Diagnostics)
 /// R8: самая долгая дверь открытия PE (0,7 с на mshtml.dll, 11 с на
 /// msedge.dll по замеру rdex) — `pointer_tables_from_parsed_with` с пробой
 /// `cancel`; отмена — [`Cancelled`], не пустой список.
+///
+/// R13: таблица `.pdata` идёт в rdex целиком, перекрытые записи тоже. rdex
+/// декодирует байт один раз на единицу раскрутки и ограничивает работу
+/// размером образа (`MAX_DECODE_BYTES_PER_IMAGE_BYTE`); перекрытие он
+/// называет сам — `PE0068` (вложенная запись или частичное перекрытие,
+/// правило `RtlLookupFunctionEntry`). Прежний фильтр VectRE
+/// (`disjoint_functions`, отбрасывал перекрытые записи) и его строка
+/// диагностики удалены.
 pub(crate) fn pointer_table_seeds_of_pe(
     parsed: &ParsedImage<'_>,
     dirs: &PeDirectories,
@@ -300,10 +307,9 @@ pub(crate) fn pointer_table_seeds_of_pe(
         // PE0065 в diagnostics. Тихо пусто.
         _ => return Ok(Read { items: Vec::new(), refused: None }),
     };
-    let (functions, overlapping) = disjoint_functions(functions);
     let options = cancel.table_options();
     let (tables, diagnostics) =
-        match pointer_tables_from_parsed_with(parsed, None, &functions, None, &options) {
+        match pointer_tables_from_parsed_with(parsed, None, functions, None, &options) {
             Ok(pair) => pair,
             Err(PointerTablesError::Cancelled) => return Err(Cancelled),
             Err(e) => {
@@ -351,80 +357,79 @@ pub(crate) fn pointer_table_seeds_of_pe(
     // `Note` entries (e.g. `PE0064` — the pointer_tables scan summary,
     // always emitted) are internal telemetry and would otherwise flood
     // Image::diagnostics on every open. We report only the loud ones.
-    let mut loud: Vec<String> = Vec::new();
-    if overlapping > 0 {
-        loud.push(format!(
-            "pointer_tables: {overlapping} .pdata entries overlap the entry before them and are \
-             not decoded for jump tables"
-        ));
-    }
-    loud.extend(
-        diagnostics
-            .entries
-            .iter()
-            .filter(|e| !matches!(e.severity, Severity::Note))
-            .map(|e| e.to_string()),
-    );
+    let loud = fold_repeats(diagnostics.entries.iter().filter(|e| e.severity != Severity::Note));
     let refused = if loud.is_empty() { None } else { Some(loud.join("; ")) };
     Ok(Read { items, refused })
 }
 
-/// Записи `.pdata`, которые не перекрываются: rdex декодирует код каждой
-/// переданной функции целиком, и таблица из тысячи записей, объявляющих
-/// один и тот же 200-килобайтный диапазон, — это сотни мегабайт декодирования
-/// одного и того же кода (fuzz `slow-unit`, 3,5 с в release на 240-КБ входе;
-/// потолок rdex — 256 МиБ на образ — до него не доходит). Корректная
-/// `.pdata` отсортирована и не перекрывается (PE spec), так что на реальном
-/// образе фильтр ничего не выкидывает, а сумма декодируемых диапазонов не
-/// больше самого образа. rdex гарантирует сортировку по `begin`; запись с
-/// `end <= begin` ничего не стоит декодировать и передаётся как есть.
-/// Цепочки фрагментов rdex берёт из своей таблицы, не из этого среза.
-/// Второе значение — сколько записей отброшено из-за перекрытия.
-fn disjoint_functions(table: &[PeRuntimeFunction]) -> (Vec<PeRuntimeFunction>, usize) {
-    let mut kept: Vec<PeRuntimeFunction> = Vec::with_capacity(table.len());
-    let mut overlapping = 0;
-    let mut covered_to = 0u32;
-    for f in table {
-        if f.end > f.begin {
-            if f.begin < covered_to {
-                overlapping += 1;
-                continue;
-            }
-            covered_to = f.end;
+/// Находки одного кода — первая дословно, остальные счётом. rdex перечисляет
+/// до 64 находок на код и добавляет строку «…and N more … (of M)» с точным
+/// итогом ([`is_rdex_tally`]); у враждебной `.pdata` это 64 длинные
+/// фразы `PE0068` на одно открытие (40 КБ баннера у fuzz `slow-unit`). Итог
+/// rdex сохраняется дословно — число находок видно, текст каждой — в rdex.
+/// Порядок — по первой находке кода.
+fn fold_repeats<'a>(entries: impl Iterator<Item = &'a Refusal>) -> Vec<String> {
+    let mut codes: Vec<(&'static str, Vec<&'a Refusal>)> = Vec::new();
+    for e in entries {
+        match codes.iter_mut().find(|(code, _)| *code == e.code) {
+            Some((_, group)) => group.push(e),
+            None => codes.push((e.code, vec![e])),
         }
-        kept.push(*f);
     }
-    (kept, overlapping)
+    let mut out = Vec::new();
+    for (code, group) in codes {
+        let (tally, found): (Vec<&Refusal>, Vec<&Refusal>) =
+            group.into_iter().partition(|e| is_rdex_tally(e));
+        if let Some(first) = found.first() {
+            out.push(first.to_string());
+        }
+        if found.len() > 1 {
+            out.push(format!("{code}: {} more such finding(s) listed by rdex", found.len() - 1));
+        }
+        out.extend(tally.iter().map(|e| e.to_string()));
+    }
+    out
+}
+
+/// Строка-итог rdex вместо находок сверх потолка на код
+/// (`…and N more <вид> findings under <код> (of M) not listed`).
+fn is_rdex_tally(e: &Refusal) -> bool {
+    e.message.starts_with("…and ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Дамп/минидамп сюда не приходит — этот модуль вызывается только из
-    /// `open_pe`. Юнит-тест: тип семени — компактный (`Copy`, 16 байт).
-    fn rf(begin: u32, end: u32) -> PeRuntimeFunction {
-        PeRuntimeFunction { begin, end, unwind_info: 0 }
+    fn finding(code: &'static str, message: &str) -> Refusal {
+        Refusal::new(Severity::Degraded, "pdata", message, code)
     }
 
-    /// fuzz `slow-unit` (image_open): тысяча записей `.pdata`, каждая до
-    /// конца `.text`, — rdex декодировал бы каждую целиком. Перекрытые
-    /// записи не передаются; непересекающиеся и пустые — как есть.
+    /// Повторы одного кода сворачиваются: первая находка дословно, счёт
+    /// остальных, итог rdex «…and N more» — как есть; другие коды — в
+    /// порядке первого появления.
     #[test]
-    fn overlapping_pdata_entries_are_not_passed_to_pointer_tables() {
-        let table =
-            [rf(0x1000, 0x9000), rf(0x1001, 0x9000), rf(0x2000, 0x2000), rf(0x9000, 0x9100)];
-        let (kept, dropped) = disjoint_functions(&table);
-        assert_eq!(kept, vec![rf(0x1000, 0x9000), rf(0x2000, 0x2000), rf(0x9000, 0x9100)]);
-        assert_eq!(dropped, 1);
-
-        let hostile: Vec<_> = (0..1000).map(|i| rf(0x1000 + i, 0x40000)).collect();
-        let (kept, dropped) = disjoint_functions(&hostile);
-        assert_eq!(kept.len(), 1);
-        assert_eq!(dropped, 999);
-
-        let valid = [rf(0x1000, 0x1010), rf(0x1010, 0x1020), rf(0x1030, 0x1040)];
-        assert_eq!(disjoint_functions(&valid), (valid.to_vec(), 0));
+    fn repeated_findings_of_one_code_fold_into_the_first_and_a_count() {
+        let entries = [
+            finding("PE0068", "the entry RVA 0x1001..0x1100 lies inside the entry RVA 0x1000"),
+            finding("PE0063", "the decode budget is spent"),
+            finding("PE0068", "the entry RVA 0x1002..0x1100 lies inside the entry RVA 0x1000"),
+            finding("PE0068", "the entry RVA 0x1003..0x1100 lies inside the entry RVA 0x1000"),
+            finding(
+                "PE0068",
+                "…and 999 more pdata overlap findings under PE0068 (of 1002) not listed",
+            ),
+        ];
+        assert_eq!(
+            fold_repeats(entries.iter()),
+            [
+                "PE0068: the entry RVA 0x1001..0x1100 lies inside the entry RVA 0x1000",
+                "PE0068: 2 more such finding(s) listed by rdex",
+                "PE0068: …and 999 more pdata overlap findings under PE0068 (of 1002) not listed",
+                "PE0063: the decode budget is spent",
+            ]
+        );
+        assert!(fold_repeats(std::iter::empty()).is_empty());
     }
 
     #[test]
