@@ -278,7 +278,7 @@ incremental, memory, mirror. Коммит `Cargo.lock` — вместе с R8. �
 После merge, в трек DQ: (8) `BranchInd` → `Stmt::Return` в out-of-SSA
 (`high.rs:989`, `out_of_ssa.rs:703`) — вероятно часть роста `done=false`;
 (24) у обречённых подграфов нет постдоминаторов (`structure_build.rs` ~2413) —
-рост `goto`. Граница rdex (29): `relocs::pointer_sites` (R17; переход — RV-F2, `c10d663`),
+рост `goto` (☑ оба — RV-G, ниже). Граница rdex (29): `relocs::pointer_sites` (R17; переход — RV-F2, `c10d663`),
 `directories::has_handler`, `queries::pdata_start`, `pe::module_section_spans`,
 `layout_query::unwind_infos` — последние два перевести на
 `function_bounds_slice()`/`dirs.pdata` сразу (в RV-B), остальные — запросы.
@@ -460,14 +460,55 @@ incremental, memory, mirror. Коммит `Cargo.lock` — вместе с R8. �
   `target/release/vectre-mcp.exe` (release-сборка vect-mcp не линкуется,
   пока они живы); C: заполнен до 0 не нами.
 
-**RV-G — корректность декомпилятора (находки ревью 8, 24):**
-- (8) `BranchInd` → `Stmt::Return` (`high.rs:989`) и out-of-SSA считает такой
-  блок возвратом (`out_of_ssa.rs:703`): ложные `ret = rax` и `done=false` на
-  switch — отдельная форма для косвенного перехода.
-- (24) у обречённых подграфов (перед `abort()`) нет постдоминаторов
-  (`structure_build.rs` ~2413) → лишние `goto`.
-- Ворота: `structure_gate`, `high_gate`, `out_of_ssa_gate`, oracle3; числа
-  `done=false`/`goto` до/после.
+**☑ Сделано RV-G (2026-09-27)** — корректность декомпилятора, находки ревью 8
+и 24 (ветка `stage-rv-g`). Числа lua — x64-O2/x64-Od/x86-O2/x86-Od.
+- `e8cf15c` (8) `BranchInd` — `Stmt::JumpInd`/`Region::JumpInd`, не
+  `Return`: таблица `switch` — `dispatch`, выход из SSA ставит значение
+  возврата только у настоящего `ret`; хвостовой `jmp` через указатель —
+  хвостовой вызов (`return ((T (*)())(x))();`, имя импорта), внутри функции
+  — `goto *(x);`; `vect-print`, деобф (диспетчер — `JumpInd` с ≥3
+  преемниками) следом. `done=false` 302/344/180/150 → 301/344/180/150,
+  `OutOfSsa diag` 201/342/131/99 → 200/342/131/99; текст сменился у 162
+  функций, из них 128 со `switch` (ушли ложные `ret = …`; руки, потерявшие
+  тело, — `goto *(слот)` вместо `return <слот>`, настоящие тела — DQ-4).
+  Догадка ревью «часть роста `done=false`» не подтвердилась: остальное —
+  входы, испорченные вызовом, из раздутых сигнатур (DQ-10).
+- `fd064d9` сверх: O4-lite считал возвратом хвостовой переход на регистр,
+  равный нулю (ленивый `[SP]` = 0, fptr `apply_ptr` состояние #2) — в `[SP]`
+  всех трёх машин адрес-страж.
+- `d3e0505` (24) у обречённого подграфа свои постдоминаторы (тупики ведут в
+  свой виртуальный выход, как у Ghidra/SAILR): `if/else` перед
+  `abort()`/`luaD_throw` сходится, хвост печатается один раз, а не в каждой
+  руке. 71 функция (luaG_errormsg, luaG_runerror, luaD_throw, luaL_error…),
+  строк C 101633/116610/167606/158603 → 101375/116338/167135/158117
+  (−1487), копий 15586/19809/18853/15076 → 15541/19676/18679/14970. `goto`
+  141 → 141 (те же 38 функций): построитель уже повторял самодостаточный
+  обречённый хвост вместо `goto`, и ни один из нынешних `goto` не от
+  отсутствия слияния в обречённом подграфе — это циклы с несколькими
+  живыми выходами (DQ-12).
+- `548b9fd` ворота `structure_gate`: именной остаток `goto` 117 → 38 пар
+  (79 без `goto` в прогоне или не сравниваемых), точный храповик в обе
+  стороны (больше — провал, меньше/ноль/не сравнена — «сузить»), потолок
+  `LUA_GOTO_CEILING` = 141. `NAMED_CEILING`/`INHERITED_CEILING` O4-lite —
+  13/13, как есть (не упали).
+- `d87deb6` сверх, тот же класс, что (8): прямой `jmp` на адрес вне блоков
+  High был `Return { адрес }` → уход `leave` и `Region::JumpInd` (`goto
+  *(адрес);`; на конец функции — `Exit`, как у SSA). `done=false` x64-O2
+  301 → 298, `OutOfSsa diag` 200 → 195, `ret`-копий x64-O2 5 → 0.
+- Итого `done=false` 302/344/180/150 → 298/344/180/150, `OutOfSsa diag`
+  201/342/131/99 → 195/342/131/99; O4-lite «с диагностикой OutOfSsa»
+  610 → 607.
+- Найдено, не наше: цели этих `jmp` — фрагменты `.pdata` CHAININFO той же
+  функции (lua_concat `0x1400014d3`, goto.c `find_pair`): границы функции
+  кончаются на фрагменте — известное ограничение B0 («фрагменты как
+  множество диапазонов», стадия B). Пустая then-ветка `if (c) { } else
+  {…}` (~4000 на lua) — печать, DQ-9.
+- Ворота release по одному: `structure_gate` ok (3649, 2″ named 1, `goto`
+  141), `high_gate` ok (3673, named 13, egraph 1), `out_of_ssa_gate` ok
+  (3558, named 13, unnamed 0, inherited 13), `oracle3_gate` ok (29, diverge
+  0), `ssa_census_test` ok; `cargo test -p vect-decomp`/`-p vect-deobf`/
+  `-p vect-print` ok; `cargo xtask check fmt clippy tests-db` — PASS
+  (clippy по всему воркспейсу, egui-prof снова собирается).
 
 **RV-H — второй проход ревью** по непокрытому: `app.rs`, покадровые пути UI
 (`listing_pane`, `chunk_build`, `line_build`, `navmap`, `graph`,
