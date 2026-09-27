@@ -254,3 +254,109 @@ fn unproven_bit0_branch_stays_a_branch() {
     );
     agree_on_eight(&ssa, &high);
 }
+
+fn opaque_folded(diags: &[vect_decomp::Diagnostic]) -> bool {
+    diags.iter().any(|d| d.kind == vect_decomp::DiagnosticKind::OpaquePredicate)
+}
+
+/// `n = x*(x+1)`, затем `% 2` шаблоном MSVC x86 `/Od` (`and 0x80000001` /
+/// `jns` / `dec`/`or -2`/`inc`), `mutate` правит форму; `test eax, eax;
+/// jne junk`.
+fn msvc32_rem2(mutate: u8) -> SsaFunc {
+    build(|a| {
+        let mut join = a.create_label();
+        let mut junk = a.create_label();
+        let mut done = a.create_label();
+        a.mov(eax, ecx)?;
+        a.add(eax, 1i32)?;
+        a.imul_2(eax, ecx)?;
+        match mutate {
+            // Путь развилка → join несёт не `t`: `t` в edx, в eax — 7.
+            1 => {
+                a.mov(edx, eax)?;
+                a.and(edx, 0x8000_0001u32 as i32)?;
+                a.mov(eax, 7i32)?;
+                a.jns(join)?;
+                a.mov(eax, edx)?;
+            }
+            // Отрицательное `t` идёт в join мимо правки (`js`, не `jns`).
+            2 => {
+                a.and(eax, 0x8000_0001u32 as i32)?;
+                a.js(join)?;
+            }
+            _ => {
+                a.and(eax, 0x8000_0001u32 as i32)?;
+                a.jns(join)?;
+            }
+        }
+        a.dec(eax)?;
+        a.or(eax, -2i32)?;
+        a.inc(eax)?;
+        a.set_label(&mut join)?;
+        a.test(eax, eax)?;
+        a.jne(junk)?;
+        a.mov(eax, ecx)?;
+        a.add(eax, 5i32)?;
+        a.jmp(done)?;
+        a.set_label(&mut junk)?;
+        a.xor(ecx, 0x5A5Ai32)?;
+        a.mov(eax, ecx)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    })
+}
+
+/// Контроль: верный шаблон MSVC x86 `% 2` доказывается.
+#[test]
+fn msvc32_rem2_of_a_consecutive_product_is_proven() {
+    let ssa = msvc32_rem2(0);
+    let mut high = from_ssa(&ssa);
+    let diags = deobf(&mut high, &ssa);
+    assert!(opaque_folded(&diags), "{diags:?}\n{}", dump_high(&high));
+    assert!(!reachable_has_const(&high, JUNK), "мёртвая рука достижима");
+    agree_on_eight(&ssa, &high);
+}
+
+/// RV-H (3): шаблон `% 2` проверял только правку, а не значение на пути
+/// развилка → join и не направление перехода. Оба мутанта живы в `junk`.
+#[test]
+fn msvc32_rem2_mutants_are_not_proven() {
+    for mutate in [1u8, 2] {
+        let ssa = msvc32_rem2(mutate);
+        let mut high = from_ssa(&ssa);
+        let diags = deobf(&mut high, &ssa);
+        assert!(!opaque_folded(&diags), "mutant {mutate}: {diags:?}\n{}", dump_high(&high));
+        assert!(reachable_has_const(&high, JUNK), "mutant {mutate}: живая рука удалена");
+        agree_on_eight(&ssa, &high);
+    }
+}
+
+/// RV-H (3) на поднятом коде: `((x << (y & 31)) ^ x) & 1` — не всегда ноль
+/// (`y = 1`, нечётный `x` — единица); ветка остаётся, `junk` жив.
+#[test]
+fn shl_by_cl_then_xor_keeps_both_arms() {
+    let ssa = build(|a| {
+        let mut junk = a.create_label();
+        let mut done = a.create_label();
+        a.mov(eax, ecx)?;
+        a.mov(r9d, ecx)?;
+        a.mov(ecx, edx)?;
+        a.shl(eax, cl)?;
+        a.xor(eax, r9d)?;
+        a.test(al, 1i32)?;
+        a.jne(junk)?;
+        a.mov(eax, r9d)?;
+        a.add(eax, 5i32)?;
+        a.jmp(done)?;
+        a.set_label(&mut junk)?;
+        a.xor(r9d, 0x5A5Ai32)?;
+        a.mov(eax, r9d)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let mut high = from_ssa(&ssa);
+    let diags = deobf(&mut high, &ssa);
+    assert!(!opaque_folded(&diags), "{diags:?}\n{}", dump_high(&high));
+    assert!(reachable_has_const(&high, JUNK), "живая рука удалена");
+    agree_on_eight(&ssa, &high);
+}

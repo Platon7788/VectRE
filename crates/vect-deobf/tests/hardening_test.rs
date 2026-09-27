@@ -220,3 +220,236 @@ fn a_huge_anf_gives_up_quickly() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
     assert!(!folded(&diags), "{diags:?}");
 }
+
+// --- RV-H H1 (3): абстрактный домен младшего бита и равенство по месту ---
+
+fn var(h: &mut HighFunc, name: &str, size: u16) -> VarId {
+    h.intern_var(name.into(), TypeHint::Unknown { size }, VarOrigin::Scratch)
+}
+
+fn lsb_is_zero(h: &mut HighFunc, e: ExprId) -> ExprId {
+    let one = k(h, 1, 4);
+    let lsb = op(h, OpCode::IntAnd, &[e, one], 4);
+    let zero = k(h, 0, 4);
+    op(h, OpCode::IntEqual, &[lsb, zero], 1)
+}
+
+fn is_zero(h: &mut HighFunc, e: ExprId) -> ExprId {
+    let zero = k(h, 0, 4);
+    op(h, OpCode::IntEqual, &[e, zero], 1)
+}
+
+/// RV-H (3): `((x << y) ^ x) & 1 == 0` — при `y == 0` это `0`, при `y ≠ 0` —
+/// `x & 1`. Сдвиг на неизвестное считался «без сдвига», и живая ветка
+/// `else` удалялась.
+#[test]
+fn shift_by_an_unknown_count_is_not_no_shift() {
+    let mut h = HighFunc::empty();
+    let x = param(&mut h, 0, 4);
+    let y = param(&mut h, 1, 4);
+    let (xe, ye) = (h.intern(ExprKind::Var(x)), h.intern(ExprKind::Var(y)));
+    let sh = op(&mut h, OpCode::IntLeft, &[xe, ye], 4);
+    let x2 = op(&mut h, OpCode::IntXor, &[sh, xe], 4);
+    let cond = lsb_is_zero(&mut h, x2);
+    diamond(&mut h, vec![], cond);
+    let diags = deobf(&mut h);
+    assert!(!folded(&diags), "((x << y) ^ x) & 1 proven zero: {diags:?}");
+}
+
+/// Контроль: счётчик `y | 1` — не ноль, и младший бит `x << (y | 1)` — 0.
+#[test]
+fn shift_by_a_provably_nonzero_count_clears_bit0() {
+    let mut h = HighFunc::empty();
+    let x = param(&mut h, 0, 4);
+    let y = param(&mut h, 1, 4);
+    let (xe, ye) = (h.intern(ExprKind::Var(x)), h.intern(ExprKind::Var(y)));
+    let one = k(&mut h, 1, 4);
+    let cnt = op(&mut h, OpCode::IntOr, &[ye, one], 4);
+    let sh = op(&mut h, OpCode::IntLeft, &[xe, cnt], 4);
+    let cond = lsb_is_zero(&mut h, sh);
+    let [e, t, _] = diamond(&mut h, vec![], cond);
+    let diags = deobf(&mut h);
+    assert!(folded(&diags), "{diags:?}");
+    assert_eq!(h.blocks.iter().find(|b| b.id == e).expect("entry").succs, vec![t]);
+}
+
+/// RV-H (3): `!v` — это `v == 0`, не `v ^ 1`. `(!(x & 2) ^ 1) & 1` при
+/// `x & 2 == 2` — единица (`!2 == 0`); прежнее правило считало младший бит
+/// `!v` инверсией младшего бита `v` и «доказывало» ноль.
+#[test]
+fn bool_not_of_a_non_boolean_is_not_bit_flip() {
+    let mut h = HighFunc::empty();
+    let x = param(&mut h, 0, 4);
+    let xe = h.intern(ExprKind::Var(x));
+    let two = k(&mut h, 2, 4);
+    let and = op(&mut h, OpCode::IntAnd, &[xe, two], 4);
+    let not = op(&mut h, OpCode::BoolNot, &[and], 4);
+    let one = k(&mut h, 1, 4);
+    let flip = op(&mut h, OpCode::IntXor, &[not, one], 4);
+    let cond = lsb_is_zero(&mut h, flip);
+    diamond(&mut h, vec![], cond);
+    let diags = deobf(&mut h);
+    assert!(!folded(&diags), "lsb(!(x & 2) ^ 1) proven zero: {diags:?}");
+}
+
+/// Контроль: у сравнения (`0` или `1`) инверсия `!` — это инверсия бита.
+#[test]
+fn bool_not_of_a_comparison_flips_bit0() {
+    let mut h = HighFunc::empty();
+    let x = param(&mut h, 0, 4);
+    let xe = h.intern(ExprKind::Var(x));
+    let zero = k(&mut h, 0, 4);
+    let eq = op(&mut h, OpCode::IntEqual, &[xe, zero], 1);
+    let not = op(&mut h, OpCode::BoolNot, &[eq], 1);
+    // `!e ^ e` — всегда 1, `^ 1` — всегда 0.
+    let both = op(&mut h, OpCode::IntXor, &[not, eq], 1);
+    let one = k(&mut h, 1, 1);
+    let flip = op(&mut h, OpCode::IntXor, &[both, one], 1);
+    let lsb = op(&mut h, OpCode::IntAnd, &[flip, one], 1);
+    let z1 = k(&mut h, 0, 1);
+    let cond = op(&mut h, OpCode::IntEqual, &[lsb, z1], 1);
+    let [e, t, _] = diamond(&mut h, vec![], cond);
+    let diags = deobf(&mut h);
+    assert!(folded(&diags), "{diags:?}");
+    assert_eq!(h.blocks.iter().find(|b| b.id == e).expect("entry").succs, vec![t]);
+}
+
+/// RV-H (3): переменная с двумя `Assign` читается в двух местах —
+/// `s = a1; t = s; s = a0; if (((t ^ s) & 1) == 0)` (и `(t ^ s) == 0`) не
+/// ноль: `t` — прежнее `s`.
+#[test]
+fn a_reassigned_variable_read_in_two_places_is_two_values() {
+    for through_lsb in [true, false] {
+        let mut h = HighFunc::empty();
+        let a0 = param(&mut h, 0, 4);
+        let a1 = param(&mut h, 1, 4);
+        let (a0e, a1e) = (h.intern(ExprKind::Var(a0)), h.intern(ExprKind::Var(a1)));
+        let s = var(&mut h, "s", 4);
+        let t = var(&mut h, "t", 4);
+        let (se, te) = (h.intern(ExprKind::Var(s)), h.intern(ExprKind::Var(t)));
+        let x = op(&mut h, OpCode::IntXor, &[te, se], 4);
+        let cond = if through_lsb { lsb_is_zero(&mut h, x) } else { is_zero(&mut h, x) };
+        let pre = vec![
+            Stmt::Assign { dst: s, src: a1e, addr: 0 },
+            Stmt::Assign { dst: t, src: se, addr: 1 },
+            Stmt::Assign { dst: s, src: a0e, addr: 2 },
+        ];
+        diamond(&mut h, pre, cond);
+        let diags = deobf(&mut h);
+        assert!(!folded(&diags), "lsb={through_lsb}: t ^ s proven zero: {diags:?}");
+    }
+}
+
+/// RV-H (3): результат двух вызовов в одной переменной — два значения;
+/// раньше `Defs` вызов определением не считал.
+#[test]
+fn a_variable_written_by_two_calls_is_two_values() {
+    let mut h = HighFunc::empty();
+    let r = var(&mut h, "r", 4);
+    let t = var(&mut h, "t", 4);
+    let (re, te) = (h.intern(ExprKind::Var(r)), h.intern(ExprKind::Var(t)));
+    let x = op(&mut h, OpCode::IntXor, &[te, re], 4);
+    let cond = lsb_is_zero(&mut h, x);
+    let call = |target, ret, addr| Stmt::Call {
+        target: vect_decomp::high::CallTarget::Direct(target),
+        args: vec![],
+        ret: Some(ret),
+        addr,
+    };
+    let pre =
+        vec![call(0x5000, r, 0), Stmt::Assign { dst: t, src: re, addr: 1 }, call(0x6000, r, 2)];
+    diamond(&mut h, pre, cond);
+    let diags = deobf(&mut h);
+    assert!(!folded(&diags), "t ^ r across a second call proven zero: {diags:?}");
+}
+
+/// RV-H (3): один и тот же узел с чтением памяти в двух местах — два
+/// значения: `t = [G] >> 3; [G] = a0; if ((t ^ ([G] >> 3)) ...)`, где
+/// `[G] >> 3` — общий узел. Атом `Expr` и равенство «тот же узел» места не
+/// помнили.
+#[test]
+fn a_shared_node_with_a_load_differs_across_a_store() {
+    for through_lsb in [true, false] {
+        let mut h = HighFunc::empty();
+        let a0 = param(&mut h, 0, 4);
+        let a0e = h.intern(ExprKind::Var(a0));
+        let t = var(&mut h, "t", 4);
+        let te = h.intern(ExprKind::Var(t));
+        let g = load_g(&mut h);
+        let three = k(&mut h, 3, 4);
+        let sh = op(&mut h, OpCode::IntRight, &[g, three], 4);
+        let x = op(&mut h, OpCode::IntXor, &[te, sh], 4);
+        let cond = if through_lsb { lsb_is_zero(&mut h, x) } else { is_zero(&mut h, x) };
+        let gaddr = k(&mut h, G, 4);
+        let pre = vec![
+            Stmt::Assign { dst: t, src: sh, addr: 0 },
+            Stmt::Store {
+                addr: gaddr,
+                val: a0e,
+                size: 4,
+                class: AliasClass::Global { addr: G },
+                addr_insn: 4,
+            },
+        ];
+        diamond(&mut h, pre, cond);
+        let diags = deobf(&mut h);
+        assert!(!folded(&diags), "lsb={through_lsb}: shared [G] >> 3 across a store: {diags:?}");
+    }
+}
+
+/// RV-H (3): `[Piece(a0, p)]` и `[Piece(a1, p)]` — разные адреса. Ключ
+/// адреса снимал `Piece` до младшей половины, и два чтения становились
+/// одним атомом.
+#[test]
+fn loads_through_different_high_halves_are_different_atoms() {
+    let mut h = HighFunc::empty();
+    let a0 = param(&mut h, 0, 4);
+    let a1 = param(&mut h, 1, 4);
+    let p = param(&mut h, 2, 4);
+    let (a0e, a1e, pe) =
+        (h.intern(ExprKind::Var(a0)), h.intern(ExprKind::Var(a1)), h.intern(ExprKind::Var(p)));
+    let ad0 = op(&mut h, OpCode::Piece, &[a0e, pe], 8);
+    let ad1 = op(&mut h, OpCode::Piece, &[a1e, pe], 8);
+    let l0 = h.intern(ExprKind::Load { addr: ad0, size: 4, class: AliasClass::Unknown });
+    let l1 = h.intern(ExprKind::Load { addr: ad1, size: 4, class: AliasClass::Unknown });
+    let x = op(&mut h, OpCode::IntXor, &[l0, l1], 4);
+    let cond = lsb_is_zero(&mut h, x);
+    diamond(&mut h, vec![], cond);
+    let diags = deobf(&mut h);
+    assert!(!folded(&diags), "[Piece(a0,p)] ^ [Piece(a1,p)] proven even: {diags:?}");
+}
+
+/// MBA переписывает узел только операндами его же ширины: `A:8 = a0 & a1`
+/// (4 байта), `O:8 = a0 | a1`, `A + O` в 8 байтах — не `IntAdd:8(a0:4, a1:4)`.
+#[test]
+fn mba_keeps_operand_widths() {
+    let mut h = HighFunc::empty();
+    let a0 = param(&mut h, 0, 4);
+    let a1 = param(&mut h, 1, 4);
+    let (a0e, a1e) = (h.intern(ExprKind::Var(a0)), h.intern(ExprKind::Var(a1)));
+    let va = var(&mut h, "A", 8);
+    let vo = var(&mut h, "O", 8);
+    let vr = var(&mut h, "r", 8);
+    let and = op(&mut h, OpCode::IntAnd, &[a0e, a1e], 4);
+    let or = op(&mut h, OpCode::IntOr, &[a0e, a1e], 4);
+    let (ae, oe) = (h.intern(ExprKind::Var(va)), h.intern(ExprKind::Var(vo)));
+    let sum = op(&mut h, OpCode::IntAdd, &[ae, oe], 8);
+    let e = BlockId::after([]);
+    h.entry = Some(e);
+    h.blocks.push(HighBlock {
+        id: e,
+        start: 0,
+        end: 0x20,
+        succs: vec![],
+        preds: vec![],
+        stmts: vec![
+            Stmt::Assign { dst: va, src: and, addr: 0 },
+            Stmt::Assign { dst: vo, src: or, addr: 4 },
+            Stmt::Assign { dst: vr, src: sum, addr: 8 },
+            Stmt::Return { val: None, addr: 0x10 },
+        ],
+    });
+    let before = h.expr(sum).clone();
+    deobf(&mut h);
+    assert_eq!(h.expr(sum), &before, "MBA mixed operand widths");
+}

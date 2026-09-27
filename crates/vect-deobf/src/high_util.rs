@@ -120,7 +120,11 @@ pub(crate) struct Defs {
 impl Defs {
     pub(crate) fn new(high: &HighFunc) -> Self {
         let mut unique: FxHashMap<VarId, Def> = FxHashMap::default();
-        let mut multi = FxHashSet::default();
+        // Сколько раз переменную определяют: `Assign` и результат `Call`.
+        // Результат вызова — тоже определение: переменная, которую пишут два
+        // вызова (или вызов и `Assign`), в разных точках держит разное, и
+        // подставлять ей источник `Assign` нельзя.
+        let mut count: FxHashMap<VarId, u32> = FxHashMap::default();
         let mut mem_before = Vec::with_capacity(high.blocks.len());
         for (bi, b) in high.blocks.iter().enumerate() {
             let mut n = 0u32;
@@ -132,22 +136,36 @@ impl Defs {
                         if high.phi.get(dst.index()) == Some(&true) {
                             continue;
                         }
-                        if unique.insert(*dst, Def { src: *src, block: bi, stmt: si }).is_some() {
-                            multi.insert(*dst);
+                        *count.entry(*dst).or_default() += 1;
+                        unique.insert(*dst, Def { src: *src, block: bi, stmt: si });
+                    }
+                    Stmt::Call { ret, .. } => {
+                        n += 1;
+                        if let Some(r) = ret
+                            && high.phi.get(r.index()) != Some(&true)
+                        {
+                            *count.entry(*r).or_default() += 1;
+                            unique.remove(r);
                         }
                     }
-                    Stmt::Store { .. } | Stmt::Call { .. } => n += 1,
+                    Stmt::Store { .. } => n += 1,
                     _ => {}
                 }
             }
             row.push(n);
             mem_before.push(row);
         }
-        for d in &multi {
-            unique.remove(d);
-        }
+        let multi: FxHashSet<VarId> =
+            count.iter().filter(|&(_, &c)| c > 1).map(|(&v, _)| v).collect();
+        unique.retain(|v, _| count.get(v) == Some(&1));
         let by_id = high.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
         Defs { unique, multi, by_id, mem_before }
+    }
+
+    /// Переменную определяют больше одного раза (`Assign` или результат
+    /// `Call`): её значение зависит от места чтения.
+    pub(crate) fn is_multi(&self, v: VarId) -> bool {
+        self.multi.contains(&v)
     }
 
     /// Единственное определение не-φ переменной.
@@ -163,6 +181,28 @@ impl Defs {
     pub(crate) fn epoch(&self, block: usize, stmt: usize) -> (u32, u32) {
         let n = self.mem_before.get(block).and_then(|r| r.get(stmt)).copied().unwrap_or(u32::MAX);
         (block as u32, n)
+    }
+
+    /// В дереве `e` есть переменная с несколькими определениями (чтения
+    /// памяти не в счёт).
+    pub(crate) fn has_multi_var(&self, high: &HighFunc, e: ExprId) -> bool {
+        let mut stack = vec![e];
+        let mut seen = FxHashSet::default();
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if seen.len() > MAX_NODES as usize {
+                return true;
+            }
+            match high.expr(x) {
+                ExprKind::Var(v) if self.multi.contains(v) => return true,
+                ExprKind::Op { args, .. } => stack.extend(args.iter().copied()),
+                ExprKind::Load { addr, .. } => stack.push(*addr),
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Можно ли перенести дерево `e` на другое место программы, не меняя
@@ -415,16 +455,18 @@ fn norm_at(high: &HighFunc, at: At, defs: &Defs) -> At {
 fn eq_step(high: &HighFunc, a: At, b: At, defs: &Defs, budget: &mut Budget) -> bool {
     let a = norm_at(high, a, defs);
     let b = norm_at(high, b, defs);
-    if a.e == b.e {
-        // Тот же узел: у `Load` — если его значение взято в одной точке.
-        return !matches!(high.expr(a.e), ExprKind::Load { .. })
-            || same_epoch(defs, a, b, budget.here);
+    // Тот же узел в той же точке — одно значение. В разных точках — только
+    // если значение от места не зависит (нет `Load` и переменных с
+    // несколькими определениями); иначе — поэлементно ниже: `Load` сверит
+    // эпохи памяти, переменная — место.
+    if a.e == b.e && (a.def == b.def || defs.relocatable(high, a.e)) {
+        return true;
     }
     match (high.expr(a.e), high.expr(b.e)) {
         (ExprKind::Const { value: va, size: sa }, ExprKind::Const { value: vb, size: sb }) => {
             sa == sb && (va & mask(*sa)) == (vb & mask(*sb))
         }
-        (ExprKind::Var(x), ExprKind::Var(y)) => x == y,
+        (ExprKind::Var(x), ExprKind::Var(y)) => x == y && (!defs.is_multi(*x) || a.def == b.def),
         (
             ExprKind::Op { code: ca, args: aa, size: sa },
             ExprKind::Op { code: cb, args: ab, size: sb },
@@ -529,6 +571,118 @@ fn linear_rec(cx: &mut LinCx, id: ExprId, scale: i64, k: &mut u64, terms: &mut V
         },
     }
     cx.budget.leave();
+}
+
+/// Точная линейная форма адреса по модулю его ширины: `(k, [(терм,
+/// масштаб)])`, где `id ≡ k + Σ терм·масштаб (mod 2^(8·ширина id))`.
+///
+/// В отличие от [`linear`], не снимает расширения и `Piece` (они меняют
+/// значение) и не входит в арифметику уже корня: `zext((p + 1):4):8` — это
+/// не `p + 1`, у 4-байтной суммы свой перенос. Снимаются только `Copy` и
+/// `SubPiece(x, 0)` не уже корня — по модулю ширины корня это `x`. Две
+/// формы с одинаковыми `k` и термами — одно значение (термы — узлы, их
+/// значения на месте вычисления сравнивает вызывающий).
+pub(crate) fn linear_exact(
+    high: &HighFunc,
+    id: ExprId,
+    defs: &Defs,
+    w: &mut Work,
+) -> (u64, Vec<(ExprId, i64)>) {
+    let width = size_of(high, peek(high, id, defs));
+    let mut budget = Budget::new();
+    let mut terms = Vec::new();
+    let mut k = 0u64;
+    linear_exact_rec(high, defs, id, 1, width, &mut budget, &mut k, &mut terms);
+    w.add(u64::from(budget.used()));
+    (k & mask(width), terms)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn linear_exact_rec(
+    high: &HighFunc,
+    defs: &Defs,
+    id: ExprId,
+    scale: i64,
+    width: u16,
+    budget: &mut Budget,
+    k: &mut u64,
+    terms: &mut Vec<(ExprId, i64)>,
+) {
+    let mut id = peek(high, id, defs);
+    for _ in 0..MAX_DEPTH {
+        id = match high.expr(id) {
+            ExprKind::Op { code: OpCode::Copy, args, .. } if args.len() == 1 => {
+                peek(high, args[0], defs)
+            }
+            ExprKind::Op { code: OpCode::SubPiece, args, size }
+                if args.len() == 2
+                    && *size == width
+                    && const_val(high, args[1], defs) == Some(0)
+                    && size_of(high, peek(high, args[0], defs)) >= width =>
+            {
+                peek(high, args[0], defs)
+            }
+            _ => break,
+        };
+    }
+    if !budget.enter() {
+        terms.push((id, scale));
+        return;
+    }
+    let wide = size_of(high, id) >= width;
+    match high.expr(id) {
+        ExprKind::Const { value, .. } => *k = k.wrapping_add(value.wrapping_mul(scale as u64)),
+        ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 && wide => {
+            linear_exact_rec(high, defs, args[0], scale, width, budget, k, terms);
+            linear_exact_rec(high, defs, args[1], scale, width, budget, k, terms);
+        }
+        ExprKind::Op { code: OpCode::IntSub, args, .. } if args.len() == 2 && wide => {
+            linear_exact_rec(high, defs, args[0], scale, width, budget, k, terms);
+            linear_exact_rec(high, defs, args[1], scale.wrapping_neg(), width, budget, k, terms);
+        }
+        ExprKind::Op { code: OpCode::IntLeft, args, .. } if args.len() == 2 && wide => {
+            match const_val(high, args[1], defs) {
+                Some(sh) if sh < 8 => linear_exact_rec(
+                    high,
+                    defs,
+                    args[0],
+                    scale.wrapping_mul(1i64 << sh),
+                    width,
+                    budget,
+                    k,
+                    terms,
+                ),
+                _ => terms.push((id, scale)),
+            }
+        }
+        ExprKind::Op { code: OpCode::IntMult, args, .. } if args.len() == 2 && wide => {
+            match (const_val(high, args[0], defs), const_val(high, args[1], defs)) {
+                (Some(c), _) => linear_exact_rec(
+                    high,
+                    defs,
+                    args[1],
+                    scale.wrapping_mul(c as i64),
+                    width,
+                    budget,
+                    k,
+                    terms,
+                ),
+                (_, Some(c)) => linear_exact_rec(
+                    high,
+                    defs,
+                    args[0],
+                    scale.wrapping_mul(c as i64),
+                    width,
+                    budget,
+                    k,
+                    terms,
+                ),
+                _ => terms.push((id, scale)),
+            }
+        }
+        _ => terms.push((id, scale)),
+    }
+    budget.leave();
 }
 
 /// Собрать предшественников заново по `succs`.

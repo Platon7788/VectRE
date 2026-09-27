@@ -74,7 +74,7 @@ fn rewrite_at(
     match (*code, mode) {
         (OpCode::IntAdd, Mode::Named) => {
             if let Some((x, y)) = pair_and_or(high, a, b, defs, w)
-                && movable(high, defs, &[x, y])
+                && movable(high, defs, &[x, y], size)
             {
                 return Some(binop(OpCode::IntAdd, x, y, size));
             }
@@ -82,31 +82,36 @@ fn rewrite_at(
         }
         (OpCode::IntAdd, Mode::WrongAndorToX) => {
             let (x, y) = pair_and_or(high, a, b, defs, w)?;
-            movable(high, defs, &[x, y]).then(|| high.expr(x.e).clone())
+            movable(high, defs, &[x, y], size).then(|| high.expr(x.e).clone())
         }
         (OpCode::IntSub, Mode::Named) => {
             let (x, y) = pair_or_and(high, a, b, defs, w)?;
-            movable(high, defs, &[x, y]).then(|| binop(OpCode::IntXor, x, y, size))
+            movable(high, defs, &[x, y], size).then(|| binop(OpCode::IntXor, x, y, size))
         }
         _ => None,
     }
 }
 
-/// Операнды, взятые из определений переменных, можно перенести сюда.
-fn movable(high: &HighFunc, defs: &Defs, xs: &[At]) -> bool {
-    xs.iter().all(|x| x.def.is_none() || defs.relocatable(high, x.e))
+/// Операнды, взятые из определений переменных, можно перенести сюда, и
+/// ширина каждого — ширина переписываемого узла. Переменная шире своего
+/// источника (`v:8 = x & y` в 4 байтах) несёт расширенное значение, и
+/// `IntAdd:8(x:4, y:4)` — узел со входами другой ширины.
+fn movable(high: &HighFunc, defs: &Defs, xs: &[At], size: u16) -> bool {
+    xs.iter().all(|x| {
+        high_util::size_of(high, x.e) == size && (x.def.is_none() || defs.relocatable(high, x.e))
+    })
 }
 
 fn mba_neg(high: &HighFunc, a: At, b: At, defs: &Defs, size: u16) -> Option<ExprKind> {
     if let Some(x) = as_unop(high, a, OpCode::IntNot, defs)
         && high_util::is_const(high, b.e, defs, 1)
-        && movable(high, defs, &[x])
+        && movable(high, defs, &[x], size)
     {
         return Some(unop(OpCode::IntNegate, x, size));
     }
     if high_util::is_const(high, a.e, defs, 1)
         && let Some(x) = as_unop(high, b, OpCode::IntNot, defs)
-        && movable(high, defs, &[x])
+        && movable(high, defs, &[x], size)
     {
         return Some(unop(OpCode::IntNegate, x, size));
     }

@@ -15,6 +15,16 @@
 //! перед чтением): два чтения одного адреса через `Store` — разные атомы
 //! (DEOBF-6). ANF больше [`MAX_MONOMIALS`] мономов — «не доказано», а не
 //! экспонента (DEOBF-2).
+//!
+//! Младший бит (RV-H, находка 3): `a << s` — ноль при `s ≠ 0`, `lsb(a)` при
+//! `s == 0`, а при неизвестном `s` — атом (раньше — «без сдвига», и
+//! `((x << y) ^ x) & 1` «доказывался» нулём). `!v` — инверсия бита только у
+//! значения 0/1 (сравнения, логические операции): `!2 == 0`. Значение,
+//! зависящее от места (переменная с несколькими определениями — `Assign`
+//! или результат `Call`, узел с чтением памяти), — атом своего места; тот
+//! же узел в другой точке — другой атом, и `expr_eq` сравнивает его так же.
+//! Ключ адреса — точная форма ([`high_util::linear_exact`]), без снятия
+//! `Piece` и расширений.
 
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
@@ -143,16 +153,48 @@ impl Cx<'_> {
         }
     }
 
-    /// Как [`Self::binop`], но сквозь `Piece` и сужения: только для вопросов
-    /// о младших битах.
+    /// Как [`Self::binop`], но сквозь обёртки, сохраняющие младшие 32 бита
+    /// ([`Self::low32`]): только для вопросов о них.
     fn binop_low(&self, at: At, code: OpCode) -> Option<(At, At)> {
-        let p = high_util::peel_at(self.high, at, self.defs, Peel::Low);
+        let p = self.low32(at);
         match self.high.expr(p.e) {
             ExprKind::Op { code: c, args, .. } if *c == code && args.len() == 2 => {
                 Some((At { e: args[0], def: p.def }, At { e: args[1], def: p.def }))
             }
             _ => None,
         }
+    }
+
+    /// Снять подстановки и обёртки, у которых младшие 32 бита те же, что у
+    /// аргумента: `Copy`, `ZExt`/`SExt`, `SubPiece(x, 0)`, `Piece(hi, lo) →
+    /// lo` — только пока ширина не меньше 4 байт. [`Peel::Low`] снимал и
+    /// сужения до байта, и `zext(x:1)` выдавал за `x`.
+    fn low32(&self, at: At) -> At {
+        let high = self.high;
+        let mut cur = self.peek(at);
+        for _ in 0..high_util::MAX_DEPTH {
+            let next = match high.expr(cur.e) {
+                ExprKind::Op {
+                    code: OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy,
+                    args,
+                    ..
+                } if args.len() == 1 => args[0],
+                ExprKind::Op { code: OpCode::SubPiece, args, size }
+                    if args.len() == 2
+                        && *size >= 4
+                        && self.is_const(At { e: args[1], def: cur.def }, 0) =>
+                {
+                    args[0]
+                }
+                ExprKind::Op { code: OpCode::Piece, args, .. } if args.len() == 2 => args[1],
+                _ => return cur,
+            };
+            if high_util::size_of(high, high_util::peek(high, next, self.defs)) < 4 {
+                return cur;
+            }
+            cur = self.peek(At { e: next, def: cur.def });
+        }
+        cur
     }
 
     fn unop(&self, at: At, code: OpCode) -> Option<At> {
@@ -361,52 +403,116 @@ impl Cx<'_> {
     }
 
     /// MSVC x86 `/Od`: `t = n & 0x80000001; jns join; t = ((t-1)|-2)+1; join: φ`.
+    ///
+    /// Доказывает, что φ `v` на входе `join` — ноль ровно тогда, когда `n`
+    /// чётно. Для этого проверяется вся форма, а не только правка: φ стоит
+    /// в `join` (`phi_blocks`), у `join` ровно два предшественника — развилка
+    /// и правка; правка — единственный путь развилка → правка → `join`;
+    /// значение слота на выходе развилки — само `t`; каждое отрицательное `t`
+    /// уходит в правку (неотрицательное `t` ∈ {0, 1} правка не портит: 0 → 0,
+    /// 1 → −1); все сравнения — в 32 битах. Места вычисления (`At::def`) —
+    /// настоящие операторы развилки и правки, не место вопроса.
     fn msvc32_srem2(&mut self, v: VarId) -> Option<At> {
         let high = self.high;
         let origin = high.vars.get(v.index())?.origin;
-        let join = &high.blocks[*self.join.get_or_init(|| join_blocks(high)).get(&v)?];
-        let preds: Vec<_> = if join.preds.len() >= 2 {
-            join.preds.clone()
-        } else {
+        let join_i = self.phi_block(v)?;
+        let join = &high.blocks[join_i];
+        let mut preds: Vec<_> = if join.preds.is_empty() {
             high.blocks.iter().filter(|b| b.succs.contains(&join.id)).map(|b| b.id).collect()
+        } else {
+            join.preds.clone()
         };
+        preds.sort_unstable();
+        preds.dedup();
         if preds.len() != 2 {
             return None;
         }
-        let mut fork: Option<&HighBlock> = None;
-        let mut adjust: Option<&HighBlock> = None;
+        let mut fork: Option<usize> = None;
+        let mut adjust: Option<usize> = None;
         for &pid in &preds {
-            let pb = high_util::block(high, self.defs, pid)?;
-            match pb.stmts.last() {
-                Some(Stmt::Branch { cond: Some(_), .. }) if fork.is_none() => fork = Some(pb),
-                _ if adjust.is_none() => adjust = Some(pb),
+            let pi = self.defs.index_of(pid)?;
+            match high.blocks[pi].stmts.last() {
+                Some(Stmt::Branch { cond: Some(_), .. }) if fork.is_none() => fork = Some(pi),
+                _ if adjust.is_none() => adjust = Some(pi),
                 _ => return None,
             }
         }
-        let fork = fork?;
-        let adjust = adjust?;
-        let Some(Stmt::Branch { cond: Some(c), .. }) = fork.stmts.last() else {
+        let (fi, ai) = (fork?, adjust?);
+        let (fork, adjust) = (&high.blocks[fi], &high.blocks[ai]);
+        // Правка — только между развилкой и `join`.
+        if adjust.succs.as_slice() != [join.id] || !only_pred(high, adjust, fork.id) {
+            return None;
+        }
+        let Some(Stmt::Branch { cond: Some(c), taken, fall, leave: None, .. }) = fork.stmts.last()
+        else {
             return None;
         };
-        let t = self.sless_arg(At { e: *c, def: None })?;
+        let mut succs = fork.succs.clone();
+        succs.sort_unstable();
+        succs.dedup();
+        let mut want = vec![adjust.id, join.id];
+        want.sort_unstable();
+        if succs != want {
+            return None;
+        }
+        let cond_at = At { e: *c, def: Some((fi, fork.stmts.len() - 1)) };
+        let (t, taken_if_negative) = self.sign_test(cond_at)?;
+        let negative_to_adjust =
+            if taken_if_negative { *taken == adjust.id } else { *fall == Some(adjust.id) };
+        if !negative_to_adjust {
+            return None;
+        }
         let n = self.and_sign_lsb(t)?;
-        let adj = last_def(high, adjust, origin)?;
-        self.is_srem2_adjust(At { e: adj, def: None }, t).then_some(n)
+        // Путь развилка → `join` несёт в слот `t` без правки.
+        let (fv, fs) = last_write(high, fork, origin)?;
+        let fv = self.low32(At { e: fv, def: Some((fi, fs)) });
+        if !self.same(fv, t) {
+            return None;
+        }
+        let (adj, as_) = last_write(high, adjust, origin)?;
+        self.is_srem2_adjust(At { e: adj, def: Some((ai, as_)) }, t).then_some(n)
     }
 
-    fn sless_arg(&mut self, cond: At) -> Option<At> {
-        let inner = self.unop(cond, OpCode::BoolNot).unwrap_or(cond);
-        let (a, b) = self.binop(inner, OpCode::IntSLess)?;
-        if self.is_const(b, 0) {
-            Some(a)
-        } else if self.is_const(a, 0) {
-            Some(b)
-        } else {
-            None
+    /// Блок φ `v`: из `phi_blocks` построителя. У High, собранного руками,
+    /// их нет вовсе — тогда первый блок, что читает `v` и не пишет её.
+    fn phi_block(&self, v: VarId) -> Option<usize> {
+        let high = self.high;
+        if high.phi_blocks.is_empty() {
+            return self.join.get_or_init(|| join_blocks(high)).get(&v).copied();
         }
+        let (_, b) = high.phi_blocks.iter().find(|(x, _)| *x == v)?;
+        self.defs.index_of(*b)
+    }
+
+    /// Условие — проверка знака 32-битного `t`: `t < 0` или `0 < t` (и их
+    /// `!`). Второе — берётся ли переход `taken` на **каждом** отрицательном
+    /// `t` (иначе на каждом отрицательном берётся `fall`).
+    fn sign_test(&mut self, cond: At) -> Option<(At, bool)> {
+        let mut cur = cond;
+        let mut negated = false;
+        while let Some(inner) = self.unop(cur, OpCode::BoolNot) {
+            negated = !negated;
+            cur = inner;
+        }
+        let (a, b) = self.binop(cur, OpCode::IntSLess)?;
+        // `t < 0` — истинно на отрицательных; `0 < t` — ложно на них.
+        let (t, true_if_negative) = if self.is_const(b, 0) {
+            (a, true)
+        } else if self.is_const(a, 0) {
+            (b, false)
+        } else {
+            return None;
+        };
+        if high_util::size_of(self.high, self.peek(t).e) != 4 {
+            return None;
+        }
+        Some((t, true_if_negative != negated))
     }
 
     fn and_sign_lsb(&mut self, id: At) -> Option<At> {
+        if high_util::size_of(self.high, self.strict(id).e) != 4 {
+            return None;
+        }
         let (a, b) = self.binop(id, OpCode::IntAnd)?;
         if self.is_const(b, SIGN_AND_LSB) {
             Some(a)
@@ -521,9 +627,16 @@ impl Cx<'_> {
         }
         let high = self.high;
         let at = |x: ExprId| At { e: x, def: e.def };
+        // Значение, зависящее от места (чтение памяти, переменная с
+        // несколькими определениями), — атом этого места: тот же узел в
+        // другой точке — другой атом.
+        let place = self.place(e);
         let anf: Anf = match high.expr(e.e) {
             ExprKind::Const { value, .. } => bit(*value & 1 != 0),
-            ExprKind::Var(v) => atom(Atom::Var(v.index() as u32)),
+            ExprKind::Var(v) => atom(Atom::Var {
+                var: v.index() as u32,
+                place: self.defs.is_multi(*v).then_some(place),
+            }),
             ExprKind::Load { addr, size, .. } => atom(self.load_atom(e, *addr, *size)),
             ExprKind::Op { code, args, .. } => match (*code, args.as_slice()) {
                 (OpCode::IntAdd | OpCode::IntXor | OpCode::IntSub, [a, b]) => {
@@ -541,22 +654,33 @@ impl Cx<'_> {
                     let y = self.lsb_anf(at(*b), memo, budget)?;
                     anf_xor(&anf_xor(&x, &y), &anf_and(&x, &y)?)
                 }
-                (OpCode::IntNot | OpCode::BoolNot, [a]) => {
+                (OpCode::IntNot, [a]) => {
+                    let x = self.lsb_anf(at(*a), memo, budget)?;
+                    anf_xor(&x, &bit(true))
+                }
+                // `!v` — это `v == 0`, а не `v ^ 1`: младший бит `!2` — 0, а
+                // не 1. Инверсия бита верна, только если `v` — 0 или 1.
+                (OpCode::BoolNot, [a]) if self.is_bool(at(*a)) => {
                     let x = self.lsb_anf(at(*a), memo, budget)?;
                     anf_xor(&x, &bit(true))
                 }
                 (OpCode::IntNegate | OpCode::IntZExt | OpCode::IntSExt, [a]) => {
                     (*self.lsb_anf(at(*a), memo, budget)?).clone()
                 }
+                // Младший бит `a << s` — `lsb(a)`, только если `s == 0`;
+                // при `s ≠ 0` (и при `s` не меньше ширины) — ноль. Сдвиг на
+                // неизвестное — не «без сдвига», а атом.
                 (OpCode::IntLeft, [a, s]) => match high_util::const_val(high, *s, self.defs) {
-                    Some(sh) if sh >= 1 => bit(false),
-                    _ => (*self.lsb_anf(at(*a), memo, budget)?).clone(),
+                    Some(0) => (*self.lsb_anf(at(*a), memo, budget)?).clone(),
+                    Some(_) => bit(false),
+                    None if self.count_nonzero(at(*s)) => bit(false),
+                    None => atom(self.expr_atom(e, place)),
                 },
                 (OpCode::SubPiece, [a, off]) if self.is_const(at(*off), 0) => {
                     (*self.lsb_anf(at(*a), memo, budget)?).clone()
                 }
                 (OpCode::Piece, [_, lo]) => (*self.lsb_anf(at(*lo), memo, budget)?).clone(),
-                _ => atom(Atom::Expr(e.e.index() as u32)),
+                _ => atom(self.expr_atom(e, place)),
             },
         };
         budget.leave();
@@ -569,7 +693,9 @@ impl Cx<'_> {
     }
 
     /// Атом чтения: адрес (база + смещение) и эпоха памяти места, где
-    /// значение вычислено. Адрес не разобран — сам узел `Load` в той же эпохе.
+    /// значение вычислено. Адрес не разобран — сам узел `Load` в той же
+    /// эпохе; если в адресе переменная с несколькими определениями — в том
+    /// же месте, эпохи мало.
     fn load_atom(&mut self, load: At, addr: ExprId, size: u16) -> Atom {
         let epoch = match load.def {
             Some((b, s)) => self.defs.epoch(b, s),
@@ -577,36 +703,121 @@ impl Cx<'_> {
         };
         match self.addr_key(At { e: addr, def: load.def }) {
             Some((base, offset)) => Atom::Load { base, offset, size, epoch },
-            None => Atom::LoadAt { expr: load.e.index() as u32, epoch },
+            None => Atom::LoadAt {
+                expr: load.e.index() as u32,
+                epoch,
+                place: self.defs.has_multi_var(self.high, addr).then(|| self.place(load)),
+            },
         }
     }
 
+    /// Точная форма адреса ([`high_util::linear_exact`]): константа или
+    /// переменная с единственным определением плюс смещение. Раньше —
+    /// [`Peel::Low`], и `[Piece(a, p)]` с `[Piece(b, p)]` (или `zext(p + 1)`
+    /// с `p + 1`) давали один атом.
     fn addr_key(&mut self, id: At) -> Option<(u32, i64)> {
-        let (k, terms) =
-            high_util::linear(self.high, id.e, self.defs, self.w, Peel::Low, &|_| None);
+        let (k, terms) = high_util::linear_exact(self.high, id.e, self.defs, self.w);
         match terms.as_slice() {
             [] => Some((u32::MAX, k as i64)),
             [(t, 1)] => match self.high.expr(*t) {
-                ExprKind::Var(v) => Some((v.index() as u32, k as i64)),
+                ExprKind::Var(v) if !self.defs.is_multi(*v) => Some((v.index() as u32, k as i64)),
                 _ => None,
             },
             _ => None,
         }
     }
+
+    /// Место, где вычислено значение `at`: оператор определения или место
+    /// вопроса.
+    fn place(&self, at: At) -> (u32, u32) {
+        match at.def {
+            Some((b, s)) => (b as u32, s as u32),
+            None => HERE,
+        }
+    }
+
+    /// Атом неразобранного узла: сам узел, а если его значение зависит от
+    /// места ([`Defs::relocatable`]) — ещё и место.
+    fn expr_atom(&self, at: At, place: (u32, u32)) -> Atom {
+        Atom::Expr {
+            expr: at.e.index() as u32,
+            place: (!self.defs.relocatable(self.high, at.e)).then_some(place),
+        }
+    }
+
+    /// Значение — 0 или 1: сравнение или логическая операция.
+    fn is_bool(&self, at: At) -> bool {
+        let p = self.strict(at);
+        matches!(
+            self.high.expr(p.e),
+            ExprKind::Op {
+                code: OpCode::IntEqual
+                    | OpCode::IntNotEqual
+                    | OpCode::IntLess
+                    | OpCode::IntLessEqual
+                    | OpCode::IntSLess
+                    | OpCode::IntSLessEqual
+                    | OpCode::IntCarry
+                    | OpCode::IntSCarry
+                    | OpCode::IntSBorrow
+                    | OpCode::BoolAnd
+                    | OpCode::BoolOr
+                    | OpCode::BoolNot,
+                ..
+            }
+        )
+    }
+
+    /// Счётчик сдвига доказанно не ноль: ненулевая константа или `x | c` с
+    /// ненулевой `c` (без рекурсии: вопрос задают изнутри ANF).
+    fn count_nonzero(&self, at: At) -> bool {
+        let p = self.strict(at);
+        if let Some(c) = high_util::const_val(self.high, p.e, self.defs) {
+            return c != 0;
+        }
+        match self.high.expr(p.e) {
+            ExprKind::Op { code: OpCode::IntOr, args, .. } if args.len() == 2 => args
+                .iter()
+                .any(|&a| high_util::const_val(self.high, a, self.defs).is_some_and(|c| c != 0)),
+            _ => false,
+        }
+    }
 }
+
+/// Место вопроса ([`Cx::place`] при `At::def == None`).
+const HERE: (u32, u32) = (u32::MAX, u32::MAX);
 
 const SIGN_AND_LSB: u64 = 0x8000_0001;
 const MINUS_TWO_U32: u64 = 0xFFFF_FFFE;
 
-fn last_def(high: &HighFunc, block: &HighBlock, origin: VarOrigin) -> Option<ExprId> {
-    for s in block.stmts.iter().rev() {
-        if let Stmt::Assign { dst, src, .. } = s
-            && high.vars.get(dst.index()).is_some_and(|v| v.origin == origin)
-        {
-            return Some(*src);
+/// Последняя запись слота `origin` в блоке: источник `Assign` и номер
+/// оператора. `None` — слот в блоке не пишут, или после записи стоит вызов
+/// (он портит регистр — результатом или по модели вызова).
+fn last_write(high: &HighFunc, block: &HighBlock, origin: VarOrigin) -> Option<(ExprId, usize)> {
+    for (i, s) in block.stmts.iter().enumerate().rev() {
+        match s {
+            Stmt::Assign { dst, src, .. }
+                if high.vars.get(dst.index()).is_some_and(|v| v.origin == origin) =>
+            {
+                return Some((*src, i));
+            }
+            Stmt::Call { .. } => return None,
+            _ => {}
         }
     }
     None
+}
+
+/// Единственный предшественник `block` — `pred`.
+fn only_pred(high: &HighFunc, block: &HighBlock, pred: BlockId) -> bool {
+    let mut preds: Vec<BlockId> = if block.preds.is_empty() {
+        high.blocks.iter().filter(|b| b.succs.contains(&block.id)).map(|b| b.id).collect()
+    } else {
+        block.preds.clone()
+    };
+    preds.sort_unstable();
+    preds.dedup();
+    preds.as_slice() == [pred]
 }
 
 /// Первый по порядку блок, который читает переменную и не пишет её —
@@ -669,9 +880,16 @@ type Anf = BTreeSet<BTreeSet<Atom>>;
 /// ANF по узлу и месту его вычисления.
 type AnfMemo = FxHashMap<(ExprId, Option<(usize, usize)>), Rc<Anf>>;
 
+/// Атом ANF. `place` — место вычисления (оператор или [`HERE`]) у значений,
+/// зависящих от места: переменная с несколькими определениями, узел с
+/// чтением памяти или такой переменной. `None` — значение от места не
+/// зависит.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Atom {
-    Var(u32),
+    Var {
+        var: u32,
+        place: Option<(u32, u32)>,
+    },
     /// Чтение `base + offset` шириной `size` в эпохе памяти `epoch`.
     Load {
         base: u32,
@@ -683,8 +901,12 @@ enum Atom {
     LoadAt {
         expr: u32,
         epoch: (u32, u32),
+        place: Option<(u32, u32)>,
     },
-    Expr(u32),
+    Expr {
+        expr: u32,
+        place: Option<(u32, u32)>,
+    },
 }
 
 fn anf_const(anf: &Anf) -> Option<bool> {
