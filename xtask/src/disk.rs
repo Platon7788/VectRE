@@ -11,7 +11,16 @@
 //!   [`superseded`]), самые старые первыми, пока место не вернётся выше
 //!   мягкого порога;
 //! - если и после чистки ниже жёсткого минимума ([`HARD_ENV`], 8 ГБ) —
-//!   отказ с томом, свободным местом и тем, что занимает `target`.
+//!   отказ с томом, свободным местом и тем, что занимает `target`;
+//! - независимо от свободного места: если сам `target` больше предела
+//!   ([`CAP_ENV`], 40 ГБ; `0` — без предела), чистятся вытесненные юниты
+//!   `deps`, пока он не станет не больше предела (EXT-1: `target` дорастал
+//!   до 50–70 ГБ и тогда, когда на томе ещё было место, — и отнимал его у
+//!   соседних репозиториев). `incremental` предел не трогает: это живой кэш
+//!   (старые сессии rustc убирает сам), а не рост, — после чистой сборки
+//!   `debug` всех целей он 7,8 ГБ из 39, и снос на каждом шаге пересобирал
+//!   бы его каждый раз. Если и без вытесненного `target` больше предела —
+//!   это живые артефакты: страж говорит об этом и идёт дальше.
 //!
 //! Чего страж не трогает никогда: ничего вне `<repo>/target` (другой
 //! `CARGO_TARGET_DIR` — только проверка порогов, без чистки), каталоги
@@ -50,8 +59,12 @@ use anyhow::bail;
 pub const SOFT_ENV: &str = "VECTRE_DISK_SOFT_GB";
 /// Жёсткий минимум, ГБ: ниже и после чистки — отказ.
 pub const HARD_ENV: &str = "VECTRE_DISK_HARD_GB";
+/// Предел размера своего `target`, ГБ: больше — чистка до предела; `0` —
+/// предела нет.
+pub const CAP_ENV: &str = "VECTRE_TARGET_CAP_GB";
 const SOFT_DEFAULT_GB: u64 = 25;
 const HARD_DEFAULT_GB: u64 = 8;
+const CAP_DEFAULT_GB: u64 = 40;
 const GB: u64 = 1 << 30;
 
 /// Где свободное место относительно порогов.
@@ -75,20 +88,53 @@ pub fn classify(free: u64, soft: u64, hard: u64) -> Level {
     }
 }
 
+/// Что страж делает перед шагом ([`decide`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decision {
+    /// Свободное место относительно порогов.
+    pub level: Level,
+    /// Свой `target` больше предела [`CAP_ENV`].
+    pub over_cap: bool,
+}
+
+impl Decision {
+    /// Чистить свой `target`: мало места на томе или он сам больше предела.
+    pub fn sweep(self) -> bool {
+        self.level != Level::Ok || self.over_cap
+    }
+}
+
+/// Решение стража: `free` — свободно на томе, `size` — размер своего
+/// `target` (`None` — не мерили: чужой каталог сборки или предела нет),
+/// `cap` — предел (`None` — нет).
+pub fn decide(free: u64, size: Option<u64>, soft: u64, hard: u64, cap: Option<u64>) -> Decision {
+    let over_cap = matches!((size, cap), (Some(size), Some(cap)) if size > cap);
+    Decision { level: classify(free, soft, hard), over_cap }
+}
+
+/// Целые ГБ из переменной `name`; нет переменной — `default`.
+fn read_gb(get: &impl Fn(&str) -> Option<String>, name: &str, default: u64) -> anyhow::Result<u64> {
+    match get(name) {
+        None => Ok(default),
+        Some(s) => s
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| anyhow::anyhow!("{name}={s:?}: whole gigabytes expected ({e})")),
+    }
+}
+
 /// Пороги из окружения (целые ГБ). Мягкий не ниже жёсткого.
 pub fn thresholds(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<(u64, u64)> {
-    let read = |name: &str, default: u64| -> anyhow::Result<u64> {
-        match get(name) {
-            None => Ok(default),
-            Some(s) => s
-                .trim()
-                .parse::<u64>()
-                .map_err(|e| anyhow::anyhow!("{name}={s:?}: whole gigabytes expected ({e})")),
-        }
-    };
-    let soft = read(SOFT_ENV, SOFT_DEFAULT_GB)?;
-    let hard = read(HARD_ENV, HARD_DEFAULT_GB)?;
+    let soft = read_gb(&get, SOFT_ENV, SOFT_DEFAULT_GB)?;
+    let hard = read_gb(&get, HARD_ENV, HARD_DEFAULT_GB)?;
     Ok((soft.max(hard) * GB, hard * GB))
+}
+
+/// Предел размера `target` из окружения (целые ГБ, байтами); `0` —
+/// предела нет.
+pub fn target_cap(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<u64>> {
+    let cap = read_gb(&get, CAP_ENV, CAP_DEFAULT_GB)?;
+    Ok((cap > 0).then_some(cap * GB))
 }
 
 /// Один файл в `deps`: имя, размер, время изменения.
@@ -273,12 +319,20 @@ pub struct Swept {
     pub busy: Vec<PathBuf>,
 }
 
-/// Чистка своего `target`: `incremental` всех свободных профилей, затем
-/// вытесненные юниты `deps` от старых к новым, пока `free()` не станет
-/// `>= goal`. `free` спрашивается после каждого удаления — вернувшееся
-/// место считает том, а не сумма размеров (поднятые бинарники — жёсткие
-/// ссылки на файлы `deps`).
-pub fn sweep(target: &Path, goal: u64, mut free: impl FnMut() -> u64) -> Swept {
+impl Swept {
+    /// Удалено байт (по размерам файлов).
+    pub fn bytes(&self) -> u64 {
+        self.removed.iter().map(|r| r.1).sum()
+    }
+}
+
+/// Чистка своего `target`: при `incremental` — `*/incremental` всех
+/// свободных профилей, затем вытесненные юниты `deps` от старых к новым,
+/// пока `enough(удалено байт)` не ответит `true`. Спрашивается перед каждым
+/// юнитом; у стража это «свободное место вернулось выше мягкого порога» (его
+/// считает том, а не сумма размеров: поднятые бинарники — жёсткие ссылки на
+/// файлы `deps`) и «`target` без удалённого — не больше предела».
+pub fn sweep(target: &Path, incremental: bool, mut enough: impl FnMut(u64) -> bool) -> Swept {
     let mut swept = Swept::default();
     let mut locks = Vec::new();
     let mut profiles = Vec::new();
@@ -293,7 +347,7 @@ pub fn sweep(target: &Path, goal: u64, mut free: impl FnMut() -> u64) -> Swept {
     }
     let inside = |p: &Path| p.starts_with(target) && p != target;
 
-    for prof in &profiles {
+    for prof in profiles.iter().filter(|_| incremental) {
         let inc = prof.join("incremental");
         for e in fs::read_dir(&inc).into_iter().flatten().flatten() {
             let p = e.path();
@@ -313,7 +367,7 @@ pub fn sweep(target: &Path, goal: u64, mut free: impl FnMut() -> u64) -> Swept {
     }
     units.sort_by_key(|u| u.1.mtime);
     for (deps, unit) in units {
-        if free() >= goal {
+        if enough(swept.bytes()) {
             break;
         }
         for name in &unit.files {
@@ -402,11 +456,14 @@ pub struct Guard {
     own: bool,
     soft: u64,
     hard: u64,
+    /// Предел размера своего `target` ([`CAP_ENV`]); `None` — нет.
+    cap: Option<u64>,
 }
 
 impl Guard {
     pub fn new(cargo: &str, root: &Path) -> anyhow::Result<Self> {
         let (soft, hard) = thresholds(|k| std::env::var(k).ok())?;
+        let cap = target_cap(|k| std::env::var(k).ok())?;
         let target = target_dir(cargo, root);
         fs::create_dir_all(&target)?;
         // Канонический путь без `\\?\` у обычного диска — для сравнения и
@@ -414,41 +471,74 @@ impl Guard {
         let canon = |p: &Path| plain(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
         let target = canon(&target);
         let own = target == canon(&root.join("target"));
-        Ok(Self { target, own, soft, hard })
+        Ok(Self { target, own, soft, hard, cap })
     }
 
     /// Проверка перед шагом. `Err` — места меньше жёсткого минимума.
     pub fn ensure(&self) -> anyhow::Result<()> {
-        let Some(free) = free_space(&self.target) else {
+        let free = free_space(&self.target);
+        if free.is_none() {
             eprintln!(
-                "warning: disk guard: free space on {} is unknown — guard is off",
+                "warning: disk guard: free space on {} is unknown — only the target size cap applies",
                 volume_of(&self.target)
             );
-            return Ok(());
-        };
-        if classify(free, self.soft, self.hard) == Level::Ok {
+        }
+        // Размер меряется только у своего `target` и только при пределе:
+        // чужой каталог сборки страж не чистит, и мерить его незачем.
+        let size = (self.own && self.cap.is_some()).then(|| tree_size(&self.target));
+        let decision = decide(free.unwrap_or(u64::MAX), size, self.soft, self.hard, self.cap);
+        if !decision.sweep() {
             return Ok(());
         }
         let vol = volume_of(&self.target);
-        println!(
-            "disk guard: {} free on {vol} (soft threshold {}, {SOFT_ENV})",
-            gb(free),
-            gb(self.soft)
-        );
+        if let (Level::Low | Level::Critical, Some(free)) = (decision.level, free) {
+            println!(
+                "disk guard: {} free on {vol} (soft threshold {}, {SOFT_ENV})",
+                gb(free),
+                gb(self.soft)
+            );
+        }
+        if let (true, Some(size), Some(cap)) = (decision.over_cap, size, self.cap) {
+            println!(
+                "disk guard: {} occupies {}, above the cap {} ({CAP_ENV})",
+                self.target.display(),
+                gb(size),
+                gb(cap)
+            );
+        }
         let mut now = free;
         if self.own {
-            let s = sweep(&self.target, self.soft, || free_space(&self.target).unwrap_or(0));
-            let bytes: u64 = s.removed.iter().map(|r| r.1).sum();
-            now = free_space(&self.target).unwrap_or(now);
+            // `incremental` — только при нехватке места (см. модуль).
+            let incremental = decision.level != Level::Ok;
+            let s = sweep(&self.target, incremental, |removed| {
+                let space_back = free_space(&self.target).is_none_or(|f| f >= self.soft);
+                let within_cap = match (size, self.cap) {
+                    (Some(size), Some(cap)) => size.saturating_sub(removed) <= cap,
+                    _ => true,
+                };
+                space_back && within_cap
+            });
+            now = free_space(&self.target).or(now);
+            let left = size.map(|size| format!(", target ~{}", gb(size.saturating_sub(s.bytes()))));
             println!(
-                "disk guard: removed {} entries ({}) from {}; {} free now",
+                "disk guard: removed {} entries ({}) from {}; {} free now{}",
                 s.removed.len(),
-                gb(bytes),
+                gb(s.bytes()),
                 self.target.display(),
-                gb(now)
+                now.map_or_else(|| "unknown".to_owned(), gb),
+                left.unwrap_or_default()
             );
             for b in &s.busy {
                 println!("disk guard: {} is in use by another cargo — left alone", b.display());
+            }
+            if let (Some(size), Some(cap)) = (size, self.cap)
+                && size.saturating_sub(s.bytes()) > cap
+            {
+                println!(
+                    "disk guard: nothing superseded is left and {} is still above the cap — \
+                     these are live artifacts; `cargo clean` here or raise {CAP_ENV}",
+                    self.target.display()
+                );
             }
         } else {
             println!(
@@ -456,7 +546,9 @@ impl Guard {
                 self.target.display()
             );
         }
-        if classify(now, self.soft, self.hard) == Level::Critical {
+        if let Some(now) = now
+            && classify(now, self.soft, self.hard) == Level::Critical
+        {
             bail!("{}", self.refusal(&vol, now));
         }
         Ok(())
@@ -504,6 +596,34 @@ mod tests {
         let env = |k: &str| Some(if k == SOFT_ENV { "3" } else { "5" }.to_owned());
         assert_eq!(thresholds(env).unwrap(), (5 * GB, 5 * GB));
         assert!(thresholds(|_| Some("lots".into())).is_err());
+    }
+
+    /// EXT-1: предел размера `target` — чистка и при достаточном месте на
+    /// томе; без предела (`0`) или без замера (чужой каталог) — только по
+    /// месту.
+    #[test]
+    fn a_target_above_the_cap_is_swept_even_with_space_to_spare() {
+        let (soft, hard, cap) = (25 * GB, 8 * GB, Some(40 * GB));
+        let plenty = 300 * GB;
+        let d = decide(plenty, Some(40 * GB), soft, hard, cap);
+        assert_eq!(d, Decision { level: Level::Ok, over_cap: false });
+        assert!(!d.sweep(), "at the cap is within it");
+        let d = decide(plenty, Some(40 * GB + 1), soft, hard, cap);
+        assert_eq!(d, Decision { level: Level::Ok, over_cap: true });
+        assert!(d.sweep());
+        // Предела нет или размер не мерили — решает только место.
+        assert!(!decide(plenty, Some(70 * GB), soft, hard, None).sweep());
+        assert!(!decide(plenty, None, soft, hard, cap).sweep());
+        // Мало места — чистка и при маленьком `target`.
+        let d = decide(10 * GB, Some(GB), soft, hard, cap);
+        assert_eq!(d, Decision { level: Level::Low, over_cap: false });
+        assert!(d.sweep());
+        assert_eq!(decide(GB, Some(70 * GB), soft, hard, cap).level, Level::Critical);
+        // Предел из окружения: по умолчанию 40 ГБ, `0` — выключен, мусор — ошибка.
+        assert_eq!(target_cap(|_| None).unwrap(), Some(40 * GB));
+        assert_eq!(target_cap(|k| (k == CAP_ENV).then(|| "12".into())).unwrap(), Some(12 * GB));
+        assert_eq!(target_cap(|k| (k == CAP_ENV).then(|| "0".into())).unwrap(), None);
+        assert!(target_cap(|k| (k == CAP_ENV).then(|| "big".into())).is_err());
     }
 
     #[test]
@@ -607,9 +727,9 @@ mod tests {
 
         // Цель достигается после первого удалённого юнита `deps`.
         let mut calls = 0;
-        let s = sweep(&target, 1, || {
+        let s = sweep(&target, true, |_| {
             calls += 1;
-            if calls > 1 { 1 } else { 0 }
+            calls > 1
         });
         let removed: Vec<String> = s
             .removed
@@ -626,8 +746,27 @@ mod tests {
         assert!(target.join("debug").join("vectre.exe").is_file());
         assert!(outside.is_file());
 
+        // Цель по удалённым байтам (предел размера): юниты по 16 байт —
+        // остановка после первого, чей размер набрал цель.
+        put("liba-0000000000000004.rlib", old);
+        put("liba-0000000000000005.rlib", mid);
+        // Без `incremental` (предел размера): каталог не трогается.
+        let inc2 = target.join("debug").join("incremental").join("vect_db-y");
+        fs::create_dir_all(&inc2).unwrap();
+        let s = sweep(&target, false, |removed| removed >= 16);
+        let removed: Vec<String> = s
+            .removed
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(removed, ["liba-0000000000000004.rlib"]);
+        assert_eq!(s.bytes(), 16);
+        assert!(inc2.is_dir(), "the size cap leaves incremental alone");
+        fs::remove_dir_all(&inc2).unwrap();
+        fs::remove_file(deps.join("liba-0000000000000005.rlib")).unwrap();
+
         // Без цели — всё вытесненное; новейшие остаются.
-        let s = sweep(&target, 1, || 0);
+        let s = sweep(&target, true, |_| false);
         assert_eq!(s.removed.len(), 2);
         let mut left: Vec<String> = fs::read_dir(&deps)
             .unwrap()
@@ -641,7 +780,7 @@ mod tests {
         put("libb-0000000000000009.rlib", old);
         let lock = fs::File::create(target.join("debug").join(".cargo-lock")).unwrap();
         lock.lock().unwrap();
-        let s = sweep(&target, 1, || 0);
+        let s = sweep(&target, true, |_| false);
         assert!(s.removed.is_empty());
         assert_eq!(s.busy, [target.join("debug")]);
         lock.unlock().unwrap();

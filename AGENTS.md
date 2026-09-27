@@ -34,7 +34,11 @@ for the architecture.
   space on the target volume: below `VECTRE_DISK_SOFT_GB` (25) it clears
   this repo's `target/*/incremental` and superseded `deps` units (never
   anything outside `target/`, never a profile another cargo is building),
-  below `VECTRE_DISK_HARD_GB` (8) it stops the run.
+  below `VECTRE_DISK_HARD_GB` (8) it stops the run. Whatever the free
+  space, when this repo's `target/` is larger than `VECTRE_TARGET_CAP_GB`
+  (40; `0` = no cap) it sweeps superseded `deps` units down to the cap
+  (`incremental` is left alone: a clean debug build of every target is
+  already ~39 GB, 7.8 of it incremental).
   The `cargo xtask` alias lives in the
   untracked `.cargo/config.toml`; without it use `cargo run -p xtask --`.
 
