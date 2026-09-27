@@ -2465,6 +2465,14 @@ fn is_dead_end(high: &HighFunc, overlay: &Overlay, id: BlockId) -> bool {
 /// (bad) error(); rest` сходится на `rest`, а не на выходе (иначе каждая
 /// проверка с ошибкой — `goto`; так же постдоминаторы строят IDA и
 /// Ghidra).
+///
+/// Блоки, из которых выхода нет вовсе (обречённые: каждый путь кончается
+/// тупиком), от этого графа постдоминаторов не получают. Для них — второй
+/// граф, только обречённый подграф (преемники обречённого блока обречены
+/// сами), где тупики ведут в свой виртуальный выход: вызов, который не
+/// возвращается, — выход для постдоминирования (Ghidra, SAILR). Иначе у
+/// развилки `if (a) x(); else y(); abort();` нет точки слияния, и вторая
+/// рука доходит до построенного хвоста `goto` (RV-G, ревью 24).
 fn postdoms(
     high: &HighFunc,
     overlay: &Overlay,
@@ -2492,12 +2500,14 @@ fn postdoms(
         }
     }
     let mut out = FxHashMap::default();
-    // Ни одного выхода (в `vexit` не ведёт ни одно ребро): постдоминаторов
-    // нет. `g.neighbors(vexit)` здесь проверять бессмысленно — у `vexit`
-    // только входящие рёбра (DEC-22).
+    // Ни одного выхода (в `vexit` не ведёт ни одно ребро): живых
+    // постдоминаторов нет. `g.neighbors(vexit)` здесь проверять бессмысленно
+    // — у `vexit` только входящие рёбра (DEC-22).
     if !exits {
         // Функция не возвращается: обречён каждый блок.
-        return (out, high.blocks.iter().map(|b| b.id).collect());
+        let doomed: FxHashSet<BlockId> = high.blocks.iter().map(|b| b.id).collect();
+        doomed_postdoms(high, overlay, &doomed, &mut out);
+        return (out, doomed);
     }
     let pdoms = simple_fast(Reversed(&g), vexit);
     // Обратная достижимость от выхода: чего она не коснулась — обречено.
@@ -2519,7 +2529,55 @@ fn postdoms(
             out.insert(b.id, id);
         }
     }
+    doomed_postdoms(high, overlay, &doomed, &mut out);
     (out, doomed)
+}
+
+/// Постдоминаторы обречённого подграфа ([`postdoms`]): тупики ведут в свой
+/// виртуальный выход. Обречённый блок, чей каждый путь ведёт в тупик,
+/// получает точку слияния внутри подграфа; бесконечный цикл без тупика —
+/// нет (к выходу он не ведёт).
+fn doomed_postdoms(
+    high: &HighFunc,
+    overlay: &Overlay,
+    doomed: &FxHashSet<BlockId>,
+    out: &mut FxHashMap<BlockId, BlockId>,
+) {
+    if doomed.is_empty() {
+        return;
+    }
+    let mut g: DiGraph<Option<BlockId>, ()> = DiGraph::new();
+    let mut nx = FxHashMap::default();
+    for b in high.blocks.iter().filter(|b| doomed.contains(&b.id)) {
+        nx.insert(b.id, g.add_node(Some(b.id)));
+    }
+    let dexit = g.add_node(None);
+    let mut exits = false;
+    for b in high.blocks.iter().filter(|b| doomed.contains(&b.id)) {
+        let ss = overlay.succs(b.id);
+        if ss.is_empty() {
+            // Обречённый блок без преемников — тупик: блок выхода живой.
+            g.add_edge(nx[&b.id], dexit, ());
+            exits = true;
+        }
+        for &s in ss {
+            if let Some(&t) = nx.get(&s) {
+                g.add_edge(nx[&b.id], t, ());
+            }
+        }
+    }
+    if !exits {
+        return;
+    }
+    let pdoms = simple_fast(Reversed(&g), dexit);
+    for b in high.blocks.iter().filter(|b| doomed.contains(&b.id)) {
+        if let Some(d) = pdoms.immediate_dominator(nx[&b.id])
+            && d != dexit
+            && let Some(Some(id)) = g.node_weight(d).copied()
+        {
+            out.insert(b.id, id);
+        }
+    }
 }
 
 const MAX_SWITCH_SLOTS: usize = 1024;
