@@ -133,6 +133,10 @@ pub(super) struct Slots {
     returned: Condvar,
 }
 
+/// Не `#[derive(Default)]`, хотя `prof_core::sync::Condvar` теперь `Default`
+/// (egui-prof, 2026-09-26): замок карты — именованный (`worker.slots` в виде
+/// «Замки» профайлера, как `worker.jobs` / `worker.cancelled` у очереди), а
+/// `Mutex::default()` назвал бы его местом вызова в этом файле (EXT-1).
 impl Default for Slots {
     fn default() -> Self {
         Self { map: Mutex::named("worker.slots", SlotMap::default()), returned: Condvar::new() }

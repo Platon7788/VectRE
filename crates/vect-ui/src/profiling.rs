@@ -3,13 +3,15 @@
 //! внешний `prof-viewer` через `prof-shm`. Как профилировать —
 //! `docs/profiling.md`.
 //!
-//! **Цена, пока не смотрят.** Профайлер ставится при первом открытии окна
-//! (см. [`Profiling::install`]); до того и при выключенной записи зона
-//! (`prof_core::profile_scope!`) и блокировка `prof_core::sync` стоят
-//! одной relaxed-загрузки флага, аргументы зон не вычисляются; потоков
-//! профайлера нет — коллектор, поток приёма и поток символов появляются с
-//! первым открытием окна. Обёртка аллокатора ([`ALLOC`]) без
-//! учёта — одна загрузка того же слова на выделение. Замер цены в CPU —
+//! **Цена, пока не смотрят.** Профайлер ставится при запуске, выключенным
+//! (см. [`Profiling::install`]): его создание — десятки микросекунд (TSC
+//! калибруется в фоне, prof-core PR-3), ни колец, ни потоков оно не
+//! заводит. При выключенной записи зона (`prof_core::profile_scope!`) и
+//! блокировка `prof_core::sync` стоят одной relaxed-загрузки флага,
+//! аргументы зон не вычисляются; потоков профайлера нет — коллектор, поток
+//! приёма и поток символов появляются с первым открытием окна (история
+//! окна, `LiveCollector`). Обёртка аллокатора ([`ALLOC`]) без учёта — одна
+//! загрузка того же слова на выделение. Замер цены в CPU —
 //! `cargo xtask measure profiler_cpu_cost` (`app_cpu_cost.rs`).
 //!
 //! **F11** открывает окно «Профайлер» и включает запись; закрытие окна её
@@ -75,6 +77,18 @@ const ENV_PROF: &str = "VECTRE_PROF";
 const ENV_ALLOC: &str = "VECTRE_PROF_ALLOC";
 const ENV_ALLOC_SAMPLE: &str = "VECTRE_PROF_ALLOC_SAMPLE";
 const ENV_SHM: &str = "VECTRE_PROF_SHM";
+
+/// Ключ временных данных egui: окно профайлера под указателем (и не
+/// перекрыто) — на конец прошлого кадра ([`pointer_over_window`]).
+const HOVER_ID: &str = "vect_profiler.hovered";
+
+/// Указатель над окном профайлера — в прошлом кадре (окно рисуется после
+/// `App::ui`). Горячие клавиши программы, которые панель egui-prof берёт
+/// себе под указателем (F3 / Shift+F3 — поиск зоны, этапы 1–4 от
+/// 2026-09-27), в этот момент не срабатывают у программы (EXT-1).
+pub(crate) fn pointer_over_window(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new(HOVER_ID))).unwrap_or(false)
+}
 
 const DLG_SAVE: &str = "profiling.save";
 const DLG_EXPORT: &str = "profiling.export";
@@ -142,8 +156,8 @@ fn alloc_depth(v: &str) -> Option<u32> {
 /// Профайлер процесса и его окно (F11).
 pub(crate) struct Profiling {
     opts: Options,
-    /// Установленный профайлер — с первого открытия окна (или с запуска по
-    /// переменным, см. [`Profiling::install`]).
+    /// Установленный профайлер — с запуска ([`Profiling::install`]); `None`
+    /// только у тестов без профайлера.
     profiler: Option<Profiler>,
     /// Панель с живой историей — с первого открытия окна.
     panel: Option<ProfPanel>,
@@ -158,12 +172,14 @@ pub(crate) struct Profiling {
 }
 
 impl Profiling {
-    /// Профайлер процесса по `opts`. Устанавливается **лениво** — при первом
-    /// открытии окна: до того нечего ни держать, ни платить (колец, потоков,
-    /// истории нет; создание профайлера — десятки микросекунд, калибровка
-    /// TSC ядра отложенная). С `VECTRE_PROF` или `VECTRE_PROF_SHM` — сразу
-    /// (запись нужна с запуска). До установки зоны и блокировки — та же
-    /// одна загрузка флага.
+    /// Профайлер процесса по `opts`, установленный **при запуске** и
+    /// выключенный, пока окно закрыто (`VECTRE_PROF` — пишет сразу). Прежде он
+    /// ставился на первом F11 из-за 200 мс калибровки TSC на потоке
+    /// создателя; с PR-3 prof-core создание — десятки микросекунд, колец и
+    /// потоков оно не заводит (замер EXT-1 — `docs/profiling.md`), так что
+    /// первый F11 больше не платит за установку, а окно, отчёты замеров и
+    /// `prof_core::installed()` видят один профайлер с запуска. История окна
+    /// (`LiveCollector`, её потоки) по-прежнему — с первого открытия.
     pub(crate) fn install(opts: Options) -> Self {
         // Учёт памяти ядро по умолчанию разрешает, а программе он нужен
         // только по просьбе; флаг — до любой записи.
@@ -175,9 +191,7 @@ impl Profiling {
             }
         }
         let mut me = Self::empty(opts, None);
-        if opts.record_at_start || opts.shm {
-            me.ensure_profiler();
-        }
+        me.ensure_profiler();
         me.set_open(opts.record_at_start);
         me
     }
@@ -370,6 +384,7 @@ impl Profiling {
     pub(crate) fn show(&mut self, ctx: &egui::Context, locale: Locale) {
         self.poll_dialogs();
         if !self.open {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(HOVER_ID), false));
             return;
         }
         self.set_strings(locale);
@@ -387,6 +402,7 @@ impl Profiling {
                 self.header(ui, locale);
                 self.panel.as_mut().map(|p| p.show(ui))
             });
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(HOVER_ID), resp.hovered));
         if let Some(Some(ev)) = resp.inner {
             self.handle(ctx, ev, locale);
         }
@@ -615,12 +631,16 @@ mod tests {
         assert_eq!(p.panel.as_ref().expect("panel").theme.strings, ProfStrings::ru());
     }
 
-    /// Без переменных запуск профайлер не ставит: ни колец, ни потоков до
-    /// первого F11.
+    /// EXT-1: без переменных запуск ставит профайлер процесса выключенным —
+    /// окно закрыто, запись не идёт, истории (и её потоков) до первого F11
+    /// нет; `prof_core::installed()` — он.
     #[test]
-    fn start_up_without_variables_installs_nothing() {
+    fn start_up_installs_the_profiler_off_and_no_history() {
         let p = Profiling::install(Options::default());
-        assert!(p.profiler.is_none() && p.panel.is_none() && !p.is_open());
+        let profiler = p.profiler.as_ref().expect("installed at start-up");
+        assert!(prof_core::installed().is_some_and(|g| g.id() == profiler.id()));
+        assert!(p.panel.is_none() && !p.is_open() && !p.is_recording());
+        assert!(!prof_core::is_armed(), "zones cost one flag load");
     }
 
     #[test]

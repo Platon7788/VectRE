@@ -1082,10 +1082,13 @@ impl App {
         if ui.ctx().text_edit_focused() {
             return;
         }
+        // F3 под указателем над окном профайлера — поиск зоны egui-prof, не
+        // окно графа (EXT-1).
+        let over_profiler = crate::profiling::pointer_over_window(ui.ctx());
         let (f2, f3, f4, f5, f6, ctrl_f, ctrl_s, ctrl_r) = ui.ctx().input(|i| {
             (
                 i.key_pressed(egui::Key::F2),
-                i.key_pressed(egui::Key::F3),
+                i.key_pressed(egui::Key::F3) && !over_profiler,
                 i.key_pressed(egui::Key::F4),
                 i.key_pressed(egui::Key::F5),
                 i.key_pressed(egui::Key::F6),
@@ -7251,6 +7254,25 @@ mod tests {
         shapes_of(ctx.run_ui(input, |ui| {
             let _ = app.ui(ui);
         }))
+    }
+
+    /// EXT-1: F3 переключает окно графа, но не под указателем над окном
+    /// профайлера — там F3 — поиск зоны egui-prof.
+    #[test]
+    fn f3_toggles_the_graph_except_over_the_profiler_window() {
+        let mut app = shell_app();
+        let ctx = shell_ctx();
+        let _ = frame(&mut app, &ctx);
+        assert!(!app.graph_open);
+        let _ = key_frame(&mut app, &ctx, egui::Key::F3);
+        assert!(app.graph_open, "F3 opens the graph");
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("vect_profiler.hovered"), true));
+        assert!(crate::profiling::pointer_over_window(&ctx));
+        let _ = key_frame(&mut app, &ctx, egui::Key::F3);
+        assert!(app.graph_open, "F3 over the profiler is the profiler's");
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("vect_profiler.hovered"), false));
+        let _ = key_frame(&mut app, &ctx, egui::Key::F3);
+        assert!(!app.graph_open, "away from it F3 is the graph's again");
     }
 
     #[test]

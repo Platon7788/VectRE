@@ -15,21 +15,28 @@ using them go to `../egui-custom-mods/docs/VECTRE-FEEDBACK.md`.
 
 ## What it costs when nobody looks
 
-Nothing is installed at start-up: the profiler is built on the first F11
-(tens of microseconds — since prof-core answered PR-3 its TSC clock
-calibrates in the background) or at launch when `VECTRE_PROF` /
-`VECTRE_PROF_SHM` ask for it. Until then, and whenever recording is off, a
-zone, a profiled lock and the allocator hook each cost one relaxed load of a
-flag; zone arguments are not evaluated; no profiler thread exists. `vect-db`
-carries the same zones in the CLI, the MCP server and the gates, where
-nothing is installed.
+The profiler is installed at start-up, switched off (EXT-1, 2026-09-27; it
+used to wait for the first F11 because building it cost 200 ms of TSC
+calibration — since prof-core answered PR-3 the clock calibrates in the
+background). Building and installing it allocates no ring and starts no
+thread: the history of the window (`LiveCollector`, its ingest and symbol
+threads) still appears on the first F11. Whenever recording is off, a zone,
+a profiled lock and the allocator hook each cost one relaxed load of a
+flag; zone arguments are not evaluated. `vect-db` carries the same zones in
+the CLI, the MCP server and the gates, where nothing is installed.
+
+Measured for EXT-1 (release, i7-11700, a loaded machine): `build()` 45–67 µs
+and `install` ~4 µs in a fresh process (7 runs); GUI launch → first frame
+("canvas loaded"), 9 interleaved runs, lazy (master) against installed at
+start-up: CPU median 359 → 344 ms, wall median 415 → 423 ms — the same
+within the noise, so the lazy install was dropped.
 
 Measured 2026-09-26 (release, i7-11700, a busy machine — medians of
 interleaved runs; `before` = the tree with puffin, commit `2b4741c`):
 
 | Path | Before | Now, not recording | Now, recording |
 |---|---|---|---|
-| GUI launch → first frame, CPU / wall (9 runs) | 484 / 807 ms | 500 / 689 ms | 688 / 928 ms (`VECTRE_PROF=1`; +200 ms were the TSC calibration, gone since PR-3) |
+| GUI launch → first frame, CPU / wall (9 runs) | 484 / 807 ms | 500 / 689 ms | 688 / 928 ms (`VECTRE_PROF=1`; +200 ms were the TSC calibration, gone since PR-3; installed-at-start-up figures above) |
 | Idle frame of the empty main screen, CPU (`idle_frame_cost_report`) | — | 72 µs | 413 µs with the window open; no frames at all while idle |
 | `vectre census combase.dll`, CPU (9 runs) | 4.19 s | 4.23 s | 4.41 s (`--prof`, 15.8k zones, 0.22 MB file) |
 
@@ -113,6 +120,33 @@ after the decompiler fix below:
 - Views (tabs of the panel): timeline, flame graph, stats, call tree,
   messages, insights, find zone, compare, locks, memory. Right-click a zone
   → "Do not record" / "Record 1 of 10" silences a noisy call site live.
+- **Navigating the timeline** (egui-prof defaults since 2026-09-27, stages
+  1–4; VectRE sets no `ProfConfig`, so these are what the window does):
+  - *Live view*: the view follows the newest data (**● Live** in the
+    toolbar); hovering the timeline or the frame bar **holds** it still;
+    clicking a zone **detaches** it (the selected zone stays put) and a
+    "To live +Δ" badge appears — click it, **● Live** or press **End** to
+    follow again. **Stop recording** / **Resume recording** pause the
+    collector (was "Pause").
+  - *Wheel* zooms time at the cursor (Tracy-like); **Alt+wheel**, the
+    scrollbar or dragging scroll the lanes; **Ctrl+wheel** / pinch zoom,
+    **Shift+wheel** pans; drag pans and flings; zoom and jumps animate.
+  - *Selection*: **Shift+drag** or dragging on the ruler selects a time
+    range; **middle button** or **Ctrl+drag** zooms to a box; double-click on
+    empty space zooms out ×4. On the frame bar: drag pans,
+    **Shift+drag** selects frames, the handles at its top move the window's
+    ends; bars stand by frame number from the left, scaled to 2× the budget
+    (taller ones clipped with a mark).
+  - *Keys* (while the timeline has focus or the pointer, and no text field
+    takes the keyboard): **[** / **]** previous / next frame, **F** fit the
+    selected zone or range, **Z** fit the whole recording, **Shift+Z** the
+    previous window, **Home** the start, **End** live, **Esc** clear the
+    selection, **M** drop a flag at the cursor, **F3** / **Shift+F3** next /
+    previous search hit, **?** help. While the pointer is over the profiler
+    window VectRE's own F3 (the graph window) stays off.
+  - The ruler shows time since the recording started; zone labels carry
+    their duration when it fits; plots and counters scale to the visible
+    window.
 - Toolbar **Save** writes a `.prof` capture, **Export** a Chrome Trace JSON
   (Perfetto); both ask for a path and run on the panel's I/O thread
   (`ProfPanel::save_to` / `export_chrome_trace` / `load_baseline`, written
