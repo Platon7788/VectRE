@@ -9,6 +9,18 @@
 //! ([`FreeRegistry::problem`]); не удалось отложить его или прочитать
 //! файл вовсе (права, диск) — реестр в этой сессии на диск не пишется.
 //! Запись атомарная (временный файл + rename).
+//!
+//! **Несколько экземпляров** (RV-H H3). Каждый экземпляр VectRE держит свой
+//! реестр в памяти; прежде сохранение писало его целиком — и второй
+//! экземпляр стирал то, что первый добавил или убрал после его запуска.
+//! Теперь реестр копит свои изменения (добавить, убрать, дописать
+//! вид/хэш) и сохраняет их как «прочитать — применить — записать» под
+//! замком файла `VectRE.samples.json.lock` (`File::lock`, ждёт другого
+//! писателя): чужие добавления и удаления сохраняются, свои ложатся
+//! поверх. После сохранения в памяти — то, что записано (свои и чужие
+//! изменения); [`FreeRegistry::refresh`] перечитывает файл тем же путём
+//! (хаб зовёт его при показе). Файл замка остаётся рядом — удалять его
+//! небезопасно, пока другой экземпляр может его ждать.
 
 use std::path::{Path, PathBuf};
 
@@ -53,8 +65,59 @@ pub enum Problem {
 pub struct FreeRegistry {
     path: Option<PathBuf>,
     entries: Vec<FreeEntry>,
+    /// Изменения этого экземпляра, ещё не записанные в файл: при записи
+    /// они применяются к тому, что в файле сейчас, а не заменяют его.
+    pending: Vec<Op>,
     version: u64,
     problem: Option<Problem>,
+}
+
+/// Одно изменение реестра — то, что сохранение применяет к файлу.
+#[derive(Debug, Clone)]
+enum Op {
+    Add(FreeEntry),
+    Remove(PathBuf),
+    Learn { path: PathBuf, kind: Option<ImageKind>, sha256: Option<[u8; 32]> },
+}
+
+impl Op {
+    /// Применить к списку; `true` — список изменился.
+    fn apply(&self, entries: &mut Vec<FreeEntry>) -> bool {
+        match self {
+            Self::Add(entry) => {
+                match entries.iter_mut().find(|e| same_path(&e.meta.path, &entry.meta.path)) {
+                    Some(e) => learn_into(e, entry.meta.kind, entry.meta.sha256),
+                    None => {
+                        entries.push(entry.clone());
+                        true
+                    }
+                }
+            }
+            Self::Remove(path) => {
+                let before = entries.len();
+                entries.retain(|e| !same_path(&e.meta.path, path));
+                entries.len() != before
+            }
+            Self::Learn { path, kind, sha256 } => entries
+                .iter_mut()
+                .find(|e| same_path(&e.meta.path, path))
+                .is_some_and(|e| learn_into(e, *kind, *sha256)),
+        }
+    }
+}
+
+/// Дописать неизвестные вид/хэш; известные не перезаписываются.
+fn learn_into(e: &mut FreeEntry, kind: Option<ImageKind>, sha256: Option<[u8; 32]>) -> bool {
+    let mut changed = false;
+    if e.meta.kind.is_none() && kind.is_some() {
+        e.meta.kind = kind;
+        changed = true;
+    }
+    if e.meta.sha256.is_none() && sha256.is_some() {
+        e.meta.sha256 = sha256;
+        changed = true;
+    }
+    changed
 }
 
 impl FreeRegistry {
@@ -72,7 +135,7 @@ impl FreeRegistry {
             Some(Ok(entries)) => (entries, None),
             Some(Err(problem)) => (Vec::new(), Some(problem)),
         };
-        Self { path, entries, version: 0, problem }
+        Self { path, entries, pending: Vec::new(), version: 0, problem }
     }
 
     /// Файл реестра при чтении оказался битым или нечитаемым.
@@ -92,37 +155,25 @@ impl FreeRegistry {
         self.version
     }
 
-    /// Добавить; `false` — уже есть (метаданные дополняются).
-    pub fn add(&mut self, entry: FreeEntry) -> bool {
-        if let Some(e) = self.entries.iter_mut().find(|e| same_path(&e.meta.path, &entry.meta.path))
-        {
-            let mut changed = false;
-            if e.meta.kind.is_none() && entry.meta.kind.is_some() {
-                e.meta.kind = entry.meta.kind;
-                changed = true;
-            }
-            if e.meta.sha256.is_none() && entry.meta.sha256.is_some() {
-                e.meta.sha256 = entry.meta.sha256;
-                changed = true;
-            }
-            if changed {
-                self.version += 1;
-            }
-            return false;
-        }
-        self.entries.push(entry);
-        self.version += 1;
-        true
-    }
-
-    pub fn remove(&mut self, path: &Path) -> bool {
-        let before = self.entries.len();
-        self.entries.retain(|e| !same_path(&e.meta.path, path));
-        let changed = self.entries.len() != before;
+    /// Применить своё изменение к памяти и запомнить его для файла.
+    fn change(&mut self, op: Op) -> bool {
+        let changed = op.apply(&mut self.entries);
         if changed {
+            self.pending.push(op);
             self.version += 1;
         }
         changed
+    }
+
+    /// Добавить; `false` — уже есть (метаданные дополняются).
+    pub fn add(&mut self, entry: FreeEntry) -> bool {
+        let known = self.entries.iter().any(|e| same_path(&e.meta.path, &entry.meta.path));
+        self.change(Op::Add(entry));
+        !known
+    }
+
+    pub fn remove(&mut self, path: &Path) -> bool {
+        self.change(Op::Remove(path.to_path_buf()))
     }
 
     /// Дописать вычисленные вид/хэш. `true` — что-то изменилось.
@@ -132,30 +183,35 @@ impl FreeRegistry {
         kind: Option<ImageKind>,
         sha256: Option<[u8; 32]>,
     ) -> bool {
-        let Some(e) = self.entries.iter_mut().find(|e| same_path(&e.meta.path, path)) else {
-            return false;
-        };
-        let mut changed = false;
-        if e.meta.kind.is_none() && kind.is_some() {
-            e.meta.kind = kind;
-            changed = true;
-        }
-        if e.meta.sha256.is_none() && sha256.is_some() {
-            e.meta.sha256 = sha256;
-            changed = true;
-        }
-        if changed {
-            self.version += 1;
-        }
-        changed
+        self.change(Op::Learn { path: path.to_path_buf(), kind, sha256 })
     }
 
-    /// Записать на диск (без пути — ничего).
+    /// Записать свои изменения в файл (без пути — ничего): под замком
+    /// прочитать файл, применить к нему изменения этого экземпляра,
+    /// записать; в памяти — записанное (с изменениями других экземпляров).
     ///
     /// # Errors
-    /// Ошибка записи/переименования временного файла.
-    pub fn save(&self) -> std::io::Result<()> {
-        let Some(path) = &self.path else {
+    /// Файл не читается (изменения остаются несохранёнными — следующее
+    /// сохранение повторит их), ошибка записи/переименования временного
+    /// файла, замок не взят.
+    pub fn save(&mut self) -> std::io::Result<()> {
+        self.sync(true)
+    }
+
+    /// Перечитать файл (изменения других экземпляров) — свои несохранённые
+    /// изменения остаются поверх. Без пути — ничего.
+    ///
+    /// # Errors
+    /// Файл не читается или замок не взят; память не меняется.
+    pub fn refresh(&mut self) -> std::io::Result<()> {
+        self.sync(false)
+    }
+
+    fn sync(&mut self, write: bool) -> std::io::Result<()> {
+        let Some(path) = self.path.clone() else {
+            if write {
+                self.pending.clear();
+            }
             return Ok(());
         };
         if let Some(Problem::Unreadable { error }) = &self.problem {
@@ -164,8 +220,45 @@ impl FreeRegistry {
                 path.display()
             )));
         }
-        write_entries(path, &self.entries)
+        let _lock = lock_registry(&path)?;
+        let mut merged = match read_entries(&path) {
+            Ok(entries) => entries,
+            Err(Problem::Corrupt { kept_as }) => {
+                // Испорчен после нашего запуска: отложен, как при чтении.
+                self.problem = Some(Problem::Corrupt { kept_as });
+                Vec::new()
+            }
+            Err(Problem::Unreadable { error }) => {
+                return Err(std::io::Error::other(format!("{}: {error}", path.display())));
+            }
+        };
+        for op in &self.pending {
+            op.apply(&mut merged);
+        }
+        if write && !self.pending.is_empty() {
+            write_entries(&path, &merged)?;
+            self.pending.clear();
+        }
+        if merged != self.entries {
+            self.entries = merged;
+            self.version += 1;
+        }
+        Ok(())
     }
+}
+
+/// Замок реестра: `<файл>.lock`, исключительный на время чтения-записи.
+/// Ждёт, пока другой экземпляр допишет свой (запись — миллисекунды).
+fn lock_registry(path: &Path) -> std::io::Result<std::fs::File> {
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    file.lock()?;
+    Ok(file)
 }
 
 fn read_entries(path: &Path) -> Result<Vec<FreeEntry>, Problem> {
@@ -327,7 +420,78 @@ mod tests {
         r.save().expect("save");
         let back = FreeRegistry::load(Some(path.clone()));
         assert_eq!(back.entries(), r.entries());
+        cleanup(&path);
+    }
+
+    fn cleanup(path: &Path) {
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+    }
+
+    fn paths(r: &FreeRegistry) -> Vec<String> {
+        let mut out: Vec<String> =
+            r.entries().iter().map(|e| e.meta.path.to_string_lossy().into_owned()).collect();
+        out.sort();
+        out
+    }
+
+    /// RV-H H3: two instances each saved their whole registry — the second
+    /// save erased what the first had added or removed since the second
+    /// started. Now each save applies its own changes to the file as it is.
+    #[test]
+    fn two_instances_keep_each_others_additions_and_removals() {
+        let path = temp("two");
+        let mut seed = FreeRegistry::load(Some(path.clone()));
+        seed.add(entry("C:/bin/old.exe", None));
+        seed.add(entry("C:/bin/gone.exe", None));
+        seed.save().expect("seed");
+
+        let mut a = FreeRegistry::load(Some(path.clone()));
+        let mut b = FreeRegistry::load(Some(path.clone()));
+        assert!(a.add(entry("C:/bin/a.exe", None)));
+        assert!(a.remove(Path::new("C:/bin/gone.exe")));
+        a.save().expect("a");
+        assert!(b.add(entry("C:/bin/b.exe", None)));
+        assert!(b.learn(Path::new("C:/bin/old.exe"), None, Some([9; 32])));
+        b.save().expect("b");
+
+        let want = ["C:/bin/a.exe", "C:/bin/b.exe", "C:/bin/old.exe"];
+        assert_eq!(paths(&FreeRegistry::load(Some(path.clone()))), want);
+        assert_eq!(paths(&b), want, "b sees a's changes after its save");
+        let back = FreeRegistry::load(Some(path.clone()));
+        let old = back.entries().iter().find(|e| e.meta.path == Path::new("C:/bin/old.exe"));
+        assert_eq!(old.and_then(|e| e.meta.sha256), Some([9; 32]));
+
+        // a learns of b's addition by refreshing, without writing.
+        let v = a.version();
+        a.refresh().expect("refresh");
+        assert_eq!(paths(&a), want);
+        assert!(a.version() > v, "the hub rebuilds on the change");
+        cleanup(&path);
+    }
+
+    /// Many writers at once (threads standing in for instances): no update
+    /// is lost.
+    #[test]
+    fn concurrent_saves_lose_nothing() {
+        let path = temp("concurrent");
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut r = FreeRegistry::load(Some(path));
+                    for i in 0..10 {
+                        r.add(entry(&format!("C:/bin/t{t}-{i}.exe"), None));
+                        r.save().expect("save");
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("writer");
+        }
+        assert_eq!(FreeRegistry::load(Some(path.clone())).entries().len(), 80);
+        cleanup(&path);
     }
 
     #[test]
@@ -366,7 +530,7 @@ mod tests {
         r.save().expect("a fresh registry is written next to the kept one");
         assert_eq!(FreeRegistry::load(Some(path.clone())).entries().len(), 1);
         assert_eq!(std::fs::read_to_string(&kept_as).expect("kept"), "{ half a registry");
-        let _ = std::fs::remove_file(&path);
+        cleanup(&path);
         let _ = std::fs::remove_file(&kept_as);
     }
 
@@ -398,6 +562,7 @@ mod tests {
         r.add(entry("C:/bin/x.exe", None));
         assert!(r.save().is_err(), "the unread file is not overwritten");
         let _ = std::fs::remove_dir(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
     }
 
     #[test]

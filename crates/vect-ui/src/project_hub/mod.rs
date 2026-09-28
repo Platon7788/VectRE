@@ -376,6 +376,15 @@ impl ProjectModalState {
         }
     }
 
+    /// RV-H H3: свободные семплы, добавленные или убранные другим
+    /// экземпляром VectRE, — при показе хаба и по «Обновить».
+    fn refresh_registry(&mut self) {
+        if let Err(e) = self.registry.refresh() {
+            tracing::warn!(%e, "free-sample registry not re-read");
+            self.status = Some(Status { text: e.to_string(), error: true });
+        }
+    }
+
     /// «Принять»: план пуст — сразу открыть выбранное; разрушительный —
     /// сначала подтверждение (со списком семплов удаляемых проектов).
     /// `Some(focus)` — исполнять можно сейчас.
@@ -776,6 +785,7 @@ fn prepare(
     if state.fresh {
         state.prober.reset();
         state.forget_peeks();
+        state.refresh_registry();
     }
     state.prober.want_scan(ctx, &dir);
     let mut seen: HashSet<String> = HashSet::new();
@@ -1721,6 +1731,7 @@ fn refresh(state: &mut ProjectModalState) {
     state.prober.reset();
     state.forget_peeks();
     state.status = None;
+    state.refresh_registry();
 }
 
 fn open_dialog(ctx: &egui::Context, settings: &Settings) {
