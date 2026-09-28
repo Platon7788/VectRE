@@ -187,6 +187,56 @@ fn a_non_loopback_listen_address_is_refused_at_start() {
     assert!(out.stdout.is_empty(), "stdout must stay silent: {:?}", out.stdout);
 }
 
+/// RV-H 35: `--token ""` прежде выключал проверку (пускал `Bearer ` с
+/// пустым токеном); теперь пустой или с пробелом — отказ при старте, до
+/// прослушивания. Выключить проверку — только `--no-token`.
+#[test]
+fn an_empty_token_is_refused_at_start() {
+    for bad in ["", "   ", "two words"] {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_vectre-mcp"))
+            .args(["--listen", "127.0.0.1:0", "--token", bad])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("vectre-mcp runs");
+        // Принятый токен — сервер слушает и не выходит: не ждать его вечно.
+        let started = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if started.elapsed() > std::time::Duration::from_secs(20) {
+                child.kill().unwrap();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "--token {bad:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--token"), "{stderr}");
+        assert!(!stderr.contains("listening on"), "--token {bad:?} got served: {stderr}");
+    }
+}
+
+/// Пустой токен, данный слою в обход `main`, закрывает дверь для всех, а
+/// не открывает её.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_token_in_the_config_admits_nobody() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = vect_mcp::router(
+        vect_mcp::VectServer::new(std::sync::Arc::new(vect_mcp::Workspace::new())),
+        vect_mcp::HttpConfig { token: Some(String::new()), port },
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    for auth in [&[("Authorization", "Bearer ")][..], &[("Authorization", "Bearer")], &[]] {
+        assert_eq!(
+            initialize_status(&url, auth).await,
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{auth:?}"
+        );
+    }
+}
+
 #[test]
 fn a_generated_token_is_printed_at_start_and_is_32_hex_digits() {
     // Порт 0: ядро выдаёт свободный; сервер печатает адрес и токен и

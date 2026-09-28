@@ -28,7 +28,10 @@ struct Cli {
     #[arg(long, default_value = "127.0.0.1:7391")]
     listen: SocketAddr,
     /// Токен `Authorization: Bearer`; без флага генерируется и печатается.
-    #[arg(long, conflicts_with = "no_token")]
+    /// Пустой или с пробелом отвергается при старте (RV-H 35): прежде
+    /// `--token ""` пускал любого с `Authorization: Bearer ` — выключить
+    /// проверку можно только явным `--no-token`.
+    #[arg(long, conflicts_with = "no_token", value_parser = parse_token)]
     token: Option<String>,
     /// Без токена: любой клиент на loopback допущен.
     #[arg(long)]
@@ -110,6 +113,11 @@ async fn serve() -> anyhow::Result<()> {
         .await
         .context("serving")?;
     Ok(())
+}
+
+/// `--token`: правило [`vect_mcp::http::check_token`].
+fn parse_token(s: &str) -> Result<String, String> {
+    vect_mcp::http::check_token(s).map(|()| s.to_owned())
 }
 
 /// 128 бит из системного генератора, в hex.
