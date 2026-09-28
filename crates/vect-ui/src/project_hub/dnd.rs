@@ -13,21 +13,30 @@
 //!   проект прочитан и хоть один семпл в нём сменит место (свой же
 //!   проект — не цель);
 //! - цель в таблице — список свободных, только для семплов из дерева
-//!   (строка — рамкой строки; пустое место под строками — рамкой списка,
-//!   см. [`feedback`]).
+//!   (строка — рамкой строки; пустое место под строками — рамкой списка).
 //!
-//! Что тащат, захватывается в кадр начала ([`Drag`]): payload несёт
-//! `NodeId` / индексы строк, а строки пересобираются. Пока перетаскивание
-//! идёт, пересборка строк откладывается (см. `rebuild`), чтобы источник
-//! виджета (`drag_origin`) не указал на чужую строку новой арены.
+//! Подпись у указателя («N → цель», «N — сюда нельзя») над виджетом рисует
+//! сам виджет (`drag_label`, стиль его темы, рамка цели / отказа); хаб
+//! рисует только короткую подсказку «нельзя», когда указатель вне обоих
+//! виджетов ([`feedback`]).
+//!
+//! **Пересборка посреди перетаскивания** (RV-H 27). Строки пересобираются,
+//! когда меняются их входы — и во время drag тоже (пришёл список семплов,
+//! проба файла): арена новая, те же `NodeId` у других узлов. Поэтому:
+//! что тащат, захватывается в кадр начала ([`Drag::items`]), а `NodeId`
+//! payload после этого не разрешаются никогда; свои перетаскиваемые узлы
+//! дерево-источник узнаёт в новой арене по ключам строк
+//! (`TreeNodeCtx::key` / `TableRowCtx::key` — те же, что переносят
+//! выделение).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use egui::{DragAndDrop, FontId, Id, Rect, Vec2};
-use egui_vtable::{DropPosition, RowDragPayload, RowStyle, TableEvents, TableRow, TableRowCtx};
-use egui_vtree::{TreeEvents, TreeNode, TreeNodeCtx, dragged_nodes};
-use vect_theme::Tokens;
+use egui::{DragAndDrop, Id, Rect};
+use egui_vtable::{
+    DropHover, DropPosition, RowDragPayload, RowStyle, TableEvents, TableRow, TableRowCtx,
+};
+use egui_vtree::{NodeId, TreeEvents, TreeNode, TreeNodeCtx, dragged_nodes};
 
 use super::model::{self, SamplesView, View, same_path};
 use super::rows::{FreeRow, TreeRow, TreeWhat};
@@ -77,11 +86,12 @@ impl Drag {
 pub(super) struct Rules<'a> {
     drag: Option<&'a Drag>,
     view: &'a View,
+    locale: Locale,
 }
 
 impl<'a> Rules<'a> {
-    pub(super) fn new(drag: Option<&'a Drag>, view: &'a View) -> Self {
-        Self { drag, view }
+    pub(super) fn new(drag: Option<&'a Drag>, view: &'a View, locale: Locale) -> Self {
+        Self { drag, view, locale }
     }
 
     /// Наше перетаскивание (payload от того источника, что захвачен).
@@ -100,6 +110,20 @@ impl<'a> Rules<'a> {
     /// Список свободных принимает сброс (семплы из дерева).
     fn free_takes(&self, p: &RowDragPayload) -> bool {
         self.ours(p).is_some_and(Drag::moves_to_free)
+    }
+
+    /// Подпись у указателя над виджетом-целью: куда лягут `N` семплов
+    /// (`into` — цель разрешена) или «сюда нельзя».
+    fn label(&self, p: &RowDragPayload, into: Option<Key>, name: Option<&Path>) -> Option<String> {
+        let n = self.ours(p)?.items.len().to_string();
+        let text = match into {
+            Some(key) => self.locale.t(key).replace("{n}", &n),
+            None => self.locale.t(Key::HubDropNowhere).replace("{n}", &n),
+        };
+        Some(match name {
+            Some(p) => text.replace("{name}", &model::project_label(p)),
+            None => text,
+        })
     }
 }
 
@@ -122,6 +146,11 @@ impl TreeNodeCtx<Rules<'_>> for TreeRow {
     fn hover_text(&self, _: &Rules<'_>, col: usize) -> Option<String> {
         TreeNode::hover_text(self, col)
     }
+    /// Ключ строки: дерево узнаёт свои перетаскиваемые узлы после
+    /// пересборки арены посреди drag.
+    fn key(&self, _: &Rules<'_>) -> Option<u64> {
+        TreeNode::key(self)
+    }
     /// Тащат только семплы.
     fn draggable(&self, _: &Rules<'_>) -> bool {
         matches!(self.what, TreeWhat::Sample { .. })
@@ -138,6 +167,20 @@ impl TreeNodeCtx<Rules<'_>> for TreeRow {
     /// отметку «нельзя» и `NoDrop`, сброса не будет).
     fn accepts_drop_empty(_: &Rules<'_>, _: &RowDragPayload) -> bool {
         false
+    }
+    /// «N → проект» над разрешённой строкой (проект строки), иначе «сюда
+    /// нельзя».
+    fn drag_label(
+        rules: &Rules<'_>,
+        p: &RowDragPayload,
+        hover: DropHover<'_, Self, NodeId>,
+    ) -> Option<String> {
+        match hover.row {
+            Some((row, _)) if hover.allowed => {
+                rules.label(p, Some(Key::HubDropInto), Some(row.what.project()))
+            }
+            _ => rules.label(p, None, None),
+        }
     }
 }
 
@@ -167,6 +210,15 @@ impl TableRowCtx<Rules<'_>> for FreeRow {
     /// тащат семплы из дерева (рамку пустой зоны рисует виджет).
     fn accepts_drop_empty(rules: &Rules<'_>, p: &RowDragPayload) -> bool {
         rules.free_takes(p)
+    }
+    /// «N → свободные» над списком (строка или пустое место), иначе «сюда
+    /// нельзя».
+    fn drag_label(
+        rules: &Rules<'_>,
+        p: &RowDragPayload,
+        hover: DropHover<'_, Self, usize>,
+    ) -> Option<String> {
+        rules.label(p, hover.allowed.then_some(Key::HubDropFree), None)
     }
 }
 
@@ -274,7 +326,7 @@ fn drop_into(
     let Some(drag) = state.drag.take_if(|d| d.source == p.source) else {
         return;
     };
-    let rules = Rules::new(Some(&drag), &state.view);
+    let rules = Rules::new(Some(&drag), &state.view, locale);
     let ok = match &target {
         Target::Project(project) => rules.project_takes(p, project),
         Target::Free => rules.free_takes(p),
@@ -284,33 +336,14 @@ fn drop_into(
     }
 }
 
-/// Куда упадёт перетаскиваемое в этом кадре (для подписи у указателя).
-fn hovered_target(
-    ctx: &egui::Context,
-    state: &ProjectModalState,
-    tree: &TreeEvents,
-    free: &TableEvents,
-) -> Option<Target> {
-    if let Some((node, _)) = tree.drop_hover {
-        return state.arena.get(node).map(|n| Target::Project(n.data().what.project().to_owned()));
-    }
-    let p = payload(ctx)?;
-    (free.drop_over && Rules::new(state.drag.as_ref(), &state.view).free_takes(&p))
-        .then_some(Target::Free)
-}
-
-/// Во время перетаскивания: подпись «N → цель» у указателя и `NoDrop` вне
-/// целей. Пустое место под строками подсвечивает сам виджет
-/// (`accepts_drop_empty`, egui-custom-mods `07a7205`, ответ на
-/// `VECTRE-FEEDBACK.md` 2026-09-26): своя рамка списка поверх неё была бы
-/// второй.
+/// Во время перетаскивания, когда указатель **вне обоих виджетов**:
+/// `NoDrop` и короткая подсказка «сюда нельзя» (тем же видом, что подпись
+/// виджета). Над виджетом подпись и курсор — его (`drag_label`).
 pub(super) fn feedback(
     ctx: &egui::Context,
-    tokens: &Tokens,
     locale: Locale,
     state: &ProjectModalState,
-    tree: &TreeEvents,
-    free: &TableEvents,
+    widgets: [Rect; 2],
 ) {
     let Some(drag) = &state.drag else {
         return;
@@ -318,32 +351,22 @@ pub(super) fn feedback(
     let Some(pos) = ctx.pointer_latest_pos() else {
         return;
     };
-    let target = hovered_target(ctx, state, tree, free);
-    let painter =
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("vect_hub_dnd")));
-    let n = drag.items.len().to_string();
-    let label = match &target {
-        Some(Target::Project(p)) => locale
-            .t(Key::HubDropInto)
-            .replace("{n}", &n)
-            .replace("{name}", &model::project_label(p)),
-        Some(Target::Free) => locale.t(Key::HubDropFree).replace("{n}", &n),
-        None => {
-            ctx.set_cursor_icon(egui::CursorIcon::NoDrop);
-            locale.t(Key::HubDropNowhere).replace("{n}", &n)
-        }
-    };
-    let galley = painter.layout_no_wrap(label, FontId::proportional(12.0), tokens.ink.to_color32());
-    let at = pos + Vec2::new(14.0, 10.0);
-    let bg = Rect::from_min_size(at, galley.size() + Vec2::new(12.0, 6.0));
-    painter.rect_filled(bg, 4.0, tokens.surface.to_color32());
-    painter.rect_stroke(
-        bg,
-        4.0,
-        egui::Stroke::new(1.0, tokens.hair.to_color32()),
-        egui::StrokeKind::Inside,
+    if widgets.iter().any(|r| r.contains(pos)) {
+        return;
+    }
+    ctx.set_cursor_icon(egui::CursorIcon::NoDrop);
+    let theme = crate::theme::table_theme();
+    let text = locale.t(Key::HubDropNowhere).replace("{n}", &drag.items.len().to_string());
+    egui_vtable::dnd::paint_drag_label(
+        ctx,
+        Id::new("vect_hub_dnd"),
+        pos,
+        text,
+        theme.font_ui.clone(),
+        theme.fg,
+        theme.bg,
+        theme.drop_denied,
     );
-    painter.galley(at + Vec2::new(6.0, 3.0), galley, tokens.ink.to_color32());
 }
 
 /// Куда лягут файлы из проводника: выделенный проект дерева (проект, его

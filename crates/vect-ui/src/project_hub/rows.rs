@@ -132,6 +132,12 @@ impl TreeNode for TreeRow {
     fn hover_text(&self, col: usize) -> Option<String> {
         (col == COL_NAME && !self.tip.is_empty()).then(|| self.tip.clone())
     }
+
+    /// Устойчивый ключ ([`project_key`] / [`sample_key`]): переносит
+    /// выделение через пересборку и узнаёт перетаскиваемые узлы (RV-H 27).
+    fn key(&self) -> Option<u64> {
+        Some(self.key)
+    }
 }
 
 /// Строка таблицы свободных семплов.

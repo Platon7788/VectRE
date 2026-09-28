@@ -673,7 +673,7 @@ pub(crate) fn show(
                         ..Default::default()
                     };
                     let theme = crate::theme::table_theme();
-                    let rules = dnd::Rules::new(state.drag.as_ref(), &state.view);
+                    let rules = dnd::Rules::new(state.drag.as_ref(), &state.view, locale);
                     virtual_tree_with(
                         ui,
                         dnd::tree_id(),
@@ -714,7 +714,7 @@ pub(crate) fn show(
                         ..Default::default()
                     };
                     let theme = crate::theme::table_theme();
-                    let rules = dnd::Rules::new(state.drag.as_ref(), &state.view);
+                    let rules = dnd::Rules::new(state.drag.as_ref(), &state.view, locale);
                     virtual_table_with(
                         ui,
                         dnd::free_id(),
@@ -742,7 +742,7 @@ pub(crate) fn show(
     if !busy {
         dnd::on_tree(&ctx, &tree_ev, state, current, locale);
         dnd::on_free(&ctx, &free_ev, state, current, locale);
-        dnd::feedback(&ctx, tokens, locale, state, &tree_ev, &free_ev);
+        dnd::feedback(&ctx, locale, state, [tree_rect, free_rect]);
         context_menu(ui, tokens, locale, env, state, current, &mut req);
         keyboard(&ctx, env, state, current, locale);
     }
@@ -976,12 +976,8 @@ fn rebuild(
     if state.built == Some(key) {
         return;
     }
-    // Идёт перетаскивание — строки не трогать: источник виджета помнит
-    // `NodeId`/индекс строки, в новой арене он указал бы на чужую.
-    // Пересборка — в первом кадре после сброса/отмены.
-    if state.drag.is_some() {
-        return;
-    }
+    // Идёт перетаскивание — пересборка всё равно (RV-H 27): что тащат,
+    // захвачено в `dnd::Drag`, свои узлы виджет узнаёт по ключам строк.
     state.built = Some(key);
     state.view = state.with_base(current, |plan, base| plan.project(base));
 
@@ -2662,6 +2658,83 @@ mod tests {
             assert!(
                 matches!(ops.as_slice(), [Op::Detach { image_id: 2, project, .. }]
                     if same_path(project, &bravo())),
+                "{ops:?}"
+            );
+        }
+
+        /// RV-H 27: подпись у указателя рисует виджет-цель (`drag_label`,
+        /// шрифт и цвета его темы), не хаб; вне обоих виджетов — короткая
+        /// подсказка хаба тем же видом.
+        #[test]
+        fn the_drag_label_is_the_widgets_own() {
+            let theme = crate::theme::table_theme();
+            let mut hub = Hub::new();
+            let (from, to) = (hub.at("loose.exe"), hub.at("Bravo"));
+            let out = hub.drag_to(from, to);
+            let label = |out: &FrameOutput, text: &str| {
+                let hits: Vec<_> = out.text_hits().into_iter().filter(|h| h.text == text).collect();
+                assert_eq!(hits.len(), 1, "one label {text:?}: {:?}", out.texts());
+                let hit = &hits[0];
+                assert_eq!(hit.color, theme.fg, "the widget theme's text colour");
+                assert_eq!(hit.galley.job.sections[0].format.font_id, theme.font_ui);
+            };
+            label(&out, "1 → “Bravo”");
+            // Над списком свободных для свободного семпла — «нельзя» от
+            // таблицы.
+            let free_row = hub.at("loose.exe") + Vec2::new(0.0, 60.0);
+            let out = hub.frame(vec![Event::PointerMoved(free_row)]);
+            label(&out, "1 — cannot drop here");
+            // Вне виджетов — подсказка хаба, `NoDrop`.
+            let outside = Pos2::new(5.0, 555.0);
+            let out = hub.frame(vec![Event::PointerMoved(outside)]);
+            assert_eq!(out.cursor_icon(), CursorIcon::NoDrop);
+            label(&out, "1 — cannot drop here");
+            let _ = hub.release(outside);
+            assert!(hub.ops().is_empty(), "{:?}", hub.ops());
+        }
+
+        /// RV-H 27: строки пересобираются и посреди перетаскивания (пришёл
+        /// список семплов проекта): новая строка — уже цель, а сброс кладёт
+        /// то, что взяли в начале, а не то, что теперь под старыми `NodeId`.
+        #[test]
+        fn rows_rebuilt_mid_drag_keep_the_dragged_samples() {
+            let mut hub = Hub::new();
+            let (from, to) = (hub.at("one.dll"), hub.at("Bravo"));
+            let _ = hub.drag_to(from, to);
+            let built = hub.state.built;
+            let arena = hub.state.arena.instance_id();
+            // Charlie read and expanded while the drag goes on; its rows
+            // land above Bravo's, the node ids of the new arena differ.
+            let three = ImageTab::from_path_with_hash(
+                9,
+                &PathBuf::from("C:/bin/three.dll"),
+                vect_project::ImageKind::Pe,
+                [9; 32],
+            );
+            hub.state.set_peek(charlie(), SamplesPeek::Ready(vec![three]));
+            hub.state.expanded.insert(path_key(&charlie()));
+            hub.state.expanded_gen += 1;
+            let target = hub.at("three.dll");
+            assert_ne!(hub.state.built, built, "rebuilt during the drag");
+            assert_ne!(hub.state.arena.instance_id(), arena);
+            assert!(
+                matches!(
+                    hub.state.drag.as_ref().map(|d| d.items.as_slice()),
+                    Some([Item::Stored { image_id: 1, .. }])
+                ),
+                "the drag survives the rebuild"
+            );
+            // Its own row is still its own: no target there.
+            let own = hub.at("one.dll");
+            let out = hub.frame(vec![Event::PointerMoved(own)]);
+            assert_eq!(out.cursor_icon(), CursorIcon::NoDrop);
+            let out = hub.frame(vec![Event::PointerMoved(target)]);
+            assert!(out.has_text("1 → “Charlie”"), "{:?}", out.texts());
+            let _ = hub.release(target);
+            let ops = hub.ops();
+            assert!(
+                matches!(ops.as_slice(), [Op::Attach { src: Src::Stored { image_id: 1, project }, to, .. }]
+                    if same_path(project, &alpha()) && same_path(to, &charlie())),
                 "{ops:?}"
             );
         }
