@@ -3593,6 +3593,10 @@ impl App {
                     tracing::debug!(path = %path.display(), %err, "stale overlay reload failure");
                     return;
                 }
+                // RV-H H3 (36): просьба пользователя отвечена — ошибкой; иначе
+                // флаг дожил бы до следующего reload от watcher'а и тот
+                // сказал бы «перечитано» ни с того ни с сего.
+                self.manual_reload = false;
                 let loc = self.locale();
                 self.toasts.push_error(format!("{}: {err}", loc.t(Key::ReloadFailed)));
             }
@@ -4303,9 +4307,11 @@ impl App {
             self.forget_image(image_id);
         }
         // Правки прежнего проекта к новому не относятся; их ответы придут
-        // с номерами, которых здесь уже нет.
+        // с номерами, которых здесь уже нет. Как и Ctrl+R прежнего проекта:
+        // его ответ отбрасывается как чужой, флаг бы остался (RV-H H3, 36).
         self.unacked_renames.clear();
         self.unacked_comments.clear();
+        self.manual_reload = false;
     }
 
     /// Номер следующей правки для писателя (см. [`Unacked::ticket`]).
@@ -6434,6 +6440,41 @@ mod tests {
         // Overlay gone on disk: the row goes back to its address name.
         app.handle_msg(reload(&[], &[]));
         assert_eq!(name_of(&app, 0x1000), "sub_14001000");
+    }
+
+    /// RV-H H3 (36): a failed Ctrl+R answers the request — the next reload
+    /// the watcher makes (nothing changed) must not toast «reloaded». Nor
+    /// may a Ctrl+R of a project that is no longer open.
+    #[test]
+    fn a_failed_or_orphaned_manual_reload_leaves_no_spurious_toast() {
+        let mut app = app_with_project_image();
+        let path = app.view.project_path().unwrap().to_path_buf();
+        let done = app.locale().t(Key::ReloadDone);
+        let unchanged = |path: &Path| Msg::ProjectOverlayReloaded {
+            path: path.to_path_buf(),
+            overlay: BTreeMap::new(),
+            comments: BTreeMap::new(),
+            user_functions: BTreeMap::new(),
+        };
+        app.reload_project_overlay();
+        app.handle_msg(Msg::ProjectOverlayFailed { path: path.clone(), err: "locked".into() });
+        assert!(app.toasts.texts().iter().any(|t| t.contains("locked")));
+        app.handle_msg(unchanged(&path));
+        assert!(!app.toasts.texts().contains(&done), "a watcher reload after a failed Ctrl+R");
+
+        // Ctrl+R answered with changes / without: the toast still follows it.
+        app.reload_project_overlay();
+        app.handle_msg(unchanged(&path));
+        assert!(app.toasts.texts().contains(&done), "a manual reload is confirmed");
+
+        // Ctrl+R, then another project opens before the answer.
+        let before = app.toasts.texts().iter().filter(|t| **t == done).count();
+        app.reload_project_overlay();
+        let other = std::env::temp_dir().join("vect-ui-h3-reload-other.vectre");
+        app.handle_msg(opened_project(&other, BTreeMap::new()));
+        app.handle_msg(unchanged(&other));
+        let after = app.toasts.texts().iter().filter(|t| **t == done).count();
+        assert_eq!(after, before, "the old project's Ctrl+R does not confirm the new one's reload");
     }
 
     /// RV-H H3 (20): closing a tab does not drop the guard of its unacked
