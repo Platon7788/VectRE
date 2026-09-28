@@ -55,6 +55,9 @@ pub(crate) struct SearchKey {
     pub scope: Option<u64>,
     pub case_sensitive: bool,
     pub whole: bool,
+    /// Версия имён образа (RV-H H3, 17): находки несут имена функций
+    /// (текст листинга, C) — переименование ищет заново.
+    pub names: u64,
 }
 
 /// Поиск одного образа: последний ключ, ответ, таблица и её фильтр.
@@ -122,7 +125,7 @@ pub(crate) enum Plan {
 impl SearchState {
     /// Ключ запроса окна при текущей функции `current` (её вход).
     /// `Err(())` — нужна функция, а её нет.
-    fn key(&self, current: Option<u64>) -> Result<Option<SearchKey>, ()> {
+    fn key(&self, current: Option<u64>, names: u64) -> Result<Option<SearchKey>, ()> {
         let query = self.query.trim();
         if query.is_empty() {
             return Ok(None);
@@ -139,6 +142,7 @@ impl SearchState {
             scope: if self.in_function { current } else { None },
             case_sensitive: textual && self.case_sensitive,
             whole: textual && self.whole,
+            names,
         }))
     }
 
@@ -146,8 +150,14 @@ impl SearchState {
     /// да — отменить прежнее задание образа, выдать новый `seq`, показать
     /// «считается». `force` — слать и при том же ключе (кнопка «Искать»,
     /// Enter: пользователь просит повторить).
-    pub(crate) fn plan(&mut self, image_id: u64, current: Option<u64>, force: bool) -> Plan {
-        let key = self.key(current);
+    pub(crate) fn plan(
+        &mut self,
+        image_id: u64,
+        current: Option<u64>,
+        names: u64,
+        force: bool,
+    ) -> Plan {
+        let key = self.key(current, names);
         let entry = self.images.entry(image_id).or_default();
         let key = match key {
             Ok(Some(key)) => key,
@@ -484,27 +494,27 @@ mod tests {
     fn plan_sends_once_per_key_cancels_the_previous_job_and_keeps_results_per_image() {
         let mut s =
             SearchState { query: "hello".into(), mode: SearchMode::String, ..Default::default() };
-        let Plan::Send { seq: first, options, .. } = s.plan(1, None, false) else { panic!() };
+        let Plan::Send { seq: first, options, .. } = s.plan(1, None, 0, false) else { panic!() };
         let flag = options.cancel.clone().expect("cancel flag");
         assert_eq!(options.limit, Some(UI_LIMIT), "no 500 cap in the window");
-        assert!(matches!(s.plan(1, None, false), Plan::Keep), "same key is not re-sent");
+        assert!(matches!(s.plan(1, None, 0, false), Plan::Keep), "same key is not re-sent");
         // «Искать» повторяет тот же запрос, отменяя задание в полёте.
-        let Plan::Send { seq: second, .. } = s.plan(1, None, true) else { panic!() };
+        let Plan::Send { seq: second, .. } = s.plan(1, None, 0, true) else { panic!() };
         assert!(second > first);
         assert!(flag.load(AtomicOrdering::Relaxed), "the first job is cancelled");
         assert!(!s.finish(1, first, Ok(vec![hit(0x1400_1000, HitKind::Ascii, "stale")])));
         assert!(s.finish(1, second, Ok(vec![hit(0x1400_2000, HitKind::Ascii, "hello")])));
         // Другой образ — свой ключ и свои находки; первый их не теряет.
-        let Plan::Send { seq: third, .. } = s.plan(2, None, false) else { panic!() };
+        let Plan::Send { seq: third, .. } = s.plan(2, None, 0, false) else { panic!() };
         assert!(s.finish(2, third, Ok(vec![])));
         match s.state_of(1) {
             Some(LoadState::Ready(h)) => assert_eq!(h[0].text, "hello"),
             other => panic!("{other:?}"),
         }
-        assert!(matches!(s.plan(1, None, false), Plan::Keep));
+        assert!(matches!(s.plan(1, None, 0, false), Plan::Keep));
         // Пустая строка убирает находки образа.
         s.query = "  ".into();
-        assert!(matches!(s.plan(1, None, false), Plan::Cleared));
+        assert!(matches!(s.plan(1, None, 0, false), Plan::Cleared));
         assert!(s.state_of(1).is_none());
     }
 
@@ -512,36 +522,45 @@ mod tests {
     fn scope_insn_and_flags_are_part_of_the_key() {
         let mut s =
             SearchState { query: "mov".into(), mode: SearchMode::Insn, ..Default::default() };
-        assert!(matches!(s.plan(1, None, false), Plan::NoFunction), "insn needs a function");
-        let Plan::Send { key, .. } = s.plan(1, Some(0x1000), false) else { panic!() };
+        assert!(matches!(s.plan(1, None, 0, false), Plan::NoFunction), "insn needs a function");
+        let Plan::Send { key, .. } = s.plan(1, Some(0x1000), 0, false) else { panic!() };
         assert_eq!((key.addr, key.scope), (Some(0x1000), None));
-        let Plan::Send { key, .. } = s.plan(1, Some(0x2000), false) else { panic!() };
+        let Plan::Send { key, .. } = s.plan(1, Some(0x2000), 0, false) else { panic!() };
         assert_eq!(key.addr, Some(0x2000), "another function — another search");
         s.mode = SearchMode::String;
         s.in_function = true;
-        let Plan::Send { key, options, .. } = s.plan(1, Some(0x2000), false) else { panic!() };
+        let Plan::Send { key, options, .. } = s.plan(1, Some(0x2000), 0, false) else { panic!() };
         assert_eq!((key.addr, key.scope, options.scope), (None, Some(0x2000), Some(0x2000)));
-        assert!(matches!(s.plan(1, None, false), Plan::NoFunction));
+        assert!(matches!(s.plan(1, None, 0, false), Plan::NoFunction));
         s.in_function = false;
         s.case_sensitive = true;
         s.whole = true;
-        let Plan::Send { options, .. } = s.plan(1, None, false) else { panic!() };
+        let Plan::Send { options, .. } = s.plan(1, None, 0, false) else { panic!() };
         assert!(options.case_sensitive && options.whole);
         // Байтовым режимам регистр и «целиком» не применимы — не в ключе.
         s.mode = SearchMode::Hex;
         s.query = "90".into();
-        let Plan::Send { options, key, .. } = s.plan(1, None, false) else { panic!() };
+        let Plan::Send { options, key, .. } = s.plan(1, None, 0, false) else { panic!() };
         assert!(!options.case_sensitive && !options.whole && !key.whole);
+    }
+
+    #[test]
+    fn a_names_change_searches_again() {
+        // RV-H H3 (17): hits carry function names (listing text, C).
+        let mut s = SearchState { query: "call".into(), ..SearchState::default() };
+        assert!(matches!(s.plan(1, None, 5, false), Plan::Send { .. }));
+        assert!(matches!(s.plan(1, None, 5, false), Plan::Keep));
+        assert!(matches!(s.plan(1, None, 6, false), Plan::Send { .. }), "renamed → re-sent");
     }
 
     #[test]
     fn invalidate_cancels_in_flight_and_resends_the_same_query() {
         let mut s = SearchState { query: "x".into(), ..Default::default() };
-        let Plan::Send { seq, options, .. } = s.plan(7, None, false) else { panic!() };
+        let Plan::Send { seq, options, .. } = s.plan(7, None, 0, false) else { panic!() };
         s.invalidate();
         assert!(options.cancel.unwrap().load(AtomicOrdering::Relaxed));
         assert!(!s.finish(7, seq, Ok(vec![])), "in-flight answer is stale");
-        assert!(matches!(s.plan(7, None, false), Plan::Send { .. }));
+        assert!(matches!(s.plan(7, None, 0, false), Plan::Send { .. }));
         s.forget(7);
         assert!(s.state_of(7).is_none() && s.key_of(7).is_none());
     }
@@ -640,7 +659,7 @@ mod tests {
         let ctx = ctx();
         let mut s =
             SearchState { query: "a".into(), mode: SearchMode::String, ..Default::default() };
-        let Plan::Send { seq, .. } = s.plan(1, None, false) else { panic!() };
+        let Plan::Send { seq, .. } = s.plan(1, None, 0, false) else { panic!() };
         // Больше прежних 400/500 — все в таблице (виртуально).
         let hits: Vec<SearchHit> = (0..5000u64)
             .map(|i| hit(0x1400_1000 + i * 16, HitKind::Ascii, &format!("str{i}")))

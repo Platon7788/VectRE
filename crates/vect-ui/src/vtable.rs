@@ -346,26 +346,23 @@ pub struct ImageTables {
     /// рёбер — переключаются из тулбара графа. Своя у образа: настройки
     /// сохраняются, пока вкладка открыта.
     pub cfg_config: egui_graph::GraphConfig,
-    /// Кэш построенного `Graph<u64>` для CFG. Ключ — адрес entry-блока
-    /// (сменился = другая функция = пересобираем). Раньше `Graph::new()`
-    /// строился **каждый кадр** — `instance_id` рос, `ensure_layout`
-    /// делал полный re-layout, а `fit_on_change` затирал камеру
-    /// пользователя. Кэш убирает это ретригерение и делает зум/панораму
-    /// стабильными между кадрами. Обнуляется при `Msg::Opened`
-    /// (`App::forget_image_state`) — новый файл = новый CFG.
-    pub cfg_graph_cache: Option<(u64, egui_graph::Graph<u64>)>,
+    /// Кэш построенного `Graph<u64>` для CFG ([`GraphKey`]: адрес
+    /// entry-блока и содержимое снимка). Раньше `Graph::new()` строился
+    /// **каждый кадр** — `instance_id` рос, `ensure_layout` делал полный
+    /// re-layout, а `fit_on_change` затирал камеру пользователя. Кэш
+    /// убирает это ретригерение и делает зум/панораму стабильными между
+    /// кадрами.
+    pub cfg_graph_cache: Option<(GraphKey, egui_graph::Graph<u64>)>,
     /// Flow xrefs: центр = функция, слева `to`, справа `from`. Своя у
     /// каждой вкладки — камера сохраняется до закрытия.
     pub xref_graph: egui_graph::GraphState,
     /// Настройки Flow-графа: Editor-preset (n8n), LeftRight, curved,
     /// пульс включён (n8n «поток данных») — тоже переключаются из тулбара.
     pub xref_config: egui_graph::GraphConfig,
-    /// Кэш построенного flow-графа xrefs. Ключ = адрес функции; при
-    /// смене выбранной функции пересобираем. Инвалидируется в
-    /// `App::apply_rename` (имена узлов меняются) и `Msg::Snapshot`
-    /// full-снимка (новые xrefs_from/xrefs_to). См. комментарий у
-    /// `cfg_graph_cache` — та же логика.
-    pub xref_graph_cache: Option<(u64, egui_graph::Graph<u64>)>,
+    /// Кэш построенного flow-графа xrefs ([`GraphKey`]: адрес функции и
+    /// версии имён — её собственного и снимка с именами соседей). См.
+    /// комментарий у `cfg_graph_cache` — та же логика.
+    pub xref_graph_cache: Option<(GraphKey, egui_graph::Graph<u64>)>,
     /// Листинг образа (`egui-listing`): курсор, прокрутка, история,
     /// закладки, открытые панели — свои у каждой вкладки.
     pub listing: egui_listing::ListingState,
@@ -378,6 +375,28 @@ pub struct ImageTables {
     /// не внутри виджета: вкладка может быть не текущей, а тесты проверяют
     /// запрос, не дожидаясь отрисовки.
     pub pending_goto: Option<u64>,
+}
+
+/// Ключ кэша построенного графа (RV-H H3, находка 17). `func` — функция:
+/// другая функция — новый граф и камера «показать всё». `content` — то,
+/// что из снимка попало в узлы (light/full, версия имён, с которой снимок
+/// напечатан): перепечатанный после переименования снимок той же функции
+/// даёт новый граф с новыми подписями, камера пользователя остаётся.
+/// Прежде ключом был один адрес — пересобранный снимок с новыми именами
+/// показывался старым графом.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphKey {
+    pub func: u64,
+    pub content: u64,
+}
+
+impl GraphKey {
+    /// Ключ из функции и любых частей содержимого (хеш).
+    #[must_use]
+    pub fn new(func: u64, content: impl std::hash::Hash) -> Self {
+        use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
+        Self { func, content: BuildHasherDefault::<DefaultHasher>::default().hash_one(content) }
+    }
 }
 
 impl Default for ImageTables {

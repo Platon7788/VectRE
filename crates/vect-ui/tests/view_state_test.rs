@@ -172,6 +172,7 @@ fn snap_with_spans(spans: Vec<CSpan>) -> FunctionSnapshot {
         xrefs_from: Vec::new(),
         xrefs_to: Vec::new(),
         suspicious_kinds: 0,
+        names_version: 0,
     }
 }
 
@@ -651,21 +652,29 @@ fn a_transient_not_loaded_failure_is_forgotten_when_the_list_becomes_final() {
 }
 
 #[test]
-fn renaming_a_function_updates_its_row_overlay_and_forgets_its_snapshot() {
+fn renaming_a_function_updates_its_row_overlay_and_reprints_its_snapshot() {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
     view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions(1, vec![row(base + 0x1000, base, None)], None);
-    view.set_snapshot(1, 0x1000, FunctionSnapshot { listing: "old".into(), ..Default::default() });
+    let printed = FunctionSnapshot {
+        listing: "old".into(),
+        names_version: view.names_version(1),
+        ..Default::default()
+    };
+    view.set_snapshot(1, 0x1000, printed);
     assert_eq!(view.current_row().unwrap().name, "sub_14001000");
+    assert_eq!(view.needs_snapshot(), None);
 
     assert!(view.rename_function(1, 0x1000, "parse_header"));
     assert_eq!(view.current_row().unwrap().name, "parse_header");
     assert_eq!(view.overlay_name(1, 0x1000), Some("parse_header"));
-    assert!(
-        view.snapshot_of(1, 0x1000).is_none(),
-        "the snapshot carried the old name; it is re-asked"
+    assert_eq!(
+        view.needs_snapshot().map(|(_, _, rva)| rva),
+        Some(0x1000),
+        "the snapshot carried the old name; it is re-asked (RV-H H3)"
     );
+    assert!(view.has_displayable_snapshot(1, 0x1000), "and shown until the reprint arrives");
     assert!(!view.rename_function(1, 0x9999, "nope"), "unknown rva is refused");
 }
 

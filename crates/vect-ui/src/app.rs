@@ -35,7 +35,7 @@ use crate::tiles::{self, Pane};
 use crate::toast::ToastState;
 use crate::tools::CatalogCtx;
 use crate::view::{FunctionRow, HexRow, ImageTab, LoadState, ViewState, is_scratch};
-use crate::vtable::{ImageTables, SegmentRow, section_has_va};
+use crate::vtable::{GraphKey, ImageTables, SegmentRow, section_has_va};
 use crate::windows::{WindowSpec, tool_window};
 use crate::worker::{Job, Msg, ProjectFileOp, Worker};
 use egui_material_icons::icons::{
@@ -358,11 +358,11 @@ pub struct App {
     /// `Job::ListingChunk::names`). Автоанализ 28k-функционального
     /// образа рассылал бы 28k × 28k = 800M String-клонов через MPSC,
     /// если карта клонировалась бы полностью (F1 аудита autoanalyze).
-    /// Инвалидируется только на события, меняющие карту имён:
-    /// `Msg::Functions`, `Msg::FunctionsPartial`, `apply_rename`,
-    /// `Msg::ImageClosed`. Ленивая пересборка через
-    /// [`Self::names_arc`].
-    names_arc_cache: HashMap<u64, Arc<BTreeMap<u64, String>>>,
+    /// Ключ — версия имён образа (`ViewState::names_version`, RV-H H3):
+    /// карта пересобирается ([`Self::names_arc`]), когда версия сменилась,
+    /// а не по списку событий, который каждый раз надо было помнить
+    /// (раньше «Make function» и reload его забывали).
+    names_arc_cache: HashMap<u64, (u64, Arc<BTreeMap<u64, String>>)>,
     /// Окно поиска: поля, флаги и поиски образов ([`crate::search_window`]).
     search_state: crate::search_window::SearchState,
     /// Global activity — project open, sample probe — not tied to a tab.
@@ -1319,6 +1319,7 @@ impl App {
         // Состояние графа — на образ (как у CFG-панели).
         let image_id = self.view.current_tab();
         let current_row = self.view.current_row().cloned();
+        let names_version = image_id.map_or(0, |id| self.view.names_version(id));
         tool_window(
             "vect_xrefs_v1",
             locale.t(Key::XrefsHeader),
@@ -1360,21 +1361,25 @@ impl App {
                     None => (None, None, None),
                 };
                 if let (Some(state), Some(cfg), Some(cache)) = (state, cfg, cache) {
-                    // Кэш flow-графа xrefs: пересобираем только при смене
-                    // функции. Раньше `Graph::new()` строился каждый
-                    // кадр — вместе с `fit_on_change=true` затирал зум
-                    // пользователя мгновенно. При пересборке
-                    // эксплицитно жмём `state.fit_all()` — так же, как
-                    // делает demo.rs при регенерации графа.
-                    if cache.as_ref().map(|(k, _)| *k) != Some(row.addr) {
+                    // Кэш flow-графа xrefs: пересобираем при смене функции
+                    // (и тогда `state.fit_all()`, как demo.rs при
+                    // регенерации графа) или имён — её собственного (строка)
+                    // и соседей (снимок, RV-H H3). Раньше `Graph::new()`
+                    // строился каждый кадр — вместе с `fit_on_change=true`
+                    // затирал зум пользователя мгновенно.
+                    let key = GraphKey::new(row.addr, (names_version, snap.names_version));
+                    if cache.as_ref().map(|(k, _)| *k) != Some(key) {
                         let g = crate::graph::xref_flow_graph(
                             &name,
                             row.addr,
                             &snap.xrefs_from,
                             &snap.xrefs_to,
                         );
-                        *cache = Some((row.addr, g));
-                        state.fit_all();
+                        let same_function = cache.as_ref().is_some_and(|(k, _)| k.func == key.func);
+                        *cache = Some((key, g));
+                        if !same_function {
+                            state.fit_all();
+                        }
                     }
                     let g = &cache.as_ref().expect("cache set above").1;
                     let out = crate::graph::toolbar_ui(ui, locale, cfg);
@@ -2533,11 +2538,9 @@ impl App {
             tracing::debug!(image_id, addr, "make function: row already present");
             return;
         }
-        // Локальная строка добавлена; общий Arc-кэш имён образа надо
-        // сбросить, иначе `Job::Snapshot` / `ListingChunk` дальше по
-        // сессии передадут воркеру карту без нового sub_ADDR.
-        self.invalidate_names_arc(image_id);
-        // UI-V-10: листинг под адресом пересобирается с новым именем.
+        // Новое имя `sub_ADDR`: листинг (и вызовы этого адреса в других
+        // чанках) пересобирается; чанк под адресом просится сразу (UI-V-10).
+        self.names_changed(image_id);
         self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
         self.send_job(Job::MakeFunction { project, image_id, rva });
     }
@@ -2548,7 +2551,7 @@ impl App {
         let Some(base) = self.view.image_base(image_id) else { return };
         let addr = crate::view::va_of(rva, base);
         if self.view.remove_user_function_row(image_id, addr) {
-            self.invalidate_names_arc(image_id);
+            self.names_changed(image_id);
             self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
         }
     }
@@ -2565,26 +2568,14 @@ impl App {
         self.view.project_path().map(Path::to_path_buf)
     }
 
-    /// Новое имя функции — из диалога F2 или `N` в листинге: строка,
-    /// overlay, снимок, чанки листинга и кэш перекрёстков заново; образ
-    /// проекта — в `.vectre` через воркер, scratch — только в сессии.
+    /// Новое имя функции — из диалога F2 или `N` в листинге: строка и
+    /// overlay; всё, что показывает имена, — заново (версия имён, RV-H H3);
+    /// образ проекта — в `.vectre` через воркер, scratch — только в сессии.
     pub(crate) fn apply_rename(&mut self, image_id: u64, rva: u64, name: String) {
         if !self.view.rename_function(image_id, rva, &name) {
             return;
         }
-        if let Some(doc) = self.docs.get_mut(&image_id) {
-            doc.clear_chunks();
-        }
-        self.doc_requested.retain(|(img, _)| *img != image_id);
-        self.xrefs.remove(&image_id);
-        // Rename поменял имя одной функции — общий Arc-кэш имён протух.
-        self.invalidate_names_arc(image_id);
-        // Кэш flow-графа xrefs хранит подписи узлов (имена вызывающих /
-        // вызываемых) — после rename их надо пересобрать. Сбрасываем
-        // тайминги камеры вместе с графом.
-        if let Some(t) = self.tables.get_mut(&image_id) {
-            t.xref_graph_cache = None;
-        }
+        self.names_changed(image_id);
         match self.annotation_project(image_id) {
             Some(project) => {
                 let ticket = self.next_ticket();
@@ -3733,9 +3724,6 @@ impl App {
                 // Live fill while discovery is still naming functions. The image
                 // is not in the worker's `opened` yet: no snapshots until `Functions`.
                 self.view.extend_functions_partial(image_id, rows);
-                // Новые имена — старый `Arc<BTreeMap>` протух: следующая
-                // `names_arc` пересоберёт из свежего `ViewState`.
-                self.invalidate_names_arc(image_id);
             }
             Msg::Functions { image_id, bits, base, entry, rows } => {
                 self.image_state_mut(image_id).finish();
@@ -3745,7 +3733,6 @@ impl App {
                 // в App больше нет.
                 let n = rows.len();
                 self.view.set_functions(image_id, rows, entry);
-                self.invalidate_names_arc(image_id);
                 // D3: чанки, собранные линейной развёрткой, пересобираем с
                 // заголовками функций — документ забывает старые, следующий
                 // кадр перезапросит видимые.
@@ -3790,7 +3777,8 @@ impl App {
             }
             Msg::ImageClosed { image_id } => {
                 tracing::debug!(image_id, "worker released the image");
-                self.invalidate_names_arc(image_id);
+                // Память: карта имён образа, которого у воркера больше нет.
+                self.names_arc_cache.remove(&image_id);
             }
             Msg::Snapshot { image_id, rva, snap, open_gen } => {
                 // D2-B3: отбрасываем ответы прошлой сессии того же файла.
@@ -3904,8 +3892,8 @@ impl App {
                 tracing::debug!(image_id, key, %err, "listing chunk not computed; will ask again");
                 self.doc_requested.remove(&(image_id, key));
             }
-            Msg::Xrefs { image_id, addr, to, from } => {
-                self.on_xrefs(image_id, addr, to, from);
+            Msg::Xrefs { image_id, addr, to, from, names_version } => {
+                self.on_xrefs(image_id, addr, to, from, names_version);
             }
             Msg::ChecksumVerified { image_id, warning, verified } => {
                 match verified {
@@ -4035,20 +4023,15 @@ impl App {
         }
         let mut changed = self.view.replace_overlay(overlay);
         changed.extend(self.view.replace_comments(comments));
+        // RV-H H3 (17): только изменившиеся образы. Прежде reload
+        // (любой — watcher на каждую запись MCP) поднимал версии строк всех
+        // вкладок и перезапускал все поиски: таблицы Функций
+        // пересортировывались, а с версией имён ещё и текущий C
+        // перепечатывался бы без причины. Снимки, поиск и граф сами
+        // ключуются версией имён, которую подняли `replace_*`.
         for &image_id in &changed {
-            if let Some(doc) = self.docs.get_mut(&image_id) {
-                doc.clear_chunks();
-            }
-            self.doc_requested.retain(|(img, _)| *img != image_id);
-            self.xrefs.remove(&image_id);
-            self.xrefs_requested.retain(|(img, _)| *img != image_id);
-            self.invalidate_names_arc(image_id);
-            if let Some(t) = self.tables.get_mut(&image_id) {
-                t.xref_graph_cache = None;
-            }
+            self.names_changed(image_id);
         }
-        self.view.invalidate_all_snapshots();
-        self.invalidate_search();
         let manual = std::mem::take(&mut self.manual_reload);
         if !changed.is_empty() || manual {
             let loc = self.locale();
@@ -4105,6 +4088,7 @@ impl App {
             self.snapshot_gen = self.snapshot_gen.saturating_add(1);
             let generation = self.snapshot_gen;
             let open_gen = self.image_open_gen.get(&image_id).copied().unwrap_or(0);
+            let names_version = self.view.names_version(image_id);
             self.send_job(Job::Snapshot {
                 image_id,
                 addr,
@@ -4116,6 +4100,7 @@ impl App {
                 background: false,
                 generation,
                 open_gen,
+                names_version,
             });
         } else {
             self.kick_autoanalyze();
@@ -4422,6 +4407,7 @@ impl App {
         // D2-B3: `open_gen` — счётчик открытий; в light-jobs идёт как тэг,
         // чтобы отбросить ответы старой сессии того же файла.
         let open_gen = self.image_open_gen.get(&image_id).copied().unwrap_or(0);
+        let names_version = self.view.names_version(image_id);
         let epoch = self.epoch_of(image_id);
         let Some(state) = self.autoanalyze.get_mut(&image_id) else {
             return false;
@@ -4468,6 +4454,7 @@ impl App {
                             background,
                             generation: 0,
                             open_gen,
+                            names_version,
                         },
                     );
                     // removed at i; do not advance i
@@ -4651,7 +4638,8 @@ impl App {
             return;
         }
         let current = self.view.current_row().map(|r| r.addr);
-        match self.search_state.plan(image_id, current, force) {
+        let names = self.view.names_version(image_id);
+        match self.search_state.plan(image_id, current, names, force) {
             Plan::Keep | Plan::Cleared => {}
             Plan::NoFunction => {
                 let msg = self.locale().t(Key::SearchNoFunction);
@@ -4724,7 +4712,7 @@ struct PaneBehavior<'a> {
     /// Кэш построенного CFG-графа: пересобирается только при смене
     /// функции (см. `cfg_graph_pane`). Раньше строился каждый кадр →
     /// зум/панорама пользователя затирались `fit_on_change`.
-    cfg_graph_cache: Option<&'a mut Option<(u64, egui_graph::Graph<u64>)>>,
+    cfg_graph_cache: Option<&'a mut Option<(GraphKey, egui_graph::Graph<u64>)>>,
     /// Разрядность образа (8 / 16 hex-цифр адреса) — прокидывается в
     /// `ListingConfig::addr_format` через `AddrFormat::seg_offset_bits`.
     va_bits: u8,
@@ -5114,7 +5102,7 @@ fn cfg_graph_pane(
     analysis_open: bool,
     state: Option<&mut egui_graph::GraphState>,
     config: Option<&mut egui_graph::GraphConfig>,
-    cache: Option<&mut Option<(u64, egui_graph::Graph<u64>)>>,
+    cache: Option<&mut Option<(GraphKey, egui_graph::Graph<u64>)>>,
 ) {
     match view.current_snapshot() {
         None if !analysis_open => {
@@ -5138,27 +5126,18 @@ fn cfg_graph_pane(
                 ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                 return;
             };
-            // Ключ кэша — адрес entry-блока функции. Раньше `Graph::new()`
-            // строился каждый кадр, `ensure_layout` делал полный
-            // re-layout, `fit_on_change` затирал камеру пользователя.
-            // Теперь пересобираем только при смене функции и вызываем
-            // `state.fit_all()` эксплицитно ровно один раз при
-            // пересборке — камера стабильна между кадрами, зум и
-            // панорама пользователя остаются.
-            let key = snap.cfg.iter().find(|b| Some(b.id) == snap.cfg_entry).map(|b| b.start);
-            let key = match key {
-                // Light-снимок (autoanalyze) без токенов в теле узлов —
-                // приход полного снимка той же функции пересобирает граф.
-                Some(k) => {
-                    use std::hash::{BuildHasher as _, BuildHasherDefault};
-                    BuildHasherDefault::<std::hash::DefaultHasher>::default()
-                        .hash_one((k, snap.light))
-                }
-                None => {
-                    ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
-                    return;
-                }
+            // Ключ кэша ([`GraphKey`]) — entry-блок функции и содержимое
+            // снимка. Раньше `Graph::new()` строился каждый кадр,
+            // `ensure_layout` делал полный re-layout, `fit_on_change`
+            // затирал камеру пользователя. Теперь граф пересобирается при
+            // смене функции (и тогда `fit_all()` ровно один раз) или её
+            // снимка: light → full (токены в теле узлов), перепечатка с
+            // новыми именами (RV-H H3) — камера пользователя остаётся.
+            let Some(entry) = snap.cfg.iter().find(|b| Some(b.id) == snap.cfg_entry) else {
+                ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
+                return;
             };
+            let key = GraphKey::new(entry.start, (snap.light, snap.names_version));
             if cache.as_ref().map(|(k, _)| *k) != Some(key) {
                 let bits = view.current_image().map_or(64, |img| img.bits);
                 let g = crate::graph::cfg_graph(snap, bits);
@@ -5166,8 +5145,11 @@ fn cfg_graph_pane(
                     ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                     return;
                 }
+                let same_function = cache.as_ref().is_some_and(|(k, _)| k.func == key.func);
                 *cache = Some((key, g));
-                state.fit_all();
+                if !same_function {
+                    state.fit_all();
+                }
             }
             let g = &cache.as_ref().expect("cache set above").1;
             let out = crate::graph::toolbar_ui(ui, loc, config);
@@ -5378,27 +5360,35 @@ impl App {
     /// Разделяемый `Arc` для карты VA → имя функции образа — общий
     /// адресат `Job::Snapshot::names`, `Job::Xrefs::names`,
     /// `Job::ListingChunk::names`, `Job::Search::names`. Ленивая сборка
-    /// (первое обращение) + инвалидация через
-    /// [`Self::invalidate_names_arc`] на события, меняющие имена
-    /// (`Msg::Functions`, `Msg::FunctionsPartial`, `apply_rename`,
-    /// `Msg::ImageClosed`). Стоимость на job'е — `Arc::clone` (24 байта);
+    /// (первое обращение), пересборка при смене версии имён образа
+    /// (RV-H H3). Стоимость на job'е — `Arc::clone` (24 байта);
     /// раньше `names_va` строила fresh 28k-entry `BTreeMap` **на каждое
     /// задание** — на прогоне автоанализа это давало 28k × 28k String-
     /// клонов (F1 аудита autoanalyze, 2026-09-22).
     pub(crate) fn names_arc(&mut self, image_id: u64) -> Arc<BTreeMap<u64, String>> {
-        if let Some(arc) = self.names_arc_cache.get(&image_id) {
+        let version = self.view.names_version(image_id);
+        if let Some((v, arc)) = self.names_arc_cache.get(&image_id)
+            && *v == version
+        {
             return Arc::clone(arc);
         }
         let arc = Arc::new(names_va(&self.view, image_id));
-        self.names_arc_cache.insert(image_id, Arc::clone(&arc));
+        self.names_arc_cache.insert(image_id, (version, Arc::clone(&arc)));
         arc
     }
 
-    /// Сбросить кэш имён образа — карта функций устарела (открытие,
-    /// частичный список, rename, закрытие). Следующий вызов
-    /// [`Self::names_arc`] пересоберёт из свежего `ViewState`.
-    pub(crate) fn invalidate_names_arc(&mut self, image_id: u64) {
-        self.names_arc_cache.remove(&image_id);
+    /// RV-H H3 (17): имена образа сменились (переименование, «Сделать
+    /// функцией» и её откат, reload проекта). Снимки, графы, поиск и карта
+    /// имён ключуются версией имён сами; здесь — то, что версии не знает:
+    /// чанки листинга (заголовки и операнды вызовов любой функции) и
+    /// ответы перекрёстков.
+    fn names_changed(&mut self, image_id: u64) {
+        if let Some(doc) = self.docs.get_mut(&image_id) {
+            doc.clear_chunks();
+        }
+        self.doc_requested.retain(|(img, _)| *img != image_id);
+        self.xrefs.remove(&image_id);
+        self.xrefs_requested.retain(|(img, _)| *img != image_id);
     }
 }
 
@@ -6425,9 +6415,12 @@ mod tests {
         assert_eq!(app.view.comment(1, base + 0x2000), Some("mcp note"), "at once, by VA");
         assert_eq!(app.toasts.len(), toasts + 1);
 
-        // Nothing changed on disk → no toast.
+        // Nothing changed on disk → no toast, and nothing is redone: the
+        // rows, their names and the searches keep their versions (RV-H H3).
+        let versions = (app.view.functions_version(1), app.view.names_version(1));
         app.handle_msg(reload(&[((1, 0x1000), "mcp_name")], &[((1, 0x2000), "mcp note")]));
         assert_eq!(app.toasts.len(), toasts + 1, "an unchanged reload is silent");
+        assert_eq!((app.view.functions_version(1), app.view.names_version(1)), versions);
 
         // The user renames; a reload read before that write lands first.
         app.apply_rename(1, 0x3000, "mine".into());
@@ -6440,6 +6433,97 @@ mod tests {
         // Overlay gone on disk: the row goes back to its address name.
         app.handle_msg(reload(&[], &[]));
         assert_eq!(name_of(&app, 0x1000), "sub_14001000");
+    }
+
+    /// RV-H H3 (17): a rename reaches everything that shows names — the
+    /// caller's C (its snapshot is reprinted, the old one stays meanwhile),
+    /// the CFG graph built from the reprint (same function: camera kept),
+    /// the names map sent with every job, a late xrefs answer computed with
+    /// the old names (not cached).
+    #[test]
+    fn a_rename_reaches_the_callers_c_graph_names_map_and_xrefs() {
+        let mut app = app_with_project_image();
+        let base = 0x1400_0000u64;
+        let (caller, callee) = (0x1000u64, 0x2000u64);
+        let snap = |c: &str, names_version| crate::view::FunctionSnapshot {
+            c: c.into(),
+            cfg: vec![crate::view::CfgBlock {
+                id: 0,
+                start: base + caller,
+                end: base + caller + 5,
+                succs: Vec::new(),
+            }],
+            cfg_entry: Some(0),
+            names_version,
+            ..Default::default()
+        };
+        assert!(app.view.select_function(caller));
+        app.view.set_snapshot(1, caller, snap("sub_14002000();", app.view.names_version(1)));
+        assert_eq!(app.view.needs_snapshot(), None);
+        assert_eq!(app.names_arc(1)[&(base + callee)], "sub_14002000");
+        let (ctx, loc) = (egui::Context::default(), app.locale());
+        let mut state = egui_graph::GraphState::default();
+        let mut config = crate::graph::cfg_config();
+        let mut cache = None;
+        let mut paint =
+            |view: &ViewState, cache: &mut Option<(GraphKey, egui_graph::Graph<u64>)>| {
+                let mut click = None;
+                run_ui(&ctx, egui::RawInput::default(), |ui| {
+                    cfg_graph_pane(
+                        ui,
+                        view,
+                        loc,
+                        &mut click,
+                        true,
+                        Some(&mut state),
+                        Some(&mut config),
+                        Some(cache),
+                    );
+                });
+                cache.as_ref().map(|(k, _)| *k).expect("a graph")
+            };
+        let before = paint(&app.view, &mut cache);
+
+        // A late xrefs answer for the old names is asked for now.
+        app.request_xrefs(1, base + caller);
+        let asked_with = app.view.names_version(1);
+
+        app.apply_rename(1, callee, "parse".into());
+        assert_eq!(app.names_arc(1)[&(base + callee)], "parse", "no manual invalidation needed");
+        assert_eq!(app.view.needs_snapshot(), Some((1, base + caller, caller)), "C reprints");
+        assert!(app.view.has_displayable_snapshot(1, caller));
+        app.view.mark_full_upgrade_pending(1, caller);
+        let open_gen = app.image_open_gen.get(&1).copied().unwrap_or(0);
+        app.handle_msg(Msg::Snapshot {
+            image_id: 1,
+            rva: caller,
+            snap: snap("parse();", app.view.names_version(1)),
+            open_gen,
+        });
+        assert_eq!(app.view.needs_snapshot(), None);
+        let after = paint(&app.view, &mut cache);
+        assert_eq!(after.func, before.func, "the same function: the camera is kept");
+        assert_ne!(after, before, "the graph is rebuilt from the reprint");
+
+        app.handle_msg(Msg::Xrefs {
+            image_id: 1,
+            addr: base + caller,
+            to: Vec::new(),
+            from: Vec::new(),
+            names_version: asked_with,
+        });
+        assert!(
+            app.xrefs.get(&1).is_none_or(|m| !m.contains_key(&(base + caller))),
+            "an answer with the old names is not cached"
+        );
+        app.handle_msg(Msg::Xrefs {
+            image_id: 1,
+            addr: base + caller,
+            to: Vec::new(),
+            from: Vec::new(),
+            names_version: app.view.names_version(1),
+        });
+        assert!(app.xrefs[&1].contains_key(&(base + caller)));
     }
 
     /// RV-H H3 (36): a failed Ctrl+R answers the request — the next reload

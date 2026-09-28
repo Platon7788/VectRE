@@ -397,6 +397,12 @@ pub struct FunctionSnapshot {
     /// расшифровывает биты в человекочитаемые слова
     /// ("opaque, flatten, vm").
     pub suspicious_kinds: u8,
+    /// RV-H H3 (17): версия имён образа ([`ViewState::names_version`]), с
+    /// которой снимок напечатан: C, листинг соседей, hex-подписи и
+    /// перекрёстки несут имена **всех** функций, не только своей. Снимок
+    /// со старой версией показывается, пока не придёт перепечатанный
+    /// ([`ViewState::needs_snapshot`]); кэши графов ключуются ею.
+    pub names_version: u64,
 }
 
 /// Битовая позиция диагностики Stage G в
@@ -567,65 +573,15 @@ impl ViewState {
         self.image_map_version.get(&image_id).copied().unwrap_or(0)
     }
 
-    /// Forcibly invalidate snapshot / navigator caches — used when the
-    /// backing `.vectre` file was rewritten by another writer (e.g. an
-    /// MCP tool running in a separate process). Every listing chunk,
-    /// nav-map and function-row cache is next-rebuild-from-scratch after
-    /// this call, so an operator sees the new names and comments on the
-    /// very next paint. Bumps `snapshots_version` for **every** currently
-    /// open image, so image-scoped caches (functions_version) also miss.
-    pub fn invalidate_all_snapshots(&mut self) {
-        self.touch_map();
-        // Bumping every image's `functions_version` — a project reload
-        // could have renamed functions we currently show.
-        let ids: Vec<u64> = self.images.iter().map(|img| img.image_id).collect();
-        for id in ids {
-            self.touch_functions(id);
-            self.touch_image_map(id);
-        }
-        // D2-B4: nav_status живых снимков переписываем из них — их
-        // состояние не меняется от внешнего reload (`.vectre` мог
-        // переименовать функции, но их анализ и `suspicious_kinds`
-        // остаются валидными до следующего снимка).
-        //
-        // UI-V-8 / UI-C-8 (аудит 2026-09-23): карту **не чистим** — у
-        // LRU-эвиктнутых light-снимков nav_status — единственная память о
-        // том, что функция проанализирована; раньше reload стирал её, и
-        // навигатор / «Функции N/M» откатывались до повторного автоанализа.
-        let updates: Vec<((u64, u64), NavStatusBits)> = self
-            .snapshots
-            .iter()
-            .map(|(&k, state)| {
-                let bits = match state {
-                    LoadState::Loading => {
-                        NavStatusBits { kind: NavStatusKind::Loading, suspicious_kinds: 0 }
-                    }
-                    LoadState::Ready(snap) => NavStatusBits {
-                        kind: NavStatusKind::Ready,
-                        suspicious_kinds: snap.suspicious_kinds,
-                    },
-                    LoadState::Failed(_) => {
-                        NavStatusBits { kind: NavStatusKind::Failed, suspicious_kinds: 0 }
-                    }
-                };
-                (k, bits)
-            })
-            .collect();
-        for (k, bits) in updates {
-            self.nav_status.insert(k, bits);
-        }
-        // LRU перестраивать не нужно: инвалидация не трогает `snapshots`,
-        // а light-снимки, что были в LRU, остаются на своих местах.
-    }
-
     /// UI-V-2 (аудит 2026-09-23): заменить overlay имён снимком с диска и
     /// **применить** его к строкам Функций — раньше reload менял только
     /// карту, строки / листинг / перекрёстки показывали старые имена. Имя,
     /// чей overlay исчез, возвращается к имени по адресу (`sub_…`): имя
     /// экспорта / PDB строка уже не помнит — его вернёт следующая загрузка
-    /// функций. Full-снимки изменившихся функций забываются (C-текст нёс
-    /// старое имя) и будут запрошены снова. Возвращает образы, у которых
-    /// что-то поменялось.
+    /// функций. Снимки с прежними именами (любой функции образа: C
+    /// вызывающих несёт имя вызываемой) устаревают по версии имён и
+    /// перепечатываются при показе (RV-H H3, 17). Возвращает образы, у
+    /// которых что-то поменялось.
     ///
     /// RV-H H3 (8): имена вкладок scratch на диске не живут — снимок с диска
     /// их не заменяет (прежде reload стирал их), а scratch-строки снимка
@@ -663,11 +619,6 @@ impl ViewState {
                         FunctionRow::folded(row.addr, base, None, None, None).name
                     }
                 };
-            }
-            if matches!(self.snapshots.get(&(image_id, rva)), Some(LoadState::Ready(s)) if !s.light)
-            {
-                self.snapshots.remove(&(image_id, rva));
-                self.full_upgrade_pending.remove(&(image_id, rva));
             }
         }
         for &image_id in &images {
@@ -752,6 +703,19 @@ impl ViewState {
     /// Версия строк функций образа (см. поле). `0`, пока строк не было.
     pub fn functions_version(&self, image_id: u64) -> u64 {
         self.functions_version.get(&image_id).copied().unwrap_or(0)
+    }
+
+    /// RV-H H3 (17): версия имён функций образа — растёт при любой смене
+    /// имени, видимой где угодно (переименование, reload overlay, новый
+    /// или частичный список, «Сделать функцией», закрытие). Имена образа —
+    /// ровно имена его строк Функций (карта `VA → имя` заданий
+    /// воркера строится из них), поэтому это версия строк
+    /// ([`Self::functions_version`]); отдельный метод — договор для всех,
+    /// кто показывает имена: снимки (C, граф, hex, перекрёстки), кэш
+    /// карты имён App, поиск, ответы перекрёстков ключуются ею.
+    #[must_use]
+    pub fn names_version(&self, image_id: u64) -> u64 {
+        self.functions_version(image_id)
     }
 
     fn touch_functions(&mut self, image_id: u64) {
@@ -1111,9 +1075,12 @@ impl ViewState {
         self.overlay.insert((image_id, rva), name.into());
     }
 
-    /// Переименовать функцию: строка списка, overlay `(image_id, rva)`, и
-    /// снимок функции забывается — его листинг/C несли старое имя. `false`,
-    /// если такой функции нет.
+    /// Переименовать функцию: строка списка и overlay `(image_id, rva)`.
+    /// Версия имён образа растёт — снимки **всех** его функций (C
+    /// вызывающих, перекрёстки, соседи в листинге) устаревают и
+    /// перепечатываются при показе, старый остаётся на экране до прихода
+    /// нового (RV-H H3, 17; прежде забывался только снимок самой функции).
+    /// `false`, если такой функции нет.
     pub fn rename_function(&mut self, image_id: u64, rva: u64, name: &str) -> bool {
         let Some(LoadState::Ready(rows)) = self.functions.get_mut(&image_id) else {
             return false;
@@ -1123,12 +1090,6 @@ impl ViewState {
         };
         row.name = name.to_string();
         self.overlay.insert((image_id, rva), name.to_string());
-        self.snapshots.remove(&(image_id, rva));
-        // D2-B4: nav_status оставляем — переименование не меняет
-        // фактический статус анализа функции (Ready как был, cusp-биты
-        // те же). LRU-строку убираем, потому что светлый snapshot ушёл.
-        self.snapshots_light_lru.remove((image_id, rva));
-        self.full_upgrade_pending.remove(&(image_id, rva));
         self.touch_image_map(image_id);
         self.touch_functions(image_id);
         true
@@ -1711,11 +1672,15 @@ impl ViewState {
         }
         let rva = *self.current_rva.get(&image_id)?;
         let row = self.current_row()?;
+        let names = self.names_version(image_id);
         match self.snapshots.get(&(image_id, rva)) {
             None => Some((image_id, row.addr, rva)),
             // Light AA probe: upgrade once; keep showing light until full arrives.
+            // RV-H H3 (17): full snapshot printed with older names — the same:
+            // ask once, keep it on screen until the reprinted one arrives.
             Some(LoadState::Ready(snap))
-                if snap.light && !self.full_upgrade_pending.contains(&(image_id, rva)) =>
+                if (snap.light || snap.names_version != names)
+                    && !self.full_upgrade_pending.contains(&(image_id, rva)) =>
             {
                 Some((image_id, row.addr, rva))
             }
@@ -2518,18 +2483,63 @@ mod tests {
     }
 
     #[test]
-    fn rename_removes_snapshot_but_keeps_nav_status() {
+    fn rename_keeps_the_light_snapshot_and_nav_status() {
+        // A light snapshot is a status only (no names): a rename keeps it,
+        // its LRU slot and the navigator colour.
         let mut v = ViewState::default();
         let base = 0x1_4000_0000;
         v.push_image(tab(1, base));
         v.set_functions(1, vec![FunctionRow::folded(base + 0x1000, base, None, None, None)], None);
         v.set_snapshot(1, 0x1000, light_snap_with_kinds(0b0010));
         assert!(v.rename_function(1, 0x1000, "parse"));
-        assert!(v.snapshot_of(1, 0x1000).is_none(), "rename dropped snapshot");
-        assert_eq!(v.snapshots_light_lru_len(), 0, "…and its LRU slot");
+        assert!(v.snapshot_of(1, 0x1000).is_some(), "the status snapshot stays");
+        assert_eq!(v.snapshots_light_lru_len(), 1, "…in its LRU slot");
         let b = v.nav_status_of(1, 0x1000).expect("nav_status kept");
         assert_eq!(b.kind, NavStatusKind::Ready, "rename does not change analysis status");
         assert_eq!(b.suspicious_kinds, 0b0010, "suspicious_kinds survive rename");
+    }
+
+    /// RV-H H3 (17): a rename makes every full snapshot of the image stale —
+    /// the caller's C, its neighbours in the listing, its xrefs carry the
+    /// callee's name. The current one is asked again once and stays on
+    /// screen until the reprinted one arrives; a reprint that raced with
+    /// another rename is asked again too.
+    #[test]
+    fn a_rename_makes_every_full_snapshot_of_the_image_stale() {
+        let mut v = ViewState::default();
+        let base = 0x1_4000_0000;
+        v.push_image(tab(1, base));
+        let rows: Vec<FunctionRow> = [0x1000, 0x2000]
+            .into_iter()
+            .map(|r| FunctionRow::folded(base + r, base, None, None, None))
+            .collect();
+        v.set_functions(1, rows, None);
+        let printed = |names_version| FunctionSnapshot {
+            c: "sub_140002000();".into(),
+            names_version,
+            ..Default::default()
+        };
+        assert!(v.select_function(0x1000));
+        v.set_snapshot(1, 0x1000, printed(v.names_version(1)));
+        assert_eq!(v.needs_snapshot(), None, "printed with the current names");
+
+        assert!(v.rename_function(1, 0x2000, "parse"), "the callee, not the shown function");
+        assert_eq!(v.needs_snapshot(), Some((1, base + 0x1000, 0x1000)), "the caller reprints");
+        assert!(v.has_displayable_snapshot(1, 0x1000), "the old text stays until then");
+        v.mark_full_upgrade_pending(1, 0x1000);
+        assert_eq!(v.needs_snapshot(), None, "asked once");
+
+        let asked_with = v.names_version(1);
+        assert!(v.rename_function(1, 0x2000, "parse2"), "renamed again while printing");
+        v.set_snapshot(1, 0x1000, printed(asked_with));
+        assert_eq!(v.needs_snapshot(), Some((1, base + 0x1000, 0x1000)), "a stale reprint");
+        v.mark_full_upgrade_pending(1, 0x1000);
+        v.set_snapshot(1, 0x1000, printed(v.names_version(1)));
+        assert_eq!(v.needs_snapshot(), None);
+
+        // A reload that changes a name on disk does the same.
+        v.replace_overlay([((1, 0x2000), "from_mcp".to_owned())].into());
+        assert_eq!(v.needs_snapshot(), Some((1, base + 0x1000, 0x1000)));
     }
 
     #[test]
@@ -2545,20 +2555,5 @@ mod tests {
         assert_eq!(v.snapshots_light_lru_len(), 1, "only image 1 was purged from LRU");
         assert!(v.nav_status_of(1, 0x1000).is_none(), "nav_status of dropped image cleared");
         assert!(v.nav_status_of(2, 0x1000).is_some(), "…and untouched for the other image");
-    }
-
-    #[test]
-    fn invalidate_all_snapshots_rebuilds_nav_status_from_live_snapshots() {
-        let mut v = ViewState::default();
-        v.push_image(tab(1, 0));
-        v.set_snapshot(1, 0x1000, light_snap_with_kinds(0b0100));
-        v.set_snapshot_loading(1, 0x2000);
-        v.set_snapshot_failed(1, 0x3000, "err");
-        v.invalidate_all_snapshots();
-        let b = v.nav_status_of(1, 0x1000).expect("Ready survives invalidate");
-        assert_eq!(b.kind, NavStatusKind::Ready);
-        assert_eq!(b.suspicious_kinds, 0b0100);
-        assert!(matches!(v.nav_status_of(1, 0x2000), Some(b) if b.kind == NavStatusKind::Loading));
-        assert!(matches!(v.nav_status_of(1, 0x3000), Some(b) if b.kind == NavStatusKind::Failed));
     }
 }

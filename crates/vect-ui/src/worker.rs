@@ -191,6 +191,9 @@ pub enum Job {
         /// второй и бампить `done` чужого прогона автоанализа. Теперь
         /// App отбрасывает ответы со стойким `open_gen != current`.
         open_gen: u64,
+        /// RV-H H3 (17): версия имён образа (`ViewState::names_version`), с
+        /// которой собрана `names`; ложится в `FunctionSnapshot::names_version`.
+        names_version: u64,
     },
     Search {
         image_id: u64,
@@ -278,6 +281,9 @@ pub enum Job {
         image_id: u64,
         addr: u64,
         names: Arc<BTreeMap<u64, String>>,
+        /// Версия имён `names` (RV-H H3): эхо в `Msg::Xrefs`; ответ со
+        /// старыми именами UI не кладёт в кэш.
+        names_version: u64,
     },
     /// D2-B1 (аудит 2026-09-23): SHA-256 семпла считаем на воркере, не на
     /// UI-потоке. Для 300 MB DLL `std::fs::read` + `Sha256::digest` —
@@ -569,6 +575,8 @@ pub enum Msg {
         addr: u64,
         to: Vec<Xref>,
         from: Vec<Xref>,
+        /// Эхо `Job::Xrefs::names_version`.
+        names_version: u64,
     },
     /// D2-B1: ответ на `Job::VerifySampleChecksum`. `warning = None` —
     /// sha совпал (UI очистит `checksum_warning`). `Some(msg)` — надо
@@ -1637,6 +1645,7 @@ fn handle_job(
             background: _,
             generation,
             open_gen,
+            names_version,
         } => {
             if !light && generation < jobs.latest_interactive_gen.load(Ordering::Relaxed) {
                 return Msg::Superseded { image_id, rva };
@@ -1660,7 +1669,14 @@ fn handle_job(
                 None => Err("image is not loaded".into()),
             };
             match out {
-                Ok(snap) => Msg::Snapshot { image_id, rva, snap, open_gen },
+                // RV-H H3 (17): снимок помнит версию имён, с которой
+                // напечатан, — UI перезапросит его, когда имена сменятся.
+                Ok(snap) => Msg::Snapshot {
+                    image_id,
+                    rva,
+                    snap: FunctionSnapshot { names_version, ..snap },
+                    open_gen,
+                },
                 Err(err) => Msg::Failed { image_id, rva: Some(rva), err },
             }
         }
@@ -1720,7 +1736,7 @@ fn handle_job(
                 }
             }
         }
-        Job::Xrefs { image_id, addr, names } => {
+        Job::Xrefs { image_id, addr, names, names_version } => {
             let (to, from) = match slot_for(opened, image_id, msgs.epoch) {
                 // UI-C-13: до конца discovery `functions_of` блокировал бы
                 // поток пула на минуты — отвечаем сразу пустым.
@@ -1734,7 +1750,7 @@ fn handle_job(
                     (Vec::new(), Vec::new())
                 }
             };
-            Msg::Xrefs { image_id, addr, to, from }
+            Msg::Xrefs { image_id, addr, to, from, names_version }
         }
         Job::Search { image_id, seq, mode, query, addr, options, overlay, names } => {
             let task = AnalysisTask::Search { image_id };
@@ -1780,7 +1796,7 @@ enum PanicFallback {
     ImageClosed { image_id: u64 },
     DataNames { image_id: u64 },
     ListingChunkFailed { image_id: u64, key: u64 },
-    Xrefs { image_id: u64, addr: u64 },
+    Xrefs { image_id: u64, addr: u64, names_version: u64 },
     Renamed { image_id: u64, rva: u64, ticket: u64 },
     CommentSet { image_id: u64, rva: u64, ticket: u64 },
     UserFunctionAdded { image_id: u64, rva: u64 },
@@ -2676,8 +2692,8 @@ fn panic_fallback(job: &Job) -> PanicFallback {
         Job::ListingChunk { image_id, key, .. } => {
             PanicFallback::ListingChunkFailed { image_id: *image_id, key: *key }
         }
-        Job::Xrefs { image_id, addr, .. } => {
-            PanicFallback::Xrefs { image_id: *image_id, addr: *addr }
+        Job::Xrefs { image_id, addr, names_version, .. } => {
+            PanicFallback::Xrefs { image_id: *image_id, addr: *addr, names_version: *names_version }
         }
         Job::RenameFunction { image_id, rva, ticket, .. } => {
             PanicFallback::Renamed { image_id: *image_id, rva: *rva, ticket: *ticket }
@@ -2705,9 +2721,9 @@ impl PanicFallback {
             Self::ListingChunkFailed { image_id, key } => {
                 Msg::ListingChunkFailed { image_id, key, err }
             }
-            Self::Xrefs { image_id, addr } => {
+            Self::Xrefs { image_id, addr, names_version } => {
                 tracing::warn!(image_id, addr, %err, "xrefs not computed");
-                Msg::Xrefs { image_id, addr, to: Vec::new(), from: Vec::new() }
+                Msg::Xrefs { image_id, addr, to: Vec::new(), from: Vec::new(), names_version }
             }
             Self::Renamed { image_id, rva, ticket } => {
                 Msg::Renamed { image_id, rva, result: Err(err), ticket }
@@ -3503,6 +3519,8 @@ where
         xrefs_from,
         xrefs_to,
         suspicious_kinds,
+        // Ставит `Job::Snapshot` (версия имён `names`).
+        names_version: 0,
     })
 }
 
@@ -3896,6 +3914,7 @@ mod tests {
             background: false,
             generation,
             open_gen: 0,
+            names_version: 0,
         }
     }
 
@@ -4882,7 +4901,12 @@ mod tests {
             panic!("symbol ref links by address");
         };
         let call_at = call_line.address.unwrap();
-        worker.send(Job::Xrefs { image_id: SCRATCH_IMAGE_ID, addr: callee, names: names.clone() });
+        worker.send(Job::Xrefs {
+            image_id: SCRATCH_IMAGE_ID,
+            addr: callee,
+            names: names.clone(),
+            names_version: 0,
+        });
         let Msg::Xrefs { addr, to, .. } =
             recv_until(&worker, |m| matches!(m, Msg::Xrefs { addr, .. } if *addr == callee))
                 .expect("xrefs reply")
@@ -4896,7 +4920,12 @@ mod tests {
         assert_eq!(from_main.kind, egui_listing::XrefKind::Call);
         assert_eq!(from_main.label, format!("main+{:X}", call_at - main.addr).as_str());
 
-        worker.send(Job::Xrefs { image_id: SCRATCH_IMAGE_ID, addr: call_at, names: names.clone() });
+        worker.send(Job::Xrefs {
+            image_id: SCRATCH_IMAGE_ID,
+            addr: call_at,
+            names: names.clone(),
+            names_version: 0,
+        });
         let Msg::Xrefs { from, .. } =
             recv_until(&worker, |m| matches!(m, Msg::Xrefs { addr, .. } if *addr == call_at))
                 .expect("xrefs reply")
@@ -5088,6 +5117,7 @@ mod tests {
             background: false,
             generation: 0,
             open_gen: 0,
+            names_version: 0,
         });
         let msg = recv_reply(&worker).expect("snapshot reply");
         assert!(
@@ -5210,6 +5240,7 @@ mod tests {
             background: false,
             generation: 0,
             open_gen: 0,
+            names_version: 0,
         });
         let Msg::Snapshot { snap, .. } = recv_reply(&worker).expect("snapshot") else {
             panic!("Snapshot");
@@ -5253,6 +5284,7 @@ mod tests {
             background: false,
             generation: 0,
             open_gen: 0,
+            names_version: 0,
         });
         let Msg::Snapshot { snap, .. } = recv_reply(&worker).expect("snapshot") else {
             panic!("Snapshot");
@@ -5396,6 +5428,7 @@ mod tests {
             background: true,
             generation: 1,
             open_gen: 0,
+            names_version: 0,
         };
         assert_eq!(job_priority(&high_snap), JobPriority::High, "only light jobs rank by tab");
         assert_eq!(job_priority(&Job::CloseImage { image_id: 1 }), JobPriority::High);
@@ -5413,6 +5446,7 @@ mod tests {
             background,
             generation: 0,
             open_gen: 0,
+            names_version: 0,
         }
     }
 
@@ -5892,6 +5926,7 @@ mod tests {
                 background: false,
                 generation: 0,
                 open_gen: 0,
+                names_version: 0,
             });
         }
         let mut done = 0;

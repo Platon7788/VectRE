@@ -300,16 +300,40 @@ impl App {
             return;
         }
         let names = self.names_arc(image_id);
-        self.send_job(Job::Xrefs { image_id, addr, names });
+        let names_version = self.view.names_version(image_id);
+        self.send_job(Job::Xrefs { image_id, addr, names, names_version });
     }
 
     /// Ответ воркера на [`Job::Xrefs`]: в кэш образа; панель `X`, открытая
     /// на этом адресе, получает списки сразу (виджет снимает их с источника
     /// один раз при открытии). Пустое «из строки» не затирает то, что
     /// виджет собрал сам по токенам.
-    pub(crate) fn on_xrefs(&mut self, image_id: u64, addr: u64, to: Vec<Xref>, from: Vec<Xref>) {
+    ///
+    /// RV-H H3 (17): ответ, посчитанный с прежними именами (переименование
+    /// случилось, пока задание шло), в кэш не ложится — иначе панель
+    /// показывала бы старые имена до закрытия вкладки; открытая на этом
+    /// адресе панель просит заново.
+    pub(crate) fn on_xrefs(
+        &mut self,
+        image_id: u64,
+        addr: u64,
+        to: Vec<Xref>,
+        from: Vec<Xref>,
+        names_version: u64,
+    ) {
         self.xrefs_requested.remove(&(image_id, addr));
         if !self.view.images().iter().any(|img| img.image_id == image_id) {
+            return;
+        }
+        if names_version != self.view.names_version(image_id) {
+            let popup_here = self
+                .tables
+                .get(&image_id)
+                .and_then(|t| t.listing.xref_popup.as_ref())
+                .is_some_and(|p| p.addr == addr);
+            if popup_here {
+                self.request_xrefs(image_id, addr);
+            }
             return;
         }
         if let Some(t) = self.tables.get_mut(&image_id)
