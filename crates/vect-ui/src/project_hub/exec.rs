@@ -1,7 +1,9 @@
 //! Исполнение плана хаба: шаги идут писателю `.vectre` **по одному** —
-//! следующий уходит, когда пришёл ответ на предыдущий. Так «перенос»
-//! (добавить в новый проект, потом убрать из старого) не теряет семпл,
-//! если добавление не удалось: шаг удаления закрыт воротами (`gated`).
+//! следующий уходит, когда пришёл ответ на предыдущий (шаги пишут одни и
+//! те же файлы по порядку). Неудачный шаг не останавливает остальные:
+//! каждый шаг самодостаточен — перенос семпла между проектами одно
+//! действие писателя (`Action::Move`, RV-D 14), а шаг, чья цель не
+//! появилась (проект не создан / не переименован), сам вернёт ошибку.
 //!
 //! **Корреляция без догадок.** Каждый шаг уходит с собственной меткой
 //! ([`HUB_TAG`] | номер) вместо эпохи вкладки: `Worker::send_tagged` кладёт
@@ -58,7 +60,6 @@ pub struct Claim {
 pub struct Exec {
     steps: VecDeque<Step>,
     inflight: Option<(u64, Step)>,
-    prev_failed: bool,
     total: usize,
     done: usize,
     errors: Vec<String>,
@@ -71,7 +72,6 @@ impl Exec {
             total: steps.len(),
             steps: steps.into(),
             inflight: None,
-            prev_failed: false,
             done: 0,
             errors: Vec::new(),
         }
@@ -104,26 +104,20 @@ impl Exec {
         if self.inflight.is_some() {
             return Next::Wait;
         }
-        while let Some(step) = self.steps.pop_front() {
-            if step.gated && self.prev_failed {
-                // Ворота закрыты: предыдущий шаг не удался.
+        let Some(step) = self.steps.pop_front() else {
+            return Next::Done;
+        };
+        match step.action.clone() {
+            None => {
                 self.done += 1;
-                continue;
+                Next::Effects(step.on_ok)
             }
-            match step.action.clone() {
-                None => {
-                    self.done += 1;
-                    self.prev_failed = false;
-                    return Next::Effects(step.on_ok);
-                }
-                Some(action) => {
-                    let tag = HUB_TAG | NEXT_TAG.fetch_add(1, Ordering::Relaxed);
-                    self.inflight = Some((tag, step));
-                    return Next::Send { tag, action };
-                }
+            Some(action) => {
+                let tag = HUB_TAG | NEXT_TAG.fetch_add(1, Ordering::Relaxed);
+                self.inflight = Some((tag, step));
+                Next::Send { tag, action }
             }
         }
-        Next::Done
     }
 
     /// Итог задания с меткой `tag`. `None` — не метка шага в полёте
@@ -136,12 +130,8 @@ impl Exec {
         let action = step.action.clone()?;
         self.done += 1;
         Some(match outcome {
-            Ok(()) => {
-                self.prev_failed = false;
-                Claim { action, ok: true, effects: step.on_ok }
-            }
+            Ok(()) => Claim { action, ok: true, effects: step.on_ok },
             Err(err) => {
-                self.prev_failed = true;
                 self.errors.push(format!("{}: {err}", step.label));
                 Claim { action, ok: false, effects: Vec::new() }
             }
@@ -159,7 +149,6 @@ mod tests {
     fn add(project: &str, path: &str, on_ok: Vec<Effect>) -> Step {
         Step {
             action: Some(Action::Add { project: project.into(), path: path.into() }),
-            gated: false,
             on_ok,
             label: path.into(),
         }
@@ -168,7 +157,6 @@ mod tests {
     fn remove(project: &str, id: u64) -> Step {
         Step {
             action: Some(Action::Remove { project: project.into(), image_id: id }),
-            gated: true,
             on_ok: Vec::new(),
             label: format!("#{id}"),
         }
@@ -202,14 +190,19 @@ mod tests {
         assert!(exec.errors().is_empty());
     }
 
+    /// RV-H 32: шаги независимы — неудачный шаг не снимает следующий
+    /// (ворот `gated` больше нет: ни один шаг плана их не ставил).
     #[test]
-    fn a_failed_add_closes_the_gate_of_the_removal() {
+    fn a_failed_step_does_not_skip_the_next_one() {
         let mut exec =
             Exec::new(vec![add("/p/B.vectre", "/b/x.exe", Vec::new()), remove("/p/A", 2)]);
         let (tag, _) = send(&mut exec);
         let claim = exec.reply(tag, Err("not a PE")).expect("ours");
         assert!(!claim.ok && claim.effects.is_empty());
-        assert_eq!(exec.next(), Next::Done, "the removal is skipped");
+        let (tag, action) = send(&mut exec);
+        assert_eq!(action, Action::Remove { project: "/p/A".into(), image_id: 2 });
+        assert!(exec.reply(tag, Ok(())).is_some_and(|c| c.ok));
+        assert_eq!(exec.next(), Next::Done);
         assert_eq!(exec.progress(), (2, 2));
         assert_eq!(exec.errors(), ["/b/x.exe: not a PE"]);
     }
@@ -220,14 +213,12 @@ mod tests {
         let op = ProjectFileOp::Delete(PathBuf::from("/p/A.vectre"));
         let file = |label: &str| Step {
             action: Some(Action::File(op.clone())),
-            gated: false,
             on_ok: Vec::new(),
             label: label.into(),
         };
         let mut exec = Exec::new(vec![
             Step {
                 action: None,
-                gated: false,
                 on_ok: vec![Effect::FreeAdd(entry.clone())],
                 label: String::new(),
             },

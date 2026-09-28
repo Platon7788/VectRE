@@ -452,9 +452,6 @@ pub enum Action {
 pub struct Step {
     /// `None` — только эффекты на стороне UI.
     pub action: Option<Action>,
-    /// Пропустить шаг, если предыдущий не удался (удаление из старого
-    /// проекта после неудачного добавления в новый — потеря семпла).
-    pub gated: bool,
     pub on_ok: Vec<Effect>,
     /// Что это за шаг — для сообщения об ошибке.
     pub label: String,
@@ -685,7 +682,6 @@ impl Plan {
             match op {
                 Op::CreateProject(p) => steps.push(Step {
                     action: Some(Action::File(ProjectFileOp::Create(p.clone()))),
-                    gated: false,
                     on_ok: vec![Effect::RememberRecent(p.clone())],
                     label: project_label(p),
                 }),
@@ -694,19 +690,16 @@ impl Plan {
                         from: from.clone(),
                         to: to.clone(),
                     })),
-                    gated: false,
                     on_ok: Vec::new(),
                     label: format!("{} → {}", project_label(from), project_label(to)),
                 }),
                 Op::DeleteProject(p) => steps.push(Step {
                     action: Some(Action::File(ProjectFileOp::Delete(p.clone()))),
-                    gated: false,
                     on_ok: freed,
                     label: project_label(p),
                 }),
                 Op::ForgetProject(p) => steps.push(Step {
                     action: None,
-                    gated: false,
                     on_ok: vec![Effect::ForgetRecent(p.clone())],
                     label: project_label(p),
                 }),
@@ -721,7 +714,6 @@ impl Plan {
                             image_id: *image_id,
                             to: to.clone(),
                         }),
-                        gated: false,
                         on_ok: Vec::new(),
                         label: format!(
                             "{}: {} → {}",
@@ -738,26 +730,22 @@ impl Plan {
                     };
                     steps.push(Step {
                         action: Some(Action::Add { project: to.clone(), path: meta.path.clone() }),
-                        gated: false,
                         on_ok,
                         label: format!("{} → {}", meta.name(), project_label(to)),
                     });
                 }
                 Op::Detach { project, image_id, meta } => steps.push(Step {
                     action: Some(Action::Remove { project: project.clone(), image_id: *image_id }),
-                    gated: false,
                     on_ok: freed,
                     label: format!("{} ✕ {}", meta.name(), project_label(project)),
                 }),
                 Op::AddFree(meta) => steps.push(Step {
                     action: None,
-                    gated: false,
                     on_ok: vec![Effect::FreeAdd(FreeEntry { meta: meta.clone(), added: now })],
                     label: meta.name(),
                 }),
                 Op::ForgetFree(path) => steps.push(Step {
                     action: None,
-                    gated: false,
                     on_ok: vec![Effect::FreeRemove(path.clone())],
                     label: file_label(path),
                 }),

@@ -6427,11 +6427,10 @@ mod tests {
     }
 
     /// Хаб исполняет план по шагу. Образ, убранный из *другого* проекта,
-    /// не трогает вкладку текущего с тем же (малым) id; неудачное
-    /// добавление при переносе закрывает удаление из старого проекта, а
-    /// ошибка остаётся в хабе (он не закрывается), не тостом.
+    /// не трогает вкладку текущего с тем же (малым) id; ошибка шага
+    /// остаётся в хабе (он не закрывается), не тостом.
     #[test]
-    fn hub_steps_touch_only_their_project_and_a_failed_move_keeps_the_sample() {
+    fn hub_steps_touch_only_their_project_and_a_failed_step_keeps_the_hub_open() {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         let pid = std::process::id();
@@ -6443,7 +6442,7 @@ mod tests {
 
         app.project_open = true;
         let remove_other = project_hub::Action::Remove { project: other.clone(), image_id: 1 };
-        app.project_modal.exec_for_test(vec![(remove_other, false)]);
+        app.project_modal.exec_for_test(vec![remove_other]);
         app.drive_hub();
         assert!(app.project_modal.is_busy());
         let tag = app.project_modal.inflight_tag().expect("a step in flight");
@@ -6454,8 +6453,7 @@ mod tests {
 
         app.project_open = true;
         let add = project_hub::Action::Add { project: other.clone(), path: "C:/x/b.exe".into() };
-        let remove_cur = project_hub::Action::Remove { project: cur.clone(), image_id: 1 };
-        app.project_modal.exec_for_test(vec![(add, false), (remove_cur, true)]);
+        app.project_modal.exec_for_test(vec![add]);
         app.drive_hub();
         let tag = app.project_modal.inflight_tag().expect("the add in flight");
         // Someone else's failure (a scratch open, tab epoch 0) arriving
@@ -6465,8 +6463,8 @@ mod tests {
         assert_eq!(app.toasts.len(), 1);
         app.handle_tagged(tag, Msg::OpenFailed { err: "not a PE".into() });
         app.drive_hub();
-        assert!(!app.project_modal.is_busy(), "the gated removal is skipped");
-        assert!(has_tab(&app), "the sample stays in its project");
+        assert!(!app.project_modal.is_busy(), "the failed step ends the run");
+        assert!(has_tab(&app), "the open tab is untouched");
         assert!(app.project_open, "an error keeps the hub open");
         assert_eq!(app.toasts.len(), 1, "the step's error is shown by the hub, not as a toast");
     }
@@ -6487,7 +6485,7 @@ mod tests {
         app.project_open = true;
         let into_cur =
             project_hub::Action::Move { from: other.clone(), image_id: 1, to: cur.clone() };
-        app.project_modal.exec_for_test(vec![(into_cur, false)]);
+        app.project_modal.exec_for_test(vec![into_cur]);
         app.drive_hub();
         let tag = app.project_modal.inflight_tag().expect("the move in flight");
         let moved =
@@ -6499,7 +6497,7 @@ mod tests {
         app.project_open = true;
         let out_of_cur =
             project_hub::Action::Move { from: cur.clone(), image_id: 1, to: other.clone() };
-        app.project_modal.exec_for_test(vec![(out_of_cur, false)]);
+        app.project_modal.exec_for_test(vec![out_of_cur]);
         app.drive_hub();
         let tag = app.project_modal.inflight_tag().expect("the move in flight");
         let moved =

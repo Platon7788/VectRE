@@ -462,14 +462,13 @@ impl ProjectModalState {
         rest
     }
 
-    /// Тесты: начать исполнение готовых шагов `(действие, за воротами)`.
+    /// Тесты: начать исполнение готовых шагов.
     #[cfg(test)]
-    pub fn exec_for_test(&mut self, steps: Vec<(Action, bool)>) {
+    pub fn exec_for_test(&mut self, steps: Vec<Action>) {
         let steps = steps
             .into_iter()
-            .map(|(action, gated)| model::Step {
+            .map(|action| model::Step {
                 action: Some(action),
-                gated,
                 on_ok: Vec::new(),
                 label: "step".into(),
             })
