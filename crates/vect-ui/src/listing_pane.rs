@@ -181,8 +181,15 @@ impl App {
                 (self.annotation_project(image_id), self.view.image_base(image_id))
             {
                 let rva = crate::view::rva_of(addr, base);
-                self.unacked_comments.push((image_id, rva, c.text.clone()));
-                self.send_job(Job::SetComment { project, image_id, rva, text: c.text.clone() });
+                let ticket = self.next_ticket();
+                let text = c.text.clone();
+                self.unacked_comments.push(crate::app::Unacked {
+                    ticket,
+                    image_id,
+                    rva,
+                    text: text.clone(),
+                });
+                self.send_job(Job::SetComment { project, image_id, rva, text, ticket });
             }
         }
         if let Some(t) = ev.follow_failed {

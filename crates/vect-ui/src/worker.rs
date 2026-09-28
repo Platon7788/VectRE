@@ -230,6 +230,10 @@ pub enum Job {
         image_id: u64,
         rva: u64,
         name: String,
+        /// Номер правки у App (RV-H H3): эхо в `Msg::Renamed` снимает
+        /// ровно её страж «не подтверждено», а не первую похожую правку
+        /// (и не правку другого проекта с тем же `(image_id, rva)`).
+        ticket: u64,
     },
     /// B9a: комментарий строки листинга — в `.vectre` (таблица comments +
     /// журнал ops). Пустой `text` (после `trim`) снимает комментарий.
@@ -240,6 +244,8 @@ pub enum Job {
         image_id: u64,
         rva: u64,
         text: String,
+        /// См. `RenameFunction::ticket`.
+        ticket: u64,
     },
     /// B9b «Make function here» (P в IDA): пометить `rva` образа началом
     /// функции — в `.vectre` (таблица `user_functions` + журнал ops) и
@@ -528,6 +534,8 @@ pub enum Msg {
         image_id: u64,
         rva: u64,
         result: Result<(), String>,
+        /// Эхо `Job::RenameFunction::ticket`.
+        ticket: u64,
     },
     /// B9a: комментарий записан в `.vectre` — или не записан, с причиной.
     /// UI уже применил комментарий in-memory, здесь только логирование.
@@ -535,6 +543,8 @@ pub enum Msg {
         image_id: u64,
         rva: u64,
         result: Result<(), String>,
+        /// Эхо `Job::SetComment::ticket`.
+        ticket: u64,
     },
     /// B9b: seed «Make function here» записан в `.vectre` (или нет, с
     /// причиной). Ok(true) — новый seed; Ok(false) — уже был (UI не
@@ -1771,8 +1781,8 @@ enum PanicFallback {
     DataNames { image_id: u64 },
     ListingChunkFailed { image_id: u64, key: u64 },
     Xrefs { image_id: u64, addr: u64 },
-    Renamed { image_id: u64, rva: u64 },
-    CommentSet { image_id: u64, rva: u64 },
+    Renamed { image_id: u64, rva: u64, ticket: u64 },
+    CommentSet { image_id: u64, rva: u64, ticket: u64 },
     UserFunctionAdded { image_id: u64, rva: u64 },
     OpenFailed,
     SampleProbed(u64),
@@ -2669,11 +2679,11 @@ fn panic_fallback(job: &Job) -> PanicFallback {
         Job::Xrefs { image_id, addr, .. } => {
             PanicFallback::Xrefs { image_id: *image_id, addr: *addr }
         }
-        Job::RenameFunction { image_id, rva, .. } => {
-            PanicFallback::Renamed { image_id: *image_id, rva: *rva }
+        Job::RenameFunction { image_id, rva, ticket, .. } => {
+            PanicFallback::Renamed { image_id: *image_id, rva: *rva, ticket: *ticket }
         }
-        Job::SetComment { image_id, rva, .. } => {
-            PanicFallback::CommentSet { image_id: *image_id, rva: *rva }
+        Job::SetComment { image_id, rva, ticket, .. } => {
+            PanicFallback::CommentSet { image_id: *image_id, rva: *rva, ticket: *ticket }
         }
         Job::MakeFunction { image_id, rva, .. } => {
             PanicFallback::UserFunctionAdded { image_id: *image_id, rva: *rva }
@@ -2699,9 +2709,11 @@ impl PanicFallback {
                 tracing::warn!(image_id, addr, %err, "xrefs not computed");
                 Msg::Xrefs { image_id, addr, to: Vec::new(), from: Vec::new() }
             }
-            Self::Renamed { image_id, rva } => Msg::Renamed { image_id, rva, result: Err(err) },
-            Self::CommentSet { image_id, rva } => {
-                Msg::CommentSet { image_id, rva, result: Err(err) }
+            Self::Renamed { image_id, rva, ticket } => {
+                Msg::Renamed { image_id, rva, result: Err(err), ticket }
+            }
+            Self::CommentSet { image_id, rva, ticket } => {
+                Msg::CommentSet { image_id, rva, result: Err(err), ticket }
             }
             Self::UserFunctionAdded { image_id, rva } => {
                 Msg::UserFunctionAdded { image_id, rva, result: Err(err) }
@@ -2866,13 +2878,13 @@ fn handle_project_job(session: &mut Session, job: Job, msgs: &Out, wake: &dyn Fn
             }
             Err(err) => Msg::ProjectOverlayFailed { path: project, err },
         },
-        Job::RenameFunction { project, image_id, rva, name } => {
+        Job::RenameFunction { project, image_id, rva, name, ticket } => {
             let result = session.with(&project, |p| p.rename_function(image_id, rva, &name));
-            Msg::Renamed { image_id, rva, result }
+            Msg::Renamed { image_id, rva, result, ticket }
         }
-        Job::SetComment { project, image_id, rva, text } => {
+        Job::SetComment { project, image_id, rva, text, ticket } => {
             let result = session.with(&project, |p| p.set_comment(image_id, rva, &text));
-            Msg::CommentSet { image_id, rva, result }
+            Msg::CommentSet { image_id, rva, result, ticket }
         }
         Job::MakeFunction { project, image_id, rva } => {
             // Write-only здесь: обновление salsa user_seeds на живом
@@ -4977,8 +4989,15 @@ mod tests {
                 image_id: id,
                 rva: 0x10,
                 name: "named".into(),
+                ticket: 1,
             },
-            Job::SetComment { project: a.clone(), image_id: id, rva: 0x20, text: "note".into() },
+            Job::SetComment {
+                project: a.clone(),
+                image_id: id,
+                rva: 0x20,
+                text: "note".into(),
+                ticket: 2,
+            },
             Job::MakeFunction { project: a.clone(), image_id: id, rva: 0x30 },
         ] {
             worker.send(job);

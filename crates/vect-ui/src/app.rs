@@ -339,8 +339,16 @@ pub struct App {
     /// подтверждённые (`Msg::Renamed` / `Msg::CommentSet`). Reload
     /// проекта, прочитанный до их записи, накладывается под них — иначе
     /// свежая правка мигала бы старым значением до следующего reload.
-    pub(crate) unacked_renames: Vec<(u64, u64, String)>,
-    pub(crate) unacked_comments: Vec<(u64, u64, String)>,
+    ///
+    /// RV-H H3 (20): стражи живут, пока жив проект, — закрытие вкладки их
+    /// не снимает (иначе reload, прочитанный до записи, стирал имя
+    /// закрытой вкладки: overlay образа проекта переживает вкладку). Ответ
+    /// писателя снимает ровно свою правку — по номеру ([`Unacked::ticket`]),
+    /// а смена проекта — все.
+    pub(crate) unacked_renames: Vec<Unacked>,
+    pub(crate) unacked_comments: Vec<Unacked>,
+    /// Номер следующей правки, уходящей писателю (растёт всю сессию).
+    next_ticket: u64,
     /// Ctrl+R / кнопка: тост «перечитано» и без изменений.
     manual_reload: bool,
     /// UI-C-17: настройки изменены и ещё не записаны.
@@ -480,6 +488,7 @@ impl App {
             pending_open_sample: None,
             unacked_renames: Vec::new(),
             unacked_comments: Vec::new(),
+            next_ticket: 0,
             manual_reload: false,
             settings_dirty_at: None,
             names_arc_cache: HashMap::new(),
@@ -2578,8 +2587,9 @@ impl App {
         }
         match self.annotation_project(image_id) {
             Some(project) => {
-                self.unacked_renames.push((image_id, rva, name.clone()));
-                self.send_job(Job::RenameFunction { project, image_id, rva, name });
+                let ticket = self.next_ticket();
+                self.unacked_renames.push(Unacked { ticket, image_id, rva, text: name.clone() });
+                self.send_job(Job::RenameFunction { project, image_id, rva, name, ticket });
             }
             None => self.view.set_status(Some(crate::view::ViewStatus::RenameSessionOnly)),
         }
@@ -3943,12 +3953,8 @@ impl App {
                 }
                 None
             }
-            Msg::Renamed { image_id, rva, result } => {
-                if let Some(i) =
-                    self.unacked_renames.iter().position(|(id, r, _)| *id == image_id && *r == rva)
-                {
-                    self.unacked_renames.remove(i);
-                }
+            Msg::Renamed { image_id, rva, result, ticket } => {
+                self.unacked_renames.retain(|u| u.ticket != ticket);
                 // D3-C1/D4-D3: in-memory rename применён, а на диск не
                 // записалось — без тоста старое имя вернулось бы молча.
                 if let Err(err) = result {
@@ -3957,12 +3963,8 @@ impl App {
                 }
                 None
             }
-            Msg::CommentSet { image_id, rva, result } => {
-                if let Some(i) =
-                    self.unacked_comments.iter().position(|(id, r, _)| *id == image_id && *r == rva)
-                {
-                    self.unacked_comments.remove(i);
-                }
+            Msg::CommentSet { image_id, rva, result, ticket } => {
+                self.unacked_comments.retain(|u| u.ticket != ticket);
                 if let Err(err) = result {
                     tracing::warn!(image_id, rva, %err, "comment not saved to the project");
                     self.toasts.push_warn(loc.t(Key::CommentNotSaved).replace("{err}", &err));
@@ -4017,14 +4019,14 @@ impl App {
         mut overlay: BTreeMap<(u64, u64), String>,
         mut comments: BTreeMap<(u64, u64), String>,
     ) {
-        for (image_id, rva, name) in &self.unacked_renames {
-            overlay.insert((*image_id, *rva), name.clone());
+        for u in &self.unacked_renames {
+            overlay.insert((u.image_id, u.rva), u.text.clone());
         }
-        for (image_id, rva, text) in &self.unacked_comments {
-            if text.trim().is_empty() {
-                comments.remove(&(*image_id, *rva));
+        for u in &self.unacked_comments {
+            if u.text.trim().is_empty() {
+                comments.remove(&(u.image_id, u.rva));
             } else {
-                comments.insert((*image_id, *rva), text.clone());
+                comments.insert((u.image_id, u.rva), u.text.clone());
             }
         }
         let mut changed = self.view.replace_overlay(overlay);
@@ -4246,8 +4248,8 @@ impl App {
         self.names_arc_cache.remove(&image_id);
         self.index_incomplete.remove(&image_id);
         self.save_now_pending.remove(&image_id);
-        self.unacked_renames.retain(|(id, _, _)| *id != image_id);
-        self.unacked_comments.retain(|(id, _, _)| *id != image_id);
+        // RV-H H3 (20): стражи неподтверждённых правок — не здесь: они про
+        // проект, не про вкладку (см. `unacked_renames`).
         // `image_open_gen` не удаляется: счётчик только растёт, иначе
         // ответ прошлого открытия совпал бы с новым `open_gen`.
         self.sample_tabs.close(image_id);
@@ -4300,6 +4302,16 @@ impl App {
         for image_id in ids {
             self.forget_image(image_id);
         }
+        // Правки прежнего проекта к новому не относятся; их ответы придут
+        // с номерами, которых здесь уже нет.
+        self.unacked_renames.clear();
+        self.unacked_comments.clear();
+    }
+
+    /// Номер следующей правки для писателя (см. [`Unacked::ticket`]).
+    pub(crate) fn next_ticket(&mut self) -> u64 {
+        self.next_ticket += 1;
+        self.next_ticket
     }
 
     fn enqueue_autoanalyze(&mut self, image_id: u64) {
@@ -4657,6 +4669,17 @@ impl App {
             }
         }
     }
+}
+
+/// Правка пользователя (имя или комментарий), отправленная писателю и ещё
+/// не подтверждённая им (UI-C-9, RV-H H3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unacked {
+    /// Номер правки: писатель возвращает его в ответе.
+    pub ticket: u64,
+    pub image_id: u64,
+    pub rva: u64,
+    pub text: String,
 }
 
 /// Диалог переименования: какая функция и что набрано.
@@ -6405,11 +6428,62 @@ mod tests {
         app.handle_msg(reload(&[((1, 0x1000), "mcp_name")], &[]));
         assert_eq!(name_of(&app, 0x3000), "mine", "an unacked edit is not overwritten");
         assert_eq!(app.view.comment(1, base + 0x2000), None, "a removed comment disappears");
-        app.handle_msg(Msg::Renamed { image_id: 1, rva: 0x3000, result: Ok(()) });
+        let ticket = app.unacked_renames[0].ticket;
+        app.handle_msg(Msg::Renamed { image_id: 1, rva: 0x3000, result: Ok(()), ticket });
         assert!(app.unacked_renames.is_empty());
         // Overlay gone on disk: the row goes back to its address name.
         app.handle_msg(reload(&[], &[]));
         assert_eq!(name_of(&app, 0x1000), "sub_14001000");
+    }
+
+    /// RV-H H3 (20): closing a tab does not drop the guard of its unacked
+    /// rename — the project's overlay outlives the tab, and a reload read
+    /// before the write would have erased the name. An ack removes exactly
+    /// its own edit (by ticket); a project change drops them all.
+    #[test]
+    fn a_closed_tabs_unacked_rename_survives_a_stale_reload() {
+        let mut app = app_with_project_image();
+        let path = app.view.project_path().unwrap().to_path_buf();
+        let reload = |overlay: &[((u64, u64), &str)]| Msg::ProjectOverlayReloaded {
+            path: path.clone(),
+            overlay: overlay.iter().map(|(k, v)| (*k, v.to_string())).collect(),
+            comments: BTreeMap::new(),
+            user_functions: BTreeMap::new(),
+        };
+        app.apply_rename(1, 0x3000, "first".into());
+        app.apply_rename(1, 0x3000, "second".into());
+        let tickets: Vec<u64> = app.unacked_renames.iter().map(|u| u.ticket).collect();
+        assert_eq!(tickets.len(), 2);
+        assert_ne!(tickets[0], tickets[1]);
+        app.close_sample_tab(1);
+        assert_eq!(app.unacked_renames.len(), 2, "closing the tab keeps the guards");
+
+        // A reload read before either write: the name the user gave stays.
+        app.handle_msg(reload(&[]));
+        assert_eq!(app.view.overlay_name(1, 0x3000), Some("second"));
+
+        // The first ack removes the first edit only — the second is still
+        // on its way, and a reload that saw only the first keeps «second».
+        app.handle_msg(Msg::Renamed {
+            image_id: 1,
+            rva: 0x3000,
+            result: Ok(()),
+            ticket: tickets[0],
+        });
+        assert_eq!(app.unacked_renames.len(), 1);
+        assert_eq!(app.unacked_renames[0].text, "second");
+        app.handle_msg(reload(&[((1, 0x3000), "first")]));
+        assert_eq!(app.view.overlay_name(1, 0x3000), Some("second"));
+
+        // An ack with a ticket nobody holds (another project's write) is
+        // not taken for ours.
+        app.handle_msg(Msg::Renamed { image_id: 1, rva: 0x3000, result: Ok(()), ticket: 0 });
+        assert_eq!(app.unacked_renames.len(), 1);
+
+        // Another project: the old project's edits are not guarded there.
+        let other = std::env::temp_dir().join("vect-ui-h3-other.vectre");
+        app.handle_msg(opened_project(&other, BTreeMap::new()));
+        assert!(app.unacked_renames.is_empty() && app.unacked_comments.is_empty());
     }
 
     /// RV-H H3 (8): a scratch tab next to an open project keeps its names
