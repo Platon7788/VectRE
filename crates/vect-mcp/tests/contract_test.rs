@@ -10,6 +10,11 @@
 //! `corpus/build` (в репозитории), x64 и x86: результат не зависит от хоста.
 //! Инструмент без случая здесь — провал: новый инструмент приходит сюда
 //! вместе со своим вызовом.
+//!
+//! И полезное содержимое — в структуре (аудит structuredContent, H6):
+//! многие клиенты и мосты MCP, увидев `structuredContent`, читают только
+//! его, и `decompile` без C в структуре для них пуст. [`payload`] — таблица
+//! «инструмент → где его содержимое»; инструмент без строки в ней — провал.
 
 mod common;
 
@@ -156,6 +161,99 @@ fn validate(schema: &Value, value: &Value, root: &Value, at: &str, errors: &mut 
     }
 }
 
+/// Где у инструмента его содержимое в `structuredContent`.
+enum Payload {
+    /// Ответ — текст (C, VIR, SSA, дерево): поле `text` равно блоку
+    /// `content` целиком.
+    Text,
+    /// Ответ — данные: эти поля есть в структуре, текст — их печать.
+    Fields(&'static [&'static str]),
+}
+
+/// Таблица полезного содержимого по инструменту. Новый инструмент без
+/// строки здесь — провал теста: решить, где его содержимое, до того, как
+/// клиент без `content` получит пустой ответ.
+fn payload(tool: &str) -> Payload {
+    use Payload::{Fields, Text};
+    match tool {
+        "vir" | "ssa" | "structure" | "decompile" | "deobf" => Text,
+        "open" => Fields(&["image", "path", "bits", "base", "entry", "sections", "warning"]),
+        "close" => Fields(&["image"]),
+        "project_open" | "project_save" => Fields(&["path", "images"]),
+        "project_close" => Fields(&["closed"]),
+        "images" => Fields(&["images"]),
+        "sections" => Fields(&["sections"]),
+        "entry" => Fields(&["addr"]),
+        "exports" => Fields(&["exports"]),
+        "imports" => Fields(&["imports"]),
+        "bytes" => Fields(&["addr", "len", "hex", "missing"]),
+        "find_bytes" => Fields(&["hits", "total", "truncated", "next_cursor"]),
+        "strings" => Fields(&["items", "total", "next_cursor"]),
+        "functions" => Fields(&["items", "total", "next_cursor"]),
+        "function" => Fields(&["addr", "name", "bounds", "blocks", "callers", "callees"]),
+        "disasm" => Fields(&["addr", "blocks"]),
+        "callers" | "callees" => Fields(&["addr", "items"]),
+        "xrefs" => Fields(&["addr", "from", "to"]),
+        "search" => Fields(&["items", "total", "truncated"]),
+        "cfg" => Fields(&["addr", "entry", "blocks"]),
+        "signature" => Fields(&[
+            "addr",
+            "convention",
+            "params",
+            "ret",
+            "purge",
+            "preserved",
+            "noreturn",
+            "done",
+            "diagnostics",
+        ]),
+        "frame" => {
+            Fields(&["addr", "balanced", "purge", "slots", "calls", "returns", "tails", "done"])
+        }
+        "high" => Fields(&["addr", "vars", "blocks", "done", "diagnostics"]),
+        "types" => Fields(&["addr", "structs", "done", "diagnostics"]),
+        "census" => Fields(&["functions", "blocks", "insns", "lifted", "refused", "by_code"]),
+        "ssa_census" => Fields(&["functions", "complete", "same", "diverged", "flags"]),
+        "rename" => Fields(&["addr", "name"]),
+        "set_comment" => Fields(&["addr", "text"]),
+        "patch" => Fields(&["addr", "applied"]),
+        "patches" => Fields(&["patches"]),
+        "perf" => Fields(&["reports"]),
+        other => panic!("{other}: no entry in `payload` - decide where its answer lives"),
+    }
+}
+
+/// Содержимое ответа — в структуре (см. [`payload`]), и `content` с
+/// `structuredContent` согласны: один непустой текстовый блок, а поле
+/// `text` текстового инструмента равно ему.
+fn assert_payload(
+    tool: &str,
+    args: &Value,
+    result: &rmcp::model::CallToolResult,
+    structured: &Value,
+) {
+    let blocks: Vec<&str> =
+        result.content.iter().filter_map(|c| c.as_text().map(|t| t.text.as_str())).collect();
+    assert_eq!(blocks.len(), 1, "{tool} {args}: one text block in content");
+    assert_eq!(result.content.len(), 1, "{tool} {args}: nothing but the text block");
+    let printed = blocks[0];
+    assert!(!printed.is_empty(), "{tool} {args}: empty text");
+    match payload(tool) {
+        Payload::Text => {
+            assert_eq!(
+                structured.get("text").and_then(Value::as_str),
+                Some(printed),
+                "{tool} {args}: the text answer is not in structuredContent"
+            );
+        }
+        Payload::Fields(fields) => {
+            for f in fields {
+                assert!(structured.get(*f).is_some(), "{tool} {args}: `{f}` missing: {structured}");
+            }
+        }
+    }
+}
+
 /// Позвать `tool` с `args`, убедиться, что это не отказ, и сверить
 /// `structuredContent` со схемой; вернуть структуру.
 async fn checked(
@@ -179,6 +277,7 @@ async fn checked(
         "{tool} {args}: answer does not fit its schema:\n{}",
         errors.join("\n")
     );
+    assert_payload(tool, &args, &result, &structured);
     seen.insert(tool);
     structured
 }
@@ -331,6 +430,14 @@ async fn every_tool_answers_a_corpus_image_within_its_output_schema() {
     exercise(&live, &schemas, &mut seen, &x64, "x64").await;
     exercise(&live, &schemas, &mut seen, &x86, "x86").await;
 
+    // Строка таблицы содержимого есть у каждого инструмента списка (а не
+    // только у вызванных) — и в схеме каждого `Text`-инструмента есть `text`.
+    for t in &tools {
+        if matches!(payload(&t.name), Payload::Text) {
+            let props = &schemas[t.name.as_ref()]["properties"];
+            assert!(props.get("text").is_some(), "{}: `text` is not in the output schema", t.name);
+        }
+    }
     let listed: BTreeSet<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     let missing: Vec<&&str> = listed.iter().filter(|n| !seen.contains(**n)).collect();
     assert!(missing.is_empty(), "tools without a contract case: {missing:?}");

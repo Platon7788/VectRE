@@ -261,11 +261,16 @@ pub struct Opened {
     /// Точка входа; `null`, если у образа её нет.
     pub entry: Option<u64>,
     pub sections: Vec<SectionOut>,
+    /// Образ открыт, но в открытый `.vectre` не записан — почему (та же
+    /// строка `warning: …` в тексте); `null` — предупреждений нет.
+    pub warning: Option<String>,
 }
 
-/// Ответ `close`: пустой объект.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, Default)]
-pub struct Closed {}
+/// Ответ `close`: какой образ закрыт.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Closed {
+    pub image: String,
+}
 
 /// Строка ответа `images`.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -546,6 +551,10 @@ pub struct VirOut {
     pub ops: usize,
     /// Сколько инструкций блока лифтер отказался поднять.
     pub refused: usize,
+    /// Текст ответа целиком — тот же, что блок `content` и stdout
+    /// `vectre vir`: клиент, который читает только `structuredContent`,
+    /// получает его тоже.
+    pub text: String,
 }
 
 /// Блок SSA.
@@ -569,6 +578,10 @@ pub struct SsaOut {
     /// Сколько SSA-значений.
     pub values: usize,
     pub blocks: Vec<SsaBlockOut>,
+    /// Текст ответа целиком — тот же, что блок `content` и stdout
+    /// `vectre ssa`: клиент, который читает только `structuredContent`,
+    /// получает его тоже.
+    pub text: String,
 }
 
 /// Строка таблицы переписи: кодировка инструкции и её счёт.
@@ -773,6 +786,11 @@ pub struct StructureOut {
     /// `false`, если стадия чего-то не смогла: причина — в `diagnostics`.
     pub done: bool,
     pub diagnostics: Vec<DiagnosticOut>,
+    /// Текст ответа целиком — дерево с отступами, как блок `content` и
+    /// stdout `vectre structure` (`regions` — только верхние строки
+    /// регионов, без вложенности): клиент, который читает только
+    /// `structuredContent`, получает его тоже.
+    pub text: String,
 }
 
 /// Ответ `decompile`.
@@ -784,6 +802,10 @@ pub struct DecompileOut {
     pub diagnostics: Vec<DiagnosticOut>,
     /// Сколько спанов покрытия в напечатанном C.
     pub span_count: usize,
+    /// Текст ответа целиком (заголовок, C, диагностики) — тот же, что блок `content` и stdout
+    /// `vectre decompile`: клиент, который читает только `structuredContent`,
+    /// получает его тоже.
+    pub text: String,
 }
 
 /// Ответ `deobf`.
@@ -796,6 +818,10 @@ pub struct DeobfOut {
     /// Виды диагностик с `recovered` в сообщении (`Flattening`,
     /// `OpaquePredicate`, `VmDispatcher`).
     pub recovered: Vec<String>,
+    /// Текст ответа целиком (диагностики и краткий C) — тот же, что блок `content` и stdout
+    /// `vectre deobf`: клиент, который читает только `structuredContent`,
+    /// получает его тоже.
+    pub text: String,
 }
 
 /// Ответ `types`.

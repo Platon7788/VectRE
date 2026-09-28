@@ -87,6 +87,13 @@ pub const DEFAULT_PERF: usize = 20;
 /// Ответ инструмента из текста и структуры: `structured_content` — `value`,
 /// `content` — один текстовый блок `text` (а не JSON-строка, которую кладёт
 /// `CallToolResult::structured`).
+///
+/// Клиенты и мосты MCP, увидев `structuredContent`, часто читают только
+/// его: всё полезное должно быть в структуре. У инструментов, чей ответ —
+/// текст (`vir`, `ssa`, `structure`, `decompile`, `deobf`), структура несёт
+/// его целиком в поле `text` (равном `content`); у остальных текст —
+/// печать тех же полей. Таблица «инструмент → поле» и её проверка —
+/// `contract_test` (новый инструмент без строки в ней — провал).
 pub fn both<T: Serialize>(text: impl Into<String>, value: &T) -> Result<CallToolResult, McpError> {
     let value = serde_json::to_value(value)
         .map_err(|e| McpError::internal_error(format!("serialising the result: {e}"), None))?;
@@ -623,7 +630,9 @@ impl VectServer {
                         preds: b.preds.iter().map(|p| ssa.block(*p).start).collect(),
                     })
                     .collect();
-                Ok((text, SsaOut { addr, end: ssa.end, raw, values: ssa.values.len(), blocks }))
+                let out =
+                    SsaOut { addr, end: ssa.end, raw, values: ssa.values.len(), blocks, text };
+                Ok((out.text.clone(), out))
             })
             .await
             .map_err(read_failed)?;
@@ -756,6 +765,7 @@ impl VectServer {
             base: image.base(),
             entry: image.entry_point(),
             sections: sections_of(image),
+            warning: warning.clone(),
         };
         let entry = match out.entry {
             Some(e) => format!("entry {e:#x}"),
@@ -789,7 +799,7 @@ impl VectServer {
         if !self.ws.close(&ImageId(image.clone())) {
             return Err(invalid(format!("no such image: {image}")));
         }
-        both(format!("closed {image}"), &Closed::default())
+        both(format!("closed {image}"), &Closed { image: image.clone() })
     }
 
     #[tool(
@@ -1404,7 +1414,8 @@ impl VectServer {
                     &disassembler(bits),
                     &X86Lifter::new(bits),
                 );
-                Ok((text, VirOut { addr, start: block.start, end: block.end, ops, refused }))
+                let out = VirOut { addr, start: block.start, end: block.end, ops, refused, text };
+                Ok((out.text.clone(), out))
             })
             .await
             .map_err(read_failed)?;
@@ -1637,8 +1648,9 @@ impl VectServer {
                         .collect(),
                     done: p.done,
                     diagnostics: diagnostics_out(&p.diagnostics),
+                    text,
                 };
-                Ok((text, out))
+                Ok((out.text.clone(), out))
             })
             .await
             .map_err(read_failed)?;
@@ -1679,8 +1691,9 @@ impl VectServer {
                     done: p.done,
                     diagnostics: diagnostics_out(&p.diagnostics),
                     span_count: p.value.spans.len(),
+                    text,
                 };
-                Ok((text, out))
+                Ok((out.text.clone(), out))
             })
             .await
             .map_err(read_failed)?;
@@ -1713,8 +1726,9 @@ impl VectServer {
                     done: p.done,
                     diagnostics: diagnostics_out(&p.diagnostics),
                     recovered: vect_print::deobf_recovered(&p.diagnostics),
+                    text,
                 };
-                Ok((text, out))
+                Ok((out.text.clone(), out))
             })
             .await
             .map_err(read_failed)?;

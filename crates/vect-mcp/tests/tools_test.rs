@@ -125,7 +125,7 @@ async fn open_images_close_round_trip() {
 
     let closed = call(&live, "close", serde_json::json!({ "image": "img1" })).await;
     assert_eq!(common::text(&closed), "closed img1");
-    assert_eq!(closed.structured_content.unwrap(), serde_json::json!({}));
+    assert_eq!(closed.structured_content.unwrap(), serde_json::json!({ "image": "img1" }));
 
     let again = try_call(&live, "close", serde_json::json!({ "image": "img1" })).await;
     assert_eq!(invalid_params(again.unwrap_err()), "no such image: img1");

@@ -132,7 +132,9 @@ impl ServerHandler for VectServer {
              `project_open` / `project_save` держат `.vectre` с overlay имён для \
              `functions` и `decompile`; \
              `images` перечисляет открытые, `close` освобождает. Каждый ответ — \
-             структура (structuredContent) и текст, совпадающий с выводом `vectre`. \
+             структура (structuredContent) и текст, совпадающий с выводом `vectre`; \
+             у `vir`, `ssa`, `structure`, `decompile`, `deobf` тот же текст — ещё и \
+             в поле `text` структуры. \
              Адреса в аргументах — числа; ответ с isError — отказ образа с текстом \
              `vectre`, ошибка протокола — неверный аргумент. Ресурсы \
              `vectre://{image}/function|disasm|ssa/{addr}` дают тот же текст, что \

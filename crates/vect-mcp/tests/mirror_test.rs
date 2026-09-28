@@ -30,7 +30,13 @@ fn assert_mirrors(got: &CallToolResult, args: &[&str]) {
     if got.is_error == Some(true) {
         assert_eq!(text(got), cli_refusal(args), "{args:?}");
     } else {
-        assert_eq!(text(got), vectre(args), "{args:?}");
+        let stdout = vectre(args);
+        assert_eq!(text(got), stdout, "{args:?}");
+        // Аудит structuredContent (H6): у текстового инструмента тот же
+        // текст — и в структуре, для клиента, читающего только её.
+        if let Some(t) = got.structured_content.as_ref().and_then(|s| s.get("text")) {
+            assert_eq!(t.as_str(), Some(stdout.as_str()), "structured text of {args:?}");
+        }
     }
 }
 
