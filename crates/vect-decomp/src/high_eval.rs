@@ -12,7 +12,7 @@
 //! latch пишет счётчик, иначе φ читает старое rcx и `OutOfFuel`.
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use vect_ir::{BlockId, Op, OpCode, Varnode};
+use vect_ir::{BlockId, ImageHashMap, Op, OpCode, Varnode};
 use vect_vir_interp::{InterpError, Machine, Stop, clobber};
 
 use crate::abi::Abi;
@@ -99,7 +99,7 @@ pub(crate) struct Eval<'a> {
     /// освежают с регистра на входе блока (это φ и Entry без определения).
     assigned: Vec<bool>,
     by_id: FxHashMap<BlockId, usize>,
-    by_start: FxHashMap<u64, BlockId>,
+    by_start: ImageHashMap<u64, BlockId>,
     next_temp: u64,
     spent: usize,
     /// Узлы выражений и передачи управления: цена исполнения.
@@ -128,7 +128,7 @@ impl<'a> Eval<'a> {
         let synthetic = synthetic_entry(high);
         let by_id: FxHashMap<BlockId, usize> =
             high.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-        let by_start: FxHashMap<u64, BlockId> = high
+        let by_start: ImageHashMap<u64, BlockId> = high
             .blocks
             .iter()
             .filter(|b| Some(b.id) != synthetic)

@@ -31,7 +31,7 @@
 //! `vect_image::Image` строит сам `vect-image` (`impl From<&Image>`), а
 //! здесь есть только [`ImageMap::from_segments`].
 
-use rustc_hash::FxHashMap;
+use vect_ir::ImageHashMap;
 use vect_ir::{SsaFunc, Varnode};
 use vect_lift::x86::regfile;
 use vect_vir_interp::states::{self, DATA, PAGE, State};
@@ -172,7 +172,7 @@ pub fn compare_one(
     bits: u32,
     st: &State,
     image: Option<&ImageMap>,
-    purges: &FxHashMap<u64, u32>,
+    purges: &ImageHashMap<u64, u32>,
 ) -> Outcome {
     let mut m_low = seed_machine(st, bits, image);
     let mut m_ssa = seed_machine(st, bits, image);

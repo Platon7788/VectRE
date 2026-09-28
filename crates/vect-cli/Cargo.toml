@@ -45,8 +45,6 @@ vect-perf.workspace = true
 vect-disasm.workspace   = true
 # Состояния оракула 2 — тесту памяти образа (`ssa_real_image_test`).
 vect-vir-interp.workspace = true
-# Пустая таблица снятий для `compare_one` (B1, задача 3b).
-rustc-hash.workspace      = true
 
 [lints]
 workspace = true

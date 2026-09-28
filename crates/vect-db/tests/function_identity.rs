@@ -28,9 +28,10 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use vect_db::queries::{Function, cfg, functions_measured};
 use vect_db::{export_names, fingerprints, pdb_names};
+use vect_ir::{ImageHashMap, ImageHashSet};
 use vect_perf::{CpuSource, PhaseMeter};
 
 type Hash = [u8; 32];
@@ -214,7 +215,7 @@ fn dataset(tag: &str, runs: &[Run], report: &mut Report) {
     for deep in [false, true] {
         let what = if deep { "deep   " } else { "shallow" };
         // Хеш → образы, где он есть.
-        let mut images: FxHashMap<Hash, FxHashSet<usize>> = FxHashMap::default();
+        let mut images: ImageHashMap<Hash, FxHashSet<usize>> = ImageHashMap::default();
         for (i, r) in runs.iter().enumerate() {
             for f in &r.fns {
                 images.entry(key(f, deep)).or_default().insert(i);
@@ -222,9 +223,9 @@ fn dataset(tag: &str, runs: &[Run], report: &mut Report) {
         }
         let (mut multi, mut hit, mut within) =
             (Tally::default(), Tally::default(), Tally::default());
-        let mut seen: FxHashSet<Hash> = FxHashSet::default();
+        let mut seen: ImageHashSet<Hash> = ImageHashSet::default();
         for r in runs {
-            let mut here: FxHashSet<Hash> = FxHashSet::default();
+            let mut here: ImageHashSet<Hash> = ImageHashSet::default();
             for f in &r.fns {
                 let k = key(f, deep);
                 if images[&k].len() >= 2 {
@@ -245,12 +246,12 @@ fn dataset(tag: &str, runs: &[Run], report: &mut Report) {
     }
 
     // Мелкий повтор, у которого глубокий другой: тело то же, вызываемые — нет.
-    let mut by_shallow: FxHashMap<Hash, FxHashSet<Hash>> = FxHashMap::default();
+    let mut by_shallow: ImageHashMap<Hash, ImageHashSet<Hash>> = ImageHashMap::default();
     for f in runs.iter().flat_map(|r| &r.fns) {
         by_shallow.entry(f.shallow).or_default().insert(f.deep);
     }
     let (mut repeated, mut split) = (Tally::default(), Tally::default());
-    let mut count: FxHashMap<Hash, u32> = FxHashMap::default();
+    let mut count: ImageHashMap<Hash, u32> = ImageHashMap::default();
     for f in runs.iter().flat_map(|r| &r.fns) {
         *count.entry(f.shallow).or_default() += 1;
     }
@@ -271,7 +272,7 @@ fn dataset(tag: &str, runs: &[Run], report: &mut Report) {
     report.line(format!("  in a recursive SCC (size>1)              {}", pct(in_scc, all.n)));
 
     // Размер разделяемых (мелкий, >=2 образа): маленькие заглушки или тела.
-    let mut images: FxHashMap<Hash, FxHashSet<usize>> = FxHashMap::default();
+    let mut images: ImageHashMap<Hash, FxHashSet<usize>> = ImageHashMap::default();
     for (i, r) in runs.iter().enumerate() {
         for f in &r.fns {
             images.entry(f.shallow).or_default().insert(i);
@@ -313,7 +314,7 @@ fn dataset(tag: &str, runs: &[Run], report: &mut Report) {
         insns: u32,
         name: Option<String>,
     }
-    let mut top: FxHashMap<Hash, Top> = FxHashMap::default();
+    let mut top: ImageHashMap<Hash, Top> = ImageHashMap::default();
     for f in runs.iter().flat_map(|r| &r.fns) {
         let t = top.entry(f.shallow).or_insert(Top {
             images: images[&f.shallow].len(),
@@ -356,8 +357,8 @@ fn dataset(tag: &str, runs: &[Run], report: &mut Report) {
     }
 
     // Столкновения: один отпечаток — разные длины или числа инструкций.
-    let mut shape: FxHashMap<Hash, BTreeSet<(u32, u32)>> = FxHashMap::default();
-    let mut deep_shallow: FxHashMap<Hash, FxHashSet<Hash>> = FxHashMap::default();
+    let mut shape: ImageHashMap<Hash, BTreeSet<(u32, u32)>> = ImageHashMap::default();
+    let mut deep_shallow: ImageHashMap<Hash, ImageHashSet<Hash>> = ImageHashMap::default();
     for f in runs.iter().flat_map(|r| &r.fns) {
         shape.entry(f.shallow).or_default().insert((f.bytes, f.insns));
         deep_shallow.entry(f.deep).or_default().insert(f.shallow);
@@ -379,8 +380,8 @@ fn pair(
     total: &mut [Tally; 3],
     report: &mut Report,
 ) -> (f64, f64) {
-    let olds: FxHashSet<Hash> = old.fns.iter().map(|f| f.shallow).collect();
-    let olds_deep: FxHashSet<Hash> = old.fns.iter().map(|f| f.deep).collect();
+    let olds: ImageHashSet<Hash> = old.fns.iter().map(|f| f.shallow).collect();
+    let olds_deep: ImageHashSet<Hash> = old.fns.iter().map(|f| f.deep).collect();
     let (mut all, mut same, mut same_deep) = (Tally::default(), Tally::default(), Tally::default());
     for f in &new.fns {
         all.add(f);

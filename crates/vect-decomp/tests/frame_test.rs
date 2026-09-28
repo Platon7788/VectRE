@@ -4,11 +4,11 @@
 mod common;
 use common::{ORIGIN, budget, build, build_from, build_with_purges};
 use iced_x86::code_asm::*;
-use rustc_hash::FxHashMap;
 use vect_analysis::oracle2::{STACK, seed_machine};
 use vect_decomp::DiagnosticKind;
 use vect_decomp::abi::{Abi, RBX};
 use vect_decomp::frame::{Rel, SlotKind, StackArg, analyze_frame, analyze_frame_with, check_frame};
+use vect_ir::ImageHashMap;
 use vect_ir::OpCode;
 use vect_vir_interp::states::states;
 
@@ -461,7 +461,7 @@ fn x86_callee_popped_arguments_balance_the_frame_and_are_the_call_site_purge() {
     assert!(p.diagnostics.iter().any(|d| d.message.contains("-8")), "{:?}", p.diagnostics);
 
     let at = p.value.calls[0].at;
-    let purged = build_with_purges(32, code, &FxHashMap::from_iter([(at, 8u32)]));
+    let purged = build_with_purges(32, code, &ImageHashMap::from_iter([(at, 8u32)]));
     let p = analyze_frame(&purged, &Abi::for_bits(32), budget());
     assert!(p.done, "{:?}", p.diagnostics);
     let f = p.value;
@@ -525,7 +525,7 @@ fn a_jump_to_a_block_below_the_entry_is_an_edge_not_a_tail() {
             a.mov(eax, ecx)?;
             a.jmp(g)
         },
-        &FxHashMap::default(),
+        &ImageHashMap::default(),
     );
     assert_eq!(ssa.entry_addr, ORIGIN + 1);
     assert!(ssa.blocks.iter().any(|b| b.start < ssa.entry_addr), "блок ниже входа");

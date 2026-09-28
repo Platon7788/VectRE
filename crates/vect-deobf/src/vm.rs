@@ -36,7 +36,7 @@ use vect_decomp::high::{
     CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarId, VarOrigin,
 };
 use vect_decomp::{Diagnostic, DiagnosticKind, Exhausted, Meter};
-use vect_ir::{BlockId, OpCode, SsaFunc};
+use vect_ir::{BlockId, ImageHashMap, OpCode, SsaFunc};
 
 use crate::high_util::{self, Defs, Peel, Work};
 use crate::validate::{self, Check, Cmp, Verdict};
@@ -274,8 +274,10 @@ impl CodeSource for Patched<'_> {
 struct Plan {
     addr: u64,
     base: u64,
+    // fx-ok: опкод — индекс таблицы диспетчера, 0..число случаев.
     ops: FxHashMap<u64, Kind>,
     /// Опкод → хендлер (блок) по таблице.
+    // fx-ok: опкод — индекс таблицы, как у `ops`.
     handlers: FxHashMap<u64, BlockId>,
     /// Блок диспетчера (`JumpInd` по таблице опкодов).
     disp: BlockId,
@@ -363,6 +365,7 @@ fn detect(
         return Detect::None;
     }
     let mut ops = FxHashMap::default();
+    // fx-ok: опкоды — индексы таблицы (`opcode_map`).
     let handlers: FxHashMap<u64, BlockId> = by_op.iter().map(|(&op, &id)| (op, id)).collect();
     let mut by_op: Vec<(u64, BlockId)> = by_op.into_iter().collect();
     by_op.sort_unstable_by_key(|(op, _)| *op);
@@ -927,6 +930,7 @@ fn opcode_map(
     base: u64,
     code: &dyn CodeSource,
     w: &mut Work,
+    // fx-ok: ключ — индекс таблицы опкодов, 0..число случаев.
 ) -> Result<(FxHashMap<u64, BlockId>, Vec<crate::validate::Range>), &'static str> {
     const NOT_PROVEN: &str = "opcode table not proven";
     let disp = &high.blocks[disp_i];
@@ -947,7 +951,8 @@ fn opcode_map(
     if !fetch {
         return Err(NOT_PROVEN);
     }
-    let by_start: FxHashMap<u64, BlockId> = high.blocks.iter().map(|b| (b.start, b.id)).collect();
+    let by_start: ImageHashMap<u64, BlockId> =
+        high.blocks.iter().map(|b| (b.start, b.id)).collect();
     let case_set: FxHashSet<BlockId> = cases.iter().copied().collect();
     let mut map = FxHashMap::default();
     let mut proof = Vec::with_capacity(cases.len());

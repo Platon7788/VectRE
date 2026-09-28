@@ -11,11 +11,11 @@ pub use vect_vir_interp::states as state;
 
 use iced_x86::BlockEncoderOptions;
 use iced_x86::code_asm::{CodeAssembler, CodeLabel, IcedError};
-use rustc_hash::FxHashMap;
 use state::states;
 use vect_analysis::oracle2::{ImageMap, Outcome, compare_one};
 use vect_analysis::{CodeSource, build_ssa, lift_function, recover_cfg};
 use vect_disasm::Disassembler;
+use vect_ir::ImageHashMap;
 use vect_ir::SsaFunc;
 use vect_lift::x86::X86Lifter;
 use vect_vir_interp::Stop;
@@ -140,7 +140,7 @@ impl Oracle2 {
 
         let mut out = Vec::with_capacity(state::STATES);
         // Синтетика вызываемых не имеет: таблица снятий пуста.
-        let purges = FxHashMap::default();
+        let purges = ImageHashMap::default();
         for (i, st) in states().iter().enumerate() {
             out.push(
                 match compare_one(&lifted, &ssa, self.bits, st, self.image.as_ref(), &purges) {

@@ -168,9 +168,12 @@
 //! слотов ненадёжны, а собственных диагностик кадра ядро не видит (ему
 //! передают `Frame`, а не `Partial<Frame>`).
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use vect_ir::{BlockId, Location, OpCode, Operand, Origin, SsaFunc, SsaOp, ValueId, Varnode};
+use vect_ir::{
+    BlockId, ImageHashMap, ImageHashSet, Location, OpCode, Operand, Origin, SsaFunc, SsaOp,
+    ValueId, Varnode,
+};
 
 use crate::abi::{Abi, Convention};
 use crate::frame::{Frame, Rel, Slot, SlotKind};
@@ -327,9 +330,9 @@ pub fn caller_sites(
 /// Считаются один раз на функцию, а не на каждый вызов (DEC-6): High
 /// спрашивает о каждом вызове дважды, и каждый вопрос обходил все операции.
 pub(crate) struct SiteCtx {
-    call_ops: FxHashMap<u64, (usize, usize)>,
-    pub(crate) calls: FxHashMap<u64, Vec<ValueId>>,
-    entries: FxHashMap<Varnode, ValueId>,
+    call_ops: ImageHashMap<u64, (usize, usize)>,
+    pub(crate) calls: ImageHashMap<u64, Vec<ValueId>>,
+    entries: ImageHashMap<Varnode, ValueId>,
 }
 
 impl SiteCtx {
@@ -495,8 +498,8 @@ pub(crate) fn reaching_in(
 /// считаются один раз на всю сигнатуру, а не на каждый слот.
 fn reaching(
     ssa: &SsaFunc,
-    calls: &FxHashMap<u64, Vec<ValueId>>,
-    entries: &FxHashMap<Varnode, ValueId>,
+    calls: &ImageHashMap<u64, Vec<ValueId>>,
+    entries: &ImageHashMap<Varnode, ValueId>,
     block: usize,
     op_index: usize,
     slot: Varnode,
@@ -542,9 +545,9 @@ fn reaching(
 /// заводит их только по чтению, а всякое чтение — либо вход операции, либо
 /// аргумент φ, либо снимок `live_out_candidates`, который он делает по всем
 /// слотам всех настоящих блоков.
-fn entry_values(ssa: &SsaFunc) -> FxHashMap<Varnode, ValueId> {
-    let mut out: FxHashMap<Varnode, ValueId> = FxHashMap::default();
-    let note = |v: ValueId, out: &mut FxHashMap<Varnode, ValueId>| {
+fn entry_values(ssa: &SsaFunc) -> ImageHashMap<Varnode, ValueId> {
+    let mut out: ImageHashMap<Varnode, ValueId> = ImageHashMap::default();
+    let note = |v: ValueId, out: &mut ImageHashMap<Varnode, ValueId>| {
         let def = ssa.values[v.index()];
         if let (Origin::Entry, Location::Slot(slot)) = (def.origin, def.location) {
             out.entry(slot).or_insert(v);
@@ -572,8 +575,8 @@ fn entry_values(ssa: &SsaFunc) -> FxHashMap<Varnode, ValueId> {
 
 /// Адрес вызова → (индекс блока, индекс операции) первого `Call`/`CallInd`
 /// по этому адресу.
-fn call_ops(ssa: &SsaFunc) -> FxHashMap<u64, (usize, usize)> {
-    let mut out = FxHashMap::default();
+fn call_ops(ssa: &SsaFunc) -> ImageHashMap<u64, (usize, usize)> {
+    let mut out = ImageHashMap::default();
     for (bi, b) in ssa.blocks.iter().enumerate() {
         for (oi, op) in b.ops.iter().enumerate() {
             if matches!(op.code, OpCode::Call | OpCode::CallInd) {
@@ -827,7 +830,7 @@ impl Evidence {
 fn own_registers(
     abi: &Abi,
     convention: Convention,
-    used: &FxHashSet<Varnode>,
+    used: &ImageHashSet<Varnode>,
     evidence: &mut Evidence,
 ) {
     let int = if abi.bits == 64 {
@@ -899,7 +902,7 @@ fn param_loc(abi: &Abi, convention: Convention, index: usize, kind: ValueKind) -
 fn convention(
     abi: &Abi,
     frame: &Frame,
-    used: &FxHashSet<Varnode>,
+    used: &ImageHashSet<Varnode>,
     callers: &[CallerSite],
 ) -> (Convention, Confidence) {
     if abi.bits == 64 {
@@ -1035,9 +1038,9 @@ fn entry_uses(
     abi: &Abi,
     entry_slot: &[Option<Varnode>],
     meter: &mut Meter,
-) -> Result<FxHashSet<Varnode>, Exhausted> {
+) -> Result<ImageHashSet<Varnode>, Exhausted> {
     let reaches = values_reaching_an_op(ssa, abi, meter)?;
-    let mut used = FxHashSet::default();
+    let mut used = ImageHashSet::default();
     for b in &ssa.blocks {
         for phi in &b.phis {
             meter.spend_ops(1)?;
@@ -1098,7 +1101,7 @@ struct Exits {
 }
 
 fn exits(ssa: &SsaFunc, frame: &Frame, meter: &mut Meter) -> Result<Exits, Exhausted> {
-    let tails: FxHashSet<u64> = frame.tails.iter().map(|&(at, _)| at).collect();
+    let tails: ImageHashSet<u64> = frame.tails.iter().map(|&(at, _)| at).collect();
     let mut returns = Vec::new();
     let mut tail_points = Vec::new();
     for (bi, b) in ssa.blocks.iter().enumerate() {
@@ -1127,8 +1130,8 @@ fn infer_return(
     ssa: &SsaFunc,
     abi: &Abi,
     defs: &[Option<(usize, usize)>],
-    calls: &FxHashMap<u64, Vec<ValueId>>,
-    entries: &FxHashMap<Varnode, ValueId>,
+    calls: &ImageHashMap<u64, Vec<ValueId>>,
+    entries: &ImageHashMap<Varnode, ValueId>,
     points: &[(usize, usize)],
     callers: &[CallerSite],
 ) -> Option<Return> {
@@ -1260,8 +1263,8 @@ fn preserved(
     frame: &Frame,
     abi: &Abi,
     defs: &[Option<(usize, usize)>],
-    calls: &FxHashMap<u64, Vec<ValueId>>,
-    entries: &FxHashMap<Varnode, ValueId>,
+    calls: &ImageHashMap<u64, Vec<ValueId>>,
+    entries: &ImageHashMap<Varnode, ValueId>,
     points: &[(usize, usize)],
     meter: &mut Meter,
 ) -> Result<Vec<Varnode>, Exhausted> {

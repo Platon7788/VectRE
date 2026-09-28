@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use rustc_hash::FxHashMap;
+use vect_ir::ImageHashMap;
 
 use vect_analysis::oracle2::{ImageMap, Outcome, compare_one};
 use vect_analysis::{FlagMetrics, build_ssa, flag_metrics, lift_function, recover_cfg, run_passes};
@@ -190,7 +190,7 @@ fn the_image_is_what_a_real_function_reads_not_invented_bytes() {
     let mut differs = 0;
     let mut first: Option<u64> = None;
     // Без таблицы снятий: x64, вызываемые ничего не снимают.
-    let purges = FxHashMap::default();
+    let purges = ImageHashMap::default();
     for &(start, end) in &bounds {
         let cfg = recover_cfg(&image, &dis, start, Some(end));
         let lifted = lift_function(&image, &dis, &cfg, &lifter);
@@ -268,7 +268,7 @@ fn a_function_whose_entry_sits_inside_a_loop_builds_through_a_synthetic_front_do
     // расхождение — синтетический вход исполняется как в Low.
     let map = ImageMap::from(&image);
     let states = states::states();
-    let purges = FxHashMap::default();
+    let purges = ImageHashMap::default();
     let check = |ssa: &vect_ir::SsaFunc| {
         for (i, st) in states[..4].iter().enumerate() {
             if let Outcome::Diverged { what, low, ssa } =

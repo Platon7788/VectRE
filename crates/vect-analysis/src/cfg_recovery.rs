@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 
-use rustc_hash::{FxHashMap, FxHashSet};
 use vect_disasm::{Disassembler, Flow, Insn};
-use vect_ir::{BlockId, Cfg, CfgBuilder};
+use vect_ir::{BlockId, Cfg, CfgBuilder, ImageHashMap, ImageHashSet};
 
 use crate::CodeSource;
 use crate::discovery::{Bounds, Owner, is_image_base, jump_table, rva_table};
@@ -95,7 +94,7 @@ pub(crate) fn recover_cfg_and_insns(
     }
 
     // ── Проход 1: линейный спуск, сбор лидеров ───────────────────────────────
-    let mut leaders: FxHashSet<u64> = FxHashSet::default();
+    let mut leaders: ImageHashSet<u64> = ImageHashSet::default();
     leaders.insert(entry);
 
     // Для каждого адреса инструкции — длина, поток и якоря таблиц. Заполняется
@@ -108,15 +107,15 @@ pub(crate) fn recover_cfg_and_insns(
     let mut image_base: Option<u64> = None;
     // Слоты таблицы на косвенный переход: `(jmp, инструкций в его блоке,
     // база) → цели`. Пересчёт — только когда что-то из ключа изменилось.
-    let mut tables: FxHashMap<u64, (usize, Option<u64>, Vec<u64>)> = FxHashMap::default();
+    let mut tables: ImageHashMap<u64, (usize, Option<u64>, Vec<u64>)> = ImageHashMap::default();
 
     let mut queue = vec![entry];
-    let mut seen: FxHashSet<u64> = FxHashSet::default();
+    let mut seen: ImageHashSet<u64> = ImageHashSet::default();
     // Косвенные переходы: (начало блока, адрес jmp). Таблицу вяжем к этому jmp.
     let mut jmps: Vec<(u64, u64)> = Vec::new();
     // Инструкции, на которых спуск оборвался по нулевой заливке
     // (`is_zero_fill`): байтов во втором проходе нет, только адреса.
-    let mut zero_fill: FxHashSet<u64> = FxHashSet::default();
+    let mut zero_fill: ImageHashSet<u64> = ImageHashSet::default();
 
     loop {
         while let Some(mut addr) = queue.pop() {
@@ -231,7 +230,7 @@ pub(crate) fn recover_cfg_and_insns(
     sorted.sort_unstable();
 
     let mut builder = CfgBuilder::new(entry);
-    let mut id_of: FxHashMap<u64, BlockId> = FxHashMap::default();
+    let mut id_of: ImageHashMap<u64, BlockId> = ImageHashMap::default();
     // Дуги накапливаются по адресам и проставляются после, когда все блоки уже
     // получили идентификаторы.
     let mut edges: Vec<(u64, u64)> = Vec::new();
@@ -348,7 +347,7 @@ fn ends_in_noreturn_call(insn: &Insn, exits: &dyn CallExits) -> bool {
 /// обходом всех инструкций функции.
 #[allow(clippy::too_many_arguments)]
 fn cached_table_targets<'t>(
-    tables: &'t mut FxHashMap<u64, (usize, Option<u64>, Vec<u64>)>,
+    tables: &'t mut ImageHashMap<u64, (usize, Option<u64>, Vec<u64>)>,
     code: &dyn CodeSource,
     dis: &Disassembler,
     insns: &BTreeMap<u64, Insn>,

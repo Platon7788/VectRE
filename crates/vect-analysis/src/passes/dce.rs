@@ -1,8 +1,10 @@
 //! Удаление мёртвого кода (спек §6.3).
 
-use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use vect_ir::{Location, OpCode, Operand, Origin, Space, SsaBlock, SsaFunc, ValueId, Varnode};
+use vect_ir::{
+    ImageHashMap, ImageHashSet, Location, OpCode, Operand, Origin, Space, SsaBlock, SsaFunc,
+    ValueId, Varnode,
+};
 
 /// Живы: `Store`, передачи управления, `Load` (может дать ошибку страницы),
 /// `Intrinsic` (побочные эффекты неизвестны) — и значения нефлаговых слотов,
@@ -58,7 +60,7 @@ pub fn eliminate_dead(f: &mut SsaFunc) -> Vec<Option<ValueId>> {
     };
 
     // 1. Корни.
-    let starts: FxHashSet<u64> = f.blocks.iter().map(|b| b.start).collect();
+    let starts: ImageHashSet<u64> = f.blocks.iter().map(|b| b.start).collect();
     let call_results = f.call_results();
     for b in &f.blocks {
         for op in &b.ops {
@@ -170,10 +172,10 @@ fn has_effect(c: OpCode) -> bool {
 fn reaching_roots(
     f: &SsaFunc,
     b: &SsaBlock,
-    starts: &FxHashSet<u64>,
-    call_results: &FxHashMap<u64, Vec<ValueId>>,
+    starts: &ImageHashSet<u64>,
+    call_results: &ImageHashMap<u64, Vec<ValueId>>,
 ) -> Vec<ValueId> {
-    let mut cur: FxHashMap<Varnode, SmallVec<[ValueId; 2]>> = FxHashMap::default();
+    let mut cur: ImageHashMap<Varnode, SmallVec<[ValueId; 2]>> = ImageHashMap::default();
     for &pred in &b.preds {
         for &(slot, v) in &f.block(pred).live_out_candidates {
             let versions = cur.entry(slot).or_default();
@@ -189,7 +191,7 @@ fn reaching_roots(
     }
 
     let mut roots = Vec::new();
-    let mut root_all = |cur: &FxHashMap<Varnode, SmallVec<[ValueId; 2]>>| {
+    let mut root_all = |cur: &ImageHashMap<Varnode, SmallVec<[ValueId; 2]>>| {
         for (slot, versions) in cur {
             if !f.layout.is_flag(*slot) {
                 roots.extend(versions.iter().copied());

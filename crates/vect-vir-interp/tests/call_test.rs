@@ -2,7 +2,7 @@
 //! получают синтетику по адресу вызова, неволатильные не тронуты, стек без
 //! адреса возврата, исполнение идёт дальше. Оба исполнителя — одно и то же.
 
-use rustc_hash::FxHashMap;
+use vect_ir::ImageHashMap;
 use vect_ir::{
     BlockId, CfgBuilder, FuncIr, Location, Op, OpCode, Operand, Origin, RegisterLayout, SsaBlock,
     SsaFunc, SsaOp, ValueId, Varnode,
@@ -178,19 +178,19 @@ fn a_short_register_file_skips_the_slots_it_does_not_have() {
 #[test]
 fn the_purge_table_moves_the_stack_past_the_callee_popped_arguments() {
     let mut m = seeded();
-    m.set_purges(FxHashMap::from_iter([(CALL_AT, 8u32)]));
+    m.set_purges(ImageHashMap::from_iter([(CALL_AT, 8u32)]));
     assert_eq!(m.run(&low(), 0x100, 0x10C, 100).unwrap(), Stop::Exit);
     assert_eq!(m.read(&RSP).unwrap(), 0x2_0800 + 8 + 8, "rsp += 8 + purge");
 
     let mut m = seeded();
     m.set_bits(32);
-    m.set_purges(FxHashMap::from_iter([(CALL_AT, 8u32)]));
+    m.set_purges(ImageHashMap::from_iter([(CALL_AT, 8u32)]));
     assert_eq!(m.run(&low(), 0x100, 0x10C, 100).unwrap(), Stop::Exit);
     assert_eq!(m.read(&RSP).unwrap(), 0x2_0800 + 4 + 8, "esp += 4 + purge");
 
     // Чужой адрес в таблице — как без таблицы.
     let mut m = seeded();
-    m.set_purges(FxHashMap::from_iter([(CALL_AT + 1, 8u32)]));
+    m.set_purges(ImageHashMap::from_iter([(CALL_AT + 1, 8u32)]));
     assert_eq!(m.run(&low(), 0x100, 0x10C, 100).unwrap(), Stop::Exit);
     assert_eq!(m.read(&RSP).unwrap(), 0x2_0808, "только адрес возврата");
 }

@@ -7,10 +7,10 @@
 #![allow(dead_code)]
 
 use iced_x86::code_asm::{CodeAssembler, IcedError};
-use rustc_hash::FxHashMap;
 use vect_analysis::{CodeSource, build_ssa_with_purges, lift_function, recover_cfg, run_passes};
 use vect_decomp::{Budget, Profile};
 use vect_disasm::Disassembler;
+use vect_ir::ImageHashMap;
 use vect_ir::SsaFunc;
 use vect_lift::x86::X86Lifter;
 
@@ -42,7 +42,7 @@ impl CodeSource for Slice {
 }
 
 pub fn build(bits: u32, f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> SsaFunc {
-    build_with_purges(bits, f, &FxHashMap::default())
+    build_with_purges(bits, f, &ImageHashMap::default())
 }
 
 /// Как [`build`], но с таблицей снятий по адресу вызова (B1, задача 3b):
@@ -50,7 +50,7 @@ pub fn build(bits: u32, f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedErr
 pub fn build_with_purges(
     bits: u32,
     f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
-    purges: &FxHashMap<u64, u32>,
+    purges: &ImageHashMap<u64, u32>,
 ) -> SsaFunc {
     build_from(bits, 0, f, purges)
 }
@@ -61,7 +61,7 @@ pub fn build_from(
     bits: u32,
     entry_off: u64,
     f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
-    purges: &FxHashMap<u64, u32>,
+    purges: &ImageHashMap<u64, u32>,
 ) -> SsaFunc {
     let mut a = CodeAssembler::new(bits).expect("assembler");
     f(&mut a).expect("assembles");

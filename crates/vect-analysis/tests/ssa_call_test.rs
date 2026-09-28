@@ -4,13 +4,13 @@
 //! вызова. Мутация — SSA без версий вызова — расходится с Low у оракула 2.
 
 use iced_x86::code_asm::*;
-use rustc_hash::FxHashMap;
 use vect_analysis::oracle2::{Outcome, compare_one};
 use vect_analysis::{
     CodeSource, LiftedFunc, build_ssa, build_ssa_with_purges, lift_function, recover_cfg,
     run_passes, stack_purge,
 };
 use vect_disasm::Disassembler;
+use vect_ir::ImageHashMap;
 use vect_ir::{Location, OpCode, Operand, Origin, Space, SsaFunc, SsaOp, ValueId, Varnode};
 use vect_lift::x86::{X86Lifter, regfile};
 use vect_vir_interp::clobber::volatile_slots;
@@ -46,7 +46,7 @@ fn build(
     bits: u32,
     f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
 ) -> (LiftedFunc, SsaFunc) {
-    build_with(bits, f, &FxHashMap::default())
+    build_with(bits, f, &ImageHashMap::default())
 }
 
 /// Как [`build`], но с таблицей снятий (B1, задача 3b): `build_ssa` — это
@@ -54,7 +54,7 @@ fn build(
 fn build_with(
     bits: u32,
     f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
-    purges: &FxHashMap<u64, u32>,
+    purges: &ImageHashMap<u64, u32>,
 ) -> (LiftedFunc, SsaFunc) {
     let mut a = CodeAssembler::new(bits).expect("assembler");
     f(&mut a).expect("assembles");
@@ -202,7 +202,7 @@ fn without_call_versions_the_oracle_diverges_on_the_stored_rax() {
         .expect("mov rax, 1");
     ssa.replace_uses(returned, before);
     let st = &states::states()[0];
-    let none = FxHashMap::default();
+    let none = ImageHashMap::default();
     match compare_one(&lifted, &ssa, 64, st, None, &none) {
         Outcome::Diverged { what, .. } => {
             assert!(what.starts_with("память"), "расхождение по памяти, а не {what}")
@@ -289,7 +289,7 @@ fn the_builder_adds_the_purge_to_the_pop_after_the_call() {
     };
     assert_eq!(pop(&plain), Operand::Const { value: 4, size: 4 }, "без таблицы — только адрес");
 
-    let table = FxHashMap::from_iter([(at, 8u32)]);
+    let table = ImageHashMap::from_iter([(at, 8u32)]);
     let (_, purged) = build_with(32, call_g_ret8, &table);
     assert_eq!(pop(&purged), Operand::Const { value: 12, size: 4 }, "{purged}");
 }
@@ -298,7 +298,7 @@ fn the_builder_adds_the_purge_to_the_pop_after_the_call() {
 fn the_oracle_agrees_when_both_sides_share_the_purge_table_and_diverges_otherwise() {
     let (lifted, plain) = build(32, call_g_ret8);
     let at = call_addr(&plain);
-    let table = FxHashMap::from_iter([(at, 8u32)]);
+    let table = ImageHashMap::from_iter([(at, 8u32)]);
     let (_, mut ssa) = build_with(32, call_g_ret8, &table);
     run_passes(&mut ssa);
     let st = &states::states()[0];
@@ -309,7 +309,7 @@ fn the_oracle_agrees_when_both_sides_share_the_purge_table_and_diverges_otherwis
     );
     // Мутация: таблица только у SSA — Low снимает четыре байта, SSA
     // двенадцать, и `ret` вызывающего читает разные адреса возврата.
-    let none = FxHashMap::default();
+    let none = ImageHashMap::default();
     assert!(
         matches!(compare_one(&lifted, &ssa, 32, st, None, &none), Outcome::Diverged { .. }),
         "{:?}",

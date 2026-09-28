@@ -17,7 +17,6 @@
 //! функции не зависит ни от кого, кроме её собственных страниц и CFG.
 
 use rdex::facts::{MAX_PDATA_FILLER_RUN, PdataStart, pdata_start};
-use rustc_hash::FxHashMap;
 use vect_analysis::oracle2::ImageMap;
 use vect_analysis::{
     CallExits, ExitSummary, LiftedFunc, NoReturnTargets, SsaBuildError, SummaryOf,
@@ -26,7 +25,7 @@ use vect_analysis::{
     stack_purge as purge_of, summarize_until,
 };
 use vect_disasm::{Disassembler, Flow, Insn};
-use vect_ir::{Cfg, OpCode, Space, SsaFunc};
+use vect_ir::{Cfg, ImageHashMap, OpCode, Space, SsaFunc};
 use vect_lift::x86::X86Lifter;
 
 use crate::{Db, ImageInput, PageSource};
@@ -430,7 +429,7 @@ fn exit_summary_of(
 #[salsa::tracked(returns(ref))]
 pub fn handler_ranges(db: &dyn Db, img: ImageInput) -> Vec<(u64, u64)> {
     let bounds = img.parsed(db).function_bounds_slice();
-    let with_handler: FxHashMap<u64, bool> =
+    let with_handler: ImageHashMap<u64, bool> =
         bounds.iter().filter(|b| b.parent.is_none()).map(|b| (b.start, b.handler)).collect();
     let mut out: Vec<(u64, u64)> = bounds
         .iter()
@@ -548,10 +547,14 @@ pub fn stack_purge<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> O
 /// Цель, которой нет среди `functions`, пропускается: у неё нет CFG, и
 /// спрашивать её Low значило бы поднимать что попало.
 #[salsa::tracked(returns(ref))]
-pub fn call_purges<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> FxHashMap<u64, u32> {
+pub fn call_purges<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> ImageHashMap<u64, u32> {
     let found = functions(db, img);
     let low = vir_low(db, img, f);
-    let mut purges = FxHashMap::default();
+    let mut purges = ImageHashMap::default();
     for (id, op) in low.ir.ops() {
         if op.code != OpCode::Call {
             continue;

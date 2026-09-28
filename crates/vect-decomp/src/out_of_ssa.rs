@@ -120,7 +120,7 @@
 use std::collections::BTreeSet;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use vect_ir::{BlockId, OpCode, Varnode};
+use vect_ir::{BlockId, ImageHashMap, ImageHashSet, OpCode, Varnode};
 use vect_vir_interp::clobber;
 
 use crate::abi::Abi;
@@ -172,7 +172,7 @@ pub struct OutOfSsa {
     /// у переменной результата до слияния. Печати не нужен; [`c_semantics`]
     /// принимает результат в переменную этого слота, чтобы синтетика вызова
     /// совпала с исходным High.
-    pub call_rets: FxHashMap<u64, (u64, u16)>,
+    pub call_rets: ImageHashMap<u64, (u64, u16)>,
     /// Блоки с `Return`, где регистр возврата не пишется ни на одном пути:
     /// функция значения не вычисляет — печать `return;`.
     pub void_returns: FxHashSet<BlockId>,
@@ -808,7 +808,7 @@ impl<'a> Cx<'a> {
 
         // Значение `return` — значение регистра возврата на выходе блока по
         // SSA; без него (или если это регистр без значения) — модель слота.
-        let mut ret_by: FxHashMap<(BlockId, u64), VarId> = FxHashMap::default();
+        let mut ret_by: ImageHashMap<(BlockId, u64), VarId> = ImageHashMap::default();
         for &(b, s, x) in &high.ret_values {
             if x.index() < high.vars.len() {
                 ret_by.insert((b, s), x);
@@ -837,7 +837,7 @@ impl<'a> Cx<'a> {
         }
         slots.sort_unstable();
         slots.dedup();
-        let mut phi_at: FxHashMap<(u32, u64), Vec<VarId>> = FxHashMap::default();
+        let mut phi_at: ImageHashMap<(u32, u64), Vec<VarId>> = ImageHashMap::default();
         for &(v, b, s) in &phis {
             phi_at.entry((b, s)).or_default().push(v);
         }
@@ -882,7 +882,7 @@ impl<'a> Cx<'a> {
         // тех же источников, значит значение `M` одно и то же в любой точке.
         // (Иначе две такие `M` интерферировали бы формально, при равных
         // значениях: φ цикла и φ выхода из него.)
-        let mut shared: FxHashMap<(u64, u16, Vec<Def>), VarId> = FxHashMap::default();
+        let mut shared: ImageHashMap<(u64, u16, Vec<Def>), VarId> = ImageHashMap::default();
         for (u, slot, mut defs) in uses {
             let (name, hint) = match u {
                 MergeUse::Phi { var, .. } => {
@@ -1776,7 +1776,7 @@ impl<'a> Cx<'a> {
             high: self.high.clone(),
             prologue: Vec::new(),
             returns: FxHashMap::default(),
-            call_rets: FxHashMap::default(),
+            call_rets: ImageHashMap::default(),
             void_returns: FxHashSet::default(),
             undef_sites: Vec::new(),
             diagnostics: Vec::new(),
@@ -1821,14 +1821,14 @@ impl<'a> Cx<'a> {
             }
         }
         // Уникальные имена представителей.
-        let mut taken: FxHashSet<String> = FxHashSet::default();
+        let mut taken: ImageHashSet<String> = ImageHashSet::default();
         for (i, var) in high.vars.iter().enumerate() {
             if rep[i] as usize != i && !self.fixed[i] {
                 continue;
             }
             taken.insert(var.name.clone());
         }
-        let mut names: FxHashMap<String, u32> = FxHashMap::default();
+        let mut names: ImageHashMap<String, u32> = ImageHashMap::default();
         for i in 0..n {
             if rep[i] as usize != i {
                 continue;
@@ -1911,7 +1911,7 @@ impl<'a> Cx<'a> {
         }
         high.phi_blocks.retain(|(v, _)| high.phi.get(v.index()).copied().unwrap_or(false));
         let returns = self.returns.iter().map(|(&b, &m)| (b, map(m))).collect();
-        let mut call_rets = FxHashMap::default();
+        let mut call_rets = ImageHashMap::default();
         for b in &self.high.blocks {
             for s in &b.stmts {
                 if let Stmt::Call { ret: Some(r), addr, .. } = s
@@ -1939,7 +1939,7 @@ impl<'a> Cx<'a> {
 
 struct ReachingDefs {
     /// По слоту: определения на выходе каждого блока (и пролога).
-    out: FxHashMap<u64, Vec<Vec<Def>>>,
+    out: ImageHashMap<u64, Vec<Vec<Def>>>,
 }
 
 impl ReachingDefs {
@@ -1949,12 +1949,12 @@ impl ReachingDefs {
     fn compute(
         cx: &Cx<'_>,
         slots: &[u64],
-        phi_at: &FxHashMap<(u32, u64), Vec<VarId>>,
+        phi_at: &ImageHashMap<(u32, u64), Vec<VarId>>,
         limit: usize,
     ) -> Option<Self> {
-        let volatile: FxHashSet<u64> =
+        let volatile: ImageHashSet<u64> =
             clobber::volatile_slots(cx.abi.bits).iter().map(|v| v.offset).collect();
-        let mut entry_var: FxHashMap<u64, VarId> = FxHashMap::default();
+        let mut entry_var: ImageHashMap<u64, VarId> = ImageHashMap::default();
         for &(v, slot) in &cx.high.entry_values {
             entry_var.entry(slot).or_insert(v);
         }
@@ -1970,7 +1970,7 @@ impl ReachingDefs {
             o.reverse();
             o
         };
-        let mut out = FxHashMap::default();
+        let mut out = ImageHashMap::default();
         let mut total = 0usize;
         let mut seen: FxHashSet<Def> = FxHashSet::default();
         for &slot in slots {
@@ -2072,7 +2072,7 @@ pub fn c_semantics(o: &OutOfSsa, abi: &Abi, ret: Option<Varnode>) -> Option<High
     // каждого вызова, т. е. это ровно значение регистра в этой точке.
     // Напечатанный C здесь хранит устаревшее — прочитанное названо
     // диагностикой. Вставка — до прочих правок (позиции по `o.high`).
-    let mut regs: FxHashMap<(u64, u16), VarId> = FxHashMap::default();
+    let mut regs: ImageHashMap<(u64, u16), VarId> = ImageHashMap::default();
     // Номер блока по id (первый, как у поиска по списку): блоки ниже не
     // добавляются и не переставляются.
     let mut block_at: FxHashMap<BlockId, usize> = FxHashMap::default();

@@ -1,4 +1,4 @@
-use rustc_hash::FxHashMap;
+use crate::hash::ImageHashMap;
 use smallvec::SmallVec;
 
 /// Индекс блока в арене CFG.
@@ -57,7 +57,7 @@ pub struct Cfg {
     blocks: Vec<BasicBlock>,
     entry: Option<BlockId>,
     /// Начало блока → его идентификатор. Заполняется один раз при `build`.
-    by_start: FxHashMap<u64, BlockId>,
+    by_start: ImageHashMap<u64, BlockId>,
     /// Индексы блоков по возрастанию `start` (IR-1) и наибольший `end` среди
     /// первых `i + 1` из них — для [`Cfg::block_at`] по адресу из середины
     /// блока без обхода всех блоков.

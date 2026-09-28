@@ -15,6 +15,7 @@ pub mod states;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
+use vect_ir::ImageHashMap;
 use vect_ir::{BlockIr, FuncIr, Op, OpCode, Space, Varnode};
 
 use eval::{divide, eval, mask};
@@ -131,12 +132,13 @@ pub struct Machine {
     regs: Vec<u8>,
     /// Оверлей: записанные байты и страницы `map`. Разреженно: оракул
     /// подаёт единицы страниц, а не адресное пространство.
-    ram: FxHashMap<u64, u8>,
+    ram: ImageHashMap<u64, u8>,
     /// Сегменты по возрастанию `base`, без пересечений: байт ищется
     /// двоичным поиском.
     segments: Vec<Segment>,
     /// Временные — до шестнадцати байт, как и всё остальное: `mul` пишет
     /// `rdx:rax` одним значением, и где-то оно должно поместиться целиком.
+    // fx-ok: номера временных выдаёт лифтер (счётчик), не образ.
     temps: FxHashMap<u64, u128>,
     /// Куда идти дальше, если операция управления это задала.
     next: Option<u64>,
@@ -152,7 +154,7 @@ pub struct Machine {
     /// Сколько байт аргументов снимает вызываемый — по адресу инструкции
     /// вызова (B1, задача 3b): `ret N` у stdcall и у CRT-хелперов вроде
     /// `_allmul`. См. [`Machine::set_purges`].
-    purges: FxHashMap<u64, u32>,
+    purges: ImageHashMap<u64, u32>,
 }
 
 impl Machine {
@@ -160,14 +162,14 @@ impl Machine {
     pub fn new(reg_bytes: usize) -> Self {
         Self {
             regs: vec![0; reg_bytes],
-            ram: FxHashMap::default(),
+            ram: ImageHashMap::default(),
             segments: Vec::new(),
             temps: FxHashMap::default(),
             next: None,
             bits: 64,
             lazy_memory: false,
             opaque_intrinsics: false,
-            purges: FxHashMap::default(),
+            purges: ImageHashMap::default(),
         }
     }
 
@@ -176,7 +178,7 @@ impl Machine {
     /// умолчанию пуста — вызов снимает только адрес возврата, как раньше.
     /// Ключ — адрес вызова, а не цели: у `CallInd` цели нет, а снятие —
     /// свойство точки вызова, как и константа построителя SSA на ней.
-    pub fn set_purges(&mut self, purges: FxHashMap<u64, u32>) {
+    pub fn set_purges(&mut self, purges: ImageHashMap<u64, u32>) {
         self.purges = purges;
     }
 
@@ -300,7 +302,7 @@ impl Machine {
 
     /// Записанные байты и страницы `map` — то, чем две машины одного
     /// образа могут отличаться после исполнения.
-    pub fn overlay(&self) -> &FxHashMap<u64, u8> {
+    pub fn overlay(&self) -> &ImageHashMap<u64, u8> {
         &self.ram
     }
 
@@ -652,7 +654,7 @@ impl Machine {
             Left(u64),
         }
 
-        let mut first: FxHashMap<u64, usize> = FxHashMap::default();
+        let mut first: ImageHashMap<u64, usize> = ImageHashMap::default();
         let mut ops: Vec<&Op> = Vec::new();
         let mut addrs: Vec<u64> = Vec::new();
         for (id, op) in ir.ops() {

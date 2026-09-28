@@ -6,7 +6,6 @@
 //! то, что отдало бы ядро над `Image` с теми же входами, — по `PartialEq`, а не
 //! по счётчикам; и второй вызов запроса берётся из кэша, а не считается заново.
 
-use rustc_hash::FxHashMap;
 use vect_analysis::{
     LiftedFunc, build_ssa_with_purges, discover_functions, lift_function, recover_cfg, run_passes,
     stack_purge,
@@ -18,6 +17,7 @@ use vect_db::queries::{
 use vect_db::{Database, ImageInput, open};
 use vect_disasm::Disassembler;
 use vect_image::Image;
+use vect_ir::ImageHashMap;
 use vect_ir::{OpCode, Space};
 use vect_lift::x86::X86Lifter;
 
@@ -77,8 +77,8 @@ impl Direct {
         lifter: &X86Lifter,
         low: &LiftedFunc,
         found: &[u64],
-    ) -> FxHashMap<u64, u32> {
-        let mut out = FxHashMap::default();
+    ) -> ImageHashMap<u64, u32> {
+        let mut out = ImageHashMap::default();
         for (id, op) in low.ir.ops() {
             let Some(t) = op.inputs.first().filter(|t| t.space == Space::Const) else { continue };
             if op.code != OpCode::Call || found.binary_search(&t.offset).is_err() {

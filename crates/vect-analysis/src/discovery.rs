@@ -1,6 +1,5 @@
-use rustc_hash::{FxHashMap, FxHashSet};
 use vect_disasm::{Disassembler, Flow, Insn};
-use vect_ir::Cfg;
+use vect_ir::{Cfg, ImageHashMap, ImageHashSet};
 
 use crate::CodeSource;
 use crate::cfg_recovery::recover_cfg_until;
@@ -193,16 +192,16 @@ fn discover(
     // начало», «внутри какого-нибудь диапазона» — вместо линейного прохода по
     // десяткам тысяч записей на каждый корень и каждого кандидата.
     let bounds = &Bounds::new(bounds);
-    let mut found: FxHashSet<u64> = FxHashSet::default();
+    let mut found: ImageHashSet<u64> = ImageHashSet::default();
     // Корни просмотра: начала функций и цели таблиц переходов; для каждого —
     // начало функции, которой он принадлежит.
-    let mut scanned: FxHashSet<u64> = FxHashSet::default();
+    let mut scanned: ImageHashSet<u64> = ImageHashSet::default();
     let mut queue: Vec<(u64, u64)> = Vec::new();
-    let mut walked: FxHashSet<u64> = FxHashSet::default();
+    let mut walked: ImageHashSet<u64> = ImageHashSet::default();
     // Кандидаты из указателей, которых `sane_function` уже отверг: на
     // одну таблицу виртуальных функций ссылаются десятки методов, и без
     // памяти каждый корень строил бы CFG отвергнутого слота заново.
-    let mut rejected: FxHashSet<u64> = FxHashSet::default();
+    let mut rejected: ImageHashSet<u64> = ImageHashSet::default();
     let ptr = (dis.bits() / 8) as usize;
     // Проход по указателям в данных (C2) — один раз, после того как
     // основной цикл вытянул всё, что видно из кода. Rust `&[fn]` и
@@ -285,10 +284,10 @@ fn drain(
     ptr: usize,
     bounds: &Bounds,
     queue: &mut Vec<(u64, u64)>,
-    found: &mut FxHashSet<u64>,
-    scanned: &mut FxHashSet<u64>,
-    walked: &mut FxHashSet<u64>,
-    rejected: &mut FxHashSet<u64>,
+    found: &mut ImageHashSet<u64>,
+    scanned: &mut ImageHashSet<u64>,
+    walked: &mut ImageHashSet<u64>,
+    rejected: &mut ImageHashSet<u64>,
     cancel: &Cancel<'_>,
 ) -> Result<(), DiscoveryCancelled> {
     while let Some((root, function)) = queue.pop() {
@@ -400,8 +399,8 @@ fn data_pointer_seeds(
     dis: &Disassembler,
     ptr: usize,
     bounds: &Bounds,
-    already_found: &FxHashSet<u64>,
-    already_rejected: &FxHashSet<u64>,
+    already_found: &ImageHashSet<u64>,
+    already_rejected: &ImageHashSet<u64>,
     cancel: &Cancel<'_>,
 ) -> Result<Vec<u64>, DiscoveryCancelled> {
     // Проход 1: собираем счётчики упоминаний. Одна цель, упомянутая двумя
@@ -409,7 +408,7 @@ fn data_pointer_seeds(
     // `&[fn]`, MSVC vtable): даже если её пролог нестандартный (thunk,
     // `xor eax,eax; ret`, `sub rsp,imm32` без REX-префикса и т.п.),
     // множественная ссылка снаружи — сильный сигнал, что это функция.
-    let mut refs: FxHashMap<u64, u32> = FxHashMap::default();
+    let mut refs: ImageHashMap<u64, u32> = ImageHashMap::default();
     for (start, end) in code.data_ranges() {
         let mut slot = start;
         while let Some(next) = slot.checked_add(ptr as u64) {
@@ -432,7 +431,7 @@ fn data_pointer_seeds(
     // остаются `sane_function` (валидный CFG без пересечений блоков) и
     // `looks_like_code` (первые байты не текст и не таблица указателей).
     let mut out: Vec<u64> = Vec::new();
-    let mut seen: FxHashSet<u64> = FxHashSet::default();
+    let mut seen: ImageHashSet<u64> = ImageHashSet::default();
     for (start, end) in code.data_ranges() {
         let mut slot = start;
         while let Some(next) = slot.checked_add(ptr as u64) {
@@ -568,7 +567,7 @@ pub fn clamp_overlapping_bounds(bounds: &[(u64, u64)]) -> Vec<(u64, u64)> {
 /// записей.
 pub(crate) struct Bounds {
     /// Начало → конец первой (по исходному порядку) записи с этим началом.
-    end_by_start: FxHashMap<u64, u64>,
+    end_by_start: ImageHashMap<u64, u64>,
     /// Записи по возрастанию начала.
     sorted: Vec<(u64, u64)>,
     /// `max_end[i]` — наибольший конец среди `sorted[..=i]`.
@@ -577,7 +576,7 @@ pub(crate) struct Bounds {
 
 impl Bounds {
     pub(crate) fn new(bounds: &[(u64, u64)]) -> Self {
-        let mut end_by_start: FxHashMap<u64, u64> = FxHashMap::default();
+        let mut end_by_start: ImageHashMap<u64, u64> = ImageHashMap::default();
         for &(s, e) in bounds {
             end_by_start.entry(s).or_insert(e);
         }
@@ -594,7 +593,7 @@ impl Bounds {
 
     /// Пустой индекс — функция без `.pdata`.
     pub(crate) fn empty() -> Self {
-        Self { end_by_start: FxHashMap::default(), sorted: Vec::new(), max_end: Vec::new() }
+        Self { end_by_start: ImageHashMap::default(), sorted: Vec::new(), max_end: Vec::new() }
     }
 
     /// Конец записи, начинающейся ровно в `start`.
@@ -833,7 +832,7 @@ pub(crate) fn pointer_table(
     dis: &Disassembler,
     ptr: usize,
     anchor: u64,
-    walked: &mut FxHashSet<u64>,
+    walked: &mut ImageHashSet<u64>,
     out: &mut Vec<u64>,
 ) {
     let mut slot = anchor;
@@ -1289,7 +1288,7 @@ mod tests {
         }
         let mem = Memory { code: (KCODE, code), data: (KDATA, data) };
         let dis = Disassembler::new(64).expect("valid bitness");
-        let mut walked = FxHashSet::default();
+        let mut walked = ImageHashSet::default();
         let mut out = Vec::new();
         pointer_table(&mem, &dis, 8, KDATA, &mut walked, &mut out);
         assert_eq!(out, vec![f(0), f(1)], "{out:x?}");
@@ -1324,7 +1323,7 @@ mod tests {
         }
         let mem = Memory { code: (CODE32, code), data: (DATA32, data) };
         let dis = Disassembler::new(32).expect("valid bitness");
-        let mut walked = FxHashSet::default();
+        let mut walked = ImageHashSet::default();
         let mut out = Vec::new();
         pointer_table(&mem, &dis, 4, DATA32, &mut walked, &mut out);
         assert_eq!(out, vec![f(0), f(1)], "{out:x?}");

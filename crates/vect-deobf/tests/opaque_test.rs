@@ -7,6 +7,7 @@ use vect_analysis::{CodeSource, build_ssa_with_purges, lift_function, recover_cf
 use vect_decomp::high::{ExprId, ExprKind, HighFunc, Stmt, build_high};
 use vect_decomp::{Abi, Budget, Frame, Meter, Profile, Signature, eval_high};
 use vect_disasm::Disassembler;
+use vect_ir::ImageHashMap;
 use vect_ir::{SsaFunc, Varnode};
 use vect_lift::x86::X86Lifter;
 use vect_vir_interp::states::states;
@@ -43,7 +44,7 @@ fn build(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> SsaFunc
     let lifter = X86Lifter::new(64);
     let lifted = lift_function(&code, &dis, &cfg, &lifter);
     assert!(lifted.is_complete(), "{:?}", lifted.refused);
-    let mut ssa = build_ssa_with_purges(&lifted, &cfg, &lifter.layout(), &FxHashMap::default())
+    let mut ssa = build_ssa_with_purges(&lifted, &cfg, &lifter.layout(), &ImageHashMap::default())
         .expect("builds");
     run_passes(&mut ssa);
     ssa.validate().expect("valid SSA");

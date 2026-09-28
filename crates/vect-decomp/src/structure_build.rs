@@ -16,7 +16,7 @@ use petgraph::graph::DiGraph;
 use petgraph::visit::Reversed;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use vect_ir::{BlockId, OpCode, Operand, SsaFunc, SsaOp, ValueId};
+use vect_ir::{BlockId, ImageHashMap, ImageHashSet, OpCode, Operand, SsaFunc, SsaOp, ValueId};
 
 use crate::Partial;
 use crate::budget::{Budget, Meter};
@@ -636,7 +636,7 @@ struct Builder<'a> {
     diagnostics: Vec<Diagnostic>,
     /// `(kind, addr)` каждой записи [`Self::diagnostics`] — проверка повтора
     /// без линейного поиска (DEC-21). Порядок вывода — у вектора.
-    noted: FxHashSet<(DiagnosticKind, u64)>,
+    noted: ImageHashSet<(DiagnosticKind, u64)>,
     ssa: Option<&'a SsaFunc>,
     code: Option<&'a dyn vect_analysis::CodeSource>,
     depth: u32,
@@ -755,7 +755,7 @@ impl<'a> Builder<'a> {
             seen: FxHashSet::default(),
             in_progress: FxHashSet::default(),
             diagnostics: Vec::new(),
-            noted: FxHashSet::default(),
+            noted: ImageHashSet::default(),
             ssa,
             code,
             depth: 0,
@@ -2084,7 +2084,7 @@ impl<'a> Builder<'a> {
         let mut pairs: Vec<(u64, BlockId, usize)> = Vec::new();
         let mut key: Option<Cmp> = None;
         let mut guard: Option<Guard> = None;
-        let mut taken_vals: FxHashSet<u64> = FxHashSet::default();
+        let mut taken_vals: ImageHashSet<u64> = ImageHashSet::default();
         let mut cur = id;
         let mut default = None;
         for _ in 0..256 {
@@ -3517,13 +3517,13 @@ struct SsaView<'a> {
     defs: Vec<Option<(u32, u32)>>,
     /// φ по значению: (блок, индекс φ).
     phis: FxHashMap<ValueId, (u32, u32)>,
-    by_start: FxHashMap<u64, usize>,
+    by_start: ImageHashMap<u64, usize>,
 }
 
 impl<'a> SsaView<'a> {
     fn new(f: &'a SsaFunc) -> Self {
         let mut defs = vec![None; f.values.len()];
-        let mut by_start = FxHashMap::default();
+        let mut by_start = ImageHashMap::default();
         let mut phis = FxHashMap::default();
         for (bi, b) in f.blocks.iter().enumerate() {
             by_start.entry(b.start).or_insert(bi);

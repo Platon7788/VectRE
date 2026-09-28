@@ -14,8 +14,9 @@
 //! стороны отличаются только тем, что проверяется, — построением SSA и
 //! проходами, — а не второй редакцией семантики операций.
 
-use rustc_hash::FxHashMap;
-use vect_ir::{BlockId, Location, Op, Operand, Origin, SsaFunc, SsaOp, ValueId, Varnode};
+use vect_ir::{
+    BlockId, ImageHashMap, Location, Op, Operand, Origin, SsaFunc, SsaOp, ValueId, Varnode,
+};
 
 use crate::{InterpError, Machine, Stop, clobber};
 
@@ -135,7 +136,7 @@ impl Machine {
         let call_results = f.call_results();
 
         let synthetic = f.synthetic_entry.then_some(f.entry);
-        let by_start: FxHashMap<u64, BlockId> =
+        let by_start: ImageHashMap<u64, BlockId> =
             f.blocks.iter().filter(|b| Some(b.id) != synthetic).map(|b| (b.start, b.id)).collect();
         let resolve = |t: u64| -> Target {
             if t == exit {

@@ -41,7 +41,7 @@
 //! а не адресом образа.
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use vect_ir::{BlockId, OpCode};
+use vect_ir::{BlockId, ImageHashMap, ImageHashSet, OpCode};
 
 use crate::diagnostic::DiagnosticKind;
 use crate::high::{AliasClass, ExprId, ExprKind, HighFunc, Stmt, TypeHint, VarId, VarOrigin};
@@ -66,7 +66,7 @@ const MAX_LINEAR_NODES: u32 = 256;
 pub(crate) struct Defs {
     assigns: FxHashMap<VarId, Vec<(BlockId, ExprId)>>,
     /// `Store` в слот кадра и `Assign` переменной слота.
-    slot_writes: FxHashMap<i64, Vec<(BlockId, ExprId)>>,
+    slot_writes: ImageHashMap<i64, Vec<(BlockId, ExprId)>>,
     /// φ → (блок-предшественник, переменная аргумента).
     phi_args: FxHashMap<VarId, Vec<(BlockId, VarId)>>,
 }
@@ -75,7 +75,7 @@ impl Defs {
     pub(crate) fn new(high: &HighFunc) -> Self {
         let mut d = Defs {
             assigns: FxHashMap::default(),
-            slot_writes: FxHashMap::default(),
+            slot_writes: ImageHashMap::default(),
             phi_args: FxHashMap::default(),
         };
         for b in &high.blocks {
@@ -315,7 +315,7 @@ impl Cx<'_> {
     /// запись в который — чтение одного и того же другого слота.
     fn slot_origin(&self, off: i64) -> i64 {
         let mut off = off;
-        let mut seen: FxHashSet<i64> = FxHashSet::from_iter([off]);
+        let mut seen: ImageHashSet<i64> = ImageHashSet::from_iter([off]);
         for _ in 0..4 {
             let mut from: Option<i64> = None;
             let all = self.defs.slot_writes(off).iter().all(|&(_, w)| match self.slot_read(w) {

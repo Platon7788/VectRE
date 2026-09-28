@@ -2,12 +2,12 @@
 //! Саботаж ломает. Правила B2 (`mba` / `mul-pow2`) сюда не входят.
 
 use iced_x86::code_asm::*;
-use rustc_hash::FxHashMap;
 use vect_analysis::oracle2::{self, seed_machine};
 use vect_analysis::{CodeSource, build_ssa_with_purges, lift_function, recover_cfg, run_passes};
 use vect_decomp::high::{ExprKind, HighFunc, Stmt, VarOrigin, build_high};
 use vect_decomp::{Abi, Budget, ExprId, Frame, Meter, Profile, Signature, eval_high};
 use vect_disasm::Disassembler;
+use vect_ir::ImageHashMap;
 use vect_ir::{OpCode, SsaFunc, Varnode};
 use vect_lift::x86::X86Lifter;
 use vect_vir_interp::states::states;
@@ -43,7 +43,7 @@ fn build(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> SsaFunc
     let lifter = X86Lifter::new(64);
     let lifted = lift_function(&code, &dis, &cfg, &lifter);
     assert!(lifted.is_complete(), "{:?}", lifted.refused);
-    let mut ssa = build_ssa_with_purges(&lifted, &cfg, &lifter.layout(), &FxHashMap::default())
+    let mut ssa = build_ssa_with_purges(&lifted, &cfg, &lifter.layout(), &ImageHashMap::default())
         .expect("builds");
     run_passes(&mut ssa);
     ssa.validate().expect("valid SSA");

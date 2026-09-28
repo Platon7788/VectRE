@@ -46,8 +46,8 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 use vect_ir::{
-    BlockId, BlockIr, Cfg, Location, Op, OpCode, Operand, Origin, Phi, RegisterLayout, Space,
-    SsaBlock, SsaFunc, SsaOp, ValueId, Varnode,
+    BlockId, BlockIr, Cfg, ImageHashMap, Location, Op, OpCode, Operand, Origin, Phi,
+    RegisterLayout, Space, SsaBlock, SsaFunc, SsaOp, ValueId, Varnode,
 };
 
 use vect_vir_interp::clobber;
@@ -103,7 +103,7 @@ pub fn build_ssa(
     cfg: &Cfg,
     layout: &RegisterLayout,
 ) -> Result<SsaFunc, SsaBuildError> {
-    build_ssa_with_purges(func, cfg, layout, &FxHashMap::default())
+    build_ssa_with_purges(func, cfg, layout, &ImageHashMap::default())
 }
 
 /// Как [`build_ssa`], но за `Call` по адресу `at` из `purges` построитель
@@ -120,7 +120,7 @@ pub fn build_ssa_with_purges(
     func: &LiftedFunc,
     cfg: &Cfg,
     layout: &RegisterLayout,
-    purges: &FxHashMap<u64, u32>,
+    purges: &ImageHashMap<u64, u32>,
 ) -> Result<SsaFunc, SsaBuildError> {
     if !func.is_complete() {
         return Err(SsaBuildError::Incomplete);
@@ -149,13 +149,13 @@ struct Builder<'a> {
     /// Идентификаторы блоков по индексу: `BlockId` снаружи не конструируется.
     ids: Vec<BlockId>,
     /// Текущее значение каждого слота — по блокам.
-    current_def: Vec<FxHashMap<Varnode, ValueId>>,
+    current_def: Vec<ImageHashMap<Varnode, ValueId>>,
     sealed: Vec<bool>,
     filled: Vec<bool>,
     /// φ, заведённые до запечатывания блока: аргументы им добавит `seal_block`.
     incomplete: Vec<Vec<(Varnode, ValueId)>>,
     /// `Origin::Entry` по слоту — одно значение на слот.
-    entry_values: FxHashMap<Varnode, ValueId>,
+    entry_values: ImageHashMap<Varnode, ValueId>,
     /// Чем заменена удалённая тривиальная φ (см. модульный комментарий).
     forwarded: FxHashMap<ValueId, ValueId>,
     /// Удалённые φ — выбрасываются из `values` в `finish`.
@@ -183,14 +183,14 @@ struct Builder<'a> {
     bits: u32,
     /// Снятие аргументов вызываемым по адресу вызова — сверх ширины
     /// указателя (см. [`build_ssa_with_purges`]).
-    purges: &'a FxHashMap<u64, u32>,
+    purges: &'a ImageHashMap<u64, u32>,
     /// φ, чьи аргументы сейчас собираются (`Frame::Operands`): каскад
     /// удаления тривиальных φ их не трогает (ANA-6).
     phi_in_progress: FxHashSet<ValueId>,
     /// Переиспользуемые буферы `run_frames`.
     scratch_frames: Vec<Frame>,
     scratch_results: Vec<ValueId>,
-    scratch_pending: FxHashMap<(BlockId, Varnode), u64>,
+    scratch_pending: ImageHashMap<(BlockId, Varnode), u64>,
 }
 
 /// Кадр развёрнутой рекурсии `readVariable` / `addPhiOperands` (ANA-4).
@@ -214,7 +214,7 @@ impl<'a> Builder<'a> {
         cfg: &Cfg,
         layout: RegisterLayout,
         entry: BlockId,
-        purges: &'a FxHashMap<u64, u32>,
+        purges: &'a ImageHashMap<u64, u32>,
     ) -> Self {
         // Волатильный слот, которого в раскладке нет, не версионируется
         // вовсе — как и любой регистр вне раскладки.
@@ -259,11 +259,11 @@ impl<'a> Builder<'a> {
             ops: func.ir.ops().map(|(id, op)| (func.ir.addr_of(id), op)).collect(),
             ssa,
             ids,
-            current_def: vec![FxHashMap::default(); n],
+            current_def: vec![ImageHashMap::default(); n],
             sealed,
             filled,
             incomplete: vec![Vec::new(); n],
-            entry_values: FxHashMap::default(),
+            entry_values: ImageHashMap::default(),
             forwarded: FxHashMap::default(),
             removed: Vec::new(),
             phi_uses: FxHashMap::default(),
@@ -276,7 +276,7 @@ impl<'a> Builder<'a> {
             phi_in_progress: FxHashSet::default(),
             scratch_frames: Vec::new(),
             scratch_results: Vec::new(),
-            scratch_pending: FxHashMap::default(),
+            scratch_pending: ImageHashMap::default(),
         }
     }
 

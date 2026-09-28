@@ -49,9 +49,10 @@
 //! первой же вставке перед ним, а `validate()` находит определение обходом,
 //! а не поиском по индексу.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
+use crate::hash::{ImageHashMap, ImageHashSet};
 use crate::{BlockId, OpCode, RegisterLayout, Space, Varnode};
 
 /// Идентификатор SSA-значения: индекс в `SsaFunc::values`.
@@ -256,8 +257,8 @@ impl SsaFunc {
     /// есть в порядке, в котором их завёл построитель (общие, xmm, флаги).
     /// Одна карта на обход: её читают исполнитель, DCE и печать, и каждому
     /// нужна она целиком.
-    pub fn call_results(&self) -> FxHashMap<u64, Vec<ValueId>> {
-        let mut by_call: FxHashMap<u64, Vec<ValueId>> = FxHashMap::default();
+    pub fn call_results(&self) -> ImageHashMap<u64, Vec<ValueId>> {
+        let mut by_call: ImageHashMap<u64, Vec<ValueId>> = ImageHashMap::default();
         for (i, def) in self.values.iter().enumerate() {
             if let Origin::Call { at } = def.origin {
                 by_call.entry(at).or_default().push(ValueId(i as u32));
@@ -437,7 +438,7 @@ impl SsaFunc {
     /// `Call`-значение, у которого при этом есть ещё и определяющая операция
     /// или φ, — тоже двойное определение.
     fn validate_single_definitions(&self) -> Result<(), String> {
-        let calls: FxHashSet<u64> = self
+        let calls: ImageHashSet<u64> = self
             .blocks
             .iter()
             .flat_map(|b| b.ops.iter())
@@ -691,7 +692,7 @@ impl std::fmt::Display for SsaFunc {
         }
         // Номер версии — по порядку появления значений одного слота в
         // `values`; `Scratch` версий не имеет, для него `id` — номер значения.
-        let mut slot_versions: FxHashMap<Varnode, u32> = FxHashMap::default();
+        let mut slot_versions: ImageHashMap<Varnode, u32> = ImageHashMap::default();
         let mut use_label: Vec<String> = Vec::with_capacity(self.values.len());
         for (i, def) in self.values.iter().enumerate() {
             let label = match def.location {

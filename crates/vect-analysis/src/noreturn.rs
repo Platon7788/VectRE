@@ -59,9 +59,8 @@
 //! (`mov esi, [__imp_exit]; call esi`), импорт по ординалу, функция,
 //! которая не возвращается только при некоторых аргументах.
 
-use rustc_hash::FxHashMap;
 use vect_disasm::{Flow, Insn, Op0};
-use vect_ir::Cfg;
+use vect_ir::{Cfg, ImageHashMap};
 
 use crate::CodeSource;
 use crate::cfg_recovery::recover_cfg_and_insns;
@@ -423,7 +422,7 @@ pub fn solve_noreturn_until(
         steps += 1;
         steps.is_multiple_of(SOLVE_STOP_EVERY) && stop()
     };
-    let index: FxHashMap<u64, u32> =
+    let index: ImageHashMap<u64, u32> =
         functions.iter().enumerate().map(|(i, f)| (f.entry, i as u32)).collect();
     let n = functions.len();
     let mut returns = vec![false; n];

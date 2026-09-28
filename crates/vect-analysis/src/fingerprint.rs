@@ -26,10 +26,9 @@
 //! графа вызовов: равенство глубоких — «сводка вызываемых та же», то есть
 //! сводку функции (стадия CS) можно взять готовой.
 
-use rustc_hash::{FxHashMap, FxHashSet};
 use sha2::{Digest, Sha256};
 use vect_disasm::{Disassembler, FieldKind, Flow};
-use vect_ir::Cfg;
+use vect_ir::{Cfg, ImageHashMap, ImageHashSet};
 
 use crate::CodeSource;
 
@@ -197,11 +196,11 @@ fn note_address(
 /// в не найденный код), — знак «неизвестный»: такой отпечаток равен только
 /// такому же. Второй элемент — размер компоненты функции.
 pub fn deep_fingerprints(
-    shallow: &FxHashMap<u64, (Hash, Vec<u64>)>,
-) -> FxHashMap<u64, (Hash, u32)> {
-    let mut out = FxHashMap::default();
+    shallow: &ImageHashMap<u64, (Hash, Vec<u64>)>,
+) -> ImageHashMap<u64, (Hash, u32)> {
+    let mut out = ImageHashMap::default();
     for scc in sccs_callees_first(shallow) {
-        let members: FxHashSet<u64> = scc.iter().copied().collect();
+        let members: ImageHashSet<u64> = scc.iter().copied().collect();
         let mut bodies: Vec<Hash> = scc.iter().map(|f| shallow[f].0).collect();
         bodies.sort_unstable();
         let mut outside: Vec<Hash> = Vec::new();
@@ -243,11 +242,11 @@ pub fn deep_fingerprints(
 /// Компоненты сильной связности графа вызовов — вызываемые раньше
 /// вызывающих (Тарьян без рекурсии: граф System32 — десятки тысяч узлов).
 /// Порядок обхода — по возрастанию адреса: результат детерминирован.
-fn sccs_callees_first(graph: &FxHashMap<u64, (Hash, Vec<u64>)>) -> Vec<Vec<u64>> {
+fn sccs_callees_first(graph: &ImageHashMap<u64, (Hash, Vec<u64>)>) -> Vec<Vec<u64>> {
     let mut nodes: Vec<u64> = graph.keys().copied().collect();
     nodes.sort_unstable();
-    let mut index: FxHashMap<u64, (u32, u32)> = FxHashMap::default(); // (index, lowlink)
-    let mut on_stack: FxHashSet<u64> = FxHashSet::default();
+    let mut index: ImageHashMap<u64, (u32, u32)> = ImageHashMap::default(); // (index, lowlink)
+    let mut on_stack: ImageHashSet<u64> = ImageHashSet::default();
     let mut stack: Vec<u64> = Vec::new();
     let mut out = Vec::new();
     let mut next = 0u32;
@@ -520,7 +519,7 @@ mod tests {
     fn deep_fingerprints_follow_callees_bottom_up() {
         // a → c, b → d; c и d с одним телом → a и b одинаковы глубоко. e → f,
         // f с другим телом → e отличается от a глубоко, хотя мелко равен.
-        let mut g: FxHashMap<u64, (Hash, Vec<u64>)> = FxHashMap::default();
+        let mut g: ImageHashMap<u64, (Hash, Vec<u64>)> = ImageHashMap::default();
         g.insert(1, (h(1), vec![3]));
         g.insert(2, (h(1), vec![4]));
         g.insert(3, (h(9), vec![]));
@@ -536,7 +535,7 @@ mod tests {
 
     #[test]
     fn recursion_and_unknown_callees_are_part_of_the_deep_fingerprint() {
-        let mut g: FxHashMap<u64, (Hash, Vec<u64>)> = FxHashMap::default();
+        let mut g: ImageHashMap<u64, (Hash, Vec<u64>)> = ImageHashMap::default();
         // 1 ↔ 2 — взаимная рекурсия; 3 ↔ 4 — та же пара тел в другом месте.
         g.insert(1, (h(1), vec![2]));
         g.insert(2, (h(2), vec![1]));
@@ -560,7 +559,7 @@ mod tests {
     #[test]
     fn a_long_call_chain_does_not_overflow_the_stack() {
         let n = 200_000u64;
-        let g: FxHashMap<u64, (Hash, Vec<u64>)> =
+        let g: ImageHashMap<u64, (Hash, Vec<u64>)> =
             (0..n).map(|i| (i, (h(1), if i + 1 < n { vec![i + 1] } else { vec![] }))).collect();
         let d = deep_fingerprints(&g);
         assert_eq!(d.len(), n as usize);

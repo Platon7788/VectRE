@@ -164,8 +164,10 @@
 //!    ответ с посчитанным к тому моменту `rel` и пустым остальным: слоты по
 //!    несошедшемуся `rel` были бы не частичны, а неверны.
 
-use rustc_hash::{FxHashMap, FxHashSet};
-use vect_ir::{Location, OpCode, Operand, Origin, SsaBlock, SsaFunc, SsaOp, ValueId, Varnode};
+use vect_ir::{
+    ImageHashMap, ImageHashSet, Location, OpCode, Operand, Origin, SsaBlock, SsaFunc, SsaOp,
+    ValueId, Varnode,
+};
 
 use crate::abi::{Abi, Convention};
 use crate::{Budget, Diagnostic, DiagnosticKind, Exhausted, Meter, Partial};
@@ -815,7 +817,7 @@ fn exits(
     let mut diag = |addr: u64, message: String| {
         diagnostics.push(Diagnostic { kind: DiagnosticKind::FrameUnbalanced, addr, message });
     };
-    let starts: FxHashSet<u64> = ssa.blocks.iter().map(|b| b.start).collect();
+    let starts: ImageHashSet<u64> = ssa.blocks.iter().map(|b| b.start).collect();
     for b in &ssa.blocks {
         for (i, op) in b.ops.iter().enumerate() {
             match op.code {
@@ -927,7 +929,7 @@ fn never_leaves(ssa: &SsaFunc, noreturn_calls: &[u64]) -> bool {
 /// Уводит ли `Branch`/`CBranch` из функции: цель — константа не из начал
 /// блоков. Константа на начало блока — обычное ребро CFG; вычисленная цель
 /// — не хвост (это `BranchInd`, у него цели нет).
-fn leaves(starts: &FxHashSet<u64>, op: &SsaOp) -> bool {
+fn leaves(starts: &ImageHashSet<u64>, op: &SsaOp) -> bool {
     match op.inputs.first() {
         Some(Operand::Const { value, .. }) => !starts.contains(value),
         _ => false,
@@ -993,7 +995,7 @@ struct Access {
 /// (или от начала блока, если предыдущей нет) — первый вызов **после**
 /// записи и есть тот единственный, между которым и записью другого вызова
 /// нет. Обход назад по блоку, по операции на операцию.
-fn call_owners(b: &SsaBlock, index_of: &FxHashMap<u64, usize>) -> Vec<Option<usize>> {
+fn call_owners(b: &SsaBlock, index_of: &ImageHashMap<u64, usize>) -> Vec<Option<usize>> {
     let mut owners = vec![None; b.ops.len()];
     let mut next: Option<usize> = None;
     for (i, op) in b.ops.iter().enumerate().rev() {
@@ -1011,7 +1013,7 @@ fn accesses(
     calls: &[CallSite],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Access> {
-    let index_of: FxHashMap<u64, usize> =
+    let index_of: ImageHashMap<u64, usize> =
         calls.iter().enumerate().map(|(i, c)| (c.at, i)).collect();
     let mut out = Vec::new();
     for b in &ssa.blocks {

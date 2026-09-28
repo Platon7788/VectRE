@@ -6,10 +6,10 @@
 //! Не запрос: считается целиком по всем функциям одним вызовом (замер
 //! `function_identity` и будущий кэш по содержимому), CFG — из мемо.
 
-use rustc_hash::FxHashMap;
 use vect_analysis::fingerprint::{
     FingerprintEnv, Hash, Shallow, deep_fingerprints, shallow_fingerprint,
 };
+use vect_ir::ImageHashMap;
 
 use crate::queries::{Function, cfg, disassembler, functions};
 use crate::{Db, ImageInput, PageSource, code_relocations, imports, pointer_relocations};
@@ -31,7 +31,7 @@ struct ImageEnv {
     /// Релокаций у образа нет совсем: абсолютный адрес узнаётся по значению.
     no_relocations: bool,
     /// Ячейка IAT → `dll!имя` (DLL — строчными; импорт по ординалу — `#N`).
-    imports: FxHashMap<u64, String>,
+    imports: ImageHashMap<u64, String>,
     base: u64,
     end: u64,
     /// RVA начала первой секции: меньшие смещения — поля, не таблицы.
@@ -92,7 +92,7 @@ pub fn fingerprints(db: &dyn Db, img: ImageInput) -> Vec<FunctionFingerprint> {
             (entry, shallow_fingerprint(&code, &dis, g, &env))
         })
         .collect();
-    let graph: FxHashMap<u64, (Hash, Vec<u64>)> =
+    let graph: ImageHashMap<u64, (Hash, Vec<u64>)> =
         shallow.iter().map(|(e, s)| (*e, (s.hash, s.callees.clone()))).collect();
     let deep = deep_fingerprints(&graph);
     shallow

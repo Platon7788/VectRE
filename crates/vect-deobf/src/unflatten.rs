@@ -21,7 +21,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use vect_analysis::CodeSource;
 use vect_decomp::high::{AliasClass, ExprId, ExprKind, HighBlock, HighFunc, Stmt, VarOrigin};
 use vect_decomp::{Diagnostic, DiagnosticKind, Exhausted, Meter};
-use vect_ir::{BlockId, OpCode, SsaFunc};
+use vect_ir::{BlockId, ImageHashMap, ImageHashSet, OpCode, SsaFunc};
 
 use crate::high_util::{self, Defs, Peel, Work};
 use crate::validate::{self, Check, Cmp, Verdict};
@@ -390,7 +390,7 @@ fn header_of(high: &HighFunc, defs: &Defs, disp: BlockId) -> Option<BlockId> {
 }
 
 pub(crate) fn dispatcher_index(high: &HighFunc, ssa: &SsaFunc) -> Option<usize> {
-    let ssa_by_start: FxHashMap<u64, usize> =
+    let ssa_by_start: ImageHashMap<u64, usize> =
         ssa.blocks.iter().enumerate().rev().map(|(i, b)| (b.start, i)).collect();
     let mut best: Option<(usize, usize)> = None;
     for (i, b) in high.blocks.iter().enumerate() {
@@ -414,11 +414,11 @@ pub(crate) fn dispatcher_index(high: &HighFunc, ssa: &SsaFunc) -> Option<usize> 
 }
 
 fn state_slot(high: &HighFunc, defs: &Defs, cases: &[BlockId]) -> Option<i64> {
-    let mut const_only: FxHashMap<i64, FxHashSet<u64>> = FxHashMap::default();
-    let mut mixed: FxHashSet<i64> = FxHashSet::default();
+    let mut const_only: ImageHashMap<i64, ImageHashSet<u64>> = ImageHashMap::default();
+    let mut mixed: ImageHashSet<i64> = ImageHashSet::default();
     for &id in cases {
         let Some(b) = high_util::block(high, defs, id) else { continue };
-        let mut last: FxHashMap<i64, Option<u64>> = FxHashMap::default();
+        let mut last: ImageHashMap<i64, Option<u64>> = ImageHashMap::default();
         for s in &b.stmts {
             let Some((off, val)) = frame_store(high, defs, s) else { continue };
             match last.get_mut(&off) {
@@ -564,7 +564,7 @@ fn table_map(
     states: &[u64],
     code: Option<&dyn CodeSource>,
     w: &mut Work,
-) -> Result<(FxHashMap<u64, BlockId>, Vec<validate::Range>), &'static str> {
+) -> Result<(ImageHashMap<u64, BlockId>, Vec<validate::Range>), &'static str> {
     const NOT_PROVEN: &str = "state-to-case table not proven";
     let code = code.ok_or(NOT_PROVEN)?;
     let disp = &high.blocks[disp_i];
@@ -584,9 +584,10 @@ fn table_map(
         let leaf = |e: ExprId| (e == index).then_some(s);
         high_util::eval_exact(high, load_addr, defs, &leaf, w)
     };
-    let by_start: FxHashMap<u64, BlockId> = high.blocks.iter().map(|b| (b.start, b.id)).collect();
+    let by_start: ImageHashMap<u64, BlockId> =
+        high.blocks.iter().map(|b| (b.start, b.id)).collect();
     let case_set: FxHashSet<BlockId> = cases.iter().copied().collect();
-    let mut map = FxHashMap::default();
+    let mut map = ImageHashMap::default();
     for &s in states {
         let slot = slot_of(s, w).ok_or(NOT_PROVEN)?;
         let raw = read_u32(code, slot).ok_or(NOT_PROVEN)?;
@@ -643,12 +644,12 @@ fn jump_load(high: &HighFunc, defs: &Defs, val: ExprId) -> Option<(ExprId, Optio
 
 fn walk_chain(
     init: u64,
-    by_state: &FxHashMap<u64, BlockId>,
+    by_state: &ImageHashMap<u64, BlockId>,
     next: &FxHashMap<BlockId, u64>,
     exits: &FxHashSet<BlockId>,
 ) -> Option<Vec<BlockId>> {
     let mut chain = Vec::new();
-    let mut seen = FxHashSet::default();
+    let mut seen = ImageHashSet::default();
     let mut cur = init;
     loop {
         if !seen.insert(cur) {

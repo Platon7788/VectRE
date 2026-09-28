@@ -14,7 +14,7 @@
 
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
-use vect_ir::{Location, OpCode, Operand, Origin, SsaFunc, SsaOp, ValueId};
+use vect_ir::{ImageHashMap, Location, OpCode, Operand, Origin, SsaFunc, SsaOp, ValueId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flag {
@@ -175,7 +175,7 @@ fn flag_sources(f: &SsaFunc) -> FxHashMap<ValueId, (Flag, Cmp)> {
     // разные значения одной формулы. Такие операнды сравниваются по
     // формуле: тот же полный регистр, то же смещение, та же ширина.
     let mut subs: FxHashMap<ValueId, Cmp> = FxHashMap::default();
-    let mut subs_at: FxHashMap<u64, Vec<Cmp>> = FxHashMap::default();
+    let mut subs_at: ImageHashMap<u64, Vec<Cmp>> = ImageHashMap::default();
     let mut piece_of: FxHashMap<ValueId, (ValueId, u64, u16)> = FxHashMap::default();
     for b in &f.blocks {
         for op in &b.ops {

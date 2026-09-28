@@ -33,7 +33,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use vect_decomp::high::{ExprId, ExprKind, HighBlock, HighFunc, Stmt, VarId};
 use vect_decomp::{Exhausted, Meter};
-use vect_ir::{BlockId, OpCode};
+use vect_ir::{BlockId, ImageHashSet, OpCode};
 
 /// Глубина рекурсивного обхода выражения.
 pub(crate) const MAX_DEPTH: u32 = 96;
@@ -955,7 +955,7 @@ pub(crate) fn through_slot_copies(
         e: ExprId,
         pred: &mut dyn FnMut(ExprId) -> bool,
         depth: u32,
-        seen: &mut FxHashSet<i64>,
+        seen: &mut ImageHashSet<i64>,
     ) -> bool {
         if pred(e) {
             return true;
@@ -972,5 +972,5 @@ pub(crate) fn through_slot_copies(
         let writes = slot_writes(high, o);
         !writes.is_empty() && writes.iter().all(|&w| go(high, defs, w, pred, depth + 1, seen))
     }
-    go(high, defs, e, pred, 0, &mut FxHashSet::default())
+    go(high, defs, e, pred, 0, &mut ImageHashSet::default())
 }
