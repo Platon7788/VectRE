@@ -120,11 +120,53 @@ pub fn build_structure(
     // `Return { None }` (`Left(0)`). `structure_block` already emits Return
     // when the terminator is `Stmt::Return`.
     b.st.root = Some(root);
+    // Инвариант: у каждого `goto` дерева метка стоит на регионе в дереве.
+    // Иначе C ссылается на метку, которой нет, а исполнение дерева уходит
+    // мимо — сказать, а не молчать.
+    if let Some(l) = dangling_goto(&b.st) {
+        let addr = high.block(entry).map_or(0, |bl| bl.start);
+        b.push_diagnostic(Diagnostic {
+            kind: DiagnosticKind::Refusal,
+            addr,
+            message: format!("структурирование: goto L_{} — метки нет в дереве", l.0),
+        });
+    }
     if b.diagnostics.is_empty() {
         Partial::complete(b.st)
     } else {
         Partial { value: b.st, done: false, diagnostics: b.diagnostics }
     }
+}
+
+/// Первая метка `goto` дерева, которой нет или чей регион не в дереве
+/// (регионы — DAG, обход от корня с памятью).
+fn dangling_goto(st: &Structured) -> Option<Label> {
+    let root = st.root?;
+    let mut inside: FxHashSet<RegionId> = FxHashSet::default();
+    let mut gotos: Vec<Label> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !inside.insert(id) {
+            continue;
+        }
+        match st.region(id) {
+            Region::Goto(l) => gotos.push(*l),
+            Region::Seq(xs) => stack.extend(xs.iter().copied()),
+            Region::If { then, els, .. } => {
+                stack.push(*then);
+                stack.extend(*els);
+            }
+            Region::While { body, .. }
+            | Region::DoWhile { body, .. }
+            | Region::For { body, .. } => stack.push(*body),
+            Region::Switch { cases, default, .. } => {
+                stack.extend(cases.iter().map(|c| c.1));
+                stack.extend(*default);
+            }
+            _ => {}
+        }
+    }
+    gotos.into_iter().find(|l| st.labels.get(l).is_none_or(|r| !inside.contains(r)))
 }
 
 /// Каждый не-терминальный [`Stmt`] High ровно один раз в дереве: в [`Region::Leaf`]
@@ -522,6 +564,13 @@ struct LoopCtx {
     after: Option<BlockId>,
 }
 
+impl LoopCtx {
+    /// Копия хвоста кончается здесь: `continue` или `break` этого цикла.
+    fn ends_copy(&self, b: BlockId) -> bool {
+        b == self.header || Some(b) == self.after
+    }
+}
+
 enum LoopKind {
     While { cond: ExprId, inverted: bool, body: BlockId },
     DoWhile { cond: ExprId, inverted: bool },
@@ -593,13 +642,50 @@ struct Builder<'a> {
     depth: u32,
     /// Предел [`MAX_STRUCTURE_DEPTH`] уже назван в диагностиках.
     depth_capped: bool,
-    /// Сколько ещё операторов High можно разобрать повторно — копией хвоста
-    /// уже разобранного блока (см. [`dup_budget`]). Исчерпан — повторный
-    /// вход в разобранный блок становится `goto` на его метку.
+    /// Сколько ещё операторов High можно напечатать копиями малых хвостов
+    /// (страховка, [`dup_budget`]). Исчерпан — копия становится `goto`.
     dup_left: u64,
-    /// Регион цикла по его заголовку (первый разбор) — цель `goto`, когда
-    /// повторный вход в цикл упирается в [`dup_budget`].
+    /// Регион цикла по его заголовку (первый разбор) — цель `goto` при
+    /// повторном входе в цикл: циклы не копируются.
     loop_regions: FxHashMap<BlockId, RegionId>,
+    /// Метка региона цикла, когда метка заголовка уже занята регионом
+    /// внутри тела (заголовок `do`/`for (;;)` разобран как блок тела).
+    loop_labels: FxHashMap<BlockId, Label>,
+    /// Следующая свободная метка вне номеров блоков.
+    next_label: u32,
+    /// Точки слияния `if`/`switch`, чьи руки строятся сейчас, → цикл, в
+    /// теле которого стоит конструкция. Рука, дошедшая до такой точки в том
+    /// же цикле, — пустая: продолжение за конструкцией строится один раз
+    /// ([`Self::arm_stopped`]).
+    joins: FxHashMap<BlockId, (Option<usize>, u32)>,
+    /// Глубина рук-ранних выходов ([`Self::early_edge`]), которые строятся
+    /// сейчас. Точка слияния из [`Self::joins`] пуста для руки только на
+    /// той глубине, где её завели: ранний выход в малый хвост доходит до
+    /// общего `return`, который может быть точкой слияния объемлющего `if`,
+    /// но в продолжение за ним он не падает.
+    early_depth: u32,
+    /// Строится побочный выход из цикла ([`Self::enclosing_goto`]) — регион
+    /// на месте руки внутреннего цикла без его контекста. Пустой конец
+    /// такого региона продолжил бы тело внутреннего цикла, поэтому блок из
+    /// `stop` там — `goto` или разбор на месте ([`Self::stop_fallthrough`]).
+    side: u32,
+    /// Заголовки циклов, чьё дерево строится сейчас ([`Self::structure_loop`]).
+    /// Вход в такой заголовок не из его тела — `goto` на заголовок, а не
+    /// второй разбор цикла внутри самого себя.
+    building_loops: FxHashSet<BlockId>,
+    /// Продолжения циклов, чьё дерево строится сейчас (`after` или выход
+    /// латча), со счётчиком: их строит сам цикл, `goto` на них не повиснет.
+    loop_conts: FxHashMap<BlockId, u32>,
+    /// Цикл (индекс; `None` — вне цикла), в теле которого строятся руки
+    /// `switch`, — стек по вложенности `switch`. `break` в руке выходит из
+    /// `switch`, а не из цикла ([`Self::loop_jump`]).
+    switch_loops: Vec<Option<usize>>,
+    /// Малые хвосты ([`small_tails`]): ранние выходы постдоминирования.
+    small: FxHashMap<BlockId, u32>,
+    /// Частные хвосты ([`private_regions`]): ранние выходы тоже.
+    private: FxHashMap<BlockId, u32>,
+    /// Рёбра выхода из цикла — не ранние выходы ([`Early`]).
+    loop_exits: FxHashSet<(BlockId, BlockId)>,
     /// Определения переменных — лениво.
     var_defs: std::cell::OnceCell<crate::dispatcher::Defs>,
     /// Класс диспетчера по голове `switch` — см. [`Self::dispatcher_kind`].
@@ -636,7 +722,25 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        let (ipdom, doomed) = postdoms(high, &overlay);
+        let small = small_tails(high, &overlay);
+        let private = private_regions(high, &overlay);
+        // Рёбра выхода из цикла ранним выходом не бывают: без такого ребра
+        // из латча у цикла пропадал естественный выход, и постдоминатором
+        // первой развилки тела становилась другая её рука (lua x64-O2
+        // `str_format`: `if (c == '%')` сходился на разборе формата).
+        let mut loop_exits: FxHashSet<(BlockId, BlockId)> = FxHashSet::default();
+        for lp in &loops {
+            for &n in &lp.nodes {
+                for &s in overlay.succs(n) {
+                    if !lp.nodes.contains(&s) {
+                        loop_exits.insert((n, s));
+                    }
+                }
+            }
+        }
+        let early = Early { small: &small, private: &private, loop_exits: &loop_exits };
+        let (ipdom, doomed) = postdoms(high, &overlay, &early);
+        let next_label = high.blocks.iter().map(|b| b.id.index() as u32 + 1).max().unwrap_or(0);
         Builder {
             high,
             overlay,
@@ -658,6 +762,17 @@ impl<'a> Builder<'a> {
             depth_capped: false,
             dup_left: dup_budget(high),
             loop_regions: FxHashMap::default(),
+            loop_labels: FxHashMap::default(),
+            next_label,
+            joins: FxHashMap::default(),
+            early_depth: 0,
+            side: 0,
+            building_loops: FxHashSet::default(),
+            loop_conts: FxHashMap::default(),
+            switch_loops: Vec::new(),
+            small,
+            private,
+            loop_exits,
             var_defs: std::cell::OnceCell::new(),
             dispatch_memo: FxHashMap::default(),
             ssa_view: std::cell::OnceCell::new(),
@@ -709,26 +824,152 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Повторный вход в уже разобранный блок или цикл `id` копирует его
-    /// хвост. Копии малых хвостов (эпилог, `return`) читаются лучше `goto`,
-    /// но без предела ветви без общего продолжения копировали хвосты до
-    /// исчерпания бюджета операций: kernel32 `0x1800066c0` печатал 3,3 ГБ C,
-    /// а UI держал такие тексты в снимках (RV-F4). В пределах
-    /// [`dup_budget`] — `None` (копировать, `cost` операторов списано);
-    /// сверх — `goto` на метку первого разбора (у цикла — на его регион).
-    fn dup_goto(&mut self, id: BlockId, cost: u64) -> Option<RegionId> {
-        let cost = cost.max(1);
-        if self.dup_left >= cost {
-            self.dup_left -= cost;
+    /// Политика копий (RV-H H2). Повторный вход в уже разобранный блок
+    /// `id` копирует его хвост только если хвост малый ([`small_tails`]:
+    /// без цикла, до выхода или вызова, который не возвращается, не больше
+    /// [`SMALL_TAIL_STMTS`] операторов и [`SMALL_TAIL_CALLS`] вызовов) и
+    /// страховка [`dup_budget`] не исчерпана; цена списывается. Иначе —
+    /// `false`: вход становится `goto` на метку **первого** разбора. Так
+    /// печатают Hex-Rays (копия эпилога/`return`, иначе `goto LABEL_n`) и
+    /// Ghidra (копия только тривиального `return`). Прежний бюджет «первым
+    /// пришёл» копировал большие хвосты у корня и ставил `goto` малым
+    /// ниже: kernel32 `0x1800066c0` печатал 88 МБ C.
+    fn may_copy(&mut self, cost: Option<u32>) -> bool {
+        let Some(cost) = cost else { return false };
+        let cost = u64::from(cost).max(1);
+        if self.dup_left < cost {
+            return false;
+        }
+        self.dup_left -= cost;
+        true
+    }
+
+    /// Цена копии разбора с `id` до `stop` ([`Self::may_copy`]): операторы
+    /// и вызовы блоков, которые разбор пройдёт, как у дерева (общий
+    /// преемник двух рук — дважды). Блок из `stop` (кроме самого `id`) —
+    /// конец копии: там продолжает объемлющий разбор. `None` — не малый:
+    /// дальше [`SMALL_TAIL_STMTS`]/[`SMALL_TAIL_CALLS`], заголовок цикла
+    /// (циклы не копируются) или больше [`COPY_WALK`] шагов обхода.
+    fn copy_cost(
+        &self,
+        id: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> Option<u32> {
+        let mut stack = vec![id];
+        let (mut stmts, mut calls, mut steps) = (0u32, 0u32, 0u32);
+        while let Some(b) = stack.pop() {
+            steps += 1;
+            if steps > COPY_WALK {
+                return None;
+            }
+            if b != id && (stop.contains(&b) || ctx.is_some_and(|c| c.ends_copy(b))) {
+                continue;
+            }
+            if self.innermost.get(&b).is_some_and(|&li| self.loops[li].header == b) {
+                return None;
+            }
+            let (s, c) = block_cost(self.high, b);
+            stmts = stmts.saturating_add(s);
+            calls = calls.saturating_add(c);
+            if stmts > SMALL_TAIL_STMTS || calls > SMALL_TAIL_CALLS {
+                return None;
+            }
+            stack.extend(self.overlay.succs(b).iter().copied());
+        }
+        Some(stmts)
+    }
+
+    /// Цена повтора готового региона `r` ([`Self::may_copy`]): операторы и
+    /// вызовы его листьев в печати. `None` — не малый или в нём цикл либо
+    /// `switch` (такое не повторяется).
+    fn region_cost(&self, r: RegionId) -> Option<u32> {
+        let mut stack = vec![r];
+        let (mut stmts, mut calls, mut steps) = (0u32, 0u32, 0u32);
+        while let Some(id) = stack.pop() {
+            steps += 1;
+            if steps > COPY_WALK {
+                return None;
+            }
+            match self.st.region(id) {
+                Region::Seq(xs) => stack.extend(xs.iter().copied()),
+                Region::If { then, els, .. } => {
+                    stack.push(*then);
+                    stack.extend(*els);
+                }
+                Region::Leaf(b) => {
+                    let (s, c) = block_cost(self.high, *b);
+                    stmts = stmts.saturating_add(s);
+                    calls = calls.saturating_add(c);
+                    if stmts > SMALL_TAIL_STMTS || calls > SMALL_TAIL_CALLS {
+                        return None;
+                    }
+                }
+                Region::While { .. }
+                | Region::DoWhile { .. }
+                | Region::For { .. }
+                | Region::Switch { .. }
+                | Region::Opaque { .. } => return None,
+                Region::Break
+                | Region::Continue
+                | Region::Return { .. }
+                | Region::JumpInd { .. }
+                | Region::Goto(_) => {}
+            }
+        }
+        Some(stmts)
+    }
+
+    /// Метка первого разбора `id`, если вход повторный и копия не
+    /// разрешена ([`Self::may_copy`] по [`Self::copy_cost`] до `stop`):
+    /// готовый `goto`. `None` — первый вход или разрешённая копия.
+    fn reenter(
+        &mut self,
+        id: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> Option<RegionId> {
+        let label = Self::label(id);
+        if !self.seen.contains(&id) || !self.st.labels.contains_key(&label) {
             return None;
         }
-        self.dup_left = 0;
-        let label = Self::label(id);
-        if !self.st.labels.contains_key(&label) {
-            let r = *self.loop_regions.get(&id)?;
-            self.st.labels.insert(label, r);
+        let cost = self.copy_cost(id, stop, ctx);
+        if self.may_copy(cost) {
+            return None;
         }
         Some(self.intern(Region::Goto(label)))
+    }
+
+    /// Метка блока `id` на регион `r` — только если метки ещё нет: `goto`
+    /// ведёт к первому разбору, а не к последней копии.
+    fn set_label(&mut self, id: BlockId, r: RegionId) {
+        self.st.labels.entry(Self::label(id)).or_insert(r);
+    }
+
+    /// `goto` на регион цикла с заголовком `header` (циклы не копируются).
+    /// Метка заголовка может быть уже занята регионом внутри тела (заголовок
+    /// `do`/`for (;;)` разобран блоком тела) — тогда у цикла своя метка вне
+    /// номеров блоков: `goto` в тело не повторял бы цикл.
+    fn loop_goto(&mut self, header: BlockId, r: RegionId) -> RegionId {
+        let own = Self::label(header);
+        let label = match self.st.labels.get(&own) {
+            None => {
+                self.st.labels.insert(own, r);
+                own
+            }
+            Some(&x) if x == r => own,
+            Some(_) => match self.loop_labels.get(&header) {
+                Some(&l) => l,
+                None => {
+                    let l = Label(self.next_label);
+                    self.next_label += 1;
+                    self.st.labels.insert(l, r);
+                    self.loop_labels.insert(header, l);
+                    l
+                }
+            },
+        };
+        self.intern(Region::Goto(label))
     }
 
     fn intern(&mut self, r: Region) -> RegionId {
@@ -783,6 +1024,13 @@ impl<'a> Builder<'a> {
             return LoopKind::Irreducible;
         }
         let header = lp.header;
+        // Заголовок — охрана диапазона таблицы переходов (`for (;;) switch`
+        // с `default` вон из цикла; сырой диспетчер `trap_flatten`/`trap_vm`
+        // до деобфускатора): тело цикла — `switch` самого заголовка, а не
+        // `while (охрана) { goto *таблица; }` с руками вне дерева (RV-H H1c).
+        if self.ktrue().is_some() && self.discover_table_switch(header).is_some() {
+            return LoopKind::Infinite;
+        }
         let hs: Vec<BlockId> = self.overlay.succs(header).to_vec();
         let inside: Vec<BlockId> = hs.iter().copied().filter(|s| self.in_loop(li, *s)).collect();
         let outside: Vec<BlockId> = hs.iter().copied().filter(|s| !self.in_loop(li, *s)).collect();
@@ -975,7 +1223,7 @@ impl<'a> Builder<'a> {
         ctx: Option<LoopCtx>,
     ) -> RegionId {
         if stop.contains(&id) {
-            return self.stopped_exit(id);
+            return self.stopped_exit(id, stop, ctx);
         }
         if self.depth > MAX_STRUCTURE_DEPTH {
             // Хвост с `id` не разобран: в дереве он — Opaque, а блоки за ним
@@ -998,7 +1246,7 @@ impl<'a> Builder<'a> {
                 blocks: vec![id],
                 reason: DiagnosticKind::BudgetExhausted,
             });
-            self.st.labels.insert(Self::label(id), rid);
+            self.set_label(id, rid);
             return rid;
         }
         self.depth += 1;
@@ -1030,7 +1278,7 @@ impl<'a> Builder<'a> {
             r = match f {
                 Fin::Seq(parts) => self.seq(parts.into_iter().chain([r])),
                 Fin::Block(id) => {
-                    self.st.labels.insert(Self::label(id), r);
+                    self.set_label(id, r);
                     self.in_progress.remove(&id);
                     r
                 }
@@ -1077,7 +1325,7 @@ impl<'a> Builder<'a> {
         pending: &mut Vec<Fin>,
     ) -> Step {
         if stop.contains(&id) {
-            return Step::Done(self.stopped_exit(id));
+            return Step::Done(self.stopped_exit(id, stop, ctx));
         }
         if let Some(li) = self.innermost.get(&id).copied()
             && self.loops[li].header == id
@@ -1088,20 +1336,18 @@ impl<'a> Builder<'a> {
             let table_dispatcher = matches!(terminator(self.block(id)), Some(Stmt::JumpInd { .. }))
                 && self.discover_switch(id).is_some();
             if !table_dispatcher {
-                if self.loop_regions.contains_key(&id) {
-                    let cost = self.loops[li]
-                        .nodes
-                        .iter()
-                        .map(|&n| self.block(n).stmts.len() as u64)
-                        .sum();
-                    if let Some(r) = self.dup_goto(id, cost) {
-                        return Step::Done(r);
-                    }
+                if let Some(&r) = self.loop_regions.get(&id) {
+                    return Step::Done(self.loop_goto(id, r));
+                }
+                if self.building_loops.contains(&id) {
+                    // `continue` объемлющего цикла из вложенного: в C только
+                    // `goto`. Метку заголовка ставит сам цикл, когда готов.
+                    return Step::Done(self.intern(Region::Goto(Self::label(id))));
                 }
                 return self.structure_loop(li, stop, ctx, pending);
             }
         }
-        match self.enter_block(id) {
+        match self.enter_block(id, stop, ctx) {
             Some(r) => Step::Done(r),
             None => {
                 pending.push(Fin::Block(id));
@@ -1113,18 +1359,20 @@ impl<'a> Builder<'a> {
     /// Вход в блок: выход функции, `goto` на блок в работе или Opaque по
     /// бюджету — готовый регион; `None` — блок взят в работу (`in_progress`),
     /// метку и снятие `in_progress` сделает [`Fin::Block`].
-    fn enter_block(&mut self, id: BlockId) -> Option<RegionId> {
-        if let Some(r) = self.emit_exit(id) {
-            return Some(r);
-        }
+    fn enter_block(
+        &mut self,
+        id: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> Option<RegionId> {
         if self.in_progress.contains(&id) {
             return Some(self.intern(Region::Goto(Self::label(id))));
         }
-        if self.seen.contains(&id) && self.st.labels.contains_key(&Self::label(id)) {
-            let cost = self.block(id).stmts.len() as u64;
-            if let Some(r) = self.dup_goto(id, cost) {
-                return Some(r);
-            }
+        if let Some(r) = self.reenter(id, stop, ctx) {
+            return Some(r);
+        }
+        if let Some(r) = self.emit_exit(id) {
+            return Some(r);
         }
         self.in_progress.insert(id);
         self.seen.insert(id);
@@ -1134,7 +1382,7 @@ impl<'a> Builder<'a> {
                 blocks: vec![id],
                 reason: DiagnosticKind::BudgetExhausted,
             });
-            self.st.labels.insert(Self::label(id), rid);
+            self.set_label(id, rid);
             self.in_progress.remove(&id);
             return Some(rid);
         }
@@ -1150,7 +1398,12 @@ impl<'a> Builder<'a> {
     ) -> Step {
         let header = self.loops[li].header;
         self.seen.insert(header);
+        self.building_loops.insert(header);
         let after = self.loop_after(li);
+        let cont = after.or_else(|| self.latch_exit(li));
+        if let Some(c) = cont {
+            *self.loop_conts.entry(c).or_default() += 1;
+        }
         let ctx = LoopCtx { idx: li, header, after };
         let kind = self.classify(li);
         let loop_r = match kind {
@@ -1209,12 +1462,30 @@ impl<'a> Builder<'a> {
                 None => self.structure_cfg(header, stop, outer),
             },
         };
+        self.building_loops.remove(&header);
+        if let Some(c) = cont
+            && let Some(n) = self.loop_conts.get_mut(&c)
+        {
+            *n -= 1;
+            if *n == 0 {
+                self.loop_conts.remove(&c);
+            }
+        }
         self.loop_regions.entry(header).or_insert(loop_r);
+        // Цель `goto` из вложенного цикла ([`Self::step_from`]): у `do`/`for
+        // (;;)` метку уже дал разбор тела с заголовка, у `while` — цикл.
+        self.set_label(header, loop_r);
         let after = after.or_else(|| self.latch_exit(li));
         match after {
             Some(a) => {
+                // Продолжение за циклом — как рука в `a`: `a` может быть
+                // выходом и объемлющего цикла (`continue`/`break` его, побочный
+                // выход). Прежде `Tail::From` делал такой блок из `stop`
+                // пустым — внутренний `break` падал в чужой код тела внешнего
+                // цикла, а сам выход в дерево не попадал (kernel32
+                // `0x1800392a0`: `goto L_4` без метки).
                 pending.push(Fin::Seq(smallvec::smallvec![loop_r]));
-                Step::Tail(Tail::From(a))
+                Step::Tail(Tail::Arm(a))
             }
             None => {
                 let rest = self.intern(Region::Seq(Vec::new()));
@@ -1230,9 +1501,9 @@ impl<'a> Builder<'a> {
         ctx: Option<LoopCtx>,
     ) -> RegionId {
         if stop.contains(&id) {
-            return self.stopped_exit(id);
+            return self.stopped_exit(id, stop, ctx);
         }
-        if let Some(r) = self.enter_block(id) {
+        if let Some(r) = self.enter_block(id, stop, ctx) {
             return r;
         }
         let mut pending = vec![Fin::Block(id)];
@@ -1331,9 +1602,13 @@ impl<'a> Builder<'a> {
         let mut arm_stop = stop.clone();
         if let Some(j) = join {
             arm_stop.insert(j);
+            self.joins.insert(j, (ctx.map(|c| c.idx), self.early_depth));
         }
-        let then_r = self.arm(taken, &arm_stop, ctx);
-        let els_r = self.arm(fall, &arm_stop, ctx);
+        let then_r = self.early_arm(id, taken, &arm_stop, ctx);
+        let els_r = self.early_arm(id, fall, &arm_stop, ctx);
+        if let Some(j) = join {
+            self.joins.remove(&j);
+        }
         let els = if self.is_nop(els_r) { None } else { Some(els_r) };
         let iff = self.intern(Region::If { cond, then: then_r, els });
         self.finish_ctrl(Some(leaf), iff, join, stop, pending)
@@ -1393,6 +1668,50 @@ impl<'a> Builder<'a> {
         Some(j)
     }
 
+    /// Рука развилки `from` в `target`: ранний выход ([`Self::early_edge`])
+    /// строится на следующей глубине [`Self::early_depth`].
+    fn early_arm(
+        &mut self,
+        from: BlockId,
+        target: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        if !self.early_edge(from, target) {
+            return self.arm(target, stop, ctx);
+        }
+        self.early_depth += 1;
+        let r = self.arm(target, stop, ctx);
+        self.early_depth -= 1;
+        r
+    }
+
+    /// Рука `switch` в `body`: ранний выход ([`Self::early_edge`]) из звена
+    /// цепочки (головы, блока таблицы, сравнения), что ведёт в `body`, —
+    /// на следующей глубине, как рука `if` ([`Self::early_arm`]).
+    fn switch_arm(
+        &mut self,
+        chain: &[BlockId],
+        body: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        let from = chain.iter().copied().find(|&c| self.overlay.succs(c).contains(&body));
+        match from {
+            Some(from) => self.early_arm(from, body, stop, ctx),
+            None => self.arm(body, stop, ctx),
+        }
+    }
+
+    /// Ребро `from → target` — ранний выход постдоминирования ([`postdoms`]):
+    /// `target` — малый или частный хвост, а у `from` есть рука, которая им
+    /// не является (или частная с бо́льшим хвостом).
+    fn early_edge(&self, from: BlockId, target: BlockId) -> bool {
+        let early =
+            Early { small: &self.small, private: &self.private, loop_exits: &self.loop_exits };
+        !early.succs(from, self.overlay.succs(from)).contains(&target)
+    }
+
     fn arm(
         &mut self,
         target: BlockId,
@@ -1408,20 +1727,38 @@ impl<'a> Builder<'a> {
         self.structure_from(target, stop, ctx)
     }
 
-    /// Рука в блок из `stop`: переиспользовать уже выходящий регион, выход
-    /// функции, `goto` за объемлющий цикл или пусто.
+    /// Рука в блок из `stop`: точка слияния объемлющей конструкции того же
+    /// цикла — пусто (продолжение за конструкцией); иначе переиспользовать
+    /// уже выходящий регион, выход функции, `goto` за объемлющий цикл или
+    /// пусто. Раньше рука в точку слияния, которая сама — выход (`return`),
+    /// строила его копию, а за конструкцией он строился ещё раз: `if (c) {
+    /// …; return x; } else { …; return x; } return x;` (RV-H H2).
     fn arm_stopped(
         &mut self,
         target: BlockId,
         stop: &FxHashSet<BlockId>,
         ctx: Option<LoopCtx>,
     ) -> RegionId {
-        if let Some(&rid) = self.st.labels.get(&Self::label(target))
-            && region_stops(&self.st, rid)
-        {
-            return rid;
+        if self.is_join_here(target, ctx) {
+            return self.intern(Region::Seq(Vec::new()));
+        }
+        if let Some(r) = self.reuse_stopping(target) {
+            return r;
         }
         if let Some(r) = self.emit_exit(target) {
+            return r;
+        }
+        // Малый хвост — ранний выход ([`postdoms`]): каждый его путь кончается
+        // выходом, продолжения за рукой у него нет. Пустая рука упала бы в
+        // продолжение конструкции (`switch`: тело `default` в `stop`, а рука
+        // в него — ранний выход развилки), поэтому хвост строится здесь —
+        // первый раз или копией по политике копий.
+        if self.small.contains_key(&target) {
+            let mut inner = stop.clone();
+            inner.remove(&target);
+            self.early_depth += 1;
+            let r = self.structure_from(target, &inner, ctx);
+            self.early_depth -= 1;
             return r;
         }
         if let Some(ctx) = ctx
@@ -1429,20 +1766,66 @@ impl<'a> Builder<'a> {
         {
             return self.enclosing_goto(target, stop, ctx);
         }
-        self.intern(Region::Seq(Vec::new()))
+        self.stop_fallthrough(target, stop)
+    }
+
+    /// Пустой регион для блока из `stop`: продолжение за конструкцией. Внутри
+    /// побочного выхода ([`Self::side`]) продолжения нет: продолжение
+    /// конструкции или цикла, которое строится сейчас (его построят и
+    /// пометят), — `goto`; прочий блок (выход цикла не в `after`, тело руки
+    /// `switch`) — строится здесь же: `goto` на него повис бы без метки.
+    fn stop_fallthrough(&mut self, target: BlockId, stop: &FxHashSet<BlockId>) -> RegionId {
+        if self.side == 0 {
+            return self.intern(Region::Seq(Vec::new()));
+        }
+        if self.joins.contains_key(&target) || self.loop_conts.contains_key(&target) {
+            return self.intern(Region::Goto(Self::label(target)));
+        }
+        let mut inner = stop.clone();
+        inner.remove(&target);
+        self.structure_from(target, &inner, None)
+    }
+
+    /// Блок из `stop`, уже разобранный регионом, который не продолжается
+    /// (`return`, `break`, `continue`, `goto` в конце): этот регион ещё раз,
+    /// если хвост малый ([`Self::may_copy`]), иначе `goto` на него. Регион
+    /// повторяется в печати целиком — это копия, как и разбор заново.
+    fn reuse_stopping(&mut self, target: BlockId) -> Option<RegionId> {
+        let label = Self::label(target);
+        let rid = *self.st.labels.get(&label)?;
+        if !region_stops(&self.st, rid) {
+            return None;
+        }
+        let cost = self.region_cost(rid);
+        if self.may_copy(cost) {
+            return Some(rid);
+        }
+        Some(self.intern(Region::Goto(label)))
     }
 
     /// Stop-set target: `Return`/`leave` instead of empty Seq (`Exit` vs High `Left`).
-    fn stopped_exit(&mut self, target: BlockId) -> RegionId {
-        if let Some(&rid) = self.st.labels.get(&Self::label(target))
-            && region_stops(&self.st, rid)
-        {
-            return rid;
+    fn stopped_exit(
+        &mut self,
+        target: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        if self.is_join_here(target, ctx) {
+            return self.intern(Region::Seq(Vec::new()));
+        }
+        if let Some(r) = self.reuse_stopping(target) {
+            return r;
         }
         if let Some(r) = self.emit_exit(target) {
             return r;
         }
-        self.intern(Region::Seq(Vec::new()))
+        self.stop_fallthrough(target, stop)
+    }
+
+    /// `target` — точка слияния конструкции, чьи руки строятся сейчас, в
+    /// том же цикле и на той же глубине ранних выходов ([`Self::joins`]).
+    fn is_join_here(&self, target: BlockId, ctx: Option<LoopCtx>) -> bool {
+        self.joins.get(&target) == Some(&(ctx.map(|c| c.idx), self.early_depth))
     }
 
     fn emit_exit(&mut self, id: BlockId) -> Option<RegionId> {
@@ -1478,7 +1861,7 @@ impl<'a> Builder<'a> {
             _ => return None,
         };
         self.seen.insert(id);
-        self.st.labels.insert(Self::label(id), r);
+        self.set_label(id, r);
         Some(r)
     }
 
@@ -1518,17 +1901,31 @@ impl<'a> Builder<'a> {
             if self.doomed.contains(&target)
                 && let Some(&rid) = self.st.labels.get(&Self::label(target))
                 && self_contained(&self.st, rid)
+                && {
+                    let cost = self.region_cost(rid);
+                    self.may_copy(cost)
+                }
             {
                 return rid;
             }
             return self.intern(Region::Goto(Self::label(target)));
         }
-        if target == self.outermost_after(ctx).unwrap_or(target) {
+        // `goto` — только на продолжение за внешним циклом: его строит сам
+        // цикл. Нет продолжения — выход строится здесь: прежде
+        // `unwrap_or(target)` делал `goto` из любого выхода цикла без
+        // `after`, и цель в дерево не попадала вовсе (lua x64-O2
+        // `0x140015610`: `goto L_22` без метки, хвост функции потерян).
+        if Some(target) == self.outermost_after(ctx) {
             return self.intern(Region::Goto(Self::label(target)));
         }
         let mut inner_stop = stop.clone();
         inner_stop.remove(&target);
-        self.structure_from(target, &inner_stop, None)
+        self.side += 1;
+        self.early_depth += 1;
+        let r = self.structure_from(target, &inner_stop, None);
+        self.early_depth -= 1;
+        self.side -= 1;
+        r
     }
 
     fn loop_jump(&mut self, target: BlockId, ctx: Option<LoopCtx>) -> Option<RegionId> {
@@ -1537,6 +1934,20 @@ impl<'a> Builder<'a> {
             return Some(self.intern(Region::Continue));
         }
         if Some(target) == ctx.after {
+            // Внутри руки `switch` этого же цикла `break` вышел бы из
+            // `switch`, и `for (;;) switch` крутился бы вечно (lua `/Od`
+            // `llex`, `suffixedexp` — RV-H H1c): выход из цикла — копия малого
+            // хвоста выхода или `goto` за цикл (метку ставит продолжение за
+            // циклом, [`Self::structure_loop`]).
+            if self.switch_loops.last() == Some(&Some(ctx.idx)) {
+                if self.small.contains_key(&target) {
+                    self.early_depth += 1;
+                    let r = self.structure_from(target, &FxHashSet::default(), None);
+                    self.early_depth -= 1;
+                    return Some(r);
+                }
+                return Some(self.intern(Region::Goto(Self::label(target))));
+            }
             return Some(self.intern(Region::Break));
         }
         None
@@ -1638,7 +2049,7 @@ impl<'a> Builder<'a> {
         if cases.is_empty() && miss_arms.is_empty() {
             return None;
         }
-        let join = self.switch_join(id, &cases, Some(default));
+        let join = self.switch_join(id, &[id, table_blk], &cases, Some(default));
         let prefixes = vec![Vec::new(); cases.len()];
         Some(SwitchShape {
             val,
@@ -1753,7 +2164,7 @@ impl<'a> Builder<'a> {
             pairs.into_iter().map(|(u, b, i)| (case(u), b, i)).collect();
         let (cases, prefixes) = coalesce_arms_prefixed(&chain, pairs);
         let default = Some(default);
-        let join = self.switch_join(id, &cases, default);
+        let join = self.switch_join(id, &chain, &cases, default);
         Some(SwitchShape {
             val,
             raw: key_cmp.raw,
@@ -1787,10 +2198,11 @@ impl<'a> Builder<'a> {
     fn switch_join(
         &self,
         head: BlockId,
+        chain: &[BlockId],
         cases: &[(SwitchArm, BlockId)],
         default: Option<BlockId>,
     ) -> Option<BlockId> {
-        if let Some(j) = self.ipdom.get(&head).copied() {
+        if let Some(j) = self.chain_ipdom(head, chain) {
             let is_arm = cases.iter().any(|&(_, b)| b == j) || default == Some(j);
             if !is_arm {
                 return Some(j);
@@ -1815,44 +2227,6 @@ impl<'a> Builder<'a> {
         self.high.blocks.iter().find(|b| b.start == addr).map(|b| b.id)
     }
 
-    /// Constructor dest: returns, unique succ is a Return epilogue, or a
-    /// fall-through chain of those. Lua dests that jump back to the dispatcher
-    /// or share a multi-succ join stay dummy `Return dest`.
-    fn is_simple_case_body(&self, body: BlockId, table: BlockId) -> bool {
-        self.case_epilogue_rec(body, table, &mut FxHashSet::default())
-    }
-
-    fn case_epilogue_rec(
-        &self,
-        mut body: BlockId,
-        table: BlockId,
-        seen: &mut FxHashSet<BlockId>,
-    ) -> bool {
-        // Цепочка единственных преемников — петлёй: её длина — вход.
-        loop {
-            if body == table || !seen.insert(body) {
-                return false;
-            }
-            let ss = self.overlay.succs(body);
-            if ss.contains(&table) {
-                return false;
-            }
-            match ss {
-                [] => return true,
-                [s] => {
-                    if matches!(
-                        terminator(self.block(*s)),
-                        Some(Stmt::Return { .. } | Stmt::JumpInd { .. })
-                    ) {
-                        return true;
-                    }
-                    body = *s;
-                }
-                _ => return false,
-            }
-        }
-    }
-
     fn is_jump_table(&self, shape: &SwitchShape) -> bool {
         if !shape.missing.is_empty() {
             return true;
@@ -1863,40 +2237,69 @@ impl<'a> Builder<'a> {
             .is_some_and(|&b| matches!(terminator(self.block(b)), Some(Stmt::JumpInd { .. })))
     }
 
-    /// CFG succs exist since G; dest blocks are High copies of SSA. Arm a
-    /// constructor dest body (returns, or unique succ is a Return epilogue /
-    /// fall-through chain of those). Dummy `Return dest` if dest is missing
-    /// from High or jumps back to the dispatcher (lua): the table's own
-    /// `JumpInd dest`. Table Assigns live on `Switch.dispatch` (eval only) —
-    /// do not seq the dispatcher leaf into the arm (C would load the
-    /// PE-absolute table).
-    fn emit_table_arm(
-        &mut self,
-        table: BlockId,
-        dest: Option<u64>,
-        stop: &FxHashSet<BlockId>,
-        ctx: Option<LoopCtx>,
-    ) -> RegionId {
-        if let Some(addr) = dest
-            && let Some(b) = self.block_at(addr)
-        {
-            let body = follow(self.high, b);
-            if self.is_simple_case_body(body, table) {
-                let mut body_stop = stop.clone();
-                body_stop.remove(&body);
-                return self.arm(body, &body_stop, ctx);
-            }
-        }
+    /// Рука таблицы, чья цель не среди блоков функции (CFG до неё не
+    /// дошёл): переход самой таблицы (`JumpInd` её блока), иначе переход по
+    /// константе цели или уход `leave`. Assigns таблицы живут на
+    /// `Switch.dispatch` (только eval) — лист диспетчера в руку не ставится
+    /// (C грузил бы абсолютную таблицу PE).
+    fn emit_table_arm(&mut self, table: BlockId, dest: u64) -> RegionId {
         match terminator(self.block(table)).cloned() {
             Some(Stmt::JumpInd { target, .. }) => self.intern(Region::JumpInd { target }),
-            _ => match dest.and_then(|a| self.const_of(a)) {
+            _ => match self.const_of(dest) {
                 Some(target) => self.intern(Region::JumpInd { target }),
-                None => match dest {
-                    Some(a) => self.leave_region(table, a),
-                    None => self.intern(Region::Return { val: None }),
-                },
+                None => self.leave_region(table, dest),
             },
         }
+    }
+
+    /// Постдоминатор головы `switch` за пределами его цепочки: с ранними
+    /// выходами ([`postdoms`]) постдоминатор звена — часто следующее звено
+    /// (рука — ранний выход), а точка слияния — постдоминатор последнего
+    /// (lua x64-Od `lua_getmetatable`: звено `== 7` печаталось за `switch`).
+    fn chain_ipdom(&self, head: BlockId, chain: &[BlockId]) -> Option<BlockId> {
+        let mut j = *self.ipdom.get(&head)?;
+        for _ in 0..=chain.len() {
+            if !chain.contains(&j) {
+                return Some(j);
+            }
+            j = *self.ipdom.get(&j)?;
+        }
+        None
+    }
+
+    /// Точка слияния `switch` по таблице: постдоминатор головы за цепочкой
+    /// ([`Self::chain_ipdom`]; `default` — ранний выход — оставляет
+    /// постдоминатором сам блок таблицы).
+    fn table_join(
+        &self,
+        head: BlockId,
+        shape: &SwitchShape,
+        ctx: Option<LoopCtx>,
+    ) -> Option<BlockId> {
+        let j = self.chain_ipdom(head, &shape.chain)?;
+        // В цикле — как у `if` ([`Self::join_of`]): заголовок и выход цикла —
+        // `continue`/`break`, блок вне цикла — не продолжение в нём.
+        if let Some(c) = ctx
+            && (c.ends_copy(j) || !self.in_loop(c.idx, j))
+        {
+            return None;
+        }
+        // Рука или `default`, ведущие прямо в точку слияния, — пустая рука
+        // (`break`) и отсутствующий `default`: охрана диапазона уходит
+        // сразу в продолжение (lua x86-O2 `markmt`: `default` и руки 7..33 —
+        // латч цикла). Звено цепочки точкой слияния не бывает.
+        (!shape.chain.contains(&j)).then_some(j)
+    }
+
+    /// Рука таблицы, которая не кончается выходом из конструкции, — с
+    /// `break`: руки таблицы в C идут подряд, и без него рука упала бы в
+    /// следующую.
+    fn table_break(&mut self, arm: RegionId) -> RegionId {
+        if region_stops(&self.st, arm) {
+            return arm;
+        }
+        let br = self.intern(Region::Break);
+        self.seq([arm, br])
     }
 
     fn emit_switch(
@@ -1915,15 +2318,16 @@ impl<'a> Builder<'a> {
             }
         }
         let jump_table = self.is_jump_table(&shape);
-        // Dest bodies are armed; ipdom/join of those dests can sit inside
-        // default (B4 of match_class / collectgarbage) and arm_stop would
-        // empty that then-arm. Keep join out of the stop set.
         if jump_table {
+            shape.join = self.table_join(id, &shape, ctx);
+        }
+        if shape.join.is_some_and(|j| stop.contains(&j)) {
             shape.join = None;
         }
         let mut arm_stop = stop.clone();
         if let Some(j) = shape.join {
             arm_stop.insert(j);
+            self.joins.insert(j, (ctx.map(|c| c.idx), self.early_depth));
         }
         if !jump_table {
             for &(_, b) in &shape.cases {
@@ -1934,6 +2338,7 @@ impl<'a> Builder<'a> {
             }
         }
         let table = shape.chain.get(1).copied().unwrap_or(id);
+        self.switch_loops.push(ctx.map(|c| c.idx));
         let mut cases: Vec<(SwitchArm, RegionId)> = Vec::new();
         // Arms whose body falls into the default body (no join after the
         // switch: the default is a dead end — a call that never returns —
@@ -1944,12 +2349,27 @@ impl<'a> Builder<'a> {
             .default
             .filter(|&d| Some(d) != shape.join && shape.cases.iter().all(|&(_, b)| b != d));
         if jump_table {
+            // Каждая рука таблицы — своё тело, как рука `if`: до точки
+            // слияния (`break`), `continue`/`break` цикла или выхода. Прежде
+            // рукой было только тело, кончающееся `return`, прочие печатались
+            // переходом таблицы `goto *v` (RV-H H1c), а продолжение за
+            // `switch` строилось в каждой руке заново (RV-H H2).
             for (arm, body) in &shape.cases {
-                let dest = self.block(*body).start;
-                cases.push((arm.clone(), self.emit_table_arm(table, Some(dest), &arm_stop, ctx)));
+                let mut body_stop = arm_stop.clone();
+                // Своё тело — из `stop` (в нём тела всех рук цепочки), но не
+                // точка слияния и не блок из внешнего `stop`: туда рука
+                // приходит, а не строит его у себя (lua x86-O2 `markmt`:
+                // латч цикла внутри руки исполнялся дважды).
+                if !stop.contains(body) && shape.join != Some(*body) {
+                    body_stop.remove(body);
+                }
+                let r = self.switch_arm(&shape.chain, *body, &body_stop, ctx);
+                let r = self.table_break(r);
+                cases.push((arm.clone(), r));
             }
+            // Цели вне найденных блоков: переход таблицы, как был.
             for (arm, dest) in std::mem::take(&mut shape.missing) {
-                cases.push((arm, self.emit_table_arm(table, Some(dest), &arm_stop, ctx)));
+                cases.push((arm, self.emit_table_arm(table, dest)));
             }
         } else {
             // Own body (no dispatch prefix). Fall-through is baked into the
@@ -1958,8 +2378,14 @@ impl<'a> Builder<'a> {
             for (i, (arm, body)) in shape.cases.iter().enumerate() {
                 let next = shape.cases.get(i + 1).map(|(_, b)| *b);
                 let mut body_stop = arm_stop.clone();
-                body_stop.remove(body);
-                let r = self.arm(*body, &body_stop, ctx);
+                // Своё тело — из `stop` (в нём тела всех рук цепочки), но не
+                // точка слияния и не блок из внешнего `stop`: туда рука
+                // приходит, а не строит его у себя (lua x86-O2 `markmt`:
+                // латч цикла внутри руки исполнялся дважды).
+                if !stop.contains(body) && shape.join != Some(*body) {
+                    body_stop.remove(body);
+                }
+                let r = self.switch_arm(&shape.chain, *body, &body_stop, ctx);
                 // `arm` on a Return in `stop` already inlined the tail; baking
                 // the next case would run that leaf twice.
                 // По выходам всего региона руки, не только её головы: рука из
@@ -2001,6 +2427,8 @@ impl<'a> Builder<'a> {
             }
         }
         let default = match shape.default {
+            // `default` — сама точка слияния: без руки, мимо `switch`.
+            Some(d) if Some(d) == shape.join => None,
             Some(d) => {
                 // Jump-table default is the bound-check `ja` body. Sharing a
                 // table arm would run the table block on that path (rcx / Stop).
@@ -2019,7 +2447,7 @@ impl<'a> Builder<'a> {
                 } else {
                     let mut ds = arm_stop.clone();
                     ds.remove(&d);
-                    let r = self.arm(d, &ds, ctx);
+                    let r = self.switch_arm(&shape.chain, d, &ds, ctx);
                     // Default that falls into a case body (lua type-switch:
                     // typeerror then the shared continuation) must bake that
                     // arm; `stop` would otherwise emit an empty Seq and Exit.
@@ -2048,6 +2476,10 @@ impl<'a> Builder<'a> {
                 let (arm, r) = cases[i].clone();
                 cases[i] = (arm, self.seq([r, dr]));
             }
+        }
+        self.switch_loops.pop();
+        if let Some(j) = shape.join {
+            self.joins.remove(&j);
         }
         let dispatch = self.dispatcher_kind(&shape);
         let table_dispatch = shape.chain.get(1).copied().filter(|&b| {
@@ -2338,6 +2770,26 @@ fn is_dead_end(high: &HighFunc, overlay: &Overlay, id: BlockId) -> bool {
         && high.block(id).is_some_and(|b| !b.stmts.iter().any(is_terminator))
 }
 
+/// Блок уходит из функции «падением» за свой конец, а не оператором
+/// выхода: преемников нет, а терминатор — не `return`, не косвенный
+/// переход, не безусловный `leave` (условный `leave` без `fall`, переход
+/// за пределы функции), и это не тупик. В дереве такой уход — конец
+/// региона, то есть продолжение того, что стоит за ним; ранним выходом
+/// ([`small_tails`], [`private_regions`]) такой хвост быть не может — рука
+/// упала бы в продолжение развилки (lua x64-O2 `adjustlocalvars`, RV-H H2).
+fn falls_off(high: &HighFunc, overlay: &Overlay, id: BlockId) -> bool {
+    overlay.succs(id).is_empty()
+        && !is_dead_end(high, overlay, id)
+        && !matches!(
+            high.block(id).and_then(terminator),
+            Some(
+                Stmt::Return { .. }
+                    | Stmt::JumpInd { .. }
+                    | Stmt::Branch { leave: Some(_), cond: None, .. }
+            )
+        )
+}
+
 /// Непосредственные постдоминаторы. Выход — виртуальный узел, в который ведут
 /// блоки выхода; тупики ([`is_dead_end`]) в него **не** ведут: путь через
 /// `error(); /* не возвращается */` не доходит до выхода, и развилка `if
@@ -2352,7 +2804,114 @@ fn is_dead_end(high: &HighFunc, overlay: &Overlay, id: BlockId) -> bool {
 /// возвращается, — выход для постдоминирования (Ghidra, SAILR). Иначе у
 /// развилки `if (a) x(); else y(); abort();` нет точки слияния, и вторая
 /// рука доходит до построенного хвоста `goto` (RV-G, ревью 24).
+///
+/// Ранние выходы (RV-H H2, [`Early`]): развилка, у которой одна рука —
+/// малый хвост до выхода ([`small_tails`]: `return 0;` с эпилогом) или
+/// частный хвост ([`private_regions`]: код, в который входят только из
+/// неё и который ни с чем не сходится), а другая — нет, для
+/// постдоминирования ведёт только в прочие руки. Иначе у цепочки `if (bad)
+/// return 0; …` точка слияния — выход функции, и продолжение строилось в
+/// каждой руке заново (lua `pmain`: 765 КБ C в копиях); с ранним выходом
+/// слияние — продолжение, а рука печатается `if (bad) { …; return 0; }`,
+/// как у Hex-Rays и Ghidra. Рёбра выхода из цикла ранними не бывают. Блок,
+/// который во втором графе к выходу не ведёт (цикл, чей единственный выход —
+/// малый хвост), берёт постдоминатор первого графа.
 fn postdoms(
+    high: &HighFunc,
+    overlay: &Overlay,
+    early_exits: &Early<'_>,
+) -> (FxHashMap<BlockId, BlockId>, FxHashSet<BlockId>) {
+    let (mut out, doomed) = postdoms_plain(high, overlay);
+    if early_exits.small.is_empty() && early_exits.private.is_empty() {
+        return (out, doomed);
+    }
+    let early = |b: BlockId| early_exits.succs(b, overlay.succs(b));
+    let mut g: DiGraph<Option<BlockId>, ()> = DiGraph::new();
+    let mut nx = FxHashMap::default();
+    for b in &high.blocks {
+        nx.insert(b.id, g.add_node(Some(b.id)));
+    }
+    let vexit = g.add_node(None);
+    for b in &high.blocks {
+        let ss = early(b.id);
+        if ss.is_empty() {
+            if overlay.succs(b.id).is_empty() && !is_dead_end(high, overlay, b.id) {
+                g.add_edge(nx[&b.id], vexit, ());
+            }
+        } else {
+            for s in ss {
+                if let Some(&t) = nx.get(&s) {
+                    g.add_edge(nx[&b.id], t, ());
+                }
+            }
+        }
+    }
+    let pdoms = simple_fast(Reversed(&g), vexit);
+    let mut alive: FxHashSet<petgraph::graph::NodeIndex> = FxHashSet::default();
+    let mut stack = vec![vexit];
+    while let Some(n) = stack.pop() {
+        if alive.insert(n) {
+            stack.extend(g.neighbors_directed(n, petgraph::Direction::Incoming));
+        }
+    }
+    for b in &high.blocks {
+        let n = nx[&b.id];
+        if doomed.contains(&b.id) || !alive.contains(&n) {
+            continue;
+        }
+        match pdoms.immediate_dominator(n).and_then(|d| g.node_weight(d).copied().flatten()) {
+            Some(id) => {
+                out.insert(b.id, id);
+            }
+            None => {
+                out.remove(&b.id);
+            }
+        }
+    }
+    (out, doomed)
+}
+
+/// Ранние выходы постдоминирования ([`postdoms`]): малые ([`small_tails`])
+/// и частные ([`private_regions`]) хвосты, кроме рёбер выхода из цикла.
+struct Early<'a> {
+    small: &'a FxHashMap<BlockId, u32>,
+    private: &'a FxHashMap<BlockId, u32>,
+    loop_exits: &'a FxHashSet<(BlockId, BlockId)>,
+}
+
+impl Early<'_> {
+    fn is_early(&self, from: BlockId, s: BlockId) -> bool {
+        (self.small.contains_key(&s) || self.private.contains_key(&s))
+            && !self.loop_exits.contains(&(from, s))
+    }
+
+    /// Преемники `from` в графе постдоминирования: без ранних выходов, если
+    /// есть другие руки. Все руки двухходовой развилки — ранние выходы:
+    /// частная рука с самым большим хвостом — продолжение (`if (c) { …;
+    /// return; } rest`), остальные — выходы; иначе (все малые, развилка на
+    /// много рук) остаются все.
+    fn succs(&self, from: BlockId, ss: &[BlockId]) -> Vec<BlockId> {
+        if ss.len() < 2 {
+            return ss.to_vec();
+        }
+        let kept: Vec<BlockId> = ss.iter().copied().filter(|&s| !self.is_early(from, s)).collect();
+        if !kept.is_empty() {
+            return kept;
+        }
+        // Многоходовая развилка (блок таблицы) продолжения среди рук не
+        // выбирает: одна из рук стала бы кодом за `switch`.
+        if ss.len() > 2 {
+            return ss.to_vec();
+        }
+        match ss.iter().copied().filter_map(|s| self.private.get(&s).map(|&n| (n, s))).max() {
+            Some((_, s)) => vec![s],
+            None => ss.to_vec(),
+        }
+    }
+}
+
+/// Постдоминаторы без ранних выходов — см. [`postdoms`].
+fn postdoms_plain(
     high: &HighFunc,
     overlay: &Overlay,
 ) -> (FxHashMap<BlockId, BlockId>, FxHashSet<BlockId>) {
@@ -2459,22 +3018,260 @@ fn doomed_postdoms(
     }
 }
 
+/// Частные хвосты (RV-H H2): блок `v` с единственным предшественником, из
+/// поддерева доминаторов которого нет рёбер наружу (и назад в `v`). Всё,
+/// что достижимо из `v`, доминируется им: в этот хвост входят только по
+/// ребру `pred → v`, и он не сходится ни с чем вне себя — кончается
+/// выходом функции (или не кончается вовсе). Ребро в такой хвост — ранний
+/// выход для постдоминирования ([`postdoms`]), как `return` у Hex-Rays и
+/// SAILR: `if (a) { x; if (c) { …; return 1; } } else y; tail;` сходится на
+/// `tail`. Ответ — блок → число блоков его хвоста (у развилки, обе руки
+/// которой частные, хвостом слияния считается бо́льшая).
+///
+/// Доминаторы — [`simple_fast`] от входа; «ребро наружу» — бегун Cytron по
+/// дереву доминаторов от источника ребра до `idom` цели. Бегун ограничен
+/// [`PRIVATE_WALK`] шагами на функцию; дальше частных хвостов нет
+/// (детерминированно — копии и `goto`, как без этого правила).
+fn private_regions(high: &HighFunc, overlay: &Overlay) -> FxHashMap<BlockId, u32> {
+    let mut out = FxHashMap::default();
+    let Some(entry) = high.entry.or_else(|| high.blocks.first().map(|b| b.id)) else {
+        return out;
+    };
+    let entry = follow(high, entry);
+    let mut g: DiGraph<BlockId, ()> = DiGraph::new();
+    let mut nx = FxHashMap::default();
+    for b in &high.blocks {
+        nx.insert(b.id, g.add_node(b.id));
+    }
+    let Some(&root) = nx.get(&entry) else {
+        return out;
+    };
+    for b in &high.blocks {
+        for s in overlay.succs(b.id) {
+            if let Some(&t) = nx.get(s) {
+                g.add_edge(nx[&b.id], t, ());
+            }
+        }
+    }
+    let doms = simple_fast(&g, root);
+    let idom = |b: BlockId| doms.immediate_dominator(nx[&b]).map(|d| g[d]);
+    let reachable = |b: BlockId| b == entry || idom(b).is_some();
+    // Блоки, из поддерева которых есть ребро наружу или назад в них.
+    let mut escapes: FxHashSet<BlockId> = FxHashSet::default();
+    let mut steps: u64 = 0;
+    for b in &high.blocks {
+        if !reachable(b.id) {
+            continue;
+        }
+        for &x in overlay.succs(b.id) {
+            if !reachable(x) {
+                continue;
+            }
+            let stop = idom(x);
+            let mut r = Some(b.id);
+            while let Some(v) = r
+                && Some(v) != stop
+            {
+                steps += 1;
+                if steps > PRIVATE_WALK {
+                    return FxHashMap::default();
+                }
+                escapes.insert(v);
+                r = idom(v);
+            }
+        }
+    }
+    // Хвост с уходом «падением» ([`falls_off`]) — не ранний выход: блок и
+    // все его доминаторы (путь вверх — до уже помеченного этим проходом).
+    let mut tainted: FxHashSet<BlockId> = FxHashSet::default();
+    for b in &high.blocks {
+        if !reachable(b.id) || !falls_off(high, overlay, b.id) {
+            continue;
+        }
+        let mut r = Some(b.id);
+        while let Some(v) = r {
+            steps += 1;
+            if steps > PRIVATE_WALK {
+                return FxHashMap::default();
+            }
+            if !tainted.insert(v) {
+                break;
+            }
+            escapes.insert(v);
+            r = idom(v);
+        }
+    }
+    // Размер поддерева доминаторов: дети раньше родителей по глубине.
+    let mut depth: FxHashMap<BlockId, u32> = FxHashMap::default();
+    let order: Vec<BlockId> = high.blocks.iter().map(|b| b.id).filter(|&b| reachable(b)).collect();
+    for &b in &order {
+        let mut d = 0u32;
+        let mut r = idom(b);
+        while let Some(v) = r {
+            if let Some(&k) = depth.get(&v) {
+                d += k + 1;
+                break;
+            }
+            d += 1;
+            r = idom(v);
+        }
+        depth.insert(b, d);
+    }
+    let mut by_depth = order.clone();
+    by_depth.sort_by_key(|b| std::cmp::Reverse(depth[b]));
+    let mut size: FxHashMap<BlockId, u32> = order.iter().map(|&b| (b, 1)).collect();
+    for &b in &by_depth {
+        if let Some(p) = idom(b) {
+            let k = size[&b];
+            *size.get_mut(&p).expect("reachable idom") += k;
+        }
+    }
+    for &b in &order {
+        let preds = overlay.preds(b);
+        if b != entry && !escapes.contains(&b) && preds.len() == 1 && preds[0] != b {
+            out.insert(b, size[&b]);
+        }
+    }
+    out
+}
+
+/// Шагов бегуна [`private_regions`] на функцию.
+const PRIVATE_WALK: u64 = 1 << 22;
+
 const MAX_SWITCH_SLOTS: usize = 1024;
 
-/// Операторов High на повторный разбор уже разобранных блоков (копии
-/// хвостов, см. [`Builder::dup_goto`]): операторы самой функции плюс
-/// [`DUP_BASE`]. Предел плоский, не кратный размеру: копии нужны и
-/// небольшим функциям (lua `pmain` — 885 операторов, 108 557 в копиях,
-/// без `goto`; ворота `structure_gate` держат его без `goto`), а большие
-/// без предела доходили до бюджета операций (kernel32 `0x1800066c0` —
-/// 4 302 оператора, 3,3 ГБ C; с пределом 88 МБ).
+/// Страховка копий: операторов High в копиях малых хвостов на функцию —
+/// не больше её собственных операторов или [`DUP_FLOOR`], что больше.
+/// Политику задаёт [`small_tails`]; предел нужен на случай, когда малых
+/// хвостов очень много (каждая проверка кончается своим `return`).
 fn dup_budget(high: &HighFunc) -> u64 {
     let stmts: u64 = high.blocks.iter().map(|b| b.stmts.len() as u64).sum();
-    stmts.saturating_add(DUP_BASE)
+    stmts.max(DUP_FLOOR)
 }
 
 /// См. [`dup_budget`].
-const DUP_BASE: u64 = 1 << 17;
+const DUP_FLOOR: u64 = 2048;
+
+/// Операторов High (кроме переходов) в малом хвосте — см. [`small_tails`].
+const SMALL_TAIL_STMTS: u32 = 16;
+
+/// Вызовов в малом хвосте — см. [`small_tails`].
+const SMALL_TAIL_CALLS: u32 = 2;
+
+/// Шагов обхода при оценке одной копии ([`Builder::copy_cost`]).
+const COPY_WALK: u32 = 64;
+
+/// Цена копии блока: `(операторов, вызовов)`, которые напечатает C.
+/// Операторы, которые печать опускает (указатель стека и кадра: пролог,
+/// эпилог, `push`/`pop`), копию не удлиняют; восстановление сохраняемых
+/// регистров в блоке `return` (эпилог: регистр из загрузки или слота
+/// кадра) — тоже: это не код функции, а её соглашение о вызовах, и копия
+/// эпилога — то, что Hex-Rays копирует всегда. Блока нет — бесконечно.
+///
+/// ABI — 64-битное: номера слотов SP/FP в регистровом файле те же у x86, а
+/// сохраняемые регистры — объединение обоих списков (у x86 их подмножество).
+fn block_cost(high: &HighFunc, b: BlockId) -> (u32, u32) {
+    let abi = crate::abi::Abi::for_bits(64);
+    let Some(bl) = high.block(b) else { return (u32::MAX, u32::MAX) };
+    let epilogue = matches!(terminator(bl), Some(Stmt::Return { .. }));
+    let restore = |dst: VarId, src: ExprId| {
+        epilogue
+            && matches!(
+                high.vars.get(dst.index()).map(|v| v.origin),
+                Some(VarOrigin::LiveOut { slot }) if abi.nonvolatile.iter().any(|n| n.offset == slot)
+            )
+            && match high.expr(src) {
+                ExprKind::Load { .. } => true,
+                ExprKind::Var(v) => {
+                    matches!(
+                        high.vars.get(v.index()).map(|x| x.origin),
+                        Some(VarOrigin::Frame { .. })
+                    )
+                }
+                _ => false,
+            }
+    };
+    let mut stmts = 0u32;
+    let mut calls = 0u32;
+    for s in &bl.stmts {
+        let printed = match s {
+            Stmt::Assign { dst, src, .. } => {
+                !crate::c_print::is_sp_fp_id(high, *dst, &abi)
+                    && !crate::c_print::expr_is_sp_fp(high, *src, &abi)
+                    && !restore(*dst, *src)
+            }
+            Stmt::Store { val, .. } => !crate::c_print::expr_is_sp_fp(high, *val, &abi),
+            Stmt::Call { .. } => {
+                calls = calls.saturating_add(1);
+                true
+            }
+            Stmt::Branch { .. } | Stmt::Return { .. } | Stmt::JumpInd { .. } => false,
+        };
+        stmts = stmts.saturating_add(u32::from(printed));
+    }
+    (stmts, calls)
+}
+
+/// Малые хвосты: блоки, с которых любой путь без цикла доходит до выхода
+/// функции (`return`, уход за её пределы) или до вызова, который не
+/// возвращается, и чья копия дерева — не больше [`SMALL_TAIL_STMTS`]
+/// операторов и [`SMALL_TAIL_CALLS`] вызовов. Цена — как у дерева, а не
+/// графа: общий преемник двух рук считается дважды (без точки слияния
+/// дерево строит его в каждой руке), так что оценка сверху. Ответ — блок →
+/// операторов в копии. Обход — стеком с памятью по блоку; блок, с которого
+/// достижим цикл (или любой возврат в блок на стеке), не малый.
+fn small_tails(high: &HighFunc, overlay: &Overlay) -> FxHashMap<BlockId, u32> {
+    #[derive(Clone, Copy)]
+    enum Mark {
+        Open,
+        Done(Option<(u32, u32)>),
+    }
+    let own = |b: BlockId| block_cost(high, b);
+    let add = |acc: Option<(u32, u32)>, c: Option<(u32, u32)>| -> Option<(u32, u32)> {
+        let (a, b) = (acc?, c?);
+        let s = a.0.saturating_add(b.0);
+        let k = a.1.saturating_add(b.1);
+        (s <= SMALL_TAIL_STMTS && k <= SMALL_TAIL_CALLS).then_some((s, k))
+    };
+    let mut mark: FxHashMap<BlockId, Mark> = FxHashMap::default();
+    for b in &high.blocks {
+        if mark.contains_key(&b.id) {
+            continue;
+        }
+        let mut stack: Vec<(BlockId, usize)> = vec![(b.id, 0)];
+        mark.insert(b.id, Mark::Open);
+        while let Some(top) = stack.last_mut() {
+            let (u, next) = *top;
+            let ss = overlay.succs(u);
+            if let Some(&v) = ss.get(next) {
+                top.1 += 1;
+                if let std::collections::hash_map::Entry::Vacant(e) = mark.entry(v) {
+                    e.insert(Mark::Open);
+                    stack.push((v, 0));
+                }
+                continue;
+            }
+            stack.pop();
+            let mut cost =
+                if falls_off(high, overlay, u) { None } else { add(Some((0, 0)), Some(own(u))) };
+            for v in ss {
+                let c = match mark.get(v) {
+                    Some(Mark::Done(c)) => *c,
+                    // На стеке — цикл.
+                    _ => None,
+                };
+                cost = add(cost, c);
+            }
+            mark.insert(u, Mark::Done(cost));
+        }
+    }
+    mark.into_iter()
+        .filter_map(|(b, m)| match m {
+            Mark::Done(Some((stmts, _))) => Some((b, stmts)),
+            _ => None,
+        })
+        .collect()
+}
 
 /// Предел рекурсии построителя по вложенности (цепочка блоков тоже
 /// вкладывается: `Seq[leaf, хвост]`). Глубже — Opaque и диагностика.

@@ -369,13 +369,20 @@ fn if_nest(n: usize) -> HighFunc {
         h.blocks.push(HighBlock { id: ids[i], start, end: start + 0x10, succs, preds, stmts });
     }
     let start = 0x10_0000 + 0x10 * n as u64;
+    // Общий выход — не малый хвост (больше 16 операторов): руки в него не
+    // ранний `return`, а точка слияния, и каждое `if` вкладывается в
+    // предыдущее. С пустым выходом развилки — ранние выходы, и дерево —
+    // плоская цепочка `if (…) return;` (RV-H H2).
+    let mut stmts: Vec<Stmt> =
+        (0..20).map(|j| Stmt::Assign { dst: v, src: pa, addr: start + j }).collect();
+    stmts.push(Stmt::Return { val: None, addr: start + 20 });
     h.blocks.push(HighBlock {
         id: exit,
         start,
         end: start + 0x10,
         succs: vec![],
         preds: ids[..n].to_vec(),
-        stmts: vec![Stmt::Return { val: None, addr: start }],
+        stmts,
     });
     h
 }
