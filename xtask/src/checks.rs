@@ -321,6 +321,22 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // FID-1: тождество функций по отпечатку (без раскладки) — корпус,
+    // выборка System32, пары версий WinSxS; цена отпечатка на образ.
+    step(
+        "function_identity",
+        &[
+            "test",
+            "-p",
+            "vect-db",
+            "--release",
+            "--test",
+            "function_identity",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
 ];
 
 pub fn check(args: &[String]) -> anyhow::Result<()> {
