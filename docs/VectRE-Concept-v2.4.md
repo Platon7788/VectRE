@@ -98,10 +98,12 @@ Read-side: `Project::names()`, `Project::comments()`, `Project::images()`
 `undo` через обратную op.
 
 Смена overlay «извне» (MCP-инструмент в другом процессе) в UI подхватывается
-явным `Ctrl+R` / кнопкой «Reload from disk», которая шлёт
-`Job::ReloadProjectOverlay` — тот перечитывает `names()` + `comments()` и
-`view.invalidate_all_snapshots()` роняет кэши листинга/навигатора.
-Полностью реактивный file-watcher — на v0.2.
+watcher'ом файла или `Ctrl+R` / кнопкой «Reload from disk»: оба шлют
+`Job::ReloadProjectOverlay` — тот перечитывает `names()` + `comments()`,
+`ViewState::replace_overlay` / `replace_comments` применяют их к строкам и
+листингу изменившихся образов. Всё, что показывает имена (снимки C / графа
+/ hex, карта имён заданий, поиск, перекрёстки), ключуется версией имён
+образа `ViewState::names_version` (RV-H H3) и перестраивается само.
 
 ---
 

@@ -3554,12 +3554,10 @@ impl App {
             }
             Msg::ProjectOverlayReloaded { path, overlay, comments, user_functions } => {
                 // B9b: пользовательские seed'ы, обновлённые внешним
-                // писателем. Пока ничего с ними не делаем — они
-                // подхватятся на следующем LoadFunctions образа
-                // (invalidate_all_snapshots ниже роняет кэш снимков, но
-                // discovery не пересчитывает). Reload не должен принудительно
-                // рестартить open — это дорого; следующий open или
-                // Msg::Functions поднимет свежий список.
+                // писателем, подхватятся на следующем LoadFunctions образа
+                // (discovery живого слота их не видит). Reload не должен
+                // принудительно рестартить open — это дорого. Живые seed'ы
+                // от MCP — стадия MG (двусторонняя синхронизация, RV-H H3).
                 let _ = user_functions;
                 // A peer writer (typically an MCP tool in another process)
                 // touched the project's names / comments: apply them to the
