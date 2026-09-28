@@ -3987,18 +3987,22 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "colored",
- "cpp_demangle",
  "iced-x86",
  "md-5",
  "memchr",
  "minidump",
  "object",
+ "rdex-cpp-demangle",
  "rdex-msvc-demangler",
  "remu64",
  "rustc-demangle",
  "sha1",
  "sha2",
 ]
+
+[[package]]
+name = "rdex-cpp-demangle"
+version = "0.5.1"
 
 [[package]]
 name = "rdex-msvc-demangler"
