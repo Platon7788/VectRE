@@ -289,6 +289,21 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // RV-H H2: `goto`, операторы в копиях хвостов и байты C — lua и kernel32.
+    step(
+        "structure_size_metrics",
+        &[
+            "test",
+            "-p",
+            "vect-db",
+            "--release",
+            "--test",
+            "structure_size_metrics",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // DQ-1/DQ-20: строки и копии напечатанного C на lua.
     step(
         "out_of_ssa_metrics",

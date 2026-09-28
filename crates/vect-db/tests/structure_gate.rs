@@ -76,78 +76,104 @@ fn named_2pp_why(bin: &str, func: &str) -> Option<&'static str> {
     named_2pp_spec(bin, func).map(|(why, _)| why)
 }
 
-/// Класс именного остатка `Goto` на lua (спек §2.3). Безымянный — fail.
-///
-/// `Cfg` — `goto` от формы графа, не от исходника. Руками он больше не
-/// делится на «неприводимый» и прочее: прежний ярлык `Irreducible` стоял на
-/// каждой такой функции, а Havlak (`has_irreducible_loop`) неприводимого
-/// цикла не нашёл ни в одной — это были пределы построителя. Точный класс
-/// ворота считают сами ([`cfg_class`]) и печатают рядом с именем.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LuaGotoClass {
-    SourceGoto,
-    Cfg,
-}
-use LuaGotoClass::{Cfg, SourceGoto};
-
 /// Точный класс `goto` от формы графа: `Irreducible` — в CFG есть цикл с
 /// двумя входами (Havlak); `BuilderLimit` — граф приводим, и `goto` —
-/// предел построителя (цикл с несколькими живыми выходами, общий хвост,
-/// до которого доходят с разных уровней вложенности).
+/// предел построителя или политика копий (общий хвост больше малого,
+/// вход в уже построенный цикл, выход из цикла из руки `switch`).
 fn cfg_class(h: &HighFunc) -> &'static str {
     if has_irreducible_loop(h) { "Irreducible" } else { "BuilderLimit" }
 }
 
-/// Именной остаток lua с `Goto` (спек §2.3): бинарь, функция, класс и число
-/// `goto` — ровно факт прогона RV-H H1b (2026-09-27, 35 функций, 102 `goto`;
-/// было 38 и 141 до точного селектора `switch`).
-/// Храповик в обе стороны: `goto` больше — провал; меньше, ноль или пара
-/// не сравнена — запись устарела, провал, пока её не сузят. Прежний список
-/// (117 пар) держал 79 пар без `goto` в прогоне (или вовсе не сравненных).
-const NAMED_LUA_GOTO: &[(&str, &str, LuaGotoClass, usize)] = &[
-    ("lua-x64-O2.exe", "skipcomment", Cfg, 1),
-    ("lua-x64-O2.exe", "changedline", Cfg, 1),
-    ("lua-x64-O2.exe", "luaD_pretailcall", SourceGoto, 1), // ldo.c `retry`
-    ("lua-x64-O2.exe", "adjustlocalvars", Cfg, 1),
-    ("lua-x64-O2.exe", "close_func", Cfg, 1),
-    ("lua-x64-O2.exe", "forlist", Cfg, 1),
-    ("lua-x64-O2.exe", "funcstat", Cfg, 1),
-    ("lua-x64-O2.exe", "leaveblock", Cfg, 1),
-    ("lua-x64-O2.exe", "retstat", Cfg, 1),
-    ("lua-x64-O2.exe", "singlevaraux", Cfg, 1),
-    ("lua-x64-O2.exe", "str_match", Cfg, 1),
-    ("lua-x64-O2.exe", "luaH_getstr", Cfg, 2),
-    ("lua-x64-O2.exe", "luaH_next", Cfg, 1),
-    ("lua-x64-O2.exe", "utflen", Cfg, 2),
-    ("lua-x64-O2.exe", "codepoint", Cfg, 2),
-    ("lua-x64-Od.exe", "str_gsub", Cfg, 7),
-    ("lua-x86-O2.exe", "skipcomment", Cfg, 1),
-    ("lua-x86-O2.exe", "warnfoff", Cfg, 1),
-    ("lua-x86-O2.exe", "warnfon", Cfg, 4),
-    ("lua-x86-O2.exe", "luaB_tonumber", Cfg, 1),
-    ("lua-x86-O2.exe", "isEnv", Cfg, 1),
-    ("lua-x86-O2.exe", "lua_resume", Cfg, 11),
-    ("lua-x86-O2.exe", "os_date", Cfg, 2),
-    ("lua-x86-O2.exe", "close_func", Cfg, 1),
-    ("lua-x86-O2.exe", "localstat", Cfg, 4),
-    ("lua-x86-O2.exe", "singlevaraux", Cfg, 1),
-    ("lua-x86-O2.exe", "test_then_block", Cfg, 1),
-    ("lua-x86-O2.exe", "luaS_eqlngstr", Cfg, 1),
-    ("lua-x86-O2.exe", "luaS_new", Cfg, 2),
-    ("lua-x86-O2.exe", "str_gsub", Cfg, 15),
-    ("lua-x86-O2.exe", "luaH_getn", Cfg, 11),
-    ("lua-x86-O2.exe", "luaH_next", Cfg, 1),
-    ("lua-x86-O2.exe", "checkliteral", Cfg, 1),
-    ("lua-x86-O2.exe", "byteoffset", Cfg, 17),
-    ("lua-x86-O2.exe", "utf8_decode", Cfg, 1),
-];
+/// Храповик размера структуры на lua (RV-H H2): на каждую сравненную
+/// функцию — `goto` (различные регионы `Goto` дерева, как прежний
+/// `NAMED_LUA_GOTO`), операторы High в копиях хвостов
+/// ([`vect_decomp::copy_stats`]) и байты напечатанного C; по бинарю — суммы.
+/// Запись — [`SIZE_RECORD`]: строка на функцию, у которой есть `goto`, не
+/// меньше [`COPIED_LISTED`] операторов в копиях или [`BYTES_LISTED`] байт C
+/// (печать без типов), и суммы всех сравненных по бинарю.
+/// Рост любого числа — провал; спад — тоже провал, пока запись не сузят
+/// (`VECTRE_STRUCTURE_RECORD=1` перезаписывает её прогоном ворот; причину
+/// сдвига — в сообщение коммита). Прежде храповик был только по `goto`,
+/// и копирование хвостов им поощрялось: копия — не `goto`.
+const SIZE_RECORD: &str = "tests/structure_size.recorded";
 
-/// Потолок `goto` на lua — сумма [`NAMED_LUA_GOTO`].
-const LUA_GOTO_CEILING: usize = 102;
+/// Байт C, с которых функция попадает в запись поимённо.
+const BYTES_LISTED: u64 = 32 * 1024;
 
-fn named_lua_goto(bin: &str, func: &str) -> Option<(LuaGotoClass, usize)> {
-    let func = func.trim_start_matches('_');
-    NAMED_LUA_GOTO.iter().find(|(b, f, _, _)| *b == bin && *f == func).map(|&(_, _, c, n)| (c, n))
+/// Операторов в копиях, с которых функция попадает в запись поимённо
+/// (меньшие копии — эпилоги и `return` — видны в суммах бинаря).
+const COPIED_LISTED: u64 = 64;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SizeRow {
+    goto: u64,
+    copied: u64,
+    bytes: u64,
+}
+
+impl SizeRow {
+    fn listed(&self) -> bool {
+        self.goto > 0 || self.copied >= COPIED_LISTED || self.bytes >= BYTES_LISTED
+    }
+
+    fn add(&mut self, o: &SizeRow) {
+        self.goto += o.goto;
+        self.copied += o.copied;
+        self.bytes += o.bytes;
+    }
+
+    /// Расхождение с записью: `None` — совпало.
+    fn diff(&self, want: &SizeRow) -> Option<String> {
+        let mut out = Vec::new();
+        for (name, a, b) in [
+            ("goto", self.goto, want.goto),
+            ("copied", self.copied, want.copied),
+            ("bytes", self.bytes, want.bytes),
+        ] {
+            if a > b {
+                out.push(format!("{name} {b} -> {a} (рост)"));
+            } else if a < b {
+                out.push(format!("{name} {b} -> {a} (спад: сузить запись)"));
+            }
+        }
+        (!out.is_empty()).then(|| out.join(", "))
+    }
+}
+
+/// Строки записи: `(bin, func) → числа`, суммы по бинарю — под `func = *`.
+type SizeRecord = std::collections::BTreeMap<(String, String), SizeRow>;
+
+fn size_record_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SIZE_RECORD)
+}
+
+fn read_size_record() -> SizeRecord {
+    let text = std::fs::read_to_string(size_record_path()).unwrap_or_default();
+    text.lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let n = |i: usize| f.get(i).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+            ((f[0].to_owned(), f[1].to_owned()), SizeRow { goto: n(2), copied: n(3), bytes: n(4) })
+        })
+        .collect()
+}
+
+fn write_size_record(
+    rows: &SizeRecord,
+    classes: &std::collections::BTreeMap<(String, String), &str>,
+) {
+    let mut out = vec![
+        "# structure_gate: храповик размера структуры lua (RV-H H2).".to_owned(),
+        "# bin\tfunc\tgoto\tcopied\tbytes\t[класс goto]; func `*` — суммы бинаря по всем сравненным.".to_owned(),
+        "# Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.".to_owned(),
+    ];
+    for ((bin, func), r) in rows {
+        let class = classes.get(&(bin.clone(), func.clone())).copied().unwrap_or("");
+        out.push(format!("{bin}\t{func}\t{}\t{}\t{}\t{class}", r.goto, r.copied, r.bytes));
+    }
+    std::fs::write(size_record_path(), out.join("\n") + "\n")
+        .expect("write structure_size.recorded");
 }
 
 /// Общие регистры в порядке регистрового файла (`n * 8`) — те же, что у
@@ -623,12 +649,10 @@ fn structure_agrees_with_high_inner() {
     let mut functions_total = 0usize;
     let mut lua_gotos = 0usize;
     let mut lua_denom = 0usize;
-    let mut lua_named: Vec<String> = Vec::new();
-    let mut lua_unnamed: Vec<String> = Vec::new();
-    // Пары именного остатка, сравненные с тем же числом `goto`, и
-    // расхождения с записью (рост — провал, спад — сузить запись).
-    let mut lua_named_seen: Vec<(String, String)> = Vec::new();
-    let mut lua_named_off: Vec<String> = Vec::new();
+    // Храповик размера ([`SizeRow`]): поимённые строки и суммы бинарей.
+    let mut sizes: SizeRecord = SizeRecord::new();
+    let mut classes: std::collections::BTreeMap<(String, String), &'static str> =
+        std::collections::BTreeMap::new();
 
     for (exe, pdb) in pairs {
         let name = exe.file_name().unwrap().to_str().unwrap().to_owned();
@@ -681,24 +705,29 @@ fn structure_agrees_with_high_inner() {
                 let (g, d) = metric_parts(&p.value);
                 lua_gotos += g;
                 lua_denom += d;
-                let pair = format!("{name} {func}");
-                let named = named_lua_goto(&name, &pf.name);
-                if let Some((_, want)) = named {
-                    lua_named_seen.push((name.clone(), func.to_owned()));
-                    if g != want {
-                        lua_named_off.push(format!("{pair}: Goto={g}, в записи {want}"));
+                let row = SizeRow {
+                    goto: g as u64,
+                    copied: vect_decomp::copy_stats(&h.value, &p.value).copied(),
+                    // Печать без типов PDB (`decompile` сливал TPI на каждую
+                    // функцию — ворота шли втрое дольше): размер текста — то,
+                    // что печатает дерево.
+                    bytes: vect_decomp::emit_c(
+                        &h.value,
+                        &p.value,
+                        &vect_db::signature(&db, img, f).value,
+                        pf.addr,
+                        bits,
+                        None,
+                    )
+                    .text
+                    .len() as u64,
+                };
+                sizes.entry((name.clone(), "*".to_owned())).or_default().add(&row);
+                if row.listed() {
+                    if g > 0 {
+                        classes.insert((name.clone(), func.to_owned()), cfg_class(&h.value));
                     }
-                }
-                if g > 0 {
-                    // Класс `Cfg` уточняется по графу, не руками.
-                    let class = cfg_class(&h.value);
-                    match named {
-                        Some((Cfg, _)) => lua_named.push(format!("{pair} {class} Goto={g}")),
-                        Some((SourceGoto, _)) => {
-                            lua_named.push(format!("{pair} SourceGoto Goto={g}"))
-                        }
-                        None => lua_unnamed.push(format!("{pair} Goto={g} ({class})")),
-                    }
+                    sizes.insert((name.clone(), func.to_owned()), row);
                 }
             }
             compared += 1;
@@ -756,48 +785,49 @@ fn structure_agrees_with_high_inner() {
         let func = it.next().unwrap_or("");
         eprintln!("2″ leftover named: {n} ({})", named_2pp_why(bin, func).unwrap_or("?"));
     }
-    eprintln!(
-        "lua goto/1000: {lua_per_1000:.2} (Goto {lua_gotos} / denom {lua_denom}); named {}; unnamed {}",
-        lua_named.len(),
-        lua_unnamed.len()
-    );
-    for n in &lua_named {
-        eprintln!("lua leftover named: {n}");
+    eprintln!("lua goto/1000: {lua_per_1000:.2} (Goto {lua_gotos} / denom {lua_denom})");
+    for ((bin, func), r) in sizes.iter().filter(|((_, f), _)| f == "*") {
+        eprintln!("lua size {bin} {func}: goto {}, copied {}, bytes {}", r.goto, r.copied, r.bytes);
     }
     let dump = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
     let _ = std::fs::create_dir_all(&dump);
-    let _ = std::fs::write(dump.join("lua_goto_unnamed.txt"), lua_unnamed.join("\n"));
-    let _ = std::fs::write(dump.join("lua_goto_named.txt"), lua_named.join("\n"));
     let _ = std::fs::write(
         dump.join("oracle2pp_unnamed.txt"),
         unnamed_2pp.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"),
     );
-    for u in lua_unnamed.iter().take(40) {
-        eprintln!("lua leftover unnamed: {u}");
-    }
     assert!(
         unnamed_2pp.is_empty(),
         "оракул 2″ разошёлся ({}): {:#?}",
         unnamed_2pp.len(),
         unnamed_2pp.iter().take(20).collect::<Vec<_>>()
     );
-    assert!(
-        lua_unnamed.is_empty(),
-        "lua Goto вне именного остатка ({}): {:#?}",
-        lua_unnamed.len(),
-        lua_unnamed.iter().take(20).collect::<Vec<_>>()
-    );
-    // Храповик именного остатка: каждая запись сравнена и совпала.
-    let unseen: Vec<String> = NAMED_LUA_GOTO
-        .iter()
-        .filter(|(b, f, _, _)| !lua_named_seen.iter().any(|(sb, sf)| sb == b && sf == f))
-        .map(|(b, f, _, n)| format!("{b} {f}: не сравнена (в записи Goto={n})"))
-        .collect();
-    assert!(
-        lua_named_off.is_empty() && unseen.is_empty(),
-        "именной остаток lua устарел — сузить NAMED_LUA_GOTO: {lua_named_off:#?} {unseen:#?}"
-    );
-    assert!(lua_gotos <= LUA_GOTO_CEILING, "lua Goto {lua_gotos} > потолка {LUA_GOTO_CEILING}");
+    if std::env::var_os("VECTRE_STRUCTURE_RECORD").is_some() {
+        write_size_record(&sizes, &classes);
+        eprintln!("{SIZE_RECORD}: записано {} строк", sizes.len());
+    } else {
+        let want = read_size_record();
+        let mut off: Vec<String> = Vec::new();
+        for (key, row) in &sizes {
+            match want.get(key) {
+                None => off.push(format!("{} {}: нет в записи ({row:?})", key.0, key.1)),
+                Some(w) => {
+                    if let Some(d) = row.diff(w) {
+                        off.push(format!("{} {}: {d}", key.0, key.1));
+                    }
+                }
+            }
+        }
+        for key in want.keys().filter(|k| !sizes.contains_key(*k)) {
+            off.push(format!("{} {}: в записи, но не в прогоне (сузить запись)", key.0, key.1));
+        }
+        assert!(
+            off.is_empty(),
+            "храповик размера структуры ({SIZE_RECORD}) — {} расхождений; сознательный сдвиг — \
+             VECTRE_STRUCTURE_RECORD=1 и причина в коммите: {:#?}",
+            off.len(),
+            off.iter().take(40).collect::<Vec<_>>()
+        );
+    }
     assert!(compared > 0, "ни одной функции с Compared/Same — оракулу 2″ нечего сверять");
 }
 
@@ -1053,6 +1083,102 @@ fn trap_vm_is_a_loop_and_switch_with_vmdispatcher_diagnostic() {
             p.diagnostics
         );
         assert!(p.done, "{} trap_vm: done=false {:?}", t.arch, p.diagnostics);
+    });
+}
+
+/// RV-H H2: у каждого `goto` дерева метка стоит на регионе в дереве — на
+/// всех функциях lua и kernel32 (если он есть на хосте), не только на
+/// сравненных. Построитель называет нарушение диагностикой; прежде оно
+/// молчало: выход цикла без `after` становился `goto` на блок, которого в
+/// дереве нет (lua x64-O2 `0x140015610`, kernel32 `0x1800392a0`), — C
+/// ссылался на отсутствующую метку, хвост функции терялся.
+#[test]
+fn every_goto_label_is_in_the_tree() {
+    let mut images: Vec<(String, Vec<u8>)> =
+        ["lua-x64-O2", "lua-x64-Od", "lua-x86-O2", "lua-x86-Od"]
+            .iter()
+            .map(|b| {
+                let exe = corpus_dir().join("build").join(format!("{b}.exe"));
+                (
+                    b.to_string(),
+                    std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display())),
+                )
+            })
+            .collect();
+    if let Ok(k32) = std::fs::read(r"C:\Windows\System32\kernel32.dll") {
+        images.push(("kernel32".into(), k32));
+    }
+    let mut bad: Vec<String> = Vec::new();
+    for (tag, bytes) in &images {
+        let (db, img) = vect_db::open(bytes).unwrap();
+        for &addr in functions(&db, img).iter() {
+            let p = structure(&db, img, Function::new(&db, addr));
+            if let Some(d) = p.diagnostics.iter().find(|d| d.message.contains("метки нет в дереве"))
+            {
+                bad.push(format!("{tag} {addr:#x}: {}", d.message));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} функций с goto без метки: {:#?}", bad.len(), bad);
+}
+
+/// RV-H H1c: сырой диспетчер (High без деобфускатора, как его видит
+/// структуризатор, когда деобфускатор отказал) — `for (;;) switch (state)`
+/// по таблице, чья охрана диапазона — заголовок цикла. Раньше это был
+/// `while (охрана) { goto *таблица; }`, руки — вне дерева. Теперь: цикл
+/// вокруг `switch`, ни одного перехода таблицы (`jump *v`) в дереве, руки
+/// кончаются `continue`/`return`, дерево исполняется как сырой High.
+#[test]
+fn raw_trap_dispatchers_are_a_loop_around_a_table_switch() {
+    Traps::each(|t| {
+        let c = open_corpus(&format!("traps-{}-Od.exe", t.arch));
+        for name in ["trap_flatten", "trap_vm"] {
+            let f = Function::new(&c.db, addr_of(&c.pdb, c.base, name));
+            let ssa = vir_ssa(&c.db, c.img, f).as_ref().expect("SSA");
+            let budget = Budget::deterministic(Profile::Default);
+            let mut raw = vect_decomp::build_high(
+                ssa,
+                &vect_db::frame(&c.db, c.img, f).value,
+                &vect_decomp::Abi::for_bits(c.bits),
+                &vect_db::signature(&c.db, c.img, f).value,
+                &[],
+                budget,
+            );
+            let _ = vect_decomp::simplify(&mut raw.value, &mut vect_decomp::Meter::new(budget));
+            let pages = vect_db::PageSource::new(&c.db, c.img);
+            let p = vect_decomp::build_structure(&raw.value, Some(ssa), Some(&pages), budget);
+            let tag = format!("{} {name}", t.arch);
+            // Классификатор видит диспетчер (H1c: раньше `switch` не было —
+            // нечего было классифицировать); других диагностик нет.
+            let want = if name == "trap_flatten" {
+                DiagnosticKind::Flattening
+            } else {
+                DiagnosticKind::VmDispatcher
+            };
+            assert!(
+                p.diagnostics.iter().any(|d| d.kind == want)
+                    && p.diagnostics.iter().all(|d| d.kind == want),
+                "{tag}: {:?}",
+                p.diagnostics
+            );
+            stmt_coverage(&raw.value, &p.value).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            let st = &p.value;
+            assert!(
+                !has_kind(st, |r| matches!(r, Region::JumpInd { .. })),
+                "{tag}: переход таблицы в дереве: {}",
+                region_summary(st)
+            );
+            let loop_switch = st.regions.iter().any(|r| match r {
+                Region::While { body, .. } | Region::DoWhile { body, .. } => {
+                    let mut sub = st.clone();
+                    sub.root = Some(*body);
+                    has_kind(&sub, |x| matches!(x, Region::Switch { .. }))
+                }
+                _ => false,
+            });
+            assert!(loop_switch, "{tag}: нет цикла вокруг switch: {}", region_summary(st));
+            c.agrees_on_states(name, &raw.value, st);
+        }
     });
 }
 
