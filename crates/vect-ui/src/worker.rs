@@ -2893,9 +2893,17 @@ fn project_file_op(op: &ProjectFileOp) -> Result<(), String> {
             }
             Project::create(path).map(drop).map_err(|e| e.to_string())
         }
-        ProjectFileOp::Rename { from, to } => {
-            std::fs::rename(from, to).map_err(|e| format!("rename: {e}"))
-        }
+        // RV-H 12: хаб проверяет `to` при постановке в план, но файл мог
+        // появиться до «Принять» — проверка здесь, в той же операции ФС,
+        // что и переименование (`std::fs::rename` молча заменил бы его).
+        ProjectFileOp::Rename { from, to } => crate::project_writer::rename_no_clobber(from, to)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!("{} already exists — not replaced, nothing renamed", to.display())
+                } else {
+                    format!("rename: {e}")
+                }
+            }),
         ProjectFileOp::Delete(path) => {
             std::fs::remove_file(path).map_err(|e| format!("delete: {e}"))
         }
@@ -4307,6 +4315,14 @@ mod tests {
         assert_eq!(done(ProjectFileOp::Create(a.clone())), Ok(()));
         assert!(a.is_file(), "created with its parent directory");
         assert!(done(ProjectFileOp::Create(a.clone())).is_err(), "no overwrite");
+        // RV-H 12: `b` появился после того, как хаб поставил переименование
+        // в план (там его ещё не было) — писатель его не заменяет.
+        std::fs::write(&b, b"someone else's file").expect("foreign b");
+        let clash = done(ProjectFileOp::Rename { from: a.clone(), to: b.clone() });
+        assert!(clash.as_ref().is_err_and(|e| e.contains("already exists")), "{clash:?}");
+        assert!(a.is_file(), "the project keeps its name");
+        assert_eq!(std::fs::read(&b).expect("b"), b"someone else's file", "not replaced");
+        std::fs::remove_file(&b).expect("drop foreign b");
         assert_eq!(done(ProjectFileOp::Rename { from: a.clone(), to: b.clone() }), Ok(()));
         assert!(b.is_file() && !a.exists());
         assert_eq!(done(ProjectFileOp::Delete(b.clone())), Ok(()));

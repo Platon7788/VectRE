@@ -182,9 +182,8 @@ fn read_entries(path: &Path) -> Result<Vec<FreeEntry>, Problem> {
         Err(e) => {
             // Не стирать: отложить, чтобы следующее сохранение писало в
             // чистое место, а битое можно было разобрать руками.
-            let kept_as = corrupt_path(path);
-            return match std::fs::rename(path, &kept_as) {
-                Ok(()) => {
+            return match set_aside(path, unix_secs()) {
+                Ok(kept_as) => {
                     tracing::warn!(
                         path = %path.display(),
                         kept_as = %kept_as.display(),
@@ -227,19 +226,27 @@ fn read_entries(path: &Path) -> Result<Vec<FreeEntry>, Problem> {
     Ok(out)
 }
 
-/// `<файл>.corrupt-<unix-секунды>` (занято — с суффиксом `-N`).
-fn corrupt_path(path: &Path) -> PathBuf {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+/// Отложить битый файл как `<файл>.corrupt-<secs>` (занято — с суффиксом
+/// `-N`). Имя занимается той же операцией ФС, что и переименование
+/// ([`crate::project_writer::rename_no_clobber`], RV-H H5): «свободно?» и
+/// `rename` порознь дали бы второму экземпляру VectRE (или чужому файлу с
+/// тем же именем) быть молча заменённым.
+fn set_aside(path: &Path, secs: u64) -> std::io::Result<PathBuf> {
     let base = format!("{}.corrupt-{secs}", path.display());
-    let mut candidate = PathBuf::from(&base);
-    let mut n = 1u32;
-    while candidate.exists() {
-        candidate = PathBuf::from(format!("{base}-{n}"));
-        n += 1;
+    for n in 0..1000u32 {
+        let candidate =
+            if n == 0 { PathBuf::from(&base) } else { PathBuf::from(format!("{base}-{n}")) };
+        match crate::project_writer::rename_no_clobber(path, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
     }
-    candidate
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{base}-*: all taken")))
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 fn write_entries(path: &Path, entries: &[FreeEntry]) -> std::io::Result<()> {
@@ -361,6 +368,23 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&kept_as).expect("kept"), "{ half a registry");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&kept_as);
+    }
+
+    /// Имя для битого файла уже занято (прошлый сбой в ту же секунду) —
+    /// занятое не заменяется, берётся следующее.
+    #[test]
+    fn setting_aside_never_replaces_an_earlier_kept_file() {
+        let path = temp("aside-taken");
+        std::fs::write(&path, "new corrupt").expect("write");
+        let taken = PathBuf::from(format!("{}.corrupt-7", path.display()));
+        std::fs::write(&taken, "old corrupt").expect("write");
+        let kept = set_aside(&path, 7).expect("set aside");
+        assert_eq!(kept, PathBuf::from(format!("{}.corrupt-7-1", path.display())));
+        assert_eq!(std::fs::read_to_string(&taken).expect("old"), "old corrupt");
+        assert_eq!(std::fs::read_to_string(&kept).expect("new"), "new corrupt");
+        assert!(!path.exists());
+        let _ = std::fs::remove_file(&taken);
+        let _ = std::fs::remove_file(&kept);
     }
 
     /// Нечитаемый (не битый) файл не перезаписывается вовсе.

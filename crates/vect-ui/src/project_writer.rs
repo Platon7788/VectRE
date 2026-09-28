@@ -389,6 +389,51 @@ fn run(rx: Receiver<Req>, mut session: Session) {
     }
 }
 
+/// Переименовать файл `from` в `to`, **не заменяя** существующий `to`
+/// (RV-H 12): занято — [`std::io::ErrorKind::AlreadyExists`], оба файла
+/// как были. Проверка и переименование — одна операция ФС, без окна между
+/// «`to` свободен» и записью (`std::fs::rename` на Windows —
+/// `MoveFileExW` с `MOVEFILE_REPLACE_EXISTING`, на Unix — `rename(2)`:
+/// оба молча заменяют цель).
+///
+/// Windows — `MoveFileExW` без `MOVEFILE_REPLACE_EXISTING`; Unix — жёсткая
+/// ссылка (`link(2)` не заменяет цель) и удаление старого имени.
+///
+/// # Errors
+/// Цель существует, нет исходного файла, нет прав, другой том.
+pub(crate) fn rename_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        move_no_replace(from, to)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::hard_link(from, to)?;
+        if let Err(e) = std::fs::remove_file(from) {
+            // Старое имя осталось — снять новое, чтобы не было двух.
+            let _ = std::fs::remove_file(to);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    // `std::path::absolute` + `\\?\` не нужен: пути проектов — обычные
+    // полные пути; длинный путь вернёт ошибку ОС, а не заменит файл.
+    let wide =
+        |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(std::iter::once(0)).collect() };
+    let (f, t) = (wide(from), wide(to));
+    // SAFETY: `f` и `t` — UTF-16 строки с завершающим нулём, живые на время
+    // вызова; `MoveFileExW` их только читает.
+    let ok = unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +444,26 @@ mod tests {
     /// мера скорости: под нагрузкой (параллельные гейты) секундные
     /// пределы давали ложные падения. Ожидания кончаются по событию.
     const BOUND: Duration = Duration::from_secs(120);
+
+    /// RV-H 12: переименование не заменяет существующую цель.
+    #[test]
+    fn rename_no_clobber_refuses_an_existing_target_and_keeps_both_files() {
+        let dir = std::env::temp_dir().join(format!("vect-ui-noclobber-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let (a, b, c) = (dir.join("a.vectre"), dir.join("b.vectre"), dir.join("c.vectre"));
+        std::fs::write(&a, b"A").expect("a");
+        std::fs::write(&b, b"B").expect("b");
+        let err = rename_no_clobber(&a, &b).expect_err("b exists");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(std::fs::read(&a).expect("a kept"), b"A");
+        assert_eq!(std::fs::read(&b).expect("b kept"), b"B");
+        rename_no_clobber(&a, &c).expect("free target");
+        assert!(!a.exists());
+        assert_eq!(std::fs::read(&c).expect("c"), b"A");
+        assert!(rename_no_clobber(&a, &dir.join("d.vectre")).is_err(), "no source");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn tmp_project(tag: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
