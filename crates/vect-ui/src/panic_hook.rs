@@ -10,7 +10,7 @@ use std::backtrace::Backtrace;
 use std::cell::Cell;
 use std::io::Write;
 use std::panic::{self, PanicHookInfo};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -129,19 +129,30 @@ fn report_panic(info: &PanicHookInfo<'_>) {
 /// Раньше `fs::write` перезаписывал отчёт первой — и тест
 /// `write_panic_file_lands_under_logs_dir` под нагрузкой читал чужое тело.
 fn write_panic_file(body: &str) -> Option<PathBuf> {
-    use std::io::ErrorKind;
     let dir = logs::default_logs_dir();
     if std::fs::create_dir_all(&dir).is_err() {
         return None;
     }
     let (y, mo, d, h, mi, s) = unix_civil_utc();
-    let name = panic_log_name(y, mo, d, h, mi, s);
+    create_unique(&dir, &panic_log_name(y, mo, d, h, mi, s), body)
+}
+
+/// `name`, `stem-1.log`, `stem-2.log`… — первое имя, которое создалось
+/// новым. Имя, которое не открывается (Windows: файл, удалённый, пока его
+/// держит антивирус или индексатор, — «ожидает удаления», и `create_new`
+/// даёт «доступ запрещён»; каталог с этим именем), — занято, берётся
+/// следующее: раньше такой отказ терял отчёт целиком (и изредка ронял
+/// `two_panics_in_one_second_keep_both_reports`, когда соседний тест
+/// удалял свой отчёт той же секунды).
+fn create_unique(dir: &Path, name: &str, body: &str) -> Option<PathBuf> {
+    use std::io::ErrorKind;
     let stem = name.trim_end_matches(".log");
     for n in 0..1000u32 {
-        let path = if n == 0 { dir.join(&name) } else { dir.join(format!("{stem}-{n}.log")) };
+        let path = if n == 0 { dir.join(name) } else { dir.join(format!("{stem}-{n}.log")) };
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => return f.write_all(body.as_bytes()).ok().map(|()| path),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e)
+                if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::PermissionDenied) => {}
             Err(_) => return None,
         }
     }
@@ -267,6 +278,19 @@ mod tests {
         let body = std::fs::read_to_string(&path).expect("read");
         assert!(body.contains("unit-test panic body"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A name that cannot be opened (here: a directory; on Windows also a
+    /// file pending deletion) is taken — the report goes to the next name.
+    #[test]
+    fn an_unopenable_name_is_skipped_not_the_report_lost() {
+        let dir = std::env::temp_dir().join(format!("vect-ui-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("panic-x.log")).expect("blocker");
+        let path = create_unique(&dir, "panic-x.log", "body").expect("the next name");
+        assert_eq!(path, dir.join("panic-x-1.log"));
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "body");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
