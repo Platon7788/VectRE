@@ -829,6 +829,29 @@ impl Image {
         &self,
         cancel: &Cancel,
     ) -> Result<crate::PointerRelocations, Cancelled> {
+        self.relocation_sites(cancel, false)
+    }
+
+    /// Места base relocations **в коде** — дополнение
+    /// [`pointer_relocations`](Self::pointer_relocations): адреса внутри
+    /// инструкций исполняемых секций, где лежит абсолютный адрес образа
+    /// (`push offset g`, `call [__imp_X]` x86, `mov rcx, imm64` x64). По
+    /// ним отпечаток функции (FID-1) маскирует байты, зависящие от базы
+    /// загрузки. Отмена и отказы цепочки — как у `pointer_relocations`.
+    pub fn code_relocations(
+        &self,
+        cancel: &Cancel,
+    ) -> Result<crate::PointerRelocations, Cancelled> {
+        self.relocation_sites(cancel, true)
+    }
+
+    /// Места релокаций ширины указателя: в исполняемых секциях модуля
+    /// (`in_code`) или вне их.
+    fn relocation_sites(
+        &self,
+        cancel: &Cancel,
+        in_code: bool,
+    ) -> Result<crate::PointerRelocations, Cancelled> {
         let mut out = crate::PointerRelocations::default();
         let mut read = |base: u64, pe: &PeImage, what: &str| {
             let bits = if pe.is_64_bit() { 64 } else { 32 };
@@ -848,7 +871,7 @@ impl Image {
                     })
                     .collect(),
             );
-            out.sites.extend(sites.into_iter().filter(|&a| !in_ranges(&code, a)));
+            out.sites.extend(sites.into_iter().filter(|&a| in_ranges(&code, a) == in_code));
         };
         match &self.inner {
             Inner::Pe(pe) => read(self.base(), pe, "image"),
