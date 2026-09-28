@@ -442,6 +442,15 @@ impl VectServer {
             .map_err(|e| McpError::internal_error(format!("reading the open project: {e}"), None))
     }
 
+    /// Записи в проект без открытого проекта — отказ сразу, до проверки
+    /// адреса (она может стоить поиска функций большого образа).
+    fn require_project(&self) -> Result<(), McpError> {
+        match self.ws.project_path() {
+            Some(_) => Ok(()),
+            None => Err(invalid(crate::workspace::ProjectFailure::NoProject)),
+        }
+    }
+
     /// Проверка адреса записи в проект (RV-H 34): `None` — годится, иначе
     /// ответ-отказ с текстом (`is_error`, как у чтений: аргумент верный,
     /// образ на него не отвечает).
@@ -1841,6 +1850,7 @@ impl VectServer {
         let ws = Arc::clone(self.workspace());
         let name = name.trim().to_owned();
         check_text("name", &name, MAX_NAME, false)?;
+        self.require_project()?;
         // RV-H 34: имя — функции образа (с seed'ами проекта); снять overlay
         // можно и там, где функции больше нет, но не вне образа.
         let target = if name.is_empty() { Target::Mapped } else { Target::Function };
@@ -1872,6 +1882,7 @@ impl VectServer {
         let ws = Arc::clone(self.workspace());
         let text = text.trim().to_owned();
         check_text("text", &text, MAX_COMMENT, true)?;
+        self.require_project()?;
         // RV-H 34: комментарий — к байту образа, а не к адресу, которого нет.
         if let Some(refusal) = self.check_target(&slot, addr, Target::Mapped, ctx.ct).await? {
             return Ok(refusal);
