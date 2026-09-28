@@ -67,6 +67,20 @@ for the architecture.
   panel `egui-prof` lives in `../egui-custom-mods`). Same rules: live
   path-dep, feedback into `VECTRE-FEEDBACK.md`, no edits from VectRE.
 
+## Hash tables (HASH-1)
+Samples are hostile. A map or set keyed by data from the image or the
+user — addresses, RVAs, constants, stack offsets, `Varnode`, names,
+strings, byte fingerprints, paths — is `vect_ir::ImageHashMap` /
+`ImageHashSet` (`foldhash`, random per-process and per-table seed).
+`FxHashMap` / `FxHashSet` are for dense ids our code hands out (`BlockId`,
+`ValueId`, `VarId`, `ExprId`, indices). Iteration order of an
+`ImageHashMap` changes from run to run: sort before anything visible (C,
+listings, MCP, gate hashes, files). The xtask test
+`hash_guard::no_fx_table_is_keyed_by_image_data` fails on an `Fx` table
+whose key starts with `u64`, `i64`, `Varnode`, `String`, `&str`, `Hash`,
+… ; a key that is really an internal counter gets `// fx-ok: <why>` on the
+line or right above it.
+
 ## Profiling
 F11 in the GUI opens the profiler window (recording while open);
 `VECTRE_PROF=1` records from launch, `VECTRE_PROF_ALLOC=1` adds memory

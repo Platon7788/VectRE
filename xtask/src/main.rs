@@ -12,6 +12,7 @@ mod corpus;
 mod disk;
 mod functions_audit;
 mod ghidra;
+mod hash_guard;
 mod msf;
 mod msvc;
 mod outdated;
