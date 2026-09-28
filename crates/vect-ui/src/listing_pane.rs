@@ -175,12 +175,11 @@ impl App {
                 doc.patch_line_comment(addr, &c.text);
             }
             self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
-            // B9a: сохраняем в проект, если он открыт. RVA считаем из VA
-            // относительно `image_base` образа (в `view.image_meta`).
-            if let (Some(project), Some(base)) = (
-                self.view.project_path().map(std::path::Path::to_path_buf),
-                self.view.image_base(image_id),
-            ) {
+            // B9a: сохраняем в проект, если образ — его (scratch — только в
+            // сессии, RV-H H3). Ключ — из VA и базы образа.
+            if let (Some(project), Some(base)) =
+                (self.annotation_project(image_id), self.view.image_base(image_id))
+            {
                 let rva = crate::view::rva_of(addr, base);
                 self.unacked_comments.push((image_id, rva, c.text.clone()));
                 self.send_job(Job::SetComment { project, image_id, rva, text: c.text.clone() });

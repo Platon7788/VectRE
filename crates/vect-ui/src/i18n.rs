@@ -1316,8 +1316,8 @@ impl Key {
             Self::GraphWheelZoom => ("колесо ↔ zoom", "wheel ↔ zoom"),
             Self::StatusSample => ("образец:", "cur.sample:"),
             Self::StatusRenameSessionOnly => (
-                "Имя действует до закрытия: проект не открыт",
-                "Name lives until close: no project open",
+                "Имя действует до закрытия: образ не в проекте",
+                "Name lives until close: the sample is not in a project",
             ),
             Self::RenameTitle => ("Имя функции", "Function name"),
             Self::RenameHint => ("F2 / двойной клик — переименовать", "F2 / double-click — rename"),
@@ -1371,8 +1371,8 @@ impl Key {
                 "Make function not saved to the project: {err}",
             ),
             Self::MakeFunctionNoProject => (
-                "«Сделать функцией»: сначала откройте проект — семя сохраняется в .vectre",
-                "Make function: open a project first — the seed is persisted in .vectre",
+                "«Сделать функцией»: образ не в проекте — семя сохраняется в .vectre",
+                "Make function: the sample is not in a project — the seed is persisted in .vectre",
             ),
             Self::MakeFunctionNotCode => (
                 "«Сделать функцией»: адрес вне исполняемой секции",

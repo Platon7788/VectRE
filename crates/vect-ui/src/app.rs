@@ -2493,13 +2493,14 @@ impl App {
     /// `Msg::UserFunctionAdded { Err }` откатит строку и покажет toast.
     ///
     /// Отказы (без toast'а действия, только тихо в лог):
-    /// - Нет открытого проекта → toast `MakeFunctionNoProject` (seed
-    ///   персистится в `.vectre`; без проекта — не место сохранять).
+    /// - Образ не в проекте (проекта нет или вкладка scratch, RV-H H3) →
+    ///   toast `MakeFunctionNoProject` (seed персистится в `.vectre`; без
+    ///   проекта — не место сохранять).
     /// - Адрес не в исполняемой секции → toast `MakeFunctionNotCode`.
     /// - Строка с таким `addr` уже есть → тихий debug (P дважды на
     ///   одном месте — no-op).
     pub(crate) fn make_function_here(&mut self, image_id: u64, addr: u64) {
-        let Some(project) = self.view.project_path().map(Path::to_path_buf) else {
+        let Some(project) = self.annotation_project(image_id) else {
             let loc = self.locale();
             self.toasts.push_info(loc.t(Key::MakeFunctionNoProject));
             return;
@@ -2543,9 +2544,21 @@ impl App {
         }
     }
 
+    /// Проект, в который пишутся аннотации образа: открытый проект, если
+    /// образ — его (RV-H H3, находка 8). Вкладка scratch живёт рядом с
+    /// проектом, но в нём её нет: её имена и комментарии — только в
+    /// памяти сессии, `.vectre` о них не знает (раньше они уходили туда под
+    /// фиктивным id и оставались сиротами).
+    pub(crate) fn annotation_project(&self, image_id: u64) -> Option<PathBuf> {
+        if is_scratch(image_id) {
+            return None;
+        }
+        self.view.project_path().map(Path::to_path_buf)
+    }
+
     /// Новое имя функции — из диалога F2 или `N` в листинге: строка,
-    /// overlay, снимок, чанки листинга и кэш перекрёстков заново; при
-    /// открытом проекте — в `.vectre` через воркер.
+    /// overlay, снимок, чанки листинга и кэш перекрёстков заново; образ
+    /// проекта — в `.vectre` через воркер, scratch — только в сессии.
     pub(crate) fn apply_rename(&mut self, image_id: u64, rva: u64, name: String) {
         if !self.view.rename_function(image_id, rva, &name) {
             return;
@@ -2563,7 +2576,7 @@ impl App {
         if let Some(t) = self.tables.get_mut(&image_id) {
             t.xref_graph_cache = None;
         }
-        match self.view.project_path().map(Path::to_path_buf) {
+        match self.annotation_project(image_id) {
             Some(project) => {
                 self.unacked_renames.push((image_id, rva, name.clone()));
                 self.send_job(Job::RenameFunction { project, image_id, rva, name });
@@ -6399,6 +6412,63 @@ mod tests {
         assert_eq!(name_of(&app, 0x1000), "sub_14001000");
     }
 
+    /// RV-H H3 (8): a scratch tab next to an open project keeps its names
+    /// and comments in the session — nothing goes to the project's writer
+    /// (the `.vectre` would get rows under a made-up id), and a reload of
+    /// the project neither wipes them nor takes scratch rows from disk.
+    #[test]
+    fn scratch_annotations_stay_in_the_session_and_survive_a_project_reload() {
+        let mut app = app_with_project_image();
+        let path = app.view.project_path().unwrap().to_path_buf();
+        let s = crate::SCRATCH_IMAGE_ID;
+        let base = 0x1400_0000u64;
+        app.view.add_scratch(scratch_tab_id("solo.exe", s));
+        app.view.set_image_meta(s, 64, base);
+        app.view.set_functions(
+            s,
+            vec![crate::view::FunctionRow::folded(base + 0x1000, base, None, None, None)],
+            None,
+        );
+        app.apply_rename(s, 0x1000, "solo_main".into());
+        assert!(app.unacked_renames.is_empty(), "no project write for a scratch tab");
+        assert_eq!(app.view.status(), Some(crate::view::ViewStatus::RenameSessionOnly));
+        let edit = egui_listing::CommentEdit {
+            line: 0,
+            address: Some(base + 0x1004),
+            text: "solo note".into(),
+        };
+        app.on_listing_frame(
+            s,
+            crate::listing_pane::PaneOutput {
+                events: egui_listing::ListingEvents {
+                    comment_edited: Some(edit),
+                    ..Default::default()
+                },
+                visible: 0..0,
+                make_function_here_addr: None,
+            },
+        );
+        assert!(app.unacked_comments.is_empty(), "no project write for a scratch comment");
+        assert_eq!(app.view.comment(s, base + 0x1004), Some("solo note"));
+
+        // A project reload (MCP wrote something) — with stray scratch rows.
+        app.handle_msg(Msg::ProjectOverlayReloaded {
+            path,
+            overlay: [((1, 0x1000), "mcp".to_owned()), ((s, 0x1000), "orphan".to_owned())].into(),
+            comments: [((s, 0x1004), "orphan".to_owned())].into(),
+            user_functions: BTreeMap::new(),
+        });
+        assert_eq!(app.view.overlay_name(s, 0x1000), Some("solo_main"));
+        let row = app.view.row_at_addr(s, base + 0x1000).map(|r| r.name.clone());
+        assert_eq!(row.as_deref(), Some("solo_main"));
+        assert_eq!(app.view.comment(s, base + 0x1004), Some("solo note"));
+        assert_eq!(app.view.overlay_name(1, 0x1000), Some("mcp"), "the project's name applies");
+
+        // The project's own image still goes to the writer.
+        app.apply_rename(1, 0x2000, "proj".into());
+        assert_eq!(app.unacked_renames.len(), 1);
+    }
+
     /// UI-C-13: `X` до конца discovery не шлёт задание (оно заняло бы
     /// поток пула на минуты), а объясняет в статусе.
     #[test]
@@ -8213,6 +8283,18 @@ mod tests {
         app
     }
 
+    /// Проект с образом 1 (вкладка открыта, база и `.text` те же, что у
+    /// [`app_with_exec_section`]) — «Make function» пишется только образу
+    /// проекта (RV-H H3).
+    fn project_app_with_exec_section() -> App {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.view.set_project(PathBuf::from("t.vectre"), vec![project_tab(1, "a.exe")]);
+        app.view.set_image_meta(1, 64, 0x1400_0000);
+        app.sample_sections.insert(1, vec![section(".text", 0x1400_1000, 0x1400_5000)]);
+        app
+    }
+
     #[test]
     fn make_function_here_without_project_shows_a_toast_and_does_not_send_a_job() {
         let mut app = app_with_exec_section();
@@ -8225,24 +8307,31 @@ mod tests {
         );
     }
 
+    /// RV-H H3 (8): a scratch tab next to an open project is not in it —
+    /// its seed would land in the `.vectre` under a made-up id.
     #[test]
-    fn make_function_here_on_data_address_shows_a_toast_and_no_row() {
+    fn make_function_here_on_a_scratch_tab_next_to_a_project_is_refused() {
         let mut app = app_with_exec_section();
         app.view.set_project(PathBuf::from("t.vectre"), Vec::new());
+        app.make_function_here(crate::SCRATCH_IMAGE_ID, 0x1400_2000);
+        let no_project = app.locale().t(Key::MakeFunctionNoProject);
+        assert!(app.toasts.texts().contains(&no_project));
+        assert!(app.view.functions_of(crate::SCRATCH_IMAGE_ID).is_none(), "no optimistic row");
+    }
+
+    #[test]
+    fn make_function_here_on_data_address_shows_a_toast_and_no_row() {
+        let mut app = project_app_with_exec_section();
         // 0x1400_9000 — вне единственной executable-секции.
-        app.make_function_here(crate::SCRATCH_IMAGE_ID, 0x1400_9000);
+        app.make_function_here(1, 0x1400_9000);
         assert!(!app.toasts.is_empty(), "MakeFunctionNotCode toast");
-        assert!(
-            app.view.functions_of(crate::SCRATCH_IMAGE_ID).is_none(),
-            "no row created for a non-code address"
-        );
+        assert!(app.view.functions_of(1).is_none(), "no row created for a non-code address");
     }
 
     #[test]
     fn make_function_here_adds_an_optimistic_row_in_a_project() {
-        let id = crate::SCRATCH_IMAGE_ID;
-        let mut app = app_with_exec_section();
-        app.view.set_project(PathBuf::from("t.vectre"), Vec::new());
+        let id = 1;
+        let mut app = project_app_with_exec_section();
         app.make_function_here(id, 0x1400_2000);
         // Строка появилась немедленно, без ожидания worker'а.
         let LoadState::Ready(rows) = app.view.functions_of(id).expect("rows") else {
@@ -8256,9 +8345,8 @@ mod tests {
     /// UI-V-10: «Make function» и её откат пересобирают чанк листинга.
     #[test]
     fn make_function_here_and_its_rollback_refresh_the_listing_chunk() {
-        let id = crate::SCRATCH_IMAGE_ID;
-        let mut app = app_with_exec_section();
-        app.view.set_project(PathBuf::from("t.vectre"), Vec::new());
+        let id = 1;
+        let mut app = project_app_with_exec_section();
         app.analysis_unlocked.insert(id);
         app.view.mark_slot_open(id);
         app.ensure_doc(id);
@@ -8276,9 +8364,8 @@ mod tests {
 
     #[test]
     fn make_function_here_twice_on_same_address_is_no_op() {
-        let id = crate::SCRATCH_IMAGE_ID;
-        let mut app = app_with_exec_section();
-        app.view.set_project(PathBuf::from("t.vectre"), Vec::new());
+        let id = 1;
+        let mut app = project_app_with_exec_section();
         app.make_function_here(id, 0x1400_2000);
         app.make_function_here(id, 0x1400_2000);
         let LoadState::Ready(rows) = app.view.functions_of(id).expect("rows") else {
@@ -8289,9 +8376,8 @@ mod tests {
 
     #[test]
     fn user_function_added_err_rolls_the_optimistic_row_back_and_toasts() {
-        let id = crate::SCRATCH_IMAGE_ID;
-        let mut app = app_with_exec_section();
-        app.view.set_project(PathBuf::from("t.vectre"), Vec::new());
+        let id = 1;
+        let mut app = project_app_with_exec_section();
         app.make_function_here(id, 0x1400_2000);
         assert_eq!(
             match app.view.functions_of(id).expect("rows") {

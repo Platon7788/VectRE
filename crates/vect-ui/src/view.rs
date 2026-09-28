@@ -454,8 +454,9 @@ impl SuspiciousKind {
 pub enum ViewStatus {
     /// Import click resolved to no image / export in this project.
     NotInProject,
-    /// A function was renamed with no project open: the name lives only in
-    /// this session.
+    /// A function of a sample that is not in a project (no project open, or
+    /// a scratch tab next to one) was renamed: the name lives only in this
+    /// session.
     RenameSessionOnly,
     /// Переход по ссылке листинга не удался: адреса нет ни в одной строке
     /// (вне секций, символ без адреса).
@@ -625,7 +626,18 @@ impl ViewState {
     /// функций. Full-снимки изменившихся функций забываются (C-текст нёс
     /// старое имя) и будут запрошены снова. Возвращает образы, у которых
     /// что-то поменялось.
-    pub fn replace_overlay(&mut self, overlay: BTreeMap<(u64, u64), String>) -> BTreeSet<u64> {
+    ///
+    /// RV-H H3 (8): имена вкладок scratch на диске не живут — снимок с диска
+    /// их не заменяет (прежде reload стирал их), а scratch-строки снимка
+    /// (сироты старых сборок) не принимаются.
+    pub fn replace_overlay(&mut self, mut overlay: BTreeMap<(u64, u64), String>) -> BTreeSet<u64> {
+        overlay.retain(|&(id, _), _| !is_scratch(id));
+        overlay.extend(
+            self.overlay
+                .iter()
+                .filter(|((id, _), _)| is_scratch(*id))
+                .map(|(k, v)| (*k, v.clone())),
+        );
         let mut changed_keys: BTreeSet<(u64, u64)> = BTreeSet::new();
         for (k, name) in &overlay {
             if self.overlay.get(k) != Some(name) {
@@ -673,9 +685,24 @@ impl ViewState {
     /// проба прошла), получают их сразу по VA — раньше reload отправлял всё
     /// в очередь ожидания, и комментарии открытых вкладок пропадали до
     /// повторного открытия. Возвращает образы, у которых что-то поменялось.
-    pub fn replace_comments(&mut self, comments: BTreeMap<(u64, u64), String>) -> BTreeSet<u64> {
+    ///
+    /// RV-H H3 (8): комментарии вкладок scratch — только в памяти сессии:
+    /// снимок с диска их не заменяет, его scratch-строки не принимаются.
+    pub fn replace_comments(
+        &mut self,
+        mut comments: BTreeMap<(u64, u64), String>,
+    ) -> BTreeSet<u64> {
+        comments.retain(|&(id, _), _| !is_scratch(id));
         let old_pending = std::mem::take(&mut self.pending_comments);
         let old_live = std::mem::take(&mut self.comments);
+        comments.extend(
+            old_pending.iter().filter(|((id, _), _)| is_scratch(*id)).map(|(k, v)| (*k, v.clone())),
+        );
+        self.comments = old_live
+            .iter()
+            .filter(|(id, _)| is_scratch(**id))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
         self.pending_comments = comments;
         let ids: Vec<u64> = self
             .images
