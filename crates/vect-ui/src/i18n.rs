@@ -290,6 +290,10 @@ pub enum Key {
     HubOpForgetFree,
     HubConfirmApplyTitle,
     HubConfirmDelete,
+    HubConfirmDeleteFrees,
+    HubConfirmDeleteEmpty,
+    HubConfirmDeleteUnreadable,
+    HubDeleteWaitsRead,
     HubConfirmAnnotations,
     HubConfirmApply,
     HubConfirmDiscardTitle,
@@ -676,6 +680,10 @@ impl Key {
         Self::HubOpForgetFree,
         Self::HubConfirmApplyTitle,
         Self::HubConfirmDelete,
+        Self::HubConfirmDeleteFrees,
+        Self::HubConfirmDeleteEmpty,
+        Self::HubConfirmDeleteUnreadable,
+        Self::HubDeleteWaitsRead,
         Self::HubConfirmAnnotations,
         Self::HubConfirmApply,
         Self::HubConfirmDiscardTitle,
@@ -1140,6 +1148,19 @@ impl Key {
                 "Файл проекта «{name}» будет удалён с диска.",
                 "Project file “{name}” will be deleted from disk.",
             ),
+            Self::HubConfirmDeleteFrees => (
+                "Его семплы станут свободными ({count}): {names}.",
+                "Its samples become free ({count}): {names}.",
+            ),
+            Self::HubConfirmDeleteEmpty => ("Семплов в нём нет.", "It has no samples."),
+            Self::HubConfirmDeleteUnreadable => (
+                "Список его семплов не читается — свободными они не станут.",
+                "Its sample list cannot be read — its samples will not become free.",
+            ),
+            Self::HubDeleteWaitsRead => (
+                "Читается список семплов «{name}» — удаление встанет в план после чтения…",
+                "Reading the samples of “{name}” — the deletion is staged once they are read…",
+            ),
             Self::HubConfirmAnnotations => (
                 "Семплов уходит из проектов: {n}. Их имена функций, комментарии и индекс в прежнем проекте будут потеряны.",
                 "Samples leaving projects: {n}. Their function names, comments and index in the old project will be lost.",
@@ -1437,7 +1458,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 340);
+        assert_eq!(Key::ALL.len(), 344);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

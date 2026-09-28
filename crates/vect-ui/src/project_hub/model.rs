@@ -71,7 +71,9 @@ pub enum Op {
         from: PathBuf,
         to: PathBuf,
     },
-    /// Удалить файл `.vectre`; его семплы становятся свободными.
+    /// Удалить файл `.vectre`; его семплы становятся свободными. Список
+    /// семплов проекта должен быть прочитан (RV-H 11): иначе нечего
+    /// освобождать, и семплы пропали бы вместе с файлом.
     DeleteProject(PathBuf),
     /// Убрать проект из списка (файл не трогается).
     ForgetProject(PathBuf),
@@ -316,6 +318,15 @@ fn apply(view: &mut View, seq: Seq, op: &Op, now: u64, strict: bool) -> Result<(
         }
         Op::DeleteProject(path) => {
             let i = view.project_idx(path).ok_or(Reject::NoProject)?;
+            // RV-H 11: удалить можно проект, чьи семплы известны (они станут
+            // свободными) или чей список не читается вовсе (подтверждение
+            // говорит, что освобождать нечего). Непрочитанный — отказ:
+            // хаб сначала читает список, потом ставит удаление.
+            if strict
+                && matches!(view.projects[i].samples, SamplesView::Unknown | SamplesView::Loading)
+            {
+                return Err(Reject::NotLoaded);
+            }
             let gone = view.projects.remove(i);
             if let SamplesView::Ready(samples) = gone.samples {
                 for s in samples {
@@ -416,6 +427,15 @@ fn apply(view: &mut View, seq: Seq, op: &Op, now: u64, strict: bool) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Что удаление проекта сделает с его семплами — для подтверждения.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deletion {
+    pub project: PathBuf,
+    /// Семплы, которые станут свободными; `None` — список не читается
+    /// (освобождать нечего, о чём и говорит подтверждение).
+    pub samples: Option<Vec<SampleMeta>>,
 }
 
 /// Побочный эффект шага на стороне UI (реестр свободных, недавние проекты).
@@ -654,6 +674,30 @@ impl Plan {
         Ok(())
     }
 
+    /// Удаления проектов плана и их семплы на момент удаления (после
+    /// предыдущих правок плана: перенесённый раньше семпл сюда не входит).
+    #[must_use]
+    pub fn deletions(&self, base: &Base<'_>) -> Vec<Deletion> {
+        let mut view = base_view(base);
+        let now = unix_now();
+        let mut out = Vec::new();
+        for (seq, op) in &self.ops {
+            if let Op::DeleteProject(p) = op
+                && let Some(project) = view.project(p)
+            {
+                let samples = match &project.samples {
+                    SamplesView::Ready(samples) => {
+                        Some(samples.iter().map(|s| s.meta.clone()).collect())
+                    }
+                    _ => None,
+                };
+                out.push(Deletion { project: p.clone(), samples });
+            }
+            let _ = apply(&mut view, *seq, op, now, false);
+        }
+        out
+    }
+
     /// Шаги исполнения, по правке в порядке плана.
     #[must_use]
     pub fn compile(&self, base: &Base<'_>) -> Vec<Step> {
@@ -662,6 +706,8 @@ impl Plan {
         let mut steps = Vec::new();
         for (seq, op) in &self.ops {
             // Что нужно знать о состоянии *до* правки — снять до `apply`.
+            let unreadable = matches!(op, Op::DeleteProject(p)
+                if matches!(view.project(p).map(|p| &p.samples), Some(SamplesView::Failed(_))));
             let freed: Vec<Effect> = match op {
                 Op::DeleteProject(p) => match view.project(p).map(|p| &p.samples) {
                     Some(SamplesView::Ready(samples)) => samples
@@ -693,8 +739,14 @@ impl Plan {
                     on_ok: Vec::new(),
                     label: format!("{} → {}", project_label(from), project_label(to)),
                 }),
+                // Писатель перечитает список семплов перед удалением и
+                // вернёт его (свежее, чем проекция): `unreadable_ok` —
+                // пользователь подтвердил удаление нечитаемого проекта.
                 Op::DeleteProject(p) => steps.push(Step {
-                    action: Some(Action::File(ProjectFileOp::Delete(p.clone()))),
+                    action: Some(Action::File(ProjectFileOp::Delete {
+                        path: p.clone(),
+                        unreadable_ok: unreadable,
+                    })),
                     on_ok: freed,
                     label: project_label(p),
                 }),
@@ -1068,9 +1120,55 @@ mod tests {
         assert!(view.project(&p("A")).is_none());
         assert_eq!(free_names(&view), ["x.exe", "a.dll", "b.dll"]);
         let steps = plan.compile(&fx.base());
-        assert_eq!(steps[0].action, Some(Action::File(ProjectFileOp::Delete(p("A")))));
+        assert_eq!(
+            steps[0].action,
+            Some(Action::File(ProjectFileOp::Delete { path: p("A"), unreadable_ok: false }))
+        );
         assert_eq!(steps[0].on_ok.len(), 2);
         assert!(plan.is_destructive());
+        let del = plan.deletions(&fx.base());
+        assert_eq!(del.len(), 1);
+        let names: Vec<String> = del[0].samples.iter().flatten().map(SampleMeta::name).collect();
+        assert_eq!(names, ["a.dll", "b.dll"], "the confirmation lists them");
+    }
+
+    /// RV-H 11: проект с непрочитанным списком семплов не удаляется —
+    /// его семплы не стали бы свободными; нечитаемый — удаляется, и
+    /// писателю сказано, что так и задумано.
+    #[test]
+    fn a_project_with_unread_samples_cannot_be_deleted() {
+        let mut fx = fixture();
+        let mut plan = Plan::default();
+        assert_eq!(plan.push(&fx.base(), Op::DeleteProject(p("C"))), Err(Reject::NotLoaded));
+        fx.peeks.insert(p("C"), SamplesPeek::Loading);
+        assert_eq!(plan.push(&fx.base(), Op::DeleteProject(p("C"))), Err(Reject::NotLoaded));
+        assert!(plan.is_empty());
+
+        fx.peeks.insert(p("C"), SamplesPeek::Failed("bad file".into()));
+        plan.push(&fx.base(), Op::DeleteProject(p("C"))).expect("unreadable: nothing to free");
+        assert_eq!(plan.deletions(&fx.base())[0].samples, None);
+        let steps = plan.compile(&fx.base());
+        assert_eq!(
+            steps[0].action,
+            Some(Action::File(ProjectFileOp::Delete { path: p("C"), unreadable_ok: true }))
+        );
+
+        // A move out of A before its deletion: the moved sample is not
+        // listed as freed.
+        let mut plan = Plan::default();
+        plan.push(
+            &fx.base(),
+            Op::Attach {
+                src: Src::Stored { project: p("A"), image_id: 1 },
+                meta: meta("a.dll"),
+                to: p("B"),
+            },
+        )
+        .expect("move");
+        plan.push(&fx.base(), Op::DeleteProject(p("A"))).expect("delete");
+        let del = plan.deletions(&fx.base());
+        let names: Vec<String> = del[0].samples.iter().flatten().map(SampleMeta::name).collect();
+        assert_eq!(names, ["b.dll"]);
     }
 
     #[test]

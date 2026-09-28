@@ -111,7 +111,11 @@ pub enum ConfirmOutcome {
 
 #[derive(Debug, Clone)]
 enum Confirm {
-    Apply(Option<Focus>),
+    Apply {
+        focus: Option<Focus>,
+        /// Удаляемые проекты и что станет с их семплами (RV-H 11).
+        deletes: Vec<model::Deletion>,
+    },
     Discard,
 }
 
@@ -196,6 +200,9 @@ pub struct ProjectModalState {
     edit_after_build: Option<PathBuf>,
     /// После пересборки: выделить строку с этим ключом.
     select_after_build: Option<u64>,
+    /// RV-H 11: удалить эти проекты, как только прочитаются их списки
+    /// семплов (без списка удаление не ставится — семплы бы пропали).
+    delete_after_read: Vec<PathBuf>,
     add_target: Option<PathBuf>,
     os_drops: Vec<PathBuf>,
     /// Хаб только что открыт: выделить текущий проект, пересканировать.
@@ -252,6 +259,7 @@ impl ProjectModalState {
             confirm: None,
             edit_after_build: None,
             select_after_build: None,
+            delete_after_read: Vec::new(),
             add_target: None,
             os_drops: Vec::new(),
             fresh: true,
@@ -321,6 +329,7 @@ impl ProjectModalState {
         self.accept_focus = None;
         self.edit_after_build = None;
         self.select_after_build = None;
+        self.delete_after_read.clear();
         self.tree.stop_editing();
         self.fresh = true;
     }
@@ -342,6 +351,24 @@ impl ProjectModalState {
         }
     }
 
+    /// RV-H 11: семплы удалённого проекта (прочитанные писателем прямо
+    /// перед удалением) — в свободные.
+    pub fn release_samples(&mut self, images: &[ImageTab]) {
+        let now = model::unix_now();
+        let mut changed = false;
+        for image in images {
+            let meta = SampleMeta {
+                path: image.path.clone(),
+                kind: Some(image.kind),
+                sha256: image.has_stored_hash().then_some(image.sha256),
+            };
+            changed |= self.registry.add(FreeEntry { meta, added: now });
+        }
+        if changed {
+            self.save_registry();
+        }
+    }
+
     fn save_registry(&mut self) {
         if let Err(e) = self.registry.save() {
             tracing::warn!(%e, "free-sample registry not saved");
@@ -350,10 +377,16 @@ impl ProjectModalState {
     }
 
     /// «Принять»: план пуст — сразу открыть выбранное; разрушительный —
-    /// сначала подтверждение. `Some(focus)` — исполнять можно сейчас.
-    pub fn request_accept(&mut self, focus: Option<Focus>) -> Option<Option<Focus>> {
+    /// сначала подтверждение (со списком семплов удаляемых проектов).
+    /// `Some(focus)` — исполнять можно сейчас.
+    pub fn request_accept(
+        &mut self,
+        current: Option<&Path>,
+        focus: Option<Focus>,
+    ) -> Option<Option<Focus>> {
         if !self.plan.is_empty() && self.plan.is_destructive() {
-            self.confirm = Some(Confirm::Apply(focus));
+            let deletes = self.with_base(current, |plan, base| plan.deletions(base));
+            self.confirm = Some(Confirm::Apply { focus, deletes });
             return None;
         }
         Some(focus)
@@ -436,6 +469,13 @@ impl ProjectModalState {
             })
             .count();
         (done < total).then_some((done, total))
+    }
+
+    /// Тесты: пути реестра свободных семплов.
+    #[cfg(test)]
+    #[must_use]
+    pub fn free_paths(&self) -> Vec<PathBuf> {
+        self.registry.entries().iter().map(|e| e.meta.path.clone()).collect()
     }
 
     /// Тесты: метка шага в полёте.
@@ -861,8 +901,43 @@ fn prepare(
         }
     }
 
+    stage_deletes_after_read(state, current, locale);
     rebuild(ctx, env, state, current, locale);
     state.fresh = false;
+}
+
+/// RV-H 11: удаления, ждавшие чтения списков семплов, — в план, когда
+/// списки прочитаны (или оказались нечитаемыми); ещё не запрошенный —
+/// запросить.
+fn stage_deletes_after_read(state: &mut ProjectModalState, current: Option<&Path>, locale: Locale) {
+    if state.delete_after_read.is_empty() {
+        return;
+    }
+    let view = state.with_base(current, |plan, base| plan.project(base));
+    let mut ops = Vec::new();
+    let mut peek = Vec::new();
+    state.delete_after_read.retain(|path| {
+        let Some(p) = view.project(path) else {
+            return false;
+        };
+        match p.samples {
+            model::SamplesView::Ready(_) | model::SamplesView::Failed(_) => {
+                ops.push(Op::DeleteProject(path.clone()));
+                false
+            }
+            model::SamplesView::Unknown => {
+                peek.push(p.disk_path().to_path_buf());
+                true
+            }
+            model::SamplesView::Loading => true,
+        }
+    });
+    for p in peek {
+        state.want_peek(&p);
+    }
+    if !ops.is_empty() {
+        state.stage(current, locale, ops);
+    }
 }
 
 /// Пересобрать строки, если что-то из входов изменилось.
@@ -1453,6 +1528,7 @@ fn remove_selected(
             let mut ops = Vec::new();
             let mut undo = Vec::new();
             let mut samples = Vec::new();
+            let mut wait_read: Vec<PathBuf> = Vec::new();
             for id in state.tree.selected().collect::<Vec<_>>() {
                 let Some(node) = state.arena.get(id) else { continue };
                 match &node.data().what {
@@ -1461,7 +1537,21 @@ fn remove_selected(
                             undo.push(seq);
                         }
                     }
-                    TreeWhat::Project { path, .. } => ops.push(Op::DeleteProject(path.clone())),
+                    TreeWhat::Project { path, .. } => {
+                        // RV-H 11: семплы проекта должны быть известны —
+                        // иначе сначала прочитать их, потом удалить.
+                        let known = state.view.project(path).is_some_and(|p| {
+                            matches!(
+                                p.samples,
+                                model::SamplesView::Ready(_) | model::SamplesView::Failed(_)
+                            )
+                        });
+                        if known {
+                            ops.push(Op::DeleteProject(path.clone()));
+                        } else {
+                            wait_read.push(path.clone());
+                        }
+                    }
                     TreeWhat::Sample { .. } => {}
                     TreeWhat::Note { .. } => {}
                 }
@@ -1469,9 +1559,11 @@ fn remove_selected(
             samples.extend(tree_items(state));
             // Семплы удаляемых проектов уходят с проектом.
             samples.retain(|it| match it {
-                Item::Stored { project, .. } => !ops
-                    .iter()
-                    .any(|op| matches!(op, Op::DeleteProject(p) if same_path(p, project))),
+                Item::Stored { project, .. } => {
+                    !ops.iter()
+                        .any(|op| matches!(op, Op::DeleteProject(p) if same_path(p, project)))
+                        && !wait_read.iter().any(|p| same_path(p, project))
+                }
                 _ => true,
             });
             move_items(state, current, locale, samples, &Target::Free);
@@ -1479,6 +1571,20 @@ fn remove_selected(
                 let _ = state.with_base(current, |plan, base| plan.undo(base, seq));
             }
             state.stage(current, locale, ops);
+            if let Some(first) = wait_read.first() {
+                state.status = Some(Status {
+                    text: locale
+                        .t(Key::HubDeleteWaitsRead)
+                        .replace("{name}", &model::project_label(first)),
+                    error: false,
+                });
+            }
+            for p in wait_read {
+                if !state.delete_after_read.iter().any(|q| same_path(q, &p)) {
+                    state.delete_after_read.push(p);
+                }
+            }
+            stage_deletes_after_read(state, current, locale);
         }
         Pane::Free => {
             let mut ops = Vec::new();
@@ -1953,21 +2059,17 @@ pub(crate) fn show_confirm(
     let confirm = state.confirm.clone()?;
     let t = |k: Key| locale.t(k);
     let (title, lines, cta): (&str, Vec<String>, &str) = match &confirm {
-        Confirm::Apply(_) => {
+        Confirm::Apply { deletes, .. } => {
             let mut lines = Vec::new();
-            let mut annotated = 0usize;
-            for (_, op) in state.plan.ops() {
-                match op {
-                    Op::DeleteProject(p) => {
-                        lines.push(
-                            t(Key::HubConfirmDelete).replace("{name}", &model::project_label(p)),
-                        );
-                    }
-                    // Перенос в другой проект аннотации не теряет (RV-D 14).
-                    Op::Detach { .. } => annotated += 1,
-                    _ => {}
-                }
+            for d in deletes {
+                lines.push(
+                    t(Key::HubConfirmDelete).replace("{name}", &model::project_label(&d.project)),
+                );
+                lines.push(deleted_samples_line(locale, d.samples.as_deref()));
             }
+            // Перенос в другой проект аннотации не теряет (RV-D 14).
+            let annotated =
+                state.plan.ops().iter().filter(|(_, op)| matches!(op, Op::Detach { .. })).count();
             if annotated > 0 {
                 lines.push(t(Key::HubConfirmAnnotations).replace("{n}", &annotated.to_string()));
             }
@@ -2006,7 +2108,7 @@ pub(crate) fn show_confirm(
     if out.clicked_primary {
         state.confirm = None;
         return Some(match confirm {
-            Confirm::Apply(focus) => ConfirmOutcome::Apply(focus),
+            Confirm::Apply { focus, .. } => ConfirmOutcome::Apply(focus),
             Confirm::Discard => ConfirmOutcome::Discard,
         });
     }
@@ -2014,6 +2116,26 @@ pub(crate) fn show_confirm(
         state.confirm = None;
     }
     None
+}
+
+/// Строка подтверждения: что станет с семплами удаляемого проекта.
+fn deleted_samples_line(locale: Locale, samples: Option<&[SampleMeta]>) -> String {
+    /// Больше имён строка не перечисляет — дальше «…».
+    const NAMES: usize = 6;
+    match samples {
+        None => locale.t(Key::HubConfirmDeleteUnreadable).to_owned(),
+        Some([]) => locale.t(Key::HubConfirmDeleteEmpty).to_owned(),
+        Some(samples) => {
+            let mut names: Vec<String> = samples.iter().take(NAMES).map(SampleMeta::name).collect();
+            if samples.len() > NAMES {
+                names.push("…".to_owned());
+            }
+            locale
+                .t(Key::HubConfirmDeleteFrees)
+                .replace("{count}", &locale.samples_count(samples.len()))
+                .replace("{names}", &names.join(", "))
+        }
+    }
 }
 
 fn icon_btn(
@@ -2128,13 +2250,91 @@ mod tests {
     fn accept_of_a_destructive_plan_needs_confirmation() {
         let mut state = ProjectModalState::default();
         state.stage_free_for_test(PathBuf::from("C:/samples/a.exe"));
-        assert_eq!(state.request_accept(None), Some(None), "adding a free sample is safe");
+        assert_eq!(state.request_accept(None, None), Some(None), "adding a free sample is safe");
         state.plan.clear();
-        state.projects = vec![PathBuf::from("C:/p/A.vectre")];
-        state.stage(None, Locale::En, vec![Op::DeleteProject(PathBuf::from("C:/p/A.vectre"))]);
+        let a = PathBuf::from("C:/p/A.vectre");
+        state.projects = vec![a.clone()];
+        state.stage(None, Locale::En, vec![Op::DeleteProject(a.clone())]);
+        assert_eq!(state.pending(), 0, "RV-H 11: the samples of A are not read yet");
+        let tab = |id, name: &str| {
+            ImageTab::from_path_with_hash(
+                id,
+                &PathBuf::from(format!("C:/bin/{name}")),
+                vect_project::ImageKind::Pe,
+                [id as u8; 32],
+            )
+        };
+        state.set_peek(a.clone(), SamplesPeek::Ready(vec![tab(1, "one.dll"), tab(2, "two.dll")]));
+        state.stage(None, Locale::En, vec![Op::DeleteProject(a.clone())]);
         assert_eq!(state.pending(), 1);
-        assert_eq!(state.request_accept(None), None);
-        assert!(matches!(state.confirm, Some(Confirm::Apply(None))));
+        assert_eq!(state.request_accept(None, None), None);
+        let Some(Confirm::Apply { focus: None, deletes }) = &state.confirm else {
+            panic!("{:?}", state.confirm);
+        };
+        assert_eq!(deletes.len(), 1);
+        let line = deleted_samples_line(Locale::En, deletes[0].samples.as_deref());
+        assert_eq!(line, "Its samples become free (2 samples): one.dll, two.dll.");
+        assert_eq!(
+            deleted_samples_line(Locale::En, None),
+            Locale::En.t(Key::HubConfirmDeleteUnreadable)
+        );
+    }
+
+    /// RV-H 11: Del на проекте с непрочитанным списком семплов сначала
+    /// читает список, а удаление ставит в план, когда тот пришёл; семплы
+    /// удалённого проекта (как их прочитал писатель) становятся свободными.
+    #[test]
+    fn deleting_an_unread_project_reads_its_samples_first() {
+        let ctx = egui::Context::default();
+        egui_material_icons::initialize(&ctx);
+        let mut settings = Settings::default();
+        settings.application.projects_dir =
+            std::env::temp_dir().join("vectre-hub-no-such-dir").display().to_string();
+        let a = PathBuf::from("C:/p/Unread.vectre");
+        settings.application.recent_projects = vec![a.display().to_string()];
+        let view = ViewState::new();
+        let unlocked = HashSet::new();
+        let env = HubEnv { settings: &settings, view: &view, unlocked: &unlocked };
+        let mut state = ProjectModalState::default();
+        let _ = frame(&ctx, &mut state, &env);
+        let id = rows::keys_of(&state.arena)[&rows::project_key(&a)];
+        state.tree.select(id);
+        remove_selected(&mut state, None, Locale::En, Pane::Tree);
+        assert_eq!(state.pending(), 0, "not staged before the list is read");
+        assert_eq!(state.peek_wanted, std::slice::from_ref(&a), "the list is requested");
+        assert!(state.status.as_ref().is_some_and(|s| s.text.contains("Unread")));
+        let _ = state.take_peek_wanted();
+        let _ = frame(&ctx, &mut state, &env);
+        assert_eq!(state.pending(), 0, "still reading");
+
+        let tab = ImageTab::from_path_with_hash(
+            3,
+            Path::new("C:/bin/kept.dll"),
+            vect_project::ImageKind::Pe,
+            [3; 32],
+        );
+        state.set_peek(a.clone(), SamplesPeek::Ready(vec![tab.clone()]));
+        let _ = frame(&ctx, &mut state, &env);
+        assert!(
+            matches!(state.plan.ops(), [(_, Op::DeleteProject(p))] if same_path(p, &a)),
+            "{:?}",
+            state.plan.ops()
+        );
+        assert!(state.delete_after_read.is_empty());
+        assert!(state.view.is_free(Path::new("C:/bin/kept.dll")), "shown as freed at once");
+
+        // Executed: the writer's list (read right before the delete) lands
+        // in the free registry, a sample it saw that the plan did not too.
+        let late = ImageTab::from_path_with_hash(
+            4,
+            Path::new("C:/bin/late.dll"),
+            vect_project::ImageKind::Pe,
+            [4; 32],
+        );
+        state.release_samples(&[tab, late]);
+        let free: Vec<&Path> =
+            state.registry.entries().iter().map(|e| e.meta.path.as_path()).collect();
+        assert_eq!(free, [Path::new("C:/bin/kept.dll"), Path::new("C:/bin/late.dll")]);
     }
 
     #[test]

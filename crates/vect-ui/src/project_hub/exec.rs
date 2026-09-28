@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn effect_only_steps_file_ops_and_fresh_tags() {
         let entry = FreeEntry { meta: SampleMeta::of_path("/b/y".into()), added: 1 };
-        let op = ProjectFileOp::Delete(PathBuf::from("/p/A.vectre"));
+        let op = ProjectFileOp::Delete { path: PathBuf::from("/p/A.vectre"), unreadable_ok: false };
         let file = |label: &str| Step {
             action: Some(Action::File(op.clone())),
             on_ok: Vec::new(),

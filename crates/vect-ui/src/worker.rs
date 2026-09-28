@@ -293,8 +293,19 @@ pub enum Job {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectFileOp {
     Create(PathBuf),
-    Rename { from: PathBuf, to: PathBuf },
-    Delete(PathBuf),
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    /// Удалить `.vectre`. Писатель сначала читает его список семплов
+    /// (RV-H 11) и возвращает его в [`Msg::ProjectFileDone::released`] —
+    /// они становятся свободными. Список не прочитан — файл не удаляется,
+    /// если только `unreadable_ok` (пользователь подтвердил удаление
+    /// проекта, чей список хаб уже не смог прочитать).
+    Delete {
+        path: PathBuf,
+        unreadable_ok: bool,
+    },
 }
 
 pub enum Msg {
@@ -337,6 +348,11 @@ pub enum Msg {
     ProjectFileDone {
         op: ProjectFileOp,
         result: Result<(), String>,
+        /// Удаление: семплы файла, прочитанные писателем прямо перед
+        /// удалением (RV-H 11) — свежее, чем проекция хаба на «Принять»:
+        /// добавленный за это время (MCP, другой процесс) тоже свободен.
+        /// Пусто у прочих операций и при ошибке.
+        released: Vec<ImageTab>,
     },
     /// Ответ на [`Job::PeekProjectImages`].
     ProjectImages {
@@ -2704,7 +2720,9 @@ impl PanicFallback {
             }
             Self::OverlayReloadFailed(path) => Msg::ProjectOverlayFailed { path, err },
             Self::ProjectImages(path) => Msg::ProjectImages { path, result: Err(err) },
-            Self::ProjectFile(op) => Msg::ProjectFileDone { op, result: Err(err) },
+            Self::ProjectFile(op) => {
+                Msg::ProjectFileDone { op, result: Err(err), released: Vec::new() }
+            }
             Self::ChecksumVerified { image_id } => {
                 tracing::warn!(image_id, %err, "sample checksum verify panicked");
                 Msg::ChecksumVerified {
@@ -2774,11 +2792,42 @@ fn handle_project_job(session: &mut Session, job: Job, msgs: &Out, wake: &dyn Fn
             }
         }
         Job::ProjectFile { op } => {
+            // RV-H 11: семплы удаляемого проекта — читаются здесь, на
+            // писателе, прямо перед удалением: план хаба мог устареть.
+            let mut released = Vec::new();
+            let checked = match &op {
+                ProjectFileOp::Delete { path, unreadable_ok } => {
+                    match session.read(path, |p| p.images()) {
+                        Ok(records) => {
+                            released = records
+                                .iter()
+                                .map(|r| {
+                                    ImageTab::from_path_with_hash(r.id, &r.path, r.kind, r.sha256)
+                                })
+                                .collect();
+                            Ok(())
+                        }
+                        Err(err) if *unreadable_ok => {
+                            tracing::warn!(path = %path.display(), %err,
+                                "deleting a project whose sample list is unreadable");
+                            Ok(())
+                        }
+                        Err(err) => Err(format!(
+                            "{}: sample list not read ({err}) — not deleted",
+                            path.display()
+                        )),
+                    }
+                }
+                ProjectFileOp::Create(_) | ProjectFileOp::Rename { .. } => Ok(()),
+            };
             // Файл не должен быть открыт нами на время переименования /
             // удаления (Windows не даст).
             session.close();
-            let result = project_file_op(&op);
-            Msg::ProjectFileDone { op, result }
+            let result = checked.and_then(|()| project_file_op(&op));
+            if result.is_err() {
+                released.clear();
+            }
+            Msg::ProjectFileDone { op, result, released }
         }
         Job::PeekProjectImages { project } => {
             let result = session.read(&project, |p| p.images()).map(|records| {
@@ -2904,7 +2953,7 @@ fn project_file_op(op: &ProjectFileOp) -> Result<(), String> {
                     format!("rename: {e}")
                 }
             }),
-        ProjectFileOp::Delete(path) => {
+        ProjectFileOp::Delete { path, .. } => {
             std::fs::remove_file(path).map_err(|e| format!("delete: {e}"))
         }
     }
@@ -4305,8 +4354,9 @@ mod tests {
         let done = |op: ProjectFileOp| {
             worker.send(Job::ProjectFile { op: op.clone() });
             match recv_until(&worker, |m| matches!(m, Msg::ProjectFileDone { .. })) {
-                Some(Msg::ProjectFileDone { op: got, result }) => {
+                Some(Msg::ProjectFileDone { op: got, result, released }) => {
                     assert_eq!(got, op);
+                    assert!(released.is_empty(), "an empty project frees nothing");
                     result
                 }
                 _ => panic!("no ProjectFileDone for {op:?}"),
@@ -4325,8 +4375,62 @@ mod tests {
         std::fs::remove_file(&b).expect("drop foreign b");
         assert_eq!(done(ProjectFileOp::Rename { from: a.clone(), to: b.clone() }), Ok(()));
         assert!(b.is_file() && !a.exists());
-        assert_eq!(done(ProjectFileOp::Delete(b.clone())), Ok(()));
+        assert_eq!(done(ProjectFileOp::Delete { path: b.clone(), unreadable_ok: false }), Ok(()));
         assert!(!b.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RV-H 11: удаление проекта отдаёт его семплы, прочитанные писателем
+    /// прямо перед удалением (добавленный после «Принять» — тоже), а
+    /// проект с нечитаемым списком удаляет, только если так подтвердили.
+    #[test]
+    fn deleting_a_project_returns_its_samples_and_keeps_an_unreadable_one() {
+        let exe =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !exe.is_file() {
+            vect_image::test_input::missing(format_args!("{}: not present", exe.display()));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vect-ui-pdel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let worker = Worker::spawn(|| {});
+        let done = |op: ProjectFileOp| {
+            worker.send(Job::ProjectFile { op: op.clone() });
+            match recv_until(&worker, |m| matches!(m, Msg::ProjectFileDone { .. })) {
+                Some(Msg::ProjectFileDone { op: got, result, released }) => {
+                    assert_eq!(got, op);
+                    (result, released)
+                }
+                _ => panic!("no ProjectFileDone for {op:?}"),
+            }
+        };
+        // The hub saw an empty project; a sample was added since (an MCP
+        // client) — it is released as well.
+        let a = dir.join("a.vectre");
+        let id = {
+            let p = vect_project::Project::create(&a).expect("create");
+            p.add_image(&exe, None).expect("add")
+        };
+        let (result, released) =
+            done(ProjectFileOp::Delete { path: a.clone(), unreadable_ok: false });
+        assert_eq!(result, Ok(()));
+        assert!(!a.exists());
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].image_id, id);
+        assert!(released[0].path.ends_with("calls-x64-Od.exe"), "{:?}", released[0].path);
+
+        // Not a project: the list is not read, the file stays…
+        let bad = dir.join("bad.vectre");
+        std::fs::write(&bad, b"not a redb file").expect("bad");
+        let (result, released) =
+            done(ProjectFileOp::Delete { path: bad.clone(), unreadable_ok: false });
+        assert!(result.as_ref().is_err_and(|e| e.contains("not deleted")), "{result:?}");
+        assert!(bad.is_file() && released.is_empty());
+        // …unless the user confirmed deleting an unreadable project.
+        let (result, _) = done(ProjectFileOp::Delete { path: bad.clone(), unreadable_ok: true });
+        assert_eq!(result, Ok(()));
+        assert!(!bad.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

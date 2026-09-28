@@ -34,7 +34,7 @@ use crate::theme::{
 use crate::tiles::{self, Pane};
 use crate::toast::ToastState;
 use crate::tools::CatalogCtx;
-use crate::view::{FunctionRow, HexRow, LoadState, ViewState, is_scratch};
+use crate::view::{FunctionRow, HexRow, ImageTab, LoadState, ViewState, is_scratch};
 use crate::vtable::{ImageTables, SegmentRow, section_has_va};
 use crate::windows::{WindowSpec, tool_window};
 use crate::worker::{Job, Msg, ProjectFileOp, Worker};
@@ -872,7 +872,8 @@ impl App {
         if self.project_modal.is_busy() {
             return;
         }
-        if let Some(focus) = self.project_modal.request_accept(focus) {
+        let current = self.view.project_path().map(Path::to_path_buf);
+        if let Some(focus) = self.project_modal.request_accept(current.as_deref(), focus) {
             self.hub_start(focus);
         }
     }
@@ -916,7 +917,7 @@ impl App {
     fn send_hub_action(&mut self, tag: u64, action: project_hub::Action) {
         let job = match action {
             project_hub::Action::File(op) => {
-                if let ProjectFileOp::Delete(path) = &op
+                if let ProjectFileOp::Delete { path, .. } = &op
                     && self.view.project_path().is_some_and(|c| project_hub::same_path(c, path))
                 {
                     // Файл уходит — сохранять индекс некуда; образы проекта
@@ -964,9 +965,9 @@ impl App {
         };
         let claim = self.project_modal.exec_reply(tag, outcome);
         match msg {
-            Msg::ProjectFileDone { op, result } => {
+            Msg::ProjectFileDone { op, result, released } => {
                 if result.is_ok() {
-                    self.on_project_file_done(op, result);
+                    self.on_project_file_done(op, result, released);
                 }
             }
             Msg::AddedImage { .. } | Msg::OpenFailed { .. } => {
@@ -1070,7 +1071,12 @@ impl App {
 
     /// Итог файловой операции над `.vectre` (создание, переименование,
     /// удаление) — выполнена писателем проекта, не UI-потоком.
-    fn on_project_file_done(&mut self, op: ProjectFileOp, result: Result<(), String>) {
+    fn on_project_file_done(
+        &mut self,
+        op: ProjectFileOp,
+        result: Result<(), String>,
+        released: Vec<ImageTab>,
+    ) {
         if let Err(err) = result {
             self.toasts.push_error(err);
             return;
@@ -1096,7 +1102,10 @@ impl App {
                 }
                 self.save_settings();
             }
-            ProjectFileOp::Delete(path) => {
+            ProjectFileOp::Delete { path, .. } => {
+                // RV-H 11: семплы файла, прочитанные писателем перед
+                // удалением, — в свободные (вдобавок к тем, что знал план).
+                self.project_modal.release_samples(&released);
                 self.settings
                     .application
                     .recent_projects
@@ -3576,7 +3585,9 @@ impl App {
                     self.open_project_sample(id);
                 }
             }
-            Msg::ProjectFileDone { op, result } => self.on_project_file_done(op, result),
+            Msg::ProjectFileDone { op, result, released } => {
+                self.on_project_file_done(op, result, released);
+            }
             Msg::WorkerPanicked { err } => {
                 self.toasts.push_error(err);
             }
@@ -6467,6 +6478,25 @@ mod tests {
         assert!(has_tab(&app), "the open tab is untouched");
         assert!(app.project_open, "an error keeps the hub open");
         assert_eq!(app.toasts.len(), 1, "the step's error is shown by the hub, not as a toast");
+    }
+
+    /// RV-H 11: семпл, которого план не знал (добавлен после «Принять»),
+    /// а писатель прочитал перед удалением проекта, становится свободным.
+    #[test]
+    fn a_hub_delete_frees_the_samples_the_writer_read() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let gone =
+            std::env::temp_dir().join(format!("vect-ui-hub-del-{}.vectre", std::process::id()));
+        app.project_open = true;
+        let op = ProjectFileOp::Delete { path: gone.clone(), unreadable_ok: false };
+        app.project_modal.exec_for_test(vec![project_hub::Action::File(op.clone())]);
+        app.drive_hub();
+        let tag = app.project_modal.inflight_tag().expect("the delete in flight");
+        let late = project_tab(5, "late.exe");
+        let late_path = late.path.clone();
+        app.handle_tagged(tag, Msg::ProjectFileDone { op, result: Ok(()), released: vec![late] });
+        assert_eq!(app.project_modal.free_paths(), [late_path]);
     }
 
     /// RV-D 14: перенос — один шаг хаба; вкладка закрывается, только если
