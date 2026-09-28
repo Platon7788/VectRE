@@ -421,3 +421,54 @@ fn an_exported_image_imports_with_its_annotations() {
     assert_eq!(dst.image(moved).unwrap().unwrap().sha256, bundle.sha256());
     assert!(src.images().unwrap().is_empty());
 }
+
+/// RV-H H3 (8): schema 4 before H3 took annotations under any id — a scratch
+/// tab (id with bit 63) wrote names, comments and seeds into the open
+/// project. Such orphan rows stay in the file but nobody sees them, and undo
+/// drops their journal entries instead of spending itself on them.
+#[test]
+fn orphan_rows_of_a_scratch_id_are_hidden_and_skipped_by_undo() {
+    let path = tmp("orphans.vectre");
+    let a = tmp("orph.dmp");
+    let _g = Guard(vec![path.clone(), a.clone()]);
+    write_mdmp(&a);
+    let id = {
+        let project = Project::create(&path).unwrap();
+        let id = project.add_image(&a, None).unwrap();
+        project.rename_function(id, 0x10, "live").unwrap();
+        id
+    };
+    let scratch = (1u64 << 63) | 0xabc;
+    {
+        let db = Database::open(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            txn.open_table(OVERLAY).unwrap().insert((scratch, 0x10), "orphan").unwrap();
+            txn.open_table(COMMENTS).unwrap().insert((scratch, 0x10), "orphan").unwrap();
+            txn.open_table(USER_FUNCTIONS).unwrap().insert((scratch, 0x10), 1u8).unwrap();
+            let mut ops = txn.open_table(OPS).unwrap();
+            ops.insert(100, ("rename", scratch, 0x10, None, "orphan")).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    for read_only in [true, false] {
+        let project = if read_only {
+            Project::open_read(&path).unwrap()
+        } else {
+            Project::open(&path).unwrap()
+        };
+        let names = project.names().unwrap();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert_eq!(names.get(&(id, 0x10)).map(String::as_str), Some("live"));
+        assert_eq!(project.name_of(scratch, 0x10).unwrap(), None);
+        assert!(project.names_of_image(scratch).unwrap().is_empty());
+        assert!(project.comments().unwrap().is_empty());
+        assert!(project.comments_of_image(scratch).unwrap().is_empty());
+        assert!(project.user_functions().unwrap().is_empty());
+        assert!(project.user_functions_of_image(scratch).unwrap().is_empty());
+    }
+    let project = Project::open(&path).unwrap();
+    project.undo().unwrap();
+    assert_eq!(project.name_of(id, 0x10).unwrap(), None, "the live rename was undone");
+    assert!(matches!(project.undo(), Err(Error::NothingToUndo)));
+}

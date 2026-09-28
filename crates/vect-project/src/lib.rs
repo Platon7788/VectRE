@@ -572,22 +572,24 @@ impl Project {
         Ok(txn)
     }
 
-    /// Живые id образов — только для старой схемы (открытой на чтение):
-    /// там строки удалённых образов остались сиротами, и их надо прятать.
-    fn live_filter(&self, txn: &ReadTransaction) -> Result<Option<BTreeSet<u64>>, Error> {
-        if self.schema >= SCHEMA_VERSION {
-            return Ok(None);
-        }
+    /// Живые id образов: строки аннотаций других id — сироты, их чтение
+    /// прячет. Старая схема (1–3, открытая на чтение) оставляла строки
+    /// удалённых образов; схема 4 до RV-H H3 принимала запись под любым id —
+    /// вкладка без проекта (scratch, id с битом 63) писала имена и
+    /// комментарии в открытый проект. Такие строки из файла не удаляются
+    /// (чтение файл не меняет), но не видны никому; новых не бывает:
+    /// запись требует образа ([`require_image`]).
+    fn live_ids(txn: &ReadTransaction) -> Result<BTreeSet<u64>, Error> {
         let table = match txn.open_table(IMAGES) {
             Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(Some(BTreeSet::new())),
+            Err(TableError::TableDoesNotExist(_)) => return Ok(BTreeSet::new()),
             Err(e) => return Err(Error::from_redb(e)),
         };
         let mut ids = BTreeSet::new();
         for entry in table.iter().map_err(Error::from_redb)? {
             ids.insert(entry.map_err(Error::from_redb)?.0.value());
         }
-        Ok(Some(ids))
+        Ok(ids)
     }
 
     fn init_empty(file: std::fs::File, dir: PathBuf) -> Result<Self, Error> {
@@ -1014,7 +1016,7 @@ impl Project {
 
     fn function_index_raw(&self, image_id: u64) -> Result<Option<String>, Error> {
         let txn = self.read()?;
-        if self.live_filter(&txn)?.is_some_and(|live| !live.contains(&image_id)) {
+        if !Self::live_ids(&txn)?.contains(&image_id) {
             return Ok(None);
         }
         let table = match txn.open_table(FUNCTION_INDEX) {
@@ -1146,8 +1148,8 @@ impl Project {
 
     fn seed_rows(&self, image: Option<u64>) -> Result<Vec<(u64, u64)>, Error> {
         let txn = self.read()?;
-        let live = self.live_filter(&txn)?;
-        if let (Some(live), Some(id)) = (&live, image)
+        let live = Self::live_ids(&txn)?;
+        if let Some(id) = image
             && !live.contains(&id)
         {
             return Ok(Vec::new());
@@ -1165,7 +1167,7 @@ impl Project {
         let mut out = Vec::new();
         for entry in range {
             let key = entry.map_err(Error::from_redb)?.0.value();
-            if live.as_ref().is_none_or(|l| l.contains(&key.0)) {
+            if live.contains(&key.0) {
                 out.push(key);
             }
         }
@@ -1184,8 +1186,8 @@ impl Project {
         if self.schema == SCHEMA_V1 && def.name() == OVERLAY.name() {
             return v1_names(&txn, image);
         }
-        let live = self.live_filter(&txn)?;
-        if let (Some(live), Some(id)) = (&live, image)
+        let live = Self::live_ids(&txn)?;
+        if let Some(id) = image
             && !live.contains(&id)
         {
             return Ok(BTreeMap::new());
@@ -1204,7 +1206,7 @@ impl Project {
         for entry in range {
             let (k, v) = entry.map_err(Error::from_redb)?;
             let key = k.value();
-            if live.as_ref().is_none_or(|l| l.contains(&key.0)) {
+            if live.contains(&key.0) {
                 out.insert(key, v.value().to_owned());
             }
         }
@@ -1260,6 +1262,9 @@ impl Project {
             return Ok(self.names_of_image(image_id)?.remove(&rva));
         }
         let txn = self.read()?;
+        if !Self::live_ids(&txn)?.contains(&image_id) {
+            return Ok(None);
+        }
         let table = match txn.open_table(OVERLAY) {
             Ok(t) => t,
             Err(TableError::TableDoesNotExist(_)) => return Ok(None),
@@ -1281,14 +1286,30 @@ impl Project {
                 Err(TableError::TableDoesNotExist(_)) => return Err(Error::NothingToUndo),
                 Err(e) => return Err(Error::from_redb(e)),
             };
-            let (seq, kind, image_id, rva, old) = match ops.last().map_err(Error::from_redb)? {
-                Some((k, v)) => {
-                    let (kind, image_id, rva, old, _new) = v.value();
-                    (k.value(), kind.to_owned(), image_id, rva, old.map(str::to_owned))
+            let live: BTreeSet<u64> = {
+                let images = txn.open_table(IMAGES).map_err(Error::from_redb)?;
+                let mut ids = BTreeSet::new();
+                for entry in images.iter().map_err(Error::from_redb)? {
+                    ids.insert(entry.map_err(Error::from_redb)?.0.value());
                 }
-                None => return Err(Error::NothingToUndo),
+                ids
             };
-            ops.remove(seq).map_err(Error::from_redb)?;
+            // Запись журнала для образа, которого нет (сирота прежних сборок,
+            // см. [`Self::live_ids`]), снимается без отката: её строки никому
+            // не видны, и undo не должен тратиться на них.
+            let (seq, kind, image_id, rva, old) = loop {
+                let op = match ops.last().map_err(Error::from_redb)? {
+                    Some((k, v)) => {
+                        let (kind, image_id, rva, old, _new) = v.value();
+                        (k.value(), kind.to_owned(), image_id, rva, old.map(str::to_owned))
+                    }
+                    None => return Err(Error::NothingToUndo),
+                };
+                ops.remove(op.0).map_err(Error::from_redb)?;
+                if live.contains(&op.2) {
+                    break op;
+                }
+            };
             let key = (image_id, rva);
             unknown = match kind.as_str() {
                 KIND_RENAME => {
