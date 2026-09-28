@@ -41,6 +41,8 @@ use vect_disasm::Flow;
 
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 
+#[cfg(test)]
+mod names_parity_test;
 mod perf;
 mod slots;
 use crate::chunk_build::{ChunkCtx, OVERFLOW, walk_chunk};
@@ -3264,11 +3266,15 @@ where
         phase.finish(perf.stopped(), vect_perf::Detail::Discovery(stopped_discovery()));
         return Err("function discovery was cancelled".into());
     };
-    let parsed = slot.img.parsed(&slot.db);
-    let exports: BTreeMap<u64, String> =
-        parsed.exports_slice().iter().map(|e| (e.addr, e.name.clone())).collect();
     report(AnalysisPhase::Symbols, Some(0.55), format!("naming {} functions", found.len()));
-    let pdb_names = pdb_names(&slot.db, slot.img);
+    // MG-1: имя без overlay — та же свёртка, что у `vectre functions`
+    // (экспорт, PDB, имена rdex), одна выборка на список. Отмена (закрытие
+    // вкладки посреди карты rdex) — как отмена обхода.
+    let Some(mut plain) =
+        vect_db::catch_cancelled(|| vect_db::plain_function_names(&slot.db, slot.img, &found))
+    else {
+        return stop(phase);
+    };
     let mut rows: Vec<FunctionRow> = Vec::with_capacity(found.len());
     // Каждые 64 строки vtable подхватывает новые — до этого было 128, но
     // на 14 000-функциональном образе это давало паузы по секунде между
@@ -3281,8 +3287,7 @@ where
                 addr,
                 base,
                 overlay.get(&rva).map(String::as_str),
-                exports.get(&addr).map(String::as_str),
-                pdb_names.get(&addr).map(String::as_str),
+                plain.remove(&addr).as_deref(),
             )
             .with_bits(bits),
         );
@@ -3316,16 +3321,14 @@ where
 
 /// Строки Функций из сохранённого индекса: адреса — его, ключ и имя —
 /// заново, как у обнаружения ([`load_functions`]): overlay проекта (ключ
-/// [`rva_of`]) ?? экспорт ?? PDB ?? `sub_`.
+/// [`rva_of`]) ?? [`vect_db::plain_function_names`].
 fn cached_rows(
     slot: &Opened,
     cached: &vect_project::FunctionIndex,
     overlay: &BTreeMap<u64, String>,
 ) -> Vec<FunctionRow> {
-    let parsed = slot.img.parsed(&slot.db);
-    let exports: BTreeMap<u64, &str> =
-        parsed.exports_slice().iter().map(|e| (e.addr, e.name.as_str())).collect();
-    let pdb = pdb_names(&slot.db, slot.img);
+    let addrs: Vec<u64> = cached.rows.iter().map(|r| r.addr).collect();
+    let mut plain = vect_db::plain_function_names(&slot.db, slot.img, &addrs);
     cached
         .rows
         .iter()
@@ -3334,8 +3337,7 @@ fn cached_rows(
                 r.addr,
                 cached.base,
                 overlay.get(&rva_of(r.addr, cached.base)).map(String::as_str),
-                exports.get(&r.addr).copied(),
-                pdb.get(&r.addr).map(String::as_str),
+                plain.remove(&r.addr).as_deref(),
             )
             .with_bits(cached.bits)
         })
@@ -3419,16 +3421,6 @@ fn open_slot(
         epoch: 0,
         l2: Arc::default(),
     })
-}
-
-fn pdb_names(db: &Database, img: ImageInput) -> BTreeMap<u64, String> {
-    let Some(bytes) = img.pdb(db) else {
-        return BTreeMap::new();
-    };
-    match vect_symbols::pdb_functions(bytes, img.parsed(db).base()) {
-        Ok(fns) => fns.into_iter().map(|f| (f.addr, f.name)).collect(),
-        Err(_) => BTreeMap::new(),
-    }
 }
 
 fn snapshot_of<F>(
@@ -5723,7 +5715,7 @@ mod tests {
         let slot_with_pdb =
             open_slot(&path, Some(&pdb_path), std::sync::Arc::from(Vec::<u64>::new()))
                 .expect("pdb corpus");
-        let names = pdb_names(&slot_with_pdb.db, slot_with_pdb.img);
+        let names = vect_db::pdb_names(&slot_with_pdb.db, slot_with_pdb.img).clone();
         let busy_addr = *names.iter().find(|(_, n)| *n == "busy").map(|(a, _)| a).expect("busy");
         assert!(funcs.contains(&busy_addr), "discovery нашла busy");
 

@@ -486,7 +486,7 @@ mod tests {
     }
 
     fn frow(name: &str, rva: u64) -> crate::view::FunctionRow {
-        crate::view::FunctionRow::folded(0x1_4000_0000 + rva, 0x1_4000_0000, Some(name), None, None)
+        crate::view::FunctionRow::folded(0x1_4000_0000 + rva, 0x1_4000_0000, Some(name), None)
     }
 
     /// Порядок строк по колонке `col` через `TableRow::compare` — так, как
@@ -566,8 +566,8 @@ mod tests {
         x64.cell(2, &mut out);
         assert_eq!(out, "");
 
-        let x86 = crate::view::FunctionRow::folded(0x40_1000, 0x40_0000, Some("f"), None, None)
-            .with_bits(32);
+        let x86 =
+            crate::view::FunctionRow::folded(0x40_1000, 0x40_0000, Some("f"), None).with_bits(32);
         x86.cell(FN_COL_START, &mut out);
         assert_eq!(out, "00401000", "8 hex digits for a 32-bit image");
     }

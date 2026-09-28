@@ -174,7 +174,7 @@ pub struct FunctionRow {
     /// вкладки (та же, что у листинга и Сегментов); без образа
     /// [`Self::folded`] судит по адресам.
     pub bits: u32,
-    /// Имя без overlay проекта (экспорт ?? PDB ?? `sub_…`), пока overlay
+    /// Имя без overlay проекта ([`vect_db::plain_function_names`]), пока overlay
     /// его заменяет; `None` — overlay нет, `name` и есть это имя. Снятый
     /// overlay (reload после undo или удаления имени через MCP) возвращает
     /// его — прежде строка откатывалась к `sub_…`, и экспорт / PDB-имя
@@ -267,18 +267,15 @@ pub struct SearchHit {
 
 impl FunctionRow {
     /// Overlay передаётся уже выбранным по `(image_id, rva)`, не по VA.
-    pub fn folded(
-        addr: u64,
-        image_base: u64,
-        overlay: Option<&str>,
-        export: Option<&str>,
-        pdb: Option<&str>,
-    ) -> Self {
+    /// `plain` — имя без overlay, свёрнутое воркером
+    /// ([`vect_db::plain_function_names`]: экспорт ?? PDB ?? rdex ?? …, то же,
+    /// что у `vectre functions`, MG-1); `None` — своего имени нет, `sub_…`.
+    pub fn folded(addr: u64, image_base: u64, overlay: Option<&str>, plain: Option<&str>) -> Self {
         let rva = rva_of(addr, image_base);
         // Без образа — по адресам, как `App::va_bits` без пробы: за
         // `u32::MAX` только 64-битный образ.
         let bits = if addr.max(image_base) > u64::from(u32::MAX) { 64 } else { 32 };
-        let plain = folded_function_name(addr, None, export, pdb, None);
+        let plain = folded_function_name(addr, None, plain, None, None);
         let (name, unnamed) = match overlay.filter(|s| !s.is_empty()) {
             Some(own) => (own.to_owned(), Some(plain)),
             None => (plain, None),
@@ -1167,13 +1164,12 @@ impl ViewState {
         if rows.get(pos).is_some_and(|r| r.addr == addr) {
             return false;
         }
-        // Дефолтное «sub_ADDR» — как в IDA до присвоения имени. Overlay
-        // с этим адресом (user rename до make-function; редкий кейс)
-        // побеждает.
+        // Дефолтное «sub_ADDR» — как в IDA до присвоения имени; своё имя
+        // адреса (экспорт, PDB, rdex) приносит `Msg::FunctionsDelta` после
+        // применения seed'а к живому слоту (MG-1). Overlay с этим адресом
+        // (user rename до make-function; редкий кейс) побеждает.
         let overlay = self.overlay.get(&(image_id, rva)).map(String::as_str);
-        let export = None;
-        let pdb = None;
-        let mut row = FunctionRow::folded(addr, base, overlay, export, pdb);
+        let mut row = FunctionRow::folded(addr, base, overlay, None);
         row.bits = bits;
         // Держим таблицу отсортированной по адресу — таблица Функций
         // ожидает это (иначе бинпоиск / сортировка виджета съедет).
@@ -2181,7 +2177,7 @@ mod tests {
         // не догадка по адресам (образ x86 весь ниже 4 GiB и наоборот).
         let mut v = ViewState::default();
         let base = 0x40_0000;
-        let row = FunctionRow::folded(base + 0x1000, base, None, None, None);
+        let row = FunctionRow::folded(base + 0x1000, base, None, None);
         assert_eq!(row.bits, 32, "below 4 GiB the guess is 32");
         assert_eq!(row.clone().with_bits(64).bits, 64);
 
@@ -2213,8 +2209,8 @@ mod tests {
         let base = 0x1_4000_0000;
         v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base)]);
         let rows = vec![
-            FunctionRow::folded(base + 0x1000, base, None, None, None),
-            FunctionRow::folded(base + 0x2000, base, None, None, None),
+            FunctionRow::folded(base + 0x1000, base, None, None),
+            FunctionRow::folded(base + 0x2000, base, None, None),
         ];
         v.set_functions(1, rows.clone(), None);
         let rows_v = v.functions_version(1);
@@ -2247,7 +2243,7 @@ mod tests {
         v.set_project(PathBuf::from("d.vectre"), vec![t]);
         let rows: Vec<FunctionRow> = [low_b, low_a, high]
             .into_iter()
-            .map(|a| FunctionRow::folded(a, base, None, None, None))
+            .map(|a| FunctionRow::folded(a, base, None, None))
             .collect();
         v.set_functions(1, rows.clone(), None);
         let keys: BTreeSet<u64> = rows.iter().map(|r| r.rva).collect();
@@ -2303,8 +2299,8 @@ mod tests {
         let mut v = ViewState::default();
         v.push_image(tab(1, base));
         let rows = vec![
-            FunctionRow::folded(base + 0x1000, base, Some("mine"), Some("CreateFileW"), None),
-            FunctionRow::folded(base + 0x2000, base, None, None, Some("pdb_name")),
+            FunctionRow::folded(base + 0x1000, base, Some("mine"), Some("CreateFileW")),
+            FunctionRow::folded(base + 0x2000, base, None, Some("pdb_name")),
         ];
         v.set_functions(1, rows, None);
         v.set_overlay_name(1, 0x1000, "mine");
@@ -2378,7 +2374,7 @@ mod tests {
         v.add_scratch(a.clone());
         v.set_functions(
             a.image_id,
-            vec![FunctionRow::folded(base + 0x1000, base, Some("alpha"), None, None)],
+            vec![FunctionRow::folded(base + 0x1000, base, Some("alpha"), None)],
             None,
         );
         v.set_snapshot(
@@ -2431,7 +2427,7 @@ mod tests {
         v.add_scratch(s.clone());
         v.set_functions(
             s.image_id,
-            vec![FunctionRow::folded(base + 0x1000, base, Some("solo"), None, None)],
+            vec![FunctionRow::folded(base + 0x1000, base, Some("solo"), None)],
             None,
         );
         v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base), tab(2, base)]);
@@ -2465,7 +2461,7 @@ mod tests {
         assert!(v.current_functions_with_id().is_none(), "no tab → nothing");
         let base = 0x1_4000_0000;
         v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base), tab(2, base)]);
-        v.set_functions(2, vec![FunctionRow::folded(base + 0x1000, base, None, None, None)], None);
+        v.set_functions(2, vec![FunctionRow::folded(base + 0x1000, base, None, None)], None);
         assert!(v.current_functions_with_id().is_none(), "tab 1 has no rows yet");
         assert!(v.select_tab(2));
         let (id, state) = v.current_functions_with_id().expect("tab 2 rows");
@@ -2537,7 +2533,7 @@ mod tests {
         let mut v = ViewState::default();
         let base = 0x1_4000_0000;
         v.push_image(tab(1, base));
-        v.set_functions(1, vec![FunctionRow::folded(base + 0x1000, base, None, None, None)], None);
+        v.set_functions(1, vec![FunctionRow::folded(base + 0x1000, base, None, None)], None);
         v.set_snapshot(1, 0x1000, light_snap_with_kinds(0b0010));
         assert!(v.rename_function(1, 0x1000, "parse"));
         assert!(v.snapshot_of(1, 0x1000).is_some(), "the status snapshot stays");
@@ -2559,7 +2555,7 @@ mod tests {
         v.push_image(tab(1, base));
         let rows: Vec<FunctionRow> = [0x1000, 0x2000]
             .into_iter()
-            .map(|r| FunctionRow::folded(base + r, base, None, None, None))
+            .map(|r| FunctionRow::folded(base + r, base, None, None))
             .collect();
         v.set_functions(1, rows, None);
         let printed = |names_version| FunctionSnapshot {

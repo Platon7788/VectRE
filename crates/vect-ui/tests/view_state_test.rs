@@ -24,7 +24,7 @@ fn tab(id: u64, name: &str, base: u64) -> ImageTab {
 }
 
 fn row(addr: u64, base: u64, overlay: Option<&str>) -> FunctionRow {
-    FunctionRow::folded(addr, base, overlay, None, None)
+    FunctionRow::folded(addr, base, overlay, None)
 }
 
 #[test]
@@ -100,8 +100,8 @@ fn overlay_names_are_per_image_id_and_rva_not_va() {
     assert_eq!(rva_of(va_a, base_a), 0x1000);
     assert_eq!(rva_of(va_b, base_b), 0x1000);
 
-    let a = FunctionRow::folded(va_a, base_a, view.overlay_name(1, 0x1000), None, None);
-    let b = FunctionRow::folded(va_b, base_b, view.overlay_name(2, 0x1000), None, None);
+    let a = FunctionRow::folded(va_a, base_a, view.overlay_name(1, 0x1000), None);
+    let b = FunctionRow::folded(va_b, base_b, view.overlay_name(2, 0x1000), None);
     assert_eq!(a.name, "alpha");
     assert_eq!(b.name, "beta");
     assert_eq!(a.rva, b.rva);
@@ -434,7 +434,7 @@ fn click_import_ordn_selects_ordinal_export() {
     view.set_functions(1, vec![row(base + 0x1000, base, Some("main"))], None);
     view.set_functions(
         2,
-        vec![FunctionRow::folded(base + 0x4000, base, None, Some("ord_4"), None)],
+        vec![FunctionRow::folded(base + 0x4000, base, None, Some("ord_4"))],
         None,
     );
     assert!(view.click_import("bar.dll!Ord4"));

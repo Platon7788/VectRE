@@ -5475,8 +5475,7 @@ mod tests {
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
         app.view.add_scratch(scratch_tab("foo.exe"));
         let a = main_row();
-        let b =
-            crate::view::FunctionRow::folded(0x1400_2000, 0x1400_0000, Some("second"), None, None);
+        let b = crate::view::FunctionRow::folded(0x1400_2000, 0x1400_0000, Some("second"), None);
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![a.clone(), b.clone()], None);
 
         assert!(app.view.select_function(a.rva));
@@ -5509,7 +5508,7 @@ mod tests {
         let base = 0x1400_0000;
         let rows: Vec<crate::view::FunctionRow> = [0x1000u64, 0x2000, 0x3000]
             .iter()
-            .map(|rva| crate::view::FunctionRow::folded(base + rva, base, None, None, None))
+            .map(|rva| crate::view::FunctionRow::folded(base + rva, base, None, None))
             .collect();
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
 
@@ -5549,7 +5548,7 @@ mod tests {
     fn six_rows() -> Vec<crate::view::FunctionRow> {
         let base = 0x1400_0000;
         (1..=6u64)
-            .map(|i| crate::view::FunctionRow::folded(base + i * 0x1000, base, None, None, None))
+            .map(|i| crate::view::FunctionRow::folded(base + i * 0x1000, base, None, None))
             .collect()
     }
 
@@ -6623,7 +6622,7 @@ mod tests {
         app.view.set_image_meta(s, 64, base);
         app.view.set_functions(
             s,
-            vec![crate::view::FunctionRow::folded(base + 0x1000, base, None, None, None)],
+            vec![crate::view::FunctionRow::folded(base + 0x1000, base, None, None)],
             None,
         );
         app.apply_rename(s, 0x1000, "solo_main".into());
@@ -6954,8 +6953,8 @@ mod tests {
         app.view.set_functions(
             crate::SCRATCH_IMAGE_ID,
             vec![
-                crate::view::FunctionRow::folded(base + 0x2000, base, Some("b"), None, None),
-                crate::view::FunctionRow::folded(base + 0x1000, base, Some("a"), None, None),
+                crate::view::FunctionRow::folded(base + 0x2000, base, Some("b"), None),
+                crate::view::FunctionRow::folded(base + 0x1000, base, Some("a"), None),
             ],
             None,
         );
@@ -6988,8 +6987,7 @@ mod tests {
     fn the_table_selection_follows_select_function_and_a_row_click_selects_the_function() {
         let mut app = shell_app();
         let a = main_row();
-        let b =
-            crate::view::FunctionRow::folded(0x1400_2000, 0x1400_0000, Some("second"), None, None);
+        let b = crate::view::FunctionRow::folded(0x1400_2000, 0x1400_0000, Some("second"), None);
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![a.clone(), b.clone()], None);
         let ctx = shell_ctx();
         let _ = frame(&mut app, &ctx);
@@ -7036,7 +7034,6 @@ mod tests {
                     base + 0x1000 + i * 0x40,
                     base,
                     Some(&format!("f_{i:03}")),
-                    None,
                     None,
                 )
             })
@@ -7139,7 +7136,6 @@ mod tests {
                     base + 0x1000 + i * 0x40,
                     base,
                     Some(&format!("f_{i:03}")),
-                    None,
                     None,
                 )
             })
@@ -7436,7 +7432,7 @@ mod tests {
         let mut app = shell_app();
         let base = 0x1400_0000;
         let rows: Vec<crate::view::FunctionRow> = (1..=200u64)
-            .map(|i| crate::view::FunctionRow::folded(base + i * 0x40, base, None, None, None))
+            .map(|i| crate::view::FunctionRow::folded(base + i * 0x40, base, None, None))
             .collect();
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
         let ctx = shell_ctx();
@@ -7544,7 +7540,7 @@ mod tests {
         let base = 0x1400_0000;
         let rows: Vec<crate::view::FunctionRow> = [0x1000u64, 0x2000, 0x2800]
             .iter()
-            .map(|rva| crate::view::FunctionRow::folded(base + rva, base, None, None, None))
+            .map(|rva| crate::view::FunctionRow::folded(base + rva, base, None, None))
             .collect();
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
         assert_eq!(app.view.current_rva(), Some(0x1000));
@@ -7617,7 +7613,7 @@ mod tests {
         app.view.add_scratch(scratch_tab("foo.exe"));
         let base = 0x1400_0000;
         let rows: Vec<crate::view::FunctionRow> = (1..=6u64)
-            .map(|i| crate::view::FunctionRow::folded(base + i * 0x1000, base, None, None, None))
+            .map(|i| crate::view::FunctionRow::folded(base + i * 0x1000, base, None, None))
             .collect();
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
 
@@ -8312,7 +8308,7 @@ mod tests {
     }
 
     fn main_row() -> crate::view::FunctionRow {
-        crate::view::FunctionRow::folded(0x1400_1000, 0x1400_0000, Some("main"), None, None)
+        crate::view::FunctionRow::folded(0x1400_1000, 0x1400_0000, Some("main"), None)
     }
 
     fn light_snapshot() -> crate::view::FunctionSnapshot {
