@@ -948,7 +948,17 @@ fn rebuild(
     current: Option<&Path>,
     locale: Locale,
 ) {
-    let work_fp = (env.unlocked.len(), env.view.images().len(), env.view.current_tab());
+    // RV-H 28: состояние семплов текущего проекта («Открыт», «Разблокирован»,
+    // «Проанализирован») — ровно то, что читает `work` ниже, а не счётчики
+    // вкладок: готовые функции образа их не меняют.
+    let work_fp = work_fingerprint(&state.view, env.view, env.unlocked);
+    // Цвета строк — из темы: смена темы при открытом хабе тоже пересборка.
+    let palette = Palette {
+        accent: crate::theme::accent(),
+        ok: crate::theme::ok(),
+        warn: crate::theme::warn(),
+        danger: crate::theme::danger(),
+    };
     let key = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         state.plan.version().hash(&mut h);
@@ -960,6 +970,7 @@ fn rebuild(
         locale.code().hash(&mut h);
         current.hash(&mut h);
         work_fp.hash(&mut h);
+        [palette.accent, palette.ok, palette.warn, palette.danger].hash(&mut h);
         h.finish()
     };
     if state.built == Some(key) {
@@ -986,27 +997,9 @@ fn rebuild(
         state.prober.want(ctx, &f.meta.path, f.meta.sha256.is_none());
     }
 
-    let view = env.view;
-    let unlocked = env.unlocked;
-    let work = |id: u64| -> Option<WorkState> {
-        if matches!(view.functions_of(id), Some(LoadState::Ready(_))) {
-            Some(WorkState::Analyzed)
-        } else if unlocked.contains(&id) {
-            Some(WorkState::Unlocked)
-        } else if view.images().iter().any(|i| i.image_id == id) {
-            Some(WorkState::Open)
-        } else {
-            None
-        }
-    };
+    let work = |id: u64| work_state(env.view, env.unlocked, id);
     let expanded_set = &state.expanded;
     let expanded = |p: &Path| expanded_set.contains(&path_key(p));
-    let palette = Palette {
-        accent: crate::theme::accent(),
-        ok: crate::theme::ok(),
-        warn: crate::theme::warn(),
-        danger: crate::theme::danger(),
-    };
     let cx = BuildCtx { locale, palette, prober: &state.prober, work: &work, expanded: &expanded };
     let arena = rows::build_tree(&state.view, &cx);
     let free_rows = rows::build_free(&state.view, &cx);
@@ -1055,6 +1048,37 @@ fn rebuild(
         state.tree.select(id);
         state.tree.scroll_to(id);
     }
+}
+
+/// Состояние семпла `id` текущего проекта в рабочей области.
+fn work_state(view: &ViewState, unlocked: &HashSet<u64>, id: u64) -> Option<WorkState> {
+    if matches!(view.functions_of(id), Some(LoadState::Ready(_))) {
+        Some(WorkState::Analyzed)
+    } else if unlocked.contains(&id) {
+        Some(WorkState::Unlocked)
+    } else if view.images().iter().any(|i| i.image_id == id) {
+        Some(WorkState::Open)
+    } else {
+        None
+    }
+}
+
+/// Отпечаток состояний семплов, которые сборка строк спрашивает у
+/// [`work_state`]: сохранённые семплы текущего проекта прошлой проекции.
+/// Сменилась проекция — сменились и другие части ключа пересборки, так что
+/// прошлой достаточно.
+fn work_fingerprint(projection: &View, view: &ViewState, unlocked: &HashSet<u64>) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in projection.projects.iter().filter(|p| p.current) {
+        if let model::SamplesView::Ready(samples) = &p.samples {
+            for s in samples.iter().filter(|s| s.pending.is_none()) {
+                if let Some(id) = s.image_id {
+                    (id, work_state(view, unlocked, id)).hash(&mut h);
+                }
+            }
+        }
+    }
+    h.finish()
 }
 
 fn tree_columns(locale: Locale) -> Vec<ColumnDef> {
@@ -2335,6 +2359,57 @@ mod tests {
         let free: Vec<&Path> =
             state.registry.entries().iter().map(|e| e.meta.path.as_path()).collect();
         assert_eq!(free, [Path::new("C:/bin/kept.dll"), Path::new("C:/bin/late.dll")]);
+    }
+
+    /// RV-H 28: функции образа готовы — бейдж семпла текущего проекта
+    /// сменился на «Проанализирован» без других изменений хаба.
+    #[test]
+    fn the_analyzed_badge_follows_the_functions_of_the_image() {
+        let ctx = egui::Context::default();
+        egui_material_icons::initialize(&ctx);
+        let mut settings = Settings::default();
+        settings.application.projects_dir =
+            std::env::temp_dir().join("vectre-hub-no-such-dir").display().to_string();
+        let cur = PathBuf::from("C:/p/Cur.vectre");
+        let tab = ImageTab::from_path_with_hash(
+            1,
+            Path::new("C:/bin/one.dll"),
+            vect_project::ImageKind::Pe,
+            [1; 32],
+        );
+        let mut view = ViewState::new();
+        view.set_project(cur.clone(), vec![tab.clone()]);
+        let unlocked = HashSet::new();
+        let mut state = ProjectModalState::default();
+        let state_of = |state: &ProjectModalState| {
+            let id = rows::keys_of(&state.arena)[&rows::sample_key(&cur, Some(1), None)];
+            let mut s = String::new();
+            egui_vtree::TreeNode::cell(state.arena.get(id).expect("row").data(), 4, &mut s);
+            s
+        };
+        {
+            let env = HubEnv { settings: &settings, view: &view, unlocked: &unlocked };
+            let _ = frame(&ctx, &mut state, &env);
+            // The first frame forgets old lists and asks for the current one.
+            assert_eq!(state.take_peek_wanted(), std::slice::from_ref(&cur));
+            state.set_peek(cur.clone(), SamplesPeek::Ready(vec![tab]));
+            // The file is known to exist: no probe reply rebuilds the rows.
+            let here = probe::FileStat {
+                exists: Some(true),
+                size: Some(1),
+                kind: Some(vect_project::ImageKind::Pe),
+                sha256: None,
+            };
+            state.prober.insert_for_test(Path::new("C:/bin/one.dll"), here);
+            let _ = frame(&ctx, &mut state, &env);
+        }
+        assert_eq!(state_of(&state), Locale::Ru.t(Key::HubStOpen));
+        view.set_functions(1, Vec::new(), None);
+        {
+            let env = HubEnv { settings: &settings, view: &view, unlocked: &unlocked };
+            let _ = frame(&ctx, &mut state, &env);
+        }
+        assert_eq!(state_of(&state), Locale::Ru.t(Key::HubSampleAnalyzed));
     }
 
     #[test]

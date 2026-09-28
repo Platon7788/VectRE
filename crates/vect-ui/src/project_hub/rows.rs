@@ -243,7 +243,7 @@ pub fn free_key(path: &Path) -> u64 {
 }
 
 /// Состояние семпла текущего проекта в рабочей области.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkState {
     Analyzed,
     Unlocked,
