@@ -96,6 +96,8 @@ pub fn shallow_fingerprint(
     let mut callees = Vec::new();
     let (mut bytes, mut insns) = (0u32, 0u32);
     let window = dis.max_insn_len();
+    // Буферы инструкции — одни на функцию: горячий путь без выделений.
+    let (mut body, mut notes): (Vec<u8>, Vec<u8>) = (Vec::with_capacity(16), Vec::new());
     for &(start, end) in &blocks {
         h.update([tag::BLOCK]);
         let mut at = start;
@@ -113,8 +115,9 @@ pub fn shallow_fingerprint(
                 continue;
             }
             let fields = dis.fields(raw, at);
-            let mut body = raw[..len].to_vec();
-            let mut notes: Vec<u8> = Vec::new();
+            body.clear();
+            body.extend_from_slice(&raw[..len]);
+            notes.clear();
             for f in fields.iter() {
                 let (from, to) = (usize::from(f.offset), usize::from(f.offset + f.size));
                 let field_at = at + u64::from(f.offset);
