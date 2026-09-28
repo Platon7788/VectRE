@@ -243,28 +243,79 @@ impl Walker<'_, '_> {
                     Ok(Flow::Goto(target))
                 }
             }
-            Region::While { body, .. }
-            | Region::DoWhile { body, .. }
-            | Region::For { body, .. } => {
-                if self.contains(body, target) {
-                    self.region_from(body, target)
-                } else {
-                    Ok(Flow::Goto(target))
+            // `goto` в тело цикла — как в C: тело доигрывается с метки, дальше
+            // цикл идёт обычным порядком (условие, шаг, следующая итерация);
+            // `break` тела — выход из этого цикла. Прежде тело исполнялось с
+            // метки один раз, и цикл обрывался (RV-H H2: `goto` на первую
+            // копию хвоста ведёт внутрь циклов и `switch`).
+            Region::While { cond, body } => {
+                if !self.contains(body, target) {
+                    return Ok(Flow::Goto(target));
+                }
+                match self.body_from(body, target)? {
+                    Flow::Fall | Flow::Continue => self.eval_while(cond, body),
+                    Flow::Break => Ok(Flow::Fall),
+                    other => Ok(other),
                 }
             }
-            Region::Switch { cases, default, .. } => {
-                for (_, body) in &cases {
-                    if self.contains(*body, target) {
-                        return self.region_from(*body, target);
+            Region::DoWhile { cond, body } => {
+                if !self.contains(body, target) {
+                    return Ok(Flow::Goto(target));
+                }
+                match self.body_from(body, target)? {
+                    Flow::Fall | Flow::Continue => {
+                        if self.ev.eval_expr(cond)?.0 == 0 {
+                            Ok(Flow::Fall)
+                        } else {
+                            self.eval_do_while(cond, body)
+                        }
                     }
+                    Flow::Break => Ok(Flow::Fall),
+                    other => Ok(other),
                 }
-                if let Some(d) = default.filter(|&d| self.contains(d, target)) {
-                    return self.region_from(d, target);
+            }
+            Region::For { cond, step, body, .. } => {
+                if !self.contains(body, target) {
+                    return Ok(Flow::Goto(target));
                 }
-                Ok(Flow::Goto(target))
+                match self.body_from(body, target)? {
+                    Flow::Fall | Flow::Continue => {
+                        if let Some(e) = step {
+                            let _ = self.ev.eval_expr(e)?;
+                        }
+                        self.eval_for(None, cond, step, body)
+                    }
+                    Flow::Break => Ok(Flow::Fall),
+                    other => Ok(other),
+                }
+            }
+            // `goto` в руку `switch`: рука доигрывается с метки, её `break` —
+            // выход из этого `switch`, как у руки, выбранной значением.
+            Region::Switch { cases, default, .. } => {
+                let arm = cases
+                    .iter()
+                    .map(|(_, b)| *b)
+                    .chain(default)
+                    .find(|&b| self.contains(b, target));
+                match arm {
+                    Some(b) => {
+                        let flow = self.region_from(b, target)?;
+                        self.after_switch_arm(flow)
+                    }
+                    None => Ok(Flow::Goto(target)),
+                }
             }
             _ => Ok(Flow::Goto(target)),
         }
+    }
+
+    /// Тело цикла с метки `target` — внутри этого цикла (`loops` для
+    /// `break` из `switch` в теле).
+    fn body_from(&mut self, body: RegionId, target: RegionId) -> Result<Flow, InterpError> {
+        self.loops += 1;
+        let flow = self.region_from(body, target);
+        self.loops -= 1;
+        flow
     }
 
     fn resume_goto(&mut self, target: RegionId) -> Result<Flow, InterpError> {
@@ -397,16 +448,27 @@ impl Walker<'_, '_> {
         // dispatch prefixes (`sub`/`cmp` chain). Builder bakes successor
         // *bodies* into the matched arm.
         if let Some((_, body)) = cases.iter().find(|(arm, _)| arm_hit(arm, v, size, signed)) {
-            // High: table-block Assigns (lea rcx=ImageBase) then BranchInd dest.
-            // Print ignores `dispatch` so C does not load the PE table. Eval
-            // follows the table `JumpInd dest` (dest_succ), not the structured
-            // arm: lua two-level tables arm dest-table slots 1:1, High jumps
-            // to the loaded dest. C still prints dest bodies (oracle3).
+            // High: table-block Assigns (lea rcx=ImageBase) then BranchInd
+            // dest. Print ignores `dispatch` so C does not load the PE table;
+            // eval runs those Assigns, then the structured arm — the arm C
+            // prints (RV-H H1c: before, eval followed the table's own jump
+            // as High and never ran table arms). An arm the builder could
+            // not structure (target outside the found blocks) is the table
+            // jump itself (`Region::JumpInd`) and continues as High. A table
+            // whose computed destination is not a CFG successor of its block
+            // (the CFG did not follow it) leaves the function for High: the
+            // tree follows the table jump too, whatever arm C prints.
             if let Some(d) = dispatch {
                 self.eval_leaf(d)?;
-                if let Some(ret) = self.table_return_val(d) {
-                    let flow = self.eval_return(Some(ret))?;
-                    return self.after_switch_arm(flow);
+                if let Some(Stmt::JumpInd { target, .. }) =
+                    self.high_block(d).and_then(|b| b.stmts.last())
+                {
+                    let target = *target;
+                    let dest = self.ev.eval_expr(target)?.0 as u64;
+                    if self.succ_at(d, dest).is_none() {
+                        let flow = self.eval_return(Some(target))?;
+                        return self.after_switch_arm(flow);
+                    }
                 }
             }
             let flow = self.region(*body)?;
@@ -458,13 +520,6 @@ impl Walker<'_, '_> {
             return Ok(Flow::Stop(if end == self.exit { Stop::Exit } else { Stop::Left(end) }));
         }
         Ok(Flow::Fall)
-    }
-
-    fn table_return_val(&self, id: BlockId) -> Option<ExprId> {
-        match self.high_block(id)?.stmts.last() {
-            Some(Stmt::JumpInd { target, .. }) => Some(*target),
-            _ => None,
-        }
     }
 
     /// Dest = `start` преемника блока с этим `Return`/`JumpInd` — доигрываем
