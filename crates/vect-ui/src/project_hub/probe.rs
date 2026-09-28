@@ -1,15 +1,24 @@
-//! Файловые пробы хаба на своём потоке: есть ли файл, размер, вид по
-//! магии, sha256 свободного семпла, `*.vectre` в каталоге проектов. UI-поток
-//! диска не касается: тысячи `metadata` и хэш гигабайтного дампа идут
-//! здесь, результаты забираются пачкой в начале кадра.
+//! Файловые пробы хаба на небольшом пуле потоков: есть ли файл, размер,
+//! вид по магии, sha256 свободного семпла, `*.vectre` в каталоге проектов.
+//! UI-поток диска не касается: тысячи `metadata` и хэш гигабайтного дампа
+//! идут здесь, результаты забираются пачкой в начале кадра.
+//!
+//! **Дешёвое вперёд, хэш не держит остальных** (RV-H 32). Раньше один
+//! поток шёл по очереди, и хэш дампа в 1 ГиБ задерживал каждую проверку
+//! «есть ли файл» за ним. Теперь [`WORKERS`] потоков берут из двух очередей:
+//! дешёвые пробы (`metadata` + 4 байта магии, скан каталога) — всегда
+//! первыми; хэш — только когда дешёвых нет, и не больше `WORKERS - 1`
+//! разом, так что один поток всегда свободен для дешёвых. Проба с хэшем
+//! отвечает дважды: сразу (без хэша), потом с хэшем.
 //!
 //! Сетевые пути и устройства ([`vect_project::is_share_or_device`]) не
 //! трогаются вовсе — «неизвестно», а не SMB-сессия ради значка в списке.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
 use vect_project::ImageKind;
@@ -18,6 +27,8 @@ use super::model::path_key;
 
 /// Больше этого хэш свободного семпла в фоне не считается.
 const HASH_LIMIT: u64 = 1 << 30;
+/// Потоков проб. Хэшируют не больше `WORKERS - 1` разом.
+pub const WORKERS: usize = 3;
 
 /// Что узнали о файле.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,24 +40,87 @@ pub struct FileStat {
     pub sha256: Option<[u8; 32]>,
 }
 
-enum Req {
+impl FileStat {
+    /// Хэш этого файла имеет смысл считать в фоне.
+    fn hashable(&self) -> bool {
+        self.exists == Some(true)
+            && self.kind.is_some()
+            && self.size.is_some_and(|n| n <= HASH_LIMIT)
+    }
+}
+
+/// Проба пути на потоке пула.
+type ProbeFn<T> = Arc<dyn Fn(&Path) -> T + Send + Sync>;
+
+/// Сами пробы (в тестах — подконтрольные подделки).
+#[derive(Clone)]
+pub struct Probes {
+    pub stat: ProbeFn<FileStat>,
+    pub hash: ProbeFn<Option<[u8; 32]>>,
+    pub scan: ProbeFn<Vec<PathBuf>>,
+}
+
+impl Default for Probes {
+    fn default() -> Self {
+        Self { stat: Arc::new(stat_file), hash: Arc::new(hash_file), scan: Arc::new(scan_dir) }
+    }
+}
+
+enum Cheap {
     Stat { path: PathBuf, hash: bool },
     Scan(PathBuf),
 }
 
-enum Resp {
-    Stat(PathBuf, FileStat),
-    Scan(PathBuf, Vec<PathBuf>),
+/// Задание пула с поколением [`Prober::reset`]: ответы прошлого поколения
+/// отбрасываются.
+struct Queue {
+    cheap: VecDeque<(u64, Cheap)>,
+    hash: VecDeque<(u64, PathBuf, FileStat)>,
+    /// Сколько потоков сейчас хэширует.
+    hashing: usize,
+    closed: bool,
 }
 
-/// Фоновый пробник. Поток поднимается при первом запросе.
+struct Shared {
+    q: Mutex<Queue>,
+    cv: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.q.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+enum Resp {
+    Stat(u64, PathBuf, FileStat),
+    Scan(u64, PathBuf, Vec<PathBuf>),
+}
+
+struct Pool {
+    shared: Arc<Shared>,
+    rx: Receiver<Resp>,
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.shared.lock().closed = true;
+        self.shared.cv.notify_all();
+    }
+}
+
+/// Фоновый пробник. Пул поднимается при первом запросе.
 #[derive(Default)]
 pub struct Prober {
-    chan: Option<(Sender<Req>, Receiver<Resp>)>,
-    requested: HashSet<String>,
+    probes: Probes,
+    pool: Option<Pool>,
+    /// Путь → просили ли хэш.
+    requested: HashMap<String, bool>,
     stats: HashMap<String, FileStat>,
     scans: HashMap<String, Vec<PathBuf>>,
     scan_requested: HashSet<String>,
+    /// Поколение [`Self::reset`].
+    generation: u64,
     version: u64,
 }
 
@@ -60,6 +134,13 @@ impl std::fmt::Debug for Prober {
 }
 
 impl Prober {
+    /// Пробник с подменёнными пробами (тесты).
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_probes(probes: Probes) -> Self {
+        Self { probes, ..Self::default() }
+    }
+
     /// Растёт, когда пришли новые результаты.
     #[must_use]
     pub fn version(&self) -> u64 {
@@ -77,44 +158,47 @@ impl Prober {
         self.scans.get(&path_key(dir)).map(Vec::as_slice)
     }
 
-    /// Всё забыть (кнопка «Обновить»).
+    /// Всё забыть (кнопка «Обновить»): ждущие задания снимаются, ответы
+    /// начатых до сброса не принимаются (диск мог измениться).
     pub fn reset(&mut self) {
         self.requested.clear();
         self.stats.clear();
         self.scans.clear();
         self.scan_requested.clear();
+        self.generation += 1;
+        if let Some(pool) = &self.pool {
+            let mut q = pool.shared.lock();
+            q.cheap.clear();
+            q.hash.clear();
+        }
         self.version += 1;
     }
 
-    /// Попросить пробу `path` (один раз на путь). `hash` — считать sha256.
+    /// Попросить пробу `path` (один раз на путь). `hash` — считать sha256;
+    /// путь, пробованный без хэша, с `hash` пробуется ещё раз.
     pub fn want(&mut self, ctx: &egui::Context, path: &Path, hash: bool) {
-        if self.requested.insert(path_key(path)) {
-            self.send(ctx, Req::Stat { path: path.to_path_buf(), hash });
+        let key = path_key(path);
+        match self.requested.get(&key) {
+            Some(&hashed) if hashed || !hash => return,
+            _ => {}
         }
+        self.requested.insert(key, hash);
+        self.send(ctx, Cheap::Stat { path: path.to_path_buf(), hash });
     }
 
     pub fn want_scan(&mut self, ctx: &egui::Context, dir: &Path) {
         if self.scan_requested.insert(path_key(dir)) {
-            self.send(ctx, Req::Scan(dir.to_path_buf()));
+            self.send(ctx, Cheap::Scan(dir.to_path_buf()));
         }
     }
 
-    fn send(&mut self, ctx: &egui::Context, req: Req) {
-        if self.chan.is_none() {
-            let (req_tx, req_rx) = mpsc::channel::<Req>();
-            let (resp_tx, resp_rx) = mpsc::channel::<Resp>();
-            let ctx = ctx.clone();
-            let spawned = std::thread::Builder::new()
-                .name("vect-ui-hub-probe".into())
-                .spawn(move || run(&req_rx, &resp_tx, &ctx));
-            if let Err(err) = spawned {
-                tracing::warn!(%err, "hub probe thread not started");
-                return;
-            }
-            self.chan = Some((req_tx, resp_rx));
+    fn send(&mut self, ctx: &egui::Context, req: Cheap) {
+        if self.pool.is_none() {
+            self.pool = spawn_pool(ctx, &self.probes);
         }
-        if let Some((tx, _)) = &self.chan {
-            let _ = tx.send(req);
+        if let Some(pool) = &self.pool {
+            pool.shared.lock().cheap.push_back((self.generation, req));
+            pool.shared.cv.notify_one();
         }
     }
 
@@ -122,18 +206,28 @@ impl Prober {
     /// дописывания хэшей в реестр).
     pub fn poll(&mut self) -> Vec<(PathBuf, FileStat)> {
         let mut got = Vec::new();
-        let Some((_, rx)) = &self.chan else {
+        let Some(pool) = &self.pool else {
             return got;
         };
-        while let Ok(resp) = rx.try_recv() {
+        while let Ok(resp) = pool.rx.try_recv() {
             match resp {
-                Resp::Stat(path, stat) => {
-                    self.stats.insert(path_key(&path), stat);
+                Resp::Stat(generation, path, mut stat) if generation == self.generation => {
+                    let key = path_key(&path);
+                    // Повторная дешёвая проба не стирает уже посчитанный хэш
+                    // того же файла.
+                    if stat.sha256.is_none()
+                        && let Some(old) = self.stats.get(&key)
+                        && old.size == stat.size
+                    {
+                        stat.sha256 = old.sha256;
+                    }
+                    self.stats.insert(key, stat);
                     got.push((path, stat));
                 }
-                Resp::Scan(dir, found) => {
+                Resp::Scan(generation, dir, found) if generation == self.generation => {
                     self.scans.insert(path_key(&dir), found);
                 }
+                Resp::Stat(..) | Resp::Scan(..) => continue,
             }
             self.version += 1;
         }
@@ -142,37 +236,97 @@ impl Prober {
 
     #[cfg(test)]
     pub fn insert_for_test(&mut self, path: &Path, stat: FileStat) {
-        self.requested.insert(path_key(path));
+        self.requested.insert(path_key(path), true);
         self.stats.insert(path_key(path), stat);
         self.version += 1;
     }
 }
 
-fn run(rx: &Receiver<Req>, tx: &Sender<Resp>, ctx: &egui::Context) {
-    while let Ok(req) = rx.recv() {
-        let resp = match req {
-            Req::Stat { path, hash } => {
-                let stat = stat_file(&path, hash);
-                Resp::Stat(path, stat)
+fn spawn_pool(ctx: &egui::Context, probes: &Probes) -> Option<Pool> {
+    let shared = Arc::new(Shared {
+        q: Mutex::new(Queue {
+            cheap: VecDeque::new(),
+            hash: VecDeque::new(),
+            hashing: 0,
+            closed: false,
+        }),
+        cv: Condvar::new(),
+    });
+    let (tx, rx) = mpsc::channel::<Resp>();
+    let mut started = 0;
+    for i in 0..WORKERS {
+        let (shared, tx, ctx, probes) =
+            (Arc::clone(&shared), tx.clone(), ctx.clone(), probes.clone());
+        let spawned = std::thread::Builder::new()
+            .name(format!("vect-ui-hub-probe-{i}"))
+            .spawn(move || run(&shared, &tx, &ctx, &probes));
+        match spawned {
+            Ok(_) => started += 1,
+            Err(err) => tracing::warn!(%err, "hub probe thread not started"),
+        }
+    }
+    (started > 0).then_some(Pool { shared, rx })
+}
+
+enum Job {
+    Cheap(u64, Cheap),
+    Hash(u64, PathBuf, FileStat),
+}
+
+fn run(shared: &Shared, tx: &Sender<Resp>, ctx: &egui::Context, probes: &Probes) {
+    loop {
+        let job = {
+            let mut q = shared.lock();
+            loop {
+                if q.closed {
+                    return;
+                }
+                if let Some((generation, req)) = q.cheap.pop_front() {
+                    break Job::Cheap(generation, req);
+                }
+                if q.hashing < WORKERS - 1
+                    && let Some((generation, path, stat)) = q.hash.pop_front()
+                {
+                    q.hashing += 1;
+                    break Job::Hash(generation, path, stat);
+                }
+                q = shared.cv.wait(q).unwrap_or_else(PoisonError::into_inner);
             }
-            Req::Scan(dir) => {
-                let found = scan_dir(&dir);
-                Resp::Scan(dir, found)
+        };
+        let resp = match job {
+            Job::Cheap(generation, Cheap::Stat { path, hash }) => {
+                let stat = (probes.stat)(&path);
+                if hash && stat.hashable() {
+                    shared.lock().hash.push_back((generation, path.clone(), stat));
+                    shared.cv.notify_one();
+                }
+                Resp::Stat(generation, path, stat)
+            }
+            Job::Cheap(generation, Cheap::Scan(dir)) => {
+                let found = (probes.scan)(&dir);
+                Resp::Scan(generation, dir, found)
+            }
+            Job::Hash(generation, path, stat) => {
+                let sha256 = (probes.hash)(&path);
+                shared.lock().hashing -= 1;
+                // Освободилось место хэширующему — разбудить ждущий поток.
+                shared.cv.notify_one();
+                Resp::Stat(generation, path, FileStat { sha256, ..stat })
             }
         };
         if tx.send(resp).is_err() {
             return;
         }
-        // Будим UI не на каждый файл, а когда очередь опустела.
-        if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+        // Будим UI не на каждый файл, а когда дешёвая очередь опустела.
+        if shared.lock().cheap.is_empty() {
             ctx.request_repaint();
         }
     }
 }
 
-/// Проба одного файла.
+/// Дешёвая проба одного файла: есть ли, размер, вид по магии (без хэша).
 #[must_use]
-pub fn stat_file(path: &Path, hash: bool) -> FileStat {
+pub fn stat_file(path: &Path) -> FileStat {
     let unknown = FileStat { exists: None, size: None, kind: None, sha256: None };
     if vect_project::is_share_or_device(path) {
         return unknown;
@@ -196,22 +350,26 @@ pub fn stat_file(path: &Path, hash: bool) -> FileStat {
     } else {
         None
     };
-    let sha256 = (hash && size <= HASH_LIMIT && kind.is_some())
-        .then(|| {
-            let mut hasher = Sha256::new();
-            hasher.update(&head[..n]);
-            let mut buf = vec![0u8; 1 << 20];
-            loop {
-                match file.read(&mut buf) {
-                    Ok(0) => break Some(hasher.finalize().into()),
-                    Ok(k) => hasher.update(&buf[..k]),
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break None,
-                }
-            }
-        })
-        .flatten();
-    FileStat { exists: Some(true), size: Some(size), kind, sha256 }
+    FileStat { exists: Some(true), size: Some(size), kind, sha256: None }
+}
+
+/// sha256 файла (дорого: читается весь). `None` — не прочитан.
+#[must_use]
+pub fn hash_file(path: &Path) -> Option<[u8; 32]> {
+    if vect_project::is_share_or_device(path) {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break Some(hasher.finalize().into()),
+            Ok(k) => hasher.update(&buf[..k]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break None,
+        }
+    }
 }
 
 fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> usize {
@@ -251,6 +409,7 @@ pub fn scan_dir(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -265,21 +424,22 @@ mod tests {
     #[test]
     fn stat_reports_missing_kind_size_and_hash() {
         let dir = temp_dir("stat");
-        let missing = stat_file(&dir.join("nope.exe"), true);
+        let missing = stat_file(&dir.join("nope.exe"));
         assert_eq!(missing.exists, Some(false));
         let pe = dir.join("a.exe");
         std::fs::write(&pe, b"MZ\x90\x00rest").expect("write");
-        let s = stat_file(&pe, true);
+        let s = stat_file(&pe);
         assert_eq!(s.exists, Some(true));
         assert_eq!(s.size, Some(8));
         assert_eq!(s.kind, Some(ImageKind::Pe));
+        assert_eq!(s.sha256, None, "the cheap probe does not hash");
+        assert!(s.hashable());
         let want: [u8; 32] = Sha256::digest(b"MZ\x90\x00rest").into();
-        assert_eq!(s.sha256, Some(want));
-        assert_eq!(stat_file(&pe, false).sha256, None);
+        assert_eq!(hash_file(&pe), Some(want));
         let txt = dir.join("t.txt");
         std::fs::write(&txt, b"hi").expect("write");
-        assert_eq!(stat_file(&txt, true).kind, None);
-        assert_eq!(stat_file(&txt, true).sha256, None, "not an image — not hashed");
+        assert_eq!(stat_file(&txt).kind, None);
+        assert!(!stat_file(&txt).hashable(), "not an image — not hashed");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -301,7 +461,130 @@ mod tests {
 
     #[test]
     fn network_paths_are_not_touched() {
-        let s = stat_file(Path::new(r"\\host\share\a.exe"), true);
+        let s = stat_file(Path::new(r"\\host\share\a.exe"));
         assert_eq!(s.exists, None);
+        assert_eq!(hash_file(Path::new(r"\\host\share\a.exe")), None);
+    }
+
+    /// Хэш, который держат, пока тест не отпустит.
+    struct Gate {
+        open: Mutex<bool>,
+        cv: Condvar,
+        started: Mutex<usize>,
+    }
+
+    impl Gate {
+        fn release(&self) {
+            *self.open.lock().expect("gate") = true;
+            self.cv.notify_all();
+        }
+        fn wait(&self) {
+            *self.started.lock().expect("started") += 1;
+            let mut open = self.open.lock().expect("gate");
+            while !*open {
+                open = self.cv.wait(open).expect("gate");
+            }
+        }
+    }
+
+    fn fake(gate: &Arc<Gate>) -> Probes {
+        let g = Arc::clone(gate);
+        Probes {
+            stat: Arc::new(|_| FileStat {
+                exists: Some(true),
+                size: Some(1 << 29),
+                kind: Some(ImageKind::Minidump),
+                sha256: None,
+            }),
+            hash: Arc::new(move |_| {
+                g.wait();
+                Some([7; 32])
+            }),
+            scan: Arc::new(|_| vec![PathBuf::from("/p/x.vectre")]),
+        }
+    }
+
+    /// Ждать, пока `done` не станет истинным, опрашивая пробник.
+    fn poll_until(p: &mut Prober, what: &str, done: impl Fn(&Prober) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !done(p) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            let _ = p.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// RV-H 32: хэши больших файлов (держатся, пока тест не отпустит) не
+    /// задерживают дешёвые пробы и скан каталога; хэшируют не все потоки.
+    #[test]
+    fn a_slow_hash_does_not_block_cheap_probes() {
+        let gate =
+            Arc::new(Gate { open: Mutex::new(false), cv: Condvar::new(), started: Mutex::new(0) });
+        let ctx = egui::Context::default();
+        let mut p = Prober::with_probes(fake(&gate));
+        // Больше хэшей, чем потоков: занять бы весь пул, если бы не предел.
+        for i in 0..WORKERS + 2 {
+            p.want(&ctx, Path::new(&format!("/big/{i}.dmp")), true);
+        }
+        poll_until(&mut p, "the hashes to start", |_| {
+            *gate.started.lock().expect("started") == WORKERS - 1
+        });
+        for i in 0..20 {
+            p.want(&ctx, Path::new(&format!("/small/{i}.dll")), false);
+        }
+        p.want_scan(&ctx, Path::new("/p"));
+        poll_until(&mut p, "cheap probes behind the hashes", |p| {
+            (0..20).all(|i| p.stat(Path::new(&format!("/small/{i}.dll"))).is_some())
+                && p.scanned(Path::new("/p")).is_some()
+        });
+        assert_eq!(
+            *gate.started.lock().expect("started"),
+            WORKERS - 1,
+            "one worker always stays free for cheap probes"
+        );
+        let big = p.stat(Path::new("/big/0.dmp")).copied().expect("answered before its hash");
+        assert_eq!((big.exists, big.sha256), (Some(true), None));
+
+        gate.release();
+        poll_until(&mut p, "the hashes", |p| {
+            (0..WORKERS + 2).all(|i| {
+                p.stat(Path::new(&format!("/big/{i}.dmp"))).is_some_and(|s| s.sha256.is_some())
+            })
+        });
+    }
+
+    /// Ответ, начатый до «Обновить», не попадает в новый кэш.
+    #[test]
+    fn a_reset_drops_answers_of_the_previous_generation() {
+        let gate =
+            Arc::new(Gate { open: Mutex::new(false), cv: Condvar::new(), started: Mutex::new(0) });
+        let ctx = egui::Context::default();
+        let mut p = Prober::with_probes(fake(&gate));
+        p.want(&ctx, Path::new("/big/old.dmp"), true);
+        poll_until(&mut p, "the hash to start", |_| *gate.started.lock().expect("s") == 1);
+        p.reset();
+        gate.release();
+        p.want(&ctx, Path::new("/small/new.dll"), false);
+        poll_until(&mut p, "the new probe", |p| p.stat(Path::new("/small/new.dll")).is_some());
+        // Дать старому хэшу дойти — и убедиться, что он отброшен.
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = p.poll();
+        assert!(p.stat(Path::new("/big/old.dmp")).is_none());
+    }
+
+    /// Путь, пробованный без хэша (семпл проекта), ставший свободным,
+    /// пробуется ещё раз — с хэшем.
+    #[test]
+    fn a_later_hash_request_is_not_swallowed() {
+        let gate =
+            Arc::new(Gate { open: Mutex::new(true), cv: Condvar::new(), started: Mutex::new(0) });
+        let ctx = egui::Context::default();
+        let mut p = Prober::with_probes(fake(&gate));
+        let path = Path::new("/big/a.dmp");
+        p.want(&ctx, path, false);
+        poll_until(&mut p, "the cheap probe", |p| p.stat(path).is_some());
+        assert_eq!(p.stat(path).and_then(|s| s.sha256), None);
+        p.want(&ctx, path, true);
+        poll_until(&mut p, "the hash", |p| p.stat(path).is_some_and(|s| s.sha256.is_some()));
     }
 }
