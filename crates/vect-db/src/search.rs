@@ -207,6 +207,24 @@ pub fn search(
     search_with(db, img, q, &SearchOptions::default())
 }
 
+/// Находки по `q` по правилам `opts` и признак «есть ещё» (RV-H 22):
+/// поиск идёт до `limit + 1` находок, лишняя отбрасывается. Так число
+/// находок в ответе CLI и MCP честно — `limit` находок при `true` значит
+/// «не меньше», а не «ровно».
+pub fn search_bounded(
+    db: &dyn Db,
+    img: ImageInput,
+    q: &SearchQuery<'_>,
+    opts: &SearchOptions,
+) -> Result<(Vec<SearchHit>, bool), SearchError> {
+    let limit = opts.limit();
+    let probe = SearchOptions { limit: Some(limit.saturating_add(1)), ..opts.clone() };
+    let mut hits = search_with(db, img, q, &probe)?;
+    let more = hits.len() > limit;
+    hits.truncate(limit);
+    Ok((hits, more))
+}
+
 /// Находки по `q` по правилам `opts`: по возрастанию адреса, без повторов
 /// адреса, не больше `opts.limit` (первые по адресу).
 pub fn search_with(

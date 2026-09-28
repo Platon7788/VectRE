@@ -46,14 +46,22 @@ pub fn functions_named(path: &str, bits: u32, base: u64, found: &[(u64, String)]
     s
 }
 
-/// Текст подкоманды `search`: адрес и preview каждой находки.
+/// Текст подкоманды `search`: адрес и preview каждой находки. `truncated`
+/// — находок больше, чем показано ([`vect_db::search_bounded`]): число в
+/// заголовке — нижняя граница, и заголовок это говорит (RV-H 22).
 pub fn search(
     path: &str,
     mode: vect_db::SearchMode,
     query: &str,
     hits: &[vect_db::SearchHit],
+    truncated: bool,
 ) -> String {
-    let mut out = format!("{path}: {} hits ({mode} {query:?})\n", hits.len());
+    let n = hits.len();
+    let mut out = if truncated {
+        format!("{path}: {n} hits ({mode} {query:?}), truncated: more than {n} match\n")
+    } else {
+        format!("{path}: {n} hits ({mode} {query:?})\n")
+    };
     for h in hits {
         let _ = writeln!(out, "  {:#018x}  {}", h.addr, h.preview);
     }

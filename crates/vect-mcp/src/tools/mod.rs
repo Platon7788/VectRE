@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 use vect_db::queries::{Function, cfg, disassembler, function_bounds, vir_low};
 use vect_db::{
     Census, Database, Db as _, ImageInput, PageSource, Pattern, SearchError, SearchMode,
-    SearchQuery, SsaCensus, StringKind,
+    SearchOptions, SearchQuery, SsaCensus, StringKind,
 };
 use vect_db::{
     abi_of, decompile as decompile_of, decompile_with_names, frame as frame_of, high as high_of,
@@ -935,19 +935,50 @@ impl VectServer {
         let limit = page_limit(limit)?;
         let path = slot.path.clone();
         let versioned = slot.clone();
-        let (hits, total, next_cursor) = slot
+        let (hits, (total, truncated), next_cursor) = slot
             .with_db(ctx.ct, move |db, img| {
                 let version = versioned.version();
-                let hits = vect_db::find_bytes(db, img, &parsed);
-                cursor::page(&hits, cursor.as_deref(), limit, version)
-                    .map(|(page, next)| (page, hits.len(), next))
+                let resumed = cursor::Cursor::resume(cursor.as_deref(), version)?;
+                // RV-H 22: первая страница считает находки (до предела,
+                // с флагом «обрезано»), следующие продолжают скан с адреса
+                // из курсора и несут итог в нём — образ не сканируется
+                // заново на каждую страницу.
+                let (from, cap) = match resumed {
+                    Some(c) => (c.pos, None),
+                    None => (0, Some(vect_db::MAX_FIND_HITS)),
+                };
+                // Отмена запроса — проба на каждой странице кода.
+                let cancel = vect_db::job_cancel();
+                let scan = vect_db::find_bytes_scan(
+                    db,
+                    img,
+                    &parsed,
+                    from,
+                    limit.saturating_add(1),
+                    cap,
+                    &|| cancel.is_cancelled(),
+                );
+                if scan.stopped {
+                    vect_db::unwind_cancelled();
+                }
+                let total = match resumed.and_then(|c| c.total) {
+                    Some(total) => total,
+                    None => (scan.counted, scan.truncated),
+                };
+                let mut hits = scan.hits;
+                let next = (hits.len() > limit).then(|| {
+                    cursor::Cursor { pos: hits[limit], version, total: Some(total) }.encode()
+                });
+                hits.truncate(limit);
+                Ok::<_, cursor::CursorError>((hits, total, next))
             })
             .await
             .map_err(read_failed)?
             .map_err(invalid)?;
-        let mut text = format!("{path}: {total} hits for {pattern}\n");
+        let shown = if truncated { format!("{total}+") } else { total.to_string() };
+        let mut text = format!("{path}: {shown} hits for {pattern}\n");
         addr_lines(&mut text, &hits);
-        both(text, &FindBytesOut { hits, total, next_cursor })
+        both(text, &FindBytesOut { hits, total, truncated, next_cursor })
     }
 
     #[tool(
@@ -1156,7 +1187,7 @@ impl VectServer {
         let path = slot.path.clone();
         let overlay = self.overlay_of(&slot).await?.unwrap_or_default();
         let answer = slot
-            .with_db(ctx.ct, move |db, img| -> Answer<SearchOut> {
+            .with_db(ctx.ct, move |db, img| -> Result<(String, SearchOut), SearchError> {
                 let (found, _) = listed(db, img, &path);
                 let names = fold_names(db, img, found, &overlay);
                 let q = SearchQuery {
@@ -1166,31 +1197,27 @@ impl VectServer {
                     names: &names,
                     overlay: &overlay,
                 };
-                let hits = match vect_db::search(db, img, &q) {
-                    Ok(hits) => hits,
-                    Err(SearchError::NeedFunction { addr }) => {
-                        return Err(format!("{addr:#x} is not a function in {path}"));
-                    }
-                    Err(e) => return Err(e.to_string()),
-                };
-                let text = vect_print::search(&path, mode, &query, &hits);
+                // Отмена запроса видна поиску: флаг задания потока.
+                let opts = SearchOptions { cancel: vect_db::job_flag(), ..Default::default() };
+                let (hits, truncated) = vect_db::search_bounded(db, img, &q, &opts)?;
+                let text = vect_print::search(&path, mode, &query, &hits, truncated);
                 let items = hits
                     .iter()
                     .map(|h| SearchHitOut { addr: h.addr, preview: h.preview.clone() })
                     .collect();
-                Ok((text, SearchOut { total: hits.len(), items }))
+                Ok((text, SearchOut { total: hits.len(), truncated, items }))
             })
             .await
             .map_err(read_failed)?;
+        // Отказ образа (адрес не функция) — ответ с `is_error`, как у
+        // `vectre` в stderr; неверный запрос — `invalid_params`.
         match answer {
             Ok((text, value)) => both(text, &value),
-            Err(text) => {
-                if text.contains("is not a function in") {
-                    Ok(refused(text))
-                } else {
-                    Err(invalid(text))
-                }
+            Err(SearchError::NeedFunction { addr }) => {
+                Ok(refused(format!("{addr:#x} is not a function in {}", slot.path)))
             }
+            Err(SearchError::Cancelled) => Err(read_failed(ReadError::Cancelled)),
+            Err(e) => Err(invalid(e)),
         }
     }
 

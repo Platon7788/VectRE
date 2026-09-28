@@ -151,7 +151,7 @@ pub use decomp_query::{
     frame, frame_facts, high, signature, structure, types,
 };
 pub use facts_query::{discovery_facts, function_map};
-pub use find::{MAX_FIND_HITS, Pattern, PatternError, find_bytes};
+pub use find::{FindScan, MAX_FIND_HITS, Pattern, PatternError, find_bytes, find_bytes_scan};
 pub use fingerprint_query::{FunctionFingerprint, fingerprints};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use layout_query::{
@@ -168,7 +168,7 @@ pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, pa
 pub use perf_facts::{discovery_sources, open_stats};
 pub use search::{
     HitKind, MAX_HITS, SearchError, SearchHit, SearchMode, SearchOptions, SearchQuery, search,
-    search_with,
+    search_bounded, search_with,
 };
 // Прогресс discovery для UI-heartbeat (`vect-ui`): чтобы `vect-ui` не тянул
 // `vect-analysis` напрямую, реэкспортируем через тот же слой, что даёт

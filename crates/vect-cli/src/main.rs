@@ -618,14 +618,15 @@ fn search(
     let found = perf::functions(&db, img, path);
     let names = vect_db::fold_names(&db, img, found, &overlay);
     let q = vect_db::SearchQuery { mode, query, insn_addr: addr, names: &names, overlay: &overlay };
-    let hits = match vect_db::search(&db, img, &q) {
-        Ok(hits) => hits,
-        Err(vect_db::SearchError::NeedFunction { addr }) => {
-            bail!("{addr:#x} is not a function in {path}")
-        }
-        Err(e) => bail!("{e}"),
-    };
-    print!("{}", vect_print::search(path, mode, query, &hits));
+    let (hits, truncated) =
+        match vect_db::search_bounded(&db, img, &q, &vect_db::SearchOptions::default()) {
+            Ok(found) => found,
+            Err(vect_db::SearchError::NeedFunction { addr }) => {
+                bail!("{addr:#x} is not a function in {path}")
+            }
+            Err(e) => bail!("{e}"),
+        };
+    print!("{}", vect_print::search(path, mode, query, &hits, truncated));
     Ok(())
 }
 

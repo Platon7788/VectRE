@@ -204,7 +204,7 @@ async fn functions_paginate_by_cursor_and_a_foreign_cursor_is_refused() {
 
     // Курсор от другой версии списка (патч — задача 5; здесь он собран
     // руками) — `invalid_params`; мусор — тоже.
-    let foreign = vect_mcp::tools::cursor::encode(100, 7);
+    let foreign = vect_mcp::tools::cursor::Cursor::at(100, 7).encode();
     let e = try_call(&live, "functions", serde_json::json!({ "image": image, "cursor": foreign }))
         .await;
     let msg = invalid_params(e.unwrap_err());
@@ -227,7 +227,7 @@ async fn functions_paginate_by_cursor_and_a_foreign_cursor_is_refused() {
     let e = try_call(&live, "ssa_census", serde_json::json!({ "image": image, "states": 0 })).await;
     assert_eq!(invalid_params(e.unwrap_err()), "states must be at least 1, got 0");
     // Тот же курсор годится и `strings`, и `find_bytes`.
-    let foreign = vect_mcp::tools::cursor::encode(0, 7);
+    let foreign = vect_mcp::tools::cursor::Cursor::at(0, 7).encode();
     let e =
         try_call(&live, "strings", serde_json::json!({ "image": image, "cursor": foreign })).await;
     assert!(invalid_params(e.unwrap_err()).starts_with("stale cursor"));
@@ -724,4 +724,66 @@ async fn answers_carry_their_timing_reports_and_perf_lists_them() {
         assert!(machines.contains(&line.as_str()), "perf does not list {line}");
     }
     assert!(text(&listed).contains(&walk[0].1));
+}
+
+/// RV-H 22: `search` и `find_bytes` не выдают урезанное число за «всего».
+/// `search` с запросом, у которого находок больше предела (500), говорит
+/// `truncated` (и заголовок текста — тоже); `find_bytes` идёт страницами с
+/// места курсора: страницы вместе — полный список, `total` у всех одно.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_and_find_bytes_say_when_the_count_is_truncated() {
+    let Some(path) = notepad() else { return };
+    let live = start().await;
+    let image = open(&live, path).await;
+
+    let r = call(
+        &live,
+        "search",
+        serde_json::json!({ "image": image, "mode": "string", "query": "e" }),
+    )
+    .await;
+    let s = r.structured_content.clone().unwrap();
+    assert_eq!(s["total"], 500, "{s}");
+    assert_eq!(s["truncated"], true, "{s}");
+    assert!(text(&r).lines().next().unwrap().contains("truncated: more than 500 match"));
+    let r = call(
+        &live,
+        "search",
+        serde_json::json!({ "image": image, "mode": "name", "query": "wWinMain" }),
+    )
+    .await;
+    assert_eq!(r.structured_content.unwrap()["truncated"], false);
+
+    let all = call(
+        &live,
+        "find_bytes",
+        serde_json::json!({ "image": image, "pattern": "cc cc", "limit": 10_000 }),
+    )
+    .await
+    .structured_content
+    .unwrap();
+    let every: Vec<u64> =
+        all["hits"].as_array().unwrap().iter().map(|h| h.as_u64().unwrap()).collect();
+    assert!(every.len() > 7, "{all}");
+    assert_eq!(
+        (all["total"].as_u64().unwrap() as usize, &all["truncated"]),
+        (every.len(), &serde_json::json!(false))
+    );
+    let mut paged = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = serde_json::json!({ "image": image, "pattern": "cc cc", "limit": 3 });
+        if let Some(c) = &cursor {
+            args["cursor"] = serde_json::Value::String(c.clone());
+        }
+        let page = call(&live, "find_bytes", args).await;
+        let p = page.structured_content.unwrap();
+        assert_eq!(p["total"], all["total"], "every page carries the first page's count");
+        paged.extend(p["hits"].as_array().unwrap().iter().map(|h| h.as_u64().unwrap()));
+        match p["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(paged, every);
 }

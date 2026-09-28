@@ -7,6 +7,7 @@
 //!
 //! [`patch`]: crate::patch
 
+use std::ops::ControlFlow;
 use std::str::FromStr;
 
 use crate::{Db, HALO, ImageInput};
@@ -104,6 +105,63 @@ pub fn find_bytes(db: &dyn Db, img: ImageInput, pattern: &Pattern) -> Vec<u64> {
     scan_code(db, img, pattern.len(), MAX_FIND_HITS, |w| pattern.matches(w))
 }
 
+/// Итог [`find_bytes_scan`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FindScan {
+    /// Первые находки с `from` по возрастанию, не больше `keep`.
+    pub hits: Vec<u64>,
+    /// Сколько находок встречено с `from` — всех, если `truncated` ложно,
+    /// иначе ровно `cap` (дальше скан не считал).
+    pub counted: usize,
+    /// Скан остановился на пределе `cap`, а находки дальше есть: `counted`
+    /// — нижняя граница.
+    pub truncated: bool,
+    /// Скан прерван пробой `stop`: ответ неполон, и отдавать его нельзя.
+    pub stopped: bool,
+}
+
+/// Находки `pattern` с адреса `from` (включительно) по возрастанию (RV-H
+/// 22: страница `find_bytes` продолжает с места курсора, а не сканирует
+/// образ заново). Хранит первые `keep`; считает до `cap` (`None` — не
+/// считает: скан кончается на `keep`-й находке). `stop` спрашивается на
+/// каждой странице кода.
+pub fn find_bytes_scan(
+    db: &dyn Db,
+    img: ImageInput,
+    pattern: &Pattern,
+    from: u64,
+    keep: usize,
+    cap: Option<usize>,
+    stop: &dyn Fn() -> bool,
+) -> FindScan {
+    let mut out = FindScan::default();
+    let stopped = scan_code_from(
+        db,
+        img,
+        pattern.len(),
+        from,
+        |w| pattern.matches(w),
+        stop,
+        |addr| {
+            match cap {
+                Some(cap) if out.counted == cap => {
+                    out.truncated = true;
+                    return ControlFlow::Break(());
+                }
+                None if out.hits.len() == keep => return ControlFlow::Break(()),
+                _ => {}
+            }
+            out.counted += 1;
+            if out.hits.len() < keep {
+                out.hits.push(addr);
+            }
+            ControlFlow::Continue(())
+        },
+    );
+    out.stopped = stopped;
+    out
+}
+
 /// Окна по `n` байт в исполняемых секциях — **из страниц** (патчи видны),
 /// по возрастанию адреса; `pred` решает, находка ли окно. Не больше
 /// `limit` находок — дальше не сканирует. Окно через границу страниц
@@ -116,8 +174,30 @@ pub(crate) fn scan_code(
     pred: impl Fn(&[u8]) -> bool,
 ) -> Vec<u64> {
     let mut out = Vec::new();
-    if n == 0 || limit == 0 {
+    if limit == 0 {
         return out;
+    }
+    scan_code_from(db, img, n, 0, pred, &|| false, |addr| {
+        out.push(addr);
+        if out.len() >= limit { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    });
+    out
+}
+
+/// Скан [`scan_code`] с адреса `from`: каждую находку отдаёт `visit`
+/// (`Break` — хватит). `stop` спрашивается перед каждой страницей;
+/// `true` в ответе — скан прерван им.
+fn scan_code_from(
+    db: &dyn Db,
+    img: ImageInput,
+    n: usize,
+    from: u64,
+    pred: impl Fn(&[u8]) -> bool,
+    stop: &dyn Fn() -> bool,
+    mut visit: impl FnMut(u64) -> ControlFlow<()>,
+) -> bool {
+    if n == 0 {
+        return false;
     }
     let map = db.pages();
     let mut sections: Vec<(u64, u64)> = img
@@ -131,13 +211,18 @@ pub(crate) fn scan_code(
     sections.sort_unstable();
     let mut stitch: Vec<u8> = Vec::with_capacity(n);
     for (sec_start, sec_end) in sections {
-        let mut at = sec_start;
+        let mut at = sec_start.max(from);
         while at < sec_end {
+            if stop() {
+                return true;
+            }
             let Some(page) = map.page_at(at) else { break };
             let (start, end) = (page.start(db), page.end(db));
             let bytes = page.bytes(db);
             let owned = usize::try_from(end - start).map_or(bytes.len(), |o| o.min(bytes.len()));
-            for off in 0..owned {
+            // Первая страница может начинаться до `from`: её начало не наше.
+            let first = usize::try_from(at.saturating_sub(start)).unwrap_or(usize::MAX);
+            for off in first..owned {
                 let hit = match bytes.get(off..off + n) {
                     Some(w) => pred(w),
                     None => {
@@ -160,15 +245,12 @@ pub(crate) fn scan_code(
                         stitch.len() == n && pred(&stitch)
                     }
                 };
-                if hit {
-                    out.push(start + off as u64);
-                    if out.len() >= limit {
-                        return out;
-                    }
+                if hit && visit(start + off as u64).is_break() {
+                    return false;
                 }
             }
             at = end;
         }
     }
-    out
+    false
 }

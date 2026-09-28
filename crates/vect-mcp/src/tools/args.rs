@@ -337,8 +337,13 @@ pub struct BytesOut {
 pub struct FindBytesOut {
     /// Адреса находок этой страницы (по возрастанию).
     pub hits: Vec<u64>,
-    /// Сколько находок всего.
+    /// Сколько находок всего — точно, если `truncated` ложно; иначе нижняя
+    /// граница (подсчёт остановился на `MAX_FIND_HITS` = 100 000). Считает
+    /// первая страница, следующие несут то же число из курсора.
     pub total: usize,
+    /// Подсчёт `total` остановлен пределом: находок больше. Страницы
+    /// идут и за предел — по курсору до конца кода.
+    pub truncated: bool,
     /// Курсор следующей страницы; `null` — это последняя.
     pub next_cursor: Option<String>,
 }
@@ -481,7 +486,12 @@ pub struct SearchHitOut {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SearchOut {
     pub items: Vec<SearchHitOut>,
+    /// Сколько находок в `items`; всех находок столько же, если
+    /// `truncated` ложно.
     pub total: usize,
+    /// Находок больше, чем показано (предел — 500 первых по адресу):
+    /// `total` — нижняя граница.
+    pub truncated: bool,
 }
 
 /// Блок CFG.

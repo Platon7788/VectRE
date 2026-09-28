@@ -176,6 +176,30 @@ fn the_limit_keeps_the_first_hits_by_address() {
     );
 }
 
+/// RV-H 22: `search_bounded` говорит, что находок больше предела, — CLI и
+/// MCP печатают `total` как нижнюю границу, а не как «всего».
+#[test]
+fn a_bounded_search_says_when_more_hits_exist() {
+    let file = strings_pe();
+    let (db, img) = vect_db::open(&file).unwrap();
+    let (names, overlay) = (BTreeMap::new(), BTreeMap::new());
+    let q = SearchQuery {
+        mode: SearchMode::Hex,
+        query: "6c 6c",
+        insn_addr: None,
+        names: &names,
+        overlay: &overlay,
+    };
+    let one = SearchOptions { limit: Some(1), ..Default::default() };
+    let (hits, more) = vect_db::search_bounded(&db, img, &q, &one).unwrap();
+    assert_eq!((addrs(&hits), more), (vec![TEXT + 0x12], true));
+    let two = SearchOptions { limit: Some(2), ..Default::default() };
+    let (hits, more) = vect_db::search_bounded(&db, img, &q, &two).unwrap();
+    assert_eq!((addrs(&hits), more), (vec![TEXT + 0x12, DATA + 0x27], false));
+    let (hits, more) = vect_db::search_bounded(&db, img, &q, &SearchOptions::default()).unwrap();
+    assert_eq!((hits.len(), more), (2, false));
+}
+
 #[test]
 fn a_raised_cancel_flag_stops_every_mode() {
     let file = strings_pe();
