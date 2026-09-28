@@ -9,6 +9,7 @@ publish.workspace      = true
 
 [dependencies]
 rustc-hash.workspace = true
+foldhash.workspace   = true
 smallvec.workspace   = true
 
 [lints]

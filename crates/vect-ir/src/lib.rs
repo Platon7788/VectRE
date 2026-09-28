@@ -7,12 +7,14 @@
 #![forbid(unsafe_code)]
 
 mod cfg;
+pub mod hash;
 mod layout;
 mod op;
 mod ssa;
 mod varnode;
 
 pub use cfg::{BasicBlock, BlockId, Cfg, CfgBuilder};
+pub use hash::{ImageHashMap, ImageHashSet, ImageHashState};
 pub use layout::RegisterLayout;
 pub use op::{BlockIr, FuncIr, IntrinsicId, Op, OpCode, OpId};
 pub use ssa::{Def, Location, Operand, Origin, Phi, SsaBlock, SsaFunc, SsaOp, ValueId};

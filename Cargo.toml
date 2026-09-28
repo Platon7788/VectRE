@@ -130,6 +130,9 @@ thiserror  = "2.0"
 self_cell  = "1.3"
 anyhow     = "1.0"
 rustc-hash = "2.1"
+# HASH-1: таблицы с ключом из образа (`vect_ir::ImageMap`) — случайный сид
+# процесса, стойкость к подбору коллизий; `rustc-hash` — для плотных id.
+foldhash   = "0.2"
 smallvec   = "1.16"
 # Единственный крейт, которому salsa виден, — `vect-db` (спек A4 §5.3).
 salsa      = "0.28.5"
