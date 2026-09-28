@@ -140,7 +140,7 @@ mod summary_query;
 mod working_set;
 
 pub use calls_query::{CallGraph, call_graph, direct_calls};
-pub use cancel::{job_cancel, unwind_cancelled};
+pub use cancel::{QueryStop, job_cancel, job_flag, unwind_cancelled};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
 pub use data_query::{
     DataRef, DataRefKind, DataRefs, STRING_LABEL_MAX, data_refs, demangle, function_data_refs,

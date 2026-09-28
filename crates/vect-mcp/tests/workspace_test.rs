@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio_util::sync::CancellationToken;
 use vect_mcp::{ImageId, ReadError, Workspace};
@@ -355,7 +355,10 @@ async fn readers_and_a_patch_loop_hammer_the_slot_without_deadlock() {
 
 /// Будущее `with_db`, уроненное до ответа (клиент отвалился, задача
 /// уронена по TTL), всё равно отдаёт журналу то, что исполнил его снимок:
-/// запись идёт в блокирующем потоке, не после `await`.
+/// запись идёт в блокирующем потоке, не после `await`. RV-H 21: уроненное
+/// будущее останавливает вычисление (следующий вход в запрос раскрутится),
+/// поэтому замыкание здесь досчитывает `vir_ssa` **до** падения будущего и
+/// только потом ждёт его — счёт журнала от остановки не зависит.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_read_still_records_what_it_reexecuted() {
     let Some(path) = notepad() else { return };
@@ -389,15 +392,28 @@ async fn a_dropped_read_still_records_what_it_reexecuted() {
     }
     assert_eq!(slot.patches()[0].reexecuted_since.vir_ssa, 0, "nothing asked yet");
 
-    // Ровно один опрос — блокирующий поток запущен, ответа ещё нет; дальше
-    // будущее роняется, не дождавшись.
-    let mut read = Box::pin(slot.with_db(CancellationToken::new(), move |db, img| {
-        vect_db::queries::vir_ssa(db, img, vect_db::queries::Function::new(db, entry));
+    // Блокирующий поток досчитал `vir_ssa` и ждёт; будущее роняется, не
+    // дождавшись ответа.
+    let computed = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mut read = Box::pin(slot.with_db(CancellationToken::new(), {
+        let (computed, dropped) = (Arc::clone(&computed), Arc::clone(&dropped));
+        move |db, img| {
+            vect_db::queries::vir_ssa(db, img, vect_db::queries::Function::new(db, entry));
+            computed.store(true, Ordering::SeqCst);
+            while !dropped.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
     }));
     let first_poll =
         std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx))).await;
     assert!(first_poll.is_pending(), "the read answered before it could be dropped");
+    while !computed.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
     drop(read);
+    dropped.store(true, Ordering::SeqCst);
 
     let started = std::time::Instant::now();
     loop {

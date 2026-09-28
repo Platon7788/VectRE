@@ -126,3 +126,72 @@ pub fn job_cancel() -> Cancel {
         None => Cancel::none(),
     }
 }
+
+/// Флаг задания этого потока ([`crate::queries::with_discovery_cancel`],
+/// [`QueryStop::run`]) — тем, кто сам спрашивает флаг вне запроса: поиск
+/// (`SearchOptions::cancel`), скан байт. Флага нет — `None`.
+#[must_use]
+pub fn job_flag() -> Option<Arc<std::sync::atomic::AtomicBool>> {
+    vect_analysis::installed_cancel()
+}
+
+/// Остановка чтения снаружи (RV-H 21): клиент MCP отменил запрос
+/// (`notifications/cancelled`, `tasks/cancel`), и вычисление на снимке
+/// должно **остановиться**, а не дожить до конца со снимком в руках.
+///
+/// [`Self::run`] ставит на поток флаг задания (его видят discovery, двери
+/// rdex, пробы `cfg` и сводок — [`probe_for`]) и запоминает локальный
+/// токен отмены salsa клона базы (его salsa проверяет на входе каждого
+/// запроса). [`Self::stop`] поднимает оба: запрос раскручивается с
+/// `salsa::Cancelled`, memo не пишется, [`crate::catch_cancelled`] у
+/// вызывающего даёт `None`. Флаг и токены — под одним замком: `stop`,
+/// пришедший до `run`, отменяет и запрос, который начнётся позже.
+#[derive(Clone, Default)]
+pub struct QueryStop(Arc<QueryStopInner>);
+
+#[derive(Default)]
+struct QueryStopInner {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    tokens: std::sync::Mutex<Vec<salsa::CancellationToken>>,
+}
+
+impl QueryStop {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Остановить: флаг задания и локальная отмена salsa каждого снимка,
+    /// исполняющегося под [`Self::run`] (и будущих). Повтор — ничего.
+    pub fn stop(&self) {
+        self.0.flag.store(true, Ordering::SeqCst);
+        let tokens = self.0.tokens.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for t in tokens.iter() {
+            t.cancel();
+        }
+    }
+
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.0.flag.load(Ordering::SeqCst)
+    }
+
+    /// Исполнить `f` на снимке `db` под этой остановкой. Остановленная
+    /// работа раскручивается отменой salsa — звать внутри
+    /// [`crate::catch_cancelled`].
+    pub fn run<T>(&self, db: &crate::Database, f: impl FnOnce() -> T) -> T {
+        use salsa::Database as _;
+        let token = db.cancellation_token();
+        {
+            let mut tokens =
+                self.0.tokens.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Под замком: `stop` либо уже поднял флаг (и мы видим его), либо
+            // ещё возьмёт замок и увидит наш токен.
+            if self.0.flag.load(Ordering::SeqCst) {
+                token.cancel();
+            }
+            tokens.push(token);
+        }
+        crate::queries::with_discovery_cancel(Arc::clone(&self.0.flag), f)
+    }
+}

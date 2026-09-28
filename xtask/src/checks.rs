@@ -159,6 +159,8 @@ const CHECK: &[Step] = &[
             "tasks_test",
             "--test",
             "concurrency_test",
+            "--test",
+            "cancel_test",
         ],
     ),
     step(

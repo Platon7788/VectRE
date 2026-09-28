@@ -141,3 +141,69 @@ impl ReadHold {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
+
+/// Засов остановки чтения ([`crate::ImageSlot::hold_next_read_until_stopped`],
+/// RV-H 21): первое чтение после взвода, взяв снимок, отмечается и стоит,
+/// пока его не остановят (клиент отменил запрос), и только тогда исполняет
+/// замыкание. Так тест отменяет запрос **посреди** работы всегда — и видит,
+/// дошла ли отмена до вычисления: остановленное замыкание раскручивается на
+/// первом же запросе, ничего не запомнив.
+#[derive(Debug, Default)]
+pub struct StopHold {
+    state: Mutex<StopState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct StopState {
+    reached: bool,
+    /// Чтение увидело остановку (`Some(true)`) или устало ждать её
+    /// (`Some(false)`, предохранитель [`STOP_WAIT`]).
+    stopped: Option<bool>,
+}
+
+/// Сколько засов ждёт остановки, прежде чем пустить замыкание без неё:
+/// предохранитель от зависшего теста, не мера скорости.
+pub const STOP_WAIT: Duration = Duration::from_secs(20);
+
+impl StopHold {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Ждать, пока чтение возьмёт снимок и встанет; `false` — не встало за
+    /// `limit`. Блокирует поток.
+    pub fn wait_reached(&self, limit: Duration) -> bool {
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(self.lock(), limit, |s| !s.reached)
+            .unwrap_or_else(|p| p.into_inner());
+        state.reached
+    }
+
+    /// Ждать, пока чтение решит, остановлено ли оно; `None` — не решило за
+    /// `limit`. Блокирует поток.
+    pub fn wait_stopped(&self, limit: Duration) -> Option<bool> {
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(self.lock(), limit, |s| s.stopped.is_none())
+            .unwrap_or_else(|p| p.into_inner());
+        state.stopped
+    }
+
+    /// Снимок взят: отметиться и ждать остановки (не дольше [`STOP_WAIT`]).
+    pub(crate) fn wait_for_stop(&self, stop: &vect_db::QueryStop) {
+        self.lock().reached = true;
+        self.changed.notify_all();
+        let started = std::time::Instant::now();
+        while !stop.is_stopped() && started.elapsed() < STOP_WAIT {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.lock().stopped = Some(stop.is_stopped());
+        self.changed.notify_all();
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, StopState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}

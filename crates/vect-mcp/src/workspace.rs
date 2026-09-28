@@ -210,9 +210,22 @@ pub struct ImageSlot {
     /// [`Self::hold_next_read`]).
     #[cfg(feature = "test-hooks")]
     read_hold: Mutex<Option<Arc<crate::test_hooks::ReadHold>>>,
+    /// Взведённый засов «до остановки» — только для тестов
+    /// ([`Self::hold_next_read_until_stopped`]).
+    #[cfg(feature = "test-hooks")]
+    stop_hold: Mutex<Option<Arc<crate::test_hooks::StopHold>>>,
     /// LOG-1: отчёт об открытии этого слота (чтение и разбор) — в `_meta`
     /// ответа `open`.
     open_report: vect_perf::PerfReport,
+}
+
+/// Остановить чтение, чьё будущее уронено ([`ImageSlot::with_db`]).
+struct StopOnDrop(vect_db::QueryStop);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 /// Счёт живого снимка: вычитается на выходе блокирующего замыкания, и при
@@ -278,6 +291,8 @@ impl ImageSlot {
             live: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "test-hooks")]
             read_hold: Mutex::new(None),
+            #[cfg(feature = "test-hooks")]
+            stop_hold: Mutex::new(None),
             open_report,
         })
     }
@@ -306,6 +321,17 @@ impl ImageSlot {
         hold
     }
 
+    /// Взвести засов остановки ([`crate::test_hooks::StopHold`]): следующая
+    /// попытка [`Self::with_db`], взяв снимок, встанет до замыкания, пока
+    /// её не остановят (отмена запроса), — и только тогда исполнит его.
+    /// Только фича `test-hooks`.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_next_read_until_stopped(&self) -> Arc<crate::test_hooks::StopHold> {
+        let hold = crate::test_hooks::StopHold::new();
+        *self.stop_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(hold.clone());
+        hold
+    }
+
     /// Разобранный образ: разрядность, база, точка входа, секции — без
     /// базы и без замка.
     pub fn image(&self) -> &Image {
@@ -319,8 +345,12 @@ impl ImageSlot {
     /// Выполнить `f` на снимке в `spawn_blocking`. Если патч отменил снимок
     /// посреди запроса, `f` повторяется на новом снимке — не больше
     /// [`MAX_ATTEMPTS`] раз, дальше [`ReadError::Starved`]; `ct` — токен
-    /// запроса MCP: проверяется перед каждой попыткой (замыкание, которому
-    /// нужны проверки *внутри* долгого цикла, клонирует `ct` себе само).
+    /// запроса MCP: проверяется перед каждой попыткой, а погашенный посреди
+    /// попытки останавливает само вычисление ([`vect_db::QueryStop`]: флаг
+    /// задания потока и локальная отмена salsa снимка — запрос
+    /// раскручивается на ближайшем входе в запрос или пробе) и отвечает
+    /// [`ReadError::Cancelled`] сразу, не дожидаясь блокирующего потока.
+    /// Уроненное будущее `with_db` останавливает вычисление так же.
     ///
     /// После `f` снимок отдаёт `take_executed()` в журнал слота — в том же
     /// блокирующем потоке, уже отпустив снимок, — так [`Self::patches`]
@@ -339,13 +369,22 @@ impl ImageSlot {
             if ct.is_cancelled() {
                 return Err(ReadError::Cancelled);
             }
+            // RV-H 21: отмена запроса останавливает само вычисление (флаг
+            // задания и локальная отмена salsa снимка), а не только
+            // следующую попытку. Страж — и на уроненное будущее (задачу
+            // `TaskManager` роняет по TTL): работа без читателя не живёт.
+            let stop = vect_db::QueryStop::new();
+            let _stop_on_drop = StopOnDrop(stop.clone());
             let f = f.clone();
             let db = self.db.clone();
             let ledger = self.ledger.clone();
             let live = self.live.clone();
             #[cfg(feature = "test-hooks")]
             let hold = self.read_hold.lock().unwrap_or_else(PoisonError::into_inner).take();
-            let out = tokio::task::spawn_blocking(move || {
+            #[cfg(feature = "test-hooks")]
+            let stop_hold = self.stop_hold.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let running = stop.clone();
+            let mut work = tokio::task::spawn_blocking(move || {
                 let (db, img, live) = {
                     let g = db.lock().unwrap_or_else(PoisonError::into_inner);
                     (g.0.clone(), g.1, LiveSnapshot::new(&live))
@@ -354,7 +393,11 @@ impl ImageSlot {
                 if let Some(hold) = &hold {
                     hold.wait_for_write(&db);
                 }
-                let out = vect_db::catch_cancelled(|| f(&db, img));
+                #[cfg(feature = "test-hooks")]
+                if let Some(hold) = &stop_hold {
+                    hold.wait_for_stop(&running);
+                }
+                let out = vect_db::catch_cancelled(|| running.run(&db, || f(&db, img)));
                 #[cfg(feature = "test-hooks")]
                 if let Some(hold) = &hold {
                     hold.finish(out.is_none());
@@ -371,13 +414,22 @@ impl ImageSlot {
                 }
                 drop(live);
                 out
-            })
-            .await
-            .map_err(|e| ReadError::Panicked(panic_text(e)))?;
+            });
+            // Отмена — ответ сразу: блокирующий поток, остановленный
+            // `stop`, отпускает снимок сам (счёт — `live_snapshots`).
+            let out = tokio::select! {
+                biased;
+                joined = &mut work => joined.map_err(|e| ReadError::Panicked(panic_text(e)))?,
+                () = ct.cancelled() => {
+                    stop.stop();
+                    return Err(ReadError::Cancelled);
+                }
+            };
             if let Some(v) = out {
                 return Ok(v);
             }
-            // Патч отменил снимок — повторяем на новой ревизии.
+            // Патч отменил снимок — повторяем на новой ревизии (или
+            // отменили нас — тогда отказ на входе следующей попытки).
         }
         Err(ReadError::Starved(MAX_ATTEMPTS))
     }
