@@ -206,7 +206,8 @@ async fn functions_paginate_by_cursor_and_a_foreign_cursor_is_refused() {
 
     // Курсор от другой версии списка (патч — задача 5; здесь он собран
     // руками) — `invalid_params`; мусор — тоже.
-    let foreign = vect_mcp::tools::cursor::Cursor::at(100, 7).encode();
+    let scope = format!("functions/{image}");
+    let foreign = vect_mcp::tools::cursor::Cursor::at(&scope, 100, 7).encode();
     let e = try_call(&live, "functions", serde_json::json!({ "image": image, "cursor": foreign }))
         .await;
     let msg = invalid_params(e.unwrap_err());
@@ -228,11 +229,89 @@ async fn functions_paginate_by_cursor_and_a_foreign_cursor_is_refused() {
     // `states: 0` у `ssa_census` — того же рода: перепись ни о чём.
     let e = try_call(&live, "ssa_census", serde_json::json!({ "image": image, "states": 0 })).await;
     assert_eq!(invalid_params(e.unwrap_err()), "states must be at least 1, got 0");
-    // Тот же курсор годится и `strings`, и `find_bytes`.
-    let foreign = vect_mcp::tools::cursor::Cursor::at(0, 7).encode();
-    let e =
-        try_call(&live, "strings", serde_json::json!({ "image": image, "cursor": foreign })).await;
-    assert!(invalid_params(e.unwrap_err()).starts_with("stale cursor"));
+    // RV-H 33: курсор привязан к инструменту, образу и аргументам.
+    // Курсор `functions` у `strings` и `find_bytes`, курсор `strings` с
+    // другим `min_len`, курсор другого образа — отказ с тем, чей он.
+    let page = call(&live, "functions", serde_json::json!({ "image": image, "limit": 3 })).await;
+    let next = page.structured_content.unwrap()["next_cursor"].as_str().unwrap().to_owned();
+    for (tool, args) in [
+        ("strings", serde_json::json!({ "image": image, "cursor": next })),
+        ("find_bytes", serde_json::json!({ "image": image, "pattern": "48 8b", "cursor": next })),
+    ] {
+        let msg = invalid_params(try_call(&live, tool, args).await.unwrap_err());
+        assert!(
+            msg.starts_with(&format!("cursor was issued for functions/{image}, not for {tool}/")),
+            "{msg}"
+        );
+    }
+    let strings = call(&live, "strings", serde_json::json!({ "image": image, "limit": 3 })).await;
+    let next = strings.structured_content.unwrap()["next_cursor"].as_str().unwrap().to_owned();
+    let msg = invalid_params(
+        try_call(
+            &live,
+            "strings",
+            serde_json::json!({ "image": image, "min_len": 9, "cursor": next }),
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert!(msg.contains("min_len=5, not for strings/") && msg.contains("min_len=9"), "{msg}");
+    // Тот же шаблон, набранный иначе, — тот же запрос.
+    let first = call(
+        &live,
+        "find_bytes",
+        serde_json::json!({ "image": image, "pattern": "cc cc", "limit": 1 }),
+    )
+    .await;
+    let next = first.structured_content.unwrap()["next_cursor"].as_str().unwrap().to_owned();
+    call(
+        &live,
+        "find_bytes",
+        serde_json::json!({ "image": image, "pattern": "CC  cc", "limit": 1, "cursor": next }),
+    )
+    .await;
+    let other = open(&live, r"C:\Windows\System32\kernel32.dll").await;
+    if other != image {
+        let msg = invalid_params(
+            try_call(
+                &live,
+                "functions",
+                serde_json::json!({ "image": other, "cursor": page_cursor(&live, &image).await }),
+            )
+            .await
+            .unwrap_err(),
+        );
+        assert!(
+            msg.starts_with(&format!(
+                "cursor was issued for functions/{image}, not for functions/{other}"
+            )),
+            "{msg}"
+        );
+    }
+    // `limit` с потолком: больше `MAX_LIMIT` — `invalid_params`, и схема
+    // аргумента его объявляет.
+    let max = vect_mcp::tools::MAX_LIMIT;
+    for tool in ["functions", "strings", "find_bytes"] {
+        let mut args = serde_json::json!({ "image": image, "limit": max + 1 });
+        if tool == "find_bytes" {
+            args["pattern"] = serde_json::json!("48 8b");
+        }
+        let msg = invalid_params(try_call(&live, tool, args).await.unwrap_err());
+        assert_eq!(msg, format!("limit must be at most {max}, got {}", max + 1), "{tool}");
+    }
+    let tools = live.client.list_all_tools().await.unwrap();
+    for t in
+        tools.iter().filter(|t| ["functions", "strings", "find_bytes"].contains(&t.name.as_ref()))
+    {
+        let limit = &t.input_schema["properties"]["limit"];
+        assert_eq!(limit["maximum"], serde_json::json!(max), "{}: {limit}", t.name);
+    }
+}
+
+/// Курсор второй страницы `functions` образа `image`.
+async fn page_cursor(live: &common::Live, image: &str) -> String {
+    let page = call(live, "functions", serde_json::json!({ "image": image, "limit": 1 })).await;
+    page.structured_content.unwrap()["next_cursor"].as_str().unwrap().to_owned()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -379,7 +458,12 @@ async fn bytes_strings_imports_find_bytes_and_headers_match_the_image() {
     }
 
     // `strings` содержит `Notepad`.
-    let got = call(&live, "strings", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    let got = call(
+        &live,
+        "strings",
+        serde_json::json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT }),
+    )
+    .await;
     let s = got.structured_content.unwrap();
     let items = s["items"].as_array().unwrap();
     assert_eq!(items.len(), s["total"].as_u64().unwrap() as usize);
@@ -391,7 +475,7 @@ async fn bytes_strings_imports_find_bytes_and_headers_match_the_image() {
     let longer = call(
         &live,
         "strings",
-        serde_json::json!({ "image": image, "min_len": 20, "limit": 100_000 }),
+        serde_json::json!({ "image": image, "min_len": 20, "limit": vect_mcp::tools::MAX_LIMIT }),
     )
     .await;
     let l = longer.structured_content.clone().unwrap();
@@ -427,7 +511,7 @@ async fn bytes_strings_imports_find_bytes_and_headers_match_the_image() {
     let got = call(
         &live,
         "find_bytes",
-        serde_json::json!({ "image": image, "pattern": pattern, "limit": 100_000 }),
+        serde_json::json!({ "image": image, "pattern": pattern, "limit": vect_mcp::tools::MAX_LIMIT }),
     )
     .await;
     let f = got.structured_content.unwrap();

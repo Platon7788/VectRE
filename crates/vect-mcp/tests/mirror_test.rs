@@ -40,8 +40,12 @@ async fn functions_through_mcp_prints_what_the_cli_prints() {
     for path in present_samples() {
         let image = open(&live, path).await;
         // Одной страницей: `limit` больше любого образа корпуса.
-        let got =
-            call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+        let got = call(
+            &live,
+            "functions",
+            serde_json::json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT }),
+        )
+        .await;
         assert_eq!(text(&got), vectre(&["functions", path]), "{path}");
         let structured = got.structured_content.unwrap();
         let items = structured["items"].as_array().unwrap();
@@ -406,8 +410,12 @@ async fn a_lifter_refusal_in_ssa_mirrors_the_cli_on_the_trap_corpus() {
     let path = corpus_exe("traps-x86-Od.exe");
     let live = start().await;
     let image = open(&live, &path).await;
-    let got =
-        call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    let got = call(
+        &live,
+        "functions",
+        serde_json::json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT }),
+    )
+    .await;
     let structured = got.structured_content.unwrap();
     let addrs: Vec<u64> = structured["items"]
         .as_array()

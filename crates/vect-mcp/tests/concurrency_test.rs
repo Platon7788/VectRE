@@ -31,7 +31,8 @@ fn sample(path: &'static str) -> Option<&'static str> {
 
 /// Все функции образа одним ответом: адрес и размер по `.pdata`.
 async fn all_functions_sized(live: &Live, image: &str) -> Vec<(u64, u64)> {
-    let r = call(live, "functions", json!({ "image": image, "limit": 100000 })).await;
+    let r = call(live, "functions", json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT }))
+        .await;
     r.structured_content.unwrap()["items"]
         .as_array()
         .unwrap()

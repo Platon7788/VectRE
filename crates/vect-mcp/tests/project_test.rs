@@ -81,8 +81,12 @@ async fn rename_sign_then_functions_and_decompile_show_the_overlay_name() {
     assert_ne!(opened.is_error, Some(true), "{}", text(&opened));
 
     let image = open(&live, &exe.display().to_string()).await;
-    let funcs =
-        call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    let funcs = call(
+        &live,
+        "functions",
+        serde_json::json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT }),
+    )
+    .await;
     let printed = text(&funcs);
     assert!(printed.contains("parse_header"), "functions overlay missing:\n{printed}");
 
@@ -128,8 +132,12 @@ async fn mcp_rename_tool_persists_and_is_visible_and_clearable() {
     .await;
     assert_ne!(renamed.is_error, Some(true), "{}", text(&renamed));
 
-    let funcs =
-        call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    let funcs = call(
+        &live,
+        "functions",
+        serde_json::json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT }),
+    )
+    .await;
     assert!(text(&funcs).contains("parse_header"), "rename not reflected:\n{}", text(&funcs));
 
     // Пустое имя — снятие overlay: последующее `functions` не содержит
@@ -139,8 +147,12 @@ async fn mcp_rename_tool_persists_and_is_visible_and_clearable() {
             .await;
     assert_ne!(cleared.is_error, Some(true), "{}", text(&cleared));
 
-    let funcs2 =
-        call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    let funcs2 = call(
+        &live,
+        "functions",
+        serde_json::json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT }),
+    )
+    .await;
     assert!(
         !text(&funcs2).contains("parse_header"),
         "cleared overlay still visible:\n{}",
@@ -277,8 +289,12 @@ async fn the_server_does_not_hold_the_project_lock_and_sees_outside_writes() {
             .await;
     assert_ne!(opened.is_error, Some(true), "{}", text(&opened));
     let image = open(&live, &exe.display().to_string()).await;
-    let before =
-        call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    let before = call(
+        &live,
+        "functions",
+        serde_json::json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT }),
+    )
+    .await;
     assert!(!text(&before).contains("outside_name"));
 
     // «UI» пишет, пока проект открыт в сервере.
@@ -290,8 +306,12 @@ async fn the_server_does_not_hold_the_project_lock_and_sees_outside_writes() {
         let project = Project::open(&vectre).expect("the server must not hold the redb lock");
         project.rename_function(image_id, rva, "outside_name").unwrap();
     }
-    let after =
-        call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    let after = call(
+        &live,
+        "functions",
+        serde_json::json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT }),
+    )
+    .await;
     assert!(text(&after).contains("outside_name"), "outside write not seen:\n{}", text(&after));
 }
 
@@ -322,24 +342,36 @@ async fn project_user_seeds_reach_the_server_function_list() {
     let total = |r: &rmcp::model::CallToolResult| {
         r.structured_content.as_ref().unwrap()["total"].as_u64().unwrap()
     };
-    let without =
-        call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    let without = call(
+        &live,
+        "functions",
+        serde_json::json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT }),
+    )
+    .await;
     assert!(!text(&without).contains(&format!("{seed_va:#018x}")));
 
     let opened =
         call(&live, "project_open", serde_json::json!({ "path": vectre.display().to_string() }))
             .await;
     assert_ne!(opened.is_error, Some(true), "{}", text(&opened));
-    let with =
-        call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    let with = call(
+        &live,
+        "functions",
+        serde_json::json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT }),
+    )
+    .await;
     assert!(text(&with).contains(&format!("{seed_va:#018x}")), "{}", text(&with));
     assert_eq!(total(&with), total(&without) + 1);
 
     // Проект закрыт — seed'ы уходят.
     let closed = call(&live, "project_close", serde_json::json!({})).await;
     assert_ne!(closed.is_error, Some(true), "{}", text(&closed));
-    let again =
-        call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    let again = call(
+        &live,
+        "functions",
+        serde_json::json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT }),
+    )
+    .await;
     assert_eq!(total(&again), total(&without));
 }
 
@@ -368,4 +400,56 @@ fn a_share_path_in_a_vectre_is_refused_without_touching_it() {
     ws.project_open(&vectre).unwrap();
     let err = ws.rename_overlay(1, 0x1000, "x").unwrap_err().to_string();
     assert!(err.contains("attacker.invalid"), "{err}");
+}
+
+/// RV-H 33: `xrefs` и `function` видят переименования проекта — одна
+/// свёртка имён (`vect_db::fold_names`) у всех инструментов; `vectre xrefs
+/// --project` печатает то же, что MCP `xrefs`. Прежде `xrefs` сворачивал
+/// имена без overlay, а `function` знал только имя экспорта.
+#[tokio::test(flavor = "multi_thread")]
+async fn xrefs_and_function_show_the_overlay_name() {
+    let exe = corpus("cond-x64-Od.exe");
+    if !exe.is_file() {
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
+        return;
+    }
+    let pdb = exe.with_extension("pdb");
+    let sign = addr_of(&exe, "sign");
+    let main = addr_of(&exe, "main");
+    let vectre = temp_vectre("mcp-xrefs");
+    let _g = Guard(&vectre);
+    {
+        let project = Project::create(&vectre).unwrap();
+        project.add_image(&exe, Some(&pdb)).unwrap();
+    }
+    let live = start().await;
+    let project = vectre.display().to_string();
+    call(&live, "project_open", serde_json::json!({ "path": project })).await;
+    let image = open(&live, &exe.display().to_string()).await;
+    let renamed = call(
+        &live,
+        "rename",
+        serde_json::json!({ "image": image, "addr": sign, "name": "parse_header" }),
+    )
+    .await;
+    assert_ne!(renamed.is_error, Some(true), "{}", text(&renamed));
+
+    let f = call(&live, "function", serde_json::json!({ "image": image, "addr": sign })).await;
+    assert_eq!(f.structured_content.clone().unwrap()["name"], "parse_header");
+    assert!(text(&f).contains(", parse_header"), "{}", text(&f));
+
+    let x = call(&live, "xrefs", serde_json::json!({ "image": image, "addr": main })).await;
+    let to = x.structured_content.clone().unwrap()["to"].clone();
+    assert!(
+        to.as_array().unwrap().iter().any(|t| t["addr"] == sign && t["name"] == "parse_header"),
+        "{to}"
+    );
+    let cli = common::vectre(&[
+        "xrefs",
+        &exe.display().to_string(),
+        &common::hex(main),
+        "--project",
+        &project,
+    ]);
+    assert_eq!(text(&x), cli);
 }

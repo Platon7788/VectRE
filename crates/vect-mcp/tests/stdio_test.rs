@@ -41,9 +41,14 @@ async fn over_stdio_functions_prints_what_the_cli_prints() {
             .unwrap();
     let image = opened.structured_content.unwrap()["image"].as_str().unwrap().to_owned();
     let got = client
-        .call_tool(CallToolRequestParams::new("functions").with_arguments(
-            serde_json::json!({ "image": image, "limit": 100_000 }).as_object().cloned().unwrap(),
-        ))
+        .call_tool(
+            CallToolRequestParams::new("functions").with_arguments(
+                serde_json::json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            ),
+        )
         .await
         .unwrap();
     assert_eq!(text(&got), vectre(&["functions", NOTEPAD]));

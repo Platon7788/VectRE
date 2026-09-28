@@ -22,7 +22,8 @@ const KERNEL32: &str = r"C:\Windows\System32\kernel32.dll";
 /// Две восьмёрки: восемь после входа (миллисекунды — мерится HTTP) и восемь
 /// самых больших по `.pdata` (лифт и SSA).
 async fn two_eights(live: &Live, image: &str) -> (Vec<u64>, Vec<u64>) {
-    let r = call(live, "functions", json!({ "image": image, "limit": 100000 })).await;
+    let r = call(live, "functions", json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT }))
+        .await;
     let all: Vec<(u64, u64)> = r.structured_content.unwrap()["items"]
         .as_array()
         .unwrap()

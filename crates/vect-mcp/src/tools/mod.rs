@@ -64,6 +64,10 @@ use args::{
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
 /// без `limit`.
 pub const DEFAULT_LIMIT: usize = 500;
+/// Больше элементов за страницу не отдаётся (RV-H 33): `limit` больше —
+/// `invalid_params`. Прежде `limit` был без потолка, и одна страница
+/// строк дампа (миллионы) собиралась в ответ целиком.
+pub const MAX_LIMIT: usize = 10_000;
 /// Больше байт за раз `bytes` не читает.
 pub const MAX_BYTES: usize = 4096;
 /// `min_len` у `strings` без аргумента.
@@ -241,13 +245,31 @@ fn known_of(r: vect_decomp::Rel) -> Option<i64> {
 
 /// `limit` страницы: без аргумента — [`DEFAULT_LIMIT`]; ноль — ошибка
 /// аргумента: пустая страница с курсором на то же место — петля для
-/// клиента, идущего по `next_cursor` ([`cursor::CursorError::ZeroLimit`]).
+/// клиента, идущего по `next_cursor` ([`cursor::CursorError::ZeroLimit`]);
+/// больше [`MAX_LIMIT`] — тоже ([`cursor::CursorError::LimitTooLarge`]).
 fn page_limit(limit: Option<usize>) -> Result<usize, McpError> {
     match limit {
         None => Ok(DEFAULT_LIMIT),
         Some(0) => Err(invalid(cursor::CursorError::ZeroLimit)),
+        Some(n) if n > MAX_LIMIT => Err(invalid(cursor::CursorError::LimitTooLarge { got: n })),
         Some(n) => Ok(n),
     }
+}
+
+/// Область курсора ([`cursor::Cursor::scope`]): инструмент, образ и
+/// аргументы, от которых зависит список.
+fn scope_of(tool: &str, image: &str, args: &str) -> String {
+    if args.is_empty() { format!("{tool}/{image}") } else { format!("{tool}/{image}/{args}") }
+}
+
+/// Шаблон в каноническом виде (`48 8b ?? 05`): `"48 8B  ??\t05"` — тот же
+/// запрос, и курсор у них общий.
+fn pattern_text(p: &Pattern) -> String {
+    p.as_slice()
+        .iter()
+        .map(|b| b.map_or_else(|| "??".to_owned(), |b| format!("{b:02x}")))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `states` у `ssa_census`: без аргумента — [`DEFAULT_STATES`]; ноль —
@@ -391,6 +413,10 @@ impl VectServer {
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(image)?;
         let path = slot.path.clone();
+        // RV-H 33: имя — та же свёртка, что у `functions`/`xrefs`/`search`
+        // (overlay проекта ?? экспорт ?? PDB ?? rdex ?? `sub_*`), а не
+        // только экспорт: переименованная функция отвечает своим именем.
+        let overlay = self.overlay_of(&slot).await?.unwrap_or_default();
         let answer = slot
             .with_db(ct, move |db, img| -> Answer<FunctionOut> {
                 let f = Function::new(db, addr);
@@ -402,12 +428,7 @@ impl VectServer {
                     .iter()
                     .find(|(s, _)| *s == addr)
                     .map(|&(start, end)| BoundsOut { start, end });
-                let name = img
-                    .parsed(db)
-                    .exports_slice()
-                    .iter()
-                    .find(|e| e.addr == addr)
-                    .map(|e| e.name.clone());
+                let name = fold_names(db, img, &[addr], &overlay).remove(&addr);
                 let calls = vect_db::call_graph(db, img);
                 let callers = calls.callers.get(&addr).cloned().unwrap_or_default();
                 let callees = calls.callees.get(&addr).cloned().unwrap_or_default();
@@ -581,6 +602,9 @@ impl VectServer {
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(image)?;
         let path = slot.path.clone();
+        // RV-H 33: имена с overlay проекта — как у `functions`, `search`,
+        // `decompile` и `vectre xrefs --project`.
+        let overlay = self.overlay_of(&slot).await?.unwrap_or_default();
         let answer = slot
             .with_db(ct, move |db, img| -> Answer<XrefsOut> {
                 let (found, _) = listed(db, img, &path);
@@ -588,7 +612,7 @@ impl VectServer {
                     return Err(format!("{addr:#x} is not a function in {path}"));
                 }
                 let graph = vect_db::call_graph(db, img);
-                let names = fold_names(db, img, found, &BTreeMap::new());
+                let names = fold_names(db, img, found, &overlay);
                 let from_addrs = graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]);
                 let to_addrs = graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]);
                 let from = xref_out(from_addrs, &names);
@@ -948,15 +972,16 @@ impl VectServer {
         let limit = page_limit(limit)?;
         let path = slot.path.clone();
         let versioned = slot.clone();
+        let scope = scope_of("find_bytes", &image, &pattern_text(&parsed));
         let (hits, (total, truncated), next_cursor) = slot
             .with_db(ctx.ct, move |db, img| {
                 let version = versioned.version();
-                let resumed = cursor::Cursor::resume(cursor.as_deref(), version)?;
+                let resumed = cursor::Cursor::resume(cursor.as_deref(), &scope, version)?;
                 // RV-H 22: первая страница считает находки (до предела,
                 // с флагом «обрезано»), следующие продолжают скан с адреса
                 // из курсора и несут итог в нём — образ не сканируется
                 // заново на каждую страницу.
-                let (from, cap) = match resumed {
+                let (from, cap) = match &resumed {
                     Some(c) => (c.pos, None),
                     None => (0, Some(vect_db::MAX_FIND_HITS)),
                 };
@@ -980,7 +1005,8 @@ impl VectServer {
                 };
                 let mut hits = scan.hits;
                 let next = (hits.len() > limit).then(|| {
-                    cursor::Cursor { pos: hits[limit], version, total: Some(total) }.encode()
+                    let scope = scope.clone();
+                    cursor::Cursor { scope, pos: hits[limit], version, total: Some(total) }.encode()
                 });
                 hits.truncate(limit);
                 Ok::<_, cursor::CursorError>((hits, total, next))
@@ -1016,7 +1042,8 @@ impl VectServer {
                 // образа (сотни тысяч у дампа) на каждую страницу не копируется.
                 let all: Vec<&vect_db::FoundString> =
                     vect_db::strings(db, img).iter().filter(|s| s.text.len() >= min_len).collect();
-                cursor::page(&all, cursor.as_deref(), limit, version).map(|(page, next)| {
+                let scope = scope_of("strings", &image, &format!("min_len={min_len}"));
+                cursor::page(&all, cursor.as_deref(), &scope, limit, version).map(|(page, next)| {
                     let items: Vec<StringOut> = page
                         .into_iter()
                         .map(|s| StringOut {
@@ -1044,7 +1071,7 @@ impl VectServer {
 
     #[tool(
         name = "functions",
-        description = "Найденные функции образа: адреса входов (с размером по `.pdata` и именем экспорта, где есть), страницами по 500; текст — как `vectre functions` для страницы: в его заголовке число функций страницы, всего — `total` в структуре",
+        description = "Найденные функции образа: адреса входов (с размером по `.pdata` и именем — overlay проекта ?? экспорт ?? PDB ?? `sub_*`), страницами по 500 (не больше 10 000); текст — как `vectre functions` для страницы: в его заголовке число функций страницы, всего — `total` в структуре",
         output_schema = schema_for_type::<FunctionsOut>()
     )]
     async fn functions(
@@ -1065,7 +1092,9 @@ impl VectServer {
                 let version = versioned.version();
                 let (found, report) = listed(db, img, &path);
                 perf_in.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(report);
-                let (page, next_cursor) = cursor::page(found, cursor.as_deref(), limit, version)?;
+                let scope = scope_of("functions", &image, "");
+                let (page, next_cursor) =
+                    cursor::page(found, cursor.as_deref(), &scope, limit, version)?;
                 let image = img.parsed(db);
                 let sizes: BTreeMap<u64, u64> =
                     function_bounds(db, img).iter().map(|&(s, e)| (s, e - s)).collect();
@@ -1095,8 +1124,10 @@ impl VectServer {
                         FunctionsOut { items, total: found.len(), next_cursor },
                     ))
                 } else {
-                    let names: BTreeMap<u64, String> =
-                        image.exports_slice().iter().map(|e| (e.addr, e.name.clone())).collect();
+                    // Имена — та же свёртка без overlay (RV-H 33: одно имя
+                    // функции у всех инструментов), текст — как `vectre
+                    // functions` без проекта.
+                    let names = fold_names(db, img, &page, &BTreeMap::new());
                     let text = vect_print::functions(&path, image.bits(), image.base(), &page);
                     let items = page
                         .into_iter()
@@ -1119,7 +1150,7 @@ impl VectServer {
 
     #[tool(
         name = "function",
-        description = "Одна функция: имя экспорта, границы по `.pdata`, число блоков, кто её зовёт и кого зовёт она; первый вызов на большом образе строит граф вызовов (секунды на kernel32), дальше он в мемо",
+        description = "Одна функция: имя (overlay проекта ?? экспорт ?? PDB ?? `sub_*`), границы по `.pdata`, число блоков, кто её зовёт и кого зовёт она; первый вызов на большом образе строит граф вызовов (секунды на kernel32), дальше он в мемо",
         output_schema = schema_for_type::<FunctionOut>()
     )]
     async fn function(
@@ -1171,7 +1202,7 @@ impl VectServer {
 
     #[tool(
         name = "xrefs",
-        description = "Кодовые xrefs функции: from / to (кто зовёт и кого) по графу прямых `call` между найденными функциями; текст — как `vectre xrefs`",
+        description = "Кодовые xrefs функции: from / to (кто зовёт и кого) по графу прямых `call` между найденными функциями, имена с overlay открытого проекта; текст — как `vectre xrefs --project`",
         output_schema = schema_for_type::<XrefsOut>()
     )]
     async fn xrefs(

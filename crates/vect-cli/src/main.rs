@@ -95,6 +95,10 @@ enum Command {
         /// Адрес начала функции.
         #[arg(value_parser = parse_addr)]
         addr: u64,
+        /// Открытый `.vectre`: имена — overlay ?? export ?? pdb ?? `sub_*`,
+        /// как у MCP-инструмента `xrefs`.
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Поиск по образу: name / string / insn / hex / pattern / comment.
     Search {
@@ -364,7 +368,7 @@ fn run(command: Command) -> Result<()> {
     match command {
         Command::Functions { path, project } => functions(&path, project.as_deref()),
         Command::Cfg { path, addr } => cfg(&path, addr),
-        Command::Xrefs { path, addr } => xrefs(&path, addr),
+        Command::Xrefs { path, addr, project } => xrefs(&path, addr, project.as_deref()),
         Command::Search { path, mode, query, addr, project } => {
             search(&path, mode, &query, addr, project.as_deref())
         }
@@ -590,14 +594,17 @@ fn cfg(path: &str, addr: u64) -> Result<()> {
 
 /// Callers / callees текущей функции из `call_graph`. Цель вне `functions`
 /// в граф не входит — как у запроса.
-fn xrefs(path: &str, addr: u64) -> Result<()> {
-    let (db, img) = open(path)?;
+fn xrefs(path: &str, addr: u64, project: Option<&str>) -> Result<()> {
+    let view = load_project(project, path)?;
+    let (mut db, img) = open(path)?;
+    apply_seeds(&mut db, img, view.as_ref());
+    let overlay = view.map(|v| v.overlay).unwrap_or_default();
     let found = perf::functions(&db, img, path);
     if found.binary_search(&addr).is_err() {
         bail!("{addr:#x} is not a function in {path}");
     }
     let graph = vect_db::call_graph(&db, img);
-    let names = vect_db::fold_names(&db, img, found, &BTreeMap::new());
+    let names = vect_db::fold_names(&db, img, found, &overlay);
     let from = graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]);
     let to = graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]);
     print!("{}", vect_print::xrefs(addr, &xref_items(from, &names), &xref_items(to, &names)));

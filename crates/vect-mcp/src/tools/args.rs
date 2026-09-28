@@ -56,11 +56,13 @@ pub struct AddrArgs {
 pub struct FunctionsArgs {
     /// Идентификатор образа из `open`.
     pub image: String,
-    /// Курсор из предыдущего ответа (`next_cursor`).
+    /// Курсор из предыдущего ответа (`next_cursor`) того же инструмента,
+    /// образа и аргументов; курсор другого запроса отвергается.
     #[serde(default)]
     pub cursor: Option<String>,
-    /// Сколько функций вернуть за раз (по умолчанию 500).
+    /// Сколько функций вернуть за раз: по умолчанию 500, от 1 до 10 000.
     #[serde(default)]
+    #[schemars(range(min = 1, max = 10_000))]
     pub limit: Option<usize>,
 }
 
@@ -83,11 +85,13 @@ pub struct FindBytesArgs {
     /// Шаблон байт: пары hex через пробел, `??` — любой байт
     /// (`"48 8b ?? 05"`); не длиннее 16 байт.
     pub pattern: String,
-    /// Курсор из предыдущего ответа (`next_cursor`).
+    /// Курсор из предыдущего ответа (`next_cursor`) того же инструмента,
+    /// образа и аргументов; курсор другого запроса отвергается.
     #[serde(default)]
     pub cursor: Option<String>,
-    /// Сколько находок вернуть за раз (по умолчанию 500).
+    /// Сколько находок вернуть за раз: по умолчанию 500, от 1 до 10 000.
     #[serde(default)]
+    #[schemars(range(min = 1, max = 10_000))]
     pub limit: Option<usize>,
 }
 
@@ -99,11 +103,13 @@ pub struct StringsArgs {
     /// Минимальная длина строки (по умолчанию 5; меньше 4 не бывает).
     #[serde(default)]
     pub min_len: Option<usize>,
-    /// Курсор из предыдущего ответа (`next_cursor`).
+    /// Курсор из предыдущего ответа (`next_cursor`) того же инструмента,
+    /// образа и аргументов; курсор другого запроса отвергается.
     #[serde(default)]
     pub cursor: Option<String>,
-    /// Сколько строк вернуть за раз (по умолчанию 500).
+    /// Сколько строк вернуть за раз: по умолчанию 500, от 1 до 10 000.
     #[serde(default)]
+    #[schemars(range(min = 1, max = 10_000))]
     pub limit: Option<usize>,
 }
 
@@ -386,7 +392,8 @@ pub struct FunctionItem {
     /// Размер по `.pdata`, если границы там есть.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
-    /// Имя экспорта, если функция экспортирована.
+    /// Имя функции: overlay открытого проекта ?? экспорт ?? PDB ?? rdex ??
+    /// `sub_*` (одна свёртка у всех инструментов).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
@@ -412,7 +419,8 @@ pub struct BoundsOut {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct FunctionOut {
     pub addr: u64,
-    /// Имя экспорта, если есть.
+    /// Имя функции — та же свёртка, что у `functions`/`xrefs`: overlay
+    /// открытого проекта ?? экспорт ?? PDB ?? rdex ?? `sub_*`.
     pub name: Option<String>,
     /// Границы по `.pdata`, если есть.
     pub bounds: Option<BoundsOut>,
