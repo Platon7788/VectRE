@@ -943,6 +943,71 @@ MCP, `--prof`, политика копирования хвостов струк
   fingerprint_test`; clippy `--workspace --all-targets -D warnings`,
   `cargo fmt --check`; `cargo xtask check` — все шаги PASS (fmt, clippy,
   tests, tests-db, tests-lift, tests-mcp, tests-cli, deny).
+- **HASH-1** (стойкость таблиц к подбору коллизий + идентичность файла, 5
+  коммитов, ветка `stage-hash-1`, коммиты — в `2026-09-27-sequence.md`,
+  «HASH-1 — сделано»). **Таблицы.** `FxHash` без секрета: 200 000 разных
+  `u64`, у которых под Fx одна корзина и один тег SwissTable, строятся
+  обращением умножения (тест `vect_ir::hash`) — образ с такими адресами или
+  константами делает из `FxHashMap` список. Правило: ключ из образа или от
+  пользователя — `vect_ir::ImageHashMap` / `ImageHashSet`
+  (`foldhash::fast::RandomState`: случайный сид процесса и свой у каждой
+  таблицы; `fast`, а не `quality` — SwissTable берёт младшие биты и старшие
+  семь, их перемешивает сложенное умножение с сидом, а стойкость у обоих
+  вариантов от сида); плотные id нашего кода — `FxHashMap`. Инвентарь:
+  ~290 объявлений `Fx*` в 36 файлах, класс A (адреса, начала блоков, точки
+  вызова, значения таблиц/состояний, смещения кадра, `Varnode`, пары
+  `(слот, размер)`, имена, SHA-256 отпечатки) — 122 места в 35 файлах
+  переведены; класс B (`BlockId`, `ValueId`, `VarId`, `ExprId`, `RegionId`,
+  индексы, `Symbol` egg) — 224 места остались на Fx; два `u64` — внутренние
+  номера, помечены `fx-ok:` (временные лифтера, опкоды VM = индексы
+  таблицы). `std::HashMap` (SipHash со случайным ключом, UI/типы/тесты) —
+  уже стойкие, не тронуты. **Порядок обхода** теперь случаен: каждый обход
+  переведённой таблицы проверен — discovery, лидеры CFG, узлы глубокого
+  отпечатка, состояния unflatten и опкоды VM сортируются до использования,
+  расхождения оверлея в оракулах сортируют адреса, корни DCE / `last`
+  unflatten / множества хендлеров от порядка не зависят; ни одна таблица не
+  печатается, не хешируется и не пишется в файл в порядке обхода. Ворота
+  байт в байт. `call_purges` — запрос salsa: значение сравнивается по
+  содержимому, backdating тот же. **Сторож:** `clippy::disallowed_types`
+  запрещает тип целиком и не отличает `FxHashMap<BlockId,_>` от
+  `FxHashMap<u64,_>`, поэтому — тест xtask `hash_guard`: `FxHashMap<K` /
+  `FxHashSet<K` в исходниках членов, чей ключ (или первый элемент кортежа)
+  начинается с `u64`, `i64`, `Varnode`, `String`, `&str`, `Hash`, `[u8`,
+  `Vec<u8>`, `PathBuf`, `&Path`, — ошибка без `fx-ok: <почему>`; выведенный
+  ключ сторож не видит, но он уходит в типизированное поле/параметр, и там
+  разные строители — разные типы (ловит компилятор). Правило — в AGENTS.md.
+  **Цена** (LOG-1, `vectre --perf ssa-census`, release, CPU процесса, A/B
+  чередованием; машина нагружена чужими сессиями, разброс ±15–30 %):
+  минимумы kernel32 9 296 → 8 921 / 9 468 → 9 640 мс, kernelbase 25 015 →
+  25 812 мс (+3,2 %), combase 50 171 → 51 984 мс (+3,6 %); медианы 5 пар
+  kernelbase 25 828 → 26 828 (+3,9 %), kernel32 11 687 → 12 062 (+3 %);
+  discovery (`functions`) — в шуме (kernel32 78–109 мс у обоих). Итог —
+  +2–4 % на SSA-переписи, на границе порога 3 %; принято: таблицы
+  переведены только там, где ключ из образа, самые горячие (`current_def`
+  построителя SSA, DCE, сигнатура) держат ключ `Varnode` из образа, и
+  сужение вернуло бы ровно ту дыру, ради которой стадия. Проба «хеш
+  `Varnode` двумя словами вместо трёх» разницы в шуме не дала — не взята.
+  **Идентичность файла.** `vect_project::FileMeta` (теперь `file_id.rs`) —
+  размер, mtime и `FileId { volume, file }`: Windows —
+  `GetFileInformationByHandleEx(FileIdInfo)` (серийный номер тома + 128-бит
+  FileId), где класса нет — 64-бит индекс `GetFileInformationByHandle`;
+  открытие без прав на данные с полным разделением (как `fs::metadata`,
+  писатель redb не мешает), отказ открытия — размер/mtime без id; Unix —
+  `st_dev`/`st_ino`. Штамп индекса функций хранит `file_id` (`serde
+  default`: штампы v2 до HASH-1 сверяются по размеру/mtime, массовой
+  инвалидации нет); замена переименованием тем же размером и mtime —
+  проверка хешем при проверенном содержимом, иначе индекс устарел. Кэш
+  overlay MCP и эхо-штамп писателя UI для `.vectre` — тот же `FileMeta`
+  вместо своих `(len, SystemTime)`. `vect-project` получил свою таблицу
+  `[lints]` (`deny` + `#[allow(unsafe_code)]` на модуле Win32) и
+  `windows-sys` с `Win32_Storage_FileSystem`. Проверка: `cargo test -p
+  vect-ir -p vect-vir-interp -p vect-analysis -p vect-decomp -p vect-deobf
+  -p vect-project`, `-p vect-ui --lib project_writer`, `-p vect-mcp --test
+  workspace_test --test project_test`, `-p xtask hash_guard`; гейты
+  `corpus_gate`, `incremental_gate`, `rdex_parity`, `memory_gate`,
+  `structure_gate`, `mirror_test` — PASS (mirror первым прогоном — os error
+  5 на `vectre-mcp.exe` чужой сессии; повтор в отдельном `CARGO_TARGET_DIR`
+  — 10/10); `cargo deny check` — ok; `cargo xtask check` — все шаги PASS.
 - **Дальше:** стадия **CS** (сводки функций: сохранение регистров, входы и
   порча вызываемых снизу вверх по SCC графа вызовов) — снимает
   `PENDING_CS`. Классификация диспетчера — сделано в H1c (выше).
