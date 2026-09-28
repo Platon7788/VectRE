@@ -205,7 +205,10 @@ session appears in the viewer's lobby (`PROF_SHM_LOBBY`, default
 ## CLI
 
 `vectre --prof run.prof <command> …` records the whole run into a file
-(background collector, lz4 segments):
+(background collector, lz4 segments). A write error (full disk, file
+removed) fails the command with `--prof: writing <file>: …` instead of
+leaving a silently broken profile, and a panicking command still closes
+the file (index and footer) before the panic goes on:
 
 ```pwsh
 vectre --prof census.prof census C:\Windows\System32\combase.dll

@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod perf;
+mod prof;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -320,9 +321,13 @@ fn main() -> Result<()> {
     install_panic_hook();
     vect_perf::set_build_from_env!();
     let cli = Cli::parse();
-    let profiler = cli.prof.as_deref().map(start_profile).transpose()?;
+    // `--prof`: профайлер процесса с записью в файл; коллектор — фоновый:
+    // без слива кольца потоков переполнились бы на первом же образе.
+    let recording = cli.prof.as_deref().map(prof::Recording::start).transpose()?;
     let perf = cli.perf.then(|| perf::Collector::start(cli.command.image_path()));
-    let result = run(cli.command);
+    // RV-H 24: паника команды не должна терять профиль и отчёт — сначала
+    // закрыть файл и напечатать отчёт, потом продолжить размотку.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(cli.command)));
     // После вывода команды и при ошибке тоже: отчёт об отказе открытия —
     // тоже отчёт.
     if let Some(perf) = perf {
@@ -330,31 +335,29 @@ fn main() -> Result<()> {
             eprintln!("{line}");
         }
     }
-    if let Some((profiler, path)) = profiler {
-        // Слить кольца и закрыть файл (индекс и подвал); без этого файл
-        // тоже читается — до последнего целого кадра.
-        profiler.shutdown();
-        eprintln!("profile: {}", path.display());
+    let written = recording.map(|r| {
+        let path = r.path().to_owned();
+        // Слить кольца и закрыть файл (индекс и подвал); ошибка записи —
+        // ошибка команды, а не молчание.
+        r.finish().map(|()| eprintln!("profile: {}", path.display()))
+    });
+    let result = match outcome {
+        Ok(result) => result,
+        Err(panic) => {
+            if let Some(Err(e)) = written {
+                eprintln!("{e:#}");
+            }
+            std::panic::resume_unwind(panic)
+        }
+    };
+    match (result, written) {
+        (Ok(()), Some(Err(e))) => Err(e),
+        (Err(e), Some(Err(w))) => {
+            eprintln!("{w:#}");
+            Err(e)
+        }
+        (result, _) => result,
     }
-    result
-}
-
-/// `--prof`: профайлер процесса с записью в файл. Коллектор — фоновый:
-/// без слива кольца потоков переполнились бы на первом же образе.
-fn start_profile(path: &Path) -> Result<(prof_core::Profiler, PathBuf)> {
-    let profiler = prof_core::Profiler::builder()
-        .app_name("vectre")
-        .app_version(env!("CARGO_PKG_VERSION"))
-        .app_info(std::env::args().skip(1).collect::<Vec<_>>().join(" "))
-        .background_collector()
-        .enabled(true)
-        .build();
-    let profiler = prof_core::install(profiler)
-        .map_err(|_| anyhow::anyhow!("a profiler is already installed"))?;
-    profiler
-        .record_to_file(path)
-        .with_context(|| format!("--prof: cannot write {}", path.display()))?;
-    Ok((profiler, path.to_owned()))
 }
 
 fn run(command: Command) -> Result<()> {
