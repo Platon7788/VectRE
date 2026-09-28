@@ -39,17 +39,20 @@ pub const HOLD_MAX: Duration = Duration::from_millis(250);
 /// Дольше этого не уступаем файл свежей чужой заявке подряд.
 pub const YIELD_MAX: Duration = Duration::from_secs(2);
 
-/// Отпечаток файла проекта после нашей пачки: размер и время изменения.
+/// Отпечаток файла проекта после нашей пачки: размер, время изменения и
+/// идентичность файла на томе (HASH-1: чужая замена переименованием тем же
+/// размером и mtime — не наше эхо).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stamp {
     path: PathBuf,
-    len: u64,
-    modified: std::time::SystemTime,
+    file: vect_project::FileMeta,
 }
 
 fn stamp_of(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some(Stamp { path: path.to_path_buf(), len: meta.len(), modified: meta.modified().ok()? })
+    let file = vect_project::FileMeta::of(path).ok()?;
+    // Без времени изменения отпечаток ничего не доказывает — как и раньше.
+    file.mtime_ns?;
+    Some(Stamp { path: path.to_path_buf(), file })
 }
 
 /// RV-D 26: отпечаток файла, который мы только что отпустили с ревизией
@@ -636,6 +639,29 @@ mod tests {
         assert!(settled_stamp(&path, now).is_none());
         drop(holder);
         assert!(settled_stamp(&path, now).is_some());
+        drop_project(&path);
+    }
+
+    /// HASH-1: другой `.vectre` того же размера и с тем же mtime, поставленный
+    /// на место нашего переименованием (восстановление из копии, синхронизация
+    /// папки), — не наше эхо: отпечаток несёт идентичность файла на томе.
+    #[test]
+    fn a_replacement_by_rename_with_the_same_size_and_mtime_is_not_our_echo() {
+        let path = tmp_project("replace");
+        let ours = stamp_of(&path).expect("stamp of our file");
+        let copy = path.with_extension("copy");
+        std::fs::copy(&path, &copy).expect("copy");
+        let mtime = std::fs::metadata(&path).expect("meta").modified().expect("mtime");
+        std::fs::File::options()
+            .write(true)
+            .open(&copy)
+            .expect("open copy")
+            .set_modified(mtime)
+            .expect("keep mtime");
+        std::fs::rename(&copy, &path).expect("replace by rename");
+        let theirs = stamp_of(&path).expect("stamp of the replacement");
+        assert_eq!((theirs.file.len, theirs.file.mtime_ns), (ours.file.len, ours.file.mtime_ns));
+        assert_ne!(theirs, ours, "same size and mtime, another file");
         drop_project(&path);
     }
 

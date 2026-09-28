@@ -21,7 +21,12 @@
 //! [`Project::add_image`] и [`Project::function_index`] — удобные
 //! сочетания для CLI и тестов, где держать файл некому мешать.
 
-#![forbid(unsafe_code)]
+// `unsafe` — только Win32 в `file_id` (своя таблица `[lints]` в манифесте).
+#![deny(unsafe_code)]
+
+mod file_id;
+
+pub use file_id::{FileId, FileMeta};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -220,6 +225,11 @@ struct IndexStamp {
     sha256: String,
     file_len: u64,
     file_mtime_ns: Option<u128>,
+    /// Идентичность файла при анализе (HASH-1): замена переименованием
+    /// файлом того же размера и mtime — другой файл. Штамп до HASH-1 — без
+    /// поля: сверяются только размер и mtime.
+    #[serde(default)]
+    file_id: Option<FileId>,
     seeds: String,
     /// Байты анализа известны как `sha256`: тогда сдвиг размера/mtime
     /// (копия, touch) решается хешем файла. Иначе сдвиг — сразу устарел:
@@ -232,24 +242,6 @@ struct IndexStamp {
 struct StampedIndex {
     stamp: IndexStamp,
     index: FunctionIndex,
-}
-
-/// Размер и mtime файла — дешёвый отпечаток без чтения содержимого.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FileMeta {
-    pub len: u64,
-    pub mtime_ns: Option<u128>,
-}
-
-impl FileMeta {
-    /// Отпечаток файла `path` (один `stat`).
-    ///
-    /// # Errors
-    /// Нет файла / нет прав.
-    pub fn of(path: &Path) -> std::io::Result<Self> {
-        let meta = std::fs::metadata(path)?;
-        Ok(Self { len: meta.len(), mtime_ns: mtime_ns(&meta) })
-    }
 }
 
 /// Из чего анализ посчитал список функций (16): снимается **до** чтения
@@ -935,6 +927,7 @@ impl Project {
             sha256: hex(&rec.sha256),
             file_len: source.file.len,
             file_mtime_ns: source.file.mtime_ns,
+            file_id: source.file.id,
             seeds: source.seeds.clone(),
             content_verified: source.content == Some(rec.sha256),
         };
@@ -1590,15 +1583,20 @@ pub struct IndexCandidate {
 pub struct CheckedIndex(IndexCandidate);
 
 impl IndexCandidate {
-    /// Шаг 2 — **без** открытого проекта: размер/mtime файла совпали со
-    /// штампом — годен; сдвинулись (копия, touch) — решает хеш содержимого,
+    /// Шаг 2 — **без** открытого проекта: размер/mtime (и идентичность,
+    /// HASH-1: замена переименованием — другой файл) совпали со
+    /// штампом — годен; сдвинулись (копия, touch, замена) — решает хеш содержимого,
     /// если байты анализа известны ([`IndexSource::with_content`]); иначе
     /// устарел. `None` — устарел.
     #[must_use]
     pub fn check_file(self) -> Option<CheckedIndex> {
         let meta = FileMeta::of(&self.path).ok()?;
-        let same_file =
-            meta.len == self.stamp.file_len && meta.mtime_ns == self.stamp.file_mtime_ns;
+        let analysed = FileMeta {
+            len: self.stamp.file_len,
+            mtime_ns: self.stamp.file_mtime_ns,
+            id: self.stamp.file_id,
+        };
+        let same_file = meta.same_file_as(&analysed);
         if !same_file {
             if !self.stamp.content_verified {
                 return None;
@@ -1815,10 +1813,6 @@ fn hash_and_sniff(path: &Path) -> std::io::Result<([u8; 32], Option<ImageKind>)>
         hasher.update(&buf[..n]);
     }
     Ok((hasher.finalize().into(), sniff_kind(&head)))
-}
-
-fn mtime_ns(meta: &std::fs::Metadata) -> Option<u128> {
-    meta.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_nanos())
 }
 
 /// Стабильный (между сборками) хеш множества seed'ов: sha256 от `rva` LE.

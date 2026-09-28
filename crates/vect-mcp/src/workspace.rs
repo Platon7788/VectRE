@@ -26,13 +26,12 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::SystemTime;
 
 use tokio_util::sync::CancellationToken;
 use vect_db::{Database, ImageInput, OpenError, PatchError};
 use vect_image::Image;
 use vect_project::{
-    Held, ImageKind, ImageRecord, PEER_WAIT, Project, annotation_va, canonical_path,
+    FileMeta, Held, ImageKind, ImageRecord, PEER_WAIT, Project, annotation_va, canonical_path,
     input_annotation_key, is_share_or_device, open_patiently, prepare_image,
 };
 
@@ -524,17 +523,13 @@ fn open_project_read(path: &Path) -> Result<Held, vect_project::Error> {
     open_patiently(path, true, PEER_WAIT)
 }
 
-/// Размер и mtime `.vectre`: изменились — кто-то (UI, другой процесс)
-/// записал в проект, кэш overlay устарел.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    modified: Option<SystemTime>,
-}
+/// Размер, mtime и идентичность `.vectre` ([`FileMeta`]): изменились — кто-то
+/// (UI, другой процесс) записал в проект или заменил файл переименованием
+/// (HASH-1), кэш overlay устарел.
+type FileStamp = FileMeta;
 
 fn stamp_of(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some(FileStamp { len: meta.len(), modified: meta.modified().ok() })
+    FileMeta::of(path).ok()
 }
 
 /// Что сервер помнит об открытом `.vectre`: путь и кэш прочитанного.

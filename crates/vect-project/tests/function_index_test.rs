@@ -254,3 +254,86 @@ fn an_index_stamped_at_save_time_by_an_older_build_is_stale() {
     }
     assert!(Project::open(&path).unwrap().function_index(id).unwrap().is_none());
 }
+
+/// Файл `with` того же размера ставится на место `img` переименованием, и
+/// его mtime выставлен тем же: размер и mtime отпечатка совпадают.
+fn replace_keeping_size_and_mtime(img: &Path, with: &Path, bytes: &[u8]) {
+    let mtime = std::fs::metadata(img).unwrap().modified().unwrap();
+    write_mdmp(with, bytes);
+    std::fs::File::options().write(true).open(with).unwrap().set_modified(mtime).unwrap();
+    std::fs::rename(with, img).unwrap();
+    let now = std::fs::metadata(img).unwrap();
+    assert_eq!(now.modified().unwrap(), mtime, "the replacement keeps the mtime");
+}
+
+/// HASH-1: замена файла переименованием другим файлом того же размера и
+/// mtime (распаковка архива, копия с сохранением времени) — другой файл.
+/// По размеру и mtime её не видно; видно по идентичности файла на томе.
+#[test]
+fn a_replacement_by_rename_with_the_same_size_and_mtime_is_stale() {
+    let path = tmp("renamed.vectre");
+    let img = tmp("renamed.dmp");
+    let other = tmp("renamed.new");
+    let _g = Guard(vec![path.clone(), img.clone(), other.clone()]);
+    write_mdmp(&img, b"\0\0");
+    let project = Project::create(&path).unwrap();
+    let id = project.add_image(&img, None).unwrap();
+    project.set_function_index(id, &sample_index(), &source(&img, &[])).unwrap();
+    assert!(project.function_index(id).unwrap().is_some());
+
+    replace_keeping_size_and_mtime(&img, &other, b"\x01\x02");
+    assert!(project.function_index(id).unwrap().is_none(), "another file → stale index");
+}
+
+/// Замена теми же байтами при проверенном содержимом: файл другой, хеш тот
+/// же — индекс годен (как после копии с новым mtime).
+#[test]
+fn a_replacement_with_the_same_verified_bytes_keeps_the_index() {
+    let path = tmp("samebytes.vectre");
+    let img = tmp("samebytes.dmp");
+    let other = tmp("samebytes.new");
+    let _g = Guard(vec![path.clone(), img.clone(), other.clone()]);
+    write_mdmp(&img, b"\0\0");
+    let project = Project::create(&path).unwrap();
+    let id = project.add_image(&img, None).unwrap();
+    project.set_function_index(id, &sample_index(), &verified(&img)).unwrap();
+
+    replace_keeping_size_and_mtime(&img, &other, b"\0\0");
+    assert_eq!(project.function_index(id).unwrap(), Some(sample_index()));
+}
+
+/// Штамп версии 2 без идентичности файла (записан до HASH-1): тот же файл
+/// с тем же размером и mtime — индекс годен, пересчитывать не надо.
+#[test]
+fn a_stamp_without_a_file_id_still_serves_the_same_file() {
+    use redb::{Database, ReadableDatabase as _, TableDefinition};
+    const FUNCTION_INDEX: TableDefinition<u64, &str> = TableDefinition::new("function_index");
+    let path = tmp("noid.vectre");
+    let img = tmp("noid.dmp");
+    let _g = Guard(vec![path.clone(), img.clone()]);
+    write_mdmp(&img, b"\0\0");
+    let id = {
+        let project = Project::create(&path).unwrap();
+        let id = project.add_image(&img, None).unwrap();
+        project.set_function_index(id, &sample_index(), &source(&img, &[])).unwrap();
+        id
+    };
+    // Та же запись, но без поля `file_id` — как её писала сборка до HASH-1.
+    let raw = {
+        let db = Database::open(&path).unwrap();
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_table(FUNCTION_INDEX).unwrap();
+        table.get(id).unwrap().unwrap().value().to_owned()
+    };
+    let mut json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let stamp = json["stamp"].as_object_mut().unwrap();
+    assert!(stamp.remove("file_id").is_some_and(|v| !v.is_null()), "the new stamp has an id");
+    let old = json.to_string();
+    {
+        let db = Database::open(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(FUNCTION_INDEX).unwrap().insert(id, old.as_str()).unwrap();
+        txn.commit().unwrap();
+    }
+    assert_eq!(Project::open(&path).unwrap().function_index(id).unwrap(), Some(sample_index()));
+}

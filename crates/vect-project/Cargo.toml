@@ -20,5 +20,14 @@ serde_json.workspace = true
 sha2.workspace      = true
 redb.workspace      = true
 
-[lints]
-workspace = true
+# Идентичность файла в отпечатке (HASH-1, `file_id.rs`): FileId тома
+# (`GetFileInformationByHandleEx`). Unix берёт `st_dev`/`st_ino` из std.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+# Своя таблица вместо `workspace = true`: `forbid` воркспейса не снимается
+# локальным `#[allow]`, а `file_id.rs` зовёт Win32 (идентичность файла,
+# HASH-1). `deny` + точечный `#[allow(unsafe_code)]` там; остальное как в
+# `[workspace.lints]`.
+[lints.rust]
+unsafe_code = "deny"
