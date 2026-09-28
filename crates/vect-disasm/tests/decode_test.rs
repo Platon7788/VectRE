@@ -386,3 +386,121 @@ fn decode_insn_agrees_with_decode_at_everywhere() {
         }
     }
 }
+
+// FID-1: числовые поля инструкции — где в байтах лежат смещение и
+// непосредственные операнды и что они значат.
+
+use vect_disasm::{Field, FieldKind};
+
+fn only(fields: &vect_disasm::Fields) -> Vec<Field> {
+    fields.iter().copied().collect()
+}
+
+#[test]
+fn a_rel32_call_is_a_branch_field_with_its_target() {
+    // call rel32: e8 + 4 байта; цель — ORIGIN + 0x100.
+    let code = assemble(|a| a.call(ORIGIN + 0x100));
+    let dis = Disassembler::new(64).unwrap();
+    let f = dis.fields(&code, ORIGIN);
+    assert_eq!(f.len, 5);
+    assert_eq!(
+        only(&f),
+        [Field { offset: 1, size: 4, kind: FieldKind::Branch, value: ORIGIN + 0x100 }]
+    );
+}
+
+#[test]
+fn a_short_jump_is_a_one_byte_branch_field() {
+    let code = [0xEB, 0x10]; // jmp short +0x10
+    let dis = Disassembler::new(64).unwrap();
+    let f = dis.fields(&code, ORIGIN);
+    assert_eq!(
+        only(&f),
+        [Field { offset: 1, size: 1, kind: FieldKind::Branch, value: ORIGIN + 0x12 }]
+    );
+}
+
+#[test]
+fn a_rip_relative_load_reports_the_address_it_reads() {
+    // mov rax, [rip+0x20]: 48 8b 05 20 00 00 00
+    let code = [0x48, 0x8B, 0x05, 0x20, 0, 0, 0];
+    let dis = Disassembler::new(64).unwrap();
+    let f = dis.fields(&code, ORIGIN);
+    assert_eq!(
+        only(&f),
+        [Field { offset: 3, size: 4, kind: FieldKind::RipDisp, value: ORIGIN + 7 + 0x20 }]
+    );
+}
+
+#[test]
+fn an_x86_absolute_call_through_a_slot_is_an_absolute_displacement() {
+    // call dword [0x00402000]: ff 15 00 20 40 00
+    let code = [0xFF, 0x15, 0x00, 0x20, 0x40, 0x00];
+    let dis = Disassembler::new(32).unwrap();
+    let f = dis.fields(&code, 0x40_1000);
+    assert_eq!(
+        only(&f),
+        [Field { offset: 2, size: 4, kind: FieldKind::AbsDisp, value: 0x40_2000 }]
+    );
+}
+
+#[test]
+fn a_register_displacement_and_an_immediate_are_both_reported() {
+    // mov dword [rcx+rax*4+0x1234], 0x5678: c7 84 81 34 12 00 00 78 56 00 00
+    let code = [0xC7, 0x84, 0x81, 0x34, 0x12, 0, 0, 0x78, 0x56, 0, 0];
+    let dis = Disassembler::new(64).unwrap();
+    let f = dis.fields(&code, ORIGIN);
+    assert_eq!(
+        only(&f),
+        [
+            Field { offset: 3, size: 4, kind: FieldKind::RegDisp { indexed: true }, value: 0x1234 },
+            Field { offset: 7, size: 4, kind: FieldKind::Imm, value: 0x5678 },
+        ]
+    );
+}
+
+#[test]
+fn a_negative_register_displacement_is_sign_extended() {
+    // mov eax, [rbp-8]: 8b 45 f8
+    let code = [0x8B, 0x45, 0xF8];
+    let dis = Disassembler::new(64).unwrap();
+    let f = dis.fields(&code, ORIGIN);
+    assert_eq!(
+        only(&f),
+        [Field {
+            offset: 2,
+            size: 1,
+            kind: FieldKind::RegDisp { indexed: false },
+            value: (-8i64) as u64
+        }]
+    );
+}
+
+#[test]
+fn enter_has_two_immediates_and_undecodable_bytes_have_no_fields() {
+    // enter 0x20, 1: c8 20 00 01
+    let dis = Disassembler::new(32).unwrap();
+    let f = dis.fields(&[0xC8, 0x20, 0x00, 0x01], 0x1000);
+    assert_eq!(
+        only(&f),
+        [
+            Field { offset: 1, size: 2, kind: FieldKind::Imm, value: 0x20 },
+            Field { offset: 3, size: 1, kind: FieldKind::Imm, value: 1 },
+        ]
+    );
+    let bad = dis.fields(&[0x0F, 0xFF], 0x1000);
+    assert_eq!(bad, vect_disasm::Fields::default());
+    assert_eq!(dis.fields(&[], 0x1000), vect_disasm::Fields::default());
+}
+
+#[test]
+fn a_mov_with_an_address_sized_immediate_reports_it_whole() {
+    // mov rcx, imm64: 48 b9 + 8 байт
+    let code = assemble(|a| a.mov(rcx, 0x1_4000_2000i64));
+    let dis = Disassembler::new(64).unwrap();
+    let f = dis.fields(&code, ORIGIN);
+    assert_eq!(
+        only(&f),
+        [Field { offset: 2, size: 8, kind: FieldKind::Imm, value: 0x1_4000_2000 }]
+    );
+}

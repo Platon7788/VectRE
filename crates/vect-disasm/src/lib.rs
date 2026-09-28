@@ -271,6 +271,52 @@ impl Decoded {
     }
 }
 
+/// Что закодировано в числовом поле инструкции ([`Field`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    /// Относительное смещение ближнего перехода или вызова (`rel8`/`rel32`);
+    /// [`Field::value`] — цель.
+    Branch,
+    /// Смещение `[rip + disp]`; значение — адрес, к которому обращаются.
+    RipDisp,
+    /// Смещение без базового регистра (`[disp]`, `[disp + idx*s]`) — на x86
+    /// так адресуют глобальные и ячейки IAT; значение — само смещение.
+    AbsDisp,
+    /// Смещение от базового регистра (`[reg + disp]`); `indexed` — есть и
+    /// индексный регистр. Значение — смещение, расширенное знаком.
+    RegDisp { indexed: bool },
+    /// Непосредственный операнд; значение — его байты без расширения.
+    Imm,
+}
+
+/// Числовое поле инструкции: `size` байт с `offset` от её начала.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Field {
+    pub offset: u8,
+    pub size: u8,
+    pub kind: FieldKind,
+    pub value: u64,
+}
+
+/// Числовые поля одной инструкции ([`Disassembler::fields`]): смещение
+/// операнда памяти и до двух непосредственных (`enter imm16, imm8`).
+/// `len` — длина инструкции; у байтов, не ставших инструкцией, — `0` и
+/// полей нет.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fields {
+    pub len: u8,
+    pub disp: Option<Field>,
+    pub imm: Option<Field>,
+    pub imm2: Option<Field>,
+}
+
+impl Fields {
+    /// Все поля по порядку: смещение, затем непосредственные.
+    pub fn iter(&self) -> impl Iterator<Item = &Field> {
+        self.disp.iter().chain(self.imm.iter()).chain(self.imm2.iter())
+    }
+}
+
 pub struct Disassembler {
     bits: u32,
 }
@@ -428,6 +474,78 @@ impl Disassembler {
             op0,
         };
         (facts, Some(insn))
+    }
+
+    /// Числовые поля инструкции в начале `bytes` — где в её байтах лежат
+    /// смещение операнда памяти и непосредственные операнды, и что каждое
+    /// значит ([`FieldKind`]). Смещения — из декодера (`ConstantOffsets`
+    /// iced), не из разбора байтов здесь. Байты, которые инструкцией не
+    /// стали, полей не имеют.
+    ///
+    /// Для нормализации тела функции (FID-1): поле, чьё значение зависит от
+    /// адреса загрузки или раскладки образа, маскируется, прочие байты
+    /// остаются как есть.
+    pub fn fields(&self, bytes: &[u8], addr: u64) -> Fields {
+        let mut decoder = Decoder::with_ip(self.bits, bytes, addr, DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        decoder.decode_out(&mut insn);
+        if insn.is_invalid() {
+            return Fields::default();
+        }
+        let offsets = decoder.get_constant_offsets(&insn);
+        let raw = |offset: usize, size: usize| {
+            bytes[offset..offset + size]
+                .iter()
+                .rev()
+                .fold(0u64, |acc, &b| (acc << 8) | u64::from(b))
+        };
+        let memory = (0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory);
+        let disp = (memory && offsets.has_displacement()).then(|| {
+            let (offset, size) = (offsets.displacement_offset(), offsets.displacement_size());
+            let (kind, value) = match insn.memory_base() {
+                Register::RIP | Register::EIP => (FieldKind::RipDisp, insn.ip_rel_memory_address()),
+                Register::None => (FieldKind::AbsDisp, insn.memory_displacement64()),
+                _ => (
+                    FieldKind::RegDisp { indexed: insn.memory_index() != Register::None },
+                    insn.memory_displacement64(),
+                ),
+            };
+            Field { offset: offset as u8, size: size as u8, kind, value }
+        });
+        let branch = (0..insn.op_count()).any(|i| {
+            matches!(
+                insn.op_kind(i),
+                OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+            )
+        });
+        let imm = offsets.has_immediate().then(|| {
+            let (offset, size) = (offsets.immediate_offset(), offsets.immediate_size());
+            if branch {
+                Field {
+                    offset: offset as u8,
+                    size: size as u8,
+                    kind: FieldKind::Branch,
+                    value: insn.near_branch_target(),
+                }
+            } else {
+                Field {
+                    offset: offset as u8,
+                    size: size as u8,
+                    kind: FieldKind::Imm,
+                    value: raw(offset, size),
+                }
+            }
+        });
+        let imm2 = offsets.has_immediate2().then(|| {
+            let (offset, size) = (offsets.immediate_offset2(), offsets.immediate_size2());
+            Field {
+                offset: offset as u8,
+                size: size as u8,
+                kind: FieldKind::Imm,
+                value: raw(offset, size),
+            }
+        });
+        Fields { len: insn.len() as u8, disp, imm, imm2 }
     }
 
     /// Разрядность режима: 16, 32 или 64. Ширина указателя в байтах — `bits / 8`.
