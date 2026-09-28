@@ -70,6 +70,11 @@ pub const DEFAULT_LIMIT: usize = 500;
 pub const MAX_LIMIT: usize = 10_000;
 /// Больше байт за раз `bytes` не читает.
 pub const MAX_BYTES: usize = 4096;
+/// Длиннее имени `rename` не пишет (байт UTF-8, RV-H 34).
+pub const MAX_NAME: usize = 512;
+/// Длиннее комментария `set_comment` не пишет (байт UTF-8, RV-H 34).
+pub const MAX_COMMENT: usize = 16 * 1024;
+
 /// `min_len` у `strings` без аргумента.
 pub const DEFAULT_MIN_LEN: usize = 5;
 /// `top` у `census` без аргумента — как у `vectre census`.
@@ -183,8 +188,15 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 /// Байты из hex — `"90 90"` или `"9090"`, пробелы не в счёт; хотя бы один
-/// байт. Текст ошибки — для `invalid_params`.
+/// байт и не больше [`MAX_BYTES`] (RV-H 34: прежде строка любой длины
+/// разбиралась целиком, прежде чем ядро отвергало патч). Текст ошибки —
+/// для `invalid_params`.
 pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
+    // Счёт до сборки: мегабайты hex не копируются, чтобы потом отказать.
+    let count = s.chars().filter(|c| !c.is_whitespace()).count();
+    if count > 2 * MAX_BYTES {
+        return Err(format!("hex of {} bytes is longer than {MAX_BYTES} bytes", count.div_ceil(2)));
+    }
     let digits: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
     if digits.is_empty() {
         return Err("empty hex".to_owned());
@@ -199,6 +211,21 @@ pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
             Ok((digit(pair[0])? * 16 + digit(pair[1])?) as u8)
         })
         .collect()
+}
+
+/// Текст для записи в проект (`name` / `text`, RV-H 34): не длиннее `max`
+/// байт и без управляющих символов, кроме перевода строки и табуляции у
+/// многострочного (`lines`). Прежде писалось что угодно: мегабайтное имя,
+/// NUL и перевод строки в имени ломали печать `functions` и листинга.
+fn check_text(what: &str, s: &str, max: usize, lines: bool) -> Result<(), McpError> {
+    if s.len() > max {
+        return Err(invalid(format!("{what} is {} bytes, at most {max}", s.len())));
+    }
+    let bad = |c: char| c.is_control() && !(lines && matches!(c, '\n' | '\r' | '\t'));
+    if let Some(c) = s.chars().find(|&c| bad(c)) {
+        return Err(invalid(format!("{what} contains the control character {c:?}")));
+    }
+    Ok(())
 }
 
 /// Ошибка `spawn_blocking` (паника внутри) — не вина клиента.
@@ -288,6 +315,15 @@ pub(crate) fn states_arg(states: Option<usize>) -> Result<usize, McpError> {
 /// Текст `vectre` для адреса вне кода.
 fn not_code(addr: u64, path: &str) -> String {
     format!("{addr:#x} is not executable code in {path}")
+}
+
+/// К чему должна относиться запись в проект.
+#[derive(Debug, Clone, Copy)]
+enum Target {
+    /// Найденная функция образа.
+    Function,
+    /// Байт, который в образе есть.
+    Mapped,
 }
 
 /// Строка списка адресов: `"  {addr:#018x}\n"` на адрес.
@@ -397,6 +433,35 @@ impl VectServer {
             .await
             .map_err(join_failed)?
             .map_err(|e| McpError::internal_error(format!("reading the open project: {e}"), None))
+    }
+
+    /// Проверка адреса записи в проект (RV-H 34): `None` — годится, иначе
+    /// ответ-отказ с текстом (`is_error`, как у чтений: аргумент верный,
+    /// образ на него не отвечает).
+    async fn check_target(
+        &self,
+        slot: &Arc<ImageSlot>,
+        addr: u64,
+        target: Target,
+        ct: CancellationToken,
+    ) -> Result<Option<CallToolResult>, McpError> {
+        // Seed'ы проекта — во входе базы до проверки: «Сделать функцией»
+        // из UI — тоже функция.
+        self.overlay_of(slot).await?;
+        let path = slot.path.clone();
+        let refusal = slot
+            .with_db(ct, move |db, img| match target {
+                Target::Function => (!listed(db, img, &path).0.contains(&addr))
+                    .then(|| format!("{addr:#x} is not a function in {path}")),
+                Target::Mapped => {
+                    let mapped = db.pages().page_at(addr).is_some()
+                        || img.parsed(db).bytes_from(addr, 1).is_some();
+                    (!mapped).then(|| format!("{addr:#x} is not in {path}"))
+                }
+            })
+            .await
+            .map_err(read_failed)?;
+        Ok(refusal.map(refused))
     }
 
     fn stop_with(&self, ct: &CancellationToken) -> Stop {
@@ -1750,16 +1815,24 @@ impl VectServer {
 
     #[tool(
         name = "rename",
-        description = "Задать overlay-имя функции в открытом `.vectre` (`project_open` заранее). Пустое `name` снимает overlay. Пишется через журнал: `undo` в UI вернёт прежнее.",
+        description = "Задать overlay-имя функции в открытом `.vectre` (`project_open` заранее). Адрес — найденная функция образа, имя — до 512 байт без управляющих символов. Пустое `name` снимает overlay. Пишется через журнал: `undo` в UI вернёт прежнее.",
         output_schema = schema_for_type::<RenameOut>()
     )]
     async fn rename(
         &self,
         Parameters(RenameArgs { image, addr, name }): Parameters<RenameArgs>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
         let ws = Arc::clone(self.workspace());
         let name = name.trim().to_owned();
+        check_text("name", &name, MAX_NAME, false)?;
+        // RV-H 34: имя — функции образа (с seed'ами проекта); снять overlay
+        // можно и там, где функции больше нет, но не вне образа.
+        let target = if name.is_empty() { Target::Mapped } else { Target::Function };
+        if let Some(refusal) = self.check_target(&slot, addr, target, ctx.ct).await? {
+            return Ok(refusal);
+        }
         let name_owned = name.clone();
         // Работа с redb — блокирующая I/O; отдаём на blocking-пул. Поиск id
         // образа и запись — одна сессия проекта (без окна между ними).
@@ -1773,16 +1846,22 @@ impl VectServer {
 
     #[tool(
         name = "set_comment",
-        description = "Установить комментарий по адресу в открытом `.vectre` (`project_open` заранее). Пустое `text` — удалить комментарий (журнал сохраняет обе версии, `undo` вернёт).",
+        description = "Установить комментарий по адресу в открытом `.vectre` (`project_open` заранее). Адрес — байт образа, текст — до 16 КиБ. Пустое `text` — удалить комментарий (журнал сохраняет обе версии, `undo` вернёт).",
         output_schema = schema_for_type::<SetCommentOut>()
     )]
     async fn set_comment(
         &self,
         Parameters(SetCommentArgs { image, addr, text }): Parameters<SetCommentArgs>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
         let ws = Arc::clone(self.workspace());
         let text = text.trim().to_owned();
+        check_text("text", &text, MAX_COMMENT, true)?;
+        // RV-H 34: комментарий — к байту образа, а не к адресу, которого нет.
+        if let Some(refusal) = self.check_target(&slot, addr, Target::Mapped, ctx.ct).await? {
+            return Ok(refusal);
+        }
         let text_owned = text.clone();
         tokio::task::spawn_blocking(move || ws.comment_in_project(&slot, addr, &text_owned))
             .await
@@ -2127,5 +2206,11 @@ mod tests {
         assert_eq!(parse_hex("  "), Err("empty hex".to_owned()));
         assert_eq!(parse_hex("909"), Err("hex has an odd number of digits (3)".to_owned()));
         assert_eq!(parse_hex("zz"), Err("bad hex digit 'z'".to_owned()));
+        // RV-H 34: длина проверяется до разбора.
+        assert_eq!(parse_hex(&"90 ".repeat(4096)).map(|b| b.len()), Ok(4096));
+        assert_eq!(
+            parse_hex(&"9".repeat(8193)),
+            Err("hex of 4097 bytes is longer than 4096 bytes".to_owned())
+        );
     }
 }

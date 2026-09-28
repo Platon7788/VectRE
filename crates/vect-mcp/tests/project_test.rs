@@ -453,3 +453,103 @@ async fn xrefs_and_function_show_the_overlay_name() {
     ]);
     assert_eq!(text(&x), cli);
 }
+
+/// RV-H 34: записи MCP проверяют адрес и длину. Имя — только найденной
+/// функции образа (снять overlay можно у любого байта образа),
+/// комментарий — у байта, который в образе есть; имя до 512 байт без
+/// управляющих символов, комментарий до 16 КиБ, патч — до 4096 байт.
+/// Прежде в `.vectre` ложилось что угодно по любому адресу.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_check_the_address_and_the_length() {
+    let exe = corpus("cond-x64-Od.exe");
+    if !exe.is_file() {
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
+        return;
+    }
+    let pdb = exe.with_extension("pdb");
+    let sign = addr_of(&exe, "sign");
+    let vectre = temp_vectre("mcp-checks");
+    let _g = Guard(&vectre);
+    let image_id = {
+        let project = Project::create(&vectre).unwrap();
+        project.add_image(&exe, Some(&pdb)).unwrap()
+    };
+    let parsed = vect_image::Image::open(&std::fs::read(&exe).unwrap()).unwrap();
+    let base = parsed.base();
+    let live = start().await;
+    call(&live, "project_open", serde_json::json!({ "path": vectre.display().to_string() })).await;
+    let image = open(&live, &exe.display().to_string()).await;
+
+    // Не функция (заголовок PE) — отказ образа, в проект ничего не легло.
+    let r =
+        call(&live, "rename", serde_json::json!({ "image": image, "addr": base, "name": "hdr" }))
+            .await;
+    assert_eq!(r.is_error, Some(true), "{}", text(&r));
+    assert!(text(&r).contains("is not a function in"), "{}", text(&r));
+    // Вне образа — отказ и для комментария, и для снятия имени.
+    let outside = parsed.end() + 0x1000_0000;
+    for (tool, args) in [
+        ("set_comment", serde_json::json!({ "image": image, "addr": outside, "text": "x" })),
+        ("rename", serde_json::json!({ "image": image, "addr": outside, "name": "" })),
+    ] {
+        let r = call(&live, tool, args).await;
+        assert_eq!(r.is_error, Some(true), "{tool}: {}", text(&r));
+        assert!(text(&r).contains("is not in"), "{tool}: {}", text(&r));
+    }
+    // Длина и управляющие символы — ошибка аргумента.
+    let long = "x".repeat(vect_mcp::tools::MAX_NAME + 1);
+    for (tool, args, want) in [
+        (
+            "rename",
+            serde_json::json!({ "image": image, "addr": sign, "name": long }),
+            "at most 512",
+        ),
+        ("rename", serde_json::json!({ "image": image, "addr": sign, "name": "a\nb" }), "control"),
+        (
+            "rename",
+            serde_json::json!({ "image": image, "addr": sign, "name": "a\u{0}b" }),
+            "control",
+        ),
+        (
+            "set_comment",
+            serde_json::json!({ "image": image, "addr": sign, "text": "y".repeat(16 * 1024 + 1) }),
+            "at most 16384",
+        ),
+        (
+            "set_comment",
+            serde_json::json!({ "image": image, "addr": sign, "text": "a\u{0}b" }),
+            "control",
+        ),
+        (
+            "patch",
+            serde_json::json!({ "image": image, "addr": sign, "hex": "90".repeat(4097) }),
+            "longer than 4096 bytes",
+        ),
+    ] {
+        let e = common::try_call(&live, tool, args).await.expect_err(tool);
+        let rmcp::ServiceError::McpError(e) = e else { panic!("{tool}: {e:?}") };
+        assert_eq!(e.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{tool}: {e:?}");
+        assert!(e.message.contains(want), "{tool}: {}", e.message);
+    }
+    // Многострочный комментарий и имя функции — пишутся.
+    let ok = call(
+        &live,
+        "set_comment",
+        serde_json::json!({ "image": image, "addr": sign, "text": "two\nlines" }),
+    )
+    .await;
+    assert_ne!(ok.is_error, Some(true), "{}", text(&ok));
+    let ok = call(
+        &live,
+        "rename",
+        serde_json::json!({ "image": image, "addr": sign, "name": "checked" }),
+    )
+    .await;
+    assert_ne!(ok.is_error, Some(true), "{}", text(&ok));
+    call(&live, "project_close", serde_json::json!({})).await;
+
+    let stored = Project::open(&vectre).unwrap();
+    let names = stored.names_of_image(image_id).unwrap();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert_eq!(names.values().next().map(String::as_str), Some("checked"));
+}
