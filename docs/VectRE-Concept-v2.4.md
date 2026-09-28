@@ -86,6 +86,12 @@ egui-native GUI. AI-интеграция — через встроенный **M
   правка — append-only op-запись; последняя выигрывает при чтении.
 - **`comments`** — журнал комментариев той же формы.
 
+Ключ `rva` у `names` / `comments` / `user_functions` — `VA − база` по
+модулю 2^64 (`vect_project::annotation_key`, RV-H H3): у PE — обычный
+RVA, у дампа (база — первый модуль) функция ниже базы получает свой
+«завёрнутый» ключ. Запись для образа, которого нет в `images`, —
+ошибка (`MissingPath`), сирот в файле не бывает.
+
 Read-side: `Project::names()`, `Project::comments()`, `Project::images()`
 и т.д. отдают текущее сложенное состояние. Write-side атомарен: одна
 запись за одну транзакцию, journal-стиль (KIND_RENAME / KIND_COMMENT), с

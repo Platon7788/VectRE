@@ -68,7 +68,7 @@ async fn rename_sign_then_functions_and_decompile_show_the_overlay_name() {
     }
     {
         let image = vect_image::Image::open(&std::fs::read(&exe).unwrap()).unwrap();
-        let rva = vect_project::overlay_rva(addr, image.base());
+        let rva = vect_project::annotation_key(addr, image.base());
         let stored = Project::open(&vectre).unwrap();
         assert_eq!(stored.name_of(image_id, rva).unwrap().as_deref(), Some("parse_header"));
         assert_eq!(stored.name_of(image_id, addr).unwrap(), None, "overlay key is RVA, not PDB VA");
@@ -168,7 +168,7 @@ async fn mcp_set_comment_tool_persists_and_is_clearable() {
     };
 
     let image_ref = vect_image::Image::open(&std::fs::read(&exe).unwrap()).unwrap();
-    let rva = vect_project::overlay_rva(addr, image_ref.base());
+    let rva = vect_project::annotation_key(addr, image_ref.base());
 
     let live = start().await;
     let opened =
@@ -285,7 +285,7 @@ async fn the_server_does_not_hold_the_project_lock_and_sees_outside_writes() {
     {
         let rva = {
             let image = vect_image::Image::open(&std::fs::read(&exe).unwrap()).unwrap();
-            vect_project::overlay_rva(addr, image.base())
+            vect_project::annotation_key(addr, image.base())
         };
         let project = Project::open(&vectre).expect("the server must not hold the redb lock");
         project.rename_function(image_id, rva, "outside_name").unwrap();
@@ -308,7 +308,7 @@ async fn project_user_seeds_reach_the_server_function_list() {
     let image_ref = vect_image::Image::open(&std::fs::read(&exe).unwrap()).unwrap();
     // Внутри функции: discovery сам её началом не назовёт.
     let seed_va = addr_of(&exe, "sign") + 1;
-    let seed_rva = vect_project::overlay_rva(seed_va, image_ref.base());
+    let seed_rva = vect_project::annotation_key(seed_va, image_ref.base());
     let vectre = temp_vectre("seeds");
     let _g = Guard(&vectre);
     {

@@ -474,8 +474,20 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        drop(Project::create(&path).expect("create project"));
+        // Image 1 — annotations are refused for an image the project does
+        // not have (RV-H H3).
+        let image = path.with_extension("dmp");
+        std::fs::write(&image, b"MDMP\0\0").expect("image stub");
+        let p = Project::create(&path).expect("create project");
+        assert_eq!(p.add_image(&image, None).expect("add image"), 1);
+        drop(p);
         path
+    }
+
+    /// The project of [`tmp_project`] and its image stub.
+    fn drop_project(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension("dmp"));
     }
 
     #[test]
@@ -497,7 +509,7 @@ mod tests {
             assert!(t.join().expect("thread").is_ok(), "no call fails on the redb lock");
         }
         assert!(writer.shutdown(BOUND));
-        let _ = std::fs::remove_file(&path);
+        drop_project(&path);
     }
 
     #[test]
@@ -513,7 +525,7 @@ mod tests {
         assert!(other.is_ok(), "the writer must not hold the lock while idle");
         drop(other);
         assert!(writer.shutdown(BOUND));
-        let _ = std::fs::remove_file(&path);
+        drop_project(&path);
     }
 
     #[test]
@@ -528,9 +540,9 @@ mod tests {
         });
         let got = h.call(path.clone(), |p| p.images().map(|v| v.len()));
         release.join().expect("release");
-        assert_eq!(got, Ok(0), "the call waits for the other holder instead of failing");
+        assert_eq!(got, Ok(1), "the call waits for the other holder instead of failing");
         assert!(writer.shutdown(BOUND));
-        let _ = std::fs::remove_file(&path);
+        drop_project(&path);
     }
 
     #[test]
@@ -551,7 +563,7 @@ mod tests {
         assert!(writer.shutdown(BOUND));
         assert_eq!(done.load(Ordering::Relaxed), 20, "queued writes are not lost at exit");
         assert!(!h.submit(|_| {}), "a stopped writer refuses new work");
-        let _ = std::fs::remove_file(&path);
+        drop_project(&path);
     }
 
     /// UI-C-9: своя запись — эхо, чужая после неё — нет.
@@ -597,7 +609,7 @@ mod tests {
         }
         assert!(h.is_own_echo(&path), "after the reload our own batches are echo again");
         assert!(writer.shutdown(BOUND));
-        let _ = std::fs::remove_file(&path);
+        drop_project(&path);
     }
 
     /// RV-D 26: отпечаток «нашего» файла не берётся, если после нашего
@@ -624,7 +636,7 @@ mod tests {
         assert!(settled_stamp(&path, now).is_none());
         drop(holder);
         assert!(settled_stamp(&path, now).is_some());
-        let _ = std::fs::remove_file(&path);
+        drop_project(&path);
     }
 
     /// RV-D 13: чтения писателя (открытие проекта, хаб, reload) файл не
@@ -635,7 +647,7 @@ mod tests {
         let before = std::fs::read(&path).expect("bytes");
         let mut writer = ProjectWriter::spawn();
         let h = writer.handle();
-        assert_eq!(h.read(path.clone(), |p| p.images().map(|v| v.len())), Ok(0));
+        assert_eq!(h.read(path.clone(), |p| p.images().map(|v| v.len())), Ok(1));
         let got = h.read(path.clone(), |p| p.rename_function(1, 0x10, "x"));
         assert!(got.is_err_and(|e| e.contains("read-only")), "a read session does not write");
         assert!(writer.shutdown(BOUND));
@@ -656,7 +668,7 @@ mod tests {
         assert_eq!(b, Ok(()));
         assert_eq!(c, Ok(Some("named".into())));
         assert!(writer.shutdown(BOUND));
-        let _ = std::fs::remove_file(&path);
+        drop_project(&path);
     }
 
     /// Нагрузка «автоанализ»: очередь писателя не пустеет (16 заданий в
@@ -709,7 +721,7 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         loader.join().expect("loader");
         assert!(writer.shutdown(BOUND));
-        let _ = std::fs::remove_file(&path);
+        drop_project(&path);
         let _ = std::fs::remove_file(vect_project::wait_marker_path(&path));
         (ok, spent)
     }
@@ -764,6 +776,6 @@ mod tests {
         h.submit(|_| panic!("boom"));
         assert!(h.call(path.clone(), |p| p.images()).is_ok());
         assert!(writer.shutdown(BOUND));
-        let _ = std::fs::remove_file(&path);
+        drop_project(&path);
     }
 }

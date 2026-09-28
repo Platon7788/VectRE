@@ -29,8 +29,12 @@ fn write_mdmp(path: &Path) {
 fn undo_rename_restores_old_name() {
     let path = temp_vectre("undo");
     let _g = Guard(&path);
+    let img = path.with_extension("img.dmp");
+    write_mdmp(&img);
+    let _gi = Guard(&img);
     {
         let project = Project::create(&path).unwrap();
+        assert_eq!(project.add_image(&img, None).unwrap(), 1);
         project.rename_function(1, 0x140001000, "parse_header").unwrap();
         project.rename_function(1, 0x140001000, "read_header").unwrap();
         assert_eq!(project.name_of(1, 0x140001000).unwrap().as_deref(), Some("read_header"));

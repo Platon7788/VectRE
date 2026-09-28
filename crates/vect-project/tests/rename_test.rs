@@ -67,19 +67,70 @@ fn write_schema1(
 }
 
 #[test]
-fn overlay_rva_subtracts_base_when_addr_is_va() {
+fn annotation_keys_are_va_minus_base_and_round_trip_below_the_base() {
+    use vect_project::{ImageKind, annotation_key, annotation_va, input_annotation_key};
     let base = 0x140000000;
-    assert_eq!(vect_project::overlay_rva(0x140001000, base), 0x1000);
-    assert_eq!(vect_project::overlay_rva(0x1000, base), 0x1000);
-    assert_eq!(vect_project::overlay_rva(base, base), 0);
+    // PE: the key is the RVA — the same numbers every earlier build wrote.
+    assert_eq!(annotation_key(0x140001000, base), 0x1000);
+    assert_eq!(annotation_key(base, base), 0);
+    assert_eq!(annotation_va(0x1000, base), 0x140001000);
+    // A dump's base is its first module; code below it (other modules, JIT)
+    // gets its own key instead of collapsing onto 0 (RV-H H3, finding 5).
+    let dump_base = 0x7ff6_0000_0000;
+    let low_a = 0x7ff5_0000_1000;
+    let low_b = 0x0000_0200_0000;
+    let (ka, kb) = (annotation_key(low_a, dump_base), annotation_key(low_b, dump_base));
+    assert_ne!(ka, kb);
+    assert_ne!(ka, 0);
+    assert_eq!(annotation_va(ka, dump_base), low_a);
+    assert_eq!(annotation_va(kb, dump_base), low_b);
+    // Typed addresses: a PE address below the base is an RVA already; a
+    // dump address is always a VA.
+    assert_eq!(input_annotation_key(0x140001000, base, ImageKind::Pe), 0x1000);
+    assert_eq!(input_annotation_key(0x1000, base, ImageKind::Pe), 0x1000);
+    assert_eq!(input_annotation_key(low_a, dump_base, ImageKind::Minidump), ka);
+    assert_eq!(input_annotation_key(dump_base + 0x10, dump_base, ImageKind::Minidump), 0x10);
+}
+
+/// RV-H H3 (8): a write for an image the project does not have is refused
+/// and leaves nothing behind — no orphan rows, no journal entry.
+#[test]
+fn annotations_for_an_unknown_image_are_refused() {
+    let path = temp_vectre("unknown-image");
+    let _g = Guard(&path);
+    let project = Project::create(&path).unwrap();
+    let scratch = (1u64 << 63) | 0x1234;
+    for id in [1, scratch] {
+        assert!(matches!(
+            project.rename_function(id, 0x10, "x"),
+            Err(vect_project::Error::MissingPath(_))
+        ));
+        assert!(matches!(
+            project.set_comment(id, 0x10, "x"),
+            Err(vect_project::Error::MissingPath(_))
+        ));
+        assert!(matches!(
+            project.add_user_function(id, 0x10),
+            Err(vect_project::Error::MissingPath(_))
+        ));
+    }
+    assert!(project.names().unwrap().is_empty());
+    assert!(project.comments().unwrap().is_empty());
+    assert!(project.user_functions().unwrap().is_empty());
+    assert!(matches!(project.undo(), Err(vect_project::Error::NothingToUndo)));
+    assert_eq!(project.revision().unwrap(), 0, "a refused write does not bump the revision");
 }
 
 #[test]
 fn rename_survives_reopen() {
     let path = temp_vectre("rename");
     let _g = Guard(&path);
+    let img = path.with_extension("img.dmp");
+    write_mdmp(&img);
+    let _gi = Guard(&img);
     {
         let project = Project::create(&path).unwrap();
+        assert_eq!(project.add_image(&img, None).unwrap(), 1);
         assert_eq!(project.name_of(1, 0x140001000).unwrap(), None);
         project.rename_function(1, 0x140001000, "parse_header").unwrap();
         assert_eq!(project.name_of(1, 0x140001000).unwrap().as_deref(), Some("parse_header"));

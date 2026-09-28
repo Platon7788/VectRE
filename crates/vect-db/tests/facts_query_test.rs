@@ -321,3 +321,25 @@ fn module_layout_equals_the_map_with_type_recovery() {
     }
     eprintln!("checked {checked} images");
 }
+
+/// RV-H H3 (5): overlay keys are `VA − base` mod 2^64 — an address below the
+/// base (code under a dump's first module) has a key of its own that folds
+/// back to that address, not to `u64::MAX` (old `saturating_add`).
+#[test]
+fn overlay_keys_below_the_base_fold_back_to_their_address() {
+    use std::collections::BTreeMap;
+    use vect_db::{fold_names, queries::functions};
+    let Some(file) = corpus("calls-x64-Od.exe") else { return };
+    let (db, img) = open(&file).unwrap();
+    let base = img.parsed(&db).base();
+    let found = functions(&db, img).clone();
+    let first = *found.first().expect("functions");
+    let low = base - 0x1000;
+    let overlay: BTreeMap<u64, String> =
+        [(low.wrapping_sub(base), "below_base".to_owned()), (first - base, "first".to_owned())]
+            .into();
+    let folded = fold_names(&db, img, &found, &overlay);
+    assert_eq!(folded.get(&low).map(String::as_str), Some("below_base"));
+    assert_eq!(folded.get(&first).map(String::as_str), Some("first"));
+    assert!(!folded.contains_key(&u64::MAX), "no name parked at the saturated address");
+}

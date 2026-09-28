@@ -125,8 +125,9 @@ pub fn folded_function_name(
 }
 
 /// VA → свёрнутое имя ([`folded_function_name`]) для найденных функций
-/// `found` и всех адресов overlay. `overlay` — `RVA → имя` проекта (ключ,
-/// как у `vect_project::overlay_rva`: VA минус база, если VA не ниже базы).
+/// `found` и всех адресов overlay. `overlay` — `ключ → имя` проекта; ключ,
+/// как у `vect_project::annotation_key`, — `VA − база` по модулю 2^64 (у
+/// дампа функции ниже базы получают свой ключ, а не RVA 0 или сам VA).
 ///
 /// Общая для CLI и MCP: одинаковые имена у `vectre` и сервера — договор
 /// зеркала.
@@ -141,16 +142,16 @@ pub fn fold_names(
     let pdb = pdb_names(db, img);
     let rdex = rdex_names(db, img);
     let mut addrs: Vec<u64> = found.to_vec();
-    addrs.extend(overlay.keys().map(|&rva| rva.saturating_add(base)));
+    addrs.extend(overlay.keys().map(|&key| base.wrapping_add(key)));
     addrs.sort_unstable();
     addrs.dedup();
     addrs
         .into_iter()
         .map(|addr| {
-            let rva = if addr >= base { addr - base } else { addr };
+            let key = addr.wrapping_sub(base);
             let name = folded_function_name(
                 addr,
-                overlay.get(&rva).map(String::as_str),
+                overlay.get(&key).map(String::as_str),
                 exports.get(&addr).or_else(|| rdex.declared.get(&addr)).map(String::as_str),
                 pdb.get(&addr).map(String::as_str),
                 rdex.derived.get(&addr).map(String::as_str),

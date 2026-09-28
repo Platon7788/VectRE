@@ -32,9 +32,14 @@ use tokio_util::sync::CancellationToken;
 use vect_db::{Database, ImageInput, OpenError, PatchError};
 use vect_image::Image;
 use vect_project::{
-    Held, ImageRecord, PEER_WAIT, Project, canonical_path, is_share_or_device, open_patiently,
-    overlay_rva, prepare_image,
+    Held, ImageKind, ImageRecord, PEER_WAIT, Project, annotation_va, canonical_path,
+    input_annotation_key, is_share_or_device, open_patiently, prepare_image,
 };
+
+/// Вид образа для [`input_annotation_key`]: у дампа адрес ниже базы — VA.
+fn kind_of(image: &Image) -> ImageKind {
+    if image.is_dump() { ImageKind::Minidump } else { ImageKind::Pe }
+}
 
 /// Идентификатор открытого образа — `img1`, `img2`, … на время жизни
 /// сервера. Повторный `open` того же файла возвращает тот же идентификатор.
@@ -411,7 +416,7 @@ impl ImageSlot {
     /// поменялись (и версия списка функций выросла).
     pub fn set_user_seeds(&self, rvas: &[u64]) -> bool {
         let base = self.image.base();
-        let mut vas: Vec<u64> = rvas.iter().filter_map(|&r| base.checked_add(r)).collect();
+        let mut vas: Vec<u64> = rvas.iter().map(|&key| annotation_va(key, base)).collect();
         vas.sort_unstable();
         vas.dedup();
         let mut current = self.seeds.lock().unwrap_or_else(PoisonError::into_inner);
@@ -812,7 +817,8 @@ impl Workspace {
                 .map(|r| r.id)
                 .ok_or_else(|| ProjectFailure::NotInProject { path: slot.path.clone() })?;
             // База — из открытого образа, не чтением файла заново.
-            write(p, id, overlay_rva(addr, slot.image().base()))?;
+            let image = slot.image();
+            write(p, id, input_annotation_key(addr, image.base(), kind_of(image)))?;
             Ok(id)
         })
     }
@@ -888,7 +894,7 @@ impl Workspace {
         base_of: impl FnOnce(&ImageRecord) -> Result<u64, ProjectFailure>,
     ) -> Result<u64, ProjectFailure> {
         let rec = self.read_project(|p| Self::require_image(p, image_id))?;
-        Ok(overlay_rva(addr, base_of(&rec)?))
+        Ok(input_annotation_key(addr, base_of(&rec)?, rec.kind))
     }
 
     fn require_image(p: &Project, image_id: u64) -> Result<ImageRecord, ProjectFailure> {
@@ -1099,7 +1105,7 @@ mod tests {
         let vectre = dir.join(format!("vect-mcp-base-{tag}.vectre"));
         let img = dir.join(format!("vect-mcp-base-{tag}.dmp"));
         let _ = std::fs::remove_file(&vectre);
-        std::fs::write(&img, b"MDMP  ").expect("sample");
+        std::fs::write(&img, b"MDMP\0\0").expect("sample");
         let id = {
             let project = Project::create(&vectre).expect("create");
             project.add_image(&img, None).expect("add")

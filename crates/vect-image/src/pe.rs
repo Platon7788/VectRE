@@ -807,7 +807,8 @@ impl Image {
     }
 
     /// Образ — minidump, а не PE-файл.
-    fn is_dump(&self) -> bool {
+    #[must_use]
+    pub fn is_dump(&self) -> bool {
         matches!(self.inner, Inner::Dump(_))
     }
 

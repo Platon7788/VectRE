@@ -24,7 +24,7 @@ use vect_db::{
     types as types_of,
 };
 use vect_lift::x86::X86Lifter;
-use vect_project::{Project, overlay_rva};
+use vect_project::{Project, input_annotation_key};
 
 #[derive(Parser)]
 #[command(name = "vectre", version, about = "VectRE — reverse engineering engine")]
@@ -445,7 +445,8 @@ fn load_project(project: Option<&str>, image_path: &str) -> Result<Option<Projec
 fn apply_seeds(db: &mut Database, img: ImageInput, view: Option<&ProjectView>) {
     let Some(view) = view.filter(|v| !v.seeds.is_empty()) else { return };
     let base = img.parsed(db).base();
-    let vas: Vec<u64> = view.seeds.iter().filter_map(|&rva| base.checked_add(rva)).collect();
+    let vas: Vec<u64> =
+        view.seeds.iter().map(|&key| vect_project::annotation_va(key, base)).collect();
     vect_db::set_user_seeds(db, img, std::sync::Arc::from(vas));
 }
 
@@ -495,7 +496,7 @@ fn rva_in_project(project: &str, image_id: u64, addr: u64) -> Result<u64> {
     }
     let image = vect_image::Image::open_path(&rec.path)
         .with_context(|| format!("parsing {}", rec.path.display()))?;
-    Ok(overlay_rva(addr, image.base()))
+    Ok(input_annotation_key(addr, image.base(), rec.kind))
 }
 
 fn project_open(path: &str) -> Result<()> {
@@ -534,7 +535,7 @@ fn project_rename(project: &str, image_id: u64, addr: u64, name: &str) -> Result
 
 /// Overlay-комментарий по адресу — тот же контракт, что у
 /// `project_rename`: путь образа резолвится по `image_id`, `addr`
-/// (VA, часто PDB) сворачивается в RVA через `overlay_rva`. Пустой
+/// (VA, часто PDB) сворачивается в ключ через `input_annotation_key`. Пустой
 /// `text` — маркер удаления (`Project::set_comment` пишет обе версии
 /// в журнал OPS, undo вернёт).
 fn project_comment(project: &str, image_id: u64, addr: u64, text: &str) -> Result<()> {

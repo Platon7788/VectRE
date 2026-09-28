@@ -311,9 +311,43 @@ pub struct Project {
     migration: Option<Migration>,
 }
 
-/// Overlay-ключ: VA минус база, если `addr >= image_base`, иначе адрес уже RVA.
-pub fn overlay_rva(addr: u64, image_base: u64) -> u64 {
-    if addr >= image_base { addr - image_base } else { addr }
+/// Ключ аннотации (имя, комментарий, seed) по адресу: `VA − база` по
+/// модулю 2^64 (RV-H H3, находка 5). У PE — обычный RVA: всё, что лежит в
+/// образе, не ниже базы. У дампа база — первый модуль, а код ниже неё
+/// (модули ниже первого, JIT, распакованные регионы) бывает всегда: там
+/// ключ «заворачивается» (`base − 1` → `u64::MAX`). Отображение взаимно
+/// однозначно при данной базе — прежнее `saturating_sub` сводило всё ниже
+/// базы к ключу 0, и одно имя доставалось всем таким функциям.
+///
+/// **Формат файла не менялся**: для каждого адреса, который прежние сборки
+/// могли записать без потерь (VA ≥ базы), ключ тот же — старые проекты
+/// читаются как есть, схема прежняя. Старая сборка читает новый файл, но
+/// аннотаций ниже базы дампа не видит (её `база + ключ` насыщается; вывод
+/// `vectre functions --project` старой сборки покажет такое имя у адреса
+/// `0xFFFF…FFFF`). Обратно: ключи, записанные прежними сборками для адресов
+/// ниже базы, были испорчены при записи (UI писал 0, CLI/MCP — сам VA) и
+/// восстановить их нельзя; они читаются как `база + ключ`, как и прежде.
+#[must_use]
+pub fn annotation_key(va: u64, image_base: u64) -> u64 {
+    va.wrapping_sub(image_base)
+}
+
+/// Обратное к [`annotation_key`]: VA аннотации по ключу и базе образа.
+#[must_use]
+pub fn annotation_va(key: u64, image_base: u64) -> u64 {
+    image_base.wrapping_add(key)
+}
+
+/// Адрес, введённый человеком (CLI `project rename`, инструменты MCP) →
+/// ключ аннотации. У PE адрес ниже базы — уже RVA (так его печатают
+/// дизассемблеры и PDB-утилиты); у дампа адрес всегда VA — ниже базы там
+/// живёт настоящий код, и «RVA-сокращение» сделало бы ключ неоднозначным.
+#[must_use]
+pub fn input_annotation_key(addr: u64, image_base: u64, kind: ImageKind) -> u64 {
+    match kind {
+        ImageKind::Pe if addr < image_base => addr,
+        _ => annotation_key(addr, image_base),
+    }
 }
 
 /// Сетевой путь или устройство — по одному только тексту пути, без
@@ -378,6 +412,23 @@ fn next_seq(ops: &redb::Table<'_, u64, OpRow>) -> Result<u64, Error> {
         }
         None => Ok(1),
     }
+}
+
+/// Аннотация пишется только образу, который есть в `images` (RV-H H3,
+/// находка 8): иначе строка — сирота, её не удалит ни один `remove_image`,
+/// а образ, получивший этот id позже, её не заказывал. Проверка — в той же
+/// транзакции записи, что и сама правка.
+fn require_image(txn: &WriteTransaction, image_id: u64) -> Result<(), Error> {
+    let missing = || Error::MissingPath(format!("image id {image_id}"));
+    let table = match txn.open_table(IMAGES) {
+        Ok(t) => t,
+        Err(TableError::TableDoesNotExist(_)) => return Err(missing()),
+        Err(e) => return Err(Error::from_redb(e)),
+    };
+    if table.get(image_id).map_err(Error::from_redb)?.is_none() {
+        return Err(missing());
+    }
+    Ok(())
 }
 
 /// Диапазон ключей `(image_id, *)` таблиц с кортежным ключом.
@@ -980,9 +1031,12 @@ impl Project {
     ///
     /// Undo восстанавливает предыдущее значение (Some — вернуть текст,
     /// None — снова снять). Формат OPS: `new = ""` — маркер удаления.
+    ///
+    /// Образа `image_id` нет в `images` — [`Error::MissingPath`].
     pub fn set_comment(&self, image_id: u64, rva: u64, text: &str) -> Result<(), Error> {
         let text = text.trim();
         let txn = self.write()?;
+        require_image(&txn, image_id)?;
         {
             let mut comments = txn.open_table(COMMENTS).map_err(Error::from_redb)?;
             let key = (image_id, rva);
@@ -1026,6 +1080,8 @@ impl Project {
     /// Возвращает `Ok(true)`, если seed действительно был добавлен
     /// (раньше отсутствовал), `Ok(false)`, если уже был. UI использует
     /// это чтобы не двоить строку в таблице Функций.
+    ///
+    /// Образа `image_id` нет в `images` — [`Error::MissingPath`].
     pub fn add_user_function(&self, image_id: u64, rva: u64) -> Result<bool, Error> {
         self.set_user_function(image_id, rva, true)
     }
@@ -1038,6 +1094,7 @@ impl Project {
 
     fn set_user_function(&self, image_id: u64, rva: u64, present: bool) -> Result<bool, Error> {
         let txn = self.write()?;
+        require_image(&txn, image_id)?;
         let changed;
         {
             let mut table = txn.open_table(USER_FUNCTIONS).map_err(Error::from_redb)?;
@@ -1157,9 +1214,13 @@ impl Project {
     /// Overlay имя функции. Одна write-транзакция: append op + overlay.
     /// Пустое (после `trim`) имя — снять overlay (в журнале `new = ""`,
     /// undo вернёт прежнее имя).
+    ///
+    /// Образа `image_id` нет в `images` — [`Error::MissingPath`], ничего не
+    /// записано (RV-H H3).
     pub fn rename_function(&self, image_id: u64, rva: u64, name: &str) -> Result<(), Error> {
         let name = name.trim();
         let txn = self.write()?;
+        require_image(&txn, image_id)?;
         {
             let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
             let key = (image_id, rva);
