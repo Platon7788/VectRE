@@ -165,6 +165,8 @@ fn rdex_names_only_replace_sub_names() {
         };
         let found = functions(&db, img).clone();
         let folded = fold_names(&db, img, &found, &BTreeMap::new());
+        // MG-1: без overlay свёртка — ровно имена без overlay (GUI берёт их).
+        assert_eq!(folded, vect_db::plain_function_names(&db, img, &found), "{name}");
         let (exports, pdbn) = (export_names(&db, img), pdb_names(&db, img));
         let mut added = 0;
         let mut sample: Vec<String> = Vec::new();

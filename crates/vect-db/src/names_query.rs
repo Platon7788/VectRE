@@ -124,10 +124,38 @@ pub fn folded_function_name(
     format!("sub_{addr:X}")
 }
 
+/// VA → имя функции **без overlay проекта** (экспорт ?? rdex.declared ??
+/// PDB ?? rdex.derived ?? `sub_{ADDR}`) для адресов `found` — единственный
+/// источник «имени без overlay» (MG-1, спек MG §11). Строки Функций GUI
+/// (имя под overlay — `FunctionRow::unnamed` в vect-ui) и [`fold_names`]
+/// CLI/MCP берут его отсюда, поэтому имя функции у GUI и `vectre
+/// functions` одно — с именами rdex (`start`, `TlsCallback_N`, thunk,
+/// RTTI, методы .NET) включительно. Карты выбираются один раз на вызов, не
+/// на адрес: звать на весь список.
+pub fn plain_function_names(db: &dyn Db, img: ImageInput, found: &[u64]) -> BTreeMap<u64, String> {
+    let exports = export_names(db, img);
+    let pdb = pdb_names(db, img);
+    let rdex = rdex_names(db, img);
+    found
+        .iter()
+        .map(|&addr| {
+            let name = folded_function_name(
+                addr,
+                None,
+                exports.get(&addr).or_else(|| rdex.declared.get(&addr)).map(String::as_str),
+                pdb.get(&addr).map(String::as_str),
+                rdex.derived.get(&addr).map(String::as_str),
+            );
+            (addr, name)
+        })
+        .collect()
+}
+
 /// VA → свёрнутое имя ([`folded_function_name`]) для найденных функций
 /// `found` и всех адресов overlay. `overlay` — `ключ → имя` проекта; ключ,
 /// как у `vect_project::annotation_key`, — `VA − база` по модулю 2^64 (у
 /// дампа функции ниже базы получают свой ключ, а не RVA 0 или сам VA).
+/// Непустое имя overlay побеждает, иначе — [`plain_function_names`].
 ///
 /// Общая для CLI и MCP: одинаковые имена у `vectre` и сервера — договор
 /// зеркала.
@@ -138,25 +166,13 @@ pub fn fold_names(
     overlay: &BTreeMap<u64, String>,
 ) -> BTreeMap<u64, String> {
     let base = img.parsed(db).base();
-    let exports = export_names(db, img);
-    let pdb = pdb_names(db, img);
-    let rdex = rdex_names(db, img);
     let mut addrs: Vec<u64> = found.to_vec();
     addrs.extend(overlay.keys().map(|&key| base.wrapping_add(key)));
     addrs.sort_unstable();
     addrs.dedup();
-    addrs
-        .into_iter()
-        .map(|addr| {
-            let key = addr.wrapping_sub(base);
-            let name = folded_function_name(
-                addr,
-                overlay.get(&key).map(String::as_str),
-                exports.get(&addr).or_else(|| rdex.declared.get(&addr)).map(String::as_str),
-                pdb.get(&addr).map(String::as_str),
-                rdex.derived.get(&addr).map(String::as_str),
-            );
-            (addr, name)
-        })
-        .collect()
+    let mut names = plain_function_names(db, img, &addrs);
+    for (&key, name) in overlay.iter().filter(|(_, n)| !n.is_empty()) {
+        names.insert(base.wrapping_add(key), name.clone());
+    }
+    names
 }

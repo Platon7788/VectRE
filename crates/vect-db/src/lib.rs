@@ -162,7 +162,7 @@ pub use layout_query::{
 pub use listing_query::{Insn, Listing, ListingBlock, listing, listing_in};
 pub use names_query::{
     RdexNames, export_names, fold_names, folded_function_name, import_slot_names, pdb_names,
-    rdex_names,
+    plain_function_names, rdex_names,
 };
 pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, patch};
 pub use perf_facts::{discovery_sources, open_stats};
