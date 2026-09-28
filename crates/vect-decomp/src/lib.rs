@@ -37,7 +37,9 @@ mod switch_sel;
 
 pub use abi::{Abi, Convention};
 pub use budget::{Budget, Exhausted, Meter, Profile};
-pub use c_print::{Decompiled, Span, emit_c, emit_c_named, types_for_func};
+pub use c_print::{
+    Decompiled, MAX_C_BYTES, Span, emit_c, emit_c_capped, emit_c_named, types_for_func,
+};
 pub use diagnostic::{Diagnostic, DiagnosticKind};
 pub use frame::{
     CallSite, Frame, Rel, Slot, SlotKind, StackArg, analyze_frame, analyze_frame_with, check_frame,
@@ -53,7 +55,7 @@ pub use signature::{
     CallerSite, Confidence, Param, ParamLoc, Return, Signature, ValueKind, caller_site,
     caller_sites, infer_signature,
 };
-pub use structure::{Label, Region, RegionId, Structured, SwitchArm};
+pub use structure::{CopyStats, Label, Region, RegionId, Structured, SwitchArm, copy_stats};
 pub use structure_build::{
     build_structure, deopt_cmp_tree, deopt_jump_thread, deopt_tail_merge, has_irreducible_loop,
     stmt_coverage,

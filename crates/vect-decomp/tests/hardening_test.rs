@@ -294,17 +294,22 @@ fn block_chain(n: usize) -> HighFunc {
 /// падают. Раньше на 513-м блоке хвост молча становился Opaque.
 #[test]
 fn a_very_long_block_chain_structures_fully_without_recursion() {
-    let (done, opaque, text_len) = on_small_stack(|| {
+    let (done, opaque, leaves) = on_small_stack(|| {
         let h = block_chain(20_000);
         let p = build_structure(&h, None, None, budget());
         let abi = Abi::for_bits(64);
         let c = emit_c(&h, &p.value, &Signature::bottom(&abi), 0x10_0000, 64, None);
         let opaque = p.value.regions.iter().any(|r| matches!(r, Region::Opaque { .. }));
-        (p.done, opaque, c.text.len())
+        // Листья, а не байты текста: присваивания одной переменной мертвы
+        // (печать их убирает), и длину текста давали метки `L_n:` — их без
+        // `goto` больше не печатают (RV-H H2).
+        let leaves = p.value.regions.iter().filter(|r| matches!(r, Region::Leaf(_))).count();
+        assert!(c.text.ends_with("}\n"), "printing ran to the end");
+        (p.done, opaque, leaves)
     });
     assert!(done, "a chain is not nesting: the whole tree is built");
     assert!(!opaque, "no Opaque tail");
-    assert!(text_len > 20_000 * 10);
+    assert_eq!(leaves, 20_000, "every block of the chain is a leaf of the tree");
 }
 
 /// Вложенность `if` в 3000 уровней: построитель упирается в предел и честно

@@ -118,3 +118,91 @@ impl Structured {
         &self.regions[id.index()]
     }
 }
+
+/// Сколько операторов High печатает дерево и сколько из них — копии.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopyStats {
+    /// Не-терминальных операторов в листьях дерева, с повторами: лист,
+    /// стоящий в дереве дважды, считается дважды.
+    pub printed: u64,
+    /// Не-терминальных операторов в различных листьях дерева.
+    pub distinct: u64,
+    /// `goto` в напечатанном дереве, с повторами.
+    pub gotos: u64,
+}
+
+impl CopyStats {
+    /// Операторов, напечатанных повторно: копии хвостов.
+    pub fn copied(&self) -> u64 {
+        self.printed.saturating_sub(self.distinct)
+    }
+}
+
+/// [`CopyStats`] дерева `st` над `high`. Регионы — ориентированный
+/// ациклический граф (лист и готовый регион могут стоять в дереве не раз):
+/// число печатаемых операторов считается снизу вверх с памятью по
+/// региону, а не обходом дерева, который при копиях экспоненциален.
+pub fn copy_stats(high: &crate::high::HighFunc, st: &Structured) -> CopyStats {
+    let Some(root) = st.root else {
+        return CopyStats::default();
+    };
+    let own = |b: BlockId| -> u64 {
+        high.block(b).map_or(0, |bl| {
+            bl.stmts
+                .iter()
+                .filter(|s| {
+                    !matches!(
+                        s,
+                        crate::high::Stmt::Branch { .. }
+                            | crate::high::Stmt::Return { .. }
+                            | crate::high::Stmt::JumpInd { .. }
+                    )
+                })
+                .count() as u64
+        })
+    };
+    // (операторов, `goto`) на регион, с повторами внутри него.
+    let mut memo: FxHashMap<RegionId, (u64, u64)> = FxHashMap::default();
+    let mut leaves: rustc_hash::FxHashSet<BlockId> = rustc_hash::FxHashSet::default();
+    // Постпорядок явным стеком: `(регион, дети уже посчитаны)`.
+    let mut stack = vec![(root, false)];
+    while let Some((id, ready)) = stack.pop() {
+        if memo.contains_key(&id) {
+            continue;
+        }
+        let kids = children(st.region(id));
+        if !ready {
+            stack.push((id, true));
+            stack.extend(kids.iter().filter(|k| !memo.contains_key(k)).map(|&k| (k, false)));
+            continue;
+        }
+        let n = match st.region(id) {
+            Region::Leaf(b) => {
+                leaves.insert(*b);
+                (own(*b), 0)
+            }
+            Region::Goto(_) => (0, 1),
+            _ => kids.iter().fold((0u64, 0u64), |(s, g), k| {
+                (s.saturating_add(memo[k].0), g.saturating_add(memo[k].1))
+            }),
+        };
+        memo.insert(id, n);
+    }
+    let (printed, gotos) = memo[&root];
+    CopyStats { printed, distinct: leaves.into_iter().map(own).sum(), gotos }
+}
+
+/// Дети региона в порядке печати.
+fn children(r: &Region) -> Vec<RegionId> {
+    match r {
+        Region::Seq(xs) => xs.clone(),
+        Region::If { then, els, .. } => std::iter::once(*then).chain(*els).collect(),
+        Region::While { body, .. } | Region::DoWhile { body, .. } | Region::For { body, .. } => {
+            vec![*body]
+        }
+        Region::Switch { cases, default, .. } => {
+            cases.iter().map(|(_, b)| *b).chain(*default).collect()
+        }
+        _ => Vec::new(),
+    }
+}

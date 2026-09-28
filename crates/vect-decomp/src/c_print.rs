@@ -83,6 +83,12 @@ pub fn emit_c(
     emit_c_named(high, st, sig, addr, bits, types, None, None)
 }
 
+/// Предел байт напечатанного C одной функции по умолчанию (RV-H H2):
+/// 4 МиБ. Дерево с копиями хвостов печатало сотни мегабайт (kernel32
+/// `0x1800066c0` — 88 МБ), а UI и MCP держат текст целиком. Свой предел —
+/// [`emit_c_capped`].
+pub const MAX_C_BYTES: usize = 4 << 20;
+
 /// То же, что [`emit_c`], с опциональной картой имён (overlay ?? export ?? pdb).
 /// Нет ключа — `sub_{addr:X}`. Карту в salsa не кладут: её передаёт CLI/MCP.
 ///
@@ -91,6 +97,8 @@ pub fn emit_c(
 /// этой карты (прямо или через переменную с единственным определением),
 /// печатается именем, `CreateFileW(…)`, а не `((void (*)())(v8))(…)`.
 /// Само чтение (`v8 = *(uint64_t *)(slot);`) остаётся как было.
+///
+/// Текст не длиннее [`MAX_C_BYTES`] — см. [`emit_c_capped`].
 #[allow(clippy::too_many_arguments)]
 pub fn emit_c_named(
     high: &HighFunc,
@@ -102,11 +110,31 @@ pub fn emit_c_named(
     names: Option<&BTreeMap<u64, String>>,
     imports: Option<&BTreeMap<u64, String>>,
 ) -> Decompiled {
+    emit_c_capped(high, st, sig, addr, bits, types, names, imports, MAX_C_BYTES)
+}
+
+/// [`emit_c_named`] с пределом `max_bytes` байт текста. Дошла до предела —
+/// печать останавливается: текст кончается явной отметкой обрыва и
+/// закрывающей скобкой, спанов за пределом нет, диагностика
+/// [`DiagnosticKind::BudgetExhausted`] снимает `done`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_c_capped(
+    high: &HighFunc,
+    st: &Structured,
+    sig: &Signature,
+    addr: u64,
+    bits: u32,
+    types: Option<&TypeStore>,
+    names: Option<&BTreeMap<u64, String>>,
+    imports: Option<&BTreeMap<u64, String>>,
+    max_bytes: usize,
+) -> Decompiled {
     let abi = Abi::for_bits(bits);
     let lowered = out_of_ssa::out_of_ssa(high, st, &abi, ret_slot(sig, &abi), addr);
     let orig = high;
     let high = &lowered.high;
     let mut p = Printer::new(abi, types, names);
+    p.cap = max_bytes;
     p.func_addr = addr;
     p.diagnostics.extend(lowered.diagnostics.iter().cloned());
     p.returns = lowered.returns.clone();
@@ -647,6 +675,10 @@ fn emit_frame_slots(p: &mut Printer, high: &HighFunc, st: &Structured, sig: &Sig
 }
 
 fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, indent: u32) {
+    // За пределом байт дерево дальше не обходится.
+    if p.truncated {
+        return;
+    }
     // Цепочка блоков — это `Seq[leaf, Seq[leaf, …]]`: последний ребёнок `Seq`
     // печатается в этом же кадре, иначе глубина рекурсии печати равна длине
     // цепочки (DEC-3). Текст тот же: метки `Seq` — перед его детьми.
@@ -843,6 +875,8 @@ fn emit_switch(
     p.write(")");
     p.push_span(line, col_start, Vec::new(), Some(val));
     p.write(" {\n");
+    // Группы рук по телу в порядке печати: `(первая рука, конец, default?)`.
+    let mut groups: Vec<(usize, usize, bool, RegionId)> = Vec::new();
     let mut emitted_default = false;
     let mut i = 0;
     while i < cases.len() {
@@ -851,26 +885,86 @@ fn emit_switch(
         while j < cases.len() && cases[j].1 == body {
             j += 1;
         }
-        for arm in cases[i..j].iter().map(|(a, _)| a) {
-            emit_arm_labels(p, arm, indent + 1);
-        }
-        if default == Some(body) {
-            p.indent(indent + 1);
-            p.write("default:\n");
-            emitted_default = true;
-        }
-        emit_region(p, high, st, body, indent + 2);
+        let is_default = default == Some(body);
+        emitted_default |= is_default;
+        groups.push((i, j, is_default, body));
         i = j;
     }
     if let Some(d) = default
         && !emitted_default
     {
-        p.indent(indent + 1);
-        p.write("default:\n");
-        emit_region(p, high, st, d, indent + 2);
+        groups.push((cases.len(), cases.len(), true, d));
+    }
+    // Рука дерева не проваливается в следующую: исполняется одна рука, а
+    // проваливание построитель вписывает в неё самой (тело руки — её
+    // операторы и тела следующих). В C руки идут подряд, поэтому рука, чей
+    // регион кончается регионом следующей печатаемой руки, печатается без
+    // этого хвоста (C провалится в него сам), а рука, которая может
+    // закончиться обычным путём, — с `break;`. Прежде `break` ставил только
+    // построитель и не везде: C проваливался туда, куда дерево не шло (lua
+    // `pmain`: `case 101` падал в `case 108: goto L_56;`, RV-H H2).
+    for (g, &(i, j, is_default, body)) in groups.iter().enumerate() {
+        for arm in cases[i..j].iter().map(|(a, _)| a) {
+            emit_arm_labels(p, arm, indent + 1);
+        }
+        if is_default {
+            p.indent(indent + 1);
+            p.write("default:\n");
+        }
+        let next = groups.get(g + 1).map(|x| x.3);
+        let own = seq_items(st, body);
+        // Хвост руки — сама следующая рука или её элементы подряд.
+        let keep = next.and_then(|n| {
+            if own.len() > 1 && own.last() == Some(&n) {
+                return Some(own.len() - 1);
+            }
+            let tail = seq_items(st, n);
+            (own.len() > tail.len() && own.ends_with(&tail)).then(|| own.len() - tail.len())
+        });
+        if let Some(k) = keep {
+            for &x in &own[..k] {
+                emit_region(p, high, st, x, indent + 2);
+            }
+            continue;
+        }
+        emit_region(p, high, st, body, indent + 2);
+        if next.is_some() && !region_ends_flow(st, body) {
+            emit_simple(p, indent + 2, "break;", None);
+        }
     }
     p.indent(indent);
     p.write("}\n");
+}
+
+/// Элементы региона как последовательности: `Seq` — его дети, иначе сам.
+fn seq_items(st: &Structured, id: RegionId) -> Vec<RegionId> {
+    match st.region(id) {
+        Region::Seq(xs) => xs.clone(),
+        _ => vec![id],
+    }
+}
+
+/// Регион не кончается обычным путём: его последний элемент — `return`,
+/// косвенный переход, `break`, `continue` или `goto`.
+fn region_ends_flow(st: &Structured, mut id: RegionId) -> bool {
+    loop {
+        match st.region(id) {
+            Region::Seq(xs) => match xs.last() {
+                Some(&x) => id = x,
+                None => return false,
+            },
+            r => {
+                return matches!(
+                    r,
+                    Region::Return { .. }
+                        | Region::JumpInd { .. }
+                        | Region::Break
+                        | Region::Continue
+                        | Region::Goto(_)
+                );
+            }
+        }
+    }
 }
 
 fn emit_arm_labels(p: &mut Printer, arm: &SwitchArm, indent: u32) {
@@ -894,13 +988,51 @@ fn emit_arm_labels(p: &mut Printer, arm: &SwitchArm, indent: u32) {
     }
 }
 
+/// Номера меток, на которые ведёт `goto` дерева (от корня; регионы — DAG,
+/// каждый обходится один раз).
+fn goto_targets(st: &Structured) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<RegionId> = st.root.into_iter().collect();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match st.region(id) {
+            Region::Goto(l) => {
+                out.insert(l.0);
+            }
+            Region::Seq(xs) => stack.extend(xs.iter().copied()),
+            Region::If { then, els, .. } => {
+                stack.push(*then);
+                stack.extend(*els);
+            }
+            Region::While { body, .. }
+            | Region::DoWhile { body, .. }
+            | Region::For { body, .. } => stack.push(*body),
+            Region::Switch { cases, default, .. } => {
+                stack.extend(cases.iter().map(|c| c.1));
+                stack.extend(*default);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn emit_labels(p: &mut Printer, st: &Structured, id: RegionId, indent: u32) {
     // Обратная карта меток — один раз на функцию: раньше каждый регион
     // перебирал все метки (DEC-14).
     if p.labels_of.is_none() {
+        // Печатаются только метки, на которые есть `goto` в дереве: метку
+        // построитель ставит на каждый разобранный блок, и без отбора C был
+        // усыпан `L_n:` без единого перехода (RV-H H2).
+        let targets = goto_targets(st);
         let mut m: HashMap<RegionId, Vec<u32>> = HashMap::new();
         for (l, r) in &st.labels {
-            m.entry(*r).or_default().push(l.0);
+            if targets.contains(&l.0) {
+                m.entry(*r).or_default().push(l.0);
+            }
         }
         for ns in m.values_mut() {
             ns.sort_unstable();
@@ -1441,7 +1573,7 @@ fn is_sp_fp_var(v: &Var, abi: &Abi) -> bool {
     }
 }
 
-fn is_sp_fp_id(high: &HighFunc, id: VarId, abi: &Abi) -> bool {
+pub(crate) fn is_sp_fp_id(high: &HighFunc, id: VarId, abi: &Abi) -> bool {
     high.vars.get(id.index()).is_some_and(|v| is_sp_fp_var(v, abi))
 }
 
@@ -1774,7 +1906,7 @@ fn param_index_at(offset: i64, ptr: u16) -> Option<usize> {
 
 /// Выведено ли значение из SP/FP копиями, расширениями и `±`. Стеком и с
 /// множеством обойдённых: `any` по детям рекурсией экспоненциален на DAG.
-fn expr_is_sp_fp(high: &HighFunc, id: ExprId, abi: &Abi) -> bool {
+pub(crate) fn expr_is_sp_fp(high: &HighFunc, id: ExprId, abi: &Abi) -> bool {
     let mut stack = vec![id];
     let mut seen = HashSet::new();
     while let Some(e) = stack.pop() {
@@ -1887,6 +2019,10 @@ struct Printer<'a> {
     func_addr: u64,
     /// Метки по региону, отсортированные, — лениво в [`emit_labels`].
     labels_of: Option<HashMap<RegionId, Vec<u32>>>,
+    /// Предел байт текста ([`emit_c_capped`]).
+    cap: usize,
+    /// Предел достигнут: запись и спаны больше не принимаются.
+    truncated: bool,
 }
 
 impl<'a> Printer<'a> {
@@ -1939,6 +2075,8 @@ impl<'a> Printer<'a> {
             diagnostics: Vec::new(),
             func_addr: 0,
             labels_of: None,
+            cap: MAX_C_BYTES,
+            truncated: false,
         }
     }
 
@@ -1966,6 +2104,13 @@ impl<'a> Printer<'a> {
     }
 
     fn write(&mut self, s: &str) {
+        if self.truncated {
+            return;
+        }
+        if self.text.len().saturating_add(s.len()) > self.cap {
+            self.truncated = true;
+            return;
+        }
         for ch in s.chars() {
             if ch == '\n' {
                 self.text.push('\n');
@@ -1985,10 +2130,31 @@ impl<'a> Printer<'a> {
     }
 
     fn push_span(&mut self, line: u32, col_start: u32, addrs: Vec<u64>, expr: Option<ExprId>) {
+        if self.truncated {
+            return;
+        }
         self.spans.push(Span { line, col_start, col_end: self.col, addrs, expr });
     }
 
-    fn finish(self) -> Decompiled {
+    fn finish(mut self) -> Decompiled {
+        if self.truncated {
+            // Отметка обрыва — сверх предела: текст должен сказать, что он
+            // неполон, а не кончиться на полуслове.
+            let cap = self.cap;
+            self.truncated = false;
+            self.cap = usize::MAX;
+            if !self.text.ends_with('\n') {
+                self.write("\n");
+            }
+            self.write(&format!(
+                "    /* печать C прервана: текст больше {cap} байт (предел печати) */\n}}\n"
+            ));
+            self.diagnostics.push(Diagnostic {
+                kind: DiagnosticKind::BudgetExhausted,
+                addr: self.func_addr,
+                message: format!("печать C: текст больше {cap} байт — оборван"),
+            });
+        }
         Decompiled { text: self.text, spans: self.spans, diagnostics: self.diagnostics }
     }
 }
