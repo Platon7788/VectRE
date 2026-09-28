@@ -58,6 +58,7 @@
 mod cfg_recovery;
 mod code_source;
 mod discovery;
+pub mod fingerprint;
 mod lift_function;
 mod noreturn;
 pub mod oracle2;
