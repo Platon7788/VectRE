@@ -125,6 +125,7 @@ mod data_query;
 mod decomp_query;
 mod facts_query;
 mod find;
+mod fingerprint_query;
 mod image_query;
 mod layout_query;
 mod listing_query;
@@ -151,11 +152,12 @@ pub use decomp_query::{
 };
 pub use facts_query::{discovery_facts, function_map};
 pub use find::{MAX_FIND_HITS, Pattern, PatternError, find_bytes};
+pub use fingerprint_query::{FunctionFingerprint, fingerprints};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use layout_query::{
-    LayoutItem, LayoutItems, LayoutKind, ModuleBase, SectionSpan, data_pointer_refs, layout_near,
-    module_base_of, module_layout, module_rva_refs, pointer_relocations, rva_refs_near, section_at,
-    section_index, unwind_infos,
+    LayoutItem, LayoutItems, LayoutKind, ModuleBase, SectionSpan, code_relocations,
+    data_pointer_refs, layout_near, module_base_of, module_layout, module_rva_refs,
+    pointer_relocations, rva_refs_near, section_at, section_index, unwind_infos,
 };
 pub use listing_query::{Insn, Listing, ListingBlock, listing, listing_in};
 pub use names_query::{

@@ -27,6 +27,14 @@ pub fn pointer_relocations(db: &dyn Db, img: ImageInput) -> vect_image::PointerR
     crate::cancel::rdex(db, |cancel| img.parsed(db).pointer_relocations(cancel))
 }
 
+/// Места base relocations внутри кода, по возрастанию адреса
+/// ([`vect_image::Image::code_relocations`]): по ним отпечаток функции
+/// ([`crate::fingerprints`]) маскирует абсолютные адреса в инструкциях.
+#[salsa::tracked(returns(ref))]
+pub fn code_relocations(db: &dyn Db, img: ImageInput) -> vect_image::PointerRelocations {
+    crate::cancel::rdex(db, |cancel| img.parsed(db).code_relocations(cancel))
+}
+
 /// Секция в индексе [`section_index`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SectionSpan {

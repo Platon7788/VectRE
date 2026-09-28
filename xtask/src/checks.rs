@@ -81,6 +81,8 @@ const CHECK: &[Step] = &[
             "--test",
             "find_test",
             "--test",
+            "fingerprint_test",
+            "--test",
             "hardening_test",
             "--test",
             "image_query_test",
