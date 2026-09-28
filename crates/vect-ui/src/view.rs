@@ -719,11 +719,15 @@ impl ViewState {
                 changed.insert(*id);
             }
         }
-        for (id, _) in old_pending.keys().chain(self.pending_comments.keys()) {
-            let old: Vec<_> = old_pending.range((*id, 0)..=(*id, u64::MAX)).collect();
-            let new: Vec<_> = self.pending_comments.range((*id, 0)..=(*id, u64::MAX)).collect();
-            if old != new {
-                changed.insert(*id);
+        // RV-H H3 (18): ожидающие сравниваются по разу на образ — прежде
+        // каждый ключ собирал в `Vec` весь диапазон своего образа (O(C²):
+        // 50k комментариев закрытой вкладки — минуты на каждый reload).
+        let pending_ids: BTreeSet<u64> =
+            old_pending.keys().chain(self.pending_comments.keys()).map(|&(id, _)| id).collect();
+        for id in pending_ids {
+            let range = (id, 0)..=(id, u64::MAX);
+            if !old_pending.range(range.clone()).eq(self.pending_comments.range(range)) {
+                changed.insert(id);
             }
         }
         changed
@@ -2300,6 +2304,28 @@ mod tests {
         let row = v.row_at_addr(1, low_a + 0x100).expect("the user row").clone();
         assert_eq!(row.rva, rva_of(low_a + 0x100, base));
         assert_eq!(v.row_index(1, row.rva).map(|i| ready_rows(&v, 1)[i].addr), Some(row.addr));
+    }
+
+    /// RV-H H3 (18): a reload compares the pending comments once per image,
+    /// not a whole image range per comment. 60k comments of a closed tab:
+    /// the O(C²) version collected 3.6·10⁹ entries (minutes in debug), this
+    /// one sorts through them once.
+    #[test]
+    fn a_comment_reload_is_linear_in_the_comments() {
+        let mut v = ViewState::default();
+        v.set_project(PathBuf::from("c.vectre"), Vec::new());
+        let many = |text: &str| -> BTreeMap<(u64, u64), String> {
+            (0..60_000u64).map(|i| ((1, i * 4), text.to_owned())).collect()
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(v.replace_comments(many("a")), BTreeSet::from([1]));
+        assert!(v.replace_comments(many("a")).is_empty(), "nothing changed");
+        let mut one_more = many("a");
+        one_more.insert((2, 0), "b".into());
+        assert_eq!(v.replace_comments(one_more), BTreeSet::from([2]));
+        assert_eq!(v.pending_comments_len(), 60_001);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "three reloads took {took:?}");
     }
 
     fn scratch(digest_byte: u8, name: &str) -> ImageTab {
