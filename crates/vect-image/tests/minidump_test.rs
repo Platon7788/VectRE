@@ -118,6 +118,11 @@ fn a_minidump_fixture_yields_mapped_bytes_without_copying_the_file() {
         "a read past the region end is None, not a shorter slice"
     );
     assert_eq!(image.bytes_at(0, 1), None);
+    // `bytes_from` — сколько есть подряд, до конца диапазона (RV-H 23).
+    assert_eq!(image.bytes_from(PAYLOAD_ADDR + 1, 1 << 20), Some(&PAYLOAD[1..]));
+    assert_eq!(image.bytes_from(PAYLOAD_ADDR, 2), Some(&PAYLOAD[..2]));
+    assert_eq!(image.bytes_from(PAYLOAD_ADDR + PAYLOAD.len() as u64, 16), None);
+    assert_eq!(image.bytes_from(PAYLOAD_ADDR, 0), None);
 
     let modules = image.modules();
     assert!(

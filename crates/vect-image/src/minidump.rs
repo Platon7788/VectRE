@@ -243,6 +243,14 @@ impl DumpImage {
         }
     }
 
+    /// Байты захваченного диапазона с `addr` до его конца; `None` — `addr`
+    /// не захвачен.
+    pub(crate) fn bytes_from(&self, addr: u64) -> Option<&[u8]> {
+        let region = self.memory().find_region(addr)?;
+        let off = usize::try_from(addr.checked_sub(region.address)?).ok()?;
+        region.data.get(off..)
+    }
+
     /// `len` байт по `addr`, если `[addr, addr + len)` лежит внутри **одного**
     /// захваченного диапазона. Регион `MinidumpMemory` — это один диапазон
     /// дампа, так что дырка между страницами — `None`.

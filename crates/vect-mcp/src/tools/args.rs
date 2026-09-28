@@ -324,12 +324,25 @@ pub struct ImportsOut {
     pub imports: Vec<ImportOut>,
 }
 
+/// Полуоткрытый диапазон адресов `[start, end)`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct SpanOut {
+    pub start: u64,
+    pub end: u64,
+}
+
 /// Ответ `bytes`.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct BytesOut {
     pub addr: u64,
-    /// Байты hex без пробелов; короче запрошенного, если образ кончился.
+    /// Сколько байт запрошено (`len`); `hex` — ровно столько байт.
+    pub len: usize,
+    /// Байты hex без пробелов; байт, которого в образе нет (дырка между
+    /// захваченными диапазонами дампа, за концом образа), — `??`.
     pub hex: String,
+    /// Диапазоны без байт (`??` в `hex`), по возрастанию; пусто — все
+    /// байты есть.
+    pub missing: Vec<SpanOut>,
 }
 
 /// Ответ `find_bytes`.

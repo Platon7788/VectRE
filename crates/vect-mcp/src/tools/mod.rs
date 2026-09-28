@@ -57,8 +57,8 @@ use args::{
     ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut, PerfArgs, PerfItem, PerfOut,
     ProjectCloseOut, ProjectOut, ProjectPathArgs, ReexecutedOut, RenameArgs, RenameOut, RetOut,
     SearchArgs, SearchHitOut, SearchOut, SectionOut, SectionsOut, SetCommentArgs, SetCommentOut,
-    SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut, StringOut,
-    StringsArgs, StringsOut, StructureOut, TypesOut, VirOut, XrefOut, XrefsOut,
+    SignatureOut, SlotOut, SpanOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut,
+    StringOut, StringsArgs, StringsOut, StructureOut, TypesOut, VirOut, XrefOut, XrefsOut,
 };
 
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
@@ -275,56 +275,65 @@ fn addr_lines(out: &mut String, addrs: &[u64]) {
     }
 }
 
-/// Байты `[addr, addr + len)`: из страниц (с патчами), где они есть, из
-/// образа — где нет; короче `len`, если образ кончился.
-fn bytes_at(db: &Database, img: ImageInput, addr: u64, len: usize) -> Vec<u8> {
+/// Байты `[addr, addr + len)` по одному: из страниц (с патчами), где они
+/// есть, из образа — где нет; `None` — байта нет (RV-H 23: дырка между
+/// захваченными диапазонами дампа или конец образа не обрывают чтение и не
+/// делают его ошибкой — отсутствующие байты отмечены, чтение идёт дальше).
+fn bytes_at(db: &Database, img: ImageInput, addr: u64, len: usize) -> Vec<Option<u8>> {
     let image = img.parsed(db);
-    let mut out = Vec::with_capacity(len);
-    let mut at = addr;
+    let pages = db.pages();
+    let mut out: Vec<Option<u8>> = Vec::with_capacity(len);
     while out.len() < len {
         let want = len - out.len();
-        match db.pages().page_at(at) {
-            Some(page) => {
-                let start = page.start(db);
-                let end = page.end(db);
-                let bytes = page.bytes(db);
-                let Ok(off) = usize::try_from(at - start) else { break };
-                let take = usize::try_from(end - at).map_or(want, |left| left.min(want));
-                let Some(chunk) = off.checked_add(take).and_then(|stop| bytes.get(off..stop))
-                else {
-                    break;
-                };
-                if chunk.is_empty() {
-                    break;
-                }
-                out.extend_from_slice(chunk);
-                let Some(next) = at.checked_add(chunk.len() as u64) else { break };
-                at = next;
+        // Конец адресного пространства: дальше байт нет.
+        let Some(at) = addr.checked_add(out.len() as u64) else {
+            out.resize(len, None);
+            break;
+        };
+        if let Some(page) = pages.page_at(at) {
+            let bytes = page.bytes(db);
+            let off = usize::try_from(at - page.start(db)).unwrap_or(usize::MAX);
+            let owned = usize::try_from(page.end(db) - at).unwrap_or(usize::MAX).min(want);
+            match off.checked_add(owned).and_then(|stop| bytes.get(off..stop)) {
+                Some(chunk) if !chunk.is_empty() => out.extend(chunk.iter().copied().map(Some)),
+                _ => out.push(None),
             }
-            None => {
-                // Не код: страниц нет, читаем образ до первого адреса, у
-                // которого страница есть, — или до конца образа (или до
-                // конца адресного пространства).
-                let mut n = 0;
-                while n < want
-                    && at.checked_add(n as u64).is_some_and(|a| db.pages().page_at(a).is_none())
-                {
-                    n += 1;
-                }
-                // `Image::bytes_at` — всё или ничего: хвост за концом образа
-                // отрезается заранее, чтобы отдать то, что есть.
-                let n =
-                    usize::try_from(image.end().saturating_sub(at)).map_or(n, |left| n.min(left));
-                match image.bytes_at(at, n) {
-                    Some(b) if !b.is_empty() => out.extend_from_slice(b),
-                    _ => break,
-                }
-                let Some(next) = at.checked_add(n as u64) else { break };
-                at = next;
+            continue;
+        }
+        // Не код: образ — сплошным куском до первой страницы (у страницы
+        // патчи) или конца захваченного диапазона.
+        match image.bytes_from(at, want) {
+            Some(run) => {
+                let take = (1..run.len())
+                    .find(|&k| pages.page_at(at + k as u64).is_some())
+                    .unwrap_or(run.len());
+                out.extend(run[..take].iter().copied().map(Some));
             }
+            None => out.push(None),
         }
     }
     out
+}
+
+/// Диапазоны отсутствующих байт ответа `bytes`.
+fn missing_spans(addr: u64, bytes: &[Option<u8>]) -> Vec<SpanOut> {
+    let mut spans: Vec<SpanOut> = Vec::new();
+    for (i, b) in bytes.iter().enumerate() {
+        if b.is_some() {
+            continue;
+        }
+        let at = addr.wrapping_add(i as u64);
+        match spans.last_mut() {
+            Some(last) if last.end == at => last.end = at.wrapping_add(1),
+            _ => spans.push(SpanOut { start: at, end: at.wrapping_add(1) }),
+        }
+    }
+    spans
+}
+
+/// Байт ответа `bytes` hex-ом; нет байта — `??`.
+fn hex_or_hole(b: Option<u8>) -> String {
+    b.map_or_else(|| "??".to_owned(), |b| format!("{b:02x}"))
 }
 
 /// Предшественники по преемникам: начало блока → начала тех, кто ведёт в
@@ -889,7 +898,7 @@ impl VectServer {
 
     #[tool(
         name = "bytes",
-        description = "Байты образа по адресу (не больше 4096): из страниц с патчами, где адрес в коде, иначе из образа",
+        description = "Байты образа по адресу (не больше 4096): из страниц с патчами, где адрес в коде, иначе из образа; байт, которого нет (дырка между диапазонами дампа, конец образа), — `??` и в `missing`",
         output_schema = schema_for_type::<BytesOut>()
     )]
     async fn bytes(
@@ -905,15 +914,19 @@ impl VectServer {
         let answer = slot
             .with_db(ctx.ct, move |db, img| -> Answer<BytesOut> {
                 let bytes = bytes_at(db, img, addr, len);
-                if bytes.is_empty() {
+                // Отказ — только если в диапазоне нет ни байта.
+                if bytes.iter().all(Option::is_none) {
                     return Err(format!("{addr:#x} is not in {path}"));
                 }
                 let mut text = String::new();
                 for (i, line) in bytes.chunks(16).enumerate() {
-                    let row: Vec<String> = line.iter().map(|b| format!("{b:02x}")).collect();
-                    let _ = writeln!(text, "{:#018x}  {}", addr + (i * 16) as u64, row.join(" "));
+                    let row: Vec<String> = line.iter().map(|&b| hex_or_hole(b)).collect();
+                    let at = addr.wrapping_add((i * 16) as u64);
+                    let _ = writeln!(text, "{at:#018x}  {}", row.join(" "));
                 }
-                Ok((text, BytesOut { addr, hex: hex(&bytes) }))
+                let missing = missing_spans(addr, &bytes);
+                let hex: String = bytes.iter().map(|&b| hex_or_hole(b)).collect();
+                Ok((text, BytesOut { addr, len, hex, missing }))
             })
             .await
             .map_err(read_failed)?;

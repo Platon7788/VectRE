@@ -770,6 +770,24 @@ impl Image {
         }
     }
 
+    /// Сплошной кусок байт с `addr`: сколько есть подряд, но не больше
+    /// `max`, — у PE до конца образа, у minidump до конца захваченного
+    /// диапазона, где лежит `addr`. `None` — по `addr` байт нет (дырка
+    /// между диапазонами дампа, за концом образа). В отличие от
+    /// [`Self::bytes_at`] не «всё или ничего»: читатель, которому нужен
+    /// диапазон через границу (MCP `bytes`, RV-H 23), идёт кусками.
+    pub fn bytes_from(&self, addr: u64, max: usize) -> Option<&[u8]> {
+        let run = match &self.inner {
+            Inner::Pe(pe) => {
+                let start = usize::try_from(addr.checked_sub(self.base())?).ok()?;
+                pe.image().get(start..)?
+            }
+            Inner::Dump(d) => d.bytes_from(addr)?,
+        };
+        let run = &run[..run.len().min(max)];
+        (!run.is_empty()).then_some(run)
+    }
+
     /// Разобранный PE-файл — вход читателей rdex, которым нужен весь образ.
     /// Карте функций (R7) — [`parsed`](Self::parsed): там же и директории.
     /// У дампа `None`: у него нет одного файла.
