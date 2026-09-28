@@ -181,7 +181,7 @@ impl App {
                 self.view.project_path().map(std::path::Path::to_path_buf),
                 self.view.image_base(image_id),
             ) {
-                let rva = addr.saturating_sub(base);
+                let rva = crate::view::rva_of(addr, base);
                 self.unacked_comments.push((image_id, rva, c.text.clone()));
                 self.send_job(Job::SetComment { project, image_id, rva, text: c.text.clone() });
             }

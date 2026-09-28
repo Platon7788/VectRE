@@ -75,9 +75,25 @@ pub fn is_scratch(image_id: u64) -> bool {
 #[cfg(test)]
 pub const SCRATCH_IMAGE_ID: u64 = SCRATCH_ID_BASE | 1;
 
-/// RVA = виртуальный адрес минус база образа. Overlay ищется по RVA, не по VA.
+/// «RVA» вида — ключ аннотации [`vect_project::annotation_key`]: VA минус
+/// база по модулю 2^64. Им ключуются строки Функций, снимки, выбор, история
+/// и аннотации проекта. У PE — обычный RVA; у дампа функция ниже базы
+/// (модуль ниже первого, JIT) получает свой ключ — прежнее `saturating_sub`
+/// сводило их все к 0 (RV-H H3, находка 5). Порядок ключей с порядком
+/// адресов не совпадает — строки ищутся по адресу ([`row_index_in`]).
 pub fn rva_of(addr: u64, image_base: u64) -> u64 {
-    addr.saturating_sub(image_base)
+    vect_project::annotation_key(addr, image_base)
+}
+
+/// VA по ключу аннотации и базе ([`vect_project::annotation_va`]).
+pub fn va_of(rva: u64, image_base: u64) -> u64 {
+    vect_project::annotation_va(rva, image_base)
+}
+
+/// Ключ для людей: у PE — RVA в hex, у функции ниже базы дампа — со знаком
+/// (`-1000`), а не 16 цифр завёрнутого числа.
+pub fn rva_text(rva: u64) -> String {
+    if rva > i64::MAX as u64 { format!("-{:X}", rva.wrapping_neg()) } else { format!("{rva:X}") }
 }
 
 /// Вкладка рабочей поверхности — один образ, не функция.
@@ -631,7 +647,7 @@ impl ViewState {
                 row.name = match self.overlay.get(&(image_id, rva)) {
                     Some(name) => name.clone(),
                     None => {
-                        let base = row.addr.saturating_sub(row.rva);
+                        let base = row.addr.wrapping_sub(row.rva);
                         FunctionRow::folded(row.addr, base, None, None, None).name
                     }
                 };
@@ -698,7 +714,7 @@ impl ViewState {
             self.pending_comments.range(lo..=hi).map(|(&(_, rva), _)| rva).collect();
         for rva in rvas {
             let text = self.pending_comments.remove(&(image_id, rva)).unwrap_or_default();
-            self.set_comment(image_id, base.saturating_add(rva), &text);
+            self.set_comment(image_id, va_of(rva, base), &text);
         }
     }
 
@@ -1003,17 +1019,7 @@ impl ViewState {
                 row.bits = bits;
             }
         }
-        // Собираем RVA-ключи image_id из pending (BTreeMap отсортирован по
-        // ключу — берём срез [(id,0)..(id+1,0))).
-        let lo = (image_id, 0u64);
-        let hi = (image_id.saturating_add(1), 0u64);
-        let rvas: Vec<u64> =
-            self.pending_comments.range(lo..hi).map(|(&(_, rva), _)| rva).collect();
-        for rva in rvas {
-            let text = self.pending_comments.remove(&(image_id, rva)).unwrap_or_default();
-            let va = base.saturating_add(rva);
-            self.set_comment(image_id, va, &text);
-        }
+        self.drain_pending_comments(image_id);
     }
 
     /// Записать VA точки входа образа. `Msg::Opened` даёт entry сразу
@@ -1828,11 +1834,14 @@ impl ViewState {
     }
 }
 
-/// Индекс строки с этим RVA в отсортированных по адресу строках образа.
-/// RVA = адрес − база растёт вместе с адресом (одна база на образ), поэтому
-/// поиск бинарный — и промах тоже O(log n), без прохода по 50k строк.
+/// Индекс строки с этим ключом ([`rva_of`]) в отсортированных по адресу
+/// строках образа. Ключ ниже базы дампа «завёрнут» и с адресом не растёт —
+/// поэтому ключ переводится в адрес (база одна на образ, любая строка её
+/// знает: `addr − rva`), и поиск бинарный по адресу: промах тоже O(log n).
 fn row_index_in(rows: &[FunctionRow], rva: u64) -> Option<usize> {
-    let i = rows.partition_point(|r| r.rva < rva);
+    let first = rows.first()?;
+    let addr = va_of(rva, first.addr.wrapping_sub(first.rva));
+    let i = rows.partition_point(|r| r.addr < addr);
     rows.get(i).filter(|r| r.rva == rva).map(|_| i)
 }
 
@@ -2201,6 +2210,69 @@ mod tests {
         assert!(v.functions_version(1) > rows_v, "rename bumps the rows version");
         assert_eq!(ready_rows(&v, 1)[0].name, "parse");
         assert_eq!(ready_rows(&v, 1)[0].bits, 64, "the bits survive a rename");
+    }
+
+    /// RV-H H3 (5): a dump's base is its first module; functions below it
+    /// (modules below the first, JIT, unpacked regions) each keep a key of
+    /// their own. `saturating_sub` collapsed them all onto RVA 0: the row
+    /// lookup picked one of them, a rename named all of them after a reload,
+    /// a comment or a user function landed at the base.
+    #[test]
+    fn functions_below_a_dumps_base_keep_their_own_keys() {
+        let base = 0x7ff6_0000_0000u64;
+        let (low_b, low_a, high) = (0x0000_0200_1000u64, 0x7ff5_1000_0000u64, base + 0x1000);
+        let mut v = ViewState::default();
+        let mut t = tab(1, base);
+        t.kind = ImageKind::Minidump;
+        v.set_project(PathBuf::from("d.vectre"), vec![t]);
+        let rows: Vec<FunctionRow> = [low_b, low_a, high]
+            .into_iter()
+            .map(|a| FunctionRow::folded(a, base, None, None, None))
+            .collect();
+        v.set_functions(1, rows.clone(), None);
+        let keys: BTreeSet<u64> = rows.iter().map(|r| r.rva).collect();
+        assert_eq!(keys.len(), 3, "three functions, three keys");
+        assert!(!keys.contains(&0), "nothing is keyed at the base");
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(va_of(row.rva, base), row.addr);
+            assert_eq!(v.row_index(1, row.rva), Some(i), "{:#x}", row.addr);
+            assert!(v.select_function(row.rva));
+            assert_eq!(v.current_row().map(|r| r.addr), Some(row.addr));
+        }
+        assert_eq!(rva_text(rva_of(low_a, base)), format!("-{:X}", base - low_a));
+        assert_eq!(rva_text(0x1000), "1000");
+
+        // A rename names that one function, in the rows and in the overlay.
+        assert!(v.rename_function(1, rva_of(low_a, base), "jit_a"));
+        let names: Vec<&str> = ready_rows(&v, 1).iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, [format!("sub_{low_b:X}").as_str(), "jit_a", &format!("sub_{high:X}")]);
+        assert_eq!(
+            v.overlay_of_image(1).into_iter().collect::<Vec<_>>(),
+            [(rva_of(low_a, base), "jit_a".to_owned())]
+        );
+        // A reload from disk lands on the right rows too.
+        v.replace_overlay([((1, rva_of(low_b, base)), "mod_b".to_owned())].into());
+        let names: Vec<&str> = ready_rows(&v, 1).iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["mod_b", &format!("sub_{low_a:X}"), &format!("sub_{high:X}")]);
+
+        // A comment below the base survives the tab closing (back to a key)
+        // and reopening (key → the same VA).
+        assert!(v.set_comment(1, low_a + 4, "jit stub"));
+        v.remove_image_tab(1);
+        assert_eq!(v.pending_comments_len(), 1);
+        let mut t = tab(1, base);
+        t.kind = ImageKind::Minidump;
+        v.push_image(t);
+        v.set_image_meta(1, 64, base);
+        assert_eq!(v.comment(1, low_a + 4), Some("jit stub"));
+        assert_eq!(v.comment(1, base), None);
+
+        // Make function below the base: its own key, not the base's.
+        v.set_functions(1, rows, None);
+        assert!(v.add_user_function_row(1, low_a + 0x100));
+        let row = v.row_at_addr(1, low_a + 0x100).expect("the user row").clone();
+        assert_eq!(row.rva, rva_of(low_a + 0x100, base));
+        assert_eq!(v.row_index(1, row.rva).map(|i| ready_rows(&v, 1)[i].addr), Some(row.addr));
     }
 
     fn scratch(digest_byte: u8, name: &str) -> ImageTab {

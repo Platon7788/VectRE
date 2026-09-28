@@ -2250,7 +2250,7 @@ impl App {
             parts.push(cursor);
         }
         if let Some(row) = self.view.current_row() {
-            parts.push(format!("{}  RVA {:X}", row.name, row.rva));
+            parts.push(format!("{}  RVA {}", row.name, crate::view::rva_text(row.rva)));
         }
         parts.join("  ·  ")
     }
@@ -2518,7 +2518,7 @@ impl App {
             Some(b) => b,
             None => return,
         };
-        let rva = addr.saturating_sub(base);
+        let rva = crate::view::rva_of(addr, base);
         if !self.view.add_user_function_row(image_id, addr) {
             tracing::debug!(image_id, addr, "make function: row already present");
             return;
@@ -2536,7 +2536,7 @@ impl App {
     /// `Msg::UserFunctionAdded { Err }`.
     fn rollback_user_function(&mut self, image_id: u64, rva: u64) {
         let Some(base) = self.view.image_base(image_id) else { return };
-        let addr = base.saturating_add(rva);
+        let addr = crate::view::va_of(rva, base);
         if self.view.remove_user_function_row(image_id, addr) {
             self.invalidate_names_arc(image_id);
             self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));

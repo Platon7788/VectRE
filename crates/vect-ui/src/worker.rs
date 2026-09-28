@@ -1536,6 +1536,13 @@ fn handle_job(
                 // раз до вставки — build_chunk сразу пойдёт по полному
                 // пути.
                 slot.functions_final.store(true, Ordering::Relaxed);
+                // RV-H H3: из индекса берутся только адреса. Ключ — заново
+                // по адресу (индекс прежних сборок держал у функций ниже
+                // базы дампа RVA 0), имя — заново из overlay проекта сейчас,
+                // экспорта и PDB: имя в индексе — снимок на момент
+                // сохранения, а переименование (UI, MCP) индекс не пишет —
+                // иначе после перезапуска вернулось бы старое имя.
+                let rows = cached_rows(&slot, &cached, &overlay);
                 if !opened.insert(jobs, image_id, slot) {
                     if let Some(g) = index_phase.take() {
                         g.finish(perf.stopped(), vect_perf::Detail::Discovery(stopped_discovery()));
@@ -1564,16 +1571,6 @@ fn handle_job(
                     Some(1.0),
                     format!("{} cached functions", cached.rows.len()),
                 );
-                let rows: Vec<FunctionRow> = cached
-                    .rows
-                    .into_iter()
-                    .map(|r| FunctionRow {
-                        addr: r.addr,
-                        rva: r.rva,
-                        name: r.name,
-                        bits: cached.bits,
-                    })
-                    .collect();
                 if let Some(g) = index_phase.take() {
                     g.finish(
                         vect_perf::Outcome::Completed,
@@ -3289,6 +3286,34 @@ where
     Ok(Loaded { rows, bits, base, entry })
 }
 
+/// Строки Функций из сохранённого индекса: адреса — его, ключ и имя —
+/// заново, как у обнаружения ([`load_functions`]): overlay проекта (ключ
+/// [`rva_of`]) ?? экспорт ?? PDB ?? `sub_`.
+fn cached_rows(
+    slot: &Opened,
+    cached: &vect_project::FunctionIndex,
+    overlay: &BTreeMap<u64, String>,
+) -> Vec<FunctionRow> {
+    let parsed = slot.img.parsed(&slot.db);
+    let exports: BTreeMap<u64, &str> =
+        parsed.exports_slice().iter().map(|e| (e.addr, e.name.as_str())).collect();
+    let pdb = pdb_names(&slot.db, slot.img);
+    cached
+        .rows
+        .iter()
+        .map(|r| {
+            FunctionRow::folded(
+                r.addr,
+                cached.base,
+                overlay.get(&rva_of(r.addr, cached.base)).map(String::as_str),
+                exports.get(&r.addr).copied(),
+                pdb.get(&r.addr).map(String::as_str),
+            )
+            .with_bits(cached.bits)
+        })
+        .collect()
+}
+
 /// Подробности остановленного поиска: ничего не найдено до конца.
 fn stopped_discovery() -> vect_perf::DiscoveryStats {
     vect_perf::DiscoveryStats { functions: 0, cached: false, sources: None }
@@ -3345,7 +3370,8 @@ fn open_slot(
     // B9b (см. load_functions): RVA → VA конвертация по свежей base.
     if !user_seeds.is_empty() {
         let base = img.parsed(&db).base();
-        let seeds_va: Arc<[u64]> = user_seeds.iter().map(|rva| base.saturating_add(*rva)).collect();
+        let seeds_va: Arc<[u64]> =
+            user_seeds.iter().map(|&key| vect_project::annotation_va(key, base)).collect();
         set_user_seeds(&mut db, img, seeds_va);
     }
     let bits = img.parsed(&db).bits();
@@ -5002,8 +5028,11 @@ mod tests {
                 bits: 64,
                 base: 0x1_4000_0000,
                 entry: None,
+                // RV-H H3: the key and the name of a saved row are not
+                // trusted — older builds saved RVA 0 for functions below a
+                // dump's base, and a rename made after the save is not in it.
                 rows: vec![vect_project::FunctionIndexRow {
-                    rva: 0x1000,
+                    rva: 0,
                     addr: 0x1_4000_1000,
                     name: "busy".into(),
                 }],
@@ -5019,7 +5048,7 @@ mod tests {
             image_id,
             path: path.clone(),
             pdb: None,
-            overlay: BTreeMap::new(),
+            overlay: [(0x1000, "renamed_since".to_owned())].into(),
             project: Some(project.clone()),
             sha: None,
         });
@@ -5027,6 +5056,8 @@ mod tests {
             panic!("LoadFunctions");
         };
         assert_eq!(rows.len(), 1, "served from the cache");
+        assert_eq!(rows[0].rva, 0x1000, "the key comes from the address, not the saved row");
+        assert_eq!(rows[0].name, "renamed_since", "the project's overlay now, not the saved name");
         worker.send(Job::Snapshot {
             image_id,
             addr: 0x1_4000_1000,
