@@ -1008,6 +1008,84 @@ MCP, `--prof`, политика копирования хвостов струк
   `structure_gate`, `mirror_test` — PASS (mirror первым прогоном — os error
   5 на `vectre-mcp.exe` чужой сессии; повтор в отдельном `CARGO_TARGET_DIR`
   — 10/10); `cargo deny check` — ok; `cargo xtask check` — все шаги PASS.
+- **H6** (vect-mcp и vect-cli, 10 коммитов, ветка `stage-rv-h6`, коммиты —
+  в `2026-09-27-sequence.md`, «H6 — сделано»). 08666f6 — (35) `--token`
+  пустой, с пробелом или управляющим символом — отказ clap при старте, до
+  прослушивания (`http::check_token`); выключить проверку — только
+  `--no-token`; слой, получивший негодный токен в обход `main`, закрыт для
+  всех (`admits`). Прежде `--token ""` принимался; hyper срезает хвостовой
+  пробел заголовка, так что `Bearer ` на деле не проходил — дверь молча
+  становилась «никому», а не «всем», но настройка была бессмысленной и
+  зависела от стека. cd8520d — (24) `--prof`: писатель `.prof` — наш
+  (`vect-cli/src/prof.rs`, `Recording`), синк профайлера делит его:
+  `finish` сливает, пишет индекс и подвал и возвращает первую ошибку
+  записи (команда падает `--prof: writing …`), `Drop` закрывает файл при
+  размотке; `main` исполняет команду под `catch_unwind`, печатает отчёт
+  `--perf`, закрывает профиль и продолжает панику. Прежде ошибка записи
+  жила в `StreamRecorder` непрочитанной, а паника проходила мимо
+  `shutdown` — установленный профайлер вечен, файл оставался пустым (буфер
+  256 КиБ) или без индекса. c9c82f4 — (21) отмена MCP доходит до
+  вычисления: `vect_db::QueryStop` — флаг задания потока (discovery, двери
+  rdex, пробы `cfg`/сводок, R8) и локальный токен отмены salsa снимка
+  (вход каждого запроса) под одним замком; `with_db` на каждую попытку —
+  свой, `notifications/cancelled` и `tasks/cancel` отвечают `Cancelled`
+  сразу, уроненное будущее (TTL задачи) останавливает работу так же;
+  `vect_db::job_flag` — поиску и скану байт. Прежде токен смотрели только
+  перед попыткой: начатый поиск функций или `decompile` доживал до конца со
+  снимком и писал мемо. 356c222 — (22) `vect_db::search_bounded` (предел +
+  1): `search` честно говорит `truncated` (и заголовок `…, truncated: more
+  than 500 match` у CLI и MCP); `vect_db::find_bytes_scan` — скан с адреса,
+  счёт до предела с флагом, проба остановки на страницу; `find_bytes`
+  считает на первой странице (`MAX_FIND_HITS`, `truncated`, `100000+ hits`),
+  дальше продолжает с адреса из курсора и несёт итог в нём. Попутно: скан
+  секции больше не пересканирует начало страницы, начатой до секции (у
+  смежных исполняемых секций — дубли находок). c984f58 — (23) `bytes`
+  через границы захваченных диапазонов дампа (`Image::bytes_from`):
+  отсутствующий байт — `??` в тексте и `hex`, дыры — `missing`, `len` —
+  запрошенный; отказ — только если нет ни байта (прежде чтение обрывалось на
+  первой дырке, а начатое в дырке было отказом; хвост за концом PE тоже
+  отрезался молча — теперь отмечен). 9cc55cd — (33) курсор привязан к
+  запросу: область `инструмент/образ/аргументы` (`strings/img1/min_len=5`,
+  шаблон `find_bytes` в каноническом виде), чужой — `invalid_params`
+  «cursor was issued for X, not for Y»; `limit` ≤ `MAX_LIMIT` = 10 000
+  (`maximum` в схеме); `xrefs` и `function` — `fold_names` с overlay
+  проекта (как `functions`/`search`/`decompile`), `functions` без проекта —
+  та же свёртка без overlay; `vectre xrefs --project` — зеркало MCP.
+  d63995e — (34) записи: `rename` — только найденной функции (с seed'ами
+  проекта; снять имя — у любого байта образа), имя ≤ 512 байт без
+  управляющих; `set_comment` — байт образа, ≤ 16 КиБ, из управляющих —
+  только перевод строки и табуляция; `patch` — hex ≤ 4096 байт до разбора;
+  отказ адреса — `is_error`, длины — `invalid_params`. Инструмента
+  make-function у MCP нет. 6b5e9e0 — аудит `structuredContent` (37
+  инструментов): текст ответа целиком в поле `text` (= `content`) у `vir`,
+  `ssa`, `structure` (`regions` — только верхние строки, дерево терялось),
+  `decompile`, `deobf`; `open` несёт `warning`, `close` — `image`; у
+  остальных структура уже несла всё, что печатает текст. Таблица «инструмент
+  → поле» — `contract_test` (`payload`: `Text` или поля; строка есть у
+  каждого инструмента `tools/list`, иначе провал; один непустой текстовый
+  блок в `content`; `text` в схеме); `mirror_test::assert_mirrors` сверяет
+  `text` с stdout `vectre`. 3afee64 — запись без проекта отвергается до
+  проверки адреса. **Проверено попутно:** роды ошибок согласованы
+  (`invalid_params` — аргумента быть не может, `is_error` — образ не
+  отвечает, `internal_error` — сервер: отмена, голод, паника); `search`
+  различает ошибки по варианту, а не по тексту; `_meta["vectre/perf"]` на
+  месте (`answers_carry_their_timing_reports_and_perf_lists_them`,
+  `cancel_test`). В `docs/mcp.md` исправлены устаревшие TTL задачи (час,
+  не 5 минут) и версия rmcp. **Изменения протокола** (docs/mcp.md): новые
+  поля `SearchOut.truncated`, `FindBytesOut.truncated`, `BytesOut.{len,
+  missing}` (`??` в `hex`), `text` у пяти инструментов, `Opened.warning`,
+  `Closed.image`; `FunctionOut.name` / `FunctionItem.name` — свёрнутое
+  имя; формат курсора (область, место, итог); потолок `limit`; токен.
+  Проверка: `cargo test -p vect-mcp -p vect-cli` (все файлы, в т. ч.
+  `mirror_test` debug), `-p vect-db --test find_test --test
+  search_logic_test`, `-p vect-image --test minidump_test`; clippy
+  `--workspace --all-targets -D warnings`, `cargo fmt --check`; гейты по
+  одному (release): `mirror_test` 10/10 (1 ignored, как было),
+  `incremental_gate`, `corpus_gate` — PASS, пороги не тронуты; `cargo xtask
+  check` — все шаги PASS (fmt, clippy, tests, tests-db, tests-lift, tests-mcp
+  с новым `cancel_test`, tests-cli, deny). Ждёт **MG** (названная стадия): MCP
+  внутри GUI возьмёт те же `QueryStop`, курсоры и `text`; сверх записанного в
+  H3 хвостов нет.
 - **Дальше:** стадия **CS** (сводки функций: сохранение регистров, входы и
   порча вызываемых снизу вверх по SCC графа вызовов) — снимает
   `PENDING_CS`. Классификация диспетчера — сделано в H1c (выше).
