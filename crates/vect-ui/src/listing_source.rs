@@ -187,7 +187,7 @@ mod tests {
     }
 
     fn row(name: &str, addr: u64) -> FunctionRow {
-        FunctionRow { addr, rva: addr - 0x1_4000_0000, name: name.into(), bits: 64 }
+        FunctionRow { addr, rva: addr - 0x1_4000_0000, name: name.into(), bits: 64, unnamed: None }
     }
 
     fn rich_line() -> Line {

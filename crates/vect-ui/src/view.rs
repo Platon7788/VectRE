@@ -174,6 +174,12 @@ pub struct FunctionRow {
     /// вкладки (та же, что у листинга и Сегментов); без образа
     /// [`Self::folded`] судит по адресам.
     pub bits: u32,
+    /// Имя без overlay проекта (экспорт ?? PDB ?? `sub_…`), пока overlay
+    /// его заменяет; `None` — overlay нет, `name` и есть это имя. Снятый
+    /// overlay (reload после undo или удаления имени через MCP) возвращает
+    /// его — прежде строка откатывалась к `sub_…`, и экспорт / PDB-имя
+    /// пропадали до повторного открытия образа (RV-H H3).
+    pub unnamed: Option<String>,
 }
 
 /// One PE import: IAT VA, optional ordinal, resolved name, source DLL.
@@ -272,7 +278,30 @@ impl FunctionRow {
         // Без образа — по адресам, как `App::va_bits` без пробы: за
         // `u32::MAX` только 64-битный образ.
         let bits = if addr.max(image_base) > u64::from(u32::MAX) { 64 } else { 32 };
-        Self { addr, rva, name: folded_function_name(addr, overlay, export, pdb, None), bits }
+        let plain = folded_function_name(addr, None, export, pdb, None);
+        let (name, unnamed) = match overlay.filter(|s| !s.is_empty()) {
+            Some(own) => (own.to_owned(), Some(plain)),
+            None => (plain, None),
+        };
+        Self { addr, rva, name, bits, unnamed }
+    }
+
+    /// Имя overlay поверх имени без него (см. [`Self::unnamed`]); `None` —
+    /// overlay снят.
+    fn set_overlay(&mut self, overlay: Option<&str>) {
+        match overlay {
+            Some(own) => {
+                if self.unnamed.is_none() {
+                    self.unnamed = Some(std::mem::take(&mut self.name));
+                }
+                self.name = own.to_owned();
+            }
+            None => {
+                if let Some(plain) = self.unnamed.take() {
+                    self.name = plain;
+                }
+            }
+        }
     }
 
     /// Разрядность образа из его заголовков (см. поле `bits`).
@@ -578,7 +607,8 @@ impl ViewState {
     /// карту, строки / листинг / перекрёстки показывали старые имена. Имя,
     /// чей overlay исчез, возвращается к имени по адресу (`sub_…`): имя
     /// экспорта / PDB строка уже не помнит — его вернёт следующая загрузка
-    /// функций. Снимки с прежними именами (любой функции образа: C
+    /// функций (у строки есть [`FunctionRow::unnamed`]). Снимки с прежними
+    /// именами (любой функции образа: C
     /// вызывающих несёт имя вызываемой) устаревают по версии имён и
     /// перепечатываются при показе (RV-H H3, 17). Возвращает образы, у
     /// которых что-то поменялось.
@@ -612,13 +642,7 @@ impl ViewState {
             if let Some(LoadState::Ready(rows)) = self.functions.get_mut(&image_id)
                 && let Some(row) = row_index_in(rows, rva).and_then(|i| rows.get_mut(i))
             {
-                row.name = match self.overlay.get(&(image_id, rva)) {
-                    Some(name) => name.clone(),
-                    None => {
-                        let base = row.addr.wrapping_sub(row.rva);
-                        FunctionRow::folded(row.addr, base, None, None, None).name
-                    }
-                };
+                row.set_overlay(self.overlay.get(&(image_id, rva)).map(String::as_str));
             }
         }
         for &image_id in &images {
@@ -1088,7 +1112,7 @@ impl ViewState {
         let Some(row) = row_index_in(rows, rva).and_then(|i| rows.get_mut(i)) else {
             return false;
         };
-        row.name = name.to_string();
+        row.set_overlay(Some(name));
         self.overlay.insert((image_id, rva), name.to_string());
         self.touch_image_map(image_id);
         self.touch_functions(image_id);
@@ -2269,6 +2293,30 @@ mod tests {
         let row = v.row_at_addr(1, low_a + 0x100).expect("the user row").clone();
         assert_eq!(row.rva, rva_of(low_a + 0x100, base));
         assert_eq!(v.row_index(1, row.rva).map(|i| ready_rows(&v, 1)[i].addr), Some(row.addr));
+    }
+
+    /// RV-H H3: an overlay removed on disk (undo, a name cleared through
+    /// MCP) gives the row back its export / PDB name, not `sub_…`.
+    #[test]
+    fn a_removed_overlay_restores_the_export_name() {
+        let base = 0x1_4000_0000;
+        let mut v = ViewState::default();
+        v.push_image(tab(1, base));
+        let rows = vec![
+            FunctionRow::folded(base + 0x1000, base, Some("mine"), Some("CreateFileW"), None),
+            FunctionRow::folded(base + 0x2000, base, None, None, Some("pdb_name")),
+        ];
+        v.set_functions(1, rows, None);
+        v.set_overlay_name(1, 0x1000, "mine");
+        assert!(v.rename_function(1, 0x2000, "renamed"));
+        let names = |v: &ViewState| -> Vec<String> {
+            ready_rows(v, 1).iter().map(|r| r.name.clone()).collect()
+        };
+        assert_eq!(names(&v), ["mine", "renamed"]);
+        v.replace_overlay([((1, 0x2000), "again".to_owned())].into());
+        assert_eq!(names(&v), ["CreateFileW", "again"]);
+        v.replace_overlay(BTreeMap::new());
+        assert_eq!(names(&v), ["CreateFileW", "pdb_name"]);
     }
 
     /// RV-H H3 (18): a reload compares the pending comments once per image,
