@@ -276,6 +276,8 @@ pub enum Job {
         project: PathBuf,
         image_id: u64,
         rva: u64,
+        /// См. `RenameFunction::ticket` (MG-4: ответ агенту — по нему).
+        ticket: u64,
     },
     /// MG-1: seed'ы «Сделать функцией» образа — **всё множество** (ключи
     /// проекта, `VA − база`) — во вход базы живого слота, барьером записи
@@ -619,10 +621,15 @@ pub enum Msg {
         image_id: u64,
         rva: u64,
         result: Result<bool, String>,
+        /// Эхо `Job::MakeFunction::ticket`.
+        ticket: u64,
     },
     /// MG-1: ответ на [`Job::ApplySeeds`].
     SeedsApplied {
         image_id: u64,
+        /// MG-4: `rev` задания (у пересчёта, упавшего паникой, — 0): App
+        /// ждёт по нему, пока seed агента не окажется во входе слота.
+        rev: u64,
         outcome: SeedsOutcome,
     },
     /// MG-1: список функций живого слота после записи seed'ов
@@ -2373,8 +2380,8 @@ enum PanicFallback {
     Xrefs { image_id: u64, addr: u64, names_version: u64 },
     Renamed { image_id: u64, rva: u64, ticket: u64 },
     CommentSet { image_id: u64, rva: u64, ticket: u64 },
-    UserFunctionAdded { image_id: u64, rva: u64 },
-    Seeds { image_id: u64 },
+    UserFunctionAdded { image_id: u64, rva: u64, ticket: u64 },
+    Seeds { image_id: u64, rev: u64 },
     OpenFailed,
     SampleProbed(u64),
     Failed { image_id: u64, rva: Option<u64> },
@@ -3322,12 +3329,13 @@ fn panic_fallback(job: &Job) -> PanicFallback {
         Job::SetComment { image_id, rva, ticket, .. } => {
             PanicFallback::CommentSet { image_id: *image_id, rva: *rva, ticket: *ticket }
         }
-        Job::MakeFunction { image_id, rva, .. } => {
-            PanicFallback::UserFunctionAdded { image_id: *image_id, rva: *rva }
+        Job::MakeFunction { image_id, rva, ticket, .. } => {
+            PanicFallback::UserFunctionAdded { image_id: *image_id, rva: *rva, ticket: *ticket }
         }
-        Job::ApplySeeds { image_id, .. } | Job::RefreshFunctions { image_id } => {
-            PanicFallback::Seeds { image_id: *image_id }
+        Job::ApplySeeds { image_id, rev, .. } => {
+            PanicFallback::Seeds { image_id: *image_id, rev: *rev }
         }
+        Job::RefreshFunctions { image_id } => PanicFallback::Seeds { image_id: *image_id, rev: 0 },
         Job::VerifySampleChecksum { image_id, .. } => {
             PanicFallback::ChecksumVerified { image_id: *image_id }
         }
@@ -3357,11 +3365,11 @@ impl PanicFallback {
             Self::CommentSet { image_id, rva, ticket } => {
                 Msg::CommentSet { image_id, rva, result: Err(err), ticket }
             }
-            Self::UserFunctionAdded { image_id, rva } => {
-                Msg::UserFunctionAdded { image_id, rva, result: Err(err) }
+            Self::UserFunctionAdded { image_id, rva, ticket } => {
+                Msg::UserFunctionAdded { image_id, rva, result: Err(err), ticket }
             }
-            Self::Seeds { image_id } => {
-                Msg::SeedsApplied { image_id, outcome: SeedsOutcome::Failed(err) }
+            Self::Seeds { image_id, rev } => {
+                Msg::SeedsApplied { image_id, rev, outcome: SeedsOutcome::Failed(err) }
             }
             Self::OpenFailed => Msg::OpenFailed { err },
             Self::Agent => Msg::WorkerPanicked { err },
@@ -3536,12 +3544,12 @@ fn handle_project_job(session: &mut Session, job: Job, msgs: &Out, wake: &dyn Fn
             let result = session.with(&project, |p| p.set_comment(image_id, rva, &text));
             Msg::CommentSet { image_id, rva, result, ticket }
         }
-        Job::MakeFunction { project, image_id, rva } => {
+        Job::MakeFunction { project, image_id, rva, ticket } => {
             // Только файл: живой слот получает seed своим заданием пула
             // (`Job::ApplySeeds`, барьер записи — модуль `seeds`), которое App
             // шлёт вместе с этим (MG-1).
             let result = session.with(&project, |p| p.add_user_function(image_id, rva));
-            Msg::UserFunctionAdded { image_id, rva, result }
+            Msg::UserFunctionAdded { image_id, rva, result, ticket }
         }
         other => {
             // `is_project_job` и этот match описывают один список.
@@ -5656,7 +5664,7 @@ mod tests {
                 text: "note".into(),
                 ticket: 2,
             },
-            Job::MakeFunction { project: a.clone(), image_id: id, rva: 0x30 },
+            Job::MakeFunction { project: a.clone(), image_id: id, rva: 0x30, ticket: 3 },
         ] {
             worker.send(job);
             let _ = recv_reply(&worker).expect("annotation reply");

@@ -17,8 +17,13 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use std::collections::BTreeMap;
+
+use vect_mcp::{AgentCmd, AgentReply, TabRef};
+
 use crate::app::App;
 use crate::mcp_host::HostStatus;
+use crate::settings::model::WritePolicy;
 
 /// Вкладка глазами теста.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,11 +77,14 @@ pub struct HarnessOptions {
     pub port: u16,
     /// С токеном (сгенерированным) или явно без.
     pub token: bool,
+    /// «Пользователь» сам соглашается на анализ каждой вкладки; `false` —
+    /// вкладка ждёт решения (слота нет), пока её не разблокирует агент.
+    pub accept_offers: bool,
 }
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        Self { host: true, port: 0, token: true }
+        Self { host: true, port: 0, token: true, accept_offers: true }
     }
 }
 
@@ -115,6 +123,7 @@ impl GuiHarness {
                 settings.mcp.gui_no_token = !opts.token;
                 let mut app = App::headless(settings, move || me.unpark());
                 app.harness_prepare();
+                let accept_offers = opts.accept_offers;
                 loop {
                     loop {
                         match rx.try_recv() {
@@ -123,7 +132,7 @@ impl GuiHarness {
                             Err(mpsc::TryRecvError::Disconnected) => return app.shutdown(),
                         }
                     }
-                    app.harness_tick();
+                    app.harness_tick(accept_offers);
                     thread::park_timeout(Duration::from_millis(20));
                 }
             })
@@ -209,6 +218,100 @@ impl GuiHarness {
     /// Пользователь закрыл вкладку.
     pub fn close_tab(&self, image_id: u64) {
         self.run(move |app| app.harness_close(image_id));
+    }
+
+    /// Пользователь открыл проект `project` и в хабе — его образ `sample`.
+    pub fn open_project(&self, project: &Path, sample: u64) {
+        let project = project.to_path_buf();
+        self.run(move |app| app.harness_open_project(project, sample));
+    }
+
+    /// Ждать, пока `f` на App не станет `true` (опрос), не дольше `limit`.
+    fn wait_true(
+        &self,
+        limit: Duration,
+        f: impl Fn(&mut App) -> bool + Send + Sync + Clone + 'static,
+    ) -> bool {
+        self.wait(limit, move |app| f(app).then_some(())).is_some()
+    }
+
+    /// Вкладок файла `path` в полосе (путь вкладки или канонический).
+    pub fn tab_count(&self, path: &Path) -> usize {
+        let path = path.to_path_buf();
+        self.run(move |app| app.harness_tab_count(&path))
+    }
+
+    /// Имя строки Функций вкладки по VA; `None` — строки нет.
+    pub fn row_name(&self, image_id: u64, addr: u64) -> Option<String> {
+        self.run(move |app| app.harness_row_name(image_id, addr))
+    }
+
+    /// Ждать строку Функций `addr` с именем `name` (или любую — `None`).
+    pub fn wait_row(&self, image_id: u64, addr: u64, name: Option<&str>, limit: Duration) -> bool {
+        let name = name.map(str::to_owned);
+        self.wait_true(limit, move |app| {
+            app.harness_row_name(image_id, addr)
+                .is_some_and(|n| name.as_ref().is_none_or(|w| *w == n))
+        })
+    }
+
+    /// Версия имён вкладки (растёт с каждой правкой имён).
+    pub fn names_version(&self, image_id: u64) -> u64 {
+        self.run(move |app| app.harness_names_version(image_id))
+    }
+
+    /// Overlay вкладки, опубликованный агенту (ключ — annotation key).
+    pub fn published_overlay(&self, image_id: u64) -> Option<BTreeMap<u64, String>> {
+        self.run(move |app| app.harness_published_overlay(image_id))
+    }
+
+    /// Комментарий листинга по VA.
+    pub fn comment(&self, image_id: u64, addr: u64) -> Option<String> {
+        self.run(move |app| app.harness_comment(image_id, addr))
+    }
+
+    /// Пользователь переименовал функцию `addr` (F2).
+    pub fn user_rename(&self, image_id: u64, addr: u64, name: &str) {
+        let name = name.to_owned();
+        self.run(move |app| app.harness_user_rename(image_id, addr, name));
+    }
+
+    /// Кнопка «Сохранить» зелёная (`App::has_unsaved`).
+    pub fn has_unsaved(&self, image_id: u64) -> bool {
+        self.run(move |app| app.harness_has_unsaved(image_id))
+    }
+
+    /// Настройки → MCP: «Пауза записей агента».
+    pub fn pause_agent_writes(&self, paused: bool) {
+        let policy = if paused { WritePolicy::Paused } else { WritePolicy::Direct };
+        self.run(move |app| app.harness_agent_writes(policy));
+    }
+
+    /// Инструменты записей агента, прошедших шлюз записей, по порядку.
+    pub fn gate_log(&self) -> Vec<&'static str> {
+        self.run(|app| app.harness_gate_log())
+    }
+
+    /// Ctrl+R: перечитать overlay проекта с диска (как после внешнего
+    /// писателя — watcher делает то же с дребезгом 500 мс).
+    pub fn reload_project(&self) {
+        self.run(|app| app.harness_reload_project());
+    }
+
+    /// Вкладка `image_id`, как её адресует агент (`None` — эпохи нет).
+    pub fn tab_ref(&self, image_id: u64) -> Option<TabRef> {
+        self.run(move |app| app.harness_tab_ref(image_id))
+    }
+
+    /// Команда агента прямо в App (мимо HTTP и проверок стороны MCP) —
+    /// например, с устаревшей вкладкой.
+    pub fn inject(&self, cmd: AgentCmd) -> tokio::sync::oneshot::Receiver<AgentReply> {
+        self.run(move |app| app.harness_inject(cmd))
+    }
+
+    /// Записи агента, ждущие подтверждения писателя.
+    pub fn pending_writes(&self) -> usize {
+        self.run(|app| app.harness_pending_writes())
     }
 
     /// Пользователь щёлкнул вкладку образа.

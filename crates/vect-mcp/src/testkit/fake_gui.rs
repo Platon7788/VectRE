@@ -23,7 +23,7 @@ use vect_project::{ImageKind, canonical_path, input_annotation_key};
 
 use crate::workspace::{
     AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, GuiContext, GuiGone, GuiLink,
-    GuiProject, SlotGone, TabInfo, TabRef, TabState,
+    GuiProject, SlotGone, TabGone, TabInfo, TabRef, TabState,
 };
 
 /// Стек потока «пула» — как у пула GUI (`worker.rs`) и `vectre-mcp`.
@@ -242,7 +242,7 @@ impl Shared {
             _ => return AgentReply::Done { changed: false },
         };
         let Some(t) = inner.tabs.get_mut(&tab.gui_id).filter(|t| t.tab == tab) else {
-            return AgentReply::Failed(format!("the tab {} is closed in the GUI", tab.gui_id));
+            return AgentReply::Gone(TabGone::Closed);
         };
         let kind = if t.image.is_dump() { ImageKind::Minidump } else { ImageKind::Pe };
         let key = input_annotation_key(addr, t.image.base(), kind);
@@ -400,7 +400,7 @@ impl GuiLink for FakeGuiLink {
             }
             // Запись seed'а ждёт клоны — не на исполнителе.
             let reply = tokio::task::spawn_blocking(move || match &cmd {
-                AgentCmd::Open { path, shown } => match shared.open_tab(path, shown) {
+                AgentCmd::Open { path, shown, .. } => match shared.open_tab(path, shown) {
                     Ok(gui_id) => AgentReply::Opened { gui_id, warning: None },
                     Err(text) => AgentReply::Failed(text),
                 },

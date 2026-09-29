@@ -50,7 +50,7 @@ pub use tools::{both, parse_hex};
 pub use workspace::{
     AgentCmd, AgentJob, AgentPriority, AgentReply, AppliedPatch, CurrentView, GuiContext, GuiGone,
     GuiLink, GuiProject, ImageId, ImageSlot, MAX_ATTEMPTS, NoSuchImage, OpenFailure, PatchFailure,
-    PatchOutcome, ReadError, Reexecuted, SlotGone, TabInfo, TabRef, TabState, Workspace,
+    PatchOutcome, ReadError, Reexecuted, SlotGone, TabGone, TabInfo, TabRef, TabState, Workspace,
 };
 
 /// Инструменты, которых у GUI-хоста нет (спек MG §5.6): патч изменил бы базу

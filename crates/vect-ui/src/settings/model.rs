@@ -86,9 +86,9 @@ pub struct McpSettings {
     pub gui_token: String,
     /// Без токена (`gui_no_token`) — явная настройка с предупреждением.
     pub gui_no_token: bool,
-    /// Записи агента (`agent_writes`): `direct` или `paused` (действует с
-    /// MG-4, шлюз записей).
-    pub agent_writes: AgentWrites,
+    /// Записи агента (`agent_writes`): `direct` или `paused` — политика
+    /// шлюза записей агента (MG-4, `App::agent_write`), действует сразу.
+    pub agent_writes: WritePolicy,
     /// Аргументы в журнале вызовов (`journal_args`): сводка или полный JSON
     /// до 2 КиБ (канал «MCP» консоли, MG-6).
     pub journal_args: JournalArgs,
@@ -100,15 +100,17 @@ pub struct McpSettings {
     pub token: String,
 }
 
-/// Записи агента в GUI-хосте (спек MG §12).
+/// Политика шлюза записей агента в GUI-хосте (спек MG §12): `Direct` —
+/// запись идёт путём пользователя, `Paused` — отказ «agent writes are paused
+/// in the GUI», вид не тронут. RX-6 добавит `Propose` в ту же точку.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AgentWrites {
+pub enum WritePolicy {
     #[default]
     Direct,
     Paused,
 }
 
-impl AgentWrites {
+impl WritePolicy {
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
@@ -166,7 +168,7 @@ impl Default for McpSettings {
             gui_port: GUI_PORT,
             gui_token: String::new(),
             gui_no_token: false,
-            agent_writes: AgentWrites::Direct,
+            agent_writes: WritePolicy::Direct,
             journal_args: JournalArgs::Summary,
             port: SERVER_PORT,
             no_token: false,
@@ -355,7 +357,7 @@ impl Settings {
                 gui_no_token: doc.get_bool("mcp", "gui_no_token").unwrap_or(false),
                 agent_writes: doc
                     .get_str("mcp", "agent_writes")
-                    .and_then(AgentWrites::from_code)
+                    .and_then(WritePolicy::from_code)
                     .unwrap_or_default(),
                 journal_args: doc
                     .get_str("mcp", "journal_args")
@@ -569,7 +571,7 @@ mod tests {
             gui_port: 7400,
             gui_token: "3f1c".into(),
             gui_no_token: true,
-            agent_writes: AgentWrites::Paused,
+            agent_writes: WritePolicy::Paused,
             journal_args: JournalArgs::Full,
             ..McpSettings::default()
         };

@@ -12,26 +12,44 @@
 //!   при изменении ключа (вкладки, их состояние, проект, текущий вид);
 //!   overlay вкладки проекта — по смене её версии имён.
 //! - **Команды** ([`App::agent_command`]): `Open` — как drop, новой вкладкой
-//!   (анализ разблокирован без предложения — агент на него не ответит),
-//!   ответ — когда слот вкладки открыт и опубликован. Записи — MG-4,
-//!   `gui_*` — MG-5.
+//!   (анализ разблокирован без предложения — агент на него не ответит), а
+//!   файл, уже открытый вкладкой без слота, — эта вкладка (MG-4); ответ —
+//!   когда слот вкладки открыт и опубликован. `gui_*` — MG-5.
+//! - **Записи** (MG-4, спек §6, §12): `Rename` / `Comment` / `MakeFunction`
+//!   проходят **один** шлюз [`App::agent_write`] с политикой
+//!   [`WritePolicy`] (`agent_writes` в Настройках, читается на каждой
+//!   записи). `Direct` — путь пользователя (`write_rename`, `apply_comment`,
+//!   `write_user_function` + `ApplySeeds`): вид и overlay сразу, писателю —
+//!   задание с номером правки; ответ агенту — по подтверждению писателя
+//!   ([`App::agent_write_acked`], «ответ = записано», как у отдельного
+//!   сервера). `Paused` — отказ, вид не тронут.
 //!
 //! Порядок тика: команды → ожидания открытий → публикация → ответы: агент,
-//! получивший ответ, уже видит опубликованную вкладку.
+//! получивший ответ, уже видит опубликованную вкладку и overlay своей
+//! записи.
+//!
+//! Запись, ушедшая писателю, отвечается только его подтверждением — и после
+//! закрытия вкладки, и после смены проекта (писатель пишет в тот `.vectre`,
+//! куда она шла), и после выключения хоста: отказ при записи, которая всё
+//! же легла в файл, был бы ложью. Запись, пришедшая, когда вкладки уже нет,
+//! — отказ «closed in the GUI» / «the project changed in the GUI», ничего не
+//! записано. Выход из GUI ждёт подтверждений не дольше [`WRITE_SETTLE`].
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use vect_mcp::{
-    AgentCmd, AgentReply, CurrentView, GuiContext, GuiProject, TabInfo, TabRef, TabState,
+    AgentCmd, AgentReply, CurrentView, GuiContext, GuiProject, TabGone, TabInfo, TabRef, TabState,
 };
 
 use super::App;
 use crate::i18n::Key;
 use crate::mcp_host::{Bridge, Envelope, HostConfig, HostStatus, McpHost, UiLink, Waker};
+use crate::settings::model::WritePolicy;
 use crate::view::{LoadState, is_scratch};
 use crate::worker::{Job, Msg};
 
@@ -51,8 +69,66 @@ pub(super) fn is_agent_tag(tag: u64) -> bool {
     tag & AGENT_TAG != 0 && tag & crate::project_hub::HUB_TAG == 0
 }
 
-/// Отказ записей агента до шлюза записей MG-4.
-const WRITES_LATER: &str = "agent writes are not available in this VectRE GUI build yet";
+/// Отказ шлюза записей на паузе (спек MG §12).
+pub(crate) const WRITES_PAUSED: &str = "agent writes are paused in the GUI";
+
+/// Выход из GUI ждёт подтверждений писателя для записей агента не дольше
+/// этого (спек MG §13: клиент видит ошибку или разрыв, но не отказ при
+/// записи, легшей в файл, — пока писатель отвечает в срок).
+pub(crate) const WRITE_SETTLE: Duration = Duration::from_millis(1500);
+
+/// `make_function` агента, подтверждённый писателем, ждёт своего seed'а во
+/// входе живого слота не дольше этого (страховка от зависания: слот
+/// отвечает за доли секунды после конца discovery).
+const SEED_WAIT: Duration = Duration::from_secs(10);
+
+/// Запись агента, ушедшая писателю (MG-4).
+struct PendingWrite {
+    env: Envelope,
+    /// `make_function`: образ и `rev` множества seed'ов, ушедшего живому
+    /// слоту, — ответ ждёт и его (следующий `functions` агента видит
+    /// функцию, как у отдельного сервера). `None` — ждать нечего.
+    seed: Option<(u64, u64)>,
+    /// Ответ по подтверждению писателя, ждущий seed'а в слоте, и когда он
+    /// пришёл.
+    acked: Option<(AgentReply, Instant)>,
+}
+
+/// Запись агента в проект (спек MG §12) — всё, что проходит шлюз
+/// [`App::agent_write`]. RX-6 добавит `Type`, `Class`…
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AgentWrite {
+    Rename { tab: TabRef, addr: u64, name: String },
+    Comment { tab: TabRef, addr: u64, text: String },
+    MakeFunction { tab: TabRef, addr: u64 },
+}
+
+impl AgentWrite {
+    fn tab(&self) -> TabRef {
+        match self {
+            Self::Rename { tab, .. }
+            | Self::Comment { tab, .. }
+            | Self::MakeFunction { tab, .. } => *tab,
+        }
+    }
+
+    fn addr(&self) -> u64 {
+        match self {
+            Self::Rename { addr, .. }
+            | Self::Comment { addr, .. }
+            | Self::MakeFunction { addr, .. } => *addr,
+        }
+    }
+
+    /// Инструмент MCP, чья это запись (тест шлюза сверяет с `tools/list`).
+    pub(crate) fn tool(&self) -> &'static str {
+        match self {
+            Self::Rename { .. } => "rename",
+            Self::Comment { .. } => "set_comment",
+            Self::MakeFunction { .. } => "make_function",
+        }
+    }
+}
 
 /// Подсветка в контексте — не больше (спек MG §7).
 const MAX_HIGHLIGHTED: usize = 4096;
@@ -115,6 +191,18 @@ pub(crate) struct AgentSide {
     unlock: HashSet<u64>,
     /// Ответы, уходящие после публикации контекста.
     ready: Vec<(Envelope, AgentReply)>,
+    /// MG-4: записи агента, ушедшие писателю: номер правки → запрос.
+    /// Отвечаются только подтверждением писателя (см. модуль).
+    writes: HashMap<u64, PendingWrite>,
+    /// MG-4: старший `rev` множества seed'ов, которое живой слот образа уже
+    /// держит (`Msg::SeedsApplied`).
+    live_seeds: HashMap<u64, u64>,
+    /// MG-4: вкладки `(gui_id, эпоха)`, унесённые последней сменой проекта
+    /// — запись в них отвечает «the project changed in the GUI».
+    gone_with_project: HashSet<(u64, u64)>,
+    /// Тест шлюза: инструменты записей, прошедших [`App::agent_write`].
+    #[cfg(any(test, feature = "test-harness"))]
+    pub(super) gate_log: Vec<&'static str>,
     last_key: Option<CtxKey>,
     /// Конфигурация, с которой хост запущен (`None` — выключен).
     applied: Option<HostConfig>,
@@ -135,6 +223,11 @@ impl AgentSide {
             waiting: Vec::new(),
             unlock: HashSet::new(),
             ready: Vec::new(),
+            writes: HashMap::new(),
+            live_seeds: HashMap::new(),
+            gone_with_project: HashSet::new(),
+            #[cfg(any(test, feature = "test-harness"))]
+            gate_log: Vec::new(),
             last_key: None,
             applied: None,
             restart: false,
@@ -153,11 +246,15 @@ impl AgentSide {
         self.restart = true;
     }
 
-    /// Ответы в полёте — «VectRE GUI is closing» (конверты уронены).
+    /// Хост останавливается: открытия в полёте — «VectRE GUI is closing»
+    /// (конверты уронены); готовые ответы уходят сразу; записи агента,
+    /// ушедшие писателю, ждут его подтверждения (см. модуль).
     fn drop_requests(&mut self) {
         self.opening.clear();
         self.waiting.clear();
-        self.ready.clear();
+        for (env, reply) in self.ready.drain(..) {
+            env.reply(reply);
+        }
     }
 }
 
@@ -181,9 +278,25 @@ impl App {
             self.agent_command(env);
         }
         self.resolve_agent_opens();
+        // Страховка: seed, который слот так и не подтвердил, — ответ по
+        // подтверждению писателя (запись в проекте есть).
+        let now = Instant::now();
+        self.release_seed_waits(|_, _, at| now.duration_since(at) >= SEED_WAIT);
         if self.agent.hosting.as_ref().is_some_and(|h| h.link.is_some()) {
             self.publish_agent_context();
         }
+        self.flush_agent_replies();
+    }
+
+    /// Конец кадра: опубликовать то, что кадр изменил (ключ не сменился —
+    /// ничего).
+    pub(super) fn publish_agent_frame(&mut self) {
+        if self.agent.hosting.as_ref().is_some_and(|h| h.link.is_some()) {
+            self.publish_agent_context();
+        }
+    }
+
+    fn flush_agent_replies(&mut self) {
         for (env, reply) in std::mem::take(&mut self.agent.ready) {
             env.reply(reply);
         }
@@ -248,8 +361,11 @@ impl App {
 
     /// Выход из GUI (спек MG §13): хост — до пула; его вызовы получают
     /// «VectRE GUI is closing», соединения сливаются не дольше
-    /// [`crate::mcp_host::GRACE`].
+    /// [`crate::mcp_host::GRACE`]. Записи агента, ушедшие писателю, — сначала
+    /// их подтверждения (не дольше [`WRITE_SETTLE`]): агент получает
+    /// «записано», а не ошибку при записи, легшей в файл.
     pub(super) fn shutdown_mcp_host(&mut self) {
+        self.settle_agent_writes(WRITE_SETTLE);
         let Some(mut h) = self.agent.hosting.take() else { return };
         if let Some(link) = h.link.take() {
             link.close();
@@ -258,13 +374,45 @@ impl App {
         h.host.shutdown(crate::mcp_host::GRACE * 2 + std::time::Duration::from_millis(500));
     }
 
-    /// Команда агента на UI-потоке.
+    /// Ждать подтверждений писателя для записей агента не дольше `limit`,
+    /// разбирая ответы пула обычным путём; готовые ответы — агенту.
+    fn settle_agent_writes(&mut self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        let unacked = |app: &Self| app.agent.writes.values().any(|w| w.acked.is_none());
+        while unacked(self) && Instant::now() < deadline {
+            self.poll_worker();
+            if unacked(self) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        // Подтверждённые писателем — «записано»: seed'а в слоте на выходе
+        // ждать незачем.
+        self.release_seed_waits(|_, _, _| true);
+        if !self.agent.writes.is_empty() {
+            tracing::warn!(
+                pending = self.agent.writes.len(),
+                "agent writes not acknowledged by the project writer before exit"
+            );
+        }
+        self.flush_agent_replies();
+    }
+
+    /// Команда агента на UI-потоке. Записи — только через шлюз
+    /// [`Self::agent_write`] (перечень исчерпывающий: новая команда записи
+    /// не соберётся, пока её не отнесли сюда).
     fn agent_command(&mut self, mut env: Envelope) {
         env.accept();
+        let policy = self.settings.mcp.agent_writes;
         match env.cmd.clone() {
-            AgentCmd::Open { path, shown } => self.agent_open(env, path, shown),
-            AgentCmd::Rename { .. } | AgentCmd::Comment { .. } | AgentCmd::MakeFunction { .. } => {
-                env.reply(AgentReply::Refused(WRITES_LATER.to_owned()));
+            AgentCmd::Open { path, shown, tab } => self.agent_open(env, path, shown, tab),
+            AgentCmd::Rename { tab, addr, name } => {
+                self.agent_write(env, AgentWrite::Rename { tab, addr, name }, policy);
+            }
+            AgentCmd::Comment { tab, addr, text } => {
+                self.agent_write(env, AgentWrite::Comment { tab, addr, text }, policy);
+            }
+            AgentCmd::MakeFunction { tab, addr } => {
+                self.agent_write(env, AgentWrite::MakeFunction { tab, addr }, policy);
             }
             AgentCmd::Goto { .. }
             | AgentCmd::Highlight { .. }
@@ -275,11 +423,186 @@ impl App {
         }
     }
 
-    /// `open` агента (спек MG §8): файл со слотом — его вкладка; иначе —
-    /// новой вкладкой, как drop.
-    fn agent_open(&mut self, env: Envelope, key: PathBuf, shown: String) {
+    /// Шлюз записей агента (спек MG §12) — единственная дверь агента в
+    /// проект: каждая [`AgentWrite`] проходит здесь политику `policy`, затем
+    /// путь пользователя. Ответ — по подтверждению писателя
+    /// ([`Self::agent_write_acked`]) или отказ сразу (пауза, вкладки записи
+    /// в проекте GUI нет); отказ ничего не меняет.
+    pub(super) fn agent_write(&mut self, env: Envelope, write: AgentWrite, policy: WritePolicy) {
+        #[cfg(any(test, feature = "test-harness"))]
+        self.agent.gate_log.push(write.tool());
+        if policy == WritePolicy::Paused {
+            env.reply(AgentReply::Refused(WRITES_PAUSED.to_owned()));
+            return;
+        }
+        let (image_id, image) = match self.write_target(write.tab()) {
+            Ok(target) => target,
+            Err(why) => {
+                // После публикации: контекст агента уже без этой вкладки.
+                self.agent.ready.push((env, AgentReply::Gone(why)));
+                return;
+            }
+        };
+        let Some(project) = self.annotation_project(image_id) else {
+            self.agent.ready.push((env, AgentReply::Gone(TabGone::NotInProject)));
+            return;
+        };
+        // Адрес — как у отдельного сервера (`input_annotation_key`: у PE
+        // адрес ниже базы — уже RVA); вид ключует VA — по базе образа.
+        let base = image.base();
+        let kind = if image.is_dump() {
+            vect_project::ImageKind::Minidump
+        } else {
+            vect_project::ImageKind::Pe
+        };
+        let key = vect_project::input_annotation_key(write.addr(), base, kind);
+        let va = vect_project::annotation_va(key, base);
+        let ticket = match write {
+            AgentWrite::Rename { name, .. } => {
+                self.write_rename(image_id, key, name).map(|t| (t, None))
+            }
+            AgentWrite::Comment { text, .. } => {
+                self.apply_comment(image_id, va, &text, true).map(|t| (t, None))
+            }
+            AgentWrite::MakeFunction { .. } => self
+                .write_user_function(project, image_id, va, true)
+                .map(|(t, rev)| (t, rev.map(|rev| (image_id, rev)))),
+        };
+        match ticket {
+            Some((ticket, seed)) => {
+                self.agent.writes.insert(ticket, PendingWrite { env, seed, acked: None });
+            }
+            // Образ проекта без базы в виде: до шлюза это не доходит — у
+            // вкладки агента есть слот, база пришла с ним.
+            None => self.agent.ready.push((
+                env,
+                AgentReply::Failed("the GUI could not write this: the tab is not ready".to_owned()),
+            )),
+        }
+    }
+
+    /// Вкладка записи агента: открыта той же эпохой, со слотом, в проекте
+    /// GUI — её id и образ; иначе — почему нет (контекст, по которому судил
+    /// инструмент, мог устареть).
+    fn write_target(&self, tab: TabRef) -> Result<(u64, Arc<vect_image::Image>), TabGone> {
+        let id = tab.gui_id;
+        let live = self.tab_open(id) && self.image_epoch.get(&id) == Some(&tab.epoch);
+        let image = self.agent.tabs.get(&id).map(|t| Arc::clone(&t.image));
+        let Some(image) = image.filter(|_| live) else {
+            return Err(if self.agent.gone_with_project.contains(&(id, tab.epoch)) {
+                TabGone::ProjectChanged
+            } else {
+                TabGone::Closed
+            });
+        };
+        if self.view.project_path().is_none() {
+            return Err(TabGone::NoProject);
+        }
+        if is_scratch(id) {
+            return Err(TabGone::NotInProject);
+        }
+        Ok((id, image))
+    }
+
+    /// Писатель подтвердил правку `ticket` (или отказал): если это запись
+    /// агента — ответ ему (после публикации контекста этого тика).
+    /// `make_function` после конца discovery ждёт ещё своего seed'а во входе
+    /// живого слота; пока discovery идёт, seed ляжет после неё — ответ сразу
+    /// (спек MG §15).
+    pub(super) fn agent_write_acked(&mut self, ticket: u64, result: Result<bool, String>) {
+        let Some(mut w) = self.agent.writes.remove(&ticket) else { return };
+        let ok = result.is_ok();
+        let reply = match result {
+            Ok(changed) => AgentReply::Done { changed },
+            Err(err) => AgentReply::Failed(err),
+        };
+        let wait = w.seed.is_some_and(|(image_id, rev)| {
+            ok && self.tab_open(image_id)
+                && self.view.functions_final(image_id)
+                && self.agent.live_seeds.get(&image_id).is_none_or(|&live| live < rev)
+        });
+        if wait {
+            w.acked = Some((reply, Instant::now()));
+            self.agent.writes.insert(ticket, w);
+        } else {
+            self.agent.ready.push((w.env, reply));
+        }
+    }
+
+    /// `Msg::SeedsApplied`: множество `rev` во входе слота (или слоту его уже
+    /// не записать) — подтверждённые `make_function` образа отвечают.
+    pub(super) fn agent_seeds_applied(
+        &mut self,
+        image_id: u64,
+        rev: u64,
+        outcome: &crate::worker::SeedsOutcome,
+    ) {
+        use crate::worker::SeedsOutcome as O;
+        let upto = match outcome {
+            O::Applied | O::Unchanged => {
+                let live = self.agent.live_seeds.entry(image_id).or_insert(0);
+                *live = (*live).max(rev);
+                *live
+            }
+            O::NotLoaded | O::Failed(_) => u64::MAX,
+            O::Deferred | O::Superseded => return,
+        };
+        self.release_seed_waits(|seed_image, seed_rev, _| {
+            seed_image == image_id && seed_rev <= upto
+        });
+    }
+
+    /// Подтверждённые записи, ждущие seed'а, для которых `done(образ, rev,
+    /// с каких пор)` — ответ.
+    fn release_seed_waits(&mut self, done: impl Fn(u64, u64, Instant) -> bool) {
+        let tickets: Vec<u64> = self
+            .agent
+            .writes
+            .iter()
+            .filter_map(|(&t, w)| {
+                let (image_id, rev) = w.seed?;
+                let (_, at) = w.acked.as_ref()?;
+                done(image_id, rev, *at).then_some(t)
+            })
+            .collect();
+        for t in tickets {
+            if let Some(PendingWrite { env, acked: Some((reply, _)), .. }) =
+                self.agent.writes.remove(&t)
+            {
+                self.agent.ready.push((env, reply));
+            }
+        }
+    }
+
+    /// Смена проекта (`forget_project_state`): вкладки прежнего проекта —
+    /// запись агента в них отвечает «the project changed in the GUI».
+    pub(super) fn note_project_change(&mut self) {
+        self.agent.gone_with_project = self
+            .image_epoch
+            .iter()
+            .filter(|(id, _)| !is_scratch(**id))
+            .map(|(&id, &epoch)| (id, epoch))
+            .collect();
+    }
+
+    /// `open` агента (спек MG §8): файл со слотом — его вкладка; вкладка
+    /// этого файла без слота (`tab`, её нашла сторона MCP) — она же, анализ
+    /// разблокирован; иначе — новой вкладкой, как drop.
+    fn agent_open(&mut self, env: Envelope, key: PathBuf, shown: String, tab: Option<TabRef>) {
         if let Some((&gui_id, _)) = self.agent.tabs.iter().find(|(_, t)| t.key == key) {
             self.agent.ready.push((env, AgentReply::Opened { gui_id, warning: None }));
+            return;
+        }
+        // MG-4: вкладка файла открыта (вкладка проекта или брошенный файл
+        // ждёт решения об анализе) — не вторая вкладка того же файла.
+        if let Some(t) = tab
+            && self.tab_open(t.gui_id)
+            && self.image_epoch.get(&t.gui_id).copied().unwrap_or(0) == t.epoch
+        {
+            let id = t.gui_id;
+            self.analysis_unlocked.insert(id);
+            self.agent.unlock.insert(id);
+            self.agent.waiting.push((id, OpenReq { env, shown }));
             return;
         }
         // Файл проекта открыл бы проект в GUI — это решение пользователя.
@@ -368,8 +691,11 @@ impl App {
         }
     }
 
-    /// Вкладку закрыли: агент её больше не видит.
+    /// Вкладку закрыли: агент её больше не видит; `make_function`, ждущий
+    /// seed'а в её слоте, отвечает подтверждением писателя.
     pub(super) fn forget_agent_tab(&mut self, image_id: u64) {
+        self.release_seed_waits(|seed_image, _, _| seed_image == image_id);
+        self.agent.live_seeds.remove(&image_id);
         self.agent.tabs.remove(&image_id);
         self.agent.reports.remove(&image_id);
         self.agent.unlock.remove(&image_id);
@@ -482,9 +808,11 @@ impl App {
         self.agent_tick();
     }
 
-    pub(crate) fn harness_tick(&mut self) {
+    /// `accept_offers` — «пользователь» соглашается на анализ каждой вкладки
+    /// сам; без него вкладка ждёт решения (слота нет).
+    pub(crate) fn harness_tick(&mut self, accept_offers: bool) {
         self.tick_background();
-        if self.sample_offer.is_some() {
+        if accept_offers && self.sample_offer.is_some() {
             self.dismiss_sample_offer(false);
         }
         // Ожидания открытий агента, созревшие этим тиком, — сразу.
@@ -512,6 +840,100 @@ impl App {
     /// Пользователь закрыл вкладку.
     pub(crate) fn harness_close(&mut self, image_id: u64) {
         self.close_sample_tab(image_id);
+    }
+
+    /// Пользователь открыл проект и в хабе — образ `sample` вкладкой.
+    pub(crate) fn harness_open_project(&mut self, project: PathBuf, sample: u64) {
+        self.pending_hub_sample = Some(sample);
+        self.queue_open(project);
+    }
+
+    /// Вкладки файла: сколько их в полосе (путь вкладки или канонический).
+    pub(crate) fn harness_tab_count(&self, key: &std::path::Path) -> usize {
+        self.view
+            .images()
+            .iter()
+            .filter(|i| {
+                i.path == key
+                    || self.agent.tabs.get(&i.image_id).is_some_and(|t| t.key == key)
+                    || vect_project::canonical_path(&i.path).is_ok_and(|c| c == key)
+            })
+            .count()
+    }
+
+    /// Имя строки Функций по VA (`None` — строки нет).
+    pub(crate) fn harness_row_name(&self, image_id: u64, addr: u64) -> Option<String> {
+        match self.view.functions_of(image_id)? {
+            LoadState::Ready(rows) => rows.iter().find(|r| r.addr == addr).map(|r| r.name.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn harness_names_version(&self, image_id: u64) -> u64 {
+        self.view.names_version(image_id)
+    }
+
+    /// Overlay вкладки, опубликованный агенту (ключ — annotation key).
+    pub(crate) fn harness_published_overlay(
+        &self,
+        image_id: u64,
+    ) -> Option<std::collections::BTreeMap<u64, String>> {
+        let h = self.agent.hosting.as_ref()?;
+        h.bridge.ctx.overlay(image_id).map(|o| (*o).clone())
+    }
+
+    pub(crate) fn harness_comment(&self, image_id: u64, addr: u64) -> Option<String> {
+        self.view.comment(image_id, addr).map(str::to_owned)
+    }
+
+    /// Пользователь переименовал функцию `addr` (F2).
+    pub(crate) fn harness_user_rename(&mut self, image_id: u64, addr: u64, name: String) {
+        let Some(base) = self.view.image_base(image_id) else { return };
+        self.apply_rename(image_id, crate::view::rva_of(addr, base), name);
+        // Как конец кадра окна.
+        self.publish_agent_frame();
+    }
+
+    pub(crate) fn harness_has_unsaved(&self, image_id: u64) -> bool {
+        self.has_unsaved(image_id)
+    }
+
+    /// Настройки → MCP: «Пауза записей агента».
+    pub(crate) fn harness_agent_writes(&mut self, policy: WritePolicy) {
+        self.settings.mcp.agent_writes = policy;
+    }
+
+    /// Инструменты записей, прошедших шлюз, по порядку.
+    pub(crate) fn harness_gate_log(&self) -> Vec<&'static str> {
+        self.agent.gate_log.clone()
+    }
+
+    /// Ctrl+R: перечитать overlay проекта с диска.
+    pub(crate) fn harness_reload_project(&mut self) {
+        if let Some(project) = self.view.project_path().map(PathBuf::from) {
+            self.send_job(Job::ReloadProjectOverlay { project });
+        }
+    }
+
+    /// Вкладка, как её адресует агент.
+    pub(crate) fn harness_tab_ref(&self, image_id: u64) -> Option<TabRef> {
+        let epoch = *self.image_epoch.get(&image_id)?;
+        Some(TabRef { gui_id: image_id, epoch })
+    }
+
+    /// Команда агента мимо HTTP (как принятая UI-потоком).
+    pub(crate) fn harness_inject(
+        &mut self,
+        cmd: AgentCmd,
+    ) -> tokio::sync::oneshot::Receiver<AgentReply> {
+        let (env, rx) = Envelope::for_test(cmd);
+        self.agent_command(env);
+        rx
+    }
+
+    /// Записи агента, ждущие подтверждения писателя.
+    pub(crate) fn harness_pending_writes(&self) -> usize {
+        self.agent.writes.len()
     }
 
     pub(crate) fn harness_select_tab(&mut self, image_id: u64) {

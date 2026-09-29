@@ -36,7 +36,7 @@ use vect_project::{ImageKind, Project, is_share_or_device};
 
 pub use gui::{
     AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, CurrentView, GuiContext, GuiGone,
-    GuiLink, GuiProject, HighlightMode, MessageLevel, SlotGone, TabInfo, TabRef, TabState,
+    GuiLink, GuiProject, HighlightMode, MessageLevel, SlotGone, TabGone, TabInfo, TabRef, TabState,
 };
 
 /// Отказ синхронного API отдельного сервера в GUI-хосте.
@@ -100,6 +100,10 @@ pub enum NoSuchImage {
     Unknown(String),
     #[error("no such image: {0} (closed in the GUI)")]
     Closed(String),
+    /// MG-4: вкладку унесла смена проекта в GUI (запись агента в образ
+    /// прежнего проекта).
+    #[error("no such image: {0} (the project changed in the GUI)")]
+    ProjectChanged(String),
 }
 
 /// Ошибка чтения на снимке — то, что не ошибка ядра.

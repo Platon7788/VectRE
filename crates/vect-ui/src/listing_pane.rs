@@ -20,7 +20,6 @@ use egui_listing::{
 };
 
 use crate::app::App;
-use crate::listing_doc::ListingDoc;
 use crate::listing_source::{DocSource, Xrefs};
 use crate::view::ViewStatus;
 use crate::worker::Job;
@@ -166,31 +165,9 @@ impl App {
         }
         if let Some(c) = ev.comment_edited
             && let Some(addr) = c.address
-            && self.view.set_comment(image_id, addr, &c.text)
         {
-            // Комментарий применён in-memory; в чанке документа —
-            // тоже, с немедленным бампом `version()`, иначе кэш строк
-            // виджета покажет старый текст до прихода нового чанка.
-            if let Some(doc) = self.docs.get_mut(&image_id) {
-                doc.patch_line_comment(addr, &c.text);
-            }
-            self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
-            // B9a: сохраняем в проект, если образ — его (scratch — только в
-            // сессии, RV-H H3). Ключ — из VA и базы образа.
-            if let (Some(project), Some(base)) =
-                (self.annotation_project(image_id), self.view.image_base(image_id))
-            {
-                let rva = crate::view::rva_of(addr, base);
-                let ticket = self.next_ticket();
-                let text = c.text.clone();
-                self.unacked_comments.push(crate::app::Unacked {
-                    ticket,
-                    image_id,
-                    rva,
-                    text: text.clone(),
-                });
-                self.send_job(Job::SetComment { project, image_id, rva, text, ticket });
-            }
+            // Тот же путь, что у агента (MG-4): вид, чанк, проект.
+            let _ = self.apply_comment(image_id, addr, &c.text, false);
         }
         if let Some(t) = ev.follow_failed {
             self.view.set_status(Some(ViewStatus::FollowFailed(link_addr(t))));

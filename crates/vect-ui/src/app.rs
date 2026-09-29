@@ -353,9 +353,9 @@ pub struct App {
     /// проект, как стражи `unacked_*`.
     pub(crate) project_seeds: BTreeMap<u64, BTreeSet<u64>>,
     /// MG-1: seed'ы «Сделать функцией», отправленные писателю и ещё не
-    /// подтверждённые (`(image_id, rva)`): reload, прочитанный до их
-    /// записи, не снимает их с живого слота.
-    pub(crate) unacked_seeds: Vec<(u64, u64)>,
+    /// подтверждённые: reload, прочитанный до их записи, не снимает их с
+    /// живого слота. MG-4: по номеру правки, как `unacked_renames`.
+    pub(crate) unacked_seeds: Vec<UnackedSeed>,
     /// MG-1: номер множества seed'ов для `Job::ApplySeeds::rev` (растёт).
     seed_rev: u64,
     /// Номер следующей правки, уходящей писателю (растёт всю сессию).
@@ -655,13 +655,18 @@ impl App {
             self.request_missing();
         }
         self.paint_backdrop(ui);
-        match self.phase {
+        let action = match self.phase {
             Phase::Splash => {
                 self.splash(ui);
                 None
             }
             Phase::Main => self.main(ui),
-        }
+        };
+        // MG-4 (спек MG §6.3): правки пользователя этого кадра (имя,
+        // комментарий, «Сделать функцией») — агенту сразу, а не со следующим
+        // кадром, которого у неподвижного окна может долго не быть.
+        self.publish_agent_frame();
+        action
     }
 
     /// Тайлинговый фон-канвас пака под всем окном. Загружается лениво в
@@ -2741,25 +2746,44 @@ impl App {
             self.toasts.push_info(loc.t(Key::MakeFunctionNotCode));
             return;
         }
-        let base = match self.view.image_base(image_id) {
-            Some(b) => b,
-            None => return,
-        };
+        let _ = self.write_user_function(project, image_id, addr, false);
+    }
+
+    /// Запись «Сделать функцией» — общий путь пользователя (P) и агента
+    /// (MG-4, `make_function`): оптимистичная строка, seed писателю
+    /// (`Job::MakeFunction` с номером правки), всё множество seed'ов —
+    /// живому слоту. Строка с этим адресом уже есть — пользователю ничего
+    /// (P дважды — no-op), агенту (`always`) seed пишется всё равно: у
+    /// отдельного сервера `make_function` найденной обходом функции — новый
+    /// seed. Возвращает номер правки, если задание ушло писателю, и `rev`
+    /// множества seed'ов, ушедшего живому слоту.
+    pub(crate) fn write_user_function(
+        &mut self,
+        project: PathBuf,
+        image_id: u64,
+        addr: u64,
+        always: bool,
+    ) -> Option<(u64, Option<u64>)> {
+        let base = self.view.image_base(image_id)?;
         let rva = crate::view::rva_of(addr, base);
-        if !self.view.add_user_function_row(image_id, addr) {
+        let row_added = self.view.add_user_function_row(image_id, addr);
+        if row_added {
+            // Новое имя `sub_ADDR`: листинг (и вызовы этого адреса в других
+            // чанках) пересобирается; чанк под адресом просится сразу (UI-V-10).
+            self.names_changed(image_id);
+            self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
+        } else if !always {
             tracing::debug!(image_id, addr, "make function: row already present");
-            return;
+            return None;
         }
-        // Новое имя `sub_ADDR`: листинг (и вызовы этого адреса в других
-        // чанках) пересобирается; чанк под адресом просится сразу (UI-V-10).
-        self.names_changed(image_id);
-        self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
-        self.send_job(Job::MakeFunction { project, image_id, rva });
+        let ticket = self.next_ticket();
+        self.send_job(Job::MakeFunction { project, image_id, rva, ticket });
         // MG-1: и живому слоту — без переоткрытия образа (барьер записи пула;
         // discovery идёт — seed ждёт её конца).
         self.project_seeds.entry(image_id).or_default().insert(rva);
-        self.unacked_seeds.push((image_id, rva));
-        self.push_seeds(image_id);
+        self.unacked_seeds.push(UnackedSeed { ticket, image_id, rva, row_added });
+        let rev = self.push_seeds(image_id);
+        Some((ticket, rev))
     }
 
     /// Rollback оптимистичного `add_user_function_row` — вызывается из
@@ -2789,18 +2813,72 @@ impl App {
     /// overlay; всё, что показывает имена, — заново (версия имён, RV-H H3);
     /// образ проекта — в `.vectre` через воркер, scratch — только в сессии.
     pub(crate) fn apply_rename(&mut self, image_id: u64, rva: u64, name: String) {
-        if !self.view.rename_function(image_id, rva, &name) {
+        if self.view.row_index(image_id, rva).is_none() {
             return;
         }
-        self.names_changed(image_id);
+        let _ = self.write_rename(image_id, rva, name);
+    }
+
+    /// Запись имени функции — общий путь пользователя (F2, `N`) и агента
+    /// (MG-4, `rename`): overlay и строка вида, версия имён, образ проекта —
+    /// писателю с номером правки (его и возвращает), scratch — только в
+    /// сессии. Пустое `name` снимает overlay (агент; у пользователя пустое
+    /// имя не доходит). Строки может ещё не быть — overlay ляжет на неё.
+    pub(crate) fn write_rename(&mut self, image_id: u64, rva: u64, name: String) -> Option<u64> {
+        let name = name.trim().to_owned();
+        // Имя сменилось — версия имён образа выросла (снимки, перекрёстки, C
+        // перепечатываются), чанки листинга пересобираются.
+        if self.view.set_function_name(image_id, rva, &name) {
+            self.names_changed(image_id);
+        }
         match self.annotation_project(image_id) {
             Some(project) => {
                 let ticket = self.next_ticket();
                 self.unacked_renames.push(Unacked { ticket, image_id, rva, text: name.clone() });
                 self.send_job(Job::RenameFunction { project, image_id, rva, name, ticket });
+                Some(ticket)
             }
-            None => self.view.set_status(Some(crate::view::ViewStatus::RenameSessionOnly)),
+            None => {
+                self.view.set_status(Some(crate::view::ViewStatus::RenameSessionOnly));
+                None
+            }
         }
+    }
+
+    /// Запись комментария — общий путь листинга и агента (MG-4,
+    /// `set_comment`): вид (строка чанка — сразу), образ проекта — писателю с
+    /// номером правки (его и возвращает), scratch — только в сессии. Пустой
+    /// `text` снимает комментарий. Вид не изменился — писателю ничего, если
+    /// не `always` (агент: у отдельного сервера каждая запись — строка
+    /// журнала проекта).
+    pub(crate) fn apply_comment(
+        &mut self,
+        image_id: u64,
+        addr: u64,
+        text: &str,
+        always: bool,
+    ) -> Option<u64> {
+        let text = text.trim().to_owned();
+        if self.view.set_comment(image_id, addr, &text) {
+            // Комментарий применён in-memory; в чанке документа — тоже, с
+            // немедленным бампом `version()`, иначе кэш строк виджета покажет
+            // старый текст до прихода нового чанка.
+            if let Some(doc) = self.docs.get_mut(&image_id) {
+                doc.patch_line_comment(addr, &text);
+            }
+            self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
+        } else if !always {
+            return None;
+        }
+        // B9a: сохраняем в проект, если образ — его (scratch — только в
+        // сессии, RV-H H3). Ключ — из VA и базы образа.
+        let project = self.annotation_project(image_id)?;
+        let base = self.view.image_base(image_id)?;
+        let rva = crate::view::rva_of(addr, base);
+        let ticket = self.next_ticket();
+        self.unacked_comments.push(Unacked { ticket, image_id, rva, text: text.clone() });
+        self.send_job(Job::SetComment { project, image_id, rva, text, ticket });
+        Some(ticket)
     }
 
     fn show_rename(&mut self, ui: &mut Ui) {
@@ -4025,7 +4103,10 @@ impl App {
                     }
                 }
             }
-            Msg::FunctionIndexSaved { .. } | Msg::Renamed { .. } | Msg::CommentSet { .. } => {
+            Msg::FunctionIndexSaved { .. }
+            | Msg::Renamed { .. }
+            | Msg::CommentSet { .. }
+            | Msg::UserFunctionAdded { .. } => {
                 // Разобраны в `handle_write_result`.
             }
             Msg::ImageClosed { image_id } => {
@@ -4131,32 +4212,16 @@ impl App {
                 self.on_listing_chunk(image_id, key, generation, lines, arrows);
             }
 
-            Msg::UserFunctionAdded { image_id, rva, result } => {
-                // B9b: результат `Job::MakeFunction`. UI уже добавил
-                // оптимистичный FunctionRow в момент отправки. Здесь —
-                // только toast на ошибке (и rollback строки) или тихий
-                // ok. Ok(false) значит «уже был помечен» — тоже без
-                // toast'а (это могло произойти, если пользователь
-                // дважды нажал P на одном адресе).
-                match result {
-                    Ok(true) => tracing::debug!(image_id, rva, "user function seed persisted"),
-                    Ok(false) => {
-                        tracing::debug!(image_id, rva, "user function seed already existed");
+            Msg::SeedsApplied { image_id, rev, outcome } => {
+                // MG-4: `make_function` агента ждёт своего seed'а во входе слота.
+                self.agent_seeds_applied(image_id, rev, &outcome);
+                match outcome {
+                    SeedsOutcome::Failed(err) => {
+                        tracing::warn!(image_id, %err, "user function seeds not applied to the live image");
                     }
-                    Err(err) => {
-                        // Тост уже показал `handle_write_result`; здесь —
-                        // откат оптимистичной строки открытой вкладки.
-                        tracing::debug!(image_id, rva, %err, "rolling back the optimistic row");
-                        self.rollback_user_function(image_id, rva);
-                    }
+                    outcome => tracing::debug!(image_id, rev, ?outcome, "live seeds"),
                 }
             }
-            Msg::SeedsApplied { image_id, outcome } => match outcome {
-                SeedsOutcome::Failed(err) => {
-                    tracing::warn!(image_id, %err, "user function seeds not applied to the live image");
-                }
-                outcome => tracing::debug!(image_id, ?outcome, "live seeds"),
-            },
             Msg::FunctionsDelta { image_id, added, removed } => {
                 // MG-1: функции живого слота после записи seed'ов — строки,
                 // карта имён, листинг (заголовки новых функций).
@@ -4223,6 +4288,8 @@ impl App {
             }
             Msg::Renamed { image_id, rva, result, ticket } => {
                 self.unacked_renames.retain(|u| u.ticket != ticket);
+                // MG-4: запись агента — ответ ему по подтверждению писателя.
+                self.agent_write_acked(ticket, result.clone().map(|()| true));
                 // D3-C1/D4-D3: in-memory rename применён, а на диск не
                 // записалось — без тоста старое имя вернулось бы молча.
                 if let Err(err) = result {
@@ -4233,28 +4300,41 @@ impl App {
             }
             Msg::CommentSet { image_id, rva, result, ticket } => {
                 self.unacked_comments.retain(|u| u.ticket != ticket);
+                self.agent_write_acked(ticket, result.clone().map(|()| true));
                 if let Err(err) = result {
                     tracing::warn!(image_id, rva, %err, "comment not saved to the project");
                     self.toasts.push_warn(loc.t(Key::CommentNotSaved).replace("{err}", &err));
                 }
                 None
             }
-            Msg::UserFunctionAdded { image_id, rva, result } => {
+            Msg::UserFunctionAdded { image_id, rva, result, ticket } => {
                 // MG-1: страж снимается и у закрытой вкладки (ответ до
                 // `handle_msg` не дойдёт).
-                if let Some(i) = self.unacked_seeds.iter().position(|u| *u == (image_id, rva)) {
-                    self.unacked_seeds.remove(i);
-                }
-                if let Err(err) = &result {
-                    tracing::warn!(image_id, rva, %err, "user function seed not saved to the project");
-                    self.toasts.push_warn(loc.t(Key::MakeFunctionNotSaved).replace("{err}", err));
-                    // Живой слот получил seed заранее — снять и там.
-                    if let Some(seeds) = self.project_seeds.get_mut(&image_id) {
-                        seeds.remove(&rva);
+                let guard = self.unacked_seeds.iter().position(|u| u.ticket == ticket);
+                let row_added = guard.is_some_and(|i| self.unacked_seeds.remove(i).row_added);
+                self.agent_write_acked(ticket, result.clone());
+                match &result {
+                    Ok(true) => tracing::debug!(image_id, rva, "user function seed persisted"),
+                    Ok(false) => {
+                        tracing::debug!(image_id, rva, "user function seed already existed")
                     }
-                    self.push_seeds(image_id);
+                    Err(err) => {
+                        tracing::warn!(image_id, rva, %err, "user function seed not saved to the project");
+                        self.toasts
+                            .push_warn(loc.t(Key::MakeFunctionNotSaved).replace("{err}", err));
+                        // Живой слот получил seed заранее — снять и там; строку
+                        // открытой вкладки — только если её добавила эта правка
+                        // (найденная обходом функция остаётся).
+                        if let Some(seeds) = self.project_seeds.get_mut(&image_id) {
+                            seeds.remove(&rva);
+                        }
+                        self.push_seeds(image_id);
+                        if row_added && self.tab_open(image_id) {
+                            self.rollback_user_function(image_id, rva);
+                        }
+                    }
                 }
-                Some(Msg::UserFunctionAdded { image_id, rva, result })
+                None
             }
             other => Some(other),
         }
@@ -4300,8 +4380,8 @@ impl App {
     /// может остаться найденной обходом (её вызывает другая).
     fn apply_seeds_reload(&mut self, user_functions: BTreeMap<u64, Vec<u64>>) {
         let mut disk = seeds_by_image(user_functions);
-        for &(image_id, rva) in &self.unacked_seeds {
-            disk.entry(image_id).or_default().insert(rva);
+        for u in &self.unacked_seeds {
+            disk.entry(u.image_id).or_default().insert(u.rva);
         }
         let mut images: BTreeSet<u64> = disk.keys().copied().collect();
         images.extend(self.project_seeds.keys().copied());
@@ -4337,9 +4417,9 @@ impl App {
     /// — живому слоту его вкладки (`Job::ApplySeeds`, барьер записи пула).
     /// Scratch-вкладка и закрытая — ничего: у первой seed'ов нет, вторая
     /// прочитает их из `.vectre` при открытии.
-    fn push_seeds(&mut self, image_id: u64) {
+    fn push_seeds(&mut self, image_id: u64) -> Option<u64> {
         if self.annotation_project(image_id).is_none() || !self.tab_open(image_id) {
-            return;
+            return None;
         }
         let seeds: Arc<[u64]> = self
             .project_seeds
@@ -4348,6 +4428,7 @@ impl App {
         self.seed_rev += 1;
         let rev = self.seed_rev;
         self.send_job(Job::ApplySeeds { image_id, rev, seeds });
+        Some(rev)
     }
 
     /// UI-V-2 / UI-C-9 (аудит 2026-09-23): применить overlay и комментарии,
@@ -4614,6 +4695,9 @@ impl App {
     /// The live watcher is not touched here (UI-C-1): the caller drops or
     /// re-arms it for the project that is now current.
     fn forget_project_state(&mut self) {
+        // MG-4: запись агента в образ уходящего проекта — «the project
+        // changed in the GUI», а не «closed».
+        self.note_project_change();
         let mut ids: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
         ids.extend(self.view.images().iter().map(|img| img.image_id));
         ids.extend(self.image_epoch.keys().copied());
@@ -5029,6 +5113,20 @@ pub(crate) struct Unacked {
     pub image_id: u64,
     pub rva: u64,
     pub text: String,
+}
+
+/// MG-1 / MG-4: seed «Сделать функцией», отправленный писателю и ещё не
+/// подтверждённый им.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnackedSeed {
+    /// Номер правки: писатель возвращает его в `Msg::UserFunctionAdded`.
+    pub ticket: u64,
+    pub image_id: u64,
+    pub rva: u64,
+    /// Строка Функций добавлена этой правкой (оптимистично): отказ писателя
+    /// снимает её. Строка, которая была и до неё (функция найдена обходом,
+    /// агент пометил её seed'ом), остаётся.
+    pub row_added: bool,
 }
 
 /// Диалог переименования: какая функция и что набрано.
@@ -9094,10 +9192,12 @@ mod tests {
         app.make_function_here(id, 0x1400_2000);
         assert!(app.doc_requested.contains(&(id, key)), "the chunk is asked again");
         app.doc_requested.clear();
+        let ticket = app.unacked_seeds[0].ticket;
         app.handle_msg(Msg::UserFunctionAdded {
             image_id: id,
             rva: 0x2000,
             result: Err("x".into()),
+            ticket,
         });
         assert!(app.doc_requested.contains(&(id, key)), "the rollback refreshes it too");
     }
@@ -9127,10 +9227,12 @@ mod tests {
             1
         );
         let toast_count_before = app.toasts.len();
+        let ticket = app.unacked_seeds[0].ticket;
         app.handle_msg(Msg::UserFunctionAdded {
             image_id: id,
             rva: 0x2000,
             result: Err("disk write failed".into()),
+            ticket,
         });
         // Строка снята обратно.
         let n_after = match app.view.functions_of(id).expect("rows") {

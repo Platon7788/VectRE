@@ -220,6 +220,8 @@ pub enum Key {
     SettingsMcpRegenerate,
     SettingsMcpGuiNoToken,
     SettingsMcpGuiNoTokenWarn,
+    SettingsMcpAgentWritesPaused,
+    SettingsMcpAgentWritesHint,
     SettingsMcpCopyClaude,
     SettingsMcpCopyGuiJson,
     SettingsMcpJsonHint,
@@ -660,6 +662,8 @@ impl Key {
         Self::SettingsMcpRegenerate,
         Self::SettingsMcpGuiNoToken,
         Self::SettingsMcpGuiNoTokenWarn,
+        Self::SettingsMcpAgentWritesPaused,
+        Self::SettingsMcpAgentWritesHint,
         Self::SettingsMcpCopyClaude,
         Self::SettingsMcpCopyGuiJson,
         Self::SettingsMcpJsonHint,
@@ -1114,6 +1118,13 @@ impl Key {
             Self::SettingsMcpGuiNoTokenWarn => (
                 "Без токена любой процесс этого компьютера может читать открытые образы.",
                 "Without a token any process on this computer can read the open samples.",
+            ),
+            Self::SettingsMcpAgentWritesPaused => {
+                ("Пауза записей агента", "Pause the agent's writes")
+            }
+            Self::SettingsMcpAgentWritesHint => (
+                "Имена, комментарии и «Сделать функцией» агента получают отказ; вид и проект не меняются. Действует сразу.",
+                "The agent's renames, comments and \"make function\" are refused; the view and the project stay as they are. Takes effect at once.",
             ),
             Self::SettingsMcpCopyClaude => {
                 ("Копировать команду Claude Code", "Copy the Claude Code command")
@@ -1632,7 +1643,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 386);
+        assert_eq!(Key::ALL.len(), 388);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

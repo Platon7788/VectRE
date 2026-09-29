@@ -198,8 +198,10 @@ pub enum MessageLevel {
 pub enum AgentCmd {
     /// Открыть файл вкладкой (как drop). `path` — канонический путь уже
     /// проверенного локального файла; `shown` — путь, как его дал агент
-    /// (для текстов ошибок, как у `vectre`).
-    Open { path: PathBuf, shown: String },
+    /// (для текстов ошибок, как у `vectre`). `tab` — вкладка этого файла,
+    /// ещё без слота (вкладка проекта ждёт решения об анализе): GUI
+    /// разбирает её, а не открывает второй (MG-4).
+    Open { path: PathBuf, shown: String, tab: Option<TabRef> },
     /// Overlay-имя функции; пустое `name` снимает overlay.
     Rename { tab: TabRef, addr: u64, name: String },
     /// Комментарий по адресу; пустой `text` удаляет.
@@ -229,6 +231,25 @@ pub enum AgentReply {
     Refused(String),
     /// Ошибка аргумента или записи — `invalid_params` с текстом.
     Failed(String),
+    /// Запись не принята: вкладки записи в проекте GUI нет (MG-4, спек
+    /// §6.2, §15) — `invalid_params` текстом отдельного сервера или «no
+    /// such image».
+    Gone(TabGone),
+}
+
+/// Почему запись агента не к чему применить (MG-4): GUI проверяет вкладку
+/// заново на UI-потоке — контекст, по которому судил инструмент, мог
+/// устареть.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabGone {
+    /// Вкладку закрыли в GUI.
+    Closed,
+    /// Вкладку унесла смена проекта в GUI.
+    ProjectChanged,
+    /// В GUI нет проекта.
+    NoProject,
+    /// Вкладка — scratch, не образ проекта.
+    NotInProject,
 }
 
 /// Проект, открытый в GUI.
@@ -533,7 +554,31 @@ impl Gui {
         if let Some((id, slot)) = self.tab_slot(&key, &path) {
             return Ok((id, slot, None));
         }
-        let cmd = AgentCmd::Open { path: key.clone(), shown: path.clone() };
+        // Вкладка этого файла без слота (вкладка проекта ждёт решения об
+        // анализе): её путь — как в проекте или как его бросили, сравнение —
+        // по каноническому пути, с файловой системой, поэтому здесь, а не на
+        // UI-потоке GUI.
+        let slotless: Vec<(TabRef, PathBuf)> = self
+            .link
+            .context()
+            .tabs
+            .iter()
+            .filter(|t| t.image.is_none())
+            .map(|t| (t.tab, t.path.clone()))
+            .collect();
+        let tab = if slotless.is_empty() {
+            None
+        } else {
+            let want = key.clone();
+            tokio::task::spawn_blocking(move || {
+                slotless.into_iter().find_map(|(tab, p)| {
+                    (p == want || canonical_path(&p).is_ok_and(|c| c == want)).then_some(tab)
+                })
+            })
+            .await
+            .map_err(|e| OpenFailure::Internal(e.to_string()))?
+        };
+        let cmd = AgentCmd::Open { path: key.clone(), shown: path.clone(), tab };
         let reply = self.link.command(cmd).await.map_err(|e| OpenFailure::Internal(gone(e)))?;
         match reply {
             AgentReply::Opened { warning, .. } => {
@@ -559,7 +604,7 @@ impl Gui {
                     _ => Err(OpenFailure::Gui(text)),
                 }
             }
-            AgentReply::Done { .. } => {
+            AgentReply::Done { .. } | AgentReply::Gone(_) => {
                 Err(OpenFailure::Internal(format!("{path}: unexpected reply of the GUI to `open`")))
             }
         }
@@ -600,6 +645,16 @@ impl Gui {
             AgentReply::Done { changed } => Ok(changed),
             AgentReply::Refused(text) => Err(ProjectFailure::Refused(text)),
             AgentReply::Failed(text) => Err(ProjectFailure::Gui(text)),
+            AgentReply::Gone(why) => Err(match why {
+                TabGone::Closed => {
+                    ProjectFailure::Gui(NoSuchImage::Closed(gui.id.to_string()).to_string())
+                }
+                TabGone::ProjectChanged => {
+                    ProjectFailure::Gui(NoSuchImage::ProjectChanged(gui.id.to_string()).to_string())
+                }
+                TabGone::NoProject => ProjectFailure::NoProject,
+                TabGone::NotInProject => ProjectFailure::NotInProject { path: slot.path.clone() },
+            }),
             AgentReply::Opened { .. } => {
                 Err(ProjectFailure::Internal("unexpected reply of the GUI to a write".to_owned()))
             }

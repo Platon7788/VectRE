@@ -58,6 +58,16 @@ impl Envelope {
     }
 }
 
+/// Харнесс: команда агента мимо HTTP — с устаревшей вкладкой, в нужный
+/// момент (MG-4: перепроверка вкладки записи на UI-потоке).
+#[cfg(any(test, feature = "test-harness"))]
+impl Envelope {
+    pub(crate) fn for_test(cmd: AgentCmd) -> (Self, oneshot::Receiver<AgentReply>) {
+        let (reply, rx) = oneshot::channel();
+        (Self { cmd, accepted: None, reply }, rx)
+    }
+}
+
 /// Общее у связи и `App`: канал команд, будильник UI, контекст. Живёт с
 /// первого включения хоста до конца `App`; связи ([`UiLink`]) меняются с
 /// каждым запуском хоста.
@@ -171,7 +181,7 @@ mod tests {
     }
 
     fn cmd() -> AgentCmd {
-        AgentCmd::Open { path: PathBuf::from("a.exe"), shown: "a.exe".into() }
+        AgentCmd::Open { path: PathBuf::from("a.exe"), shown: "a.exe".into(), tab: None }
     }
 
     fn runtime() -> tokio::runtime::Runtime {

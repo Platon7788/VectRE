@@ -10,7 +10,7 @@ use vect_theme::Tokens;
 use crate::i18n::{Key, Locale};
 use crate::mcp_host::HostStatus;
 use crate::nav::NavVisibility;
-use crate::settings::model::Settings;
+use crate::settings::model::{Settings, WritePolicy};
 
 /// Window size on first open — one tab of content at a time; the user may
 /// resize it within `MIN_SIZE..=MAX_SIZE`, and the window remembers that.
@@ -374,6 +374,19 @@ fn show_mcp_gui_section(
             .color(tokens.muted.to_color32()),
     );
     ui.add_space(8.0);
+    // MG-4: шлюз записей агента (`App::agent_write`) читает настройку на
+    // каждой записи — перезапуск хоста не нужен.
+    let mut paused = settings.mcp.agent_writes == WritePolicy::Paused;
+    if ui.checkbox(&mut paused, loc.t(Key::SettingsMcpAgentWritesPaused)).changed() {
+        settings.mcp.agent_writes = if paused { WritePolicy::Paused } else { WritePolicy::Direct };
+        changed = true;
+    }
+    ui.label(
+        RichText::new(loc.t(Key::SettingsMcpAgentWritesHint))
+            .font(FontId::proportional(11.0))
+            .color(tokens.muted.to_color32()),
+    );
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let color = match &mcp.status {
@@ -553,6 +566,8 @@ mod tests {
                 settings.mcp.gui = i % 2 == 0;
                 settings.mcp.gui_no_token = i == 3;
                 settings.mcp.gui_token = if i == 1 { String::new() } else { "3f1c".into() };
+                settings.mcp.agent_writes =
+                    if i % 2 == 1 { WritePolicy::Paused } else { WritePolicy::Direct };
                 let mut panel =
                     McpPanel { status: status.clone(), show_token: i == 2, restart: false };
                 ctx.run_ui(egui::RawInput::default(), |ui| {

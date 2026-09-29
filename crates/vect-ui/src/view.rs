@@ -521,6 +521,10 @@ pub struct ViewState {
     nav_stack: Vec<(u64, u64)>,
     nav_index: usize,
     overlay: BTreeMap<(u64, u64), String>,
+    /// MG-4: имена, данные или снятые без строки Функций
+    /// ([`Self::set_function_name`]): пришедшие позже строки свёрнуты без
+    /// них — [`Self::set_functions`] накладывает их сверху.
+    unrowed_names: BTreeSet<(u64, u64)>,
     /// Full decompile requested for a light Ready slot — keep showing light.
     full_upgrade_pending: HashSet<(u64, u64)>,
     snapshots: BTreeMap<(u64, u64), LoadState<FunctionSnapshot>>,
@@ -884,6 +888,8 @@ impl ViewState {
         }
         self.snapshots_light_lru.forget_image(image_id);
         self.full_upgrade_pending.retain(|(id, _)| *id != image_id);
+        // Строки образа уйдут — новые свернут overlay целиком.
+        self.unrowed_names.retain(|(id, _)| *id != image_id);
         // История ◀ ▶ не должна вести на образ, которого нет (или на
         // чужой образ с тем же id после смены проекта).
         let before = self.nav_stack.len();
@@ -1136,6 +1142,37 @@ impl ViewState {
         true
     }
 
+    /// MG-4: имя функции по ключу `rva` — как [`Self::rename_function`], но
+    /// и без строки (агент называет функцию, найденную базой слота, а строки
+    /// ещё не пришли — [`Self::set_functions`] наложит overlay на них), и
+    /// пустое (после `trim`) `name` снимает overlay. `true` — overlay
+    /// изменился; тогда версия имён образа растёт.
+    pub fn set_function_name(&mut self, image_id: u64, rva: u64, name: &str) -> bool {
+        let name = name.trim();
+        let changed = if name.is_empty() {
+            self.overlay.remove(&(image_id, rva)).is_some()
+        } else {
+            self.overlay.insert((image_id, rva), name.to_owned()).as_deref() != Some(name)
+        };
+        let row = match self.functions.get_mut(&image_id) {
+            Some(LoadState::Ready(rows)) => row_index_in(rows, rva).and_then(|i| rows.get_mut(i)),
+            _ => None,
+        };
+        match row {
+            Some(row) => row.set_overlay((!name.is_empty()).then_some(name)),
+            // Строки нет (список ещё идёт, функция найдена базой слота): её
+            // свёрнут без этого имени — `set_functions` наложит его сверху.
+            None => {
+                self.unrowed_names.insert((image_id, rva));
+            }
+        }
+        if changed {
+            self.touch_image_map(image_id);
+            self.touch_functions(image_id);
+        }
+        changed
+    }
+
     pub fn overlay_name(&self, image_id: u64, rva: u64) -> Option<&str> {
         self.overlay.get(&(image_id, rva)).map(String::as_str)
     }
@@ -1319,6 +1356,18 @@ impl ViewState {
         // раз за кадр. Уже отсортированный список сортируется за O(n).
         if !rows.is_sorted_by_key(|r| r.addr) {
             rows.sort_by_key(|r| r.addr);
+        }
+        // MG-4: строки свёрнуты воркером с overlay момента запроса; имя,
+        // данное или снятое без строки (агент пишет, не дожидаясь строк,
+        // [`Self::set_function_name`]), — поверх, когда строка пришла.
+        let lo = (image_id, 0u64);
+        let hi = (image_id, u64::MAX);
+        let unrowed: Vec<u64> = self.unrowed_names.range(lo..=hi).map(|&(_, rva)| rva).collect();
+        for rva in unrowed {
+            if let Some(row) = row_index_in(&rows, rva).and_then(|i| rows.get_mut(i)) {
+                row.set_overlay(self.overlay.get(&(image_id, rva)).map(String::as_str));
+                self.unrowed_names.remove(&(image_id, rva));
+            }
         }
         if self.functions_partial.remove(&image_id) {
             // Отказы, полученные пока образ ещё не был открыт у воркера, — не
@@ -2488,6 +2537,32 @@ mod tests {
         assert_eq!(names(&v), ["CreateFileW", "again"]);
         v.replace_overlay(BTreeMap::new());
         assert_eq!(names(&v), ["CreateFileW", "pdb_name"]);
+    }
+
+    /// MG-4: an agent names (or un-names) a function before its row arrived —
+    /// the rows the worker folded with the older overlay get it on arrival.
+    #[test]
+    fn a_name_given_before_the_rows_lands_on_them() {
+        let base = 0x1_4000_0000;
+        let mut v = ViewState::default();
+        v.push_image(tab(1, base));
+        assert!(v.set_function_name(1, 0x1000, "early"));
+        assert!(!v.set_function_name(1, 0x1000, " early "), "the same name is no change");
+        v.set_overlay_name(1, 0x3000, "stale");
+        assert!(v.set_function_name(1, 0x3000, ""), "a clear is a change");
+        let rows = vec![
+            FunctionRow::folded(base + 0x1000, base, None, Some("plain")),
+            FunctionRow::folded(base + 0x3000, base, Some("stale"), Some("p3")),
+        ];
+        v.set_functions(1, rows, None);
+        let names = |v: &ViewState| -> Vec<String> {
+            ready_rows(v, 1).iter().map(|r| r.name.clone()).collect()
+        };
+        assert_eq!(names(&v), ["early", "p3"]);
+        // With a row: the row itself, no later fix-up.
+        assert!(v.set_function_name(1, 0x1000, ""));
+        assert_eq!(names(&v), ["plain", "p3"]);
+        assert!(v.unrowed_names.is_empty());
     }
 
     /// RV-H H3 (18): a reload compares the pending comments once per image,

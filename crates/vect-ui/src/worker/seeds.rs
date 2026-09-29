@@ -34,8 +34,11 @@ use super::{Job, JobInbox, Msg, Opened, functions_of, slot_for};
 pub enum SeedsOutcome {
     /// Множество записано во вход базы; пересчёт списка поставлен.
     Applied,
-    /// Слот уже держит это множество (или пришло множество старше).
+    /// Слот уже держит это множество.
     Unchanged,
+    /// MG-4: пришло множество младше уже пришедшего — его итог скажет
+    /// ответ старшего (App ждёт по `rev`, «уже держит» тут было бы неправдой).
+    Superseded,
     /// Discovery или пересчёт списка идёт — множество запишется после.
     Deferred,
     /// Образа у пула нет (закрыт или ещё не открыт).
@@ -131,7 +134,7 @@ pub(super) fn apply(
     rev: u64,
     seeds: &[u64],
 ) -> Msg {
-    let reply = |outcome| Msg::SeedsApplied { image_id, outcome };
+    let reply = |outcome| Msg::SeedsApplied { image_id, rev, outcome };
     // Только общие ячейки слота: клон базы на этом потоке барьер ждал бы вечно.
     let Some((state, done)) = slot_for(opened, image_id, epoch)
         .map(|s| (Arc::clone(&s.seeds), Arc::clone(&s.functions_final)))
@@ -141,7 +144,7 @@ pub(super) fn apply(
     let keys = {
         let mut st = lock(&state);
         if rev < st.rev {
-            return reply(SeedsOutcome::Unchanged);
+            return reply(SeedsOutcome::Superseded);
         }
         st.rev = rev;
         st.pending = Some(sorted(seeds));
@@ -456,7 +459,7 @@ mod tests {
         assert_eq!(outcome(apply(&slots, &jobs, 0, 1, rev, &seeds)), SeedsOutcome::Applied);
         assert_eq!(seeds_in_db(&slots, 1), [seed]);
         // Младшее множество, пришедшее позже, старшее не откатывает.
-        assert_eq!(outcome(apply(&slots, &jobs, 0, 1, 0, &[])), SeedsOutcome::Unchanged);
+        assert_eq!(outcome(apply(&slots, &jobs, 0, 1, 0, &[])), SeedsOutcome::Superseded);
         assert_eq!(seeds_in_db(&slots, 1), [seed]);
     }
 
