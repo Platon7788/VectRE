@@ -371,12 +371,15 @@ fn search_name(
         }
     }
     opts.check()?;
+    // F14: экспорт находится по любому имени своего слота (`names()`:
+    // главное, затем псевдонимы — `GetProcAddress` отвечает на каждое);
+    // текст попадания — совпавшее имя.
     for e in parsed.exports_slice() {
         let label = export_search_label(e);
         let text = if m.is_match(&label) {
             label
-        } else if m.is_match(&e.name) {
-            e.name.clone()
+        } else if let Some(name) = e.names().find(|n| m.is_match(n)) {
+            name.to_owned()
         } else {
             continue;
         };

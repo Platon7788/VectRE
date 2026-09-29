@@ -62,3 +62,28 @@ fn search_name_data_export_has_no_containing_function() {
     assert_eq!(hit.addr, va);
     assert_eq!(hit.func, None);
 }
+
+/// F14 (rdex 14): слот с двумя именами. Функция называется главным (первым
+/// по таблице имён) именем, а поиск по имени находит тот же адрес и по
+/// псевдониму — текстом попадания служит сам псевдоним.
+#[test]
+fn search_name_finds_a_slot_by_its_alias_and_the_function_keeps_the_primary() {
+    let file = pe_fixture::x64()
+        .with_exports(vec![pe_fixture::Export { name: "Alpha", rva: pe_fixture::TEXT_RVA }])
+        .with_export_alias(0, "Beta")
+        .build();
+    let (db, img) = vect_db::open(&file).expect("open fixture");
+    let va = img.parsed(&db).base() + u64::from(pe_fixture::TEXT_RVA);
+    let names = vect_db::plain_function_names(&db, img, &[va]);
+    assert_eq!(names.get(&va).map(String::as_str), Some("Alpha"));
+    for query in ["Beta", "Alpha"] {
+        let hits = name_hits(&file, query);
+        let hit = hits
+            .iter()
+            .find(|h| h.kind == vect_db::HitKind::Export)
+            .unwrap_or_else(|| panic!("{query}: {hits:?}"));
+        assert_eq!(hit.addr, va, "{query}: {hits:?}");
+        assert_eq!(hit.preview, query);
+        assert_eq!(hit.func, Some(va));
+    }
+}
