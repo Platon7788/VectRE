@@ -729,7 +729,7 @@ git subtree add --prefix=crates/remu64-src https://github.com/Platon7788/r-emu.g
 | форматы образов | `object` (`read_core,pe,std`) | 0.40.0 |
 | PE/импорты/экспорты/релокации/дампы | `rdex` (path) | — |
 | PDB: имена **и типы** | `pdb2` | 0.10.2 |
-| демангл MSVC / Rust | `msvc-demangler` · `rustc-demangle` | 0.11.0 · 0.1.28 |
+| демангл MSVC / Itanium / Rust | через `rdex::facts::any` (R10, R18): `rdex-undname` (стиль dbghelp, UND-1) · `cpp_demangle` · `rustc-demangle` | 0.1.0 · 0.5.1 · 0.1.28 |
 | mmap | `memmap2` | 0.9.11 |
 | **Дизассемблер и IR** | | |
 | декодер (тот же, что в remu64) | `iced-x86` | 1.21.0 |

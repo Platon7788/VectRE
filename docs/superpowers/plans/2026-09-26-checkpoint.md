@@ -1108,3 +1108,43 @@ MCP, `--prof`, политика копирования хвостов струк
   в плане, раздел «MG-1 — итог»; ручная проверка владельцем — там же.
   Гейты `incremental_gate`, `corpus_gate`, `mirror_test` — PASS.
   **Дальше:** MG-2.
+
+## UND-1 — демангер rdex `rdex-undname` (сделано 2026-09-29, ветка `stage-und-1`)
+
+rdex заменил `msvc-demangler` на `rdex-undname` (df142509, стиль dbghelp
+`UnDecorateSymbolName(UNDNAME_COMPLETE)` без ` __ptr64`; `FACTS_VERSION`
+11, сигнатуры те же; 33% MSVC-имён и 9,7% имён классов `.?A` пишутся иначе,
+adjustor thunk-и несут сдвиг). Что в VectRE зависит от демангленного текста:
+- `vect_db::demangle` (`rdex::facts::any`) — только показ: подсказки и
+  комментарии листинга (`data_items`: строки-имена, структуры rdex
+  `const Foo::`vftable'`, класс `TypeDescriptor`). Ничего не хранит, ключом
+  не служит. Новый тест `demangle_speaks_dbghelp_and_keeps_adjustor_thunks_apart`
+  прибивает написание (`adjustor{8}`/`adjustor{16}` — два имени,
+  `` `scalar deleting destructor' ``, `,` и `> >`, `__unaligned`).
+- Имена rdex (`rdex_names` → `plain_function_names` / `fold_names`):
+  слоты vftable `Класс::vftable[N]` несут демангленный класс — считаются
+  живыми запросами, не сохраняются. Сохранённый индекс функций `.vectre`
+  хранит имена строк, но с RV-H H3 берёт из него только адреса и заново
+  сворачивает имена (`cached_rows`) — новая версия штампа не нужна; тест
+  кэша теперь кладёт строку со старым написанием без overlay и ждёт живое имя.
+  `discovery_facts` демангленного текста не содержит (записано в докстринге;
+  когда туда войдёт `FunctionMap::fingerprint`, смена написания один раз
+  пересчитает индекс).
+- `FunctionMap::fingerprint` нигде не хранится и не сверяется с эталоном
+  (только сверка «запрос = прямой вызов» в одном процессе,
+  `facts_query_test`). Отпечатки FID-1 (`vect-analysis::fingerprint`) берут
+  имена импортов (сырые), не демангл. Поиск, `Ctrl+G` (`DataNames` — по
+  mangled `??_7…`), overlay (по RVA), sigdb (в VectRE нет) — от написания не
+  зависят. Хранилищ с ключом по демангленному тексту нет — переводить на
+  mangled нечего.
+- Эталоны: `rdex_parity.recorded` (заголовок, семена, границы, экспорты,
+  импорты, диагностика, секции) и `structure_size.recorded` (имена PDB)
+  демангленного текста не содержат; перезаписи не понадобилось.
+- Документы: строка демангера в `2026-09-10-vectre-architecture-design.md`,
+  бриф Grok (ключ сигнатур — mangled).
+
+Ворота по одному (release): corpus, oracle_mode64/32, structure, high,
+out_of_ssa, frame, signature, oracle3, incremental, memory, mirror_test,
+ssa_census_test, rdex_parity — все PASS, ничего не пересоздано, пороги не
+тронуты. `cargo xtask check` — PASS. Запросов в rdex нет: проверенные ответы
+совпали с dbghelp.

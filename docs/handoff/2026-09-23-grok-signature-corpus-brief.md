@@ -87,7 +87,8 @@ VectRE (как FLIRT/Lumina в IDA и FunctionID/BSim в Ghidra) давал им
     (`IMAGE_REL_AMD64_REL32`, `ADDR64`, `IMAGE_REL_I386_DIR32`, `REL32`, …),
     целевой символ (имя) и признак «цель — функция / данные / импорт»;
   - `callees` — имена функций, на которые есть релокации call/jmp;
-  - имя mangled + demangled (MSVC — `undname`/`msvc-demangler`,
+  - имя mangled + demangled (MSVC — `undname` в стиле dbghelp, как `rdex-undname`;
+    ключ — mangled: демангленный текст менялся со сменой демангера, UND-1;
     Itanium — `cpp_demangle`, Rust — `rustc-demangle`);
   - происхождение: библиотека, версия, объектный файл, секция.
 - Инструменты на выбор (главное — воспроизводимость): Rust-крейт `object`,
