@@ -965,7 +965,7 @@ impl VectServer {
 
     #[tool(
         name = "exports",
-        description = "Экспорты образа: имя, адрес и ординал",
+        description = "Экспорты образа: имя, адрес и ординал; у слота с несколькими именами — главное (первое по таблице имён) и `aliases`",
         output_schema = schema_for_type::<ExportsOut>()
     )]
     async fn exports(
@@ -981,11 +981,20 @@ impl VectServer {
                     .parsed(db)
                     .exports_slice()
                     .iter()
-                    .map(|e| ExportOut { name: e.name.clone(), addr: e.addr, ordinal: e.ordinal })
+                    .map(|e| ExportOut {
+                        name: e.name.clone(),
+                        aliases: e.aliases.clone(),
+                        addr: e.addr,
+                        ordinal: e.ordinal,
+                    })
                     .collect();
                 let mut text = format!("{path}: {} exports\n", exports.len());
                 for e in &exports {
-                    let _ = writeln!(text, "  {:#018x}  {}", e.addr, e.name);
+                    let _ = write!(text, "  {:#018x}  {}", e.addr, e.name);
+                    if !e.aliases.is_empty() {
+                        let _ = write!(text, " (aliases: {})", e.aliases.join(", "));
+                    }
+                    text.push('\n');
                 }
                 (text, ExportsOut { exports })
             })

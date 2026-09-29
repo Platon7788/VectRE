@@ -312,7 +312,13 @@ pub struct EntryOut {
 /// Экспорт образа.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ExportOut {
+    /// Главное имя слота — первое в порядке таблицы имён; им же называется
+    /// функция. Безымянный слот — `ord_N`.
     pub name: String,
+    /// Остальные имена того же слота в порядке таблицы имён (F14): поиск
+    /// `search` находит адрес и по ним. Нет — поля нет.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     pub addr: u64,
     pub ordinal: u16,
 }

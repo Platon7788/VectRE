@@ -6,6 +6,8 @@
 mod common;
 #[path = "../../vect-image/tests/common/minidump.rs"]
 mod minidump;
+#[path = "../../vect-db/tests/helpers/pe_fixture.rs"]
+mod pe_fixture;
 
 use common::{call, entry, open, start, text, try_call};
 use rmcp::ServiceError;
@@ -983,4 +985,41 @@ async fn an_image_ending_past_the_address_space_is_refused_with_the_geometry_nam
     assert!(msg.contains("runs past the end of the address space"), "{msg}");
     let empty = call(&live, "images", serde_json::json!({})).await;
     assert_eq!(text(&empty), "no images open\n");
+}
+
+/// F14 (rdex 14): слот экспорта с двумя именами. `exports` отдаёт главное
+/// имя (первое по таблице имён) и `aliases`, `function` называет функцию
+/// главным, а `search` по имени находит тот же адрес и по псевдониму.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slot_named_twice_is_found_by_its_alias_and_named_by_its_primary() {
+    let pe = pe_fixture::x64()
+        .with_exports(vec![pe_fixture::Export { name: "Alpha", rva: pe_fixture::TEXT_RVA }])
+        .with_export_alias(0, "Beta")
+        .build();
+    let va = pe_fixture::PREFERRED_BASE_64 + u64::from(pe_fixture::TEXT_RVA);
+    let live = start().await;
+    let file = std::env::temp_dir().join("vect-mcp-tools-aliased-export.dll");
+    std::fs::write(&file, &pe).unwrap();
+    let opened = call(&live, "open", serde_json::json!({ "path": file })).await;
+    let _ = std::fs::remove_file(&file);
+    let image = opened.structured_content.unwrap()["image"].clone();
+
+    let got = call(&live, "exports", serde_json::json!({ "image": image })).await;
+    assert!(text(&got).contains("  Alpha (aliases: Beta)\n"), "{}", text(&got));
+    let exports = got.structured_content.unwrap()["exports"].clone();
+    assert_eq!(
+        exports,
+        serde_json::json!([{ "name": "Alpha", "aliases": ["Beta"], "addr": va, "ordinal": 1 }])
+    );
+
+    let args = serde_json::json!({ "image": image, "addr": va });
+    let f = call(&live, "function", args).await.structured_content.unwrap();
+    assert_eq!(f["name"], "Alpha", "{f}");
+
+    for query in ["Beta", "Alpha"] {
+        let args = serde_json::json!({ "image": image, "mode": "name", "query": query });
+        let s = call(&live, "search", args).await.structured_content.unwrap();
+        let items = s["items"].as_array().unwrap();
+        assert!(items.iter().any(|h| h["addr"] == va && h["preview"] == query), "{query}: {s}");
+    }
 }

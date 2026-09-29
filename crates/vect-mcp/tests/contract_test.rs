@@ -17,6 +17,8 @@
 //! «инструмент → где его содержимое»; инструмент без строки в ней — провал.
 
 mod common;
+#[path = "../../vect-db/tests/helpers/pe_fixture.rs"]
+mod pe_fixture;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -283,6 +285,27 @@ async fn checked(
     structured
 }
 
+/// F14: `exports` с полем `aliases` — у образов корпуса псевдонимов нет, и
+/// поле в ответ не попадает; здесь — фикстура, у которой слот назван дважды,
+/// и ответ с `aliases` сверяется со схемой.
+async fn aliased_exports(
+    live: &Live,
+    schemas: &Map<String, Value>,
+    seen: &mut BTreeSet<&'static str>,
+) {
+    let pe = pe_fixture::x64()
+        .with_exports(vec![pe_fixture::Export { name: "Alpha", rva: pe_fixture::TEXT_RVA }])
+        .with_export_alias(0, "Beta")
+        .build();
+    let file = std::env::temp_dir().join("vect-mcp-contract-aliased-export.dll");
+    std::fs::write(&file, &pe).unwrap();
+    let opened = checked(live, schemas, seen, "open", json!({ "path": file })).await;
+    let _ = std::fs::remove_file(&file);
+    let exports =
+        checked(live, schemas, seen, "exports", json!({ "image": opened["image"] })).await;
+    assert_eq!(exports["exports"][0]["aliases"], json!(["Beta"]), "{exports}");
+}
+
 /// Весь набор инструментов на одном образе корпуса.
 async fn exercise(
     live: &Live,
@@ -434,6 +457,7 @@ async fn every_tool_answers_a_corpus_image_within_its_output_schema() {
     let mut seen = BTreeSet::new();
     exercise(&live, &schemas, &mut seen, &x64, "x64").await;
     exercise(&live, &schemas, &mut seen, &x86, "x86").await;
+    aliased_exports(&live, &schemas, &mut seen).await;
 
     // Строка таблицы содержимого есть у каждого инструмента списка (а не
     // только у вызванных) — и в схеме каждого `Text`-инструмента есть `text`.
