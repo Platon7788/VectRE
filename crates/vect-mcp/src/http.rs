@@ -63,7 +63,7 @@ pub fn router(server: VectServer, cfg: HttpConfig) -> Router {
 /// Годится ли строка в токен: не пустая, без пробелов и управляющих
 /// символов (RV-H 35). Пустой токен прежде выключал проверку тихо:
 /// `Authorization: Bearer ` совпадал с ним. Пробел в начале
-/// [`bearer_token`] срезает — токен с пробелами не предъявить. Текст
+/// `bearer_token` срезает — токен с пробелами не предъявить. Текст
 /// ошибки — для `--token`.
 pub fn check_token(token: &str) -> Result<(), String> {
     if token.is_empty() {

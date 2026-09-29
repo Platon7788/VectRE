@@ -14,8 +14,8 @@
 //! `internal_error`.
 //!
 //! Переписи (`census`, `ssa_census`) идут по функциям и между функциями
-//! смотрят на токен запроса — тем же ходом ([`census_walk`],
-//! [`ssa_census_walk`]) их считают задачи из [`crate::tasks`]. Записи —
+//! смотрят на токен запроса — тем же ходом (`census_walk`,
+//! `ssa_census_walk`) их считают задачи из [`crate::tasks`]. Записи —
 //! `patch` (база сервера: [`ImageSlot::patch`] в `spawn_blocking`, ошибка
 //! ядра — `invalid_params`) и `rename` / `set_comment` / `make_function`
 //! (проект: асинхронный API [`crate::Workspace`] — у отдельного сервера
@@ -458,11 +458,10 @@ impl VectServer {
         self.ws.resolve(&ImageId(image.to_owned())).map_err(invalid)
     }
 
-    /// Что останавливает обход обычного инструмента: токен запроса `ct` или
-    /// остановка сервера.
-    /// Overlay имён образа из открытого проекта (и его seed'ы во входе базы)
-    /// — в блокирующем потоке: redb и `stat` файла не идут на исполнитель.
-    /// `None` — проекта нет.
+    /// Overlay имён образа из открытого проекта (и его seed'ы во входе базы
+    /// отдельного сервера — в блокирующем потоке: redb и `stat` файла не идут
+    /// на исполнитель; у GUI-хоста — overlay вкладки, как на экране). `None` —
+    /// проекта нет.
     async fn overlay_of(
         &self,
         slot: &Arc<ImageSlot>,
@@ -521,6 +520,8 @@ impl VectServer {
         Ok(refusal.map(refused))
     }
 
+    /// Что останавливает обход обычного инструмента: токен запроса `ct` или
+    /// остановка сервера.
     fn stop_with(&self, ct: &CancellationToken) -> Stop {
         Stop::any_of([ct.clone(), self.shutdown.clone()])
     }
