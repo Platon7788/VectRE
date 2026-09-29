@@ -3,7 +3,7 @@ use std::path::Path;
 
 use rdex::facts::{
     ByteSource as _, Chunk, FunctionMap, GapKind, MAX_IMAGE_SIZE, ModuleInfo, ParsedImage, PeImage,
-    PeLoadError, PeRttiError, Stretch, TypeInfo, is_cancelled, read_pe_exports_from_memory,
+    PeLoadError, PeRttiError, TypeInfo, is_cancelled, read_pe_exports_from_memory,
     recover_types_from_memory_with, recover_types_with,
 };
 
@@ -932,16 +932,14 @@ impl Image {
                 let mut at = addr;
                 while at < end {
                     let Some(run) = d.bytes_from(at) else {
-                        // Дырка: где начнётся следующий захваченный диапазон,
-                        // память дампа знает без чтения (`stretch_at`, rdex 12).
-                        match d.memory().stretch_at(at) {
-                            Stretch::Absent { end: next } | Stretch::Zero { end: next }
-                                if next > at =>
-                            {
+                        // Дырка: где начнутся байты, дамп знает без чтения
+                        // (`DumpImage::next_held_after`, F12b).
+                        match d.next_held_after(at) {
+                            Some(next) => {
                                 at = next;
                                 continue;
                             }
-                            _ => break,
+                            None => break,
                         }
                     };
                     let take = run.len().min(usize::try_from(end - at).unwrap_or(usize::MAX));

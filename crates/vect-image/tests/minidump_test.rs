@@ -799,6 +799,12 @@ fn a_dump_knows_its_stretches_without_reading_pages() {
     assert_eq!(memory.stretch_at(second + PAYLOAD.len() as u64), Stretch::Absent { end: u64::MAX });
 
     let image = Image::open_path(&file.0).expect("the same dump as an image");
+    // F12b: у модуля нет страницы заголовков — образ читает дамп видом с
+    // образами с диска, а тот на всё, чего дамп не держит, отвечает
+    // `Unknown` («читай сам»). Дыра всё равно перепрыгивается — по памяти
+    // дампа, без чтения страниц; прежде обход вставал на ней, и второй
+    // отрезок терялся.
+    assert_eq!(image.dump_meta().expect("a dump").headerless_modules.len(), 1);
     let stretches = image.stretches(PAYLOAD_ADDR, 0x4000);
     let got: Vec<(u64, &[u8], u64)> =
         stretches.iter().map(|s| (s.addr, &s.bytes[..], s.zero_after)).collect();

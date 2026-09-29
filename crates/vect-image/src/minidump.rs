@@ -215,6 +215,9 @@ pub(crate) struct DumpImage {
     /// Регионы без права записи, чьи права известны (не угаданы), по
     /// возрастанию: [`crate::Image::is_read_only`].
     pub(crate) read_only: Vec<(u64, u64)>,
+    /// Куски образов с диска, которые отдаёт `with_disk` (EXT-1), по
+    /// возрастанию, не пересекаются: где за дырой дампа начнутся байты.
+    disk_pieces: Vec<(u64, u64)>,
 }
 
 impl DumpImage {
@@ -249,6 +252,26 @@ impl DumpImage {
         let region = self.memory().find_region(addr)?;
         let off = usize::try_from(addr.checked_sub(region.address)?).ok()?;
         region.data.get(off..)
+    }
+
+    /// Где после `addr`, который образ не держит (`bytes_from` — `None`),
+    /// начнутся байты: следующий захваченный диапазон (память дампа знает
+    /// без чтения — `stretch_at`, rdex 12) или кусок образа с диска, что
+    /// раньше. `None` — дальше ничего.
+    ///
+    /// F12b: вид с образами с диска (`with_disk`) отвечает `Unknown` на всё,
+    /// чего дамп не держит («читай сам»), — у дампа с модулем без страницы
+    /// заголовков (`MiniDumpNormal`) обход отрезков вставал на первой дыре.
+    /// Захваченное знает сама память дампа, куски с диска — этот список.
+    pub(crate) fn next_held_after(&self, addr: u64) -> Option<u64> {
+        use rdex::facts::Stretch;
+        let captured = match self.memory.stretch_at(addr) {
+            Stretch::Absent { end } | Stretch::Zero { end } if end > addr => end,
+            _ => u64::MAX,
+        };
+        let i = self.disk_pieces.partition_point(|&(s, _)| s <= addr);
+        let disk = self.disk_pieces.get(i).map_or(u64::MAX, |&(s, _)| s);
+        Some(captured.min(disk)).filter(|&next| next != u64::MAX && next > addr)
     }
 
     /// `len` байт по `addr`, если `[addr, addr + len)` лежит внутри **одного**
@@ -322,6 +345,7 @@ fn with_disk_images(
                 if !permissions.contains(Permission::WRITE) {
                     dump.read_only.push((start, end));
                 }
+                dump.disk_pieces.push((start, end));
                 dump.end = dump.end.max(end);
             }
         }
@@ -336,6 +360,7 @@ fn with_disk_images(
     named.extend(anon);
     *sections = named;
     dump.read_only.sort_unstable();
+    dump.disk_pieces.sort_unstable();
     dump.with_disk = Some(view);
     if dump.entry_point.is_none() {
         dump.entry_point = modules.first().and_then(|m| dump.mapped_entry_point(m.base));
@@ -592,8 +617,16 @@ fn from_loader(
     let end = regions.last().map_or(base, |r| r.end());
     drop(regions);
 
-    let mut dump =
-        DumpImage { memory, with_disk: None, bits, base, end, entry_point: None, read_only };
+    let mut dump = DumpImage {
+        memory,
+        with_disk: None,
+        bits,
+        base,
+        end,
+        entry_point: None,
+        read_only,
+        disk_pieces: Vec::new(),
+    };
     dump.entry_point = modules.first().and_then(|m| dump.mapped_entry_point(m.base));
     Ok((dump, sections, modules, guessed))
 }
