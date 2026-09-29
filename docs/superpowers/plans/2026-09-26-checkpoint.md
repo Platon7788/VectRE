@@ -1435,3 +1435,37 @@ tests-lift, deny — PASS; tests-db / tests-mcp / tests-cli не собрали�
 
 Ручная проверка владельцем — пять пунктов «STR-UI» в списке «Ручная
 проверка владельцем (собирает MG-8)» плана `2026-09-29-mg-plan.md`.
+
+## F13 — фасад rdex 13 (DEMANGLE-SIG, additive), сделано 2026-09-29, ветка `stage-f13`
+
+Пин `FACTS_VERSION == 13` (`vect-image/src/lib.rs`, коммит `4c8f752`),
+поднят с локального `main` remu64 `07bfd54b` до публикации
+(`refs/facts/published` = `8307e8fb`, там 12). Блок 13 — только `+31`:
+`demangle::msvc_structured`, типы `demangle::msvc_signature`
+(`MsvcFunction::key_bytes()`, `KEY_VERSION`, `LimitKind`); ничего не
+перетипизировано, код VectRE не менялся, находок для rdex нет (новой R нет).
+Строка R11 в `docs/handoff/2026-09-23-remu64-requests.md` — пин 13.
+
+Записано для стадий (не реализовано): CS §5 спецификации
+`2026-09-27-cs-function-summaries-design.md` — структурные сигнатуры MSVC
+как источник прототипов импортов/экспортов/C++ без PDB (`Seeded`), ключ
+сигнатуры — только `key_bytes()` с хранимым `KEY_VERSION` (не текст, не
+serde, не `Hash`); бэклог CLS — `this_class()`, `MemberKind::Virtual`,
+thunk'и → модель класса.
+
+Проверки (против remu64 `07bfd54b`): `clippy --workspace --all-targets
+-D warnings`, `cargo fmt --check` — чисто; `cargo xtask check` — всё PASS
+(fmt, clippy, tests 739 с, tests-db 346 с, tests-lift, tests-mcp 508 с,
+tests-cli 89 с, deny) — этим закрыты и недобранные проверки STR-UI
+(tests-db, tests-mcp, tests-cli). Ворота release по одному: `rdex_parity`,
+`corpus_gate`, `mirror_test`, `incremental_gate` — PASS, эталоны не
+менялись. `target/debug` (44 ГБ, над потолком 40) очищен после `check`,
+перед воротами.
+
+**Стоп:** в 16:19 remu64 `main` ушёл fast-forward'ом на `139f3a46`
+(`merge wr25`: ответы на R25.1–R25.3 и мелочи ревью R25) с
+`FACTS_VERSION == 14`, и пин 13 снова останавливает сборку. Все ворота
+выше собраны до этого (последний бинарь — 16:18). Переход на фасад 14 —
+следующая отдельная пачка (F14); в ней же разобрать ответы R25
+(`PeInspect` отдаёт отказ загрузчика → убрать наш дубль правила в пробе;
+двери заметок экспорта в фасаде → `PE1014`; `PeExport` со всеми именами).
