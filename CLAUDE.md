@@ -19,8 +19,9 @@ See [README.md](README.md) and [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept
   (`corpus_gate` for discovery, `oracle_mode64/32` for lifter, `mirror_test`
   for MCP, `structure_gate` / `frame_gate` / `high_gate` for the decomp
   pipeline).
-- No cloud CI: `cargo xtask check` (fmt check, clippy, fast tests,
-  cargo-deny if installed) and `cargo xtask gates [<gate>...]` (heavy
+- No cloud CI: `cargo xtask check` (fmt check, clippy with tests,
+  `clippy-shipped` — lib/bin targets without dev-dependency features, so a
+  user build's warnings are caught — fast tests, cargo-deny if installed) and `cargo xtask gates [<gate>...]` (heavy
   gates in release; warns if `../remu64` is behind/dirty, never pulls).
 
 ## Do not
