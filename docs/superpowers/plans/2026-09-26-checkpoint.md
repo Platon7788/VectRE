@@ -1635,3 +1635,22 @@ PE). Счёт слотов — разовым замером (не в репоз
 `heap_and_module.dmp` и `one_range.dmp`: у их `app.exe` нет ни страницы
 заголовков, ни файла, и добавилась строка о модуле (выше). Эталон перезаписан
 с этим объяснением (`86e65f4`), остальные 663 поля те же.
+
+Ворота release по одному: `rdex_parity` (после перезаписи — PASS),
+`corpus_gate`, `incremental_gate` (176 с), `mirror_test` (237 с) — PASS,
+пороги не тронуты. clippy `--workspace --all-targets -D warnings`,
+`cargo fmt --check` — чисто; `cargo test -p vect-image` — PASS;
+`cargo xtask check` — PASS целиком (fmt, clippy, tests 983 с, tests-db 334 с,
+tests-lift, tests-mcp 403 с, tests-cli 135 с, deny). `target/release` очищен
+после ворот, `target/debug` (57 ГБ) — после `check`.
+
+Добавка владельца (отдельными коммитами `f4b8909`, `34a2cba`): обычная сборка
+предупреждала `method tool is never used` (`AgentWrite::tool`, читает его только
+журнал шлюза тестов под `cfg(any(test, feature = "test-harness"))`), а
+`clippy --all-targets` этого не видел — фичи dev-зависимостей
+(`vect-ui/test-harness`) объединялись и для библиотеки. В `cargo xtask check`
+новый шаг `clippy-shipped` (`clippy --workspace --lib --bins -D warnings`);
+на коммите без исправления он FAIL (проверено), после — PASS. xtask-тест
+держит такой шаг в `CHECK`; README и AGENTS.md его называют. `tool()` — под
+той же cfg, что и его читатель. CLAUDE.md (список шагов `check` в одну
+строку) агенту править нельзя — владельцу: дописать `clippy-shipped`.
