@@ -42,6 +42,8 @@ use vect_disasm::Flow;
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 
 #[cfg(test)]
+mod agent_test;
+#[cfg(test)]
 mod barrier_test;
 #[cfg(test)]
 mod names_parity_test;
@@ -92,8 +94,8 @@ pub struct Worker {
     writer: ProjectWriter,
     project: ProjectSink,
     /// Images the pool holds open (`LoadFunctions` … `CloseImage`) — tests
-    /// check that a closed tab's slot is really gone.
-    #[cfg(test)]
+    /// check that a closed tab's slot is really gone; MG-3: чтения агента
+    /// берут клон отсюда ([`WorkerPort`]).
     opened: Arc<Slots>,
 }
 
@@ -321,6 +323,18 @@ pub enum Job {
         /// Первые 4 байта ожидаемого sha256 для короткого форматирования.
         expected_short: String,
     },
+    /// MG-3 (спек MG §5.1): чтение агента MCP на клоне слота вкладки
+    /// `image_id` той эпохи, с которой задание поставлено. Ответа в канал UI
+    /// нет: итог — в самом задании ([`vect_mcp::AgentJob::run`] /
+    /// [`vect_mcp::AgentJob::slot_gone`]). Очередь — по `prio`: Agent (между
+    /// High и Mid, не больше [`JobInbox::agent_limit`] одновременно) или Bulk
+    /// (перепись: перед Low, одна одновременно). Ставит только
+    /// [`WorkerPort::run_agent`].
+    Agent {
+        image_id: u64,
+        prio: vect_mcp::AgentPriority,
+        job: vect_mcp::AgentJob,
+    },
 }
 
 /// Файловая операция хаба над `.vectre`.
@@ -446,6 +460,14 @@ pub enum Msg {
         /// штамп индекса, который App сохранит (не отпечаток в момент
         /// сохранения). `None` — `stat` не удался: индекс не сохраняется.
         source: Option<vect_project::IndexSource>,
+        /// MG-3: разобранный образ слота — тот же `Arc`, что держит база
+        /// (памяти не добавляет); GUI-хост MCP отдаёт по нему `image()` /
+        /// `bits()` вкладки без задания в пуле. `None` — только в тестах.
+        image: Option<Arc<vect_image::Image>>,
+        /// MG-3: канонический путь файла ([`vect_project::canonical_path`]) —
+        /// ключ `imgN` агента (спек MG §4.3); считается здесь, чтобы UI-поток
+        /// не ходил в файловую систему. `None` — путь не разрешился.
+        key: Option<PathBuf>,
     },
     Functions {
         image_id: u64,
@@ -782,11 +804,29 @@ struct UiGone;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum JobPriority {
     High = 0,
-    Mid = 1,
-    Low = 2,
+    /// MG-3 (спек MG §5.2): чтение агента MCP, которого агент ждёт, — после
+    /// работы пользователя, раньше поиска и каталога; одновременно не
+    /// больше [`JobInbox::agent_limit`] (`max(1, N/2)`), чтобы клик
+    /// пользователя всегда находил свободный поток.
+    Agent = 1,
+    Mid = 2,
+    /// MG-3: перепись агента (`census`, `ssa_census`) — одна одновременно,
+    /// перед автоанализом текущей вкладки: в FIFO Low она стояла бы за
+    /// тысячами light-снимков.
+    Bulk = 3,
+    Low = 4,
     /// Autoanalyze of a tab the user is not looking at: after everything
     /// else, so the foreground tab's map fills first.
-    Background = 3,
+    Background = 5,
+}
+
+/// MG-3: переписей агента одновременно (спек MG §5.2).
+const BULK_LIMIT: usize = 1;
+
+/// MG-3: доля пула под интерактивные чтения агента — `max(1, N/2)` из `N`
+/// потоков (спек MG §5.2; не настраивается, §14).
+fn agent_limit(threads: usize) -> usize {
+    (threads / 2).max(1)
 }
 
 /// Светлые снимки (автоанализ) текущей вкладки идут раньше снимков
@@ -818,6 +858,8 @@ pub fn job_priority(job: &Job) -> JobPriority {
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
         | Job::MakeFunction { .. } => JobPriority::High,
+        Job::Agent { prio: vect_mcp::AgentPriority::Interactive, .. } => JobPriority::Agent,
+        Job::Agent { prio: vect_mcp::AgentPriority::Bulk, .. } => JobPriority::Bulk,
         _ => JobPriority::High,
     }
 }
@@ -828,18 +870,39 @@ type Queued = (u64, Job);
 
 struct PriQueues {
     high: VecDeque<Queued>,
+    /// MG-3: чтения агента ([`JobPriority::Agent`]).
+    agent: VecDeque<Queued>,
     mid: VecDeque<Queued>,
+    /// MG-3: переписи агента ([`JobPriority::Bulk`]).
+    bulk: VecDeque<Queued>,
     low: VecDeque<Queued>,
     background: VecDeque<Queued>,
+    /// MG-3: заданий Agent / Bulk, выданных потокам и ещё не законченных
+    /// ([`JobInbox::agent_finished`]). Под тем же замком, что очереди:
+    /// выдача и счёт — одно действие.
+    agent_running: usize,
+    bulk_running: usize,
+    /// Предел одновременных Agent — [`agent_limit`] от числа потоков пула.
+    agent_limit: usize,
 }
 
 impl PriQueues {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_agent_limit(1)
+    }
+
+    fn with_agent_limit(agent_limit: usize) -> Self {
         Self {
             high: VecDeque::new(),
+            agent: VecDeque::new(),
             mid: VecDeque::new(),
+            bulk: VecDeque::new(),
             low: VecDeque::new(),
             background: VecDeque::new(),
+            agent_running: 0,
+            bulk_running: 0,
+            agent_limit: agent_limit.max(1),
         }
     }
 
@@ -851,7 +914,9 @@ impl PriQueues {
     fn push_tagged(&mut self, epoch: u64, job: Job) {
         let queue = match job_priority(&job) {
             JobPriority::High => &mut self.high,
+            JobPriority::Agent => &mut self.agent,
             JobPriority::Mid => &mut self.mid,
+            JobPriority::Bulk => &mut self.bulk,
             JobPriority::Low => &mut self.low,
             JobPriority::Background => &mut self.background,
         };
@@ -863,18 +928,76 @@ impl PriQueues {
         self.pop_tagged().map(|(_, job)| job)
     }
 
+    /// Следующее задание по приоритету. Agent и Bulk — только в пределах
+    /// своей доли: на пределе их очередь пропускается (задание ждёт, пока
+    /// освободится своё место, а не чужой поток), выданное считается.
     fn pop_tagged(&mut self) -> Option<Queued> {
-        self.high
-            .pop_front()
-            .or_else(|| self.mid.pop_front())
-            .or_else(|| self.low.pop_front())
-            .or_else(|| self.background.pop_front())
+        if let Some(job) = self.high.pop_front() {
+            return Some(job);
+        }
+        if self.agent_running < self.agent_limit
+            && let Some(job) = self.agent.pop_front()
+        {
+            self.agent_running += 1;
+            return Some(job);
+        }
+        if let Some(job) = self.mid.pop_front() {
+            return Some(job);
+        }
+        if self.bulk_running < BULK_LIMIT
+            && let Some(job) = self.bulk.pop_front()
+        {
+            self.bulk_running += 1;
+            return Some(job);
+        }
+        self.low.pop_front().or_else(|| self.background.pop_front())
+    }
+
+    /// Задание агента класса `prio`, выданное [`Self::pop_tagged`], кончилось.
+    fn agent_finished(&mut self, prio: vect_mcp::AgentPriority) {
+        match prio {
+            vect_mcp::AgentPriority::Interactive => {
+                self.agent_running = self.agent_running.saturating_sub(1);
+            }
+            vect_mcp::AgentPriority::Bulk => {
+                self.bulk_running = self.bulk_running.saturating_sub(1);
+            }
+        }
+    }
+
+    fn all_mut(&mut self) -> [&mut VecDeque<Queued>; 6] {
+        [
+            &mut self.high,
+            &mut self.agent,
+            &mut self.mid,
+            &mut self.bulk,
+            &mut self.low,
+            &mut self.background,
+        ]
     }
 
     fn retain(&mut self, mut keep: impl FnMut(u64, &Job) -> bool) {
-        for q in [&mut self.high, &mut self.mid, &mut self.low, &mut self.background] {
+        for q in self.all_mut() {
             q.retain(|(epoch, job)| keep(*epoch, job));
         }
+    }
+
+    /// Вынуть все задания агента, для которых `pick(эпоха)` — `true`
+    /// (закрытая вкладка, остановленный хост): их надо не уронить, а
+    /// ответить ([`vect_mcp::AgentJob::slot_gone`]).
+    fn take_agent_jobs(&mut self, mut pick: impl FnMut(u64) -> bool) -> Vec<vect_mcp::AgentJob> {
+        let mut out = Vec::new();
+        for q in [&mut self.agent, &mut self.bulk] {
+            let mut keep = VecDeque::with_capacity(q.len());
+            for (epoch, job) in q.drain(..) {
+                match job {
+                    Job::Agent { job, .. } if pick(epoch) => out.push(job),
+                    other => keep.push_back((epoch, other)),
+                }
+            }
+            *q = keep;
+        }
+        out
     }
 
     fn clear(&mut self) {
@@ -907,21 +1030,81 @@ struct JobInbox {
     /// под замком `cancelled`: проверка «эпоха закрыта» и выдача флага
     /// атомарны относительно закрытия.
     cancel_flags: prof_core::sync::Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    /// MG-3: остановки идущих заданий агента (эпоха вкладки, номер,
+    /// остановка): закрытие эпохи и остановка хоста гасят их — запрос salsa
+    /// клона раскручивается, агент получает «слота нет» / «GUI закрывается».
+    agent_stops: prof_core::sync::Mutex<Vec<(u64, u64, vect_db::QueryStop)>>,
+    next_agent: AtomicU64,
     /// Purged jobs are reported here so the UI can drop their `Loading` slot.
     msgs: Sender<(u64, Msg)>,
 }
 
 impl JobInbox {
+    #[cfg(test)]
     fn new(msgs: Sender<(u64, Msg)>) -> Arc<Self> {
+        Self::with_threads(msgs, 2)
+    }
+
+    /// Очередь пула из `threads` потоков: доля Agent — [`agent_limit`].
+    fn with_threads(msgs: Sender<(u64, Msg)>, threads: usize) -> Arc<Self> {
         Arc::new(Self {
-            q: prof_core::sync::Mutex::named("worker.jobs", PriQueues::new()),
+            q: prof_core::sync::Mutex::named(
+                "worker.jobs",
+                PriQueues::with_agent_limit(agent_limit(threads)),
+            ),
             cv: prof_core::sync::Condvar::new(),
             closed: AtomicBool::new(false),
             latest_interactive_gen: AtomicU64::new(0),
             cancelled: prof_core::sync::Mutex::named("worker.cancelled", HashSet::new()),
             cancel_flags: prof_core::sync::Mutex::named("worker.cancel_flags", HashMap::new()),
+            agent_stops: prof_core::sync::Mutex::named("worker.agent_stops", Vec::new()),
+            next_agent: AtomicU64::new(0),
             msgs,
         })
+    }
+
+    /// MG-3: задание агента класса `prio` кончилось — место в доле свободно;
+    /// ждущие потоки будятся (их Agent / Bulk мог стоять на пределе).
+    fn agent_finished(&self, prio: vect_mcp::AgentPriority) {
+        self.q.lock().unwrap_or_else(PoisonError::into_inner).agent_finished(prio);
+        self.cv.notify_all();
+    }
+
+    /// MG-3: остановка идущего задания агента эпохи `epoch` — до
+    /// [`Self::agent_unregister`]. Номер — для снятия.
+    fn agent_register(&self, epoch: u64, stop: vect_db::QueryStop) -> u64 {
+        let id = self.next_agent.fetch_add(1, Ordering::Relaxed);
+        self.agent_stops.lock().unwrap_or_else(PoisonError::into_inner).push((epoch, id, stop));
+        id
+    }
+
+    fn agent_unregister(&self, id: u64) {
+        self.agent_stops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(_, i, _)| *i != id);
+    }
+
+    /// MG-3: остановить идущие задания агента эпох, для которых `pick` —
+    /// `true`.
+    fn stop_agents(&self, mut pick: impl FnMut(u64) -> bool) {
+        for (epoch, _, stop) in
+            self.agent_stops.lock().unwrap_or_else(PoisonError::into_inner).iter()
+        {
+            if pick(*epoch) {
+                stop.stop();
+            }
+        }
+    }
+
+    /// MG-3 (спек MG §13): хост MCP останавливается — задания агента в
+    /// очереди роняются (их вызовы получают «VectRE GUI is closing»),
+    /// идущие останавливаются.
+    fn drop_agent_work(&self) {
+        let dropped =
+            self.q.lock().unwrap_or_else(PoisonError::into_inner).take_agent_jobs(|_| true);
+        drop(dropped);
+        self.stop_agents(|_| true);
     }
 
     fn is_cancelled(&self, epoch: u64) -> bool {
@@ -953,6 +1136,10 @@ impl JobInbox {
         if let Some(flag) = flag {
             flag.store(true, Ordering::Relaxed);
         }
+        drop(cancelled);
+        // MG-3: идущие чтения агента этой вкладки — остановить: повтор
+        // стороны MCP получит «слота нет» (`WorkerPort::run_agent`).
+        self.stop_agents(|e| e == epoch);
     }
 
     #[cfg(test)]
@@ -964,6 +1151,9 @@ impl JobInbox {
         if self.closed.load(Ordering::Relaxed) {
             return;
         }
+        // MG-3: задания агента закрытой вкладки, вынутые из очереди, —
+        // ответить «слота нет» вне замка очереди.
+        let mut gone = Vec::new();
         {
             let mut q = self.q.lock().unwrap_or_else(PoisonError::into_inner);
             if let Job::Snapshot { light: false, generation, .. } = &job {
@@ -998,6 +1188,7 @@ impl JobInbox {
                     // Только своя эпоха: вкладка с тем же id, открытая
                     // заново, живёт под другой, и её задания остаются.
                     self.cancel_epoch(epoch);
+                    gone = q.take_agent_jobs(|e| e == epoch);
                     q.retain(|e, j| e != epoch || matches!(j, Job::CloseImage { .. }));
                 } else {
                     q.retain(|_, j| {
@@ -1008,6 +1199,9 @@ impl JobInbox {
             q.push_tagged(epoch, job);
         }
         self.cv.notify_all();
+        for job in gone {
+            job.slot_gone();
+        }
     }
 
     fn pop_wait(&self) -> Option<Queued> {
@@ -1036,16 +1230,24 @@ impl JobInbox {
                 flag.store(true, Ordering::Relaxed);
             }
         }
+        // MG-3: задания агента в очереди роняются вместе с ней — их вызовы
+        // получают «VectRE GUI is closing»; идущие останавливаются.
         self.q.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.stop_agents(|_| true);
         self.cv.notify_all();
     }
 }
 
 impl Worker {
     pub fn spawn(wake: impl Fn() + Send + 'static) -> Self {
-        let (msg_tx, msg_rx) = mpsc::channel();
-        let inbox = JobInbox::new(msg_tx.clone());
         let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 8);
+        Self::spawn_with_threads(n, wake)
+    }
+
+    /// Пул ровно из `n` потоков (тесты доли агента задают `n` сами).
+    pub(crate) fn spawn_with_threads(n: usize, wake: impl Fn() + Send + 'static) -> Self {
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let inbox = JobInbox::with_threads(msg_tx.clone(), n);
         let opened: Arc<Slots> = Arc::default();
         // Mutex so wake need not be Sync (pool threads share one callback).
         let wake = Mutex::new(wake);
@@ -1074,16 +1276,13 @@ impl Worker {
                 .unwrap_or_else(|e| panic!("vect-ui worker thread {i}: {e}"));
             threads.push(handle);
         }
-        Self {
-            jobs: inbox,
-            pool,
-            msgs: msg_rx,
-            threads,
-            writer,
-            project,
-            #[cfg(test)]
-            opened,
-        }
+        Self { jobs: inbox, pool, msgs: msg_rx, threads, writer, project, opened }
+    }
+
+    /// MG-3: вход пула для GUI-хоста MCP — чтения агента на слотах
+    /// ([`WorkerPort::run_agent`]). Клонируемый, живёт в потоках tokio.
+    pub(crate) fn port(&self) -> WorkerPort {
+        WorkerPort { jobs: Arc::clone(&self.jobs), slots: Arc::clone(&self.opened) }
     }
 
     /// Потоки пула (LOG-1: CPU пула за время автоанализа).
@@ -1206,6 +1405,88 @@ impl WorkerSender {
     pub fn is_own_echo(&self, path: &Path) -> bool {
         self.project.writer.is_own_echo(path)
     }
+}
+
+/// MG-3 (спек MG §5.1): вход пула для чтений агента MCP. Держит очередь и
+/// карту слотов — не UI: задания агента не проходят через UI-поток и не
+/// ждут кадра.
+#[derive(Clone)]
+pub(crate) struct WorkerPort {
+    jobs: Arc<JobInbox>,
+    slots: Arc<Slots>,
+}
+
+impl WorkerPort {
+    /// Поставить чтение агента на слот вкладки `tab` (id образа и эпоха
+    /// App). Эпоха закрыта — `Err(SlotGone)`; пул остановлен — задание
+    /// уронено (вызов получит «VectRE GUI is closing»). Дальше пул либо
+    /// исполнит его на клоне слота, либо ответит «слота нет».
+    pub(crate) fn run_agent(
+        &self,
+        tab: vect_mcp::TabRef,
+        prio: vect_mcp::AgentPriority,
+        job: vect_mcp::AgentJob,
+    ) -> Result<(), vect_mcp::SlotGone> {
+        if self.jobs.closed.load(Ordering::Relaxed) {
+            drop(job);
+            return Ok(());
+        }
+        if self.jobs.is_cancelled(tab.epoch) {
+            return Err(vect_mcp::SlotGone);
+        }
+        self.jobs.push_tagged(tab.epoch, Job::Agent { image_id: tab.gui_id, prio, job });
+        Ok(())
+    }
+
+    /// Версия списка функций слота вкладки для курсоров агента (спек MG
+    /// §15): эпоха вкладки и число записей seed'ов её слота. Звать из
+    /// задания агента, пока клон слота жив.
+    pub(crate) fn slot_version(&self, tab: vect_mcp::TabRef) -> u64 {
+        (tab.epoch << 32) ^ self.slots.write_generation(tab.gui_id)
+    }
+
+    /// Хост MCP останавливается: задания агента в очереди — уронить, идущие
+    /// — остановить.
+    pub(crate) fn drop_agent_work(&self) {
+        self.jobs.drop_agent_work();
+    }
+
+    /// Пул остановлен (GUI закрывается).
+    pub(crate) fn is_closed(&self) -> bool {
+        self.jobs.closed.load(Ordering::Relaxed)
+    }
+}
+
+/// Задание агента на потоке пула (спек MG §5.1): клон слота своей эпохи,
+/// `run` под остановкой (её гасят закрытие эпохи и остановка хоста), место
+/// в доле — назад при любом исходе. Паники `run` ловит сам; ответа в канал
+/// UI нет.
+fn run_agent_job(
+    opened: &Slots,
+    jobs: &JobInbox,
+    epoch: u64,
+    image_id: u64,
+    prio: vect_mcp::AgentPriority,
+    job: vect_mcp::AgentJob,
+) {
+    struct Finished<'a>(&'a JobInbox, vect_mcp::AgentPriority);
+    impl Drop for Finished<'_> {
+        fn drop(&mut self) {
+            self.0.agent_finished(self.1);
+        }
+    }
+    let _finished = Finished(jobs, prio);
+    let _zone = prof_core::profile_scope!("job::agent", category = "job");
+    let token = jobs.agent_register(epoch, job.stop_handle().clone());
+    // Эпоху закрыли, пока задание стояло: остановка уже не дошла бы до него.
+    if jobs.is_cancelled(epoch) {
+        job.stop_handle().stop();
+    }
+    match slot_for(opened, image_id, epoch) {
+        Some(slot) if !jobs.is_cancelled(epoch) => job.run(&slot.db, slot.img),
+        _ => job.slot_gone(),
+    }
+    jobs.agent_unregister(token);
 }
 
 /// Общий будильник UI (зовётся после каждого ответа).
@@ -1334,7 +1615,32 @@ fn run_one(
     project: ProjectSink,
     wake: impl Fn(),
 ) {
+    let upkeep = || {
+        // BD-11: ответ ушёл — теперь вытеснить L2 слотов, у которых оно
+        // назрело и чью базу никто не держит (модуль `slots`).
+        let _upkeep = prof_core::profile_scope!("worker::upkeep", category = "worker");
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| opened.upkeep())) {
+            tracing::error!("L2 upkeep panicked: {}", crate::panic_hook::payload_as_str(&*payload));
+        }
+    };
     while let Some((epoch, job)) = jobs.pop_wait() {
+        // MG-3: чтение агента MCP — своим путём: ответа в канал UI нет, итог
+        // уходит в задание; вытеснение L2 после него — общее (спек MG §5.3).
+        let job = match job {
+            Job::Agent { image_id, prio, job } => {
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                    run_agent_job(&opened, &jobs, epoch, image_id, prio, job);
+                })) {
+                    tracing::error!(
+                        "agent job panicked: {}",
+                        crate::panic_hook::payload_as_str(&*payload)
+                    );
+                }
+                upkeep();
+                continue;
+            }
+            other => other,
+        };
         let fail = panic_fallback(&job);
         let out = Out { tx: msgs.clone(), epoch };
         let zone = job_zone(&job);
@@ -1388,12 +1694,7 @@ fn run_one(
         {
             tracing::error!("seed kick panicked: {}", crate::panic_hook::payload_as_str(&*payload));
         }
-        // BD-11: ответ ушёл — теперь вытеснить L2 слотов, у которых оно
-        // назрело и чью базу никто не держит (модуль `slots`).
-        let _upkeep = prof_core::profile_scope!("worker::upkeep", category = "worker");
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| opened.upkeep())) {
-            tracing::error!("L2 upkeep panicked: {}", crate::panic_hook::payload_as_str(&*payload));
-        }
+        upkeep();
     }
 }
 
@@ -1499,6 +1800,7 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
         Job::ListingChunk { .. } => zone!("job::listing_chunk", category = "job"),
         Job::Xrefs { .. } => zone!("job::xrefs", category = "job"),
         Job::VerifySampleChecksum { .. } => zone!("job::verify_checksum", category = "job"),
+        Job::Agent { .. } => zone!("job::agent", category = "job"),
     }
 }
 
@@ -1654,6 +1956,8 @@ fn handle_job(
             // файл, пересобранный во время или после анализа, с этим
             // отпечатком уже не совпадёт, и сохранённый индекс устареет.
             let source = vect_project::IndexSource::capture(&path, &user_seeds).ok();
+            // MG-3: ключ `imgN` агента — здесь, не на UI-потоке.
+            let key = vect_project::canonical_path(&path).ok();
             let slot_refused = std::cell::Cell::new(false);
             let on_slot_open = |slot: &Opened, base: u64, entry: Option<u64>| {
                 // D3: слот вставляем в карту сразу, до discovery, и тут же
@@ -1666,6 +1970,7 @@ fn handle_job(
                 // больше не читает. Для PE-образа возвращается None.
                 let dump_meta = slot.img.parsed(&slot.db).dump_meta().cloned().map(Box::new);
                 let facts = vect_db::discovery_facts(&slot.db, slot.img);
+                let image = Arc::clone(slot.img.parsed(&slot.db));
                 let mut slot = slot.clone();
                 slot.epoch = epoch;
                 if !opened.insert(jobs, image_id, slot) {
@@ -1680,6 +1985,8 @@ fn handle_job(
                     dump_meta,
                     facts,
                     source: source.clone(),
+                    image: Some(image),
+                    key: key.clone(),
                 });
                 wake();
             };
@@ -1779,6 +2086,7 @@ fn handle_job(
                 // сохранения, а переименование (UI, MCP) индекс не пишет —
                 // иначе после перезапуска вернулось бы старое имя.
                 let rows = cached_rows(&slot, &cached, &overlay);
+                let image = Arc::clone(slot.img.parsed(&slot.db));
                 if !opened.insert(jobs, image_id, slot) {
                     if let Some(g) = index_phase.take() {
                         g.finish(perf.stopped(), vect_perf::Detail::Discovery(stopped_discovery()));
@@ -1798,6 +2106,8 @@ fn handle_job(
                     dump_meta: None,
                     facts,
                     source: source.clone(),
+                    image: Some(image),
+                    key: key.clone(),
                 });
                 let _ = emit_progress(
                     msgs,
@@ -2010,6 +2320,15 @@ fn handle_job(
             };
             Msg::ChecksumVerified { image_id, warning, verified }
         }
+        // MG-3: `run_one` исполняет задания агента своим путём
+        // (`run_agent_job`) до этого разбора; сюда задание агента попадает
+        // только по ошибке маршрута — агенту «слота нет», в журнал — ошибка.
+        Job::Agent { job, .. } => {
+            job.slot_gone();
+            let err = "an agent job took the pool path of the UI".to_owned();
+            tracing::error!("{err}");
+            Msg::WorkerPanicked { err }
+        }
     }
 }
 
@@ -2034,6 +2353,7 @@ enum PanicFallback {
     ProjectImages(PathBuf),
     ProjectFile(ProjectFileOp),
     ChecksumVerified { image_id: u64 },
+    Agent,
 }
 
 /// Баннер документа (B5): шапка из `Comment`-строк над первой секцией —
@@ -2933,6 +3253,8 @@ fn panic_fallback(job: &Job) -> PanicFallback {
         Job::VerifySampleChecksum { image_id, .. } => {
             PanicFallback::ChecksumVerified { image_id: *image_id }
         }
+        // Задание агента отвечает само (`AgentJob::run` ловит панику).
+        Job::Agent { .. } => PanicFallback::Agent,
     }
 }
 
@@ -2964,6 +3286,7 @@ impl PanicFallback {
                 Msg::SeedsApplied { image_id, outcome: SeedsOutcome::Failed(err) }
             }
             Self::OpenFailed => Msg::OpenFailed { err },
+            Self::Agent => Msg::WorkerPanicked { err },
             Self::SampleProbed(image_id) => Msg::SampleProbed { image_id, probe: Err(err) },
             Self::Failed { image_id, rva } => Msg::Failed { image_id, rva, err },
             Self::SearchFailed { image_id, seq } => Msg::SearchFailed { image_id, seq, err },

@@ -8,6 +8,7 @@ use egui::{FontId, Frame, Margin, RichText, TextEdit, Ui};
 use vect_theme::Tokens;
 
 use crate::i18n::{Key, Locale};
+use crate::mcp_host::HostStatus;
 use crate::nav::NavVisibility;
 use crate::settings::model::Settings;
 
@@ -28,12 +29,23 @@ pub enum SettingsTab {
     Mcp,
 }
 
+/// GUI-хост MCP на вкладке «MCP»: состояние — вход, «показать токен» —
+/// состояние окна, «Перезапустить» — выход.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct McpPanel {
+    pub(crate) status: HostStatus,
+    pub(crate) show_token: bool,
+    /// Нажато «Перезапустить».
+    pub(crate) restart: bool,
+}
+
 /// Draw the settings form. Returns `true` if any value changed this frame.
 pub(crate) fn show(
     ui: &mut Ui,
     tokens: &Tokens,
     settings: &mut Settings,
     tab: &mut SettingsTab,
+    mcp: &mut McpPanel,
 ) -> bool {
     let mut changed = false;
     Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
@@ -69,9 +81,17 @@ pub(crate) fn show(
                 }
             }
             SettingsTab::Mcp => {
-                if show_mcp_tab(ui, tokens, settings) {
-                    changed = true;
-                }
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    if show_mcp_gui_section(ui, tokens, settings, mcp) {
+                        changed = true;
+                    }
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(12.0);
+                    if show_mcp_tab(ui, tokens, settings) {
+                        changed = true;
+                    }
+                });
             }
         }
     });
@@ -214,31 +234,178 @@ fn show_projects_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> b
     changed
 }
 
-fn show_mcp_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
-    let mut changed = false;
-    let loc = settings.application.language;
-    let mut enabled = settings.mcp.enabled;
-    if ui.checkbox(&mut enabled, loc.t(Key::SettingsMcpEnabled)).changed() {
-        settings.mcp.enabled = enabled;
-        changed = true;
+/// Строка состояния GUI-хоста.
+fn status_text(loc: Locale, status: &HostStatus) -> String {
+    match status {
+        HostStatus::Off => loc.t(Key::McpStatusOff).to_owned(),
+        HostStatus::Starting => loc.t(Key::McpStatusStarting).to_owned(),
+        HostStatus::Running { addr } => {
+            loc.t(Key::McpStatusRunning).replace("{addr}", &format!("http://{addr}/mcp"))
+        }
+        HostStatus::Failed(err) => loc.t(Key::McpStatusFailed).replace("{err}", err),
+        HostStatus::Stopping => loc.t(Key::McpStatusStopping).to_owned(),
     }
-    ui.add_space(6.0);
+}
+
+/// Порт: поле ввода; `0` и не-число не принимаются.
+fn port_row(ui: &mut Ui, tokens: &Tokens, loc: Locale, port: &mut u16) -> bool {
+    let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(loc.t(Key::SettingsMcpPort))
                 .font(FontId::proportional(12.0))
                 .color(tokens.muted.to_color32()),
         );
-        let mut port_str = settings.mcp.port.to_string();
+        let mut port_str = port.to_string();
         let resp = ui.add(TextEdit::singleline(&mut port_str).desired_width(72.0));
         if resp.changed()
             && let Ok(p) = port_str.parse::<u16>()
             && p > 0
         {
-            settings.mcp.port = p;
+            *port = p;
             changed = true;
         }
     });
+    changed
+}
+
+/// «MCP в GUI» (спек MG §13, §14): включатель, порт, токен (скрыт /
+/// показать / копировать / сгенерировать заново), без токена — с
+/// предупреждением, сниппеты Claude Code, состояние и «Перезапустить».
+/// Адрес не настраивается — только `127.0.0.1`.
+fn show_mcp_gui_section(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    settings: &mut Settings,
+    mcp: &mut McpPanel,
+) -> bool {
+    let mut changed = false;
+    let loc = settings.application.language;
+    ui.label(
+        RichText::new(loc.t(Key::SettingsMcpGuiTitle))
+            .font(FontId::proportional(13.0))
+            .color(tokens.ink_dim.to_color32()),
+    );
+    ui.add_space(6.0);
+    if ui.checkbox(&mut settings.mcp.gui, loc.t(Key::SettingsMcpGuiEnabled)).changed() {
+        changed = true;
+    }
+    ui.label(
+        RichText::new(loc.t(Key::SettingsMcpGuiHint))
+            .font(FontId::proportional(11.0))
+            .color(tokens.muted.to_color32()),
+    );
+    ui.add_space(6.0);
+    if port_row(ui, tokens, loc, &mut settings.mcp.gui_port) {
+        changed = true;
+    }
+    ui.add_space(4.0);
+    if ui.checkbox(&mut settings.mcp.gui_no_token, loc.t(Key::SettingsMcpGuiNoToken)).changed() {
+        changed = true;
+    }
+    if settings.mcp.gui_no_token {
+        ui.label(
+            RichText::new(loc.t(Key::SettingsMcpGuiNoTokenWarn))
+                .font(FontId::proportional(11.5))
+                .color(tokens.warn.to_color32()),
+        );
+    } else {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                RichText::new(loc.t(Key::SettingsMcpGuiToken))
+                    .font(FontId::proportional(12.0))
+                    .color(tokens.muted.to_color32()),
+            );
+            let shown = if settings.mcp.gui_token.is_empty() {
+                "—".to_owned()
+            } else if mcp.show_token {
+                settings.mcp.gui_token.clone()
+            } else {
+                "•".repeat(12)
+            };
+            ui.label(
+                RichText::new(shown).font(FontId::monospace(12.0)).color(tokens.ink.to_color32()),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let toggle = if mcp.show_token { Key::SettingsMcpHide } else { Key::SettingsMcpShow };
+            if ui.button(loc.t(toggle)).clicked() {
+                mcp.show_token = !mcp.show_token;
+            }
+            if ui
+                .add_enabled(
+                    !settings.mcp.gui_token.is_empty(),
+                    egui::Button::new(loc.t(Key::SettingsMcpCopyToken)),
+                )
+                .clicked()
+            {
+                ui.ctx().copy_text(settings.mcp.gui_token.clone());
+            }
+            // Новый токен — старый перестаёт действовать сразу: App
+            // перезапускает слушатель по смене настройки.
+            if ui.button(loc.t(Key::SettingsMcpRegenerate)).clicked() {
+                settings.mcp.gui_token = vect_mcp::http::fresh_token();
+                changed = true;
+            }
+        });
+    }
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(settings.mcp.gui_endpoint())
+            .font(FontId::monospace(12.0))
+            .color(tokens.ink.to_color32()),
+    );
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if ui.button(loc.t(Key::SettingsMcpCopyClaude)).clicked() {
+            ui.ctx().copy_text(settings.mcp.claude_add_command());
+        }
+        if ui.button(loc.t(Key::SettingsMcpCopyGuiJson)).clicked() {
+            ui.ctx().copy_text(settings.mcp.gui_mcp_json());
+        }
+    });
+    ui.label(
+        RichText::new(loc.t(Key::SettingsMcpJsonHint))
+            .font(FontId::proportional(11.0))
+            .color(tokens.muted.to_color32()),
+    );
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let color = match &mcp.status {
+            HostStatus::Running { .. } => tokens.ok.to_color32(),
+            HostStatus::Failed(_) => tokens.danger.to_color32(),
+            _ => tokens.muted.to_color32(),
+        };
+        ui.label(
+            RichText::new(status_text(loc, &mcp.status))
+                .font(FontId::proportional(12.0))
+                .color(color),
+        );
+        if settings.mcp.gui && ui.button(loc.t(Key::SettingsMcpRestart)).clicked() {
+            mcp.restart = true;
+        }
+    });
+    changed
+}
+
+/// Отдельный `vectre-mcp`: сниппеты запуска и подключения.
+fn show_mcp_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
+    let mut changed = false;
+    let loc = settings.application.language;
+    ui.label(
+        RichText::new(loc.t(Key::SettingsMcpServerTitle))
+            .font(FontId::proportional(13.0))
+            .color(tokens.ink_dim.to_color32()),
+    );
+    ui.add_space(6.0);
+    if port_row(ui, tokens, loc, &mut settings.mcp.port) {
+        changed = true;
+    }
     ui.add_space(4.0);
     let mut no_token = settings.mcp.no_token;
     if ui.checkbox(&mut no_token, loc.t(Key::SettingsMcpNoToken)).changed() {
@@ -374,11 +541,38 @@ mod tests {
     fn paints_without_a_window() {
         let ctx = egui::Context::default();
         let mut settings = Settings::default();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let tokens = vect_theme::NXT_DARK;
-            let mut tab = SettingsTab::Program;
-            let _ = show(ui, &tokens, &mut settings, &mut tab);
-        })
-        .drop_without_applying_deltas();
+        let statuses = [
+            HostStatus::Off,
+            HostStatus::Starting,
+            HostStatus::Running { addr: "127.0.0.1:7392".parse().unwrap() },
+            HostStatus::Failed("127.0.0.1:7392 is busy".into()),
+            HostStatus::Stopping,
+        ];
+        for tab in [SettingsTab::Program, SettingsTab::Projects, SettingsTab::Mcp] {
+            for (i, status) in statuses.iter().enumerate() {
+                settings.mcp.gui = i % 2 == 0;
+                settings.mcp.gui_no_token = i == 3;
+                settings.mcp.gui_token = if i == 1 { String::new() } else { "3f1c".into() };
+                let mut panel =
+                    McpPanel { status: status.clone(), show_token: i == 2, restart: false };
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let tokens = vect_theme::NXT_DARK;
+                    let mut tab = tab;
+                    let _ = show(ui, &tokens, &mut settings, &mut tab, &mut panel);
+                })
+                .drop_without_applying_deltas();
+                assert!(!panel.restart);
+            }
+        }
+    }
+
+    #[test]
+    fn every_host_status_has_a_line_in_both_locales() {
+        for &loc in Locale::all() {
+            let running = HostStatus::Running { addr: "127.0.0.1:1".parse().unwrap() };
+            assert!(status_text(loc, &running).contains("http://127.0.0.1:1/mcp"));
+            assert!(status_text(loc, &HostStatus::Failed("boom".into())).contains("boom"));
+            assert!(!status_text(loc, &HostStatus::Off).is_empty());
+        }
     }
 }

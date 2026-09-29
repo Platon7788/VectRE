@@ -67,29 +67,161 @@ pub struct TilesSettings {
     pub layout: String,
 }
 
-/// `[mcp]` — how the GUI describes / prefers `vectre-mcp`.
+/// `[mcp]` — MCP: GUI-хост внутри этого процесса (стадия MG, спек MG §14)
+/// и описание отдельного `vectre-mcp` для сниппета запуска.
 ///
-/// The shell does not spawn the server yet; these fields drive copy-paste
-/// snippets and a future Start/Stop control.
+/// Никогда не настраиваются (спек MG §14): адрес (только `127.0.0.1`),
+/// проверки Origin / Host, правило токена (пустой не открывает никого),
+/// доля агента в пуле, `patch` в GUI-хосте.
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpSettings {
-    /// Operator wants MCP available (preference flag).
-    pub enabled: bool,
-    /// Loopback HTTP port. Default 7391.
+    /// GUI-хост MCP включён (`gui`). По умолчанию **выкл.**: сетевой
+    /// слушатель — только по явному согласию.
+    pub gui: bool,
+    /// Порт GUI-хоста на `127.0.0.1` (`gui_port`). По умолчанию 7392 (7391
+    /// — у `vectre-mcp`: оба могут работать рядом).
+    pub gui_port: u16,
+    /// Токен GUI-хоста (`gui_token`): генерируется при первом включении,
+    /// «Сгенерировать заново» — новый (старый перестаёт действовать сразу).
+    pub gui_token: String,
+    /// Без токена (`gui_no_token`) — явная настройка с предупреждением.
+    pub gui_no_token: bool,
+    /// Записи агента (`agent_writes`): `direct` или `paused` (действует с
+    /// MG-4, шлюз записей).
+    pub agent_writes: AgentWrites,
+    /// Аргументы в журнале вызовов (`journal_args`): сводка или полный JSON
+    /// до 2 КиБ (канал «MCP» консоли, MG-6).
+    pub journal_args: JournalArgs,
+    /// Порт отдельного `vectre-mcp` для сниппета запуска. Default 7391.
     pub port: u16,
-    /// When true, generated snippets use `--no-token`.
+    /// Сниппет `vectre-mcp` — с `--no-token`.
     pub no_token: bool,
-    /// Optional fixed Bearer token; empty → snippet says "auto-generated".
+    /// Токен сниппета `vectre-mcp`; пусто — «сгенерированный, из stderr».
     pub token: String,
 }
 
+/// Записи агента в GUI-хосте (спек MG §12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentWrites {
+    #[default]
+    Direct,
+    Paused,
+}
+
+impl AgentWrites {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Paused => "paused",
+        }
+    }
+
+    #[must_use]
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s {
+            "direct" => Some(Self::Direct),
+            "paused" => Some(Self::Paused),
+            _ => None,
+        }
+    }
+}
+
+/// Аргументы вызова в журнале MCP (спек MG §9.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JournalArgs {
+    #[default]
+    Summary,
+    Full,
+}
+
+impl JournalArgs {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Full => "full",
+        }
+    }
+
+    #[must_use]
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s {
+            "summary" => Some(Self::Summary),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+/// Порт GUI-хоста по умолчанию.
+pub const GUI_PORT: u16 = 7392;
+/// Порт `vectre-mcp` по умолчанию.
+pub const SERVER_PORT: u16 = 7391;
+
 impl Default for McpSettings {
     fn default() -> Self {
-        Self { enabled: false, port: 7391, no_token: false, token: String::new() }
+        Self {
+            gui: false,
+            gui_port: GUI_PORT,
+            gui_token: String::new(),
+            gui_no_token: false,
+            agent_writes: AgentWrites::Direct,
+            journal_args: JournalArgs::Summary,
+            port: SERVER_PORT,
+            no_token: false,
+            token: String::new(),
+        }
     }
 }
 
 impl McpSettings {
+    /// URL GUI-хоста: `http://127.0.0.1:{gui_port}/mcp`.
+    #[must_use]
+    pub fn gui_endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.gui_port)
+    }
+
+    /// Подключение Claude Code к GUI-хосту (спек MG §13): клиент
+    /// `vectre-gui`, токен — в заголовке.
+    #[must_use]
+    pub fn claude_add_command(&self) -> String {
+        let mut cmd = format!(
+            "claude mcp add --transport http --scope user vectre-gui {}",
+            self.gui_endpoint()
+        );
+        if !self.gui_no_token {
+            cmd.push_str(&format!(" --header \"Authorization: Bearer {}\"", self.gui_token));
+        }
+        cmd
+    }
+
+    /// Запись `.mcp.json` проекта для GUI-хоста: токен — из переменной
+    /// окружения `VECTRE_GUI_TOKEN`, в репозиторий он не попадает.
+    #[must_use]
+    pub fn gui_mcp_json(&self) -> String {
+        let url = self.gui_endpoint();
+        if self.gui_no_token {
+            format!(
+                "{{\n  \"mcpServers\": {{\n    \"vectre-gui\": {{\n      \"type\": \"http\",\n      \"url\": \"{url}\"\n    }}\n  }}\n}}\n"
+            )
+        } else {
+            format!(
+                "{{\n  \"mcpServers\": {{\n    \"vectre-gui\": {{\n      \"type\": \"http\",\n      \"url\": \"{url}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer ${{VECTRE_GUI_TOKEN}}\"\n      }}\n    }}\n  }}\n}}\n"
+            )
+        }
+    }
+
+    /// Первое включение GUI-хоста: токена ещё нет — сгенерировать.
+    /// `true` — токен появился (настройки надо записать).
+    pub fn ensure_gui_token(&mut self, fresh: impl FnOnce() -> String) -> bool {
+        if self.gui && !self.gui_no_token && self.gui_token.is_empty() {
+            self.gui_token = fresh();
+            return true;
+        }
+        false
+    }
+
     /// `http://127.0.0.1:{port}/mcp`
     #[must_use]
     pub fn http_endpoint(&self) -> String {
@@ -198,8 +330,10 @@ impl Settings {
             doc.get_bool("application", "autosave_functions_after_autoanalyze").unwrap_or(true);
         let autosave_logs = doc.get_bool("application", "autosave_logs").unwrap_or(false);
         let layout = doc.get_str("tiles", "layout").unwrap_or("").to_owned();
-        let mcp_enabled = doc.get_bool("mcp", "enabled").unwrap_or(false);
-        let mcp_port = doc.get_int("mcp", "port").unwrap_or(7391).clamp(1, 65535) as u16;
+        let port = |key: &str, default: u16| {
+            doc.get_int("mcp", key).unwrap_or(i64::from(default)).clamp(1, 65535) as u16
+        };
+        let mcp_port = port("port", SERVER_PORT);
         let mcp_no_token = doc.get_bool("mcp", "no_token").unwrap_or(false);
         let mcp_token = doc.get_str("mcp", "token").unwrap_or("").to_owned();
         Self {
@@ -215,7 +349,18 @@ impl Settings {
             },
             tiles: TilesSettings { layout },
             mcp: McpSettings {
-                enabled: mcp_enabled,
+                gui: doc.get_bool("mcp", "gui").unwrap_or(false),
+                gui_port: port("gui_port", GUI_PORT),
+                gui_token: doc.get_str("mcp", "gui_token").unwrap_or("").to_owned(),
+                gui_no_token: doc.get_bool("mcp", "gui_no_token").unwrap_or(false),
+                agent_writes: doc
+                    .get_str("mcp", "agent_writes")
+                    .and_then(AgentWrites::from_code)
+                    .unwrap_or_default(),
+                journal_args: doc
+                    .get_str("mcp", "journal_args")
+                    .and_then(JournalArgs::from_code)
+                    .unwrap_or_default(),
                 port: mcp_port,
                 no_token: mcp_no_token,
                 token: mcp_token,
@@ -270,12 +415,16 @@ impl Settings {
         if !self.tiles.layout.is_empty() {
             doc.set("tiles", "layout", Value::Str(self.tiles.layout.clone()));
         }
-        if self.mcp.enabled
-            || self.mcp.port != 7391
-            || self.mcp.no_token
-            || !self.mcp.token.is_empty()
-        {
-            doc.set("mcp", "enabled", Value::Bool(self.mcp.enabled));
+        if self.mcp != McpSettings::default() {
+            let m = &self.mcp;
+            doc.set("mcp", "gui", Value::Bool(m.gui));
+            doc.set("mcp", "gui_port", Value::Int(i64::from(m.gui_port)));
+            if !m.gui_token.is_empty() {
+                doc.set("mcp", "gui_token", Value::Str(m.gui_token.clone()));
+            }
+            doc.set("mcp", "gui_no_token", Value::Bool(m.gui_no_token));
+            doc.set("mcp", "agent_writes", Value::Str(m.agent_writes.code().to_owned()));
+            doc.set("mcp", "journal_args", Value::Str(m.journal_args.code().to_owned()));
             doc.set("mcp", "port", Value::Int(i64::from(self.mcp.port)));
             doc.set("mcp", "no_token", Value::Bool(self.mcp.no_token));
             if !self.mcp.token.is_empty() {
@@ -404,6 +553,62 @@ mod tests {
             crate::settings::format::parse("[application]\nlanguage = \"de\"\n").unwrap();
         let s = Settings::from_document(&bogus_lang);
         assert_eq!(s.application.language, Locale::Ru);
+    }
+
+    #[test]
+    fn mcp_gui_host_is_off_by_default_and_round_trips() {
+        let s = Settings::default();
+        assert!(!s.mcp.gui, "the GUI host listens only after an explicit opt-in");
+        assert_eq!(s.mcp.gui_port, 7392);
+        assert!(s.mcp.gui_token.is_empty());
+        let text = crate::settings::format::serialize(&s.to_document());
+        assert!(!text.contains("[mcp]"), "defaults write no [mcp] section");
+
+        let mcp = McpSettings {
+            gui: true,
+            gui_port: 7400,
+            gui_token: "3f1c".into(),
+            gui_no_token: true,
+            agent_writes: AgentWrites::Paused,
+            journal_args: JournalArgs::Full,
+            ..McpSettings::default()
+        };
+        let s = Settings { mcp, ..Default::default() };
+        assert_eq!(Settings::from_document(&s.to_document()), s);
+        // The removed `enabled` preference is ignored, not an error.
+        let doc = crate::settings::format::parse("[mcp]\nenabled = true\n").unwrap();
+        assert_eq!(Settings::from_document(&doc).mcp, McpSettings::default());
+    }
+
+    #[test]
+    fn the_first_enable_generates_a_token_once() {
+        let mut m = McpSettings::default();
+        assert!(!m.ensure_gui_token(|| "t1".into()), "off: no token");
+        m.gui = true;
+        assert!(m.ensure_gui_token(|| "t1".into()));
+        assert!(!m.ensure_gui_token(|| "t2".into()));
+        assert_eq!(m.gui_token, "t1");
+        let mut m = McpSettings { gui: true, gui_no_token: true, ..McpSettings::default() };
+        assert!(!m.ensure_gui_token(|| "t".into()), "no token asked for");
+    }
+
+    #[test]
+    fn claude_code_snippets_name_the_gui_host() {
+        let m = McpSettings { gui_token: "abc".into(), ..McpSettings::default() };
+        assert_eq!(
+            m.claude_add_command(),
+            "claude mcp add --transport http --scope user vectre-gui \
+             http://127.0.0.1:7392/mcp --header \"Authorization: Bearer abc\""
+        );
+        let json = m.gui_mcp_json();
+        assert!(json.contains("\"vectre-gui\""), "{json}");
+        assert!(json.contains("Bearer ${VECTRE_GUI_TOKEN}"), "the token stays out of the repo");
+        assert!(!json.contains("abc"));
+        let open = McpSettings { gui_no_token: true, ..m };
+        assert!(!open.claude_add_command().contains("Authorization"));
+        assert!(!open.gui_mcp_json().contains("Authorization"));
+        let _: serde_json::Value = serde_json::from_str(&open.gui_mcp_json()).unwrap();
+        let _: serde_json::Value = serde_json::from_str(&json).unwrap();
     }
 
     #[test]

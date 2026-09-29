@@ -23,12 +23,15 @@ mod dialogs;
 mod event_loop;
 mod gpu;
 mod graph;
+#[cfg(any(test, feature = "test-harness"))]
+pub mod harness;
 mod i18n;
 mod line_build;
 pub mod listing_doc;
 mod listing_pane;
 pub(crate) mod listing_source;
 mod logs;
+mod mcp_host;
 mod nav;
 mod navmap;
 mod panic_hook;

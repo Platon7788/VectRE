@@ -407,6 +407,12 @@ pub struct App {
     /// `view.images` — каждый кадр (`image_tabs`); события (`Activate`,
     /// `CloseRequested`, `Reordered`) — обратно в App.
     sample_tabs: crate::sample_tabs::SampleTabs,
+    /// MG-3: GUI-хост MCP — жизненный цикл, вкладки агента, контекст,
+    /// команды (`app_agent.rs`).
+    pub(crate) agent: agent::AgentSide,
+    /// Писать ли настройки в `VectRE.app` рядом с exe. `false` — App без
+    /// окна для тестов (`App::headless`): тест не трогает файл программы.
+    persist_settings: bool,
 }
 
 fn format_bytes(n: u64) -> String {
@@ -438,7 +444,29 @@ fn sample_offer_row(ui: &mut Ui, label: &str, value: &str) {
 
 impl App {
     pub fn new(wake: impl Fn() + Send + 'static) -> Self {
-        let settings = settings::store::load_or_init();
+        Self::with_settings(settings::store::load_or_init(), true, wake)
+    }
+
+    /// App без окна (тесты, фича `test-harness`): настройки — данные, не
+    /// `VectRE.app` рядом с exe, и на диск не пишутся.
+    #[cfg(any(test, feature = "test-harness"))]
+    pub(crate) fn headless(settings: Settings, wake: impl Fn() + Send + 'static) -> Self {
+        Self::with_settings(settings, false, wake)
+    }
+
+    fn with_settings(
+        settings: Settings,
+        persist_settings: bool,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
+        // Будильник UI делят пул и GUI-хост MCP: `wake` не обязан быть
+        // `Sync` (прокси winit) — под замком.
+        let wake = std::sync::Mutex::new(wake);
+        let wake: crate::mcp_host::Waker = Arc::new(move || {
+            if let Ok(w) = wake.lock() {
+                w();
+            }
+        });
         let tiles = tiles::load(&settings.tiles.layout);
         Self {
             phase: Phase::Splash,
@@ -513,7 +541,10 @@ impl App {
             confirm: ConfirmState::default(),
             exit_confirmed: false,
             view: ViewState::new(),
-            worker: Worker::spawn(wake),
+            worker: Worker::spawn({
+                let wake = Arc::clone(&wake);
+                move || wake()
+            }),
             persisted_tiles: tiles.clone(),
             tiles,
             tiles_dirty_at: None,
@@ -528,6 +559,8 @@ impl App {
                 tabs.set_theme(crate::theme::tab_theme());
                 tabs
             },
+            agent: agent::AgentSide::new(wake),
+            persist_settings,
         }
     }
 
@@ -595,6 +628,7 @@ impl App {
     /// другими: ответы воркера разбираются, автоанализ подаёт задания.
     pub(crate) fn tick_background(&mut self) {
         self.poll_worker();
+        self.agent_tick();
         self.request_missing();
         self.console_state.autosave_tick(self.settings.application.autosave_logs);
     }
@@ -607,6 +641,9 @@ impl App {
             let _prof = prof_core::profile_scope!("app::poll_worker", category = "ui");
             self.poll_worker();
         }
+        // MG-3: команды и контекст GUI-хоста MCP — сразу после ответов пула
+        // (слот, открытый этим кадром, уже виден агенту).
+        self.agent_tick();
         // LOG-1: строка отчёта о времени — на языке интерфейса.
         crate::perf_log::set_locale(self.locale());
         self.console_state.autosave_tick(self.settings.application.autosave_logs);
@@ -780,11 +817,25 @@ impl App {
         let title = self.locale().t(Key::SettingsTitle);
         let spec = settings_window(ctx.viewport_rect());
         let mut changed = false;
+        let mut mcp = settings::view::McpPanel {
+            status: self.agent.status(),
+            show_token: self.agent.show_token,
+            restart: false,
+        };
         tool_window("vect_settings_window_v1", title, ICON_SETTINGS, &mut self.settings_open, spec)
             .show(&ctx, |ui| {
-                changed =
-                    settings::view::show(ui, tokens, &mut self.settings, &mut self.settings_tab);
+                changed = settings::view::show(
+                    ui,
+                    tokens,
+                    &mut self.settings,
+                    &mut self.settings_tab,
+                    &mut mcp,
+                );
             });
+        self.agent.show_token = mcp.show_token;
+        if mcp.restart {
+            self.agent.request_restart();
+        }
         if changed {
             self.save_settings();
         }
@@ -967,6 +1018,8 @@ impl App {
     fn handle_tagged(&mut self, epoch: u64, msg: Msg) {
         if project_hub::is_hub_tag(epoch) {
             self.on_hub_reply(epoch, msg);
+        } else if agent::is_agent_tag(epoch) {
+            self.on_agent_reply(epoch, msg);
         } else {
             self.handle_msg(msg);
         }
@@ -2208,6 +2261,9 @@ impl App {
             return;
         }
         self.settings_dirty_at = None;
+        if !self.persist_settings {
+            return;
+        }
         if let Err(e) = settings::store::save(&self.settings) {
             tracing::warn!("failed to save VectRE.app: {e}");
         }
@@ -3704,7 +3760,9 @@ impl App {
                     }
                 }
             }
-            Msg::Opened { image_id, bits, base, entry, dump_meta, facts, source } => {
+            Msg::Opened { image_id, bits, base, entry, dump_meta, facts, source, image, key } => {
+                // MG-3: образ слота и ключ `imgN` — вкладка видна агенту.
+                self.note_agent_slot(image_id, image, key);
                 self.index_facts.insert(image_id, facts);
                 match source {
                     Some(source) => self.index_sources.insert(image_id, source),
@@ -3773,6 +3831,7 @@ impl App {
                 }
             }
             Msg::Perf { image_id, report } => {
+                self.note_agent_report(image_id, &report);
                 // Воркер уже опубликовал отчёт; здесь — итог вкладки.
                 if let Some(session) = self.perf_sessions.get_mut(&image_id) {
                     session.add_peak(report.peak_private);
@@ -4019,6 +4078,9 @@ impl App {
     /// бегущий discovery прервать нельзя, он умрёт с процессом).
     /// `false` — пул не остановился за `SHUTDOWN_WAIT`.
     pub(crate) fn shutdown(&mut self) -> bool {
+        // MG-3 (спек MG §13): GUI-хост MCP — первым, пока пул жив: идущие
+        // вызовы агента получают «VectRE GUI is closing», а не обрыв.
+        self.shutdown_mcp_host();
         // LOG-1: идущие прогоны и итоги открытых вкладок — до остановки пула.
         let mut sessions: Vec<u64> = self.perf_sessions.keys().copied().collect();
         sessions.extend(self.autoanalyze.keys().copied());
@@ -4312,6 +4374,7 @@ impl App {
     /// Новое поле «на образ» в `App` обязано чиститься здесь.
     fn forget_image(&mut self, image_id: u64) {
         self.finish_perf_session(image_id, vect_perf::Outcome::TabClosed);
+        self.forget_agent_tab(image_id);
         self.search_state.forget(image_id);
         if let Some(epoch) = self.image_epoch.remove(&image_id) {
             self.worker.send_tagged(epoch, Job::CloseImage { image_id });
@@ -5338,7 +5401,8 @@ fn job_image(job: &Job) -> Option<u64> {
         | Job::Xrefs { image_id, .. }
         | Job::ApplySeeds { image_id, .. }
         | Job::RefreshFunctions { image_id }
-        | Job::VerifySampleChecksum { image_id, .. } => Some(*image_id),
+        | Job::VerifySampleChecksum { image_id, .. }
+        | Job::Agent { image_id, .. } => Some(*image_id),
         Job::Open { .. }
         | Job::AddImage { .. }
         | Job::RemoveImage { .. }
@@ -5521,6 +5585,9 @@ mod autoanalyze_memory;
 #[cfg(test)]
 #[path = "app_live_seeds_test.rs"]
 mod live_seeds_test;
+
+#[path = "app_agent.rs"]
+mod agent;
 
 #[cfg(all(test, windows))]
 #[path = "app_cpu_cost.rs"]
@@ -6299,6 +6366,8 @@ mod tests {
             dump_meta: None,
             facts: String::new(),
             source: None,
+            image: None,
+            key: None,
         });
         app.handle_msg(Msg::Functions {
             image_id: 1,
@@ -6402,6 +6471,8 @@ mod tests {
             facts: "discovery-facts/1:test".into(),
             source: vect_project::IndexSource::capture(&std::env::current_exe().expect("exe"), &[])
                 .ok(),
+            image: None,
+            key: None,
         });
         app.handle_msg(Msg::Functions {
             image_id: 1,

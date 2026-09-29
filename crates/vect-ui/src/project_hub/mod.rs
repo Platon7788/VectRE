@@ -45,7 +45,7 @@ use egui_vtable::{
 use egui_vtree::{NodeId, TreeArena, TreeConfig, TreeState, virtual_tree_with};
 use vect_theme::Tokens;
 
-pub(crate) use exec::{Claim, is_hub_tag};
+pub(crate) use exec::{Claim, HUB_TAG, is_hub_tag};
 use exec::{Exec, Next};
 pub(crate) use model::same_path;
 pub(crate) use model::{Action, Effect, FreeEntry};

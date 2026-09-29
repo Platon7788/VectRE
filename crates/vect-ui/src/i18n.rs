@@ -206,7 +206,6 @@ pub enum Key {
     DropOpen,
     DropOpenProject,
     SettingsMcp,
-    SettingsMcpEnabled,
     SettingsMcpPort,
     SettingsMcpNoToken,
     SettingsMcpToken,
@@ -214,6 +213,27 @@ pub enum Key {
     SettingsMcpCopyJson,
     SettingsMcpCopyCmd,
     SettingsMcpHint,
+    SettingsMcpGuiTitle,
+    SettingsMcpGuiEnabled,
+    SettingsMcpGuiHint,
+    SettingsMcpGuiToken,
+    SettingsMcpShow,
+    SettingsMcpHide,
+    SettingsMcpCopyToken,
+    SettingsMcpRegenerate,
+    SettingsMcpGuiNoToken,
+    SettingsMcpGuiNoTokenWarn,
+    SettingsMcpCopyClaude,
+    SettingsMcpCopyGuiJson,
+    SettingsMcpJsonHint,
+    SettingsMcpRestart,
+    McpStatusOff,
+    McpStatusStarting,
+    McpStatusRunning,
+    McpStatusFailed,
+    McpStatusStopping,
+    McpHostFailed,
+    SettingsMcpServerTitle,
     HubProjects,
     HubAccept,
     HubCancel,
@@ -596,7 +616,6 @@ impl Key {
         Self::DropOpen,
         Self::DropOpenProject,
         Self::SettingsMcp,
-        Self::SettingsMcpEnabled,
         Self::SettingsMcpPort,
         Self::SettingsMcpNoToken,
         Self::SettingsMcpToken,
@@ -604,6 +623,27 @@ impl Key {
         Self::SettingsMcpCopyJson,
         Self::SettingsMcpCopyCmd,
         Self::SettingsMcpHint,
+        Self::SettingsMcpGuiTitle,
+        Self::SettingsMcpGuiEnabled,
+        Self::SettingsMcpGuiHint,
+        Self::SettingsMcpGuiToken,
+        Self::SettingsMcpShow,
+        Self::SettingsMcpHide,
+        Self::SettingsMcpCopyToken,
+        Self::SettingsMcpRegenerate,
+        Self::SettingsMcpGuiNoToken,
+        Self::SettingsMcpGuiNoTokenWarn,
+        Self::SettingsMcpCopyClaude,
+        Self::SettingsMcpCopyGuiJson,
+        Self::SettingsMcpJsonHint,
+        Self::SettingsMcpRestart,
+        Self::McpStatusOff,
+        Self::McpStatusStarting,
+        Self::McpStatusRunning,
+        Self::McpStatusFailed,
+        Self::McpStatusStopping,
+        Self::McpHostFailed,
+        Self::SettingsMcpServerTitle,
         Self::HubProjects,
         Self::HubAccept,
         Self::HubCancel,
@@ -995,9 +1035,6 @@ impl Key {
                 ("Отпустите, чтобы открыть проект", "Drop to open the project")
             }
             Self::SettingsMcp => ("MCP", "MCP"),
-            Self::SettingsMcpEnabled => {
-                ("Показывать MCP в настройках как предпочтение", "Prefer MCP (saved preference)")
-            }
             Self::SettingsMcpPort => ("Порт", "Port"),
             Self::SettingsMcpNoToken => ("Без токена (--no-token)", "No token (--no-token)"),
             Self::SettingsMcpToken => (
@@ -1008,9 +1045,47 @@ impl Key {
             Self::SettingsMcpCopyJson => ("Копировать mcp.json", "Copy mcp.json"),
             Self::SettingsMcpCopyCmd => ("Копировать команду", "Copy command"),
             Self::SettingsMcpHint => (
-                "Сервер — отдельный процесс vectre-mcp. GUI пока не запускает его; скопируйте URL или mcp.json в Cursor/Claude.",
-                "Server is the separate vectre-mcp process. The GUI does not spawn it yet; copy the URL or mcp.json into Cursor/Claude.",
+                "Отдельный процесс vectre-mcp со своим рабочим пространством (не видит вкладки GUI): запустите его командой и подключите клиента по URL или mcp.json.",
+                "A separate vectre-mcp process with its own workspace (it does not see the GUI tabs): start it with the command and connect the client by URL or mcp.json.",
             ),
+            Self::SettingsMcpGuiTitle => ("MCP в GUI", "MCP in the GUI"),
+            Self::SettingsMcpGuiEnabled => {
+                ("Включить MCP в GUI (только 127.0.0.1)", "Enable MCP in the GUI (127.0.0.1 only)")
+            }
+            Self::SettingsMcpGuiHint => (
+                "Агент (Claude Code и др.) видит вкладки GUI и читает их общую базу — без второго анализа и второй копии в памяти.",
+                "An agent (Claude Code etc.) sees the GUI tabs and reads their shared database — no second analysis, no second copy in memory.",
+            ),
+            Self::SettingsMcpGuiToken => ("Токен", "Token"),
+            Self::SettingsMcpShow => ("Показать", "Show"),
+            Self::SettingsMcpHide => ("Скрыть", "Hide"),
+            Self::SettingsMcpCopyToken => ("Копировать токен", "Copy token"),
+            Self::SettingsMcpRegenerate => ("Сгенерировать заново", "Regenerate"),
+            Self::SettingsMcpGuiNoToken => ("Без токена", "No token"),
+            Self::SettingsMcpGuiNoTokenWarn => (
+                "Без токена любой процесс этого компьютера может читать открытые образы.",
+                "Without a token any process on this computer can read the open samples.",
+            ),
+            Self::SettingsMcpCopyClaude => {
+                ("Копировать команду Claude Code", "Copy the Claude Code command")
+            }
+            Self::SettingsMcpCopyGuiJson => ("Копировать .mcp.json", "Copy .mcp.json"),
+            Self::SettingsMcpJsonHint => (
+                ".mcp.json берёт токен из переменной окружения VECTRE_GUI_TOKEN — в репозиторий он не попадает.",
+                ".mcp.json reads the token from the VECTRE_GUI_TOKEN environment variable, so it never lands in a repository.",
+            ),
+            Self::SettingsMcpRestart => ("Перезапустить", "Restart"),
+            Self::McpStatusOff => ("выключен", "off"),
+            Self::McpStatusStarting => ("запускается…", "starting…"),
+            Self::McpStatusRunning => ("слушает {addr}", "listening on {addr}"),
+            Self::McpStatusFailed => ("не запущен: {err}", "not running: {err}"),
+            Self::McpStatusStopping => ("останавливается…", "stopping…"),
+            Self::McpHostFailed => {
+                ("MCP в GUI не запущен: {err}", "MCP in the GUI did not start: {err}")
+            }
+            Self::SettingsMcpServerTitle => {
+                ("Отдельный сервер vectre-mcp", "Standalone vectre-mcp server")
+            }
             Self::HubProjects => ("Проекты", "Projects"),
             Self::HubAccept => ("Принять", "Accept"),
             Self::HubCancel => ("Отмена", "Cancel"),
@@ -1458,7 +1533,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 344);
+        assert_eq!(Key::ALL.len(), 364);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

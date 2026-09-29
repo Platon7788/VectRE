@@ -86,8 +86,28 @@ rodio.workspace      = true
 # Live-watcher `.vectre`: MCP-tool в другом процессе перезаписал файл —
 # UI автоматически шлёт `Job::ReloadProjectOverlay`, не ждёт Ctrl+R.
 notify.workspace     = true
+# MG-3: GUI-хост MCP (`mcp_host`) — те же инструменты, что `vectre-mcp`,
+# над вкладками и базой GUI. Runtime tokio создаётся только при включённом
+# хосте (`[mcp] gui`, по умолчанию выкл.).
+vect-mcp.workspace   = true
+tokio.workspace      = true
+tokio-util.workspace = true
+axum.workspace       = true
+
+[features]
+# App без окна для интеграционных тестов (`harness`): настоящие пул, слоты,
+# писатель проекта и GUI-хост MCP на порту 0, без `VectRE.app` рядом с exe.
+# Включает только dev-зависимость пакета на себя (как `test-hooks` у
+# vect-mcp): сборка `vect-ui.exe` его не видит.
+test-harness = []
 
 [dev-dependencies]
+vect-ui = { path = ".", features = ["test-harness"] }
+# Сценарии зеркала обоих хостов (`gui_mirror_test`).
+vect-mcp = { workspace = true, features = ["testkit"] }
+# Клиент MCP — тем же SDK, что у тестов vect-mcp.
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
+reqwest = { version = "0.13", default-features = false }
 # Хаб: перетаскивание мышью по кадрам (`project_hub` тесты).
 egui-test-rig.workspace = true
 

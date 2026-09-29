@@ -1,0 +1,223 @@
+//! [`GuiLink`] поверх пула и `App` (спек MG §3): три канала между MCP и GUI.
+//!
+//! 1. **Чтение агента** — задание в пуле ([`WorkerPort::run_agent`]), мимо
+//!    UI-потока: кадр его не ждёт, и оно не ждёт кадра.
+//! 2. **Команда `App`** ([`Envelope`]) — всё, что меняет состояние GUI;
+//!    исполняется на UI-потоке в `App::agent_tick`. UI-поток обязан
+//!    **принять** команду за [`ACCEPT_WAIT`] (иначе «the GUI is not
+//!    responding», спек §13); ответ может прийти позже (открытие файла ждёт
+//!    слота).
+//! 3. **Контекст** ([`ContextCell`]) — опубликованное App, чтение без
+//!    ожидания.
+//!
+//! Связь живёт, пока запущен хост: остановка ([`UiLink::close`]) роняет
+//! задания агента в очереди, останавливает идущие и отказывает новым
+//! командам — вызовы получают «VectRE GUI is closing», а не висят.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use tokio::sync::oneshot;
+use vect_mcp::workspace::BoxFuture;
+use vect_mcp::{
+    AgentCmd, AgentJob, AgentPriority, AgentReply, GuiContext, GuiGone, GuiLink, SlotGone, TabRef,
+};
+
+use super::Waker;
+use super::context::ContextCell;
+use crate::worker::WorkerPort;
+
+/// Сколько команда ждёт, пока UI-поток её примет (спек MG §13). Свёрнутое
+/// окно тикает не реже `HIDDEN_TICK` (250 мс) — предел с запасом в разы.
+pub(crate) const ACCEPT_WAIT: Duration = Duration::from_secs(5);
+
+/// Команда агента на пути к UI-потоку. Уронить конверт — ответить «VectRE
+/// GUI is closing».
+pub(crate) struct Envelope {
+    pub(crate) cmd: AgentCmd,
+    accepted: Option<oneshot::Sender<()>>,
+    reply: oneshot::Sender<AgentReply>,
+}
+
+impl Envelope {
+    /// UI-поток взял команду: предел [`ACCEPT_WAIT`] снят, ответ — когда
+    /// будет готов.
+    pub(crate) fn accept(&mut self) {
+        if let Some(tx) = self.accepted.take() {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Ответить агенту (агент мог уже уйти — тогда ничего).
+    pub(crate) fn reply(mut self, reply: AgentReply) {
+        self.accept();
+        let _ = self.reply.send(reply);
+    }
+}
+
+/// Общее у связи и `App`: канал команд, будильник UI, контекст. Живёт с
+/// первого включения хоста до конца `App`; связи ([`UiLink`]) меняются с
+/// каждым запуском хоста.
+pub(crate) struct Bridge {
+    tx: Mutex<mpsc::Sender<Envelope>>,
+    wake: Waker,
+    pub(crate) ctx: ContextCell,
+}
+
+impl Bridge {
+    /// Мост и приёмник команд для `App`.
+    pub(crate) fn new(wake: Waker) -> (Arc<Self>, mpsc::Receiver<Envelope>) {
+        let (tx, rx) = mpsc::channel();
+        (Arc::new(Self { tx: Mutex::new(tx), wake, ctx: ContextCell::default() }), rx)
+    }
+}
+
+/// Связь одного запуска хоста (см. модуль).
+pub(crate) struct UiLink {
+    port: WorkerPort,
+    bridge: Arc<Bridge>,
+    closing: AtomicBool,
+}
+
+impl UiLink {
+    pub(crate) fn new(port: WorkerPort, bridge: Arc<Bridge>) -> Arc<Self> {
+        Arc::new(Self { port, bridge, closing: AtomicBool::new(false) })
+    }
+
+    /// Хост останавливается: новые команды и задания — «VectRE GUI is
+    /// closing», задания в очереди пула уронены, идущие остановлены.
+    pub(crate) fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        self.port.drop_agent_work();
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst) || self.port.is_closed()
+    }
+}
+
+impl GuiLink for UiLink {
+    fn run_on_slot(&self, tab: TabRef, prio: AgentPriority, job: AgentJob) -> Result<(), SlotGone> {
+        if self.is_closing() {
+            // Уронено, не исполнившись: вызов получит «VectRE GUI is closing».
+            drop(job);
+            return Ok(());
+        }
+        self.port.run_agent(tab, prio, job)
+    }
+
+    fn command(&self, cmd: AgentCmd) -> BoxFuture<Result<AgentReply, GuiGone>> {
+        if self.is_closing() {
+            return Box::pin(async { Err(GuiGone::Closing) });
+        }
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let envelope = Envelope { cmd, accepted: Some(accepted_tx), reply: reply_tx };
+        let sent = self.bridge.tx.lock().unwrap_or_else(PoisonError::into_inner).send(envelope);
+        if sent.is_err() {
+            return Box::pin(async { Err(GuiGone::Closing) });
+        }
+        (self.bridge.wake)();
+        Box::pin(async move {
+            match tokio::time::timeout(ACCEPT_WAIT, accepted_rx).await {
+                Err(_elapsed) => return Err(GuiGone::NotResponding),
+                // Конверт уронен, не принят: App закрывается.
+                Ok(Err(_)) => return Err(GuiGone::Closing),
+                Ok(Ok(())) => {}
+            }
+            reply_rx.await.map_err(|_| GuiGone::Closing)
+        })
+    }
+
+    fn context(&self) -> Arc<GuiContext> {
+        self.bridge.ctx.current()
+    }
+
+    fn overlay(&self, gui_id: u64) -> Option<Arc<BTreeMap<u64, String>>> {
+        self.bridge.ctx.overlay(gui_id)
+    }
+
+    fn wait_context(&self, since: u64, timeout: Duration) -> BoxFuture<Arc<GuiContext>> {
+        let mut rx = self.bridge.ctx.subscribe();
+        Box::pin(async move {
+            let _ = tokio::time::timeout(timeout, rx.wait_for(|c| c.version > since)).await;
+            Arc::clone(&rx.borrow())
+        })
+    }
+
+    fn slot_version(&self, tab: TabRef) -> u64 {
+        self.port.slot_version(tab)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    use vect_mcp::AgentCmd;
+
+    use super::*;
+    use crate::worker::Worker;
+
+    fn link() -> (Worker, Arc<UiLink>, mpsc::Receiver<Envelope>) {
+        let worker = Worker::spawn_with_threads(2, || {});
+        let (bridge, rx) = Bridge::new(Arc::new(|| {}));
+        let link = UiLink::new(worker.port(), bridge);
+        (worker, link, rx)
+    }
+
+    fn cmd() -> AgentCmd {
+        AgentCmd::Open { path: PathBuf::from("a.exe"), shown: "a.exe".into() }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    #[test]
+    fn a_command_is_answered_once_the_ui_thread_replies() {
+        let (_worker, link, rx) = link();
+        let rt = runtime();
+        let pending = link.command(cmd());
+        let env = rx.recv().expect("the command reached the App");
+        assert_eq!(env.cmd, cmd());
+        env.reply(AgentReply::Done { changed: true });
+        assert_eq!(rt.block_on(pending), Ok(AgentReply::Done { changed: true }));
+    }
+
+    #[test]
+    fn a_dropped_command_or_a_closed_link_says_the_gui_is_closing() {
+        let (_worker, link, rx) = link();
+        let rt = runtime();
+        let pending = link.command(cmd());
+        drop(rx.recv().unwrap());
+        assert_eq!(rt.block_on(pending), Err(GuiGone::Closing));
+
+        // Принятая, но уроненная до ответа (App закрылся) — то же.
+        let pending = link.command(cmd());
+        let mut env = rx.recv().unwrap();
+        env.accept();
+        drop(env);
+        assert_eq!(rt.block_on(pending), Err(GuiGone::Closing));
+
+        link.close();
+        assert_eq!(rt.block_on(link.command(cmd())), Err(GuiGone::Closing));
+        assert!(rx.try_recv().is_err(), "a closed link sends nothing to the App");
+    }
+
+    /// Спек MG §13: UI-поток не принял команду за [`ACCEPT_WAIT`] — «the
+    /// GUI is not responding»; принятая команда ждёт ответа сколько нужно.
+    #[test]
+    fn a_command_the_ui_thread_never_takes_is_not_responding() {
+        let (_worker, link, _rx) = link();
+        let rt = runtime();
+        let t0 = Instant::now();
+        assert_eq!(rt.block_on(link.command(cmd())), Err(GuiGone::NotResponding));
+        let waited = t0.elapsed();
+        assert!(waited >= ACCEPT_WAIT && waited < ACCEPT_WAIT * 2, "{waited:?}");
+    }
+}

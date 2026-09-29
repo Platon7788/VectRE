@@ -1,0 +1,241 @@
+//! App без окна для интеграционных тестов (фича `test-harness`, спек MG
+//! §16.1): настоящие пул, слоты, писатель проекта, публикация контекста и
+//! GUI-хост MCP на свободном порту — без окна, GPU, трея и `VectRE.app`.
+//!
+//! `App` живёт на своём потоке (`vect-ui-harness`) и крутится, как
+//! свёрнутое окно (`tick_background`), паркуясь до будильника (ответ пула,
+//! команда агента) или 20 мс. Тест управляет им, как пользователь: бросает
+//! файл, закрывает вкладку, меняет настройки MCP; агент говорит с хостом по
+//! HTTP.
+//!
+//! Предложение анализа (сплэш образца) харнесс принимает сам — «анализ
+//! разблокирован, без автоанализа».
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::app::App;
+use crate::mcp_host::HostStatus;
+
+/// Вкладка глазами теста.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabProbe {
+    pub image_id: u64,
+    /// Слот вкладки открыт в пуле (агент её видит).
+    pub slot: bool,
+    /// Список функций окончательный (discovery кончилась).
+    pub ready: bool,
+}
+
+/// Состояние GUI-хоста глазами теста.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostState {
+    Off,
+    Starting,
+    Running(SocketAddr),
+    Failed(String),
+    Stopping,
+}
+
+impl From<HostStatus> for HostState {
+    fn from(s: HostStatus) -> Self {
+        match s {
+            HostStatus::Off => Self::Off,
+            HostStatus::Starting => Self::Starting,
+            HostStatus::Running { addr } => Self::Running(addr),
+            HostStatus::Failed(e) => Self::Failed(e),
+            HostStatus::Stopping => Self::Stopping,
+        }
+    }
+}
+
+/// Как запустить.
+#[derive(Debug, Clone)]
+pub struct HarnessOptions {
+    /// GUI-хост MCP включён сразу.
+    pub host: bool,
+    /// Порт хоста; `0` — любой свободный.
+    pub port: u16,
+    /// С токеном (сгенерированным) или явно без.
+    pub token: bool,
+}
+
+impl Default for HarnessOptions {
+    fn default() -> Self {
+        Self { host: true, port: 0, token: true }
+    }
+}
+
+type Cmd = Box<dyn FnOnce(&mut App) + Send>;
+
+/// Запущенный App без окна (см. модуль). Уронить — выйти из App, как
+/// окно (`App::shutdown`: хост, писатель, пул).
+pub struct GuiHarness {
+    tx: Option<mpsc::Sender<Cmd>>,
+    thread: Option<thread::JoinHandle<bool>>,
+    app_thread: thread::Thread,
+}
+
+/// Стек потока App — как у пула (запросы на нём не считаются, но разбор
+/// ответов и отрисовки нет — запас не мешает).
+const STACK: usize = 8 << 20;
+
+impl GuiHarness {
+    /// Хост включён, порт свободный, токен сгенерирован.
+    pub fn start() -> Self {
+        Self::start_with(HarnessOptions::default())
+    }
+
+    pub fn start_with(opts: HarnessOptions) -> Self {
+        let (tx, rx) = mpsc::channel::<Cmd>();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("vect-ui-harness".to_owned())
+            .stack_size(STACK)
+            .spawn(move || {
+                let me = thread::current();
+                let _ = ready_tx.send(me.clone());
+                let mut settings = crate::settings::Settings::default();
+                settings.mcp.gui = opts.host;
+                settings.mcp.gui_port = opts.port;
+                settings.mcp.gui_no_token = !opts.token;
+                let mut app = App::headless(settings, move || me.unpark());
+                app.harness_prepare();
+                loop {
+                    loop {
+                        match rx.try_recv() {
+                            Ok(cmd) => cmd(&mut app),
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => return app.shutdown(),
+                        }
+                    }
+                    app.harness_tick();
+                    thread::park_timeout(Duration::from_millis(20));
+                }
+            })
+            .expect("the harness thread");
+        let app_thread = ready_rx.recv().expect("the harness thread starts");
+        Self { tx: Some(tx), thread: Some(thread), app_thread }
+    }
+
+    /// `f` на потоке App; ответ — его итог.
+    fn run<T: Send + 'static>(&self, f: impl FnOnce(&mut App) -> T + Send + 'static) -> T {
+        let (rtx, rrx) = mpsc::channel();
+        let cmd: Cmd = Box::new(move |app| {
+            let _ = rtx.send(f(app));
+        });
+        self.tx.as_ref().expect("the harness is running").send(cmd).expect("the App thread");
+        self.app_thread.unpark();
+        rrx.recv().expect("the App thread answers")
+    }
+
+    /// Ждать, пока `f` не вернёт `Some`, не дольше `limit` (опрос раз в
+    /// 5 мс на потоке App).
+    fn wait<T: Send + 'static>(
+        &self,
+        limit: Duration,
+        f: impl Fn(&mut App) -> Option<T> + Send + Sync + Clone + 'static,
+    ) -> Option<T> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(v) = self.run(f.clone()) {
+                return Some(v);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub fn host(&self) -> HostState {
+        self.run(|app| app.harness_host()).into()
+    }
+
+    /// Ждать устойчивого состояния хоста (не `Starting` / `Stopping`).
+    pub fn wait_host(&self, limit: Duration) -> HostState {
+        self.wait(limit, |app| match app.harness_host() {
+            HostStatus::Starting | HostStatus::Stopping => None,
+            other => Some(HostState::from(other)),
+        })
+        .unwrap_or_else(|| self.host())
+    }
+
+    /// URL хоста (`http://127.0.0.1:<порт>/mcp`), если он слушает.
+    pub fn url(&self) -> Option<String> {
+        match self.wait_host(Duration::from_secs(30)) {
+            HostState::Running(addr) => Some(format!("http://{addr}/mcp")),
+            _ => None,
+        }
+    }
+
+    /// Токен хоста (`None` — без токена).
+    pub fn token(&self) -> Option<String> {
+        self.run(|app| app.harness_token())
+    }
+
+    /// Пользователь бросил файл в окно.
+    pub fn open(&self, path: &Path) {
+        let path = path.to_path_buf();
+        self.run(move |app| app.harness_open(path));
+    }
+
+    /// Вкладка файла `path` (канонический путь или путь вкладки).
+    pub fn tab(&self, path: &Path) -> Option<TabProbe> {
+        let path = path.to_path_buf();
+        self.run(move |app| app.harness_tab(&path))
+    }
+
+    /// Ждать вкладку `path` со слотом и готовым списком функций.
+    pub fn wait_tab(&self, path: &Path, limit: Duration) -> Option<TabProbe> {
+        let path: PathBuf = path.to_path_buf();
+        self.wait(limit, move |app| app.harness_tab(&path).filter(|t| t.slot && t.ready))
+    }
+
+    /// Пользователь закрыл вкладку.
+    pub fn close_tab(&self, image_id: u64) {
+        self.run(move |app| app.harness_close(image_id));
+    }
+
+    /// Настройки → MCP: включатель.
+    pub fn set_host(&self, enabled: bool) {
+        self.run(move |app| app.harness_settings(|s| s.mcp.gui = enabled));
+    }
+
+    /// Настройки → MCP: порт.
+    pub fn set_port(&self, port: u16) {
+        self.run(move |app| app.harness_settings(|s| s.mcp.gui_port = port));
+    }
+
+    /// Настройки → MCP: «Сгенерировать заново».
+    pub fn regenerate_token(&self) {
+        let token = vect_mcp::http::fresh_token();
+        self.run(move |app| app.harness_settings(|s| s.mcp.gui_token = token));
+    }
+
+    /// Настройки → MCP: «Перезапустить».
+    pub fn restart_host(&self) {
+        self.run(|app| app.harness_restart());
+    }
+
+    /// Выйти из App, как окно, и дождаться потока; `true` — пул остановился
+    /// в срок (`App::shutdown`).
+    pub fn shutdown(mut self) -> bool {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> bool {
+        self.tx = None;
+        self.app_thread.unpark();
+        self.thread.take().is_none_or(|t| t.join().unwrap_or(false))
+    }
+}
+
+impl Drop for GuiHarness {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}

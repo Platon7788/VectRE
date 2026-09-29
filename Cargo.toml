@@ -72,6 +72,8 @@ vect-symbols  = { path = "crates/vect-symbols" }
 vect-types    = { path = "crates/vect-types" }
 vect-project  = { path = "crates/vect-project" }
 vect-ui       = { path = "crates/vect-ui" }
+# MG-3: GUI-хост MCP в vect-ui (сервер тот же, что `vectre-mcp`).
+vect-mcp      = { path = "crates/vect-mcp" }
 vect-theme    = { path = "crates/vect-theme" }
 # Без умолчаний: build-скриптам бинарей (`stamp`) замер Win32 не нужен;
 # остальные берут `features = ["measure"]`.
