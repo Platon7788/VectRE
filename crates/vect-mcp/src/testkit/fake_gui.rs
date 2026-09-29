@@ -1,0 +1,418 @@
+//! Поддельный GUI для тестов GUI-бэкенда в vect-mcp (спек MG §16.1): база в
+//! памяти на вкладку, «пул» — поток с 8 МиБ стека на задание, контекст —
+//! ячейка `watch`, команды `App` — сразу, с журналом.
+//!
+//! Вкладки открывает «пользователь» ([`FakeGuiLink::open_tab`]) или агент
+//! (`open` → [`AgentCmd::Open`]). Записи агента (`rename`, `make_function`)
+//! меняют overlay и seed'ы вкладки, как их поменял бы GUI; ответ на запись
+//! можно подменить ([`FakeGuiLink::reply_to_writes`]). Засов
+//! ([`FakeGuiLink::hold_next_job`]) держит следующее задание в «очереди» со
+//! взятым клоном слота — тест отменяет запрос, закрывает вкладку или пишет
+//! seed посреди чтения без гонки по часам.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+use vect_db::{Database, ImageInput};
+use vect_image::Image;
+use vect_project::{ImageKind, canonical_path, input_annotation_key};
+
+use crate::workspace::{
+    AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, GuiContext, GuiGone, GuiLink,
+    GuiProject, SlotGone, TabInfo, TabRef, TabState,
+};
+
+/// Стек потока «пула» — как у пула GUI (`worker.rs`) и `vectre-mcp`.
+const POOL_STACK: usize = 8 << 20;
+
+/// Предохранитель засова: дольше задание не ждёт условия.
+const HOLD_LIMIT: Duration = Duration::from_secs(60);
+
+/// Чего ждёт задание, удержанное засовом.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldUntil {
+    /// Пока запрос не остановит задание (отмена, уроненное будущее).
+    Stopped,
+    /// Пока запись seed'ов не поднимет флаг ревизии клона.
+    WritePending,
+    /// Пока тест не отпустит ([`JobHold::release`]).
+    Released,
+}
+
+/// Засов следующего задания (см. модуль).
+#[derive(Debug)]
+pub struct JobHold {
+    until: HoldUntil,
+    state: Mutex<HoldState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct HoldState {
+    reached: bool,
+    released: bool,
+    /// Задание было остановлено, когда засов его отпустил.
+    stopped: Option<bool>,
+}
+
+impl JobHold {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HoldState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ждать, пока задание встанет в засов (клон слота взят); `false` — не
+    /// встало за `limit`. Блокирует поток.
+    pub fn wait_reached(&self, limit: Duration) -> bool {
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(self.lock(), limit, |s| !s.reached)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.reached
+    }
+
+    /// Ждать, пока засов отпустит задание; итог — было ли оно остановлено.
+    /// `None` — не отпустил за `limit`. Блокирует поток.
+    pub fn wait_done(&self, limit: Duration) -> Option<bool> {
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(self.lock(), limit, |s| s.stopped.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        state.stopped
+    }
+
+    /// Отпустить задание ([`HoldUntil::Released`]).
+    pub fn release(&self) {
+        self.lock().released = true;
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, job: &AgentJob, db: &Database) {
+        self.lock().reached = true;
+        self.changed.notify_all();
+        let started = Instant::now();
+        loop {
+            let done = match self.until {
+                HoldUntil::Stopped => job.is_stopped(),
+                HoldUntil::WritePending => vect_db::write_pending(db),
+                HoldUntil::Released => self.lock().released,
+            };
+            if done || started.elapsed() > HOLD_LIMIT {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.lock().stopped = Some(job.is_stopped());
+        self.changed.notify_all();
+    }
+}
+
+struct FakeTab {
+    tab: TabRef,
+    path: PathBuf,
+    db: Arc<Mutex<(Database, ImageInput)>>,
+    image: Arc<Image>,
+    in_project: bool,
+    overlay: Arc<BTreeMap<u64, String>>,
+    seeds: BTreeSet<u64>,
+    seed_generation: u64,
+}
+
+#[derive(Default)]
+struct Inner {
+    tabs: BTreeMap<u64, FakeTab>,
+    project: Option<GuiProject>,
+    next_id: u64,
+    next_epoch: u64,
+    version: u64,
+}
+
+struct Shared {
+    inner: Mutex<Inner>,
+    ctx: watch::Sender<Arc<GuiContext>>,
+    commands: Mutex<Vec<AgentCmd>>,
+    write_reply: Mutex<Option<AgentReply>>,
+    hold: Mutex<Option<Arc<JobHold>>>,
+    jobs: Mutex<Vec<AgentPriority>>,
+    ran: AtomicUsize,
+}
+
+/// Поддельный GUI (см. модуль).
+pub struct FakeGuiLink {
+    shared: Arc<Shared>,
+}
+
+impl Default for FakeGuiLink {
+    fn default() -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                inner: Mutex::default(),
+                ctx: watch::Sender::new(Arc::default()),
+                commands: Mutex::default(),
+                write_reply: Mutex::default(),
+                hold: Mutex::default(),
+                jobs: Mutex::default(),
+                ran: AtomicUsize::new(0),
+            }),
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    fn publish(&self, inner: &mut Inner) {
+        inner.version += 1;
+        let tabs = inner
+            .tabs
+            .values()
+            .map(|t| TabInfo {
+                tab: t.tab,
+                path: t.path.clone(),
+                state: TabState::Ready,
+                functions: None,
+                analyzed: 0,
+                names_version: 0,
+                in_project: t.in_project,
+                image: Some(Arc::clone(&t.image)),
+                open_report: None,
+            })
+            .collect();
+        self.ctx.send_replace(Arc::new(GuiContext {
+            version: inner.version,
+            project: inner.project.clone(),
+            tabs,
+            current: None,
+        }));
+    }
+
+    fn open_tab(&self, path: &Path, shown: &str) -> Result<u64, String> {
+        let key = canonical_path(path).map_err(|e| format!("reading {shown}: {e}"))?;
+        if let Some(t) = lock(&self.inner).tabs.values().find(|t| t.path == key) {
+            return Ok(t.tab.gui_id);
+        }
+        let pdb = vect_db::sidecar_pdb(path);
+        let (db, img) = vect_db::open_path_with_pdb(path, pdb.as_deref())
+            .map_err(|e| format!("parsing {shown}: {e}"))?;
+        let image = img.parsed(&db).clone();
+        let mut inner = lock(&self.inner);
+        inner.next_id += 1;
+        inner.next_epoch += 1;
+        let tab = TabRef { gui_id: inner.next_id, epoch: inner.next_epoch };
+        let in_project = inner.project.is_some();
+        inner.tabs.insert(
+            tab.gui_id,
+            FakeTab {
+                tab,
+                path: key,
+                db: Arc::new(Mutex::new((db, img))),
+                image,
+                in_project,
+                overlay: Arc::default(),
+                seeds: BTreeSet::new(),
+                seed_generation: 0,
+            },
+        );
+        self.publish(&mut inner);
+        Ok(tab.gui_id)
+    }
+
+    fn has(&self, tab: TabRef) -> bool {
+        lock(&self.inner).tabs.get(&tab.gui_id).is_some_and(|t| t.tab == tab)
+    }
+
+    /// Запись агента, как её исполнил бы `App`.
+    fn write(&self, cmd: &AgentCmd) -> AgentReply {
+        if let Some(reply) = lock(&self.write_reply).clone() {
+            return reply;
+        }
+        let mut inner = lock(&self.inner);
+        let (tab, addr) = match cmd {
+            AgentCmd::Rename { tab, addr, .. }
+            | AgentCmd::Comment { tab, addr, .. }
+            | AgentCmd::MakeFunction { tab, addr } => (*tab, *addr),
+            _ => return AgentReply::Done { changed: false },
+        };
+        let Some(t) = inner.tabs.get_mut(&tab.gui_id).filter(|t| t.tab == tab) else {
+            return AgentReply::Failed(format!("the tab {} is closed in the GUI", tab.gui_id));
+        };
+        let kind = if t.image.is_dump() { ImageKind::Minidump } else { ImageKind::Pe };
+        let key = input_annotation_key(addr, t.image.base(), kind);
+        let changed = match cmd {
+            AgentCmd::Rename { name, .. } => {
+                let mut overlay = (*t.overlay).clone();
+                let changed = if name.is_empty() {
+                    overlay.remove(&key).is_some()
+                } else {
+                    overlay.insert(key, name.clone()).as_ref() != Some(name)
+                };
+                t.overlay = Arc::new(overlay);
+                changed
+            }
+            AgentCmd::MakeFunction { .. } => {
+                let va = vect_project::annotation_va(key, t.image.base());
+                let changed = t.seeds.insert(va);
+                if changed {
+                    let seeds: Arc<[u64]> = t.seeds.iter().copied().collect();
+                    let db = Arc::clone(&t.db);
+                    t.seed_generation += 1;
+                    // Запись ждёт, пока клоны отпустят базу (salsa отменяет
+                    // их запросы), — как барьер записи слота GUI.
+                    drop(inner);
+                    let mut g = lock(&db);
+                    let img = g.1;
+                    vect_db::set_user_seeds(&mut g.0, img, seeds);
+                    inner = lock(&self.inner);
+                }
+                changed
+            }
+            _ => true,
+        };
+        self.publish(&mut inner);
+        AgentReply::Done { changed }
+    }
+}
+
+impl FakeGuiLink {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// «Пользователь» открыл файл вкладкой; тот же файл — та же вкладка.
+    pub fn open_tab(&self, path: &Path) -> Result<u64, String> {
+        self.shared.open_tab(path, &path.to_string_lossy())
+    }
+
+    /// «Пользователь» закрыл вкладку.
+    pub fn close_tab(&self, gui_id: u64) {
+        let mut inner = lock(&self.shared.inner);
+        inner.tabs.remove(&gui_id);
+        self.shared.publish(&mut inner);
+    }
+
+    /// Проект GUI; открытые вкладки — в нём (`Some`) или scratch (`None`).
+    pub fn set_project(&self, project: Option<GuiProject>) {
+        let mut inner = lock(&self.shared.inner);
+        let in_project = project.is_some();
+        for t in inner.tabs.values_mut() {
+            t.in_project = in_project;
+        }
+        inner.project = project;
+        self.shared.publish(&mut inner);
+    }
+
+    /// Вкладка — scratch рядом с проектом (`false`) или в проекте.
+    pub fn set_in_project(&self, gui_id: u64, in_project: bool) {
+        let mut inner = lock(&self.shared.inner);
+        if let Some(t) = inner.tabs.get_mut(&gui_id) {
+            t.in_project = in_project;
+        }
+        self.shared.publish(&mut inner);
+    }
+
+    /// Команды `App`, пришедшие от агента, по порядку.
+    pub fn commands(&self) -> Vec<AgentCmd> {
+        lock(&self.shared.commands).clone()
+    }
+
+    /// Ответ на все записи агента вместо исполнения (`None` — исполнять).
+    pub fn reply_to_writes(&self, reply: Option<AgentReply>) {
+        *lock(&self.shared.write_reply) = reply;
+    }
+
+    /// Задержать следующее задание со взятым клоном слота до `until`.
+    pub fn hold_next_job(&self, until: HoldUntil) -> Arc<JobHold> {
+        let hold =
+            Arc::new(JobHold { until, state: Mutex::default(), changed: Condvar::default() });
+        *lock(&self.shared.hold) = Some(Arc::clone(&hold));
+        hold
+    }
+
+    /// Классы заданий, принятых пулом, по порядку.
+    pub fn jobs(&self) -> Vec<AgentPriority> {
+        lock(&self.shared.jobs).clone()
+    }
+
+    /// Сколько заданий пул исполнил (`AgentJob::run`, не `slot_gone`).
+    pub fn ran(&self) -> usize {
+        self.shared.ran.load(Ordering::SeqCst)
+    }
+}
+
+impl GuiLink for FakeGuiLink {
+    fn run_on_slot(&self, tab: TabRef, prio: AgentPriority, job: AgentJob) -> Result<(), SlotGone> {
+        let db = {
+            let inner = lock(&self.shared.inner);
+            let t = inner.tabs.get(&tab.gui_id).filter(|t| t.tab == tab).ok_or(SlotGone)?;
+            Arc::clone(&t.db)
+        };
+        lock(&self.shared.jobs).push(prio);
+        let hold = lock(&self.shared.hold).take();
+        let shared = Arc::clone(&self.shared);
+        std::thread::Builder::new()
+            .name("fake-gui-pool".to_owned())
+            .stack_size(POOL_STACK)
+            .spawn(move || {
+                let (db, img) = {
+                    let g = lock(&db);
+                    (g.0.clone(), g.1)
+                };
+                if let Some(hold) = hold {
+                    hold.wait(&job, &db);
+                }
+                if !shared.has(tab) {
+                    drop(db);
+                    job.slot_gone();
+                    return;
+                }
+                shared.ran.fetch_add(1, Ordering::SeqCst);
+                job.run(&db, img);
+            })
+            .expect("a fake pool thread");
+        Ok(())
+    }
+
+    fn command(&self, cmd: AgentCmd) -> BoxFuture<Result<AgentReply, GuiGone>> {
+        lock(&self.shared.commands).push(cmd.clone());
+        let shared = Arc::clone(&self.shared);
+        Box::pin(async move {
+            // Запись seed'а ждёт клоны — не на исполнителе.
+            let reply = tokio::task::spawn_blocking(move || match &cmd {
+                AgentCmd::Open { path, shown } => match shared.open_tab(path, shown) {
+                    Ok(gui_id) => AgentReply::Opened { gui_id, warning: None },
+                    Err(text) => AgentReply::Failed(text),
+                },
+                _ => shared.write(&cmd),
+            })
+            .await
+            .map_err(|_| GuiGone)?;
+            Ok(reply)
+        })
+    }
+
+    fn context(&self) -> Arc<GuiContext> {
+        Arc::clone(&self.shared.ctx.borrow())
+    }
+
+    fn overlay(&self, gui_id: u64) -> Option<Arc<BTreeMap<u64, String>>> {
+        let inner = lock(&self.shared.inner);
+        inner.tabs.get(&gui_id).filter(|t| t.in_project).map(|t| Arc::clone(&t.overlay))
+    }
+
+    fn wait_context(&self, since: u64, timeout: Duration) -> BoxFuture<Arc<GuiContext>> {
+        let mut rx = self.shared.ctx.subscribe();
+        Box::pin(async move {
+            let _ = tokio::time::timeout(timeout, rx.wait_for(|c| c.version > since)).await;
+            Arc::clone(&rx.borrow())
+        })
+    }
+
+    fn slot_version(&self, tab: TabRef) -> u64 {
+        lock(&self.shared.inner).tabs.get(&tab.gui_id).map_or(0, |t| t.seed_generation)
+    }
+}

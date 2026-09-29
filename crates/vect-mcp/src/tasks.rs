@@ -213,7 +213,7 @@ impl VectServer {
                 let progress = walk.reporting_to(tx);
                 let work = {
                     let stop = Stop::any_of([ct.clone()]);
-                    slot.with_db(ct.clone(), move |db, img| {
+                    slot.with_db_bulk(ct.clone(), move |db, img| {
                         let bits = img.parsed(db).bits();
                         match kind {
                             // LOG-1: отчёты о поиске и обходе — в `_meta` итога.

@@ -7,11 +7,21 @@
 //! - **Отдельный сервер** (`vectre-mcp`, [`headless`]): по своей базе на
 //!   образ, снимок в `spawn_blocking`, патч под мьютексом базы, `.vectre`
 //!   открывается на одну транзакцию.
+//! - **GUI-хост** ([`gui`]): образы — вкладки запущенного GUI, чтение —
+//!   задание в его пуле на его базе, записи — команды его `App`, проект —
+//!   его. Граница с vect-ui — трейт [`GuiLink`].
+//!
+//! Операции, которые в GUI-хосте ждут `App` (открыть, записать, проект), у
+//! инструментов асинхронные ([`Workspace::open_image`], [`Workspace::rename`],
+//! …): отдельный сервер исполняет их в `spawn_blocking`, GUI-хост — командой.
+//! Синхронные `open` / `rename_in_project` / `project_*` — API отдельного
+//! сервера (тесты, блокирующие потоки); в GUI-хосте они отказывают.
 //!
 //! Протокол 2026-07-28 сессий не имеет, и SDK обслуживает его без
 //! состояния, — поэтому открытые образы живут в сервере ([`Workspace`]) и
 //! общие для всех клиентов.
 
+pub mod gui;
 mod headless;
 
 use std::collections::BTreeMap;
@@ -23,6 +33,15 @@ use tokio_util::sync::CancellationToken;
 use vect_db::{Database, ImageInput, OpenError, PatchError};
 use vect_image::Image;
 use vect_project::{ImageKind, Project, is_share_or_device};
+
+pub use gui::{
+    AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, CurrentView, GuiContext, GuiGone,
+    GuiLink, GuiProject, HighlightMode, MessageLevel, SlotGone, TabInfo, TabRef, TabState,
+};
+
+/// Отказ синхронного API отдельного сервера в GUI-хосте.
+const BLOCKING_IN_GUI: &str =
+    "a blocking workspace call in the GUI host: the GUI answers through the async API";
 
 /// Вид образа для [`vect_project::input_annotation_key`]: у дампа адрес ниже
 /// базы — VA.
@@ -66,6 +85,21 @@ pub enum OpenFailure {
         "{path}: сетевые пути и устройства не открываются, каталоги тоже — только обычный файл"
     )]
     NotAFile { path: String },
+    /// GUI не открыл файл: текст его ответа.
+    #[error("{0}")]
+    Gui(String),
+    /// Не вина клиента: GUI закрывается, поток упал.
+    #[error("{0}")]
+    Internal(String),
+}
+
+/// Идентификатора нет — или его вкладку закрыли в GUI.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NoSuchImage {
+    #[error("no such image: {0}")]
+    Unknown(String),
+    #[error("no such image: {0} (closed in the GUI)")]
+    Closed(String),
 }
 
 /// Ошибка чтения на снимке — то, что не ошибка ядра.
@@ -85,11 +119,30 @@ pub enum ReadError {
     /// под непрерывным потоком чужих патчей крутился бы вечно.
     #[error("запрос отменялся патчами {0} раз подряд")]
     Starved(usize),
+    /// GUI-хост: вкладку образа закрыли, пока шёл запрос. Ошибка аргумента
+    /// (`invalid_params`), как чужой идентификатор.
+    #[error("no such image: {0} (closed in the GUI)")]
+    Closed(String),
+    /// GUI-хост: GUI закрывается, очередь пула закрыта.
+    #[error("VectRE GUI is closing")]
+    GuiGone,
 }
 
 /// Сколько раз [`ImageSlot::with_db`] повторяет `f` после отмены патчем,
 /// прежде чем сдаться с [`ReadError::Starved`].
 pub const MAX_ATTEMPTS: usize = 8;
+
+/// Ошибка `patch`.
+#[derive(Debug, thiserror::Error)]
+pub enum PatchFailure {
+    /// Отказ ядра — его текст.
+    #[error(transparent)]
+    Db(#[from] PatchError),
+    /// GUI-хост патчей не делает (спек MG §5.6): инструмента в его
+    /// `tools/list` нет, это — страховка API.
+    #[error("patches are not applied in the GUI host: use vectre-mcp")]
+    InGui,
+}
 
 /// Что сделал `patch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,10 +205,21 @@ pub enum ProjectFailure {
     NotInProject { path: String },
     #[error("{0}")]
     Vectre(#[from] vect_project::Error),
+    /// GUI-хост: проект принадлежит GUI, или GUI отверг запись —
+    /// `invalid_params` с текстом.
+    #[error("{0}")]
+    Gui(String),
+    /// GUI-хост: отказ, видимый как ответ с `is_error` (записи агента на
+    /// паузе).
+    #[error("{0}")]
+    Refused(String),
+    /// Не вина клиента: GUI закрывается, поток упал — `internal_error`.
+    #[error("{0}")]
+    Internal(String),
 }
 
 /// Открытый образ: путь, разобранный образ и бэкенд — своя база
-/// (отдельный сервер).
+/// (отдельный сервер) или вкладка GUI.
 pub struct ImageSlot {
     /// Путь, как его дал клиент, — ровно то, что `vectre` печатает в
     /// заголовках. Идентичность файла — по [`Self::key`].
@@ -176,6 +240,8 @@ pub struct ImageSlot {
 enum SlotBackend {
     /// Своя база отдельного сервера.
     Own(headless::OwnSlot),
+    /// Вкладка GUI: база — слот его пула.
+    Gui(gui::GuiSlot),
 }
 
 /// Остановить чтение, чьё будущее уронено ([`ImageSlot::with_db`]).
@@ -198,10 +264,17 @@ impl fmt::Debug for ImageSlot {
 }
 
 impl ImageSlot {
-    fn own(&self) -> &headless::OwnSlot {
+    fn own(&self) -> Option<&headless::OwnSlot> {
         match &self.backend {
-            SlotBackend::Own(own) => own,
+            SlotBackend::Own(own) => Some(own),
+            SlotBackend::Gui(_) => None,
         }
+    }
+
+    /// Засовы `test-hooks` — только у своей базы.
+    #[cfg(feature = "test-hooks")]
+    fn own_for_hooks(&self) -> &headless::OwnSlot {
+        self.own().expect("test hooks hold reads of a headless slot only")
     }
 
     /// Отчёт об открытии слота (LOG-1).
@@ -214,8 +287,9 @@ impl ImageSlot {
     /// [`Self::patch`] ляжет без ожидания, а [`Self::patches`] уже учёл всё
     /// исполненное. Явный сигнал «обход отпустил снимок» для тестов отмены
     /// вместо ожидания по часам.
+    /// У вкладки GUI снимки держит его пул — здесь ноль.
     pub fn live_snapshots(&self) -> usize {
-        self.own().live_snapshots()
+        self.own().map_or(0, headless::OwnSlot::live_snapshots)
     }
 
     /// Взвести засов чтения ([`crate::test_hooks::ReadHold`]): следующая
@@ -224,7 +298,7 @@ impl ImageSlot {
     #[cfg(feature = "test-hooks")]
     pub fn hold_next_read(&self) -> Arc<crate::test_hooks::ReadHold> {
         let hold = crate::test_hooks::ReadHold::new();
-        *self.own().read_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        *self.own_for_hooks().read_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(hold.clone());
         hold
     }
@@ -236,7 +310,7 @@ impl ImageSlot {
     #[cfg(feature = "test-hooks")]
     pub fn hold_next_read_until_stopped(&self) -> Arc<crate::test_hooks::StopHold> {
         let hold = crate::test_hooks::StopHold::new();
-        *self.own().stop_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        *self.own_for_hooks().stop_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(hold.clone());
         hold
     }
@@ -265,6 +339,10 @@ impl ImageSlot {
     /// блокирующем потоке, уже отпустив снимок, — так [`Self::patches`]
     /// знает, что пересчиталось после каждого патча, даже если будущее
     /// `with_db` уронено, не дождавшись ответа.
+    ///
+    /// GUI-хост: `f` — задание агента в пуле GUI (класс
+    /// [`AgentPriority::Interactive`]) на его базе, тот же предел повторов,
+    /// та же остановка; вкладку закрыли — [`ReadError::Closed`].
     pub async fn with_db<T>(
         &self,
         ct: CancellationToken,
@@ -273,35 +351,64 @@ impl ImageSlot {
     where
         T: Send + 'static,
     {
+        self.read(AgentPriority::Interactive, ct, f).await
+    }
+
+    /// [`Self::with_db`] для переписи всего образа (`census`, `ssa_census`,
+    /// их задачи): в GUI-хосте — класс [`AgentPriority::Bulk`], не больше
+    /// одной одновременно и вне доли интерактивных вызовов агента.
+    pub async fn with_db_bulk<T>(
+        &self,
+        ct: CancellationToken,
+        f: impl Fn(&Database, ImageInput) -> T + Send + Sync + 'static,
+    ) -> Result<T, ReadError>
+    where
+        T: Send + 'static,
+    {
+        self.read(AgentPriority::Bulk, ct, f).await
+    }
+
+    async fn read<T>(
+        &self,
+        prio: AgentPriority,
+        ct: CancellationToken,
+        f: impl Fn(&Database, ImageInput) -> T + Send + Sync + 'static,
+    ) -> Result<T, ReadError>
+    where
+        T: Send + 'static,
+    {
         match &self.backend {
             SlotBackend::Own(own) => own.with_db(ct, f).await,
+            SlotBackend::Gui(gui) => gui.with_db(prio, ct, f).await,
         }
     }
 
     /// Записать `bytes` по адресу `addr` под мьютексом базы. Блокируется,
     /// пока живые снимки не отпустят базу (salsa отменяет их запросы), —
-    /// звать из `spawn_blocking`, не с исполнителя tokio.
-    pub fn patch(&self, addr: u64, bytes: &[u8]) -> Result<PatchOutcome, PatchError> {
-        self.own().patch(addr, bytes)
+    /// звать из `spawn_blocking`, не с исполнителя tokio. GUI-хост патчей
+    /// не делает ([`PatchFailure::InGui`]).
+    pub fn patch(&self, addr: u64, bytes: &[u8]) -> Result<PatchOutcome, PatchFailure> {
+        Ok(self.own().ok_or(PatchFailure::InGui)?.patch(addr, bytes)?)
     }
 
     /// Поставить пользовательские seed'ы проекта (RVA) во вход базы — те же,
     /// что UI кладёт через `set_user_seeds` при открытии образа. Без
     /// изменений — ничего не делает; иначе ждёт, пока снимки отпустят базу,
     /// как [`Self::patch`], — звать из `spawn_blocking`. `true` — seed'ы
-    /// поменялись (и версия списка функций выросла).
+    /// поменялись (и версия списка функций выросла). У вкладки GUI seed'ы
+    /// ставит сам GUI (барьер записи слота) — здесь `false`.
     pub fn set_user_seeds(&self, rvas: &[u64]) -> bool {
-        self.own().set_user_seeds(self.image.base(), rvas)
+        self.own().is_some_and(|own| own.set_user_seeds(self.image.base(), rvas))
     }
 
     /// Журнал патчей в порядке применения, с числом пересчётов после каждого
     /// (см. [`AppliedPatch`]).
     pub fn patches(&self) -> Vec<AppliedPatch> {
-        self.own().patches()
+        self.own().map(headless::OwnSlot::patches).unwrap_or_default()
     }
 
     pub fn patch_count(&self) -> usize {
-        self.own().patch_count()
+        self.own().map_or(0, headless::OwnSlot::patch_count)
     }
 
     /// Версия списка для курсора страницы — число патчей плюс число смен
@@ -314,8 +421,14 @@ impl ImageSlot {
     /// со старым штампом, который следующий запрос отверг бы как `stale`.
     /// Ждёт только замок журнала, короткий; замка `db` здесь нет — порядок
     /// `db` → `ledger` не нарушен.
+    ///
+    /// GUI-хост: версия слота пула ([`GuiLink::slot_version`]) — поколение
+    /// записей seed'ов и эпоха вкладки, так же точная изнутри задания.
     pub fn version(&self) -> u64 {
-        self.own().version()
+        match &self.backend {
+            SlotBackend::Own(own) => own.version(),
+            SlotBackend::Gui(gui) => gui.version(),
+        }
     }
 }
 
@@ -340,6 +453,7 @@ pub struct Workspace {
 
 enum Backend {
     Headless(headless::Headless),
+    Gui(gui::Gui),
 }
 
 impl Default for Workspace {
@@ -348,45 +462,74 @@ impl Default for Workspace {
     }
 }
 
+/// `spawn_blocking` упал (паника в блокирующем потоке) — не вина клиента.
+fn join_text(e: &tokio::task::JoinError) -> String {
+    e.to_string()
+}
+
 impl Workspace {
     /// Рабочее пространство отдельного сервера (`vectre-mcp`).
     pub fn new() -> Self {
         Self { backend: Backend::Headless(headless::Headless::default()) }
     }
 
-    fn headless(&self) -> &headless::Headless {
+    /// Рабочее пространство GUI-хоста: вкладки, база и проект — у GUI за
+    /// `link`.
+    pub fn gui(link: Arc<dyn GuiLink>) -> Self {
+        Self { backend: Backend::Gui(gui::Gui::new(link)) }
+    }
+
+    /// GUI-хост ли это (маршрутизатор снимает `patch` / `patches`).
+    pub fn is_gui(&self) -> bool {
+        matches!(self.backend, Backend::Gui(_))
+    }
+
+    /// Бэкенд отдельного сервера; в GUI-хосте — отказ синхронного API.
+    fn headless(&self) -> Option<&headless::Headless> {
         match &self.backend {
-            Backend::Headless(h) => h,
+            Backend::Headless(h) => Some(h),
+            Backend::Gui(_) => None,
         }
     }
 
-    /// Путь открытого `.vectre`, если он есть.
+    fn headless_or<E>(&self, e: impl FnOnce(String) -> E) -> Result<&headless::Headless, E> {
+        self.headless().ok_or_else(|| e(BLOCKING_IN_GUI.to_owned()))
+    }
+
+    /// Путь открытого `.vectre`, если он есть (в GUI-хосте — проект GUI).
     pub fn project_path(&self) -> Option<PathBuf> {
-        self.headless().project_path()
+        match &self.backend {
+            Backend::Headless(h) => h.project_path(),
+            Backend::Gui(g) => g.project_path(),
+        }
     }
 
     /// Одна операция записи над открытым проектом: открыть `.vectre` (с
     /// повтором, пока его держит другой владелец), `f`, закрыть. Кэш после
     /// неё сбрасывается — `f` могла писать. Звать из блокирующего потока.
     /// Долгое (разбор, хеш образа) — **не** в `f`: пока она идёт, файл
-    /// заперт для UI.
+    /// заперт для UI. В GUI-хосте файл пишет только писатель GUI — отказ.
     pub fn with_project<T>(
         &self,
         f: impl FnOnce(&Project) -> Result<T, ProjectFailure>,
     ) -> Result<T, ProjectFailure> {
-        self.headless().with_project(f)
+        self.headless_or(ProjectFailure::Gui)?.with_project(f)
     }
 
     /// Overlay имён образа из открытого проекта и — попутно — его
     /// пользовательские seed'ы во входе базы (как у UI). `None` — проекта
     /// нет; образа нет в проекте — пустая карта. Блокирующий: зовётся из
     /// `spawn_blocking` **до** `with_db` (смена seed'ов ждёт, пока снимки
-    /// отпустят базу).
+    /// отпустят базу). GUI-хост: overlay вкладки, как на экране (не
+    /// блокирует; seed'ы ставит GUI).
     pub fn overlay_for(
         &self,
         slot: &ImageSlot,
     ) -> Result<Option<Arc<BTreeMap<u64, String>>>, ProjectFailure> {
-        self.headless().overlay_for(slot)
+        match &self.backend {
+            Backend::Headless(h) => h.overlay_for(slot),
+            Backend::Gui(g) => Ok(g.overlay(slot)),
+        }
     }
 
     /// Открыть образ: прочитать файл, разобрать, завести базу. Тот же файл
@@ -401,7 +544,8 @@ impl Workspace {
     /// с него держало бы блокирующий поток вечно. Каталог — просто не файл.
     ///
     /// Открытый проект получает образ в список (ошибка — в лог; вызывающий,
-    /// которому она нужна, зовёт [`Self::open_registered`]).
+    /// которому она нужна, зовёт [`Self::open_registered`]). Синхронный API
+    /// отдельного сервера; инструменты зовут [`Self::open_image`].
     pub fn open(&self, path: &Path) -> Result<(ImageId, Arc<ImageSlot>), OpenFailure> {
         let (id, slot, warning) = self.open_registered(path)?;
         if let Some(w) = warning {
@@ -416,19 +560,20 @@ impl Workspace {
         &self,
         path: &Path,
     ) -> Result<(ImageId, Arc<ImageSlot>, Option<String>), OpenFailure> {
-        self.headless().open_registered(path)
+        self.headless_or(OpenFailure::Internal)?.open_registered(path)
     }
 
     /// Overlay-имя функции образа слота; пустое `name` снимает overlay.
     /// `addr` — как у CLI (часто PDB VA); ключ в redb — RVA. Возвращает id
-    /// образа в проекте.
+    /// образа в проекте. Синхронный API отдельного сервера; инструменты
+    /// зовут [`Self::rename`].
     pub fn rename_in_project(
         &self,
         slot: &ImageSlot,
         addr: u64,
         name: &str,
     ) -> Result<u64, ProjectFailure> {
-        self.headless().write_for_slot(
+        self.headless_or(ProjectFailure::Gui)?.write_for_slot(
             slot,
             |p, id, rva| p.rename_function(id, rva, name).map(|()| id),
             addr,
@@ -443,11 +588,25 @@ impl Workspace {
         addr: u64,
         text: &str,
     ) -> Result<u64, ProjectFailure> {
-        self.headless().write_for_slot(
+        self.headless_or(ProjectFailure::Gui)?.write_for_slot(
             slot,
             |p, id, rva| p.set_comment(id, rva, text).map(|()| id),
             addr,
         )
+    }
+
+    /// «Сделать функцией»: seed `addr` образа слота в проект и во вход базы
+    /// слота. `true` — seed новый.
+    pub fn make_function_in_project(
+        &self,
+        slot: &ImageSlot,
+        addr: u64,
+    ) -> Result<bool, ProjectFailure> {
+        let h = self.headless_or(ProjectFailure::Gui)?;
+        let added = h.write_for_slot(slot, |p, id, rva| p.add_user_function(id, rva), addr)?;
+        // Seed'ы проекта — во вход базы: следующий `functions` видит функцию.
+        h.overlay_for(slot)?;
+        Ok(added)
     }
 
     /// Overlay-имя по id образа проекта. База — из открытого образа того же
@@ -459,7 +618,7 @@ impl Workspace {
         addr: u64,
         name: &str,
     ) -> Result<(), ProjectFailure> {
-        self.headless().rename_overlay(image_id, addr, name)
+        self.headless_or(ProjectFailure::Gui)?.rename_overlay(image_id, addr, name)
     }
 
     /// Overlay-комментарий по id образа проекта — контракт [`Self::rename_overlay`].
@@ -469,41 +628,211 @@ impl Workspace {
         addr: u64,
         text: &str,
     ) -> Result<(), ProjectFailure> {
-        self.headless().set_comment_overlay(image_id, addr, text)
+        self.headless_or(ProjectFailure::Gui)?.set_comment_overlay(image_id, addr, text)
     }
 
     /// Закрыть открытый `.vectre`: сервер его и так не держит — забывается
     /// путь и кэш, seed'ы проекта уходят из баз открытых образов. `false` —
-    /// проект и так не был открыт.
+    /// проект и так не был открыт (и в GUI-хосте: проект принадлежит GUI).
     pub fn project_close(&self) -> bool {
-        self.headless().project_close()
+        self.headless().is_some_and(headless::Headless::project_close)
     }
 
-    /// Открыть существующий `.vectre`. Потерянный path образа — диагностика, не wipe.
+    /// Открыть существующий `.vectre`. Потерянный path образа — диагностика,
+    /// не wipe. GUI-хост: только проект, открытый в GUI.
     pub fn project_open(&self, path: &Path) -> Result<ProjectInfo, ProjectFailure> {
-        self.headless().project_open(path)
+        match &self.backend {
+            Backend::Headless(h) => h.project_open(path),
+            Backend::Gui(g) => g.project_open(path),
+        }
     }
 
     /// Создать или открыть `.vectre` и дописать открытые образы рабочего
     /// пространства. Образ, который записать не удалось, — ошибка со
-    /// списком таких образов (не молчание).
+    /// списком таких образов (не молчание). GUI-хост: только проект GUI,
+    /// scratch-вкладки в него не добавляются.
     pub fn project_save(&self, path: &Path) -> Result<ProjectInfo, ProjectFailure> {
-        self.headless().project_save(path)
+        match &self.backend {
+            Backend::Headless(h) => h.project_save(path),
+            Backend::Gui(g) => g.project_save(path),
+        }
     }
 
     /// Закрыть образ; `false`, если такого нет. Идущие на нём чтения
     /// доживают на своих снимках — база освобождается с последним из них.
+    /// GUI-хост: агент забывает `imgN`, вкладка пользователя остаётся.
     pub fn close(&self, id: &ImageId) -> bool {
-        self.headless().close(id)
+        match &self.backend {
+            Backend::Headless(h) => h.close(id),
+            Backend::Gui(g) => g.close(id),
+        }
+    }
+
+    /// Слот образа — или почему его нет (в GUI-хосте: вкладку закрыли).
+    pub fn resolve(&self, id: &ImageId) -> Result<Arc<ImageSlot>, NoSuchImage> {
+        match &self.backend {
+            Backend::Headless(h) => h.get(id).ok_or_else(|| NoSuchImage::Unknown(id.to_string())),
+            Backend::Gui(g) => g.resolve(id),
+        }
     }
 
     pub fn get(&self, id: &ImageId) -> Option<Arc<ImageSlot>> {
-        self.headless().get(id)
+        self.resolve(id).ok()
     }
 
-    /// Открытые образы по возрастанию идентификатора.
+    /// Открытые образы по возрастанию идентификатора (GUI-хост: вкладки
+    /// GUI со слотом в пуле).
     pub fn list(&self) -> Vec<(ImageId, Arc<ImageSlot>)> {
-        self.headless().list()
+        match &self.backend {
+            Backend::Headless(h) => h.list(),
+            Backend::Gui(g) => g.list(),
+        }
+    }
+
+    // --- Асинхронный API инструментов: один на оба хоста. ---
+
+    /// `open` инструмента: отдельный сервер — [`Self::open_registered`] в
+    /// блокирующем потоке; GUI-хост — вкладка файла или новая вкладка.
+    pub async fn open_image(
+        self: &Arc<Self>,
+        path: String,
+    ) -> Result<(ImageId, Arc<ImageSlot>, Option<String>), OpenFailure> {
+        match &self.backend {
+            Backend::Headless(_) => {
+                let ws = Arc::clone(self);
+                tokio::task::spawn_blocking(move || ws.open_registered(Path::new(&path)))
+                    .await
+                    .map_err(|e| OpenFailure::Internal(join_text(&e)))?
+            }
+            Backend::Gui(g) => g.open(path).await,
+        }
+    }
+
+    /// Overlay образа для свёртки имён ([`Self::overlay_for`]); у отдельного
+    /// сервера — в блокирующем потоке (redb и `stat` файла).
+    pub async fn overlay(
+        self: &Arc<Self>,
+        slot: &Arc<ImageSlot>,
+    ) -> Result<Option<Arc<BTreeMap<u64, String>>>, ProjectFailure> {
+        match &self.backend {
+            Backend::Headless(_) => {
+                let ws = Arc::clone(self);
+                let slot = Arc::clone(slot);
+                tokio::task::spawn_blocking(move || ws.overlay_for(&slot))
+                    .await
+                    .map_err(|e| ProjectFailure::Internal(join_text(&e)))?
+            }
+            Backend::Gui(g) => Ok(g.overlay(slot)),
+        }
+    }
+
+    /// Запись в проект: отдельный сервер — `write` в блокирующем потоке,
+    /// GUI-хост — команда `App` из `cmd`.
+    async fn write<T: Send + 'static>(
+        self: &Arc<Self>,
+        slot: &Arc<ImageSlot>,
+        write: impl FnOnce(&Self, &ImageSlot) -> Result<T, ProjectFailure> + Send + 'static,
+        cmd: impl FnOnce(TabRef) -> AgentCmd,
+        from_gui: impl FnOnce(bool) -> T,
+    ) -> Result<T, ProjectFailure> {
+        match &self.backend {
+            Backend::Headless(_) => {
+                let ws = Arc::clone(self);
+                let slot = Arc::clone(slot);
+                tokio::task::spawn_blocking(move || write(&ws, &slot))
+                    .await
+                    .map_err(|e| ProjectFailure::Internal(join_text(&e)))?
+            }
+            Backend::Gui(g) => g.write(slot, cmd).await.map(from_gui),
+        }
+    }
+
+    /// `rename` инструмента ([`Self::rename_in_project`] / команда GUI).
+    pub async fn rename(
+        self: &Arc<Self>,
+        slot: &Arc<ImageSlot>,
+        addr: u64,
+        name: String,
+    ) -> Result<(), ProjectFailure> {
+        let shown = name.clone();
+        self.write(
+            slot,
+            move |ws, slot| ws.rename_in_project(slot, addr, &name).map(drop),
+            |tab| AgentCmd::Rename { tab, addr, name: shown },
+            drop,
+        )
+        .await
+    }
+
+    /// `set_comment` инструмента ([`Self::comment_in_project`] / команда GUI).
+    pub async fn comment(
+        self: &Arc<Self>,
+        slot: &Arc<ImageSlot>,
+        addr: u64,
+        text: String,
+    ) -> Result<(), ProjectFailure> {
+        let shown = text.clone();
+        self.write(
+            slot,
+            move |ws, slot| ws.comment_in_project(slot, addr, &text).map(drop),
+            |tab| AgentCmd::Comment { tab, addr, text: shown },
+            drop,
+        )
+        .await
+    }
+
+    /// `make_function` инструмента ([`Self::make_function_in_project`] /
+    /// команда GUI); `true` — seed новый.
+    pub async fn make_function(
+        self: &Arc<Self>,
+        slot: &Arc<ImageSlot>,
+        addr: u64,
+    ) -> Result<bool, ProjectFailure> {
+        self.write(
+            slot,
+            move |ws, slot| ws.make_function_in_project(slot, addr),
+            |tab| AgentCmd::MakeFunction { tab, addr },
+            std::convert::identity,
+        )
+        .await
+    }
+
+    /// `project_open` / `project_save` / `project_close` инструментов — в
+    /// блокирующем потоке (у GUI-хоста без ввода-вывода, но `paths_eq`
+    /// зовёт `canonicalize`).
+    async fn project_op<T: Send + 'static>(
+        self: &Arc<Self>,
+        op: impl FnOnce(&Self) -> Result<T, ProjectFailure> + Send + 'static,
+    ) -> Result<T, ProjectFailure> {
+        let ws = Arc::clone(self);
+        tokio::task::spawn_blocking(move || op(&ws))
+            .await
+            .map_err(|e| ProjectFailure::Internal(join_text(&e)))?
+    }
+
+    pub async fn open_project(
+        self: &Arc<Self>,
+        path: String,
+    ) -> Result<ProjectInfo, ProjectFailure> {
+        self.project_op(move |ws| ws.project_open(Path::new(&path))).await
+    }
+
+    pub async fn save_project(
+        self: &Arc<Self>,
+        path: String,
+    ) -> Result<ProjectInfo, ProjectFailure> {
+        self.project_op(move |ws| ws.project_save(Path::new(&path))).await
+    }
+
+    /// `project_close` инструмента: `true` — проект был открыт; GUI-хост —
+    /// отказ, проект принадлежит GUI.
+    pub async fn close_project(self: &Arc<Self>) -> Result<bool, ProjectFailure> {
+        if self.is_gui() {
+            return Err(ProjectFailure::Gui(
+                "the project belongs to the GUI: close it in the GUI".to_owned(),
+            ));
+        }
+        self.project_op(|ws| Ok(ws.project_close())).await
     }
 }
 

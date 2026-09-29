@@ -14,10 +14,13 @@
 #![forbid(unsafe_code)]
 
 pub mod http;
+pub mod journal;
 pub mod resources;
 pub mod tasks;
 #[cfg(feature = "test-hooks")]
 pub mod test_hooks;
+#[cfg(feature = "testkit")]
+pub mod testkit;
 pub mod tools;
 pub mod workspace;
 
@@ -40,9 +43,14 @@ pub use http::{HttpConfig, router};
 pub use tasks::{DEFAULT_TTL_MS, PROGRESS_EVERY, TASK_THRESHOLD};
 pub use tools::{both, parse_hex};
 pub use workspace::{
-    AppliedPatch, ImageId, ImageSlot, MAX_ATTEMPTS, OpenFailure, PatchOutcome, ReadError,
-    Reexecuted, Workspace,
+    AgentCmd, AgentJob, AgentPriority, AgentReply, AppliedPatch, GuiContext, GuiGone, GuiLink,
+    GuiProject, ImageId, ImageSlot, MAX_ATTEMPTS, NoSuchImage, OpenFailure, PatchFailure,
+    PatchOutcome, ReadError, Reexecuted, SlotGone, TabInfo, TabRef, TabState, Workspace,
 };
+
+/// Инструменты, которых у GUI-хоста нет (спек MG §5.6): патч изменил бы базу
+/// под глазами пользователя, а GUI не умеет показать патч как патч.
+pub const NOT_IN_GUI: &[&str] = &["patch", "patches"];
 
 /// Обработчик MCP. `Clone` — фабрика транспорта создаёт обработчик на каждый
 /// запрос без сессии; всё состояние за `Arc`, и клоны делят один
@@ -68,10 +76,19 @@ pub struct VectServer {
 }
 
 impl VectServer {
+    /// Обработчик над рабочим пространством `ws`. Хост — свойство `ws`
+    /// ([`Workspace::is_gui`]): у GUI-хоста в `tools/list` нет
+    /// [`NOT_IN_GUI`]; остальные инструменты у обоих хостов одни и те же.
     pub fn new(ws: Arc<Workspace>) -> Self {
+        let mut tool_router = Self::tool_router();
+        if ws.is_gui() {
+            for name in NOT_IN_GUI {
+                tool_router.remove_route(name);
+            }
+        }
         Self {
             ws,
-            tool_router: Self::tool_router(),
+            tool_router,
             tasks: TaskManager::new(),
             task_ttl_ms: Some(tasks::DEFAULT_TTL_MS),
             shutdown: CancellationToken::new(),

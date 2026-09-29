@@ -47,7 +47,7 @@ use vect_lift::x86::X86Lifter;
 
 use crate::VectServer;
 use crate::tasks::Progress;
-use crate::workspace::{ImageId, ImageSlot, ReadError};
+use crate::workspace::{ImageId, ImageSlot, OpenFailure, ProjectFailure, ReadError};
 use args::{
     AddrArgs, BoundsOut, BytesArgs, BytesOut, CallOut, CallsOut, CensusArgs, CensusOut, CfgBlock,
     CfgOut, Closed, CodeTally, DecompileOut, DeobfOut, DiagnosticOut, DisasmBlock, DisasmOut,
@@ -169,9 +169,32 @@ pub fn invalid(e: impl std::fmt::Display) -> McpError {
     McpError::invalid_params(e.to_string(), None)
 }
 
-/// Ошибка чтения снимка — не вина клиента.
+/// Ошибка чтения снимка — не вина клиента; кроме вкладки, закрытой в GUI
+/// посреди запроса: это чужой идентификатор, `invalid_params`.
 pub fn read_failed(e: ReadError) -> McpError {
-    McpError::internal_error(e.to_string(), None)
+    match e {
+        ReadError::Closed(_) => invalid(e),
+        _ => McpError::internal_error(e.to_string(), None),
+    }
+}
+
+/// Ошибка `open`: аргумент — `invalid_params`, сбой сервера — `internal_error`.
+fn open_failed(e: OpenFailure) -> McpError {
+    match e {
+        OpenFailure::Internal(text) => McpError::internal_error(text, None),
+        e => invalid(e),
+    }
+}
+
+/// Ошибка проекта как ответ: отказ GUI (записи агента на паузе) — ответ с
+/// `is_error`; сбой сервера — `internal_error`; остальное — `invalid_params`
+/// с текстом, как всегда.
+fn project_failed(e: ProjectFailure) -> Result<CallToolResult, McpError> {
+    match e {
+        ProjectFailure::Refused(text) => Ok(refused(text)),
+        ProjectFailure::Internal(text) => Err(McpError::internal_error(text, None)),
+        e => Err(invalid(e)),
+    }
 }
 
 /// Свёрнутые имена (overlay ?? export ?? pdb ?? `sub_*`) — общая с CLI
@@ -420,9 +443,7 @@ fn preds_of(blocks: &[(u64, Vec<u64>)]) -> BTreeMap<u64, Vec<u64>> {
 impl VectServer {
     /// Слот по идентификатору из аргументов; нет такого — `invalid_params`.
     pub fn slot(&self, image: &str) -> Result<Arc<ImageSlot>, McpError> {
-        self.ws
-            .get(&ImageId(image.to_owned()))
-            .ok_or_else(|| invalid(format!("no such image: {image}")))
+        self.ws.resolve(&ImageId(image.to_owned())).map_err(invalid)
     }
 
     /// Что останавливает обход обычного инструмента: токен запроса `ct` или
@@ -434,11 +455,9 @@ impl VectServer {
         &self,
         slot: &Arc<ImageSlot>,
     ) -> Result<Option<Arc<BTreeMap<u64, String>>>, McpError> {
-        let ws = self.ws.clone();
-        let slot = slot.clone();
-        tokio::task::spawn_blocking(move || ws.overlay_for(&slot))
+        self.ws
+            .overlay(slot)
             .await
-            .map_err(join_failed)?
             .map_err(|e| McpError::internal_error(format!("reading the open project: {e}"), None))
     }
 
@@ -758,14 +777,7 @@ impl VectServer {
     ) -> Result<CallToolResult, McpError> {
         // Чтение файла и разбор — в блокирующем потоке: исполнитель tokio не
         // ждёт диска.
-        let (id, slot, warning) = {
-            let ws = self.ws.clone();
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || ws.open_registered(Path::new(&path)))
-                .await
-                .map_err(join_failed)?
-                .map_err(invalid)?
-        };
+        let (id, slot, warning) = self.ws.open_image(path.clone()).await.map_err(open_failed)?;
         let image = slot.image();
         let out = Opened {
             image: id.0.clone(),
@@ -820,12 +832,10 @@ impl VectServer {
         &self,
         Parameters(ProjectPathArgs { path }): Parameters<ProjectPathArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let ws = self.ws.clone();
-        let shown = path.clone();
-        let info = tokio::task::spawn_blocking(move || ws.project_open(Path::new(&shown)))
-            .await
-            .map_err(join_failed)?
-            .map_err(invalid)?;
+        let info = match self.ws.open_project(path).await {
+            Ok(info) => info,
+            Err(e) => return project_failed(e),
+        };
         let out = ProjectOut { path: info.path, images: info.images };
         both(format!("opened {}: {} images", out.path, out.images), &out)
     }
@@ -836,9 +846,10 @@ impl VectServer {
         output_schema = schema_for_type::<ProjectCloseOut>()
     )]
     async fn project_close(&self) -> Result<CallToolResult, McpError> {
-        let ws = self.ws.clone();
-        let closed =
-            tokio::task::spawn_blocking(move || ws.project_close()).await.map_err(join_failed)?;
+        let closed = match self.ws.close_project().await {
+            Ok(closed) => closed,
+            Err(e) => return project_failed(e),
+        };
         let msg = if closed { "project closed\n" } else { "no project was open\n" };
         both(msg, &ProjectCloseOut { closed })
     }
@@ -852,12 +863,10 @@ impl VectServer {
         &self,
         Parameters(ProjectPathArgs { path }): Parameters<ProjectPathArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let ws = self.ws.clone();
-        let shown = path.clone();
-        let info = tokio::task::spawn_blocking(move || ws.project_save(Path::new(&shown)))
-            .await
-            .map_err(join_failed)?
-            .map_err(invalid)?;
+        let info = match self.ws.save_project(path).await {
+            Ok(info) => info,
+            Err(e) => return project_failed(e),
+        };
         let out = ProjectOut { path: info.path, images: info.images };
         both(format!("saved {}: {} images", out.path, out.images), &out)
     }
@@ -1800,7 +1809,7 @@ impl VectServer {
         let stop = self.stop_with(&ctx.ct);
         let walk = Progress::of_walk(self);
         let answer = slot
-            .with_db(ctx.ct, move |db, img| {
+            .with_db_bulk(ctx.ct, move |db, img| {
                 let w = census_walk(db, img, &path, &stop, &walk);
                 Some((census_out(&path, img.parsed(db).bits(), w.out?, top, intrinsics), w.reports))
             })
@@ -1826,7 +1835,7 @@ impl VectServer {
         let stop = self.stop_with(&ctx.ct);
         let walk = Progress::of_walk(self);
         let answer = slot
-            .with_db(ctx.ct, move |db, img| {
+            .with_db_bulk(ctx.ct, move |db, img| {
                 let w = ssa_census_walk(db, img, &path, states, &stop, &walk);
                 Some((ssa_census_out(&path, img.parsed(db).bits(), w.out?), w.reports))
             })
@@ -1847,7 +1856,6 @@ impl VectServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
-        let ws = Arc::clone(self.workspace());
         let name = name.trim().to_owned();
         check_text("name", &name, MAX_NAME, false)?;
         self.require_project()?;
@@ -1857,13 +1865,11 @@ impl VectServer {
         if let Some(refusal) = self.check_target(&slot, addr, target, ctx.ct).await? {
             return Ok(refusal);
         }
-        let name_owned = name.clone();
-        // Работа с redb — блокирующая I/O; отдаём на blocking-пул. Поиск id
-        // образа и запись — одна сессия проекта (без окна между ними).
-        tokio::task::spawn_blocking(move || ws.rename_in_project(&slot, addr, &name_owned))
-            .await
-            .map_err(join_failed)?
-            .map_err(invalid)?;
+        // Поиск id образа и запись — одна сессия проекта (без окна между
+        // ними); в GUI-хосте — команда `App`, ответ после записи.
+        if let Err(e) = self.ws.rename(&slot, addr, name.clone()).await {
+            return project_failed(e);
+        }
         let shown = if name.is_empty() { "<cleared>" } else { name.as_str() };
         both(format!("renamed {addr:#x} → {shown}\n"), &RenameOut { addr, name })
     }
@@ -1879,7 +1885,6 @@ impl VectServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
-        let ws = Arc::clone(self.workspace());
         let text = text.trim().to_owned();
         check_text("text", &text, MAX_COMMENT, true)?;
         self.require_project()?;
@@ -1887,11 +1892,9 @@ impl VectServer {
         if let Some(refusal) = self.check_target(&slot, addr, Target::Mapped, ctx.ct).await? {
             return Ok(refusal);
         }
-        let text_owned = text.clone();
-        tokio::task::spawn_blocking(move || ws.comment_in_project(&slot, addr, &text_owned))
-            .await
-            .map_err(join_failed)?
-            .map_err(invalid)?;
+        if let Err(e) = self.ws.comment(&slot, addr, text.clone()).await {
+            return project_failed(e);
+        }
         let shown = if text.is_empty() { "<cleared>" } else { text.as_str() };
         both(format!("comment {addr:#x} := {shown}\n"), &SetCommentOut { addr, text })
     }

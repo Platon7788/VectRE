@@ -53,9 +53,13 @@ vect-perf.workspace = true
 # Включает только dev-зависимость пакета на себя: сборка `vectre-mcp` их не
 # видит — ни поля, ни ветки.
 test-hooks = []
+# Набор тестов двух хостов: поддельный GUI (`testkit::FakeGuiLink`) и
+# сценарии зеркала (`testkit::scenarios`) — для тестов vect-mcp и vect-ui
+# (MG-3, `gui_mirror_test`).
+testkit = []
 
 [dev-dependencies]
-vect-mcp = { path = ".", features = ["test-hooks"] }
+vect-mcp = { path = ".", features = ["test-hooks", "testkit"] }
 # Подложить в `.vectre` запись, какую UI не пишет (сетевой путь) — security-тест.
 redb.workspace = true
 # Клиент — тем же SDK: тесты говорят с сервером по HTTP, как агент.
