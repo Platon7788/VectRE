@@ -218,6 +218,21 @@ const GATES: &[Step] = &[
     // L1 на блок CFG и плато L2 на образах System32 трёх масштабов.
     step("memory_gate", &["test", "-p", "vect-db", "--release", "--test", "memory_gate"]),
     step("mirror_test", &["test", "-p", "vect-mcp", "--release", "--test", "mirror_test"]),
+    // MG-3: GUI-хост MCP (App без окна) == отдельный `vectre-mcp` на пяти
+    // системных образах (`#[ignore]` в обычном прогоне) и корпусе.
+    step(
+        "gui_mirror_test",
+        &[
+            "test",
+            "-p",
+            "vect-ui",
+            "--release",
+            "--test",
+            "gui_mirror_test",
+            "--",
+            "--include-ignored",
+        ],
+    ),
     step("ssa_census_test", &["test", "-p", "vect-cli", "--release", "--test", "ssa_census_test"]),
     // Отпечаток открытия образа (rdex_parity.recorded): без шага в воротах он
     // устарел незамеченным — FunctionBounds получил поля handler и
@@ -276,6 +291,22 @@ const MEASURE: &[Step] = &[
             "--release",
             "--lib",
             "app::cpu_cost",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
+    // MG-3: 100 `decompile` агента через GUI-хост на combase — частная
+    // память GUI до, в пике и после (L2 вытесняется и после заданий агента).
+    step(
+        "gui_agent_memory",
+        &[
+            "test",
+            "-p",
+            "vect-ui",
+            "--release",
+            "--test",
+            "gui_memory_measure",
             "--",
             "--ignored",
             "--nocapture",

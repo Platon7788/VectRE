@@ -1,0 +1,250 @@
+//! G6 (спек MG §2, §16.2): GUI-хост MCP — настоящий `App` без окна
+//! (`vect_ui::harness`), его пул, слоты и публикация контекста — отвечает на
+//! сценарии зеркала (`vect_mcp::testkit::scenarios`) так же, как отдельный
+//! `vectre-mcp`: `is_error`, текст и **весь** `structuredContent`, текст
+//! ошибки протокола; плюс `open` / `images` / `sections` / `exports` /
+//! `imports`. Отдельный хост == `vectre` держит `mirror_test`; три сценария
+//! (functions, decompile, отказ) системных образов сверяются с `vectre`
+//! напрямую.
+//!
+//! И «читает без пересчёта»: вкладка, которую GUI уже разобрал, отвечает
+//! агенту `functions` из мемо — в `_meta` ответа нет отчёта о поиске функций.
+//!
+//! Образы корпуса — в обычном прогоне (debug); пять системных образов —
+//! `#[ignore]`, гоняет `cargo xtask gates gui_mirror_test` (release).
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use common::{Client, HANG, answer, call, connect, corpus, discovery_reports, text, try_call};
+use serde_json::json;
+use vect_mcp::testkit::{CliText, Group, Probe, present_samples, scenarios};
+use vect_ui::harness::GuiHarness;
+
+/// Открыть образ `path` агентом на обоих хостах; ответы `open` равны.
+async fn open_both(headless: &Client, gui: &Client, path: &str) -> Probe {
+    let mut probes = Vec::new();
+    let mut opens = Vec::new();
+    for client in [headless, gui] {
+        let opened = call(client, "open", json!({ "path": path })).await;
+        assert_ne!(opened.is_error, Some(true), "{}", text(&opened));
+        let o = opened.structured_content.clone().expect("a structure");
+        let image = o["image"].as_str().unwrap().to_owned();
+        let entry = call(client, "entry", json!({ "image": image })).await;
+        probes.push(Probe {
+            image,
+            path: path.to_owned(),
+            entry: entry.structured_content.unwrap()["addr"].as_u64().unwrap(),
+            base: o["base"].as_u64().unwrap(),
+        });
+        opens.push((text(&opened), o));
+    }
+    assert_eq!(probes[0].image, probes[1].image, "{path}: the same imgN");
+    assert_eq!(opens[0], opens[1], "{path}: `open`");
+    probes.remove(0)
+}
+
+/// Все сценарии и перечни на образе `probe`: GUI-хост == отдельный хост.
+async fn compare(headless: &Client, gui: &Client, probe: &Probe) {
+    let all = scenarios(probe);
+    assert!(all.len() > 20);
+    for sc in all {
+        let want = answer(try_call(headless, sc.tool, sc.args.clone()).await);
+        let got = answer(try_call(gui, sc.tool, sc.args.clone()).await);
+        assert_eq!(got, want, "{}: {} {}", probe.path, sc.tool, sc.args);
+    }
+    for tool in ["images", "sections", "exports", "imports"] {
+        let args = if tool == "images" { json!({}) } else { json!({ "image": probe.image }) };
+        let want = answer(try_call(headless, tool, args.clone()).await);
+        let got = answer(try_call(gui, tool, args).await);
+        assert_eq!(got, want, "{}: {tool}", probe.path);
+    }
+}
+
+/// GUI разобрал вкладку — `functions` агента берёт список из мемо.
+async fn reads_without_recompute(harness: &GuiHarness, gui: &Client, probe: &Probe) {
+    let path = PathBuf::from(&probe.path);
+    let tab = tokio::task::block_in_place(|| harness.wait_tab(&path, HANG));
+    assert!(tab.is_some(), "{}: the GUI never finished discovery", probe.path);
+    let listed = call(gui, "functions", json!({ "image": probe.image, "limit": 1 })).await;
+    assert_ne!(listed.is_error, Some(true), "{}", text(&listed));
+    assert_eq!(
+        discovery_reports(&listed),
+        0,
+        "{}: the agent recomputed what the GUI had already discovered",
+        probe.path
+    );
+}
+
+fn start_gui() -> (GuiHarness, String, Option<String>) {
+    let harness = GuiHarness::start();
+    let url = harness.url().expect("the GUI host listens");
+    let token = harness.token();
+    assert!(token.is_some(), "the GUI host generates a token on its first enable");
+    (harness, url, token)
+}
+
+async fn mirror(paths: &[PathBuf]) -> (GuiHarness, Client, Client, Vec<Probe>) {
+    let (harness, url, token) = start_gui();
+    let (headless_url, guard) = common::headless().await;
+    std::mem::forget(guard); // живёт до конца процесса теста
+    let headless = connect(&headless_url, None).await;
+    let gui = connect(&url, token.as_deref()).await;
+    let mut probes = Vec::new();
+    for path in paths {
+        let path = path.display().to_string();
+        let probe = open_both(&headless, &gui, &path).await;
+        reads_without_recompute(&harness, &gui, &probe).await;
+        compare(&headless, &gui, &probe).await;
+        probes.push(probe);
+    }
+    (harness, headless, gui, probes)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gui_host_answers_the_corpus_mirror_like_vectre_mcp() {
+    let names = ["calls-x64-O2.exe", "calls-x86-O2.exe", "traps-x64-Od.exe"];
+    let paths: Vec<PathBuf> = names.iter().filter_map(|n| corpus(n)).collect();
+    if paths.len() != names.len() {
+        return;
+    }
+    let (harness, _headless, gui, probes) = mirror(&paths).await;
+    // Агент открыл — вкладки GUI; закрыть образ агентом — вкладка остаётся.
+    let closed = call(&gui, "close", json!({ "image": probes[0].image })).await;
+    assert_eq!(text(&closed), format!("closed {}", probes[0].image));
+    let tab = tokio::task::block_in_place(|| harness.tab(Path::new(&probes[0].path)));
+    assert!(tab.is_some_and(|t| t.slot), "the user's tab stays after the agent's `close`");
+    drop(gui);
+    assert!(tokio::task::block_in_place(|| harness.shutdown()), "the GUI stopped in time");
+}
+
+/// Вкладка, открытая **пользователем**, — образ агента под `imgN`; путь —
+/// канонический путь файла; список функций — из мемо GUI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tab_the_user_opened_is_an_image_of_the_agent() {
+    let Some(path) = corpus("calls-x64-Od.exe") else { return };
+    let (harness, url, token) = start_gui();
+    tokio::task::block_in_place(|| {
+        harness.open(&path);
+        assert!(harness.wait_tab(&path, HANG).is_some(), "the tab never got ready");
+    });
+    let gui = connect(&url, token.as_deref()).await;
+    let images = call(&gui, "images", json!({})).await;
+    let listed = images.structured_content.unwrap()["images"].clone();
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed[0]["image"], "img1");
+    assert_eq!(listed[0]["path"], path.display().to_string());
+    let got = call(&gui, "functions", json!({ "image": "img1", "limit": 5 })).await;
+    assert_ne!(got.is_error, Some(true), "{}", text(&got));
+    assert_eq!(discovery_reports(&got), 0, "the GUI's discovery is reused");
+    // `open` того же файла агентом — та же вкладка, тот же `imgN`.
+    let opened = call(&gui, "open", json!({ "path": path.display().to_string() })).await;
+    assert_eq!(opened.structured_content.unwrap()["image"], "img1");
+}
+
+/// Не PE: отказ `open` — ошибкой протокола, как у отдельного хоста; вкладка
+/// пользователю не открывается и тостом он не тревожится.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opening_a_non_image_fails_like_vectre_mcp() {
+    let dir = std::env::temp_dir().join(format!("vect-ui-gui-mirror-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let junk = dir.join("junk.exe");
+    std::fs::write(&junk, b"not a PE at all, just some bytes that are no image").unwrap();
+    let (harness, url, token) = start_gui();
+    let (headless_url, _guard) = common::headless().await;
+    let headless = connect(&headless_url, None).await;
+    let gui = connect(&url, token.as_deref()).await;
+    let args = json!({ "path": junk.display().to_string() });
+    let want = answer(try_call(&headless, "open", args.clone()).await);
+    let got = answer(try_call(&gui, "open", args).await);
+    assert_eq!(got, want);
+    let tab = tokio::task::block_in_place(|| harness.tab(&junk));
+    assert!(tab.is_none(), "{tab:?}");
+    // Файл проекта агенту — тот же отказ разбора; проект GUI не меняется.
+    let project = dir.join("other.vectre");
+    vect_project::Project::create(&project).expect("a project");
+    let args = json!({ "path": project.display().to_string() });
+    let want = answer(try_call(&headless, "open", args.clone()).await);
+    let got = answer(try_call(&gui, "open", args).await);
+    assert_eq!(got, want);
+    let listed = common::call(&gui, "images", json!({})).await;
+    assert_eq!(
+        text(&listed),
+        "no images open
+"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Бинарь `vectre` рядом с `vect-ui` в каталоге сборки — тем же профилем.
+fn vectre_bin() -> &'static PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let ours = PathBuf::from(env!("CARGO_BIN_EXE_vect-ui"));
+        let dir = ours.parent().expect("a binary lives in a directory");
+        let mut build = std::process::Command::new(env!("CARGO"));
+        build.args(["build", "-p", "vect-cli", "--bin", "vectre", "--quiet"]);
+        if dir.file_name().is_some_and(|d| d == "release") {
+            build.arg("--release");
+        }
+        assert!(build.status().expect("cargo runs").success(), "building vectre");
+        let bin = dir.join(format!("vectre{}", std::env::consts::EXE_SUFFIX));
+        assert!(bin.exists(), "{} was not built", bin.display());
+        bin
+    })
+}
+
+fn vectre(args: &[&str]) -> (bool, String, String) {
+    let out = std::process::Command::new(vectre_bin()).args(args).output().expect("vectre runs");
+    (
+        out.status.success(),
+        String::from_utf8(out.stdout).expect("UTF-8"),
+        String::from_utf8(out.stderr).expect("UTF-8"),
+    )
+}
+
+/// Пять системных образов зеркала (release, гейт `gui_mirror_test`): всё,
+/// что выше, плюс три сценария — прямо против `vectre`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "release gate: cargo xtask gates gui_mirror_test"]
+async fn the_gui_host_answers_the_system_mirror_like_vectre_mcp() {
+    let paths: Vec<PathBuf> = present_samples().into_iter().map(PathBuf::from).collect();
+    if paths.is_empty() {
+        return;
+    }
+    let (harness, _headless, gui, probes) = mirror(&paths).await;
+    for probe in &probes {
+        for sc in scenarios(probe) {
+            let direct = matches!(
+                (sc.group, sc.tool),
+                (Group::Functions, "functions")
+                    | (Group::Entry, "decompile")
+                    | (Group::NotCode, "cfg")
+            );
+            let Some(cli) = sc.cli_args().filter(|_| direct) else { continue };
+            assert_eq!(sc.cli_text, CliText::Exact);
+            let got = try_call(&gui, sc.tool, sc.args.clone()).await.expect("an answer");
+            let (ok, stdout, stderr) = tokio::task::block_in_place(|| vectre(&cli));
+            if got.is_error == Some(true) {
+                // Отказ — stdout и сообщение `Error: …` `vectre`, как у
+                // `mirror_test`.
+                assert!(!ok, "{}: {} refused, vectre did not", probe.path, sc.tool);
+                let message = stderr
+                    .strip_prefix("Error: ")
+                    .and_then(|s| s.strip_suffix('\n'))
+                    .unwrap_or_else(|| panic!("unexpected stderr shape: {stderr:?}"));
+                assert_eq!(text(&got), format!("{stdout}{message}"), "{}: {cli:?}", probe.path);
+            } else {
+                assert!(ok, "vectre {cli:?}: {stderr}");
+                assert_eq!(text(&got), stdout, "{}: {cli:?}", probe.path);
+                if let Some(t) = got.structured_content.as_ref().and_then(|s| s.get("text")) {
+                    assert_eq!(t.as_str(), Some(stdout.as_str()), "{}: {cli:?}", probe.path);
+                }
+            }
+        }
+    }
+    drop(gui);
+    assert!(tokio::task::block_in_place(|| harness.shutdown()), "the GUI stopped in time");
+}
