@@ -1,7 +1,9 @@
-//! Набор для тестов двух хостов (фича `testkit`): поддельный GUI
-//! ([`FakeGuiLink`]) для GUI-бэкенда в vect-mcp. Сборка `vectre-mcp` его не
-//! видит.
+//! Набор для тестов двух хостов (фича `testkit`): сценарии зеркала
+//! ([`scenarios`]) и поддельный GUI ([`FakeGuiLink`]) для GUI-бэкенда в
+//! vect-mcp. Сборка `vectre-mcp` его не видит.
 
 pub mod fake_gui;
+pub mod scenarios;
 
 pub use fake_gui::{FakeGuiLink, HoldUntil, JobHold};
+pub use scenarios::{CliText, Expect, Group, Probe, SAMPLES, Scenario, present_samples, scenarios};

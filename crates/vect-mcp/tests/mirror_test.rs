@@ -6,11 +6,17 @@
 //! Отказы — тоже зеркало: текст ответа с `is_error` равен тому, что
 //! `vectre` печатает в stdout и stderr вместе, без `Error: ` и перевода
 //! строки, которые добавляет `main` из `anyhow`.
+//!
+//! Сценарии пяти образов — общий список `vect_mcp::testkit::scenarios`
+//! (MG-2): по нему же GUI-хост сверяется с отдельным сервером
+//! (`gui_backend_test`, `gui_mirror_test` vect-ui). Здесь — текст против
+//! `vectre` и проверки структуры по инструменту ([`structure_checks`]).
 
 mod common;
 
-use common::{call, entry, hex, open, present_samples, start, text, vectre, vectre_run};
+use common::{Live, call, hex, open, start, text, vectre, vectre_run};
 use rmcp::model::CallToolResult;
+use vect_mcp::testkit::{CliText, Expect, Group, Probe, Scenario, present_samples, scenarios};
 
 /// Что `vectre` напечатала как отказ: stdout (отказы лифтера у `ssa`) и
 /// сообщение из stderr без `Error: ` и завершающего перевода строки.
@@ -40,25 +46,171 @@ fn assert_mirrors(got: &CallToolResult, args: &[&str]) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn functions_through_mcp_prints_what_the_cli_prints() {
+/// Строки без времени: `vect_print::ssa_census` печатает `  время … с`
+/// только с `Some(elapsed)`, у сервера времени нет.
+fn without_time(s: &str) -> String {
+    s.lines().filter(|l| !l.contains("время")).map(|l| format!("{l}\n")).collect()
+}
+
+/// Открыть образ: идентификатор, база (из `open`) и точка входа.
+async fn probe(live: &Live, path: &str) -> Probe {
+    let opened = call(live, "open", serde_json::json!({ "path": path })).await;
+    let opened = opened.structured_content.unwrap();
+    let image = opened["image"].as_str().unwrap().to_owned();
+    let base = opened["base"].as_u64().unwrap();
+    let entry = common::entry(live, &image).await;
+    Probe { image, path: path.to_owned(), entry, base }
+}
+
+/// Сценарии группы на пяти образах: ответ, текст против `vectre`,
+/// проверки структуры.
+async fn mirror(group: Group) {
     let live = start().await;
     for path in present_samples() {
-        let image = open(&live, path).await;
-        // Одной страницей: `limit` больше любого образа корпуса.
-        let got = call(
-            &live,
-            "functions",
-            serde_json::json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT }),
-        )
-        .await;
-        assert_eq!(text(&got), vectre(&["functions", path]), "{path}");
-        let structured = got.structured_content.unwrap();
-        let items = structured["items"].as_array().unwrap();
-        assert_eq!(items.len(), structured["total"].as_u64().unwrap() as usize, "{path}");
-        assert!(!items.is_empty(), "{path}");
-        assert!(structured["next_cursor"].is_null(), "{path}");
+        let p = probe(&live, path).await;
+        for sc in scenarios(&p).into_iter().filter(|s| s.group == group) {
+            let got = call(&live, sc.tool, sc.args.clone()).await;
+            check(&sc, &p, &got);
+        }
     }
+}
+
+fn check(sc: &Scenario, p: &Probe, got: &CallToolResult) {
+    let what = format!("{} {} {}", p.path, sc.tool, sc.args);
+    match sc.expect {
+        Expect::Answer => assert_ne!(got.is_error, Some(true), "{what}: {}", text(got)),
+        Expect::Refusal => {
+            assert_eq!(got.is_error, Some(true), "{what}");
+            assert!(got.structured_content.is_none(), "{what}");
+        }
+        Expect::Either => {}
+    }
+    if let Some(t) = &sc.text {
+        assert_eq!(&text(got), t, "{what}");
+    }
+    if let Some(cli) = sc.cli_args() {
+        match sc.cli_text {
+            CliText::Exact => assert_mirrors(got, &cli),
+            CliText::WithoutTimeLine => {
+                let printed = vectre(&cli);
+                assert!(printed.contains("время"), "{what}: the CLI prints a time line");
+                assert!(!text(got).contains("время"), "{what}: the tool prints none");
+                assert_eq!(text(got), without_time(&printed), "{what}");
+            }
+        }
+    }
+    structure_checks(sc, p, got);
+}
+
+/// Проверки структуры ответа по инструменту — то, чего текст не видит.
+fn structure_checks(sc: &Scenario, p: &Probe, got: &CallToolResult) {
+    if got.is_error == Some(true) {
+        return;
+    }
+    let path = &p.path;
+    let printed = text(got);
+    let out = got.structured_content.as_ref().unwrap();
+    let addr_is_entry = || assert_eq!(out["addr"].as_u64().unwrap(), p.entry, "{path}");
+    match (sc.group, sc.tool) {
+        (Group::Functions, _) => {
+            let items = out["items"].as_array().unwrap();
+            assert_eq!(items.len(), out["total"].as_u64().unwrap() as usize, "{path}");
+            assert!(!items.is_empty(), "{path}");
+            assert!(out["next_cursor"].is_null(), "{path}");
+        }
+        (Group::Entry, "signature") => {
+            addr_is_entry();
+            // Подтверждённых не больше, чем всего: `confirmed` — префикс.
+            let params = out["params"].as_array().unwrap().len() as u64;
+            assert!(out["confirmed"].as_u64().unwrap() <= params, "{path}");
+        }
+        (Group::Entry, "frame") => {
+            addr_is_entry();
+            // Текст называет столько слотов, сколько их в структуре.
+            let slots = out["slots"].as_array().unwrap().len();
+            assert!(printed.contains(&format!("  slots: {slots}\n")), "{path}");
+        }
+        (Group::Entry, "high") => {
+            addr_is_entry();
+            let vars = out["vars"].as_array().unwrap().len();
+            assert!(printed.contains(&format!("  vars: {vars}\n")), "{path}");
+            assert!(out["done"].is_boolean(), "{path}");
+            assert!(out["blocks"].is_array(), "{path}");
+        }
+        (Group::Entry, "structure") => {
+            addr_is_entry();
+            assert!(out["done"].is_boolean(), "{path}");
+            assert!(out["regions"].is_array(), "{path}");
+            assert!(out["diagnostics"].is_array(), "{path}");
+            assert!(printed.contains("structure of"), "{path}: {printed}");
+            assert!(!printed.contains('{'), "{path}: {printed}");
+            assert!(!printed.contains('}'), "{path}: {printed}");
+            assert!(!printed.contains("int "), "{path}: {printed}");
+        }
+        (Group::Entry, "decompile") => {
+            addr_is_entry();
+            assert!(out["done"].is_boolean(), "{path}");
+            assert!(out["diagnostics"].is_array(), "{path}");
+            assert!(out["span_count"].is_number(), "{path}");
+            assert!(printed.contains("decompile of"), "{path}: {printed}");
+            assert!(!printed.contains("then:"), "{path}: {printed}");
+        }
+        (Group::Entry, "deobf") => {
+            addr_is_entry();
+            assert!(out["done"].is_boolean(), "{path}");
+            assert!(out["diagnostics"].is_array(), "{path}");
+            assert!(out["recovered"].is_array(), "{path}");
+            assert!(printed.contains("deobf of"), "{path}: {printed}");
+        }
+        (Group::Entry, "types") => {
+            addr_is_entry();
+            assert!(out["done"].is_boolean(), "{path}");
+            assert!(out["diagnostics"].is_array(), "{path}");
+            assert!(out["structs"].is_array(), "{path}");
+            assert!(printed.contains("types of"), "{path}: {printed}");
+        }
+        (Group::Lowering, "cfg") => {
+            assert!(!out["blocks"].as_array().unwrap().is_empty(), "{path}");
+        }
+        (Group::Lowering, "vir") => {
+            // Счёт в структуре — то, что напечатано: строки операций (с
+            // шестью пробелами, кроме `(без операций)` и `ОТКАЗ:`) и строки
+            // отказов.
+            let refused_lines = printed.lines().filter(|l| l.contains("ОТКАЗ:")).count();
+            let op_lines = printed
+                .lines()
+                .filter(|l| {
+                    l.starts_with("      ")
+                        && !l.contains("ОТКАЗ:")
+                        && !l.contains("(без операций)")
+                })
+                .count();
+            assert_eq!(out["ops"].as_u64().unwrap() as usize, op_lines, "{path}: {printed}");
+            assert_eq!(out["refused"].as_u64().unwrap() as usize, refused_lines, "{path}");
+            assert!(op_lines > 0, "{path}: an entry block lifts to something");
+            assert_eq!(out["start"], p.entry, "{path}");
+        }
+        (Group::Census, _) if sc.args.get("intrinsics").is_some() => {
+            assert!(out["functions"].as_u64().unwrap() > 0, "{path}");
+            assert!(out["insns"].as_u64().unwrap() > out["functions"].as_u64().unwrap(), "{path}");
+            // Рулинг F1: `by_code` — полная таблица, включая кодировки без
+            // единого отказа и интринсика; сумма `seen` — все инструкции.
+            let by_code = out["by_code"].as_array().unwrap();
+            assert!(by_code.iter().any(|t| t["refused"] == 0 && t["intrinsic"] == 0), "{path}");
+            let seen: u64 = by_code.iter().map(|t| t["seen"].as_u64().unwrap()).sum();
+            assert_eq!(seen, out["insns"].as_u64().unwrap(), "{path}");
+        }
+        (Group::SsaCensus, _) => {
+            assert_eq!(out["states"], 2, "{path}");
+            assert_eq!(out["diverged"].as_array().unwrap().len(), 0, "{path}");
+        }
+        _ => {}
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn functions_through_mcp_prints_what_the_cli_prints() {
+    mirror(Group::Functions).await;
 }
 
 /// `signature`, `frame`, `high`, `structure`, `decompile`, `deobf` и `types` точки
@@ -70,230 +222,27 @@ async fn functions_through_mcp_prints_what_the_cli_prints() {
 /// исходе — только совпадение текста.
 #[tokio::test(flavor = "multi_thread")]
 async fn signature_and_frame_of_the_entry_mirror_the_cli() {
-    let live = start().await;
-    for path in present_samples() {
-        let image = open(&live, path).await;
-        let addr = entry(&live, &image).await;
-        let args = serde_json::json!({ "image": image, "addr": addr });
-
-        let got = call(&live, "signature", args.clone()).await;
-        assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
-        assert_mirrors(&got, &["signature", path, &hex(addr)]);
-        let out = got.structured_content.unwrap();
-        assert_eq!(out["addr"].as_u64().unwrap(), addr, "{path}");
-        // Подтверждённых не больше, чем всего: `confirmed` — префикс.
-        let params = out["params"].as_array().unwrap().len() as u64;
-        assert!(out["confirmed"].as_u64().unwrap() <= params, "{path}");
-
-        let got = call(&live, "frame", args.clone()).await;
-        assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
-        assert_mirrors(&got, &["frame", path, &hex(addr)]);
-        let printed = text(&got);
-        let out = got.structured_content.as_ref().unwrap();
-        assert_eq!(out["addr"].as_u64().unwrap(), addr, "{path}");
-        // Текст называет столько слотов, сколько их в структуре.
-        let slots = out["slots"].as_array().unwrap().len();
-        assert!(
-            printed.contains(&format!(
-                "  slots: {slots}
-"
-            )),
-            "{path}"
-        );
-
-        let got = call(&live, "high", args.clone()).await;
-        assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
-        assert_mirrors(&got, &["high", path, &hex(addr)]);
-        let printed = text(&got);
-        let out = got.structured_content.as_ref().unwrap();
-        assert_eq!(out["addr"].as_u64().unwrap(), addr, "{path}");
-        let vars = out["vars"].as_array().unwrap().len();
-        assert!(printed.contains(&format!("  vars: {vars}\n")), "{path}");
-        assert!(out["done"].is_boolean(), "{path}");
-        assert!(out["blocks"].is_array(), "{path}");
-
-        let got = call(&live, "structure", args.clone()).await;
-        assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
-        assert_mirrors(&got, &["structure", path, &hex(addr)]);
-        let printed = text(&got);
-        let out = got.structured_content.as_ref().unwrap();
-        assert_eq!(out["addr"].as_u64().unwrap(), addr, "{path}");
-        assert!(out["done"].is_boolean(), "{path}");
-        assert!(out["regions"].is_array(), "{path}");
-        assert!(out["diagnostics"].is_array(), "{path}");
-        assert!(printed.contains("structure of"), "{path}: {printed}");
-        assert!(!printed.contains('{'), "{path}: {printed}");
-        assert!(!printed.contains('}'), "{path}: {printed}");
-        assert!(!printed.contains("int "), "{path}: {printed}");
-
-        let got = call(&live, "decompile", args.clone()).await;
-        assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
-        assert_mirrors(&got, &["decompile", path, &hex(addr)]);
-        let printed = text(&got);
-        let out = got.structured_content.as_ref().unwrap();
-        assert_eq!(out["addr"].as_u64().unwrap(), addr, "{path}");
-        assert!(out["done"].is_boolean(), "{path}");
-        assert!(out["diagnostics"].is_array(), "{path}");
-        assert!(out["span_count"].is_number(), "{path}");
-        assert!(printed.contains("decompile of"), "{path}: {printed}");
-        assert!(!printed.contains("then:"), "{path}: {printed}");
-
-        let got = call(&live, "deobf", args.clone()).await;
-        assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
-        assert_mirrors(&got, &["deobf", path, &hex(addr)]);
-        let printed = text(&got);
-        let out = got.structured_content.as_ref().unwrap();
-        assert_eq!(out["addr"].as_u64().unwrap(), addr, "{path}");
-        assert!(out["done"].is_boolean(), "{path}");
-        assert!(out["diagnostics"].is_array(), "{path}");
-        assert!(out["recovered"].is_array(), "{path}");
-        assert!(printed.contains("deobf of"), "{path}: {printed}");
-
-        let got = call(&live, "types", args).await;
-        assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
-        assert_mirrors(&got, &["types", path, &hex(addr)]);
-        let printed = text(&got);
-        let out = got.structured_content.as_ref().unwrap();
-        assert_eq!(out["addr"].as_u64().unwrap(), addr, "{path}");
-        assert!(out["done"].is_boolean(), "{path}");
-        assert!(out["diagnostics"].is_array(), "{path}");
-        assert!(out["structs"].is_array(), "{path}");
-        assert!(printed.contains("types of"), "{path}: {printed}");
-    }
+    mirror(Group::Entry).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cfg_vir_and_ssa_of_the_entry_mirror_the_cli() {
-    let live = start().await;
-    for path in present_samples() {
-        let image = open(&live, path).await;
-        let addr = entry(&live, &image).await;
-        let args = serde_json::json!({ "image": image, "addr": addr });
-
-        let got = call(&live, "cfg", args.clone()).await;
-        assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
-        assert_mirrors(&got, &["cfg", path, &hex(addr)]);
-        let blocks = got.structured_content.unwrap()["blocks"].as_array().unwrap().len();
-        assert!(blocks > 0, "{path}");
-
-        let got = call(&live, "vir", args.clone()).await;
-        assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
-        assert_mirrors(&got, &["vir", path, &hex(addr)]);
-        // Счёт в структуре — то, что напечатано: строки операций (с шестью
-        // пробелами, кроме `(без операций)` и `ОТКАЗ:`) и строки отказов.
-        let t = text(&got);
-        let refused_lines = t.lines().filter(|l| l.contains("ОТКАЗ:")).count();
-        let op_lines = t
-            .lines()
-            .filter(|l| {
-                l.starts_with("      ") && !l.contains("ОТКАЗ:") && !l.contains("(без операций)")
-            })
-            .count();
-        let v = got.structured_content.unwrap();
-        assert_eq!(v["ops"].as_u64().unwrap() as usize, op_lines, "{path}: {t}");
-        assert_eq!(v["refused"].as_u64().unwrap() as usize, refused_lines, "{path}: {t}");
-        assert!(op_lines > 0, "{path}: an entry block lifts to something");
-        assert_eq!(v["start"], addr, "{path}");
-
-        // SSA точки входа может и отказать (функция поднята не целиком) —
-        // тогда зеркалом служит отказ.
-        let got = call(&live, "ssa", args.clone()).await;
-        assert_mirrors(&got, &["ssa", path, &hex(addr)]);
-        let got =
-            call(&live, "ssa", serde_json::json!({ "image": image, "addr": addr, "raw": true }))
-                .await;
-        assert_mirrors(&got, &["ssa", path, &hex(addr), "--raw"]);
-    }
+    mirror(Group::Lowering).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn census_mirrors_the_cli() {
-    let live = start().await;
-    for path in present_samples() {
-        let image = open(&live, path).await;
-        let got = call(&live, "census", serde_json::json!({ "image": image })).await;
-        assert_eq!(text(&got), vectre(&["census", path]), "{path}");
-        let got = call(
-            &live,
-            "census",
-            serde_json::json!({ "image": image, "top": 5, "intrinsics": true }),
-        )
-        .await;
-        assert_eq!(text(&got), vectre(&["census", path, "--top", "5", "--intrinsics"]), "{path}");
-        let s = got.structured_content.unwrap();
-        assert!(s["functions"].as_u64().unwrap() > 0, "{path}");
-        assert!(s["insns"].as_u64().unwrap() > s["functions"].as_u64().unwrap(), "{path}");
-        // Рулинг F1: `by_code` — полная таблица, включая кодировки без
-        // единого отказа и интринсика; сумма `seen` — все инструкции.
-        let by_code = s["by_code"].as_array().unwrap();
-        assert!(by_code.iter().any(|t| t["refused"] == 0 && t["intrinsic"] == 0), "{path}");
-        let seen: u64 = by_code.iter().map(|t| t["seen"].as_u64().unwrap()).sum();
-        assert_eq!(seen, s["insns"].as_u64().unwrap(), "{path}");
-    }
-}
-
-/// Строки без времени: `vect_print::ssa_census` печатает `  время … с`
-/// только с `Some(elapsed)`, у сервера времени нет.
-fn without_time(s: &str) -> String {
-    s.lines().filter(|l| !l.contains("время")).map(|l| format!("{l}\n")).collect()
+    mirror(Group::Census).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ssa_census_mirrors_the_cli_without_the_time_line() {
-    let live = start().await;
-    for path in present_samples() {
-        let image = open(&live, path).await;
-        let started = std::time::Instant::now();
-        let got =
-            call(&live, "ssa_census", serde_json::json!({ "image": image, "states": 2 })).await;
-        let mcp = started.elapsed();
-        let started = std::time::Instant::now();
-        let cli = vectre(&["ssa-census", path, "--states", "2"]);
-        eprintln!(
-            "ssa_census {path}: mcp {:.1} s, cli {:.1} s",
-            mcp.as_secs_f64(),
-            started.elapsed().as_secs_f64()
-        );
-        assert!(cli.contains("время"), "{path}: the CLI prints a time line");
-        assert!(!text(&got).contains("время"), "{path}: the tool prints none");
-        assert_eq!(text(&got), without_time(&cli), "{path}");
-        let s = got.structured_content.unwrap();
-        assert_eq!(s["states"], 2, "{path}");
-        assert_eq!(s["diverged"].as_array().unwrap().len(), 0, "{path}");
-    }
+    mirror(Group::SsaCensus).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_non_code_address_is_an_error_with_the_cli_text() {
-    let live = start().await;
-    for path in present_samples() {
-        // База образа — заголовок DOS, не код.
-        let opened = call(&live, "open", serde_json::json!({ "path": path })).await;
-        let opened = opened.structured_content.unwrap();
-        let image = opened["image"].as_str().unwrap().to_owned();
-        let addr = opened["base"].as_u64().unwrap();
-        let args = serde_json::json!({ "image": image, "addr": addr });
-
-        for tool in ["cfg", "ssa", "function", "disasm"] {
-            let got = call(&live, tool, args.clone()).await;
-            assert_eq!(got.is_error, Some(true), "{path}: {tool}");
-            assert!(got.structured_content.is_none(), "{path}: {tool}");
-            let t = text(&got);
-            assert!(t.contains("is not executable code"), "{path}: {tool}: {t}");
-            assert_eq!(t, format!("{addr:#x} is not executable code in {path}"), "{tool}");
-        }
-        assert_mirrors(&call(&live, "cfg", args.clone()).await, &["cfg", path, &hex(addr)]);
-        assert_mirrors(&call(&live, "ssa", args.clone()).await, &["ssa", path, &hex(addr)]);
-        let vir = call(&live, "vir", args.clone()).await;
-        assert_eq!(vir.is_error, Some(true));
-        assert_mirrors(&vir, &["vir", path, &hex(addr)]);
-
-        for tool in ["callers", "callees", "xrefs"] {
-            let got = call(&live, tool, args.clone()).await;
-            assert_eq!(got.is_error, Some(true), "{path}: {tool}");
-            assert_eq!(text(&got), format!("{addr:#x} is not a function in {path}"));
-        }
-    }
+    mirror(Group::NotCode).await;
 }
 
 /// Бинарь корпуса по имени — абсолютным путём без `..`: заголовок ответа

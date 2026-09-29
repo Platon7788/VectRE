@@ -2,7 +2,8 @@
 //! SDK по Streamable HTTP, и `vectre` — тот бинарь, с чьим stdout
 //! сверяются тексты инструментов.
 //!
-//! Пять образов — те же, что у ворот `vect-db/tests/incremental_gate.rs`.
+//! Пять образов зеркала — `vect_mcp::testkit::SAMPLES` (те же, что у ворот
+//! `vect-db/tests/incremental_gate.rs`).
 //! Тест, которому нужен образ, пропускает отсутствующий на хосте — как и
 //! там.
 
@@ -16,29 +17,6 @@ use rmcp::service::RunningService;
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
-
-pub const SAMPLES: &[&str] = &[
-    r"C:\Windows\System32\notepad.exe",
-    r"C:\Windows\System32\kernel32.dll",
-    r"C:\Windows\System32\wintrust.dll",
-    r"C:\Windows\SysWOW64\wintrust.dll",
-    r"C:\Windows\SysWOW64\notepad.exe",
-];
-
-/// Образцы, которые есть на этом хосте.
-pub fn present_samples() -> Vec<&'static str> {
-    SAMPLES
-        .iter()
-        .copied()
-        .filter(|p| {
-            let here = std::path::Path::new(p).exists();
-            if !here {
-                vect_image::test_input::missing(format_args!("{p}: not present on this host"));
-            }
-            here
-        })
-        .collect()
-}
 
 /// Живой сервер и подключённый клиент. Сервер гасится с падением `Live`.
 pub struct Live {

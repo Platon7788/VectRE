@@ -2,8 +2,8 @@
 //! (`testkit::FakeGuiLink`): вкладки — образы агента под теми же `imgN`,
 //! чтение — задание в «пуле» GUI с тем же контрактом отмены и повтора, что
 //! у отдельного сервера, записи и проект — команды `App` и семантика спека
-//! MG §6.2. Равенство ответов двух хостов на сценариях зеркала —
-//! `gui_mirror_backend_test`.
+//! MG §6.2; и ответы обоих хостов на сценариях зеркала
+//! (`vect_mcp::testkit::scenarios`) на образах корпуса равны.
 //!
 //! Без часов: засов `FakeGuiLink::hold_next_job` держит задание со взятым
 //! клоном слота, пока его не остановят, не отпустят или пока запись не
@@ -383,4 +383,58 @@ fn tempdir() -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// Ответ вызова для сравнения хостов: `is_error`, текст и структура — или
+/// текст ошибки протокола.
+fn answer(r: Result<CallToolResult, rmcp::ServiceError>) -> (Option<bool>, String, String) {
+    match r {
+        Ok(r) => {
+            (r.is_error, text(&r), r.structured_content.map(|s| s.to_string()).unwrap_or_default())
+        }
+        Err(e) => (None, String::new(), protocol_error(Err(e))),
+    }
+}
+
+/// G6 (спек MG §2): GUI-хост отвечает на сценарии зеркала так же, как
+/// отдельный сервер — текст, `structuredContent` (с `text`), отказы.
+/// Отдельный сервер == `vectre` держит `mirror_test`; равенство транзитивно.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gui_host_answers_the_mirror_scenarios_like_vectre_mcp() {
+    for name in ["calls-x64-O2.exe", "calls-x86-O2.exe", "traps-x64-Od.exe"] {
+        let path = corpus(name).display().to_string();
+        let headless = common::start().await;
+        let (gui, _link, _) = gui_host().await;
+        let mut probes = Vec::new();
+        let mut opens = Vec::new();
+        for live in [&headless, &gui] {
+            let opened = call(live, "open", json!({ "path": path })).await;
+            let o = opened.structured_content.clone().unwrap();
+            let image = o["image"].as_str().unwrap().to_owned();
+            let entry = call(live, "entry", json!({ "image": image })).await;
+            probes.push(vect_mcp::testkit::Probe {
+                image,
+                path: path.clone(),
+                entry: entry.structured_content.unwrap()["addr"].as_u64().unwrap(),
+                base: o["base"].as_u64().unwrap(),
+            });
+            opens.push((text(&opened), o));
+        }
+        assert_eq!(probes[0].image, probes[1].image, "{name}: the same imgN");
+        // `open` — тот же текст и та же структура у обоих хостов.
+        assert_eq!(opens[0], opens[1], "{name}");
+        let scenarios = vect_mcp::testkit::scenarios(&probes[0]);
+        assert!(scenarios.len() > 20);
+        for sc in scenarios {
+            let want = answer(try_call(&headless, sc.tool, sc.args.clone()).await);
+            let got = answer(try_call(&gui, sc.tool, sc.args.clone()).await);
+            assert_eq!(got, want, "{name}: {} {}", sc.tool, sc.args);
+        }
+        for tool in ["images", "sections", "exports", "imports"] {
+            let args = if tool == "images" { json!({}) } else { json!({ "image": "img1" }) };
+            let want = answer(try_call(&headless, tool, args.clone()).await);
+            let got = answer(try_call(&gui, tool, args).await);
+            assert_eq!(got, want, "{name}: {tool}");
+        }
+    }
 }
