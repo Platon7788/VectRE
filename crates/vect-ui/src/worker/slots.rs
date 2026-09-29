@@ -45,8 +45,23 @@
 //! значений мемо не зависят, — но вытеснение слота выключается
 //! ([`L2Upkeep::broken`]): повтор паниковал бы после каждого задания. Слот
 //! живёт без рабочего набора, как до BD-11; ошибка — в журнал, один раз.
+//!
+//! **Барьер записи (MG-1, спек MG §5.5).** Вход базы в сеансе меняют только
+//! seed'ы «Сделать функцией» ([`vect_db::set_user_seeds`]); сеттер salsa
+//! ждёт, пока все клоны базы отпустят её, и отменяет их запросы. Без
+//! барьера каждый seed отменял бы чанки и снимки в полёте («query
+//! cancelled»), а новые клоны, взятые во время ожидания, продлевали бы его.
+//! [`Slots::write`]: слот помечается «ждёт записи» — новые [`Slots::get`]
+//! этого образа ждут (как слот в отлучке), обслуживание его не трогает;
+//! клоны в полёте сливаются сами не дольше [`WRITE_DRAIN`]; затем слот
+//! вынимается в отлучку (под тем же [`AwayGuard`]), вход пишется, слот
+//! возвращается, ждущие будятся. Не слившиеся за [`WRITE_DRAIN`] клоны
+//! (долгая декомпиляция) salsa отменяет — лёгкое чтение, отменённое
+//! записью, пул повторяет один раз (`worker::run_one`, по
+//! [`Slots::write_generation`]). UI-поток барьера не ждёт никогда: запись
+//! идёт заданием пула (`Job::ApplySeeds`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +83,12 @@ pub(super) const YIELD_BOUND: Duration = Duration::from_millis(200);
 /// Шаг ожидания: вытеснение будит ждущих само, а шаг ловит момент, когда
 /// последний клон отпустило задание, чей поток до обслуживания ещё не дошёл.
 const YIELD_STEP: Duration = Duration::from_millis(10);
+
+/// Сколько барьер записи ждёт, пока клоны базы уйдут сами (модульный
+/// комментарий): как [`YIELD_BOUND`] — лёгкие задания в полёте отпускают
+/// базу за миллисекунды; дольше держит только долгое задание, и его запрос
+/// отменяет сама запись.
+pub(super) const WRITE_DRAIN: Duration = Duration::from_millis(200);
 
 /// Состояние обслуживания L2 слота; общее у всех клонов слота.
 #[derive(Default)]
@@ -95,6 +116,8 @@ struct AwayGuard<'a> {
     slots: &'a Slots,
     id: u64,
     slot: Option<Opened>,
+    /// Слот вынут барьером записи: возврат снимает и пометку «ждёт записи».
+    write: bool,
 }
 
 impl AwayGuard<'_> {
@@ -106,7 +129,7 @@ impl AwayGuard<'_> {
 impl Drop for AwayGuard<'_> {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {
-            self.slots.give_back(self.id, slot);
+            self.slots.give_back(self.id, slot, self.write);
         }
     }
 }
@@ -123,6 +146,14 @@ struct Away {
 struct SlotMap {
     open: BTreeMap<u64, Opened>,
     away: BTreeMap<u64, Away>,
+    /// Образы с записью в пути (барьер: слив клонов или сама запись) —
+    /// [`Slots::get`] их ждёт, обслуживание L2 не берёт.
+    writing: BTreeSet<u64>,
+    /// Счётчик записей образа, начатых барьером: +1 в начале каждой.
+    /// Задание, отменённое salsa, чей образ за время задания получил
+    /// запись, отменено ею — и только оно повторяется
+    /// ([`Slots::write_generation`]).
+    write_gens: BTreeMap<u64, u64>,
 }
 
 /// Открытые образы пула: слот на `image_id`.
@@ -152,9 +183,16 @@ impl Slots {
     /// возврата: столько, сколько идёт вытеснение, — до 0,8–1,9 с на самом
     /// тяжёлом клике combase (см. модульный комментарий), обычно меньше; без
     /// базы задание всё равно не посчитать.
+    ///
+    /// Слот, ждущий записи ([`Self::write`]), — тоже ждать: новый клон
+    /// продлил бы слив барьера, а запрос на нём отменила бы та же запись.
     pub(super) fn get(&self, image_id: u64) -> Option<Opened> {
         let mut map = self.lock();
         loop {
+            if map.writing.contains(&image_id) {
+                map = self.returned.wait(map).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
             if let Some(slot) = map.open.get(&image_id) {
                 return Some(slot.clone());
             }
@@ -250,26 +288,33 @@ impl Slots {
     /// Вынуть в отлучку слоты с назревшим L2, чью базу никто не держит.
     fn take_due(&self) -> Vec<AwayGuard<'_>> {
         let mut map = self.lock();
+        // Слот, ждущий записи, — барьеру: вынутый на вытеснение, он пропал
+        // бы у барьера из карты посреди слива.
         let ready: Vec<u64> = map
             .open
             .iter()
-            .filter(|(_, s)| is_due(s) && s.db.handles() == 1)
+            .filter(|(id, s)| is_due(s) && s.db.handles() == 1 && !map.writing.contains(id))
             .map(|(&id, _)| id)
             .collect();
         let mut taken = Vec::with_capacity(ready.len());
         for id in ready {
             if let Some(slot) = map.open.remove(&id) {
                 map.away.insert(id, Away { epoch: slot.epoch, dropped: false });
-                taken.push(AwayGuard { slots: self, id, slot: Some(slot) });
+                taken.push(AwayGuard { slots: self, id, slot: Some(slot), write: false });
             }
         }
         taken
     }
 
     /// Вернуть слот из отлучки — если за это время вкладку не закрыли и не
-    /// открыли заново; иначе база уходит (вне замка). Будит ждущих.
-    fn give_back(&self, id: u64, slot: Opened) {
+    /// открыли заново; иначе база уходит (вне замка). `write` — слот вынимал
+    /// барьер записи: пометка «ждёт записи» снимается тем же замком. Будит
+    /// ждущих.
+    fn give_back(&self, id: u64, slot: Opened, write: bool) {
         let mut map = self.lock();
+        if write {
+            map.writing.remove(&id);
+        }
         let back = map.away.remove(&id).is_some_and(|a| !a.dropped);
         let gone = if back && !map.open.contains_key(&id) {
             map.open.insert(id, slot);
@@ -291,6 +336,11 @@ impl Slots {
         loop {
             {
                 let map = self.lock();
+                // Слот ждёт записи — уступает ей сам `get` (задание ждёт
+                // возврата слота), обслуживание его до записи не возьмёт.
+                if map.writing.contains(&image_id) {
+                    return;
+                }
                 let Some(slot) = map.open.get(&image_id) else { return };
                 if !is_due(slot) || !slot.functions_final.load(Ordering::Relaxed) {
                     return;
@@ -307,6 +357,73 @@ impl Slots {
             }
             self.upkeep();
         }
+    }
+
+    /// Сколько записей барьер начал на образе `image_id` (см.
+    /// `SlotMap::write_gens`). Задание запоминает число до того, как взять
+    /// слот: другое число после отмены — отменила запись.
+    pub(super) fn write_generation(&self, image_id: u64) -> u64 {
+        self.lock().write_gens.get(&image_id).copied().unwrap_or(0)
+    }
+
+    /// Барьер записи (модульный комментарий): исключительный доступ к базе
+    /// слота `image_id` эпохи `epoch` (`0` — любой, как у `slot_for`) для
+    /// `f`. Ждёт записи этого образа, идущей раньше, и слот в отлучке; затем
+    /// новые клоны не выдаются, клоны в полёте сливаются не дольше
+    /// [`WRITE_DRAIN`], слот вынимается, `f` пишет, слот возвращается.
+    /// `None` — слота нет (не открыт, закрыт по дороге, другая эпоха); `f`
+    /// тогда не звана.
+    ///
+    /// Блокирует поток, пока остальные клоны не отпустят базу: звать с
+    /// потока пула, **не держа клона этого образа** (сеттер salsa ждал бы
+    /// его вечно) и не с UI-потока.
+    pub(super) fn write<T>(
+        &self,
+        image_id: u64,
+        epoch: u64,
+        f: impl FnOnce(&mut Opened) -> T,
+    ) -> Option<T> {
+        let matches = |slot: &Opened| epoch == 0 || slot.epoch == 0 || slot.epoch == epoch;
+        let mut map = self.lock();
+        // Очередь записей образа и слот на обслуживании — дождаться.
+        loop {
+            if map.writing.contains(&image_id)
+                || (!map.open.contains_key(&image_id)
+                    && map.away.get(&image_id).is_some_and(|a| !a.dropped))
+            {
+                map = self.returned.wait(map).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            break;
+        }
+        if !map.open.get(&image_id).is_some_and(matches) {
+            return None;
+        }
+        map.writing.insert(image_id);
+        *map.write_gens.entry(image_id).or_default() += 1;
+        let deadline = Instant::now() + WRITE_DRAIN;
+        loop {
+            let Some(slot) = map.open.get(&image_id).filter(|s| matches(s)) else {
+                // Вкладку закрыли (или открыли заново) посреди слива.
+                map.writing.remove(&image_id);
+                drop(map);
+                self.returned.notify_all();
+                return None;
+            };
+            let now = Instant::now();
+            if slot.db.handles() == 1 || now >= deadline {
+                break;
+            }
+            // Клон, ушедший с потока задания, никого не будит — шаг ловит его.
+            let step = (deadline - now).min(YIELD_STEP);
+            map = self.returned.wait_timeout(map, step).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        let slot = map.open.remove(&image_id).expect("checked under the same lock");
+        map.away.insert(image_id, Away { epoch: slot.epoch, dropped: false });
+        drop(map);
+        let mut away = AwayGuard { slots: self, id: image_id, slot: Some(slot), write: true };
+        let _prof = prof_core::profile_scope!("worker::write_barrier", category = "worker");
+        Some(f(away.slot()))
     }
 }
 

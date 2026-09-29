@@ -1,6 +1,6 @@
 //! Оболочка: сплэш → колонки (библиотека | Секции+Символы | вкладки образов).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,7 +37,7 @@ use crate::tools::CatalogCtx;
 use crate::view::{FunctionRow, HexRow, ImageTab, LoadState, ViewState, is_scratch};
 use crate::vtable::{GraphKey, ImageTables, SegmentRow, section_has_va};
 use crate::windows::{WindowSpec, tool_window};
-use crate::worker::{Job, Msg, ProjectFileOp, Worker};
+use crate::worker::{Job, Msg, ProjectFileOp, SeedsOutcome, Worker};
 use egui_material_icons::icons::{
     ICON_ACCOUNT_TREE, ICON_ALT_ROUTE, ICON_CODE, ICON_DATA_OBJECT, ICON_DOWNLOAD, ICON_EDIT,
     ICON_SEARCH, ICON_SETTINGS, ICON_TAG, ICON_TERMINAL, ICON_UPLOAD,
@@ -347,6 +347,18 @@ pub struct App {
     /// а смена проекта — все.
     pub(crate) unacked_renames: Vec<Unacked>,
     pub(crate) unacked_comments: Vec<Unacked>,
+    /// MG-1: seed'ы «Сделать функцией» образов проекта (`image_id` → ключи
+    /// `VA − база`), как их знает App: с диска при открытии и reload,
+    /// плюс свои правки. Всё множество образа уходит живому слоту
+    /// (`Job::ApplySeeds`); reload сравнивается с ним. Живёт, пока жив
+    /// проект, как стражи `unacked_*`.
+    pub(crate) project_seeds: BTreeMap<u64, BTreeSet<u64>>,
+    /// MG-1: seed'ы «Сделать функцией», отправленные писателю и ещё не
+    /// подтверждённые (`(image_id, rva)`): reload, прочитанный до их
+    /// записи, не снимает их с живого слота.
+    pub(crate) unacked_seeds: Vec<(u64, u64)>,
+    /// MG-1: номер множества seed'ов для `Job::ApplySeeds::rev` (растёт).
+    seed_rev: u64,
     /// Номер следующей правки, уходящей писателю (растёт всю сессию).
     next_ticket: u64,
     /// Ctrl+R / кнопка: тост «перечитано» и без изменений.
@@ -488,6 +500,9 @@ impl App {
             pending_open_sample: None,
             unacked_renames: Vec::new(),
             unacked_comments: Vec::new(),
+            project_seeds: BTreeMap::new(),
+            unacked_seeds: Vec::new(),
+            seed_rev: 0,
             next_ticket: 0,
             manual_reload: false,
             settings_dirty_at: None,
@@ -2543,6 +2558,11 @@ impl App {
         self.names_changed(image_id);
         self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
         self.send_job(Job::MakeFunction { project, image_id, rva });
+        // MG-1: и живому слоту — без переоткрытия образа (барьер записи пула;
+        // discovery идёт — seed ждёт её конца).
+        self.project_seeds.entry(image_id).or_default().insert(rva);
+        self.unacked_seeds.push((image_id, rva));
+        self.push_seeds(image_id);
     }
 
     /// Rollback оптимистичного `add_user_function_row` — вызывается из
@@ -3532,14 +3552,11 @@ impl App {
                 // образов. `ViewState::set_image_meta` (по `Msg::Opened`)
                 // сам разгрузит relevant для того image_id.
                 self.view.queue_pending_comments(comments);
-                // B9b: пользовательские seed'ы «Make function here». В UI
-                // они складываются в `pending_user_seeds` (ждут открытия
-                // образа); когда `Msg::Functions` придёт по этому image_id,
-                // seeds уже вошли в discovery через `Job::LoadFunctions`
-                // (worker вычитал их из `.vectre`). Здесь мы храним копию
-                // только для отображения строк до открытия — пока никакой
-                // UI-логики.
-                let _ = user_functions;
+                // B9b / MG-1: seed'ы «Сделать функцией». В discovery образа они
+                // входят через `Job::LoadFunctions` (воркер читает их из
+                // `.vectre`); копия App — база сравнения reload'а и множество
+                // для живого слота (`push_seeds`).
+                self.project_seeds = seeds_by_image(user_functions);
                 self.invalidate_search();
                 self.save_settings();
                 self.checksum_warning = None;
@@ -3553,12 +3570,6 @@ impl App {
                 }
             }
             Msg::ProjectOverlayReloaded { path, overlay, comments, user_functions } => {
-                // B9b: пользовательские seed'ы, обновлённые внешним
-                // писателем, подхватятся на следующем LoadFunctions образа
-                // (discovery живого слота их не видит). Reload не должен
-                // принудительно рестартить open — это дорого. Живые seed'ы
-                // от MCP — стадия MG (двусторонняя синхронизация, RV-H H3).
-                let _ = user_functions;
                 // A peer writer (typically an MCP tool in another process)
                 // touched the project's names / comments: apply them to the
                 // rows, listing and comments of the open tabs in place.
@@ -3572,6 +3583,9 @@ impl App {
                     return;
                 }
                 self.apply_project_reload(overlay, comments);
+                // MG-1 (спек MG §6.4): seed'ы внешнего писателя (CLI, MCP) —
+                // в живой слот без переоткрытия образа.
+                self.apply_seeds_reload(user_functions);
                 // Внешний писатель мог добавить / удалить образ.
                 self.project_modal.forget_peeks();
             }
@@ -3717,6 +3731,10 @@ impl App {
                 // неактуальны. Бампаем счётчик; ответы с прежним
                 // `open_gen` отбросятся в Msg::Snapshot handler.
                 *self.image_open_gen.entry(image_id).or_insert(0) += 1;
+                // MG-1: seed'ы, записанные между чтением `.vectre` воркером и
+                // этим ответом (внешний писатель), не потерять: слот сверит
+                // множество App со своим после discovery (одинаковое — ничего).
+                self.push_seeds(image_id);
             }
             Msg::FunctionsPartial { image_id, rows, .. } => {
                 // Live fill while discovery is still naming functions. The image
@@ -3886,6 +3904,19 @@ impl App {
                     }
                 }
             }
+            Msg::SeedsApplied { image_id, outcome } => match outcome {
+                SeedsOutcome::Failed(err) => {
+                    tracing::warn!(image_id, %err, "user function seeds not applied to the live image");
+                }
+                outcome => tracing::debug!(image_id, ?outcome, "live seeds"),
+            },
+            Msg::FunctionsDelta { image_id, added, removed } => {
+                // MG-1: функции живого слота после записи seed'ов — строки,
+                // карта имён, листинг (заголовки новых функций).
+                if self.view.apply_functions_delta(image_id, added, &removed) {
+                    self.names_changed(image_id);
+                }
+            }
             Msg::ListingChunkFailed { image_id, key, err } => {
                 tracing::debug!(image_id, key, %err, "listing chunk not computed; will ask again");
                 self.doc_requested.remove(&(image_id, key));
@@ -3961,10 +3992,22 @@ impl App {
                 }
                 None
             }
-            Msg::UserFunctionAdded { image_id, rva, result: Err(err) } => {
-                tracing::warn!(image_id, rva, %err, "user function seed not saved to the project");
-                self.toasts.push_warn(loc.t(Key::MakeFunctionNotSaved).replace("{err}", &err));
-                Some(Msg::UserFunctionAdded { image_id, rva, result: Err(err) })
+            Msg::UserFunctionAdded { image_id, rva, result } => {
+                // MG-1: страж снимается и у закрытой вкладки (ответ до
+                // `handle_msg` не дойдёт).
+                if let Some(i) = self.unacked_seeds.iter().position(|u| *u == (image_id, rva)) {
+                    self.unacked_seeds.remove(i);
+                }
+                if let Err(err) = &result {
+                    tracing::warn!(image_id, rva, %err, "user function seed not saved to the project");
+                    self.toasts.push_warn(loc.t(Key::MakeFunctionNotSaved).replace("{err}", err));
+                    // Живой слот получил seed заранее — снять и там.
+                    if let Some(seeds) = self.project_seeds.get_mut(&image_id) {
+                        seeds.remove(&rva);
+                    }
+                    self.push_seeds(image_id);
+                }
+                Some(Msg::UserFunctionAdded { image_id, rva, result })
             }
             other => Some(other),
         }
@@ -3995,6 +4038,66 @@ impl App {
             tracing::warn!("worker did not stop in {SHUTDOWN_WAIT:?}; exiting anyway");
         }
         stopped
+    }
+
+    /// MG-1 (спек MG §6.4): seed'ы «Сделать функцией», перечитанные с диска
+    /// после внешнего писателя. Свои неподтверждённые накладываются сверху
+    /// (reload мог прочитать файл до их записи). У образа, чьё множество
+    /// сменилось: новые seed'ы открытой вкладки — строками сразу
+    /// (`add_user_function_row`, как у «Сделать функцией»), всё множество —
+    /// живому слоту (`Job::ApplySeeds`); снятые seed'ы снимает разница
+    /// списка (`Msg::FunctionsDelta`), а не App: функция снятого seed'а
+    /// может остаться найденной обходом (её вызывает другая).
+    fn apply_seeds_reload(&mut self, user_functions: BTreeMap<u64, Vec<u64>>) {
+        let mut disk = seeds_by_image(user_functions);
+        for &(image_id, rva) in &self.unacked_seeds {
+            disk.entry(image_id).or_default().insert(rva);
+        }
+        let mut images: BTreeSet<u64> = disk.keys().copied().collect();
+        images.extend(self.project_seeds.keys().copied());
+        for image_id in images {
+            let now = disk.remove(&image_id).unwrap_or_default();
+            let before = self.project_seeds.get(&image_id).cloned().unwrap_or_default();
+            if now == before {
+                continue;
+            }
+            let added: Vec<u64> = now.difference(&before).copied().collect();
+            if now.is_empty() {
+                self.project_seeds.remove(&image_id);
+            } else {
+                self.project_seeds.insert(image_id, now);
+            }
+            if !self.tab_open(image_id) {
+                continue;
+            }
+            if let Some(base) = self.view.image_base(image_id) {
+                for rva in added {
+                    let addr = crate::view::va_of(rva, base);
+                    if self.view.add_user_function_row(image_id, addr) {
+                        self.names_changed(image_id);
+                        self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
+                    }
+                }
+            }
+            self.push_seeds(image_id);
+        }
+    }
+
+    /// MG-1: всё множество seed'ов образа проекта ([`Self::project_seeds`])
+    /// — живому слоту его вкладки (`Job::ApplySeeds`, барьер записи пула).
+    /// Scratch-вкладка и закрытая — ничего: у первой seed'ов нет, вторая
+    /// прочитает их из `.vectre` при открытии.
+    fn push_seeds(&mut self, image_id: u64) {
+        if self.annotation_project(image_id).is_none() || !self.tab_open(image_id) {
+            return;
+        }
+        let seeds: Arc<[u64]> = self
+            .project_seeds
+            .get(&image_id)
+            .map_or_else(|| Arc::from(Vec::new()), |s| s.iter().copied().collect());
+        self.seed_rev += 1;
+        let rev = self.seed_rev;
+        self.send_job(Job::ApplySeeds { image_id, rev, seeds });
     }
 
     /// UI-V-2 / UI-C-9 (аудит 2026-09-23): применить overlay и комментарии,
@@ -4294,6 +4397,8 @@ impl App {
         // его ответ отбрасывается как чужой, флаг бы остался (RV-H H3, 36).
         self.unacked_renames.clear();
         self.unacked_comments.clear();
+        self.project_seeds.clear();
+        self.unacked_seeds.clear();
         self.manual_reload = false;
     }
 
@@ -5231,6 +5336,8 @@ fn job_image(job: &Job) -> Option<u64> {
         | Job::DataNames { image_id }
         | Job::ListingChunk { image_id, .. }
         | Job::Xrefs { image_id, .. }
+        | Job::ApplySeeds { image_id, .. }
+        | Job::RefreshFunctions { image_id }
         | Job::VerifySampleChecksum { image_id, .. } => Some(*image_id),
         Job::Open { .. }
         | Job::AddImage { .. }
@@ -5272,6 +5379,8 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::ChecksumVerified { image_id, .. }
         | Msg::SeedsUnreadable { image_id, .. }
         | Msg::Perf { image_id, .. }
+        | Msg::SeedsApplied { image_id, .. }
+        | Msg::FunctionsDelta { image_id, .. }
         | Msg::Xrefs { image_id, .. } => Some(*image_id),
         Msg::Opened { image_id, .. } => Some(*image_id),
         Msg::OpenedProject { .. }
@@ -5390,6 +5499,16 @@ impl App {
     }
 }
 
+/// Seed'ы проекта (`image_id → ключи`, как их отдаёт `Project::user_functions`)
+/// множествами — сравнение reload'а и множество живого слота (MG-1).
+fn seeds_by_image(user_functions: BTreeMap<u64, Vec<u64>>) -> BTreeMap<u64, BTreeSet<u64>> {
+    user_functions
+        .into_iter()
+        .filter(|(_, rvas)| !rvas.is_empty())
+        .map(|(id, rvas)| (id, rvas.into_iter().collect()))
+        .collect()
+}
+
 fn sidecar_pdb_path(image: &Path) -> Option<PathBuf> {
     let pdb = image.with_extension("pdb");
     pdb.is_file().then_some(pdb)
@@ -5398,6 +5517,10 @@ fn sidecar_pdb_path(image: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 #[path = "app_autoanalyze_memory.rs"]
 mod autoanalyze_memory;
+
+#[cfg(test)]
+#[path = "app_live_seeds_test.rs"]
+mod live_seeds_test;
 
 #[cfg(all(test, windows))]
 #[path = "app_cpu_cost.rs"]

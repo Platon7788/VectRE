@@ -1142,11 +1142,9 @@ impl ViewState {
     /// воркера. Идемпотентно: если строка с таким `rva` уже есть,
     /// возвращает `false` (UI показывает подсказку «уже функция»).
     ///
-    /// Ни discovery, ни snapshot не трогаются: `functions_of` подхватит
-    /// seed при следующем открытии образа через `Job::LoadFunctions` —
-    /// воркер вычитал user_functions из `.vectre` и подложил в salsa
-    /// input `user_seeds` до первого запроса. Сейчас строка живёт
-    /// только в UI, но пользователь видит её сразу.
+    /// Seed в живой слот пишет App заданием `Job::ApplySeeds` (MG-1); список
+    /// функций после записи приходит разницей
+    /// ([`Self::apply_functions_delta`]) — строка видна сразу, до неё.
     #[must_use]
     pub fn add_user_function_row(&mut self, image_id: u64, addr: u64) -> bool {
         let base = match self.image_base(image_id) {
@@ -1194,6 +1192,63 @@ impl ViewState {
         self.touch_image_map(image_id);
         self.touch_functions(image_id);
         true
+    }
+
+    /// MG-1: разница списка функций живого слота после записи seed'ов
+    /// (`Msg::FunctionsDelta`). Новая функция — строка с именем без overlay
+    /// `plain` (под overlay проекта, если он есть); строка, что уже есть
+    /// (оптимистичная «Сделать функцией» с `sub_…`), получает `plain` своим
+    /// именем без overlay. Снятые — строки убираются. Список не готов
+    /// (discovery, ошибка) — ничего: полный список придёт своим путём.
+    /// `true` — строки изменились (версия имён выросла).
+    pub fn apply_functions_delta(
+        &mut self,
+        image_id: u64,
+        added: Vec<(u64, String)>,
+        removed: &[u64],
+    ) -> bool {
+        let Some(base) = self.image_base(image_id) else { return false };
+        let bits = self.tab_bits(image_id);
+        let overlay: Vec<Option<String>> = added
+            .iter()
+            .map(|(addr, _)| self.overlay.get(&(image_id, rva_of(*addr, base))).cloned())
+            .collect();
+        let Some(LoadState::Ready(rows)) = self.functions.get_mut(&image_id) else {
+            return false;
+        };
+        let mut changed = false;
+        for ((addr, plain), overlay) in added.into_iter().zip(overlay) {
+            let pos = rows.partition_point(|r| r.addr < addr);
+            match rows.get_mut(pos).filter(|r| r.addr == addr) {
+                Some(row) => {
+                    let slot = row.unnamed.as_mut().unwrap_or(&mut row.name);
+                    if *slot != plain {
+                        *slot = plain;
+                        changed = true;
+                    }
+                }
+                None => {
+                    let mut row = FunctionRow::folded(addr, base, overlay.as_deref(), Some(&plain));
+                    if let Some(bits) = bits {
+                        row.bits = bits;
+                    }
+                    rows.insert(pos, row);
+                    changed = true;
+                }
+            }
+        }
+        for &addr in removed {
+            let pos = rows.partition_point(|r| r.addr < addr);
+            if rows.get(pos).is_some_and(|r| r.addr == addr) {
+                rows.remove(pos);
+                changed = true;
+            }
+        }
+        if changed {
+            self.touch_image_map(image_id);
+            self.touch_functions(image_id);
+        }
+        changed
     }
 
     /// Частичный список (discovery ещё идёт): строки показываются, функция

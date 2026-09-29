@@ -42,8 +42,11 @@ use vect_disasm::Flow;
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 
 #[cfg(test)]
+mod barrier_test;
+#[cfg(test)]
 mod names_parity_test;
 mod perf;
+mod seeds;
 mod slots;
 use crate::chunk_build::{ChunkCtx, OVERFLOW, walk_chunk};
 use crate::data_items::DataIndex;
@@ -57,6 +60,7 @@ use crate::view::{
     CSpan, CfgBlock, ExportRow, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ImportRow,
     ListingInsn, LocalTypeKind, SearchHit, StrRow, TypeRow, XrefRow, rva_of, scratch_image_id,
 };
+pub use seeds::SeedsOutcome;
 use slots::{L2Upkeep, Slots};
 
 /// Stack of every vect-ui background thread that runs analysis: the pool
@@ -253,15 +257,31 @@ pub enum Job {
         ticket: u64,
     },
     /// B9b «Make function here» (P в IDA): пометить `rva` образа началом
-    /// функции — в `.vectre` (таблица `user_functions` + журнал ops) и
-    /// в живой salsa-слот (`ImageInput::set_user_seeds`, чтобы будущий
-    /// `functions_of` picked it up). Без проекта не шлётся; UI сразу
+    /// функции — в `.vectre` (таблица `user_functions` + журнал ops). Живой
+    /// salsa-слот получает seed заданием [`Job::ApplySeeds`], которое App
+    /// шлёт рядом (MG-1). Без проекта не шлётся; UI сразу
     /// добавляет FunctionRow оптимистично и ждёт `Msg::UserFunctionAdded`
     /// для лога и toast'а на ошибке.
     MakeFunction {
         project: PathBuf,
         image_id: u64,
         rva: u64,
+    },
+    /// MG-1: seed'ы «Сделать функцией» образа — **всё множество** (ключи
+    /// проекта, `VA − база`) — во вход базы живого слота, барьером записи
+    /// (модуль `seeds`). Discovery идёт — множество ждёт её конца. `rev` —
+    /// номер множества у App: старшее побеждает младшее, пришедшее позже.
+    /// Ответ — `Msg::SeedsApplied`; после записи пул сам ставит
+    /// [`Job::RefreshFunctions`].
+    ApplySeeds {
+        image_id: u64,
+        rev: u64,
+        seeds: Arc<[u64]>,
+    },
+    /// MG-1: список функций слота на ревизии после записи seed'ов — разница
+    /// со списком UI в `Msg::FunctionsDelta`. Ставит пул, не App.
+    RefreshFunctions {
+        image_id: u64,
     },
     /// Чанк непрерывного листинга: строки для адресов чанка `key`
     /// (spec `2026-09-18-continuous-listing-design.md` §2). `comments` —
@@ -562,6 +582,20 @@ pub enum Msg {
         rva: u64,
         result: Result<bool, String>,
     },
+    /// MG-1: ответ на [`Job::ApplySeeds`].
+    SeedsApplied {
+        image_id: u64,
+        outcome: SeedsOutcome,
+    },
+    /// MG-1: список функций живого слота после записи seed'ов
+    /// ([`Job::RefreshFunctions`]): `added` — новые функции с именем без
+    /// overlay (`vect_db::plain_function_names`), `removed` — адреса, которых
+    /// обход больше не находит. Разница — со списком, который UI уже получил.
+    FunctionsDelta {
+        image_id: u64,
+        added: Vec<(u64, String)>,
+        removed: Vec<u64>,
+    },
     /// Чанк не посчитан (образ ещё не открыт у воркера, паника): UI
     /// забывает, что просил, и переспрашивает, когда снова понадобится.
     ListingChunkFailed {
@@ -647,6 +681,10 @@ struct Opened {
     /// BD-11: обслуживание L2 базы (модуль `slots`; назрело ли — по счётчику
     /// базы `l2_pending`) — общее у всех клонов слота.
     l2: Arc<L2Upkeep>,
+    /// MG-1: seed'ы «Сделать функцией» живого слота — записанные, ждущие
+    /// конца discovery, список UI для разницы (модуль `seeds`); общее у всех
+    /// клонов слота.
+    seeds: seeds::SharedSeeds,
 }
 
 /// Кэш слияния имён (см. [`Opened::merged_names`]): `(исходная, слитая)`.
@@ -675,7 +713,50 @@ fn merged_names(slot: &Opened, names: &Arc<BTreeMap<u64, String>>) -> Arc<BTreeM
 /// проверки.
 fn slot_for(opened: &Slots, image_id: u64, epoch: u64) -> Option<Opened> {
     let slot = opened.get(image_id)?;
-    (epoch == 0 || slot.epoch == 0 || slot.epoch == epoch).then_some(slot)
+    let slot = (epoch == 0 || slot.epoch == 0 || slot.epoch == epoch).then_some(slot)?;
+    #[cfg(test)]
+    read_hook::run(image_id, &slot);
+    Some(slot)
+}
+
+/// Тесты: крючок на клон слота, выданный заданию (`slot_for`), — по образу,
+/// чтобы параллельные тесты с другими образами его не задели. Так тест
+/// ставит запись (или отмену) ровно посреди чтения, без гонки по часам.
+#[cfg(test)]
+mod read_hook {
+    use std::sync::{Mutex, PoisonError};
+
+    use super::Opened;
+
+    type Hook = Box<dyn FnMut(&Opened) + Send>;
+    static HOOKS: Mutex<Vec<(u64, Hook)>> = Mutex::new(Vec::new());
+
+    pub(in crate::worker) fn set(image_id: u64, hook: impl FnMut(&Opened) + Send + 'static) {
+        let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+        hooks.retain(|(id, _)| *id != image_id);
+        hooks.push((image_id, Box::new(hook)));
+    }
+
+    pub(in crate::worker) fn clear(image_id: u64) {
+        HOOKS.lock().unwrap_or_else(PoisonError::into_inner).retain(|(id, _)| *id != image_id);
+    }
+
+    /// Крючок зовётся вне замка списка: он может ждать другого потока,
+    /// которому нужен свой крючок.
+    pub(super) fn run(image_id: u64, slot: &Opened) {
+        let taken = {
+            let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+            let at = hooks.iter().position(|(id, _)| *id == image_id);
+            at.map(|i| hooks.swap_remove(i))
+        };
+        if let Some((id, mut hook)) = taken {
+            hook(slot);
+            let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+            if !hooks.iter().any(|(other, _)| *other == id) {
+                hooks.push((id, hook));
+            }
+        }
+    }
 }
 
 /// Канал ответов задания: каждое `Msg` уходит с эпохой задания, чтобы UI
@@ -721,6 +802,10 @@ pub fn job_priority(job: &Job) -> JobPriority {
             }
         }
         Job::PersistFunctionIndex { .. } => JobPriority::Low,
+        // MG-1: не Low — там он стоял бы за всей очередью автоанализа
+        // текущей вкладки, а следующий seed образа ждёт его (модуль `seeds`).
+        Job::RefreshFunctions { .. } => JobPriority::Mid,
+        Job::ApplySeeds { .. } => JobPriority::High,
         Job::ReloadProjectOverlay { .. } => JobPriority::High,
         Job::Search { .. }
         | Job::LoadCatalog { .. }
@@ -1031,6 +1116,18 @@ impl Worker {
         self.opened.contains(image_id)
     }
 
+    /// Тесты: `f` на базе слота образа; клон уходит до возврата (держать его
+    /// дольше — значит задержать барьер записи seed'ов).
+    #[cfg(test)]
+    pub(crate) fn with_slot<T>(
+        &self,
+        image_id: u64,
+        f: impl FnOnce(&Database, ImageInput) -> T,
+    ) -> Option<T> {
+        let slot = self.opened.get(image_id)?;
+        Some(f(&slot.db, slot.img))
+    }
+
     /// Блокирующее ожидание ответа (тесты): спим на канале, а не опросом
     /// со `sleep` — под нагрузкой опрос с коротким пределом давал ложные
     /// падения. `None` — предел истёк или пул закрыт.
@@ -1241,14 +1338,36 @@ fn run_one(
         let fail = panic_fallback(&job);
         let out = Out { tx: msgs.clone(), epoch };
         let zone = job_zone(&job);
-        let msg = match catch_unwind(AssertUnwindSafe(|| {
-            crate::panic_hook::catching(|| {
-                run_cancellable(&jobs, epoch, &fail, || {
-                    handle_job(&opened, &jobs, &project, job, &out, &wake)
+        // MG-1: ждущее конец discovery множество seed'ов ставится после того,
+        // как список функций ушёл в UI (модуль `seeds`).
+        let kick = match &job {
+            Job::LoadFunctions { image_id, .. } => Some(*image_id),
+            _ => None,
+        };
+        // MG-1: лёгкое чтение, отменённое записью seed'ов своего образа,
+        // повторяется один раз (модуль `slots`, барьер записи). Число записей
+        // образа снимается до того, как задание возьмёт слот.
+        let spare = retry_copy(&job).map(|(id, again)| (id, opened.write_generation(id), again));
+        let attempt = |job: Job| {
+            catch_unwind(AssertUnwindSafe(|| {
+                crate::panic_hook::catching(|| {
+                    try_cancellable(&jobs, epoch, &fail, || {
+                        handle_job(&opened, &jobs, &project, job, &out, &wake)
+                    })
                 })
-            })
-        })) {
-            Ok(msg) => msg,
+            }))
+        };
+        let mut ran = attempt(job);
+        if let Ok(None) = &ran
+            && let Some((image_id, before, again)) = spare
+            && opened.write_generation(image_id) != before
+        {
+            tracing::debug!(image_id, "a read cancelled by a seed write — retried once");
+            ran = attempt(again);
+        }
+        let msg = match ran {
+            Ok(Some(msg)) => msg,
+            Ok(None) => fail.clone().into_msg("query cancelled".into()),
             Err(payload) => {
                 let err =
                     format!("worker panicked: {}", crate::panic_hook::payload_as_str(&*payload));
@@ -1263,6 +1382,12 @@ fn run_one(
             break;
         }
         wake();
+        if let Some(image_id) = kick
+            && let Err(payload) =
+                catch_unwind(AssertUnwindSafe(|| seeds::kick(&opened, &jobs, epoch, image_id)))
+        {
+            tracing::error!("seed kick panicked: {}", crate::panic_hook::payload_as_str(&*payload));
+        }
         // BD-11: ответ ушёл — теперь вытеснить L2 слотов, у которых оно
         // назрело и чью базу никто не держит (модуль `slots`).
         let _upkeep = prof_core::profile_scope!("worker::upkeep", category = "worker");
@@ -1270,6 +1395,77 @@ fn run_one(
             tracing::error!("L2 upkeep panicked: {}", crate::panic_hook::payload_as_str(&*payload));
         }
     }
+}
+
+/// MG-1: копия лёгкого чтения для повтора после отмены записью seed'ов
+/// (`Slots::write`) — с образом, чьи записи сверяются. Чтения безопасно
+/// повторять: они ничего не пишут. Остальные задания — `None`: запись
+/// проекта, открытие, discovery (её запись не отменяет — seed'ы ждут её
+/// конца), свои задания seed'ов.
+fn retry_copy(job: &Job) -> Option<(u64, Job)> {
+    let again = match job {
+        Job::Snapshot {
+            image_id,
+            addr,
+            rva,
+            names,
+            prev_addr,
+            next_addr,
+            light,
+            background,
+            generation,
+            open_gen,
+            names_version,
+        } => Job::Snapshot {
+            image_id: *image_id,
+            addr: *addr,
+            rva: *rva,
+            names: Arc::clone(names),
+            prev_addr: *prev_addr,
+            next_addr: *next_addr,
+            light: *light,
+            background: *background,
+            generation: *generation,
+            open_gen: *open_gen,
+            names_version: *names_version,
+        },
+        Job::ListingChunk { image_id, key, names, comments, generation } => Job::ListingChunk {
+            image_id: *image_id,
+            key: *key,
+            names: Arc::clone(names),
+            comments: Arc::clone(comments),
+            generation: *generation,
+        },
+        Job::Xrefs { image_id, addr, names, names_version } => Job::Xrefs {
+            image_id: *image_id,
+            addr: *addr,
+            names: Arc::clone(names),
+            names_version: *names_version,
+        },
+        Job::Search { image_id, seq, mode, query, addr, options, overlay, names } => Job::Search {
+            image_id: *image_id,
+            seq: *seq,
+            mode: *mode,
+            query: query.clone(),
+            addr: *addr,
+            options: options.clone(),
+            overlay: overlay.clone(),
+            names: Arc::clone(names),
+        },
+        Job::DataNames { image_id } => Job::DataNames { image_id: *image_id },
+        Job::LoadStrings { image_id } => Job::LoadStrings { image_id: *image_id },
+        _ => return None,
+    };
+    let image_id = match &again {
+        Job::Snapshot { image_id, .. }
+        | Job::ListingChunk { image_id, .. }
+        | Job::Xrefs { image_id, .. }
+        | Job::Search { image_id, .. }
+        | Job::DataNames { image_id }
+        | Job::LoadStrings { image_id } => *image_id,
+        _ => return None,
+    };
+    Some((image_id, again))
 }
 
 /// Зона профайлера на задание пула — по виду задания, чтобы статистика и
@@ -1298,6 +1494,8 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
         Job::RenameFunction { .. } => zone!("job::rename", category = "job"),
         Job::SetComment { .. } => zone!("job::comment", category = "job"),
         Job::MakeFunction { .. } => zone!("job::make_function", category = "job"),
+        Job::ApplySeeds { .. } => zone!("job::apply_seeds", category = "job"),
+        Job::RefreshFunctions { .. } => zone!("job::refresh_functions", category = "job"),
         Job::ListingChunk { .. } => zone!("job::listing_chunk", category = "job"),
         Job::Xrefs { .. } => zone!("job::xrefs", category = "job"),
         Job::VerifySampleChecksum { .. } => zone!("job::verify_checksum", category = "job"),
@@ -1309,12 +1507,26 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
 /// с `salsa::Cancelled`: memo не пишется, следующий вызов считает заново.
 /// Отмена — не паника: ответ-отказ задания (UI отбросит его по эпохе), без
 /// тоста. У задания без эпохи флага нет, но отмену salsa оно ловит так же.
+#[cfg(test)]
 fn run_cancellable(
     jobs: &JobInbox,
     epoch: u64,
     fail: &PanicFallback,
     body: impl FnOnce() -> Msg,
 ) -> Msg {
+    try_cancellable(jobs, epoch, fail, body)
+        .unwrap_or_else(|| fail.clone().into_msg("query cancelled".into()))
+}
+
+/// [`run_cancellable`] без ответа на отмену, которая пришла не закрытием
+/// эпохи: `None` — запрос отменила salsa (запись seed'ов в другом клоне,
+/// `Slots::write`), решать вызывающему — повторить или отказать.
+fn try_cancellable(
+    jobs: &JobInbox,
+    epoch: u64,
+    fail: &PanicFallback,
+    body: impl FnOnce() -> Msg,
+) -> Option<Msg> {
     // Задание без эпохи флага не получает, но отмена salsa (патч в другом
     // клоне, ожидающая запись) доходит и до него — ловить её надо всегда,
     // иначе она всплывает тостом «worker panicked» (RV-C 19).
@@ -1325,12 +1537,12 @@ fn run_cancellable(
         None => vect_db::catch_cancelled(body),
     };
     match caught {
-        Some(msg) => msg,
+        Some(msg) => Some(msg),
         None if jobs.is_cancelled(epoch) => {
             tracing::debug!(epoch, "job of a closed tab cancelled");
-            fail.clone().into_msg("image closed while loading".into())
+            Some(fail.clone().into_msg("image closed while loading".into()))
         }
-        None => fail.clone().into_msg("query cancelled".into()),
+        None => None,
     }
 }
 
@@ -1554,8 +1766,12 @@ fn handle_job(
                 // Кэш = список функций уже финальный: клон в карте и
                 // локальный клон делят Arc<AtomicBool>; поднимаем один
                 // раз до вставки — build_chunk сразу пойдёт по полному
-                // пути.
-                slot.functions_final.store(true, Ordering::Relaxed);
+                // пути. Адреса индекса — список UI для разницы живых
+                // seed'ов (модуль `seeds`).
+                let mut addrs: Vec<u64> = cached.rows.iter().map(|r| r.addr).collect();
+                addrs.sort_unstable();
+                addrs.dedup();
+                seeds::finish_discovery(&slot, &addrs);
                 // RV-H H3: из индекса берутся только адреса. Ключ — заново
                 // по адресу (индекс прежних сборок держал у функций ниже
                 // базы дампа RVA 0), имя — заново из overlay проекта сейчас,
@@ -1721,6 +1937,10 @@ fn handle_job(
             }
             None => Msg::StringsFailed { image_id, err: "image is not loaded".into() },
         },
+        Job::ApplySeeds { image_id, rev, seeds } => {
+            seeds::apply(opened, jobs, msgs.epoch, image_id, rev, &seeds)
+        }
+        Job::RefreshFunctions { image_id } => seeds::refresh(opened, jobs, msgs.epoch, image_id),
         Job::DataNames { image_id } => {
             let names = slot_for(opened, image_id, msgs.epoch)
                 .map(|slot| data_names(&slot))
@@ -1802,6 +2022,7 @@ enum PanicFallback {
     Renamed { image_id: u64, rva: u64, ticket: u64 },
     CommentSet { image_id: u64, rva: u64, ticket: u64 },
     UserFunctionAdded { image_id: u64, rva: u64 },
+    Seeds { image_id: u64 },
     OpenFailed,
     SampleProbed(u64),
     Failed { image_id: u64, rva: Option<u64> },
@@ -2706,6 +2927,9 @@ fn panic_fallback(job: &Job) -> PanicFallback {
         Job::MakeFunction { image_id, rva, .. } => {
             PanicFallback::UserFunctionAdded { image_id: *image_id, rva: *rva }
         }
+        Job::ApplySeeds { image_id, .. } | Job::RefreshFunctions { image_id } => {
+            PanicFallback::Seeds { image_id: *image_id }
+        }
         Job::VerifySampleChecksum { image_id, .. } => {
             PanicFallback::ChecksumVerified { image_id: *image_id }
         }
@@ -2735,6 +2959,9 @@ impl PanicFallback {
             }
             Self::UserFunctionAdded { image_id, rva } => {
                 Msg::UserFunctionAdded { image_id, rva, result: Err(err) }
+            }
+            Self::Seeds { image_id } => {
+                Msg::SeedsApplied { image_id, outcome: SeedsOutcome::Failed(err) }
             }
             Self::OpenFailed => Msg::OpenFailed { err },
             Self::SampleProbed(image_id) => Msg::SampleProbed { image_id, probe: Err(err) },
@@ -2905,16 +3132,9 @@ fn handle_project_job(session: &mut Session, job: Job, msgs: &Out, wake: &dyn Fn
             Msg::CommentSet { image_id, rva, result, ticket }
         }
         Job::MakeFunction { project, image_id, rva } => {
-            // Write-only здесь: обновление salsa user_seeds на живом
-            // слоте требует &mut Database, а его держит `opened.lock()`;
-            // клон Database в UI-потоке отменил бы наш patch (rules R3).
-            // Живому слоту фича не нужна на кадр вперёд — `Function::new
-            // (&db, addr)` дальше по цепочке снимков-графа работает без
-            // discovery, а следующий полный `functions_of` (например,
-            // после re-open или Msg::FunctionsPartial) уже подхватит
-            // user_seeds из свежесохранённого `.vectre` через
-            // `LoadFunctions` opener'а. UI показывает FunctionRow
-            // оптимистично сразу после отправки Job.
+            // Только файл: живой слот получает seed своим заданием пула
+            // (`Job::ApplySeeds`, барьер записи — модуль `seeds`), которое App
+            // шлёт вместе с этим (MG-1).
             let result = session.with(&project, |p| p.add_user_function(image_id, rva));
             Msg::UserFunctionAdded { image_id, rva, result }
         }
@@ -3304,16 +3524,20 @@ where
             );
         }
     }
+    // Источники семян — до ворот ниже: после них seed'ы (MG-1) пишутся в
+    // базу сразу, и запрос этого клона запись отменила бы.
+    let sources = vect_db::discovery_sources(&slot.db, slot.img);
     // Discovery закончилась — открываем ворота полноценной сборке чанков.
     // Все клоны слота (в карте воркера, в pending ListingChunk-jobах) видят
     // тот же Arc<AtomicBool>: следующий `build_chunk` пойдёт по полному пути.
-    slot.functions_final.store(true, Ordering::Relaxed);
+    // Список UI — база разницы живых seed'ов (модуль `seeds`).
+    seeds::finish_discovery(&slot, &found);
     phase.finish(
         vect_perf::Outcome::Completed,
         vect_perf::Detail::Discovery(vect_perf::DiscoveryStats {
             functions: rows.len(),
             cached: false,
-            sources: Some(vect_db::discovery_sources(&slot.db, slot.img)),
+            sources: Some(sources),
         }),
     );
     Ok(Loaded { rows, bits, base, entry })
@@ -3420,6 +3644,7 @@ fn open_slot(
         merged_names: Arc::new(Mutex::new(None)),
         epoch: 0,
         l2: Arc::default(),
+        seeds: Arc::new(Mutex::new(seeds::SeedState::opened_with(&user_seeds))),
     })
 }
 
