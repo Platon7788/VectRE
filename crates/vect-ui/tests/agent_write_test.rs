@@ -182,6 +182,13 @@ async fn user_and_peer_edits_reach_the_agent_and_undo_takes_back_an_agent_write(
 
     block(|| h.user_rename(id, entry, "user_entry"));
     assert!(listed(&c).await.contains("user_entry"), "the user's name, at once");
+    // Писатель GUI записал его — иначе внешняя запись ниже могла бы лечь
+    // раньше и проиграть ему (последний записавший побеждает).
+    let deadline = Instant::now() + HANG;
+    while disk(&fx).names.get(&(id, key)).map(String::as_str) != Some("user_entry") {
+        assert!(Instant::now() < deadline, "the user's rename never reached the file");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // Внешний писатель (CLI, отдельный `vectre-mcp`) — reload.
     {
