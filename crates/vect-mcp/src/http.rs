@@ -77,6 +77,12 @@ pub fn check_token(token: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Новый токен: 128 бит из системного генератора, в hex (32 символа).
+/// `vectre-mcp` без `--token` и GUI-хост при первом включении (спек MG §13).
+pub fn fresh_token() -> String {
+    rand::random::<[u8; 16]>().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Пускать ли запрос с заголовком `Authorization` `header` к серверу с
 /// токеном `token`. Негодный токен сервера ([`check_token`]) не совпадает
 /// ни с чем — дверь закрыта, а не открыта.

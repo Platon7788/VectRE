@@ -68,15 +68,20 @@ pub enum AgentPriority {
 #[error("the tab is closed in the GUI")]
 pub struct SlotGone;
 
-/// GUI закрывается (или UI-поток не отвечает): команды и задания больше не
-/// исполняются.
+/// GUI не может ответить на команду: закрывается (команды и задания больше
+/// не исполняются) или UI-поток не принял команду за отведённое время
+/// (спек MG §13: паника UI, зависший кадр).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("VectRE GUI is closing")]
-pub struct GuiGone;
+pub enum GuiGone {
+    #[error("VectRE GUI is closing")]
+    Closing,
+    #[error("the GUI is not responding")]
+    NotResponding,
+}
 
 /// Чем кончилось задание агента на потоке пула.
 #[derive(Debug)]
-enum JobEnd {
+pub(crate) enum JobEnd {
     /// Замыкание вернулось; `queued` — ожидание в очереди пула.
     Ran { queued: Duration },
     /// Отменено: salsa (запись seed'ов в слот), остановка запроса или
@@ -112,7 +117,7 @@ impl fmt::Debug for AgentJob {
 }
 
 impl AgentJob {
-    fn new(stop: QueryStop, work: Work) -> (Self, oneshot::Receiver<JobEnd>) {
+    pub(crate) fn new(stop: QueryStop, work: Work) -> (Self, oneshot::Receiver<JobEnd>) {
         let (done, rx) = oneshot::channel();
         (Self { stop, enqueued: Instant::now(), work, done }, rx)
     }

@@ -396,7 +396,7 @@ impl GuiLink for FakeGuiLink {
         let shared = Arc::clone(&self.shared);
         Box::pin(async move {
             if shared.gone.load(Ordering::SeqCst) {
-                return Err(GuiGone);
+                return Err(GuiGone::Closing);
             }
             // Запись seed'а ждёт клоны — не на исполнителе.
             let reply = tokio::task::spawn_blocking(move || match &cmd {
@@ -407,7 +407,7 @@ impl GuiLink for FakeGuiLink {
                 _ => shared.write(&cmd),
             })
             .await
-            .map_err(|_| GuiGone)?;
+            .map_err(|_| GuiGone::Closing)?;
             Ok(reply)
         })
     }

@@ -92,7 +92,7 @@ async fn serve() -> anyhow::Result<()> {
     let token = match (cli.no_token, cli.token) {
         (true, _) => None,
         (false, Some(t)) => Some(t),
-        (false, None) => Some(fresh_token()),
+        (false, None) => Some(vect_mcp::http::fresh_token()),
     };
 
     let listener = tokio::net::TcpListener::bind(cli.listen)
@@ -121,11 +121,6 @@ async fn serve() -> anyhow::Result<()> {
 /// `--token`: правило [`vect_mcp::http::check_token`].
 fn parse_token(s: &str) -> Result<String, String> {
     vect_mcp::http::check_token(s).map(|()| s.to_owned())
-}
-
-/// 128 бит из системного генератора, в hex.
-fn fresh_token() -> String {
-    rand::random::<[u8; 16]>().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// ENG-11: паника — одной записью в stderr (stdout в режиме `--stdio` —

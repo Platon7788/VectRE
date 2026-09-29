@@ -48,8 +48,8 @@ pub use http::{HttpConfig, router};
 pub use tasks::{DEFAULT_TTL_MS, PROGRESS_EVERY, TASK_THRESHOLD};
 pub use tools::{both, parse_hex};
 pub use workspace::{
-    AgentCmd, AgentJob, AgentPriority, AgentReply, AppliedPatch, GuiContext, GuiGone, GuiLink,
-    GuiProject, ImageId, ImageSlot, MAX_ATTEMPTS, NoSuchImage, OpenFailure, PatchFailure,
+    AgentCmd, AgentJob, AgentPriority, AgentReply, AppliedPatch, CurrentView, GuiContext, GuiGone,
+    GuiLink, GuiProject, ImageId, ImageSlot, MAX_ATTEMPTS, NoSuchImage, OpenFailure, PatchFailure,
     PatchOutcome, ReadError, Reexecuted, SlotGone, TabInfo, TabRef, TabState, Workspace,
 };
 
