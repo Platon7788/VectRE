@@ -74,6 +74,102 @@ fn relocation_entries_in_zero_fill_are_counted_and_the_sites_are_unchanged() {
     let sites = image.pointer_relocations(&Cancel::none()).expect("not cancelled");
     let base = image.base() + u64::from(pe_fixture::PDATA_RVA);
     assert_eq!(sites.sites, vec![base + 0x10, base + 0x18]);
-    assert!(sites.refused.is_empty(), "{:?}", sites.refused);
-    assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
+    // F12b: заметка не теряется — ни в ответе обхода, ни в диагностике образа.
+    let note = notes.iter().find(|n| n.code() == "PE1015").expect("noted").to_string();
+    assert_eq!(sites.refused, vec![format!("image: {note}")]);
+    assert_eq!(image.diagnostics(), [format!("relocation directory: {note}")]);
+}
+
+/// F12b: каждая заметка обхода цепочки — строкой `Image::diagnostics`, с
+/// кодом, без выбора по коду. Фикстура — по образцу rdex
+/// (`entries_left_out_mid_block_are_placed_by_their_note`): блок идёт из
+/// сырых данных `.pdata` через её заполнение нулями в сырые данные `.edata`
+/// (записи пропущены **в середине** блока — `PE1015`), а перед ним — блок
+/// с нечётным `SizeOfBlock` (`PE1001`, как у `Engine.dll`). Слоты — те же,
+/// что у загрузчика: по одному `DIR64` из каждого блока.
+#[test]
+fn every_relocation_walk_note_reaches_the_image_diagnostics_with_its_code() {
+    use vect_image::Cancel;
+    const DIR64: u16 = 0xA;
+    let first = 0xA; // SizeOfBlock блока A: одна запись и два байта сверх
+    let second = 0x1100; // блок B: до 0x310A — в сырые данные `.edata`
+    let mut file = pe_fixture::x64().with_reloc_dir(pe_fixture::PDATA_RVA, first + second).build();
+    let pdata_raw = 0x400 + 0x200; // сырые данные `.pdata` (RVA 0x2000)
+    let edata_raw = pdata_raw + 0x200; // сырые данные `.edata` (RVA 0x3000)
+    // Блок A: страница `.text`, `DIR64` на +0x20; загрузчик считает
+    // (0xA - 8) / 2 = 1 запись и сдвигает указатель на 8 + 2 = 10 байт.
+    pe_fixture::write32(&mut file, pdata_raw, pe_fixture::TEXT_RVA);
+    pe_fixture::write32(&mut file, pdata_raw + 4, first);
+    pe_fixture::write16(&mut file, pdata_raw + 8, (DIR64 << 12) | 0x20);
+    // Блок B с 0x200A: его записи в `.pdata` — нули (ABSOLUTE, их образ
+    // держит), 0x2200..0x3000 — заполнение нулями (не перечислены), в
+    // `.edata` — `DIR64` на +0x10 первой записью, дальше снова нули.
+    let b = pdata_raw + first as usize;
+    pe_fixture::write32(&mut file, b, pe_fixture::TEXT_RVA);
+    pe_fixture::write32(&mut file, b + 4, second);
+    pe_fixture::write16(&mut file, edata_raw, (DIR64 << 12) | 0x10);
+
+    // Что говорит сам rdex — ровно это (и только это) ждём в диагностике.
+    let pe = rdex::facts::PeImage::load(&file).expect("the chain is the loader's");
+    let (blocks, notes) = rdex::facts::relocation_blocks_typed(&pe).expect("not refused");
+    assert_eq!(blocks.len(), 2);
+    let mut codes: Vec<&str> = notes.iter().map(|n| n.code()).collect();
+    codes.sort_unstable();
+    assert_eq!(codes, ["PE1001", "PE1015"], "{notes:?}");
+
+    let image = Image::open(&file).expect("the image opens");
+    let want: Vec<String> = notes.iter().map(|n| format!("relocation directory: {n}")).collect();
+    assert_eq!(image.diagnostics(), &want[..], "every note, in rdex's order, nothing else");
+    for (line, note) in image.diagnostics().iter().zip(&notes) {
+        assert!(line.contains(&format!("{}: ", note.code())), "the code is visible: {line}");
+    }
+    let code = image.code_relocations(&Cancel::none()).expect("not cancelled");
+    let text = image.base() + u64::from(pe_fixture::TEXT_RVA);
+    assert_eq!(code.sites, vec![text + 0x10, text + 0x20]);
+    assert_eq!(code.refused.len(), notes.len(), "{:?}", code.refused);
+}
+
+/// F12b: цепочка, которая декодирует больше записей, чем байтов в файле на
+/// них хватит (половина файла — FUZZ-F1 rdex 8307e8fb), у строгой загрузки —
+/// отказ `SitesPastFile`; его текст — строкой `Image::diagnostics`, образ
+/// открывается. Как её получить: `.pdata` и `.edata` отображают одни и те же
+/// 0x600 байт файла (с 0x400), и один блок идёт из сырых данных одной через
+/// заполнение нулями в сырые данные другой — одни байты перечислены дважды.
+#[test]
+fn a_chain_past_the_file_is_refused_by_name_in_the_diagnostics() {
+    use rdex::facts::RelocationRefusal;
+    use vect_image::Cancel;
+    let mut file = pe_fixture::x64().with_reloc_dir(pe_fixture::PDATA_RVA, 0x1600).build();
+    assert_eq!(file.len(), 0xA00, "the ceiling is 0x500 entries");
+    let sections = 0x80 + 4 + 20 + 0x70 + 16 * 8;
+    for header in [sections + 40, sections + 80] {
+        pe_fixture::write32(&mut file, header + 16, 0x600); // SizeOfRawData
+        pe_fixture::write32(&mut file, header + 20, 0x400); // PointerToRawData
+    }
+    // Записи — ABSOLUTE с ненулевым смещением: no-op, но байты — файла.
+    for at in (0x400..0xA00).step_by(2) {
+        pe_fixture::write16(&mut file, at, 1);
+    }
+    pe_fixture::write32(&mut file, 0x400, pe_fixture::TEXT_RVA);
+    pe_fixture::write32(&mut file, 0x404, 0x1600);
+
+    let pe = rdex::facts::PeImage::load(&file).expect("strict load at the preferred base");
+    let refused = rdex::facts::relocation_blocks_typed(&pe).expect_err("past the file");
+    assert!(
+        matches!(refused.refusal, RelocationRefusal::SitesPastFile { limit: 0x500, .. }),
+        "{:?}",
+        refused.refusal
+    );
+
+    let image = Image::open(&file).expect("the image opens");
+    // Заметки о блоках до отказа (здесь — `PE1015` заполнения нулями между
+    // двумя копиями) и затем сам отказ: всё, что вернул обход.
+    let said: Vec<String> =
+        refused.notes.iter().map(ToString::to_string).chain([refused.reason.clone()]).collect();
+    assert!(said.len() > 1, "{said:?}");
+    let want: Vec<String> = said.iter().map(|s| format!("relocation directory: {s}")).collect();
+    assert_eq!(image.diagnostics(), &want[..]);
+    let sites = image.pointer_relocations(&Cancel::none()).expect("not cancelled");
+    let want: Vec<String> = said.iter().map(|s| format!("image: {s}")).collect();
+    assert_eq!(sites.refused, want);
 }

@@ -50,8 +50,10 @@ pub(crate) fn without_relocation_directory(file: &[u8]) -> Option<Vec<u8>> {
 pub struct PointerRelocations {
     /// Адреса слотов, по возрастанию, без повторов.
     pub sites: Vec<u64>,
-    /// Модули (или образ), чью цепочку прочитать не удалось, — по строке на
-    /// отказ, текст rdex как есть.
+    /// Что сказал обход цепочки каждого модуля (или образа), с его именем
+    /// впереди: заметки rdex о принятом по правилу загрузчика (`PE1001`,
+    /// `PE1015`, … — с кодом) и отказ — по строке, текст rdex как есть.
+    /// У PE те же строки — в `Image::diagnostics` (F12b).
     pub refused: Vec<String>,
 }
 
@@ -96,14 +98,16 @@ fn sites_of_blocks(
     bits: u32,
     out: &mut Vec<u64>,
 ) -> Vec<String> {
-    let mut problems = Vec::new();
-    let blocks = match walk {
-        Ok((blocks, _accepted)) => blocks,
-        Err(refused) => {
-            problems.push(refused.reason.clone());
-            refused.blocks
-        }
+    // F12b: заметки обхода (`PE1001`, `PE1015`, … — всё, что rdex принял
+    // по правилу загрузчика) — каждая строкой, с кодом (`Display` rdex:
+    // `PE1015: …`), без выбора по коду; прежде `Ok` их отбрасывал. У отказа
+    // — заметки о блоках до него, затем его текст.
+    let (blocks, notes, refusal) = match walk {
+        Ok((blocks, notes)) => (blocks, notes, None),
+        Err(refused) => (refused.blocks, refused.notes, Some(refused.reason)),
     };
+    let mut problems: Vec<String> = notes.iter().map(ToString::to_string).collect();
+    problems.extend(refusal);
     let (want, width) =
         if bits == 64 { (IMAGE_REL_BASED_DIR64, 8) } else { (IMAGE_REL_BASED_HIGHLOW, 4) };
     let mut outside = 0usize;
@@ -203,8 +207,19 @@ mod tests {
             &[(IMAGE_REL_BASED_HIGHLOW, 0x10), (0, 0), (IMAGE_REL_BASED_DIR64, 0x18)],
         );
         dir.extend(block(0x3000, &[(IMAGE_REL_BASED_HIGHLOW, 0xFFC)]));
-        assert_eq!(sites(0x1000_0000, &dir, 0x4000, 32), (vec![0x1000_2010, 0x1000_3FFC], vec![]));
-        assert_eq!(sites(0x1_4000_0000, &dir, 0x4000, 64), (vec![0x1_4000_2018], vec![]));
+        // Оба блока нечётной длины — у каждого заметка `PE1001` (F12b: заметки
+        // обхода — строками ответа, с кодом).
+        let (kept, said) = sites(0x1000_0000, &dir, 0x4000, 32);
+        assert_eq!(kept, vec![0x1000_2010, 0x1000_3FFC]);
+        assert_eq!(codes(&said), ["PE1001", "PE1001"], "{said:?}");
+        let (kept, said) = sites(0x1_4000_0000, &dir, 0x4000, 64);
+        assert_eq!(kept, vec![0x1_4000_2018]);
+        assert_eq!(codes(&said), ["PE1001", "PE1001"], "{said:?}");
+    }
+
+    /// Код заметки в начале строки (`PE1001: …`), иначе вся строка.
+    fn codes(said: &[String]) -> Vec<&str> {
+        said.iter().map(|s| s.split_once(": ").map_or(s.as_str(), |(c, _)| c)).collect()
     }
 
     #[test]
@@ -214,7 +229,11 @@ mod tests {
         dir.extend(4u32.to_le_bytes()); // SizeOfBlock меньше заголовка
         let (kept, problems) = sites(0x1000_0000, &dir, 0x4000, 32);
         assert_eq!(kept, vec![0x1000_2010]);
-        assert!(matches!(&problems[..], [p] if p.contains("SizeOfBlock 0x4")), "{problems:?}");
+        // Заметка о блоке до отказа (`PE1001`: 0xA байт), затем отказ.
+        assert!(
+            matches!(&problems[..], [n, p] if n.starts_with("PE1001: ") && p.contains("SizeOfBlock 0x4")),
+            "{problems:?}"
+        );
         let (_, torn) = sites(0, &dir[..5], 0x4000, 32);
         assert!(matches!(&torn[..], [p] if p.contains("byte(s) left")), "a torn header: {torn:?}");
         assert_eq!(sites(0, &[], 0x4000, 32), (vec![], vec![]), "no directory, no sites");
@@ -232,7 +251,9 @@ mod tests {
                 (IMAGE_REL_BASED_HIGHLOW, 0x50),
             ],
         );
-        assert_eq!(sites(0x1000_0000, &dir, 0x4000, 32), (vec![0x1000_2050], vec![]));
+        let (kept, said) = sites(0x1000_0000, &dir, 0x4000, 32);
+        assert_eq!(kept, vec![0x1000_2050]);
+        assert_eq!(codes(&said), ["PE1001"], "0xE bytes: {said:?}");
     }
 
     /// RV-F2 (R17.1): слот, не лежащий целиком в `SizeOfImage`, — не слот

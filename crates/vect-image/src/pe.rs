@@ -2,9 +2,9 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use rdex::facts::{
-    ByteSource as _, Chunk, FunctionMap, GapKind, MAX_IMAGE_SIZE, ModuleInfo, ParsedImage, PeImage,
-    PeLoadError, PeRttiError, TypeInfo, is_cancelled, read_pe_exports_from_memory,
-    recover_types_from_memory_with, recover_types_with,
+    ByteSource as _, Chunk, FunctionMap, GapKind, LoadNote, MAX_IMAGE_SIZE, ModuleInfo,
+    ParsedImage, PeImage, PeLoadError, PeRttiError, TypeInfo, is_cancelled,
+    read_pe_exports_from_memory, recover_types_from_memory_with, recover_types_with,
 };
 
 use crate::cancel::{Cancel, Cancelled};
@@ -626,6 +626,26 @@ impl Image {
         diagnostics.extend(seeds.refused);
         diagnostics.extend(ptr_seeds.refused);
         diagnostics.extend(imports.refused);
+        // F12b: что сказал обход цепочки релокаций — заметки rdex (`PE1015`,
+        // `PE1001`, … — все, с кодом) и отказ (`SitesPastFile` и прочие) —
+        // строками здесь, а не только в `PointerRelocations::refused`,
+        // которого баннер не видит. Обход ограничен половиной файла (rdex).
+        cancel.check()?;
+        let bits = if pe.is_64_bit() { 64 } else { 32 };
+        let mut scratch = Vec::new();
+        for line in crate::relocs::pointer_sites(base, &pe, bits, &mut scratch) {
+            diagnostics.push(format!("relocation directory: {line}"));
+        }
+        drop(scratch);
+        // Заметки самой загрузки (`PE1011`, …), кроме `PE1003` («цепочка не
+        // читалась» — у загрузки по предпочитаемой базе она всегда такая, а
+        // читает её обход выше, со своими заметками).
+        diagnostics.extend(
+            pe.load_notes()
+                .iter()
+                .filter(|n| !matches!(n, LoadNote::RelocationsNotWalked { .. }))
+                .map(|n| format!("image load: {n}")),
+        );
         let merged = merge_seeds(seeds.items, ptr_seeds.items);
         Ok(Self {
             inner: Inner::Pe(Box::new(pe)),
