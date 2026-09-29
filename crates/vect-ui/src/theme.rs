@@ -72,6 +72,19 @@ pub fn warn() -> Color32 {
     NXT_DARK.warn.to_color32()
 }
 
+/// Мягкая заливка «успеха» — чип «Сохранить», когда есть несохранённое:
+/// тот же `ok`, прозрачнее, чтобы иконка `ok` на нём читалась.
+#[must_use]
+pub fn ok_soft() -> Color32 {
+    NXT_DARK.ok.alpha(48).to_color32()
+}
+
+/// Мягкая заливка «внимания» — чип «Пауза», пока идёт автоанализ.
+#[must_use]
+pub fn warn_soft() -> Color32 {
+    NXT_DARK.warn.alpha(48).to_color32()
+}
+
 #[must_use]
 pub fn danger() -> Color32 {
     NXT_DARK.danger.to_color32()

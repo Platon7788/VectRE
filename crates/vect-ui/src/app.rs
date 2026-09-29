@@ -283,9 +283,10 @@ pub struct App {
     import_filter: String,
     export_filter: String,
     type_filter: String,
-    /// Фильтр окна «Строки» (B6). Общий на все вкладки, как и у остальных
-    /// каталожных окон — переключение вкладки не сбрасывает.
-    strings_filter: String,
+    /// STR-UI: счёт ссылок на строки, уже запрошенный у пула, —
+    /// `(образ, версия функций)`. Ответ без счёта (discovery, паника) метку
+    /// не снимает: та же версия не запрашивается по кругу.
+    string_xrefs_requested: HashSet<(u64, u64)>,
     /// Last checksum mismatch warning (shown until next successful activate).
     checksum_warning: Option<String>,
     /// Live-watcher `.vectre`: `Some`, пока открыт проект. Другой процесс
@@ -512,7 +513,7 @@ impl App {
             import_filter: String::new(),
             export_filter: String::new(),
             type_filter: String::new(),
-            strings_filter: String::new(),
+            string_xrefs_requested: HashSet::new(),
             checksum_warning: None,
             project_watcher: None,
             pending_hub_sample: None,
@@ -755,7 +756,6 @@ impl App {
             let _prof = prof_core::profile_scope!("app::section", category = "ui");
             match self.nav.selected {
                 NavItem::Workspace => self.analysis_shell(ui),
-                NavItem::Strings => self.show_strings_section(ui, tokens),
                 item => self.nav_placeholder(ui, item),
             }
         }
@@ -772,6 +772,7 @@ impl App {
         self.show_imports(ui, tokens);
         self.show_exports(ui, tokens);
         self.show_types(ui, tokens);
+        self.show_strings(ui);
         self.show_search(ui, tokens);
         self.show_sample_offer(ui, tokens);
         self.show_rename(ui);
@@ -793,6 +794,9 @@ impl App {
                         // придёт тостом и после закрытия вкладки.
                         let _ = self.persist_function_index(image_id);
                         self.close_sample_tab(image_id);
+                    }
+                    (ConfirmKind::PauseAutoanalyze { image_id }, ConfirmChoice::Confirm) => {
+                        self.confirm_pause(image_id);
                     }
                     _ => {}
                 }
@@ -2193,40 +2197,180 @@ impl App {
         });
     }
 
-    /// Секция «Строки» (B6): fills central panel with the strings table.
-    /// Диспатчит `Job::LoadStrings` при первом показе, когда для текущего
-    /// образа ещё нет `ViewState::strings_of` — по маркеру `needs_strings_load`.
-    fn show_strings_section(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
-        if let Some(id) = self.view.current_tab()
-            && self.view.needs_strings_load(id)
-            && self.view.is_slot_open(id)
+    /// STR-UI: чип «Строки» — открыть окно строк текущей вкладки или, если
+    /// оно уже открыто, поднять его наверх. Строки образа запрашиваются
+    /// сразу (не с первым кадром окна). `false` — вкладки образца нет.
+    pub(crate) fn open_strings_window(&mut self) -> bool {
+        let Some(image_id) = self.view.current_tab() else {
+            return false;
+        };
+        let win = &mut self.tables.entry(image_id).or_default().strings;
+        win.raise = win.open;
+        win.open = true;
+        self.request_strings_data(image_id);
+        true
+    }
+
+    /// Окно строк вкладки открыто.
+    pub(crate) fn strings_window_open(&self, image_id: u64) -> bool {
+        self.tables.get(&image_id).is_some_and(|t| t.strings.open)
+    }
+
+    /// Данные окна строк: сами строки (`Job::LoadStrings`, раз на образ,
+    /// когда слот открыт) и счёт ссылок на них (`Job::StringXrefs`, раз на
+    /// версию функций, когда discovery кончилась).
+    fn request_strings_data(&mut self, image_id: u64) {
+        if self.view.needs_strings_load(image_id) && self.view.is_slot_open(image_id) {
+            self.view.set_strings_loading(image_id);
+            self.send_job(Job::LoadStrings { image_id });
+        }
+        if matches!(self.view.strings_of(image_id), Some(LoadState::Ready(_)))
+            && self.view.functions_final(image_id)
         {
-            self.view.set_strings_loading(id);
-            self.send_job(Job::LoadStrings { image_id: id });
+            let fver = self.view.functions_version(image_id);
+            let have = self.view.string_xrefs_of(image_id).map(|(v, _)| v);
+            if have != Some(fver) && self.string_xrefs_requested.insert((image_id, fver)) {
+                self.send_job(Job::StringXrefs { image_id, functions_version: fver });
+            }
         }
-        let cx = self.catalog_ctx();
-        let mut jump = None;
-        egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(vect_theme::NXT_DARK.ground.to_color32()))
-            .show(ui, |ui| {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(cx.locale.t(Key::PaneStrings))
-                        .size(14.0)
-                        .color(vect_theme::NXT_DARK.ink.to_color32()),
-                );
-                ui.add_space(6.0);
-                jump = crate::tools::strings_pane(
-                    ui,
-                    &cx,
-                    &self.view,
-                    &mut self.strings_filter,
-                    &mut self.tables,
-                );
-            });
-        if let Some(addr) = jump {
-            self.jump_to_va(addr);
+    }
+
+    /// Почему в колонке XREF ещё нет чисел (`None` — есть).
+    fn string_xrefs_note(&self, image_id: u64) -> Option<Key> {
+        if self.view.string_xrefs_of(image_id).is_some() {
+            return None;
         }
+        if !self.view.functions_final(image_id) {
+            return Some(Key::StringsXrefsWait);
+        }
+        Some(Key::StringsXrefsPending)
+    }
+
+    /// STR-UI: окно строк **текущей** вкладки. Окна других вкладок держат
+    /// своё состояние (`ImageTables::strings`) и показываются, когда их
+    /// вкладка снова текущая: переход из окна — в листинг этого образа.
+    fn show_strings(&mut self, ui: &mut Ui) {
+        let Some(image_id) = self.view.current_tab() else {
+            return;
+        };
+        if !self.strings_window_open(image_id) {
+            return;
+        }
+        self.request_strings_data(image_id);
+        let loc = self.locale();
+        let name = self
+            .view
+            .images()
+            .iter()
+            .find(|i| i.image_id == image_id)
+            .map_or_else(String::new, |i| i.name.clone());
+        let title = loc.t(Key::StringsWindowTitle).replace("{name}", &name);
+        let note = self.string_xrefs_note(image_id).map(|k| loc.t(k));
+        let analysis_open = self.sample_analysis_open(Some(image_id));
+        let bits = self.va_bits();
+        let ctx = ui.ctx().clone();
+        let fr = crate::strings_window::StringsFrame {
+            image_id,
+            title: &title,
+            loc,
+            bits,
+            analysis_open,
+            state: self.view.strings_of(image_id),
+            xrefs: self.view.string_xrefs_of(image_id).map(|(_, c)| c),
+            xrefs_note: note,
+        };
+        let win = &mut self.tables.entry(image_id).or_default().strings;
+        let action = crate::strings_window::show(&ctx, &fr, win);
+        match action {
+            Some(crate::strings_window::StringsAction::Listing(addr)) => self.jump_to_va(addr),
+            Some(crate::strings_window::StringsAction::Hex(addr)) => {
+                self.view.select_listing(addr);
+                self.listing_goto(addr);
+                self.hex_open = true;
+            }
+            Some(crate::strings_window::StringsAction::Xrefs(addr)) => {
+                self.show_string_xrefs(image_id, addr);
+            }
+            None => {}
+        }
+    }
+
+    /// «Показать ссылки» из окна строк: листинг на адрес строки и панель
+    /// `X` листинга на нём — та же, что по `X` (ответ воркера ляжет в неё).
+    fn show_string_xrefs(&mut self, image_id: u64, addr: u64) {
+        self.jump_to_va(addr);
+        let (to, from) = self
+            .xrefs
+            .get(&image_id)
+            .and_then(|m| m.get(&addr))
+            .map(|x| (x.to.clone(), x.from.clone()))
+            .unwrap_or_default();
+        let title = match self.view.strings_of(image_id) {
+            Some(LoadState::Ready(rows)) => {
+                let i = rows.partition_point(|r| r.addr < addr);
+                rows.get(i)
+                    .filter(|r| r.addr == addr)
+                    .map(|r| crate::strings_window::escape_text(&r.text, 40))
+                    .unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        // `egui-listing` не даёт открыть панель извне иначе, как полем
+        // состояния (просьба — `VECTRE-FEEDBACK.md`, `open_xrefs`).
+        self.tables.entry(image_id).or_default().listing.xref_popup =
+            Some(egui_listing::state::XrefPopup { addr, title, to, from });
+        self.request_xrefs(image_id, addr);
+    }
+
+    /// «Пауза» на панели инструментов: идущий автоанализ — только после
+    /// подтверждения (`ConfirmKind::PauseAutoanalyze`); стоящий на паузе —
+    /// продолжается сразу, как и раньше.
+    pub(crate) fn on_pause_chip(&mut self, image_id: u64) {
+        let paused = self.autoanalyze.get(&image_id).is_some_and(|s| s.paused);
+        if paused {
+            self.set_autoanalyze_paused(image_id, false);
+        } else if self.aa_active(image_id) {
+            self.confirm.open(ConfirmKind::PauseAutoanalyze { image_id });
+        }
+    }
+
+    /// «Да» в подтверждении паузы. Пока диалог был открыт, автоанализ мог
+    /// кончиться — тогда ставить нечего.
+    pub(crate) fn confirm_pause(&mut self, image_id: u64) {
+        if self.aa_running(image_id) {
+            self.set_autoanalyze_paused(image_id, true);
+        }
+    }
+
+    /// Автоанализ образа идёт: есть работа и он не на паузе. Это то, что
+    /// «Пауза» останавливает, — и то, когда она горит жёлтым.
+    pub(crate) fn aa_running(&self, image_id: u64) -> bool {
+        self.aa_active(image_id) && !self.autoanalyze.get(&image_id).is_some_and(|s| s.paused)
+    }
+
+    /// STR-UI: есть ли у образа то, что запишет «Сохранить» (Ctrl+S), — от
+    /// этого кнопка зелёная.
+    ///
+    /// Записи проекта в VectRE почти все немедленные: переименование,
+    /// комментарий, «Сделать функцией» уходят писателю сразу. Пока писатель
+    /// не ответил, они «неподтверждённые» (`unacked_*`), но не
+    /// «несохранённые»: «Сохранить» их не пишет и не ускоряет, а ошибка их
+    /// записи приходит тостом. Копится и пишется по «Сохранить» (а также
+    /// автосохранением, при закрытии вкладки и на выходе) одно — индекс
+    /// функций образа (`Job::PersistFunctionIndex`): он «грязный»
+    /// (`dirty_tabs`) с прихода нового списка функций в открытом проекте до
+    /// ответа писателя `Ok`, и снова — после ошибки записи.
+    ///
+    /// Итого `true` ⇔ открыт проект, образ не scratch, его индекс в
+    /// `dirty_tabs` и сохранить его можно: пользовательские функции образа
+    /// прочитаны (`index_incomplete` — индекс без них не пишется, о чём уже
+    /// сказал тост `SeedsUnreadable`). Вкладка без проекта (scratch) —
+    /// всегда `false`: сохранять некуда, кнопка там выключена.
+    pub(crate) fn has_unsaved(&self, image_id: u64) -> bool {
+        self.view.project_path().is_some()
+            && !is_scratch(image_id)
+            && self.dirty_tabs.contains(&image_id)
+            && !self.index_incomplete.contains(&image_id)
     }
 
     fn nav_placeholder(&self, ui: &mut Ui, item: NavItem) {
@@ -2745,6 +2889,10 @@ impl App {
         // UI-C-10: «сохранено» — по ответу писателя, не по нажатию.
         if self.persist_function_index(id) {
             self.save_now_pending.insert(id);
+        } else if self.index_incomplete.contains(&id) {
+            // Молча ничего не сделать на явное «Сохранить» нельзя.
+            let why = loc.t(Key::SaveBlockedSeeds);
+            self.toasts.push_warn(loc.t(Key::IndexNotSaved).replace("{err}", why));
         }
     }
 
@@ -3224,6 +3372,18 @@ impl App {
                 ) {
                     self.types_open = !self.types_open;
                 }
+                // STR-UI: окно строк текущего образца (своё у каждой вкладки).
+                let strings_open =
+                    self.view.current_tab().is_some_and(|id| self.strings_window_open(id));
+                if crate::shell::tool_chip(
+                    ui,
+                    loc.t(Key::PaneStrings),
+                    strings_open,
+                    enabled,
+                    loc.t(Key::StringsToolTip),
+                ) {
+                    self.open_strings_window();
+                }
                 // Debug: активен только для минидампа (DumpMeta есть).
                 // Для PE chip приглушён — эти поля пустые.
                 let debug_enabled = enabled
@@ -3240,6 +3400,8 @@ impl App {
 
                 // Пауза/продолжить автоанализ текущей вкладки — справа,
                 // только пока он идёт; у других вкладок — своя пауза.
+                // STR-UI: идущий — кнопка жёлтая, пауза — по подтверждению;
+                // на паузе — «включена» (акцент), продолжить — сразу.
                 // Рядом с ней — явная кнопка "Сохранить" (и Ctrl+S), чтобы
                 // журнал переименований/комментариев принудительно ушёл в
                 // `.vectre` даже если автосохранение выключено или мы ещё
@@ -3254,26 +3416,45 @@ impl App {
                     } else {
                         (egui_material_icons::icons::ICON_PAUSE, loc.t(Key::AutoanalyzePause))
                     };
-                    if crate::shell::tool_chip_icon(ui, icon, paused, enabled && aa_active, tip)
+                    let tone = if paused {
+                        crate::shell::ChipTone::On
+                    } else if aa_active {
+                        crate::shell::ChipTone::Warning
+                    } else {
+                        crate::shell::ChipTone::Plain
+                    };
+                    if crate::shell::tool_chip_icon_tone(ui, icon, tone, enabled && aa_active, tip)
+                        .clicked()
                         && let Some(id) = current
                     {
-                        self.set_autoanalyze_paused(id, !paused);
+                        self.on_pause_chip(id);
                     }
-                    // Explicit Save — active whenever a project is open.
+                    // Explicit Save — active whenever a project is open;
+                    // green while the current tab has something it writes.
                     let save_active =
                         enabled && self.view.project_path().is_some() && current.is_some();
-                    let save_tip = if self.view.project_path().is_some() {
-                        loc.t(Key::SaveNow)
-                    } else {
+                    let dirty = current.is_some_and(|id| self.has_unsaved(id));
+                    let save_tip = if self.view.project_path().is_none() {
                         loc.t(Key::SaveNoProject)
+                    } else if dirty {
+                        loc.t(Key::SaveHasUnsaved)
+                    } else {
+                        loc.t(Key::SaveNow)
                     };
-                    if crate::shell::tool_chip_icon(
+                    let save_tone = if dirty {
+                        crate::shell::ChipTone::Success
+                    } else {
+                        crate::shell::ChipTone::Plain
+                    };
+                    if crate::shell::tool_chip_icon_tone(
                         ui,
                         egui_material_icons::icons::ICON_SAVE,
-                        false,
+                        save_tone,
                         save_active,
                         save_tip,
-                    ) {
+                    )
+                    .clicked()
+                    {
                         self.save_now();
                     }
                     // Explicit Reload — picks up changes another writer
@@ -3939,6 +4120,16 @@ impl App {
             Msg::StringsFailed { image_id, err } => {
                 self.view.set_strings_failed(image_id, err);
             }
+            Msg::StringXrefs { image_id, functions_version, counts } => {
+                if let Some(counts) = counts {
+                    self.string_xrefs_requested.remove(&(image_id, functions_version));
+                    // Счёт прежней версии функций устарел: следующий кадр
+                    // окна попросит новый.
+                    if functions_version == self.view.functions_version(image_id) {
+                        self.view.set_string_xrefs(image_id, functions_version, counts);
+                    }
+                }
+            }
             Msg::ListingChunk { image_id, key, lines, arrows, generation } => {
                 self.on_listing_chunk(image_id, key, generation, lines, arrows);
             }
@@ -4396,6 +4587,7 @@ impl App {
         self.data_names.remove(&image_id);
         self.xrefs.remove(&image_id);
         self.xrefs_requested.retain(|(img, _)| *img != image_id);
+        self.string_xrefs_requested.retain(|(img, _)| *img != image_id);
         self.dirty_tabs.remove(&image_id);
         self.tables.remove(&image_id);
         self.names_arc_cache.remove(&image_id);
@@ -4443,6 +4635,7 @@ impl App {
         ids.extend(self.doc_requested.iter().map(|&(id, _)| id));
         ids.extend(self.xrefs.keys().copied());
         ids.extend(self.xrefs_requested.iter().map(|&(id, _)| id));
+        ids.extend(self.string_xrefs_requested.iter().map(|&(id, _)| id));
         ids.extend(self.dirty_tabs.iter().copied());
         ids.extend(self.tables.keys().copied());
         ids.extend(self.names_arc_cache.keys().copied());
@@ -5396,6 +5589,7 @@ fn job_image(job: &Job) -> Option<u64> {
         | Job::Search { image_id, .. }
         | Job::LoadCatalog { image_id, .. }
         | Job::LoadStrings { image_id }
+        | Job::StringXrefs { image_id, .. }
         | Job::DataNames { image_id }
         | Job::ListingChunk { image_id, .. }
         | Job::Xrefs { image_id, .. }
@@ -5434,6 +5628,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::CatalogFailed { image_id, .. }
         | Msg::Strings { image_id, .. }
         | Msg::StringsFailed { image_id, .. }
+        | Msg::StringXrefs { image_id, .. }
         | Msg::DataNames { image_id, .. }
         | Msg::CommentSet { image_id, .. }
         | Msg::UserFunctionAdded { image_id, .. }
@@ -6504,6 +6699,126 @@ mod tests {
 
     /// UI-C-10: «грязная» вкладка чистится только по `Ok` писателя; ошибка
     /// оставляет её грязной и тостится — даже когда вкладку уже закрыли.
+    #[test]
+    fn has_unsaved_is_exactly_what_save_would_write() {
+        // Проект, свежий список функций — индекс не записан: зелёная.
+        let mut app = app_with_project_image();
+        assert!(app.has_unsaved(1), "a fresh function list of a project image");
+        // Запрос ушёл, писатель не ответил — всё ещё не на диске.
+        app.save_now();
+        assert!(app.has_unsaved(1));
+        // Писатель подтвердил — нечего сохранять.
+        app.handle_msg(Msg::FunctionIndexSaved { image_id: 1, result: Ok(()) });
+        assert!(!app.has_unsaved(1));
+        // Ошибка записи — снова несохранённое.
+        app.handle_msg(Msg::FunctionIndexSaved { image_id: 1, result: Err("disk full".into()) });
+        assert!(app.has_unsaved(1));
+        // Неподтверждённые переименования — не «несохранённое»: «Сохранить»
+        // их не пишет (они уже у писателя).
+        app.handle_msg(Msg::FunctionIndexSaved { image_id: 1, result: Ok(()) });
+        app.apply_rename(1, 0x1000, "renamed".into());
+        assert!(!app.has_unsaved(1), "an unacked rename is not something Save writes");
+        // Пользовательские функции не прочитаны — индекс не сохраняется:
+        // не зелёная, а явное «Сохранить» говорит почему.
+        app.dirty_tabs.insert(1);
+        app.handle_msg(Msg::SeedsUnreadable { image_id: 1, err: "locked".into() });
+        assert!(!app.has_unsaved(1));
+        app.toasts = ToastState::default();
+        app.save_now();
+        let why = app.locale().t(Key::SaveBlockedSeeds);
+        assert!(app.toasts.texts().iter().any(|t| t.contains(why)), "{:?}", app.toasts.texts());
+        // Вкладка без проекта (scratch) — сохранять некуда.
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.view.add_scratch(scratch_tab("foo.exe"));
+        app.dirty_tabs.insert(crate::SCRATCH_IMAGE_ID);
+        assert!(!app.has_unsaved(crate::SCRATCH_IMAGE_ID));
+    }
+
+    /// STR-UI: «Пауза» идущего автоанализа — через подтверждение: «Да»
+    /// ставит паузу, «Отмена» (диалог просто закрыт) — нет; «Продолжить» —
+    /// сразу; кончившийся за время диалога автоанализ «Да» не трогает.
+    #[test]
+    fn pausing_a_running_autoanalyze_asks_first() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.add_scratch(scratch_tab("foo.exe"));
+        let base = 0x1400_0000;
+        let rows: Vec<crate::view::FunctionRow> = (1..=6u64)
+            .map(|i| crate::view::FunctionRow::folded(base + i * 0x1000, base, None, None))
+            .collect();
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
+        let id = crate::SCRATCH_IMAGE_ID;
+        app.enqueue_autoanalyze(id);
+        assert!(app.aa_running(id), "the chip is yellow while it runs");
+
+        app.on_pause_chip(id);
+        assert_eq!(app.confirm.kind, Some(ConfirmKind::PauseAutoanalyze { image_id: id }));
+        assert!(app.aa_running(id), "a click alone does not pause");
+        // «Отмена» / Esc: диалог закрыт, выбора нет.
+        app.confirm.close();
+        assert!(app.aa_running(id));
+
+        app.on_pause_chip(id);
+        app.confirm.close();
+        app.confirm_pause(id);
+        assert!(!app.aa_running(id) && app.autoanalyze[&id].paused, "«Да» pauses");
+
+        // На паузе чип продолжает сразу, без вопроса.
+        app.on_pause_chip(id);
+        assert!(app.confirm.kind.is_none());
+        assert!(app.aa_running(id));
+
+        // Работа кончилась, пока диалог был открыт, — ставить нечего.
+        app.autoanalyze.get_mut(&id).unwrap().queue.clear();
+        app.autoanalyze_inflight.clear();
+        app.confirm_pause(id);
+        assert!(!app.autoanalyze[&id].paused);
+    }
+
+    /// STR-UI: окно строк — своё у вкладки; чип без вкладки — ничего;
+    /// закрытие вкладки его отпускает; счёт ссылок старой версии функций
+    /// не ложится.
+    #[test]
+    fn the_strings_window_belongs_to_its_tab() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        assert!(!app.open_strings_window());
+        let mut app = app_with_project_image();
+        assert!(app.open_strings_window());
+        assert!(app.strings_window_open(1));
+        app.view.push_image_ex(project_tab(2, "b.exe"), true);
+        assert!(app.view.select_tab(2));
+        assert!(!app.strings_window_open(2), "tab 2 has its own (closed) window");
+        assert!(app.strings_window_open(1));
+        // Строки и счёт ссылок: чужая версия функций — мимо.
+        let row = |addr| crate::view::StrRow {
+            addr,
+            segment: ".rdata".into(),
+            len: 4,
+            kind: vect_db::StringKind::Ascii,
+            text: "abcd".into(),
+        };
+        app.handle_msg(Msg::Strings { image_id: 1, rows: vec![row(0x10), row(0x20)] });
+        let fver = app.view.functions_version(1);
+        app.handle_msg(Msg::StringXrefs {
+            image_id: 1,
+            functions_version: fver.wrapping_add(1),
+            counts: Some(vec![1, 2]),
+        });
+        assert!(app.view.string_xrefs_of(1).is_none(), "a stale count is dropped");
+        app.handle_msg(Msg::StringXrefs {
+            image_id: 1,
+            functions_version: fver,
+            counts: Some(vec![1, 2]),
+        });
+        assert_eq!(app.view.string_xrefs_of(1).map(|(_, c)| c.to_vec()), Some(vec![1, 2]));
+        app.close_sample_tab(1);
+        assert!(!app.strings_window_open(1));
+        assert!(app.view.strings_of(1).is_none());
+    }
+
     #[test]
     fn the_dirty_mark_follows_the_writers_answer_not_the_click() {
         let mut app = app_with_project_image();
@@ -7917,15 +8232,24 @@ mod tests {
         let ctx = shell_ctx();
         let _ = tool_strip_geometry(&mut app, &ctx);
         let (strip, chips, inks) = tool_strip_geometry(&mut app, &ctx);
-        // 2 стрелки + 8 текстовых + пауза, сохранить, перечитать, поиск.
-        assert_eq!(chips.len(), 14, "chips: {chips:?}");
+        // 2 стрелки + 9 текстовых + пауза, сохранить, перечитать, поиск.
+        assert_eq!(chips.len(), 15, "chips: {chips:?}");
         for chip in &chips {
             let (top, bottom) = (chip.top() - strip.top(), strip.bottom() - chip.bottom());
             assert!((top - bottom).abs() <= 0.5, "chip {chip:?} in {strip:?}: {top} vs {bottom}");
             assert!(top >= 2.0, "the chip has air above it: {top}");
         }
-        let labels =
-            ["Граф", "C", "Hex", "Перекрёстки", "Импорты", "Экспорты", "Локальные типы", "Отладка"];
+        let labels = [
+            "Граф",
+            "C",
+            "Hex",
+            "Перекрёстки",
+            "Импорты",
+            "Экспорты",
+            "Локальные типы",
+            "Строки",
+            "Отладка",
+        ];
         let mut seen = 0;
         for (text, ink) in &inks {
             let Some(chip) = chips.iter().find(|c| c.contains(ink.center())) else {
@@ -7943,7 +8267,7 @@ mod tests {
         for l in labels {
             assert!(inks.iter().any(|(t, _)| t == l), "{l:?} painted: {inks:?}");
         }
-        assert_eq!(seen, 14, "one label per chip: {inks:?}");
+        assert_eq!(seen, 15, "one label per chip: {inks:?}");
         // Одна базовая линия у всех подписей-текстов.
         let baselines: Vec<f32> = inks
             .iter()

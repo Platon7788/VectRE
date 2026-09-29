@@ -114,7 +114,6 @@ impl fmt::Display for Locale {
 pub enum Key {
     NavWorkspace,
     NavProject,
-    NavStrings,
     NavTypes,
     NavSettings,
     NavExpand,
@@ -195,8 +194,6 @@ pub enum Key {
     SettingsArtifactsDirHint,
     ProjectTitle,
     ProjectRecent,
-    ProjectRecentEmpty,
-    ProjectCreate,
     SettingsBrowse,
     HomeTitle,
     HomeBody,
@@ -516,6 +513,39 @@ pub enum Key {
     SegmentTipStart,
     /// Метка отложенного импорта (`/DELAYLOAD`) после имени в Импортах.
     ImportDelayTag,
+    /// STR-UI: чип «Строки» на панели инструментов — подсказка.
+    StringsToolTip,
+    /// Заголовок окна строк образца; `{name}` — имя образца.
+    StringsWindowTitle,
+    StringsFilterHint,
+    StringsRegexHint,
+    StringsRegexTip,
+    /// Неверное регулярное выражение; `{err}` — текст ошибки `regex`.
+    StringsRegexError,
+    StringsMinLen,
+    StringsMinLenTip,
+    /// Флажок вида строк; `{kind}` — подпись вида.
+    StringsKindTip,
+    /// Строка состояния: `{shown}` из `{total}`.
+    StringsShown,
+    StringsFiltering,
+    StringsXrefsPending,
+    StringsXrefsWait,
+    StringsGoListing,
+    StringsGoHex,
+    StringsCopyAddr,
+    StringsCopyText,
+    StringsCopyRows,
+    StringsShowXrefs,
+    ColXrefs,
+    /// Подсказка «Сохранить», когда есть несохранённое (`App::has_unsaved`).
+    SaveHasUnsaved,
+    /// Подтверждение паузы автоанализа.
+    PauseConfirmTitle,
+    PauseConfirmBody,
+    ConfirmYes,
+    /// «Сохранить» не записал индекс: пользовательские функции не прочитаны.
+    SaveBlockedSeeds,
 }
 
 impl Key {
@@ -524,7 +554,6 @@ impl Key {
     pub const ALL: &'static [Key] = &[
         Self::NavWorkspace,
         Self::NavProject,
-        Self::NavStrings,
         Self::NavTypes,
         Self::NavSettings,
         Self::NavExpand,
@@ -605,8 +634,6 @@ impl Key {
         Self::SettingsArtifactsDirHint,
         Self::ProjectTitle,
         Self::ProjectRecent,
-        Self::ProjectRecentEmpty,
-        Self::ProjectCreate,
         Self::SettingsBrowse,
         Self::HomeTitle,
         Self::HomeBody,
@@ -886,6 +913,31 @@ impl Key {
         Self::SegmentTipGoto,
         Self::SegmentTipStart,
         Self::ImportDelayTag,
+        Self::StringsToolTip,
+        Self::StringsWindowTitle,
+        Self::StringsFilterHint,
+        Self::StringsRegexHint,
+        Self::StringsRegexTip,
+        Self::StringsRegexError,
+        Self::StringsMinLen,
+        Self::StringsMinLenTip,
+        Self::StringsKindTip,
+        Self::StringsShown,
+        Self::StringsFiltering,
+        Self::StringsXrefsPending,
+        Self::StringsXrefsWait,
+        Self::StringsGoListing,
+        Self::StringsGoHex,
+        Self::StringsCopyAddr,
+        Self::StringsCopyText,
+        Self::StringsCopyRows,
+        Self::StringsShowXrefs,
+        Self::ColXrefs,
+        Self::SaveHasUnsaved,
+        Self::PauseConfirmTitle,
+        Self::PauseConfirmBody,
+        Self::ConfirmYes,
+        Self::SaveBlockedSeeds,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -893,7 +945,6 @@ impl Key {
         match self {
             Self::NavWorkspace => ("Рабочая область", "Workspace"),
             Self::NavProject => ("Проект", "Project"),
-            Self::NavStrings => ("Строки", "Strings"),
             Self::NavTypes => ("Типы", "Types"),
             Self::NavSettings => ("Настройки", "Settings"),
             Self::NavExpand => ("Развернуть", "Expand"),
@@ -1017,8 +1068,6 @@ impl Key {
             }
             Self::ProjectTitle => ("Проект", "Project"),
             Self::ProjectRecent => ("Недавние", "Recent"),
-            Self::ProjectRecentEmpty => ("Пока нет недавних проектов", "No recent projects yet"),
-            Self::ProjectCreate => ("Создать", "Create"),
             Self::SettingsBrowse => ("Обзор…", "Browse…"),
             Self::HomeTitle => ("Нет открытых образов", "No images open"),
             Self::HomeBody => (
@@ -1479,6 +1528,56 @@ impl Key {
             Self::SegmentTipGoto => ("Перейти к {name} · {addr}", "Go to {name} · {addr}"),
             Self::SegmentTipStart => ("Начало сегмента {name}", "Start of segment {name}"),
             Self::ImportDelayTag => ("[отложенный]", "[delay-load]"),
+            Self::StringsToolTip => {
+                ("Строки этого образца — отдельное окно", "Strings of this sample — own window")
+            }
+            Self::StringsWindowTitle => ("Строки — {name}", "Strings — {name}"),
+            Self::StringsFilterHint => {
+                ("подстрока, без учёта регистра", "substring, case-insensitive")
+            }
+            Self::StringsRegexHint => ("регулярное выражение", "regular expression"),
+            Self::StringsRegexTip => (
+                "Регулярное выражение (синтаксис Rust regex), без учёта регистра",
+                "Regular expression (Rust regex syntax), case-insensitive",
+            ),
+            Self::StringsRegexError => ("Ошибка в выражении: {err}", "Invalid expression: {err}"),
+            Self::StringsMinLen => ("мин. длина", "min length"),
+            Self::StringsMinLenTip => {
+                ("Не короче стольких символов", "At least this many characters")
+            }
+            Self::StringsKindTip => ("Показывать строки вида {kind}", "Show {kind} strings"),
+            Self::StringsShown => ("{shown} из {total}", "{shown} of {total}"),
+            Self::StringsFiltering => ("фильтрация…", "filtering…"),
+            Self::StringsXrefsPending => ("ссылки считаются…", "counting references…"),
+            Self::StringsXrefsWait => (
+                "число ссылок — после поиска функций",
+                "reference counts — after function discovery",
+            ),
+            Self::StringsGoListing => ("Перейти в листинг", "Go to listing"),
+            Self::StringsGoHex => ("Показать в Hex", "Show in Hex"),
+            Self::StringsCopyAddr => ("Копировать адрес", "Copy address"),
+            Self::StringsCopyText => ("Копировать текст", "Copy text"),
+            Self::StringsCopyRows => {
+                ("Копировать выделенное (адрес и текст)", "Copy selection (address and text)")
+            }
+            Self::StringsShowXrefs => ("Показать ссылки", "Show references"),
+            Self::ColXrefs => ("XREF", "XREF"),
+            Self::SaveHasUnsaved => (
+                "Есть несохранённое — сохранить сейчас (Ctrl+S)",
+                "Unsaved changes — save now (Ctrl+S)",
+            ),
+            Self::PauseConfirmTitle => ("Приостановить автоанализ?", "Pause autoanalysis?"),
+            Self::PauseConfirmBody => (
+                "Автоанализ текущего образца остановится до нажатия «Продолжить». \
+                 Уже посчитанное не пропадёт.",
+                "Autoanalysis of the current sample stops until you press Resume. \
+                 Nothing computed so far is lost.",
+            ),
+            Self::ConfirmYes => ("Да", "Yes"),
+            Self::SaveBlockedSeeds => (
+                "пользовательские функции образа не прочитаны из проекта",
+                "the image's user functions could not be read from the project",
+            ),
         }
     }
 
@@ -1533,7 +1632,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 364);
+        assert_eq!(Key::ALL.len(), 386);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

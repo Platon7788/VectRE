@@ -62,7 +62,7 @@ impl WindowSpec {
 /// Рама инструментального окна. Крестик крейта опускает `open`, и со
 /// следующего кадра окно не рисуется — вызывающий ничего не проверяет.
 pub(crate) fn tool_window<'a>(
-    id: &'static str,
+    id: impl std::hash::Hash + std::fmt::Debug,
     title: &'a str,
     icon: MaterialIcon,
     open: &'a mut bool,

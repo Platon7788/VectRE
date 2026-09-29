@@ -552,7 +552,15 @@ pub struct ViewState {
     imports: BTreeMap<u64, LoadState<Vec<ImportRow>>>,
     exports: BTreeMap<u64, LoadState<Vec<ExportRow>>>,
     types: BTreeMap<u64, LoadState<Vec<TypeRow>>>,
-    strings: BTreeMap<u64, LoadState<Vec<StrRow>>>,
+    /// Строки образа (окно «Строки», STR-UI): `Arc` — фильтр и сортировку
+    /// окна считает фоновый поток над тем же срезом, без копии.
+    strings: BTreeMap<u64, LoadState<Arc<[StrRow]>>>,
+    /// Число перекрёстных ссылок на каждую строку (`Msg::StringXrefs`) и
+    /// версия функций, с которой оно посчитано: `counts[i]` — строка `i`.
+    string_xrefs: BTreeMap<u64, (u64, Arc<[u32]>)>,
+    /// Версия данных окна строк образа (строки или их счёт ссылок): растёт
+    /// на загрузку, готовность, ошибку, новый счёт и забывание.
+    strings_version: BTreeMap<u64, u64>,
     /// Версия каталога образа (импорты, экспорты, типы): растёт на каждую
     /// загрузку, готовность и ошибку — таблицы каталожных окон пересобирают
     /// свой индекс только по ней.
@@ -835,6 +843,7 @@ impl ViewState {
         ids.extend(self.exports.keys().copied());
         ids.extend(self.types.keys().copied());
         ids.extend(self.strings.keys().copied());
+        ids.extend(self.string_xrefs.keys().copied());
         ids.extend(self.overlay.keys().map(|&(id, _)| id));
         ids.extend(self.comments.keys().copied());
         ids
@@ -882,6 +891,8 @@ impl ViewState {
         self.exports.remove(&image_id);
         self.types.remove(&image_id);
         self.strings.remove(&image_id);
+        self.string_xrefs.remove(&image_id);
+        self.touch_strings(image_id);
         self.touch_image_map(image_id);
         self.touch_functions(image_id);
         self.touch_catalog(image_id);
@@ -1448,27 +1459,67 @@ impl ViewState {
         self.types.get(&image_id)
     }
 
-    /// B6: строки образа для окна «Строки» — своя LoadState-карта,
-    /// заполняется на `Msg::Strings` после `Job::LoadStrings`. Версия
-    /// (`catalog_version`) общая с импортами/экспортами/типами: таблица
-    /// пересчитывает индексы только при её изменении.
-    pub fn strings_of(&self, image_id: u64) -> Option<&LoadState<Vec<StrRow>>> {
+    /// B6 / STR-UI: строки образа для окна «Строки» — своя LoadState-карта,
+    /// заполняется на `Msg::Strings` после `Job::LoadStrings`.
+    pub fn strings_of(&self, image_id: u64) -> Option<&LoadState<Arc<[StrRow]>>> {
         self.strings.get(&image_id)
+    }
+
+    /// Версия данных окна строк (см. поле `strings_version`); `0` — не
+    /// запрашивали.
+    pub fn strings_version(&self, image_id: u64) -> u64 {
+        self.strings_version.get(&image_id).copied().unwrap_or(0)
+    }
+
+    fn touch_strings(&mut self, image_id: u64) {
+        let v = self.strings_version.entry(image_id).or_insert(0);
+        *v = v.wrapping_add(1);
     }
 
     pub fn set_strings_loading(&mut self, image_id: u64) {
         self.strings.insert(image_id, LoadState::Loading);
-        self.touch_catalog(image_id);
+        self.string_xrefs.remove(&image_id);
+        self.touch_strings(image_id);
     }
 
+    /// Новые строки образа; прежний счёт ссылок к ним не относится.
     pub fn set_strings(&mut self, image_id: u64, rows: Vec<StrRow>) {
-        self.strings.insert(image_id, LoadState::Ready(rows));
-        self.touch_catalog(image_id);
+        self.strings.insert(image_id, LoadState::Ready(rows.into()));
+        self.string_xrefs.remove(&image_id);
+        self.touch_strings(image_id);
     }
 
     pub fn set_strings_failed(&mut self, image_id: u64, err: impl Into<String>) {
         self.strings.insert(image_id, LoadState::Failed(err.into()));
-        self.touch_catalog(image_id);
+        self.string_xrefs.remove(&image_id);
+        self.touch_strings(image_id);
+    }
+
+    /// Счёт ссылок на строки образа (`counts[i]` — строка `i`) и версия
+    /// функций, с которой он посчитан.
+    pub fn string_xrefs_of(&self, image_id: u64) -> Option<(u64, &Arc<[u32]>)> {
+        self.string_xrefs.get(&image_id).map(|(v, c)| (*v, c))
+    }
+
+    /// Ответ `Msg::StringXrefs`. Принимается, только если строки образа
+    /// готовы и счёт им по длине (иначе он о другом наборе строк). Тот же
+    /// счёт, что уже есть, лишь переносит отметку версии — окно не
+    /// пересортировывает таблицу впустую после каждого переименования.
+    pub fn set_string_xrefs(&mut self, image_id: u64, functions_version: u64, counts: Vec<u32>) {
+        let Some(LoadState::Ready(rows)) = self.strings.get(&image_id) else {
+            return;
+        };
+        if rows.len() != counts.len() {
+            return;
+        }
+        if let Some((v, old)) = self.string_xrefs.get_mut(&image_id)
+            && **old == counts[..]
+        {
+            *v = functions_version;
+            return;
+        }
+        self.string_xrefs.insert(image_id, (functions_version, counts.into()));
+        self.touch_strings(image_id);
     }
 
     /// True, если для образа ещё не запрашивали строки — App диспатчит

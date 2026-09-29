@@ -10,13 +10,10 @@ use egui::{Align, Layout, RichText, Ui};
 use egui_vtable::{ColumnDef, TableEvents, TableRow, TableRowCtx, TableState, virtual_table_with};
 use egui_vtree::{TreeConfig, virtual_tree};
 
-use crate::catalog_rows::{
-    ImportNode, StringsCtx, export_columns, export_rows, import_columns, string_columns,
-    type_columns,
-};
+use crate::catalog_rows::{ImportNode, export_columns, export_rows, import_columns, type_columns};
 use crate::i18n::{Key, Locale};
 use crate::theme::{danger, ink_dim, muted};
-use crate::view::{ExportRow, LoadState, StrRow, TypeRow, ViewState};
+use crate::view::{ExportRow, LoadState, TypeRow, ViewState};
 use crate::vtable::{ImageTables, filter_bar, normalize_filter, table_config};
 
 /// Что общее у трёх каталожных окон за кадр.
@@ -158,7 +155,7 @@ fn tree_config() -> TreeConfig {
     c
 }
 
-/// Таблица каталога, которую фильтрует сам виджет (Экспорты, Типы, Строки).
+/// Таблица каталога, которую фильтрует сам виджет (Экспорты, Типы).
 /// `ctx` — контекст строк ([`TableRowCtx`]); у обычных [`TableRow`] — `()`.
 struct FilteredTable<'a, R, C> {
     id: egui::Id,
@@ -247,41 +244,6 @@ pub(crate) fn exports_pane(
 
 /// Клик, Enter или двойной клик по строке Экспортов — VA экспорта.
 fn export_row_activated(rows: &[ExportRow], events: &TableEvents) -> Option<u64> {
-    rows.get(activated_row(events)?).map(|r| r.addr)
-}
-
-/// Тело окна Строк (B6): Адрес | Сегмент | Длина | Тип | Текст. Клик /
-/// Enter / двойной клик по строке — VA строки для перехода на её `Data`-
-/// линию в листинге (переход делает `app.rs`). Фильтр по тексту, сегменту
-/// или hex-адресу; сорт по любой колонке.
-pub(crate) fn strings_pane(
-    ui: &mut Ui,
-    cx: &CatalogCtx,
-    view: &ViewState,
-    filter: &mut String,
-    tables: &mut HashMap<u64, ImageTables>,
-) -> Option<u64> {
-    let loc = cx.locale;
-    let (id, version, rows) = catalog(ui, cx, view, ViewState::strings_of, Key::StringsLoading)?;
-    if rows.is_empty() {
-        state_line(ui, loc.t(Key::StringsEmpty), muted());
-        return None;
-    }
-    let tables = tables.entry(id).or_default();
-    let cols = string_columns(loc, cx.bits);
-    let events = FilteredTable {
-        id: egui::Id::new(("strings", id)),
-        rows,
-        ctx: &StringsCtx::new(cx.bits, loc),
-        version,
-        cols: &cols,
-        state: &mut tables.strings,
-    }
-    .show(ui, loc, filter)?;
-    string_row_activated(rows, &events)
-}
-
-fn string_row_activated(rows: &[StrRow], events: &TableEvents) -> Option<u64> {
     rows.get(activated_row(events)?).map(|r| r.addr)
 }
 

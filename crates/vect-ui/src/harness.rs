@@ -30,6 +30,17 @@ pub struct TabProbe {
     pub ready: bool,
 }
 
+/// Окно «Строки» вкладки глазами теста (STR-UI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StringsProbe {
+    /// Окно открыто.
+    pub open: bool,
+    /// Строк образа загружено (`None` — ещё нет).
+    pub rows: Option<usize>,
+    /// Текст фильтра окна.
+    pub filter: String,
+}
+
 /// Состояние GUI-хоста глазами теста.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostState {
@@ -198,6 +209,38 @@ impl GuiHarness {
     /// Пользователь закрыл вкладку.
     pub fn close_tab(&self, image_id: u64) {
         self.run(move |app| app.harness_close(image_id));
+    }
+
+    /// Пользователь щёлкнул вкладку образа.
+    pub fn select_tab(&self, image_id: u64) {
+        self.run(move |app| app.harness_select_tab(image_id));
+    }
+
+    /// Текущая вкладка образа.
+    pub fn current_tab(&self) -> Option<u64> {
+        self.run(|app| app.harness_current_tab())
+    }
+
+    /// Пользователь нажал «Строки» на панели инструментов; `false` — чип
+    /// выключен (нет вкладки образца).
+    pub fn click_strings(&self) -> bool {
+        self.run(|app| app.open_strings_window())
+    }
+
+    /// Окно «Строки» вкладки `image_id` (`None` — у вкладки его не было).
+    pub fn strings(&self, image_id: u64) -> Option<StringsProbe> {
+        self.run(move |app| app.harness_strings(image_id))
+    }
+
+    /// Ждать, пока у окна строк вкладки загрузятся строки.
+    pub fn wait_strings(&self, image_id: u64, limit: Duration) -> Option<StringsProbe> {
+        self.wait(limit, move |app| app.harness_strings(image_id).filter(|p| p.rows.is_some()))
+    }
+
+    /// Пользователь набрал фильтр в окне строк вкладки.
+    pub fn set_strings_filter(&self, image_id: u64, text: &str) {
+        let text = text.to_owned();
+        self.run(move |app| app.harness_strings_filter(image_id, text));
     }
 
     /// Настройки → MCP: включатель.

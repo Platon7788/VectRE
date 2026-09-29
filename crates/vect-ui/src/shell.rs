@@ -9,7 +9,7 @@
 
 use egui::{Color32, CornerRadius, InnerResponse, Margin, Sense, Stroke, Ui};
 
-use crate::theme::{accent, chrome_bg, hair, ink, ink_dim, muted};
+use crate::theme::{accent, chrome_bg, hair, ink, ink_dim, muted, ok, ok_soft, warn, warn_soft};
 
 /// Высота заголовка блока («Сегменты»).
 pub const PANEL_HEADER_H: f32 = 22.0;
@@ -164,9 +164,35 @@ const CHIP_ICON_SIZE: f32 = 13.0;
 /// Ширина чипа с иконкой.
 pub const CHIP_ICON_W: f32 = CHIP_H + 6.0;
 
+/// Тон чипа: обычный, «включён» (окно открыто, пауза стоит) или сигнал
+/// состояния — «есть что сохранить» (успех), «идёт работа» (внимание).
+/// Цвета сигналов — токены палитры `ok` / `warn` (заливка — их мягкий
+/// вариант), не свои RGB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChipTone {
+    Plain,
+    On,
+    Success,
+    Warning,
+}
+
+impl ChipTone {
+    pub(crate) const fn on(on: bool) -> Self {
+        if on { Self::On } else { Self::Plain }
+    }
+}
+
 /// Цвет подписи/иконки чипа по состоянию.
-fn chip_fg(on: bool, enabled: bool) -> Color32 {
-    if enabled { if on { Color32::WHITE } else { ink_dim() } } else { muted() }
+fn chip_fg(tone: ChipTone, enabled: bool) -> Color32 {
+    if !enabled {
+        return muted();
+    }
+    match tone {
+        ChipTone::Plain => ink_dim(),
+        ChipTone::On => Color32::WHITE,
+        ChipTone::Success => ok(),
+        ChipTone::Warning => warn(),
+    }
 }
 
 /// Коробка чипа ровно `width × CHIP_H`: заливка, обводка внутрь, подсказка.
@@ -177,7 +203,7 @@ fn chip_fg(on: bool, enabled: bool) -> Color32 {
 fn chip_box(
     ui: &mut Ui,
     width: f32,
-    on: bool,
+    tone: ChipTone,
     enabled: bool,
     tip: &str,
     label: &str,
@@ -187,8 +213,13 @@ fn chip_box(
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     if ui.is_rect_visible(rect) {
         let hot = enabled && (resp.hovered() || resp.has_focus());
-        let fill = if on { accent() } else { chrome_bg() };
-        let stroke = Stroke::new(1.0, if on || hot { accent() } else { hair() });
+        let (fill, edge) = match (tone, enabled) {
+            (ChipTone::On, _) => (accent(), accent()),
+            (ChipTone::Success, true) => (ok_soft(), ok()),
+            (ChipTone::Warning, true) => (warn_soft(), warn()),
+            _ => (chrome_bg(), if hot { accent() } else { hair() }),
+        };
+        let stroke = Stroke::new(1.0, edge);
         ui.painter().rect(rect, CornerRadius::same(3), fill, stroke, egui::StrokeKind::Inside);
     }
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
@@ -223,10 +254,11 @@ pub(crate) fn tool_chip_resp(
     tip: &str,
 ) -> egui::Response {
     let font = egui::FontId::proportional(CHIP_TEXT_SIZE);
-    let fg = chip_fg(on, enabled);
+    let tone = ChipTone::on(on);
+    let fg = chip_fg(tone, enabled);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), fg);
     let width = galley.size().x + 2.0 * ui.spacing().button_padding.x.max(4.0);
-    let resp = chip_box(ui, width.ceil(), on, enabled, tip, label);
+    let resp = chip_box(ui, width.ceil(), tone, enabled, tip, label);
     let rect = resp.rect;
     if ui.is_rect_visible(rect) {
         let x = rect.center().x - 0.5 * galley.size().x;
@@ -259,10 +291,22 @@ pub(crate) fn tool_chip_icon_resp(
     enabled: bool,
     tip: &str,
 ) -> egui::Response {
-    let fg = chip_fg(on, enabled);
+    tool_chip_icon_tone(ui, icon, ChipTone::on(on), enabled, tip)
+}
+
+/// Чип с иконкой и тоном ([`ChipTone`]): «Сохранить» — зелёный, когда
+/// есть несохранённое; «Пауза» — жёлтая, пока идёт автоанализ.
+pub(crate) fn tool_chip_icon_tone(
+    ui: &mut Ui,
+    icon: egui_material_icons::MaterialIcon,
+    tone: ChipTone,
+    enabled: bool,
+    tip: &str,
+) -> egui::Response {
+    let fg = chip_fg(tone, enabled);
     let font = egui::FontId::new(CHIP_ICON_SIZE, icon.font_family());
     let galley = ui.painter().layout_no_wrap(icon.codepoint.to_owned(), font, fg);
-    let resp = chip_box(ui, CHIP_ICON_W, on, enabled, tip, tip);
+    let resp = chip_box(ui, CHIP_ICON_W, tone, enabled, tip, tip);
     let rect = resp.rect;
     if ui.is_rect_visible(rect) {
         let ink = galley.mesh_bounds;
@@ -515,5 +559,34 @@ mod tests {
         })
         .drop_without_applying_deltas();
         assert!((heights.0 - heights.1).abs() < 0.5, "text {} vs icon {}", heights.0, heights.1);
+    }
+
+    /// STR-UI: тон чипа — цвета палитры: «успех» — рамка и иконка `ok`,
+    /// «внимание» — `warn`, выключенный чип тона не показывает.
+    #[test]
+    fn chip_tones_paint_with_the_palette_tokens() {
+        let ctx = egui::Context::default();
+        egui_material_icons::initialize(&ctx);
+        let icon = egui_material_icons::icons::ICON_SAVE;
+        let paint = |tone: ChipTone, enabled: bool| {
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = tool_chip_icon_tone(ui, icon, tone, enabled, "tip");
+            });
+            let mut stroke = None;
+            let mut fg = None;
+            for s in &out.shapes {
+                match &s.shape {
+                    egui::Shape::Rect(r) if r.stroke.width > 0.0 => stroke = Some(r.stroke.color),
+                    egui::Shape::Text(t) => fg = Some(t.fallback_color),
+                    _ => {}
+                }
+            }
+            out.drop_without_applying_deltas();
+            (stroke.expect("the chip box"), fg.expect("the icon"))
+        };
+        assert_eq!(paint(ChipTone::Success, true), (ok(), ok()));
+        assert_eq!(paint(ChipTone::Warning, true), (warn(), warn()));
+        assert_eq!(paint(ChipTone::Plain, true), (hair(), ink_dim()));
+        assert_eq!(paint(ChipTone::Success, false), (hair(), muted()));
     }
 }

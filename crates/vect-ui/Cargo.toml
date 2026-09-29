@@ -61,6 +61,8 @@ vect-disasm.workspace = true
 tracing.workspace    = true
 tracing-subscriber.workspace = true
 sysinfo.workspace    = true
+# STR-UI: фильтр окна «Строки» — подстрока и регулярное выражение.
+regex.workspace      = true
 # Профайлер (F11, `profiling.rs`): зоны и блокировки ядра, панель, учёт
 # памяти (`#[global_allocator]` крейта — обёртка `prof-alloc`; выключенный
 # учёт стоит одной загрузки флага на выделение). Ядро — с умолчаниями (TSC,

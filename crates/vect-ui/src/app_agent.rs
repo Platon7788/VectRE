@@ -514,6 +514,28 @@ impl App {
         self.close_sample_tab(image_id);
     }
 
+    pub(crate) fn harness_select_tab(&mut self, image_id: u64) {
+        self.activate_sample(image_id);
+    }
+
+    pub(crate) fn harness_current_tab(&self) -> Option<u64> {
+        self.view.current_tab()
+    }
+
+    /// Окно строк вкладки: открыто ли, сколько строк, фильтр.
+    pub(crate) fn harness_strings(&self, image_id: u64) -> Option<crate::harness::StringsProbe> {
+        let win = &self.tables.get(&image_id)?.strings;
+        let rows = match self.view.strings_of(image_id) {
+            Some(crate::view::LoadState::Ready(rows)) => Some(rows.len()),
+            _ => None,
+        };
+        Some(crate::harness::StringsProbe { open: win.open, rows, filter: win.filter.text.clone() })
+    }
+
+    pub(crate) fn harness_strings_filter(&mut self, image_id: u64, text: String) {
+        self.tables.entry(image_id).or_default().strings.filter.text = text;
+    }
+
     pub(crate) fn harness_settings(&mut self, f: impl FnOnce(&mut crate::settings::Settings)) {
         f(&mut self.settings);
         self.agent_tick();

@@ -315,9 +315,10 @@ pub struct ImageTables {
     pub imports: TableState,
     pub exports: TableState,
     pub types: TableState,
-    /// Окно «Строки» (B6): сортировка, прокрутка, выделение. Своя у
-    /// каждой вкладки, как и остальные каталожные таблицы.
-    pub strings: TableState,
+    /// Окно «Строки» образца (STR-UI): открыто ли, фильтр, сортировка,
+    /// прокрутка, выделение, порядок показа. Своё у каждой вкладки;
+    /// закрытие вкладки отпускает его вместе с этими таблицами.
+    pub strings: crate::strings_window::StringsWindow,
     /// Дерево Импортов: арена `egui-vtree` (DLL→импорт) + `TreeState` +
     /// множество свёрнутых библиотек по имени, чтобы экспанды переживали
     /// смену фильтра/сортировки. `imports: TableState` больше не хранит
@@ -413,9 +414,7 @@ impl Default for ImageTables {
             imports: sorted_by(IMP_COL_IAT),
             exports: sorted_by(EXP_COL_NAME),
             types: sorted_by(TYPE_COL_NAME),
-            // По умолчанию — по адресу (первая колонка, восходящая),
-            // как выведены строки из образа: последовательность их появления.
-            strings: sorted_by(crate::catalog_rows::STR_COL_ADDR),
+            strings: crate::strings_window::StringsWindow::default(),
             imports_tree: ImportsTree::default(),
             synced_pos: None,
             synced_rva: None,

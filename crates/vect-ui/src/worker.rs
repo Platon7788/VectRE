@@ -230,6 +230,14 @@ pub enum Job {
     LoadStrings {
         image_id: u64,
     },
+    /// STR-UI: число перекрёстных ссылок на каждую строку образа — в том же
+    /// порядке, что строки [`Job::LoadStrings`] (`vect_db::strings`). Ответ
+    /// — `Msg::StringXrefs`; пока discovery идёт, счёта нет (`None`).
+    StringXrefs {
+        image_id: u64,
+        /// Версия функций образа, с которой посчитано (эхо в ответе).
+        functions_version: u64,
+    },
     /// Имена данных образа для `Ctrl+G` листинга: метки строк (`aHello`) и
     /// структуры rdex (`??_7Foo@@6B@`). Ответ — `Msg::DataNames`.
     DataNames {
@@ -563,6 +571,14 @@ pub enum Msg {
         image_id: u64,
         err: String,
     },
+    /// Ответ на [`Job::StringXrefs`]: `counts[i]` — ссылки на `i`-ю строку
+    /// `Msg::Strings`; `None` — не посчитано (discovery идёт, образ закрыт,
+    /// паника).
+    StringXrefs {
+        image_id: u64,
+        functions_version: u64,
+        counts: Option<Vec<u32>>,
+    },
     /// Ответ на [`Job::DataNames`] (образ не открыт или паника — пусто).
     DataNames {
         image_id: u64,
@@ -850,6 +866,7 @@ pub fn job_priority(job: &Job) -> JobPriority {
         Job::Search { .. }
         | Job::LoadCatalog { .. }
         | Job::LoadStrings { .. }
+        | Job::StringXrefs { .. }
         | Job::DataNames { .. }
         | Job::VerifySampleChecksum { .. }
         | Job::ProbeSample { .. } => JobPriority::Mid,
@@ -1755,6 +1772,9 @@ fn retry_copy(job: &Job) -> Option<(u64, Job)> {
         },
         Job::DataNames { image_id } => Job::DataNames { image_id: *image_id },
         Job::LoadStrings { image_id } => Job::LoadStrings { image_id: *image_id },
+        Job::StringXrefs { image_id, functions_version } => {
+            Job::StringXrefs { image_id: *image_id, functions_version: *functions_version }
+        }
         _ => return None,
     };
     let image_id = match &again {
@@ -1763,7 +1783,8 @@ fn retry_copy(job: &Job) -> Option<(u64, Job)> {
         | Job::Xrefs { image_id, .. }
         | Job::Search { image_id, .. }
         | Job::DataNames { image_id }
-        | Job::LoadStrings { image_id } => *image_id,
+        | Job::LoadStrings { image_id }
+        | Job::StringXrefs { image_id, .. } => *image_id,
         _ => return None,
     };
     Some((image_id, again))
@@ -1791,6 +1812,7 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
         Job::Search { .. } => zone!("job::search", category = "job"),
         Job::LoadCatalog { .. } => zone!("job::load_catalog", category = "job"),
         Job::LoadStrings { .. } => zone!("job::load_strings", category = "job"),
+        Job::StringXrefs { .. } => zone!("job::string_xrefs", category = "job"),
         Job::DataNames { .. } => zone!("job::data_names", category = "job"),
         Job::RenameFunction { .. } => zone!("job::rename", category = "job"),
         Job::SetComment { .. } => zone!("job::comment", category = "job"),
@@ -2247,6 +2269,17 @@ fn handle_job(
             }
             None => Msg::StringsFailed { image_id, err: "image is not loaded".into() },
         },
+        Job::StringXrefs { image_id, functions_version } => {
+            let counts = match slot_for(opened, image_id, msgs.epoch) {
+                // Как у `Job::Xrefs` (UI-C-13): до конца discovery
+                // `functions_of` занял бы поток пула на минуты.
+                Some(slot) if slot.functions_final.load(Ordering::Relaxed) => {
+                    Some(string_xref_counts(&slot))
+                }
+                _ => None,
+            };
+            Msg::StringXrefs { image_id, functions_version, counts }
+        }
         Job::ApplySeeds { image_id, rev, seeds } => {
             seeds::apply(opened, jobs, msgs.epoch, image_id, rev, &seeds)
         }
@@ -2348,6 +2381,7 @@ enum PanicFallback {
     SearchFailed { image_id: u64, seq: u64 },
     CatalogFailed { image_id: u64 },
     StringsFailed { image_id: u64 },
+    StringXrefs { image_id: u64, functions_version: u64 },
     FunctionIndexSaved { image_id: u64 },
     OverlayReloadFailed(PathBuf),
     ProjectImages(PathBuf),
@@ -3119,6 +3153,42 @@ fn owned_and_labels(
 /// подписью `имя+смещение`) для начала функции, а для адреса внутри функции
 /// — переходы на него из той же функции; «из строки» — цель инструкции по
 /// `addr` (`call`/`jmp`/`jcc`).
+/// Ссылки на адрес как на данные — три набора, которые смотрит и панель
+/// `X` ([`xrefs_of`]), и счёт окна «Строки» ([`string_xref_counts`]):
+/// инструкции (`push offset`, `mov eax,[g]`), слоты данных (`dd offset g`)
+/// и поля-RVA модуля (`dd rva g`). Один источник — счёт в окне не
+/// расходится со списком панели.
+fn data_ref_sets(slot: &Opened, addr: u64) -> [Option<&vect_db::DataRefs>; 3] {
+    [
+        Some(data_refs(&slot.db, slot.img)),
+        Some(vect_db::data_pointer_refs(&slot.db, slot.img)),
+        vect_db::rva_refs_near(&slot.db, slot.img, addr),
+    ]
+}
+
+/// STR-UI: число мест, ссылающихся на каждую строку образа как на данные
+/// (различные `from` из [`data_ref_sets`]) — в порядке `vect_db::strings`.
+/// Все три набора — memo salsa (после автоанализа уже посчитаны), на строку
+/// — три двоичных поиска: 10⁵ строк — миллисекунды. Переходов на строку
+/// (цель `jmp`/`call`) не считаем: у данных их нет, а панель `X` ищет их
+/// разбором функции — это уже не «дёшево на все строки».
+fn string_xref_counts(slot: &Opened) -> Vec<u32> {
+    let _prof = prof_core::profile_scope!("worker::string_xref_counts", category = "job");
+    let mut froms: Vec<u64> = Vec::new();
+    strings_of(&slot.db, slot.img)
+        .iter()
+        .map(|s| {
+            froms.clear();
+            for refs in data_ref_sets(slot, s.addr).into_iter().flatten() {
+                froms.extend(refs.to(s.addr).iter().map(|r| r.from));
+            }
+            froms.sort_unstable();
+            froms.dedup();
+            u32::try_from(froms.len()).unwrap_or(u32::MAX)
+        })
+        .collect()
+}
+
 fn xrefs_of(slot: &Opened, addr: u64, names: &BTreeMap<u64, String>) -> (Vec<Xref>, Vec<Xref>) {
     let dis = vect_db::queries::disassembler(slot.bits);
     // D1-F1 (аудит 2026-09-23): срез вместо clone + sort_unstable.
@@ -3171,12 +3241,7 @@ fn xrefs_of(slot: &Opened, addr: u64, names: &BTreeMap<u64, String>) -> (Vec<Xre
     }
     // Ссылки на адрес как на данные: инструкции (`push offset`, `mov
     // eax,[g]`), слоты данных (`dd offset g`) и поля-RVA (`dd rva g`).
-    let data = [
-        Some(data_refs(&slot.db, slot.img)),
-        Some(vect_db::data_pointer_refs(&slot.db, slot.img)),
-        vect_db::rva_refs_near(&slot.db, slot.img, addr),
-    ];
-    for r in data.into_iter().flatten().flat_map(|refs| refs.to(addr)) {
+    for r in data_ref_sets(slot, addr).into_iter().flatten().flat_map(|refs| refs.to(addr)) {
         let (kind, label) = match r.kind {
             vect_db::DataRefKind::Access => (XrefKind::Read, label_at(r.from)),
             vect_db::DataRefKind::Offset => (XrefKind::Offset, label_at(r.from)),
@@ -3231,6 +3296,10 @@ fn panic_fallback(job: &Job) -> PanicFallback {
         }
         Job::LoadCatalog { image_id, .. } => PanicFallback::CatalogFailed { image_id: *image_id },
         Job::LoadStrings { image_id } => PanicFallback::StringsFailed { image_id: *image_id },
+        Job::StringXrefs { image_id, functions_version } => PanicFallback::StringXrefs {
+            image_id: *image_id,
+            functions_version: *functions_version,
+        },
         Job::DataNames { image_id } => PanicFallback::DataNames { image_id: *image_id },
         Job::ListingChunk { image_id, key, .. } => {
             PanicFallback::ListingChunkFailed { image_id: *image_id, key: *key }
@@ -3292,6 +3361,10 @@ impl PanicFallback {
             Self::SearchFailed { image_id, seq } => Msg::SearchFailed { image_id, seq, err },
             Self::CatalogFailed { image_id } => Msg::CatalogFailed { image_id, err },
             Self::StringsFailed { image_id } => Msg::StringsFailed { image_id, err },
+            Self::StringXrefs { image_id, functions_version } => {
+                tracing::warn!(image_id, %err, "string xref counts not computed");
+                Msg::StringXrefs { image_id, functions_version, counts: None }
+            }
             Self::FunctionIndexSaved { image_id } => {
                 Msg::FunctionIndexSaved { image_id, result: Err(err) }
             }

@@ -27,7 +27,7 @@ use egui::{
 };
 use egui_material_icons::MaterialIcon;
 use egui_material_icons::icons::{
-    ICON_ABC, ICON_DATA_OBJECT, ICON_FOLDER, ICON_GRID_VIEW, ICON_KEYBOARD_DOUBLE_ARROW_LEFT,
+    ICON_DATA_OBJECT, ICON_FOLDER, ICON_GRID_VIEW, ICON_KEYBOARD_DOUBLE_ARROW_LEFT,
     ICON_KEYBOARD_DOUBLE_ARROW_RIGHT, ICON_SETTINGS,
 };
 use vect_theme::{Rgba8, Tokens};
@@ -74,8 +74,6 @@ pub enum NavItem {
     Workspace,
     /// Image library (`.vectre` / PE tabs).
     Project,
-    /// Strings query (placeholder until a later task).
-    Strings,
     /// Types query (placeholder until a later task).
     Types,
     /// App-wide settings. Click opens the Settings modal; does not
@@ -92,7 +90,9 @@ pub enum NavAction {
 impl NavItem {
     #[must_use]
     pub const fn all() -> &'static [NavItem] {
-        &[NavItem::Workspace, NavItem::Project, NavItem::Strings, NavItem::Types, NavItem::Settings]
+        // STR-UI (владелец, 2026-09-29): «Строки» ушли из навигатора на
+        // панель инструментов — окно строк своего образца.
+        &[NavItem::Workspace, NavItem::Project, NavItem::Types, NavItem::Settings]
     }
 
     /// The Material Symbols glyph for this section. Carries its own font
@@ -103,7 +103,6 @@ impl NavItem {
         match self {
             NavItem::Workspace => ICON_GRID_VIEW,
             NavItem::Project => ICON_FOLDER,
-            NavItem::Strings => ICON_ABC,
             NavItem::Types => ICON_DATA_OBJECT,
             NavItem::Settings => ICON_SETTINGS,
         }
@@ -115,7 +114,6 @@ impl NavItem {
         locale.t(match self {
             NavItem::Workspace => Key::NavWorkspace,
             NavItem::Project => Key::NavProject,
-            NavItem::Strings => Key::NavStrings,
             NavItem::Types => Key::NavTypes,
             NavItem::Settings => Key::NavSettings,
         })
@@ -128,7 +126,6 @@ impl NavItem {
         match self {
             NavItem::Workspace => tokens.accent,
             NavItem::Project => tokens.warn,
-            NavItem::Strings => tokens.hero_crest,
             NavItem::Types => tokens.ok,
             NavItem::Settings => tokens.danger,
         }
@@ -431,7 +428,7 @@ mod tests {
 
     #[test]
     fn all_lists_every_section() {
-        assert_eq!(NavItem::all().len(), 5);
+        assert_eq!(NavItem::all().len(), 4);
         for &item in NavItem::all() {
             assert!(!item.label(Locale::En).is_empty());
             assert!(!item.label(Locale::Ru).is_empty());
@@ -443,7 +440,6 @@ mod tests {
         let tokens = &vect_theme::NXT_DARK;
         assert_eq!(NavItem::Workspace.icon_tint(tokens), tokens.accent);
         assert_eq!(NavItem::Project.icon_tint(tokens), tokens.warn);
-        assert_eq!(NavItem::Strings.icon_tint(tokens), tokens.hero_crest);
         assert_eq!(NavItem::Types.icon_tint(tokens), tokens.ok);
         assert_eq!(NavItem::Settings.icon_tint(tokens), tokens.danger);
         let tints: Vec<_> = NavItem::all().iter().map(|item| item.icon_tint(tokens)).collect();
@@ -464,13 +460,9 @@ mod tests {
     }
 
     #[test]
-    fn nav_order_is_workspace_project_strings_types_settings() {
+    fn nav_order_is_workspace_project_types_settings() {
         let all = NavItem::all();
-        assert_eq!(all[0], NavItem::Workspace);
-        assert_eq!(all[1], NavItem::Project);
-        assert_eq!(all[2], NavItem::Strings);
-        assert_eq!(all[3], NavItem::Types);
-        assert_eq!(all[4], NavItem::Settings);
+        assert_eq!(all, [NavItem::Workspace, NavItem::Project, NavItem::Types, NavItem::Settings]);
     }
 
     #[test]

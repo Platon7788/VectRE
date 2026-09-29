@@ -1,5 +1,9 @@
-//! Подтверждения — выход из приложения и закрытие вкладки образа — на
-//! [`egui_modal::Modal`]: карточка с подложкой, иконка «?», Esc — Отмена.
+//! Подтверждения — выход из приложения, закрытие вкладки образа, пауза
+//! автоанализа — на [`egui_modal::Modal`]: карточка с подложкой, иконка «?»,
+//! Esc — Отмена.
+//!
+//! Пауза автоанализа (STR-UI) — [`ButtonKind::Primary`] «Да»: действие
+//! обратимое («Продолжить» на той же кнопке), Enter его и жмёт.
 //!
 //! Выход и закрытие вкладки — [`ButtonKind::Danger`]: только явный клик.
 //! Начальный фокус у такой модалки — на «Отмене» (умолчание egui-modal,
@@ -23,6 +27,8 @@ pub enum ConfirmKind {
     CloseTab { image_id: u64 },
     /// Close tab with unsaved function index / edits — offer save.
     CloseTabDirty { image_id: u64 },
+    /// «Пауза» на панели инструментов, пока автоанализ образца идёт.
+    PauseAutoanalyze { image_id: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +74,9 @@ pub fn show(
         ConfirmKind::CloseTabDirty { .. } => {
             (locale.t(Key::CloseTabTitle), locale.t(Key::CloseTabDirtyBody))
         }
+        ConfirmKind::PauseAutoanalyze { .. } => {
+            (locale.t(Key::PauseConfirmTitle), locale.t(Key::PauseConfirmBody))
+        }
     };
 
     // Значение замыкания — «Не сохранять» нажата: она `.plain()`, крейт сам
@@ -98,6 +107,10 @@ pub fn show(
                         let _ = s
                             .button(ui, locale.t(Key::CloseTabConfirm), ButtonKind::Danger)
                             .primary();
+                    }
+                    ConfirmKind::PauseAutoanalyze { .. } => {
+                        let _ =
+                            s.button(ui, locale.t(Key::ConfirmYes), ButtonKind::Primary).primary();
                     }
                     ConfirmKind::CloseTabDirty { .. } => {
                         // Правая сторона футера кладёт справа налево:
@@ -224,6 +237,44 @@ mod tests {
         let _ = ConfirmKind::ExitApp;
         let _ = ConfirmKind::CloseTab { image_id: 1 };
         let _ = ConfirmKind::CloseTabDirty { image_id: 1 };
+        let _ = ConfirmKind::PauseAutoanalyze { image_id: 1 };
+    }
+
+    /// STR-UI: пауза — «Приостановить автоанализ?» с «Да» / «Отмена»;
+    /// Enter — да, Esc — отмена, клик по «Отмене» — отмена.
+    #[test]
+    fn the_pause_dialog_confirms_on_enter_and_cancels_on_escape_or_cancel() {
+        let kind = ConfirmKind::PauseAutoanalyze { image_id: 4 };
+        let ctx = ctx();
+        let mut s = ConfirmState::default();
+        s.open(kind);
+        let _ = frame(&ctx, &mut s, vec![], 0.0);
+        let (chosen, shapes) = frame(&ctx, &mut s, vec![], 1.0);
+        let painted = texts(&shapes);
+        for key in [Key::PauseConfirmTitle, Key::ConfirmYes, Key::ConfirmCancel] {
+            let t = Locale::Ru.t(key);
+            assert!(painted.iter().any(|p| p == t), "{t:?} painted: {painted:?}");
+        }
+        assert_eq!(Locale::Ru.t(Key::PauseConfirmTitle), "Приостановить автоанализ?");
+        assert!(chosen.is_none());
+        let (chosen, _) = frame(&ctx, &mut s, vec![key(egui::Key::Enter)], 2.0);
+        assert_eq!(chosen, Some((kind, ConfirmChoice::Confirm)), "Enter confirms");
+        assert!(!s.open);
+
+        let ctx = self::ctx();
+        let mut s = ConfirmState::default();
+        s.open(kind);
+        let _ = frame(&ctx, &mut s, vec![], 0.0);
+        let (chosen, _) = frame(&ctx, &mut s, vec![key(egui::Key::Escape)], 1.0);
+        assert!(chosen.is_none() && !s.open, "Esc cancels");
+
+        let mut s = ConfirmState::default();
+        s.open(kind);
+        let _ = frame(&ctx, &mut s, vec![], 3.0);
+        let (_, shapes) = frame(&ctx, &mut s, vec![], 4.0);
+        let cancel = centre_of(&shapes, Locale::Ru.t(Key::ConfirmCancel));
+        assert_eq!(click(&ctx, &mut s, cancel, 5.0), None, "Cancel does not pause");
+        assert!(!s.open);
     }
 
     #[test]

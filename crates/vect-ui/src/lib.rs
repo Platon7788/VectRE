@@ -46,6 +46,7 @@ mod settings;
 mod shell;
 mod sound;
 mod status_bar;
+mod strings_window;
 mod theme;
 mod tiles;
 mod toast;
