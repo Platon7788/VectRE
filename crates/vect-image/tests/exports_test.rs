@@ -97,10 +97,13 @@ fn an_export_directory_too_small_to_be_one_is_named_in_diagnostics_not_fatal() {
 }
 
 /// F12 (rdex 12): таблицы имён и ординалов экспорта, уходящие в заполнение
-/// нулями, rdex читает до нулей, а дальше считает (заметка `PE1014`; дверь с
-/// заметками — не в фасаде, VectRE её не видит); ни экспорт, ни имя от этого
-/// не меняются (у слотов в нулях имя по указателю 0 — `MZ`, как читает
-/// хост). VectRE отдаёт ровно то, что читает фасад, и не падает.
+/// нулями, rdex читает до нулей, а дальше считает (заметка `PE1014`); у
+/// слотов в нулях имя по указателю 0 — `MZ`, как читает хост. VectRE отдаёт
+/// ровно то, что читает фасад, и не падает.
+///
+/// F14 (rdex 14, R25 item 3): `MZ` падает на слот 0 вторым именем — прежде
+/// оставалось последнее (`MZ`) и терялось `parse_header`; теперь главное —
+/// `parse_header`, `MZ` — псевдоним, а `PE1014` виден в диагностике.
 #[test]
 fn export_names_in_zero_fill_are_what_rdex_reads() {
     let mut file =
@@ -113,4 +116,62 @@ fn export_names_in_zero_fill_are_what_rdex_reads() {
     let rdex_exports = rdex::facts::read_pe_exports_typed(&pe).expect("exports read");
     let image = Image::open(&file).expect("the image opens");
     assert_eq!(image.exports_slice().len(), rdex_exports.len());
+    let first = &image.exports_slice()[0];
+    assert_eq!(first.names().collect::<Vec<_>>(), rdex_exports[0].names().collect::<Vec<_>>());
+    assert_eq!(first.name, "parse_header", "the name before the zero fill stays primary");
+    assert!(first.is_named("MZ"), "{:?}", first.aliases);
+    let diag = image.diagnostics();
+    assert!(diag.iter().any(|d| d.starts_with("export directory: PE1014: ")), "{diag:?}");
+}
+
+/// F14 (rdex 14): две записи таблицы имён на один слот — один экспорт:
+/// главное имя — первое в порядке таблицы, остальные — псевдонимы;
+/// `names()` / `is_named` видят все. Прежде rdex оставлял последнее имя и
+/// терял остальные.
+#[test]
+fn a_slot_named_twice_is_one_export_with_its_first_name_and_an_alias() {
+    let file = pe_fixture::x64()
+        .with_exports(vec![Export::code("Alpha", 0x1000), Export::code("other", 0x1040)])
+        .with_export_alias(0, "Beta")
+        .build();
+    let image = Image::open(&file).expect("valid fixture");
+    let base = image.base();
+    let exports = image.exports_slice();
+    assert_eq!(exports.len(), 2, "one export a slot, not a name");
+    assert_eq!(exports[0].name, "Alpha", "the first name in table order");
+    assert_eq!(exports[0].aliases, vec!["Beta".to_string()]);
+    assert_eq!(exports[0].addr, base + 0x1000);
+    assert_eq!(exports[0].names().collect::<Vec<_>>(), vec!["Alpha", "Beta"]);
+    assert!(exports[0].is_named("Beta") && exports[0].is_named("Alpha"));
+    assert!(exports[1].aliases.is_empty());
+    assert!(!exports[1].is_named("Beta"));
+    assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
+    // Столько же имён, сколько у rdex.
+    let pe = rdex::facts::PeImage::load(&file).expect("valid fixture");
+    let rdex_exports = rdex::facts::read_pe_exports_typed(&pe).expect("exports read");
+    assert_eq!(rdex_exports[0].names().collect::<Vec<_>>(), vec!["Alpha", "Beta"]);
+}
+
+/// F14: заметки обхода экспорта — в `Image::diagnostics`, с кодом rdex, в
+/// формате заметок релокаций (F12b): запись таблицы имён, повторяющая
+/// предыдущую (тот же указатель, тот же ординал), — `PE1016`, псевдонимом
+/// не становится.
+#[test]
+fn a_repeated_name_entry_is_a_pe1016_line_in_diagnostics() {
+    let file = pe_fixture::x64()
+        .with_exports(vec![Export::code("Alpha", 0x1000), Export::code("other", 0x1040)])
+        .with_export_name_repeats(2)
+        .build();
+    let image = Image::open(&file).expect("valid fixture");
+    let exports = image.exports_slice();
+    assert_eq!(exports[0].name, "Alpha");
+    assert!(exports[0].aliases.is_empty(), "a repeat is no alias: {:?}", exports[0].aliases);
+    assert_eq!(exports[1].name, "other");
+    let pe = rdex::facts::PeImage::load(&file).expect("valid fixture");
+    let (_, notes) = rdex::facts::read_pe_exports_with_notes_typed(&pe).expect("exports read");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].code(), "PE1016");
+    let expected = format!("export directory: {}", notes[0]);
+    assert!(expected.starts_with("export directory: PE1016: "), "{expected}");
+    assert_eq!(image.diagnostics(), [expected]);
 }

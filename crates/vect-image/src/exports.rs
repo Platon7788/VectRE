@@ -1,4 +1,4 @@
-//! Экспорты **модулей дампа** — через `rdex::read_pe_exports_from_memory`.
+//! Экспорты **модулей дампа** — через `rdex::read_pe_exports_from_memory_with_notes_typed`.
 //!
 //! Своего парсера здесь больше нет (handoff §1.4, item 1): rdex читает
 //! директорию по отображённым заголовкам, держит потолки
@@ -7,41 +7,30 @@
 //! на враждебном `0xFFFFFFFF` это были гигабайтные резервы и 10⁸ пустых
 //! итераций. Экспорты PE-файла читает rdex (`directories`).
 
-use rdex::facts::{MemoryTrait, PeExportTarget, read_pe_exports_from_memory};
+use rdex::facts::{MemoryTrait, read_pe_exports_from_memory_with_notes_typed};
 
-use crate::directories::{ExportedSymbol, Read};
+use crate::directories::{ExportedSymbol, Read, export_note_lines};
 
 /// Экспорты одного модуля дампа, у которого захвачена заголовочная страница.
 /// Форвардеры и слоты с RVA 0 — не код, пропускаются; безымянный слот —
-/// `ord_N`. Отказ rdex — одна строка, с именем модуля.
+/// `ord_N`. Отказ rdex — одна строка, с именем модуля. Второе в ответе —
+/// заметки обхода (F14), строкой каждая, с именем модуля.
 pub(crate) fn exports_of_dump_module(
     memory: &dyn MemoryTrait,
     name: &str,
     base: u64,
-) -> Read<ExportedSymbol> {
-    let raw = match read_pe_exports_from_memory(memory, base) {
-        Ok(raw) => raw,
+) -> (Read<ExportedSymbol>, Vec<String>) {
+    let (raw, notes) = match read_pe_exports_from_memory_with_notes_typed(memory, base) {
+        Ok(pair) => pair,
         Err(e) => {
-            return Read {
+            let read = Read {
                 items: Vec::new(),
                 refused: Some(format!("export directory of {name} at {base:#x}: {e:#}")),
             };
+            return (read, Vec::new());
         }
     };
-    let items = raw
-        .into_iter()
-        .filter_map(|e| {
-            let PeExportTarget::Address { rva } = e.target else {
-                return None;
-            };
-            if rva == 0 {
-                return None;
-            }
-            // checked: база модуля — из дампа и ничем не ограничена.
-            let addr = base.checked_add(u64::from(rva))?;
-            let name = e.name.unwrap_or_else(|| format!("ord_{}", e.ordinal));
-            Some(ExportedSymbol { name, addr, ordinal: e.ordinal })
-        })
-        .collect();
-    Read { items, refused: None }
+    let items = raw.iter().filter_map(|e| ExportedSymbol::of_rdex(base, e)).collect();
+    let notes = export_note_lines(&notes, &format!("export directory of {name} at {base:#x}"));
+    (Read { items, refused: None }, notes)
 }

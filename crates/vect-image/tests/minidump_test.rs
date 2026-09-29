@@ -239,8 +239,13 @@ fn dump_of_module_with_exports(patch: impl FnOnce(&mut [u8])) -> DumpFile {
             pe_fixture::Export::code("free_header", 0x1040),
         ])
         .build();
+    dump_of_module(&pe_file, patch)
+}
+
+/// Дамп с одним отображённым модулем — файлом `pe_file`, отображённым rdex.
+fn dump_of_module(pe_file: &[u8], patch: impl FnOnce(&mut [u8])) -> DumpFile {
     let mut mapped =
-        rdex::facts::PeImage::load(&pe_file).expect("fixture is a PE").image().to_flat();
+        rdex::facts::PeImage::load(pe_file).expect("fixture is a PE").image().to_flat();
     patch(&mut mapped);
     let base = pe_fixture::PREFERRED_BASE_64;
     let dump = minidump_with_mapped_bytes(
@@ -268,6 +273,32 @@ fn a_dump_module_exports_are_read_through_rdex() {
         ]
     );
     assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
+}
+
+/// F14 (rdex 14): у модуля дампа — те же правила, что у файла: слот с двумя
+/// именами — одно главное (первое по таблице) и псевдоним, а заметка обхода
+/// (`PE1016`, повтор записи таблицы имён) — строкой в диагностике, с именем
+/// модуля и кодом.
+#[test]
+fn a_dump_module_keeps_every_name_of_a_slot_and_shows_its_export_notes() {
+    let pe_file = pe_fixture::x64()
+        .with_exports(vec![
+            pe_fixture::Export::code("Alpha", 0x1000),
+            pe_fixture::Export::code("other", 0x1040),
+        ])
+        .with_export_alias(0, "Beta")
+        .with_export_name_repeats(1)
+        .build();
+    let file = dump_of_module(&pe_file, |_| {});
+    let image = Image::open_path(&file.0).expect("rdex must accept this dump");
+    let first = &image.exports_slice()[0];
+    assert_eq!(first.name, "Alpha");
+    assert_eq!(first.aliases, vec!["Beta".to_string()]);
+    let base = pe_fixture::PREFERRED_BASE_64;
+    let diag = image.diagnostics();
+    let prefix = format!(r"export directory of C:\mapped.dll at {base:#x}: PE1016: ");
+    assert_eq!(diag.iter().filter(|d| d.starts_with(&prefix)).count(), 1, "{diag:?}");
+    assert_eq!(diag.len(), 1, "{diag:?}");
 }
 
 /// IMG-1: `NumberOfFunctions = 0xFFFFFFFF` в модуле дампа. Прежний reader

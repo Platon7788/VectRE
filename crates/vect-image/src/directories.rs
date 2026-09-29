@@ -6,19 +6,56 @@
 //! не было бы (handoff §2).
 
 use rdex::facts::{
-    Diagnostics, ImportNote, MemoryTrait, ParsedImage, PeExceptionError, PeExport, PeExportTarget,
-    PeExportsError, PeImage, PeImport, PeImportsError, PeRuntimeFunction, chain_parent,
-    read_pe_delay_imports_with_diagnostics, read_pe_exception_directory_from_memory,
-    read_pe_exception_directory_typed, read_pe_exports_typed, read_pe_imports_with_notes_typed,
+    Diagnostics, ImportNote, LoadNote, MemoryTrait, ParsedImage, PeExceptionError, PeExport,
+    PeExportTarget, PeExportsError, PeImage, PeImport, PeImportsError, PeRuntimeFunction,
+    chain_parent, read_pe_delay_imports_with_diagnostics, read_pe_exception_directory_from_memory,
+    read_pe_exception_directory_typed, read_pe_exports_with_notes_typed,
+    read_pe_imports_with_notes_typed,
 };
 
 /// Экспортированный символ: имя (или `ord_N`, если в Name Pointer Table
 /// записи нет), адрес и ординал (`Base` + индекс в AddressOfFunctions).
+///
+/// F14 (rdex 14): слот, названный несколькими записями таблицы имён, —
+/// один символ: `name` — первое имя в порядке таблицы (главное: им
+/// называется функция), `aliases` — остальные в том же порядке. Поиск по
+/// имени смотрит все ([`names`](Self::names)): `GetProcAddress` отвечает
+/// этим слотом на любое из них.
 #[derive(Debug, Clone)]
 pub struct ExportedSymbol {
     pub name: String,
+    /// Остальные имена слота; пусто у слота с одним именем и у безымянного.
+    pub aliases: Vec<String>,
     pub addr: u64,
     pub ordinal: u16,
+}
+
+impl ExportedSymbol {
+    /// Все имена слота: главное, затем псевдонимы в порядке таблицы.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.name.as_str()).chain(self.aliases.iter().map(String::as_str))
+    }
+
+    /// Назван ли слот этим именем (любым из [`names`](Self::names)).
+    #[must_use]
+    pub fn is_named(&self, name: &str) -> bool {
+        self.names().any(|n| n == name)
+    }
+
+    /// Символ из записи rdex с локальным адресом; форвардер и дыра
+    /// (RVA 0) — `None`. `base` — из файла или дампа, ничем не ограничена:
+    /// адрес через край адресного пространства — тоже `None`.
+    pub(crate) fn of_rdex(base: u64, e: &PeExport) -> Option<Self> {
+        let PeExportTarget::Address { rva } = e.target else {
+            return None;
+        };
+        if rva == 0 {
+            return None;
+        }
+        let addr = base.checked_add(u64::from(rva))?;
+        let name = e.name.clone().unwrap_or_else(|| format!("ord_{}", e.ordinal));
+        Some(ExportedSymbol { name, aliases: e.aliases.clone(), addr, ordinal: e.ordinal })
+    }
 }
 
 /// Что rdex прочитал — и одна строка, если отказал. Отказ не закрывает
@@ -44,6 +81,9 @@ impl<T> Read<T> {
 /// сам отказ уходит в [`ParsedImage`] как отказ, не как пустая таблица.
 pub(crate) struct PeDirectories {
     pub exports: Result<Vec<PeExport>, PeExportsError>,
+    /// Заметки обхода экспорта (`PE1004`…`PE1016`, F14). У отказа их нет:
+    /// типизированная дверь rdex отдаёт только отказ.
+    pub export_notes: Vec<LoadNote>,
     pub pdata: Result<Vec<PeRuntimeFunction>, PeExceptionError>,
     /// Обычные импорты с заметками. У файла, загруженного `PeImage::load`,
     /// заметок по документации rdex нет (они бывают у образа из памяти).
@@ -53,8 +93,13 @@ pub(crate) struct PeDirectories {
 
 impl PeDirectories {
     pub(crate) fn read(pe: &PeImage) -> Self {
+        let (exports, export_notes) = match read_pe_exports_with_notes_typed(pe) {
+            Ok((exports, notes)) => (Ok(exports), notes),
+            Err(e) => (Err(e), Vec::new()),
+        };
         Self {
-            exports: read_pe_exports_typed(pe),
+            exports,
+            export_notes,
             pdata: read_pe_exception_directory_typed(pe),
             imports: read_pe_imports_with_notes_typed(pe),
             delay_imports: read_pe_delay_imports_with_diagnostics(pe),
@@ -97,23 +142,18 @@ pub(crate) fn exports_of_pe(
         Ok(raw) => raw,
         Err(e) => return Read::refused(format!("export directory: {e}")),
     };
-    let mut items: Vec<ExportedSymbol> = raw
-        .iter()
-        .filter_map(|e| {
-            let PeExportTarget::Address { rva } = e.target else {
-                return None;
-            };
-            if rva == 0 {
-                return None;
-            }
-            // checked: база — из файла и ничем не ограничена.
-            let addr = base.checked_add(u64::from(rva))?;
-            let name = e.name.clone().unwrap_or_else(|| format!("ord_{}", e.ordinal));
-            Some(ExportedSymbol { name, addr, ordinal: e.ordinal })
-        })
-        .collect();
+    let mut items: Vec<ExportedSymbol> =
+        raw.iter().filter_map(|e| ExportedSymbol::of_rdex(base, e)).collect();
     items.sort_by_key(|s| s.ordinal);
     Read { items, refused: None }
+}
+
+/// F14: заметки обхода экспорта (`PE1004`…`PE1016` — всё, что rdex принял
+/// по правилу загрузчика) — строками `<who>: PE10xx: …` (`Display` rdex
+/// несёт код), как заметки релокаций (F12b), в порядке rdex, без выбора по
+/// коду.
+pub(crate) fn export_note_lines(notes: &[LoadNote], who: &str) -> Vec<String> {
+    notes.iter().map(|n| format!("{who}: {n}")).collect()
 }
 
 /// Границы функции, как их объявил компилятор (`RUNTIME_FUNCTION`).

@@ -41,7 +41,15 @@
 // (потребитель — стадия CS). Поднят с локального `main` remu64 (07bfd54b)
 // до публикации: `refs/facts/published` = 8307e8fb, там ещё 12
 // (проверено 2026-09-29).
-const _: () = assert!(rdex::facts::FACTS_VERSION == 13);
+// 14 (R25, breaking, F14): `PeExport { ordinal, name, aliases, target }`
+// `#[non_exhaustive]` — `name` первое имя слота в порядке таблицы имён (было
+// последнее), `aliases` — остальные, `names()`; двери экспорта с заметками
+// (`PE1004`…`PE1016`), `PeInspect::load_refusal`, заметка `PE0135`. Наше:
+// `ExportedSymbol::aliases`, поиск по всем именам слота, заметки экспорта в
+// `Image::diagnostics`, проба GUI — `load_refusal` вместо копии правила
+// загрузчика. Поднят с локального `main` remu64 (139f3a46) до публикации:
+// `refs/facts/published` = 07bfd54b, там ещё 13 (проверено 2026-09-29).
+const _: () = assert!(rdex::facts::FACTS_VERSION == 14);
 
 mod cancel;
 mod directories;

@@ -446,8 +446,10 @@ impl Image {
             if self.bytes_at(m.base, 2).as_deref() != Some(b"MZ") {
                 continue;
             }
-            let read = crate::exports::exports_of_dump_module(dump.memory(), &m.name, m.base);
+            let (read, notes) =
+                crate::exports::exports_of_dump_module(dump.memory(), &m.name, m.base);
             exports.extend(read.items);
+            diagnostics.extend(notes);
             diagnostics.extend(read.refused);
             let read = directories::bounds_of_dump_module(dump.memory(), &m.name, m.base);
             bounds.extend(read.items);
@@ -601,6 +603,7 @@ impl Image {
         let dirs = directories::PeDirectories::read(&pe);
         cancel.check()?;
         let exports = directories::exports_of_pe(&pe, &dirs.exports);
+        let export_notes = directories::export_note_lines(&dirs.export_notes, "export directory");
         let bounds = directories::bounds_of_pe(&pe, &dirs.pdata);
         // R1: читатели семян rdex берут директории из `dirs`, не читая их
         // снова. `parsed` занимает `pe` и `dirs` — живёт только в этом блоке:
@@ -621,6 +624,7 @@ impl Image {
             (seeds, ptr_seeds)
         };
         let imports = crate::imports::imports_of_pe(base, &dirs);
+        diagnostics.extend(export_notes);
         diagnostics.extend(exports.refused);
         diagnostics.extend(bounds.refused);
         diagnostics.extend(seeds.refused);

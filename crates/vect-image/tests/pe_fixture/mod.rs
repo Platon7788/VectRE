@@ -64,6 +64,13 @@ pub struct Fixture {
     text: Vec<u8>,
     pdata: Vec<RuntimeFunction>,
     exports: Vec<Export>,
+    /// F14: ещё имена слотов — `(индекс слота, имя)`: записи таблицы имён
+    /// с ординалом слота; таблица сортируется по имени, и из имён слота
+    /// главное у rdex 14 — первое по ней, остальные — псевдонимы.
+    export_aliases: Vec<(usize, &'static str)>,
+    /// F14: сколько раз повторить первую запись таблицы имён сразу за ней —
+    /// тот же указатель на имя и тот же ординал (`PE1016` у rdex 14).
+    export_name_repeats: usize,
     /// `IMAGE_OPTIONAL_HEADER.Subsystem`. Native (1) is a `.sys`, not a
     /// different format — [`Image::open`] must not refuse it.
     subsystem: u16,
@@ -80,6 +87,8 @@ pub fn x64() -> Fixture {
         text: vec![0xC3], // ret
         pdata: Vec::new(),
         exports: Vec::new(),
+        export_aliases: Vec::new(),
+        export_name_repeats: 0,
         subsystem: 3, // IMAGE_SUBSYSTEM_WINDOWS_CUI
         reloc_dir: None,
     }
@@ -94,6 +103,8 @@ pub fn x86() -> Fixture {
         text: vec![0xC3],
         pdata: Vec::new(),
         exports: Vec::new(),
+        export_aliases: Vec::new(),
+        export_name_repeats: 0,
         subsystem: 3,
         reloc_dir: None,
     }
@@ -108,6 +119,20 @@ impl Fixture {
 
     pub fn with_pdata(mut self, entries: Vec<RuntimeFunction>) -> Self {
         self.pdata = entries;
+        self
+    }
+
+    /// F14: ещё одно имя слоту `slot` (индекс в `with_exports`): запись
+    /// таблицы имён с тем же ординалом.
+    pub fn with_export_alias(mut self, slot: usize, name: &'static str) -> Self {
+        self.export_aliases.push((slot, name));
+        self
+    }
+
+    /// F14: первая (по имени) запись таблицы имён повторена `n` раз сразу
+    /// за собой.
+    pub fn with_export_name_repeats(mut self, n: usize) -> Self {
+        self.export_name_repeats = n;
         self
     }
 
@@ -275,7 +300,27 @@ impl Fixture {
     /// все слоты, `NumberOfNames` — только именованные.
     fn put_export_directory(&self, f: &mut [u8], at: usize) {
         let n_funcs = self.exports.len() as u32;
-        let n_names = self.exports.iter().filter(|e| !e.name.is_empty()).count() as u32;
+        // Записи таблицы имён по порядку: `(ординал-индекс, имя, повтор
+        // предыдущей)` — имена слотов, первая повторена, затем псевдонимы.
+        // Таблица отсортирована по имени (байтами), как у линкера и как её
+        // ищет `LdrpNameToOrdinal` (иначе rdex 14 пишет `PE1008`); ничьи —
+        // в порядке объявления.
+        let mut entries: Vec<(u16, &str, bool)> = Vec::new();
+        for (i, export) in self.exports.iter().enumerate() {
+            if !export.name.is_empty() {
+                entries.push((i as u16, export.name, false));
+            }
+        }
+        for &(slot, name) in &self.export_aliases {
+            entries.push((slot as u16, name, false));
+        }
+        entries.sort_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
+        if let Some(&(first_ordinal, first_name, _)) = entries.first() {
+            for _ in 0..self.export_name_repeats {
+                entries.insert(1, (first_ordinal, first_name, true));
+            }
+        }
+        let n_names = entries.len() as u32;
         let addr_rva = EDATA_RVA + 40;
         let names_rva = addr_rva + n_funcs * 4;
         let ordinals_rva = names_rva + n_names * 4;
@@ -296,23 +341,30 @@ impl Fixture {
         }
 
         let mut string_at = strings_rva;
-        let mut name_i = 0usize;
-        for (i, export) in self.exports.iter().enumerate() {
-            if export.name.is_empty() {
+        let mut last_name_at = strings_rva;
+        for (name_i, &(ordinal_index, name, repeat)) in entries.iter().enumerate() {
+            let name_off = at + (names_rva - EDATA_RVA) as usize + name_i * 4;
+            let ord_off = at + (ordinals_rva - EDATA_RVA) as usize + name_i * 2;
+            write16(f, ord_off, ordinal_index);
+            if repeat {
+                write32(f, name_off, last_name_at);
                 continue;
             }
-            let name_off = at + (names_rva - EDATA_RVA) as usize + name_i * 4;
             write32(f, name_off, string_at);
+            last_name_at = string_at;
 
-            let ord_off = at + (ordinals_rva - EDATA_RVA) as usize + name_i * 2;
-            write16(f, ord_off, i as u16);
-
-            let bytes = export.name.as_bytes();
+            let bytes = name.as_bytes();
             let dst = at + (string_at - EDATA_RVA) as usize;
             f[dst..dst + bytes.len()].copy_from_slice(bytes);
             string_at += bytes.len() as u32 + 1;
-            name_i += 1;
         }
+
+        // `Name` — имя DLL (без него rdex 14 пишет `PE1005`).
+        let dll_name = b"fixture.dll";
+        write32(f, at + 12, string_at);
+        let dst = at + (string_at - EDATA_RVA) as usize;
+        f[dst..dst + dll_name.len()].copy_from_slice(dll_name);
+        string_at += dll_name.len() as u32 + 1;
 
         // Строки форвардеров лежат внутри директории (`[EDATA_RVA, EDATA_RVA +
         // FILE_ALIGNMENT)`): именно по этому признаку загрузчик отличает
