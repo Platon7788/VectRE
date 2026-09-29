@@ -27,6 +27,30 @@ pub fn pointer_relocations(db: &dyn Db, img: ImageInput) -> vect_image::PointerR
     crate::cancel::rdex(db, |cancel| img.parsed(db).pointer_relocations(cancel))
 }
 
+/// Диагностика образа, которую видит пользователь (баннер листинга):
+/// [`vect_image::Image::diagnostics`] открытия и, у дампа, что сказал обход
+/// цепочки релокаций каждого модуля — строки [`pointer_relocations`]
+/// `refused` (`relocation directory of <модуль> at <база>: PE1001: …`,
+/// срез у потолка `PE0134`, отказ — все, как есть, без выбора по коду; F26).
+///
+/// Почему здесь, а не при открытии: модуль дампа обходится над
+/// `PeImage::from_mapped_memory_with` — чтением всех его страниц (у
+/// msedge.dll — треть гигабайта, 274 мс), а обход одной директории дал бы
+/// другой потолок записей, не тот, по которому режутся слоты. Этот обход и
+/// так делает первый чанк листинга (`pointer_relocations` — для строк
+/// данных) раньше баннера, так что ответ здесь — из memo, без второго
+/// обхода. У PE те же строки уже в `Image::diagnostics` (F12b), и второй
+/// раз они не добавляются. Отмена — как у `pointer_relocations`.
+#[salsa::tracked(returns(ref))]
+pub fn image_diagnostics(db: &dyn Db, img: ImageInput) -> Vec<String> {
+    let image = img.parsed(db);
+    let mut out = image.diagnostics().to_vec();
+    if image.is_dump() {
+        out.extend(pointer_relocations(db, img).refused.iter().cloned());
+    }
+    out
+}
+
 /// Места base relocations внутри кода, по возрастанию адреса
 /// ([`vect_image::Image::code_relocations`]): по ним отпечаток функции
 /// ([`crate::fingerprints`]) маскирует абсолютные адреса в инструкциях.

@@ -2490,7 +2490,13 @@ fn build_banner_lines(slot: &Opened) -> Vec<Line> {
     if let Some(meta) = parsed.dump_meta() {
         push_dump_meta(&mut texts, meta);
     }
-    let diags = parsed.diagnostics();
+    // F26: у дампа — и заметки обхода релокаций его модулей (лениво, в
+    // `pointer_relocations`, который чанк уже спросил раньше баннера). При
+    // открытии их ещё нет, и тост открытия их не видел — в консоль здесь.
+    let diags = vect_db::image_diagnostics(&slot.db, slot.img);
+    for d in &diags[parsed.diagnostics().len().min(diags.len())..] {
+        tracing::warn!(image = %slot.path, "{d}");
+    }
     if diags.is_empty() {
         texts.push("Diagnostics     : (none)".to_string());
     } else {

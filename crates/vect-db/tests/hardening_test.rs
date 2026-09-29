@@ -290,3 +290,41 @@ fn unwind_infos_from_the_rdex_table_match_the_pdata_section_scan() {
         assert_eq!(vect_db::unwind_infos(&db, img), &want, "{name}");
     }
 }
+
+/// F26: модули дампа обходятся лениво (`pointer_relocations`), и заметок их
+/// цепочки релокаций в `Image::diagnostics` открытия нет; их несёт
+/// `image_diagnostics` — то, что показывает баннер листинга, — с модулем,
+/// базой и кодом, после строк открытия. У PE строки уже в диагностике
+/// открытия (F12b), и дважды они не попадают.
+#[test]
+fn a_dump_modules_relocation_walk_notes_reach_the_image_diagnostics() {
+    let base = pe_fixture::PREFERRED_BASE_64;
+    let mut mapped = mapped_module(base, vec![0xC3], Vec::new());
+    let dir = pe_fixture::EDATA_RVA as usize + 0x100;
+    // IMAGE_DIRECTORY_ENTRY_BASERELOC: e_lfanew 0x80, optional header —
+    // 0x98, DataDirectory — +0x70, запись 5.
+    pe_fixture::write32(&mut mapped, 0x108 + 5 * 8, dir as u32);
+    pe_fixture::write32(&mut mapped, 0x108 + 5 * 8 + 4, 0xE);
+    pe_fixture::write32(&mut mapped, dir, pe_fixture::PDATA_RVA);
+    // SizeOfBlock 0xE — не кратно четырём: `PE1001`, загрузчик блок берёт.
+    pe_fixture::write32(&mut mapped, dir + 4, 0xE);
+    pe_fixture::write16(&mut mapped, dir + 8, (0xA << 12) | 0x10); // DIR64
+    let bytes = minidump::minidump_with_modules(
+        &[(base, &mapped)],
+        &[(base, pe_fixture::SIZE_OF_IMAGE, r"C:\walked.dll")],
+    );
+    let dump = minidump::DumpFile::write(&bytes);
+    let (db, img) = vect_db::open_path(&dump.0).expect("open dump");
+    assert!(img.parsed(&db).diagnostics().is_empty(), "{:?}", img.parsed(&db).diagnostics());
+    let shown = vect_db::image_diagnostics(&db, img);
+    let head = format!("relocation directory of walked.dll at {base:#x}: PE1001: ");
+    assert!(matches!(&shown[..], [line] if line.starts_with(&head)), "{shown:?}");
+    assert_eq!(
+        vect_db::pointer_relocations(&db, img).sites,
+        [base + u64::from(pe_fixture::PDATA_RVA) + 0x10]
+    );
+
+    let file = pe_fixture::x64().build();
+    let (db, img) = vect_db::open(&file).expect("valid PE");
+    assert_eq!(vect_db::image_diagnostics(&db, img), img.parsed(&db).diagnostics());
+}

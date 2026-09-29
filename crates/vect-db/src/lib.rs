@@ -156,8 +156,8 @@ pub use fingerprint_query::{FunctionFingerprint, fingerprints};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use layout_query::{
     LayoutItem, LayoutItems, LayoutKind, ModuleBase, SectionSpan, code_relocations,
-    data_pointer_refs, layout_near, module_base_of, module_layout, module_rva_refs,
-    pointer_relocations, rva_refs_near, section_at, section_index, unwind_infos,
+    data_pointer_refs, image_diagnostics, layout_near, module_base_of, module_layout,
+    module_rva_refs, pointer_relocations, rva_refs_near, section_at, section_index, unwind_infos,
 };
 pub use listing_query::{Insn, Listing, ListingBlock, listing, listing_in};
 pub use names_query::{
