@@ -1469,3 +1469,75 @@ tests-cli 89 с, deny) — этим закрыты и недобранные п�
 следующая отдельная пачка (F14); в ней же разобрать ответы R25
 (`PeInspect` отдаёт отказ загрузчика → убрать наш дубль правила в пробе;
 двери заметок экспорта в фасаде → `PE1014`; `PeExport` со всеми именами).
+
+## F14 — фасад rdex 14 (R25, breaking), сделано 2026-09-29, ветка `stage-f14`
+
+rdex task R25 (`139f3a46`, `FACTS_VERSION` 14, breaking): ответы на наши
+R25.1–R25.3 (и R26.2). Пин поднят с локального `main` до публикации
+(`refs/facts/published` = `07bfd54b`, там 13). Коммиты `b93f084`, `56897b9`,
+`8ed03d9`, `885951a`, `91b29ff`, `25c1d3d` + документы.
+
+**(1) Все имена слота экспорта.** `PeExport { ordinal, name, aliases, target }`:
+`name` — первое имя по таблице имён (было последнее), `aliases` — остальные.
+- `vect_image::ExportedSymbol` — поле `aliases`, `names()`, `is_named()`;
+  общий `ExportedSymbol::of_rdex` у файла и модуля дампа. Функция называется
+  главным именем (`export_names`: VA → имя — без изменений).
+- По имени ищут все имена слота: `vect_db::search` (режим name — CLI
+  `vectre search` и MCP `search`), `Ctrl+G` листинга (`DataNames` — все
+  имена всех экспортов), переход по `mod!name` из C/листинга
+  (`ViewState::resolve_import`: строки функций, иначе любое имя экспорта
+  вкладки модуля; `DataNames` переехали из `App` в `ViewState`, чистятся
+  `forget_image`). Связывание импортов модулей дампа — внутри rdex
+  (`rebuild_imports_from_memory` над `PeExport` — по `names()` у rdex).
+  `HandlerNames` и `fold_names` — VA → имя, главного достаточно.
+- Показ псевдонимов: MCP `exports` — поле `aliases` (нет — поля нет,
+  ответы образов без псевдонимов прежние; `docs/mcp.md`, `contract_test` со
+  слотом с псевдонимом), текст ` (aliases: …)`; окно Экспортов GUI —
+  `Alpha = Beta`, фильтр — и по псевдонимам, сортировка — по главному.
+  Строки таблицы Функций — только главное имя (без поля на строку).
+- `Debug` у `ExportedSymbol` пишет `aliases` только непустым: запись слота
+  с одним именем та же, что до F14, и отпечатки (`rdex_parity`,
+  `discovery_facts`) сдвигаются только там, где псевдонимы правда есть.
+- Фикстуры PE (`vect-image`, копия в `vect-db`): таблица имён теперь
+  отсортирована и у директории есть `Name` (как у линкера) — иначе rdex 14
+  писал `PE1008`/`PE1005`, и тесты «диагностика пуста» падали; умеют
+  назвать слот дважды (`with_export_alias`) и повторить запись
+  (`with_export_name_repeats`). Семя фаззинга `module_with_exports.dmp`
+  пересобрано из новой фикстуры.
+- Тесты: слот `Alpha`+`Beta` — `exports_test`, `minidump_test` (модуль
+  дампа), `search_name_test`, MCP `tools_test` (exports / function / search
+  по обоим именам), `contract_test`, GUI: слот воркера (имя строки, имена
+  `Ctrl+G`, строка каталога), `Ctrl+G`, `click_import` по псевдониму, ячейка
+  и фильтр Экспортов. Фикстура R25 п. 3 (`NumberOfNames` в нули): главное
+  `parse_header`, `MZ` — псевдоним, `PE1014` в диагностике.
+
+**(2) Заметки обхода экспорта** — `read_pe_exports_with_notes_typed` /
+`read_pe_exports_from_memory_with_notes_typed`; строками в
+`Image::diagnostics`: `export directory: PE10xx: …` (файл) и `export
+directory of <модуль> at <база>: PE10xx: …` (модуль дампа), в порядке rdex,
+без выбора по коду — как релокации F12b. У отказа заметок нет (типизированная
+дверь отдаёт только отказ). `PE0135` — заметка `load_lenient`; файлы VectRE
+грузит строго (такой файл — отказ `PE0002`), модули дампа — не через
+`PeImage`, так что `PE0135` к нам не приходит.
+
+**(3) Проба образца** (`vect-ui/src/sample_probe.rs`): копия правила F12
+удалена, `if let Some(refusal) = info.load_refusal() { Err("not a usable PE
+image: {refusal}") }` — префикс и предложение те же, что у ошибки открытия.
+Голова пробы читается до `max(конец таблицы секций, SizeOfHeaders)` (до 4
+шагов, предел `HEAD_LIMIT` 16 МиБ: `SizeOfHeaders` за ним — отказ пробы как
+«обрезан внутри заголовков», полное открытие разберёт файл само). Тест: проба
+и загрузчик на `cond-x64-Od` как есть и с тремя правками (конец за 2^64,
+`SizeOfHeaders` 0x1400, `SectionAlignment` 0x200) — одинаковый `Ok` или одно
+предложение; без чтения до `SizeOfHeaders` проба сказала бы «truncated»
+(проверено откатом); тест тоста F12 сравнивает текст целиком.
+
+Первое имя вместо последнего: у настоящих образов System32 двух имён на слот
+нет (rdex, `dumpbin`), эталоны не сдвинулись — `rdex_parity` (отпечатки
+экспортов и диагностики) совпал с эталоном без перезаписи: ни псевдонимов, ни
+заметок экспорта у образов корпуса, System32 и дампов-семян.
+
+Ворота release по одному: `rdex_parity` (127 с), `corpus_gate` (190 с),
+`mirror_test` (407 с), `incremental_gate` (175 с), `gui_mirror_test` (592 с)
+— PASS, эталоны и пороги не тронуты. clippy `--workspace --all-targets
+-D warnings`, `cargo fmt --check` — чисто; `cargo xtask check` — PASS целиком (fmt, clippy, tests 585 с, tests-db 307 с, tests-lift, tests-mcp 276 с, tests-cli 55 с, deny).
+`target/release` очищен после ворот (37 → 28 ГБ), `target/debug` — после `check` (57 ГБ, над потолком 40).

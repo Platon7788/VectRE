@@ -30,7 +30,7 @@
 | R8 | done (task R8) | в коде: `Cancel` во всех `_with`-дверях; без двери — `rebuild_imports_from_memory*`, `thread_stacks_all` (повтор ниже) |
 | R9 | in progress — T0, T1 merged; T2 pending review | ждём T3c–T5 для стадии CS (приоритет ниже) |
 | R10 | queued — order pending owner | **закрыть**: демангл один — `rdex::demangle` через фасад (R18); у VectRE своего нет (ниже) |
-| R11 | done (task R11) | в коде: ограда `rdex_facade_only`, пин `FACTS_VERSION == 13` (F13, 2026-09-29: блок 13 DEMANGLE-SIG, additive, поднят с локального `main` 07bfd54b до публикации; `refs/facts/published` = 8307e8fb — версия 12; до того F12 — блок 12 FUZZ-F1) |
+| R11 | done (task R11) | в коде: ограда `rdex_facade_only`, пин `FACTS_VERSION == 14` (F14, 2026-09-29: блок 14 R25, breaking, поднят с локального `main` 139f3a46 до публикации; `refs/facts/published` = 07bfd54b — версия 13; до того F13 — блок 13 DEMANGLE-SIG, F12 — блок 12 FUZZ-F1) |
 | R12 | answered (task DEPS) | — |
 | R13 | done, awaiting review (task R13, rounds 1–3) | в коде: EXT-1 `99c1783` — `disjoint_functions` удалён, `PE0068` в диагностике |
 | R14 | done (FACADE2/3) | в коде (п. 1–4, 6); п. 5 `ImageSource` не нужен — дамп различаем по `DumpMeta` |
@@ -40,6 +40,8 @@
 | R18 | done (FACADE3) | в коде (RV-A), `rdex_gap.rs` удалён |
 | R19 | в реестре нет | не дошла; заменена **R19′** (ниже) |
 | R20 | в реестре нет | не дошла; **повтор** ниже |
+| R25 | done (task R25, facts 14) | в коде, F14: (1) проба GUI — `PeInspect::load_refusal` (`25c1d3d`), копия правила удалена; (2) заметки экспорта в `Image::diagnostics` (`b93f084`); (3) `PeExport::aliases` / `names()` — поиск, `Ctrl+G`, переход по `mod!name`, MCP `exports` (`b93f084`…`91b29ff`) |
+| R26 | п. 2 done (= R25.2, facts 14); п. 1, 3 — нет в реестре на 139f3a46 | п. 2 в коде (F14, `b93f084`); п. 1, 3 ждём |
 | п. 19 (`module_image_from_disk`) | done (wave 6 task 8) | в коде: EXT-1 `5796b3e` — `memory_with_disk_images()` для дампов `MiniDumpNormal`; фасаду не хватает двух имён (**R24**) |
 | п. 48 (первый `resolve_address` `PeSymbolizer` не отменяется) | open — решение владельца | VectRE `PeSymbolizer` не зовёт; нам не мешает |
 
@@ -757,6 +759,26 @@ VectRE перешёл на `FACTS_VERSION == 12` (ветка `stage-f12`): `Imag
    (последнее?), и не нужен ли `PeExport` со всеми именами (алиасы)?
    Поведение не новое (FUZZ-F1 его не меняет) — вопрос, не жалоба.
 
+**Статус (2026-09-29, F14): закрыто целиком** — rdex task R25, фасад 14
+(`139f3a46`), VectRE ветка `stage-f14`.
+1. Проба зовёт `PeInspect::load_refusal()` и отвечает отказом загрузчика
+   (`not a usable PE image: <его предложение>`); своя копия правила
+   геометрии удалена. Голова пробы читается до `SizeOfHeaders` (не только
+   до конца таблицы секций). Тест: проба и загрузчик на `cond-x64-Od` как
+   есть и с тремя правками заголовка (конец за 2^64, `SizeOfHeaders`
+   0x1400, `SectionAlignment` 0x200) — одинаковый `Ok` или одно предложение.
+2. Экспорт читается `read_pe_exports_with_notes_typed` (модуль дампа —
+   `_from_memory_with_notes_typed`); заметки — строками
+   `export directory[ of <модуль> at <база>]: PE10xx: …` в
+   `Image::diagnostics`, как заметки релокаций (F12b). Тесты: `PE1016`
+   у файла и модуля дампа, `PE1014` у фикстуры п. 3.
+3. `ExportedSymbol { name, aliases, … }`, `names()`, `is_named()`:
+   функция называется главным (первым) именем; поиск по имени (`vect_db`
+   `search`, CLI/MCP), `Ctrl+G`, переход по `mod!name` из C/листинга — по
+   всем именам слота; MCP `exports` — поле `aliases`, окно Экспортов —
+   `Alpha = Beta`. Фикстура п. 3 теперь даёт `parse_header` главным и `MZ`
+   псевдонимом.
+
 ## R26. Заметки обхода релокаций и дыры вида с диска — F12b, 2026-09-29
 
 VectRE (ветка `stage-f12b`, rdex `8307e8fb`) кладёт все заметки обхода
@@ -785,6 +807,10 @@ VectRE (ветка `stage-f12b`, rdex `8307e8fb`) кладёт все замет
    с диска). Без этого обход отрезков у дампа с модулем без заголовков
    вставал на первой дыре. Просьба (additive, не срочно): вид отвечает
    `Absent`, когда знает, что байтов нет.
+
+**Статус (2026-09-29, F14):** п. 2 закрыт вместе с R25.2 (фасад 14,
+двери с заметками экспорта; в коде VectRE — см. статус R25). П. 1 и 3 —
+открыты.
 
 ## Приоритет R9 для CS
 
