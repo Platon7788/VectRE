@@ -116,3 +116,116 @@ fn stretch_at_on_the_dump_path() {
     eprintln!("{:<44} {:>12.3?}", "Image::module_types (types from memory)", types);
     eprintln!("{:<44} {:>12.3?}  ({n} stretches)", "Image::stretches over the module", strings);
 }
+
+/// F12: сколько байт образ PE держит после перехода на `SparseImage`
+/// (только байты файла) против прежнего плоского буфера (`SizeOfImage`):
+/// образы ворот памяти и крупные из System32. Разница — выигрыш по памяти
+/// на каждый открытый образ.
+#[test]
+#[ignore = "measurement: cargo xtask measure stretch_at_measure"]
+fn a_pe_image_holds_its_file_bytes_not_its_size_of_image() {
+    eprintln!("{:<14} {:>14} {:>14} {:>8}", "image", "SizeOfImage", "held", "saved");
+    for name in
+        ["kernel32.dll", "combase.dll", "shell32.dll", "ntdll.dll", "mshtml.dll", "d3d10warp.dll"]
+    {
+        let path = std::path::PathBuf::from(r"C:\Windows\System32").join(name);
+        let Ok(file) = std::fs::read(&path) else { continue };
+        let Ok(image) = Image::open(&file) else { continue };
+        let size = image.end() - image.base();
+        let held = image.bytes_present().expect("a PE") as u64;
+        eprintln!(
+            "{name:<14} {size:>14} {held:>14} {:>7.1}%",
+            100.0 * (size - held) as f64 / size as f64
+        );
+    }
+}
+
+/// Прежний скан строк — над плоским буфером секции (`to_flat`), копия
+/// правила `vect_db::strings`: ASCII-run и run пар `(печатный, 0)` длиной
+/// ≥ `MIN_LEN`. Эталон для сверки и замера.
+fn flat_strings(image: &Image, flat: &[u8]) -> Vec<(u64, bool, String)> {
+    let printable = |b: u8| (0x20..=0x7e).contains(&b);
+    let mut out = Vec::new();
+    for s in image.sections() {
+        let from = (s.start - image.base()) as usize;
+        let bytes = &flat[from..(s.end - image.base()) as usize];
+        let mut i = 0;
+        while i < bytes.len() {
+            if !printable(bytes[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && printable(bytes[i]) {
+                i += 1;
+            }
+            if i - start >= vect_db::MIN_LEN {
+                out.push((
+                    s.start + start as u64,
+                    false,
+                    String::from_utf8_lossy(&bytes[start..i]).into_owned(),
+                ));
+            }
+        }
+        let pair = |i: usize| i + 1 < bytes.len() && printable(bytes[i]) && bytes[i + 1] == 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            if !pair(i) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while pair(i) {
+                i += 2;
+            }
+            if (i - start) / 2 >= vect_db::MIN_LEN {
+                let text = bytes[start..i].iter().step_by(2).map(|&b| char::from(b)).collect();
+                out.push((s.start + start as u64, true, text));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// F12: скан строк отрезками (`Image::stretches`) против прежнего плоского
+/// — те же строки, и во сколько раз дольше (rdex мерил 1,08–1,29× для
+/// своего скана `chunks`).
+#[test]
+#[ignore = "measurement: cargo xtask measure stretch_at_measure"]
+fn strings_over_stretches_find_what_the_flat_scan_found() {
+    eprintln!("{:<14} {:>9} {:>12} {:>12} {:>7}", "image", "strings", "stretches", "flat", "ratio");
+    for name in ["kernel32.dll", "combase.dll", "shell32.dll", "mshtml.dll"] {
+        let path = std::path::PathBuf::from(r"C:\Windows\System32").join(name);
+        if !path.is_file() {
+            continue;
+        }
+        // Новый путь — запрос `strings` (скан отрезками), по свежей базе на
+        // прогон, лучший из трёх; старый — тот же скан над плоским буфером
+        // (`to_flat` — вне замера: прежний образ его уже держал).
+        let mut new = Duration::MAX;
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let (db, img) = vect_db::open_path(&path).expect("opens");
+            let t = Instant::now();
+            let found = vect_db::strings(&db, img);
+            new = new.min(t.elapsed());
+            got = found
+                .iter()
+                .map(|s| (s.addr, s.kind == vect_db::StringKind::Utf16, s.text.clone()))
+                .collect();
+        }
+        got.sort();
+        let image = Image::open(&std::fs::read(&path).unwrap()).unwrap();
+        let flat_bytes = image.pe().expect("a PE").image().to_flat();
+        let (flat, want) = best_of(3, || flat_strings(&image, &flat_bytes));
+        assert_eq!(got, want, "{name}: the same strings");
+        eprintln!(
+            "{name:<14} {:>9} {:>12.2?} {:>12.2?} {:>6.2}x",
+            want.len(),
+            new,
+            flat,
+            new.as_secs_f64() / flat.as_secs_f64()
+        );
+    }
+}
