@@ -95,3 +95,22 @@ fn an_export_directory_too_small_to_be_one_is_named_in_diagnostics_not_fatal() {
     assert!(diag.iter().any(|d| d.starts_with("export directory: ")), "{diag:?}");
     assert!(diag.iter().any(|d| d.contains("smaller than IMAGE_EXPORT_DIRECTORY")), "{diag:?}");
 }
+
+/// F12 (rdex 12): таблицы имён и ординалов экспорта, уходящие в заполнение
+/// нулями, rdex читает до нулей, а дальше считает (заметка `PE1014`; дверь с
+/// заметками — не в фасаде, VectRE её не видит); ни экспорт, ни имя от этого
+/// не меняются (у слотов в нулях имя по указателю 0 — `MZ`, как читает
+/// хост). VectRE отдаёт ровно то, что читает фасад, и не падает.
+#[test]
+fn export_names_in_zero_fill_are_what_rdex_reads() {
+    let mut file =
+        pe_fixture::x64().with_exports(vec![Export::code("parse_header", 0x1000)]).build();
+    // NumberOfNames: 0x300 — таблица имён (0xC00 байт) и ординалов выходят
+    // из 0x200 байт сырых данных `.edata` в её нули.
+    let edata_raw = 0x400 + 2 * 0x200;
+    pe_fixture::write32(&mut file, edata_raw + 24, 0x300);
+    let pe = rdex::facts::PeImage::load(&file).expect("valid fixture");
+    let rdex_exports = rdex::facts::read_pe_exports_typed(&pe).expect("exports read");
+    let image = Image::open(&file).expect("the image opens");
+    assert_eq!(image.exports_slice().len(), rdex_exports.len());
+}

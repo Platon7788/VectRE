@@ -47,3 +47,33 @@ fn code_relocations_are_the_executable_complement_of_pointer_relocations() {
     assert!(code.sites.iter().all(|&a| image.is_executable(a)), "every code site is in code");
     assert!(code.sites.iter().all(|a| data.sites.binary_search(a).is_err()), "disjoint");
 }
+
+/// F12 (rdex 12): блок релокаций, чьи записи уходят в заполнение нулями
+/// секции, rdex обходит, не перечисляя записи в нулях (`(ABSOLUTE, 0)`,
+/// no-op загрузчика), а считает их заметкой `PE1015`. Слоты указателей те
+/// же: два `DIR64` из сырых данных — и всё.
+#[test]
+fn relocation_entries_in_zero_fill_are_counted_and_the_sites_are_unchanged() {
+    use vect_image::Cancel;
+    // Директория — в `.edata` с 0x100: 0x100 байт сырых данных, дальше нули.
+    let dir_rva = pe_fixture::EDATA_RVA + 0x100;
+    let mut file = pe_fixture::x64().with_reloc_dir(dir_rva, 0x400).build();
+    let at = 0x400 + 2 * 0x200 + 0x100; // сырые данные `.edata` + 0x100
+    pe_fixture::write32(&mut file, at, pe_fixture::PDATA_RVA); // VirtualAddress
+    pe_fixture::write32(&mut file, at + 4, 0x400); // SizeOfBlock: 508 записей
+    pe_fixture::write16(&mut file, at + 8, (0xA << 12) | 0x10); // DIR64
+    pe_fixture::write16(&mut file, at + 10, (0xA << 12) | 0x18); // DIR64
+
+    let pe = rdex::facts::PeImage::load(&file).expect("the chain is the loader's");
+    let (blocks, notes) = rdex::facts::relocation_blocks_typed(&pe).expect("not refused");
+    assert_eq!(blocks.len(), 1);
+    assert!(blocks[0].entries.len() < (0x400 - 8) / 2, "zero-fill entries are not listed");
+    assert!(notes.iter().any(|n| n.code() == "PE1015"), "{notes:?}");
+
+    let image = Image::open(&file).expect("valid fixture");
+    let sites = image.pointer_relocations(&Cancel::none()).expect("not cancelled");
+    let base = image.base() + u64::from(pe_fixture::PDATA_RVA);
+    assert_eq!(sites.sites, vec![base + 0x10, base + 0x18]);
+    assert!(sites.refused.is_empty(), "{:?}", sites.refused);
+    assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
+}

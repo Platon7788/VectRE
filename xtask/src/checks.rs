@@ -281,6 +281,22 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // F12: `MemoryTrait::stretch_at` на пути дампа — A/B по памяти rdex и
+    // обёртке без него (`from_mapped_memory`, типы из памяти).
+    step(
+        "stretch_at_measure",
+        &[
+            "test",
+            "-p",
+            "vect-db",
+            "--release",
+            "--test",
+            "stretch_at_measure",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // PR-1: клики декомпиляции по combase под `prof-alloc` — удержанное и
     // churn по местам выделения (вход BD-11b/d).
     step(
