@@ -426,11 +426,18 @@ mod tests {
             vec![
                 ExportRow {
                     name: "DriverEntry".into(),
+                    aliases: Vec::new(),
                     addr: 0x1400_1000,
                     ordinal: 1,
                     is_entry: true,
                 },
-                ExportRow { name: "zzz".into(), addr: 0x1400_2000, ordinal: 2, is_entry: false },
+                ExportRow {
+                    name: "zzz".into(),
+                    aliases: Vec::new(),
+                    addr: 0x1400_2000,
+                    ordinal: 2,
+                    is_entry: false,
+                },
             ],
             // `rect` идёт в арене первым: по имени ↑ верхней строкой будет `point`.
             Ok(vec![

@@ -199,7 +199,11 @@ pub struct ImportRow {
 /// One PE export. `is_entry` marks the image entry point (`[main entry]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportRow {
+    /// Главное имя слота (первое по таблице имён, F14).
     pub name: String,
+    /// Остальные имена того же слота (`ExportedSymbol::aliases`, F14): в
+    /// колонке имени — через ` = `, фильтр находит строку и по ним.
+    pub aliases: Vec<String>,
     pub addr: u64,
     pub ordinal: u16,
     pub is_entry: bool,
@@ -505,6 +509,10 @@ pub enum ViewStatus {
 #[derive(Debug, Clone, Default)]
 pub struct ViewState {
     project_path: Option<PathBuf>,
+    /// Имена данных и экспортов образа (`Msg::DataNames`): `Ctrl+G`
+    /// листинга и переход по `mod!name` к экспорту другой вкладки по любому
+    /// имени слота (F14).
+    data_names: BTreeMap<u64, std::sync::Arc<crate::listing_source::DataNames>>,
     images: Vec<ImageTab>,
     current_tab: Option<u64>,
     functions: BTreeMap<u64, LoadState<Vec<FunctionRow>>>,
@@ -862,6 +870,7 @@ impl ViewState {
     /// здесь.
     pub fn forget_image(&mut self, image_id: u64) {
         self.functions.remove(&image_id);
+        self.data_names.remove(&image_id);
         self.current_rva.remove(&image_id);
         let lo = (image_id, 0u64);
         let hi = (image_id, u64::MAX);
@@ -1451,6 +1460,20 @@ impl ViewState {
         self.imports.get(&image_id)
     }
 
+    /// Ответ воркера `Msg::DataNames` для образа.
+    pub(crate) fn set_data_names(
+        &mut self,
+        image_id: u64,
+        names: std::sync::Arc<crate::listing_source::DataNames>,
+    ) {
+        self.data_names.insert(image_id, names);
+    }
+
+    /// Имена данных и экспортов образа; `None` — воркер ещё не ответил.
+    pub(crate) fn data_names_of(&self, image_id: u64) -> Option<&crate::listing_source::DataNames> {
+        self.data_names.get(&image_id).map(|n| &**n)
+    }
+
     pub fn exports_of(&self, image_id: u64) -> Option<&LoadState<Vec<ExportRow>>> {
         self.exports.get(&image_id)
     }
@@ -1926,13 +1949,21 @@ impl ViewState {
         snap.listing_insns.iter().find(|i| i.addr == addr).map(|i| i.text.clone())
     }
 
-    /// Только образы вида, не файловая система и не System32.
+    /// Только образы вида, не файловая система и не System32. Имя — строки
+    /// функций (главное имя экспорта, PDB, overlay…), а если там нет —
+    /// любое имя слота экспорта (F14: псевдоним, по которому
+    /// `GetProcAddress` отвечает тем же слотом) — функция по его адресу.
     fn resolve_import(&self, module: &str, symbol: &str) -> Option<(u64, u64)> {
         let image_id = self.images.iter().find(|img| image_file_matches(img, module))?.image_id;
         let LoadState::Ready(rows) = self.functions.get(&image_id)? else {
             return None;
         };
-        rows.iter().find(|row| symbol_matches(&row.name, symbol)).map(|row| (image_id, row.rva))
+        if let Some(row) = rows.iter().find(|row| symbol_matches(&row.name, symbol)) {
+            return Some((image_id, row.rva));
+        }
+        let addr = self.data_names.get(&image_id)?.export_named(symbol)?;
+        let i = rows.binary_search_by_key(&addr, |r| r.addr).ok()?;
+        Some((image_id, rows[i].rva))
     }
 
     pub fn highlighted_listing_addrs(&self) -> &[u64] {
@@ -2275,6 +2306,44 @@ mod tests {
             Some(LoadState::Ready(rows)) => rows,
             other => panic!("expected Ready rows, got {other:?}"),
         }
+    }
+
+    /// F14: `mod!name` с псевдонимом экспорта (второе имя слота) выбирает
+    /// функцию слота на вкладке модуля: строка функций знает главное имя,
+    /// псевдоним — из имён экспортов воркера (`Msg::DataNames`).
+    #[test]
+    fn click_import_by_an_export_alias_selects_the_slot_function() {
+        let base = 0x1400_0000;
+        let mut v = ViewState::new();
+        let mut bar = tab(2, base);
+        bar.name = "bar.dll".into();
+        bar.path = PathBuf::from("bar.dll");
+        v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base), bar]);
+        v.set_functions(
+            1,
+            vec![FunctionRow::folded(base + 0x1000, base, None, Some("main"))],
+            None,
+        );
+        v.set_functions(
+            2,
+            vec![
+                FunctionRow::folded(base + 0x1000, base, None, Some("DllMain")),
+                FunctionRow::folded(base + 0x2000, base, None, Some("Alpha")),
+            ],
+            None,
+        );
+        assert!(!v.click_import("bar.dll!Beta"), "no export names yet");
+        let names = crate::listing_source::DataNames::new(
+            Vec::new(),
+            vec![("Alpha".into(), base + 0x2000), ("Beta".into(), base + 0x2000)],
+        );
+        v.set_data_names(2, std::sync::Arc::new(names));
+        assert!(v.click_import("bar.dll!Beta"));
+        assert_eq!(v.current_tab(), Some(2));
+        assert_eq!(v.current_rva(), Some(0x2000));
+        assert_eq!(v.current_row().unwrap().name, "Alpha", "the row keeps the primary name");
+        v.forget_image(2);
+        assert!(v.data_names_of(2).is_none());
     }
 
     #[test]

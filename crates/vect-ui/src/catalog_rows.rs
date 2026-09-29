@@ -429,7 +429,13 @@ impl TableRow for ExportTableRow<'_> {
     fn cell(&self, col: usize, out: &mut String) {
         out.clear();
         match col {
-            EXP_COL_NAME => out.push_str(&self.row.name),
+            EXP_COL_NAME => {
+                out.push_str(&self.row.name);
+                for alias in &self.row.aliases {
+                    out.push_str(" = ");
+                    out.push_str(alias);
+                }
+            }
             EXP_COL_ADDR => {
                 let _ = write!(out, "{:0w$X}", self.row.addr, w = va_digits(self.bits));
             }
@@ -456,11 +462,12 @@ impl TableRow for ExportTableRow<'_> {
         }
     }
 
-    /// `needle` — уже нормализован: имя, hex адрес, ординал; у точки входа —
-    /// ещё и её подпись.
+    /// `needle` — уже нормализован: имя (любое имя слота, F14), hex адрес,
+    /// ординал; у точки входа — ещё и её подпись.
     fn matches(&self, needle: &str) -> bool {
         let r = self.row;
         filter_matches(&r.name, needle)
+            || r.aliases.iter().any(|a| filter_matches(a, needle))
             || hex_matches(r.addr, needle)
             || r.ordinal.to_string().contains(needle)
             || (r.is_entry && filter_matches(self.main_entry, needle))
@@ -508,7 +515,7 @@ mod tests {
     use crate::view::{ExportRow, LocalTypeKind, TypeRow};
 
     fn exp(name: &str, addr: u64, ordinal: u16, is_entry: bool) -> ExportRow {
-        ExportRow { name: name.into(), addr, ordinal, is_entry }
+        ExportRow { name: name.into(), aliases: Vec::new(), addr, ordinal, is_entry }
     }
 
     fn ty(id: u32, name: &str, size: u32) -> TypeRow {
@@ -806,6 +813,22 @@ mod tests {
         let low = [exp("f", 0x40_1000, 1, false)];
         let x86 = export_rows(&low, 32, Locale::Ru);
         assert_eq!(cell(&x86[0], EXP_COL_ADDR), "00401000");
+    }
+
+    /// F14: слот с несколькими именами — одна строка: главное имя, затем
+    /// псевдонимы через ` = `; фильтр находит строку и по псевдониму,
+    /// сортировка — по главному.
+    #[test]
+    fn an_export_row_shows_its_aliases_and_the_filter_finds_them() {
+        let mut aliased = exp("Alpha", 0x1_4000_1000, 1, false);
+        aliased.aliases = vec!["Beta".into(), "Gamma".into()];
+        let src = vec![aliased, exp("Zulu", 0x1_4000_2000, 2, false)];
+        let rows = export_rows(&src, 64, Locale::Ru);
+        assert_eq!(cell(&rows[0], EXP_COL_NAME), "Alpha = Beta = Gamma");
+        assert_eq!(cell(&rows[1], EXP_COL_NAME), "Zulu");
+        assert!(rows[0].matches("gamma"));
+        assert!(!rows[1].matches("gamma"));
+        assert_eq!(rows[0].compare(&rows[1], EXP_COL_NAME), Ordering::Less);
     }
 
     #[test]

@@ -29,23 +29,50 @@ pub(crate) type XrefCache = BTreeMap<u64, Xrefs>;
 /// `Ctrl+G`. Автоимена с адресом (`dword_X`, `off_X`, `loc_X`) сюда не
 /// входят: их адрес — в самом имени. Считает воркер (`Job::DataNames`) из
 /// тех же запросов, что и листинг, — имя в строке и имя в `Ctrl+G` одно.
+///
+/// F14: и **все имена экспортов** (`ExportedSymbol::names`: главное и
+/// псевдонимы слота) — `Ctrl+G` по псевдониму ведёт на адрес слота (строка
+/// функций знает только главное имя), а переход по `mod!name` из C и
+/// листинга ([`Self::export_named`]) связывает импорт с экспортом другой
+/// вкладки по любому его имени.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct DataNames {
     /// По имени (точно, с регистром), для двоичного поиска.
     by_name: Vec<(Box<str>, u64)>,
+    /// Имена экспортов (все имена каждого слота) → адрес, по имени.
+    exports: Vec<(Box<str>, u64)>,
 }
 
 impl DataNames {
-    pub(crate) fn new(mut pairs: Vec<(Box<str>, u64)>) -> Self {
-        pairs.sort_unstable();
-        pairs.dedup_by(|a, b| a.0 == b.0);
-        Self { by_name: pairs }
+    /// `pairs` — метки данных, `exports` — имена экспортов; одно имя у
+    /// нескольких адресов — меньший адрес.
+    pub(crate) fn new(pairs: Vec<(Box<str>, u64)>, exports: Vec<(Box<str>, u64)>) -> Self {
+        let sorted = |mut v: Vec<(Box<str>, u64)>| {
+            v.sort_unstable();
+            v.dedup_by(|a, b| a.0 == b.0);
+            v
+        };
+        let exports = sorted(exports);
+        let mut by_name = pairs;
+        by_name.extend(exports.iter().cloned());
+        Self { by_name: sorted(by_name), exports }
     }
 
     /// Адрес имени.
     pub(crate) fn lookup(&self, name: &str) -> Option<u64> {
         let i = self.by_name.binary_search_by(|(n, _)| (**n).cmp(name)).ok()?;
         Some(self.by_name[i].1)
+    }
+
+    /// Адрес экспорта с этим именем — любым именем слота; как у
+    /// `GetProcAddress` по имени в `mod!name` — сначала точно, иначе без
+    /// учёта регистра ASCII (как сверяет имена строк функций переход по
+    /// импорту).
+    pub(crate) fn export_named(&self, name: &str) -> Option<u64> {
+        if let Ok(i) = self.exports.binary_search_by(|(n, _)| (**n).cmp(name)) {
+            return Some(self.exports[i].1);
+        }
+        self.exports.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|&(_, a)| a)
     }
 }
 
@@ -494,5 +521,39 @@ mod tests {
         assert_eq!(src.resolve_symbol("nope"), None);
         assert_eq!(src.resolve_symbol("main+zz"), None);
         assert_eq!(src.resolve_symbol(""), None);
+    }
+
+    /// F14: `Ctrl+G` по псевдониму экспорта (второе имя слота) — адрес
+    /// слота; строка функций знает только главное имя. Имя строки функций
+    /// побеждает имя экспорта; переход по импорту находит слот по любому
+    /// имени, без учёта регистра, если точного нет.
+    #[test]
+    fn resolve_symbol_knows_every_name_of_an_export_slot() {
+        let d = doc();
+        let functions = [row("Alpha", 0x1_4000_1000)];
+        let cache = BTreeMap::new();
+        let names = DataNames::new(
+            vec![("aHello".into(), 0x1_4000_3000)],
+            vec![
+                ("Alpha".into(), 0x1_4000_1000),
+                ("Beta".into(), 0x1_4000_1000),
+                ("main".into(), 0x1_4000_1040),
+            ],
+        );
+        let src = DocSource {
+            doc: &d,
+            functions: &functions,
+            progress: None,
+            xrefs: &cache,
+            data_names: Some(&names),
+        };
+        assert_eq!(src.resolve_symbol("Beta"), Some(0x1_4000_1000));
+        assert_eq!(src.resolve_symbol("Beta+4"), Some(0x1_4000_1004));
+        assert_eq!(src.resolve_symbol("Alpha"), Some(0x1_4000_1000));
+        assert_eq!(src.resolve_symbol("aHello"), Some(0x1_4000_3000), "data labels stay");
+        assert_eq!(src.resolve_symbol("beta"), None, "Ctrl+G is case-sensitive");
+        assert_eq!(names.export_named("Beta"), Some(0x1_4000_1000));
+        assert_eq!(names.export_named("BETA"), Some(0x1_4000_1000));
+        assert_eq!(names.export_named("aHello"), None, "a data label is no export");
     }
 }

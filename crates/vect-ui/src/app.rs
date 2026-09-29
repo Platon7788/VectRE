@@ -268,8 +268,6 @@ pub struct App {
     /// Перекрёстные ссылки по адресу на образ — ответы воркера на `X` в
     /// листинге, и адреса, по которым ответ ещё в пути.
     pub(crate) xrefs: HashMap<u64, XrefCache>,
-    /// Имена данных образа для `Ctrl+G` листинга (`Msg::DataNames`).
-    pub(crate) data_names: HashMap<u64, std::sync::Arc<crate::listing_source::DataNames>>,
     pub(crate) xrefs_requested: HashSet<(u64, u64)>,
     /// Tabs with unsaved function-index / edits.
     dirty_tabs: HashSet<u64>,
@@ -505,7 +503,6 @@ impl App {
             docs: HashMap::new(),
             doc_requested: HashSet::new(),
             xrefs: HashMap::new(),
-            data_names: HashMap::new(),
             xrefs_requested: HashSet::new(),
             dirty_tabs: HashSet::new(),
             function_filter: String::new(),
@@ -3249,7 +3246,7 @@ impl App {
             functions,
             progress,
             xrefs: image_id.and_then(|id| self.xrefs.get(&id)),
-            data_names: image_id.and_then(|id| self.data_names.get(&id)).map(|n| &**n),
+            data_names: image_id.and_then(|id| self.view.data_names_of(id)),
             listing,
             cfg_graph,
             cfg_config,
@@ -4115,7 +4112,7 @@ impl App {
                 self.view.set_strings(image_id, rows);
             }
             Msg::DataNames { image_id, names } => {
-                self.data_names.insert(image_id, names);
+                self.view.set_data_names(image_id, names);
             }
             Msg::StringsFailed { image_id, err } => {
                 self.view.set_strings_failed(image_id, err);
@@ -4584,7 +4581,6 @@ impl App {
         self.verified_files.remove(&image_id);
         self.docs.remove(&image_id);
         self.doc_requested.retain(|(img, _)| *img != image_id);
-        self.data_names.remove(&image_id);
         self.xrefs.remove(&image_id);
         self.xrefs_requested.retain(|(img, _)| *img != image_id);
         self.string_xrefs_requested.retain(|(img, _)| *img != image_id);
@@ -8656,6 +8652,7 @@ mod tests {
             }],
             vec![crate::view::ExportRow {
                 name: "DriverEntry".into(),
+                aliases: Vec::new(),
                 addr: 0x1400_1000,
                 ordinal: 1,
                 is_entry: true,

@@ -2856,7 +2856,8 @@ fn enclosing_function(funcs: &[u64], names: &BTreeMap<u64, String>, addr: u64) -
 
 /// Имена данных образа для `Ctrl+G`: метки строк — те же, что рисует
 /// листинг (`vect_db::string_labels`), и имена структур rdex образа PE
-/// (у дампа структуры считаются по модулю лениво — в имена не входят).
+/// (у дампа структуры считаются по модулю лениво — в имена не входят), и
+/// имена экспортов — все имена слота (F14).
 fn data_names(slot: &Opened) -> crate::listing_source::DataNames {
     let strings = strings_of(&slot.db, slot.img);
     let labels = vect_db::string_labels(&slot.db, slot.img);
@@ -2868,7 +2869,13 @@ fn data_names(slot: &Opened) -> crate::listing_source::DataNames {
     {
         pairs.extend(layout.all().iter().map(|x| (x.symbol.as_str().into(), x.start)));
     }
-    crate::listing_source::DataNames::new(pairs)
+    // F14: все имена каждого слота экспорта (главное и псевдонимы).
+    let exports: Vec<(Box<str>, u64)> = parsed
+        .exports_slice()
+        .iter()
+        .flat_map(|e| e.names().map(move |n| (n.into(), e.addr)))
+        .collect();
+    crate::listing_source::DataNames::new(pairs, exports)
 }
 
 /// Секции образа как их видит непрерывный листинг — по возрастанию начала
@@ -4392,6 +4399,7 @@ fn load_catalog(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result
         .iter()
         .map(|e| ExportRow {
             name: e.name.clone(),
+            aliases: e.aliases.clone(),
             addr: e.addr,
             ordinal: e.ordinal,
             is_entry: entry == Some(e.addr),
@@ -4407,7 +4415,13 @@ fn load_catalog(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result
         && !exports.iter().any(|e| e.addr == ep)
     {
         let name = if image.is_dll() { "DllEntryPoint" } else { "EntryPoint" };
-        exports.push(ExportRow { name: name.to_string(), addr: ep, ordinal: 0, is_entry: true });
+        exports.push(ExportRow {
+            name: name.to_string(),
+            aliases: Vec::new(),
+            addr: ep,
+            ordinal: 0,
+            is_entry: true,
+        });
     }
     let pdb_bytes = match pdb {
         Some(p) if p.is_file() => std::fs::read(p).ok(),
@@ -6177,6 +6191,37 @@ mod tests {
     /// запись до того, как salsa-запросы на клоне завершатся. Это то, что
     /// разрешает воркерам считать параллельно: карту держит только
     /// микросекунды на клон, а не десятки миллисекунд на весь запрос.
+    /// F14 (rdex 14): слот экспорта с двумя именами на живом слоте воркера.
+    /// Строка функций — главное имя (как у `vectre functions`), `Ctrl+G` и
+    /// переход по `mod!name` знают и псевдоним (`data_names`), каталог
+    /// Экспортов несёт его в строке.
+    #[test]
+    fn a_slot_named_twice_names_the_function_by_its_primary_and_resolves_the_alias() {
+        use crate::pe_fixture;
+        let pe = pe_fixture::x64()
+            .with_exports(vec![pe_fixture::Export { name: "Alpha", rva: pe_fixture::TEXT_RVA }])
+            .with_export_alias(0, "Beta")
+            .build();
+        let path = std::env::temp_dir().join("vect-ui-worker-aliased-export.dll");
+        std::fs::write(&path, &pe).unwrap();
+        let slot = open_slot(&path, None, std::sync::Arc::from(Vec::<u64>::new())).expect("opens");
+        let catalog = load_catalog(&path, None);
+        let _ = std::fs::remove_file(&path);
+        let va = pe_fixture::PREFERRED_BASE_64 + u64::from(pe_fixture::TEXT_RVA);
+        let plain = vect_db::plain_function_names(&slot.db, slot.img, &[va]);
+        assert_eq!(plain.get(&va).map(String::as_str), Some("Alpha"));
+        let names = data_names(&slot);
+        assert_eq!(names.lookup("Beta"), Some(va));
+        assert_eq!(names.lookup("Alpha"), Some(va));
+        assert_eq!(names.export_named("beta"), Some(va));
+        let catalog = catalog.expect("catalog");
+        let row = catalog.exports.iter().find(|e| e.addr == va).expect("export row");
+        assert_eq!(
+            (row.name.as_str(), row.aliases.as_slice()),
+            ("Alpha", &["Beta".to_string()][..])
+        );
+    }
+
     #[test]
     fn slot_of_returns_an_independent_snapshot() {
         let path =

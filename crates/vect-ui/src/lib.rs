@@ -58,6 +58,12 @@ mod watcher;
 mod windows;
 mod worker;
 
+/// Синтетический PE тестов поиска `vect-db` (F14: слот экспорта с двумя
+/// именами для проверок GUI).
+#[cfg(test)]
+#[path = "../../vect-db/tests/helpers/pe_fixture.rs"]
+mod pe_fixture;
+
 use std::path::PathBuf;
 
 #[cfg(test)]

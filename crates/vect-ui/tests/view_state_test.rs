@@ -526,6 +526,7 @@ fn catalog_is_per_image_and_a_new_scratch_tab_has_none_yet() {
         }],
         vec![ExportRow {
             name: "DriverEntry".into(),
+            aliases: Vec::new(),
             addr: 0x1400_1000,
             ordinal: 1,
             is_entry: true,
