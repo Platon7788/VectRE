@@ -1108,6 +1108,26 @@ MCP, `--prof`, политика копирования хвостов струк
   в плане, раздел «MG-1 — итог»; ручная проверка владельцем — там же.
   Гейты `incremental_gate`, `corpus_gate`, `mirror_test` — PASS.
   **Дальше:** MG-2.
+- **MG-2** (сделано 2026-09-29, ветка `stage-mg-2`, коммиты `baa7ddf`,
+  `d8cf17b`, `27032e1`, `542b9a6`, `d450a5c`, `283fe03`; только vect-mcp).
+  Рабочее пространство двух хостов: `Workspace::new()` (отдельный, прежний
+  код в `workspace/headless.rs`) и `Workspace::gui(link)` — вкладки, база и
+  проект GUI за object-safe трейтом `GuiLink` (реализация — MG-3 в vect-ui);
+  чтение — `AgentJob` в пуле GUI с `QueryStop`, `StopOnDrop` и повтором до
+  `MAX_ATTEMPTS`, закрытая вкладка — «no such image: imgN (closed in the
+  GUI)». 37 инструментов хоста не знают (асинхронный API рабочего
+  пространства), `vectre-mcp` отвечает как прежде (`mirror_test` PASS).
+  Журнал вызовов (LOG-2 для отдельного хоста): запись на каждый исход,
+  сводка аргументов без больших данных, `TracingSink` → `vect_mcp::journal`.
+  Новый инструмент `make_function` (38). `testkit`: сценарии зеркала и
+  `FakeGuiLink`; GUI-бэкенд == отдельный на сценариях. Спайк rmcp: два
+  `tool_router` одного типа, `merge` / `remove_route` работают. vect-mcp-
+  сторона записей и проектных инструментов GUI-хоста сделана здесь (из
+  MG-4). Отступления (11) — в плане, «MG-2 — итог». Гейты `mirror_test`,
+  `incremental_gate` — PASS. `cargo xtask check` и clippy `--workspace` не
+  прогнаны: `../remu64` main ушёл на FUZZ-F1 (`FACTS_VERSION` 12), сборка
+  vect-db падает на assert фасада — по правилу не адаптировано (см. план).
+  **Дальше:** переход на фасад 12, затем MG-3.
 
 ## UND-1 — демангер rdex `rdex-undname` (сделано 2026-09-29, ветка `stage-und-1`)
 
