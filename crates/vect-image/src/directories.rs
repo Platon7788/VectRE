@@ -21,13 +21,28 @@ use rdex::facts::{
 /// называется функция), `aliases` — остальные в том же порядке. Поиск по
 /// имени смотрит все ([`names`](Self::names)): `GetProcAddress` отвечает
 /// этим слотом на любое из них.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExportedSymbol {
     pub name: String,
     /// Остальные имена слота; пусто у слота с одним именем и у безымянного.
     pub aliases: Vec<String>,
     pub addr: u64,
     pub ordinal: u16,
+}
+
+/// `Debug` — все поля, но `aliases` — только непустой: запись слота с одним
+/// именем та же, что до F14, и отпечатки над ней (`rdex_parity`,
+/// `discovery_facts`) меняются только там, где у слота правда есть
+/// псевдонимы.
+impl std::fmt::Debug for ExportedSymbol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("ExportedSymbol");
+        s.field("name", &self.name);
+        if !self.aliases.is_empty() {
+            s.field("aliases", &self.aliases);
+        }
+        s.field("addr", &self.addr).field("ordinal", &self.ordinal).finish()
+    }
 }
 
 impl ExportedSymbol {
@@ -281,6 +296,19 @@ fn has_handler(memory: &dyn MemoryTrait, base: u64, f: &PeRuntimeFunction) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Запись `Debug` слота с одним именем — та же, что до F14 (на ней
+    /// стоят отпечатки `rdex_parity`); псевдонимы видны, когда они есть.
+    #[test]
+    fn debug_of_a_one_name_slot_is_what_it_was_before_aliases() {
+        let one = ExportedSymbol { name: "A".into(), aliases: Vec::new(), addr: 16, ordinal: 1 };
+        assert_eq!(format!("{one:?}"), r#"ExportedSymbol { name: "A", addr: 16, ordinal: 1 }"#);
+        let two = ExportedSymbol { aliases: vec!["B".into()], ..one };
+        assert_eq!(
+            format!("{two:?}"),
+            r#"ExportedSymbol { name: "A", aliases: ["B"], addr: 16, ordinal: 1 }"#
+        );
+    }
 
     fn corpus(name: &str) -> Option<Vec<u8>> {
         let p =
