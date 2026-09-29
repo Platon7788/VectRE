@@ -44,6 +44,12 @@ const CHECK: &[Step] = &[
     // его члены.
     step("fmt", &["fmt", "--check"]),
     step("clippy", &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
+    // Сборка пользователя — без фич dev-зависимостей. `--all-targets` тянет
+    // тест-таргеты, и их dev-зависимости включают фичи крейтов воркспейса
+    // (`vect-ui/test-harness`) и для библиотеки: предупреждение обычной
+    // сборки (код, живой только под `test-harness`) там не видно. Без тестов
+    // и примеров resolver 2 фичи dev-зависимостей не объединяет.
+    step("clippy-shipped", &["clippy", "--workspace", "--lib", "--bins", "--", "-D", "warnings"]),
     step(
         "tests",
         &[
@@ -658,6 +664,24 @@ mod tests {
             "listed test targets that do not exist:\n  {}",
             stale.join("\n  ")
         );
+    }
+
+    /// `check` линтует и сборку пользователя: шаг clippy по `--lib --bins`
+    /// без `--all-targets`/`--tests`/`--examples`/`--benches` — иначе фичи
+    /// dev-зависимостей (`vect-ui/test-harness`) попадут и в библиотеку, и
+    /// предупреждение обычной сборки не будет видно (F26).
+    #[test]
+    fn check_lints_the_shipped_targets_without_dev_features() {
+        let dev = ["--all-targets", "--tests", "--examples", "--benches", "--all-features"];
+        let shipped = CHECK.iter().find(|s| {
+            s.args.first() == Some(&"clippy")
+                && s.args.contains(&"--workspace")
+                && s.args.contains(&"--lib")
+                && s.args.contains(&"--bins")
+                && !s.args.iter().any(|a| dev.contains(a))
+                && s.args.windows(2).any(|w| w == ["-D", "warnings"])
+        });
+        assert!(shipped.is_some(), "no clippy step over the shipped targets in CHECK");
     }
 
     /// Замер не прячет ворота: в [`MEASURE`] только то, чего нет в `check`

@@ -129,7 +129,10 @@ Full workspace suite: `cargo test --workspace --exclude vect-db`
 Formatting check: `cargo fmt --check` (workspace only — **never**
 `cargo fmt --all`, which rewrites the sibling path-dep sources).
 
-Lint: `cargo clippy --workspace -- -D warnings`.
+Lint: `cargo clippy --workspace --all-targets -- -D warnings` and, for the
+shipped build without dev-dependency features (`vect-ui/test-harness`),
+`cargo clippy --workspace --lib --bins -- -D warnings`; `cargo xtask check`
+runs both.
 
 ## Where the code has gaps
 

@@ -12,7 +12,11 @@ for the architecture.
 - `cargo test -p <crate>` — target the crate you changed; workspace-wide
   runs are slow and mostly redundant with the specialised gates in
   `vect-db/tests/*_gate.rs`.
-- `cargo clippy --workspace -- -D warnings` — clean before pushing.
+- `cargo clippy --workspace --all-targets -- -D warnings` and
+  `cargo clippy --workspace --lib --bins -- -D warnings` — clean before
+  pushing. The second is the shipped build: `--all-targets` unifies
+  dev-dependency features (`vect-ui/test-harness`) into the libraries, so
+  a warning of the plain build hides there.
 - **Never** `cargo fmt --all` — it rewrites the sibling path-deps
   (`../remu64`, `../egui-custom-mods`) that are not rustfmt-clean under
   their own config. Use `cargo fmt --check` at workspace root, or
@@ -22,7 +26,8 @@ for the architecture.
   `vect-mcp`) protect specific invariants — run the one that covers
   your change before opening a PR.
 - There is no cloud CI; builds are local. `cargo xtask check` = fmt
-  check (members only), clippy, the fast tests and `cargo deny` (if
+  check (members only), clippy (`--all-targets`, then the shipped
+  `--lib --bins` as `clippy-shipped`), the fast tests and `cargo deny` (if
   installed); `cargo xtask gates` = every heavy gate in release, after a
   warning if `../remu64` is behind or dirty (it never pulls). Both print
   a pass/fail table; step names narrow a run
