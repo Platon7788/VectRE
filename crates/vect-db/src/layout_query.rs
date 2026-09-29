@@ -129,16 +129,37 @@ pub(crate) fn fallback_pointer_refs(
         let Some(start) = sec.start.checked_next_multiple_of(ptr as u64) else { continue };
         let len = sec.end.saturating_sub(start).min(budget);
         budget -= len;
-        let Some(bytes) = usize::try_from(len).ok().and_then(|n| image.bytes_at(start, n)) else {
-            continue;
-        };
-        for (i, slot) in bytes.chunks_exact(ptr).enumerate() {
-            let mut v = [0u8; 8];
-            v[..ptr].copy_from_slice(slot);
-            let value = u64::from_le_bytes(v);
-            if value != 0 && known(value) {
-                let from = start + (i * ptr) as u64;
-                out.push(DataRef { to: value, from, kind: DataRefKind::Pointer, size: ptr as u8 });
+        // F12 (rdex 12): отрезки байт, которые образ держит, а не плоский
+        // буфер секции. Слот целиком в заполнении нулями — значение 0, не
+        // указатель; слот на краю отрезка читается `read_ptr` (нули хвоста
+        // секции — нули, байт вне образа — не слот). Слоты те же, что у
+        // плоского скана.
+        let end = start + len - len % ptr as u64;
+        for stretch in image.stretches(start, len) {
+            let s_end = stretch.addr + stretch.bytes.len() as u64;
+            let first = stretch.addr - (stretch.addr - start) % ptr as u64;
+            let mut slot = first;
+            while slot < s_end && slot + ptr as u64 <= end {
+                let value = if slot >= stretch.addr && slot + ptr as u64 <= s_end {
+                    let off = (slot - stretch.addr) as usize;
+                    let mut v = [0u8; 8];
+                    v[..ptr].copy_from_slice(&stretch.bytes[off..off + ptr]);
+                    Some(u64::from_le_bytes(v))
+                } else {
+                    read_ptr(image, slot, ptr)
+                };
+                if let Some(value) = value
+                    && value != 0
+                    && known(value)
+                {
+                    out.push(DataRef {
+                        to: value,
+                        from: slot,
+                        kind: DataRefKind::Pointer,
+                        size: ptr as u8,
+                    });
+                }
+                slot += ptr as u64;
             }
         }
         if budget == 0 {
@@ -151,7 +172,7 @@ pub(crate) fn fallback_pointer_refs(
 fn read_ptr(image: &vect_image::Image, at: u64, ptr: usize) -> Option<u64> {
     let b = image.bytes_at(at, ptr)?;
     let mut v = [0u8; 8];
-    v[..ptr].copy_from_slice(b);
+    v[..ptr].copy_from_slice(&b);
     Some(u64::from_le_bytes(v))
 }
 

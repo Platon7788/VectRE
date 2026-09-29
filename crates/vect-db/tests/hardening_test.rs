@@ -200,7 +200,7 @@ mod minidump;
 /// диапазоном по базе `base`.
 fn mapped_module(base: u64, text: Vec<u8>, pdata: Vec<pe_fixture::RuntimeFunction>) -> Vec<u8> {
     let file = pe_fixture::x64().with_base(base).with_text(text).with_pdata(pdata).build();
-    rdex::facts::PeImage::load(&file).expect("fixture is a PE").image().to_vec()
+    rdex::facts::PeImage::load(&file).expect("fixture is a PE").image().to_flat()
 }
 
 /// RV-B (2): семена `.pdata` модуля дампа, лежащего ниже первого модуля

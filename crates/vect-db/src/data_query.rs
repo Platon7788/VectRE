@@ -63,6 +63,7 @@ pub fn function_data_refs<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db
         let mut at = block.start;
         while at < block.end {
             let Some(bytes) = src.bytes_at(at, dis.max_insn_len()) else { break };
+            let bytes: &[u8] = &bytes;
             let i = dis.decode_insn(bytes, at);
             if let Some(v) = i.value_ref
                 && i.target != Some(v)

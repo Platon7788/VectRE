@@ -3496,7 +3496,7 @@ fn region_stops(st: &Structured, id: RegionId) -> bool {
 
 fn read_u32(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u32> {
     let b = code.bytes_at(addr, 4)?;
-    let a: [u8; 4] = b.try_into().ok()?;
+    let a: [u8; 4] = b[..].try_into().ok()?;
     Some(u32::from_le_bytes(a))
 }
 
@@ -3506,7 +3506,7 @@ fn read_u8(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u8> {
 
 fn read_u64(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u64> {
     let b = code.bytes_at(addr, 8)?;
-    let a: [u8; 8] = b.try_into().ok()?;
+    let a: [u8; 8] = b[..].try_into().ok()?;
     Some(u64::from_le_bytes(a))
 }
 

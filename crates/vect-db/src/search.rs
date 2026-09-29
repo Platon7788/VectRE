@@ -554,7 +554,7 @@ fn byte_hits(
         'ranges: for &(start, end) in &extent.0 {
             opts.check()?;
             for addr in start..end {
-                if src.bytes_at(addr, n).is_some_and(&pred) {
+                if src.bytes_at(addr, n).is_some_and(|b| pred(&b)) {
                     at.push(addr);
                     if at.len() >= limit {
                         break 'ranges;
@@ -608,6 +608,10 @@ fn containing_in(starts: &[u64], image: &vect_image::Image, addr: u64) -> Option
     (i > 0).then(|| starts[i - 1])
 }
 
+/// Окно [`scan_data`]: столько начал находки на одно чтение и одну пробу
+/// отмены (прежний скан спрашивал её раз в МиБ).
+const SCAN_WINDOW: u64 = 1 << 20;
+
 /// Неисполняемые секции образа по адресу; не больше `limit` находок.
 fn scan_data(
     image: &vect_image::Image,
@@ -625,25 +629,32 @@ fn scan_data(
     sections.sort_unstable();
     for (start, end) in sections {
         opts.check()?;
-        let Ok(len) = usize::try_from(end.saturating_sub(start)) else {
-            continue;
-        };
-        if len < n {
+        let len = end.saturating_sub(start);
+        if len < n as u64 {
             continue;
         }
-        let Some(bytes) = image.bytes_at(start, len) else {
-            continue;
-        };
-        for off in 0..=bytes.len() - n {
-            if off % (1 << 20) == 0 {
-                opts.check()?;
-            }
-            if pred(&bytes[off..off + n]) {
-                hits.push(start + off as u64);
-                if hits.len() >= limit {
-                    return Ok(hits);
+        // F12 (rdex 12): окнами по `SCAN_WINDOW` с нахлёстом `n - 1`, не
+        // одним буфером секции: образ PE держит только байты файла, и окно
+        // в заполнении нулями — копия размером в окно, а не в секцию.
+        // Заполнение нулями — нули (шаблон из нулей находится и там, как в
+        // плоском буфере); окно с байтом, которого у образа нет, — без
+        // находок, как раньше секция целиком.
+        let last = start + (len - n as u64);
+        let mut at = start;
+        while at <= last {
+            opts.check()?;
+            let span = (last - at).min(SCAN_WINDOW - 1) + 1;
+            if let Some(bytes) = image.bytes_at(at, (span as usize) + n - 1) {
+                for off in 0..span as usize {
+                    if pred(&bytes[off..off + n]) {
+                        hits.push(at + off as u64);
+                        if hits.len() >= limit {
+                            return Ok(hits);
+                        }
+                    }
                 }
             }
+            at += span;
         }
     }
     Ok(hits)
@@ -654,7 +665,7 @@ fn scan_data(
 fn hex_preview(src: &crate::PageSource<'_>, addr: u64, n: usize) -> String {
     use vect_analysis::CodeSource as _;
     let take = n.clamp(1, 16);
-    (1..=take).rev().find_map(|k| src.bytes_at(addr, k)).map(hex_bytes).unwrap_or_default()
+    (1..=take).rev().find_map(|k| src.bytes_at(addr, k)).map(|b| hex_bytes(&b)).unwrap_or_default()
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {

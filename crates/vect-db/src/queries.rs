@@ -249,7 +249,7 @@ fn pdata_seed(image: &vect_image::Image, b: &vect_image::FunctionBounds) -> Opti
         return declared;
     };
     let Some(code) = image.bytes_at(b.start, len) else { return declared };
-    match pdata_start(code, begin, end, image.bits() == 64) {
+    match pdata_start(&code, begin, end, image.bits() == 64) {
         PdataStart::AllFiller => None,
         PdataStart::AfterFiller { start, .. } => base.checked_add(u64::from(start)).or(declared),
         _ => declared,
@@ -347,7 +347,7 @@ pub fn noreturn_calls<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -
             let Some(bytes) = (1..=want).rev().find_map(|n| code.bytes_at(addr, n)) else {
                 break;
             };
-            let d = dis.decode_insn(bytes, addr);
+            let d = dis.decode_insn(&bytes, addr);
             addr = d.next_addr();
             last = Some(d);
         }

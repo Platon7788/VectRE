@@ -157,6 +157,7 @@ pub fn vir_counted(
         // байт для разбора просто нет, и это конец обхода, а не ошибка.
         // Байты — из страниц: те же, что читают запросы.
         let Some(bytes) = src.bytes_at(at, dis.max_insn_len()) else { break };
+        let bytes: &[u8] = &bytes;
         let decoded = dis.decode_at(bytes, at);
 
         let _ = writeln!(out, "{at:#018x}  {}", decoded.text);

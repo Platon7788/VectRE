@@ -106,9 +106,9 @@ fn dangling_pointer_targets(
             }
             if let Some(bytes) = image.bytes_at(slot, ptr) {
                 let value = if ptr == 8 {
-                    u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8]))
+                    u64::from_le_bytes(bytes[..].try_into().unwrap_or([0; 8]))
                 } else {
-                    u32::from_le_bytes(bytes.try_into().unwrap_or([0; 4])) as u64
+                    u32::from_le_bytes(bytes[..].try_into().unwrap_or([0; 4])) as u64
                 };
                 if value != 0
                     && image.is_executable(value)

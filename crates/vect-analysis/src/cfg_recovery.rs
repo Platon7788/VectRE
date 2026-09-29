@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use vect_disasm::{Disassembler, Flow, Insn};
@@ -127,7 +128,7 @@ pub(crate) fn recover_cfg_and_insns(
                 let Some(bytes) = window(code, addr, limit, dis.max_insn_len()) else {
                     break;
                 };
-                let d = dis.decode_insn(bytes, addr);
+                let d = dis.decode_insn(&bytes, addr);
                 insns.insert(addr, d);
                 if insns.len().is_multiple_of(STOP_CHECK_EVERY) && stop() {
                     drop_elsewhere((insns, seen, leaders, tables, queue, jmps, zero_fill));
@@ -143,7 +144,7 @@ pub(crate) fn recover_cfg_and_insns(
                 if d.flow == Flow::Invalid {
                     break;
                 }
-                if is_zero_fill(bytes) {
+                if is_zero_fill(&bytes) {
                     // Проход 2 режет блок здесь же (RV-B, находка 23): без
                     // отметки он шёл бы дальше — дугой проваливания на
                     // лидера за нулями или через чужой код за ними.
@@ -421,7 +422,12 @@ fn is_zero_fill(bytes: &[u8]) -> bool {
 
 /// Окно байтов под одну инструкцию: до `max_len` байт, обрезанное границей
 /// функции и концом доступной памяти.
-fn window(code: &dyn CodeSource, addr: u64, limit: Option<u64>, max_len: usize) -> Option<&[u8]> {
+fn window(
+    code: &dyn CodeSource,
+    addr: u64,
+    limit: Option<u64>,
+    max_len: usize,
+) -> Option<Cow<'_, [u8]>> {
     let mut want = max_len;
     if let Some(limit) = limit {
         want = want.min(usize::try_from(limit.saturating_sub(addr)).unwrap_or(max_len));
@@ -443,9 +449,9 @@ mod tests {
     const BASE: u64 = 0x40_0000;
 
     impl CodeSource for Sled {
-        fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
             let off = usize::try_from(addr.checked_sub(BASE)?).ok()?;
-            self.0.get(off..off.checked_add(len)?)
+            self.0.get(off..off.checked_add(len)?).map(std::borrow::Cow::Borrowed)
         }
 
         fn is_executable(&self, addr: u64) -> bool {
@@ -463,7 +469,7 @@ mod tests {
     struct Counting<'a>(&'a Sled, Cell<usize>);
 
     impl CodeSource for Counting<'_> {
-        fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
             self.1.set(self.1.get() + 1);
             self.0.bytes_at(addr, len)
         }

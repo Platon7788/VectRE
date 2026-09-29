@@ -116,7 +116,7 @@ fn a_raised_probe_refuses_a_dump_open_and_its_module_reads() {
     let (cancel, _) = counting(Some(1));
     assert!(matches!(Image::open_path_with(&file.0, &cancel), Err(ImageError::Cancelled)));
     let image = Image::open_path_with(&file.0, &counting(None).0).expect("a silent probe");
-    assert_eq!(image.bytes_at(0x0001_4000_1000, PAYLOAD.len()), Some(PAYLOAD));
+    assert_eq!(image.bytes_at(0x0001_4000_1000, PAYLOAD.len()).as_deref(), Some(PAYLOAD));
     let (cancel, _) = counting(Some(1));
     assert_eq!(image.pointer_relocations(&cancel).map(|r| r.sites.len()), Err(Cancelled));
     assert!(image.pointer_relocations(&Cancel::none()).is_ok());

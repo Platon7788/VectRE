@@ -19,10 +19,10 @@ struct Slice {
 }
 
 impl CodeSource for Slice {
-    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
         let off = usize::try_from(addr.checked_sub(self.base)?).ok()?;
         let end = off.checked_add(len)?;
-        (end <= self.bytes.len()).then(|| &self.bytes[off..end])
+        (end <= self.bytes.len()).then(|| std::borrow::Cow::Borrowed(&self.bytes[off..end]))
     }
 
     fn is_executable(&self, addr: u64) -> bool {
@@ -91,7 +91,7 @@ fn a_refused_instruction_marks_its_block_but_the_rest_still_lifts() {
     // расширением сама. Адрес `hlt` считается от фактической длины, а не от
     // догадки о кодировке.
     let want = dis.max_insn_len().min(code.bytes.len());
-    let mov_len = dis.decode_at(code.bytes_at(ORIGIN, want).unwrap(), ORIGIN).len as u64;
+    let mov_len = dis.decode_at(&code.bytes_at(ORIGIN, want).unwrap(), ORIGIN).len as u64;
     let hlt_addr = ORIGIN + mov_len;
     assert_eq!(lifted.refused[0].addr, hlt_addr);
     assert_eq!(lifted.ir.ops_at(hlt_addr).count(), 0, "отказавшая инструкция не оставила операций");

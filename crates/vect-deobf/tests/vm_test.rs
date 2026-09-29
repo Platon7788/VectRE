@@ -22,10 +22,10 @@ struct Slice {
 }
 
 impl CodeSource for Slice {
-    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
         let off = usize::try_from(addr.checked_sub(self.base)?).ok()?;
         let end = off.checked_add(len)?;
-        (end <= self.bytes.len()).then(|| &self.bytes[off..end])
+        (end <= self.bytes.len()).then(|| std::borrow::Cow::Borrowed(&self.bytes[off..end]))
     }
 
     fn is_executable(&self, _addr: u64) -> bool {
@@ -41,7 +41,7 @@ impl CodeSource for Slice {
 struct Hole;
 
 impl CodeSource for Hole {
-    fn bytes_at(&self, _addr: u64, _len: usize) -> Option<&[u8]> {
+    fn bytes_at(&self, _addr: u64, _len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
         None
     }
 
@@ -485,7 +485,7 @@ fn without_an_opcode_table_the_vm_is_only_suspected() {
 struct Writable<'a>(&'a dyn CodeSource);
 
 impl CodeSource for Writable<'_> {
-    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
         self.0.bytes_at(addr, len)
     }
 

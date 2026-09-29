@@ -66,7 +66,7 @@ fn inferred_noreturn_matches_the_pdb_on_the_corpus() {
         }
         for &a in ours.iter().filter(|a| !declared.contains(a)) {
             let thunk = image.bytes_at(a, dis.max_insn_len().min(6)).is_some_and(|b| {
-                let d = dis.decode_insn(b, a);
+                let d = dis.decode_insn(&b, a);
                 d.flow == Flow::IndirectJump && d.mem_ref.is_some_and(|s| !image.is_executable(s))
             });
             let by_source =

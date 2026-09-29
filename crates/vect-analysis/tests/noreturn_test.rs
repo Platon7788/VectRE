@@ -20,16 +20,16 @@ struct Image {
 }
 
 impl CodeSource for Image {
-    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
         let slice = |base: u64, bytes: &[u8]| -> Option<std::ops::Range<usize>> {
             let off = usize::try_from(addr.checked_sub(base)?).ok()?;
             let end = off.checked_add(len)?;
             (end <= bytes.len()).then_some(off..end)
         };
         if let Some(r) = slice(CODE, &self.code) {
-            return Some(&self.code[r]);
+            return Some(std::borrow::Cow::Borrowed(&self.code[r]));
         }
-        slice(SLOT, &self.data).map(|r| &self.data[r])
+        slice(SLOT, &self.data).map(|r| std::borrow::Cow::Borrowed(&self.data[r]))
     }
 
     fn is_executable(&self, addr: u64) -> bool {

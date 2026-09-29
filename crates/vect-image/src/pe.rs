@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::path::Path;
 
 use rdex::facts::{
-    FunctionMap, MAX_IMAGE_SIZE, ModuleInfo, ParsedImage, PeImage, PeLoadError, PeRttiError,
-    TypeInfo, is_cancelled, read_pe_exports_from_memory, recover_types_from_memory_with,
-    recover_types_with,
+    ByteSource as _, Chunk, FunctionMap, GapKind, MAX_IMAGE_SIZE, ModuleInfo, ParsedImage, PeImage,
+    PeLoadError, PeRttiError, Stretch, TypeInfo, is_cancelled, read_pe_exports_from_memory,
+    recover_types_from_memory_with, recover_types_with,
 };
 
 use crate::cancel::{Cancel, Cancelled};
@@ -55,6 +56,25 @@ pub struct Module {
     pub name: String,
     pub base: u64,
     pub size: u64,
+}
+
+/// Отрезок байт, которые образ держит ([`Image::stretches`]).
+#[derive(Debug, Clone)]
+pub struct ByteStretch<'a> {
+    /// Адрес первого байта.
+    pub addr: u64,
+    /// Байты: заём, если отрезок — один кусок образа.
+    pub bytes: Cow<'a, [u8]>,
+    /// Сколько байт заполнения нулями идёт сразу за отрезком (PE: хвост
+    /// секции за её сырыми данными). Скан, которому нужен байт за концом
+    /// (пара UTF-16, слот указателя), читает их как нули.
+    pub zero_after: u64,
+}
+
+/// Разрыв `slice`, за которым байты всё же читаются (`read_into`): нули,
+/// соседний кусок встык, слово, записанное загрузчиком, байты без заёма.
+fn gap_is_readable(kind: GapKind) -> bool {
+    matches!(kind, GapKind::Zero | GapKind::Split | GapKind::Relocated | GapKind::Unlent)
 }
 
 enum Inner {
@@ -423,7 +443,7 @@ impl Image {
             crate::imports::DumpExports { modules: &modules, exports_of: &exports_of };
         for m in &self.modules {
             cancel.check()?;
-            if self.bytes_at(m.base, 2) != Some(b"MZ") {
+            if self.bytes_at(m.base, 2).as_deref() != Some(b"MZ") {
                 continue;
             }
             let read = crate::exports::exports_of_dump_module(dump.memory(), &m.name, m.base);
@@ -748,44 +768,203 @@ impl Image {
     }
 
     /// `len` байт по адресу `addr`, или `None`, если диапазон не помещается
-    /// целиком в образ.
+    /// целиком в образ или в нём есть байт, которого у образа нет.
     ///
     /// Отдельно проверяется, что *конец* внутри: диапазон, начинающийся у
     /// последнего байта, — самый частый способ уронить парсер. У minidump
     /// «внутри» значит внутри одного захваченного диапазона: дырка между
     /// страницами — `None`, не hang и не нули.
-    pub fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    ///
+    /// F12 (rdex 12, `SparseImage`): PE хранит только байты файла. Ответ —
+    /// заём, когда весь диапазон лежит в одном куске, и копия, когда он
+    /// заходит в заполнение нулями (хвост секции за её сырыми данными:
+    /// загрузчик отображает его нулями, так что это байты — `.bss`, хвост
+    /// окна инструкции у конца `.text`) или из секции в соседнюю встык.
+    /// Байт, который не покрывает ни заголовок, ни секция (`Unmapped`), и
+    /// сырые данные за концом короткого файла (`Truncated`) — `None`: хост
+    /// на них отказывает, и нули здесь были бы байтами, которых никто не
+    /// видел. Только заём, без копии, — [`Self::bytes_lent`].
+    pub fn bytes_at(&self, addr: u64, len: usize) -> Option<Cow<'_, [u8]>> {
         match &self.inner {
             Inner::Pe(pe) => {
                 let rva = addr.checked_sub(self.base())?;
-                let start = usize::try_from(rva).ok()?;
-                let end = start.checked_add(len)?;
-                let image = pe.image();
-                if end > image.len() {
-                    return None;
+                match pe.slice(rva, len as u64) {
+                    Ok(bytes) => Some(Cow::Borrowed(bytes)),
+                    Err(gap) if gap_is_readable(gap.kind) => {
+                        let mut buf = vec![0u8; len];
+                        pe.read_into(rva, &mut buf).ok()?;
+                        Some(Cow::Owned(buf))
+                    }
+                    Err(_) => None,
                 }
-                Some(&image[start..end])
+            }
+            Inner::Dump(d) => d.bytes_at(addr, len).map(Cow::Borrowed),
+        }
+    }
+
+    /// [`Self::bytes_at`] без копии: `len` байт по `addr`, если образ
+    /// держит их одним куском — PE: внутри одного отрезка сырых данных или
+    /// целиком в заполнении нулями (не длиннее окна нулей rdex); дамп:
+    /// внутри одного захваченного диапазона. Иначе `None`, даже если
+    /// [`Self::bytes_at`] их прочтёт. Для страниц кода (`vect_db::PageMap`),
+    /// которые ссылаются на образ, пока их не патчили.
+    pub fn bytes_lent(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        match &self.inner {
+            Inner::Pe(pe) => {
+                let rva = addr.checked_sub(self.base())?;
+                match pe.slice(rva, len as u64) {
+                    Ok(bytes) => Some(bytes),
+                    // Целиком в заполнении нулями: нули одалживает rdex
+                    // (`SparseImage::get`), но только там, где `ByteSource`
+                    // говорит `Zero`, а не `Unmapped`/`Truncated`.
+                    Err(gap) if gap.kind == GapKind::Zero && gap.at == rva => {
+                        let start = usize::try_from(rva).ok()?;
+                        let end = start.checked_add(len)?;
+                        match pe.chunk_at(rva, len as u64) {
+                            Chunk::Zero(n) if n >= len as u64 => {
+                                match pe.image().get(start..end)? {
+                                    Cow::Borrowed(bytes) => Some(bytes),
+                                    Cow::Owned(_) => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                    Err(_) => None,
+                }
             }
             Inner::Dump(d) => d.bytes_at(addr, len),
         }
     }
 
     /// Сплошной кусок байт с `addr`: сколько есть подряд, но не больше
-    /// `max`, — у PE до конца образа, у minidump до конца захваченного
-    /// диапазона, где лежит `addr`. `None` — по `addr` байт нет (дырка
-    /// между диапазонами дампа, за концом образа). В отличие от
+    /// `max`, — у PE до конца куска, где лежит `addr` (сырые данные секции;
+    /// заполнение нулями — окном нулей rdex), у minidump до конца
+    /// захваченного диапазона. `None` — по `addr` байт нет (дырка между
+    /// диапазонами дампа, за концом образа, байт вне секций). В отличие от
     /// [`Self::bytes_at`] не «всё или ничего»: читатель, которому нужен
     /// диапазон через границу (MCP `bytes`, RV-H 23), идёт кусками.
     pub fn bytes_from(&self, addr: u64, max: usize) -> Option<&[u8]> {
         let run = match &self.inner {
             Inner::Pe(pe) => {
-                let start = usize::try_from(addr.checked_sub(self.base())?).ok()?;
-                pe.image().get(start..)?
+                let rva = addr.checked_sub(self.base())?;
+                if rva >= pe.byte_len() {
+                    return None;
+                }
+                match pe.chunk_at(rva, u64::MAX) {
+                    Chunk::Held(Cow::Borrowed(bytes)) => bytes,
+                    // Слово, записанное после загрузки (у нас — поля
+                    // заголовка, которые переписал загрузчик), и нули —
+                    // заём `view_at` у `SparseImage`: он отдаёт и то и другое.
+                    Chunk::Held(Cow::Owned(_)) | Chunk::Zero(_) => {
+                        pe.image().view_at(usize::try_from(rva).ok()?)?
+                    }
+                    _ => return None,
+                }
             }
             Inner::Dump(d) => d.bytes_from(addr)?,
         };
         let run = &run[..run.len().min(max)];
         (!run.is_empty()).then_some(run)
+    }
+
+    /// Сколько байт подряд с `addr` [`Self::bytes_at`] прочтёт (не больше
+    /// `max`): у PE — пока идут байты файла и заполнение нулями, у дампа —
+    /// пока идёт один захваченный диапазон (дальше `bytes_at` дампа не
+    /// читает). Обход кусков, без копий.
+    pub fn readable_len(&self, addr: u64, max: u64) -> u64 {
+        match &self.inner {
+            Inner::Pe(pe) => {
+                let Some(rva) = addr.checked_sub(self.base()) else { return 0 };
+                let mut done = 0;
+                for chunk in pe.chunks(rva, max) {
+                    match chunk {
+                        Chunk::Held(_) | Chunk::Zero(_) => done += chunk.len(),
+                        _ => break,
+                    }
+                }
+                done
+            }
+            Inner::Dump(d) => d.bytes_from(addr).map_or(0, |run| (run.len() as u64).min(max)),
+        }
+    }
+
+    /// Байты `[addr, addr + len)`, которые образ держит, отрезками по
+    /// возрастанию: куски встык слиты (конец `.text` и начало `.rdata` —
+    /// один отрезок), за каждым — сколько байт заполнения нулями идёт
+    /// следом (`zero_after`). Между двумя отрезками — только нули или байты,
+    /// которых у образа нет. Для сканов целых секций (строки, указатели):
+    /// образ не собирается в плоский буфер, копия — только там, где куски
+    /// стыкуются.
+    pub fn stretches(&self, addr: u64, len: u64) -> Vec<ByteStretch<'_>> {
+        let mut out: Vec<ByteStretch<'_>> = Vec::new();
+        match &self.inner {
+            Inner::Pe(pe) => {
+                let Some(rva) = addr.checked_sub(self.base()) else { return out };
+                let mut at = addr;
+                // Последний отрезок ещё можно продолжить куском встык или
+                // нулями за ним.
+                let mut open = false;
+                for chunk in pe.chunks(rva, len) {
+                    let n = chunk.len();
+                    match chunk {
+                        Chunk::Held(bytes) => match out.last_mut() {
+                            Some(last) if open && last.zero_after == 0 => {
+                                last.bytes.to_mut().extend_from_slice(&bytes);
+                            }
+                            _ => {
+                                out.push(ByteStretch { addr: at, bytes, zero_after: 0 });
+                                open = true;
+                            }
+                        },
+                        Chunk::Zero(_) => {
+                            if let Some(last) = out.last_mut().filter(|_| open) {
+                                last.zero_after += n;
+                            }
+                        }
+                        _ => open = false,
+                    }
+                    at = at.saturating_add(n);
+                }
+            }
+            Inner::Dump(d) => {
+                let end = addr.saturating_add(len);
+                let mut at = addr;
+                while at < end {
+                    let Some(run) = d.bytes_from(at) else {
+                        // Дырка: где начнётся следующий захваченный диапазон,
+                        // память дампа знает без чтения (`stretch_at`, rdex 12).
+                        match d.memory().stretch_at(at) {
+                            Stretch::Absent { end: next } | Stretch::Zero { end: next }
+                                if next > at =>
+                            {
+                                at = next;
+                                continue;
+                            }
+                            _ => break,
+                        }
+                    };
+                    let take = run.len().min(usize::try_from(end - at).unwrap_or(usize::MAX));
+                    out.push(ByteStretch {
+                        addr: at,
+                        bytes: Cow::Borrowed(&run[..take]),
+                        zero_after: 0,
+                    });
+                    at = at.saturating_add(take as u64);
+                }
+            }
+        }
+        out
+    }
+
+    /// Сколько байт образ PE держит в памяти (байты файла, без заполнения
+    /// нулями; F12 — замер `memory_gate`). У дампа `None`: его байты — в
+    /// отображении файла.
+    pub fn bytes_present(&self) -> Option<usize> {
+        match &self.inner {
+            Inner::Pe(pe) => Some(pe.image().bytes_present()),
+            Inner::Dump(_) => None,
+        }
     }
 
     /// Разобранный PE-файл — вход читателей rdex, которым нужен весь образ.
@@ -994,7 +1173,7 @@ impl Image {
 /// `vect-analysis`, а не наоборот. Анализ не должен знать, что бывают форматы
 /// образов, — иначе его нельзя будет прогнать на голом срезе в тесте.
 impl vect_analysis::CodeSource for Image {
-    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<Cow<'_, [u8]>> {
         Image::bytes_at(self, addr, len)
     }
 

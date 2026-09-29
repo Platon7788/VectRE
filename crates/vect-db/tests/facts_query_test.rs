@@ -304,7 +304,7 @@ fn module_layout_equals_the_map_with_type_recovery() {
         eprintln!("{name}: {} structures, {exported} exported vftables with slots", want.len());
 
         // Тот же образ модулем дампа: один диапазон — отображённый файл.
-        let mapped = pe.image().to_vec();
+        let mapped = pe.image().to_flat();
         let size = u32::try_from(mapped.len()).unwrap();
         let dump = minidump::DumpFile::write(&minidump::minidump_with_ranges(
             &[(base, &mapped)],

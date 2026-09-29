@@ -91,6 +91,7 @@ pub fn listing_in<'db>(
             // Инструкция у границы секции может не поместиться целиком —
             // тогда байт для разбора нет, и это конец обхода, не ошибка.
             let Some(bytes) = src.bytes_at(at, dis.max_insn_len()) else { break };
+            let bytes: &[u8] = &bytes;
             let next = if at < range.start {
                 dis.decode_insn(bytes, at).next_addr()
             } else {

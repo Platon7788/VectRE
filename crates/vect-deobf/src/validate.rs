@@ -363,7 +363,7 @@ mod tests {
     struct NoImage;
 
     impl CodeSource for NoImage {
-        fn bytes_at(&self, _addr: u64, _len: usize) -> Option<&[u8]> {
+        fn bytes_at(&self, _addr: u64, _len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
             None
         }
 

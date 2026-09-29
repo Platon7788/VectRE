@@ -46,16 +46,22 @@ pub fn imports(db: &dyn Db, img: ImageInput) -> Vec<Import> {
 /// UTF-16 строка `"Note"` — байты `N\0o\0t\0e\0` — как ASCII не читается:
 /// каждый ASCII-run в ней длиной 1. А ASCII строка UTF-16 run не образует:
 /// у неё нет нулей через байт. Пересечений между видами нет.
+///
+/// F12 (rdex 12): секция читается отрезками байт, которые образ держит
+/// ([`vect_image::Image::stretches`]), не плоским буфером: в заполнении
+/// нулями строк нет (ноль не печатный, пара `(0, 0)` — не символ UTF-16),
+/// а байт за концом отрезка, если там нули, — ноль (последняя пара UTF-16,
+/// чей `0x00` лежит в хвосте секции). Ответ тот же, что у плоского скана.
 #[salsa::tracked(returns(ref))]
 pub fn strings(db: &dyn Db, img: ImageInput) -> Vec<FoundString> {
     let _prof = prof_core::profile_scope!("db::strings", category = "db");
     let image = img.parsed(db);
     let mut out = Vec::new();
     for section in image.sections() {
-        let Ok(len) = usize::try_from(section.end - section.start) else { continue };
-        let Some(bytes) = image.bytes_at(section.start, len) else { continue };
-        scan_ascii(section.start, bytes, &mut out);
-        scan_utf16(section.start, bytes, &mut out);
+        for stretch in image.stretches(section.start, section.end - section.start) {
+            scan_ascii(stretch.addr, &stretch.bytes, &mut out);
+            scan_utf16(stretch.addr, &stretch.bytes, stretch.zero_after > 0, &mut out);
+        }
     }
     out.sort_by_key(|s| s.addr);
     out
@@ -89,9 +95,13 @@ fn scan_ascii(base: u64, bytes: &[u8], out: &mut Vec<FoundString>) {
 }
 
 /// Runs пар `(печатный, 0x00)` длиной ≥ `MIN_LEN` — с любого смещения:
-/// строка UTF-16 не обязана лежать по чётному адресу секции.
-fn scan_utf16(base: u64, bytes: &[u8], out: &mut Vec<FoundString>) {
-    let pair_at = |i: usize| i + 1 < bytes.len() && printable(bytes[i]) && bytes[i + 1] == 0;
+/// строка UTF-16 не обязана лежать по чётному адресу секции. `zero_after` —
+/// за `bytes` идут нули (заполнение нулями секции): последняя пара может
+/// взять свой `0x00` оттуда.
+fn scan_utf16(base: u64, bytes: &[u8], zero_after: bool, out: &mut Vec<FoundString>) {
+    let pair_at = |i: usize| {
+        i < bytes.len() && printable(bytes[i]) && bytes.get(i + 1).map_or(zero_after, |&b| b == 0)
+    };
     let mut i = 0;
     while i < bytes.len() {
         if !pair_at(i) {
@@ -104,7 +114,11 @@ fn scan_utf16(base: u64, bytes: &[u8], out: &mut Vec<FoundString>) {
         }
         let n = (i - start) / 2;
         if n >= MIN_LEN {
-            let text = bytes[start..i].iter().step_by(2).map(|&b| char::from(b)).collect();
+            let text = bytes[start..i.min(bytes.len())]
+                .iter()
+                .step_by(2)
+                .map(|&b| char::from(b))
+                .collect();
             out.push(FoundString { addr: base + start as u64, kind: StringKind::Utf16, text });
         }
     }
@@ -131,7 +145,7 @@ mod tests {
     fn utf16_runs_are_read_from_any_offset_and_the_ascii_pass_ignores_them() {
         let bytes = b"\x01N\0o\0t\0e\0p\0\0\0ab\0";
         let mut out = Vec::new();
-        scan_utf16(0x2000, bytes, &mut out);
+        scan_utf16(0x2000, bytes, false, &mut out);
         assert_eq!(
             out,
             [FoundString { addr: 0x2001, kind: StringKind::Utf16, text: "Notep".into() }]

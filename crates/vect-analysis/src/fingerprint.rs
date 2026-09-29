@@ -103,7 +103,7 @@ pub fn shallow_fingerprint(
         while at < end {
             let avail = usize::try_from(end - at).unwrap_or(usize::MAX).min(window);
             let Some(raw) = code.bytes_at(at, avail) else { break };
-            let insn = dis.decode_insn(raw, at);
+            let insn = dis.decode_insn(&raw, at);
             let len = usize::from(insn.len).min(raw.len());
             bytes += len as u32;
             insns += 1;
@@ -113,7 +113,7 @@ pub fn shallow_fingerprint(
                 at += len as u64;
                 continue;
             }
-            let fields = dis.fields(raw, at);
+            let fields = dis.fields(&raw, at);
             body.clear();
             body.extend_from_slice(&raw[..len]);
             notes.clear();
@@ -318,10 +318,10 @@ mod tests {
     }
 
     impl CodeSource for Flat {
-        fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
             let off = usize::try_from(addr.checked_sub(self.base)?).ok()?;
             let end = (off + len).min(self.bytes.len());
-            (off < end).then(|| &self.bytes[off..end])
+            (off < end).then(|| std::borrow::Cow::Borrowed(&self.bytes[off..end]))
         }
         fn is_executable(&self, _: u64) -> bool {
             true

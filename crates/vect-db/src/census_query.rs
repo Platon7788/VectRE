@@ -106,6 +106,7 @@ pub fn function_census<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) 
         let mut at = block.start;
         while at < block.end {
             let Some(bytes) = src.bytes_at(at, dis.max_insn_len()) else { break };
+            let bytes: &[u8] = &bytes;
             let decoded = dis.decode_at(bytes, at);
 
             // Тот же декодер, что внутри лифтера: `Code` нужен для

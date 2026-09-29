@@ -113,7 +113,7 @@ fn functions_match_the_pdb_on_every_corpus_binary() {
         let unexplained: Vec<String> = extras
             .iter()
             .filter_map(|&a| {
-                let d = dis.decode_at(image.bytes_at(a, 16).unwrap_or(&[]), a);
+                let d = dis.decode_at(&image.bytes_at(a, 16).unwrap_or_default(), a);
                 (!is_explained(image, &called, &all, &d)).then(|| format!("{a:#x} `{}`", d.text))
             })
             .collect();
@@ -218,7 +218,7 @@ fn trap_overlap_the_jump_lands_past_a_byte_a_linear_sweep_would_decode_through()
         let jmp = t.last_insn(f, jmp_end);
         assert_eq!((jmp.flow, jmp.target), (Flow::Jump, Some(live)), "{}: {}", t.arch, jmp.text);
         // Байт между блоками — `B8`, и ни один блок его не покрывает …
-        assert_eq!(t.image().bytes_at(jmp_end, 1), Some(&[0xB8u8][..]), "{}", t.arch);
+        assert_eq!(t.image().bytes_at(jmp_end, 1).as_deref(), Some(&[0xB8u8][..]), "{}", t.arch);
         assert!(!t.covered("trap_overlap", jmp_end), "{}", t.arch);
         // … а линейное чтение с него — `mov eax, imm32`, накрывающий и живой
         // блок, и `ret`: то, что видит развёртка подряд, и чего не видим мы.
@@ -239,7 +239,12 @@ fn trap_junk_the_bytes_behind_the_jump_are_in_no_block() {
             _ => (f + 6, f + 9),
         };
         assert_eq!(t.block_starts("trap_junk"), [f, live], "{}", t.arch);
-        assert_eq!(t.image().bytes_at(junk, 3), Some(&[0xFF, 0xFF, 0xC3][..]), "{}", t.arch);
+        assert_eq!(
+            t.image().bytes_at(junk, 3).as_deref(),
+            Some(&[0xFF, 0xFF, 0xC3][..]),
+            "{}",
+            t.arch
+        );
         for a in junk..live {
             assert!(!t.covered("trap_junk", a), "{}: {a:#x} is junk", t.arch);
         }

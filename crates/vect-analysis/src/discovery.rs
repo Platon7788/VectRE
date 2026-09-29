@@ -649,7 +649,7 @@ pub(crate) struct OperandReferences {
 /// (`lea` на соседнюю функцию) читала бы чужую страницу кода, и salsa
 /// пересчитывала бы `cfg` без таблицы на этой странице.
 pub(crate) fn is_image_base(code: &dyn CodeSource, addr: u64) -> bool {
-    !code.is_executable(addr) && code.bytes_at(addr, 2) == Some(b"MZ")
+    !code.is_executable(addr) && code.bytes_at(addr, 2).as_deref() == Some(b"MZ")
 }
 
 /// Живой прогресс `discover_functions` для внешнего наблюдателя (UI): счётчики
@@ -960,10 +960,9 @@ thread_local! {
 /// четырёх самых длинных инструкций (меньше у конца доступной памяти).
 fn looks_like_code(code: &dyn CodeSource, dis: &Disassembler, addr: u64) -> bool {
     !looks_like_data(code, dis, addr)
-        && (1..=4 * dis.max_insn_len())
-            .rev()
-            .find_map(|n| code.bytes_at(addr, n))
-            .is_some_and(|bytes| dis.plausible_code(bytes, addr, |a| code.bytes_at(a, 1).is_some()))
+        && (1..=4 * dis.max_insn_len()).rev().find_map(|n| code.bytes_at(addr, n)).is_some_and(
+            |bytes| dis.plausible_code(&bytes, addr, |a| code.bytes_at(a, 1).is_some()),
+        )
 }
 
 /// Данные, которые декодируются в правдоподобные инструкции: текст (буквы
@@ -1018,7 +1017,7 @@ pub(crate) fn for_each_block_insn(
         let Some(bytes) = (1..=want).rev().find_map(|n| code.bytes_at(addr, n)) else {
             break;
         };
-        let d = dis.decode_insn(bytes, addr);
+        let d = dis.decode_insn(&bytes, addr);
         visit(&d);
         // Нет ветки на `d.len == 0`: `decode_insn` гарантирует ненулевую длину
         // на каждом пути (нерасшифруемые байты — это `Invalid` длины 1), так
@@ -1160,8 +1159,10 @@ mod tests {
     }
 
     impl CodeSource for Memory {
-        fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
-            Self::slice(&self.code, addr, len).or_else(|| Self::slice(&self.data, addr, len))
+        fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+            Self::slice(&self.code, addr, len)
+                .or_else(|| Self::slice(&self.data, addr, len))
+                .map(std::borrow::Cow::Borrowed)
         }
 
         fn is_executable(&self, addr: u64) -> bool {

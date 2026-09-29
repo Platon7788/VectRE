@@ -117,7 +117,7 @@ impl Traps {
 
     pub fn decode(&self, addr: u64) -> Decoded {
         let dis = vect_db::queries::disassembler(self.image().bits());
-        dis.decode_at(self.image().bytes_at(addr, 16).unwrap_or(&[]), addr)
+        dis.decode_at(&self.image().bytes_at(addr, 16).unwrap_or_default(), addr)
     }
 
     /// Последняя инструкция блока `[start, end)`.

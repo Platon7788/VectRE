@@ -382,7 +382,7 @@ fn summary_of(
 /// `ud1` (#UD) и `int 29h` (`__fastfail`). `int3`, `int1`, `into`, прочие
 /// `int n` — нет: отладчик или обработчик возвращают управление.
 fn hard_trap(code: &dyn CodeSource, addr: u64) -> bool {
-    matches!(code.bytes_at(addr, 2), Some([0x0F, 0x0B | 0xB9 | 0xFF] | [0xCD, 0x29]))
+    matches!(code.bytes_at(addr, 2).as_deref(), Some([0x0F, 0x0B | 0xB9 | 0xFF] | [0xCD, 0x29]))
 }
 
 /// Функция на вход неподвижной точки: начало, сводка и есть ли у неё

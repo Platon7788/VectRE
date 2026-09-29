@@ -9,8 +9,8 @@
 //! цепочку обходит rdex, отсюда — только выбор слотов из её записей.
 
 use rdex::facts::{
-    IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHADJ, IMAGE_REL_BASED_HIGHLOW, RelocationSource,
-    relocation_blocks_of_typed,
+    IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHADJ, IMAGE_REL_BASED_HIGHLOW, LoadNote, PeImage,
+    RelocationBlock, RelocationWalkError, relocation_blocks_typed,
 };
 
 /// `IMAGE_DIRECTORY_ENTRY_BASERELOC`.
@@ -77,14 +77,27 @@ pub struct PointerRelocations {
 /// - слот, не лежащий целиком в `SizeOfImage` модуля, — не слот этого
 ///   модуля (загрузчик упал бы на записи, `apply_relocations` отказывает):
 ///   у дампа он лёг бы на чужой модуль. Такие отброшены и названы числом.
-pub(crate) fn pointer_sites(
+///
+/// F12 (rdex 12): `PeImage` больше не `RelocationSource` — цепочку над ним
+/// обходит `relocation_blocks_typed`. Блок может перечислять меньше
+/// `(SizeOfBlock - 8) / 2` записей, когда записи лежат в заполнении нулями
+/// (заметка `PE1015`): каждая пропущенная — `(ABSOLUTE, 0)`, no-op
+/// загрузчика, так что слоты те же.
+pub(crate) fn pointer_sites(base: u64, pe: &PeImage, bits: u32, out: &mut Vec<u64>) -> Vec<String> {
+    sites_of_blocks(base, relocation_blocks_typed(pe), pe.image().len() as u64, bits, out)
+}
+
+/// Слоты из обхода цепочки (`walk`) модуля размером `size` байт: общая
+/// часть [`pointer_sites`] и тестов над голой директорией.
+fn sites_of_blocks(
     base: u64,
-    source: &dyn RelocationSource,
+    walk: Result<(Vec<RelocationBlock>, Vec<LoadNote>), RelocationWalkError>,
+    size: u64,
     bits: u32,
     out: &mut Vec<u64>,
 ) -> Vec<String> {
     let mut problems = Vec::new();
-    let blocks = match relocation_blocks_of_typed(source) {
+    let blocks = match walk {
         Ok((blocks, _accepted)) => blocks,
         Err(refused) => {
             problems.push(refused.reason.clone());
@@ -93,7 +106,6 @@ pub(crate) fn pointer_sites(
     };
     let (want, width) =
         if bits == 64 { (IMAGE_REL_BASED_DIR64, 8) } else { (IMAGE_REL_BASED_HIGHLOW, 4) };
-    let size = source.image_bytes().len() as u64;
     let mut outside = 0usize;
     for block in &blocks {
         let mut entries = block.entries.iter();
@@ -129,6 +141,7 @@ fn read32(bytes: &[u8], at: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rdex::facts::{RelocationSource, relocation_blocks_of_typed};
 
     #[test]
     fn short_or_foreign_bytes_yield_nothing() {
@@ -174,7 +187,10 @@ mod tests {
 
     fn sites(base: u64, dir: &[u8], size: usize, bits: u32) -> (Vec<u64>, Vec<String>) {
         let mut out = Vec::new();
-        let problems = pointer_sites(base, &Module::new(dir, size), bits, &mut out);
+        let module = Module::new(dir, size);
+        let size = module.bytes.len() as u64;
+        let problems =
+            sites_of_blocks(base, relocation_blocks_of_typed(&module), size, bits, &mut out);
         (out, problems)
     }
 

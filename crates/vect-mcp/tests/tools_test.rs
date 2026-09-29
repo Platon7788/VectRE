@@ -412,7 +412,7 @@ async fn bytes_strings_imports_find_bytes_and_headers_match_the_image() {
     let got =
         call(&live, "bytes", serde_json::json!({ "image": image, "addr": addr, "len": 16 })).await;
     let b = got.structured_content.clone().unwrap();
-    let expect = vect_mcp::tools::hex(img.bytes_at(addr, 16).unwrap());
+    let expect = vect_mcp::tools::hex(&img.bytes_at(addr, 16).unwrap());
     assert_eq!(b["hex"], expect);
     assert_eq!(b["addr"], addr);
     assert!(text(&got).starts_with(&format!("{addr:#018x}  {} ", &expect[..2])), "{}", text(&got));
@@ -430,7 +430,7 @@ async fn bytes_strings_imports_find_bytes_and_headers_match_the_image() {
     )
     .await;
     let hex = got.structured_content.unwrap()["hex"].as_str().unwrap().to_owned();
-    assert_eq!(hex, vect_mcp::tools::hex(img.bytes_at(text_end - 8, 32).unwrap()));
+    assert_eq!(hex, vect_mcp::tools::hex(&img.bytes_at(text_end - 8, 32).unwrap()));
     // Последние байты образа: что есть — отдаётся, хвост за концом — `??`
     // и в `missing` (RV-H 23: прежде он молча отрезался).
     let end = img.end();
@@ -440,7 +440,7 @@ async fn bytes_strings_imports_find_bytes_and_headers_match_the_image() {
     let s = got.structured_content.unwrap();
     assert_eq!(
         s["hex"],
-        vect_mcp::tools::hex(img.bytes_at(end - 4, 4).unwrap()) + &"??".repeat(12)
+        vect_mcp::tools::hex(&img.bytes_at(end - 4, 4).unwrap()) + &"??".repeat(12)
     );
     assert_eq!(s["missing"], serde_json::json!([{ "start": end, "end": end + 12 }]));
     // Вне образа — отказ; `len` вне 1..=4096 — `invalid_params`.
@@ -950,4 +950,36 @@ async fn bytes_read_across_dump_ranges_and_mark_the_holes() {
         call(&live, "bytes", serde_json::json!({ "image": image, "addr": lo + 0x90, "len": 4 }))
             .await;
     assert_eq!(r.is_error, Some(true), "{}", text(&r));
+}
+
+/// F12: `notepad.exe` с `ImageBase` = 0xFFFF_FFFF_FFFF_0000 — база
+/// помещается, конец образа (`+ SizeOfImage`) нет: rdex 12 отказывает
+/// (`PeLoadError::HeaderGeometry`). `None` — нет файла (не Windows).
+fn image_ending_past_the_address_space() -> Option<Vec<u8>> {
+    let mut pe = std::fs::read(NOTEPAD).ok()?;
+    let e_lfanew = u32::from_le_bytes(pe[0x3C..0x40].try_into().unwrap()) as usize;
+    let oh = e_lfanew + 24;
+    assert_eq!(u16::from_le_bytes([pe[oh], pe[oh + 1]]), 0x20B, "notepad is PE32+");
+    pe[oh + 0x18..oh + 0x20].copy_from_slice(&0xFFFF_FFFF_FFFF_0000u64.to_le_bytes());
+    Some(pe)
+}
+
+/// F12: образ, чей конец уходит за потолок адресного пространства, —
+/// находка о файле: `open` отвечает `invalid_params` с текстом загрузчика
+/// (что именно не так с заголовком), сервер жив.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_ending_past_the_address_space_is_refused_with_the_geometry_named() {
+    let Some(pe) = image_ending_past_the_address_space() else { return };
+    let live = start().await;
+    let file = std::env::temp_dir().join("vect-mcp-tools-geometry.exe");
+    std::fs::write(&file, &pe).unwrap();
+    let shown = file.to_string_lossy().into_owned();
+    let e = try_call(&live, "open", serde_json::json!({ "path": shown })).await;
+    let msg = invalid_params(e.unwrap_err());
+    let _ = std::fs::remove_file(&file);
+    assert!(msg.starts_with(&format!("parsing {shown}: not a usable PE image")), "{msg}");
+    assert!(msg.contains("0xffffffffffff0000"), "{msg}");
+    assert!(msg.contains("runs past the end of the address space"), "{msg}");
+    let empty = call(&live, "images", serde_json::json!({})).await;
+    assert_eq!(text(&empty), "no images open\n");
 }

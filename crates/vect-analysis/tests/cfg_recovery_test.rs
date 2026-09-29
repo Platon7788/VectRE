@@ -13,10 +13,10 @@ struct Slice {
 }
 
 impl CodeSource for Slice {
-    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
         let off = usize::try_from(addr.checked_sub(self.base)?).ok()?;
         let end = off.checked_add(len)?;
-        (end <= self.bytes.len()).then(|| &self.bytes[off..end])
+        (end <= self.bytes.len()).then(|| std::borrow::Cow::Borrowed(&self.bytes[off..end]))
     }
 
     fn is_executable(&self, addr: u64) -> bool {
@@ -201,16 +201,16 @@ impl Memory {
 }
 
 impl CodeSource for Memory {
-    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
         if let Some(s) = Self::slice(&self.code, addr, len) {
-            return Some(s);
+            return Some(std::borrow::Cow::Borrowed(s));
         }
         // Адрес в коде, но окно длиннее хвоста — не подставлять данные,
         // иначе `window` примет нули `.data` вместо укороченного кода.
         if self.is_executable(addr) {
             return None;
         }
-        Self::slice(&self.data, addr, len)
+        Self::slice(&self.data, addr, len).map(std::borrow::Cow::Borrowed)
     }
 
     fn is_executable(&self, addr: u64) -> bool {
@@ -323,7 +323,7 @@ fn two_x86_jump_tables_do_not_mix_successors() {
     let last_flow = |start: u64, end: u64| -> Flow {
         let mut addr = start;
         loop {
-            let d = dis.decode_at(code.bytes_at(addr, 16).unwrap_or(&[]), addr);
+            let d = dis.decode_at(&code.bytes_at(addr, 16).unwrap_or_default(), addr);
             if d.next_addr() >= end {
                 return d.flow;
             }
@@ -418,9 +418,11 @@ fn an_executable_value_ref_is_not_probed_as_image_base() {
         reads: RefCell<Vec<(u64, usize)>>,
     }
     impl CodeSource for TwoExec {
-        fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
             self.reads.borrow_mut().push((addr, len));
-            Memory::slice(&self.code, addr, len).or_else(|| Memory::slice(&self.other, addr, len))
+            Memory::slice(&self.code, addr, len)
+                .or_else(|| Memory::slice(&self.other, addr, len))
+                .map(std::borrow::Cow::Borrowed)
         }
         fn is_executable(&self, addr: u64) -> bool {
             Memory::slice(&self.code, addr, 1).is_some()

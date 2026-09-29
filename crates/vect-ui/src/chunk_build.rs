@@ -144,7 +144,7 @@ pub(crate) fn walk_chunk(
                 // (перекрытый код): байты до конца чанка, без двойного
                 // покрытия.
                 if let Some(b) = ctx.image.bytes_at(at, (end - at) as usize) {
-                    lines.push(line_build::data_row(at, b, seg));
+                    lines.push(line_build::data_row(at, &b, seg));
                 }
                 at = end;
                 oi += 1;
@@ -170,7 +170,7 @@ pub(crate) fn walk_chunk(
         && at < e
         && let Some(b) = ctx.image.bytes_at(at, (e - at) as usize)
     {
-        lines.push(line_build::data_row(at, b, segment_of(at)));
+        lines.push(line_build::data_row(at, &b, segment_of(at)));
     }
     // Цели переходов внутри чанка открывают базовые блоки (striping) —
     // если перед инструкцией стоит метка, блок открывает она.
@@ -246,22 +246,12 @@ fn hard_stop(ctx: &ChunkCtx<'_>, at: u64, limit: u64) -> u64 {
 
 /// Конец читаемых байт в `[at, end)`: у дампа строка может упереться в
 /// край захваченного диапазона — элемент кончается там.
+///
+/// F12: обход кусков образа (`Image::readable_len`), не двоичный поиск по
+/// `bytes_at` — тот у PE собирал бы копию на каждую пробу через край
+/// сырых данных секции.
 fn readable_end(image: &Image, at: u64, end: u64) -> u64 {
-    let len = end.saturating_sub(at);
-    if len == 0 || image.bytes_at(at, len as usize).is_some() {
-        return end;
-    }
-    // Двоичный поиск наибольшей читаемой длины: читаемость монотонна.
-    let (mut lo, mut hi) = (0u64, len);
-    while lo + 1 < hi {
-        let mid = lo + (hi - lo) / 2;
-        if image.bytes_at(at, mid as usize).is_some() {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    at + lo
+    at + image.readable_len(at, end.saturating_sub(at))
 }
 
 /// Конец строки `s`, нарисованной от её начала: весь текст с терминатором,
@@ -450,7 +440,7 @@ fn gap_item(
                 unit == 2,
                 &s.text[..chars],
                 terminated,
-                bytes,
+                &bytes,
                 seg,
                 None,
             );
@@ -478,7 +468,7 @@ fn gap_item(
                     unit == 2,
                     &s.text[from..to],
                     terminated,
-                    bytes,
+                    &bytes,
                     seg,
                     None,
                 ));
@@ -501,7 +491,7 @@ fn gap_item(
             ptr,
             value,
             seg,
-            bytes,
+            &bytes,
             xref.as_deref(),
         ));
         return at + ptr as u64;
@@ -523,7 +513,7 @@ fn gap_item(
         let label = wants_label(ctx, at).then(|| label_at(ctx, at));
         let comments = data.item_comments(at, None);
         let line =
-            line_build::pointer_row(at, label.as_deref(), ptr, value, &target, seg, bytes, None);
+            line_build::pointer_row(at, label.as_deref(), ptr, value, &target, seg, &bytes, None);
         push_item(lines, line, &comments, seg);
         return at + ptr as u64;
     }
@@ -540,7 +530,7 @@ fn gap_item(
             && let Some(bytes) = image.bytes_at(at, 4)
         {
             let name = TargetName::Label(format!("loc_{target:X}"));
-            lines.push(line_build::rva_row(at, target, &name, seg, bytes));
+            lines.push(line_build::rva_row(at, target, &name, seg, &bytes));
             return at + 4;
         }
     }
@@ -557,14 +547,14 @@ fn gap_item(
             && let Some(bytes) = image.bytes_at(at, w)
         {
             let value = data.value_at(at, w).unwrap_or(0);
-            let line = line_build::value_row(at, Some(&label), w, value, seg, bytes, None);
+            let line = line_build::value_row(at, Some(&label), w, value, seg, &bytes, None);
             push_item(lines, line, &comments, seg);
             return at + w as u64;
         }
         let n = (bound - at).min(DATA_ROW);
         if let Some(bytes) = image.bytes_at(at, n as usize) {
             let first = comments.first().map(String::as_str);
-            let line = line_build::labelled_bytes_row(at, &label, bytes, seg, first);
+            let line = line_build::labelled_bytes_row(at, &label, &bytes, seg, first);
             // Первый комментарий уже в строке — `push_item` добавит остальные.
             push_item(lines, line, &comments, seg);
             return at + n;
@@ -583,7 +573,7 @@ fn gap_item(
             lines.push(line_build::gap(at, stop, seg));
             return stop;
         };
-        let d = ctx.dis.decode_at(bytes, at);
+        let d = ctx.dis.decode_at(&bytes, at);
         let len = usize::from(d.len).clamp(1, bytes.len());
         if at + len as u64 > bound {
             // Инструкция вылезла за границу — это не инструкция, а байты.
@@ -612,7 +602,7 @@ fn gap_item(
     }
     match image.bytes_at(at, n as usize) {
         Some(bytes) => {
-            lines.push(line_build::data_row(at, bytes, seg));
+            lines.push(line_build::data_row(at, &bytes, seg));
             at + n
         }
         None => {
@@ -663,7 +653,7 @@ fn pdata_item(ctx: &ChunkCtx<'_>, at: u64, bound: u64, seg: &str) -> Option<Line
         return None;
     }
     let bytes = ctx.image.bytes_at(at, 12)?;
-    runtime_function(ctx, at, bytes, seg)
+    runtime_function(ctx, at, &bytes, seg)
 }
 
 fn runtime_function(ctx: &ChunkCtx<'_>, at: u64, bytes: &[u8], seg: &str) -> Option<Line> {
@@ -806,12 +796,12 @@ fn struct_item(
         let Some(bytes) = ctx.image.bytes_at(p, w) else { break };
         let value = data.value_at(p, w).unwrap_or(0);
         let line = match f {
-            U32(name) | Word(name) => line_build::field_row(p, w, value, seg, bytes, name),
+            U32(name) | Word(name) => line_build::field_row(p, w, value, seg, &bytes, name),
             Ref(name) | Ptr(name) => {
                 let target_addr = if rva { base.saturating_add(value) } else { value };
                 let target = (value != 0).then(|| data.pointer_target(target_addr)).flatten();
                 if value == 0 {
-                    line_build::field_row(p, w, 0, seg, bytes, name)
+                    line_build::field_row(p, w, 0, seg, &bytes, name)
                 } else {
                     line_build::ref_field_row(
                         p,
@@ -820,7 +810,7 @@ fn struct_item(
                         target_addr,
                         target.as_ref(),
                         seg,
-                        bytes,
+                        &bytes,
                         name,
                     )
                 }
@@ -952,7 +942,7 @@ fn unwind_item(
             operand_left = n - 1;
             format!("prolog+{:X}h: {op}", b[0])
         };
-        lines.push(line_build::field_row(p, 2, value, seg, b, &text));
+        lines.push(line_build::field_row(p, 2, value, seg, &b, &text));
         p += 2;
         i += 1;
     }
@@ -962,7 +952,7 @@ fn unwind_item(
     if flags & 4 != 0 {
         if p + 12 <= stop
             && let Some(bytes) = ctx.image.bytes_at(p, 12)
-            && let Some(line) = runtime_function(ctx, p, bytes, seg)
+            && let Some(line) = runtime_function(ctx, p, &bytes, seg)
         {
             lines.push(line);
             p += 12;
@@ -981,7 +971,7 @@ fn unwind_item(
             target,
             name.as_ref(),
             seg,
-            bytes,
+            &bytes,
             "exception handler",
         ));
         p += 4;

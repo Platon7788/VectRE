@@ -116,10 +116,10 @@ impl<'a> Overlay<'a> {
 }
 
 impl CodeSource for Overlay<'_> {
-    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
         self.image.bytes_at(addr, len)?;
         let off = usize::try_from(addr - self.image.base()).unwrap();
-        Some(&self.flat[off..off + len])
+        Some(std::borrow::Cow::Borrowed(&self.flat[off..off + len]))
     }
 
     fn is_executable(&self, addr: u64) -> bool {

@@ -10,10 +10,10 @@ struct Slice {
 }
 
 impl CodeSource for Slice {
-    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
         let off = usize::try_from(addr.checked_sub(self.base)?).ok()?;
         let end = off.checked_add(len)?;
-        (end <= self.bytes.len()).then(|| &self.bytes[off..end])
+        (end <= self.bytes.len()).then(|| std::borrow::Cow::Borrowed(&self.bytes[off..end]))
     }
 
     fn is_executable(&self, addr: u64) -> bool {
@@ -137,11 +137,11 @@ impl CodeSource for Memory {
     /// Байт кода — только из `code`, даже если `data` (заголовок `MZ` по
     /// базе) накрывает тот же адрес: окно у конца кода, которое не
     /// уместилось в `code`, не должно молча прочитаться нулями из `data`.
-    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
         if self.is_executable(addr) {
-            Self::slice(&self.code, addr, len)
+            Self::slice(&self.code, addr, len).map(std::borrow::Cow::Borrowed)
         } else {
-            Self::slice(&self.data, addr, len)
+            Self::slice(&self.data, addr, len).map(std::borrow::Cow::Borrowed)
         }
     }
 
@@ -642,7 +642,7 @@ fn a_flag_raised_mid_walk_cancels_discovery_and_a_cleared_one_does_not() {
         flag: Arc<AtomicBool>,
     }
     impl CodeSource for Tripwire {
-        fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
             if self.reads.fetch_add(1, Ordering::Relaxed) == self.after {
                 self.flag.store(true, Ordering::Relaxed);
             }
@@ -699,7 +699,7 @@ fn a_flag_raised_inside_one_huge_function_stops_the_walk_within_a_few_thousand_r
         flag: Arc<AtomicBool>,
     }
     impl CodeSource for Tripwire {
-        fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
             if self.reads.fetch_add(1, Ordering::Relaxed) == RAISE_AT {
                 self.flag.store(true, Ordering::Relaxed);
             }

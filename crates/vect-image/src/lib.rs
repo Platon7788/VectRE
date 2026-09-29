@@ -26,7 +26,16 @@
 // (`da122f5` — предок `refs/facts/published` = 793b9b1, где
 // `FACTS_VERSION` = 11; проверено 2026-09-26).
 // Блок 10 закрыл R18 (демангл в фасаде): переходник `rdex_gap` удалён.
-const _: () = assert!(rdex::facts::FACTS_VERSION == 11);
+// 12 (FUZZ-F1, breaking, F12): `PeImage::image()` отвечает `&SparseImage`
+// (хранятся только байты файла), `PeImage` — `ByteSource`, но больше не
+// `RelocationSource` (`relocation_blocks_typed`), `HeaderGeometry` на
+// `ImageBase + SizeOfImage` за потолком, заметки `PE1014`/`PE1015`,
+// `MemoryTrait::stretch_at`. `Image::bytes_at` стал `Option<Cow<[u8]>>`
+// (заём внутри куска, копия через край в нули или в соседнюю секцию),
+// сканы секций — отрезками (`Image::stretches`) или окнами. Поднят с
+// локального `main` remu64 (9e3551e) до публикации: блок 12 ещё не в
+// `refs/facts/published` (= df14250, проверено 2026-09-29).
+const _: () = assert!(rdex::facts::FACTS_VERSION == 12);
 
 mod cancel;
 mod directories;
@@ -46,6 +55,6 @@ pub use imports::Import;
 pub use minidump::{
     DumpMeta, GuessedProtection, HeaderlessModule, HiddenEvidence, HiddenModuleInfo, LdrList,
 };
-pub use pe::{Image, ImageError, Module, Section};
+pub use pe::{ByteStretch, Image, ImageError, Module, Section};
 pub use relocs::PointerRelocations;
 pub use seeds::{SeedEntry, SeedKind};

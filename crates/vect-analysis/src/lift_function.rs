@@ -121,12 +121,12 @@ pub fn lift_function(
             // второй раз декодируем только на отказе, где длины от него нет
             // (у нерасшифруемых байтов она 1, как у `decode_insn`).
             let before = ir.len();
-            let len = match lifter.lift_bytes(bytes, at, &mut ir) {
+            let len = match lifter.lift_bytes(&bytes, at, &mut ir) {
                 Ok(len) => len,
                 Err(error) => {
                     ir.truncate(before);
                     refused.push(Refusal { block: id, addr: at, error });
-                    dis.decode_insn(bytes, at).len
+                    dis.decode_insn(&bytes, at).len
                 }
             };
 

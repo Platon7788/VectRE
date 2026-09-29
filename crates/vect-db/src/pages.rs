@@ -50,18 +50,24 @@ pub struct PageBytes(Repr);
 
 #[derive(Clone)]
 enum Repr {
-    /// `image.bytes_at(addr, len)` — проверено при нарезке ([`PageMap::build`]),
-    /// а образ неизменяем.
+    /// `image.bytes_lent(addr, len)` — проверено при нарезке
+    /// ([`PageMap::build`]), а образ неизменяем.
     Shared {
         image: Arc<Image>,
         addr: u64,
         len: usize,
     },
+    /// Страница, которую образ одним куском не одалживает (F12, rdex 12:
+    /// PE хранит только байты файла): последняя страница секции, чьё ядро
+    /// или нахлёст заходит в заполнение нулями или в соседнюю секцию встык.
+    /// Копия при нарезке — по одной на край секции; не патч.
+    Seam(Box<[u8]>),
     Owned(Box<[u8]>),
 }
 
 impl PageBytes {
-    /// Страница владеет своей копией (её патчили).
+    /// Страница владеет своей копией, потому что её патчили. Копия края
+    /// секции ([`Repr::Seam`]) — не патч: `false`.
     pub fn is_owned(&self) -> bool {
         matches!(self.0, Repr::Owned(_))
     }
@@ -74,8 +80,8 @@ impl std::ops::Deref for PageBytes {
         match &self.0 {
             // `bytes_at` здесь не отказывает: диапазон проверен в `build`,
             // образ неизменяем. Пустой срез — страховка, не путь.
-            Repr::Shared { image, addr, len } => image.bytes_at(*addr, *len).unwrap_or(&[]),
-            Repr::Owned(b) => b,
+            Repr::Shared { image, addr, len } => image.bytes_lent(*addr, *len).unwrap_or(&[]),
+            Repr::Seam(b) | Repr::Owned(b) => b,
         }
     }
 }
@@ -138,11 +144,21 @@ impl PageMap {
                     .map_err(|_| OpenError::SectionOutsideImage(section.start))?;
                 // Нахлёст — сколько образ отдаст: у последней секции он может
                 // кончиться раньше, чем через HALO байт.
-                let len = (0..=HALO)
-                    .rev()
-                    .find_map(|halo| image.bytes_at(start, core + halo).map(<[u8]>::len))
+                let len = usize::try_from(image.readable_len(start, (core + HALO) as u64))
+                    .ok()
+                    .filter(|&len| len >= core)
                     .ok_or(OpenError::SectionOutsideImage(section.start))?;
-                let bytes = PageBytes(Repr::Shared { image: Arc::clone(image), addr: start, len });
+                // Заём, если образ держит страницу одним куском; иначе копия
+                // (край секции, F12) — те же байты, что прочёл бы `bytes_at`.
+                let repr = if image.bytes_lent(start, len).is_some() {
+                    Repr::Shared { image: Arc::clone(image), addr: start, len }
+                } else {
+                    let bytes = image
+                        .bytes_at(start, len)
+                        .ok_or(OpenError::SectionOutsideImage(section.start))?;
+                    Repr::Seam(bytes.into_owned().into_boxed_slice())
+                };
+                let bytes = PageBytes(repr);
                 let page = Page::builder(start, end, bytes)
                     .start_durability(salsa::Durability::HIGH)
                     .end_durability(salsa::Durability::HIGH)
@@ -295,7 +311,7 @@ impl CodeSource for PageSource<'_> {
     /// исполняемых секций отдаётся из `ImageInput.parsed` как есть; оба
     /// конца проверяются, чтобы чтение, начавшееся в данных и залезшее в
     /// код, не обошло страницы (и патчи) стороной.
-    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
         if len == 0 || len > HALO + 1 {
             return None;
         }
@@ -304,7 +320,7 @@ impl CodeSource for PageSource<'_> {
             return self.image.bytes_at(addr, len);
         }
         let (page, off) = self.db.pages().locate(addr)?;
-        page.bytes(self.db).get(off..off.checked_add(len)?)
+        page.bytes(self.db).get(off..off.checked_add(len)?).map(std::borrow::Cow::Borrowed)
     }
 
     /// То же правило, что у `impl CodeSource for Image`: дословно оно.

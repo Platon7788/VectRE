@@ -110,7 +110,7 @@ fn a_minidump_fixture_yields_mapped_bytes_without_copying_the_file() {
     let image = Image::open_path(&file.0).expect("rdex must accept this dump");
     assert_eq!(library_temp_files(), before, "the library must not spill the dump into temp_dir()");
 
-    assert_eq!(image.bytes_at(PAYLOAD_ADDR, PAYLOAD.len()), Some(PAYLOAD));
+    assert_eq!(image.bytes_at(PAYLOAD_ADDR, PAYLOAD.len()).as_deref(), Some(PAYLOAD));
     assert_eq!(image.bytes_at(PAYLOAD_ADDR + PAYLOAD.len() as u64, 1), None);
     assert_eq!(
         image.bytes_at(PAYLOAD_ADDR + 1, PAYLOAD.len()),
@@ -190,7 +190,7 @@ fn a_module_with_captured_headers_gets_its_pdata_from_memory() {
             pe_fixture::RuntimeFunction { begin_rva: 0x1020, end_rva: 0x1080 },
         ])
         .build();
-    let mapped = rdex::facts::PeImage::load(&pe_file).expect("fixture is a PE").image().to_vec();
+    let mapped = rdex::facts::PeImage::load(&pe_file).expect("fixture is a PE").image().to_flat();
     let base = pe_fixture::PREFERRED_BASE_64;
     let dump = minidump_with_mapped_bytes(
         base,
@@ -240,7 +240,7 @@ fn dump_of_module_with_exports(patch: impl FnOnce(&mut [u8])) -> DumpFile {
         ])
         .build();
     let mut mapped =
-        rdex::facts::PeImage::load(&pe_file).expect("fixture is a PE").image().to_vec();
+        rdex::facts::PeImage::load(&pe_file).expect("fixture is a PE").image().to_flat();
     patch(&mut mapped);
     let base = pe_fixture::PREFERRED_BASE_64;
     let dump = minidump_with_mapped_bytes(
@@ -292,7 +292,7 @@ fn a_hostile_export_count_in_a_dump_module_is_refused_by_name_not_allocated() {
 /// в `crates/vect-image/fuzz/seeds/minidump_open/` (без них libFuzzer
 /// начинал с пустого корпуса и почти не выходил за заголовок: cov 531).
 fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
-    let mapped = |pe: Vec<u8>| rdex::facts::PeImage::load(&pe).expect("PE").image().to_vec();
+    let mapped = |pe: Vec<u8>| rdex::facts::PeImage::load(&pe).expect("PE").image().to_flat();
     let base = pe_fixture::PREFERRED_BASE_64;
     let with_pdata = mapped(
         pe_fixture::x64()
@@ -400,7 +400,7 @@ fn file_and_its_dump(path: &str) -> Option<(Image, Image, String)> {
     let file = std::fs::read(path).ok()?;
     let pe = rdex::facts::PeImage::load(&file).expect("a real PE");
     let base = pe.base();
-    let mapped = pe.image().to_vec();
+    let mapped = pe.image().to_flat();
     let size = u32::try_from(mapped.len()).expect("image under 4 GiB");
     let dump = DumpFile::write(&minidump_with_mapped_bytes(base, &mapped, base, size, path));
     let from_dump = Image::open_path(&dump.0).expect("rdex must accept this dump");
@@ -458,7 +458,7 @@ fn a_hostile_import_directory_in_a_dump_module_is_refused_by_name() {
     };
     let pe = rdex::facts::PeImage::load(&file).expect("a real PE");
     let base = pe.base();
-    let mut mapped = pe.image().to_vec();
+    let mut mapped = pe.image().to_flat();
     let nt = u32::from_le_bytes(mapped[0x3C..0x40].try_into().unwrap()) as usize;
     let import_dir = nt + 4 + 20 + 0x70 + 8; // PE32+: DataDirectory[1]
     let text = pe.sections().iter().find(|s| s.name == ".text").expect(".text").rva;
@@ -507,7 +507,7 @@ fn unnamed_iat_slots_of_a_dump_module_are_named_through_the_other_modules_export
     };
     let pe = rdex::facts::PeImage::load(&file).expect("a real PE");
     let base = pe.base();
-    let mut mapped = pe.image().to_vec();
+    let mut mapped = pe.image().to_flat();
     let get32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
     let nt = get32(&mapped, 0x3C) as usize;
     let import_rva = get32(&mapped, nt + 4 + 20 + 0x70 + 8) as usize; // PE32+: DataDirectory[1]
@@ -532,7 +532,7 @@ fn unnamed_iat_slots_of_a_dump_module_are_named_through_the_other_modules_export
     )
     .expect("fixture is a PE")
     .image()
-    .to_vec();
+    .to_flat();
     mapped[first_thunk..first_thunk + 8].copy_from_slice(&(lib_base + 0x1040).to_le_bytes());
     mapped[first_thunk + 8..first_thunk + 16].copy_from_slice(&(lib_base + 0x1000).to_le_bytes());
 
@@ -614,7 +614,7 @@ fn listing_sections_of_a_dump_module_follow_its_section_table() {
     let pe_file = pe_fixture::x64()
         .with_pdata(vec![pe_fixture::RuntimeFunction { begin_rva: 0x1000, end_rva: 0x1020 }])
         .build();
-    let mapped = rdex::facts::PeImage::load(&pe_file).expect("fixture is a PE").image().to_vec();
+    let mapped = rdex::facts::PeImage::load(&pe_file).expect("fixture is a PE").image().to_flat();
     let base = pe_fixture::PREFERRED_BASE_64;
     let dump = minidump_with_mapped_bytes(
         base,
@@ -701,11 +701,11 @@ fn a_module_without_pages_in_the_dump_is_read_from_its_image_on_disk() {
     let image = Image::open_path(&dump.0).expect("the dump opens");
 
     // Байты: заголовки и `.text` — из файла, окно — из дампа.
-    assert_eq!(image.bytes_at(base, 2), Some(&b"MZ"[..]));
+    assert_eq!(image.bytes_at(base, 2).as_deref(), Some(&b"MZ"[..]));
     let text_at = base + u64::from(pe_fixture::TEXT_RVA);
-    assert_eq!(image.bytes_at(text_at, 0x10), Some(&text[..0x10]));
-    assert_eq!(image.bytes_at(window_at, 0x10), Some(&window[..]));
-    assert_eq!(image.bytes_at(window_at + 0x10, 0x10), Some(&text[0x20..0x30]));
+    assert_eq!(image.bytes_at(text_at, 0x10).as_deref(), Some(&text[..0x10]));
+    assert_eq!(image.bytes_at(window_at, 0x10).as_deref(), Some(&window[..]));
+    assert_eq!(image.bytes_at(window_at + 0x10, 0x10).as_deref(), Some(&text[0x20..0x30]));
 
     // Секции модуля: куски с диска вокруг захваченного окна, `.text` —
     // исполняемый, всё с диска — только для чтения.
@@ -759,7 +759,7 @@ fn a_module_without_pages_in_the_dump_is_read_from_its_image_on_disk() {
 #[test]
 fn a_dump_with_every_header_captured_reads_nothing_from_disk() {
     let pe_file = pe_fixture::x64().build();
-    let mapped = rdex::facts::PeImage::load(&pe_file).expect("fixture is a PE").image().to_vec();
+    let mapped = rdex::facts::PeImage::load(&pe_file).expect("fixture is a PE").image().to_flat();
     let base = pe_fixture::PREFERRED_BASE_64;
     let dump = DumpFile::write(&minidump_with_ranges(
         &[(base, &mapped)],
@@ -771,4 +771,38 @@ fn a_dump_with_every_header_captured_reads_nothing_from_disk() {
     assert!(image.dump_meta().expect("a dump").headerless_modules.is_empty());
     assert_eq!(image.sections().len(), 1);
     assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
+}
+
+/// F12 (rdex 12, `MemoryTrait::stretch_at`): память дампа, которую отдаёт
+/// rdex, знает без чтения страниц, где кончается захваченный диапазон
+/// (`Held` до его конца) и где начнётся следующий (`Absent` до него). Своих
+/// реализаций `MemoryTrait` у VectRE нет — дамп читается памятью rdex, —
+/// так что проверка здесь: ответ тот, на который опирается
+/// `Image::stretches`, и отрезки дампа — ровно захваченные диапазоны, дыра
+/// перепрыгнута, не прочитана.
+#[test]
+fn a_dump_knows_its_stretches_without_reading_pages() {
+    use rdex::facts::{MemoryTrait as _, MinidumpLoader, ProcessTrait as _, Stretch};
+    let second = PAYLOAD_ADDR + 0x3000;
+    let dump = minidump_with_ranges(
+        &[(PAYLOAD_ADDR, PAYLOAD), (second, PAYLOAD)],
+        MODULE_BASE,
+        MODULE_SIZE,
+        MODULE_NAME,
+    );
+    let file = DumpFile::write(&dump);
+    let loader = MinidumpLoader::load(&file.0).expect("rdex must accept this dump");
+    let memory = loader.create_memory().expect("memory");
+    let end = PAYLOAD_ADDR + PAYLOAD.len() as u64;
+    assert_eq!(memory.stretch_at(PAYLOAD_ADDR + 3), Stretch::Held { end });
+    assert_eq!(memory.stretch_at(end), Stretch::Absent { end: second });
+    assert_eq!(memory.stretch_at(second + PAYLOAD.len() as u64), Stretch::Absent { end: u64::MAX });
+
+    let image = Image::open_path(&file.0).expect("the same dump as an image");
+    let stretches = image.stretches(PAYLOAD_ADDR, 0x4000);
+    let got: Vec<(u64, &[u8], u64)> =
+        stretches.iter().map(|s| (s.addr, &s.bytes[..], s.zero_after)).collect();
+    assert_eq!(got, vec![(PAYLOAD_ADDR, PAYLOAD, 0), (second, PAYLOAD, 0)]);
+    assert_eq!(image.readable_len(PAYLOAD_ADDR, 0x4000), PAYLOAD.len() as u64);
+    assert_eq!(image.readable_len(end, 0x4000), 0, "a hole reads nothing");
 }

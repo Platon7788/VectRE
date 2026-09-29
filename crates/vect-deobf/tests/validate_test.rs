@@ -35,10 +35,10 @@ struct Table {
 }
 
 impl CodeSource for Table {
-    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
         let off = usize::try_from(addr.checked_sub(TABLE)?).ok()?;
         let end = off.checked_add(len)?;
-        (end <= self.bytes.len()).then(|| &self.bytes[off..end])
+        (end <= self.bytes.len()).then(|| std::borrow::Cow::Borrowed(&self.bytes[off..end]))
     }
 
     fn is_executable(&self, _addr: u64) -> bool {

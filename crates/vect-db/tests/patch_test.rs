@@ -55,7 +55,7 @@ fn choose_target(file: &[u8], db: &Database, img: ImageInput, all: &[u64]) -> Ta
             let mut at = block.start;
             while at < block.end {
                 let Some(bytes) = src.bytes_at(at, 15) else { break };
-                let d = dis.decode_at(bytes, at);
+                let d = dis.decode_at(&bytes, at);
                 let addr = d.next_addr() - 1;
                 at = d.next_addr();
                 if d.flow != Flow::Next || d.len < 2 || addr == block.end - 1 {
@@ -374,7 +374,7 @@ struct TraceSrc<'a> {
 }
 
 impl CodeSource for TraceSrc<'_> {
-    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
         self.reads.borrow_mut().push((addr, len));
         self.inner.bytes_at(addr, len)
     }

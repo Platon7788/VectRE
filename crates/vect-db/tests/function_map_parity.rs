@@ -354,7 +354,7 @@ fn discovery_seeded_from_the_function_map_against_todays_functions() {
             .difference(&today)
             .take(3)
             .map(|&a| {
-                let d = dis.decode_at(image.bytes_at(a, 16).unwrap_or(&[]), a);
+                let d = dis.decode_at(&image.bytes_at(a, 16).unwrap_or_default(), a);
                 format!("{a:#x} `{}`", d.text)
             })
             .collect();

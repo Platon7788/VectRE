@@ -249,12 +249,12 @@ struct Patched<'a> {
 }
 
 impl CodeSource for Patched<'_> {
-    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
         let end = self.base.saturating_add(self.bytes.len() as u64);
         let last = addr.saturating_add(len as u64);
         if addr >= self.base && last <= end {
             let off = (addr - self.base) as usize;
-            return Some(&self.bytes[off..off + len]);
+            return Some(std::borrow::Cow::Borrowed(&self.bytes[off..off + len]));
         }
         if last <= self.base || addr >= end {
             return self.inner.bytes_at(addr, len);

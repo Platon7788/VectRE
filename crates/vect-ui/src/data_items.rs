@@ -118,7 +118,7 @@ impl DataIndex<'_> {
     pub fn value_at(&self, addr: u64, width: usize) -> Option<u64> {
         let b = self.image.bytes_at(addr, width)?;
         let mut v = [0u8; 8];
-        v[..width].copy_from_slice(b);
+        v[..width].copy_from_slice(&b);
         Some(u64::from_le_bytes(v))
     }
 
