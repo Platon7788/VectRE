@@ -16,7 +16,7 @@
 `4407a1d` (он же `refs/facts/published`, фасад версии 11; `origin/main` =
 `d25bd4a`). «У rdex» — последняя колонка их реестра; «у VectRE» — где
 ответ rdex уже в нашем коде (хэш коммита VectRE) или почему ещё нет.
-Новые и повторные просьбы этого раунда — в конце файла (R19′…R24).
+Новые и повторные просьбы этого раунда — в конце файла (R19′…R24; R25 — F12, 2026-09-29).
 
 | № | У rdex | У VectRE |
 |---|---|---|
@@ -30,7 +30,7 @@
 | R8 | done (task R8) | в коде: `Cancel` во всех `_with`-дверях; без двери — `rebuild_imports_from_memory*`, `thread_stacks_all` (повтор ниже) |
 | R9 | in progress — T0, T1 merged; T2 pending review | ждём T3c–T5 для стадии CS (приоритет ниже) |
 | R10 | queued — order pending owner | **закрыть**: демангл один — `rdex::demangle` через фасад (R18); у VectRE своего нет (ниже) |
-| R11 | done (task R11) | в коде: ограда `rdex_facade_only`, пин `FACTS_VERSION == 11` |
+| R11 | done (task R11) | в коде: ограда `rdex_facade_only`, пин `FACTS_VERSION == 12` (F12, 2026-09-29: блок 12 FUZZ-F1 поднят с локального `main` 9e3551e до публикации; `refs/facts/published` = df14250 — ещё версия 11) |
 | R12 | answered (task DEPS) | — |
 | R13 | done, awaiting review (task R13, rounds 1–3) | в коде: EXT-1 `99c1783` — `disjoint_functions` удалён, `PE0068` в диагностике |
 | R14 | done (FACADE2/3) | в коде (п. 1–4, 6); п. 5 `ImageSource` не нужен — дамп различаем по `DumpMeta` |
@@ -724,6 +724,38 @@ VectRE держит вид как `Box<dyn MemoryTrait>` рядом с загр�
 `GetModuleFileNameExW` дал при записи; `served` модуля — его заголовки и
 секции без `IMAGE_SCN_MEM_WRITE` минус IAT, те же, что `find_region`
 отдаёт вне захваченного.
+
+## R25. После перехода на фасад 12 (FUZZ-F1) — F12, 2026-09-29
+
+VectRE перешёл на `FACTS_VERSION == 12` (ветка `stage-f12`): `Image::bytes_at`
+— `Cow` (заём внутри куска, копия через край в нули), сканы секций —
+отрезками и окнами, `relocation_blocks_typed`, `HeaderGeometry` — ошибка
+открытия с вашим текстом. Ворота — PASS с прежними эталонами. Три вопроса
+по краям миграции:
+
+1. **`PeInspect` не видит отказ геометрии.** Проба образца в GUI читает
+   заголовки `PeInspect::from_bytes` (без загрузки образа); образ с
+   `ImageBase + SizeOfImage` за 2^64 она принимала, и отказ
+   (`PeLoadError::HeaderGeometry`) приходил только после «Анализировать».
+   VectRE повторил правило в пробе (тот же текст, тест сверяет его с
+   загрузчиком), но правило — ваше. Просьба (additive): `PeInspect` отдаёт
+   отказ загрузчика, который видно по заголовкам (`load_refusal()` или
+   запись в `anomalies` с кодом `PE…`), — тогда проба не дублирует.
+2. **`PE1014` фасаду не виден.** Строка FUZZ-F1 называет новую заметку
+   `LoadNote::ExportNamesInZeroFill`, но дверь с заметками экспорта
+   (`read_pe_exports_with_notes_typed`) — не в `rdex::facts`; через фасад
+   (`read_pe_exports_typed`) заметку не получить. `PE1015` виден
+   (`relocation_blocks_typed` отдаёт заметки). Просьба: дверь с заметками
+   в фасад (additive) — или строка в §0, что `PE1014` внутренний.
+3. **Вопрос: какое имя у экспорта с несколькими именами.** Фикстура
+   VectRE (`exports_test::export_names_in_zero_fill_are_what_rdex_reads`):
+   одна функция, `NumberOfNames` = 0x300 — первое имя `parse_header`,
+   остальные слоты в нулях (указатель 0 → `MZ`, индекс ординала 0).
+   `read_pe_exports_typed` отдаёт один экспорт с именем `MZ`:
+   `parse_header` пропало. На враждебном входе это не беда, но у настоящих
+   DLL бывают два имени на один ординал — какое из них отвечает rdex
+   (последнее?), и не нужен ли `PeExport` со всеми именами (алиасы)?
+   Поведение не новое (FUZZ-F1 его не меняет) — вопрос, не жалоба.
 
 ## Приоритет R9 для CS
 
