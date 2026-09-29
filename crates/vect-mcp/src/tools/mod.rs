@@ -793,7 +793,7 @@ impl VectServer {
         }
         // LOG-1: чтение и разбор этого слота (у образа, открытого раньше, —
         // того первого открытия).
-        Ok(with_perf(both(text, &out)?, std::slice::from_ref(slot.open_report())))
+        Ok(with_perf(both(text, &out)?, slot.open_reports()))
     }
 
     #[tool(
