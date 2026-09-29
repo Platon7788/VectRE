@@ -28,8 +28,13 @@
 //!
 //! **XREF.** Счёт — одним заданием пула на все строки (`Job::StringXrefs`):
 //! три набора ссылок на данные — memo salsa, на строку три двоичных поиска
-//! (см. `worker::string_xref_counts`). Пока discovery не кончилась, счёта
-//! нет: колонка пуста, в строке состояния — почему.
+//! (см. `worker::string_xref_counts`; mshtml.dll, 275 тыс. строк — 74 мс).
+//! Пока discovery не кончилась, счёта нет: колонка пуста, в строке состояния
+//! — почему.
+//!
+//! Замер — `strings_window_measure` (`#[ignore]`, release): кадр окна
+//! 0,1 мс в покое и 0,5–0,6 мс при прокрутке и на 275 тыс., и на 10⁶ строк;
+//! порядок на 10⁶ — 30–100 мс фильтр, 0,2–0,65 с сортировка (в фоне).
 
 use std::cmp::Ordering;
 use std::fmt::Write as _;
@@ -646,7 +651,11 @@ fn body(ui: &mut Ui, fr: &StringsFrame<'_>, win: &mut StringsWindow) -> Option<S
         state_line(ui, &loc.t(Key::StringsRegexError).replace("{err}", err), danger());
     }
     let Some(shown) = win.shown.as_ref() else {
-        state_line(ui, loc.t(Key::StringsFiltering), muted());
+        // Первый порядок ещё считается (или первое же выражение неверно —
+        // ошибка уже под полем).
+        if win.filtering() {
+            state_line(ui, loc.t(Key::StringsFiltering), muted());
+        }
         return None;
     };
     // Порядок — для тех строк, по которым он посчитан (новые строки
@@ -1111,11 +1120,16 @@ mod tests {
             let counts = counts.expect("counts after discovery");
             let referenced = counts.iter().filter(|&&n| n > 0).count();
             println!(
-                "Job::StringXrefs: {} ({} of {} strings referenced)",
+                "Job::StringXrefs, first (builds data_refs memo): {} ({} of {} strings referenced)",
                 ms(t0.elapsed()),
                 referenced,
                 counts.len()
             );
+            // Второй раз: наборы ссылок уже в memo — цена самого счёта.
+            let t0 = Instant::now();
+            worker.send(Job::StringXrefs { image_id: id, functions_version: 0 });
+            let _ = recv(&|m| matches!(m, Msg::StringXrefs { .. }));
+            println!("Job::StringXrefs again (memoized ref sets): {}", ms(t0.elapsed()));
             sets.push((image.clone(), rows.into(), Some(counts.into())));
         } else {
             println!("{image}: not present — only the synthetic set");
