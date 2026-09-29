@@ -8805,7 +8805,7 @@ mod tests {
         assert!(app.error.is_none(), "no sticky error banner");
     }
 
-    /// F12: образ, чей `ImageBase + SizeOfImage` уходит за потолок адресного
+    /// F12/F14: образ, чей `ImageBase + SizeOfImage` уходит за потолок адресного
     /// пространства (rdex 12 отказывает, `PeLoadError::HeaderGeometry`), —
     /// тост с текстом загрузчика, не паника воркера и не пустое «не открылся».
     #[test]
@@ -8825,7 +8825,8 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let err = probe.expect_err("the probe refuses the geometry");
         let loader = db.expect("the loader refuses it too").to_string();
-        assert!(loader.contains(err.trim_start_matches("not a usable PE image: ")), "{loader}");
+        // F14: одно правило (`load_refusal`) — одно предложение, целиком.
+        assert_eq!(err, loader);
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.view.add_scratch(scratch_tab("vect-ui-geometry.exe"));

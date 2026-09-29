@@ -61,8 +61,9 @@ pub struct SampleProbe {
 /// Первое чтение заголовков: DOS-заголовок, NT-заголовки и таблица секций
 /// обычного образа. Дальше — только если таблица лежит дальше.
 const HEAD_READ: u64 = 4096;
-/// Предел заголовков пробы: таблица секций за ним — отказ пробы (полное
-/// открытие образа разберёт такой файл само).
+/// Предел заголовков пробы: таблица секций или `SizeOfHeaders` за ним —
+/// отказ пробы (для `load_refusal` такая голова — файл, обрезанный внутри
+/// заголовков; полное открытие образа разберёт такой файл само).
 const HEAD_LIMIT: u64 = 16 << 20;
 /// Предел блока `VS_VERSIONINFO` (настоящие — единицы килобайт).
 const VERSION_LIMIT: u32 = 1 << 20;
@@ -211,15 +212,24 @@ fn u32_at(b: &[u8], at: u64) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
 }
 
-/// Сколько байт от начала файла нужно, чтобы в них вошли NT-заголовки и
-/// таблица секций, — по тому, что уже прочитано в `head`.
+/// Сколько байт от начала файла нужно, чтобы в них вошли NT-заголовки,
+/// таблица секций и все `SizeOfHeaders` байт, — по тому, что уже прочитано
+/// в `head`.
+///
+/// F14: `PeInspect::load_refusal` отвечает на голову короче
+/// `SizeOfHeaders` как на файл, обрезанный внутри заголовков (так их
+/// видел бы загрузчик), поэтому проба читает заголовки целиком, а не до
+/// конца таблицы секций. `SizeOfHeaders` лежит на `+60` опционального
+/// заголовка у обеих разрядностей.
 fn headers_end(head: &[u8]) -> Option<u64> {
     let nt = u64::from(u32_at(head, 0x3C)?);
     let (Some(sections), Some(optional)) = (u16_at(head, nt + 6), u16_at(head, nt + 20)) else {
         // COFF-заголовок ещё не прочитан: сначала — до его конца.
         return Some(nt + 24);
     };
-    Some(nt + 24 + u64::from(optional) + 40 * u64::from(sections))
+    let table_end = nt + 24 + u64::from(optional) + 40 * u64::from(sections);
+    let size_of_headers = u32_at(head, nt + 24 + 60).map_or(0, u64::from);
+    Some(table_end.max(size_of_headers))
 }
 
 /// Факты PE ограниченными чтениями: заголовки до конца таблицы секций
@@ -228,8 +238,9 @@ fn headers_end(head: &[u8]) -> Option<u64> {
 fn pe_facts<R: Read + Seek>(r: &mut R, len: u64) -> Result<PeFacts, String> {
     let io = |e: std::io::Error| e.to_string();
     let mut head = read_at(r, len, 0, HEAD_READ).map_err(io)?;
-    // Не больше трёх шагов: DOS → COFF → таблица секций.
-    for _ in 0..3 {
+    // Не больше четырёх шагов: DOS → COFF → таблица секций →
+    // `SizeOfHeaders` (поле могло лечь за прочитанное).
+    for _ in 0..4 {
         match headers_end(&head) {
             Some(end) if end > head.len() as u64 && (head.len() as u64) < len.min(HEAD_LIMIT) => {
                 head = read_at(r, len, 0, end.min(HEAD_LIMIT)).map_err(io)?;
@@ -238,17 +249,14 @@ fn pe_facts<R: Read + Seek>(r: &mut R, len: u64) -> Result<PeFacts, String> {
         }
     }
     let info = PeInspect::from_bytes(&head).map_err(|e| e.to_string())?;
-    // F12 (rdex 12): образ, чей конец (`ImageBase + SizeOfImage`) уходит за
-    // потолок адресного пространства, загрузчик rdex отвергает
-    // (`PeLoadError::HeaderGeometry`), а `PeInspect` заголовков не меряет.
-    // Проба говорит это сразу — тостом при открытии, а не отказом анализа
-    // после «Анализировать»; текст — как у загрузчика.
-    if info.preferred_base.checked_add(u64::from(info.size_of_image)).is_none() {
-        return Err(format!(
-            "not a usable PE image: this image is mapped at {:#x} with a SizeOfImage of {:#x}, \
-             which runs past the end of the address space",
-            info.preferred_base, info.size_of_image
-        ));
+    // F12 → F14 (rdex 14, R25.1): заголовки, которые загрузчик rdex
+    // отвергает (`PeImage::load`: `PE0005`, `PE0013` — и конец образа за
+    // 2^64, — `PE0015`, `PE0003`, `PE0004`), проба отвергает сразу — тостом
+    // при открытии, а не отказом анализа после «Анализировать». Правило и
+    // предложение — самого загрузчика (`load_refusal`), префикс — как у
+    // ошибки открытия (`ImageError::NotAPe`).
+    if let Some(refusal) = info.load_refusal() {
+        return Err(format!("not a usable PE image: {refusal}"));
     }
     let table = SectionTable::read(&head);
     let sections =
@@ -697,5 +705,47 @@ mod tests {
         assert_eq!(facts.sections, plain.sections);
         assert_eq!(facts.version, plain.version);
         assert!(file.read <= 64 << 10, "read {} bytes of an {len}-byte file", file.read);
+    }
+
+    /// F14 (rdex 14, R25.1): проба отвергает ровно те заголовки, что
+    /// загрузчик, и тем же текстом — правило одно (`load_refusal`), копии в
+    /// пробе нет. Заголовки длиннее 4 КиБ (`SizeOfHeaders` 0x1400) проба
+    /// читает целиком: с головой до конца таблицы секций rdex ответил бы
+    /// «обрезан внутри заголовков», а загрузчик говорит о другом.
+    #[test]
+    fn the_probe_refuses_what_the_loader_refuses_with_its_sentence() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/cond-x64-Od.exe");
+        if !vect_image::test_input::present(&path) {
+            return;
+        }
+        let file = std::fs::read(&path).expect("read");
+        let oh = u32::from_le_bytes(file[0x3C..0x40].try_into().unwrap()) as usize + 24;
+        let patched = |fields: &[(usize, &[u8])]| {
+            let mut f = file.clone();
+            for &(at, bytes) in fields {
+                f[oh + at..oh + at + bytes.len()].copy_from_slice(bytes);
+            }
+            f
+        };
+        let top = 0xFFFF_FFFF_FFFF_0000u64.to_le_bytes();
+        let big = 0x0010_0000u32.to_le_bytes();
+        let cases = [
+            ("as built", file.clone()),
+            // ImageBase у потолка, SizeOfImage 1 МиБ: конец за 2^64.
+            ("image end past 2^64", patched(&[(0x18, &top), (56, &big)])),
+            ("SizeOfHeaders past 4 KiB", patched(&[(60, &0x1400u32.to_le_bytes())])),
+            ("sub-page SectionAlignment", patched(&[(32, &0x200u32.to_le_bytes())])),
+        ];
+        let mut refused = 0;
+        for (what, bytes) in cases {
+            let probe = pe_facts(&mut std::io::Cursor::new(&bytes), bytes.len() as u64)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let loader = vect_image::Image::open(&bytes).map(|_| ()).map_err(|e| e.to_string());
+            assert_eq!(probe, loader, "{what}");
+            refused += usize::from(loader.is_err());
+        }
+        assert_eq!(refused, 3, "every patched header is refused");
     }
 }
