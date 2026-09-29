@@ -1242,3 +1242,19 @@ MG-2 (влит при сломанной сборке): `cargo xtask check` — 
 коммитом); после — PASS, `project_test`
 (`xrefs_and_function_show_the_overlay_name`) PASS; clippy
 `--workspace --all-targets -D warnings` чист.
+
+## MG-3 (сделано 2026-09-29, ветка `stage-mg-3`)
+
+Коммиты `c864400`, `dddc0cc`, `24993c0`, `607ac79`, `66ca9bc`. GUI отдаёт
+MCP на `127.0.0.1:7392` (выкл. по умолчанию, токен при первом включении,
+Настройки → MCP): те же инструменты, что `vectre-mcp` (без `patch` /
+`patches`), над вкладками и базой salsa GUI. Чтения агента — `Job::Agent` в
+пуле GUI (очередь между High и Mid, доля `max(1, N/2)`, перепись — одна),
+мимо UI-потока; жизненный цикл хоста — на своём потоке; закрытая вкладка —
+«closed in the GUI», остановка хоста и выход — «VectRE GUI is closing».
+Клик пользователя при занятой доле агента — 0,09 мс. App без окна — фича
+`test-harness`. Отступления (12) и замеры — в плане, «MG-3 — итог»; ручная
+проверка — там же. Гейты `gui_mirror_test` (новый), `mirror_test`,
+`incremental_gate`, `memory_gate` — PASS. `cargo xtask check` — PASS, кроме
+`vect-image` `minidump_test` (`../remu64` `8307e8fb` сливает соседние
+отрезки дампа; вне MG-3, не адаптировано). **Дальше:** MG-4.
