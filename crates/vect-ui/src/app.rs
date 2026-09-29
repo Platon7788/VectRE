@@ -8413,6 +8413,37 @@ mod tests {
         assert!(app.error.is_none(), "no sticky error banner");
     }
 
+    /// F12: образ, чей `ImageBase + SizeOfImage` уходит за потолок адресного
+    /// пространства (rdex 12 отказывает, `PeLoadError::HeaderGeometry`), —
+    /// тост с текстом загрузчика, не паника воркера и не пустое «не открылся».
+    #[test]
+    fn an_image_ending_past_the_address_space_is_an_error_toast_naming_it() {
+        let Ok(mut pe) = std::fs::read(r"C:\Windows\System32\notepad.exe") else { return };
+        let e_lfanew = u32::from_le_bytes(pe[0x3C..0x40].try_into().unwrap()) as usize;
+        let oh = e_lfanew + 24;
+        pe[oh + 0x18..oh + 0x20].copy_from_slice(&0xFFFF_FFFF_FFFF_0000u64.to_le_bytes());
+        let path = std::env::temp_dir().join("vect-ui-geometry.exe");
+        std::fs::write(&path, &pe).unwrap();
+        // Открытие файла — проба образца (`Job::Open` → `OpenedScratch` →
+        // `ProbeSample`): её отказ и есть тост при открытии.
+        let probe = crate::sample_probe::SampleProbe::probe(&path);
+        // Тот же файл через загрузчик rdex (путь «Анализировать») — тот же
+        // отказ, тем же текстом.
+        let db = vect_db::open_path_with(&path, None, &vect_db::job_cancel()).err();
+        let _ = std::fs::remove_file(&path);
+        let err = probe.expect_err("the probe refuses the geometry");
+        let loader = db.expect("the loader refuses it too").to_string();
+        assert!(loader.contains(err.trim_start_matches("not a usable PE image: ")), "{loader}");
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.view.add_scratch(scratch_tab("vect-ui-geometry.exe"));
+        app.handle_msg(Msg::SampleProbed { image_id: crate::SCRATCH_IMAGE_ID, probe: Err(err) });
+        let texts = app.toasts.texts().join("\n");
+        assert!(texts.contains("not a usable PE image"), "{texts}");
+        assert!(texts.contains("runs past the end of the address space"), "{texts}");
+        assert!(app.error.is_none(), "no sticky error banner");
+    }
+
     fn scratch_tab(name: &str) -> crate::view::ImageTab {
         scratch_tab_id(name, crate::SCRATCH_IMAGE_ID)
     }

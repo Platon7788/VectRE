@@ -238,6 +238,18 @@ fn pe_facts<R: Read + Seek>(r: &mut R, len: u64) -> Result<PeFacts, String> {
         }
     }
     let info = PeInspect::from_bytes(&head).map_err(|e| e.to_string())?;
+    // F12 (rdex 12): образ, чей конец (`ImageBase + SizeOfImage`) уходит за
+    // потолок адресного пространства, загрузчик rdex отвергает
+    // (`PeLoadError::HeaderGeometry`), а `PeInspect` заголовков не меряет.
+    // Проба говорит это сразу — тостом при открытии, а не отказом анализа
+    // после «Анализировать»; текст — как у загрузчика.
+    if info.preferred_base.checked_add(u64::from(info.size_of_image)).is_none() {
+        return Err(format!(
+            "not a usable PE image: this image is mapped at {:#x} with a SizeOfImage of {:#x}, \
+             which runs past the end of the address space",
+            info.preferred_base, info.size_of_image
+        ));
+    }
     let table = SectionTable::read(&head);
     let sections =
         table.as_ref().and_then(|t| t.mapped(info.preferred_base)).unwrap_or_else(|| {
