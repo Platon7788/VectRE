@@ -542,7 +542,23 @@ impl Gui {
                 })?;
                 Ok((id, slot, warning))
             }
-            AgentReply::Refused(text) | AgentReply::Failed(text) => Err(OpenFailure::Gui(text)),
+            AgentReply::Refused(text) | AgentReply::Failed(text) => {
+                // GUI отказал своим путём (проба формата, разбор в пуле) —
+                // агенту текст отдельного сервера: разбор тем же путём, что у
+                // него (`headless::open_slot`). Только на отказе; разобрался —
+                // значит, дело не в файле, и остаётся текст GUI.
+                let shown = path.clone();
+                let parsed = tokio::task::spawn_blocking(move || {
+                    let path = Path::new(&shown);
+                    let pdb = vect_db::sidecar_pdb(path);
+                    vect_db::open_path_with_pdb(path, pdb.as_deref()).err()
+                })
+                .await;
+                match parsed {
+                    Ok(Some(source)) => Err(OpenFailure::Parse { path, source }),
+                    _ => Err(OpenFailure::Gui(text)),
+                }
+            }
             AgentReply::Done { .. } => {
                 Err(OpenFailure::Internal(format!("{path}: unexpected reply of the GUI to `open`")))
             }
