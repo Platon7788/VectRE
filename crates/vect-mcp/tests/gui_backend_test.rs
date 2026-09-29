@@ -25,7 +25,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use vect_mcp::testkit::{FakeGuiLink, HoldUntil};
 use vect_mcp::{
-    AgentCmd, AgentPriority, AgentReply, GuiLink as _, GuiProject, VectServer, Workspace,
+    AgentCmd, AgentPriority, AgentReply, GuiLink as _, GuiProject, TabGone, VectServer, Workspace,
 };
 
 /// Предохранитель ожиданий по сигналу, не мера скорости.
@@ -362,6 +362,28 @@ async fn the_project_belongs_to_the_gui() {
         call(&live, "set_comment", json!({ "image": "img1", "addr": entry, "text": "t" })).await;
     assert_eq!(got.is_error, Some(true));
     assert_eq!(text(&got), "agent writes are paused in the GUI");
+    // MG-4: GUI проверил вкладку записи заново и не нашёл её в проекте —
+    // тексты «no such image» и отдельного сервера, не текст GUI.
+    let rename = json!({ "image": "img1", "addr": entry, "name": "z" });
+    for (why, want) in [
+        (TabGone::Closed, "no such image: img1 (closed in the GUI)".to_owned()),
+        (
+            TabGone::ProjectChanged,
+            "no such image: img1 (the project changed in the GUI)".to_owned(),
+        ),
+        (
+            TabGone::NoProject,
+            "no project open (run `project_open` or `project_save` first)".to_owned(),
+        ),
+        (
+            TabGone::NotInProject,
+            format!("`{}` is not in the open project (run `project_save` first)", exe().display()),
+        ),
+    ] {
+        link.reply_to_writes(Some(AgentReply::Gone(why)));
+        let e = protocol_error(try_call(&live, "rename", rename.clone()).await);
+        assert_eq!(e, want, "{why:?}");
+    }
     link.reply_to_writes(None);
 
     // Scratch-вкладка рядом с проектом — отказ отдельного сервера.

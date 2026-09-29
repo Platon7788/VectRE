@@ -178,6 +178,83 @@ async fn opening_a_non_image_fails_like_vectre_mcp() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// MG-4: сеанс записи в проект — `rename` → `functions` → `decompile`, затем
+/// `set_comment`, `make_function` и снова `functions` — GUI-хост (проект
+/// открыт в GUI, образ — его вкладка) отвечает так же, как отдельный
+/// `vectre-mcp` со своей копией того же проекта; оба файла после сеанса
+/// держат одно и то же.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gui_host_answers_a_project_session_like_vectre_mcp() {
+    let Some(sample) = corpus("calls-x64-Od.exe") else { return };
+    let dir =
+        std::env::temp_dir().join(format!("vect-ui-gui-mirror-project-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (ours, theirs) = (dir.join("gui.vectre"), dir.join("headless.vectre"));
+    let mut ids = Vec::new();
+    for p in [&ours, &theirs] {
+        let project = vect_project::Project::create(p).expect("a project");
+        ids.push(project.add_image(&sample, None).expect("the sample"));
+    }
+    assert_eq!(ids[0], ids[1]);
+
+    let (harness, url, token) = start_gui();
+    tokio::task::block_in_place(|| {
+        harness.open_project(&ours, ids[0]);
+        assert!(harness.wait_tab(&sample, HANG).is_some(), "the project tab never got ready");
+    });
+    let gui = connect(&url, token.as_deref()).await;
+    let (headless_url, _guard) = common::headless().await;
+    let headless = connect(&headless_url, None).await;
+    let shown = sample.display().to_string();
+    call(&headless, "project_open", json!({ "path": theirs.display().to_string() })).await;
+    let opened = call(&headless, "open", json!({ "path": shown })).await;
+    assert_eq!(opened.structured_content.unwrap()["image"], "img1");
+    let listed = call(&gui, "images", json!({})).await;
+    assert!(text(&listed).starts_with("img1"), "{}", text(&listed));
+
+    let entry =
+        call(&gui, "entry", json!({ "image": "img1" })).await.structured_content.unwrap()["addr"]
+            .as_u64()
+            .unwrap();
+    // Начало блока внутри функции — seed `make_function`.
+    let (db, img) = vect_db::open_path(&sample).expect("open");
+    let found = vect_db::queries::functions(&db, img).clone();
+    let inner = found
+        .iter()
+        .flat_map(|&f| {
+            let g = vect_db::queries::cfg(&db, img, vect_db::queries::Function::new(&db, f));
+            g.blocks().map(|(_, b)| b.start).filter(|&s| s != f).collect::<Vec<_>>()
+        })
+        .find(|s| found.binary_search(s).is_err())
+        .expect("an inner block");
+    let session = [
+        ("rename", json!({ "image": "img1", "addr": entry, "name": "mirror_entry" })),
+        ("functions", json!({ "image": "img1", "limit": 10_000 })),
+        ("decompile", json!({ "image": "img1", "addr": entry })),
+        ("set_comment", json!({ "image": "img1", "addr": entry, "text": "mirrored" })),
+        ("make_function", json!({ "image": "img1", "addr": inner })),
+        ("make_function", json!({ "image": "img1", "addr": inner })),
+        ("functions", json!({ "image": "img1", "limit": 10_000 })),
+        ("rename", json!({ "image": "img1", "addr": 0x10, "name": "nowhere" })),
+        ("rename", json!({ "image": "img1", "addr": entry, "name": "" })),
+        ("functions", json!({ "image": "img1", "limit": 10_000 })),
+    ];
+    for (tool, args) in session {
+        let want = answer(try_call(&headless, tool, args.clone()).await);
+        let got = answer(try_call(&gui, tool, args.clone()).await);
+        assert_eq!(got, want, "{tool} {args}");
+    }
+    let state = |p: &Path| {
+        let p = vect_project::open_patiently(p, true, HANG).expect("read");
+        (p.names().unwrap(), p.comments().unwrap(), p.user_functions_of_image(ids[0]).unwrap())
+    };
+    assert_eq!(state(&ours), state(&theirs), "both projects hold the same");
+    drop(gui);
+    assert!(tokio::task::block_in_place(|| harness.shutdown()), "the GUI stopped in time");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Бинарь `vectre` рядом с `vect-ui` в каталоге сборки — тем же профилем.
 fn vectre_bin() -> &'static PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
