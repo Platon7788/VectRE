@@ -121,6 +121,8 @@ impl AgentWrite {
     }
 
     /// Инструмент MCP, чья это запись (тест шлюза сверяет с `tools/list`).
+    /// Читает только журнал шлюза тестов (`gate_log`) — под той же cfg.
+    #[cfg(any(test, feature = "test-harness"))]
     pub(crate) fn tool(&self) -> &'static str {
         match self {
             Self::Rename { .. } => "rename",
