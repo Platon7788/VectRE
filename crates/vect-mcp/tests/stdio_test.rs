@@ -58,7 +58,8 @@ async fn over_stdio_functions_prints_what_the_cli_prints() {
 
 /// Голые трубы: каждая строка stdout — JSON-RPC (журнал `debug` уходит
 /// в stderr), а закрытие stdin завершает процесс с кодом 0 — клиенту не
-/// нужно его убивать.
+/// нужно его убивать. Вызов инструмента — строка журнала вызовов (LOG-2)
+/// в stderr.
 #[test]
 fn stdout_carries_only_the_protocol_and_eof_ends_the_server() {
     use std::io::{BufRead as _, BufReader, Write as _};
@@ -82,24 +83,27 @@ fn stdout_carries_only_the_protocol_and_eof_ends_the_server() {
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"raw","version":"0"}}}"#,
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"images","arguments":{}}}"#,
     ];
     for r in requests {
         writeln!(stdin, "{r}").unwrap();
     }
     stdin.flush().unwrap();
     let mut ids = Vec::new();
-    while ids.len() < 2 {
+    while ids.len() < 3 {
         let line = stdout.next().expect("a reply line").unwrap();
         let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|e| {
             panic!("stdout must be JSON-RPC only, got {line:?}: {e}");
         });
         assert_eq!(v["jsonrpc"], "2.0", "{line}");
         ids.push(v["id"].as_u64().unwrap());
-        if ids.len() == 2 {
+        if v["id"] == 2 {
             assert_eq!(v["result"]["tools"].as_array().map(Vec::len), Some(37), "{line}");
         }
     }
-    assert_eq!(ids, [1, 2]);
+    // Ответы на 2 и 3 могут прийти в любом порядке: обработчики конкурентны.
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 2, 3]);
     drop(stdin);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let status = loop {
@@ -113,4 +117,12 @@ fn stdout_carries_only_the_protocol_and_eof_ends_the_server() {
     assert!(stdout.next().is_none(), "nothing after EOF");
     let logged = drain.join().unwrap();
     assert!(!logged.is_empty(), "with RUST_LOG=debug the server logs to stderr");
+    let journal: Vec<&str> =
+        logged.lines().filter(|l| l.contains(vect_mcp::journal::TARGET)).collect();
+    assert_eq!(journal.len(), 1, "one journal line per call:\n{logged}");
+    assert!(
+        journal[0].contains("images") && journal[0].contains("outcome=\"ok\""),
+        "{}",
+        journal[0]
+    );
 }

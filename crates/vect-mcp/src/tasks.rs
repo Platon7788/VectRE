@@ -172,7 +172,19 @@ impl VectServer {
                 return Ok(None);
             }
         }
-        Ok(Some(self.spawn_census(slot, kind, ctx.meta.get_progress_token(), ctx.peer.clone())))
+        // Журнал: запись задачи — по её завершении, время — от создания.
+        let pending = self.journal_begin(
+            crate::journal::CallKind::Task,
+            &request.name,
+            request.arguments.as_ref(),
+        );
+        Ok(Some(self.spawn_census(
+            slot,
+            kind,
+            ctx.meta.get_progress_token(),
+            ctx.peer.clone(),
+            pending,
+        )))
     }
 
     /// Запустить перепись как задачу.
@@ -182,6 +194,7 @@ impl VectServer {
         kind: CensusKind,
         progress_token: Option<ProgressToken>,
         peer: Peer<RoleServer>,
+        mut pending: Option<crate::journal::Pending>,
     ) -> Task {
         let options =
             TaskOptions::default().with_ttl_ms(self.task_ttl_ms).with_status_message("0 функций");
@@ -213,7 +226,7 @@ impl VectServer {
                 let progress = walk.reporting_to(tx);
                 let work = {
                     let stop = Stop::any_of([ct.clone()]);
-                    slot.with_db_bulk(ct.clone(), move |db, img| {
+                    crate::journal::measure_queued(slot.with_db_bulk(ct.clone(), move |db, img| {
                         let bits = img.parsed(db).bits();
                         match kind {
                             // LOG-1: отчёты о поиске и обходе — в `_meta` итога.
@@ -228,7 +241,7 @@ impl VectServer {
                                 Some(both(text, &out).map(|r| with_perf(r, &w.reports)))
                             }
                         }
-                    })
+                    }))
                 };
                 // `biased`: отмена, пришедшая в тот же опрос, что и ответ
                 // `with_db`, — отмена, а не итог; и `Cancelled` от самого
@@ -236,12 +249,24 @@ impl VectServer {
                 let out: Result<CallToolResult, TaskExit> = tokio::select! {
                     biased;
                     _ = ct.cancelled() => Err(TaskExit::Cancelled),
-                    r = work => match r {
-                        Ok(Some(answer)) => answer.map_err(TaskExit::Error),
-                        Ok(None) | Err(ReadError::Cancelled) => Err(TaskExit::Cancelled),
-                        Err(e) => Err(TaskExit::Error(read_failed(e))),
-                    },
+                    (r, queued) = work => {
+                        if let Some(p) = pending.as_mut() {
+                            p.add_queued(queued);
+                        }
+                        match r {
+                            Ok(Some(answer)) => answer.map_err(TaskExit::Error),
+                            Ok(None) | Err(ReadError::Cancelled) => Err(TaskExit::Cancelled),
+                            Err(e) => Err(TaskExit::Error(read_failed(e))),
+                        }
+                    }
                 };
+                if let Some(p) = pending {
+                    match &out {
+                        Ok(r) => p.finish_call(&Ok(r.clone()), false),
+                        Err(TaskExit::Cancelled) => p.cancelled(),
+                        Err(TaskExit::Error(e)) => p.finish_call(&Err(e.clone()), false),
+                    }
+                }
                 if out.is_ok() {
                     // Замыкание вернулось, отправитель закрыт: последний
                     // отчёт («всего/всего») ляжет в задачу до её завершения.

@@ -70,6 +70,8 @@ pub struct VectServer {
     /// который не зависит от внутренностей SDK. По умолчанию — токен, который
     /// никто не гасит.
     shutdown: CancellationToken,
+    /// Журнал вызовов ([`journal`]); `None` — не журналировать.
+    journal: Option<Arc<journal::Journal>>,
     /// Засов обходов переписи — только для тестов (фича `test-hooks`).
     #[cfg(feature = "test-hooks")]
     walk_gate: Option<Arc<test_hooks::WalkGate>>,
@@ -92,9 +94,55 @@ impl VectServer {
             tasks: TaskManager::new(),
             task_ttl_ms: Some(tasks::DEFAULT_TTL_MS),
             shutdown: CancellationToken::new(),
+            journal: None,
             #[cfg(feature = "test-hooks")]
             walk_gate: None,
         }
+    }
+
+    /// Журналировать каждый вызов инструмента, чтение ресурса и завершённую
+    /// задачу в `sink` ([`journal::CallSink`]): `vectre-mcp` —
+    /// [`journal::TracingSink`], GUI-хост — канал «MCP» консоли.
+    pub fn with_journal(mut self, sink: Arc<dyn journal::CallSink>) -> Self {
+        self.journal = Some(journal::Journal::new(sink));
+        self
+    }
+
+    /// Начать запись журнала вызова `name` (если журнал есть); порядок
+    /// полей сводки — свойства входной схемы инструмента.
+    pub(crate) fn journal_begin(
+        &self,
+        kind: journal::CallKind,
+        name: &str,
+        args: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Option<journal::Pending> {
+        let journal = self.journal.as_ref()?;
+        let schema = self.tool_router.get(name).map(|t| Arc::clone(&t.input_schema));
+        let order: Vec<&str> = schema
+            .as_deref()
+            .and_then(|s| s.get("properties"))
+            .and_then(serde_json::Value::as_object)
+            .map(|p| p.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        Some(journal.begin(kind, name, args, &order))
+    }
+
+    /// Перепись для клиента с `tasks` — задача ([`tasks`]); всё остальное —
+    /// маршрутизатор, как сгенерировал бы `tool_handler`.
+    async fn dispatch_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        // SEP-2663: задачу можно вернуть только клиенту, объявившему
+        // расширение.
+        if context.client_capabilities().is_some_and(|c| c.supports_tasks())
+            && let Some(task) = self.task_for(&request, &context).await?
+        {
+            return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
+        }
+        let tcc = ToolCallContext::new(self, request, context);
+        self.tool_router.call(tcc).await
     }
 
     /// Токен остановки сервера: погашен — идущие переписи обычных
@@ -163,22 +211,23 @@ impl ServerHandler for VectServer {
         )
     }
 
-    /// Перепись для клиента с `tasks` — задача ([`tasks`]); всё остальное —
-    /// маршрутизатор, как сгенерировал бы `tool_handler`.
+    /// Вызов инструмента ([`Self::dispatch_tool`]) и его запись в журнал:
+    /// одна точка на все инструменты, запись при любом исходе (задача —
+    /// по своём завершении).
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        // SEP-2663: задачу можно вернуть только клиенту, объявившему
-        // расширение.
-        if context.client_capabilities().is_some_and(|c| c.supports_tasks())
-            && let Some(task) = self.task_for(&request, &context).await?
-        {
-            return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
+        let pending =
+            self.journal_begin(journal::CallKind::Tool, &request.name, request.arguments.as_ref());
+        let ct = context.ct.clone();
+        let (out, queued) = journal::measure_queued(self.dispatch_tool(request, context)).await;
+        if let Some(mut pending) = pending {
+            pending.add_queued(queued);
+            pending.finish_response(&out, ct.is_cancelled());
         }
-        let tcc = ToolCallContext::new(self, request, context);
-        self.tool_router.call(tcc).await
+        out
     }
 
     async fn get_task(
@@ -229,13 +278,26 @@ impl ServerHandler for VectServer {
         request: ReadResourceRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        let Some(parsed) = resources::parse(&request.uri) else {
-            return Err(McpError::resource_not_found(
-                format!("not a VectRE resource: {}", request.uri),
-                None,
-            ));
+        let parsed = resources::parse(&request.uri);
+        let pending = self.journal.as_ref().map(|j| {
+            let (name, args) = resources::journal_entry(&request.uri, parsed.as_ref());
+            j.begin(journal::CallKind::Resource, &name, Some(&args), &[])
+        });
+        let ct = ctx.ct.clone();
+        let read = async {
+            let Some(parsed) = parsed else {
+                return Err(McpError::resource_not_found(
+                    format!("not a VectRE resource: {}", request.uri),
+                    None,
+                ));
+            };
+            self.read_resource_text(&parsed, ctx.ct).await
         };
-        let text = self.read_resource_text(&parsed, ctx.ct).await?;
-        Ok(ReadResourceResult::new(vec![ResourceContents::text(text, request.uri)]).into())
+        let (text, queued) = journal::measure_queued(read).await;
+        if let Some(mut pending) = pending {
+            pending.add_queued(queued);
+            pending.finish_resource(&text, ct.is_cancelled());
+        }
+        Ok(ReadResourceResult::new(vec![ResourceContents::text(text?, request.uri)]).into())
     }
 }

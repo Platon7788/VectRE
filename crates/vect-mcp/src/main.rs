@@ -6,7 +6,8 @@
 //! stderr); `--no-token` отключает проверку явно. `--stdio` — тот же
 //! сервер через stdin/stdout для клиента, который сам запускает процесс;
 //! токена там нет (дверь — сам клиент, запустивший процесс). Журнал —
-//! `tracing` в stderr, фильтр из `RUST_LOG` (по умолчанию `info`); stdout
+//! `tracing` в stderr, фильтр из `RUST_LOG` (по умолчанию `info`), в нём —
+//! строка на каждый вызов (цель `vect_mcp::journal`, LOG-2); stdout
 //! в stdio-режиме — протокол, и ничего больше туда не пишется.
 
 use std::io::IsTerminal as _;
@@ -76,8 +77,10 @@ async fn serve() -> anyhow::Result<()> {
     // переписи обычных инструментов (смотрят между функциями) и задачи
     // (`shutdown_tasks` роняет их будущие) — всё гаснет от Ctrl-C.
     let stop = CancellationToken::new();
-    let server =
-        VectServer::new(Arc::new(Workspace::new())).with_shutdown_token(stop.child_token());
+    // LOG-2: строка журнала на вызов (цель `vect_mcp::journal`, stderr).
+    let server = VectServer::new(Arc::new(Workspace::new()))
+        .with_shutdown_token(stop.child_token())
+        .with_journal(Arc::new(vect_mcp::journal::TracingSink));
     if cli.stdio {
         tracing::info!("serving over stdio");
         server.serve(stdio()).await.context("initializing over stdio")?.waiting().await?;

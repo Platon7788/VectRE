@@ -163,6 +163,8 @@ const CHECK: &[Step] = &[
             "cancel_test",
             "--test",
             "gui_backend_test",
+            "--test",
+            "journal_test",
         ],
     ),
     step(

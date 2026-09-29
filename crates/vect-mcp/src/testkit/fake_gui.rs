@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -138,6 +138,8 @@ struct Shared {
     hold: Mutex<Option<Arc<JobHold>>>,
     jobs: Mutex<Vec<AgentPriority>>,
     ran: AtomicUsize,
+    /// GUI «закрывается»: команды — `GuiGone`, задания роняются.
+    gone: AtomicBool,
 }
 
 /// Поддельный GUI (см. модуль).
@@ -156,6 +158,7 @@ impl Default for FakeGuiLink {
                 hold: Mutex::default(),
                 jobs: Mutex::default(),
                 ran: AtomicUsize::new(0),
+                gone: AtomicBool::new(false),
             }),
         }
     }
@@ -338,6 +341,12 @@ impl FakeGuiLink {
         lock(&self.shared.jobs).clone()
     }
 
+    /// GUI «закрывается»: команды отвечают `GuiGone`, пул роняет задания
+    /// (очередь закрыта).
+    pub fn set_gone(&self, gone: bool) {
+        self.shared.gone.store(gone, Ordering::SeqCst);
+    }
+
     /// Сколько заданий пул исполнил (`AgentJob::run`, не `slot_gone`).
     pub fn ran(&self) -> usize {
         self.shared.ran.load(Ordering::SeqCst)
@@ -352,6 +361,11 @@ impl GuiLink for FakeGuiLink {
             Arc::clone(&t.db)
         };
         lock(&self.shared.jobs).push(prio);
+        if self.shared.gone.load(Ordering::SeqCst) {
+            // Очередь закрыта: задание уронено, не исполнившись.
+            drop(job);
+            return Ok(());
+        }
         let hold = lock(&self.shared.hold).take();
         let shared = Arc::clone(&self.shared);
         std::thread::Builder::new()
@@ -381,6 +395,9 @@ impl GuiLink for FakeGuiLink {
         lock(&self.shared.commands).push(cmd.clone());
         let shared = Arc::clone(&self.shared);
         Box::pin(async move {
+            if shared.gone.load(Ordering::SeqCst) {
+                return Err(GuiGone);
+            }
             // Запись seed'а ждёт клоны — не на исполнителе.
             let reply = tokio::task::spawn_blocking(move || match &cmd {
                 AgentCmd::Open { path, shown } => match shared.open_tab(path, shown) {

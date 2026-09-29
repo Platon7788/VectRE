@@ -82,6 +82,32 @@ pub fn uri(image: &str, kind: Kind, addr: u64) -> String {
     format!("{SCHEME}{image}/{}/{addr:#x}", kind.segment())
 }
 
+/// Имя и аргументы чтения ресурса для журнала вызовов: имя — шаблон
+/// (`vectre://{image}/function/{addr}`), аргументы — `image` и `addr`; URI не
+/// наш — имя `resource`, аргумент — сам URI (сводка его обрежет).
+pub fn journal_entry(
+    uri: &str,
+    parsed: Option<&ResourceUri>,
+) -> (String, serde_json::Map<String, serde_json::Value>) {
+    let mut args = serde_json::Map::new();
+    let name = match parsed {
+        Some(ResourceUri::Image(image)) => {
+            args.insert("image".into(), image.clone().into());
+            format!("{SCHEME}{{image}}")
+        }
+        Some(ResourceUri::At { image, kind, addr }) => {
+            args.insert("image".into(), image.clone().into());
+            args.insert("addr".into(), (*addr).into());
+            format!("{SCHEME}{{image}}/{}/{{addr}}", kind.segment())
+        }
+        None => {
+            args.insert("uri".into(), uri.into());
+            "resource".to_owned()
+        }
+    };
+    (name, args)
+}
+
 /// Открытые образы как ресурсы: `vectre://{image}`, имя — путь.
 pub fn list(ws: &Workspace) -> Vec<Resource> {
     ws.list()
