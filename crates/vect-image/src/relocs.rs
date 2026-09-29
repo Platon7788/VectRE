@@ -51,9 +51,12 @@ pub struct PointerRelocations {
     /// Адреса слотов, по возрастанию, без повторов.
     pub sites: Vec<u64>,
     /// Что сказал обход цепочки каждого модуля (или образа), с его именем
-    /// впереди: заметки rdex о принятом по правилу загрузчика (`PE1001`,
-    /// `PE1015`, … — с кодом) и отказ — по строке, текст rdex как есть.
-    /// У PE те же строки — в `Image::diagnostics` (F12b).
+    /// впереди: заметки rdex (`PE1001`, `PE1015`, срез обхода у потолка
+    /// `PE0134`, … — все, с кодом, без выбора по коду) и отказ — по строке,
+    /// текст rdex как есть. У PE (`image: …`) те же строки — в
+    /// `Image::diagnostics` (F12b); у модуля дампа
+    /// (`relocation directory of <модуль> at <база>: …`) — в
+    /// `vect_db::image_diagnostics` (F26): модули дампа обходятся лениво.
     pub refused: Vec<String>,
 }
 
@@ -254,6 +257,34 @@ mod tests {
         let (kept, said) = sites(0x1000_0000, &dir, 0x4000, 32);
         assert_eq!(kept, vec![0x1000_2050]);
         assert_eq!(codes(&said), ["PE1001"], "0xE bytes: {said:?}");
+    }
+
+    /// F26 (R26.1): ленивый обход, вставший у потолка записей, кончает
+    /// заметки `LoadNote::RelocationSitesCapped` — `PE0134`, не из
+    /// `LoadNote::CODES` (там только поблажки загрузчика). Строки идут по
+    /// `code()`/`Display`, без выбора, так что срез доходит строкой с кодом,
+    /// последней, а слоты — те, что обход оставил.
+    #[test]
+    fn a_walk_cut_at_its_ceiling_is_a_pe0134_line() {
+        let cut = LoadNote::RelocationSitesCapped { limit: 1, kept: 1, omitted: 6 };
+        assert!(!LoadNote::CODES.contains(&cut.code()), "PE0134 is no leniency");
+        let blocks = vec![RelocationBlock {
+            page_rva: 0x2000,
+            size_of_block: 8 + 2 * 7,
+            entries: vec![(IMAGE_REL_BASED_DIR64, 0x10)],
+        }];
+        let unaligned =
+            LoadNote::UnalignedRelocationBlock { page_rva: 0x2000, size_of_block: 0x16 };
+        let mut out = Vec::new();
+        let said = sites_of_blocks(
+            0x1_4000_0000,
+            Ok((blocks, vec![unaligned, cut])),
+            0x4000,
+            64,
+            &mut out,
+        );
+        assert_eq!(out, [0x1_4000_2010]);
+        assert_eq!(codes(&said), ["PE1001", "PE0134"], "{said:?}");
     }
 
     /// RV-F2 (R17.1): слот, не лежащий целиком в `SizeOfImage`, — не слот

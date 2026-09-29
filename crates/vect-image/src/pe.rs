@@ -3,7 +3,7 @@ use std::path::Path;
 
 use rdex::facts::{
     ByteSource as _, Chunk, FunctionMap, GapKind, LoadNote, MAX_IMAGE_SIZE, ModuleInfo,
-    ParsedImage, PeImage, PeLoadError, PeRttiError, TypeInfo, is_cancelled,
+    ParsedImage, PeImage, PeLoadError, PeRttiError, Stretch, TypeInfo, is_cancelled,
     read_pe_exports_from_memory, recover_types_from_memory_with, recover_types_with,
 };
 
@@ -397,6 +397,10 @@ impl Image {
         let (exports, bounds, imports, mut diagnostics) = image.dump_directories(cancel)?;
         if let Some(meta) = &image.dump_meta {
             diagnostics.extend(minidump::headerless_lines(&meta.headerless_modules));
+        }
+        // F26 (R26.3): почему у модуля нет образа с диска — строкой на модуль.
+        if let Inner::Dump(d) = &mut image.inner {
+            diagnostics.append(&mut d.no_disk_image);
         }
         image.exports = exports;
         image.bounds = bounds;
@@ -956,14 +960,24 @@ impl Image {
                 let mut at = addr;
                 while at < end {
                     let Some(run) = d.bytes_from(at) else {
-                        // Дырка: где начнутся байты, дамп знает без чтения
-                        // (`DumpImage::next_held_after`, F12b).
-                        match d.next_held_after(at) {
-                            Some(next) => {
-                                at = next;
+                        // Дырка: докуда в ней нечего читать, память дампа
+                        // знает без чтения (`stretch_at`). С R26.3 и вид с
+                        // образами с диска отвечает `Absent { end }` до
+                        // следующего захваченного диапазона, куска с диска
+                        // или границы модуля — не `Unknown` (F12b обходил
+                        // это своим `next_held_after`, F26 его убрал).
+                        // `Held` без байт у `bytes_from` — не байты этого
+                        // обхода, шаг за него; `Unknown` — конец.
+                        match d.memory().stretch_at(at) {
+                            Stretch::Absent { end }
+                            | Stretch::Zero { end }
+                            | Stretch::Held { end }
+                                if end > at =>
+                            {
+                                at = end;
                                 continue;
                             }
-                            None => break,
+                            _ => break,
                         }
                     };
                     let take = run.len().min(usize::try_from(end - at).unwrap_or(usize::MAX));
@@ -1105,7 +1119,15 @@ impl Image {
                         Err(e) if is_cancelled(&e) => return Err(Cancelled),
                         Err(_) => continue,
                     };
-                    read(m.base, &pe, &m.name);
+                    // F26: как у PE (`relocation directory: …`, F12b), с
+                    // модулем и базой — строка готова для диагностики
+                    // образа (`vect_db::image_diagnostics`).
+                    let what = format!(
+                        "relocation directory of {} at {:#x}",
+                        minidump::file_name_of(&m.name),
+                        m.base
+                    );
+                    read(m.base, &pe, &what);
                 }
             }
         }

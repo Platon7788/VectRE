@@ -136,21 +136,29 @@ fn a_minidump_fixture_yields_mapped_bytes_without_copying_the_file() {
         image.sections()
     );
     assert_eq!(image.bits(), 64);
-    // EXT-1: модуль без страницы заголовков и без файла на диске — одна
-    // строка, не молчание (и не строка на каждую директорию).
+    // EXT-1: модуль без страницы заголовков и без файла на диске — строка
+    // сводки, не молчание (и не строка на каждую директорию); F26 — и
+    // строка о модуле: почему образа с диска нет.
     assert_eq!(
         image.diagnostics(),
-        [no_image_line()],
+        no_image_lines(),
         "no module header is captured and C:\\app.exe is no file here"
     );
 }
 
-/// Строка диагностики о единственном модуле фикстуры без заголовков и без
-/// файла на этой машине.
-fn no_image_line() -> String {
-    "1 module(s) have no page of their headers in the dump and no matching image on this \
-     machine (the recorded path, then _NT_SYMBOL_PATH's local stores) — not read: app.exe"
-        .to_owned()
+/// Строки диагностики о единственном модуле фикстуры без заголовков и без
+/// файла на этой машине: сводка (EXT-1) и ответ поиска rdex о модуле (F26).
+fn no_image_lines() -> [String; 2] {
+    [
+        "1 module(s) have no page of their headers in the dump and no matching image on this \
+         machine (the recorded path, then _NT_SYMBOL_PATH's local stores) — not read: app.exe"
+            .to_owned(),
+        format!(
+            "module image of app.exe at {MODULE_BASE:#x} not read from disk: no file on this \
+             machine matches the dump's record of C:\\app.exe (the recorded path, then \
+             _NT_SYMBOL_PATH's local stores)"
+        ),
+    ]
 }
 
 #[test]
@@ -256,6 +264,35 @@ fn dump_of_module(pe_file: &[u8], patch: impl FnOnce(&mut [u8])) -> DumpFile {
         r"C:\mapped.dll",
     );
     DumpFile::write(&dump)
+}
+
+/// F26: заметки обхода цепочки релокаций модуля дампа — строками ответа
+/// `pointer_relocations` с модулем и базой впереди, с кодом, без выбора по
+/// коду (как F12b у PE). Модуль обходится лениво — при открытии этих строк
+/// в `Image::diagnostics` нет; показывает их `vect_db::image_diagnostics`.
+#[test]
+fn a_dump_modules_relocation_walk_notes_carry_the_module_and_base() {
+    use vect_image::Cancel;
+    let dir_rva = pe_fixture::EDATA_RVA + 0x100;
+    let pe_file = pe_fixture::x64().with_reloc_dir(dir_rva, 0xE).build();
+    let dump = dump_of_module(&pe_file, |mapped| {
+        let at = dir_rva as usize;
+        pe_fixture::write32(mapped, at, pe_fixture::PDATA_RVA);
+        // 0xE — не кратно четырём: `PE1001`, загрузчик блок принимает.
+        pe_fixture::write32(mapped, at + 4, 0xE);
+        pe_fixture::write16(mapped, at + 8, (0xA << 12) | 0x10); // DIR64
+    });
+    let image = Image::open_path(&dump.0).expect("the dump opens");
+    assert!(image.diagnostics().is_empty(), "the walk is lazy: {:?}", image.diagnostics());
+    let relocs = image.pointer_relocations(&Cancel::none()).expect("not cancelled");
+    let base = pe_fixture::PREFERRED_BASE_64;
+    assert_eq!(relocs.sites, [base + u64::from(pe_fixture::PDATA_RVA) + 0x10]);
+    let head = format!("relocation directory of mapped.dll at {base:#x}: PE1001: ");
+    assert!(
+        matches!(&relocs.refused[..], [line] if line.starts_with(&head)),
+        "{:?}",
+        relocs.refused
+    );
 }
 
 #[test]
@@ -518,7 +555,7 @@ fn a_dump_module_without_captured_headers_has_no_import_line() {
     ));
     let image = Image::open_path(&dump.0).expect("rdex must accept this dump");
     assert!(image.imports_slice().is_empty());
-    assert_eq!(image.diagnostics(), [no_image_line()]);
+    assert_eq!(image.diagnostics(), no_image_lines());
 }
 
 /// P2c: дескриптор импорта без таблицы имён (`OriginalFirstThunk = 0`, как
@@ -783,6 +820,37 @@ fn a_module_without_pages_in_the_dump_is_read_from_its_image_on_disk() {
     let diag = image.diagnostics().join("\n");
     assert!(diag.contains("1 module(s) read from their image on disk"), "{diag}");
     assert!(diag.contains(&name) && diag.contains("not read: gone.dll"), "{diag}");
+    // F26: и почему образа нет — строкой о модуле, одной.
+    let why = format!(
+        "module image of gone.dll at {gone:#x} not read from disk: no file on this machine \
+         matches the dump's record of C:\\nowhere\\gone.dll"
+    );
+    assert_eq!(diag.matches(&why).count(), 1, "{diag}");
+    assert!(!diag.contains(&format!("module image of {name}")), "{diag}");
+}
+
+/// F26 (R26.3): файл модуля найден и совпал с записью дампа, но rdex не
+/// отображает его по базе модуля (фикстура без `.reloc`, модуль — не по
+/// предпочитаемой базе) — `Err` поиска, который вид держит как «нет
+/// образа». Причина — текстом rdex, строкой о модуле.
+#[test]
+fn a_module_whose_file_does_not_map_at_its_base_says_why() {
+    let pe_file = pe_fixture::x64().build();
+    let module = ModuleFile::write(&pe_file);
+    let path = module.0.to_string_lossy().into_owned();
+    let base = pe_fixture::PREFERRED_BASE_64 + 0x1000_0000;
+    let window = [0xCCu8; 0x10];
+    let dump = DumpFile::write(&minidump_with_modules(
+        &[(base + u64::from(pe_fixture::TEXT_RVA), &window)],
+        &[(base, pe_fixture::SIZE_OF_IMAGE, &path)],
+    ));
+    let image = Image::open_path(&dump.0).expect("the dump opens");
+    assert!(!image.dump_meta().expect("a dump").headerless_modules[0].from_disk);
+    let name = module.0.file_name().unwrap().to_string_lossy().into_owned();
+    let head = format!("module image of {name} at {base:#x} not read from disk: ");
+    let lines: Vec<&String> = image.diagnostics().iter().filter(|d| d.starts_with(&head)).collect();
+    assert_eq!(lines.len(), 1, "{:?}", image.diagnostics());
+    assert!(lines[0].contains("cannot be mapped at its base"), "{}", lines[0]);
 }
 
 /// Полный дамп (заголовки модуля захвачены) диска не касается: вида с
@@ -831,10 +899,11 @@ fn a_dump_knows_its_stretches_without_reading_pages() {
 
     let image = Image::open_path(&file.0).expect("the same dump as an image");
     // F12b: у модуля нет страницы заголовков — образ читает дамп видом с
-    // образами с диска, а тот на всё, чего дамп не держит, отвечает
-    // `Unknown` («читай сам»). Дыра всё равно перепрыгивается — по памяти
-    // дампа, без чтения страниц; прежде обход вставал на ней, и второй
-    // отрезок терялся.
+    // образами с диска, а тот до R26.3 на всё, чего дамп не держит, отвечал
+    // `Unknown` («читай сам»), и обход вставал на первой дыре: второй
+    // отрезок терялся (F12b обходил это своим `next_held_after`). С R26.3
+    // вид отвечает `Absent { end }` до следующего захваченного диапазона —
+    // F26 шагает по его ответу, без чтения страниц.
     assert_eq!(image.dump_meta().expect("a dump").headerless_modules.len(), 1);
     let stretches = image.stretches(PAYLOAD_ADDR, 0x4000);
     let got: Vec<(u64, &[u8], u64)> =

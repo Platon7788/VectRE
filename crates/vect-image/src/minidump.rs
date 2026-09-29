@@ -25,8 +25,8 @@ use std::path::Path;
 use rdex::facts::{
     CapturedRegion, CrashSummary, ExceptionRecord, Frame, HandleEntry,
     HiddenEvidence as RdexHiddenEvidence, HiddenModule, LdrList as RdexLdrList, MemoryTrait,
-    MinidumpLoader, MiscInfo, Permission, ProcessArchitecture, ProcessTrait, ProtectionSource,
-    VmMemory, iat_range_from_memory, is_cancelled, mapped_headers,
+    MinidumpLoader, MiscInfo, ModuleInfo, Permission, ProcessArchitecture, ProcessTrait,
+    ProtectionSource, Stretch, VmMemory, iat_range_from_memory, is_cancelled, mapped_headers,
 };
 
 use crate::cancel::{Cancel, Cancelled};
@@ -215,9 +215,9 @@ pub(crate) struct DumpImage {
     /// Регионы без права записи, чьи права известны (не угаданы), по
     /// возрастанию: [`crate::Image::is_read_only`].
     pub(crate) read_only: Vec<(u64, u64)>,
-    /// Куски образов с диска, которые отдаёт `with_disk` (EXT-1), по
-    /// возрастанию, не пересекаются: где за дырой дампа начнутся байты.
-    disk_pieces: Vec<(u64, u64)>,
+    /// Почему у модуля без страницы заголовков нет образа с диска — по
+    /// строке на модуль, по возрастанию (F26, R26.3): в диагностику образа.
+    pub(crate) no_disk_image: Vec<String>,
 }
 
 impl DumpImage {
@@ -252,26 +252,6 @@ impl DumpImage {
         let region = self.memory().find_region(addr)?;
         let off = usize::try_from(addr.checked_sub(region.address)?).ok()?;
         region.data.get(off..)
-    }
-
-    /// Где после `addr`, который образ не держит (`bytes_from` — `None`),
-    /// начнутся байты: следующий захваченный диапазон (память дампа знает
-    /// без чтения — `stretch_at`, rdex 12) или кусок образа с диска, что
-    /// раньше. `None` — дальше ничего.
-    ///
-    /// F12b: вид с образами с диска (`with_disk`) отвечает `Unknown` на всё,
-    /// чего дамп не держит («читай сам»), — у дампа с модулем без страницы
-    /// заголовков (`MiniDumpNormal`) обход отрезков вставал на первой дыре.
-    /// Захваченное знает сама память дампа, куски с диска — этот список.
-    pub(crate) fn next_held_after(&self, addr: u64) -> Option<u64> {
-        use rdex::facts::Stretch;
-        let captured = match self.memory.stretch_at(addr) {
-            Stretch::Absent { end } | Stretch::Zero { end } if end > addr => end,
-            _ => u64::MAX,
-        };
-        let i = self.disk_pieces.partition_point(|&(s, _)| s <= addr);
-        let disk = self.disk_pieces.get(i).map_or(u64::MAX, |&(s, _)| s);
-        Some(captured.min(disk)).filter(|&next| next != u64::MAX && next > addr)
     }
 
     /// `len` байт по `addr`, если `[addr, addr + len)` лежит внутри **одного**
@@ -345,12 +325,15 @@ fn with_disk_images(
                 if !permissions.contains(Permission::WRITE) {
                     dump.read_only.push((start, end));
                 }
-                dump.disk_pieces.push((start, end));
                 dump.end = dump.end.max(end);
             }
         }
+        if !from_disk {
+            dump.no_disk_image.push(no_disk_image_line(view.borrow_owner(), m));
+        }
         out.push(HeaderlessModule { base: m.base, size: m.size, name: m.name.clone(), from_disk });
     }
+    dump.no_disk_image.sort();
     out.sort_by_key(|m| m.base);
     // Секции модулей — по адресу внутри своей группы (см. `from_loader`):
     // куски с диска встают среди захваченных диапазонов своих модулей.
@@ -360,12 +343,41 @@ fn with_disk_images(
     named.extend(anon);
     *sections = named;
     dump.read_only.sort_unstable();
-    dump.disk_pieces.sort_unstable();
     dump.with_disk = Some(view);
     if dump.entry_point.is_none() {
         dump.entry_point = modules.first().and_then(|m| dump.mapped_entry_point(m.base));
     }
     Ok(out)
+}
+
+/// Строка диагностики о модуле без страницы заголовков, которому вид с
+/// образами с диска образа не дал (F26): что ответил поиск rdex
+/// (`module_image_from_disk`). Вид держит «нет образа» и за `Ok(None)`, и за
+/// `Err` (R26.3), а причину не хранит, поэтому поиск повторяется — только
+/// для таких модулей и один раз на модуль. `Err` — отказ rdex его текстом
+/// (файл совпал, но не отображается по базе модуля). Подробности поиска —
+/// где искал, какой файл отверг по TimeDateStamp/SizeOfImage/RSDS
+/// (`PE0070`, `PE0071`, `PE0077`) — даёт только `module_image_from_disk_with`,
+/// а его `DiskImageOptions` нет в фасаде (просьба R27.1).
+fn no_disk_image_line(loader: &MinidumpLoader<'static>, m: &Module) -> String {
+    let info = ModuleInfo {
+        name: m.name.clone(),
+        base_address: m.base,
+        size: m.size,
+        path: Some(m.name.clone()),
+    };
+    let why = match loader.module_image_from_disk(&info) {
+        Err(e) => format!("{e:#}"),
+        Ok(None) => format!(
+            "no file on this machine matches the dump's record of {} (the recorded path, \
+             then _NT_SYMBOL_PATH's local stores)",
+            m.name
+        ),
+        Ok(Some(_)) => "rdex finds its image on disk now, but the dump's view read no headers \
+                        from it when the dump was opened"
+            .to_owned(),
+    };
+    format!("module image of {} at {:#x} not read from disk: {why}", file_name_of(&m.name), m.base)
 }
 
 /// Строки диагностики образа о модулях без страницы заголовков: сколько
@@ -446,9 +458,14 @@ fn disk_pieces(
             at = stop;
             continue;
         }
-        at = match iat {
-            Some((s, e)) if (s..e).contains(&at) => e,
-            _ => (at | 0xFFF).saturating_add(1),
+        // R26.3: вид знает без чтения, докуда не отдаёт ничего (`Absent` —
+        // и `.data`, и IAT, и зазор) — шаг сразу туда, не по странице.
+        at = match memory.stretch_at(at) {
+            Stretch::Absent { end } | Stretch::Zero { end } if end > at => end,
+            _ => match iat {
+                Some((s, e)) if (s..e).contains(&at) => e,
+                _ => (at | 0xFFF).saturating_add(1),
+            },
         };
     }
     out
@@ -625,7 +642,7 @@ fn from_loader(
         end,
         entry_point: None,
         read_only,
-        disk_pieces: Vec::new(),
+        no_disk_image: Vec::new(),
     };
     dump.entry_point = modules.first().and_then(|m| dump.mapped_entry_point(m.base));
     Ok((dump, sections, modules, guessed))
