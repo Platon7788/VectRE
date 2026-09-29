@@ -287,11 +287,7 @@ mod tests {
 
     /// Начало блока внутри функции, которое само не функция: seed там даёт
     /// новую функцию.
-    pub(crate) fn inner_block(
-        db: &vect_db::Database,
-        img: vect_db::ImageInput,
-        found: &[u64],
-    ) -> u64 {
+    fn inner_block(db: &vect_db::Database, img: vect_db::ImageInput, found: &[u64]) -> u64 {
         for &f in found {
             let graph = cfg_of(db, img, Function::new(db, f));
             for (_, b) in graph.blocks() {
@@ -497,6 +493,73 @@ mod tests {
         let mut want: Vec<u64> = [a, keys[0], keys[1]].iter().map(|&k| base + k).collect();
         want.sort_unstable();
         assert_eq!(seeds_in_db(&slots, 1), want);
+    }
+
+    /// Нагрузка: восемь «заданий» берут клоны и читают, пока писатель
+    /// двадцать раз меняет множество (запись → пересчёт → следующая). Никто
+    /// не встаёт (предел — только против зависания), каждая отмена чтения
+    /// совпала с записью своего образа (точность повтора), повтор после неё
+    /// удаётся — либо попадает на следующую запись серии, и тогда тоже
+    /// совпадает с ней; итог — последнее множество.
+    #[test]
+    fn readers_and_a_series_of_writes_neither_deadlock_nor_starve() {
+        let Some((slot, found)) = corpus_slot(true) else { return };
+        let base = slot.img.parsed(&slot.db).base();
+        let seed = inner_block(&slot.db, slot.img, &found);
+        let key = vect_project::annotation_key(seed, base);
+        let slots = Arc::new(Slots::default());
+        let jobs = inbox();
+        assert!(slots.insert(&jobs, 1, slot));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..8)
+            .map(|_| {
+                let (slots, stop) = (Arc::clone(&slots), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let (mut reads, mut cancelled) = (0usize, 0usize);
+                    let deadline = Instant::now() + HANG;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        assert!(Instant::now() < deadline, "a reader never saw the end");
+                        let before = slots.write_generation(1);
+                        let snap = slots.get(1).expect("slot");
+                        let ran =
+                            vect_db::catch_cancelled(|| functions_of(&snap.db, snap.img).len());
+                        drop(snap);
+                        match ran {
+                            Some(_) => reads += 1,
+                            None => {
+                                cancelled += 1;
+                                assert_ne!(
+                                    slots.write_generation(1),
+                                    before,
+                                    "a read was cancelled without a write"
+                                );
+                            }
+                        }
+                    }
+                    (reads, cancelled)
+                })
+            })
+            .collect();
+        let mut rev = 0;
+        for i in 0..20u64 {
+            rev += 1;
+            let set: Vec<u64> = if i % 2 == 0 { vec![key] } else { Vec::new() };
+            assert_eq!(outcome(apply(&slots, &jobs, 0, 1, rev, &set)), SeedsOutcome::Applied);
+            for job in queued(&jobs) {
+                assert!(matches!(job, Job::RefreshFunctions { .. }));
+                let _ = refresh(&slots, &jobs, 0, 1);
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut total = (0, 0);
+        for r in readers {
+            let (reads, cancelled) = r.join().expect("reader");
+            total = (total.0 + reads, total.1 + cancelled);
+        }
+        assert!(total.0 > 0, "readers made no progress");
+        assert_eq!(slots.write_generation(1), 20);
+        assert!(seeds_in_db(&slots, 1).is_empty(), "the last set (empty) wins");
+        eprintln!("reads {}, cancelled by writes {}", total.0, total.1);
     }
 
     /// Закрытая вкладка: запись не находит слота и не встаёт.
