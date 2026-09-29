@@ -334,6 +334,27 @@ async fn the_project_belongs_to_the_gui() {
     );
     let listed = call(&live, "functions", json!({ "image": "img1", "limit": 10_000 })).await;
     assert!(text(&listed).contains("gui_entry"), "{}", text(&listed));
+    let total = |r: &CallToolResult| r.structured_content.as_ref().unwrap()["total"].as_u64();
+
+    // `make_function` — команда `App`; seed в живом слоте GUI, следующий
+    // `functions` видит функцию (версия слота выросла — курсоры прежней
+    // отвергаются).
+    let made = call(&live, "make_function", json!({ "image": "img1", "addr": entry + 1 })).await;
+    assert_ne!(made.is_error, Some(true), "{}", text(&made));
+    assert_eq!(made.structured_content.as_ref().unwrap()["added"], true);
+    assert!(
+        link.commands()
+            .iter()
+            .any(|c| matches!(c, AgentCmd::MakeFunction { addr, .. } if *addr == entry + 1)),
+        "{:?}",
+        link.commands()
+    );
+    let after = call(&live, "functions", json!({ "image": "img1", "limit": 10_000 })).await;
+    assert_eq!(total(&after).unwrap(), total(&listed).unwrap() + 1);
+    // Не код — отказ до команды, текстом отдельного сервера.
+    let path = exe().display().to_string();
+    let got = call(&live, "make_function", json!({ "image": "img1", "addr": 0x10 })).await;
+    assert_eq!(text(&got), format!("0x10 is not in {path}"));
 
     // Пауза записей в GUI — ответ с `is_error`, не ошибка протокола.
     link.reply_to_writes(Some(AgentReply::Refused("agent writes are paused in the GUI".into())));

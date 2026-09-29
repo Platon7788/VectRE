@@ -216,6 +216,7 @@ fn payload(tool: &str) -> Payload {
         "ssa_census" => Fields(&["functions", "complete", "same", "diverged", "flags"]),
         "rename" => Fields(&["addr", "name"]),
         "set_comment" => Fields(&["addr", "text"]),
+        "make_function" => Fields(&["addr", "added"]),
         "patch" => Fields(&["addr", "applied"]),
         "patches" => Fields(&["patches"]),
         "perf" => Fields(&["reports"]),
@@ -387,6 +388,10 @@ async fn exercise(
         json!({ "image": image, "addr": main, "text": "contract" }),
     )
     .await;
+    let made =
+        checked(live, schemas, seen, "make_function", json!({ "image": image, "addr": main + 1 }))
+            .await;
+    assert_eq!(made["added"], true, "{made}");
     checked(live, schemas, seen, "project_close", json!({})).await;
 
     // Патч теми же байтами: журнал растёт, код не меняется.

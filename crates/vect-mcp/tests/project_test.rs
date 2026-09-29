@@ -375,6 +375,72 @@ async fn project_user_seeds_reach_the_server_function_list() {
     assert_eq!(total(&again), total(&without));
 }
 
+/// `make_function` (MG-2): seed ложится в проект (журнал, `undo`) и во вход
+/// базы — следующий `functions` видит функцию; повтор — `added: false`;
+/// адрес вне образа и вне исполняемой секции — ответ с `is_error`; без
+/// проекта — ошибка протокола.
+#[tokio::test(flavor = "multi_thread")]
+async fn make_function_puts_a_seed_in_the_project_and_in_functions() {
+    let exe = corpus("cond-x64-Od.exe");
+    if !exe.is_file() {
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
+        return;
+    }
+    let pdb = exe.with_extension("pdb");
+    let image_ref = vect_image::Image::open(&std::fs::read(&exe).unwrap()).unwrap();
+    // Внутри функции: discovery сам её началом не назовёт.
+    let seed_va = addr_of(&exe, "sign") + 1;
+    let seed_rva = vect_project::annotation_key(seed_va, image_ref.base());
+    let vectre = temp_vectre("make-function");
+    let _g = Guard(&vectre);
+    let id = {
+        let project = Project::create(&vectre).unwrap();
+        project.add_image(&exe, Some(&pdb)).unwrap()
+    };
+    let path = exe.display().to_string();
+    let live = start().await;
+    let image = open(&live, &path).await;
+    let args = |addr: u64| serde_json::json!({ "image": image, "addr": addr });
+
+    // Без проекта — ошибка протокола, как у `rename`.
+    let e = common::try_call(&live, "make_function", args(seed_va)).await.unwrap_err();
+    assert!(e.to_string().contains("no project open"), "{e}");
+
+    call(&live, "project_open", serde_json::json!({ "path": vectre.display().to_string() })).await;
+    let all = serde_json::json!({ "image": image, "limit": vect_mcp::tools::MAX_LIMIT });
+    let total = |r: &rmcp::model::CallToolResult| {
+        r.structured_content.as_ref().unwrap()["total"].as_u64().unwrap()
+    };
+    let without = call(&live, "functions", all.clone()).await;
+    assert!(!text(&without).contains(&format!("{seed_va:#018x}")));
+
+    let made = call(&live, "make_function", args(seed_va)).await;
+    assert_ne!(made.is_error, Some(true), "{}", text(&made));
+    assert_eq!(text(&made), format!("function {seed_va:#x} marked\n"));
+    assert_eq!(made.structured_content.unwrap()["added"], true);
+    let with = call(&live, "functions", all.clone()).await;
+    assert!(text(&with).contains(&format!("{seed_va:#018x}")), "{}", text(&with));
+    assert_eq!(total(&with), total(&without) + 1);
+    {
+        let project = Project::open_read(&vectre).unwrap();
+        let seeds = project.user_functions().unwrap();
+        assert_eq!(seeds.get(&id).map(Vec::as_slice), Some(&[seed_rva][..]), "{seeds:?}");
+    }
+
+    let again = call(&live, "make_function", args(seed_va)).await;
+    assert_eq!(text(&again), format!("function {seed_va:#x} was already marked\n"));
+    assert_eq!(again.structured_content.unwrap()["added"], false);
+
+    // Заголовок DOS — байт образа, но не код; 0x10 — вне образа.
+    let base = image_ref.base();
+    let got = call(&live, "make_function", args(base)).await;
+    assert_eq!(got.is_error, Some(true));
+    assert_eq!(text(&got), format!("{base:#x} is not executable code in {path}"));
+    let got = call(&live, "make_function", args(0x10)).await;
+    assert_eq!(got.is_error, Some(true));
+    assert_eq!(text(&got), format!("0x10 is not in {path}"));
+}
+
 /// Путь образа из `.vectre` — недоверенные данные: `\host\share\…` не
 /// канонизируется и не открывается (NTLM), `rename` по нему отказывает.
 #[test]

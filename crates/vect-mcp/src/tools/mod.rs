@@ -15,9 +15,12 @@
 //!
 //! Переписи (`census`, `ssa_census`) идут по функциям и между функциями
 //! смотрят на токен запроса — тем же ходом ([`census_walk`],
-//! [`ssa_census_walk`]) их считают задачи из [`crate::tasks`]. `patch` —
-//! единственная запись: [`ImageSlot::patch`] в `spawn_blocking`, ошибка
-//! ядра — `invalid_params`.
+//! [`ssa_census_walk`]) их считают задачи из [`crate::tasks`]. Записи —
+//! `patch` (база сервера: [`ImageSlot::patch`] в `spawn_blocking`, ошибка
+//! ядра — `invalid_params`) и `rename` / `set_comment` / `make_function`
+//! (проект: асинхронный API [`crate::Workspace`] — у отдельного сервера
+//! транзакция `.vectre`, у GUI-хоста команда его `App`). Какой хост под
+//! инструментом, инструмент не знает.
 
 pub mod args;
 pub mod cursor;
@@ -53,12 +56,13 @@ use args::{
     CfgOut, Closed, CodeTally, DecompileOut, DeobfOut, DiagnosticOut, DisasmBlock, DisasmOut,
     EntryOut, ExitOut, ExportOut, ExportsOut, FindBytesArgs, FindBytesOut, Finding, FlagsOut,
     FrameOut, FunctionItem, FunctionOut, FunctionsArgs, FunctionsOut, HighBlockOut, HighOut,
-    HighVarOut, ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened,
-    ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut, PerfArgs, PerfItem, PerfOut,
-    ProjectCloseOut, ProjectOut, ProjectPathArgs, ReexecutedOut, RenameArgs, RenameOut, RetOut,
-    SearchArgs, SearchHitOut, SearchOut, SectionOut, SectionsOut, SetCommentArgs, SetCommentOut,
-    SignatureOut, SlotOut, SpanOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut,
-    StringOut, StringsArgs, StringsOut, StructureOut, TypesOut, VirOut, XrefOut, XrefsOut,
+    HighVarOut, ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, MakeFunctionOut,
+    OpenArgs, Opened, ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut, PerfArgs, PerfItem,
+    PerfOut, ProjectCloseOut, ProjectOut, ProjectPathArgs, ReexecutedOut, RenameArgs, RenameOut,
+    RetOut, SearchArgs, SearchHitOut, SearchOut, SectionOut, SectionsOut, SetCommentArgs,
+    SetCommentOut, SignatureOut, SlotOut, SpanOut, SsaArgs, SsaBlockOut, SsaCensusArgs,
+    SsaCensusOut, SsaOut, StringOut, StringsArgs, StringsOut, StructureOut, TypesOut, VirOut,
+    XrefOut, XrefsOut,
 };
 
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
@@ -354,6 +358,14 @@ enum Target {
     Function,
     /// Байт, который в образе есть.
     Mapped,
+    /// Байт исполняемой секции образа (seed функции): вне образа — «is not
+    /// in», вне кода — текст `vectre` для адреса вне кода.
+    Code,
+}
+
+/// Есть ли байт `addr` в образе: на странице кода (с патчами) или в образе.
+fn mapped(db: &Database, img: ImageInput, addr: u64) -> bool {
+    db.pages().page_at(addr).is_some() || img.parsed(db).bytes_from(addr, 1).is_some()
 }
 
 /// Строка списка адресов: `"  {addr:#018x}\n"` на адрес.
@@ -489,9 +501,19 @@ impl VectServer {
                 Target::Function => (!listed(db, img, &path).0.contains(&addr))
                     .then(|| format!("{addr:#x} is not a function in {path}")),
                 Target::Mapped => {
-                    let mapped = db.pages().page_at(addr).is_some()
-                        || img.parsed(db).bytes_from(addr, 1).is_some();
-                    (!mapped).then(|| format!("{addr:#x} is not in {path}"))
+                    (!mapped(db, img, addr)).then(|| format!("{addr:#x} is not in {path}"))
+                }
+                Target::Code => {
+                    let executable = img
+                        .parsed(db)
+                        .sections()
+                        .iter()
+                        .any(|s| s.executable && (s.start..s.end).contains(&addr));
+                    if !mapped(db, img, addr) {
+                        Some(format!("{addr:#x} is not in {path}"))
+                    } else {
+                        (!executable).then(|| not_code(addr, &path))
+                    }
                 }
             })
             .await
@@ -1897,6 +1919,35 @@ impl VectServer {
         }
         let shown = if text.is_empty() { "<cleared>" } else { text.as_str() };
         both(format!("comment {addr:#x} := {shown}\n"), &SetCommentOut { addr, text })
+    }
+
+    #[tool(
+        name = "make_function",
+        description = "«Сделать функцией» (P в IDA): пометить адрес началом функции в открытом `.vectre` (`project_open` заранее) — seed проекта и входа базы; следующий `functions` находит её и её вызываемых. Адрес — байт исполняемой секции образа. Пишется через журнал: `undo` в UI вернёт.",
+        output_schema = schema_for_type::<MakeFunctionOut>()
+    )]
+    async fn make_function(
+        &self,
+        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        self.require_project()?;
+        // Seed — только в коде: как «Сделать функцией» GUI
+        // (`MakeFunctionNotCode`), текстом `vectre` для адреса вне кода.
+        if let Some(refusal) = self.check_target(&slot, addr, Target::Code, ctx.ct).await? {
+            return Ok(refusal);
+        }
+        let added = match self.ws.make_function(&slot, addr).await {
+            Ok(added) => added,
+            Err(e) => return project_failed(e),
+        };
+        let text = if added {
+            format!("function {addr:#x} marked\n")
+        } else {
+            format!("function {addr:#x} was already marked\n")
+        };
+        both(text, &MakeFunctionOut { addr, added })
     }
 
     #[tool(

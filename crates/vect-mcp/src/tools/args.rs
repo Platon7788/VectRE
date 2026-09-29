@@ -207,6 +207,14 @@ pub struct SetCommentOut {
     pub text: String,
 }
 
+/// Ответ `make_function`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct MakeFunctionOut {
+    pub addr: u64,
+    /// Seed новый (`false` — адрес уже был помечен).
+    pub added: bool,
+}
+
 /// Ответ `patch`.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct PatchOut {
