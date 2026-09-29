@@ -35,7 +35,13 @@
 // сканы секций — отрезками (`Image::stretches`) или окнами. Поднят с
 // локального `main` remu64 (9e3551e) до публикации: блок 12 ещё не в
 // `refs/facts/published` (= df14250, проверено 2026-09-29).
-const _: () = assert!(rdex::facts::FACTS_VERSION == 12);
+// 13 (DEMANGLE-SIG, additive, F13): +31 — `demangle::msvc_structured`,
+// типы `demangle::msvc_signature` (`MsvcFunction::key_bytes`,
+// `KEY_VERSION`, `LimitKind`), ни `~`, ни `-`; нашему коду править нечего
+// (потребитель — стадия CS). Поднят с локального `main` remu64 (07bfd54b)
+// до публикации: `refs/facts/published` = 8307e8fb, там ещё 12
+// (проверено 2026-09-29).
+const _: () = assert!(rdex::facts::FACTS_VERSION == 13);
 
 mod cancel;
 mod directories;
