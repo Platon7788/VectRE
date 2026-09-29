@@ -1541,3 +1541,35 @@ image: {refusal}") }` — префикс и предложение те же, ч
 — PASS, эталоны и пороги не тронуты. clippy `--workspace --all-targets
 -D warnings`, `cargo fmt --check` — чисто; `cargo xtask check` — PASS целиком (fmt, clippy, tests 585 с, tests-db 307 с, tests-lift, tests-mcp 276 с, tests-cli 55 с, deny).
 `target/release` очищен после ворот (37 → 28 ГБ), `target/debug` — после `check` (57 ГБ, над потолком 40).
+
+## MG-4 — записи агента и синхронизация (сделано 2026-09-29, ветка `stage-mg-4`)
+
+Коммиты `1692c9a`, `5421e50`, `5edd9fb` + документы. Записи агента в GUI-хосте
+(`rename`, `set_comment`, `make_function`) проходят один шлюз
+`App::agent_write` с политикой `agent_writes` (Настройки → MCP → «Пауза
+записей агента», действует сразу) и дальше — путём пользователя
+(`write_rename`, `apply_comment`, `write_user_function` + `ApplySeeds`). Ответ
+агенту — по подтверждению писателя проекта (номер правки; у `MakeFunction`
+он появился), `make_function` после discovery — и по seed'у во входе живого
+слота. Пауза — отказ, вид и файл не тронуты. Запись, ушедшая писателю,
+отвечается его подтверждением и после закрытия вкладки / смены проекта /
+выключения хоста; пришедшая после — «no such image: imgN (closed in the GUI |
+the project changed in the GUI)». Выход ждёт подтверждений до 1,5 с. Правки
+пользователя публикуются агенту в конце кадра. Записи агента — в журнале
+проекта (undo проекта их снимает), «Сохранить» не зажигают — как записи
+пользователя. Scratch-вкладка — отказ текстами отдельного сервера. Хвост
+MG-3 закрыт: `open` агентом файла, открытого вкладкой без слота, разбирает
+её, второй вкладки нет. Отступления (8) — в плане, «MG-4 — итог»; ручная
+проверка — там же (7 пунктов «MG-4»).
+
+Проверки: `cargo test -p vect-ui --features test-harness` (526 + интеграционные,
+новый `agent_write_test` — 8), `-p vect-mcp` (набор `tests-mcp` +
+`gui_backend_test`), clippy `--workspace --all-targets -D warnings`,
+`cargo fmt --check` — чисто; `cargo xtask check` — PASS (fmt, clippy,
+tests-db, tests-lift, tests-mcp, tests-cli, deny; `tests` — после исправления
+гонки в тесте `5edd9fb` перезапущен отдельно — PASS). Ворота release по одному:
+`mirror_test` (441 с), `gui_mirror_test` (282 с, с новым сеансом записи в
+проект: rename → functions → decompile → set_comment → make_function),
+`incremental_gate` (202 с) — PASS, пороги не тронуты. `target/debug` (70 ГБ) очищен
+после `check`, перед воротами. `../remu64` за время пачки ушёл на
+`edc3a04c` (R26, фасад прежний) — сборка не сломалась. **Дальше:** MG-5.
