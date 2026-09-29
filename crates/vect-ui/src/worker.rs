@@ -5296,11 +5296,22 @@ mod tests {
                 // RV-H H3: the key and the name of a saved row are not
                 // trusted — older builds saved RVA 0 for functions below a
                 // dump's base, and a rename made after the save is not in it.
-                rows: vec![vect_project::FunctionIndexRow {
-                    rva: 0,
-                    addr: 0x1_4000_1000,
-                    name: "busy".into(),
-                }],
+                // UND-1: an rdex name saved under an older demangler (the
+                // class of an RTTI vftable slot was msvc-demangler text) is
+                // not trusted either — the name comes from the sources now.
+                rows: vec![
+                    vect_project::FunctionIndexRow {
+                        rva: 0,
+                        addr: 0x1_4000_1000,
+                        name: "busy".into(),
+                    },
+                    vect_project::FunctionIndexRow {
+                        rva: 0x1010,
+                        addr: 0x1_4000_1010,
+                        name: "class std::vector<int, class std::allocator<int>>::vftable[0]"
+                            .into(),
+                    },
+                ],
                 facts: vect_db::discovery_facts(&db, img),
             },
             &vect_project::IndexSource::capture(&path, &[]).expect("stat"),
@@ -5320,9 +5331,15 @@ mod tests {
         let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
             panic!("LoadFunctions");
         };
-        assert_eq!(rows.len(), 1, "served from the cache");
+        assert_eq!(rows.len(), 2, "served from the cache");
         assert_eq!(rows[0].rva, 0x1000, "the key comes from the address, not the saved row");
         assert_eq!(rows[0].name, "renamed_since", "the project's overlay now, not the saved name");
+        let live = vect_db::plain_function_names(&db, img, &[0x1_4000_1010]);
+        assert_eq!(
+            Some(&rows[1].name),
+            live.get(&0x1_4000_1010),
+            "the name of the sources now, not the saved spelling"
+        );
         worker.send(Job::Snapshot {
             image_id,
             addr: 0x1_4000_1000,
