@@ -358,7 +358,7 @@ fn with_disk_images(
 /// (файл совпал, но не отображается по базе модуля). Подробности поиска —
 /// где искал, какой файл отверг по TimeDateStamp/SizeOfImage/RSDS
 /// (`PE0070`, `PE0071`, `PE0077`) — даёт только `module_image_from_disk_with`,
-/// а его `DiskImageOptions` нет в фасаде (просьба R27.1).
+/// а его `DiskImageOptions` нет в фасаде (просьбы R24, R27).
 fn no_disk_image_line(loader: &MinidumpLoader<'static>, m: &Module) -> String {
     let info = ModuleInfo {
         name: m.name.clone(),
