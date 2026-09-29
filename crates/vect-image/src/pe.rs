@@ -1006,7 +1006,7 @@ impl Image {
             return None;
         };
         let mut parsed = dirs.parsed(pe);
-        if let Ok(delay) = &dirs.delay_imports {
+        if let Ok((delay, _)) = &dirs.delay_imports {
             parsed = parsed.with_delay_imports(&delay[..]);
         }
         Some(parsed)

@@ -48,7 +48,13 @@ pub(crate) fn imports_of_pe(base: u64, dirs: &PeDirectories) -> Read<Import> {
         Err(e) => refused.push(format!("import directory: {e}")),
     }
     match &dirs.delay_imports {
-        Ok(raw) => out.extend(raw.iter().filter_map(|i| import_of(base, i, true, None))),
+        Ok((raw, found)) => {
+            out.extend(raw.iter().filter_map(|i| import_of(base, i, true, None)));
+            // F12b: что нашёл обход (`PE0016` — чтение из обнулённого хвоста
+            // секции), каждая запись с кодом; прежде дверь без них.
+            refused
+                .extend(found.entries.iter().map(|e| format!("delay-load import directory: {e}")));
+        }
         Err(e) => refused.push(format!("delay-load import directory: {e}")),
     }
     out.sort_by_key(|i| i.iat_addr);

@@ -154,7 +154,7 @@ pub(crate) fn seeds_of_pe(
     let imports = match &dirs.imports {
         Ok((v, _notes)) => {
             let mut all = v.clone();
-            if let Ok(delay) = &dirs.delay_imports {
+            if let Ok((delay, _)) = &dirs.delay_imports {
                 all.extend(delay.iter().cloned());
             }
             Some(all)

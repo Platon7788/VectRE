@@ -6,9 +6,9 @@
 //! не было бы (handoff §2).
 
 use rdex::facts::{
-    ImportNote, MemoryTrait, ParsedImage, PeExceptionError, PeExport, PeExportTarget,
+    Diagnostics, ImportNote, MemoryTrait, ParsedImage, PeExceptionError, PeExport, PeExportTarget,
     PeExportsError, PeImage, PeImport, PeImportsError, PeRuntimeFunction, chain_parent,
-    read_pe_delay_imports_typed, read_pe_exception_directory_from_memory,
+    read_pe_delay_imports_with_diagnostics, read_pe_exception_directory_from_memory,
     read_pe_exception_directory_typed, read_pe_exports_typed, read_pe_imports_with_notes_typed,
 };
 
@@ -48,7 +48,7 @@ pub(crate) struct PeDirectories {
     /// Обычные импорты с заметками. У файла, загруженного `PeImage::load`,
     /// заметок по документации rdex нет (они бывают у образа из памяти).
     pub imports: Result<(Vec<PeImport>, Vec<ImportNote>), PeImportsError>,
-    pub delay_imports: Result<Vec<PeImport>, PeImportsError>,
+    pub delay_imports: Result<(Vec<PeImport>, Diagnostics), PeImportsError>,
 }
 
 impl PeDirectories {
@@ -57,7 +57,7 @@ impl PeDirectories {
             exports: read_pe_exports_typed(pe),
             pdata: read_pe_exception_directory_typed(pe),
             imports: read_pe_imports_with_notes_typed(pe),
-            delay_imports: read_pe_delay_imports_typed(pe),
+            delay_imports: read_pe_delay_imports_with_diagnostics(pe),
         }
     }
 
@@ -284,7 +284,10 @@ mod tests {
         let file = std::fs::read(path).expect("read shell32.dll");
         let pe = PeImage::load(&file).expect("shell32 loads");
         let dirs = PeDirectories::read(&pe);
-        assert!(dirs.delay_imports.as_ref().is_ok_and(|d| !d.is_empty()), "shell32 delay-loads");
+        assert!(
+            dirs.delay_imports.as_ref().is_ok_and(|(d, _)| !d.is_empty()),
+            "shell32 delay-loads"
+        );
         let (imports, notes) = dirs.imports.as_ref().expect("shell32 imports");
         let parsed = dirs.parsed(&pe);
         let (got, got_notes) = parsed.imports_with_notes().expect("handed in");
