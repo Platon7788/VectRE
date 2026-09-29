@@ -303,4 +303,37 @@ mod tests {
         assert_eq!(demangle("UObject"), None);
         assert_eq!(demangle("?"), None);
     }
+
+    /// UND-1: демангер rdex — `rdex-undname` в стиле dbghelp
+    /// (`UnDecorateSymbolName(UNDNAME_COMPLETE)` без ` __ptr64`). Два
+    /// adjustor thunk одного метода с разными сдвигами — разные функции и
+    /// теперь разные имена (`msvc-demangler` печатал оба без сдвига, одним
+    /// именем); `__unaligned` рисуется, а не отказ `PE0040`.
+    #[test]
+    fn demangle_speaks_dbghelp_and_keeps_adjustor_thunks_apart() {
+        let t8 = demangle("?f@B@@W7EAAXXZ").expect("thunk +8");
+        let t16 = demangle("?f@B@@WBA@EAAXXZ").expect("thunk +16");
+        assert_eq!(t8, "[thunk]:public: virtual void __cdecl B::f`adjustor{8}' (void)");
+        assert_eq!(t16, "[thunk]:public: virtual void __cdecl B::f`adjustor{16}' (void)");
+        // Имя → адрес по демангленному тексту держит обе функции.
+        let by_name: std::collections::BTreeMap<String, u64> =
+            [(t8, 0x1000), (t16, 0x1010)].into_iter().collect();
+        assert_eq!(by_name.len(), 2, "distinct thunks no longer share a name");
+        assert_eq!(
+            demangle("??_GFoo@@UEAAPEAXI@Z").as_deref(),
+            Some("public: virtual void * __cdecl Foo::`scalar deleting destructor'(unsigned int)")
+        );
+        assert_eq!(
+            demangle("?g@@YAXPEAUX@@H@Z").as_deref(),
+            Some("void __cdecl g(struct X *,int)")
+        );
+        assert_eq!(
+            demangle(".?AV?$vector@HV?$allocator@H@std@@@std@@").as_deref(),
+            Some("class std::vector<int,class std::allocator<int> >")
+        );
+        assert_eq!(
+            demangle("?h@@YAXPEFAU_ITEMIDLIST@@@Z").as_deref(),
+            Some("void __cdecl h(struct _ITEMIDLIST __unaligned *)")
+        );
+    }
 }
