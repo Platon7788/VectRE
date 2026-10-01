@@ -42,7 +42,7 @@
 | R20 | в реестре нет | не дошла; **повтор** ниже |
 | R25 | done (task R25, facts 14) | в коде, F14: (1) проба GUI — `PeInspect::load_refusal` (`25c1d3d`), копия правила удалена; (2) заметки экспорта в `Image::diagnostics` (`b93f084`); (3) `PeExport::aliases` / `names()` — поиск, `Ctrl+G`, переход по `mod!name`, MCP `exports` (`b93f084`…`91b29ff`) |
 | R26 | done (task R26 + fix round 1, `edc3a04c`, facts 14, additive); п. 2 = R25.2 | в коде целиком: п. 2 — F14 `b93f084`; п. 1, 3 — F26 (`da4ea9f`, `9cd12c5`, `86e65f4`) |
-| R27 | новая (F26, 2026-09-29; п. 1 = повтор R24) | ждём: `DiskImageOptions` в фасаде — или вид с диска хранит ответ поиска (ниже) |
+| R27 | done (task R27 + fix round 1, `42a5d05d`, facts 15, breaking: поля `DiskImageOptions` закрыты) | в коде, F15 (`1e953b8`): вид дампа держится как `DumpWithDiskImages`, строка о модуле без образа — из `disk_image_outcome(base)`, второй поиск убран; `DiskImageOptions` VectRE не строит; пин `FACTS_VERSION == 15` поднят с локального `main` до публикации (`refs/facts/published` = `22516bdf`, там ещё 14) |
 | п. 19 (`module_image_from_disk`) | done (wave 6 task 8) | в коде: EXT-1 `5796b3e` — `memory_with_disk_images()` для дампов `MiniDumpNormal`; фасаду не хватает двух имён (**R24**) |
 | п. 48 (первый `resolve_address` `PeSymbolizer` не отменяется) | open — решение владельца | VectRE `PeSymbolizer` не зовёт; нам не мешает |
 
@@ -843,6 +843,19 @@ round 1 (`edc3a04c`, фасад 14 без смены версии, additive), Ve
    ответ поиска фасаду недоступен).
 
 ## R27. Причина «нет образа с диска» — F26, 2026-09-29
+
+**Статус (2026-10-01, F15): закрыто** — rdex task R27 и его fix round 1
+(`42a5d05d`, фасад 15) сделал вариант 2: вид хранит ответ своего одного
+поиска по модулю, типом (`DiskImageOutcome`: `Found` / `NoFileMatches` /
+`Refused(DiskImageRefusal)` / `NotSearchedYet`). У VectRE: `DiskView` — сам
+`DumpWithDiskImages` (не `dyn MemoryTrait`); строка о модуле —
+`NoFileMatches` → где искал (`PE0070`, первые четыре пути и счёт
+остальных, хранилища за потолком), `Refused` → текст отказа rdex и код,
+где он есть (`PE0077`, `PE0071`; `Unprobeable` и прочие — текстом),
+`Found` без заголовков и `NotSearchedYet` — прямо, не молча. Два модуля на
+одной базе — как вид: ищется только первый, о втором строка. Пин
+`FACTS_VERSION == 15`.
+
 
 R26.3 говорит: почему у модуля нет образа, отвечает
 `module_image_from_disk_with` (`PE0070`, `PE0071`, `PE0077` — где искал,

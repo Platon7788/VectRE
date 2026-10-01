@@ -1684,3 +1684,67 @@ test -p vect-mcp` — PASS всё, что не пересобирает `vectre`
 переход на фасад 15 (R27: убрать второй поиск образа с диска), затем
 `cargo xtask check` + `cargo xtask gates mirror_test gui_mirror_test` на
 `stage-mg-5`, влить; затем MG-6.
+
+## F15 — фасад rdex 15 (R27, breaking) + добор проверок MG-5 (сделано 2026-10-02, ветка `stage-f15`, не влита)
+
+`../remu64` main `42a5d05d` (потом `68581799` — только документы):
+`FACTS_VERSION` 15, rdex task R27 + fix round 1 — наша просьба R27, вариант 2.
+Поломка — поля `DiskImageOptions` закрыты (только строители); VectRE его не
+строит. Пин поднят с локального `main` до публикации
+(`refs/facts/published` = `22516bdf`, там ещё 14).
+
+Коммиты: `1e953b8` (код), `7f18f89` (перезапись `rdex_parity`),
+документы. `DiskView` в `vect-image/src/minidump.rs` — сам
+`DumpWithDiskImages` (был `Box<dyn MemoryTrait>`), `self_cell` ковариантность
+принял. Строка о модуле без страницы заголовков и без образа с диска — из
+`disk_image_outcome(base)`, ответа того же единственного поиска вида (его уже
+сделало чтение заголовков); второй поиск F26 (`module_image_from_disk`)
+удалён. Текст по ответу: `NoFileMatches` — «no file on this machine matches
+the dump's record of X (PE0070; searched: <первые 4 пути>, …and N more[; K
+symbol store(s) past the limit not searched])»; `Refused` — предложение rdex
+и код, где он есть (`PE0077` путь дампа не открыт по форме, `PE0071` другая
+сборка; у `Unprobeable`, `NotAnImage`, `NotMappableAtBase` и прочих кода нет —
+текстом); `Found` без заголовков и `NotSearchedYet` — названы прямо (не
+ожидаются: чтение заголовков уже искало), неизвестный вариант
+`#[non_exhaustive]` — `Debug`-ом. Решение по `NotSearchedYet`: строка, а не
+молчание — модуль без образа без объяснения хуже лишней строки.
+
+Попутно (по уточнению координатора о дедупликации баз в виде): два модуля на
+одной базе во враждебном списке раньше давали второму модулю чужой ответ
+поиска под его именем и второй набор секций с диска. Теперь как у вида:
+устойчивая сортировка по базе, первый в порядке списка остаётся, о каждом
+следующем — строка «the dump lists <первый> at the same base first, and only
+that module's file was searched». Тесты в `minidump_test`:
+`a_module_recorded_on_a_unc_path_says_it_was_refused_by_shape` (`PE0077`),
+`two_modules_at_one_base_search_only_the_first`; ожидания строк F26 обновлены
+(хвост списка путей не сверяется — зависит от `_NT_SYMBOL_PATH` того, кто
+гоняет). `MinidumpMemory` VectRE другим путём не достаёт (только в
+комментариях), `DiskImageOptions` не строит — менять нечего.
+
+`rdex_parity`: разошлись ровно два поля из 665 — `diagnostics` семян
+`heap_and_module.dmp` и `one_range.dmp` (у `app.exe` ни страницы заголовков,
+ни файла). Изменился только хвост строки о модуле: было «(the recorded path,
+then _NT_SYMBOL_PATH's local stores)», стало «(PE0070; searched:
+C:\app.exe)». Эталон перезаписан с этим объяснением, 663 поля те же.
+
+**Проверки MG-5, не прогнанные из-за поломки фасада:** `cargo xtask check` —
+PASS целиком (fmt, clippy, clippy-shipped, tests 1330 с, tests-db 540 с,
+tests-lift, tests-mcp 830 с — в т.ч. `tools_test` и прочие тесты vect-mcp,
+собирающие `vectre`, — tests-cli, deny). Исправлять в MG-5 ничего не
+пришлось. Предупреждение IDE `method texts is never used`
+(`vect-ui/src/toast.rs:76`) не подтвердилось: `clippy --workspace --lib
+--bins -D warnings` (clippy-shipped) чист, `clippy -p vect-ui --lib
+--features test-harness` тоже; `texts()` под
+`cfg(any(test, feature = "test-harness"))` и читается в обеих конфигурациях
+(`app.rs` тесты; `App::harness_toasts` → `harness.rs`) — устаревший вывод
+rust-analyzer, правки нет.
+
+Ворота release по одному: `rdex_parity` (после перезаписи) PASS,
+`corpus_gate` PASS (349 с), `mirror_test` PASS (10 + 1 ignored, 357 с),
+`gui_mirror_test --include-ignored` PASS (5, 68 с), `incremental_gate` PASS
+(162 с); пороги не тронуты. `mirror_test` и `gui_mirror_test` — с
+`CARGO_TARGET_DIR=<repo>/target/f15` (абсолютный: тест собирает `vectre`
+дочерним cargo из каталога крейта): `target/release/vectre-mcp.exe` держит
+запущенный MCP-сервер (os error 5). Диск: `target/debug` (37 ГБ) очищен
+после `check`; на D: 50–75 ГБ свободно по ходу (колеблется из-за чужих
+сборок).
