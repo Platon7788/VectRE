@@ -38,6 +38,13 @@ pub const STRING_MAX: usize = 40;
 /// Полные аргументы ([`ArgsMode::Full`]) — не длиннее стольких байт.
 pub const FULL_MAX: usize = 2048;
 
+/// Текст отказа или ошибки протокола в записи — не длиннее стольких байт.
+pub const ERROR_MAX: usize = 2048;
+
+/// Значение записи агента в записи журнала (прежнее и новое) — не длиннее
+/// стольких символов каждое.
+pub const CHANGE_MAX: usize = 200;
+
 /// Что журналировано.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallKind {
@@ -113,6 +120,32 @@ pub struct CallRecord {
     pub write: bool,
     /// Строки человека из `_meta["vectre/perf"]`.
     pub perf: Vec<String>,
+    /// Текст отказа (`Refused` — текст ответа с `is_error`) или ошибки
+    /// протокола (`Invalid`, `Internal`, `Cancelled`), не длиннее
+    /// [`ERROR_MAX`] байт; пусто у `Ok`.
+    pub error: String,
+    /// Запись агента: прежнее и новое значение, если хост их знает (GUI-хост
+    /// — `rename`, `set_comment`; MG-6, спек MG §12).
+    pub change: Option<WriteChange>,
+}
+
+/// Прежнее и новое значение записи агента (имя функции, комментарий):
+/// пустая строка — значения не было / оно снято. Каждое — не длиннее
+/// [`CHANGE_MAX`] символов.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WriteChange {
+    pub before: String,
+    pub after: String,
+}
+
+impl WriteChange {
+    /// Пара, урезанная до [`CHANGE_MAX`] символов каждое.
+    pub fn new(before: &str, after: &str) -> Self {
+        Self {
+            before: clip_chars(before.to_owned(), CHANGE_MAX),
+            after: clip_chars(after.to_owned(), CHANGE_MAX),
+        }
+    }
 }
 
 /// Какие аргументы кладутся в запись.
@@ -146,15 +179,16 @@ impl CallSink for TracingSink {
         let wall_ms = r.wall.as_secs_f64() * 1e3;
         let queued_ms = r.queued.as_secs_f64() * 1e3;
         let (kind, outcome) = (r.kind.key(), r.outcome.key());
+        let error = r.error.as_str();
         if r.outcome == Outcome::Internal {
             tracing::warn!(
                 target: TARGET, seq = r.seq, kind, image, outcome, wall_ms, queued_ms,
-                bytes = r.result_bytes, write = r.write, "{} {}", r.name, r.args
+                bytes = r.result_bytes, write = r.write, error, "{} {}", r.name, r.args
             );
         } else {
             tracing::info!(
                 target: TARGET, seq = r.seq, kind, image, outcome, wall_ms, queued_ms,
-                bytes = r.result_bytes, write = r.write, "{} {}", r.name, r.args
+                bytes = r.result_bytes, write = r.write, error, "{} {}", r.name, r.args
             );
         }
     }
@@ -260,15 +294,19 @@ pub fn summarize_args(args: Option<&Map<String, Value>>, order: &[&str]) -> Stri
 /// [`FULL_MAX`] байт (`…` в конце).
 pub fn full_args(args: Option<&Map<String, Value>>) -> String {
     let Some(args) = args else { return String::new() };
-    let json = serde_json::to_string(args).unwrap_or_default();
-    if json.len() <= FULL_MAX {
-        return json;
+    clip_bytes(&serde_json::to_string(args).unwrap_or_default(), FULL_MAX)
+}
+
+/// Первые `max` байт `s` по границе символа, с `…`, если строка длиннее.
+fn clip_bytes(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
     }
-    let mut cut = FULL_MAX - '…'.len_utf8();
-    while !json.is_char_boundary(cut) {
+    let mut cut = max - '…'.len_utf8();
+    while !s.is_char_boundary(cut) {
         cut -= 1;
     }
-    format!("{}…", &json[..cut])
+    format!("{}…", &s[..cut])
 }
 
 fn clip_chars(s: String, max: usize) -> String {
@@ -288,6 +326,14 @@ fn perf_lines(r: &CallToolResult) -> Vec<String> {
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(|i| i["human"].as_str().map(str::to_owned)).collect())
         .unwrap_or_default()
+}
+
+/// Текст ответа с `is_error` — его текстовые блоки, не длиннее
+/// [`ERROR_MAX`] байт.
+fn refusal_text(r: &CallToolResult) -> String {
+    let blocks: Vec<&str> =
+        r.content.iter().filter_map(|c| c.as_text().map(|t| t.text.as_str())).collect();
+    clip_bytes(blocks.join("\n").trim_end(), ERROR_MAX)
 }
 
 /// Сериализованный размер ответа: `content` и `structuredContent`.
@@ -349,6 +395,7 @@ impl Journal {
             args: text,
             image,
             queued: Duration::ZERO,
+            change: None,
         }
     }
 }
@@ -364,6 +411,21 @@ pub(crate) struct Pending {
     args: String,
     image: Option<String>,
     queued: Duration,
+    change: Option<WriteChange>,
+}
+
+/// Отказ или ошибка — для записи: исход, текст.
+fn error_parts(e: &McpError, cancelled: bool) -> (Outcome, String) {
+    (error_outcome(e, cancelled), clip_bytes(&e.message, ERROR_MAX))
+}
+
+/// Ответ инструмента — для записи: исход, текст отказа.
+fn result_parts(r: &CallToolResult) -> (Outcome, String) {
+    if r.is_error == Some(true) {
+        (Outcome::Refused, refusal_text(r))
+    } else {
+        (Outcome::Ok, String::new())
+    }
 }
 
 impl Pending {
@@ -371,12 +433,21 @@ impl Pending {
         self.queued += d;
     }
 
+    /// То, что вызов собрал в своей области ([`measure_call`]): ожидание в
+    /// очереди пула и прежнее / новое значение записи.
+    pub(crate) fn add_measured(&mut self, m: Measured) {
+        self.queued += m.queued;
+        if m.change.is_some() {
+            self.change = m.change;
+        }
+    }
+
     /// Вызов стал задачей: запись сделает задача по завершении.
     pub(crate) fn forget(mut self) {
         self.journal = None;
     }
 
-    fn record(&mut self, outcome: Outcome, result_bytes: usize, perf: Vec<String>) {
+    fn record(&mut self, outcome: Outcome, result_bytes: usize, perf: Vec<String>, error: String) {
         let Some(journal) = self.journal.take() else { return };
         let seq = journal.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let write = self.kind != CallKind::Resource && is_write(&self.name);
@@ -393,6 +464,9 @@ impl Pending {
             result_bytes,
             write,
             perf,
+            error,
+            // Значение — только у записи, которая состоялась.
+            change: if outcome == Outcome::Ok { self.change.take() } else { None },
         });
     }
 
@@ -400,10 +474,13 @@ impl Pending {
     pub(crate) fn finish_call(mut self, out: &Result<CallToolResult, McpError>, cancelled: bool) {
         match out {
             Ok(r) => {
-                let outcome = if r.is_error == Some(true) { Outcome::Refused } else { Outcome::Ok };
-                self.record(outcome, result_bytes(r), perf_lines(r));
+                let (outcome, error) = result_parts(r);
+                self.record(outcome, result_bytes(r), perf_lines(r), error);
             }
-            Err(e) => self.record(error_outcome(e, cancelled), 0, Vec::new()),
+            Err(e) => {
+                let (outcome, error) = error_parts(e, cancelled);
+                self.record(outcome, 0, Vec::new(), error);
+            }
         }
     }
 
@@ -415,53 +492,96 @@ impl Pending {
     ) {
         match out {
             Ok(CallToolResponse::Complete(r)) => {
-                let outcome = if r.is_error == Some(true) { Outcome::Refused } else { Outcome::Ok };
-                self.record(outcome, result_bytes(r), perf_lines(r));
+                let (outcome, error) = result_parts(r);
+                self.record(outcome, result_bytes(r), perf_lines(r), error);
             }
             Ok(CallToolResponse::Task(_)) => self.forget(),
-            Ok(_) => self.record(Outcome::Ok, 0, Vec::new()),
-            Err(e) => self.record(error_outcome(e, cancelled), 0, Vec::new()),
+            Ok(_) => self.record(Outcome::Ok, 0, Vec::new(), String::new()),
+            Err(e) => {
+                let (outcome, error) = error_parts(e, cancelled);
+                self.record(outcome, 0, Vec::new(), error);
+            }
         }
     }
 
     /// Итог чтения ресурса: размер — текста.
     pub(crate) fn finish_resource(mut self, out: &Result<String, McpError>, cancelled: bool) {
         match out {
-            Ok(text) => self.record(Outcome::Ok, text.len(), Vec::new()),
-            Err(e) => self.record(error_outcome(e, cancelled), 0, Vec::new()),
+            Ok(text) => self.record(Outcome::Ok, text.len(), Vec::new(), String::new()),
+            Err(e) => {
+                let (outcome, error) = error_parts(e, cancelled);
+                self.record(outcome, 0, Vec::new(), error);
+            }
         }
     }
 
     /// Задача отменена (`tasks/cancel`).
     pub(crate) fn cancelled(mut self) {
-        self.record(Outcome::Cancelled, 0, Vec::new());
+        self.record(Outcome::Cancelled, 0, Vec::new(), CANCELLED.to_owned());
     }
 }
+
+/// Текст записи отменённого вызова без ошибки протокола (будущее уронено,
+/// `tasks/cancel`).
+const CANCELLED: &str = "cancelled by the client";
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.record(Outcome::Cancelled, 0, Vec::new());
+        self.record(Outcome::Cancelled, 0, Vec::new(), CANCELLED.to_owned());
     }
 }
 
+/// Что вызов собрал в своей области ([`measure_call`]).
+#[derive(Debug, Default)]
+pub(crate) struct Measured {
+    /// Ожидание его заданий в очереди пула GUI.
+    pub(crate) queued: Duration,
+    /// Прежнее и новое значение записи агента ([`note_change`]).
+    pub(crate) change: Option<WriteChange>,
+}
+
+/// Область вызова: то, что его задания и команды сообщают журналу.
+#[derive(Default)]
+struct CallScope {
+    /// Ожидание в очереди пула GUI, наносекунды.
+    queued: AtomicU64,
+    change: std::sync::Mutex<Option<WriteChange>>,
+}
+
 tokio::task_local! {
-    /// Ожидание вызова в очереди пула GUI, наносекунды: задания агента
-    /// ([`crate::workspace::gui`]) прибавляют сюда своё.
-    static QUEUED: Arc<AtomicU64>;
+    /// Область идущего вызова: задания агента ([`crate::workspace::gui`])
+    /// прибавляют сюда ожидание в очереди, команды записи — прежнее и новое
+    /// значение.
+    static SCOPE: Arc<CallScope>;
 }
 
 /// Прибавить ожидание задания в очереди пула к вызову, в котором оно идёт
 /// (вне вызова — никуда).
 pub(crate) fn add_queued(d: Duration) {
     let nanos = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-    let _ = QUEUED.try_with(|q| q.fetch_add(nanos, Ordering::Relaxed));
+    let _ = SCOPE.try_with(|s| s.queued.fetch_add(nanos, Ordering::Relaxed));
+}
+
+/// Запись агента в идущем вызове: прежнее и новое значение (вне вызова —
+/// никуда).
+pub(crate) fn note_change(change: WriteChange) {
+    let _ = SCOPE.try_with(|s| {
+        *s.change.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(change);
+    });
+}
+
+/// Исполнить `f`, собирая то, что его задания и команды сообщают журналу.
+pub(crate) async fn measure_call<F: Future>(f: F) -> (F::Output, Measured) {
+    let scope = Arc::new(CallScope::default());
+    let out = SCOPE.scope(Arc::clone(&scope), f).await;
+    let change = scope.change.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    (out, Measured { queued: Duration::from_nanos(scope.queued.load(Ordering::Relaxed)), change })
 }
 
 /// Исполнить `f`, собирая ожидание его заданий в очереди пула.
 pub(crate) async fn measure_queued<F: Future>(f: F) -> (F::Output, Duration) {
-    let queued = Arc::new(AtomicU64::new(0));
-    let out = QUEUED.scope(Arc::clone(&queued), f).await;
-    (out, Duration::from_nanos(queued.load(Ordering::Relaxed)))
+    let (out, m) = measure_call(f).await;
+    (out, m.queued)
 }
 
 #[cfg(test)]

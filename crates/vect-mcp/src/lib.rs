@@ -262,9 +262,9 @@ impl ServerHandler for VectServer {
         let pending =
             self.journal_begin(journal::CallKind::Tool, &request.name, request.arguments.as_ref());
         let ct = context.ct.clone();
-        let (out, queued) = journal::measure_queued(self.dispatch_tool(request, context)).await;
+        let (out, measured) = journal::measure_call(self.dispatch_tool(request, context)).await;
         if let Some(mut pending) = pending {
-            pending.add_queued(queued);
+            pending.add_measured(measured);
             pending.finish_response(&out, ct.is_cancelled());
         }
         out

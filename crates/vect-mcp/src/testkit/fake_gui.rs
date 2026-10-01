@@ -278,10 +278,10 @@ impl Shared {
                 if changed {
                     inner.current = Some((tab.gui_id, None));
                 }
-                AgentReply::Done { changed }
+                AgentReply::Done { changed, change: None }
             }
-            AgentCmd::Message { .. } => AgentReply::Done { changed: true },
-            _ => return AgentReply::Done { changed: false },
+            AgentCmd::Message { .. } => AgentReply::Done { changed: true, change: None },
+            _ => return AgentReply::Done { changed: false, change: None },
         };
         self.publish(&mut inner);
         reply
@@ -297,16 +297,20 @@ impl Shared {
             AgentCmd::Rename { tab, addr, .. }
             | AgentCmd::Comment { tab, addr, .. }
             | AgentCmd::MakeFunction { tab, addr } => (*tab, *addr),
-            _ => return AgentReply::Done { changed: false },
+            _ => return AgentReply::Done { changed: false, change: None },
         };
         let Some(t) = inner.tabs.get_mut(&tab.gui_id).filter(|t| t.tab == tab) else {
             return AgentReply::Gone(TabGone::Closed);
         };
         let kind = if t.image.is_dump() { ImageKind::Minidump } else { ImageKind::Pe };
         let key = input_annotation_key(addr, t.image.base(), kind);
+        // Прежнее и новое значение — для журнала, как у `App` (MG-6).
+        let mut change = None;
         let changed = match cmd {
             AgentCmd::Rename { name, .. } => {
                 let mut overlay = (*t.overlay).clone();
+                let before = overlay.get(&key).cloned().unwrap_or_default();
+                change = Some(crate::journal::WriteChange::new(&before, name));
                 let changed = if name.is_empty() {
                     overlay.remove(&key).is_some()
                 } else {
@@ -335,7 +339,7 @@ impl Shared {
             _ => true,
         };
         self.publish(&mut inner);
-        AgentReply::Done { changed }
+        AgentReply::Done { changed, change }
     }
 }
 

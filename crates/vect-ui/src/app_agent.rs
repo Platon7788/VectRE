@@ -50,6 +50,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+use vect_mcp::journal::WriteChange;
 use vect_mcp::{
     AgentCmd, AgentReply, CurrentView, GuiContext, GuiFunction, GuiProject, HighlightMode,
     MAX_HIGHLIGHT, MESSAGE_INTERVAL, MessageLevel, TabGone, TabInfo, TabRef, TabState,
@@ -57,8 +58,10 @@ use vect_mcp::{
 
 use super::App;
 use crate::i18n::Key;
-use crate::mcp_host::{Bridge, Envelope, HostConfig, HostStatus, McpHost, UiLink, Waker};
-use crate::settings::model::WritePolicy;
+use crate::mcp_host::{
+    Bridge, Envelope, HostConfig, HostStatus, McpHost, McpJournal, UiLink, Waker,
+};
+use crate::settings::model::{JournalArgs, WritePolicy};
 use crate::view::{LoadState, is_scratch};
 use crate::worker::{Job, Msg};
 
@@ -101,6 +104,9 @@ struct PendingWrite {
     /// Ответ по подтверждению писателя, ждущий seed'а в слоте, и когда он
     /// пришёл.
     acked: Option<(AgentReply, Instant)>,
+    /// MG-6: прежнее и новое значение записи — в ответе, для журнала
+    /// вызовов (спек MG §12). `make_function` — `None`.
+    change: Option<WriteChange>,
 }
 
 /// Запись агента в проект (спек MG §12) — всё, что проходит шлюз
@@ -226,11 +232,20 @@ pub(crate) struct AgentSide {
     /// MG-5: `gui_focus` просит внимания пользователя — забирает хост окна
     /// ([`App::take_attention_request`]).
     attention: bool,
+    /// MG-6: журнал вызовов — канал «MCP» консоли. Живёт всё время (кольцо
+    /// переживает перезапуск хоста), хост пишет в него с каждого старта.
+    pub(crate) journal: Arc<McpJournal>,
 }
 
 impl AgentSide {
     pub(super) fn new(wake: Waker) -> Self {
+        let journal = Arc::new(McpJournal::new());
+        {
+            let wake = Arc::clone(&wake);
+            journal.set_waker(move || wake());
+        }
         Self {
+            journal,
             wake,
             tabs: HashMap::new(),
             reports: HashMap::new(),
@@ -326,6 +341,8 @@ impl App {
         if self.settings.mcp.ensure_gui_token(vect_mcp::http::fresh_token) {
             self.save_settings();
         }
+        // MG-6: режим аргументов журнала — для следующих вызовов.
+        self.agent.journal.set_args_full(self.settings.mcp.journal_args == JournalArgs::Full);
         let want = self.desired_host();
         if want != self.agent.applied || std::mem::take(&mut self.agent.restart) {
             self.apply_host(want.clone());
@@ -374,7 +391,7 @@ impl App {
         let Some(h) = &mut self.agent.hosting else { return };
         let link = UiLink::new(port, Arc::clone(&h.bridge));
         h.link = Some(Arc::clone(&link));
-        h.host.start(cfg, link);
+        h.host.start(cfg, link, Arc::clone(&self.agent.journal));
     }
 
     /// Выход из GUI (спек MG §13): хост — до пула; его вызовы получают
@@ -506,7 +523,7 @@ impl App {
             self.activate_sample(id);
         }
         self.agent.attention = true;
-        self.view_reply(env, AgentReply::Done { changed });
+        self.view_reply(env, AgentReply::Done { changed, change: None });
     }
 
     /// `gui_message` (спек MG §8.5): тост «Агент: …» — простой текст (метка
@@ -530,7 +547,7 @@ impl App {
             MessageLevel::Info => self.toasts.push_info(shown),
             MessageLevel::Warn => self.toasts.push_warn(shown),
         }
-        self.view_reply(env, AgentReply::Done { changed: true });
+        self.view_reply(env, AgentReply::Done { changed: true, change: None });
     }
 
     /// Хост окна: `gui_focus` попросил внимания пользователя с прошлого
@@ -573,12 +590,23 @@ impl App {
         };
         let key = vect_project::input_annotation_key(write.addr(), base, kind);
         let va = vect_project::annotation_va(key, base);
+        // MG-6: прежнее значение — как его видел пользователь в момент записи,
+        // новое — как вид показывает после неё.
+        let mut change = None;
         let ticket = match write {
             AgentWrite::Rename { name, .. } => {
-                self.write_rename(image_id, key, name).map(|t| (t, None))
+                let before = self.shown_function_name(image_id, key, va);
+                let ticket = self.write_rename(image_id, key, name);
+                let after = self.shown_function_name(image_id, key, va);
+                change = Some(WriteChange::new(&before, &after));
+                ticket.map(|t| (t, None))
             }
             AgentWrite::Comment { text, .. } => {
-                self.apply_comment(image_id, va, &text, true).map(|t| (t, None))
+                let before = self.view.comment(image_id, va).unwrap_or_default().to_owned();
+                let ticket = self.apply_comment(image_id, va, &text, true);
+                let after = self.view.comment(image_id, va).unwrap_or_default();
+                change = Some(WriteChange::new(&before, after));
+                ticket.map(|t| (t, None))
             }
             AgentWrite::MakeFunction { .. } => self
                 .write_user_function(project, image_id, va, true)
@@ -586,7 +614,7 @@ impl App {
         };
         match ticket {
             Some((ticket, seed)) => {
-                self.agent.writes.insert(ticket, PendingWrite { env, seed, acked: None });
+                self.agent.writes.insert(ticket, PendingWrite { env, seed, acked: None, change });
             }
             // Образ проекта без базы в виде: до шлюза это не доходит — у
             // вкладки агента есть слот, база пришла с ним.
@@ -595,6 +623,16 @@ impl App {
                 AgentReply::Failed("the GUI could not write this: the tab is not ready".to_owned()),
             )),
         }
+    }
+
+    /// Имя функции `rva` образа, как его показывает вид: строка Функций,
+    /// без строки — overlay, без него — пусто.
+    fn shown_function_name(&self, image_id: u64, rva: u64, va: u64) -> String {
+        self.view
+            .row_at_addr(image_id, va)
+            .map(|r| r.name.clone())
+            .or_else(|| self.view.overlay_name(image_id, rva).map(str::to_owned))
+            .unwrap_or_default()
     }
 
     /// Вкладка записи агента: открыта той же эпохой, со слотом, в проекте
@@ -635,7 +673,7 @@ impl App {
         let Some(mut w) = self.agent.writes.remove(&ticket) else { return };
         let ok = result.is_ok();
         let reply = match result {
-            Ok(changed) => AgentReply::Done { changed },
+            Ok(changed) => AgentReply::Done { changed, change: w.change.take() },
             Err(err) => AgentReply::Failed(err),
         };
         let wait = w.seed.is_some_and(|(image_id, rev)| {

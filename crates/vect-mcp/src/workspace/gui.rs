@@ -228,7 +228,7 @@ pub enum AgentCmd {
     Highlight { tab: TabRef, addrs: Vec<u64>, mode: HighlightMode },
     /// Активировать вкладку и попросить внимания пользователя (MG-5,
     /// `gui_focus`): окно не в фокусе мигает в панели задач, фокус не
-    /// крадётся. Ответ — `Done { changed }` (`changed` — вкладка сменилась).
+    /// крадётся. Ответ — `Done { changed, .. }` (`changed` — вкладка сменилась).
     Focus { tab: TabRef },
     /// Тост «Агент: …» (MG-5, `gui_message`): текст уже проверен (простой
     /// текст, без управляющих символов, кроме перевода строки). Не чаще
@@ -240,7 +240,10 @@ pub enum AgentCmd {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentReply {
     /// Исполнено; `changed` — что-то поменялось (новый seed, новое имя).
-    Done { changed: bool },
+    /// `change` — у записи агента прежнее и новое значение (`rename`,
+    /// `set_comment`), для журнала вызовов (MG-6, спек §12); у команд вида —
+    /// `None`.
+    Done { changed: bool, change: Option<crate::journal::WriteChange> },
     /// Файл открыт вкладкой `gui_id` (слот готов); `warning` — образ
     /// открыт, но в проект не записан.
     Opened { gui_id: u64, warning: Option<String> },
@@ -742,7 +745,12 @@ impl Gui {
             .await
             .map_err(|e| ProjectFailure::Internal(gone(e)))?;
         match reply {
-            AgentReply::Done { changed } => Ok(changed),
+            AgentReply::Done { changed, change } => {
+                if let Some(change) = change {
+                    crate::journal::note_change(change);
+                }
+                Ok(changed)
+            }
             AgentReply::Refused(text) => Err(ProjectFailure::Refused(text)),
             AgentReply::Failed(text) => Err(ProjectFailure::Gui(text)),
             AgentReply::Gone(why) => Err(match why {

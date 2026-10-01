@@ -257,7 +257,7 @@ async fn a_read_cancelled_by_a_seed_write_is_retried() {
     wait(&hold).await;
     // Seed на байт после точки входа: запись ждёт, пока клон отпустят.
     let reply = link.command(AgentCmd::MakeFunction { tab, addr: entry + 1 }).await.unwrap();
-    assert_eq!(reply, AgentReply::Done { changed: true });
+    assert_eq!(reply, AgentReply::Done { changed: true, change: None });
     let n = read.await.unwrap().expect("the read survives the write");
     assert!(n > 0);
     assert_eq!(link.ran(), 2, "one cancelled attempt and one retry");

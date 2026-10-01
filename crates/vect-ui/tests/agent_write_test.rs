@@ -384,7 +384,14 @@ async fn closed_tabs_and_project_changes_answer_pending_and_late_writes_cleanly(
         h.close_tab(id);
         rx
     });
-    assert_eq!(reply(rx).await, AgentReply::Done { changed: true });
+    // MG-6: ответ несёт прежнее и новое имя — для журнала вызовов.
+    match reply(rx).await {
+        AgentReply::Done { changed: true, change: Some(c) } => {
+            assert_eq!(c.after, "before_close");
+            assert!(!c.before.is_empty() && c.before != c.after, "{c:?}");
+        }
+        other => panic!("{other:?}"),
+    }
     assert_eq!(disk(&fx).names.get(&(id, key)).map(String::as_str), Some("before_close"));
     // Пришла после закрытия — отказ, ничего не записано.
     let rx = block(|| h.inject(rename("after_close")));
@@ -406,7 +413,8 @@ async fn closed_tabs_and_project_changes_answer_pending_and_late_writes_cleanly(
         h.open(&other);
         rx
     });
-    assert_eq!(reply(rx).await, AgentReply::Done { changed: true });
+    assert!(matches!(reply(rx).await, AgentReply::Done { changed: true, change: Some(c) }
+            if c.after == "before_switch"),);
     assert_eq!(disk(&fx).names.get(&(id, key)).map(String::as_str), Some("before_switch"));
     // Проект сменился — запись во вкладку прежнего: «project changed».
     let switched = Instant::now();

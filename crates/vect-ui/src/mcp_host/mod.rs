@@ -20,6 +20,7 @@
 //! (`app_agent.rs`), контекст — [`context`].
 
 pub(crate) mod context;
+pub(crate) mod journal;
 pub(crate) mod link;
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -31,6 +32,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use vect_mcp::{HttpConfig, VectServer, Workspace};
 
+pub(crate) use journal::McpJournal;
 pub(crate) use link::{Bridge, Envelope, UiLink};
 
 /// Общий будильник UI.
@@ -70,7 +72,7 @@ pub(crate) enum HostStatus {
 }
 
 enum Ctl {
-    Start { cfg: HostConfig, link: Arc<UiLink> },
+    Start { cfg: HostConfig, link: Arc<UiLink>, journal: Arc<McpJournal> },
     Stop,
 }
 
@@ -94,10 +96,11 @@ impl McpHost {
         Ok(Self { ctl: Some(tx), status, thread: Some(thread) })
     }
 
-    /// Запустить (или перезапустить с новым `cfg`) — не ждёт.
-    pub(crate) fn start(&self, cfg: HostConfig, link: Arc<UiLink>) {
+    /// Запустить (или перезапустить с новым `cfg`) — не ждёт. Каждый вызов
+    /// сервера — запись в `journal` (MG-6, канал «MCP» консоли).
+    pub(crate) fn start(&self, cfg: HostConfig, link: Arc<UiLink>, journal: Arc<McpJournal>) {
         *self.status.lock().unwrap_or_else(PoisonError::into_inner) = HostStatus::Starting;
-        self.send(Ctl::Start { cfg, link });
+        self.send(Ctl::Start { cfg, link, journal });
     }
 
     /// Остановить слушатель — не ждёт.
@@ -170,9 +173,9 @@ fn control(rx: &mpsc::Receiver<Ctl>, status: &Mutex<HostStatus>, wake: &dyn Fn()
             stop(r);
         }
         match ctl {
-            Ctl::Start { cfg, link } => {
+            Ctl::Start { cfg, link, journal } => {
                 set(status, HostStatus::Starting, wake);
-                match start(&cfg, link) {
+                match start(&cfg, link, journal) {
                     Ok(r) => {
                         let addr = r.addr();
                         tracing::info!("MCP host: listening on http://{addr}/mcp");
@@ -217,7 +220,7 @@ fn bind_error(port: u16, e: &std::io::Error) -> String {
     }
 }
 
-fn start(cfg: &HostConfig, link: Arc<UiLink>) -> Result<Started, String> {
+fn start(cfg: &HostConfig, link: Arc<UiLink>, journal: Arc<McpJournal>) -> Result<Started, String> {
     if let Some(token) = &cfg.token {
         vect_mcp::http::check_token(token)
             .map_err(|e| format!("{e}: regenerate the token in Settings → MCP"))?;
@@ -235,7 +238,9 @@ fn start(cfg: &HostConfig, link: Arc<UiLink>) -> Result<Started, String> {
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let server_stop = CancellationToken::new();
     let ws = Arc::new(Workspace::gui(Arc::clone(&link) as Arc<dyn vect_mcp::GuiLink>));
-    let server = VectServer::new(ws).with_shutdown_token(server_stop.child_token());
+    let server = VectServer::new(ws)
+        .with_shutdown_token(server_stop.child_token())
+        .with_journal(Arc::new(journal::JournalSink(journal)));
     let app = vect_mcp::router(
         server.clone(),
         HttpConfig { token: cfg.token.clone(), port: addr.port() },

@@ -360,7 +360,7 @@ impl VectServer {
         let tab = slot.gui_tab().ok_or_else(not_gui)?;
         let reply = gui.view_command(AgentCmd::Focus { tab }).await.map_err(gone)?;
         let switched = match reply {
-            AgentReply::Done { changed } => changed,
+            AgentReply::Done { changed, .. } => changed,
             other => return view_failed(other, &image),
         };
         let text = if switched {

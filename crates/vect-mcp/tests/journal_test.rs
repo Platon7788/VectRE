@@ -17,7 +17,7 @@ use rmcp::model::{
 };
 use rmcp::service::PeerRequestOptions;
 use serde_json::json;
-use vect_mcp::journal::{CallKind, CallRecord, CallSink, Outcome, SUMMARY_MAX};
+use vect_mcp::journal::{CallKind, CallRecord, CallSink, Outcome, SUMMARY_MAX, WriteChange};
 use vect_mcp::testkit::{FakeGuiLink, HoldUntil};
 use vect_mcp::{VectServer, Workspace};
 
@@ -82,6 +82,7 @@ async fn every_outcome_leaves_exactly_one_record() {
     assert_eq!(r.args, "");
     assert!(r.result_bytes > 0);
     assert!(!r.write);
+    assert!(r.error.is_empty() && r.change.is_none(), "{r:?}");
 
     let opened = call(&live, "open", json!({ "path": exe })).await;
     let image = opened.structured_content.unwrap()["image"].as_str().unwrap().to_owned();
@@ -97,11 +98,14 @@ async fn every_outcome_leaves_exactly_one_record() {
     assert_eq!((r.name.as_str(), r.outcome), ("cfg", Outcome::Refused));
     assert_eq!(r.image.as_deref(), Some(image.as_str()));
     assert_eq!(r.args, format!("image=\"{image}\" addr=0x10"));
+    // MG-6: текст отказа — в записи, как его получил агент.
+    assert_eq!(r.error, text(&got).trim_end(), "{r:?}");
 
     // Ошибка протокола по вине клиента.
     assert!(try_call(&live, "entry", json!({ "image": "img99" })).await.is_err());
     let r = sink.last();
     assert_eq!((r.name.as_str(), r.outcome), ("entry", Outcome::Invalid));
+    assert!(r.error.contains("img99"), "the protocol error text: {r:?}");
 
     // Запись в проект помечена; без проекта — ошибка протокола.
     assert!(
@@ -146,6 +150,44 @@ async fn every_outcome_leaves_exactly_one_record() {
     let seqs: Vec<u64> = all.iter().map(|r| r.seq).collect();
     assert_eq!(seqs, (1..=all.len() as u64).collect::<Vec<_>>(), "one record per call, in order");
     assert_eq!(all.len(), 8, "{all:#?}");
+}
+
+/// MG-6: запись агента в GUI-хосте несёт прежнее и новое значение (их знает
+/// `App`); отказ — без значения, с текстом.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_write_records_the_old_and_the_new_value() {
+    let link = FakeGuiLink::new();
+    let (live, sink) = journaled(Workspace::gui(link.clone()), ClientCapabilities::default()).await;
+    link.open_tab(&corpus("calls-x64-O2.exe")).unwrap();
+    call(&live, "images", json!({})).await;
+    let entry = call(&live, "entry", json!({ "image": "img1" })).await.structured_content.unwrap()
+        ["addr"]
+        .as_u64()
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("vect-mcp-journal-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let project = dir.join("gui.vectre");
+    link.set_project(Some(vect_mcp::GuiProject { path: project, images: 1 }));
+
+    call(&live, "rename", json!({ "image": "img1", "addr": entry, "name": "first" })).await;
+    let r = sink.last();
+    assert_eq!((r.name.as_str(), r.outcome, r.write), ("rename", Outcome::Ok, true));
+    assert_eq!(r.change, Some(WriteChange::new("", "first")));
+    call(&live, "rename", json!({ "image": "img1", "addr": entry, "name": "second" })).await;
+    assert_eq!(sink.last().change, Some(WriteChange::new("first", "second")));
+
+    // Записи на паузе: отказ с текстом, значения нет.
+    link.reply_to_writes(Some(vect_mcp::AgentReply::Refused("agent writes are paused".into())));
+    let got =
+        call(&live, "rename", json!({ "image": "img1", "addr": entry, "name": "third" })).await;
+    assert_eq!(got.is_error, Some(true));
+    let r = sink.last();
+    assert_eq!(r.outcome, Outcome::Refused);
+    assert!(r.change.is_none() && r.error.contains("paused"), "{r:?}");
+    // Чтение после записи — без значения.
+    call(&live, "entry", json!({ "image": "img1" })).await;
+    assert!(sink.last().change.is_none());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Сбой сервера — `Internal`: GUI закрывается посреди вызова.

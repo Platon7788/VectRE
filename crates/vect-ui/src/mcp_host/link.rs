@@ -221,8 +221,8 @@ mod tests {
         let pending = link.command(cmd());
         let env = rx.recv().expect("the command reached the App");
         assert_eq!(env.cmd, cmd());
-        env.reply(AgentReply::Done { changed: true });
-        assert_eq!(rt.block_on(pending), Ok(AgentReply::Done { changed: true }));
+        env.reply(AgentReply::Done { changed: true, change: None });
+        assert_eq!(rt.block_on(pending), Ok(AgentReply::Done { changed: true, change: None }));
     }
 
     #[test]
