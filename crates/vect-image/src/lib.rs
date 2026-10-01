@@ -56,7 +56,13 @@
 // (`module_image_from_disk`, F26) убран. Поднят с локального `main` remu64
 // (42a5d05d) до публикации: `refs/facts/published` = 22516bdf, там ещё 14
 // (проверено 2026-10-01).
-const _: () = assert!(rdex::facts::FACTS_VERSION == 15);
+// 16 (P4, additive, F16): запрос виртуальных вызовов `rdex::virtual_calls::*`,
+// `rdex::evidence::{Tier, ObservedEvidence, ProofStep}`, `rtti::{ClassId,
+// VTableId}` — 21 новое имя, старые не тронуты; нашему коду править нечего
+// (потребитель — стадия CLS, что ей знать — бэклог, раздел CLS). Поднят с
+// локального `main` remu64 (e453d522) до публикации: `refs/facts/published` =
+// 22516bdf, там ещё 14 (проверено 2026-10-02).
+const _: () = assert!(rdex::facts::FACTS_VERSION == 16);
 
 mod cancel;
 mod directories;

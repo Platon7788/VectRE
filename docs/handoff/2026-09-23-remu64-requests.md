@@ -30,7 +30,7 @@
 | R8 | done (task R8) | в коде: `Cancel` во всех `_with`-дверях; без двери — `rebuild_imports_from_memory*`, `thread_stacks_all` (повтор ниже) |
 | R9 | in progress — T0, T1 merged; T2 pending review | ждём T3c–T5 для стадии CS (приоритет ниже) |
 | R10 | queued — order pending owner | **закрыть**: демангл один — `rdex::demangle` через фасад (R18); у VectRE своего нет (ниже) |
-| R11 | done (task R11) | в коде: ограда `rdex_facade_only`, пин `FACTS_VERSION == 14` (F14, 2026-09-29: блок 14 R25, breaking, поднят с локального `main` 139f3a46 до публикации; `refs/facts/published` = 07bfd54b — версия 13; до того F13 — блок 13 DEMANGLE-SIG, F12 — блок 12 FUZZ-F1) |
+| R11 | done (task R11) | в коде: ограда `rdex_facade_only`, пин `FACTS_VERSION == 16` (F16, 2026-10-02: блок 16 P4, additive — запрос виртуальных вызовов, потребитель CLS; поднят с локального `main` e453d522 до публикации; `refs/facts/published` = 22516bdf — версия 14; до того F15 — блок 15 R27, breaking; F14 — блок 14 R25, breaking; F13 — блок 13 DEMANGLE-SIG, F12 — блок 12 FUZZ-F1) |
 | R12 | answered (task DEPS) | — |
 | R13 | done, awaiting review (task R13, rounds 1–3) | в коде: EXT-1 `99c1783` — `disjoint_functions` удалён, `PE0068` в диагностике |
 | R14 | done (FACADE2/3) | в коде (п. 1–4, 6); п. 5 `ImageSource` не нужен — дамп различаем по `DumpMeta` |
