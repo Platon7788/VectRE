@@ -561,6 +561,10 @@ pub struct ViewState {
     slot_open: HashSet<u64>,
     highlighted_listing_addrs: Vec<u64>,
     highlighted_c_lines: Vec<u32>,
+    /// MG-5: подсветка агента (`gui_highlight`) по образу — своя у каждой
+    /// вкладки (фоновая не теряет её), клик пользователя её не снимает;
+    /// рисуется отметкой в поле листинга (`DocSource::line_mark`).
+    agent_highlights: BTreeMap<u64, BTreeSet<u64>>,
     imports: BTreeMap<u64, LoadState<Vec<ImportRow>>>,
     exports: BTreeMap<u64, LoadState<Vec<ExportRow>>>,
     types: BTreeMap<u64, LoadState<Vec<TypeRow>>>,
@@ -902,6 +906,7 @@ impl ViewState {
         }
         self.functions_partial.remove(&image_id);
         self.slot_open.remove(&image_id);
+        self.agent_highlights.remove(&image_id);
         self.imports.remove(&image_id);
         self.exports.remove(&image_id);
         self.types.remove(&image_id);
@@ -2019,6 +2024,49 @@ impl ViewState {
         &self.highlighted_listing_addrs
     }
 
+    /// MG-5: подсветка агента вкладки `image_id` после `mode` с `addrs`
+    /// (`Clear` с пустыми `addrs` — снять всю). Итог — адресов в подсветке;
+    /// `Err(n)` — вышло бы `n` больше `max`, подсветка не тронута.
+    pub fn set_agent_highlight(
+        &mut self,
+        image_id: u64,
+        addrs: &[u64],
+        mode: vect_mcp::HighlightMode,
+        max: usize,
+    ) -> Result<usize, usize> {
+        use vect_mcp::HighlightMode as M;
+        let old = self.agent_highlights.get(&image_id);
+        let next: BTreeSet<u64> = match mode {
+            M::Replace => addrs.iter().copied().collect(),
+            M::Add => old.into_iter().flatten().chain(addrs).copied().collect(),
+            M::Clear if addrs.is_empty() => BTreeSet::new(),
+            M::Clear => {
+                let gone: BTreeSet<u64> = addrs.iter().copied().collect();
+                old.into_iter().flatten().filter(|a| !gone.contains(a)).copied().collect()
+            }
+        };
+        if next.len() > max {
+            return Err(next.len());
+        }
+        let count = next.len();
+        if next.is_empty() {
+            self.agent_highlights.remove(&image_id);
+        } else {
+            self.agent_highlights.insert(image_id, next);
+        }
+        Ok(count)
+    }
+
+    /// MG-5: подсветка агента вкладки (`None` — нет).
+    pub fn agent_highlight(&self, image_id: u64) -> Option<&BTreeSet<u64>> {
+        self.agent_highlights.get(&image_id)
+    }
+
+    /// MG-5: адресов в подсветке агента вкладки.
+    pub fn agent_highlight_count(&self, image_id: u64) -> usize {
+        self.agent_highlights.get(&image_id).map_or(0, BTreeSet::len)
+    }
+
     pub fn highlighted_c_lines(&self) -> &[u32] {
         &self.highlighted_c_lines
     }
@@ -2849,5 +2897,32 @@ mod tests {
         assert_eq!(v.snapshots_light_lru_len(), 1, "only image 1 was purged from LRU");
         assert!(v.nav_status_of(1, 0x1000).is_none(), "nav_status of dropped image cleared");
         assert!(v.nav_status_of(2, 0x1000).is_some(), "…and untouched for the other image");
+    }
+
+    /// MG-5: подсветка агента — своя у каждой вкладки, по режимам, с
+    /// пределом (вышло бы больше — не тронута), клик пользователя её не
+    /// снимает, закрытие вкладки — снимает.
+    #[test]
+    fn the_agent_highlight_is_per_tab_and_survives_clicks() {
+        use vect_mcp::HighlightMode as M;
+        let mut v = ViewState::new();
+        v.images = vec![tab(1, 0x1_4000_0000), tab(2, 0x1_4000_0000)];
+        assert_eq!(v.set_agent_highlight(1, &[3, 1, 2, 2], M::Replace, 8), Ok(3));
+        assert_eq!(v.set_agent_highlight(2, &[9], M::Add, 8), Ok(1));
+        assert_eq!(v.set_agent_highlight(1, &[4], M::Add, 8), Ok(4));
+        assert_eq!(v.set_agent_highlight(1, &[5, 6, 7, 8, 9], M::Add, 8), Err(9));
+        assert_eq!(v.agent_highlight_count(1), 4, "an overflow changes nothing");
+        assert_eq!(v.set_agent_highlight(1, &[1, 99], M::Clear, 8), Ok(3));
+        v.select_listing(0x1_4000_1000);
+        assert_eq!(
+            v.agent_highlight(1).map(|s| s.iter().copied().collect::<Vec<_>>()),
+            Some(vec![2, 3, 4]),
+            "a user click leaves the agent highlight alone"
+        );
+        assert_eq!(v.agent_highlight_count(2), 1, "each tab has its own");
+        assert_eq!(v.set_agent_highlight(2, &[], M::Clear, 8), Ok(0));
+        assert!(v.agent_highlight(2).is_none());
+        v.forget_image(1);
+        assert_eq!(v.agent_highlight_count(1), 0, "a closed tab drops its highlight");
     }
 }

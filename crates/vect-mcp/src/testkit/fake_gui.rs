@@ -22,8 +22,9 @@ use vect_image::Image;
 use vect_project::{ImageKind, canonical_path, input_annotation_key};
 
 use crate::workspace::{
-    AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, GuiContext, GuiGone, GuiLink,
-    GuiProject, SlotGone, TabGone, TabInfo, TabRef, TabState,
+    AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, ContextWatch, CurrentView,
+    GuiContext, GuiGone, GuiLink, GuiProject, HighlightMode, SlotGone, TabGone, TabInfo, TabRef,
+    TabState, context_moved,
 };
 
 /// Стек потока «пула» — как у пула GUI (`worker.rs`) и `vectre-mcp`.
@@ -119,6 +120,8 @@ struct FakeTab {
     overlay: Arc<BTreeMap<u64, String>>,
     seeds: BTreeSet<u64>,
     seed_generation: u64,
+    /// Подсветка агента (`gui_highlight`).
+    highlights: BTreeSet<u64>,
 }
 
 #[derive(Default)]
@@ -127,7 +130,8 @@ struct Inner {
     project: Option<GuiProject>,
     next_id: u64,
     next_epoch: u64,
-    version: u64,
+    /// Текущая вкладка «пользователя» и курсор её листинга.
+    current: Option<(u64, Option<u64>)>,
 }
 
 struct Shared {
@@ -170,7 +174,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Shared {
     fn publish(&self, inner: &mut Inner) {
-        inner.version += 1;
         let tabs = inner
             .tabs
             .values()
@@ -182,16 +185,19 @@ impl Shared {
                 analyzed: 0,
                 names_version: 0,
                 in_project: t.in_project,
+                highlights: t.highlights.len(),
                 image: Some(Arc::clone(&t.image)),
                 open_report: None,
             })
             .collect();
-        self.ctx.send_replace(Arc::new(GuiContext {
-            version: inner.version,
-            project: inner.project.clone(),
-            tabs,
-            current: None,
-        }));
+        let current =
+            inner.current.filter(|(id, _)| inner.tabs.contains_key(id)).map(|(gui_id, cursor)| {
+                CurrentView { gui_id, function: None, cursor, highlighted: Vec::new() }
+            });
+        let mut ctx =
+            GuiContext { project: inner.project.clone(), tabs, current, ..GuiContext::default() };
+        ctx.stamp(&self.ctx.borrow());
+        self.ctx.send_replace(Arc::new(ctx));
     }
 
     fn open_tab(&self, path: &Path, shown: &str) -> Result<u64, String> {
@@ -219,14 +225,66 @@ impl Shared {
                 overlay: Arc::default(),
                 seeds: BTreeSet::new(),
                 seed_generation: 0,
+                highlights: BTreeSet::new(),
             },
         );
+        if inner.current.is_none() {
+            inner.current = Some((tab.gui_id, None));
+        }
         self.publish(&mut inner);
         Ok(tab.gui_id)
     }
 
     fn has(&self, tab: TabRef) -> bool {
         lock(&self.inner).tabs.get(&tab.gui_id).is_some_and(|t| t.tab == tab)
+    }
+
+    /// Команда вида (`gui_*`), как её исполнил бы `App` (без листинга:
+    /// курсор — адрес перехода, функции нет).
+    fn view(&self, cmd: &AgentCmd) -> AgentReply {
+        let mut inner = lock(&self.inner);
+        let tab = match cmd {
+            AgentCmd::Goto { tab, .. }
+            | AgentCmd::Highlight { tab, .. }
+            | AgentCmd::Focus { tab } => Some(*tab),
+            _ => None,
+        };
+        if let Some(tab) = tab
+            && !inner.tabs.get(&tab.gui_id).is_some_and(|t| t.tab == tab)
+        {
+            return AgentReply::Gone(TabGone::Closed);
+        }
+        let reply = match cmd {
+            AgentCmd::Goto { tab, addr, activate } => {
+                if *activate || inner.current.is_some_and(|(id, _)| id == tab.gui_id) {
+                    inner.current = Some((tab.gui_id, Some(*addr)));
+                }
+                AgentReply::Went { function: None }
+            }
+            AgentCmd::Highlight { tab, addrs, mode } => {
+                let Some(t) = inner.tabs.get_mut(&tab.gui_id) else {
+                    return AgentReply::Gone(TabGone::Closed);
+                };
+                match mode {
+                    HighlightMode::Replace => t.highlights = addrs.iter().copied().collect(),
+                    HighlightMode::Add => t.highlights.extend(addrs.iter().copied()),
+                    HighlightMode::Clear if addrs.is_empty() => t.highlights.clear(),
+                    HighlightMode::Clear => t.highlights.retain(|a| !addrs.contains(a)),
+                }
+                AgentReply::Highlighted { count: t.highlights.len() }
+            }
+            AgentCmd::Focus { tab } => {
+                let changed = inner.current.is_none_or(|(id, _)| id != tab.gui_id);
+                if changed {
+                    inner.current = Some((tab.gui_id, None));
+                }
+                AgentReply::Done { changed }
+            }
+            AgentCmd::Message { .. } => AgentReply::Done { changed: true },
+            _ => return AgentReply::Done { changed: false },
+        };
+        self.publish(&mut inner);
+        reply
     }
 
     /// Запись агента, как её исполнил бы `App`.
@@ -347,6 +405,25 @@ impl FakeGuiLink {
         self.shared.gone.store(gone, Ordering::SeqCst);
     }
 
+    /// Сколько ожиданий `gui_context` подписано на контекст сейчас: ожидание
+    /// кончилось (ответ, отмена, уроненное будущее) — подписки нет.
+    pub fn context_waiters(&self) -> usize {
+        self.shared.ctx.receiver_count()
+    }
+
+    /// «Пользователь» перешёл: текущая вкладка `gui_id`, курсор `cursor`.
+    pub fn move_user(&self, gui_id: u64, cursor: Option<u64>) {
+        let mut inner = lock(&self.shared.inner);
+        inner.current = Some((gui_id, cursor));
+        self.shared.publish(&mut inner);
+    }
+
+    /// Публикация без перехода пользователя (ход анализа, имена).
+    pub fn republish(&self) {
+        let mut inner = lock(&self.shared.inner);
+        self.shared.publish(&mut inner);
+    }
+
     /// Сколько заданий пул исполнил (`AgentJob::run`, не `slot_gone`).
     pub fn ran(&self) -> usize {
         self.shared.ran.load(Ordering::SeqCst)
@@ -404,6 +481,10 @@ impl GuiLink for FakeGuiLink {
                     Ok(gui_id) => AgentReply::Opened { gui_id, warning: None },
                     Err(text) => AgentReply::Failed(text),
                 },
+                AgentCmd::Goto { .. }
+                | AgentCmd::Highlight { .. }
+                | AgentCmd::Focus { .. }
+                | AgentCmd::Message { .. } => shared.view(&cmd),
                 _ => shared.write(&cmd),
             })
             .await
@@ -421,12 +502,14 @@ impl GuiLink for FakeGuiLink {
         inner.tabs.get(&gui_id).filter(|t| t.in_project).map(|t| Arc::clone(&t.overlay))
     }
 
-    fn wait_context(&self, since: u64, timeout: Duration) -> BoxFuture<Arc<GuiContext>> {
-        let mut rx = self.shared.ctx.subscribe();
-        Box::pin(async move {
-            let _ = tokio::time::timeout(timeout, rx.wait_for(|c| c.version > since)).await;
-            Arc::clone(&rx.borrow())
-        })
+    fn wait_context(
+        &self,
+        since: u64,
+        on: ContextWatch,
+        timeout: Duration,
+    ) -> BoxFuture<Result<Arc<GuiContext>, GuiGone>> {
+        let rx = self.shared.ctx.subscribe();
+        Box::pin(async move { Ok(context_moved(rx, since, on, timeout).await) })
     }
 
     fn slot_version(&self, tab: TabRef) -> u64 {

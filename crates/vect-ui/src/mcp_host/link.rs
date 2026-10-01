@@ -21,9 +21,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use vect_mcp::workspace::BoxFuture;
 use vect_mcp::{
-    AgentCmd, AgentJob, AgentPriority, AgentReply, GuiContext, GuiGone, GuiLink, SlotGone, TabRef,
+    AgentCmd, AgentJob, AgentPriority, AgentReply, ContextWatch, GuiContext, GuiGone, GuiLink,
+    SlotGone, TabRef,
 };
 
 use super::Waker;
@@ -90,17 +92,26 @@ pub(crate) struct UiLink {
     port: WorkerPort,
     bridge: Arc<Bridge>,
     closing: AtomicBool,
+    /// Гаснет с [`Self::close`]: длинные опросы `gui_context` кончаются
+    /// сразу.
+    closed: CancellationToken,
 }
 
 impl UiLink {
     pub(crate) fn new(port: WorkerPort, bridge: Arc<Bridge>) -> Arc<Self> {
-        Arc::new(Self { port, bridge, closing: AtomicBool::new(false) })
+        Arc::new(Self {
+            port,
+            bridge,
+            closing: AtomicBool::new(false),
+            closed: CancellationToken::new(),
+        })
     }
 
     /// Хост останавливается: новые команды и задания — «VectRE GUI is
     /// closing», задания в очереди пула уронены, идущие остановлены.
     pub(crate) fn close(&self) {
         self.closing.store(true, Ordering::SeqCst);
+        self.closed.cancel();
         self.port.drop_agent_work();
     }
 
@@ -150,11 +161,26 @@ impl GuiLink for UiLink {
         self.bridge.ctx.overlay(gui_id)
     }
 
-    fn wait_context(&self, since: u64, timeout: Duration) -> BoxFuture<Arc<GuiContext>> {
-        let mut rx = self.bridge.ctx.subscribe();
+    /// Длинный опрос `gui_context` (MG-5): `watch` ячейки на исполнителе
+    /// tokio — ни потока, ни снимка базы; остановка хоста ([`Self::close`])
+    /// кончает его сразу «VectRE GUI is closing», не по таймауту.
+    fn wait_context(
+        &self,
+        since: u64,
+        on: ContextWatch,
+        timeout: Duration,
+    ) -> BoxFuture<Result<Arc<GuiContext>, GuiGone>> {
+        if self.is_closing() {
+            return Box::pin(async { Err(GuiGone::Closing) });
+        }
+        let wait = vect_mcp::context_moved(self.bridge.ctx.subscribe(), since, on, timeout);
+        let closed = self.closed.clone();
         Box::pin(async move {
-            let _ = tokio::time::timeout(timeout, rx.wait_for(|c| c.version > since)).await;
-            Arc::clone(&rx.borrow())
+            tokio::select! {
+                biased;
+                () = closed.cancelled_owned() => Err(GuiGone::Closing),
+                ctx = wait => Ok(ctx),
+            }
         })
     }
 
@@ -217,6 +243,42 @@ mod tests {
         link.close();
         assert_eq!(rt.block_on(link.command(cmd())), Err(GuiGone::Closing));
         assert!(rx.try_recv().is_err(), "a closed link sends nothing to the App");
+    }
+
+    /// MG-5: длинный опрос `gui_context` кончается с остановкой хоста сразу
+    /// («VectRE GUI is closing»), а не по своему таймауту; публикация
+    /// перехода будит его.
+    #[test]
+    fn a_long_poll_ends_on_a_move_or_at_once_when_the_link_closes() {
+        let (_worker, link, _rx) = link();
+        let rt = runtime();
+        let moved = link.wait_context(0, ContextWatch::View, Duration::from_secs(30));
+        link.bridge.ctx.publish(GuiContext {
+            current: Some(vect_mcp::CurrentView {
+                gui_id: 1,
+                function: None,
+                cursor: None,
+                highlighted: Vec::new(),
+            }),
+            ..GuiContext::default()
+        });
+        assert_eq!(rt.block_on(moved).map(|c| c.view_version), Ok(1));
+
+        let waiting = link.wait_context(1, ContextWatch::View, Duration::from_secs(30));
+        let closer = Arc::clone(&link);
+        let t0 = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            closer.close();
+        });
+        assert_eq!(rt.block_on(waiting).err(), Some(GuiGone::Closing));
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        let after = link.wait_context(1, ContextWatch::View, Duration::from_secs(30));
+        assert_eq!(
+            rt.block_on(after).err(),
+            Some(GuiGone::Closing),
+            "a closed link waits for nothing"
+        );
     }
 
     /// Спек MG §13: UI-поток не принял команду за [`ACCEPT_WAIT`] — «the

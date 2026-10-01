@@ -6,9 +6,9 @@
 //! пока ответа нет, список пуст.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use egui_listing::{JumpArrow, LineBuilder, ListingSource, VisibleLines, Xref};
+use egui_listing::{JumpArrow, LineBuilder, LineKind, LineMark, ListingSource, VisibleLines, Xref};
 
 use crate::listing_doc::ListingDoc;
 use crate::view::FunctionRow;
@@ -87,6 +87,15 @@ pub(crate) struct DocSource<'a> {
     pub xrefs: &'a XrefCache,
     /// Имена строк и структур для `Ctrl+G`; `None` — воркер ещё не ответил.
     pub data_names: Option<&'a DataNames>,
+    /// MG-5: подсветка агента вкладки (`gui_highlight`) — отметка в поле
+    /// строк кода и данных с этими адресами; `None` — подсветки нет.
+    pub agent_marks: Option<&'a BTreeSet<u64>>,
+}
+
+/// Отметка подсветки агента в поле листинга: ромб цвета акцента — не
+/// кружок закладки и не цвет пользователя.
+fn agent_mark() -> LineMark {
+    LineMark { color: crate::theme::accent(), glyph: Some('\u{25C6}') }
 }
 
 impl DocSource<'_> {
@@ -186,6 +195,18 @@ impl ListingSource for DocSource<'_> {
         self.progress
     }
 
+    /// MG-5: строка кода или данных с адресом из подсветки агента —
+    /// отметка; заголовок функции и метка блока делят адрес с первой
+    /// инструкцией, отметка у неё одной. Зовётся на видимые строки каждый
+    /// кадр — смена подсветки видна без смены версии документа.
+    fn line_mark(&self, index: usize) -> Option<LineMark> {
+        let marks = self.agent_marks?;
+        let line = self.doc.line(index)?;
+        let marked = matches!(line.kind, LineKind::Instruction | LineKind::Data)
+            && line.address.is_some_and(|a| marks.contains(&a));
+        marked.then(agent_mark)
+    }
+
     fn xrefs_to(&self, addr: u64, out: &mut Vec<Xref>) {
         out.clear();
         if let Some(x) = self.xrefs.get(&addr) {
@@ -268,8 +289,14 @@ mod tests {
     fn build_line_reproduces_the_stored_line_field_for_field() {
         let d = doc();
         let cache = BTreeMap::new();
-        let src =
-            DocSource { doc: &d, functions: &[], progress: None, xrefs: &cache, data_names: None };
+        let src = DocSource {
+            doc: &d,
+            functions: &[],
+            progress: None,
+            xrefs: &cache,
+            data_names: None,
+            agent_marks: None,
+        };
         let mut out = Line::default();
         // Мусор в скретче: builder чистит его сам.
         LineBuilder::new(&mut out).mnemonic("junk").register("rax");
@@ -296,6 +323,29 @@ mod tests {
         assert_eq!(out, Line::default());
     }
 
+    /// MG-5: подсветка агента — отметка у строки кода с адресом из неё, не
+    /// у заголовка функции с тем же адресом; без подсветки — ничего.
+    #[test]
+    fn the_agent_highlight_marks_code_lines_only() {
+        let d = doc();
+        let cache = BTreeMap::new();
+        let marks = BTreeSet::from([0x1_4000_1000, 0x1_4000_1005]);
+        let mut src = DocSource {
+            doc: &d,
+            functions: &[],
+            progress: None,
+            xrefs: &cache,
+            data_names: None,
+            agent_marks: Some(&marks),
+        };
+        assert_eq!(src.line_mark(0), None, "the header shares the address");
+        assert_eq!(src.line_mark(1), Some(agent_mark()));
+        assert_eq!(src.line_mark(2), Some(agent_mark()));
+        assert_eq!(src.line_mark(src.line_count()), None, "past the end");
+        src.agent_marks = None;
+        assert_eq!(src.line_mark(1), None);
+    }
+
     #[test]
     fn the_source_delegates_count_version_lookup_header_arrows_and_progress() {
         let d = doc();
@@ -306,6 +356,7 @@ mod tests {
             progress: Some((3, 10)),
             xrefs: &cache,
             data_names: None,
+            agent_marks: None,
         };
         // 3 посчитанные строки + оценки несчитанных чанков `.text` и `.data`.
         // Обе секции фикстуры исполняемые — оценка обеих по калиброванной
@@ -337,6 +388,7 @@ mod tests {
                 progress: None,
                 xrefs: &cache,
                 data_names: None,
+                agent_marks: None,
             };
             src.xrefs_to(0x1_4000_1000, &mut out);
             assert!(out.is_empty(), "nothing cached: the panel opens empty and fills later");
@@ -354,8 +406,14 @@ mod tests {
                 }],
             },
         );
-        let src =
-            DocSource { doc: &d, functions: &[], progress: None, xrefs: &cache, data_names: None };
+        let src = DocSource {
+            doc: &d,
+            functions: &[],
+            progress: None,
+            xrefs: &cache,
+            data_names: None,
+            agent_marks: None,
+        };
         src.xrefs_to(0x1_4000_1000, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(
@@ -448,6 +506,7 @@ mod tests {
                 progress: None,
                 xrefs: &cache,
                 data_names: None,
+                agent_marks: None,
             };
             let mut out = ctx.run_ui(input(), |ui| {
                 crate::listing_pane::show(ui, 1, 64, &src, state);
@@ -504,6 +563,7 @@ mod tests {
             progress: None,
             xrefs: &cache,
             data_names: None,
+            agent_marks: None,
         };
         assert_eq!(src.resolve_symbol("main"), Some(0x1_4000_1000));
         assert_eq!(src.resolve_symbol("main+0x10"), Some(0x1_4000_1010));
@@ -546,6 +606,7 @@ mod tests {
             progress: None,
             xrefs: &cache,
             data_names: Some(&names),
+            agent_marks: None,
         };
         assert_eq!(src.resolve_symbol("Beta"), Some(0x1_4000_1000));
         assert_eq!(src.resolve_symbol("Beta+4"), Some(0x1_4000_1004));

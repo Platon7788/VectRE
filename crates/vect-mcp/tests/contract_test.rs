@@ -222,6 +222,9 @@ fn payload(tool: &str) -> Payload {
         "patch" => Fields(&["addr", "applied"]),
         "patches" => Fields(&["patches"]),
         "perf" => Fields(&["reports"]),
+        // MG-5, только GUI-хост: ответ — и данные, и текст целиком в `text`
+        // (спек MG §8).
+        "gui_context" | "gui_goto" | "gui_highlight" | "gui_focus" | "gui_message" => Text,
         other => panic!("{other}: no entry in `payload` - decide where its answer lives"),
     }
 }
@@ -498,4 +501,92 @@ fn the_validator_rejects_what_does_not_fit() {
     assert!(!check(json!({ "addr": "1", "items": [] })).is_empty(), "wrong type");
     assert!(!check(json!({ "addr": 1, "items": [{ "kind": "c" }] })).is_empty(), "enum via $ref");
     assert!(!check(json!({ "addr": 1, "name": 5, "items": [] })).is_empty(), "type list");
+}
+
+/// GUI-хост (MG-5, поддельный GUI `testkit::FakeGuiLink`): у каждого
+/// инструмента его `tools/list` есть строка [`payload`] и объектная входная
+/// схема, у `Text`-инструментов в схеме ответа — `text`; инструменты вида
+/// `gui_*` отвечают в пределах своей схемы.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_gui_host_tool_has_a_payload_row_and_gui_tools_fit_their_schemas() {
+    let exe = corpus("calls-x64-O2.exe");
+    let link = vect_mcp::testkit::FakeGuiLink::new();
+    let ws = std::sync::Arc::new(vect_mcp::Workspace::gui(link.clone()));
+    let live = common::start_server(
+        vect_mcp::VectServer::new(ws),
+        vect_mcp::HttpConfig { token: None, port: 0 },
+        rmcp::model::ClientCapabilities::default(),
+    )
+    .await;
+    link.open_tab(&exe).unwrap();
+    let tools = live.client.list_all_tools().await.unwrap();
+    let schemas: Map<String, Value> = tools
+        .iter()
+        .map(|t| {
+            let schema =
+                t.output_schema.as_ref().unwrap_or_else(|| panic!("{}: no schema", t.name));
+            (t.name.to_string(), Value::Object((**schema).clone()))
+        })
+        .collect();
+    for t in &tools {
+        assert_eq!(
+            t.input_schema.get("type").and_then(Value::as_str),
+            Some("object"),
+            "{}: input schema is not an object",
+            t.name
+        );
+        if matches!(payload(&t.name), Payload::Text) {
+            let props = &schemas[t.name.as_ref()]["properties"];
+            assert!(props.get("text").is_some(), "{}: `text` is not in the output schema", t.name);
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    let main = addr_of(&exe, "main");
+    checked(&live, &schemas, &mut seen, "images", json!({})).await;
+    let now = checked(&live, &schemas, &mut seen, "gui_context", json!({})).await;
+    assert_eq!(now["current"]["image"], "img1", "{now}");
+    let since = now["view_version"].clone();
+    let idle = checked(
+        &live,
+        &schemas,
+        &mut seen,
+        "gui_context",
+        json!({ "since": since, "timeout_ms": 0 }),
+    )
+    .await;
+    assert_eq!(idle["changed"], false, "{idle}");
+    let img = json!({ "image": "img1", "addr": main });
+    checked(&live, &schemas, &mut seen, "gui_goto", img.clone()).await;
+    checked(
+        &live,
+        &schemas,
+        &mut seen,
+        "gui_goto",
+        json!({ "image": "img1", "addr": main, "activate": false }),
+    )
+    .await;
+    let lit = checked(
+        &live,
+        &schemas,
+        &mut seen,
+        "gui_highlight",
+        json!({ "image": "img1", "addrs": [main, main + 1] }),
+    )
+    .await;
+    assert_eq!(lit["count"], 2, "{lit}");
+    let ctx = checked(&live, &schemas, &mut seen, "gui_context", json!({})).await;
+    assert_eq!(ctx["current"]["highlights"], 2, "{ctx}");
+    checked(&live, &schemas, &mut seen, "gui_focus", json!({ "image": "img1" })).await;
+    checked(
+        &live,
+        &schemas,
+        &mut seen,
+        "gui_message",
+        json!({ "text": "contract", "level": "warn" }),
+    )
+    .await;
+    for name in vect_mcp::GUI_ONLY {
+        assert!(seen.contains(name), "{name}: no GUI-host contract case");
+    }
 }

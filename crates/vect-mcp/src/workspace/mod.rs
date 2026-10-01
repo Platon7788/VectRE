@@ -35,8 +35,9 @@ use vect_image::Image;
 use vect_project::{ImageKind, Project, is_share_or_device};
 
 pub use gui::{
-    AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, CurrentView, GuiContext, GuiGone,
-    GuiLink, GuiProject, HighlightMode, MessageLevel, SlotGone, TabGone, TabInfo, TabRef, TabState,
+    AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, ContextWatch, CurrentView,
+    GuiContext, GuiFunction, GuiGone, GuiLink, GuiProject, HighlightMode, MAX_HIGHLIGHT,
+    MESSAGE_INTERVAL, MessageLevel, SlotGone, TabGone, TabInfo, TabRef, TabState, context_moved,
 };
 
 /// Отказ синхронного API отдельного сервера в GUI-хосте.
@@ -486,6 +487,15 @@ impl Workspace {
     /// GUI-хост ли это (маршрутизатор снимает `patch` / `patches`).
     pub fn is_gui(&self) -> bool {
         matches!(self.backend, Backend::Gui(_))
+    }
+
+    /// Бэкенд GUI-хоста — для инструментов `gui_*` (MG-5); у отдельного
+    /// сервера их нет в `tools/list`.
+    pub(crate) fn gui_backend(&self) -> Option<&gui::Gui> {
+        match &self.backend {
+            Backend::Gui(g) => Some(g),
+            Backend::Headless(_) => None,
+        }
     }
 
     /// Бэкенд отдельного сервера; в GUI-хосте — отказ синхронного API.

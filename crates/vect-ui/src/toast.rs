@@ -71,7 +71,7 @@ impl ToastState {
         self.items.len()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-harness"))]
     #[must_use]
     pub fn texts(&self) -> Vec<&str> {
         self.items.iter().map(|t| t.text.as_str()).collect()

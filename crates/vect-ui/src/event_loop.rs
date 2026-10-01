@@ -12,7 +12,7 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{UserAttentionType, Window, WindowAttributes, WindowId};
 
 use crate::app::{App, ExitDecision};
 use crate::chrome::{self, ChromeAction};
@@ -442,9 +442,24 @@ impl ActiveHost {
             tracing::error!("App background tick panicked; further paints skipped");
             return;
         }
+        self.attend_agent();
         if self.app.wants_animation() {
             let at = Instant::now() + HIDDEN_TICK;
             self.redraw_at = Some(self.redraw_at.map_or(at, |e| e.min(at)));
+        }
+    }
+
+    /// MG-5 `gui_focus`: агент просит внимания пользователя. Окно не
+    /// выводится вперёд (фокус у пользователя не отнимается): не в фокусе
+    /// или свёрнуто — кнопка мигает в панели задач, пока окно не активируют
+    /// (`Informational`); в фокусе — нечего звать. Окно, спрятанное в трей,
+    /// кнопки не имеет — тогда не мигает ничего.
+    fn attend_agent(&mut self) {
+        if !self.app.take_attention_request() {
+            return;
+        }
+        if !self.focused || self.window.is_minimized() == Some(true) {
+            self.window.request_user_attention(Some(UserAttentionType::Informational));
         }
     }
 
@@ -562,6 +577,7 @@ impl ActiveHost {
         if self.app.take_entered_main() {
             self.grow_to_main();
         }
+        self.attend_agent();
         self.egui_state.handle_platform_output(&self.window, full_output.platform_output);
 
         let tess_start = Instant::now();

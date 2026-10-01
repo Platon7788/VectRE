@@ -3325,6 +3325,7 @@ impl App {
             progress,
             xrefs: image_id.and_then(|id| self.xrefs.get(&id)),
             data_names: image_id.and_then(|id| self.view.data_names_of(id)),
+            agent_marks: image_id.and_then(|id| self.view.agent_highlight(id)),
             listing,
             cfg_graph,
             cfg_config,
@@ -5154,6 +5155,8 @@ struct PaneBehavior<'a> {
     xrefs: Option<&'a XrefCache>,
     /// Имена данных для `Ctrl+G` (`Msg::DataNames`).
     data_names: Option<&'a crate::listing_source::DataNames>,
+    /// MG-5: подсветка агента текущей вкладки — отметки в поле листинга.
+    agent_marks: Option<&'a std::collections::BTreeSet<u64>>,
     listing: Option<&'a mut egui_listing::ListingState>,
     /// Состояние `egui-graph` панели CFG — своё у образа. Flow-xrefs
     /// живут в отдельном tool-окне и берут своё состояние прямо из
@@ -5234,6 +5237,7 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                                 progress: self.progress,
                                 xrefs: self.xrefs.unwrap_or(&empty),
                                 data_names: self.data_names,
+                                agent_marks: self.agent_marks,
                             };
                             self.listing_out = Some(crate::listing_pane::show(
                                 ui,

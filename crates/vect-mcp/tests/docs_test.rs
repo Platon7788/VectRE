@@ -1,6 +1,9 @@
 //! `docs/mcp.md` не может отстать от кода: таблица инструментов в разделе
-//! `## Инструменты` — ровно `list_tools`: имя и первая строка описания
-//! каждого инструмента, и ни одной строки про инструмент, которого нет.
+//! `## Инструменты` — ровно `list_tools` отдельного хоста: имя и первая
+//! строка описания каждого инструмента, и ни одной строки про инструмент,
+//! которого нет. Таблица `## Инструменты GUI-хоста` (MG-5) — ровно разница
+//! хостов: инструменты, которые есть только у GUI-хоста (его `list_tools`
+//! на поддельном GUI минус общие), и снятые у него (`patch`, `patches`).
 //! При расхождении тест печатает таблицу целиком — её и надо вставить.
 
 mod common;
@@ -11,6 +14,7 @@ use common::start;
 
 const DOC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/mcp.md");
 const SECTION: &str = "## Инструменты";
+const GUI_SECTION: &str = "## Инструменты GUI-хоста";
 
 /// Строка таблицы: имя в обратных кавычках, первая строка описания, `|`
 /// экранирован.
@@ -19,27 +23,24 @@ fn row(name: &str, description: &str) -> String {
     format!("| `{name}` | {first} |")
 }
 
-/// Раздел `## Инструменты` документа до следующего `## `.
-fn section(doc: &str) -> &str {
-    let start = doc.find(SECTION).unwrap_or_else(|| panic!("{DOC} has no `{SECTION}` section"));
-    let body = &doc[start + SECTION.len()..];
+/// Строка таблицы GUI-хоста про инструмент, снятый у него (спек MG §5.6).
+fn removed_row(name: &str) -> String {
+    format!("| `{name}` | нет в GUI-хосте: только у отдельного `vectre-mcp` |")
+}
+
+/// Раздел `heading` документа (заголовок — целой строкой) до следующего
+/// `## `.
+fn section<'d>(doc: &'d str, heading: &str) -> &'d str {
+    let line = format!("\n{heading}\n");
+    let start = doc.find(&line).unwrap_or_else(|| panic!("{DOC} has no `{heading}` section"));
+    let body = &doc[start + line.len()..];
     let end = body.find("\n## ").unwrap_or(body.len());
     &body[..end]
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_tool_table_in_the_docs_is_list_tools() {
-    let live = start().await;
-    let tools = live.client.list_all_tools().await.unwrap();
-    let expected: BTreeMap<String, String> = tools
-        .iter()
-        .map(|t| (t.name.to_string(), row(&t.name, t.description.as_deref().unwrap_or_default())))
-        .collect();
-    assert_eq!(expected.len(), 38);
-
-    let doc = std::fs::read_to_string(DOC).unwrap_or_else(|e| panic!("{DOC}: {e}"));
-    let table = section(&doc);
-
+/// Строки таблицы `table` против ожидаемых `expected` (имя → строка): нет
+/// нужной или есть лишняя — провал с таблицей целиком.
+fn compare(heading: &str, table: &str, expected: &BTreeMap<String, String>) {
     let missing: Vec<&String> = expected.values().filter(|r| !table.contains(r.as_str())).collect();
     // Строка таблицы про инструмент, которого у сервера нет (или
     // переименованный).
@@ -58,7 +59,7 @@ async fn the_tool_table_in_the_docs_is_list_tools() {
             want.push('\n');
         }
         panic!(
-            "docs/mcp.md `{SECTION}` differs from list_tools.\n\
+            "docs/mcp.md `{heading}` differs from list_tools.\n\
              missing rows ({}):\n{}\n\
              stale rows ({}):\n{}\n\
              the whole table should read:\n\n{want}",
@@ -68,6 +69,50 @@ async fn the_tool_table_in_the_docs_is_list_tools() {
             stale.join("\n"),
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tool_table_in_the_docs_is_list_tools() {
+    let live = start().await;
+    let tools = live.client.list_all_tools().await.unwrap();
+    let expected: BTreeMap<String, String> = tools
+        .iter()
+        .map(|t| (t.name.to_string(), row(&t.name, t.description.as_deref().unwrap_or_default())))
+        .collect();
+    assert_eq!(expected.len(), 38);
+
+    let doc = std::fs::read_to_string(DOC).unwrap_or_else(|e| panic!("{DOC}: {e}"));
+    compare(SECTION, section(&doc, SECTION), &expected);
+}
+
+/// MG-5: таблица GUI-хоста — его `gui_*` (по `list_tools` GUI-хоста на
+/// поддельном GUI) и снятые у него инструменты.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gui_host_table_is_the_difference_of_the_hosts() {
+    let alone = start().await;
+    let shared: Vec<String> =
+        alone.client.list_all_tools().await.unwrap().iter().map(|t| t.name.to_string()).collect();
+    let link = vect_mcp::testkit::FakeGuiLink::new();
+    let gui = common::start_server(
+        vect_mcp::VectServer::new(std::sync::Arc::new(vect_mcp::Workspace::gui(link))),
+        vect_mcp::HttpConfig { token: None, port: 0 },
+        rmcp::model::ClientCapabilities::default(),
+    )
+    .await;
+    let tools = gui.client.list_all_tools().await.unwrap();
+    let mut expected: BTreeMap<String, String> = tools
+        .iter()
+        .filter(|t| !shared.iter().any(|s| s == t.name.as_ref()))
+        .map(|t| (t.name.to_string(), row(&t.name, t.description.as_deref().unwrap_or_default())))
+        .collect();
+    assert_eq!(expected.len(), vect_mcp::GUI_ONLY.len(), "{expected:?}");
+    for name in vect_mcp::NOT_IN_GUI {
+        assert!(!tools.iter().any(|t| t.name == *name), "{name} is listed by the GUI host");
+        expected.insert((*name).to_owned(), removed_row(name));
+    }
+
+    let doc = std::fs::read_to_string(DOC).unwrap_or_else(|e| panic!("{DOC}: {e}"));
+    compare(GUI_SECTION, section(&doc, GUI_SECTION), &expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -87,6 +132,11 @@ async fn the_docs_name_the_resources_and_the_connect_commands() {
         "--no-token",
         "--stdio",
         "--listen 127.0.0.1:7391",
+        // MG-5: GUI-хост — команда Claude Code из Настроек и `.mcp.json` с
+        // токеном из окружения.
+        "## GUI-хост",
+        "claude mcp add --transport http --scope user vectre-gui http://127.0.0.1:7392/mcp --header \"Authorization: Bearer <token>\"",
+        "\"Authorization\": \"Bearer ${VECTRE_GUI_TOKEN}\"",
     ] {
         assert!(doc.contains(needle), "docs/mcp.md does not say `{needle}`");
     }

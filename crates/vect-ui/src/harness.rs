@@ -324,6 +324,32 @@ impl GuiHarness {
         self.run(|app| app.harness_current_tab())
     }
 
+    /// MG-5: тексты тостов на экране.
+    pub fn toasts(&self) -> Vec<String> {
+        self.run(|app| app.harness_toasts())
+    }
+
+    /// MG-5: `gui_focus` попросил внимания пользователя (флаг снимается, как
+    /// его снимает хост окна).
+    pub fn take_attention(&self) -> bool {
+        self.run(|app| app.harness_take_attention())
+    }
+
+    /// MG-5: пользователь щёлкнул строку листинга текущей вкладки.
+    pub fn click_listing(&self, addr: u64) {
+        self.run(move |app| app.harness_click_listing(addr));
+    }
+
+    /// MG-5: подсветка агента вкладки по возрастанию.
+    pub fn agent_highlight(&self, image_id: u64) -> Vec<u64> {
+        self.run(move |app| app.harness_agent_highlight(image_id))
+    }
+
+    /// MG-5: переход, который листинг вкладки исполнит в своём кадре.
+    pub fn pending_goto(&self, image_id: u64) -> Option<u64> {
+        self.run(move |app| app.harness_pending_goto(image_id))
+    }
+
     /// Пользователь нажал «Строки» на панели инструментов; `false` — чип
     /// выключен (нет вкладки образца).
     pub fn click_strings(&self) -> bool {

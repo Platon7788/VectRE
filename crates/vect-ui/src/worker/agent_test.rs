@@ -202,6 +202,7 @@ fn fixture(threads: usize, name: &str, epoch: u64) -> Option<Fixture> {
     let tab = TabRef { gui_id: IMAGE, epoch };
     bridge.ctx.publish(GuiContext {
         version: 0,
+        view_version: 0,
         project: None,
         tabs: vec![TabInfo {
             tab,
@@ -211,6 +212,7 @@ fn fixture(threads: usize, name: &str, epoch: u64) -> Option<Fixture> {
             analyzed: 0,
             names_version: 0,
             in_project: false,
+            highlights: 0,
             image: Some(image),
             open_report: None,
         }],

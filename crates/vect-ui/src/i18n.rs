@@ -232,6 +232,7 @@ pub enum Key {
     McpStatusFailed,
     McpStatusStopping,
     McpHostFailed,
+    McpAgentMessage,
     SettingsMcpServerTitle,
     HubProjects,
     HubAccept,
@@ -674,6 +675,7 @@ impl Key {
         Self::McpStatusFailed,
         Self::McpStatusStopping,
         Self::McpHostFailed,
+        Self::McpAgentMessage,
         Self::SettingsMcpServerTitle,
         Self::HubProjects,
         Self::HubAccept,
@@ -1143,6 +1145,8 @@ impl Key {
             Self::McpHostFailed => {
                 ("MCP в GUI не запущен: {err}", "MCP in the GUI did not start: {err}")
             }
+            // MG-5: тост `gui_message` — простой текст агента с пометкой.
+            Self::McpAgentMessage => ("Агент: {text}", "Agent: {text}"),
             Self::SettingsMcpServerTitle => {
                 ("Отдельный сервер vectre-mcp", "Standalone vectre-mcp server")
             }
@@ -1643,7 +1647,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 388);
+        assert_eq!(Key::ALL.len(), 389);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

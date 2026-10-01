@@ -280,7 +280,7 @@ async fn a_census_is_a_bulk_job_and_patches_are_not_listed() {
     }
     let headless = common::start().await;
     let all = headless.client.list_all_tools().await.unwrap();
-    assert_eq!(names.len() + vect_mcp::NOT_IN_GUI.len(), all.len());
+    assert_eq!(names.len() + vect_mcp::NOT_IN_GUI.len(), all.len() + vect_mcp::GUI_ONLY.len());
 }
 
 /// Проект принадлежит GUI (спек MG §6.2): открыть и сохранить можно только
@@ -459,4 +459,214 @@ async fn the_gui_host_answers_the_mirror_scenarios_like_vectre_mcp() {
             assert_eq!(got, want, "{name}: {tool}");
         }
     }
+}
+
+// --- MG-5: инструменты вида `gui_*` ---
+
+/// `gui_*` — только у GUI-хоста; у отдельного хоста их нет ни в списке, ни
+/// в маршрутизаторе.
+#[tokio::test(flavor = "multi_thread")]
+async fn gui_tools_are_listed_by_the_gui_host_only() {
+    let (live, _link, _) = gui_host().await;
+    let gui: Vec<String> =
+        live.client.list_all_tools().await.unwrap().iter().map(|t| t.name.to_string()).collect();
+    let headless = common::start().await;
+    let alone: Vec<String> = headless
+        .client
+        .list_all_tools()
+        .await
+        .unwrap()
+        .iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    for name in vect_mcp::GUI_ONLY {
+        assert!(gui.iter().any(|n| n == name), "{name} is not listed by the GUI host");
+        assert!(!alone.iter().any(|n| n == name), "{name} is listed by vectre-mcp");
+        assert!(try_call(&headless, name, json!({})).await.is_err(), "{name} answers headless");
+    }
+}
+
+/// `gui_context`: сразу без `since`; с `since` — ждёт перехода пользователя
+/// (публикация без перехода его не будит), а `watch: "any"` — любой
+/// публикации; по таймауту — тот же контекст с `changed: false`.
+#[tokio::test(flavor = "multi_thread")]
+async fn gui_context_waits_for_the_user_to_move() {
+    let (live, link, _) = gui_host().await;
+    let gui_id = link.open_tab(&exe()).unwrap();
+    let now = call(&live, "gui_context", json!({})).await;
+    let s = now.structured_content.clone().unwrap();
+    assert_eq!(s["changed"], true, "{s}");
+    assert_eq!(s["current"]["image"], "img1", "the current tab gets its imgN: {s}");
+    assert_eq!(s["tabs"][0]["current"], true, "{s}");
+    assert_eq!(s["text"].as_str(), Some(text(&now).as_str()));
+    let view = s["view_version"].as_u64().unwrap();
+    let version = s["version"].as_u64().unwrap();
+
+    // Таймаут: ответ с `changed: false` не раньше срока.
+    let t0 = std::time::Instant::now();
+    let idle = call(&live, "gui_context", json!({ "since": view, "timeout_ms": 300 })).await;
+    let idle = idle.structured_content.unwrap();
+    assert_eq!(idle["changed"], false, "{idle}");
+    assert!(t0.elapsed() >= Duration::from_millis(300), "{:?}", t0.elapsed());
+    assert!(idle["text"].as_str().unwrap().contains("no change in 300 ms"), "{idle}");
+
+    // Публикация без перехода будит только `any`.
+    let waiting = {
+        let url = live.url.clone();
+        tokio::spawn(async move {
+            let client = common::connect(&url, Default::default()).await;
+            let args = json!({ "since": view, "timeout_ms": 20_000 });
+            client
+                .call_tool(
+                    CallToolRequestParams::new("gui_context")
+                        .with_arguments(args.as_object().cloned().unwrap()),
+                )
+                .await
+                .unwrap()
+        })
+    };
+    let t0 = std::time::Instant::now();
+    while link.context_waiters() == 0 {
+        assert!(t0.elapsed() < HANG, "the long poll never subscribed");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    link.republish();
+    let any = call(&live, "gui_context", json!({ "since": version, "watch": "any" })).await;
+    let any = any.structured_content.unwrap();
+    assert_eq!(any["changed"], true, "{any}");
+    assert_eq!(any["view_version"].as_u64(), Some(view), "no move yet: {any}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "a publication without a move woke a view wait");
+
+    // Переход пользователя будит ожидание вида сразу.
+    link.move_user(gui_id, Some(0x1_4000_1000));
+    let moved = tokio::time::timeout(HANG, waiting).await.unwrap().unwrap();
+    let moved = moved.structured_content.unwrap();
+    assert_eq!(moved["changed"], true, "{moved}");
+    assert_eq!(moved["current"]["cursor"].as_u64(), Some(0x1_4000_1000), "{moved}");
+    assert!(moved["view_version"].as_u64().unwrap() > view);
+
+    // `since` больше счётчика (GUI перезапущен) — ответ сразу.
+    let fresh = call(&live, "gui_context", json!({ "since": 1_000_000, "timeout_ms": 30_000 }))
+        .await
+        .structured_content
+        .unwrap();
+    assert_eq!(fresh["changed"], true, "{fresh}");
+
+    let e = protocol_error(
+        try_call(&live, "gui_context", json!({ "since": 0, "timeout_ms": 30_001 })).await,
+    );
+    assert_eq!(e, "timeout_ms is 30001, at most 30000");
+}
+
+/// Отмена запроса кончает длинный опрос сразу: подписка на контекст
+/// уходит, не дожидаясь `timeout_ms`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_long_poll_lets_go_at_once() {
+    let (client, link) = piped_gui_host().await;
+    link.open_tab(&exe()).unwrap();
+    let args = |v: serde_json::Value| v.as_object().cloned().unwrap();
+    let now = client
+        .call_tool(CallToolRequestParams::new("gui_context").with_arguments(args(json!({}))))
+        .await
+        .unwrap();
+    let view = now.structured_content.unwrap()["view_version"].as_u64().unwrap();
+    let request = ClientRequest::CallToolRequest(CallToolRequest::new(
+        CallToolRequestParams::new("gui_context")
+            .with_arguments(args(json!({ "since": view, "timeout_ms": 30_000 }))),
+    ));
+    let handle = client
+        .peer()
+        .send_cancellable_request(request, PeerRequestOptions::no_options())
+        .await
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    while link.context_waiters() == 0 {
+        assert!(t0.elapsed() < HANG, "the long poll never subscribed");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let cancelled = std::time::Instant::now();
+    handle.cancel(Some("test".to_owned())).await.unwrap();
+    while link.context_waiters() > 0 {
+        assert!(cancelled.elapsed() < Duration::from_secs(5), "the wait outlived its request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    client.cancel().await.unwrap();
+}
+
+/// Команды вида: адрес вне образа — `is_error` текстом `set_comment`;
+/// закрытая вкладка — ошибка протокола «closed in the GUI»; пределы
+/// аргументов — ошибки протокола; подсветка по режимам; фокус; сообщение.
+#[tokio::test(flavor = "multi_thread")]
+async fn gui_view_commands_check_the_image_and_the_tab() {
+    let (live, link, _) = gui_host().await;
+    let path = exe();
+    let first = link.open_tab(&path).unwrap();
+    link.open_tab(&corpus("calls-x86-O2.exe")).unwrap();
+    call(&live, "images", json!({})).await;
+    let entry = call(&live, "entry", json!({ "image": "img1" })).await.structured_content.unwrap()
+        ["addr"]
+        .as_u64()
+        .unwrap();
+
+    let out = call(&live, "gui_goto", json!({ "image": "img1", "addr": 0x10 })).await;
+    assert_eq!(out.is_error, Some(true));
+    assert_eq!(text(&out), format!("0x10 is not in {}", path.display()));
+    let went = call(&live, "gui_goto", json!({ "image": "img1", "addr": entry })).await;
+    assert_ne!(went.is_error, Some(true), "{}", text(&went));
+    assert_eq!(went.structured_content.unwrap()["activated"], true);
+    assert!(matches!(
+        link.commands().last(),
+        Some(AgentCmd::Goto { addr, activate: true, .. }) if *addr == entry
+    ));
+
+    // Подсветка: replace, add, clear по адресам и целиком.
+    let count = |r: CallToolResult| r.structured_content.unwrap()["count"].as_u64().unwrap();
+    let hl = |args| call(&live, "gui_highlight", args);
+    assert_eq!(count(hl(json!({ "image": "img1", "addrs": [entry, entry + 1] })).await), 2);
+    let added = hl(json!({ "image": "img1", "addrs": [entry + 2], "mode": "add" })).await;
+    assert_eq!(count(added), 3);
+    let cleared = hl(json!({ "image": "img1", "addrs": [entry], "mode": "clear" })).await;
+    assert_eq!(count(cleared), 2);
+    assert_eq!(count(hl(json!({ "image": "img1", "mode": "clear" })).await), 0);
+    let bad = hl(json!({ "image": "img1", "addrs": [entry, 0x10] })).await;
+    assert_eq!(bad.is_error, Some(true));
+    assert_eq!(text(&bad), format!("0x10 is not in {}", path.display()));
+    let many: Vec<u64> = (0..=vect_mcp::MAX_HIGHLIGHT as u64).map(|i| entry + i).collect();
+    let e = protocol_error(
+        try_call(&live, "gui_highlight", json!({ "image": "img1", "addrs": many })).await,
+    );
+    assert_eq!(e, "addrs has 4097 addresses, at most 4096");
+    // Неизвестный режим — отказ разбора аргументов SDK (`is_error`) с
+    // перечнем режимов.
+    let bad_mode = hl(json!({ "image": "img1", "mode": "toggle" })).await;
+    assert_eq!(bad_mode.is_error, Some(true));
+    assert!(text(&bad_mode).contains("`replace`, `add`, `clear`"), "{}", text(&bad_mode));
+
+    // Фокус: другая вкладка — сменилась; та же — нет.
+    let focus = |image: &'static str| call(&live, "gui_focus", json!({ "image": image }));
+    assert_eq!(focus("img2").await.structured_content.unwrap()["switched"], true);
+    assert_eq!(focus("img2").await.structured_content.unwrap()["switched"], false);
+    let ctx = call(&live, "gui_context", json!({})).await.structured_content.unwrap();
+    assert_eq!(ctx["current"]["image"], "img2", "{ctx}");
+
+    // Сообщение: простой текст; управляющие — ошибка аргумента.
+    let shown = call(&live, "gui_message", json!({ "text": "Нашёл\nдва вызова" })).await;
+    assert_eq!(shown.structured_content.unwrap()["shown"], true);
+    assert!(matches!(
+        link.commands().last(),
+        Some(AgentCmd::Message { text, .. }) if text == "Нашёл\nдва вызова"
+    ));
+    let e =
+        protocol_error(try_call(&live, "gui_message", json!({ "text": "\u{1b}[31mred" })).await);
+    assert_eq!(e, "text contains the control character '\\u{1b}'");
+    let e = protocol_error(try_call(&live, "gui_message", json!({ "text": " " })).await);
+    assert_eq!(e, "text is empty");
+
+    // Вкладку закрыли — «closed in the GUI».
+    link.close_tab(first);
+    let e = protocol_error(
+        try_call(&live, "gui_goto", json!({ "image": "img1", "addr": entry })).await,
+    );
+    assert_eq!(e, "no such image: img1 (closed in the GUI)");
 }

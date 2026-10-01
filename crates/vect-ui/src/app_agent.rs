@@ -14,7 +14,15 @@
 //! - **Команды** ([`App::agent_command`]): `Open` — как drop, новой вкладкой
 //!   (анализ разблокирован без предложения — агент на него не ответит), а
 //!   файл, уже открытый вкладкой без слота, — эта вкладка (MG-4); ответ —
-//!   когда слот вкладки открыт и опубликован. `gui_*` — MG-5.
+//!   когда слот вкладки открыт и опубликован.
+//! - **Вид** (MG-5, `gui_*`, спек §8): `Goto` (листинг на адрес, функция —
+//!   как Ctrl+G), `Highlight` (подсветка агента вкладки в `ViewState`, своя
+//!   у каждой вкладки), `Focus` (вкладка текущая + просьба внимания окну —
+//!   флаг, который хост окна забирает после кадра / тика:
+//!   [`App::take_attention_request`]), `Message` (тост «Агент: …», не чаще
+//!   [`MESSAGE_INTERVAL`]). Это команды вида, не записи проекта: шлюз
+//!   записей их не касается. Ответ — после публикации контекста: агент уже
+//!   видит в `gui_context` то, что сделал.
 //! - **Записи** (MG-4, спек §6, §12): `Rename` / `Comment` / `MakeFunction`
 //!   проходят **один** шлюз [`App::agent_write`] с политикой
 //!   [`WritePolicy`] (`agent_writes` в Настройках, читается на каждой
@@ -43,7 +51,8 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use vect_mcp::{
-    AgentCmd, AgentReply, CurrentView, GuiContext, GuiProject, TabGone, TabInfo, TabRef, TabState,
+    AgentCmd, AgentReply, CurrentView, GuiContext, GuiFunction, GuiProject, HighlightMode,
+    MAX_HIGHLIGHT, MESSAGE_INTERVAL, MessageLevel, TabGone, TabInfo, TabRef, TabState,
 };
 
 use super::App;
@@ -132,9 +141,6 @@ impl AgentWrite {
     }
 }
 
-/// Подсветка в контексте — не больше (спек MG §7).
-const MAX_HIGHLIGHTED: usize = 4096;
-
 /// Вкладка со слотом, как её видит агент.
 pub(super) struct AgentTab {
     image: Arc<vect_image::Image>,
@@ -175,6 +181,8 @@ struct TabKey {
     analyzed: usize,
     names_version: u64,
     in_project: bool,
+    /// Адресов в подсветке агента (MG-5).
+    highlights: usize,
 }
 
 /// Состояние стороны App (см. модуль).
@@ -212,6 +220,12 @@ pub(crate) struct AgentSide {
     seen_status: HostStatus,
     /// Настройки → MCP: токен показан.
     pub(crate) show_token: bool,
+    /// MG-5: когда показан последний `gui_message` (предел частоты — на весь
+    /// GUI: протокол без сессий, отличить агентов нечем).
+    last_message: Option<Instant>,
+    /// MG-5: `gui_focus` просит внимания пользователя — забирает хост окна
+    /// ([`App::take_attention_request`]).
+    attention: bool,
 }
 
 impl AgentSide {
@@ -235,6 +249,8 @@ impl AgentSide {
             restart: false,
             seen_status: HostStatus::Off,
             show_token: false,
+            last_message: None,
+            attention: false,
         }
     }
 
@@ -416,13 +432,111 @@ impl App {
             AgentCmd::MakeFunction { tab, addr } => {
                 self.agent_write(env, AgentWrite::MakeFunction { tab, addr }, policy);
             }
-            AgentCmd::Goto { .. }
-            | AgentCmd::Highlight { .. }
-            | AgentCmd::Focus { .. }
-            | AgentCmd::Message { .. } => {
-                env.reply(AgentReply::Failed("this GUI command is not available yet".to_owned()));
+            // Вид, не проект (MG-5): мимо шлюза записей.
+            AgentCmd::Goto { tab, addr, activate } => self.agent_goto(env, tab, addr, activate),
+            AgentCmd::Highlight { tab, addrs, mode } => {
+                self.agent_highlight(env, tab, &addrs, mode);
             }
+            AgentCmd::Focus { tab } => self.agent_focus(env, tab),
+            AgentCmd::Message { text, level } => self.agent_message(env, &text, level),
         }
+    }
+
+    /// Ответ команды вида — после публикации контекста этого тика.
+    fn view_reply(&mut self, env: Envelope, reply: AgentReply) {
+        self.agent.ready.push((env, reply));
+    }
+
+    /// `gui_goto` (спек MG §8.2): адрес уже проверен по образу стороной
+    /// MCP. Функция — как у Ctrl+G (наибольшее начало не выше адреса), но
+    /// только для адреса в исполняемой секции: у данных «функции до них» нет.
+    /// Текущая вкладка (или `activate`) — переход сейчас; фоновая — намерение
+    /// перехода её листинга, исполнится, когда пользователь её откроет.
+    fn agent_goto(&mut self, env: Envelope, tab: TabRef, addr: u64, activate: bool) {
+        let (id, image) = match self.live_tab(tab) {
+            Ok(t) => t,
+            Err(why) => return self.view_reply(env, AgentReply::Gone(why)),
+        };
+        let in_code = image.sections().iter().any(|s| s.executable && s.contains(addr));
+        let row = in_code.then(|| self.view.row_containing(id, addr)).flatten();
+        let function = row.map(|r| GuiFunction { addr: r.addr, name: r.name.clone() });
+        let rva = row.map(|r| r.rva);
+        if activate && self.view.current_tab() != Some(id) {
+            self.activate_sample(id);
+        }
+        if self.view.current_tab() == Some(id) {
+            if let Some(rva) = rva {
+                let _ = self.view.select_function(rva);
+            }
+            self.view.select_listing(addr);
+            self.listing_goto(addr);
+        } else {
+            self.tables.entry(id).or_default().pending_goto = Some(addr);
+        }
+        self.view_reply(env, AgentReply::Went { function });
+    }
+
+    /// `gui_highlight` (спек MG §8.3): подсветка агента вкладки; больше
+    /// [`MAX_HIGHLIGHT`] адресов — отказ, подсветка не тронута.
+    fn agent_highlight(&mut self, env: Envelope, tab: TabRef, addrs: &[u64], mode: HighlightMode) {
+        let id = match self.live_tab(tab) {
+            Ok((id, _)) => id,
+            Err(why) => return self.view_reply(env, AgentReply::Gone(why)),
+        };
+        let reply = match self.view.set_agent_highlight(id, addrs, mode, MAX_HIGHLIGHT) {
+            Ok(count) => AgentReply::Highlighted { count },
+            Err(would) => AgentReply::Refused(format!(
+                "the tab would have {would} highlighted addresses, at most {MAX_HIGHLIGHT}: \
+                 replace or clear first"
+            )),
+        };
+        self.view_reply(env, reply);
+    }
+
+    /// `gui_focus` (спек MG §8.4): вкладка текущая; окно не выводится вперёд
+    /// (кража фокуса), а просит внимания — хост окна мигает кнопкой в
+    /// панели задач, если окно не в фокусе.
+    fn agent_focus(&mut self, env: Envelope, tab: TabRef) {
+        let id = match self.live_tab(tab) {
+            Ok((id, _)) => id,
+            Err(why) => return self.view_reply(env, AgentReply::Gone(why)),
+        };
+        let changed = self.view.current_tab() != Some(id);
+        if changed {
+            self.activate_sample(id);
+        }
+        self.agent.attention = true;
+        self.view_reply(env, AgentReply::Done { changed });
+    }
+
+    /// `gui_message` (спек MG §8.5): тост «Агент: …» — простой текст (метка
+    /// egui разметку не разбирает, ссылки не активны), текст уже проверен
+    /// стороной MCP. Не чаще [`MESSAGE_INTERVAL`] на весь GUI.
+    fn agent_message(&mut self, env: Envelope, text: &str, level: MessageLevel) {
+        let now = Instant::now();
+        if let Some(last) = self.agent.last_message
+            && let Some(left) = MESSAGE_INTERVAL.checked_sub(now.duration_since(last))
+            && !left.is_zero()
+        {
+            let reply = AgentReply::Refused(format!(
+                "rate limited: at most one gui_message per second, retry in {} ms",
+                left.as_millis().max(1)
+            ));
+            return self.view_reply(env, reply);
+        }
+        self.agent.last_message = Some(now);
+        let shown = self.locale().t(Key::McpAgentMessage).replace("{text}", text);
+        match level {
+            MessageLevel::Info => self.toasts.push_info(shown),
+            MessageLevel::Warn => self.toasts.push_warn(shown),
+        }
+        self.view_reply(env, AgentReply::Done { changed: true });
+    }
+
+    /// Хост окна: `gui_focus` попросил внимания пользователя с прошлого
+    /// вызова (флаг снимается).
+    pub(crate) fn take_attention_request(&mut self) -> bool {
+        std::mem::take(&mut self.agent.attention)
     }
 
     /// Шлюз записей агента (спек MG §12) — единственная дверь агента в
@@ -487,16 +601,7 @@ impl App {
     /// GUI — её id и образ; иначе — почему нет (контекст, по которому судил
     /// инструмент, мог устареть).
     fn write_target(&self, tab: TabRef) -> Result<(u64, Arc<vect_image::Image>), TabGone> {
-        let id = tab.gui_id;
-        let live = self.tab_open(id) && self.image_epoch.get(&id) == Some(&tab.epoch);
-        let image = self.agent.tabs.get(&id).map(|t| Arc::clone(&t.image));
-        let Some(image) = image.filter(|_| live) else {
-            return Err(if self.agent.gone_with_project.contains(&(id, tab.epoch)) {
-                TabGone::ProjectChanged
-            } else {
-                TabGone::Closed
-            });
-        };
+        let (id, image) = self.live_tab(tab)?;
         if self.view.project_path().is_none() {
             return Err(TabGone::NoProject);
         }
@@ -504,6 +609,21 @@ impl App {
             return Err(TabGone::NotInProject);
         }
         Ok((id, image))
+    }
+
+    /// Вкладка команды агента ещё та же: открыта той же эпохой и со слотом —
+    /// её id и образ; иначе — закрыта или унесена сменой проекта.
+    fn live_tab(&self, tab: TabRef) -> Result<(u64, Arc<vect_image::Image>), TabGone> {
+        let id = tab.gui_id;
+        let live = self.tab_open(id) && self.image_epoch.get(&id) == Some(&tab.epoch);
+        let image = self.agent.tabs.get(&id).map(|t| Arc::clone(&t.image));
+        image.filter(|_| live).map(|image| (id, image)).ok_or_else(|| {
+            if self.agent.gone_with_project.contains(&(id, tab.epoch)) {
+                TabGone::ProjectChanged
+            } else {
+                TabGone::Closed
+            }
+        })
     }
 
     /// Писатель подтвердил правку `ticket` (или отказал): если это запись
@@ -732,17 +852,23 @@ impl App {
                     analyzed: self.autoanalyze.get(&id).map_or(0, |a| a.done),
                     names_version: self.view.names_version(id),
                     in_project: project.is_some() && !is_scratch(id),
+                    highlights: self.view.agent_highlight_count(id),
                 }
             })
             .collect();
         let current = self.view.current_tab().map(|id| {
-            let base = self.view.image_base(id).unwrap_or(0);
             let highlighted = self.view.highlighted_listing_addrs();
+            // Переход, который листинг исполнит в следующем кадре, — уже
+            // курсор: агент, получивший ответ `gui_goto`, видит адрес.
+            let pending = self.tables.get(&id).and_then(|t| t.pending_goto);
             CurrentView {
                 gui_id: id,
-                function: self.view.current_row().map(|r| base.wrapping_add(r.rva)),
-                cursor: self.listing_cursor(id),
-                highlighted: highlighted[..highlighted.len().min(MAX_HIGHLIGHTED)].to_vec(),
+                function: self
+                    .view
+                    .current_row()
+                    .map(|r| GuiFunction { addr: r.addr, name: r.name.clone() }),
+                cursor: pending.or_else(|| self.listing_cursor(id)),
+                highlighted: highlighted[..highlighted.len().min(MAX_HIGHLIGHT)].to_vec(),
             }
         });
         CtxKey { project, tabs, current }
@@ -781,6 +907,7 @@ impl App {
                     analyzed: t.analyzed,
                     names_version: t.names_version,
                     in_project: t.in_project,
+                    highlights: t.highlights,
                     image: agent.map(|a| Arc::clone(&a.image)),
                     open_report: self.agent.reports.get(&t.gui_id).cloned(),
                 })
@@ -795,7 +922,12 @@ impl App {
             };
             GuiProject { path, images }
         });
-        bridge.ctx.publish(GuiContext { version: 0, project, tabs, current: key.current.clone() });
+        bridge.ctx.publish(GuiContext {
+            project,
+            tabs,
+            current: key.current.clone(),
+            ..GuiContext::default()
+        });
         self.agent.last_key = Some(key);
     }
 }
@@ -944,6 +1076,32 @@ impl App {
 
     pub(crate) fn harness_current_tab(&self) -> Option<u64> {
         self.view.current_tab()
+    }
+
+    /// MG-5: тексты тостов на экране.
+    pub(crate) fn harness_toasts(&self) -> Vec<String> {
+        self.toasts.texts().into_iter().map(str::to_owned).collect()
+    }
+
+    /// MG-5: флаг «внимание пользователя» — забрать, как хост окна.
+    pub(crate) fn harness_take_attention(&mut self) -> bool {
+        self.take_attention_request()
+    }
+
+    /// MG-5: пользователь щёлкнул строку листинга текущей вкладки.
+    pub(crate) fn harness_click_listing(&mut self, addr: u64) {
+        self.view.select_listing(addr);
+        self.publish_agent_frame();
+    }
+
+    /// MG-5: подсветка агента вкладки.
+    pub(crate) fn harness_agent_highlight(&self, image_id: u64) -> Vec<u64> {
+        self.view.agent_highlight(image_id).map(|s| s.iter().copied().collect()).unwrap_or_default()
+    }
+
+    /// MG-5: намерение перехода листинга вкладки (исполнит кадр листинга).
+    pub(crate) fn harness_pending_goto(&self, image_id: u64) -> Option<u64> {
+        self.tables.get(&image_id)?.pending_goto
     }
 
     /// Окно строк вкладки: открыто ли, сколько строк, фильтр.

@@ -48,10 +48,60 @@ pub use http::{HttpConfig, router};
 pub use tasks::{DEFAULT_TTL_MS, PROGRESS_EVERY, TASK_THRESHOLD};
 pub use tools::{both, parse_hex};
 pub use workspace::{
-    AgentCmd, AgentJob, AgentPriority, AgentReply, AppliedPatch, CurrentView, GuiContext, GuiGone,
-    GuiLink, GuiProject, ImageId, ImageSlot, MAX_ATTEMPTS, NoSuchImage, OpenFailure, PatchFailure,
-    PatchOutcome, ReadError, Reexecuted, SlotGone, TabGone, TabInfo, TabRef, TabState, Workspace,
+    AgentCmd, AgentJob, AgentPriority, AgentReply, AppliedPatch, ContextWatch, CurrentView,
+    GuiContext, GuiFunction, GuiGone, GuiLink, GuiProject, HighlightMode, ImageId, ImageSlot,
+    MAX_ATTEMPTS, MAX_HIGHLIGHT, MESSAGE_INTERVAL, MessageLevel, NoSuchImage, OpenFailure,
+    PatchFailure, PatchOutcome, ReadError, Reexecuted, SlotGone, TabGone, TabInfo, TabRef,
+    TabState, Workspace, context_moved,
 };
+
+/// `instructions` отдельного `vectre-mcp` (ответ `initialize`).
+pub const INSTRUCTIONS: &str = "VectRE: статический анализ PE-образов x86/x64. Сначала `open(path)` — \
+     он даёт идентификатор образа (`img1`, …) для остальных инструментов; \
+     `project_open` / `project_save` держат `.vectre` с overlay имён для \
+     `functions` и `decompile` (`rename`, `set_comment`, `make_function` пишут \
+     в него); \
+     `images` перечисляет открытые, `close` освобождает. Каждый ответ — \
+     структура (structuredContent) и текст, совпадающий с выводом `vectre`; \
+     у `vir`, `ssa`, `structure`, `decompile`, `deobf` тот же текст — ещё и \
+     в поле `text` структуры. \
+     Адреса в аргументах — числа; ответ с isError — отказ образа с текстом \
+     `vectre`, ошибка протокола — неверный аргумент. Ресурсы \
+     `vectre://{image}/function|disasm|ssa/{addr}` дают тот же текст, что \
+     инструменты `function`, `disasm`, `ssa`. `patch` пишет байты в базу \
+     сервера (файл не меняется), `patches` показывает журнал. Клиенту с \
+     расширением tasks переписи `ssa_census` и `census` (на больших образах) \
+     отвечают задачей: ход — в statusMessage `tasks/get`, отмена — \
+     `tasks/cancel`.";
+
+/// `instructions` GUI-хоста (MCP внутри VectRE GUI, MG-5): тот же анализ,
+/// но образы — вкладки пользователя, проект — его, и есть инструменты вида.
+pub const GUI_INSTRUCTIONS: &str = "VectRE GUI: статический анализ PE-образов x86/x64 в \
+     запущенном окне VectRE, рядом с пользователем. Образы — вкладки GUI: \
+     `images` перечисляет открытые вкладки (`img1`, … — идентификаторы для \
+     остальных инструментов), `open(path)` открывает файл новой вкладкой или \
+     отдаёт уже открытую, `close` только забывает идентификатор (вкладка \
+     остаётся у пользователя). Анализ — тот, что GUI уже посчитал: \
+     `functions`, `decompile` и остальные отвечают без повторного поиска \
+     функций, тем же текстом, что `vectre`. Проект `.vectre` — проект GUI: \
+     `rename`, `set_comment`, `make_function` пишут в него через GUI (видно \
+     пользователю сразу; на паузе записей агента — ответ с isError), \
+     `project_open` / `project_save` — только путь проекта, открытого в GUI, \
+     `project_close` — отказ; `patch` и `patches` здесь нет (только в \
+     отдельном `vectre-mcp`). Где пользователь — `gui_context` (текущая \
+     вкладка, функция, курсор, выделение); ждать его перехода — \
+     `gui_context(since=view_version)` в цикле (длинный опрос до 30 с). \
+     Показать пользователю место — `gui_goto` (адрес в листинге), \
+     `gui_highlight` (отметки у строк листинга), `gui_focus` (вкладка и \
+     мигание окна), `gui_message` (короткое уведомление, не чаще раза в \
+     секунду). Адреса в аргументах — числа; ответ с isError — отказ \
+     (адрес вне образа, пауза, предел частоты), ошибка протокола — неверный \
+     аргумент или закрытая вкладка (`no such image: imgN (closed in the GUI)`).";
+
+/// Инструменты только GUI-хоста (MG-5, спек MG §8, [`tools::gui`]): у
+/// отдельного `vectre-mcp` их нет в `tools/list`.
+pub const GUI_ONLY: &[&str] =
+    &["gui_context", "gui_goto", "gui_highlight", "gui_focus", "gui_message"];
 
 /// Инструменты, которых у GUI-хоста нет (спек MG §5.6): патч изменил бы базу
 /// под глазами пользователя, а GUI не умеет показать патч как патч.
@@ -85,13 +135,15 @@ pub struct VectServer {
 impl VectServer {
     /// Обработчик над рабочим пространством `ws`. Хост — свойство `ws`
     /// ([`Workspace::is_gui`]): у GUI-хоста в `tools/list` нет
-    /// [`NOT_IN_GUI`]; остальные инструменты у обоих хостов одни и те же.
+    /// [`NOT_IN_GUI`] и есть инструменты вида `gui_*` ([`tools::gui`],
+    /// MG-5); остальные инструменты у обоих хостов одни и те же.
     pub fn new(ws: Arc<Workspace>) -> Self {
         let mut tool_router = Self::tool_router();
         if ws.is_gui() {
             for name in NOT_IN_GUI {
                 tool_router.remove_route(name);
             }
+            tool_router.merge(Self::gui_tool_router());
         }
         Self {
             ws,
@@ -196,25 +248,7 @@ impl ServerHandler for VectServer {
             ServerCapabilities::builder().enable_tools().enable_resources().enable_tasks().build(),
         )
         .with_server_info(Implementation::new("vect-mcp", env!("CARGO_PKG_VERSION")))
-        .with_instructions(
-            "VectRE: статический анализ PE-образов x86/x64. Сначала `open(path)` — \
-             он даёт идентификатор образа (`img1`, …) для остальных инструментов; \
-             `project_open` / `project_save` держат `.vectre` с overlay имён для \
-             `functions` и `decompile` (`rename`, `set_comment`, `make_function` пишут \
-             в него); \
-             `images` перечисляет открытые, `close` освобождает. Каждый ответ — \
-             структура (structuredContent) и текст, совпадающий с выводом `vectre`; \
-             у `vir`, `ssa`, `structure`, `decompile`, `deobf` тот же текст — ещё и \
-             в поле `text` структуры. \
-             Адреса в аргументах — числа; ответ с isError — отказ образа с текстом \
-             `vectre`, ошибка протокола — неверный аргумент. Ресурсы \
-             `vectre://{image}/function|disasm|ssa/{addr}` дают тот же текст, что \
-             инструменты `function`, `disasm`, `ssa`. `patch` пишет байты в базу \
-             сервера (файл не меняется), `patches` показывает журнал. Клиенту с \
-             расширением tasks переписи `ssa_census` и `census` (на больших образах) \
-             отвечают задачей: ход — в statusMessage `tasks/get`, отмена — \
-             `tasks/cancel`.",
-        )
+        .with_instructions(if self.ws.is_gui() { GUI_INSTRUCTIONS } else { INSTRUCTIONS })
     }
 
     /// Вызов инструмента (`dispatch_tool`) и его запись в журнал:
@@ -305,5 +339,30 @@ impl ServerHandler for VectServer {
             pending.finish_resource(&text, ct.is_cancelled());
         }
         Ok(ReadResourceResult::new(vec![ResourceContents::text(text?, request.uri)]).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`GUI_ONLY`] — ровно маршрутизатор `gui_*`, и ни один из них не
+    /// общий: отдельный хост их не видит, GUI-хост видит все.
+    #[test]
+    fn gui_only_is_the_gui_router_and_nothing_shared() {
+        let gui: Vec<String> =
+            VectServer::gui_tool_router().list_all().iter().map(|t| t.name.to_string()).collect();
+        let mut want: Vec<String> = GUI_ONLY.iter().map(|s| (*s).to_owned()).collect();
+        let mut got = gui.clone();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want);
+        let shared = VectServer::tool_router();
+        for name in GUI_ONLY {
+            assert!(!shared.has_route(name), "{name} is a shared tool");
+            assert!(name.starts_with("gui_"), "{name}");
+            // Вид меняют все, кроме `gui_context` — он только читает.
+            assert_eq!(journal::is_write(name), *name != "gui_context", "{name}");
+        }
     }
 }

@@ -32,9 +32,10 @@ impl Default for ContextCell {
 }
 
 impl ContextCell {
-    /// Опубликовать `ctx` со следующей версией.
+    /// Опубликовать `ctx` со следующей версией (и следующей версией вида,
+    /// если пользователь перешёл — [`GuiContext::stamp`]).
     pub(crate) fn publish(&self, mut ctx: GuiContext) {
-        ctx.version = self.ctx.borrow().version + 1;
+        ctx.stamp(&self.ctx.borrow());
         self.ctx.send_replace(Arc::new(ctx));
     }
 
@@ -87,6 +88,15 @@ mod tests {
         rx.mark_unchanged();
         cell.publish(GuiContext { version: 99, ..GuiContext::default() });
         assert_eq!(cell.current().version, 2, "the cell owns the version");
+        assert_eq!(cell.current().view_version, 0, "nobody moved");
+        let view = vect_mcp::CurrentView {
+            gui_id: 1,
+            function: None,
+            cursor: Some(0x10),
+            highlighted: Vec::new(),
+        };
+        cell.publish(GuiContext { current: Some(view), ..GuiContext::default() });
+        assert_eq!((cell.current().version, cell.current().view_version), (3, 1));
     }
 
     #[test]

@@ -191,6 +191,14 @@ pub enum MessageLevel {
     Warn,
 }
 
+/// Функция в ответах вида GUI: начало и имя, как в строке Функций GUI
+/// (свёртка `overlay ?? экспорт ?? PDB ?? rdex ?? sub_*`, MG-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiFunction {
+    pub addr: u64,
+    pub name: String,
+}
+
 /// Команда `App` GUI (спек §6): всё, что меняет состояние GUI, исполняется
 /// на его UI-потоке. Записи отвечают после подтверждения писателя проекта
 /// («ответ = записано», как у отдельного сервера).
@@ -208,13 +216,23 @@ pub enum AgentCmd {
     Comment { tab: TabRef, addr: u64, text: String },
     /// «Сделать функцией» — seed в проект и в живой слот.
     MakeFunction { tab: TabRef, addr: u64 },
-    /// Перейти в листинге (MG-5, `gui_goto`).
+    /// Перейти в листинге (MG-5, `gui_goto`): адрес уже проверен по
+    /// образу; `activate` — сделать вкладку текущей, иначе листинг фоновой
+    /// вкладки встанет на адрес, когда пользователь её откроет. Ответ —
+    /// [`AgentReply::Went`].
     Goto { tab: TabRef, addr: u64, activate: bool },
-    /// Подсветка листинга вкладки (MG-5, `gui_highlight`).
+    /// Подсветка агента в листинге вкладки (MG-5, `gui_highlight`): своя у
+    /// каждой вкладки, клик пользователя её не снимает. Ответ —
+    /// [`AgentReply::Highlighted`]; больше [`MAX_HIGHLIGHT`] адресов на
+    /// вкладке — [`AgentReply::Refused`].
     Highlight { tab: TabRef, addrs: Vec<u64>, mode: HighlightMode },
-    /// Активировать вкладку (MG-5, `gui_focus`).
+    /// Активировать вкладку и попросить внимания пользователя (MG-5,
+    /// `gui_focus`): окно не в фокусе мигает в панели задач, фокус не
+    /// крадётся. Ответ — `Done { changed }` (`changed` — вкладка сменилась).
     Focus { tab: TabRef },
-    /// Тост «Агент: …» (MG-5, `gui_message`).
+    /// Тост «Агент: …» (MG-5, `gui_message`): текст уже проверен (простой
+    /// текст, без управляющих символов, кроме перевода строки). Не чаще
+    /// раза в [`MESSAGE_INTERVAL`] — иначе [`AgentReply::Refused`].
     Message { text: String, level: MessageLevel },
 }
 
@@ -235,7 +253,19 @@ pub enum AgentReply {
     /// §6.2, §15) — `invalid_params` текстом отдельного сервера или «no
     /// such image».
     Gone(TabGone),
+    /// `Goto` исполнен: функция, которую GUI выбрал для адреса (адрес в
+    /// исполняемой секции — ближайшее начало функции не выше него), или
+    /// `None` (адрес вне кода, функций ещё нет).
+    Went { function: Option<GuiFunction> },
+    /// `Highlight` исполнен: столько адресов подсвечено на вкладке теперь.
+    Highlighted { count: usize },
 }
+
+/// Больше адресов подсветки агента на одной вкладке не бывает (спек MG §8.3).
+pub const MAX_HIGHLIGHT: usize = 4096;
+
+/// `gui_message` — не чаще одного за этот промежуток (спек MG §8.5).
+pub const MESSAGE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Почему запись агента не к чему применить (MG-4): GUI проверяет вкладку
 /// заново на UI-потоке — контекст, по которому судил инструмент, мог
@@ -280,6 +310,8 @@ pub struct TabInfo {
     pub names_version: u64,
     /// Образ вкладки в проекте GUI (не scratch).
     pub in_project: bool,
+    /// Адресов в подсветке агента на вкладке (`gui_highlight`).
+    pub highlights: usize,
     /// Разобранный образ слота; `None`, пока вкладка открывается — агент
     /// видит только вкладки со слотом в пуле.
     pub image: Option<Arc<Image>>,
@@ -303,10 +335,13 @@ impl fmt::Debug for TabInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CurrentView {
     pub gui_id: u64,
-    /// VA функции под курсором.
-    pub function: Option<u64>,
+    /// Функция, выбранная на текущей вкладке (строка Функций).
+    pub function: Option<GuiFunction>,
+    /// Адрес курсора листинга (или перехода, который листинг исполнит в
+    /// следующем кадре).
     pub cursor: Option<u64>,
-    /// Подсветка листинга, не больше 4096 адресов.
+    /// Выделение пользователя: адреса листинга, подсвеченные его кликом
+    /// (строка листинга, строка C, блок графа), не больше [`MAX_HIGHLIGHT`].
     pub highlighted: Vec<u64>,
 }
 
@@ -314,11 +349,65 @@ pub struct CurrentView {
 /// видит пользователь.
 #[derive(Debug, Clone, Default)]
 pub struct GuiContext {
-    /// Растёт на каждую публикацию.
+    /// Растёт на каждую публикацию ([`Self::stamp`]).
     pub version: u64,
+    /// Растёт, только когда сменился [`Self::current`] — пользователь
+    /// перешёл (вкладка, функция, курсор, выделение). Ожидание
+    /// `gui_context` по умолчанию — по нему: ход автоанализа и счёт функций
+    /// агента не будят.
+    pub view_version: u64,
     pub project: Option<GuiProject>,
     pub tabs: Vec<TabInfo>,
     pub current: Option<CurrentView>,
+}
+
+impl GuiContext {
+    /// Версии этой публикации после `prev` — одно правило для любой связи
+    /// (GUI, поддельный GUI тестов).
+    pub fn stamp(&mut self, prev: &GuiContext) {
+        self.version = prev.version + 1;
+        self.view_version = prev.view_version + u64::from(self.current != prev.current);
+    }
+}
+
+/// Чего ждёт `gui_context` с `since` (MG-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextWatch {
+    /// Пользователь перешёл: [`GuiContext::view_version`].
+    View,
+    /// Любая публикация: [`GuiContext::version`].
+    Any,
+}
+
+impl ContextWatch {
+    /// Счётчик, с которым сравнивается `since`.
+    pub fn counter(self, ctx: &GuiContext) -> u64 {
+        match self {
+            Self::View => ctx.view_version,
+            Self::Any => ctx.version,
+        }
+    }
+
+    /// Контекст ушёл от `since`: счётчик другой. Меньше — тоже: GUI
+    /// перезапущен, счёт начался заново, и ждать «больше» было бы вечно.
+    pub fn moved(self, ctx: &GuiContext, since: u64) -> bool {
+        self.counter(ctx) != since
+    }
+}
+
+/// Ждать контекста, ушедшего от `since` по `on`, не дольше `timeout`;
+/// итог — последний опубликованный (по таймауту — тот же, что был). Не
+/// держит ни потока, ни снимка базы: ожидание `watch` на исполнителе tokio;
+/// уронить будущее (отмена запроса) — перестать ждать сразу. Общая часть
+/// [`GuiLink::wait_context`] всех связей.
+pub async fn context_moved(
+    mut rx: tokio::sync::watch::Receiver<Arc<GuiContext>>,
+    since: u64,
+    on: ContextWatch,
+    timeout: Duration,
+) -> Arc<GuiContext> {
+    let _ = tokio::time::timeout(timeout, rx.wait_for(|c| on.moved(c, since))).await;
+    Arc::clone(&rx.borrow())
 }
 
 /// Граница с GUI: object-safe, всё — короткое или асинхронное.
@@ -334,9 +423,17 @@ pub trait GuiLink: Send + Sync + 'static {
     /// Overlay имён вкладки (ключ — annotation key), как на экране; `None`
     /// — вкладки нет или она не в проекте.
     fn overlay(&self, gui_id: u64) -> Option<Arc<BTreeMap<u64, String>>>;
-    /// Ждать версии контекста больше `since` не дольше `timeout` (MG-5,
-    /// `gui_context`).
-    fn wait_context(&self, since: u64, timeout: Duration) -> BoxFuture<Arc<GuiContext>>;
+    /// Ждать контекста, чей счётчик `on` ушёл от `since`, не дольше
+    /// `timeout` (MG-5, `gui_context`; общая часть — [`context_moved`]).
+    /// Итог — последний опубликованный контекст; связь закрылась, пока
+    /// ждали (хост останавливается), — [`GuiGone::Closing`] сразу, не по
+    /// таймауту.
+    fn wait_context(
+        &self,
+        since: u64,
+        on: ContextWatch,
+        timeout: Duration,
+    ) -> BoxFuture<Result<Arc<GuiContext>, GuiGone>>;
     /// Версия списка функций слота для курсоров страниц — **звать из
     /// замыкания задания**, пока клон слота жив (как
     /// [`ImageSlot::version`]): поколение записей seed'ов слота и эпоха.
@@ -452,7 +549,7 @@ fn gone(e: GuiGone) -> String {
 }
 
 /// Бэкенд GUI-хоста.
-pub(super) struct Gui {
+pub(crate) struct Gui {
     link: Arc<dyn GuiLink>,
     ids: Mutex<IdTable>,
 }
@@ -604,7 +701,10 @@ impl Gui {
                     _ => Err(OpenFailure::Gui(text)),
                 }
             }
-            AgentReply::Done { .. } | AgentReply::Gone(_) => {
+            AgentReply::Done { .. }
+            | AgentReply::Gone(_)
+            | AgentReply::Went { .. }
+            | AgentReply::Highlighted { .. } => {
                 Err(OpenFailure::Internal(format!("{path}: unexpected reply of the GUI to `open`")))
             }
         }
@@ -655,12 +755,62 @@ impl Gui {
                 TabGone::NoProject => ProjectFailure::NoProject,
                 TabGone::NotInProject => ProjectFailure::NotInProject { path: slot.path.clone() },
             }),
-            AgentReply::Opened { .. } => {
+            AgentReply::Opened { .. }
+            | AgentReply::Went { .. }
+            | AgentReply::Highlighted { .. } => {
                 Err(ProjectFailure::Internal("unexpected reply of the GUI to a write".to_owned()))
             }
         }
     }
 
+    // --- Инструменты `gui_*` (MG-5): вид GUI, не проект. ---
+
+    pub(crate) fn context(&self) -> Arc<GuiContext> {
+        self.link.context()
+    }
+
+    pub(crate) fn wait_context(
+        &self,
+        since: u64,
+        on: ContextWatch,
+        timeout: Duration,
+    ) -> BoxFuture<Result<Arc<GuiContext>, GuiGone>> {
+        self.link.wait_context(since, on, timeout)
+    }
+
+    /// `imgN` и путь (как в `images`) каждой вкладки контекста со слотом —
+    /// выданные при первом показе, как у `images`. Вкладка без слота
+    /// (открывается, ждёт решения об анализе) номера не получает.
+    pub(crate) fn shown_tabs(&self, ctx: &GuiContext) -> BTreeMap<u64, (ImageId, String)> {
+        let mut ids = self.ids();
+        ctx.tabs
+            .iter()
+            .filter(|t| t.image.is_some())
+            .map(|t| {
+                let n = ids.issue(&t.path, || t.path.to_string_lossy().into_owned());
+                (t.tab.gui_id, (ImageId::from_number(n), ids.by_n[&n].shown.clone()))
+            })
+            .collect()
+    }
+
+    /// Команда вида GUI (`gui_*`) — без проверок проекта: вид не проект,
+    /// шлюз записей её не касается (спек MG §12, итог MG-4).
+    pub(crate) fn view_command(&self, cmd: AgentCmd) -> BoxFuture<Result<AgentReply, GuiGone>> {
+        self.link.command(cmd)
+    }
+}
+
+impl ImageSlot {
+    /// Вкладка GUI слота (`None` — слот отдельного сервера).
+    pub(crate) fn gui_tab(&self) -> Option<TabRef> {
+        match &self.backend {
+            SlotBackend::Gui(g) => Some(g.tab),
+            SlotBackend::Own(_) => None,
+        }
+    }
+}
+
+impl Gui {
     /// `project_open`: только проект, открытый в GUI (спек §6.2).
     pub(super) fn project_open(&self, path: &Path) -> Result<ProjectInfo, ProjectFailure> {
         self.same_project(path, "open")
