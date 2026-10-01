@@ -1654,3 +1654,33 @@ tests-lift, tests-mcp 403 с, tests-cli 135 с, deny). `target/release` очищ
 держит такой шаг в `CHECK`; README и AGENTS.md его называют. `tool()` — под
 той же cfg, что и его читатель. CLAUDE.md (список шагов `check` в одну
 строку) агенту править нельзя — владельцу: дописать `clippy-shipped`.
+
+## MG-5 — инструменты вида `gui_*` (сделано 2026-10-01, ветка `stage-mg-5`, не влита)
+
+Коммиты `cb27626` (попутно: гонка в стресс-тесте seed'ов MG-1), `84799a0` +
+документы. GUI-хост получил пять инструментов вида в своём маршрутизаторе
+(`gui_tool_router`, сливается только у GUI-хоста; `vectre-mcp` их не
+перечисляет): `gui_context` (где пользователь; длинный опрос по
+`view_version` — переход пользователя, `watch: "any"` — по `version`;
+`timeout_ms` до 30 000, ожидание — `watch` без потока и снимка, отмена
+запроса и остановка хоста кончают его сразу), `gui_goto` (листинг на адрес,
+функция как у Ctrl+G только в коде; `activate: false` — переход фоновой
+вкладки), `gui_highlight` (подсветка агента по вкладке — ромб в поле
+листинга, клик её не снимает, до 4096), `gui_focus` (вкладка + мигание
+кнопки окна не в фокусе, без кражи фокуса), `gui_message` (тост «Агент: …»,
+простой текст до 1024 байт, раз в секунду на весь GUI). Адрес вне образа —
+isError «… is not in …», закрытая вкладка — «closed in the GUI».
+`instructions` GUI-хоста свои. docs/mcp.md — разделы «GUI-хост» и
+«Инструменты GUI-хоста» (сверяет `docs_test`). Отступления (11) — в плане,
+«MG-5 — итог»; ручная проверка — там же (6 пунктов «MG-5»).
+
+Проверки: `cargo test -p vect-ui --features test-harness` — PASS; `cargo
+test -p vect-mcp` — PASS всё, что не пересобирает `vectre`; clippy
+`--workspace --all-targets` и `--lib --bins` `-D warnings`, `cargo fmt
+--check` — чисто. **Блок:** посреди пачки `../remu64` main ушёл на
+`42a5d05d` (R27, `FACTS_VERSION` 15, breaking) — сборка `vect-image` падает
+на assert фасада; `cargo xtask check` и ворота `mirror_test`,
+`gui_mirror_test` не прогнаны, по правилу не адаптировано. **Дальше:**
+переход на фасад 15 (R27: убрать второй поиск образа с диска), затем
+`cargo xtask check` + `cargo xtask gates mirror_test gui_mirror_test` на
+`stage-mg-5`, влить; затем MG-6.
