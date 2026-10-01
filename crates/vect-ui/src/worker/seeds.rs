@@ -514,9 +514,12 @@ mod tests {
         let jobs = inbox();
         assert!(slots.insert(&jobs, 1, slot));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Прочтений, доведённых до конца, — у всех читателей вместе.
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let readers: Vec<_> = (0..8)
             .map(|_| {
                 let (slots, stop) = (Arc::clone(&slots), Arc::clone(&stop));
+                let done = Arc::clone(&done);
                 std::thread::spawn(move || {
                     let (mut reads, mut cancelled) = (0usize, 0usize);
                     let deadline = Instant::now() + HANG;
@@ -528,7 +531,10 @@ mod tests {
                             vect_db::catch_cancelled(|| functions_of(&snap.db, snap.img).len());
                         drop(snap);
                         match ran {
-                            Some(_) => reads += 1,
+                            Some(_) => {
+                                reads += 1;
+                                done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                             None => {
                                 cancelled += 1;
                                 assert_ne!(
@@ -552,6 +558,14 @@ mod tests {
                 assert!(matches!(job, Job::RefreshFunctions { .. }));
                 let _ = refresh(&slots, &jobs, 0, 1);
             }
+        }
+        // Серия записей может кончиться раньше, чем первый читатель дочитал
+        // (под нагрузкой — всей машины, `cargo test` всего крейта): «прогресс»
+        // — это чтение, доведённое до конца после серии, а не гонка с ней.
+        let deadline = Instant::now() + HANG;
+        while done.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "readers made no progress");
+            std::thread::sleep(Duration::from_millis(1));
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut total = (0, 0);
