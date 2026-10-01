@@ -13,6 +13,12 @@
 //! (`INFO` / `WARN` / …) is drawn in its bright variant. Same palette as the
 //! old hand-painted badge, minus the rounded pill.
 //!
+//! ## Channels
+//!
+//! MG-6: «Журнал | MCP» — переключатель в начале строки инструментов; канал
+//! «MCP» ([`crate::console_mcp`]) виден, пока GUI-хост MCP запущен или в его
+//! журнале есть записи. Новая запись будит кадр только у канала на экране.
+//!
 //! ## Idle cost
 //!
 //! One atomic load per repaint (`LogRing::revision`). The visible-row window
@@ -35,11 +41,13 @@ use crate::theme::table_theme;
 
 /// Row height that matches the other tables in the shell (same as
 /// [`crate::vtable::VT_ROW_H`]).
-const ROW_H: f32 = 20.0;
+pub(crate) const ROW_H: f32 = 20.0;
 pub(crate) const DEFAULT_POS: [f32; 2] = [80.0, 60.0];
-pub(crate) const DEFAULT_SIZE: [f32; 2] = [720.0, 420.0];
-/// Hard floor — window cannot shrink below this (filters + actions on one row).
-pub(crate) const MIN_SIZE: [f32; 2] = [620.0, 280.0];
+pub(crate) const DEFAULT_SIZE: [f32; 2] = [760.0, 420.0];
+/// Hard floor — window cannot shrink below this (channel switch, filters and
+/// actions on one row; MG-6: the MCP channel adds a second row, metrics and
+/// the details pane).
+pub(crate) const MIN_SIZE: [f32; 2] = [700.0, 300.0];
 /// Hard ceiling — window cannot grow past this.
 pub(crate) const MAX_SIZE: [f32; 2] = [1200.0, 600.0];
 
@@ -72,6 +80,11 @@ pub struct ConsoleState {
     /// Строки таблицы для `filtered_version` (UI-C-24).
     rows: Vec<LogTableRow>,
     rows_version: Option<u64>,
+    /// MG-6: на экране канал «MCP».
+    pub(crate) mcp_channel: bool,
+    pub(crate) mcp: crate::console_mcp::McpConsoleState,
+    /// Счёт записей журнала MCP, уже дописанных автосохранением.
+    autosave_mcp_pushed: u64,
 }
 
 impl Default for ConsoleState {
@@ -90,6 +103,9 @@ impl Default for ConsoleState {
             autosave_failed: false,
             rows: Vec::new(),
             rows_version: None,
+            mcp_channel: false,
+            mcp: crate::console_mcp::McpConsoleState::default(),
+            autosave_mcp_pushed: 0,
         }
     }
 }
@@ -287,7 +303,7 @@ fn write_short_target(target: &str, out: &mut String) {
 /// Palette for the level cell: `fg` is a bright accent (readable), `bg` is a
 /// low-alpha tint that lets the row's normal background show through. Same
 /// hues as the pre-A14 hand-painted badge.
-fn level_palette(level: LogLevel) -> (egui::Color32, egui::Color32) {
+pub(crate) fn level_palette(level: LogLevel) -> (egui::Color32, egui::Color32) {
     use egui::Color32;
     match level {
         LogLevel::Trace => {
@@ -340,11 +356,43 @@ fn log_columns(locale: Locale) -> [ColumnDef; 4] {
     ]
 }
 
-/// Draw the console body (below the shared title strip).
-pub fn show(ui: &mut Ui, tokens: &Tokens, state: &mut ConsoleState, locale: Locale) {
-    let Some(ring) = logs::global_ring() else {
+/// Draw the console body (below the shared title strip). `mcp` — канал
+/// «MCP» (журнал GUI-хоста, MG-6); `true` — изменились настройки MCP
+/// (выключатели канала), их сохраняет `App`.
+pub(crate) fn show(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    state: &mut ConsoleState,
+    locale: Locale,
+    mut mcp: Option<&mut crate::console_mcp::McpChannel<'_>>,
+) -> bool {
+    let mcp_visible = mcp.as_ref().is_some_and(|c| c.visible());
+    if !mcp_visible {
+        state.mcp_channel = false;
+    }
+    let ring = logs::global_ring();
+    if state.mcp_channel
+        && let Some(ch) = mcp.as_deref_mut()
+    {
+        // Канал «Журнал» не на экране — его записи кадр не будят.
+        if let Some(ring) = ring {
+            ring.wake_on_push(false);
+        }
+        return crate::console_mcp::show(
+            ui,
+            tokens,
+            &mut state.mcp,
+            ch,
+            &mut state.mcp_channel,
+            locale,
+        );
+    }
+    if let Some(ch) = mcp.as_deref() {
+        ch.journal.wake_on_record(false);
+    }
+    let Some(ring) = ring else {
         empty_placeholder(ui, tokens, locale);
-        return;
+        return false;
     };
     // UI-C-24: новая запись в кольце сама будит кадр, пока консоль открыта
     // (вместо перерисовки 4 раза в секунду впустую).
@@ -354,7 +402,7 @@ pub fn show(ui: &mut Ui, tokens: &Tokens, state: &mut ConsoleState, locale: Loca
     // (TSV of selected rows); Ctrl+A is not built in — emulate.
     let ctrl_a = ui.ctx().input(|i| i.key_pressed(egui::Key::A) && i.modifiers.command);
 
-    toolbar(ui, tokens, state, ring, locale);
+    toolbar(ui, tokens, state, ring, mcp_visible, locale);
     if let Some(Some(path)) = crate::dialogs::take_one(DLG_EXPORT) {
         export_log(state, path);
     }
@@ -374,7 +422,7 @@ pub fn show(ui: &mut Ui, tokens: &Tokens, state: &mut ConsoleState, locale: Loca
 
     if state.filtered.is_empty() {
         empty_placeholder(ui, tokens, locale);
-        return;
+        return false;
     }
 
     if state.rows_version != Some(state.filtered_version) {
@@ -437,6 +485,7 @@ pub fn show(ui: &mut Ui, tokens: &Tokens, state: &mut ConsoleState, locale: Loca
         &theme,
         &mut state.table,
     );
+    false
 }
 
 fn toolbar(
@@ -444,12 +493,16 @@ fn toolbar(
     tokens: &Tokens,
     state: &mut ConsoleState,
     ring: &logs::LogRing,
+    mcp_visible: bool,
     locale: Locale,
 ) {
     use egui::{Align, Layout};
-    // One horizontal row: filters | spacer | count + actions.
+    // One horizontal row: [channels |] filters | spacer | count + actions.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
+        if mcp_visible {
+            crate::console_mcp::channel_switch(ui, &mut state.mcp_channel, locale);
+        }
         ui.scope(|ui| {
             // Green check mark stroke (egui paints the tick with widget fg_stroke).
             let green = tokens.ok.to_color32();
@@ -580,24 +633,39 @@ impl ConsoleState {
     /// тикал только кадр открытой консоли: при закрытой файл не писался, а
     /// кольцо на 10 000 строк вытесняло записи до того, как их сохранят).
     /// Простой — одна атомарная загрузка ревизии.
-    pub(crate) fn autosave_tick(&mut self, enabled: bool) {
+    ///
+    /// MG-6: записи журнала MCP (`mcp`) — в тот же файл строками `mcp …`,
+    /// каждая один раз (владелец: консоль, не отдельный файл).
+    pub(crate) fn autosave_tick(
+        &mut self,
+        enabled: bool,
+        mcp: Option<&crate::mcp_host::McpJournal>,
+    ) {
         if !enabled {
             self.autosave_path = None;
             self.autosave_written_rev = 0;
+            self.autosave_mcp_pushed = 0;
             self.autosave = None;
             return;
         }
         if let Some(ring) = logs::global_ring() {
-            self.tick_autosave(ring, &logs::default_logs_dir());
+            self.tick_autosave(ring, mcp, &logs::default_logs_dir());
         }
     }
 
-    fn tick_autosave(&mut self, ring: &logs::LogRing, dir: &std::path::Path) {
+    fn tick_autosave(
+        &mut self,
+        ring: &logs::LogRing,
+        mcp: Option<&crate::mcp_host::McpJournal>,
+        dir: &std::path::Path,
+    ) {
         if self.autosave_failed {
             return;
         }
         let rev = ring.revision();
-        if rev == self.autosave_written_rev && self.autosave.is_some() {
+        let mcp_pushed = mcp.map(crate::mcp_host::McpJournal::pushed);
+        let mcp_idle = mcp_pushed.is_none_or(|p| p == self.autosave_mcp_pushed);
+        if rev == self.autosave_written_rev && mcp_idle && self.autosave.is_some() {
             return;
         }
         if self.autosave.as_ref().is_some_and(AutosaveWriter::failed) {
@@ -639,10 +707,27 @@ impl ConsoleState {
             }
         }
         self.autosave_written_rev = now;
+        // Записи MCP — после строк журнала этого тика; каждая один раз.
+        if let Some(journal) = mcp {
+            let (pushed, new) = journal.since(self.autosave_mcp_pushed);
+            if !new.is_empty()
+                && let Some(w) = &self.autosave
+            {
+                let mut chunk = String::new();
+                for r in &new {
+                    chunk.push_str(&crate::console_mcp::autosave_line(r));
+                    chunk.push('\n');
+                }
+                if w.tx.send(chunk).is_err() {
+                    self.autosave_failed = true;
+                }
+            }
+            self.autosave_mcp_pushed = pushed;
+        }
     }
 }
 
-fn format_ts(unix_ms: u64) -> String {
+pub(crate) fn format_ts(unix_ms: u64) -> String {
     let day_ms = 24 * 60 * 60 * 1000;
     let of_day = unix_ms % day_ms;
     let ms = of_day % 1000;
@@ -672,8 +757,8 @@ mod tests {
     #[test]
     fn console_window_sizes() {
         assert_eq!(DEFAULT_POS, [80.0, 60.0]);
-        assert_eq!(DEFAULT_SIZE, [720.0, 420.0]);
-        assert_eq!(MIN_SIZE, [620.0, 280.0]);
+        assert_eq!(DEFAULT_SIZE, [760.0, 420.0]);
+        assert_eq!(MIN_SIZE, [700.0, 300.0]);
         assert_eq!(MAX_SIZE, [1200.0, 600.0]);
         assert_eq!(ROW_H, 20.0);
         assert_eq!(Locale::En.t(Key::ConsoleEmpty), "No log entries yet");
@@ -728,11 +813,11 @@ mod tests {
         };
         ring.push_entry(line(1));
         let mut state = ConsoleState::default();
-        state.tick_autosave(&ring, &dir);
+        state.tick_autosave(&ring, None, &dir);
         ring.push_entry(line(2));
         ring.push_entry(line(3));
-        state.tick_autosave(&ring, &dir);
-        state.tick_autosave(&ring, &dir);
+        state.tick_autosave(&ring, None, &dir);
+        state.tick_autosave(&ring, None, &dir);
         let path = state.autosave_path.clone().expect("autosave file");
         drop(state); // писатель дописывает и закрывает файл
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -748,6 +833,57 @@ mod tests {
         for (l, want) in got.iter().zip(["entry 1", "entry 2", "entry 3"]) {
             assert!(l.ends_with(want), "{l}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// MG-6: записи журнала MCP — в том же файле строками `mcp …`, каждая
+    /// один раз, и при закрытой консоли.
+    #[test]
+    fn autosave_writes_mcp_records_once() {
+        use vect_mcp::journal::Outcome;
+        let dir = std::env::temp_dir().join(format!("vect-ui-autosave-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ring = logs::LogRing::new(100);
+        let journal = crate::mcp_host::McpJournal::new();
+        let rec = crate::mcp_host::journal::tests::record;
+        ring.push_entry(LogEntry {
+            timestamp_unix_ms: 1,
+            level: LogLevel::Info,
+            target: "t".into(),
+            message: "entry 1".into(),
+        });
+        let sink = crate::mcp_host::journal::JournalSink(Arc::new(journal));
+        use vect_mcp::journal::CallSink as _;
+        sink.record(rec("entry", Outcome::Ok, 3));
+        let mut state = ConsoleState::default();
+        state.tick_autosave(&ring, Some(&sink.0), &dir);
+        sink.record(vect_mcp::journal::CallRecord {
+            error: "no such image: img9".into(),
+            ..rec("cfg", Outcome::Invalid, 1)
+        });
+        state.tick_autosave(&ring, Some(&sink.0), &dir);
+        state.tick_autosave(&ring, Some(&sink.0), &dir);
+        sink.0.reset_metrics();
+        state.tick_autosave(&ring, Some(&sink.0), &dir);
+        let path = state.autosave_path.clone().expect("autosave file");
+        drop(state);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let text = loop {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            if text.lines().count() >= 3 || std::time::Instant::now() > deadline {
+                break text;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let mcp: Vec<&str> = text.lines().filter(|l| l.contains(" mcp ")).collect();
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert_eq!(mcp.len(), 2, "{text}");
+        assert!(mcp[0].contains("mcp tool entry ok"), "{}", mcp[0]);
+        assert!(
+            mcp[1].contains("mcp tool cfg invalid") && mcp[1].contains("error=no such image: img9"),
+            "{}",
+            mcp[1]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -859,7 +995,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = ConsoleState::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
-            show(ui, &vect_theme::NXT_DARK, &mut state, Locale::En);
+            show(ui, &vect_theme::NXT_DARK, &mut state, Locale::En, None);
         })
         .drop_without_applying_deltas();
         assert!(state.filtered.is_empty());
@@ -891,7 +1027,7 @@ mod tests {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.set_min_size(size);
                 ui.set_max_size(size);
-                show(ui, &vect_theme::NXT_DARK, &mut state, Locale::Ru);
+                show(ui, &vect_theme::NXT_DARK, &mut state, Locale::Ru, None);
             })
             .drop_without_applying_deltas();
         }

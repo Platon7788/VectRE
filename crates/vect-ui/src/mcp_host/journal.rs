@@ -169,6 +169,9 @@ pub(crate) struct McpJournal {
     /// Растёт на запись, «Очистить» и «Сбросить» — UI перестраивает снимок,
     /// только когда она сменилась.
     revision: AtomicU64,
+    /// Записей с начала — копия `Inner::pushed` для простоя автосохранения
+    /// (одна атомарная загрузка на кадр, без замка).
+    pushed: AtomicU64,
     /// Режим аргументов (`journal_args`): читается на каждом вызове.
     args_full: AtomicBool,
     waker: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -196,6 +199,7 @@ impl McpJournal {
                 },
             ),
             revision: AtomicU64::new(0),
+            pushed: AtomicU64::new(0),
             args_full: AtomicBool::new(false),
             waker: OnceLock::new(),
             wake_enabled: AtomicBool::new(false),
@@ -231,17 +235,22 @@ impl McpJournal {
         self.revision.load(Ordering::Acquire)
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.lock().records.len()
+    /// Записей с начала журнала (ключ [`Self::since`]).
+    pub(crate) fn pushed(&self) -> u64 {
+        self.pushed.load(Ordering::Acquire)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.lock().records.is_empty()
     }
 
-    /// Все записи кольца, по порядку (указатели).
-    pub(crate) fn snapshot(&self) -> Vec<Arc<CallRecord>> {
-        self.lock().records.iter().cloned().collect()
+    /// Все записи кольца, по порядку (указатели), и порядковый номер первой
+    /// из них в журнале (с 1; растёт и через «Очистить») — устойчивый ключ
+    /// строки таблицы: `seq` записи считает каждый запуск хоста заново.
+    pub(crate) fn snapshot(&self) -> (u64, Vec<Arc<CallRecord>>) {
+        let g = self.lock();
+        let first = g.pushed - g.records.len() as u64 + 1;
+        (first, g.records.iter().cloned().collect())
     }
 
     /// Записи, пришедшие после счёта `pushed`, и текущий счёт — одним
@@ -327,6 +336,7 @@ impl McpJournal {
             }
             g.records.push_back(Arc::clone(&rec));
             g.pushed += 1;
+            self.pushed.store(g.pushed, Ordering::Release);
             if let Some(stats) = g.tools.get_mut(&rec.name) {
                 stats.add(&rec, sec);
             } else {
@@ -407,13 +417,14 @@ pub(crate) mod tests {
     #[test]
     fn the_ring_drops_the_oldest_and_bumps_the_revision() {
         let j = McpJournal::new();
-        assert_eq!((j.revision(), j.len()), (0, 0));
+        assert_eq!((j.revision(), j.snapshot().1.len()), (0, 0));
         for i in 0..CAPACITY + 3 {
             j.push(CallRecord { seq: i as u64, ..record("entry", Outcome::Ok, 1) });
         }
-        assert_eq!(j.len(), CAPACITY);
+        assert_eq!(j.snapshot().1.len(), CAPACITY);
         assert_eq!(j.revision(), (CAPACITY + 3) as u64);
-        let snap = j.snapshot();
+        let (first, snap) = j.snapshot();
+        assert_eq!(first, 4, "the ordinal of the oldest kept record");
         assert_eq!(snap.first().map(|r| r.seq), Some(3));
         assert_eq!(snap.last().map(|r| r.seq), Some((CAPACITY + 2) as u64));
         // Метрики считают все вызовы, не только те, что в кольце.

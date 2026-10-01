@@ -16,6 +16,7 @@ mod chrome;
 mod chunk_build;
 mod confirm;
 mod console;
+mod console_mcp;
 mod data_items;
 mod debug_pane;
 mod diag;

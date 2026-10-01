@@ -22,6 +22,7 @@ use crate::i18n::{Key, Locale};
 use crate::listing_doc::{ChunkArrow, DocSection, ListingDoc};
 use crate::listing_pane::PaneOutput;
 use crate::listing_source::{DocSource, XrefCache};
+use crate::mcp_host::HostStatus;
 use crate::nav::{NavAction, NavItem, NavState};
 use crate::navmap::{NavCache, NavKey, NavSection};
 use crate::project_hub::{self, ConfirmOutcome, ExecNext, HubEnv, HubRequest, ProjectModalState};
@@ -628,7 +629,8 @@ impl App {
         self.poll_worker();
         self.agent_tick();
         self.request_missing();
-        self.console_state.autosave_tick(self.settings.application.autosave_logs);
+        self.console_state
+            .autosave_tick(self.settings.application.autosave_logs, Some(&self.agent.journal));
     }
 
     /// One egui frame on the root `Ui`. Returns any chrome action the
@@ -644,7 +646,8 @@ impl App {
         self.agent_tick();
         // LOG-1: строка отчёта о времени — на языке интерфейса.
         crate::perf_log::set_locale(self.locale());
-        self.console_state.autosave_tick(self.settings.application.autosave_logs);
+        self.console_state
+            .autosave_tick(self.settings.application.autosave_logs, Some(&self.agent.journal));
         self.poll_dialogs();
         self.flush_settings(false);
         if self.settings_dirty_at.is_some() {
@@ -730,13 +733,23 @@ impl App {
         // strip the status bar owns (same order as E-NxT MainShell).
         let status_line = self.status_line();
         let locale = self.locale();
+        // MG-6: точка «MCP» — пока GUI-хост слушает; число — вызовов за 60 с.
+        let mcp = matches!(self.agent.status(), HostStatus::Running { .. })
+            .then(|| self.agent.journal.last_minute());
+        let mut open_mcp = false;
         StatusBar {
             version: status_bar::crate_version(),
             status_text: (!status_line.is_empty()).then_some(status_line.as_str()),
             console_open: &mut self.console_open,
+            mcp,
+            open_mcp: &mut open_mcp,
             locale,
         }
         .show(ui, tokens);
+        if open_mcp {
+            self.console_open = true;
+            self.console_state.mcp_channel = true;
+        }
 
         let vis = self.settings.application.nav_visibility;
         let toggle_visible = crate::nav::apply_visibility_mode(&mut self.nav, vis, ui);
@@ -1204,24 +1217,45 @@ impl App {
             self.console_open = !self.console_open;
         }
         if !self.console_open {
-            // Закрытой консоли новые записи кольца кадр не будят.
+            // Закрытой консоли новые записи кольца и журнала MCP кадр не
+            // будят.
             if let Some(ring) = crate::logs::global_ring() {
                 ring.wake_on_push(false);
             }
+            self.agent.journal.wake_on_record(false);
             return;
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        tool_window(
-            "vect_console_v2",
-            locale.t(Key::ConsoleTitle),
-            ICON_TERMINAL,
-            &mut self.console_open,
-            CONSOLE_WINDOW,
-        )
-        .show(&ctx, |ui| {
-            crate::console::show(ui, tokens, &mut self.console_state, locale);
-        });
+        let host = match self.agent.status() {
+            HostStatus::Running { addr } => Some(addr),
+            _ => None,
+        };
+        let mut changed = false;
+        {
+            let mut mcp = crate::console_mcp::McpChannel {
+                journal: &self.agent.journal,
+                host,
+                settings: &mut self.settings.mcp,
+            };
+            let state = &mut self.console_state;
+            tool_window(
+                "vect_console_v2",
+                locale.t(Key::ConsoleTitle),
+                ICON_TERMINAL,
+                &mut self.console_open,
+                CONSOLE_WINDOW,
+            )
+            .show(&ctx, |ui| {
+                changed = crate::console::show(ui, tokens, state, locale, Some(&mut mcp));
+            });
+        }
+        if !self.console_open {
+            self.agent.journal.wake_on_record(false);
+        }
+        if changed {
+            self.save_settings();
+        }
     }
 
     fn consume_tool_hotkeys(&mut self, ui: &Ui) {

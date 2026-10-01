@@ -2,6 +2,8 @@
 //! - version + separator
 //! - free-form status text
 //! - (right-anchored) Console toggle button
+//! - (left of it, MG-6) «MCP» dot with the call count of the last 60 s while
+//!   the GUI MCP host is running; click opens the Console on the MCP channel
 //!
 //! Console click flips [`StatusBar::console_open`]; `App` attaches the
 //! Console tool window to that flag.
@@ -40,6 +42,9 @@ const TEXT_Y_NUDGE: f32 = -1.0;
 /// Fixed size of the console-toggle button (square, icon-only).
 const BTN_SIZE: f32 = 20.0;
 
+/// Радиус точки «MCP».
+const DOT_R: f32 = 3.5;
+
 /// `v{CARGO_PKG_VERSION}` as painted on the left of the bar.
 #[must_use]
 pub fn version_text(version: &str) -> String {
@@ -60,6 +65,11 @@ pub struct StatusBar<'a> {
     /// will open the modal; this task only paints the button and flips
     /// the bool.
     pub console_open: &'a mut bool,
+    /// MG-6: GUI-хост MCP слушает — вызовов за последние 60 с; `None` —
+    /// хост выключен, точки нет.
+    pub mcp: Option<u32>,
+    /// Клик по точке «MCP» — открыть консоль на канале MCP.
+    pub open_mcp: &'a mut bool,
     pub locale: Locale,
 }
 
@@ -104,6 +114,39 @@ impl StatusBar<'_> {
                     *self.console_open = !*self.console_open;
                 }
                 let _ = btn_resp.on_hover_text(self.locale.t(Key::Console));
+
+                if let Some(calls) = self.mcp {
+                    let label = format!("MCP {calls}");
+                    let galley = painter.layout_no_wrap(
+                        label.clone(),
+                        FontId::proportional(FONT_SIZE),
+                        tokens.ink_dim.to_color32(),
+                    );
+                    let w = DOT_R * 2.0 + 5.0 + galley.size().x;
+                    let right = btn_rect.left() - PAD;
+                    let rect = Rect::from_min_max(
+                        pos2(right - w - 4.0, rect.top() + 3.0),
+                        pos2(right + 4.0, rect.bottom() - 3.0),
+                    );
+                    let resp = ui.allocate_rect(rect, Sense::click());
+                    if resp.hovered() {
+                        painter.rect_filled(
+                            rect,
+                            CornerRadius::same(3),
+                            tokens.hair.alpha(140).to_color32(),
+                        );
+                    }
+                    // Зелёная — вызовы за минуту были, приглушённая — тишина.
+                    let dot = if calls > 0 { tokens.ok } else { tokens.muted };
+                    let x0 = right - w;
+                    painter.circle_filled(pos2(x0 + DOT_R, y + 1.0), DOT_R, dot.to_color32());
+                    paint_text(&painter, pos2(x0 + DOT_R * 2.0 + 5.0, y), &label, tokens.ink_dim);
+                    if resp.clicked() {
+                        *self.open_mcp = true;
+                    }
+                    let hint = self.locale.t(Key::McpStatusHint).replace("{n}", &calls.to_string());
+                    let _ = resp.on_hover_text(hint);
+                }
             });
     }
 }
@@ -178,16 +221,22 @@ mod tests {
         let ctx = egui::Context::default();
         egui_material_icons::initialize(&ctx);
         let mut console_open = false;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            StatusBar {
-                version: crate_version(),
-                status_text: None,
-                console_open: &mut console_open,
-                locale: Locale::En,
-            }
-            .show(ui, &vect_theme::NXT_DARK);
-        })
-        .drop_without_applying_deltas();
-        assert!(!console_open);
+        let mut open_mcp = false;
+        // Без хоста и с ним (точка «MCP» с числом вызовов).
+        for mcp in [None, Some(0), Some(42)] {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                StatusBar {
+                    version: crate_version(),
+                    status_text: None,
+                    console_open: &mut console_open,
+                    mcp,
+                    open_mcp: &mut open_mcp,
+                    locale: Locale::En,
+                }
+                .show(ui, &vect_theme::NXT_DARK);
+            })
+            .drop_without_applying_deltas();
+        }
+        assert!(!console_open && !open_mcp);
     }
 }
