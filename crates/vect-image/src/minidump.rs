@@ -23,10 +23,11 @@
 use std::path::Path;
 
 use rdex::facts::{
-    CapturedRegion, CrashSummary, ExceptionRecord, Frame, HandleEntry,
-    HiddenEvidence as RdexHiddenEvidence, HiddenModule, LdrList as RdexLdrList, MemoryTrait,
-    MinidumpLoader, MiscInfo, ModuleInfo, Permission, ProcessArchitecture, ProcessTrait,
-    ProtectionSource, Stretch, VmMemory, iat_range_from_memory, is_cancelled, mapped_headers,
+    CapturedRegion, CrashSummary, DiskImageOutcome, DiskImageRefusal, DumpWithDiskImages,
+    ExceptionRecord, Frame, HandleEntry, HiddenEvidence as RdexHiddenEvidence, HiddenModule,
+    LdrList as RdexLdrList, MemoryTrait, MinidumpLoader, MiscInfo, Permission, ProcessArchitecture,
+    ProcessTrait, ProtectionSource, Stretch, VmMemory, iat_range_from_memory, is_cancelled,
+    mapped_headers,
 };
 
 use crate::cancel::{Cancel, Cancelled};
@@ -191,7 +192,9 @@ const STACK_FRAMES_CAP: usize = 32;
 
 /// Вид памяти с образами модулей с диска: загрузчик rdex и его
 /// `memory_with_disk_images()`, который его заимствует, — одним значением.
-type DiskView<'a> = Box<dyn MemoryTrait + Send + Sync + 'a>;
+/// Тип вида — сам `DumpWithDiskImages` (не `dyn MemoryTrait`): он же
+/// хранит ответ своего единственного поиска по модулю (F15, R27).
+type DiskView<'a> = DumpWithDiskImages<'a>;
 
 self_cell::self_cell!(
     struct DiskBacked {
@@ -241,7 +244,7 @@ impl DumpImage {
     /// а у дампа с модулями без страниц — и образы этих модулей с диска.
     pub(crate) fn memory(&self) -> &dyn MemoryTrait {
         match &self.with_disk {
-            Some(view) => view.borrow_dependent().as_ref(),
+            Some(view) => view.borrow_dependent(),
             None => &*self.memory,
         }
     }
@@ -300,18 +303,38 @@ fn with_disk_images(
     loader: MinidumpLoader<'static>,
     cancel: &Cancel,
 ) -> Result<Vec<HeaderlessModule>, Cancelled> {
-    let headerless: Vec<&Module> =
+    let mut headerless: Vec<&Module> =
         modules.iter().filter(|m| mapped_headers(&*dump.memory, m.base).is_err()).collect();
     if headerless.is_empty() {
         return Ok(Vec::new());
     }
-    let view = DiskBacked::new(loader, |loader| Box::new(loader.memory_with_disk_images()));
+    // Враждебный список модулей может поставить два модуля на одну базу. Вид
+    // rdex держит на базу один слот — первый модуль в порядке списка (R27,
+    // fix round 1) — и ищет файл только для него; так и здесь: устойчивая
+    // сортировка по базе, первый остаётся, о каждом следующем — строка, а не
+    // чужой ответ поиска под его именем и не второй набор секций.
+    headerless.sort_by_key(|m| m.base);
+    let mut kept: Vec<&Module> = Vec::with_capacity(headerless.len());
+    for m in headerless {
+        match kept.last() {
+            Some(first) if first.base == m.base => dump.no_disk_image.push(format!(
+                "module image of {} at {:#x} not read from disk: the dump lists {} at the same \
+                 base first, and only that module's file was searched",
+                file_name_of(&m.name),
+                m.base,
+                first.name
+            )),
+            _ => kept.push(m),
+        }
+    }
+    let headerless = kept;
+    let view = DiskBacked::new(loader, |loader| loader.memory_with_disk_images());
     let mut captured: Vec<(u64, u64)> = sections.iter().map(|s| (s.start, s.end)).collect();
     captured.sort_unstable();
     let mut out = Vec::with_capacity(headerless.len());
     for m in headerless {
         cancel.check()?;
-        let memory = view.borrow_dependent().as_ref();
+        let memory = view.borrow_dependent();
         let from_disk = mapped_headers(memory, m.base).is_ok();
         if from_disk {
             let name = file_name_of(&m.name);
@@ -329,7 +352,7 @@ fn with_disk_images(
             }
         }
         if !from_disk {
-            dump.no_disk_image.push(no_disk_image_line(view.borrow_owner(), m));
+            dump.no_disk_image.push(no_disk_image_line(memory, m));
         }
         out.push(HeaderlessModule { base: m.base, size: m.size, name: m.name.clone(), from_disk });
     }
@@ -350,34 +373,75 @@ fn with_disk_images(
     Ok(out)
 }
 
+/// Сколько путей поиска назвать в строке о модуле без образа; остальные —
+/// числом. Поиск rdex пробует не больше `1 + 2 × MAX_SYMBOL_STORES` путей.
+const SEARCHED_SHOWN: usize = 4;
+
 /// Строка диагностики о модуле без страницы заголовков, которому вид с
-/// образами с диска образа не дал (F26): что ответил поиск rdex
-/// (`module_image_from_disk`). Вид держит «нет образа» и за `Ok(None)`, и за
-/// `Err` (R26.3), а причину не хранит, поэтому поиск повторяется — только
-/// для таких модулей и один раз на модуль. `Err` — отказ rdex его текстом
-/// (файл совпал, но не отображается по базе модуля). Подробности поиска —
-/// где искал, какой файл отверг по TimeDateStamp/SizeOfImage/RSDS
-/// (`PE0070`, `PE0071`, `PE0077`) — даёт только `module_image_from_disk_with`,
-/// а его `DiskImageOptions` нет в фасаде (просьбы R24, R27).
-fn no_disk_image_line(loader: &MinidumpLoader<'static>, m: &Module) -> String {
-    let info = ModuleInfo {
-        name: m.name.clone(),
-        base_address: m.base,
-        size: m.size,
-        path: Some(m.name.clone()),
-    };
-    let why = match loader.module_image_from_disk(&info) {
-        Err(e) => format!("{e:#}"),
-        Ok(None) => format!(
-            "no file on this machine matches the dump's record of {} (the recorded path, \
-             then _NT_SYMBOL_PATH's local stores)",
-            m.name
+/// образами с диска образа не дал: ответ **того же** поиска, которым вид
+/// искал файл модуля (F15, R27 — `disk_image_outcome`; вид ищет модуль один
+/// раз за жизнь, и чтение заголовков в `with_disk_images` его уже сделало).
+/// Второго поиска нет (до F15 его делал `module_image_from_disk`).
+/// `NoFileMatches` — где искал (`PE0070`); `Refused` — отказ rdex его
+/// текстом и кодом, где у отказа есть код (`PE0077` — путь дампа не
+/// открыт по форме, `PE0071` — файл другой сборки), иначе текстом.
+/// `Found` при непрочитанных заголовках и `NotSearchedYet` после чтения
+/// не ожидаются — но если будут, строка говорит это прямо, а не молчит.
+fn no_disk_image_line(view: &DumpWithDiskImages<'_>, m: &Module) -> String {
+    let why = match view.disk_image_outcome(m.base) {
+        Some(DiskImageOutcome::NoFileMatches { searched, stores_not_searched }) => {
+            let mut list = searched
+                .iter()
+                .take(SEARCHED_SHOWN)
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if searched.len() > SEARCHED_SHOWN {
+                list.push_str(&format!(", …and {} more", searched.len() - SEARCHED_SHOWN));
+            }
+            if list.is_empty() {
+                list.push_str("nothing");
+            }
+            let mut line = format!(
+                "no file on this machine matches the dump's record of {} (PE0070; searched: \
+                 {list}",
+                m.name
+            );
+            if *stores_not_searched > 0 {
+                line.push_str(&format!(
+                    "; {stores_not_searched} symbol store(s) past the limit not searched"
+                ));
+            }
+            line.push(')');
+            line
+        }
+        Some(DiskImageOutcome::Refused(refusal)) => match refusal_code(refusal) {
+            Some(code) => format!("{refusal} ({code})"),
+            None => refusal.to_string(),
+        },
+        Some(DiskImageOutcome::Found { path, .. }) => format!(
+            "rdex matched {} to the dump's record, but the dump's view served no headers from it",
+            path.display()
         ),
-        Ok(Some(_)) => "rdex finds its image on disk now, but the dump's view read no headers \
-                        from it when the dump was opened"
-            .to_owned(),
+        Some(DiskImageOutcome::NotSearchedYet) => {
+            "the dump's view has not searched for its file (rdex answered NotSearchedYet)"
+                .to_owned()
+        }
+        Some(other) => format!("rdex answered an outcome VectRE does not know yet: {other:?}"),
+        None => "the dump's view lists no module at this base".to_owned(),
     };
     format!("module image of {} at {:#x} not read from disk: {why}", file_name_of(&m.name), m.base)
+}
+
+/// Код заметки rdex для отказа, у которого он есть (`docs` rdex,
+/// `diagnostics.rs`): путь дампа не открыт по форме — `PE0077`, файл не та
+/// сборка — `PE0071`. Константы кодов не в фасаде, поэтому строками.
+fn refusal_code(refusal: &DiskImageRefusal) -> Option<&'static str> {
+    match refusal {
+        DiskImageRefusal::RecordedPathRefused { .. } => Some("PE0077"),
+        DiskImageRefusal::IdentityMismatch { .. } => Some("PE0071"),
+        _ => None,
+    }
 }
 
 /// Строки диагностики образа о модулях без страницы заголовков: сколько

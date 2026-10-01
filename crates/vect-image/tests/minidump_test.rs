@@ -139,26 +139,27 @@ fn a_minidump_fixture_yields_mapped_bytes_without_copying_the_file() {
     // EXT-1: модуль без страницы заголовков и без файла на диске — строка
     // сводки, не молчание (и не строка на каждую директорию); F26 — и
     // строка о модуле: почему образа с диска нет.
-    assert_eq!(
-        image.diagnostics(),
-        no_image_lines(),
-        "no module header is captured and C:\\app.exe is no file here"
-    );
+    // No module header is captured and C:\app.exe is no file here.
+    assert_no_image_lines(image.diagnostics());
 }
 
 /// Строки диагностики о единственном модуле фикстуры без заголовков и без
-/// файла на этой машине: сводка (EXT-1) и ответ поиска rdex о модуле (F26).
-fn no_image_lines() -> [String; 2] {
-    [
+/// файла на этой машине: сводка (EXT-1) и ответ поиска rdex о модуле — того
+/// же, которым искал вид (F15, R27): где искал, первым — путь из дампа. За
+/// ним — хранилища `_NT_SYMBOL_PATH`, если переменная задана у того, кто
+/// гоняет тест, поэтому хвост списка не сверяется.
+fn assert_no_image_lines(diag: &[String]) {
+    assert_eq!(diag.len(), 2, "{diag:?}");
+    assert_eq!(
+        diag[0],
         "1 module(s) have no page of their headers in the dump and no matching image on this \
          machine (the recorded path, then _NT_SYMBOL_PATH's local stores) — not read: app.exe"
-            .to_owned(),
-        format!(
-            "module image of app.exe at {MODULE_BASE:#x} not read from disk: no file on this \
-             machine matches the dump's record of C:\\app.exe (the recorded path, then \
-             _NT_SYMBOL_PATH's local stores)"
-        ),
-    ]
+    );
+    let head = format!(
+        "module image of app.exe at {MODULE_BASE:#x} not read from disk: no file on this \
+         machine matches the dump's record of C:\\app.exe (PE0070; searched: C:\\app.exe"
+    );
+    assert!(diag[1].starts_with(&head) && diag[1].ends_with(')'), "{}", diag[1]);
 }
 
 #[test]
@@ -555,7 +556,7 @@ fn a_dump_module_without_captured_headers_has_no_import_line() {
     ));
     let image = Image::open_path(&dump.0).expect("rdex must accept this dump");
     assert!(image.imports_slice().is_empty());
-    assert_eq!(image.diagnostics(), no_image_lines());
+    assert_no_image_lines(image.diagnostics());
 }
 
 /// P2c: дескриптор импорта без таблицы имён (`OriginalFirstThunk = 0`, как
@@ -851,6 +852,57 @@ fn a_module_whose_file_does_not_map_at_its_base_says_why() {
     let lines: Vec<&String> = image.diagnostics().iter().filter(|d| d.starts_with(&head)).collect();
     assert_eq!(lines.len(), 1, "{:?}", image.diagnostics());
     assert!(lines[0].contains("cannot be mapped at its base"), "{}", lines[0]);
+}
+
+/// F15 (R27): путь, записанный в дампе, — UNC: rdex не открывает его по
+/// форме (`PE0077`, `\\host\share` открыл бы сетевую шару), и вид держит
+/// этот отказ ответом своего поиска. Строка о модуле — текст отказа с кодом.
+#[test]
+fn a_module_recorded_on_a_unc_path_says_it_was_refused_by_shape() {
+    let base = 0x7ff6_1000_0000u64;
+    let window = [0xCCu8; 0x10];
+    let path = r"\\host\share\far.dll";
+    let dump = DumpFile::write(&minidump_with_modules(
+        &[(base + 0x1000, &window)],
+        &[(base, 0x2000, path)],
+    ));
+    let image = Image::open_path(&dump.0).expect("the dump opens");
+    assert!(!image.dump_meta().expect("a dump").headerless_modules[0].from_disk);
+    let head = format!("module image of far.dll at {base:#x} not read from disk: ");
+    let lines: Vec<&String> = image.diagnostics().iter().filter(|d| d.starts_with(&head)).collect();
+    assert_eq!(lines.len(), 1, "{:?}", image.diagnostics());
+    assert!(lines[0].contains("a UNC path") && lines[0].ends_with("(PE0077)"), "{}", lines[0]);
+}
+
+/// F15 (R27): два модуля на одной базе (враждебный список). Вид rdex держит
+/// на базу один слот — первый в порядке списка — и ищет только его файл;
+/// второй модуль не получает ни чужого ответа поиска, ни своих секций, а
+/// получает строку: базу занял первый.
+#[test]
+fn two_modules_at_one_base_search_only_the_first() {
+    let base = 0x7ff6_2000_0000u64;
+    let window = [0xCCu8; 0x10];
+    let dump = DumpFile::write(&minidump_with_modules(
+        &[(base + 0x1000, &window)],
+        &[(base, 0x2000, r"C:\nowhere\first.dll"), (base, 0x2000, r"C:\nowhere\second.dll")],
+    ));
+    let image = Image::open_path(&dump.0).expect("the dump opens");
+    let headerless = &image.dump_meta().expect("a dump").headerless_modules;
+    assert_eq!(headerless.len(), 1, "{headerless:?}");
+    assert_eq!(headerless[0].name, r"C:\nowhere\first.dll");
+    let diag = image.diagnostics().join("\n");
+    let first = format!(
+        "module image of first.dll at {base:#x} not read from disk: no file on this machine \
+         matches the dump's record of C:\\nowhere\\first.dll (PE0070; searched: \
+         C:\\nowhere\\first.dll"
+    );
+    assert_eq!(diag.matches(&first).count(), 1, "{diag}");
+    let second = format!(
+        "module image of second.dll at {base:#x} not read from disk: the dump lists \
+         C:\\nowhere\\first.dll at the same base first, and only that module's file was searched"
+    );
+    assert_eq!(diag.matches(&second).count(), 1, "{diag}");
+    assert_eq!(diag.matches("module image of second.dll").count(), 1, "{diag}");
 }
 
 /// Полный дамп (заголовки модуля захвачены) диска не касается: вида с

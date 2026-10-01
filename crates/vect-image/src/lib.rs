@@ -49,7 +49,14 @@
 // `Image::diagnostics`, проба GUI — `load_refusal` вместо копии правила
 // загрузчика. Поднят с локального `main` remu64 (139f3a46) до публикации:
 // `refs/facts/published` = 07bfd54b, там ещё 13 (проверено 2026-09-29).
-const _: () = assert!(rdex::facts::FACTS_VERSION == 14);
+// 15 (R27, breaking, F15): `DiskImageOptions` — поля закрыты, только
+// строители (мы его не строим); вид `DumpWithDiskImages` хранит ответ своего
+// одного поиска по модулю (`disk_image_outcome`, `DiskImageOutcome`). Наше:
+// строка о модуле без образа с диска — из этого ответа, второй поиск
+// (`module_image_from_disk`, F26) убран. Поднят с локального `main` remu64
+// (42a5d05d) до публикации: `refs/facts/published` = 22516bdf, там ещё 14
+// (проверено 2026-10-01).
+const _: () = assert!(rdex::facts::FACTS_VERSION == 15);
 
 mod cancel;
 mod directories;
