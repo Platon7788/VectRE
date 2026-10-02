@@ -27,12 +27,17 @@ the invariants each stage protects.
   bar (Loading / Ready / Failed / Suspicious / Packed).
 - **Live project journal** on redb (`.vectre`): renames and comments are
   atomic append-only ops, `Ctrl+S` fires a full function-index snapshot,
-  `Ctrl+R` re-reads the overlay if a peer writer (an MCP tool in another
-  process) changed it. Undo is a single reverse-op away.
-- **MCP server.** 22 read tools mirror `vect-db` queries verbatim (JSON
-  and text one-to-one with the CLI), plus write tools for rename, comment,
-  and byte patch. Tasks stream progress for long calls (`ssa_census`,
-  `census`) and are cancellable per client.
+  a file watcher re-reads the overlay when a peer writer (`vectre-mcp` in
+  another process) changes it (`Ctrl+R` forces it). Undo is a single
+  reverse-op away.
+- **MCP in two hosts.** The read tools mirror `vect-db` queries verbatim
+  (JSON and text one-to-one with the CLI), plus write tools for rename,
+  comment, make-function and byte patch. Tasks stream progress for long
+  calls (`ssa_census`, `census`) and are cancellable per client. The same
+  tool code runs in the standalone `vectre-mcp` and inside the running GUI
+  (`vectre-gui`): there the agent sees the user's tabs and project, reuses
+  the GUI's analysis, its writes appear in the views at once, and `gui_*`
+  tools show the user an address, a highlight or a message.
 - **Oracle-verified lifter.** Every mnemonic VectRE emits is
   differentially checked against a real emulator (`remu64`) on both x86-64
   and x86 in the oracle-mode suites; a mismatch fails the build.
@@ -62,8 +67,8 @@ git clone https://github.com/Platon7788/egui-custom-mods.git
 cargo build --release
 ```
 
-The desktop shell lands at `target/release/vectre.exe`, the MCP server at
-`target/release/vectre-mcp.exe`.
+Three binaries land in `target/release/`: the desktop shell `vect-ui.exe`,
+the CLI `vectre.exe` and the standalone MCP server `vectre-mcp.exe`.
 
 ## Run
 
@@ -78,16 +83,30 @@ The desktop shell lands at `target/release/vectre.exe`, the MCP server at
 - **CLI**: `cargo run --release --bin vectre -- functions <path-to-exe>` —
   prints the discovered function map. `vectre --help` shows every
   subcommand.
-- **MCP server**: `cargo run --release --bin vectre-mcp -- serve --stdio`.
-  Configure your client to spawn `vectre-mcp serve --stdio` and it can
-  `open()` a binary, walk `sections`, `functions`, `disasm`, `ssa`,
-  `high`, `xrefs`, `strings`, `structure`, and write via `rename`,
-  `set_comment`, `patch`. See [docs/mcp.md](docs/mcp.md) for the full tool
-  index.
+- **MCP inside the GUI** (`vectre-gui`): Settings → MCP → «MCP в GUI»
+  (off by default) listens on `http://127.0.0.1:7392/mcp` with a token.
+  «Копировать команду Claude Code» copies the connect command:
+
+  ```
+  claude mcp add --transport http --scope user vectre-gui http://127.0.0.1:7392/mcp --header "Authorization: Bearer <token>"
+  ```
+
+  «Копировать .mcp.json» gives a project file that reads the token from
+  `VECTRE_GUI_TOKEN`. The agent's `images` lists the GUI tabs as `img1`, …;
+  every call is a row in the console's «MCP» channel (`` ` ``) with timing
+  and metrics. The host lives in the single GUI instance; a
+  `--new-instance` window finds the port busy and says so in a toast.
+- **Standalone MCP server**: `cargo run --release --bin vectre-mcp --
+  --listen 127.0.0.1:7391` (HTTP, prints its token) or `vectre-mcp --stdio`
+  for a client that spawns the process. It `open()`s a binary, walks
+  `sections`, `functions`, `disasm`, `ssa`, `high`, `xrefs`, `strings`,
+  `structure`, and writes via `rename`, `set_comment`, `make_function`,
+  `patch`. Both hosts, their tool tables and differences:
+  [docs/mcp.md](docs/mcp.md).
 
 ## Workspace layout
 
-Seventeen crates, each single-responsibility:
+Eighteen crates, each single-responsibility:
 
 | Crate              | Role                                                                 |
 | ------------------ | -------------------------------------------------------------------- |
@@ -105,10 +124,10 @@ Seventeen crates, each single-responsibility:
 | `vect-project`     | `.vectre` on redb: images, function index, rename / comment journal  |
 | `vect-print`       | Text printers used by both CLI and MCP so their outputs match        |
 | `vect-cli`         | `vectre` CLI subcommands                                             |
-| `vect-mcp`         | MCP server, read + write tools, task manager                         |
+| `vect-mcp`         | MCP tools for both hosts (`vectre-mcp`, GUI host), task manager      |
 | `vect-perf`        | Analysis timing report (LOG-1): phase meter, human + `perf v=1` line |
 | `vect-theme`       | Night Rider palette + font install (Noto + system CJK fallback)      |
-| `vect-ui`          | egui shell: nav, listing, graph, hex, xrefs, project hub             |
+| `vect-ui`          | egui shell: listing, graph, hub, MCP host, single instance           |
 
 Plus `xtask/` — housekeeping tools (`functions-audit`, `ghidra` export).
 
@@ -156,15 +175,13 @@ Honest edges, tracked in the change journals under
   startup (macOS and Linux equivalents likewise). Where those files are
   missing, the affected glyphs render as boxes; a bundled subset is on
   the roadmap.
-- **MCP ↔ UI live sync** — a peer MCP writer's changes surface via
-  explicit `Ctrl+R` / toolbar refresh, not a live file watcher. The
-  file watcher is planned; the refresh is the reliable interim.
 
 ## Documentation
 
 - [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept-v2.4.md) — architecture
   and stage roadmap
-- [docs/mcp.md](docs/mcp.md) — MCP protocol reference
+- [docs/mcp.md](docs/mcp.md) — MCP reference: standalone `vectre-mcp` and
+  the GUI host
 - [docs/profiling.md](docs/profiling.md) — profiling: F11 profiler window
   (zones, locks, memory / leaks), `vectre --prof`, external `prof-viewer`
 - [AGENTS.md](AGENTS.md) / [CLAUDE.md](CLAUDE.md) — how AI collaborators

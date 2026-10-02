@@ -5,7 +5,8 @@ picked up by Claude Code / Claude Desktop specifically, so it stays
 short and points there.
 
 ## Stack
-Rust 2024, Salsa 2026, egui 0.36, redb. Two bins: `vectre`, `vectre-mcp`.
+Rust 2024, Salsa 2026, egui 0.36, redb. Three bins: `vect-ui` (GUI, single
+instance, MCP host `vectre-gui`), `vectre` (CLI), `vectre-mcp` (standalone MCP).
 See [README.md](README.md) and [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept-v2.4.md).
 
 ## Build & test
@@ -17,7 +18,7 @@ See [README.md](README.md) and [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept
   workspace root, or `cargo fmt -p <crate>` scoped.
 - Before pushing: run the gate that covers your change
   (`corpus_gate` for discovery, `oracle_mode64/32` for lifter, `mirror_test`
-  for MCP, `structure_gate` / `frame_gate` / `high_gate` for the decomp
+  for MCP, `gui_mirror_test` for the GUI MCP host, `structure_gate` / `frame_gate` / `high_gate` for the decomp
   pipeline).
 - No cloud CI: `cargo xtask check` (fmt check, clippy with tests,
   `clippy-shipped` — lib/bin targets without dev-dependency features, so a

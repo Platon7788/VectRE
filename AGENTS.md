@@ -3,8 +3,12 @@
 ## Stack
 Rust 2024 (edition 2024, rust-toolchain 1.98+). Salsa 2026 for the
 incremental DB, egui 0.36 (`eframe` + wgpu-glow) for the shell, redb
-for the `.vectre` project journal. Two binaries: `vectre` (GUI + CLI)
-and `vectre-mcp` (MCP server). See [README.md](README.md) for the
+for the `.vectre` project journal. Three binaries: `vect-ui` (GUI, one
+instance per installation and user, `--new-instance` for a second window;
+hosts MCP in the GUI — `vectre-gui` on 127.0.0.1:7392), `vectre` (CLI) and
+`vectre-mcp` (standalone MCP server, 127.0.0.1:7391 or `--stdio`); both MCP
+hosts share the tool code of `vect-mcp` ([docs/mcp.md](docs/mcp.md)). See
+[README.md](README.md) for the
 one-page overview and [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept-v2.4.md)
 for the architecture.
 
@@ -22,8 +26,8 @@ for the architecture.
   their own config. Use `cargo fmt --check` at workspace root, or
   `cargo fmt -p <crate>` for one crate.
 - Gate suites (`corpus_gate`, `oracle_mode64/32`, `frame_gate`,
-  `structure_gate`, `high_gate`, `oracle3_gate`, mirror tests in
-  `vect-mcp`) protect specific invariants — run the one that covers
+  `structure_gate`, `high_gate`, `oracle3_gate`, `mirror_test` in
+  `vect-mcp`, `gui_mirror_test` in `vect-ui` for the GUI host) protect specific invariants — run the one that covers
   your change before opening a PR.
 - There is no cloud CI; builds are local. `cargo xtask check` = fmt
   check (members only), clippy (`--all-targets`, then the shipped
