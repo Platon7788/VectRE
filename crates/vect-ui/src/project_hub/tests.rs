@@ -1,3 +1,4 @@
+use super::confirm_dialog::deleted_samples_line;
 use super::*;
 
 fn frame(ctx: &egui::Context, state: &mut ProjectModalState, env: &HubEnv<'_>) -> HubRequest {
