@@ -429,6 +429,11 @@ pub enum Key {
     PaneStrings,
     AutoanalyzePause,
     AutoanalyzeResume,
+    /// UIFIX-1: «Запустить автоанализ» на панели инструментов вкладки.
+    AutoanalyzeStart,
+    AutoanalyzeStartTip,
+    AutoanalyzeStartWaiting,
+    AutoanalyzeStartNoFunctions,
     /// Явное сохранение: кнопка в шапке пула и tooltip'ы.
     SaveNow,
     SaveNoProject,
@@ -913,6 +918,10 @@ impl Key {
         Self::PaneStrings,
         Self::AutoanalyzePause,
         Self::AutoanalyzeResume,
+        Self::AutoanalyzeStart,
+        Self::AutoanalyzeStartTip,
+        Self::AutoanalyzeStartWaiting,
+        Self::AutoanalyzeStartNoFunctions,
         Self::SaveNow,
         Self::SaveNoProject,
         Self::SaveDone,
@@ -1510,11 +1519,11 @@ impl Key {
             Self::ColSection => ("СЕКЦИЯ", "SECTION"),
             Self::SampleOfferTitle => ("Образ открыт", "Sample opened"),
             Self::SampleOfferBody => (
-                "Запустить автоанализ после загрузки функций, чтобы заполнить карту статуса?",
-                "Run autoanalysis after functions load to fill the status map?",
+                "Запустить автоанализ после загрузки функций, чтобы заполнить карту статуса? «Не сейчас» — образ открыт и без него; запустить можно позже кнопкой «Запустить автоанализ» на панели инструментов.",
+                "Run autoanalysis after functions load to fill the status map? «Not now» keeps the sample open without it; start it later with «Run autoanalysis» on the toolbar.",
             ),
-            Self::SampleOfferAuto => ("Автоанализ", "Autoanalyze"),
-            Self::SampleOfferLater => ("Позже", "Later"),
+            Self::SampleOfferAuto => ("Анализировать", "Analyze"),
+            Self::SampleOfferLater => ("Не сейчас", "Not now"),
             Self::SampleOfferLabelFile => ("Файл", "File"),
             Self::SampleOfferLabelKind => ("Тип", "Kind"),
             Self::SampleOfferLabelBits => ("Разрядность", "Bitness"),
@@ -1540,6 +1549,19 @@ impl Key {
             Self::PaneStrings => ("Строки", "Strings"),
             Self::AutoanalyzePause => ("Приостановить автоанализ", "Pause autoanalyze"),
             Self::AutoanalyzeResume => ("Продолжить автоанализ", "Resume autoanalyze"),
+            Self::AutoanalyzeStart => ("Запустить автоанализ", "Run autoanalysis"),
+            Self::AutoanalyzeStartTip => (
+                "Автоанализ этого образа ещё не запускался: снять снимки всех функций и заполнить карту статуса",
+                "Autoanalysis of this sample has not run yet: snapshot every function and fill the status map",
+            ),
+            Self::AutoanalyzeStartWaiting => (
+                "Автоанализ начнётся, как только загрузится список функций",
+                "Autoanalysis starts as soon as the function list is loaded",
+            ),
+            Self::AutoanalyzeStartNoFunctions => (
+                "Список функций не загрузился — анализировать нечего",
+                "The function list failed to load — nothing to analyze",
+            ),
             Self::SaveNow => ("Сохранить сейчас (Ctrl+S)", "Save now (Ctrl+S)"),
             Self::SaveNoProject => {
                 ("Проект не открыт — сохранять некуда", "No project is open — nothing to save to")
@@ -1801,7 +1823,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 430);
+        assert_eq!(Key::ALL.len(), 434);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
