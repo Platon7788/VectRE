@@ -141,7 +141,7 @@ pub(crate) fn show(
 }
 
 /// Адрес, на который указывает ссылка, — для статуса о неудачном переходе.
-fn link_addr(target: LinkTarget) -> u64 {
+pub(crate) fn link_addr(target: LinkTarget) -> u64 {
     match target {
         LinkTarget::Address(a) | LinkTarget::XrefList(a) | LinkTarget::StringLit(a) => a,
         LinkTarget::Symbol(s) => s.0,
@@ -222,7 +222,7 @@ impl App {
     /// `N` в листинге: символ — начало функции → тот же путь, что у диалога
     /// F2 (строка, overlay, снимок, чанки, `.vectre`); метка блока — пока
     /// отказ в статус-строке.
-    fn rename_from_listing(&mut self, image_id: u64, r: SymbolRename) {
+    pub(crate) fn rename_from_listing(&mut self, image_id: u64, r: SymbolRename) {
         let name = r.new.trim().to_string();
         if name.is_empty() || name == r.old.as_str() {
             return;
@@ -307,23 +307,27 @@ impl App {
             return;
         }
         if names_version != self.view.names_version(image_id) {
-            let popup_here = self
-                .tables
-                .get(&image_id)
-                .and_then(|t| t.listing.xref_popup.as_ref())
-                .is_some_and(|p| p.addr == addr);
+            let popup_here = self.tables.get(&image_id).is_some_and(|t| {
+                [&t.listing, &t.c_pane.state]
+                    .iter()
+                    .any(|s| s.xref_popup.as_ref().is_some_and(|p| p.addr == addr))
+            });
             if popup_here {
                 self.request_xrefs(image_id, addr);
             }
             return;
         }
-        if let Some(t) = self.tables.get_mut(&image_id)
-            && let Some(p) = t.listing.xref_popup.as_mut()
-            && p.addr == addr
-        {
-            p.to = to.clone();
-            if !from.is_empty() {
-                p.from = from.clone();
+        // Панель `X` листинга и панели C (RV-H H7) — у каждой своя.
+        if let Some(t) = self.tables.get_mut(&image_id) {
+            for state in [&mut t.listing, &mut t.c_pane.state] {
+                if let Some(p) = state.xref_popup.as_mut()
+                    && p.addr == addr
+                {
+                    p.to = to.clone();
+                    if !from.is_empty() {
+                        p.from = from.clone();
+                    }
+                }
             }
         }
         self.xrefs.entry(image_id).or_default().insert(addr, Xrefs { to, from });

@@ -1,0 +1,274 @@
+//! RV-H H7: панели C (`egui-listing`) и Hex (`egui-hex`) в `App` — без
+//! окна, на стенде `egui-test-rig`: что рисуется, сколько строится, куда
+//! ведут события.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use egui_listing::{Cursor, LinkTarget, ListingEvents, SymbolId, SymbolRename};
+use egui_test_rig::Rig;
+use vect_project::ImageKind;
+
+use super::{App, Phase};
+use crate::view::{CSpan, FunctionRow, FunctionSnapshot, ImageTab, XrefRow};
+
+const ID: u64 = crate::SCRATCH_IMAGE_ID;
+const BASE: u64 = 0x1_4000_0000;
+const F: u64 = BASE + 0x1000;
+const G: u64 = BASE + 0x2000;
+
+fn tab(bits: u32, base: u64) -> ImageTab {
+    ImageTab {
+        image_id: ID,
+        name: "panes.dll".into(),
+        path: PathBuf::from("panes.dll"),
+        kind: ImageKind::Pe,
+        bits,
+        base,
+        entry: None,
+        sha256: [0u8; 32],
+    }
+}
+
+/// C функции `f`: вызов `g`, импорт, `extra` строк присваиваний.
+fn snapshot(extra: u32, partial: bool) -> FunctionSnapshot {
+    let mut c = format!(
+        "panes.dll: 64-bit, decompile of {F:#x} ({})\nvoid f(void) {{\n    g();\n    KERNEL32.dll!Sleep(1);\n",
+        if partial { "partial" } else { "complete" }
+    );
+    for i in 0..extra {
+        c.push_str(&format!("    v{i} = {i};\n"));
+    }
+    c.push_str("}\n");
+    let mut spans =
+        vec![CSpan { line: 2, addrs: vec![F + 4] }, CSpan { line: 3, addrs: vec![F + 0x10] }];
+    spans.extend(
+        (0..extra).map(|i| CSpan { line: i + 4, addrs: vec![F + 0x20 + u64::from(i) * 4] }),
+    );
+    FunctionSnapshot {
+        c,
+        c_header_lines: 1,
+        spans,
+        xrefs_to: vec![XrefRow { addr: G, rva: G - BASE, name: "g".into() }],
+        ..FunctionSnapshot::default()
+    }
+}
+
+fn app_with_c(extra: u32) -> App {
+    let mut app = App::new(|| {});
+    app.phase = Phase::Main;
+    app.analysis_unlocked.insert(ID);
+    app.view.add_scratch(tab(64, BASE));
+    app.view.mark_slot_open(ID);
+    let rows = vec![
+        FunctionRow::folded(F, BASE, Some("f"), None).with_bits(64),
+        FunctionRow::folded(G, BASE, Some("g"), None).with_bits(64),
+    ];
+    app.view.set_functions(ID, rows, None);
+    assert!(app.view.select_function(F - BASE));
+    app.view.set_snapshot(ID, F - BASE, snapshot(extra, false));
+    app
+}
+
+fn c_frame(rig: &Rig, app: &mut App) -> Vec<String> {
+    rig.frame(Vec::new(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| app.c_body(ui, ID));
+    })
+    .texts()
+}
+
+#[test]
+fn the_c_pane_lays_out_only_visible_lines_and_models_a_snapshot_once() {
+    let mut app = app_with_c(20_000);
+    let rig = Rig::new(egui::vec2(900.0, 600.0));
+    let texts = c_frame(&rig, &mut app);
+    assert!(texts.iter().any(|t| t.contains("void f(void) {")), "{texts:?}");
+    assert!(texts.len() < 200, "a window of lines, not 20 000: {} galleys", texts.len());
+    assert!(!texts.iter().any(|t| t.contains("v19999")), "the tail is not laid out");
+    let key = app.tables[&ID].c_pane.model.key;
+    for _ in 0..3 {
+        let _ = c_frame(&rig, &mut app);
+    }
+    assert_eq!(app.tables[&ID].c_pane.model.key, key, "same snapshot — same model");
+    // Перепечатанный снимок (новые имена) — новая модель.
+    app.view.set_snapshot(ID, F - BASE, snapshot(20_000, false));
+    let _ = c_frame(&rig, &mut app);
+    assert_ne!(app.tables[&ID].c_pane.model.key, key);
+}
+
+#[test]
+fn partial_and_truncated_states_show_above_the_text() {
+    let mut app = app_with_c(4);
+    let mut snap = snapshot(4, true);
+    snap.c_truncated =
+        Some(crate::c_view::CTruncated { shown_lines: 7, total_lines: 9, total_bytes: 999 });
+    app.view.set_snapshot(ID, F - BASE, snap);
+    let rig = Rig::new(egui::vec2(900.0, 600.0));
+    let texts = c_frame(&rig, &mut app);
+    let loc = app.locale();
+    assert!(texts.iter().any(|t| t == loc.t(crate::i18n::Key::CPartial)), "{texts:?}");
+    let truncated = format!("{} 7 / 9", loc.t(crate::i18n::Key::CTruncated));
+    assert!(texts.contains(&truncated), "{texts:?}");
+}
+
+#[test]
+fn a_c_line_click_highlights_its_listing_addresses_and_keeps_the_c_line() {
+    let mut app = app_with_c(4);
+    app.on_c_frame(ID, ListingEvents { clicked: Some(0), ..ListingEvents::default() });
+    // Строка 1 тела — `void f(void) {` — без спана: ничего не подсвечено.
+    assert!(app.view.highlighted_listing_addrs().is_empty());
+    app.on_c_frame(ID, ListingEvents { clicked: Some(1), ..ListingEvents::default() });
+    assert_eq!(app.view.highlighted_listing_addrs(), &[F + 4]);
+    assert_eq!(app.tables[&ID].pending_goto, Some(F + 4), "the listing goes to it");
+    assert_eq!(app.tables[&ID].c_pane.skip, Some(F + 4), "and the C line stays");
+}
+
+#[test]
+fn the_listing_cursor_brings_its_c_line_unless_the_c_click_put_it_there() {
+    let mut app = app_with_c(40);
+    let rig = Rig::new(egui::vec2(900.0, 300.0));
+    let _ = c_frame(&rig, &mut app);
+    let at = F + 0x20 + 30 * 4;
+    app.tables.get_mut(&ID).unwrap().listing.cursor = Some(Cursor { line: 0, address: Some(at) });
+    let _ = c_frame(&rig, &mut app);
+    let _ = c_frame(&rig, &mut app);
+    assert_eq!(app.tables[&ID].c_pane.state.cursor_line(), Some(33), "line of v30");
+    // Курсор листинга от клика по строке C — строка C не прыгает.
+    app.tables.get_mut(&ID).unwrap().c_pane.skip = Some(F + 4);
+    app.tables.get_mut(&ID).unwrap().listing.cursor =
+        Some(Cursor { line: 0, address: Some(F + 4) });
+    let _ = c_frame(&rig, &mut app);
+    let _ = c_frame(&rig, &mut app);
+    assert_eq!(app.tables[&ID].c_pane.state.cursor_line(), Some(33));
+    assert_eq!(app.tables[&ID].c_pane.skip, None, "spent");
+}
+
+#[test]
+fn names_in_c_rename_and_lead_to_their_function() {
+    let mut app = app_with_c(4);
+    let rename = SymbolRename {
+        symbol: SymbolId(G),
+        address: Some(F + 4),
+        old: "g".into(),
+        new: "callee".into(),
+    };
+    let names = app.view.names_version(ID);
+    app.on_c_frame(ID, ListingEvents { symbol_renamed: Some(rename), ..ListingEvents::default() });
+    assert_eq!(app.view.row_at_addr(ID, G).map(|r| r.name.as_str()), Some("callee"));
+    assert_ne!(app.view.names_version(ID), names, "the C source version moves with it");
+    app.on_c_frame(
+        ID,
+        ListingEvents { follow_failed: Some(LinkTarget::Address(G)), ..ListingEvents::default() },
+    );
+    assert_eq!(app.view.current_rva(), Some(G - BASE), "the callee is selected");
+    assert_eq!(app.tables[&ID].pending_goto, Some(G));
+}
+
+#[test]
+fn a_comment_from_c_lands_on_the_instruction_of_its_line() {
+    let mut app = app_with_c(4);
+    let v = app.view.comments_version();
+    app.on_c_frame(
+        ID,
+        ListingEvents {
+            comment_edited: Some(egui_listing::CommentEdit {
+                line: 1,
+                address: Some(F + 4),
+                text: "calls g".into(),
+            }),
+            ..ListingEvents::default()
+        },
+    );
+    assert_eq!(app.view.comment(ID, F + 4), Some("calls g"));
+    assert_ne!(app.view.comments_version(), v);
+}
+
+// ── Hex ──────────────────────────────────────────────────────────────────
+
+fn x86_image() -> Arc<vect_image::Image> {
+    let bytes = crate::pe_fixture::x86().build();
+    Arc::new(vect_image::Image::open_bytes(&bytes).expect("fixture opens"))
+}
+
+#[test]
+fn image_bytes_agree_with_the_image_and_jump_holes() {
+    use egui_hex::HexSource;
+    let image = x86_image();
+    let src = crate::hex_pane::ImageBytes::new(Arc::clone(&image));
+    assert_eq!(src.base(), crate::pe_fixture::PREFERRED_BASE_32);
+    let mut b = [0u8; 1];
+    let mut holes = 0;
+    for off in 0..src.len() {
+        let addr = src.base() + off;
+        let n = src.read(off, &mut b);
+        match image.bytes_at(addr, 1) {
+            Some(want) => assert_eq!((n, b[0]), (1, want[0]), "{addr:#x}"),
+            None => {
+                assert_eq!(n, 0, "{addr:#x}: a hole reads nothing, not a zero");
+                holes += 1;
+                if let Some(next) = src.next_readable(off) {
+                    assert!(next > off && image.bytes_at(src.base() + next, 1).is_some());
+                }
+            }
+        }
+    }
+    assert!(src.ranges().windows(2).all(|w| w[0].end < w[1].start), "merged and sorted");
+    assert_eq!(holes == 0, src.ranges().len() <= 1);
+}
+
+#[test]
+fn the_hex_pane_shows_the_image_with_32_bit_addresses_and_follows_the_listing() {
+    let mut app = App::new(|| {});
+    app.phase = Phase::Main;
+    app.analysis_unlocked.insert(ID);
+    app.view.add_scratch(tab(32, crate::pe_fixture::PREFERRED_BASE_32));
+    app.view.mark_slot_open(ID);
+    let rig = Rig::new(egui::vec2(1000.0, 500.0));
+    let frame = |app: &mut App| {
+        rig.frame(Vec::new(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.hex_body(ui));
+        })
+        .texts()
+    };
+    // Слот ещё не открыт — образа нет: состояние, не пустой вид.
+    let texts = frame(&mut app);
+    assert!(texts.iter().any(|t| t == app.locale().t(crate::i18n::Key::StateComputing)));
+    app.slot_images.insert(ID, x86_image());
+    let texts = frame(&mut app);
+    assert!(texts.iter().any(|t| t == "10000000"), "8 digits on x86: {texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("0000000010000000")), "not 16 digits");
+    let at = crate::pe_fixture::PREFERRED_BASE_32 + u64::from(crate::pe_fixture::TEXT_RVA);
+    app.tables.get_mut(&ID).unwrap().listing.cursor = Some(Cursor { line: 0, address: Some(at) });
+    let _ = frame(&mut app);
+    let hex = &app.tables[&ID].hex;
+    let off = at - crate::pe_fixture::PREFERRED_BASE_32;
+    assert_eq!(hex.state.cursor_offset(), off, "the hex cursor follows the listing");
+    assert_eq!(hex.state.linked_offsets(), Some(off..off + 1), "no listing line yet — one byte");
+}
+
+#[test]
+fn hex_from_the_strings_window_selects_the_string_and_keeps_it_under_the_listing() {
+    let mut app = App::new(|| {});
+    app.phase = Phase::Main;
+    app.analysis_unlocked.insert(ID);
+    app.view.add_scratch(tab(32, crate::pe_fixture::PREFERRED_BASE_32));
+    app.view.mark_slot_open(ID);
+    app.slot_images.insert(ID, x86_image());
+    let rig = Rig::new(egui::vec2(1000.0, 500.0));
+    let frame = |app: &mut App| {
+        let _ = rig.frame(Vec::new(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.hex_body(ui));
+        });
+    };
+    let base = crate::pe_fixture::PREFERRED_BASE_32;
+    let at = base + u64::from(crate::pe_fixture::TEXT_RVA) + 0x10;
+    app.tables.entry(ID).or_default().hex.pending = Some(at..at + 6);
+    frame(&mut app);
+    let off = at - base;
+    assert_eq!(app.tables[&ID].hex.state.selection_offsets(), Some(off..off + 6));
+    // Листинг пришёл на тот же адрес — выделение строки не снимается.
+    app.tables.get_mut(&ID).unwrap().listing.cursor = Some(Cursor { line: 0, address: Some(at) });
+    frame(&mut app);
+    assert_eq!(app.tables[&ID].hex.state.selection_offsets(), Some(off..off + 6));
+    assert_eq!(app.tables[&ID].hex.state.cursor_offset(), off);
+}

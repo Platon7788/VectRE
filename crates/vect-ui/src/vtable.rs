@@ -2,13 +2,13 @@
 //! (строки отдают ячейки через [`TableRow`], индекс фильтра/сортировки
 //! кэширует сам виджет), Импорты / Экспорты / Типы — в
 //! [`crate::catalog_rows`]; общие для всех конфиг, поле фильтра и состояние
-//! таблиц образа — здесь. Hex — пока на [`egui_extras::TableBuilder`] до
-//! `egui-hex` владельца. Никогда — по виджету на символ.
+//! таблиц образа — здесь. Hex — `egui-hex`
+//! (`hex_pane.rs`, RV-H H7). Никогда — по виджету на символ.
 
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 
-use egui::{Color32, Margin, Ui};
+use egui::{Margin, Ui};
 use egui_material_icons::icons::ICON_SEARCH;
 use egui_vtable::{Borders, CellStyle, ColumnDef, Selection, TableConfig, TableRow, TableState};
 
@@ -61,49 +61,6 @@ pub fn normalize_filter(raw: &str) -> String {
 /// Высота строки таблиц на `virtual_table`: умолчание `egui-vtable`, как в
 /// демо владельца; шапка виджета той же высоты.
 pub const VT_ROW_H: f32 = 20.0;
-/// Высота строки и заголовка Hex-панели — единственной таблицы ещё на
-/// `TableBuilder` (до `egui-hex` владельца): её прежний ритм.
-pub const ROW_H: f32 = 22.0;
-pub const HEADER_H: f32 = 22.0;
-/// Ширина полосы прокрутки Hex-панели и её отступ от содержимого.
-pub const TABLE_BAR_W: f32 = 8.0;
-pub const TABLE_BAR_INNER: f32 = 2.0;
-
-/// Стиль Hex-панели — единственной таблицы ещё на `TableBuilder` (до
-/// `egui-hex` владельца): без зебры, выбранная строка — акцентная заливка,
-/// hover — мягкая, строки без вертикальных зазоров. Полоса прокрутки — не
-/// плавающая: она забирает свою полосу справа (`ScrollStyle::floating =
-/// false`), а не ложится поверх последней колонки; `TableBuilder` вычитает
-/// её ширину из доступной всегда, так что без полосы справа остаётся пустая
-/// полоска той же ширины.
-///
-/// Радиус захвата рёбер — обратно к умолчанию egui: каркас ставит его в
-/// ширину зазора сплиттеров (10), а `egui_extras` тем же полем расширяет
-/// ручки колонок (`table.rs`: `line_rect.expand(resize_grab_radius_side)`) —
-/// 20 px мёртвой полосы на каждой границе колонок съедали клик по строке.
-/// Стиль у `Ui` copy-on-write: панели-сплиттеры читают стиль родителя и
-/// остаются при своих 10.
-pub fn table_style(ui: &mut Ui) {
-    ui.style_mut().interaction.resize_grab_radius_side =
-        egui::style::Interaction::default().resize_grab_radius_side;
-    let v = ui.visuals_mut();
-    v.selection.bg_fill = Color32::from_rgba_unmultiplied(
-        crate::theme::accent().r(),
-        crate::theme::accent().g(),
-        crate::theme::accent().b(),
-        70,
-    );
-    v.selection.stroke = egui::Stroke::NONE;
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
-    v.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-    v.widgets.active.bg_stroke = egui::Stroke::NONE;
-    let sp = ui.spacing_mut();
-    sp.item_spacing.y = 0.0;
-    sp.scroll.floating = false;
-    sp.scroll.bar_width = TABLE_BAR_W;
-    sp.scroll.bar_inner_margin = TABLE_BAR_INNER;
-    sp.scroll.bar_outer_margin = 0.0;
-}
 
 /// Колонки Функций: Имя | Старт (Длина снята владельцем в A11 — «от неё
 /// особо толку нет»; сегмента в таблице нет с A8).
@@ -399,6 +356,11 @@ pub struct ImageTables {
     /// не внутри виджета: вкладка может быть не текущей, а тесты проверяют
     /// запрос, не дожидаясь отрисовки.
     pub pending_goto: Option<u64>,
+    /// RV-H H7: панель C образа (`egui-listing` над текстом снимка):
+    /// состояние виджета, модель текущего снимка, синхронизация с листингом.
+    pub c_pane: crate::c_view::CPane,
+    /// RV-H H7: hex-панель образа (`egui-hex` над байтами образа).
+    pub hex: crate::hex_pane::HexPane,
 }
 
 /// Ключ кэша построенного графа (RV-H H3, находка 17). `func` — функция:
@@ -452,6 +414,8 @@ impl Default for ImageTables {
             listing: egui_listing::ListingState::new(),
             synced_cursor: None,
             pending_goto: None,
+            c_pane: crate::c_view::CPane::default(),
+            hex: crate::hex_pane::HexPane::default(),
         }
     }
 }
@@ -621,13 +585,10 @@ mod tests {
     }
 
     #[test]
-    fn virtual_tables_have_their_own_row_height_and_the_hex_pane_keeps_its_rhythm() {
-        // Все таблицы на `virtual_table` — 20 px (умолчание `egui-vtable`);
-        // Hex до `egui-hex` — прежние 22 px под заголовком той же высоты.
+    fn virtual_tables_have_their_own_row_height() {
+        // Все таблицы на `virtual_table` — 20 px (умолчание `egui-vtable`).
         assert_eq!(table_config().row_h, VT_ROW_H);
         assert_eq!(VT_ROW_H, 20.0);
-        assert_eq!(ROW_H, 22.0);
-        assert_eq!(HEADER_H, ROW_H);
     }
 
     #[test]
@@ -682,23 +643,6 @@ mod tests {
             icons[0]
         );
         assert_eq!(counts, 0, "no `shown / total` in the bar");
-    }
-
-    #[test]
-    fn table_style_puts_the_column_handle_grab_radius_back_to_the_egui_default() {
-        // Каркас держит 10 для сплиттеров; ручкам колонок — умолчание egui,
-        // и только в этом `Ui` (стиль copy-on-write), не у родителя.
-        let ctx = egui::Context::default();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            ui.style_mut().interaction.resize_grab_radius_side = 10.0;
-            let radius = ui.scope(|ui| {
-                table_style(ui);
-                ui.style().interaction.resize_grab_radius_side
-            });
-            assert_eq!(radius.inner, egui::style::Interaction::default().resize_grab_radius_side);
-            assert_eq!(ui.style().interaction.resize_grab_radius_side, 10.0, "parent keeps 10");
-        })
-        .drop_without_applying_deltas();
     }
 
     #[test]

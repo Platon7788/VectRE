@@ -37,6 +37,8 @@ egui-window = { path = "../egui-custom-mods/egui-window" }
 egui-modal  = { path = "../egui-custom-mods/egui-modal" }
 egui-listing = { path = "../egui-custom-mods/egui-listing" }
 egui-tabs    = { path = "../egui-custom-mods/egui-tabs" }
+# RV-H H7: hex-панель образа (источник с дырками, регионы секций, goto).
+egui-hex     = { path = "../egui-custom-mods/egui-hex" }
 # Слоённая раскладка + ортогональный роутинг: CFG (payload=addr блока,
 # body — строки листинга) и Flow xrefs (центр = функция, соседи слева/справа).
 # Фича `listing` — мост egui-listing → тело узла (`Body::push_listing_line`,
@@ -50,7 +52,7 @@ egui-graph = { path = "../egui-custom-mods/egui-graph", features = ["listing"] }
 # тянуть паки, которых у нас нет в переключателе, но оставляем `canvas`
 # (тайлинговый фон) и `widgets` (мосты в `hex`/`listing`/`graph`/`vtable`/
 # `tabs`). Реестр `by_id/default_pack/for_theme` работает и с одним паком.
-egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "listing", "vtable", "graph", "tabs", "modal", "window", "prof"] }
+egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "hex", "listing", "vtable", "graph", "tabs", "modal", "window", "prof"] }
 egui-theme-night-rider = { path = "../egui-custom-mods/Theme/NightRider" }
 egui-theme = { path = "../egui-custom-mods/Theme/egui-theme" }
 # Headless-стенд тестов виджетов (кадры с синтетическим вводом, разбор
@@ -91,7 +93,6 @@ raw-window-handle = "0.6.2"
 # Features are selected per crate; nothing here subclasses HWND.
 windows-sys = "0.61"
 egui_tiles = { version = "=0.17.1", default-features = false }
-egui_extras = { version = "=0.36.2", features = ["syntect"] }
 # Material Symbols glyphs for the nav rail and status-bar Console button.
 # 0.8 targets egui 0.36, same pin as E-NxT. Default feature `filled`.
 egui_material_icons = "0.8"
@@ -138,6 +139,8 @@ foldhash   = "0.2"
 # STR-UI: фильтр окна «Строки» (подстрока и регулярное выражение). Уже в
 # графе через `regex-automata` / `regex-syntax`.
 regex      = "1.12"
+# Строки хуков `egui-hex` (`HexView::resolve_pointer`) — тот же `0.3`, что у крейта.
+smol_str   = "0.3"
 smallvec   = "1.16"
 # Единственный крейт, которому salsa виден, — `vect-db` (спек A4 §5.3).
 salsa      = "0.28.5"

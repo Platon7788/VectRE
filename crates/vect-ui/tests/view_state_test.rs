@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use vect_project::ImageKind;
 use vect_ui::{
-    CSpan, CfgBlock, CfgEdgeKind, ExportRow, FunctionRow, FunctionSnapshot, HexRow, ImageTab,
-    ImportRow, ListingInsn, LoadState, LocalTypeKind, SearchHit, TypeRow, ViewState, ViewStatus,
-    XrefRow, layout_cfg, parse_import_ref, rva_of,
+    CSpan, CfgBlock, CfgEdgeKind, ExportRow, FunctionRow, FunctionSnapshot, ImageTab, ImportRow,
+    ListingInsn, LoadState, LocalTypeKind, SearchHit, TypeRow, ViewState, ViewStatus, XrefRow,
+    layout_cfg, parse_import_ref, rva_of,
 };
 
 fn tab(id: u64, name: &str, base: u64) -> ImageTab {
@@ -166,13 +166,14 @@ fn snap_with_spans(spans: Vec<CSpan>) -> FunctionSnapshot {
         c: "#include\nint sub() {\n    return a0;\n}\n".into(),
         c_header_lines: 0,
         spans,
-        hex_rows: Vec::new(),
+        c_truncated: None,
         cfg: Vec::new(),
         cfg_entry: None,
         xrefs_from: Vec::new(),
         xrefs_to: Vec::new(),
         suspicious_kinds: 0,
         names_version: 0,
+        seq: 0,
     }
 }
 
@@ -565,19 +566,6 @@ fn catalog_is_per_image_and_a_new_scratch_tab_has_none_yet() {
     assert!(view.current_imports().is_none());
     assert!(view.needs_catalog_load(2));
     assert_eq!(view.catalog_version(2), 0, "per image");
-}
-
-#[test]
-fn hex_row_covers_function_bytes() {
-    let row = HexRow {
-        addr: 0x1400_1000,
-        n: 8,
-        hex: "48 83 EC 28 E8 37 02 00".into(),
-        ascii: "H..(7...".into(),
-    };
-    assert_eq!(row.n, 8);
-    assert!(row.ascii.chars().any(|c| c == 'H'));
-    assert!(row.hex.contains("48"));
 }
 
 #[test]

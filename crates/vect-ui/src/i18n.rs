@@ -148,6 +148,10 @@ pub enum Key {
     PaneListing,
     PaneGraph,
     PaneC,
+    /// RV-H H7: полоса панели C — `done = false` печати.
+    CPartial,
+    /// RV-H H7: полоса панели C — предел печати (за ней — «N из M»).
+    CTruncated,
     PaneHex,
     LibraryProject,
     SymbolsHeader,
@@ -631,6 +635,8 @@ impl Key {
         Self::PaneListing,
         Self::PaneGraph,
         Self::PaneC,
+        Self::CPartial,
+        Self::CTruncated,
         Self::PaneHex,
         Self::LibraryProject,
         Self::SymbolsHeader,
@@ -1081,6 +1087,14 @@ impl Key {
             Self::PaneListing => ("Листинг", "Listing"),
             Self::PaneGraph => ("Граф", "Graph"),
             Self::PaneC => ("C", "C"),
+            Self::CPartial => (
+                "частично: разбор не дошёл до конца функции (done = false)",
+                "partial: decompilation stopped before the end of the function (done = false)",
+            ),
+            Self::CTruncated => (
+                "обрезано пределом печати, строк показано",
+                "truncated by the print limit, lines shown",
+            ),
             Self::PaneHex => ("Hex", "Hex"),
             Self::LibraryProject => ("ПРОЕКТ", "PROJECT"),
             Self::SymbolsHeader => ("Функции", "Functions"),
@@ -1787,7 +1801,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 428);
+        assert_eq!(Key::ALL.len(), 430);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

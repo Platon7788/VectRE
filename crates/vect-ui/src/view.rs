@@ -246,15 +246,6 @@ pub struct XrefRow {
     pub name: String,
 }
 
-/// Строка hex-таблицы текущей функции: 16 байт, `addr │ hex │ ascii`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct HexRow {
-    pub addr: u64,
-    pub n: u8,
-    pub hex: String,
-    pub ascii: String,
-}
-
 /// Находка поиска: адрес, вид, секция, полный текст, содержащая функция
 /// (RVA), если есть. Строка таблицы окна поиска
 /// ([`crate::search_window`]).
@@ -414,7 +405,9 @@ pub struct FunctionSnapshot {
     /// Сколько ведущих строк в `c` не входят в `Decompiled.text` (заголовок CLI).
     pub c_header_lines: u32,
     pub spans: Vec<CSpan>,
-    pub hex_rows: Vec<HexRow>,
+    /// RV-H H7: печать C обрезана пределом [`crate::c_view::C_PRINT_MAX_BYTES`]
+    /// (сколько строк показано и было); `None` — целиком.
+    pub c_truncated: Option<crate::c_view::CTruncated>,
     pub cfg: Vec<CfgBlock>,
     pub cfg_entry: Option<u32>,
     pub xrefs_from: Vec<XrefRow>,
@@ -433,6 +426,10 @@ pub struct FunctionSnapshot {
     /// со старой версией показывается, пока не придёт перепечатанный
     /// ([`ViewState::needs_snapshot`]); кэши графов ключуются ею.
     pub names_version: u64,
+    /// RV-H H7: номер снимка — растёт на каждый [`ViewState::set_snapshot`]
+    /// (ставит он сам). Ключ модели панели C: снимок той же функции,
+    /// перепечатанный с новыми именами, — новая модель.
+    pub seq: u64,
 }
 
 /// Битовая позиция диагностики Stage G в
@@ -561,6 +558,11 @@ pub struct ViewState {
     slot_open: HashSet<u64>,
     highlighted_listing_addrs: Vec<u64>,
     highlighted_c_lines: Vec<u32>,
+    /// RV-H H7: последний номер снимка ([`FunctionSnapshot::seq`]).
+    snapshot_seq: u64,
+    /// RV-H H7: версия комментариев всех образов — растёт на каждое
+    /// изменение карты; входит в версию источника панели C.
+    comments_version: u64,
     /// MG-5: подсветка агента (`gui_highlight`) по образу — своя у каждой
     /// вкладки (фоновая не теряет её), клик пользователя её не снимает;
     /// рисуется отметкой в поле листинга (`DocSource::line_mark`).
@@ -738,6 +740,9 @@ impl ViewState {
             if !old_pending.range(range.clone()).eq(self.pending_comments.range(range)) {
                 changed.insert(id);
             }
+        }
+        if !changed.is_empty() {
+            self.touch_comments();
         }
         changed
     }
@@ -940,6 +945,7 @@ impl ViewState {
         self.overlay.retain(|&(id, _), _| id != image_id);
         self.comments.remove(&image_id);
         self.pending_comments.retain(|&(id, _), _| id != image_id);
+        self.touch_comments();
     }
 
     /// Переставить `images` в порядок, заданный `image_id`-ами: то, что
@@ -970,6 +976,7 @@ impl ViewState {
         if is_scratch(image_id) {
             self.drop_image_annotations(image_id);
         } else if let Some(map) = self.comments.remove(&image_id) {
+            self.touch_comments();
             let base = base.unwrap_or(0);
             for (va, text) in map.iter() {
                 self.pending_comments.insert((image_id, rva_of(*va, base)), text.clone());
@@ -1007,7 +1014,26 @@ impl ViewState {
         if map.is_empty() {
             self.comments.remove(&image_id);
         }
+        if changed {
+            self.touch_comments();
+        }
         changed
+    }
+
+    /// RV-H H7: версия комментариев (см. поле).
+    #[must_use]
+    pub fn comments_version(&self) -> u64 {
+        self.comments_version
+    }
+
+    fn touch_comments(&mut self) {
+        self.comments_version = self.comments_version.wrapping_add(1);
+    }
+
+    /// RV-H H7: комментарии образа по VA (панель C — без клона `Arc`).
+    #[must_use]
+    pub fn comments_map(&self, image_id: u64) -> Option<&BTreeMap<u64, String>> {
+        self.comments.get(&image_id).map(|m| &**m)
     }
 
     pub fn comment(&self, image_id: u64, addr: u64) -> Option<&str> {
@@ -1873,7 +1899,9 @@ impl ViewState {
     /// [`SNAPSHOTS_LIGHT_CAP`] передний элемент удаляется из
     /// [`Self::snapshots`]. Full snapshot из LRU выкидывается: у него
     /// приоритет — не эвиктим то, что пользователь только что открыл.
-    pub fn set_snapshot(&mut self, image_id: u64, rva: u64, snap: FunctionSnapshot) {
+    pub fn set_snapshot(&mut self, image_id: u64, rva: u64, mut snap: FunctionSnapshot) {
+        self.snapshot_seq = self.snapshot_seq.wrapping_add(1);
+        snap.seq = self.snapshot_seq;
         if !snap.light {
             self.full_upgrade_pending.remove(&(image_id, rva));
         }
