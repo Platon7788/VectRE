@@ -1029,7 +1029,8 @@ mod tests {
         for line in &lines[1..] {
             assert_eq!(line.split('\t').count(), 16, "{line}");
         }
-        assert!(lines[2].contains("0x10 is not code\tin a.exe"), "tabs escaped: {}", lines[2]);
+        // Таб внутри поля — `\t` текстом, иначе он сдвинул бы колонки.
+        assert!(lines[2].contains("0x10 is not code\\tin a.exe"), "tabs escaped: {}", lines[2]);
         assert!(lines[3].contains("\tsub_401000\tparse_header\t"), "{}", lines[3]);
         assert!(lines[3].contains("\t5.000\t2.000\t"), "wall and queue: {}", lines[3]);
     }
@@ -1068,7 +1069,8 @@ mod tests {
     fn paints_at_min_and_wide_sizes_without_a_window() {
         let j = journal_with_calls();
         let mut settings = crate::settings::model::McpSettings::default();
-        let mut state = ConsoleState { mcp_channel: true, ..ConsoleState::default() };
+        let mut state = ConsoleState::default();
+        state.mcp_channel = true;
         state.mcp.metrics_open = true;
         let ctx = egui::Context::default();
         for size in [egui::vec2(MIN_SIZE[0], MIN_SIZE[1]), egui::vec2(1100.0, 560.0)] {
@@ -1104,7 +1106,8 @@ mod tests {
     fn the_channel_hides_without_a_host_and_records() {
         let j = McpJournal::new();
         let mut settings = crate::settings::model::McpSettings::default();
-        let mut state = ConsoleState { mcp_channel: true, ..ConsoleState::default() };
+        let mut state = ConsoleState::default();
+        state.mcp_channel = true;
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let mut ch = McpChannel { journal: &j, host: None, settings: &mut settings };
