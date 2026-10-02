@@ -271,7 +271,7 @@ impl FunctionRow {
         // `u32::MAX` только 64-битный образ.
         let bits = if addr.max(image_base) > u64::from(u32::MAX) { 64 } else { 32 };
         let plain = folded_function_name(addr, None, plain, None, None);
-        let (name, unnamed) = match overlay.filter(|s| !s.is_empty()) {
+        let (name, unnamed) = match overlay.map(str::trim).filter(|s| !s.is_empty()) {
             Some(own) => (own.to_owned(), Some(plain)),
             None => (plain, None),
         };
@@ -280,8 +280,10 @@ impl FunctionRow {
 
     /// Имя overlay поверх имени без него (см. [`Self::unnamed`]); `None` —
     /// overlay снят.
+    /// Пустое (после `trim`) имя — тоже «снят»: пустого имени строка не
+    /// показывает никогда (F27).
     fn set_overlay(&mut self, overlay: Option<&str>) {
-        match overlay {
+        match overlay.map(str::trim).filter(|s| !s.is_empty()) {
             Some(own) => {
                 if self.unnamed.is_none() {
                     self.unnamed = Some(std::mem::take(&mut self.name));
@@ -653,7 +655,8 @@ impl ViewState {
     /// их не заменяет (прежде reload стирал их), а scratch-строки снимка
     /// (сироты старых сборок) не принимаются.
     pub fn replace_overlay(&mut self, mut overlay: BTreeMap<(u64, u64), String>) -> BTreeSet<u64> {
-        overlay.retain(|&(id, _), _| !is_scratch(id));
+        // F27: пустое имя — снятое имя, не overlay: в карте его не держим.
+        overlay.retain(|&(id, _), name| !is_scratch(id) && !name.trim().is_empty());
         overlay.extend(
             self.overlay
                 .iter()
@@ -1163,8 +1166,12 @@ impl ViewState {
     }
 
     /// Overlay: ключ `(image_id, rva)`. Имя — value.
+    /// Пустое (после `trim`) имя — не overlay (F27): не кладётся.
     pub fn set_overlay_name(&mut self, image_id: u64, rva: u64, name: impl Into<String>) {
-        self.overlay.insert((image_id, rva), name.into());
+        let name = name.into();
+        if !name.trim().is_empty() {
+            self.overlay.insert((image_id, rva), name);
+        }
     }
 
     /// Переименовать функцию: строка списка и overlay `(image_id, rva)`.
@@ -1181,7 +1188,12 @@ impl ViewState {
             return false;
         };
         row.set_overlay(Some(name));
-        self.overlay.insert((image_id, rva), name.to_string());
+        // F27: пустое имя снимает overlay (строка — к имени без него).
+        if name.trim().is_empty() {
+            self.overlay.remove(&(image_id, rva));
+        } else {
+            self.overlay.insert((image_id, rva), name.to_string());
+        }
         self.touch_image_map(image_id);
         self.touch_functions(image_id);
         true
@@ -2726,6 +2738,14 @@ mod tests {
         assert_eq!(names(&v), ["CreateFileW", "again"]);
         v.replace_overlay(BTreeMap::new());
         assert_eq!(names(&v), ["CreateFileW", "pdb_name"]);
+        // F27: an empty name anywhere is «no overlay», never an empty row.
+        v.replace_overlay([((1, 0x2000), "again".to_owned())].into());
+        v.replace_overlay([((1, 0x2000), " ".to_owned())].into());
+        assert_eq!(names(&v), ["CreateFileW", "pdb_name"]);
+        v.set_overlay_name(1, 0x1000, "");
+        assert!(v.rename_function(1, 0x2000, "x") && v.rename_function(1, 0x2000, ""));
+        assert_eq!(names(&v), ["CreateFileW", "pdb_name"]);
+        assert!(v.overlay_of_image(1).is_empty());
     }
 
     /// MG-4: an agent names (or un-names) a function before its row arrived —

@@ -4719,8 +4719,14 @@ impl App {
         mut overlay: BTreeMap<(u64, u64), String>,
         mut comments: BTreeMap<(u64, u64), String>,
     ) {
+        // F27: неподтверждённое снятие имени — «overlay нет», не overlay `""`
+        // (строка показала бы пустое имя до следующего reload).
         for u in &self.unacked_renames {
-            overlay.insert((u.image_id, u.rva), u.text.clone());
+            if u.text.trim().is_empty() {
+                overlay.remove(&(u.image_id, u.rva));
+            } else {
+                overlay.insert((u.image_id, u.rva), u.text.clone());
+            }
         }
         for u in &self.unacked_comments {
             if u.text.trim().is_empty() {
@@ -7423,6 +7429,33 @@ mod tests {
         let other = std::env::temp_dir().join("vect-ui-h3-other.vectre");
         app.handle_msg(opened_project(&other, BTreeMap::new()));
         assert!(app.unacked_renames.is_empty() && app.unacked_comments.is_empty());
+    }
+
+    /// F27: a reload (the watcher, after an earlier write) that lands while
+    /// an unname is still unacked keeps the name removed — the guard of an
+    /// empty name is «no overlay», not an overlay `""` (the agent's
+    /// `rename name=""` showed an empty Functions row until the next reload).
+    #[test]
+    fn a_reload_during_an_unacked_unname_shows_the_name_without_overlay() {
+        let mut app = app_with_project_image();
+        let path = app.view.project_path().unwrap().to_path_buf();
+        let addr = 0x1400_3000;
+        let plain = app.view.row_at_addr(1, addr).unwrap().name.clone();
+        app.apply_rename(1, 0x3000, "mine".into());
+        let named = app.unacked_renames[0].ticket;
+        app.handle_msg(Msg::Renamed { image_id: 1, rva: 0x3000, result: Ok(()), ticket: named });
+        app.apply_rename(1, 0x3000, String::new());
+        assert_eq!(app.view.row_at_addr(1, addr).unwrap().name, plain);
+        // Read before the unname reached the disk: the old name is there.
+        app.handle_msg(Msg::ProjectOverlayReloaded {
+            path,
+            overlay: BTreeMap::from([((1, 0x3000), "mine".to_owned())]),
+            comments: BTreeMap::new(),
+            user_functions: BTreeMap::new(),
+        });
+        assert_eq!(app.view.row_at_addr(1, addr).unwrap().name, plain, "never an empty name");
+        assert_eq!(app.view.overlay_name(1, 0x3000), None);
+        assert!(!app.view.overlay_of_image(1).contains_key(&0x3000), "nor to the worker");
     }
 
     /// RV-H H3 (8): a scratch tab next to an open project keeps its names
