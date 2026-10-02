@@ -4,6 +4,8 @@ use super::*;
 use crate::console::{ConsoleState, MIN_SIZE};
 use crate::mcp_host::journal::JournalSink;
 use crate::mcp_host::journal::tests::record;
+use rows::fmt_bytes;
+use rows::fmt_ms;
 
 fn journal_with_calls() -> Arc<McpJournal> {
     let sink = JournalSink(Arc::new(McpJournal::new()));
