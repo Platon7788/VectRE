@@ -26,7 +26,7 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, bail, ensure};
-use proc_macro2::{Group, Literal, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, Literal, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::{Attribute, ImplItem, Item, Visibility};
 
@@ -199,16 +199,31 @@ fn key_of(kind: &str, scope: &str, name: &str, cfg: &[String]) -> String {
     k
 }
 
-/// Токены элемента строкой. Путь `include_str!`/`include_bytes!`/`include!`
-/// отсчитывается от файла, где стоит вызов, — он заменяется путём от корня
-/// репозитория: тест с фикстурой, переехавший из `foo.rs` в `foo/tests.rs`
-/// (`"../x"` → `"../../x"`), остаётся тем же элементом.
+/// Токены элемента строкой, без следов rustfmt и места файла:
+/// - путь `include_str!`/`include_bytes!`/`include!` отсчитывается от файла,
+///   где стоит вызов, — он заменяется путём от корня репозитория: тест с
+///   фикстурой, переехавший из `foo.rs` в `foo/tests.rs` (`"../x"` →
+///   `"../../x"`), остаётся тем же элементом;
+/// - висячая запятая списка (`f(a, b,)`, `<T,>`, `where T: X, {`)
+///   опускается: rustfmt ставит её сам, когда после смены отступа строка
+///   переносится. Запятая кортежа из одного элемента (`(x,)`) остаётся.
 fn tokens(item: &impl ToTokens, file: &str) -> String {
     let dir = file.rsplit_once('/').map_or("", |(d, _)| d);
-    resolve_includes(item.to_token_stream(), dir).to_string()
+    normalize(item.to_token_stream(), dir, false).to_string()
 }
 
-fn resolve_includes(ts: TokenStream, dir: &str) -> TokenStream {
+/// Слова, после которых `( … )` — не список аргументов/параметров, а
+/// выражение или образец (там `(x,)` — кортеж).
+const NOT_A_CALLEE: &[&str] =
+    &["let", "return", "in", "match", "if", "while", "for", "mut", "ref", "move", "else", "break"];
+
+fn is_comma(t: &TokenTree) -> bool {
+    matches!(t, TokenTree::Punct(p) if p.as_char() == ',')
+}
+
+/// `may_be_tuple` — группа `( … )` не после имени: одна висячая запятая в
+/// ней делает кортеж и остаётся.
+fn normalize(ts: TokenStream, dir: &str, may_be_tuple: bool) -> TokenStream {
     let mut out: Vec<TokenTree> = Vec::new();
     for tt in ts {
         let tt = match tt {
@@ -221,10 +236,16 @@ fn resolve_includes(ts: TokenStream, dir: &str) -> TokenStream {
                                 .iter()
                                 .any(|n| id == n)
                 );
+                let after_name = match out.last() {
+                    Some(TokenTree::Ident(id)) => !NOT_A_CALLEE.iter().any(|k| id == k),
+                    Some(TokenTree::Punct(p)) => p.as_char() == '>',
+                    _ => false,
+                };
                 let inner = if after_include {
                     resolve_literal(g.stream(), dir)
                 } else {
-                    resolve_includes(g.stream(), dir)
+                    let tuple = g.delimiter() == Delimiter::Parenthesis && !after_name;
+                    normalize(g.stream(), dir, tuple)
                 };
                 let mut ng = Group::new(g.delimiter(), inner);
                 ng.set_span(g.span());
@@ -234,7 +255,27 @@ fn resolve_includes(ts: TokenStream, dir: &str) -> TokenStream {
         };
         out.push(tt);
     }
-    out.into_iter().collect()
+    let commas = out.iter().filter(|t| is_comma(t)).count();
+    let mut seen_where = false;
+    let mut kept = Vec::with_capacity(out.len());
+    for (i, t) in out.iter().enumerate() {
+        if matches!(t, TokenTree::Ident(id) if id == "where") {
+            seen_where = true;
+        }
+        if is_comma(t) {
+            let trailing = match out.get(i + 1) {
+                None => !(may_be_tuple && commas == 1),
+                Some(TokenTree::Punct(p)) => p.as_char() == '>',
+                Some(TokenTree::Group(g)) => seen_where && g.delimiter() == Delimiter::Brace,
+                Some(_) => false,
+            };
+            if trailing {
+                continue;
+            }
+        }
+        kept.push(t.clone());
+    }
+    kept.into_iter().collect()
 }
 
 /// Первый токен — строковый литерал пути: заменить путём от корня.
@@ -337,7 +378,7 @@ fn collect_impl(items: &mut Vec<Entry>, file: &str, imp: &mut syn::ItemImpl) {
     let body = std::mem::take(&mut imp.items);
     let cfg = cfgs(&imp.attrs);
     let impl_attrs: Vec<Attribute> = std::mem::take(&mut imp.attrs);
-    let header = imp.to_token_stream().to_string();
+    let header = tokens(imp, file);
     let header = header.strip_suffix("{ }").unwrap_or(&header).trim().to_owned();
     let other_attrs: String = impl_attrs
         .iter()

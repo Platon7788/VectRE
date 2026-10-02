@@ -168,3 +168,24 @@ fn an_include_path_is_resolved_from_its_file() {
     assert_eq!(r.removed, ["const F (x/src/g.rs)"]);
     assert_eq!(r.added, ["const F (x/src/g/tests.rs)"]);
 }
+
+#[test]
+fn a_trailing_comma_from_rustfmt_is_not_a_change() {
+    let flat =
+        "fn f<T: Clone>(a: u32, b: T) -> Vec<(u32, T)> where T: Copy { g(a, b); vec![(a, b)] }\n";
+    let wrapped = "fn f<T: Clone,>(\n    a: u32,\n    b: T,\n) -> Vec<(u32, T,)>\nwhere\n    T: Copy,\n{\n    g(\n        a,\n        b,\n    );\n    vec![(a, b),]\n}\n";
+    let r = compare(&src(&[("a.rs", flat)]), &src(&[("b.rs", wrapped)])).unwrap();
+    assert!(r.is_pure_move(), "{r:?}");
+    let one = "fn f(a: u32) { g(a) }\n";
+    let one_wrapped = "fn f(\n    a: u32,\n) {\n    g(\n        a,\n    )\n}\n";
+    let r = compare(&src(&[("a.rs", one)]), &src(&[("b.rs", one_wrapped)])).unwrap();
+    assert!(r.is_pure_move(), "{r:?}");
+}
+
+#[test]
+fn a_one_element_tuple_keeps_its_comma() {
+    let tuple = "const T: (u32,) = (1,);\nfn f() { let (x,) = (1,); }\n";
+    let paren = "const T: (u32) = (1);\nfn f() { let (x) = (1); }\n";
+    let r = compare(&src(&[("a.rs", tuple)]), &src(&[("a.rs", paren)])).unwrap();
+    assert_eq!(r.removed, ["const T (a.rs)", "fn f (a.rs)"]);
+}
