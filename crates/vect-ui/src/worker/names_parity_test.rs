@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use super::discovery::cached_rows;
 use super::*;
 
 /// Образы корпуса: каждый `.exe` с PDB рядом, и два — копией без PDB (там
