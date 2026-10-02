@@ -1,6 +1,15 @@
 use super::util::merge_pass_action;
 use super::util::to_winit_resize;
 use super::*;
+use crate::app::ExitDecision;
+use crate::chrome;
+use crate::chrome::ChromeAction;
+use util::backend_slug;
+use util::compute_default_main_size;
+use util::ground_clear_color;
+use util::ms;
+use util::next_paint_deadline;
+use util::run_frame;
 
 #[test]
 fn compute_default_main_size_returns_configured_on_a_huge_monitor() {
