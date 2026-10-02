@@ -2277,3 +2277,73 @@ fix`), `pub(super)` — только по ошибкам E0624/E0603. Поля �
 
 **Дальше:** влить `stage-split-1`; затем SPLIT-2 (`project_hub`,
 `strings_window`, `console`, `console_mcp`, `event_loop`).
+
+## SPLIT-2 — `project_hub`, `strings_window`, `console`, `console_mcp`, `event_loop` поделены (сделано 2026-10-02, ветка `stage-split-2`, не влита)
+
+База — `master` `3efada8` (SPLIT-1 влит). Перезамер: `project_hub/mod.rs`
+2804, `project_hub/model.rs` 1259, `strings_window.rs` 1231,
+`console_mcp.rs` 1116, `console.rs` 1082, `event_loop.rs` 1017. Корни
+теперь 620 / 394 / 395 / 410 / 754 / 258, самый большой ребёнок —
+`project_hub/tests.rs` 604, из производственных — `project_hub/frame.rs`
+512. Таблица файлов и отличия от карты — план, «SPLIT-2 — итог».
+
+**Как:** как в SPLIT-1 — тесты шести файлов одним коммитом, затем один
+дочерний файл на коммит (скрипт по границам элементов, `use` — копия
+импортов корня с вычисткой `cargo fix`, `pub(super)` — по ошибкам
+E0624/E0603). Поля не открыты ни одно: `TreeSel`, данные окна строк
+(`ViewKey` … `Menu`) и строки консоли MCP (`McpRow`, `MetricsRow`) остались
+в корнях, в детях — их `impl`. Реэкспорты: `show`, `show_confirm`,
+`escape_text`, `autosave_line`, `channel_switch`. `VECTRE_ICO`
+(`include_bytes!`) — в `event_loop.rs`; `unsafe` (`close_self_win32`) — в
+`event_loop/util.rs` со своим `#[allow(unsafe_code)]`, `lib.rs` `//!` и
+комментарий `[lints.rust]` в `Cargo.toml` называют новое место.
+
+**Проверки:**
+1. `cargo xtask split-verify --base 3efada8 --crate crates/vect-ui` —
+   identical 3751, видимость: 62 × private → `pub(super)`; 14 новых `//!`;
+   added/removed — одна пара, тест
+   `clicking_exit_in_the_confirm_exits_even_when_the_frame_is_rerun`:
+   rustfmt после снятия отступа убрал скобки ветки `match`
+   (`… == exit => { Some(…) }` → `… == exit => Some(…),`, строка влезла в
+   100 символов). Со скобками — identical 3752, added/removed пусты.
+2. `cargo check --workspace --all-targets` — PASS.
+3. Списки тестов до (`3efada8`) / после: `vect-ui --features
+   test-harness` 680 = 680, `--ignored` 23 = 23; совпадают и полные пути.
+4. `cargo test -p vect-ui --features test-harness` (lib 593 + 21
+   игнорируемых, интеграционные 9 + 6 + 4 + 1 + 1 + 13 + 30) — PASS;
+   `cargo clippy --workspace --all-targets -- -D warnings` — PASS; `cargo
+   fmt --check` — PASS; `RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps -p
+   vect-ui` и то же с `--document-private-items` — PASS (после `5a7140c`,
+   `1e75689`).
+5. `cargo xtask gates gui_mirror_test` — PASS (5), `git status` после —
+   чист.
+6. `cargo xtask size --tighten` — шесть файлов ушли из храповика (27
+   записей); `cargo xtask check` — fmt, clippy, clippy-shipped, tests,
+   tests-db, tests-lift, tests-mcp, tests-cli, deny — все PASS.
+
+**Находки (отдельными коммитами после переносов):**
+- Доки, чей импорт ушёл к соседу (`path_key`, `kind_label`,
+  `compute_order`) — `#[cfg(doc)]`-импорты; места `unsafe` в `lib.rs` и
+  `Cargo.toml`; комментарий теста `project_hub::list_frame` →
+  `project_hub::panes::list_frame` (`5a7140c`).
+- 16 + 2 битые ссылки `--document-private-items` из «Осталось» SPLIT-1
+  (`1e75689`): ссылки на элементы под `cfg(test)` (`block_label`,
+  `NavCache::get_or_build`, `Sound::played`, `run_cancellable` ×2) — просто
+  код; устаревшие цели — на настоящие (`ImportsTree::activated_addr` →
+  `node_of`, `JobInbox::agent_limit` → `agent_limit` ×2, `set_backend` →
+  `Self::set_backend`, `chunks`/`lru` → `Self::…`, `listing_pane::config` →
+  `crate::…`, `vect_analysis::DiscoveryProgress` → `vect_db::…`,
+  `SuspiciousKind` → `crate::view::…`, `TableRowCtx` → `egui_vtable::…` ×2);
+  `<TAB>` — код, не тег; `egui_theme_night_rider::PACK` — код (крейт не
+  зависимость `vect-ui`). У `cargo xtask check` шага doc нет — проверка
+  записана в `AGENTS.md`, «Build & test».
+- **remu64 сдвинулся посреди батча:** локальный `main` `../remu64` —
+  `96fbcc52` «K1: the heaps of a captured process … (FACTS 17,
+  additive)». `vect-image/src/lib.rs` держит `assert!(FACTS_VERSION == 16)`
+  — сборка падает. Проверки 2–6 шли с локальной, **не закоммиченной**
+  правкой `16 → 17`; в ветке её нет. Подъём пина (и разбор K1) — отдельный
+  батч F по правилу «живая зависимость ломает сборку — вне очереди».
+- `target/` — `cargo clean` в конце батча.
+
+**Дальше:** поднять пин FACTS 17 (K1); влить `stage-split-2`; затем
+SPLIT-3 (`worker.rs`).
