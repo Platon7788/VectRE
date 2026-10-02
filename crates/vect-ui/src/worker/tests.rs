@@ -1,30 +1,26 @@
 //! Тесты рабочего потока: общие помощники; сами тесты — в `tests/<тема>.rs`.
 
-use super::banner::push_debug_context;
-use super::banner::push_dump_meta;
-use super::chunk::data_names;
-use super::dispatch::PanicFallback;
-use super::dispatch::run_cancellable;
-use super::opened::open_job_db;
-use super::project_jobs::sniff_magic;
-use super::snapshot::iat_mem_target;
-use super::snapshot::load_catalog;
-use super::snapshot::snapshot_of;
-use super::*;
-use crate::analysis::AnalysisPhase;
-use crate::line_build;
-use crate::line_build::NameCtx;
-use crate::line_build::code_text;
-use crate::listing_doc::ListingDoc;
-use egui_listing::{LinkTarget, SymbolId, TokenClass};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use vect_db::SearchMode;
-use vect_db::strings as strings_of;
+
+use egui_listing::{LinkTarget, SymbolId, TokenClass};
+use vect_db::{SearchMode, strings as strings_of};
 use vect_project::Project;
+
+use super::banner::{push_debug_context, push_dump_meta};
+use super::chunk::data_names;
+use super::dispatch::{PanicFallback, run_cancellable};
+use super::opened::open_job_db;
+use super::project_jobs::sniff_magic;
+use super::snapshot::{iat_mem_target, load_catalog, snapshot_of};
+use super::*;
+use crate::analysis::AnalysisPhase;
+use crate::line_build;
+use crate::line_build::{NameCtx, code_text};
+use crate::listing_doc::ListingDoc;
 
 mod bench;
 mod chunks;

@@ -6,25 +6,6 @@
 //! `ControlFlow::Wait`. Overlay в salsa не пишется: карта имён — аргумент
 //! свёртки, ключ overlay — RVA (`addr - image_base`).
 
-use std::collections::BTreeMap;
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
-
-use vect_db::queries::functions as functions_of;
-use vect_db::{Database, ImageInput};
-#[cfg(test)]
-use vect_project::ImageKind;
-
-use egui_listing::Line;
-#[cfg(test)]
-use egui_listing::LineKind;
-
 #[cfg(test)]
 mod agent_test;
 mod banner;
@@ -50,33 +31,47 @@ mod slots;
 mod snapshot;
 #[cfg(test)]
 mod tests;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+use egui_listing::Line;
+#[cfg(test)]
+use egui_listing::LineKind;
+use vect_db::queries::functions as functions_of;
+use vect_db::{Database, ImageInput};
+#[cfg(test)]
+use vect_project::ImageKind;
+
 use crate::listing_doc::DocSection;
 use crate::project_writer::{ProjectWriter, WriterHandle};
 #[cfg(test)]
 use crate::view::SCRATCH_IMAGE_ID;
 use crate::view::{ExportRow, FunctionRow, ImportRow, TypeRow};
-pub(crate) use banner::exception_code_label;
 #[cfg(test)]
 use chunk::build_chunk;
+use dispatch::{route, run_one};
+use opened::{NamesMerge, slot_for};
+#[cfg(test)]
+use opened::{open_slot, read_hook};
+use queue::PriQueues;
+use slots::{L2Upkeep, Slots};
+
+pub(crate) use banner::exception_code_label;
 #[cfg(test)]
 pub(crate) use chunk::doc_sections;
 #[cfg(test)]
 pub(crate) use chunk_probe::ChunkProbe;
-use dispatch::route;
-use dispatch::run_one;
-use opened::NamesMerge;
 pub(crate) use opened::open_job_image;
-#[cfg(test)]
-use opened::open_slot;
-#[cfg(test)]
-use opened::read_hook;
-use opened::slot_for;
 pub use protocol::{Job, Msg, ProjectFileOp};
-use queue::PriQueues;
 #[cfg(test)]
 pub use queue::{JobPriority, job_priority};
 pub use seeds::SeedsOutcome;
-use slots::{L2Upkeep, Slots};
 
 /// Stack of every vect-ui background thread that runs analysis: the pool
 /// workers and the project writer.

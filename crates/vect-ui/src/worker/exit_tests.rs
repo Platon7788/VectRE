@@ -1,8 +1,8 @@
 //! Выход посреди долгого discovery: пул завершается в срок.
 
-use super::*;
 use std::time::Instant;
 
+use super::*;
 use crate::analysis::AnalysisPhase;
 
 /// PE32 x86 с одной секцией `.text`: `text` по RVA 0x1000, вход — её

@@ -5,24 +5,16 @@ use std::sync::atomic::Ordering;
 
 use vect_db::{StringKind, strings as strings_of};
 
-use super::chunk::build_chunk;
-use super::chunk::data_names;
-use super::chunk::string_xref_counts;
-use super::discovery::cached_rows;
-use super::discovery::load_functions;
-use super::discovery::stopped_discovery;
+use super::chunk::{build_chunk, data_names, string_xref_counts};
+use super::discovery::{cached_rows, load_functions, stopped_discovery};
 use super::dispatch::{emit_progress, is_project_job};
 use super::opened::{open_slot, slot_for};
-use super::project_jobs::add_image_to_project;
-use super::project_jobs::load_user_seeds;
-use super::project_jobs::open_scratch;
-use super::project_jobs::try_load_function_index;
+use super::project_jobs::{
+    add_image_to_project, load_user_seeds, open_scratch, try_load_function_index,
+};
 use super::protocol::{Job, Msg};
 use super::slots::Slots;
-use super::snapshot::load_catalog;
-use super::snapshot::search_of;
-use super::snapshot::snapshot_of;
-use super::snapshot::xrefs_of;
+use super::snapshot::{load_catalog, search_of, snapshot_of, xrefs_of};
 use super::{JobInbox, Loaded, Opened, Out, ProjectSink, perf, seeds};
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 use crate::sample_probe::SampleProbe;
