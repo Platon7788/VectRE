@@ -35,6 +35,5 @@ crates/vect-ui/src/console.rs 1082
 crates/vect-mcp/src/tools/args.rs 1080
 crates/vect-deobf/src/vm.rs 1065
 crates/vect-lift/tests/coverage.rs 1064
-xtask/src/ghidra.rs 1030
 crates/vect-mcp/tests/tools_test.rs 1025
 crates/vect-ui/src/event_loop.rs 1017
