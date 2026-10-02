@@ -126,6 +126,7 @@ mod decomp_query;
 mod facts_query;
 mod find;
 mod fingerprint_query;
+mod heaps_query;
 mod image_query;
 mod layout_query;
 mod listing_query;
@@ -153,6 +154,7 @@ pub use decomp_query::{
 pub use facts_query::{discovery_facts, function_map};
 pub use find::{FindScan, MAX_FIND_HITS, Pattern, PatternError, find_bytes, find_bytes_scan};
 pub use fingerprint_query::{FunctionFingerprint, fingerprints};
+pub use heaps_query::dump_heaps;
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use layout_query::{
     LayoutItem, LayoutItems, LayoutKind, ModuleBase, SectionSpan, code_relocations,

@@ -6,7 +6,7 @@ crates/vect-ui/src/worker.rs 6778
 crates/vect-decomp/src/structure_build.rs 4257
 crates/vect-ui/src/view.rs 3194
 crates/vect-decomp/src/out_of_ssa.rs 2759
-crates/vect-mcp/src/tools/mod.rs 2306
+crates/vect-mcp/src/tools/mod.rs 2247
 crates/vect-decomp/src/c_print.rs 2160
 crates/vect-project/src/lib.rs 1877
 crates/vect-ui/src/i18n.rs 1875
@@ -28,4 +28,3 @@ crates/vect-analysis/tests/oracle2_test.rs 1144
 crates/vect-mcp/src/tools/args.rs 1080
 crates/vect-deobf/src/vm.rs 1065
 crates/vect-lift/tests/coverage.rs 1064
-crates/vect-mcp/tests/tools_test.rs 1025

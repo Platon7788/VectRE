@@ -5427,6 +5427,7 @@ dependencies = [
  "base64",
  "clap",
  "rand 0.10.3",
+ "rdex",
  "redb",
  "reqwest",
  "rmcp",

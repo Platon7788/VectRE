@@ -17,7 +17,8 @@
 use std::fmt;
 
 use rdex::facts::{
-    CancelProbe, FunctionMapOptions, PointerTableOptions, ReadOptions, RecoverOptions,
+    CancelProbe, FunctionMapOptions, HeapWalkOptions, PointerTableOptions, ReadOptions,
+    RecoverOptions,
 };
 
 /// Чтение отменено пробой [`Cancel`]: частичного результата нет, и
@@ -87,6 +88,15 @@ impl Cancel {
         match &self.0 {
             Some(probe) => RecoverOptions::new().with_cancel(probe.clone()),
             None => RecoverOptions::new(),
+        }
+    }
+
+    /// Опции обхода куч дампа (K1): проба и потолки rdex по умолчанию
+    /// (`rdex::limits::MAX_HEAP_*`).
+    pub(crate) fn heap_options(&self) -> HeapWalkOptions {
+        match &self.0 {
+            Some(probe) => HeapWalkOptions::new().with_cancel(probe.clone()),
+            None => HeapWalkOptions::new(),
         }
     }
 

@@ -27,6 +27,9 @@ vect-symbols.workspace = true
 vect-decomp.workspace = true
 vect-image.workspace = true
 vect-lift.workspace  = true
+# `heaps` (F17): ответ rdex о кучах дампа (`rdex::facts::DumpHeaps`, K1) —
+# в структуры инструмента; только через фасад (ограда `rdex_facade_only`).
+rdex.workspace = true
 # LOG-1: отчёт о времени анализа — в `_meta` ответов и в инструменте `perf`.
 vect-perf = { workspace = true, features = ["measure"] }
 rmcp = { workspace = true, features = ["server", "macros", "schemars", "transport-streamable-http-server", "transport-io"] }

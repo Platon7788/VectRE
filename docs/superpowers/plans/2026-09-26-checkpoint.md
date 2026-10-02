@@ -2347,3 +2347,91 @@ E0624/E0603). Поля не открыты ни одно: `TreeSel`, данны�
 
 **Дальше:** поднять пин FACTS 17 (K1); влить `stage-split-2`; затем
 SPLIT-3 (`worker.rs`).
+
+## F17 — фасад rdex 17 (K1, additive: кучи дампа), сделано 2026-10-02, ветка `stage-f17` (не влита)
+
+`../remu64` main `9d126cfd` (K1 + fix round 2): `FACTS_VERSION` 17, +24 имени
+`rdex::dump_heap::*` — `walk_dump_heaps`, `DumpHeaps` (`place_at`,
+`block_at`, `blocks()`), `Heap`, `HeapBlock`, отказы `PE0140`…`PE0166`,
+заметка `PE0167`; старые имена не тронуты. Пин 17 поднят с локального `main`
+до публикации (`refs/facts/published` = `534af005`, там ещё 16). Обещанное
+rdex при подписи фасада — (а) пин, (б) MCP `heaps`, (в) отказы и заметки в
+диагностике образа — сделано; панели куч в UI — нет (стадия CLS, с K2).
+
+**Обход — факт образа, раз на образ.** `vect_image::Image::dump_heaps(&Cancel)`
+→ `HeapWalk::NotADump` у PE (у файла куч нет — не пустой список) или
+`HeapWalk::Walked(Arc<DumpHeaps>)`; поднятая проба — `Cancelled` (проба
+задания — через `HeapWalkOptions::with_cancel`, как у прочих дверей R8,
+`Cancel::heap_options`). Двери нужен загрузчик rdex: `DumpImage` теперь
+держит его и у полного дампа (у дампа с модулями без заголовков он — владелец
+вида с диска). Кэш — запрос `vect_db::dump_heaps` (как `pointer_relocations`):
+`parsed` неизменяем, memo живёт с образом и общий у вкладки GUI и агента;
+отмена — отмена salsa без memo.
+
+**Когда обходится.** Не при открытии. `vect_db::image_diagnostics` у дампа
+добавляет строки обхода куч — значит, в GUI обход идёт в фоне сразу после
+открытия, в задании первого чанка листинга, которое строит баннер (тот же
+поток уже обходит релокации модулей дампа), с пробой вкладки; у
+`vectre-mcp` — лениво, при первом `heaps`. Отдельное задание низкого
+приоритета не заводилось: обход дешёвый (ниже), а `worker.rs` в храповике.
+
+**Диагностика.** `vect_image::heap_diagnostics`: отказы уровня мира — строка
+на (мир, код) («heap walk, 64-bit world: PE0160: …; and N more like it»);
+отказы куч — строка на код по всем кучам (сколько раз, в скольких кучах,
+первый — адресом и кучей); заметки — строка на код. Код и фраза — rdex
+(`code()`, `Display`), без разбора вариантов. Консоль GUI печатает новые
+строки баннера по одной — их единицы, не по блоку. Общая группировка
+диагностики — LST п. 4, здесь не предвосхищалась.
+
+**MCP `heaps`** (`vect-mcp/src/tools/heaps.rs`, `heaps/args.rs`,
+`heaps/convert.rs`; маршрутизатор `heaps_tool_router` сливается в
+`VectServer::new` у обоих хостов). Аргументы `image`, `addr` (место адреса:
+`block` / `gap` / `refused_heap` / `outside`; поля блока — только `Some`),
+`list` (`heaps` по умолчанию без `addr`, `blocks`, `none` — по умолчанию с
+`addr`), `cursor`/`limit` (как у `functions`; курсор привязан к
+`heaps/<image>/<list>` и версии слота). Сводка кучи: база, мир, вид, front
+end, `discovery` и `listed` (`signature_scan` — `false`, «найдена, не в
+списке»), таблица раскладки, сегменты, блоки по состоянию (и контейнеры),
+байты зазоров по виду, блоки отладочной CRT, отказы кодом и фразой. PE —
+ответ-отказ «… is not a minidump». Аргумент назван `addr`, не `address`, как
+у всех инструментов (журнал вызовов печатает `addr` в hex).
+
+**Замер на дампе владельца** (`child_overlay.dmp`, 1,3 ГБ, release
+`vectre-mcp --stdio`): 17 куч (15 32-битных на `HeapList`, 64-битная
+`ProcessHeap` и 64-битная `SignatureScan` — `listed: false`), 46 813 блоков
+— те же числа, что у rdex; отказ мира `PE0160` (64-битный список куч не
+найден — дамп писал 32-битный писатель); заметок нет. Первый `heaps` с
+обходом — 25–31 мс при тёплом кэше файла (обход и сводка 17 куч), 1,08 с
+при холодном (страницы куч читаются с диска F:); повтор — 0,8–1,4 мс
+(memo); страница блоков — 0,9 мс; `place` — 0,4 мс.
+
+**Тесты.** `vect-image/tests/heaps_test.rs` (PE → `NotADump`; дамп без нитей
+→ обойдён, `PE0158` в обоих мирах, строка на (мир, код); поднятая проба →
+`Cancelled`, образ цел); `vect-db/tests/rdex_cancel_test.rs` (отмена без
+memo, следующий вызов — один обход, повтор из memo, PE → `NotADump`);
+`hardening_test` — строки куч после строк релокаций; `vect-mcp/tests/heaps_test.rs`
+(отказ PE, ответ дампа, `place`, `list: blocks`, ошибки `limit` / курсора
+чужого запроса / курсора без списка); `contract_test` — `heaps` на дампе и
+полный ответ (куча, блок с CRT, зазор, отказ) против живой схемы;
+`tools_test` / `docs_test` / `stdio_test` (39 инструментов) / `gui_mirror_test` (`heaps` в
+перечне хостов). Кучи с блоками фикстурой не построить (rdex принимает
+только `ntdll` 10.0.26100) — форма полного ответа проверена на собранном
+вручную значении, числа — на дампе владельца вручную.
+
+**Перенос ради храповика.** `tools/mod.rs` и `tests/tools_test.rs` в
+`size_allow.txt` и не растут: чтение байт `bytes` → `tools/bytes.rs`,
+тест `bytes` на дампе → `tests/dump_test.rs` (в списке `tests-mcp` xtask) —
+чистые переносы (`split-verify`: `added`/`removed` пусты), в
+`.git-blame-ignore-revs`; `tools_test.rs` (948) снят с храповика.
+
+**Проверки.** `cargo test -p vect-image` / `vect-db` (`rdex_cancel_test`,
+`hardening_test`) / `vect-mcp` (lib, `heaps_test`, `contract_test`,
+`tools_test`, `docs_test`, `dump_test`, `gui_backend_test`) — PASS; clippy
+`--workspace --all-targets -D warnings` — чисто; `cargo fmt --check` —
+чисто. Ворота release (`CARGO_TARGET_DIR=target/f17`: запущенный
+`vectre-mcp.exe` держит `target/release`): `corpus_gate` PASS 159 с,
+`mirror_test` PASS 387 с, `gui_mirror_test` (с `--include-ignored`) PASS
+550 с, `rdex_parity` PASS 107 с — эталоны не перезаписаны, на 17 ничего не
+сдвинулось. `cargo xtask check`: fmt, clippy, clippy-shipped, tests (965 с), tests-db, tests-lift, tests-cli, deny — PASS; tests-mcp упал на `stdio_test` (число инструментов 38 у `vectre-mcp --stdio` — третье место с этим числом, его тест не входил в прогон выше) — исправлено на 39, повтор `cargo xtask check tests-mcp` — PASS (1150 с).
+
+**Дальше:** влить `stage-f17`; SPLIT-3 (`worker.rs`).

@@ -136,9 +136,11 @@ impl VectServer {
     /// Обработчик над рабочим пространством `ws`. Хост — свойство `ws`
     /// ([`Workspace::is_gui`]): у GUI-хоста в `tools/list` нет
     /// [`NOT_IN_GUI`] и есть инструменты вида `gui_*` ([`tools::gui`],
-    /// MG-5); остальные инструменты у обоих хостов одни и те же.
+    /// MG-5); остальные инструменты у обоих хостов одни и те же (и
+    /// `heaps` — свой маршрутизатор, [`tools::heaps`], у обоих).
     pub fn new(ws: Arc<Workspace>) -> Self {
         let mut tool_router = Self::tool_router();
+        tool_router.merge(Self::heaps_tool_router());
         if ws.is_gui() {
             for name in NOT_IN_GUI {
                 tool_router.remove_route(name);

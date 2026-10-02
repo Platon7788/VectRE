@@ -77,14 +77,14 @@ fn gap_is_readable(kind: GapKind) -> bool {
     matches!(kind, GapKind::Zero | GapKind::Split | GapKind::Relocated | GapKind::Unlent)
 }
 
-enum Inner {
+pub(crate) enum Inner {
     Pe(Box<PeImage>),
     Dump(DumpImage),
 }
 
 /// Статический read-only вид образа.
 pub struct Image {
-    inner: Inner,
+    pub(crate) inner: Inner,
     sections: Vec<Section>,
     /// Исполняемые диапазоны по возрастанию, слитые встык (IMG-2):
     /// `is_executable` зовут на каждую инструкцию, а секций у дампа — тысячи.

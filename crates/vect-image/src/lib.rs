@@ -62,11 +62,19 @@
 // (потребитель — стадия CLS, что ей знать — бэклог, раздел CLS). Поднят с
 // локального `main` remu64 (e453d522) до публикации: `refs/facts/published` =
 // 22516bdf, там ещё 14 (проверено 2026-10-02).
-const _: () = assert!(rdex::facts::FACTS_VERSION == 16);
+// 17 (K1, additive, F17): кучи захваченного процесса `rdex::dump_heap::*`
+// (`walk_dump_heaps`, `DumpHeaps`, `place_at` — 24 имени), старые не тронуты.
+// Наше: обход куч дампа — [`Image::dump_heaps`] (раз на образ: запрос
+// `vect_db::dump_heaps`, с пробой отмены), отказы и заметки — строками по
+// коду в `vect_db::image_diagnostics`, MCP-инструмент `heaps`. Поднят с
+// локального `main` remu64 (9d126cfd) до публикации: `refs/facts/published`
+// = 534af005, там ещё 16 (проверено 2026-10-02).
+const _: () = assert!(rdex::facts::FACTS_VERSION == 17);
 
 mod cancel;
 mod directories;
 mod exports;
+mod heaps;
 mod imports;
 mod minidump;
 mod module_index;
@@ -78,6 +86,7 @@ pub mod test_input;
 
 pub use cancel::{Cancel, Cancelled};
 pub use directories::{ExportedSymbol, FunctionBounds};
+pub use heaps::{HeapWalk, heap_diagnostics, width_bits};
 pub use imports::Import;
 pub use minidump::{
     DumpMeta, GuessedProtection, HeaderlessModule, HiddenEvidence, HiddenModuleInfo, LdrList,
