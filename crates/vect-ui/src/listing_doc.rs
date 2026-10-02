@@ -104,7 +104,7 @@ impl LineTree {
         let n = tree.len() - 1;
         let total = tree.iter().sum();
         for i in 1..=n {
-            let j = i + (i & i.wrapping_neg());
+            let j = i + i.isolate_lowest_one();
             if j <= n {
                 tree[j] += tree[i];
             }
@@ -124,7 +124,7 @@ impl LineTree {
         let mut i = si + 1;
         while i < self.tree.len() {
             self.tree[i] = self.tree[i] + new - old;
-            i += i & i.wrapping_neg();
+            i += i.isolate_lowest_one();
         }
         self.total = self.total + new - old;
     }
@@ -135,7 +135,7 @@ impl LineTree {
         let mut sum = 0;
         while i > 0 {
             sum += self.tree[i];
-            i -= i & i.wrapping_neg();
+            i -= i.isolate_lowest_one();
         }
         sum
     }
