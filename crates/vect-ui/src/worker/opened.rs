@@ -46,46 +46,6 @@ pub(super) fn slot_for(opened: &Slots, image_id: u64, epoch: u64) -> Option<Open
     Some(slot)
 }
 
-/// Тесты: крючок на клон слота, выданный заданию (`slot_for`), — по образу,
-/// чтобы параллельные тесты с другими образами его не задели. Так тест
-/// ставит запись (или отмену) ровно посреди чтения, без гонки по часам.
-#[cfg(test)]
-pub(super) mod read_hook {
-    use std::sync::{Mutex, PoisonError};
-
-    use super::Opened;
-
-    type Hook = Box<dyn FnMut(&Opened) + Send>;
-    static HOOKS: Mutex<Vec<(u64, Hook)>> = Mutex::new(Vec::new());
-
-    pub(in crate::worker) fn set(image_id: u64, hook: impl FnMut(&Opened) + Send + 'static) {
-        let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
-        hooks.retain(|(id, _)| *id != image_id);
-        hooks.push((image_id, Box::new(hook)));
-    }
-
-    pub(in crate::worker) fn clear(image_id: u64) {
-        HOOKS.lock().unwrap_or_else(PoisonError::into_inner).retain(|(id, _)| *id != image_id);
-    }
-
-    /// Крючок зовётся вне замка списка: он может ждать другого потока,
-    /// которому нужен свой крючок.
-    pub(super) fn run(image_id: u64, slot: &Opened) {
-        let taken = {
-            let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
-            let at = hooks.iter().position(|(id, _)| *id == image_id);
-            at.map(|i| hooks.swap_remove(i))
-        };
-        if let Some((id, mut hook)) = taken {
-            hook(slot);
-            let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
-            if !hooks.iter().any(|(other, _)| *other == id) {
-                hooks.push((id, hook));
-            }
-        }
-    }
-}
-
 /// R8: открыть базу образа в задании. Разбор (таблицы указателей, семена
 /// EH, скрытые модули и директории модулей дампа — секунды на большом
 /// образе) идёт с флагом отмены задания на потоке (`run_cancellable`):
@@ -159,4 +119,44 @@ pub(super) fn open_slot(
         l2: Arc::default(),
         seeds: Arc::new(Mutex::new(seeds::SeedState::opened_with(&user_seeds))),
     })
+}
+
+/// Тесты: крючок на клон слота, выданный заданию (`slot_for`), — по образу,
+/// чтобы параллельные тесты с другими образами его не задели. Так тест
+/// ставит запись (или отмену) ровно посреди чтения, без гонки по часам.
+#[cfg(test)]
+pub(super) mod read_hook {
+    use std::sync::{Mutex, PoisonError};
+
+    use super::Opened;
+
+    type Hook = Box<dyn FnMut(&Opened) + Send>;
+    static HOOKS: Mutex<Vec<(u64, Hook)>> = Mutex::new(Vec::new());
+
+    pub(in crate::worker) fn set(image_id: u64, hook: impl FnMut(&Opened) + Send + 'static) {
+        let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+        hooks.retain(|(id, _)| *id != image_id);
+        hooks.push((image_id, Box::new(hook)));
+    }
+
+    pub(in crate::worker) fn clear(image_id: u64) {
+        HOOKS.lock().unwrap_or_else(PoisonError::into_inner).retain(|(id, _)| *id != image_id);
+    }
+
+    /// Крючок зовётся вне замка списка: он может ждать другого потока,
+    /// которому нужен свой крючок.
+    pub(super) fn run(image_id: u64, slot: &Opened) {
+        let taken = {
+            let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+            let at = hooks.iter().position(|(id, _)| *id == image_id);
+            at.map(|i| hooks.swap_remove(i))
+        };
+        if let Some((id, mut hook)) = taken {
+            hook(slot);
+            let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+            if !hooks.iter().any(|(other, _)| *other == id) {
+                hooks.push((id, hook));
+            }
+        }
+    }
 }
