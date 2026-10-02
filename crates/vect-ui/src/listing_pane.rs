@@ -28,8 +28,9 @@ use crate::worker::Job;
 /// у чисел в таблицах.
 pub(crate) const FONT_SIZE: f32 = 12.0;
 /// Сколько чанков просить за кадр под видимый диапазон и сколько — про
-/// запас на экран вверх/вниз. Кэш документа держит 64: в полёте не должно
-/// быть столько, чтобы пришедшие вытесняли друг друга.
+/// запас на экран вверх/вниз. Кэш документа держит видимое и запас
+/// (касание — [`crate::listing_doc::ListingDoc::touch_lines`]), а не 64
+/// последних вставленных (RV-H H4 (7)).
 const VISIBLE_REQUESTS: usize = 16;
 const PREFETCH_REQUESTS: usize = 4;
 
@@ -243,14 +244,16 @@ impl App {
     /// Чанки под видимый диапазон виджета (плюс сосед с каждой стороны) —
     /// первыми, затем запас на экран вверх и вниз; в полёте — ограниченно.
     pub(crate) fn request_visible_chunks(&mut self, image_id: u64, visible: Range<usize>) {
-        let Some(doc) = self.docs.get(&image_id) else {
+        let Some(doc) = self.docs.get_mut(&image_id) else {
             return;
         };
+        let len = visible.len();
+        let around_lines = visible.start.saturating_sub(len)..visible.end.saturating_add(len);
+        // Видимое и запас — свежие в кэше: их не вытеснит то, что придёт.
+        doc.touch_lines(around_lines.clone());
         let mut keys = doc.chunks_for_lines(visible.clone());
         keys.truncate(VISIBLE_REQUESTS);
-        let len = visible.len();
-        let around = doc
-            .chunks_for_lines(visible.start.saturating_sub(len)..visible.end.saturating_add(len));
+        let around = doc.chunks_for_lines(around_lines);
         let extra: Vec<u64> =
             around.into_iter().filter(|k| !keys.contains(k)).take(PREFETCH_REQUESTS).collect();
         keys.extend(extra);

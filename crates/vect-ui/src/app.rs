@@ -7017,6 +7017,54 @@ mod tests {
         assert!(!app.persist_function_index(1), "an index without the user's seeds is not saved");
     }
 
+    /// Ответить на все чанки образа `id` в полёте строками `lines(key)`.
+    fn answer_chunks(app: &mut App, id: u64, lines: &dyn Fn(u64) -> Vec<egui_listing::Line>) {
+        let keys: Vec<u64> =
+            app.doc_requested.iter().filter(|(img, _)| *img == id).map(|&(_, k)| k).collect();
+        let generation = app.docs[&id].generation();
+        for key in keys {
+            app.on_listing_chunk(id, key, generation, lines(key), Vec::new());
+        }
+    }
+
+    /// RV-H H4 (7): нулевой регион — строка `db 1000h dup(0)` на чанк. Экран
+    /// листинга с запасом — больше 64 таких чанков; прежде пришедшие
+    /// вытесняли видимые, и заданий было 1 687 за 100 кадров без конца.
+    /// Теперь запросы кончаются.
+    #[test]
+    fn a_zero_filled_region_stops_asking_for_chunks() {
+        let mut app = app_with_project_image();
+        let id = 1;
+        app.view.mark_slot_open(id);
+        app.sample_sections.insert(
+            id,
+            vec![crate::sample_probe::SectionInfo {
+                name: ".bss".into(),
+                start: 0x1400_1000,
+                end: 0x1400_1000 + (64 << 20),
+                executable: false,
+            }],
+        );
+        app.ensure_doc(id);
+        let zero = |key: u64| {
+            let mut l = egui_listing::Line::default();
+            egui_listing::LineBuilder::new(&mut l)
+                .kind(egui_listing::LineKind::Data)
+                .address(key)
+                .mnemonic("db");
+            vec![l]
+        };
+        let mut per_frame = Vec::new();
+        for _ in 0..600 {
+            let before = app.chunk_jobs;
+            app.request_visible_chunks(id, 1000..1060);
+            answer_chunks(&mut app, id, &zero);
+            per_frame.push(app.chunk_jobs - before);
+        }
+        assert_eq!(per_frame[500..].iter().sum::<u64>(), 0, "{per_frame:?}");
+        assert!((1..2_000).contains(&app.chunk_jobs), "{} jobs", app.chunk_jobs);
+    }
+
     /// UI-V-3: чанк, запрошенный до сброса документа, приходит после — и
     /// не вставляется.
     #[test]

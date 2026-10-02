@@ -14,15 +14,22 @@
 //! `docs/superpowers/specs/2026-09-18-continuous-listing-design.md`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use egui_listing::{ArrowKind, JumpArrow, Line, LineBuilder, LineKind};
 
 /// Размер чанка в байтах адресного пространства.
 pub const CHUNK: u64 = 4096;
-/// Сколько чанков UI держит одновременно.
+/// Сколько чанков UI держит одновременно — не меньше этого.
 pub const CHUNK_CACHE: usize = 64;
+/// RV-H H4 (7): сверх [`CHUNK_CACHE`] чанки держатся, пока их строк не больше
+/// этого. Кэш по числу чанков не вмещал экран чанков в одну строку
+/// (нулевой регион — `db 1000h dup(0)` на чанк, пустые чанки дампа): на
+/// экране 60 строк — 60 чанков и запас вокруг, больше 64, — пришедшие
+/// вытесняли видимые, те просились снова, и так каждый кадр (1 687 заданий
+/// за 100 кадров). Обычный чанк кода — ~1 000 строк: 64 чанка, как раньше.
+pub const CACHE_LINES: usize = 64 * 1024;
 
 /// Секция как её видит документ.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +168,8 @@ struct Chunk {
     lines: Vec<Line>,
     headers: Vec<u32>,
     arrows: Vec<ChunkArrow>,
+    /// Штамп последнего касания (вставка или показ) — ключ в `lru`.
+    stamp: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -175,7 +184,12 @@ pub struct ListingDoc {
     /// Префиксные суммы строк `index` (первая строка чанка, чанк строки).
     lines: LineTree,
     chunks: BTreeMap<u64, Chunk>,
-    lru: VecDeque<u64>,
+    /// Штамп касания → ключ чанка: старейший — первый (RV-H H4 (7): касание
+    /// за O(log n); `VecDeque::retain` на вставку был O(кэша)).
+    lru: BTreeMap<u64, u64>,
+    next_stamp: u64,
+    /// Строк во всех чанках кэша (бюджет [`CACHE_LINES`]).
+    cached_lines: usize,
     /// Число строк уже посчитанного чанка сохраняется даже после вытеснения
     /// из [`chunks`]/[`lru`]: при повторной оценке используется факт, а не
     /// среднее. Иначе прокрутка по чанкам, которые уже видели, а затем
@@ -245,7 +259,9 @@ impl ListingDoc {
             index: Vec::new(),
             lines: LineTree::default(),
             chunks: BTreeMap::new(),
-            lru: VecDeque::new(),
+            lru: BTreeMap::new(),
+            next_stamp: 0,
+            cached_lines: 0,
             known_lines: BTreeMap::new(),
             avg_insn_len: AVG_INSN_LEN,
             exec_bytes: 0,
@@ -345,6 +361,7 @@ impl ListingDoc {
         self.generation += 1;
         self.chunks.clear();
         self.lru.clear();
+        self.cached_lines = 0;
         self.known_lines.clear();
         self.avg_insn_len = AVG_INSN_LEN;
         self.exec_bytes = 0;
@@ -404,15 +421,21 @@ impl ListingDoc {
         self.known_lines.insert(key, line_count);
         let avg_before = (self.avg_insn_len, self.avg_data_len);
         self.calibrate_from_chunk(key, &lines);
-        self.chunks.insert(key, Chunk { lines, headers, arrows });
-        self.lru.retain(|k| *k != key);
-        self.lru.push_back(key);
-        while self.lru.len() > CHUNK_CACHE {
-            if let Some(old) = self.lru.pop_front() {
-                self.chunks.remove(&old);
-                // `known_lines[old]` НЕ трогаем — эта карта переживает
-                // вытеснение, чтобы оценка соседей осталась точной.
+        self.next_stamp += 1;
+        let stamp = self.next_stamp;
+        self.cached_lines += lines.len();
+        if let Some(old) = self.chunks.insert(key, Chunk { lines, headers, arrows, stamp }) {
+            self.lru.remove(&old.stamp);
+            self.cached_lines -= old.lines.len();
+        }
+        self.lru.insert(stamp, key);
+        while self.chunks.len() > CHUNK_CACHE && self.cached_lines > CACHE_LINES {
+            let Some((_, old)) = self.lru.pop_first() else { break };
+            if let Some(c) = self.chunks.remove(&old) {
+                self.cached_lines -= c.lines.len();
             }
+            // `known_lines[old]` НЕ трогаем — эта карта переживает
+            // вытеснение, чтобы оценка соседей осталась точной.
         }
         // Новая средняя длина меняет оценку всех несчитанных чанков —
         // полный пересчёт; иначе изменилась длина одной записи (вытесненные
@@ -506,6 +529,28 @@ impl ListingDoc {
             // ожидается (иначе высота документа скакала бы при подгрузке):
             // все они — одна и та же заглушка, только адрес свой.
             _ => Some(Cow::Owned(self.pending_line_at(span.key, local))),
+        }
+    }
+
+    /// RV-H H4 (7): посчитанные чанки, чьи строки попадают в `range`, —
+    /// самые свежие в кэше: вытесняются те, что давно не видны, а не
+    /// вставленные раньше, но всё ещё на экране. Версию не трогает.
+    pub fn touch_lines(&mut self, range: Range<usize>) {
+        if range.is_empty() || self.index.is_empty() {
+            return;
+        }
+        let Some(lo) = self.span_of_line(range.start) else { return };
+        let hi = self.span_of_line(range.end - 1).unwrap_or(self.index.len() - 1);
+        for si in lo..=hi {
+            let key = self.index[si].key;
+            let Some(chunk) = self.chunks.get_mut(&key) else { continue };
+            if self.lru.last_key_value().is_some_and(|(&s, _)| s == chunk.stamp) {
+                continue;
+            }
+            self.lru.remove(&chunk.stamp);
+            self.next_stamp += 1;
+            chunk.stamp = self.next_stamp;
+            self.lru.insert(chunk.stamp, key);
         }
     }
 
@@ -1115,9 +1160,9 @@ mod tests {
         let lines: Vec<Line> = (0..800).map(|i| insn(i * 5, 5)).collect();
         d.insert_chunk(0, lines, vec![]);
         let last_line_before = d.line_of_addr(4090).unwrap();
-        // Заставим его вытеснить: наливаем ещё `CHUNK_CACHE + 1` чанков.
+        // Заставим его вытеснить: наливаем ещё `CHUNK_CACHE + 1` полных чанков.
         for i in 1..=(CHUNK_CACHE as u64 + 1) {
-            d.insert_chunk(i * CHUNK, vec![insn(i * CHUNK, 1)], vec![]);
+            d.insert_chunk(i * CHUNK, full_chunk(i * CHUNK), vec![]);
         }
         assert!(!d.has_chunk(0), "the first chunk was evicted");
         // После вытеснения `line_of_addr` того же адреса должен вернуть тот
@@ -1187,7 +1232,7 @@ mod tests {
         );
         let mut seen = vec![d.version()];
         for i in 0..(CHUNK_CACHE as u64 + 2) {
-            d.insert_chunk(i * CHUNK, vec![insn(i * CHUNK, 1)], vec![]);
+            d.insert_chunk(i * CHUNK, full_chunk(i * CHUNK), vec![]);
             seen.push(d.version());
         }
         assert!(!d.has_chunk(0), "the first chunk was evicted");
@@ -1407,10 +1452,57 @@ mod tests {
             String::new(),
         );
         for i in 0..(CHUNK_CACHE as u64 + 2) {
-            d.insert_chunk(i * CHUNK, vec![insn(i * CHUNK, 1)], vec![]);
+            d.insert_chunk(i * CHUNK, full_chunk(i * CHUNK), vec![]);
         }
         assert!(!d.has_chunk(0), "the first chunk was evicted");
         assert!(d.has_chunk(CHUNK * 2));
         assert!(d.has_chunk(CHUNK * (CHUNK_CACHE as u64 + 1)));
+    }
+
+    /// Чанк кода в 4-байтовых инструкциях целиком: `CACHE_LINES /
+    /// CHUNK_CACHE` строк — `CHUNK_CACHE` таких чанков заполняют бюджет.
+    fn full_chunk(key: u64) -> Vec<Line> {
+        (0..CHUNK / 4).map(|i| insn(key + i * 4, 4)).collect()
+    }
+
+    /// RV-H H4 (7): чанки в одну строку (нулевой регион) не вытесняют друг
+    /// друга, пока строк меньше бюджета; был предел 64 чанка — экран из
+    /// 60 строк и запас просили по кругу каждый кадр.
+    #[test]
+    fn one_line_chunks_fill_a_screen_and_the_requests_stop() {
+        assert_eq!(CHUNK / 4 * CHUNK_CACHE as u64, CACHE_LINES as u64);
+        let mut d = ListingDoc::new(vec![sec(".bss", 0, 64 << 20, false)], String::new());
+        let mut asked = Vec::new();
+        for _ in 0..600 {
+            let visible = 1000..1060;
+            d.touch_lines(940..1120);
+            let mut keys = d.chunks_for_lines(visible);
+            keys.truncate(16);
+            keys.extend(d.chunks_for_lines(940..1120).into_iter().take(4));
+            asked.push(keys.len());
+            for k in keys {
+                d.insert_chunk(k, vec![data(k, 0x1000)], vec![]);
+            }
+        }
+        assert_eq!(asked[500..].iter().sum::<usize>(), 0, "steady: nothing asked again: {asked:?}");
+        assert!(asked.iter().sum::<usize>() < 2_000, "asked {}", asked.iter().sum::<usize>());
+    }
+
+    /// RV-H H4 (7): видимый чанк, вставленный давно, переживает поток новых
+    /// — вытесняется давно не виденный.
+    #[test]
+    fn a_touched_visible_chunk_outlives_newer_ones() {
+        let n = CHUNK_CACHE as u64 + 8;
+        let mut d = ListingDoc::new(vec![sec(".text", 0, CHUNK * n, true)], String::new());
+        d.insert_chunk(0, full_chunk(0), vec![]);
+        d.insert_chunk(CHUNK, full_chunk(CHUNK), vec![]);
+        let first = d.line_of_addr(0).unwrap();
+        for i in 2..n {
+            d.touch_lines(first..first + 10);
+            d.insert_chunk(i * CHUNK, full_chunk(i * CHUNK), vec![]);
+        }
+        assert!(d.has_chunk(0), "on screen all along");
+        assert!(!d.has_chunk(CHUNK), "inserted early and never seen again");
+        assert!(d.cached_lines <= CACHE_LINES);
     }
 }
