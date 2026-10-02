@@ -6,12 +6,17 @@ use egui::{RichText, Ui};
 use egui_vtree::NodeId;
 use vect_theme::Tokens;
 
+use super::actions::add_files_dialog;
+use super::actions::forget_projects;
+use super::actions::free_items;
+use super::actions::move_items;
+use super::actions::remove_selected;
+use super::actions::start_rename;
+use super::actions::tree_items;
 use super::model::same_path;
 use super::rows::TreeWhat;
 use super::{
-    Focus, HubEnv, HubRequest, Pane, ProjectModalState, Target, add_files_dialog, focus_of,
-    forget_projects, free_items, model, move_items, remove_selected, start_rename, tree_items,
-    tree_targets,
+    Focus, HubEnv, HubRequest, Pane, ProjectModalState, Target, focus_of, model, tree_targets,
 };
 use crate::i18n::{Key, Locale};
 
