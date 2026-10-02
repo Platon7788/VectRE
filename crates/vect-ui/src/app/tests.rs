@@ -19,6 +19,8 @@ use super::drop::classify_drop;
 use super::panes::cfg_graph_pane;
 use super::*;
 use crate::nav::NavItem;
+use crate::project_hub;
+use crate::worker::Msg;
 use crate::worker::ProjectFileOp;
 use egui::Ui;
 use egui_material_icons::icons::{
@@ -27,6 +29,7 @@ use egui_material_icons::icons::{
 };
 use egui_vtable::TableEvents;
 use panes::loading_line;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
