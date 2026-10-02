@@ -2,7 +2,6 @@
 # (xtask/src/size_guard.rs). Максимум = точный размер; список только
 # сокращается (`cargo xtask size --tighten`), новых записей нет — новый
 # файл > 1000 строк делится. План: docs/superpowers/plans/2026-10-02-split.md
-crates/vect-ui/src/worker.rs 6778
 crates/vect-decomp/src/structure_build.rs 4257
 crates/vect-ui/src/view.rs 3194
 crates/vect-decomp/src/out_of_ssa.rs 2759
