@@ -95,9 +95,27 @@ pub struct ActiveAnalysis {
     pub frac: f32,
     pub detail: String,
     pub started: Instant,
-    /// RV-H H4 (19): автоанализ на паузе — полоса стоит: ни секунд в
-    /// подписи, ни перерисовки (прежде пауза держала 10 Гц).
-    pub paused: bool,
+    /// RV-H H4 (19): автоанализ на паузе с этого момента — полоса стоит:
+    /// ни секунд в подписи, ни перерисовки (прежде пауза держала 10 Гц).
+    pub paused_since: Option<Instant>,
+    /// Сколько длились прошлые паузы — секунды подписи их не считают
+    /// (прежде время паузы шло в «… · 45s»).
+    pub paused_for: std::time::Duration,
+}
+
+impl ActiveAnalysis {
+    #[must_use]
+    pub fn paused(&self) -> bool {
+        self.paused_since.is_some()
+    }
+
+    /// Время работы без пауз.
+    #[must_use]
+    pub fn active(&self) -> std::time::Duration {
+        let now = Instant::now();
+        let pausing = self.paused_since.map_or(std::time::Duration::ZERO, |t| now - t);
+        now.saturating_duration_since(self.started).saturating_sub(self.paused_for + pausing)
+    }
 }
 
 #[derive(Debug)]
@@ -148,7 +166,8 @@ impl AnalysisState {
             frac: phase.hint_frac(),
             detail,
             started: Instant::now(),
-            paused: false,
+            paused_since: None,
+            paused_for: std::time::Duration::ZERO,
         });
         // Progress is shown on the IDA-like strip under sample tabs (no HUD).
     }
@@ -159,7 +178,14 @@ impl AnalysisState {
         if let Some(cur) = self.current.as_mut()
             && matches!(cur.task, AnalysisTask::Snapshot { .. })
         {
-            cur.paused = paused;
+            match (paused, cur.paused_since) {
+                (true, None) => cur.paused_since = Some(Instant::now()),
+                (false, Some(since)) => {
+                    cur.paused_for += since.elapsed();
+                    cur.paused_since = None;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -513,9 +539,9 @@ fn paint_busy_pipeline(
     // только смена секунды; пульсу фаз открытия — ~10 Гц (прежде 10 Гц
     // всегда, и на паузе тоже).
     let snapshots = matches!(cur.task, AnalysisTask::Snapshot { .. });
-    if !cur.paused {
+    if !cur.paused() {
         let after = if snapshots {
-            let into = cur.started.elapsed().as_millis() % 1000;
+            let into = cur.active().as_millis() % 1000;
             std::time::Duration::from_millis((1000 - into) as u64)
         } else {
             std::time::Duration::from_millis(100)
@@ -533,10 +559,10 @@ fn paint_busy_pipeline(
             let filled = egui::Rect::from_min_size(track.min, egui::vec2(fill, track.height()));
             painter.rect_filled(filled, 1.0, tokens.ok.to_color32());
         }
-        let secs = cur.started.elapsed().as_secs();
+        let secs = cur.active().as_secs();
         let shown = display_detail(&cur.detail);
         let detail_bit = if shown.is_empty() { String::new() } else { format!(" · {shown}") };
-        let label = if cur.paused {
+        let label = if cur.paused() {
             format!(
                 "{} · {}{detail_bit} · {}",
                 locale.t(Key::AnalysisBusy),
@@ -662,6 +688,29 @@ fn paint_busy_pipeline(
 mod tests {
     use super::*;
     use crate::navmap::{NavMap, NavSection};
+
+    /// RV-H H4: секунды полосы автоанализа не считают паузу; пауза ставится
+    /// только полосе автоанализа (не загрузке функций).
+    #[test]
+    fn the_strip_seconds_leave_the_pause_out() {
+        let mut s = AnalysisState::default();
+        s.begin(AnalysisTask::Functions { image_id: 1 }, AnalysisPhase::Functions, "f");
+        s.set_paused(true);
+        assert!(!s.current.as_ref().unwrap().paused(), "not an autoanalyze strip");
+        s.begin(AnalysisTask::Snapshot { image_id: 1 }, AnalysisPhase::Listing, "aa");
+        let secs = std::time::Duration::from_secs;
+        let cur = s.current.as_mut().unwrap();
+        cur.started = Instant::now() - secs(12);
+        s.set_paused(true);
+        let cur = s.current.as_mut().unwrap();
+        assert!(cur.paused());
+        cur.paused_since = Some(Instant::now() - secs(10));
+        s.set_paused(false);
+        let cur = s.current.as_ref().unwrap();
+        assert!(!cur.paused());
+        let active = cur.active();
+        assert!(active >= secs(1) && active < secs(3), "{active:?}");
+    }
 
     /// Нарисовать полосу в корневом `Ui` ширины `width` с `n_sections`
     /// секциями (0 — навигатора нет, полоса пишет «нет анализа»). Возвращает

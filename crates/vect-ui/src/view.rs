@@ -1454,20 +1454,15 @@ impl ViewState {
                 .filter(|(_, st)| matches!(st, LoadState::Failed(e) if e == "image is not loaded"))
                 .map(|(k, _)| *k)
                 .collect();
-            for k in &transient {
-                self.snapshots.remove(k);
-            }
             // D2-B4: у Failed('image is not loaded') был выставлен
             // nav_status=Failed — теперь слот вернулся в Unknown, чтобы
-            // навигатор не подсвечивал функцию красным зря.
-            let stale: Vec<(u64, u64)> = self
-                .nav_status
-                .range(lo..=hi)
-                .map(|(k, _)| *k)
-                .filter(|k| !self.snapshots.contains_key(k))
-                .collect();
-            for k in stale {
-                self.nav_status.remove(&k);
+            // навигатор не подсвечивал функцию красным зря. RV-H H4: только
+            // эти ключи — прежде снимался статус каждой функции без снимка,
+            // и Ready вытесненного LRU light-снимка (D2-B4 держит его
+            // нарочно) терял цвет и счёт «проанализировано».
+            for &(_, rva) in &transient {
+                self.snapshots.remove(&(image_id, rva));
+                self.set_nav(image_id, rva, None);
             }
         }
         if let std::collections::btree_map::Entry::Vacant(e) = self.current_rva.entry(image_id) {
@@ -2805,6 +2800,35 @@ mod tests {
         assert_eq!(v.analyzed_count(1), 497);
         v.forget_image(1);
         assert_eq!(v.analyzed_count(1), 0);
+    }
+
+    /// RV-H H4: the partial→final switch drops only the transient «image is
+    /// not loaded» failures; a Ready status whose light snapshot the LRU
+    /// evicted keeps its colour (it was dropped with them before).
+    #[test]
+    fn the_final_list_keeps_ready_statuses_of_evicted_snapshots() {
+        let base = 0x1400_0000;
+        let mut v = ViewState::new();
+        v.set_project(PathBuf::from("e.vectre"), vec![tab(1, base)]);
+        let rows = |n: u64| -> Vec<FunctionRow> {
+            (1..=n).map(|i| FunctionRow::folded(base + i * 0x10, base, None, None)).collect()
+        };
+        v.set_functions_partial(1, rows(10));
+        let light = FunctionSnapshot { light: true, ..Default::default() };
+        v.set_snapshot(1, 0x10, light.clone());
+        v.set_snapshot_failed(1, 0x20, "image is not loaded");
+        // Evict 0x10's light snapshot: its nav status stays Ready (D2-B4).
+        for i in 0..SNAPSHOTS_LIGHT_CAP as u64 {
+            v.set_snapshot(2, i, light.clone());
+        }
+        assert!(v.snapshot_of(1, 0x10).is_none(), "evicted");
+        v.set_functions(1, rows(10), None);
+        assert!(
+            v.nav_status_of(1, 0x10).is_some_and(|b| b.kind == NavStatusKind::Ready),
+            "the evicted Ready keeps its status"
+        );
+        assert!(v.nav_status_of(1, 0x20).is_none(), "the transient failure is gone");
+        assert_eq!(v.analyzed_count(1), 1);
     }
 
     /// RV-H H3 (18): a reload compares the pending comments once per image,
