@@ -565,6 +565,11 @@ pub(crate) mod tests {
         let subscriber = tracing_subscriber::registry().with(layer);
         let j = McpJournal::new();
         tracing::subscriber::with_default(subscriber, || {
+            // Кэш интереса места `warn!` мог быть посчитан другим тестом в
+            // параллельном потоке без нашего подписчика («never») — гонка
+            // tracing-core между регистрацией места и подписчика (1 раз из
+            // ~4 прогонов всего крейта). Пересчитать при живом своём.
+            tracing::callsite::rebuild_interest_cache();
             j.push(record("entry", Outcome::Ok, 1));
             j.push(CallRecord {
                 error: "VectRE GUI is closing".to_owned(),
