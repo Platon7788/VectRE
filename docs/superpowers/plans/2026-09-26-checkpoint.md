@@ -1823,3 +1823,35 @@ D: до 35 МБ (`target/debug` 51 ГБ) — `cargo clean --profile dev`, дал
 Посреди пачки чужой `cargo xtask gate` (`cargo test --workspace`) шёл в том
 же `target/debug` — не трогал. **Дальше:** влить `stage-mg-6` (владелец /
 координатор), MG-7.
+
+## MG-7 — единственный экземпляр GUI (сделано 2026-10-02, ветка `stage-mg-7`, не влита)
+
+Коммиты `135b492` (код и тесты) + документы. Второй запуск `vect-ui.exe
+<файлы>` отдаёт пути (абсолютными от своего `cwd`) запущенному GUI той же
+установки и того же пользователя — вкладки открываются тем же путём, что
+«Файл → Открыть», окно выходит вперёд (как трей «Развернуть» +
+`AllowSetForegroundWindow` от второго) — и выходит с 0; не принял — 2 с
+причиной (release Windows — окно сообщения). `--new-instance` — замок не
+берётся; `--help` — справка. Windows: мьютекс `Local\VectRE.Gui.<hash>` +
+канал `\.\pipe\VectRE.Gui.<hash>.<сессия>`, hash — SHA-256 пути exe и SID;
+оба объекта — «только этот пользователь» (`O:<sid>D:P(A;;GA;;;<sid>)`),
+канал `PIPE_REJECT_REMOTE_CLIENTS` + `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+клиент сверяет владельца канала. Протокол v1 — строка JSON ≤ 64 КиБ, ответ
+ok / closing / busy / refused; «принято» — только когда цикл UI взял пути
+(≤ 5 с, решение под одним замком); выходящий GUI сначала закрывает канал и
+замок — запуск в окно выхода становится новым GUI. Не-Windows — `flock` +
+Unix-сокет (собрано и clippy под linux-gnu отдельно, не запускалось).
+Отступления (7) — в плане, «MG-7 — итог»; ручная проверка — там же (6
+пунктов «MG-7»).
+
+Проверки: `cargo test -p vect-ui --features test-harness` PASS (553 юнит,
+`single_instance_test` 13, остальные интеграционные), clippy `--workspace
+--all-targets` и `--lib --bins` `-D warnings` — чисто, `cargo fmt --check` —
+чисто, `cargo xtask check` PASS целиком (fmt, clippy, clippy-shipped, tests
+520 с, tests-db 262 с, tests-lift, tests-mcp 438 с, tests-cli, deny). Ворота
+release не нужны (vect-db / vect-mcp не тронуты). Тесты бинаря держат замок
+собранного `vect-ui.exe` сами (окна не открывается; занят чужим GUI —
+пропуск); запущенный владельцем `target/release` не трогался. Диск: после
+check `target/debug` 56,5 ГБ — `cargo clean --profile dev`, `target` 4,3 ГБ,
+свободно 146+ ГБ. **Дальше:** влить `stage-mg-7` (владелец / координатор),
+MG-8.

@@ -67,9 +67,14 @@ The desktop shell lands at `target/release/vectre.exe`, the MCP server at
 
 ## Run
 
-- **GUI**: `cargo run --release --bin vectre`.
+- **GUI**: `cargo run --release --bin vect-ui -- [FILE...]` (`vect-ui.exe`).
   Drop a PE / minidump onto the window (or `File → Open`) and pick either
   Autoanalyze (background snapshot pass) or a specific function to browse.
+  One window per installation and user: launching `vect-ui.exe <file>` again
+  opens the file as a tab in the running window and brings it to the front
+  (the second process exits with 0, or with 2 and the reason if the running
+  one did not take the files). `--new-instance` starts a separate window
+  beside it (debugging); `vect-ui --help` lists the options.
 - **CLI**: `cargo run --release --bin vectre -- functions <path-to-exe>` —
   prints the discovered function map. `vectre --help` shows every
   subcommand.
