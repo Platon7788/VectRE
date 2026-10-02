@@ -158,15 +158,19 @@ fn zero_region_requests() {
     }];
     let mut app = app_with(Vec::new(), zero, 64);
     let mut per_frame = Vec::new();
-    for _ in 0..300 {
+    // Окно строк стоит на месте (виджет держал бы адрес): пока чанки до
+    // него сворачиваются в строку, окно идёт по адресам вперёд — запросы
+    // кончаются, когда всё окно посчитано.
+    for _ in 0..600 {
         let before = app.chunk_jobs;
         app.request_visible_chunks(ID, 1000..1060);
         answer_chunks(&mut app, &|k| vec![data_line(k)]);
         per_frame.push(app.chunk_jobs - before);
     }
-    let last100: u64 = per_frame[200..].iter().sum();
+    let frames_200_300: u64 = per_frame[200..300].iter().sum();
+    let frames_500_600: u64 = per_frame[500..].iter().sum();
     println!(
-        "FRAME_COST (7) frames=300 chunk_jobs={} jobs_last_100_frames={last100}",
+        "FRAME_COST (7) frames=600 chunk_jobs={} jobs_frames_200_300={frames_200_300} jobs_frames_500_600={frames_500_600}",
         app.chunk_jobs
     );
 }
@@ -201,9 +205,10 @@ fn listing_index_of_a_dump() {
     // Первые 200 чанков исполняемых регионов (хвост индекса — весь документ).
     let keys: Vec<u64> =
         (0..200u64).map(|i| DUMP_FIRST + (i / 16) * 10 * 2 * REGION + (i % 16) * CHUNK).collect();
+    let mut chunks: Vec<(u64, Vec<Line>)> = keys.iter().map(|&k| (k, insn_lines(k, 600))).collect();
     let t = Instant::now();
-    for &k in &keys {
-        doc.insert_chunk(k, insn_lines(k, 600), Vec::new());
+    for (k, lines) in chunks.drain(..) {
+        doc.insert_chunk(k, lines, Vec::new());
     }
     let insert = t.elapsed();
     // Строки-заглушки в конце документа (секция ищется на каждую).
