@@ -238,6 +238,7 @@ impl App {
     /// остаются на экране, пока не придёт замена.
     pub(crate) fn refresh_chunk(&mut self, image_id: u64, key: u64) {
         self.doc_requested.remove(&(image_id, key));
+        self.chunk_failures.remove(&(image_id, key));
         self.request_chunks(image_id, &[key]);
     }
 

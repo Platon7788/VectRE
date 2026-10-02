@@ -127,6 +127,22 @@ pub(crate) enum ExitDecision {
     PendingConfirmation,
 }
 
+/// RV-H H4 (16): чанк листинга, который воркер не построил.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChunkFailure {
+    /// Поколение документа отказа: в новом (имена, комментарии) — сразу.
+    pub generation: u64,
+    /// Отказов подряд в этом поколении.
+    pub attempts: u32,
+    /// Раньше этого не просить.
+    pub retry_at: Instant,
+}
+
+/// Пауза до повтора после `attempts`-го отказа: 1, 2, 4 … 30 с.
+pub(crate) fn chunk_retry_after(attempts: u32) -> Duration {
+    Duration::from_secs(1u64 << attempts.saturating_sub(1).min(5)).min(Duration::from_secs(30))
+}
+
 /// Autoanalyze of one image: the queue of light snapshots, an honest
 /// counter for its strip and the tab dot, and its own pause. Jobs sent to
 /// the worker and not yet back live in `App::autoanalyze_inflight` — keyed
@@ -269,6 +285,16 @@ pub struct App {
     /// RV-H H4: сколько заданий `Job::ListingChunk` ушло воркеру за сессию —
     /// счётчик для замеров и тестов «листинг не перезапрашивает по кругу».
     pub(crate) chunk_jobs: u64,
+    /// RV-H H4 (16): чанки, которые воркер не построил, — `(образ, ключ)`.
+    /// Прежде отказ снимал отметку «запрошен», и видимый чанк просился
+    /// снова на следующем кадре — каждый кадр, пока он на экране (паника
+    /// сборки — паника на кадр). Теперь повтор — через нарастающую паузу
+    /// (1, 2, 4 … 30 с) или сразу, если что-то изменилось: новое поколение
+    /// документа (имена, комментарии), слот открыт заново, явный пересчёт.
+    pub(crate) chunk_failures: HashMap<(u64, u64), ChunkFailure>,
+    /// Ближайший повтор упавшего видимого чанка — кадр просит перерисовку
+    /// к нему (иначе простаивающий UI не повторил бы никогда).
+    chunk_retry_wake: Option<Instant>,
     /// Перекрёстные ссылки по адресу на образ — ответы воркера на `X` в
     /// листинге, и адреса, по которым ответ ещё в пути.
     pub(crate) xrefs: HashMap<u64, XrefCache>,
@@ -507,6 +533,8 @@ impl App {
             docs: HashMap::new(),
             doc_requested: HashSet::new(),
             chunk_jobs: 0,
+            chunk_failures: HashMap::new(),
+            chunk_retry_wake: None,
             xrefs: HashMap::new(),
             xrefs_requested: HashSet::new(),
             dirty_tabs: HashSet::new(),
@@ -2676,7 +2704,26 @@ impl App {
             return;
         }
         self.doc_requested.remove(&(image_id, key));
+        self.chunk_failures.remove(&(image_id, key));
         doc.insert_chunk(key, lines, arrows);
+    }
+
+    /// RV-H H4 (16): воркер не построил чанк — заглушка с причиной и пауза
+    /// до повтора, нарастающая с каждым отказом того же поколения.
+    fn on_listing_chunk_failed(&mut self, image_id: u64, key: u64, err: &str) {
+        tracing::debug!(image_id, key, %err, "listing chunk not computed; will ask again later");
+        self.doc_requested.remove(&(image_id, key));
+        let text = format!("{}: {err}", self.locale().t(Key::ListingChunkFailed));
+        let Some(doc) = self.docs.get_mut(&image_id) else { return };
+        let generation = doc.generation();
+        doc.mark_failed(key, &text);
+        let attempts = match self.chunk_failures.get(&(image_id, key)) {
+            Some(f) if f.generation == generation => f.attempts.saturating_add(1),
+            _ => 1,
+        };
+        let retry_at = Instant::now() + chunk_retry_after(attempts);
+        self.chunk_failures
+            .insert((image_id, key), ChunkFailure { generation, attempts, retry_at });
     }
 
     /// Документ листинга образа — по секциям из пробы. Пока секций нет,
@@ -2717,14 +2764,28 @@ impl App {
         if !self.analysis_unlocked.contains(&image_id) || !self.view.is_slot_open(image_id) {
             return;
         }
+        let generation = self.docs.get(&image_id).map_or(0, ListingDoc::generation);
         // UI-V-12: сначала — что ещё не просили; пока чанки в пути, кадр не
-        // собирает ни имён, ни комментариев.
-        let fresh: Vec<u64> =
-            keys.iter().copied().filter(|&k| self.doc_requested.insert((image_id, k))).collect();
+        // собирает ни имён, ни комментариев. RV-H H4 (16): упавший чанк того
+        // же поколения ждёт своей паузы.
+        let now = Instant::now();
+        let mut fresh: Vec<u64> = Vec::new();
+        for &k in keys {
+            if let Some(f) = self.chunk_failures.get(&(image_id, k))
+                && f.generation == generation
+                && now < f.retry_at
+            {
+                let at = self.chunk_retry_wake.map_or(f.retry_at, |w| w.min(f.retry_at));
+                self.chunk_retry_wake = Some(at);
+                continue;
+            }
+            if self.doc_requested.insert((image_id, k)) {
+                fresh.push(k);
+            }
+        }
         if fresh.is_empty() {
             return;
         }
-        let generation = self.docs.get(&image_id).map_or(0, ListingDoc::generation);
         let names = self.names_arc(image_id);
         let comments = self.view.comments_of(image_id);
         for key in fresh {
@@ -3390,6 +3451,9 @@ impl App {
             && let Some(out) = listing_out
         {
             self.on_listing_frame(id, out);
+        }
+        if let Some(at) = self.chunk_retry_wake.take() {
+            ui.ctx().request_repaint_after(at.saturating_duration_since(Instant::now()));
         }
         self.note_tiles_change(ui);
         if let Some(line) = click_c
@@ -4067,6 +4131,9 @@ impl App {
             Msg::Opened { image_id, bits, base, entry, dump_meta, facts, source, image, key } => {
                 // MG-3: образ слота и ключ `imgN` — вкладка видна агенту.
                 self.note_agent_slot(image_id, image, key);
+                // RV-H H4 (16): слот открыт заново — «image is not loaded» и
+                // прочие отказы прошлого слота повторяются сразу.
+                self.chunk_failures.retain(|(img, _), _| *img != image_id);
                 self.index_facts.insert(image_id, facts);
                 match source {
                     Some(source) => self.index_sources.insert(image_id, source),
@@ -4278,8 +4345,7 @@ impl App {
                 }
             }
             Msg::ListingChunkFailed { image_id, key, err } => {
-                tracing::debug!(image_id, key, %err, "listing chunk not computed; will ask again");
-                self.doc_requested.remove(&(image_id, key));
+                self.on_listing_chunk_failed(image_id, key, &err);
             }
             Msg::Xrefs { image_id, addr, to, from, names_version } => {
                 self.on_xrefs(image_id, addr, to, from, names_version);
@@ -4710,6 +4776,7 @@ impl App {
         self.verified_files.remove(&image_id);
         self.docs.remove(&image_id);
         self.doc_requested.retain(|(img, _)| *img != image_id);
+        self.chunk_failures.retain(|(img, _), _| *img != image_id);
         self.xrefs.remove(&image_id);
         self.xrefs_requested.retain(|(img, _)| *img != image_id);
         self.string_xrefs_requested.retain(|(img, _)| *img != image_id);
@@ -4761,6 +4828,7 @@ impl App {
         ids.extend(self.verified_files.keys().copied());
         ids.extend(self.docs.keys().copied());
         ids.extend(self.doc_requested.iter().map(|&(id, _)| id));
+        ids.extend(self.chunk_failures.keys().map(|&(id, _)| id));
         ids.extend(self.xrefs.keys().copied());
         ids.extend(self.xrefs_requested.iter().map(|&(id, _)| id));
         ids.extend(self.string_xrefs_requested.iter().map(|&(id, _)| id));
@@ -7063,6 +7131,56 @@ mod tests {
         }
         assert_eq!(per_frame[500..].iter().sum::<u64>(), 0, "{per_frame:?}");
         assert!((1..2_000).contains(&app.chunk_jobs), "{} jobs", app.chunk_jobs);
+    }
+
+    /// RV-H H4 (16): упавший чанк не просится каждый кадр (было 2 задания
+    /// на кадр, 200 за 100 кадров): ждёт паузы, нарастающей с каждым
+    /// отказом, а новое поколение документа или новый слот — повтор сразу.
+    /// Заглушка говорит, что чанк не построен.
+    #[test]
+    fn a_failed_chunk_waits_for_its_backoff_or_a_change() {
+        let mut app = app_with_project_image();
+        let id = 1;
+        app.view.mark_slot_open(id);
+        app.sample_sections.insert(id, vec![section(".text", 0x1400_1000, 0x1400_2000)]);
+        app.ensure_doc(id);
+        let key = 0x1400_1000;
+        let fail = |app: &mut App| {
+            let keys: Vec<u64> =
+                app.doc_requested.iter().filter(|(img, _)| *img == id).map(|&(_, k)| k).collect();
+            for k in keys {
+                app.handle_msg(Msg::ListingChunkFailed {
+                    image_id: id,
+                    key: k,
+                    err: "boom".into(),
+                });
+            }
+        };
+        for _ in 0..100 {
+            app.request_visible_chunks(id, 0..60);
+            fail(&mut app);
+        }
+        assert_eq!(app.chunk_jobs, 1, "asked once, then waits");
+        assert!(app.chunk_retry_wake.is_some(), "the frame asks for a repaint at the retry");
+        let stub = app.docs[&id].line(0).expect("stub");
+        assert!(format!("{stub:?}").contains("boom"), "the stub says why: {stub:?}");
+        // The pause passes: one more try, and the next pause is longer.
+        app.chunk_failures.get_mut(&(id, key)).unwrap().retry_at = Instant::now();
+        app.request_visible_chunks(id, 0..60);
+        fail(&mut app);
+        assert_eq!(app.chunk_jobs, 2);
+        assert_eq!(app.chunk_failures[&(id, key)].attempts, 2);
+        // A new generation (names changed) asks at once.
+        app.docs.get_mut(&id).unwrap().clear_chunks();
+        app.request_visible_chunks(id, 0..60);
+        assert_eq!(app.chunk_jobs, 3);
+        fail(&mut app);
+        assert_eq!(app.chunk_failures[&(id, key)].attempts, 1, "a new generation starts over");
+        // An explicit refresh asks at once too.
+        app.refresh_chunk(id, key);
+        assert_eq!(app.chunk_jobs, 4);
+        let pause: Vec<u64> = (1..=8).map(|a| chunk_retry_after(a).as_secs()).collect();
+        assert_eq!(pause, [1, 2, 4, 8, 16, 30, 30, 30]);
     }
 
     /// UI-V-3: чанк, запрошенный до сброса документа, приходит после — и

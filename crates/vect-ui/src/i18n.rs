@@ -166,6 +166,7 @@ pub enum Key {
     ColHex,
     ColAscii,
     StateComputing,
+    ListingChunkFailed,
     StateEmpty,
     SampleLockedHint,
     XrefsHeader,
@@ -647,6 +648,7 @@ impl Key {
         Self::ColHex,
         Self::ColAscii,
         Self::StateComputing,
+        Self::ListingChunkFailed,
         Self::StateEmpty,
         Self::SampleLockedHint,
         Self::XrefsHeader,
@@ -1110,6 +1112,7 @@ impl Key {
             Self::ColHex => ("HEX", "HEX"),
             Self::ColAscii => ("ASCII", "ASCII"),
             Self::StateComputing => ("считается", "computing"),
+            Self::ListingChunkFailed => ("не построено", "not built"),
             Self::StateEmpty => ("пусто", "empty"),
             Self::SampleLockedHint => (
                 "Семпл в проекте, но анализ ещё не открыт — кликните вкладку или строку в хабе.",
@@ -1781,7 +1784,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 426);
+        assert_eq!(Key::ALL.len(), 427);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

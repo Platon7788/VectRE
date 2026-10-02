@@ -214,6 +214,10 @@ pub struct ListingDoc {
     data_lines: u64,
     /// Заглушка несчитанного чанка (без адреса — он подставляется по чанку).
     pending: Line,
+    /// RV-H H4 (16): заглушки чанков, которые воркер не построил (отказ,
+    /// паника), — с причиной вместо «считается»; уходят с приходом чанка
+    /// или сбросом документа.
+    failed: BTreeMap<u64, Line>,
     version: u64,
     /// UI-V-3 (аудит 2026-09-23): растёт на каждый [`Self::clear_chunks`].
     /// Чанк, запрошенный до сброса (со старыми именами), приходит после
@@ -270,6 +274,7 @@ impl ListingDoc {
             data_bytes: 0,
             data_lines: 0,
             pending,
+            failed: BTreeMap::new(),
             version: 1,
             generation: 0,
             arrows_cache: std::cell::RefCell::new(None),
@@ -363,6 +368,7 @@ impl ListingDoc {
         self.lru.clear();
         self.cached_lines = 0;
         self.known_lines.clear();
+        self.failed.clear();
         self.avg_insn_len = AVG_INSN_LEN;
         self.exec_bytes = 0;
         self.exec_lines = 0;
@@ -419,6 +425,7 @@ impl ListingDoc {
             .collect();
         let line_count = lines.len().max(1) as u32;
         self.known_lines.insert(key, line_count);
+        self.failed.remove(&key);
         let avg_before = (self.avg_insn_len, self.avg_data_len);
         self.calibrate_from_chunk(key, &lines);
         self.next_stamp += 1;
@@ -530,6 +537,18 @@ impl ListingDoc {
             // все они — одна и та же заглушка, только адрес свой.
             _ => Some(Cow::Owned(self.pending_line_at(span.key, local))),
         }
+    }
+
+    /// RV-H H4 (16): чанк не построен — его строки-заглушки говорят почему
+    /// (`text` — без `; `, уже на языке интерфейса), пока он не придёт.
+    pub fn mark_failed(&mut self, key: u64, text: &str) {
+        if self.span_of_key(key).is_none() || self.chunks.contains_key(&key) {
+            return;
+        }
+        let mut line = Line::default();
+        LineBuilder::new(&mut line).kind(LineKind::Comment).comment(text);
+        self.failed.insert(key, line);
+        self.version += 1;
     }
 
     /// RV-H H4 (7): посчитанные чанки, чьи строки попадают в `range`, —
@@ -774,7 +793,7 @@ impl ListingDoc {
     /// адресу попадает примерно в нужное место ещё до подгрузки, а когда
     /// чанк придёт, виджет сам перенесёт курсор по адресу точно.
     fn pending_line_at(&self, key: u64, local: usize) -> Line {
-        let mut l = self.pending.clone();
+        let mut l = self.failed.get(&key).unwrap_or(&self.pending).clone();
         let (start, end) = self.chunk_range(key).unwrap_or((key, key.saturating_add(CHUNK)));
         let per_line = self.bytes_per_line(start);
         let addr =
