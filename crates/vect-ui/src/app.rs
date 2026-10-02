@@ -3691,22 +3691,43 @@ impl App {
             .or_else(|| self.view.current_row().map(|r| r.addr));
         let nav = match (self.view.current_tab(), self.view.current_functions()) {
             (Some(image_id), Some(LoadState::Ready(rows))) if !rows.is_empty() => {
-                // Секции — из пробы образа; без неё одна полоса по диапазону функций.
-                let sections: Vec<NavSection> = match self.sample_sections.get(&image_id) {
-                    Some(list) if !list.is_empty() => list
-                        .iter()
-                        .map(|s| NavSection { name: s.name.clone(), start: s.start, end: s.end })
-                        .collect(),
-                    _ => {
-                        let lo = rows.iter().map(|r| r.addr).min().unwrap_or(0);
-                        let hi = rows.iter().map(|r| r.addr).max().unwrap_or(0).saturating_add(16);
-                        vec![NavSection { name: String::new(), start: lo, end: hi }]
+                // Секции — из пробы образа; без неё одна полоса по диапазону
+                // функций (строки отсортированы по адресу). RV-H H4 (13):
+                // копируются только при пересборке — ключ несёт их отпечаток.
+                let probed = self.sample_sections.get(&image_id).filter(|l| !l.is_empty());
+                let (lo, hi) = (
+                    rows.first().map_or(0, |r| r.addr),
+                    rows.last().map_or(0, |r| r.addr.saturating_add(16)),
+                );
+                let fingerprint = match probed {
+                    Some(list) => crate::navmap::sections_fingerprint(
+                        list.len(),
+                        list[0].start,
+                        list[list.len() - 1].end,
+                    ),
+                    None => crate::navmap::sections_fingerprint(0, lo, hi),
+                };
+                let sections = || -> Vec<NavSection> {
+                    match probed {
+                        Some(list) => list
+                            .iter()
+                            .map(|s| NavSection {
+                                name: s.name.clone(),
+                                start: s.start,
+                                end: s.end,
+                            })
+                            .collect(),
+                        None => vec![NavSection { name: String::new(), start: lo, end: hi }],
                     }
                 };
                 // UI-V-7: версия карты **этого** образа (автоанализ фоновой
                 // вкладки навигатор не трогает), пересборка — не чаще 4 Гц.
-                let key =
-                    NavKey { image_id, width, version: self.view.image_map_version(image_id) };
+                let key = NavKey {
+                    image_id,
+                    width,
+                    version: self.view.image_map_version(image_id),
+                    sections: fingerprint,
+                };
                 let view = &self.view;
                 let (entry, retry) = self.nav_cache.get_or_build_throttled(
                     key,

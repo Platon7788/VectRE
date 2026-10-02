@@ -30,62 +30,103 @@ pub const MIN_BAND_PX: u32 = 24;
 /// Разделитель между полосами — «деление» навигатора.
 pub const DIVIDER_PX: u32 = 1;
 
-/// Разложить секции по `width` пикселям: по возрастанию адреса, ширина ∝
-/// размеру, но не меньше [`MIN_BAND_PX`], между полосами [`DIVIDER_PX`].
-/// Пустые секции (`end <= start`) выбрасываются. Последняя полоса кончается
-/// не позже `width` — всегда.
-pub fn layout_bands(sections: &[NavSection], width: u32) -> Vec<Band> {
-    let mut order: Vec<usize> =
-        (0..sections.len()).filter(|&i| sections[i].end > sections[i].start).collect();
-    order.sort_by_key(|&i| sections[i].start);
-    let n = order.len() as u32;
-    if n == 0 {
-        return Vec::new();
+/// Колонки `[x0, x1)` каждой секции `sorted` (по возрастанию адреса, без
+/// пустых) и есть ли между полосами разделители.
+///
+/// Пока каждой секции хватает пикселя и разделителя — ширина ∝ размеру, но
+/// не меньше [`MIN_BAND_PX`] (если влезает), между полосами [`DIVIDER_PX`];
+/// у каждой полосы ≥ 1 колонки. RV-H H4 (13): иначе (у дампа регионов
+/// больше, чем пикселей) — без разделителей, поровну: секция получает
+/// `width / n` колонки, у части секций своей колонки нет (`x0 == x1`) —
+/// они делят колонку с соседями, и их функции красят её. Прежде разделители
+/// съедали всю ширину, полос не оставалось ни одной, и навигатор дампа был
+/// пуст.
+fn layout_spans(sorted: &[NavSection], width: u32) -> (Vec<(u32, u32)>, bool) {
+    let n = sorted.len() as u32;
+    if n == 0 || width == 0 {
+        return (Vec::new(), false);
     }
     let dividers = DIVIDER_PX * (n - 1);
-    let available = width.saturating_sub(dividers);
-    let total: f64 = order.iter().map(|&i| (sections[i].end - sections[i].start) as f64).sum();
+    if n.saturating_add(dividers) > width {
+        let spans = (0..u64::from(n))
+            .map(|k| {
+                let x0 = (k * u64::from(width) / u64::from(n)) as u32;
+                let x1 = ((k + 1) * u64::from(width) / u64::from(n)) as u32;
+                (x0, x1)
+            })
+            .collect();
+        return (spans, false);
+    }
+    let available = width - dividers;
+    let total: f64 = sorted.iter().map(|s| (s.end - s.start) as f64).sum();
     // Пока ширины хватает на минимумы — минимум каждому, остаток по размеру;
-    // иначе — поровну тем, что есть, и минимумы не обещаются.
+    // иначе — поровну (не меньше пикселя: `available >= n`).
     let floor =
         if available >= MIN_BAND_PX * n { MIN_BAND_PX as f64 } else { available as f64 / n as f64 };
     let spare = (available as f64 - floor * n as f64).max(0.0);
-
-    let mut bands = Vec::with_capacity(order.len());
+    let mut spans = Vec::with_capacity(sorted.len());
     let mut cum = 0.0f64;
     let mut x0 = 0u32;
-    for (k, &i) in order.iter().enumerate() {
-        let size = (sections[i].end - sections[i].start) as f64;
+    for (k, s) in sorted.iter().enumerate() {
+        let size = (s.end - s.start) as f64;
         cum += floor + if total > 0.0 { spare * size / total } else { 0.0 };
         // Конец полосы — от накопленной суммы, не от округлённой ширины: так
         // ошибки округления не копятся, и последняя полоса кончается ровно на
         // `available` (+ разделители).
         let x1 = (cum.round() as u32).min(available) + DIVIDER_PX * k as u32;
         let x1 = x1.max(x0).min(width);
-        // Секций больше, чем пикселей (дамп с тысячами регионов): хвост
-        // получает `x0 == x1` на правом краю. Пустая полоса — не полоса:
-        // у её секции нет колонки, `column_of` ответит `None`.
-        if x1 > x0 {
-            bands.push(Band { section: i, x0, x1 });
-        }
+        spans.push((x0, x1));
         x0 = (x1 + DIVIDER_PX).min(width);
     }
-    bands
+    (spans, true)
+}
+
+/// Разложить секции по `width` пикселям ([`layout_spans`]): полосы по
+/// возрастанию адреса, `section` — индекс во **входном** срезе. Пустые
+/// секции (`end <= start`) и секции без своей колонки полос не получают.
+/// Последняя полоса кончается не позже `width` — всегда.
+#[cfg(test)]
+pub fn layout_bands(sections: &[NavSection], width: u32) -> Vec<Band> {
+    let mut order: Vec<usize> =
+        (0..sections.len()).filter(|&i| sections[i].end > sections[i].start).collect();
+    order.sort_by_key(|&i| sections[i].start);
+    let sorted: Vec<NavSection> = order.iter().map(|&i| sections[i].clone()).collect();
+    let (spans, _) = layout_spans(&sorted, width);
+    order
+        .iter()
+        .zip(spans)
+        .filter(|(_, (x0, x1))| x1 > x0)
+        .map(|(&section, (x0, x1))| Band { section, x0, x1 })
+        .collect()
 }
 
 /// Навигатор фиксированной ширины: полосы секций и отображение
 /// колонка ↔ адрес. Пересчитывается только при смене ширины или секций.
 #[derive(Debug, Clone)]
 pub struct NavMap {
+    /// По возрастанию адреса, без пустых.
     sections: Vec<NavSection>,
+    /// Колонки `[x0, x1)` секции `i` (у секции без своей колонки
+    /// `x0 == x1` — колонка соседа, в которую она попадает).
+    spans: Vec<(u32, u32)>,
+    /// Полосы — секции со своими колонками; `section` — индекс в `sections`.
     bands: Vec<Band>,
     width: u32,
+    dividers: bool,
 }
 
 impl NavMap {
-    pub fn new(sections: Vec<NavSection>, width: u32) -> Self {
-        let bands = layout_bands(&sections, width);
-        Self { sections, bands, width }
+    pub fn new(mut sections: Vec<NavSection>, width: u32) -> Self {
+        sections.retain(|s| s.end > s.start);
+        sections.sort_by_key(|s| s.start);
+        let (spans, dividers) = layout_spans(&sections, width);
+        let bands = spans
+            .iter()
+            .enumerate()
+            .filter(|(_, (x0, x1))| x1 > x0)
+            .map(|(section, &(x0, x1))| Band { section, x0, x1 })
+            .collect();
+        Self { sections, spans, bands, width, dividers }
     }
 
     pub fn width(&self) -> u32 {
@@ -96,8 +137,14 @@ impl NavMap {
         &self.bands
     }
 
-    /// Секции, из которых собран навигатор — тот же срез, что передан в
-    /// [`NavMap::new`]. Нужен рисующему коду, чтобы связать `Band.section`
+    /// Рисовать ли разделители между полосами: у плотного навигатора (секций
+    /// больше, чем пикселей) их нет — каждая колонка была бы разделителем.
+    pub fn dividers(&self) -> bool {
+        self.dividers
+    }
+
+    /// Секции навигатора по возрастанию адреса (пустые выброшены) — к ним
+    /// относится `Band.section`. Нужен рисующему коду, чтобы связать полосу
     /// с именем/диапазоном и, например, покрасить упакованные секции
     /// (`MapStatus::Packed`) поверх статусов функций.
     pub fn sections(&self) -> &[NavSection] {
@@ -105,17 +152,27 @@ impl NavMap {
     }
 
     /// Колонка, в которую попадает адрес, или `None` вне всех секций.
+    /// RV-H H4 (13): секция — двоичным поиском (прежде перебор полос на
+    /// каждую функцию: O(функций × полос) на пересборку).
     pub fn column_of(&self, addr: u64) -> Option<u32> {
-        let band = self.bands.iter().find(|b| {
-            let s = &self.sections[b.section];
-            (s.start..s.end).contains(&addr)
-        })?;
-        let s = &self.sections[band.section];
-        let px = (band.x1 - band.x0).max(1) as u128;
-        let off = (addr - s.start) as u128;
-        let len = (s.end - s.start) as u128;
-        let col = band.x0 as u128 + off * px / len;
-        let col = (col as u32).min(band.x1.saturating_sub(1)).max(band.x0);
+        if self.width == 0 {
+            return None;
+        }
+        let i = self.sections.partition_point(|s| s.start <= addr).checked_sub(1)?;
+        let s = &self.sections[i];
+        if addr >= s.end {
+            return None;
+        }
+        let (x0, x1) = self.spans[i];
+        if x1 <= x0 {
+            // Своей колонки нет — колонка соседа, в которую секция попала.
+            return Some(x0.min(self.width - 1));
+        }
+        let px = u128::from(x1 - x0);
+        let off = u128::from(addr - s.start);
+        let len = u128::from(s.end - s.start);
+        let col = u128::from(x0) + off * px / len;
+        let col = (col as u32).min(x1 - 1).max(x0);
         // Инвариант модуля: колонка всегда внутри `[0, width)`.
         (col < self.width).then_some(col)
     }
@@ -123,11 +180,15 @@ impl NavMap {
     /// Имя секции и первый адрес диапазона колонки `x`, или `None`, если
     /// колонка — разделитель или за последней полосой.
     pub fn addr_at(&self, x: u32) -> Option<(&str, u64)> {
-        let band = self.bands.iter().find(|b| (b.x0..b.x1).contains(&x))?;
+        let b = self.bands.partition_point(|b| b.x0 <= x).checked_sub(1)?;
+        let band = self.bands[b];
+        if x >= band.x1 {
+            return None;
+        }
         let s = &self.sections[band.section];
-        let px = (band.x1 - band.x0).max(1) as u128;
-        let len = (s.end - s.start) as u128;
-        let addr = s.start as u128 + (x - band.x0) as u128 * len / px;
+        let px = u128::from((band.x1 - band.x0).max(1));
+        let len = u128::from(s.end - s.start);
+        let addr = u128::from(s.start) + u128::from(x - band.x0) * len / px;
         Some((s.name.as_str(), addr as u64))
     }
 
@@ -148,13 +209,27 @@ impl NavMap {
     }
 }
 
-/// По какому ключу навигатор считается заново: другой образ, другая ширина
-/// или изменившаяся карта снимков (`ViewState::snapshots_version`).
+/// По какому ключу навигатор считается заново: другой образ, другая ширина,
+/// другие секции или изменившаяся карта снимков
+/// (`ViewState::image_map_version`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NavKey {
     pub image_id: u64,
     pub width: u32,
     pub version: u64,
+    /// RV-H H4 (13): отпечаток секций ([`sections_fingerprint`]) — секции
+    /// копируются в навигатор только при пересборке, не каждый кадр.
+    pub sections: u64,
+}
+
+/// Отпечаток списка секций для [`NavKey`]: число, начало первой, конец
+/// последней — секции образа приходят пробой один раз; другой список с
+/// теми же тремя числами у того же образа не бывает.
+#[must_use]
+pub fn sections_fingerprint(len: usize, first_start: u64, last_end: u64) -> u64 {
+    (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ first_start.rotate_left(17)
+        ^ last_end.rotate_left(41)
 }
 
 /// Готовый навигатор: раскладка, статус каждой колонки и, для
@@ -196,7 +271,7 @@ impl NavCache {
         sections: &[NavSection],
         build: &mut dyn FnMut(&NavMap) -> StatusesWithKinds,
     ) -> &NavEntry {
-        self.get_or_build_throttled(key, sections, std::time::Duration::ZERO, build).0
+        self.get_or_build_throttled(key, &|| sections.to_vec(), std::time::Duration::ZERO, build).0
     }
 
     /// То же, но пересборка из-за одной лишь новой версии (тот же образ и
@@ -205,7 +280,7 @@ impl NavCache {
     pub fn get_or_build_throttled(
         &mut self,
         key: NavKey,
-        sections: &[NavSection],
+        sections: &dyn Fn() -> Vec<NavSection>,
         min_interval: std::time::Duration,
         build: &mut dyn FnMut(&NavMap) -> StatusesWithKinds,
     ) -> (&NavEntry, Option<std::time::Duration>) {
@@ -213,7 +288,10 @@ impl NavCache {
         let mut retry = None;
         let stale = self.key != Some(key) || self.entry.is_none();
         let only_version = self.key.is_some_and(|k| {
-            k.image_id == key.image_id && k.width == key.width && k.version != key.version
+            k.image_id == key.image_id
+                && k.width == key.width
+                && k.sections == key.sections
+                && k.version != key.version
         });
         let since = self.built_at.map(|t| now.saturating_duration_since(t));
         let wait = match since {
@@ -223,7 +301,7 @@ impl NavCache {
             _ => None,
         };
         if stale && wait.is_none() {
-            let map = NavMap::new(sections.to_vec(), key.width);
+            let map = NavMap::new(sections(), key.width);
             let (statuses, suspicious_kinds) = build(&map);
             debug_assert_eq!(statuses.len(), suspicious_kinds.len());
             self.entry = Some(NavEntry { map, statuses, suspicious_kinds });
@@ -290,6 +368,73 @@ mod tests {
         }
         let statuses = map.column_statuses(sections.iter().map(|s| (s.start, MapStatus::Ready)));
         assert_eq!(statuses.len(), width as usize);
+    }
+
+    /// RV-H H4 (13): 20 000 регионов дампа в 1 500 пикселях — навигатор не
+    /// пуст (прежде разделители съедали всю ширину: 0 полос, 0 колонок),
+    /// без разделителей, каждая колонка — полоса, каждая функция — в своей
+    /// колонке по порядку адресов, колонка → адрес → та же колонка.
+    #[test]
+    fn a_dump_with_more_regions_than_pixels_fills_the_navigator() {
+        let width = 1500;
+        let sections: Vec<NavSection> = (0..20_000u64)
+            .map(|i| {
+                sec(
+                    &format!("r{i}"),
+                    0x1000_0000 + i * 0x2_0000,
+                    0x1000_0000 + i * 0x2_0000 + 0x1_0000,
+                )
+            })
+            .collect();
+        let map = NavMap::new(sections.clone(), width);
+        assert!(!map.dividers());
+        let covered: u32 = map.bands().iter().map(|b| b.x1 - b.x0).sum();
+        assert_eq!(covered, width, "every column belongs to a band");
+        let statuses =
+            map.column_statuses(sections.iter().map(|s| (s.start + 0x10, MapStatus::Ready)));
+        assert!(statuses.iter().all(|s| *s == MapStatus::Ready), "no blank column");
+        let mut last = 0;
+        for s in &sections {
+            let col = map.column_of(s.start).expect("a column");
+            assert!(col >= last && col < width, "{} -> {col}", s.name);
+            last = col;
+            assert!(map.column_of(s.end).is_none(), "the hole after {}", s.name);
+        }
+        for x in [0, 1, 777, width - 1] {
+            let (_, addr) = map.addr_at(x).expect("on a band");
+            assert_eq!(map.column_of(addr), Some(x));
+        }
+    }
+
+    /// RV-H H4 (13): секции копируются в навигатор только при пересборке —
+    /// кадр с тем же ключом их не трогает (прежде копия имён 20 000
+    /// регионов каждый кадр).
+    #[test]
+    fn the_cache_asks_for_sections_only_when_it_rebuilds() {
+        let mut cache = NavCache::default();
+        let asked = std::cell::Cell::new(0);
+        let sections = || {
+            asked.set(asked.get() + 1);
+            vec![sec(".text", 0x1000, 0x2000)]
+        };
+        let mut build = |_: &NavMap| (vec![MapStatus::Empty; 10], vec![0u8; 10]);
+        let key = NavKey { image_id: 1, width: 10, version: 1, sections: 7 };
+        for _ in 0..5 {
+            cache.get_or_build_throttled(key, &sections, std::time::Duration::ZERO, &mut build);
+        }
+        assert_eq!(asked.get(), 1);
+        let other = NavKey { sections: 8, ..key };
+        cache.get_or_build_throttled(
+            other,
+            &sections,
+            std::time::Duration::from_secs(60),
+            &mut build,
+        );
+        assert_eq!(asked.get(), 2, "other sections rebuild at once, not throttled");
+        assert_ne!(
+            sections_fingerprint(3, 0x1000, 0x5000),
+            sections_fingerprint(4, 0x1000, 0x5000)
+        );
     }
 
     #[test]
@@ -380,17 +525,37 @@ mod tests {
             (vec![MapStatus::Empty; 10], vec![0u8; 10])
         };
         let sections = vec![sec(".text", 0x1000, 0x2000)];
-        cache.get_or_build(NavKey { image_id: 1, width: 10, version: 7 }, &sections, &mut build);
-        cache.get_or_build(NavKey { image_id: 1, width: 10, version: 7 }, &sections, &mut build);
+        cache.get_or_build(
+            NavKey { image_id: 1, width: 10, version: 7, sections: 0 },
+            &sections,
+            &mut build,
+        );
+        cache.get_or_build(
+            NavKey { image_id: 1, width: 10, version: 7, sections: 0 },
+            &sections,
+            &mut build,
+        );
         assert_eq!(builds.get(), 1, "same key → cached");
-        cache.get_or_build(NavKey { image_id: 1, width: 10, version: 8 }, &sections, &mut build);
+        cache.get_or_build(
+            NavKey { image_id: 1, width: 10, version: 8, sections: 0 },
+            &sections,
+            &mut build,
+        );
         assert_eq!(builds.get(), 2, "map changed → rebuilt");
-        cache.get_or_build(NavKey { image_id: 1, width: 12, version: 8 }, &sections, &mut build);
+        cache.get_or_build(
+            NavKey { image_id: 1, width: 12, version: 8, sections: 0 },
+            &sections,
+            &mut build,
+        );
         assert_eq!(builds.get(), 3, "width changed → rebuilt");
-        cache.get_or_build(NavKey { image_id: 2, width: 12, version: 8 }, &sections, &mut build);
+        cache.get_or_build(
+            NavKey { image_id: 2, width: 12, version: 8, sections: 0 },
+            &sections,
+            &mut build,
+        );
         assert_eq!(builds.get(), 4, "another image → rebuilt");
         let entry = cache.get_or_build(
-            NavKey { image_id: 2, width: 12, version: 8 },
+            NavKey { image_id: 2, width: 12, version: 8, sections: 0 },
             &sections,
             &mut build,
         );
@@ -411,18 +576,20 @@ mod tests {
         };
         let sections = vec![sec(".text", 0x1000, 0x2000)];
         let long = std::time::Duration::from_secs(60);
-        let key = |image_id, width, version| NavKey { image_id, width, version };
-        let (_, retry) = cache.get_or_build_throttled(key(1, 10, 1), &sections, long, &mut build);
+        let key = |image_id, width, version| NavKey { image_id, width, version, sections: 0 };
+        let (_, retry) =
+            cache.get_or_build_throttled(key(1, 10, 1), &|| sections.clone(), long, &mut build);
         assert_eq!((builds.get(), retry), (1, None));
-        let (_, retry) = cache.get_or_build_throttled(key(1, 10, 2), &sections, long, &mut build);
+        let (_, retry) =
+            cache.get_or_build_throttled(key(1, 10, 2), &|| sections.clone(), long, &mut build);
         assert_eq!(builds.get(), 1, "a snapshot storm does not rebuild every frame");
         assert!(retry.is_some(), "…but asks for a repaint to catch up");
-        cache.get_or_build_throttled(key(1, 12, 2), &sections, long, &mut build);
+        cache.get_or_build_throttled(key(1, 12, 2), &|| sections.clone(), long, &mut build);
         assert_eq!(builds.get(), 2, "width change → at once");
-        cache.get_or_build_throttled(key(2, 12, 2), &sections, long, &mut build);
+        cache.get_or_build_throttled(key(2, 12, 2), &|| sections.clone(), long, &mut build);
         assert_eq!(builds.get(), 3, "another image → at once");
         let zero = std::time::Duration::ZERO;
-        cache.get_or_build_throttled(key(2, 12, 3), &sections, zero, &mut build);
+        cache.get_or_build_throttled(key(2, 12, 3), &|| sections.clone(), zero, &mut build);
         assert_eq!(builds.get(), 4, "past the interval the new version is built");
     }
 

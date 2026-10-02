@@ -410,7 +410,7 @@ pub(crate) fn paint_ida_nav_bar(
                 run_status = status;
             }
         }
-        if band.x1 < nav.map.width() {
+        if nav.map.dividers() && band.x1 < nav.map.width() {
             painter.vline(
                 col_x(band.x1) + 0.5,
                 inner.y_range(),
