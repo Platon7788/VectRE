@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use vect_db::queries::with_discovery_cancel;
-use vect_db::{Db, catch_cancelled, function_map, layout_near, pointer_relocations};
+use vect_db::{Db, catch_cancelled, dump_heaps, function_map, layout_near, pointer_relocations};
 
 fn corpus(name: &str) -> Option<PathBuf> {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build").join(name);
@@ -216,4 +216,36 @@ fn closing_a_job_mid_rdex_build_returns_within_the_bound_on_mshtml() {
         assert!(latency < bound, "{what}: {latency:?} after the flag (full build {full:?})");
     }
     eprintln!("{}", report.join("\n"));
+}
+
+#[path = "../../vect-image/tests/common/minidump.rs"]
+mod minidump;
+
+/// F17 (rdex K1): обход куч дампа — запрос с пробой базы. Поднятый флаг
+/// задания — отмена без memo; без флага — обход (отказы rdex внутри
+/// ответа, не пусто), один раз на образ; у PE — «не дамп» без обхода.
+#[test]
+fn a_cancelled_heap_walk_leaves_no_memo_and_the_next_call_walks_once() {
+    let base = 0x7FF6_0000_0000u64;
+    let page = vec![0u8; 0x1000];
+    let file = minidump::DumpFile::write(&minidump::minidump_with_modules(
+        &[(base, &page)],
+        &[(base, 0x1000, r"C:\app.exe")],
+    ));
+    let (db, img) = vect_db::open_path(&file.0).unwrap();
+    let cancelled =
+        catch_cancelled(|| with_discovery_cancel(raised(), || dump_heaps(&db, img).clone()));
+    assert_eq!(cancelled, None);
+    db.take_executed();
+
+    let walked = dump_heaps(&db, img).clone();
+    assert_eq!(executed(&db, "dump_heaps"), 1, "walked anew, not served from a memo");
+    let heaps = walked.heaps().expect("a dump is walked");
+    assert!(heaps.heaps.is_empty() && !heaps.refusals.is_empty(), "{heaps:?}");
+    assert_eq!(dump_heaps(&db, img), &walked);
+    assert_eq!(executed(&db, "dump_heaps"), 0, "one walk per image");
+
+    let Some(path) = corpus("lua-x64-O2.exe") else { return };
+    let (db, img) = vect_db::open_path(&path).unwrap();
+    assert_eq!(dump_heaps(&db, img), &vect_image::HeapWalk::NotADump);
 }

@@ -318,7 +318,11 @@ fn a_dump_modules_relocation_walk_notes_reach_the_image_diagnostics() {
     assert!(img.parsed(&db).diagnostics().is_empty(), "{:?}", img.parsed(&db).diagnostics());
     let shown = vect_db::image_diagnostics(&db, img);
     let head = format!("relocation directory of walked.dll at {base:#x}: PE1001: ");
-    assert!(matches!(&shown[..], [line] if line.starts_with(&head)), "{shown:?}");
+    // F17: за строками релокаций — что сказал обход куч (у дампа без нитей —
+    // нет TEB, строкой на мир).
+    let [line, heaps @ ..] = &shown[..] else { panic!("{shown:?}") };
+    assert!(line.starts_with(&head), "{shown:?}");
+    assert!(!heaps.is_empty() && heaps.iter().all(|l| l.starts_with("heap walk")), "{shown:?}");
     assert_eq!(
         vect_db::pointer_relocations(&db, img).sites,
         [base + u64::from(pe_fixture::PDATA_RVA) + 0x10]

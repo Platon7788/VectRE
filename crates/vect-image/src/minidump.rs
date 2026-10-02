@@ -211,6 +211,9 @@ pub(crate) struct DumpImage {
     /// Они же и образы модулей с диска там, где страниц нет (см. модуль);
     /// `None` — у всех модулей заголовки захвачены.
     with_disk: Option<DiskBacked>,
+    /// Загрузчик rdex, когда вида с диска нет (у вида он — владелец):
+    /// обходу куч (`walk_dump_heaps`, F17) нужен загрузчик, а не память.
+    loader: Option<MinidumpLoader<'static>>,
     bits: u32,
     base: u64,
     end: u64,
@@ -242,6 +245,14 @@ impl DumpImage {
 
     /// Память для читателей rdex по адресу (`.pdata` модуля): байты дампа,
     /// а у дампа с модулями без страниц — и образы этих модулей с диска.
+    /// Загрузчик rdex этого дампа (сам или владелец вида с диска).
+    pub(crate) fn loader(&self) -> Option<&MinidumpLoader<'static>> {
+        match &self.with_disk {
+            Some(view) => Some(view.borrow_owner()),
+            None => self.loader.as_ref(),
+        }
+    }
+
     pub(crate) fn memory(&self) -> &dyn MemoryTrait {
         match &self.with_disk {
             Some(view) => view.borrow_dependent(),
@@ -306,6 +317,7 @@ fn with_disk_images(
     let mut headerless: Vec<&Module> =
         modules.iter().filter(|m| mapped_headers(&*dump.memory, m.base).is_err()).collect();
     if headerless.is_empty() {
+        dump.loader = Some(loader);
         return Ok(Vec::new());
     }
     // Враждебный список модулей может поставить два модуля на одну базу. Вид
@@ -701,6 +713,7 @@ fn from_loader(
     let mut dump = DumpImage {
         memory,
         with_disk: None,
+        loader: None,
         bits,
         base,
         end,

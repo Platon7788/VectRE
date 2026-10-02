@@ -74,6 +74,7 @@ const _: () = assert!(rdex::facts::FACTS_VERSION == 17);
 mod cancel;
 mod directories;
 mod exports;
+mod heaps;
 mod imports;
 mod minidump;
 mod module_index;
@@ -85,6 +86,7 @@ pub mod test_input;
 
 pub use cancel::{Cancel, Cancelled};
 pub use directories::{ExportedSymbol, FunctionBounds};
+pub use heaps::{HeapWalk, heap_diagnostics, width_bits};
 pub use imports::Import;
 pub use minidump::{
     DumpMeta, GuessedProtection, HeaderlessModule, HiddenEvidence, HiddenModuleInfo, LdrList,

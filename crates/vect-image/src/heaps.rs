@@ -1,0 +1,139 @@
+//! Кучи захваченного процесса (rdex K1, фасад 17): каждый блок каждой кучи
+//! дампа — по метаданным самого аллокатора, с состоянием и доказательством.
+//!
+//! Обход — дверь rdex `walk_dump_heaps` над загрузчиком дампа, с пробой
+//! отмены ([`Cancel`], R8): линейный по захваченным байтам куч (на дампах
+//! владельца 1,3 ГБ — 7–25 мс release, замер rdex). Здесь он не
+//! кэшируется: раз на образ его считает запрос `vect_db::dump_heaps`, и
+//! ответ делят все (GUI, агент MCP) через `Arc`.
+//!
+//! Три состояния не смешиваются: PE-файл — [`HeapWalk::NotADump`] (у файла
+//! куч нет, это не пустой список), обойдённый дамп —
+//! [`HeapWalk::Walked`] (с отказами rdex внутри), отмена — [`Cancelled`]
+//! (частичного ответа нет).
+//!
+//! Отказы и заметки обхода — строками диагностики образа
+//! ([`heap_diagnostics`]): по коду rdex (`code()`) и его фразе, без выбора
+//! по вариантам, сгруппированно — строка на мир и код, на код по всем
+//! кучам, на код заметки, а не строка на блок.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use rdex::facts::{DumpHeaps, HeapRefusal, HeapWidth, walk_dump_heaps};
+
+use crate::cancel::{Cancel, Cancelled};
+use crate::pe::{Image, Inner};
+
+/// Ответ обхода куч образа ([`Image::dump_heaps`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeapWalk {
+    /// Образ — PE-файл: куч у файла нет (они есть только у процесса).
+    NotADump,
+    /// Дамп обойдён: кучи, отказы мира и куч, заметки — как ответил rdex.
+    Walked(Arc<DumpHeaps>),
+}
+
+impl HeapWalk {
+    /// Кучи обойдённого дампа; `None` — не дамп.
+    #[must_use]
+    pub fn heaps(&self) -> Option<&DumpHeaps> {
+        match self {
+            HeapWalk::Walked(heaps) => Some(heaps),
+            HeapWalk::NotADump => None,
+        }
+    }
+}
+
+impl Image {
+    /// Кучи захваченного процесса — один обход rdex (`walk_dump_heaps`) с
+    /// пробой `cancel` и потолками `rdex::limits` по умолчанию. PE —
+    /// [`HeapWalk::NotADump`]; отмена — `Err(Cancelled)`, не неполный
+    /// список. Считается на каждый вызов: кэш — у вызывающего
+    /// (`vect_db::dump_heaps`).
+    pub fn dump_heaps(&self, cancel: &Cancel) -> Result<HeapWalk, Cancelled> {
+        let Inner::Dump(dump) = &self.inner else { return Ok(HeapWalk::NotADump) };
+        let loader = dump.loader().expect("an opened dump keeps its loader (minidump::open_path)");
+        let heaps = walk_dump_heaps(loader, &cancel.heap_options())?;
+        Ok(HeapWalk::Walked(Arc::new(heaps)))
+    }
+}
+
+/// Ширина мира кучи в битах (32, 64).
+#[must_use]
+pub fn width_bits(width: HeapWidth) -> u64 {
+    width.pointer_bytes() * 8
+}
+
+/// Строки диагностики образа из обхода куч: отказы уровня мира (нет TEB,
+/// не найден список куч) — строка на мир и код; отказы куч — строка на код
+/// по всем кучам (сколько раз, в скольких кучах, первый — адресом и
+/// кучей); заметки обхода (`PE0167`, …) — строка на код. Код и фраза —
+/// rdex (`code()` и `Display`), без разбора вариантов: новый код rdex
+/// попадает сюда без правки. Порядок — по коду. Пусто — обход ничего не
+/// сказал.
+#[must_use]
+pub fn heap_diagnostics(heaps: &DumpHeaps) -> Vec<String> {
+    let mut out = Vec::new();
+
+    let mut worlds: BTreeMap<(u64, &str), (usize, &HeapRefusal)> = BTreeMap::new();
+    for (width, refusal) in &heaps.refusals {
+        worlds.entry((width_bits(*width), refusal.code())).or_insert((0, refusal)).0 += 1;
+    }
+    for ((bits, _), (n, first)) in worlds {
+        out.push(format!("heap walk, {bits}-bit world: {first}{}", more_like_it(n)));
+    }
+
+    let mut codes: BTreeMap<&str, Group<'_>> = BTreeMap::new();
+    for (h, heap) in heaps.heaps.iter().enumerate() {
+        for refusal in &heap.refusals {
+            let group = codes.entry(refusal.code()).or_insert(Group {
+                times: 0,
+                heaps: 0,
+                last_heap: None,
+                first: refusal,
+                base: heap.base,
+                bits: width_bits(heap.width),
+            });
+            group.times += 1;
+            if group.last_heap != Some(h) {
+                group.heaps += 1;
+                group.last_heap = Some(h);
+            }
+        }
+    }
+    let total = heaps.heaps.len();
+    for (code, g) in codes {
+        let at = g.first.at.map(|at| format!(" at {at:#x}")).unwrap_or_default();
+        out.push(format!(
+            "heap walk: {code} {} time(s) in {} of {total} heap(s): {} (first{at} in the {}-bit \
+             heap at {:#x})",
+            g.times, g.heaps, g.first.reason, g.bits, g.base
+        ));
+    }
+
+    let mut notes: BTreeMap<&str, (usize, String)> = BTreeMap::new();
+    for note in heaps.notes.iter() {
+        notes.entry(note.code).or_insert((0, note.to_string())).0 += 1;
+    }
+    for (n, first) in notes.into_values() {
+        out.push(format!("heap walk note: {first}{}", more_like_it(n)));
+    }
+    out
+}
+
+/// Отказы куч с одним кодом: сколько раз, в скольких кучах, первый.
+struct Group<'a> {
+    times: usize,
+    heaps: usize,
+    /// Индекс кучи последнего учтённого отказа: кучи идут по порядку.
+    last_heap: Option<usize>,
+    first: &'a HeapRefusal,
+    base: u64,
+    bits: u64,
+}
+
+/// Хвост строки о `n` одинаковых отказах: пусто у одного.
+fn more_like_it(n: usize) -> String {
+    if n > 1 { format!("; and {} more like it", n - 1) } else { String::new() }
+}

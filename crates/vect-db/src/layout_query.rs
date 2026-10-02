@@ -41,12 +41,20 @@ pub fn pointer_relocations(db: &dyn Db, img: ImageInput) -> vect_image::PointerR
 /// данных) раньше баннера, так что ответ здесь — из memo, без второго
 /// обхода. У PE те же строки уже в `Image::diagnostics` (F12b), и второй
 /// раз они не добавляются. Отмена — как у `pointer_relocations`.
+///
+/// F17: у дампа — и что сказал обход его куч ([`crate::dump_heaps`]):
+/// отказы и заметки rdex строкой на код ([`vect_image::heap_diagnostics`]),
+/// после строк релокаций. Обход здесь и случается в GUI — в фоне, в
+/// задании баннера (см. `heaps_query`).
 #[salsa::tracked(returns(ref))]
 pub fn image_diagnostics(db: &dyn Db, img: ImageInput) -> Vec<String> {
     let image = img.parsed(db);
     let mut out = image.diagnostics().to_vec();
     if image.is_dump() {
         out.extend(pointer_relocations(db, img).refused.iter().cloned());
+        if let Some(heaps) = crate::dump_heaps(db, img).heaps() {
+            out.extend(vect_image::heap_diagnostics(heaps));
+        }
     }
     out
 }
