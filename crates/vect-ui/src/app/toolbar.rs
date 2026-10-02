@@ -8,7 +8,8 @@ use crate::navmap::{NavKey, NavSection};
 use crate::view::{LoadState, is_scratch};
 use egui_material_icons::icons::ICON_SEARCH;
 
-use super::{App, strip_analysis_of};
+use super::App;
+use super::autoanalyze::strip_analysis_of;
 
 impl App {
     pub(super) fn consume_tool_hotkeys(&mut self, ui: &Ui) {

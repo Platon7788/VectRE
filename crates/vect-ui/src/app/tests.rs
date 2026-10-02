@@ -21,6 +21,8 @@ use super::*;
 use crate::i18n::Key;
 use crate::nav::NavItem;
 use crate::project_hub;
+use crate::sound::Cue;
+use crate::view::LoadState;
 use crate::worker::Msg;
 use crate::worker::ProjectFileOp;
 use egui::Ui;

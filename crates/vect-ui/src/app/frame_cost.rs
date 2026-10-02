@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 use egui_listing::{Line, LineBuilder, LineKind};
 use vect_project::ImageKind;
 
-use super::{App, LoadState, Phase};
+use super::{App, Phase};
 use crate::listing_doc::{CHUNK, DocSection, ListingDoc};
 use crate::navmap::{NavMap, NavSection};
 use crate::sample_probe::SectionInfo;
-use crate::view::{FunctionRow, FunctionSnapshot, ImageTab, ViewState};
+use crate::view::{FunctionRow, FunctionSnapshot, ImageTab, LoadState, ViewState};
 use crate::worker::Msg;
 
 const ID: u64 = crate::SCRATCH_IMAGE_ID;
