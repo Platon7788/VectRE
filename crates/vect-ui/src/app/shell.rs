@@ -5,9 +5,11 @@ use std::time::Instant;
 
 use egui::{Frame, Margin, RichText, Ui};
 
+use super::drop::sample_dialog;
+use super::drop::vectre_dialog;
 use super::{
     App, DLG_OPEN, LEFT_GAP, LEFT_PAD, PaneBehavior, Phase, SETTINGS_SAVE_DEBOUNCE, SPLASH_HOLD,
-    SPLIT_GRAB_RADIUS, sample_dialog, vectre_dialog,
+    SPLIT_GRAB_RADIUS,
 };
 use crate::chrome::{self, ChromeAction};
 use crate::confirm::{self, ConfirmChoice, ConfirmKind};

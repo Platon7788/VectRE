@@ -14,6 +14,8 @@ mod search;
 mod tool_windows;
 mod uifix;
 
+use super::drop::DropAction;
+use super::drop::classify_drop;
 use super::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
