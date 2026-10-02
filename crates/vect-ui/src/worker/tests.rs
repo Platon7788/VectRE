@@ -1,5 +1,7 @@
 //! Тесты рабочего потока: общие помощники; сами тесты — в `tests/<тема>.rs`.
 
+use super::banner::push_debug_context;
+use super::banner::push_dump_meta;
 use super::dispatch::PanicFallback;
 use super::dispatch::run_cancellable;
 use super::opened::open_job_db;
