@@ -1,15 +1,14 @@
 //! Полосы инструментов вкладки и навигатора, горячие клавиши, пауза, «несохранённое».
 
 use egui::Ui;
-
-use crate::confirm::ConfirmKind;
-use crate::i18n::Key;
-use crate::navmap::{NavKey, NavSection};
-use crate::view::{LoadState, is_scratch};
 use egui_material_icons::icons::ICON_SEARCH;
 
 use super::App;
 use super::autoanalyze::strip_analysis_of;
+use crate::confirm::ConfirmKind;
+use crate::i18n::Key;
+use crate::navmap::{NavKey, NavSection};
+use crate::view::{LoadState, is_scratch};
 
 impl App {
     pub(super) fn consume_tool_hotkeys(&mut self, ui: &Ui) {

@@ -3,19 +3,18 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::sample_probe::{self};
 use egui::{RichText, Ui};
+use egui_modal::{ButtonKind, Modal, ModalIcon};
 use vect_project::ImageKind;
 
+use super::{App, SAMPLE_OFFER_WIDTH, format_bytes, truncate_middle};
 use crate::confirm::ConfirmKind;
 use crate::i18n::Key;
-use crate::project_hub::{self};
+use crate::project_hub;
+use crate::sample_probe;
 use crate::theme::{ink, ink_dim, muted};
 use crate::view::is_scratch;
 use crate::worker::Job;
-use egui_modal::{ButtonKind, Modal, ModalIcon};
-
-use super::{App, SAMPLE_OFFER_WIDTH, format_bytes, truncate_middle};
 
 fn sample_offer_row(ui: &mut Ui, label: &str, value: &str) {
     ui.label(RichText::new(label).size(11.5).color(muted()));

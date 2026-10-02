@@ -5,12 +5,11 @@ use std::time::Instant;
 
 use super::messages::job_image;
 use super::project_io::sidecar_pdb_path;
+use super::{App, PerfSession};
 use crate::analysis::AnalysisState;
 use crate::i18n::Key;
 use crate::view::LoadState;
 use crate::worker::Job;
-
-use super::{App, PerfSession};
 
 impl App {
     /// Открытие файла / проекта, смена имён: задания в полёте отменены, их

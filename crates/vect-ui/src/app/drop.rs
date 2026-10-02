@@ -4,10 +4,9 @@ use std::path::{Path, PathBuf};
 
 use egui::{Color32, FontId, Ui};
 
+use super::App;
 use crate::i18n::{Key, Locale};
 use crate::theme::ink;
-
-use super::App;
 
 impl App {
     /// egui-winit already maps OS drag-drop into `raw.dropped_files` /

@@ -14,30 +14,29 @@ mod search;
 mod tool_windows;
 mod uifix;
 
-use super::drop::DropAction;
-use super::drop::classify_drop;
-use super::panes::cfg_graph_pane;
-use super::*;
-use crate::i18n::Key;
-use crate::nav::NavItem;
-use crate::project_hub;
-use crate::sound::Cue;
-use crate::view::LoadState;
-use crate::worker::Msg;
-use crate::worker::ProjectFileOp;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
 use egui::Ui;
 use egui_material_icons::icons::{
     ICON_ACCOUNT_TREE, ICON_ALT_ROUTE, ICON_CODE, ICON_DATA_OBJECT, ICON_DOWNLOAD, ICON_EDIT,
     ICON_SEARCH, ICON_SETTINGS, ICON_TAG, ICON_TERMINAL, ICON_UPLOAD,
 };
 use egui_vtable::TableEvents;
-use panes::loading_line;
-use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
-use std::time::Duration;
 use vect_project::ImageKind;
+
+use super::drop::{DropAction, classify_drop};
+use super::panes::{cfg_graph_pane, loading_line};
+use super::*;
+use crate::i18n::Key;
+use crate::nav::NavItem;
+use crate::project_hub;
+use crate::sound::Cue;
+use crate::view::LoadState;
+use crate::worker::{Msg, ProjectFileOp};
 
 fn six_rows() -> Vec<crate::view::FunctionRow> {
     let base = 0x1400_0000;

@@ -1,15 +1,6 @@
 //! Окна инструментов: настройки, консоль, граф, C, hex, xrefs, отладка, каталоги, поиск.
 
 use egui::{RichText, Ui};
-
-use crate::i18n::Key;
-use crate::mcp_host::HostStatus;
-use crate::settings::{self};
-use crate::theme::{danger, muted};
-use crate::tools::CatalogCtx;
-use crate::view::{FunctionRow, LoadState};
-use crate::vtable::GraphKey;
-use crate::windows::{WindowSpec, tool_window};
 use egui_material_icons::icons::{
     ICON_ACCOUNT_TREE, ICON_ALT_ROUTE, ICON_CODE, ICON_DATA_OBJECT, ICON_DOWNLOAD, ICON_SEARCH,
     ICON_SETTINGS, ICON_TAG, ICON_TERMINAL, ICON_UPLOAD,
@@ -17,6 +8,14 @@ use egui_material_icons::icons::{
 
 use super::App;
 use super::panes::cfg_graph_pane;
+use crate::i18n::Key;
+use crate::mcp_host::HostStatus;
+use crate::settings;
+use crate::theme::{danger, muted};
+use crate::tools::CatalogCtx;
+use crate::view::{FunctionRow, LoadState};
+use crate::vtable::GraphKey;
+use crate::windows::{WindowSpec, tool_window};
 
 // Геометрия инструментальных окон (`windows::tool_window`): где появляются
 // и в каких пределах тянутся. Позицию и размер после этого помнит окно.

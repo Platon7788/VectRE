@@ -5,17 +5,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{RichText, Ui};
+use egui_material_icons::icons::ICON_EDIT;
 
 use super::tool_windows::RENAME_WINDOW;
+use super::{App, RenameState, Unacked, UnackedSeed};
 use crate::i18n::Key;
 use crate::listing_doc::ListingDoc;
 use crate::theme::muted;
 use crate::view::{LoadState, ViewState, is_scratch};
 use crate::windows::tool_window;
 use crate::worker::Job;
-use egui_material_icons::icons::ICON_EDIT;
-
-use super::{App, RenameState, Unacked, UnackedSeed};
 
 impl App {
     /// Открыть диалог имени для текущей функции.

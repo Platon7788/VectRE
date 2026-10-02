@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::sample_probe::SampleProbe;
 use egui_tiles::Tree;
 
 use crate::analysis::AnalysisState;
@@ -18,6 +17,7 @@ use crate::listing_source::XrefCache;
 use crate::nav::NavState;
 use crate::navmap::NavCache;
 use crate::project_hub::ProjectModalState;
+use crate::sample_probe::SampleProbe;
 use crate::settings::{self, Settings};
 use crate::sound::Sound;
 use crate::tiles::{self, Pane};
@@ -738,9 +738,8 @@ mod frame_cost;
 #[cfg(test)]
 mod panes_test;
 
-mod agent;
-
 mod aa_start;
+mod agent;
 mod annotations;
 mod autoanalyze;
 mod drop;

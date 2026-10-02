@@ -54,15 +54,15 @@ use vect_mcp::journal::WriteChange;
 use vect_mcp::{AgentCmd, AgentReply, CurrentView, TabRef, TabState};
 
 use super::App;
-// `super::Phase` в `harness_api` (дочерний модуль) идёт через этот импорт.
-#[cfg(any(test, feature = "test-harness"))]
-use super::Phase;
 use crate::i18n::Key;
 use crate::mcp_host::{
     Bridge, Envelope, HostConfig, HostStatus, McpHost, McpJournal, UiLink, Waker,
 };
 use crate::settings::model::JournalArgs;
 use crate::view::is_scratch;
+// `super::Phase` в `harness_api` (дочерний модуль) идёт через этот импорт.
+#[cfg(any(test, feature = "test-harness"))]
+use super::Phase;
 
 /// Метка заданий открытия от агента (как `HUB_TAG` у хаба): ответ воркера с
 /// ней — ответ ровно этого открытия. Эпохи вкладок — малые числа, хаб —
@@ -480,11 +480,9 @@ impl App {
     }
 }
 
-mod view_cmds;
-
-mod writes;
-
 mod opens;
+mod view_cmds;
+mod writes;
 
 #[cfg(any(test, feature = "test-harness"))]
 mod harness_api;

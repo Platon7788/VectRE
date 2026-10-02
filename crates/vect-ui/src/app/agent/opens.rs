@@ -8,12 +8,10 @@ use vect_mcp::{
     TabState,
 };
 
-use super::App;
+use super::{AgentTab, App, CtxKey, OpenReq, TabKey, agent_tag};
 use crate::mcp_host::Envelope;
 use crate::view::{LoadState, is_scratch};
 use crate::worker::{Job, Msg};
-
-use super::{AgentTab, CtxKey, OpenReq, TabKey, agent_tag};
 
 impl App {
     /// `open` агента (спек MG §8): файл со слотом — его вкладка; вкладка

@@ -4,18 +4,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use egui::Ui;
+use egui_vtable::{TableEvents, virtual_table};
 
-use super::panes::loading_line;
-use super::panes::pane_state_line;
+use super::panes::{loading_line, pane_state_line};
+use super::{App, ChunkFailure, chunk_retry_after, sections_key};
 use crate::i18n::Key;
 use crate::listing_doc::{ChunkArrow, DocSection, ListingDoc};
 use crate::theme::{danger, muted};
 use crate::view::LoadState;
 use crate::vtable::{SegmentCtx, section_has_va};
 use crate::worker::Job;
-use egui_vtable::{TableEvents, virtual_table};
-
-use super::{App, ChunkFailure, chunk_retry_after, sections_key};
 
 impl App {
     /// Тело блока «Сегменты» (заголовок рисует блок): таблица Имя | Старт до

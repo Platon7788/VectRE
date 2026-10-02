@@ -7,13 +7,12 @@ use std::time::Instant;
 
 use vect_project::{FunctionIndex, FunctionIndexRow};
 
+use super::{App, SETTINGS_SAVE_DEBOUNCE};
 use crate::i18n::Key;
 use crate::listing_doc::ListingDoc;
-use crate::settings::{self};
+use crate::settings;
 use crate::view::{LoadState, is_scratch};
 use crate::worker::Job;
-
-use super::{App, SETTINGS_SAVE_DEBOUNCE};
 
 impl App {
     /// UI-C-17 (аудит 2026-09-23): настройки меняются потоком (ползунок,

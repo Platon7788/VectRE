@@ -9,14 +9,13 @@ use egui::{
 };
 use egui_tiles::{Behavior, SimplificationOptions, TileId, UiResponse};
 
+use super::{App, PaneBehavior, TILES_SAVE_DEBOUNCE};
 use crate::i18n::{Key, Locale};
 use crate::listing_source::{DocSource, XrefCache};
 use crate::theme::{chrome_bg, danger, hair, ink, muted};
 use crate::tiles::{self, Pane};
 use crate::view::{LoadState, ViewState};
 use crate::vtable::GraphKey;
-
-use super::{App, PaneBehavior, TILES_SAVE_DEBOUNCE};
 
 impl App {
     pub(super) fn snapshot_tiles(&mut self) {

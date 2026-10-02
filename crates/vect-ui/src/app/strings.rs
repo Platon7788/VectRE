@@ -2,11 +2,10 @@
 
 use egui::Ui;
 
+use super::App;
 use crate::i18n::Key;
 use crate::view::LoadState;
 use crate::worker::Job;
-
-use super::App;
 
 impl App {
     /// STR-UI: чип «Строки» — открыть окно строк текущей вкладки или, если

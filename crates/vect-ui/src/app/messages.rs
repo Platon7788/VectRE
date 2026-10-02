@@ -4,12 +4,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::project_io::seeds_by_image;
+use super::{App, SampleOffer};
 use crate::i18n::Key;
-use crate::project_hub::{self};
+use crate::project_hub;
 use crate::view::is_scratch;
 use crate::worker::{Job, Msg, SeedsOutcome};
-
-use super::{App, SampleOffer};
 
 impl App {
     pub(super) fn poll_worker(&mut self) {

@@ -3,16 +3,14 @@
 use std::path::Path;
 
 use egui::Ui;
+use egui_modal::{ButtonKind, Modal};
 
+use super::{App, agent};
 use crate::i18n::Key;
 use crate::nav::NavItem;
 use crate::project_hub::{self, ConfirmOutcome, ExecNext, HubEnv, HubRequest};
 use crate::view::ImageTab;
 use crate::worker::{Job, Msg, ProjectFileOp};
-use egui_modal::{ButtonKind, Modal};
-
-use super::App;
-use super::agent;
 
 impl App {
     /// «Проект» — `egui_modal::Modal` с хабом [`project_hub`]: Отмена /

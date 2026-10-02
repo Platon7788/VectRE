@@ -6,12 +6,10 @@ use std::time::Instant;
 use vect_mcp::journal::WriteChange;
 use vect_mcp::{AgentReply, TabGone, TabRef};
 
-use super::App;
+use super::{AgentWrite, App, PendingWrite, WRITES_PAUSED};
 use crate::mcp_host::Envelope;
 use crate::settings::model::WritePolicy;
 use crate::view::is_scratch;
-
-use super::{AgentWrite, PendingWrite, WRITES_PAUSED};
 
 impl App {
     /// Шлюз записей агента (спек MG §12) — единственная дверь агента в

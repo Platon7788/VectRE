@@ -3,12 +3,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+use super::{AaRun, App, AutoanalyzeState};
 use crate::analysis::AnalysisState;
 use crate::sound::Cue;
 use crate::view::LoadState;
 use crate::worker::Job;
-
-use super::{AaRun, App, AutoanalyzeState};
 
 impl App {
     /// What the navigator strip shows: the current tab's activity, else the
