@@ -285,16 +285,8 @@ impl TableRow for McpRow {
             COL_IMAGE => out.push_str(r.image.as_deref().unwrap_or("—")),
             COL_MS => out.push_str(&fmt_ms(r.wall)),
             COL_OUTCOME => out.push_str(r.outcome.key()),
-            COL_SIZE => {
-                if r.result_bytes > 0 {
-                    out.push_str(&fmt_bytes(r.result_bytes as u64));
-                }
-            }
-            COL_WRITE => {
-                if r.write {
-                    out.push('✎');
-                }
-            }
+            COL_SIZE if r.result_bytes > 0 => out.push_str(&fmt_bytes(r.result_bytes as u64)),
+            COL_WRITE if r.write => out.push('✎'),
             _ => {}
         }
     }
