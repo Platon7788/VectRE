@@ -351,6 +351,18 @@ impl GuiHarness {
         self.run(move |app| app.harness_click_listing(addr));
     }
 
+    /// MG-8: пользователь щёлкнул функцию `addr` в Функциях вкладки
+    /// `image_id`; `false` — такой строки нет.
+    pub fn click_function(&self, image_id: u64, addr: u64) -> bool {
+        self.run(move |app| app.harness_click_function(image_id, addr))
+    }
+
+    /// MG-8: ждать полный снимок функции (листинг, C, граф) после клика;
+    /// `Some(false)` — снимок отказал, `None` — не пришёл за `limit`.
+    pub fn wait_full_snapshot(&self, image_id: u64, addr: u64, limit: Duration) -> Option<bool> {
+        self.wait(limit, move |app| app.harness_full_snapshot(image_id, addr))
+    }
+
     /// MG-5: подсветка агента вкладки по возрастанию.
     pub fn agent_highlight(&self, image_id: u64) -> Vec<u64> {
         self.run(move |app| app.harness_agent_highlight(image_id))

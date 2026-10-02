@@ -1137,6 +1137,26 @@ impl App {
         self.publish_agent_frame();
     }
 
+    /// MG-8: пользователь выбрал функцию `addr` вкладки `image_id` в
+    /// Функциях — вкладка текущая, следующий тик просит полный снимок
+    /// (листинг, C, граф, перекрёстки), как кадр окна. `false` — нет строки.
+    pub(crate) fn harness_click_function(&mut self, image_id: u64, addr: u64) -> bool {
+        let Some(base) = self.view.image_base(image_id) else { return false };
+        self.activate_sample(image_id);
+        self.view.select_function(crate::view::rva_of(addr, base))
+    }
+
+    /// MG-8: полный снимок функции пришёл (`Some(true)`) или отказал
+    /// (`Some(false)`); `None` — ещё нет (или только light).
+    pub(crate) fn harness_full_snapshot(&self, image_id: u64, addr: u64) -> Option<bool> {
+        let base = self.view.image_base(image_id)?;
+        match self.view.snapshot_of(image_id, crate::view::rva_of(addr, base))? {
+            LoadState::Ready(s) if !s.light => Some(true),
+            LoadState::Failed(_) => Some(false),
+            _ => None,
+        }
+    }
+
     /// MG-5: подсветка агента вкладки.
     pub(crate) fn harness_agent_highlight(&self, image_id: u64) -> Vec<u64> {
         self.view.agent_highlight(image_id).map(|s| s.iter().copied().collect()).unwrap_or_default()
