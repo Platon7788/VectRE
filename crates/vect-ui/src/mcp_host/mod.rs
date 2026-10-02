@@ -17,7 +17,7 @@
 //! раз в кадр; занятый порт — `Failed` с текстом, не паника.
 //!
 //! Чтения агента идут в пул GUI ([`link`]), команды — в `App`
-//! (`app_agent.rs`), контекст — [`context`].
+//! (`app/agent.rs`), контекст — [`context`].
 
 pub(crate) mod context;
 pub(crate) mod journal;

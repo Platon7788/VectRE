@@ -1298,7 +1298,7 @@ mod tests {
         let line_before = doc.line_of_addr(TEXT + 0x0A).and_then(|i| doc.line(i)).expect("line");
         assert_eq!(line_before.kind, LineKind::Data);
 
-        // Как `Msg::Functions` в app.rs: чанки забыты и пересобраны.
+        // Как `Msg::Functions` в app/messages.rs: чанки забыты и пересобраны.
         probe.finish_discovery();
         doc.clear_chunks();
         let (full, arrows) = probe.chunk(TEXT);

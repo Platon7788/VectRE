@@ -393,7 +393,7 @@ pub struct App {
     /// `CloseRequested`, `Reordered`) — обратно в App.
     sample_tabs: crate::sample_tabs::SampleTabs,
     /// MG-3: GUI-хост MCP — жизненный цикл, вкладки агента, контекст,
-    /// команды (`app_agent.rs`).
+    /// команды (`app/agent.rs`).
     pub(crate) agent: agent::AgentSide,
     /// Писать ли настройки в `VectRE.app` рядом с exe. `false` — App без
     /// окна для тестов (`App::headless`): тест не трогает файл программы.

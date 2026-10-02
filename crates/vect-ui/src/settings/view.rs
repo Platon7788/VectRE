@@ -1,6 +1,6 @@
 //! Settings window body: tabbed Program / Projects / MCP. The frame — title
 //! bar with the gear, close cross, resize handles — is the `egui-window`
-//! tool window the caller wraps it in (`app.rs::show_settings`).
+//! tool window the caller wraps it in (`app/tool_windows.rs::show_settings`).
 
 use std::path::Path;
 
