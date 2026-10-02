@@ -924,10 +924,21 @@ impl App {
     }
 
     /// «Проект» — `egui_modal::Modal` с хабом [`project_hub`]: Отмена /
-    /// Принять в футере крейта, Esc — Отмена (с подтверждением, если есть
-    /// отложенные правки), Enter — Принять; клик по подложке хаб не
-    /// закрывает. Пока план исполняется, карточка «занята» (крейт гасит
-    /// кнопки, Esc и Enter).
+    /// Принять в футере крейта, Esc и крестик в заголовке — Отмена (с
+    /// подтверждением, если есть отложенные правки), Enter — Принять; клик
+    /// по подложке хаб не закрывает. Пока план исполняется, карточка
+    /// «занята» (крейт гасит кнопки, крестик, Esc и Enter).
+    ///
+    /// UIFIX-1, что именно отменяет Отмена / крестик / Esc: план хаба
+    /// ([`project_hub::ProjectModalState::pending`]) — всё, что ещё не
+    /// исполнено (создание, переименование, удаление проектов, добавление,
+    /// перенос, удаление семплов): он забывается, файлы не трогаются.
+    /// Не отменяется то, что хаб делает сразу и что откатывать нечем:
+    /// «Закрыть проект рабочей области» (файлы не меняются), проект,
+    /// добавленный в список через «Открыть…» (только список недавних),
+    /// хэши свободных семплов, которые прочитала проба, и шаги уже
+    /// принятого плана — их записал писатель `.vectre`, крестик во время
+    /// исполнения выключен, а после ошибки хаб открыт с её текстом.
     ///
     /// Открыт ли хаб, решает `project_open`, а не флаг модалки: «Принять»
     /// с планом не закрывает карточку до конца исполнения, «Отмена» с
@@ -952,6 +963,7 @@ impl App {
             .width(project_hub::WIDTH)
             .max_width(project_hub::WIDTH)
             .close_on_backdrop(false)
+            .close_button(true)
             .busy(busy)
             .open(&mut open)
             .show(&ctx, |ui, m| {
@@ -1830,7 +1842,15 @@ impl App {
     }
 
     /// «Образ открыт» — `egui_modal::Modal` с иконкой Info: факты образа и
-    /// футер Позже / Автоанализ; Enter — Автоанализ, Esc и подложка — Позже.
+    /// футер «Не сейчас» / «Анализировать»; Enter — «Анализировать», Esc и
+    /// крестик — «Не сейчас».
+    ///
+    /// UIFIX-1: клик по подложке карточку **не** закрывает — решение только
+    /// явное. Прежде крейт (по умолчанию `close_on_backdrop`) считал случайный
+    /// клик мимо карточки за «Позже», а запустить автоанализ потом было
+    /// нечем. «Не сейчас» оставляет вкладку открытой и образ отпертым
+    /// (функции грузятся, листинг работает); автоанализ — кнопкой
+    /// «Запустить автоанализ» на панели инструментов ([`aa_start`]).
     fn show_sample_offer(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
         let Some(offer) = self.sample_offer.clone() else {
             return;
@@ -1877,6 +1897,8 @@ impl App {
             .title(locale.t(Key::SampleOfferTitle))
             .icon(ModalIcon::Info)
             .width(SAMPLE_OFFER_WIDTH)
+            .close_on_backdrop(false)
+            .close_button(true)
             .open(&mut open)
             .show(&ctx, |ui, m| {
                 ui.label(RichText::new(&p.name).size(13.5).strong().color(ink()));
@@ -2000,12 +2022,8 @@ impl App {
         if let Some(id) = image_id {
             self.analysis_unlocked.insert(id);
             tracing::info!(image_id = id, autoanalyze, "sample analysis unlocked");
-        }
-        if autoanalyze && let Some(id) = image_id {
-            if matches!(self.view.functions_of(id), Some(LoadState::Ready(_))) {
-                self.enqueue_autoanalyze(id);
-            } else {
-                self.pending_autoanalyze.insert(id);
+            if autoanalyze {
+                self.queue_autoanalyze(id);
             }
         }
     }
@@ -3129,8 +3147,17 @@ impl App {
         };
         let mut apply = false;
         let mut cancel = false;
-        let (enter, esc) =
-            ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        // UIFIX-1: окно имени — не модалка, его Enter / Esc читаются из
+        // общего ввода, и рисуется оно раньше подтверждений. Пока сверху
+        // модалка (выход, закрытие вкладки, пауза), её Enter / Esc — её:
+        // прежде Esc в подтверждении выхода заодно бросал набранное имя, а
+        // Enter — применял его. И фокус окно в это время себе не тянет.
+        let blocked = egui_modal::is_blocking(&ctx);
+        let (enter, esc) = if blocked {
+            (false, false)
+        } else {
+            ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)))
+        };
         // Диалог живёт в `Option<RenameState>`, флага нет: крестик окна
         // опускает локальный `open`, и это — отмена.
         let mut open = true;
@@ -3141,7 +3168,7 @@ impl App {
                         .desired_width(f32::INFINITY)
                         .font(egui::TextStyle::Monospace),
                 );
-                if !edit.has_focus() && !edit.lost_focus() {
+                if !blocked && !edit.has_focus() && !edit.lost_focus() {
                     edit.request_focus();
                 }
                 ui.add_space(8.0);
@@ -3720,6 +3747,9 @@ impl App {
                     {
                         self.on_pause_chip(id);
                     }
+                    // UIFIX-1: автоанализ, который ещё не запускался, —
+                    // рядом с «Паузой» (та работает, пока он идёт).
+                    self.paint_aa_start_chip(ui, loc);
                     // Explicit Save — active whenever a project is open;
                     // green while the current tab has something it writes.
                     let save_active =
@@ -4421,6 +4451,9 @@ impl App {
                     }
                     None => {
                         self.view.set_functions_failed(image_id, err);
+                        // Заказанный автоанализ ждал этот список — ждать
+                        // больше нечего (кнопка панели скажет почему).
+                        self.pending_autoanalyze.remove(&image_id);
                         self.image_state_mut(image_id).finish();
                         self.kick_autoanalyze();
                         self.autoanalyze_settle(image_id);
@@ -5957,12 +5990,16 @@ mod panes_test;
 #[path = "app_agent.rs"]
 mod agent;
 
+mod aa_start;
+
 #[cfg(all(test, windows))]
 #[path = "app_cpu_cost.rs"]
 mod cpu_cost;
 
 #[cfg(test)]
 mod tests {
+    mod uifix;
+
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8570,8 +8607,9 @@ mod tests {
         let ctx = shell_ctx();
         let _ = tool_strip_geometry(&mut app, &ctx);
         let (strip, chips, inks) = tool_strip_geometry(&mut app, &ctx);
-        // 2 стрелки + 9 текстовых + пауза, сохранить, перечитать, поиск.
-        assert_eq!(chips.len(), 15, "chips: {chips:?}");
+        // 2 стрелки + 9 текстовых + пауза, «Запустить автоанализ» (UIFIX-1:
+        // у `shell_app` он ещё не запускался), сохранить, перечитать, поиск.
+        assert_eq!(chips.len(), 16, "chips: {chips:?}");
         for chip in &chips {
             let (top, bottom) = (chip.top() - strip.top(), strip.bottom() - chip.bottom());
             assert!((top - bottom).abs() <= 0.5, "chip {chip:?} in {strip:?}: {top} vs {bottom}");
@@ -8587,6 +8625,7 @@ mod tests {
             "Локальные типы",
             "Строки",
             "Отладка",
+            "Запустить автоанализ",
         ];
         let mut seen = 0;
         for (text, ink) in &inks {
@@ -8605,7 +8644,7 @@ mod tests {
         for l in labels {
             assert!(inks.iter().any(|(t, _)| t == l), "{l:?} painted: {inks:?}");
         }
-        assert_eq!(seen, 15, "one label per chip: {inks:?}");
+        assert_eq!(seen, 16, "one label per chip: {inks:?}");
         // Одна базовая линия у всех подписей-текстов.
         let baselines: Vec<f32> = inks
             .iter()
@@ -8929,7 +8968,8 @@ mod tests {
     #[test]
     fn sample_offer_paints_the_facts_and_enter_starts_autoanalyze() {
         // «Образ открыт» — `egui_modal::Modal` с иконкой Info: имя образа и
-        // факты в теле, в футере Позже / Автоанализ; Enter — Автоанализ.
+        // факты в теле, в футере «Не сейчас» / «Анализировать»; Enter —
+        // «Анализировать».
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.view.add_scratch(scratch_tab("foo.exe"));
@@ -8967,7 +9007,7 @@ mod tests {
         let _ = frame(&mut app, &ctx);
         let id = crate::SCRATCH_IMAGE_ID;
         let _ = key_frame(&mut app, &ctx, egui::Key::Escape);
-        assert!(app.sample_offer.is_none(), "Esc is «Позже»");
+        assert!(app.sample_offer.is_none(), "Esc is «Не сейчас»");
         assert!(app.analysis_unlocked.contains(&id), "the sample is unlocked either way");
         assert!(!app.pending_autoanalyze.contains(&id), "…but nothing is queued");
     }
