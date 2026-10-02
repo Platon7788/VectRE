@@ -1552,6 +1552,7 @@ impl App {
         };
         let pane = &mut self.tables.entry(id).or_default().hex;
         pane.ensure(&image);
+        pane.apply_pending();
         pane.follow_listing(cursor, insn_len);
         let Some(ev) = crate::hex_pane::show(ui, id, pane, &cfg, &names) else {
             return;
@@ -2485,10 +2486,13 @@ impl App {
         let action = crate::strings_window::show(&ctx, &fr, win);
         match action {
             Some(crate::strings_window::StringsAction::Listing(addr)) => self.jump_to_va(addr),
-            Some(crate::strings_window::StringsAction::Hex(addr)) => {
+            Some(crate::strings_window::StringsAction::Hex(addr, len)) => {
+                // RV-H H7: Hex — вид образа: курсор на строке, выделены её байты.
                 self.view.select_listing(addr);
                 self.listing_goto(addr);
                 self.hex_open = true;
+                self.tables.entry(image_id).or_default().hex.pending =
+                    Some(addr..addr.saturating_add(len.max(1)));
             }
             Some(crate::strings_window::StringsAction::Xrefs(addr)) => {
                 self.show_string_xrefs(image_id, addr);

@@ -565,8 +565,8 @@ fn run_view(key: &ViewKey, cancelled: &dyn Fn() -> bool) -> Option<ViewDone> {
 pub(crate) enum StringsAction {
     /// Перейти в листинг на адрес строки.
     Listing(u64),
-    /// Показать адрес в Hex.
-    Hex(u64),
+    /// Показать строку в Hex: адрес и длина в байтах (выделение).
+    Hex(u64, u64),
     /// Показать перекрёстные ссылки на адрес.
     Xrefs(u64),
 }
@@ -817,7 +817,7 @@ fn context_menu(
     let set = std::mem::take(&mut menu.fresh).then_some(egui::SetOpenCommand::Bool(true));
     let (row, pos) = (menu.row, menu.pos);
     let r = cx.row(StrIx(row))?;
-    let (addr, text) = (r.addr, r.text.clone());
+    let (addr, len, text) = (r.addr, r.len, r.text.clone());
     let loc = cx.loc;
     let bits = cx.bits;
     let mut action = None;
@@ -843,7 +843,7 @@ fn context_menu(
             action = Some(StringsAction::Listing(addr));
         }
         if item(ui, loc.t(Key::StringsGoHex), "") {
-            action = Some(StringsAction::Hex(addr));
+            action = Some(StringsAction::Hex(addr, len));
         }
         if item(ui, loc.t(Key::StringsShowXrefs), "X") {
             action = Some(StringsAction::Xrefs(addr));

@@ -245,3 +245,30 @@ fn the_hex_pane_shows_the_image_with_32_bit_addresses_and_follows_the_listing() 
     assert_eq!(hex.state.cursor_offset(), off, "the hex cursor follows the listing");
     assert_eq!(hex.state.linked_offsets(), Some(off..off + 1), "no listing line yet — one byte");
 }
+
+#[test]
+fn hex_from_the_strings_window_selects_the_string_and_keeps_it_under_the_listing() {
+    let mut app = App::new(|| {});
+    app.phase = Phase::Main;
+    app.analysis_unlocked.insert(ID);
+    app.view.add_scratch(tab(32, crate::pe_fixture::PREFERRED_BASE_32));
+    app.view.mark_slot_open(ID);
+    app.slot_images.insert(ID, x86_image());
+    let rig = Rig::new(egui::vec2(1000.0, 500.0));
+    let frame = |app: &mut App| {
+        let _ = rig.frame(Vec::new(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.hex_body(ui));
+        });
+    };
+    let base = crate::pe_fixture::PREFERRED_BASE_32;
+    let at = base + u64::from(crate::pe_fixture::TEXT_RVA) + 0x10;
+    app.tables.entry(ID).or_default().hex.pending = Some(at..at + 6);
+    frame(&mut app);
+    let off = at - base;
+    assert_eq!(app.tables[&ID].hex.state.selection_offsets(), Some(off..off + 6));
+    // Листинг пришёл на тот же адрес — выделение строки не снимается.
+    app.tables.get_mut(&ID).unwrap().listing.cursor = Some(Cursor { line: 0, address: Some(at) });
+    frame(&mut app);
+    assert_eq!(app.tables[&ID].hex.state.selection_offsets(), Some(off..off + 6));
+    assert_eq!(app.tables[&ID].hex.state.cursor_offset(), off);
+}

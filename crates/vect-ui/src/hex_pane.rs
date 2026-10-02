@@ -151,6 +151,12 @@ pub(crate) struct HexPane {
     pub regions: HexRegions,
     pub state: HexState,
     pub synced: Option<u64>,
+    /// Показать диапазон (окно «Строки» → Hex): курсор на начале, выделение —
+    /// байты строки; ставится на кадре панели, когда источник готов.
+    pub pending: Option<Range<u64>>,
+    /// Курсор листинга, пришедший с [`Self::pending`]: под него курсор hex не
+    /// подводим — выделение диапазона остаётся.
+    pub skip: Option<u64>,
 }
 
 impl HexPane {
@@ -170,6 +176,25 @@ impl HexPane {
         self.synced = None;
     }
 
+    /// Поставить [`Self::pending`]: курсор на начало, выделение, прокрутка к
+    /// центру. Диапазон вне источника — отбрасывается.
+    pub(crate) fn apply_pending(&mut self) {
+        let Some(src) = self.source.as_ref() else {
+            return;
+        };
+        let Some(r) = self.pending.take() else {
+            return;
+        };
+        let Some(off) = r.start.checked_sub(src.base).filter(|&o| o < src.len) else {
+            return;
+        };
+        let end = off.saturating_add(r.end.saturating_sub(r.start).max(1)).min(src.len);
+        self.state.set_cursor_offset(off);
+        self.state.select_offsets(off..end);
+        self.state.scroll_to_offset(off, ScrollAlign::Center);
+        self.skip = Some(r.start);
+    }
+
     /// Курсор листинга `addr` (инструкция `len` байт) — курсор hex на нём,
     /// прокрутка до видимости, связанный диапазон — байты инструкции.
     /// Только при смене адреса.
@@ -178,6 +203,10 @@ impl HexPane {
             return;
         }
         self.synced = addr;
+        if addr.is_some() && self.skip == addr {
+            self.skip = None;
+            return;
+        }
         let Some(src) = self.source.as_ref() else {
             return;
         };
