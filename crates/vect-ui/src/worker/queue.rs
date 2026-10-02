@@ -8,6 +8,10 @@ use std::sync::{Arc, PoisonError};
 use super::JobInbox;
 use super::protocol::{Job, Msg};
 
+// Только для ссылок в доках (`cargo doc --document-private-items`).
+#[cfg(doc)]
+use super::Opened;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum JobPriority {
     High = 0,

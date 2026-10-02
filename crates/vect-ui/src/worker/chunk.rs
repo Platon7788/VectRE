@@ -20,6 +20,10 @@ use crate::data_items::DataIndex;
 use crate::line_build;
 use crate::listing_doc::{ChunkArrow, DocSection, ListingDoc};
 
+// Только для ссылок в доках (`cargo doc --document-private-items`).
+#[cfg(doc)]
+use super::snapshot::xrefs_of;
+
 /// Слово по соглашению — совпадает с CLI `vect_print::signature`.
 fn convention_word(c: Convention) -> &'static str {
     match c {

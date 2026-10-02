@@ -15,6 +15,12 @@ use crate::view::{
     ExportRow, FunctionRow, FunctionSnapshot, ImageTab, ImportRow, SearchHit, StrRow, TypeRow,
 };
 
+// Только для ссылок в доках (`cargo doc --document-private-items`).
+#[cfg(doc)]
+use super::WorkerPort;
+#[cfg(doc)]
+use super::queue::{agent_limit, job_priority};
+
 pub enum Job {
     /// Открыть `.vectre` или PE/minidump. I/O только здесь, не в `App::new`.
     Open {
