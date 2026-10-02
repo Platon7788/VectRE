@@ -147,7 +147,7 @@ pub struct Diagnostics {
     cpu_history: VecDeque<f32>,
 
     /// Short wgpu backend label — "vk" / "dx12" / "mtl" / "gl" /
-    /// "webgpu" / "?". Populated once at startup via [`set_backend`].
+    /// "webgpu" / "?". Populated once at startup via [`Self::set_backend`].
     backend: String,
     /// Short GPU adapter name — truncated to the HUD's column width so
     /// even a verbose "NVIDIA GeForce RTX 4070 Laptop GPU" stays on

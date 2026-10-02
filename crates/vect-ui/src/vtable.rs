@@ -188,7 +188,7 @@ impl TableRow for FunctionRow {
 
 /// Контекст таблицы Сегментов: разрядность образа для VA и язык подсказок
 /// (UI-V-20). RV-H H4 (31): строки таблицы — сами секции пробы
-/// ([`TableRowCtx`]); прежде на каждый кадр собирался `Vec` обёрток — у
+/// ([`TableRowCtx`](egui_vtable::TableRowCtx)); прежде на каждый кадр собирался `Vec` обёрток — у
 /// дампа 10^4–10^5 регионов.
 #[derive(Debug, Clone, Copy)]
 pub struct SegmentCtx {

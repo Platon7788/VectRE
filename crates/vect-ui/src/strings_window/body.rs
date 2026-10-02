@@ -184,7 +184,7 @@ fn status_line(
     state_line(ui, &text, muted());
 }
 
-/// Выделенные строки — «адрес<TAB>текст» по строке, в порядке показа.
+/// Выделенные строки — «адрес`<TAB>`текст» по строке, в порядке показа.
 fn copy_selection(ctx: &egui::Context, cx: &StrCtx<'_>, order: &[StrIx], table: &TableState) {
     let mut sel: Vec<usize> = table.selected().collect();
     if sel.is_empty() {

@@ -164,7 +164,7 @@ impl TreeNode for ImportNode {
     }
 }
 
-/// Пара «узел → id арены»: возврат из [`ImportsTree::activated_addr`] и
+/// Пара «узел → id арены»: возврат из [`ImportsTree::node_of`] и
 /// адресация экспанда.
 type NodeRef = (NodeId, ImportNode);
 
@@ -411,7 +411,7 @@ impl ImportsKey {
 
 /// Контекст таблицы Экспортов: разрядность образа для VA и подпись точки
 /// входа, которая стоит вместо ординала (как в IDA). RV-H H4 (31): строки
-/// таблицы — сами экспорты ([`TableRowCtx`]), без `Vec` обёрток на кадр.
+/// таблицы — сами экспорты ([`TableRowCtx`](egui_vtable::TableRowCtx)), без `Vec` обёрток на кадр.
 #[derive(Debug, Clone, Copy)]
 pub struct ExportCtx {
     pub bits: u32,
