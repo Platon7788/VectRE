@@ -18,6 +18,7 @@ use super::drop::DropAction;
 use super::drop::classify_drop;
 use super::panes::cfg_graph_pane;
 use super::*;
+use crate::i18n::Key;
 use crate::nav::NavItem;
 use crate::project_hub;
 use crate::worker::Msg;
