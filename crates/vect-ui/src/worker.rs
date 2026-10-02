@@ -6180,7 +6180,9 @@ mod tests {
             .with_exports(vec![pe_fixture::Export { name: "Alpha", rva: pe_fixture::TEXT_RVA }])
             .with_export_alias(0, "Beta")
             .build();
-        let path = std::env::temp_dir().join("vect-ui-worker-aliased-export.dll");
+        // Свой файл процесса — параллельный прогон его не трогает (F27).
+        let path = std::env::temp_dir()
+            .join(format!("vect-ui-worker-aliased-export-{}.dll", std::process::id()));
         std::fs::write(&path, &pe).unwrap();
         let slot = open_slot(&path, None, std::sync::Arc::from(Vec::<u64>::new())).expect("opens");
         let catalog = load_catalog(&path, None);

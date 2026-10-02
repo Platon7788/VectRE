@@ -76,10 +76,20 @@ enum Ctl {
     Stop,
 }
 
+/// Состояние хоста и счёт отправленных команд (F27): итог команды
+/// (`Running`, `Failed`, `Off`) поток пишет, только если за ней ничего не
+/// отправлено, — иначе устаревший итог («слушает» после «выключить»)
+/// виден, пока поток не дошёл до следующей; переход же
+/// (`Starting` / `Stopping`) пишет отправитель сразу.
+struct Shared {
+    status: HostStatus,
+    sent: u64,
+}
+
 /// Хост (см. модуль): команды — потоку `vect-mcp-host`.
 pub(crate) struct McpHost {
     ctl: Option<mpsc::Sender<Ctl>>,
-    status: Arc<Mutex<HostStatus>>,
+    status: Arc<Mutex<Shared>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -88,7 +98,7 @@ impl McpHost {
     /// состояния.
     pub(crate) fn spawn(wake: Waker) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel();
-        let status = Arc::new(Mutex::new(HostStatus::Off));
+        let status = Arc::new(Mutex::new(Shared { status: HostStatus::Off, sent: 0 }));
         let thread = thread::Builder::new().name("vect-mcp-host".to_owned()).spawn({
             let status = Arc::clone(&status);
             move || control(&rx, &status, &*wake)
@@ -99,31 +109,35 @@ impl McpHost {
     /// Запустить (или перезапустить с новым `cfg`) — не ждёт. Каждый вызов
     /// сервера — запись в `journal` (MG-6, канал «MCP» консоли).
     pub(crate) fn start(&self, cfg: HostConfig, link: Arc<UiLink>, journal: Arc<McpJournal>) {
-        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = HostStatus::Starting;
-        self.send(Ctl::Start { cfg, link, journal });
+        self.send(Ctl::Start { cfg, link, journal }, HostStatus::Starting);
     }
 
-    /// Остановить слушатель — не ждёт.
+    /// Остановить слушатель — не ждёт; до его остановки — `Stopping`.
     pub(crate) fn stop(&self) {
-        self.send(Ctl::Stop);
+        self.send(Ctl::Stop, HostStatus::Stopping);
     }
 
-    fn send(&self, ctl: Ctl) {
-        if let Some(tx) = &self.ctl
-            && tx.send(ctl).is_err()
-        {
+    /// Команда потоку и переход `to` — под одним замком со счётом команд.
+    fn send(&self, ctl: Ctl, to: HostStatus) {
+        let mut shared = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(tx) = &self.ctl else { return };
+        if tx.send(ctl).is_err() {
             tracing::warn!("MCP host thread is gone");
+            shared.status = HostStatus::Off;
+            return;
         }
+        shared.sent += 1;
+        shared.status = to;
     }
 
     pub(crate) fn status(&self) -> HostStatus {
-        self.status.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.status.lock().unwrap_or_else(PoisonError::into_inner).status.clone()
     }
 
     /// Выход из GUI: остановить слушатель и дождаться потока хоста не
     /// дольше `bound`. `false` — не дождались (поток умрёт с процессом).
     pub(crate) fn shutdown(&mut self, bound: Duration) -> bool {
-        self.send(Ctl::Stop);
+        self.send(Ctl::Stop, HostStatus::Stopping);
         // Закрытый канал — поток выходит после остановки.
         self.ctl = None;
         let Some(thread) = self.thread.take() else { return true };
@@ -158,43 +172,47 @@ struct Running {
     serve: tokio::task::JoinHandle<()>,
 }
 
-fn set(status: &Mutex<HostStatus>, to: HostStatus, wake: &dyn Fn()) {
-    *status.lock().unwrap_or_else(PoisonError::into_inner) = to;
+/// Итог команды номер `done` — если она последняя отправленная (см.
+/// [`Shared`]); `None` — всегда (поток выходит).
+fn set(shared: &Mutex<Shared>, to: HostStatus, done: Option<u64>, wake: &dyn Fn()) {
+    let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
+    if done.is_none_or(|n| n == s.sent) {
+        s.status = to;
+    }
+    drop(s);
     wake();
 }
 
 /// Цикл потока хоста: команды по порядку; канал закрыт — остановить и
 /// выйти.
-fn control(rx: &mpsc::Receiver<Ctl>, status: &Mutex<HostStatus>, wake: &dyn Fn()) {
+fn control(rx: &mpsc::Receiver<Ctl>, status: &Mutex<Shared>, wake: &dyn Fn()) {
     let mut running: Option<Running> = None;
+    let mut done = 0u64;
     while let Ok(ctl) = rx.recv() {
+        done += 1;
         if let Some(r) = running.take() {
-            set(status, HostStatus::Stopping, wake);
             stop(r);
         }
         match ctl {
-            Ctl::Start { cfg, link, journal } => {
-                set(status, HostStatus::Starting, wake);
-                match start(&cfg, link, journal) {
-                    Ok(r) => {
-                        let addr = r.addr();
-                        tracing::info!("MCP host: listening on http://{addr}/mcp");
-                        running = Some(r.running);
-                        set(status, HostStatus::Running { addr }, wake);
-                    }
-                    Err(e) => {
-                        tracing::warn!("MCP host did not start: {e}");
-                        set(status, HostStatus::Failed(e), wake);
-                    }
+            Ctl::Start { cfg, link, journal } => match start(&cfg, link, journal) {
+                Ok(r) => {
+                    let addr = r.addr();
+                    tracing::info!("MCP host: listening on http://{addr}/mcp");
+                    running = Some(r.running);
+                    set(status, HostStatus::Running { addr }, Some(done), wake);
                 }
-            }
-            Ctl::Stop => set(status, HostStatus::Off, wake),
+                Err(e) => {
+                    tracing::warn!("MCP host did not start: {e}");
+                    set(status, HostStatus::Failed(e), Some(done), wake);
+                }
+            },
+            Ctl::Stop => set(status, HostStatus::Off, Some(done), wake),
         }
     }
     if let Some(r) = running.take() {
         stop(r);
     }
-    set(status, HostStatus::Off, wake);
+    set(status, HostStatus::Off, None, wake);
 }
 
 struct Started {
@@ -279,4 +297,39 @@ fn stop(r: Running) {
     server.shutdown_tasks();
     runtime.shutdown_timeout(GRACE);
     tracing::info!("MCP host stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Хост без потока: команды копятся в канале, как у занятого потока.
+    fn idle_host(status: HostStatus) -> (McpHost, mpsc::Receiver<Ctl>) {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Mutex::new(Shared { status, sent: 1 }));
+        (McpHost { ctl: Some(tx), status: shared, thread: None }, rx)
+    }
+
+    /// F27: «выключить» видно сразу — не прежнее «слушает», пока поток не
+    /// дошёл до команды (тест хоста принимал его за итог).
+    #[test]
+    fn stop_is_stopping_before_the_thread_takes_it() {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+        let (host, rx) = idle_host(HostStatus::Running { addr });
+        host.stop();
+        assert_eq!(host.status(), HostStatus::Stopping);
+        assert!(matches!(rx.try_recv(), Ok(Ctl::Stop)));
+    }
+
+    /// F27: итог команды, за которой отправлена следующая, не пишется —
+    /// остаётся переход следующей; итог последней — пишется.
+    #[test]
+    fn a_superseded_result_is_not_shown() {
+        let shared = Mutex::new(Shared { status: HostStatus::Stopping, sent: 2 });
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+        set(&shared, HostStatus::Running { addr }, Some(1), &|| {});
+        assert_eq!(shared.lock().unwrap().status, HostStatus::Stopping);
+        set(&shared, HostStatus::Off, Some(2), &|| {});
+        assert_eq!(shared.lock().unwrap().status, HostStatus::Off);
+    }
 }
