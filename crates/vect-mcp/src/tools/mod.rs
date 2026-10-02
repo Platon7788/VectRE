@@ -26,6 +26,7 @@ pub mod args;
 mod bytes;
 pub mod cursor;
 pub mod gui;
+pub mod heaps;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

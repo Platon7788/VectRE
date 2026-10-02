@@ -17,6 +17,8 @@
 //! «инструмент → где его содержимое»; инструмент без строки в ней — провал.
 
 mod common;
+#[path = "../../vect-image/tests/common/minidump.rs"]
+mod minidump;
 #[path = "../../vect-db/tests/helpers/pe_fixture.rs"]
 mod pe_fixture;
 
@@ -222,6 +224,18 @@ fn payload(tool: &str) -> Payload {
         "patch" => Fields(&["addr", "applied"]),
         "patches" => Fields(&["patches"]),
         "perf" => Fields(&["reports"]),
+        "heaps" => Fields(&[
+            "heap_count",
+            "block_count",
+            "refusals",
+            "notes",
+            "place",
+            "list",
+            "heaps",
+            "blocks",
+            "total",
+            "next_cursor",
+        ]),
         // MG-5, только GUI-хост: ответ — и данные, и текст целиком в `text`
         // (спек MG §8).
         "gui_context" | "gui_goto" | "gui_highlight" | "gui_focus" | "gui_message" => Text,
@@ -286,6 +300,105 @@ async fn checked(
     assert_payload(tool, &args, &result, &structured);
     seen.insert(tool);
     structured
+}
+
+/// F17: `heaps` отвечает только дампу. Дамп-фикстура без нитей — обход с
+/// отказами rdex, списки пусты; формы сводки кучи, блока и места адреса
+/// сверяются со схемой на собранном вручную ответе (кучу с блоками
+/// фикстурой не построить: rdex принимает только `ntdll` 10.0.26100).
+async fn dump_heaps(live: &Live, schemas: &Map<String, Value>, seen: &mut BTreeSet<&'static str>) {
+    let base = 0x7FF6_0000_0000u64;
+    let page = vec![0u8; 0x1000];
+    let dump = minidump::DumpFile::write(&minidump::minidump_with_modules(
+        &[(base, &page)],
+        &[(base, 0x1000, r"C:\app.exe")],
+    ));
+    let opened = call(live, "open", json!({ "path": dump.0 })).await;
+    let image = opened.structured_content.unwrap()["image"].clone();
+    checked(live, schemas, seen, "heaps", json!({ "image": image })).await;
+    checked(live, schemas, seen, "heaps", json!({ "image": image, "list": "blocks" })).await;
+    checked(live, schemas, seen, "heaps", json!({ "image": image, "addr": base })).await;
+    call(live, "close", json!({ "image": image })).await;
+
+    use vect_mcp::tools::heaps::*;
+    let heap = HeapRefOut {
+        base: 0x50_0000,
+        width: 32,
+        kind: "nt".into(),
+        front_end: "lfh".into(),
+        discovery: "signature_scan".into(),
+        listed: false,
+        layout: Some("nt-10.0.26100".into()),
+    };
+    let refusal = HeapRefusalOut {
+        width: None,
+        code: "PE0146".into(),
+        at: Some(0x50_1000),
+        sentence: "a block header's checksum fails".into(),
+    };
+    let block = HeapBlockOut {
+        addr: 0x50_0640,
+        heap: heap.base,
+        width: 32,
+        block_size: 0x20,
+        user_addr: Some(0x50_0648),
+        user_size: Some(0x10),
+        state: "busy".into(),
+        internal: None,
+        container: false,
+        origin: "lfh".into(),
+        segment: None,
+        subsegment: Some(0x50_0600),
+        proof: "lfh_bitmap".into(),
+        crt: Some(CrtBlockOut {
+            block_use: "normal".into(),
+            user_addr: 0x50_0668,
+            user_size: 4,
+            subtype: 0,
+            request: 7,
+            line: 12,
+        }),
+    };
+    let out = HeapsOut {
+        heap_count: 1,
+        block_count: 1,
+        refusals: vec![HeapRefusalOut { width: Some(64), at: None, ..refusal.clone() }],
+        notes: vec![HeapNoteOut { code: "PE0167".into(), sentence: "a revision".into() }],
+        place: Some(HeapPlaceOut {
+            addr: 0x50_0700,
+            kind: "gap".into(),
+            heap: Some(heap.clone()),
+            block: Some(block.clone()),
+            gap: Some(HeapGapOut {
+                start: 0x50_0700,
+                end: 0x50_1000,
+                kind: "unwalkable".into(),
+                code: Some("PE0146".into()),
+                sentence: Some("why".into()),
+            }),
+            refusal: Some(refusal.clone()),
+        }),
+        list: "heaps".into(),
+        heaps: vec![HeapOut {
+            heap,
+            segments: 1,
+            blocks: HeapBlockCounts { busy: 1, ..HeapBlockCounts::default() },
+            gap_bytes: HeapGapBytes { unwalkable: 0x900, ..HeapGapBytes::default() },
+            crt_debug_blocks: 1,
+            refusals: vec![refusal],
+        }],
+        blocks: vec![block],
+        total: 1,
+        next_cursor: Some("cursor".into()),
+    };
+    let value = serde_json::to_value(&out).unwrap();
+    let mut errors = Vec::new();
+    validate(&schemas["heaps"], &value, &schemas["heaps"], "$", &mut errors);
+    assert!(
+        errors.is_empty(),
+        "a full heaps answer does not fit its schema:\n{}",
+        errors.join("\n")
+    );
 }
 
 /// F14: `exports` с полем `aliases` — у образов корпуса псевдонимов нет, и
@@ -461,6 +574,7 @@ async fn every_tool_answers_a_corpus_image_within_its_output_schema() {
     exercise(&live, &schemas, &mut seen, &x64, "x64").await;
     exercise(&live, &schemas, &mut seen, &x86, "x86").await;
     aliased_exports(&live, &schemas, &mut seen).await;
+    dump_heaps(&live, &schemas, &mut seen).await;
 
     // Строка таблицы содержимого есть у каждого инструмента списка (а не
     // только у вызванных) — и в схеме каждого `Text`-инструмента есть `text`.

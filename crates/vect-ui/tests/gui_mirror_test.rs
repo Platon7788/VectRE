@@ -3,7 +3,7 @@
 //! сценарии зеркала (`vect_mcp::testkit::scenarios`) так же, как отдельный
 //! `vectre-mcp`: `is_error`, текст и **весь** `structuredContent`, текст
 //! ошибки протокола; плюс `open` / `images` / `sections` / `exports` /
-//! `imports`. Отдельный хост == `vectre` держит `mirror_test`; три сценария
+//! `imports` / `heaps`. Отдельный хост == `vectre` держит `mirror_test`; три сценария
 //! (functions, decompile, отказ) системных образов сверяются с `vectre`
 //! напрямую.
 //!
@@ -55,7 +55,7 @@ async fn compare(headless: &Client, gui: &Client, probe: &Probe) {
         let got = answer(try_call(gui, sc.tool, sc.args.clone()).await);
         assert_eq!(got, want, "{}: {} {}", probe.path, sc.tool, sc.args);
     }
-    for tool in ["images", "sections", "exports", "imports"] {
+    for tool in ["images", "sections", "exports", "imports", "heaps"] {
         let args = if tool == "images" { json!({}) } else { json!({ "image": probe.image }) };
         let want = answer(try_call(headless, tool, args.clone()).await);
         let got = answer(try_call(gui, tool, args).await);
