@@ -592,6 +592,10 @@ pub struct ViewState {
     /// автоматически конвертируются в VA и переезжают в [`Self::comments`].
     /// Держится до `set_project` — открытие нового проекта чистит.
     pending_comments: BTreeMap<(u64, u64), String>,
+    /// RV-H H4 (6): сколько строк функций обошли пути, принимающие список
+    /// (`set_functions`, пачки discovery) — тесты сложности.
+    #[cfg(test)]
+    row_work: u64,
 }
 
 impl ViewState {
@@ -1323,17 +1327,61 @@ impl ViewState {
 
     /// UI-C-5: дописать пачку строк к частичному списку (discovery идёт).
     /// Первая пачка создаёт список; финальный `set_functions` заменит его.
-    pub fn extend_functions_partial(&mut self, image_id: u64, delta: Vec<FunctionRow>) {
+    ///
+    /// RV-H H4 (6): пачка дописывается на месте за O(пачки) — прежде каждая
+    /// из ~1 200 пачек mshtml заново проходила весь накопленный список
+    /// (`set_functions`: разрядность, проверка сортировки, имена без строк):
+    /// O(n²/64), 116 мс работы UI-потока на 74k функциях. Discovery отдаёт
+    /// строки по возрастанию адреса — пачка ложится в хвост; иначе (не
+    /// бывает, но не ломаемся) — слияние с сортировкой.
+    pub fn extend_functions_partial(&mut self, image_id: u64, mut delta: Vec<FunctionRow>) {
         if self.functions_final(image_id) {
             // Финальный список уже здесь — запоздалая пачка его не портит.
             return;
         }
-        let mut rows = match self.functions.remove(&image_id) {
-            Some(LoadState::Ready(rows)) if self.functions_partial.contains(&image_id) => rows,
-            _ => Vec::new(),
+        if !self.functions_partial.contains(&image_id)
+            || !matches!(self.functions.get(&image_id), Some(LoadState::Ready(_)))
+        {
+            self.set_functions_partial(image_id, delta);
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.row_work += delta.len() as u64;
+        }
+        if let Some(bits) = self.tab_bits(image_id) {
+            for row in &mut delta {
+                row.bits = bits;
+            }
+        }
+        if !delta.is_sorted_by_key(|r| r.addr) {
+            delta.sort_by_key(|r| r.addr);
+        }
+        let Some(LoadState::Ready(rows)) = self.functions.get_mut(&image_id) else { return };
+        let in_order = match (rows.last(), delta.first()) {
+            (Some(last), Some(first)) => last.addr <= first.addr,
+            _ => true,
         };
+        let from = rows.len();
         rows.extend(delta);
-        self.set_functions_partial(image_id, rows);
+        if !in_order {
+            rows.sort_by_key(|r| r.addr);
+        }
+        // MG-4: имя, данное без строки, — на пришедшую строку (как в
+        // `set_functions`); таких имён единицы, строк ищем двоичным поиском.
+        let lo = (image_id, 0u64);
+        let hi = (image_id, u64::MAX);
+        let unrowed: Vec<u64> = self.unrowed_names.range(lo..=hi).map(|&(_, rva)| rva).collect();
+        for rva in unrowed {
+            let Some(i) = row_index_in(rows, rva) else { continue };
+            if in_order && i < from {
+                continue;
+            }
+            rows[i].set_overlay(self.overlay.get(&(image_id, rva)).map(String::as_str));
+            self.unrowed_names.remove(&(image_id, rva));
+        }
+        self.touch_image_map(image_id);
+        self.touch_functions(image_id);
     }
 
     pub fn set_functions(
@@ -1350,6 +1398,10 @@ impl ViewState {
         // но контракт слабый — лучше не порождать пропасти вовсе.
         if let Some(entry) = prefer_entry {
             self.set_image_entry(image_id, Some(entry));
+        }
+        #[cfg(test)]
+        {
+            self.row_work += rows.len() as u64;
         }
         if let Some(bits) = self.tab_bits(image_id) {
             for row in &mut rows {
@@ -2611,6 +2663,39 @@ mod tests {
         assert!(v.set_function_name(1, 0x1000, ""));
         assert_eq!(names(&v), ["plain", "p3"]);
         assert!(v.unrowed_names.is_empty());
+    }
+
+    /// RV-H H4 (6): discovery batches append in place — the work is the
+    /// batch, not the list so far (was 64·(1+2+…+k): 323 200 rows walked for
+    /// 100 batches, 2.7·10⁷ for mshtml's 1 159). Rows stay sorted, take the
+    /// tab's bitness, and a name given before its row lands on it.
+    #[test]
+    fn discovery_batches_cost_the_batch_not_the_list() {
+        let base = 0x1400_0000;
+        let mut v = ViewState::new();
+        let mut t = tab(1, base);
+        t.bits = 32;
+        v.set_project(PathBuf::from("b.vectre"), vec![t]);
+        assert!(v.set_function_name(1, 64 * 70 * 0x10 + 0x10, "early"));
+        let row = |i: u64| FunctionRow::folded(base + 0x10 + i * 0x10, base, None, None);
+        for b in 0..100u64 {
+            v.extend_functions_partial(1, (b * 64..(b + 1) * 64).map(row).collect());
+        }
+        assert!(v.row_work <= 2 * 6_400, "rows walked: {}", v.row_work);
+        let rows = ready_rows(&v, 1);
+        assert_eq!(rows.len(), 6_400);
+        assert!(rows.is_sorted_by_key(|r| r.addr));
+        assert!(rows.iter().all(|r| r.bits == 32));
+        assert_eq!(rows[64 * 70].name, "early");
+        assert!(v.unrowed_names.is_empty());
+        assert!(!v.functions_final(1), "still partial");
+        // A late out-of-order batch still leaves the rows sorted.
+        v.extend_functions_partial(
+            1,
+            vec![row(10_000), FunctionRow::folded(base + 8, base, None, None)],
+        );
+        let rows = ready_rows(&v, 1);
+        assert!(rows.is_sorted_by_key(|r| r.addr) && rows.len() == 6_402);
     }
 
     /// RV-H H3 (18): a reload compares the pending comments once per image,
