@@ -1,6 +1,12 @@
 //! Подтверждения — выход из приложения, закрытие вкладки образа, пауза
 //! автоанализа — на [`egui_modal::Modal`]: карточка с подложкой, иконка «?»,
-//! Esc — Отмена.
+//! Esc и крестик в заголовке — Отмена.
+//!
+//! UIFIX-1, общее правило модалок с решением (здесь, «Образ открыт» и хаб
+//! проектов с его подтверждениями): закрываются они только явно — кнопкой,
+//! крестиком или Esc, и Esc с крестиком — безопасный выбор (Отмена / «Не
+//! сейчас»). Клик по подложке не закрывает ничего: промах мышью не должен
+//! ни решать, ни терять решение.
 //!
 //! Пауза автоанализа (STR-UI) — [`ButtonKind::Primary`] «Да»: действие
 //! обратимое («Продолжить» на той же кнопке), Enter его и жмёт.
@@ -86,6 +92,8 @@ pub fn show(
         .title(title)
         .icon(ModalIcon::Question)
         .width(WIDTH)
+        .close_on_backdrop(false)
+        .close_button(true)
         .open(&mut state.open)
         .show(ctx, |ui, m| {
             ui.label(RichText::new(body).size(13.5).color(crate::theme::ink_dim()));
@@ -368,6 +376,53 @@ mod tests {
         let discard = centre_of(&shapes, Locale::Ru.t(Key::CloseTabDiscard));
         assert_eq!(click(&ctx, &mut s, discard, 2.0), Some((kind, ConfirmChoice::Discard)));
         assert!(!s.open);
+    }
+
+    const ALL_KINDS: [ConfirmKind; 4] = [
+        ConfirmKind::ExitApp,
+        ConfirmKind::CloseTab { image_id: 3 },
+        ConfirmKind::CloseTabDirty { image_id: 3 },
+        ConfirmKind::PauseAutoanalyze { image_id: 3 },
+    ];
+
+    /// UIFIX-1: a decision is never taken — nor lost — by a click outside
+    /// the card.
+    #[test]
+    fn a_click_outside_closes_no_confirmation() {
+        for kind in ALL_KINDS {
+            let ctx = ctx();
+            let mut s = ConfirmState::default();
+            s.open(kind);
+            let _ = frame(&ctx, &mut s, vec![], 0.0);
+            let _ = frame(&ctx, &mut s, vec![], 1.0);
+            let chosen = click(&ctx, &mut s, egui::pos2(6.0, 790.0), 2.0);
+            assert_eq!(chosen, None, "{kind:?}");
+            assert!(s.open && s.kind == Some(kind), "{kind:?} stays open");
+        }
+    }
+
+    /// The × in the title bar is «Отмена» for every kind.
+    #[test]
+    fn the_cross_cancels_every_confirmation() {
+        let red = crate::theme::modal_theme().close;
+        for kind in ALL_KINDS {
+            let ctx = ctx();
+            let mut s = ConfirmState::default();
+            s.open(kind);
+            let _ = frame(&ctx, &mut s, vec![], 0.0);
+            let (_, shapes) = frame(&ctx, &mut s, vec![], 1.0);
+            let cross = shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::LineSegment { points, stroke } if stroke.color == red => {
+                        Some(points[0].lerp(points[1], 0.5))
+                    }
+                    _ => None,
+                })
+                .expect("the × is painted");
+            assert_eq!(click(&ctx, &mut s, cross, 2.0), None, "{kind:?}: × decides nothing");
+            assert!(!s.open && s.kind.is_none(), "{kind:?}: × closes");
+        }
     }
 
     #[test]
