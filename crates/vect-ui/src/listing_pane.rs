@@ -356,9 +356,8 @@ impl App {
         let image_id = self.view.current_tab()?;
         let addr = self.listing_cursor(image_id)?;
         let va = crate::shell::format_va(addr, self.va_bits());
-        let seg = self.docs.get(&image_id).and_then(|d| {
-            d.sections().iter().find(|s| (s.start..s.end).contains(&addr)).map(|s| s.name.as_str())
-        });
+        let seg =
+            self.docs.get(&image_id).and_then(|d| d.section_of(addr)).map(|s| s.name.as_str());
         Some(match seg {
             Some(s) if !s.is_empty() => format!("{s}:{va}"),
             _ => va,

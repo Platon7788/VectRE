@@ -101,7 +101,7 @@ fn agent_mark() -> LineMark {
 impl DocSource<'_> {
     /// Адрес, если он лежит внутри какой-нибудь секции документа.
     fn in_sections(&self, addr: u64) -> Option<u64> {
-        self.doc.sections().iter().any(|s| (s.start..s.end).contains(&addr)).then_some(addr)
+        self.doc.section_of(addr).map(|_| addr)
     }
 
     /// Имя функции (точно, с учётом регистра), метка строки или структуры

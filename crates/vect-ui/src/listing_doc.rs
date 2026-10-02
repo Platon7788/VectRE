@@ -43,12 +43,12 @@ pub struct ChunkArrow {
     pub kind: ArrowKind,
 }
 
-/// Запись глобального индекса: чанк `key` занимает строки
-/// `first_line..first_line + lines` (несчитанный — одну).
+/// Запись глобального индекса: чанк `key` занимает `lines` строк
+/// (несчитанный — оценку); первая строка — префиксная сумма в
+/// [`LineTree`] (RV-H H4 (15)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ChunkSpan {
     key: u64,
-    first_line: usize,
     lines: u32,
     /// UI-V-5: состав чанка для оценки высоты, посчитанный один раз в
     /// [`ListingDoc::new`] — байты исполняемых кусков и кусков данных (чанк
@@ -78,6 +78,82 @@ impl ChunkSpan {
 /// Стрелки диапазона строк при версии документа (UI-V-14).
 type ArrowsCache = (u64, Range<usize>, Vec<JumpArrow>);
 
+/// RV-H H4 (15): дерево Фенвика над числом строк чанков индекса — первая
+/// строка чанка и чанк строки за O(log n), смена высоты одного чанка — тоже.
+/// Прежде вставка чанка пересчитывала префиксные суммы хвоста индекса: у
+/// дампа 1,3 ГиБ (324k чанков) — 8 мс на чанк, двадцать чанков за кадр.
+#[derive(Debug, Clone, Default)]
+struct LineTree {
+    /// 1-based: `tree[i]` — сумма `(i - lowbit(i), i]`.
+    tree: Vec<usize>,
+    total: usize,
+}
+
+impl LineTree {
+    /// Построить за O(n).
+    fn build(lines: impl Iterator<Item = usize>) -> Self {
+        let mut tree = vec![0usize];
+        tree.extend(lines);
+        let n = tree.len() - 1;
+        let total = tree.iter().sum();
+        for i in 1..=n {
+            let j = i + (i & i.wrapping_neg());
+            if j <= n {
+                tree[j] += tree[i];
+            }
+        }
+        Self { tree, total }
+    }
+
+    fn len(&self) -> usize {
+        self.tree.len().saturating_sub(1)
+    }
+
+    /// `lines[si]` стало `lines[si] + new - old`.
+    fn replace(&mut self, si: usize, old: usize, new: usize) {
+        if old == new {
+            return;
+        }
+        let mut i = si + 1;
+        while i < self.tree.len() {
+            self.tree[i] = self.tree[i] + new - old;
+            i += i & i.wrapping_neg();
+        }
+        self.total = self.total + new - old;
+    }
+
+    /// Сумма строк чанков `0..si` — первая строка чанка `si`.
+    fn prefix(&self, si: usize) -> usize {
+        let mut i = si.min(self.len());
+        let mut sum = 0;
+        while i > 0 {
+            sum += self.tree[i];
+            i -= i & i.wrapping_neg();
+        }
+        sum
+    }
+
+    /// Чанк, чьи строки содержат `global` (у каждого чанка ≥ 1 строки).
+    fn find(&self, global: usize) -> Option<usize> {
+        if global >= self.total {
+            return None;
+        }
+        let n = self.len();
+        let mut pos = 0;
+        let mut rem = global;
+        let mut step = n.checked_ilog2().map_or(0, |b| 1usize << b);
+        while step > 0 {
+            let next = pos + step;
+            if next <= n && self.tree[next] <= rem {
+                pos = next;
+                rem -= self.tree[next];
+            }
+            step >>= 1;
+        }
+        (pos < n).then_some(pos)
+    }
+}
+
 /// Посчитанный чанк: строки, индексы заголовков функций (для
 /// [`ListingDoc::function_header_before`]) и переходы.
 #[derive(Debug, Clone)]
@@ -90,9 +166,14 @@ struct Chunk {
 #[derive(Debug, Clone)]
 pub struct ListingDoc {
     sections: Vec<DocSection>,
-    /// Все чанки всех секций по возрастанию ключа с префиксными суммами
-    /// строк; пересчитывается при каждом изменении набора чанков.
+    /// RV-H H4 (15): байт адресного пространства документа до начала
+    /// секции `i` (секции подряд, без дыр) — доля для скроллбара двоичным
+    /// поиском; последний элемент — всё пространство.
+    section_offsets: Vec<u64>,
+    /// Все чанки всех секций по возрастанию ключа с числом строк.
     index: Vec<ChunkSpan>,
+    /// Префиксные суммы строк `index` (первая строка чанка, чанк строки).
+    lines: LineTree,
     chunks: BTreeMap<u64, Chunk>,
     lru: VecDeque<u64>,
     /// Число строк уже посчитанного чанка сохраняется даже после вытеснения
@@ -128,6 +209,9 @@ pub struct ListingDoc {
     /// `(version, диапазон строк)`. Виджет спрашивает их каждый кадр, а
     /// пересчёт идёт по стрелкам всех 64 чанков.
     arrows_cache: std::cell::RefCell<Option<ArrowsCache>>,
+    /// RV-H H4 (15): полных пересчётов индекса (тесты сложности).
+    #[cfg(test)]
+    recounts: u64,
 }
 
 impl ListingDoc {
@@ -137,11 +221,29 @@ impl ListingDoc {
     pub fn new(mut sections: Vec<DocSection>, pending_text: String) -> Self {
         sections.retain(|s| s.end > s.start);
         sections.sort_by_key(|s| s.start);
+        // Секции не пересекаются (индекс, `range_of_chunk` и двоичный поиск
+        // секции адреса на этом стоят): начало секции, заехавшей на прошлую
+        // (битый PE), сдвигается за её конец, пустой остаток выбрасывается.
+        let mut end = 0u64;
+        sections.retain_mut(|s| {
+            s.start = s.start.max(end);
+            end = end.max(s.end);
+            s.end > s.start
+        });
+        let mut section_offsets = Vec::with_capacity(sections.len() + 1);
+        let mut acc = 0u64;
+        section_offsets.push(0);
+        for s in &sections {
+            acc += s.end - s.start;
+            section_offsets.push(acc);
+        }
         let mut pending = Line::default();
         LineBuilder::new(&mut pending).kind(LineKind::Comment).comment(&pending_text);
         let mut doc = Self {
             sections,
+            section_offsets,
             index: Vec::new(),
+            lines: LineTree::default(),
             chunks: BTreeMap::new(),
             lru: VecDeque::new(),
             known_lines: BTreeMap::new(),
@@ -155,6 +257,8 @@ impl ListingDoc {
             version: 1,
             generation: 0,
             arrows_cache: std::cell::RefCell::new(None),
+            #[cfg(test)]
+            recounts: 0,
         };
         doc.index = build_index(&doc.sections);
         doc.recount();
@@ -167,6 +271,20 @@ impl ListingDoc {
 
     pub fn is_empty(&self) -> bool {
         self.sections.is_empty()
+    }
+
+    /// RV-H H4 (15): индекс секции, содержащей адрес, — двоичным поиском
+    /// (секции отсортированы и не пересекаются; у дампа их 10^4–10^5, а
+    /// спрашивают на каждую строку-заглушку и каждый кадр).
+    fn section_index(&self, addr: u64) -> Option<usize> {
+        let i = self.sections.partition_point(|s| s.start <= addr).checked_sub(1)?;
+        (addr < self.sections[i].end).then_some(i)
+    }
+
+    /// Секция, содержащая адрес.
+    #[must_use]
+    pub fn section_of(&self, addr: u64) -> Option<&DocSection> {
+        self.section_index(addr).map(|i| &self.sections[i])
     }
 
     /// Ключ чанка, в который попадает адрес: выравнивание по [`CHUNK`].
@@ -212,7 +330,8 @@ impl ListingDoc {
         if self.chunk_range(cand).is_some() {
             return Some(cand);
         }
-        self.sections.iter().filter(|s| s.start >= cand).map(|s| Self::chunk_key(s.start)).min()
+        let i = self.sections.partition_point(|s| s.start < cand);
+        self.sections.get(i).map(|s| Self::chunk_key(s.start))
     }
 
     pub fn has_chunk(&self, key: u64) -> bool {
@@ -296,10 +415,11 @@ impl ListingDoc {
             }
         }
         // Новая средняя длина меняет оценку всех несчитанных чанков —
-        // полный пересчёт; иначе изменилась длина одной записи — хвост.
+        // полный пересчёт; иначе изменилась длина одной записи (вытесненные
+        // держат свою длину в `known_lines` — их записи те же).
         match self.span_of_key(key) {
             Some(i) if (self.avg_insn_len, self.avg_data_len) == avg_before => {
-                self.recount_from(i);
+                self.set_span_lines(i, line_count);
             }
             _ => self.recount(),
         }
@@ -313,11 +433,7 @@ impl ListingDoc {
     /// dup(0)`, длинная строка) не считаются: одна такая уводила бы среднее
     /// в тысячи байт, и соседние чанки оценивались бы в одну строку.
     fn calibrate_from_chunk(&mut self, key: u64, lines: &[Line]) {
-        let executable = self
-            .sections
-            .iter()
-            .find(|s| (s.start..s.end).contains(&key))
-            .is_some_and(|s| s.executable);
+        let executable = self.section_of(key).is_some_and(|s| s.executable);
         let counted = |l: &&Line| {
             let n = l.bytes.len() as u64;
             n > 0
@@ -369,7 +485,12 @@ impl ListingDoc {
 
     /// Общее число строк по всем чанкам (несчитанный — одна).
     pub fn line_count(&self) -> usize {
-        self.index.last().map_or(0, |s| s.first_line + s.lines as usize)
+        self.lines.total
+    }
+
+    /// Первая строка чанка индекса `si`.
+    fn first_line(&self, si: usize) -> usize {
+        self.lines.prefix(si)
     }
 
     /// Строка по глобальному индексу. У несчитанного (или пустого
@@ -378,7 +499,7 @@ impl ListingDoc {
     pub fn line(&self, global: usize) -> Option<Cow<'_, Line>> {
         let si = self.span_of_line(global)?;
         let span = self.index[si];
-        let local = global - span.first_line;
+        let local = global - self.first_line(si);
         match self.chunks.get(&span.key) {
             Some(c) if !c.lines.is_empty() => c.lines.get(local).map(Cow::Borrowed),
             // Несчитанный чанк занимает столько строк, сколько в нём
@@ -410,9 +531,7 @@ impl ListingDoc {
     /// IDA), адрес внутри инструкции — её строка; несчитанный чанк — его
     /// заглушка; адрес вне всех секций — `None`.
     pub fn line_of_addr(&self, addr: u64) -> Option<usize> {
-        if !self.sections.iter().any(|s| (s.start..s.end).contains(&addr)) {
-            return None;
-        }
+        self.section_index(addr)?;
         let si = self.span_of_key(Self::chunk_key(addr))?;
         let span = self.index[si];
         let Some(chunk) = self.chunks.get(&span.key) else {
@@ -421,12 +540,12 @@ impl ListingDoc {
             let (start, _) = self.chunk_range(span.key)?;
             let local = addr.saturating_sub(start) / self.bytes_per_line(start);
             let local = (local as usize).min(span.lines.saturating_sub(1) as usize);
-            return Some(span.first_line + local);
+            return Some(self.first_line(si) + local);
         };
         if let Some(line) = self.overflow_line(si, addr) {
             return Some(line);
         }
-        Some(span.first_line + Self::local_line_of_addr(&chunk.lines, addr))
+        Some(self.first_line(si) + Self::local_line_of_addr(&chunk.lines, addr))
     }
 
     /// Адрес раньше первой строки своего (посчитанного) чанка: его покрыл
@@ -443,7 +562,7 @@ impl ListingDoc {
         let lines = &self.chunks.get(&prev.key)?.lines;
         let i = lines.partition_point(|l| l.address.unwrap_or(0) <= addr).checked_sub(1)?;
         let a = lines[i].address?;
-        Some(prev.first_line + lines.partition_point(|l| l.address.unwrap_or(0) < a))
+        Some(self.first_line(si - 1) + lines.partition_point(|l| l.address.unwrap_or(0) < a))
     }
 
     /// Строка адреса только в посчитанном чанке; для стрелок — метка блока
@@ -467,7 +586,7 @@ impl ListingDoc {
         {
             i += 1;
         }
-        Some(span.first_line + i)
+        Some(self.first_line(si) + i)
     }
 
     /// Индекс строки адреса внутри чанка: первая с точным адресом, иначе
@@ -485,16 +604,15 @@ impl ListingDoc {
         let mut si = self.span_of_line(global)?;
         let section_key = {
             let (start, _) = self.chunk_range(self.index[si].key)?;
-            let sec = self.sections.iter().find(|s| (s.start..s.end).contains(&start))?;
-            Self::chunk_key(sec.start)
+            Self::chunk_key(self.section_of(start)?.start)
         };
-        let mut local = (global - self.index[si].first_line) as u32;
+        let mut local = (global - self.first_line(si)) as u32;
         loop {
             let span = self.index[si];
             let chunk = self.chunks.get(&span.key)?;
             let n = chunk.headers.partition_point(|&h| h <= local);
             if n > 0 {
-                return Some(span.first_line + chunk.headers[n - 1] as usize);
+                return Some(self.first_line(si) + chunk.headers[n - 1] as usize);
             }
             if si == 0 || self.index[si - 1].key < section_key {
                 return None;
@@ -528,19 +646,26 @@ impl ListingDoc {
     }
 
     fn compute_arrows_in(&self, range: Range<usize>) -> Vec<JumpArrow> {
-        let touches = |span: &ChunkSpan| {
-            span.first_line < range.end && span.first_line + span.lines as usize > range.start
-        };
+        // Чанки, чьи строки пересекают диапазон, — отрезок индекса.
         let mut out = Vec::new();
+        if range.is_empty() || self.index.is_empty() {
+            return out;
+        }
+        let Some(lo) = self.span_of_line(range.start) else { return out };
+        let hi = self.span_of_line(range.end - 1).unwrap_or(self.index.len() - 1);
+        let touches = |si: usize| (lo..=hi).contains(&si);
         for (key, chunk) in &self.chunks {
+            if chunk.arrows.is_empty() {
+                continue;
+            }
             let Some(si) = self.span_of_key(*key) else { continue };
-            let own = touches(&self.index[si]);
+            let own = touches(si);
             for a in &chunk.arrows {
                 if !own {
                     // Чужой чанк: стрелка видна, только если её цель в чанке,
                     // пересекающем диапазон, — проверка дешевле поиска строк.
                     let Some(ti) = self.span_of_key(Self::chunk_key(a.to)) else { continue };
-                    if !touches(&self.index[ti]) {
+                    if !touches(ti) {
                         continue;
                     }
                 }
@@ -564,9 +689,7 @@ impl ListingDoc {
 
     /// Запись индекса по глобальному номеру строки.
     fn span_of_line(&self, global: usize) -> Option<usize> {
-        let i = self.index.partition_point(|s| s.first_line <= global).checked_sub(1)?;
-        let s = self.index[i];
-        (global < s.first_line + s.lines as usize).then_some(i)
+        self.lines.find(global)
     }
 
     /// Пересчитать длины и префиксные суммы после изменения набора чанков и
@@ -575,17 +698,11 @@ impl ListingDoc {
     /// иначе — оценка по калиброванной средней. Так соседи уже виденного
     /// чанка не «разъезжаются», когда мы возвращаемся к ним прокруткой.
     fn recount(&mut self) {
-        self.recount_from(0);
-    }
-
-    /// UI-V-5: пересчёт только хвоста индекса начиная с записи `from` —
-    /// вставка чанка меняет длину одной записи, префикс до неё тот же.
-    fn recount_from(&mut self, from: usize) {
-        let mut acc = from
-            .checked_sub(1)
-            .and_then(|i| self.index.get(i))
-            .map_or(0, |s| s.first_line + s.lines as usize);
-        for span in self.index.iter_mut().skip(from) {
+        #[cfg(test)]
+        {
+            self.recounts += 1;
+        }
+        for span in &mut self.index {
             span.lines = if let Some(c) = self.chunks.get(&span.key) {
                 c.lines.len().max(1) as u32
             } else if let Some(&known) = self.known_lines.get(&span.key) {
@@ -593,9 +710,17 @@ impl ListingDoc {
             } else {
                 span.estimate(self.avg_insn_len, self.avg_data_len)
             };
-            span.first_line = acc;
-            acc += span.lines as usize;
         }
+        self.lines = LineTree::build(self.index.iter().map(|s| s.lines as usize));
+        self.version += 1;
+    }
+
+    /// RV-H H4 (15): высота одного чанка изменилась (пришёл, перестроен) —
+    /// O(log n) в дереве строк вместо пересчёта хвоста индекса.
+    fn set_span_lines(&mut self, si: usize, lines: u32) {
+        let old = self.index[si].lines;
+        self.index[si].lines = lines;
+        self.lines.replace(si, old as usize, lines as usize);
         self.version += 1;
     }
 
@@ -619,11 +744,7 @@ impl ListingDoc {
     /// `find_by_address` на несчитанном чанке и после его прихода вернёт
     /// разные строки, и виджет прокрутит текст.
     fn bytes_per_line(&self, addr: u64) -> u64 {
-        let exec = self
-            .sections
-            .iter()
-            .find(|s| (s.start..s.end).contains(&addr))
-            .is_some_and(|s| s.executable);
+        let exec = self.section_of(addr).is_some_and(|s| s.executable);
         if exec { self.avg_insn_len } else { self.avg_data_len }
     }
 
@@ -634,19 +755,12 @@ impl ListingDoc {
         if total == 0 {
             return 0.0;
         }
-        let mut acc = 0u64;
-        for s in &self.sections {
-            if addr < s.start {
-                // Дыра между секциями: та же доля, что у начала следующей.
-                return acc as f32 / total as f32;
-            }
-            if addr < s.end {
-                acc += addr - s.start;
-                return acc as f32 / total as f32;
-            }
-            acc += s.end - s.start;
-        }
-        1.0
+        // Секции до адреса — двоичным поиском (RV-H H4 (15)); дыра между
+        // секциями — та же доля, что у начала следующей.
+        let i = self.sections.partition_point(|s| s.end <= addr);
+        let Some(s) = self.sections.get(i) else { return 1.0 };
+        let acc = self.section_offsets[i] + addr.saturating_sub(s.start);
+        acc as f32 / total as f32
     }
 
     /// Адрес по доле — обратное к [`fraction_of`](Self::fraction_of).
@@ -655,19 +769,16 @@ impl ListingDoc {
         if total == 0 {
             return None;
         }
-        let mut want = (f.clamp(0.0, 1.0) as f64 * total as f64) as u64;
-        for s in &self.sections {
-            let len = s.end - s.start;
-            if want < len {
-                return Some(s.start + want);
-            }
-            want -= len;
+        let want = (f.clamp(0.0, 1.0) as f64 * total as f64) as u64;
+        if want >= total {
+            return self.sections.last().map(|s| s.end - 1);
         }
-        self.sections.last().map(|s| s.end - 1)
+        let i = self.section_offsets.partition_point(|&o| o <= want) - 1;
+        Some(self.sections[i].start + (want - self.section_offsets[i]))
     }
 
     fn span(&self) -> u64 {
-        self.sections.iter().map(|s| s.end - s.start).sum()
+        self.section_offsets.last().copied().unwrap_or(0)
     }
 }
 
@@ -721,13 +832,7 @@ fn build_index(sections: &[DocSection]) -> Vec<ChunkSpan> {
             let a = s.start.max(key);
             let b = s.end.min(hi);
             if index.last().is_none_or(|last| last.key != key) {
-                index.push(ChunkSpan {
-                    key,
-                    first_line: 0,
-                    lines: 1,
-                    exec_bytes: [0, 0],
-                    data_bytes: [0, 0],
-                });
+                index.push(ChunkSpan { key, lines: 1, exec_bytes: [0, 0], data_bytes: [0, 0] });
             }
             if let Some(span) = index.last_mut() {
                 let bytes = u32::try_from(b - a).unwrap_or(u32::MAX);
@@ -754,6 +859,106 @@ mod tests {
 
     /// UI-V-5: индекс, собранный за один проход по секциям, даёт те же
     /// ключи и те же оценки высоты, что и прежний обход секций на чанк.
+    /// RV-H H4 (15): дерево строк отвечает как префиксные суммы.
+    #[test]
+    fn the_line_tree_matches_prefix_sums_under_updates() {
+        let mut vals: Vec<usize> = (0..1000).map(|i| 1 + (i * 7919) % 97).collect();
+        let mut t = LineTree::build(vals.iter().copied());
+        let mut seed = 12345u64;
+        let mut rnd = |m: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % m
+        };
+        for _ in 0..500 {
+            let si = rnd(vals.len());
+            let new = 1 + rnd(300);
+            t.replace(si, vals[si], new);
+            vals[si] = new;
+            let q = rnd(vals.len() + 1);
+            assert_eq!(t.prefix(q), vals[..q].iter().sum::<usize>());
+            let total: usize = vals.iter().sum();
+            assert_eq!(t.total, total);
+            let g = rnd(total);
+            let want = vals
+                .iter()
+                .scan(0, |acc, v| {
+                    *acc += v;
+                    Some(*acc)
+                })
+                .position(|end| end > g);
+            assert_eq!(t.find(g), want, "line {g}");
+            assert_eq!(t.find(total), None);
+        }
+        assert_eq!(LineTree::build(std::iter::empty()).find(0), None);
+    }
+
+    /// RV-H H4 (15): у дампа из 20 000 регионов вставка чанка не
+    /// пересчитывает индекс (прежде — хвост индекса, 324k записей, 8 мс на
+    /// чанк), а секция адреса, строка-заглушка, доля скроллбара — двоичным
+    /// поиском и совпадают с прямым перебором.
+    #[test]
+    fn a_dump_index_takes_chunks_without_a_recount_and_finds_sections_by_search() {
+        let sections: Vec<DocSection> = (0..20_000u64)
+            .map(|i| {
+                sec(
+                    &format!("r{i}"),
+                    0x1000_0000 + i * 0x2_0000,
+                    0x1000_0000 + i * 0x2_0000 + 0x1_0000,
+                    i % 10 == 0,
+                )
+            })
+            .collect();
+        let mut d = ListingDoc::new(sections.clone(), "…".into());
+        // Калибровка: инструкции по 4 байта — средняя не меняется.
+        let before = d.recounts;
+        for i in 0..200u64 {
+            let key = 0x1000_0000 + (i / 16) * 10 * 0x2_0000 + (i % 16) * CHUNK;
+            d.insert_chunk(key, (0..50).map(|k| insn(key + k * 4, 4)).collect(), vec![]);
+        }
+        assert_eq!(d.recounts, before, "no full recount while the average holds");
+        let naive_lines: usize = d.index.iter().map(|s| s.lines as usize).sum();
+        assert_eq!(d.line_count(), naive_lines);
+        for (n, s) in sections.iter().enumerate().step_by(997) {
+            assert_eq!(d.section_of(s.start).map(|x| &x.name), Some(&s.name));
+            assert_eq!(d.section_of(s.end - 1).map(|x| &x.name), Some(&s.name));
+            assert!(d.section_of(s.end).is_none(), "the hole after region {n}");
+            let f = d.fraction_of(s.start + 0x10);
+            assert!(
+                (f - (n as f32 * 0x1_0000 as f32 + 16.0) / (20_000.0 * 0x1_0000 as f32)).abs()
+                    < 1e-4
+            );
+            assert_eq!(
+                d.fraction_of(s.end + 0x10),
+                d.fraction_of(s.end),
+                "a hole reads as the next start"
+            );
+            let a = d.addr_at_fraction(d.fraction_of(s.start + 0x8000)).expect("addr");
+            assert_eq!(d.section_of(a).map(|x| &x.name), Some(&s.name));
+            let line = d.line_of_addr(s.start).expect("line");
+            assert_eq!(d.line(line).and_then(|l| l.address), Some(s.start));
+        }
+        assert_eq!(d.next_key(0x1000_0000 + 0xF000), Some(0x1002_0000), "over the hole");
+    }
+
+    /// Битый PE с перекрывающимися секциями: начало второй сдвигается за
+    /// конец первой — двоичный поиск секции адреса остаётся верным.
+    #[test]
+    fn overlapping_sections_are_clipped_to_stay_disjoint() {
+        let d = ListingDoc::new(
+            vec![
+                sec("a", 0x1000, 0x3000, true),
+                sec("b", 0x2000, 0x5000, false),
+                sec("c", 0x2800, 0x2900, false),
+            ],
+            "…".into(),
+        );
+        let names: Vec<_> =
+            d.sections().iter().map(|s| (s.name.as_str(), s.start, s.end)).collect();
+        assert_eq!(names, [("a", 0x1000, 0x3000), ("b", 0x3000, 0x5000)]);
+        assert_eq!(d.section_of(0x2800).map(|s| s.name.as_str()), Some("a"));
+        assert_eq!(d.section_of(0x3000).map(|s| s.name.as_str()), Some("b"));
+    }
+
     #[test]
     fn the_one_pass_index_matches_the_per_chunk_estimate() {
         let sections = vec![
