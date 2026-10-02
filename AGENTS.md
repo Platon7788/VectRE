@@ -31,7 +31,8 @@ for the architecture.
   your change before opening a PR.
 - There is no cloud CI; builds are local. `cargo xtask check` = fmt
   check (members only), clippy (`--all-targets`, then the shipped
-  `--lib --bins` as `clippy-shipped`), the fast tests and `cargo deny` (if
+  `--lib --bins` as `clippy-shipped`), the fast tests (with the file-size and
+  hash guards) and `cargo deny` (if
   installed); `cargo xtask gates` = every heavy gate in release, after a
   warning if `../remu64` is behind or dirty (it never pulls). Both print
   a pass/fail table; step names narrow a run
@@ -62,7 +63,8 @@ for the architecture.
 ## Layout
 - `crates/` — 18 workspace members, one responsibility each
   (see the crate table in `docs/VectRE-Concept-v2.4.md`)
-- `xtask/` — housekeeping tools (`functions-audit`, `ghidra`)
+- `xtask/` — housekeeping tools (`check`, `gates`, `size`, `split-verify`,
+  `compare-ghidra`, `functions-audit`, …)
 - `docs/` — architecture, MCP reference, stage journals
 - `corpus/` — MSVC-built test binaries + PDB truth for `corpus_gate`
 
@@ -75,6 +77,53 @@ for the architecture.
 - `../useful-lib` — profiler core (`prof-core`, `prof-alloc`, `prof-shm`;
   panel `egui-prof` lives in `../egui-custom-mods`). Same rules: live
   path-dep, feedback into `VECTRE-FEEDBACK.md`, no edits from VectRE.
+
+## Размер файлов / File size
+Owner's standing rule (2026-10-02): **no `.rs` file over 1000 lines**,
+target ≤ 700. Every line counts (docs, comments, blanks, tests). The xtask
+test `size_guard::tests::no_rs_file_over_the_limit` (step `tests` of
+`cargo xtask check`) walks every `.rs` under `crates/` and `xtask/`; files
+that were already longer sit in the ratchet `xtask/size_allow.txt` at their
+exact size until SPLIT splits them — a listed file may not grow by a single
+line, a shrunk one lowers its cap (`cargo xtask size --tighten`), new
+entries are never added. `cargo xtask size` prints the top 20 and warns
+from 900. Plan and module map: `docs/superpowers/plans/2026-10-02-split.md`.
+
+How to split (plan §1):
+- **Split by topic, not by line count.** Each new file answers «what is
+  here?» in one phrase. New code goes into the file of its topic, not at
+  the end of the module root. A file nearing 900 is split in the same
+  batch that grows it.
+- **The root keeps its path; children go into the module's directory.**
+  `foo.rs` stays `foo.rs`, its parts are `foo/<part>.rs` (no
+  `git mv foo.rs foo/mod.rs`); an existing `mod.rs` gets its children
+  next to it.
+- **Data in the root, behaviour in children.** Structs with private
+  fields and small state types stay in the root; `impl X { … }` blocks
+  move to children (a type may have several inherent `impl`s). A moved
+  method called from a sibling gets `pub(super)` — only where the
+  compiler asks; public paths are kept by re-exports from the root.
+- **Tests in a sibling `tests.rs`.** `#[cfg(test)] mod tests { … }` moves
+  to `foo/tests.rs` (`#[cfg(test)] mod tests;` in the root, `use super::*;`
+  in the file); over 700 lines — `foo/tests.rs` + `foo/tests/<topic>.rs`.
+  An integration test `tests/foo.rs` becomes `tests/foo/main.rs` + topic
+  files (the target name stays).
+- **No `#[path]` inside a crate** — a plain `mod` in the module's
+  directory. Allowed: a path leaving the crate (another crate's shared
+  fixture) and shared helpers under `tests/`. The guard refuses new ones;
+  the old ones in `vect-ui/src/app.rs` and `vect-decomp/src/out_of_ssa.rs`
+  are listed in `PATH_GRANDFATHERED` until SPLIT-1 removes them.
+- **A split is a pure move**: no logic changes, renames or «while I was
+  here» fixes in the move commit (`use`, `mod`, visibility, `impl X {`
+  headers and a one-line `//!` per new file are allowed; findings get
+  their own commit after the move). Prove it with
+  `cargo xtask split-verify --base <rev before the batch> --crate <path>`:
+  `added`/`removed` must be empty, every visibility change is listed for
+  review. Move commits go into `.git-blame-ignore-revs` (enable locally
+  once: `git config blame.ignoreRevsFile .git-blame-ignore-revs`).
+- Keep `include_str!`/`include_bytes!` constants in their file (paths are
+  relative to it) and module paths that tests or `xtask` filter by
+  (`app::cpu_cost`, `app::frame_cost`).
 
 ## Hash tables (HASH-1)
 Samples are hostile. A map or set keyed by data from the image or the
