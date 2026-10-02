@@ -114,8 +114,13 @@ pub fn compare(base: &[(String, String)], new: &[(String, String)]) -> anyhow::R
     Ok(report)
 }
 
-fn vis_word(v: &str) -> &str {
-    if v.is_empty() { "private" } else { v }
+/// `pub (super)` (так печатает токены `proc-macro2`) → `pub(super)`.
+fn vis_word(v: &str) -> String {
+    if v.is_empty() {
+        "private".to_owned()
+    } else {
+        v.replace("pub (", "pub(").replace(" :: ", "::")
+    }
 }
 
 /// Дока модуля: `(файл, текст)`.

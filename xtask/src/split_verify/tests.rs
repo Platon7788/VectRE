@@ -117,7 +117,7 @@ fn a_visibility_change_is_listed_but_identical() {
     let changed = BASE.replace("fn helper(&self)", "pub(super) fn helper(&self)");
     let r = compare(&src(&[("a.rs", BASE)]), &src(&[("b.rs", &changed)])).unwrap();
     assert!(r.is_pure_move(), "{r:?}");
-    assert_eq!(r.visibility, ["fn <impl Thing>::helper: private -> pub (super) (a.rs -> b.rs)"]);
+    assert_eq!(r.visibility, ["fn <impl Thing>::helper: private -> pub(super) (a.rs -> b.rs)"]);
 }
 
 #[test]
