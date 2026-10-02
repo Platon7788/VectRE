@@ -7,10 +7,11 @@ use std::sync::mpsc::{self, Sender};
 
 use vect_project::Project;
 
+use super::handle::handle_job;
 use super::protocol::{Job, Msg, ProjectFileOp};
 use super::seeds::SeedsOutcome;
 use super::slots::Slots;
-use super::{JobInbox, Out, ProjectSink, handle_job, handle_project_job, run_agent_job, seeds};
+use super::{JobInbox, Out, ProjectSink, handle_project_job, run_agent_job, seeds};
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 use crate::project_writer::Session;
 
