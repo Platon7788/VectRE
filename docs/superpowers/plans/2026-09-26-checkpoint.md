@@ -2148,3 +2148,59 @@ gui_mirror_test` — PASS. **Дальше:** влить `stage-uifix-1`; зат�
 файлов — 2 падения: `gui_host_test`, `geometry`).
 
 Проверки: `cargo test -p vect-ui --features test-harness` (lib 593) — PASS; `cargo fmt --check`, `cargo xtask check` — fmt, clippy, clippy-shipped, tests, tests-db, tests-lift, tests-mcp, tests-cli, deny — все PASS; `cargo xtask gates gui_mirror_test` — PASS. Рост: `app.rs` +39 (тесты, 6 строк кода), `view.rs` +26, `mcp_host/mod.rs` 282 → 335. **Дальше:** влить `stage-f27`; затем SPLIT-1.
+
+## SPLIT-0 — сторож размера файлов (сделано 2026-10-02, ветка `stage-split-0`, не влита)
+
+Правило владельца: «каждый `.rs` не более 1к строк» — навсегда. План —
+`docs/superpowers/plans/2026-10-02-split.md` (SPLIT-0 отмечен, §0 перезамерен).
+
+**Сторож** (`xtask/src/size_guard.rs`, `dd64f03`): обходит все `.rs` под
+`crates/` и `xtask/` (без `target` и скрытых, с `crates/vect-image/fuzz`),
+`lines().count()`, предел 1000. Храповик `xtask/size_allow.txt` — 36 файлов
+с точным размером на `f95d79b` (`app.rs` 9596, `worker.rs` 6778, …); пять
+правил: вне списка > 1000 — «split it», выше максимума — «grew», ниже —
+«tighten», ≤ 1000 — «remove», нет файла — «stale»; дубль пути — ошибка.
+`cargo xtask size` — топ-20 и предупреждение ≥ 900 (сейчас 6 файлов:
+`high_util.rs` 976, `passes_test.rs` 972, `opaque.rs` 966,
+`minidump_test.rs` 966, `vect-cli/src/main.rs` 921, `workspace/mod.rs` 918);
+`--tighten` только понижает и удаляет. `#[path]`: путь, разрешённый от
+каталога файла, должен выйти за крейт (в `tests/` — любой); 7 старых
+случаев (`app.rs` ×6, `out_of_ssa.rs`) — в `PATH_GRANDFATHERED`, исчезнувший
+из дерева — ошибка; SPLIT-1 опустошает список. Боевой тест
+`no_rs_file_over_the_limit` идёт в шаге `tests` `cargo xtask check` (xtask —
+член воркспейса; проверено по журналу прогона). Отрицательная проверка на
+живом дереве: временный файл 1001 строка и завышенный максимум — две ошибки.
+
+**split-verify** (`xtask/src/split_verify.rs`; `syn` 2 `full`, `quote`,
+`proc-macro2` — все уже были в графе, `cargo deny` зелёный): ключ —
+(заголовок `impl`, вид, имя, `#[cfg]`), значение — токены; путь модуля в
+ключ не входит (тест из `mod tests { }` в `tests.rs` — тот же элемент).
+Найдено на обкатке и исправлено: (1) `include_str!` теста после выноса
+получает лишний `../` — пути `include_*!` сравниваются разрешёнными от
+файла (`c0b6ccf`); (2) rustfmt после смены отступа переносит сигнатуру и
+ставит висячую запятую — `ours_goto_rate` выглядел как removed+added;
+висячие запятые перед закрывающей скобкой / `>` / телом после `where`
+не считаются, запятая кортежа `(x,)` остаётся (`6d0213f`). На HEAD все
+крейты (`vect-ui` 3751 элемент, `vect-decomp` 1283, `vect-db` 1024,
+`vect-mcp` 869, …) разбираются и совпадают сами с собой.
+
+**`ghidra.rs`** (`6b4720c`): 1030 → `ghidra.rs` 281 (Args, разбор флагов,
+`compare_ghidra`) + `export.rs` 202, `metrics.rs` 170, `headless.rs` 126,
+`report.rs` 145, `tests.rs` 141. `split-verify --base 6d0213f --crate
+xtask`: identical 307, added [], removed [], 12 функций private →
+`pub(super)` (зовутся из соседнего файла или `tests.rs`), 4 новые доки.
+`compare-ghidra corpus/build/switch-x64-O2.exe --limit 50` с Ghidra 12.1
+(`D:\ghidra_12.1_PUBLIC`) — бинарь до и после деления: отчёт тот же (и с
+запуском Ghidra, и с `--json`). Храповик — 35 записей.
+
+**Правило в документах:** `CLAUDE.md` — строка в «Do not» и `cargo xtask
+size` / `split-verify` в «Build & test»; `AGENTS.md` — раздел «Размер
+файлов / File size» (предел, цель 700, принципы P2–P5/P7/P10, храповик,
+`split-verify`, blame); `.git-blame-ignore-revs` — коммит переноса
+`ghidra.rs` (локально: `git config blame.ignoreRevsFile .git-blame-ignore-revs`).
+
+Проверки: `cargo test -p xtask` (63) — PASS; `cargo clippy --workspace
+--all-targets -- -D warnings`, `cargo fmt --check` — PASS; `cargo xtask
+check` — fmt, clippy, clippy-shipped, tests, tests-db, tests-lift,
+tests-mcp, tests-cli, deny — все PASS. **Дальше:** влить `stage-split-0`;
+затем SPLIT-1 (`app.rs`, `app_agent.rs`, `out_of_ssa_tests.rs`).

@@ -24,8 +24,15 @@ See [README.md](README.md) and [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept
   `clippy-shipped` — lib/bin targets without dev-dependency features, so a
   user build's warnings are caught — fast tests, cargo-deny if installed) and `cargo xtask gates [<gate>...]` (heavy
   gates in release; warns if `../remu64` is behind/dirty, never pulls).
+- `cargo xtask size` — largest `.rs` files and those ≥ 900 lines;
+  `cargo xtask split-verify --base <rev> --crate <path>` — proves a split
+  is a pure move.
 
 ## Do not
+- Let any `.rs` file exceed **1000 lines** (target ≤ 700) — split it by
+  topic in the batch that grows it (AGENTS.md «Размер файлов / File size»).
+  `cargo xtask check` enforces it (`xtask/src/size_guard.rs`); the
+  allowlist `xtask/size_allow.txt` only shrinks.
 - Edit `../remu64` or `../egui-custom-mods` from this workspace. Feedback
   for the latter goes into `../egui-custom-mods/docs/VECTRE-FEEDBACK.md`.
 - Create sibling worktrees (`../VectRE-a2`). Branch in place.

@@ -158,6 +158,12 @@ sha2       = "0.11"
 # Разбор COFF `.obj` в оракуле 3 (B4): секции, relocs, нулевой хвост VirtualSize.
 object     = "0.40"
 egg        = "0.11"
+# `xtask split-verify` (SPLIT): элементы крейта до и после чистого переноса
+# по токенам. Обе линии уже в графе (syn 2 — у proc-macro апстрима, в
+# `deny.toml` skip); `full` — разбор всех видов элементов.
+syn        = { version = "2.0.119", features = ["full"] }
+quote      = "1.0.47"
+proc-macro2 = "1.0.107"
 petgraph   = "0.8.3"
 
 # MCP-сервер (стадия F). `rmcp` приколочен к одной версии: сервер держится на

@@ -1,0 +1,8 @@
+# Commits that only move code between files (SPLIT, docs/superpowers/plans/2026-10-02-split.md).
+# `git blame` skips them and attributes the lines to the commits that wrote them.
+# GitHub reads this file by itself; locally once per clone:
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+# Each SPLIT batch appends its move commits here (verified by `cargo xtask split-verify`).
+
+# SPLIT-0: xtask/src/ghidra.rs -> ghidra/{export,metrics,headless,report,tests}.rs
+6b4720cd75752c23157da3b9236c82764250f228
