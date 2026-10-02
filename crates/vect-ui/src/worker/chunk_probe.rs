@@ -1,0 +1,72 @@
+//! Тесты обхода чанка (`chunk_build`): слот образа без воркера и сообщений.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use egui_listing::Line;
+use vect_db::data_refs;
+use vect_db::queries::functions as functions_of;
+
+use super::opened::open_slot;
+use super::{Opened, build_chunk, crossing_insn, doc_sections};
+use crate::listing_doc::{ChunkArrow, DocSection};
+
+/// Слот образа для тестов обхода чанка (`chunk_build`): открыть файл,
+/// досчитать discovery, собрать чанк — без воркера и сообщений.
+#[cfg(test)]
+pub(crate) struct ChunkProbe(Opened);
+
+#[cfg(test)]
+impl ChunkProbe {
+    pub(crate) fn open(path: &Path) -> Self {
+        Self(open_slot(path, None, Arc::from(Vec::<u64>::new())).expect("open the sample"))
+    }
+
+    /// Discovery до конца и флаг D3 — как после `Msg::Functions`.
+    pub(crate) fn finish_discovery(&self) -> Vec<u64> {
+        let funcs = functions_of(&self.0.db, self.0.img).clone();
+        self.0.functions_final.store(true, Ordering::Relaxed);
+        funcs
+    }
+
+    pub(crate) fn sections(&self) -> Vec<DocSection> {
+        doc_sections(self.0.img.parsed(&self.0.db))
+    }
+
+    pub(crate) fn chunk(&self, key: u64) -> (Vec<Line>, Vec<ChunkArrow>) {
+        build_chunk(&self.0, key, &BTreeMap::new(), &BTreeMap::new())
+    }
+
+    /// Структуры rdex модуля адреса: `(начало, вид, символ)`.
+    pub(crate) fn layout_at(&self, addr: u64) -> Vec<(u64, vect_db::LayoutKind, String)> {
+        vect_db::layout_near(&self.0.db, self.0.img, addr).map_or_else(Vec::new, |l| {
+            l.all().iter().map(|x| (x.start, x.kind, x.symbol.clone())).collect()
+        })
+    }
+
+    /// `UNWIND_INFO` образа.
+    pub(crate) fn unwind_infos(&self) -> Vec<u64> {
+        vect_db::unwind_infos(&self.0.db, self.0.img).clone()
+    }
+
+    /// Инструкция CFG на границе чанков (`crossing_insn`).
+    pub(crate) fn crossing(&self, boundary: u64) -> Option<(u64, u64)> {
+        let funcs = functions_of(&self.0.db, self.0.img);
+        crossing_insn(&self.0, funcs, boundary)
+    }
+
+    /// Число ссылок кода на данные (`data_refs`: CFG всех функций).
+    pub(crate) fn code_refs(&self) -> usize {
+        data_refs(&self.0.db, self.0.img).all().len()
+    }
+
+    /// Число слотов-указателей по релокациям и ссылок «данные → данные».
+    pub(crate) fn pointer_counts(&self) -> (usize, usize) {
+        (
+            vect_db::pointer_relocations(&self.0.db, self.0.img).sites.len(),
+            vect_db::data_pointer_refs(&self.0.db, self.0.img).all().len(),
+        )
+    }
+}
