@@ -273,8 +273,6 @@ pub struct App {
     /// Навигатор текущего образа: статусы колонок считаются заново только по
     /// `NavKey` (образ, ширина, версия карты снимков), не на каждый кадр.
     nav_cache: NavCache,
-    /// «Функции [всего/проанализировано]»: считается по версии карты снимков.
-    analyzed_cache: Option<(u64, u64, usize)>,
     /// Открытый диалог переименования функции.
     rename: Option<RenameState>,
     /// Непрерывный листинг: документ на образ и чанки, уже запрошенные у
@@ -528,7 +526,6 @@ impl App {
             index_sources: HashMap::new(),
             verified_files: HashMap::new(),
             nav_cache: NavCache::default(),
-            analyzed_cache: None,
             rename: None,
             docs: HashMap::new(),
             doc_requested: HashSet::new(),
@@ -3222,33 +3219,10 @@ impl App {
         if far_section.max(far_function) > u64::from(u32::MAX) { 64 } else { 32 }
     }
 
-    /// Сколько функций образа имеют снимок Ready (light или full). Считается
-    /// один раз на версию карты снимков — не на каждый кадр.
-    fn analyzed_count(&mut self, image_id: u64) -> usize {
-        let version = self.view.image_map_version(image_id);
-        if let Some((id, v, n)) = self.analyzed_cache
-            && id == image_id
-            && v == version
-        {
-            return n;
-        }
-        let n = match self.view.functions_of(image_id) {
-            Some(LoadState::Ready(rows)) => rows
-                .iter()
-                .filter(|r| {
-                    // D2-B4: считаем через nav_status — тот переживает
-                    // LRU-эвикцию, счётчик «сколько проанализировано»
-                    // не должен падать после сокращения кэша снимков.
-                    matches!(
-                        self.view.nav_status_of(image_id, r.rva),
-                        Some(bits) if matches!(bits.kind, crate::view::NavStatusKind::Ready)
-                    )
-                })
-                .count(),
-            _ => 0,
-        };
-        self.analyzed_cache = Some((image_id, version, n));
-        n
+    /// Сколько функций образа имеют снимок Ready (light или full) — счёт
+    /// вида, который ведётся по ходу (RV-H H4 (14)).
+    fn analyzed_count(&self, image_id: u64) -> usize {
+        self.view.analyzed_count(image_id)
     }
 
     /// Тело блока «Функции» (заголовок рисует блок): состояние одной строкой
@@ -4818,7 +4792,6 @@ impl App {
         if self.rename.as_ref().is_some_and(|r| r.image_id == image_id) {
             self.rename = None;
         }
-        self.analyzed_cache = None;
     }
 
     /// A project was (re)opened or closed: its tabs are gone, scratch tabs

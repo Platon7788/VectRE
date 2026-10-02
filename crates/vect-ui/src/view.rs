@@ -596,6 +596,15 @@ pub struct ViewState {
     /// (`set_functions`, пачки discovery) — тесты сложности.
     #[cfg(test)]
     row_work: u64,
+    /// RV-H H4 (14): «Функции [всего/проанализировано]» — число строк
+    /// образа со статусом навигатора Ready. Ведётся по ходу: снимок —
+    /// ±1 (двоичный поиск строки), смена набора строк — пересчёт по
+    /// статусам образа. Прежде пересчёт всех строк шёл на каждую новую
+    /// версию карты снимков — во время автоанализа это каждый кадр (1,4 мс
+    /// на mshtml).
+    analyzed: BTreeMap<u64, usize>,
+    #[cfg(test)]
+    analyzed_recounts: u64,
 }
 
 impl ViewState {
@@ -919,6 +928,7 @@ impl ViewState {
         self.touch_strings(image_id);
         self.touch_image_map(image_id);
         self.touch_functions(image_id);
+        self.recount_analyzed(image_id);
         self.touch_catalog(image_id);
     }
 
@@ -1201,6 +1211,7 @@ impl ViewState {
         self.functions.insert(image_id, LoadState::Loading);
         self.touch_image_map(image_id);
         self.touch_functions(image_id);
+        self.recount_analyzed(image_id);
     }
 
     /// B9b «Make function here» (P в IDA): добавить пользовательскую
@@ -1240,6 +1251,7 @@ impl ViewState {
         rows.insert(pos, row);
         self.touch_image_map(image_id);
         self.touch_functions(image_id);
+        self.recount_analyzed(image_id);
         true
     }
 
@@ -1257,6 +1269,7 @@ impl ViewState {
         rows.remove(pos);
         self.touch_image_map(image_id);
         self.touch_functions(image_id);
+        self.recount_analyzed(image_id);
         true
     }
 
@@ -1313,6 +1326,7 @@ impl ViewState {
         if changed {
             self.touch_image_map(image_id);
             self.touch_functions(image_id);
+            self.recount_analyzed(image_id);
         }
         changed
     }
@@ -1382,6 +1396,7 @@ impl ViewState {
         }
         self.touch_image_map(image_id);
         self.touch_functions(image_id);
+        self.recount_analyzed(image_id);
     }
 
     pub fn set_functions(
@@ -1475,12 +1490,14 @@ impl ViewState {
         self.functions.insert(image_id, LoadState::Ready(rows));
         self.touch_image_map(image_id);
         self.touch_functions(image_id);
+        self.recount_analyzed(image_id);
     }
 
     pub fn set_functions_failed(&mut self, image_id: u64, err: impl Into<String>) {
         self.functions.insert(image_id, LoadState::Failed(err.into()));
         self.touch_image_map(image_id);
         self.touch_functions(image_id);
+        self.recount_analyzed(image_id);
     }
 
     pub fn functions_of(&self, image_id: u64) -> Option<&LoadState<Vec<FunctionRow>>> {
@@ -1794,11 +1811,58 @@ impl ViewState {
         self.row_containing(self.current_tab?, addr)
     }
 
+    /// Статус навигатора функции (`None` — снять) и счёт «проанализировано».
+    fn set_nav(&mut self, image_id: u64, rva: u64, bits: Option<NavStatusBits>) {
+        let ready = |b: Option<&NavStatusBits>| b.is_some_and(|b| b.kind == NavStatusKind::Ready);
+        let was = ready(self.nav_status.get(&(image_id, rva)));
+        let now = ready(bits.as_ref());
+        match bits {
+            Some(bits) => self.nav_status.insert((image_id, rva), bits),
+            None => self.nav_status.remove(&(image_id, rva)),
+        };
+        if was != now && self.row_index(image_id, rva).is_some() {
+            let n = self.analyzed.entry(image_id).or_insert(0);
+            *n = if now { *n + 1 } else { n.saturating_sub(1) };
+        }
+    }
+
+    /// Пересчитать «проанализировано» образа по статусам навигатора — набор
+    /// строк сменился. O(статусов образа · log строк).
+    fn recount_analyzed(&mut self, image_id: u64) {
+        #[cfg(test)]
+        {
+            self.analyzed_recounts += 1;
+        }
+        let n = match self.ready_rows(image_id) {
+            Some(rows) => self
+                .nav_status
+                .range((image_id, 0)..=(image_id, u64::MAX))
+                .filter(|((_, rva), b)| {
+                    b.kind == NavStatusKind::Ready && row_index_in(rows, *rva).is_some()
+                })
+                .count(),
+            None => 0,
+        };
+        if n == 0 {
+            self.analyzed.remove(&image_id);
+        } else {
+            self.analyzed.insert(image_id, n);
+        }
+    }
+
+    /// Сколько функций образа проанализировано (снимок Ready, light или
+    /// full; LRU-вытеснение снимка счёт не уменьшает — D2-B4). O(log n).
+    #[must_use]
+    pub fn analyzed_count(&self, image_id: u64) -> usize {
+        self.analyzed.get(&image_id).copied().unwrap_or(0)
+    }
+
     pub fn set_snapshot_loading(&mut self, image_id: u64, rva: u64) {
         self.snapshots.insert((image_id, rva), LoadState::Loading);
-        self.nav_status.insert(
-            (image_id, rva),
-            NavStatusBits { kind: NavStatusKind::Loading, suspicious_kinds: 0 },
+        self.set_nav(
+            image_id,
+            rva,
+            Some(NavStatusBits { kind: NavStatusKind::Loading, suspicious_kinds: 0 }),
         );
         // Loading выбивает предыдущий light Ready из LRU: цвет навигатора
         // временно уходит в Loading, снимок больше не нужен.
@@ -1821,9 +1885,10 @@ impl ViewState {
         let kinds = snap.suspicious_kinds;
         let is_light = snap.light;
         self.snapshots.insert((image_id, rva), LoadState::Ready(snap));
-        self.nav_status.insert(
-            (image_id, rva),
-            NavStatusBits { kind: NavStatusKind::Ready, suspicious_kinds: kinds },
+        self.set_nav(
+            image_id,
+            rva,
+            Some(NavStatusBits { kind: NavStatusKind::Ready, suspicious_kinds: kinds }),
         );
         if is_light {
             // push_back с предварительным remove — LRU-инвариант: одна
@@ -1849,9 +1914,10 @@ impl ViewState {
     pub fn set_snapshot_failed(&mut self, image_id: u64, rva: u64, err: impl Into<String>) {
         self.full_upgrade_pending.remove(&(image_id, rva));
         self.snapshots.insert((image_id, rva), LoadState::Failed(err.into()));
-        self.nav_status.insert(
-            (image_id, rva),
-            NavStatusBits { kind: NavStatusKind::Failed, suspicious_kinds: 0 },
+        self.set_nav(
+            image_id,
+            rva,
+            Some(NavStatusBits { kind: NavStatusKind::Failed, suspicious_kinds: 0 }),
         );
         self.snapshots_light_lru.remove((image_id, rva));
         self.touch_image_map(image_id);
@@ -1863,7 +1929,7 @@ impl ViewState {
     pub fn clear_snapshot_if_loading(&mut self, image_id: u64, rva: u64) {
         if matches!(self.snapshots.get(&(image_id, rva)), Some(LoadState::Loading)) {
             self.snapshots.remove(&(image_id, rva));
-            self.nav_status.remove(&(image_id, rva));
+            self.set_nav(image_id, rva, None);
             self.touch_image_map(image_id);
         }
     }
@@ -2696,6 +2762,49 @@ mod tests {
         );
         let rows = ready_rows(&v, 1);
         assert!(rows.is_sorted_by_key(|r| r.addr) && rows.len() == 6_402);
+    }
+
+    /// RV-H H4 (14): «проанализировано» ведётся по ходу — снимки не
+    /// пересчитывают строки (прежде каждый снимок автоанализа давал новую
+    /// версию карты и пересчёт всех строк на кадр), а счёт всегда равен
+    /// прямому перебору: строки со статусом Ready.
+    #[test]
+    fn the_analyzed_count_follows_snapshots_without_recounting_rows() {
+        let base = 0x1400_0000;
+        let mut v = ViewState::new();
+        v.set_project(PathBuf::from("a.vectre"), vec![tab(1, base)]);
+        let rows: Vec<FunctionRow> = (1..=2_000u64)
+            .map(|i| FunctionRow::folded(base + i * 0x10, base, None, None))
+            .collect();
+        v.set_functions(1, rows, None);
+        let brute = |v: &ViewState| {
+            ready_rows(v, 1)
+                .iter()
+                .filter(|r| {
+                    v.nav_status_of(1, r.rva).is_some_and(|b| b.kind == NavStatusKind::Ready)
+                })
+                .count()
+        };
+        let recounts = v.analyzed_recounts;
+        let light = FunctionSnapshot { light: true, ..Default::default() };
+        for i in 1..=500u64 {
+            v.set_snapshot_loading(1, i * 0x10);
+            v.set_snapshot(1, i * 0x10, light.clone());
+        }
+        v.set_snapshot_failed(1, 0x20, "boom");
+        v.set_snapshot(1, 0x30, light.clone()); // twice Ready — counted once
+        v.set_snapshot_loading(1, 0x40);
+        v.clear_snapshot_if_loading(1, 0x40);
+        v.set_snapshot(1, 0x9_9990, light.clone()); // no row there
+        assert_eq!(v.analyzed_recounts, recounts, "no recount on snapshots");
+        assert_eq!(v.analyzed_count(1), brute(&v));
+        assert_eq!(v.analyzed_count(1), 498, "500 - failed 0x20 - loading 0x40");
+        // The set of rows changes: the count follows.
+        assert!(v.remove_user_function_row(1, base + 0x50));
+        assert_eq!(v.analyzed_count(1), brute(&v));
+        assert_eq!(v.analyzed_count(1), 497);
+        v.forget_image(1);
+        assert_eq!(v.analyzed_count(1), 0);
     }
 
     /// RV-H H3 (18): a reload compares the pending comments once per image,
