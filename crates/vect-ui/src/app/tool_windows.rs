@@ -15,7 +15,8 @@ use egui_material_icons::icons::{
     ICON_SETTINGS, ICON_TAG, ICON_TERMINAL, ICON_UPLOAD,
 };
 
-use super::{App, cfg_graph_pane};
+use super::App;
+use super::panes::cfg_graph_pane;
 
 // Геометрия инструментальных окон (`windows::tool_window`): где появляются
 // и в каких пределах тянутся. Позицию и размер после этого помнит окно.
