@@ -11,6 +11,10 @@ use crate::i18n::Key;
 use crate::view::LoadState;
 use crate::worker::Job;
 
+// Только для ссылок в доках (`cargo doc --document-private-items`).
+#[cfg(doc)]
+use super::Unacked;
+
 impl App {
     /// Открытие файла / проекта, смена имён: задания в полёте отменены, их
     /// ответы устарели, а тот же запрос уйдёт заново.

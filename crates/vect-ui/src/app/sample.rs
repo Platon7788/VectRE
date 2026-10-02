@@ -16,6 +16,10 @@ use crate::theme::{ink, ink_dim, muted};
 use crate::view::is_scratch;
 use crate::worker::Job;
 
+// Только для ссылок в доках (`cargo doc --document-private-items`).
+#[cfg(doc)]
+use super::aa_start;
+
 fn sample_offer_row(ui: &mut Ui, label: &str, value: &str) {
     ui.label(RichText::new(label).size(11.5).color(muted()));
     ui.add(egui::Label::new(RichText::new(value).size(11.5).color(ink())).wrap().selectable(true));

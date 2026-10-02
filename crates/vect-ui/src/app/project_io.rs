@@ -14,6 +14,10 @@ use crate::settings;
 use crate::view::{LoadState, is_scratch};
 use crate::worker::Job;
 
+// Только для ссылок в доках (`cargo doc --document-private-items`).
+#[cfg(doc)]
+use crate::worker::Msg;
+
 impl App {
     /// UI-C-17 (аудит 2026-09-23): настройки меняются потоком (ползунок,
     /// ввод пути) — запись на диск отложена на [`SETTINGS_SAVE_DEBOUNCE`]

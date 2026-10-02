@@ -64,6 +64,12 @@ use crate::view::is_scratch;
 #[cfg(any(test, feature = "test-harness"))]
 use super::Phase;
 
+// Только для ссылок в доках (`cargo doc --document-private-items`).
+#[cfg(doc)]
+use crate::settings::model::WritePolicy;
+#[cfg(doc)]
+use vect_mcp::MESSAGE_INTERVAL;
+
 /// Метка заданий открытия от агента (как `HUB_TAG` у хаба): ответ воркера с
 /// ней — ответ ровно этого открытия. Эпохи вкладок — малые числа, хаб —
 /// бит 62.

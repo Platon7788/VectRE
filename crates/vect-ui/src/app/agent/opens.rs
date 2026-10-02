@@ -13,6 +13,10 @@ use crate::mcp_host::Envelope;
 use crate::view::{LoadState, is_scratch};
 use crate::worker::{Job, Msg};
 
+// Только для ссылок в доках (`cargo doc --document-private-items`).
+#[cfg(doc)]
+use super::is_agent_tag;
+
 impl App {
     /// `open` агента (спек MG §8): файл со слотом — его вкладка; вкладка
     /// этого файла без слота (`tab`, её нашла сторона MCP) — она же, анализ

@@ -27,6 +27,12 @@ use crate::vtable::{GraphKey, ImageTables};
 use crate::worker::{Job, Worker};
 use drop::DLG_OPEN;
 
+// Только для ссылок в доках (`cargo doc --document-private-items`).
+#[cfg(doc)]
+use crate::chrome::ChromeAction;
+#[cfg(doc)]
+use crate::sound::Cue;
+
 const SPLASH_HOLD: Duration = Duration::from_millis(400);
 const TILES_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 /// UI-C-17: запись `VectRE.app` — не чаще, чем раз в эту паузу правок.
