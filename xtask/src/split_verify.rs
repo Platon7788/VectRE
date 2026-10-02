@@ -8,7 +8,8 @@
 //! переносы rustfmt не влияют, доки — атрибуты `#[doc]` — сравниваются).
 //! Путь модуля в ключ не входит: функция, перенесённая из `foo.rs` в
 //! `foo/bar.rs`, и тест из встроенного `mod tests { }` в `foo/tests.rs` —
-//! один и тот же элемент.
+//! один и тот же элемент. Путь `include_str!`/`include_bytes!` сравнивается
+//! разрешённым от файла (фикстура теста после выноса — та же).
 //!
 //! Видимость элемента нормализуется (перенос требует `pub(super)`), но
 //! каждое её изменение печатается для ревью. `use`, `mod x;`, `#[path]` не
@@ -25,6 +26,7 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, bail, ensure};
+use proc_macro2::{Group, Literal, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::{Attribute, ImplItem, Item, Visibility};
 
@@ -197,6 +199,68 @@ fn key_of(kind: &str, scope: &str, name: &str, cfg: &[String]) -> String {
     k
 }
 
+/// Токены элемента строкой. Путь `include_str!`/`include_bytes!`/`include!`
+/// отсчитывается от файла, где стоит вызов, — он заменяется путём от корня
+/// репозитория: тест с фикстурой, переехавший из `foo.rs` в `foo/tests.rs`
+/// (`"../x"` → `"../../x"`), остаётся тем же элементом.
+fn tokens(item: &impl ToTokens, file: &str) -> String {
+    let dir = file.rsplit_once('/').map_or("", |(d, _)| d);
+    resolve_includes(item.to_token_stream(), dir).to_string()
+}
+
+fn resolve_includes(ts: TokenStream, dir: &str) -> TokenStream {
+    let mut out: Vec<TokenTree> = Vec::new();
+    for tt in ts {
+        let tt = match tt {
+            TokenTree::Group(g) => {
+                let after_include = matches!(
+                    out.as_slice(),
+                    [.., TokenTree::Ident(id), TokenTree::Punct(p)]
+                        if p.as_char() == '!'
+                            && ["include_str", "include_bytes", "include"]
+                                .iter()
+                                .any(|n| id == n)
+                );
+                let inner = if after_include {
+                    resolve_literal(g.stream(), dir)
+                } else {
+                    resolve_includes(g.stream(), dir)
+                };
+                let mut ng = Group::new(g.delimiter(), inner);
+                ng.set_span(g.span());
+                TokenTree::Group(ng)
+            }
+            other => other,
+        };
+        out.push(tt);
+    }
+    out.into_iter().collect()
+}
+
+/// Первый токен — строковый литерал пути: заменить путём от корня.
+fn resolve_literal(ts: TokenStream, dir: &str) -> TokenStream {
+    let mut it = ts.into_iter();
+    let Some(first) = it.next() else { return TokenStream::new() };
+    let first = match syn::parse2::<syn::LitStr>(first.clone().into()) {
+        Ok(lit) => {
+            let mut at: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+            let rel = lit.value();
+            for seg in rel.split(['/', '\\']) {
+                match seg {
+                    "" | "." => {}
+                    ".." => {
+                        at.pop();
+                    }
+                    s => at.push(s),
+                }
+            }
+            TokenTree::Literal(Literal::string(&at.join("/")))
+        }
+        Err(_) => first,
+    };
+    std::iter::once(first).chain(it).collect()
+}
+
 fn take_vis(vis: &mut Visibility) -> String {
     let s = vis.to_token_stream().to_string();
     *vis = Visibility::Inherited;
@@ -243,7 +307,7 @@ fn collect(items: &mut Vec<Entry>, docs: &mut Vec<Doc>, file: &str, list: &[Item
             file: file.to_owned(),
             key: key_of(kind, "", &name, &cfgs(item_attrs(item))),
             vis,
-            value: it.to_token_stream().to_string(),
+            value: tokens(&it, file),
         });
     }
 }
@@ -312,7 +376,7 @@ fn collect_impl(items: &mut Vec<Entry>, file: &str, imp: &mut syn::ItemImpl) {
             file: file.to_owned(),
             key: key_of(kind, &header, &name, &key_cfg),
             vis,
-            value: format!("{other_attrs} {}", m.to_token_stream()),
+            value: format!("{other_attrs} {}", tokens(&m, file)),
         });
     }
 }

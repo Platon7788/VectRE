@@ -155,3 +155,16 @@ fn a_source_that_does_not_parse_is_an_error() {
     let err = compare(&src(&[("a.rs", "fn (")]), &src(&[])).unwrap_err();
     assert!(err.to_string().contains("parse a.rs"), "{err}");
 }
+
+#[test]
+fn an_include_path_is_resolved_from_its_file() {
+    let base = "const F: &str = include_str!(\"../tests/f.json\");\n";
+    let moved = "const F: &str = include_str!(\"../../tests/f.json\");\n";
+    let r = compare(&src(&[("x/src/g.rs", base)]), &src(&[("x/src/g/tests.rs", moved)])).unwrap();
+    assert!(r.is_pure_move(), "{r:?}");
+    assert_eq!(r.identical, 1);
+    // The same literal from the new place is another file.
+    let r = compare(&src(&[("x/src/g.rs", base)]), &src(&[("x/src/g/tests.rs", base)])).unwrap();
+    assert_eq!(r.removed, ["const F (x/src/g.rs)"]);
+    assert_eq!(r.added, ["const F (x/src/g/tests.rs)"]);
+}

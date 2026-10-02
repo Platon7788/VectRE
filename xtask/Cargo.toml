@@ -22,6 +22,7 @@ serde_json.workspace   = true
 # `xtask split-verify`: разбор `.rs` до и после переноса, сравнение токенов.
 syn.workspace          = true
 quote.workspace        = true
+proc-macro2.workspace  = true
 
 [target.'cfg(windows)'.dependencies]
 # Страж диска (`disk.rs`): `GetDiskFreeSpaceExW`. Фичи — подмножество тех,

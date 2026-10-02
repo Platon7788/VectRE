@@ -163,6 +163,7 @@ egg        = "0.11"
 # `deny.toml` skip); `full` — разбор всех видов элементов.
 syn        = { version = "2.0.119", features = ["full"] }
 quote      = "1.0.47"
+proc-macro2 = "1.0.107"
 petgraph   = "0.8.3"
 
 # MCP-сервер (стадия F). `rmcp` приколочен к одной версии: сервер держится на
