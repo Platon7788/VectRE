@@ -1,0 +1,345 @@
+//! RV-H H4: цена покадровых путей UI — образ размера mshtml.dll (74 144
+//! функции, `.text` 17 МиБ) и дамп с 20 000 регионов (1,3 ГиБ). Каждый
+//! замер печатает строку `FRAME_COST <находка> ключ=значение …`; порогов
+//! нет (пороги — в тестах со счётчиками у самих путей). Гоняет
+//! `cargo xtask measure ui_frame_cost` (release).
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use egui_listing::{Line, LineBuilder, LineKind};
+use vect_project::ImageKind;
+
+use super::{App, LoadState, Phase};
+use crate::listing_doc::{CHUNK, DocSection, ListingDoc};
+use crate::navmap::{NavMap, NavSection};
+use crate::sample_probe::SectionInfo;
+use crate::view::{FunctionRow, FunctionSnapshot, ImageTab, ViewState};
+use crate::worker::Msg;
+
+const ID: u64 = crate::SCRATCH_IMAGE_ID;
+const BASE: u64 = 0x1_8000_0000;
+/// mshtml.dll (System32, 2026-03): функций и `.text`.
+const MSHTML_FUNCTIONS: u64 = 74_144;
+const MSHTML_TEXT: (u64, u64) = (BASE + 0x1000, BASE + 0x110_1000);
+/// Дамп: регионов по 64 КиБ через 64 КиБ дыры (1,3 ГиБ содержимого).
+const DUMP_REGIONS: u64 = 20_000;
+const DUMP_FIRST: u64 = 0x1000_0000;
+const REGION: u64 = 0x1_0000;
+
+fn tab(bits: u32) -> ImageTab {
+    ImageTab {
+        image_id: ID,
+        name: "frame-cost.dll".into(),
+        path: PathBuf::from("frame-cost.dll"),
+        kind: ImageKind::Pe,
+        bits,
+        base: BASE,
+        entry: None,
+        sha256: [0u8; 32],
+    }
+}
+
+fn mshtml_rows() -> Vec<FunctionRow> {
+    let step = (MSHTML_TEXT.1 - MSHTML_TEXT.0) / MSHTML_FUNCTIONS;
+    (0..MSHTML_FUNCTIONS)
+        .map(|i| FunctionRow::folded(MSHTML_TEXT.0 + i * step, BASE, None, None).with_bits(64))
+        .collect()
+}
+
+fn dump_sections() -> Vec<SectionInfo> {
+    (0..DUMP_REGIONS)
+        .map(|i| {
+            let start = DUMP_FIRST + i * 2 * REGION;
+            SectionInfo {
+                name: format!("region_{start:x}"),
+                start,
+                end: start + REGION,
+                executable: i % 10 == 0,
+            }
+        })
+        .collect()
+}
+
+fn mshtml_sections() -> Vec<SectionInfo> {
+    vec![SectionInfo {
+        name: ".text".into(),
+        start: MSHTML_TEXT.0,
+        end: MSHTML_TEXT.1,
+        executable: true,
+    }]
+}
+
+/// Вкладка со строками и открытым слотом, листинг разблокирован.
+fn app_with(rows: Vec<FunctionRow>, sections: Vec<SectionInfo>, bits: u32) -> App {
+    let mut app = App::new(|| {});
+    app.phase = Phase::Main;
+    app.analysis_unlocked.insert(ID);
+    app.view.add_scratch(tab(bits));
+    app.view.mark_slot_open(ID);
+    if !rows.is_empty() {
+        app.view.set_functions(ID, rows, None);
+    }
+    app.sample_sections.insert(ID, sections);
+    app.ensure_doc(ID);
+    app
+}
+
+fn data_line(addr: u64) -> Line {
+    let mut l = Line::default();
+    LineBuilder::new(&mut l).kind(LineKind::Data).address(addr).mnemonic("db").comment("dup(0)");
+    l
+}
+
+fn insn_lines(key: u64, n: u64) -> Vec<Line> {
+    (0..n)
+        .map(|i| {
+            let mut l = Line::default();
+            LineBuilder::new(&mut l)
+                .kind(LineKind::Instruction)
+                .address(key + i * 4)
+                .bytes(&[0x90, 0x90, 0x90, 0x90])
+                .mnemonic("nop");
+            l
+        })
+        .collect()
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
+fn us(d: Duration, n: u64) -> f64 {
+    d.as_secs_f64() * 1e6 / n.max(1) as f64
+}
+
+/// Ответить на все чанки образа в полёте: `lines(key)` — строки чанка.
+fn answer_chunks(app: &mut App, lines: &dyn Fn(u64) -> Vec<Line>) {
+    let keys: Vec<u64> =
+        app.doc_requested.iter().filter(|(img, _)| *img == ID).map(|&(_, k)| k).collect();
+    let generation = app.docs[&ID].generation();
+    for key in keys {
+        app.on_listing_chunk(ID, key, generation, lines(key), Vec::new());
+    }
+}
+
+/// (6) пачки по 64 строки во время discovery.
+#[test]
+#[ignore = "measurement: cargo xtask measure ui_frame_cost"]
+fn partial_function_batches() {
+    let rows = mshtml_rows();
+    let mut view = ViewState::new();
+    view.add_scratch(tab(64));
+    let t = Instant::now();
+    let mut worst = Duration::ZERO;
+    for batch in rows.chunks(64) {
+        let b = Instant::now();
+        view.extend_functions_partial(ID, batch.to_vec());
+        worst = worst.max(b.elapsed());
+    }
+    let total = t.elapsed();
+    println!(
+        "FRAME_COST (6) batches={} total_ms={:.1} worst_batch_ms={:.3}",
+        rows.len().div_ceil(64),
+        ms(total),
+        ms(worst)
+    );
+}
+
+/// (7) нулевой регион: строка на чанк, экран шире кэша.
+#[test]
+#[ignore = "measurement: cargo xtask measure ui_frame_cost"]
+fn zero_region_requests() {
+    let zero = vec![SectionInfo {
+        name: ".bss".into(),
+        start: BASE + 0x1000,
+        end: BASE + 0x1000 + 64 * 1024 * 1024,
+        executable: false,
+    }];
+    let mut app = app_with(Vec::new(), zero, 64);
+    let mut per_frame = Vec::new();
+    for _ in 0..300 {
+        let before = app.chunk_jobs;
+        app.request_visible_chunks(ID, 1000..1060);
+        answer_chunks(&mut app, &|k| vec![data_line(k)]);
+        per_frame.push(app.chunk_jobs - before);
+    }
+    let last100: u64 = per_frame[200..].iter().sum();
+    println!(
+        "FRAME_COST (7) frames=300 chunk_jobs={} jobs_last_100_frames={last100}",
+        app.chunk_jobs
+    );
+}
+
+/// (16) упавший чанк: ответ — отказ.
+#[test]
+#[ignore = "measurement: cargo xtask measure ui_frame_cost"]
+fn failed_chunk_requests() {
+    let mut app = app_with(Vec::new(), mshtml_sections(), 64);
+    for _ in 0..100 {
+        app.request_visible_chunks(ID, 0..60);
+        let keys: Vec<u64> =
+            app.doc_requested.iter().filter(|(img, _)| *img == ID).map(|&(_, k)| k).collect();
+        for key in keys {
+            app.handle_msg(Msg::ListingChunkFailed { image_id: ID, key, err: "boom".into() });
+        }
+    }
+    println!("FRAME_COST (16) frames=100 chunk_jobs={}", app.chunk_jobs);
+}
+
+/// (15) индекс листинга дампа: вставка чанка и строки-заглушки.
+#[test]
+#[ignore = "measurement: cargo xtask measure ui_frame_cost"]
+fn listing_index_of_a_dump() {
+    let sections: Vec<DocSection> = dump_sections()
+        .into_iter()
+        .map(|s| DocSection { name: s.name, start: s.start, end: s.end, executable: s.executable })
+        .collect();
+    let t = Instant::now();
+    let mut doc = ListingDoc::new(sections, "…".into());
+    let build = t.elapsed();
+    // Первые 200 чанков исполняемых регионов (хвост индекса — весь документ).
+    let keys: Vec<u64> =
+        (0..200u64).map(|i| DUMP_FIRST + (i / 16) * 10 * 2 * REGION + (i % 16) * CHUNK).collect();
+    let t = Instant::now();
+    for &k in &keys {
+        doc.insert_chunk(k, insn_lines(k, 600), Vec::new());
+    }
+    let insert = t.elapsed();
+    // Строки-заглушки в конце документа (секция ищется на каждую).
+    let n = doc.line_count();
+    let t = Instant::now();
+    let mut hits = 0usize;
+    for i in 0..1000 {
+        hits += usize::from(doc.line(n - 1 - i * 7).is_some());
+    }
+    let pending = t.elapsed();
+    let last = DUMP_FIRST + (DUMP_REGIONS - 1) * 2 * REGION + 0x10;
+    let t = Instant::now();
+    for _ in 0..1000 {
+        hits += usize::from(doc.line_of_addr(last).is_some());
+        hits += usize::from(doc.fraction_of(last) > 0.0);
+    }
+    let by_addr = t.elapsed();
+    println!(
+        "FRAME_COST (15) lines={} build_ms={:.1} insert_us={:.1} pending_line_us={:.2} line_of_addr+fraction_us={:.2} ({hits})",
+        n,
+        ms(build),
+        us(insert, keys.len() as u64),
+        us(pending, 1000),
+        us(by_addr, 1000)
+    );
+}
+
+/// (13) навигатор дампа: сборка и кадр без пересборки.
+#[test]
+#[ignore = "measurement: cargo xtask measure ui_frame_cost"]
+fn navigator_of_a_dump() {
+    let sections = dump_sections();
+    let exec: Vec<&SectionInfo> = sections.iter().filter(|s| s.executable).collect();
+    let rows: Vec<FunctionRow> = (0..MSHTML_FUNCTIONS)
+        .map(|i| {
+            let s = exec[(i as usize) % exec.len()];
+            let addr = s.start + (i / exec.len() as u64) * 0x20 % REGION;
+            FunctionRow::folded(addr, BASE, None, None)
+        })
+        .collect();
+    let nav: Vec<NavSection> = sections
+        .iter()
+        .map(|s| NavSection { name: s.name.clone(), start: s.start, end: s.end })
+        .collect();
+    let width = 1500;
+    let t = Instant::now();
+    let map = NavMap::new(nav, width);
+    let statuses =
+        map.column_statuses(rows.iter().map(|r| (r.addr, crate::analysis::MapStatus::Ready)));
+    let build = t.elapsed();
+    let painted = statuses.iter().filter(|s| **s != crate::analysis::MapStatus::Empty).count();
+    let mut app = app_with(rows, sections, 64);
+    let ctx = egui::Context::default();
+    let input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0))),
+        ..Default::default()
+    };
+    // Первый кадр собирает навигатор, дальше — кэш.
+    ctx.run_ui(input(), |ui| app.paint_ida_strip(ui)).drop_without_applying_deltas();
+    let t = Instant::now();
+    for _ in 0..50 {
+        ctx.run_ui(input(), |ui| app.paint_ida_strip(ui)).drop_without_applying_deltas();
+    }
+    let frame = t.elapsed();
+    println!(
+        "FRAME_COST (13) regions={DUMP_REGIONS} functions={MSHTML_FUNCTIONS} bands={} painted_columns={painted}/{width} build_ms={:.1} cached_frame_ms={:.3}",
+        map.bands().len(),
+        ms(build),
+        ms(frame) / 50.0
+    );
+}
+
+/// (14) «Функции [N/M]» во время автоанализа: снимок на кадр.
+#[test]
+#[ignore = "measurement: cargo xtask measure ui_frame_cost"]
+fn analyzed_counter_during_autoanalyze() {
+    let rows = mshtml_rows();
+    let rvas: Vec<u64> = rows.iter().map(|r| r.rva).collect();
+    let mut app = app_with(rows, mshtml_sections(), 64);
+    let light = FunctionSnapshot { light: true, ..Default::default() };
+    let t = Instant::now();
+    let mut n = 0;
+    for &rva in rvas.iter().take(500) {
+        app.view.set_snapshot(ID, rva, light.clone());
+        n = app.analyzed_count(ID);
+    }
+    println!("FRAME_COST (14) frames=500 analyzed={n} per_frame_us={:.1}", us(t.elapsed(), 500));
+}
+
+/// (19) пауза автоанализа: через сколько кадр просит перерисовку.
+#[test]
+#[ignore = "measurement: cargo xtask measure ui_frame_cost"]
+fn paused_autoanalyze_repaint() {
+    let mut app = app_with(mshtml_rows()[..64].to_vec(), mshtml_sections(), 64);
+    app.enqueue_autoanalyze(ID);
+    let ctx = egui::Context::default();
+    let delay = |app: &mut App| {
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| app.paint_ida_strip(ui));
+        let d = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay);
+        out.drop_without_applying_deltas();
+        d
+    };
+    let _ = delay(&mut app);
+    let running = delay(&mut app);
+    app.set_autoanalyze_paused(ID, true);
+    let _ = delay(&mut app);
+    let paused = delay(&mut app);
+    println!("FRAME_COST (19) running_repaint={running:?} paused_repaint={paused:?}");
+}
+
+/// (31) `va_bits` до пробы и обёртки строк Сегментов дампа.
+#[test]
+#[ignore = "measurement: cargo xtask measure ui_frame_cost"]
+fn va_bits_and_segment_rows() {
+    let mut app = app_with(mshtml_rows(), dump_sections(), 0);
+    let t = Instant::now();
+    let mut bits = 0;
+    for _ in 0..12 * 100 {
+        bits = app.va_bits();
+    }
+    let va = t.elapsed();
+    let ctx = egui::Context::default();
+    let input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 900.0))),
+        ..Default::default()
+    };
+    ctx.run_ui(input(), |ui| app.sections_pane(ui)).drop_without_applying_deltas();
+    let t = Instant::now();
+    for _ in 0..50 {
+        ctx.run_ui(input(), |ui| app.sections_pane(ui)).drop_without_applying_deltas();
+    }
+    let seg = t.elapsed();
+    assert!(matches!(app.view.current_functions(), Some(LoadState::Ready(_))));
+    println!(
+        "FRAME_COST (31) va_bits={bits} va_bits_x12_per_frame_us={:.1} segments_frame_ms={:.3}",
+        us(va, 100),
+        ms(seg) / 50.0
+    );
+}

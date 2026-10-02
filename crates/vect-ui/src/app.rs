@@ -266,6 +266,9 @@ pub struct App {
     /// `ImageTables::listing`.
     pub(crate) docs: HashMap<u64, ListingDoc>,
     pub(crate) doc_requested: HashSet<(u64, u64)>,
+    /// RV-H H4: сколько заданий `Job::ListingChunk` ушло воркеру за сессию —
+    /// счётчик для замеров и тестов «листинг не перезапрашивает по кругу».
+    pub(crate) chunk_jobs: u64,
     /// Перекрёстные ссылки по адресу на образ — ответы воркера на `X` в
     /// листинге, и адреса, по которым ответ ещё в пути.
     pub(crate) xrefs: HashMap<u64, XrefCache>,
@@ -503,6 +506,7 @@ impl App {
             rename: None,
             docs: HashMap::new(),
             doc_requested: HashSet::new(),
+            chunk_jobs: 0,
             xrefs: HashMap::new(),
             xrefs_requested: HashSet::new(),
             dirty_tabs: HashSet::new(),
@@ -2724,6 +2728,7 @@ impl App {
         let names = self.names_arc(image_id);
         let comments = self.view.comments_of(image_id);
         for key in fresh {
+            self.chunk_jobs += 1;
             self.send_job(Job::ListingChunk {
                 image_id,
                 key,
@@ -5920,6 +5925,10 @@ mod autoanalyze_memory;
 #[cfg(test)]
 #[path = "app_live_seeds_test.rs"]
 mod live_seeds_test;
+
+#[cfg(test)]
+#[path = "app_frame_cost.rs"]
+mod frame_cost;
 
 #[path = "app_agent.rs"]
 mod agent;

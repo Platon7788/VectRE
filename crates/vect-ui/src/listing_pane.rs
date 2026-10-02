@@ -242,7 +242,7 @@ impl App {
 
     /// Чанки под видимый диапазон виджета (плюс сосед с каждой стороны) —
     /// первыми, затем запас на экран вверх и вниз; в полёте — ограниченно.
-    fn request_visible_chunks(&mut self, image_id: u64, visible: Range<usize>) {
+    pub(crate) fn request_visible_chunks(&mut self, image_id: u64, visible: Range<usize>) {
         let Some(doc) = self.docs.get(&image_id) else {
             return;
         };
