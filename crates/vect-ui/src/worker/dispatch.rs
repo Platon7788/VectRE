@@ -1,0 +1,525 @@
+//! Маршрут и запуск заданий: проект или пул, отмена, паника, повтор копии, зоны профиля.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
+
+use vect_project::Project;
+
+use super::protocol::{Job, Msg, ProjectFileOp};
+use super::seeds::SeedsOutcome;
+use super::slots::Slots;
+use super::{JobInbox, Out, ProjectSink, handle_job, handle_project_job, run_agent_job, seeds};
+use crate::analysis::{AnalysisPhase, AnalysisTask};
+use crate::project_writer::Session;
+
+/// Задание читает или пишет `.vectre` — его выполняет писатель проекта.
+pub(super) fn is_project_job(job: &Job) -> bool {
+    match job {
+        Job::Open { path } => is_vectre_path(path),
+        // `AddImage` — на пуле: хеш образа не держит ни файл, ни писателя
+        // (RV-D 15); запись — короткий вызов писателя.
+        Job::RemoveImage { .. }
+        | Job::MoveImage { .. }
+        | Job::PersistFunctionIndex { .. }
+        | Job::ReloadProjectOverlay { .. }
+        | Job::PeekProjectImages { .. }
+        | Job::ProjectFile { .. }
+        | Job::RenameFunction { .. }
+        | Job::SetComment { .. }
+        | Job::MakeFunction { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_vectre_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("vectre")
+}
+
+pub(super) fn route(jobs: &JobInbox, project: &ProjectSink, epoch: u64, job: Job) {
+    if is_project_job(&job) {
+        project.submit(epoch, job);
+    } else {
+        jobs.push_tagged(epoch, job);
+    }
+}
+
+impl ProjectSink {
+    /// Поставить задание проекта в очередь писателя; ответ придёт в канал
+    /// UI, как у задания пула. Писатель остановлен — ответ-отказ сразу.
+    fn submit(&self, epoch: u64, job: Job) {
+        let out = Out { tx: self.tx.clone(), epoch };
+        let wake = Arc::clone(&self.wake);
+        let fail = panic_fallback(&job);
+        let queued = self.writer.submit({
+            let out = out.clone();
+            move |session| {
+                let msg = run_project_job(session, job, &out, &*wake);
+                let _ = out.send(msg);
+                wake();
+            }
+        });
+        if !queued {
+            let _ = out.send(fail.into_msg("project writer is stopped".into()));
+            (self.wake)();
+        }
+    }
+
+    /// То же синхронно — для задания проекта, попавшего в пул в обход
+    /// маршрута (не бывает, но ответ обязан прийти).
+    pub(super) fn run_sync(&self, job: Job, out: &Out) -> Msg {
+        let fail = panic_fallback(&job);
+        let out2 = out.clone();
+        let wake = Arc::clone(&self.wake);
+        let (tx, rx) = mpsc::channel();
+        let queued = self.writer.submit(move |session| {
+            let _ = tx.send(run_project_job(session, job, &out2, &*wake));
+        });
+        if !queued {
+            return fail.into_msg("project writer is stopped".into());
+        }
+        rx.recv().unwrap_or_else(|_| fail.into_msg("project writer dropped the job".into()))
+    }
+
+    /// Прочитать из проекта на рабочем потоке (ждёт писателя). Только
+    /// чтение: файл не меняется, старая схема не мигрирует.
+    pub(super) fn read<T: Send + 'static>(
+        &self,
+        project: &Path,
+        f: impl FnOnce(&Project) -> Result<T, vect_project::Error> + Send + 'static,
+    ) -> Result<T, String> {
+        self.writer.read(project.to_path_buf(), f)
+    }
+
+    /// Записать в проект с рабочего потока (ждёт писателя).
+    pub(super) fn write<T: Send + 'static>(
+        &self,
+        project: &Path,
+        f: impl FnOnce(&Project) -> Result<T, vect_project::Error> + Send + 'static,
+    ) -> Result<T, String> {
+        self.writer.call(project.to_path_buf(), f)
+    }
+}
+
+/// Задание проекта на потоке писателя: паника не роняет писателя и даёт
+/// честный ответ-отказ.
+fn run_project_job(session: &mut Session, job: Job, out: &Out, wake: &dyn Fn()) -> Msg {
+    let fail = panic_fallback(&job);
+    match catch_unwind(AssertUnwindSafe(|| {
+        crate::panic_hook::catching(|| handle_project_job(session, job, out, wake))
+    })) {
+        Ok(msg) => msg,
+        Err(payload) => {
+            let err = format!(
+                "project writer panicked: {}",
+                crate::panic_hook::payload_as_str(&*payload)
+            );
+            tracing::error!("{err}");
+            let _ = out.send(Msg::WorkerPanicked { err: err.clone() });
+            fail.into_msg(err)
+        }
+    }
+}
+
+pub(super) fn run_one(
+    jobs: Arc<JobInbox>,
+    opened: Arc<Slots>,
+    msgs: Sender<(u64, Msg)>,
+    project: ProjectSink,
+    wake: impl Fn(),
+) {
+    let upkeep = || {
+        // BD-11: ответ ушёл — теперь вытеснить L2 слотов, у которых оно
+        // назрело и чью базу никто не держит (модуль `slots`).
+        let _upkeep = prof_core::profile_scope!("worker::upkeep", category = "worker");
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| opened.upkeep())) {
+            tracing::error!("L2 upkeep panicked: {}", crate::panic_hook::payload_as_str(&*payload));
+        }
+    };
+    while let Some((epoch, job)) = jobs.pop_wait() {
+        // MG-3: чтение агента MCP — своим путём: ответа в канал UI нет, итог
+        // уходит в задание; вытеснение L2 после него — общее (спек MG §5.3).
+        let job = match job {
+            Job::Agent { image_id, prio, job } => {
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                    run_agent_job(&opened, &jobs, epoch, image_id, prio, job);
+                })) {
+                    tracing::error!(
+                        "agent job panicked: {}",
+                        crate::panic_hook::payload_as_str(&*payload)
+                    );
+                }
+                upkeep();
+                continue;
+            }
+            other => other,
+        };
+        let fail = panic_fallback(&job);
+        let out = Out { tx: msgs.clone(), epoch };
+        let zone = job_zone(&job);
+        // MG-1: ждущее конец discovery множество seed'ов ставится после того,
+        // как список функций ушёл в UI (модуль `seeds`).
+        let kick = match &job {
+            Job::LoadFunctions { image_id, .. } => Some(*image_id),
+            _ => None,
+        };
+        // MG-1: лёгкое чтение, отменённое записью seed'ов своего образа,
+        // повторяется один раз (модуль `slots`, барьер записи). Число записей
+        // образа снимается до того, как задание возьмёт слот.
+        let spare = retry_copy(&job).map(|(id, again)| (id, opened.write_generation(id), again));
+        let attempt = |job: Job| {
+            catch_unwind(AssertUnwindSafe(|| {
+                crate::panic_hook::catching(|| {
+                    try_cancellable(&jobs, epoch, &fail, || {
+                        handle_job(&opened, &jobs, &project, job, &out, &wake)
+                    })
+                })
+            }))
+        };
+        let mut ran = attempt(job);
+        if let Ok(None) = &ran
+            && let Some((image_id, before, again)) = spare
+            && opened.write_generation(image_id) != before
+        {
+            tracing::debug!(image_id, "a read cancelled by a seed write — retried once");
+            ran = attempt(again);
+        }
+        let msg = match ran {
+            Ok(Some(msg)) => msg,
+            Ok(None) => fail.clone().into_msg("query cancelled".into()),
+            Err(payload) => {
+                let err =
+                    format!("worker panicked: {}", crate::panic_hook::payload_as_str(&*payload));
+                tracing::error!("{err}");
+                // UI-C-7: пойманная паника — тост, не модальное окно.
+                let _ = out.send(Msg::WorkerPanicked { err: err.clone() });
+                fail.into_msg(err)
+            }
+        };
+        drop(zone);
+        if out.send(msg).is_err() {
+            break;
+        }
+        wake();
+        if let Some(image_id) = kick
+            && let Err(payload) =
+                catch_unwind(AssertUnwindSafe(|| seeds::kick(&opened, &jobs, epoch, image_id)))
+        {
+            tracing::error!("seed kick panicked: {}", crate::panic_hook::payload_as_str(&*payload));
+        }
+        upkeep();
+    }
+}
+
+/// MG-1: копия лёгкого чтения для повтора после отмены записью seed'ов
+/// (`Slots::write`) — с образом, чьи записи сверяются. Чтения безопасно
+/// повторять: они ничего не пишут. Остальные задания — `None`: запись
+/// проекта, открытие, discovery (её запись не отменяет — seed'ы ждут её
+/// конца), свои задания seed'ов.
+fn retry_copy(job: &Job) -> Option<(u64, Job)> {
+    let again = match job {
+        Job::Snapshot {
+            image_id,
+            addr,
+            rva,
+            names,
+            prev_addr,
+            next_addr,
+            light,
+            background,
+            generation,
+            open_gen,
+            names_version,
+        } => Job::Snapshot {
+            image_id: *image_id,
+            addr: *addr,
+            rva: *rva,
+            names: Arc::clone(names),
+            prev_addr: *prev_addr,
+            next_addr: *next_addr,
+            light: *light,
+            background: *background,
+            generation: *generation,
+            open_gen: *open_gen,
+            names_version: *names_version,
+        },
+        Job::ListingChunk { image_id, key, names, comments, generation } => Job::ListingChunk {
+            image_id: *image_id,
+            key: *key,
+            names: Arc::clone(names),
+            comments: Arc::clone(comments),
+            generation: *generation,
+        },
+        Job::Xrefs { image_id, addr, names, names_version } => Job::Xrefs {
+            image_id: *image_id,
+            addr: *addr,
+            names: Arc::clone(names),
+            names_version: *names_version,
+        },
+        Job::Search { image_id, seq, mode, query, addr, options, overlay, names } => Job::Search {
+            image_id: *image_id,
+            seq: *seq,
+            mode: *mode,
+            query: query.clone(),
+            addr: *addr,
+            options: options.clone(),
+            overlay: overlay.clone(),
+            names: Arc::clone(names),
+        },
+        Job::DataNames { image_id } => Job::DataNames { image_id: *image_id },
+        Job::LoadStrings { image_id } => Job::LoadStrings { image_id: *image_id },
+        Job::StringXrefs { image_id, functions_version } => {
+            Job::StringXrefs { image_id: *image_id, functions_version: *functions_version }
+        }
+        _ => return None,
+    };
+    let image_id = match &again {
+        Job::Snapshot { image_id, .. }
+        | Job::ListingChunk { image_id, .. }
+        | Job::Xrefs { image_id, .. }
+        | Job::Search { image_id, .. }
+        | Job::DataNames { image_id }
+        | Job::LoadStrings { image_id }
+        | Job::StringXrefs { image_id, .. } => *image_id,
+        _ => return None,
+    };
+    Some((image_id, again))
+}
+
+/// Зона профайлера на задание пула — по виду задания, чтобы статистика и
+/// «найти зону» делили автоанализ, клики, чанки листинга и поиск.
+/// Выключенная запись — одна загрузка флага на задание.
+fn job_zone(job: &Job) -> prof_core::Guard<'static> {
+    use prof_core::profile_scope as zone;
+    match job {
+        Job::Open { .. } => zone!("job::open", category = "job"),
+        Job::AddImage { .. } => zone!("job::add_image", category = "job"),
+        Job::RemoveImage { .. } => zone!("job::remove_image", category = "job"),
+        Job::MoveImage { .. } => zone!("job::move_image", category = "job"),
+        Job::CloseImage { .. } => zone!("job::close_image", category = "job"),
+        Job::ProbeSample { .. } => zone!("job::probe_sample", category = "job"),
+        Job::LoadFunctions { .. } => zone!("job::load_functions", category = "job"),
+        Job::PersistFunctionIndex { .. } => zone!("job::persist_index", category = "job"),
+        Job::ReloadProjectOverlay { .. } => zone!("job::reload_overlay", category = "job"),
+        Job::ProjectFile { .. } => zone!("job::project_file", category = "job"),
+        Job::PeekProjectImages { .. } => zone!("job::peek_project", category = "job"),
+        Job::Snapshot { light: true, .. } => zone!("job::snapshot_light", category = "job"),
+        Job::Snapshot { .. } => zone!("job::snapshot", category = "job"),
+        Job::Search { .. } => zone!("job::search", category = "job"),
+        Job::LoadCatalog { .. } => zone!("job::load_catalog", category = "job"),
+        Job::LoadStrings { .. } => zone!("job::load_strings", category = "job"),
+        Job::StringXrefs { .. } => zone!("job::string_xrefs", category = "job"),
+        Job::DataNames { .. } => zone!("job::data_names", category = "job"),
+        Job::RenameFunction { .. } => zone!("job::rename", category = "job"),
+        Job::SetComment { .. } => zone!("job::comment", category = "job"),
+        Job::MakeFunction { .. } => zone!("job::make_function", category = "job"),
+        Job::ApplySeeds { .. } => zone!("job::apply_seeds", category = "job"),
+        Job::RefreshFunctions { .. } => zone!("job::refresh_functions", category = "job"),
+        Job::ListingChunk { .. } => zone!("job::listing_chunk", category = "job"),
+        Job::Xrefs { .. } => zone!("job::xrefs", category = "job"),
+        Job::VerifySampleChecksum { .. } => zone!("job::verify_checksum", category = "job"),
+        Job::Agent { .. } => zone!("job::agent", category = "job"),
+    }
+}
+
+/// UI-C-14: задание эпохи идёт с её флагом отмены discovery на потоке —
+/// закрытие вкладки прерывает `functions` (и всё, что его ждёт) раскруткой
+/// с `salsa::Cancelled`: memo не пишется, следующий вызов считает заново.
+/// Отмена — не паника: ответ-отказ задания (UI отбросит его по эпохе), без
+/// тоста. У задания без эпохи флага нет, но отмену salsa оно ловит так же.
+#[cfg(test)]
+pub(super) fn run_cancellable(
+    jobs: &JobInbox,
+    epoch: u64,
+    fail: &PanicFallback,
+    body: impl FnOnce() -> Msg,
+) -> Msg {
+    try_cancellable(jobs, epoch, fail, body)
+        .unwrap_or_else(|| fail.clone().into_msg("query cancelled".into()))
+}
+
+/// `run_cancellable` без ответа на отмену, которая пришла не закрытием
+/// эпохи: `None` — запрос отменила salsa (запись seed'ов в другом клоне,
+/// `Slots::write`), решать вызывающему — повторить или отказать.
+fn try_cancellable(
+    jobs: &JobInbox,
+    epoch: u64,
+    fail: &PanicFallback,
+    body: impl FnOnce() -> Msg,
+) -> Option<Msg> {
+    // Задание без эпохи флага не получает, но отмена salsa (патч в другом
+    // клоне, ожидающая запись) доходит и до него — ловить её надо всегда,
+    // иначе она всплывает тостом «worker panicked» (RV-C 19).
+    let caught = match jobs.cancel_flag(epoch) {
+        Some(flag) => {
+            vect_db::catch_cancelled(|| vect_db::queries::with_discovery_cancel(flag, body))
+        }
+        None => vect_db::catch_cancelled(body),
+    };
+    match caught {
+        Some(msg) => Some(msg),
+        None if jobs.is_cancelled(epoch) => {
+            tracing::debug!(epoch, "job of a closed tab cancelled");
+            Some(fail.clone().into_msg("image closed while loading".into()))
+        }
+        None => None,
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum PanicFallback {
+    ImageClosed { image_id: u64 },
+    DataNames { image_id: u64 },
+    ListingChunkFailed { image_id: u64, key: u64 },
+    Xrefs { image_id: u64, addr: u64, names_version: u64 },
+    Renamed { image_id: u64, rva: u64, ticket: u64 },
+    CommentSet { image_id: u64, rva: u64, ticket: u64 },
+    UserFunctionAdded { image_id: u64, rva: u64, ticket: u64 },
+    Seeds { image_id: u64, rev: u64 },
+    OpenFailed,
+    SampleProbed(u64),
+    Failed { image_id: u64, rva: Option<u64> },
+    SearchFailed { image_id: u64, seq: u64 },
+    CatalogFailed { image_id: u64 },
+    StringsFailed { image_id: u64 },
+    StringXrefs { image_id: u64, functions_version: u64 },
+    FunctionIndexSaved { image_id: u64 },
+    OverlayReloadFailed(PathBuf),
+    ProjectImages(PathBuf),
+    ProjectFile(ProjectFileOp),
+    ChecksumVerified { image_id: u64 },
+    Agent,
+}
+
+pub(super) fn panic_fallback(job: &Job) -> PanicFallback {
+    match job {
+        Job::Open { .. }
+        | Job::AddImage { .. }
+        | Job::RemoveImage { .. }
+        | Job::MoveImage { .. } => PanicFallback::OpenFailed,
+        Job::CloseImage { image_id } => PanicFallback::ImageClosed { image_id: *image_id },
+        Job::ProbeSample { image_id, .. } => PanicFallback::SampleProbed(*image_id),
+        Job::LoadFunctions { image_id, .. } => {
+            PanicFallback::Failed { image_id: *image_id, rva: None }
+        }
+        Job::PersistFunctionIndex { image_id, .. } => {
+            PanicFallback::FunctionIndexSaved { image_id: *image_id }
+        }
+        Job::ReloadProjectOverlay { project } => {
+            PanicFallback::OverlayReloadFailed(project.clone())
+        }
+        Job::PeekProjectImages { project } => PanicFallback::ProjectImages(project.clone()),
+        Job::ProjectFile { op } => PanicFallback::ProjectFile(op.clone()),
+        Job::Snapshot { image_id, rva, .. } => {
+            PanicFallback::Failed { image_id: *image_id, rva: Some(*rva) }
+        }
+        Job::Search { image_id, seq, .. } => {
+            PanicFallback::SearchFailed { image_id: *image_id, seq: *seq }
+        }
+        Job::LoadCatalog { image_id, .. } => PanicFallback::CatalogFailed { image_id: *image_id },
+        Job::LoadStrings { image_id } => PanicFallback::StringsFailed { image_id: *image_id },
+        Job::StringXrefs { image_id, functions_version } => PanicFallback::StringXrefs {
+            image_id: *image_id,
+            functions_version: *functions_version,
+        },
+        Job::DataNames { image_id } => PanicFallback::DataNames { image_id: *image_id },
+        Job::ListingChunk { image_id, key, .. } => {
+            PanicFallback::ListingChunkFailed { image_id: *image_id, key: *key }
+        }
+        Job::Xrefs { image_id, addr, names_version, .. } => {
+            PanicFallback::Xrefs { image_id: *image_id, addr: *addr, names_version: *names_version }
+        }
+        Job::RenameFunction { image_id, rva, ticket, .. } => {
+            PanicFallback::Renamed { image_id: *image_id, rva: *rva, ticket: *ticket }
+        }
+        Job::SetComment { image_id, rva, ticket, .. } => {
+            PanicFallback::CommentSet { image_id: *image_id, rva: *rva, ticket: *ticket }
+        }
+        Job::MakeFunction { image_id, rva, ticket, .. } => {
+            PanicFallback::UserFunctionAdded { image_id: *image_id, rva: *rva, ticket: *ticket }
+        }
+        Job::ApplySeeds { image_id, rev, .. } => {
+            PanicFallback::Seeds { image_id: *image_id, rev: *rev }
+        }
+        Job::RefreshFunctions { image_id } => PanicFallback::Seeds { image_id: *image_id, rev: 0 },
+        Job::VerifySampleChecksum { image_id, .. } => {
+            PanicFallback::ChecksumVerified { image_id: *image_id }
+        }
+        // Задание агента отвечает само (`AgentJob::run` ловит панику).
+        Job::Agent { .. } => PanicFallback::Agent,
+    }
+}
+
+impl PanicFallback {
+    pub(super) fn into_msg(self, err: String) -> Msg {
+        match self {
+            Self::ImageClosed { image_id } => Msg::ImageClosed { image_id },
+            Self::DataNames { image_id } => {
+                tracing::warn!(image_id, %err, "data names not computed");
+                Msg::DataNames { image_id, names: Arc::default() }
+            }
+            Self::ListingChunkFailed { image_id, key } => {
+                Msg::ListingChunkFailed { image_id, key, err }
+            }
+            Self::Xrefs { image_id, addr, names_version } => {
+                tracing::warn!(image_id, addr, %err, "xrefs not computed");
+                Msg::Xrefs { image_id, addr, to: Vec::new(), from: Vec::new(), names_version }
+            }
+            Self::Renamed { image_id, rva, ticket } => {
+                Msg::Renamed { image_id, rva, result: Err(err), ticket }
+            }
+            Self::CommentSet { image_id, rva, ticket } => {
+                Msg::CommentSet { image_id, rva, result: Err(err), ticket }
+            }
+            Self::UserFunctionAdded { image_id, rva, ticket } => {
+                Msg::UserFunctionAdded { image_id, rva, result: Err(err), ticket }
+            }
+            Self::Seeds { image_id, rev } => {
+                Msg::SeedsApplied { image_id, rev, outcome: SeedsOutcome::Failed(err) }
+            }
+            Self::OpenFailed => Msg::OpenFailed { err },
+            Self::Agent => Msg::WorkerPanicked { err },
+            Self::SampleProbed(image_id) => Msg::SampleProbed { image_id, probe: Err(err) },
+            Self::Failed { image_id, rva } => Msg::Failed { image_id, rva, err },
+            Self::SearchFailed { image_id, seq } => Msg::SearchFailed { image_id, seq, err },
+            Self::CatalogFailed { image_id } => Msg::CatalogFailed { image_id, err },
+            Self::StringsFailed { image_id } => Msg::StringsFailed { image_id, err },
+            Self::StringXrefs { image_id, functions_version } => {
+                tracing::warn!(image_id, %err, "string xref counts not computed");
+                Msg::StringXrefs { image_id, functions_version, counts: None }
+            }
+            Self::FunctionIndexSaved { image_id } => {
+                Msg::FunctionIndexSaved { image_id, result: Err(err) }
+            }
+            Self::OverlayReloadFailed(path) => Msg::ProjectOverlayFailed { path, err },
+            Self::ProjectImages(path) => Msg::ProjectImages { path, result: Err(err) },
+            Self::ProjectFile(op) => {
+                Msg::ProjectFileDone { op, result: Err(err), released: Vec::new() }
+            }
+            Self::ChecksumVerified { image_id } => {
+                tracing::warn!(image_id, %err, "sample checksum verify panicked");
+                Msg::ChecksumVerified {
+                    image_id,
+                    warning: Some(format!("не удалось проверить контрольную сумму: {err}")),
+                    verified: None,
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn emit_progress(
+    msgs: &Out,
+    wake: &impl Fn(),
+    task: AnalysisTask,
+    phase: AnalysisPhase,
+    frac: Option<f32>,
+    detail: String,
+) -> bool {
+    if msgs.send(Msg::Progress { task, phase, frac, detail }).is_err() {
+        return false;
+    }
+    wake();
+    true
+}

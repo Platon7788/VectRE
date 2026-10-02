@@ -1,9 +1,13 @@
 //! Тесты рабочего потока: общие помощники; сами тесты — в `tests/<тема>.rs`.
 
+use super::dispatch::PanicFallback;
+use super::dispatch::run_cancellable;
 use super::opened::open_job_db;
 use super::*;
 use crate::line_build::code_text;
 use egui_listing::{LinkTarget, SymbolId, TokenClass};
+use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
