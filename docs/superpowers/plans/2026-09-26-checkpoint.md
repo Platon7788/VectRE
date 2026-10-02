@@ -848,6 +848,72 @@ MCP, `--prof`, политика копирования хвостов струк
   через MCP — вернулось имя экспорта; 8) два экземпляра VectRE, разные
   свободные образцы — после показа хаба/Refresh видны оба; 9) старый
   `.vectre` PE — имена, комментарии, seed'ы как раньше.
+- **H4** (покадровые пути UI, 12 коммитов, ветка `stage-rv-h4`). Замер —
+  `cargo xtask measure ui_frame_cost` (release, `app_frame_cost.rs`, без
+  порогов): образ размера mshtml.dll (74 144 функции, `.text` 17 МиБ) и дамп
+  из 20 000 регионов (1,3 ГиБ, 324k чанков листинга); числа ниже — до → после.
+  Сверка находок с кодом после MG/STR-UI/H3/H5: все восемь были на месте;
+  (14) — частично (счёт уже кэшировался по версии карты снимков, но
+  автоанализ меняет её каждый кадр), (13) — хуже описания: при регионах
+  больше пикселей разделители съедали всю ширину, полос — 0, навигатор дампа
+  пуст. 591dba2 — замер и счётчик `App::chunk_jobs`. 0c1cc4f — (6) пачки
+  discovery дописываются на месте за O(пачки) (прежде каждая из 1 159 пачек
+  проходила весь список через `set_functions`): 116 → 8,8 мс UI-потока на
+  все пачки. d60e2cb — (15) индекс листинга на дереве Фенвика (первая строка
+  чанка, чанк строки, новая высота — O(log n); полный пересчёт только при
+  смене калибровки), секция адреса — `partition_point` (перекрывающиеся
+  секции битого PE подрезаются), доля скроллбара — префиксные размеры:
+  вставка чанка 8 147 → 50 мкс, строка-заглушка 18,8 → 0,21 мкс,
+  `line_of_addr` + доля 74 → 0,19 мкс (сборка индекса 7,2 → 8,3 мс, раз).
+  30769ae — (7) кэш чанков: не меньше 64 чанков и сверх — до 64k строк
+  (`CACHE_LINES`), LRU по штампам, видимое и запас касаются каждый кадр
+  (`touch_lines`): нулевой регион — 1 687 заданий за кадры 200–300 без
+  конца → 75 за кадры 200–300 и 0 за 500–600 (всего 609, запросы кончаются).
+  44b4977 — (16) упавший чанк: `App::chunk_failures`, пауза 1, 2, 4 … 30 с,
+  перерисовка к повтору, сразу — новое поколение документа, новый слот,
+  явный пересчёт; заглушка «не построено: причина»: 200 → 2 задания за 100
+  кадров. 4f44a4d — (13) навигатор: регионов больше пикселей — без
+  разделителей, поровну, секция без своей колонки красит колонку соседа;
+  `column_of`/`addr_at` — двоичный поиск; секции копируются только при
+  пересборке (отпечаток в `NavKey`): полос 0 → 1 500, закрашено колонок
+  0 → 1 500 из 1 500, кадр без пересборки 1,07 → 0,24 мс, пересборка
+  0,5 (пустая) → 3,3 мс (74k функций × 20k регионов, O(F log S)).
+  3157666 — (14) «проанализировано» ведёт `ViewState` (снимок — ±1, смена
+  строк — пересчёт по статусам образа): 1 416 → 1,0 мкс на кадр
+  автоанализа. 98f6a76 — (19) пауза автоанализа: перерисовки нет (было
+  ~100 мс), подпись «… · на паузе»; идущий автоанализ просит кадр к смене
+  секунды (было 100 мс), фазы открытия — 10 Гц как были. 839f7d3 — (31)
+  Сегменты и Экспорты — `virtual_table_with` с контекстом таблицы
+  (`TableRowCtx<SegmentCtx> for SectionInfo`, `TableRowCtx<ExportCtx> for
+  ExportRow`) без `Vec` обёрток на кадр; `va_bits` до пробы — последняя
+  строка и дальний конец секций раз на список: 12 вызовов 1 020 → 0,8 мкс
+  на кадр, кадр Сегментов дампа 0,137 → 0,089 мс. 054d9f2 — замер:
+  нулевой регион до конца, вставка без сборки строк; bae6909 — clippy 1.98
+  (`isolate_lowest_one`). 0acbe06 — хвосты в тронутом коде: секунды полосы
+  автоанализа не считают паузу; переход частичного списка в финальный
+  снимал статус навигатора у каждой функции без снимка, а не только у
+  «image is not loaded» — Ready вытесненного LRU light-снимка терял цвет и
+  счёт. Тесты (до исправления падают): `discovery_batches_cost_the_batch_not_the_list`,
+  `the_line_tree_matches_prefix_sums_under_updates`,
+  `a_dump_index_takes_chunks_without_a_recount_and_finds_sections_by_search`,
+  `overlapping_sections_are_clipped_to_stay_disjoint`,
+  `one_line_chunks_fill_a_screen_and_the_requests_stop`,
+  `a_touched_visible_chunk_outlives_newer_ones`,
+  `a_zero_filled_region_stops_asking_for_chunks`,
+  `a_failed_chunk_waits_for_its_backoff_or_a_change`,
+  `a_dump_with_more_regions_than_pixels_fills_the_navigator`,
+  `the_cache_asks_for_sections_only_when_it_rebuilds`,
+  `the_analyzed_count_follows_snapshots_without_recounting_rows`,
+  `a_paused_autoanalyze_strip_does_not_repaint`,
+  `va_bits_before_the_probe_scans_the_sections_once_per_list`,
+  `the_final_list_keeps_ready_statuses_of_evicted_snapshots`,
+  `the_strip_seconds_leave_the_pause_out`. Проверка: `cargo test -p vect-ui
+  --features test-harness` (lib 567 + интеграционные), clippy `--workspace
+  --all-targets -D warnings` и `--lib --bins`, `cargo fmt --check`; гейты по
+  одному в release: `memory_gate`, `incremental_gate`, `gui_mirror_test` —
+  PASS, потолки не тронуты; `cargo xtask check` — все шаги PASS (fmt, clippy, clippy-shipped, tests, tests-db, tests-lift, tests-mcp, tests-cli, deny).
+  Ручная проверка — пункты 2.10, 2.11, 3.6, 8.5 чек-листа
+  `2026-10-02-owner-ui-check.md`.
 - **FID-1** (замер тождества функций, 6 коммитов, ветка `stage-fid-1`,
   коммиты — в `2026-09-27-sequence.md`, «FID-1 — сделано»). Вопросы: стоит
   ли кэш анализа по содержимому функции между образцами и версиями, и можно
@@ -1867,7 +1933,7 @@ MG-8.
 пользователь +214…+238 МБ (0,72–0,81), пики одинаковые (~+0,9 ГБ) —
 исправлять нечего. Документы: `docs/mcp.md` о двух хостах, README, AGENTS /
 CLAUDE (три бинаря). Чек-лист владельца на один проход —
-`2026-10-02-owner-ui-check.md` (61 пункт, 8 групп), п. 9 очереди.
+`2026-10-02-owner-ui-check.md` (61 пункт, 8 групп; после H4 — 65), п. 9 очереди.
 
 Проверки: `cargo xtask check` — PASS (tests — после `fe76120`); ворота release
 по одному — `mirror_test`, `gui_mirror_test`, `incremental_gate`,
