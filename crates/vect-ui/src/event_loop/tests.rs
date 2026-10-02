@@ -1,3 +1,5 @@
+use super::util::merge_pass_action;
+use super::util::to_winit_resize;
 use super::*;
 
 #[test]
