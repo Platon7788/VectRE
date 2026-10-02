@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::sample_probe::SampleProbe;
-use egui::{RichText, Ui};
 use egui_tiles::Tree;
 use vect_project::{FunctionIndex, FunctionIndexRow};
 
@@ -22,16 +21,12 @@ use crate::navmap::NavCache;
 use crate::project_hub::{self, ProjectModalState};
 use crate::settings::{self, Settings};
 use crate::sound::{Cue, Sound};
-use crate::theme::muted;
 use crate::tiles::{self, Pane};
 use crate::toast::ToastState;
 use crate::view::{FunctionRow, LoadState, ViewState, is_scratch};
 use crate::vtable::{GraphKey, ImageTables};
-use crate::windows::tool_window;
 use crate::worker::{Job, Msg, SeedsOutcome, Worker};
 use drop::DLG_OPEN;
-use egui_material_icons::icons::ICON_EDIT;
-use tool_windows::RENAME_WINDOW;
 
 const SPLASH_HOLD: Duration = Duration::from_millis(400);
 const TILES_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -654,256 +649,6 @@ impl App {
         }
         if let Err(e) = settings::store::save(&self.settings) {
             tracing::warn!("failed to save VectRE.app: {e}");
-        }
-    }
-
-    /// Открыть диалог имени для текущей функции.
-    fn begin_rename(&mut self) {
-        let Some(image_id) = self.view.current_tab() else {
-            return;
-        };
-        let Some(row) = self.view.current_row() else {
-            return;
-        };
-        self.rename = Some(RenameState { image_id, rva: row.rva, text: row.name.clone() });
-    }
-
-    /// Применить имя из диалога (см. [`Self::apply_rename`]).
-    fn commit_rename(&mut self) {
-        let Some(state) = self.rename.take() else {
-            return;
-        };
-        let name = state.text.trim().to_string();
-        if name.is_empty() {
-            return;
-        }
-        self.apply_rename(state.image_id, state.rva, name);
-    }
-
-    /// B9b «Make function here» (P в IDA): пометить `addr` как начало
-    /// функции. Оптимистично: сразу добавляем FunctionRow в
-    /// `view.functions`, чтобы пользователь видел строку в таблице
-    /// Функций и мог кликнуть — CFG соберётся через `Function::new(...)`
-    /// без ожидания полного re-discovery. Далее в фоне worker пишет
-    /// seed в `.vectre` (`Job::MakeFunction`); при неудаче
-    /// `Msg::UserFunctionAdded { Err }` откатит строку и покажет toast.
-    ///
-    /// Отказы (без toast'а действия, только тихо в лог):
-    /// - Образ не в проекте (проекта нет или вкладка scratch, RV-H H3) →
-    ///   toast `MakeFunctionNoProject` (seed персистится в `.vectre`; без
-    ///   проекта — не место сохранять).
-    /// - Адрес не в исполняемой секции → toast `MakeFunctionNotCode`.
-    /// - Строка с таким `addr` уже есть → тихий debug (P дважды на
-    ///   одном месте — no-op).
-    pub(crate) fn make_function_here(&mut self, image_id: u64, addr: u64) {
-        let Some(project) = self.annotation_project(image_id) else {
-            let loc = self.locale();
-            self.toasts.push_info(loc.t(Key::MakeFunctionNoProject));
-            return;
-        };
-        // Проверка исполняемости — через кэш sample_sections
-        // (`ProbeSample` уже прошёл, если вкладка открыта).
-        let executable = self.sample_sections.get(&image_id).is_some_and(|secs| {
-            secs.iter().any(|s| s.executable && (s.start..s.end).contains(&addr))
-        });
-        if !executable {
-            let loc = self.locale();
-            self.toasts.push_info(loc.t(Key::MakeFunctionNotCode));
-            return;
-        }
-        let _ = self.write_user_function(project, image_id, addr, false);
-    }
-
-    /// Запись «Сделать функцией» — общий путь пользователя (P) и агента
-    /// (MG-4, `make_function`): оптимистичная строка, seed писателю
-    /// (`Job::MakeFunction` с номером правки), всё множество seed'ов —
-    /// живому слоту. Строка с этим адресом уже есть — пользователю ничего
-    /// (P дважды — no-op), агенту (`always`) seed пишется всё равно: у
-    /// отдельного сервера `make_function` найденной обходом функции — новый
-    /// seed. Возвращает номер правки, если задание ушло писателю, и `rev`
-    /// множества seed'ов, ушедшего живому слоту.
-    pub(crate) fn write_user_function(
-        &mut self,
-        project: PathBuf,
-        image_id: u64,
-        addr: u64,
-        always: bool,
-    ) -> Option<(u64, Option<u64>)> {
-        let base = self.view.image_base(image_id)?;
-        let rva = crate::view::rva_of(addr, base);
-        let row_added = self.view.add_user_function_row(image_id, addr);
-        if row_added {
-            // Новое имя `sub_ADDR`: листинг (и вызовы этого адреса в других
-            // чанках) пересобирается; чанк под адресом просится сразу (UI-V-10).
-            self.names_changed(image_id);
-            self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
-        } else if !always {
-            tracing::debug!(image_id, addr, "make function: row already present");
-            return None;
-        }
-        let ticket = self.next_ticket();
-        self.send_job(Job::MakeFunction { project, image_id, rva, ticket });
-        // MG-1: и живому слоту — без переоткрытия образа (барьер записи пула;
-        // discovery идёт — seed ждёт её конца).
-        self.project_seeds.entry(image_id).or_default().insert(rva);
-        self.unacked_seeds.push(UnackedSeed { ticket, image_id, rva, row_added });
-        let rev = self.push_seeds(image_id);
-        Some((ticket, rev))
-    }
-
-    /// Rollback оптимистичного `add_user_function_row` — вызывается из
-    /// `Msg::UserFunctionAdded { Err }`.
-    fn rollback_user_function(&mut self, image_id: u64, rva: u64) {
-        let Some(base) = self.view.image_base(image_id) else { return };
-        let addr = crate::view::va_of(rva, base);
-        if self.view.remove_user_function_row(image_id, addr) {
-            self.names_changed(image_id);
-            self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
-        }
-    }
-
-    /// Проект, в который пишутся аннотации образа: открытый проект, если
-    /// образ — его (RV-H H3, находка 8). Вкладка scratch живёт рядом с
-    /// проектом, но в нём её нет: её имена и комментарии — только в
-    /// памяти сессии, `.vectre` о них не знает (раньше они уходили туда под
-    /// фиктивным id и оставались сиротами).
-    pub(crate) fn annotation_project(&self, image_id: u64) -> Option<PathBuf> {
-        if is_scratch(image_id) {
-            return None;
-        }
-        self.view.project_path().map(Path::to_path_buf)
-    }
-
-    /// Новое имя функции — из диалога F2 или `N` в листинге: строка и
-    /// overlay; всё, что показывает имена, — заново (версия имён, RV-H H3);
-    /// образ проекта — в `.vectre` через воркер, scratch — только в сессии.
-    pub(crate) fn apply_rename(&mut self, image_id: u64, rva: u64, name: String) {
-        if self.view.row_index(image_id, rva).is_none() {
-            return;
-        }
-        let _ = self.write_rename(image_id, rva, name);
-    }
-
-    /// Запись имени функции — общий путь пользователя (F2, `N`) и агента
-    /// (MG-4, `rename`): overlay и строка вида, версия имён, образ проекта —
-    /// писателю с номером правки (его и возвращает), scratch — только в
-    /// сессии. Пустое `name` снимает overlay (агент; у пользователя пустое
-    /// имя не доходит). Строки может ещё не быть — overlay ляжет на неё.
-    pub(crate) fn write_rename(&mut self, image_id: u64, rva: u64, name: String) -> Option<u64> {
-        let name = name.trim().to_owned();
-        // Имя сменилось — версия имён образа выросла (снимки, перекрёстки, C
-        // перепечатываются), чанки листинга пересобираются.
-        if self.view.set_function_name(image_id, rva, &name) {
-            self.names_changed(image_id);
-        }
-        match self.annotation_project(image_id) {
-            Some(project) => {
-                let ticket = self.next_ticket();
-                self.unacked_renames.push(Unacked { ticket, image_id, rva, text: name.clone() });
-                self.send_job(Job::RenameFunction { project, image_id, rva, name, ticket });
-                Some(ticket)
-            }
-            None => {
-                self.view.set_status(Some(crate::view::ViewStatus::RenameSessionOnly));
-                None
-            }
-        }
-    }
-
-    /// Запись комментария — общий путь листинга и агента (MG-4,
-    /// `set_comment`): вид (строка чанка — сразу), образ проекта — писателю с
-    /// номером правки (его и возвращает), scratch — только в сессии. Пустой
-    /// `text` снимает комментарий. Вид не изменился — писателю ничего, если
-    /// не `always` (агент: у отдельного сервера каждая запись — строка
-    /// журнала проекта).
-    pub(crate) fn apply_comment(
-        &mut self,
-        image_id: u64,
-        addr: u64,
-        text: &str,
-        always: bool,
-    ) -> Option<u64> {
-        let text = text.trim().to_owned();
-        if self.view.set_comment(image_id, addr, &text) {
-            // Комментарий применён in-memory; в чанке документа — тоже, с
-            // немедленным бампом `version()`, иначе кэш строк виджета покажет
-            // старый текст до прихода нового чанка.
-            if let Some(doc) = self.docs.get_mut(&image_id) {
-                doc.patch_line_comment(addr, &text);
-            }
-            self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
-        } else if !always {
-            return None;
-        }
-        // B9a: сохраняем в проект, если образ — его (scratch — только в
-        // сессии, RV-H H3). Ключ — из VA и базы образа.
-        let project = self.annotation_project(image_id)?;
-        let base = self.view.image_base(image_id)?;
-        let rva = crate::view::rva_of(addr, base);
-        let ticket = self.next_ticket();
-        self.unacked_comments.push(Unacked { ticket, image_id, rva, text: text.clone() });
-        self.send_job(Job::SetComment { project, image_id, rva, text, ticket });
-        Some(ticket)
-    }
-
-    fn show_rename(&mut self, ui: &mut Ui) {
-        if self.rename.is_none() {
-            return;
-        }
-        let loc = self.locale();
-        let ctx = ui.ctx().clone();
-        let Some(state) = self.rename.as_mut() else {
-            return;
-        };
-        let mut apply = false;
-        let mut cancel = false;
-        // UIFIX-1: окно имени — не модалка, его Enter / Esc читаются из
-        // общего ввода, и рисуется оно раньше подтверждений. Пока сверху
-        // модалка (выход, закрытие вкладки, пауза), её Enter / Esc — её:
-        // прежде Esc в подтверждении выхода заодно бросал набранное имя, а
-        // Enter — применял его. И фокус окно в это время себе не тянет.
-        let blocked = egui_modal::is_blocking(&ctx);
-        let (enter, esc) = if blocked {
-            (false, false)
-        } else {
-            ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)))
-        };
-        // Диалог живёт в `Option<RenameState>`, флага нет: крестик окна
-        // опускает локальный `open`, и это — отмена.
-        let mut open = true;
-        tool_window("vect_rename_v1", loc.t(Key::RenameTitle), ICON_EDIT, &mut open, RENAME_WINDOW)
-            .show(&ctx, |ui| {
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut state.text)
-                        .desired_width(f32::INFINITY)
-                        .font(egui::TextStyle::Monospace),
-                );
-                if !blocked && !edit.has_focus() && !edit.lost_focus() {
-                    edit.request_focus();
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(loc.t(Key::RenameHint)).size(10.5).color(muted()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(loc.t(Key::RenameApply)).clicked() {
-                            apply = true;
-                        }
-                        if ui.button(loc.t(Key::RenameCancel)).clicked() {
-                            cancel = true;
-                        }
-                    });
-                });
-            });
-        if enter {
-            apply = true;
-        }
-        if esc || !open {
-            cancel = true;
-        }
-        if apply {
-            self.commit_rename();
-        } else if cancel {
-            self.rename = None;
         }
     }
 
@@ -2526,52 +2271,6 @@ pub(crate) fn autoanalyze_max_inflight() -> usize {
     4
 }
 
-pub(crate) fn names_va(view: &ViewState, image_id: u64) -> BTreeMap<u64, String> {
-    let mut out = BTreeMap::new();
-    if let Some(LoadState::Ready(rows)) = view.functions_of(image_id) {
-        for row in rows {
-            out.insert(row.addr, row.name.clone());
-        }
-    }
-    out
-}
-
-impl App {
-    /// Разделяемый `Arc` для карты VA → имя функции образа — общий
-    /// адресат `Job::Snapshot::names`, `Job::Xrefs::names`,
-    /// `Job::ListingChunk::names`, `Job::Search::names`. Ленивая сборка
-    /// (первое обращение), пересборка при смене версии имён образа
-    /// (RV-H H3). Стоимость на job'е — `Arc::clone` (24 байта);
-    /// раньше `names_va` строила fresh 28k-entry `BTreeMap` **на каждое
-    /// задание** — на прогоне автоанализа это давало 28k × 28k String-
-    /// клонов (F1 аудита autoanalyze, 2026-09-22).
-    pub(crate) fn names_arc(&mut self, image_id: u64) -> Arc<BTreeMap<u64, String>> {
-        let version = self.view.names_version(image_id);
-        if let Some((v, arc)) = self.names_arc_cache.get(&image_id)
-            && *v == version
-        {
-            return Arc::clone(arc);
-        }
-        let arc = Arc::new(names_va(&self.view, image_id));
-        self.names_arc_cache.insert(image_id, (version, Arc::clone(&arc)));
-        arc
-    }
-
-    /// RV-H H3 (17): имена образа сменились (переименование, «Сделать
-    /// функцией» и её откат, reload проекта). Снимки, графы, поиск и карта
-    /// имён ключуются версией имён сами; здесь — то, что версии не знает:
-    /// чанки листинга (заголовки и операнды вызовов любой функции) и
-    /// ответы перекрёстков.
-    fn names_changed(&mut self, image_id: u64) {
-        if let Some(doc) = self.docs.get_mut(&image_id) {
-            doc.clear_chunks();
-        }
-        self.doc_requested.retain(|(img, _)| *img != image_id);
-        self.xrefs.remove(&image_id);
-        self.xrefs_requested.retain(|(img, _)| *img != image_id);
-    }
-}
-
 /// Seed'ы проекта (`image_id → ключи`, как их отдаёт `Project::user_functions`)
 /// множествами — сравнение reload'а и множество живого слота (MG-1).
 fn seeds_by_image(user_functions: BTreeMap<u64, Vec<u64>>) -> BTreeMap<u64, BTreeSet<u64>> {
@@ -2602,6 +2301,7 @@ mod panes_test;
 mod agent;
 
 mod aa_start;
+mod annotations;
 mod drop;
 mod hub;
 mod listing;
