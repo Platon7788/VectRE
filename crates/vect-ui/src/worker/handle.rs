@@ -5,6 +5,9 @@ use std::sync::atomic::Ordering;
 
 use vect_db::{StringKind, strings as strings_of};
 
+use super::chunk::build_chunk;
+use super::chunk::data_names;
+use super::chunk::string_xref_counts;
 use super::discovery::cached_rows;
 use super::discovery::load_functions;
 use super::discovery::stopped_discovery;
@@ -17,8 +20,8 @@ use super::project_jobs::try_load_function_index;
 use super::protocol::{Job, Msg};
 use super::slots::Slots;
 use super::{
-    JobInbox, Loaded, Opened, Out, ProjectSink, build_chunk, data_names, load_catalog, perf,
-    search_of, seeds, snapshot_of, string_xref_counts, xrefs_of,
+    JobInbox, Loaded, Opened, Out, ProjectSink, load_catalog, perf, search_of, seeds, snapshot_of,
+    xrefs_of,
 };
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 use crate::sample_probe::SampleProbe;

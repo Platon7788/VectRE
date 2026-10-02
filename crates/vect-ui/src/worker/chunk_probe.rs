@@ -9,8 +9,9 @@ use egui_listing::Line;
 use vect_db::data_refs;
 use vect_db::queries::functions as functions_of;
 
+use super::Opened;
+use super::chunk::{build_chunk, crossing_insn, doc_sections};
 use super::opened::open_slot;
-use super::{Opened, build_chunk, crossing_insn, doc_sections};
 use crate::listing_doc::{ChunkArrow, DocSection};
 
 /// Слот образа для тестов обхода чанка (`chunk_build`): открыть файл,
