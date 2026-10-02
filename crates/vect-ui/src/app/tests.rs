@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
+use vect_project::ImageKind;
 
 fn six_rows() -> Vec<crate::view::FunctionRow> {
     let base = 0x1400_0000;
