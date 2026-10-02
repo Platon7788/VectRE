@@ -26,8 +26,9 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use super::opened::slot_for;
 use super::slots::Slots;
-use super::{Job, JobInbox, Msg, Opened, functions_of, slot_for};
+use super::{Job, JobInbox, Msg, Opened, functions_of};
 
 /// Итог [`Job::ApplySeeds`] (ответ [`Msg::SeedsApplied`]).
 #[derive(Debug, Clone, PartialEq, Eq)]

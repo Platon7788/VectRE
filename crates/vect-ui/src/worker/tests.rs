@@ -1,5 +1,6 @@
 //! Тесты рабочего потока: общие помощники; сами тесты — в `tests/<тема>.rs`.
 
+use super::opened::open_job_db;
 use super::*;
 use crate::line_build::code_text;
 use egui_listing::{LinkTarget, SymbolId, TokenClass};
