@@ -16,6 +16,7 @@ mod hash_guard;
 mod msf;
 mod msvc;
 mod outdated;
+mod size_guard;
 mod traps;
 
 use std::process::Command;
@@ -32,9 +33,10 @@ fn main() -> anyhow::Result<()> {
         Some("compare-ghidra") => ghidra::compare_ghidra(&args[1..]),
         Some("functions-audit") => functions_audit::functions_audit(&args[1..]),
         Some("outdated") => outdated::outdated(&args[1..]),
+        Some("size") => size_guard::size(&args[1..]),
         other => {
             eprintln!(
-                "usage: cargo xtask <check [<step>...] | gates [<step>...] | measure [<step>...] | fuzz [image_open|minidump_open] [<secs>] | corpus [--rebuild] [--only <name>] | traps [--rebuild] | compare-ghidra <exe> [--ghidra <dir>] [--pdb <file>] [--json <file>] [--out <dir>] [--limit <n>] [--c] [--all] | functions-audit <exe> | outdated [--offline]>\n  (got: {other:?})"
+                "usage: cargo xtask <check [<step>...] | gates [<step>...] | measure [<step>...] | fuzz [image_open|minidump_open] [<secs>] | corpus [--rebuild] [--only <name>] | traps [--rebuild] | compare-ghidra <exe> [--ghidra <dir>] [--pdb <file>] [--json <file>] [--out <dir>] [--limit <n>] [--c] [--all] | functions-audit <exe> | outdated [--offline] | size [--tighten]>\n  (got: {other:?})"
             );
             std::process::exit(2);
         }
