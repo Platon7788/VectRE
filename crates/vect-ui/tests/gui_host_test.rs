@@ -58,6 +58,9 @@ fn the_host_is_off_by_default_and_frees_its_port_when_disabled() {
     assert!(h.token().is_some(), "the first enable generates a token");
 
     h.set_host(false);
+    // F27: «выключить» видно сразу — не прежнее «слушает», пока поток хоста
+    // не дошёл до команды (`wait_host` принял бы его за итог).
+    assert!(!matches!(h.host(), HostState::Running(_)), "{:?}", h.host());
     assert_eq!(h.wait_host(HANG), HostState::Off);
     std::net::TcpListener::bind(addr).expect("the port is free after disabling");
     assert!(h.shutdown());

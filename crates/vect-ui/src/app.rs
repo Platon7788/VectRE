@@ -9285,7 +9285,10 @@ mod tests {
         let e_lfanew = u32::from_le_bytes(pe[0x3C..0x40].try_into().unwrap()) as usize;
         let oh = e_lfanew + 24;
         pe[oh + 0x18..oh + 0x20].copy_from_slice(&0xFFFF_FFFF_FFFF_0000u64.to_le_bytes());
-        let path = std::env::temp_dir().join("vect-ui-geometry.exe");
+        // Свой файл процесса: параллельный прогон тех же тестов не пишет и
+        // не удаляет его посреди чтения (F27).
+        let path =
+            std::env::temp_dir().join(format!("vect-ui-geometry-{}.exe", std::process::id()));
         std::fs::write(&path, &pe).unwrap();
         // Открытие файла — проба образца (`Job::Open` → `OpenedScratch` →
         // `ProbeSample`): её отказ и есть тост при открытии.
