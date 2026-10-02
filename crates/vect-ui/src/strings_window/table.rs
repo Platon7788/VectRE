@@ -15,6 +15,10 @@ use crate::shell::va_digits;
 use crate::view::StrRow;
 use crate::vtable::{dim_cell, hex_column};
 
+// Только для ссылок в доках (`cargo doc --document-private-items`).
+#[cfg(doc)]
+use super::filter::compute_order;
+
 /// Строка таблицы — индекс строки образа.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StrIx(pub u32);

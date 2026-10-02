@@ -55,6 +55,10 @@ use crate::i18n::{Key, Locale};
 use crate::settings::model::Settings;
 use crate::view::{ImageTab, ViewState};
 
+// Только для ссылок в доках (`cargo doc --document-private-items`).
+#[cfg(doc)]
+use model::path_key;
+
 /// Ширина карточки хаба.
 pub(crate) const WIDTH: f32 = 1040.0;
 /// Высота дерева и таблицы. Отведена заранее, а не взята из

@@ -3,7 +3,7 @@
 //! salsa не на UI-потоке: запросы идут в [`worker`], вид держит снимок.
 //! Overlay ищется по RVA (`addr - image_base`). Не eframe.
 //!
-//! `unsafe` only in `chrome/win32.rs` (DWM FFI), `event_loop` `WM_CLOSE`,
+//! `unsafe` only in `chrome/win32.rs` (DWM FFI), `event_loop/util.rs` `WM_CLOSE`,
 //! `panic_hook` (`set_var` for `RUST_BACKTRACE` at process start) and
 //! `single_instance/win32.rs` (mutex / named pipe FFI, MG-7).
 //! Not `WM_NCHITTEST`.

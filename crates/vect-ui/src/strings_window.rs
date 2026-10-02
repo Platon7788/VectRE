@@ -55,6 +55,10 @@ pub(crate) use filter::escape_text;
 use filter::{Sort, StringsFilter, compute_order, kind_rank};
 use table::StrIx;
 
+// Только для ссылок в доках (`cargo doc --document-private-items`).
+#[cfg(doc)]
+use filter::kind_label;
+
 pub(crate) const COL_ADDR: usize = 0;
 pub(crate) const COL_SEG: usize = 1;
 pub(crate) const COL_KIND: usize = 2;
