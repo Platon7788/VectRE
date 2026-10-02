@@ -3,6 +3,8 @@
 use super::*;
 use std::time::Instant;
 
+use crate::analysis::AnalysisPhase;
+
 /// PE32 x86 с одной секцией `.text`: `text` по RVA 0x1000, вход — её
 /// начало. Ровно столько заголовка, сколько читает `vect-image`.
 fn pe32_with_text(text: &[u8]) -> Vec<u8> {

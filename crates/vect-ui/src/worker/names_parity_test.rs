@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::discovery::cached_rows;
 use super::*;
+use crate::view::rva_of;
 
 /// Образы корпуса: каждый `.exe` с PDB рядом, и два — копией без PDB (там
 /// имена rdex не перекрыты PDB: `start`, thunk-и).

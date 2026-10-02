@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use vect_db::{Database, ImageInput, set_user_seeds};
 
 use super::slots::Slots;
-use super::{Opened, import_labels, seeds};
+use super::snapshot::import_labels;
+use super::{Opened, seeds};
 
 /// Кэш слияния имён (см. [`Opened::merged_names`]): `(исходная, слитая)`.
 pub(super) type NamesMerge =

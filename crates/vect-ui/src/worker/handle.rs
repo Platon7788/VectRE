@@ -19,10 +19,11 @@ use super::project_jobs::open_scratch;
 use super::project_jobs::try_load_function_index;
 use super::protocol::{Job, Msg};
 use super::slots::Slots;
-use super::{
-    JobInbox, Loaded, Opened, Out, ProjectSink, load_catalog, perf, search_of, seeds, snapshot_of,
-    xrefs_of,
-};
+use super::snapshot::load_catalog;
+use super::snapshot::search_of;
+use super::snapshot::snapshot_of;
+use super::snapshot::xrefs_of;
+use super::{JobInbox, Loaded, Opened, Out, ProjectSink, perf, seeds};
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 use crate::sample_probe::SampleProbe;
 use crate::view::{FunctionRow, FunctionSnapshot, StrRow};

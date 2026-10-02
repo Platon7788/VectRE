@@ -12,8 +12,9 @@ use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::signature::{Confidence, ParamLoc, ValueKind};
 use vect_disasm::Flow;
 
+use super::Opened;
 use super::banner::banner_lines;
-use super::{Opened, import_labels};
+use super::snapshot::import_labels;
 use crate::chunk_build::{ChunkCtx, OVERFLOW, walk_chunk};
 use crate::data_items::DataIndex;
 use crate::line_build;
