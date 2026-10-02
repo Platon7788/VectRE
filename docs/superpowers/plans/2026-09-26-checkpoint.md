@@ -1748,3 +1748,78 @@ rust-analyzer, правки нет.
 запущенный MCP-сервер (os error 5). Диск: `target/debug` (37 ГБ) очищен
 после `check`; на D: 50–75 ГБ свободно по ходу (колеблется из-за чужих
 сборок).
+
+## F16 — фасад rdex 16 (P4, additive), сделано 2026-10-02, ветка `stage-mg-6` (вместе с MG-6, не влита)
+
+`../remu64` main `e453d522`: `FACTS_VERSION` 16 — rdex task P4 (запрос
+виртуальных вызовов, наш sign-off 2026-09-29) + fix round 1. Аддитивно, +21
+имя: `rdex::virtual_calls::*` (индекс, строитель, `SlotCode`, вопрос, ответ,
+`Completeness` / `OpenReason`, ключи классов), `rdex::evidence::{Tier,
+ObservedEvidence, ProofStep}`, `rtti::{ClassId, VTableId}`; старые имена не
+тронуты. Коммит `68d56eb`: пин 16 (с локального `main` до публикации,
+`refs/facts/published` = `22516bdf`, там ещё 14), строка R11 в
+`docs/handoff/2026-09-23-remu64-requests.md`, в бэклоге (раздел CLS) — что
+стадия CLS должна знать о форме P4 после fix round 1 (`Closed` только через
+`builder().whole_program()`, иначе `OpenWorld`; `ExportedClass`;
+`SlotRunCut` / `SlotBeyondStaticType` — без `Proven`; рёбра графа —
+`targets()`, не `targets_after_construction()`; `OneOf(vec![])` — отказ;
+заглушки инкрементальной линковки проходятся; adjustor → импорт = `Import`).
+Кода VectRE фасад не коснулся — находок нет; запрос не подключён (стадия CLS).
+
+**P2 посреди пачки.** rdex P2 (`6ed6b3fc`, 02:31:51; фасад тот же, 16):
+vtable без RTTI (`TypeInfo::rttiless`), конец прогона слотов там, где слово
+называет код, релокация или экспорт (`VTableEnd::Referenced`), одна
+расшифровка кода образа в `recover_types*` (`RecoverOptions::skip_code_scan`
+её выключает; VectRE флаг не ставит). Сборка не тронута (новые поля и
+вариант — в `#[non_exhaustive]`-типах, литералами VectRE их не строит). Всё
+после 02:32 шло уже на P2: `cargo xtask check` (начат 02:32), ворота
+`rdex_parity`, `corpus_gate`, `memory_gate`, `mirror_test`,
+`gui_mirror_test`, повтор `cargo test -p vect-ui --features test-harness`
+— PASS, эталоны не перезаписаны, ничего не сдвинулось. Где P2 может
+сказаться у нас вне ворот: экстенты vftable в `vect-db/src/layout_query.rs`
+(RTTI из `recover_types_*`) и seed'ы слотов таблиц указателей (`vect-image/src/seeds.rs` ← `rdex::pointer_tables`, P2 тронул и его `scan.rs`) — прогон, раньше
+уходивший за vftable в соседний объект, теперь короче (rdex: `mfc140u.dll`
+— 266 лишних слотов против PDB); цена `recover_types` — плюс расшифровка
+кода (на корпусе и в `memory_gate` не видно). `rttiless` VectRE не читает —
+это вход для CLS (UE `/GR-`).
+
+## MG-6 — журнал вызовов MCP в консоли (сделано 2026-10-02, ветка `stage-mg-6`, не влита)
+
+Коммиты `224daba`, `1e234c8` (WIP до поломки фасада), `68d56eb` (F16),
+`ad7e16f`, `abd45b2`, `59eb7fe` + документы. Каждый вызов агента GUI-хоста —
+строка канала «MCP» консоли (переключатель «Журнал | MCP»): время,
+инструмент, сводка аргументов, образ, мс (очередь + работа), итог цветом
+уровня, размер, `✎` у записи; подробности выбранной строки — полный текст
+отказа / ошибки, «было → стало» у `rename` / `set_comment` (как видел
+пользователь), аргументы, perf; фильтры, метрики на инструмент (p50 / p95 /
+max по 1000, за 60 с, средний размер; `gui_context` — ожидание), «Очистить»,
+«Сбросить», «Экспорт…» (TSV показанных строк), «Пауза записей агента»,
+«Полные аргументы». Статус-бар — «MCP N» с точкой, клик — канал. Автосохранение
+консоли дописывает `mcp …`. `Internal` — ещё и warn в «Журнал».
+
+Тесты WIP впервые собраны: три ошибки были в самих тестах (литерал
+`ConsoleState` по закрытым полям, ожидание сырого таба в TSV — экспорт его
+экранирует, счёт ключей i18n 389 → 426), код верен. Новые: харнесс
+`agent_write_test::the_console_journal_keeps_old_and_new_of_agent_writes`
+(агент по HTTP: пары rename / set_comment / снятие — в `McpJournal`; отказ
+паузы — `Refused` с текстом без пары) и
+`app::tests::mcp_records_wake_the_frame_only_while_the_channel_is_shown`
+(настоящий будильник `App`: закрытая консоль и канал «Журнал» — 0
+пробуждений на запись, канал MCP — 1). Отступления (9) — в плане, «MG-6 —
+итог»; ручная проверка — там же (7 пунктов «MG-6»).
+
+Проверки (на rdex P2, см. F16): `cargo test -p vect-ui --features
+test-harness` PASS (544 юнит + интеграционные), `cargo test -p vect-mcp`
+PASS, clippy `--workspace --all-targets` и `--lib --bins` `-D warnings` —
+чисто, `cargo fmt --check` — чисто, `cargo xtask check` PASS целиком (fmt,
+clippy, clippy-shipped, tests 915 с, tests-db 319 с, tests-lift, tests-mcp
+419 с, tests-cli, deny). Ворота release по одному: `rdex_parity` PASS,
+`corpus_gate` PASS, `memory_gate` PASS, `mirror_test` PASS (10 + 1 ignored),
+`gui_mirror_test --include-ignored` PASS (5); пороги не тронуты. Зеркала — с
+`CARGO_TARGET_DIR=<repo>/target/f16` (запущенный `vectre-mcp.exe` держит
+`target/release`). Диск: полная пересборка debug после смены rdex заполнила
+D: до 35 МБ (`target/debug` 51 ГБ) — `cargo clean --profile dev`, дальше
+50–157 ГБ свободно; в конце `target/f16` и debug очищены, `target` 4,4 ГБ.
+Посреди пачки чужой `cargo xtask gate` (`cargo test --workspace`) шёл в том
+же `target/debug` — не трогал. **Дальше:** влить `stage-mg-6` (владелец /
+координатор), MG-7.
