@@ -409,51 +409,51 @@ impl ImportsKey {
     }
 }
 
-/// Строка Экспортов для таблицы: экспорт, разрядность образа для VA и
-/// подпись точки входа, которая стоит вместо ординала (как в IDA).
-/// Экспортов немного — строки собираются на кадр из ссылок.
-pub struct ExportTableRow<'a> {
-    pub row: &'a ExportRow,
+/// Контекст таблицы Экспортов: разрядность образа для VA и подпись точки
+/// входа, которая стоит вместо ординала (как в IDA). RV-H H4 (31): строки
+/// таблицы — сами экспорты ([`TableRowCtx`]), без `Vec` обёрток на кадр.
+#[derive(Debug, Clone, Copy)]
+pub struct ExportCtx {
     pub bits: u32,
     pub main_entry: &'static str,
 }
 
-/// Строки Экспортов образа для таблицы.
-#[must_use]
-pub fn export_rows(rows: &[ExportRow], bits: u32, loc: Locale) -> Vec<ExportTableRow<'_>> {
-    let main_entry = loc.t(Key::MainEntry);
-    rows.iter().map(|row| ExportTableRow { row, bits, main_entry }).collect()
+impl ExportCtx {
+    #[must_use]
+    pub fn new(bits: u32, loc: Locale) -> Self {
+        Self { bits, main_entry: loc.t(Key::MainEntry) }
+    }
 }
 
-impl TableRow for ExportTableRow<'_> {
-    fn cell(&self, col: usize, out: &mut String) {
+impl egui_vtable::TableRowCtx<ExportCtx> for ExportRow {
+    fn cell(&self, ctx: &ExportCtx, col: usize, out: &mut String) {
         out.clear();
         match col {
             EXP_COL_NAME => {
-                out.push_str(&self.row.name);
-                for alias in &self.row.aliases {
+                out.push_str(&self.name);
+                for alias in &self.aliases {
                     out.push_str(" = ");
                     out.push_str(alias);
                 }
             }
             EXP_COL_ADDR => {
-                let _ = write!(out, "{:0w$X}", self.row.addr, w = va_digits(self.bits));
+                let _ = write!(out, "{:0w$X}", self.addr, w = va_digits(ctx.bits));
             }
-            EXP_COL_ORDINAL if self.row.is_entry => out.push_str(self.main_entry),
+            EXP_COL_ORDINAL if self.is_entry => out.push_str(ctx.main_entry),
             EXP_COL_ORDINAL => {
-                let _ = write!(out, "{}", self.row.ordinal);
+                let _ = write!(out, "{}", self.ordinal);
             }
             _ => {}
         }
     }
 
-    fn cell_style(&self, col: usize) -> Option<CellStyle> {
+    fn cell_style(&self, _ctx: &ExportCtx, col: usize) -> Option<CellStyle> {
         if col == EXP_COL_NAME { None } else { dim_cell() }
     }
 
     /// Ничьи — по адресу, чтобы порядок не зависел от порядка в таблице экспорта.
-    fn compare(&self, other: &Self, col: usize) -> Ordering {
-        let (a, b) = (self.row, other.row);
+    fn compare(&self, _ctx: &ExportCtx, other: &Self, col: usize) -> Ordering {
+        let (a, b) = (self, other);
         let by_addr = a.addr.cmp(&b.addr);
         match col {
             EXP_COL_NAME => cmp_ignore_ascii_case(&a.name, &b.name).then(by_addr),
@@ -464,13 +464,13 @@ impl TableRow for ExportTableRow<'_> {
 
     /// `needle` — уже нормализован: имя (любое имя слота, F14), hex адрес,
     /// ординал; у точки входа — ещё и её подпись.
-    fn matches(&self, needle: &str) -> bool {
-        let r = self.row;
+    fn matches(&self, ctx: &ExportCtx, needle: &str) -> bool {
+        let r = self;
         filter_matches(&r.name, needle)
             || r.aliases.iter().any(|a| filter_matches(a, needle))
             || hex_matches(r.addr, needle)
             || r.ordinal.to_string().contains(needle)
-            || (r.is_entry && filter_matches(self.main_entry, needle))
+            || (r.is_entry && filter_matches(ctx.main_entry, needle))
     }
 }
 
@@ -537,6 +537,15 @@ mod tests {
     /// Порядок строк по колонке `col` через `TableRow::compare` — так, как
     /// `egui-vtable` строит индекс (по возрастанию, ничьи — по исходному
     /// номеру).
+    /// Экспорты с контекстом таблицы — как строки [`TableRow`] для проверок.
+    fn export_rows(
+        src: &[ExportRow],
+        bits: u32,
+        loc: Locale,
+    ) -> Vec<crate::vtable::Bound<'_, ExportRow, ExportCtx>> {
+        src.iter().map(|r| crate::vtable::Bound(r, ExportCtx::new(bits, loc))).collect()
+    }
+
     fn order_by<R: TableRow>(rows: &[R], col: usize) -> Vec<usize> {
         let mut idxs: Vec<usize> = (0..rows.len()).collect();
         idxs.sort_by(|&a, &b| rows[a].compare(&rows[b], col).then(a.cmp(&b)));

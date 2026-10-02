@@ -36,7 +36,7 @@ use crate::tiles::{self, Pane};
 use crate::toast::ToastState;
 use crate::tools::CatalogCtx;
 use crate::view::{FunctionRow, HexRow, ImageTab, LoadState, ViewState, is_scratch};
-use crate::vtable::{GraphKey, ImageTables, SegmentRow, section_has_va};
+use crate::vtable::{GraphKey, ImageTables, SegmentCtx, section_has_va};
 use crate::windows::{WindowSpec, tool_window};
 use crate::worker::{Job, Msg, ProjectFileOp, SeedsOutcome, Worker};
 use egui_material_icons::icons::{
@@ -125,6 +125,21 @@ enum Phase {
 pub(crate) enum ExitDecision {
     Immediate,
     PendingConfirmation,
+}
+
+/// Ключ списка секций образа: образ, буфер списка (живой `Vec` — свой
+/// адрес; новый список, вставленный на место старого, выделен, пока старый
+/// жив) и его края.
+type SectionsKey = (u64, usize, usize, u64, u64);
+
+fn sections_key(image_id: u64, list: &[crate::sample_probe::SectionInfo]) -> SectionsKey {
+    (
+        image_id,
+        list.as_ptr() as usize,
+        list.len(),
+        list.first().map_or(0, |s| s.start),
+        list.last().map_or(0, |s| s.end),
+    )
 }
 
 /// RV-H H4 (16): чанк листинга, который воркер не построил.
@@ -293,6 +308,13 @@ pub struct App {
     /// Ближайший повтор упавшего видимого чанка — кадр просит перерисовку
     /// к нему (иначе простаивающий UI не повторил бы никогда).
     chunk_retry_wake: Option<Instant>,
+    /// RV-H H4 (31): самый дальний конец секций образа для [`Self::va_bits`],
+    /// пока разрядность не известна: ключ списка секций
+    /// ([`sections_key`]) и конец. `va_bits` зовётся ~12 раз за кадр, а у
+    /// дампа секций 10^4–10^5.
+    far_section: std::cell::Cell<Option<(SectionsKey, u64)>>,
+    #[cfg(test)]
+    far_section_scans: std::cell::Cell<u64>,
     /// Перекрёстные ссылки по адресу на образ — ответы воркера на `X` в
     /// листинге, и адреса, по которым ответ ещё в пути.
     pub(crate) xrefs: HashMap<u64, XrefCache>,
@@ -532,6 +554,9 @@ impl App {
             chunk_jobs: 0,
             chunk_failures: HashMap::new(),
             chunk_retry_wake: None,
+            far_section: std::cell::Cell::new(None),
+            #[cfg(test)]
+            far_section_scans: std::cell::Cell::new(0),
             xrefs: HashMap::new(),
             xrefs_requested: HashSet::new(),
             dirty_tabs: HashSet::new(),
@@ -2587,15 +2612,14 @@ impl App {
             tables.synced_pos = pos;
         }
 
-        let rows: Vec<SegmentRow<'_>> =
-            sections.iter().map(|section| SegmentRow { section, bits, loc }).collect();
         let theme = crate::theme::table_theme();
         let cols = crate::vtable::segment_columns(loc, bits);
         // Ни фильтра, ни сортировки — индекс тождественный, версии строк не нужно.
-        let events = virtual_table(
+        let events = egui_vtable::virtual_table_with(
             ui,
             egui::Id::new(("segments", image_id)),
-            &rows,
+            sections,
+            &SegmentCtx { bits, loc },
             0,
             &cols,
             &crate::vtable::table_config(),
@@ -3207,13 +3231,24 @@ impl App {
         if let Some(bits) = known {
             return bits;
         }
-        let id = self.view.current_tab();
-        let far_section = id
-            .and_then(|id| self.sample_sections.get(&id))
-            .and_then(|s| s.iter().map(|s| s.end).max())
-            .unwrap_or(0);
+        // RV-H H4 (31): строки отсортированы по адресу — дальняя последняя;
+        // дальний конец секций — один проход на образ и список секций.
+        let far_section = self.view.current_tab().map_or(0, |id| {
+            let Some(list) = self.sample_sections.get(&id) else { return 0 };
+            let key = sections_key(id, list);
+            if let Some((k, far)) = self.far_section.get()
+                && k == key
+            {
+                return far;
+            }
+            #[cfg(test)]
+            self.far_section_scans.set(self.far_section_scans.get() + 1);
+            let far = list.iter().map(|s| s.end).max().unwrap_or(0);
+            self.far_section.set(Some((key, far)));
+            far
+        });
         let far_function = match self.view.current_functions() {
-            Some(LoadState::Ready(rows)) => rows.iter().map(|r| r.addr).max().unwrap_or(0),
+            Some(LoadState::Ready(rows)) => rows.last().map_or(0, |r| r.addr),
             _ => 0,
         };
         if far_section.max(far_function) > u64::from(u32::MAX) { 64 } else { 32 }
@@ -8350,6 +8385,36 @@ mod tests {
         // Загрузка функций подтверждает: ширина та же, без скачка.
         app.view.set_image_meta(crate::SCRATCH_IMAGE_ID, 32, 0x40_0000);
         assert_eq!(app.va_bits(), 32);
+    }
+
+    /// RV-H H4 (31): пока разрядность не известна, `va_bits` (≈12 вызовов
+    /// за кадр) не обходит секции дампа и строки функций на каждый вызов:
+    /// конец секций — один проход на список, строка — последняя.
+    #[test]
+    fn va_bits_before_the_probe_scans_the_sections_once_per_list() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.view.add_scratch(scratch_tab("dump.dmp"));
+        app.view.set_image_meta(crate::SCRATCH_IMAGE_ID, 0, 0);
+        let regions: Vec<_> = (0..20_000u64)
+            .map(|i| {
+                section("r", 0x1000_0000 + i * 0x2_0000, 0x1000_0000 + i * 0x2_0000 + 0x1_0000)
+            })
+            .collect();
+        app.sample_sections.insert(crate::SCRATCH_IMAGE_ID, regions);
+        for _ in 0..12 {
+            assert_eq!(app.va_bits(), 32);
+        }
+        assert_eq!(app.far_section_scans.get(), 1);
+        app.sample_sections.insert(
+            crate::SCRATCH_IMAGE_ID,
+            vec![
+                section("r", 0x1000_0000, 0x1001_0000),
+                section("hi", 0x1_0000_0000, 0x1_0001_0000),
+            ],
+        );
+        assert_eq!(app.va_bits(), 64, "a new list is scanned again");
+        assert_eq!(app.far_section_scans.get(), 2);
     }
 
     #[test]

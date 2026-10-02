@@ -10,7 +10,7 @@ use egui::{Align, Layout, RichText, Ui};
 use egui_vtable::{ColumnDef, TableEvents, TableRow, TableRowCtx, TableState, virtual_table_with};
 use egui_vtree::{TreeConfig, virtual_tree};
 
-use crate::catalog_rows::{ImportNode, export_columns, export_rows, import_columns, type_columns};
+use crate::catalog_rows::{ExportCtx, ImportNode, export_columns, import_columns, type_columns};
 use crate::i18n::{Key, Locale};
 use crate::theme::{danger, ink_dim, muted};
 use crate::view::{ExportRow, LoadState, TypeRow, ViewState};
@@ -229,11 +229,10 @@ pub(crate) fn exports_pane(
     }
     let tables = tables.entry(id).or_default();
     let cols = export_columns(loc, cx.bits);
-    let table_rows = export_rows(rows, cx.bits, loc);
     let events = FilteredTable {
         id: egui::Id::new(("exports", id)),
-        rows: &table_rows,
-        ctx: &(),
+        rows,
+        ctx: &ExportCtx::new(cx.bits, loc),
         version,
         cols: &cols,
         state: &mut tables.exports,

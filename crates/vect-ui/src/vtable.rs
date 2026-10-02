@@ -229,12 +229,13 @@ impl TableRow for FunctionRow {
     }
 }
 
-/// Строка таблицы Сегментов: секция пробы и разрядность образа для VA.
-/// Секций мало — строки собираются на кадр из ссылок.
-pub struct SegmentRow<'a> {
-    pub section: &'a SectionInfo,
+/// Контекст таблицы Сегментов: разрядность образа для VA и язык подсказок
+/// (UI-V-20). RV-H H4 (31): строки таблицы — сами секции пробы
+/// ([`TableRowCtx`]); прежде на каждый кадр собирался `Vec` обёрток — у
+/// дампа 10^4–10^5 регионов.
+#[derive(Debug, Clone, Copy)]
+pub struct SegmentCtx {
     pub bits: u32,
-    /// UI-V-20: язык подсказок.
     pub loc: crate::i18n::Locale,
 }
 
@@ -245,63 +246,85 @@ pub fn section_has_va(section: &SectionInfo) -> bool {
     section.start != 0 || section.end != 0
 }
 
-impl TableRow for SegmentRow<'_> {
-    fn cell(&self, col: usize, out: &mut String) {
+impl egui_vtable::TableRowCtx<SegmentCtx> for SectionInfo {
+    fn cell(&self, ctx: &SegmentCtx, col: usize, out: &mut String) {
         out.clear();
         match col {
-            SEG_COL_NAME => out.push_str(&self.section.name),
-            SEG_COL_START if section_has_va(self.section) => {
-                let _ = write!(
-                    out,
-                    "{:0w$X}",
-                    self.section.start,
-                    w = crate::shell::va_digits(self.bits)
-                );
+            SEG_COL_NAME => out.push_str(&self.name),
+            SEG_COL_START if section_has_va(self) => {
+                let _ = write!(out, "{:0w$X}", self.start, w = crate::shell::va_digits(ctx.bits));
             }
             SEG_COL_START => out.push('—'),
             _ => {}
         }
     }
 
-    fn cell_style(&self, col: usize) -> Option<CellStyle> {
+    fn cell_style(&self, _ctx: &SegmentCtx, col: usize) -> Option<CellStyle> {
         if col == SEG_COL_NAME { None } else { dim_cell() }
     }
 
-    fn compare(&self, other: &Self, col: usize) -> Ordering {
+    fn compare(&self, _ctx: &SegmentCtx, other: &Self, col: usize) -> Ordering {
         match col {
-            SEG_COL_NAME => cmp_ignore_ascii_case(&self.section.name, &other.section.name),
-            _ => self.section.start.cmp(&other.section.start),
+            SEG_COL_NAME => cmp_ignore_ascii_case(&self.name, &other.name),
+            _ => self.start.cmp(&other.start),
         }
     }
 
-    fn matches(&self, needle: &str) -> bool {
-        filter_matches(&self.section.name, needle)
+    fn matches(&self, _ctx: &SegmentCtx, needle: &str) -> bool {
+        filter_matches(&self.name, needle)
     }
 
     /// Ключ строки — начало секции: у секций без адреса (`— `) он `0`, но
     /// секции без адреса всегда одна на дамп (`headers`), и коллизий не
     /// бывает. Крейт переносит по нему выделение при пересборке списка.
-    fn key(&self) -> Option<u64> {
-        Some(self.section.start)
+    fn key(&self, _ctx: &SegmentCtx) -> Option<u64> {
+        Some(self.start)
     }
 
     /// Tooltip колонок: у клика по строке — переход к началу секции в
     /// листинге, у ячейки VA — сам VA как подпись. Пустое hover_text у
     /// «headers»-строки без адреса — там переходить некуда.
-    fn hover_text(&self, col: usize) -> Option<String> {
-        if !section_has_va(self.section) {
+    fn hover_text(&self, ctx: &SegmentCtx, col: usize) -> Option<String> {
+        if !section_has_va(self) {
             return None;
         }
         use crate::i18n::Key;
         Some(match col {
-            SEG_COL_NAME => self
+            SEG_COL_NAME => ctx
                 .loc
                 .t(Key::SegmentTipGoto)
-                .replace("{name}", &self.section.name)
-                .replace("{addr}", &crate::shell::format_va(self.section.start, self.bits)),
-            SEG_COL_START => self.loc.t(Key::SegmentTipStart).replace("{name}", &self.section.name),
+                .replace("{name}", &self.name)
+                .replace("{addr}", &crate::shell::format_va(self.start, ctx.bits)),
+            SEG_COL_START => ctx.loc.t(Key::SegmentTipStart).replace("{name}", &self.name),
             _ => return None,
         })
+    }
+}
+
+/// Строка с контекстом как обычная [`TableRow`] — для проверок сортировки и
+/// ячеек в тестах (виджет получает контекст сам, `virtual_table_with`).
+#[cfg(test)]
+pub(crate) struct Bound<'a, R, C>(pub &'a R, pub C);
+
+#[cfg(test)]
+impl<R: egui_vtable::TableRowCtx<C>, C> TableRow for Bound<'_, R, C> {
+    fn cell(&self, col: usize, out: &mut String) {
+        R::cell(self.0, &self.1, col, out);
+    }
+    fn cell_style(&self, col: usize) -> Option<CellStyle> {
+        R::cell_style(self.0, &self.1, col)
+    }
+    fn compare(&self, other: &Self, col: usize) -> Ordering {
+        R::compare(self.0, &self.1, other.0, col)
+    }
+    fn matches(&self, needle: &str) -> bool {
+        R::matches(self.0, &self.1, needle)
+    }
+    fn key(&self) -> Option<u64> {
+        R::key(self.0, &self.1)
+    }
+    fn hover_text(&self, col: usize) -> Option<String> {
+        R::hover_text(self.0, &self.1, col)
     }
 }
 
@@ -585,10 +608,8 @@ mod tests {
             end: 0,
             executable: false,
         };
-        let rows = [
-            SegmentRow { section: &text, bits: 32, loc: crate::i18n::Locale::Ru },
-            SegmentRow { section: &no_va, bits: 32, loc: crate::i18n::Locale::Ru },
-        ];
+        let ctx = SegmentCtx { bits: 32, loc: crate::i18n::Locale::Ru };
+        let rows = [Bound(&text, ctx), Bound(&no_va, ctx)];
         let mut out = String::new();
         rows[0].cell(SEG_COL_NAME, &mut out);
         assert_eq!(out, ".text");
