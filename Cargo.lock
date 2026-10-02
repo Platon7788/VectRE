@@ -6626,9 +6626,11 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "quote",
  "serde",
  "serde_json",
  "sha2",
+ "syn 2.0.119",
  "vect-analysis",
  "vect-db",
  "vect-image",

@@ -183,7 +183,9 @@ pub fn rust_files(root: &Path) -> anyhow::Result<Vec<(String, usize)>> {
     Ok(out)
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, usize)>) -> anyhow::Result<()> {
+/// `.rs` под `dir` рекурсивно (без каталогов `target` и скрытых) в `out`:
+/// `(путь от root с '/', строк)`. Тот же обход берёт `split-verify`.
+pub(crate) fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, usize)>) -> anyhow::Result<()> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
     for entry in entries {
         let entry = entry?;
