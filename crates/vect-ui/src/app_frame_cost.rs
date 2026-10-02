@@ -355,8 +355,6 @@ fn va_bits_and_segment_rows() {
 
 /// Строк тела C большой функции (kernel32 печатает сотни КиБ).
 const BIG_C_LINES: u32 = 12_000;
-/// Байт кода большой функции (hex-панель до H7 — строки по 16 байт).
-const BIG_FN_BYTES: u64 = 64 * 1024;
 /// Кадров замера.
 const FRAMES: u32 = 120;
 
@@ -388,22 +386,14 @@ fn big_c_body(lines: u32) -> String {
     c
 }
 
-/// Снимок функции с большим C (баннер + тело) и hex-строками функции.
+/// Снимок функции с большим C (баннер + тело).
 fn big_snapshot() -> FunctionSnapshot {
     let body = big_c_body(BIG_C_LINES);
     let c = format!("frame-cost.dll: 64-bit, decompile of 0x180001000 (complete)\n{body}");
     let spans = (1..=BIG_C_LINES)
         .map(|line| crate::view::CSpan { line, addrs: vec![MSHTML_TEXT.0 + u64::from(line) * 4] })
         .collect();
-    let hex_rows = (0..BIG_FN_BYTES / 16)
-        .map(|r| crate::view::HexRow {
-            addr: MSHTML_TEXT.0 + r * 16,
-            n: 16,
-            hex: "90 ".repeat(16).trim_end().to_owned(),
-            ascii: ".".repeat(16),
-        })
-        .collect();
-    FunctionSnapshot { c, c_header_lines: 1, spans, hex_rows, ..FunctionSnapshot::default() }
+    FunctionSnapshot { c, c_header_lines: 1, spans, ..FunctionSnapshot::default() }
 }
 
 /// Вкладка размера mshtml, текущая функция — с [`big_snapshot`].
@@ -442,9 +432,9 @@ fn galley_bytes(out: &egui_test_rig::FrameOutput) -> usize {
 fn pane_frames(app: &mut App, paint: fn(&mut App, &mut egui::Ui)) -> (f64, f64, usize) {
     let rig = egui_test_rig::Rig::new(egui::vec2(1200.0, 900.0));
     let center = egui::pos2(600.0, 450.0);
-    let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+    let frame = |app: &mut App, events: Vec<egui::Event>| {
         rig.frame(events, |ui| {
-            egui::CentralPanel::default().show_inside(ui, |ui| paint(app, ui));
+            egui::CentralPanel::default().show(ui, |ui| paint(app, ui));
         })
     };
     // Прогрев: раскладка, атлас, кэши.
@@ -473,16 +463,15 @@ fn pane_frames(app: &mut App, paint: fn(&mut App, &mut egui::Ui)) -> (f64, f64, 
 }
 
 fn paint_c(app: &mut App, ui: &mut egui::Ui) {
-    let mut click = None;
-    super::c_pane(ui, &app.view, crate::i18n::Locale::Ru, &mut click, true);
+    app.c_body(ui, ID);
 }
 
 fn paint_hex(app: &mut App, ui: &mut egui::Ui) {
-    let mut click = None;
-    super::hex_pane(ui, &app.view, crate::i18n::Locale::Ru, &mut click, true);
+    app.hex_body(ui);
 }
 
-/// (1) панель C на функции с C в сотни КиБ: кадр покоя и прокрутки, память.
+/// (1) панель C на функции с C в сотни КиБ: кадр покоя и прокрутки, память
+/// (галлеи кадра + модель текста).
 #[test]
 #[ignore = "measurement: cargo xtask measure ui_frame_cost"]
 fn c_pane_of_a_big_function() {
@@ -492,26 +481,40 @@ fn c_pane_of_a_big_function() {
         _ => 0,
     };
     let (idle, scroll, bytes) = pane_frames(&mut app, paint_c);
+    let model = app.tables.get(&ID).map_or(0, |t| t.c_pane.model.heap_bytes());
     println!(
-        "FRAME_COST (1) c_lines={BIG_C_LINES} c_bytes={text} idle_frame_ms={idle:.3} scroll_frame_ms={scroll:.3} galley_bytes={bytes}"
+        "FRAME_COST (1) c_lines={BIG_C_LINES} c_bytes={text} idle_frame_ms={idle:.3} scroll_frame_ms={scroll:.3} galley_bytes={bytes} model_bytes={model}"
     );
 }
 
-/// (29) hex-панель на функции в 64 КиБ: кадр покоя и прокрутки, память.
+/// (29) hex-панель на всём образе: mshtml.dll (System32) и полный дамп
+/// процесса (`VECTRE_FRAME_COST_DUMP`, иначе дамп владельца, если есть) —
+/// построение отрезков, кадр покоя и прокрутки, память. Нет файла —
+/// строка `skipped`.
 #[test]
 #[ignore = "measurement: cargo xtask measure ui_frame_cost"]
-fn hex_pane_of_a_big_function() {
-    let mut app = app_with_big_function();
-    let rows: usize = match app.view.current_snapshot() {
-        Some(LoadState::Ready(s)) => s
-            .hex_rows
-            .iter()
-            .map(|r| std::mem::size_of_val(r) + r.hex.capacity() + r.ascii.capacity())
-            .sum(),
-        _ => 0,
-    };
-    let (idle, scroll, bytes) = pane_frames(&mut app, paint_hex);
-    println!(
-        "FRAME_COST (29) fn_bytes={BIG_FN_BYTES} snapshot_hex_bytes={rows} idle_frame_ms={idle:.3} scroll_frame_ms={scroll:.3} galley_bytes={bytes}"
+fn hex_pane_of_a_big_image() {
+    let dump = std::env::var_os("VECTRE_FRAME_COST_DUMP").map_or_else(
+        || std::path::PathBuf::from(r"F:\Games\AdenLand\system-aden.land\LOG\child_overlay.dmp"),
+        std::path::PathBuf::from,
     );
+    let mshtml = std::path::PathBuf::from(r"C:\Windows\System32\mshtml.dll");
+    for (label, path) in [("mshtml.dll", mshtml), ("dump", dump)] {
+        let Ok(image) = vect_image::Image::open_path(&path) else {
+            println!("FRAME_COST (29) {label} skipped: no {}", path.display());
+            continue;
+        };
+        let image = std::sync::Arc::new(image);
+        let t = Instant::now();
+        let src = crate::hex_pane::ImageBytes::new(std::sync::Arc::clone(&image));
+        let build = t.elapsed();
+        let ranges = src.ranges().len();
+        let mut app = app_with_big_function();
+        app.slot_images.insert(ID, image);
+        let (idle, scroll, bytes) = pane_frames(&mut app, paint_hex);
+        println!(
+            "FRAME_COST (29) image={label} ranges={ranges} ranges_build_ms={:.3} idle_frame_ms={idle:.3} scroll_frame_ms={scroll:.3} galley_bytes={bytes} snapshot_hex_bytes=0",
+            ms(build)
+        );
+    }
 }

@@ -1,5 +1,5 @@
 //! Рабочий поток: открытие образа и salsa-запросы `functions` / listing /
-//! decompile / `call_graph` / поиск.
+//! decompile / `call_gaph` / поиск.
 //!
 //! UI-поток этот модуль не зовёт синхронно — только шлёт `Job` и забирает
 //! `Msg`. После каждой `Msg` вызывается `wake`, чтобы поднять
@@ -59,8 +59,8 @@ use crate::sample_probe::SampleProbe;
 #[cfg(test)]
 use crate::view::SCRATCH_IMAGE_ID;
 use crate::view::{
-    CSpan, CfgBlock, ExportRow, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ImportRow,
-    ListingInsn, LocalTypeKind, SearchHit, StrRow, TypeRow, XrefRow, rva_of, scratch_image_id,
+    CSpan, CfgBlock, ExportRow, FunctionRow, FunctionSnapshot, ImageTab, ImportRow, ListingInsn,
+    LocalTypeKind, SearchHit, StrRow, TypeRow, XrefRow, rva_of, scratch_image_id,
 };
 pub use seeds::SeedsOutcome;
 use slots::{L2Upkeep, Slots};
@@ -4099,7 +4099,6 @@ where
     let mut listing_insns = listing_insns(listing, imports, slot.bits);
     let (listing_prev, listing_prev_name) = neighbor_listing(slot, prev_addr, imports, names);
     let (listing_next, listing_next_name) = neighbor_listing(slot, next_addr, imports, names);
-    let hex_rows = hex_rows(listing);
     report(AnalysisPhase::Cfg, Some(0.78), format!("cfg 0x{addr:X}"));
     let graph = cfg_of(&slot.db, slot.img, f);
     let cfg_entry = graph.entry().map(|id| id.index() as u32);
@@ -4124,11 +4123,17 @@ where
     attach_cfg_lines(slot, addr, listing, &cfg, &names, imports, &mut listing_insns);
     report(AnalysisPhase::Decompile, Some(0.90), format!("decompile 0x{addr:X}"));
     let printed = decompile_with_names(&slot.db, slot.img, f, Some(&names));
-    let c = decompile_text(&slot.path, slot.bits, addr, &printed);
+    let mut c = decompile_text(&slot.path, slot.bits, addr, &printed);
+    let c_header_lines = 1;
+    // RV-H H7: предел печати — текст режется по строке, спаны за срезом
+    // отбрасываются (строка тела `line` 1-based, за баннером).
+    let c_truncated = crate::c_view::truncate_c(&mut c, crate::c_view::C_PRINT_MAX_BYTES);
+    let shown_body = c_truncated.map(|t| t.shown_lines.saturating_sub(c_header_lines));
     let spans = printed
         .value
         .spans
         .iter()
+        .filter(|s| shown_body.is_none_or(|n| s.line <= n))
         .map(|s| CSpan { line: s.line, addrs: s.addrs.clone() })
         .collect();
     report(AnalysisPhase::Xrefs, Some(0.96), format!("xrefs 0x{addr:X}"));
@@ -4137,7 +4142,6 @@ where
         xref_rows(graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);
     let xrefs_to =
         xref_rows(graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);
-    let c_header_lines = 1;
     Ok(FunctionSnapshot {
         listing: listing_text,
         listing_insns,
@@ -4148,8 +4152,8 @@ where
         light: false,
         c,
         c_header_lines,
+        c_truncated,
         spans,
-        hex_rows,
         cfg,
         cfg_entry,
         xrefs_from,
@@ -4157,6 +4161,8 @@ where
         suspicious_kinds,
         // Ставит `Job::Snapshot` (версия имён `names`).
         names_version: 0,
+        // Ставит `ViewState::set_snapshot`.
+        seq: 0,
     })
 }
 
@@ -4342,46 +4348,6 @@ fn search_of(
     let hits = search_db(&slot.db, slot.img, &q, options).map_err(|e| e.to_string())?;
     let image = slot.img.parsed(&slot.db);
     Ok(crate::search_window::rows_of(hits, image.base(), image.sections()))
-}
-
-fn hex_rows(listing: &Listing) -> Vec<HexRow> {
-    let mut map = BTreeMap::new();
-    for b in &listing.blocks {
-        for i in &b.insns {
-            for (k, byte) in i.bytes.iter().enumerate() {
-                map.insert(i.addr + k as u64, *byte);
-            }
-        }
-    }
-    let Some((&first, _)) = map.first_key_value() else {
-        return Vec::new();
-    };
-    let last = *map.last_key_value().map(|(k, _)| k).unwrap_or(&first);
-    let mut rows = Vec::new();
-    let mut at = first & !0xf;
-    while at <= last {
-        let mut hex = String::new();
-        let mut ascii = String::new();
-        let mut n = 0u8;
-        for i in 0..16u64 {
-            if i > 0 {
-                hex.push(' ');
-            }
-            if let Some(&b) = map.get(&(at + i)) {
-                let _ = write!(hex, "{b:02X}");
-                ascii.push(if (0x20..=0x7e).contains(&b) { char::from(b) } else { '.' });
-                n += 1;
-            } else {
-                hex.push_str("  ");
-                ascii.push(' ');
-            }
-        }
-        if n > 0 {
-            rows.push(HexRow { addr: at, n, hex, ascii });
-        }
-        at += 16;
-    }
-    rows
 }
 
 struct Catalog {
@@ -5959,8 +5925,6 @@ mod tests {
             "main calls busy: {:?}",
             snap.xrefs_from
         );
-        assert!(!snap.hex_rows.is_empty(), "hex table of busy");
-        assert!(snap.hex_rows.iter().all(|r| !r.ascii.is_empty()), "{:?}", snap.hex_rows);
     }
 
     #[test]

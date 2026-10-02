@@ -7,10 +7,9 @@ use std::time::{Duration, Instant};
 
 use crate::sample_probe::{self, SampleProbe};
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin, RichText,
-    ScrollArea, Sense, Stroke, Ui, WidgetText,
+    Align2, Color32, CornerRadius, FontId, Frame, Label, Margin, RichText, Sense, Stroke, Ui,
+    WidgetText,
 };
-use egui_extras::{Column, TableBuilder};
 use egui_tiles::{Behavior, SimplificationOptions, TileId, Tree, UiResponse};
 use vect_project::{FunctionIndex, FunctionIndexRow, ImageKind};
 
@@ -29,13 +28,11 @@ use crate::project_hub::{self, ConfirmOutcome, ExecNext, HubEnv, HubRequest, Pro
 use crate::settings::{self, Settings};
 use crate::sound::{Cue, Sound};
 use crate::status_bar::{self, StatusBar};
-use crate::theme::{
-    chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted, surface, warn,
-};
+use crate::theme::{chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted};
 use crate::tiles::{self, Pane};
 use crate::toast::ToastState;
 use crate::tools::CatalogCtx;
-use crate::view::{FunctionRow, HexRow, ImageTab, LoadState, ViewState, is_scratch};
+use crate::view::{FunctionRow, ImageTab, LoadState, ViewState, is_scratch};
 use crate::vtable::{GraphKey, ImageTables, SegmentCtx, section_has_va};
 use crate::windows::{WindowSpec, tool_window};
 use crate::worker::{Job, Msg, ProjectFileOp, SeedsOutcome, Worker};
@@ -318,6 +315,9 @@ pub struct App {
     /// Перекрёстные ссылки по адресу на образ — ответы воркера на `X` в
     /// листинге, и адреса, по которым ответ ещё в пути.
     pub(crate) xrefs: HashMap<u64, XrefCache>,
+    /// RV-H H7: разобранный образ открытого слота вкладки (`Msg::Opened`, тот
+    /// же `Arc`, что держит база, — памяти не добавляет): байты hex-панели.
+    pub(crate) slot_images: HashMap<u64, Arc<vect_image::Image>>,
     pub(crate) xrefs_requested: HashSet<(u64, u64)>,
     /// Tabs with unsaved function-index / edits.
     dirty_tabs: HashSet<u64>,
@@ -558,6 +558,7 @@ impl App {
             #[cfg(test)]
             far_section_scans: std::cell::Cell::new(0),
             xrefs: HashMap::new(),
+            slot_images: HashMap::new(),
             xrefs_requested: HashSet::new(),
             dirty_tabs: HashSet::new(),
             function_filter: String::new(),
@@ -1416,12 +1417,14 @@ impl App {
         // Empty hub / no sample: never float a lone C window (even if
         // `c_open` was left true from a previous tab). F6 / toolbar C
         // already require `current_tab()`.
-        if !self.c_open || self.view.current_tab().is_none() {
+        if !self.c_open {
             return;
         }
+        let Some(image_id) = self.view.current_tab() else {
+            return;
+        };
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut click: Option<u32> = None;
         let title = match self.view.current_row() {
             Some(row) => {
                 let name =
@@ -1430,22 +1433,78 @@ impl App {
             }
             None => locale.t(Key::PaneC).to_owned(),
         };
-        let analysis_open = self.sample_analysis_open(self.view.current_tab());
-        tool_window("vect_c_v1", &title, ICON_CODE, &mut self.c_open, C_WINDOW).show(&ctx, |ui| {
-            c_pane(ui, &self.view, locale, &mut click, analysis_open);
-        });
-        if let Some(line) = click
-            && !self.view.click_import_in_c_line(line)
-        {
-            self.select_c_line(line);
+        let mut open = true;
+        tool_window("vect_c_v1", &title, ICON_CODE, &mut open, C_WINDOW)
+            .show(&ctx, |ui| self.c_body(ui, image_id));
+        self.c_open &= open;
+    }
+
+    /// Тело панели C вкладки `image_id` (окно C, замер кадра): состояния
+    /// без снимка, текст, события за кадр.
+    pub(crate) fn c_body(&mut self, ui: &mut Ui, image_id: u64) {
+        let frame = crate::c_view::CFrame {
+            image_id,
+            view: &self.view,
+            locale: self.locale(),
+            analysis_open: self.sample_analysis_open(Some(image_id)),
+            va_bits: self.va_bits() as u8,
+            xrefs: self.xrefs.get(&image_id).unwrap_or(&crate::c_view::NO_XREFS),
+            listing_cursor: self.listing_cursor(image_id),
+        };
+        let pane = &mut self.tables.entry(image_id).or_default().c_pane;
+        if let Some(ev) = crate::c_view::show(ui, &frame, pane) {
+            self.on_c_frame(image_id, ev);
         }
     }
 
+    /// События панели C за кадр: клик по строке — переход по импорту или
+    /// подсветка её адресов в листинге (как до H7); `N` — переименование,
+    /// `;` — комментарий инструкции строки (пути листинга); переход по
+    /// имени не своей функции — к ней; `X` — перекрёстки; `Ctrl+F` — поиск.
+    pub(crate) fn on_c_frame(&mut self, image_id: u64, ev: egui_listing::ListingEvents) {
+        if let Some(index) = ev.clicked {
+            let line = u32::try_from(index).unwrap_or(u32::MAX).saturating_add(1);
+            if !self.view.click_import_in_c_line(line) {
+                self.select_c_line(line);
+            }
+        }
+        if let Some(r) = ev.symbol_renamed {
+            self.rename_from_listing(image_id, r);
+        }
+        if let Some(c) = ev.comment_edited
+            && let Some(addr) = c.address
+        {
+            let _ = self.apply_comment(image_id, addr, &c.text, false);
+        }
+        if let Some(t) = ev.follow_failed {
+            self.follow_from_c(image_id, crate::listing_pane::link_addr(t));
+        }
+        if let Some(addr) = ev.xrefs_shown {
+            self.request_xrefs(image_id, addr);
+        }
+        if ev.find_requested {
+            self.search_open = true;
+        }
+    }
+
+    /// Ссылка C ведёт за пределы текста: имя другой функции — она
+    /// выбирается и листинг встаёт на неё; данные — листинг на адрес.
+    fn follow_from_c(&mut self, image_id: u64, addr: u64) {
+        if let Some(rva) = self.view.row_at_addr(image_id, addr).map(|r| r.rva) {
+            let _ = self.view.select_function(rva);
+        }
+        self.listing_goto(addr);
+    }
+
     /// Клик по строке C: подсветка листинга — адреса её спанов, курсор
-    /// листинга — на первый из них.
+    /// листинга — на первый из них. Сама строка C от этого не прыгает:
+    /// курсор листинга, пришедший с этого клика, панель C не подводит.
     fn select_c_line(&mut self, line: u32) {
         let addrs = self.view.select_c_line(line);
         if let Some(first) = addrs.iter().copied().min() {
+            if let Some(id) = self.view.current_tab() {
+                self.tables.entry(id).or_default().c_pane.skip = Some(first);
+            }
             self.listing_goto(first);
         }
     }
@@ -1455,23 +1514,68 @@ impl App {
             return;
         }
         let ctx = ui.ctx().clone();
+        let mut open = true;
+        let title = self.locale().t(Key::PaneHex);
+        tool_window("vect_hex_v1", title, ICON_TAG, &mut open, HEX_WINDOW)
+            .show(&ctx, |ui| self.hex_body(ui));
+        self.hex_open &= open;
+    }
+
+    /// Тело hex-панели текущей вкладки (окно Hex, замер кадра): байты
+    /// образа открытого слота, курсор листинга — курсор hex; клик по
+    /// байту, переход hex (`Ctrl+G`, история, поиск) и Enter — листинг на
+    /// адрес; шаги курсора клавиатурой листинг не ведут.
+    pub(crate) fn hex_body(&mut self, ui: &mut Ui) {
         let locale = self.locale();
-        let mut click: Option<u64> = None;
-        let analysis_open = self.sample_analysis_open(self.view.current_tab());
-        tool_window(
-            "vect_hex_v1",
-            locale.t(Key::PaneHex),
-            ICON_TAG,
-            &mut self.hex_open,
-            HEX_WINDOW,
-        )
-        .show(&ctx, |ui| {
-            hex_pane(ui, &self.view, locale, &mut click, analysis_open);
-        });
-        if let Some(addr) = click {
+        let image_id = self.view.current_tab();
+        let image = image_id.and_then(|id| self.slot_images.get(&id).cloned());
+        let (Some(id), Some(image)) = (image_id, image) else {
+            let key = if self.sample_analysis_open(image_id) {
+                Key::StateComputing
+            } else {
+                Key::SampleLockedHint
+            };
+            ui.label(RichText::new(locale.t(key)).color(muted()));
+            return;
+        };
+        let cfg = crate::hex_pane::config(self.va_bits() as u8, locale);
+        let cursor = self.listing_cursor(id);
+        let insn_len = cursor.map_or(1, |a| self.insn_len_at(id, a));
+        let functions: &[FunctionRow] = match self.view.functions_of(id) {
+            Some(LoadState::Ready(rows)) => rows,
+            _ => &[],
+        };
+        let names = crate::hex_pane::HexNames {
+            functions,
+            data_names: self.view.data_names_of(id),
+            names_version: self.view.names_version(id),
+        };
+        let pane = &mut self.tables.entry(id).or_default().hex;
+        pane.ensure(&image);
+        pane.follow_listing(cursor, insn_len);
+        let Some(ev) = crate::hex_pane::show(ui, id, pane, &cfg, &names) else {
+            return;
+        };
+        let clicked = ui.input(|i| i.pointer.any_click());
+        let target = ev.navigated.or(ev.activated).or(ev.cursor_moved.filter(|_| clicked));
+        if let Some(addr) = target {
             self.view.select_listing(addr);
             self.listing_goto(addr);
         }
+    }
+
+    /// Длина инструкции (строки листинга) по адресу — связанный диапазон
+    /// hex; строки ещё нет — один байт.
+    fn insn_len_at(&self, image_id: u64, addr: u64) -> u64 {
+        let Some(doc) = self.docs.get(&image_id) else {
+            return 1;
+        };
+        let len = doc
+            .line_of_addr(addr)
+            .and_then(|i| doc.line(i))
+            .filter(|l| l.address == Some(addr))
+            .map_or(1, |l| l.bytes.len() as u64);
+        len.max(1)
     }
 
     /// Окно Перекрёстки: Flow-граф на `egui-graph`. Центр — текущая
@@ -3432,9 +3536,7 @@ impl App {
             view: &self.view,
             locale,
             analysis_open,
-            click_c_line: None,
             click_graph: None,
-            click_hex: None,
             show_pane_header,
             image_id,
             doc: image_id.and_then(|id| self.docs.get(&id)),
@@ -3451,9 +3553,7 @@ impl App {
             listing_out: None,
         };
         self.tiles.ui(&mut behavior, ui);
-        let click_c = behavior.click_c_line;
         let click_g = behavior.click_graph;
-        let click_h = behavior.click_hex;
         let listing_out = behavior.listing_out.take();
         drop(behavior);
         if let Some(id) = image_id
@@ -3465,18 +3565,9 @@ impl App {
             ui.ctx().request_repaint_after(at.saturating_duration_since(Instant::now()));
         }
         self.note_tiles_change(ui);
-        if let Some(line) = click_c
-            && !self.view.click_import_in_c_line(line)
-        {
-            self.select_c_line(line);
-        }
         if let Some(start) = click_g {
             self.view.select_graph_block(start);
             self.listing_goto(start);
-        }
-        if let Some(addr) = click_h {
-            self.view.select_listing(addr);
-            self.listing_goto(addr);
         }
     }
 
@@ -4159,6 +4250,10 @@ impl App {
                 }
             }
             Msg::Opened { image_id, bits, base, entry, dump_meta, facts, source, image, key } => {
+                match &image {
+                    Some(image) => self.slot_images.insert(image_id, Arc::clone(image)),
+                    None => self.slot_images.remove(&image_id),
+                };
                 // MG-3: образ слота и ключ `imgN` — вкладка видна агенту.
                 self.note_agent_slot(image_id, image, key);
                 // RV-H H4 (16): слот открыт заново — «image is not loaded» и
@@ -4808,6 +4903,7 @@ impl App {
         self.doc_requested.retain(|(img, _)| *img != image_id);
         self.chunk_failures.retain(|(img, _), _| *img != image_id);
         self.xrefs.remove(&image_id);
+        self.slot_images.remove(&image_id);
         self.xrefs_requested.retain(|(img, _)| *img != image_id);
         self.string_xrefs_requested.retain(|(img, _)| *img != image_id);
         self.dirty_tabs.remove(&image_id);
@@ -5288,9 +5384,7 @@ struct PaneBehavior<'a> {
     view: &'a ViewState,
     locale: Locale,
     analysis_open: bool,
-    click_c_line: Option<u32>,
     click_graph: Option<u64>,
-    click_hex: Option<u64>,
     /// Tab / || drag chrome — hidden when the dock is a single Listing leaf.
     show_pane_header: bool,
     /// Текущий образ: его документ листинга, функции (имена для `Ctrl+G`),
@@ -5366,12 +5460,12 @@ impl Behavior<Pane> for PaneBehavior<'_> {
             UiResponse::None
         };
         match *pane {
-            Pane::C => {
-                // Без своей обводки: внутри рамки блока контента она удваивала
-                // бы линию на каждом общем ребре (Листинг/Граф/Hex её не рисуют).
-                Frame::new().fill(ground()).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
-                    c_pane(ui, self.view, self.locale, &mut self.click_c_line, self.analysis_open)
-                });
+            // RV-H H7: C и Hex — инструментальные окна (`show_c` / `show_hex`); в
+            // док их не вставляет ничто, а раскладка с ними мигрирует при
+            // загрузке (`tiles::load`). Здесь — только подпись.
+            Pane::C | Pane::Hex => {
+                let key = if *pane == Pane::C { Key::PaneC } else { Key::PaneHex };
+                ui.label(RichText::new(self.locale.t(key)).color(muted()));
             }
             Pane::Listing => {
                 Frame::new().inner_margin(Margin::symmetric(0, 0)).show(ui, |ui| {
@@ -5417,11 +5511,6 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                         self.cfg_config.as_deref_mut(),
                         self.cfg_graph_cache.as_deref_mut(),
                     )
-                });
-            }
-            Pane::Hex => {
-                Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                    hex_pane(ui, self.view, self.locale, &mut self.click_hex, self.analysis_open)
                 });
             }
         }
@@ -5536,162 +5625,6 @@ fn pane_drag_header(ui: &mut Ui, title: &str) -> UiResponse {
     if response.drag_started() { UiResponse::DragStarted } else { UiResponse::None }
 }
 
-fn hex_pane(
-    ui: &mut Ui,
-    view: &ViewState,
-    loc: Locale,
-    click: &mut Option<u64>,
-    analysis_open: bool,
-) {
-    match view.current_snapshot() {
-        None if !analysis_open => {
-            ui.label(RichText::new(loc.t(Key::SampleLockedHint)).color(muted()));
-        }
-        None | Some(LoadState::Loading) => {
-            ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
-        }
-        // Light-снимок автоанализа — только статус (L1), без представления:
-        // полный снимок уже запрошен кликом.
-        Some(LoadState::Ready(snap)) if snap.light => {
-            ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
-        }
-        Some(LoadState::Failed(err)) => {
-            ui.label(RichText::new(err).color(danger()));
-        }
-        Some(LoadState::Ready(snap)) if snap.hex_rows.is_empty() => {
-            ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                ui.monospace(RichText::new(&snap.listing).size(12.0).color(ink_dim()));
-            });
-        }
-        Some(LoadState::Ready(snap)) => {
-            let highlighted = view.highlighted_listing_addrs();
-            let rows = &snap.hex_rows;
-            crate::vtable::table_style(ui);
-            TableBuilder::new(ui)
-                .id_salt("hex")
-                .striped(false)
-                .sense(Sense::click())
-                .cell_layout(Layout::left_to_right(Align::Center))
-                .column(Column::auto().at_least(108.0).resizable(true))
-                .column(Column::auto().at_least(220.0).resizable(true))
-                .column(Column::remainder().clip(true))
-                .header(crate::vtable::HEADER_H, |mut header| {
-                    header.col(|ui| {
-                        ui.label(RichText::new(loc.t(Key::ColAddr)).size(10.0).color(muted()));
-                    });
-                    header.col(|ui| {
-                        ui.label(RichText::new(loc.t(Key::ColHex)).size(10.0).color(muted()));
-                    });
-                    header.col(|ui| {
-                        ui.label(RichText::new(loc.t(Key::ColAscii)).size(10.0).color(muted()));
-                    });
-                })
-                .body(|body| {
-                    body.rows(crate::vtable::ROW_H, rows.len(), |mut row| {
-                        let hex = &rows[row.index()];
-                        let on = hex_row_on(hex, highlighted);
-                        row.set_selected(on);
-                        let mut glyph_hit = false;
-                        row.col(|ui| {
-                            glyph_hit |= listing_cell(
-                                ui,
-                                &format!("{:#018x}", hex.addr),
-                                if on { warn() } else { ink_dim() },
-                            );
-                        });
-                        row.col(|ui| {
-                            glyph_hit |=
-                                listing_cell(ui, &hex.hex, if on { ink() } else { muted() });
-                        });
-                        row.col(|ui| {
-                            glyph_hit |=
-                                listing_cell(ui, &hex.ascii, if on { ink() } else { ink_dim() });
-                        });
-                        if glyph_hit || row.response().clicked() {
-                            *click = Some(hex.addr);
-                        }
-                    });
-                });
-        }
-    }
-}
-
-fn hex_row_on(row: &HexRow, addrs: &[u64]) -> bool {
-    addrs.iter().any(|a| *a >= row.addr && *a < row.addr.saturating_add(16))
-}
-
-fn c_pane(
-    ui: &mut Ui,
-    view: &ViewState,
-    loc: Locale,
-    click: &mut Option<u32>,
-    analysis_open: bool,
-) {
-    match view.current_snapshot() {
-        None if !analysis_open => {
-            ui.label(RichText::new(loc.t(Key::SampleLockedHint)).color(muted()));
-        }
-        None | Some(LoadState::Loading) => {
-            ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
-        }
-        Some(LoadState::Failed(err)) => {
-            ui.label(RichText::new(err).color(danger()));
-        }
-        Some(LoadState::Ready(snap)) => {
-            // UI shows body only — drop printer banner like
-            // `path: 32-bit, decompile of 0x… (complete)`.
-            let body = c_body_only(snap.c.as_str(), snap.c_header_lines);
-            let theme =
-                egui_extras::syntax_highlighting::CodeTheme::from_memory(ui.ctx(), ui.style());
-            Frame::new()
-                .fill(surface())
-                .stroke(Stroke::new(1.0, hair()))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
-                    // Scroll while LMB-dragging a selection (egui otherwise eats the wheel).
-                    let primary_down = ui.input(|i| i.pointer.primary_down());
-                    if primary_down {
-                        let delta = ui.input(|i| i.smooth_scroll_delta);
-                        if delta != egui::Vec2::ZERO {
-                            ui.scroll_with_delta(delta);
-                        }
-                    }
-                    ScrollArea::both()
-                        .id_salt("vect_c_code_view")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let resp = egui_extras::syntax_highlighting::code_view_ui(
-                                ui, &theme, body, "c",
-                            );
-                            if resp.clicked()
-                                && let Some(pos) = resp.interact_pointer_pos()
-                            {
-                                let row_h =
-                                    ui.text_style_height(&egui::TextStyle::Monospace).max(1.0);
-                                let displayed =
-                                    ((pos.y - resp.rect.top()) / row_h).floor().max(0.0) as usize;
-                                // Body-only view: display row 0 → body line 1.
-                                *click = Some(displayed as u32 + 1);
-                            }
-                        });
-                });
-        }
-    }
-}
-
-/// Skip the vect-print banner lines (`path: N-bit, decompile of …`).
-fn c_body_only(c: &str, header_lines: u32) -> &str {
-    let mut rest = c;
-    for _ in 0..header_lines {
-        match rest.find('\n') {
-            Some(i) => rest = &rest[i + 1..],
-            None => return "",
-        }
-    }
-    rest
-}
-
 /// Панель CFG на `egui-graph`: тулбар с чекбоксами (миникарта / пульс
 /// / T·F / направление / рёбра / статистика) + сам граф. Раскладка
 /// Sugiyama + ортогональный роутинг рёбер, LOD, миникарта. Клик по
@@ -5780,14 +5713,6 @@ fn cfg_graph_pane(
     }
 }
 
-fn clickable_label(text: impl Into<WidgetText>) -> Label {
-    Label::new(text).sense(Sense::click()).selectable(false)
-}
-
-fn listing_cell(ui: &mut Ui, text: &str, color: Color32) -> bool {
-    ui.add(clickable_label(RichText::new(text).monospace().size(11.5).color(color))).clicked()
-}
-
 /// Строка состояния внутри блока («поиск функций…», имя файла, ошибка,
 /// «пусто»): одна строка с отступом от рамки, длинное — обрезается, не
 /// переносится.
@@ -5809,15 +5734,6 @@ fn loading_line(detail: &str) -> &str {
         return name;
     }
     detail
-}
-
-/// Maps a 0-based displayed row (when the decompile banner is still
-/// on screen) to a 1-based body line. The production C view is
-/// body-only (`c_body_only` + `displayed + 1`), so this is test-only.
-#[cfg(test)]
-fn displayed_to_body_line(index: usize, header_lines: u32) -> Option<u32> {
-    let displayed = u32::try_from(index).ok()?.saturating_add(1);
-    displayed.checked_sub(header_lines).filter(|&line| line >= 1)
 }
 
 /// Образ, о котором сообщение воркера, — для сообщений, создающих или
@@ -6029,6 +5945,10 @@ mod live_seeds_test;
 #[cfg(test)]
 #[path = "app_frame_cost.rs"]
 mod frame_cost;
+
+#[cfg(test)]
+#[path = "app_panes_test.rs"]
+mod panes_test;
 
 #[path = "app_agent.rs"]
 mod agent;
@@ -9452,33 +9372,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn displayed_to_body_line_skips_decompile_header() {
-        assert_eq!(displayed_to_body_line(0, 0), Some(1));
-        assert_eq!(displayed_to_body_line(2, 0), Some(3));
-        assert_eq!(displayed_to_body_line(0, 1), None);
-        assert_eq!(displayed_to_body_line(1, 1), Some(1));
-        assert_eq!(displayed_to_body_line(3, 1), Some(3));
-    }
-
     fn run_ui(ctx: &egui::Context, input: egui::RawInput, add: impl FnMut(&mut Ui)) {
         ctx.run_ui(input, add).drop_without_applying_deltas();
-    }
-
-    #[test]
-    fn pointer_click_c_line_three_calls_select_c_line() {
-        assert_eq!(displayed_to_body_line(0, 1), None);
-        assert_eq!(displayed_to_body_line(1, 1), Some(1));
-        assert_eq!(displayed_to_body_line(3, 1), Some(3));
-        let code = "uint32_t sub_401000(void) {\n  return 0;\n}\n";
-        let ctx = egui::Context::default();
-        egui_extras::syntax_highlighting::CodeTheme::dark(12.0).store_in_memory(&ctx);
-        run_ui(&ctx, egui::RawInput::default(), |ui| {
-            let theme =
-                egui_extras::syntax_highlighting::CodeTheme::from_memory(ui.ctx(), ui.style());
-            let resp = egui_extras::syntax_highlighting::code_view_ui(ui, &theme, code, "c");
-            assert!(resp.rect.width() > 0.0);
-        });
     }
 
     // --- B9b «Make function here» ------------------------------------------

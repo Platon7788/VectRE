@@ -25,13 +25,14 @@ fn palette() -> &'static ThemePalette {
 }
 
 #[must_use]
-pub fn ground() -> Color32 {
-    NXT_DARK.ground.to_color32()
+#[cfg(test)]
+fn surface() -> Color32 {
+    NXT_DARK.surface.to_color32()
 }
 
 #[must_use]
-pub fn surface() -> Color32 {
-    NXT_DARK.surface.to_color32()
+pub fn ground() -> Color32 {
+    NXT_DARK.ground.to_color32()
 }
 
 /// Полоса каркаса (титлбар/статус-бар/шапки таблиц/sticky-заголовок): тон
@@ -140,6 +141,13 @@ pub fn listing_theme() -> egui_listing::ListingTheme {
     t.hover = hover_soft();
     t.font_family = egui::FontFamily::Monospace;
     t
+}
+
+/// RV-H H7: тема `egui-hex` — мост палитры Night Rider; шрифт ячеек —
+/// моноширинный шрифт приложения, как у листинга.
+#[must_use]
+pub fn hex_theme() -> egui_hex::HexTheme {
+    egui_theme_kit::widgets::hex_theme(palette())
 }
 
 /// Тема полосы вкладок `egui-tabs` из палитры Night Rider с одним
