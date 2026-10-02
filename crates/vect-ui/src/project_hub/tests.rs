@@ -1,6 +1,10 @@
 use super::actions::remove_selected;
 use super::confirm_dialog::deleted_samples_line;
+use super::model::Src;
+use super::model::path_key;
+use super::panes::tree_columns;
 use super::*;
+use egui::{Rect, Vec2};
 
 fn frame(ctx: &egui::Context, state: &mut ProjectModalState, env: &HubEnv<'_>) -> HubRequest {
     let mut req = HubRequest::None;
