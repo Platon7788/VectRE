@@ -5045,6 +5045,9 @@ impl App {
     /// Пауза одного образа не завершает его автоанализ: полоса и очередь
     /// остаются, а продолжение сразу заполняет окно in-flight.
     fn set_autoanalyze_paused(&mut self, image_id: u64, paused: bool) {
+        if let Some(strip) = self.image_analysis.get_mut(&image_id) {
+            strip.set_paused(paused);
+        }
         if let Some(state) = self.autoanalyze.get_mut(&image_id) {
             state.paused = paused;
             if let Some(run) = &mut state.run {
@@ -8421,6 +8424,43 @@ mod tests {
         app.rename.as_mut().unwrap().text = "   ".into();
         app.commit_rename();
         assert_eq!(app.view.current_row().unwrap().name, "parse_header", "empty name is a no-op");
+    }
+
+    /// RV-H H4 (19): полоса автоанализа на паузе не просит перерисовку
+    /// (прежде — 10 Гц всё время паузы); идущий автоанализ — к смене
+    /// секунды в подписи, не 10 Гц; продолжение — снова.
+    #[test]
+    fn a_paused_autoanalyze_strip_does_not_repaint() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let id = crate::SCRATCH_IMAGE_ID;
+        app.analysis_unlocked.insert(id);
+        app.view.add_scratch(scratch_tab("pause.exe"));
+        app.view.set_functions(id, six_rows(), None);
+        app.enqueue_autoanalyze(id);
+        let ctx = egui::Context::default();
+        let delay = |app: &mut App| {
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| app.paint_ida_strip(ui));
+            let d = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            let texts = painted_texts(&out.shapes);
+            out.drop_without_applying_deltas();
+            (d, texts)
+        };
+        // egui просит пару кадров на старте — смотрим установившийся.
+        let mut running = Duration::ZERO;
+        for _ in 0..3 {
+            running = delay(&mut app).0;
+        }
+        assert!(running > Duration::ZERO && running <= Duration::from_secs(1), "{running:?}");
+        app.set_autoanalyze_paused(id, true);
+        let _ = delay(&mut app);
+        let (paused, texts) = delay(&mut app);
+        assert_eq!(paused, Duration::MAX, "no repaint while paused");
+        assert!(texts.iter().any(|t| t.contains("пауз") || t.contains("paused")), "{texts:?}");
+        app.set_autoanalyze_paused(id, false);
+        let _ = delay(&mut app);
+        let (resumed, _) = delay(&mut app);
+        assert!(resumed <= Duration::from_secs(1), "{resumed:?}");
     }
 
     #[test]

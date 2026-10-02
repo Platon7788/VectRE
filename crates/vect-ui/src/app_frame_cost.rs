@@ -306,6 +306,8 @@ fn paused_autoanalyze_repaint() {
         out.drop_without_applying_deltas();
         d
     };
+    // egui просит пару кадров на старте — смотрим установившийся.
+    let _ = delay(&mut app);
     let _ = delay(&mut app);
     let running = delay(&mut app);
     app.set_autoanalyze_paused(ID, true);

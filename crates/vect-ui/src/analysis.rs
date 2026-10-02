@@ -95,6 +95,9 @@ pub struct ActiveAnalysis {
     pub frac: f32,
     pub detail: String,
     pub started: Instant,
+    /// RV-H H4 (19): автоанализ на паузе — полоса стоит: ни секунд в
+    /// подписи, ни перерисовки (прежде пауза держала 10 Гц).
+    pub paused: bool,
 }
 
 #[derive(Debug)]
@@ -145,8 +148,19 @@ impl AnalysisState {
             frac: phase.hint_frac(),
             detail,
             started: Instant::now(),
+            paused: false,
         });
         // Progress is shown on the IDA-like strip under sample tabs (no HUD).
+    }
+
+    /// Пауза автоанализа: только если полоса сейчас про него (снимки), а не
+    /// про загрузку функций или поиск того же образа.
+    pub fn set_paused(&mut self, paused: bool) {
+        if let Some(cur) = self.current.as_mut()
+            && matches!(cur.task, AnalysisTask::Snapshot { .. })
+        {
+            cur.paused = paused;
+        }
     }
 
     pub fn update_phase(
@@ -494,8 +508,20 @@ fn paint_busy_pipeline(
     let Some(cur) = state.current.as_ref() else {
         return;
     };
-    // Pulse at ~10 Hz — unrestricted request_repaint() held ~30 FPS for the whole AA run.
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    // RV-H H4 (19): на паузе полоса стоит — перерисовки не просим. Ход
+    // автоанализа двигают его ответы (каждый будит UI), а подписи нужна
+    // только смена секунды; пульсу фаз открытия — ~10 Гц (прежде 10 Гц
+    // всегда, и на паузе тоже).
+    let snapshots = matches!(cur.task, AnalysisTask::Snapshot { .. });
+    if !cur.paused {
+        let after = if snapshots {
+            let into = cur.started.elapsed().as_millis() % 1000;
+            std::time::Duration::from_millis((1000 - into) as u64)
+        } else {
+            std::time::Duration::from_millis(100)
+        };
+        ui.ctx().request_repaint_after(after);
+    }
 
     // Autoanalyze is "N light snapshots", not the open/decompile pipeline.
     // Drawing phase cells here looked stuck at ~Listing forever even when the
@@ -510,7 +536,14 @@ fn paint_busy_pipeline(
         let secs = cur.started.elapsed().as_secs();
         let shown = display_detail(&cur.detail);
         let detail_bit = if shown.is_empty() { String::new() } else { format!(" · {shown}") };
-        let label = if secs < 1 {
+        let label = if cur.paused {
+            format!(
+                "{} · {}{detail_bit} · {}",
+                locale.t(Key::AnalysisBusy),
+                locale.t(cur.phase.key()),
+                locale.t(Key::AnalysisPaused)
+            )
+        } else if secs < 1 {
             format!("{} · {}{detail_bit}", locale.t(Key::AnalysisBusy), locale.t(cur.phase.key()))
         } else {
             format!(

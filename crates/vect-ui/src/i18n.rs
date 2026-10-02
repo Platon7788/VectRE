@@ -371,6 +371,7 @@ pub enum Key {
     ColStart,
     AnalysisBusy,
     AnalysisIdle,
+    AnalysisPaused,
     AnalysisPhaseReading,
     AnalysisPhaseParsing,
     AnalysisPhaseFunctions,
@@ -852,6 +853,7 @@ impl Key {
         Self::ColStart,
         Self::AnalysisBusy,
         Self::AnalysisIdle,
+        Self::AnalysisPaused,
         Self::AnalysisPhaseReading,
         Self::AnalysisPhaseParsing,
         Self::AnalysisPhaseFunctions,
@@ -1464,6 +1466,7 @@ impl Key {
             Self::ColStart => ("Старт", "Start"),
             Self::AnalysisBusy => ("Анализ", "Analyzing"),
             Self::AnalysisIdle => ("Нет активного анализа", "No analysis running"),
+            Self::AnalysisPaused => ("на паузе", "paused"),
             Self::AnalysisPhaseReading => ("Чтение", "Reading"),
             Self::AnalysisPhaseParsing => ("Разбор", "Parsing"),
             Self::AnalysisPhaseFunctions => ("Функции", "Functions"),
@@ -1784,7 +1787,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 427);
+        assert_eq!(Key::ALL.len(), 428);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
