@@ -5989,7 +5989,6 @@ mod frame_cost;
 #[cfg(test)]
 mod panes_test;
 
-#[path = "app_agent.rs"]
 mod agent;
 
 mod aa_start;

@@ -45,9 +45,7 @@ const PLAN: &str = "docs/superpowers/plans/2026-10-02-split.md";
 /// превращает их в обычные `mod` и опустошает список; новых сюда не
 /// добавлять. Запись, которой больше нет в дереве, — ошибка (список только
 /// сокращается).
-const PATH_GRANDFATHERED: &[(&str, &str)] = &[
-    ("crates/vect-ui/src/app.rs", "app_agent.rs"),
-];
+const PATH_GRANDFATHERED: &[(&str, &str)] = &[];
 
 /// Нарушение правила размера.
 #[derive(Debug, Clone, PartialEq, Eq)]
