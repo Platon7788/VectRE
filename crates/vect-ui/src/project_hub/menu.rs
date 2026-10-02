@@ -14,10 +14,9 @@ use super::actions::remove_selected;
 use super::actions::start_rename;
 use super::actions::tree_items;
 use super::model::same_path;
+use super::panes::tree_targets;
 use super::rows::TreeWhat;
-use super::{
-    Focus, HubEnv, HubRequest, Pane, ProjectModalState, Target, focus_of, model, tree_targets,
-};
+use super::{Focus, HubEnv, HubRequest, Pane, ProjectModalState, Target, focus_of, model};
 use crate::i18n::{Key, Locale};
 
 /// Команда контекстного меню.

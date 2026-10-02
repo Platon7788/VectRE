@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use egui_vtree::NodeId;
 
 use super::model::{Op, Plan, Reject, Src, path_key, same_path};
+use super::panes::tree_targets;
 use super::rows::TreeWhat;
 use super::{
     DLG_ADD_FREE, DLG_ADD_TO_PROJECT, DLG_OPEN, Focus, HubEnv, HubRequest, Item, Menu, Pane,
     ProjectModalState, Status, Target, dnd, focus_of, model, rows, stage_deletes_after_read,
-    tree_targets,
 };
 use crate::i18n::{Key, Locale};
 use crate::settings::model::Settings;

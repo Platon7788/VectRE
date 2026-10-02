@@ -1,3 +1,4 @@
+use super::actions::remove_selected;
 use super::confirm_dialog::deleted_samples_line;
 use super::*;
 
