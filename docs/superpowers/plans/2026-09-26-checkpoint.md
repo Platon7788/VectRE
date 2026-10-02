@@ -2204,3 +2204,76 @@ size` / `split-verify` в «Build & test»; `AGENTS.md` — раздел «Ра�
 check` — fmt, clippy, clippy-shipped, tests, tests-db, tests-lift,
 tests-mcp, tests-cli, deny — все PASS. **Дальше:** влить `stage-split-0`;
 затем SPLIT-1 (`app.rs`, `app_agent.rs`, `out_of_ssa_tests.rs`).
+
+## SPLIT-1 — `app.rs` и `app_agent.rs` поделены (сделано 2026-10-02, ветка `stage-split-1`, не влита)
+
+База — `master` `15e5c92` (SPLIT-0 влит). Перезамер: `app.rs` 9596,
+`app_agent.rs` 1216, `out_of_ssa_tests.rs` 441; H7 (`c_view.rs`,
+`hex_pane.rs`, `app_panes_test.rs`), UIFIX-1 (`app/aa_start.rs`,
+`app/tests/uifix.rs`) и F27 уже внутри — их методы разложены по темам
+(`c_body`/`on_c_frame`/`follow_from_c`/`hex_body`/`insn_len_at` →
+`tool_windows.rs`, кнопка автоанализа осталась в `aa_start.rs`). Таблица
+файлов и отличия от карты — план, «SPLIT-1 — итог». Корень `app.rs` — 768
+строк, самый большой ребёнок — `messages.rs` 703 (один `match`
+`handle_msg`), остальные ≤ 641.
+
+**Как:** перенос скриптом по границам элементов (`fn` / `impl` /
+верхнеуровневые элементы с их доками и атрибутами), один дочерний файл на
+коммит; `use` — копия импортов корня с вычисткой неиспользуемых (`cargo
+fix`), `pub(super)` — только по ошибкам E0624/E0603. Поля не открыты ни
+одно (P3): поэтому `harness_api.rs` лёг в `app/agent/` (читает приватные
+поля `AgentSide`/`AgentTab`), а структура `PaneBehavior` осталась в корне.
+Уровнем глубже пяти методам агента `pub(super)` не хватает —
+`pub(in crate::app)`.
+
+**Проверки:**
+1. `cargo xtask split-verify --base 15e5c92`: `vect-decomp` — identical
+   1283, остальное пусто; `vect-ui` — identical 3750, видимость: 105 ×
+   private → `pub(super)`, 5 × `pub(super)` → `pub(in crate::app)`; 31
+   новый `//!`; added/removed — одна пара, тест
+   `va_bits_before_the_probe_scans_the_sections_once_per_list`: rustfmt
+   после снятия отступа убрал скобки тела замыкания `|i| { section(…) }`
+   (строка влезла в 100 символов). С возвращёнными скобками — identical
+   3751, added/removed пусты.
+2. `cargo check --workspace --all-targets` — PASS.
+3. Списки тестов до (`15e5c92`) / после по именам листьев: `vect-ui
+   --features test-harness` 680 = 680, `--ignored` 23 = 23; `vect-decomp`
+   233 = 233. `cargo test -p vect-ui --lib app::cpu_cost -- --list
+   --ignored` — 1 тест, `app::frame_cost` — 10 (фильтры MEASURE живы).
+4. `cargo test -p vect-ui --features test-harness` (lib 593 + интеграционные)
+   и `cargo test -p vect-decomp` — PASS; `cargo clippy --workspace
+   --all-targets -- -D warnings` — PASS; `cargo fmt --check` — PASS;
+   `RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps -p vect-ui` — PASS (после
+   `1cda525`, см. ниже).
+5. `cargo xtask gates gui_mirror_test mirror_test` — PASS (10 + 5), `git
+   status` после — чист (записанные метрики не тронуты).
+6. `cargo xtask check` — fmt, clippy, clippy-shipped, tests, tests-db,
+   tests-lift, tests-mcp, tests-cli, deny — все PASS (сторож размера с
+   пустым `PATH_GRANDFATHERED` — в шаге tests).
+
+**Находки (отдельными коммитами после переносов):**
+- `RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps -p vect-ui` падал уже на
+  `master`: 15 ссылок публичных доков на приватные элементы (`lib.rs`,
+  `listing_doc.rs`, `view.rs`, `vtable.rs`) и битая `[known_lines]`.
+  Крейт — приложение, ссылки на приватное намеренны:
+  `#![allow(rustdoc::private_intra_doc_links)]` в `lib.rs`,
+  `known_lines` → `Self::known_lines` (`1cda525`).
+- Доки перенесённого кода ссылались на имена, чей импорт ушёл в соседний
+  файл (видно с `--document-private-items`): `#[cfg(doc)]`-импорты рядом
+  (`1cda525`).
+- Ссылки на старые имена файлов в доках и комментариях (`app_cpu_cost.rs`
+  в `docs/profiling.md`, `xtask/src/checks.rs`, `vect-perf`, `Cargo.toml`;
+  `app.rs::shapes_of` и т. п.) — `a7cfc95`.
+- Осталось (файлы следующих батчей): с `--document-private-items` 16 битых
+  ссылок на приватное в `worker.rs` (6), `listing_doc.rs` (2),
+  `line_build.rs` (2), `catalog_rows.rs` (2), `diag.rs`, `navmap.rs`,
+  `sound.rs`, `vtable.rs`, тег `<TAB>` в `strings_window.rs` и
+  `[egui_theme_night_rider::PACK]` в доке поля `App` (крейт не зависимость
+  `vect-ui`). Обычный `cargo doc` их не видит; чинить в SPLIT-2…4 вместе с
+  делением этих файлов (`worker.rs` — SPLIT-3, листинг/`view` — SPLIT-4,
+  `strings_window` — SPLIT-2; поле `App` — ближайший батч, трогающий
+  `app.rs`).
+- `target/` — 70 ГБ (> 40): `cargo clean` в конце батча.
+
+**Дальше:** влить `stage-split-1`; затем SPLIT-2 (`project_hub`,
+`strings_window`, `console`, `console_mcp`, `event_loop`).

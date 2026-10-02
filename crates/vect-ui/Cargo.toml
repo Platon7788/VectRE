@@ -117,7 +117,7 @@ reqwest = { version = "0.13", default-features = false }
 egui-test-rig.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
-# Замер цены профайлера (`app_cpu_cost.rs`, PR-6): CPU потоков пула по
+# Замер цены профайлера (`app/cpu_cost.rs`, PR-6): CPU потоков пула по
 # имени — Toolhelp + `GetThreadTimes` / `GetThreadDescription`.
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",

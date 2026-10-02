@@ -16,7 +16,7 @@
 //! Второе правило — `#[path]` (P7 плана SPLIT): в коде крейта он разрешён,
 //! только если путь выходит за каталог крейта (общая фикстура другого
 //! крейта); в `tests/` — любой (общие помощники `tests/common/`). Старые
-//! случаи внутри крейта — в [`PATH_GRANDFATHERED`], его опустошает SPLIT-1.
+//! случаи внутри крейта были в [`PATH_GRANDFATHERED`]; SPLIT-1 его опустошил.
 //!
 //! План и принципы: `docs/superpowers/plans/2026-10-02-split.md`.
 
@@ -42,18 +42,10 @@ const ALLOW_FILE: &str = "xtask/size_allow.txt";
 const PLAN: &str = "docs/superpowers/plans/2026-10-02-split.md";
 
 /// `#[path]` внутри крейта, которые были до сторожа: `(файл, путь)`. SPLIT-1
-/// превращает их в обычные `mod` и опустошает список; новых сюда не
+/// превратил их в обычные `mod` и опустошил список; новых сюда не
 /// добавлять. Запись, которой больше нет в дереве, — ошибка (список только
 /// сокращается).
-const PATH_GRANDFATHERED: &[(&str, &str)] = &[
-    ("crates/vect-decomp/src/out_of_ssa.rs", "out_of_ssa_tests.rs"),
-    ("crates/vect-ui/src/app.rs", "app_agent.rs"),
-    ("crates/vect-ui/src/app.rs", "app_autoanalyze_memory.rs"),
-    ("crates/vect-ui/src/app.rs", "app_cpu_cost.rs"),
-    ("crates/vect-ui/src/app.rs", "app_frame_cost.rs"),
-    ("crates/vect-ui/src/app.rs", "app_live_seeds_test.rs"),
-    ("crates/vect-ui/src/app.rs", "app_panes_test.rs"),
-];
+const PATH_GRANDFATHERED: &[(&str, &str)] = &[];
 
 /// Нарушение правила размера.
 #[derive(Debug, Clone, PartialEq, Eq)]

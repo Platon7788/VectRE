@@ -765,7 +765,7 @@ mod tests {
     }
 
     /// Тексты одного кадра HUD — и сразу отпустить `FullOutput` (см.
-    /// `app.rs::shapes_of`).
+    /// `app/tests.rs::shapes_of`).
     fn hud_texts(
         d: &mut Diagnostics,
         ctx: &egui::Context,

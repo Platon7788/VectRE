@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use vect_db::queries::{Function, cfg as cfg_of, functions};
 
-use super::{App, LoadState, Phase};
+use super::{App, Phase};
+use crate::view::LoadState;
 use crate::worker::{Job, Msg};
 
 /// Предел — только против зависания.

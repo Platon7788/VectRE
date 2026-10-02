@@ -177,7 +177,7 @@ mod tests {
     type Chosen = Option<(ConfirmKind, ConfirmChoice)>;
 
     /// Один кадр диалога с `events` в момент `time` (с): выбор и фигуры
-    /// кадра; `FullOutput` отпущен сразу (см. `app.rs::shapes_of`).
+    /// кадра; `FullOutput` отпущен сразу (см. `app/tests.rs::shapes_of`).
     fn frame(
         ctx: &egui::Context,
         state: &mut ConfirmState,

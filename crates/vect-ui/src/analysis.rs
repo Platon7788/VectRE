@@ -259,7 +259,7 @@ pub enum MapStatus {
     /// Producer: `FunctionSnapshot::suspicious` (Stage G — vect_deobf
     /// diagnostics in `vect_db::high`): OpaquePredicate, Flattening,
     /// VmDispatcher, IndirectUnresolved, OverlappingInstructions,
-    /// SelfModifying. See `paint_ida_strip` in `app.rs` for the
+    /// SelfModifying. See `paint_ida_strip` in `app/toolbar.rs` for the
     /// Ready → Suspicious upgrade rule.
     Suspicious,
     /// Column lies inside a section whose name matches a known packer /

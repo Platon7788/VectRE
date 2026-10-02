@@ -12,7 +12,7 @@
 //! приёма и поток символов появляются с первым открытием окна (история
 //! окна, `LiveCollector`). Обёртка аллокатора ([`ALLOC`]) без учёта — одна
 //! загрузка того же слова на выделение. Замер цены в CPU —
-//! `cargo xtask measure profiler_cpu_cost` (`app_cpu_cost.rs`).
+//! `cargo xtask measure profiler_cpu_cost` (`app/cpu_cost.rs`).
 //!
 //! **F11** открывает окно «Профайлер» и включает запись; закрытие окна её
 //! выключает и отцепляет историю от профайлера
@@ -303,8 +303,8 @@ impl Profiling {
             .collect()
     }
 
-    /// Итог записи для отчётов замеров (`app_autoanalyze_memory`,
-    /// `app_cpu_cost`): зоны, выделения учёта памяти, потери.
+    /// Итог записи для отчётов замеров (`app::autoanalyze_memory`,
+    /// `app::cpu_cost`): зоны, выделения учёта памяти, потери.
     #[cfg(test)]
     pub(crate) fn record_counts(&self) -> String {
         let (Some(live), Some(profiler)) =

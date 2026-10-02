@@ -6,3 +6,27 @@
 
 # SPLIT-0: xtask/src/ghidra.rs -> ghidra/{export,metrics,headless,report,tests}.rs
 6b4720cd75752c23157da3b9236c82764250f228
+
+# SPLIT-1: vect-ui app.rs -> app/{shell,drop,toolbar,tool_windows,panes,hub,sample,strings,listing,
+# annotations,project_io,messages,jobs,autoanalyze}.rs + app/tests/; app/agent.rs -> app/agent/*.rs;
+# import regrouping (the git mv renames keep 100% similarity and are not listed)
+db96f0f49fd6b3dfa364d59411802d0ae784530d
+581a88052fee9ca6b02cdf5dc8ee5f67f11f5e9e
+37f252645c7e6500dda3b679b1e0f517b6509559
+832f739ab0640f4140b0a215f31da9f1e8ee9c96
+25b1aad7057e9affba6d559087a6f9e003f90493
+f9132037c5d95264e438a8ff876c766d68a464e9
+727dffa3561e9eceafbce2d447dc9a58b3f16a29
+cf671acbf1a32dd5619ac51ce6c34cdcf42a6c8f
+98a1bd8106242c2392c0ccffd9f19f6777eccf6d
+01dca0fff1f1944202e3a5092c0e4612a1e86f55
+5373e00bed908f788391e5ad2f70e000fdb9d18d
+a667004337baa0df263cd875c45c1c66c97a9f11
+4175c3b210695a8bb50313a75e22fe86d6d7c6e4
+03f5310f3c8103b748a5a39b7faeadb04b3ef305
+e79e590ba55bb89ec264609e30329919d3f63b37
+1b70990dd300ddc8a3d79e35f68caa8eb12e606b
+81bff4fe772c94ed858b6d1874b4e90976731d77
+80eda7321682e9d0cbca87941efe3f972f063745
+3788a2908b3d06819a36823ff89a8bfcad2014e9
+b892760de0e31958c8fa19c4a7a9e9ccd2319e61

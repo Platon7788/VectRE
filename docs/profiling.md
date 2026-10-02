@@ -53,7 +53,7 @@ App's 20 ms polls and showed pacing, not CPU — PR-6, next section.)
 
 ### CPU cost on the UI path (PR-6)
 
-`cargo xtask measure profiler_cpu_cost` (`crates/vect-ui/src/app_cpu_cost.rs`):
+`cargo xtask measure profiler_cpu_cost` (`crates/vect-ui/src/app/cpu_cost.rs`):
 the real `App` without a window opens kernel32.dll, runs discovery and
 autoanalyze to the end (2 631 functions), then makes 100 "clicks" — select
 a function, wait for its full snapshot (decompilation) — on the first

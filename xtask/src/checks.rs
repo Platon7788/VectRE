@@ -287,7 +287,7 @@ const MEASURE: &[Step] = &[
     ),
     // PR-6: цена профайлера в CPU на пути UI — потоки пула и процесс,
     // off / зоны / учёт памяти, каждый прогон отдельным процессом
-    // (`vect-ui/src/app_cpu_cost.rs`, `docs/profiling.md`).
+    // (`vect-ui/src/app/cpu_cost.rs`, `docs/profiling.md`).
     step(
         "profiler_cpu_cost",
         &[
@@ -305,7 +305,7 @@ const MEASURE: &[Step] = &[
     // RV-H H4: цена покадровых путей UI (пачки функций, листинг дампа и
     // нулевых регионов, навигатор, счётчик «проанализировано», пауза,
     // `va_bits`) на образе размера mshtml и дампе с 20 000 регионов
-    // (`vect-ui/src/app_frame_cost.rs`).
+    // (`vect-ui/src/app/frame_cost.rs`).
     step(
         "ui_frame_cost",
         &[

@@ -110,9 +110,8 @@ How to split (plan §1):
   files (the target name stays).
 - **No `#[path]` inside a crate** — a plain `mod` in the module's
   directory. Allowed: a path leaving the crate (another crate's shared
-  fixture) and shared helpers under `tests/`. The guard refuses new ones;
-  the old ones in `vect-ui/src/app.rs` and `vect-decomp/src/out_of_ssa.rs`
-  are listed in `PATH_GRANDFATHERED` until SPLIT-1 removes them.
+  fixture) and shared helpers under `tests/`. The guard refuses new ones
+  (`PATH_GRANDFATHERED` is empty since SPLIT-1).
 - **A split is a pure move**: no logic changes, renames or «while I was
   here» fixes in the move commit (`use`, `mod`, visibility, `impl X {`
   headers and a one-line `//!` per new file are allowed; findings get

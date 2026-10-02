@@ -54,7 +54,7 @@
    1024` на `high`/`structure`/`decompile` в UI не освобождает ничего.
    Исправлено в BD-11 (ниже).
 
-`App` без окна (`vect-ui/src/app_autoanalyze_memory.rs`, `--ignored`), тот
+`App` без окна (`vect-ui/src/app/autoanalyze_memory.rs`, `--ignored`), тот
 же образ, окно автоанализа тестовой сборки — 4 задания:
 
 | | до | после |

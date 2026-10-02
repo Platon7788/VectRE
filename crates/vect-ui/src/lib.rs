@@ -9,6 +9,9 @@
 //! Not `WM_NCHITTEST`.
 
 #![deny(unsafe_code)]
+// Крейт — приложение: его доки читают разработчики (`cargo doc --document-private-items`),
+// ссылки на приватные элементы в них намеренны.
+#![allow(rustdoc::private_intra_doc_links)]
 
 mod analysis;
 mod app;
