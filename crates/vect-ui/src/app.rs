@@ -5978,19 +5978,15 @@ fn sidecar_pdb_path(image: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-#[path = "app_autoanalyze_memory.rs"]
 mod autoanalyze_memory;
 
 #[cfg(test)]
-#[path = "app_live_seeds_test.rs"]
 mod live_seeds_test;
 
 #[cfg(test)]
-#[path = "app_frame_cost.rs"]
 mod frame_cost;
 
 #[cfg(test)]
-#[path = "app_panes_test.rs"]
 mod panes_test;
 
 #[path = "app_agent.rs"]
@@ -5999,7 +5995,6 @@ mod agent;
 mod aa_start;
 
 #[cfg(all(test, windows))]
-#[path = "app_cpu_cost.rs"]
 mod cpu_cost;
 
 #[cfg(test)]

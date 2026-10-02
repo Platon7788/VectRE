@@ -2756,5 +2756,4 @@ fn bits(wi: usize, mut w: u64) -> impl Iterator<Item = usize> {
 }
 
 #[cfg(test)]
-#[path = "out_of_ssa_tests.rs"]
 mod tests;

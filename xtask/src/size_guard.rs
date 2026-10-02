@@ -46,13 +46,7 @@ const PLAN: &str = "docs/superpowers/plans/2026-10-02-split.md";
 /// добавлять. Запись, которой больше нет в дереве, — ошибка (список только
 /// сокращается).
 const PATH_GRANDFATHERED: &[(&str, &str)] = &[
-    ("crates/vect-decomp/src/out_of_ssa.rs", "out_of_ssa_tests.rs"),
     ("crates/vect-ui/src/app.rs", "app_agent.rs"),
-    ("crates/vect-ui/src/app.rs", "app_autoanalyze_memory.rs"),
-    ("crates/vect-ui/src/app.rs", "app_cpu_cost.rs"),
-    ("crates/vect-ui/src/app.rs", "app_frame_cost.rs"),
-    ("crates/vect-ui/src/app.rs", "app_live_seeds_test.rs"),
-    ("crates/vect-ui/src/app.rs", "app_panes_test.rs"),
 ];
 
 /// Нарушение правила размера.
