@@ -203,6 +203,12 @@ impl GuiHarness {
         self.run(move |app| app.harness_open(path));
     }
 
+    /// MG-7: пути второго запуска `vect-ui.exe`, принятые слушателем, —
+    /// как в цикле событий (`App::open_paths`).
+    pub fn forward(&self, paths: Vec<PathBuf>) {
+        self.run(move |app| app.open_paths(paths));
+    }
+
     /// Вкладка файла `path` (канонический путь или путь вкладки).
     pub fn tab(&self, path: &Path) -> Option<TabProbe> {
         let path = path.to_path_buf();

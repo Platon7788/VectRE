@@ -137,14 +137,24 @@ tray-icon.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    # MG-7 `single_instance/win32.rs`: дескриптор безопасности «только этот
+    # пользователь» (SDDL, SID токена, владелец канала).
+    "Win32_Security",
+    "Win32_Security_Authorization",
     # `MoveFileExW` без замены цели (`project_writer::rename_no_clobber`).
     "Win32_Storage_FileSystem",
+    # MG-7: именованный канал (`ConnectNamedPipe` — с типом OVERLAPPED),
+    # номер сессии в его имени, мьютекс-замок и токен процесса.
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 # Своя таблица вместо `workspace = true`: Win32 (`chrome/win32.rs`,
-# `event_loop.rs`, `panic_hook.rs`) требует `unsafe`, а `forbid`
+# `event_loop.rs`, `panic_hook.rs`, `single_instance/win32.rs`) требует `unsafe`, а `forbid`
 # воркспейса не снимается локальным `#[allow]`. `deny` + точечные
 # `#[allow(unsafe_code)]` у этих мест; остальное как в `[workspace.lints]`.
 [lints.rust]

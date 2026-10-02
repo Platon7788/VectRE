@@ -20,6 +20,7 @@ use crate::diag::Diagnostics;
 use crate::gpu::GpuState;
 use crate::logs::{self, LogRing, RING_CAPACITY, RingBufferLayer};
 use crate::profiling::{Options as ProfOptions, Profiling};
+use crate::single_instance::{Forwarded, Listener};
 use crate::tray::{self, Tray, TrayAction};
 
 /// Same `.ico` the Windows resource compiler embeds in the exe.
@@ -35,7 +36,7 @@ const SPLASH_HEIGHT: f64 = 360.0;
 const UNFOCUSED_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const MIN_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
-pub fn run(paths: Vec<std::path::PathBuf>) -> Result<()> {
+pub fn run(paths: Vec<std::path::PathBuf>, instance: Option<Listener>) -> Result<()> {
     crate::panic_hook::install();
     init_tracing();
     // LOG-1: версия и коммит в машинной строке; отчёты — в консоль и
@@ -44,20 +45,36 @@ pub fn run(paths: Vec<std::path::PathBuf>) -> Result<()> {
     crate::perf_log::install();
     // До окна и воркера: `VECTRE_PROF=1` пишет и их запуск.
     let profiling = Profiling::install(ProfOptions::from_env());
-    let result = run_inner(paths, profiling);
+    let result = run_inner(paths, instance, profiling);
     if let Err(e) = &result {
         report_fatal(e);
     }
     result
 }
 
-fn run_inner(paths: Vec<std::path::PathBuf>, profiling: Profiling) -> Result<()> {
+fn run_inner(
+    paths: Vec<std::path::PathBuf>,
+    mut instance: Option<Listener>,
+    profiling: Profiling,
+) -> Result<()> {
     let event_loop =
         EventLoop::<UserEvent>::with_user_event().build().context("EventLoop build")?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
-    let mut host =
-        AppHost { paths, proxy, profiling: Some(profiling), inner: None, boot_error: None };
+    // MG-7: пересылки второго запуска — событием в цикл; закрытый цикл
+    // роняет событие, и второй слышит «закрываюсь».
+    if let Some(listener) = instance.as_mut() {
+        let proxy = proxy.clone();
+        listener.serve(move |fwd| proxy.send_event(UserEvent::Forward(fwd)).is_ok());
+    }
+    let mut host = AppHost {
+        paths,
+        proxy,
+        profiling: Some(profiling),
+        inner: None,
+        boot_error: None,
+        instance,
+    };
     event_loop.run_app(&mut host).context("run_app")?;
     match host.boot_error {
         Some(e) => Err(e),
@@ -78,6 +95,8 @@ fn report_fatal(err: &anyhow::Error) {
 #[derive(Debug)]
 enum UserEvent {
     Repaint(Duration),
+    /// MG-7: пути второго запуска `vect-ui.exe`.
+    Forward(Forwarded),
 }
 
 fn init_tracing() {
@@ -116,6 +135,10 @@ struct AppHost {
     /// `resumed` cannot return `Err` through `run_app`; stash it so
     /// [`run_inner`] can fail the process after the loop exits.
     boot_error: Option<anyhow::Error>,
+    /// MG-7: замок единственного экземпляра и его канал; закрывается первым
+    /// делом при выходе — следующий запуск становится GUI, а не отдаёт пути
+    /// уходящему.
+    instance: Option<Listener>,
 }
 
 struct ActiveHost {
@@ -160,13 +183,23 @@ impl ApplicationHandler<UserEvent> for AppHost {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
-        if let Some(host) = self.inner.as_mut() {
-            host.on_repaint_request(&event);
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Repaint(delay) => {
+                if let Some(host) = self.inner.as_mut() {
+                    host.on_repaint_request(delay);
+                }
+            }
+            UserEvent::Forward(fwd) => self.on_forward(event_loop, fwd),
         }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // MG-7: сначала канал и замок — запуск во время сохранения станет
+        // новым GUI, ждущий ответа услышит «закрываюсь».
+        if let Some(listener) = self.instance.take() {
+            listener.shutdown();
+        }
         if let Some(host) = self.inner.as_mut() {
             // UI-C-11: every exit path (confirmed, tray Quit, poisoned UI)
             // ends here — dirty indexes and settings are written and the
@@ -197,6 +230,26 @@ impl ApplicationHandler<UserEvent> for AppHost {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(host) = self.inner.as_mut() {
             host.about_to_wait(event_loop);
+        }
+    }
+}
+
+impl AppHost {
+    /// MG-7: пути второго запуска. Выходящий цикл (или несостоявшийся
+    /// старт) их роняет — второй слышит «закрываюсь» и становится GUI сам;
+    /// до первого `resumed` — к путям старта.
+    fn on_forward(&mut self, event_loop: &ActiveEventLoop, fwd: Forwarded) {
+        if event_loop.exiting() || self.boot_error.is_some() {
+            return;
+        }
+        // `None` — слушатель уже ответил «занят»: не открывать молча.
+        let Some(paths) = fwd.accept() else {
+            return;
+        };
+        tracing::info!(count = paths.len(), "single instance: a second launch forwarded paths");
+        match self.inner.as_mut() {
+            Some(host) => host.open_forwarded(paths),
+            None => self.paths.extend(paths),
         }
     }
 }
@@ -259,9 +312,7 @@ impl ActiveHost {
                 let _ = proxy.send_event(UserEvent::Repaint(Duration::ZERO));
             }
         });
-        for path in paths {
-            app.queue_open(path);
-        }
+        app.open_paths(paths);
 
         let mut diag = Diagnostics::new();
         {
@@ -392,17 +443,28 @@ impl ActiveHost {
             return;
         };
         match action {
-            TrayAction::Restore => {
-                self.window.set_minimized(false);
-                self.window.set_visible(true);
-                self.window.focus_window();
-                self.request_paint();
-            }
+            TrayAction::Restore => self.restore_window(),
             TrayAction::Quit => {
                 self.window.set_visible(true);
                 self.on_exit_request(event_loop);
             }
         }
+    }
+
+    /// Окно из трея или свёрнутого — вперёд (трей «Развернуть», MG-7).
+    fn restore_window(&mut self) {
+        self.window.set_minimized(false);
+        self.window.set_visible(true);
+        self.window.focus_window();
+        self.request_paint();
+    }
+
+    /// MG-7: пути второго запуска — тем же путём, что аргументы старта и
+    /// «Файл → Открыть» (те же пробы, отказы, тосты); окно — вперёд.
+    /// Право на передний план дал второй (`AllowSetForegroundWindow`).
+    fn open_forwarded(&mut self, paths: Vec<std::path::PathBuf>) {
+        self.app.open_paths(paths);
+        self.restore_window();
     }
 
     /// Close button, Alt+F4, tray Quit. UI-C-3: after a panic in
@@ -463,9 +525,8 @@ impl ActiveHost {
         }
     }
 
-    fn on_repaint_request(&mut self, event: &UserEvent) {
-        let UserEvent::Repaint(delay) = event;
-        let delay = if self.is_hidden() { (*delay).max(HIDDEN_TICK) } else { *delay };
+    fn on_repaint_request(&mut self, delay: Duration) {
+        let delay = if self.is_hidden() { delay.max(HIDDEN_TICK) } else { delay };
         if let Some(at) =
             next_paint_deadline(delay, self.frame_floor(), Instant::now(), self.last_paint)
         {

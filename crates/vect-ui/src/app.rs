@@ -568,6 +568,14 @@ impl App {
         self.worker.send(Job::Open { path });
     }
 
+    /// Аргументы старта и пути второго запуска (MG-7): каждый — как
+    /// «Файл → Открыть» ([`App::queue_open`]): те же пробы, отказы и тосты.
+    pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>) {
+        for path in paths {
+            self.queue_open(path);
+        }
+    }
+
     pub fn queue_add_image(&mut self, project: PathBuf, path: PathBuf) {
         self.worker.send(Job::AddImage { project, path });
     }
