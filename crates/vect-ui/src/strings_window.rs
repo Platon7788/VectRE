@@ -51,11 +51,8 @@ use crate::i18n::Locale;
 use crate::view::{LoadState, StrRow};
 use crate::windows::{WindowSpec, tool_window};
 use body::body;
-use filter::Sort;
-use filter::StringsFilter;
-use filter::compute_order;
 pub(crate) use filter::escape_text;
-use filter::kind_rank;
+use filter::{Sort, StringsFilter, compute_order, kind_rank};
 use table::StrIx;
 
 pub(crate) const COL_ADDR: usize = 0;

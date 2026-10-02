@@ -1,7 +1,8 @@
+use egui_vtable::TableRowCtx;
+
+use super::table::StrCtx;
 use super::*;
 use crate::i18n::Key;
-use egui_vtable::TableRowCtx;
-use table::StrCtx;
 
 fn row(addr: u64, kind: StringKind, seg: &str, text: &str) -> StrRow {
     let unit = if kind == StringKind::Utf16 { 2 } else { 1 };

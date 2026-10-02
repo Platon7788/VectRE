@@ -40,8 +40,10 @@ use egui::Pos2;
 use egui_vtable::TableState;
 use egui_vtree::{NodeId, TreeArena, TreeState};
 
+pub(crate) use confirm_dialog::show_confirm;
 pub(crate) use exec::{Claim, HUB_TAG, is_hub_tag};
 use exec::{Exec, Next};
+pub(crate) use frame::show;
 pub(crate) use model::same_path;
 pub(crate) use model::{Action, Effect, FreeEntry};
 use model::{Base, Op, Plan, Reject, SampleMeta, View};
@@ -52,8 +54,6 @@ use rows::{FreeRow, TreeRow, TreeWhat};
 use crate::i18n::{Key, Locale};
 use crate::settings::model::Settings;
 use crate::view::{ImageTab, ViewState};
-pub(crate) use confirm_dialog::show_confirm;
-pub(crate) use frame::show;
 
 /// Ширина карточки хаба.
 pub(crate) const WIDTH: f32 = 1040.0;

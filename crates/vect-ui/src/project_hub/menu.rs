@@ -6,13 +6,10 @@ use egui::{RichText, Ui};
 use egui_vtree::NodeId;
 use vect_theme::Tokens;
 
-use super::actions::add_files_dialog;
-use super::actions::forget_projects;
-use super::actions::free_items;
-use super::actions::move_items;
-use super::actions::remove_selected;
-use super::actions::start_rename;
-use super::actions::tree_items;
+use super::actions::{
+    add_files_dialog, forget_projects, free_items, move_items, remove_selected, start_rename,
+    tree_items,
+};
 use super::model::same_path;
 use super::panes::tree_targets;
 use super::rows::TreeWhat;
