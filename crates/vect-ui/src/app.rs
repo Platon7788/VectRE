@@ -8921,6 +8921,62 @@ mod tests {
         assert!(app.console_open);
     }
 
+    /// MG-6 (спек §9): вызов агента будит кадр, только пока канал «MCP»
+    /// консоли на экране. Закрытая консоль и канал «Журнал» — ни одного
+    /// пробуждения на запись (стоимость журнала при закрытой консоли — запись
+    /// в кольцо под замком, без кадра).
+    #[test]
+    fn mcp_records_wake_the_frame_only_while_the_channel_is_shown() {
+        use vect_mcp::journal::{CallSink, Outcome};
+
+        use crate::mcp_host::journal::{JournalSink, tests::record};
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = wakes.clone();
+        let mut app = App::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        app.phase = Phase::Main;
+        let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
+        egui_material_icons::initialize(&ctx);
+        let sink = JournalSink(Arc::clone(&app.agent.journal));
+        let frame = |app: &mut App| {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = app.ui(ui);
+            })
+            .drop_without_applying_deltas();
+        };
+        // Пробуждения от одной записи (не от кадра: кадр сам может звать wake).
+        let wakes_of_a_record = |name: &str| {
+            let before = wakes.load(Ordering::Relaxed);
+            sink.record(record(name, Outcome::Ok, 1));
+            wakes.load(Ordering::Relaxed) - before
+        };
+
+        assert!(!app.console_open);
+        frame(&mut app);
+        assert_eq!(wakes_of_a_record("images"), 0, "the console is closed");
+
+        // Журнал не пуст — канал виден и без хоста.
+        app.console_open = true;
+        app.console_state.mcp_channel = true;
+        frame(&mut app);
+        assert!(app.console_state.mcp_channel, "the MCP channel is shown");
+        assert_eq!(wakes_of_a_record("functions"), 1, "the shown channel wakes per record");
+
+        app.console_state.mcp_channel = false;
+        frame(&mut app);
+        assert_eq!(wakes_of_a_record("entry"), 0, "the Log channel is shown, not MCP");
+
+        app.console_state.mcp_channel = true;
+        frame(&mut app);
+        app.console_open = false;
+        frame(&mut app);
+        assert_eq!(wakes_of_a_record("cfg"), 0, "closed again");
+        assert_eq!(app.agent.journal.snapshot().1.len(), 4, "every record is kept");
+    }
+
     #[test]
     fn queue_open_error_arrives_via_worker() {
         let wakes = Arc::new(AtomicUsize::new(0));

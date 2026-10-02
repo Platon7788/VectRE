@@ -169,6 +169,67 @@ async fn an_agent_rename_is_in_the_gui_by_the_reply_and_on_disk_before_it() {
     assert!(block(|| h.shutdown()), "the GUI stopped in time");
 }
 
+/// Спек MG §9 (MG-6): каждая запись агента — строка канала «MCP» консоли с
+/// прежним и новым значением, как их видел пользователь; отказ — с текстом
+/// отказа; чтение — без пары.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_console_journal_keeps_old_and_new_of_agent_writes() {
+    use vect_mcp::journal::{CallKind, Outcome, WriteChange};
+
+    let Some(fx) = fixture("journal") else { return };
+    let (h, c) = start(&fx).await;
+    let id = fx.image_id;
+    let entry = entry(&c).await;
+    let plain = block(|| h.row_name(id, entry).expect("the entry row"));
+    let last = |tool: &str| {
+        block(|| h.mcp_journal())
+            .into_iter()
+            .rev()
+            .find(|r| r.name == tool)
+            .unwrap_or_else(|| panic!("no `{tool}` record"))
+    };
+    let pair = |before: &str, after: &str| Some(WriteChange::new(before, after));
+
+    let got = call(&c, "rename", json!({ "image": "img1", "addr": entry, "name": "first" })).await;
+    assert_ne!(got.is_error, Some(true), "{}", text(&got));
+    let rec = last("rename");
+    assert_eq!((rec.kind, rec.outcome, rec.write), (CallKind::Tool, Outcome::Ok, true));
+    assert_eq!(rec.image.as_deref(), Some("img1"));
+    assert_eq!(rec.change, pair(&plain, "first"), "the shown name before → after");
+    assert!(rec.error.is_empty() && rec.result_bytes > 0, "{rec:?}");
+
+    call(&c, "rename", json!({ "image": "img1", "addr": entry, "name": "second" })).await;
+    assert_eq!(last("rename").change, pair("first", "second"));
+
+    let got =
+        call(&c, "set_comment", json!({ "image": "img1", "addr": entry, "text": "note" })).await;
+    assert_ne!(got.is_error, Some(true), "{}", text(&got));
+    let rec = last("set_comment");
+    assert_eq!((rec.outcome, rec.write), (Outcome::Ok, true));
+    assert_eq!(rec.change, pair("", "note"));
+    call(&c, "set_comment", json!({ "image": "img1", "addr": entry, "text": "" })).await;
+    assert_eq!(last("set_comment").change, pair("note", ""), "a cleared comment");
+
+    // Снятие имени: новое — имя без overlay, как его показывает строка.
+    call(&c, "rename", json!({ "image": "img1", "addr": entry, "name": "" })).await;
+    assert_eq!(last("rename").change, pair("second", &plain));
+
+    // Отказ шлюза (пауза) — запись с текстом отказа и без пары.
+    block(|| h.pause_agent_writes(true));
+    let got = call(&c, "rename", json!({ "image": "img1", "addr": entry, "name": "x" })).await;
+    assert_eq!(got.is_error, Some(true));
+    let rec = last("rename");
+    assert_eq!(rec.outcome, Outcome::Refused);
+    assert!(rec.error.contains(PAUSED), "{:?}", rec.error);
+    assert_eq!(rec.change, None);
+    block(|| h.pause_agent_writes(false));
+
+    let rec = last("entry");
+    assert_eq!((rec.outcome, rec.write, rec.change.as_ref()), (Outcome::Ok, false, None));
+    drop(c);
+    assert!(block(|| h.shutdown()), "the GUI stopped in time");
+}
+
 /// Спек MG §6.3: имя, данное пользователем, — в следующем вызове агента, без
 /// записи на диск и watcher'а; имя внешнего писателя — после reload; `undo`
 /// проекта снимает запись агента, как запись пользователя.

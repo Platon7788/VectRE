@@ -314,6 +314,11 @@ impl GuiHarness {
         self.run(|app| app.harness_pending_writes())
     }
 
+    /// MG-6: записи журнала вызовов MCP (канал «MCP» консоли), старые первыми.
+    pub fn mcp_journal(&self) -> Vec<std::sync::Arc<vect_mcp::journal::CallRecord>> {
+        self.run(|app| app.harness_mcp_journal())
+    }
+
     /// Пользователь щёлкнул вкладку образа.
     pub fn select_tab(&self, image_id: u64) {
         self.run(move |app| app.harness_select_tab(image_id));

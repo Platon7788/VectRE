@@ -1108,6 +1108,11 @@ impl App {
         self.agent.writes.len()
     }
 
+    /// MG-6: записи журнала вызовов MCP, старые первыми.
+    pub(crate) fn harness_mcp_journal(&self) -> Vec<Arc<vect_mcp::journal::CallRecord>> {
+        self.agent.journal.snapshot().1
+    }
+
     pub(crate) fn harness_select_tab(&mut self, image_id: u64) {
         self.activate_sample(image_id);
     }
