@@ -25,6 +25,12 @@ for the architecture.
   (`../remu64`, `../egui-custom-mods`) that are not rustfmt-clean under
   their own config. Use `cargo fmt --check` at workspace root, or
   `cargo fmt -p <crate>` for one crate.
+- `vect-ui` docs are clean in both variants — keep them so (not part of
+  `cargo xtask check`; run it when you touch `vect-ui` docs or move code):
+  `RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps -p vect-ui` and the same
+  with `--document-private-items` (the crate's docs link private items on
+  purpose; a link whose import went to a sibling file gets a
+  `#[cfg(doc)] use`).
 - Gate suites (`corpus_gate`, `oracle_mode64/32`, `frame_gate`,
   `structure_gate`, `high_gate`, `oracle3_gate`, `mirror_test` in
   `vect-mcp`, `gui_mirror_test` in `vect-ui` for the GUI host) protect specific invariants — run the one that covers

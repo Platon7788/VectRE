@@ -219,7 +219,7 @@ fn enter_accepts_the_project_hub_unless_a_field_is_being_edited() {
     let ctx = shell_ctx();
     // Первый кадр — sizing pass, якорь по центру ставит карточку по
     // размеру прошлого кадра — с третьего она стоит на месте (списки
-    // панелей — ровно `LIST_H`, см. `project_hub::list_frame`), и
+    // панелей — ровно `LIST_H`, см. `project_hub::panes::list_frame`), и
     // позиции фигур годятся для клика.
     let _ = frame(&mut app, &ctx);
     let _ = frame(&mut app, &ctx);

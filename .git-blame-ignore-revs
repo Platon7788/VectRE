@@ -30,3 +30,24 @@ e79e590ba55bb89ec264609e30329919d3f63b37
 80eda7321682e9d0cbca87941efe3f972f063745
 3788a2908b3d06819a36823ff89a8bfcad2014e9
 b892760de0e31958c8fa19c4a7a9e9ccd2319e61
+
+# SPLIT-2: vect-ui project_hub/mod.rs -> project_hub/{confirm_dialog,menu,actions,panes,frame}.rs,
+# project_hub/model.rs -> model/{apply,plan}.rs, strings_window.rs -> strings_window/{filter,table,body}.rs,
+# console_mcp.rs -> console_mcp/{rows,toolbar}.rs, event_loop.rs -> event_loop/{util,host}.rs; inline tests of
+# the six files (console.rs included) -> sibling tests.rs; import regrouping
+d03bf5ef66120485a3de672a5e1adaa088d25668
+1b34966f06302443096db0b3260a09e84b851f64
+f53e81b9b1df668b8740e841bcb9be9a2bc98176
+36f6361ef23ef76209942a622853fef3c5bcb0af
+f964ff2d33f70c76197be1f75ee945d2462cec3f
+d34ef5cb2bf6d955f431d80caaf8154027cd009a
+b35585a93cd37b1f7cc729b3f424677cb882fb78
+cdb46f274e1cc2a4b4121313b724d0dd0ab2bdff
+483b8677426a55b99ee8d0949f3f4df1ffa3bd71
+9fbfe43c4824a0502a098ea51d8cd56372ed96a8
+8527cab0f70c92c92d16125ed18c0171c224a53b
+61e70d7943a151258217f65dafe09a00d22cc89d
+d8dc791d4c6e7521ff78e1f46b6b8a45d59ddfb1
+1c5f8efdb6f9ae77d5689c0610a7567474c8e6cd
+a83cb37a2e43ce1c92406920540190daa78b43f7
+06e083de19b597f251e7007fe23de35c78cca6b5

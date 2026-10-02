@@ -243,7 +243,7 @@ pub struct NavEntry {
     pub suspicious_kinds: Vec<u8>,
 }
 
-/// Что возвращает build-замыкание в [`NavCache::get_or_build`]: статусы
+/// Что возвращает build-замыкание в `NavCache::get_or_build`: статусы
 /// и параллельно масок Suspicious-kind'ов по каждой колонке.
 pub type StatusesWithKinds = (Vec<MapStatus>, Vec<u8>);
 

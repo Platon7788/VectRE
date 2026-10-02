@@ -38,9 +38,10 @@ use egui_vtable::{
 };
 use egui_vtree::{NodeId, TreeEvents, TreeNode, TreeNodeCtx, dragged_nodes};
 
+use super::actions::move_items;
 use super::model::{self, SamplesView, View, same_path};
 use super::rows::{FreeRow, TreeRow, TreeWhat};
-use super::{Item, ProjectModalState, Target, move_items};
+use super::{Item, ProjectModalState, Target};
 use crate::i18n::{Key, Locale};
 
 /// `id` дерева проектов — источник и цель перетаскивания.

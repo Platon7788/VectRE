@@ -166,7 +166,7 @@ pub(crate) const COMMENT_HARD_WRAP: usize = 100;
 /// читалось как продолжение под ведущим `;`. Разбиение — по последнему
 /// пробелу до порога [`COMMENT_HARD_WRAP`]; если «слово» длиннее порога
 /// целиком, режем принудительно. Виджетный `wrap_comments` при таком
-/// подходе выключен ([`listing_pane::config`]) — виджет иначе клал бы
+/// подходе выключен ([`crate::listing_pane::config`]) — виджет иначе клал бы
 /// перенос под точку `;` без адреса и без колонки-выравнивания.
 pub(crate) fn header_meta_wrapped(addr: u64, segment: &str, text: &str) -> Vec<Line> {
     let chunks = wrap_comment(text, COMMENT_HARD_WRAP);
@@ -760,7 +760,7 @@ pub(crate) fn block_label(addr: u64, segment: &str) -> Line {
     named_block_label(addr, &format!("loc_{addr:X}"), segment)
 }
 
-/// [`block_label`] с данным именем (пользовательское, `loc_X` цели ссылки
+/// `block_label` с данным именем (пользовательское, `loc_X` цели ссылки
 /// на середину функции).
 pub(crate) fn named_block_label(addr: u64, name: &str, segment: &str) -> Line {
     let mut line = Line::default();
