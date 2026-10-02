@@ -7,12 +7,16 @@ use vect_db::{StringKind, strings as strings_of};
 
 use super::dispatch::{emit_progress, is_project_job};
 use super::opened::{open_slot, slot_for};
+use super::project_jobs::add_image_to_project;
+use super::project_jobs::load_user_seeds;
+use super::project_jobs::open_scratch;
+use super::project_jobs::try_load_function_index;
 use super::protocol::{Job, Msg};
 use super::slots::Slots;
 use super::{
-    JobInbox, Loaded, Opened, Out, ProjectSink, add_image_to_project, build_chunk, cached_rows,
-    data_names, load_catalog, load_functions, load_user_seeds, open_scratch, perf, search_of,
-    seeds, snapshot_of, stopped_discovery, string_xref_counts, try_load_function_index, xrefs_of,
+    JobInbox, Loaded, Opened, Out, ProjectSink, build_chunk, cached_rows, data_names, load_catalog,
+    load_functions, perf, search_of, seeds, snapshot_of, stopped_discovery, string_xref_counts,
+    xrefs_of,
 };
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 use crate::sample_probe::SampleProbe;
