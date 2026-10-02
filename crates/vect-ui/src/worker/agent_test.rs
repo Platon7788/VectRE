@@ -22,7 +22,8 @@ use tokio_util::sync::CancellationToken;
 use vect_mcp::testkit::{JobOutcome, agent_job};
 use vect_mcp::{AgentPriority, GuiContext, ReadError, TabInfo, TabRef, TabState, Workspace};
 
-use super::{Job, JobPriority, Msg, PriQueues, Worker, agent_limit};
+use super::queue::agent_limit;
+use super::{Job, JobPriority, Msg, PriQueues, Worker};
 use crate::mcp_host::{Bridge, UiLink};
 
 /// Предохранитель ожиданий по сигналу — не мера скорости.
