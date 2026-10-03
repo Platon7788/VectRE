@@ -19,6 +19,5 @@ crates/vect-db/tests/decomp_query_test.rs 1241
 crates/vect-print/src/lib.rs 1209
 crates/vect-db/tests/oracle3_gate.rs 1199
 crates/vect-analysis/tests/oracle2_test.rs 1144
-crates/vect-mcp/src/tools/args.rs 1080
 crates/vect-deobf/src/vm.rs 1065
 crates/vect-lift/tests/coverage.rs 1064
