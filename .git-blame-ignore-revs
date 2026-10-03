@@ -84,3 +84,7 @@ b4fcf58d271bc7bff23da36be118d42804a90fd7
 0e764a6fe945b53178324ca8f93841f37113a2b1
 8ecab9a673df080071b41b65f90d38ad6fce1b88
 3d03348629702847644b679d5c0cfc0f159d5eab
+# LST-1: tools/args.rs -> args/{gui,decomp}.rs, c_view.rs -> c_view/{tokens,tests}.rs (pure moves)
+642afea05a230367ef094f5cede4d9bc50e44e5b
+b65051cf35007f0330eaa53bf2b81f316bc6f1a9
+193a18ebc3d5246b8cc43e8e355ee37eaea5acf3
