@@ -57,8 +57,9 @@ fn our_lines(probe: &ChunkProbe) -> Vec<OurLine> {
     for s in probe.sections().iter().filter(|s| s.executable) {
         let mut key = ListingDoc::chunk_key(s.start);
         while key < s.end {
-            let [short, full, mangled] = [NameDisplay::Short, NameDisplay::Full, NameDisplay::Mangled]
-                .map(|m| probe.chunk_shown(key, m).0);
+            let [short, full, mangled] =
+                [NameDisplay::Short, NameDisplay::Full, NameDisplay::Mangled]
+                    .map(|m| probe.chunk_shown(key, m).0);
             assert!(
                 short.len() == full.len() && short.len() == mangled.len(),
                 "chunk {key:#x}: the name mode changed the line count"
@@ -98,7 +99,8 @@ fn compare(binary: &Path, export: &export::Export, cap: usize) -> NameStats {
     let (db, img) = probe.db_img();
     let ptr_relocs = vect_db::pointer_relocations(db, img).sites.clone();
     let code_relocs = vect_db::code_relocations(db, img).sites.clone();
-    let proof = proof::Proof { image: img.parsed(db), ptr_relocs: &ptr_relocs, code_relocs: &code_relocs };
+    let proof =
+        proof::Proof { image: img.parsed(db), ptr_relocs: &ptr_relocs, code_relocs: &code_relocs };
     names::compare(export, &lines, &proof, &BTreeMap::new(), cap)
 }
 
@@ -150,8 +152,11 @@ fn ida_names_gate() {
     let recorded = dir.join("recorded-names.txt");
     let text = rows.join("\n") + "\n";
     if std::env::var_os("VECTRE_IDA_PARITY_RECORD").is_some() {
-        std::fs::write(&recorded, format!("# ida_names_gate (vect-ui): binary\tmetric\tvalue\n{text}"))
-            .expect("write recorded-names.txt");
+        std::fs::write(
+            &recorded,
+            format!("# ida_names_gate (vect-ui): binary\tmetric\tvalue\n{text}"),
+        )
+        .expect("write recorded-names.txt");
         return;
     }
     let old = std::fs::read_to_string(&recorded).expect("recorded-names.txt");

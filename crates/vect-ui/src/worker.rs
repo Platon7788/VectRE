@@ -18,9 +18,9 @@ mod discovery;
 mod dispatch;
 #[cfg(test)]
 mod exit_tests;
+mod handle;
 #[cfg(test)]
 mod ida_listing;
-mod handle;
 mod name_views;
 #[cfg(test)]
 mod names_parity_test;
