@@ -1,0 +1,718 @@
+//! The key table: one row per [`Key`] variant, `Name => ("ru", "en")`,
+//! in declaration order. A row without both strings does not compile.
+
+keys! {
+    NavWorkspace => ("Рабочая область", "Workspace"),
+    NavProject => ("Проект", "Project"),
+    NavTypes => ("Типы", "Types"),
+    NavSettings => ("Настройки", "Settings"),
+    NavExpand => ("Развернуть", "Expand"),
+    NavCollapse => ("Свернуть", "Collapse"),
+    NavVisAutoHide => ("Автоскрытие", "Auto-hide"),
+    NavVisManual => ("Вручную", "Manual"),
+    NavVisAlwaysVisible => ("Всегда видна", "Always visible"),
+    SettingsNavRail => ("Панель навигации", "Navigation rail"),
+    SettingsNavHintAutoHide => (
+        "Сворачивается, когда указатель покидает панель.",
+        "Collapses when the pointer leaves the rail.",
+    ),
+    SettingsNavHintManual => (
+        "Кнопки-шевроны сворачивают и разворачивают панель.",
+        "Chevron buttons toggle collapse.",
+    ),
+    SettingsNavHintAlwaysVisible => (
+        "Панель всегда развёрнута; шевроны скрыты.",
+        "Rail stays expanded; chevrons are hidden.",
+    ),
+    SettingsLanguage => ("Язык", "Language"),
+    SettingsTabProgram => ("Программа", "Program"),
+    SettingsTabProjects => ("Проекты", "Projects"),
+    StatusReady => ("Готово", "Ready"),
+    Console => ("Консоль", "Console"),
+    StatusNotInProject => ("Не в проекте", "Not in project"),
+    ConfirmExitTitle => ("Выйти из VectRE?", "Exit VectRE?"),
+    ConfirmExitBody => (
+        "Окно закроется. Текущий анализ остановится.",
+        "The window will close. Running analysis will stop.",
+    ),
+    ConfirmExitCta => ("Выйти", "Exit"),
+    ConfirmCancel => ("Отмена", "Cancel"),
+    SettingsTitle => ("Настройки", "Settings"),
+    ConsoleTitle => ("Консоль", "Console"),
+    DiagnosticsTitle => ("Диагностика", "Diagnostics"),
+    ProfilerTitle => ("Профайлер", "Profiler"),
+    ProfilerMemory => ("Учёт памяти", "Memory accounting"),
+    ProfilerMemoryHint => (
+        "Каждое выделение пишется в запись (вид «Память»: утечки, churn, пики). \
+         Замедляет программу, пока идёт запись.",
+        "Every allocation goes into the recording (Memory view: leaks, churn, peaks). \
+         Slows the program down while recording.",
+    ),
+    ProfilerStacks => ("Стеки", "Stacks"),
+    ProfilerViewer => ("prof-viewer подключён", "prof-viewer connected"),
+    ProfilerSaved => ("Сохранено", "Saved"),
+    ProfilerSourceCopied => ("Скопировано", "Copied"),
+    PaneListing => ("Листинг", "Listing"),
+    PaneGraph => ("Граф", "Graph"),
+    PaneC => ("C", "C"),
+    /// RV-H H7: полоса панели C — `done = false` печати.
+    CPartial => (
+        "частично: разбор не дошёл до конца функции (done = false)",
+        "partial: decompilation stopped before the end of the function (done = false)",
+    ),
+    /// RV-H H7: полоса панели C — предел печати (за ней — «N из M»).
+    CTruncated => (
+        "обрезано пределом печати, строк показано",
+        "truncated by the print limit, lines shown",
+    ),
+    PaneHex => ("Hex", "Hex"),
+    LibraryProject => ("ПРОЕКТ", "PROJECT"),
+    SymbolsHeader => ("Функции", "Functions"),
+    SectionsHeader => ("Сегменты", "Segments"),
+    SectionsEmpty => ("Нет сегментов", "No segments"),
+    SettingsAutosave => ("Автосохранение", "Autosave"),
+    SettingsAutosaveDiscover =>
+        ("Индекс функций после discovery", "Function index after discovery"),
+    SettingsAutosaveDiscoverHint => (
+        "Писать список функций в `.vectre`, когда worker закончил поиск.",
+        "Write the function list into `.vectre` when discovery finishes.",
+    ),
+    SettingsAutosaveAutoanalyze =>
+        ("Индекс функций после автоанализа", "Function index after autoanalyze"),
+    SettingsAutosaveAutoanalyzeHint => (
+        "Повторить запись индекса, когда очередь light-snapshot опустела.",
+        "Write the function index again when the light-snapshot queue drains.",
+    ),
+    SettingsAutosaveLogs => ("Автоматически сохранять логи", "Automatically save logs"),
+    SettingsAutosaveLogsHint => (
+        "Писать кольцо консоли в программа/logs/ДД_ММ_ГГГГ_ЧЧ_ММ_СС.log",
+        "Write the console ring to program/logs/DD_MM_YYYY_HH_MM_SS.log",
+    ),
+    SearchHint => ("поиск", "search"),
+    ColAddr => ("АДРЕС", "ADDR"),
+    ColName => ("ИМЯ", "NAME"),
+    ColHex => ("HEX", "HEX"),
+    ColAscii => ("ASCII", "ASCII"),
+    StateComputing => ("считается", "computing"),
+    ListingChunkFailed => ("не построено", "not built"),
+    StateEmpty => ("пусто", "empty"),
+    SampleLockedHint => (
+        "Семпл в проекте, но анализ ещё не открыт — кликните вкладку или строку в хабе.",
+        "Sample is in the project but analysis is not open yet — click the tab or a hub row.",
+    ),
+    XrefsHeader => ("ПЕРЕКРЁСТКИ", "CODE XREFS"),
+    SplashTagline =>
+        ("ДИЗАССЕМБЛИРОВАНИЕ / ЭМУЛЯЦИЯ / АНАЛИЗ", "DISASSEMBLY / EMULATION / ANALYSIS"),
+    SplashIdle => ("Готово", "Ready"),
+    SplashLoading => ("Считается", "Computing"),
+    ConsoleClear => ("Очистить", "Clear"),
+    ConsoleExport => ("Экспорт…", "Export…"),
+    ConsoleExportHint => ("Сохранить лог в файл", "Save log to a file"),
+    ConsoleEmpty => ("Пока нет записей", "No log entries yet"),
+    LevelTrace => ("Трассировка", "Trace"),
+    LevelDebug => ("Отладка", "Debug"),
+    LevelInfo => ("Инфо", "Info"),
+    LevelWarn => ("Предупр.", "Warn"),
+    LevelError => ("Ошибки", "Error"),
+    SearchModeName => ("имя", "name"),
+    SearchModeString => ("строка", "string"),
+    SearchModeInsn => ("инстр.", "insn"),
+    SearchModeHex => ("hex", "hex"),
+    SearchModePattern => ("шаблон", "pattern"),
+    SearchModeComment => ("коммент.", "comment"),
+    TabsEmptyHint => ("Нет вкладок — открой семпл в Project", "No tabs — open a sample in Project"),
+    SettingsProjectsDir => ("Каталог проектов", "Projects directory"),
+    SettingsArtifactsDir => ("Каталог артефактов", "Artifacts directory"),
+    SettingsProjectsDirHint =>
+        ("Пусто — Documents/VectRE/Projects", "Empty — Documents/VectRE/Projects"),
+    SettingsArtifactsDirHint =>
+        ("Пусто — LocalAppData/VectRE/scratch", "Empty — LocalAppData/VectRE/scratch"),
+    ProjectTitle => ("Проект", "Project"),
+    ProjectRecent => ("Недавние", "Recent"),
+    SettingsBrowse => ("Обзор…", "Browse…"),
+    HomeTitle => ("Нет открытых образов", "No images open"),
+    HomeBody => (
+        "Откройте .vectre или PE/minidump — вкладки семплов появятся сверху.",
+        "Open a .vectre or PE/minidump — sample tabs appear on top.",
+    ),
+    HomeOpenProject => ("Открыть проект…", "Open project…"),
+    HomeOpenFile => ("Открыть файл…", "Open file…"),
+    DropAddToProject => ("Отпустите, чтобы добавить в проект", "Drop to add to the project"),
+    DropOpen => ("Отпустите, чтобы открыть", "Drop to open"),
+    DropOpenProject => ("Отпустите, чтобы открыть проект", "Drop to open the project"),
+    SettingsMcp => ("MCP", "MCP"),
+    SettingsMcpPort => ("Порт", "Port"),
+    SettingsMcpNoToken => ("Без токена (--no-token)", "No token (--no-token)"),
+    SettingsMcpToken => (
+        "Bearer-токен (пусто — из stderr при старте)",
+        "Bearer token (empty — from stderr on start)",
+    ),
+    SettingsMcpCopyUrl => ("Копировать URL", "Copy URL"),
+    SettingsMcpCopyJson => ("Копировать mcp.json", "Copy mcp.json"),
+    SettingsMcpCopyCmd => ("Копировать команду", "Copy command"),
+    SettingsMcpHint => (
+        "Отдельный процесс vectre-mcp со своим рабочим пространством (не видит вкладки GUI): запустите его командой и подключите клиента по URL или mcp.json.",
+        "A separate vectre-mcp process with its own workspace (it does not see the GUI tabs): start it with the command and connect the client by URL or mcp.json.",
+    ),
+    SettingsMcpGuiTitle => ("MCP в GUI", "MCP in the GUI"),
+    SettingsMcpGuiEnabled =>
+        ("Включить MCP в GUI (только 127.0.0.1)", "Enable MCP in the GUI (127.0.0.1 only)"),
+    SettingsMcpGuiHint => (
+        "Агент (Claude Code и др.) видит вкладки GUI и читает их общую базу — без второго анализа и второй копии в памяти.",
+        "An agent (Claude Code etc.) sees the GUI tabs and reads their shared database — no second analysis, no second copy in memory.",
+    ),
+    SettingsMcpGuiToken => ("Токен", "Token"),
+    SettingsMcpShow => ("Показать", "Show"),
+    SettingsMcpHide => ("Скрыть", "Hide"),
+    SettingsMcpCopyToken => ("Копировать токен", "Copy token"),
+    SettingsMcpRegenerate => ("Сгенерировать заново", "Regenerate"),
+    SettingsMcpGuiNoToken => ("Без токена", "No token"),
+    SettingsMcpGuiNoTokenWarn => (
+        "Без токена любой процесс этого компьютера может читать открытые образы.",
+        "Without a token any process on this computer can read the open samples.",
+    ),
+    SettingsMcpAgentWritesPaused => ("Пауза записей агента", "Pause the agent's writes"),
+    SettingsMcpAgentWritesHint => (
+        "Имена, комментарии и «Сделать функцией» агента получают отказ; вид и проект не меняются. Действует сразу.",
+        "The agent's renames, comments and \"make function\" are refused; the view and the project stay as they are. Takes effect at once.",
+    ),
+    SettingsMcpCopyClaude => ("Копировать команду Claude Code", "Copy the Claude Code command"),
+    SettingsMcpCopyGuiJson => ("Копировать .mcp.json", "Copy .mcp.json"),
+    SettingsMcpJsonHint => (
+        ".mcp.json берёт токен из переменной окружения VECTRE_GUI_TOKEN — в репозиторий он не попадает.",
+        ".mcp.json reads the token from the VECTRE_GUI_TOKEN environment variable, so it never lands in a repository.",
+    ),
+    SettingsMcpRestart => ("Перезапустить", "Restart"),
+    McpStatusOff => ("выключен", "off"),
+    McpStatusStarting => ("запускается…", "starting…"),
+    McpStatusRunning => ("слушает {addr}", "listening on {addr}"),
+    McpStatusFailed => ("не запущен: {err}", "not running: {err}"),
+    McpStatusStopping => ("останавливается…", "stopping…"),
+    McpHostFailed => ("MCP в GUI не запущен: {err}", "MCP in the GUI did not start: {err}"),
+    // MG-5: тост `gui_message` — простой текст агента с пометкой.
+    McpAgentMessage => ("Агент: {text}", "Agent: {text}"),
+    /// MG-6: канал «MCP» консоли и точка статус-бара.
+    ConsoleChannelLog => ("Журнал", "Log"),
+    ConsoleChannelMcp => ("MCP", "MCP"),
+    McpColTool => ("ИНСТРУМЕНТ", "TOOL"),
+    McpColArgs => ("АРГУМЕНТЫ", "ARGUMENTS"),
+    McpColImage => ("ОБРАЗ", "IMAGE"),
+    McpColMs => ("МС", "MS"),
+    McpColOutcome => ("ИТОГ", "OUTCOME"),
+    McpColWrite => ("ЗАП.", "WR"),
+    McpColCalls => ("ВЫЗОВЫ", "CALLS"),
+    McpColErrors => ("НЕ OK", "NOT OK"),
+    McpColP50 => ("P50, МС", "P50, MS"),
+    McpColP95 => ("P95, МС", "P95, MS"),
+    McpColMax => ("MAX, МС", "MAX, MS"),
+    McpColLastMinute => ("ЗА 60 С", "LAST 60 S"),
+    McpColAvgSize => ("СР. РАЗМЕР", "AVG SIZE"),
+    McpAllTools => ("все инструменты", "all tools"),
+    McpOutcomeAll => ("все итоги", "all outcomes"),
+    McpOutcomeNotOk => ("не ok", "not ok"),
+    McpOnlyWrites => ("только записи", "writes only"),
+    McpMetrics => ("Метрики", "Metrics"),
+    McpMetricsReset => ("Сбросить", "Reset"),
+    McpMetricsResetHint => (
+        "Обнулить метрики сессии (строки журнала остаются)",
+        "Reset the session metrics (journal rows stay)",
+    ),
+    McpFullArgs => ("Полные аргументы", "Full arguments"),
+    McpFullArgsHint => (
+        "JSON до 2 КиБ вместо сводки — для следующих вызовов",
+        "JSON up to 2 KiB instead of a summary — for the next calls",
+    ),
+    McpEmpty => ("Вызовов MCP пока нет", "No MCP calls yet"),
+    McpHostOff =>
+        ("MCP в GUI выключен — Настройки → MCP", "MCP in the GUI is off — Settings → MCP"),
+    McpHostOn => ("хост: {addr}", "host: {addr}"),
+    McpExportHint =>
+        ("Сохранить показанные вызовы в файл (TSV)", "Save the shown calls to a file (TSV)"),
+    McpPollNote => (" (ожидание)", " (waiting)"),
+    McpPollHint => (
+        "gui_context ждёт перехода пользователя: время — ожидание, а не работа",
+        "gui_context waits for the user to move: the time is waiting, not work",
+    ),
+    McpMsHint => ("очередь {q} мс + работа {w} мс", "queue {q} ms + work {w} ms"),
+    McpStatusHint => (
+        "MCP в GUI: {n} вызовов за последние 60 с — открыть журнал MCP",
+        "MCP in the GUI: {n} calls in the last 60 s — open the MCP journal",
+    ),
+    McpSelectHint => (
+        "Выберите строку — здесь будут подробности вызова",
+        "Select a row to see the call details here",
+    ),
+    McpDetArgs => ("аргументы", "arguments"),
+    McpDetError => ("ошибка", "error"),
+    McpDetChange => ("было → стало", "before → after"),
+    McpDetTime => (
+        "стена {w} мс (очередь {q} мс), ответ {b}",
+        "wall {w} ms (queue {q} ms), answer {b}",
+    ),
+    SettingsMcpServerTitle => ("Отдельный сервер vectre-mcp", "Standalone vectre-mcp server"),
+    HubProjects => ("Проекты", "Projects"),
+    HubAccept => ("Принять", "Accept"),
+    HubCancel => ("Отмена", "Cancel"),
+    HubFreeSamples => ("Свободные семплы", "Free samples"),
+    HubFilterHint => ("Фильтр: имя, путь, хэш…", "Filter: name, path, hash…"),
+    HubFilterLoading => (
+        "Поиск по всем проектам: прочитано {done} из {total}",
+        "Searching all projects: {done} of {total} read",
+    ),
+    HubColName => ("Имя", "Name"),
+    HubColFormat => ("Формат", "Format"),
+    HubColHash => ("Хэш", "Hash"),
+    HubColSize => ("Размер", "Size"),
+    HubColState => ("Состояние", "State"),
+    HubColDir => ("Каталог", "Folder"),
+    HubColumns => ("Колонки", "Columns"),
+    HubNewProject => ("Новый проект (Ctrl+N)", "New project (Ctrl+N)"),
+    HubOpenExisting => ("Добавить существующий проект… (Ctrl+O)", "Add existing project… (Ctrl+O)"),
+    HubAddToProjectTip => ("Добавить семплы в проект… (Ins)", "Add samples to project… (Ins)"),
+    HubRenameTip => ("Переименовать (F2)", "Rename (F2)"),
+    HubRemoveTip => (
+        "Удалить проект / убрать семпл из проекта (Del)",
+        "Delete project / remove sample from project (Del)",
+    ),
+    HubForgetProject => ("Убрать из списка (файл остаётся)", "Remove from list (file is kept)"),
+    HubCloseWorkspace => (
+        "Закрыть текущий проект в рабочей области",
+        "Close the current project in the workspace",
+    ),
+    HubRefresh => ("Обновить (F5)", "Refresh (F5)"),
+    HubAddFree => ("Добавить файлы в свободные… (Ins)", "Add files to free samples… (Ins)"),
+    HubAttachTo => ("Добавить выбранные в проект «{name}»", "Add selected to project “{name}”"),
+    HubAttachNoTarget => ("Выберите проект слева", "Select a project on the left"),
+    HubForgetFree => ("Убрать из списка (Del)", "Remove from list (Del)"),
+    HubMenuOpen => ("Открыть", "Open"),
+    HubMoveTo => ("Перенести в проект", "Move to project"),
+    HubAttachMenu => ("Добавить в проект", "Add to project"),
+    HubDetach => ("Убрать в свободные", "Move to free samples"),
+    HubDeleteProject => ("Удалить проект…", "Delete project…"),
+    HubCopyPath => ("Копировать путь", "Copy path"),
+    HubNoPending => ("Нет изменений", "No changes"),
+    HubPendingN => ("Изменений: {n}", "Changes: {n}"),
+    HubPendingTip => (
+        "Изменения применятся по «Принять»; «Отмена» их отбросит",
+        "Changes apply on Accept; Cancel discards them",
+    ),
+    HubUndo => ("Отменить это изменение", "Undo this change"),
+    HubUndoAll => ("Отменить все изменения", "Undo all changes"),
+    HubAcceptN => ("Принять ({n})", "Accept ({n})"),
+    HubStCurrent => ("текущий", "current"),
+    HubStNew => ("новый", "new"),
+    HubStRenamed => ("было: {name}", "was: {name}"),
+    HubStMissing => ("файл не найден", "file not found"),
+    HubStUnreadable => ("не читается", "unreadable"),
+    HubStLoading => ("загрузка…", "loading…"),
+    HubStAdded => ("+ добавится", "+ to be added"),
+    HubStMovedFrom => ("← из {name}", "← from {name}"),
+    HubStOpen => ("открыт", "open"),
+    HubEmptyProject => ("пусто — перетащите сюда семплы", "empty — drag samples here"),
+    HubProjectsEmpty => (
+        "Проектов нет. Создайте новый (Ctrl+N) или добавьте существующий (Ctrl+O).",
+        "No projects. Create one (Ctrl+N) or add an existing one (Ctrl+O).",
+    ),
+    HubFreeEmpty => (
+        "Свободных семплов нет. Добавьте файлы кнопкой сверху или перетащите семпл из проекта.",
+        "No free samples. Add files with the button above or drag a sample out of a project.",
+    ),
+    HubDropInto => ("{n} → «{name}»", "{n} → “{name}”"),
+    HubDropFree => ("{n} → свободные", "{n} → free samples"),
+    HubDropNowhere => ("{n} — сюда нельзя", "{n} — cannot drop here"),
+    HubErrExists => ("Проект с таким именем уже есть", "A project with this name already exists"),
+    HubErrName => ("Недопустимое имя проекта", "Invalid project name"),
+    HubErrDuplicate => ("Семпл уже в этом проекте", "The sample is already in this project"),
+    HubErrNotLoaded => (
+        "Семплы проекта ещё не прочитаны — раскройте проект",
+        "The project's samples are not loaded yet — expand the project",
+    ),
+    HubErrAlreadyFree => ("Файл уже в списке свободных", "The file is already a free sample"),
+    HubErrIsCurrent => (
+        "Открытый проект нельзя убрать из списка",
+        "The open project cannot be removed from the list",
+    ),
+    HubErrUnavailable => ("Действие недоступно", "Action unavailable"),
+    HubPlanDropped => (
+        "Часть изменений снята: проекты изменились на диске",
+        "Some changes were dropped: projects changed on disk",
+    ),
+    HubHint => (
+        "Перетаскивайте семплы между проектами и свободными · Del — убрать · F2 — переименовать · Enter — открыть",
+        "Drag samples between projects and free samples · Del removes · F2 renames · Enter opens",
+    ),
+    HubSelected => ("Выбрано: {n}", "Selected: {n}"),
+    HubApplying => ("Применение: {done}/{total}", "Applying: {done}/{total}"),
+    HubOpCreate => ("Создать проект «{name}»", "Create project “{name}”"),
+    HubOpRename => ("Переименовать «{from}» → «{to}»", "Rename “{from}” → “{to}”"),
+    HubOpDelete => ("Удалить проект «{name}»", "Delete project “{name}”"),
+    HubOpForget => ("Убрать из списка «{name}»", "Remove “{name}” from the list"),
+    HubOpAttach => ("{sample} → «{to}»", "{sample} → “{to}”"),
+    HubOpMove => ("{sample}: «{from}» → «{to}»", "{sample}: “{from}” → “{to}”"),
+    HubRegistryCorrupt => (
+        "Список свободных семплов был повреждён — отложен как «{file}», список начат заново",
+        "The free-sample list was corrupt — kept as “{file}”, the list starts empty",
+    ),
+    HubRegistryUnreadable => (
+        "Список свободных семплов не прочитан ({err}) — в этой сессии он не сохраняется",
+        "The free-sample list could not be read ({err}) — it is not saved this session",
+    ),
+    HubOpDetach => ("{sample}: из «{from}» в свободные", "{sample}: “{from}” → free samples"),
+    HubOpAddFree => ("{sample} → свободные", "{sample} → free samples"),
+    HubOpForgetFree => ("{sample}: убрать из свободных", "{sample}: remove from free samples"),
+    HubConfirmApplyTitle => ("Применить изменения?", "Apply changes?"),
+    HubConfirmDelete => (
+        "Файл проекта «{name}» будет удалён с диска.",
+        "Project file “{name}” will be deleted from disk.",
+    ),
+    HubConfirmDeleteFrees => (
+        "Его семплы станут свободными ({count}): {names}.",
+        "Its samples become free ({count}): {names}.",
+    ),
+    HubConfirmDeleteEmpty => ("Семплов в нём нет.", "It has no samples."),
+    HubConfirmDeleteUnreadable => (
+        "Список его семплов не читается — свободными они не станут.",
+        "Its sample list cannot be read — its samples will not become free.",
+    ),
+    HubDeleteWaitsRead => (
+        "Читается список семплов «{name}» — удаление встанет в план после чтения…",
+        "Reading the samples of “{name}” — the deletion is staged once they are read…",
+    ),
+    HubConfirmAnnotations => (
+        "Семплов уходит из проектов: {n}. Их имена функций, комментарии и индекс в прежнем проекте будут потеряны.",
+        "Samples leaving projects: {n}. Their function names, comments and index in the old project will be lost.",
+    ),
+    HubConfirmApply => ("Применить", "Apply"),
+    HubConfirmDiscardTitle => ("Отбросить изменения?", "Discard changes?"),
+    HubConfirmDiscardBody => (
+        "Неприменённых изменений: {n}. Они будут потеряны.",
+        "Unapplied changes: {n}. They will be lost.",
+    ),
+    HubConfirmDiscard => ("Отбросить", "Discard"),
+    HubSampleUnlocked => ("анализ открыт", "analysis open"),
+    HubSampleAnalyzed => ("функции найдены", "functions ready"),
+    CloseTabTitle => ("Закрыть вкладку", "Close tab"),
+    CloseTabBody => ("Закрыть эту вкладку семпла?", "Close this sample tab?"),
+    CloseTabDirtyBody => (
+        "Есть несохранённые данные. Сохранить индекс функций в проект перед закрытием?",
+        "There are unsaved changes. Save the function index to the project before closing?",
+    ),
+    CloseTabSave => ("Сохранить", "Save"),
+    CloseTabDiscard => ("Не сохранять", "Don't save"),
+    CloseTabConfirm => ("Закрыть", "Close"),
+    FunctionsFilterHint => ("имя или RVA…", "name or RVA…"),
+    FunctionsLoading => ("поиск функций…", "finding functions…"),
+    ColStart => ("Старт", "Start"),
+    AnalysisBusy => ("Анализ", "Analyzing"),
+    AnalysisIdle => ("Нет активного анализа", "No analysis running"),
+    AnalysisPaused => ("на паузе", "paused"),
+    AnalysisPhaseReading => ("Чтение", "Reading"),
+    AnalysisPhaseParsing => ("Разбор", "Parsing"),
+    AnalysisPhaseFunctions => ("Функции", "Functions"),
+    AnalysisPhaseSymbols => ("Символы", "Symbols"),
+    AnalysisPhaseCfg => ("CFG", "CFG"),
+    AnalysisPhaseListing => ("Листинг", "Listing"),
+    AnalysisPhaseDecompile => ("Декомпиляция", "Decompile"),
+    AnalysisPhaseXrefs => ("Перекрёстки", "Xrefs"),
+    AnalysisPhaseSearch => ("Поиск", "Search"),
+    AnalysisPhaseDone => ("Готово", "Done"),
+    AnalysisPhasePending => ("ожидание", "pending"),
+    NavBack => ("Назад", "Back"),
+    NavForward => ("Вперёд", "Forward"),
+    SearchTitle => ("Поиск", "Search"),
+    SearchRun => ("Искать", "Search"),
+    SearchEmpty => ("Нет результатов", "No results"),
+    SearchInRange => ("Только в текущей функции", "Current function only"),
+    SearchButtonTip => ("Поиск (Ctrl+F)", "Search (Ctrl+F)"),
+    SearchMatchCase => ("Учитывать регистр", "Match case"),
+    SearchWhole => ("Целиком", "Whole string"),
+    SearchNoFunction => ("Нет текущей функции", "No current function"),
+    SearchOf => ("из", "of"),
+    SearchLimitReached => (
+        "показаны первые находки: достигнут предел",
+        "showing the first hits: limit reached",
+    ),
+    ColSection => ("СЕКЦИЯ", "SECTION"),
+    SampleOfferTitle => ("Образ открыт", "Sample opened"),
+    SampleOfferBody => (
+        "Запустить автоанализ после загрузки функций, чтобы заполнить карту статуса? «Не сейчас» — образ открыт и без него; запустить можно позже кнопкой «Запустить автоанализ» на панели инструментов.",
+        "Run autoanalysis after functions load to fill the status map? «Not now» keeps the sample open without it; start it later with «Run autoanalysis» on the toolbar.",
+    ),
+    SampleOfferAuto => ("Анализировать", "Analyze"),
+    SampleOfferLater => ("Не сейчас", "Not now"),
+    SampleOfferLabelFile => ("Файл", "File"),
+    SampleOfferLabelKind => ("Тип", "Kind"),
+    SampleOfferLabelBits => ("Разрядность", "Bitness"),
+    SampleOfferLabelBase => ("База образа", "Image base"),
+    SampleOfferLabelEntry => ("Точка входа (VA)", "Entry point (VA)"),
+    SampleOfferLabelEntryRva => ("Точка входа (RVA)", "Entry point (RVA)"),
+    SampleOfferLabelFileSize => ("Размер файла", "File size"),
+    SampleOfferLabelVirtSize => ("Виртуальный размер", "Virtual size"),
+    SampleOfferLabelTimestamp => ("TimeDateStamp", "TimeDateStamp"),
+    SampleOfferLabelSubsystem => ("Подсистема", "Subsystem"),
+    SampleOfferLabelPdb => ("PDB рядом", "Sidecar PDB"),
+    SampleOfferLabelSections => ("Секции", "Sections"),
+    SampleOfferLabelModules => ("Модули", "Modules"),
+    SampleOfferLabelFunctions => ("Функции", "Functions"),
+    SampleOfferLabelVerFile => ("FileVersion", "FileVersion"),
+    SampleOfferLabelVerProduct => ("ProductVersion", "ProductVersion"),
+    SampleOfferLabelVerCompany => ("CompanyName", "CompanyName"),
+    SampleOfferLabelVerDesc => ("FileDescription", "FileDescription"),
+    SampleOfferLabelVerOrig => ("OriginalFilename", "OriginalFilename"),
+    PaneImports => ("Импорты", "Imports"),
+    PaneExports => ("Экспорты", "Exports"),
+    PaneLocalTypes => ("Локальные типы", "Local Types"),
+    PaneStrings => ("Строки", "Strings"),
+    AutoanalyzePause => ("Приостановить автоанализ", "Pause autoanalyze"),
+    AutoanalyzeResume => ("Продолжить автоанализ", "Resume autoanalyze"),
+    /// UIFIX-1: «Запустить автоанализ» на панели инструментов вкладки.
+    AutoanalyzeStart => ("Запустить автоанализ", "Run autoanalysis"),
+    AutoanalyzeStartTip => (
+        "Автоанализ этого образа ещё не запускался: снять снимки всех функций и заполнить карту статуса",
+        "Autoanalysis of this sample has not run yet: snapshot every function and fill the status map",
+    ),
+    AutoanalyzeStartWaiting => (
+        "Автоанализ начнётся, как только загрузится список функций",
+        "Autoanalysis starts as soon as the function list is loaded",
+    ),
+    AutoanalyzeStartNoFunctions => (
+        "Список функций не загрузился — анализировать нечего",
+        "The function list failed to load — nothing to analyze",
+    ),
+    /// Явное сохранение: кнопка в шапке пула и tooltip'ы.
+    SaveNow => ("Сохранить сейчас (Ctrl+S)", "Save now (Ctrl+S)"),
+    SaveNoProject =>
+        ("Проект не открыт — сохранять некуда", "No project is open — nothing to save to"),
+    SaveDone => ("Проект сохранён", "Project saved"),
+    /// Пере-чтение overlay проекта (rename/comment писал другой процесс).
+    ReloadFromDisk =>
+        ("Перечитать имена и комментарии (Ctrl+R)", "Reload names and comments (Ctrl+R)"),
+    ReloadNoProject =>
+        ("Проект не открыт — читать нечего", "No project is open — nothing to reload"),
+    ReloadDone => ("Overlay проекта обновлён с диска", "Project overlay refreshed from disk"),
+    ReloadFailed => ("Не удалось перечитать overlay", "Overlay reload failed"),
+    /// Debug-context tool window (minidump-only): title, sections
+    /// (Exception / Threads / Handles / Modules), empty-state.
+    PaneDebug => ("Отладка", "Debug"),
+    DebugExceptionHeader => ("Исключение", "Exception"),
+    DebugThreadsHeader => ("Нити", "Threads"),
+    DebugHandlesHeader => ("Хендлы", "Handles"),
+    DebugUnloadedHeader => ("Выгруженные модули", "Unloaded modules"),
+    /// T8: Hidden modules (`lm v` в WinDbg) — модули не в стандартном списке.
+    DebugHiddenHeader => ("Скрытые модули", "Hidden modules"),
+    DebugNoException => (
+        "Нет исключения — дамп снят с работающего процесса",
+        "No exception — dump of a running process",
+    ),
+    DebugNoThreads => ("Нет нитей в потоке", "No threads in the stream"),
+    DebugNoStack => (
+        "Стек не раскручен (нет thread context или битые фреймы)",
+        "Stack not walked (no thread context or broken frames)",
+    ),
+    DebugNoHandles => (
+        "Нет хендлов (нужен MiniDumpWithHandleData)",
+        "No handles (needs MiniDumpWithHandleData)",
+    ),
+    DebugNoUnloaded => ("Нет выгруженных модулей", "No unloaded modules"),
+    /// T8: пустая секция «Hidden modules» — писатель не дал `PEB.Ldr` /
+    /// memory-info list, либо действительно ничего не спрятано.
+    DebugNoHidden => ("Скрытых модулей нет", "No hidden modules"),
+    /// EXT-1: модули без страницы заголовков в дампе (`MiniDumpNormal`) и
+    /// откуда их байты — с диска или ниоткуда.
+    DebugHeaderlessHeader => ("Модули без страниц в дампе", "Modules without pages in the dump"),
+    DebugNoHeaderless =>
+        ("Заголовки всех модулей — в дампе", "Every module's headers are in the dump"),
+    DebugImageFromDisk => ("образ с диска", "image from disk"),
+    DebugImageMissing => ("образа нет — не читается", "no image — not read"),
+    /// T8: короткие ярлыки для колонки `Evidence` таблицы hidden modules.
+    /// Все — существительные без глагола, помещаются в узкую ячейку.
+    HiddenEvInLdrNotInList => ("В Ldr, не в списке", "In Ldr, not in list"),
+    HiddenEvInListNotInLdr => ("В списке, не в Ldr", "In list, not in Ldr"),
+    HiddenEvUnlinkedInLoad => ("Отвязан из InLoadOrder", "Unlinked from InLoadOrder"),
+    HiddenEvUnlinkedInMemory => ("Отвязан из InMemoryOrder", "Unlinked from InMemoryOrder"),
+    HiddenEvUnlinkedInInit => ("Отвязан из InInitOrder", "Unlinked from InInitOrder"),
+    HiddenEvPeHeader => ("PE-заголовок в регионе", "PE header in region"),
+    HiddenEvImageRegion => ("MEM_IMAGE-регион", "MEM_IMAGE region"),
+    HiddenEvOther => ("Другое (новый rdex-вариант)", "Other (new rdex kind)"),
+    /// `crash_summary` баннер сверху и кнопка копирования стеков.
+    DebugCrashedIn => ("Упало в", "Crashed in"),
+    DebugCopyStacks => ("Копировать стеки", "Copy stacks"),
+    DebugStacksCopied => ("Стеки скопированы", "Stacks copied"),
+    /// Тулбар графа CFG/Flow: hover-подсказки чекбоксов и кнопок.
+    GraphFit => ("вписать граф (F)", "fit graph (F)"),
+    GraphMinimap => ("миникарта", "minimap"),
+    GraphAnimate => ("анимации", "animations"),
+    GraphPulse => ("пульс рёбер", "edge pulse"),
+    GraphDim => ("приглушать несвязанное", "dim unrelated"),
+    GraphLabels => ("подписи T/F у ветвлений", "T/F edge labels"),
+    GraphStats => ("оверлей статистики", "stats overlay"),
+    GraphDirection => ("направление", "direction"),
+    GraphEdges => ("стиль рёбер", "edge style"),
+    GraphWheelZoom => ("колесо ↔ zoom", "wheel ↔ zoom"),
+    StatusSample => ("образец:", "cur.sample:"),
+    StatusRenameSessionOnly => (
+        "Имя действует до закрытия: образ не в проекте",
+        "Name lives until close: the sample is not in a project",
+    ),
+    RenameTitle => ("Имя функции", "Function name"),
+    RenameHint => ("F2 / двойной клик — переименовать", "F2 / double-click — rename"),
+    RenameApply => ("Применить", "Apply"),
+    RenameCancel => ("Отмена", "Cancel"),
+    ColIat => ("IAT", "IAT"),
+    ColOrdinal => ("ОРДИНАЛ", "ORDINAL"),
+    ColSize => ("РАЗМЕР", "SIZE"),
+    /// A14: колонки окна Консоли.
+    ColTime => ("ВРЕМЯ", "TIME"),
+    ColLevel => ("УРОВЕНЬ", "LEVEL"),
+    ColTarget => ("ЦЕЛЬ", "TARGET"),
+    ColMessage => ("СООБЩЕНИЕ", "MESSAGE"),
+    /// A14: подпись контекстного меню заголовка таблицы Консоли.
+    ConsoleColumnsMenu => ("Колонки", "Columns"),
+    ColSegment => ("СЕГМЕНТ", "SEGMENT"),
+    ColLength => ("ДЛИНА", "LEN"),
+    ColKind => ("ТИП", "KIND"),
+    ColText => ("ТЕКСТ", "TEXT"),
+    TableFilterHint => ("фильтр…", "Filter"),
+    ImportsEmpty => ("Нет импортов", "No imports"),
+    ExportsEmpty => ("Нет экспортов", "No exports"),
+    TypesEmpty =>
+        ("Нет типов — нет PDB или арена пуста", "No types — no PDB or the arena is empty"),
+    StringsEmpty => ("Нет строк", "No strings"),
+    ImportsLoading => ("чтение импортов…", "reading imports…"),
+    ExportsLoading => ("чтение экспортов…", "reading exports…"),
+    TypesLoading => ("чтение типов…", "reading types…"),
+    StringsLoading => ("чтение строк…", "reading strings…"),
+    StringKindAscii => ("ASCII", "ASCII"),
+    StringKindUtf16 => ("UTF-16", "UTF-16"),
+    MainEntry => ("[main entry]", "[main entry]"),
+    TypesDefEmpty => ("Выберите тип", "Select a type"),
+    /// Статус: переход по ссылке листинга не удался (`{addr}` — адрес).
+    StatusFollowFailed => (
+        "Переход не удался: {addr} вне листинга",
+        "Cannot follow: {addr} is not in the listing",
+    ),
+    /// Статус: `N` на метке блока — имена меток пока не хранятся.
+    StatusRenameLabelUnsupported => (
+        "Метки блоков пока не переименовываются — только функции",
+        "Block labels cannot be renamed yet — only functions",
+    ),
+    /// Toast: комментарий не сохранён в `.vectre`. Подстрочный `{err}` —
+    /// причина от redb / файловой системы.
+    CommentNotSaved => (
+        "Комментарий не сохранён в проект: {err}",
+        "Comment not saved to the project: {err}",
+    ),
+    /// Toast: rename не записан в `.vectre` (диск / redb сломались).
+    /// In-memory rename применён — на следующем открытии проекта старое
+    /// имя вернётся, поэтому пользователю надо это видеть, а не только
+    /// в журнал (D3-C1/D4-D3 аудита autoanalyze).
+    RenameNotSaved => (
+        "Переименование не сохранено в проект: {err}",
+        "Rename not saved to the project: {err}",
+    ),
+    /// Toast: индекс функций не записан в `.vectre` (после discovery /
+    /// autoanalyze). Такой же класс тихой потери, как rename.
+    IndexNotSaved => (
+        "Индекс функций не сохранён в проект: {err}",
+        "Function index not saved to the project: {err}",
+    ),
+    /// Toast: пользовательский seed «Make function here» (B9b, P в IDA)
+    /// не записан в `.vectre`. Оптимистичный FunctionRow откачен.
+    MakeFunctionNotSaved => (
+        "«Сделать функцией» не сохранено в проект: {err}",
+        "Make function not saved to the project: {err}",
+    ),
+    /// Toast: клик «Make function» без открытого проекта — persist
+    /// невозможен, seed прожил бы только эту сессию. Пока просто
+    /// подсказка без выполнения действия.
+    MakeFunctionNoProject => (
+        "«Сделать функцией»: образ не в проекте — семя сохраняется в .vectre",
+        "Make function: the sample is not in a project — the seed is persisted in .vectre",
+    ),
+    /// Toast: клик «Make function» по не-исполняемому адресу (data
+    /// section, вне секций, между функциями). Действие отклонено.
+    MakeFunctionNotCode => (
+        "«Сделать функцией»: адрес вне исполняемой секции",
+        "Make function: address is outside any executable section",
+    ),
+    /// Toast (UI-C-12): seed'ы «Make function here» не прочитались — индекс функций не сохраняется.
+    SeedsUnreadable => (
+        "Пользовательские функции образа не прочитаны из проекта — индекс функций не будет сохранён: {err}",
+        "User functions of the image could not be read from the project — the function index will not be saved: {err}",
+    ),
+    /// Toast (UI-C-10): «Сохранить» до конца загрузки функций — сохранять нечего.
+    SaveNotReady => (
+        "Функции ещё загружаются — сохранять пока нечего",
+        "Functions are still loading — nothing to save yet",
+    ),
+    /// Статус (UI-C-13): `X` до конца discovery — входящие перекрёстки ждут финального списка функций.
+    StatusXrefsWaitDiscovery => (
+        "Перекрёстные ссылки — после поиска функций",
+        "Cross-references are available once function discovery finishes",
+    ),
+    /// Подсказка библиотеки в Импортах (UI-V-20).
+    ImportTipLibrary => (
+        "{name} · {count} импортов · клик — свернуть/развернуть",
+        "{name} · {count} imports · click to collapse/expand",
+    ),
+    /// Подсказка импорта: куда ведёт клик (UI-V-20).
+    ImportTipGoto => ("Перейти к IAT-слоту {addr} · {name}", "Go to IAT slot {addr} · {name}"),
+    /// Подсказка строки Сегментов (UI-V-20).
+    SegmentTipGoto => ("Перейти к {name} · {addr}", "Go to {name} · {addr}"),
+    /// Подсказка ячейки начала сегмента (UI-V-20).
+    SegmentTipStart => ("Начало сегмента {name}", "Start of segment {name}"),
+    /// Метка отложенного импорта (`/DELAYLOAD`) после имени в Импортах.
+    ImportDelayTag => ("[отложенный]", "[delay-load]"),
+    /// STR-UI: чип «Строки» на панели инструментов — подсказка.
+    StringsToolTip =>
+        ("Строки этого образца — отдельное окно", "Strings of this sample — own window"),
+    /// Заголовок окна строк образца; `{name}` — имя образца.
+    StringsWindowTitle => ("Строки — {name}", "Strings — {name}"),
+    StringsFilterHint => ("подстрока, без учёта регистра", "substring, case-insensitive"),
+    StringsRegexHint => ("регулярное выражение", "regular expression"),
+    StringsRegexTip => (
+        "Регулярное выражение (синтаксис Rust regex), без учёта регистра",
+        "Regular expression (Rust regex syntax), case-insensitive",
+    ),
+    /// Неверное регулярное выражение; `{err}` — текст ошибки `regex`.
+    StringsRegexError => ("Ошибка в выражении: {err}", "Invalid expression: {err}"),
+    StringsMinLen => ("мин. длина", "min length"),
+    StringsMinLenTip => ("Не короче стольких символов", "At least this many characters"),
+    /// Флажок вида строк; `{kind}` — подпись вида.
+    StringsKindTip => ("Показывать строки вида {kind}", "Show {kind} strings"),
+    /// Строка состояния: `{shown}` из `{total}`.
+    StringsShown => ("{shown} из {total}", "{shown} of {total}"),
+    StringsFiltering => ("фильтрация…", "filtering…"),
+    StringsXrefsPending => ("ссылки считаются…", "counting references…"),
+    StringsXrefsWait => (
+        "число ссылок — после поиска функций",
+        "reference counts — after function discovery",
+    ),
+    StringsGoListing => ("Перейти в листинг", "Go to listing"),
+    StringsGoHex => ("Показать в Hex", "Show in Hex"),
+    StringsCopyAddr => ("Копировать адрес", "Copy address"),
+    StringsCopyText => ("Копировать текст", "Copy text"),
+    StringsCopyRows =>
+        ("Копировать выделенное (адрес и текст)", "Copy selection (address and text)"),
+    StringsShowXrefs => ("Показать ссылки", "Show references"),
+    ColXrefs => ("XREF", "XREF"),
+    /// Подсказка «Сохранить», когда есть несохранённое (`App::has_unsaved`).
+    SaveHasUnsaved => (
+        "Есть несохранённое — сохранить сейчас (Ctrl+S)",
+        "Unsaved changes — save now (Ctrl+S)",
+    ),
+    /// Подтверждение паузы автоанализа.
+    PauseConfirmTitle => ("Приостановить автоанализ?", "Pause autoanalysis?"),
+    PauseConfirmBody => (
+        "Автоанализ текущего образца остановится до нажатия «Продолжить». \
+         Уже посчитанное не пропадёт.",
+        "Autoanalysis of the current sample stops until you press Resume. \
+         Nothing computed so far is lost.",
+    ),
+    ConfirmYes => ("Да", "Yes"),
+    /// «Сохранить» не записал индекс: пользовательские функции не прочитаны.
+    SaveBlockedSeeds => (
+        "пользовательские функции образа не прочитаны из проекта",
+        "the image's user functions could not be read from the project",
+    ),
+}
