@@ -7,7 +7,7 @@
 //! (`UConstantColor::GetColor(float)`): без возвращаемого типа, соглашения о
 //! вызове, доступа, `const` у `this` и слов `class`/`struct`/`enum`,
 //! `unsigned int` → `uint`; собирается из структуры демангла rdex
-//! (`rdex::demangle::msvc_structured`, фасад 13), а где структуры нет
+//! (`rdex::facts::msvc_structured`, фасад 13), а где структуры нет
 //! (RTTI, `vftable`, отказ rdex) — из полного текста теми же правилами.
 
 mod short;

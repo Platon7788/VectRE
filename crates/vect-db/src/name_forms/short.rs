@@ -1,6 +1,6 @@
 //! Короткая форма как у IDA: из структуры демангла MSVC или из текста.
 
-use rdex::demangle::msvc_signature::{
+use rdex::facts::{
     MsvcFunction, MsvcName, MsvcSymbol, MsvcType, NameComponent, SymbolArgumentKind,
     TemplateArgument, Thunk,
 };
@@ -11,7 +11,7 @@ use super::text::{from_text, strip_parameters};
 /// Формы искажённого имени; `None` — демангер отказал или вернул то же.
 pub(super) fn forms_of(name: &str) -> Option<NameForms> {
     if name.starts_with('?') {
-        let answer = rdex::demangle::msvc_structured(name).ok()?;
+        let answer = rdex::facts::msvc_structured(name).ok()?;
         let full = answer.name;
         if full.is_empty() || full == name {
             return None;
