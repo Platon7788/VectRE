@@ -8,7 +8,8 @@
 
 use std::collections::BTreeMap;
 
-use vect_analysis::direct_call_targets;
+use vect_analysis::{CodeSource, direct_call_targets};
+use vect_disasm::Flow;
 
 use crate::queries::{Function, cfg, disassembler, functions};
 use crate::{Db, ImageInput, PageSource};
@@ -68,4 +69,36 @@ pub fn call_graph(db: &dyn Db, img: ImageInput) -> CallGraph {
         g.callees.insert(caller, callees);
     }
     g
+}
+
+/// Места прямых `call` функции `f`: `(адрес вызова, цель)` по возрастанию
+/// цели, затем места (LST-2: `CODE XREF: f+1A↑p` у начала вызываемой — с
+/// местом, а не только с функцией из [`call_graph`]). Правило вызова — как
+/// у [`direct_calls`]: цель есть и это не следующая инструкция.
+#[salsa::tracked(returns(ref))]
+pub fn call_sites<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Vec<(u64, u64)> {
+    let dis = disassembler(img.parsed(db).bits());
+    let src = PageSource::new(db, img);
+    let mut out = Vec::new();
+    for (_, block) in cfg(db, img, f).blocks() {
+        let mut at = block.start;
+        while at < block.end {
+            let want = dis.max_insn_len().min((block.end - at) as usize);
+            let Some(bytes) = (1..=want).rev().find_map(|n| src.bytes_at(at, n)) else { break };
+            let d = dis.decode_insn(&bytes, at);
+            if d.flow == Flow::Call
+                && let Some(target) = d.target
+                && target != d.next_addr()
+            {
+                out.push((at, target));
+            }
+            if d.next_addr() <= at {
+                break;
+            }
+            at = d.next_addr();
+        }
+    }
+    out.sort_unstable_by_key(|&(site, target)| (target, site));
+    out.dedup();
+    out
 }

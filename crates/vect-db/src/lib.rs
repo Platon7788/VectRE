@@ -126,6 +126,7 @@ mod decomp_query;
 mod facts_query;
 mod find;
 mod fingerprint_query;
+mod frame_names;
 mod heaps_query;
 mod image_query;
 mod layout_query;
@@ -141,7 +142,7 @@ mod ssa_census_query;
 mod summary_query;
 mod working_set;
 
-pub use calls_query::{CallGraph, call_graph, direct_calls};
+pub use calls_query::{CallGraph, call_graph, call_sites, direct_calls};
 pub use cancel::{QueryStop, job_cancel, job_flag, unwind_cancelled};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
 pub use data_query::{
@@ -155,6 +156,10 @@ pub use decomp_query::{
 pub use facts_query::{discovery_facts, function_map};
 pub use find::{FindScan, MAX_FIND_HITS, Pattern, PatternError, find_bytes, find_bytes_scan};
 pub use fingerprint_query::{FunctionFingerprint, fingerprints};
+pub use frame_names::{
+    FrameOperand, FrameRefs, FrameVar, FramedKind, FramedTok, StackOperand, frame_named,
+    frame_refs, nasm_number,
+};
 pub use heaps_query::dump_heaps;
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use layout_query::{
