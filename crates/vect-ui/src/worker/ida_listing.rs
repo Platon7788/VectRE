@@ -13,7 +13,7 @@
 //! Разбор экспорта, доказательства и сверка — общие с `xtask` файлы
 //! (`#[path]` наружу крейта, как общие фикстуры тестов).
 
-#[allow(dead_code)]
+// `export.rs` сам разрешает `dead_code` (зеркало схемы целиком).
 #[path = "../../../../xtask/src/ida/export.rs"]
 mod export;
 #[allow(dead_code)]
