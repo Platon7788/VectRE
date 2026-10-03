@@ -3,7 +3,8 @@
 use egui_listing::{Line, LineBuilder, LineKind, SymbolId};
 use vect_disasm::{Decoded, Tok, TokKind};
 
-use super::{NameCtx, target_token};
+use super::NameCtx;
+use super::data::target_token;
 
 /// Строка инструкции: префикс, мнемоника и операнды по токенам декодера.
 pub(crate) fn instruction(d: &Decoded, bytes: &[u8], segment: &str, ctx: &NameCtx<'_>) -> Line {
