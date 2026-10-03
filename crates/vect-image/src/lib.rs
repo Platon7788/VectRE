@@ -69,7 +69,12 @@
 // коду в `vect_db::image_diagnostics`, MCP-инструмент `heaps`. Поднят с
 // локального `main` remu64 (9d126cfd) до публикации: `refs/facts/published`
 // = 534af005, там ещё 16 (проверено 2026-10-02).
-const _: () = assert!(rdex::facts::FACTS_VERSION == 17);
+// 18 (PEB-TEB64, additive, F18): `MinidumpLoader::process_environment_blocks`
+// — PEB каждого мира дампа, подтверждённый self-pointer'ом TEB; TEB читается
+// только при доказанной ширине. Сигнатуры `peb_address`/`get_teb_address` те
+// же; нашему коду править нечего. Поднят с локального `main` remu64
+// (fe749b3d) до публикации (проверено 2026-10-03).
+const _: () = assert!(rdex::facts::FACTS_VERSION == 18);
 
 mod cancel;
 mod directories;
