@@ -2907,3 +2907,27 @@ IDAPython — теперь и имена кадра, XREF и `endp` можно �
 `2026-09-27-backlog.md` (классы по числу, rdex или VectRE, выигрыш, риски);
 находки листинга — к LST-4 (строка очереди дополнена), строк — STR, кадра —
 CS.
+
+**Проверка.**
+1. `cargo test -p xtask` (13 тестов `ida`, ворота `ida_parity`), `cargo test
+   -p vect-ui --lib` (621, ворота `ida_names_gate`, `line_build` — 14),
+   `cargo test -p vect-db --test queries_test` (`function_sources`) — PASS.
+2. `cargo xtask check` целиком, одним прогоном (после исправления
+   `clippy::duplicated_attributes` в первом) — PASS: fmt 2,5 с, clippy,
+   clippy-shipped, tests 787 с (1 643 теста, среди них `ida_parity` и
+   `ida_names_gate`), tests-db 364 с, tests-lift, tests-mcp 781 с, tests-cli,
+   deny.
+3. `RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps -p vect-ui` и с
+   `--document-private-items` — PASS.
+4. Прогоны на образцах: `Engine.dll` через `--ida-db` (копия базы, 3 мин
+   экспорта; `Engine.dll.i64` владельца — та же дата и размер; экспорт
+   байт в байт как ручной), корпус (`traps-x86-Od`, `traps-x64-Od`),
+   `powrprof.dll` с PDB Microsoft из локального кэша.
+5. Чистота: копии баз IDA и экспорты удалены (`D:\tmp\vectre-lst3`);
+   `target/lst3`, `target/lst3x` (release для замеров) удалены, `target/debug`
+   после проверки — `cargo clean --profile dev` (было 63 ГБ, осталось 4,7 ГБ
+   чужого `release`). Смок-прогон `idat` в начале батча (ещё с пользовательским
+   `IDAUSR`) добавил строку в «недавние файлы» IDA владельца
+   (`HKCU\Software\Hex-Rays\IDA\History64`) — убрана; одна старая запись,
+   которую она вытеснила, не восстановима.
+6. `../remu64` за батч не сдвигался (`90f6d214`, FACTS 18).
