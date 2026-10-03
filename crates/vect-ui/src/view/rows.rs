@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use vect_print::folded_function_name;
 use vect_project::ImageKind;
 
+#[cfg(doc)]
+use super::ViewState;
 use super::rva_of;
 
 /// Вкладка рабочей поверхности — один образ, не функция.

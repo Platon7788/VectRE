@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+#[cfg(doc)]
+use super::FunctionRow;
 use super::functions::row_index_in;
 use super::{LoadState, ViewState, is_scratch, va_of};
 

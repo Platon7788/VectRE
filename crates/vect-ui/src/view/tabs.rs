@@ -3,6 +3,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+#[cfg(doc)]
+use super::FunctionRow;
 use super::{ImageTab, LoadState, ViewState, is_scratch, rva_of};
 
 impl ViewState {

@@ -3,6 +3,8 @@
 use egui_listing::Line;
 use vect_db::LayoutKind;
 
+#[cfg(doc)]
+use crate::data_items::DataIndex;
 use crate::data_items::TargetName;
 use crate::line_build;
 
