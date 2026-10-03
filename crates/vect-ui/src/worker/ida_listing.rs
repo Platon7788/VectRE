@@ -101,10 +101,35 @@ fn compare(binary: &Path, export: &export::Export, cap: usize) -> NameStats {
     let code_relocs = vect_db::code_relocations(db, img).sites.clone();
     let proof =
         proof::Proof { image: img.parsed(db), ptr_relocs: &ptr_relocs, code_relocs: &code_relocs };
-    names::compare(export, &lines, &proof, &BTreeMap::new(), cap)
+    names::compare(
+        export,
+        &lines,
+        &proof,
+        &BTreeMap::new(),
+        &pdb_names(binary, img.parsed(db).base()),
+        cap,
+    )
 }
 
-/// Метрики ворот имён: только против правды байтов.
+/// Имена функций из PDB рядом с бинарём корпуса — правда об именах (как
+/// `FuncTruth::names` в `xtask`).
+fn pdb_names(binary: &Path, base: u64) -> BTreeMap<u64, Vec<String>> {
+    let Ok(bytes) = std::fs::read(binary.with_extension("pdb")) else {
+        return BTreeMap::new();
+    };
+    let mut out: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    let procs = vect_symbols::pdb_functions(&bytes, base).unwrap_or_default();
+    let publics = vect_symbols::pdb_public_functions(&bytes, base).unwrap_or_default();
+    for f in procs.iter().chain(&publics) {
+        let v = out.entry(f.addr).or_default();
+        if !v.contains(&f.name) {
+            v.push(f.name.clone());
+        }
+    }
+    out
+}
+
+/// Метрики ворот имён: только против правды (байты, PDB).
 fn metrics(st: &NameStats) -> Vec<(String, usize)> {
     let sum = |f: fn(&names::NameClass) -> usize| st.classes.values().map(f).sum::<usize>();
     vec![

@@ -12,7 +12,7 @@
 //! - **нет** (дамп без символов): всё — «не проверено», доказательства по
 //!   байтам и потоку — в `functions.rs`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -44,6 +44,9 @@ pub struct FuncTruth {
     /// Начала кусков, которые не функции (фрагменты `.pdata` с
     /// `UNW_FLAG_CHAININFO`): начало там — не ложь, а другой взгляд на тело.
     pub chunks: BTreeSet<u64>,
+    /// Имена функций из PDB по началу (процедура — без декорации, публичный
+    /// символ — как в PDB): правда об именах в операндах.
+    pub names: BTreeMap<u64, Vec<String>>,
 }
 
 impl FuncTruth {
@@ -57,6 +60,7 @@ impl FuncTruth {
         let mut starts = BTreeSet::new();
         let mut extents = Vec::new();
         let mut chunks = BTreeSet::new();
+        let mut names: BTreeMap<u64, Vec<String>> = BTreeMap::new();
         let mut source = Vec::new();
         let mut level = Level::None;
         for b in image.function_bounds_slice() {
@@ -88,6 +92,12 @@ impl FuncTruth {
                 }
             }
             starts.extend(publics.iter().map(|f| f.addr));
+            for f in procs.iter().chain(&publics) {
+                let v = names.entry(f.addr).or_default();
+                if !v.contains(&f.name) {
+                    v.push(f.name.clone());
+                }
+            }
             level = if corpus && !procs.is_empty() { Level::Full } else { Level::Partial };
         }
         extents.sort_unstable();
@@ -95,7 +105,7 @@ impl FuncTruth {
         if source.is_empty() {
             source.push("none".into());
         }
-        Ok(FuncTruth { level, source: source.join("; "), starts, extents, chunks })
+        Ok(FuncTruth { level, source: source.join("; "), starts, extents, chunks, names })
     }
 
     /// Известное тело, строго внутри которого лежит `addr`.

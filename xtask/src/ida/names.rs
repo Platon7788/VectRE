@@ -10,7 +10,9 @@
 //!   инструкции (у образа с релокациями её отсутствие — доказательство
 //!   числа);
 //! - `off_X` (по `X` лежит указатель) — релокация слота `X`;
-//! - строка `aFoo` — байты `X` — строка.
+//! - строка `aFoo` — байты `X` — строка;
+//! - имя функции — PDB (правда о именах; VectRE открывает бинарь без PDB,
+//!   как и IDA, так что имя из сигнатур FLIRT у IDA — её заслуга).
 
 use std::collections::BTreeMap;
 
@@ -211,11 +213,29 @@ fn ida_op_text(ops: &[Op]) -> String {
 
 /// Сверить имена в операндах. `known` — ручные вердикты по сырому имени
 /// (демангл: `?m_pLastAttrName@FL2XMLNode@@0PB_WB` — правда у VectRE).
+/// Совпадает ли имя стороны (сырое или короткое) с одним из имён PDB.
+fn named_as(raw: &str, short: &str, truth: &[String]) -> bool {
+    truth.iter().any(|t| t == raw || t == short)
+}
+
+/// Чья правда по PDB, если у адреса есть имя в PDB и ему отвечает ровно
+/// одна сторона.
+fn by_pdb(truth: Option<&Vec<String>>, ida: (&str, &str), ours: (&str, &str)) -> Option<Who> {
+    let t = truth?;
+    match (named_as(ida.0, ida.1, t), named_as(ours.0, ours.1, t)) {
+        (true, false) => Some(Who::Ida),
+        (false, true) => Some(Who::Ours),
+        (true, true) => Some(Who::Both),
+        (false, false) => None,
+    }
+}
+
 pub fn compare(
     export: &Export,
     ours: &[OurLine],
     bytes: &Proof<'_>,
     known: &BTreeMap<String, Who>,
+    pdb_names: &BTreeMap<u64, Vec<String>>,
     cap: usize,
 ) -> NameStats {
     let mut st = NameStats::default();
@@ -271,7 +291,8 @@ pub fn compare(
                 continue;
             }
             let ofam = family(&r.mangled);
-            let who = judge_pair(bytes, to, raw, &r.mangled);
+            let who = by_pdb(pdb_names.get(&to), (raw, ida_short), (&r.mangled, &r.short))
+                .unwrap_or_else(|| judge_pair(bytes, to, raw, &r.mangled));
             let class = if ifam == ofam {
                 format!("name: both {ifam}, different text")
             } else {

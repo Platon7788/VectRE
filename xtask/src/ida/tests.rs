@@ -121,6 +121,7 @@ fn truth_says_true_false_or_unknown_by_its_level() {
         starts: BTreeSet::from([0x1000, 0x2000]),
         extents: vec![(0x1000, 0x1100), (0x2000, 0x2040)],
         chunks: BTreeSet::from([0x1080]),
+        names: Default::default(),
     };
     assert_eq!(t.start(0x1000), Verdict::True);
     assert_eq!(t.start(0x1010), Verdict::False, "inside a known body");

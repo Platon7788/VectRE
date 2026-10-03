@@ -249,7 +249,8 @@ pub fn compare(
     let known = verdicts::for_input(&all, &sha);
     if let Some(l) = listing {
         let lines = read_listing(l)?;
-        let st = names::compare(&export, &lines, &proof, &verdicts::demangle_map(&known), examples);
+        let known = verdicts::demangle_map(&known);
+        let st = names::compare(&export, &lines, &proof, &known, &truth.names, examples);
         let s = names_section(&st, &mut rep);
         rep.sections.push(s);
     }
