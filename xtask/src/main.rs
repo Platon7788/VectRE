@@ -8,6 +8,7 @@
 #![deny(unsafe_code)]
 
 mod checks;
+mod compare;
 mod corpus;
 mod disk;
 mod functions_audit;

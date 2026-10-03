@@ -2,23 +2,13 @@
 
 use vect_symbols::PdbFunction;
 
-use super::export::{Export, Truth};
-use super::metrics::Comparison;
+use crate::compare::first_addrs;
+use crate::compare::sets::Comparison;
+use crate::compare::truth::Truth;
+
+use super::export::Export;
 
 // ── печать ─────────────────────────────────────────────────────────────────
-
-/// Сколько адресов печатать в списках: десять или все (`--all`).
-pub(super) fn shown(all: bool) -> usize {
-    if all { usize::MAX } else { 10 }
-}
-
-pub(super) fn first_addrs(v: &[u64], n: usize) -> String {
-    let mut s: Vec<String> = v.iter().take(n).map(|a| format!("{a:#x}")).collect();
-    if v.len() > n {
-        s.push("…".into());
-    }
-    s.join(" ")
-}
 
 pub(super) fn print_comparison(label: &str, c: &Comparison, truth: Option<&Truth>, n: usize) {
     println!("{label}");

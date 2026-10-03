@@ -1,9 +1,10 @@
 use std::path::Path;
 
-use super::export::corpus_objects;
 use super::headless::headless_in;
-use super::metrics::{GotoRate, Recall, count_gotos, count_lines};
+use super::metrics::{GotoRate, count_gotos, count_lines};
 use super::*;
+use crate::compare::sets::Recall;
+use crate::compare::truth::corpus_objects;
 
 const FIXTURE: &str = include_str!("../../tests/fixtures/ghidra-export.json");
 
