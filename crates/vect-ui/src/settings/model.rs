@@ -42,6 +42,9 @@ pub struct ApplicationSettings {
     pub autosave_logs: bool,
     /// LST-1: how C++ names are shown (`names`: `short` / `full` / `mangled`).
     pub name_display: vect_db::NameDisplay,
+    /// LST-2: frame names in operands and the XREF cap
+    /// (`listing_frame_names`, `listing_xrefs`).
+    pub listing: crate::listing_look::ListingLook,
 }
 
 impl Default for ApplicationSettings {
@@ -56,6 +59,7 @@ impl Default for ApplicationSettings {
             autosave_functions_after_autoanalyze: true,
             autosave_logs: false,
             name_display: vect_db::NameDisplay::Short,
+            listing: crate::listing_look::ListingLook::default(),
         }
     }
 }
@@ -338,6 +342,14 @@ impl Settings {
             .get_str("application", "names")
             .and_then(vect_db::NameDisplay::from_key)
             .unwrap_or_default();
+        let listing = crate::listing_look::ListingLook {
+            frame_names: doc.get_bool("application", "listing_frame_names").unwrap_or(true),
+            xref_cap: doc
+                .get_int("application", "listing_xrefs")
+                .map_or(crate::listing_look::XREF_CAP_DEFAULT, |n| {
+                    n.clamp(1, i64::from(crate::listing_look::XREF_CAP_MAX)) as u8
+                }),
+        };
         let layout = doc.get_str("tiles", "layout").unwrap_or("").to_owned();
         let port = |key: &str, default: u16| {
             doc.get_int("mcp", key).unwrap_or(i64::from(default)).clamp(1, 65535) as u16
@@ -356,6 +368,7 @@ impl Settings {
                 autosave_functions_after_autoanalyze,
                 autosave_logs,
                 name_display,
+                listing,
             },
             tiles: TilesSettings { layout },
             mcp: McpSettings {
@@ -423,6 +436,9 @@ impl Settings {
         );
         doc.set("application", "autosave_logs", Value::Bool(self.application.autosave_logs));
         doc.set("application", "names", Value::Str(self.application.name_display.key().to_owned()));
+        let look = self.application.listing;
+        doc.set("application", "listing_frame_names", Value::Bool(look.frame_names));
+        doc.set("application", "listing_xrefs", Value::Int(i64::from(look.xref_cap)));
         if !self.tiles.layout.is_empty() {
             doc.set("tiles", "layout", Value::Str(self.tiles.layout.clone()));
         }
@@ -541,7 +557,7 @@ mod tests {
         assert!(!text.contains("[proxy]"));
         assert_eq!(
             text,
-            "[meta]\nschema = 1\n\n[application]\nnav_visibility = \"always-visible\"\nlanguage = \"ru\"\nautosave_functions_after_discover = true\nautosave_functions_after_autoanalyze = true\nautosave_logs = false\nnames = \"short\"\n"
+            "[meta]\nschema = 1\n\n[application]\nnav_visibility = \"always-visible\"\nlanguage = \"ru\"\nautosave_functions_after_discover = true\nautosave_functions_after_autoanalyze = true\nautosave_logs = false\nnames = \"short\"\nlisting_frame_names = true\nlisting_xrefs = 8\n"
         );
     }
 
@@ -559,6 +575,22 @@ mod tests {
             Settings::from_document(&bogus).application.name_display,
             vect_db::NameDisplay::Short
         );
+    }
+
+    /// LST-2: вид листинга — `listing_frame_names`, `listing_xrefs`; предел
+    /// вне 1…64 прижимается к границе.
+    #[test]
+    fn listing_look_round_trips_and_clamps_the_cap() {
+        let mut s = Settings::default();
+        assert_eq!(s.application.listing, crate::listing_look::ListingLook::default());
+        s.application.listing.frame_names = false;
+        s.application.listing.xref_cap = 2;
+        let back = Settings::from_document(&s.to_document());
+        assert_eq!(back.application.listing, s.application.listing);
+        let wide = crate::settings::format::parse("[application]\nlisting_xrefs = 1000\n").unwrap();
+        assert_eq!(Settings::from_document(&wide).application.listing.xref_cap, 64);
+        let zero = crate::settings::format::parse("[application]\nlisting_xrefs = 0\n").unwrap();
+        assert_eq!(Settings::from_document(&zero).application.listing.xref_cap, 1);
     }
 
     #[test]

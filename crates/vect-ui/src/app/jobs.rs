@@ -72,6 +72,7 @@ impl App {
                 rva,
                 names,
                 display: self.view.name_display(),
+                frame_names: self.view.listing_look().frame_names,
                 prev_addr,
                 next_addr,
                 light: false,

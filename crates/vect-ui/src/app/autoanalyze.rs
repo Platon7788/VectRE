@@ -176,6 +176,7 @@ impl App {
                             rva,
                             names: Arc::clone(&names),
                             display,
+                            frame_names: false,
                             prev_addr: None,
                             next_addr: None,
                             light: true,

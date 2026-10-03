@@ -227,6 +227,7 @@ fn retry_copy(job: &Job) -> Option<(u64, Job)> {
             rva,
             names,
             display,
+            frame_names,
             prev_addr,
             next_addr,
             light,
@@ -240,6 +241,7 @@ fn retry_copy(job: &Job) -> Option<(u64, Job)> {
             rva: *rva,
             names: Arc::clone(names),
             display: *display,
+            frame_names: *frame_names,
             prev_addr: *prev_addr,
             next_addr: *next_addr,
             light: *light,
@@ -248,12 +250,13 @@ fn retry_copy(job: &Job) -> Option<(u64, Job)> {
             open_gen: *open_gen,
             names_version: *names_version,
         },
-        Job::ListingChunk { image_id, key, names, display, comments, generation } => {
+        Job::ListingChunk { image_id, key, names, display, look, comments, generation } => {
             Job::ListingChunk {
                 image_id: *image_id,
                 key: *key,
                 names: Arc::clone(names),
                 display: *display,
+                look: *look,
                 comments: Arc::clone(comments),
                 generation: *generation,
             }

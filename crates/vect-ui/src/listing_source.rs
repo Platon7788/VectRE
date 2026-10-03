@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use egui_listing::{JumpArrow, LineBuilder, LineKind, LineMark, ListingSource, VisibleLines, Xref};
 
+mod frame_tip;
+
 use crate::listing_doc::ListingDoc;
 use crate::view::FunctionRow;
 
@@ -99,6 +101,9 @@ pub(crate) struct DocSource<'a> {
 pub(crate) struct NameTips {
     pub mode: vect_db::NameDisplay,
     pub loc: crate::i18n::Locale,
+    /// LST-2: разрядность образа — операнд в машинном коде в подсказке над
+    /// именем кадра; `0` — не известна (подсказки нет).
+    pub bits: u32,
 }
 
 impl NameTips {
@@ -257,7 +262,7 @@ impl ListingSource for DocSource<'_> {
     }
 
     fn hint(&self, ctx: &egui_listing::LineContext<'_>, out: &mut egui_listing::Hint) -> bool {
-        self.names.hint(self.functions, ctx, out)
+        self.names.hint(self.functions, ctx, out) || self.names.frame_hint(ctx, out)
     }
 }
 

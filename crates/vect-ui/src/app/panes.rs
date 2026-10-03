@@ -105,6 +105,7 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                                 names: crate::listing_source::NameTips {
                                     mode: self.view.name_display(),
                                     loc: self.locale,
+                                    bits: self.view.current_image().map_or(0, |i| i.bits),
                                 },
                                 progress: self.progress,
                                 xrefs: self.xrefs.unwrap_or(&empty),

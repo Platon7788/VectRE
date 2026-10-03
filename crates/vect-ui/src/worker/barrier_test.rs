@@ -92,6 +92,7 @@ fn chunk(id: u64, key: u64) -> Job {
         key,
         names: Arc::new(BTreeMap::new()),
         display: vect_db::NameDisplay::default(),
+        look: Default::default(),
         comments: Arc::new(BTreeMap::new()),
         generation: 7,
     }

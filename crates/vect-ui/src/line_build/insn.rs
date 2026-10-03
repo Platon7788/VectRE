@@ -1,6 +1,7 @@
 //! Строка инструкции: мнемоника и операнды по токенам декодера, имена и подсказки ссылок.
 
-use egui_listing::{Line, LineBuilder, LineKind, SymbolId};
+use egui_listing::{Line, LineBuilder, LineKind, SymbolId, Token, TokenClass};
+use vect_db::FramedKind;
 use vect_disasm::{Decoded, Tok, TokKind};
 
 use super::NameCtx;
@@ -41,8 +42,27 @@ pub(crate) fn instruction(d: &Decoded, bytes: &[u8], segment: &str, ctx: &NameCt
     {
         rest = &rest[1..];
     }
-    for t in rest {
-        operand(&mut b, t, d, ctx);
+    // LST-2: операнд стека с именем кадра (`[ebp+arg_4]`); смещение в
+    // тексте не то, что знает кадр, — как есть.
+    let framed = ctx.frame.get(&d.addr).and_then(|op| vect_db::frame_named(rest, op));
+    match framed {
+        Some(pieces) => {
+            for p in pieces {
+                match p.kind {
+                    FramedKind::Tok(kind) => {
+                        operand(&mut b, &Tok { kind, text: p.text }, d, ctx);
+                    }
+                    FramedKind::Name => {
+                        b.token(Token::new(&p.text, TokenClass::Symbol));
+                    }
+                }
+            }
+        }
+        None => {
+            for t in rest {
+                operand(&mut b, t, d, ctx);
+            }
+        }
     }
     if let Some(hint) = ctx.data.and_then(|data| reference_hint(d, data)) {
         b.comment(&hint);

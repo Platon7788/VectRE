@@ -36,4 +36,23 @@ impl ViewState {
     pub(super) fn name_epoch(&self) -> u64 {
         self.name_epoch
     }
+
+    /// LST-2: вид листинга (имена кадра, предел XREF).
+    pub(crate) fn listing_look(&self) -> crate::listing_look::ListingLook {
+        self.listing_look
+    }
+
+    /// LST-2: сменить вид листинга; `true` — сменился (чанки листинга
+    /// пересобрать; анализ не повторяется). Имена кадра видны и в узлах
+    /// графа снимка — их смена растит версию имён, как режим имён.
+    pub(crate) fn set_listing_look(&mut self, look: crate::listing_look::ListingLook) -> bool {
+        if self.listing_look == look {
+            return false;
+        }
+        if self.listing_look.frame_names != look.frame_names {
+            self.name_epoch = self.name_epoch.wrapping_add(1);
+        }
+        self.listing_look = look;
+        true
+    }
 }

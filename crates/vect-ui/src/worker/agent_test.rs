@@ -115,6 +115,7 @@ fn light_snapshot() -> Job {
         rva: 0x1000,
         names: Arc::default(),
         display: vect_db::NameDisplay::default(),
+        frame_names: false,
         prev_addr: None,
         next_addr: None,
         light: true,

@@ -21,6 +21,7 @@
 //! показывается её именем; `[rsp+50h]` не трогается.
 
 mod data;
+mod function;
 mod insn;
 #[cfg(test)]
 mod tests;
@@ -40,6 +41,10 @@ pub(crate) use data::data_directive;
 pub(crate) use data::{
     data_row, field_row, fill_row, import_row, labelled_bytes_row, pointer_row, ref_field_row,
     runtime_function_row, rva_row, string_row, struct_header, value_row,
+};
+pub(crate) use function::{
+    blank, frame_definition, function_end, linked_continuation, linked_meta, set_item_comment,
+    set_label_comment,
 };
 pub(crate) use insn::instruction;
 
@@ -72,6 +77,10 @@ pub(crate) struct NameCtx<'a> {
     /// Данные образа: имена строк/импортов/данных для операндов и
     /// подсказки `; "text"`. `None` — голые адреса (срез функции для окон).
     pub data: Option<&'a crate::data_items::DataIndex<'a>>,
+    /// LST-2: операнды стека с именем кадра по адресу инструкции
+    /// (`vect_db::FrameRefs::operand`); пусто — имена кадра выключены или
+    /// не доказаны.
+    pub frame: &'a BTreeMap<u64, vect_db::FrameOperand>,
 }
 
 impl NameCtx<'_> {
@@ -254,38 +263,6 @@ fn char_split(s: &str, at: usize) -> (&str, &str) {
         }
     }
     s.split_at(byte_idx)
-}
-
-/// XREF-строка над функцией: `CODE XREF: main+2Ah ↑p` / `CALL: parse ↓o`.
-/// Отличие от [`header_meta`] — имя цели идёт `symbol_ref`-токеном:
-/// двойной клик в виджете `egui-listing` навигирует по нему как по
-/// обычной символьной ссылке.
-///
-/// `text` — plain-fallback для копирования и hover-текста; настоящие
-/// колонки строит через токены.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn xref_meta(
-    addr: u64,
-    segment: &str,
-    prefix: &str,
-    target_name: &str,
-    target_addr: u64,
-    dir: char,
-    suffix: char,
-    text: &str,
-) -> Line {
-    let mut line = Line::default();
-    let mut b = LineBuilder::new(&mut line);
-    let tail = format!(" {dir}{suffix}");
-    b.kind(LineKind::Comment)
-        .address(addr)
-        .segment(segment)
-        .keyword(prefix)
-        .symbol_ref(target_name, SymbolId(target_addr), Some(target_addr))
-        .keyword(&tail)
-        .comment(text);
-    drop(b);
-    line
 }
 
 /// Метка базового блока `loc_XXXX:` перед инструкцией — целью перехода

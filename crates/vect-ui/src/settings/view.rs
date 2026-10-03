@@ -2,6 +2,8 @@
 //! bar with the gear, close cross, resize handles — is the `egui-window`
 //! tool window the caller wraps it in (`app/tool_windows.rs::show_settings`).
 
+mod listing;
+
 use std::path::Path;
 
 use egui::{FontId, Frame, Margin, RichText, TextEdit, Ui};
@@ -150,6 +152,9 @@ fn show_program_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bo
             .color(tokens.muted.to_color32()),
     );
     if show_names_setting(ui, tokens, settings) {
+        changed = true;
+    }
+    if listing::show_listing_setting(ui, tokens, settings) {
         changed = true;
     }
 

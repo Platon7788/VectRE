@@ -607,7 +607,11 @@ pub(crate) fn show(
             Some(LoadState::Ready(rows)) => rows,
             _ => &[],
         },
-        names: crate::listing_source::NameTips { mode: f.view.name_display(), loc: f.locale },
+        names: crate::listing_source::NameTips {
+            mode: f.view.name_display(),
+            loc: f.locale,
+            bits: 0,
+        },
     };
     Some(egui_listing::listing(
         ui,

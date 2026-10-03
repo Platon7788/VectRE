@@ -320,7 +320,10 @@ impl App {
     /// снимки, граф, C, поиск и таблица Функций пересобираются по версии
     /// имён. Анализ не повторяется.
     pub(crate) fn sync_name_display(&mut self) {
-        if !self.view.set_name_display(self.settings.application.name_display) {
+        let names = self.view.set_name_display(self.settings.application.name_display);
+        // LST-2: вид листинга — только чанки листинга.
+        let look = self.view.set_listing_look(self.settings.application.listing);
+        if !names && !look {
             return;
         }
         let ids: Vec<u64> = self.view.images().iter().map(|t| t.image_id).collect();

@@ -341,6 +341,7 @@ pub(super) fn handle_job(
             rva,
             names,
             display,
+            frame_names,
             prev_addr,
             next_addr,
             light,
@@ -373,6 +374,7 @@ pub(super) fn handle_job(
                     light,
                     &names,
                     display,
+                    frame_names,
                     &mut report,
                 ),
                 None => Err("image is not loaded".into()),
@@ -449,10 +451,10 @@ pub(super) fn handle_job(
                 .unwrap_or_default();
             Msg::DataNames { image_id, names: Arc::new(names) }
         }
-        Job::ListingChunk { image_id, key, names, display, comments, generation } => {
+        Job::ListingChunk { image_id, key, names, display, look, comments, generation } => {
             match slot_for(opened, image_id, msgs.epoch) {
                 Some(slot) => {
-                    let (lines, arrows) = build_chunk(&slot, key, &names, &comments, display);
+                    let (lines, arrows) = build_chunk(&slot, key, &names, &comments, display, look);
                     Msg::ListingChunk { image_id, key, lines, arrows, generation }
                 }
                 None => {

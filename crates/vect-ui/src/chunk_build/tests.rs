@@ -8,6 +8,8 @@ use vect_db::LayoutKind;
 const BASE: u64 = 0x1000_0000;
 const TEXT: u64 = BASE + 0x1000;
 const RDATA: u64 = BASE + 0x2000;
+mod frame;
+
 const WIDE: &str = "CClientSocket::OnUserConnect";
 
 /// PE32 x86: `.text` (RX) по RVA 0x1000 и `.rdata` (R) по 0x2000, по
@@ -177,7 +179,7 @@ fn a_utf16_string_outside_any_function_is_one_du_line_with_its_label() {
     assert_eq!(lit.text, format!("'{WIDE}'"));
     assert_eq!(s.bytes.len(), WIDE.len() * 2 + 2, "text and the terminator, one line");
     assert!(code_text(s).ends_with(",0"), "{}", code_text(s));
-    assert!(comment(s).starts_with("DATA XREF: sub_10001000+5h"), "{}", comment(s));
+    assert!(comment(s).starts_with("DATA XREF: sub_10001000+5\u{2191}o"), "{}", comment(s));
     let _ = std::fs::remove_file(path);
 }
 
@@ -261,7 +263,7 @@ fn referenced_data_gets_a_sized_label_and_its_xref() {
     assert_eq!(code_text(s), "aHelloWorld     db 'Hello, world',0");
     let d = at(&lines, RDATA + 0x10, LineKind::Data);
     assert_eq!(code_text(d), "dword_10002010  dd 12345678h");
-    assert!(comment(d).starts_with("DATA XREF: sub_10001000+16h"), "{}", comment(d));
+    assert!(comment(d).starts_with("DATA XREF: sub_10001000+16\u{2191}r"), "{}", comment(d));
     let zeros = at(&lines, RDATA + 0x14, LineKind::Data);
     assert_eq!(code_text(zeros), "db 0FECh dup(0)");
     let _ = std::fs::remove_file(path);
@@ -323,7 +325,7 @@ fn comments_at(lines: &[Line], addr: u64) -> Vec<String> {
 /// Пункты 1, 4, 5: слот по релокации в `.rdata` — указатель, даже когда
 /// цель ничем не названа; цель получает строку-метку с тем же именем,
 /// что у операнда, и IDA-список `DATA XREF` по строке на ссылку (не
-/// больше `XREF_LINES`, у последней — ` ...`). Всё это — факты о байтах:
+/// больше предела «Листинг», у последней — ` ...`). Всё это — факты о байтах:
 /// видно и до discovery.
 #[test]
 fn a_relocated_slot_points_at_unnamed_data_which_gets_the_same_label_and_its_xrefs() {
@@ -348,9 +350,9 @@ fn a_relocated_slot_points_at_unnamed_data_which_gets_the_same_label_and_its_xre
     let target = at(&lines, RDATA + 0x200, LineKind::Data);
     assert_eq!(target.label_token().map(|t| t.text.as_str()), Some("unk_10002200"));
     let xrefs = comments_at(&lines, RDATA + 0x200);
-    assert_eq!(xrefs.len(), crate::data_items::XREF_LINES, "{xrefs:#?}");
-    assert_eq!(xrefs[0], "DATA XREF: .rdata:10002100 \u{2191}o");
-    assert_eq!(xrefs[1], ".rdata:10002104 \u{2191}o");
+    assert_eq!(xrefs.len(), usize::from(crate::listing_look::XREF_CAP_DEFAULT), "{xrefs:#?}");
+    assert_eq!(xrefs[0], "DATA XREF: .rdata:10002100\u{2191}o");
+    assert_eq!(xrefs[1], ".rdata:10002104\u{2191}o");
     assert!(xrefs[7].ends_with(" ..."), "nine refs, eight shown: {xrefs:#?}");
     // Продолжения — в колонке комментариев, за строкой элемента.
     let i = lines.iter().position(|l| std::ptr::eq(l, target)).expect("target line");
@@ -506,7 +508,13 @@ fn msvc_rtti_vftables_and_unwind_info_render_as_named_structures() {
         })
         .expect("the field links its target");
     let xrefs = comments_at(&lines_of(target), target).join("\n");
-    assert!(xrefs.contains(&format!("{:X} ", col + 12)), "{xrefs}");
+    let xref_at = col + 12;
+    assert!(
+        [format!("{xref_at:X}\u{2191}o"), format!("{xref_at:X}\u{2193}o")]
+            .iter()
+            .any(|x| xrefs.contains(x)),
+        "{xrefs}"
+    );
 
     let (td, _) = find(LayoutKind::TypeDescriptor);
     let lines = lines_of(td);

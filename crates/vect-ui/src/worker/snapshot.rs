@@ -119,6 +119,7 @@ pub(super) fn snapshot_of<F>(
     light: bool,
     names: &Arc<BTreeMap<u64, String>>,
     display: vect_db::NameDisplay,
+    frame_names: bool,
     report: &mut F,
 ) -> Result<FunctionSnapshot, String>
 where
@@ -169,7 +170,14 @@ where
     // параметров: `Foo::bar(a1)`, не `Foo::bar(int)(a1)`.
     let c_names = name_view(slot, names, View::MergedC, display);
     // Тело узлов CFG — токенами листинга.
-    attach_cfg_lines(slot, addr, listing, &cfg, &shown, imports, &mut listing_insns);
+    // LST-2: имена кадра — как в листинге; полный снимок и так считает
+    // кадр (декомпиляция), L1 `frame_refs` поверх него дёшев.
+    let frame = if frame_names {
+        super::chunk::frame_operands(slot, &[addr], 0, u64::MAX)
+    } else {
+        BTreeMap::new()
+    };
+    attach_cfg_lines(slot, addr, listing, &cfg, &shown, imports, &frame, &mut listing_insns);
     report(AnalysisPhase::Decompile, Some(0.90), format!("decompile 0x{addr:X}"));
     let printed = decompile_with_names(&slot.db, slot.img, f, Some(&c_names));
     let mut c = decompile_text(&slot.path, slot.bits, addr, &printed);
@@ -315,6 +323,7 @@ fn listing_insns(
 /// совпадает). Прыжок на начало блока — `loc_X` (как заголовок узла), на
 /// начало функции — `sub_X`/имя; импорт через IAT, которого нет в
 /// операндах, — комментарием, как раньше в тексте.
+#[allow(clippy::too_many_arguments)]
 fn attach_cfg_lines(
     slot: &Opened,
     fn_addr: u64,
@@ -322,6 +331,7 @@ fn attach_cfg_lines(
     cfg: &[CfgBlock],
     names: &BTreeMap<u64, String>,
     imports: &BTreeMap<u64, String>,
+    frame: &BTreeMap<u64, vect_db::FrameOperand>,
     insns: &mut [ListingInsn],
 ) {
     let sections = slot_sections(slot);
@@ -329,7 +339,7 @@ fn attach_cfg_lines(
     let labels: std::collections::BTreeSet<u64> =
         cfg.iter().map(|b| b.start).filter(|&s| s != fn_addr).collect();
     let funcs = [fn_addr];
-    let ctx = NameCtx { names, sections, funcs: &funcs, labels: &labels, data: None };
+    let ctx = NameCtx { names, sections, funcs: &funcs, labels: &labels, data: None, frame };
     let raw = listing.blocks.iter().flat_map(|b| b.insns.iter());
     for (insn, i) in insns.iter_mut().zip(raw) {
         debug_assert_eq!(insn.addr, i.addr);

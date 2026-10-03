@@ -100,8 +100,14 @@ pub(super) fn gap_item(
             value,
             seg,
             &bytes,
-            xref.as_deref(),
+            xref.as_ref().map(|c| c.text.as_str()),
         ));
+        // Комментарий ведёт к первой ссылке (LST-2).
+        if let Some(a) = xref.and_then(|c| c.link)
+            && let Some(comment) = lines.last_mut().and_then(|l| l.comment.as_mut())
+        {
+            comment.link = Some(egui_listing::LinkTarget::Address(a));
+        }
         return at + ptr as u64;
     }
     // 4. Структура RTTI и `UNWIND_INFO`: заголовок и поля.
@@ -161,9 +167,8 @@ pub(super) fn gap_item(
         }
         let n = (bound - at).min(DATA_ROW);
         if let Some(bytes) = image.bytes_at(at, n as usize) {
-            let first = comments.first().map(String::as_str);
+            let first = comments.first().map(|c| c.text.as_str());
             let line = line_build::labelled_bytes_row(at, &label, &bytes, seg, first);
-            // Первый комментарий уже в строке — `push_item` добавит остальные.
             push_item(lines, line, &comments, seg);
             return at + n;
         }
