@@ -6635,6 +6635,7 @@ dependencies = [
  "syn 2.0.119",
  "vect-analysis",
  "vect-db",
+ "vect-disasm",
  "vect-image",
  "vect-symbols",
  "windows-sys 0.61.2",

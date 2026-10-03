@@ -16,6 +16,8 @@ vect-symbols.workspace = true
 # `xtask functions-audit`: чтение секций/памяти образа и трейт `CodeSource`
 # (`is_executable`, `data_ranges`) для sweep-а слотов указателей в данных.
 vect-image.workspace    = true
+# `xtask compare-ida`: токены и поток инструкций нашего декодера.
+vect-disasm.workspace   = true
 vect-analysis.workspace = true
 serde.workspace        = true
 serde_json.workspace   = true

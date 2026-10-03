@@ -47,10 +47,14 @@ use std::time::Instant;
 
 use anyhow::{Context, bail, ensure};
 
-use export::{Decompiled, Export, Truth};
+use export::{Decompiled, Export};
 use headless::{default_probe_roots, find_headless, run_headless};
-use metrics::{Comparison, ours_goto_rate, print_goto_rate};
-use report::{first_addrs, print_comparison, print_traps, shown};
+use metrics::{ours_goto_rate, print_goto_rate};
+use report::{print_comparison, print_traps};
+
+use crate::compare::sets::Comparison;
+use crate::compare::truth::Truth;
+use crate::compare::{first_addrs, shown};
 
 // ── команда ────────────────────────────────────────────────────────────────
 

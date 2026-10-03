@@ -2,35 +2,25 @@
 
 use vect_symbols::PdbFunction;
 
-use super::export::{Export, Truth};
-use super::metrics::Comparison;
+use crate::compare::first_addrs;
+use crate::compare::sets::Comparison;
+use crate::compare::truth::Truth;
+
+use super::export::Export;
 
 // ── печать ─────────────────────────────────────────────────────────────────
-
-/// Сколько адресов печатать в списках: десять или все (`--all`).
-pub(super) fn shown(all: bool) -> usize {
-    if all { usize::MAX } else { 10 }
-}
-
-pub(super) fn first_addrs(v: &[u64], n: usize) -> String {
-    let mut s: Vec<String> = v.iter().take(n).map(|a| format!("{a:#x}")).collect();
-    if v.len() > n {
-        s.push("…".into());
-    }
-    s.join(" ")
-}
 
 pub(super) fn print_comparison(label: &str, c: &Comparison, truth: Option<&Truth>, n: usize) {
     println!("{label}");
     println!(
         "  ours {}  ghidra {}  both {}  ours-only {}  ghidra-only {}",
         c.ours,
-        c.ghidra,
+        c.theirs,
         c.both,
         c.ours_only.len(),
-        c.ghidra_only.len()
+        c.theirs_only.len()
     );
-    if let (Some(ro), Some(rg)) = (&c.recall_ours, &c.recall_ghidra) {
+    if let (Some(ro), Some(rg)) = (&c.recall_ours, &c.recall_theirs) {
         println!(
             "  recall vs PDB: ours {}/{} = {:.4}   ghidra {}/{} = {:.4}",
             ro.hit,
@@ -64,8 +54,8 @@ pub(super) fn print_comparison(label: &str, c: &Comparison, truth: Option<&Truth
     if !c.ours_only.is_empty() {
         println!("  ours-only:   {}", first_addrs(&c.ours_only, n));
     }
-    if !c.ghidra_only.is_empty() {
-        println!("  ghidra-only: {}", first_addrs(&c.ghidra_only, n));
+    if !c.theirs_only.is_empty() {
+        println!("  ghidra-only: {}", first_addrs(&c.theirs_only, n));
     }
 }
 

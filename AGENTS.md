@@ -70,7 +70,8 @@ for the architecture.
 - `crates/` — 18 workspace members, one responsibility each
   (see the crate table in `docs/VectRE-Concept-v2.4.md`)
 - `xtask/` — housekeeping tools (`check`, `gates`, `size`, `split-verify`,
-  `compare-ghidra`, `functions-audit`, …)
+  `compare-ghidra`, `compare-ida` — IDA as a witness against PDB/byte truth,
+  [docs/ida.md](docs/ida.md), `functions-audit`, …)
 - `docs/` — architecture, MCP reference, stage journals
 - `corpus/` — MSVC-built test binaries + PDB truth for `corpus_gate`
 

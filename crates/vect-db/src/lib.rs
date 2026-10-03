@@ -176,7 +176,7 @@ pub use names_query::{
     plain_function_names, rdex_names,
 };
 pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, patch};
-pub use perf_facts::{discovery_sources, open_stats};
+pub use perf_facts::{FunctionSource, discovery_sources, function_sources, open_stats};
 pub use search::{
     HitKind, MAX_HITS, SearchError, SearchHit, SearchMode, SearchOptions, SearchQuery, search,
     search_bounded, search_with,

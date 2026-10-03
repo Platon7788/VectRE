@@ -1,0 +1,18 @@
+# Known verdicts for `cargo xtask compare-ida` (LST-3): disagreements with IDA
+# whose truth was established by hand or by a witness, with the justification.
+# IDA is a witness, not the truth: an entry says who is right and why.
+#
+# Columns are separated by ` | `:
+#   kind | where | key | who | justification
+# kind:
+#   demangle           - key is the raw mangled name; `where` is `*` (any
+#                        binary). Applied to the short-form name comparison.
+#   pointer-vs-string  - key is the target address (hex) of an operand IDA
+#                        names `off_X` (a pointer lives there) and VectRE
+#                        names `aFoo` (a string there); `where` is the input's
+#                        sha256 prefix. Checked against the byte proof:
+#                        the report says whether the proof agrees.
+# who: ida | ours | both
+
+demangle | * | ?m_pLastAttrName@FL2XMLNode@@0PB_WB | ours | R28.1: the trailing storage class `B` of a pointer variable is the pointee's cv, not the pointer's. cl.exe (x86 and x64) gives `static const wchar_t* m_pLastAttrName` for `0PB_WB` and `static const wchar_t* const` for `0QB_WB`; dbghelp (and IDA, which prints its text) renders both as `wchar_t const * const`. rdex follows the compiler: witness rows m30/c30 in remu64 vendor/undname/tests/witness, test rdex/tests/demangle_host_oracle.rs::dbghelp_reads_a_pointer_variables_trailing_cv_as_the_pointers (rdex 715a42b6, task R28).
+pointer-vs-string | a3134f16f4f831fa | 0x63EFA018 | ours | Engine.dll (owner's UE2 module dump): `push 63EFA018h` is the `expr` argument of appFailAssert(expr, file, line=0x298); the bytes at 63EFA018 are the C string "Index+Count<=ArrayNum" with its terminator. IDA's `off_63EFA018` reads its first dword 0x65646E49 ("Inde") as a pointer (and makes byte_65646E49 for it). The dump carries no base relocations, so the proof is the text itself: the pointer-sized slot lies inside a longer NUL-terminated string (Proof::pointer_is_text).
