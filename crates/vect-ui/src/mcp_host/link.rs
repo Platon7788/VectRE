@@ -142,14 +142,30 @@ impl GuiLink for UiLink {
             return Box::pin(async { Err(GuiGone::Closing) });
         }
         (self.bridge.wake)();
+        // Остановка хоста ([`Self::close`]) кончает ожидание сразу — и
+        // приёма, и ответа: App на выходе не тикает и конверт не берёт, а
+        // принятый держит до конца (ответ после подтверждения писателя).
+        // Без этого вызов висел до предела слива соединений (`GRACE`) и
+        // получал обрыв (HTTP 500), а не «VectRE GUI is closing» (LST-2).
+        // Запись, принятая App, всё равно дописывается писателем: клиент
+        // видит ошибку, а не «успех» без записи (спек MG §13).
+        let closed = self.closed.clone();
         Box::pin(async move {
-            match tokio::time::timeout(ACCEPT_WAIT, accepted_rx).await {
-                Err(_elapsed) => return Err(GuiGone::NotResponding),
-                // Конверт уронен, не принят: App закрывается.
-                Ok(Err(_)) => return Err(GuiGone::Closing),
-                Ok(Ok(())) => {}
+            let wait = async {
+                match tokio::time::timeout(ACCEPT_WAIT, accepted_rx).await {
+                    Err(_elapsed) => return Err(GuiGone::NotResponding),
+                    // Конверт уронен, не принят: App закрывается.
+                    Ok(Err(_)) => return Err(GuiGone::Closing),
+                    Ok(Ok(())) => {}
+                }
+                reply_rx.await.map_err(|_| GuiGone::Closing)
+            };
+            // Готовый ответ — главнее остановки: «записано» не теряется.
+            tokio::select! {
+                biased;
+                r = wait => r,
+                () = closed.cancelled_owned() => Err(GuiGone::Closing),
             }
-            reply_rx.await.map_err(|_| GuiGone::Closing)
         })
     }
 
@@ -279,6 +295,35 @@ mod tests {
             Some(GuiGone::Closing),
             "a closed link waits for nothing"
         );
+    }
+
+    /// LST-2 (флак `closing_the_gui_mid_rename_…`): остановка хоста кончает
+    /// ждущую команду сразу «VectRE GUI is closing» — и не принятую UI-потоком
+    /// (App на выходе не тикает), и принятую без ответа, — а не по пределу
+    /// приёма или слива соединений.
+    #[test]
+    fn closing_the_link_ends_a_waiting_command_at_once() {
+        let (_worker, link, rx) = link();
+        let rt = runtime();
+        // Ответ, данный до остановки, главнее её: «записано» не теряется.
+        let answered = link.command(cmd());
+        rx.recv().unwrap().reply(AgentReply::Done { changed: true, change: None });
+        let unaccepted = link.command(cmd());
+        let accepted = link.command(cmd());
+        let _first = rx.recv().expect("the first command reached the App");
+        let mut second = rx.recv().expect("the second command reached the App");
+        second.accept();
+        let closer = Arc::clone(&link);
+        let t0 = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            closer.close();
+        });
+        assert_eq!(rt.block_on(unaccepted), Err(GuiGone::Closing));
+        assert_eq!(rt.block_on(accepted), Err(GuiGone::Closing));
+        // Предел приёма — 5 с; закрытие — через 50 мс.
+        assert!(t0.elapsed() < ACCEPT_WAIT, "{:?}", t0.elapsed());
+        assert_eq!(rt.block_on(answered), Ok(AgentReply::Done { changed: true, change: None }));
     }
 
     /// Спек MG §13: UI-поток не принял команду за [`ACCEPT_WAIT`] — «the
