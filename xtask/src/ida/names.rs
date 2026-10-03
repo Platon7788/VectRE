@@ -112,59 +112,96 @@ pub fn family(name: &str) -> &'static str {
     if b.len() > 1 && b[0] == b'a' && (b[1].is_ascii_uppercase() || b[1].is_ascii_digit()) {
         return "a<string>";
     }
+    if name.ends_with("_SEH") {
+        return "<function>_SEH (IDA EH label)";
+    }
     if name.starts_with('?') {
         return "c++ mangled";
     }
     "named"
 }
 
-fn pointer_family(f: &str) -> bool {
-    f == "off_"
+/// Что имя утверждает об адресе, который называет.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Claim {
+    /// `off_X`: по `X` лежит указатель.
+    Pointer,
+    /// `aFoo` / `aFoo+4h`: строка начинается в `start`.
+    String { start: u64 },
+    /// `dword_X`, `unk_X`, `flt_X`, …: данные без утверждения о смысле.
+    Data,
+    /// Метка кода, функция, имя пользователя, искажённое C++.
+    Other,
 }
 
-fn data_family(f: &str) -> bool {
-    matches!(f, "dword_" | "byte_" | "word_" | "qword_" | "unk_" | "xmmword_" | "tbyte_" | "stru_")
+/// Смещение внутри строки в имени `aFoo+1Ah`.
+pub(super) fn interior_offset(name: &str) -> u64 {
+    name.rsplit_once('+')
+        .and_then(|(_, off)| u64::from_str_radix(off.strip_suffix('h')?, 16).ok())
+        .unwrap_or(0)
 }
 
-/// Чья правда, когда у одного адреса два разных имени.
-pub fn judge_pair(b: &Proof<'_>, to: u64, ida_f: &str, our_f: &str) -> Who {
-    let string = |f: &str| f == "a<string>";
-    match (ida_f, our_f) {
-        (i, o) if pointer_family(i) && string(o) || string(i) && pointer_family(o) => {
-            let string_side = if string(i) { Who::Ida } else { Who::Ours };
-            match (b.pointer_slot(to), b.string_at(to)) {
-                (Verdict::True, _) => {
-                    if pointer_family(i) {
-                        Who::Ida
-                    } else {
-                        Who::Ours
-                    }
-                }
-                (Verdict::False, Verdict::True) => string_side,
-                (Verdict::Unknown, Verdict::True) if b.pointer_is_text(to) => string_side,
-                _ => Who::Undecided,
+fn claim(name: &str, to: u64) -> Claim {
+    match family(name) {
+        "off_" => Claim::Pointer,
+        "a<string>" => Claim::String { start: to.wrapping_sub(interior_offset(name)) },
+        "dword_" | "byte_" | "word_" | "qword_" | "unk_" | "xmmword_" | "tbyte_" | "stru_"
+        | "flt_" | "dbl_" | "asc_" => Claim::Data,
+        _ => Claim::Other,
+    }
+}
+
+/// Держится ли утверждение на байтах.
+fn holds(b: &Proof<'_>, c: Claim, to: u64) -> Verdict {
+    match c {
+        Claim::Pointer if b.pointer_is_text(to) => Verdict::False,
+        Claim::Pointer => b.pointer_slot(to),
+        Claim::String { start } => match b.claimed_string_len(start) {
+            Ok(Some(n)) if to.wrapping_sub(start) < n as u64 => Verdict::True,
+            Ok(_) => Verdict::False,
+            Err(()) => Verdict::Unknown,
+        },
+        Claim::Data | Claim::Other => Verdict::Unknown,
+    }
+}
+
+/// Чья правда, когда у адреса `to` два разных имени: что каждое имя
+/// утверждает (указатель, строка с началом там-то, просто данные) и держится
+/// ли это на байтах. Две строки с разным началом — права та, что начинается
+/// на самом `to` (код ссылается на начало строки), если она держится.
+pub fn judge_pair(b: &Proof<'_>, to: u64, ida_name: &str, our_name: &str) -> Who {
+    let (ci, co) = (claim(ida_name, to), claim(our_name, to));
+    match (ci, co) {
+        (Claim::String { start: si }, Claim::String { start: so }) if si != so => {
+            let exact = if si == to {
+                Who::Ida
+            } else if so == to {
+                Who::Ours
+            } else {
+                Who::Undecided
+            };
+            let c = if si == to { ci } else { co };
+            if exact != Who::Undecided && holds(b, c, to) == Verdict::True {
+                exact
+            } else {
+                Who::Undecided
             }
         }
-        (i, o) if pointer_family(i) && data_family(o) || data_family(i) && pointer_family(o) => {
-            match b.pointer_slot(to) {
-                Verdict::True => {
-                    if pointer_family(i) {
-                        Who::Ida
-                    } else {
-                        Who::Ours
-                    }
-                }
-                Verdict::False => {
-                    if pointer_family(i) {
-                        Who::Ours
-                    } else {
-                        Who::Ida
-                    }
-                }
-                Verdict::Unknown => Who::Undecided,
-            }
-        }
-        _ => Who::Both,
+        (Claim::Data | Claim::Other, Claim::Data | Claim::Other) => Who::Both,
+        _ if ci == co => Who::Both,
+        _ => match (holds(b, ci, to), holds(b, co, to)) {
+            (Verdict::True, Verdict::True) => Who::Both,
+            (Verdict::True, Verdict::False) => Who::Ida,
+            (Verdict::False, Verdict::True) => Who::Ours,
+            (Verdict::False, Verdict::False) => Who::Undecided,
+            // Доказанное утверждение против «просто данных» — богаче и верно;
+            // опровергнутое — «просто данные» правы.
+            (Verdict::True, Verdict::Unknown) if co == Claim::Data => Who::Ida,
+            (Verdict::Unknown, Verdict::True) if ci == Claim::Data => Who::Ours,
+            (Verdict::False, Verdict::Unknown) if co == Claim::Data => Who::Ours,
+            (Verdict::Unknown, Verdict::False) if ci == Claim::Data => Who::Ida,
+            _ => Who::Undecided,
+        },
     }
 }
 
@@ -224,7 +261,9 @@ pub fn compare(
             st.same_full += usize::from(r.full == ida_full);
             if r.mangled == raw {
                 if r.short != ida_short {
-                    let who = known.get(raw).copied().unwrap_or(Who::Undecided);
+                    // Демангл — вопрос написания; ручной вердикт — где правда
+                    // установлена свидетелем (компилятором).
+                    let who = known.get(raw).copied().unwrap_or(Who::Both);
                     st.add("demangle: same name, short form differs", who, cap, || {
                         (to, ida_short.to_owned(), r.short.clone(), raw.to_owned())
                     });
@@ -232,7 +271,7 @@ pub fn compare(
                 continue;
             }
             let ofam = family(&r.mangled);
-            let who = judge_pair(bytes, to, ifam, ofam);
+            let who = judge_pair(bytes, to, raw, &r.mangled);
             let class = if ifam == ofam {
                 format!("name: both {ifam}, different text")
             } else {

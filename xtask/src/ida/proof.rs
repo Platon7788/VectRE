@@ -1,5 +1,6 @@
 //! Доказательства по байтам образа: релокация на слоте (там указатель),
-//! релокация внутри инструкции (операнд — адрес), строка в байтах.
+//! релокация внутри инструкции (операнд — адрес), строка в байтах, «указатель»,
+//! который на деле текст.
 //!
 //! Файл общий с `vect-ui` (`#[path]`, как `export.rs` и `names.rs`): только
 //! `std`, `serde` и `vect_image`.
@@ -79,14 +80,15 @@ impl Proof<'_> {
 
     /// Байты строки по `addr` без терминатора: не меньше четырёх печатных
     /// символов ASCII до нуля, или столько же символов UTF-16LE (старший
-    /// байт 0) до `00 00`. `None` — не строка; `Err` — байтов нет.
-    fn string_bytes(&self, addr: u64) -> Result<Option<usize>, ()> {
+    /// байт 0) до `00 00`; строка длиннее окна чтения (256 байт) — строка.
+    /// `None` — не строка; `Err` — байтов нет.
+    pub fn string_len(&self, addr: u64) -> Result<Option<usize>, ()> {
         let Some(b) = [256usize, 64, 16].iter().find_map(|&n| self.image.bytes_at(addr, n)) else {
             return Err(());
         };
         let printable = |c: u8| (0x20..0x7F).contains(&c) || matches!(c, b'\t' | b'\n' | b'\r');
         let ascii = b.iter().take_while(|&&c| printable(c)).count();
-        if ascii >= 4 && b.get(ascii) == Some(&0) {
+        if ascii >= 4 && (b.get(ascii) == Some(&0) || ascii == b.len()) {
             return Ok(Some(ascii));
         }
         let wide = b
@@ -95,19 +97,34 @@ impl Proof<'_> {
             .iter()
             .take_while(|p| p[1] == 0 && p[0] != 0 && printable(p[0]))
             .count();
-        if wide >= 4 && b.get(wide * 2..wide * 2 + 2) == Some(&[0, 0][..]) {
+        if wide >= 4 && (b.get(wide * 2..wide * 2 + 2) == Some(&[0, 0][..]) || wide * 2 == b.len())
+        {
             return Ok(Some(wide * 2));
         }
         Ok(None)
     }
 
-    /// Строка ли по `addr` (см. [`Self::string_bytes`]).
-    pub fn string_at(&self, addr: u64) -> Verdict {
-        match self.string_bytes(addr) {
-            Ok(Some(_)) => Verdict::True,
-            Ok(None) => Verdict::False,
-            Err(()) => Verdict::Unknown,
+    /// Держит ли байт по `addr` строку, которую *назвали* (на неё ссылается
+    /// код, и одна из сторон зовёт её строкой): проверка утверждения, а не
+    /// поиск, поэтому хватает одного символа (`"r"` режима `fopen`), а
+    /// ANSI-байты 0x80–0xFF — тоже текст. UTF-16 — коды без управляющих.
+    /// Длина в байтах без терминатора; `None` — не строка, `Err` — байтов нет.
+    pub fn claimed_string_len(&self, addr: u64) -> Result<Option<usize>, ()> {
+        let Some(b) = [256usize, 64, 16, 4, 2].iter().find_map(|&n| self.image.bytes_at(addr, n))
+        else {
+            return Err(());
+        };
+        let text = |c: u8| c >= 0x20 && c != 0x7F || matches!(c, b'\t' | b'\n' | b'\r');
+        let ascii = b.iter().take_while(|&&c| text(c)).count();
+        if ascii >= 1 && (b.get(ascii) == Some(&0) || ascii == b.len()) {
+            return Ok(Some(ascii));
         }
+        let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|p| u16::from_le_bytes(*p)).collect();
+        let wide = units.iter().take_while(|&&w| w >= 0x20 || matches!(w, 9 | 10 | 13)).count();
+        if wide >= 1 && (units.get(wide) == Some(&0) || wide == units.len()) {
+            return Ok(Some(wide * 2));
+        }
+        Ok(None)
     }
 
     /// «Указатель» по `addr` — на деле текст: слот целиком внутри строки,
@@ -115,6 +132,6 @@ impl Proof<'_> {
     /// байты говорят об `off_X` над строкой: `push 63EFA018h` → "Inde…").
     pub fn pointer_is_text(&self, addr: u64) -> bool {
         let width = (self.image.bits() / 8) as usize;
-        matches!(self.string_bytes(addr), Ok(Some(n)) if n > width)
+        matches!(self.string_len(addr), Ok(Some(n)) if n > width)
     }
 }

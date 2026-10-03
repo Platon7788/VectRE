@@ -95,6 +95,10 @@ fn names_fall_into_families() {
     assert_eq!(family("a1234"), "a<string>");
     assert_eq!(family("appInit"), "named");
     assert_eq!(family("?f@@YAXXZ"), "c++ mangled");
+    assert_eq!(family("??0FStats@@QAE@ABV0@@Z_SEH"), "<function>_SEH (IDA EH label)");
+    assert_eq!(super::names::interior_offset("aGBCalcLuminanc+1Ah"), 0x1A);
+    assert_eq!(super::names::interior_offset("aGBCalcLuminanc"), 0);
+    assert_eq!(super::names::interior_offset("operator+"), 0);
 }
 
 #[test]

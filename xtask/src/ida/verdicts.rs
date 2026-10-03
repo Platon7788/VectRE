@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, bail};
 
-use super::names::{Who, family, judge_pair};
+use super::names::{Who, judge_pair};
 use super::proof::Proof;
 use super::report::Section;
 
@@ -73,7 +73,7 @@ pub fn section(known: &[&Known], proof: &Proof<'_>) -> anyhow::Result<Section> {
         let check = if k.kind == "pointer-vs-string" {
             let to = u64::from_str_radix(k.key.trim_start_matches("0x"), 16)
                 .with_context(|| format!("verdicts.txt: address {}", k.key))?;
-            let by_proof = judge_pair(proof, to, family("off_"), family("aString"));
+            let by_proof = judge_pair(proof, to, &format!("off_{to:X}"), "aString");
             if by_proof == k.who {
                 "byte proof agrees".to_owned()
             } else {
