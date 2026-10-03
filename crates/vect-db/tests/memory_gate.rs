@@ -229,7 +229,7 @@ struct Clicks {
 }
 
 /// Один «клик» — то, что считает полный снимок UI
-/// (`vect-ui::worker::snapshot_of`): `high` (маска подозрительного) и
+/// (`vect-ui::worker::snapshot::snapshot_of`): `high` (маска подозрительного) и
 /// `decompile_with_names` (читает `high`, `structure`, `signature`,
 /// `types`).
 fn click(db: &vect_db::Database, img: vect_db::ImageInput, entry: u64) {

@@ -2435,3 +2435,72 @@ memo, следующий вызов — один обход, повтор из m
 сдвинулось. `cargo xtask check`: fmt, clippy, clippy-shipped, tests (965 с), tests-db, tests-lift, tests-cli, deny — PASS; tests-mcp упал на `stdio_test` (число инструментов 38 у `vectre-mcp --stdio` — третье место с этим числом, его тест не входил в прогон выше) — исправлено на 39, повтор `cargo xtask check tests-mcp` — PASS (1150 с).
 
 **Дальше:** влить `stage-f17`; SPLIT-3 (`worker.rs`).
+
+## SPLIT-3 — `worker.rs` поделён (сделано 2026-10-03, ветка `stage-split-3`, не влита)
+
+База — `master` `753dd6e` (F17 влит). Перезамер: `worker.rs` 6778 (карта
+§2.3 — по 6812: `hex_rows` убрал H7; F17 в `worker.rs` не писал). Корень
+теперь 499, дети 73…596 (`protocol.rs` 596, `chunk.rs` 537, `dispatch.rs`
+527, `handle.rs` 516), тесты — `worker/tests.rs` 174 + шесть тем (самая
+большая `chunks.rs` 606). Таблица файлов и отличия от карты — план,
+«SPLIT-3 — итог».
+
+**Как:** как в SPLIT-1/2 — тесты одним коммитом, затем один дочерний файл
+на коммит. Поля не открыты ни одно: `Opened`, `JobInbox`, `ProjectSink`,
+`Loaded`, `Catalog` остались в корне (их поля читают корень или соседи), в
+детях — их `impl` и функции. Публичные пути `crate::worker::{Worker,
+WorkerSender, WorkerPort, Job, Msg, ProjectFileOp, SeedsOutcome,
+WORKER_STACK_SIZE, analysis_thread, exception_code_label, open_job_image}`
+— те же; `JobPriority`, `job_priority`, `doc_sections`, `ChunkProbe` берут
+только тесты — их реэкспорт под `#[cfg(test)]`. Цели `tracing` —
+`vect_ui::worker::<файл>`; фильтры (`RING_ENV_FILTER`, `EnvFilter` по
+умолчанию) префиксные, тестов на строку цели нет.
+
+**Проверки:**
+1. `cargo xtask split-verify --base 753dd6e --crate crates/vect-ui` —
+   identical 3751, видимость: 63 × private → `pub(super)` (каждое — по
+   ошибке компилятора; плюс `mod read_hook` → `pub(super) mod`, его зовёт
+   `barrier_test.rs`); 19 новых `//!`; added/removed — одна пара, тест
+   `rdata_chunk_shows_typed_strings_and_pointers`: rustfmt после снятия
+   отступа убрал скобки замыкания `let sec_of = |addr: u64| { … };` (тело
+   влезло в 100 символов). Со скобками — identical 3752, added/removed
+   пусты.
+2. `cargo check --workspace --all-targets` — PASS.
+3. Списки тестов до (`753dd6e`) / после: `vect-ui --features
+   test-harness` 680 = 680, `--ignored` 23 = 23 по именам листьев; полные
+   пути `worker::tests::X` → `worker::tests::<тема>::X` (на них не ссылаются
+   ни `xtask`, ни `docs/`).
+4. `cargo test -p vect-ui --features test-harness` (lib 593 + 21
+   игнорируемых, интеграционные 9 + 6 + 4 + 1 + 1 + 13 + 30) — PASS;
+   `cargo clippy --workspace --all-targets -- -D warnings` и `--lib --bins`
+   — PASS (после `f6de2a3`); `cargo fmt --check` — PASS;
+   `RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps -p vect-ui` и то же с
+   `--document-private-items` — PASS (после `74f0fee`).
+5. `cargo xtask gates mirror_test gui_mirror_test`
+   (`CARGO_TARGET_DIR=target/split3`) — PASS (510 с / 737 с), `git status`
+   после — чист. Бенч `parallel_pool_speedup_bench` (release, `--ignored`)
+   запускается и проходит: serial 531 мс, parallel 237 мс, 2,24× при 8
+   потоках (машину параллельно грузили сборки rdex).
+6. `cargo xtask size --tighten` — `worker.rs` ушёл из храповика (25
+   записей). `cargo xtask check`: fmt, clippy, clippy-shipped — PASS; на
+   шаге `tests` (`cargo test --workspace …`) `link.exe` упал без сообщения
+   на тестовых бинарях `vect-ui`, и Claude Code снял прогон: машине не
+   хватало памяти (параллельно шли `cargo mutants` и тесты rdex). Те же
+   бинари до этого собрались и прошли в п. 4. **Повторить `cargo xtask
+   check` целиком на свободной машине перед слиянием** — агент без
+   команды не перезапускал.
+
+**Находки (отдельными коммитами после переносов):**
+- clippy `items_after_test_module` на `opened.rs`: `#[cfg(test)] mod
+  read_hook` стоял посреди файла — перенесён в конец (`f6de2a3`).
+- Доки, чья цель ушла к соседу (`xrefs_of`, `job_priority`, `agent_limit`,
+  `WorkerPort::run_agent`, `Opened::epoch`) — `#[cfg(doc)]`-импорты
+  (`74f0fee`).
+- Комментарии с путями перенесённых функций (`worker::snapshot_of`,
+  `worker::cached_rows`, `worker::build_chunk`, `worker::run_one`,
+  `load_functions (worker.rs)`) — новые пути (`2df46d7`).
+- `../remu64` за батч не сдвигался (`9b2f64a1`). `target/split3` удалён,
+  `target/debug` — `cargo clean --profile dev` (был 41 ГБ при пределе 40).
+
+**Дальше:** `cargo xtask check` целиком; влить `stage-split-3`; затем
+SPLIT-4 (`view.rs`, листинг, `i18n`).

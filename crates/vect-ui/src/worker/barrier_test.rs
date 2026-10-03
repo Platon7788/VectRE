@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use vect_db::queries::{Function, cfg as cfg_of};
 
 use super::*;
+use crate::listing_doc::ListingDoc;
 
 /// Предел ожидания — только против зависания.
 const HANG: Duration = Duration::from_secs(600);

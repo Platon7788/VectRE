@@ -1,0 +1,322 @@
+//! Задания проекта на писателе: открытие, перезагрузка оверлея, файловые операции, образы проекта.
+
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
+
+#[cfg(test)]
+use vect_project::ImageKind;
+use vect_project::Project;
+
+use super::dispatch::{emit_progress, panic_fallback};
+use super::protocol::{Job, Msg, ProjectFileOp};
+use super::{Out, ProjectSink};
+use crate::analysis::{AnalysisPhase, AnalysisTask};
+use crate::project_writer::Session;
+use crate::view::{ImageTab, scratch_image_id};
+
+pub(super) fn try_load_function_index(
+    io: &ProjectSink,
+    project: &Path,
+    image_id: u64,
+) -> Result<Option<vect_project::FunctionIndex>, String> {
+    // RV-D 15: хеш образа (если размер/mtime сдвинулись) — на этом потоке,
+    // без открытого проекта: писатель UI и MCP в это время пишут.
+    let out =
+        io.read(project, move |p| p.function_index_candidate(image_id)).and_then(|candidate| {
+            match candidate.and_then(vect_project::IndexCandidate::check_file) {
+                Some(checked) => io.read(project, move |p| p.confirm_function_index(checked)),
+                None => Ok(None),
+            }
+        });
+    if let Err(err) = &out {
+        tracing::warn!(image_id, %err, "function index not read — full discovery");
+    }
+    out
+}
+
+/// Задание проекта на потоке писателя `.vectre` (UI-C-2): все чтения и
+/// записи проекта — здесь, по одному, через одну открытую сессию.
+pub(super) fn handle_project_job(
+    session: &mut Session,
+    job: Job,
+    msgs: &Out,
+    wake: &dyn Fn(),
+) -> Msg {
+    match job {
+        Job::Open { path } => {
+            let _ = emit_progress(
+                msgs,
+                &wake,
+                AnalysisTask::Open,
+                AnalysisPhase::Reading,
+                Some(0.1),
+                path.display().to_string(),
+            );
+            match open_project_msg(session, &path) {
+                Ok(msg) => {
+                    session.mark_synced();
+                    msg
+                }
+                Err(err) => Msg::OpenFailed { err },
+            }
+        }
+        Job::ProjectFile { op } => {
+            // RV-H 11: семплы удаляемого проекта — читаются здесь, на
+            // писателе, прямо перед удалением: план хаба мог устареть.
+            let mut released = Vec::new();
+            let checked = match &op {
+                ProjectFileOp::Delete { path, unreadable_ok } => {
+                    match session.read(path, |p| p.images()) {
+                        Ok(records) => {
+                            released = records
+                                .iter()
+                                .map(|r| {
+                                    ImageTab::from_path_with_hash(r.id, &r.path, r.kind, r.sha256)
+                                })
+                                .collect();
+                            Ok(())
+                        }
+                        Err(err) if *unreadable_ok => {
+                            tracing::warn!(path = %path.display(), %err,
+                                "deleting a project whose sample list is unreadable");
+                            Ok(())
+                        }
+                        Err(err) => Err(format!(
+                            "{}: sample list not read ({err}) — not deleted",
+                            path.display()
+                        )),
+                    }
+                }
+                ProjectFileOp::Create(_) | ProjectFileOp::Rename { .. } => Ok(()),
+            };
+            // Файл не должен быть открыт нами на время переименования /
+            // удаления (Windows не даст).
+            session.close();
+            let result = checked.and_then(|()| project_file_op(&op));
+            if result.is_err() {
+                released.clear();
+            }
+            Msg::ProjectFileDone { op, result, released }
+        }
+        Job::PeekProjectImages { project } => {
+            let result = session.read(&project, |p| p.images()).map(|records| {
+                records
+                    .iter()
+                    .map(|r| ImageTab::from_path_with_hash(r.id, &r.path, r.kind, r.sha256))
+                    .collect()
+            });
+            Msg::ProjectImages { path: project, result }
+        }
+        Job::RemoveImage { project, image_id } => {
+            match remove_image_from_project(session, &project, image_id) {
+                Ok(()) => Msg::RemovedImage { image_id },
+                Err(err) => Msg::OpenFailed { err },
+            }
+        }
+        Job::MoveImage { from, image_id, to } => match move_image(session, &from, image_id, &to) {
+            Ok(new_id) => Msg::MovedImage { from, image_id, to, new_id },
+            Err(err) => Msg::OpenFailed { err },
+        },
+        Job::PersistFunctionIndex { project, image_id, index, source } => {
+            // D3-C1 / D4-D3 (аудит 2026-09-23): раньше только `warn!` в
+            // журнал — ошибка сохранения индекса функций терялась. Теперь
+            // `Result` едет в `Msg::FunctionIndexSaved`, App показывает
+            // toast (`Msg::FunctionIndexSaved` handler + Key::IndexNotSaved).
+            let result =
+                session.with(&project, |p| p.set_function_index(image_id, &index, &source));
+            if let Err(err) = &result {
+                tracing::warn!(image_id, error = %err, "function index save failed");
+            } else {
+                tracing::info!(image_id, path = %project.display(), "function index saved");
+            }
+            Msg::FunctionIndexSaved { image_id, result }
+        }
+        Job::ReloadProjectOverlay { project } => match reload_project_overlay(session, &project) {
+            Ok((overlay, comments, user_functions)) => {
+                session.mark_synced();
+                Msg::ProjectOverlayReloaded { path: project, overlay, comments, user_functions }
+            }
+            Err(err) => Msg::ProjectOverlayFailed { path: project, err },
+        },
+        Job::RenameFunction { project, image_id, rva, name, ticket } => {
+            let result = session.with(&project, |p| p.rename_function(image_id, rva, &name));
+            Msg::Renamed { image_id, rva, result, ticket }
+        }
+        Job::SetComment { project, image_id, rva, text, ticket } => {
+            let result = session.with(&project, |p| p.set_comment(image_id, rva, &text));
+            Msg::CommentSet { image_id, rva, result, ticket }
+        }
+        Job::MakeFunction { project, image_id, rva, ticket } => {
+            // Только файл: живой слот получает seed своим заданием пула
+            // (`Job::ApplySeeds`, барьер записи — модуль `seeds`), которое App
+            // шлёт вместе с этим (MG-1).
+            let result = session.with(&project, |p| p.add_user_function(image_id, rva));
+            Msg::UserFunctionAdded { image_id, rva, result, ticket }
+        }
+        other => {
+            // `is_project_job` и этот match описывают один список.
+            let fail = panic_fallback(&other);
+            fail.into_msg("not a project job".into())
+        }
+    }
+}
+
+/// One (image_id, rva) → text map, keyed by the same tuple both the
+/// overlay (names) and the comments journal use.
+type OverlayMap = BTreeMap<(u64, u64), String>;
+
+/// B9b: `image_id → RVA-list` пользовательских seed'ов проекта.
+type UserFunctionsMap = BTreeMap<u64, Vec<u64>>;
+
+/// Тройка, которую отдаёт `reload_project_overlay` — вынесено в alias
+/// ради читаемости (clippy пожаловался на «very complex type»).
+type OverlayReload = (OverlayMap, OverlayMap, UserFunctionsMap);
+
+/// Read just the overlay tables (`names`, `comments`) of an open project
+/// so the UI can refresh what an external writer (an MCP tool in another
+/// process, a hand-edit) changed since the tab was opened. Cheap: two
+/// redb reads and no image parsing.
+fn reload_project_overlay(session: &mut Session, path: &Path) -> Result<OverlayReload, String> {
+    session.read(path, |project| {
+        let overlay = project.names()?;
+        let comments = project.comments()?;
+        let user_functions = project.user_functions()?;
+        Ok((overlay, comments, user_functions))
+    })
+}
+
+/// B9b: пользовательские seed'ы образа из `.vectre` (RVA; в VA их
+/// переводит загрузка по свежей `base`). UI-C-12: ошибка чтения — `Err`, не
+/// пустой список: вызывающий сообщает UI, что индекс функций без seed'ов
+/// сохранять нельзя.
+pub(super) fn load_user_seeds(
+    io: &ProjectSink,
+    project_path: &Path,
+    image_id: u64,
+) -> Result<Arc<[u64]>, String> {
+    io.read(project_path, move |p| p.user_functions_of_image(image_id)).map(Arc::from)
+}
+
+fn project_file_op(op: &ProjectFileOp) -> Result<(), String> {
+    match op {
+        ProjectFileOp::Create(path) => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+            }
+            Project::create(path).map(drop).map_err(|e| e.to_string())
+        }
+        // RV-H 12: хаб проверяет `to` при постановке в план, но файл мог
+        // появиться до «Принять» — проверка здесь, в той же операции ФС,
+        // что и переименование (`std::fs::rename` молча заменил бы его).
+        ProjectFileOp::Rename { from, to } => crate::project_writer::rename_no_clobber(from, to)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!("{} already exists — not replaced, nothing renamed", to.display())
+                } else {
+                    format!("rename: {e}")
+                }
+            }),
+        ProjectFileOp::Delete { path, .. } => {
+            std::fs::remove_file(path).map_err(|e| format!("delete: {e}"))
+        }
+    }
+}
+
+fn open_project_msg(session: &mut Session, path: &Path) -> Result<Msg, String> {
+    // Только чтение: открыть проект старой схемы — не повод его мигрировать
+    // (это сделает первая запись, с копией `.v<N>.bak`).
+    let (records, overlay, comments, user_functions) = session.read(path, |project| {
+        let records = project.images()?;
+        let overlay = project.names()?;
+        // B9a: комментарии проекта — сразу в состояние UI при открытии.
+        let comments = project.comments()?;
+        // B9b: пользовательские seed-адреса. Empty для проектов до B9b:
+        // `user_functions()` не паникует, если таблицы нет.
+        let user_functions = project.user_functions()?;
+        Ok((records, overlay, comments, user_functions))
+    })?;
+    let images = records
+        .iter()
+        .map(|r| ImageTab::from_path_with_hash(r.id, &r.path, r.kind, r.sha256))
+        .collect();
+    Ok(Msg::OpenedProject { path: path.to_path_buf(), images, overlay, comments, user_functions })
+}
+
+pub(super) fn open_scratch(path: &Path) -> Result<ImageTab, String> {
+    // Хеш потоком: многогигабайтный дамп ради id вкладки в память не читается.
+    let prepared = vect_project::prepare_image(path, None).map_err(|e| e.to_string())?;
+    let digest = prepared.sha256();
+    // Id по содержимому: тот же файл — та же вкладка, другой — своя.
+    Ok(ImageTab::from_path_with_hash(scratch_image_id(&digest), path, prepared.kind(), digest))
+}
+
+fn remove_image_from_project(
+    session: &mut Session,
+    project_path: &Path,
+    image_id: u64,
+) -> Result<(), String> {
+    session.with(project_path, |p| p.remove_image(image_id))
+}
+
+/// RV-D 14: перенос образа между проектами без потери аннотаций. Порядок
+/// безопасен при сбое на любом шаге: сначала образ со всеми аннотациями
+/// одной транзакцией ложится в `to`, и только потом уходит из `from`. Не
+/// удалось удалить из `from` — образ есть в обоих (ошибка это говорит),
+/// но ничего не потеряно.
+fn move_image(session: &mut Session, from: &Path, image_id: u64, to: &Path) -> Result<u64, String> {
+    let bundle = session.read(from, |p| p.export_image(image_id))?;
+    let new_id = session.with(to, |p| p.import_image(&bundle))?;
+    session.with(from, |p| p.remove_image(image_id)).map_err(|e| {
+        format!(
+            "{} copied to {} (#{new_id}) but not removed from {}: {e}",
+            bundle.path().display(),
+            to.display(),
+            from.display()
+        )
+    })?;
+    Ok(new_id)
+}
+
+/// Добавить образ в проект: хеш — на этом (рабочем) потоке, без открытого
+/// проекта; в писателя уходит только короткая запись.
+pub(super) fn add_image_to_project(
+    io: &ProjectSink,
+    project_path: &Path,
+    image_path: &Path,
+) -> Result<ImageTab, String> {
+    let prepared = vect_project::prepare_image(image_path, None).map_err(|e| e.to_string())?;
+    let (id, records) = io.write(project_path, move |project| {
+        let id = project.add_prepared(&prepared)?;
+        Ok((id, project.images()?))
+    })?;
+    let rec = records
+        .iter()
+        .find(|r| r.id == id)
+        .ok_or_else(|| format!("image {id} missing after add"))?;
+    tracing::info!(
+        image_id = id,
+        path = %rec.path.display(),
+        kind = rec.kind.as_str(),
+        "sample added to project (metadata only; analysis locked)"
+    );
+    Ok(ImageTab::from_path_with_hash(id, &rec.path, rec.kind, rec.sha256))
+}
+
+/// Только magic (до 4 байт). Не `std::fs::read` всего файла.
+#[cfg(test)]
+pub(super) fn sniff_magic(file: &mut std::fs::File) -> Option<ImageKind> {
+    let mut magic = [0u8; 4];
+    let n = file.read(&mut magic).ok()?;
+    let head = &magic[..n];
+    if head.starts_with(b"MDMP") {
+        Some(ImageKind::Minidump)
+    } else if head.starts_with(b"MZ") {
+        Some(ImageKind::Pe)
+    } else {
+        None
+    }
+}
