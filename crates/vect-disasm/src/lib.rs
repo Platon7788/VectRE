@@ -7,6 +7,10 @@
 
 #![forbid(unsafe_code)]
 
+mod mem_operand;
+
+pub use mem_operand::{MemAccess, MemBase, MemOperand};
+
 use iced_x86::{
     Decoder, DecoderError, DecoderOptions, FlowControl, Formatter, FormatterOutput,
     FormatterTextKind, Instruction, Mnemonic, NasmFormatter, OpKind, Register,
