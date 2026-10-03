@@ -79,6 +79,11 @@ impl ChunkProbe {
         crossing_insn(&self.0, funcs, boundary)
     }
 
+    /// База и образ слота (LST-3: доказательства по байтам при сверке с IDA).
+    pub(crate) fn db_img(&self) -> (&vect_db::Database, vect_db::ImageInput) {
+        (&self.0.db, self.0.img)
+    }
+
     /// Число ссылок кода на данные (`data_refs`: CFG всех функций).
     pub(crate) fn code_refs(&self) -> usize {
         data_refs(&self.0.db, self.0.img).all().len()

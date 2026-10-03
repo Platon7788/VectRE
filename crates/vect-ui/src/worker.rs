@@ -18,6 +18,8 @@ mod discovery;
 mod dispatch;
 #[cfg(test)]
 mod exit_tests;
+#[cfg(test)]
+mod ida_listing;
 mod handle;
 mod name_views;
 #[cfg(test)]
