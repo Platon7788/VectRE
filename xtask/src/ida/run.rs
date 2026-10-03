@@ -7,7 +7,8 @@
 //! обнаружение, а не чтение символов, как у `compare-ghidra`). Свой
 //! `IDAUSR` на прогон: путь к IDA для idalib, PDB только локально
 //! (`PDB_NETWORK = 0`) — пользовательские настройки IDA не трогаются.
-//! Рабочий каталог удаляется после прогона.
+//! Рабочий каталог удаляется после прогона. Ход прогона — в stderr: stdout
+//! команды — только отчёт (`--json` остаётся чистым JSON).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -98,7 +99,7 @@ pub fn run_export(ida: &Path, python: &str, input: &Path, out: &Path) -> anyhow:
         .env("_NT_SYMBOL_PATH", "")
         .env("TMP", &tmp)
         .env("TEMP", &tmp);
-    println!("ida: {} (idalib via {python}) on a copy of {}", ida.display(), input.display());
+    eprintln!("ida: {} (idalib via {python}) on a copy of {}", ida.display(), input.display());
     let started = Instant::now();
     let output = cmd.output().with_context(|| format!("run {python}"))?;
     let log = out.join(format!("{stem}.ida.log"));
@@ -106,9 +107,9 @@ pub fn run_export(ida: &Path, python: &str, input: &Path, out: &Path) -> anyhow:
         + &String::from_utf8_lossy(&output.stderr);
     fs::write(&log, &text)?;
     for line in text.lines().filter(|l| l.starts_with("export_ida:")) {
-        println!("     {line}");
+        eprintln!("     {line}");
     }
-    println!("     {:.1} s", started.elapsed().as_secs_f64());
+    eprintln!("     {:.1} s", started.elapsed().as_secs_f64());
     let removed = fs::remove_dir_all(&work);
     ensure!(
         output.status.success() && json.is_file(),
@@ -126,7 +127,7 @@ pub fn run_listing_dump(binary: &Path, out: &Path) -> anyhow::Result<PathBuf> {
     let stem = binary.file_stem().and_then(|s| s.to_str()).context("binary name")?;
     let dump = out.join(format!("{stem}.listing.jsonl"));
     let _ = fs::remove_file(&dump);
-    println!(
+    eprintln!(
         "listing: cargo test -p vect-ui --release ida_listing_dump (VectRE listing as the GUI builds it)"
     );
     let started = Instant::now();
@@ -136,9 +137,11 @@ pub fn run_listing_dump(binary: &Path, out: &Path) -> anyhow::Result<PathBuf> {
         .args(["--", "--ignored", "--nocapture"])
         .env("VECTRE_IDA_LISTING", binary)
         .env("VECTRE_IDA_LISTING_OUT", &dump)
+        // Вывод теста — в stderr: stdout команды — отчёт (`--json`).
+        .stdout(std::io::stderr())
         .status()
         .context("run cargo test -p vect-ui")?;
-    println!("     {:.1} s", started.elapsed().as_secs_f64());
+    eprintln!("     {:.1} s", started.elapsed().as_secs_f64());
     ensure!(status.success() && dump.is_file(), "listing dump failed ({status})");
     Ok(dump)
 }
