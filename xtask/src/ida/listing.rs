@@ -142,6 +142,8 @@ pub fn insns(c: &Ctx<'_>, rep: &mut Report) -> Section {
             // написания.
             let name = if o.mnem == "wait" && x.mnem.starts_with('f') {
                 "decode: IDA folds wait + fn* into one instruction"
+            } else if o.mnem.is_empty() {
+                "decode: VectRE reads invalid bytes where IDA decodes"
             } else {
                 "decode: length differs"
             };
@@ -167,8 +169,22 @@ pub fn insns(c: &Ctx<'_>, rep: &mut Report) -> Section {
         }
         same_mnem += 1;
         ops_n += 1;
+        // x87: IDA пишет стек явно (`fmul st, st(1)`, `fmulp st(1), st`),
+        // NASM опускает `st0` и пару по умолчанию — регистры не сравнить.
+        let x87 = im.starts_with('f');
+        let regless = |k: &[OpKind]| -> Vec<OpKind> {
+            k.iter().copied().filter(|&k| !(x87 && k == OpKind::Reg)).collect()
+        };
         if ik == o.kinds {
             ops_same += 1;
+        } else if x87 && regless(&ik) == regless(&o.kinds) {
+            ops_same += 1;
+            cls.add("operands: x87 stack registers spelled differently", Side::Both, || Example {
+                addr: x.ea,
+                ida: ida_text(x),
+                ours: format!("{} {}", o.mnem, kinds_text(&o.kinds)),
+                note: String::new(),
+            });
         } else {
             let name = if ik.len() != o.kinds.len() {
                 format!("operands: count {} vs {}", ik.len(), o.kinds.len())

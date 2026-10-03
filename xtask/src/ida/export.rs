@@ -108,7 +108,11 @@ pub enum OpKind {
 impl OpKind {
     pub fn of_ida(k: &str) -> Self {
         match k {
-            "reg" => Self::Reg,
+            // Особые регистры x86 процессорного модуля IDA (`o_idpspec*`):
+            // отладочные, управляющие, `st(i)`, MMX, XMM.
+            "reg" | "other:8" | "other:9" | "other:10" | "other:11" | "other:12" | "other:13" => {
+                Self::Reg
+            }
             "mem" | "phrase" | "displ" => Self::Mem,
             "imm" => Self::Imm,
             "near" | "far" => Self::Branch,
