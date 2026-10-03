@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::{LoadState, ViewState, is_scratch, row_index_in, va_of};
+use super::functions::row_index_in;
+use super::{LoadState, ViewState, is_scratch, va_of};
 
 impl ViewState {
     /// UI-V-2 (аудит 2026-09-23): заменить overlay имён снимком с диска и
