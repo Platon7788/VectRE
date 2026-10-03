@@ -2504,3 +2504,83 @@ WORKER_STACK_SIZE, analysis_thread, exception_code_label, open_job_image}`
 
 **Дальше:** `cargo xtask check` целиком; влить `stage-split-3`; затем
 SPLIT-4 (`view.rs`, листинг, `i18n`).
+
+## SPLIT-4 — `view.rs`, листинг и `i18n` поделены (сделано 2026-10-03, ветка `stage-split-4`, не влита)
+
+База — `master` `9b2a962` (SPLIT-3 влит). Перезамер: `view.rs` 3194 (карта
+§2.4 — по 3146: H7 добавил `comments_version`, F27 — правило пустого имени в
+`replace_overlay`), `i18n.rs` 1875, `chunk_build.rs` 1686, `listing_doc.rs`
+1527, `line_build.rs` 1267. Корни теперь 275 / 173 / 422 / 508 / 364, самый
+большой файл — `i18n/keys.rs` 718 (таблица), затем `view/tests.rs` 644.
+Таблица файлов и отличия от карты — план, «SPLIT-4 — итог». В храповике
+больше нет файлов `vect-ui` (20 записей): **ядро GUI (SPLIT-1…4) поделено,
+дальше — LST.**
+
+**Как:** тесты пяти файлов одним коммитом, затем один дочерний файл на
+коммит (скрипт режет элементы по именам в исходном порядке; `use` — копия
+импортов корня с вычисткой `cargo fix`; `pub(super)` — по ошибкам
+компилятора). Поля не открыты ни одно: `LightLru` и `LineTree` (их поля
+читает корень) остались в корне, в детях — их `impl`. Публичные пути
+`vect_ui::view::*` (`lib.rs`, `tests/view_state_test.rs`),
+`crate::line_build::*`, `crate::chunk_build::{ChunkCtx, walk_chunk,
+OVERFLOW, string_extent, lead_in}`, `vect_ui::listing_doc::*` — те же
+(реэкспорты корней). `i18n` — не перенос: `macro_rules! keys` строит `enum
+Key`, `Key::ALL` (`cfg(test)`) и `pair` из одной таблицы `Имя => ("ru",
+"en")` (`i18n/keys.rs`, 434 ряда в порядке прежнего `enum`, доки вариантов
+на рядах).
+
+**Проверки:**
+1. `cargo xtask split-verify --base 9b2a962 --crate crates/vect-ui` —
+   identical 3747, видимость: 39 × private → `pub(super)` (каждое — по
+   ошибке компилятора), 16 новых `//!`. added/removed: (а) тест
+   `the_analyzed_count_follows_snapshots_without_recounting_rows` — rustfmt
+   после снятия отступа убрал скобки замыкания `.filter(|r| { … })`;
+   (б) тест `header_meta_wrapped_splits_long_comment_on_word_boundary_and_repeats_address`
+   — строки продолжения литерала после `\` сдвинуты на 4 пробела вместе с
+   телом (пробелы после `\`+перевода строки в значение не входят — значение
+   то же, текст токена другой); (в) `i18n`: removed `enum Key`, `Key::ALL`,
+   `Key::pair`, added `macro_rules! keys` и вызов `keys!` — их покрывает
+   дамп: временный тест (не закоммичен) на базе и после печатал
+   `(Key as usize, {k:?}, ru, en)` для каждого `Key::ALL` + `ALL.len()` и
+   максимум дискриминанта в scratch — 435 строк каждый, `cmp` — байт в
+   байт (md5 `f7a8603bff012ba2ee2121d40045b0b1`); вариантов на базе 434
+   (= `ALL`, дискриминанты 0…433 по порядку), рядов таблицы 434. Ряд без
+   одного перевода — ошибка `no rules expected )` (проверено правкой на
+   один `cargo check`, правка откачена).
+2. `cargo check --workspace --all-targets` — PASS.
+3. Списки тестов до (`9b2a962`) / после: `vect-ui --features
+   test-harness` 680 = 680, `--ignored` 23 = 23 — полные пути совпадают
+   (тесты остались `<модуль>::tests::X`); фильтры MEASURE `app::frame_cost`
+   (10 тестов) и `app::cpu_cost` (1) находят свои тесты — `app` не
+   трогался.
+4. `cargo test -p vect-ui --features test-harness` (lib 593 + 21
+   игнорируемых, интеграционные 9 + 6 + 4 + 1 + 1 + 13 + 30, в том числе
+   `view_state_test`) — PASS; `cargo clippy --workspace --all-targets -- -D
+   warnings` и `--lib --bins` — PASS; `cargo fmt --check` — PASS;
+   `RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps -p vect-ui` и то же с
+   `--document-private-items` — PASS (после `ef73fb4`).
+5. `cargo xtask gates gui_mirror_test`
+   (`CARGO_TARGET_DIR=target/split4`) — PASS (2091 с со сборкой, тесты
+   538 с), `git status` после — чист.
+6. `cargo xtask size --tighten` — пять файлов ушли из храповика (20
+   записей); 14 коммитов переноса — в `.git-blame-ignore-revs` (коммит
+   макроса `i18n` и доки — нет). `cargo xtask check` целиком, один прогон —
+   PASS: fmt, clippy, clippy-shipped, tests (872 с), tests-db (856 с),
+   tests-lift, tests-mcp (947 с), tests-cli, deny. Машину параллельно
+   грузили `cargo mutants -p rdex` и тесты rdex другой сессии — сборки
+   медленные, но памяти хватило.
+
+**Находки (отдельными коммитами после переносов):**
+- Доки, чья цель ушла к соседу (`FunctionRow::unnamed`,
+  `FunctionRow::bits`, `ViewState` из `rows.rs`, `DataIndex::data_name` из
+  `structs.rs`) — `#[cfg(doc)]`-импорты (`ef73fb4`).
+- Других дефектов не найдено. Комментарии с путями перенесённых функций:
+  в коде — нет; в планах (`2026-09-23-quality-hardening.md`:
+  `chunk_build::gap_item`) и аудите `audit-2026-09-23-…` (`view.rs:381`) —
+  исторические ссылки, не правились.
+- `../remu64` за батч не сдвигался (`fb1369db`, в рабочей копии только
+  чужой неотслеживаемый `list.txt`). `target/split4` удалён, `target` —
+  38 ГБ.
+
+**Дальше:** влить `stage-split-4`; LST (`line_build/insn.rs`,
+`line_build.rs`, `worker/chunk.rs` — уже разные файлы по 130…540 строк).
