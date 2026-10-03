@@ -48,9 +48,10 @@ cargo xtask compare-ida <binary> [--ida-export <file>] [--idat <idat.exe | ка�
   not found, comparison skipped», код выхода 0.
 - **Экспорт** — `xtask/ida/export_ida.py` через **idalib** в обычном Python
   (`--python`, `VECTRE_IDA_PYTHON`, иначе `python` на `PATH`); IDAPython
-  внутри IDA не нужен (у IDA владельца он не настроен). Тот же скрипт
-  работает и как `idat -A -S"export_ida.py <out.jsonl>" <файл>`, если
-  IDAPython настроен.
+  внутри IDA не нужен (у IDA владельца он не настроен). Скрипт рассчитан
+  и на `idat -A -S"export_ida.py <out.jsonl>" <файл>` при настроенном
+  IDAPython — этот путь на машине владельца не проверен (`idat` без
+  IDAPython отвечает «unknown file extension»).
 - **База владельца не открывается на месте**: `--ida-db Engine.dll.i64` —
   файл копируется в `<out>/work-<имя>/db`, открывается копия, закрывается
   без сохранения, рабочий каталог удаляется. Бинарь без `--ida-db`
