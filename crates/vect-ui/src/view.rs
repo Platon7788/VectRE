@@ -8,6 +8,7 @@ mod catalog;
 mod cfg_layout;
 mod functions;
 mod import_ref;
+mod name_display;
 mod navigation;
 mod rows;
 mod snapshot;
@@ -246,6 +247,11 @@ pub struct ViewState {
     analyzed: BTreeMap<u64, usize>,
     #[cfg(test)]
     analyzed_recounts: u64,
+    /// LST-1: как показывать имена (настройка «Имена»).
+    name_display: vect_db::NameDisplay,
+    /// LST-1: растёт на каждую смену [`Self::name_display`] — входит в
+    /// версию имён всех образов ([`Self::names_version`]).
+    name_epoch: u64,
 }
 
 impl ViewState {

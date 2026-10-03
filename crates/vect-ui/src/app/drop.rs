@@ -104,14 +104,8 @@ pub(super) fn vectre_dialog(start: &Path) -> rfd::FileDialog {
     dialog
 }
 
+/// «Открыть»: образы (тот же список, что у «Добавить файлы» хаба — BIN),
+/// проект `.vectre`, все файлы.
 pub(super) fn sample_dialog(start: &Path) -> rfd::FileDialog {
-    let mut dialog = rfd::FileDialog::new()
-        .set_title("VectRE")
-        .add_filter("Images", &["exe", "dll", "sys", "dmp", "bin"])
-        .add_filter("VectRE project", &["vectre"])
-        .add_filter("All", &["*"]);
-    if start.exists() {
-        dialog = dialog.set_directory(start);
-    }
-    dialog
+    crate::dialogs::image_dialog(start, &[("VectRE project", &["vectre"])])
 }

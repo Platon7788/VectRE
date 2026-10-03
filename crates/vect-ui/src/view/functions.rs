@@ -109,6 +109,7 @@ impl ViewState {
                     let slot = row.unnamed.as_mut().unwrap_or(&mut row.name);
                     if *slot != plain {
                         *slot = plain;
+                        row.refresh_forms();
                         changed = true;
                     }
                 }

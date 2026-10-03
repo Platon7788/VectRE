@@ -40,6 +40,7 @@ mod listing_pane;
 pub(crate) mod listing_source;
 mod logs;
 mod mcp_host;
+mod name_menu;
 mod nav;
 mod navmap;
 mod panic_hook;

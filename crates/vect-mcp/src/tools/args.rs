@@ -13,6 +13,13 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+mod decomp;
+mod gui;
+mod names;
+
+pub use decomp::*;
+pub use gui::*;
+
 /// `open(path)`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct OpenArgs {
@@ -321,6 +328,9 @@ pub struct ExportOut {
     pub aliases: Vec<String>,
     pub addr: u64,
     pub ordinal: u16,
+    /// LST-1: полный демангл искажённого `name`; иначе поля нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demangled: Option<String>,
 }
 
 /// Ответ `exports`.
@@ -334,6 +344,9 @@ pub struct ExportsOut {
 pub struct ImportOut {
     pub dll: String,
     pub name: Option<String>,
+    /// LST-1: полный демангл искажённого `name`; иначе поля нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demangled: Option<String>,
     pub ordinal: Option<u16>,
     /// Адрес ячейки IAT.
     pub iat_addr: u64,
@@ -415,6 +428,9 @@ pub struct FunctionItem {
     /// `sub_*` (одна свёртка у всех инструментов).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// LST-1: полный демангл искажённого `name`; иначе поля нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demangled: Option<String>,
 }
 
 /// Ответ `functions`.
@@ -441,6 +457,9 @@ pub struct FunctionOut {
     /// Имя функции — та же свёртка, что у `functions`/`xrefs`: overlay
     /// открытого проекта ?? экспорт ?? PDB ?? rdex ?? `sub_*`.
     pub name: Option<String>,
+    /// LST-1: полный демангл искажённого `name`; иначе поля нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demangled: Option<String>,
     /// Границы по `.pdata`, если есть.
     pub bounds: Option<BoundsOut>,
     /// Число блоков CFG.
@@ -491,6 +510,9 @@ pub struct CallsOut {
 pub struct XrefOut {
     pub addr: u64,
     pub name: String,
+    /// LST-1: полный демангл искажённого `name`; иначе поля нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demangled: Option<String>,
 }
 
 /// Ответ `xrefs`: callers (`from`) и callees (`to`). Данных нет.
@@ -520,6 +542,9 @@ pub struct SearchArgs {
 pub struct SearchHitOut {
     pub addr: u64,
     pub preview: String,
+    /// LST-1: у находки по искажённому имени — его полный демангл.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demangled: Option<String>,
 }
 
 /// Ответ `search`.
@@ -651,204 +676,6 @@ pub struct SsaCensusOut {
     pub incomplete_reasons: BTreeMap<String, usize>,
 }
 
-// ── Сигнатура и кадр (стадия B1) ─────────────────────────────────────────────
-//
-// Обе структуры — JSON-зеркало того же текста, что печатает `vect-print`:
-// клиент-человек читает `content`, клиент-программа — `structuredContent`, и
-// расходиться им нельзя. Перечисления отдаются строками, а не числами: имя
-// `"hypothesis"` понятно без схемы, а номер варианта — нет.
-
-/// Диагностика стадии: почему ответ неполон.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct DiagnosticOut {
-    /// `Refusal`, `FrameUnbalanced`, `BudgetExhausted`, …
-    pub kind: String,
-    pub addr: u64,
-    pub message: String,
-}
-
-/// Один параметр сигнатуры.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct ParamOut {
-    pub index: usize,
-    /// Имя регистра (`"rcx"`) или слот кадра (`"[rsp+40]"`).
-    pub loc: String,
-    /// `"int"` или `"float"`.
-    pub kind: String,
-    pub size: u16,
-    /// `"confirmed"`, `"hypothesis"` или `"unknown"`.
-    pub confidence: String,
-}
-
-/// Возврат функции; `null` — `void`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct RetOut {
-    pub kind: String,
-    pub size: u16,
-    pub confidence: String,
-}
-
-/// Ответ `signature`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct SignatureOut {
-    pub addr: u64,
-    /// `"win64"`, `"cdecl"`, `"stdcall"`, `"fastcall"`, `"unknown"`. На
-    /// 64 битах соглашение одно, и `"win64"` тут — не вывод анализа.
-    pub convention: String,
-    pub convention_confidence: String,
-    /// Уверенность ответа целиком — минимум по его частям.
-    pub confidence: String,
-    /// Все позиции, включая достроенные гипотезами.
-    pub params: Vec<ParamOut>,
-    /// Сколько позиций подтверждено кодом самой функции.
-    pub confirmed: usize,
-    pub ret: Option<RetOut>,
-    pub purge: u32,
-    pub preserved: Vec<String>,
-    pub noreturn: bool,
-    /// `false`, если стадия чего-то не смогла: причина — в `diagnostics`.
-    pub done: bool,
-    pub diagnostics: Vec<DiagnosticOut>,
-}
-
-/// Слот кадра.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct SlotOut {
-    pub offset: i64,
-    pub size: u32,
-    /// `"local"`, `"saved rbx"`, `"home 0"`, `"return address"`, …
-    pub kind: String,
-    pub reads: u32,
-    pub writes: u32,
-    /// Хотя бы один доступ с неизвестным индексом (массив в кадре).
-    pub indexed: bool,
-}
-
-/// Точка вызова в кадре.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct CallOut {
-    pub at: u64,
-    /// SP в точке вызова относительно входа; `null` — неизвестен.
-    pub sp: Option<i64>,
-    /// Цель прямого вызова; `null` — косвенный.
-    pub target: Option<u64>,
-    /// Позиционный индекс и размер каждого стекового аргумента.
-    pub stack_args: Vec<(usize, u16)>,
-    pub cleanup: u32,
-    pub purge: u32,
-}
-
-/// Выход из функции: адрес и SP там же (`null`, если он неизвестен).
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct ExitOut {
-    pub at: u64,
-    pub sp: Option<i64>,
-}
-
-/// Ответ `frame`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct FrameOut {
-    pub addr: u64,
-    /// SP на каждом выходе равен входному плюс адрес возврата и `purge`.
-    pub balanced: bool,
-    /// `ret imm` функции; `null` — ни одного `ret` с известным шагом.
-    pub purge: Option<u32>,
-    pub slots: Vec<SlotOut>,
-    pub calls: Vec<CallOut>,
-    pub returns: Vec<ExitOut>,
-    /// Хвостовые выходы — `jmp` за пределы функции.
-    pub tails: Vec<ExitOut>,
-    pub done: bool,
-    pub diagnostics: Vec<DiagnosticOut>,
-}
-
-/// Одна переменная High.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct HighVarOut {
-    pub name: String,
-    /// `"param 0"`, `"live rax"`, `"frame -40"`, `"scratch"`.
-    pub origin: String,
-    /// `"uint:8"`, `"int:4"`, `"ptr:8"`, `"unk:8"`.
-    pub hint: String,
-}
-
-/// Блок High: границы и операторы тем же текстом, что печатает `vect-print`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct HighBlockOut {
-    pub start: u64,
-    pub end: u64,
-    pub stmts: Vec<String>,
-}
-
-/// Ответ `high`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct HighOut {
-    pub addr: u64,
-    pub vars: Vec<HighVarOut>,
-    pub blocks: Vec<HighBlockOut>,
-    /// `false`, если стадия чего-то не смогла: причина — в `diagnostics`.
-    pub done: bool,
-    pub diagnostics: Vec<DiagnosticOut>,
-}
-
-/// Ответ `structure`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct StructureOut {
-    pub addr: u64,
-    /// Слова дерева регионов (`if v0`, `return v1`, `seq 2`, …), не C.
-    pub regions: Vec<String>,
-    /// `false`, если стадия чего-то не смогла: причина — в `diagnostics`.
-    pub done: bool,
-    pub diagnostics: Vec<DiagnosticOut>,
-    /// Текст ответа целиком — дерево с отступами, как блок `content` и
-    /// stdout `vectre structure` (`regions` — только верхние строки
-    /// регионов, без вложенности): клиент, который читает только
-    /// `structuredContent`, получает его тоже.
-    pub text: String,
-}
-
-/// Ответ `decompile`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct DecompileOut {
-    pub addr: u64,
-    /// `false`, если стадия чего-то не смогла: причина — в `diagnostics`.
-    pub done: bool,
-    pub diagnostics: Vec<DiagnosticOut>,
-    /// Сколько спанов покрытия в напечатанном C.
-    pub span_count: usize,
-    /// Текст ответа целиком (заголовок, C, диагностики) — тот же, что блок `content` и stdout
-    /// `vectre decompile`: клиент, который читает только `structuredContent`,
-    /// получает его тоже.
-    pub text: String,
-}
-
-/// Ответ `deobf`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct DeobfOut {
-    pub addr: u64,
-    /// `false`, если стадия чего-то не смогла: причина — в `diagnostics`.
-    pub done: bool,
-    pub diagnostics: Vec<DiagnosticOut>,
-    /// Виды диагностик с `recovered` в сообщении (`Flattening`,
-    /// `OpaquePredicate`, `VmDispatcher`).
-    pub recovered: Vec<String>,
-    /// Текст ответа целиком (диагностики и краткий C) — тот же, что блок `content` и stdout
-    /// `vectre deobf`: клиент, который читает только `structuredContent`,
-    /// получает его тоже.
-    pub text: String,
-}
-
-/// Ответ `types`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct TypesOut {
-    pub addr: u64,
-    /// Пользовательские и выведенные (`T_N`) структуры, тем же текстом, что печатает `vect-print`.
-    pub structs: Vec<String>,
-    /// `false`, если стадия чего-то не смогла: причина — в `diagnostics`.
-    pub done: bool,
-    pub diagnostics: Vec<DiagnosticOut>,
-}
-
 /// `perf(limit?)`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PerfArgs {
@@ -876,205 +703,4 @@ pub struct PerfItem {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct PerfOut {
     pub reports: Vec<PerfItem>,
-}
-
-// --- Инструменты GUI-хоста (MG-5): вид GUI, не образ. ---
-
-/// Чего ждать `gui_context` с `since`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum WatchArg {
-    /// Пользователь перешёл: сменилась вкладка, функция, курсор или его
-    /// выделение (`since` — `view_version` прошлого ответа).
-    View,
-    /// Любая перемена контекста: ещё список вкладок, ход анализа, имена
-    /// (`since` — `version` прошлого ответа).
-    Any,
-}
-
-/// `gui_context(since?, timeout_ms?, watch?)`.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct GuiContextArgs {
-    /// Без него — ответ сразу. С ним — ждать, пока контекст не уйдёт от
-    /// этого номера: `view_version` (или `version` при `watch: "any"`) из
-    /// прошлого ответа.
-    #[serde(default)]
-    pub since: Option<u64>,
-    /// Сколько ждать с `since`, мс: по умолчанию 10 000, не больше 30 000.
-    /// Истекло — тот же контекст с `changed: false`.
-    #[serde(default)]
-    #[schemars(range(min = 0, max = 30_000))]
-    pub timeout_ms: Option<u64>,
-    /// `view` (по умолчанию) — ждать перехода пользователя; `any` — любой
-    /// перемены.
-    #[serde(default)]
-    pub watch: Option<WatchArg>,
-}
-
-/// Функция в ответах `gui_*`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct GuiFunctionOut {
-    pub addr: u64,
-    pub name: String,
-}
-
-/// Где пользователь (`gui_context`).
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct GuiCurrentOut {
-    /// Идентификатор образа текущей вкладки для остальных инструментов;
-    /// `null`, пока вкладка открывается.
-    pub image: Option<String>,
-    pub path: String,
-    /// Функция, выбранная пользователем; `null` — не выбрана.
-    pub function: Option<GuiFunctionOut>,
-    /// Адрес курсора листинга; `null` — курсора нет.
-    pub cursor: Option<u64>,
-    /// Выделение пользователя: адреса листинга, подсвеченные его кликом
-    /// (строка листинга, строка C, блок графа).
-    pub selection: Vec<u64>,
-    /// Адресов в подсветке агента (`gui_highlight`) на этой вкладке.
-    pub highlights: usize,
-}
-
-/// Вкладка GUI (`gui_context`).
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct GuiTabOut {
-    /// Идентификатор образа для остальных инструментов; `null`, пока
-    /// вкладка открывается (или ждёт решения пользователя об анализе).
-    pub image: Option<String>,
-    pub path: String,
-    /// `opening`, `discovering` (поиск функций идёт), `ready`.
-    pub state: String,
-    /// Функций найдено: при `discovering` — пока, при `ready` — всего;
-    /// `null` при `opening`.
-    pub functions: Option<usize>,
-    /// Функций разобрано автоанализом.
-    pub analyzed: usize,
-    /// Адресов в подсветке агента.
-    pub highlights: usize,
-    /// Это текущая вкладка пользователя.
-    pub current: bool,
-}
-
-/// Ответ `gui_context`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct GuiContextOut {
-    /// Номер публикации: растёт на любую перемену (`since` для `watch: "any"`).
-    pub version: u64,
-    /// Номер вида: растёт, только когда пользователь перешёл (`since` по
-    /// умолчанию).
-    pub view_version: u64,
-    /// С `since`: `true` — контекст ушёл от него, `false` — истёк
-    /// `timeout_ms`. Без `since` — `true`.
-    pub changed: bool,
-    /// Путь проекта `.vectre`, открытого в GUI; `null` — проекта нет.
-    pub project: Option<String>,
-    /// Текущая вкладка; `null` — вкладок нет.
-    pub current: Option<GuiCurrentOut>,
-    pub tabs: Vec<GuiTabOut>,
-    /// Текст ответа целиком — тот же, что блок `content`.
-    pub text: String,
-}
-
-/// `gui_goto(image, addr, activate?)`.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct GuiGotoArgs {
-    /// Идентификатор образа (`img1`, … из `images` или `gui_context`).
-    pub image: String,
-    /// Адрес — число, байт образа.
-    pub addr: u64,
-    /// Сделать вкладку текущей (по умолчанию `true`); `false` — листинг
-    /// фоновой вкладки встанет на адрес, когда пользователь её откроет.
-    #[serde(default)]
-    pub activate: Option<bool>,
-}
-
-/// Ответ `gui_goto`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct GuiGotoOut {
-    pub image: String,
-    pub addr: u64,
-    /// Вкладка — текущая после перехода.
-    pub activated: bool,
-    /// Функция, которую GUI выбрал для адреса; `null` — адрес вне кода или
-    /// функций ещё нет.
-    pub function: Option<GuiFunctionOut>,
-    /// Текст ответа целиком — тот же, что блок `content`.
-    pub text: String,
-}
-
-/// Режим `gui_highlight`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum HighlightModeArg {
-    /// Подсветка вкладки — ровно `addrs` (по умолчанию).
-    Replace,
-    /// Добавить `addrs` к подсветке вкладки.
-    Add,
-    /// Снять подсветку: `addrs` — только их, пусто — всю.
-    Clear,
-}
-
-/// `gui_highlight(image, addrs, mode?)`.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct GuiHighlightArgs {
-    /// Идентификатор образа (`img1`, …).
-    pub image: String,
-    /// Адреса — числа, байты образа; не больше 4096 за вызов и на вкладке.
-    #[serde(default)]
-    pub addrs: Vec<u64>,
-    /// `replace` (по умолчанию), `add` или `clear`.
-    #[serde(default)]
-    pub mode: Option<HighlightModeArg>,
-}
-
-/// Ответ `gui_highlight`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct GuiHighlightOut {
-    pub image: String,
-    /// Адресов в подсветке агента на вкладке после вызова.
-    pub count: usize,
-    /// Текст ответа целиком — тот же, что блок `content`.
-    pub text: String,
-}
-
-/// Ответ `gui_focus`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct GuiFocusOut {
-    pub image: String,
-    /// Текущая вкладка сменилась (была другая).
-    pub switched: bool,
-    /// Текст ответа целиком — тот же, что блок `content`.
-    pub text: String,
-}
-
-/// Уровень `gui_message`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum MessageLevelArg {
-    /// Обычное сообщение (по умолчанию).
-    Info,
-    /// Предупреждение (жёлтый тост).
-    Warn,
-}
-
-/// `gui_message(text, level?)`.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct GuiMessageArgs {
-    /// Простой текст, до 1024 байт UTF-8; переводы строк можно, другие
-    /// управляющие символы и знаки направления текста — нет. Разметка не
-    /// разбирается, ссылки не активны.
-    pub text: String,
-    /// `info` (по умолчанию) или `warn`.
-    #[serde(default)]
-    pub level: Option<MessageLevelArg>,
-}
-
-/// Ответ `gui_message`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct GuiMessageOut {
-    /// Сообщение показано пользователю.
-    pub shown: bool,
-    /// Текст ответа целиком — тот же, что блок `content`.
-    pub text: String,
 }

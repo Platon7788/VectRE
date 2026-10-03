@@ -28,7 +28,11 @@ impl App {
         };
         let in_code = image.sections().iter().any(|s| s.executable && s.contains(addr));
         let row = in_code.then(|| self.view.row_containing(id, addr)).flatten();
-        let function = row.map(|r| GuiFunction { addr: r.addr, name: r.name.clone() });
+        let function = row.map(|r| GuiFunction {
+            addr: r.addr,
+            name: r.name.clone(),
+            display: r.shown(self.view.name_display()).to_owned(),
+        });
         let rva = row.map(|r| r.rva);
         if activate && self.view.current_tab() != Some(id) {
             self.activate_sample(id);

@@ -98,6 +98,7 @@ impl App {
         }
         if changed {
             self.save_settings();
+            self.sync_name_display();
         }
     }
 
@@ -156,8 +157,11 @@ impl App {
         let mut click: Option<u64> = None;
         let title = match self.view.current_row() {
             Some(row) => {
-                let name =
-                    if row.name.is_empty() { format!("{:#x}", row.addr) } else { row.name.clone() };
+                let name = if row.name.is_empty() {
+                    format!("{:#x}", row.addr)
+                } else {
+                    row.shown(self.view.name_display()).to_owned()
+                };
                 format!("{}:{:#x} - {}", name, row.addr, locale.t(Key::PaneGraph))
             }
             None => locale.t(Key::PaneGraph).to_owned(),
@@ -206,8 +210,11 @@ impl App {
         let locale = self.locale();
         let title = match self.view.current_row() {
             Some(row) => {
-                let name =
-                    if row.name.is_empty() { format!("{:#x}", row.addr) } else { row.name.clone() };
+                let name = if row.name.is_empty() {
+                    format!("{:#x}", row.addr)
+                } else {
+                    row.shown(self.view.name_display()).to_owned()
+                };
                 format!("{}:{:#x} - {}", name, row.addr, locale.t(Key::PaneC))
             }
             None => locale.t(Key::PaneC).to_owned(),
@@ -328,6 +335,7 @@ impl App {
             functions,
             data_names: self.view.data_names_of(id),
             names_version: self.view.names_version(id),
+            display: self.view.name_display(),
         };
         let pane = &mut self.tables.entry(id).or_default().hex;
         pane.ensure(&image);
@@ -400,7 +408,7 @@ impl App {
                 let name = if row.name.is_empty() {
                     format!("sub_{:X}", row.addr)
                 } else {
-                    row.name.clone()
+                    row.shown(self.view.name_display()).to_owned()
                 };
                 let theme = crate::graph::graph_theme();
                 let (state, cfg, cache) = match image_id {
@@ -501,7 +509,7 @@ impl App {
             Some(crate::view::LoadState::Ready(rows)) => rows
                 .iter()
                 .filter(|f| !f.name.is_empty())
-                .map(|f| (f.addr, f.name.clone()))
+                .map(|f| (f.addr, f.shown(self.view.name_display()).to_owned()))
                 .collect(),
             _ => Default::default(),
         };
@@ -617,6 +625,7 @@ impl App {
         let image = self.view.current_tab();
         let bits = self.va_bits();
         let mut out = crate::search_window::BodyOut::default();
+        self.search_state.display = self.view.name_display();
         let state = &mut self.search_state;
         tool_window(
             "vect_search_v1",

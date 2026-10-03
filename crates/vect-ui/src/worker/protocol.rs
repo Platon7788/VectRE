@@ -101,6 +101,8 @@ pub enum Job {
         /// = 800M строчных клонов, если не разделять. Единственный
         /// владелец на `App::names_arc`; сюда `Arc::clone` (24 байта).
         names: Arc<BTreeMap<u64, String>>,
+        /// LST-1: режим показа имён — листинг, C, перекрёстки снимка.
+        display: vect_db::NameDisplay,
         /// Optional neighbor function entry VAs for listing context (MVP).
         prev_addr: Option<u64>,
         next_addr: Option<u64>,
@@ -226,6 +228,8 @@ pub enum Job {
         /// См. `Job::Snapshot::names` — общий Arc, чтобы прокрутка
         /// листинга по чанкам не копировала карту имён N раз.
         names: Arc<BTreeMap<u64, String>>,
+        /// LST-1: режим показа имён (функции, импорты, структуры rdex).
+        display: vect_db::NameDisplay,
         /// UI-V-12: общий `Arc` карты комментариев образа.
         comments: Arc<BTreeMap<u64, String>>,
         /// UI-V-3: поколение документа на момент запроса — эхом в ответ.
@@ -237,6 +241,8 @@ pub enum Job {
         image_id: u64,
         addr: u64,
         names: Arc<BTreeMap<u64, String>>,
+        /// LST-1: режим показа имён в подписях ссылок.
+        display: vect_db::NameDisplay,
         /// Версия имён `names` (RV-H H3): эхо в `Msg::Xrefs`; ответ со
         /// старыми именами UI не кладёт в кэш.
         names_version: u64,

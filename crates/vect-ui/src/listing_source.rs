@@ -81,6 +81,8 @@ pub(crate) struct DocSource<'a> {
     pub doc: &'a ListingDoc,
     /// Функции вкладки — для `resolve_symbol` (`main`, `main+0x10`).
     pub functions: &'a [FunctionRow],
+    /// LST-1: режим имён и язык — подсказка к имени функции.
+    pub names: NameTips,
     /// Ход автоанализа `(сделано, всего)` — полоска внизу виджета.
     pub progress: Option<(u64, u64)>,
     /// Ответы воркера на `Job::Xrefs` для этого образа.
@@ -90,6 +92,35 @@ pub(crate) struct DocSource<'a> {
     /// MG-5: подсветка агента вкладки (`gui_highlight`) — отметка в поле
     /// строк кода и данных с этими адресами; `None` — подсветки нет.
     pub agent_marks: Option<&'a BTreeSet<u64>>,
+}
+
+/// LST-1: подсказка к ссылке на функцию — её прочие формы имени.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NameTips {
+    pub mode: vect_db::NameDisplay,
+    pub loc: crate::i18n::Locale,
+}
+
+impl NameTips {
+    /// Подсказка к токену со ссылкой на начало функции из `functions`
+    /// (листинг и C). `false` — сказать нечего.
+    pub(crate) fn hint(
+        self,
+        functions: &[FunctionRow],
+        ctx: &egui_listing::LineContext<'_>,
+        out: &mut egui_listing::Hint,
+    ) -> bool {
+        let Some(addr) = ctx.token.and_then(|t| t.symbol).map(|s| s.0) else { return false };
+        let Ok(i) = functions.binary_search_by_key(&addr, |r| r.addr) else { return false };
+        let row = &functions[i];
+        let tip = crate::vtable::name_tip(&row.name, row.forms.as_deref(), self.mode, self.loc);
+        let Some(tip) = tip else { return false };
+        out.title(row.shown(self.mode));
+        for line in tip.lines() {
+            out.push(egui_listing::HintKind::Text, line);
+        }
+        true
+    }
 }
 
 /// Отметка подсветки агента в поле листинга: ромб цвета акцента — не
@@ -109,7 +140,7 @@ impl DocSource<'_> {
     /// `off_`/`unk_`/`dword_`/… данных, `asc_` строки, `unwind_` — по адресу
     /// внутри секций.
     fn symbol_addr(&self, name: &str) -> Option<u64> {
-        if let Some(row) = self.functions.iter().find(|r| r.name == name) {
+        if let Some(row) = self.functions.iter().find(|r| r.is_named(name)) {
             return Some(row.addr);
         }
         if let Some(a) = self.data_names.and_then(|d| d.lookup(name)) {
@@ -172,13 +203,15 @@ impl ListingSource for DocSource<'_> {
         if name.is_empty() {
             return None;
         }
+        // Имя целиком — раньше смещения: демангл бывает с `+`
+        // (`Foo::operator+(int)`, LST-1).
+        if let Some(a) = self.symbol_addr(name) {
+            return Some(a);
+        }
         if let Some((base, off)) = name.split_once('+') {
             let base = self.symbol_addr(base.trim())?;
             let off = parse_hex(off)?;
             return self.in_sections(base.checked_add(off)?);
-        }
-        if let Some(a) = self.symbol_addr(name) {
-            return Some(a);
         }
         parse_hex(name).and_then(|a| self.in_sections(a))
     }
@@ -222,6 +255,10 @@ impl ListingSource for DocSource<'_> {
             out.extend(x.from.iter().cloned());
         }
     }
+
+    fn hint(&self, ctx: &egui_listing::LineContext<'_>, out: &mut egui_listing::Hint) -> bool {
+        self.names.hint(self.functions, ctx, out)
+    }
 }
 
 #[cfg(test)]
@@ -235,7 +272,14 @@ mod tests {
     }
 
     fn row(name: &str, addr: u64) -> FunctionRow {
-        FunctionRow { addr, rva: addr - 0x1_4000_0000, name: name.into(), bits: 64, unnamed: None }
+        FunctionRow {
+            addr,
+            rva: addr - 0x1_4000_0000,
+            name: name.into(),
+            bits: 64,
+            unnamed: None,
+            forms: None,
+        }
     }
 
     fn rich_line() -> Line {
@@ -292,6 +336,7 @@ mod tests {
         let src = DocSource {
             doc: &d,
             functions: &[],
+            names: NameTips::default(),
             progress: None,
             xrefs: &cache,
             data_names: None,
@@ -333,6 +378,7 @@ mod tests {
         let mut src = DocSource {
             doc: &d,
             functions: &[],
+            names: NameTips::default(),
             progress: None,
             xrefs: &cache,
             data_names: None,
@@ -353,6 +399,7 @@ mod tests {
         let src = DocSource {
             doc: &d,
             functions: &[],
+            names: NameTips::default(),
             progress: Some((3, 10)),
             xrefs: &cache,
             data_names: None,
@@ -385,6 +432,7 @@ mod tests {
             let src = DocSource {
                 doc: &d,
                 functions: &[],
+                names: NameTips::default(),
                 progress: None,
                 xrefs: &cache,
                 data_names: None,
@@ -409,6 +457,7 @@ mod tests {
         let src = DocSource {
             doc: &d,
             functions: &[],
+            names: NameTips::default(),
             progress: None,
             xrefs: &cache,
             data_names: None,
@@ -503,6 +552,7 @@ mod tests {
             let src = DocSource {
                 doc: d,
                 functions: &[],
+                names: NameTips::default(),
                 progress: None,
                 xrefs: &cache,
                 data_names: None,
@@ -560,6 +610,7 @@ mod tests {
         let src = DocSource {
             doc: &d,
             functions: &functions,
+            names: NameTips::default(),
             progress: None,
             xrefs: &cache,
             data_names: None,
@@ -583,6 +634,39 @@ mod tests {
         assert_eq!(src.resolve_symbol(""), None);
     }
 
+    /// LST-1: `Ctrl+G` находит искажённое имя по любой форме — сырой,
+    /// короткой, полной и имени для C; демангл с `+` — имя, не смещение.
+    #[test]
+    fn ctrl_g_knows_every_form_of_a_mangled_name() {
+        let d = doc();
+        let raw = "?GetBytesPerPixel@@YAHW4ETextureFormat@@H@Z";
+        let plus = "??HFoo@@QEAA?AV0@H@Z";
+        let functions = [
+            FunctionRow::folded(0x1_4000_1000, 0x1_4000_0000, None, Some(raw)),
+            FunctionRow::folded(0x1_4000_1040, 0x1_4000_0000, None, Some(plus)),
+        ];
+        let cache = BTreeMap::new();
+        let src = DocSource {
+            doc: &d,
+            functions: &functions,
+            names: NameTips::default(),
+            progress: None,
+            xrefs: &cache,
+            data_names: None,
+            agent_marks: None,
+        };
+        for name in [
+            raw,
+            "GetBytesPerPixel(ETextureFormat,int)",
+            "int __cdecl GetBytesPerPixel(enum ETextureFormat,int)",
+            "GetBytesPerPixel",
+        ] {
+            assert_eq!(src.resolve_symbol(name), Some(0x1_4000_1000), "{name}");
+        }
+        assert_eq!(src.resolve_symbol("GetBytesPerPixel+10"), Some(0x1_4000_1010));
+        assert_eq!(src.resolve_symbol("Foo::operator+(int)"), Some(0x1_4000_1040));
+    }
+
     /// F14: `Ctrl+G` по псевдониму экспорта (второе имя слота) — адрес
     /// слота; строка функций знает только главное имя. Имя строки функций
     /// побеждает имя экспорта; переход по импорту находит слот по любому
@@ -603,6 +687,7 @@ mod tests {
         let src = DocSource {
             doc: &d,
             functions: &functions,
+            names: NameTips::default(),
             progress: None,
             xrefs: &cache,
             data_names: Some(&names),

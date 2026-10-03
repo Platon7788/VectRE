@@ -1,12 +1,14 @@
 //! Кусок листинга: заголовки функций, имена данных, секции документа, развёртка и метки чанка.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use egui_listing::Line;
 use vect_db::queries::{Function, functions as functions_of};
 use vect_db::{
-    CallGraph, abi_of, call_graph, data_refs, frame_facts, signature, strings as strings_of,
+    CallGraph, NameDisplay, abi_of, call_graph, data_refs, frame_facts, signature,
+    strings as strings_of,
 };
 use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::signature::{Confidence, ParamLoc, ValueKind};
@@ -14,7 +16,7 @@ use vect_disasm::Flow;
 
 use super::Opened;
 use super::banner::banner_lines;
-use super::snapshot::import_labels;
+use super::name_views::{View, imports_shown, name_view};
 use crate::chunk_build::{ChunkCtx, OVERFLOW, walk_chunk};
 use crate::data_items::DataIndex;
 use crate::line_build;
@@ -81,11 +83,15 @@ fn param_name(loc: ParamLoc, abi: &Abi, index: usize) -> String {
 /// Всё считается через salsa (`signature`/`frame`/`call_graph`/`abi_of`) —
 /// memoized. Вызывается из [`build_chunk`] только по полному пути
 /// (`functions_final=true`): линейная развёртка (D3) заголовков не рисует.
+///
+/// LST-1: `name` — показанное имя (строка `proc`), `sig_name` — имя для C
+/// в подписи (`Foo::bar`, без параметров демангла).
 #[allow(clippy::too_many_arguments)]
 fn function_header_lines(
     slot: &Opened,
     addr: u64,
     name: &str,
+    sig_name: &str,
     segment: &str,
     is_entry: bool,
     funcs: &[u64],
@@ -111,7 +117,7 @@ fn function_header_lines(
         .map(|p| format!("{} {}", type_word(p.kind, p.size), param_name(p.loc, &abi, p.index)))
         .collect();
     let sig_text = format!(
-        "{ret_text} {} {name}({})   ; {}{}",
+        "{ret_text} {} {sig_name}({})   ; {}{}",
         convention_word(s.convention),
         params_text.join(", "),
         confidence_word(s.confidence),
@@ -213,7 +219,21 @@ pub(super) fn data_names(slot: &Opened) -> crate::listing_source::DataNames {
         .iter()
         .flat_map(|e| e.names().map(move |n| (n.into(), e.addr)))
         .collect();
-    crate::listing_source::DataNames::new(pairs, exports)
+    crate::listing_source::DataNames::new(with_forms(pairs), with_forms(exports))
+}
+
+/// LST-1: искажённое имя находится и по своим формам — короткой, полной и
+/// имени для C (`Ctrl+G`, переход по импорту в режиме имён).
+fn with_forms(mut names: Vec<(Box<str>, u64)>) -> Vec<(Box<str>, u64)> {
+    let extra: Vec<(Box<str>, u64)> = names
+        .iter()
+        .filter_map(|(n, a)| vect_db::name_forms(n).map(|f| (f, *a)))
+        .flat_map(|(f, a)| {
+            [f.short.as_str(), f.full.as_str(), f.bare.as_str()].map(|s| (Box::<str>::from(s), a))
+        })
+        .collect();
+    names.extend(extra);
+    names
 }
 
 /// Секции образа как их видит непрерывный листинг — по возрастанию начала
@@ -326,10 +346,15 @@ fn is_code_insn(slot: &Opened, funcs: &[u64], addr: u64) -> bool {
 pub(super) fn build_chunk(
     slot: &Opened,
     key: u64,
-    names: &BTreeMap<u64, String>,
+    raw_names: &Arc<BTreeMap<u64, String>>,
     comments: &BTreeMap<u64, String>,
+    display: NameDisplay,
 ) -> (Vec<Line>, Vec<ChunkArrow>) {
     let _prof = prof_core::profile_scope!("worker::build_chunk", "{:#x}", key);
+    // LST-1: имена функций и метки импортов — в режиме показа.
+    let shown = name_view(slot, raw_names, View::Shown, display);
+    let names: &BTreeMap<u64, String> = &shown;
+    let imports = imports_shown(slot, display);
     let parsed = slot.img.parsed(&slot.db);
     let sections = slot_sections(slot);
     let Some((start, end)) = ListingDoc::range_of_chunk(sections, key) else {
@@ -361,7 +386,7 @@ pub(super) fn build_chunk(
         sections,
         strings: strings_of(&slot.db, slot.img),
         string_labels: vect_db::string_labels(&slot.db, slot.img),
-        imports: import_labels(slot),
+        imports: &imports,
         refs,
         ptr_refs: vect_db::data_pointer_refs(&slot.db, slot.img),
         relocs: &vect_db::pointer_relocations(&slot.db, slot.img).sites,
@@ -373,6 +398,7 @@ pub(super) fn build_chunk(
         code_labels: &code_labels,
         code_at: &code_at,
         ptr: (slot.bits / 8) as usize,
+        display,
     };
     let ctx = ChunkCtx {
         image: parsed,
@@ -400,7 +426,12 @@ pub(super) fn build_chunk(
         match graph {
             Some(graph) if funcs.binary_search(&at).is_ok() => {
                 let name = names.get(&at).cloned().unwrap_or_else(|| format!("sub_{at:X}"));
-                function_header_lines(slot, at, &name, segment, is_entry, funcs, names, graph)
+                let sig_name = raw_names
+                    .get(&at)
+                    .map_or_else(|| name.clone(), |raw| vect_db::c_name(raw, display).into_owned());
+                function_header_lines(
+                    slot, at, &name, &sig_name, segment, is_entry, funcs, names, graph,
+                )
             }
             _ if is_entry => vec![line_build::function_header(at, "start", segment, true)],
             _ => Vec::new(),

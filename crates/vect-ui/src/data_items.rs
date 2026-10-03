@@ -78,6 +78,9 @@ pub(crate) struct DataIndex<'a> {
     pub code_at: &'a dyn Fn(u64) -> bool,
     /// Ширина указателя образа в байтах.
     pub ptr: usize,
+    /// LST-1: режим показа имён — имена структур rdex (`??_7Foo@@6B@`);
+    /// `imports` и `names` приходят уже в нём.
+    pub display: vect_db::NameDisplay,
 }
 
 /// Имя цели для операнда или указателя.
@@ -236,7 +239,8 @@ impl DataIndex<'_> {
     /// (`user32.dll!MessageBoxW`).
     pub fn import_at(&self, addr: u64) -> Option<(&str, &str)> {
         let full = self.imports.get(&addr)?;
-        let short = full.rsplit_once('!').map_or(full.as_str(), |(_, n)| n);
+        // Модуль `!` не содержит, демангл — может (`operator!=`).
+        let short = full.split_once('!').map_or(full.as_str(), |(_, n)| n);
         Some((short, full))
     }
 
@@ -260,6 +264,11 @@ impl DataIndex<'_> {
         self.data_name(value)
     }
 
+    /// Имя структуры rdex в режиме показа.
+    pub fn shown(&self, raw: &str) -> String {
+        vect_db::shown_name(raw, self.display).into_owned()
+    }
+
     /// Имя данных (или кода внутри функции) по адресу: пользовательское,
     /// метка `loc_X`, слот импорта, структура rdex (`??_R4Foo@@6B@`),
     /// строка (или смещение в ней), `unwind_X`, данные со ссылкой.
@@ -274,7 +283,7 @@ impl DataIndex<'_> {
             return Some(TargetName::Import(short.to_owned()));
         }
         if let Some(item) = self.layout.and_then(|l| l.at(addr)) {
-            return Some(TargetName::Data(item.symbol.clone()));
+            return Some(TargetName::Data(self.shown(&item.symbol)));
         }
         if let Some(s) = self.string_at(addr) {
             return Some(TargetName::Str(self.string_name(s)));

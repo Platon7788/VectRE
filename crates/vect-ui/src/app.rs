@@ -453,6 +453,7 @@ impl App {
             }
         });
         let tiles = tiles::load(&settings.tiles.layout);
+        let names = settings.application.name_display;
         Self {
             phase: Phase::Splash,
             splash_at: Instant::now(),
@@ -530,7 +531,11 @@ impl App {
             image_analysis: HashMap::new(),
             confirm: ConfirmState::default(),
             exit_confirmed: false,
-            view: ViewState::new(),
+            view: {
+                let mut view = ViewState::new();
+                view.set_name_display(names);
+                view
+            },
             worker: Worker::spawn({
                 let wake = Arc::clone(&wake);
                 move || wake()

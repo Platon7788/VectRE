@@ -130,6 +130,7 @@ impl App {
         // rename / нового `Msg::Functions`, поэтому цикл не переспрашивает.
         // Хойстим до `get_mut(autoanalyze)`: `names_arc` берёт `&mut self`.
         let names = self.names_arc(image_id);
+        let display = self.view.name_display();
         // D2-B3: `open_gen` — счётчик открытий; в light-jobs идёт как тэг,
         // чтобы отбросить ответы старой сессии того же файла.
         let open_gen = self.image_open_gen.get(&image_id).copied().unwrap_or(0);
@@ -174,6 +175,7 @@ impl App {
                             addr,
                             rva,
                             names: Arc::clone(&names),
+                            display,
                             prev_addr: None,
                             next_addr: None,
                             light: true,

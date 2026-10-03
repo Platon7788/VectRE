@@ -54,6 +54,37 @@ fn click_import_by_an_export_alias_selects_the_slot_function() {
     assert!(v.data_names_of(2).is_none());
 }
 
+/// LST-1: импорт показан в режиме имён — короткой формой в листинге
+/// (перегрузки различает список параметров), именем без параметров в C,
+/// полной формой — и всё равно ведёт на свою функцию модуля.
+#[test]
+fn click_import_by_a_demangled_form_selects_the_overload() {
+    let base = 0x1400_0000;
+    let mut v = ViewState::new();
+    let mut core = tab(2, base);
+    core.name = "Core.dll".into();
+    core.path = PathBuf::from("Core.dll");
+    v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base), core]);
+    let (ctor_w, ctor_s) = ("??0FString@@QAE@PBG@Z", "??0FString@@QAE@ABV0@@Z");
+    v.set_functions(
+        2,
+        vec![
+            FunctionRow::folded(base + 0x1000, base, None, Some(ctor_s)),
+            FunctionRow::folded(base + 0x2000, base, None, Some(ctor_w)),
+        ],
+        None,
+    );
+    let listing = "call ds:dword_1  Core.dll!FString::FString(ushort const *)";
+    assert!(v.click_import(listing));
+    assert_eq!(v.current_rva(), Some(0x2000), "the overload of the listing text");
+    assert!(v.click_import("Core.dll!FString::FString(&v1, L\"x\");"), "C: the bare name");
+    let full = "Core.dll!public: __thiscall FString::FString(unsigned short const *)";
+    assert!(v.click_import(full));
+    assert_eq!(v.current_rva(), Some(0x2000));
+    assert!(v.click_import(&format!("Core.dll!{ctor_s}")));
+    assert_eq!(v.current_rva(), Some(0x1000));
+}
+
 #[test]
 fn function_rows_take_the_bitness_of_their_tab_when_it_is_known() {
     // Строки печатают VA сами: их разрядность — разрядность вкладки, а

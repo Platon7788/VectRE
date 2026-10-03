@@ -9,6 +9,7 @@ mod hub;
 mod layout;
 mod listing;
 mod make_function;
+mod names;
 mod project;
 mod search;
 mod tool_windows;

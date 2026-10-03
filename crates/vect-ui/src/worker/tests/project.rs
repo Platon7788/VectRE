@@ -226,6 +226,7 @@ fn a_cached_function_index_still_opens_the_image_at_the_worker() {
         addr: 0x1_4000_1000,
         rva: 0x1000,
         names: Arc::new(BTreeMap::new()),
+        display: vect_db::NameDisplay::default(),
         prev_addr: None,
         next_addr: None,
         light: true,
@@ -268,5 +269,57 @@ fn a_cached_function_index_still_opens_the_image_at_the_worker() {
         }
     };
     assert_eq!(rows.len(), functions_of(&db, img).len(), "rediscovered, not the stale index");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// BIN (владелец, 2026-10-03): PE, записанный как `.bin`, добавляется в
+/// проект и открывается — образ узнаётся по содержимому, не по расширению;
+/// файл не-PE с тем же расширением — отказ с его именем и словами «не PE и
+/// не minidump», без жалобы на расширение.
+#[test]
+fn a_pe_saved_as_bin_is_added_to_a_project_and_opens() {
+    let exe = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+    if !exe.is_file() {
+        vect_image::test_input::missing(format_args!("{}: not present", exe.display()));
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("vect-ui-bin-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let project = dir.join("p.vectre");
+    let _ = std::fs::remove_file(&project);
+    let bin = dir.join("module.bin");
+    std::fs::copy(&exe, &bin).expect("copy");
+    let text = dir.join("notes.bin");
+    std::fs::write(&text, b"just some text, not an image").expect("text");
+    drop(Project::create(&project).expect("project"));
+
+    let worker = Worker::spawn(|| {});
+    worker.send(Job::AddImage { project: project.clone(), path: bin.clone() });
+    let Some(Msg::AddedImage { image }) = recv_reply(&worker) else { panic!("AddImage .bin") };
+    assert_eq!(image.kind, vect_project::ImageKind::Pe);
+    worker.send(Job::LoadFunctions {
+        image_id: image.image_id,
+        path: bin.clone(),
+        pdb: None,
+        overlay: BTreeMap::new(),
+        project: Some(project.clone()),
+        sha: None,
+    });
+    let Some(Msg::Functions { rows, .. }) = recv_reply(&worker) else { panic!("functions") };
+    assert!(!rows.is_empty(), "the .bin opens as the PE it is");
+
+    worker.send(Job::Open { path: bin.clone() });
+    assert!(matches!(recv_reply(&worker), Some(Msg::OpenedScratch { .. })), "Open takes it too");
+
+    for job in [
+        Job::AddImage { project: project.clone(), path: text.clone() },
+        Job::Open { path: text.clone() },
+    ] {
+        worker.send(job);
+        let Some(Msg::OpenFailed { err }) = recv_reply(&worker) else { panic!("a refusal") };
+        assert!(err.contains("notes.bin") && err.contains("not a PE or minidump"), "{err}");
+        assert!(!err.to_ascii_lowercase().contains("extension"), "{err}");
+    }
+    drop(worker);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -361,16 +361,9 @@ pub(super) fn add_files_dialog(ctx: &egui::Context, state: &mut ProjectModalStat
 
 /// Системный диалог выбора нескольких файлов (на своём потоке).
 pub(super) fn spawn_files(ctx: &egui::Context, key: &str, start: &Path) {
-    let mut dialog = rfd::FileDialog::new()
-        .set_title("VectRE")
-        .add_filter(
-            "PE / minidump",
-            &["exe", "dll", "sys", "ocx", "cpl", "drv", "efi", "dmp", "mdmp"],
-        )
-        .add_filter("*", &["*"]);
-    if start.exists() {
-        dialog = dialog.set_directory(start);
-    }
+    // Образы — фильтром по умолчанию, «Все файлы» — рядом: образ узнаётся по
+    // содержимому, `.bin` и любое имя добавляются (BIN).
+    let dialog = crate::dialogs::image_dialog(start, &[]);
     crate::dialogs::spawn(ctx, key, crate::dialogs::Kind::Files, dialog);
 }
 

@@ -36,6 +36,7 @@ fn a_text_chunk_covers_every_byte_exactly_once_with_function_headers_and_entry()
         image_id: SCRATCH_IMAGE_ID,
         key,
         names: Arc::clone(&names),
+        display: vect_db::NameDisplay::default(),
         comments: Arc::new(BTreeMap::new()),
         generation: 0,
     });
@@ -97,6 +98,7 @@ fn a_text_chunk_covers_every_byte_exactly_once_with_function_headers_and_entry()
         image_id: SCRATCH_IMAGE_ID,
         key,
         names,
+        display: vect_db::NameDisplay::default(),
         comments: Arc::new(BTreeMap::new()),
         generation: 0,
     });
@@ -156,6 +158,7 @@ fn a_known_function_chunk_has_a_header_symbol_refs_labels_and_block_starts() {
         image_id: SCRATCH_IMAGE_ID,
         key,
         names: Arc::clone(&names),
+        display: vect_db::NameDisplay::default(),
         comments: Arc::new(comments),
         generation: 0,
     });
@@ -316,6 +319,7 @@ fn a_known_function_chunk_has_a_header_symbol_refs_labels_and_block_starts() {
         image_id: SCRATCH_IMAGE_ID,
         addr: callee,
         names: names.clone(),
+        display: vect_db::NameDisplay::default(),
         names_version: 0,
     });
     let Msg::Xrefs { addr, to, .. } =
@@ -335,6 +339,7 @@ fn a_known_function_chunk_has_a_header_symbol_refs_labels_and_block_starts() {
         image_id: SCRATCH_IMAGE_ID,
         addr: call_at,
         names: names.clone(),
+        display: vect_db::NameDisplay::default(),
         names_version: 0,
     });
     let Msg::Xrefs { from, .. } =
@@ -385,6 +390,7 @@ fn a_chunk_for_an_image_the_worker_has_not_opened_is_refused_by_name_not_as_func
         image_id: 77,
         key: 0x1000,
         names: Arc::new(BTreeMap::new()),
+        display: vect_db::NameDisplay::default(),
         comments: Arc::new(BTreeMap::new()),
         generation: 0,
     });
@@ -413,7 +419,7 @@ fn the_first_chunk_opens_with_the_document_banner() {
 
     let first = slot.img.parsed(&slot.db).sections().iter().map(|s| s.start).min().unwrap();
     let key = ListingDoc::chunk_key(first);
-    let (lines, _) = build_chunk(&slot, key, &BTreeMap::new(), &BTreeMap::new());
+    let (lines, _) = build_chunk(&slot, key, &Arc::default(), &BTreeMap::new(), Default::default());
 
     let banner: Vec<&str> = lines
         .iter()
@@ -455,7 +461,7 @@ fn rdata_chunk_shows_typed_strings_and_pointers() {
         || panic!("нет строк в неисполняемой секции; в корпусе строк {}", ss.len()),
     );
     let key = ListingDoc::chunk_key(s.addr);
-    let (lines, _) = build_chunk(&slot, key, &BTreeMap::new(), &BTreeMap::new());
+    let (lines, _) = build_chunk(&slot, key, &Arc::default(), &BTreeMap::new(), Default::default());
 
     let string_lines: Vec<&Line> = lines
         .iter()
@@ -512,7 +518,8 @@ fn function_header_block_shows_signature_preserved_and_code_xrefs() {
     assert!(funcs.contains(&busy_addr), "discovery нашла busy");
 
     let key = ListingDoc::chunk_key(busy_addr);
-    let (lines, _) = build_chunk(&slot, key, &names, &BTreeMap::new());
+    let (lines, _) =
+        build_chunk(&slot, key, &Arc::new(names.clone()), &BTreeMap::new(), Default::default());
 
     // Собираем текст всех комментариев на адресе `busy`, шедших **до**
     // строки `FunctionHeader` этой же функции.
@@ -576,7 +583,8 @@ fn build_chunk_before_discovery_shows_bytes_without_function_headers() {
     slot.db.set_telemetry(true);
     let _ = slot.db.take_executed();
 
-    let (lines_linear, _) = build_chunk(&slot, key, &BTreeMap::new(), &BTreeMap::new());
+    let (lines_linear, _) =
+        build_chunk(&slot, key, &Arc::default(), &BTreeMap::new(), Default::default());
     assert!(!lines_linear.is_empty(), "линейная развёртка отдаёт строки");
     let fn_headers_linear: usize =
         lines_linear.iter().filter(|l| l.kind == LineKind::FunctionHeader).count();
@@ -596,7 +604,8 @@ fn build_chunk_before_discovery_shows_bytes_without_function_headers() {
 
     // Поднимаем флаг — та же карта, но теперь строим по полному пути.
     slot.functions_final.store(true, Ordering::Relaxed);
-    let (lines_full, _) = build_chunk(&slot, key, &BTreeMap::new(), &BTreeMap::new());
+    let (lines_full, _) =
+        build_chunk(&slot, key, &Arc::default(), &BTreeMap::new(), Default::default());
     let fn_headers_full: usize =
         lines_full.iter().filter(|l| l.kind == LineKind::FunctionHeader).count();
     assert!(

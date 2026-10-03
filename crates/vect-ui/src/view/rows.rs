@@ -1,7 +1,9 @@
 //! Строки таблиц вида: вкладка-образ, функции, импорты, экспорты, типы, строки, перекрёстки, поиск.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use vect_db::{NameDisplay, NameForms};
 use vect_print::folded_function_name;
 use vect_project::ImageKind;
 
@@ -93,6 +95,9 @@ pub struct FunctionRow {
     /// его — прежде строка откатывалась к `sub_…`, и экспорт / PDB-имя
     /// пропадали до повторного открытия образа (RV-H H3).
     pub unnamed: Option<String>,
+    /// LST-1: формы `name`, если оно искажённое (`vect_db::name_forms`, раз
+    /// на имя; список целиком строит воркер); показ — [`Self::shown`].
+    pub forms: Option<Arc<NameForms>>,
 }
 
 /// One PE import: IAT VA, optional ordinal, resolved name, source DLL.
@@ -188,7 +193,32 @@ impl FunctionRow {
             Some(own) => (own.to_owned(), Some(plain)),
             None => (plain, None),
         };
-        Self { addr, rva, name, bits, unnamed }
+        let forms = vect_db::name_forms(&name);
+        Self { addr, rva, name, bits, unnamed, forms }
+    }
+
+    /// Имя в режиме показа (LST-1): искажённое — форма режима, прочее —
+    /// как есть.
+    #[must_use]
+    pub fn shown(&self, mode: NameDisplay) -> &str {
+        self.forms.as_deref().map_or(self.name.as_str(), |f| f.shown(&self.name, mode))
+    }
+
+    /// Совпадает ли имя по любой форме — сырой, короткой, полной.
+    pub fn any_form(&self, mut hit: impl FnMut(&str) -> bool) -> bool {
+        hit(&self.name) || self.forms.as_deref().is_some_and(|f| hit(&f.short) || hit(&f.full))
+    }
+
+    /// Названа ли функция `name` (точно) — любой формой и именем для C
+    /// (`Ctrl+G` листинга и hex, LST-1).
+    #[must_use]
+    pub fn is_named(&self, name: &str) -> bool {
+        self.any_form(|n| n == name) || self.forms.as_deref().is_some_and(|f| f.bare == name)
+    }
+
+    /// Пересчитать формы после смены `name`.
+    pub(super) fn refresh_forms(&mut self) {
+        self.forms = vect_db::name_forms(&self.name);
     }
 
     /// Имя overlay поверх имени без него (см. [`Self::unnamed`]); `None` —
@@ -209,6 +239,7 @@ impl FunctionRow {
                 }
             }
         }
+        self.refresh_forms();
     }
 
     /// Разрядность образа из его заголовков (см. поле `bits`).

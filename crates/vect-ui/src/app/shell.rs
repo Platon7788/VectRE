@@ -481,7 +481,11 @@ impl App {
             parts.push(cursor);
         }
         if let Some(row) = self.view.current_row() {
-            parts.push(format!("{}  RVA {}", row.name, crate::view::rva_text(row.rva)));
+            parts.push(format!(
+                "{}  RVA {}",
+                row.shown(self.view.name_display()),
+                crate::view::rva_text(row.rva)
+            ));
         }
         parts.join("  ·  ")
     }

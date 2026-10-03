@@ -153,7 +153,7 @@ pub(super) fn struct_item(
         return None;
     }
     let comments = data.item_comments(at, None);
-    let header = line_build::struct_header(at, &item.symbol, type_name, seg, None);
+    let header = line_build::struct_header(at, &data.shown(&item.symbol), type_name, seg, None);
     push_item(lines, header, &comments, seg);
     let base = module_base(ctx, at);
     let mut p = at;

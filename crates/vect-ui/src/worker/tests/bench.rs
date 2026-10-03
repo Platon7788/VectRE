@@ -66,8 +66,16 @@ fn parallel_pool_speedup_bench() {
     let serial_start = Instant::now();
     for (addr, _) in &sample {
         let mut report = |_p: AnalysisPhase, _f: Option<f32>, _d: String| {};
-        let out =
-            snapshot_of(&slot, *addr, None, None, /* light */ false, &names, &mut report);
+        let out = snapshot_of(
+            &slot,
+            *addr,
+            None,
+            None,
+            /* light */ false,
+            &names,
+            Default::default(),
+            &mut report,
+        );
         assert!(out.is_ok(), "serial snapshot failed at 0x{:X}: {:?}", addr, out.err());
     }
     let serial = serial_start.elapsed();
@@ -96,6 +104,7 @@ fn parallel_pool_speedup_bench() {
             addr: *addr,
             rva: *rva,
             names: Arc::clone(&names),
+            display: vect_db::NameDisplay::default(),
             prev_addr: None,
             next_addr: None,
             light: false,

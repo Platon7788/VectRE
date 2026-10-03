@@ -102,6 +102,10 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                             let src = DocSource {
                                 doc,
                                 functions: self.functions,
+                                names: crate::listing_source::NameTips {
+                                    mode: self.view.name_display(),
+                                    loc: self.locale,
+                                },
                                 progress: self.progress,
                                 xrefs: self.xrefs.unwrap_or(&empty),
                                 data_names: self.data_names,

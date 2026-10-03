@@ -31,6 +31,36 @@ fn registry() -> &'static Mutex<HashMap<String, Slot>> {
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Фильтр образов диалогов — умолчание и «Открыть», и «Добавить файлы» хаба
+/// (BIN, владелец 2026-10-03: образ, записанный как `.bin`, прятался в
+/// хабе). Только видимость в диалоге: образ узнаётся по содержимому (`MZ` /
+/// `MDMP`, `vect_project::prepare_image`), а «Все файлы» показывают любой.
+pub(crate) const IMAGE_EXTENSIONS: &[&str] = &[
+    "exe", "dll", "sys", "ocx", "cpl", "drv", "efi", "scr", "mui", "ax", "acm", "ime", "tsp",
+    "pyd", "node", "xll", "winmd", "bin", "dmp", "mdmp",
+];
+
+/// Подпись фильтра образов.
+pub(crate) const IMAGE_FILTER: &str = "PE / minidump";
+
+/// Подпись фильтра без ограничений.
+pub(crate) const ALL_FILES_FILTER: &str = "All files (*)";
+
+/// Диалог «Открыть» с фильтром образов первым (умолчание) и «Все файлы»
+/// последним; `extra` — между ними (проект `.vectre` у «Открыть»).
+pub(crate) fn image_dialog(start: &std::path::Path, extra: &[(&str, &[&str])]) -> rfd::FileDialog {
+    let mut dialog =
+        rfd::FileDialog::new().set_title("VectRE").add_filter(IMAGE_FILTER, IMAGE_EXTENSIONS);
+    for (name, exts) in extra {
+        dialog = dialog.add_filter(*name, exts);
+    }
+    dialog = dialog.add_filter(ALL_FILES_FILTER, &["*"]);
+    if start.exists() {
+        dialog = dialog.set_directory(start);
+    }
+    dialog
+}
+
 /// Открыть диалог под ключом `key` (место вызова). Пока диалог с этим
 /// ключом открыт, повторный вызов ничего не делает.
 pub(crate) fn spawn(ctx: &egui::Context, key: &str, kind: Kind, dialog: rfd::FileDialog) {
@@ -108,5 +138,21 @@ mod tests {
         assert_eq!(take("test.done"), None, "taken once");
         complete_for_test("test.cancel", Vec::new());
         assert_eq!(take_one("test.cancel"), Some(None), "cancel is a finished dialog");
+    }
+
+    /// BIN: оба диалога показывают одни и те же образы, `.bin` среди них.
+    #[test]
+    fn the_image_filter_lists_every_common_image_extension_once() {
+        for ext in
+            ["exe", "dll", "sys", "ocx", "cpl", "drv", "efi", "scr", "mui", "bin", "dmp", "mdmp"]
+        {
+            assert!(IMAGE_EXTENSIONS.contains(&ext), "{ext}");
+        }
+        let mut sorted = IMAGE_EXTENSIONS.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), IMAGE_EXTENSIONS.len(), "no duplicates");
+        assert!(IMAGE_EXTENSIONS.iter().all(|e| *e == e.to_ascii_lowercase() && !e.contains('.')));
+        assert!(!IMAGE_EXTENSIONS.contains(&"vectre"), "a project is its own filter");
     }
 }

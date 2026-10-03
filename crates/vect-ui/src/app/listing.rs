@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use egui::Ui;
-use egui_vtable::{TableEvents, virtual_table};
+use egui_vtable::{TableEvents, virtual_table_with};
 
 use super::panes::{loading_line, pane_state_line};
 use super::{App, ChunkFailure, chunk_retry_after, sections_key};
@@ -249,6 +249,7 @@ impl App {
                 image_id,
                 key,
                 names: Arc::clone(&names),
+                display: self.view.name_display(),
                 comments: Arc::clone(&comments),
                 generation,
             });
@@ -335,7 +336,10 @@ impl App {
             }
             Some((image_id, LoadState::Ready(rows))) => {
                 let total = rows.len();
-                let rows_version = self.view.functions_version(image_id);
+                // LST-1: версия строк — с режимом имён: сортировка и фильтр
+                // идут по показанному имени.
+                let rows_version = self.view.function_rows_version(image_id);
+                let fctx = crate::vtable::FunctionsCtx { mode: self.view.name_display(), loc };
                 let tables = self.tables.entry(image_id).or_default();
                 // Фильтр — виджету; индекс он пересобирает только по смене
                 // ключа (версия строк, фильтр, сортировка). Смена
@@ -352,7 +356,7 @@ impl App {
                 // кадра, поэтому второго прохода по строкам нет (и O(1) при
                 // неизменном ключе), и нет кадра «пусто» после смены фильтра.
                 let cols = crate::vtable::function_columns(loc, bits);
-                let shown = tables.functions.filtered_len(rows, rows_version, &cols);
+                let shown = tables.functions.filtered_len_with(rows, &fctx, rows_version, &cols);
                 // Поиск — над таблицей: таблица забирает всю высоту блока.
                 // `shown / total` — только подсказкой поля при активном фильтре.
                 let field = crate::vtable::filter_bar(
@@ -383,10 +387,11 @@ impl App {
                     let theme = crate::theme::table_theme();
                     events = Some((
                         image_id,
-                        virtual_table(
+                        virtual_table_with(
                             ui,
                             egui::Id::new(("functions", image_id)),
                             rows,
+                            &fctx,
                             rows_version,
                             &cols,
                             &crate::vtable::table_config(),
@@ -399,6 +404,30 @@ impl App {
         }
         if let Some((image_id, events)) = events {
             self.handle_function_events(image_id, &events);
+            self.show_function_menu(ui, image_id);
+        }
+    }
+
+    /// LST-1: меню имени строки Функций — копировать показанное, искажённое
+    /// и полный демангл.
+    fn show_function_menu(&mut self, ui: &Ui, image_id: u64) {
+        let Some(mut menu) = self.tables.get(&image_id).and_then(|t| t.functions_menu) else {
+            return;
+        };
+        let mode = self.view.name_display();
+        let row = match self.view.functions_of(image_id) {
+            Some(LoadState::Ready(rows)) => {
+                rows.binary_search_by_key(&menu.addr, |r| r.addr).ok().map(|i| &rows[i])
+            }
+            _ => None,
+        };
+        let open = row.is_some_and(|r| {
+            let items =
+                crate::name_menu::copy_items(&r.name, r.forms.as_deref(), mode, self.locale());
+            crate::name_menu::show(ui, &mut menu, &items)
+        });
+        if let Some(t) = self.tables.get_mut(&image_id) {
+            t.functions_menu = open.then_some(menu);
         }
     }
 
@@ -418,6 +447,12 @@ impl App {
     /// выделил: отмечаем выбор подведённым, чтобы кадр не прокручивал
     /// таблицу к ней.
     pub(super) fn handle_function_events(&mut self, image_id: u64, events: &TableEvents) {
+        if let Some((i, pos)) = events.context
+            && let Some((_, addr)) = self.function_at(image_id, i)
+            && let Some(tables) = self.tables.get_mut(&image_id)
+        {
+            tables.functions_menu = Some(crate::name_menu::NameMenu::at(addr, pos));
+        }
         let row = events.double_clicked.or(events.clicked).or(events.activated);
         let Some((rva, addr)) = row.and_then(|i| self.function_at(image_id, i)) else {
             return;

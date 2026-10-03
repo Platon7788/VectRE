@@ -36,6 +36,11 @@ use crate::i18n::Locale;
 use crate::listing_source::{DataNames, XrefCache};
 use crate::view::{FunctionSnapshot, ViewState};
 
+mod tokens;
+
+pub(crate) use tokens::{CTok, tokenize};
+use tokens::{block_state_after, is_ident};
+
 /// Предел печати C в снимок: тело длиннее режется по границе строки, в
 /// конец — строка-комментарий о том, сколько показано
 /// ([`truncate_c`]). 4 МиБ — порядка 100 000 строк: kernel32 печатает
@@ -237,190 +242,34 @@ impl CModel {
         let i = self.names.binary_search_by(|(n, _)| (**n).cmp(name)).ok()?;
         Some(self.names[i].1)
     }
-}
 
-/// Блочный комментарий открыт в конце строки, если был открыт в начале
-/// `in_block`. Строки и символьные литералы его не открывают.
-fn block_state_after(line: &str, mut in_block: bool) -> bool {
-    let b = line.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if in_block {
-            if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-                in_block = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        match b[i] {
-            b'/' if b.get(i + 1) == Some(&b'/') => return false,
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                in_block = true;
-                i += 2;
-            }
-            q @ (b'"' | b'\'') => i = skip_quoted(b, i, q),
-            _ => i += 1,
-        }
+    /// LST-1: ещё имена → адрес — имена для C вызываемых (`Foo::bar`,
+    /// `TArray<int>::Add`), как их печатает текст C.
+    #[must_use]
+    pub(crate) fn with_names(mut self, more: impl IntoIterator<Item = (String, u64)>) -> Self {
+        self.names.extend(more.into_iter().map(|(n, a)| (n.into_boxed_str(), a)));
+        self.names.sort_unstable();
+        self.names.dedup_by(|a, b| a.0 == b.0);
+        self
     }
-    in_block
-}
 
-/// Конец литерала в кавычках `q`, начатого в `i` (за закрывающей).
-fn skip_quoted(b: &[u8], i: usize, q: u8) -> usize {
-    let mut j = i + 1;
-    while j < b.len() {
-        match b[j] {
-            b'\\' => j += 2,
-            c if c == q => return j + 1,
-            _ => j += 1,
-        }
+    /// Самое длинное известное имя, с которого начинается `text`, — длиннее
+    /// токена `ident` (демангл с `<…>`, `~`, `operator=` токенайзер целиком
+    /// не берёт). Имя кончается на границе слова.
+    fn longest_name_at(&self, text: &str, ident: usize) -> Option<(usize, u64)> {
+        let head = &text[..ident];
+        let start = self.names.partition_point(|(n, _)| **n < *head);
+        self.names[start..]
+            .iter()
+            .take_while(|(n, _)| n.starts_with(head))
+            .filter(|(n, _)| {
+                n.len() > ident
+                    && text.starts_with(&**n)
+                    && !text.as_bytes().get(n.len()).is_some_and(|&c| is_ident(c))
+            })
+            .map(|(n, a)| (n.len(), *a))
+            .max_by_key(|&(len, _)| len)
     }
-    b.len()
-}
-
-/// Класс токена строки C.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CTok {
-    Space,
-    Ident,
-    Keyword,
-    Type,
-    Number,
-    Str,
-    Comment,
-    Punct,
-    Preproc,
-    /// `KERNEL32.dll!GetProcAddress` — переход по импорту кликом по строке.
-    Import,
-}
-
-const KEYWORDS: [&str; 20] = [
-    "break", "case", "const", "continue", "default", "do", "else", "enum", "extern", "for", "goto",
-    "if", "return", "sizeof", "static", "struct", "switch", "typedef", "union", "while",
-];
-
-const TYPES: [&str; 26] = [
-    "bool",
-    "char",
-    "double",
-    "float",
-    "int",
-    "int16_t",
-    "int32_t",
-    "int64_t",
-    "int8_t",
-    "intptr_t",
-    "long",
-    "short",
-    "signed",
-    "size_t",
-    "uint16_t",
-    "uint32_t",
-    "uint64_t",
-    "uint8_t",
-    "uintptr_t",
-    "unsigned",
-    "void",
-    "volatile",
-    "wchar_t",
-    "BOOL",
-    "DWORD",
-    "HANDLE",
-];
-
-fn is_ident_start(c: u8) -> bool {
-    c.is_ascii_alphabetic() || c == b'_' || c == b'?' || c == b'$'
-}
-
-fn is_ident(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c == b'?' || c == b'@' || c == b'$'
-}
-
-/// Разбить строку C на токены: `(начало, конец, класс)` байтами, подряд,
-/// без дыр. `in_block` — строка начинается внутри `/* */`.
-pub(crate) fn tokenize(line: &str, in_block: bool, out: &mut Vec<(usize, usize, CTok)>) {
-    out.clear();
-    let b = line.as_bytes();
-    if !in_block && line.trim_start().starts_with('#') {
-        out.push((0, b.len(), CTok::Preproc));
-        return;
-    }
-    let mut i = 0;
-    if in_block {
-        let end = line.find("*/").map_or(b.len(), |p| p + 2);
-        out.push((0, end, CTok::Comment));
-        i = end;
-    }
-    while i < b.len() {
-        let c = b[i];
-        let (end, kind) = if c == b' ' || c == b'\t' {
-            (i + b[i..].iter().take_while(|&&x| x == b' ' || x == b'\t').count(), CTok::Space)
-        } else if c == b'/' && b.get(i + 1) == Some(&b'/') {
-            (b.len(), CTok::Comment)
-        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
-            (line[i + 2..].find("*/").map_or(b.len(), |p| i + 2 + p + 2), CTok::Comment)
-        } else if c == b'"' || c == b'\'' {
-            (skip_quoted(b, i, c).min(b.len()), CTok::Str)
-        } else if c.is_ascii_digit() {
-            let n = b[i..]
-                .iter()
-                .take_while(|&&x| x.is_ascii_alphanumeric() || x == b'.' || x == b'_')
-                .count();
-            (i + n, CTok::Number)
-        } else if is_ident_start(c) || c.is_ascii_digit() {
-            ident_or_import(b, i)
-        } else {
-            // Многобайтовый символ UTF-8 — целиком.
-            let n = line[i..].chars().next().map_or(1, char::len_utf8);
-            (i + n, CTok::Punct)
-        };
-        let kind = match kind {
-            CTok::Ident => {
-                let w = &line[i..end];
-                if KEYWORDS.contains(&w) {
-                    CTok::Keyword
-                } else if TYPES.contains(&w) {
-                    CTok::Type
-                } else {
-                    CTok::Ident
-                }
-            }
-            k => k,
-        };
-        out.push((i, end, kind));
-        i = end;
-    }
-}
-
-/// Идентификатор (с `::` демангленных имён) или импорт `mod.dll!name`.
-fn ident_or_import(b: &[u8], i: usize) -> (usize, CTok) {
-    // Модуль импорта: буквы, цифры, `_ . -`, за ним `!` и имя.
-    let module = b[i..]
-        .iter()
-        .take_while(|&&x| x.is_ascii_alphanumeric() || x == b'_' || x == b'.' || x == b'-')
-        .count();
-    if b.get(i + module) == Some(&b'!')
-        && b[i..i + module].contains(&b'.')
-        && b.get(i + module + 1).is_some_and(|&x| is_ident(x))
-    {
-        let sym = b[i + module + 1..].iter().take_while(|&&x| is_ident(x)).count();
-        return (i + module + 1 + sym, CTok::Import);
-    }
-    let mut j = i;
-    loop {
-        j += b[j..].iter().take_while(|&&x| is_ident(x)).count();
-        if b.get(j) == Some(&b':')
-            && b.get(j + 1) == Some(&b':')
-            && b.get(j + 2).is_some_and(|&x| is_ident_start(x))
-        {
-            j += 2;
-        } else {
-            break;
-        }
-    }
-    (j.max(i + 1), CTok::Ident)
 }
 
 /// Префиксы автоимён с адресом (как у листинга).
@@ -443,6 +292,9 @@ pub(crate) struct CSource<'a> {
     /// Версия имён образа и комментариев: входят в [`ListingSource::version`].
     pub names_version: u64,
     pub comments_version: u64,
+    /// LST-1: строки Функций и режим имён — подсказка к ссылке на функцию.
+    pub functions: &'a [crate::view::FunctionRow],
+    pub names: crate::listing_source::NameTips,
 }
 
 impl CSource<'_> {
@@ -480,8 +332,25 @@ impl ListingSource for CSource<'_> {
         }
         let mut toks = Vec::with_capacity(16);
         tokenize(text, in_block, &mut toks);
+        // Конец имени вызываемого, взятого целиком (LST-1): токены внутри
+        // него уже напечатаны.
+        let mut taken = 0usize;
         for &(s, e, kind) in &toks {
+            if s < taken {
+                if e > taken {
+                    out.token(Token::new(&text[taken..e], TokenClass::Plain));
+                    taken = e;
+                }
+                continue;
+            }
             let t = &text[s..e];
+            if kind == CTok::Ident
+                && let Some((len, a)) = self.model.longest_name_at(&text[s..], e - s)
+            {
+                out.symbol_ref(&text[s..s + len], SymbolId(a), Some(a));
+                taken = s + len;
+                continue;
+            }
             match kind {
                 CTok::Space => {
                     out.token(Token::new(t, TokenClass::Plain));
@@ -563,6 +432,10 @@ impl ListingSource for CSource<'_> {
         if let Some(x) = self.xrefs.get(&addr) {
             out.extend(x.from.iter().cloned());
         }
+    }
+
+    fn hint(&self, ctx: &egui_listing::LineContext<'_>, out: &mut egui_listing::Hint) -> bool {
+        self.names.hint(self.functions, ctx, out)
     }
 }
 
@@ -678,8 +551,16 @@ pub(crate) fn show(
     let rva = f.view.current_rva().unwrap_or(0);
     let key = CKey { image_id: f.image_id, rva, seq: snap.seq };
     if pane.model.key != Some(key) {
-        let (addr, name) = f.view.current_row().map_or((0, ""), |r| (r.addr, r.name.as_str()));
-        pane.model = CModel::new(key, snap, addr, name);
+        // LST-1: текст C печатает имена для C (`Foo::bar`) — ими же и
+        // ссылки на вызываемые и на саму функцию.
+        let mode = f.view.name_display();
+        let c_name = |r: &crate::view::FunctionRow| vect_db::c_name(&r.name, mode).into_owned();
+        let (addr, name) = f.view.current_row().map_or((0, String::new()), |r| (r.addr, c_name(r)));
+        let callees =
+            snap.xrefs_to.iter().chain(&snap.xrefs_from).filter_map(|x| {
+                f.view.row_at_addr(f.image_id, x.addr).map(|r| (c_name(r), x.addr))
+            });
+        pane.model = CModel::new(key, snap, addr, &name).with_names(callees);
         // Новый снимок: строку C под курсор листинга подводим заново.
         pane.synced = None;
     }
@@ -722,6 +603,11 @@ pub(crate) fn show(
         highlighted: f.view.highlighted_c_lines(),
         names_version: f.view.names_version(f.image_id),
         comments_version: f.view.comments_version(),
+        functions: match f.view.functions_of(f.image_id) {
+            Some(LoadState::Ready(rows)) => rows,
+            _ => &[],
+        },
+        names: crate::listing_source::NameTips { mode: f.view.name_display(), loc: f.locale },
     };
     Some(egui_listing::listing(
         ui,
@@ -735,134 +621,4 @@ pub(crate) fn show(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::view::{CSpan, XrefRow};
-
-    fn kinds(line: &str, in_block: bool) -> Vec<(&str, CTok)> {
-        let mut v = Vec::new();
-        tokenize(line, in_block, &mut v);
-        v.into_iter().map(|(s, e, k)| (&line[s..e], k)).collect()
-    }
-
-    #[test]
-    fn tokens_cover_the_line_and_classify_c() {
-        use CTok::*;
-        let line = "    if (v1 == 0x10) return sub_140001000(\"a\\\"b\", 'c'); // done";
-        let toks = kinds(line, false);
-        let joined: String = toks.iter().map(|(t, _)| *t).collect();
-        assert_eq!(joined, line, "no gaps, no overlaps");
-        for want in [
-            ("if", Keyword),
-            ("v1", Ident),
-            ("0x10", Number),
-            ("return", Keyword),
-            ("sub_140001000", Ident),
-            ("\"a\\\"b\"", Str),
-            ("'c'", Str),
-            ("(", Punct),
-        ] {
-            assert!(toks.contains(&want), "{want:?} in {toks:?}");
-        }
-        assert_eq!(toks.last(), Some(&("// done", Comment)));
-        let t = kinds("uint32_t x = KERNEL32.dll!GetProcAddress(a0);", false);
-        assert_eq!(t[0], ("uint32_t", Type));
-        assert!(t.contains(&("KERNEL32.dll!GetProcAddress", Import)), "{t:?}");
-        assert_eq!(kinds("#include <stdint.h>", false), vec![("#include <stdint.h>", Preproc)]);
-        assert!(kinds("Foo::Bar(x)", false).contains(&("Foo::Bar", Ident)));
-        assert_eq!(kinds("Привет", false).iter().map(|(t, _)| *t).collect::<String>(), "Привет");
-    }
-
-    #[test]
-    fn block_comments_carry_across_lines() {
-        assert!(block_state_after("x = 1; /* open", false));
-        assert!(!block_state_after("still */ y = 2;", true));
-        assert!(!block_state_after("s = \"/*\";", false), "inside a string");
-        assert!(!block_state_after("// /*", false));
-        let t = kinds("still */ y", true);
-        assert_eq!(t[0], ("still */", CTok::Comment));
-    }
-
-    fn snap() -> FunctionSnapshot {
-        let c = "a.exe: 64-bit, decompile of 0x1000 (partial)\n\
-                 void f(void) {\n\
-                 \x20   g(); /* a\n\
-                 \x20   b */\n\
-                 }\n\
-                 \x20 diagnostics: none\n"
-            .to_owned();
-        FunctionSnapshot {
-            c,
-            c_header_lines: 1,
-            spans: vec![
-                CSpan { line: 2, addrs: vec![0x1010, 0x1005] },
-                CSpan { line: 4, addrs: vec![0x1020] },
-            ],
-            xrefs_to: vec![XrefRow { addr: 0x2000, rva: 0x1000, name: "g".into() }],
-            ..FunctionSnapshot::default()
-        }
-    }
-
-    #[test]
-    fn the_model_indexes_lines_addresses_and_states() {
-        let m = CModel::new(CKey { image_id: 1, rva: 0, seq: 1 }, &snap(), 0x1000, "f");
-        let s = snap();
-        assert_eq!(m.line_count(), 5);
-        assert!(m.partial, "banner says partial");
-        assert_eq!(m.line(&s.c, 0), Some(("void f(void) {", false)));
-        assert_eq!(m.line(&s.c, 2), Some(("    b */", true)), "inside the block comment");
-        assert_eq!(m.line(&s.c, 4), Some(("  diagnostics: none", false)));
-        assert_eq!(m.diag_from, Some(4));
-        assert_eq!(m.line_addr(1), Some(0x1005), "the lower span address");
-        assert_eq!(m.line_addr(0), None);
-        assert_eq!(m.line_of_addr(0x1010), Some(1));
-        assert_eq!(m.line_of_addr(0x1012), Some(1), "inside the instruction");
-        assert_eq!(m.line_of_addr(0x1020), Some(3));
-        assert_eq!(m.line_of_addr(0x4000), None, "outside the function");
-        assert_eq!(m.name_addr("g"), Some(0x2000));
-        assert_eq!(m.name_addr("f"), Some(0x1000));
-    }
-
-    #[test]
-    fn lines_link_callees_and_auto_names_and_the_version_moves() {
-        let s = snap();
-        let m = CModel::new(CKey { image_id: 1, rva: 0, seq: 1 }, &s, 0x1000, "f");
-        let xrefs = XrefCache::new();
-        let mut comments = BTreeMap::new();
-        comments.insert(0x1005u64, "note".to_owned());
-        let src = CSource {
-            c: &s.c,
-            model: &m,
-            data_names: None,
-            comments: Some(&comments),
-            xrefs: &xrefs,
-            highlighted: &[2],
-            names_version: 1,
-            comments_version: 1,
-        };
-        let mut line = egui_listing::Line::default();
-        src.build_line(1, &mut LineBuilder::new(&mut line));
-        let g = line.operands.iter().find(|t| t.text == "g").expect("callee token");
-        assert_eq!(g.symbol, Some(SymbolId(0x2000)));
-        assert_eq!(line.address, Some(0x1005));
-        assert_eq!(line.comment.as_ref().map(|c| c.text.as_str()), Some("note"));
-        assert!(src.line_mark(1).is_some() && src.line_mark(0).is_none());
-        assert_eq!(src.resolve_symbol("dword_1400A000"), Some(0x1400_A000));
-        let v = src.version();
-        let renamed = CSource { names_version: 2, ..src };
-        assert_ne!(renamed.version(), v, "a rename moves the version");
-        let commented = CSource { comments_version: 2, ..renamed };
-        assert_ne!(commented.version(), renamed.version(), "a comment moves the version");
-    }
-
-    #[test]
-    fn the_print_limit_cuts_at_a_line_and_says_so() {
-        let mut c = "header\n".to_owned() + &"line of c\n".repeat(100);
-        let t = truncate_c(&mut c, 105).expect("over the limit");
-        assert_eq!(t.total_lines, 101);
-        assert!(t.shown_lines < 101 && c.contains("output truncated"));
-        assert!(c.ends_with("*/\n"));
-        let mut small = "a\nb\n".to_owned();
-        assert_eq!(truncate_c(&mut small, 100), None);
-    }
-}
+mod tests;

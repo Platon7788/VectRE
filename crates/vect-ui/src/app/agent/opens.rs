@@ -174,10 +174,11 @@ impl App {
             let pending = self.tables.get(&id).and_then(|t| t.pending_goto);
             CurrentView {
                 gui_id: id,
-                function: self
-                    .view
-                    .current_row()
-                    .map(|r| GuiFunction { addr: r.addr, name: r.name.clone() }),
+                function: self.view.current_row().map(|r| GuiFunction {
+                    addr: r.addr,
+                    name: r.name.clone(),
+                    display: r.shown(self.view.name_display()).to_owned(),
+                }),
                 cursor: pending.or_else(|| self.listing_cursor(id)),
                 highlighted: highlighted[..highlighted.len().min(MAX_HIGHLIGHT)].to_vec(),
             }

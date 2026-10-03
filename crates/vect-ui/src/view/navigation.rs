@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::functions::row_index_in;
-use super::import_ref::{image_file_matches, symbol_matches};
+use super::import_ref::{image_file_matches, row_matches};
 use super::{
     FunctionRow, FunctionSnapshot, LoadState, SearchHit, ViewState, ViewStatus, parse_import_ref,
 };
@@ -147,7 +147,15 @@ impl ViewState {
         let Some((module, symbol)) = parse_import_ref(token) else {
             return false;
         };
-        let Some((image_id, rva)) = self.resolve_import(&module, &symbol) else {
+        // LST-1: имя импорта в тексте — в режиме имён: полная форма с
+        // доступом и типом, короткая с шаблонами `<…>` и параметрами — их
+        // ищем по хвосту текста за `mod!` (самая длинная форма); иначе — по
+        // разобранному слову (сырое имя, `OrdN`, имя без параметров).
+        let tail = token.find(&format!("{module}!")).map_or("", |i| &token[i + module.len() + 1..]);
+        let found = self
+            .resolve_import_tail(&module, tail)
+            .or_else(|| self.resolve_import(&module, &symbol));
+        let Some((image_id, rva)) = found else {
             self.status = Some(ViewStatus::NotInProject);
             return false;
         };
@@ -190,12 +198,35 @@ impl ViewState {
         let LoadState::Ready(rows) = self.functions.get(&image_id)? else {
             return None;
         };
-        if let Some(row) = rows.iter().find(|row| symbol_matches(&row.name, symbol)) {
+        if let Some(row) = rows.iter().find(|row| row_matches(row, symbol)) {
             return Some((image_id, row.rva));
         }
         let addr = self.data_names.get(&image_id)?.export_named(symbol)?;
         let i = rows.binary_search_by_key(&addr, |r| r.addr).ok()?;
         Some((image_id, rows[i].rva))
+    }
+
+    /// LST-1: функция, чьё имя (сырое или любая форма) — начало `tail`;
+    /// у нескольких — самое длинное.
+    fn resolve_import_tail(&self, module: &str, tail: &str) -> Option<(u64, u64)> {
+        let image_id = self.images.iter().find(|img| image_file_matches(img, module))?.image_id;
+        let LoadState::Ready(rows) = self.functions.get(&image_id)? else {
+            return None;
+        };
+        let fits = |form: &str| !form.is_empty() && tail.starts_with(form);
+        let (_, row) = rows
+            .iter()
+            .filter_map(|r| {
+                let f = r.forms.as_deref()?;
+                let len = [&r.name, &f.full, &f.short, &f.bare]
+                    .into_iter()
+                    .filter(|form| fits(form))
+                    .map(|form| form.len())
+                    .max()?;
+                Some((len, r))
+            })
+            .max_by_key(|&(len, _)| len)?;
+        Some((image_id, row.rva))
     }
 
     pub fn highlighted_listing_addrs(&self) -> &[u64] {

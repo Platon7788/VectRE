@@ -122,17 +122,19 @@ pub(crate) struct HexNames<'a> {
     pub functions: &'a [FunctionRow],
     pub data_names: Option<&'a DataNames>,
     pub names_version: u64,
+    /// LST-1: режим показа имён — имя цели указателя.
+    pub display: vect_db::NameDisplay,
 }
 
 impl HexView for HexNames<'_> {
     fn resolve_pointer(&self, value: u64) -> Option<SmolStr> {
         let i = self.functions.binary_search_by_key(&value, |r| r.addr).ok()?;
-        Some(SmolStr::new(&self.functions[i].name))
+        Some(SmolStr::new(self.functions[i].shown(self.display)))
     }
 
     fn resolve_symbol(&self, name: &str) -> Option<u64> {
         let name = name.trim();
-        if let Some(row) = self.functions.iter().find(|r| r.name == name) {
+        if let Some(row) = self.functions.iter().find(|r| r.is_named(name)) {
             return Some(row.addr);
         }
         self.data_names.and_then(|d| d.lookup(name))
