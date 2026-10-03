@@ -704,3 +704,32 @@ async fn every_gui_host_tool_has_a_payload_row_and_gui_tools_fit_their_schemas()
         assert!(seen.contains(name), "{name}: no GUI-host contract case");
     }
 }
+
+/// LST-2: в структуре `disasm` рядом с `text` — `framed`, тот же текст с
+/// именами кадра (`[ebp+arg_0]`), только у инструкций, чьё смещение кадр
+/// доказал; `text` и текстовый блок — машинный текст, как до LST-2.
+#[tokio::test(flavor = "multi_thread")]
+async fn disasm_names_the_frame_beside_the_machine_text() {
+    let path = corpus("calls-x86-Od.exe");
+    let live = start().await;
+    let image = common::open(&live, path.to_str().unwrap()).await;
+    let funcs = call(&live, "functions", json!({ "image": image, "limit": 50 })).await;
+    let items = funcs.structured_content.unwrap()["items"].as_array().unwrap().clone();
+    let mut framed = 0;
+    for f in items {
+        let d = call(&live, "disasm", json!({ "image": image, "addr": f["addr"] })).await;
+        assert!(!text(&d).contains("arg_") && !text(&d).contains("var_"), "{}", text(&d));
+        let d = d.structured_content.unwrap();
+        for b in d["blocks"].as_array().unwrap() {
+            for i in b["insns"].as_array().unwrap() {
+                let Some(named) = i.get("framed") else { continue };
+                let (named, raw) = (named.as_str().unwrap(), i["text"].as_str().unwrap());
+                assert_ne!(named, raw);
+                assert!(named.contains("arg_") || named.contains("var_"), "{named}");
+                assert!(!raw.contains("arg_") && !raw.contains("var_"), "{raw}");
+                framed += 1;
+            }
+        }
+    }
+    assert!(framed > 0, "x86 -Od reads its arguments through ebp");
+}
