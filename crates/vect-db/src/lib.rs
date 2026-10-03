@@ -130,6 +130,7 @@ mod heaps_query;
 mod image_query;
 mod layout_query;
 mod listing_query;
+mod name_forms;
 mod names_query;
 pub mod oracle;
 mod pages;
@@ -162,6 +163,9 @@ pub use layout_query::{
     module_rva_refs, pointer_relocations, rva_refs_near, section_at, section_index, unwind_infos,
 };
 pub use listing_query::{Insn, Listing, ListingBlock, listing, listing_in};
+pub use name_forms::{
+    NameDisplay, NameForms, any_form, c_name, looks_mangled, name_forms, shown_name,
+};
 pub use names_query::{
     RdexNames, export_names, fold_names, folded_function_name, import_slot_names, pdb_names,
     plain_function_names, rdex_names,

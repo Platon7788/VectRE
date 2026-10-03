@@ -87,3 +87,23 @@ fn search_name_finds_a_slot_by_its_alias_and_the_function_keeps_the_primary() {
         assert_eq!(hit.func, Some(va));
     }
 }
+
+/// LST-1: искажённое имя находится по каждой своей форме — сырой, короткой
+/// (как у IDA) и полной; текстом находки остаётся сырое имя.
+#[test]
+fn search_name_finds_a_mangled_export_by_every_form() {
+    let raw = "?GetBytesPerPixel@@YAHW4ETextureFormat@@H@Z";
+    let file = pe_fixture::x64()
+        .with_exports(vec![pe_fixture::Export { name: raw, rva: pe_fixture::TEXT_RVA }])
+        .build();
+    let va =
+        vect_image::Image::open(&file).expect("image").base() + u64::from(pe_fixture::TEXT_RVA);
+    for query in
+        ["YAHW4ETexture", "GetBytesPerPixel(ETextureFormat,int)", "int __cdecl GetBytesPerPixel"]
+    {
+        let hits = name_hits(&file, query);
+        let hit = hits.iter().find(|h| h.addr == va).unwrap_or_else(|| panic!("{query}: {hits:?}"));
+        assert!(hit.preview.contains(raw), "{query}: the hit is the raw name: {hit:?}");
+    }
+    assert!(name_hits(&file, "UFont").iter().all(|h| h.addr != va));
+}

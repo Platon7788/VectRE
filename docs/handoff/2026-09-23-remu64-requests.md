@@ -908,3 +908,31 @@ High» и purge x86 в сводках), затем T6; T7/T8 — после. Е�
 ним; своего демангла (и зависимостей `msvc-demangler` / `cpp_demangle` /
 `rustc-demangle`) в крейтах VectRE нет. В вашем реестре R10 — «queued —
 order pending owner»: просим отметить закрытым.
+
+## R28. Демангл MSVC: `const` самого указателя у переменной — LST-1, 2026-10-03
+
+VectRE (стадия LST, батч LST-1) показывает имена как IDA: короткая форма из
+`msvc_structured` (фасад 13), полная — текст rdex. Сверка с IDA 9.2 на
+`Engine.dll` дампа владельца (UE2, x86, 28 754 искажённых имени, 21 961 из
+них IDA демангует): короткая форма совпала у 21 960. Расходится одно имя, и
+расхождение — в тексте и в структуре rdex:
+
+| имя | IDA / dbghelp | rdex |
+|---|---|---|
+| `?m_pLastAttrName@FL2XMLNode@@0PB_WB` | `private: static wchar_t const * const FL2XMLNode::m_pLastAttrName` | `private: static wchar_t const * FL2XMLNode::m_pLastAttrName` |
+
+Последний `B` — класс хранения переменной (`const`): у указателя это `const`
+самого указателя (`* const`), в структуре — `PointerType::qualifiers.is_const`;
+у rdex он `false`, в тексте его нет. У не-указателя (`?COST_ITEM_SLOT_MAX@…@@2HB`
+→ `int const …`) и у `QB_WB` (`?__FUNC_NAME__@?2??…@4QB_WB` → `wchar_t const *
+const`) всё верно. Просьба: `const`/`volatile` класса хранения `A`–`D` на
+указателе — в его `qualifiers` и в текст (поломка текста? — если `rdex_parity`
+держит эталон dbghelp, он должен совпасть).
+
+**Вопрос (не просьба).** `msvc` принимает имя с хвостом после конца
+искажённого: `?Tick@AController@@UAEHMW4ELevelTick@@@Z_SEH` демангуется так
+же, как без `_SEH` (такие имена ставит сама IDA меткам SEH; IDA их не
+демангует). Два разных имени (`…@Z` и `…@Z_1`) тогда показываются одинаково.
+Это намеренно (как `UnDecorateSymbolName`)? Если да — можно ли узнать, что
+хвост был (например, `DemangleError`/флаг «съедено не всё»)? VectRE пока
+показывает такие имена демангдом, как вы отвечаете.

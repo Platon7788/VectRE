@@ -5,7 +5,9 @@
 //! `pattern` сканируют код из страниц (патчи видны, как у `find_bytes`) и
 //! данные из образа. `comment` — только overlay-имена,
 //! комментариев D нет. `name` — функции, overlay, каталог `exports()`
-//! (форвардеры образ уже отбросил) и импорты (ячейки IAT).
+//! (форвардеры образ уже отбросил) и импорты (ячейки IAT); искажённое имя
+//! находится и по демангду — короткому и полному ([`crate::any_form`],
+//! LST-1), текст находки — сырое имя.
 //!
 //! Правила сравнения ([`SearchOptions`]): по умолчанию без учёта регистра
 //! (Unicode — `to_lowercase`, у ASCII-текста без аллокаций) и по
@@ -22,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::queries::{Function, cfg, functions};
-use crate::{Db, ImageInput, StringKind, listing, strings};
+use crate::{Db, ImageInput, StringKind, any_form, listing, strings};
 
 /// Сколько находок отдаём по умолчанию (CLI, MCP); дальше не сканируем.
 /// Окно поиска UI задаёт свой предел ([`SearchOptions::limit`]).
@@ -360,12 +362,12 @@ fn search_name(
             opts.check()?;
         }
         let name = names.get(&addr).cloned().unwrap_or_else(|| format!("sub_{addr:X}"));
-        if m.is_match(&name) {
+        if any_form(&name, |n| m.is_match(n)) {
             hits.push(hit(addr, HitKind::Function, name, Some(addr)));
         }
     }
     for (&rva, name) in overlay {
-        if m.is_match(name) {
+        if any_form(name, |n| m.is_match(n)) {
             let addr = rva.saturating_add(base);
             hits.push(hit(addr, HitKind::Label, name.clone(), containing_in(found, parsed, addr)));
         }
@@ -376,9 +378,9 @@ fn search_name(
     // текст попадания — совпавшее имя.
     for e in parsed.exports_slice() {
         let label = export_search_label(e);
-        let text = if m.is_match(&label) {
+        let text = if any_form(&label, |n| m.is_match(n)) {
             label
-        } else if let Some(name) = e.names().find(|n| m.is_match(n)) {
+        } else if let Some(name) = e.names().find(|n| any_form(n, |f| m.is_match(f))) {
             name.to_owned()
         } else {
             continue;
@@ -395,7 +397,7 @@ fn search_name(
             (None, None) => continue,
         };
         let full = format!("{}!{sym}", imp.dll);
-        if m.is_match(&sym) || m.is_match(&full) {
+        if any_form(&sym, |n| m.is_match(n)) || m.is_match(&full) {
             hits.push(hit(imp.iat_addr, HitKind::Import, full, None));
         }
     }
