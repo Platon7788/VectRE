@@ -70,7 +70,7 @@ fn double_clicking_a_code_xref_comment_goes_to_the_jump() {
     };
     let rig = Rig::new(egui::vec2(1000.0, 1600.0));
     let mut state = ListingState::default();
-    let mut frame = |state: &mut ListingState, events| {
+    let frame = |state: &mut ListingState, events| {
         let mut out = None;
         let shot = rig.frame(events, |ui| out = Some(super::show(ui, 1, 32, &src, state)));
         (shot, out.expect("the listing ran"))
