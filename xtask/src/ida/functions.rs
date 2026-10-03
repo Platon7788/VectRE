@@ -340,9 +340,10 @@ fn ida_only(
             flow: flow_ok(c.db, c.img, a),
             mid_insn,
         };
-        let class = if let Some(owner) = cover.owner(a, a) {
+        let owner = cover.owner(a, a);
+        let class = if owner.is_some() {
             if mid_insn {
-                format!("IDA-only: inside a VectRE function, mid-instruction (in {owner:#x})")
+                "IDA-only: inside a VectRE function, mid-instruction".to_owned()
             } else {
                 "IDA-only: inside a VectRE function body (we keep it as one)".into()
             }
@@ -395,7 +396,8 @@ fn ida_only(
                 name_of(f),
                 (f.refs.call, f.refs.jump, f.refs.code_data, f.refs.data)
             ),
-            ours: describe_ours_at(c, a),
+            ours: describe_ours_at(c, a)
+                + &owner.map_or(String::new(), |o| format!(" in sub_{o:X}")),
             note: format!(
                 "{} truth {:?}{}",
                 p.tag(),
