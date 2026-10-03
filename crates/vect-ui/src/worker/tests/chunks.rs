@@ -37,6 +37,7 @@ fn a_text_chunk_covers_every_byte_exactly_once_with_function_headers_and_entry()
         key,
         names: Arc::clone(&names),
         display: vect_db::NameDisplay::default(),
+        look: Default::default(),
         comments: Arc::new(BTreeMap::new()),
         generation: 0,
     });
@@ -70,10 +71,19 @@ fn a_text_chunk_covers_every_byte_exactly_once_with_function_headers_and_entry()
         "the entry function's header says so"
     );
     assert_eq!(lines[pos].label_token().unwrap().symbol, Some(SymbolId(entry)));
+    // LST-2: между `proc` и первой инструкцией — только определения
+    // переменных кадра (строки-комментарии того же адреса).
+    let first = (pos + 1..lines.len())
+        .find(|&i| lines[i].kind != LineKind::Comment)
+        .expect("a line after the header");
     assert!(
-        lines[pos + 1].kind == LineKind::Instruction && lines[pos + 1].address == Some(entry),
+        lines[pos + 1..first].iter().all(|l| l.address == Some(entry)),
+        "only frame definitions of the function sit under the header"
+    );
+    assert!(
+        lines[first].kind == LineKind::Instruction && lines[first].address == Some(entry),
         "the header is followed by the function's first instruction: {:?}",
-        lines.get(pos + 1)
+        lines.get(first)
     );
     if text.start == start {
         // B5 добавил Comment-баннер документа в самом начале первого
@@ -99,6 +109,7 @@ fn a_text_chunk_covers_every_byte_exactly_once_with_function_headers_and_entry()
         key,
         names,
         display: vect_db::NameDisplay::default(),
+        look: Default::default(),
         comments: Arc::new(BTreeMap::new()),
         generation: 0,
     });
@@ -159,6 +170,7 @@ fn a_known_function_chunk_has_a_header_symbol_refs_labels_and_block_starts() {
         key,
         names: Arc::clone(&names),
         display: vect_db::NameDisplay::default(),
+        look: Default::default(),
         comments: Arc::new(comments),
         generation: 0,
     });
@@ -178,8 +190,11 @@ fn a_known_function_chunk_has_a_header_symbol_refs_labels_and_block_starts() {
     assert!(lines[hdr].block_start);
     // Комментарий пользователя — на строке инструкции по её адресу, не
     // на заголовке (у того свой: точка входа).
+    let first = (hdr + 1..lines.len())
+        .find(|&i| lines[i].kind == LineKind::Instruction)
+        .expect("the first instruction");
     assert_eq!(
-        lines[hdr + 1].comment.as_ref().map(|c| c.text.as_str()),
+        lines[first].comment.as_ref().map(|c| c.text.as_str()),
         Some("user note"),
         "the comment sits on the instruction at {:#x}",
         main.addr
@@ -201,6 +216,9 @@ fn a_known_function_chunk_has_a_header_symbol_refs_labels_and_block_starts() {
         .iter()
         .filter(|l| !matches!(l.kind, LineKind::Instruction | LineKind::BlockLabel))
         .filter(|l| !(l.kind == LineKind::Data && l.mnemonic_str() == "align"))
+        // LST-2: определения переменных кадра под `proc` и продолжения
+        // `CODE XREF` меток — строки-комментарии своего адреса.
+        .filter(|l| l.kind != LineKind::Comment)
         .collect();
     assert!(not_code.is_empty(), "main is code, block labels and alignment: {not_code:#?}");
     // Каждая метка стоит ровно перед инструкцией того же адреса, открывает
@@ -224,7 +242,13 @@ fn a_known_function_chunk_has_a_header_symbol_refs_labels_and_block_starts() {
         assert_eq!(code_text(l), format!("loc_{a:X}:"));
         assert!(l.block_start, "the label opens the block: {}", code_text(l));
         assert_eq!(l.operands[0].symbol, Some(SymbolId(a)));
-        let next = &body[i + 1];
+        // LST-2: между меткой и инструкцией — только продолжения её
+        // `CODE XREF` (по строке на ссылку), с её адресом.
+        let j = (i + 1..body.len()).find(|&j| body[j].kind != LineKind::Comment).expect("insn");
+        assert!(body[i + 1..j].iter().all(|c| c.address == Some(a)), "xrefs of {a:#x}");
+        let xref = l.comment.as_ref().map_or("", |c| c.text.as_str());
+        assert!(xref.starts_with("CODE XREF: "), "the label's xref: {xref}");
+        let next = &body[j];
         assert_eq!((next.kind, next.address), (LineKind::Instruction, Some(a)));
         assert!(!next.block_start, "the instruction after a label does not flip the stripe");
         assert!(referenced.contains(&a), "a label without a reference: {}", code_text(l));
@@ -361,8 +385,14 @@ fn call_targets_are_named_only_for_whole_known_addresses() {
     let line = |bytes: &[u8], addr: u64| {
         let d = dis.decode_at(bytes, addr);
         let empty_labels = std::collections::BTreeSet::new();
-        let ctx =
-            NameCtx { names: &names, sections: &[], funcs: &[], labels: &empty_labels, data: None };
+        let ctx = NameCtx {
+            names: &names,
+            sections: &[],
+            funcs: &[],
+            labels: &empty_labels,
+            data: None,
+            frame: &BTreeMap::new(),
+        };
         let l = line_build::instruction(&d, &bytes[..usize::from(d.len)], ".text", &ctx);
         (d.text, code_text(&l))
     };
@@ -391,6 +421,7 @@ fn a_chunk_for_an_image_the_worker_has_not_opened_is_refused_by_name_not_as_func
         key: 0x1000,
         names: Arc::new(BTreeMap::new()),
         display: vect_db::NameDisplay::default(),
+        look: Default::default(),
         comments: Arc::new(BTreeMap::new()),
         generation: 0,
     });
@@ -419,7 +450,14 @@ fn the_first_chunk_opens_with_the_document_banner() {
 
     let first = slot.img.parsed(&slot.db).sections().iter().map(|s| s.start).min().unwrap();
     let key = ListingDoc::chunk_key(first);
-    let (lines, _) = build_chunk(&slot, key, &Arc::default(), &BTreeMap::new(), Default::default());
+    let (lines, _) = build_chunk(
+        &slot,
+        key,
+        &Arc::default(),
+        &BTreeMap::new(),
+        Default::default(),
+        Default::default(),
+    );
 
     let banner: Vec<&str> = lines
         .iter()
@@ -461,7 +499,14 @@ fn rdata_chunk_shows_typed_strings_and_pointers() {
         || panic!("нет строк в неисполняемой секции; в корпусе строк {}", ss.len()),
     );
     let key = ListingDoc::chunk_key(s.addr);
-    let (lines, _) = build_chunk(&slot, key, &Arc::default(), &BTreeMap::new(), Default::default());
+    let (lines, _) = build_chunk(
+        &slot,
+        key,
+        &Arc::default(),
+        &BTreeMap::new(),
+        Default::default(),
+        Default::default(),
+    );
 
     let string_lines: Vec<&Line> = lines
         .iter()
@@ -518,8 +563,14 @@ fn function_header_block_shows_signature_preserved_and_code_xrefs() {
     assert!(funcs.contains(&busy_addr), "discovery нашла busy");
 
     let key = ListingDoc::chunk_key(busy_addr);
-    let (lines, _) =
-        build_chunk(&slot, key, &Arc::new(names.clone()), &BTreeMap::new(), Default::default());
+    let (lines, _) = build_chunk(
+        &slot,
+        key,
+        &Arc::new(names.clone()),
+        &BTreeMap::new(),
+        Default::default(),
+        Default::default(),
+    );
 
     // Собираем текст всех комментариев на адресе `busy`, шедших **до**
     // строки `FunctionHeader` этой же функции.
@@ -583,8 +634,14 @@ fn build_chunk_before_discovery_shows_bytes_without_function_headers() {
     slot.db.set_telemetry(true);
     let _ = slot.db.take_executed();
 
-    let (lines_linear, _) =
-        build_chunk(&slot, key, &Arc::default(), &BTreeMap::new(), Default::default());
+    let (lines_linear, _) = build_chunk(
+        &slot,
+        key,
+        &Arc::default(),
+        &BTreeMap::new(),
+        Default::default(),
+        Default::default(),
+    );
     assert!(!lines_linear.is_empty(), "линейная развёртка отдаёт строки");
     let fn_headers_linear: usize =
         lines_linear.iter().filter(|l| l.kind == LineKind::FunctionHeader).count();
@@ -604,8 +661,14 @@ fn build_chunk_before_discovery_shows_bytes_without_function_headers() {
 
     // Поднимаем флаг — та же карта, но теперь строим по полному пути.
     slot.functions_final.store(true, Ordering::Relaxed);
-    let (lines_full, _) =
-        build_chunk(&slot, key, &Arc::default(), &BTreeMap::new(), Default::default());
+    let (lines_full, _) = build_chunk(
+        &slot,
+        key,
+        &Arc::default(),
+        &BTreeMap::new(),
+        Default::default(),
+        Default::default(),
+    );
     let fn_headers_full: usize =
         lines_full.iter().filter(|l| l.kind == LineKind::FunctionHeader).count();
     assert!(

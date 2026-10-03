@@ -10,10 +10,13 @@
 
 use std::collections::BTreeMap;
 
+pub(crate) use disasm::frame_texts;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 mod decomp;
+mod disasm;
 mod gui;
 mod names;
 
@@ -477,6 +480,10 @@ pub struct InsnOut {
     /// Байты hex без пробелов.
     pub bytes: String,
     pub text: String,
+    /// LST-2: `text` с именами кадра в операнде стека (`mov edi,[ebp+arg_4]`),
+    /// как листинг GUI, — только где кадр доказал смещение; иначе поля нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framed: Option<String>,
 }
 
 /// Блок листинга.

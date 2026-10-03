@@ -14,6 +14,11 @@ use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::signature::{Confidence, ParamLoc, ValueKind};
 use vect_disasm::Flow;
 
+mod frame;
+mod header_xrefs;
+
+pub(super) use frame::frame_operands;
+
 use super::Opened;
 use super::banner::banner_lines;
 use super::name_views::{View, imports_shown, name_view};
@@ -21,6 +26,7 @@ use crate::chunk_build::{ChunkCtx, OVERFLOW, walk_chunk};
 use crate::data_items::DataIndex;
 use crate::line_build;
 use crate::listing_doc::{ChunkArrow, DocSection, ListingDoc};
+use crate::listing_look::ListingLook;
 
 // Только для ссылок в доках (`cargo doc --document-private-items`).
 #[cfg(doc)]
@@ -66,10 +72,11 @@ fn type_word(kind: ValueKind, size: u16) -> String {
 
 fn param_name(loc: ParamLoc, abi: &Abi, index: usize) -> String {
     // Регистровому параметру даём имя регистра из ABI (rcx/rdx/…), стековому —
-    // `arg_XX` по смещению; так же, как IDA.
+    // `arg_N` как у IDA (LST-2): `N` — смещение от первого стекового
+    // (`[esp+4]` на входе — `arg_0`), то же имя, что в операндах листинга.
     match loc {
         ParamLoc::Reg(vn) => abi.name(vn).map_or_else(|| format!("a{}", index + 1), str::to_owned),
-        ParamLoc::Stack { offset } => format!("arg_{offset:X}"),
+        ParamLoc::Stack { offset } => format!("arg_{:X}", offset - i64::from(abi.ptr)),
     }
 }
 
@@ -77,8 +84,12 @@ fn param_name(loc: ParamLoc, abi: &Abi, index: usize) -> String {
 ///
 /// 1. `Comment` с сигнатурой в C-стиле: `int fastcall parse(int rcx, int rdx)   ; confirmed`.
 /// 2. `Comment` с preserved/frame/returns: `preserved: rbx rbp · frame: balanced · returns: 3 · tails: 0`.
-/// 3. По одной `Comment` на caller (до 8): `CODE XREF: main+10h ↑p`.
+/// 3. Перекрёстные ссылки ([`header_xrefs::header_xrefs`]): `CODE XREF:
+///    main+1A↑p` по месту вызова, `DATA XREF`, `CALL:` — до предела
+///    настройки «Листинг».
 /// 4. Обычная строка `FunctionHeader` (`name proc near`, у entry — «entry point»).
+/// 5. LST-2: определения переменных кадра (`var_8 = dword ptr -8`), если
+///    имена кадра включены.
 ///
 /// Всё считается через salsa (`signature`/`frame`/`call_graph`/`abi_of`) —
 /// memoized. Вызывается из [`build_chunk`] только по полному пути
@@ -94,9 +105,9 @@ fn function_header_lines(
     sig_name: &str,
     segment: &str,
     is_entry: bool,
-    funcs: &[u64],
-    names: &BTreeMap<u64, String>,
     graph: &CallGraph,
+    data: &DataIndex<'_>,
+    look: ListingLook,
 ) -> Vec<Line> {
     let f = Function::new(&slot.db, addr);
     let sig = signature(&slot.db, slot.img, f);
@@ -142,60 +153,16 @@ fn function_header_lines(
     );
     out.extend(line_build::header_meta_wrapped(addr, segment, &meta_text));
 
-    // 3a. CODE XREF: до 8 caller'ов (кто вызывает эту функцию), стрелка по
-    // знаку разности адресов, суффикс `p` — «procedure» в IDA-нотации.
-    if let Some(callers) = graph.callers.get(&addr) {
-        for &caller in callers.iter().take(8) {
-            let (fname, off) = enclosing_function(funcs, names, caller);
-            let dir = if caller < addr { '\u{2191}' } else { '\u{2193}' };
-            let text = format!("CODE XREF: {fname}+{off:X}h {dir}p");
-            out.push(line_build::xref_meta(
-                addr,
-                segment,
-                "CODE XREF: ",
-                &format!("{fname}+{off:X}h"),
-                caller,
-                dir,
-                'p',
-                &text,
-            ));
-        }
-    }
-    // 3b. CALL: до 8 callee'ев (кого вызывает эта функция); суффикс `o` —
-    // «out», такой же формат, что XREF-TO, но направлен наружу.
-    if let Some(callees) = graph.callees.get(&addr) {
-        for &callee in callees.iter().take(8) {
-            let (fname, _) = enclosing_function(funcs, names, callee);
-            let dir = if callee < addr { '\u{2191}' } else { '\u{2193}' };
-            let text = format!("CALL:      {fname} {dir}o");
-            out.push(line_build::xref_meta(
-                addr,
-                segment,
-                "CALL:      ",
-                &fname,
-                callee,
-                dir,
-                'o',
-                &text,
-            ));
-        }
-    }
+    // 3. LST-2: CODE XREF (места вызовов), DATA XREF, CALL: — с пределом.
+    out.extend(header_xrefs::header_xrefs(slot, addr, segment, graph, data, look.cap()));
 
     // 4. Собственно `name proc near`.
     out.push(line_build::function_header(addr, name, segment, is_entry));
-    out
-}
-
-/// Функция, в которой лежит `addr`: последняя из `funcs` с началом ≤ addr.
-/// Возвращает имя (из `names` или `sub_XXXX`) и смещение внутри функции.
-fn enclosing_function(funcs: &[u64], names: &BTreeMap<u64, String>, addr: u64) -> (String, u64) {
-    let idx = funcs.partition_point(|&a| a <= addr).saturating_sub(1);
-    if idx >= funcs.len() {
-        return (format!("sub_{addr:X}"), 0);
+    // 5. LST-2: переменные кадра, как у IDA (`var_8 = dword ptr -8`).
+    if look.frame_names {
+        out.extend(frame::frame_definitions(slot, addr, segment));
     }
-    let start = funcs[idx];
-    let name = names.get(&start).cloned().unwrap_or_else(|| format!("sub_{start:X}"));
-    (name, addr.saturating_sub(start))
+    out
 }
 
 /// Имена данных образа для `Ctrl+G`: метки строк — те же, что рисует
@@ -349,6 +316,7 @@ pub(super) fn build_chunk(
     raw_names: &Arc<BTreeMap<u64, String>>,
     comments: &BTreeMap<u64, String>,
     display: NameDisplay,
+    look: ListingLook,
 ) -> (Vec<Line>, Vec<ChunkArrow>) {
     let _prof = prof_core::profile_scope!("worker::build_chunk", "{:#x}", key);
     // LST-1: имена функций и метки импортов — в режиме показа.
@@ -376,8 +344,15 @@ pub(super) fn build_chunk(
     // Инструкция на общей границе с соседом — одним правилом с обеих сторон.
     let lead_insn = crossing_insn(slot, funcs, start);
     let tail_insn = crossing_insn(slot, funcs, end);
-    let (owned, code_labels) = owned_and_labels(slot, funcs, names, window.0, window.1, &dis);
+    let code = owned_and_labels(slot, funcs, names, window.0, window.1, &dis);
+    let code_labels = &code.labels;
     let labels: std::collections::BTreeSet<u64> = code_labels.range(start..end).copied().collect();
+    // LST-2: имена кадра — только для функций, чей код рисует чанк.
+    let frame = if look.frame_names {
+        frame::frame_operands(slot, &code.funcs, start, end)
+    } else {
+        BTreeMap::new()
+    };
 
     let refs = full.then(|| data_refs(&slot.db, slot.img));
     let code_at = |addr: u64| full && is_code_insn(slot, funcs, addr);
@@ -395,10 +370,11 @@ pub(super) fn build_chunk(
         unwind: vect_db::unwind_infos(&slot.db, slot.img),
         funcs,
         names,
-        code_labels: &code_labels,
+        code_labels,
         code_at: &code_at,
         ptr: (slot.bits / 8) as usize,
         display,
+        xref_cap: look.cap(),
     };
     let ctx = ChunkCtx {
         image: parsed,
@@ -406,13 +382,16 @@ pub(super) fn build_chunk(
         dis: &dis,
         names: data.names,
         funcs,
-        owned: &owned,
+        owned: &code.owned,
         labels: &labels,
         data: &data,
         comments,
         dim_gaps: full,
         lead_insn,
         tail_insn,
+        frame: &frame,
+        jumps: &code.jumps,
+        ends: &code.ends,
     };
     // B5: баннер документа — над первой строкой первого чанка первой
     // секции; читается из разобранного образа, доступен и до discovery.
@@ -430,7 +409,7 @@ pub(super) fn build_chunk(
                     .get(&at)
                     .map_or_else(|| name.clone(), |raw| vect_db::c_name(raw, display).into_owned());
                 function_header_lines(
-                    slot, at, &name, &sig_name, segment, is_entry, funcs, names, graph,
+                    slot, at, &name, &sig_name, segment, is_entry, graph, &data, look,
                 )
             }
             _ if is_entry => vec![line_build::function_header(at, "start", segment, true)],
@@ -440,11 +419,31 @@ pub(super) fn build_chunk(
     walk_chunk(&ctx, start, end, prefix, &mut headers)
 }
 
+/// Что знает о коде окно чанка ([`owned_and_labels`]).
+struct CodeWindow {
+    /// Инструкции CFG в окне `(адрес, байты)`, по адресу, без повторов.
+    owned: Vec<(u64, Vec<u8>)>,
+    /// Метки `loc_X` внутри функций окна.
+    labels: std::collections::BTreeSet<u64>,
+    /// LST-2: метка → места переходов на неё (по возрастанию).
+    jumps: BTreeMap<u64, Vec<u64>>,
+    /// LST-2: последняя инструкция функции в её области → начало функции.
+    ends: BTreeMap<u64, u64>,
+    /// Функции, чей CFG разобран.
+    funcs: Vec<u64>,
+}
+
 /// Инструкции CFG функций, лежащие в `[start, end)` (по адресу, без
 /// повторов), и метки внутри этих функций: цели прямых переходов и
 /// преемники косвенного `jmp` (таблица `switch`), кроме начал функций и
-/// именованных адресов. Функции — начинающиеся в чанке и последняя перед
-/// ним.
+/// именованных адресов, с местами переходов на них. Функции — начинающиеся
+/// в чанке и последняя перед ним.
+///
+/// LST-2, `endp`: конец функции — её последняя инструкция CFG в её области
+/// (от начала до начала следующей функции или конца секции). Блоки CFG вне
+/// области (хвост за чужой функцией, общий с другой функцией код) рисуются
+/// там, где лежат, и второго `endp` не дают: область у адреса одна, и
+/// `endp` тоже один, как у IDA для основного куска функции.
 fn owned_and_labels(
     slot: &Opened,
     funcs: &[u64],
@@ -452,11 +451,13 @@ fn owned_and_labels(
     start: u64,
     end: u64,
     dis: &vect_disasm::Disassembler,
-) -> (Vec<(u64, Vec<u8>)>, std::collections::BTreeSet<u64>) {
+) -> CodeWindow {
     let mut owned: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut labels = std::collections::BTreeSet::new();
+    let mut jumps: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut ends: BTreeMap<u64, u64> = BTreeMap::new();
     if funcs.is_empty() {
-        return (owned, labels);
+        return CodeWindow { owned, labels, jumps, ends, funcs: Vec::new() };
     }
     let parsed = slot.img.parsed(&slot.db);
     let first = funcs.partition_point(|&a| a < start);
@@ -493,6 +494,7 @@ fn owned_and_labels(
             None => start..end,
         };
         let l = listing_near(slot, f, need);
+        let mut last: Option<u64> = None;
         for b in &l.blocks {
             let mut last_flow = None;
             for i in &b.insns {
@@ -505,6 +507,10 @@ fn owned_and_labels(
                     && labelable(t, i.addr, &range)
                 {
                     labels.insert(t);
+                    jumps.entry(t).or_default().push(i.addr);
+                }
+                if range.as_ref().is_some_and(|r| r.contains(&i.addr)) {
+                    last = last.max(Some(i.addr));
                 }
                 last_flow = Some((d.flow, i.addr));
             }
@@ -514,14 +520,22 @@ fn owned_and_labels(
                 for &s in &b.succs {
                     if labelable(s, from, &range) {
                         labels.insert(s);
+                        jumps.entry(s).or_default().push(from);
                     }
                 }
             }
         }
+        if let Some(last) = last {
+            ends.insert(last, f);
+        }
     }
     owned.sort_by_key(|o| o.0);
     owned.dedup_by_key(|o| o.0);
-    (owned, labels)
+    for froms in jumps.values_mut() {
+        froms.sort_unstable();
+        froms.dedup();
+    }
+    CodeWindow { owned, labels, jumps, ends, funcs: consider }
 }
 
 /// Перекрёстные ссылки адреса для панели `X`: «на адрес» — места вызовов

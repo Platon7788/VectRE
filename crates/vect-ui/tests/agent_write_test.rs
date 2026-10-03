@@ -525,6 +525,9 @@ async fn closing_the_gui_mid_rename_answers_and_keeps_an_acknowledged_write() {
         }
         other => {
             println!("MG-4: the client saw {other:?}");
+            // LST-2: ошибка «VectRE GUI is closing», а не обрыв по пределу
+            // слива соединений (HTTP 500 через `GRACE` — причина флака).
+            assert!(format!("{other:?}").contains("VectRE GUI is closing"), "{other:?}");
             assert!(at.saturating_duration_since(t0) < Duration::from_secs(3), "{:?}", at - t0);
         }
     }

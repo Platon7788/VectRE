@@ -31,14 +31,15 @@ use vect_image::Image;
 
 use crate::listing_doc::DocSection;
 
+mod xref;
+
+pub(crate) use xref::{ItemComment, XrefRef, xref_comments};
+
 /// Строка в исполняемой секции без ссылки из кода и не UTF-16 — не короче
 /// этого (см. модульный комментарий).
 const EXEC_ASCII_MIN: usize = 8;
 /// Длина текста подсказки `; "…"` до обрезки.
 const HINT_MAX_CHARS: usize = 80;
-/// Сколько ссылок `DATA XREF:` показывать строками (IDA: по строке на
-/// ссылку, у последней показанной — ` ...`, если есть ещё).
-pub(crate) const XREF_LINES: usize = 8;
 
 /// Всё, что листингу нужно знать о данных образа для одного чанка.
 pub(crate) struct DataIndex<'a> {
@@ -81,6 +82,9 @@ pub(crate) struct DataIndex<'a> {
     /// LST-1: режим показа имён — имена структур rdex (`??_7Foo@@6B@`);
     /// `imports` и `names` приходят уже в нём.
     pub display: vect_db::NameDisplay,
+    /// LST-2: сколько ссылок `XREF` показывать у элемента (настройка
+    /// «Листинг»).
+    pub xref_cap: usize,
 }
 
 /// Имя цели для операнда или указателя.
@@ -393,11 +397,11 @@ impl DataIndex<'_> {
 
     /// Комментарий строки данных — по строке листинга на часть, как у
     /// IDA: демангл имени (строки-имени, структуры rdex, класса
-    /// дескриптора), затем `DATA XREF: …` — первая ссылка в той же строке,
-    /// остальные по одной ниже, не больше [`XREF_LINES`], у последней
-    /// показанной ` ...`, если есть ещё. Первый элемент идёт в комментарий
-    /// самой строки, прочие — строками-продолжениями.
-    pub fn item_comments(&self, addr: u64, text: Option<&str>) -> Vec<String> {
+    /// дескриптора), затем `DATA XREF: …` ([`xref::xref_comments`]: по
+    /// строке на ссылку, не больше [`Self::xref_cap`], у последней показанной
+    /// ` ...`, если есть ещё; каждая ведёт к месту ссылки). Первый элемент
+    /// идёт в комментарий самой строки, прочие — строками-продолжениями.
+    pub fn item_comments(&self, addr: u64, text: Option<&str>) -> Vec<ItemComment> {
         let mut head: Vec<String> = Vec::new();
         if let Some(t) = text
             && let Some(d) = vect_db::demangle(t)
@@ -411,65 +415,10 @@ impl DataIndex<'_> {
         }
         let mut out = Vec::new();
         if !head.is_empty() {
-            out.push(head.join(" · "));
+            out.push(ItemComment::plain(head.join(" · ")));
         }
         out.extend(self.xref_lines(addr));
         out
-    }
-
-    /// `DATA XREF: sub_X+1Ah ↑o`, затем `main+4h ↓r`, … (по строке на
-    /// ссылку, см. [`Self::item_comments`]).
-    pub fn xref_lines(&self, addr: u64) -> Vec<String> {
-        let refs = self.refs_to(addr);
-        let shown = refs.len().min(XREF_LINES);
-        let mut out = Vec::with_capacity(shown);
-        for (i, r) in refs.iter().take(shown).enumerate() {
-            let dir = if r.from < addr { '\u{2191}' } else { '\u{2193}' };
-            let kind = match r.kind {
-                DataRefKind::Offset | DataRefKind::Pointer | DataRefKind::Rva => 'o',
-                DataRefKind::Access => 'r',
-            };
-            let mut line = if i == 0 { String::from("DATA XREF: ") } else { String::new() };
-            let _ = std::fmt::Write::write_fmt(
-                &mut line,
-                format_args!("{} {dir}{kind}", self.where_is(r)),
-            );
-            if i + 1 == shown && refs.len() > shown {
-                line.push_str(" ...");
-            }
-            out.push(line);
-        }
-        out
-    }
-
-    /// Первая строка [`Self::xref_lines`] одной строкой — для строк, где
-    /// продолжений нет (слот импорта).
-    pub fn xref_text(&self, addr: u64) -> Option<String> {
-        let lines = self.xref_lines(addr);
-        let more = lines.len().saturating_sub(1);
-        let first = lines.into_iter().next()?;
-        Some(if more > 0 { format!("{} (+{more})", first.trim_end_matches(" ...")) } else { first })
-    }
-
-    /// Источник ссылки: инструкция — `имя+смещение` функции; слот данных —
-    /// его имя (если слот сам назван) или `сегмент:адрес`, как у IDA.
-    fn where_is(&self, r: &DataRef) -> String {
-        let addr = r.from;
-        if matches!(r.kind, DataRefKind::Pointer | DataRefKind::Rva) {
-            if let Some(n) = self.item_label(addr) {
-                return n;
-            }
-            let seg = self.section_of(addr).map_or("", |s| s.name.as_str());
-            return format!("{seg}:{addr:X}");
-        }
-        let i = self.funcs.partition_point(|&a| a <= addr);
-        match i.checked_sub(1).map(|i| self.funcs[i]) {
-            Some(f) => {
-                let name = self.function_name(f).unwrap_or_else(|| format!("sub_{f:X}"));
-                if f == addr { name } else { format!("{name}+{:X}h", addr - f) }
-            }
-            None => format!("{addr:X}"),
-        }
     }
 }
 

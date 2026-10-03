@@ -381,6 +381,9 @@ impl App {
 }
 
 #[cfg(test)]
+mod xref_nav_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use egui_listing::SymbolId;

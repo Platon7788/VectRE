@@ -250,6 +250,7 @@ impl App {
                 key,
                 names: Arc::clone(&names),
                 display: self.view.name_display(),
+                look: self.view.listing_look(),
                 comments: Arc::clone(&comments),
                 generation,
             });

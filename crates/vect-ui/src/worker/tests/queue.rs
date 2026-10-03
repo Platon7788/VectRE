@@ -168,6 +168,7 @@ fn job_priority_mapping() {
         rva: 0,
         names: Arc::new(BTreeMap::new()),
         display: vect_db::NameDisplay::default(),
+        frame_names: false,
         prev_addr: None,
         next_addr: None,
         light: false,

@@ -561,6 +561,7 @@ mod tests {
                 &std::sync::Arc::default(),
                 &BTreeMap::new(),
                 Default::default(),
+                Default::default(),
             );
             assert!(!lines.is_empty());
         };
@@ -692,6 +693,7 @@ mod tests {
                 &std::sync::Arc::default(),
                 &BTreeMap::new(),
                 Default::default(),
+                Default::default(),
             );
         }
         eprintln!("first pass over {} chunks {:?}", keys.len(), t.elapsed());
@@ -707,6 +709,7 @@ mod tests {
                     keys[i % keys.len()],
                     &std::sync::Arc::default(),
                     &BTreeMap::new(),
+                    Default::default(),
                     Default::default(),
                 );
                 times.push(t.elapsed());

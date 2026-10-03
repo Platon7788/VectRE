@@ -56,7 +56,7 @@ use vect_db::LayoutKind;
 use vect_disasm::Disassembler;
 use vect_image::Image;
 
-use crate::data_items::{DataIndex, TargetName, section_in};
+use crate::data_items::{DataIndex, ItemComment, TargetName, XrefRef, section_in, xref_comments};
 use crate::line_build::{self, NameCtx};
 use crate::listing_doc::{CHUNK, ChunkArrow, DocSection, ListingDoc};
 
@@ -88,6 +88,13 @@ pub(crate) struct ChunkCtx<'a> {
     /// для обоих чанков у границы (`worker::crossing_insn`).
     pub lead_insn: Option<(u64, u64)>,
     pub tail_insn: Option<(u64, u64)>,
+    /// LST-2: операнды стека с именем кадра по адресу инструкции.
+    pub frame: &'a BTreeMap<u64, vect_db::FrameOperand>,
+    /// LST-2: откуда прыгают на метку `loc_X` (`CODE XREF: f+52↑j`) — места
+    /// переходов и косвенного `jmp` таблицы `switch`, по возрастанию.
+    pub jumps: &'a BTreeMap<u64, Vec<u64>>,
+    /// LST-2: последняя инструкция функции → её начало (`sub_X endp`).
+    pub ends: &'a BTreeMap<u64, u64>,
 }
 
 /// Наименьший повтор заполнителя (`00`/`CC`), который становится одной
@@ -145,7 +152,7 @@ pub(crate) fn walk_chunk(
             let seg = segment_of(at);
             if ctx.labels.contains(&at) {
                 let name = ctx.names.get(&at).cloned().unwrap_or_else(|| format!("loc_{at:X}"));
-                lines.push(line_build::named_block_label(at, &name, seg));
+                push_label(ctx, &mut lines, line_build::named_block_label(at, &name, seg), seg);
             } else if !is_func && !is_entry && data.is_ref_target(at) {
                 // Цель ссылки-значения (`push offset`, слот данных) внутри
                 // функции: метка с тем именем, что видит ссылка.
@@ -153,7 +160,7 @@ pub(crate) fn walk_chunk(
                     Some(TargetName::Label(n) | TargetName::Data(n)) => n,
                     _ => format!("loc_{at:X}"),
                 };
-                lines.push(line_build::named_block_label(at, &name, seg));
+                push_label(ctx, &mut lines, line_build::named_block_label(at, &name, seg), seg);
             }
             let next = at.saturating_add((bytes.len() as u64).max(1));
             if next > end && ctx.tail_insn != Some((at, next)) {
@@ -170,6 +177,13 @@ pub(crate) fn walk_chunk(
             let d = ctx.dis.decode_at(bytes, at);
             lines.push(line_build::instruction(&d, bytes, seg, &name_ctx(ctx)));
             arrows.extend(line_build::arrow_of(&d));
+            // LST-2: конец функции — `sub_X endp` и пустая строка (IDA).
+            if let Some(&start) = ctx.ends.get(&at) {
+                let name =
+                    ctx.names.get(&start).cloned().unwrap_or_else(|| format!("sub_{start:X}"));
+                lines.push(line_build::function_end(at, start, &name, seg));
+                lines.push(line_build::blank(at, seg));
+            }
             at = next;
             oi += 1;
             continue;
@@ -223,6 +237,7 @@ fn name_ctx<'a>(ctx: &'a ChunkCtx<'a>) -> NameCtx<'a> {
         funcs: ctx.funcs,
         labels: ctx.labels,
         data: Some(ctx.data),
+        frame: ctx.frame,
     }
 }
 
@@ -407,16 +422,47 @@ fn label_at(ctx: &ChunkCtx<'_>, at: u64) -> String {
 }
 
 /// Строка элемента и её комментарии: первый — в строку, остальные —
-/// строками-продолжениями (`DATA XREF` по одной на ссылку, как у IDA).
-fn push_item(lines: &mut Vec<Line>, mut line: Line, comments: &[String], seg: &str) {
+/// строками-продолжениями (`DATA XREF` по одной на ссылку, как у IDA);
+/// комментарий-ссылка ведёт к месту ссылки.
+fn push_item(lines: &mut Vec<Line>, mut line: Line, comments: &[ItemComment], seg: &str) {
     let addr = line.address.unwrap_or(0);
-    if let Some(first) = comments.first()
-        && line.comment.is_none()
-    {
-        line_build::set_comment(&mut line, first);
+    if let Some(first) = comments.first() {
+        match line.comment.as_mut() {
+            None => line_build::set_item_comment(&mut line, first),
+            // Строка уже несёт этот комментарий (`labelled_bytes_row`) —
+            // дать ему ссылку.
+            Some(t) if t.text == first.text => {
+                t.link = first.link.map(egui_listing::LinkTarget::Address);
+            }
+            Some(_) => {}
+        }
     }
     lines.push(line);
     for c in comments.iter().skip(1) {
-        lines.push(line_build::comment_continuation(addr, seg, c));
+        lines.push(line_build::linked_continuation(addr, seg, c));
+    }
+}
+
+/// LST-2: метка в коде и её перекрёстные ссылки, как у IDA: переходы на
+/// неё (`CODE XREF: f+52↑j`), затем ссылки как на данные (`DATA XREF:
+/// .rdata:X↑o` — слот таблицы `switch`, `push offset`); первая — в строке
+/// метки, остальные — ниже, до первой инструкции.
+fn push_label(ctx: &ChunkCtx<'_>, lines: &mut Vec<Line>, mut label: Line, seg: &str) {
+    let data = ctx.data;
+    let at = label.address.unwrap_or(0);
+    let code: Vec<XrefRef> = ctx.jumps.get(&at).map_or_else(Vec::new, |froms| {
+        froms
+            .iter()
+            .map(|&from| XrefRef { from, place: data.code_place(from), kind: 'j' })
+            .collect()
+    });
+    let refs = if data.is_ref_target(at) { data.data_xrefs(at) } else { Vec::new() };
+    let comments = xref_comments(at, &code, &refs, data.xref_cap);
+    if let Some(first) = comments.first() {
+        line_build::set_label_comment(&mut label, first);
+    }
+    lines.push(label);
+    for c in comments.iter().skip(1) {
+        lines.push(line_build::linked_continuation(at, seg, c));
     }
 }

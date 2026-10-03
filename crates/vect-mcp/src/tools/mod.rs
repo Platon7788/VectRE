@@ -535,6 +535,7 @@ impl VectServer {
                 if listing.blocks.is_empty() {
                     return Err(not_code(addr, &path));
                 }
+                let framed = args::frame_texts(db, img, addr);
                 let mut text = format!("{addr:#x}: {} blocks\n", listing.blocks.len());
                 let blocks = listing
                     .blocks
@@ -548,15 +549,8 @@ impl VectServer {
                             b.end,
                             join_hex(&b.succs)
                         );
-                        let insns = b
-                            .insns
-                            .iter()
-                            .map(|i| {
-                                let bytes = hex(&i.bytes);
-                                let _ = writeln!(text, "{:#018x}  {bytes:<30}  {}", i.addr, i.text);
-                                InsnOut { addr: i.addr, bytes, text: i.text.clone() }
-                            })
-                            .collect();
+                        let insns =
+                            b.insns.iter().map(|i| InsnOut::of(i, &framed, &mut text)).collect();
                         DisasmBlock { start: b.start, end: b.end, insns, succs: b.succs.clone() }
                     })
                     .collect();

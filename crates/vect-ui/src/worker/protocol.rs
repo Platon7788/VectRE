@@ -103,6 +103,8 @@ pub enum Job {
         names: Arc<BTreeMap<u64, String>>,
         /// LST-1: режим показа имён — листинг, C, перекрёстки снимка.
         display: vect_db::NameDisplay,
+        /// LST-2: имена кадра в операндах узлов графа (как в листинге).
+        frame_names: bool,
         /// Optional neighbor function entry VAs for listing context (MVP).
         prev_addr: Option<u64>,
         next_addr: Option<u64>,
@@ -230,6 +232,8 @@ pub enum Job {
         names: Arc<BTreeMap<u64, String>>,
         /// LST-1: режим показа имён (функции, импорты, структуры rdex).
         display: vect_db::NameDisplay,
+        /// LST-2: имена кадра в операндах и предел XREF.
+        look: crate::listing_look::ListingLook,
         /// UI-V-12: общий `Arc` карты комментариев образа.
         comments: Arc<BTreeMap<u64, String>>,
         /// UI-V-3: поколение документа на момент запроса — эхом в ответ.

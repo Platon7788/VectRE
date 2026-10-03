@@ -36,6 +36,7 @@ mod i18n;
 pub mod launch;
 mod line_build;
 pub mod listing_doc;
+mod listing_look;
 mod listing_pane;
 pub(crate) mod listing_source;
 mod logs;

@@ -32,6 +32,22 @@ keys! {
         "Везде, где видно имя: Функции, листинг, C, перекрёстки, поиск, вкладки. Только показ: проект хранит искажённое имя; поиск, фильтр и Ctrl+G находят имя по любой форме.",
         "Wherever a name is shown: Functions, listing, C, xrefs, search, tabs. Display only: the project keeps the mangled name; search, filter and Ctrl+G find a name by any form.",
     ),
+    SettingsListing => ("Листинг", "Listing"),
+    SettingsFrameNames => (
+        "Имена кадра в операндах: [ebp+arg_4]",
+        "Frame names in operands: [ebp+arg_4]",
+    ),
+    SettingsFrameNamesHint => (
+        "Как у IDA: аргументы и локальные стека по имени, где кадр это доказал; переменные — в заголовке функции. Иначе — операнд как в машинном коде (он же в подсказке над именем).",
+        "As in IDA: stack arguments and locals by name where the frame proves it; the variables are listed in the function header. Otherwise the operand as in the machine code (also in the tip over a name).",
+    ),
+    SettingsXrefCap => ("Перекрёстных ссылок у метки", "Cross-references at a label"),
+    SettingsXrefCapHint => (
+        "CODE XREF / DATA XREF у меток, данных и начала функции; лишние — «...» у последней.",
+        "CODE XREF / DATA XREF at labels, data and function starts; the rest is «...» on the last one.",
+    ),
+    FrameRawTip => ("В машинном коде: {op}", "In the machine code: {op}"),
+    FrameNameTip => ("Переменная кадра (анализ кадра)", "Frame variable (frame analysis)"),
     NameTipShort => ("Коротко: {name}", "Short: {name}"),
     NameTipFull => ("Полностью: {name}", "Full: {name}"),
     NameTipMangled => ("Искажённое: {name}", "Mangled: {name}"),

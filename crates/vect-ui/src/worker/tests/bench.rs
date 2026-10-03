@@ -74,6 +74,7 @@ fn parallel_pool_speedup_bench() {
             /* light */ false,
             &names,
             Default::default(),
+            /* frame_names */ false,
             &mut report,
         );
         assert!(out.is_ok(), "serial snapshot failed at 0x{:X}: {:?}", addr, out.err());
@@ -105,6 +106,7 @@ fn parallel_pool_speedup_bench() {
             rva: *rva,
             names: Arc::clone(&names),
             display: vect_db::NameDisplay::default(),
+            frame_names: false,
             prev_addr: None,
             next_addr: None,
             light: false,

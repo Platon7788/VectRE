@@ -23,7 +23,9 @@ use crate::line_build::{NameCtx, code_text};
 use crate::listing_doc::ListingDoc;
 
 mod bench;
+mod chunk_cost;
 mod chunks;
+mod frame_names;
 mod lifecycle;
 mod names;
 mod project;
@@ -37,6 +39,7 @@ fn full_snapshot(rva: u64, generation: u64) -> Job {
         rva,
         names: Arc::new(BTreeMap::new()),
         display: vect_db::NameDisplay::default(),
+        frame_names: false,
         prev_addr: None,
         next_addr: None,
         light: false,
@@ -166,6 +169,7 @@ fn light_snapshot_of(image_id: u64, rva: u64, background: bool) -> Job {
         rva,
         names: Arc::new(BTreeMap::new()),
         display: vect_db::NameDisplay::default(),
+        frame_names: false,
         prev_addr: None,
         next_addr: None,
         light: true,

@@ -46,7 +46,8 @@ fn the_listing_header_and_code_xrefs_follow_the_name_mode() {
     let names = mangled(busy, main);
     let key = ListingDoc::chunk_key(busy);
     let header = |mode| {
-        let (lines, _) = build_chunk(&slot, key, &names, &BTreeMap::new(), mode);
+        let (lines, _) =
+            build_chunk(&slot, key, &names, &BTreeMap::new(), mode, Default::default());
         let at_busy: Vec<String> =
             lines.iter().filter(|l| l.address == Some(busy)).map(line_text).collect();
         at_busy.join("\n")
@@ -68,7 +69,8 @@ fn the_snapshot_prints_c_names_and_shows_xrefs_in_the_mode() {
     let names = mangled(busy, main);
     let mut report = |_: crate::analysis::AnalysisPhase, _: Option<f32>, _: String| {};
     let mut snap = |mode| {
-        snapshot_of(&slot, main, None, None, false, &names, mode, &mut report).expect("snapshot")
+        snapshot_of(&slot, main, None, None, false, &names, mode, false, &mut report)
+            .expect("snapshot")
     };
     let short = snap(NameDisplay::Short);
     // C: имя без параметров — `ns::busy(...)`, не `ns::busy(int)(...)`.

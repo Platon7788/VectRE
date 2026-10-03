@@ -48,7 +48,17 @@ impl ChunkProbe {
         key: u64,
         mode: vect_db::NameDisplay,
     ) -> (Vec<Line>, Vec<ChunkArrow>) {
-        build_chunk(&self.0, key, &Arc::default(), &BTreeMap::new(), mode)
+        build_chunk(&self.0, key, &Arc::default(), &BTreeMap::new(), mode, Default::default())
+    }
+
+    /// Чанк с видом листинга `look` (LST-2: имена кадра, предел XREF).
+    pub(crate) fn chunk_look(
+        &self,
+        key: u64,
+        look: crate::listing_look::ListingLook,
+    ) -> (Vec<Line>, Vec<ChunkArrow>) {
+        let mode = vect_db::NameDisplay::Mangled;
+        build_chunk(&self.0, key, &Arc::default(), &BTreeMap::new(), mode, look)
     }
 
     /// Структуры rdex модуля адреса: `(начало, вид, символ)`.

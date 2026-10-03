@@ -252,6 +252,8 @@ pub struct ViewState {
     /// LST-1: растёт на каждую смену [`Self::name_display`] — входит в
     /// версию имён всех образов ([`Self::names_version`]).
     name_epoch: u64,
+    /// LST-2: имена кадра и предел XREF (настройка «Листинг»).
+    listing_look: crate::listing_look::ListingLook,
 }
 
 impl ViewState {

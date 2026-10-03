@@ -23,8 +23,14 @@ fn a_call_to_a_named_function_is_a_symbol_ref_and_the_text_is_the_substituted_on
     let names: BTreeMap<u64, String> = [(0x1_4000_1105u64, "busy".to_string())].into();
     let text = text();
     let empty_labels = std::collections::BTreeSet::new();
-    let ctx =
-        NameCtx { names: &names, sections: &text, funcs: &[], labels: &empty_labels, data: None };
+    let ctx = NameCtx {
+        names: &names,
+        sections: &text,
+        funcs: &[],
+        labels: &empty_labels,
+        data: None,
+        frame: &BTreeMap::new(),
+    };
     let l = instruction(&d, &[0xE8, 0, 1, 0, 0], ".text", &ctx);
     assert_eq!(l.kind, LineKind::Instruction);
     assert_eq!(&l.bytes[..], &[0xE8, 0, 1, 0, 0]);
@@ -47,8 +53,14 @@ fn a_jump_inside_the_function_is_a_label_ref_and_outside_an_address_ref() {
     // Цель JZ 0x1_4000_1007 — в labels-set: сборщик планирует BlockLabel;
     // line_build имеет право эмитить label_ref.
     let labels = std::collections::BTreeSet::from([0x1_4000_1007u64]);
-    let inside =
-        NameCtx { names: &names, sections: &text, funcs: &[], labels: &labels, data: None };
+    let inside = NameCtx {
+        names: &names,
+        sections: &text,
+        funcs: &[],
+        labels: &labels,
+        data: None,
+        frame: &BTreeMap::new(),
+    };
     let l = instruction(&jz, &[0x74, 0x05], ".text", &inside);
     assert_eq!(l.mnemonic_str(), "je");
     let kinds: Vec<(TokenClass, &str)> =
@@ -65,8 +77,14 @@ fn a_jump_inside_the_function_is_a_label_ref_and_outside_an_address_ref() {
 
     // Цель вне function.range И вне labels — address_ref.
     let empty_labels = std::collections::BTreeSet::new();
-    let outside =
-        NameCtx { names: &names, sections: &text, funcs: &[], labels: &empty_labels, data: None };
+    let outside = NameCtx {
+        names: &names,
+        sections: &text,
+        funcs: &[],
+        labels: &empty_labels,
+        data: None,
+        frame: &BTreeMap::new(),
+    };
     let l = instruction(&jz, &[0x74, 0x05], ".text", &outside);
     assert_eq!(l.operands[2].class, TokenClass::Address);
     assert_eq!(l.operands[2].text, "0000000140001007h");
@@ -83,6 +101,7 @@ fn registers_numbers_and_punctuation_keep_the_decoder_text_verbatim() {
         funcs: &[],
         labels: &std::collections::BTreeSet::new(),
         data: None,
+        frame: &BTreeMap::new(),
     };
     let d = dis.decode_at(&[0x48, 0x89, 0x44, 0x24, 0x28], 0x1000); // mov [rsp+28h],rax
     let l = instruction(&d, &[0x48, 0x89, 0x44, 0x24, 0x28], ".text", &ctx);
@@ -126,6 +145,7 @@ fn a_wide_hex_immediate_naming_a_function_becomes_its_symbol() {
         funcs: &[],
         labels: &std::collections::BTreeSet::new(),
         data: None,
+        frame: &BTreeMap::new(),
     };
     let l = instruction(&d, &code, ".text", &ctx);
     assert_eq!(text_of(&l), "mov rax,main");
@@ -144,8 +164,14 @@ fn a_wide_hex_number_inside_a_section_is_an_address_ref_and_outside_stays_immedi
     let d = dis.decode_at(&code, 0x1_4000_2000);
     let text = text();
     let empty_labels = std::collections::BTreeSet::new();
-    let ctx =
-        NameCtx { names: &names, sections: &text, funcs: &[], labels: &empty_labels, data: None };
+    let ctx = NameCtx {
+        names: &names,
+        sections: &text,
+        funcs: &[],
+        labels: &empty_labels,
+        data: None,
+        frame: &BTreeMap::new(),
+    };
     let l = instruction(&d, &code, ".text", &ctx);
     let t = l.operands.last().unwrap();
     assert_eq!(t.class, TokenClass::Address);
@@ -173,6 +199,7 @@ fn a_wide_hex_number_inside_a_section_is_an_address_ref_and_outside_stays_immedi
         funcs: &[],
         labels: &labels_with_target,
         data: None,
+        frame: &BTreeMap::new(),
     };
     let near = [0x48, 0xB9, 0x40, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00];
     let d = dis.decode_at(&near, 0x1_4000_2000);
