@@ -1,4 +1,4 @@
-//! Экспорт Ghidra (JSON `ExportFunctions.java`) и правда из PDB.
+//! Экспорт Ghidra (JSON `ExportFunctions.java`).
 
 use anyhow::Context;
 use serde::Deserialize;

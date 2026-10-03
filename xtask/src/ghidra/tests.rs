@@ -62,14 +62,14 @@ fn the_comparison_counts_both_sides_and_recall_against_the_truth() {
         [0x140001000, 0x140001020, 0x140001100, 0x140001200].into_iter().collect();
     let c = Comparison::of(&ours, &ghidra, Some(&truth));
     assert_eq!(c.ours, 3);
-    assert_eq!(c.ghidra, 4);
+    assert_eq!(c.theirs, 4);
     assert_eq!(c.both, 2);
     assert_eq!(c.ours_only, vec![0x140001200]);
-    assert_eq!(c.ghidra_only, vec![0x140001020, 0x140001100]);
+    assert_eq!(c.theirs_only, vec![0x140001020, 0x140001100]);
     let ro = c.recall_ours.unwrap();
     assert_eq!((ro.hit, ro.total), (2, 4));
     assert_eq!(ro.misses, vec![0x140001020, 0x140001100]);
-    let rg = c.recall_ghidra.unwrap();
+    let rg = c.recall_theirs.unwrap();
     assert_eq!((rg.hit, rg.total), (3, 4));
     assert_eq!(rg.misses, vec![0x140001200]);
     assert_eq!(Comparison::of(&ours, &ghidra, None).recall_ours, None);

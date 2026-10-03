@@ -15,12 +15,12 @@ pub(super) fn print_comparison(label: &str, c: &Comparison, truth: Option<&Truth
     println!(
         "  ours {}  ghidra {}  both {}  ours-only {}  ghidra-only {}",
         c.ours,
-        c.ghidra,
+        c.theirs,
         c.both,
         c.ours_only.len(),
-        c.ghidra_only.len()
+        c.theirs_only.len()
     );
-    if let (Some(ro), Some(rg)) = (&c.recall_ours, &c.recall_ghidra) {
+    if let (Some(ro), Some(rg)) = (&c.recall_ours, &c.recall_theirs) {
         println!(
             "  recall vs PDB: ours {}/{} = {:.4}   ghidra {}/{} = {:.4}",
             ro.hit,
@@ -54,8 +54,8 @@ pub(super) fn print_comparison(label: &str, c: &Comparison, truth: Option<&Truth
     if !c.ours_only.is_empty() {
         println!("  ours-only:   {}", first_addrs(&c.ours_only, n));
     }
-    if !c.ghidra_only.is_empty() {
-        println!("  ghidra-only: {}", first_addrs(&c.ghidra_only, n));
+    if !c.theirs_only.is_empty() {
+        println!("  ghidra-only: {}", first_addrs(&c.theirs_only, n));
     }
 }
 

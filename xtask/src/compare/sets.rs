@@ -23,28 +23,29 @@ impl Recall {
     }
 }
 
-/// Наши функции против функций Ghidra (и против правды, если она есть).
+/// Наши функции против функций другого инструмента (Ghidra, IDA) и против
+/// правды, если она есть.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Comparison {
     pub ours: usize,
-    pub ghidra: usize,
+    pub theirs: usize,
     pub both: usize,
     pub ours_only: Vec<u64>,
-    pub ghidra_only: Vec<u64>,
+    pub theirs_only: Vec<u64>,
     pub recall_ours: Option<Recall>,
-    pub recall_ghidra: Option<Recall>,
+    pub recall_theirs: Option<Recall>,
 }
 
 impl Comparison {
-    pub fn of(ours: &BTreeSet<u64>, ghidra: &BTreeSet<u64>, truth: Option<&BTreeSet<u64>>) -> Self {
+    pub fn of(ours: &BTreeSet<u64>, theirs: &BTreeSet<u64>, truth: Option<&BTreeSet<u64>>) -> Self {
         Self {
             ours: ours.len(),
-            ghidra: ghidra.len(),
-            both: ours.intersection(ghidra).count(),
-            ours_only: ours.difference(ghidra).copied().collect(),
-            ghidra_only: ghidra.difference(ours).copied().collect(),
+            theirs: theirs.len(),
+            both: ours.intersection(theirs).count(),
+            ours_only: ours.difference(theirs).copied().collect(),
+            theirs_only: theirs.difference(ours).copied().collect(),
             recall_ours: truth.map(|t| Recall::of(t, ours)),
-            recall_ghidra: truth.map(|t| Recall::of(t, ghidra)),
+            recall_theirs: truth.map(|t| Recall::of(t, theirs)),
         }
     }
 }
