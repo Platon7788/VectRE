@@ -194,6 +194,14 @@ fn discovery_sources_partition_the_found_functions() {
         let found = functions(&db, img).len();
         let s = vect_db::discovery_sources(&db, img);
         assert_eq!(s.total(), found, "{path}: {s:?}");
+        // LST-3: источник у каждой функции — в порядке `functions`, и ряды
+        // отчёта — их счёт.
+        let each = vect_db::function_sources(&db, img);
+        let starts: Vec<u64> = each.iter().map(|&(a, _)| a).collect();
+        assert_eq!(&starts[..], &functions(&db, img)[..], "{path}");
+        let pdata = each.iter().filter(|(_, k)| *k == vect_db::FunctionSource::Pdata).count();
+        let calls = each.iter().filter(|(_, k)| k.key() == "call").count();
+        assert_eq!((pdata, calls), (s.pdata, s.calls), "{path}: {s:?}");
         assert!(s.entry <= 1, "{path}: {s:?}");
         let image = img.parsed(&db);
         if image.bits() == 64 {

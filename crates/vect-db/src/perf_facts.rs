@@ -29,6 +29,64 @@ pub fn open_stats(image: &vect_image::Image) -> vect_perf::ParsedStats {
 /// сортировка семян и двоичный поиск на функцию, миллисекунды.
 #[must_use]
 pub fn discovery_sources(db: &dyn Db, img: ImageInput) -> vect_perf::SourceCounts {
+    let mut c = vect_perf::SourceCounts::default();
+    for (_, source) in function_sources(db, img) {
+        let row = match source {
+            FunctionSource::Pdata => &mut c.pdata,
+            FunctionSource::Export => &mut c.exports,
+            FunctionSource::Entry => &mut c.entry,
+            FunctionSource::Loader => &mut c.loader,
+            FunctionSource::User => &mut c.user,
+            FunctionSource::Pointer => &mut c.pointers,
+            FunctionSource::Call => &mut c.calls,
+        };
+        *row += 1;
+    }
+    c
+}
+
+/// Кто назвал начало найденной функции (LST-3: «откуда эта функция» рядом
+/// с каждой функцией, а не только числом в отчёте) — первый по доверию.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FunctionSource {
+    /// Запись `.pdata` (x64).
+    Pdata,
+    /// Экспорт.
+    Export,
+    /// Точка входа образа.
+    Entry,
+    /// Таблицы загрузчика (CFG, TLS, SafeSEH, …).
+    Loader,
+    /// «Сделать функцию здесь» пользователя.
+    User,
+    /// Слот таблицы указателей (эвристика с проверкой кода).
+    Pointer,
+    /// Обход: цель вызова или перехода из уже найденной функции.
+    Call,
+}
+
+impl FunctionSource {
+    /// Ключ для отчётов и JSON.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Pdata => "pdata",
+            Self::Export => "export",
+            Self::Entry => "entry",
+            Self::Loader => "loader",
+            Self::User => "user",
+            Self::Pointer => "pointer",
+            Self::Call => "call",
+        }
+    }
+}
+
+/// Источник каждой найденной функции ([`functions`]), в их порядке: каждая —
+/// в первом по доверию ряду, где её адрес есть (`.pdata`, экспорт, вход,
+/// таблицы загрузчика, пользователь, слоты указателей), остальные нашёл
+/// обход по вызовам. Цена — как у [`discovery_sources`].
+#[must_use]
+pub fn function_sources(db: &dyn Db, img: ImageInput) -> Vec<(u64, FunctionSource)> {
     let sets = seed_sets(db, img);
     let sorted = |mut v: Vec<u64>| {
         v.sort_unstable();
@@ -42,24 +100,25 @@ pub fn discovery_sources(db: &dyn Db, img: ImageInput) -> vect_perf::SourceCount
         sorted(sets.loader.into_iter().filter(|a| pointers.binary_search(a).is_err()).collect());
     let user = sorted(sets.user);
     let has = |v: &[u64], a: &u64| v.binary_search(a).is_ok();
-    let mut c = vect_perf::SourceCounts::default();
-    for a in functions(db, img) {
-        let row = if has(&pdata, a) {
-            &mut c.pdata
-        } else if has(&exports, a) {
-            &mut c.exports
-        } else if sets.entry == Some(*a) {
-            &mut c.entry
-        } else if has(&loader, a) {
-            &mut c.loader
-        } else if has(&user, a) {
-            &mut c.user
-        } else if has(&pointers, a) {
-            &mut c.pointers
-        } else {
-            &mut c.calls
-        };
-        *row += 1;
-    }
-    c
+    functions(db, img)
+        .iter()
+        .map(|a| {
+            let source = if has(&pdata, a) {
+                FunctionSource::Pdata
+            } else if has(&exports, a) {
+                FunctionSource::Export
+            } else if sets.entry == Some(*a) {
+                FunctionSource::Entry
+            } else if has(&loader, a) {
+                FunctionSource::Loader
+            } else if has(&user, a) {
+                FunctionSource::User
+            } else if has(&pointers, a) {
+                FunctionSource::Pointer
+            } else {
+                FunctionSource::Call
+            };
+            (*a, source)
+        })
+        .collect()
 }
