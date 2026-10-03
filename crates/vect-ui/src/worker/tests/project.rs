@@ -226,6 +226,7 @@ fn a_cached_function_index_still_opens_the_image_at_the_worker() {
         addr: 0x1_4000_1000,
         rva: 0x1000,
         names: Arc::new(BTreeMap::new()),
+        display: vect_db::NameDisplay::default(),
         prev_addr: None,
         next_addr: None,
         light: true,

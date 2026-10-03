@@ -555,8 +555,13 @@ mod tests {
         assert!(slots.insert(&inbox(), 1, slot));
         let chunk = || {
             let snap = slots.get(1).expect("slot");
-            let (lines, _) =
-                super::super::build_chunk(&snap, key, &BTreeMap::new(), &BTreeMap::new());
+            let (lines, _) = super::super::build_chunk(
+                &snap,
+                key,
+                &std::sync::Arc::default(),
+                &BTreeMap::new(),
+                Default::default(),
+            );
             assert!(!lines.is_empty());
         };
         // Первый чанк считает заголовки функций (`signature` → SSA): L2 шёл.
@@ -681,7 +686,13 @@ mod tests {
         let keys: Vec<u64> = (0..32).map(|k| first + k * crate::listing_doc::CHUNK).collect();
         let t = Instant::now();
         for &k in &keys {
-            let _ = super::super::build_chunk(&slot, k, &BTreeMap::new(), &BTreeMap::new());
+            let _ = super::super::build_chunk(
+                &slot,
+                k,
+                &std::sync::Arc::default(),
+                &BTreeMap::new(),
+                Default::default(),
+            );
         }
         eprintln!("first pass over {} chunks {:?}", keys.len(), t.elapsed());
         // (а) как пул до RV-C 5: вытеснение после каждого чанка.
@@ -694,8 +705,9 @@ mod tests {
                 let _ = super::super::build_chunk(
                     &slot,
                     keys[i % keys.len()],
+                    &std::sync::Arc::default(),
                     &BTreeMap::new(),
-                    &BTreeMap::new(),
+                    Default::default(),
                 );
                 times.push(t.elapsed());
                 if forced || slot.db.l2_pending() > 0 {

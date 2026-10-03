@@ -36,8 +36,19 @@ impl ChunkProbe {
         doc_sections(self.0.img.parsed(&self.0.db))
     }
 
+    /// Чанк с сырыми именами (`NameDisplay::Mangled`): тесты раскладки
+    /// сверяют символы rdex как есть.
     pub(crate) fn chunk(&self, key: u64) -> (Vec<Line>, Vec<ChunkArrow>) {
-        build_chunk(&self.0, key, &BTreeMap::new(), &BTreeMap::new())
+        self.chunk_shown(key, vect_db::NameDisplay::Mangled)
+    }
+
+    /// Чанк в режиме имён `mode` (LST-1).
+    pub(crate) fn chunk_shown(
+        &self,
+        key: u64,
+        mode: vect_db::NameDisplay,
+    ) -> (Vec<Line>, Vec<ChunkArrow>) {
+        build_chunk(&self.0, key, &Arc::default(), &BTreeMap::new(), mode)
     }
 
     /// Структуры rdex модуля адреса: `(начало, вид, символ)`.

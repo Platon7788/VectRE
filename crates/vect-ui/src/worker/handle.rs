@@ -8,6 +8,7 @@ use vect_db::{StringKind, strings as strings_of};
 use super::chunk::{build_chunk, data_names, string_xref_counts};
 use super::discovery::{cached_rows, load_functions, stopped_discovery};
 use super::dispatch::{emit_progress, is_project_job};
+use super::name_views::{View, name_view};
 use super::opened::{open_slot, slot_for};
 use super::project_jobs::{
     add_image_to_project, load_user_seeds, open_scratch, try_load_function_index,
@@ -339,6 +340,7 @@ pub(super) fn handle_job(
             addr,
             rva,
             names,
+            display,
             prev_addr,
             next_addr,
             light,
@@ -363,9 +365,16 @@ pub(super) fn handle_job(
                 opened.yield_to_upkeep(image_id);
             }
             let out = match slot_for(opened, image_id, msgs.epoch) {
-                Some(slot) => {
-                    snapshot_of(&slot, addr, prev_addr, next_addr, light, &names, &mut report)
-                }
+                Some(slot) => snapshot_of(
+                    &slot,
+                    addr,
+                    prev_addr,
+                    next_addr,
+                    light,
+                    &names,
+                    display,
+                    &mut report,
+                ),
                 None => Err("image is not loaded".into()),
             };
             match out {
@@ -440,10 +449,10 @@ pub(super) fn handle_job(
                 .unwrap_or_default();
             Msg::DataNames { image_id, names: Arc::new(names) }
         }
-        Job::ListingChunk { image_id, key, names, comments, generation } => {
+        Job::ListingChunk { image_id, key, names, display, comments, generation } => {
             match slot_for(opened, image_id, msgs.epoch) {
                 Some(slot) => {
-                    let (lines, arrows) = build_chunk(&slot, key, &names, &comments);
+                    let (lines, arrows) = build_chunk(&slot, key, &names, &comments, display);
                     Msg::ListingChunk { image_id, key, lines, arrows, generation }
                 }
                 None => {
@@ -451,7 +460,7 @@ pub(super) fn handle_job(
                 }
             }
         }
-        Job::Xrefs { image_id, addr, names, names_version } => {
+        Job::Xrefs { image_id, addr, names, display, names_version } => {
             let (to, from) = match slot_for(opened, image_id, msgs.epoch) {
                 // UI-C-13: до конца discovery `functions_of` блокировал бы
                 // поток пула на минуты — отвечаем сразу пустым.
@@ -459,7 +468,10 @@ pub(super) fn handle_job(
                     tracing::debug!(image_id, addr, "xrefs: discovery still running");
                     (Vec::new(), Vec::new())
                 }
-                Some(slot) => xrefs_of(&slot, addr, &names),
+                Some(slot) => {
+                    let shown = name_view(&slot, &names, View::Shown, display);
+                    xrefs_of(&slot, addr, &shown)
+                }
                 None => {
                     tracing::debug!(image_id, addr, "xrefs: image is not loaded");
                     (Vec::new(), Vec::new())

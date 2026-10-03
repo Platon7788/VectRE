@@ -149,6 +149,9 @@ fn show_program_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bo
             .font(FontId::proportional(12.0))
             .color(tokens.muted.to_color32()),
     );
+    if show_names_setting(ui, tokens, settings) {
+        changed = true;
+    }
 
     ui.add_space(20.0);
     ui.separator();
@@ -200,6 +203,44 @@ fn show_program_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bo
             .font(FontId::proportional(12.0))
             .color(tokens.muted.to_color32()),
     );
+    changed
+}
+
+/// LST-1: режим показа имён C++ — выбор и подсказка.
+fn show_names_setting(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
+    use vect_db::NameDisplay;
+    let loc = settings.application.language;
+    let label = |mode: NameDisplay| {
+        loc.t(match mode {
+            NameDisplay::Short => Key::SettingsNamesShort,
+            NameDisplay::Full => Key::SettingsNamesFull,
+            NameDisplay::Mangled => Key::SettingsNamesMangled,
+        })
+    };
+    ui.add_space(16.0);
+    ui.label(
+        RichText::new(loc.t(Key::SettingsNames))
+            .font(FontId::proportional(13.0))
+            .color(tokens.ink_dim.to_color32()),
+    );
+    ui.add_space(6.0);
+    let mut mode = settings.application.name_display;
+    egui::ComboBox::from_id_salt("vect_name_display")
+        .selected_text(label(mode))
+        .width(220.0)
+        .show_ui(ui, |ui| {
+            for m in NameDisplay::ALL {
+                ui.selectable_value(&mut mode, m, label(m));
+            }
+        });
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(loc.t(Key::SettingsNamesHint))
+            .font(FontId::proportional(12.0))
+            .color(tokens.muted.to_color32()),
+    );
+    let changed = mode != settings.application.name_display;
+    settings.application.name_display = mode;
     changed
 }
 

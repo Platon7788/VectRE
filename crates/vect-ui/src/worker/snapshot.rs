@@ -14,7 +14,8 @@ use vect_disasm::Flow;
 use vect_print::decompile_text;
 
 use super::chunk::{data_ref_sets, slot_sections};
-use super::opened::{merged_names, open_job_image};
+use super::name_views::{View, imports_shown, name_view};
+use super::opened::open_job_image;
 use super::{Catalog, Opened};
 use crate::analysis::AnalysisPhase;
 use crate::line_build::{self, NameCtx, hex_bytes};
@@ -107,6 +108,9 @@ pub(super) fn xrefs_of(
     (to, from)
 }
 
+/// Снимок функции `addr`: листинг, CFG, C, перекрёстки — имена в режиме
+/// `display` (LST-1).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn snapshot_of<F>(
     slot: &Opened,
     addr: u64,
@@ -114,6 +118,7 @@ pub(super) fn snapshot_of<F>(
     next_addr: Option<u64>,
     light: bool,
     names: &Arc<BTreeMap<u64, String>>,
+    display: vect_db::NameDisplay,
     report: &mut F,
 ) -> Result<FunctionSnapshot, String>
 where
@@ -135,10 +140,13 @@ where
     report(AnalysisPhase::Listing, Some(0.65), format!("listing 0x{addr:X}"));
     let listing = &listing(&slot.db, slot.img, f);
     let listing_text = listing_text(addr, listing);
-    let imports = import_labels(slot);
+    // LST-1: имена — в режиме показа: метки импортов, функций, C.
+    let imports_arc = imports_shown(slot, display);
+    let imports = &*imports_arc;
+    let shown = name_view(slot, names, View::Merged, display);
     let mut listing_insns = listing_insns(listing, imports, slot.bits);
-    let (listing_prev, listing_prev_name) = neighbor_listing(slot, prev_addr, imports, names);
-    let (listing_next, listing_next_name) = neighbor_listing(slot, next_addr, imports, names);
+    let (listing_prev, listing_prev_name) = neighbor_listing(slot, prev_addr, imports, &shown);
+    let (listing_next, listing_next_name) = neighbor_listing(slot, next_addr, imports, &shown);
     report(AnalysisPhase::Cfg, Some(0.78), format!("cfg 0x{addr:X}"));
     let graph = cfg_of(&slot.db, slot.img, f);
     let cfg_entry = graph.entry().map(|id| id.index() as u32);
@@ -156,13 +164,14 @@ where
     // (клик по функции); автоанализ их не строит (см. выше).
     let suspicious_kinds = suspicious_kinds_from_high(&slot.db, slot.img, f);
     // Карта с именами IAT-слотов, чтобы декомпилер подставил `Dll!Name`
-    // вместо голого адреса, — собрана один раз на карту имён App (UI-C-19),
-    // не клоном на каждый снимок.
-    let names = merged_names(slot, names);
+    // вместо голого адреса, — собрана один раз на карту имён App и режим
+    // (UI-C-19, LST-1), не клоном на каждый снимок. В C — имя без
+    // параметров: `Foo::bar(a1)`, не `Foo::bar(int)(a1)`.
+    let c_names = name_view(slot, names, View::MergedC, display);
     // Тело узлов CFG — токенами листинга.
-    attach_cfg_lines(slot, addr, listing, &cfg, &names, imports, &mut listing_insns);
+    attach_cfg_lines(slot, addr, listing, &cfg, &shown, imports, &mut listing_insns);
     report(AnalysisPhase::Decompile, Some(0.90), format!("decompile 0x{addr:X}"));
-    let printed = decompile_with_names(&slot.db, slot.img, f, Some(&names));
+    let printed = decompile_with_names(&slot.db, slot.img, f, Some(&c_names));
     let mut c = decompile_text(&slot.path, slot.bits, addr, &printed);
     let c_header_lines = 1;
     // RV-H H7: предел печати — текст режется по строке, спаны за срезом
@@ -179,9 +188,9 @@ where
     report(AnalysisPhase::Xrefs, Some(0.96), format!("xrefs 0x{addr:X}"));
     let graph = call_graph(&slot.db, slot.img);
     let xrefs_from =
-        xref_rows(graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);
+        xref_rows(graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &shown);
     let xrefs_to =
-        xref_rows(graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);
+        xref_rows(graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &shown);
     Ok(FunctionSnapshot {
         listing: listing_text,
         listing_insns,

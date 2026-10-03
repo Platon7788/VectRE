@@ -25,6 +25,7 @@ use crate::listing_doc::ListingDoc;
 mod bench;
 mod chunks;
 mod lifecycle;
+mod names;
 mod project;
 mod queue;
 mod snapshot;
@@ -35,6 +36,7 @@ fn full_snapshot(rva: u64, generation: u64) -> Job {
         addr: 0x1400_0000 + rva,
         rva,
         names: Arc::new(BTreeMap::new()),
+        display: vect_db::NameDisplay::default(),
         prev_addr: None,
         next_addr: None,
         light: false,
@@ -163,6 +165,7 @@ fn light_snapshot_of(image_id: u64, rva: u64, background: bool) -> Job {
         addr: 0x1400_0000 + rva,
         rva,
         names: Arc::new(BTreeMap::new()),
+        display: vect_db::NameDisplay::default(),
         prev_addr: None,
         next_addr: None,
         light: true,

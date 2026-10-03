@@ -19,6 +19,7 @@ mod dispatch;
 #[cfg(test)]
 mod exit_tests;
 mod handle;
+mod name_views;
 #[cfg(test)]
 mod names_parity_test;
 mod opened;
@@ -56,7 +57,7 @@ use crate::view::{ExportRow, FunctionRow, ImportRow, TypeRow};
 #[cfg(test)]
 use chunk::build_chunk;
 use dispatch::{route, run_one};
-use opened::{NamesMerge, slot_for};
+use opened::slot_for;
 #[cfg(test)]
 use opened::{open_slot, read_hook};
 use queue::PriQueues;
@@ -145,11 +146,10 @@ struct Opened {
     /// их 10^5, а чанк раньше собирал их (и индекс документа) заново.
     doc_sections: Arc<OnceLock<Vec<DocSection>>>,
     /// UI-C-19 (аудит 2026-09-23): карта имён App, дополненная метками
-    /// IAT-слотов, — для декомпиляции full-снимков. Раньше каждый full-снимок
-    /// клонировал 28k-записную карту целиком. Держим и исходный `Arc`: пока
-    /// он жив, его адрес не переиспользуется, и сравнение по указателю
-    /// честно отвечает «та же карта».
-    merged_names: NamesMerge,
+    /// IAT-слотов, — для декомпиляции full-снимков: раз на карту App, а не
+    /// клоном 28k-записной карты на каждый снимок. LST-1: и все виды имён в
+    /// режиме показа (`name_views`) — раз на карту App и режим.
+    name_views: name_views::NameViews,
     /// UI-V-1: эпоха вкладки, чьим `LoadFunctions` слот открыт. Id образов
     /// проекта у разных проектов совпадают, а discovery старого проекта
     /// может ещё идти, пока новый открывает свой образ с тем же id: слот

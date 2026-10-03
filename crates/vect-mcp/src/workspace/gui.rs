@@ -197,6 +197,8 @@ pub enum MessageLevel {
 pub struct GuiFunction {
     pub addr: u64,
     pub name: String,
+    /// LST-1: имя, как его показывает GUI в своём режиме имён.
+    pub display: String,
 }
 
 /// Команда `App` GUI (спек §6): всё, что меняет состояние GUI, исполняется

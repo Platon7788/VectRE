@@ -144,8 +144,11 @@ impl ViewState {
     /// кто показывает имена: снимки (C, граф, hex, перекрёстки), кэш
     /// карты имён App, поиск, ответы перекрёстков ключуются ею.
     #[must_use]
+    ///
+    /// LST-1: плюс эпоха режима показа имён ([`Self::set_name_display`]) —
+    /// оба слагаемых только растут, сумма меняется с каждым из них.
     pub fn names_version(&self, image_id: u64) -> u64 {
-        self.functions_version(image_id)
+        self.functions_version(image_id).wrapping_add(self.name_epoch())
     }
 
     /// Комментарий листинга по VA: пустой (после `trim`) текст снимает его.

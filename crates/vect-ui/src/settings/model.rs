@@ -40,6 +40,8 @@ pub struct ApplicationSettings {
     pub autosave_functions_after_autoanalyze: bool,
     /// Append console ring to `program/logs/DD_MM_YYYY_HH_MM_SS.log`.
     pub autosave_logs: bool,
+    /// LST-1: how C++ names are shown (`names`: `short` / `full` / `mangled`).
+    pub name_display: vect_db::NameDisplay,
 }
 
 impl Default for ApplicationSettings {
@@ -53,6 +55,7 @@ impl Default for ApplicationSettings {
             autosave_functions_after_discover: true,
             autosave_functions_after_autoanalyze: true,
             autosave_logs: false,
+            name_display: vect_db::NameDisplay::Short,
         }
     }
 }
@@ -331,6 +334,10 @@ impl Settings {
         let autosave_functions_after_autoanalyze =
             doc.get_bool("application", "autosave_functions_after_autoanalyze").unwrap_or(true);
         let autosave_logs = doc.get_bool("application", "autosave_logs").unwrap_or(false);
+        let name_display = doc
+            .get_str("application", "names")
+            .and_then(vect_db::NameDisplay::from_key)
+            .unwrap_or_default();
         let layout = doc.get_str("tiles", "layout").unwrap_or("").to_owned();
         let port = |key: &str, default: u16| {
             doc.get_int("mcp", key).unwrap_or(i64::from(default)).clamp(1, 65535) as u16
@@ -348,6 +355,7 @@ impl Settings {
                 autosave_functions_after_discover,
                 autosave_functions_after_autoanalyze,
                 autosave_logs,
+                name_display,
             },
             tiles: TilesSettings { layout },
             mcp: McpSettings {
@@ -414,6 +422,7 @@ impl Settings {
             Value::Bool(self.application.autosave_functions_after_autoanalyze),
         );
         doc.set("application", "autosave_logs", Value::Bool(self.application.autosave_logs));
+        doc.set("application", "names", Value::Str(self.application.name_display.key().to_owned()));
         if !self.tiles.layout.is_empty() {
             doc.set("tiles", "layout", Value::Str(self.tiles.layout.clone()));
         }
@@ -532,7 +541,23 @@ mod tests {
         assert!(!text.contains("[proxy]"));
         assert_eq!(
             text,
-            "[meta]\nschema = 1\n\n[application]\nnav_visibility = \"always-visible\"\nlanguage = \"ru\"\nautosave_functions_after_discover = true\nautosave_functions_after_autoanalyze = true\nautosave_logs = false\n"
+            "[meta]\nschema = 1\n\n[application]\nnav_visibility = \"always-visible\"\nlanguage = \"ru\"\nautosave_functions_after_discover = true\nautosave_functions_after_autoanalyze = true\nautosave_logs = false\nnames = \"short\"\n"
+        );
+    }
+
+    /// LST-1: режим имён — в `[application] names`, незнакомое слово —
+    /// умолчание (короткие).
+    #[test]
+    fn name_display_round_trips_and_defaults_to_short() {
+        let mut s = Settings::default();
+        assert_eq!(s.application.name_display, vect_db::NameDisplay::Short);
+        s.application.name_display = vect_db::NameDisplay::Mangled;
+        let back = Settings::from_document(&s.to_document());
+        assert_eq!(back.application.name_display, vect_db::NameDisplay::Mangled);
+        let bogus = crate::settings::format::parse("[application]\nnames = \"pretty\"\n").unwrap();
+        assert_eq!(
+            Settings::from_document(&bogus).application.name_display,
+            vect_db::NameDisplay::Short
         );
     }
 

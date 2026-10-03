@@ -35,6 +35,7 @@ fn closing_an_image_releases_the_workers_slot() {
         image_id: id,
         key: 0,
         names: Arc::new(BTreeMap::new()),
+        display: vect_db::NameDisplay::default(),
         comments: Arc::new(BTreeMap::new()),
         generation: 0,
     });

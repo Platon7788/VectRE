@@ -497,7 +497,7 @@ impl VectServer {
                 let calls = vect_db::call_graph(db, img);
                 let callers = calls.callers.get(&addr).cloned().unwrap_or_default();
                 let callees = calls.callees.get(&addr).cloned().unwrap_or_default();
-                let out = FunctionOut { addr, name, bounds, blocks: graph.len(), callers, callees };
+                let out = FunctionOut::new(addr, name, bounds, graph.len(), callers, callees);
 
                 let mut text = format!("{addr:#x}: {} blocks", out.blocks);
                 if let Some(n) = &out.name {
@@ -711,16 +711,7 @@ fn xref_print(addrs: &[u64], names: &BTreeMap<u64, String>) -> Vec<vect_print::X
 }
 
 fn xref_out(addrs: &[u64], names: &BTreeMap<u64, String>) -> Vec<XrefOut> {
-    addrs
-        .iter()
-        .map(|&addr| XrefOut {
-            addr,
-            name: names
-                .get(&addr)
-                .cloned()
-                .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None, None)),
-        })
-        .collect()
+    addrs.iter().map(|&addr| XrefOut::of(addr, names)).collect()
 }
 
 /// `[0x1, 0x2]` — как печатает `vectre cfg`.
@@ -919,17 +910,8 @@ impl VectServer {
         let path = slot.path.clone();
         let (text, out) = slot
             .with_db(ctx.ct, move |db, img| {
-                let exports: Vec<ExportOut> = img
-                    .parsed(db)
-                    .exports_slice()
-                    .iter()
-                    .map(|e| ExportOut {
-                        name: e.name.clone(),
-                        aliases: e.aliases.clone(),
-                        addr: e.addr,
-                        ordinal: e.ordinal,
-                    })
-                    .collect();
+                let exports: Vec<ExportOut> =
+                    img.parsed(db).exports_slice().iter().map(ExportOut::of).collect();
                 let mut text = format!("{path}: {} exports\n", exports.len());
                 for e in &exports {
                     let _ = write!(text, "  {:#018x}  {}", e.addr, e.name);
@@ -959,16 +941,8 @@ impl VectServer {
         let path = slot.path.clone();
         let (text, out) = slot
             .with_db(ctx.ct, move |db, img| {
-                let imports: Vec<ImportOut> = vect_db::imports(db, img)
-                    .iter()
-                    .map(|i| ImportOut {
-                        dll: i.dll.clone(),
-                        name: i.name.clone(),
-                        ordinal: i.ordinal,
-                        iat_addr: i.iat_addr,
-                        importer: i.importer.clone(),
-                    })
-                    .collect();
+                let imports: Vec<ImportOut> =
+                    vect_db::imports(db, img).iter().map(ImportOut::of).collect();
                 let mut text = format!("{path}: {} imports\n", imports.len());
                 for i in &imports {
                     let what = match (&i.name, i.ordinal) {
@@ -1180,10 +1154,12 @@ impl VectServer {
                         vect_print::functions_named(&path, image.bits(), image.base(), &rows);
                     let items = page
                         .into_iter()
-                        .map(|addr| FunctionItem {
-                            addr,
-                            size: sizes.get(&addr).copied(),
-                            name: names.get(&addr).cloned(),
+                        .map(|addr| {
+                            FunctionItem::new(
+                                addr,
+                                sizes.get(&addr).copied(),
+                                names.get(&addr).cloned(),
+                            )
                         })
                         .collect();
                     Ok::<_, cursor::CursorError>((
@@ -1198,10 +1174,12 @@ impl VectServer {
                     let text = vect_print::functions(&path, image.bits(), image.base(), &page);
                     let items = page
                         .into_iter()
-                        .map(|addr| FunctionItem {
-                            addr,
-                            size: sizes.get(&addr).copied(),
-                            name: names.get(&addr).cloned(),
+                        .map(|addr| {
+                            FunctionItem::new(
+                                addr,
+                                sizes.get(&addr).copied(),
+                                names.get(&addr).cloned(),
+                            )
                         })
                         .collect();
                     Ok((text, FunctionsOut { items, total: found.len(), next_cursor }))
@@ -1312,10 +1290,7 @@ impl VectServer {
                 let opts = SearchOptions { cancel: vect_db::job_flag(), ..Default::default() };
                 let (hits, truncated) = vect_db::search_bounded(db, img, &q, &opts)?;
                 let text = vect_print::search(&path, mode, &query, &hits, truncated);
-                let items = hits
-                    .iter()
-                    .map(|h| SearchHitOut { addr: h.addr, preview: h.preview.clone() })
-                    .collect();
+                let items = hits.iter().map(SearchHitOut::of).collect();
                 Ok((text, SearchOut { total: hits.len(), truncated, items }))
             })
             .await

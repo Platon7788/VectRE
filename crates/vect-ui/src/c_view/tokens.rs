@@ -95,7 +95,7 @@ fn is_ident_start(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_' || c == b'?' || c == b'$'
 }
 
-fn is_ident(c: u8) -> bool {
+pub(super) fn is_ident(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'?' || c == b'@' || c == b'$'
 }
 
@@ -166,20 +166,25 @@ fn ident_or_import(b: &[u8], i: usize) -> (usize, CTok) {
         && b[i..i + module].contains(&b'.')
         && b.get(i + module + 1).is_some_and(|&x| is_ident(x))
     {
-        let sym = b[i + module + 1..].iter().take_while(|&&x| is_ident(x)).count();
-        return (i + module + 1 + sym, CTok::Import);
+        return (qualified_end(b, i + module + 1), CTok::Import);
     }
+    (qualified_end(b, i).max(i + 1), CTok::Ident)
+}
+
+/// Конец имени с `::` демангла от `i` (и `::~` деструктора, LST-1).
+fn qualified_end(b: &[u8], i: usize) -> usize {
     let mut j = i;
     loop {
         j += b[j..].iter().take_while(|&&x| is_ident(x)).count();
+        let tilde = usize::from(b.get(j + 2) == Some(&b'~'));
         if b.get(j) == Some(&b':')
             && b.get(j + 1) == Some(&b':')
-            && b.get(j + 2).is_some_and(|&x| is_ident_start(x))
+            && b.get(j + 2 + tilde).is_some_and(|&x| is_ident_start(x))
         {
-            j += 2;
+            j += 2 + tilde;
         } else {
             break;
         }
     }
-    (j.max(i + 1), CTok::Ident)
+    j
 }

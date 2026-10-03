@@ -39,6 +39,12 @@ pub struct GuiContextArgs {
 pub struct GuiFunctionOut {
     pub addr: u64,
     pub name: String,
+    /// LST-1: полный демангл искажённого `name`; иначе поля нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demangled: Option<String>,
+    /// LST-1: имя, как его сейчас показывает GUI (настройка «Имена C++»:
+    /// коротко как у IDA, полностью или искажённое).
+    pub display: String,
 }
 
 /// Где пользователь (`gui_context`).

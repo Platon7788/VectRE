@@ -313,3 +313,19 @@ impl App {
         self.xrefs_requested.retain(|(img, _)| *img != image_id);
     }
 }
+
+impl App {
+    /// LST-1: режим имён из настроек — в вид; сменился — всё, что держит
+    /// имена без версии (чанки листинга, ответы перекрёстков), сброшено, а
+    /// снимки, граф, C, поиск и таблица Функций пересобираются по версии
+    /// имён. Анализ не повторяется.
+    pub(crate) fn sync_name_display(&mut self) {
+        if !self.view.set_name_display(self.settings.application.name_display) {
+            return;
+        }
+        let ids: Vec<u64> = self.view.images().iter().map(|t| t.image_id).collect();
+        for id in ids {
+            self.names_changed(id);
+        }
+    }
+}

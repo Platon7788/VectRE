@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 mod decomp;
 mod gui;
+mod names;
 
 pub use decomp::*;
 pub use gui::*;
@@ -327,6 +328,9 @@ pub struct ExportOut {
     pub aliases: Vec<String>,
     pub addr: u64,
     pub ordinal: u16,
+    /// LST-1: полный демангл искажённого `name`; иначе поля нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demangled: Option<String>,
 }
 
 /// Ответ `exports`.
@@ -340,6 +344,9 @@ pub struct ExportsOut {
 pub struct ImportOut {
     pub dll: String,
     pub name: Option<String>,
+    /// LST-1: полный демангл искажённого `name`; иначе поля нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demangled: Option<String>,
     pub ordinal: Option<u16>,
     /// Адрес ячейки IAT.
     pub iat_addr: u64,
@@ -421,6 +428,9 @@ pub struct FunctionItem {
     /// `sub_*` (одна свёртка у всех инструментов).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// LST-1: полный демангл искажённого `name`; иначе поля нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demangled: Option<String>,
 }
 
 /// Ответ `functions`.
@@ -447,6 +457,9 @@ pub struct FunctionOut {
     /// Имя функции — та же свёртка, что у `functions`/`xrefs`: overlay
     /// открытого проекта ?? экспорт ?? PDB ?? rdex ?? `sub_*`.
     pub name: Option<String>,
+    /// LST-1: полный демангл искажённого `name`; иначе поля нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demangled: Option<String>,
     /// Границы по `.pdata`, если есть.
     pub bounds: Option<BoundsOut>,
     /// Число блоков CFG.
@@ -497,6 +510,9 @@ pub struct CallsOut {
 pub struct XrefOut {
     pub addr: u64,
     pub name: String,
+    /// LST-1: полный демангл искажённого `name`; иначе поля нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demangled: Option<String>,
 }
 
 /// Ответ `xrefs`: callers (`from`) и callees (`to`). Данных нет.
@@ -526,6 +542,9 @@ pub struct SearchArgs {
 pub struct SearchHitOut {
     pub addr: u64,
     pub preview: String,
+    /// LST-1: у находки по искажённому имени — его полный демангл.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demangled: Option<String>,
 }
 
 /// Ответ `search`.

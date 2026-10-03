@@ -38,8 +38,8 @@ use crate::view::{FunctionSnapshot, ViewState};
 
 mod tokens;
 
-use tokens::block_state_after;
 pub(crate) use tokens::{CTok, tokenize};
+use tokens::{block_state_after, is_ident};
 
 /// Предел печати C в снимок: тело длиннее режется по границе строки, в
 /// конец — строка-комментарий о том, сколько показано
@@ -242,6 +242,34 @@ impl CModel {
         let i = self.names.binary_search_by(|(n, _)| (**n).cmp(name)).ok()?;
         Some(self.names[i].1)
     }
+
+    /// LST-1: ещё имена → адрес — имена для C вызываемых (`Foo::bar`,
+    /// `TArray<int>::Add`), как их печатает текст C.
+    #[must_use]
+    pub(crate) fn with_names(mut self, more: impl IntoIterator<Item = (String, u64)>) -> Self {
+        self.names.extend(more.into_iter().map(|(n, a)| (n.into_boxed_str(), a)));
+        self.names.sort_unstable();
+        self.names.dedup_by(|a, b| a.0 == b.0);
+        self
+    }
+
+    /// Самое длинное известное имя, с которого начинается `text`, — длиннее
+    /// токена `ident` (демангл с `<…>`, `~`, `operator=` токенайзер целиком
+    /// не берёт). Имя кончается на границе слова.
+    fn longest_name_at(&self, text: &str, ident: usize) -> Option<(usize, u64)> {
+        let head = &text[..ident];
+        let start = self.names.partition_point(|(n, _)| **n < *head);
+        self.names[start..]
+            .iter()
+            .take_while(|(n, _)| n.starts_with(head))
+            .filter(|(n, _)| {
+                n.len() > ident
+                    && text.starts_with(&**n)
+                    && !text.as_bytes().get(n.len()).is_some_and(|&c| is_ident(c))
+            })
+            .map(|(n, a)| (n.len(), *a))
+            .max_by_key(|&(len, _)| len)
+    }
 }
 
 /// Префиксы автоимён с адресом (как у листинга).
@@ -264,6 +292,9 @@ pub(crate) struct CSource<'a> {
     /// Версия имён образа и комментариев: входят в [`ListingSource::version`].
     pub names_version: u64,
     pub comments_version: u64,
+    /// LST-1: строки Функций и режим имён — подсказка к ссылке на функцию.
+    pub functions: &'a [crate::view::FunctionRow],
+    pub names: crate::listing_source::NameTips,
 }
 
 impl CSource<'_> {
@@ -301,8 +332,25 @@ impl ListingSource for CSource<'_> {
         }
         let mut toks = Vec::with_capacity(16);
         tokenize(text, in_block, &mut toks);
+        // Конец имени вызываемого, взятого целиком (LST-1): токены внутри
+        // него уже напечатаны.
+        let mut taken = 0usize;
         for &(s, e, kind) in &toks {
+            if s < taken {
+                if e > taken {
+                    out.token(Token::new(&text[taken..e], TokenClass::Plain));
+                    taken = e;
+                }
+                continue;
+            }
             let t = &text[s..e];
+            if kind == CTok::Ident
+                && let Some((len, a)) = self.model.longest_name_at(&text[s..], e - s)
+            {
+                out.symbol_ref(&text[s..s + len], SymbolId(a), Some(a));
+                taken = s + len;
+                continue;
+            }
             match kind {
                 CTok::Space => {
                     out.token(Token::new(t, TokenClass::Plain));
@@ -384,6 +432,10 @@ impl ListingSource for CSource<'_> {
         if let Some(x) = self.xrefs.get(&addr) {
             out.extend(x.from.iter().cloned());
         }
+    }
+
+    fn hint(&self, ctx: &egui_listing::LineContext<'_>, out: &mut egui_listing::Hint) -> bool {
+        self.names.hint(self.functions, ctx, out)
     }
 }
 
@@ -499,8 +551,16 @@ pub(crate) fn show(
     let rva = f.view.current_rva().unwrap_or(0);
     let key = CKey { image_id: f.image_id, rva, seq: snap.seq };
     if pane.model.key != Some(key) {
-        let (addr, name) = f.view.current_row().map_or((0, ""), |r| (r.addr, r.name.as_str()));
-        pane.model = CModel::new(key, snap, addr, name);
+        // LST-1: текст C печатает имена для C (`Foo::bar`) — ими же и
+        // ссылки на вызываемые и на саму функцию.
+        let mode = f.view.name_display();
+        let c_name = |r: &crate::view::FunctionRow| vect_db::c_name(&r.name, mode).into_owned();
+        let (addr, name) = f.view.current_row().map_or((0, String::new()), |r| (r.addr, c_name(r)));
+        let callees =
+            snap.xrefs_to.iter().chain(&snap.xrefs_from).filter_map(|x| {
+                f.view.row_at_addr(f.image_id, x.addr).map(|r| (c_name(r), x.addr))
+            });
+        pane.model = CModel::new(key, snap, addr, &name).with_names(callees);
         // Новый снимок: строку C под курсор листинга подводим заново.
         pane.synced = None;
     }
@@ -543,6 +603,11 @@ pub(crate) fn show(
         highlighted: f.view.highlighted_c_lines(),
         names_version: f.view.names_version(f.image_id),
         comments_version: f.view.comments_version(),
+        functions: match f.view.functions_of(f.image_id) {
+            Some(LoadState::Ready(rows)) => rows,
+            _ => &[],
+        },
+        names: crate::listing_source::NameTips { mode: f.view.name_display(), loc: f.locale },
     };
     Some(egui_listing::listing(
         ui,

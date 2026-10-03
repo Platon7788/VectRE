@@ -71,6 +71,7 @@ impl App {
                 addr,
                 rva,
                 names,
+                display: self.view.name_display(),
                 prev_addr,
                 next_addr,
                 light: false,

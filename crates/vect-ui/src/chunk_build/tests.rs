@@ -477,6 +477,13 @@ fn msvc_rtti_vftables_and_unwind_info_render_as_named_structures() {
     assert!(comment(first).ends_with("::`vftable'"), "{}", comment(first));
     let col = at(&lines, vft - 8, LineKind::Data);
     assert!(code_text(col).starts_with("dq offset ??_R4"), "{}", code_text(col));
+    // LST-1: в коротком режиме (умолчание) — метка и ссылка демангл как у
+    // IDA (`const std::…::\`vftable'`), не сырое имя.
+    let (short, _) = probe.chunk_shown(ListingDoc::chunk_key(vft), vect_db::NameDisplay::Short);
+    let first = at(&short, vft, LineKind::Data);
+    let shown = vect_db::shown_name(&symbol, vect_db::NameDisplay::Short);
+    assert!(shown.ends_with("::`vftable'") && !shown.starts_with("??"), "{shown}");
+    assert_eq!(first.label_token().map(|t| t.text.as_str()), Some(&*shown));
 
     let (col, symbol) = find(LayoutKind::CompleteObjectLocator);
     let lines = lines_of(col);

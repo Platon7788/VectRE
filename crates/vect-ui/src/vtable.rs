@@ -1,5 +1,6 @@
 //! Таблицы на [`egui_vtable::virtual_table`]: Сегменты и Функции — здесь
-//! (строки отдают ячейки через [`TableRow`], индекс фильтра/сортировки
+//! (строки отдают ячейки через [`TableRow`](egui_vtable::TableRow) или
+//! [`TableRowCtx`](egui_vtable::TableRowCtx), индекс фильтра/сортировки
 //! кэширует сам виджет), Импорты / Экспорты / Типы — в
 //! [`crate::catalog_rows`]; общие для всех конфиг, поле фильтра и состояние
 //! таблиц образа — здесь. Hex — `egui-hex`
@@ -10,13 +11,18 @@ use std::fmt::Write as _;
 
 use egui::{Margin, Ui};
 use egui_material_icons::icons::ICON_SEARCH;
-use egui_vtable::{Borders, CellStyle, ColumnDef, Selection, TableConfig, TableRow, TableState};
+#[cfg(test)]
+use egui_vtable::TableRow;
+use egui_vtable::{Borders, CellStyle, ColumnDef, Selection, TableConfig, TableState};
 
 use crate::catalog_rows::{EXP_COL_NAME, IMP_COL_IAT, ImportsTree, TYPE_COL_NAME};
 use crate::i18n::{Key, Locale};
 use crate::sample_probe::SectionInfo;
 use crate::theme::muted;
-use crate::view::FunctionRow;
+
+mod functions;
+
+pub use functions::{FunctionsCtx, name_tip};
 
 /// Case-insensitive substring match (ASCII-aware, no per-row allocation beyond
 /// the needle).
@@ -143,49 +149,6 @@ pub(crate) fn dim_cell() -> Option<CellStyle> {
     Some(CellStyle { bg: None, fg: Some(muted()) })
 }
 
-impl TableRow for FunctionRow {
-    fn cell(&self, col: usize, out: &mut String) {
-        out.clear();
-        match col {
-            FN_COL_NAME => out.push_str(&self.name),
-            FN_COL_START => {
-                let _ = write!(out, "{:0w$X}", self.addr, w = crate::shell::va_digits(self.bits));
-            }
-            _ => {}
-        }
-    }
-
-    fn cell_style(&self, col: usize) -> Option<CellStyle> {
-        if col == FN_COL_NAME { None } else { dim_cell() }
-    }
-
-    /// Ничьи — по адресу, чтобы порядок не зависел от того, как пришёл список.
-    fn compare(&self, other: &Self, col: usize) -> Ordering {
-        let by_addr = self.addr.cmp(&other.addr);
-        match col {
-            FN_COL_NAME => cmp_ignore_ascii_case(&self.name, &other.name).then(by_addr),
-            _ => by_addr,
-        }
-    }
-
-    /// `needle` — уже [`normalize_filter`]. Имя, hex VA или hex RVA; сегмент
-    /// в таблице не показывается — по нему не ищут.
-    fn matches(&self, needle: &str) -> bool {
-        filter_matches(&self.name, needle)
-            || hex_matches(self.addr, needle)
-            || hex_matches(self.rva, needle)
-    }
-
-    /// Устойчивый ключ строки — адрес функции: разный у любых двух функций и
-    /// не зависит от их номера в списке. Крейт переносит по нему выделение и
-    /// курсор при смене `rows_version` (autodiscovery подгружает функции,
-    /// список растёт и переупорядочивается) — выделение не уезжает на чужую
-    /// строку.
-    fn key(&self) -> Option<u64> {
-        Some(self.addr)
-    }
-}
-
 /// Контекст таблицы Сегментов: разрядность образа для VA и язык подсказок
 /// (UI-V-20). RV-H H4 (31): строки таблицы — сами секции пробы
 /// ([`TableRowCtx`](egui_vtable::TableRowCtx)); прежде на каждый кадр собирался `Vec` обёрток — у
@@ -292,6 +255,8 @@ impl<R: egui_vtable::TableRowCtx<C>, C> TableRow for Bound<'_, R, C> {
 pub struct ImageTables {
     pub segments: TableState,
     pub functions: TableState,
+    /// LST-1: меню имени строки Функций (правый клик).
+    pub(crate) functions_menu: Option<crate::name_menu::NameMenu>,
     pub imports: TableState,
     pub exports: TableState,
     pub types: TableState,
@@ -396,6 +361,7 @@ impl Default for ImageTables {
             segments: TableState::new(),
             // По умолчанию — по старту, как до A8; каталоги — как до A8b.
             functions: sorted_by(FN_COL_START),
+            functions_menu: None,
             imports: sorted_by(IMP_COL_IAT),
             exports: sorted_by(EXP_COL_NAME),
             types: sorted_by(TYPE_COL_NAME),
@@ -475,6 +441,13 @@ mod tests {
         crate::view::FunctionRow::folded(0x1_4000_0000 + rva, 0x1_4000_0000, Some(name), None)
     }
 
+    /// Контекст таблицы Функций в режиме `mode`.
+    fn fctx(mode: vect_db::NameDisplay) -> FunctionsCtx {
+        FunctionsCtx { mode, loc: Locale::En }
+    }
+
+    const SHORT: vect_db::NameDisplay = vect_db::NameDisplay::Short;
+
     /// Порядок строк по колонке `col` через `TableRow::compare` — так, как
     /// `egui-vtable` строит индекс (по возрастанию, ничьи — по исходному
     /// номеру).
@@ -488,13 +461,14 @@ mod tests {
     fn function_rows_sort_by_name_ignoring_case_and_by_start() {
         // Колонки Функций: Имя (без регистра, ничьи — по адресу) | Старт (по
         // адресу). Направление задаёт виджет, переворачивая порядок целиком.
-        let rows = vec![
+        let owned = [
             frow("b", 0x2000),
             frow("A", 0x1000),
             frow("c", 0x9000),
             frow("d", 0x0800),
             frow("B", 0x0400),
         ];
+        let rows: Vec<_> = owned.iter().map(|r| Bound(r, fctx(SHORT))).collect();
         assert_eq!(order_by(&rows, FN_COL_NAME), vec![1, 4, 0, 2, 3], "name, case-insensitive");
         assert_eq!(order_by(&rows, FN_COL_START), vec![4, 3, 1, 0, 2], "start by address");
     }
@@ -531,6 +505,7 @@ mod tests {
         // Фильтр уже нормализован (`normalize_filter`): имя, hex VA или hex
         // RVA без регистра.
         let row = frow("Parse_Header", 0x9000);
+        let row = Bound(&row, fctx(SHORT));
         assert!(row.matches("parse_"));
         assert!(row.matches("9000"), "rva");
         assert!(row.matches("140009000"), "va");
@@ -542,6 +517,7 @@ mod tests {
     fn function_cells_print_the_name_and_the_va_by_image_bits() {
         let mut out = String::from("stale");
         let x64 = frow("main", 0x1000);
+        let x64 = Bound(&x64, fctx(SHORT));
         x64.cell(FN_COL_NAME, &mut out);
         assert_eq!(out, "main");
         x64.cell(FN_COL_START, &mut out);
@@ -554,6 +530,7 @@ mod tests {
 
         let x86 =
             crate::view::FunctionRow::folded(0x40_1000, 0x40_0000, Some("f"), None).with_bits(32);
+        let x86 = Bound(&x86, fctx(SHORT));
         x86.cell(FN_COL_START, &mut out);
         assert_eq!(out, "00401000", "8 hex digits for a 32-bit image");
     }

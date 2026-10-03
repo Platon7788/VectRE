@@ -101,6 +101,8 @@ fn lines_link_callees_and_auto_names_and_the_version_moves() {
         highlighted: &[2],
         names_version: 1,
         comments_version: 1,
+        functions: &[],
+        names: crate::listing_source::NameTips::default(),
     };
     let mut line = egui_listing::Line::default();
     src.build_line(1, &mut LineBuilder::new(&mut line));

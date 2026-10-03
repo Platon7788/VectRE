@@ -282,7 +282,8 @@ impl App {
         }
         let names = self.names_arc(image_id);
         let names_version = self.view.names_version(image_id);
-        self.send_job(Job::Xrefs { image_id, addr, names, names_version });
+        let display = self.view.name_display();
+        self.send_job(Job::Xrefs { image_id, addr, names, display, names_version });
     }
 
     /// Ответ воркера на [`Job::Xrefs`]: в кэш образа; панель `X`, открытая

@@ -226,6 +226,7 @@ fn retry_copy(job: &Job) -> Option<(u64, Job)> {
             addr,
             rva,
             names,
+            display,
             prev_addr,
             next_addr,
             light,
@@ -238,6 +239,7 @@ fn retry_copy(job: &Job) -> Option<(u64, Job)> {
             addr: *addr,
             rva: *rva,
             names: Arc::clone(names),
+            display: *display,
             prev_addr: *prev_addr,
             next_addr: *next_addr,
             light: *light,
@@ -246,17 +248,21 @@ fn retry_copy(job: &Job) -> Option<(u64, Job)> {
             open_gen: *open_gen,
             names_version: *names_version,
         },
-        Job::ListingChunk { image_id, key, names, comments, generation } => Job::ListingChunk {
-            image_id: *image_id,
-            key: *key,
-            names: Arc::clone(names),
-            comments: Arc::clone(comments),
-            generation: *generation,
-        },
-        Job::Xrefs { image_id, addr, names, names_version } => Job::Xrefs {
+        Job::ListingChunk { image_id, key, names, display, comments, generation } => {
+            Job::ListingChunk {
+                image_id: *image_id,
+                key: *key,
+                names: Arc::clone(names),
+                display: *display,
+                comments: Arc::clone(comments),
+                generation: *generation,
+            }
+        }
+        Job::Xrefs { image_id, addr, names, display, names_version } => Job::Xrefs {
             image_id: *image_id,
             addr: *addr,
             names: Arc::clone(names),
+            display: *display,
             names_version: *names_version,
         },
         Job::Search { image_id, seq, mode, query, addr, options, overlay, names } => Job::Search {

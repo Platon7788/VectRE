@@ -103,7 +103,7 @@ fn check_message(text: &str) -> Result<String, McpError> {
 }
 
 fn function_out(f: &GuiFunction) -> GuiFunctionOut {
-    GuiFunctionOut { addr: f.addr, name: f.name.clone() }
+    GuiFunctionOut::of(f)
 }
 
 fn state_word(state: TabState) -> (&'static str, Option<usize>) {

@@ -1,39 +1,12 @@
-//! Слот открытого образа: открытие базы и образа, выдача слота заданию, слияние карты имён.
+//! Слот открытого образа: открытие базы и образа, выдача слота заданию.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use vect_db::{Database, ImageInput, set_user_seeds};
 
 use super::slots::Slots;
-use super::snapshot::import_labels;
 use super::{Opened, seeds};
-
-/// Кэш слияния имён (см. [`Opened::merged_names`]): `(исходная, слитая)`.
-pub(super) type NamesMerge =
-    Arc<Mutex<Option<(Arc<BTreeMap<u64, String>>, Arc<BTreeMap<u64, String>>)>>>;
-
-/// Карта имён для декомпиляции: имена App + метки IAT-слотов (имя App
-/// приоритетнее). Собирается один раз на карту имён App, не на снимок.
-pub(super) fn merged_names(
-    slot: &Opened,
-    names: &Arc<BTreeMap<u64, String>>,
-) -> Arc<BTreeMap<u64, String>> {
-    let mut cache = slot.merged_names.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((src, merged)) = cache.as_ref()
-        && Arc::ptr_eq(src, names)
-    {
-        return Arc::clone(merged);
-    }
-    let mut merged = BTreeMap::clone(names);
-    for (iat, token) in import_labels(slot) {
-        merged.entry(*iat).or_insert_with(|| token.clone());
-    }
-    let merged = Arc::new(merged);
-    *cache = Some((Arc::clone(names), Arc::clone(&merged)));
-    merged
-}
 
 /// Слот образа для задания эпохи `epoch`: `None`, если слота нет или он
 /// открыт другой эпохой (другой вкладкой с тем же id). Эпоха `0` — без
@@ -114,7 +87,7 @@ pub(super) fn open_slot(
         imports_map: Arc::new(OnceLock::new()),
         banner: Arc::new(OnceLock::new()),
         doc_sections: Arc::new(OnceLock::new()),
-        merged_names: Arc::new(Mutex::new(None)),
+        name_views: Arc::default(),
         epoch: 0,
         l2: Arc::default(),
         seeds: Arc::new(Mutex::new(seeds::SeedState::opened_with(&user_seeds))),

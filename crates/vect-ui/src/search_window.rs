@@ -93,6 +93,8 @@ pub(crate) struct SearchState {
     /// Последний выданный `seq` (общий счётчик — уникален по всем образам).
     pub seq: u64,
     pub images: HashMap<u64, ImageSearch>,
+    /// LST-1: режим показа имён — текст находок по имени (ставит App).
+    pub display: vect_db::NameDisplay,
 }
 
 impl Default for SearchState {
@@ -105,6 +107,7 @@ impl Default for SearchState {
             whole: false,
             seq: 0,
             images: HashMap::new(),
+            display: vect_db::NameDisplay::default(),
         }
     }
 }
@@ -284,6 +287,37 @@ pub(crate) fn rows_of(
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HitsCtx {
     pub bits: u32,
+    /// LST-1: режим показа имён (находки по имени) и язык подсказки.
+    pub mode: vect_db::NameDisplay,
+    pub loc: Locale,
+}
+
+impl SearchHit {
+    /// Находка по имени (функция, метка, экспорт, импорт).
+    fn is_name(&self) -> bool {
+        use vect_db::HitKind as K;
+        matches!(self.kind, K::Function | K::Label | K::Export | K::Import)
+    }
+
+    /// Сырое имя находки по имени: у импорта — за `dll!`.
+    fn name_part(&self) -> &str {
+        match self.kind {
+            vect_db::HitKind::Import => self.text.split_once('!').map_or(&self.text, |(_, n)| n),
+            _ => &self.text,
+        }
+    }
+
+    /// Текст в режиме имён (LST-1): имя — формой режима, прочее как есть.
+    fn shown(&self, mode: vect_db::NameDisplay) -> std::borrow::Cow<'_, str> {
+        if !self.is_name() {
+            return std::borrow::Cow::Borrowed(&self.text);
+        }
+        let name = vect_db::shown_name(self.name_part(), mode);
+        match self.text.split_once('!').filter(|_| self.kind == vect_db::HitKind::Import) {
+            Some((dll, _)) => std::borrow::Cow::Owned(format!("{dll}!{name}")),
+            None => name,
+        }
+    }
 }
 
 pub(crate) fn columns(loc: Locale, bits: u32) -> [ColumnDef; 4] {
@@ -304,7 +338,7 @@ impl TableRowCtx<HitsCtx> for SearchHit {
             }
             COL_KIND => out.push_str(self.kind.as_str()),
             COL_SECTION => out.push_str(&self.section),
-            COL_TEXT => out.push_str(&self.text),
+            COL_TEXT => out.push_str(&self.shown(cx.mode)),
             _ => {}
         }
     }
@@ -314,12 +348,14 @@ impl TableRowCtx<HitsCtx> for SearchHit {
     }
 
     /// Ничьи — по адресу.
-    fn compare(&self, _cx: &HitsCtx, other: &Self, col: usize) -> Ordering {
+    fn compare(&self, cx: &HitsCtx, other: &Self, col: usize) -> Ordering {
         let by_addr = self.addr.cmp(&other.addr);
         match col {
             COL_KIND => self.kind.as_str().cmp(other.kind.as_str()).then(by_addr),
             COL_SECTION => cmp_ignore_ascii_case(&self.section, &other.section).then(by_addr),
-            COL_TEXT => cmp_ignore_ascii_case(&self.text, &other.text).then(by_addr),
+            COL_TEXT => {
+                cmp_ignore_ascii_case(&self.shown(cx.mode), &other.shown(cx.mode)).then(by_addr)
+            }
             _ => by_addr,
         }
     }
@@ -327,6 +363,8 @@ impl TableRowCtx<HitsCtx> for SearchHit {
     /// Фильтр по тексту, виду, секции или hex-адресу.
     fn matches(&self, _cx: &HitsCtx, needle: &str) -> bool {
         filter_matches(&self.text, needle)
+            || (self.is_name()
+                && vect_db::any_form(self.name_part(), |n| filter_matches(n, needle)))
             || filter_matches(self.kind.as_str(), needle)
             || filter_matches(&self.section, needle)
             || hex_matches(self.addr, needle)
@@ -336,9 +374,20 @@ impl TableRowCtx<HitsCtx> for SearchHit {
         Some(self.addr)
     }
 
-    /// Длинный текст ячейка обрезает — подсказкой он целиком.
-    fn hover_text(&self, _cx: &HitsCtx, col: usize) -> Option<String> {
-        (col == COL_TEXT && self.text.chars().count() > TOOLTIP_CHARS).then(|| self.text.clone())
+    /// Длинный текст ячейка обрезает — подсказкой он целиком; у имени — и
+    /// прочие его формы (LST-1).
+    fn hover_text(&self, cx: &HitsCtx, col: usize) -> Option<String> {
+        if col != COL_TEXT {
+            return None;
+        }
+        let shown = self.shown(cx.mode);
+        let long = (shown.chars().count() > TOOLTIP_CHARS).then(|| shown.into_owned());
+        let forms = if self.is_name() { vect_db::name_forms(self.name_part()) } else { None };
+        let tip = crate::vtable::name_tip(self.name_part(), forms.as_deref(), cx.mode, cx.loc);
+        match (long, tip) {
+            (Some(l), Some(t)) => Some(format!("{l}\n{t}")),
+            (l, t) => l.or(t),
+        }
     }
 }
 
@@ -432,7 +481,7 @@ pub(crate) fn body(
         ui.label(RichText::new(loc.t(Key::SearchEmpty)).color(muted()));
         return out;
     }
-    let cx = HitsCtx { bits };
+    let cx = HitsCtx { bits, mode: state.display, loc };
     let cols = columns(loc, bits);
     // Поле фильтра, затем «N из M» — по фильтру **этого** кадра
     // (`filtered_len_with` строит тот же индекс, что возьмёт таблица).
@@ -599,7 +648,7 @@ mod tests {
 
     #[test]
     fn cells_sort_filter_and_tooltip() {
-        let cx = HitsCtx { bits: 32 };
+        let cx = HitsCtx { bits: 32, mode: vect_db::NameDisplay::Short, loc: Locale::En };
         let long = "x".repeat(TOOLTIP_CHARS + 1);
         let a = hit(0x1400_2000, HitKind::Utf16, "beta");
         let b = hit(0x1400_1000, HitKind::Ascii, &long);
