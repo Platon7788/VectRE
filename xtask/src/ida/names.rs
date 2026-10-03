@@ -1,0 +1,263 @@
+//! Имена в операндах: что листинг VectRE пишет на месте адреса (в каждой
+//! форме имени — короткой, полной, искажённой) против текста IDA.
+//!
+//! Файл общий с `vect-ui` (`#[path]`): тест-ворота имён там строят наши
+//! строки из настоящего листинга (`OurLine`), здесь — читает дамп листинга.
+//! Поэтому здесь только `std`, `serde` и соседи `export.rs`, `proof.rs`.
+//!
+//! Вердикт расхождения — по байтам ([`Proof`]), а не «как у IDA»:
+//! - число или адрес у непосредственного операнда — релокация внутри
+//!   инструкции (у образа с релокациями её отсутствие — доказательство
+//!   числа);
+//! - `off_X` (по `X` лежит указатель) — релокация слота `X`;
+//! - строка `aFoo` — байты `X` — строка.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::export::{Export, Op};
+use super::proof::{Proof, Verdict};
+
+/// Ссылка в операнде нашей строки листинга: адрес и имя во всех формах.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OurRef {
+    pub to: u64,
+    pub short: String,
+    pub full: String,
+    pub mangled: String,
+}
+
+/// Строка инструкции нашего листинга.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OurLine {
+    pub ea: u64,
+    pub len: u8,
+    /// Код строки в короткой форме имён (для примеров).
+    pub text: String,
+    pub refs: Vec<OurRef>,
+}
+
+/// Чья правда.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Who {
+    Ida,
+    Ours,
+    Both,
+    Undecided,
+}
+
+/// Класс расхождений имён.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NameClass {
+    pub count: usize,
+    pub ida_right: usize,
+    pub ours_right: usize,
+    pub both: usize,
+    pub undecided: usize,
+    /// `(адрес, IDA, VectRE, заметка)`.
+    pub examples: Vec<(u64, String, String, String)>,
+}
+
+/// Итог сверки имён.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NameStats {
+    /// Инструкции по одному адресу и одной длины у обеих сторон.
+    pub insns: usize,
+    /// Адреса в операндах, которые называют обе стороны.
+    pub compared: usize,
+    pub same_mangled: usize,
+    pub same_short: usize,
+    pub same_full: usize,
+    /// «VectRE честно показывает число, IDA утверждает адрес — и байты
+    /// говорят, что это число» — выигрыш надёжности.
+    pub honest_unknown_wins: usize,
+    pub classes: BTreeMap<String, NameClass>,
+}
+
+impl NameStats {
+    fn add(
+        &mut self,
+        class: &str,
+        who: Who,
+        cap: usize,
+        ex: impl FnOnce() -> (u64, String, String, String),
+    ) {
+        let c = self.classes.entry(class.to_owned()).or_default();
+        c.count += 1;
+        match who {
+            Who::Ida => c.ida_right += 1,
+            Who::Ours => c.ours_right += 1,
+            Who::Both => c.both += 1,
+            Who::Undecided => c.undecided += 1,
+        }
+        if c.examples.len() < cap {
+            c.examples.push(ex());
+        }
+    }
+}
+
+/// Семейство имени: автоимя IDA по префиксу, строка, искажённое C++,
+/// остальное — «имя».
+pub fn family(name: &str) -> &'static str {
+    const AUTO: [&str; 22] = [
+        "sub_", "loc_", "off_", "dword_", "byte_", "word_", "qword_", "unk_", "xmmword_", "tbyte_",
+        "stru_", "asc_", "jpt_", "def_", "nullsub_", "j_", "SEH_", "unwind_", "flt_", "dbl_",
+        "locret_", "algn_",
+    ];
+    if let Some(p) = AUTO.iter().find(|p| name.starts_with(**p)) {
+        return p;
+    }
+    let b = name.as_bytes();
+    if b.len() > 1 && b[0] == b'a' && (b[1].is_ascii_uppercase() || b[1].is_ascii_digit()) {
+        return "a<string>";
+    }
+    if name.starts_with('?') {
+        return "c++ mangled";
+    }
+    "named"
+}
+
+fn pointer_family(f: &str) -> bool {
+    f == "off_"
+}
+
+fn data_family(f: &str) -> bool {
+    matches!(f, "dword_" | "byte_" | "word_" | "qword_" | "unk_" | "xmmword_" | "tbyte_" | "stru_")
+}
+
+/// Чья правда, когда у одного адреса два разных имени.
+pub fn judge_pair(b: &Proof<'_>, to: u64, ida_f: &str, our_f: &str) -> Who {
+    let string = |f: &str| f == "a<string>";
+    match (ida_f, our_f) {
+        (i, o) if pointer_family(i) && string(o) || string(i) && pointer_family(o) => {
+            let string_side = if string(i) { Who::Ida } else { Who::Ours };
+            match (b.pointer_slot(to), b.string_at(to)) {
+                (Verdict::True, _) => {
+                    if pointer_family(i) {
+                        Who::Ida
+                    } else {
+                        Who::Ours
+                    }
+                }
+                (Verdict::False, Verdict::True) => string_side,
+                (Verdict::Unknown, Verdict::True) if b.pointer_is_text(to) => string_side,
+                _ => Who::Undecided,
+            }
+        }
+        (i, o) if pointer_family(i) && data_family(o) || data_family(i) && pointer_family(o) => {
+            match b.pointer_slot(to) {
+                Verdict::True => {
+                    if pointer_family(i) {
+                        Who::Ida
+                    } else {
+                        Who::Ours
+                    }
+                }
+                Verdict::False => {
+                    if pointer_family(i) {
+                        Who::Ours
+                    } else {
+                        Who::Ida
+                    }
+                }
+                Verdict::Unknown => Who::Undecided,
+            }
+        }
+        _ => Who::Both,
+    }
+}
+
+fn ida_op_text(ops: &[Op]) -> String {
+    ops.iter().map(|o| o.text.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// Сверить имена в операндах. `known` — ручные вердикты по сырому имени
+/// (демангл: `?m_pLastAttrName@FL2XMLNode@@0PB_WB` — правда у VectRE).
+pub fn compare(
+    export: &Export,
+    ours: &[OurLine],
+    bytes: &Proof<'_>,
+    known: &BTreeMap<String, Who>,
+    cap: usize,
+) -> NameStats {
+    let mut st = NameStats::default();
+    let by_ea: BTreeMap<u64, &OurLine> = ours.iter().map(|l| (l.ea, l)).collect();
+    for x in &export.insns {
+        let Some(line) = by_ea.get(&x.ea) else { continue };
+        if line.len != x.len {
+            continue;
+        }
+        st.insns += 1;
+        let ida_targets: Vec<u64> = x.ops.iter().filter_map(|o| o.to).collect();
+        for op in &x.ops {
+            let (Some(to), Some(raw)) = (op.to, op.name.as_deref()) else { continue };
+            let ida_short = op.short.as_deref().unwrap_or(raw);
+            let ida_full = op.long.as_deref().unwrap_or(ida_short);
+            let ifam = family(raw);
+            let Some(r) = line.refs.iter().find(|r| r.to == to) else {
+                let who = if op.k == "imm" {
+                    match bytes.address_in_insn(x.ea, x.len) {
+                        Verdict::True => Who::Ida,
+                        Verdict::False => Who::Ours,
+                        Verdict::Unknown => Who::Undecided,
+                    }
+                } else {
+                    Who::Ida
+                };
+                if who == Who::Ours {
+                    st.honest_unknown_wins += 1;
+                }
+                st.add(&format!("name: IDA names {ifam}, VectRE shows no name"), who, cap, || {
+                    (
+                        x.ea,
+                        format!("{} {}", x.mnem, ida_op_text(&x.ops)),
+                        line.text.clone(),
+                        String::new(),
+                    )
+                });
+                continue;
+            };
+            st.compared += 1;
+            st.same_mangled += usize::from(r.mangled == raw);
+            st.same_short += usize::from(r.short == ida_short);
+            st.same_full += usize::from(r.full == ida_full);
+            if r.mangled == raw {
+                if r.short != ida_short {
+                    let who = known.get(raw).copied().unwrap_or(Who::Undecided);
+                    st.add("demangle: same name, short form differs", who, cap, || {
+                        (to, ida_short.to_owned(), r.short.clone(), raw.to_owned())
+                    });
+                }
+                continue;
+            }
+            let ofam = family(&r.mangled);
+            let who = judge_pair(bytes, to, ifam, ofam);
+            let class = if ifam == ofam {
+                format!("name: both {ifam}, different text")
+            } else {
+                format!("name: IDA {ifam} vs VectRE {ofam}")
+            };
+            st.add(&class, who, cap, || {
+                (x.ea, raw.to_owned(), r.mangled.clone(), format!("-> {to:#x}"))
+            });
+        }
+        for r in line.refs.iter().filter(|r| !ida_targets.contains(&r.to)) {
+            let ofam = family(&r.mangled);
+            let who = match bytes.address_in_insn(x.ea, x.len) {
+                Verdict::True => Who::Ours,
+                Verdict::False => Who::Ida,
+                Verdict::Unknown => Who::Undecided,
+            };
+            st.add(&format!("name: VectRE names {ofam}, IDA shows a number"), who, cap, || {
+                (
+                    x.ea,
+                    format!("{} {}", x.mnem, ida_op_text(&x.ops)),
+                    line.text.clone(),
+                    format!("-> {:#x}", r.to),
+                )
+            });
+        }
+    }
+    st
+}

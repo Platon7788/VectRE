@@ -1,0 +1,7 @@
+# ida_names_gate (vect-ui): binary	metric	value
+traps-x64-Od	names.ida_right	10
+traps-x64-Od	names.ours_right	1
+traps-x64-Od	names.honest_unknown_wins	1
+traps-x86-Od	names.ida_right	154
+traps-x86-Od	names.ours_right	1
+traps-x86-Od	names.honest_unknown_wins	1
