@@ -371,3 +371,42 @@ fn arrows_come_from_jumps_only_and_point_backwards_as_loops() {
     assert!(arrow_of(&dis.decode_at(&[0xF3, 0xA4], 0x1000)).is_none(), "rep self-loop");
     assert!(arrow_of(&dis.decode_at(&[0xC3], 0x1000)).is_none(), "ret");
 }
+
+/// LST-3: у x86 с базой `0x400000` адрес — шесть hex-цифр; правило ширины
+/// его не видело. Адрес, который декодер знает за инструкцией (операнд
+/// памяти, значение ширины адреса), внутри секции — ссылка; короткое
+/// число — число.
+#[test]
+fn a_short_address_the_decoder_knows_is_a_reference_in_a_low_base_image() {
+    let dis = Disassembler::new(32).unwrap();
+    let names = BTreeMap::new();
+    let low =
+        [DocSection { name: ".text".into(), start: 0x40_1000, end: 0x40_5000, executable: true }];
+    let labels = std::collections::BTreeSet::new();
+    let ctx = NameCtx {
+        names: &names,
+        sections: &low,
+        funcs: &[],
+        labels: &labels,
+        data: None,
+        frame: &BTreeMap::new(),
+    };
+    let link = |code: &[u8]| {
+        let d = dis.decode_at(code, 0x40_1000);
+        let l = instruction(&d, code, ".text", &ctx);
+        l.operands.iter().find_map(|t| t.link)
+    };
+    // mov eax,[404068h]
+    assert_eq!(link(&[0xA1, 0x68, 0x40, 0x40, 0x00]), Some(LinkTarget::Address(0x40_4068)));
+    // mov edx,[ecx*4+4030F8h]
+    assert_eq!(
+        link(&[0x8B, 0x14, 0x8D, 0xF8, 0x30, 0x40, 0x00]),
+        Some(LinkTarget::Address(0x40_30F8))
+    );
+    // push 401480h
+    assert_eq!(link(&[0x68, 0x80, 0x14, 0x40, 0x00]), Some(LinkTarget::Address(0x40_1480)));
+    // push 3, mov eax,[ebx+8], mov eax,500000h (вне секций) — числа.
+    assert_eq!(link(&[0x6A, 0x03]), None);
+    assert_eq!(link(&[0x8B, 0x43, 0x08]), None);
+    assert_eq!(link(&[0xB8, 0x00, 0x00, 0x50, 0x00]), None);
+}

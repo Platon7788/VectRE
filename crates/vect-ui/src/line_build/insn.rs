@@ -88,7 +88,10 @@ fn operand(b: &mut LineBuilder<'_>, t: &Tok, d: &Decoded, ctx: &NameCtx<'_>) {
             b.register(&t.text);
         }
         TokKind::Number => match parse_number(&t.text) {
-            Some(v) if wide_hex(&t.text) && (ctx.names.contains_key(&v) || ctx.in_sections(v)) => {
+            Some(v)
+                if (wide_hex(&t.text) || decoded_address(d, v))
+                    && (ctx.names.contains_key(&v) || ctx.in_sections(v)) =>
+            {
                 address(b, &t.text, v, ctx)
             }
             Some(v) if d.target == Some(v) => address(b, &t.text, v, ctx),
@@ -142,6 +145,15 @@ fn parse_number(text: &str) -> Option<u64> {
         Some(hex) => u64::from_str_radix(hex, 16).ok(),
         None => text.parse().ok(),
     }
+}
+
+/// Число — тот адрес, который декодер знает за инструкцией: абсолютный
+/// операнд памяти (`mov eax,[404068h]`, `[ecx*4+4030F8h]`) или значение
+/// ширины адреса (`push 401480h`, `lea eax,[404068h]`). LST-3: у образа с
+/// базой `0x400000` адреса — шесть цифр, и правило ширины их не видело
+/// (сверка с IDA на корпусе: 150 операндов из 196 — числом).
+fn decoded_address(d: &Decoded, v: u64) -> bool {
+    d.mem_ref == Some(v) || d.value_ref == Some(v)
 }
 
 /// Hex-число, похожее на адрес: ≥ 8 цифр с суффиксом `h` — правило старого
