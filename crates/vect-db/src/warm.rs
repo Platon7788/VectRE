@@ -62,6 +62,41 @@ pub fn warm_signatures(
     done
 }
 
+/// Порция прогрева ([`warm_step`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmStep {
+    /// Входы функций, прогретых этой порцией (компонентами целиком).
+    pub warmed: Vec<u64>,
+    /// С какой компоненты продолжать; `None` — образ прогрет.
+    pub next: Option<u32>,
+    /// Сколько функций прогрето с начала (вместе с этой порцией).
+    pub done: usize,
+    /// Сколько функций в образе.
+    pub total: usize,
+}
+
+/// Порция прогрева: компоненты с номера `from` (порядок [`call_sccs`],
+/// вызываемые раньше), пока прогрето меньше `at_least` функций, — целыми
+/// компонентами. Хост (пул UI) зовёт порциями, чтобы между ними обслуживать
+/// слот и брать задания выше по приоритету.
+pub fn warm_step(db: &dyn Db, img: ImageInput, from: u32, at_least: usize) -> WarmStep {
+    let _prof = prof_core::profile_scope!("db::warm_step", "{from}");
+    let sccs = call_sccs(db, img);
+    let total = sccs.functions();
+    let mut warmed = Vec::new();
+    let mut id = from;
+    while (id as usize) < sccs.len() && warmed.len() < at_least.max(1) {
+        for m in sccs.members(id) {
+            let _ = signature(db, img, Function::new(db, m));
+            warmed.push(m);
+        }
+        id += 1;
+    }
+    let next = ((id as usize) < sccs.len()).then_some(id);
+    let done = if next.is_some() { sccs.functions_before(id) } else { total };
+    WarmStep { warmed, next, done, total }
+}
+
 /// Прогреть сигнатуры замыкания вызываемых функции `entry` (сама она —
 /// последней) снизу вверх, если в замыкании не больше [`CLOSURE_MAX`]
 /// функций. `false` — замыкание больше: ничего не прогрето, запрос посчитает

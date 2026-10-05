@@ -202,7 +202,7 @@ pub use ssa_census_query::{
 };
 pub use summary_query::{FunctionSummary, function_summary};
 pub use vect_analysis::{DiscoveryProgress, clear_progress, discovery_stage, install_progress};
-pub use warm::{ANALYSIS_STACK, warm_closure, warm_signatures};
+pub use warm::{ANALYSIS_STACK, WarmStep, warm_closure, warm_signatures, warm_step};
 pub use working_set::INTERACTIVE_WORKING_SET;
 
 use std::path::Path;

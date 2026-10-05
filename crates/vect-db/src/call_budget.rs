@@ -123,6 +123,18 @@ impl SccMap {
         self.depth.iter().copied().max().unwrap_or(0)
     }
 
+    /// Сколько функций во всех компонентах.
+    #[must_use]
+    pub fn functions(&self) -> usize {
+        self.members.len()
+    }
+
+    /// Сколько функций в компонентах с номерами меньше `id`.
+    #[must_use]
+    pub fn functions_before(&self, id: u32) -> usize {
+        self.starts.get(id as usize).map_or(self.members.len(), |&s| s as usize)
+    }
+
     /// Размер наибольшей компоненты; 0 у пустой.
     #[must_use]
     pub fn largest(&self) -> u32 {
