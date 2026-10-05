@@ -242,6 +242,11 @@ pub fn frame_refs<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Fr
             continue;
         };
         let Some(m) = dis.mem_operand(&bytes, addr) else { continue };
+        // LST-4: `lea rbp,[rsp-27h]` — кадр ставится, переменной там нет
+        // (сверка с IDA на `powrprof.dll`: 17 таких «var_N» у VectRE).
+        if m.frame_setup {
+            continue;
+        }
         let fp = match m.base {
             MemBase::Sp => false,
             MemBase::Fp => true,

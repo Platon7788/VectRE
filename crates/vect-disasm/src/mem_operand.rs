@@ -5,7 +5,9 @@
 //! к стеку операции SSA — операнд, а какое — неявное (`push`, `call`),
 //! решает доступ операнда, а не текст.
 
-use iced_x86::{Decoder, DecoderOptions, InstructionInfoFactory, OpAccess, OpKind, Register};
+use iced_x86::{
+    Decoder, DecoderOptions, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
+};
 
 use crate::Disassembler;
 
@@ -50,6 +52,10 @@ pub struct MemOperand {
     pub access: MemAccess,
     /// Ширина доступа в байтах; `0` — не определена (`lea`, `fxsave`).
     pub size: u16,
+    /// LST-4: `lea` в указатель кадра или стека (`lea rbp,[rsp-27h]`,
+    /// `lea esp,[ebp-0Ch]`) — установка или снятие кадра, а не адрес
+    /// переменной: имени кадра операнд не получает.
+    pub frame_setup: bool,
 }
 
 impl Disassembler {
@@ -92,6 +98,11 @@ impl Disassembler {
             disp,
             access,
             size: u16::try_from(insn.memory_size().size()).unwrap_or(0),
+            frame_setup: insn.mnemonic() == Mnemonic::Lea
+                && matches!(
+                    insn.op0_register().full_register(),
+                    Register::RSP | Register::RBP | Register::ESP | Register::EBP
+                ),
         })
     }
 }
