@@ -22,8 +22,10 @@
 //! образ (время, пик памяти) — в `target/function_identity/images.tsv`.
 
 mod common;
+#[path = "fid/pairs.rs"]
+mod pairs;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -33,6 +35,8 @@ use vect_db::queries::{Function, cfg, functions_measured};
 use vect_db::{export_names, fingerprints, pdb_names};
 use vect_ir::{ImageHashMap, ImageHashSet};
 use vect_perf::{CpuSource, PhaseMeter};
+
+use pairs::{native_x64, winsxs_pairs};
 
 type Hash = [u8; 32];
 
@@ -406,96 +410,6 @@ fn pair(
     }
     let share = |t: &Tally| t.insns as f64 / all.insns.max(1) as f64;
     (share(&same), share(&same_deep))
-}
-
-/// Первые байты PE: 64-битный и без заголовка CLR (не .NET).
-fn native_x64(path: &Path) -> bool {
-    use std::io::Read as _;
-    let mut head = vec![0u8; 4096];
-    let Ok(n) = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)) else {
-        return false;
-    };
-    head.truncate(n);
-    let u16_at = |at: usize| head.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-    let u32_at =
-        |at: usize| head.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
-    let Some(pe) = u32_at(0x3C).map(|v| v as usize) else { return false };
-    if head.get(pe..pe + 4) != Some(b"PE\0\0") || u16_at(pe + 24) != Some(0x20B) {
-        return false;
-    }
-    // Директория 14 (COM descriptor) у PE32+ — со смещения 0x70 + 14*8.
-    u32_at(pe + 24 + 0x70 + 14 * 8) == Some(0)
-}
-
-/// Компонент WinSxS: имя, ключ издателя, культура.
-type Component = (String, String, String);
-/// Версия компонента: числа, текст, каталог.
-type Version = (Vec<u32>, String, PathBuf);
-/// Пара версий: DLL, старая и новая версия, их пути.
-type VersionPair = (String, String, String, PathBuf, PathBuf);
-
-/// Пары версий из WinSxS: `(dll, старая версия, новая версия, путь старой, путь новой)`.
-fn winsxs_pairs(want: usize) -> (usize, Vec<VersionPair>) {
-    let root = Path::new(r"C:\Windows\WinSxS");
-    let Ok(dir) = std::fs::read_dir(root) else { return (0, Vec::new()) };
-    // amd64_<имя>_<ключ>_<версия>_<культура>_<хеш>: справа налево.
-    let mut groups: BTreeMap<Component, Vec<Version>> = BTreeMap::new();
-    for e in dir.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_prefix("amd64_") else { continue };
-        let parts: Vec<&str> = rest.rsplitn(5, '_').collect();
-        let [_hash, culture, version, token, component] = parts[..] else { continue };
-        let Ok(ver) = version.split('.').map(str::parse).collect::<Result<Vec<u32>, _>>() else {
-            continue;
-        };
-        if component.contains("resources") {
-            continue;
-        }
-        groups
-            .entry((component.to_owned(), token.to_owned(), culture.to_owned()))
-            .or_default()
-            .push((ver, version.to_owned(), e.path()));
-    }
-    let mut found: BTreeMap<String, (String, String, PathBuf, PathBuf)> = BTreeMap::new();
-    for (_, mut versions) in groups {
-        if versions.len() < 2 {
-            continue;
-        }
-        versions.sort();
-        let (old, new) = (&versions[0], &versions[versions.len() - 1]);
-        let Ok(files) = std::fs::read_dir(&new.2) else { continue };
-        for f in files.flatten() {
-            let dll = f.file_name().to_string_lossy().to_ascii_lowercase();
-            if !dll.ends_with(".dll") || dll.ends_with(".ni.dll") || found.contains_key(&dll) {
-                continue;
-            }
-            let (p_new, p_old) = (f.path(), old.2.join(f.file_name()));
-            let (Ok(m_new), Ok(m_old)) = (std::fs::metadata(&p_new), std::fs::metadata(&p_old))
-            else {
-                continue;
-            };
-            let sizes = (64 << 10)..=(32 << 20);
-            if m_new.len() == m_old.len()
-                || !sizes.contains(&m_new.len())
-                || !sizes.contains(&m_old.len())
-            {
-                continue;
-            }
-            if native_x64(&p_new) && native_x64(&p_old) {
-                found.insert(dll, (old.1.clone(), new.1.clone(), p_old, p_new));
-            }
-        }
-    }
-    let all: Vec<_> = found.into_iter().collect();
-    let step = (all.len() / want.max(1)).max(1);
-    let candidates = all.len();
-    let picked = all
-        .into_iter()
-        .step_by(step)
-        .take(want)
-        .map(|(dll, (vo, vn, po, pn))| (dll, vo, vn, po, pn))
-        .collect();
-    (candidates, picked)
 }
 
 fn cost(tag: &str, runs: &[Run], report: &mut Report) {
