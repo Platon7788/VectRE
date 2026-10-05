@@ -674,6 +674,13 @@ pub(crate) fn ssa_raw_of<'db>(
     low: &LiftedFunc,
     purges: &ImageHashMap<u64, u32>,
 ) -> Result<SsaFunc, SsaBuildError> {
+    // MEM-1b: бюджет SSA (`call_budget::SSA_OPS_MAX`) — до построения, по
+    // размеру Low: функция больше — отказ с числами, как у любого отказа
+    // построителя (сигнатура — bottom с `Refusal`, декомпиляция — отказ).
+    let ops = low.ir.len();
+    if ops > crate::SSA_OPS_MAX {
+        return Err(SsaBuildError::TooLarge { ops, limit: crate::SSA_OPS_MAX });
+    }
     let layout = X86Lifter::new(img.parsed(db).bits()).layout();
     build_ssa_with_purges(low, cfg(db, img, f), &layout, purges)
 }

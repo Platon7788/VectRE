@@ -991,7 +991,7 @@ impl<'a> Builder<'a> {
         let CallTarget::Direct(addr) = *target else {
             return None;
         };
-        let ret = self.callees.iter().find(|(a, _)| *a == addr)?.1.ret?;
+        let ret = self.sites.callee(self.callees, addr)?.ret?;
         let slot = match ret.kind {
             ValueKind::Int => self.abi.ret_int,
             ValueKind::Float => self.abi.ret_float?,

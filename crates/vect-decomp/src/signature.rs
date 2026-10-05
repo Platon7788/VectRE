@@ -326,6 +326,9 @@ pub(crate) struct SiteCtx {
     /// Адрес вызова → место в `Frame::calls` (первое с этим адресом) — при
     /// первом вопросе; кадр у всех вопросов одного `SiteCtx` один.
     frame_sites: std::cell::OnceCell<ImageHashMap<u64, usize>>,
+    /// MEM-1b: адрес цели → место в списке сигнатур вызываемых (первое) —
+    /// при первом вопросе ([`Self::callee`]); список у `SiteCtx` один.
+    callee_at: std::cell::OnceCell<ImageHashMap<u64, usize>>,
 }
 
 impl SiteCtx {
@@ -336,6 +339,7 @@ impl SiteCtx {
             entries: entry_values(ssa),
             uses: std::cell::OnceCell::new(),
             frame_sites: std::cell::OnceCell::new(),
+            callee_at: std::cell::OnceCell::new(),
         }
     }
 }

@@ -573,6 +573,12 @@ fn time_signatures_of_kernel32_if_it_is_on_this_host() {
 /// замер, а не только число.
 const NORMAL_MAX: (u32, usize, u32, usize) = (2492, 31_093, 2618, 14_733);
 
+/// MEM-1b: замер `ssa_budget` — операций Low наибольшей функции System32
+/// ниже порога (`sppobjs.dll`); выше порога — только две сгенерированные
+/// (`nvcuda.dll` 1,22 млн, `NlsData0009.dll` 2,41 млн). Порог `SSA_OPS_MAX`
+/// выведен из памяти ядер (`call_budget`), и он обязан оставаться выше этой.
+const NORMAL_SSA_OPS: usize = 388_049;
+
 /// MEM-1a: бюджеты межпроцедурного анализа выше всего нормального — на
 /// каждом образе корпуса ни один не срабатывает (ответы ворот не меняются),
 /// и пороги стоят на своих местах относительно замера System32.
@@ -588,6 +594,7 @@ fn budgets_are_above_every_normal_image() {
     const { assert!(CALLERS_MAX >= 4 * NORMAL_MAX.1, "CALLERS_MAX < 4 x the measure") };
     const { assert!(DEPTH_BAND >= 4 * NORMAL_MAX.2, "DEPTH_BAND < 4 x the measure") };
     const { assert!(CLOSURE_MAX >= 4 * NORMAL_MAX.3, "CLOSURE_MAX < 4 x the measure") };
+    const { assert!(vect_db::SSA_OPS_MAX > NORMAL_SSA_OPS, "SSA_OPS_MAX below a System32 function") };
     for (exe, _) in corpus_pairs() {
         let file = std::fs::read(&exe).unwrap();
         let (db, img) = vect_db::open(&file).unwrap();

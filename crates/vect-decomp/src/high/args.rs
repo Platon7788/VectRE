@@ -23,32 +23,46 @@ pub(super) fn arg_places(
         _ => None,
     };
     if let Some(addr) = target
-        && let Some((_, sig)) = callees.iter().find(|(a, _)| *a == addr)
+        && let Some(sig) = sites.callee(callees, addr)
     {
-        return sig.params.iter().map(|p| place_from_loc(frame, abi, op.addr, p.loc)).collect();
+        return sig
+            .params
+            .iter()
+            .map(|p| place_from_loc(frame, abi, sites, op.addr, p.loc))
+            .collect();
     }
     let Some(site) = caller_site_in(sites, ssa, frame, abi, op.addr) else {
         return Vec::new();
     };
-    site.placed.iter().map(|&(i, kind)| place_from_placed(frame, abi, op.addr, i, kind)).collect()
+    site.placed
+        .iter()
+        .map(|&(i, kind)| place_from_placed(frame, abi, sites, op.addr, i, kind))
+        .collect()
 }
 
-fn place_from_loc(frame: &Frame, abi: &Abi, at: u64, loc: ParamLoc) -> ArgPlace {
+/// MEM-1b: место вызова в кадре — по индексу `sites` (у входа h3 150 000
+/// вызовов: поиск по `Frame::calls` на каждый был квадратом).
+fn place_from_loc(frame: &Frame, abi: &Abi, sites: &SiteCtx, at: u64, loc: ParamLoc) -> ArgPlace {
     match loc {
         ParamLoc::Reg(r) => ArgPlace::Reg(r),
-        ParamLoc::Stack { offset } => {
-            match frame.calls.iter().find(|c| c.at == at).and_then(|c| c.sp) {
-                Some(sp) => sp
-                    .checked_sub(i64::from(abi.ptr))
-                    .and_then(|x| x.checked_add(offset))
-                    .map_or(ArgPlace::Unknown, |offset| ArgPlace::Frame { offset }),
-                None => ArgPlace::Unknown,
-            }
-        }
+        ParamLoc::Stack { offset } => match sites.frame_call(frame, at).and_then(|c| c.sp) {
+            Some(sp) => sp
+                .checked_sub(i64::from(abi.ptr))
+                .and_then(|x| x.checked_add(offset))
+                .map_or(ArgPlace::Unknown, |offset| ArgPlace::Frame { offset }),
+            None => ArgPlace::Unknown,
+        },
     }
 }
 
-fn place_from_placed(frame: &Frame, abi: &Abi, at: u64, index: usize, kind: ValueKind) -> ArgPlace {
+fn place_from_placed(
+    frame: &Frame,
+    abi: &Abi,
+    sites: &SiteCtx,
+    at: u64,
+    index: usize,
+    kind: ValueKind,
+) -> ArgPlace {
     let int = if abi.bits == 64 { abi.int_args } else { abi.fastcall_args };
     let reg = match kind {
         ValueKind::Int => int.get(index),
@@ -57,7 +71,7 @@ fn place_from_placed(frame: &Frame, abi: &Abi, at: u64, index: usize, kind: Valu
     if let Some(&r) = reg {
         return ArgPlace::Reg(r);
     }
-    let Some(c) = frame.calls.iter().find(|c| c.at == at) else {
+    let Some(c) = sites.frame_call(frame, at) else {
         return ArgPlace::Unknown;
     };
     let Some(sp) = c.sp else {

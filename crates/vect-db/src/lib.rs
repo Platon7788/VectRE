@@ -146,7 +146,8 @@ mod warm;
 mod working_set;
 
 pub use call_budget::{
-    CALLERS_MAX, CLOSURE_MAX, DEPTH_BAND, SCC_MAX, SccMap, SccOf, call_sccs, depth_band,
+    CALLERS_MAX, CLOSURE_MAX, DEPTH_BAND, SCC_MAX, SSA_OPS_MAX, SccMap, SccOf, call_sccs,
+    depth_band,
 };
 pub use calls_query::{CallGraph, call_graph, call_sites, direct_calls};
 pub use cancel::{QueryStop, job_cancel, job_flag, unwind_cancelled};

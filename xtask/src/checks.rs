@@ -232,7 +232,8 @@ const GATES: &[Step] = &[
     // L1 на блок CFG и плато L2 на образах System32 трёх масштабов.
     step("memory_gate", &["test", "-p", "vect-db", "--release", "--test", "memory_gate"]),
     // MEM-1a: враждебные PE (h1–h5) — открытие, листинг, автоанализ и прогрев
-    // сигнатур в пределах 2 ГиБ и 5 мин на образ, бюджеты с диагностикой.
+    // сигнатур в пределах 2 ГиБ и 5 мин на образ, бюджеты с диагностикой;
+    // MEM-1b: ядро клика ≤ 512 МиБ на вызов, утечка 1 ГБ/с — отказ сторожа.
     step("hostile_gate", &["test", "-p", "vect-db", "--release", "--test", "hostile_gate"]),
     step("mirror_test", &["test", "-p", "vect-mcp", "--release", "--test", "mirror_test"]),
     // MG-3: GUI-хост MCP (App без окна) == отдельный `vectre-mcp` на пяти
@@ -454,6 +455,21 @@ const MEASURE: &[Step] = &[
             "--release",
             "--test",
             "call_budgets",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
+    // MEM-1b: операций Low на функцию (кого задевает `SSA_OPS_MAX`).
+    step(
+        "ssa_budget",
+        &[
+            "test",
+            "-p",
+            "vect-db",
+            "--release",
+            "--test",
+            "ssa_budget",
             "--",
             "--ignored",
             "--nocapture",
