@@ -332,9 +332,14 @@ fn after_unknown_purge<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) 
     for (id, op) in low.ir.ops() {
         let known = match op.code {
             OpCode::Call => {
+                // Очистка доказана, если кадр вызываемого сошёлся:
+                // `__alloca_probe` двигает ESP на EAX — его `ret` ничего не
+                // говорит (`Engine.dll`: кадр 0xD5050 байт, `arg_D5064`).
                 op.inputs.first().filter(|t| t.space == Space::Const).is_some_and(|t| {
+                    let callee = Function::new(db, t.offset);
                     found.binary_search(&t.offset).is_ok()
-                        && stack_purge(db, img, Function::new(db, t.offset)).is_some()
+                        && stack_purge(db, img, callee).is_some()
+                        && frame(db, img, callee).value.balanced
                 })
             }
             OpCode::CallInd => false,
