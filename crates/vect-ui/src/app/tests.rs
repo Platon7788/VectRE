@@ -328,7 +328,14 @@ fn tool_strip_geometry(
                     let g = &row.glyphs[0];
                     let top = t.pos.y + row.pos.y + (g.pos.y + g.uv_rect.offset.y).round();
                     let left = t.pos.x + row.pos.x + g.pos.x + g.uv_rect.offset.x;
-                    egui::Rect::from_min_size(egui::pos2(left, top), g.uv_rect.size)
+                    // Заглавная — от вершины до базовой линии: выносной
+                    // элемент (`Д` у «Диагностики») в высоту буквы не входит.
+                    let baseline = (t.pos.y + row.pos.y + g.pos.y).round();
+                    let h = g.uv_rect.size.y.min((baseline - top).max(1.0));
+                    egui::Rect::from_min_size(
+                        egui::pos2(left, top),
+                        egui::vec2(g.uv_rect.size.x, h),
+                    )
                 };
                 inks.push((text, ink));
             }
