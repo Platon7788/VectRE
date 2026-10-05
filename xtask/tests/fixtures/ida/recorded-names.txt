@@ -2,6 +2,6 @@
 traps-x64-Od	names.ida_right	51
 traps-x64-Od	names.ours_right	1
 traps-x64-Od	names.honest_unknown_wins	1
-traps-x86-Od	names.ida_right	18
+traps-x86-Od	names.ida_right	16
 traps-x86-Od	names.ours_right	1
 traps-x86-Od	names.honest_unknown_wins	1

@@ -153,10 +153,13 @@ pub struct Insn {
     pub mem_ref: Option<u64>,
     /// См. [`Decoded::indexed_disp`].
     pub indexed_disp: Option<u64>,
-    /// Ширина доступа по [`mem_ref`](Self::mem_ref) в байтах (`dword [g]` —
-    /// 4, `movsd xmm0, [g]` — 8); `0`, когда `mem_ref` нет или ширина не
-    /// определена. Листинг называет по ней данные (`dword_X`, `qword_X`),
-    /// как IDA.
+    /// См. [`Decoded::based_disp`].
+    pub based_disp: Option<u64>,
+    /// Ширина доступа по [`mem_ref`](Self::mem_ref) или
+    /// [`based_disp`](Self::based_disp) в байтах (`dword [g]` — 4, `movsd
+    /// xmm0, [g]` — 8, `byte [eax+g]` — 1); `0`, когда ни того ни другого нет
+    /// или ширина не определена. Листинг называет по ней данные (`dword_X`,
+    /// `byte_X`), как IDA.
     pub mem_size: u8,
     /// См. [`Decoded::odd`].
     pub odd: bool,
@@ -208,6 +211,7 @@ impl Insn {
             value_ref: None,
             mem_ref: None,
             indexed_disp: None,
+            based_disp: None,
             mem_size: 0,
             odd: false,
             is_push: false,
@@ -242,6 +246,13 @@ pub struct Decoded {
     /// `switch` на x64, и `disp` — её RVA. Само по себе число адресом не
     /// является; кто знает базу — тот и решает.
     pub indexed_disp: Option<u64>,
+    /// Смещение операнда памяти с базовым регистром (не `rip`, не
+    /// `fs:`/`gs:`, не `lea`): `[eax+6322DAC4h]`, `[esi+ecx*2+X]`.
+    /// LST-4: так код читает таблицу данных по индексу, и
+    /// смещение — её начало, если это адрес внутри образа; `[ebp-8]`,
+    /// `[ecx+10h]` — поле, а не адрес, и это видно тому, у кого есть образ
+    /// (смещение вне секций). Здесь только число.
+    pub based_disp: Option<u64>,
     /// Инструкция, которой компилятор не выпускает: привилегированная,
     /// наследие 16-битных времён (`aaa`, `enter`, `les`, `push ds`…),
     /// недокументированный опкод `82`, два нулевых байта. Данные, попавшие
@@ -360,6 +371,7 @@ impl Disassembler {
                 value_ref: None,
                 mem_ref: None,
                 indexed_disp: None,
+                based_disp: None,
                 odd: false,
                 text: text.into(),
                 tokens: text_only(text),
@@ -379,6 +391,7 @@ impl Disassembler {
             value_ref: i.value_ref,
             mem_ref: i.mem_ref,
             indexed_disp: i.indexed_disp,
+            based_disp: i.based_disp,
             odd: i.odd,
             text,
             tokens,
@@ -443,7 +456,7 @@ impl Disassembler {
             (flow, target)
         };
 
-        let (value_ref, mem_ref, indexed_disp) = operand_refs(&insn);
+        let (value_ref, mem_ref, indexed_disp, based_disp) = operand_refs(&insn);
         let is_push = insn.mnemonic() == Mnemonic::Push
             && !insn.has_rep_prefix()
             && !insn.has_repne_prefix()
@@ -468,7 +481,8 @@ impl Disassembler {
             value_ref,
             mem_ref,
             indexed_disp,
-            mem_size: if mem_ref.is_some() {
+            based_disp,
+            mem_size: if mem_ref.is_some() || based_disp.is_some() {
                 u8::try_from(insn.memory_size().size()).unwrap_or(0)
             } else {
                 0
@@ -723,7 +737,7 @@ fn addresses_in_image(insn: &Instruction, bits: u32, in_image: &impl Fn(u64) -> 
 }
 
 /// Адреса, которые инструкция называет операндами: см. `Decoded::value_ref`,
-/// `Decoded::mem_ref` и `Decoded::indexed_disp`. Ветвления и вызовы сюда не
+/// `Decoded::mem_ref`, `Decoded::indexed_disp` и `Decoded::based_disp`. Ветвления и вызовы сюда не
 /// входят — у них `target`.
 ///
 /// Операнд с префиксом `fs:`/`gs:` адреса образа не называет: смещение
@@ -734,10 +748,11 @@ fn addresses_in_image(insn: &Instruction, bits: u32, in_image: &impl Fn(u64) -> 
 /// префикс, но только у операнда без базы и индекса, здесь — `fs`/`gs` у
 /// любой памяти; на коде компиляторов формы совпадают. Иначе `mem_ref = Some(0)` у
 /// пролога SEH отсеивал бы функцию, известную только по указателю.
-fn operand_refs(insn: &Instruction) -> (Option<u64>, Option<u64>, Option<u64>) {
+fn operand_refs(insn: &Instruction) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
     let mut value_ref = None;
     let mut mem_ref = None;
     let mut indexed_disp = None;
+    let mut based_disp = None;
     let segmented = matches!(insn.segment_prefix(), Register::FS | Register::GS);
     for i in 0..insn.op_count() {
         match insn.op_kind(i) {
@@ -761,15 +776,18 @@ fn operand_refs(insn: &Instruction) -> (Option<u64>, Option<u64>, Option<u64>) {
                     } else {
                         mem_ref = mem_ref.or(Some(addr));
                     }
-                } else if insn.memory_index() != Register::None
-                    && insn.memory_index_scale() == 4
-                    && insn.mnemonic() != Mnemonic::Lea
-                {
-                    indexed_disp = indexed_disp.or(Some(insn.memory_displacement64()));
+                } else if insn.mnemonic() != Mnemonic::Lea {
+                    let disp = insn.memory_displacement64();
+                    if insn.memory_index() != Register::None && insn.memory_index_scale() == 4 {
+                        indexed_disp = indexed_disp.or(Some(disp));
+                    }
+                    if disp != 0 {
+                        based_disp = based_disp.or(Some(disp));
+                    }
                 }
             }
             _ => {}
         }
     }
-    (value_ref, mem_ref, indexed_disp)
+    (value_ref, mem_ref, indexed_disp, based_disp)
 }

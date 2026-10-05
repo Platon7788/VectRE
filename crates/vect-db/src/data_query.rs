@@ -3,7 +3,8 @@
 //! [`function_data_refs`] — запрос по функции: каждый адрес образа, который
 //! инструкция её CFG берёт как значение (`push offset s`, `lea rcx, [g]`,
 //! `mov eax, 401000h`) или по которому обращается к памяти (`mov eax,
-//! [g]`, `call [iat]`, `jmp [table+ecx*4]`). Байты — через [`PageSource`],
+//! [g]`, `call [iat]`, `jmp [table+ecx*4]`) или начало таблицы данных,
+//! которую читает по индексу (`mov al, [eax+table]`, LST-4). Байты — через [`PageSource`],
 //! как у [`crate::listing`] и [`crate::direct_calls`]: после патча
 //! пересчитываются только тронутые функции. [`data_refs`] — свёртка по
 //! `functions` (как [`crate::call_graph`]), отсортированная по цели: листинг
@@ -58,6 +59,7 @@ pub fn function_data_refs<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db
     // каждую инструкцию (у дампа их 10^4–10^5).
     let index = crate::layout_query::section_index(db, img);
     let in_image = |a: u64| crate::layout_query::section_at(index, a).is_some();
+    let in_data = |a: u64| crate::layout_query::section_at(index, a).is_some_and(|s| !s.executable);
     let mut out = Vec::new();
     for (_, block) in graph.blocks() {
         let mut at = block.start;
@@ -75,6 +77,15 @@ pub fn function_data_refs<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db
                 && in_image(m)
             {
                 out.push(DataRef { to: m, from: at, kind: DataRefKind::Access, size: i.mem_size });
+            }
+            // LST-4: `[eax+6322DAC4h]` — чтение таблицы данных по индексу:
+            // смещение в секции данных — её начало (`byte_6322DAC4[eax]` у
+            // IDA). Только неисполняемая секция: там байты — данные
+            // наверняка; поле структуры (`[ecx+10h]`) в секции не лежит.
+            if let Some(b) = i.based_disp
+                && in_data(b)
+            {
+                out.push(DataRef { to: b, from: at, kind: DataRefKind::Access, size: i.mem_size });
             }
             let next = i.next_addr();
             if next <= at {

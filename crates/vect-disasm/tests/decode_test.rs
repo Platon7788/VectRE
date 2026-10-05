@@ -504,3 +504,34 @@ fn a_mov_with_an_address_sized_immediate_reports_it_whole() {
         [Field { offset: 2, size: 8, kind: FieldKind::Imm, value: 0x1_4000_2000 }]
     );
 }
+
+/// LST-4: смещение от базового регистра — `based_disp` (начало таблицы,
+/// если это адрес образа: `mov al,[eax+6322DAC4h]`) с шириной доступа;
+/// `lea`, `fs:` и `[eax]` без смещения — нет; абсолютный операнд — `mem_ref`.
+#[test]
+fn a_register_based_operand_reports_its_displacement_and_width() {
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    a.mov(al, byte_ptr(eax + 0x6322_DAC4)).expect("mov al,[eax+disp]");
+    let code = a.assemble(0x40_1000).expect("encodes");
+    let i = Disassembler::new(32).expect("valid bitness").decode_insn(&code, 0x40_1000);
+    assert_eq!((i.based_disp, i.mem_size, i.mem_ref), (Some(0x6322_DAC4), 1, None));
+
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    a.mov(ecx, dword_ptr(esi + ecx * 2 + 0x63_0000)).expect("mov ecx,[esi+ecx*2+disp]");
+    let code = a.assemble(0x40_1000).expect("encodes");
+    let d = Disassembler::new(32).expect("valid bitness").decode_at(&code, 0x40_1000);
+    assert_eq!(d.based_disp, Some(0x63_0000), "{}", d.text);
+
+    for build in [
+        |a: &mut CodeAssembler| a.lea(eax, dword_ptr(eax + 0x6322_DAC4)),
+        |a: &mut CodeAssembler| a.mov(eax, dword_ptr(eax + 0x10).fs()),
+        |a: &mut CodeAssembler| a.mov(eax, dword_ptr(eax)),
+        |a: &mut CodeAssembler| a.mov(eax, dword_ptr(0x40_4068)),
+    ] {
+        let mut a = CodeAssembler::new(32).expect("assembler");
+        build(&mut a).expect("encodes");
+        let code = a.assemble(0x40_1000).expect("encodes");
+        let d = Disassembler::new(32).expect("valid bitness").decode_at(&code, 0x40_1000);
+        assert_eq!(d.based_disp, None, "{}", d.text);
+    }
+}

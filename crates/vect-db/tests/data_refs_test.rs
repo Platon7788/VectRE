@@ -63,3 +63,29 @@ fn relocated_slots_in_data_become_data_to_data_references() {
         }
     }
 }
+
+#[path = "helpers/pe_fixture.rs"]
+mod pe_fixture;
+
+/// LST-4: `mov al,[eax+table]` — чтение таблицы по индексу: начало таблицы
+/// в секции данных — ссылка с шириной доступа (`byte_X`); то же смещение в
+/// исполняемой секции и поле `[ecx+10h]` — не ссылка.
+#[test]
+fn a_register_based_table_read_references_the_table_in_data() {
+    let base = pe_fixture::PREFERRED_BASE_32;
+    let data = (base + u64::from(pe_fixture::PDATA_RVA)) as u32;
+    let code_va = (base + u64::from(pe_fixture::TEXT_RVA) + 0x40) as u32;
+    let mut text = vec![0x8A, 0x80]; // mov al,[eax+data]
+    text.extend_from_slice(&data.to_le_bytes());
+    text.extend_from_slice(&[0x8B, 0x80]); // mov eax,[eax+code_va]
+    text.extend_from_slice(&code_va.to_le_bytes());
+    text.extend_from_slice(&[0x8B, 0x41, 0x10, 0xC3]); // mov eax,[ecx+10h]; ret
+    let file = pe_fixture::x86().with_text(text).build();
+    let (db, img) = vect_db::open(&file).unwrap();
+    let refs = data_refs(&db, img);
+    let to_data = refs.to(u64::from(data));
+    assert_eq!(to_data.len(), 1, "{:?}", refs.all());
+    assert_eq!((to_data[0].kind, to_data[0].size), (DataRefKind::Access, 1));
+    assert!(refs.to(u64::from(code_va)).is_empty(), "{:?}", refs.all());
+    assert!(refs.all().iter().all(|r| r.to != 0x10));
+}
