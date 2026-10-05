@@ -20,6 +20,8 @@ pub(super) fn forms_of(name: &str) -> Option<NameForms> {
             Ok(symbol) => symbol_forms(symbol).unwrap_or_else(|| text_forms(&full)),
             Err(_) => text_forms(&full),
         };
+        // LST-4: `std::` — typedef и аргументы по умолчанию, как у IDA.
+        let short = super::std_names::std_short(&short);
         return Some(NameForms { full, short, bare });
     }
     let full = crate::demangle(name)?;

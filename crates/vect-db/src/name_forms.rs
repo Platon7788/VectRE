@@ -12,6 +12,7 @@
 
 mod kind;
 mod short;
+mod std_names;
 #[cfg(test)]
 mod tests;
 mod text;

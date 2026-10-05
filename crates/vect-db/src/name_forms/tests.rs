@@ -221,3 +221,58 @@ fn symbol_class_tells_data_from_code() {
     assert!(!export_names_data(["??_7UBTQuery@@6B@", "??1UPolys@@UAE@XZ"]));
     assert!(!export_names_data(["intUCanvasexecDrawText"]));
 }
+
+/// LST-4: имена `std::` в короткой форме — как у IDA 9.2 на `Engine.dll`
+/// (ожидаемое — её `short`, байт в байт); полная форма — точная, как была.
+#[test]
+fn std_typedefs_in_the_short_form_match_ida() {
+    let cases = [
+        ("??_7?$basic_ios@_WU?$char_traits@_W@std@@@std@@6B@", "const std::wios::`vftable'"),
+        ("??_7?$basic_ios@DU?$char_traits@D@std@@@std@@6B@", "const std::ios::`vftable'"),
+        ("??_7?$basic_ostream@DU?$char_traits@D@std@@@std@@6B@", "const std::ostream::`vftable'"),
+        (
+            "??_7?$basic_istream@_WU?$char_traits@_W@std@@@std@@6B@",
+            "const std::wistream::`vftable'",
+        ),
+        ("??_7?$basic_ofstream@DU?$char_traits@D@std@@@std@@6B@", "const std::ofstream::`vftable'"),
+        (
+            "??_7?$basic_filebuf@_WU?$char_traits@_W@std@@@std@@6B@",
+            "const std::wfilebuf::`vftable'",
+        ),
+        (
+            "??_7?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@6B@",
+            "const std::wstreambuf::`vftable'",
+        ),
+        (
+            "??_7?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@6B@",
+            "const std::num_put<char,std::ostreambuf_iterator<char>>::`vftable'",
+        ),
+        (
+            "??_7?$money_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@6B@",
+            "const std::money_get<ushort,std::istreambuf_iterator<ushort>>::`vftable'",
+        ),
+        (
+            "??_R0?AV?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@@8",
+            "std::num_put<ushort,std::ostreambuf_iterator<ushort>> `RTTI Type Descriptor'",
+        ),
+        // Без правила — как было.
+        ("??_7?$_Mpunct@G@std@@6B@", "const std::_Mpunct<ushort>::`vftable'"),
+        (
+            "??_7?$codecvt@GDU_Mbstatet@@@std@@6B@",
+            "const std::codecvt<ushort,char,_Mbstatet>::`vftable'",
+        ),
+    ];
+    for (raw, ida) in cases {
+        assert_eq!(short(raw), ida, "{raw}");
+        let full = &name_forms(raw).unwrap().full;
+        assert_eq!(Some(full), crate::demangle(raw).as_ref(), "full stays exact");
+    }
+    // Строка: typedef только с `allocator` того же типа.
+    let f = "?f@@YAXABV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z";
+    assert_eq!(short(f), "f(std::string const &)");
+    let w = "?f@@YAXABV?$basic_string@_WU?$char_traits@_W@std@@V?$allocator@_W@2@@std@@@Z";
+    assert_eq!(short(w), "f(std::wstring const &)");
+    // `operator<<` и шаблон внутри не ломаются.
+    let op = "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@H@Z";
+    assert_eq!(short(op), "std::ostream::operator<<(int)");
+}
