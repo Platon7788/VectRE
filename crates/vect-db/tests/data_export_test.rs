@@ -46,12 +46,30 @@ fn a_data_symbol_export_does_not_start_a_function() {
     }
 }
 
-/// Неискажённое имя ничего не доказывает: такой экспорт в коде сеется, как
-/// раньше (`intUCanvasexecDrawText` у UE2 — данные, но по имени не видно).
+/// Неискажённое имя ничего не доказывает: такой экспорт в коде сеется с
+/// проверкой кода, как слот указателя (`intUCanvasexecDrawText` у UE2 —
+/// переменная в исполняемой секции дампа, `_ctype` msvcrt x86): код — да,
+/// байты, которые кодом не выглядят, — нет.
 #[test]
-fn an_unmangled_export_in_code_still_seeds() {
+fn an_unmangled_export_in_code_is_seeded_after_a_code_check() {
     let file = fixture("kTable");
     let (db, img) = vect_db::open(&file).expect("open fixture");
     let text = img.parsed(&db).base() + u64::from(pe_fixture::TEXT_RVA);
-    assert!(functions(&db, img).contains(&(text + 0x10)));
+    assert!(functions(&db, img).contains(&(text + 0x10)), "code passes");
+
+    // Нули на месте «функции» — данные (`add [eax],al` — не код компилятора).
+    let mut code = vec![0xC3; 0x10];
+    code.extend_from_slice(&[0; 0x10]);
+    code.extend_from_slice(&[0x55, 0x8B, 0xEC, 0x5D, 0xC3]);
+    let file = pe_fixture::x86()
+        .with_text(code)
+        .with_exports(vec![
+            pe_fixture::Export { name: "_ctype", rva: pe_fixture::TEXT_RVA + 0x10 },
+            pe_fixture::Export { name: "Real", rva: pe_fixture::TEXT_RVA + 0x20 },
+        ])
+        .build();
+    let (db, img) = vect_db::open(&file).expect("open fixture");
+    let found = functions(&db, img);
+    assert!(!found.contains(&(text + 0x10)), "zeros are data: {found:x?}");
+    assert!(found.contains(&(text + 0x20)), "{found:x?}");
 }
