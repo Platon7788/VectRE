@@ -12,9 +12,10 @@ fn tool_strip_chips_sit_centred_in_the_strip_and_their_labels_in_the_chips() {
     let ctx = shell_ctx();
     let _ = tool_strip_geometry(&mut app, &ctx);
     let (strip, chips, inks) = tool_strip_geometry(&mut app, &ctx);
-    // 2 стрелки + 9 текстовых + пауза, «Запустить автоанализ» (UIFIX-1:
-    // у `shell_app` он ещё не запускался), сохранить, перечитать, поиск.
-    assert_eq!(chips.len(), 16, "chips: {chips:?}");
+    // 2 стрелки + 10 текстовых (LST-4: «Диагностики») + пауза, «Запустить
+    // автоанализ» (UIFIX-1: у `shell_app` он ещё не запускался), сохранить,
+    // перечитать, поиск.
+    assert_eq!(chips.len(), 17, "chips: {chips:?}");
     for chip in &chips {
         let (top, bottom) = (chip.top() - strip.top(), strip.bottom() - chip.bottom());
         assert!((top - bottom).abs() <= 0.5, "chip {chip:?} in {strip:?}: {top} vs {bottom}");
@@ -29,6 +30,7 @@ fn tool_strip_chips_sit_centred_in_the_strip_and_their_labels_in_the_chips() {
         "Экспорты",
         "Локальные типы",
         "Строки",
+        "Диагностики",
         "Отладка",
         "Запустить автоанализ",
     ];
@@ -49,7 +51,7 @@ fn tool_strip_chips_sit_centred_in_the_strip_and_their_labels_in_the_chips() {
     for l in labels {
         assert!(inks.iter().any(|(t, _)| t == l), "{l:?} painted: {inks:?}");
     }
-    assert_eq!(seen, 16, "one label per chip: {inks:?}");
+    assert_eq!(seen, 17, "one label per chip: {inks:?}");
     // Одна базовая линия у всех подписей-текстов.
     let baselines: Vec<f32> = inks
         .iter()

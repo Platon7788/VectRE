@@ -3,7 +3,8 @@
 //! [`function_data_refs`] — запрос по функции: каждый адрес образа, который
 //! инструкция её CFG берёт как значение (`push offset s`, `lea rcx, [g]`,
 //! `mov eax, 401000h`) или по которому обращается к памяти (`mov eax,
-//! [g]`, `call [iat]`, `jmp [table+ecx*4]`). Байты — через [`PageSource`],
+//! [g]`, `call [iat]`, `jmp [table+ecx*4]`) или начало таблицы данных,
+//! которую читает по индексу (`mov al, [eax+table]`, LST-4). Байты — через [`PageSource`],
 //! как у [`crate::listing`] и [`crate::direct_calls`]: после патча
 //! пересчитываются только тронутые функции. [`data_refs`] — свёртка по
 //! `functions` (как [`crate::call_graph`]), отсортированная по цели: листинг
@@ -48,8 +49,28 @@ pub struct DataRef {
 /// Ссылки функции `f` на адреса внутри секций образа — по `(to, from)`,
 /// без дублей. Цель перехода/вызова сюда не входит (это граф вызовов и
 /// CFG); `push` адреса функции — входит: это значение, а не переход.
+pub fn function_data_refs<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> &'db Vec<DataRef> {
+    &function_refs(db, img, f).refs
+}
+
+/// Ссылки функции и её чтения таблиц в исполняемой секции (см.
+/// [`FunctionRefs::code_tables`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct FunctionRefs {
+    refs: Vec<DataRef>,
+    /// LST-4: `[reg+X]`, где `X` — в исполняемой секции: таблица ли там,
+    /// решает [`data_refs`], которому видны все функции, — если `X` не в
+    /// коде ни одной из них (дамп `Engine.dll`: код и данные слиты в одну
+    /// исполняемую `.ncg0`; таблицы индексов `switch` MSVC — в `.text`).
+    code_tables: Vec<DataRef>,
+}
+
 #[salsa::tracked(returns(ref))]
-pub fn function_data_refs<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Vec<DataRef> {
+fn function_refs<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> FunctionRefs {
     let image = img.parsed(db);
     let dis = disassembler(image.bits());
     let src = PageSource::new(db, img);
@@ -58,7 +79,9 @@ pub fn function_data_refs<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db
     // каждую инструкцию (у дампа их 10^4–10^5).
     let index = crate::layout_query::section_index(db, img);
     let in_image = |a: u64| crate::layout_query::section_at(index, a).is_some();
+    let section = |a: u64| crate::layout_query::section_at(index, a);
     let mut out = Vec::new();
+    let mut code_tables = Vec::new();
     for (_, block) in graph.blocks() {
         let mut at = block.start;
         while at < block.end {
@@ -76,6 +99,17 @@ pub fn function_data_refs<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db
             {
                 out.push(DataRef { to: m, from: at, kind: DataRefKind::Access, size: i.mem_size });
             }
+            // LST-4: `[eax+6322DAC4h]` — чтение таблицы данных по индексу:
+            // смещение внутри образа — её начало (`byte_6322DAC4[eax]` у
+            // IDA); поле структуры (`[ecx+10h]`) в секции не лежит. В
+            // неисполняемой секции байты — данные наверняка; в исполняемой —
+            // если не код (решает `data_refs`).
+            if let Some(b) = i.based_disp
+                && let Some(s) = section(b)
+            {
+                let r = DataRef { to: b, from: at, kind: DataRefKind::Access, size: i.mem_size };
+                if s.executable { code_tables.push(r) } else { out.push(r) }
+            }
             let next = i.next_addr();
             if next <= at {
                 break;
@@ -85,7 +119,7 @@ pub fn function_data_refs<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db
     }
     out.sort_unstable();
     out.dedup();
-    out
+    FunctionRefs { refs: out, code_tables }
 }
 
 /// Все ссылки кода образа на данные, по `(to, from)`.
@@ -145,8 +179,33 @@ impl DataRefs {
 pub fn data_refs(db: &dyn Db, img: ImageInput) -> DataRefs {
     let funcs = functions(db, img);
     let mut refs = Vec::new();
+    let mut tables = Vec::new();
+    let mut code: Vec<(u64, u64)> = Vec::new();
     for &f in funcs {
-        refs.extend_from_slice(function_data_refs(db, img, Function::new(db, f)));
+        let f = Function::new(db, f);
+        let r = function_refs(db, img, f);
+        refs.extend_from_slice(&r.refs);
+        if !r.code_tables.is_empty() {
+            tables.extend_from_slice(&r.code_tables);
+        }
+        code.extend(cfg(db, img, f).blocks().map(|(_, b)| (b.start, b.end)));
+    }
+    // LST-4: таблица в исполняемой секции — если её начало не в блоке ни
+    // одной найденной функции.
+    if !tables.is_empty() {
+        code.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(code.len());
+        for (s, e) in code {
+            match merged.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        let in_code = |a: u64| {
+            let i = merged.partition_point(|&(s, _)| s <= a);
+            i > 0 && a < merged[i - 1].1
+        };
+        refs.extend(tables.into_iter().filter(|r| !in_code(r.to)));
     }
     refs.extend(crate::layout_query::fallback_pointer_refs(
         db,

@@ -150,6 +150,8 @@ pub struct ViewState {
     /// листинга и переход по `mod!name` к экспорту другой вкладки по любому
     /// имени слота (F14).
     data_names: BTreeMap<u64, std::sync::Arc<crate::listing_source::DataNames>>,
+    /// LST-4: диагностики образа группами (`Msg::Diagnostics`).
+    diagnostics: BTreeMap<u64, Result<std::sync::Arc<[vect_db::DiagGroup]>, String>>,
     images: Vec<ImageTab>,
     current_tab: Option<u64>,
     functions: BTreeMap<u64, LoadState<Vec<FunctionRow>>>,

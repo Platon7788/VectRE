@@ -209,6 +209,9 @@ impl App {
                 ) {
                     self.open_strings_window();
                 }
+                // LST-4: окно диагностик текущего образца; число строк и тон
+                // худшего уровня — на чипе.
+                self.diagnostics_chip(ui, enabled);
                 // Debug: активен только для минидампа (DumpMeta есть).
                 // Для PE chip приглушён — эти поля пустые.
                 let debug_enabled = enabled

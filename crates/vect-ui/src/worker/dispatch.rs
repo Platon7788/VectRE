@@ -279,6 +279,7 @@ fn retry_copy(job: &Job) -> Option<(u64, Job)> {
             names: Arc::clone(names),
         },
         Job::DataNames { image_id } => Job::DataNames { image_id: *image_id },
+        Job::Diagnostics { image_id } => Job::Diagnostics { image_id: *image_id },
         Job::LoadStrings { image_id } => Job::LoadStrings { image_id: *image_id },
         Job::StringXrefs { image_id, functions_version } => {
             Job::StringXrefs { image_id: *image_id, functions_version: *functions_version }
@@ -291,6 +292,7 @@ fn retry_copy(job: &Job) -> Option<(u64, Job)> {
         | Job::Xrefs { image_id, .. }
         | Job::Search { image_id, .. }
         | Job::DataNames { image_id }
+        | Job::Diagnostics { image_id }
         | Job::LoadStrings { image_id }
         | Job::StringXrefs { image_id, .. } => *image_id,
         _ => return None,
@@ -322,6 +324,7 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
         Job::LoadStrings { .. } => zone!("job::load_strings", category = "job"),
         Job::StringXrefs { .. } => zone!("job::string_xrefs", category = "job"),
         Job::DataNames { .. } => zone!("job::data_names", category = "job"),
+        Job::Diagnostics { .. } => zone!("job::diagnostics", category = "job"),
         Job::RenameFunction { .. } => zone!("job::rename", category = "job"),
         Job::SetComment { .. } => zone!("job::comment", category = "job"),
         Job::MakeFunction { .. } => zone!("job::make_function", category = "job"),
@@ -382,6 +385,7 @@ fn try_cancellable(
 pub(super) enum PanicFallback {
     ImageClosed { image_id: u64 },
     DataNames { image_id: u64 },
+    Diagnostics { image_id: u64 },
     ListingChunkFailed { image_id: u64, key: u64 },
     Xrefs { image_id: u64, addr: u64, names_version: u64 },
     Renamed { image_id: u64, rva: u64, ticket: u64 },
@@ -435,6 +439,7 @@ pub(super) fn panic_fallback(job: &Job) -> PanicFallback {
             functions_version: *functions_version,
         },
         Job::DataNames { image_id } => PanicFallback::DataNames { image_id: *image_id },
+        Job::Diagnostics { image_id } => PanicFallback::Diagnostics { image_id: *image_id },
         Job::ListingChunk { image_id, key, .. } => {
             PanicFallback::ListingChunkFailed { image_id: *image_id, key: *key }
         }
@@ -470,6 +475,7 @@ impl PanicFallback {
                 tracing::warn!(image_id, %err, "data names not computed");
                 Msg::DataNames { image_id, names: Arc::default() }
             }
+            Self::Diagnostics { image_id } => Msg::Diagnostics { image_id, groups: Err(err) },
             Self::ListingChunkFailed { image_id, key } => {
                 Msg::ListingChunkFailed { image_id, key, err }
             }

@@ -405,6 +405,8 @@ fn a_short_address_the_decoder_knows_is_a_reference_in_a_low_base_image() {
     );
     // push 401480h
     assert_eq!(link(&[0x68, 0x80, 0x14, 0x40, 0x00]), Some(LinkTarget::Address(0x40_1480)));
+    // LST-4: mov al,[eax+404068h] — начало таблицы, ссылка.
+    assert_eq!(link(&[0x8A, 0x80, 0x68, 0x40, 0x40, 0x00]), Some(LinkTarget::Address(0x40_4068)));
     // push 3, mov eax,[ebx+8], mov eax,500000h (вне секций) — числа.
     assert_eq!(link(&[0x6A, 0x03]), None);
     assert_eq!(link(&[0x8B, 0x43, 0x08]), None);

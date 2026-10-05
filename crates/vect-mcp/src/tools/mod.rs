@@ -25,6 +25,7 @@
 pub mod args;
 mod bytes;
 pub mod cursor;
+pub mod diagnostics;
 pub mod gui;
 pub mod heaps;
 
@@ -65,8 +66,10 @@ use args::{
     RetOut, SearchArgs, SearchHitOut, SearchOut, SectionOut, SectionsOut, SetCommentArgs,
     SetCommentOut, SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut,
     SsaOut, StringOut, StringsArgs, StringsOut, StructureOut, TypesOut, VirOut, XrefOut, XrefsOut,
+    sections_of,
 };
 use bytes::{bytes_at, hex_or_hole, missing_spans};
+use cursor::scope_of;
 
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
 /// без `limit`.
@@ -318,12 +321,6 @@ fn page_limit(limit: Option<usize>) -> Result<usize, McpError> {
         Some(n) if n > MAX_LIMIT => Err(invalid(cursor::CursorError::LimitTooLarge { got: n })),
         Some(n) => Ok(n),
     }
-}
-
-/// Область курсора ([`cursor::Cursor::scope`]): инструмент, образ и
-/// аргументы, от которых зависит список.
-fn scope_of(tool: &str, image: &str, args: &str) -> String {
-    if args.is_empty() { format!("{tool}/{image}") } else { format!("{tool}/{image}/{args}") }
 }
 
 /// Шаблон в каноническом виде (`48 8b ?? 05`): `"48 8B  ??\t05"` — тот же
@@ -2139,20 +2136,6 @@ pub(crate) fn sections_text(path: &str, sections: &[SectionOut]) -> String {
         );
     }
     text
-}
-
-/// Секции образа как структура ответа.
-pub(crate) fn sections_of(image: &vect_image::Image) -> Vec<SectionOut> {
-    image
-        .sections()
-        .iter()
-        .map(|s| SectionOut {
-            name: s.name.clone(),
-            start: s.start,
-            end: s.end,
-            executable: s.executable,
-        })
-        .collect()
 }
 
 #[cfg(test)]

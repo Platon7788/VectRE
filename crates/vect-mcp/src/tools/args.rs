@@ -284,6 +284,20 @@ pub struct Opened {
     pub warning: Option<String>,
 }
 
+/// Секции образа как структура ответа.
+pub(crate) fn sections_of(image: &vect_image::Image) -> Vec<SectionOut> {
+    image
+        .sections()
+        .iter()
+        .map(|s| SectionOut {
+            name: s.name.clone(),
+            start: s.start,
+            end: s.end,
+            executable: s.executable,
+        })
+        .collect()
+}
+
 /// Ответ `close`: какой образ закрыт.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Closed {

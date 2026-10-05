@@ -16,7 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::VectServer;
 use crate::tools::args::ImageInfo;
-use crate::tools::{image_line, sections_of, sections_text};
+use crate::tools::args::sections_of;
+use crate::tools::{image_line, sections_text};
 use crate::workspace::Workspace;
 
 /// Схема URI ресурсов.

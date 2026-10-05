@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use super::export::OpKind;
-use super::listing::canon;
+use super::listing::{canon, var_shift};
 use super::names::family;
 use super::ours::{frame_words, shape};
 use super::report::{Classes, Example, Side};
@@ -194,4 +194,16 @@ fn flags_parse_and_the_binary_is_required() {
     assert!(parse_args(&s(&["a.exe", "b.exe"])).is_err());
     assert!(parse_args(&s(&["a.exe", "--limit"])).is_err());
     assert!(parse_args(&s(&["a.exe", "--listing", "l", "--no-names"])).is_err());
+}
+
+/// LST-4: сдвиг `var_N` у операнда — один на все пары; `arg_N` и разное
+/// число имён — не сдвиг.
+#[test]
+fn var_shift_is_one_offset_for_all_pairs() {
+    let v = |w: &[&str]| w.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(var_shift(&v(&["var_10"]), &v(&["var_38"])), Some(0x28));
+    assert_eq!(var_shift(&v(&["var_10", "var_40"]), &v(&["var_38", "var_68"])), Some(0x28));
+    assert_eq!(var_shift(&v(&["var_10", "var_40"]), &v(&["var_38", "var_60"])), None);
+    assert_eq!(var_shift(&v(&["arg_8"]), &v(&["arg_10"])), None);
+    assert_eq!(var_shift(&v(&["var_10"]), &v(&[])), None);
 }

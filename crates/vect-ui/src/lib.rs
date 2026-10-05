@@ -25,6 +25,7 @@ mod console_mcp;
 mod data_items;
 mod debug_pane;
 mod diag;
+mod diagnostics_window;
 mod dialogs;
 mod event_loop;
 mod gpu;

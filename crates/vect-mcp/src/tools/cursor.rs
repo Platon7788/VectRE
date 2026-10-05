@@ -147,6 +147,12 @@ pub fn page<T: Clone>(
     Ok((items[offset..end].to_vec(), next))
 }
 
+/// Область курсора ([`cursor::Cursor::scope`]): инструмент, образ и
+/// аргументы, от которых зависит список.
+pub(super) fn scope_of(tool: &str, image: &str, args: &str) -> String {
+    if args.is_empty() { format!("{tool}/{image}") } else { format!("{tool}/{image}/{args}") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -28,7 +28,7 @@ use vect_disasm::{Disassembler, Flow, Insn};
 use vect_ir::{Cfg, ImageHashMap, OpCode, Space, SsaFunc};
 use vect_lift::x86::X86Lifter;
 
-use crate::{Db, ImageInput, PageSource};
+use crate::{Db, ImageInput, PageSource, SymbolClass, export_names_data, symbol_class};
 
 /// Функция — интернированный адрес входа: два `Function::new` с одним
 /// `entry` дают одну и ту же ручку, и запросы по ней делят один кэш.
@@ -169,7 +169,26 @@ impl SeedSets {
 /// [`function_bounds`], дешевле обхода на порядки).
 pub(crate) fn seed_sets(db: &dyn Db, img: ImageInput) -> SeedSets {
     let image = img.parsed(db);
-    let exports: Vec<u64> = image.exports_slice().iter().map(|e| e.addr).collect();
+    // LST-4: экспорт символа данных (vftable `??_7…@@6B@`, RTTI, переменная
+    // `?…@@3…`) — не начало функции, даже в исполняемой секции (у дампа
+    // `Engine.dll` — 1 144 ложные функции); имя остаётся меткой данных.
+    // Решают все имена слота: хоть одно — код, и слот сеется.
+    let exports: Vec<u64> = image
+        .exports_slice()
+        .iter()
+        .filter(|e| !export_names_data(e.names()))
+        .map(|e| e.addr)
+        .collect();
+    // LST-4: экспорт, чьё имя ничего не доказывает (не искажено: `DllMain`,
+    // `intUCanvasexecDrawText` UE2 — переменная), — семя с проверкой кода,
+    // как слот указателя, если начала не назвал и другой источник. Имя
+    // искажённое функции (`?f@@YAXXZ`) — доверенное, как прежде.
+    let unproven: Vec<u64> = image
+        .exports_slice()
+        .iter()
+        .filter(|e| e.names().all(|n| symbol_class(n) == SymbolClass::Unknown))
+        .map(|e| e.addr)
+        .collect();
     let entry = image.entry_point();
     // C3: семена из таблиц загрузчика. `GuardCFFunctionTable` перечисляет
     // все функции с взятым адресом (обычно 600–1000 записей на средний
@@ -209,10 +228,11 @@ pub(crate) fn seed_sets(db: &dyn Db, img: ImageInput) -> SeedSets {
         loader_seeds().filter(|s| s.kind.needs_code_check()).map(|s| s.addr).collect();
     let mut sets = SeedSets { exports, entry, loader, pointers, pdata, user, checked: Vec::new() };
     let mut checked = sets.pointers.clone();
+    checked.extend(unproven);
     if !checked.is_empty() {
         // `seed_entries` без дублей по адресу, так что адрес семени-эвристики
         // встречается в доверенных семенах ещё раз, только если его назвал
-        // доверенный источник (экспорт, вход, `.pdata`, пользователь).
+        // другой источник (экспорт, вход, `.pdata`, загрузчик, пользователь).
         checked.sort_unstable();
         let mut hits: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
         for a in sets.trusted().iter().filter(|a| checked.binary_search(a).is_ok()) {

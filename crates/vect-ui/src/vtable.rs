@@ -264,6 +264,9 @@ pub struct ImageTables {
     /// прокрутка, выделение, порядок показа. Своё у каждой вкладки;
     /// закрытие вкладки отпускает его вместе с этими таблицами.
     pub strings: crate::strings_window::StringsWindow,
+    /// LST-4: окно «Диагностики» образца — открыто ли, фильтр, сортировка,
+    /// раскрытые группы. Своё у каждой вкладки, как окно строк.
+    pub diagnostics: crate::diagnostics_window::DiagnosticsWindow,
     /// Дерево Импортов: арена `egui-vtree` (DLL→импорт) + `TreeState` +
     /// множество свёрнутых библиотек по имени, чтобы экспанды переживали
     /// смену фильтра/сортировки. `imports: TableState` больше не хранит
@@ -366,6 +369,7 @@ impl Default for ImageTables {
             exports: sorted_by(EXP_COL_NAME),
             types: sorted_by(TYPE_COL_NAME),
             strings: crate::strings_window::StringsWindow::default(),
+            diagnostics: crate::diagnostics_window::DiagnosticsWindow::default(),
             imports_tree: ImportsTree::default(),
             synced_pos: None,
             synced_rva: None,

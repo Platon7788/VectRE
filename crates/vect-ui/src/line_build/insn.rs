@@ -94,6 +94,16 @@ fn operand(b: &mut LineBuilder<'_>, t: &Tok, d: &Decoded, ctx: &NameCtx<'_>) {
             {
                 address(b, &t.text, v, ctx)
             }
+            // LST-4: смещение от регистра — адрес, только если лежит в секции
+            // (начало таблицы, `[eax+404068h]`) и не в коде; `[rsp+28h]` —
+            // смещение кадра, и имя, совпавшее с числом, ему не даётся.
+            Some(v)
+                if d.based_disp == Some(v)
+                    && ctx.in_sections(v)
+                    && !ctx.data.is_some_and(|data| data.is_code(v)) =>
+            {
+                address(b, &t.text, v, ctx)
+            }
             Some(v) if d.target == Some(v) => address(b, &t.text, v, ctx),
             _ => {
                 b.immediate(&t.text);

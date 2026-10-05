@@ -143,6 +143,7 @@ impl ViewState {
     pub fn forget_image(&mut self, image_id: u64) {
         self.functions.remove(&image_id);
         self.data_names.remove(&image_id);
+        self.diagnostics.remove(&image_id);
         self.current_rva.remove(&image_id);
         let lo = (image_id, 0u64);
         let hi = (image_id, u64::MAX);

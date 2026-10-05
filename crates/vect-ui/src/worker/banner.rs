@@ -103,28 +103,64 @@ fn build_banner_lines(slot: &Opened) -> Vec<Line> {
     // F26: у дампа — и заметки обхода релокаций его модулей (лениво, в
     // `pointer_relocations`, который чанк уже спросил раньше баннера). При
     // открытии их ещё нет, и тост открытия их не видел — в консоль здесь.
+    // LST-4: в консоль — одна строка о том, что добавил обход (группами).
     let diags = vect_db::image_diagnostics(&slot.db, slot.img);
-    for d in &diags[parsed.diagnostics().len().min(diags.len())..] {
-        tracing::warn!(image = %slot.path, "{d}");
+    let late = &diags[parsed.diagnostics().len().min(diags.len())..];
+    if !late.is_empty() {
+        log_diagnostics(&slot.path, &vect_db::group_diagnostics(late));
     }
-    if diags.is_empty() {
-        texts.push("Diagnostics     : (none)".to_string());
-    } else {
-        texts.push(format!("Diagnostics     : {} entries", diags.len()));
-        // Длинные диагностики режет `header_meta_wrapped` на этапе
-        // сборки (widget-wrap выключен, см. `listing_pane::config`):
-        // каждый кусок — своя `LineKind::Comment` с общим адресом,
-        // продолжения — с двухпробельным hanging-indent под `  · `.
-        for d in diags.iter().take(8) {
-            texts.push(format!("  · {}", d.trim_end()));
-        }
-        if diags.len() > 8 {
-            texts.push(format!("  · … {} more", diags.len() - 8));
-        }
-    }
+    banner_diagnostics(&mut texts, vect_db::image_diagnostic_groups(&slot.db, slot.img));
     texts.push(String::new());
 
     texts.into_iter().flat_map(|t| line_build::header_meta_wrapped(first, seg, &t)).collect()
+}
+
+/// Сколько групп диагностик баннер пишет, прежде чем отослать к окну.
+const BANNER_GROUPS: usize = 8;
+
+/// LST-4: диагностики в баннере — группами (`PE1011 ×10 (image load):
+/// .text, .rdata, … — смысл`), уровень в начале строки; полный список —
+/// окно «Диагностики» (чип на панели инструментов).
+///
+/// Длинные строки режет `header_meta_wrapped` на этапе сборки (widget-wrap
+/// выключен, см. `listing_pane::config`): каждый кусок — своя
+/// `LineKind::Comment` с общим адресом, продолжения — с hanging-indent.
+pub(super) fn banner_diagnostics(texts: &mut Vec<String>, groups: &[vect_db::DiagGroup]) {
+    if groups.is_empty() {
+        texts.push("Diagnostics     : (none)".to_string());
+        return;
+    }
+    let counts = vect_db::diagnostic_counts(groups);
+    texts.push(format!("Diagnostics     : {}", counts.text()));
+    for g in groups.iter().take(BANNER_GROUPS) {
+        texts.push(format!("  · [{}] {}", g.level.key(), g.summary().trim_end()));
+    }
+    if groups.len() > BANNER_GROUPS {
+        texts.push(format!(
+            "  · … {} more group(s) — toolbar «Diagnostics» window",
+            groups.len() - BANNER_GROUPS
+        ));
+    } else if groups.iter().any(|g| g.count() > 1) {
+        texts.push("  · full list — toolbar «Diagnostics» window".to_string());
+    }
+}
+
+/// LST-4: одна строка консоли о диагностиках образа — счёт по уровням и
+/// группам (не строка на заметку: `PE1011` на каждую секцию топил консоль).
+/// Уровень строки — худший из групп: warn/error — тост (образ открыт, но не
+/// как лежит), одни послабления загрузчика — info.
+pub(crate) fn log_diagnostics(image: &str, groups: &[vect_db::DiagGroup]) {
+    let counts = vect_db::diagnostic_counts(groups);
+    let Some(worst) = counts.worst() else { return };
+    // Худшая группа — образцом, чтобы тост говорил, что не так.
+    let first = groups.first().map(vect_db::DiagGroup::summary).unwrap_or_default();
+    let text = format!("diagnostics: {} — {first} (toolbar «Diagnostics»)", counts.text());
+    match worst {
+        vect_db::DiagLevel::Info => tracing::info!(image = %image, "{text}"),
+        vect_db::DiagLevel::Warn | vect_db::DiagLevel::Error => {
+            tracing::warn!(image = %image, "{text}");
+        }
+    }
 }
 
 /// Строки баннера для минидампа поверх PE-полей: `CommentStreamA` /
@@ -307,4 +343,35 @@ fn unix_to_ymd_hms(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
     let m_out = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let y_out = (y + i64::from(m_out <= 2)) as u32;
     (y_out, m_out, d, h, m, s)
+}
+
+#[cfg(test)]
+mod tests {
+    /// LST-4: баннер — строка счёта и строка на группу (не на заметку);
+    /// групп больше восьми — отсылка к окну.
+    #[test]
+    fn the_banner_lists_groups_not_lines() {
+        let mut lines: Vec<String> = (0..10)
+            .map(|i| format!("image load: PE1011: section `.s{i}` declares SizeOfRawData 0x10"))
+            .collect();
+        lines.push("export directory: PE0016: read from a truncated tail".to_owned());
+        let groups = vect_db::group_diagnostics(&lines);
+        let mut texts = Vec::new();
+        super::banner_diagnostics(&mut texts, &groups);
+        assert_eq!(texts[0], "Diagnostics     : 11 in 2 group(s): 1 warn, 10 info");
+        assert!(texts[1].starts_with("  · [warn] export directory: PE0016"), "{}", texts[1]);
+        assert!(texts[2].starts_with("  · [info] PE1011 ×10 (image load): .s0,"), "{}", texts[2]);
+        assert_eq!(texts.len(), 4, "{texts:#?}");
+        assert!(texts[3].contains("«Diagnostics» window"));
+
+        let many: Vec<String> = (0..12).map(|i| format!("x: PE10{i:02}: y")).collect();
+        let mut texts = Vec::new();
+        super::banner_diagnostics(&mut texts, &vect_db::group_diagnostics(&many));
+        assert_eq!(texts.len(), 1 + 8 + 1);
+        assert!(texts[9].contains("4 more group(s)"), "{}", texts[9]);
+
+        let mut texts = Vec::new();
+        super::banner_diagnostics(&mut texts, &[]);
+        assert_eq!(texts, ["Diagnostics     : (none)"]);
+    }
 }

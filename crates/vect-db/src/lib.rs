@@ -123,6 +123,7 @@ mod cancel;
 mod census_query;
 mod data_query;
 mod decomp_query;
+mod diag_groups;
 mod facts_query;
 mod find;
 mod fingerprint_query;
@@ -153,6 +154,10 @@ pub use decomp_query::{
     FrameFacts, abi_of, callee_reads, caller_sites, cap_cycle, decompile, decompile_with_names,
     frame, frame_facts, high, signature, structure, types,
 };
+pub use diag_groups::{
+    DiagCounts, DiagGroup, DiagLevel, diagnostic_counts, diagnostic_level, group_diagnostics,
+    image_diagnostic_groups,
+};
 pub use facts_query::{discovery_facts, function_map};
 pub use find::{FindScan, MAX_FIND_HITS, Pattern, PatternError, find_bytes, find_bytes_scan};
 pub use fingerprint_query::{FunctionFingerprint, fingerprints};
@@ -169,7 +174,8 @@ pub use layout_query::{
 };
 pub use listing_query::{Insn, Listing, ListingBlock, listing, listing_in};
 pub use name_forms::{
-    NameDisplay, NameForms, any_form, c_name, looks_mangled, name_forms, shown_name,
+    NameDisplay, NameForms, SymbolClass, any_form, c_name, export_names_data, looks_mangled,
+    name_forms, shown_name, symbol_class,
 };
 pub use names_query::{
     RdexNames, export_names, fold_names, folded_function_name, import_slot_names, pdb_names,

@@ -46,6 +46,16 @@ pub struct StringsProbe {
     pub filter: String,
 }
 
+/// Окно «Диагностики» вкладки глазами теста (LST-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticsProbe {
+    /// Окно открыто.
+    pub open: bool,
+    /// Сводки групп (`DiagGroup::summary`), как пришли от воркера; `None` —
+    /// ещё не пришли, `Some(Err)` — воркер отказал.
+    pub groups: Option<Result<Vec<String>, String>>,
+}
+
 /// Состояние GUI-хоста глазами теста.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostState {
@@ -393,6 +403,24 @@ impl GuiHarness {
     pub fn set_strings_filter(&self, image_id: u64, text: &str) {
         let text = text.to_owned();
         self.run(move |app| app.harness_strings_filter(image_id, text));
+    }
+
+    /// Пользователь нажал «Диагностики» на панели инструментов; `false` —
+    /// нет вкладки образца.
+    pub fn click_diagnostics(&self) -> bool {
+        self.run(|app| app.open_diagnostics_window())
+    }
+
+    /// Окно «Диагностики» вкладки `image_id` (`None` — вкладки нет).
+    pub fn diagnostics(&self, image_id: u64) -> Option<DiagnosticsProbe> {
+        self.run(move |app| app.harness_diagnostics(image_id))
+    }
+
+    /// Ждать, пока воркер ответит группами диагностик вкладки.
+    pub fn wait_diagnostics(&self, image_id: u64, limit: Duration) -> Option<DiagnosticsProbe> {
+        self.wait(limit, move |app| {
+            app.harness_diagnostics(image_id).filter(|p| p.groups.is_some())
+        })
     }
 
     /// Настройки → MCP: включатель.
