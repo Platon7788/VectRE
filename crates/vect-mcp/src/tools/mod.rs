@@ -25,6 +25,7 @@
 pub mod args;
 mod bytes;
 pub mod cursor;
+pub mod diagnostics;
 pub mod gui;
 pub mod heaps;
 

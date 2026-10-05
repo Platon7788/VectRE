@@ -224,6 +224,7 @@ fn payload(tool: &str) -> Payload {
         "patch" => Fields(&["addr", "applied"]),
         "patches" => Fields(&["patches"]),
         "perf" => Fields(&["reports"]),
+        "diagnostics" => Fields(&["total", "info", "warn", "error", "groups"]),
         "heaps" => Fields(&[
             "heap_count",
             "block_count",
@@ -318,6 +319,17 @@ async fn dump_heaps(live: &Live, schemas: &Map<String, Value>, seen: &mut BTreeS
     checked(live, schemas, seen, "heaps", json!({ "image": image })).await;
     checked(live, schemas, seen, "heaps", json!({ "image": image, "list": "blocks" })).await;
     checked(live, schemas, seen, "heaps", json!({ "image": image, "addr": base })).await;
+    // LST-4: у дампа без нитей обход куч отказывает — диагностики не пусты,
+    // группа несёт свои строки как есть.
+    let d = checked(live, schemas, seen, "diagnostics", json!({ "image": image })).await;
+    let groups = d["groups"].as_array().unwrap();
+    assert!(d["total"].as_u64().unwrap() > 0 && !groups.is_empty(), "{d}");
+    let lines: u64 = groups.iter().map(|g| g["count"].as_u64().unwrap()).sum();
+    assert_eq!(lines, d["total"].as_u64().unwrap(), "{d}");
+    assert_eq!(
+        groups[0]["lines"].as_array().unwrap().len() as u64,
+        groups[0]["count"].as_u64().unwrap()
+    );
     call(live, "close", json!({ "image": image })).await;
 
     use vect_mcp::tools::heaps::*;
@@ -448,6 +460,7 @@ async fn exercise(
     checked(live, schemas, seen, "images", json!({})).await;
     checked(live, schemas, seen, "entry", img.clone()).await;
     checked(live, schemas, seen, "sections", img.clone()).await;
+    checked(live, schemas, seen, "diagnostics", img.clone()).await;
     checked(live, schemas, seen, "imports", img.clone()).await;
     checked(live, schemas, seen, "exports", img.clone()).await;
     checked(live, schemas, seen, "strings", json!({ "image": image, "limit": 5 })).await;
