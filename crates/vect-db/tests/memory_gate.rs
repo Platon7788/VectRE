@@ -278,7 +278,16 @@ fn click_pass(path: &Path, clicks: usize, evict: bool) -> Clicks {
     let end = private_mb();
     let ms_per_click = t.elapsed().as_secs_f64() * 1000.0 / (2 * n).max(1) as f64;
     let counts = print_memos(&mut db, 16);
-    let touched = counts.get("vir_low").copied().unwrap_or(0);
+    // Затронутые клики функции — те, чьи L1 остались в базе: до MEM-1a
+    // каждую поднимал `vir_low` (Low вызываемых для `stack_purge`, SSA
+    // вызывающих для сигнатуры), теперь L1 строит Low/SSA транзитно, и мемо
+    // `vir_low` есть только у кликнутых — счёт по `call_facts` /
+    // `stack_purge` (L1 на функцию).
+    let touched = ["vir_low", "call_facts", "stack_purge"]
+        .iter()
+        .filter_map(|q| counts.get(*q).copied())
+        .max()
+        .unwrap_or(0);
     drop(db);
     let released = private_mb();
     eprintln!(
@@ -315,6 +324,11 @@ fn click_pass(path: &Path, clicks: usize, evict: bool) -> Clicks {
 /// которые держат выжившие мелкие объекты после переходного пика клика.
 ///
 /// Проверяется: остаток на затронутую функцию — не больше
+/// MEM-1a («L1 не читает L2»): Low/SSA/кадры вызываемых и вызывающих
+/// строятся транзитно, мемо L2 остаются только у кликнутых — combase, 200
+/// кликов: остаток 273 → 83 МБ (30 → 10 КБ на затронутую функцию),
+/// тяжелейший клик +1218 → +39 МБ, самое долгое вытеснение 679 → 0,6 мс.
+///
 /// [`CLICK_KEPT_KB_PER_FN`] (без вытеснения — ~190 КБ, ворота падают:
 /// `decompile_clicks_report`); повторный проход по тем же функциям — не
 /// больше [`CLICK_SLACK_MB`] (вытеснение и пересчёт не копят память).
