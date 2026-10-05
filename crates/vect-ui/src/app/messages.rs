@@ -494,6 +494,11 @@ impl App {
             }
             // MEM-1b: чанки первого показа (без сигнатур и перекрёстков) —
             // пересобрать полными; как смена имён, но анализ не повторяется.
+            // MEM-1b: сторож памяти остановил задание — почему, тостом.
+            Msg::MemoryRefusal { text } => {
+                tracing::warn!("{text}");
+                self.toasts.push_warn(text);
+            }
             Msg::ImageFacts { image_id, ready } => {
                 if ready {
                     self.names_changed(image_id);
@@ -719,6 +724,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::ProjectOverlayFailed { .. }
         | Msg::ProjectImages { .. }
         | Msg::ProjectFileDone { .. }
-        | Msg::WorkerPanicked { .. } => None,
+        | Msg::WorkerPanicked { .. }
+        | Msg::MemoryRefusal { .. } => None,
     }
 }

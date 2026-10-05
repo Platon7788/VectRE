@@ -81,6 +81,41 @@ pub fn job_priority(job: &Job) -> JobPriority {
     }
 }
 
+/// Флаг отмены одного задания ([`JobInbox::cancel_flag`]): поднимают
+/// закрытие эпохи, остановка пула и сторож памяти (MEM-1b).
+pub(super) struct JobFlag<'a> {
+    inbox: Option<&'a JobInbox>,
+    epoch: u64,
+    flag: Arc<AtomicBool>,
+}
+
+impl JobFlag<'_> {
+    pub(super) fn flag(&self) -> &Arc<AtomicBool> {
+        &self.flag
+    }
+}
+
+impl std::ops::Deref for JobFlag<'_> {
+    type Target = AtomicBool;
+
+    fn deref(&self) -> &AtomicBool {
+        &self.flag
+    }
+}
+
+impl Drop for JobFlag<'_> {
+    fn drop(&mut self) {
+        let Some(inbox) = self.inbox else { return };
+        let mut flags = inbox.cancel_flags.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(list) = flags.get_mut(&self.epoch) {
+            list.retain(|f| !Arc::ptr_eq(f, &self.flag));
+            if list.is_empty() {
+                flags.remove(&self.epoch);
+            }
+        }
+    }
+}
+
 /// Задание в очереди вместе с эпохой вкладки, от имени которой оно
 /// послано (`0` — не образа / без эпохи). См. [`Opened::epoch`].
 type Queued = (u64, Job);
@@ -296,27 +331,32 @@ impl JobInbox {
                 || self.cancelled.lock().unwrap_or_else(PoisonError::into_inner).contains(&epoch))
     }
 
-    /// UI-C-14: флаг отмены discovery для заданий эпохи `epoch` — общий у
-    /// всех её заданий; уже поднят, если эпоха закрыта. `None` — задание без
-    /// эпохи (его не отменяют).
-    pub(super) fn cancel_flag(&self, epoch: u64) -> Option<Arc<AtomicBool>> {
+    /// UI-C-14: флаг отмены задания эпохи `epoch` — **свой у каждого
+    /// задания** (MEM-1b: сторож памяти останавливает одно задание, не
+    /// вкладку); закрытие эпохи поднимает флаги всех её заданий, флаг уже
+    /// поднят, если эпоха закрыта. `None` — задание без эпохи (его не
+    /// отменяют закрытием). Флаг снимается с учёта, когда [`JobFlag`]
+    /// уничтожен.
+    pub(super) fn cancel_flag(&self, epoch: u64) -> Option<JobFlag<'_>> {
         if epoch == 0 {
             return None;
         }
         let cancelled = self.cancelled.lock().unwrap_or_else(PoisonError::into_inner);
         if self.closed.load(Ordering::Relaxed) || cancelled.contains(&epoch) {
-            return Some(Arc::new(AtomicBool::new(true)));
+            return Some(JobFlag { inbox: None, epoch, flag: Arc::new(AtomicBool::new(true)) });
         }
+        let flag = Arc::new(AtomicBool::new(false));
         let mut flags = self.cancel_flags.lock().unwrap_or_else(PoisonError::into_inner);
-        Some(Arc::clone(flags.entry(epoch).or_insert_with(|| Arc::new(AtomicBool::new(false)))))
+        flags.entry(epoch).or_default().push(Arc::clone(&flag));
+        Some(JobFlag { inbox: Some(self), epoch, flag })
     }
 
-    /// Пометить эпоху закрытой и поднять её флаг отмены discovery.
+    /// Пометить эпоху закрытой и поднять флаги её заданий.
     pub(super) fn cancel_epoch(&self, epoch: u64) {
         let mut cancelled = self.cancelled.lock().unwrap_or_else(PoisonError::into_inner);
         cancelled.insert(epoch);
-        let flag = self.cancel_flags.lock().unwrap_or_else(PoisonError::into_inner).remove(&epoch);
-        if let Some(flag) = flag {
+        let flags = self.cancel_flags.lock().unwrap_or_else(PoisonError::into_inner).remove(&epoch);
+        for flag in flags.into_iter().flatten() {
             flag.store(true, Ordering::Relaxed);
         }
         drop(cancelled);
@@ -409,7 +449,7 @@ impl JobInbox {
             let _cancelled = self.cancelled.lock().unwrap_or_else(PoisonError::into_inner);
             self.closed.store(true, Ordering::Relaxed);
             let mut flags = self.cancel_flags.lock().unwrap_or_else(PoisonError::into_inner);
-            for (_, flag) in flags.drain() {
+            for flag in flags.drain().flat_map(|(_, f)| f) {
                 flag.store(true, Ordering::Relaxed);
             }
         }

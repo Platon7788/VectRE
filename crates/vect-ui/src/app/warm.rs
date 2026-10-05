@@ -112,9 +112,7 @@ impl App {
         let key = ListingDoc::chunk_key(addr);
         let first_show = self.docs.get(&image_id).and_then(|d| d.chunk_lines(key)).map(|lines| {
             lines.iter().any(|l| {
-                l.comment
-                    .as_ref()
-                    .is_some_and(|c| c.text.contains(crate::worker::FIRST_SHOW_NOTE))
+                l.comment.as_ref().is_some_and(|c| c.text.contains(crate::worker::FIRST_SHOW_NOTE))
             })
         });
         match first_show {

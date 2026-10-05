@@ -664,6 +664,7 @@ impl App {
         self.save_settings();
         self.flush_settings(true);
         let stopped = self.worker.shutdown(SHUTDOWN_WAIT);
+        memory::exit_clean();
         if !stopped {
             tracing::warn!("worker did not stop in {SHUTDOWN_WAIT:?}; exiting anyway");
         }
@@ -761,6 +762,7 @@ mod drop;
 mod hub;
 mod jobs;
 mod listing;
+mod memory;
 mod messages;
 mod panes;
 mod project_io;

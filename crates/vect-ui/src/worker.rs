@@ -22,6 +22,7 @@ mod facts;
 mod handle;
 #[cfg(test)]
 mod ida_listing;
+mod memory;
 mod name_views;
 #[cfg(test)]
 mod names_parity_test;
@@ -219,13 +220,14 @@ struct JobInbox {
     /// закрытой эпохи в карту не попадает). Эпохи уникальны за сессию,
     /// поэтому множество только растёт (u64 на закрытую вкладку).
     cancelled: prof_core::sync::Mutex<HashSet<u64>>,
-    /// UI-C-14: флаги отмены discovery живых эпох ([`JobInbox::cancel_flag`]).
+    /// UI-C-14: флаги отмены идущих заданий живых эпох — по флагу на
+    /// задание (MEM-1b, [`JobInbox::cancel_flag`]).
     /// `CloseImage` эпохи (и [`JobInbox::close`]) поднимает флаг и снимает
     /// его из карты — бегущий `functions` раскручивается с
     /// `salsa::Cancelled`, не дожидаясь конца обхода. Замок берётся только
     /// под замком `cancelled`: проверка «эпоха закрыта» и выдача флага
     /// атомарны относительно закрытия.
-    cancel_flags: prof_core::sync::Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    cancel_flags: prof_core::sync::Mutex<HashMap<u64, Vec<Arc<AtomicBool>>>>,
     /// MG-3: остановки идущих заданий агента (эпоха вкладки, номер,
     /// остановка): закрытие эпохи и остановка хоста гасят их — запрос salsa
     /// клона раскручивается, агент получает «слота нет» / «GUI закрывается».

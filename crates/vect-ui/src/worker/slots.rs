@@ -203,6 +203,14 @@ impl Slots {
         }
     }
 
+    /// Имя файла образа открытого слота (MEM-1b: корень задания для
+    /// сторожа памяти) — без клона базы.
+    pub(super) fn name_of(&self, image_id: u64) -> Option<String> {
+        let map = self.lock();
+        let path = &map.open.get(&image_id)?.path;
+        Some(vect_perf::image_name(std::path::Path::new(path)))
+    }
+
     /// Держит ли пул образ (в карте или в отлучке).
     #[cfg(test)]
     pub(super) fn contains(&self, image_id: u64) -> bool {

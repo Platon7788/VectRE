@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod memory;
 mod perf;
 mod prewarm;
 mod prof;
@@ -48,6 +49,13 @@ struct Cli {
     /// команды не меняется.
     #[arg(long, global = true)]
     perf: bool,
+    /// MEM-1b: потолок частной памяти процесса, ГиБ (сторож памяти + Job
+    /// Object Windows); без флага — меньшее из 60 % RAM и «RAM − 4 ГиБ»,
+    /// допустимо 2 ГиБ … 90 % RAM (выше умолчания — на ответственности
+    /// запустившего). Команда, остановленная сторожем, кончается ошибкой
+    /// `memory_ceiling: …`.
+    #[arg(long, global = true, value_name = "GIB")]
+    memory_ceiling: Option<u64>,
     #[command(subcommand)]
     command: Command,
 }
@@ -336,6 +344,7 @@ fn main() -> Result<()> {
     install_panic_hook();
     vect_perf::set_build_from_env!();
     let cli = Cli::parse();
+    let governor = memory::install(cli.memory_ceiling);
     // `--prof`: профайлер процесса с записью в файл; коллектор — фоновый:
     // без слива кольца потоков переполнились бы на первом же образе.
     let recording = cli.prof.as_deref().map(prof::Recording::start).transpose()?;
@@ -350,9 +359,10 @@ fn main() -> Result<()> {
     let outcome = std::thread::Builder::new()
         .name("vectre".into())
         .stack_size(vect_db::ANALYSIS_STACK)
-        .spawn(move || run(command))
+        .spawn(move || memory::run_governed(|| run(command)))
         .context("spawning the command thread")?
         .join();
+    governor.exit_clean();
     // После вывода команды и при ошибке тоже: отчёт об отказе открытия —
     // тоже отчёт.
     if let Some(perf) = perf {

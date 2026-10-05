@@ -266,7 +266,10 @@ impl ServerHandler for VectServer {
         let pending =
             self.journal_begin(journal::CallKind::Tool, &request.name, request.arguments.as_ref());
         let ct = context.ct.clone();
-        let (out, measured) = journal::measure_call(self.dispatch_tool(request, context)).await;
+        // MEM-1b: чтения вызова назовут инструмент сторожу памяти.
+        let tool = request.name.to_string();
+        let call = workspace::with_tool(tool, self.dispatch_tool(request, context));
+        let (out, measured) = journal::measure_call(call).await;
         if let Some(mut pending) = pending {
             pending.add_measured(measured);
             pending.finish_response(&out, ct.is_cancelled());

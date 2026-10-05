@@ -178,10 +178,20 @@ pub(super) fn run_one(
         // повторяется один раз (модуль `slots`, барьер записи). Число записей
         // образа снимается до того, как задание возьмёт слот.
         let spare = retry_copy(&job).map(|(id, again)| (id, opened.write_generation(id), again));
+        // MEM-1b: корень задания для сторожа памяти (модуль `memory`).
+        let root = super::memory::job_root(&job, &opened);
+        let notify = |msg: Msg| {
+            let _ = out.send(msg);
+        };
         let attempt = |job: Job| {
             catch_unwind(AssertUnwindSafe(|| {
                 crate::panic_hook::catching(|| {
-                    try_cancellable(&jobs, epoch, &fail, || {
+                    let governed = Governed {
+                        gov: vect_perf::governor::global(),
+                        root: root.clone(),
+                        notify: &notify,
+                    };
+                    try_cancellable(&jobs, epoch, &fail, governed, || {
                         handle_job(&opened, &jobs, &project, job, &out, &wake)
                     })
                 })
@@ -370,28 +380,57 @@ pub(super) fn run_cancellable(
     fail: &PanicFallback,
     body: impl FnOnce() -> Msg,
 ) -> Msg {
-    try_cancellable(jobs, epoch, fail, body)
+    let governed = Governed { gov: None, root: None, notify: &|_| {} };
+    try_cancellable(jobs, epoch, fail, governed, body)
         .unwrap_or_else(|| fail.clone().into_msg("query cancelled".into()))
 }
 
 /// `run_cancellable` без ответа на отмену, которая пришла не закрытием
 /// эпохи: `None` — запрос отменила salsa (запись seed'ов в другом клоне,
 /// `Slots::write`), решать вызывающему — повторить или отказать.
-fn try_cancellable(
+///
+/// MEM-1b: задание с корнем (`root`: что считается и действие ли это
+/// пользователя, модуль `memory`) идёт под сторожем памяти процесса: на
+/// срыве он поднимает флаг этого задания, и ответ — отказ `memory_ceiling`
+/// с числами (и тост через `notify`), не «query cancelled».
+pub(super) fn try_cancellable(
     jobs: &JobInbox,
     epoch: u64,
     fail: &PanicFallback,
+    governed: Governed<'_>,
     body: impl FnOnce() -> Msg,
 ) -> Option<Msg> {
-    // Задание без эпохи флага не получает, но отмена salsa (патч в другом
-    // клоне, ожидающая запись) доходит и до него — ловить её надо всегда,
+    let Governed { gov, root, notify } = governed;
+    // Свой флаг у каждого задания: закрытие эпохи поднимает флаги всех её
+    // заданий, сторож — одного. Задание без эпохи закрытием не отменяют,
+    // но флаг для сторожа получает и оно; отмена salsa (патч в другом
+    // клоне, ожидающая запись) доходит до любого — ловить её надо всегда,
     // иначе она всплывает тостом «worker panicked» (RV-C 19).
-    let caught = match jobs.cancel_flag(epoch) {
-        Some(flag) => {
-            vect_db::catch_cancelled(|| vect_db::queries::with_discovery_cancel(flag, body))
+    let job_flag = jobs.cancel_flag(epoch);
+    let flag = job_flag.as_ref().map_or_else(
+        || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        |f| std::sync::Arc::clone(f.flag()),
+    );
+    let ticket = match (gov, root) {
+        (Some(gov), Some((root, retry))) => {
+            let raise = std::sync::Arc::clone(&flag);
+            let stop = Box::new(move || raise.store(true, std::sync::atomic::Ordering::Relaxed));
+            match gov.enter(&root, retry, stop) {
+                Ok(ticket) => Some(ticket),
+                Err(refusal) => {
+                    notify(super::memory::refusal_msg(&refusal));
+                    return Some(fail.clone().into_msg(refusal.to_string()));
+                }
+            }
         }
-        None => vect_db::catch_cancelled(body),
+        _ => None,
     };
+    let caught = vect_db::catch_cancelled(|| vect_db::queries::with_discovery_cancel(flag, body));
+    if let Some(refusal) = ticket.and_then(|t| t.tripped()) {
+        notify(super::memory::refusal_msg(&refusal));
+        return Some(fail.clone().into_msg(refusal.to_string()));
+    }
+    drop(job_flag);
     match caught {
         Some(msg) => Some(msg),
         None if jobs.is_cancelled(epoch) => {
@@ -400,6 +439,14 @@ fn try_cancellable(
         }
         None => None,
     }
+}
+
+/// MEM-1b: сторож задания (модуль `memory`): чей (процесса — `global`,
+/// тест — свой), корень и действие ли пользователя, куда тост отказа.
+pub(super) struct Governed<'a> {
+    pub(super) gov: Option<&'a vect_perf::governor::Governor>,
+    pub(super) root: Option<(String, bool)>,
+    pub(super) notify: &'a dyn Fn(Msg),
 }
 
 #[derive(Clone)]

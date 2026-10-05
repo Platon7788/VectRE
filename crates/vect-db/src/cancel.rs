@@ -146,6 +146,12 @@ pub fn job_flag() -> Option<Arc<std::sync::atomic::AtomicBool>> {
 /// `salsa::Cancelled`, memo не пишется, [`crate::catch_cancelled`] у
 /// вызывающего даёт `None`. Флаг и токены — под одним замком: `stop`,
 /// пришедший до `run`, отменяет и запрос, который начнётся позже.
+///
+/// MEM-1b: [`Self::run`] идёт под сторожем памяти процесса
+/// (`vect_perf::governor`) с корнем [`Self::named`]: на срыве сторож зовёт
+/// [`Self::stop`], и [`Self::refusal`] говорит почему (`memory_ceiling`);
+/// корень, уже срывавшийся, отказывает сразу — `f` не исполняется, запрос
+/// раскручивается отменой.
 #[derive(Clone, Default)]
 pub struct QueryStop(Arc<QueryStopInner>);
 
@@ -153,12 +159,28 @@ pub struct QueryStop(Arc<QueryStopInner>);
 struct QueryStopInner {
     flag: Arc<std::sync::atomic::AtomicBool>,
     tokens: std::sync::Mutex<Vec<salsa::CancellationToken>>,
+    /// Корень работы для сторожа памяти; пусто — «query».
+    root: String,
+    refusal: std::sync::Mutex<Option<vect_perf::governor::Refusal>>,
 }
 
 impl QueryStop {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Остановка с корнем работы `root` для сторожа памяти (что считается и
+    /// где: `mcp decompile in Engine.dll`).
+    #[must_use]
+    pub fn named(root: impl Into<String>) -> Self {
+        Self(Arc::new(QueryStopInner { root: root.into(), ..QueryStopInner::default() }))
+    }
+
+    /// Сторож памяти остановил (или не начал) работу — почему.
+    #[must_use]
+    pub fn refusal(&self) -> Option<vect_perf::governor::Refusal> {
+        self.0.refusal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// Остановить: флаг задания и локальная отмена salsa каждого снимка,
@@ -192,6 +214,23 @@ impl QueryStop {
             }
             tokens.push(token);
         }
-        crate::queries::with_discovery_cancel(Arc::clone(&self.0.flag), f)
+        let root = if self.0.root.is_empty() { "query" } else { self.0.root.as_str() };
+        let me = self.clone();
+        let ticket = match vect_perf::governor::enter(root, false, Box::new(move || me.stop())) {
+            Ok(ticket) => ticket,
+            Err(refusal) => {
+                *self.0.refusal.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(refusal);
+                unwind_cancelled();
+            }
+        };
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::queries::with_discovery_cancel(Arc::clone(&self.0.flag), f)
+        }));
+        if let Some(refusal) = ticket.tripped() {
+            *self.0.refusal.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(refusal);
+        }
+        out.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
     }
 }

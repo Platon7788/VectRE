@@ -99,6 +99,7 @@ impl App {
         if changed {
             self.save_settings();
             self.sync_name_display();
+            self.sync_memory_ceiling();
         }
     }
 
