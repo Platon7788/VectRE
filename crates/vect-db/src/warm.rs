@@ -21,7 +21,7 @@
 
 use std::collections::VecDeque;
 
-use rustc_hash::FxHashSet;
+use vect_ir::ImageHashSet;
 
 use crate::call_budget::{CLOSURE_MAX, call_sccs};
 use crate::calls_query::call_graph;
@@ -108,7 +108,7 @@ pub fn warm_closure(db: &dyn Db, img: ImageInput, entry: u64) -> bool {
     if sccs.scc_of(entry).is_none() {
         return true;
     }
-    let mut seen: FxHashSet<u64> = FxHashSet::default();
+    let mut seen: ImageHashSet<u64> = ImageHashSet::default();
     let mut queue = VecDeque::from([entry]);
     seen.insert(entry);
     while let Some(f) = queue.pop_front() {
