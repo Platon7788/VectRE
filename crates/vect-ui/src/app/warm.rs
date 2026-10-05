@@ -97,9 +97,13 @@ impl App {
         self.start_autoanalyze_now(image_id);
     }
 
-    /// `(снимки идут, прогрев идёт)`.
-    pub(crate) fn harness_analysis_busy(&self, image_id: u64) -> (bool, bool) {
-        (self.aa_active(image_id), self.warm.get(&image_id) == Some(&WarmState::Running))
+    /// `(снимки идут, прогрев идёт, (снимков сделано, всего))`.
+    pub(crate) fn harness_analysis_busy(&self, image_id: u64) -> (bool, bool, (usize, usize)) {
+        (
+            self.aa_active(image_id),
+            self.warm.get(&image_id) == Some(&WarmState::Running),
+            self.autoanalyze.get(&image_id).map_or((0, 0), |s| (s.done, s.total)),
+        )
     }
 
     /// Запросить чанк листинга с `addr`; `true` — он уже в документе.

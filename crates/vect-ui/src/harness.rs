@@ -378,8 +378,9 @@ impl GuiHarness {
         self.run(move |app| app.harness_start_autoanalysis(image_id));
     }
 
-    /// MEM-1a: `(снимки автоанализа идут, прогрев сигнатур идёт)`.
-    pub fn analysis_busy(&self, image_id: u64) -> (bool, bool) {
+    /// MEM-1a: `(снимки автоанализа идут, прогрев сигнатур идёт, (снимков
+    /// сделано, всего))`.
+    pub fn analysis_busy(&self, image_id: u64) -> (bool, bool, (usize, usize)) {
         self.run(move |app| app.harness_analysis_busy(image_id))
     }
 

@@ -104,11 +104,11 @@ fn hostile_image_opens_lists_and_warms_in_the_gui() {
     h.start_autoanalysis(tab.image_id);
     let mut snapshots_done: Option<Duration> = None;
     loop {
-        let (aa, warm) = h.analysis_busy(tab.image_id);
+        let (aa, warm, (done, total)) = h.analysis_busy(tab.image_id);
         if !aa && snapshots_done.is_none() {
             snapshots_done = Some(lap.elapsed());
             println!(
-                "autoanalysis snapshots: {:.1} s, peak {} MiB",
+                "autoanalysis snapshots ({done} / {total}): {:.1} s, peak {} MiB",
                 lap.elapsed().as_secs_f64(),
                 mib(peak.load(Ordering::Relaxed))
             );
