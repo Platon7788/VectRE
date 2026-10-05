@@ -62,6 +62,23 @@ impl ViewState {
         self.data_names.insert(image_id, names);
     }
 
+    /// LST-4: ответ воркера `Msg::Diagnostics` для образа.
+    pub(crate) fn set_diagnostics(
+        &mut self,
+        image_id: u64,
+        groups: Result<std::sync::Arc<[vect_db::DiagGroup]>, String>,
+    ) {
+        self.diagnostics.insert(image_id, groups);
+    }
+
+    /// Диагностики образа группами; `None` — воркер ещё не ответил.
+    pub(crate) fn diagnostics_of(
+        &self,
+        image_id: u64,
+    ) -> Option<&Result<std::sync::Arc<[vect_db::DiagGroup]>, String>> {
+        self.diagnostics.get(&image_id)
+    }
+
     /// Имена данных и экспортов образа; `None` — воркер ещё не ответил.
     pub(crate) fn data_names_of(&self, image_id: u64) -> Option<&crate::listing_source::DataNames> {
         self.data_names.get(&image_id).map(|n| &**n)

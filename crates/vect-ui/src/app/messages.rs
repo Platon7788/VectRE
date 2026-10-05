@@ -307,6 +307,8 @@ impl App {
                 self.view.mark_slot_open(image_id);
                 // Имена данных для `Ctrl+G` листинга — у воркера, по слоту.
                 self.send_job(Job::DataNames { image_id });
+                // LST-4: диагностики группами — чип и окно «Диагностики».
+                self.send_job(Job::Diagnostics { image_id });
                 if let Some(meta) = dump_meta {
                     self.dump_meta.insert(image_id, *meta);
                 }
@@ -467,6 +469,9 @@ impl App {
             }
             Msg::DataNames { image_id, names } => {
                 self.view.set_data_names(image_id, names);
+            }
+            Msg::Diagnostics { image_id, groups } => {
+                self.view.set_diagnostics(image_id, groups);
             }
             Msg::StringsFailed { image_id, err } => {
                 self.view.set_strings_failed(image_id, err);
@@ -636,6 +641,7 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::LoadStrings { image_id }
         | Job::StringXrefs { image_id, .. }
         | Job::DataNames { image_id }
+        | Job::Diagnostics { image_id }
         | Job::ListingChunk { image_id, .. }
         | Job::Xrefs { image_id, .. }
         | Job::ApplySeeds { image_id, .. }
@@ -675,6 +681,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::StringsFailed { image_id, .. }
         | Msg::StringXrefs { image_id, .. }
         | Msg::DataNames { image_id, .. }
+        | Msg::Diagnostics { image_id, .. }
         | Msg::CommentSet { image_id, .. }
         | Msg::UserFunctionAdded { image_id, .. }
         | Msg::ListingChunk { image_id, .. }

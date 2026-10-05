@@ -63,6 +63,7 @@ pub fn job_priority(job: &Job) -> JobPriority {
         | Job::LoadStrings { .. }
         | Job::StringXrefs { .. }
         | Job::DataNames { .. }
+        | Job::Diagnostics { .. }
         | Job::VerifySampleChecksum { .. }
         | Job::ProbeSample { .. } => JobPriority::Mid,
         Job::ListingChunk { .. }

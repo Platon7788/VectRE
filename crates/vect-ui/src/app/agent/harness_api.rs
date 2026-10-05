@@ -218,6 +218,19 @@ impl App {
         Some(crate::harness::StringsProbe { open: win.open, rows, filter: win.filter.text.clone() })
     }
 
+    pub(crate) fn harness_diagnostics(
+        &self,
+        image_id: u64,
+    ) -> Option<crate::harness::DiagnosticsProbe> {
+        self.view.current_tab()?;
+        let open = self.tables.get(&image_id).is_some_and(|t| t.diagnostics.open);
+        let groups = self.view.diagnostics_of(image_id).map(|r| match r {
+            Ok(g) => Ok(g.iter().map(vect_db::DiagGroup::summary).collect()),
+            Err(e) => Err(e.clone()),
+        });
+        Some(crate::harness::DiagnosticsProbe { open, groups })
+    }
+
     pub(crate) fn harness_strings_filter(&mut self, image_id: u64, text: String) {
         self.tables.entry(image_id).or_default().strings.filter.text = text;
     }

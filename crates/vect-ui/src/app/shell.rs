@@ -176,6 +176,7 @@ impl App {
         self.show_exports(ui, tokens);
         self.show_types(ui, tokens);
         self.show_strings(ui);
+        self.show_diagnostics(ui);
         self.show_search(ui, tokens);
         self.show_sample_offer(ui, tokens);
         self.show_rename(ui);

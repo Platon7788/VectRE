@@ -451,6 +451,12 @@ pub(super) fn handle_job(
                 .unwrap_or_default();
             Msg::DataNames { image_id, names: Arc::new(names) }
         }
+        Job::Diagnostics { image_id } => Msg::Diagnostics {
+            image_id,
+            groups: slot_for(opened, image_id, msgs.epoch)
+                .map(|slot| Arc::from(&vect_db::image_diagnostic_groups(&slot.db, slot.img)[..]))
+                .ok_or_else(|| "image is not loaded".to_owned()),
+        },
         Job::ListingChunk { image_id, key, names, display, look, comments, generation } => {
             match slot_for(opened, image_id, msgs.epoch) {
                 Some(slot) => {

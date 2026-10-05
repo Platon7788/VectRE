@@ -169,6 +169,12 @@ pub enum Job {
     DataNames {
         image_id: u64,
     },
+    /// LST-4: диагностики образа группами (`vect_db::image_diagnostic_groups`:
+    /// открытие и, у дампа, обходы релокаций и куч). Ответ —
+    /// `Msg::Diagnostics`; окно «Диагностики» и чип панели инструментов.
+    Diagnostics {
+        image_id: u64,
+    },
     /// Имя функции в `.vectre` (overlay + журнал ops). Без проекта не шлётся.
     RenameFunction {
         project: PathBuf,
@@ -517,6 +523,12 @@ pub enum Msg {
     DataNames {
         image_id: u64,
         names: Arc<crate::listing_source::DataNames>,
+    },
+    /// Ответ на [`Job::Diagnostics`]: группы или почему их нет (образ
+    /// закрыт, паника).
+    Diagnostics {
+        image_id: u64,
+        groups: Result<Arc<[vect_db::DiagGroup]>, String>,
     },
     /// Чанк непрерывного листинга. Пустой `lines` — чанк вне секций.
     /// `arrows` — переходы инструкций чанка парами адресов; в номера строк

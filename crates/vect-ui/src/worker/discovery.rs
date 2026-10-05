@@ -144,10 +144,10 @@ where
         }
     };
     let parsed = slot.img.parsed(&slot.db);
-    for d in parsed.diagnostics() {
-        // Тост + консоль: образ открыт, но не как лежит — аналитик должен это видеть.
-        tracing::warn!(image = %slot.path, "{d}");
-    }
+    // LST-4: одна строка консоли на образ — счёт по уровням; список группами —
+    // в окне «Диагностики» (панель инструментов). Есть warn/error — тост:
+    // образ открыт, но не как лежит; одни послабления загрузчика — info.
+    super::banner::log_diagnostics(&slot.path, &vect_db::group_diagnostics(parsed.diagnostics()));
     let bits = parsed.bits();
     let base = parsed.base();
     let entry = parsed.entry_point();

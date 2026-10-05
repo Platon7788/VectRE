@@ -753,6 +753,7 @@ mod aa_start;
 mod agent;
 mod annotations;
 mod autoanalyze;
+mod diagnostics;
 mod drop;
 mod hub;
 mod jobs;

@@ -253,8 +253,19 @@ pub(crate) fn tool_chip_resp(
     enabled: bool,
     tip: &str,
 ) -> egui::Response {
+    tool_chip_tone(ui, label, ChipTone::on(on), enabled, tip)
+}
+
+/// Текстовый чип с тоном ([`ChipTone`]): «Диагностики» — жёлтый, когда у
+/// образца есть warn/error (LST-4).
+pub(crate) fn tool_chip_tone(
+    ui: &mut Ui,
+    label: &str,
+    tone: ChipTone,
+    enabled: bool,
+    tip: &str,
+) -> egui::Response {
     let font = egui::FontId::proportional(CHIP_TEXT_SIZE);
-    let tone = ChipTone::on(on);
     let fg = chip_fg(tone, enabled);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), fg);
     let width = galley.size().x + 2.0 * ui.spacing().button_padding.x.max(4.0);

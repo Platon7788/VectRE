@@ -726,6 +726,38 @@ keys! {
         ("Копировать выделенное (адрес и текст)", "Copy selection (address and text)"),
     StringsShowXrefs => ("Показать ссылки", "Show references"),
     ColXrefs => ("XREF", "XREF"),
+    /// LST-4: чип «Диагностики» на панели инструментов и заголовок окна.
+    PaneDiagnostics => ("Диагностики", "Diagnostics"),
+    /// Подсказка чипа; `{counts}` — счёт по уровням (`12 in 3 group(s): …`).
+    DiagnosticsToolTip => (
+        "Что сказали загрузка и обходы этого образца — группами по коду: {counts}",
+        "What loading and the walks said about this sample, grouped by code: {counts}",
+    ),
+    DiagnosticsToolTipNone =>
+        ("Диагностик у этого образца нет", "This sample has no diagnostics"),
+    /// Заголовок окна; `{name}` — имя образца.
+    DiagnosticsWindowTitle => ("Диагностики — {name}", "Diagnostics — {name}"),
+    DiagLoading => ("диагностики считаются…", "collecting diagnostics…"),
+    DiagEmpty => ("Диагностик нет: образ прочитан как лежит", "No diagnostics: the image read as it is"),
+    DiagLevelInfo => ("инфо", "info"),
+    DiagLevelWarn => ("внимание", "warn"),
+    DiagLevelError => ("ошибка", "error"),
+    /// Флажок уровня; `{level}` — подпись уровня.
+    DiagLevelTip => ("Показывать уровень «{level}»", "Show level «{level}»"),
+    DiagExpandAll => ("раскрыть все", "expand all"),
+    DiagColLevel => ("УРОВЕНЬ", "LEVEL"),
+    DiagColCode => ("КОД", "CODE"),
+    DiagColCount => ("ЧИСЛО", "COUNT"),
+    DiagColWhere => ("ГДЕ", "WHERE"),
+    /// Строка состояния: строк, групп, показано строк таблицы.
+    DiagStatus => (
+        "{lines} строк в {groups} группах · показано {rows}",
+        "{lines} lines in {groups} groups · {rows} shown",
+    ),
+    DiagToggle => ("Раскрыть / свернуть группу", "Expand / collapse group"),
+    DiagCopyGroup => ("Копировать строки группы", "Copy the group's lines"),
+    DiagCopyLine => ("Копировать строку", "Copy line"),
+    DiagCopySelection => ("Копировать выделенное", "Copy selection"),
     /// Подсказка «Сохранить», когда есть несохранённое (`App::has_unsaved`).
     SaveHasUnsaved => (
         "Есть несохранённое — сохранить сейчас (Ctrl+S)",
