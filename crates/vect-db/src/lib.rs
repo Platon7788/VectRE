@@ -169,7 +169,8 @@ pub use layout_query::{
 };
 pub use listing_query::{Insn, Listing, ListingBlock, listing, listing_in};
 pub use name_forms::{
-    NameDisplay, NameForms, any_form, c_name, looks_mangled, name_forms, shown_name,
+    NameDisplay, NameForms, SymbolClass, any_form, c_name, export_names_data, looks_mangled,
+    name_forms, shown_name, symbol_class,
 };
 pub use names_query::{
     RdexNames, export_names, fold_names, folded_function_name, import_slot_names, pdb_names,

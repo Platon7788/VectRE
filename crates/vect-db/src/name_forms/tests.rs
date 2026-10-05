@@ -185,3 +185,39 @@ fn text_rules() {
     assert_eq!(strip_parameters("plain"), "plain");
     assert_eq!(strip_parameters("(void)"), "(void)");
 }
+
+/// LST-4: класс символа по имени — vftable, RTTI, переменная, строковый
+/// литерал — данные; функция, динамический инициализатор — код; имя без
+/// искажения не решает ничего.
+#[test]
+fn symbol_class_tells_data_from_code() {
+    let data = [
+        "??_7UBTQuery@@6B@",
+        "??_R4UBTQuery@@6B@",
+        "??_R0?AVUBTQuery@@@8",
+        "?GPropObject@@3PAVUObject@@A",
+        "?m_pLastAttrName@FL2XMLNode@@0PB_WB",
+        "??_C@_05ABCDEFGH@point?$AA@",
+        ".?AVUBTQuery@@",
+        "_ZTV3Foo",
+        "_ZTI3Foo",
+    ];
+    for name in data {
+        assert_eq!(symbol_class(name), SymbolClass::Data, "{name}");
+    }
+    let code = [
+        "??0FPointRegion@@QAE@PAVAZoneInfo@@@Z",
+        "??1UPolys@@UAE@XZ",
+        "?execDrawText@UCanvas@@QAEXAAUFFrame@@QAX@Z",
+    ];
+    for name in code {
+        assert_eq!(symbol_class(name), SymbolClass::Code, "{name}");
+    }
+    for name in ["intUCanvasexecDrawText", "DllMain", "ord_12", "_ZN3Foo3barEv"] {
+        assert_eq!(symbol_class(name), SymbolClass::Unknown, "{name}");
+    }
+    // Слот: данные, только если ни одно имя не код.
+    assert!(export_names_data(["??_7UBTQuery@@6B@", "alias"]));
+    assert!(!export_names_data(["??_7UBTQuery@@6B@", "??1UPolys@@UAE@XZ"]));
+    assert!(!export_names_data(["intUCanvasexecDrawText"]));
+}

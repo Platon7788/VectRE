@@ -455,11 +455,19 @@ fn describe_ours_at(c: &Ctx<'_>, a: u64) -> String {
 /// Классы начал, которые есть только у нас.
 fn ours_only(c: &Ctx<'_>, ida: &BTreeSet<u64>, ours: &BTreeSet<u64>) -> Vec<super::report::Class> {
     let mut cls = Classes::new(c.examples);
-    let exports: BTreeMap<u64, &str> =
-        c.proof.image.exports_slice().iter().map(|e| (e.addr, e.name.as_str())).collect();
+    // Классификатор тот же, что у discovery (`vect_db::export_names_data`):
+    // после LST-4 строка этого класса — регресс, а не известный промах.
+    let exports: BTreeMap<u64, &str> = c
+        .proof
+        .image
+        .exports_slice()
+        .iter()
+        .filter(|e| vect_db::export_names_data(e.names()))
+        .map(|e| (e.addr, e.name.as_str()))
+        .collect();
     for &a in ours.difference(ida) {
         let f = &c.ours.funcs[&a];
-        let data_name = exports.get(&a).copied().filter(|n| export_names_data(n));
+        let data_name = exports.get(&a).copied();
         let at = match c.export.insn_at(a) {
             Some(x) => match x.func {
                 Some(owner) if owner != a => "IDA: code inside another function",
@@ -504,22 +512,4 @@ fn describe_ida_at(e: &Export, a: u64) -> String {
         return format!("{} {} at {:#x}", d.kind, d.name.as_deref().unwrap_or(""), d.ea);
     }
     "unexplored".into()
-}
-
-/// Имя экспорта называет данные, а не функцию: демангл MSVC без списка
-/// параметров (переменная) или служебная таблица (`vftable`, `vbtable`,
-/// RTTI). Неискажённое имя ничего не говорит.
-fn export_names_data(name: &str) -> bool {
-    if !name.starts_with('?') {
-        return false;
-    }
-    match vect_db::demangle(name) {
-        Some(text) => {
-            text.contains("`vftable'")
-                || text.contains("`vbtable'")
-                || text.contains("`RTTI")
-                || !text.contains('(')
-        }
-        None => false,
-    }
 }

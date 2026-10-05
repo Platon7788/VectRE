@@ -77,6 +77,8 @@ const CHECK: &[Step] = &[
             "--test",
             "census_patch_test",
             "--test",
+            "data_export_test",
+            "--test",
             "data_refs_test",
             "--test",
             "decomp_query_test",

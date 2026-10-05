@@ -10,6 +10,7 @@
 //! (`rdex::facts::msvc_structured`, фасад 13), а где структуры нет
 //! (RTTI, `vftable`, отказ rdex) — из полного текста теми же правилами.
 
+mod kind;
 mod short;
 #[cfg(test)]
 mod tests;
@@ -19,6 +20,8 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use vect_ir::ImageHashMap;
+
+pub use kind::{SymbolClass, export_names_data, symbol_class};
 
 /// Как показывать имена (настройка UI, LST-1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

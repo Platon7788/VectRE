@@ -28,7 +28,7 @@ use vect_disasm::{Disassembler, Flow, Insn};
 use vect_ir::{Cfg, ImageHashMap, OpCode, Space, SsaFunc};
 use vect_lift::x86::X86Lifter;
 
-use crate::{Db, ImageInput, PageSource};
+use crate::{Db, ImageInput, PageSource, export_names_data};
 
 /// Функция — интернированный адрес входа: два `Function::new` с одним
 /// `entry` дают одну и ту же ручку, и запросы по ней делят один кэш.
@@ -169,7 +169,16 @@ impl SeedSets {
 /// [`function_bounds`], дешевле обхода на порядки).
 pub(crate) fn seed_sets(db: &dyn Db, img: ImageInput) -> SeedSets {
     let image = img.parsed(db);
-    let exports: Vec<u64> = image.exports_slice().iter().map(|e| e.addr).collect();
+    // LST-4: экспорт символа данных (vftable `??_7…@@6B@`, RTTI, переменная
+    // `?…@@3…`) — не начало функции, даже в исполняемой секции (у дампа
+    // `Engine.dll` — 1 144 ложные функции); имя остаётся меткой данных.
+    // Решают все имена слота: хоть одно — код, и слот сеется.
+    let exports: Vec<u64> = image
+        .exports_slice()
+        .iter()
+        .filter(|e| !export_names_data(e.names()))
+        .map(|e| e.addr)
+        .collect();
     let entry = image.entry_point();
     // C3: семена из таблиц загрузчика. `GuardCFFunctionTable` перечисляет
     // все функции с взятым адресом (обычно 600–1000 записей на средний
