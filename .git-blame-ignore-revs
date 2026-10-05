@@ -91,3 +91,5 @@ b65051cf35007f0330eaa53bf2b81f316bc6f1a9
 77cb036f417a96cf5ddeb5d9428cb3d62adbe882
 # LST-4: tools/mod.rs sections_of -> tools/args.rs (pure move)
 1eed63935c44e5c8af3187df5784a962566912e8
+# LST-4: tools/mod.rs scope_of -> tools/cursor.rs (pure move)
+c27d953e984ec4b469b1da5daa1dbd872353725f
