@@ -92,3 +92,71 @@ pub fn winsxs_pairs(want: usize) -> (usize, Vec<VersionPair>) {
         .collect();
     (candidates, picked)
 }
+
+/// Заголовок TSV замороженного списка пар (FID-2).
+pub const PAIRS_HEADER: &str = "dll\told_ver\tnew_ver\told_path\tnew_path\told_sha256\tnew_sha256";
+
+/// SHA-256 файла строчными hex; `None` — файла нет или он не читается.
+pub fn sha256_file(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).ok()?;
+    Some(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// `VECTRE_FID_PAIRS_OUT`: выбранные пары в TSV с SHA-256 обеих сторон.
+/// Пара, файл которой уже не читается, не пишется — её имя в ответе.
+pub fn write_pairs(path: &Path, pairs: &[VersionPair]) -> std::io::Result<Vec<String>> {
+    let mut text = format!("{PAIRS_HEADER}\n");
+    let mut skipped = Vec::new();
+    for (dll, vo, vn, po, pn) in pairs {
+        let (Some(ho), Some(hn)) = (sha256_file(po), sha256_file(pn)) else {
+            skipped.push(dll.clone());
+            continue;
+        };
+        text.push_str(&format!(
+            "{dll}\t{vo}\t{vn}\t{}\t{}\t{ho}\t{hn}\n",
+            po.display(),
+            pn.display()
+        ));
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, text)?;
+    Ok(skipped)
+}
+
+/// Разбор `VECTRE_FID_PAIRS_IN`: пары, чьи оба файла на месте и с тем же
+/// SHA-256, и отчёт об исключённых (`dll: причина`) — исключённая пара
+/// ничем не заменяется, чтобы числа сравнивались на одном и том же списке.
+pub fn read_pairs(path: &Path) -> Result<(Vec<VersionPair>, Vec<String>), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut lines = text.lines();
+    if lines.next().map(str::trim_end) != Some(PAIRS_HEADER) {
+        return Err(format!("{}: header is not `{PAIRS_HEADER}`", path.display()));
+    }
+    let (mut kept, mut excluded) = (Vec::new(), Vec::new());
+    for (n, line) in lines.enumerate() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        let [dll, vo, vn, po, pn, ho, hn] = f[..] else {
+            return Err(format!("{}: line {}: expected 7 fields", path.display(), n + 2));
+        };
+        let (po, pn) = (PathBuf::from(po), PathBuf::from(pn));
+        let check = |p: &Path, want: &str| match sha256_file(p) {
+            None => Some(format!("{} missing", p.display())),
+            Some(h) if h != want => Some(format!("{} sha256 {h} != {want}", p.display())),
+            Some(_) => None,
+        };
+        let why: Vec<String> = [check(&po, ho), check(&pn, hn)].into_iter().flatten().collect();
+        if why.is_empty() {
+            kept.push((dll.to_owned(), vo.to_owned(), vn.to_owned(), po, pn));
+        } else {
+            excluded.push(format!("{dll} {vo} -> {vn}: {}", why.join("; ")));
+        }
+    }
+    Ok((kept, excluded))
+}

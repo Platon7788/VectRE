@@ -18,6 +18,12 @@
 //!   `VECTRE_FID_PAIRS` (300) пар, равномерно по имени; и lua Od → O2 корпуса
 //!   (один исходник, другой уровень оптимизации — **не** пара версий).
 //!
+//! FID-2 (одинаковый список у VectRE и rdex): `VECTRE_FID_PAIRS_OUT=<tsv>`
+//! пишет выбранные пары с SHA-256 обеих DLL, `VECTRE_FID_PAIRS_IN=<tsv>` —
+//! замер ровно на этом списке (пара с пропавшим файлом или другим SHA-256
+//! исключается по имени, не заменяется). Замороженный список и эталон —
+//! `tests/fid/2026-10-pairs.tsv`, `tests/fid/2026-10-baseline/`.
+//!
 //! Таблицы — в stderr и в `target/function_identity/report.txt`, строка на
 //! образ (время, пик памяти) — в `target/function_identity/images.tsv`.
 
@@ -444,6 +450,52 @@ fn cost(tag: &str, runs: &[Run], report: &mut Report) {
     }
 }
 
+/// Пары версий (FID-2): из `VECTRE_FID_PAIRS_IN` — ровно этот список, пара
+/// с пропавшим файлом или другим SHA-256 исключается по имени (не
+/// заменяется); иначе — выбор по WinSxS (`VECTRE_FID_PAIRS`, 300). При
+/// `VECTRE_FID_PAIRS_OUT` выбранный список пишется в TSV с SHA-256.
+/// Возвращает описание источника для отчёта.
+fn version_pairs(report: &mut Report) -> (String, Vec<pairs::VersionPair>) {
+    let (source, chosen) = if let Some(list) = std::env::var_os("VECTRE_FID_PAIRS_IN") {
+        let list = PathBuf::from(list);
+        let (kept, excluded) = pairs::read_pairs(&list).unwrap_or_else(|e| panic!("{e}"));
+        report.line(format!(
+            "\npairs in: {} — {} listed, {} kept, {} excluded",
+            list.display(),
+            kept.len() + excluded.len(),
+            kept.len(),
+            excluded.len()
+        ));
+        for e in &excluded {
+            report.line(format!("  excluded: {e}"));
+        }
+        let source = format!(
+            "frozen list {}, {} of {} listed, {} excluded",
+            list.display(),
+            kept.len(),
+            kept.len() + excluded.len(),
+            excluded.len()
+        );
+        (source, kept)
+    } else {
+        let want = env_num("VECTRE_FID_PAIRS", 300) as usize;
+        let (candidates, chosen) = winsxs_pairs(want);
+        (format!("chosen of {candidates} candidate pairs, evenly by name"), chosen)
+    };
+    if let Some(out) = std::env::var_os("VECTRE_FID_PAIRS_OUT") {
+        let out = PathBuf::from(out);
+        let skipped =
+            pairs::write_pairs(&out, &chosen).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+        report.line(format!(
+            "pairs out: {} — {} written, {} unreadable not written {skipped:?}",
+            out.display(),
+            chosen.len() - skipped.len(),
+            skipped.len()
+        ));
+    }
+    (source, chosen)
+}
+
 #[test]
 #[ignore = "замер FID-1: тождество функций по отпечатку в корпусе, System32 и версиях WinSxS"]
 fn function_identity_is_journaled() {
@@ -502,10 +554,9 @@ fn inner() {
     dataset("system32 sample", &system32, &mut report);
 
     // версии
-    let want = env_num("VECTRE_FID_PAIRS", 300) as usize;
-    let (candidates, pairs) = winsxs_pairs(want);
+    let (source, pairs) = version_pairs(&mut report);
     report.line(format!(
-        "\n== version pairs: WinSxS amd64, oldest vs newest version of one component's DLL ({} of {candidates} candidate pairs, evenly by name); new functions with an identical fingerprint in the old: count / bytes / insns",
+        "\n== version pairs: WinSxS amd64, oldest vs newest version of one component's DLL ({} pairs, {source}); new functions with an identical fingerprint in the old: count / bytes / insns",
         pairs.len()
     ));
     let mut total = [Tally::default(); 3];
