@@ -424,6 +424,22 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // MEM-1a: SCC, вызывающие, высота конденсации, замыкание — откуда
+    // пороги бюджетов межпроцедурного анализа (`vect_db::call_budget`).
+    step(
+        "call_budgets",
+        &[
+            "test",
+            "-p",
+            "vect-db",
+            "--release",
+            "--test",
+            "call_budgets",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
 ];
 
 pub fn check(args: &[String]) -> anyhow::Result<()> {

@@ -118,6 +118,7 @@
 
 // Не `census`/`ssa_census`: `#[salsa::tracked]` заводит под именем запроса
 // и тип, и модуль с тем же именем рядом с `pub use` не уживается (E0255).
+mod call_budget;
 mod calls_query;
 mod cancel;
 mod census_query;
@@ -143,6 +144,9 @@ mod ssa_census_query;
 mod summary_query;
 mod working_set;
 
+pub use call_budget::{
+    CALLERS_MAX, CLOSURE_MAX, DEPTH_BAND, SCC_MAX, SccMap, SccOf, call_sccs, depth_band,
+};
 pub use calls_query::{CallGraph, call_graph, call_sites, direct_calls};
 pub use cancel::{QueryStop, job_cancel, job_flag, unwind_cancelled};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
