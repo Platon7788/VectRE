@@ -349,6 +349,22 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // MEM-1a: образ с протектором (L2Reborn `L2.exe`) в GUI без окна —
+    // листинг, автоанализ, прогрев сигнатур; пик частной памяти.
+    step(
+        "gui_hostile",
+        &[
+            "test",
+            "-p",
+            "vect-ui",
+            "--release",
+            "--test",
+            "gui_hostile_measure",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // F12: `MemoryTrait::stretch_at` на пути дампа — A/B по памяти rdex и
     // обёртке без него (`from_mapped_memory`, типы из памяти).
     step(

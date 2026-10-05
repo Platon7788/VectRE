@@ -33,8 +33,13 @@ for the architecture.
   `#[cfg(doc)] use`).
 - Gate suites (`corpus_gate`, `oracle_mode64/32`, `frame_gate`,
   `structure_gate`, `high_gate`, `oracle3_gate`, `mirror_test` in
-  `vect-mcp`, `gui_mirror_test` in `vect-ui` for the GUI host) protect specific invariants — run the one that covers
-  your change before opening a PR.
+  `vect-mcp`, `gui_mirror_test` in `vect-ui` for the GUI host, `hostile_gate`
+  for hostile inputs: call-graph budgets, memory and time bounds) protect
+  specific invariants — run the one that covers your change before opening
+  a PR. MEM-1a rule: an L1 query (`signature`, `call_facts`, `local_facts`,
+  `frame_refs`, `stack_purge`, censuses) never reads an L2 memo (`vir_*`,
+  `frame`, `high`, …) — it builds Low/SSA/frame through
+  `decomp_query::transient`.
 - There is no cloud CI; builds are local. `cargo xtask check` = fmt
   check (members only), clippy (`--all-targets`, then the shipped
   `--lib --bins` as `clippy-shipped`), the fast tests (with the file-size and

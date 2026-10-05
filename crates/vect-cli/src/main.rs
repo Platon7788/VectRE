@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod perf;
+mod prewarm;
 mod prof;
 
 use std::collections::BTreeMap;
@@ -65,7 +66,8 @@ impl Command {
             | Command::Types { path, .. }
             | Command::Census { path, .. }
             | Command::SsaCensus { path, .. }
-            | Command::Incremental { path, .. } => Some(path),
+            | Command::Incremental { path, .. }
+            | Command::Warm { path } => Some(path),
             Command::Project { .. } => None,
         }
     }
@@ -230,6 +232,10 @@ enum Command {
         #[arg(long, default_value_t = 8)]
         patches: usize,
     },
+    /// MEM-1a: автоанализ и прогрев сигнатур, как в GUI, — функции, CFG,
+    /// компоненты графа вызовов, сигнатуры снизу вверх; время фаз, пик
+    /// памяти, сработавшие бюджеты.
+    Warm { path: String },
 }
 
 #[derive(Subcommand)]
@@ -331,7 +337,17 @@ fn main() -> Result<()> {
     let perf = cli.perf.then(|| perf::Collector::start(cli.command.image_path()));
     // RV-H 24: паника команды не должна терять профиль и отчёт — сначала
     // закрыть файл и напечатать отчёт, потом продолжить размотку.
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(cli.command)));
+    // MEM-1a: команда — на потоке со стеком анализа (`ANALYSIS_STACK`):
+    // `signature` без прогрева рекурсирует по графу вызовов, а у главного
+    // потока Windows 1 МиБ. Паника потока приходит в `join`, как раньше в
+    // `catch_unwind`.
+    let command = cli.command;
+    let outcome = std::thread::Builder::new()
+        .name("vectre".into())
+        .stack_size(vect_db::ANALYSIS_STACK)
+        .spawn(move || run(command))
+        .context("spawning the command thread")?
+        .join();
     // После вывода команды и при ошибке тоже: отчёт об отказе открытия —
     // тоже отчёт.
     if let Some(perf) = perf {
@@ -384,6 +400,7 @@ fn run(command: Command) -> Result<()> {
         Command::Census { path, top, intrinsics } => census(&path, top, intrinsics),
         Command::SsaCensus { path, states } => ssa_census(&path, states),
         Command::Incremental { path, patches } => incremental(&path, patches),
+        Command::Warm { path } => prewarm::run(&path),
         Command::Project { command } => match command {
             ProjectCommand::New { path } => project_new(&path),
             ProjectCommand::Open { path } => project_open(&path),
