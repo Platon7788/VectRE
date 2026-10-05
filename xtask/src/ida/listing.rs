@@ -270,6 +270,10 @@ pub fn frames(c: &Ctx<'_>, rep: &mut Report) -> Section {
     let mut s = Section::new("frame names (arg_N / var_N)");
     let mut cls = Classes::new(c.examples);
     let (mut agree, mut compared) = (0, 0);
+    // «Разные имена» — после прохода: тот же слот под другим началом отсчёта
+    // (сдвиг `var_N` один на всю функцию) или другой слот.
+    let mut differing: Vec<(u64, &Insn, Vec<String>, Vec<String>)> = Vec::new();
+    let mut shifts: std::collections::BTreeMap<u64, BTreeSet<i64>> = Default::default();
     for x in &c.export.insns {
         let Some(f) = x.func else { continue };
         if !c.ours.framed_funcs.contains(&f) || !c.ours.funcs.contains_key(&f) {
@@ -302,13 +306,38 @@ pub fn frames(c: &Ctx<'_>, rep: &mut Report) -> Section {
         let name = match (ida.is_empty(), ours.is_empty()) {
             (false, true) => "frame: only IDA names it (VectRE: offset not proven, honest unknown)",
             (true, false) => "frame: only VectRE names it",
-            _ => "frame: different names",
+            _ => {
+                if let Some(s) = var_shift(&ida, &ours) {
+                    shifts.entry(f).or_default().insert(s);
+                }
+                differing.push((f, x, ida, ours));
+                continue;
+            }
         };
         cls.add(name, Side::Both, || Example {
             addr: x.ea,
             ida: ida_text(x),
             ours: ours.join(","),
             note: format!("in {f:#x}"),
+        });
+    }
+    for (f, x, ida, ours) in differing {
+        // Один сдвиг на функцию — одна и та же ячейка у каждой стороны
+        // называется одинаково; разное только начало отсчёта (IDA — под
+        // сохранёнными регистрами, VectRE — SP на входе): обе правы.
+        let shift = var_shift(&ida, &ours);
+        let one = shifts.get(&f).is_some_and(|s| s.len() == 1);
+        let (name, side) = match shift {
+            Some(_) if one => {
+                ("frame: same slot, var_N origin shifted by a constant per function", Side::Both)
+            }
+            _ => ("frame: different names (slot differs)", Side::Undecided),
+        };
+        cls.add(name, side, || Example {
+            addr: x.ea,
+            ida: ida_text(x),
+            ours: ours.join(","),
+            note: format!("in {f:#x}, shift {shift:?}"),
         });
     }
     s.line(
@@ -318,6 +347,24 @@ pub fn frames(c: &Ctx<'_>, rep: &mut Report) -> Section {
     rep.metric("frames.agree", share(agree, compared));
     s.classes = cls.into_sorted();
     s
+}
+
+/// Сдвиг `ours − ida` у пар `var_N` операнда, если он один на все пары
+/// (`arg_N` у обеих сторон — от адреса возврата, и в сдвиг не входит).
+pub(super) fn var_shift(ida: &[String], ours: &[String]) -> Option<i64> {
+    if ida.len() != ours.len() {
+        return None;
+    }
+    let n = |w: &str| i64::from_str_radix(w.strip_prefix("var_")?, 16).ok();
+    let mut shift = None;
+    for (i, o) in ida.iter().zip(ours) {
+        let s = n(o)? - n(i)?;
+        if shift.is_some_and(|x| x != s) {
+            return None;
+        }
+        shift = Some(s);
+    }
+    shift
 }
 
 /// Ссылки кода (вызовы и переходы) из инструкций, которые обе стороны видят
