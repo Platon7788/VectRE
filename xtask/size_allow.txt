@@ -10,11 +10,9 @@ crates/vect-project/src/lib.rs 1877
 crates/vect-lift/tests/oracle_mode64.rs 1735
 crates/vect-decomp/src/high.rs 1551
 crates/vect-image/src/pe.rs 1463
-crates/vect-decomp/src/signature.rs 1373
 crates/vect-decomp/tests/structure_gold_test.rs 1362
 crates/vect-analysis/src/discovery.rs 1356
 crates/vect-db/tests/structure_gate.rs 1328
-crates/vect-decomp/src/frame.rs 1298
 crates/vect-db/tests/decomp_query_test.rs 1241
 crates/vect-print/src/lib.rs 1209
 crates/vect-db/tests/oracle3_gate.rs 1199

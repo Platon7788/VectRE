@@ -280,6 +280,9 @@ fn retry_copy(job: &Job) -> Option<(u64, Job)> {
         },
         Job::DataNames { image_id } => Job::DataNames { image_id: *image_id },
         Job::Diagnostics { image_id } => Job::Diagnostics { image_id: *image_id },
+        Job::WarmSignatures { image_id, from } => {
+            Job::WarmSignatures { image_id: *image_id, from: *from }
+        }
         Job::LoadStrings { image_id } => Job::LoadStrings { image_id: *image_id },
         Job::StringXrefs { image_id, functions_version } => {
             Job::StringXrefs { image_id: *image_id, functions_version: *functions_version }
@@ -293,6 +296,7 @@ fn retry_copy(job: &Job) -> Option<(u64, Job)> {
         | Job::Search { image_id, .. }
         | Job::DataNames { image_id }
         | Job::Diagnostics { image_id }
+        | Job::WarmSignatures { image_id, .. }
         | Job::LoadStrings { image_id }
         | Job::StringXrefs { image_id, .. } => *image_id,
         _ => return None,
@@ -325,6 +329,7 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
         Job::StringXrefs { .. } => zone!("job::string_xrefs", category = "job"),
         Job::DataNames { .. } => zone!("job::data_names", category = "job"),
         Job::Diagnostics { .. } => zone!("job::diagnostics", category = "job"),
+        Job::WarmSignatures { .. } => zone!("job::warm_signatures", category = "job"),
         Job::RenameFunction { .. } => zone!("job::rename", category = "job"),
         Job::SetComment { .. } => zone!("job::comment", category = "job"),
         Job::MakeFunction { .. } => zone!("job::make_function", category = "job"),
@@ -386,6 +391,7 @@ pub(super) enum PanicFallback {
     ImageClosed { image_id: u64 },
     DataNames { image_id: u64 },
     Diagnostics { image_id: u64 },
+    SignaturesWarmed { image_id: u64 },
     ListingChunkFailed { image_id: u64, key: u64 },
     Xrefs { image_id: u64, addr: u64, names_version: u64 },
     Renamed { image_id: u64, rva: u64, ticket: u64 },
@@ -440,6 +446,9 @@ pub(super) fn panic_fallback(job: &Job) -> PanicFallback {
         },
         Job::DataNames { image_id } => PanicFallback::DataNames { image_id: *image_id },
         Job::Diagnostics { image_id } => PanicFallback::Diagnostics { image_id: *image_id },
+        Job::WarmSignatures { image_id, .. } => {
+            PanicFallback::SignaturesWarmed { image_id: *image_id }
+        }
         Job::ListingChunk { image_id, key, .. } => {
             PanicFallback::ListingChunkFailed { image_id: *image_id, key: *key }
         }
@@ -476,6 +485,15 @@ impl PanicFallback {
                 Msg::DataNames { image_id, names: Arc::default() }
             }
             Self::Diagnostics { image_id } => Msg::Diagnostics { image_id, groups: Err(err) },
+            // Порция упала — прогрев образа кончается: листинг остаётся на
+            // локальных сигнатурах (помечены), паника — в журнале.
+            Self::SignaturesWarmed { image_id } => Msg::SignaturesWarmed {
+                image_id,
+                warmed: Vec::new(),
+                next: None,
+                done: 0,
+                total: 0,
+            },
             Self::ListingChunkFailed { image_id, key } => {
                 Msg::ListingChunkFailed { image_id, key, err }
             }

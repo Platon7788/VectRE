@@ -80,8 +80,12 @@ impl App {
                 autoanalyze_detail(0, total),
             );
             self.report_autoanalyze_progress(image_id);
-        } else if self.settings.application.autosave_functions_after_autoanalyze {
-            let _ = self.persist_function_index(image_id);
+        } else {
+            if self.settings.application.autosave_functions_after_autoanalyze {
+                let _ = self.persist_function_index(image_id);
+            }
+            // MEM-1a: снимков не нужно — сразу прогрев сигнатур.
+            self.start_warm(image_id);
         }
         self.kick_autoanalyze();
     }
@@ -311,6 +315,10 @@ impl App {
     /// его задания в полёте — и только если полоса сейчас про автоанализ, а
     /// не про загрузку функций или поиск.
     pub(super) fn autoanalyze_settle(&mut self, image_id: u64) {
+        // MEM-1a: прогон (не интерактивный снимок после него) кончился — за ним
+        // прогрев сигнатур.
+        let ran = !self.aa_active(image_id)
+            && self.autoanalyze.get(&image_id).is_some_and(|s| s.run.is_some());
         // Прогон кончился — отчёт, какой бы задачей ни была занята полоса.
         if !self.aa_active(image_id) {
             self.finish_autoanalyze_run(image_id, vect_perf::Outcome::Completed);
@@ -323,6 +331,9 @@ impl App {
             self.image_state_mut(image_id).finish();
             self.maybe_autosave_after_autoanalyze(image_id);
             self.maybe_cue_autoanalysis_complete(image_id);
+        }
+        if ran {
+            self.start_warm(image_id);
         }
     }
 

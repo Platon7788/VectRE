@@ -75,6 +75,10 @@ fn autoanalyze_progress_counts_finished_snapshots_out_of_the_total() {
         snap: light_snapshot(),
         open_gen: 0,
     });
+    // MEM-1a: снимки кончились — полоса прогрева сигнатур, потом пусто.
+    let cur = app.strip_analysis().current.clone().expect("the warm-up strip");
+    assert_eq!(cur.detail, "signatures 0 / 0");
+    warmed(&mut app, crate::SCRATCH_IMAGE_ID);
     assert!(app.strip_analysis().current.is_none(), "all three done → strip finished");
     assert!(!app.wants_animation());
 }
@@ -286,6 +290,9 @@ fn a_run_retired_by_a_full_snapshot_under_a_full_window_still_finishes() {
     // A slot frees: that kick retires B's queued function (already full).
     app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
     assert!(!app.aa_active(b), "B has nothing left");
+    // MEM-1a: за снимками — прогрев сигнатур (своя полоса); он кончился.
+    assert_eq!(app.warm.get(&b), Some(&super::super::warm::WarmState::Running));
+    warmed(&mut app, b);
     assert!(
         !app.image_analysis.get(&b).is_some_and(AnalysisState::is_busy),
         "B's run is over, its strip must be too: {:?}",
@@ -339,6 +346,7 @@ fn kick_autoanalyze_serves_the_current_tab_first_and_pauses_per_image() {
         app.handle_msg(Msg::Snapshot { image_id: a, rva, snap: light_snapshot(), open_gen: 0 });
     }
     assert_eq!(inflight_of(&app, a), 0);
+    warmed(&mut app, a);
     assert!(!app.image_analysis[&a].is_busy(), "A is done → its strip finished");
     assert!(app.image_analysis[&b].is_busy(), "B still runs");
     assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (3, 0));

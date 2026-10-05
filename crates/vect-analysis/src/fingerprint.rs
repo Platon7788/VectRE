@@ -240,70 +240,16 @@ pub fn deep_fingerprints(
 }
 
 /// Компоненты сильной связности графа вызовов — вызываемые раньше
-/// вызывающих (Тарьян без рекурсии: граф System32 — десятки тысяч узлов).
-/// Порядок обхода — по возрастанию адреса: результат детерминирован.
+/// вызывающих ([`crate::scc::sccs_callees_first`] по узлам в порядке
+/// адреса: результат детерминирован). Вызываемый вне графа пропускается.
 fn sccs_callees_first(graph: &ImageHashMap<u64, (Hash, Vec<u64>)>) -> Vec<Vec<u64>> {
     let mut nodes: Vec<u64> = graph.keys().copied().collect();
     nodes.sort_unstable();
-    let mut index: ImageHashMap<u64, (u32, u32)> = ImageHashMap::default(); // (index, lowlink)
-    let mut on_stack: ImageHashSet<u64> = ImageHashSet::default();
-    let mut stack: Vec<u64> = Vec::new();
-    let mut out = Vec::new();
-    let mut next = 0u32;
-    for &root in &nodes {
-        if index.contains_key(&root) {
-            continue;
-        }
-        // Кадр: узел и номер следующего вызываемого.
-        let mut frames: Vec<(u64, usize)> = vec![(root, 0)];
-        index.insert(root, (next, next));
-        next += 1;
-        stack.push(root);
-        on_stack.insert(root);
-        while let Some(&mut (v, ref mut i)) = frames.last_mut() {
-            let callees = &graph[&v].1;
-            if let Some(&w) = callees.get(*i) {
-                *i += 1;
-                if !graph.contains_key(&w) {
-                    continue;
-                }
-                match index.get(&w) {
-                    None => {
-                        index.insert(w, (next, next));
-                        next += 1;
-                        stack.push(w);
-                        on_stack.insert(w);
-                        frames.push((w, 0));
-                    }
-                    Some(&(wi, _)) if on_stack.contains(&w) => {
-                        let e = index.get_mut(&v).expect("indexed");
-                        e.1 = e.1.min(wi);
-                    }
-                    Some(_) => {}
-                }
-                continue;
-            }
-            frames.pop();
-            let (vi, vl) = index[&v];
-            if let Some(&(u, _)) = frames.last() {
-                let e = index.get_mut(&u).expect("indexed");
-                e.1 = e.1.min(vl);
-            }
-            if vl == vi {
-                let mut scc = Vec::new();
-                while let Some(w) = stack.pop() {
-                    on_stack.remove(&w);
-                    scc.push(w);
-                    if w == v {
-                        break;
-                    }
-                }
-                scc.sort_unstable();
-                out.push(scc);
-            }
-        }
-    }
-    out
+    let at = |a: &u64| nodes.binary_search(a).unwrap_or(usize::MAX);
+    crate::scc::sccs_callees_first(nodes.len(), |v| graph[&nodes[v]].1.iter().map(at))
+        .into_iter()
+        .map(|scc| scc.into_iter().map(|v| nodes[v]).collect())
+        .collect()
 }
 
 #[cfg(test)]

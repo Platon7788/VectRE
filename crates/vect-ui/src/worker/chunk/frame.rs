@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use egui_listing::Line;
 use vect_db::queries::Function;
-use vect_db::{FrameOperand, frame_refs, signature};
+use vect_db::{FrameOperand, frame_refs, local_signature, signature};
 use vect_decomp::signature::{Confidence, ParamLoc};
 
 use super::super::Opened;
@@ -49,7 +49,12 @@ pub(super) fn frame_definitions(slot: &Opened, addr: u64, segment: &str) -> Vec<
     if refs.vars.is_empty() {
         return Vec::new();
     }
-    let sig = signature(&slot.db, slot.img, f);
+    // MEM-1a: как у заголовка — полная сигнатура, только если прогрета.
+    let sig = if slot.sig_ready.contains(addr) {
+        signature(&slot.db, slot.img, f)
+    } else {
+        local_signature(&slot.db, slot.img, f)
+    };
     let param_at = |offset: i64| {
         sig.value.params.iter().find(|p| {
             matches!(p.loc, ParamLoc::Stack { offset: o } if o == offset)

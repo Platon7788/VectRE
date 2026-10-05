@@ -184,7 +184,12 @@ fn two_real_samples_analyze_side_by_side_without_a_project() {
     // every function analyzed. A run retired by a kick on the *other*
     // image's reply used to miss its settle and stay «N-1 / N» (see
     // `a_run_retired_by_a_full_snapshot_under_a_full_window_still_finishes`).
-    pump(&mut app, &|app| !app.aa_active(a) && !app.aa_active(b));
+    // MEM-1a: и прогрев сигнатур за снимками.
+    let warming =
+        |app: &App, id| app.warm.get(&id) == Some(&super::super::warm::WarmState::Running);
+    pump(&mut app, &|app| {
+        !app.aa_active(a) && !app.aa_active(b) && !warming(app, a) && !warming(app, b)
+    });
     for id in [a, b] {
         let LoadState::Ready(rows) = app.view.functions_of(id).cloned().unwrap() else {
             panic!("functions of {id:#x}");

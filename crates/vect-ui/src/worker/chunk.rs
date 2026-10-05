@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use egui_listing::Line;
 use vect_db::queries::{Function, functions as functions_of};
 use vect_db::{
-    CallGraph, NameDisplay, abi_of, call_graph, data_refs, frame_facts, signature,
+    CallGraph, NameDisplay, abi_of, call_graph, data_refs, frame_facts, local_signature, signature,
     strings as strings_of,
 };
 use vect_decomp::abi::{Abi, Convention};
@@ -82,7 +82,8 @@ fn param_name(loc: ParamLoc, abi: &Abi, index: usize) -> String {
 
 /// Заголовок функции для листинга (B2) — блок строк над `FunctionHeader`:
 ///
-/// 1. `Comment` с сигнатурой в C-стиле: `int fastcall parse(int rcx, int rdx)   ; confirmed`.
+/// 1. `Comment` с сигнатурой в C-стиле: `int fastcall parse(int rcx, int rdx)   ; confirmed`;
+///    до прогрева (MEM-1a, `worker::warm`) — локальная, с `· local`.
 /// 2. `Comment` с preserved/frame/returns: `preserved: rbx rbp · frame: balanced · returns: 3 · tails: 0`.
 /// 3. Перекрёстные ссылки ([`header_xrefs::header_xrefs`]): `CODE XREF:
 ///    main+1A↑p` по месту вызова, `DATA XREF`, `CALL:` — до предела
@@ -110,7 +111,14 @@ fn function_header_lines(
     look: ListingLook,
 ) -> Vec<Line> {
     let f = Function::new(&slot.db, addr);
-    let sig = signature(&slot.db, slot.img, f);
+    // MEM-1a: листинг не ждёт межпроцедурного анализа — полная сигнатура,
+    // только если прогрета (`worker::warm`), иначе локальная с пометкой.
+    let local = !slot.sig_ready.contains(addr);
+    let sig = if local {
+        local_signature(&slot.db, slot.img, f)
+    } else {
+        signature(&slot.db, slot.img, f)
+    };
     // L1-итог кадра, не сам кадр (L2): заголовков в чанке бывает больше
     // рабочего набора, и кадры вытеснялись бы на каждом показе (RV-C 5).
     let fr = frame_facts(&slot.db, slot.img, f);
@@ -128,11 +136,12 @@ fn function_header_lines(
         .map(|p| format!("{} {}", type_word(p.kind, p.size), param_name(p.loc, &abi, p.index)))
         .collect();
     let sig_text = format!(
-        "{ret_text} {} {sig_name}({})   ; {}{}",
+        "{ret_text} {} {sig_name}({})   ; {}{}{}",
         convention_word(s.convention),
         params_text.join(", "),
         confidence_word(s.confidence),
-        if s.noreturn { " · noreturn" } else { "" }
+        if s.noreturn { " · noreturn" } else { "" },
+        if local { " · local" } else { "" }
     );
     out.extend(line_build::header_meta_wrapped(addr, segment, &sig_text));
 

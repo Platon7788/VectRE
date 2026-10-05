@@ -566,3 +566,63 @@ fn time_signatures_of_lua_x64_o2() {
 fn time_signatures_of_kernel32_if_it_is_on_this_host() {
     time_signatures(std::path::Path::new(r"C:\Windows\System32\kernel32.dll"));
 }
+
+/// MEM-1a: максимумы замера `call_budgets` (корпус + все 3145 нативных x64
+/// DLL System32, 2026-10-05) — компонента, вызывающих, глубина без бюджета,
+/// замыкание. Пороги `call_budget` выведены из них; меняешь порог — меняй и
+/// замер, а не только число.
+const NORMAL_MAX: (u32, usize, u32, usize) = (2492, 31_093, 2618, 14_733);
+
+/// MEM-1a: бюджеты межпроцедурного анализа выше всего нормального — на
+/// каждом образе корпуса ни один не срабатывает (ответы ворот не меняются),
+/// и пороги стоят на своих местах относительно замера System32.
+#[test]
+fn budgets_are_above_every_normal_image() {
+    use vect_db::{CALLERS_MAX, CLOSURE_MAX, DEPTH_BAND, SCC_MAX, call_graph, call_sccs};
+    const {
+        assert!(
+            SCC_MAX >= NORMAL_MAX.0 + NORMAL_MAX.0 / 2,
+            "SCC_MAX must stay well above the measure"
+        )
+    };
+    const { assert!(CALLERS_MAX >= 4 * NORMAL_MAX.1, "CALLERS_MAX < 4 x the measure") };
+    const { assert!(DEPTH_BAND >= 4 * NORMAL_MAX.2, "DEPTH_BAND < 4 x the measure") };
+    const { assert!(CLOSURE_MAX >= 4 * NORMAL_MAX.3, "CLOSURE_MAX < 4 x the measure") };
+    for (exe, _) in corpus_pairs() {
+        let file = std::fs::read(&exe).unwrap();
+        let (db, img) = vect_db::open(&file).unwrap();
+        let sccs = call_sccs(&db, img);
+        let graph = call_graph(&db, img);
+        let most_callers = graph.callers.values().map(Vec::len).max().unwrap_or(0);
+        assert!(sccs.largest() <= SCC_MAX, "{}: SCC {}", exe.display(), sccs.largest());
+        assert!(sccs.max_depth() < DEPTH_BAND, "{}: depth {}", exe.display(), sccs.max_depth());
+        assert!(most_callers <= CALLERS_MAX, "{}: callers {most_callers}", exe.display());
+        for &f in functions(&db, img) {
+            let sig = signature(&db, img, Function::new(&db, f));
+            assert!(
+                !sig.diagnostics.iter().any(|d| d.message.starts_with("сигнатура: ")),
+                "{} {f:#x}: a call budget fired on a normal image: {:?}",
+                exe.display(),
+                sig.diagnostics
+            );
+        }
+    }
+}
+
+/// MEM-1a: транзитный конвейер (Low → SSA → кадр без мемо, которым живут
+/// L1-запросы) отвечает то же, что мемо `vir_low` / `vir_ssa` / `frame`, —
+/// на каждой функции корпуса.
+#[test]
+fn transient_matches_memo() {
+    let mut checked = 0;
+    for (exe, _) in corpus_pairs() {
+        let file = std::fs::read(&exe).unwrap();
+        let (db, img) = vect_db::open(&file).unwrap();
+        for &f in functions(&db, img) {
+            let what = vect_db::transient_divergence(&db, img, Function::new(&db, f));
+            assert_eq!(what, None, "{} {f:#x}: transient differs from the memo", exe.display());
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "corpus/build is empty — run `cargo xtask corpus`");
+}

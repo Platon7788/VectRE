@@ -19,7 +19,8 @@ See [README.md](README.md) and [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept
 - Before pushing: run the gate that covers your change
   (`corpus_gate` for discovery, `oracle_mode64/32` for lifter, `mirror_test`
   for MCP, `gui_mirror_test` for the GUI MCP host, `structure_gate` / `frame_gate` / `high_gate` for the decomp
-  pipeline).
+  pipeline, `hostile_gate` + `signature_gate` for interprocedural budgets and
+  memory — MEM-1a: L1 queries never read L2 memos).
 - No cloud CI: `cargo xtask check` (fmt check, clippy with tests,
   `clippy-shipped` — lib/bin targets without dev-dependency features, so a
   user build's warnings are caught — fast tests, cargo-deny if installed) and `cargo xtask gates [<gate>...]` (heavy

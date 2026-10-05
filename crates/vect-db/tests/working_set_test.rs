@@ -77,7 +77,7 @@ fn eviction_drops_l2_keeps_l1_and_answers_stay_the_same() {
     assert!(count(&by_name, "high") >= clicks.len() - 1, "{by_name:?}");
     // ...а L1 цел: та же ревизия, сигнатуры и точки вызова не пересчитаны.
     assert_eq!(count(&by_name, "signature"), 0, "{by_name:?}");
-    assert_eq!(count(&by_name, "caller_sites"), 0, "{by_name:?}");
+    assert_eq!(count(&by_name, "call_facts"), 0, "{by_name:?}");
     assert_eq!(count(&by_name, "cfg"), 0, "{by_name:?}");
 }
 
@@ -98,7 +98,14 @@ fn a_new_revision_after_eviction_recomputes_only_the_clicked_functions() {
     for &a in clicks {
         let _ = click(&db, img, a);
     }
-    let closure = count(&executed(&db), "vir_ssa");
+    // MEM-1a: замыкание клика идёт через L1 (`signature`, `call_facts`) —
+    // SSA вызываемых и вызывающих транзитны и `vir_ssa` не исполняют.
+    let first = executed(&db);
+    let closure = count(&first, "signature") + count(&first, "call_facts");
+    assert!(
+        count(&first, "vir_ssa") <= clicks.len(),
+        "the closure of a click left L2 memos: {first:?}"
+    );
 
     assert!(db.try_evict_l2());
     db.synthetic_write(salsa::Durability::MEDIUM);
@@ -107,10 +114,13 @@ fn a_new_revision_after_eviction_recomputes_only_the_clicked_functions() {
     }
     let by_name = executed(&db);
     let ssa = count(&by_name, "vir_ssa");
-    eprintln!("{} clicks: closure {closure} SSA, after eviction + revision {ssa}", clicks.len());
+    eprintln!(
+        "{} clicks: closure {closure} L1 executions, after eviction + revision {ssa} SSA",
+        clicks.len()
+    );
     assert!(
         closure > 4 * clicks.len(),
-        "the sample no longer pulls a call-graph closure ({closure} SSA for {} clicks) — the \
+        "the sample no longer pulls a call-graph closure ({closure} L1 for {} clicks) — the \
          test would prove nothing",
         clicks.len()
     );
@@ -120,6 +130,7 @@ fn a_new_revision_after_eviction_recomputes_only_the_clicked_functions() {
          a cross-function edge leads into L2 again: {by_name:?}",
         clicks.len()
     );
+    assert_eq!(count(&by_name, "signature") + count(&by_name, "call_facts"), 0, "{by_name:?}");
 }
 
 /// RV-C 5. salsa открывает ревизию на каждом 256-м исключительном обращении

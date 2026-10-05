@@ -175,6 +175,12 @@ pub enum Job {
     Diagnostics {
         image_id: u64,
     },
+    /// MEM-1a: порция прогрева сигнатур образа с компоненты `from` графа
+    /// вызовов (`vect_db::warm_step`). Ответ — `Msg::SignaturesWarmed`.
+    WarmSignatures {
+        image_id: u64,
+        from: u32,
+    },
     /// Имя функции в `.vectre` (overlay + журнал ops). Без проекта не шлётся.
     RenameFunction {
         project: PathBuf,
@@ -529,6 +535,16 @@ pub enum Msg {
     Diagnostics {
         image_id: u64,
         groups: Result<Arc<[vect_db::DiagGroup]>, String>,
+    },
+    /// Ответ на [`Job::WarmSignatures`]: прогретые функции (их заголовки в
+    /// листинге — уже с полной сигнатурой), откуда продолжать (`None` —
+    /// образ прогрет или закрыт), сколько прогрето из скольких.
+    SignaturesWarmed {
+        image_id: u64,
+        warmed: Vec<u64>,
+        next: Option<u32>,
+        done: usize,
+        total: usize,
     },
     /// Чанк непрерывного листинга. Пустой `lines` — чанк вне секций.
     /// `arrows` — переходы инструкций чанка парами адресов; в номера строк

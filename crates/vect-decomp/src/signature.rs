@@ -179,6 +179,14 @@ use crate::abi::{Abi, Convention};
 use crate::frame::{Frame, Rel, Slot, SlotKind};
 use crate::{Budget, Diagnostic, DiagnosticKind, Exhausted, Meter, Partial};
 
+mod exit_paths;
+mod sites;
+
+use exit_paths::{exits, infer_return, noreturn, preserved};
+use sites::{call_ops, entry_values, reaching};
+pub use sites::{caller_site, caller_sites, reaching_versions};
+pub(crate) use sites::{caller_site_in, reaching_in};
+
 /// Насколько ядро ручается за утверждение сигнатуры.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Confidence {
@@ -304,27 +312,6 @@ pub struct CallerSite {
     pub ret_used: Option<ValueKind>,
 }
 
-// ── Точка вызова глазами вызывающего ─────────────────────────────────────
-
-/// Что кладёт и что читает вызывающий в точке `at`; `None`, если по этому
-/// адресу вызова нет.
-pub fn caller_site(ssa: &SsaFunc, frame: &Frame, abi: &Abi, at: u64) -> Option<CallerSite> {
-    caller_site_in(&SiteCtx::new(ssa), ssa, frame, abi, at)
-}
-
-/// [`caller_site`] для многих точек вызова одной функции — по одному ответу
-/// на каждый адрес из `ats`, в том же порядке. Карты функции ([`SiteCtx`])
-/// считаются один раз на все точки, а не на каждую.
-pub fn caller_sites(
-    ssa: &SsaFunc,
-    frame: &Frame,
-    abi: &Abi,
-    ats: &[u64],
-) -> Vec<Option<CallerSite>> {
-    let ctx = SiteCtx::new(ssa);
-    ats.iter().map(|&at| caller_site_in(&ctx, ssa, frame, abi, at)).collect()
-}
-
 /// Карты функции, нужные [`caller_site`] и [`reaching_versions`]: вызовы
 /// по адресу, их синтезированные результаты и входные значения слотов.
 /// Считаются один раз на функцию, а не на каждый вызов (DEC-6): High
@@ -333,258 +320,24 @@ pub(crate) struct SiteCtx {
     call_ops: ImageHashMap<u64, (usize, usize)>,
     pub(crate) calls: ImageHashMap<u64, Vec<ValueId>>,
     entries: ImageHashMap<Varnode, ValueId>,
+    /// Использований каждого значения (`SsaFunc::uses_of` для всех сразу) —
+    /// при первом вопросе: вопрос на вызов обходил всю функцию (MEM-1a).
+    uses: std::cell::OnceCell<Vec<u32>>,
+    /// Адрес вызова → место в `Frame::calls` (первое с этим адресом) — при
+    /// первом вопросе; кадр у всех вопросов одного `SiteCtx` один.
+    frame_sites: std::cell::OnceCell<ImageHashMap<u64, usize>>,
 }
 
 impl SiteCtx {
     pub(crate) fn new(ssa: &SsaFunc) -> Self {
-        SiteCtx { call_ops: call_ops(ssa), calls: ssa.call_results(), entries: entry_values(ssa) }
-    }
-}
-
-/// [`caller_site`] на заранее посчитанных картах функции.
-pub(crate) fn caller_site_in(
-    ctx: &SiteCtx,
-    ssa: &SsaFunc,
-    frame: &Frame,
-    abi: &Abi,
-    at: u64,
-) -> Option<CallerSite> {
-    let (block, index) = ctx.call_ops.get(&at).copied()?;
-    let calls = &ctx.calls;
-    let entries = &ctx.entries;
-
-    let mut placed: Vec<(usize, ValueKind)> = Vec::new();
-    // Ближайший предшествующий вызов **того же блока** — половина условия
-    // R18; вторая половина (в слот между ним и `at` никто не писал) выходит
-    // из `reaching` даром: она отдаёт последнее определение слота, и будь
-    // между ними запись, версия была бы `Origin::Op`.
-    let prev_call = ssa.blocks[block].ops[..index]
-        .iter()
-        .rev()
-        .find(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
-        .map(|o| o.addr);
-    let positions = abi.int_args.len().max(abi.fastcall_args.len()).max(abi.float_args.len());
-    for i in 0..positions {
-        let int_reg = if abi.bits == 64 { abi.int_args.get(i) } else { abi.fastcall_args.get(i) };
-        // Положил — значит **написал операцией**. Ни входное значение
-        // (регистр не тронут), ни синтезированный результат предыдущего
-        // вызова (`Origin::Call`) аргументом не являются: волатильный
-        // регистр после чужого `call` перекрыт остатком этого вызова, и
-        // спрашивать «не `Origin::Entry`» значило бы считать мусор
-        // аргументом (R17, задача 5b). Единственная оговорка — [`passed_on`]
-        // (R18).
-        let defined = |r: Option<&Varnode>| {
-            r.is_some_and(|&r| {
-                reaching(ssa, calls, entries, block, index, r).iter().any(|&v| {
-                    match ssa.values[v.index()].origin {
-                        Origin::Op | Origin::Phi => true,
-                        Origin::Call { at } => passed_on(abi, r, at, prev_call),
-                        Origin::Entry => false,
-                    }
-                })
-            })
-        };
-        if defined(int_reg) {
-            placed.push((i, ValueKind::Int));
-        } else if defined(abi.float_args.get(i)) {
-            placed.push((i, ValueKind::Float));
+        SiteCtx {
+            call_ops: call_ops(ssa),
+            calls: ssa.call_results(),
+            entries: entry_values(ssa),
+            uses: std::cell::OnceCell::new(),
+            frame_sites: std::cell::OnceCell::new(),
         }
     }
-    let site = frame.calls.iter().find(|c| c.at == at);
-    for arg in site.iter().flat_map(|c| &c.stack_args) {
-        placed.push((arg.index, ValueKind::Int));
-    }
-    placed.sort_by_key(|&(i, _)| i);
-    placed.dedup_by_key(|&mut (i, _)| i);
-
-    let used = |slot: Option<Varnode>| {
-        slot.is_some_and(|slot| {
-            calls.get(&at).into_iter().flatten().any(|&v| {
-                ssa.values[v.index()].location == Location::Slot(slot) && ssa.uses_of(v) > 0
-            })
-        })
-    };
-    let ret_used = if used(Some(abi.ret_int)) {
-        Some(ValueKind::Int)
-    } else if used(abi.ret_float) {
-        Some(ValueKind::Float)
-    } else {
-        None
-    };
-
-    Some(CallerSite {
-        caller: ssa.entry_addr,
-        at,
-        placed,
-        cleanup: site.map_or(0, |c| c.cleanup),
-        ret_used,
-    })
-}
-
-/// Единственная оговорка к «положил — значит написал операцией» (R18,
-/// задача 5b): результат вызова, переданный дальше **как есть**.
-///
-/// На Win64 `float_args[0]` и `ret_float` — один и тот же варнод (`xmm0`),
-/// поэтому `f(g())` с `double` компилируется без единой инструкции между
-/// вызовами: `g` кладёт результат в `xmm0`, `f` его оттуда и берёт. Версия,
-/// достигающая вызова `f`, — синтезированный `Origin::Call` вызова `g`, и
-/// одно правило R17 потеряло бы здесь **настоящий** аргумент.
-///
-/// Оговорка узкая — конъюнкция трёх условий, а не «любой `Origin::Call` на
-/// аргументном регистре»:
-///
-/// 1. `at` — ближайший предшествующий вызов **того же блока** (`prev`);
-/// 2. между ним и точкой вызова в слот никто не писал — иначе `reaching`
-///    отдала бы `Origin::Op`, и оговорка не понадобилась бы;
-/// 3. слот — регистр возврата своего рода: `abi.ret_float` или `abi.ret_int`
-///    там, где тот же регистр является ещё и аргументным (на Win64 и x86 не
-///    является, поэтому целочисленный путь оговорки не касается вовсе:
-///    `RAX` не аргумент, а `ECX`/`EDX` не возврат).
-///
-/// Всё прочее остаётся остатком чужого вызова.
-fn passed_on(abi: &Abi, slot: Varnode, at: u64, prev: Option<u64>) -> bool {
-    prev == Some(at) && (abi.ret_float == Some(slot) || abi.ret_int == slot)
-}
-
-// ── Достигающие версии ───────────────────────────────────────────────────
-
-/// Версии слота `slot`, достигающие операции `op_index` блока `block` (сама
-/// операция не в счёт).
-///
-/// Тот же обход, что `reaching_roots` в DCE, но по одному слоту и до одной
-/// операции: объединение `live_out_candidates` предшественников, поверх —
-/// φ блока, поверх — записи блока до операции, и `Call`-значения вызова,
-/// если вызов был раньше. Пусто на входе функции (у входного блока нет
-/// предшественников, у синтетического их и подавно) — тогда ответ —
-/// `Entry`-значение слота. Пусто и тогда, когда входного значения у слота
-/// нет вовсе: построитель заводит их только по чтению, и слот, который
-/// функция не трогает, а после вызова перекрывает `CALL_RESULT`, остаётся
-/// без версии.
-///
-/// **Предусловие для чтения пустого ответа как «регистр не тронут».**
-/// Так его можно понимать только в точках, где DCE укореняет живые версии,
-/// — перед `Call`/`CallInd`/`Return`/`BranchInd` и перед
-/// `Branch`/`CBranch` наружу функции (`dce.rs`, `reaching_roots`); ядро
-/// спрашивает только их. В произвольной точке блока пустой ответ значит
-/// лишь «версия сюда не дошла или её удалил DCE»: после прохода
-/// `live_out_candidates` неполон (`ssa.rs`, `SsaFunc::compact`), и
-/// отсутствие версии там — не утверждение о регистре.
-///
-/// # Panics
-///
-/// Паникует, если `block` получен от другой функции — как
-/// [`SsaFunc::block`].
-pub fn reaching_versions(
-    ssa: &SsaFunc,
-    block: BlockId,
-    op_index: usize,
-    slot: Varnode,
-) -> SmallVec<[ValueId; 2]> {
-    reaching(ssa, &ssa.call_results(), &entry_values(ssa), block.index(), op_index, slot)
-}
-
-/// [`reaching_versions`] на заранее посчитанных картах функции.
-pub(crate) fn reaching_in(
-    ctx: &SiteCtx,
-    ssa: &SsaFunc,
-    block: BlockId,
-    op_index: usize,
-    slot: Varnode,
-) -> SmallVec<[ValueId; 2]> {
-    reaching(ssa, &ctx.calls, &ctx.entries, block.index(), op_index, slot)
-}
-
-/// Рабочая форма [`reaching_versions`]: карты вызовов и входных значений
-/// считаются один раз на всю сигнатуру, а не на каждый слот.
-fn reaching(
-    ssa: &SsaFunc,
-    calls: &ImageHashMap<u64, Vec<ValueId>>,
-    entries: &ImageHashMap<Varnode, ValueId>,
-    block: usize,
-    op_index: usize,
-    slot: Varnode,
-) -> SmallVec<[ValueId; 2]> {
-    let b = &ssa.blocks[block];
-    let mut cur: SmallVec<[ValueId; 2]> = SmallVec::new();
-    for &pred in &b.preds {
-        for &(s, v) in &ssa.block(pred).live_out_candidates {
-            if s == slot && !cur.contains(&v) {
-                cur.push(v);
-            }
-        }
-    }
-    let here = |v: ValueId| ssa.values[v.index()].location == Location::Slot(slot);
-    if let Some(phi) = b.phis.iter().find(|p| here(p.output)) {
-        cur = SmallVec::from_slice(&[phi.output]);
-    }
-    for op in b.ops.iter().take(op_index) {
-        if let Some(o) = op.output
-            && here(o)
-        {
-            cur = SmallVec::from_slice(&[o]);
-        }
-        if matches!(op.code, OpCode::Call | OpCode::CallInd)
-            && let Some(&v) = calls.get(&op.addr).into_iter().flatten().find(|&&v| here(v))
-        {
-            cur = SmallVec::from_slice(&[v]);
-        }
-    }
-    if cur.is_empty()
-        && let Some(&v) = entries.get(&slot)
-    {
-        cur.push(v);
-    }
-    cur
-}
-
-/// `Entry`-значение каждого слота — по одному на слот.
-///
-/// Собирается обходом, а не индексом по `values`: `ValueId` снаружи
-/// `vect-ir` не сконструировать, и единственный способ получить его —
-/// встретить. Встречается каждое существующее входное значение: построитель
-/// заводит их только по чтению, а всякое чтение — либо вход операции, либо
-/// аргумент φ, либо снимок `live_out_candidates`, который он делает по всем
-/// слотам всех настоящих блоков.
-fn entry_values(ssa: &SsaFunc) -> ImageHashMap<Varnode, ValueId> {
-    let mut out: ImageHashMap<Varnode, ValueId> = ImageHashMap::default();
-    let note = |v: ValueId, out: &mut ImageHashMap<Varnode, ValueId>| {
-        let def = ssa.values[v.index()];
-        if let (Origin::Entry, Location::Slot(slot)) = (def.origin, def.location) {
-            out.entry(slot).or_insert(v);
-        }
-    };
-    for b in &ssa.blocks {
-        for &(_, v) in &b.live_out_candidates {
-            note(v, &mut out);
-        }
-        for phi in &b.phis {
-            for &(_, v) in &phi.args {
-                note(v, &mut out);
-            }
-        }
-        for op in &b.ops {
-            for input in &op.inputs {
-                if let Operand::Value(v) = *input {
-                    note(v, &mut out);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Адрес вызова → (индекс блока, индекс операции) первого `Call`/`CallInd`
-/// по этому адресу.
-fn call_ops(ssa: &SsaFunc) -> ImageHashMap<u64, (usize, usize)> {
-    let mut out = ImageHashMap::default();
-    for (bi, b) in ssa.blocks.iter().enumerate() {
-        for (oi, op) in b.ops.iter().enumerate() {
-            if matches!(op.code, OpCode::Call | OpCode::CallInd) {
-                out.entry(op.addr).or_insert((bi, oi));
-            }
-        }
-    }
-    out
 }
 
 // ── Вывод сигнатуры ──────────────────────────────────────────────────────
@@ -1088,8 +841,6 @@ fn slot_at(frame: &Frame, k: i64) -> Option<&Slot> {
     frame.slots.iter().find(|s| s.offset <= k && k < s.offset + i64::from(s.size))
 }
 
-// ── Выходы, возврат, сохранённые регистры, noreturn ──────────────────────
-
 /// Точки выхода функции и то, предположены они или видны.
 struct Exits {
     /// (индекс блока, индекс операции) каждого выхода; пусто у функции, из
@@ -1098,256 +849,6 @@ struct Exits {
     /// Выхода-`Return` не видно: считаем по хвостовым переходам, а
     /// уверенность сигнатуры ограничиваем гипотезой.
     assumed: bool,
-}
-
-fn exits(ssa: &SsaFunc, frame: &Frame, meter: &mut Meter) -> Result<Exits, Exhausted> {
-    let tails: ImageHashSet<u64> = frame.tails.iter().map(|&(at, _)| at).collect();
-    let mut returns = Vec::new();
-    let mut tail_points = Vec::new();
-    for (bi, b) in ssa.blocks.iter().enumerate() {
-        for (oi, op) in b.ops.iter().enumerate() {
-            meter.spend_ops(1)?;
-            match op.code {
-                OpCode::Return => returns.push((bi, oi)),
-                OpCode::Branch | OpCode::CBranch if tails.contains(&op.addr) => {
-                    tail_points.push((bi, oi));
-                }
-                _ => {}
-            }
-        }
-    }
-    // «Выход предположен» — только там, где выход правда есть, но не
-    // `Return`: у функции без единого выхода (`noreturn`) предполагать
-    // нечего, и ограничивать её уверенность не за что.
-    Ok(match (returns.is_empty(), tail_points.is_empty()) {
-        (true, false) => Exits { points: tail_points, assumed: true },
-        (true, true) => Exits { points: Vec::new(), assumed: false },
-        _ => Exits { points: returns, assumed: false },
-    })
-}
-
-fn infer_return(
-    ssa: &SsaFunc,
-    abi: &Abi,
-    defs: &[Option<(usize, usize)>],
-    calls: &ImageHashMap<u64, Vec<ValueId>>,
-    entries: &ImageHashMap<Varnode, ValueId>,
-    points: &[(usize, usize)],
-    callers: &[CallerSite],
-) -> Option<Return> {
-    let mut int: Option<u16> = None;
-    let mut float: Option<u16> = None;
-    for &(block, index) in points {
-        // Целое: версия `rax`/`eax`, доходящая до выхода.
-        for v in reaching(ssa, calls, entries, block, index, abi.ret_int) {
-            if is_entry_of(ssa, v, abi.ret_int) {
-                continue;
-            }
-            let mut width = width_of(ssa, defs, v, abi.ptr);
-            // `edx:eax`: старшая половина тоже написана — возврат восьми байт.
-            if let Some(hi) = abi.ret_hi
-                && reaching(ssa, calls, entries, block, index, hi)
-                    .iter()
-                    .any(|&h| !is_entry_of(ssa, h, hi))
-            {
-                width = 8;
-            }
-            int = Some(int.map_or(width, |w| w.max(width)));
-        }
-        // Вещественное: `xmm0`, если он есть у этой разрядности.
-        let Some(ret_float) = abi.ret_float else { continue };
-        for v in reaching(ssa, calls, entries, block, index, ret_float) {
-            if is_entry_of(ssa, v, ret_float) {
-                continue;
-            }
-            let width = width_of(ssa, defs, v, 8);
-            float = Some(float.map_or(width, |w| w.max(width)));
-        }
-    }
-
-    // Вызывающий, который читает результат, сильнее собственных признаков:
-    // он видел, что значение кому-то нужно.
-    let from_callers = if callers.iter().any(|c| c.ret_used == Some(ValueKind::Int)) {
-        Some(ValueKind::Int)
-    } else if callers.iter().any(|c| c.ret_used == Some(ValueKind::Float)) {
-        Some(ValueKind::Float)
-    } else {
-        None
-    };
-    let width = |kind: ValueKind| match kind {
-        ValueKind::Int => int.unwrap_or(abi.ptr),
-        ValueKind::Float => float.unwrap_or(8),
-    };
-    match (from_callers, int, float) {
-        (Some(kind), _, _) => {
-            Some(Return { kind, size: width(kind), confidence: Confidence::Confirmed })
-        }
-        (None, Some(size), _) => {
-            Some(Return { kind: ValueKind::Int, size, confidence: Confidence::Hypothesis })
-        }
-        (None, None, Some(size)) => {
-            Some(Return { kind: ValueKind::Float, size, confidence: Confidence::Hypothesis })
-        }
-        (None, None, None) => None,
-    }
-}
-
-/// Входное ли это значение того же слота — то есть «регистр не тронут».
-fn is_entry_of(ssa: &SsaFunc, v: ValueId, slot: Varnode) -> bool {
-    let def = ssa.values[v.index()];
-    def.origin == Origin::Entry && def.location == Location::Slot(slot)
-}
-
-/// Ширина значения, попавшего в слот возврата: лифтер пишет узкий регистр
-/// либо расширением (`IntZExt` на x64), либо сборкой слота из половин
-/// (`Piece` — на x86 и для `al`/`ax`). Всё остальное — `default`.
-fn width_of(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId, default: u16) -> u16 {
-    let Some(op) = def_op(ssa, defs, v) else { return default };
-    match op.code {
-        OpCode::IntZExt => match operand_width(ssa, op.inputs.first()) {
-            Some(w) if w < default => w,
-            _ => default,
-        },
-        OpCode::Piece => {
-            // Старая половина слота приходит `SubPiece` прежней версии —
-            // ширину даёт другая, новая.
-            let old_first = op.inputs.first().and_then(as_value).is_some_and(|x| {
-                is_sub_piece_of_slot(ssa, defs, x, ssa.values[v.index()].location)
-            });
-            let new = if old_first { op.inputs.get(1) } else { op.inputs.first() };
-            match operand_width(ssa, new) {
-                Some(w) if w < default => w,
-                _ => default,
-            }
-        }
-        _ => default,
-    }
-}
-
-/// Кусок прежней версии того же слота: так лифтер сохраняет нетронутую
-/// половину при записи узкого регистра.
-fn is_sub_piece_of_slot(
-    ssa: &SsaFunc,
-    defs: &[Option<(usize, usize)>],
-    v: ValueId,
-    slot: Location,
-) -> bool {
-    let Some(op) = def_op(ssa, defs, v) else { return false };
-    op.code == OpCode::SubPiece
-        && op
-            .inputs
-            .first()
-            .and_then(as_value)
-            .is_some_and(|x| ssa.values[x.index()].location == slot)
-}
-
-fn as_value(operand: &Operand) -> Option<ValueId> {
-    match *operand {
-        Operand::Value(v) => Some(v),
-        Operand::Const { .. } => None,
-    }
-}
-
-fn operand_width(ssa: &SsaFunc, operand: Option<&Operand>) -> Option<u16> {
-    match operand? {
-        Operand::Value(v) => Some(ssa.values[v.index()].size),
-        Operand::Const { size, .. } => Some(*size),
-    }
-}
-
-/// Неволатильные регистры, доходящие до каждого `Return` входным значением
-/// — прямо или восстановленные из своего слота `Saved`.
-#[allow(clippy::too_many_arguments)]
-fn preserved(
-    ssa: &SsaFunc,
-    frame: &Frame,
-    abi: &Abi,
-    defs: &[Option<(usize, usize)>],
-    calls: &ImageHashMap<u64, Vec<ValueId>>,
-    entries: &ImageHashMap<Varnode, ValueId>,
-    points: &[(usize, usize)],
-    meter: &mut Meter,
-) -> Result<Vec<Varnode>, Exhausted> {
-    if points.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for &r in abi.nonvolatile {
-        meter.spend_ops(1)?;
-        let kept = points.iter().all(|&(block, index)| {
-            reaching(ssa, calls, entries, block, index, r)
-                .iter()
-                .all(|&v| is_entry_of(ssa, v, r) || restores(ssa, frame, defs, v, r))
-        });
-        if kept {
-            out.push(r);
-        }
-    }
-    Ok(out)
-}
-
-/// Восстановлено ли значение `v` из слота `Saved { reg }`: `Load` по адресу
-/// `Known(k)` — возможно, через `Copy`, который оставляет после себя
-/// протяжка копий на `pop reg`.
-fn restores(
-    ssa: &SsaFunc,
-    frame: &Frame,
-    defs: &[Option<(usize, usize)>],
-    v: ValueId,
-    reg: Varnode,
-) -> bool {
-    let mut cur = v;
-    for _ in 0..ssa.values.len() {
-        let Some(op) = def_op(ssa, defs, cur) else { return false };
-        match op.code {
-            OpCode::Copy => match op.inputs.first().and_then(as_value) {
-                Some(next) => cur = next,
-                None => return false,
-            },
-            OpCode::Load => {
-                let Some(addr) = op.inputs.first().and_then(as_value) else { return false };
-                let Some(Rel::Known(k)) = frame.rel.get(addr.index()).copied() else {
-                    return false;
-                };
-                return slot_at(frame, k).is_some_and(|s| s.kind == SlotKind::Saved { reg });
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
-/// Не возвращает ли функция управление — по форме её выходов.
-fn noreturn(ssa: &SsaFunc, frame: &Frame, meter: &mut Meter) -> Result<bool, Exhausted> {
-    if !frame.tails.is_empty() {
-        return Ok(false);
-    }
-    for b in &ssa.blocks {
-        for op in &b.ops {
-            meter.spend_ops(1)?;
-            if matches!(op.code, OpCode::Return | OpCode::BranchInd) {
-                return Ok(false);
-            }
-        }
-    }
-    for b in &ssa.blocks {
-        if !b.succs.is_empty() {
-            continue;
-        }
-        // Последняя инструкция блока, а не последняя операция: за `Call`
-        // построитель кладёт ещё сдвиг SP с тем же адресом.
-        let Some(last) = b.ops.last().map(|op| op.addr) else { return Ok(false) };
-        let ends_in_call = b
-            .ops
-            .iter()
-            .rev()
-            .take_while(|op| op.addr == last)
-            .any(|op| matches!(op.code, OpCode::Call | OpCode::CallInd | OpCode::Intrinsic(_)));
-        if !ends_in_call {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 // ── Определения значений ─────────────────────────────────────────────────

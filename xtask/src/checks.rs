@@ -231,6 +231,9 @@ const GATES: &[Step] = &[
     // Модель памяти (docs/architecture/2026-09-25-memory-model.md): наклон
     // L1 на блок CFG и плато L2 на образах System32 трёх масштабов.
     step("memory_gate", &["test", "-p", "vect-db", "--release", "--test", "memory_gate"]),
+    // MEM-1a: враждебные PE (h1–h5) — открытие, листинг, автоанализ и прогрев
+    // сигнатур в пределах 2 ГиБ и 5 мин на образ, бюджеты с диагностикой.
+    step("hostile_gate", &["test", "-p", "vect-db", "--release", "--test", "hostile_gate"]),
     step("mirror_test", &["test", "-p", "vect-mcp", "--release", "--test", "mirror_test"]),
     // MG-3: GUI-хост MCP (App без окна) == отдельный `vectre-mcp` на пяти
     // системных образах (`#[ignore]` в обычном прогоне) и корпусе.
@@ -346,6 +349,22 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // MEM-1a: образ с протектором (L2Reborn `L2.exe`) в GUI без окна —
+    // листинг, автоанализ, прогрев сигнатур; пик частной памяти.
+    step(
+        "gui_hostile",
+        &[
+            "test",
+            "-p",
+            "vect-ui",
+            "--release",
+            "--test",
+            "gui_hostile_measure",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // F12: `MemoryTrait::stretch_at` на пути дампа — A/B по памяти rdex и
     // обёртке без него (`from_mapped_memory`, типы из памяти).
     step(
@@ -419,6 +438,37 @@ const MEASURE: &[Step] = &[
             "--release",
             "--test",
             "function_identity",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
+    // MEM-1a: SCC, вызывающие, высота конденсации, замыкание — откуда
+    // пороги бюджетов межпроцедурного анализа (`vect_db::call_budget`).
+    step(
+        "call_budgets",
+        &[
+            "test",
+            "-p",
+            "vect-db",
+            "--release",
+            "--test",
+            "call_budgets",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
+    // MEM-1a: стек на уровень рекурсии `signature` (откуда `DEPTH_BAND`).
+    step(
+        "stack_probe",
+        &[
+            "test",
+            "-p",
+            "vect-db",
+            "--release",
+            "--test",
+            "stack_probe",
             "--",
             "--ignored",
             "--nocapture",
