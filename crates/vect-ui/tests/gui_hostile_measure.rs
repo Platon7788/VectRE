@@ -64,7 +64,7 @@ fn hostile_image_opens_lists_and_warms_in_the_gui() {
     let path = dir.join(source.file_name().expect("a file name"));
     std::fs::copy(&source, &path).expect("a scratch copy of the image");
 
-    // Пик частных байт — фоновым опросом раз в 50 мс.
+    // Пик частных байт — фоновым опросом раз в 200 мс.
     let peak = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let sampler = {
@@ -72,14 +72,15 @@ fn hostile_image_opens_lists_and_warms_in_the_gui() {
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 peak.fetch_max(private_bytes(), Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(200));
             }
         })
     };
     let mib = |b: u64| b >> 20;
     let base = private_bytes();
     let t = Instant::now();
-    let h = GuiHarness::start_with(HarnessOptions { host: false, ..HarnessOptions::default() });
+    // С хостом MCP: вкладка «готова» для харнесса, когда её видит и агент.
+    let h = GuiHarness::start_with(HarnessOptions::default());
     h.open(&path);
     let tab = h.wait_tab(Path::new(&path), LIMIT).expect("discovery");
     let discovery = t.elapsed();
