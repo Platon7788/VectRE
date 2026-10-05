@@ -68,8 +68,8 @@ fn relocated_slots_in_data_become_data_to_data_references() {
 mod pe_fixture;
 
 /// LST-4: `mov al,[eax+table]` — чтение таблицы по индексу: начало таблицы
-/// в секции данных — ссылка с шириной доступа (`byte_X`); то же смещение в
-/// исполняемой секции и поле `[ecx+10h]` — не ссылка.
+/// в секции данных — ссылка с шириной доступа (`byte_X`); в исполняемой
+/// секции — если там не код; поле `[ecx+10h]` — не ссылка.
 #[test]
 fn a_register_based_table_read_references_the_table_in_data() {
     let base = pe_fixture::PREFERRED_BASE_32;
@@ -86,6 +86,17 @@ fn a_register_based_table_read_references_the_table_in_data() {
     let to_data = refs.to(u64::from(data));
     assert_eq!(to_data.len(), 1, "{:?}", refs.all());
     assert_eq!((to_data[0].kind, to_data[0].size), (DataRefKind::Access, 1));
-    assert!(refs.to(u64::from(code_va)).is_empty(), "{:?}", refs.all());
+    // `+0x40` в `.text` — не код ни одной функции (там нули за `ret`):
+    // таблица в исполняемой секции, как у дампа с одной `.ncg0`.
+    assert_eq!(refs.to(u64::from(code_va)).len(), 1, "{:?}", refs.all());
     assert!(refs.all().iter().all(|r| r.to != 0x10));
+
+    // Смещение на собственный код функции — не таблица.
+    let entry = (base + u64::from(pe_fixture::TEXT_RVA)) as u32;
+    let mut text = vec![0x8A, 0x80]; // mov al,[eax+entry]
+    text.extend_from_slice(&entry.to_le_bytes());
+    text.push(0xC3);
+    let file = pe_fixture::x86().with_text(text).build();
+    let (db, img) = vect_db::open(&file).unwrap();
+    assert!(data_refs(&db, img).to(u64::from(entry)).is_empty());
 }

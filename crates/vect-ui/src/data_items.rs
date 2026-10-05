@@ -338,6 +338,11 @@ impl DataIndex<'_> {
         matches!(size, 1 | 2 | 4 | 8).then_some(usize::from(size))
     }
 
+    /// Адрес — в коде (метка блока или инструкция в исполняемой секции).
+    pub fn is_code(&self, addr: u64) -> bool {
+        self.code_labels.contains(&addr) || (self.executable(addr) && (self.code_at)(addr))
+    }
+
     pub fn is_ref_target(&self, addr: u64) -> bool {
         self.referenced(addr)
     }
