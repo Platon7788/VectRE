@@ -457,6 +457,16 @@ pub(super) fn handle_job(
                 .map(|slot| Arc::from(&vect_db::image_diagnostic_groups(&slot.db, slot.img)[..]))
                 .ok_or_else(|| "image is not loaded".to_owned()),
         },
+        Job::WarmSignatures { image_id, from } => match slot_for(opened, image_id, msgs.epoch) {
+            Some(slot) => super::warm::warm_batch(&slot, image_id, from),
+            None => Msg::SignaturesWarmed {
+                image_id,
+                warmed: Vec::new(),
+                next: None,
+                done: 0,
+                total: 0,
+            },
+        },
         Job::ListingChunk { image_id, key, names, display, look, comments, generation } => {
             match slot_for(opened, image_id, msgs.epoch) {
                 Some(slot) => {

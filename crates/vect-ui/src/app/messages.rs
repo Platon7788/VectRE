@@ -489,6 +489,9 @@ impl App {
             Msg::ListingChunk { image_id, key, lines, arrows, generation } => {
                 self.on_listing_chunk(image_id, key, generation, lines, arrows);
             }
+            Msg::SignaturesWarmed { image_id, warmed, next, done, total } => {
+                self.on_signatures_warmed(image_id, &warmed, next, done, total);
+            }
 
             Msg::SeedsApplied { image_id, rev, outcome } => {
                 // MG-4: `make_function` агента ждёт своего seed'а во входе слота.
@@ -642,6 +645,7 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::StringXrefs { image_id, .. }
         | Job::DataNames { image_id }
         | Job::Diagnostics { image_id }
+        | Job::WarmSignatures { image_id, .. }
         | Job::ListingChunk { image_id, .. }
         | Job::Xrefs { image_id, .. }
         | Job::ApplySeeds { image_id, .. }
@@ -682,6 +686,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::StringXrefs { image_id, .. }
         | Msg::DataNames { image_id, .. }
         | Msg::Diagnostics { image_id, .. }
+        | Msg::SignaturesWarmed { image_id, .. }
         | Msg::CommentSet { image_id, .. }
         | Msg::UserFunctionAdded { image_id, .. }
         | Msg::ListingChunk { image_id, .. }

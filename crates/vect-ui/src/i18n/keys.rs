@@ -445,6 +445,7 @@ keys! {
     AnalysisPhaseDecompile => ("Декомпиляция", "Decompile"),
     AnalysisPhaseXrefs => ("Перекрёстки", "Xrefs"),
     AnalysisPhaseSearch => ("Поиск", "Search"),
+    AnalysisPhaseSignatures => ("Сигнатуры", "Signatures"),
     AnalysisPhaseDone => ("Готово", "Done"),
     AnalysisPhasePending => ("ожидание", "pending"),
     NavBack => ("Назад", "Back"),

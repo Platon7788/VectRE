@@ -89,6 +89,17 @@ fn light_reply(app: &mut App, image_id: u64, rva: u64) {
     app.handle_msg(Msg::Snapshot { image_id, rva, snap: light_snapshot(), open_gen: 0 });
 }
 
+/// MEM-1a: прогрев сигнатур образа кончился (ответ последней порции).
+fn warmed(app: &mut App, image_id: u64) {
+    app.handle_msg(Msg::SignaturesWarmed {
+        image_id,
+        warmed: Vec::new(),
+        next: None,
+        done: 0,
+        total: 0,
+    });
+}
+
 fn inflight_of(app: &App, image_id: u64) -> usize {
     app.autoanalyze_inflight.iter().filter(|(img, _)| *img == image_id).count()
 }

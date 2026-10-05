@@ -34,6 +34,7 @@ mod slots;
 mod snapshot;
 #[cfg(test)]
 mod tests;
+mod warm;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -83,10 +84,11 @@ pub use seeds::SeedsOutcome;
 /// decompiler, structurer and printer recurse over expression and region
 /// nesting; a deep-but-legal function (512 nested levels) takes ~1.3 MB in a
 /// debug build, uncomfortably close to that default, and a stack overflow is
-/// an abort of the whole app, not a caught panic. 8 MiB matches the Linux
-/// main-thread default and gives headroom several times over. It is address
-/// space, committed only as touched, so eight idle workers cost nothing.
-pub(crate) const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+/// an abort of the whole app, not a caught panic. MEM-1a: `signature` recurses
+/// over the call graph up to `DEPTH_BAND + SCC_MAX` levels when nothing is
+/// warmed yet, so the pool takes `vect_db::ANALYSIS_STACK` (256 MiB). It is
+/// address space, committed only as touched, so idle workers cost nothing.
+pub(crate) const WORKER_STACK_SIZE: usize = vect_db::ANALYSIS_STACK;
 
 /// `thread::Builder` for an analysis thread: named, [`WORKER_STACK_SIZE`].
 pub(crate) fn analysis_thread(name: impl Into<String>) -> thread::Builder {
@@ -166,6 +168,10 @@ struct Opened {
     /// конца discovery, список UI для разницы (модуль `seeds`); общее у всех
     /// клонов слота.
     seeds: seeds::SharedSeeds,
+    /// MEM-1a: функции, чья полная сигнатура прогрета (`Job::WarmSignatures`)
+    /// — заголовок листинга показывает её, остальным — локальную. Общее у
+    /// всех клонов слота.
+    sig_ready: Arc<warm::SigReady>,
 }
 
 /// Канал ответов задания: каждое `Msg` уходит с эпохой задания, чтобы UI

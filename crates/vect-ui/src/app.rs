@@ -298,6 +298,8 @@ pub struct App {
     /// гаснет, когда пусты и его очередь, и его часть этого множества — не
     /// на первом же ответе после последней отправки.
     autoanalyze_inflight: HashSet<(u64, u64)>,
+    /// MEM-1a: прогрев сигнатур образа после автоанализа (`app::warm`).
+    warm: HashMap<u64, warm::WarmState>,
     /// LOG-1: итог вкладки на образ (с первого `LoadFunctions`).
     perf_sessions: HashMap<u64, PerfSession>,
     /// D2-B3 (аудит 2026-09-23): счётчик открытия образа на `image_id`.
@@ -510,6 +512,7 @@ impl App {
             sample_offer: None,
             autoanalyze: HashMap::new(),
             autoanalyze_inflight: HashSet::new(),
+            warm: HashMap::new(),
             perf_sessions: HashMap::new(),
             image_open_gen: HashMap::new(),
             image_epoch: HashMap::new(),
@@ -766,6 +769,7 @@ mod shell;
 mod strings;
 mod tool_windows;
 mod toolbar;
+mod warm;
 
 #[cfg(all(test, windows))]
 mod cpu_cost;

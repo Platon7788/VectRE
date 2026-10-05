@@ -373,6 +373,23 @@ impl GuiHarness {
         self.wait(limit, move |app| app.harness_full_snapshot(image_id, addr))
     }
 
+    /// MEM-1a: запустить автоанализ вкладки (снимки, затем прогрев сигнатур).
+    pub fn start_autoanalysis(&self, image_id: u64) {
+        self.run(move |app| app.harness_start_autoanalysis(image_id));
+    }
+
+    /// MEM-1a: `(снимки автоанализа идут, прогрев сигнатур идёт)`.
+    pub fn analysis_busy(&self, image_id: u64) -> (bool, bool) {
+        self.run(move |app| app.harness_analysis_busy(image_id))
+    }
+
+    /// MEM-1a: ждать чанк листинга с адресом `addr` (запрошен, как при
+    /// прокрутке); `false` — не пришёл за `limit`.
+    pub fn wait_listing_chunk(&self, image_id: u64, addr: u64, limit: Duration) -> bool {
+        self.wait(limit, move |app| app.harness_listing_chunk(image_id, addr).then_some(()))
+            .is_some()
+    }
+
     /// MG-5: подсветка агента вкладки по возрастанию.
     pub fn agent_highlight(&self, image_id: u64) -> Vec<u64> {
         self.run(move |app| app.harness_agent_highlight(image_id))

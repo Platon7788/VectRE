@@ -161,6 +161,10 @@ where
         })
         .collect();
     let base = slot.img.parsed(&slot.db).base();
+    // MEM-1a: клик прогревает замыкание вызываемых снизу вверх (до
+    // `CLOSURE_MAX`), прежде чем `high` спросит их сигнатуры: стек — на одну
+    // компоненту, а не на цепочку вызовов.
+    let _ = vect_db::warm_closure(&slot.db, slot.img, addr);
     // Stage G: deobf-диагностики из `high()` — только у полного снимка
     // (клик по функции); автоанализ их не строит (см. выше).
     let suspicious_kinds = suspicious_kinds_from_high(&slot.db, slot.img, f);

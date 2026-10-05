@@ -19,9 +19,19 @@ const LOG_CAP: usize = 24;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AnalysisTask {
     Open,
-    Functions { image_id: u64 },
-    Snapshot { image_id: u64 },
-    Search { image_id: u64 },
+    Functions {
+        image_id: u64,
+    },
+    Snapshot {
+        image_id: u64,
+    },
+    Search {
+        image_id: u64,
+    },
+    /// MEM-1a: прогрев сигнатур после автоанализа.
+    Signatures {
+        image_id: u64,
+    },
 }
 
 impl AnalysisTask {
@@ -32,7 +42,8 @@ impl AnalysisTask {
             Self::Open => None,
             Self::Functions { image_id }
             | Self::Snapshot { image_id }
-            | Self::Search { image_id } => Some(image_id),
+            | Self::Search { image_id }
+            | Self::Signatures { image_id } => Some(image_id),
         }
     }
 }
@@ -49,6 +60,8 @@ pub enum AnalysisPhase {
     Decompile,
     Xrefs,
     Search,
+    /// MEM-1a: прогрев сигнатур снизу вверх по графу вызовов.
+    Signatures,
     #[allow(dead_code)]
     Done,
 }
@@ -66,6 +79,7 @@ impl AnalysisPhase {
             Self::Decompile => Key::AnalysisPhaseDecompile,
             Self::Xrefs => Key::AnalysisPhaseXrefs,
             Self::Search => Key::AnalysisPhaseSearch,
+            Self::Signatures => Key::AnalysisPhaseSignatures,
             Self::Done => Key::AnalysisPhaseDone,
         }
     }
@@ -83,6 +97,7 @@ impl AnalysisPhase {
             Self::Decompile => 0.90,
             Self::Xrefs => 0.96,
             Self::Search => 0.50,
+            Self::Signatures => 0.50,
             Self::Done => 1.0,
         }
     }

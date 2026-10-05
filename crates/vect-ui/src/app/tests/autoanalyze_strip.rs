@@ -25,6 +25,8 @@ fn autoanalysis_completion_plays_the_cue_once_per_image() {
     assert!(played(&app).is_empty(), "1 / 2 is not a completion");
     app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot(), open_gen: 0 });
     assert_eq!(played(&app), vec![(Cue::AutoanalysisComplete, Locale::Ru)]);
+    // MEM-1a: за снимками — прогрев сигнатур; кончился.
+    warmed(&mut app, a);
 
     // An interactive snapshot of A after the run settles the strip again
     // (Progress begins a Snapshot task) — the cue of that run is spent.
@@ -62,6 +64,8 @@ fn autoanalysis_completion_plays_the_cue_once_per_image() {
     // C: nothing to analyze → no run → no cue, even when an interactive
     // snapshot later settles its strip.
     app.enqueue_autoanalyze(c);
+    // MEM-1a: прогрев образа без функций — порция без работы, сразу конец.
+    warmed(&mut app, c);
     app.handle_msg(Msg::Progress {
         task: crate::analysis::AnalysisTask::Snapshot { image_id: c },
         phase: crate::analysis::AnalysisPhase::Cfg,
