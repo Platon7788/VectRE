@@ -4,7 +4,7 @@
 # файл > 1000 строк делится. План: docs/superpowers/plans/2026-10-02-split.md
 crates/vect-decomp/src/structure_build.rs 4257
 crates/vect-decomp/src/out_of_ssa.rs 2759
-crates/vect-mcp/src/tools/mod.rs 2216
+crates/vect-mcp/src/tools/mod.rs 2203
 crates/vect-decomp/src/c_print.rs 2160
 crates/vect-project/src/lib.rs 1877
 crates/vect-lift/tests/oracle_mode64.rs 1735

@@ -65,6 +65,7 @@ use args::{
     RetOut, SearchArgs, SearchHitOut, SearchOut, SectionOut, SectionsOut, SetCommentArgs,
     SetCommentOut, SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut,
     SsaOut, StringOut, StringsArgs, StringsOut, StructureOut, TypesOut, VirOut, XrefOut, XrefsOut,
+    sections_of,
 };
 use bytes::{bytes_at, hex_or_hole, missing_spans};
 
@@ -2139,20 +2140,6 @@ pub(crate) fn sections_text(path: &str, sections: &[SectionOut]) -> String {
         );
     }
     text
-}
-
-/// Секции образа как структура ответа.
-pub(crate) fn sections_of(image: &vect_image::Image) -> Vec<SectionOut> {
-    image
-        .sections()
-        .iter()
-        .map(|s| SectionOut {
-            name: s.name.clone(),
-            start: s.start,
-            end: s.end,
-            executable: s.executable,
-        })
-        .collect()
 }
 
 #[cfg(test)]
