@@ -7,8 +7,9 @@
 //! лишь складывает вердикты по `functions` — дешёвый обход мемо. Единица
 //! инвалидации — функция, как у всех запросов по образу (спек §5).
 //!
-//! Вердикт идёт по запросам `vir_low` и `vir_ssa_raw`, а проходы гоняет
-//! сам: рулингу R11 нужны версии на выходах блоков *до* проходов и карта
+//! Вердикт строит Low и SSA до проходов транзитно (MEM-1a: тем же кодом,
+//! что `vir_low` и `vir_ssa_raw`, но без мемо L2 — перепись идёт по всем
+//! функциям), а проходы гоняет сам: рулингу R11 нужны версии на выходах блоков *до* проходов и карта
 //! перенумерации от `run_passes`, а `vir_ssa` отдаёт только SSA после
 //! проходов — карту он выбрасывает, и хранить её ради одной переписи в
 //! каждом мемо всех потребителей не по размеру. Цена — проходы по функции
@@ -24,7 +25,8 @@ use vect_ir::{Location, OpCode, Space, SsaFunc, ValueId, Varnode};
 use vect_lift::x86::X86Lifter;
 use vect_vir_interp::{clobber, states};
 
-use crate::queries::{Function, call_purges, functions, image_map, vir_low, vir_ssa_raw};
+use crate::decomp_query::transient::transient_raw;
+use crate::queries::{Function, functions, image_map};
 use crate::{Db, ImageInput};
 
 /// Текст подкоманды `ssa`: функция через `Display`, затем расшифровка
@@ -145,7 +147,7 @@ pub fn clamp_states(states: usize) -> usize {
     states.min(max_states())
 }
 
-/// Вердикт по функции `f`: `vir_low`, `vir_ssa_raw`, проходы и сравнение
+/// Вердикт по функции `f`: Low, SSA до проходов (транзитно), проходы и сравнение
 /// ([`compare_one`] оракула 2) на первых `states` состояниях генератора —
 /// с памятью образа ([`image_map`]): глобалы и константы читаются, а не
 /// отказывают на первом же обращении.
@@ -160,12 +162,15 @@ pub fn ssa_verdict<'db>(
     let all = states::states();
     let states_used = &all[..states.min(all.len())];
 
-    let lifted = vir_low(db, img, f);
+    // Low, SSA и таблица снятий — транзитно (MEM-1a): перепись идёт по всем
+    // функциям образа, и мемо L2 каждой держали бы память до конца прохода.
+    let (low, raw, purges) = transient_raw(db, img, f);
+    let lifted = &low;
     if let Some(r) = lifted.refused.first() {
         return SsaVerdict::Refused(r.error.to_string());
     }
-    let mut ssa = match vir_ssa_raw(db, img, f) {
-        Ok(ssa) => ssa.clone(),
+    let mut ssa = match raw {
+        Ok(ssa) => ssa,
         Err(e) => return SsaVerdict::Unbuilt(format!("ssa: {e}")),
     };
     // Версии на выходах блоков — до проходов: DCE их перенумерует, а
@@ -177,13 +182,12 @@ pub fn ssa_verdict<'db>(
     let flags = flag_metrics(&lifted.ir, &ssa);
 
     let image = image_map(db, img);
-    // Та же таблица, с которой построена `vir_ssa_raw(f)`: иначе Low
-    // снимал бы за вызовом одно, а SSA — другое.
-    let purges = call_purges(db, img, f);
+    // `purges` — та же таблица, с которой построена SSA: иначе Low снимал
+    // бы за вызовом одно, а SSA — другое.
     let mut errored: Option<String> = None;
     let mut outcome = None;
     for (i, st) in states_used.iter().enumerate() {
-        match compare_one(lifted, &ssa, bits, st, Some(image), purges) {
+        match compare_one(lifted, &ssa, bits, st, Some(image), &purges) {
             Outcome::Same(_) => {}
             Outcome::SameError(e) => {
                 errored.get_or_insert_with(|| error_reason(&e));

@@ -13,31 +13,53 @@
 //!   ([`crate::local_signature`]), диагностика `BudgetExhausted`;
 //! - [`CALLERS_MAX`]: свидетельства вызывающих — первые по адресу;
 //! - [`DEPTH_BAND`]: рекурсия запросов по конденсации ограничена полосой
-//!   высот — вызываемый из другой полосы берётся локально (правило от
-//!   графа, детерминировано);
+//!   глубин (глубина — вес самого тяжёлого пути вниз, вес компоненты до
+//!   `SCC_MAX` — её размер, иначе 1): вызываемый из другой полосы берётся
+//!   локально (правило от графа, детерминировано);
 //! - [`CLOSURE_MAX`]: сколько вызываемых прогревает клик до `high`
 //!   ([`crate::warm_closure`]); больше — прогрева нет, значение то же.
 //!
-//! Пороги — `max(64, 4 × максимум)` по корпусу и выборке System32 (замер
+//! Пороги — `max(64, 4 × максимум)` по корпусу и System32 (`SCC_MAX` —
+//! ниже, по памяти неподвижной точки; замер
 //! `cargo xtask measure call_budgets`, журнал — checkpoint MEM-1a);
 //! тест `budgets_are_above_every_normal_image` (`signature_gate`) пинует,
 //! что на корпусе ни один бюджет не срабатывает.
 
-use vect_analysis::scc::{condensation_heights, sccs_callees_first};
+use vect_analysis::scc::{condensation_depths, sccs_callees_first};
 
 use crate::calls_query::call_graph;
 use crate::queries::functions;
 use crate::{Db, ImageInput};
 
+// Пороги — `max(64, 4 × максимум)` (кроме `SCC_MAX`, см. у него) по замеру
+// `call_budgets` (корпус, 84 образа, и все 3145 нативных x64 DLL System32
+// ≤ 32 МиБ, 2026-10-05): компонента — 2492 (mshtml.dll; edgehtml 2375, Chakra 983), вызывающих —
+// 31 093 (Windows.UI.Xaml.dll), глубина без бюджета — 2618 (mshtml),
+// замыкание — 14 733 (edgehtml). L2Reborn `L2.exe`: 16 569 / 6541 / 16 617 /
+// 22 472. Тест `budgets_are_above_every_normal_image` пинует числа замера.
+
 /// Компонента больше — внутри неё нет неподвижной точки.
-pub const SCC_MAX: u32 = 256;
-/// Сколько вызывающих (первых по адресу) дают свидетельство сигнатуре.
-pub const CALLERS_MAX: usize = 1024;
-/// Ширина полосы высот конденсации, внутри которой сигнатура спрашивает
-/// сигнатуры вызываемых: глубина рекурсии запросов — не больше полосы.
-pub const DEPTH_BAND: u32 = 512;
-/// Сколько функций замыкания вызываемых прогревает клик перед `high`.
-pub const CLOSURE_MAX: usize = 4096;
+///
+/// **Не `4 × 2492`, а 4096 (×1,64 над наибольшей нормальной) — по памяти.**
+/// Неподвижная точка salsa по компоненте из `n` функций держит ~48 байт на
+/// пару её членов (`hostile_gate`, компонента-кольцо: 1000 — 62 МиБ, 2500 —
+/// 316, 4096 — 816, 6000 — 1722, 10 000 — 4721 МиБ пика; от числа рёбер не
+/// зависит): `4 × 2492` стоило бы 4,7 ГиБ на одну компоненту, больше потолка
+/// враждебного входа (2 ГиБ) и всего пика L2Reborn (4 ГиБ). 4096 — 0,8 ГиБ;
+/// mshtml.dll (2492) и все нормальные образы замера — внутри.
+pub const SCC_MAX: u32 = 4_096;
+/// Сколько вызывающих (первых по адресу) дают свидетельство сигнатуре
+/// (4 × 31 093).
+pub const CALLERS_MAX: usize = 125_000;
+/// Ширина полосы глубин конденсации, внутри которой сигнатура спрашивает
+/// сигнатуры вызываемых (4 × 2618): рекурсия запросов без прогрева — не
+/// глубже `DEPTH_BAND + SCC_MAX` уровней, ~2,8 КиБ на уровень в release
+/// (`tests/stack_probe.rs`) — 41 МиБ, в стеке потоков анализа
+/// ([`crate::ANALYSIS_STACK`], 256 МиБ) с запасом ×6.
+pub const DEPTH_BAND: u32 = 10_500;
+/// Сколько функций замыкания вызываемых прогревает клик перед `high`
+/// (4 × 14 733).
+pub const CLOSURE_MAX: usize = 60_000;
 
 /// Компонента функции в [`SccMap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,11 +68,12 @@ pub struct SccOf {
     pub id: u32,
     /// Сколько в ней функций.
     pub size: u32,
-    /// Высота в конденсации: самый длинный путь вниз по вызовам.
-    pub height: u32,
+    /// Глубина в конденсации: вес самого тяжёлого пути вниз, включая
+    /// саму компоненту ([`DEPTH_BAND`]).
+    pub depth: u32,
 }
 
-/// Компоненты сильной связности графа прямых вызовов образа и высоты их
+/// Компоненты сильной связности графа прямых вызовов образа и глубины их
 /// конденсации — L1, по образу.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SccMap {
@@ -62,7 +85,7 @@ pub struct SccMap {
     /// раньше; `starts[c]..starts[c + 1]` — члены компоненты `c`.
     members: Vec<u32>,
     starts: Vec<u32>,
-    height: Vec<u32>,
+    depth: Vec<u32>,
 }
 
 impl SccMap {
@@ -72,18 +95,18 @@ impl SccMap {
         let i = self.entries.binary_search(&entry).ok()?;
         let id = self.comp_of[i];
         let c = id as usize;
-        Some(SccOf { id, size: self.starts[c + 1] - self.starts[c], height: self.height[c] })
+        Some(SccOf { id, size: self.starts[c + 1] - self.starts[c], depth: self.depth[c] })
     }
 
     /// Сколько компонент.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.height.len()
+        self.depth.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.height.is_empty()
+        self.depth.is_empty()
     }
 
     /// Входы членов компоненты `id` по возрастанию.
@@ -94,10 +117,10 @@ impl SccMap {
             .map(|&i| self.entries[i as usize])
     }
 
-    /// Самый длинный путь конденсации (наибольшая высота); 0 у пустой.
+    /// Наибольшая глубина конденсации; 0 у пустой.
     #[must_use]
-    pub fn longest_path(&self) -> u32 {
-        self.height.iter().copied().max().unwrap_or(0)
+    pub fn max_depth(&self) -> u32 {
+        self.depth.iter().copied().max().unwrap_or(0)
     }
 
     /// Размер наибольшей компоненты; 0 у пустой.
@@ -137,12 +160,19 @@ pub fn call_sccs(db: &dyn Db, img: ImageInput) -> SccMap {
         }
     }
     starts.push(members.len() as u32);
-    let height = condensation_heights(&comps, &comp_of, next);
-    SccMap { entries, comp_of, members, starts, height }
+    // Вес компоненты — сколько кадров рекурсии запросов она даёт: до
+    // `SCC_MAX` — неподвижная точка по всем членам, сверх — ни одного
+    // вызова внутри (вызываемые той же компоненты — локально).
+    let weight = |c: usize| match comps[c].len() as u32 {
+        n if n <= SCC_MAX => n,
+        _ => 1,
+    };
+    let depth = condensation_depths(&comps, &comp_of, weight, next);
+    SccMap { entries, comp_of, members, starts, depth }
 }
 
-/// Полоса высот: вызываемый из другой полосы сигнатура берёт локально.
+/// Полоса глубин: вызываемый из другой полосы сигнатура берёт локально.
 #[must_use]
-pub fn depth_band(height: u32) -> u32 {
-    height / DEPTH_BAND
+pub fn depth_band(depth: u32) -> u32 {
+    depth / DEPTH_BAND
 }

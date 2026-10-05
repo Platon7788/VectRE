@@ -49,11 +49,11 @@
 //! Задача 3b добавила [`queries::stack_purge`] и [`queries::call_purges`]:
 //! `vir_ssa_raw(f)` строится с таблицей снятий по точкам вызова `f`, и это
 //! **единственная межпроцедурная зависимость** базы — SSA функции зависит от
-//! Low её прямых вызываемых (`call_purges(f)` → `stack_purge(g)` →
-//! `vir_low(g)`). Цикла нет и при рекурсии: Low никогда не зависит от
-//! вызывающих — только от страниц и CFG самой функции. После патча в теле
-//! `g` пересчитывается `stack_purge(g)`, и при равном ответе salsa
-//! откатывает дату — `vir_ssa` вызывающих не трогается.
+//! Low её прямых вызываемых (`call_purges(f)` → `stack_purge(g)` → Low `g`,
+//! с MEM-1a — транзитно, без мемо `vir_low(g)`). Цикла нет и при рекурсии:
+//! Low никогда не зависит от вызывающих — только от страниц и CFG самой
+//! функции. После патча в теле `g` пересчитывается `stack_purge(g)`, и при
+//! равном ответе salsa откатывает дату — `vir_ssa` вызывающих не трогается.
 //!
 //! Стадия B2 (задача 6) добавила [`high`] — VIR-High функции: `build_high`
 //! из SSA, кадра и сигнатур, затем `simplify` (egg) и `vect_deobf::deobf` в
@@ -142,6 +142,7 @@ pub mod queries;
 mod search;
 mod ssa_census_query;
 mod summary_query;
+mod warm;
 mod working_set;
 
 pub use call_budget::{
@@ -155,8 +156,9 @@ pub use data_query::{
     sized_prefix, string_label, string_labels,
 };
 pub use decomp_query::{
-    FrameFacts, abi_of, callee_reads, caller_sites, cap_cycle, decompile, decompile_with_names,
-    frame, frame_facts, high, signature, structure, types,
+    CallFacts, FrameFacts, LocalFacts, abi_of, call_facts, callee_reads, caller_sites, cap_cycle,
+    decompile, decompile_with_names, frame, frame_facts, high, local_facts, local_signature,
+    signature, structure, transient_divergence, types,
 };
 pub use diag_groups::{
     DiagCounts, DiagGroup, DiagLevel, diagnostic_counts, diagnostic_level, group_diagnostics,
@@ -200,6 +202,7 @@ pub use ssa_census_query::{
 };
 pub use summary_query::{FunctionSummary, function_summary};
 pub use vect_analysis::{DiscoveryProgress, clear_progress, discovery_stage, install_progress};
+pub use warm::{ANALYSIS_STACK, warm_closure, warm_signatures};
 pub use working_set::INTERACTIVE_WORKING_SET;
 
 use std::path::Path;

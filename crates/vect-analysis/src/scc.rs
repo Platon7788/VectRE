@@ -73,30 +73,38 @@ where
     out
 }
 
-/// Высота каждой компоненты конденсации — длина самого длинного пути вниз
-/// (к компоненте без вызываемых снаружи, у той высота 0). `comps` — в
-/// порядке [`sccs_callees_first`], `comp_of[v]` — номер компоненты узла;
-/// ответ — по номеру компоненты. Без рекурсии: вызываемые раньше.
-pub fn condensation_heights<I, F>(comps: &[Vec<usize>], comp_of: &[u32], mut succ: F) -> Vec<u32>
+/// Глубина каждой компоненты конденсации — наибольший вес пути вниз,
+/// включая её саму: `depth(c) = weight(c) + max(depth(вызываемых компонент))`,
+/// у компоненты без вызываемых снаружи — `weight(c)`. С весом 1 — число
+/// компонент на самом длинном пути вниз. `comps` — в порядке
+/// [`sccs_callees_first`], `comp_of[v]` — номер компоненты узла; ответ — по
+/// номеру компоненты. Без рекурсии: вызываемые раньше.
+pub fn condensation_depths<I, F, W>(
+    comps: &[Vec<usize>],
+    comp_of: &[u32],
+    mut weight: W,
+    mut succ: F,
+) -> Vec<u32>
 where
     F: FnMut(usize) -> I,
     I: IntoIterator<Item = usize>,
+    W: FnMut(usize) -> u32,
 {
-    let mut height = vec![0u32; comps.len()];
+    let mut depth = vec![0u32; comps.len()];
     for (c, members) in comps.iter().enumerate() {
-        let mut h = 0u32;
+        let mut below = 0u32;
         for &v in members {
             for w in succ(v) {
                 let Some(&cw) = comp_of.get(w) else { continue };
                 let cw = cw as usize;
                 if cw != c {
-                    h = h.max(height[cw].saturating_add(1));
+                    below = below.max(depth[cw]);
                 }
             }
         }
-        height[c] = h;
+        depth[c] = below.saturating_add(weight(c));
     }
-    height
+    depth
 }
 
 #[cfg(test)]
@@ -120,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn heights_are_the_longest_path_down() {
+    fn depths_are_the_heaviest_path_down() {
         // 0 -> 1 -> 2, 0 -> 2, 3 <-> 4 -> 2.
         let g = graph(&[(0, 1), (1, 2), (0, 2), (3, 4), (4, 3), (4, 2)], 5);
         let comps = sccs_callees_first(5, |v| g[v].iter().copied());
@@ -130,9 +138,14 @@ mod tests {
                 comp_of[v] = i as u32;
             }
         }
-        let h = condensation_heights(&comps, &comp_of, |v| g[v].iter().copied());
-        let of = |v: usize| h[comp_of[v] as usize];
-        assert_eq!((of(0), of(1), of(2), of(3), of(4)), (2, 1, 0, 1, 1));
+        let succ = |v: usize| g[v].iter().copied();
+        let d = condensation_depths(&comps, &comp_of, |_| 1, succ);
+        let of = |v: usize| d[comp_of[v] as usize];
+        assert_eq!((of(0), of(1), of(2), of(3), of(4)), (3, 2, 1, 2, 2));
+        // Вес — размер компоненты: цикл 3 <-> 4 весит 2.
+        let d = condensation_depths(&comps, &comp_of, |c| comps[c].len() as u32, succ);
+        let of = |v: usize| d[comp_of[v] as usize];
+        assert_eq!((of(0), of(2), of(3)), (3, 1, 3));
     }
 
     #[test]

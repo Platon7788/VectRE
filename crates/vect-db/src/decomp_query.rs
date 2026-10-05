@@ -46,6 +46,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use vect_analysis::{LiftedFunc, SsaBuildError};
 use vect_decomp::abi::Abi;
 use vect_decomp::frame::{Frame, analyze_frame_with};
 use vect_decomp::high::{HighFunc, build_high};
@@ -54,16 +55,20 @@ use vect_decomp::{
     Budget, CalleeReads, Decompiled, Diagnostic, DiagnosticKind, Meter, Partial, Profile,
     Structured, build_structure, emit_c_named, infer, simplify, types_for_func,
 };
-use vect_ir::Operand;
+use vect_ir::{Operand, SsaFunc};
 use vect_types::{Field, Type, TypeId, TypeStore};
 
 use crate::queries::{Function, functions, vir_low, vir_ssa};
 use crate::{Db, ImageInput, PageSource};
 
+mod local;
 mod signature_query;
+pub(crate) mod transient;
+pub use transient::transient_divergence;
 
+pub use local::{FrameFacts, LocalFacts, frame_facts, local_facts, local_signature};
 use signature_query::direct_calls_of;
-pub use signature_query::{caller_sites, cap_cycle, signature};
+pub use signature_query::{CallFacts, call_facts, caller_sites, cap_cycle, signature};
 
 /// ABI образа: `bits` только из `ImageInput.parsed`, как у `disassembler`.
 pub fn abi_of(db: &dyn Db, img: ImageInput) -> Abi {
@@ -92,14 +97,26 @@ pub fn abi_of(db: &dyn Db, img: ImageInput) -> Abi {
 pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Frame> {
     let _prof = prof_core::profile_scope!("db::frame", "{:#x}", f.entry(db));
     db.note_l2();
+    frame_of(db, img, f, vir_low(db, img, f), vir_ssa(db, img, f))
+}
+
+/// Кадр по готовым Low и SSA — тело [`frame`], общее с транзитным
+/// конвейером ([`transient`], MEM-1a).
+pub(crate) fn frame_of<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+    low: &LiftedFunc,
+    ssa: &Result<SsaFunc, SsaBuildError>,
+) -> Partial<Frame> {
     let entry = f.entry(db);
-    if let Some(r) = vir_low(db, img, f).refused.first() {
+    if let Some(r) = low.refused.first() {
         return Partial::partial(
             Frame::empty(),
             Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: r.error.to_string() },
         );
     }
-    let ssa = match vir_ssa(db, img, f) {
+    let ssa = match ssa {
         Ok(ssa) => ssa,
         Err(e) => {
             return Partial::partial(
@@ -114,31 +131,6 @@ pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial
         crate::queries::noreturn_calls(db, img, f),
         Budget::deterministic(Profile::Default),
     )
-}
-
-/// Итог кадра, который показывает заголовок функции в листинге: сошёлся ли
-/// кадр целиком, сколько выходов `ret` и хвостовых переходов.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FrameFacts {
-    pub balanced: bool,
-    pub returns: u32,
-    pub tails: u32,
-}
-
-/// [`FrameFacts`] функции `f` — L1 (RV-C 5): десяток байт вместо кадра
-/// размером с SSA. Заголовки функций чанка листинга читают его, а не
-/// [`frame`]: чанк с заголовками больше рабочего набора
-/// ([`crate::INTERACTIVE_WORKING_SET`]) иначе вытеснял бы кадры своих же
-/// функций на каждом показе и пересчитывал их. Читает кадр только своей
-/// функции — межфункциональных рёбер через L2 нет (`working_set`).
-#[salsa::tracked(returns(copy))]
-pub fn frame_facts<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> FrameFacts {
-    let fr = frame(db, img, f);
-    FrameFacts {
-        balanced: fr.done,
-        returns: u32::try_from(fr.value.returns.len()).unwrap_or(u32::MAX),
-        tails: u32::try_from(fr.value.tails.len()).unwrap_or(u32::MAX),
-    }
 }
 
 /// VIR-High функции `f` (B2/G): SSA после проходов, кадр, сигнатура

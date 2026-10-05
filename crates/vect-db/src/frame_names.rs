@@ -37,8 +37,9 @@ use vect_decomp::frame::Rel;
 use vect_disasm::{MemAccess, MemBase};
 use vect_ir::{OpCode, Operand, Space};
 
-use crate::queries::{Function, cfg, disassembler, functions, stack_purge, vir_low, vir_ssa};
-use crate::{Db, ImageInput, PageSource, frame};
+use crate::decomp_query::transient::transient;
+use crate::queries::{Function, cfg, disassembler, functions, stack_purge};
+use crate::{Db, ImageInput, PageSource, frame_facts};
 
 pub use tokens::{FramedKind, FramedTok, frame_named};
 
@@ -190,18 +191,19 @@ fn single(ks: impl IntoIterator<Item = i64>) -> Option<i64> {
 }
 
 /// Имена кадра функции `f` (см. модуль) — L1: десятки записей на функцию,
-/// а читает кадр и SSA (L2) только своей функции, как
-/// [`crate::frame_facts`].
+/// а кадр и SSA только своей функции строит транзитно и мемо L2 не
+/// оставляет (MEM-1a), как [`crate::frame_facts`].
 #[salsa::tracked(returns(ref))]
 pub fn frame_refs<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> FrameRefs {
     let _prof = prof_core::profile_scope!("db::frame_refs", "{:#x}", f.entry(db));
-    let fr = frame(db, img, f);
+    let t = transient(db, img, f);
+    let fr = t.frame(db, img, f);
     if fr.value.rel.is_empty()
         || fr.diagnostics.iter().any(|d| d.kind == DiagnosticKind::BudgetExhausted)
     {
         return FrameRefs::default();
     }
-    let Ok(ssa) = vir_ssa(db, img, f) else { return FrameRefs::default() };
+    let Ok(ssa) = &t.ssa else { return FrameRefs::default() };
     let rel = &fr.value.rel;
     let mut seen: BTreeMap<u64, Seen> = BTreeMap::new();
     for b in &ssa.blocks {
@@ -238,7 +240,7 @@ pub fn frame_refs<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Fr
     // (`Engine.dll`: `[esp+14h+arg_8]` у IDA и `var_8` у нас после
     // `call RegOpenKeyExA`). Такие операнды — «не доказано», без имени.
     let unsure = if parsed.bits() == 32 && !fr.value.balanced {
-        after_unknown_purge(db, img, f)
+        after_unknown_purge(db, img, f, &t.low)
     } else {
         Unsure::default()
     };
@@ -322,9 +324,13 @@ impl Unsure {
     }
 }
 
-fn after_unknown_purge<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Unsure {
+fn after_unknown_purge<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+    low: &vect_analysis::LiftedFunc,
+) -> Unsure {
     let found = functions(db, img);
-    let low = vir_low(db, img, f);
     let graph = cfg(db, img, f);
     let mut out = Unsure::default();
     let mut stack = Vec::new();
@@ -339,7 +345,7 @@ fn after_unknown_purge<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) 
                     let callee = Function::new(db, t.offset);
                     found.binary_search(&t.offset).is_ok()
                         && stack_purge(db, img, callee).is_some()
-                        && frame(db, img, callee).value.balanced
+                        && frame_facts(db, img, callee).sp_balanced
                 })
             }
             OpCode::CallInd => false,

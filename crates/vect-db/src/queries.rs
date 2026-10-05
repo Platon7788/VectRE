@@ -12,9 +12,10 @@
 //! несколько образов (стадия D), и ключ запроса обязан уметь это уже сейчас.
 //!
 //! Единственная межпроцедурная зависимость (B1, задача 3b): SSA функции
-//! зависит от Low её прямых вызываемых — через [`call_purges`] →
-//! [`stack_purge`] → `vir_low(цель)`. Цикла нет и при рекурсии: Low
-//! функции не зависит ни от кого, кроме её собственных страниц и CFG.
+//! зависит от `ret imm` её прямых вызываемых — через [`call_purges`] →
+//! [`stack_purge`] (L1; Low цели он строит транзитно, MEM-1a). Цикла нет и
+//! при рекурсии: Low функции не зависит ни от кого, кроме её собственных
+//! страниц и CFG.
 
 use rdex::facts::{MAX_PDATA_FILLER_RUN, PdataStart, pdata_start};
 use vect_analysis::oracle2::ImageMap;
@@ -546,6 +547,15 @@ pub fn is_noreturn<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> b
 pub fn vir_low<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> LiftedFunc {
     let _prof = prof_core::profile_scope!("db::vir_low", "{:#x}", f.entry(db));
     db.note_l2();
+    lift_of(db, img, f)
+}
+
+/// Подъём функции `f` без мемо — тело [`vir_low`], общее с транзитным
+/// конвейером (`decomp_query::transient`, MEM-1a): L1-запросы, которым нужен
+/// Low, строят его здесь и не оставляют мемо L2.
+///
+/// На входе опрашивает пробу отмены базы (`cancel::poll`, RV-C 7).
+pub(crate) fn lift_of<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> LiftedFunc {
     crate::cancel::poll(db);
     let bits = img.parsed(db).bits();
     let dis = disassembler(bits);
@@ -555,9 +565,13 @@ pub fn vir_low<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Lifte
 /// `ret imm` функции `f` по её Low: `imm`, если все её `Return` согласны,
 /// `Some(0)` у простого `ret`, `None` — нет `Return` или они расходятся
 /// ([`vect_analysis::stack_purge`]).
+///
+/// L1, и Low строит **транзитно** ([`lift_of`], MEM-1a «L1 не читает L2»):
+/// его спрашивают о каждом прямом вызываемом, и через мемо `vir_low` это
+/// оставляло бы L2 всех вызываемых до вытеснения.
 #[salsa::tracked(returns(copy))]
 pub fn stack_purge<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Option<u32> {
-    purge_of(vir_low(db, img, f))
+    purge_of(&lift_of(db, img, f))
 }
 
 /// Снятия аргументов вызываемыми по точкам вызова `f`: адрес `Call` с
@@ -566,14 +580,23 @@ pub fn stack_purge<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> O
 /// у функции, все вызываемые которой `cdecl`, она пуста, как у x64 вообще.
 /// Цель, которой нет среди `functions`, пропускается: у неё нет CFG, и
 /// спрашивать её Low значило бы поднимать что попало.
+///
+/// Читает мемо `vir_low` своей функции, поэтому спрашивает его только
+/// [`vir_ssa_raw`] (слой L2, Low у него уже в мемо); транзитный конвейер и
+/// перепись SSA берут ту же таблицу [`purges_of`] от своего Low (MEM-1a).
 #[salsa::tracked(returns(ref))]
 pub fn call_purges<'db>(
     db: &'db dyn Db,
     img: ImageInput,
     f: Function<'db>,
 ) -> ImageHashMap<u64, u32> {
+    purges_of(db, img, vir_low(db, img, f))
+}
+
+/// Таблица [`call_purges`] по готовому Low `low` — общая с транзитным
+/// конвейером (MEM-1a), который строит Low сам.
+pub(crate) fn purges_of(db: &dyn Db, img: ImageInput, low: &LiftedFunc) -> ImageHashMap<u64, u32> {
     let found = functions(db, img);
-    let low = vir_low(db, img, f);
     let mut purges = ImageHashMap::default();
     for (id, op) in low.ir.ops() {
         if op.code != OpCode::Call {
@@ -612,8 +635,20 @@ pub fn vir_ssa_raw<'db>(
 ) -> Result<SsaFunc, SsaBuildError> {
     let _prof = prof_core::profile_scope!("db::vir_ssa_raw", "{:#x}", f.entry(db));
     db.note_l2();
+    ssa_raw_of(db, img, f, vir_low(db, img, f), call_purges(db, img, f))
+}
+
+/// SSA до проходов по готовым Low и таблице снятий — тело [`vir_ssa_raw`],
+/// общее с транзитным конвейером (MEM-1a).
+pub(crate) fn ssa_raw_of<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+    low: &LiftedFunc,
+    purges: &ImageHashMap<u64, u32>,
+) -> Result<SsaFunc, SsaBuildError> {
     let layout = X86Lifter::new(img.parsed(db).bits()).layout();
-    build_ssa_with_purges(vir_low(db, img, f), cfg(db, img, f), &layout, call_purges(db, img, f))
+    build_ssa_with_purges(low, cfg(db, img, f), &layout, purges)
 }
 
 /// SSA функции `f` после проходов (§6): копия [`vir_ssa_raw`] с прогнанными

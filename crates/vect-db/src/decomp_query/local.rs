@@ -1,0 +1,93 @@
+//! Локальные итоги функции — L1 без вызываемых и вызывающих (MEM-1a, дизайн
+//! §2.7 c): итог кадра для заголовка листинга ([`frame_facts`]) и локальная
+//! сигнатура ([`local_signature`]) — то, что листинг показывает, не дожидаясь
+//! межпроцедурного анализа, и что [`super::signature`] берёт за вызываемых
+//! сверх бюджета.
+
+use vect_decomp::signature::{Signature, infer_signature};
+use vect_decomp::{Budget, Diagnostic, DiagnosticKind, Partial, Profile};
+
+use super::abi_of;
+use super::signature_query::with_frame_diagnostics;
+use super::transient::transient;
+use crate::queries::Function;
+use crate::{Db, ImageInput};
+
+/// Итог кадра, который показывает заголовок функции в листинге: сошёлся ли
+/// кадр целиком, сколько выходов `ret` и хвостовых переходов.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FrameFacts {
+    /// Кадр посчитан целиком, без диагностик (`Partial::done`).
+    pub balanced: bool,
+    pub returns: u32,
+    pub tails: u32,
+    /// `Frame::balanced`: SP на всех выходах сходится — бывает и у кадра с
+    /// диагностиками. Имена кадра вызывающего ([`crate::frame_refs`]) по нему
+    /// судят, доказана ли очистка стека вызываемым.
+    pub sp_balanced: bool,
+}
+
+/// Локальные итоги функции: [`FrameFacts`] и сигнатура без вызываемых и
+/// вызывающих.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalFacts {
+    pub frame: FrameFacts,
+    pub signature: Partial<Signature>,
+}
+
+/// [`LocalFacts`] функции `f` — L1: десяток байт и сигнатура вместо кадра
+/// размером с SSA. SSA и кадр строятся транзитно и мемо L2 не оставляют
+/// (MEM-1a): заголовки чанка листинга читают его, и чанк с заголовками
+/// больше рабочего набора ([`crate::INTERACTIVE_WORKING_SET`]) не вытесняет
+/// кадры своих же функций. Читает только свою функцию — ни вызываемых, ни
+/// вызывающих, поэтому не цикличен и не ждёт межпроцедурного анализа.
+#[salsa::tracked(returns(ref))]
+pub fn local_facts<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> LocalFacts {
+    let _prof = prof_core::profile_scope!("db::local_facts", "{:#x}", f.entry(db));
+    let entry = f.entry(db);
+    let abi = abi_of(db, img);
+    let t = transient(db, img, f);
+    let fr = t.frame(db, img, f);
+    let frame = FrameFacts {
+        balanced: fr.done,
+        returns: u32::try_from(fr.value.returns.len()).unwrap_or(u32::MAX),
+        tails: u32::try_from(fr.value.tails.len()).unwrap_or(u32::MAX),
+        sp_balanced: fr.value.balanced,
+    };
+    let signature = match &t.ssa {
+        Ok(ssa) => with_frame_diagnostics(
+            infer_signature(
+                ssa,
+                &fr.value,
+                &abi,
+                &[],
+                &[],
+                Budget::deterministic(Profile::Default),
+            ),
+            &fr,
+            entry,
+        ),
+        Err(e) => Partial::partial(
+            Signature::bottom(&abi),
+            Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: e.to_string() },
+        ),
+    };
+    LocalFacts { frame, signature }
+}
+
+/// [`FrameFacts`] функции `f` — из [`local_facts`].
+pub fn frame_facts<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> FrameFacts {
+    local_facts(db, img, f).frame
+}
+
+/// Локальная сигнатура функции `f` (MEM-1a): [`infer_signature`] по её SSA и
+/// кадру **без** вызываемых и вызывающих — то, что листинг показывает до
+/// прогрева (с пометкой `local`), и то, что [`super::signature`] берёт за
+/// вызываемого сверх бюджета. Не циклична.
+pub fn local_signature<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> &'db Partial<Signature> {
+    &local_facts(db, img, f).signature
+}
