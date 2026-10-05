@@ -128,7 +128,12 @@ fn a_patch_reexecutes_the_verdicts_of_the_functions_that_read_the_page_and_the_c
         );
     }
     // Перепись лифтера читает те же страницы, что `cfg`, — и пересчитывается
-    // у тех же функций; вердикт SSA — только там, где изменился подъём.
+    // у тех же функций. Вердикт SSA до MEM-1a шёл через мемо `vir_low` и
+    // пересчитывался только там, где изменился подъём (< 10 %); с MEM-1a он
+    // строит Low/SSA транзитно («L1 не читает L2»: перепись не держит L2
+    // всего образа) и пересчитывается у функций, читавших страницу, — не
+    // больше, чем `cfg` (notepad x64: 108 из 525). Выше уже проверено, что
+    // чужих среди них нет.
     assert!(
         reran.cfg.len() * 2 < all.len(),
         "cfg re-executed for {} of {}",
@@ -136,10 +141,11 @@ fn a_patch_reexecutes_the_verdicts_of_the_functions_that_read_the_page_and_the_c
         all.len()
     );
     assert!(
-        reran.ssa_verdict.len() * 10 < all.len(),
-        "ssa_verdict re-executed for {} of {}",
+        reran.ssa_verdict.len() <= reran.cfg.len(),
+        "ssa_verdict re-executed for {} of {}, cfg for {}",
         reran.ssa_verdict.len(),
-        all.len()
+        all.len(),
+        reran.cfg.len()
     );
 
     // Патч может открыть новую функцию (на notepad64 первый патч плана

@@ -581,16 +581,20 @@ pub fn stack_purge<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> O
 /// Цель, которой нет среди `functions`, пропускается: у неё нет CFG, и
 /// спрашивать её Low значило бы поднимать что попало.
 ///
-/// Читает мемо `vir_low` своей функции, поэтому спрашивает его только
-/// [`vir_ssa_raw`] (слой L2, Low у него уже в мемо); транзитный конвейер и
-/// перепись SSA берут ту же таблицу [`purges_of`] от своего Low (MEM-1a).
+/// L1, и Low своей функции строит транзитно ([`lift_of`], MEM-1a «L1 не
+/// читает L2»). Это мемо — и **заслон**: `vir_ssa_raw` и транзитный конвейер
+/// (`signature`, `call_facts`, `local_facts`, перепись SSA) читают таблицу
+/// через него, а не через [`purges_of`] напрямую, — иначе каждый из них
+/// зависел бы от `functions` сам, и патч, сдвинувший список функций без
+/// смены снятий, пересчитывал бы их по всему образу
+/// (`census_patch_test`).
 #[salsa::tracked(returns(ref))]
 pub fn call_purges<'db>(
     db: &'db dyn Db,
     img: ImageInput,
     f: Function<'db>,
 ) -> ImageHashMap<u64, u32> {
-    purges_of(db, img, vir_low(db, img, f))
+    purges_of(db, img, &lift_of(db, img, f))
 }
 
 /// Таблица [`call_purges`] по готовому Low `low` — общая с транзитным

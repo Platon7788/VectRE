@@ -11,7 +11,7 @@
 //! как писались через мемо, — инкрементальность та же.
 //!
 //! Тождество с мемо — по построению (тела запросов L2 зовут те же
-//! `lift_of` / `purges_of` / `ssa_raw_of` / `frame_of`) и проверкой:
+//! `lift_of` / `call_purges` / `ssa_raw_of` / `frame_of`) и проверкой:
 //! `transient_matches_memo` в `signature_gate` сверяет по всему корпусу.
 //! Цена — функцию, которую потом откроет пользователь, SSA строится ещё раз
 //! для мемо L2 (дизайн §11).
@@ -22,7 +22,7 @@ use vect_decomp::frame::Frame;
 use vect_ir::SsaFunc;
 
 use super::frame_of;
-use crate::queries::{Function, lift_of, purges_of, ssa_raw_of};
+use crate::queries::{Function, call_purges, lift_of, ssa_raw_of};
 use crate::{Db, ImageInput};
 
 /// Low и SSA (после проходов) одной функции, построенные без мемо.
@@ -51,7 +51,8 @@ pub(crate) fn transient_raw<'db>(
     f: Function<'db>,
 ) -> (LiftedFunc, Result<SsaFunc, SsaBuildError>, vect_ir::ImageHashMap<u64, u32>) {
     let low = lift_of(db, img, f);
-    let purges = purges_of(db, img, &low);
+    // Таблица — через мемо `call_purges` (заслон от `functions`, см. его док).
+    let purges = call_purges(db, img, f).clone();
     let raw = ssa_raw_of(db, img, f, &low, &purges);
     (low, raw, purges)
 }
