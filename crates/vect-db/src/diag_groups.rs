@@ -83,7 +83,7 @@ impl DiagGroup {
     }
 
     /// Одна строка о группе: у одиночной — сама строка; у группы — код,
-    /// число, где, имена и что это значит:
+    /// число, где и [`Self::detail`]:
     /// `PE1011 ×10 (image load): .text, .rdata, … — <смысл>`.
     #[must_use]
     pub fn summary(&self) -> String {
@@ -95,19 +95,32 @@ impl DiagGroup {
         if !self.context.is_empty() {
             out.push_str(&format!(" ({})", self.context));
         }
+        out.push_str(": ");
+        out.push_str(&self.detail());
+        out
+    }
+
+    /// Группа без кода, числа и «где»: имена и что это значит
+    /// (`.text, .rdata, … — <смысл>`); у одиночной — сама строка.
+    #[must_use]
+    pub fn detail(&self) -> String {
+        if self.count() == 1 {
+            return self.lines[0].clone();
+        }
+        let mut out = String::new();
         if !self.subjects.is_empty() {
-            out.push_str(": ");
             let shown: Vec<&str> =
                 self.subjects.iter().take(SUBJECTS_SHOWN).map(String::as_str).collect();
             out.push_str(&shown.join(", "));
             if self.subjects.len() > SUBJECTS_SHOWN {
                 out.push_str(&format!(", … +{}", self.subjects.len() - SUBJECTS_SHOWN));
             }
+            out.push_str(" — ");
         }
         match &self.meaning {
-            Some(m) => out.push_str(&format!(" — {m}")),
+            Some(m) => out.push_str(m),
             // Без своей фразы — первая строка группы образцом.
-            None => out.push_str(&format!(" — first: {}", self.lines[0])),
+            None => out.push_str(&format!("first: {}", self.lines[0])),
         }
         out
     }
