@@ -39,7 +39,11 @@ struct Row {
     max_callers: usize,
     p99_callers: usize,
     max_callees: usize,
-    longest_path: u32,
+    /// Компонент на самом длинном пути вниз (вес 1).
+    path: u32,
+    /// Глубина без бюджета: вес компоненты — её размер (сколько кадров
+    /// рекурсии `signature` даёт путь, неподвижная точка — по всем членам).
+    heavy: u32,
     /// Наибольшее замыкание вызываемых по выборке (каждая 16-я функция),
     /// с потолком [`CLOSURE_CAP`].
     max_closure: usize,
@@ -104,6 +108,7 @@ fn measure_image(path: &Path, label: &str, pdb: Option<&Path>) -> Option<Row> {
         }
         max_closure = max_closure.max(seen.len() - 1);
     }
+    let depths = unbudgeted_depths(found, graph);
     let row = Row {
         label: label.to_owned(),
         functions: found.len(),
@@ -114,7 +119,8 @@ fn measure_image(path: &Path, label: &str, pdb: Option<&Path>) -> Option<Row> {
         max_callers: callers.last().copied().unwrap_or(0),
         p99_callers: p99,
         max_callees: graph.callees.values().map(Vec::len).max().unwrap_or(0),
-        longest_path: sccs.longest_path(),
+        path: depths.0,
+        heavy: depths.1,
         max_closure,
         secs: t.elapsed().as_secs_f64(),
         peak_mib: meter.finish().peak_private.map_or(0, |b| b >> 20),
@@ -125,7 +131,7 @@ fn measure_image(path: &Path, label: &str, pdb: Option<&Path>) -> Option<Row> {
 
 fn line(r: &Row) -> String {
     format!(
-        "  {:<44} fns {:>7} edges {:>8} comps {:>7} cyclic {:>6} | scc {:>6} callers max {:>6} p99 {:>5} | callees {:>6} | path {:>6} | closure {:>6} | {:>6.1} s {:>6} MiB",
+        "  {:<44} fns {:>7} edges {:>8} comps {:>7} cyclic {:>6} | scc {:>6} callers max {:>6} p99 {:>5} | callees {:>6} | path {:>4} heavy {:>6} | closure {:>6} | {:>6.1} s {:>6} MiB",
         r.label,
         r.functions,
         r.edges,
@@ -135,7 +141,8 @@ fn line(r: &Row) -> String {
         r.max_callers,
         r.p99_callers,
         r.max_callees,
-        r.longest_path,
+        r.path,
+        r.heavy,
         r.max_closure,
         r.secs,
         r.peak_mib
@@ -156,7 +163,8 @@ fn summary(tag: &str, rows: &[Row], out: &mut String) {
     top("callers", &|r| r.max_callers as u64, out);
     top("callers p99", &|r| r.p99_callers as u64, out);
     top("callees", &|r| r.max_callees as u64, out);
-    top("path", &|r| u64::from(r.longest_path), out);
+    top("path", &|r| u64::from(r.path), out);
+    top("heavy depth", &|r| u64::from(r.heavy), out);
     top("closure", &|r| r.max_closure as u64, out);
     // Распределение размеров наибольшей компоненты по образам.
     let bands = [(0u32, 1u32), (2, 4), (5, 16), (17, 64), (65, 256), (257, u32::MAX)];
@@ -237,4 +245,29 @@ fn inner() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/call_budgets");
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join("report.txt"), &out);
+}
+
+/// Самый длинный путь конденсации (вес компоненты 1) и самый тяжёлый (вес —
+/// размер компоненты) — без бюджетов `call_sccs`.
+fn unbudgeted_depths(found: &[u64], graph: &vect_db::CallGraph) -> (u32, u32) {
+    use vect_analysis::scc::{condensation_depths, sccs_callees_first};
+    let succ: Vec<Vec<usize>> = found
+        .iter()
+        .map(|e| {
+            graph.callees.get(e).map_or_else(Vec::new, |cs| {
+                cs.iter().filter_map(|c| found.binary_search(c).ok()).collect()
+            })
+        })
+        .collect();
+    let next = |v: usize| succ[v].iter().copied();
+    let comps = sccs_callees_first(found.len(), next);
+    let mut comp_of = vec![0u32; found.len()];
+    for (c, m) in comps.iter().enumerate() {
+        for &v in m {
+            comp_of[v] = c as u32;
+        }
+    }
+    let path = condensation_depths(&comps, &comp_of, |_| 1, next);
+    let heavy = condensation_depths(&comps, &comp_of, |c| comps[c].len() as u32, next);
+    (path.into_iter().max().unwrap_or(0), heavy.into_iter().max().unwrap_or(0))
 }
