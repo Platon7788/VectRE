@@ -35,9 +35,9 @@ use vect_analysis::CodeSource;
 use vect_decomp::DiagnosticKind;
 use vect_decomp::frame::Rel;
 use vect_disasm::{MemAccess, MemBase};
-use vect_ir::{OpCode, Operand};
+use vect_ir::{OpCode, Operand, Space};
 
-use crate::queries::{Function, disassembler, vir_ssa};
+use crate::queries::{Function, cfg, disassembler, functions, stack_purge, vir_low, vir_ssa};
 use crate::{Db, ImageInput, PageSource, frame};
 
 pub use tokens::{FramedKind, FramedTok, frame_named};
@@ -232,6 +232,17 @@ pub fn frame_refs<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Fr
         }
     }
     let parsed = img.parsed(db);
+    // LST-4: кадр x86 не сошёлся — за вызовом, чьей очистки стека мы не
+    // знаем (косвенный — импорт stdcall, цель вне `functions`), смещение SP
+    // взято в предположении «вызываемый не чистит» и может быть неверным
+    // (`Engine.dll`: `[esp+14h+arg_8]` у IDA и `var_8` у нас после
+    // `call RegOpenKeyExA`). Такие операнды — «не доказано», без имени.
+    let unsure = if parsed.bits() == 32 && !fr.value.balanced {
+        after_unknown_purge(db, img, f)
+    } else {
+        Unsure::default()
+    };
+    seen.retain(|&addr, _| !unsure.covers(addr));
     let ptr = (parsed.bits() / 8) as u8;
     let dis = disassembler(parsed.bits());
     let src = PageSource::new(db, img);
@@ -292,4 +303,59 @@ pub fn frame_refs<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Fr
         }
     }
     FrameRefs { base, ptr, ops, vars: kept }
+}
+
+/// Где SP функции может быть неверен: за вызовом с неизвестной очисткой
+/// стека — остаток его блока и всё, что достижимо из блока дальше.
+#[derive(Default)]
+struct Unsure {
+    /// Блоки целиком: `(start, end)`.
+    blocks: Vec<(u64, u64)>,
+    /// Хвосты блоков: от адреса за вызовом до конца блока.
+    tails: Vec<(u64, u64)>,
+}
+
+impl Unsure {
+    fn covers(&self, addr: u64) -> bool {
+        let inside = |&(s, e): &(u64, u64)| s <= addr && addr < e;
+        self.blocks.iter().any(inside) || self.tails.iter().any(inside)
+    }
+}
+
+fn after_unknown_purge<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Unsure {
+    let found = functions(db, img);
+    let low = vir_low(db, img, f);
+    let graph = cfg(db, img, f);
+    let mut out = Unsure::default();
+    let mut stack = Vec::new();
+    let mut reached = std::collections::BTreeSet::new();
+    for (id, op) in low.ir.ops() {
+        let known = match op.code {
+            OpCode::Call => {
+                op.inputs.first().filter(|t| t.space == Space::Const).is_some_and(|t| {
+                    found.binary_search(&t.offset).is_ok()
+                        && stack_purge(db, img, Function::new(db, t.offset)).is_some()
+                })
+            }
+            OpCode::CallInd => false,
+            _ => continue,
+        };
+        if known {
+            continue;
+        }
+        let at = low.ir.addr_of(id);
+        let Some(b) = graph.block_at(at) else { continue };
+        let block = graph.block(b);
+        out.tails.push((at + 1, block.end));
+        stack.extend(block.succs.iter().copied());
+    }
+    while let Some(b) = stack.pop() {
+        if !reached.insert(b) {
+            continue;
+        }
+        let block = graph.block(b);
+        out.blocks.push((block.start, block.end));
+        stack.extend(block.succs.iter().copied());
+    }
+    out
 }
