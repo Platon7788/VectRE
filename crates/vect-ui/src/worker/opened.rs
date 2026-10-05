@@ -92,6 +92,7 @@ pub(super) fn open_slot(
         l2: Arc::default(),
         seeds: Arc::new(Mutex::new(seeds::SeedState::opened_with(&user_seeds))),
         sig_ready: Arc::default(),
+        facts: Arc::default(),
     })
 }
 

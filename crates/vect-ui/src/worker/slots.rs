@@ -459,6 +459,7 @@ mod tests {
         let slot = open_slot(&path, None, Arc::from(Vec::<u64>::new())).expect("corpus");
         slot.db.set_telemetry(true);
         slot.functions_final.store(true, Ordering::Relaxed);
+        slot.facts.mark_ready();
         Some(slot)
     }
 
@@ -680,6 +681,7 @@ mod tests {
         let t = Instant::now();
         let _ = functions(&slot.db, slot.img).len();
         slot.functions_final.store(true, Ordering::Relaxed);
+        slot.facts.mark_ready();
         eprintln!("discovery {:?}", t.elapsed());
         let sections = crate::worker::doc_sections(slot.img.parsed(&slot.db));
         let text = sections.iter().find(|s| s.executable).expect("code section");

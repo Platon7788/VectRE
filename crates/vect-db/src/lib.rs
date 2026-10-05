@@ -178,7 +178,7 @@ pub use layout_query::{
     data_pointer_refs, image_diagnostics, layout_near, module_base_of, module_layout,
     module_rva_refs, pointer_relocations, rva_refs_near, section_at, section_index, unwind_infos,
 };
-pub use listing_query::{Insn, Listing, ListingBlock, listing, listing_in};
+pub use listing_query::{Insn, Listing, ListingBlock, listing, listing_in, listing_in_cfg};
 pub use name_forms::{
     NameDisplay, NameForms, SymbolClass, any_form, c_name, export_names_data, looks_mangled,
     name_forms, shown_name, symbol_class,
@@ -202,6 +202,9 @@ pub use ssa_census_query::{
 };
 pub use summary_query::{FunctionSummary, function_summary};
 pub use vect_analysis::{DiscoveryProgress, clear_progress, discovery_stage, install_progress};
+/// CFG функции (`queries::cfg`, `queries::local_cfg`) — потребителям без
+/// своей зависимости от `vect-ir`.
+pub use vect_ir::Cfg;
 pub use warm::{ANALYSIS_STACK, WarmStep, warm_closure, warm_signatures, warm_step};
 pub use working_set::INTERACTIVE_WORKING_SET;
 

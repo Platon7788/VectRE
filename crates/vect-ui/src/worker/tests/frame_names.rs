@@ -13,6 +13,7 @@ fn corpus(name: &str) -> Option<Opened> {
     let slot = open_slot(&path, None, Arc::from(Vec::<u64>::new())).expect("corpus");
     let _ = functions_of(&slot.db, slot.img).clone();
     slot.functions_final.store(true, Ordering::Relaxed);
+    slot.facts.mark_ready();
     Some(slot)
 }
 

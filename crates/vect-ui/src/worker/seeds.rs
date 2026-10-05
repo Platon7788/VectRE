@@ -164,6 +164,9 @@ pub(super) fn apply(
     // Барьер — без клона слота на этом потоке (см. `Slots::write`).
     let written = catch_unwind(AssertUnwindSafe(|| {
         opened.write(image_id, epoch, |slot| {
+            // MEM-1b: новая ревизия — факты образа считаются заново, чанки
+            // до тех пор — первым показом (модуль `facts`).
+            slot.facts.invalidate();
             let base = slot.img.parsed(&slot.db).base();
             let vas: Arc<[u64]> =
                 keys.iter().map(|&key| vect_project::annotation_va(key, base)).collect();

@@ -38,6 +38,7 @@ fn chunk_cost() {
         let slot = open_slot(Path::new(&path), None, Arc::from(Vec::<u64>::new())).expect("open");
         let funcs = functions_of(&slot.db, slot.img).len();
         slot.functions_final.store(true, Ordering::Relaxed);
+        slot.facts.mark_ready();
         let opened = t.elapsed();
         let sections = doc_sections(slot.img.parsed(&slot.db));
         let start = std::env::var("VECTRE_CHUNK_COST_ADDR")

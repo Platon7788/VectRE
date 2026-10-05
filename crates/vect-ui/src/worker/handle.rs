@@ -467,6 +467,10 @@ pub(super) fn handle_job(
                 total: 0,
             },
         },
+        Job::ImageFacts { image_id } => match slot_for(opened, image_id, msgs.epoch) {
+            Some(slot) => super::facts::compute(&slot, image_id),
+            None => Msg::ImageFacts { image_id, ready: false },
+        },
         Job::ListingChunk { image_id, key, names, display, look, comments, generation } => {
             match slot_for(opened, image_id, msgs.epoch) {
                 Some(slot) => {

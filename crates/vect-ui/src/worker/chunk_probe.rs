@@ -10,7 +10,7 @@ use vect_db::data_refs;
 use vect_db::queries::functions as functions_of;
 
 use super::Opened;
-use super::chunk::{build_chunk, crossing_insn, doc_sections};
+use super::chunk::{Code, build_chunk, crossing_insn, doc_sections};
 use super::opened::open_slot;
 use crate::listing_doc::{ChunkArrow, DocSection};
 
@@ -29,6 +29,7 @@ impl ChunkProbe {
     pub(crate) fn finish_discovery(&self) -> Vec<u64> {
         let funcs = functions_of(&self.0.db, self.0.img).clone();
         self.0.functions_final.store(true, Ordering::Relaxed);
+        self.0.facts.mark_ready();
         funcs
     }
 
@@ -76,7 +77,7 @@ impl ChunkProbe {
     /// Инструкция CFG на границе чанков (`crossing_insn`).
     pub(crate) fn crossing(&self, boundary: u64) -> Option<(u64, u64)> {
         let funcs = functions_of(&self.0.db, self.0.img);
-        crossing_insn(&self.0, funcs, boundary)
+        crossing_insn(&Code::of(&self.0, true), funcs, boundary)
     }
 
     /// База и образ слота (LST-3: доказательства по байтам при сверке с IDA).

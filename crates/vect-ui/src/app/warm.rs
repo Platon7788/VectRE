@@ -106,6 +106,23 @@ impl App {
         )
     }
 
+    /// MEM-1b: чанк с `addr` в документе и он полный (не первый показ до
+    /// фактов образа, `worker::facts`); нет — запросить.
+    pub(crate) fn harness_full_listing_chunk(&mut self, image_id: u64, addr: u64) -> bool {
+        let key = ListingDoc::chunk_key(addr);
+        let first_show = self.docs.get(&image_id).and_then(|d| d.chunk_lines(key)).map(|lines| {
+            lines.iter().any(|l| {
+                l.comment
+                    .as_ref()
+                    .is_some_and(|c| c.text.contains(crate::worker::FIRST_SHOW_NOTE))
+            })
+        });
+        match first_show {
+            Some(first) => !first,
+            None => self.harness_listing_chunk(image_id, addr),
+        }
+    }
+
     /// Запросить чанк листинга с `addr`; `true` — он уже в документе.
     pub(crate) fn harness_listing_chunk(&mut self, image_id: u64, addr: u64) -> bool {
         self.ensure_doc(image_id);

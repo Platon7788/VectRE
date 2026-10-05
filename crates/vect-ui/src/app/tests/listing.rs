@@ -140,3 +140,30 @@ fn a_section_click_goes_to_its_first_function_or_to_its_start_and_never_opens_he
     assert_eq!(app.view.status(), None);
     assert!(!app.hex_open);
 }
+
+/// MEM-1b: факты образа пришли — чанки первого показа (собранные до них)
+/// и чанки в пути забыты новым поколением документа; факты не посчитаны
+/// (`ready: false`) — документ не трогается.
+#[test]
+fn image_facts_ready_rebuilds_the_first_show_chunks() {
+    let mut app = app_with_project_image();
+    app.sample_sections.insert(1, vec![section(".text", 0x1400_1000, 0x1400_3000)]);
+    app.ensure_doc(1);
+    let line = || {
+        let mut l = egui_listing::Line::default();
+        egui_listing::LineBuilder::new(&mut l)
+            .kind(egui_listing::LineKind::Comment)
+            .comment("first show");
+        l.address = Some(0x1400_1000);
+        l
+    };
+    let generation = app.docs[&1].generation();
+    app.on_listing_chunk(1, 0x1400_1000, generation, vec![line()], Vec::new());
+    app.doc_requested.insert((1, 0x1400_2000));
+    app.handle_msg(Msg::ImageFacts { image_id: 1, ready: false });
+    assert!(app.docs[&1].has_chunk(0x1400_1000), "no facts — the first show stays");
+    app.handle_msg(Msg::ImageFacts { image_id: 1, ready: true });
+    assert!(!app.docs[&1].has_chunk(0x1400_1000), "rebuilt with the facts");
+    assert!(app.docs[&1].generation() > generation, "a chunk in flight is dropped on arrival");
+    assert!(!app.doc_requested.contains(&(1, 0x1400_2000)), "and asked again");
+}

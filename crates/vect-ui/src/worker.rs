@@ -18,6 +18,7 @@ mod discovery;
 mod dispatch;
 #[cfg(test)]
 mod exit_tests;
+mod facts;
 mod handle;
 #[cfg(test)]
 mod ida_listing;
@@ -67,6 +68,8 @@ use queue::PriQueues;
 use slots::{L2Upkeep, Slots};
 
 pub(crate) use banner::exception_code_label;
+#[cfg(any(test, feature = "test-harness"))]
+pub(crate) use chunk::FIRST_SHOW_NOTE;
 #[cfg(test)]
 pub(crate) use chunk::doc_sections;
 #[cfg(test)]
@@ -172,6 +175,10 @@ struct Opened {
     /// — заголовок листинга показывает её, остальным — локальную. Общее у
     /// всех клонов слота.
     sig_ready: Arc<warm::SigReady>,
+    /// MEM-1b: факты всего образа для полного чанка листинга готовы
+    /// (`Job::ImageFacts`); до них — первый показ (модуль `facts`). Общее у
+    /// всех клонов слота.
+    facts: Arc<facts::ImageFacts>,
 }
 
 /// Канал ответов задания: каждое `Msg` уходит с эпохой задания, чтобы UI

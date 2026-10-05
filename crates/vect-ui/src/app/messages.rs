@@ -492,6 +492,13 @@ impl App {
             Msg::SignaturesWarmed { image_id, warmed, next, done, total } => {
                 self.on_signatures_warmed(image_id, &warmed, next, done, total);
             }
+            // MEM-1b: чанки первого показа (без сигнатур и перекрёстков) —
+            // пересобрать полными; как смена имён, но анализ не повторяется.
+            Msg::ImageFacts { image_id, ready } => {
+                if ready {
+                    self.names_changed(image_id);
+                }
+            }
 
             Msg::SeedsApplied { image_id, rev, outcome } => {
                 // MG-4: `make_function` агента ждёт своего seed'а во входе слота.
@@ -646,6 +653,7 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::DataNames { image_id }
         | Job::Diagnostics { image_id }
         | Job::WarmSignatures { image_id, .. }
+        | Job::ImageFacts { image_id }
         | Job::ListingChunk { image_id, .. }
         | Job::Xrefs { image_id, .. }
         | Job::ApplySeeds { image_id, .. }
@@ -687,6 +695,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::DataNames { image_id, .. }
         | Msg::Diagnostics { image_id, .. }
         | Msg::SignaturesWarmed { image_id, .. }
+        | Msg::ImageFacts { image_id, .. }
         | Msg::CommentSet { image_id, .. }
         | Msg::UserFunctionAdded { image_id, .. }
         | Msg::ListingChunk { image_id, .. }

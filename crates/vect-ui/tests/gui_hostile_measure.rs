@@ -100,6 +100,14 @@ fn hostile_image_opens_lists_and_warms_in_the_gui() {
         lap.elapsed().as_secs_f64(),
         mib(peak.load(Ordering::Relaxed))
     );
+    // MEM-1b: первый экран — до фактов образа (`worker::facts`); полный
+    // (сигнатуры, перекрёстки) — когда они готовы.
+    assert!(h.wait_full_listing_chunk(tab.image_id, entry, LIMIT), "the full listing screen");
+    println!(
+        "full listing screen (image facts): {:.1} s after discovery, peak {} MiB",
+        lap.elapsed().as_secs_f64(),
+        mib(peak.load(Ordering::Relaxed))
+    );
     let lap = Instant::now();
     h.start_autoanalysis(tab.image_id);
     let mut snapshots_done: Option<Duration> = None;

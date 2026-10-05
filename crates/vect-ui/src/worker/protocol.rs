@@ -181,6 +181,13 @@ pub enum Job {
         image_id: u64,
         from: u32,
     },
+    /// MEM-1b: факты всего образа, которые нужны полному чанку листинга
+    /// (`noreturn_functions`, `call_graph`, `data_refs`) — после discovery и
+    /// после записи seed'ов (модуль `worker::facts`). Ставит сам пул; ответ
+    /// — `Msg::ImageFacts`.
+    ImageFacts {
+        image_id: u64,
+    },
     /// Имя функции в `.vectre` (overlay + журнал ops). Без проекта не шлётся.
     RenameFunction {
         project: PathBuf,
@@ -545,6 +552,14 @@ pub enum Msg {
         next: Option<u32>,
         done: usize,
         total: usize,
+    },
+    /// Ответ на [`Job::ImageFacts`]: `ready` — факты образа в мемо, чанки
+    /// листинга, собранные до них (без сигнатур и перекрёстков, на
+    /// `local_cfg`), пересобираются; `false` — не посчитаны (отмена,
+    /// паника, отказ по памяти), листинг остаётся на первом показе.
+    ImageFacts {
+        image_id: u64,
+        ready: bool,
     },
     /// Чанк непрерывного листинга. Пустой `lines` — чанк вне секций.
     /// `arrows` — переходы инструкций чанка парами адресов; в номера строк

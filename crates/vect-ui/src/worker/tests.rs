@@ -101,6 +101,7 @@ fn recv_reply(worker: &Worker) -> Option<Msg> {
                 | Msg::FunctionsPartial { .. }
                 | Msg::Opened { .. }
                 | Msg::Perf { .. }
+                | Msg::ImageFacts { .. }
         ) {
             continue;
         }

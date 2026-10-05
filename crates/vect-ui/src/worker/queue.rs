@@ -55,6 +55,8 @@ pub fn job_priority(job: &Job) -> JobPriority {
         Job::PersistFunctionIndex { .. } => JobPriority::Low,
         // MEM-1a: прогрев сигнатур — после всего, порциями (`worker::warm`).
         Job::WarmSignatures { .. } => JobPriority::Background,
+        // MEM-1b: факты образа ждёт полный листинг — раньше автоанализа.
+        Job::ImageFacts { .. } => JobPriority::Mid,
         // MG-1: не Low — там он стоял бы за всей очередью автоанализа
         // текущей вкладки, а следующий seed образа ждёт его (модуль `seeds`).
         Job::RefreshFunctions { .. } => JobPriority::Mid,
