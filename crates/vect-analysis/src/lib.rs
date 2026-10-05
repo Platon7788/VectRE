@@ -64,6 +64,7 @@ mod noreturn;
 pub mod oracle2;
 mod passes;
 mod purge;
+pub mod scc;
 mod ssa_build;
 mod ssa_metrics;
 
