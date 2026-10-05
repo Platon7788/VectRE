@@ -123,6 +123,7 @@ mod cancel;
 mod census_query;
 mod data_query;
 mod decomp_query;
+mod diag_groups;
 mod facts_query;
 mod find;
 mod fingerprint_query;
@@ -152,6 +153,10 @@ pub use data_query::{
 pub use decomp_query::{
     FrameFacts, abi_of, callee_reads, caller_sites, cap_cycle, decompile, decompile_with_names,
     frame, frame_facts, high, signature, structure, types,
+};
+pub use diag_groups::{
+    DiagCounts, DiagGroup, DiagLevel, diagnostic_counts, diagnostic_level, group_diagnostics,
+    image_diagnostic_groups,
 };
 pub use facts_query::{discovery_facts, function_map};
 pub use find::{FindScan, MAX_FIND_HITS, Pattern, PatternError, find_bytes, find_bytes_scan};
