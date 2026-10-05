@@ -69,6 +69,7 @@ use args::{
     sections_of,
 };
 use bytes::{bytes_at, hex_or_hole, missing_spans};
+use cursor::scope_of;
 
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
 /// без `limit`.
@@ -320,12 +321,6 @@ fn page_limit(limit: Option<usize>) -> Result<usize, McpError> {
         Some(n) if n > MAX_LIMIT => Err(invalid(cursor::CursorError::LimitTooLarge { got: n })),
         Some(n) => Ok(n),
     }
-}
-
-/// Область курсора ([`cursor::Cursor::scope`]): инструмент, образ и
-/// аргументы, от которых зависит список.
-fn scope_of(tool: &str, image: &str, args: &str) -> String {
-    if args.is_empty() { format!("{tool}/{image}") } else { format!("{tool}/{image}/{args}") }
 }
 
 /// Шаблон в каноническом виде (`48 8b ?? 05`): `"48 8B  ??\t05"` — тот же
