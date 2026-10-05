@@ -72,7 +72,17 @@ pub(crate) fn caller_site_in(
             placed.push((i, ValueKind::Float));
         }
     }
-    let site = frame.calls.iter().find(|c| c.at == at);
+    let site = ctx
+        .frame_sites
+        .get_or_init(|| {
+            let mut index: ImageHashMap<u64, usize> = ImageHashMap::default();
+            for (i, c) in frame.calls.iter().enumerate() {
+                index.entry(c.at).or_insert(i);
+            }
+            index
+        })
+        .get(&at)
+        .map(|&i| &frame.calls[i]);
     for arg in site.iter().flat_map(|c| &c.stack_args) {
         placed.push((arg.index, ValueKind::Int));
     }
@@ -82,7 +92,8 @@ pub(crate) fn caller_site_in(
     let used = |slot: Option<Varnode>| {
         slot.is_some_and(|slot| {
             calls.get(&at).into_iter().flatten().any(|&v| {
-                ssa.values[v.index()].location == Location::Slot(slot) && ssa.uses_of(v) > 0
+                ssa.values[v.index()].location == Location::Slot(slot)
+                    && use_counts(ctx, ssa)[v.index()] > 0
             })
         })
     };
@@ -187,28 +198,29 @@ pub(super) fn reaching(
     slot: Varnode,
 ) -> SmallVec<[ValueId; 2]> {
     let b = &ssa.blocks[block];
-    let mut cur: SmallVec<[ValueId; 2]> = SmallVec::new();
-    for &pred in &b.preds {
-        for &(s, v) in &ssa.block(pred).live_out_candidates {
-            if s == slot && !cur.contains(&v) {
-                cur.push(v);
-            }
-        }
-    }
     let here = |v: ValueId| ssa.values[v.index()].location == Location::Slot(slot);
-    if let Some(phi) = b.phis.iter().find(|p| here(p.output)) {
-        cur = SmallVec::from_slice(&[phi.output]);
-    }
-    for op in b.ops.iter().take(op_index) {
-        if let Some(o) = op.output
-            && here(o)
-        {
-            cur = SmallVec::from_slice(&[o]);
-        }
-        if matches!(op.code, OpCode::Call | OpCode::CallInd)
-            && let Some(&v) = calls.get(&op.addr).into_iter().flatten().find(|&&v| here(v))
-        {
-            cur = SmallVec::from_slice(&[v]);
+    // Последняя запись слота до операции — с конца блока назад (у одной
+    // операции результат вызова перекрывает её выход): блок-веер в 100 000
+    // вызовов (MEM-1a `hostile_gate`) иначе просматривался от начала на
+    // каждый вызов. Нет записи — φ блока, нет φ — версии предшественников.
+    let last = b.ops[..op_index.min(b.ops.len())].iter().rev().find_map(|op| {
+        let call = matches!(op.code, OpCode::Call | OpCode::CallInd)
+            .then(|| calls.get(&op.addr).into_iter().flatten().copied().find(|&v| here(v)))
+            .flatten();
+        call.or(op.output.filter(|&o| here(o)))
+    });
+    let mut cur: SmallVec<[ValueId; 2]> = SmallVec::new();
+    if let Some(v) = last {
+        cur.push(v);
+    } else if let Some(phi) = b.phis.iter().find(|p| here(p.output)) {
+        cur.push(phi.output);
+    } else {
+        for &pred in &b.preds {
+            for &(s, v) in &ssa.block(pred).live_out_candidates {
+                if s == slot && !cur.contains(&v) {
+                    cur.push(v);
+                }
+            }
         }
     }
     if cur.is_empty()
@@ -267,4 +279,30 @@ pub(super) fn call_ops(ssa: &SsaFunc) -> ImageHashMap<u64, (usize, usize)> {
         }
     }
     out
+}
+
+/// Сколько раз каждое значение читают операции и φ — `SsaFunc::uses_of`
+/// для всех значений одним обходом, при первом вопросе к `ctx`.
+fn use_counts<'a>(ctx: &'a SiteCtx, ssa: &SsaFunc) -> &'a [u32] {
+    ctx.uses.get_or_init(|| {
+        let mut count = vec![0u32; ssa.values.len()];
+        let mut note = |v: ValueId| {
+            if let Some(c) = count.get_mut(v.index()) {
+                *c += 1;
+            }
+        };
+        for block in &ssa.blocks {
+            for phi in &block.phis {
+                phi.args.iter().for_each(|&(_, arg)| note(arg));
+            }
+            for op in &block.ops {
+                for input in &op.inputs {
+                    if let Operand::Value(id) = input {
+                        note(*id);
+                    }
+                }
+            }
+        }
+        count
+    })
 }

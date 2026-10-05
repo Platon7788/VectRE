@@ -320,11 +320,23 @@ pub(crate) struct SiteCtx {
     call_ops: ImageHashMap<u64, (usize, usize)>,
     pub(crate) calls: ImageHashMap<u64, Vec<ValueId>>,
     entries: ImageHashMap<Varnode, ValueId>,
+    /// Использований каждого значения (`SsaFunc::uses_of` для всех сразу) —
+    /// при первом вопросе: вопрос на вызов обходил всю функцию (MEM-1a).
+    uses: std::cell::OnceCell<Vec<u32>>,
+    /// Адрес вызова → место в `Frame::calls` (первое с этим адресом) — при
+    /// первом вопросе; кадр у всех вопросов одного `SiteCtx` один.
+    frame_sites: std::cell::OnceCell<ImageHashMap<u64, usize>>,
 }
 
 impl SiteCtx {
     pub(crate) fn new(ssa: &SsaFunc) -> Self {
-        SiteCtx { call_ops: call_ops(ssa), calls: ssa.call_results(), entries: entry_values(ssa) }
+        SiteCtx {
+            call_ops: call_ops(ssa),
+            calls: ssa.call_results(),
+            entries: entry_values(ssa),
+            uses: std::cell::OnceCell::new(),
+            frame_sites: std::cell::OnceCell::new(),
+        }
     }
 }
 
