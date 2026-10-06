@@ -25,9 +25,17 @@
 #![deny(unsafe_code)]
 
 mod file_id;
+mod migrate;
 mod region_policy;
+mod sharing;
 
 pub use file_id::{FileId, FileMeta};
+pub use migrate::backup_path;
+use migrate::{backup_file, check_schema, migrate, schema_of, v1_names};
+pub use sharing::{
+    Held, PEER_WAIT, WAIT_FRESH, WAIT_POLL, WaitNotice, open_patiently, someone_waits,
+    wait_marker_path,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -603,151 +611,6 @@ impl Project {
         txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
         txn.commit().map_err(Error::from_redb)?;
         Ok(Self { db: Db::Write(db), dir, schema: SCHEMA_VERSION, migration: None })
-    }
-
-    /// Schema 1 `addr → name`: один образ — ключи `(id, addr)`; 2+ — не гадать.
-    fn migrate_v1(db: &Database) -> Result<(), Error> {
-        let txn = db.begin_write().map_err(Error::from_redb)?;
-        bump_revision(&txn)?;
-        let image_ids = {
-            match txn.open_table(IMAGES) {
-                Ok(table) => {
-                    let mut ids = Vec::new();
-                    for entry in table.iter().map_err(Error::from_redb)? {
-                        let (k, _) = entry.map_err(Error::from_redb)?;
-                        ids.push(k.value());
-                    }
-                    ids
-                }
-                Err(TableError::TableDoesNotExist(_)) => Vec::new(),
-                Err(e) => return Err(Error::from_redb(e)),
-            }
-        };
-        let overlay_rows = {
-            match txn.open_table(OVERLAY_V1) {
-                Ok(table) => {
-                    let mut rows = Vec::new();
-                    for entry in table.iter().map_err(Error::from_redb)? {
-                        let (k, v) = entry.map_err(Error::from_redb)?;
-                        rows.push((k.value(), v.value().to_owned()));
-                    }
-                    rows
-                }
-                Err(TableError::TableDoesNotExist(_)) => Vec::new(),
-                Err(e) => return Err(Error::from_redb(e)),
-            }
-        };
-        let ops_rows = {
-            match txn.open_table(OPS_V1) {
-                Ok(table) => {
-                    let mut rows = Vec::new();
-                    for entry in table.iter().map_err(Error::from_redb)? {
-                        let (k, v) = entry.map_err(Error::from_redb)?;
-                        let (kind, addr, old, new) = v.value();
-                        rows.push((
-                            k.value(),
-                            kind.to_owned(),
-                            addr,
-                            old.map(str::to_owned),
-                            new.to_owned(),
-                        ));
-                    }
-                    rows
-                }
-                Err(TableError::TableDoesNotExist(_)) => Vec::new(),
-                Err(e) => return Err(Error::from_redb(e)),
-            }
-        };
-        let migrate_id = if overlay_rows.is_empty() && ops_rows.is_empty() {
-            None
-        } else {
-            match image_ids.as_slice() {
-                [id] => Some(*id),
-                other => {
-                    return Err(Error::NotAVectre(format!(
-                        "schema 1 overlay cannot be migrated: {} images, need exactly one",
-                        other.len()
-                    )));
-                }
-            }
-        };
-        txn.delete_table(OVERLAY_V1).map_err(Error::from_redb)?;
-        txn.delete_table(OPS_V1).map_err(Error::from_redb)?;
-        {
-            let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
-            let mut ops = txn.open_table(OPS).map_err(Error::from_redb)?;
-            if let Some(image_id) = migrate_id {
-                for (addr, name) in &overlay_rows {
-                    overlay.insert((image_id, *addr), name.as_str()).map_err(Error::from_redb)?;
-                }
-                for (seq, kind, addr, old, new) in &ops_rows {
-                    ops.insert(
-                        *seq,
-                        (kind.as_str(), image_id, *addr, old.as_deref(), new.as_str()),
-                    )
-                    .map_err(Error::from_redb)?;
-                }
-            }
-            let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
-            meta.insert(KEY_SCHEMA, SCHEMA_V2).map_err(Error::from_redb)?;
-        }
-        txn.commit().map_err(Error::from_redb)?;
-        Ok(())
-    }
-
-    /// Schema 2 → 3: additive `function_index` table; CFG/snapshots still not stored.
-    fn migrate_v2_to_v3(db: &Database) -> Result<(), Error> {
-        let txn = db.begin_write().map_err(Error::from_redb)?;
-        bump_revision(&txn)?;
-        txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
-        {
-            let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
-            meta.insert(KEY_SCHEMA, SCHEMA_V3).map_err(Error::from_redb)?;
-        }
-        txn.commit().map_err(Error::from_redb)?;
-        Ok(())
-    }
-
-    /// Schema 3 → 4. В schema 3 `remove_image` чистил только `images` и
-    /// `overlay`, а id нового образа был `last + 1` — осиротевшие
-    /// комментарии, seed'ы, записи журнала и кэш функций удалённого образа
-    /// доставались следующему. Здесь: сироты (id, которого нет в `images`)
-    /// удаляются, `next_image_id = max + 1`, старый `function_index` без
-    /// штампа сбрасывается (discovery пересчитает), таблицы `comments` /
-    /// `user_functions` заводятся явно.
-    fn migrate_v3_to_v4(db: &Database) -> Result<(), Error> {
-        let txn = db.begin_write().map_err(Error::from_redb)?;
-        bump_revision(&txn)?;
-        let live: std::collections::BTreeSet<u64> = {
-            let table = txn.open_table(IMAGES).map_err(Error::from_redb)?;
-            let mut ids = std::collections::BTreeSet::new();
-            for entry in table.iter().map_err(Error::from_redb)? {
-                let (k, _) = entry.map_err(Error::from_redb)?;
-                ids.insert(k.value());
-            }
-            ids
-        };
-        {
-            let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
-            overlay.retain(|(id, _), _| live.contains(&id)).map_err(Error::from_redb)?;
-            let mut comments = txn.open_table(COMMENTS).map_err(Error::from_redb)?;
-            comments.retain(|(id, _), _| live.contains(&id)).map_err(Error::from_redb)?;
-            let mut seeds = txn.open_table(USER_FUNCTIONS).map_err(Error::from_redb)?;
-            seeds.retain(|(id, _), _| live.contains(&id)).map_err(Error::from_redb)?;
-            let mut ops = txn.open_table(OPS).map_err(Error::from_redb)?;
-            ops.retain(|_, (_, id, _, _, _)| live.contains(&id)).map_err(Error::from_redb)?;
-            let mut index = txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
-            index.retain(|_, _| false).map_err(Error::from_redb)?;
-            let next = live
-                .last()
-                .map_or(Some(1), |m| m.checked_add(1))
-                .ok_or_else(|| Error::NotAVectre("image id overflow".into()))?;
-            let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
-            meta.insert(KEY_NEXT_IMAGE_ID, next).map_err(Error::from_redb)?;
-            meta.insert(KEY_SCHEMA, SCHEMA_VERSION).map_err(Error::from_redb)?;
-        }
-        txn.commit().map_err(Error::from_redb)?;
-        Ok(())
     }
 
     /// Абсолютный путь из хранимого: относительный — от каталога `.vectre`.
@@ -1358,117 +1221,6 @@ impl Project {
     }
 }
 
-/// Сколько заявка ожидания ([`WaitNotice`]) считается живой без
-/// обновления: ждущий обновляет её на каждом повторе (каждые
-/// [`WAIT_POLL`]), упавший ждущий перестаёт мешать через это время.
-pub const WAIT_FRESH: Duration = Duration::from_millis(1500);
-/// Сколько короткоживущий участник (MCP, CLI) ждёт занятый `.vectre`:
-/// писатель UI уступает файл по заявке в пределах одного задания, так
-/// что это запас на медленный диск, не на чужие пачки.
-pub const PEER_WAIT: Duration = Duration::from_secs(3);
-/// Пауза между попытками открыть занятый файл в [`open_patiently`].
-pub const WAIT_POLL: Duration = Duration::from_millis(10);
-
-/// Файл заявки «жду `.vectre`» рядом с проектом: `<файл>.wait`.
-#[must_use]
-pub fn wait_marker_path(project: &Path) -> PathBuf {
-    let mut name = project.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
-    name.push(".wait");
-    project.with_file_name(name)
-}
-
-/// Кросс-процессная заявка (4): «я жду этот `.vectre`». Долгоживущий
-/// писатель (UI) видит её ([`someone_waits`]) и уступает файл — не
-/// забирает его снова сразу после своей пачки, пока заявка свежа. Без
-/// неё короткие окна между пачками писателя почти никогда не совпадали с
-/// паузами повторов ждущего (MCP получал `Locked` под автоанализом).
-///
-/// Снимается при drop (если файл заявки всё ещё наш).
-#[derive(Debug)]
-pub struct WaitNotice {
-    path: PathBuf,
-    token: String,
-}
-
-impl WaitNotice {
-    /// Подать (или перехватить) заявку на `project`.
-    #[must_use]
-    pub fn announce(project: &Path) -> Self {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let notice = Self {
-            path: wait_marker_path(project),
-            token: format!("{}:{nanos}", std::process::id()),
-        };
-        notice.refresh();
-        notice
-    }
-
-    /// Освежить заявку (mtime файла) — ждущий всё ещё здесь.
-    pub fn refresh(&self) {
-        // Не записалась (каталог только на чтение) — просто нет честности,
-        // не ошибка ожидания.
-        let _ = std::fs::write(&self.path, &self.token);
-    }
-}
-
-impl Drop for WaitNotice {
-    fn drop(&mut self) {
-        if std::fs::read_to_string(&self.path).is_ok_and(|t| t == self.token) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// Кто-то ждёт `project` (свежая заявка [`WaitNotice`]). Один `stat`.
-#[must_use]
-pub fn someone_waits(project: &Path) -> bool {
-    std::fs::metadata(wait_marker_path(project))
-        .and_then(|m| m.modified())
-        .is_ok_and(|t| t.elapsed().map_or(true, |age| age < WAIT_FRESH))
-}
-
-/// Проект, открытый [`open_patiently`], и заявка ожидания, если она
-/// понадобилась: заявка живёт, пока открыт проект, — писатель, уступивший
-/// файл, не хватает его снова, пока мы не закончили.
-pub struct Held {
-    // Порядок полей = порядок drop: сначала файл, потом заявка.
-    project: Project,
-    _notice: Option<WaitNotice>,
-}
-
-impl std::ops::Deref for Held {
-    type Target = Project;
-
-    fn deref(&self) -> &Project {
-        &self.project
-    }
-}
-
-/// Открыть `.vectre` (на запись или `read_only`), пока его держит другой
-/// владелец: частые попытки ([`WAIT_POLL`]) и заявка [`WaitNotice`] с
-/// первого `Locked` — не дольше `budget`. Блокирующий.
-///
-/// # Errors
-/// Любая ошибка открытия, кроме `Locked`; `Locked` — если бюджет вышел.
-pub fn open_patiently(path: &Path, read_only: bool, budget: Duration) -> Result<Held, Error> {
-    let open = || if read_only { Project::open_read(path) } else { Project::open(path) };
-    let deadline = std::time::Instant::now() + budget;
-    let mut notice: Option<WaitNotice> = None;
-    loop {
-        match open() {
-            Ok(project) => return Ok(Held { project, _notice: notice }),
-            Err(e) if e.is_locked() && std::time::Instant::now() < deadline => {
-                match &notice {
-                    Some(n) => n.refresh(),
-                    None => notice = Some(WaitNotice::announce(path)),
-                }
-                std::thread::sleep(WAIT_POLL);
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
 /// Образ, подготовленный к записи в проект: канонический путь, вид, PDB,
 /// sha256 байтов. Готовится **без** открытого проекта ([`prepare_image`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1652,125 +1404,12 @@ fn cascade_delete(txn: &WriteTransaction, image_id: u64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Overlay schema 1 (`addr → name`, один образ) в ключах `(id, addr)` —
-/// тем же правилом, что и миграция: образов не один — не гадать.
-fn v1_names(
-    txn: &ReadTransaction,
-    image: Option<u64>,
-) -> Result<BTreeMap<(u64, u64), String>, Error> {
-    let rows: Vec<(u64, String)> = match txn.open_table(OVERLAY_V1) {
-        Ok(table) => {
-            let mut rows = Vec::new();
-            for entry in table.iter().map_err(Error::from_redb)? {
-                let (k, v) = entry.map_err(Error::from_redb)?;
-                rows.push((k.value(), v.value().to_owned()));
-            }
-            rows
-        }
-        Err(TableError::TableDoesNotExist(_)) => Vec::new(),
-        Err(e) => return Err(Error::from_redb(e)),
-    };
-    if rows.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let ids: Vec<u64> = match txn.open_table(IMAGES) {
-        Ok(table) => {
-            let mut ids = Vec::new();
-            for entry in table.iter().map_err(Error::from_redb)? {
-                ids.push(entry.map_err(Error::from_redb)?.0.value());
-            }
-            ids
-        }
-        Err(TableError::TableDoesNotExist(_)) => Vec::new(),
-        Err(e) => return Err(Error::from_redb(e)),
-    };
-    let [id] = ids.as_slice() else {
-        return Err(Error::NotAVectre(format!(
-            "schema 1 overlay cannot be read: {} images, need exactly one",
-            ids.len()
-        )));
-    };
-    if image.is_some_and(|want| want != *id) {
-        return Ok(BTreeMap::new());
-    }
-    Ok(rows.into_iter().map(|(addr, name)| ((*id, addr), name)).collect())
-}
-
-/// `meta.schema_version` открытой базы (любого вида).
-fn schema_of(db: &impl ReadableDatabase) -> Result<u64, Error> {
-    let txn = db.begin_read().map_err(Error::from_redb)?;
-    let meta = match txn.open_table(META) {
-        Ok(t) => t,
-        Err(TableError::TableDoesNotExist(_)) => {
-            return Err(Error::NotAVectre("missing meta table".into()));
-        }
-        Err(e) => return Err(Error::from_redb(e)),
-    };
-    Ok(meta
-        .get(KEY_SCHEMA)
-        .map_err(Error::from_redb)?
-        .ok_or_else(|| Error::NotAVectre("missing schema_version".into()))?
-        .value())
-}
-
-/// Схема, которую эта сборка умеет читать (1…текущая).
-fn check_schema(version: u64) -> Result<(), Error> {
-    match version {
-        SCHEMA_V1..=SCHEMA_VERSION => Ok(()),
-        other if other > SCHEMA_VERSION => Err(Error::NotAVectre(format!(
-            "schema_version {other} is newer than this VectRE understands \
-             ({SCHEMA_VERSION}); open it with a newer build"
-        ))),
-        other => {
-            Err(Error::NotAVectre(format!("schema_version {other}, expected {SCHEMA_VERSION}")))
-        }
-    }
-}
-
-/// Миграция `version` → текущая схема (каждый шаг — своя транзакция).
-fn migrate(db: &Database, version: u64) -> Result<(), Error> {
-    if version == SCHEMA_V1 {
-        Project::migrate_v1(db)?;
-    }
-    if version <= SCHEMA_V2 {
-        Project::migrate_v2_to_v3(db)?;
-    }
-    if version <= SCHEMA_V3 {
-        Project::migrate_v3_to_v4(db)?;
-    }
-    Ok(())
-}
-
 /// +1 к ревизии содержимого в транзакции записи.
 fn bump_revision(txn: &WriteTransaction) -> Result<(), Error> {
     let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
     let now = meta.get(KEY_REVISION).map_err(Error::from_redb)?.map_or(0, |v| v.value());
     meta.insert(KEY_REVISION, now.wrapping_add(1)).map_err(Error::from_redb)?;
     Ok(())
-}
-
-/// Копия `.vectre` схемы `version` перед миграцией: `<файл>.v<N>.bak`
-/// (через временный файл — прежняя копия заменяется целиком или никак).
-/// Звать под общим замком ([`ReadOnlyDatabase`]): писатель ждёт, пока
-/// идёт копия. Прежняя копия той же схемы заменяется: файл снова в старой
-/// схеме — значит, его вернули из копии, и откат — это он.
-fn backup_file(path: &Path, version: u64) -> Result<PathBuf, Error> {
-    let bak = backup_path(path, version);
-    let tmp = PathBuf::from(format!("{}.tmp", bak.display()));
-    std::fs::copy(path, &tmp).map_err(Error::Io)?;
-    if let Err(e) = std::fs::rename(&tmp, &bak) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(Error::Io(e));
-    }
-    Ok(bak)
-}
-
-/// `<файл>.v<N>.bak` рядом с `.vectre`.
-#[must_use]
-pub fn backup_path(path: &Path, version: u64) -> PathBuf {
-    let mut name = path.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
-    name.push(format!(".v{version}.bak"));
-    path.with_file_name(name)
 }
 
 /// Каталог `.vectre` — абсолютный, если удаётся.
