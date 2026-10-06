@@ -156,6 +156,7 @@ impl ViewState {
             self.nav_status.remove(&k);
         }
         self.snapshots_light_lru.forget_image(image_id);
+        self.snapshots_full_lru.forget_image(image_id);
         self.full_upgrade_pending.retain(|(id, _)| *id != image_id);
         // Строки образа уйдут — новые свернут overlay целиком.
         self.unrowed_names.retain(|(id, _)| *id != image_id);
