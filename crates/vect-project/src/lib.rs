@@ -26,12 +26,14 @@
 
 mod file_id;
 mod migrate;
+pub mod origin;
 mod region_policy;
 mod sharing;
 
 pub use file_id::{FileId, FileMeta};
 pub use migrate::backup_path;
 use migrate::{backup_file, check_schema, migrate, schema_of, v1_names};
+pub use origin::{Edit, ItemKind, Owner, Refusal, UndoReport};
 pub use sharing::{
     Held, PEER_WAIT, WAIT_FRESH, WAIT_POLL, WaitNotice, open_patiently, someone_waits,
     wait_marker_path,
@@ -131,6 +133,9 @@ pub enum Error {
     /// журнал застрял бы на ней навсегда), но ничего не откатил.
     #[error("undo: dropped unrecognised journal entry #{seq} (kind {kind:?}); nothing reverted")]
     UnknownOp { seq: u64, kind: String },
+    /// Правка не принята правилом происхождения (MCP-1, [`origin`]).
+    #[error(transparent)]
+    Refused(Refusal),
 }
 
 impl Error {
@@ -892,25 +897,7 @@ impl Project {
     ///
     /// Образа `image_id` нет в `images` — [`Error::MissingPath`].
     pub fn set_comment(&self, image_id: u64, rva: u64, text: &str) -> Result<(), Error> {
-        let text = text.trim();
-        let txn = self.write()?;
-        require_image(&txn, image_id)?;
-        {
-            let mut comments = txn.open_table(COMMENTS).map_err(Error::from_redb)?;
-            let key = (image_id, rva);
-            let old = comments.get(key).map_err(Error::from_redb)?.map(|v| v.value().to_owned());
-            let mut ops = txn.open_table(OPS).map_err(Error::from_redb)?;
-            let seq = next_seq(&ops)?;
-            ops.insert(seq, (KIND_COMMENT, image_id, rva, old.as_deref(), text))
-                .map_err(Error::from_redb)?;
-            if text.is_empty() {
-                comments.remove(key).map_err(Error::from_redb)?;
-            } else {
-                comments.insert(key, text).map_err(Error::from_redb)?;
-            }
-        }
-        txn.commit().map_err(Error::from_redb)?;
-        Ok(())
+        self.set_comment_by(image_id, rva, text, &Edit::human())?.map_err(Error::Refused)
     }
 
     /// Все комментарии проекта: `(image_id, rva) → text`. Нет таблицы —
@@ -951,36 +938,18 @@ impl Project {
     }
 
     fn set_user_function(&self, image_id: u64, rva: u64, present: bool) -> Result<bool, Error> {
-        let txn = self.write()?;
-        require_image(&txn, image_id)?;
-        let changed;
-        {
-            let mut table = txn.open_table(USER_FUNCTIONS).map_err(Error::from_redb)?;
-            let key = (image_id, rva);
-            let was_present = table.get(key).map_err(Error::from_redb)?.is_some();
-            changed = was_present != present;
-            let mut ops = txn.open_table(OPS).map_err(Error::from_redb)?;
-            let seq = next_seq(&ops)?;
-            // `old` = предыдущее присутствие («1» / «0»); удобно в
-            // одной ячейке `&str`, что и остальные ops. `None` — если
-            // ключа в таблице никогда не касались (первый add).
-            let old_flag = was_present.then_some("1");
-            let new_flag = if present { "1" } else { "0" };
-            ops.insert(seq, (KIND_USER_FUNC, image_id, rva, old_flag, new_flag))
-                .map_err(Error::from_redb)?;
-            if present {
-                table.insert(key, 1u8).map_err(Error::from_redb)?;
-            } else {
-                table.remove(key).map_err(Error::from_redb)?;
-            }
-            if changed {
-                // Seed'ы — вход discovery: сохранённый список функций устарел.
-                let mut index = txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
-                index.remove(image_id).map_err(Error::from_redb)?;
-            }
-        }
-        txn.commit().map_err(Error::from_redb)?;
-        Ok(changed)
+        self.set_user_function_by(image_id, rva, present, origin::HUMAN)
+    }
+
+    /// «Сделать функцией» с происхождением `origin` (MCP-1) — как
+    /// [`Self::add_user_function`].
+    pub fn add_user_function_by(
+        &self,
+        image_id: u64,
+        rva: u64,
+        origin: &str,
+    ) -> Result<bool, Error> {
+        self.set_user_function_by(image_id, rva, true, origin)
     }
 
     /// Все пользовательские seed-адреса проекта: `image_id → Vec<rva>` по
@@ -1076,25 +1045,7 @@ impl Project {
     /// Образа `image_id` нет в `images` — [`Error::MissingPath`], ничего не
     /// записано (RV-H H3).
     pub fn rename_function(&self, image_id: u64, rva: u64, name: &str) -> Result<(), Error> {
-        let name = name.trim();
-        let txn = self.write()?;
-        require_image(&txn, image_id)?;
-        {
-            let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
-            let key = (image_id, rva);
-            let old = overlay.get(key).map_err(Error::from_redb)?.map(|v| v.value().to_owned());
-            let mut ops = txn.open_table(OPS).map_err(Error::from_redb)?;
-            let seq = next_seq(&ops)?;
-            ops.insert(seq, (KIND_RENAME, image_id, rva, old.as_deref(), name))
-                .map_err(Error::from_redb)?;
-            if name.is_empty() {
-                overlay.remove(key).map_err(Error::from_redb)?;
-            } else {
-                overlay.insert(key, name).map_err(Error::from_redb)?;
-            }
-        }
-        txn.commit().map_err(Error::from_redb)?;
-        Ok(())
+        self.rename_function_by(image_id, rva, name, &Edit::human())?.map_err(Error::Refused)
     }
 
     /// Вся overlay-таблица: `(image_id, rva) → name`. Нет таблицы — пустая карта.
@@ -1165,53 +1116,10 @@ impl Project {
                 if live.contains(&op.2) {
                     break op;
                 }
+                origin::forget(&txn, op.0)?;
             };
-            let key = (image_id, rva);
-            unknown = match kind.as_str() {
-                KIND_RENAME => {
-                    let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
-                    match old.as_deref() {
-                        Some(name) if !name.is_empty() => {
-                            overlay.insert(key, name).map_err(Error::from_redb)?;
-                        }
-                        _ => {
-                            overlay.remove(key).map_err(Error::from_redb)?;
-                        }
-                    }
-                    None
-                }
-                KIND_COMMENT => {
-                    let mut comments = txn.open_table(COMMENTS).map_err(Error::from_redb)?;
-                    match old.as_deref() {
-                        Some(text) if !text.is_empty() => {
-                            comments.insert(key, text).map_err(Error::from_redb)?;
-                        }
-                        _ => {
-                            comments.remove(key).map_err(Error::from_redb)?;
-                        }
-                    }
-                    None
-                }
-                KIND_USER_FUNC => {
-                    let mut table = txn.open_table(USER_FUNCTIONS).map_err(Error::from_redb)?;
-                    let was = table.get(key).map_err(Error::from_redb)?.is_some();
-                    let restore = old.as_deref() == Some("1");
-                    // Раньше seed был помечен — вернуть его; иначе снять
-                    // (`None` = вообще никогда не касались, `Some("0")` =
-                    // только что убрали через remove_user_function).
-                    if restore {
-                        table.insert(key, 1u8).map_err(Error::from_redb)?;
-                    } else {
-                        table.remove(key).map_err(Error::from_redb)?;
-                    }
-                    if was != restore {
-                        let mut index = txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
-                        index.remove(image_id).map_err(Error::from_redb)?;
-                    }
-                    None
-                }
-                _ => Some(Error::UnknownOp { seq, kind }),
-            };
+            drop(ops);
+            unknown = origin::revert(&txn, seq, &kind, image_id, rva, old.as_deref())?;
         }
         txn.commit().map_err(Error::from_redb)?;
         match unknown {
@@ -1400,8 +1308,15 @@ fn cascade_delete(txn: &WriteTransaction, image_id: u64) -> Result<(), Error> {
     // Журнал ключуется seq: undo по удалённому образу воскресил бы его
     // строки под мёртвым id — такие записи уходят вместе с образом.
     let mut ops = txn.open_table(OPS).map_err(Error::from_redb)?;
+    let mut seqs = Vec::new();
+    for entry in ops.iter().map_err(Error::from_redb)? {
+        let (k, v) = entry.map_err(Error::from_redb)?;
+        if v.value().1 == image_id {
+            seqs.push(k.value());
+        }
+    }
     ops.retain(|_, (_, id, _, _, _)| id != image_id).map_err(Error::from_redb)?;
-    Ok(())
+    origin::cascade(txn, image_id, &seqs)
 }
 
 /// +1 к ревизии содержимого в транзакции записи.
