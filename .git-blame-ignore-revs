@@ -97,3 +97,5 @@ c27d953e984ec4b469b1da5daa1dbd872353725f
 0afc076f0dd76b24aeb9e30d9ebca13ad0331f10
 # MCP-1: vect-mcp workspace/mod.rs -> slot.rs, api.rs, tests.rs (pure move)
 6a4c1978c1b046f0a0ff294aaf7d4bfab64886be
+# MCP-1: vect-mcp tools/mod.rs workspace and write tools -> images.rs, writes.rs (move)
+195212ed6a965ad7581e1e36b4f149d4de3eeebd
