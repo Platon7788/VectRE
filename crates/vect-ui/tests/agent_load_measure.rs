@@ -99,6 +99,18 @@ impl Peaks {
     }
 }
 
+/// Фрагментация кучи (дизайн §3.2 м2): закоммичено кучей против
+/// выделенного в ней сейчас.
+fn heap_line() -> String {
+    let (alloc, committed) = vect_perf::live_heap::heap_bytes().unwrap_or((0, 0));
+    format!(
+        "heap {:.0} MB allocated in {:.0} MB committed ({:.0} % free inside the heap)",
+        mb(alloc),
+        mb(committed),
+        100.0 * committed.saturating_sub(alloc) as f64 / committed.max(1) as f64
+    )
+}
+
 fn pct(sorted: &[Duration], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -279,6 +291,7 @@ async fn agents(
         mb(pp),
         mb(p1),
     );
+    println!("MEASURE agents: {}", heap_line());
     slowest.sort_by(|a, b| b.0.cmp(&a.0));
     let top = TOOLS.iter().flat_map(|t| slowest.iter().filter(move |s| s.3 == *t).take(2));
     for (d, at, agent, tool, addr) in top {
