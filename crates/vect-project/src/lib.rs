@@ -25,6 +25,7 @@
 #![deny(unsafe_code)]
 
 mod file_id;
+mod region_policy;
 
 pub use file_id::{FileId, FileMeta};
 
@@ -38,7 +39,6 @@ use redb::{
     Database, DatabaseError, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable,
     TableDefinition, TableError, TableHandle, WriteTransaction,
 };
-
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

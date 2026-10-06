@@ -472,7 +472,34 @@ pub(super) fn build_chunk(
             _ => Vec::new(),
         }
     };
-    walk_chunk(&ctx, start, end, prefix, &mut headers)
+    let (mut lines, arrows) = walk_chunk(&ctx, start, end, prefix, &mut headers);
+    if analysed {
+        excluded_region_bands(slot, start, end, &mut lines);
+    }
+    (lines, arrows)
+}
+
+/// MEM-1b: полоса под баннером области кода, исключённой из межпроцедурного
+/// анализа (`vect_db::region_plausibility`), — почему и где это сменить.
+fn excluded_region_bands(slot: &Opened, start: u64, end: u64, lines: &mut Vec<Line>) {
+    for r in vect_db::region_plausibility(&slot.db, slot.img).iter() {
+        if !r.excluded || !(start..end).contains(&r.start) {
+            continue;
+        }
+        // Под баннером секции (`═══ … ═══`) у начала области.
+        let Some(at) = lines.iter().position(|l| {
+            l.address == Some(r.start)
+                && l.comment.as_ref().is_some_and(|c| c.text.starts_with("═══"))
+        }) else {
+            continue;
+        };
+        let text = format!(
+            "region excluded from interprocedural analysis — {}; Diagnostics → Code regions to change",
+            r.proof()
+        );
+        let band = line_build::header_meta_wrapped(r.start, &r.name, &text);
+        lines.splice(at + 1..at + 1, band);
+    }
 }
 
 /// MEM-1b: заголовок функции первого показа — до фактов образа (модуль

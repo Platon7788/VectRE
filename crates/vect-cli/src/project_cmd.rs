@@ -1,9 +1,12 @@
 //! `vectre project …`: создать, открыть, добавить образ, переименовать,
-//! комментировать, отменить — короткие записи `.vectre` под его замком.
+//! комментировать, отменить — короткие записи `.vectre` под его замком; и
+//! что `--project` даёт командам анализа (имена, семена).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use vect_db::{Database, ImageInput};
 use vect_project::{Project, input_annotation_key};
 
 pub(super) fn project_new(path: &str) -> Result<()> {
@@ -98,4 +101,73 @@ pub(super) fn project_undo(project: &str) -> Result<()> {
     open_write(project)?.undo()?;
     println!("undone");
     Ok(())
+}
+
+fn image_paths_match(stored: &Path, given: &Path) -> bool {
+    if stored == given {
+        return true;
+    }
+    // Путь из `.vectre` — недоверенные данные: сетевой путь или устройство
+    // не канонизируются (SMB-сессия с NTLM-ответом / вечное чтение).
+    if vect_project::is_share_or_device(stored) {
+        return false;
+    }
+    match (vect_project::canonical_path(stored), vect_project::canonical_path(given)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Что `--project` даёт команде: overlay имён образа, его
+/// пользовательские seed'ы («Make function» UI) и решения об областях кода
+/// (MEM-1b).
+pub(super) struct ProjectView {
+    pub(super) overlay: BTreeMap<u64, String>,
+    seeds: Vec<u64>,
+    regions: BTreeMap<u64, String>,
+}
+
+pub(super) fn load_project(project: Option<&str>, image_path: &str) -> Result<Option<ProjectView>> {
+    let Some(path) = project else {
+        return Ok(None);
+    };
+    let p = open_read(path)?;
+    let given = Path::new(image_path);
+    let found = p.images()?.into_iter().find(|img| image_paths_match(&img.path, given));
+    let Some(id) = found.map(|i| i.id) else {
+        let empty = BTreeMap::new();
+        return Ok(Some(ProjectView { overlay: empty.clone(), seeds: Vec::new(), regions: empty }));
+    };
+    let overlay = p.names_of_image(id).with_context(|| format!("reading overlay of {path}"))?;
+    let seeds =
+        p.user_functions_of_image(id).with_context(|| format!("reading seeds of {path}"))?;
+    let regions =
+        p.region_policies_of_image(id).with_context(|| format!("reading regions of {path}"))?;
+    Ok(Some(ProjectView { overlay, seeds, regions }))
+}
+
+/// Seed'ы проекта (RVA) — во вход базы, как делает UI при открытии образа:
+/// у `vectre` с `--project` тот же список функций, что у UI и сервера. И
+/// решения об областях кода (MEM-1b) — те же, что у GUI.
+pub(super) fn apply_seeds(db: &mut Database, img: ImageInput, view: Option<&ProjectView>) {
+    let Some(view) = view else { return };
+    let base = img.parsed(db).base();
+    if !view.regions.is_empty() {
+        let policy: std::sync::Arc<[(u64, vect_db::RegionPolicy)]> = view
+            .regions
+            .iter()
+            .filter_map(|(&key, word)| {
+                let p = vect_db::RegionPolicy::from_key(word)?;
+                (p != vect_db::RegionPolicy::Auto)
+                    .then_some((vect_project::annotation_va(key, base), p))
+            })
+            .collect();
+        vect_db::set_region_policy(db, img, policy);
+    }
+    if view.seeds.is_empty() {
+        return;
+    }
+    let vas: Vec<u64> =
+        view.seeds.iter().map(|&key| vect_project::annotation_va(key, base)).collect();
+    vect_db::set_user_seeds(db, img, std::sync::Arc::from(vas));
 }

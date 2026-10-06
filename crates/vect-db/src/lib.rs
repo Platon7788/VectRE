@@ -138,6 +138,7 @@ mod names_query;
 pub mod oracle;
 mod pages;
 mod perf_facts;
+mod plausibility;
 pub mod queries;
 mod search;
 mod ssa_census_query;
@@ -190,6 +191,10 @@ pub use names_query::{
 };
 pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, patch};
 pub use perf_facts::{FunctionSource, discovery_sources, function_sources, open_stats};
+pub use plausibility::{
+    MID_MIN, RARE_MIN, RegionEvidence, RegionPolicy, RegionVerdict, excluded_region,
+    region_plausibility,
+};
 pub use search::{
     HitKind, MAX_HITS, SearchError, SearchHit, SearchMode, SearchOptions, SearchQuery, search,
     search_bounded, search_with,
@@ -257,6 +262,11 @@ pub struct ImageInput {
     /// function» — расширяет.
     #[returns(ref)]
     pub user_seeds: Arc<[u64]>,
+    /// MEM-1b: решения пользователя об областях кода (`auto | include |
+    /// exclude` по началу области, [`plausibility`]) — длительность
+    /// `CHANGING`, как у семян; UI хранит их в проекте.
+    #[returns(ref)]
+    pub region_policy: Arc<[(u64, RegionPolicy)]>,
 }
 
 /// База, какой её видят запросы: salsa плюс карта страниц.
@@ -547,6 +557,15 @@ pub fn set_user_seeds(db: &mut Database, img: ImageInput, seeds: Arc<[u64]>) {
     img.set_user_seeds(db).to(seeds);
 }
 
+/// MEM-1b: решения пользователя об областях кода (`(начало области,
+/// решение)`) — во вход базы; то же множество — ничего не пишет.
+pub fn set_region_policy(db: &mut Database, img: ImageInput, policy: Arc<[(u64, RegionPolicy)]>) {
+    use salsa::Setter as _;
+    if img.region_policy(db)[..] != policy[..] {
+        img.set_region_policy(db).to(policy);
+    }
+}
+
 fn build_database(
     image: Arc<Image>,
     pdb: Option<&[u8]>,
@@ -593,13 +612,14 @@ fn build_database(
     // B9b: пустой user_seeds на старт — реальные P-семена придут через
     // set_user_seeds после чтения `.vectre` или на клик «Make function».
     let user_seeds: Arc<[u64]> = Arc::new([]);
-    let img = ImageInput::builder(image.clone(), pdb, user_seeds)
+    let img = ImageInput::builder(image.clone(), pdb, user_seeds, Arc::new([]))
         .parsed_durability(salsa::Durability::HIGH)
         .pdb_durability(salsa::Durability::HIGH)
-        // user_seeds — единственный меняющийся вход ImageInput; CHANGING —
-        // так же, как `Page::bytes`, чтобы патч seed'а не понижал
+        // user_seeds и region_policy — меняющиеся входы ImageInput;
+        // CHANGING — так же, как `Page::bytes`, чтобы их запись не понижала
         // долговечность остальных полей.
         .user_seeds_durability(CHANGING)
+        .region_policy_durability(CHANGING)
         .new(&db);
     db.pages = Arc::new(PageMap::build(&db, &image)?);
     Ok((db, img))

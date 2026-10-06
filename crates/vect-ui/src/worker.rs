@@ -31,6 +31,7 @@ mod perf;
 mod project_jobs;
 mod protocol;
 mod queue;
+mod regions;
 mod seeds;
 mod slots;
 mod snapshot;

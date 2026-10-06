@@ -460,6 +460,22 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // MEM-1b: правдоподобие областей кода — корпус и System32 без единого
+    // исключения, протекторы — что исключено (`VECTRE_PLAUS_EXTRA`).
+    step(
+        "plausibility",
+        &[
+            "test",
+            "-p",
+            "vect-db",
+            "--release",
+            "--test",
+            "plausibility_measure",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // MEM-1b: операций Low на функцию (кого задевает `SSA_OPS_MAX`).
     step(
         "ssa_budget",

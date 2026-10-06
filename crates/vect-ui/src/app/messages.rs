@@ -502,7 +502,12 @@ impl App {
             Msg::ImageFacts { image_id, ready } => {
                 if ready {
                     self.names_changed(image_id);
+                    self.request_regions(image_id);
                 }
+            }
+            Msg::Regions { image_id, regions } => self.on_regions(image_id, regions),
+            Msg::RegionPolicySet { image_id, result } => {
+                self.on_region_policy_set(image_id, result);
             }
 
             Msg::SeedsApplied { image_id, rev, outcome } => {
@@ -659,6 +664,8 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::Diagnostics { image_id }
         | Job::WarmSignatures { image_id, .. }
         | Job::ImageFacts { image_id }
+        | Job::Regions { image_id }
+        | Job::SetRegionPolicy { image_id, .. }
         | Job::ListingChunk { image_id, .. }
         | Job::Xrefs { image_id, .. }
         | Job::ApplySeeds { image_id, .. }
@@ -701,6 +708,8 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::Diagnostics { image_id, .. }
         | Msg::SignaturesWarmed { image_id, .. }
         | Msg::ImageFacts { image_id, .. }
+        | Msg::Regions { image_id, .. }
+        | Msg::RegionPolicySet { image_id, .. }
         | Msg::CommentSet { image_id, .. }
         | Msg::UserFunctionAdded { image_id, .. }
         | Msg::ListingChunk { image_id, .. }

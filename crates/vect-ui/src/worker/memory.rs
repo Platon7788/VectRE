@@ -36,6 +36,7 @@ pub(super) fn job_root(job: &Job, slots: &Slots) -> Option<(String, bool)> {
         Job::Diagnostics { image_id } => ("diagnostics".to_owned(), *image_id, true),
         Job::WarmSignatures { image_id, .. } => ("signature warm-up".to_owned(), *image_id, false),
         Job::ImageFacts { image_id } => ("image facts".to_owned(), *image_id, false),
+        Job::Regions { image_id } => ("code regions".to_owned(), *image_id, false),
         Job::RefreshFunctions { image_id } => ("function list".to_owned(), *image_id, false),
         Job::ProbeSample { image_id, .. } => ("sample probe".to_owned(), *image_id, true),
         _ => return None,

@@ -30,6 +30,7 @@ mod lifecycle;
 mod names;
 mod project;
 mod queue;
+mod regions;
 mod snapshot;
 
 fn full_snapshot(rva: u64, generation: u64) -> Job {

@@ -14,14 +14,15 @@ mod perf;
 mod prewarm;
 mod prof;
 mod project_cmd;
+mod regions;
 
 use project_cmd::{
-    open_read, project_add, project_comment, project_new, project_open, project_rename,
-    project_undo,
+    apply_seeds, load_project, project_add, project_comment, project_new, project_open,
+    project_rename, project_undo,
 };
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -80,7 +81,8 @@ impl Command {
             | Command::Census { path, .. }
             | Command::SsaCensus { path, .. }
             | Command::Incremental { path, .. }
-            | Command::Warm { path } => Some(path),
+            | Command::Warm { path }
+            | Command::Regions { path, .. } => Some(path),
             Command::Project { .. } => None,
         }
     }
@@ -249,6 +251,13 @@ enum Command {
     /// компоненты графа вызовов, сигнатуры снизу вверх; время фаз, пик
     /// памяти, сработавшие бюджеты.
     Warm { path: String },
+    /// MEM-1b: области кода и решение о каждой (правдоподобие, решение
+    /// пользователя из `--project`): исключённая — без межпроцедурного.
+    Regions {
+        path: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -416,6 +425,7 @@ fn run(command: Command) -> Result<()> {
         Command::SsaCensus { path, states } => ssa_census(&path, states),
         Command::Incremental { path, patches } => incremental(&path, patches),
         Command::Warm { path } => prewarm::run(&path),
+        Command::Regions { path, project } => regions::run(&path, project.as_deref()),
         Command::Project { command } => match command {
             ProjectCommand::New { path } => project_new(&path),
             ProjectCommand::Open { path } => project_open(&path),
@@ -439,54 +449,6 @@ fn run(command: Command) -> Result<()> {
 /// только оракул (`incremental`), который включает её сам.
 fn open(path: &str) -> Result<(Database, ImageInput)> {
     perf::open(path)
-}
-
-fn image_paths_match(stored: &Path, given: &Path) -> bool {
-    if stored == given {
-        return true;
-    }
-    // Путь из `.vectre` — недоверенные данные: сетевой путь или устройство
-    // не канонизируются (SMB-сессия с NTLM-ответом / вечное чтение).
-    if vect_project::is_share_or_device(stored) {
-        return false;
-    }
-    match (vect_project::canonical_path(stored), vect_project::canonical_path(given)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
-/// Что `--project` даёт команде: overlay имён образа и его
-/// пользовательские seed'ы («Make function» UI).
-struct ProjectView {
-    overlay: BTreeMap<u64, String>,
-    seeds: Vec<u64>,
-}
-
-fn load_project(project: Option<&str>, image_path: &str) -> Result<Option<ProjectView>> {
-    let Some(path) = project else {
-        return Ok(None);
-    };
-    let p = open_read(path)?;
-    let given = Path::new(image_path);
-    let found = p.images()?.into_iter().find(|img| image_paths_match(&img.path, given));
-    let Some(id) = found.map(|i| i.id) else {
-        return Ok(Some(ProjectView { overlay: BTreeMap::new(), seeds: Vec::new() }));
-    };
-    let overlay = p.names_of_image(id).with_context(|| format!("reading overlay of {path}"))?;
-    let seeds =
-        p.user_functions_of_image(id).with_context(|| format!("reading seeds of {path}"))?;
-    Ok(Some(ProjectView { overlay, seeds }))
-}
-
-/// Seed'ы проекта (RVA) — во вход базы, как делает UI при открытии образа:
-/// у `vectre` с `--project` тот же список функций, что у UI и сервера.
-fn apply_seeds(db: &mut Database, img: ImageInput, view: Option<&ProjectView>) {
-    let Some(view) = view.filter(|v| !v.seeds.is_empty()) else { return };
-    let base = img.parsed(db).base();
-    let vas: Vec<u64> =
-        view.seeds.iter().map(|&key| vect_project::annotation_va(key, base)).collect();
-    vect_db::set_user_seeds(db, img, std::sync::Arc::from(vas));
 }
 
 /// Имя из свёрнутой карты; адреса, которого там нет, — `sub_*`.
@@ -758,6 +720,7 @@ fn census(path: &str, top: usize, intrinsics: bool) -> Result<()> {
     });
 
     print!("{}", vect_print::census(path, img.parsed(&db).bits(), c, top, intrinsics));
+    print!("{}", regions::census_note(&db, img).unwrap_or_default());
     Ok(())
 }
 

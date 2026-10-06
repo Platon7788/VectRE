@@ -122,6 +122,9 @@ pub(super) fn compute(slot: &Opened, image_id: u64) -> Msg {
     let _ = vect_db::queries::noreturn_functions(&slot.db, slot.img);
     let _ = vect_db::call_graph(&slot.db, slot.img);
     let _ = vect_db::data_refs(&slot.db, slot.img);
+    // Правдоподобие областей (полоса исключённой области у её начала) —
+    // по тем же CFG и прямым вызовам.
+    let _ = vect_db::region_plausibility(&slot.db, slot.img);
     slot.facts.set(|st| st.ready = true);
     tracing::debug!(image_id, secs = t.elapsed().as_secs_f64(), "image facts ready");
     Msg::ImageFacts { image_id, ready: true }

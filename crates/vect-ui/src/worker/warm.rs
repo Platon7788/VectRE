@@ -29,6 +29,12 @@ impl SigReady {
     fn mark(&self, entries: &[u64]) {
         self.0.write().unwrap_or_else(PoisonError::into_inner).extend(entries.iter().copied());
     }
+
+    /// MEM-1b: решение об области сменилось — прогретые сигнатуры устарели
+    /// (заголовки — локальные, пока прогрев не пройдёт заново).
+    pub(super) fn clear(&self) {
+        self.0.write().unwrap_or_else(PoisonError::into_inner).clear();
+    }
 }
 
 /// Функций за задание: порция — секунды на обфусцированном образе, доли

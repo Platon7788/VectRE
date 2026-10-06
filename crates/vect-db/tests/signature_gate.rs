@@ -604,6 +604,11 @@ fn budgets_are_above_every_normal_image() {
         assert!(sccs.largest() <= SCC_MAX, "{}: SCC {}", exe.display(), sccs.largest());
         assert!(sccs.max_depth() < DEPTH_BAND, "{}: depth {}", exe.display(), sccs.max_depth());
         assert!(most_callers <= CALLERS_MAX, "{}: callers {most_callers}", exe.display());
+        // MEM-1b: компиляторный код не исключается (правдоподобие областей).
+        let regions = vect_db::region_plausibility(&db, img);
+        let excluded: Vec<String> =
+            regions.iter().filter(|r| r.excluded).map(|r| r.proof()).collect();
+        assert!(excluded.is_empty(), "{}: {excluded:?}", exe.display());
         for &f in functions(&db, img) {
             let sig = signature(&db, img, Function::new(&db, f));
             assert!(

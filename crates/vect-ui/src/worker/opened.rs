@@ -51,10 +51,23 @@ pub(crate) fn open_job_image(
 /// `user_seeds` — B9b «Make function here» из `.vectre`; закладываем ДО
 /// возврата, чтобы будущие `functions_of` (например, из `Job::MakeFunction`
 /// на этом же слоте) их включали.
+#[cfg(test)]
 pub(super) fn open_slot(
     path: &std::path::Path,
     pdb: Option<&std::path::Path>,
     user_seeds: Arc<[u64]>,
+) -> Result<Opened, String> {
+    open_slot_with(path, pdb, user_seeds, &std::collections::BTreeMap::new())
+}
+
+/// [`open_slot`] с решениями пользователя об областях кода из проекта
+/// (MEM-1b, `worker::regions`; ключ — `vect_project::annotation_key`
+/// начала области) — во вход базы до discovery, пока клонов нет.
+pub(super) fn open_slot_with(
+    path: &std::path::Path,
+    pdb: Option<&std::path::Path>,
+    user_seeds: Arc<[u64]>,
+    regions: &std::collections::BTreeMap<u64, String>,
 ) -> Result<Opened, String> {
     let shown = path.display().to_string();
     let pdb_bytes = match pdb {
@@ -73,6 +86,11 @@ pub(super) fn open_slot(
         let seeds_va: Arc<[u64]> =
             user_seeds.iter().map(|&key| vect_project::annotation_va(key, base)).collect();
         set_user_seeds(&mut db, img, seeds_va);
+    }
+    if !regions.is_empty() {
+        let base = img.parsed(&db).base();
+        let policy = super::regions::policy_from_project(regions, base);
+        vect_db::set_region_policy(&mut db, img, policy);
     }
     let bits = img.parsed(&db).bits();
     // functions_final=false: discovery ещё не запускалась. Кэш-путь

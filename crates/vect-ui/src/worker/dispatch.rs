@@ -356,6 +356,8 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
         Job::Diagnostics { .. } => zone!("job::diagnostics", category = "job"),
         Job::WarmSignatures { .. } => zone!("job::warm_signatures", category = "job"),
         Job::ImageFacts { .. } => zone!("job::image_facts", category = "job"),
+        Job::Regions { .. } => zone!("job::regions", category = "job"),
+        Job::SetRegionPolicy { .. } => zone!("job::set_region_policy", category = "job"),
         Job::RenameFunction { .. } => zone!("job::rename", category = "job"),
         Job::SetComment { .. } => zone!("job::comment", category = "job"),
         Job::MakeFunction { .. } => zone!("job::make_function", category = "job"),
@@ -456,6 +458,8 @@ pub(super) enum PanicFallback {
     Diagnostics { image_id: u64 },
     SignaturesWarmed { image_id: u64 },
     ImageFacts { image_id: u64 },
+    Regions { image_id: u64 },
+    RegionPolicySet { image_id: u64 },
     ListingChunkFailed { image_id: u64, key: u64 },
     Xrefs { image_id: u64, addr: u64, names_version: u64 },
     Renamed { image_id: u64, rva: u64, ticket: u64 },
@@ -514,6 +518,10 @@ pub(super) fn panic_fallback(job: &Job) -> PanicFallback {
             PanicFallback::SignaturesWarmed { image_id: *image_id }
         }
         Job::ImageFacts { image_id } => PanicFallback::ImageFacts { image_id: *image_id },
+        Job::Regions { image_id } => PanicFallback::Regions { image_id: *image_id },
+        Job::SetRegionPolicy { image_id, .. } => {
+            PanicFallback::RegionPolicySet { image_id: *image_id }
+        }
         Job::ListingChunk { image_id, key, .. } => {
             PanicFallback::ListingChunkFailed { image_id: *image_id, key: *key }
         }
@@ -563,6 +571,10 @@ impl PanicFallback {
             Self::ImageFacts { image_id } => {
                 tracing::warn!(image_id, %err, "image facts not computed");
                 Msg::ImageFacts { image_id, ready: false }
+            }
+            Self::Regions { image_id } => Msg::Regions { image_id, regions: Err(err) },
+            Self::RegionPolicySet { image_id } => {
+                Msg::RegionPolicySet { image_id, result: Err(err) }
             }
             Self::ListingChunkFailed { image_id, key } => {
                 Msg::ListingChunkFailed { image_id, key, err }

@@ -188,6 +188,20 @@ pub enum Job {
     ImageFacts {
         image_id: u64,
     },
+    /// MEM-1b: области кода образа и решения о них
+    /// (`vect_db::region_plausibility`). Ответ — `Msg::Regions`.
+    Regions {
+        image_id: u64,
+    },
+    /// MEM-1b: решение пользователя об области с началом `start` — во вход
+    /// базы слота и, если вкладка в проекте, в `.vectre`. Ответ —
+    /// `Msg::RegionPolicySet`.
+    SetRegionPolicy {
+        image_id: u64,
+        start: u64,
+        policy: vect_db::RegionPolicy,
+        project: Option<PathBuf>,
+    },
     /// Имя функции в `.vectre` (overlay + журнал ops). Без проекта не шлётся.
     RenameFunction {
         project: PathBuf,
@@ -566,6 +580,16 @@ pub enum Msg {
     ImageFacts {
         image_id: u64,
         ready: bool,
+    },
+    /// Ответ на [`Job::Regions`].
+    Regions {
+        image_id: u64,
+        regions: Result<Arc<[vect_db::RegionVerdict]>, String>,
+    },
+    /// Ответ на [`Job::SetRegionPolicy`]: записано — или почему нет.
+    RegionPolicySet {
+        image_id: u64,
+        result: Result<(), String>,
     },
     /// Чанк непрерывного листинга. Пустой `lines` — чанк вне секций.
     /// `arrows` — переходы инструкций чанка парами адресов; в номера строк

@@ -80,8 +80,13 @@ impl App {
             title: &title,
             loc,
             groups: self.view.diagnostics_of(image_id),
+            regions: self.regions.get(&image_id).and_then(|r| r.verdicts.as_ref()),
         };
         let win = &mut self.tables.entry(image_id).or_default().diagnostics;
         crate::diagnostics_window::show(&ctx, &fr, win);
+        // MEM-1b: решение об области — в слот и проект.
+        if let Some((start, policy)) = win.policy_change.take() {
+            self.set_region_policy(image_id, start, policy);
+        }
     }
 }

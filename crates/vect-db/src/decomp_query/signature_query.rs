@@ -12,6 +12,7 @@ use super::local::local_signature;
 use super::transient::transient;
 use crate::call_budget::{CALLERS_MAX, DEPTH_BAND, SCC_MAX, call_sccs, depth_band};
 use crate::calls_query::call_graph;
+use crate::plausibility::excluded_region;
 use crate::queries::{Function, functions};
 use crate::{Db, ImageInput};
 
@@ -95,11 +96,30 @@ use crate::{Db, ImageInput};
 /// `BudgetExhausted` с числами. Всё это функции графа вызовов
 /// ([`call_sccs`]): ответ один на каждом прогоне, в каком бы порядке ни
 /// спрашивали.
+///
+/// **Исключённые области (MEM-1b, [`excluded_region`]).** Функция в
+/// области, исключённой из межпроцедурного анализа, — её локальная
+/// сигнатура; вызов в исключённую область — «неизвестно»
+/// (`Signature::bottom`), вызывающий оттуда — не свидетель. Каждое —
+/// `ExcludedRegion` с доказательством области.
 #[salsa::tracked(returns(ref), cycle_fn = signature_cycle, cycle_initial = signature_initial)]
 pub fn signature<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Signature> {
     let _prof = prof_core::profile_scope!("db::signature", "{:#x}", f.entry(db));
     let entry = f.entry(db);
     let abi = abi_of(db, img);
+    if let Some(region) = excluded_region(db, img, entry) {
+        let mut p = local_signature(db, img, f).clone();
+        p.done = false;
+        p.push(Diagnostic {
+            kind: DiagnosticKind::ExcludedRegion,
+            addr: entry,
+            message: format!(
+                "сигнатура: функция в исключённой области — без межпроцедурного анализа; {}",
+                region.proof()
+            ),
+        });
+        return p;
+    }
     // Отказ построителя SSA — честный `Refusal` с `Signature::bottom`, как у
     // `frame`: сигнатура наследует тотальность decomp (спек §5.1).
     let facts = call_facts(db, img, f);
@@ -123,8 +143,15 @@ pub fn signature<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
     let sccs = call_sccs(db, img);
     let me = sccs.scc_of(entry);
     let (mut in_big_scc, mut other_band) = (0usize, 0usize);
+    let unknown = Signature::bottom(&abi);
+    let mut into_excluded: Vec<&crate::RegionVerdict> = Vec::new();
     let mut callees: Vec<(u64, &Signature)> = Vec::with_capacity(calls.len());
     for &(at, target) in calls {
+        if let Some(region) = excluded_region(db, img, target) {
+            into_excluded.push(region);
+            callees.push((at, &unknown));
+            continue;
+        }
         let g = Function::new(db, target);
         let local = match (me, sccs.scc_of(target)) {
             (Some(m), Some(t)) if t.id == m.id => {
@@ -149,7 +176,12 @@ pub fn signature<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
     // адресу.
     let all_callers = call_graph(db, img).callers.get(&entry).map_or(&[][..], Vec::as_slice);
     let mut callers: Vec<CallerSite> = Vec::new();
+    let mut from_excluded: Vec<&crate::RegionVerdict> = Vec::new();
     for &caller in all_callers.iter().take(CALLERS_MAX) {
+        if let Some(region) = excluded_region(db, img, caller) {
+            from_excluded.push(region);
+            continue;
+        }
         callers.extend(sites_for(caller_sites(db, img, Function::new(db, caller)), entry));
     }
 
@@ -198,7 +230,40 @@ pub fn signature<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
             all_callers.len()
         ));
     }
+    excluded_note(
+        &mut p,
+        entry,
+        "вызовов в исключённую область взяты как неизвестные",
+        &into_excluded,
+    );
+    excluded_note(
+        &mut p,
+        entry,
+        "вызывающих из исключённой области — не свидетели",
+        &from_excluded,
+    );
     p
+}
+
+/// MEM-1b: диагностика `ExcludedRegion` — сколько свидетельств пропущено и
+/// доказательство каждой области (по разу).
+fn excluded_note(
+    p: &mut Partial<Signature>,
+    entry: u64,
+    what: &str,
+    regions: &[&crate::RegionVerdict],
+) {
+    if regions.is_empty() {
+        return;
+    }
+    let mut proofs: Vec<String> = regions.iter().map(|r| r.proof()).collect();
+    proofs.dedup();
+    p.done = false;
+    p.push(Diagnostic {
+        kind: DiagnosticKind::ExcludedRegion,
+        addr: entry,
+        message: format!("сигнатура: {} {what}; {}", regions.len(), proofs.join("; ")),
+    });
 }
 
 /// Перенести диагностики кадра в сигнатуру — общее у [`signature`] и

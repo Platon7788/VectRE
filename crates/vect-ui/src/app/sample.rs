@@ -417,6 +417,7 @@ impl App {
         self.autoanalyze.remove(&image_id);
         self.autoanalyze_inflight.retain(|(img, _)| *img != image_id);
         self.warm.remove(&image_id);
+        self.regions.remove(&image_id);
         self.image_analysis.remove(&image_id);
         self.pending_autoanalyze.remove(&image_id);
         self.analysis_unlocked.remove(&image_id);
