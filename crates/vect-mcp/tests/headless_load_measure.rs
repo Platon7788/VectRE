@@ -62,11 +62,21 @@ impl Peaks {
         let thread = {
             let (stop, l, p) = (Arc::clone(&stop), Arc::clone(&l), Arc::clone(&p));
             std::thread::spawn(move || {
+                let (mut n, mut spent, mut worst) = (0u32, Duration::ZERO, Duration::ZERO);
                 while !stop.load(Ordering::Relaxed) {
+                    let t = Instant::now();
                     l.fetch_max(live_bytes() as usize, Ordering::Relaxed);
                     p.fetch_max(private_bytes() as usize, Ordering::Relaxed);
+                    let took = t.elapsed();
+                    (n, spent, worst) = (n + 1, spent + took, worst.max(took));
                     std::thread::sleep(Duration::from_millis(20));
                 }
+                // Цена самого замера (`HeapSummary` берёт замок кучи).
+                eprintln!(
+                    "sampler: {n} samples, {:.0} us mean, {:.1} ms worst",
+                    spent.as_secs_f64() * 1e6 / f64::from(n.max(1)),
+                    worst.as_secs_f64() * 1e3
+                );
             })
         };
         Self { stop, live: l, private: p, thread: Some(thread) }
@@ -113,7 +123,11 @@ fn headless_load() {
         return;
     }
     println!("MEM-2 headless vectre-mcp, {}", image().display());
+    let only = std::env::var("VECTRE_LOAD_ONLY").ok();
     for mode in ["decompiles", "census", "names"] {
+        if only.as_deref().is_some_and(|o| o != mode) {
+            continue;
+        }
         let exe = std::env::current_exe().expect("the test binary");
         let out = Command::new(exe)
             .args([TEST, "--exact", "--ignored", "--nocapture", "--test-threads=1"])
@@ -122,8 +136,9 @@ fn headless_load() {
             .expect("the child test runs");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "{mode}: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
-        for l in stdout.lines().filter(|l| l.starts_with("MEASURE ")) {
-            println!("{}", &l["MEASURE ".len()..]);
+        // Строка теста libtest (`test … ... `) может стоять перед первой.
+        for l in stdout.lines().filter_map(|l| l.split_once("MEASURE ").map(|(_, m)| m)) {
+            println!("{l}");
         }
     }
 }
@@ -141,13 +156,19 @@ async fn child(mode: &str) {
 
 /// Адреса функций образа: каждая `len / n`-я.
 async fn spread(live: &common::Live, image: &str, n: usize) -> Vec<u64> {
-    let listed = call(live, "functions", json!({ "image": image, "limit": 100_000 })).await;
-    let all: Vec<u64> = listed.structured_content.expect("functions")["items"]
-        .as_array()
-        .expect("items")
-        .iter()
-        .filter_map(|f| f["addr"].as_u64())
-        .collect();
+    let mut all = Vec::new();
+    let mut cursor = serde_json::Value::Null;
+    loop {
+        let args = json!({ "image": image, "limit": 10_000, "cursor": cursor });
+        let page = call(live, "functions", args).await.structured_content.expect("functions");
+        all.extend(
+            page["items"].as_array().expect("items").iter().filter_map(|f| f["addr"].as_u64()),
+        );
+        cursor = page["next_cursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
     let step = (all.len() / n).max(1);
     all.into_iter().step_by(step).take(n).collect()
 }

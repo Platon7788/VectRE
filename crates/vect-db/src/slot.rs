@@ -69,9 +69,10 @@ const YIELD_STEP: Duration = Duration::from_millis(10);
 /// долгое задание, и его запрос отменяет сама запись.
 pub const WRITE_DRAIN: Duration = Duration::from_millis(200);
 
-/// Сколько барьер вытеснения ждёт слива клонов (дизайн §3.2 п. 1: ни одной
-/// паузы > 250 мс).
-pub const EVICT_DRAIN: Duration = Duration::from_millis(250);
+/// Сколько барьер вытеснения ждёт слива клонов — как [`WRITE_DRAIN`]: вместе
+/// с вытеснением (миллисекунды, `reclaim`) пауза `get` меньше 250 мс (дизайн
+/// §3.2 п. 1: ни одной паузы > 250 мс; при 250 замер дал 264,5 мс).
+pub const EVICT_DRAIN: Duration = Duration::from_millis(200);
 
 /// Барьер вытеснения не слился (долгое задание держит клон) — следующий не
 /// раньше этого: иначе каждое `get` ждало бы по [`EVICT_DRAIN`].
@@ -129,6 +130,8 @@ pub struct AwayGuard<'a, S: SlotDb> {
     id: u64,
     slot: Option<S>,
     write: bool,
+    /// Когда слот вынут — счёт самой долгой отлучки.
+    since: Instant,
 }
 
 impl<S: SlotDb> AwayGuard<'_, S> {
@@ -140,6 +143,12 @@ impl<S: SlotDb> AwayGuard<'_, S> {
 impl<S: SlotDb> Drop for AwayGuard<'_, S> {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {
+            let us = u64::try_from(self.since.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let mut st = self.slots.stats.lock().unwrap_or_else(PoisonError::into_inner);
+            let longest =
+                if self.write { &mut st.longest_write_us } else { &mut st.longest_away_us };
+            *longest = (*longest).max(us);
+            drop(st);
             self.slots.give_back(self.id, slot, self.write);
         }
     }
@@ -187,6 +196,11 @@ pub struct BarrierStats {
     pub undrained: u64,
     /// Самое долгое ожидание `get` за барьером, мкс.
     pub longest_wait_us: u64,
+    /// Самая долгая отлучка слота на вытеснении (столько ждёт `get` этого
+    /// образа), мкс.
+    pub longest_away_us: u64,
+    /// Самая долгая отлучка слота на записи (барьер записи), мкс.
+    pub longest_write_us: u64,
 }
 
 /// Открытые образы хоста: слот на id.
@@ -297,7 +311,13 @@ impl<S: SlotDb> Slots<S> {
                     let slot = map.open.remove(&id).expect("checked under the same lock");
                     map.away.insert(id, Away { epoch: slot.epoch(), dropped: false });
                     drop(map);
-                    let mut away = AwayGuard { slots: self, id, slot: Some(slot), write: false };
+                    let mut away = AwayGuard {
+                        slots: self,
+                        id,
+                        slot: Some(slot),
+                        write: false,
+                        since: Instant::now(),
+                    };
                     self.evict(away.slot());
                     drop(away);
                     self.note_wait(started, Some(true));
@@ -461,7 +481,13 @@ impl<S: SlotDb> Slots<S> {
         for id in ready {
             if let Some(slot) = map.open.remove(&id) {
                 map.away.insert(id, Away { epoch: slot.epoch(), dropped: false });
-                taken.push(AwayGuard { slots: self, id, slot: Some(slot), write: false });
+                taken.push(AwayGuard {
+                    slots: self,
+                    id,
+                    slot: Some(slot),
+                    write: false,
+                    since: Instant::now(),
+                });
             }
         }
         taken
@@ -560,7 +586,8 @@ impl<S: SlotDb> Slots<S> {
         let slot = map.open.remove(&id).expect("checked under the same lock");
         map.away.insert(id, Away { epoch: slot.epoch(), dropped: false });
         drop(map);
-        let mut away = AwayGuard { slots: self, id, slot: Some(slot), write: true };
+        let mut away =
+            AwayGuard { slots: self, id, slot: Some(slot), write: true, since: Instant::now() };
         let _prof = prof_core::profile_scope!("slot::write_barrier", category = "db");
         Some(f(away.slot()))
     }

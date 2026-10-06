@@ -451,7 +451,6 @@ impl WorkerPort {
         self.jobs.drop_agent_work();
     }
 
-    /// Пул остановлен (GUI закрывается).
     /// MEM-2: слоты пула — у сторожа памяти (зовётся, когда сторож
     /// поставлен: окно GUI, `App::install_memory_governor`).
     pub(crate) fn shed_on_pressure(&self) {
@@ -464,6 +463,7 @@ impl WorkerPort {
         self.slots.barrier_stats()
     }
 
+    /// Пул остановлен (GUI закрывается).
     pub(crate) fn is_closed(&self) -> bool {
         self.jobs.closed.load(Ordering::Relaxed)
     }

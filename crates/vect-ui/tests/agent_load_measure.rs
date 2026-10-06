@@ -70,11 +70,21 @@ impl Peaks {
         let thread = {
             let (stop, l, p) = (Arc::clone(&stop), Arc::clone(&l), Arc::clone(&p));
             std::thread::spawn(move || {
+                let (mut n, mut spent, mut worst) = (0u32, Duration::ZERO, Duration::ZERO);
                 while !stop.load(Ordering::Relaxed) {
+                    let t = Instant::now();
                     l.fetch_max(live_bytes() as usize, Ordering::Relaxed);
                     p.fetch_max(private_bytes() as usize, Ordering::Relaxed);
+                    let took = t.elapsed();
+                    (n, spent, worst) = (n + 1, spent + took, worst.max(took));
                     std::thread::sleep(Duration::from_millis(20));
                 }
+                // Цена самого замера (`HeapSummary` берёт замок кучи).
+                eprintln!(
+                    "sampler: {n} samples, {:.0} us mean, {:.1} ms worst",
+                    spent.as_secs_f64() * 1e6 / f64::from(n.max(1)),
+                    worst.as_secs_f64() * 1e3
+                );
             })
         };
         Self { stop, live: l, private: p, thread: Some(thread) }
@@ -97,11 +107,21 @@ fn pct(sorted: &[Duration], p: f64) -> f64 {
     sorted[i].as_secs_f64() * 1000.0
 }
 
-/// `p50 / p95 / max` мс.
+/// `p50 / p95 / p99 / max` мс.
 fn latencies(mut v: Vec<Duration>) -> String {
     v.sort();
-    format!("{:.1} / {:.1} / {:.1} ms", pct(&v, 0.5), pct(&v, 0.95), pct(&v, 1.0))
+    format!(
+        "{:.1} / {:.1} / {:.1} / {:.1} ms",
+        pct(&v, 0.5),
+        pct(&v, 0.95),
+        pct(&v, 0.99),
+        pct(&v, 1.0)
+    )
 }
+
+/// Сколько первых вызовов агента — прогрев (факты образа, первые
+/// сигнатуры): их максимум печатается отдельно от установившегося.
+const WARMUP: usize = 40;
 
 #[test]
 #[ignore = "measurement: cargo xtask measure agent_load"]
@@ -121,7 +141,11 @@ fn agent_load() {
         return;
     }
     println!("MEM-2 GUI host (App without a window), {}", image().display());
+    let only = std::env::var("VECTRE_LOAD_ONLY").ok();
     for mode in ["agents", "goto", "pressure"] {
+        if only.as_deref().is_some_and(|o| o != mode) {
+            continue;
+        }
         let exe = std::env::current_exe().expect("the test binary");
         let out = Command::new(exe)
             .args([TEST, "--exact", "--ignored", "--nocapture", "--test-threads=1"])
@@ -130,8 +154,9 @@ fn agent_load() {
             .expect("the child test runs");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "{mode}: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
-        for l in stdout.lines().filter(|l| l.starts_with("MEASURE ")) {
-            println!("{}", &l["MEASURE ".len()..]);
+        // Строка теста libtest (`test … ... `) может стоять перед первой.
+        for l in stdout.lines().filter_map(|l| l.split_once("MEASURE ").map(|(_, m)| m)) {
+            println!("{l}");
         }
     }
 }
@@ -149,15 +174,20 @@ async fn child(mode: &str) {
         .as_str()
         .expect("the tab as imgN")
         .to_owned();
-    let listed = call(&client, "functions", json!({ "image": image, "limit": 100_000 })).await;
-    let addrs: Vec<u64> = listed.structured_content.unwrap()["items"]
-        .as_array()
-        .expect("functions")
-        .iter()
-        .filter_map(|f| f["addr"].as_u64())
-        .collect();
+    let mut addrs = Vec::new();
+    let mut cursor = serde_json::Value::Null;
+    loop {
+        let args = json!({ "image": image, "limit": 10_000, "cursor": cursor });
+        let page = call(&client, "functions", args).await.structured_content.expect("functions");
+        let items = page["items"].as_array().expect("items");
+        addrs.extend(items.iter().filter_map(|f| f["addr"].as_u64()));
+        cursor = page["next_cursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
     match mode {
-        "agents" => agents(&url, token.as_deref(), &image, &addrs, &h).await,
+        "agents" => agents(&url, token.as_deref(), &image, &addrs, &h, tab.image_id).await,
         "goto" | "pressure" => goto(&client, &image, &addrs, &h, tab.image_id, mode).await,
         other => panic!("unknown mode {other}"),
     }
@@ -165,20 +195,37 @@ async fn child(mode: &str) {
     assert!(tokio::task::block_in_place(|| h.shutdown()));
 }
 
-async fn agents(url: &str, token: Option<&str>, image: &str, addrs: &[u64], h: &GuiHarness) {
+async fn agents(
+    url: &str,
+    token: Option<&str>,
+    image: &str,
+    addrs: &[u64],
+    h: &GuiHarness,
+    tab: u64,
+) {
     let mut clients = Vec::new();
     for _ in 0..AGENTS {
         clients.push(Arc::new(connect(url, token).await));
     }
     let addrs: Arc<[u64]> = Arc::from(addrs);
     let (l0, p0) = (live_bytes(), private_bytes());
+    // Автоанализ вкладки (предложение принято, как у пользователя) идёт
+    // вместе с агентами: снимки и прогрев делят с ними пул.
+    let busy = tokio::task::block_in_place(|| h.analysis_busy(tab));
+    println!(
+        "MEASURE agents: at the start autoanalysis running {}, signature warm-up {}, {}/{} \
+         functions analysed",
+        busy.0, busy.1, busy.2.0, busy.2.1
+    );
     let peaks = Peaks::start();
     let t = Instant::now();
+    let started = t;
     let mut tasks = Vec::new();
     for (i, client) in clients.iter().enumerate() {
         let (client, addrs, image) = (Arc::clone(client), Arc::clone(&addrs), image.to_owned());
         tasks.push(tokio::spawn(async move {
-            let mut lat: [Vec<Duration>; 4] = Default::default();
+            let mut lat: [Vec<(usize, Duration)>; 4] = Default::default();
+            let mut slowest: Vec<(Duration, f64, usize, &str, u64)> = Vec::new();
             let mut errors = 0;
             for k in 0..CALLS {
                 let addr = addrs[(i * 977 + k * 7919) % addrs.len()];
@@ -189,7 +236,8 @@ async fn agents(url: &str, token: Option<&str>, image: &str, addrs: &[u64], h: &
                 };
                 let t = Instant::now();
                 let r = call(&client, TOOLS[tool], args).await;
-                lat[tool].push(t.elapsed());
+                lat[tool].push((k, t.elapsed()));
+                slowest.push((t.elapsed(), (t - started).as_secs_f64(), i, TOOLS[tool], addr));
                 if r.is_error == Some(true) {
                     errors += 1;
                     if errors <= 3 {
@@ -197,13 +245,17 @@ async fn agents(url: &str, token: Option<&str>, image: &str, addrs: &[u64], h: &
                     }
                 }
             }
-            (lat, errors)
+            slowest.sort_by(|a, b| b.0.cmp(&a.0));
+            slowest.truncate(12);
+            (lat, errors, slowest)
         }));
     }
-    let mut lat: [Vec<Duration>; 4] = Default::default();
+    let mut lat: [Vec<(usize, Duration)>; 4] = Default::default();
     let mut errors = 0;
+    let mut slowest = Vec::new();
     for task in tasks {
-        let (l, e) = task.await.expect("agent");
+        let (l, e, slow) = task.await.expect("agent");
+        slowest.extend(slow);
         for (all, mine) in lat.iter_mut().zip(l) {
             all.extend(mine);
         }
@@ -227,15 +279,34 @@ async fn agents(url: &str, token: Option<&str>, image: &str, addrs: &[u64], h: &
         mb(pp),
         mb(p1),
     );
+    slowest.sort_by(|a, b| b.0.cmp(&a.0));
+    let top = TOOLS.iter().flat_map(|t| slowest.iter().filter(move |s| s.3 == *t).take(2));
+    for (d, at, agent, tool, addr) in top {
+        println!(
+            "MEASURE agents: slow call {tool} {addr:#x} by agent {agent} at {at:.1} s: {:.0} ms",
+            d.as_secs_f64() * 1000.0
+        );
+    }
     for (tool, l) in TOOLS.iter().zip(lat) {
-        println!("MEASURE agents: {tool:<9} {} calls, {}", l.len(), latencies(l));
+        let warm = l.iter().filter(|(k, _)| *k < WARMUP).map(|(_, d)| *d).max().unwrap_or_default();
+        let steady: Vec<Duration> =
+            l.iter().filter(|(k, _)| *k >= WARMUP).map(|(_, d)| *d).collect();
+        println!(
+            "MEASURE agents: {tool:<9} {} calls, p50/p95/p99/max {}; after the first {WARMUP} \
+             calls of each agent {}; max during them {:.1} ms",
+            l.len(),
+            latencies(l.iter().map(|(_, d)| *d).collect()),
+            latencies(steady),
+            warm.as_secs_f64() * 1000.0
+        );
     }
     println!(
         "MEASURE agents: eviction barriers {} drained, {} undrained, longest wait behind a barrier \
-         {:.1} ms",
+         {:.1} ms, longest slot away on eviction {:.1} ms",
         b.evicted,
         b.undrained,
-        b.longest_wait_us as f64 / 1000.0
+        b.longest_wait_us as f64 / 1000.0,
+        b.longest_away_us as f64 / 1000.0
     );
 }
 
