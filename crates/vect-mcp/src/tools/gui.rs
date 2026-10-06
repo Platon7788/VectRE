@@ -4,7 +4,7 @@
 //! (`App::agent_write`, спек §12) их не касается, файл `.vectre` они не
 //! трогают.
 //!
-//! Маршрутизатор — свой ([`VectServer::gui_tool_router`]); `VectServer::new`
+//! Маршрутизатор — свой (`VectServer::gui_tool_router`); `VectServer::new`
 //! сливает его с общим только у GUI-хоста (`Workspace::is_gui`): у
 //! отдельного `vectre-mcp` этих инструментов нет в `tools/list`.
 //!

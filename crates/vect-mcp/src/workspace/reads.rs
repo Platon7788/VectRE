@@ -39,7 +39,7 @@ tokio::task_local! {
 }
 
 /// Исполнить будущее вызова инструмента `tool`: чтения внутри назовут его
-/// сторожу памяти ([`root_of`]).
+/// сторожу памяти (`root_of`).
 pub async fn with_tool<F: std::future::Future>(tool: String, f: F) -> F::Output {
     TOOL.scope(tool, f).await
 }

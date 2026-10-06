@@ -57,7 +57,7 @@
 //!
 //! Стадия B2 (задача 6) добавила [`high`] — VIR-High функции: `build_high`
 //! из SSA, кадра и сигнатур, затем `simplify` (egg) и `vect_deobf::deobf` в
-//! [`Budget::deterministic(Default)`]. Запрос **не цикличный**: он читает
+//! `Budget::deterministic(Default)`. Запрос **не цикличный**: он читает
 //! [`signature`] (цикличный) и сигнатуры прямых вызываемых, но `high`
 //! вызываемых не спрашивает. Отказ лифтера или построителя SSA —
 //! `HighFunc::empty()` с `Refusal`, как у [`frame`]. Оракул 2′

@@ -27,7 +27,7 @@
 //! — пустое дерево с `Refusal`, как у [`high`].
 //!
 //! [`decompile`] — печать C из дерева (B4). Цикла нет: читает [`structure`],
-//! [`high`], [`signature`] и [`types`], зовёт [`emit_c`]. `vect-print` не
+//! [`high`], [`signature`] и [`types`], зовёт `emit_c`. `vect-print` не
 //! зовётся (цикл `vect-print` → `vect-db`). Отказ Low/SSA — пустой текст с
 //! `Refusal`.
 //!
@@ -472,7 +472,7 @@ fn remap_type(ty: &Type, map: &HashMap<TypeId, TypeId>) -> Type {
     }
 }
 
-/// Напечатанный C функции `f` (B4/C): [`emit_c`] из High, дерева, сигнатуры и [`types`].
+/// Напечатанный C функции `f` (B4/C): `emit_c` из High, дерева, сигнатуры и [`types`].
 ///
 /// **Не цикличный.** Читает [`structure`] (а через него [`high`]),
 /// [`signature`] и [`types`], но `decompile` вызываемых не спрашивает. Ядро

@@ -71,7 +71,7 @@ impl Decompiled {
 /// Пустой [`Structured`] (нет корня) даёт заголовок `stdint` и `/* empty */`.
 /// `bits` задаёт ABI: слоты SP/FP и регистр возврата, чтобы кадр не печатался
 /// как запись по нулевому указателю.
-/// `types` — PDB или вывод [`crate::infer`]; нет типов — как B4 (`uintN_t` / смещения).
+/// `types` — PDB или вывод [`crate::infer()`]; нет типов — как B4 (`uintN_t` / смещения).
 pub fn emit_c(
     high: &HighFunc,
     st: &Structured,

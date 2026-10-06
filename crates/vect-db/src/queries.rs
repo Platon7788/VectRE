@@ -353,13 +353,13 @@ pub fn cfg<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Cfg {
 /// только вызовы noreturn-импортов ([`noreturn_slots`]), локальные вызовы
 /// «возвращаются» — фаза 1 [`noreturn_functions`], тот же CFG, по которому
 /// строится сводка выходов. Не запрос и не мемо (MEM-1b, первый экран
-/// листинга): [`cfg`] любой функции ждёт [`noreturn_functions`] всего
+/// листинга): [`cfg()`] любой функции ждёт [`noreturn_functions`] всего
 /// образа — на L2Reborn `L2.exe` минуты, — а листинг до фактов образа
 /// рисует этот CFG (`vect-ui`, `worker::facts`) и перерисовывает чанк,
-/// когда факты готовы. От [`cfg`] отличается только у функций, зовущих
+/// когда факты готовы. От [`cfg()`] отличается только у функций, зовущих
 /// свои noreturn-функции: блок за таким вызовом ещё виден как код.
 ///
-/// Отмена — как у [`cfg`] (проба базы, раскрутка `salsa::Cancelled`).
+/// Отмена — как у [`cfg()`] (проба базы, раскрутка `salsa::Cancelled`).
 pub fn local_cfg(db: &dyn Db, img: ImageInput, entry: u64) -> Cfg {
     let _prof = prof_core::profile_scope!("db::local_cfg", "{:#x}", entry);
     let limit = limit_of(db, img, entry);

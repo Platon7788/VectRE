@@ -21,7 +21,7 @@
 //!    сравнивает его с тем, что видела при создании.
 //!
 //! Отказ rdex (`Cancelled`) становится отменой salsa — раскруткой с
-//! `salsa::Cancelled` в грузе ([`rdex`]): memo не пишется, следующий вызов
+//! `salsa::Cancelled` в грузе ([`rdex()`]): memo не пишется, следующий вызов
 //! считает заново, [`crate::catch_cancelled`] у вызывающего даёт `None` —
 //! как у отменённого обхода (`queries::functions`).
 
@@ -86,7 +86,7 @@ pub(crate) fn rdex<T>(db: &dyn Db, f: impl FnOnce(&Cancel) -> Result<T, Cancelle
 /// Проба запроса сработала — раскрутить его как отмену salsa: ожидающая
 /// запись — `Cancelled::PendingWrite`, иначе `Cancelled::Local`. Для долгих
 /// своих циклов в запросах (`noreturn_functions`, `cfg` — RV-C 7), как
-/// [`rdex`] для дверей rdex: memo не пишется, частичный ответ не
+/// [`rdex()`] для дверей rdex: memo не пишется, частичный ответ не
 /// запоминается как окончательный.
 pub(crate) fn unwind(db: &dyn Db) -> ! {
     db.unwind_if_revision_cancelled();
@@ -140,7 +140,7 @@ pub fn job_flag() -> Option<Arc<std::sync::atomic::AtomicBool>> {
 /// должно **остановиться**, а не дожить до конца со снимком в руках.
 ///
 /// [`Self::run`] ставит на поток флаг задания (его видят discovery, двери
-/// rdex, пробы `cfg` и сводок — [`probe_for`]) и запоминает локальный
+/// rdex, пробы `cfg` и сводок — `probe_for`) и запоминает локальный
 /// токен отмены salsa клона базы (его salsa проверяет на входе каждого
 /// запроса). [`Self::stop`] поднимает оба: запрос раскручивается с
 /// `salsa::Cancelled`, memo не пишется, [`crate::catch_cancelled`] у

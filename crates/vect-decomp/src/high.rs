@@ -270,7 +270,7 @@ impl HighFunc {
         id
     }
 
-    /// Положить переменную в арену и вернуть её идентификатор. Пара [`intern`]:
+    /// Положить переменную в арену и вернуть её идентификатор. Пара `intern`:
     /// ручная сборка `HighFunc` (печать, тесты) иначе не из чего взять [`VarId`].
     pub fn intern_var(&mut self, name: String, hint: TypeHint, origin: VarOrigin) -> VarId {
         let id = VarId(self.vars.len() as u32);
@@ -439,7 +439,7 @@ fn remap_stmt_vars(s: &mut Stmt, map: &[Option<VarId>]) {
 /// Построить VIR-High из SSA: однократные значения без разделяющего
 /// эффекта подставляются в дерево; φ, живые выходы и повторные использования
 /// остаются переменными. Аргументы прямого вызова — по сигнатуре цели, если
-/// её адрес есть в `callees`, иначе только то, что положил бы [`caller_site`].
+/// её адрес есть в `callees`, иначе только то, что положил бы `caller_site`.
 pub fn build_high(
     ssa: &SsaFunc,
     frame: &Frame,

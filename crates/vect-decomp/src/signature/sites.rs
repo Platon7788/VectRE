@@ -11,7 +11,7 @@ pub fn caller_site(ssa: &SsaFunc, frame: &Frame, abi: &Abi, at: u64) -> Option<C
 }
 
 /// [`caller_site`] для многих точек вызова одной функции — по одному ответу
-/// на каждый адрес из `ats`, в том же порядке. Карты функции ([`SiteCtx`])
+/// на каждый адрес из `ats`, в том же порядке. Карты функции (`SiteCtx`)
 /// считаются один раз на все точки, а не на каждую.
 pub fn caller_sites(
     ssa: &SsaFunc,

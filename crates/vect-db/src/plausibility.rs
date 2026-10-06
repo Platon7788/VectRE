@@ -109,7 +109,7 @@ pub struct RegionEvidence {
     pub has_entry: bool,
     /// Имя секции из обычных компиляторных (`.text`, `CODE`, `.init` …).
     pub standard_name: bool,
-    /// Область не мерилась: длиннее [`MEASURE_MAX`].
+    /// Область не мерилась: длиннее `MEASURE_MAX`.
     pub too_large: bool,
 }
 

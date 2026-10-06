@@ -27,7 +27,7 @@ use crate::queries::{Function, cfg, functions};
 use crate::{Db, ImageInput, StringKind, any_form, listing, strings};
 
 /// Сколько находок отдаём по умолчанию (CLI, MCP); дальше не сканируем.
-/// Окно поиска UI задаёт свой предел ([`SearchOptions::limit`]).
+/// Окно поиска UI задаёт свой предел (`SearchOptions::limit`).
 pub const MAX_HITS: usize = 500;
 /// Длиннее шаблон/hex не принимаем.
 pub const MAX_NEEDLE: usize = 64;
