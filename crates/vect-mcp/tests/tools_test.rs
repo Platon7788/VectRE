@@ -44,6 +44,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "callers",
             "census",
             "cfg",
+            "changes",
             "close",
             "decompile",
             "deobf",
@@ -70,6 +71,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "rename",
             "search",
             "sections",
+            "server_info",
             "set_comment",
             "signature",
             "ssa",
@@ -77,6 +79,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "strings",
             "structure",
             "types",
+            "undo_origin",
             "vir",
             "xrefs",
         ]
@@ -581,10 +584,20 @@ async fn resources_list_the_images_and_read_what_the_tools_print() {
             "vectre://{image}/ssa/{addr}"
         ]
     );
-    assert!(live.client.list_all_resources().await.unwrap().is_empty());
+    // MCP-1: кольцо изменений — ресурс всегда (на него подписываются).
+    let only_changes: Vec<String> =
+        live.client.list_all_resources().await.unwrap().iter().map(|r| r.uri.clone()).collect();
+    assert_eq!(only_changes, [vect_mcp::changes::CHANGES_URI]);
 
     let image = open(&live, path).await;
-    let resources = live.client.list_all_resources().await.unwrap();
+    let resources: Vec<_> = live
+        .client
+        .list_all_resources()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.uri != vect_mcp::changes::CHANGES_URI)
+        .collect();
     assert_eq!(resources.len(), 1);
     assert_eq!(resources[0].uri, format!("vectre://{image}"));
     assert_eq!(resources[0].name, path);

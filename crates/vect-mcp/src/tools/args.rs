@@ -15,11 +15,13 @@ pub(crate) use disasm::frame_texts;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+mod changes;
 mod decomp;
 mod disasm;
 mod gui;
 mod names;
 
+pub use changes::*;
 pub use decomp::*;
 pub use gui::*;
 
@@ -189,6 +191,11 @@ pub struct RenameArgs {
     pub addr: u64,
     /// Новое имя. Пустая строка — снять overlay.
     pub name: String,
+    /// MCP-1: имя, которое ты видел (из `functions` / `function` /
+    /// `gui_context`); сейчас другое — отказ `conflict` (кто и когда его
+    /// поставил), ничего не записано. Без него — последний пишущий.
+    #[serde(default)]
+    pub expect: Option<String>,
 }
 
 /// Ответ `rename`.
@@ -207,6 +214,23 @@ pub struct SetCommentArgs {
     /// Адрес (VA), к которому привязан комментарий.
     pub addr: u64,
     /// Текст. Пустая строка — удалить комментарий (журнал сохраняет обе версии).
+    pub text: String,
+    /// MCP-1: комментарий, который ты видел (пусто — его не было); сейчас
+    /// другой — отказ `conflict`.
+    #[serde(default)]
+    pub expect: Option<String>,
+}
+
+/// Ответ `undo_origin`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct UndoOriginOut {
+    /// Агент, чьи правки откачены (ты).
+    pub agent: String,
+    /// Откачено правок.
+    pub reverted: usize,
+    /// Пропущено: элемент позже менял другой (кто).
+    pub skipped: Vec<String>,
+    /// Текст ответа целиком — тот же, что блок `content`.
     pub text: String,
 }
 

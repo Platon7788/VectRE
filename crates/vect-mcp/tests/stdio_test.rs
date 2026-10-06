@@ -13,6 +13,17 @@ use tokio::process::Command;
 
 const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
 
+/// Инструментов у отдельного сервера (MCP-1: + `server_info`, `changes`, `undo_origin`).
+const TOOLS: usize = 43;
+
+/// Каталог приложения ребёнка (MCP-1): свой, пустой — мост `--stdio` не
+/// найдёт там GUI пользователя и не присоединится к нему.
+fn app_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("vect-mcp-stdio-app-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn over_stdio_functions_prints_what_the_cli_prints() {
     if !std::path::Path::new(NOTEPAD).exists() {
@@ -21,7 +32,7 @@ async fn over_stdio_functions_prints_what_the_cli_prints() {
     }
     let transport =
         TokioChildProcess::new(Command::new(env!("CARGO_BIN_EXE_vectre-mcp")).configure(|cmd| {
-            cmd.args(["--stdio", "--no-token"]);
+            cmd.args(["--stdio", "--no-token"]).env(vect_mcp::credentials::APP_DIR_ENV, app_dir());
         }))
         .expect("vectre-mcp spawns");
     let client = ().serve(transport).await.expect("initialize over stdio");
@@ -30,7 +41,7 @@ async fn over_stdio_functions_prints_what_the_cli_prints() {
     assert!(info.capabilities.supports_tasks());
 
     let tools = client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 40);
+    assert_eq!(tools.len(), TOOLS);
 
     let opened =
         client
@@ -65,6 +76,7 @@ fn stdout_carries_only_the_protocol_and_eof_ends_the_server() {
     use std::io::{BufRead as _, BufReader, Write as _};
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_vectre-mcp"))
         .args(["--stdio"])
+        .env(vect_mcp::credentials::APP_DIR_ENV, app_dir())
         .env("RUST_LOG", "debug")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -98,7 +110,7 @@ fn stdout_carries_only_the_protocol_and_eof_ends_the_server() {
         assert_eq!(v["jsonrpc"], "2.0", "{line}");
         ids.push(v["id"].as_u64().unwrap());
         if v["id"] == 2 {
-            assert_eq!(v["result"]["tools"].as_array().map(Vec::len), Some(40), "{line}");
+            assert_eq!(v["result"]["tools"].as_array().map(Vec::len), Some(TOOLS), "{line}");
         }
     }
     // Ответы на 2 и 3 могут прийти в любом порядке: обработчики конкурентны.

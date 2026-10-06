@@ -157,6 +157,17 @@ pub fn list(ws: &Workspace) -> Vec<Resource> {
         .collect()
 }
 
+/// MCP-1: ресурс кольца изменений — его можно прочитать (последние
+/// события) и на него подписаться (`resources/updated`).
+pub fn changes_resource() -> Resource {
+    Resource::new(crate::changes::CHANGES_URI, "changes")
+        .with_description(
+            "Кольцо изменений: последние переименования, комментарии, функции, вкладки — \
+             текст инструмента `changes`; подписка — уведомление на каждое новое событие",
+        )
+        .with_mime_type("text/plain")
+}
+
 /// Три шаблона.
 pub fn templates() -> Vec<ResourceTemplate> {
     let t = |kind: Kind, what: &str| {

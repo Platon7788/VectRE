@@ -215,30 +215,47 @@ pub enum AgentCmd {
     /// ещё без слота (вкладка проекта ждёт решения об анализе): GUI
     /// разбирает её, а не открывает второй (MG-4).
     Open { path: PathBuf, shown: String, tab: Option<TabRef> },
-    /// Overlay-имя функции; пустое `name` снимает overlay.
-    Rename { tab: TabRef, addr: u64, name: String },
+    /// Overlay-имя функции; пустое `name` снимает overlay. MCP-1: `origin` —
+    /// кто пишет (`agent:<имя>`); `expect` — имя, которое агент видел
+    /// (другое сейчас — отказ `conflict`).
+    Rename { tab: TabRef, addr: u64, name: String, origin: String, expect: Option<String> },
     /// Комментарий по адресу; пустой `text` удаляет.
-    Comment { tab: TabRef, addr: u64, text: String },
+    Comment { tab: TabRef, addr: u64, text: String, origin: String, expect: Option<String> },
     /// «Сделать функцией» — seed в проект и в живой слот.
-    MakeFunction { tab: TabRef, addr: u64 },
-    /// Перейти в листинге (MG-5, `gui_goto`): адрес уже проверен по
-    /// образу; `activate` — сделать вкладку текущей, иначе листинг фоновой
-    /// вкладки встанет на адрес, когда пользователь её откроет. Ответ —
-    /// [`AgentReply::Went`].
-    Goto { tab: TabRef, addr: u64, activate: bool },
+    MakeFunction { tab: TabRef, addr: u64, origin: String },
+    /// MCP-1: отменить все правки происхождения `origin` в проекте GUI
+    /// (пропуская позже изменённые другим). Ответ — [`AgentReply::Undone`].
+    UndoOrigin { origin: String },
+    /// Показать адрес (MG-5, `gui_goto`; MCP-1 — модель внимания, дизайн
+    /// 2026-10-05 §4.4): адрес уже проверен по образу. Вид пользователя
+    /// двигается, только если он «следует» за агентом `origin`; иначе это
+    /// **предложение** — метка агента у строки, бейдж вкладки, тост
+    /// «Перейти». `activate` — агент просит показать сейчас (у следующего
+    /// пользователя — сделать вкладку текущей). Ответ — [`AgentReply::Went`].
+    Goto { tab: TabRef, addr: u64, activate: bool, origin: String },
     /// Подсветка агента в листинге вкладки (MG-5, `gui_highlight`): своя у
     /// каждой вкладки, клик пользователя её не снимает. Ответ —
     /// [`AgentReply::Highlighted`]; больше [`MAX_HIGHLIGHT`] адресов на
     /// вкладке — [`AgentReply::Refused`].
-    Highlight { tab: TabRef, addrs: Vec<u64>, mode: HighlightMode },
-    /// Активировать вкладку и попросить внимания пользователя (MG-5,
-    /// `gui_focus`): окно не в фокусе мигает в панели задач, фокус не
-    /// крадётся. Ответ — `Done { changed, .. }` (`changed` — вкладка сменилась).
-    Focus { tab: TabRef },
-    /// Тост «Агент: …» (MG-5, `gui_message`): текст уже проверен (простой
-    /// текст, без управляющих символов, кроме перевода строки). Не чаще
-    /// раза в [`MESSAGE_INTERVAL`] — иначе [`AgentReply::Refused`].
-    Message { text: String, level: MessageLevel },
+    Highlight { tab: TabRef, addrs: Vec<u64>, mode: HighlightMode, origin: String },
+    /// Позвать пользователя к вкладке (MG-5, `gui_focus`; MCP-1): бейдж и
+    /// мигание в панели задач; вкладку переключает, только если
+    /// пользователь следует за агентом. Ответ — `Done { changed, .. }`
+    /// (`changed` — вкладка сменилась).
+    Focus { tab: TabRef, origin: String },
+    /// Тост «Агент <имя>: …» (MG-5, `gui_message`): текст уже проверен
+    /// (простой текст, без управляющих символов, кроме перевода строки). Не
+    /// чаще раза в [`MESSAGE_INTERVAL`] — иначе [`AgentReply::Refused`].
+    Message { text: String, level: MessageLevel, origin: String },
+}
+
+/// Чем стал `gui_goto` (MCP-1, модель внимания).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivered {
+    /// Вид пользователя перешёл (он следует за агентом).
+    Moved,
+    /// Предложение: метка, бейдж, тост — вид пользователя на месте.
+    Suggested,
 }
 
 /// Ответ `App` на [`AgentCmd`].
@@ -263,8 +280,12 @@ pub enum AgentReply {
     Gone(TabGone),
     /// `Goto` исполнен: функция, которую GUI выбрал для адреса (адрес в
     /// исполняемой секции — ближайшее начало функции не выше него), или
-    /// `None` (адрес вне кода, функций ещё нет).
-    Went { function: Option<GuiFunction> },
+    /// `None` (адрес вне кода, функций ещё нет); что стало с видом и следует
+    /// ли пользователь за агентом.
+    Went { function: Option<GuiFunction>, delivered: Delivered, following: bool },
+    /// `UndoOrigin` исполнен: откачено правок и пропущенные (кем позже
+    /// изменены).
+    Undone { reverted: usize, skipped: Vec<String> },
     /// `Highlight` исполнен: столько адресов подсвечено на вкладке теперь.
     Highlighted { count: usize },
 }
@@ -367,6 +388,9 @@ pub struct GuiContext {
     pub project: Option<GuiProject>,
     pub tabs: Vec<TabInfo>,
     pub current: Option<CurrentView>,
+    /// MCP-1: агенты (`agent:<имя>`), за которыми пользователь следует —
+    /// их `gui_goto` двигает его вид.
+    pub following: Vec<String>,
 }
 
 impl GuiContext {
@@ -446,6 +470,9 @@ pub trait GuiLink: Send + Sync + 'static {
     /// замыкания задания**, пока клон слота жив (как
     /// [`ImageSlot::version`]): поколение записей seed'ов слота и эпоха.
     fn slot_version(&self, tab: TabRef) -> u64;
+    /// MCP-1: кольцо изменений GUI (записи человека и агентов, вкладки,
+    /// анализ) — живёт дольше запуска хоста.
+    fn changes(&self) -> Arc<crate::changes::ChangeRing>;
 }
 
 /// Слот GUI-хоста: вкладка и связь.

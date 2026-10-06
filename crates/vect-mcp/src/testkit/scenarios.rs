@@ -41,7 +41,7 @@ pub fn present_samples() -> Vec<&'static str> {
 /// Открытый образ — то, от чего зависят аргументы сценариев.
 #[derive(Debug, Clone)]
 pub struct Probe {
-    /// `imgN` из `open`.
+    /// Идентификатор образа из `open` (имя файла).
     pub image: String,
     /// Путь, как его дали `open` и `vectre`.
     pub path: String,

@@ -1,7 +1,9 @@
 //! Записи агента в проект: `rename`, `set_comment`, `make_function` и
 //! проверка их адреса.
 
+use super::args::UndoOriginOut;
 use super::*;
+use crate::workspace::Expect;
 
 /// К чему должна относиться запись в проект.
 #[derive(Debug, Clone, Copy)]
@@ -63,18 +65,61 @@ impl VectServer {
             .map_err(read_failed)?;
         Ok(refusal.map(refused))
     }
+
+    /// `expect` имени: что агент видел и имя образа без overlay (экспорт,
+    /// PDB, `sub_*`) — его транзакция проекта сравнит, когда строки overlay
+    /// нет.
+    async fn expect_name(
+        &self,
+        slot: &Arc<ImageSlot>,
+        addr: u64,
+        want: String,
+    ) -> Result<Expect, McpError> {
+        let absent = slot
+            .with_db(CancellationToken::new(), move |db, img| {
+                vect_db::plain_function_name(db, img, addr)
+            })
+            .await
+            .map_err(read_failed)?;
+        Ok(Expect { want, absent })
+    }
 }
 
 #[tool_router(router = writes_tool_router, vis = "pub(crate)")]
 impl VectServer {
     #[tool(
+        name = "undo_origin",
+        description = "Откатить все свои правки в открытом проекте (`rename`, `set_comment`, `make_function` этого агента) в обратном порядке. Элемент, который после тебя менял кто-то другой (человек или другой агент), пропускается — в ответе: сколько откачено и что пропущено (кем изменено). Чужие правки не трогает.",
+        output_schema = schema_for_type::<UndoOriginOut>()
+    )]
+    async fn undo_origin(&self) -> Result<CallToolResult, McpError> {
+        self.require_project()?;
+        let agent = crate::caller::current().label;
+        let (reverted, skipped) = match self.ws.undo_origin().await {
+            Ok(r) => r,
+            Err(e) => return project_failed(e),
+        };
+        let mut text = format!("{agent}: {reverted} edits reverted");
+        if skipped.is_empty() {
+            text.push('\n');
+        } else {
+            let _ = writeln!(text, ", {} skipped (changed later by someone else):", skipped.len());
+            for s in &skipped {
+                let _ = writeln!(text, "  {s}");
+            }
+        }
+        let out = UndoOriginOut { agent, reverted, skipped, text };
+        both(out.text.clone(), &out)
+    }
+
+    #[tool(
         name = "rename",
-        description = "Задать overlay-имя функции в открытом `.vectre` (`project_open` заранее). Адрес — найденная функция образа, имя — до 512 байт без управляющих символов. Пустое `name` снимает overlay. Пишется через журнал: `undo` в UI вернёт прежнее.",
+        description = "Задать overlay-имя функции в открытом `.vectre` (`project_open` заранее). Адрес — найденная функция образа, имя — до 512 байт без управляющих символов. Пустое `name` снимает overlay. Пишется через журнал с твоим именем агента: `undo` в UI вернёт прежнее, `undo_origin` откатит все твои правки. Имя, поставленное человеком, не перезаписывается — ответ с isError `human_owned: …` (оставь комментарий рядом); `expect` — имя, которое ты видел: сейчас другое — isError `conflict: …`.",
         output_schema = schema_for_type::<RenameOut>()
     )]
     async fn rename(
         &self,
-        Parameters(RenameArgs { image, addr, name }): Parameters<RenameArgs>,
+        Parameters(RenameArgs { image, addr, name, expect }): Parameters<RenameArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
@@ -87,9 +132,15 @@ impl VectServer {
         if let Some(refusal) = self.check_target(&slot, addr, target, ctx.ct).await? {
             return Ok(refusal);
         }
+        // MCP-1: «что видел» — у отдельного сервера с именем образа (без
+        // overlay), с которым его сравнит транзакция проекта.
+        let expect = match expect {
+            Some(want) => Some(self.expect_name(&slot, addr, want.trim().to_owned()).await?),
+            None => None,
+        };
         // Поиск id образа и запись — одна сессия проекта (без окна между
         // ними); в GUI-хосте — команда `App`, ответ после записи.
-        if let Err(e) = self.ws.rename(&slot, addr, name.clone()).await {
+        if let Err(e) = self.ws.rename(&slot, addr, name.clone(), expect).await {
             return project_failed(e);
         }
         let shown = if name.is_empty() { "<cleared>" } else { name.as_str() };
@@ -98,12 +149,12 @@ impl VectServer {
 
     #[tool(
         name = "set_comment",
-        description = "Установить комментарий по адресу в открытом `.vectre` (`project_open` заранее). Адрес — байт образа, текст — до 16 КиБ. Пустое `text` — удалить комментарий (журнал сохраняет обе версии, `undo` вернёт).",
+        description = "Установить комментарий по адресу в открытом `.vectre` (`project_open` заранее). Адрес — байт образа, текст — до 16 КиБ. Пустое `text` — удалить комментарий (журнал сохраняет обе версии, `undo` вернёт; `undo_origin` откатит все твои правки). Комментарий человека не перезаписывается — isError `human_owned: …`; `expect` — комментарий, который ты видел (пусто — не было): сейчас другой — isError `conflict: …`.",
         output_schema = schema_for_type::<SetCommentOut>()
     )]
     async fn set_comment(
         &self,
-        Parameters(SetCommentArgs { image, addr, text }): Parameters<SetCommentArgs>,
+        Parameters(SetCommentArgs { image, addr, text, expect }): Parameters<SetCommentArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
@@ -114,7 +165,9 @@ impl VectServer {
         if let Some(refusal) = self.check_target(&slot, addr, Target::Mapped, ctx.ct).await? {
             return Ok(refusal);
         }
-        if let Err(e) = self.ws.comment(&slot, addr, text.clone()).await {
+        let expect =
+            expect.map(|want| Expect { want: want.trim().to_owned(), absent: String::new() });
+        if let Err(e) = self.ws.comment(&slot, addr, text.clone(), expect).await {
             return project_failed(e);
         }
         let shown = if text.is_empty() { "<cleared>" } else { text.as_str() };

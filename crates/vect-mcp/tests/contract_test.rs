@@ -182,7 +182,7 @@ fn payload(tool: &str) -> Payload {
     match tool {
         "vir" | "ssa" | "structure" | "decompile" | "deobf" => Text,
         "open" => Fields(&["image", "path", "bits", "base", "entry", "sections", "warning"]),
-        "close" => Fields(&["image"]),
+        "close" => Fields(&["image", "path"]),
         "project_open" | "project_save" => Fields(&["path", "images"]),
         "project_close" => Fields(&["closed"]),
         "images" => Fields(&["images"]),
@@ -240,6 +240,8 @@ fn payload(tool: &str) -> Payload {
         // MG-5, только GUI-хост: ответ — и данные, и текст целиком в `text`
         // (спек MG §8).
         "gui_context" | "gui_goto" | "gui_highlight" | "gui_focus" | "gui_message" => Text,
+        // MCP-1: ответ — и данные, и текст целиком в `text`.
+        "server_info" | "changes" | "undo_origin" => Text,
         other => panic!("{other}: no entry in `payload` - decide where its answer lives"),
     }
 }
@@ -458,6 +460,7 @@ async fn exercise(
     let at = json!({ "image": image, "addr": main });
 
     checked(live, schemas, seen, "images", json!({})).await;
+    checked(live, schemas, seen, "server_info", json!({})).await;
     checked(live, schemas, seen, "entry", img.clone()).await;
     checked(live, schemas, seen, "sections", img.clone()).await;
     checked(live, schemas, seen, "diagnostics", img.clone()).await;
@@ -544,6 +547,11 @@ async fn exercise(
         checked(live, schemas, seen, "make_function", json!({ "image": image, "addr": main + 1 }))
             .await;
     assert_eq!(made["added"], true, "{made}");
+    // MCP-1: кольцо изменений называет три записи; отмена своих правок.
+    let ch = checked(live, schemas, seen, "changes", json!({ "limit": 10 })).await;
+    assert!(ch["changes"].as_array().unwrap().len() >= 3, "{ch}");
+    let undone = checked(live, schemas, seen, "undo_origin", json!({})).await;
+    assert_eq!(undone["reverted"], 3, "{undone}");
     checked(live, schemas, seen, "project_close", json!({})).await;
 
     // Патч теми же байтами: журнал растёт, код не меняется.
@@ -641,7 +649,7 @@ async fn every_gui_host_tool_has_a_payload_row_and_gui_tools_fit_their_schemas()
     let ws = std::sync::Arc::new(vect_mcp::Workspace::gui(link.clone()));
     let live = common::start_server(
         vect_mcp::VectServer::new(ws),
-        vect_mcp::HttpConfig { token: None, port: 0 },
+        vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() },
         rmcp::model::ClientCapabilities::default(),
     )
     .await;

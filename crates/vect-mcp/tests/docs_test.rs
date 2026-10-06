@@ -71,6 +71,9 @@ fn compare(heading: &str, table: &str, expected: &BTreeMap<String, String>) {
     }
 }
 
+/// Инструментов у отдельного сервера (MCP-1: + `server_info`, `changes`, `undo_origin`).
+const TOOLS: usize = 43;
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tool_table_in_the_docs_is_list_tools() {
     let live = start().await;
@@ -79,7 +82,7 @@ async fn the_tool_table_in_the_docs_is_list_tools() {
         .iter()
         .map(|t| (t.name.to_string(), row(&t.name, t.description.as_deref().unwrap_or_default())))
         .collect();
-    assert_eq!(expected.len(), 40);
+    assert_eq!(expected.len(), TOOLS);
 
     let doc = std::fs::read_to_string(DOC).unwrap_or_else(|e| panic!("{DOC}: {e}"));
     compare(SECTION, section(&doc, SECTION), &expected);
@@ -95,7 +98,7 @@ async fn the_gui_host_table_is_the_difference_of_the_hosts() {
     let link = vect_mcp::testkit::FakeGuiLink::new();
     let gui = common::start_server(
         vect_mcp::VectServer::new(std::sync::Arc::new(vect_mcp::Workspace::gui(link))),
-        vect_mcp::HttpConfig { token: None, port: 0 },
+        vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() },
         rmcp::model::ClientCapabilities::default(),
     )
     .await;
@@ -126,7 +129,14 @@ async fn the_docs_name_the_resources_and_the_connect_commands() {
         assert!(doc.contains(uri), "docs/mcp.md does not mention the resource template {uri}");
     }
     for needle in [
-        "claude mcp add --transport http vectre http://127.0.0.1:7391/mcp --header \"Authorization: Bearer <token>\"",
+        // MCP-1: ключ агента, мост stdio, самопроверка.
+        "claude mcp add --transport http vectre http://127.0.0.1:7391/mcp --header \"Authorization: Bearer <секрет>\"",
+        "claude mcp add --scope user vectre -- <путь>/vectre-mcp --stdio --name <агент>",
+        "vectre-mcp --add-key",
+        "vectre-mcp --check",
+        "## Идентификаторы образов",
+        "## Изменения: кольцо `changes`",
+        "### Модель внимания",
         "npx @modelcontextprotocol/inspector",
         "mcp.json",
         "--no-token",

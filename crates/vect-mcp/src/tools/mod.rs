@@ -15,21 +15,21 @@
 //!
 //! Переписи (`census`, `ssa_census`) идут по функциям и между функциями
 //! смотрят на токен запроса — тем же ходом (`census::census_walk`,
-//! порциями) их считают задачи из [`crate::tasks`]. Записи —
-//! `patch` (база сервера: [`ImageSlot::patch`] в `spawn_blocking`, ошибка
-//! ядра — `invalid_params`) и `rename` / `set_comment` / `make_function`
-//! (проект: асинхронный API [`crate::Workspace`] — у отдельного сервера
-//! транзакция `.vectre`, у GUI-хоста команда его `App`). Какой хост под
-//! инструментом, инструмент не знает.
+//! порциями) их считают задачи из [`crate::tasks`]. Записи — `patch` (база
+//! сервера: [`ImageSlot::patch`] в `spawn_blocking`, ошибка ядра —
+//! `invalid_params`) и записи проекта (`writes.rs`: у отдельного сервера
+//! транзакция `.vectre`, у GUI-хоста команда его `App`).
 
 pub mod args;
 mod bytes;
 pub(crate) mod census;
+pub mod changes;
 pub mod cursor;
 pub mod diagnostics;
 pub mod gui;
 pub mod heaps;
 mod images;
+pub mod server_info;
 mod writes;
 
 use std::collections::BTreeMap;

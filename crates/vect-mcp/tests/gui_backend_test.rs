@@ -48,7 +48,7 @@ async fn gui_host() -> (Live, Arc<FakeGuiLink>, Arc<Workspace>) {
     let ws = Arc::new(Workspace::gui(link.clone()));
     let live = start_server(
         VectServer::new(Arc::clone(&ws)),
-        vect_mcp::HttpConfig { token: None, port: 0 },
+        vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() },
         ClientCapabilities::default(),
     )
     .await;
@@ -256,7 +256,10 @@ async fn a_read_cancelled_by_a_seed_write_is_retried() {
     });
     wait(&hold).await;
     // Seed на байт после точки входа: запись ждёт, пока клон отпустят.
-    let reply = link.command(AgentCmd::MakeFunction { tab, addr: entry + 1 }).await.unwrap();
+    let reply = link
+        .command(AgentCmd::MakeFunction { tab, addr: entry + 1, origin: "agent:t".into() })
+        .await
+        .unwrap();
     assert_eq!(reply, AgentReply::Done { changed: true, change: None });
     let n = read.await.unwrap().expect("the read survives the write");
     assert!(n > 0);
@@ -616,13 +619,35 @@ async fn gui_view_commands_check_the_image_and_the_tab() {
     let out = call(&live, "gui_goto", json!({ "image": "img1", "addr": 0x10 })).await;
     assert_eq!(out.is_error, Some(true));
     assert_eq!(text(&out), format!("0x10 is not in {}", path.display()));
+    // MCP-1: без «следовать» — предложение, вид пользователя на месте.
+    let before = link.current();
     let went = call(&live, "gui_goto", json!({ "image": "img1", "addr": entry })).await;
     assert_ne!(went.is_error, Some(true), "{}", text(&went));
-    assert_eq!(went.structured_content.unwrap()["activated"], true);
+    let out = went.structured_content.unwrap();
+    assert_eq!(
+        (out["delivered"].as_str(), out["activated"].as_bool()),
+        (Some("suggested"), Some(false))
+    );
+    assert_eq!(out["path"], path.display().to_string());
+    assert_eq!(link.current(), before, "the user's view did not move");
+    assert_eq!(link.suggestions().len(), 1);
     assert!(matches!(
         link.commands().last(),
         Some(AgentCmd::Goto { addr, activate: true, .. }) if *addr == entry
     ));
+    // Следует за агентом — вид двигается.
+    let origin = match link.commands().last() {
+        Some(AgentCmd::Goto { origin, .. }) => origin.clone(),
+        other => panic!("{other:?}"),
+    };
+    link.follow(&origin, true);
+    let went = call(&live, "gui_goto", json!({ "image": "img1", "addr": entry })).await;
+    let out = went.structured_content.unwrap();
+    assert_eq!(
+        (out["delivered"].as_str(), out["following"].as_bool()),
+        (Some("moved"), Some(true))
+    );
+    assert_eq!(link.current(), Some((first, Some(entry))));
 
     // Подсветка: replace, add, clear по адресам и целиком.
     let count = |r: CallToolResult| r.structured_content.unwrap()["count"].as_u64().unwrap();
@@ -647,8 +672,12 @@ async fn gui_view_commands_check_the_image_and_the_tab() {
     assert_eq!(bad_mode.is_error, Some(true));
     assert!(text(&bad_mode).contains("`replace`, `add`, `clear`"), "{}", text(&bad_mode));
 
-    // Фокус: другая вкладка — сменилась; та же — нет.
+    // Фокус: следует — другая вкладка сменилась, та же — нет; не следует —
+    // вкладка не переключается (бейдж и мигание).
     let focus = |image: &'static str| call(&live, "gui_focus", json!({ "image": image }));
+    link.follow(&origin, false);
+    assert_eq!(focus("img2").await.structured_content.unwrap()["switched"], false);
+    link.follow(&origin, true);
     assert_eq!(focus("img2").await.structured_content.unwrap()["switched"], true);
     assert_eq!(focus("img2").await.structured_content.unwrap()["switched"], false);
     let ctx = call(&live, "gui_context", json!({})).await.structured_content.unwrap();

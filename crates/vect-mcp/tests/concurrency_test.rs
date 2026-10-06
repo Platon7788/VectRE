@@ -227,7 +227,7 @@ async fn a_patch_through_mcp_recomputes_one_function() {
             vect_mcp::VectServer::new(Arc::new(vect_mcp::Workspace::with_working_set(
                 std::num::NonZeroUsize::new(1 << 16).unwrap(),
             ))),
-            vect_mcp::HttpConfig { token: None, port: 0 },
+            vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() },
             rmcp::model::ClientCapabilities::default(),
         )
         .await,
@@ -332,12 +332,15 @@ async fn a_patch_during_reads_lands_and_the_readers_answer() {
     }
     drop(quiet);
 
-    // Свой `Workspace`: тесту нужен слот — счёт живых снимков.
+    // Свой `Workspace`: тесту нужен слот — счёт живых снимков. Восемь
+    // читателей и патч идут от одного клиента (один агент): девятый вызов в
+    // полёте сверх предела агента (MCP-1, 8) был бы отказом — здесь предел
+    // шире, это «восемь агентов» одним клиентом.
     let ws = Arc::new(vect_mcp::Workspace::new());
     let live = Arc::new(
         common::start_server(
-            vect_mcp::VectServer::new(ws.clone()),
-            vect_mcp::HttpConfig { token: None, port: 0 },
+            vect_mcp::VectServer::new(ws.clone()).with_in_flight(16, 32),
+            vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() },
             rmcp::model::ClientCapabilities::default(),
         )
         .await,

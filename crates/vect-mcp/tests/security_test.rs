@@ -43,7 +43,7 @@ async fn without_the_token_the_door_is_closed_with_it_the_tools_work() {
     );
     let live = start_server_with_http(
         vect_mcp::VectServer::new(std::sync::Arc::new(vect_mcp::Workspace::new())),
-        vect_mcp::HttpConfig { token: Some(TOKEN.to_owned()), port: 0 },
+        vect_mcp::HttpConfig { token: Some(TOKEN.to_owned()), port: 0, ..Default::default() },
         ClientCapabilities::default(),
         reqwest::Client::builder().default_headers(headers).build().unwrap(),
     )
@@ -89,7 +89,8 @@ async fn without_the_token_the_door_is_closed_with_it_the_tools_work() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_foreign_origin_or_host_is_forbidden_and_a_loopback_one_is_not() {
-    let live = start_with(vect_mcp::HttpConfig { token: None, port: 0 }).await;
+    let live =
+        start_with(vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() }).await;
     let port = live.url.rsplit_once(':').unwrap().1.trim_end_matches("/mcp");
     assert_eq!(
         initialize_status(&live.url, &[("Origin", "http://evil.example")]).await,
@@ -129,8 +130,10 @@ async fn a_client_without_the_token_is_told_to_authenticate() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = vect_mcp::VectServer::new(std::sync::Arc::new(vect_mcp::Workspace::new()));
-    let app =
-        vect_mcp::router(server, vect_mcp::HttpConfig { token: Some(TOKEN.to_owned()), port });
+    let app = vect_mcp::router(
+        server,
+        vect_mcp::HttpConfig { token: Some(TOKEN.to_owned()), port, ..Default::default() },
+    );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let url = format!("http://127.0.0.1:{port}/mcp");
     let transport = rmcp::transport::StreamableHttpClientTransport::with_client(
@@ -154,7 +157,7 @@ async fn with_a_token_the_origin_check_comes_after_the_door() {
     );
     let live = start_server_with_http(
         vect_mcp::VectServer::new(std::sync::Arc::new(vect_mcp::Workspace::new())),
-        vect_mcp::HttpConfig { token: Some(TOKEN.to_owned()), port: 0 },
+        vect_mcp::HttpConfig { token: Some(TOKEN.to_owned()), port: 0, ..Default::default() },
         ClientCapabilities::default(),
         reqwest::Client::builder().default_headers(headers).build().unwrap(),
     )
@@ -174,12 +177,28 @@ async fn with_a_token_the_origin_check_comes_after_the_door() {
     );
 }
 
+/// `vectre-mcp` с собственным каталогом приложения (MCP-1): ключи агентов
+/// и файл обнаружения — во временном каталоге, файлы пользователя тест не
+/// трогает никогда; каталог свежий — первый старт печатает ключ `default`.
+fn server_command() -> std::process::Command {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "vect-mcp-security-app-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("the app dir");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_vectre-mcp"));
+    cmd.env(vect_mcp::credentials::APP_DIR_ENV, dir);
+    cmd
+}
+
 #[test]
 fn a_non_loopback_listen_address_is_refused_at_start() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_vectre-mcp"))
-        .args(["--listen", "0.0.0.0:7391"])
-        .output()
-        .expect("vectre-mcp runs");
+    let out =
+        server_command().args(["--listen", "0.0.0.0:7391"]).output().expect("vectre-mcp runs");
     assert!(!out.status.success(), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("only loopback"), "{stderr}");
@@ -193,7 +212,7 @@ fn a_non_loopback_listen_address_is_refused_at_start() {
 #[test]
 fn an_empty_token_is_refused_at_start() {
     for bad in ["", "   ", "two words"] {
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_vectre-mcp"))
+        let mut child = server_command()
             .args(["--listen", "127.0.0.1:0", "--token", bad])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -224,7 +243,7 @@ async fn an_empty_token_in_the_config_admits_nobody() {
     let port = listener.local_addr().unwrap().port();
     let app = vect_mcp::router(
         vect_mcp::VectServer::new(std::sync::Arc::new(vect_mcp::Workspace::new())),
-        vect_mcp::HttpConfig { token: Some(String::new()), port },
+        vect_mcp::HttpConfig { token: Some(String::new()), port, ..Default::default() },
     );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let url = format!("http://127.0.0.1:{port}/mcp");
@@ -242,17 +261,26 @@ fn a_generated_token_is_printed_at_start_and_is_32_hex_digits() {
     // Порт 0: ядро выдаёт свободный; сервер печатает адрес и токен и
     // ждёт — его убивают, прочитав stderr до второй строки.
     use std::io::{BufRead as _, BufReader};
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_vectre-mcp"))
+    let mut child = server_command()
         .args(["--listen", "127.0.0.1:0"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("vectre-mcp runs");
-    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    // Строки stderr — через канал с пределом: сервер, не напечатавший
+    // токена, не держит тест вечно.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stderr = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
     let mut listening = None;
     let mut token = None;
-    for line in lines.by_ref() {
-        let line = line.unwrap();
+    while let Ok(line) = rx.recv_timeout(std::time::Duration::from_secs(60)) {
         if let Some(rest) = line.strip_prefix("vectre-mcp: listening on ") {
             listening = Some(rest.to_owned());
         } else if let Some(rest) = line.strip_prefix("vectre-mcp: token ") {

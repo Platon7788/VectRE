@@ -22,6 +22,7 @@
 //! общие для всех клиентов.
 
 mod api;
+mod edits;
 pub mod gui;
 mod headless;
 mod ids;
@@ -38,8 +39,9 @@ use vect_db::{Database, ImageInput, OpenError, PatchError};
 use vect_image::Image;
 use vect_project::{ImageKind, Project, is_share_or_device};
 
+pub use edits::Expect;
 pub use gui::{
-    AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, ContextWatch, CurrentView,
+    AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, ContextWatch, CurrentView, Delivered,
     GuiContext, GuiFunction, GuiGone, GuiLink, GuiProject, HighlightMode, MAX_HIGHLIGHT,
     MESSAGE_INTERVAL, MessageLevel, SlotGone, TabGone, TabInfo, TabRef, TabState, context_moved,
 };
@@ -260,10 +262,15 @@ fn panic_text(e: tokio::task::JoinError) -> String {
 /// Рабочее пространство сервера — один из бэкендов.
 pub struct Workspace {
     backend: Backend,
+    /// MCP-1: кольцо изменений (у GUI-хоста — кольцо GUI).
+    changes: Arc<crate::changes::ChangeRing>,
+    /// MCP-1: агентам можно перезаписывать имена человека (отдельный
+    /// сервер; у GUI — его настройка).
+    over_human: std::sync::atomic::AtomicBool,
 }
 
 enum Backend {
-    Headless(headless::Headless),
+    Headless(Box<headless::Headless>),
     Gui(gui::Gui),
 }
 
@@ -288,13 +295,40 @@ impl Workspace {
     /// образ (MEM-2; по умолчанию [`vect_db::INTERACTIVE_WORKING_SET`]).
     /// Больше — меньше пересчётов при возврате к функциям, больше памяти.
     pub fn with_working_set(functions: std::num::NonZeroUsize) -> Self {
-        Self { backend: Backend::Headless(headless::Headless::new(functions)) }
+        Self {
+            backend: Backend::Headless(Box::new(headless::Headless::new(functions))),
+            changes: Arc::default(),
+            over_human: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     /// Рабочее пространство GUI-хоста: вкладки, база и проект — у GUI за
     /// `link`.
     pub fn gui(link: Arc<dyn GuiLink>) -> Self {
-        Self { backend: Backend::Gui(gui::Gui::new(link)) }
+        let changes = link.changes();
+        Self {
+            backend: Backend::Gui(gui::Gui::new(link)),
+            changes,
+            over_human: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Кольцо изменений (MCP-1).
+    pub fn changes(&self) -> &Arc<crate::changes::ChangeRing> {
+        &self.changes
+    }
+
+    /// Идентификатор и путь образа по каноническому пути — для событий
+    /// кольца: образ в книге — его идентификатор, иначе имя файла.
+    pub fn id_for_path(&self, key: &Path) -> (String, String) {
+        let found = self.list().into_iter().find(|(_, s)| s.key == key);
+        match found {
+            Some((id, slot)) => (id.0, slot.path.clone()),
+            None => (
+                key.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                key.display().to_string(),
+            ),
+        }
     }
 
     /// GUI-хост ли это (маршрутизатор снимает `patch` / `patches`).
@@ -314,7 +348,7 @@ impl Workspace {
     /// Бэкенд отдельного сервера; в GUI-хосте — отказ синхронного API.
     fn headless(&self) -> Option<&headless::Headless> {
         match &self.backend {
-            Backend::Headless(h) => Some(h),
+            Backend::Headless(h) => Some(h.as_ref()),
             Backend::Gui(_) => None,
         }
     }

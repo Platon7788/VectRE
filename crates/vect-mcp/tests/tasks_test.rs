@@ -60,7 +60,7 @@ async fn start_gated(
     let ws = Arc::new(vect_mcp::Workspace::new());
     let live = common::start_server(
         server(vect_mcp::VectServer::new(ws.clone()).with_walk_gate(gate.clone())),
-        vect_mcp::HttpConfig { token: None, port: 0 },
+        vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() },
         caps,
     )
     .await;

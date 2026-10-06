@@ -35,7 +35,7 @@ use super::{both, invalid, read_failed, refused};
 use crate::VectServer;
 use crate::workspace::gui::Gui;
 use crate::workspace::{
-    AgentCmd, AgentReply, ContextWatch, GuiContext, GuiFunction, GuiGone, HighlightMode,
+    AgentCmd, AgentReply, ContextWatch, Delivered, GuiContext, GuiFunction, GuiGone, HighlightMode,
     MAX_HIGHLIGHT, MessageLevel, NoSuchImage, ReadError, TabGone, TabState,
 };
 
@@ -115,7 +115,13 @@ fn state_word(state: TabState) -> (&'static str, Option<usize>) {
 }
 
 /// Структура и текст `gui_context` из опубликованного контекста.
-fn context_out(gui: &Gui, ctx: &GuiContext, changed: bool, waited: Option<u64>) -> GuiContextOut {
+fn context_out(
+    gui: &Gui,
+    ctx: &GuiContext,
+    changed: bool,
+    waited: Option<u64>,
+    changes: Option<super::args::ChangesOut>,
+) -> GuiContextOut {
     let shown = gui.shown_tabs(ctx);
     let image_of = |gui_id: u64| shown.get(&gui_id).map(|(id, _)| id.0.clone());
     let path_of = |gui_id: u64, fallback: &std::path::Path| {
@@ -187,6 +193,11 @@ fn context_out(gui: &Gui, ctx: &GuiContext, changed: bool, waited: Option<u64>) 
             let _ = writeln!(text, "  agent highlight: {} addresses", c.highlights);
         }
     }
+    let following: Vec<String> =
+        ctx.following.iter().map(|o| vect_project::origin::label(o).to_owned()).collect();
+    if !following.is_empty() {
+        let _ = writeln!(text, "the user follows: {}", following.join(", "));
+    }
     let _ = writeln!(text, "tabs: {}", tabs.len());
     for t in &tabs {
         let _ = write!(text, "  {} {}  {}", t.image.as_deref().unwrap_or("-"), t.path, t.state);
@@ -202,7 +213,12 @@ fn context_out(gui: &Gui, ctx: &GuiContext, changed: bool, waited: Option<u64>) 
         }
         text.push('\n');
     }
+    if let Some(c) = &changes {
+        text.push_str(&c.text);
+    }
     GuiContextOut {
+        following,
+        changes,
         version: ctx.version,
         view_version: ctx.view_version,
         changed,
@@ -225,13 +241,15 @@ impl VectServer {
 impl VectServer {
     #[tool(
         name = "gui_context",
-        description = "Где сейчас пользователь VectRE GUI: текущая вкладка (образ `imgN`), выбранная функция, курсор и выделение листинга, все вкладки с ходом анализа, открытый проект.
-Зови первым, чтобы узнать, на что смотрит пользователь: `current.image` и `current.function.addr` годятся в аргументы остальных инструментов (`decompile`, `xrefs`, …). Ждать, пока пользователь перейдёт (длинный опрос вместо уведомлений): передать `since` = `view_version` из прошлого ответа — ответ придёт, как только пользователь сменит вкладку, функцию, курсор или выделение, или по `timeout_ms` (по умолчанию 10 000, не больше 30 000) с `changed: false`; повторять в цикле. `watch: \"any\"` (с `since` = `version`) будит и на любую другую перемену (вкладки, ход анализа, имена). Ничего не меняет.",
+        description = "Где сейчас пользователь VectRE GUI: текущая вкладка (образ — имя файла, `Engine.dll`), выбранная функция, курсор и выделение листинга, все вкладки с ходом анализа, открытый проект, за кем из агентов он следует.
+Зови первым, чтобы узнать, на что смотрит пользователь: `current.image` и `current.function.addr` годятся в аргументы остальных инструментов (`decompile`, `xrefs`, …). Ждать, пока пользователь перейдёт (длинный опрос вместо уведомлений): передать `since` = `view_version` из прошлого ответа — ответ придёт, как только пользователь сменит вкладку, функцию, курсор или выделение, или по `timeout_ms` (по умолчанию 10 000, не больше 30 000) с `changed: false`; повторять в цикле. `watch: \"any\"` (с `since` = `version`) будит и на любую другую перемену (вкладки, ход анализа, имена). `changes_since` = `next_seq` прошлого ответа — изменения (кто что переименовал, прокомментировал, открыл) в поле `changes`; с `since` ответ приходит и на новое изменение. `following` — агенты, за которыми пользователь сейчас следует. Ничего не меняет.",
         output_schema = schema_for_type::<GuiContextOut>()
     )]
     async fn gui_context(
         &self,
-        Parameters(GuiContextArgs { since, timeout_ms, watch }): Parameters<GuiContextArgs>,
+        Parameters(GuiContextArgs { since, timeout_ms, watch, changes_since }): Parameters<
+            GuiContextArgs,
+        >,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let gui = self.gui()?;
@@ -247,6 +265,14 @@ impl VectServer {
             None => (gui.context(), true, None),
             Some(since) => {
                 let wait = gui.wait_context(since, on, Duration::from_millis(wait_ms));
+                // MCP-1: с `changes_since` будит и новое событие кольца.
+                let ring = self.ws.changes();
+                let ring_wait = async {
+                    match changes_since {
+                        Some(c) => ring.wait_after(c, Duration::from_millis(wait_ms)).await,
+                        None => std::future::pending().await,
+                    }
+                };
                 // Отмена запроса и остановка сервера кончают ожидание сразу:
                 // будущее ожидания уронено, ни потока, ни снимка оно не держит.
                 let got = tokio::select! {
@@ -254,19 +280,21 @@ impl VectServer {
                     () = ctx.ct.cancelled() => return Err(read_failed(ReadError::Cancelled)),
                     () = self.shutdown.cancelled() => return Err(gone(GuiGone::Closing)),
                     got = wait => got.map_err(gone)?,
+                    () = ring_wait => gui.context(),
                 };
-                let changed = on.moved(&got, since);
+                let changed =
+                    on.moved(&got, since) || changes_since.is_some_and(|c| ring.last_seq() > c);
                 (got, changed, Some(wait_ms))
             }
         };
-        let out = context_out(gui, &snapshot, changed, waited);
+        let changes = changes_since.map(|c| self.changes_out(c, super::changes::DEFAULT_LIMIT));
+        let out = context_out(gui, &snapshot, changed, waited, changes);
         both(out.text.clone(), &out)
     }
 
     #[tool(
         name = "gui_goto",
-        description = "Показать пользователю адрес: листинг вкладки образа переходит на `addr`, функция с этим адресом выбирается (как Ctrl+G в GUI).
-Вкладка становится текущей (`activate: false` — не переключать: листинг фоновой вкладки встанет на адрес, когда пользователь её откроет). Адрес вне образа — ответ с isError `<addr> is not in <path>`; вкладку закрыли — ошибка `no such image: imgN (closed in the GUI)`. Ответ: образ, адрес, выбранная функция (`null` вне кода). Файл и проект не меняются.",
+        description = "Предложить пользователю адрес. Вид пользователя (вкладка, прокрутка, выделение) по умолчанию НЕ двигается: у строки листинга появляется твоя метка, на вкладке — бейдж, всплывает «Агент <ты> предлагает: <функция> — Перейти / Следовать»; одно предложение на тебя и вкладку (новое заменяет прежнее). Вид переходит сам (как Ctrl+G), только если пользователь включил «Следовать за агентом» для тебя. Ответ: `delivered` — `suggested` или `moved`, `following`, образ и путь, адрес, функция адреса (`null` вне кода). Адрес вне образа — isError `<addr> is not in <path>`; вкладку закрыли — ошибка `no such image: … (closed in the GUI)`. Файл и проект не меняются.",
         output_schema = schema_for_type::<GuiGotoOut>()
     )]
     async fn gui_goto(
@@ -280,24 +308,34 @@ impl VectServer {
             return Ok(refused(format!("{addr:#x} is not in {}", slot.path)));
         }
         let activate = activate.unwrap_or(true);
-        let reply = gui.view_command(AgentCmd::Goto { tab, addr, activate }).await.map_err(gone)?;
-        let function = match reply {
-            AgentReply::Went { function } => function,
+        let origin = crate::caller::current().origin();
+        let reply =
+            gui.view_command(AgentCmd::Goto { tab, addr, activate, origin }).await.map_err(gone)?;
+        let (function, delivered, following) = match reply {
+            AgentReply::Went { function, delivered, following } => (function, delivered, following),
             other => return view_failed(other, &image),
         };
-        let mut text = format!("{image}: listing at {addr:#x}");
+        let image = slot.id().to_owned();
+        let moved = delivered == Delivered::Moved;
+        let mut text = format!(
+            "{image}: {} {addr:#x}",
+            if moved { "listing moved to" } else { "suggested to the user:" }
+        );
         if let Some(f) = &function {
             let _ = write!(text, " in {} ({:#x})", f.name, f.addr);
         }
-        text.push_str(if activate {
-            ", tab activated\n"
+        text.push_str(if moved {
+            " (the user follows you)\n"
         } else {
-            ", tab left in the background\n"
+            " — the user's view stays where it is (marker, tab badge, toast «Перейти»)\n"
         });
         let out = GuiGotoOut {
             image,
+            path: slot.path.clone(),
             addr,
-            activated: activate,
+            delivered: if moved { "moved" } else { "suggested" }.to_owned(),
+            following,
+            activated: moved && activate,
             function: function.as_ref().map(function_out),
             text,
         };
@@ -334,21 +372,24 @@ impl VectServer {
         {
             return Ok(refused(format!("{bad:#x} is not in {}", slot.path)));
         }
-        let reply =
-            gui.view_command(AgentCmd::Highlight { tab, addrs, mode }).await.map_err(gone)?;
+        let origin = crate::caller::current().origin();
+        let reply = gui
+            .view_command(AgentCmd::Highlight { tab, addrs, mode, origin })
+            .await
+            .map_err(gone)?;
         let count = match reply {
             AgentReply::Highlighted { count } => count,
             other => return view_failed(other, &image),
         };
+        let image = slot.id().to_owned();
         let text = format!("{image}: {count} addresses highlighted\n");
-        let out = GuiHighlightOut { image, count, text };
+        let out = GuiHighlightOut { image, path: slot.path.clone(), count, text };
         both(out.text.clone(), &out)
     }
 
     #[tool(
         name = "gui_focus",
-        description = "Сделать вкладку образа текущей и позвать пользователя: если окно VectRE не в фокусе или свёрнуто, оно мигает в панели задач (на передний план не выходит, фокус у пользователя не отнимается).
-Зови, когда агенту нужно внимание пользователя к этому образу; перейти к адресу — `gui_goto`. Вкладку закрыли — ошибка `no such image: imgN (closed in the GUI)`. Ответ: образ и сменилась ли текущая вкладка.",
+        description = "Позвать пользователя к вкладке образа: бейдж на вкладке, окно VectRE не в фокусе или свёрнутое мигает в панели задач (на передний план не выходит, фокус не отнимается). Вкладку НЕ переключает, если пользователь не следует за тобой («Следовать за агентом»). Зови, когда нужно его внимание к этому образу; предложить адрес — `gui_goto`. Вкладку закрыли — ошибка `no such image: … (closed in the GUI)`. Ответ: образ, путь и сменилась ли текущая вкладка.",
         output_schema = schema_for_type::<GuiFocusOut>()
     )]
     async fn gui_focus(
@@ -358,25 +399,29 @@ impl VectServer {
         let gui = self.gui()?;
         let slot = self.slot(&image)?;
         let tab = slot.gui_tab().ok_or_else(not_gui)?;
-        let reply = gui.view_command(AgentCmd::Focus { tab }).await.map_err(gone)?;
+        let origin = crate::caller::current().origin();
+        let reply = gui.view_command(AgentCmd::Focus { tab, origin }).await.map_err(gone)?;
         let switched = match reply {
             AgentReply::Done { changed, .. } => changed,
             other => return view_failed(other, &image),
         };
+        let image = slot.id().to_owned();
         let text = if switched {
-            format!("{image}: tab activated; the GUI window asks for attention if not in front\n")
+            format!(
+                "{image}: tab activated (the user follows you); the window asks for attention\n"
+            )
         } else {
             format!(
-                "{image}: already the current tab; the GUI window asks for attention if not in front\n"
+                "{image}: the tab is badged and the window asks for attention; the user's view stays\n"
             )
         };
-        let out = GuiFocusOut { image, switched, text };
+        let out = GuiFocusOut { image, path: slot.path.clone(), switched, text };
         both(out.text.clone(), &out)
     }
 
     #[tool(
         name = "gui_message",
-        description = "Показать пользователю короткое сообщение — всплывающее уведомление «Агент: …» в углу окна VectRE (около 5 секунд).
+        description = "Показать пользователю короткое сообщение — всплывающее уведомление «Агент <твоё имя>: …» в углу окна VectRE (около 5 секунд).
 Только простой текст до 1024 байт: переводы строк можно, разметка не разбирается, ссылки не активны, управляющие символы — ошибка аргумента. `level`: `info` (по умолчанию) или `warn`. Не чаще одного сообщения в секунду на весь GUI: чаще — ответ с isError `rate limited: …`, повторить позже. Для длинных ответов пользователю — твой собственный чат, не это.",
         output_schema = schema_for_type::<GuiMessageOut>()
     )]
@@ -390,7 +435,9 @@ impl VectServer {
             MessageLevelArg::Info => MessageLevel::Info,
             MessageLevelArg::Warn => MessageLevel::Warn,
         };
-        let reply = gui.view_command(AgentCmd::Message { text, level }).await.map_err(gone)?;
+        let origin = crate::caller::current().origin();
+        let reply =
+            gui.view_command(AgentCmd::Message { text, level, origin }).await.map_err(gone)?;
         match reply {
             AgentReply::Done { .. } => {}
             other => return view_failed(other, "-"),

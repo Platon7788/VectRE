@@ -234,6 +234,7 @@ impl Gui {
             }
             AgentReply::Done { .. }
             | AgentReply::Gone(_)
+            | AgentReply::Undone { .. }
             | AgentReply::Went { .. }
             | AgentReply::Highlighted { .. } => {
                 Err(OpenFailure::Internal(format!("{path}: unexpected reply of the GUI to `open`")))
@@ -296,9 +297,35 @@ impl Gui {
             }),
             AgentReply::Opened { .. }
             | AgentReply::Went { .. }
+            | AgentReply::Undone { .. }
             | AgentReply::Highlighted { .. } => {
                 Err(ProjectFailure::Internal("unexpected reply of the GUI to a write".to_owned()))
             }
+        }
+    }
+
+    /// `undo_origin` (MCP-1): команда GUI — писатель проекта GUI откатывает
+    /// правки `origin`; без проекта — отказ, как у записи.
+    pub(in crate::workspace) async fn undo_origin(
+        &self,
+        origin: String,
+    ) -> Result<(usize, Vec<String>), ProjectFailure> {
+        if self.link.context().project.is_none() {
+            return Err(ProjectFailure::NoProject);
+        }
+        let reply = self
+            .link
+            .command(AgentCmd::UndoOrigin { origin })
+            .await
+            .map_err(|e| ProjectFailure::Internal(gone(e)))?;
+        match reply {
+            AgentReply::Undone { reverted, skipped } => Ok((reverted, skipped)),
+            AgentReply::Refused(text) => Err(ProjectFailure::Refused(text)),
+            AgentReply::Failed(text) => Err(ProjectFailure::Gui(text)),
+            AgentReply::Gone(TabGone::NoProject) => Err(ProjectFailure::NoProject),
+            other => Err(ProjectFailure::Internal(format!(
+                "unexpected reply of the GUI to undo_origin: {other:?}"
+            ))),
         }
     }
 

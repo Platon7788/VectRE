@@ -59,54 +59,103 @@ impl Workspace {
         }
     }
 
-    /// `rename` инструмента ([`Self::rename_in_project`] / команда GUI).
+    /// `rename` инструмента: отдельный сервер — [`Self::rename_by`] с
+    /// происхождением вызова, GUI-хост — команда GUI. `expect` — имя,
+    /// которое агент видел (MCP-1).
     pub async fn rename(
         self: &Arc<Self>,
         slot: &Arc<ImageSlot>,
         addr: u64,
         name: String,
+        expect: Option<Expect>,
     ) -> Result<(), ProjectFailure> {
-        let shown = name.clone();
+        let origin = crate::caller::current().origin();
+        let (shown, gui_origin) = (name.clone(), origin.clone());
+        let gui_expect = expect.as_ref().map(|e| e.want.clone());
         self.write(
             slot,
-            move |ws, slot| ws.rename_in_project(slot, addr, &name).map(drop),
-            |tab| AgentCmd::Rename { tab, addr, name: shown },
+            move |ws, slot| ws.rename_by(slot, addr, &name, &origin, expect.as_ref()).map(drop),
+            |tab| AgentCmd::Rename {
+                tab,
+                addr,
+                name: shown,
+                origin: gui_origin,
+                expect: gui_expect,
+            },
             drop,
         )
         .await
     }
 
-    /// `set_comment` инструмента ([`Self::comment_in_project`] / команда GUI).
+    /// `set_comment` инструмента (см. [`Self::rename`]).
     pub async fn comment(
         self: &Arc<Self>,
         slot: &Arc<ImageSlot>,
         addr: u64,
         text: String,
+        expect: Option<Expect>,
     ) -> Result<(), ProjectFailure> {
-        let shown = text.clone();
+        let origin = crate::caller::current().origin();
+        let (shown, gui_origin) = (text.clone(), origin.clone());
+        let gui_expect = expect.as_ref().map(|e| e.want.clone());
         self.write(
             slot,
-            move |ws, slot| ws.comment_in_project(slot, addr, &text).map(drop),
-            |tab| AgentCmd::Comment { tab, addr, text: shown },
+            move |ws, slot| ws.comment_by(slot, addr, &text, &origin, expect.as_ref()).map(drop),
+            |tab| AgentCmd::Comment {
+                tab,
+                addr,
+                text: shown,
+                origin: gui_origin,
+                expect: gui_expect,
+            },
             drop,
         )
         .await
     }
 
-    /// `make_function` инструмента ([`Self::make_function_in_project`] /
-    /// команда GUI); `true` — seed новый.
+    /// `make_function` инструмента; `true` — seed новый.
     pub async fn make_function(
         self: &Arc<Self>,
         slot: &Arc<ImageSlot>,
         addr: u64,
     ) -> Result<bool, ProjectFailure> {
+        let origin = crate::caller::current().origin();
+        let gui_origin = origin.clone();
         self.write(
             slot,
-            move |ws, slot| ws.make_function_in_project(slot, addr),
-            |tab| AgentCmd::MakeFunction { tab, addr },
+            move |ws, slot| ws.make_function_by(slot, addr, &origin),
+            |tab| AgentCmd::MakeFunction { tab, addr, origin: gui_origin },
             std::convert::identity,
         )
         .await
+    }
+
+    /// `undo_origin` инструмента: правки происхождения вызова — прочь (в
+    /// обратном порядке, пропуская позже изменённые другим). Отчёт:
+    /// откачено, пропущено (кем).
+    pub async fn undo_origin(self: &Arc<Self>) -> Result<(usize, Vec<String>), ProjectFailure> {
+        let origin = crate::caller::current().origin();
+        match &self.backend {
+            Backend::Headless(_) => {
+                let ws = Arc::clone(self);
+                let report = tokio::task::spawn_blocking(move || ws.undo_origin_sync(&origin))
+                    .await
+                    .map_err(|e| ProjectFailure::Internal(join_text(&e)))??;
+                let skipped = report
+                    .skipped
+                    .iter()
+                    .map(|(kind, _, rva, by)| {
+                        format!(
+                            "{} at rva {rva:#x}: later changed by {}",
+                            kind.word(),
+                            vect_project::origin::label(by)
+                        )
+                    })
+                    .collect();
+                Ok((report.reverted, skipped))
+            }
+            Backend::Gui(g) => g.undo_origin(origin).await,
+        }
     }
 
     /// `project_open` / `project_save` / `project_close` инструментов — в
