@@ -17,6 +17,7 @@ mod build;
 mod file;
 pub mod governor;
 mod human;
+pub mod live_heap;
 mod meter;
 mod report;
 pub mod stamp;

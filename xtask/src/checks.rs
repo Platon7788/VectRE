@@ -352,6 +352,39 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // MEM-2: сценарий INV-2 в GUI-хосте (App без окна, Engine.dll) — 8
+    // агентов × 1000 вызовов, `gui_goto` × 1000 (и под давлением памяти):
+    // живая куча, частные байты, задержки, барьеры вытеснения.
+    step(
+        "agent_load",
+        &[
+            "test",
+            "-p",
+            "vect-ui",
+            "--release",
+            "--test",
+            "agent_load_measure",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
+    // MEM-2: отдельный `vectre-mcp` — 200 `decompile`, `ssa_census`, цена
+    // имён проекта на вызов.
+    step(
+        "headless_load",
+        &[
+            "test",
+            "-p",
+            "vect-mcp",
+            "--release",
+            "--test",
+            "headless_load_measure",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // MEM-1a: образ с протектором (L2Reborn `L2.exe`) в GUI без окна —
     // листинг, автоанализ, прогрев сигнатур; пик частной памяти.
     step(
