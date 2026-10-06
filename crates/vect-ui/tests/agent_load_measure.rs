@@ -257,7 +257,7 @@ async fn agents(
                     }
                 }
             }
-            slowest.sort_by(|a, b| b.0.cmp(&a.0));
+            slowest.sort_by_key(|s| std::cmp::Reverse(s.0));
             slowest.truncate(12);
             (lat, errors, slowest)
         }));
@@ -292,7 +292,7 @@ async fn agents(
         mb(p1),
     );
     println!("MEASURE agents: {}", heap_line());
-    slowest.sort_by(|a, b| b.0.cmp(&a.0));
+    slowest.sort_by_key(|s| std::cmp::Reverse(s.0));
     let top = TOOLS.iter().flat_map(|t| slowest.iter().filter(move |s| s.3 == *t).take(2));
     for (d, at, agent, tool, addr) in top {
         println!(
