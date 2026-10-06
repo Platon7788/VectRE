@@ -310,13 +310,15 @@ async fn agents(
             l.iter().filter(|(k, _)| *k >= WARMUP).map(|(_, d)| *d).collect();
         println!(
             "MEASURE agents: {tool:<9} {} calls, p50/p95/p99/max {}; after the first {WARMUP} \
-             calls of each agent {}; max during them {:.1} ms",
+             calls of each agent {}; max during them {:.1} ms; {} calls >= 500 ms at the client",
             l.len(),
             latencies(l.iter().map(|(_, d)| *d).collect()),
             latencies(steady),
-            warm.as_secs_f64() * 1000.0
+            warm.as_secs_f64() * 1000.0,
+            l.iter().filter(|(_, d)| *d >= Duration::from_millis(500)).count()
         );
     }
+    light_calls_on_the_server(h);
     println!(
         "MEASURE agents: eviction barriers {} drained, {} undrained, longest wait behind a barrier \
          {:.1} ms, longest slot away on eviction {:.1} ms",
@@ -325,6 +327,37 @@ async fn agents(
         b.longest_wait_us as f64 / 1000.0,
         b.longest_away_us as f64 / 1000.0
     );
+}
+
+/// MCP-1 (остаток 7c): где лёгкий вызов (`disasm`, `xrefs`, `functions`)
+/// провёл секунды — журнал GUI-хоста (последние 5 000 вызовов) делит
+/// стену сервера на очередь пула и работу; разница со временем клиента —
+/// транспорт и рантайм клиента.
+fn light_calls_on_the_server(h: &GuiHarness) {
+    let journal = tokio::task::block_in_place(|| h.mcp_journal());
+    let mut light: Vec<_> = journal
+        .iter()
+        .filter(|r| matches!(r.name.as_str(), "disasm" | "xrefs" | "functions"))
+        .collect();
+    let slow = light.iter().filter(|r| r.wall >= Duration::from_millis(500)).count();
+    light.sort_by_key(|r| std::cmp::Reverse(r.wall));
+    println!(
+        "MEASURE agents: light calls in the host journal: {} kept, {slow} with a server wall >= \
+         500 ms",
+        light.len()
+    );
+    for r in light.iter().take(6) {
+        println!(
+            "MEASURE agents: slow light call on the server: {} {} by {}: wall {:.0} ms, queued in \
+             the GUI pool {:.0} ms, work {:.0} ms",
+            r.name,
+            r.args,
+            r.origin,
+            r.wall.as_secs_f64() * 1000.0,
+            r.queued.as_secs_f64() * 1000.0,
+            r.wall.saturating_sub(r.queued).as_secs_f64() * 1000.0
+        );
+    }
 }
 
 async fn goto(

@@ -114,11 +114,17 @@ async fn the_tabs_of_the_gui_are_the_images_of_the_agent() {
     assert_eq!(opened.structured_content.unwrap()["image"], "calls-x86-O2.exe");
     assert!(matches!(&link.commands()[..], [AgentCmd::Open { .. }]), "{:?}", link.commands());
 
-    // Чтение идёт заданием в пул GUI.
+    // Чтение идёт заданием в пул GUI; страница списка — короткое (MCP-1,
+    // своя очередь), декомпиляция — обычное.
     let got = call(&live, "functions", json!({ "image": "img1", "limit": 3 })).await;
     assert_ne!(got.is_error, Some(true), "{}", text(&got));
     assert!(link.ran() >= 1);
-    assert_eq!(link.jobs()[0], AgentPriority::Interactive);
+    assert_eq!(link.jobs()[0], AgentPriority::Quick);
+    let first = got.structured_content.unwrap()["items"][0]["addr"].as_u64().unwrap();
+    let before = link.jobs().len();
+    let got = call(&live, "decompile", json!({ "image": "img1", "addr": first })).await;
+    assert_ne!(got.is_error, Some(true), "{}", text(&got));
+    assert_eq!(link.jobs()[before..].first(), Some(&AgentPriority::Interactive));
 
     // `close` — агент забывает `imgN`, вкладка остаётся.
     call(&live, "close", json!({ "image": "img1" })).await;

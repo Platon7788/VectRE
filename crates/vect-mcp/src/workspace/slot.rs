@@ -96,7 +96,10 @@ impl ImageSlot {
     where
         T: Send + 'static,
     {
-        self.read(AgentPriority::Interactive, ct, f).await
+        // MCP-1 (7c): короткий инструмент — своя очередь пула GUI.
+        let prio =
+            if reads::is_quick_tool() { AgentPriority::Quick } else { AgentPriority::Interactive };
+        self.read(prio, ct, f).await
     }
 
     /// [`Self::with_db`] для переписи всего образа (`census`, `ssa_census`,
