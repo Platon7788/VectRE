@@ -141,6 +141,8 @@ impl VectServer {
     /// [`tools::diagnostics`], у обоих).
     pub fn new(ws: Arc<Workspace>) -> Self {
         let mut tool_router = Self::tool_router();
+        tool_router.merge(Self::images_tool_router());
+        tool_router.merge(Self::writes_tool_router());
         tool_router.merge(Self::heaps_tool_router());
         tool_router.merge(Self::diagnostics_tool_router());
         if ws.is_gui() {

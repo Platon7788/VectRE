@@ -29,6 +29,8 @@ pub mod cursor;
 pub mod diagnostics;
 pub mod gui;
 pub mod heaps;
+mod images;
+mod writes;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -351,18 +353,6 @@ fn not_code(addr: u64, path: &str) -> String {
     format!("{addr:#x} is not executable code in {path}")
 }
 
-/// К чему должна относиться запись в проект.
-#[derive(Debug, Clone, Copy)]
-enum Target {
-    /// Найденная функция образа.
-    Function,
-    /// Байт, который в образе есть.
-    Mapped,
-    /// Байт исполняемой секции образа (seed функции): вне образа — «is not
-    /// in», вне кода — текст `vectre` для адреса вне кода.
-    Code,
-}
-
 /// Есть ли байт `addr` в образе: на странице кода (с патчами) или в образе.
 fn mapped(db: &Database, img: ImageInput, addr: u64) -> bool {
     db.pages().page_at(addr).is_some() || img.parsed(db).bytes_from(addr, 1).is_some()
@@ -409,54 +399,6 @@ impl VectServer {
             .overlay(slot)
             .await
             .map_err(|e| McpError::internal_error(format!("reading the open project: {e}"), None))
-    }
-
-    /// Записи в проект без открытого проекта — отказ сразу, до проверки
-    /// адреса (она может стоить поиска функций большого образа).
-    fn require_project(&self) -> Result<(), McpError> {
-        match self.ws.project_path() {
-            Some(_) => Ok(()),
-            None => Err(invalid(crate::workspace::ProjectFailure::NoProject)),
-        }
-    }
-
-    /// Проверка адреса записи в проект (RV-H 34): `None` — годится, иначе
-    /// ответ-отказ с текстом (`is_error`, как у чтений: аргумент верный,
-    /// образ на него не отвечает).
-    async fn check_target(
-        &self,
-        slot: &Arc<ImageSlot>,
-        addr: u64,
-        target: Target,
-        ct: CancellationToken,
-    ) -> Result<Option<CallToolResult>, McpError> {
-        // Seed'ы проекта — во входе базы до проверки: «Сделать функцией»
-        // из UI — тоже функция.
-        self.overlay_of(slot).await?;
-        let path = slot.path.clone();
-        let refusal = slot
-            .with_db(ct, move |db, img| match target {
-                Target::Function => (!listed(db, img, &path).0.contains(&addr))
-                    .then(|| format!("{addr:#x} is not a function in {path}")),
-                Target::Mapped => {
-                    (!mapped(db, img, addr)).then(|| format!("{addr:#x} is not in {path}"))
-                }
-                Target::Code => {
-                    let executable = img
-                        .parsed(db)
-                        .sections()
-                        .iter()
-                        .any(|s| s.executable && (s.start..s.end).contains(&addr));
-                    if !mapped(db, img, addr) {
-                        Some(format!("{addr:#x} is not in {path}"))
-                    } else {
-                        (!executable).then(|| not_code(addr, &path))
-                    }
-                }
-            })
-            .await
-            .map_err(read_failed)?;
-        Ok(refusal.map(refused))
     }
 
     /// Что останавливает обход обычного инструмента: токен запроса `ct` или
@@ -716,136 +658,6 @@ fn join_hex(addrs: &[u64]) -> String {
 
 #[tool_router(vis = "pub(crate)")]
 impl VectServer {
-    #[tool(
-        name = "open",
-        description = "Открыть PE-образ; возвращает идентификатор образа для остальных инструментов. Число открытых образов ничем не ограничено, а каждый — база в памяти сервера (около 400 МиБ на прогретый образ размера kernel32): `close` освобождает",
-        output_schema = schema_for_type::<Opened>()
-    )]
-    async fn open(
-        &self,
-        Parameters(OpenArgs { path }): Parameters<OpenArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        // Чтение файла и разбор — в блокирующем потоке: исполнитель tokio не
-        // ждёт диска.
-        let (id, slot, warning) = self.ws.open_image(path.clone()).await.map_err(open_failed)?;
-        let image = slot.image();
-        let out = Opened {
-            image: id.0.clone(),
-            path,
-            bits: image.bits(),
-            base: image.base(),
-            entry: image.entry_point(),
-            sections: sections_of(image),
-            warning: warning.clone(),
-        };
-        let entry = match out.entry {
-            Some(e) => format!("entry {e:#x}"),
-            None => "no entry point".to_owned(),
-        };
-        let mut text = format!(
-            "{id}: {}: {}-bit, base {:#x}, {entry}, {} sections",
-            out.path,
-            out.bits,
-            out.base,
-            out.sections.len()
-        );
-        // Образ открыт, но в `.vectre` не записан — сказать, а не промолчать.
-        if let Some(w) = warning {
-            let _ = write!(text, "\nwarning: {w}");
-        }
-        // LOG-1: чтение и разбор этого слота (у образа, открытого раньше, —
-        // того первого открытия).
-        Ok(with_perf(both(text, &out)?, slot.open_reports()))
-    }
-
-    #[tool(
-        name = "close",
-        description = "Закрыть образ; его идентификатор больше не действует",
-        output_schema = schema_for_type::<Closed>()
-    )]
-    async fn close(
-        &self,
-        Parameters(ImageArgs { image }): Parameters<ImageArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        if !self.ws.close(&ImageId(image.clone())) {
-            return Err(invalid(format!("no such image: {image}")));
-        }
-        both(format!("closed {image}"), &Closed { image: image.clone() })
-    }
-
-    #[tool(
-        name = "project_open",
-        description = "Открыть файл `.vectre` в рабочем пространстве; последующие `open` регистрируют пути, `functions` и `decompile` читают overlay имён",
-        output_schema = schema_for_type::<ProjectOut>()
-    )]
-    async fn project_open(
-        &self,
-        Parameters(ProjectPathArgs { path }): Parameters<ProjectPathArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        let info = match self.ws.open_project(path).await {
-            Ok(info) => info,
-            Err(e) => return project_failed(e),
-        };
-        let out = ProjectOut { path: info.path, images: info.images };
-        both(format!("opened {}: {} images", out.path, out.images), &out)
-    }
-
-    #[tool(
-        name = "project_close",
-        description = "Закрыть открытый `.vectre`: сервер забывает проект (файл он и так не держит — открывает на время каждой операции), seed'ы проекта уходят из открытых образов; следующие `functions` / `decompile` идут без overlay, пока не открыть проект снова.",
-        output_schema = schema_for_type::<ProjectCloseOut>()
-    )]
-    async fn project_close(&self) -> Result<CallToolResult, McpError> {
-        let closed = match self.ws.close_project().await {
-            Ok(closed) => closed,
-            Err(e) => return project_failed(e),
-        };
-        let msg = if closed { "project closed\n" } else { "no project was open\n" };
-        both(msg, &ProjectCloseOut { closed })
-    }
-
-    #[tool(
-        name = "project_save",
-        description = "Сохранить открытые образы в файл `.vectre` (создать, если нет); overlay и список образов остаются на диске",
-        output_schema = schema_for_type::<ProjectOut>()
-    )]
-    async fn project_save(
-        &self,
-        Parameters(ProjectPathArgs { path }): Parameters<ProjectPathArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        let info = match self.ws.save_project(path).await {
-            Ok(info) => info,
-            Err(e) => return project_failed(e),
-        };
-        let out = ProjectOut { path: info.path, images: info.images };
-        both(format!("saved {}: {} images", out.path, out.images), &out)
-    }
-
-    #[tool(
-        name = "images",
-        description = "Открытые образы: идентификатор, путь, разрядность, число патчей",
-        output_schema = schema_for_type::<ImagesOut>()
-    )]
-    async fn images(&self) -> Result<CallToolResult, McpError> {
-        let images: Vec<ImageInfo> = self
-            .ws
-            .list()
-            .into_iter()
-            .map(|(id, slot)| ImageInfo {
-                image: id.0,
-                path: slot.path.clone(),
-                bits: slot.bits(),
-                patches: slot.patch_count(),
-            })
-            .collect();
-        let text = if images.is_empty() {
-            "no images open\n".to_owned()
-        } else {
-            images.iter().map(image_line).collect()
-        };
-        both(text, &ImagesOut { images })
-    }
-
     #[tool(
         name = "sections",
         description = "Секции образа: имя, адреса, исполняемость",
@@ -1782,89 +1594,6 @@ impl VectServer {
             .map_err(read_failed)?
             .result()
             .unwrap_or_else(|| Err(read_failed(ReadError::Cancelled)))
-    }
-
-    #[tool(
-        name = "rename",
-        description = "Задать overlay-имя функции в открытом `.vectre` (`project_open` заранее). Адрес — найденная функция образа, имя — до 512 байт без управляющих символов. Пустое `name` снимает overlay. Пишется через журнал: `undo` в UI вернёт прежнее.",
-        output_schema = schema_for_type::<RenameOut>()
-    )]
-    async fn rename(
-        &self,
-        Parameters(RenameArgs { image, addr, name }): Parameters<RenameArgs>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let slot = self.slot(&image)?;
-        let name = name.trim().to_owned();
-        check_text("name", &name, MAX_NAME, false)?;
-        self.require_project()?;
-        // RV-H 34: имя — функции образа (с seed'ами проекта); снять overlay
-        // можно и там, где функции больше нет, но не вне образа.
-        let target = if name.is_empty() { Target::Mapped } else { Target::Function };
-        if let Some(refusal) = self.check_target(&slot, addr, target, ctx.ct).await? {
-            return Ok(refusal);
-        }
-        // Поиск id образа и запись — одна сессия проекта (без окна между
-        // ними); в GUI-хосте — команда `App`, ответ после записи.
-        if let Err(e) = self.ws.rename(&slot, addr, name.clone()).await {
-            return project_failed(e);
-        }
-        let shown = if name.is_empty() { "<cleared>" } else { name.as_str() };
-        both(format!("renamed {addr:#x} → {shown}\n"), &RenameOut { addr, name })
-    }
-
-    #[tool(
-        name = "set_comment",
-        description = "Установить комментарий по адресу в открытом `.vectre` (`project_open` заранее). Адрес — байт образа, текст — до 16 КиБ. Пустое `text` — удалить комментарий (журнал сохраняет обе версии, `undo` вернёт).",
-        output_schema = schema_for_type::<SetCommentOut>()
-    )]
-    async fn set_comment(
-        &self,
-        Parameters(SetCommentArgs { image, addr, text }): Parameters<SetCommentArgs>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let slot = self.slot(&image)?;
-        let text = text.trim().to_owned();
-        check_text("text", &text, MAX_COMMENT, true)?;
-        self.require_project()?;
-        // RV-H 34: комментарий — к байту образа, а не к адресу, которого нет.
-        if let Some(refusal) = self.check_target(&slot, addr, Target::Mapped, ctx.ct).await? {
-            return Ok(refusal);
-        }
-        if let Err(e) = self.ws.comment(&slot, addr, text.clone()).await {
-            return project_failed(e);
-        }
-        let shown = if text.is_empty() { "<cleared>" } else { text.as_str() };
-        both(format!("comment {addr:#x} := {shown}\n"), &SetCommentOut { addr, text })
-    }
-
-    #[tool(
-        name = "make_function",
-        description = "«Сделать функцией» (P в IDA): пометить адрес началом функции в открытом `.vectre` (`project_open` заранее) — seed проекта и входа базы; следующий `functions` находит её и её вызываемых. Адрес — байт исполняемой секции образа. Пишется через журнал: `undo` в UI вернёт.",
-        output_schema = schema_for_type::<MakeFunctionOut>()
-    )]
-    async fn make_function(
-        &self,
-        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let slot = self.slot(&image)?;
-        self.require_project()?;
-        // Seed — только в коде: как «Сделать функцией» GUI
-        // (`MakeFunctionNotCode`), текстом `vectre` для адреса вне кода.
-        if let Some(refusal) = self.check_target(&slot, addr, Target::Code, ctx.ct).await? {
-            return Ok(refusal);
-        }
-        let added = match self.ws.make_function(&slot, addr).await {
-            Ok(added) => added,
-            Err(e) => return project_failed(e),
-        };
-        let text = if added {
-            format!("function {addr:#x} marked\n")
-        } else {
-            format!("function {addr:#x} was already marked\n")
-        };
-        both(text, &MakeFunctionOut { addr, added })
     }
 
     #[tool(

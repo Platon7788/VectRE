@@ -95,3 +95,5 @@ b65051cf35007f0330eaa53bf2b81f316bc6f1a9
 c27d953e984ec4b469b1da5daa1dbd872353725f
 # MCP-1: vect-project lib.rs migrations -> migrate.rs, sharing -> sharing.rs (pure move)
 0afc076f0dd76b24aeb9e30d9ebca13ad0331f10
+# MCP-1: vect-mcp workspace/mod.rs -> slot.rs, api.rs, tests.rs (pure move)
+6a4c1978c1b046f0a0ff294aaf7d4bfab64886be
