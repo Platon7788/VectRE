@@ -3,6 +3,12 @@
 use super::*;
 
 impl ImageSlot {
+    /// Читаемый идентификатор образа (`Engine.dll`); до того, как слот лёг в
+    /// книгу, — путь.
+    pub fn id(&self) -> &str {
+        self.id.get().map_or(self.path.as_str(), |id| id.0.as_str())
+    }
+
     fn own(&self) -> Option<&headless::OwnSlot> {
         match &self.backend {
             SlotBackend::Own(own) => Some(own),

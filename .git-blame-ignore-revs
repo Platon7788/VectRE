@@ -99,3 +99,5 @@ c27d953e984ec4b469b1da5daa1dbd872353725f
 6a4c1978c1b046f0a0ff294aaf7d4bfab64886be
 # MCP-1: vect-mcp tools/mod.rs workspace and write tools -> images.rs, writes.rs (move)
 195212ed6a965ad7581e1e36b4f149d4de3eeebd
+# MCP-1: vect-mcp headless.rs -> headless/{project,tests}.rs, gui.rs -> gui/backend.rs (pure move)
+2a9fd810f874c0191a967fce858d31a625ae3343

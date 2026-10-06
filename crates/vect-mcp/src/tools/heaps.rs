@@ -225,9 +225,15 @@ impl VectServer {
         let got = slot
             .with_db(ctx.ct, move |db, img| match vect_db::dump_heaps(db, img) {
                 HeapWalk::NotADump => Err(Fail::NotADump),
-                HeapWalk::Walked(heaps) => {
-                    answer(heaps, &image, addr, list, cursor.as_deref(), limit, versioned.version())
-                }
+                HeapWalk::Walked(heaps) => answer(
+                    heaps,
+                    versioned.id(),
+                    addr,
+                    list,
+                    cursor.as_deref(),
+                    limit,
+                    versioned.version(),
+                ),
             })
             .await
             .map_err(read_failed)?;

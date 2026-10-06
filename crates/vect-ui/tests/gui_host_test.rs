@@ -141,7 +141,7 @@ async fn a_closed_tab_is_named_closed_and_a_reopened_one_keeps_its_img_n() {
     let url = tokio::task::block_in_place(|| h.url()).unwrap();
     let client = connect(&url, h.token().as_deref()).await;
     let opened = call(&client, "open", json!({ "path": path.display().to_string() })).await;
-    assert_eq!(opened.structured_content.unwrap()["image"], "img1");
+    assert_eq!(opened.structured_content.unwrap()["image"], "calls-x64-O2.exe");
     let first = tokio::task::block_in_place(|| h.tab(&path)).expect("the tab");
     assert!(first.slot);
 
@@ -158,7 +158,7 @@ async fn a_closed_tab_is_named_closed_and_a_reopened_one_keeps_its_img_n() {
     let got = call(&client, "entry", json!({ "image": "img1" })).await;
     assert_ne!(got.is_error, Some(true), "{}", text(&got));
     let listed = call(&client, "images", json!({})).await;
-    assert!(text(&listed).starts_with("img1"), "{}", text(&listed));
+    assert!(text(&listed).starts_with("calls-x64-O2.exe"), "{}", text(&listed));
     drop(client);
     assert!(tokio::task::block_in_place(|| h.shutdown()));
 }

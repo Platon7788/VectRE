@@ -46,6 +46,9 @@ thiserror.workspace          = true
 tracing.workspace            = true
 tracing-subscriber.workspace = true
 rand.workspace               = true
+# MCP-1: суффикс одноимённых образов (`Engine.dll~3f2a`) — хеш пути; хеш
+# секретов ключей агентов в `credentials.json`.
+sha2.workspace               = true
 
 # Коммит сборки в отчёт (`vect_perf::stamp`); без замера Win32.
 [build-dependencies]

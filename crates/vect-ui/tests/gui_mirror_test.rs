@@ -134,14 +134,14 @@ async fn a_tab_the_user_opened_is_an_image_of_the_agent() {
     let images = call(&gui, "images", json!({})).await;
     let listed = images.structured_content.unwrap()["images"].clone();
     assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
-    assert_eq!(listed[0]["image"], "img1");
+    assert_eq!(listed[0]["image"], "calls-x64-Od.exe");
     assert_eq!(listed[0]["path"], path.display().to_string());
     let got = call(&gui, "functions", json!({ "image": "img1", "limit": 5 })).await;
     assert_ne!(got.is_error, Some(true), "{}", text(&got));
     assert_eq!(discovery_reports(&got), 0, "the GUI's discovery is reused");
-    // `open` того же файла агентом — та же вкладка, тот же `imgN`.
+    // `open` того же файла агентом — та же вкладка, тот же идентификатор.
     let opened = call(&gui, "open", json!({ "path": path.display().to_string() })).await;
-    assert_eq!(opened.structured_content.unwrap()["image"], "img1");
+    assert_eq!(opened.structured_content.unwrap()["image"], "calls-x64-Od.exe");
 }
 
 /// Не PE: отказ `open` — ошибкой протокола, как у отдельного хоста; вкладка
@@ -209,9 +209,10 @@ async fn the_gui_host_answers_a_project_session_like_vectre_mcp() {
     let shown = sample.display().to_string();
     call(&headless, "project_open", json!({ "path": theirs.display().to_string() })).await;
     let opened = call(&headless, "open", json!({ "path": shown })).await;
-    assert_eq!(opened.structured_content.unwrap()["image"], "img1");
+    let id = sample.file_name().unwrap().to_str().unwrap();
+    assert_eq!(opened.structured_content.unwrap()["image"], id);
     let listed = call(&gui, "images", json!({})).await;
-    assert!(text(&listed).starts_with("img1"), "{}", text(&listed));
+    assert!(text(&listed).starts_with(id), "{}", text(&listed));
 
     let entry =
         call(&gui, "entry", json!({ "image": "img1" })).await.structured_content.unwrap()["addr"]

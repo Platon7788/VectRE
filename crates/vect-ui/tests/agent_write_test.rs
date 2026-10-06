@@ -91,7 +91,7 @@ fn disk(fx: &Fixture) -> Disk {
 }
 
 /// GUI с открытым проектом и вкладкой его образа (discovery кончилась),
-/// агент подключён; `img1` — эта вкладка.
+/// агент подключён; образ вкладки — по имени файла (`img1` — его псевдоним).
 async fn start(fx: &Fixture) -> (GuiHarness, Client) {
     let h = GuiHarness::start();
     let url = tokio::task::block_in_place(|| {
@@ -101,7 +101,7 @@ async fn start(fx: &Fixture) -> (GuiHarness, Client) {
     });
     let client = connect(&url, h.token().as_deref()).await;
     let images = call(&client, "images", json!({})).await;
-    assert!(text(&images).starts_with("img1"), "{}", text(&images));
+    assert!(text(&images).starts_with(fx.sample.file_name().unwrap().to_str().unwrap()), "{}", text(&images));
     (h, client)
 }
 
@@ -553,7 +553,8 @@ async fn the_agent_opening_a_waiting_project_tab_analyzes_that_tab() {
     let c = connect(&url, h.token().as_deref()).await;
     let opened = call(&c, "open", json!({ "path": fx.sample.display().to_string() })).await;
     assert_ne!(opened.is_error, Some(true), "{}", text(&opened));
-    assert_eq!(opened.structured_content.expect("a structure")["image"], "img1");
+    let id = fx.sample.file_name().unwrap().to_str().unwrap();
+    assert_eq!(opened.structured_content.expect("a structure")["image"], id);
     block(|| {
         assert_eq!(h.tab_count(&fx.sample), 1, "no second tab of the same file");
         let tab = h.tab(&fx.sample).expect("the tab");

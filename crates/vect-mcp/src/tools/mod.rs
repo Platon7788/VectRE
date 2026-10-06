@@ -819,7 +819,7 @@ impl VectServer {
         let limit = page_limit(limit)?;
         let path = slot.path.clone();
         let versioned = slot.clone();
-        let scope = scope_of("find_bytes", &image, &pattern_text(&parsed));
+        let scope = scope_of("find_bytes", slot.id(), &pattern_text(&parsed));
         let (hits, (total, truncated), next_cursor) = slot
             .with_db(ctx.ct, move |db, img| {
                 let version = versioned.version();
@@ -889,7 +889,7 @@ impl VectServer {
                 // образа (сотни тысяч у дампа) на каждую страницу не копируется.
                 let all: Vec<&vect_db::FoundString> =
                     vect_db::strings(db, img).iter().filter(|s| s.text.len() >= min_len).collect();
-                let scope = scope_of("strings", &image, &format!("min_len={min_len}"));
+                let scope = scope_of("strings", versioned.id(), &format!("min_len={min_len}"));
                 cursor::page(&all, cursor.as_deref(), &scope, limit, version).map(|(page, next)| {
                     let items: Vec<StringOut> = page
                         .into_iter()
@@ -939,7 +939,7 @@ impl VectServer {
                 let version = versioned.version();
                 let (found, report) = listed(db, img, &path);
                 perf_in.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(report);
-                let scope = scope_of("functions", &image, "");
+                let scope = scope_of("functions", versioned.id(), "");
                 let (page, next_cursor) =
                     cursor::page(found, cursor.as_deref(), &scope, limit, version)?;
                 let image = img.parsed(db);

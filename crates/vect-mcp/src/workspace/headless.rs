@@ -26,7 +26,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use tokio_util::sync::CancellationToken;
@@ -193,6 +193,7 @@ pub(super) fn open_slot(
         path: shown,
         key,
         image,
+        id: std::sync::OnceLock::new(),
         backend: SlotBackend::Own(OwnSlot {
             db: slots,
             ledger: Arc::new(Mutex::new(Ledger::default())),
@@ -404,12 +405,26 @@ pub(super) fn record_is(stored: &Path, key: &Path) -> bool {
     canonical_path(stored).is_ok_and(|c| c == key)
 }
 
+/// Открытые образы и книга их идентификаторов — под одним замком: номер
+/// слота и номер в книге — один.
+#[derive(Default)]
+struct Images {
+    slots: BTreeMap<u32, Arc<ImageSlot>>,
+    book: super::ids::IdBook,
+}
+
+impl Images {
+    fn find(&self, key: &Path) -> Option<(ImageId, Arc<ImageSlot>)> {
+        let n = self.book.find(key)?;
+        Some((self.book.get(n)?.id.clone(), Arc::clone(self.slots.get(&n)?)))
+    }
+}
+
 /// Открытые образы отдельного сервера и его проект.
 pub(super) struct Headless {
     /// Рабочий набор L2 базы образа (MEM-2; `vectre-mcp --working-set`).
     working_set: std::num::NonZeroUsize,
-    images: RwLock<BTreeMap<u32, Arc<ImageSlot>>>,
-    next_id: AtomicU32,
+    images: RwLock<Images>,
     /// Только путь и кэш — замок держится на время работы с памятью, никогда
     /// на время ввода-вывода.
     project: Mutex<Option<OpenProject>>,
@@ -417,12 +432,7 @@ pub(super) struct Headless {
 
 impl Headless {
     pub(super) fn new(working_set: std::num::NonZeroUsize) -> Self {
-        Self {
-            working_set,
-            images: RwLock::default(),
-            next_id: AtomicU32::new(0),
-            project: Mutex::default(),
-        }
+        Self { working_set, images: RwLock::default(), project: Mutex::default() }
     }
 
     pub(super) fn open_registered(
@@ -436,18 +446,16 @@ impl Headless {
                 // Чтение и разбор — вне замка: kernel32 разбирается не мгновенно.
                 let slot = Arc::new(open_slot(path, key.clone(), self.working_set)?);
                 let mut images = self.images.write().unwrap_or_else(PoisonError::into_inner);
-                if let Some(found) = images
-                    .iter()
-                    .find(|(_, s)| s.key == key)
-                    .map(|(n, s)| (ImageId::from_number(*n), s.clone()))
-                {
+                if let Some(found) = images.find(&key) {
                     // Кто-то открыл тот же файл, пока мы читали: его база
                     // старше, наша — лишняя.
                     found
                 } else {
-                    let n = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-                    images.insert(n, slot.clone());
-                    (ImageId::from_number(n), slot)
+                    let n = images.book.issue(&key, || slot.path.clone());
+                    let id = images.book.get(n).map(|e| e.id.clone()).expect("just issued");
+                    let _ = slot.id.set(id.clone());
+                    images.slots.insert(n, Arc::clone(&slot));
+                    (id, slot)
                 }
             }
         };
@@ -457,30 +465,29 @@ impl Headless {
     }
 
     fn find(&self, key: &Path) -> Option<(ImageId, Arc<ImageSlot>)> {
-        self.images
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(|(_, s)| s.key == key)
-            .map(|(n, s)| (ImageId::from_number(*n), s.clone()))
+        self.images.read().unwrap_or_else(PoisonError::into_inner).find(key)
     }
 
+    /// Закрыть образ по любому имени (`ids`); `false` — такого нет.
     pub(super) fn close(&self, id: &ImageId) -> bool {
-        let Some(n) = id.number() else { return false };
-        self.images.write().unwrap_or_else(PoisonError::into_inner).remove(&n).is_some()
+        let mut images = self.images.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(n) = images.book.lookup(&id.0) else { return false };
+        images.book.remove(n);
+        images.slots.remove(&n).is_some()
     }
 
     pub(super) fn get(&self, id: &ImageId) -> Option<Arc<ImageSlot>> {
-        let n = id.number()?;
-        self.images.read().unwrap_or_else(PoisonError::into_inner).get(&n).cloned()
+        let images = self.images.read().unwrap_or_else(PoisonError::into_inner);
+        let n = images.book.lookup(&id.0)?;
+        images.slots.get(&n).cloned()
     }
 
     pub(super) fn list(&self) -> Vec<(ImageId, Arc<ImageSlot>)> {
-        self.images
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
+        let images = self.images.read().unwrap_or_else(PoisonError::into_inner);
+        images
+            .slots
             .iter()
-            .map(|(n, s)| (ImageId::from_number(*n), s.clone()))
+            .filter_map(|(n, s)| Some((images.book.get(*n)?.id.clone(), Arc::clone(s))))
             .collect()
     }
 }

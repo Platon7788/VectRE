@@ -61,7 +61,7 @@ pub fn parse_addr(s: &str) -> Option<u64> {
 pub fn parse(uri: &str) -> Option<ResourceUri> {
     let rest = uri.strip_prefix(SCHEME)?;
     let mut parts = rest.split('/');
-    let image = parts.next().filter(|s| !s.is_empty())?.to_owned();
+    let image = decode(parts.next().filter(|s| !s.is_empty())?)?;
     let Some(segment) = parts.next() else {
         return Some(ResourceUri::Image(image));
     };
@@ -80,7 +80,39 @@ pub fn parse(uri: &str) -> Option<ResourceUri> {
 
 /// URI ресурса для образа, вида и адреса.
 pub fn uri(image: &str, kind: Kind, addr: u64) -> String {
-    format!("{SCHEME}{image}/{}/{addr:#x}", kind.segment())
+    format!("{SCHEME}{}/{}/{addr:#x}", encode(image), kind.segment())
+}
+
+/// Идентификатор образа в URI (MCP-1: имя файла — пробелы, `#`, `%`, не
+/// ASCII): всё, кроме `A-Z a-z 0-9 - . _ ~`, — `%XX` по байтам UTF-8.
+pub fn encode(image: &str) -> String {
+    let mut out = String::with_capacity(image.len());
+    for b in image.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Обратное [`encode`]; битый `%` или не UTF-8 — `None`.
+fn decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Имя и аргументы чтения ресурса для журнала вызовов: имя — шаблон
@@ -114,7 +146,7 @@ pub fn list(ws: &Workspace) -> Vec<Resource> {
     ws.list()
         .into_iter()
         .map(|(id, slot)| {
-            Resource::new(format!("{SCHEME}{id}"), slot.path.clone())
+            Resource::new(format!("{SCHEME}{}", encode(&id.0)), slot.path.clone())
                 .with_description(format!(
                     "{}-bit PE image, {} patches; текст — строка `images` и секции",
                     slot.bits(),
@@ -214,6 +246,18 @@ mod tests {
             Some(ResourceUri::At { image: "img2".into(), kind: Kind::Disasm, addr: 0x10 })
         );
         assert_eq!(parse("vectre://img1"), Some(ResourceUri::Image("img1".into())));
+        // MCP-1: имя файла в URI — с процентами, туда и обратно.
+        let u = uri("My Game #2.exe~3f2a", Kind::Ssa, 0x10);
+        assert_eq!(u, "vectre://My%20Game%20%232.exe~3f2a/ssa/0x10");
+        assert_eq!(
+            parse(&u),
+            Some(ResourceUri::At {
+                image: "My Game #2.exe~3f2a".into(),
+                kind: Kind::Ssa,
+                addr: 0x10
+            })
+        );
+        assert_eq!(parse("vectre://%zz/ssa/0x10"), None);
         for bad in [
             "vectre://",
             "vectre://img1/",

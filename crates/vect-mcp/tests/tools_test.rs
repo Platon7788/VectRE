@@ -106,7 +106,8 @@ async fn open_images_close_round_trip() {
 
     let opened = call(&live, "open", serde_json::json!({ "path": path })).await;
     let o = opened.structured_content.clone().unwrap();
-    assert_eq!(o["image"], "img1");
+    // MCP-1: идентификатор — имя файла.
+    assert_eq!(o["image"], "notepad.exe");
     assert_eq!(o["path"], path);
     assert_eq!(o["bits"], 64);
     assert!(o["base"].as_u64().unwrap() > 0);
@@ -114,29 +115,37 @@ async fn open_images_close_round_trip() {
     let sections = o["sections"].as_array().unwrap();
     assert!(sections.iter().any(|s| s["name"] == ".text" && s["executable"] == true));
     let text = text(&opened);
-    assert!(text.starts_with(&format!("img1: {path}: 64-bit, base ")), "{text}");
+    assert!(text.starts_with(&format!("notepad.exe: {path}: 64-bit, base ")), "{text}");
     assert!(text.ends_with(&format!("{} sections", sections.len())), "{text}");
 
     // Тот же путь — тот же идентификатор.
-    assert_eq!(open(&live, path).await, "img1");
+    assert_eq!(open(&live, path).await, "notepad.exe");
 
     let listed = call(&live, "images", serde_json::json!({})).await;
-    assert_eq!(common::text(&listed), format!("img1: {path}: 64-bit, 0 patches\n"));
+    assert_eq!(common::text(&listed), format!("notepad.exe: {path}: 64-bit, 0 patches\n"));
     let l = listed.structured_content.unwrap();
-    assert_eq!(l["images"][0]["image"], "img1");
+    assert_eq!(l["images"][0]["image"], "notepad.exe");
     assert_eq!(l["images"][0]["patches"], 0);
 
+    // Старое `img1` — псевдоним того же образа; ответ — имя и путь.
     let closed = call(&live, "close", serde_json::json!({ "image": "img1" })).await;
-    assert_eq!(common::text(&closed), "closed img1");
-    assert_eq!(closed.structured_content.unwrap(), serde_json::json!({ "image": "img1" }));
+    assert_eq!(common::text(&closed), format!("closed notepad.exe: {path}"));
+    assert_eq!(
+        closed.structured_content.unwrap(),
+        serde_json::json!({ "image": "notepad.exe", "path": path })
+    );
 
     let again = try_call(&live, "close", serde_json::json!({ "image": "img1" })).await;
     assert_eq!(invalid_params(again.unwrap_err()), "no such image: img1");
     let gone = try_call(&live, "functions", serde_json::json!({ "image": "img1" })).await;
     assert_eq!(invalid_params(gone.unwrap_err()), "no such image: img1");
 
-    // Заново открытый — под новым номером, сервер жив.
-    assert_eq!(open(&live, path).await, "img2");
+    // Заново открытый — то же имя (номер-псевдоним новый), сервер жив.
+    assert_eq!(open(&live, path).await, "notepad.exe");
+    let gone = try_call(&live, "entry", serde_json::json!({ "image": "img1" })).await;
+    assert_eq!(invalid_params(gone.unwrap_err()), "no such image: img1");
+    call(&live, "entry", serde_json::json!({ "image": "img2" })).await;
+    call(&live, "entry", serde_json::json!({ "image": path.to_uppercase() })).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

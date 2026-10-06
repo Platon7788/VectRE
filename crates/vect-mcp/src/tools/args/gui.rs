@@ -108,7 +108,7 @@ pub struct GuiContextOut {
 /// `gui_goto(image, addr, activate?)`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GuiGotoArgs {
-    /// Идентификатор образа (`img1`, … из `images` или `gui_context`).
+    /// Идентификатор образа (`Engine.dll` из `images` или `gui_context`; путь и `imgN` — тоже).
     pub image: String,
     /// Адрес — число, байт образа.
     pub addr: u64,
@@ -147,7 +147,7 @@ pub enum HighlightModeArg {
 /// `gui_highlight(image, addrs, mode?)`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GuiHighlightArgs {
-    /// Идентификатор образа (`img1`, …).
+    /// Идентификатор образа (`Engine.dll`; путь и `imgN` — тоже).
     pub image: String,
     /// Адреса — числа, байты образа; не больше 4096 за вызов и на вкладке.
     #[serde(default)]

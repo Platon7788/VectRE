@@ -28,7 +28,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
@@ -37,6 +37,7 @@ use vect_db::{Database, ImageInput, QueryStop};
 use vect_image::Image;
 use vect_project::canonical_path;
 
+use super::ids::{IdBook, IdEntry};
 use super::{
     ImageId, ImageSlot, MAX_ATTEMPTS, NoSuchImage, OpenFailure, ProjectFailure, ProjectInfo,
     ReadError, SlotBackend, StopOnDrop, local_file_key, paths_eq,
@@ -454,38 +455,8 @@ pub(super) struct GuiSlot {
     id: ImageId,
 }
 
-/// `imgN` ↔ канонический путь (спек §4.3).
-#[derive(Default)]
-struct IdTable {
-    next: u32,
-    by_n: BTreeMap<u32, IdEntry>,
-}
-
-struct IdEntry {
-    key: PathBuf,
-    /// Путь, как его дал агент в первом `open` (или путь вкладки, если
-    /// агент увидел её в `images`), — то, что печатают заголовки.
-    shown: String,
-}
-
-impl IdTable {
-    fn find(&self, key: &Path) -> Option<u32> {
-        self.by_n.iter().find(|(_, e)| e.key == key).map(|(n, _)| *n)
-    }
-
-    /// Номер файла `key`: прежний или новый.
-    fn issue(&mut self, key: &Path, shown: impl FnOnce() -> String) -> u32 {
-        if let Some(n) = self.find(key) {
-            return n;
-        }
-        self.next += 1;
-        self.by_n.insert(self.next, IdEntry { key: key.to_path_buf(), shown: shown() });
-        self.next
-    }
-}
-
 /// Бэкенд GUI-хоста.
 pub(crate) struct Gui {
     link: Arc<dyn GuiLink>,
-    ids: Mutex<IdTable>,
+    ids: Mutex<IdBook>,
 }

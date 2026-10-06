@@ -7,7 +7,7 @@ use super::*;
 impl VectServer {
     #[tool(
         name = "open",
-        description = "Открыть PE-образ; возвращает идентификатор образа для остальных инструментов. Число открытых образов ничем не ограничено, а каждый — база в памяти сервера (около 400 МиБ на прогретый образ размера kernel32): `close` освобождает",
+        description = "Открыть PE-образ; возвращает идентификатор образа для остальных инструментов — имя файла (`Engine.dll`; второй одноимённый — `Engine.dll~3f2a`), тот же после перезапуска сервера; `image` принимает и путь, и прежние `imgN`. Число открытых образов ничем не ограничено, а каждый — база в памяти сервера (около 400 МиБ на прогретый образ размера kernel32): `close` освобождает",
         output_schema = schema_for_type::<Opened>()
     )]
     async fn open(
@@ -49,17 +49,23 @@ impl VectServer {
 
     #[tool(
         name = "close",
-        description = "Закрыть образ; его идентификатор больше не действует",
+        description = "Закрыть образ (любое его имя: идентификатор, путь, `imgN`); его идентификатор больше не действует",
         output_schema = schema_for_type::<Closed>()
     )]
     async fn close(
         &self,
         Parameters(ImageArgs { image }): Parameters<ImageArgs>,
     ) -> Result<CallToolResult, McpError> {
+        // Любое имя образа (`ids`): ответ — его идентификатор и путь.
+        let slot = self.ws.get(&ImageId(image.clone()));
+        let (id, path) = slot.map_or_else(
+            || (image.clone(), String::new()),
+            |s| (s.id().to_owned(), s.path.clone()),
+        );
         if !self.ws.close(&ImageId(image.clone())) {
             return Err(invalid(format!("no such image: {image}")));
         }
-        both(format!("closed {image}"), &Closed { image: image.clone() })
+        both(format!("closed {id}: {path}"), &Closed { image: id, path })
     }
 
     #[tool(

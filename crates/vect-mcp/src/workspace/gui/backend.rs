@@ -85,19 +85,20 @@ impl Gui {
         Self { link, ids: Mutex::default() }
     }
 
-    fn ids(&self) -> std::sync::MutexGuard<'_, IdTable> {
+    fn ids(&self) -> std::sync::MutexGuard<'_, IdBook> {
         self.ids.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn slot(&self, n: u32, shown: String, tab: &TabInfo, image: Arc<Image>) -> Arc<ImageSlot> {
+    fn slot(&self, e: &IdEntry, tab: &TabInfo, image: Arc<Image>) -> Arc<ImageSlot> {
         Arc::new(ImageSlot {
-            path: shown,
+            path: e.shown.clone(),
             key: tab.path.clone(),
             image,
+            id: OnceLock::from(e.id.clone()),
             backend: SlotBackend::Gui(GuiSlot {
                 link: Arc::clone(&self.link),
                 tab: tab.tab,
-                id: ImageId::from_number(n),
+                id: e.id.clone(),
             }),
             open_reports: tab.open_report.clone().into_iter().collect(),
         })
@@ -107,10 +108,10 @@ impl Gui {
         self.link.context().project.as_ref().map(|p| p.path.clone())
     }
 
-    /// Вкладки со слотом в пуле; каждой — `imgN` при первом показе.
+    /// Вкладки со слотом в пуле; каждой — идентификатор при первом показе.
     pub(in crate::workspace) fn list(&self) -> Vec<(ImageId, Arc<ImageSlot>)> {
         let ctx = self.link.context();
-        let mut out: BTreeMap<u32, Arc<ImageSlot>> = BTreeMap::new();
+        let mut out: BTreeMap<u32, (ImageId, Arc<ImageSlot>)> = BTreeMap::new();
         let mut ids = self.ids();
         for tab in &ctx.tabs {
             let Some(image) = &tab.image else { continue };
@@ -118,10 +119,10 @@ impl Gui {
             if out.contains_key(&n) {
                 continue;
             }
-            let shown = ids.by_n[&n].shown.clone();
-            out.insert(n, self.slot(n, shown, tab, Arc::clone(image)));
+            let Some(e) = ids.get(n) else { continue };
+            out.insert(n, (e.id.clone(), self.slot(e, tab, Arc::clone(image))));
         }
-        out.into_iter().map(|(n, s)| (ImageId::from_number(n), s)).collect()
+        out.into_values().collect()
     }
 
     pub(in crate::workspace) fn resolve(
@@ -129,24 +130,25 @@ impl Gui {
         id: &ImageId,
     ) -> Result<Arc<ImageSlot>, NoSuchImage> {
         let unknown = || NoSuchImage::Unknown(id.to_string());
-        let n = id.number().ok_or_else(unknown)?;
-        let (key, shown) = {
+        let entry = {
             let ids = self.ids();
-            let e = ids.by_n.get(&n).ok_or_else(unknown)?;
-            (e.key.clone(), e.shown.clone())
+            let n = ids.lookup(&id.0).ok_or_else(unknown)?;
+            ids.get(n).cloned().ok_or_else(unknown)?
         };
+        let key = entry.key.clone();
         let ctx = self.link.context();
         ctx.tabs
             .iter()
             .find_map(|t| t.image.as_ref().filter(|_| t.path == key).map(|i| (t, Arc::clone(i))))
-            .map(|(tab, image)| self.slot(n, shown, tab, image))
+            .map(|(tab, image)| self.slot(&entry, tab, image))
             .ok_or_else(|| NoSuchImage::Closed(id.to_string()))
     }
 
-    /// Агент забывает `imgN`; вкладка пользователя остаётся.
+    /// Агент забывает идентификатор; вкладка пользователя остаётся.
     pub(in crate::workspace) fn close(&self, id: &ImageId) -> bool {
-        let Some(n) = id.number() else { return false };
-        self.ids().by_n.remove(&n).is_some()
+        let mut ids = self.ids();
+        let Some(n) = ids.lookup(&id.0) else { return false };
+        ids.remove(n).is_some()
     }
 
     /// Вкладка файла `key` со слотом — её `imgN` (выданный, если его ещё
@@ -157,12 +159,12 @@ impl Gui {
             .tabs
             .iter()
             .find_map(|t| t.image.as_ref().filter(|_| t.path == key).map(|i| (t, Arc::clone(i))))?;
-        let (n, shown) = {
+        let entry = {
             let mut ids = self.ids();
             let n = ids.issue(key, || shown.to_owned());
-            (n, ids.by_n[&n].shown.clone())
+            ids.get(n).cloned()?
         };
-        Some((ImageId::from_number(n), self.slot(n, shown, tab, image)))
+        Some((entry.id.clone(), self.slot(&entry, tab, image)))
     }
 
     /// `open`: файл, уже открытый вкладкой, — её слот; иначе GUI открывает
@@ -325,7 +327,8 @@ impl Gui {
             .filter(|t| t.image.is_some())
             .map(|t| {
                 let n = ids.issue(&t.path, || t.path.to_string_lossy().into_owned());
-                (t.tab.gui_id, (ImageId::from_number(n), ids.by_n[&n].shown.clone()))
+                let e = ids.get(n).expect("just issued");
+                (t.tab.gui_id, (e.id.clone(), e.shown.clone()))
             })
             .collect()
     }

@@ -48,7 +48,7 @@ pub struct ProjectOut {
 /// Аргумент инструментов, которым нужен только образ.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ImageArgs {
-    /// Идентификатор образа из `open` (`img1`, …).
+    /// Идентификатор образа из `open` (`Engine.dll`; путь и `imgN` — тоже).
     pub image: String,
 }
 
@@ -302,6 +302,9 @@ pub(crate) fn sections_of(image: &vect_image::Image) -> Vec<SectionOut> {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Closed {
     pub image: String,
+    /// Путь закрытого образа (MCP-1: имя и путь — в каждом ответе об образе).
+    #[serde(default)]
+    pub path: String,
 }
 
 /// Строка ответа `images`.

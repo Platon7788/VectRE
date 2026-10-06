@@ -672,7 +672,7 @@ async fn every_gui_host_tool_has_a_payload_row_and_gui_tools_fit_their_schemas()
     let main = addr_of(&exe, "main");
     checked(&live, &schemas, &mut seen, "images", json!({})).await;
     let now = checked(&live, &schemas, &mut seen, "gui_context", json!({})).await;
-    assert_eq!(now["current"]["image"], "img1", "{now}");
+    assert_eq!(now["current"]["image"], "calls-x64-O2.exe", "{now}");
     let since = now["view_version"].clone();
     let idle = checked(
         &live,

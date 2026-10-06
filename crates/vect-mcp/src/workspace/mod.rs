@@ -24,13 +24,14 @@
 mod api;
 pub mod gui;
 mod headless;
+mod ids;
 mod reads;
 mod slot;
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tokio_util::sync::CancellationToken;
 use vect_db::{Database, ImageInput, OpenError, PatchError};
@@ -54,20 +55,13 @@ fn kind_of(image: &Image) -> ImageKind {
     if image.is_dump() { ImageKind::Minidump } else { ImageKind::Pe }
 }
 
-/// Идентификатор открытого образа — `img1`, `img2`, … на время жизни
-/// сервера. Повторный `open` того же файла возвращает тот же идентификатор.
+/// Идентификатор открытого образа (MCP-1): имя файла (`Engine.dll`), у
+/// второго одноимённого — с суффиксом хеша пути (`Engine.dll~3f2a`);
+/// повторный `open` того же файла возвращает тот же идентификатор. Агент
+/// может звать образ и старым `imgN`, путём или `sha:<префикс>` — правила в
+/// `ids`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ImageId(pub String);
-
-impl ImageId {
-    fn from_number(n: u32) -> Self {
-        ImageId(format!("img{n}"))
-    }
-
-    fn number(&self) -> Option<u32> {
-        self.0.strip_prefix("img")?.parse().ok()
-    }
-}
 
 impl fmt::Display for ImageId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -214,6 +208,9 @@ pub struct ImageSlot {
     /// без базы и без замка.
     image: Arc<Image>,
     backend: SlotBackend,
+    /// Читаемый идентификатор образа (MCP-1): у отдельного сервера ставится,
+    /// когда слот ложится в книгу идентификаторов, у вкладки GUI — сразу.
+    id: OnceLock<ImageId>,
     /// LOG-1: отчёт об открытии этого слота (чтение и разбор) — в `_meta`
     /// ответа `open`.
     open_reports: Vec<vect_perf::PerfReport>,
