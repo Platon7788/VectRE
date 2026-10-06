@@ -59,7 +59,7 @@ impl Workspace {
         }
     }
 
-    /// `rename` инструмента: отдельный сервер — [`Self::rename_by`] с
+    /// `rename` инструмента: отдельный сервер — `rename_by` с
     /// происхождением вызова, GUI-хост — команда GUI. `expect` — имя,
     /// которое агент видел (MCP-1).
     pub async fn rename(
