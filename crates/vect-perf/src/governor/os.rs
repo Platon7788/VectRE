@@ -28,8 +28,12 @@ pub(super) fn update_job_limit(hard: u64) {
     imp::update_job_limit(hard);
 }
 
-/// Время создания процесса `pid` (FILETIME, 100 нс) — `None`, если его нет.
-pub(super) fn process_created(pid: u32) -> Option<u64> {
+/// Время создания процесса `pid` (FILETIME, 100 нс) — `None`, если его нет
+/// (или вне Windows / без фичи `measure`). Живой процесс отличается от
+/// мёртвого с тем же pid по этому времени (крошки сторожа, файл
+/// обнаружения GUI-хоста MCP).
+#[must_use]
+pub fn process_created(pid: u32) -> Option<u64> {
     imp::process_created(pid)
 }
 
