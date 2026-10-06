@@ -1,5 +1,12 @@
 //! Бэкенд отдельного сервера (`vectre-mcp`): по своей базе на образ, снимки
-//! для чтения, мьютекс для патча.
+//! для чтения, барьер записи для патча.
+//!
+//! MEM-2 (BD-11c, дизайн 2026-10-05 §3.2 п. 5): база образа — слот
+//! [`vect_db::slot::Slots`], тот же код, что у пула GUI: рабочий набор L2
+//! ([`vect_db::INTERACTIVE_WORKING_SET`]), вытеснение после каждого чтения,
+//! когда клонов нет, барьер вытеснения под параллельными чтениями, сужение
+//! набора под давлением памяти. До MEM-2 200 декомпиляций держали 2,85 ГБ
+//! весь сеанс.
 //!
 //! Правило, на котором держится конкурентность (спек F §5, §9): **снимок
 //! живёт только внутри одного `spawn_blocking` и никогда не ждёт мьютекса
@@ -77,11 +84,37 @@ impl Ledger {
     }
 }
 
+/// База образа в слоте [`vect_db::slot::Slots`] (единственный, id
+/// [`OWN_ID`]).
+#[derive(Clone)]
+struct OwnDb {
+    db: Database,
+    img: ImageInput,
+    l2: Arc<vect_db::slot::L2Upkeep>,
+}
+
+impl vect_db::slot::SlotDb for OwnDb {
+    fn database(&self) -> &Database {
+        &self.db
+    }
+
+    fn database_mut(&mut self) -> &mut Database {
+        &mut self.db
+    }
+
+    fn l2(&self) -> &vect_db::slot::L2Upkeep {
+        &self.l2
+    }
+}
+
+/// Id единственного слота в карте образа.
+const OWN_ID: u64 = 0;
+
 /// Своя база слота: база, журнал патчей, seed'ы, счёт живых снимков.
 pub(super) struct OwnSlot {
     /// `Arc` — чтобы блокирующее замыкание [`Self::with_db`] взяло снимок
-    /// само, не заставляя исполнитель tokio ждать мьютекса во время патча.
-    db: Arc<Mutex<(Database, ImageInput)>>,
+    /// само, не заставляя исполнитель tokio ждать барьера во время патча.
+    db: Arc<vect_db::slot::Slots<OwnDb>>,
     /// `Arc` — чтобы блокирующее замыкание [`Self::with_db`] записало
     /// исполнившиеся запросы само, до возврата: будущее, уроненное отменой,
     /// уже не вернётся, а имена, снятые `take_executed` с общего буфера,
@@ -119,7 +152,11 @@ impl Drop for LiveSnapshot {
 }
 
 /// Открыть файл в свой слот: чтение, разбор, база.
-pub(super) fn open_slot(path: &Path, key: PathBuf) -> Result<ImageSlot, OpenFailure> {
+pub(super) fn open_slot(
+    path: &Path,
+    key: PathBuf,
+    working_set: std::num::NonZeroUsize,
+) -> Result<ImageSlot, OpenFailure> {
     let shown = path.to_string_lossy().into_owned();
     // LOG-1: чтение и разбор в блокирующем потоке — CPU этого потока.
     let meter = vect_perf::PhaseMeter::start(vect_perf::CpuSource::Thread);
@@ -139,14 +176,20 @@ pub(super) fn open_slot(path: &Path, key: PathBuf) -> Result<ImageSlot, OpenFail
         vect_perf::Detail::Open(vect_perf::OpenStats { file_size, parsed }),
     );
     vect_perf::publish(open_report.clone());
-    let (db, img) = opened.map_err(|source| OpenFailure::Parse { path: shown.clone(), source })?;
+    let (mut db, img) =
+        opened.map_err(|source| OpenFailure::Parse { path: shown.clone(), source })?;
     let image = img.parsed(&db).clone();
+    // MEM-2: рабочий набор L2 — сейчас, пока клонов нет.
+    db.set_decomp_working_set(working_set);
+    let slots = Arc::new(vect_db::slot::Slots::new("vectre-mcp.slot", working_set));
+    slots.insert(OWN_ID, OwnDb { db, img, l2: Arc::default() }, |_| false);
+    slots.shed_on_pressure(0);
     Ok(ImageSlot {
         path: shown,
         key,
         image,
         backend: SlotBackend::Own(OwnSlot {
-            db: Arc::new(Mutex::new((db, img))),
+            db: slots,
             ledger: Arc::new(Mutex::new(Ledger::default())),
             seeds: Mutex::new(Arc::from(Vec::<u64>::new())),
             live: Arc::new(AtomicUsize::new(0)),
@@ -196,10 +239,12 @@ impl OwnSlot {
             let stop_hold = self.stop_hold.lock().unwrap_or_else(PoisonError::into_inner).take();
             let running = stop.clone();
             let mut work = tokio::task::spawn_blocking(move || {
-                let (db, img, live) = {
-                    let g = db.lock().unwrap_or_else(PoisonError::into_inner);
-                    (g.0.clone(), g.1, LiveSnapshot::new(&live))
-                };
+                // Карта не снимает свой слот: `None` — только на всякий
+                // случай, как отмена (попытка повторится).
+                let OwnDb { db: snap, img, .. } = db.get(OWN_ID)?;
+                let live = LiveSnapshot::new(&live);
+                let slots = db;
+                let db = snap;
                 #[cfg(feature = "test-hooks")]
                 if let Some(hold) = &hold {
                     hold.wait_for_write(&db);
@@ -220,6 +265,8 @@ impl OwnSlot {
                 // Снимок — прочь до замка журнала: патч, держащий `db` и
                 // ждущий снимки, не должен видеть нас с журналом в руках.
                 drop(db);
+                // MEM-2: вытеснить L2, если клонов больше нет.
+                slots.upkeep();
                 if !executed.is_empty() {
                     ledger.lock().unwrap_or_else(PoisonError::into_inner).record(executed);
                 }
@@ -255,12 +302,20 @@ impl OwnSlot {
 
     /// Контракт — [`ImageSlot::patch`].
     pub(super) fn patch(&self, addr: u64, bytes: &[u8]) -> Result<PatchOutcome, PatchError> {
-        let mut g = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-        let old = old_bytes(&g.0, addr, bytes.len());
-        vect_db::patch(&mut g.0, addr, bytes)?;
-        // `take_executed` под тем же замком: всё, что исполнилось до патча,
-        // патчу не принадлежит.
-        let before = g.0.take_executed();
+        let written = self.db.write(OWN_ID, 0, |g| -> Result<_, PatchError> {
+            let old = old_bytes(&g.db, addr, bytes.len());
+            vect_db::patch(&mut g.db, addr, bytes)?;
+            // `take_executed` под тем же барьером: всё, что исполнилось до
+            // патча, патчу не принадлежит. Журнал — до возврата слота.
+            let before = g.db.take_executed();
+            self.log_patch(addr, bytes, old, before);
+            Ok(())
+        });
+        written.expect("the own slot is never removed")?;
+        Ok(PatchOutcome { applied: bytes.len() })
+    }
+
+    fn log_patch(&self, addr: u64, bytes: &[u8], old: Option<Vec<u8>>, before: Vec<String>) {
         let mut ledger = self.ledger();
         ledger.record(before);
         let at = ledger.totals;
@@ -270,7 +325,6 @@ impl OwnSlot {
             new: bytes.to_vec(),
             at,
         });
-        Ok(PatchOutcome { applied: bytes.len() })
     }
 
     /// Контракт — [`ImageSlot::set_user_seeds`]; `base` — база образа.
@@ -283,11 +337,11 @@ impl OwnSlot {
             return false;
         }
         let vas: Arc<[u64]> = Arc::from(vas);
-        let mut g = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-        let img = g.1;
-        vect_db::set_user_seeds(&mut g.0, img, Arc::clone(&vas));
-        self.ledger().seed_generation += 1;
-        drop(g);
+        self.db.write(OWN_ID, 0, |g| {
+            let img = g.img;
+            vect_db::set_user_seeds(&mut g.db, img, Arc::clone(&vas));
+            self.ledger().seed_generation += 1;
+        });
         *current = vas;
         true
     }
@@ -415,8 +469,9 @@ impl ProjectCache {
 }
 
 /// Открытые образы отдельного сервера и его проект.
-#[derive(Default)]
 pub(super) struct Headless {
+    /// Рабочий набор L2 базы образа (MEM-2; `vectre-mcp --working-set`).
+    working_set: std::num::NonZeroUsize,
     images: RwLock<BTreeMap<u32, Arc<ImageSlot>>>,
     next_id: AtomicU32,
     /// Только путь и кэш — замок держится на время работы с памятью, никогда
@@ -425,6 +480,15 @@ pub(super) struct Headless {
 }
 
 impl Headless {
+    pub(super) fn new(working_set: std::num::NonZeroUsize) -> Self {
+        Self {
+            working_set,
+            images: RwLock::default(),
+            next_id: AtomicU32::new(0),
+            project: Mutex::default(),
+        }
+    }
+
     fn project_state(&self) -> std::sync::MutexGuard<'_, Option<OpenProject>> {
         self.project.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -521,7 +585,7 @@ impl Headless {
             Some(found) => found,
             None => {
                 // Чтение и разбор — вне замка: kernel32 разбирается не мгновенно.
-                let slot = Arc::new(open_slot(path, key.clone())?);
+                let slot = Arc::new(open_slot(path, key.clone(), self.working_set)?);
                 let mut images = self.images.write().unwrap_or_else(PoisonError::into_inner);
                 if let Some(found) = images
                     .iter()
@@ -782,7 +846,7 @@ mod tests {
             let project = Project::create(&vectre).expect("create");
             project.add_image(&img, None).expect("add")
         };
-        let ws = Headless::default();
+        let ws = Headless::new(vect_db::INTERACTIVE_WORKING_SET);
         ws.project_open(&vectre).expect("project_open");
         let rva = ws
             .rva_of_record_with(id, 0x1010, |_| {

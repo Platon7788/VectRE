@@ -3,9 +3,18 @@
 //! двигает потолок сразу, штатный выход убирает крошку. Прошлый запуск,
 //! кончившийся посреди работы (крошка мёртвого процесса), — тост и строка
 //! в консоли: что считалось и сколько было памяти.
+//!
+//! MEM-2 (модель бюджета, дизайн 2026-10-05 §3.1): ступени сторожа в виде
+//! — `Shrink`: полные снимки только текущих функций вкладок, прогрев
+//! сигнатур стоит (продолжится с той же порции); `Shed`: автоанализ
+//! невидимых вкладок не подаёт заданий. Рабочий набор L2 слотов пула
+//! сужает и вытесняет сам `vect_db::slot` (сторож зовёт его напрямую).
+
+use vect_perf::governor::Pressure;
 
 use super::App;
 use crate::settings::view::ceiling_of;
+use crate::worker::Job;
 
 impl App {
     /// Поставить сторож процесса (окно GUI; харнесс и тесты — без него).
@@ -20,6 +29,7 @@ impl App {
                 "memory ceiling {gib:.1} GiB (governor only — Job Object not set: {err})"
             ),
         }
+        self.worker.port().shed_on_pressure();
         for run in gov.previous_runs() {
             tracing::warn!("{run}");
             self.toasts.push_warn(run.to_string());
@@ -35,6 +45,74 @@ impl App {
                 tracing::info!(hard = ceiling.hard, "memory ceiling changed");
             }
         }
+    }
+}
+
+impl App {
+    /// Давление памяти процесса (нет сторожа — норма).
+    pub(super) fn memory_pressure(&self) -> Pressure {
+        #[cfg(any(test, feature = "test-harness"))]
+        if let Some(p) = self.pressure_override {
+            return p;
+        }
+        vect_perf::governor::current_pressure()
+    }
+
+    /// Ступень сменилась — ответ вида (модульный комментарий). Зовётся
+    /// каждый кадр: одна атомарная загрузка, работа — только на смене.
+    pub(super) fn memory_tick(&mut self) {
+        let p = self.memory_pressure();
+        if p == self.memory_level {
+            return;
+        }
+        let before = std::mem::replace(&mut self.memory_level, p);
+        tracing::info!(?p, ?before, "memory pressure: the view follows");
+        self.view.shrink_full_snapshots(p >= Pressure::Shrink);
+        if p < Pressure::Shrink && before >= Pressure::Shrink {
+            let held: Vec<(u64, u32)> = self.warm_held.drain().collect();
+            for (image_id, from) in held {
+                if self.tab_open(image_id) {
+                    self.send_job(Job::WarmSignatures { image_id, from });
+                }
+            }
+        }
+        if p < Pressure::Shed && before >= Pressure::Shed {
+            self.kick_autoanalyze();
+        }
+    }
+
+    /// Прогрев образа стоит из-за давления памяти — следующая порция `from`
+    /// уйдёт, когда давление спадёт ниже `Shrink`. `false` — давления нет.
+    pub(super) fn hold_warm(&mut self, image_id: u64, from: u32) -> bool {
+        if self.memory_pressure() < Pressure::Shrink {
+            return false;
+        }
+        self.warm_held.insert(image_id, from);
+        true
+    }
+
+    /// Автоанализ невидимой вкладки стоит (`Shed` и выше).
+    pub(super) fn background_shed(&self) -> bool {
+        self.memory_pressure() >= Pressure::Shed
+    }
+}
+
+#[cfg(any(test, feature = "test-harness"))]
+impl App {
+    /// Харнесс и тесты: давление памяти вместо сторожа процесса.
+    pub(crate) fn set_pressure_override(&mut self, p: Option<Pressure>) {
+        self.pressure_override = p;
+        self.memory_tick();
+    }
+
+    /// Полных снимков в виде (MEM-2, LRU).
+    pub(crate) fn harness_full_snapshots(&self) -> usize {
+        self.view.full_snapshots()
+    }
+
+    /// Счёт барьеров вытеснения слотов пула (MEM-2).
+    pub(crate) fn harness_barrier_stats(&self) -> vect_db::slot::BarrierStats {
+        self.worker.port().barrier_stats()
     }
 }
 

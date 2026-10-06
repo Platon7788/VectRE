@@ -143,6 +143,7 @@ mod plausibility;
 pub mod queries;
 pub mod reclaim;
 mod search;
+pub mod slot;
 mod ssa_census_query;
 mod summary_query;
 mod warm;

@@ -126,3 +126,13 @@ fn the_job_object_refuses_memory_past_the_ceiling() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// MEM-2: подмена ступени для тестов и замеров — видна всем хостам
+/// процесса через [`current_pressure`], снимается `None`.
+#[test]
+fn the_pressure_override_is_seen_and_lifted() {
+    override_pressure(Some(Pressure::Shed));
+    assert_eq!(current_pressure(), Pressure::Shed);
+    override_pressure(None);
+    assert_eq!(current_pressure(), global().map_or(Pressure::Normal, Governor::pressure));
+}

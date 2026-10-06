@@ -129,6 +129,11 @@ impl App {
         // Автоанализ текущей вкладки воркер берёт раньше остальных вкладок:
         // задание само говорит, фоновое оно или нет.
         let background = self.view.current_tab() != Some(image_id);
+        // MEM-2: под давлением `Shed` невидимые вкладки не подают заданий
+        // (очередь и полоса на месте; `app::memory` подаст, когда спадёт).
+        if background && self.background_shed() {
+            return false;
+        }
         // Разделяемый `Arc` — на каждое задание кладём `Arc::clone` вместо
         // 28k-entry `BTreeMap` (F1 аудита autoanalyze). Кэш `App` живёт до
         // rename / нового `Msg::Functions`, поэтому цикл не переспрашивает.

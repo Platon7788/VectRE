@@ -47,6 +47,11 @@ struct Cli {
     /// сторожем, отвечает ошибкой `memory_ceiling: …`, сервер жив.
     #[arg(long, value_name = "GIB")]
     memory_ceiling: Option<u64>,
+    /// MEM-2: рабочий набор L2 на образ — сколько последних функций держат
+    /// SSA, кадр, High и печать C между вызовами (остальное вытесняется и
+    /// пересчитывается при возврате). Под давлением памяти сужается до 16.
+    #[arg(long, value_name = "FUNCTIONS", default_value_t = vect_db::INTERACTIVE_WORKING_SET)]
+    working_set: std::num::NonZeroUsize,
 }
 
 /// Стек каждого потока рантайма — рабочих и блокирующих (`spawn_blocking`).
@@ -103,7 +108,7 @@ async fn serve_with(cli: Cli) -> anyhow::Result<()> {
     // (`shutdown_tasks` роняет их будущие) — всё гаснет от Ctrl-C.
     let stop = CancellationToken::new();
     // LOG-2: строка журнала на вызов (цель `vect_mcp::journal`, stderr).
-    let server = VectServer::new(Arc::new(Workspace::new()))
+    let server = VectServer::new(Arc::new(Workspace::with_working_set(cli.working_set)))
         .with_shutdown_token(stop.child_token())
         .with_journal(Arc::new(vect_mcp::journal::TracingSink));
     if cli.stdio {
