@@ -26,7 +26,10 @@
 //! остальные клоны базы отпустят её, и отменяет их запросы (R8) — поэтому
 //! [`Database::try_evict_l2`] **не ждёт и не отменяет**: он вытесняет,
 //! только если других ручек базы нет ([`Database::handles`]), и иначе
-//! отвечает `false` — повторить позже.
+//! отвечает `false` — повторить позже. Значения L2 вытеснение только
+//! отцепляет: они в [`crate::reclaim::Reclaim`], освобождает их поток-
+//! утилизатор вне исключительного участка (MEM-2: 1 ГиБ L2 combase —
+//! 614 → 10 мс, `memory_gate`).
 //!
 //! **Режимы.** По умолчанию (пакетные хосты: CLI, оракулы, ворота) `lru`
 //! у `vir_*`/`frame` спит (`lru = 0`), у `high`/`structure`/`types`/
@@ -87,8 +90,7 @@ impl Database {
     /// отменяет их запросы).
     pub fn set_decomp_working_set(&mut self, functions: NonZeroUsize) {
         // `set_lru_capacity` salsa видна только в модуле запроса.
-        crate::queries::set_l2_capacity(self, functions.get());
-        crate::decomp_query::set_l2_capacity(self, functions.get());
+        crate::l2_memo::set_l2_capacity(self, functions.get());
     }
 
     /// Сколько ручек у этой базы сейчас: она сама плюс все живые клоны

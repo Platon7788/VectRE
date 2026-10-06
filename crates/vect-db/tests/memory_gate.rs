@@ -372,3 +372,74 @@ fn decompile_clicks_report() {
     let Some(path) = click_sample() else { return };
     let _ = click_pass(&path, click_count(), false);
 }
+
+/// Потолок исключительного участка вытеснения ≥ 1 ГиБ L2 (MEM-2, дизайн
+/// §3.2 п. 2): под исключительным доступом salsa только отцепляет значения
+/// (`vect_db::reclaim`), освобождает их поток-утилизатор. До MEM-2 —
+/// 250–400 МБ/с прямо в вытеснении (INV-2: 2–17 с отлучки слота).
+const EVICT_EXCLUSIVE_MS: f64 = 50.0;
+
+/// Сколько L2 копить перед вытеснением.
+const EVICT_TARGET_MB: f64 = 1024.0;
+
+/// Клики без вытеснения, пока L2 не вырастет на [`EVICT_TARGET_MB`]
+/// (или функции не кончатся); затем — одно вытеснение до рабочего набора.
+/// `inline` — освобождать на месте, как до MEM-2. Возвращает (прирост МБ,
+/// кликов, мс исключительного участка, мс до освобождения всего, МБ после).
+fn evict_gigabyte(path: &Path, inline: bool) -> (f64, usize, f64, f64, f64) {
+    let (mut db, img) = open_path(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    db.set_telemetry(false);
+    db.set_decomp_working_set(INTERACTIVE_WORKING_SET);
+    let found = functions(&db, img).clone();
+    let base = private_mb();
+    let mut clicks = 0;
+    for &a in found.iter().rev() {
+        click(&db, img, a);
+        clicks += 1;
+        if clicks % 64 == 0 && private_mb() - base >= EVICT_TARGET_MB {
+            break;
+        }
+    }
+    let grown = private_mb() - base;
+    vect_db::reclaim::free_inline(inline);
+    let t = Instant::now();
+    assert!(db.try_evict_l2(), "no other handles here — eviction must not be refused");
+    let exclusive = t.elapsed().as_secs_f64() * 1000.0;
+    assert!(vect_db::reclaim::flush(std::time::Duration::from_secs(600)), "reaper stuck");
+    let freed = t.elapsed().as_secs_f64() * 1000.0;
+    vect_db::reclaim::free_inline(false);
+    let after = private_mb() - base;
+    drop(db);
+    let _ = vect_db::reclaim::flush(std::time::Duration::from_secs(600));
+    (grown, clicks, exclusive, freed, after)
+}
+
+/// MEM-2: вытеснение гигабайта L2 держит базу не дольше
+/// [`EVICT_EXCLUSIVE_MS`]; то же с освобождением на месте — строка «до».
+#[test]
+fn evicting_a_gigabyte_is_a_short_exclusive_section() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(path) = click_sample() else { return };
+    let mut rows = Vec::new();
+    for inline in [true, false] {
+        let (grown, clicks, exclusive, freed, after) = evict_gigabyte(&path, inline);
+        eprintln!(
+            "{}: {clicks} clicks without eviction, L2 +{grown:.0} MB; eviction {} — exclusive \
+             {exclusive:.1} ms, all freed after {freed:.0} ms, +{after:.0} MB left",
+            path.display(),
+            if inline { "freeing inline (before MEM-2)" } else { "deferred to the reaper" },
+        );
+        rows.push((inline, grown, exclusive));
+    }
+    let (_, grown, exclusive) = rows[1];
+    if grown < EVICT_TARGET_MB / 2.0 {
+        eprintln!("  L2 grew only {grown:.0} MB — the image is too small for the gate, skipped");
+        return;
+    }
+    assert!(
+        exclusive <= EVICT_EXCLUSIVE_MS,
+        "{}: evicting {grown:.0} MB of L2 held the database {exclusive:.1} ms (limit \
+         {EVICT_EXCLUSIVE_MS}) — values are freed inside the exclusive section",
+        path.display()
+    );
+}
