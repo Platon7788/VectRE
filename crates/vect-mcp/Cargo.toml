@@ -54,6 +54,9 @@ futures-core = "0.3"
 # MCP-1: мост `vectre-mcp --stdio` к GUI-хосту — HTTP к 127.0.0.1 (без TLS),
 # той же линии, что клиент тестов и `rmcp`.
 reqwest = { version = "0.13", default-features = false }
+# MCP-1: уведомления ФС о `.vectre` — штамп файла не читается на каждый
+# вызов (`workspace/headless/stamp_watch.rs`); та же линия, что у GUI.
+notify.workspace = true
 
 # Коммит сборки в отчёт (`vect_perf::stamp`); без замера Win32.
 [build-dependencies]

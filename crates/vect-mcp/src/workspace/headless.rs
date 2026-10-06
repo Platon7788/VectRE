@@ -38,6 +38,7 @@ use vect_project::{
 };
 
 mod project;
+mod stamp_watch;
 #[cfg(test)]
 mod tests;
 

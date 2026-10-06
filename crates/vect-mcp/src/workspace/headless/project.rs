@@ -1,6 +1,7 @@
 //! Проект `.vectre` отдельного сервера: файл на одну транзакцию, кэш
 //! overlay и seed'ов, записи в проект.
 
+use super::stamp_watch::StampWatch;
 use super::*;
 
 /// Открыть `.vectre` на запись, пока его держит другой владелец (UI):
@@ -30,6 +31,14 @@ fn stamp_of(path: &Path) -> Option<FileStamp> {
 pub(super) struct OpenProject {
     path: PathBuf,
     cache: Option<ProjectCache>,
+    /// MCP-1: уведомления ФС о файле — штамп не читается, пока тихо.
+    watch: Option<Arc<StampWatch>>,
+}
+
+impl OpenProject {
+    fn new(path: &Path, cache: Option<ProjectCache>) -> Self {
+        Self { path: path.to_path_buf(), cache, watch: StampWatch::start(path) }
+    }
 }
 
 /// Снимок таблиц проекта, сверяемый по [`FileStamp`].
@@ -116,10 +125,17 @@ impl Headless {
     /// и чтение таблиц. `Ok(None)` — проекта нет. Не прочитался (файл занят
     /// дольше паузы повторов) — старый кэш, если он есть. Блокирующий.
     fn project_cache(&self) -> Result<Option<ProjectCache>, ProjectFailure> {
-        let (path, cached) = match self.project_state().as_ref() {
+        let (path, cached, watch) = match self.project_state().as_ref() {
             None => return Ok(None),
-            Some(p) => (p.path.clone(), p.cache.clone()),
+            Some(p) => (p.path.clone(), p.cache.clone(), p.watch.clone()),
         };
+        // MCP-1: о файле ни события, сверка свежая — штамп не читаем.
+        if cached.is_some() && watch.as_ref().is_some_and(|w| w.quiet()) {
+            return Ok(cached);
+        }
+        if let Some(w) = &watch {
+            w.arm();
+        }
         let stamp = stamp_of(&path);
         if let Some(c) = &cached
             && stamp.is_some()
@@ -139,6 +155,9 @@ impl Headless {
             }
             Err(e) => match cached {
                 Some(stale) => {
+                    if let Some(w) = &watch {
+                        w.soil();
+                    }
                     tracing::warn!(project = %path.display(), %e, "using cached project tables");
                     Ok(Some(stale))
                 }
@@ -298,8 +317,7 @@ impl Headless {
             // Проверить, что это проект, — и отпустить.
             let stamp = stamp_of(path);
             let cache = ProjectCache::read(&*open_project_read(path)?, stamp)?;
-            *self.project_state() =
-                Some(OpenProject { path: path.to_path_buf(), cache: Some(cache) });
+            *self.project_state() = Some(OpenProject::new(path, Some(cache)));
         }
         self.sync_open_images()?;
         let images = self.project_cache()?.map_or(0, |c| c.images.len());
@@ -320,7 +338,7 @@ impl Headless {
             } else {
                 drop(Project::create(path)?);
             }
-            *self.project_state() = Some(OpenProject { path: path.to_path_buf(), cache: None });
+            *self.project_state() = Some(OpenProject::new(path, None));
         }
         let mut failed = Vec::new();
         for (_, slot) in self.list() {
@@ -353,3 +371,6 @@ fn guard_project_path(path: &Path) -> Result<(), ProjectFailure> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod stamp_test;
