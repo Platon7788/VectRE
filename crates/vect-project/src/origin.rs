@@ -54,6 +54,12 @@ pub fn label(origin: &str) -> &str {
     origin.strip_prefix("agent:").unwrap_or(origin)
 }
 
+/// Ответ записи с происхождением — в форму старого API без него: отказ —
+/// [`Error::Refused`], прежнее значение отбрасывается.
+pub(crate) fn as_plain(r: Result<Result<Option<String>, Refusal>, Error>) -> Result<(), Error> {
+    r?.map(drop).map_err(Error::Refused)
+}
+
 /// `seq` → (происхождение, мс, прежний владелец, его мс).
 type OpOriginRow = (&'static str, u64, Option<&'static str>, u64);
 const OP_ORIGINS: TableDefinition<u64, OpOriginRow> = TableDefinition::new("op_origins");
@@ -259,14 +265,15 @@ fn check(
 
 impl Project {
     /// Имя функции с происхождением: [`Self::rename_function`] под правилом
-    /// `edit`. Отказ — `Ok(Err(refusal))`, ничего не записано.
+    /// `edit`; прежнее имя проекта (`None` — его не было). Отказ —
+    /// `Ok(Err(refusal))`, ничего не записано.
     pub fn rename_function_by(
         &self,
         image_id: u64,
         rva: u64,
         name: &str,
         edit: &Edit<'_>,
-    ) -> Result<Result<(), Refusal>, Error> {
+    ) -> Result<Result<Option<String>, Refusal>, Error> {
         self.write_text(ItemKind::Name, image_id, rva, name.trim(), edit)
     }
 
@@ -278,7 +285,7 @@ impl Project {
         rva: u64,
         text: &str,
         edit: &Edit<'_>,
-    ) -> Result<Result<(), Refusal>, Error> {
+    ) -> Result<Result<Option<String>, Refusal>, Error> {
         self.write_text(ItemKind::Comment, image_id, rva, text.trim(), edit)
     }
 
@@ -291,7 +298,7 @@ impl Project {
         rva: u64,
         value: &str,
         edit: &Edit<'_>,
-    ) -> Result<Result<(), Refusal>, Error> {
+    ) -> Result<Result<Option<String>, Refusal>, Error> {
         let (table, op_kind) = match kind {
             ItemKind::Name => (OVERLAY, KIND_RENAME),
             ItemKind::Comment => (COMMENTS, KIND_COMMENT),
@@ -301,7 +308,7 @@ impl Project {
         require_image(&txn, image_id)?;
         let key = (image_id, rva);
         let okey = (kind.code(), image_id, rva);
-        {
+        let old = {
             let mut values = txn.open_table(table).map_err(Error::from_redb)?;
             let old = values.get(key).map_err(Error::from_redb)?.map(|v| v.value().to_owned());
             let owner = owner_in(&txn, okey)?;
@@ -322,9 +329,10 @@ impl Project {
             }
             drop((values, ops));
             record(&txn, seq, okey, edit.origin, owner.as_ref())?;
-        }
+            old
+        };
         txn.commit().map_err(Error::from_redb)?;
-        Ok(Ok(()))
+        Ok(Ok(old))
     }
 
     /// Seed «Сделать функцией» (`present`) или его снятие — с
@@ -394,6 +402,26 @@ impl Project {
                 let (origin, at_ms) = v.value();
                 out.insert((kind, k.value().2), Owner { origin: origin.to_owned(), at_ms });
             }
+        }
+        Ok(out)
+    }
+
+    /// Владельцы всех элементов проекта: `(образ, вид, rva)` → владелец.
+    /// Таблицы нет — пусто.
+    pub fn owners(&self) -> Result<std::collections::BTreeMap<(u64, ItemKind, u64), Owner>, Error> {
+        let txn = self.read()?;
+        let table = match txn.open_table(OWNERS) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(Default::default()),
+            Err(e) => return Err(Error::from_redb(e)),
+        };
+        let mut out = std::collections::BTreeMap::new();
+        for entry in table.iter().map_err(Error::from_redb)? {
+            let (k, v) = entry.map_err(Error::from_redb)?;
+            let (code, image_id, rva) = k.value();
+            let Some(kind) = ItemKind::of_code(code) else { continue };
+            let (origin, at_ms) = v.value();
+            out.insert((image_id, kind, rva), Owner { origin: origin.to_owned(), at_ms });
         }
         Ok(out)
     }

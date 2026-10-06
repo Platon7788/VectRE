@@ -88,7 +88,8 @@ fn expect_refuses_a_stale_view_with_who_set_the_current_value() {
         other => panic!("{other:?}"),
     }
     let fresh = Edit { origin: &b, expect: Some(("init", "sub_10")), over_human: false };
-    p.rename_function_by(id, 0x10, "setup", &fresh).unwrap().unwrap();
+    let old = p.rename_function_by(id, 0x10, "setup", &fresh).unwrap().unwrap();
+    assert_eq!(old.as_deref(), Some("init"), "the previous name of the project");
     assert_eq!(p.name_of(id, 0x10).unwrap().as_deref(), Some("setup"));
 }
 

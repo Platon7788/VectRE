@@ -897,7 +897,7 @@ impl Project {
     ///
     /// Образа `image_id` нет в `images` — [`Error::MissingPath`].
     pub fn set_comment(&self, image_id: u64, rva: u64, text: &str) -> Result<(), Error> {
-        self.set_comment_by(image_id, rva, text, &Edit::human())?.map_err(Error::Refused)
+        origin::as_plain(self.set_comment_by(image_id, rva, text, &Edit::human()))
     }
 
     /// Все комментарии проекта: `(image_id, rva) → text`. Нет таблицы —
@@ -1045,7 +1045,7 @@ impl Project {
     /// Образа `image_id` нет в `images` — [`Error::MissingPath`], ничего не
     /// записано (RV-H H3).
     pub fn rename_function(&self, image_id: u64, rva: u64, name: &str) -> Result<(), Error> {
-        self.rename_function_by(image_id, rva, name, &Edit::human())?.map_err(Error::Refused)
+        origin::as_plain(self.rename_function_by(image_id, rva, name, &Edit::human()))
     }
 
     /// Вся overlay-таблица: `(image_id, rva) → name`. Нет таблицы — пустая карта.
