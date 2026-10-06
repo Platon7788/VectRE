@@ -141,20 +141,43 @@ pub(super) fn handle_project_job(
             }
             Err(err) => Msg::ProjectOverlayFailed { path: project, err },
         },
-        Job::RenameFunction { project, image_id, rva, name, ticket } => {
-            let result = session.with(&project, |p| p.rename_function(image_id, rva, &name));
+        // MCP-1: происхождение — в журнал проекта. Правило «имена человека
+        // агент не перезаписывает» App проверил на UI-потоке (его вид — то,
+        // что видел пользователь); писатель только записывает.
+        Job::RenameFunction { project, image_id, rva, name, origin, ticket } => {
+            let edit = vect_project::Edit { origin: &origin, expect: None, over_human: true };
+            let result = session.with(&project, |p| {
+                p.rename_function_by(image_id, rva, &name, &edit)?
+                    .map(drop)
+                    .map_err(vect_project::Error::Refused)
+            });
             Msg::Renamed { image_id, rva, result, ticket }
         }
-        Job::SetComment { project, image_id, rva, text, ticket } => {
-            let result = session.with(&project, |p| p.set_comment(image_id, rva, &text));
+        Job::SetComment { project, image_id, rva, text, origin, ticket } => {
+            let edit = vect_project::Edit { origin: &origin, expect: None, over_human: true };
+            let result = session.with(&project, |p| {
+                p.set_comment_by(image_id, rva, &text, &edit)?
+                    .map(drop)
+                    .map_err(vect_project::Error::Refused)
+            });
             Msg::CommentSet { image_id, rva, result, ticket }
         }
-        Job::MakeFunction { project, image_id, rva, ticket } => {
+        Job::MakeFunction { project, image_id, rva, origin, ticket } => {
             // Только файл: живой слот получает seed своим заданием пула
             // (`Job::ApplySeeds`, барьер записи — модуль `seeds`), которое App
             // шлёт вместе с этим (MG-1).
-            let result = session.with(&project, |p| p.add_user_function(image_id, rva));
+            let result = session.with(&project, |p| p.add_user_function_by(image_id, rva, &origin));
             Msg::UserFunctionAdded { image_id, rva, result, ticket }
+        }
+        Job::ReadOwners { project } => {
+            let owners = session.read(&project, |p| {
+                Ok(p.owners()?.into_iter().map(|(k, o)| (k, o.origin)).collect())
+            });
+            Msg::ProjectOwners { path: project, owners }
+        }
+        Job::UndoOrigin { project, origin, ticket } => {
+            let result = session.with(&project, |p| p.undo_origin(&origin));
+            Msg::OriginUndone { ticket, result }
         }
         other => {
             // `is_project_job` и этот match описывают один список.

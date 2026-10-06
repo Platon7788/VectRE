@@ -20,6 +20,7 @@
 //! 60 с» стареет и без вызовов). Закрытая консоль сюда не заходит вовсе.
 
 mod rows;
+pub(crate) mod sessions;
 mod toolbar;
 
 use std::sync::Arc;
@@ -79,6 +80,10 @@ pub(crate) struct McpChannel<'a> {
     pub(crate) host: Option<std::net::SocketAddr>,
     /// `agent_writes`, `journal_args` — выключатели канала.
     pub(crate) settings: &'a mut McpSettings,
+    /// MCP-1: учёт сессий хоста.
+    pub(crate) sessions: Option<vect_mcp::sessions::SessionsSnapshot>,
+    /// MCP-1: нажато «Отменить всё агента» — подпись агента.
+    pub(crate) undo_agent: Option<String>,
 }
 
 impl McpChannel<'_> {
@@ -268,7 +273,7 @@ impl McpConsoleState {
     /// TSV показанных строк (с заголовком).
     pub(crate) fn export_tsv(&self) -> String {
         let mut out = String::from(
-            "time\tordinal\tseq\tkind\ttool\timage\toutcome\twall_ms\tqueued_ms\tbytes\twrite\targs\terror\tbefore\tafter\tperf\n",
+            "time\tordinal\tseq\tkind\ttool\timage\toutcome\twall_ms\tqueued_ms\tbytes\twrite\targs\terror\tbefore\tafter\tperf\twho\n",
         );
         for row in &self.rows {
             let r = &row.rec;
@@ -291,6 +296,7 @@ impl McpConsoleState {
                 before.to_owned(),
                 after.to_owned(),
                 r.perf.join(" | "),
+                r.origin.clone(),
             ];
             let line: Vec<String> = fields.iter().map(|f| tsv_field(f)).collect();
             out.push_str(&line.join("\t"));
@@ -342,6 +348,15 @@ pub(crate) fn show(
         // Колонка «за 60 с» стареет и без вызовов.
         ui.ctx().request_repaint_after(METRICS_EVERY);
     }
+    // MCP-1: кто подключён и чьи правки — сессии и агенты.
+    egui::CollapsingHeader::new(locale.t(Key::ConsoleMcpSessions))
+        .id_salt("vect_console_mcp_sessions")
+        .show(ui, |ui| {
+            let (_, records) = ch.journal.snapshot();
+            let agents = sessions::agents_of(&records);
+            sessions::panel(ui, tokens, ch.sessions.as_ref(), &agents, &mut ch.undo_agent, locale);
+            ui.ctx().request_repaint_after(METRICS_EVERY);
+        });
 
     if state.rows.is_empty() {
         empty(ui, tokens, ch.host.is_some(), locale);

@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{HANG, call, connect, text};
+use common::{HANG, call, connect_as, text};
 use serde_json::json;
 use vect_ui::harness::GuiHarness;
 
@@ -37,6 +37,8 @@ const AGENTS: usize = 8;
 const CALLS: usize = 1000;
 const GOTOS: usize = 1000;
 const TOOLS: [&str; 4] = ["decompile", "disasm", "xrefs", "functions"];
+/// Имя агента, за которым следует пользователь в `goto`.
+const LOADER: &str = "loader";
 
 fn image() -> PathBuf {
     std::env::var_os("VECTRE_LOAD_IMAGE")
@@ -178,13 +180,15 @@ async fn child(mode: &str) {
     let h = GuiHarness::start();
     let url = tokio::task::block_in_place(|| h.url()).expect("the host listens");
     let token = h.token();
-    let client = connect(&url, token.as_deref()).await;
+    // MCP-1: агент с именем — `goto` идёт за ним (следование), иначе
+    // `gui_goto` только предлагает и вид не двигается.
+    let client = connect_as(&url, token.as_deref(), LOADER).await;
     h.open(&path);
     let tab = tokio::task::block_in_place(|| h.wait_tab(&path, HANG)).expect("discovery");
     let images = call(&client, "images", json!({})).await;
     let image = images.structured_content.unwrap()["images"][0]["image"]
         .as_str()
-        .expect("the tab as imgN")
+        .expect("the tab id")
         .to_owned();
     let mut addrs = Vec::new();
     let mut cursor = serde_json::Value::Null;
@@ -216,8 +220,8 @@ async fn agents(
     tab: u64,
 ) {
     let mut clients = Vec::new();
-    for _ in 0..AGENTS {
-        clients.push(Arc::new(connect(url, token).await));
+    for i in 0..AGENTS {
+        clients.push(Arc::new(connect_as(url, token, &format!("agent-{i}")).await));
     }
     let addrs: Arc<[u64]> = Arc::from(addrs);
     let (l0, p0) = (live_bytes(), private_bytes());
@@ -336,6 +340,8 @@ async fn goto(
             h.set_memory_pressure(Some(vect_perf::governor::Pressure::Shrink));
         });
     }
+    // MCP-1: пользователь следует за агентом — `gui_goto` двигает вид.
+    tokio::task::block_in_place(|| h.follow(&format!("agent:{LOADER}"), true));
     let step = (addrs.len() / GOTOS).max(1);
     let (l0, p0) = (live_bytes(), private_bytes());
     let peaks = Peaks::start();

@@ -245,7 +245,60 @@ keys! {
     McpStatusStopping => ("останавливается…", "stopping…"),
     McpHostFailed => ("MCP в GUI не запущен: {err}", "MCP in the GUI did not start: {err}"),
     // MG-5: тост `gui_message` — простой текст агента с пометкой.
-    McpAgentMessage => ("Агент: {text}", "Agent: {text}"),
+    McpAgentMessage => ("Агент {agent}: {text}", "Agent {agent}: {text}"),
+    // MCP-1: полоса агента (модель внимания), происхождение, подключение.
+    AgentSuggests => ("Агент {agent} предлагает: {label}", "Agent {agent} suggests: {label}"),
+    AgentGo => ("Перейти", "Go"),
+    AgentFollow => ("Следовать", "Follow"),
+    AgentDismiss => ("Скрыть", "Dismiss"),
+    AgentsChip => ("Агенты", "Agents"),
+    AgentsChipFollowing => ("Следую: {agent}", "Following: {agent}"),
+    AgentsPanelTitle => ("Агенты MCP", "MCP agents"),
+    AgentsPanelNone => (
+        "Агенты ещё не обращались к GUI.",
+        "No agent has called the GUI yet.",
+    ),
+    AgentsPanelHint => (
+        "«Следовать» — переходы агента двигают ваш вид; любой ваш переход это снимает. Иначе переход агента — предложение: метка у строки, бейдж вкладки, «Перейти».",
+        "«Follow» — the agent's moves move your view; any move of yours turns it off. Otherwise an agent's move is a suggestion: a marker at the line, a tab badge, «Go».",
+    ),
+    AgentsPanelCalls => ("{n} вызовов, последний {ago} назад", "{n} calls, the last {ago} ago"),
+    AgentUndoAll => ("Отменить всё агента", "Undo all of the agent"),
+    McpUndoneAgent => (
+        "Отменено правок агента {agent}: {n}; пропущено (позже менял другой): {skipped}",
+        "Reverted edits of agent {agent}: {n}; skipped (changed later by someone else): {skipped}",
+    ),
+    AgentBadgeTip => ("Агенты на этой вкладке:", "Agents on this tab:"),
+    SettingsMcpOverHuman => (
+        "Агенты могут менять мои имена и комментарии",
+        "Agents may change my names and comments",
+    ),
+    SettingsMcpOverHumanHint => (
+        "Выкл. — запись агента поверх имени или комментария, поставленного вами, отказывается (human_owned), агент видит, чьё это.",
+        "Off — an agent's write over a name or comment you set is refused (human_owned), and the agent sees whose it is.",
+    ),
+    SettingsMcpConnectTitle => ("Подключить агента", "Connect an agent"),
+    SettingsMcpConnectHint => (
+        "Одна регистрация на оба случая: vectre-mcp --stdio сам присоединяется к этому GUI, когда «MCP в GUI» включён, и работает отдельным сервером, когда GUI нет.",
+        "One registration for both cases: vectre-mcp --stdio attaches to this GUI when «MCP in the GUI» is on, and serves on its own when there is no GUI.",
+    ),
+    SettingsMcpAgentName => ("Имя агента", "Agent name"),
+    SettingsMcpCopyStdio => ("Копировать команду Claude Code (stdio)", "Copy the Claude Code command (stdio)"),
+    SettingsMcpCreateKeyButton => ("Создать ключ HTTP и скопировать команду", "Create an HTTP key and copy the command"),
+    SettingsMcpKeyShown => (
+        "Ключ «{name}» создан; секрет показан один раз, команда — в буфере обмена:",
+        "Key «{name}» created; the secret is shown once, the command is on the clipboard:",
+    ),
+    SettingsMcpKeys => ("Ключи агентов", "Agent keys"),
+    SettingsMcpKeyRemove => ("Удалить", "Remove"),
+    SettingsMcpNoKeys => ("Ключей нет.", "No keys."),
+    SettingsMcpCheck => ("Проверить подключение", "Check the connection"),
+    SettingsMcpNoBridge => (
+        "vectre-mcp не найден рядом с vect-ui — команда HTTP с ключом.",
+        "vectre-mcp is not next to vect-ui — use the HTTP command with a key.",
+    ),
+    ConsoleMcpSessions => ("Сессии и агенты", "Sessions and agents"),
+    ConsoleMcpWho => ("Кто", "Who"),
     /// MG-6: канал «MCP» консоли и точка статус-бара.
     ConsoleChannelLog => ("Журнал", "Log"),
     ConsoleChannelMcp => ("MCP", "MCP"),

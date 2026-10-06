@@ -115,7 +115,10 @@ impl App {
     ) {
         match (image, key) {
             (Some(image), Some(key)) => {
-                self.agent.tabs.insert(image_id, AgentTab { image, key });
+                let new = self.agent.tabs.insert(image_id, AgentTab { image, key }).is_none();
+                if new {
+                    self.note_tab_opened(image_id);
+                }
             }
             _ => {
                 self.agent.tabs.remove(&image_id);
@@ -183,7 +186,7 @@ impl App {
                 highlighted: highlighted[..highlighted.len().min(MAX_HIGHLIGHT)].to_vec(),
             }
         });
-        CtxKey { project, tabs, current }
+        CtxKey { project, tabs, current, following: self.agent.lane.following.clone() }
     }
 
     /// Опубликовать контекст и overlay вкладок проекта, если что-то
@@ -238,6 +241,7 @@ impl App {
             project,
             tabs,
             current: key.current.clone(),
+            following: key.following.clone(),
             ..GuiContext::default()
         });
         self.agent.last_key = Some(key);

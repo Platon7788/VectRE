@@ -77,6 +77,7 @@ pub(crate) use chunk::doc_sections;
 #[cfg(test)]
 pub(crate) use chunk_probe::ChunkProbe;
 pub(crate) use opened::open_job_image;
+pub(crate) use protocol::OwnerKey;
 pub use protocol::{Job, Msg, ProjectFileOp};
 #[cfg(test)]
 pub use queue::{JobPriority, job_priority};

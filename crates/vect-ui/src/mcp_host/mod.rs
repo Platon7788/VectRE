@@ -50,11 +50,27 @@ const IO_THREADS: usize = 2;
 pub(crate) const GRACE: Duration = Duration::from_secs(2);
 
 /// Что запускать: порт на `127.0.0.1` (`0` — любой свободный, тесты) и
-/// токен (`None` — явное «без токена»).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// токен (`None` — явное «без токена»). MCP-1: ключи агентов из
+/// `credentials.json` (путь — `None` у харнесса: файлы пользователя тесты
+/// не трогают), ключ моста `vectre-mcp --stdio` (новый на каждый запуск,
+/// в файле обнаружения) и учёт сессий — общий с консолью.
+#[derive(Debug, Clone)]
 pub(crate) struct HostConfig {
     pub(crate) port: u16,
     pub(crate) token: Option<String>,
+    pub(crate) credentials: Option<std::path::PathBuf>,
+    pub(crate) bridge_key: Option<String>,
+    pub(crate) sessions: Arc<vect_mcp::sessions::SessionBook>,
+}
+
+impl PartialEq for HostConfig {
+    /// Перезапуск нужен при смене порта, токена или файла ключей; ключ
+    /// моста и учёт — не повод.
+    fn eq(&self, other: &Self) -> bool {
+        self.port == other.port
+            && self.token == other.token
+            && self.credentials == other.credentials
+    }
 }
 
 /// Состояние хоста для UI.
@@ -256,12 +272,36 @@ fn start(cfg: &HostConfig, link: Arc<UiLink>, journal: Arc<McpJournal>) -> Resul
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let server_stop = CancellationToken::new();
     let ws = Arc::new(Workspace::gui(Arc::clone(&link) as Arc<dyn vect_mcp::GuiLink>));
+    let keys =
+        cfg.credentials.as_deref().map(|p| Arc::new(vect_mcp::credentials::Credentials::load(p)));
+    let door = match (&cfg.token, keys.as_ref().is_some_and(|k| !k.is_empty())) {
+        (Some(_), true) => "token+keys",
+        (Some(_), false) => "token",
+        (None, _) => "no-token",
+    };
+    let host = vect_mcp::HostInfo {
+        listen: Some(addr),
+        door,
+        discovery: None,
+        sessions: Some(Arc::clone(&cfg.sessions)),
+        ..vect_mcp::HostInfo::default()
+    };
     let server = VectServer::new(ws)
         .with_shutdown_token(server_stop.child_token())
-        .with_journal(Arc::new(journal::JournalSink(journal)));
+        .with_journal(Arc::new(journal::JournalSink(journal)))
+        .with_host_info(host);
+    // «Без токена» (явная настройка) — дверь открыта всем, ключи не нужны.
+    let open = cfg.token.is_none();
     let app = vect_mcp::router(
         server.clone(),
-        HttpConfig { token: cfg.token.clone(), port: addr.port() },
+        HttpConfig {
+            token: cfg.token.clone(),
+            port: addr.port(),
+            keys: if open { None } else { keys },
+            bridge_key: if open { None } else { cfg.bridge_key.clone() },
+            sessions: Some(Arc::clone(&cfg.sessions)),
+            ..Default::default()
+        },
     );
     let accept_stop = CancellationToken::new();
     let serve = runtime.spawn({

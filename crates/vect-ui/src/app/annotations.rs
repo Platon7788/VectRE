@@ -1,5 +1,8 @@
 //! Правки пользователя: переименование, комментарии, «Сделать функцией», карта имён.
 
+use vect_project::ItemKind;
+
+use super::agent::Edit;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -71,7 +74,8 @@ impl App {
             self.toasts.push_info(loc.t(Key::MakeFunctionNotCode));
             return;
         }
-        let _ = self.write_user_function(project, image_id, addr, false);
+        let _ =
+            self.write_user_function(project, image_id, addr, false, vect_project::origin::HUMAN);
     }
 
     /// Запись «Сделать функцией» — общий путь пользователя (P) и агента
@@ -88,10 +92,25 @@ impl App {
         image_id: u64,
         addr: u64,
         always: bool,
+        origin: &str,
     ) -> Option<(u64, Option<u64>)> {
         let base = self.view.image_base(image_id)?;
         let rva = crate::view::rva_of(addr, base);
         let row_added = self.view.add_user_function_row(image_id, addr);
+        if row_added || always {
+            // MCP-1: кто, кольцо изменений, полоса агента.
+            self.note_edit(
+                Edit {
+                    image_id,
+                    kind: ItemKind::Seed,
+                    rva,
+                    addr,
+                    old: String::new(),
+                    new: String::new(),
+                },
+                origin,
+            );
+        }
         if row_added {
             // Новое имя `sub_ADDR`: листинг (и вызовы этого адреса в других
             // чанках) пересобирается; чанк под адресом просится сразу (UI-V-10).
@@ -102,7 +121,13 @@ impl App {
             return None;
         }
         let ticket = self.next_ticket();
-        self.send_job(Job::MakeFunction { project, image_id, rva, ticket });
+        self.send_job(Job::MakeFunction {
+            project,
+            image_id,
+            rva,
+            origin: origin.to_owned(),
+            ticket,
+        });
         // MG-1: и живому слоту — без переоткрытия образа (барьер записи пула;
         // discovery идёт — seed ждёт её конца).
         self.project_seeds.entry(image_id).or_default().insert(rva);
@@ -141,7 +166,7 @@ impl App {
         if self.view.row_index(image_id, rva).is_none() {
             return;
         }
-        let _ = self.write_rename(image_id, rva, name);
+        let _ = self.write_rename(image_id, rva, name, vect_project::origin::HUMAN);
     }
 
     /// Запись имени функции — общий путь пользователя (F2, `N`) и агента
@@ -149,18 +174,29 @@ impl App {
     /// писателю с номером правки (его и возвращает), scratch — только в
     /// сессии. Пустое `name` снимает overlay (агент; у пользователя пустое
     /// имя не доходит). Строки может ещё не быть — overlay ляжет на неё.
-    pub(crate) fn write_rename(&mut self, image_id: u64, rva: u64, name: String) -> Option<u64> {
+    pub(crate) fn write_rename(
+        &mut self,
+        image_id: u64,
+        rva: u64,
+        name: String,
+        origin: &str,
+    ) -> Option<u64> {
         let name = name.trim().to_owned();
+        let addr = self.view.image_base(image_id).map_or(rva, |b| crate::view::va_of(rva, b));
+        let old = self.shown_function_name(image_id, rva, addr);
         // Имя сменилось — версия имён образа выросла (снимки, перекрёстки, C
         // перепечатываются), чанки листинга пересобираются.
         if self.view.set_function_name(image_id, rva, &name) {
             self.names_changed(image_id);
         }
+        let new = self.shown_function_name(image_id, rva, addr);
+        self.note_edit(Edit { image_id, kind: ItemKind::Name, rva, addr, old, new }, origin);
         match self.annotation_project(image_id) {
             Some(project) => {
                 let ticket = self.next_ticket();
                 self.unacked_renames.push(Unacked { ticket, image_id, rva, text: name.clone() });
-                self.send_job(Job::RenameFunction { project, image_id, rva, name, ticket });
+                let origin = origin.to_owned();
+                self.send_job(Job::RenameFunction { project, image_id, rva, name, origin, ticket });
                 Some(ticket)
             }
             None => {
@@ -182,8 +218,15 @@ impl App {
         addr: u64,
         text: &str,
         always: bool,
+        origin: &str,
     ) -> Option<u64> {
         let text = text.trim().to_owned();
+        let old = self.view.comment(image_id, addr).unwrap_or_default().to_owned();
+        if old != text || always {
+            let rva = self.view.image_base(image_id).map_or(addr, |b| crate::view::rva_of(addr, b));
+            let new = text.clone();
+            self.note_edit(Edit { image_id, kind: ItemKind::Comment, rva, addr, old, new }, origin);
+        }
         if self.view.set_comment(image_id, addr, &text) {
             // Комментарий применён in-memory; в чанке документа — тоже, с
             // немедленным бампом `version()`, иначе кэш строк виджета покажет
@@ -202,7 +245,8 @@ impl App {
         let rva = crate::view::rva_of(addr, base);
         let ticket = self.next_ticket();
         self.unacked_comments.push(Unacked { ticket, image_id, rva, text: text.clone() });
-        self.send_job(Job::SetComment { project, image_id, rva, text, ticket });
+        let origin = origin.to_owned();
+        self.send_job(Job::SetComment { project, image_id, rva, text, origin, ticket });
         Some(ticket)
     }
 

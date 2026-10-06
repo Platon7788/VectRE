@@ -121,6 +121,7 @@ fn a_moved_sample_keeps_its_names_comments_and_seeds() {
             image_id: id,
             rva: 0x10,
             name: "named".into(),
+            origin: "human".into(),
             ticket: 1,
         },
         Job::SetComment {
@@ -128,9 +129,16 @@ fn a_moved_sample_keeps_its_names_comments_and_seeds() {
             image_id: id,
             rva: 0x20,
             text: "note".into(),
+            origin: "human".into(),
             ticket: 2,
         },
-        Job::MakeFunction { project: a.clone(), image_id: id, rva: 0x30, ticket: 3 },
+        Job::MakeFunction {
+            project: a.clone(),
+            image_id: id,
+            rva: 0x30,
+            origin: "human".into(),
+            ticket: 3,
+        },
     ] {
         worker.send(job);
         let _ = recv_reply(&worker).expect("annotation reply");

@@ -81,6 +81,9 @@ impl App {
             status: self.agent.status(),
             show_token: self.agent.show_token,
             restart: false,
+            connect: std::mem::take(&mut self.agent.connect),
+            credentials: self.agent.credentials.clone(),
+            discovery: self.agent.discovery.clone(),
         };
         tool_window("vect_settings_window_v1", title, ICON_SETTINGS, &mut self.settings_open, spec)
             .show(&ctx, |ui| {
@@ -93,6 +96,7 @@ impl App {
                 );
             });
         self.agent.show_token = mcp.show_token;
+        self.agent.connect = mcp.connect;
         if mcp.restart {
             self.agent.request_restart();
         }
@@ -123,11 +127,14 @@ impl App {
             _ => None,
         };
         let mut changed = false;
+        let undo: Option<String>;
         {
             let mut mcp = crate::console_mcp::McpChannel {
                 journal: &self.agent.journal,
                 host,
                 settings: &mut self.settings.mcp,
+                sessions: host.map(|_| self.agent.sessions.snapshot()),
+                undo_agent: None,
             };
             let state = &mut self.console_state;
             tool_window(
@@ -140,6 +147,11 @@ impl App {
             .show(&ctx, |ui| {
                 changed = crate::console::show(ui, tokens, state, locale, Some(&mut mcp));
             });
+            undo = mcp.undo_agent.take();
+        }
+        // MCP-1: «Отменить всё агента» — писателю проекта.
+        if let Some(agent) = undo {
+            self.undo_agent(vect_project::origin::agent(&agent), None);
         }
         if !self.console_open {
             self.agent.journal.wake_on_record(false);
@@ -261,7 +273,7 @@ impl App {
         if let Some(c) = ev.comment_edited
             && let Some(addr) = c.address
         {
-            let _ = self.apply_comment(image_id, addr, &c.text, false);
+            let _ = self.apply_comment(image_id, addr, &c.text, false, vect_project::origin::HUMAN);
         }
         if let Some(t) = ev.follow_failed {
             self.follow_from_c(image_id, crate::listing_pane::link_addr(t));

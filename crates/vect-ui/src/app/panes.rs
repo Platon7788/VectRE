@@ -111,6 +111,7 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                                 xrefs: self.xrefs.unwrap_or(&empty),
                                 data_names: self.data_names,
                                 agent_marks: self.agent_marks,
+                                lane: self.lane,
                             };
                             self.listing_out = Some(crate::listing_pane::show(
                                 ui,

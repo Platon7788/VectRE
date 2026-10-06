@@ -208,6 +208,8 @@ pub enum Job {
         image_id: u64,
         rva: u64,
         name: String,
+        /// MCP-1: кто пишет (`human` или `agent:<имя>`) — в журнал проекта.
+        origin: String,
         /// Номер правки у App (RV-H H3): эхо в `Msg::Renamed` снимает
         /// ровно её страж «не подтверждено», а не первую похожую правку
         /// (и не правку другого проекта с тем же `(image_id, rva)`).
@@ -222,6 +224,8 @@ pub enum Job {
         image_id: u64,
         rva: u64,
         text: String,
+        /// MCP-1: см. `RenameFunction::origin`.
+        origin: String,
         /// См. `RenameFunction::ticket`.
         ticket: u64,
     },
@@ -235,7 +239,22 @@ pub enum Job {
         project: PathBuf,
         image_id: u64,
         rva: u64,
+        /// MCP-1: см. `RenameFunction::origin`.
+        origin: String,
         /// См. `RenameFunction::ticket` (MG-4: ответ агенту — по нему).
+        ticket: u64,
+    },
+    /// MCP-1: владельцы имён и комментариев проекта (кто поставил) —
+    /// защита имён человека от перезаписи агентом. Ответ —
+    /// `Msg::ProjectOwners`.
+    ReadOwners {
+        project: PathBuf,
+    },
+    /// MCP-1: отменить все правки происхождения `origin` (пропуская позже
+    /// изменённые другим). Ответ — `Msg::OriginUndone`.
+    UndoOrigin {
+        project: PathBuf,
+        origin: String,
         ticket: u64,
     },
     /// MG-1: seed'ы «Сделать функцией» образа — **всё множество** (ключи
@@ -330,6 +349,9 @@ pub enum ProjectFileOp {
         unreadable_ok: bool,
     },
 }
+
+/// MCP-1: элемент с владельцем: `(образ, вид, rva)`.
+pub(crate) type OwnerKey = (u64, vect_project::ItemKind, u64);
 
 pub enum Msg {
     OpenedProject {
@@ -628,6 +650,17 @@ pub enum Msg {
         result: Result<bool, String>,
         /// Эхо `Job::MakeFunction::ticket`.
         ticket: u64,
+    },
+    /// MCP-1: ответ на [`Job::ReadOwners`]: `(образ, вид, rva)` →
+    /// происхождение.
+    ProjectOwners {
+        path: PathBuf,
+        owners: Result<Vec<(OwnerKey, String)>, String>,
+    },
+    /// MCP-1: ответ на [`Job::UndoOrigin`].
+    OriginUndone {
+        ticket: u64,
+        result: Result<vect_project::UndoReport, String>,
     },
     /// MG-1: ответ на [`Job::ApplySeeds`].
     SeedsApplied {

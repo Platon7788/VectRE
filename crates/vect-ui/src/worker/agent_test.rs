@@ -201,12 +201,13 @@ fn fixture(threads: usize, name: &str, epoch: u64) -> Option<Fixture> {
         }
     }
     let image = worker.with_slot(IMAGE, |db, img| Arc::clone(img.parsed(db))).expect("slot");
-    let (bridge, _rx) = Bridge::new(Arc::new(|| {}));
+    let (bridge, _rx) = Bridge::new(Arc::new(|| {}), Arc::default());
     let tab = TabRef { gui_id: IMAGE, epoch };
     bridge.ctx.publish(GuiContext {
         version: 0,
         view_version: 0,
         project: None,
+        following: Vec::new(),
         tabs: vec![TabInfo {
             tab,
             path: vect_project::canonical_path(&path).unwrap_or(path),
@@ -354,7 +355,7 @@ fn closing_the_tab_answers_closed_to_running_and_queued_agent_reads() {
     }
     let t0 = Instant::now();
     fx.worker.send_tagged(fx.tab.epoch, Job::CloseImage { image_id: IMAGE });
-    let closed = ReadError::Closed("img1".into());
+    let closed = ReadError::Closed("calls-x64-O2.exe".into());
     assert_eq!(rt.block_on(running).unwrap(), Err(closed.clone()));
     assert_eq!(rt.block_on(queued).unwrap(), Err(closed.clone()));
     println!("MG-3: a closed tab answered its agent reads in {:?}", t0.elapsed());

@@ -127,15 +127,23 @@ impl App {
         let mcp = matches!(self.agent.status(), HostStatus::Running { .. })
             .then(|| self.agent.journal.last_minute());
         let mut open_mcp = false;
+        // MCP-1: «Агенты» — следование и отмена по агенту, пока хост слушает.
+        let agents = mcp.and_then(|_| self.agents_chip());
+        let mut toggle_agents = false;
         StatusBar {
             version: status_bar::crate_version(),
             status_text: (!status_line.is_empty()).then_some(status_line.as_str()),
             console_open: &mut self.console_open,
             mcp,
             open_mcp: &mut open_mcp,
+            agents: agents.as_deref(),
+            toggle_agents: &mut toggle_agents,
             locale,
         }
         .show(ui, tokens);
+        if toggle_agents {
+            self.agent.lane.panel_open = !self.agent.lane.panel_open;
+        }
         if open_mcp {
             self.console_open = true;
             self.console_state.mcp_channel = true;
@@ -186,6 +194,7 @@ impl App {
         {
             let ctx = ui.ctx().clone();
             self.toasts.show(&ctx, tokens);
+            self.show_agent_lane(&ctx, tokens);
             if let Some((kind, choice)) = confirm::show(&ctx, &mut self.confirm, locale) {
                 match (kind, choice) {
                     (ConfirmKind::ExitApp, ConfirmChoice::Confirm) => {
@@ -517,6 +526,8 @@ impl App {
         // структуры разделяются одним split-borrow, компилятор проверит
         // непересечение.
         let va_bits = self.va_bits() as u8;
+        // MCP-1: полоса агента текущей вкладки на этот кадр.
+        let lane = image_id.map(|id| self.lane_marks(id));
         let (listing, cfg_graph, cfg_config, cfg_graph_cache) = match image_id {
             Some(id) => {
                 let t = self.tables.entry(id).or_default();
@@ -542,6 +553,7 @@ impl App {
             xrefs: image_id.and_then(|id| self.xrefs.get(&id)),
             data_names: image_id.and_then(|id| self.view.data_names_of(id)),
             agent_marks: image_id.and_then(|id| self.view.agent_highlight(id)),
+            lane: lane.as_ref(),
             listing,
             cfg_graph,
             cfg_config,

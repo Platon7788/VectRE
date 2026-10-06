@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use vect_mcp::journal::WriteChange;
 use vect_mcp::{AgentReply, TabGone, TabRef};
+use vect_project::ItemKind;
 
 use super::{AgentWrite, App, PendingWrite, WRITES_PAUSED};
 use crate::mcp_host::Envelope;
@@ -46,26 +47,48 @@ impl App {
         };
         let key = vect_project::input_annotation_key(write.addr(), base, kind);
         let va = vect_project::annotation_va(key, base);
+        let origin = write.origin().to_owned();
+        // MCP-1: имена и комментарии человека агент не перезаписывает,
+        // `expect` — то, что агент видел; судит вид пользователя.
+        let refusal = match &write {
+            AgentWrite::Rename { expect, .. } => {
+                let shown = self.shown_function_name(image_id, key, va);
+                let has = self.view.overlay_name(image_id, key).is_some_and(|n| !n.is_empty());
+                let item = (image_id, ItemKind::Name, key);
+                self.agent_edit_refusal(item, &shown, has, &origin, expect.as_deref())
+            }
+            AgentWrite::Comment { expect, .. } => {
+                let shown = self.view.comment(image_id, va).unwrap_or_default().to_owned();
+                let has = !shown.is_empty();
+                let item = (image_id, ItemKind::Comment, key);
+                self.agent_edit_refusal(item, &shown, has, &origin, expect.as_deref())
+            }
+            AgentWrite::MakeFunction { .. } => None,
+        };
+        if let Some(text) = refusal {
+            self.agent.ready.push((env, AgentReply::Refused(text)));
+            return;
+        }
         // MG-6: прежнее значение — как его видел пользователь в момент записи,
         // новое — как вид показывает после неё.
         let mut change = None;
         let ticket = match write {
             AgentWrite::Rename { name, .. } => {
                 let before = self.shown_function_name(image_id, key, va);
-                let ticket = self.write_rename(image_id, key, name);
+                let ticket = self.write_rename(image_id, key, name, &origin);
                 let after = self.shown_function_name(image_id, key, va);
                 change = Some(WriteChange::new(&before, &after));
                 ticket.map(|t| (t, None))
             }
             AgentWrite::Comment { text, .. } => {
                 let before = self.view.comment(image_id, va).unwrap_or_default().to_owned();
-                let ticket = self.apply_comment(image_id, va, &text, true);
+                let ticket = self.apply_comment(image_id, va, &text, true, &origin);
                 let after = self.view.comment(image_id, va).unwrap_or_default();
                 change = Some(WriteChange::new(&before, after));
                 ticket.map(|t| (t, None))
             }
             AgentWrite::MakeFunction { .. } => self
-                .write_user_function(project, image_id, va, true)
+                .write_user_function(project, image_id, va, true, &origin)
                 .map(|(t, rev)| (t, rev.map(|rev| (image_id, rev)))),
         };
         match ticket {
@@ -79,16 +102,6 @@ impl App {
                 AgentReply::Failed("the GUI could not write this: the tab is not ready".to_owned()),
             )),
         }
-    }
-
-    /// Имя функции `rva` образа, как его показывает вид: строка Функций,
-    /// без строки — overlay, без него — пусто.
-    fn shown_function_name(&self, image_id: u64, rva: u64, va: u64) -> String {
-        self.view
-            .row_at_addr(image_id, va)
-            .map(|r| r.name.clone())
-            .or_else(|| self.view.overlay_name(image_id, rva).map(str::to_owned))
-            .unwrap_or_default()
     }
 
     /// Вкладка записи агента: открыта той же эпохой, со слотом, в проекте

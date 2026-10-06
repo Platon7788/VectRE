@@ -101,7 +101,11 @@ async fn start(fx: &Fixture) -> (GuiHarness, Client) {
     });
     let client = connect(&url, h.token().as_deref()).await;
     let images = call(&client, "images", json!({})).await;
-    assert!(text(&images).starts_with(fx.sample.file_name().unwrap().to_str().unwrap()), "{}", text(&images));
+    assert!(
+        text(&images).starts_with(fx.sample.file_name().unwrap().to_str().unwrap()),
+        "{}",
+        text(&images)
+    );
     (h, client)
 }
 
@@ -261,6 +265,14 @@ async fn user_and_peer_edits_reach_the_agent_and_undo_takes_back_an_agent_write(
         assert!(h.wait_row(id, entry, Some("peer_entry"), HANG), "the peer's name in the rows");
     });
     assert!(listed(&c).await.contains("peer_entry"), "and in the agent's next call");
+
+    // MCP-1: имя внешнего писателя без происхождения — человека: агент его
+    // не перезаписывает, пока пользователь не разрешил.
+    let got =
+        call(&c, "rename", json!({ "image": "img1", "addr": entry, "name": "agent_entry" })).await;
+    assert_eq!(got.is_error, Some(true));
+    assert!(text(&got).starts_with("human_owned: the name \"peer_entry\""), "{}", text(&got));
+    block(|| h.set_agents_may_overwrite_human(true));
 
     // Запись агента — в журнале проекта: `undo` (здесь — внешним писателем,
     // как `vectre project undo`) снимает её, GUI и агент видят прежнее.
@@ -437,7 +449,13 @@ async fn closed_tabs_and_project_changes_answer_pending_and_late_writes_cleanly(
     let entry = entry(&c).await;
     let key = entry - fx.base;
     let tab = block(|| h.tab_ref(id)).expect("the tab's epoch");
-    let rename = |name: &str| AgentCmd::Rename { tab, addr: entry, name: name.to_owned() };
+    let rename = |name: &str| AgentCmd::Rename {
+        tab,
+        addr: entry,
+        name: name.to_owned(),
+        origin: "agent:test".into(),
+        expect: None,
+    };
 
     // Ушла писателю, вкладку тут же закрыли — ответ «записано», в файле.
     let rx = block(|| {
@@ -468,7 +486,13 @@ async fn closed_tabs_and_project_changes_answer_pending_and_late_writes_cleanly(
         vect_project::Project::create(&other).expect("another project");
         (tab, other)
     });
-    let rename = |name: &str| AgentCmd::Rename { tab, addr: entry, name: name.to_owned() };
+    let rename = |name: &str| AgentCmd::Rename {
+        tab,
+        addr: entry,
+        name: name.to_owned(),
+        origin: "agent:test".into(),
+        expect: None,
+    };
     let rx = block(|| {
         let rx = h.inject(rename("before_switch"));
         h.open(&other);

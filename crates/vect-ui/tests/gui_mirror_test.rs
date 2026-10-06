@@ -113,7 +113,7 @@ async fn the_gui_host_answers_the_corpus_mirror_like_vectre_mcp() {
     let (harness, _headless, gui, probes) = mirror(&paths).await;
     // Агент открыл — вкладки GUI; закрыть образ агентом — вкладка остаётся.
     let closed = call(&gui, "close", json!({ "image": probes[0].image })).await;
-    assert_eq!(text(&closed), format!("closed {}", probes[0].image));
+    assert_eq!(text(&closed), format!("closed {}: {}", probes[0].image, probes[0].path));
     let tab = tokio::task::block_in_place(|| harness.tab(Path::new(&probes[0].path)));
     assert!(tab.is_some_and(|t| t.slot), "the user's tab stays after the agent's `close`");
     drop(gui);

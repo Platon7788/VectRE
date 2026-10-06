@@ -738,6 +738,8 @@ struct PaneBehavior<'a> {
     data_names: Option<&'a crate::listing_source::DataNames>,
     /// MG-5: подсветка агента текущей вкладки — отметки в поле листинга.
     agent_marks: Option<&'a std::collections::BTreeSet<u64>>,
+    /// MCP-1: полоса агента текущей вкладки — предложения, мигание, подсказки.
+    lane: Option<&'a crate::listing_source::LaneMarks>,
     listing: Option<&'a mut egui_listing::ListingState>,
     /// Состояние `egui-graph` панели CFG — своё у образа. Flow-xrefs
     /// живут в отдельном tool-окне и берут своё состояние прямо из
@@ -771,6 +773,7 @@ mod panes_test;
 
 mod aa_start;
 mod agent;
+pub(crate) use agent::color_of;
 mod annotations;
 mod autoanalyze;
 mod diagnostics;

@@ -94,6 +94,20 @@ pub(crate) struct DocSource<'a> {
     /// MG-5: подсветка агента вкладки (`gui_highlight`) — отметка в поле
     /// строк кода и данных с этими адресами; `None` — подсветки нет.
     pub agent_marks: Option<&'a BTreeSet<u64>>,
+    /// MCP-1: полоса агента вкладки — предложения, мигание изменённых
+    /// агентом строк, подсказки «кто и когда»; `None` — ничего.
+    pub lane: Option<&'a LaneMarks>,
+}
+
+/// MCP-1: что полоса агента рисует в листинге вкладки на этот кадр.
+#[derive(Debug, Default)]
+pub(crate) struct LaneMarks {
+    /// Изменённые агентом строки, мигающие сейчас: адрес → цвет агента.
+    pub flashing: BTreeMap<u64, egui::Color32>,
+    /// Предложения агентов: адрес → цвет агента.
+    pub suggested: BTreeMap<u64, egui::Color32>,
+    /// Подсказка строки: адрес → «переименовано X в 12:03, было …».
+    pub hints: BTreeMap<u64, String>,
 }
 
 /// LST-1: подсказка к ссылке на функцию — её прочие формы имени.
@@ -237,12 +251,24 @@ impl ListingSource for DocSource<'_> {
     /// отметка; заголовок функции и метка блока делят адрес с первой
     /// инструкцией, отметка у неё одной. Зовётся на видимые строки каждый
     /// кадр — смена подсветки видна без смены версии документа.
+    ///
+    /// MCP-1: строка, которую агент только что изменил, мигает кружком его
+    /// цвета; предложение агента — стрелка его цвета; они главнее подсветки.
     fn line_mark(&self, index: usize) -> Option<LineMark> {
-        let marks = self.agent_marks?;
         let line = self.doc.line(index)?;
-        let marked = matches!(line.kind, LineKind::Instruction | LineKind::Data)
-            && line.address.is_some_and(|a| marks.contains(&a));
-        marked.then(agent_mark)
+        if !matches!(line.kind, LineKind::Instruction | LineKind::Data) {
+            return None;
+        }
+        let addr = line.address?;
+        if let Some(lane) = self.lane {
+            if let Some(&color) = lane.flashing.get(&addr) {
+                return Some(LineMark { color, glyph: None });
+            }
+            if let Some(&color) = lane.suggested.get(&addr) {
+                return Some(LineMark { color, glyph: Some('\u{25B6}') });
+            }
+        }
+        self.agent_marks?.contains(&addr).then(agent_mark)
     }
 
     fn xrefs_to(&self, addr: u64, out: &mut Vec<Xref>) {
@@ -262,7 +288,14 @@ impl ListingSource for DocSource<'_> {
     }
 
     fn hint(&self, ctx: &egui_listing::LineContext<'_>, out: &mut egui_listing::Hint) -> bool {
-        self.names.hint(self.functions, ctx, out) || self.names.frame_hint(ctx, out)
+        let named = self.names.hint(self.functions, ctx, out) || self.names.frame_hint(ctx, out);
+        // MCP-1: строка, которую менял агент, — кто, когда, что было.
+        let lane = self.lane.zip(ctx.line.address).and_then(|(l, a)| l.hints.get(&a));
+        if let Some(text) = lane {
+            out.push(egui_listing::HintKind::Text, text.clone());
+            return true;
+        }
+        named
     }
 }
 
@@ -346,6 +379,7 @@ mod tests {
             xrefs: &cache,
             data_names: None,
             agent_marks: None,
+            lane: None,
         };
         let mut out = Line::default();
         // Мусор в скретче: builder чистит его сам.
@@ -388,6 +422,7 @@ mod tests {
             xrefs: &cache,
             data_names: None,
             agent_marks: Some(&marks),
+            lane: None,
         };
         assert_eq!(src.line_mark(0), None, "the header shares the address");
         assert_eq!(src.line_mark(1), Some(agent_mark()));
@@ -409,6 +444,7 @@ mod tests {
             xrefs: &cache,
             data_names: None,
             agent_marks: None,
+            lane: None,
         };
         // 3 посчитанные строки + оценки несчитанных чанков `.text` и `.data`.
         // Обе секции фикстуры исполняемые — оценка обеих по калиброванной
@@ -442,6 +478,7 @@ mod tests {
                 xrefs: &cache,
                 data_names: None,
                 agent_marks: None,
+                lane: None,
             };
             src.xrefs_to(0x1_4000_1000, &mut out);
             assert!(out.is_empty(), "nothing cached: the panel opens empty and fills later");
@@ -467,6 +504,7 @@ mod tests {
             xrefs: &cache,
             data_names: None,
             agent_marks: None,
+            lane: None,
         };
         src.xrefs_to(0x1_4000_1000, &mut out);
         assert_eq!(out.len(), 1);
@@ -562,6 +600,7 @@ mod tests {
                 xrefs: &cache,
                 data_names: None,
                 agent_marks: None,
+                lane: None,
             };
             let mut out = ctx.run_ui(input(), |ui| {
                 crate::listing_pane::show(ui, 1, 64, &src, state);
@@ -620,6 +659,7 @@ mod tests {
             xrefs: &cache,
             data_names: None,
             agent_marks: None,
+            lane: None,
         };
         assert_eq!(src.resolve_symbol("main"), Some(0x1_4000_1000));
         assert_eq!(src.resolve_symbol("main+0x10"), Some(0x1_4000_1010));
@@ -659,6 +699,7 @@ mod tests {
             xrefs: &cache,
             data_names: None,
             agent_marks: None,
+            lane: None,
         };
         for name in [
             raw,
@@ -697,6 +738,7 @@ mod tests {
             xrefs: &cache,
             data_names: Some(&names),
             agent_marks: None,
+            lane: None,
         };
         assert_eq!(src.resolve_symbol("Beta"), Some(0x1_4000_1000));
         assert_eq!(src.resolve_symbol("Beta+4"), Some(0x1_4000_1004));

@@ -77,13 +77,18 @@ pub(crate) struct Bridge {
     tx: Mutex<mpsc::Sender<Envelope>>,
     wake: Waker,
     pub(crate) ctx: ContextCell,
+    /// MCP-1: кольцо изменений GUI — то же, что пишет `App`.
+    changes: Arc<vect_mcp::changes::ChangeRing>,
 }
 
 impl Bridge {
-    /// Мост и приёмник команд для `App`.
-    pub(crate) fn new(wake: Waker) -> (Arc<Self>, mpsc::Receiver<Envelope>) {
+    /// Мост и приёмник команд для `App`; `changes` — кольцо изменений App.
+    pub(crate) fn new(
+        wake: Waker,
+        changes: Arc<vect_mcp::changes::ChangeRing>,
+    ) -> (Arc<Self>, mpsc::Receiver<Envelope>) {
         let (tx, rx) = mpsc::channel();
-        (Arc::new(Self { tx: Mutex::new(tx), wake, ctx: ContextCell::default() }), rx)
+        (Arc::new(Self { tx: Mutex::new(tx), wake, ctx: ContextCell::default(), changes }), rx)
     }
 }
 
@@ -203,6 +208,10 @@ impl GuiLink for UiLink {
     fn slot_version(&self, tab: TabRef) -> u64 {
         self.port.slot_version(tab)
     }
+
+    fn changes(&self) -> Arc<vect_mcp::changes::ChangeRing> {
+        Arc::clone(&self.bridge.changes)
+    }
 }
 
 #[cfg(test)]
@@ -217,7 +226,7 @@ mod tests {
 
     fn link() -> (Worker, Arc<UiLink>, mpsc::Receiver<Envelope>) {
         let worker = Worker::spawn_with_threads(2, || {});
-        let (bridge, rx) = Bridge::new(Arc::new(|| {}));
+        let (bridge, rx) = Bridge::new(Arc::new(|| {}), Arc::default());
         let link = UiLink::new(worker.port(), bridge);
         (worker, link, rx)
     }

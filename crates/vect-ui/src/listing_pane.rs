@@ -152,6 +152,14 @@ impl App {
     /// События листинга за кадр → приложение.
     pub(crate) fn on_listing_frame(&mut self, image_id: u64, out: PaneOutput) {
         let ev = out.events;
+        // MCP-1: клик, клавиша навигации — переход человека (следование за
+        // агентом снято); переход, который вызвал агент, — нет.
+        let moved = ev.navigated.is_some() || ev.cursor_moved.is_some();
+        let by_agent = moved && self.agent.lane.agent_moved.remove(&image_id);
+        if ev.clicked.is_some() || ev.double_clicked.is_some() || (moved && !by_agent) {
+            self.human_navigated();
+        }
+        self.note_visible_lines(image_id, out.visible.clone());
         // Клик по строке с `mod!name` — прыжок по импорту (как у старого
         // вида): вкладка сменилась, синхронить курсор в ней нечего.
         let import_jump = ev
@@ -168,7 +176,7 @@ impl App {
             && let Some(addr) = c.address
         {
             // Тот же путь, что у агента (MG-4): вид, чанк, проект.
-            let _ = self.apply_comment(image_id, addr, &c.text, false);
+            let _ = self.apply_comment(image_id, addr, &c.text, false, vect_project::origin::HUMAN);
         }
         if let Some(t) = ev.follow_failed {
             self.view.set_status(Some(ViewStatus::FollowFailed(link_addr(t))));
@@ -341,7 +349,23 @@ impl App {
         let Some(image_id) = self.view.current_tab() else {
             return;
         };
+        // MCP-1: внешний переход (Функции, навигатор, поиск, окна) — переход
+        // человека; агент двигает вид своим путём (`move_view_for_agent`).
+        self.human_navigated();
         self.tables.entry(image_id).or_default().pending_goto = Some(addr);
+    }
+
+    /// MCP-1: видимые строки листинга вкладки — адреса первой и последней
+    /// (изменения агентов в них — просмотрены).
+    fn note_visible_lines(&mut self, image_id: u64, visible: Range<usize>) {
+        let Some(doc) = self.docs.get(&image_id) else { return };
+        let first = (visible.start..visible.end).find_map(|i| doc.line(i).and_then(|l| l.address));
+        let last =
+            (visible.start..visible.end).rev().find_map(|i| doc.line(i).and_then(|l| l.address));
+        if let (Some(lo), Some(hi)) = (first, last) {
+            self.agent.visible.insert(image_id, (lo, hi));
+            self.agent.lane.seen(image_id, lo, hi);
+        }
     }
 
     /// Отдать виджету накопленное намерение перехода — вызывается один раз
@@ -380,6 +404,8 @@ impl App {
     }
 }
 
+#[cfg(test)]
+mod anchor_test;
 #[cfg(test)]
 mod xref_nav_test;
 

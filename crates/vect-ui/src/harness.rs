@@ -90,12 +90,30 @@ pub struct HarnessOptions {
     /// «Пользователь» сам соглашается на анализ каждой вкладки; `false` —
     /// вкладка ждёт решения (слота нет), пока её не разблокирует агент.
     pub accept_offers: bool,
+    /// MCP-1: каталог приложения харнесса — `gui-host.json` и
+    /// `mcp/credentials.json` пишутся сюда; `None` — нигде (файлы
+    /// пользователя тесты не трогают никогда).
+    pub app_dir: Option<PathBuf>,
 }
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        Self { host: true, port: 0, token: true, accept_offers: true }
+        Self { host: true, port: 0, token: true, accept_offers: true, app_dir: None }
     }
+}
+
+/// MCP-1: вид пользователя глазами теста — то, что агент не должен двигать.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewProbe {
+    pub tab: Option<u64>,
+    /// Функция, выбранная в Функциях текущей вкладки.
+    pub function: Option<u64>,
+    /// Переход, который листинг текущей вкладки исполнит в своём кадре.
+    pub pending_goto: Option<u64>,
+    /// Выделение пользователя (строки листинга, C, граф).
+    pub selection: Vec<u64>,
+    /// Прокрутка листинга текущей вкладки (строка, ×1000).
+    pub scroll_milli: i64,
 }
 
 type Cmd = Box<dyn FnOnce(&mut App) + Send>;
@@ -132,6 +150,12 @@ impl GuiHarness {
                 settings.mcp.gui_port = opts.port;
                 settings.mcp.gui_no_token = !opts.token;
                 let mut app = App::headless(settings, move || me.unpark());
+                if let Some(dir) = &opts.app_dir {
+                    app.announce_gui_in(
+                        Some(dir.join("gui-host.json")),
+                        Some(dir.join("mcp").join("credentials.json")),
+                    );
+                }
                 app.harness_prepare();
                 let accept_offers = opts.accept_offers;
                 loop {
@@ -414,6 +438,55 @@ impl GuiHarness {
     pub fn wait_full_listing_chunk(&self, image_id: u64, addr: u64, limit: Duration) -> bool {
         self.wait(limit, move |app| app.harness_full_listing_chunk(image_id, addr).then_some(()))
             .is_some()
+    }
+
+    /// MCP-1: вид пользователя (вкладка, функция, переход листинга,
+    /// выделение, прокрутка).
+    pub fn view_probe(&self) -> ViewProbe {
+        self.run(|app| app.harness_view_probe())
+    }
+
+    /// MCP-1: предложения агентов: (агент `agent:<имя>`, вкладка, адрес).
+    pub fn suggestions(&self) -> Vec<(String, u64, u64)> {
+        self.run(|app| app.harness_suggestions())
+    }
+
+    /// MCP-1: пользователь следует за агентом `origin` (`agent:<имя>`) или нет.
+    pub fn follow(&self, origin: &str, yes: bool) {
+        let origin = origin.to_owned();
+        self.run(move |app| app.harness_follow(&origin, yes));
+    }
+
+    /// MCP-1: число на бейдже агентов вкладки.
+    pub fn agent_badge(&self, image_id: u64) -> usize {
+        self.run(move |app| app.harness_agent_badge(image_id))
+    }
+
+    /// MCP-1: пользователь нажал «Перейти» в предложении агента.
+    pub fn accept_suggestion(&self, origin: &str, image_id: u64) {
+        let origin = origin.to_owned();
+        self.run(move |app| app.accept_suggestion(&origin, image_id));
+    }
+
+    /// MCP-1: пользователь нажал «Отменить всё агента» (консоль, панель).
+    pub fn undo_agent(&self, origin: &str) {
+        let origin = origin.to_owned();
+        self.run(move |app| app.undo_agent(origin, None));
+    }
+
+    /// MCP-1: настройка «агенты могут менять мои имена».
+    pub fn set_agents_may_overwrite_human(&self, yes: bool) {
+        self.run(move |app| app.harness_settings(|s| s.mcp.agents_may_overwrite_human = yes));
+    }
+
+    /// MCP-1: учёт сессий GUI-хоста.
+    pub fn sessions(&self) -> vect_mcp::sessions::SessionsSnapshot {
+        self.run(|app| app.agent.sessions.snapshot())
+    }
+
+    /// MCP-1: пользователь прокрутил листинг текущей вкладки к строке `line`.
+    pub fn scroll_listing(&self, line: f64) {
+        self.run(move |app| app.harness_scroll_listing(line));
     }
 
     /// MG-5: подсветка агента вкладки по возрастанию.

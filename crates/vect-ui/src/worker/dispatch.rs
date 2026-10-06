@@ -30,6 +30,8 @@ pub(super) fn is_project_job(job: &Job) -> bool {
         | Job::ProjectFile { .. }
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
+        | Job::ReadOwners { .. }
+        | Job::UndoOrigin { .. }
         | Job::MakeFunction { .. } => true,
         _ => false,
     }
@@ -361,6 +363,8 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
         Job::RenameFunction { .. } => zone!("job::rename", category = "job"),
         Job::SetComment { .. } => zone!("job::comment", category = "job"),
         Job::MakeFunction { .. } => zone!("job::make_function", category = "job"),
+        Job::ReadOwners { .. } => zone!("job::read_owners", category = "job"),
+        Job::UndoOrigin { .. } => zone!("job::undo_origin", category = "job"),
         Job::ApplySeeds { .. } => zone!("job::apply_seeds", category = "job"),
         Job::RefreshFunctions { .. } => zone!("job::refresh_functions", category = "job"),
         Job::ListingChunk { .. } => zone!("job::listing_chunk", category = "job"),
@@ -466,6 +470,8 @@ pub(super) enum PanicFallback {
     CommentSet { image_id: u64, rva: u64, ticket: u64 },
     UserFunctionAdded { image_id: u64, rva: u64, ticket: u64 },
     Seeds { image_id: u64, rev: u64 },
+    Owners(PathBuf),
+    OriginUndone { ticket: u64 },
     OpenFailed,
     SampleProbed(u64),
     Failed { image_id: u64, rva: Option<u64> },
@@ -540,6 +546,8 @@ pub(super) fn panic_fallback(job: &Job) -> PanicFallback {
         Job::ApplySeeds { image_id, rev, .. } => {
             PanicFallback::Seeds { image_id: *image_id, rev: *rev }
         }
+        Job::ReadOwners { project } => PanicFallback::Owners(project.clone()),
+        Job::UndoOrigin { ticket, .. } => PanicFallback::OriginUndone { ticket: *ticket },
         Job::RefreshFunctions { image_id } => PanicFallback::Seeds { image_id: *image_id, rev: 0 },
         Job::VerifySampleChecksum { image_id, .. } => {
             PanicFallback::ChecksumVerified { image_id: *image_id }
@@ -595,6 +603,8 @@ impl PanicFallback {
             Self::Seeds { image_id, rev } => {
                 Msg::SeedsApplied { image_id, rev, outcome: SeedsOutcome::Failed(err) }
             }
+            Self::Owners(path) => Msg::ProjectOwners { path, owners: Err(err) },
+            Self::OriginUndone { ticket } => Msg::OriginUndone { ticket, result: Err(err) },
             Self::OpenFailed => Msg::OpenFailed { err },
             Self::Agent => Msg::WorkerPanicked { err },
             Self::SampleProbed(image_id) => Msg::SampleProbed { image_id, probe: Err(err) },

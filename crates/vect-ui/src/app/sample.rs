@@ -358,6 +358,25 @@ impl App {
             &self.analysis_unlocked,
             |iid| busy_by_iid.get(&iid).copied(),
         );
+        // MCP-1: бейдж агентов на вкладках (предложения, изменения, зов).
+        for img in self.view.images() {
+            let id = img.image_id;
+            let n = self.agent.lane.badge(id);
+            let lines = if n > 0 {
+                let names = |addr: u64| {
+                    self.view.row_containing(id, addr).map_or_else(
+                        || format!("{addr:#x}"),
+                        |r| r.shown(self.view.name_display()).to_owned(),
+                    )
+                };
+                let mut l = vec![self.locale().t(Key::AgentBadgeTip).to_owned()];
+                l.extend(self.agent.lane.badge_lines(id, names));
+                l
+            } else {
+                Vec::new()
+            };
+            self.sample_tabs.set_agents(id, n, &lines);
+        }
         // 2) Отрисовка. Пустая полоса заменяется подсказкой «перетащи PE» —
         //    как до A13.
         crate::shell::chrome_row(ui, |ui| {
@@ -374,7 +393,13 @@ impl App {
             }
             for event in self.sample_tabs.render(ui) {
                 match event {
-                    SampleTabEvent::Activate(iid) => self.activate_sample(iid),
+                    SampleTabEvent::Activate(iid) => {
+                        // MCP-1: переход человека — следование снято; зов
+                        // агента к этой вкладке услышан.
+                        self.human_navigated();
+                        self.agent.lane.called.remove(&iid);
+                        self.activate_sample(iid);
+                    }
                     SampleTabEvent::CloseRequested(iid) => {
                         if self.dirty_tabs.contains(&iid) {
                             self.confirm.open(ConfirmKind::CloseTabDirty { image_id: iid });

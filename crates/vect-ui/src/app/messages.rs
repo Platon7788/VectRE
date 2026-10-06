@@ -143,6 +143,9 @@ impl App {
                     self.view.push_image_ex(img, true);
                     self.activate_sample(id);
                 }
+                // MCP-1: кто поставил имена и комментарии проекта.
+                self.agent.owners.clear();
+                self.request_owners();
             }
             Msg::ProjectOverlayReloaded { path, overlay, comments, user_functions } => {
                 // A peer writer (typically an MCP tool in another process)
@@ -163,7 +166,11 @@ impl App {
                 self.apply_seeds_reload(user_functions);
                 // Внешний писатель мог добавить / удалить образ.
                 self.project_modal.forget_peeks();
+                // MCP-1: и владельцы его правок.
+                self.request_owners();
             }
+            Msg::ProjectOwners { path, owners } => self.agent_owners_loaded(&path, owners),
+            Msg::OriginUndone { ticket, result } => self.agent_origin_undone(ticket, result),
             Msg::ProjectOverlayFailed { path, err } => {
                 // UI-C-22: reload прошлого проекта (watcher успел выстрелить
                 // до смены) — не про текущий.
@@ -683,6 +690,8 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::ProjectFile { .. }
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
+        | Job::ReadOwners { .. }
+        | Job::UndoOrigin { .. }
         | Job::MakeFunction { .. } => None,
     }
 }
@@ -730,6 +739,8 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::MovedImage { .. }
         | Msg::ImageClosed { .. }
         | Msg::ProjectOverlayReloaded { .. }
+        | Msg::ProjectOwners { .. }
+        | Msg::OriginUndone { .. }
         | Msg::ProjectOverlayFailed { .. }
         | Msg::ProjectImages { .. }
         | Msg::ProjectFileDone { .. }

@@ -47,6 +47,9 @@ pub(crate) fn autosave_line(r: &CallRecord) -> String {
     if let Some(image) = &r.image {
         let _ = write!(s, " image={image}");
     }
+    if !r.origin.is_empty() {
+        let _ = write!(s, " who={}", tsv_field(&r.origin));
+    }
     if r.write {
         s.push_str(" write");
     }
@@ -67,12 +70,13 @@ pub(super) fn details_text(row: &McpRow, locale: Locale) -> String {
     use std::fmt::Write as _;
     let r = &row.rec;
     let mut s = format!(
-        "#{} · {} {} · {} · {}",
+        "#{} · {} {} · {} · {} · {}",
         row.ordinal,
         r.kind.key(),
         r.name,
         r.image.as_deref().unwrap_or("—"),
-        r.outcome.key()
+        r.outcome.key(),
+        if r.origin.is_empty() { "—" } else { r.origin.as_str() }
     );
     let time = locale
         .t(Key::McpDetTime)

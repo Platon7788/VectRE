@@ -46,6 +46,11 @@ pub struct SampleTabItem {
     /// Вкладка — активная (из `sync`): тег типа зелёным (`ok`), у
     /// остальных — muted.
     pub active: bool,
+    /// MCP-1: бейдж агентов — предложения, непросмотренные изменения, зов
+    /// (`App::agent.lane.badge`); 0 — бейджа нет.
+    pub agents: usize,
+    /// MCP-1: подсказка вкладки с тем, что сделали агенты (пусто — нет).
+    pub agents_tip: String,
 }
 
 impl TabItem for SampleTabItem {
@@ -54,6 +59,9 @@ impl TabItem for SampleTabItem {
     }
 
     fn tooltip(&self) -> Option<&str> {
+        if self.agents > 0 && !self.agents_tip.is_empty() {
+            return Some(&self.agents_tip);
+        }
         Some(&self.tooltip)
     }
 
@@ -72,6 +80,15 @@ impl TabItem for SampleTabItem {
     /// Тип образа — мягкий тег (T5): полупрозрачная тёмная пилюля, текст —
     /// зелёный (`ok` палитры) на активной вкладке и muted на прочих.
     fn badge(&self) -> Option<Badge> {
+        // MCP-1: агенты что-то предложили или сделали — счёт цветом акцента.
+        if self.agents > 0 {
+            let text = format!("{} \u{25C6}{}", kind_tag(self.kind), self.agents);
+            return Some(Badge::styled(
+                text,
+                Color32::from_black_alpha(80),
+                crate::theme::accent(),
+            ));
+        }
         let text = if self.active { crate::theme::ok() } else { crate::theme::muted() };
         Some(Badge::styled(kind_tag(self.kind), Color32::from_black_alpha(80), text))
     }
@@ -256,6 +273,8 @@ impl SampleTabs {
                     unlocked: unlocked_v,
                     busy: busy_v,
                     active: active_v,
+                    agents: 0,
+                    agents_tip: String::new(),
                 });
                 self.by_iid.insert(img.image_id, tid);
             }
@@ -268,6 +287,23 @@ impl SampleTabs {
         {
             self.ctl.set_active(tid);
         }
+    }
+
+    /// MCP-1: бейдж агентов вкладки `image_id` — число и подсказка
+    /// (подсказка — файл вкладки и строки агентов).
+    pub fn set_agents(&mut self, image_id: u64, count: usize, lines: &[String]) {
+        let Some(&tid) = self.by_iid.get(&image_id) else { return };
+        let Some(it) = self.ctl.get_mut(tid) else { return };
+        if it.agents == count && (count == 0 || it.agents_tip.ends_with(lines.join("\n").as_str()))
+        {
+            return;
+        }
+        it.agents = count;
+        it.agents_tip = if count == 0 {
+            String::new()
+        } else {
+            format!("{}\n\n{}", it.tooltip, lines.join("\n"))
+        };
     }
 
     /// Отрисовать полосу и вернуть события кадра в порядке возникновения.
@@ -326,6 +362,8 @@ mod tests {
             tooltip: "/tmp/L2.bin".into(),
             unlocked: true,
             busy: None,
+            agents: 0,
+            agents_tip: String::new(),
             active,
         }
     }

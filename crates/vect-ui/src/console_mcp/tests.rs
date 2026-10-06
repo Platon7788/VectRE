@@ -65,9 +65,9 @@ fn exports_the_shown_rows_as_tsv() {
     let lines: Vec<&str> = tsv.lines().collect();
     assert_eq!(lines.len(), 5, "{tsv}");
     let header: Vec<&str> = lines[0].split('\t').collect();
-    assert_eq!(header.len(), 16);
+    assert_eq!(header.len(), 17, "MCP-1: the agent column");
     for line in &lines[1..] {
-        assert_eq!(line.split('\t').count(), 16, "{line}");
+        assert_eq!(line.split('\t').count(), 17, "{line}");
     }
     // Таб внутри поля — `\t` текстом, иначе он сдвинул бы колонки.
     assert!(lines[2].contains("0x10 is not code\\tin a.exe"), "tabs escaped: {}", lines[2]);
@@ -120,6 +120,8 @@ fn paints_at_min_and_wide_sizes_without_a_window() {
                     journal: &j,
                     host: Some(([127, 0, 0, 1], 7392).into()),
                     settings: &mut settings,
+                    sessions: None,
+                    undo_agent: None,
                 };
                 crate::console::show(
                     ui,
@@ -148,7 +150,13 @@ fn the_channel_hides_without_a_host_and_records() {
     state.mcp_channel = true;
     let ctx = egui::Context::default();
     ctx.run_ui(egui::RawInput::default(), |ui| {
-        let mut ch = McpChannel { journal: &j, host: None, settings: &mut settings };
+        let mut ch = McpChannel {
+            journal: &j,
+            host: None,
+            settings: &mut settings,
+            sessions: None,
+            undo_agent: None,
+        };
         assert!(!ch.visible());
         crate::console::show(ui, &vect_theme::NXT_DARK, &mut state, Locale::En, Some(&mut ch));
     })
@@ -156,6 +164,12 @@ fn the_channel_hides_without_a_host_and_records() {
     assert!(!state.mcp_channel);
     let sink = JournalSink(Arc::new(McpJournal::new()));
     sink.record(record("images", Outcome::Ok, 1));
-    let ch = McpChannel { journal: &sink.0, host: None, settings: &mut settings };
+    let ch = McpChannel {
+        journal: &sink.0,
+        host: None,
+        settings: &mut settings,
+        sessions: None,
+        undo_agent: None,
+    };
     assert!(ch.visible(), "records keep the channel after the host stops");
 }

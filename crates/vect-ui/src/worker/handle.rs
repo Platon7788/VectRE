@@ -69,6 +69,8 @@ pub(super) fn handle_job(
         | Job::ProjectFile { .. }
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
+        | Job::ReadOwners { .. }
+        | Job::UndoOrigin { .. }
         | Job::MakeFunction { .. } => project.run_sync(job, msgs),
         Job::CloseImage { image_id } => {
             // Drop outside the lock: the database may be large. С эпохой —
