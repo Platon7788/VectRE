@@ -161,7 +161,11 @@ pub fn absolutize(paths: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
 }
 
 /// Сообщение запуска: stderr; в release Windows консоли нет — ещё и окно
-/// сообщения.
+/// сообщения, но только когда текст больше некуда деть (запуск двойным
+/// щелчком: потока вывода нет). Вывод, который забирает родитель (тест,
+/// скрипт, `vect-ui --help > файл`), окна не открывает: окно без хозяина
+/// поверх рабочего стола ждало бы «OK» человека (MEM-2:
+/// `single_instance_test` в release держал такое окно, пока его не закрыли).
 pub fn report(message: &str, error: bool) {
     if error {
         eprintln!("vect-ui: {message}");
@@ -169,7 +173,20 @@ pub fn report(message: &str, error: bool) {
         println!("{message}");
     }
     #[cfg(all(windows, not(debug_assertions)))]
-    crate::chrome::win32::message_box(message, error);
+    if !output_is_captured(error) {
+        crate::chrome::win32::message_box(message, error);
+    }
+}
+
+/// Есть ли у процесса поток, куда ушёл текст (`stderr` для ошибки,
+/// `stdout` для справки): у GUI-процесса, запущенного без перенаправления,
+/// дескриптора нет (null).
+#[cfg(windows)]
+#[cfg_attr(debug_assertions, allow(dead_code))]
+fn output_is_captured(error: bool) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let handle = if error { io::stderr().as_raw_handle() } else { io::stdout().as_raw_handle() };
+    !handle.is_null()
 }
 
 #[cfg(test)]
@@ -178,6 +195,13 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<LaunchArgs, String> {
         parse_args(args.iter().map(OsString::from))
+    }
+
+    /// Под тестом вывод забирает родитель (cargo): окна сообщения нет.
+    #[cfg(windows)]
+    #[test]
+    fn captured_output_means_no_message_box() {
+        assert!(output_is_captured(true) && output_is_captured(false));
     }
 
     #[test]
