@@ -19,6 +19,7 @@
 //! раз на ключ `(группы, фильтр, сортировка, раскрытые)`.
 
 mod body;
+mod regions;
 mod table;
 
 use std::collections::BTreeSet;
@@ -81,6 +82,9 @@ pub(crate) struct DiagnosticsWindow {
     shown: Option<(ViewKey, Arc<[DiagRow]>)>,
     generation: u64,
     menu: Option<Menu>,
+    /// MEM-1b: пользователь сменил решение об области (начало, решение) —
+    /// App забирает и пишет в слот и проект.
+    pub policy_change: Option<(u64, vect_db::RegionPolicy)>,
 }
 
 impl Default for DiagnosticsWindow {
@@ -97,6 +101,7 @@ impl Default for DiagnosticsWindow {
             shown: None,
             generation: 0,
             menu: None,
+            policy_change: None,
         }
     }
 }
@@ -193,6 +198,8 @@ pub(crate) struct DiagnosticsFrame<'a> {
     pub loc: Locale,
     /// `None` — воркер ещё не ответил.
     pub groups: Option<&'a Result<Arc<[DiagGroup]>, String>>,
+    /// MEM-1b: области кода образа (`None` — ещё не посчитаны).
+    pub regions: Option<&'a Result<Arc<[vect_db::RegionVerdict]>, String>>,
 }
 
 /// Id окна вкладки.

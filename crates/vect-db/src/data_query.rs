@@ -182,6 +182,9 @@ pub fn data_refs(db: &dyn Db, img: ImageInput) -> DataRefs {
     let mut tables = Vec::new();
     let mut code: Vec<(u64, u64)> = Vec::new();
     for &f in funcs {
+        // MEM-1b: мемо `cfg` пробу не опрашивает — отмена задания фактов
+        // образа (выход, закрытие вкладки) — здесь, на функцию.
+        crate::cancel::poll(db);
         let f = Function::new(db, f);
         let r = function_refs(db, img, f);
         refs.extend_from_slice(&r.refs);

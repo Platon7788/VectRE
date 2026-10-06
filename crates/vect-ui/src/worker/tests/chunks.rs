@@ -447,6 +447,7 @@ fn the_first_chunk_opens_with_the_document_banner() {
     // Баннер работает и до discovery, и после — тестируем на полном пути.
     let _ = functions_of(&slot.db, slot.img);
     slot.functions_final.store(true, Ordering::Relaxed);
+    slot.facts.mark_ready();
 
     let first = slot.img.parsed(&slot.db).sections().iter().map(|s| s.start).min().unwrap();
     let key = ListingDoc::chunk_key(first);
@@ -488,6 +489,7 @@ fn rdata_chunk_shows_typed_strings_and_pointers() {
     let slot = open_slot(&path, None, std::sync::Arc::from(Vec::<u64>::new())).expect("corpus");
     let _ = functions_of(&slot.db, slot.img);
     slot.functions_final.store(true, Ordering::Relaxed);
+    slot.facts.mark_ready();
 
     // Ищем строку, лежащую в НЕИСПОЛНЯЕМОЙ секции — только там срабатывает
     // B4-данные (в `.text` строки идут по инструкционному пути).
@@ -553,6 +555,7 @@ fn function_header_block_shows_signature_preserved_and_code_xrefs() {
     // (D3), и заголовков функций не будет.
     let funcs = functions_of(&slot.db, slot.img).clone();
     slot.functions_final.store(true, Ordering::Relaxed);
+    slot.facts.mark_ready();
 
     // Ищем адрес `busy` через PDB — она у корпуса есть.
     let pdb_path = path.with_extension("pdb");
@@ -661,6 +664,7 @@ fn build_chunk_before_discovery_shows_bytes_without_function_headers() {
 
     // Поднимаем флаг — та же карта, но теперь строим по полному пути.
     slot.functions_final.store(true, Ordering::Relaxed);
+    slot.facts.mark_ready();
     let (lines_full, _) = build_chunk(
         &slot,
         key,
@@ -674,5 +678,76 @@ fn build_chunk_before_discovery_shows_bytes_without_function_headers() {
     assert!(
         fn_headers_full > fn_headers_linear,
         "полный путь должен добавить заголовки функций: linear={fn_headers_linear}, full={fn_headers_full}"
+    );
+}
+
+/// MEM-1b: после discovery, но до фактов образа (`worker::facts`), чанк —
+/// первый показ: инструкции по `local_cfg`, заголовок функции — имя и
+/// строка о фактах, ни одного запроса всего образа (`noreturn_functions`,
+/// `call_graph`, `data_refs`); каждый байт по-прежнему ровно в одной
+/// строке. С фактами — тот же чанк полный, с сигнатурами.
+#[test]
+fn before_image_facts_a_chunk_is_a_first_show_without_whole_image_queries() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+    if !path.is_file() {
+        vect_image::test_input::missing(format_args!("{}: not present", path.display()));
+        return;
+    }
+    let slot = open_slot(&path, None, std::sync::Arc::from(Vec::<u64>::new())).expect("corpus");
+    let _ = functions_of(&slot.db, slot.img);
+    slot.functions_final.store(true, Ordering::Relaxed);
+    let entry = slot.img.parsed(&slot.db).entry_point().expect("an entry point");
+    let key = ListingDoc::chunk_key(entry);
+    slot.db.set_telemetry(true);
+    let _ = slot.db.take_executed();
+    let build = || {
+        build_chunk(
+            &slot,
+            key,
+            &Arc::default(),
+            &BTreeMap::new(),
+            Default::default(),
+            Default::default(),
+        )
+        .0
+    };
+    let first = build();
+    let executed = slot.db.take_executed();
+    for whole in ["noreturn_functions(", "call_graph(", "data_refs("] {
+        assert!(
+            !executed.iter().any(|q| q.starts_with(whole)),
+            "first show ran {whole}…: {executed:?}"
+        );
+    }
+    let metas = |lines: &[Line]| -> Vec<String> {
+        lines
+            .iter()
+            .filter(|l| l.kind == LineKind::Comment)
+            .filter_map(|l| l.comment.as_ref().map(|c| c.text.to_string()))
+            .collect()
+    };
+    let headers =
+        |lines: &[Line]| lines.iter().filter(|l| l.kind == LineKind::FunctionHeader).count();
+    let first_meta = metas(&first);
+    assert!(headers(&first) > 0, "function headers on the first show");
+    assert!(
+        first_meta.iter().any(|t| t.contains(super::super::chunk::FIRST_SHOW_NOTE)),
+        "{first_meta:?}"
+    );
+    assert!(!first_meta.iter().any(|t| t.contains("CODE XREF")), "{first_meta:?}");
+    let bytes = |lines: &[Line]| lines.iter().map(line_bytes).sum::<u64>();
+
+    slot.facts.mark_ready();
+    let full = build();
+    let full_meta = metas(&full);
+    assert_eq!(headers(&full), headers(&first), "the same functions");
+    assert_eq!(bytes(&full), bytes(&first), "every byte once, either way");
+    assert!(!full_meta.iter().any(|t| t.contains(super::super::chunk::FIRST_SHOW_NOTE)));
+    assert!(
+        full_meta.iter().any(|t| t.contains("; confirmed")
+            || t.contains("; hypothesis")
+            || t.contains("; unknown")),
+        "{full_meta:?}"
     );
 }

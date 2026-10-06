@@ -391,6 +391,13 @@ impl GuiHarness {
             .is_some()
     }
 
+    /// MEM-1b: ждать **полный** чанк с `addr` — собранный после фактов
+    /// образа (сигнатуры, перекрёстки), а не первый показ.
+    pub fn wait_full_listing_chunk(&self, image_id: u64, addr: u64, limit: Duration) -> bool {
+        self.wait(limit, move |app| app.harness_full_listing_chunk(image_id, addr).then_some(()))
+            .is_some()
+    }
+
     /// MG-5: подсветка агента вкладки по возрастанию.
     pub fn agent_highlight(&self, image_id: u64) -> Vec<u64> {
         self.run(move |app| app.harness_agent_highlight(image_id))

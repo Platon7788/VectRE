@@ -3,6 +3,9 @@
 //! tool window the caller wraps it in (`app/tool_windows.rs::show_settings`).
 
 mod listing;
+mod memory;
+
+pub(crate) use memory::ceiling_of;
 
 use std::path::Path;
 
@@ -155,6 +158,9 @@ fn show_program_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bo
         changed = true;
     }
     if listing::show_listing_setting(ui, tokens, settings) {
+        changed = true;
+    }
+    if memory::show_memory_setting(ui, tokens, settings) {
         changed = true;
     }
 

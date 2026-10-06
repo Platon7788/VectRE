@@ -1,10 +1,13 @@
 //! Кусок листинга: заголовки функций, имена данных, секции документа, развёртка и метки чанка.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use egui_listing::Line;
+use vect_db::Cfg;
 use vect_db::queries::{Function, functions as functions_of};
 use vect_db::{
     CallGraph, NameDisplay, abi_of, call_graph, data_refs, frame_facts, local_signature, signature,
@@ -240,15 +243,52 @@ pub(super) fn slot_sections(slot: &Opened) -> &[DocSection] {
 /// Сколько байт до чанка смотрит окно инструкций функций.
 const LOOKBACK: u64 = 2 * crate::listing_doc::CHUNK;
 
-/// Инструкции CFG функции `f` в адресах `range` — для сборки чанка.
-///
-/// Листинг не мемоизируется базой (`vect_db::listing` — вычисление по
-/// запросу, модель памяти `docs/architecture/2026-09-25-memory-model.md`):
-/// сборке нужны инструкции у границы чанка и в его окне, а не вся функция —
-/// в обфусцированном коде одна функция покрывает десятки тысяч инструкций.
-/// `listing_in` разбирает только блоки, задевающие `range`.
-fn listing_near(slot: &Opened, f: u64, range: std::ops::Range<u64>) -> vect_db::Listing {
-    vect_db::listing_in(&slot.db, slot.img, Function::new(&slot.db, f), range)
+/// Откуда чанк берёт CFG функций (MEM-1b, модуль `worker::facts`): мемо
+/// `cfg`, когда факты образа готовы, иначе `local_cfg` (без
+/// межпроцедурного, не мемо) — по разу на функцию за чанк. Готовность
+/// читается один раз в начале чанка: весь чанк — одним способом.
+pub(super) struct Code<'a> {
+    slot: &'a Opened,
+    local: Option<RefCell<HashMap<u64, Rc<Cfg>>>>,
+}
+
+impl<'a> Code<'a> {
+    /// Способ чанка слота: идущее задание фактов чанк ждёт не дольше
+    /// `FIRST_SHOW_WAIT` (модуль `worker::facts`). До конца discovery
+    /// (`full == false`) функций нет, и спрашивать не о чем.
+    pub(super) fn of(slot: &'a Opened, full: bool) -> Self {
+        let ready = !full || slot.facts.ready_within(super::facts::FIRST_SHOW_WAIT);
+        Self { slot, local: (!ready).then(RefCell::default) }
+    }
+
+    /// Факты образа готовы: CFG — мемо `cfg`, у заголовков — сигнатуры и
+    /// перекрёстки.
+    fn analysed(&self) -> bool {
+        self.local.is_none()
+    }
+
+    /// Инструкции CFG функции `f` в адресах `range` — для сборки чанка.
+    ///
+    /// Листинг не мемоизируется базой (`vect_db::listing` — вычисление по
+    /// запросу, модель памяти `docs/architecture/2026-09-25-memory-model.md`):
+    /// сборке нужны инструкции у границы чанка и в его окне, а не вся
+    /// функция — в обфусцированном коде одна функция покрывает десятки тысяч
+    /// инструкций. `listing_in` разбирает только блоки, задевающие `range`.
+    fn listing(&self, f: u64, range: std::ops::Range<u64>) -> vect_db::Listing {
+        let (db, img) = (&self.slot.db, self.slot.img);
+        match &self.local {
+            None => vect_db::listing_in(db, img, Function::new(db, f), range),
+            Some(cache) => {
+                let g = Rc::clone(
+                    cache
+                        .borrow_mut()
+                        .entry(f)
+                        .or_insert_with(|| Rc::new(vect_db::queries::local_cfg(db, img, f))),
+                );
+                vect_db::listing_in_cfg(db, img, &g, range)
+            }
+        }
+    }
 }
 
 /// Инструкция CFG, пересекающая границу чанков `boundary` (начало строго
@@ -258,7 +298,7 @@ fn listing_near(slot: &Opened, f: u64, range: std::ops::Range<u64>) -> vect_db::
 /// оба чанка по её сторонам получают один ответ (без этого функции,
 /// перемешанные с чужими, давали чанку-соседу инструкцию, которой другой
 /// не видел, — байты рисовались дважды). Из нескольких — с меньшим адресом.
-pub(super) fn crossing_insn(slot: &Opened, funcs: &[u64], boundary: u64) -> Option<(u64, u64)> {
+pub(super) fn crossing_insn(code: &Code<'_>, funcs: &[u64], boundary: u64) -> Option<(u64, u64)> {
     let from = boundary.saturating_sub(LOOKBACK);
     let first = funcs.partition_point(|&a| a < from);
     let last = funcs.partition_point(|&a| a < boundary);
@@ -267,7 +307,7 @@ pub(super) fn crossing_insn(slot: &Opened, funcs: &[u64], boundary: u64) -> Opti
     let near = boundary.saturating_sub(32);
     let mut insns: Vec<(u64, u64)> = Vec::new();
     for &f in &funcs[first.saturating_sub(1)..last] {
-        let l = listing_near(slot, f, near..boundary);
+        let l = code.listing(f, near..boundary);
         for b in &l.blocks {
             let i = b.insns.partition_point(|i| i.addr < near);
             insns.extend(
@@ -296,11 +336,11 @@ pub(super) fn crossing_insn(slot: &Opened, funcs: &[u64], boundary: u64) -> Opti
 /// Начало инструкции CFG функции, в которой по правилу «ближайшая функция
 /// с началом не выше» лежит `addr`. Правило глобальное, не от чанка: имя
 /// `loc_X` у ссылки и метка у цели в чужом чанке сходятся.
-fn is_code_insn(slot: &Opened, funcs: &[u64], addr: u64) -> bool {
+fn is_code_insn(code: &Code<'_>, funcs: &[u64], addr: u64) -> bool {
     let Some(f) = funcs.partition_point(|&a| a <= addr).checked_sub(1).map(|i| funcs[i]) else {
         return false;
     };
-    let l = listing_near(slot, f, addr..addr.saturating_add(1));
+    let l = code.listing(f, addr..addr.saturating_add(1));
     l.blocks.iter().any(|b| b.insns.binary_search_by_key(&addr, |i| i.addr).is_ok())
 }
 
@@ -339,6 +379,9 @@ pub(super) fn build_chunk(
     };
     let dis = vect_db::queries::disassembler(slot.bits);
     let full = slot.functions_final.load(Ordering::Relaxed);
+    // MEM-1b: до фактов образа — первый показ (модуль `worker::facts`).
+    let code_src = Code::of(slot, full);
+    let analysed = full && code_src.analysed();
 
     // D1-F1 (аудит 2026-09-23): `functions_of` — `#[tracked(returns(ref))]`,
     // уже отсортированный `Vec<u64>`: срез, без клона и сортировки.
@@ -351,20 +394,20 @@ pub(super) fn build_chunk(
     // строк и структур, см. `chunk_build::lead_in`).
     let window = (start.saturating_sub(LOOKBACK), end.saturating_add(OVERFLOW));
     // Инструкция на общей границе с соседом — одним правилом с обеих сторон.
-    let lead_insn = crossing_insn(slot, funcs, start);
-    let tail_insn = crossing_insn(slot, funcs, end);
-    let code = owned_and_labels(slot, funcs, names, window.0, window.1, &dis);
+    let lead_insn = crossing_insn(&code_src, funcs, start);
+    let tail_insn = crossing_insn(&code_src, funcs, end);
+    let code = owned_and_labels(&code_src, funcs, names, window.0, window.1, &dis);
     let code_labels = &code.labels;
     let labels: std::collections::BTreeSet<u64> = code_labels.range(start..end).copied().collect();
     // LST-2: имена кадра — только для функций, чей код рисует чанк.
-    let frame = if look.frame_names {
+    let frame = if look.frame_names && analysed {
         frame::frame_operands(slot, &code.funcs, start, end)
     } else {
         BTreeMap::new()
     };
 
-    let refs = full.then(|| data_refs(&slot.db, slot.img));
-    let code_at = |addr: u64| full && is_code_insn(slot, funcs, addr);
+    let refs = analysed.then(|| data_refs(&slot.db, slot.img));
+    let code_at = |addr: u64| full && is_code_insn(&code_src, funcs, addr);
     let data = DataIndex {
         image: parsed,
         sections,
@@ -409,8 +452,12 @@ pub(super) fn build_chunk(
     } else {
         Vec::new()
     };
-    let graph = full.then(|| call_graph(&slot.db, slot.img));
+    let graph = analysed.then(|| call_graph(&slot.db, slot.img));
     let mut headers = |at: u64, segment: &str, is_entry: bool| -> Vec<Line> {
+        if full && graph.is_none() && funcs.binary_search(&at).is_ok() {
+            let name = names.get(&at).cloned().unwrap_or_else(|| format!("sub_{at:X}"));
+            return first_show_header(at, &name, segment, is_entry);
+        }
         match graph {
             Some(graph) if funcs.binary_search(&at).is_ok() => {
                 let name = names.get(&at).cloned().unwrap_or_else(|| format!("sub_{at:X}"));
@@ -425,8 +472,48 @@ pub(super) fn build_chunk(
             _ => Vec::new(),
         }
     };
-    walk_chunk(&ctx, start, end, prefix, &mut headers)
+    let (mut lines, arrows) = walk_chunk(&ctx, start, end, prefix, &mut headers);
+    if analysed {
+        excluded_region_bands(slot, start, end, &mut lines);
+    }
+    (lines, arrows)
 }
+
+/// MEM-1b: полоса под баннером области кода, исключённой из межпроцедурного
+/// анализа (`vect_db::region_plausibility`), — почему и где это сменить.
+fn excluded_region_bands(slot: &Opened, start: u64, end: u64, lines: &mut Vec<Line>) {
+    for r in vect_db::region_plausibility(&slot.db, slot.img).iter() {
+        if !r.excluded || !(start..end).contains(&r.start) {
+            continue;
+        }
+        // Под баннером секции (`═══ … ═══`) у начала области.
+        let Some(at) = lines.iter().position(|l| {
+            l.address == Some(r.start)
+                && l.comment.as_ref().is_some_and(|c| c.text.starts_with("═══"))
+        }) else {
+            continue;
+        };
+        let text = format!(
+            "region excluded from interprocedural analysis — {}; Diagnostics → Code regions to change",
+            r.proof()
+        );
+        let band = line_build::header_meta_wrapped(r.start, &r.name, &text);
+        lines.splice(at + 1..at + 1, band);
+    }
+}
+
+/// MEM-1b: заголовок функции первого показа — до фактов образа (модуль
+/// `worker::facts`): имя и строка о том, что сигнатура и перекрёстки
+/// придут; чанк пересоберётся, когда факты будут готовы.
+fn first_show_header(addr: u64, name: &str, segment: &str, is_entry: bool) -> Vec<Line> {
+    let mut out = line_build::header_meta_wrapped(addr, segment, FIRST_SHOW_NOTE);
+    out.push(line_build::function_header(addr, name, segment, is_entry));
+    out
+}
+
+/// Строка заголовка первого показа (MEM-1b).
+pub(crate) const FIRST_SHOW_NOTE: &str =
+    "signature, xrefs: pending · image facts are being computed";
 
 /// Что знает о коде окно чанка ([`owned_and_labels`]).
 struct CodeWindow {
@@ -454,7 +541,7 @@ struct CodeWindow {
 /// там, где лежат, и второго `endp` не дают: область у адреса одна, и
 /// `endp` тоже один, как у IDA для основного куска функции.
 fn owned_and_labels(
-    slot: &Opened,
+    code: &Code<'_>,
     funcs: &[u64],
     names: &BTreeMap<u64, String>,
     start: u64,
@@ -468,7 +555,7 @@ fn owned_and_labels(
     if funcs.is_empty() {
         return CodeWindow { owned, labels, jumps, ends, funcs: Vec::new() };
     }
-    let parsed = slot.img.parsed(&slot.db);
+    let parsed = code.slot.img.parsed(&code.slot.db);
     let first = funcs.partition_point(|&a| a < start);
     let mut consider: Vec<u64> = Vec::new();
     if first > 0 {
@@ -502,7 +589,7 @@ fn owned_and_labels(
             Some(r) => start.min(r.start)..end.max(r.end),
             None => start..end,
         };
-        let l = listing_near(slot, f, need);
+        let l = code.listing(f, need);
         let mut last: Option<u64> = None;
         for b in &l.blocks {
             let mut last_flow = None;

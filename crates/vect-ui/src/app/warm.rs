@@ -15,13 +15,16 @@ use crate::worker::Job;
 pub(super) enum WarmState {
     Running,
     Done,
+    /// MEM-1b: идёт, и по окончании — заново с начала (решение об области
+    /// сменилось посреди прогрева: прогретое до него устарело).
+    Again,
 }
 
 impl App {
     /// Начать прогрев образа (после автоанализа). Уже идёт — ничего;
     /// кончился — заново: сигнатуры в мемо, повтор — проход по готовому.
     pub(super) fn start_warm(&mut self, image_id: u64) {
-        if self.warm.get(&image_id) == Some(&WarmState::Running) {
+        if matches!(self.warm.get(&image_id), Some(WarmState::Running | WarmState::Again)) {
             return;
         }
         self.warm.insert(image_id, WarmState::Running);
@@ -44,7 +47,7 @@ impl App {
         done: usize,
         total: usize,
     ) {
-        if self.warm.get(&image_id) != Some(&WarmState::Running) {
+        if !matches!(self.warm.get(&image_id), Some(WarmState::Running | WarmState::Again)) {
             return;
         }
         if let Some(doc) = self.docs.get(&image_id) {
@@ -75,9 +78,12 @@ impl App {
                 self.send_job(Job::WarmSignatures { image_id, from });
             }
             None => {
-                self.warm.insert(image_id, WarmState::Done);
+                let again = self.warm.insert(image_id, WarmState::Done) == Some(WarmState::Again);
                 if on_strip {
                     self.image_state_mut(image_id).finish();
+                }
+                if again {
+                    self.start_warm(image_id);
                 }
             }
         }
@@ -101,9 +107,24 @@ impl App {
     pub(crate) fn harness_analysis_busy(&self, image_id: u64) -> (bool, bool, (usize, usize)) {
         (
             self.aa_active(image_id),
-            self.warm.get(&image_id) == Some(&WarmState::Running),
+            matches!(self.warm.get(&image_id), Some(WarmState::Running | WarmState::Again)),
             self.autoanalyze.get(&image_id).map_or((0, 0), |s| (s.done, s.total)),
         )
+    }
+
+    /// MEM-1b: чанк с `addr` в документе и он полный (не первый показ до
+    /// фактов образа, `worker::facts`); нет — запросить.
+    pub(crate) fn harness_full_listing_chunk(&mut self, image_id: u64, addr: u64) -> bool {
+        let key = ListingDoc::chunk_key(addr);
+        let first_show = self.docs.get(&image_id).and_then(|d| d.chunk_lines(key)).map(|lines| {
+            lines.iter().any(|l| {
+                l.comment.as_ref().is_some_and(|c| c.text.contains(crate::worker::FIRST_SHOW_NOTE))
+            })
+        });
+        match first_show {
+            Some(first) => !first,
+            None => self.harness_listing_chunk(image_id, addr),
+        }
     }
 
     /// Запросить чанк листинга с `addr`; `true` — он уже в документе.

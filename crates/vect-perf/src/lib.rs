@@ -15,6 +15,7 @@
 
 mod build;
 mod file;
+pub mod governor;
 mod human;
 mod meter;
 mod report;

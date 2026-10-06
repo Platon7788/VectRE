@@ -40,6 +40,13 @@ struct Cli {
     /// Транспорт stdio вместо HTTP: клиент запускает процесс сам.
     #[arg(long, conflicts_with_all = ["listen", "token"])]
     stdio: bool,
+    /// MEM-1b: потолок частной памяти процесса, ГиБ (сторож памяти + Job
+    /// Object Windows). Без флага — по умолчанию для машины: меньшее из
+    /// 60 % RAM и «RAM − 4 ГиБ»; допустимо 2 ГиБ … 90 % RAM. Выше
+    /// умолчания — на ответственности запустившего. Вызов, остановленный
+    /// сторожем, отвечает ошибкой `memory_ceiling: …`, сервер жив.
+    #[arg(long, value_name = "GIB")]
+    memory_ceiling: Option<u64>,
 }
 
 /// Стек каждого потока рантайма — рабочих и блокирующих (`spawn_blocking`).
@@ -75,6 +82,22 @@ async fn serve() -> anyhow::Result<()> {
     // LOG-1: версия, коммит и профиль в машинной строке отчётов.
     vect_perf::set_build_from_env!();
     let cli = Cli::parse();
+    // MEM-1b: сторож памяти и Job Object; прошлый запуск, кончившийся
+    // посреди вызова, — в журнал.
+    let (governor, lines) = vect_perf::governor::install_for_host(cli.memory_ceiling);
+    for (i, line) in lines.iter().enumerate() {
+        if i == 0 {
+            tracing::info!("{line}");
+        } else {
+            tracing::warn!("{line}");
+        }
+    }
+    let served = serve_with(cli).await;
+    governor.exit_clean();
+    served
+}
+
+async fn serve_with(cli: Cli) -> anyhow::Result<()> {
     // Один токен на остановку: транспорт SDK (дочерний, в `router`),
     // переписи обычных инструментов (смотрят между функциями) и задачи
     // (`shutdown_tasks` роняет их будущие) — всё гаснет от Ctrl-C.

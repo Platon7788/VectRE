@@ -23,6 +23,43 @@ pub fn caller_sites(
     ats.iter().map(|&at| caller_site_in(&ctx, ssa, frame, abi, at)).collect()
 }
 
+impl SiteCtx {
+    /// Место вызова `at` в `frame.calls` — первое с этим адресом; индекс —
+    /// один раз на `SiteCtx` (кадр у всех вопросов один).
+    pub(crate) fn frame_call<'f>(
+        &self,
+        frame: &'f Frame,
+        at: u64,
+    ) -> Option<&'f crate::frame::CallSite> {
+        self.frame_sites
+            .get_or_init(|| {
+                let mut index: ImageHashMap<u64, usize> = ImageHashMap::default();
+                for (i, c) in frame.calls.iter().enumerate() {
+                    index.entry(c.at).or_insert(i);
+                }
+                index
+            })
+            .get(&at)
+            .map(|&i| &frame.calls[i])
+    }
+
+    /// Сигнатура цели `addr` в списке вызываемых `callees` — первая с этим
+    /// адресом; индекс — один раз на `SiteCtx` (MEM-1b: у входа h3 150 000
+    /// вызовов, и поиск по списку на каждый был квадратом — 37 с `high`).
+    pub(crate) fn callee<'c, S>(&self, callees: &'c [(u64, S)], addr: u64) -> Option<&'c S> {
+        self.callee_at
+            .get_or_init(|| {
+                let mut index: ImageHashMap<u64, usize> = ImageHashMap::default();
+                for (i, (a, _)) in callees.iter().enumerate() {
+                    index.entry(*a).or_insert(i);
+                }
+                index
+            })
+            .get(&addr)
+            .map(|&i| &callees[i].1)
+    }
+}
+
 /// [`caller_site`] на заранее посчитанных картах функции.
 pub(crate) fn caller_site_in(
     ctx: &SiteCtx,
@@ -72,17 +109,7 @@ pub(crate) fn caller_site_in(
             placed.push((i, ValueKind::Float));
         }
     }
-    let site = ctx
-        .frame_sites
-        .get_or_init(|| {
-            let mut index: ImageHashMap<u64, usize> = ImageHashMap::default();
-            for (i, c) in frame.calls.iter().enumerate() {
-                index.entry(c.at).or_insert(i);
-            }
-            index
-        })
-        .get(&at)
-        .map(|&i| &frame.calls[i]);
+    let site = ctx.frame_call(frame, at);
     for arg in site.iter().flat_map(|c| &c.stack_args) {
         placed.push((arg.index, ValueKind::Int));
     }

@@ -9,7 +9,7 @@ use super::chunk::{build_chunk, data_names, string_xref_counts};
 use super::discovery::{cached_rows, load_functions, stopped_discovery};
 use super::dispatch::{emit_progress, is_project_job};
 use super::name_views::{View, name_view};
-use super::opened::{open_slot, slot_for};
+use super::opened::{open_slot_with, slot_for};
 use super::project_jobs::{
     add_image_to_project, load_user_seeds, open_scratch, try_load_function_index,
 };
@@ -125,6 +125,17 @@ pub(super) fn handle_job(
                 },
                 None => Arc::from(Vec::<u64>::new()),
             };
+            // MEM-1b: решения пользователя об областях кода — из проекта во
+            // вход базы слота; ошибка чтения — без них (авто), с warn'ом.
+            let regions = match project.as_deref() {
+                Some(p) => project_io
+                    .read(p, move |proj| proj.region_policies_of_image(image_id))
+                    .unwrap_or_else(|err| {
+                        tracing::warn!(image_id, %err, "region_policy read failed");
+                        std::collections::BTreeMap::new()
+                    }),
+                None => std::collections::BTreeMap::new(),
+            };
             // RV-D 16: из чего посчитан список — снимается до чтения образа:
             // файл, пересобранный во время или после анализа, с этим
             // отпечатком уже не совпадёт, и сохранённый индекс устареет.
@@ -204,8 +215,9 @@ pub(super) fn handle_job(
                     if let Some(g) = &mut index_phase {
                         g.pause();
                     }
-                    let slot = perf
-                        .open(&path, || open_slot(&path, pdb.as_deref(), Arc::clone(&user_seeds)));
+                    let slot = perf.open(&path, || {
+                        open_slot_with(&path, pdb.as_deref(), Arc::clone(&user_seeds), &regions)
+                    });
                     if let Some(g) = &mut index_phase {
                         g.resume();
                     }
@@ -307,6 +319,7 @@ pub(super) fn handle_job(
                     pdb.as_deref(),
                     &overlay,
                     Arc::clone(&user_seeds),
+                    &regions,
                     reopened,
                     task,
                     msgs,
@@ -457,6 +470,15 @@ pub(super) fn handle_job(
                 .map(|slot| Arc::from(&vect_db::image_diagnostic_groups(&slot.db, slot.img)[..]))
                 .ok_or_else(|| "image is not loaded".to_owned()),
         },
+        Job::Regions { image_id } => Msg::Regions {
+            image_id,
+            regions: slot_for(opened, image_id, msgs.epoch)
+                .map(|slot| super::regions::regions(&slot))
+                .ok_or_else(|| "image is not loaded".to_owned()),
+        },
+        Job::SetRegionPolicy { image_id, start, policy, project: path } => {
+            super::regions::set_policy(opened, project, msgs.epoch, image_id, start, policy, path)
+        }
         Job::WarmSignatures { image_id, from } => match slot_for(opened, image_id, msgs.epoch) {
             Some(slot) => super::warm::warm_batch(&slot, image_id, from),
             None => Msg::SignaturesWarmed {
@@ -466,6 +488,10 @@ pub(super) fn handle_job(
                 done: 0,
                 total: 0,
             },
+        },
+        Job::ImageFacts { image_id } => match slot_for(opened, image_id, msgs.epoch) {
+            Some(slot) => super::facts::compute(&slot, image_id),
+            None => Msg::ImageFacts { image_id, ready: false },
         },
         Job::ListingChunk { image_id, key, names, display, look, comments, generation } => {
             match slot_for(opened, image_id, msgs.epoch) {

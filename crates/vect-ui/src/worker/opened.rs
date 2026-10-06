@@ -47,14 +47,28 @@ pub(crate) fn open_job_image(
     }
 }
 
-/// Открыть образ базой без discovery — для пути с кэшированным индексом.
-/// `user_seeds` — B9b «Make function here» из `.vectre`; закладываем ДО
-/// возврата, чтобы будущие `functions_of` (например, из `Job::MakeFunction`
-/// на этом же слоте) их включали.
+/// Тесты: [`open_slot_with`] без решений об областях кода.
+#[cfg(test)]
 pub(super) fn open_slot(
     path: &std::path::Path,
     pdb: Option<&std::path::Path>,
     user_seeds: Arc<[u64]>,
+) -> Result<Opened, String> {
+    open_slot_with(path, pdb, user_seeds, &std::collections::BTreeMap::new())
+}
+
+/// Открыть образ базой без discovery — для пути с кэшированным индексом и
+/// перед discovery. `user_seeds` — B9b «Make function here» из `.vectre`;
+/// закладываем ДО возврата, чтобы будущие `functions_of` (например, из
+/// `Job::MakeFunction` на этом же слоте) их включали. `regions` — решения
+/// пользователя об областях кода из проекта (MEM-1b, `worker::regions`;
+/// ключ — `vect_project::annotation_key` начала области) — во вход базы,
+/// пока клонов нет.
+pub(super) fn open_slot_with(
+    path: &std::path::Path,
+    pdb: Option<&std::path::Path>,
+    user_seeds: Arc<[u64]>,
+    regions: &std::collections::BTreeMap<u64, String>,
 ) -> Result<Opened, String> {
     let shown = path.display().to_string();
     let pdb_bytes = match pdb {
@@ -74,6 +88,11 @@ pub(super) fn open_slot(
             user_seeds.iter().map(|&key| vect_project::annotation_va(key, base)).collect();
         set_user_seeds(&mut db, img, seeds_va);
     }
+    if !regions.is_empty() {
+        let base = img.parsed(&db).base();
+        let policy = super::regions::policy_from_project(regions, base);
+        vect_db::set_region_policy(&mut db, img, policy);
+    }
     let bits = img.parsed(&db).bits();
     // functions_final=false: discovery ещё не запускалась. Кэш-путь
     // (`try_load_function_index`) сразу поднимает флаг у своего клона.
@@ -92,6 +111,7 @@ pub(super) fn open_slot(
         l2: Arc::default(),
         seeds: Arc::new(Mutex::new(seeds::SeedState::opened_with(&user_seeds))),
         sig_ready: Arc::default(),
+        facts: Arc::default(),
     })
 }
 

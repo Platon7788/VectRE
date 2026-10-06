@@ -88,6 +88,8 @@ impl ActiveHost {
                 let _ = proxy.send_event(UserEvent::Repaint(Duration::ZERO));
             }
         });
+        // MEM-1b: сторож памяти и Job Object — только у окна GUI.
+        app.install_memory_governor();
         app.open_paths(paths);
 
         let mut diag = Diagnostics::new();

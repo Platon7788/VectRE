@@ -349,6 +349,29 @@ pub fn cfg<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Cfg {
     .unwrap_or_else(|| crate::cancel::unwind(db))
 }
 
+/// CFG функции с началом `entry` **без межпроцедурного**: блок режут
+/// только вызовы noreturn-импортов ([`noreturn_slots`]), локальные вызовы
+/// «возвращаются» — фаза 1 [`noreturn_functions`], тот же CFG, по которому
+/// строится сводка выходов. Не запрос и не мемо (MEM-1b, первый экран
+/// листинга): [`cfg`] любой функции ждёт [`noreturn_functions`] всего
+/// образа — на L2Reborn `L2.exe` минуты, — а листинг до фактов образа
+/// рисует этот CFG (`vect-ui`, `worker::facts`) и перерисовывает чанк,
+/// когда факты готовы. От [`cfg`] отличается только у функций, зовущих
+/// свои noreturn-функции: блок за таким вызовом ещё виден как код.
+///
+/// Отмена — как у [`cfg`] (проба базы, раскрутка `salsa::Cancelled`).
+pub fn local_cfg(db: &dyn Db, img: ImageInput, entry: u64) -> Cfg {
+    let _prof = prof_core::profile_scope!("db::local_cfg", "{:#x}", entry);
+    let limit = limit_of(db, img, entry);
+    let dis = disassembler(img.parsed(db).bits());
+    let exits = NoReturnTargets { functions: &[], slots: noreturn_slots(db, img) };
+    let cancel = crate::cancel::poll(db);
+    recover_cfg_until(&PageSource::new(db, img), &dis, entry, limit, &exits, &|| {
+        cancel.is_cancelled()
+    })
+    .unwrap_or_else(|| crate::cancel::unwind(db))
+}
+
 /// Адреса вызовов, на которых [`cfg`] функции `f` кончил блок, потому что
 /// они не возвращаются, — по возрастанию. Кадр (`analyze_frame_with`) по
 /// ним отличает функцию, которая не возвращается, от обрыва CFG.
@@ -651,6 +674,13 @@ pub(crate) fn ssa_raw_of<'db>(
     low: &LiftedFunc,
     purges: &ImageHashMap<u64, u32>,
 ) -> Result<SsaFunc, SsaBuildError> {
+    // MEM-1b: бюджет SSA (`call_budget::SSA_OPS_MAX`) — до построения, по
+    // размеру Low: функция больше — отказ с числами, как у любого отказа
+    // построителя (сигнатура — bottom с `Refusal`, декомпиляция — отказ).
+    let ops = low.ir.len();
+    if ops > crate::SSA_OPS_MAX {
+        return Err(SsaBuildError::TooLarge { ops, limit: crate::SSA_OPS_MAX });
+    }
     let layout = X86Lifter::new(img.parsed(db).bits()).layout();
     build_ssa_with_purges(low, cfg(db, img, f), &layout, purges)
 }

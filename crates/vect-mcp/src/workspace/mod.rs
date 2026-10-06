@@ -23,6 +23,7 @@
 
 pub mod gui;
 mod headless;
+mod reads;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -39,6 +40,7 @@ pub use gui::{
     GuiContext, GuiFunction, GuiGone, GuiLink, GuiProject, HighlightMode, MAX_HIGHLIGHT,
     MESSAGE_INTERVAL, MessageLevel, SlotGone, TabGone, TabInfo, TabRef, TabState, context_moved,
 };
+pub use reads::{ReadError, with_tool};
 
 /// Отказ синхронного API отдельного сервера в GUI-хосте.
 const BLOCKING_IN_GUI: &str =
@@ -105,32 +107,6 @@ pub enum NoSuchImage {
     /// прежнего проекта).
     #[error("no such image: {0} (the project changed in the GUI)")]
     ProjectChanged(String),
-}
-
-/// Ошибка чтения на снимке — то, что не ошибка ядра.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ReadError {
-    /// Клиент отменил запрос (`notifications/cancelled`) до того, как снимок
-    /// ответил; ответа по спеку MCP не будет.
-    #[error("request cancelled")]
-    Cancelled,
-    /// Замыкание запаниковало в блокирующем потоке. Сервер продолжает жить;
-    /// текст паники — для диагностики.
-    #[error("the query panicked: {0}")]
-    Panicked(String),
-    /// Патчи отменяли снимок `N` попыток подряд. Предел нужен, потому что
-    /// `rmcp` не роняет будущее обработчика при отмене, а рабочее
-    /// пространство общее для всех клиентов: без предела один читатель
-    /// под непрерывным потоком чужих патчей крутился бы вечно.
-    #[error("запрос отменялся патчами {0} раз подряд")]
-    Starved(usize),
-    /// GUI-хост: вкладку образа закрыли, пока шёл запрос. Ошибка аргумента
-    /// (`invalid_params`), как чужой идентификатор.
-    #[error("no such image: {0} (closed in the GUI)")]
-    Closed(String),
-    /// GUI-хост: GUI закрывается, очередь пула закрыта.
-    #[error("VectRE GUI is closing")]
-    GuiGone,
 }
 
 /// Сколько раз [`ImageSlot::with_db`] повторяет `f` после отмены патчем,
@@ -382,9 +358,11 @@ impl ImageSlot {
     where
         T: Send + 'static,
     {
+        // MEM-1b: корень чтения для сторожа памяти — инструмент и образ.
+        let root = reads::root_of(&vect_perf::image_name(Path::new(&self.path)));
         match &self.backend {
-            SlotBackend::Own(own) => own.with_db(ct, f).await,
-            SlotBackend::Gui(gui) => gui.with_db(prio, ct, f).await,
+            SlotBackend::Own(own) => own.with_db(ct, root, f).await,
+            SlotBackend::Gui(gui) => gui.with_db(prio, ct, root, f).await,
         }
     }
 

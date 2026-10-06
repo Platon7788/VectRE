@@ -11,6 +11,10 @@ use crate::settings::format::{Document, Value};
 /// Current config schema version, written under `[meta]`.
 pub const SCHEMA: i64 = 1;
 
+/// MEM-1b: наибольший потолок памяти, который настройка вообще держит
+/// (ГиБ); у машины — свой предел `0,9 × RAM` при применении.
+pub const MEMORY_CEILING_MAX_GIB: u32 = 4096;
+
 /// Cap for remembered `.vectre` paths in Settings.
 pub const RECENT_PROJECTS_CAP: usize = 8;
 
@@ -45,6 +49,10 @@ pub struct ApplicationSettings {
     /// LST-2: frame names in operands and the XREF cap
     /// (`listing_frame_names`, `listing_xrefs`).
     pub listing: crate::listing_look::ListingLook,
+    /// MEM-1b: потолок частной памяти процесса в ГиБ (`memory_ceiling_gib`)
+    /// — сторож и Job Object; `0` — по умолчанию для этой машины
+    /// (`vect_perf::governor::Ceiling::default_for`).
+    pub memory_ceiling_gib: u32,
 }
 
 impl Default for ApplicationSettings {
@@ -60,6 +68,7 @@ impl Default for ApplicationSettings {
             autosave_logs: false,
             name_display: vect_db::NameDisplay::Short,
             listing: crate::listing_look::ListingLook::default(),
+            memory_ceiling_gib: 0,
         }
     }
 }
@@ -350,6 +359,9 @@ impl Settings {
                     n.clamp(1, i64::from(crate::listing_look::XREF_CAP_MAX)) as u8
                 }),
         };
+        let memory_ceiling_gib = doc
+            .get_int("application", "memory_ceiling_gib")
+            .map_or(0, |n| n.clamp(0, i64::from(MEMORY_CEILING_MAX_GIB)) as u32);
         let layout = doc.get_str("tiles", "layout").unwrap_or("").to_owned();
         let port = |key: &str, default: u16| {
             doc.get_int("mcp", key).unwrap_or(i64::from(default)).clamp(1, 65535) as u16
@@ -369,6 +381,7 @@ impl Settings {
                 autosave_logs,
                 name_display,
                 listing,
+                memory_ceiling_gib,
             },
             tiles: TilesSettings { layout },
             mcp: McpSettings {
@@ -439,6 +452,10 @@ impl Settings {
         let look = self.application.listing;
         doc.set("application", "listing_frame_names", Value::Bool(look.frame_names));
         doc.set("application", "listing_xrefs", Value::Int(i64::from(look.xref_cap)));
+        if self.application.memory_ceiling_gib != 0 {
+            let gib = i64::from(self.application.memory_ceiling_gib);
+            doc.set("application", "memory_ceiling_gib", Value::Int(gib));
+        }
         if !self.tiles.layout.is_empty() {
             doc.set("tiles", "layout", Value::Str(self.tiles.layout.clone()));
         }
@@ -591,6 +608,21 @@ mod tests {
         assert_eq!(Settings::from_document(&wide).application.listing.xref_cap, 64);
         let zero = crate::settings::format::parse("[application]\nlisting_xrefs = 0\n").unwrap();
         assert_eq!(Settings::from_document(&zero).application.listing.xref_cap, 1);
+    }
+
+    /// MEM-1b: потолок памяти — `memory_ceiling_gib`; `0` (по умолчанию
+    /// машины) не пишется, отрицательное — умолчание.
+    #[test]
+    fn memory_ceiling_round_trips_and_auto_is_not_written() {
+        let mut s = Settings::default();
+        assert_eq!(s.application.memory_ceiling_gib, 0);
+        assert!(!format!("{:?}", s.to_document()).contains("memory_ceiling"));
+        s.application.memory_ceiling_gib = 24;
+        let back = Settings::from_document(&s.to_document());
+        assert_eq!(back.application.memory_ceiling_gib, 24);
+        let bad =
+            crate::settings::format::parse("[application]\nmemory_ceiling_gib = -3\n").unwrap();
+        assert_eq!(Settings::from_document(&bad).application.memory_ceiling_gib, 0);
     }
 
     #[test]

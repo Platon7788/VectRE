@@ -302,6 +302,12 @@ impl ListingDoc {
         self.chunks.contains_key(&key)
     }
 
+    /// Строки посчитанного чанка (харнесс, тесты).
+    #[cfg(any(test, feature = "test-harness"))]
+    pub fn chunk_lines(&self, key: u64) -> Option<&[Line]> {
+        self.chunks.get(&key).map(|c| c.lines.as_slice())
+    }
+
     /// Забыть все чанки — строки несли имена, которые изменились. Сбрасывает
     /// и «память» о числе строк каждого чанка, и калибровку средней длины
     /// инструкции: свежий пересчёт начинается с чистого AVG.

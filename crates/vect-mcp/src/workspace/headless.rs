@@ -165,7 +165,12 @@ impl OwnSlot {
     }
 
     /// Контракт — [`ImageSlot::with_db`].
-    pub(super) async fn with_db<T, F>(&self, ct: CancellationToken, f: F) -> Result<T, ReadError>
+    pub(super) async fn with_db<T, F>(
+        &self,
+        ct: CancellationToken,
+        root: String,
+        f: F,
+    ) -> Result<T, ReadError>
     where
         T: Send + 'static,
         F: Fn(&Database, ImageInput) -> T + Send + Sync + 'static,
@@ -179,7 +184,7 @@ impl OwnSlot {
             // задания и локальная отмена salsa снимка), а не только
             // следующую попытку. Страж — и на уроненное будущее (задачу
             // `TaskManager` роняет по TTL): работа без читателя не живёт.
-            let stop = vect_db::QueryStop::new();
+            let stop = vect_db::QueryStop::named(root.clone());
             let _stop_on_drop = StopOnDrop(stop.clone());
             let f = f.clone();
             let db = self.db.clone();
@@ -233,6 +238,10 @@ impl OwnSlot {
             };
             if let Some(v) = out {
                 return Ok(v);
+            }
+            // MEM-1b: остановил сторож памяти — отказ с причиной, не повтор.
+            if let Some(refusal) = stop.refusal() {
+                return Err(ReadError::MemoryCeiling(refusal.to_string()));
             }
             // Патч отменил снимок — повторяем на новой ревизии (или
             // отменили нас — тогда отказ на входе следующей попытки).

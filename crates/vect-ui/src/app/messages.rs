@@ -492,6 +492,23 @@ impl App {
             Msg::SignaturesWarmed { image_id, warmed, next, done, total } => {
                 self.on_signatures_warmed(image_id, &warmed, next, done, total);
             }
+            // MEM-1b: чанки первого показа (без сигнатур и перекрёстков) —
+            // пересобрать полными; как смена имён, но анализ не повторяется.
+            // MEM-1b: сторож памяти остановил задание — почему, тостом.
+            Msg::MemoryRefusal { text } => {
+                tracing::warn!("{text}");
+                self.toasts.push_warn(text);
+            }
+            Msg::ImageFacts { image_id, ready } => {
+                if ready {
+                    self.names_changed(image_id);
+                    self.request_regions(image_id);
+                }
+            }
+            Msg::Regions { image_id, regions } => self.on_regions(image_id, regions),
+            Msg::RegionPolicySet { image_id, result } => {
+                self.on_region_policy_set(image_id, result);
+            }
 
             Msg::SeedsApplied { image_id, rev, outcome } => {
                 // MG-4: `make_function` агента ждёт своего seed'а во входе слота.
@@ -646,6 +663,9 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::DataNames { image_id }
         | Job::Diagnostics { image_id }
         | Job::WarmSignatures { image_id, .. }
+        | Job::ImageFacts { image_id }
+        | Job::Regions { image_id }
+        | Job::SetRegionPolicy { image_id, .. }
         | Job::ListingChunk { image_id, .. }
         | Job::Xrefs { image_id, .. }
         | Job::ApplySeeds { image_id, .. }
@@ -687,6 +707,9 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::DataNames { image_id, .. }
         | Msg::Diagnostics { image_id, .. }
         | Msg::SignaturesWarmed { image_id, .. }
+        | Msg::ImageFacts { image_id, .. }
+        | Msg::Regions { image_id, .. }
+        | Msg::RegionPolicySet { image_id, .. }
         | Msg::CommentSet { image_id, .. }
         | Msg::UserFunctionAdded { image_id, .. }
         | Msg::ListingChunk { image_id, .. }
@@ -710,6 +733,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::ProjectOverlayFailed { .. }
         | Msg::ProjectImages { .. }
         | Msg::ProjectFileDone { .. }
-        | Msg::WorkerPanicked { .. } => None,
+        | Msg::WorkerPanicked { .. }
+        | Msg::MemoryRefusal { .. } => None,
     }
 }

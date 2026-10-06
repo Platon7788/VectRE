@@ -137,16 +137,24 @@ fn simplify_with(
     // Символ `Other` → опкод: обратный путь не разбирает строку (DEC-20),
     // незнакомый символ — не паника, а отказ переписать этот корень.
     let mut ops: FxHashMap<Symbol, OpCode> = FxHashMap::default();
-    let recs: Vec<RecExpr<HighLang>> =
-        roots.iter().map(|&r| to_recexpr(high, r, &mut ops)).collect();
     let wall = meter.budget().wall.unwrap_or(Duration::MAX);
+    let limit = meter.budget().egraph_nodes as usize;
     let mut runner = Runner::<HighLang, ()>::default()
-        .with_node_limit(meter.budget().egraph_nodes as usize)
+        .with_node_limit(limit)
         .with_iter_limit(meter.budget().iterations as usize)
         .with_time_limit(wall)
         .with_scheduler(SimpleScheduler);
-    for rec in &recs {
-        runner = runner.with_expr(rec);
+    for &root in &roots {
+        runner = runner.with_expr(&to_recexpr(high, root, &mut ops));
+        // MEM-1b: граф уже больше предела узлов — `egg` остановится до
+        // первой переписи (`check_limits` в начале итерации), переписывать
+        // нечего, а извлечение и обратная запись лишь скопировали бы все
+        // деревья функции (вход h3 на краю бюджета SSA: +400 МиБ за вызов).
+        // Ответ тот же — исчерпание бюджета e-графа, деревья как были.
+        let size = runner.egraph.total_size();
+        if size > limit {
+            return meter.spend_egraph(u32::try_from(size).unwrap_or(u32::MAX));
+        }
     }
     let runner = runner.run(rules);
     let extracted: Vec<RecExpr<HighLang>> = {

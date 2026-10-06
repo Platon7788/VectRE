@@ -203,6 +203,14 @@ impl Slots {
         }
     }
 
+    /// Имя файла образа открытого слота (MEM-1b: корень задания для
+    /// сторожа памяти) — без клона базы.
+    pub(super) fn name_of(&self, image_id: u64) -> Option<String> {
+        let map = self.lock();
+        let path = &map.open.get(&image_id)?.path;
+        Some(vect_perf::image_name(std::path::Path::new(path)))
+    }
+
     /// Держит ли пул образ (в карте или в отлучке).
     #[cfg(test)]
     pub(super) fn contains(&self, image_id: u64) -> bool {
@@ -459,6 +467,7 @@ mod tests {
         let slot = open_slot(&path, None, Arc::from(Vec::<u64>::new())).expect("corpus");
         slot.db.set_telemetry(true);
         slot.functions_final.store(true, Ordering::Relaxed);
+        slot.facts.mark_ready();
         Some(slot)
     }
 
@@ -680,6 +689,7 @@ mod tests {
         let t = Instant::now();
         let _ = functions(&slot.db, slot.img).len();
         slot.functions_final.store(true, Ordering::Relaxed);
+        slot.facts.mark_ready();
         eprintln!("discovery {:?}", t.elapsed());
         let sections = crate::worker::doc_sections(slot.img.parsed(&slot.db));
         let text = sections.iter().find(|s| s.executable).expect("code section");

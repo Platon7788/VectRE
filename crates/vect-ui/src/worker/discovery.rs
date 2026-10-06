@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use vect_db::queries::functions as functions_of;
 
-use super::opened::open_slot;
+use super::opened::open_slot_with;
 use super::protocol::Msg;
 use super::{Loaded, Opened, Out, perf, seeds};
 use crate::analysis::{AnalysisPhase, AnalysisTask};
@@ -117,6 +117,7 @@ pub(super) fn load_functions<F, P, O>(
     pdb: Option<&std::path::Path>,
     overlay: &BTreeMap<u64, String>,
     user_seeds: Arc<[u64]>,
+    regions: &BTreeMap<u64, String>,
     opened: Option<Opened>,
     task: AnalysisTask,
     msgs: &Out,
@@ -140,7 +141,7 @@ where
             let size_bit = file_size.map(format_bytes_short).unwrap_or_else(|| "…".to_string());
             report(AnalysisPhase::Reading, Some(0.08), format!("read · {size_bit}"));
             report(AnalysisPhase::Parsing, Some(0.18), format!("PE headers · {size_bit}"));
-            perf.open(path, || open_slot(path, pdb, user_seeds))?
+            perf.open(path, || open_slot_with(path, pdb, user_seeds, regions))?
         }
     };
     let parsed = slot.img.parsed(&slot.db);

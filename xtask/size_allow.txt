@@ -8,7 +8,7 @@ crates/vect-mcp/src/tools/mod.rs 2199
 crates/vect-decomp/src/c_print.rs 2160
 crates/vect-project/src/lib.rs 1877
 crates/vect-lift/tests/oracle_mode64.rs 1735
-crates/vect-decomp/src/high.rs 1551
+crates/vect-decomp/src/high.rs 1442
 crates/vect-image/src/pe.rs 1463
 crates/vect-decomp/tests/structure_gold_test.rs 1362
 crates/vect-analysis/src/discovery.rs 1356

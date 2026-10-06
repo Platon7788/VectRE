@@ -463,6 +463,7 @@ impl GuiSlot {
         &self,
         prio: AgentPriority,
         ct: CancellationToken,
+        root: String,
         f: F,
     ) -> Result<T, ReadError>
     where
@@ -474,7 +475,7 @@ impl GuiSlot {
             if ct.is_cancelled() {
                 return Err(ReadError::Cancelled);
             }
-            let stop = QueryStop::new();
+            let stop = QueryStop::named(root.clone());
             // Уроненное будущее останавливает задание — и начатое (флаг и
             // отмена salsa клона), и ждущее в очереди (`run` его не
             // исполнит).
@@ -509,7 +510,13 @@ impl GuiSlot {
                 }
                 // Отмена записью seed'ов — повтор на новой ревизии; отмена
                 // запроса — отказ на входе следующей попытки.
-                Ok(JobEnd::Cancelled { queued }) => crate::journal::add_queued(queued),
+                Ok(JobEnd::Cancelled { queued }) => {
+                    crate::journal::add_queued(queued);
+                    // MEM-1b: остановил сторож памяти GUI — отказ, не повтор.
+                    if let Some(refusal) = stop.refusal() {
+                        return Err(ReadError::MemoryCeiling(refusal.to_string()));
+                    }
+                }
                 Ok(JobEnd::SlotGone) => return Err(ReadError::Closed(self.id.to_string())),
                 Ok(JobEnd::Panicked(text)) => return Err(ReadError::Panicked(text)),
             }

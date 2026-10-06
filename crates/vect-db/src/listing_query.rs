@@ -11,6 +11,7 @@
 //! [`function_census`]: crate::function_census
 
 use vect_analysis::CodeSource;
+use vect_ir::Cfg;
 
 use crate::queries::{Function, cfg, disassembler};
 use crate::{Db, ImageInput, PageSource};
@@ -76,9 +77,21 @@ pub fn listing_in<'db>(
     range: std::ops::Range<u64>,
 ) -> Listing {
     let _prof = prof_core::profile_scope!("db::listing_in", "{:#x}", f.entry(db));
+    listing_in_cfg(db, img, cfg(db, img, f), range)
+}
+
+/// [`listing_in`] по готовому CFG `graph` — тот же обход и тот же текст.
+/// MEM-1b: листинг до фактов образа рисует
+/// [`crate::queries::local_cfg`] — без ожидания `noreturn_functions` всего
+/// образа.
+pub fn listing_in_cfg(
+    db: &dyn Db,
+    img: ImageInput,
+    graph: &Cfg,
+    range: std::ops::Range<u64>,
+) -> Listing {
     let dis = disassembler(img.parsed(db).bits());
     let src = PageSource::new(db, img);
-    let graph = cfg(db, img, f);
     let mut blocks = Vec::new();
 
     for (_, block) in graph.blocks() {

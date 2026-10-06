@@ -26,6 +26,7 @@ fn corpus() -> Option<(Opened, u64, u64)> {
     let slot = open_slot(&path, Some(&pdb), Arc::from(Vec::<u64>::new())).expect("corpus");
     let _ = functions_of(&slot.db, slot.img).clone();
     slot.functions_final.store(true, Ordering::Relaxed);
+    slot.facts.mark_ready();
     let pdb_names = vect_db::pdb_names(&slot.db, slot.img).clone();
     let addr = |n: &str| *pdb_names.iter().find(|(_, x)| *x == n).map(|(a, _)| a).expect(n);
     Some((slot.clone(), addr("busy"), addr("main")))

@@ -9,12 +9,20 @@
 
 #![forbid(unsafe_code)]
 
+mod memory;
 mod perf;
 mod prewarm;
 mod prof;
+mod project_cmd;
+mod regions;
+
+use project_cmd::{
+    apply_seeds, load_project, project_add, project_comment, project_new, project_open,
+    project_rename, project_undo,
+};
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -26,7 +34,6 @@ use vect_db::{
     types as types_of,
 };
 use vect_lift::x86::X86Lifter;
-use vect_project::{Project, input_annotation_key};
 
 #[derive(Parser)]
 #[command(name = "vectre", version, about = "VectRE — reverse engineering engine")]
@@ -43,6 +50,13 @@ struct Cli {
     /// команды не меняется.
     #[arg(long, global = true)]
     perf: bool,
+    /// MEM-1b: потолок частной памяти процесса, ГиБ (сторож памяти + Job
+    /// Object Windows); без флага — меньшее из 60 % RAM и «RAM − 4 ГиБ»,
+    /// допустимо 2 ГиБ … 90 % RAM (выше умолчания — на ответственности
+    /// запустившего). Команда, остановленная сторожем, кончается ошибкой
+    /// `memory_ceiling: …`.
+    #[arg(long, global = true, value_name = "GIB")]
+    memory_ceiling: Option<u64>,
     #[command(subcommand)]
     command: Command,
 }
@@ -67,7 +81,8 @@ impl Command {
             | Command::Census { path, .. }
             | Command::SsaCensus { path, .. }
             | Command::Incremental { path, .. }
-            | Command::Warm { path } => Some(path),
+            | Command::Warm { path }
+            | Command::Regions { path, .. } => Some(path),
             Command::Project { .. } => None,
         }
     }
@@ -236,6 +251,13 @@ enum Command {
     /// компоненты графа вызовов, сигнатуры снизу вверх; время фаз, пик
     /// памяти, сработавшие бюджеты.
     Warm { path: String },
+    /// MEM-1b: области кода и решение о каждой (правдоподобие, решение
+    /// пользователя из `--project`): исключённая — без межпроцедурного.
+    Regions {
+        path: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -331,6 +353,7 @@ fn main() -> Result<()> {
     install_panic_hook();
     vect_perf::set_build_from_env!();
     let cli = Cli::parse();
+    let governor = memory::install(cli.memory_ceiling);
     // `--prof`: профайлер процесса с записью в файл; коллектор — фоновый:
     // без слива кольца потоков переполнились бы на первом же образе.
     let recording = cli.prof.as_deref().map(prof::Recording::start).transpose()?;
@@ -345,9 +368,10 @@ fn main() -> Result<()> {
     let outcome = std::thread::Builder::new()
         .name("vectre".into())
         .stack_size(vect_db::ANALYSIS_STACK)
-        .spawn(move || run(command))
+        .spawn(move || memory::run_governed(|| run(command)))
         .context("spawning the command thread")?
         .join();
+    governor.exit_clean();
     // После вывода команды и при ошибке тоже: отчёт об отказе открытия —
     // тоже отчёт.
     if let Some(perf) = perf {
@@ -401,6 +425,7 @@ fn run(command: Command) -> Result<()> {
         Command::SsaCensus { path, states } => ssa_census(&path, states),
         Command::Incremental { path, patches } => incremental(&path, patches),
         Command::Warm { path } => prewarm::run(&path),
+        Command::Regions { path, project } => regions::run(&path, project.as_deref()),
         Command::Project { command } => match command {
             ProjectCommand::New { path } => project_new(&path),
             ProjectCommand::Open { path } => project_open(&path),
@@ -426,154 +451,12 @@ fn open(path: &str) -> Result<(Database, ImageInput)> {
     perf::open(path)
 }
 
-fn image_paths_match(stored: &Path, given: &Path) -> bool {
-    if stored == given {
-        return true;
-    }
-    // Путь из `.vectre` — недоверенные данные: сетевой путь или устройство
-    // не канонизируются (SMB-сессия с NTLM-ответом / вечное чтение).
-    if vect_project::is_share_or_device(stored) {
-        return false;
-    }
-    match (vect_project::canonical_path(stored), vect_project::canonical_path(given)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
-/// Что `--project` даёт команде: overlay имён образа и его
-/// пользовательские seed'ы («Make function» UI).
-struct ProjectView {
-    overlay: BTreeMap<u64, String>,
-    seeds: Vec<u64>,
-}
-
-fn load_project(project: Option<&str>, image_path: &str) -> Result<Option<ProjectView>> {
-    let Some(path) = project else {
-        return Ok(None);
-    };
-    let p = open_read(path)?;
-    let given = Path::new(image_path);
-    let found = p.images()?.into_iter().find(|img| image_paths_match(&img.path, given));
-    let Some(id) = found.map(|i| i.id) else {
-        return Ok(Some(ProjectView { overlay: BTreeMap::new(), seeds: Vec::new() }));
-    };
-    let overlay = p.names_of_image(id).with_context(|| format!("reading overlay of {path}"))?;
-    let seeds =
-        p.user_functions_of_image(id).with_context(|| format!("reading seeds of {path}"))?;
-    Ok(Some(ProjectView { overlay, seeds }))
-}
-
-/// Seed'ы проекта (RVA) — во вход базы, как делает UI при открытии образа:
-/// у `vectre` с `--project` тот же список функций, что у UI и сервера.
-fn apply_seeds(db: &mut Database, img: ImageInput, view: Option<&ProjectView>) {
-    let Some(view) = view.filter(|v| !v.seeds.is_empty()) else { return };
-    let base = img.parsed(db).base();
-    let vas: Vec<u64> =
-        view.seeds.iter().map(|&key| vect_project::annotation_va(key, base)).collect();
-    vect_db::set_user_seeds(db, img, std::sync::Arc::from(vas));
-}
-
 /// Имя из свёрнутой карты; адреса, которого там нет, — `sub_*`.
 fn name_of(names: &BTreeMap<u64, String>, addr: u64) -> String {
     names
         .get(&addr)
         .cloned()
         .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None, None))
-}
-
-fn project_new(path: &str) -> Result<()> {
-    Project::create(Path::new(path))?;
-    println!("created {path}");
-    Ok(())
-}
-
-/// `.vectre` на чтение: общий замок, без миграции старой схемы; занятый
-/// файл (UI пишет) ждём с заявкой, как MCP.
-fn open_read(path: &str) -> Result<vect_project::Held> {
-    vect_project::open_patiently(Path::new(path), true, vect_project::PEER_WAIT)
-        .with_context(|| format!("opening {path}"))
-}
-
-/// `.vectre` на запись (старая схема мигрирует с копией `.v<N>.bak`).
-fn open_write(path: &str) -> Result<vect_project::Held> {
-    let p = vect_project::open_patiently(Path::new(path), false, vect_project::PEER_WAIT)
-        .with_context(|| format!("opening {path}"))?;
-    if let Some(m) = p.migration() {
-        eprintln!(
-            "{path}: migrated from schema {}; the old file is kept as {}",
-            m.from,
-            m.backup.display()
-        );
-    }
-    Ok(p)
-}
-
-/// RVA адреса `addr` образа `image_id`: запись — короткое чтение проекта,
-/// разбор образа — с отпущенным проектом (UI в это время пишет).
-fn rva_in_project(project: &str, image_id: u64, addr: u64) -> Result<u64> {
-    let rec = open_read(project)?
-        .image(image_id)?
-        .with_context(|| format!("no image {image_id} in {project}"))?;
-    if vect_project::is_share_or_device(&rec.path) {
-        bail!("{}: network paths and devices are not opened", rec.path.display());
-    }
-    let image = vect_image::Image::open_path(&rec.path)
-        .with_context(|| format!("parsing {}", rec.path.display()))?;
-    Ok(input_annotation_key(addr, image.base(), rec.kind))
-}
-
-fn project_open(path: &str) -> Result<()> {
-    let p = open_read(path)?;
-    let images = p.images()?;
-    println!("{path}: {} images", images.len());
-    for img in &images {
-        let kind = img.kind.as_str();
-        match &img.pdb {
-            Some(pdb) => {
-                println!("  {}  {kind}  {}  pdb {}", img.id, img.path.display(), pdb.display())
-            }
-            None => println!("  {}  {kind}  {}", img.id, img.path.display()),
-        }
-    }
-    Ok(())
-}
-
-fn project_add(project: &str, image: &str, pdb: Option<&str>) -> Result<()> {
-    let sidecar = Path::new(image).with_extension("pdb");
-    let pdb_buf: Option<PathBuf> =
-        pdb.map(PathBuf::from).or_else(|| sidecar.is_file().then_some(sidecar));
-    // Хеш образа — до открытия проекта: файл не заперт, пока он считается.
-    let prepared = vect_project::prepare_image(Path::new(image), pdb_buf.as_deref())?;
-    let id = open_write(project)?.add_prepared(&prepared)?;
-    println!("added {id} {image}");
-    Ok(())
-}
-
-fn project_rename(project: &str, image_id: u64, addr: u64, name: &str) -> Result<()> {
-    let rva = rva_in_project(project, image_id, addr)?;
-    open_write(project)?.rename_function(image_id, rva, name)?;
-    println!("renamed {image_id} {addr:#x} -> {name}");
-    Ok(())
-}
-
-/// Overlay-комментарий по адресу — тот же контракт, что у
-/// `project_rename`: путь образа резолвится по `image_id`, `addr`
-/// (VA, часто PDB) сворачивается в ключ через `input_annotation_key`. Пустой
-/// `text` — маркер удаления (`Project::set_comment` пишет обе версии
-/// в журнал OPS, undo вернёт).
-fn project_comment(project: &str, image_id: u64, addr: u64, text: &str) -> Result<()> {
-    let rva = rva_in_project(project, image_id, addr)?;
-    open_write(project)?.set_comment(image_id, rva, text)?;
-    let shown = if text.is_empty() { "<cleared>" } else { text };
-    println!("comment {image_id} {addr:#x} := {shown}");
-    Ok(())
-}
-
-fn project_undo(project: &str) -> Result<()> {
-    open_write(project)?.undo()?;
-    println!("undone");
-    Ok(())
 }
 
 fn functions(path: &str, project: Option<&str>) -> Result<()> {
@@ -837,6 +720,7 @@ fn census(path: &str, top: usize, intrinsics: bool) -> Result<()> {
     });
 
     print!("{}", vect_print::census(path, img.parsed(&db).bits(), c, top, intrinsics));
+    print!("{}", regions::census_note(&db, img).unwrap_or_default());
     Ok(())
 }
 

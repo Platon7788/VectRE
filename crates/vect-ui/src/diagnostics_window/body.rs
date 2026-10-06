@@ -17,6 +17,7 @@ fn state_line(ui: &mut Ui, text: &str, color: egui::Color32) {
 
 pub(super) fn body(ui: &mut Ui, fr: &DiagnosticsFrame<'_>, win: &mut DiagnosticsWindow) {
     let loc = fr.loc;
+    super::regions::section(ui, fr, win);
     let groups = match fr.groups {
         Some(Ok(groups)) => Arc::clone(groups),
         Some(Err(err)) => {

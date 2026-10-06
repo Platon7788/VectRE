@@ -374,3 +374,59 @@ fn worker_pool_spawns_at_least_two_threads() {
     let got = (0..2).filter_map(|_| recv_reply(&worker)).count();
     assert_eq!(got, 2, "pool should complete both jobs");
 }
+
+/// MEM-1b: задание пула под сторожем памяти: утечка внутри задания (тело,
+/// которое смотрит флаг задания, как пробы запросов) останавливается до
+/// потолка — ответ задания — отказ `memory_ceiling` с корнем и числами, тост
+/// ушёл; повтор того же автоматического корня отказывает сразу, не
+/// исполняя тела; действие пользователя (повтор) — исполняет. Сторож —
+/// свой, с потолком «сейчас + 1,25 ГиБ» (срыв на 1 ГиБ ниже): утечка —
+/// сотни МиБ, не гигабайты.
+#[test]
+fn a_leaking_job_ends_with_a_memory_ceiling_refusal_and_the_pool_lives() {
+    use super::super::dispatch::{Governed, try_cancellable};
+    use vect_perf::governor::{Ceiling, GIB, Governor, POLL, private_now};
+    let base = private_now().expect("private bytes");
+    let gov = Governor::new(Ceiling { hard: base + GIB + GIB / 4 }, POLL, None);
+    let (tx, _rx) = mpsc::channel();
+    let inbox = JobInbox::new(tx);
+    let fail = PanicFallback::Failed { image_id: 1, rva: None };
+    let root = "autoanalysis of 0x401000 in leak.exe";
+    let toasts = std::sync::Mutex::new(Vec::new());
+    let notify = |m: Msg| toasts.lock().unwrap().push(m);
+    let t = Instant::now();
+    let governed = Governed { gov: Some(&gov), root: Some((root.into(), false)), notify: &notify };
+    let msg = try_cancellable(&inbox, 5, &fail, governed, || {
+        let flag = vect_db::job_flag().expect("the job flag");
+        let mut held: Vec<Vec<u8>> = Vec::new();
+        loop {
+            held.push(vec![1u8; 32 << 20]);
+            if flag.load(Ordering::Relaxed) {
+                vect_db::unwind_cancelled();
+            }
+            assert!(t.elapsed() < Duration::from_secs(60), "the leak was not stopped");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let Some(Msg::Failed { err, .. }) = msg else { panic!("not a memory_ceiling refusal") };
+    assert!(err.starts_with(&format!("memory_ceiling: {root} stopped")), "{err}");
+    assert!(
+        matches!(toasts.lock().unwrap().as_slice(), [Msg::MemoryRefusal { text }] if *text == err),
+        "the toast says the same"
+    );
+    // Автоматический повтор того же корня — отказ сразу, тело не идёт.
+    let ran = std::cell::Cell::new(false);
+    let governed = Governed { gov: Some(&gov), root: Some((root.into(), false)), notify: &notify };
+    let again = try_cancellable(&inbox, 5, &fail, governed, || {
+        ran.set(true);
+        Msg::WorkerPanicked { err: String::new() }
+    });
+    assert!(!ran.get());
+    assert!(
+        matches!(&again, Some(Msg::Failed { err, .. }) if err.contains("not repeated automatically"))
+    );
+    // Пользователь повторил — исполняется.
+    let governed = Governed { gov: Some(&gov), root: Some((root.into(), true)), notify: &notify };
+    let retried = try_cancellable(&inbox, 5, &fail, governed, || Msg::ImageClosed { image_id: 1 });
+    assert!(matches!(retried, Some(Msg::ImageClosed { image_id: 1 })));
+}
