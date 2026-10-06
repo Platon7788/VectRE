@@ -22,6 +22,8 @@ mod meter;
 mod report;
 pub mod stamp;
 mod sys;
+#[cfg(feature = "mimalloc-trial")]
+pub mod trial_alloc;
 
 use std::collections::VecDeque;
 use std::path::Path;

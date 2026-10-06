@@ -10,11 +10,18 @@
 /// и закоммиченные ею (`cbCommitted`).
 #[must_use]
 pub fn heap_bytes() -> Option<(u64, u64)> {
+    // MCP-1 (7e): под пробным `mimalloc` куча процесса пуста — живые байты
+    // считает обёртка, закоммиченное — статистика `mimalloc`.
+    #[cfg(feature = "mimalloc-trial")]
+    return Some(crate::trial_alloc::heap_bytes());
+    #[cfg(not(feature = "mimalloc-trial"))]
     imp::heap_bytes()
 }
 
 #[cfg(all(windows, feature = "measure"))]
 #[allow(unsafe_code)]
+// MCP-1 (7e): под пробным `mimalloc` куча процесса не спрашивается.
+#[cfg_attr(feature = "mimalloc-trial", allow(dead_code))]
 mod imp {
     use windows_sys::Win32::System::Memory::{GetProcessHeap, HEAP_SUMMARY, HeapSummary};
 

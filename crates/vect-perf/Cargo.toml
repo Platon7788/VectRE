@@ -15,12 +15,18 @@ publish.workspace      = true
 # счётчиков Win32 требует `unsafe` (модуль `sys`).
 [dependencies]
 tracing.workspace = true
+# MCP-1 (остаток 7e): пробный `mimalloc` для замеров `agent_load` /
+# `headless_load` (`trial_alloc.rs`); только фича `mimalloc-trial`.
+mimalloc        = { version = "0.1.52", optional = true, default-features = false }
+libmimalloc-sys = { version = "0.1.49", optional = true, default-features = false, features = ["extended"] }
 
 [features]
 default = ["measure"]
 # Замер через Win32. Без него (build-зависимость бинарей, которой нужен
 # только `stamp`) CPU и память — `None`, и `windows-sys` не собирается.
 measure = ["dep:windows-sys"]
+# MCP-1 (остаток 7e): `trial_alloc` — `mimalloc` со счётом живых байт.
+mimalloc-trial = ["measure", "dep:mimalloc", "dep:libmimalloc-sys"]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, optional = true, features = [

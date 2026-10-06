@@ -71,6 +71,9 @@ test-hooks = []
 # сценарии зеркала (`testkit::scenarios`) — для тестов vect-mcp и vect-ui
 # (MG-3, `gui_mirror_test`).
 testkit = []
+# MCP-1 (остаток 7e): пробный `mimalloc` в замере `headless_load`
+# (`vect_perf::trial_alloc`); `vectre-mcp` пользователя его не видит.
+mimalloc-trial = ["vect-perf/mimalloc-trial"]
 
 [dev-dependencies]
 vect-mcp = { path = ".", features = ["test-hooks", "testkit"] }

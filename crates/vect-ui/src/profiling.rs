@@ -35,6 +35,7 @@
 //!   (разделяемая память, Windows); пишется, только пока вьюер подключён
 //!   или открыто окно.
 
+#[cfg(not(feature = "mimalloc-trial"))]
 use std::alloc::System;
 use std::sync::Arc;
 
@@ -52,9 +53,17 @@ use crate::windows::{WindowSpec, tool_window};
 /// ([`prof_alloc::ProfAlloc::set_callstack_depth`]) и чтобы тесты крейта
 /// шли с тем же аллокатором, что программа. Учёт выключен
 /// ([`Profiling::install`]), пока его не включат переменной или флажком.
+#[cfg(not(feature = "mimalloc-trial"))]
 #[global_allocator]
 static ALLOC: prof_alloc::ProfAlloc<System> =
     prof_alloc::ProfAlloc::new(System, prof_alloc::Config::DEFAULT);
+
+/// MCP-1 (остаток 7e): пробный `mimalloc` под той же обёрткой учёта —
+/// только для замера `agent_load` (фича `mimalloc-trial`).
+#[cfg(feature = "mimalloc-trial")]
+#[global_allocator]
+static ALLOC: prof_alloc::ProfAlloc<vect_perf::trial_alloc::TrialAlloc> =
+    prof_alloc::ProfAlloc::new(vect_perf::trial_alloc::TRIAL_ALLOC, prof_alloc::Config::DEFAULT);
 
 /// Глубина стека выделения по умолчанию, кадров: хватает, чтобы из
 /// аллокатора, коллекций и salsa дойти до запроса и задания, которое его
