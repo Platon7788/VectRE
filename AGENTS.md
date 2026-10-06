@@ -25,12 +25,14 @@ for the architecture.
   (`../remu64`, `../egui-custom-mods`) that are not rustfmt-clean under
   their own config. Use `cargo fmt --check` at workspace root, or
   `cargo fmt -p <crate>` for one crate.
-- `vect-ui` docs are clean in both variants — keep them so (not part of
-  `cargo xtask check`; run it when you touch `vect-ui` docs or move code):
-  `RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps -p vect-ui` and the same
-  with `--document-private-items` (the crate's docs link private items on
+- Docs of every member are clean in both variants (MCP-1: steps `doc` and
+  `doc-private` of `cargo xtask check`):
+  `RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --workspace` and the same
+  with `--document-private-items` (`vect-ui` links private items on
   purpose; a link whose import went to a sibling file gets a
-  `#[cfg(doc)] use`).
+  `#[cfg(doc)] use`). A link from a public item to a private one, an
+  unresolved link and a name that is both a function and a module/macro
+  fail; write such a name as plain code (or a function as ``[`name()`]``).
 - Gate suites (`corpus_gate`, `oracle_mode64/32`, `frame_gate`,
   `structure_gate`, `high_gate`, `oracle3_gate`, `mirror_test` in
   `vect-mcp`, `gui_mirror_test` in `vect-ui` for the GUI host, `hostile_gate`
@@ -42,8 +44,8 @@ for the architecture.
   `decomp_query::transient`.
 - There is no cloud CI; builds are local. `cargo xtask check` = fmt
   check (members only), clippy (`--all-targets`, then the shipped
-  `--lib --bins` as `clippy-shipped`), the fast tests (with the file-size and
-  hash guards) and `cargo deny` (if
+  `--lib --bins` as `clippy-shipped`), docs (`doc`, `doc-private`), the
+  fast tests (with the file-size and hash guards) and `cargo deny` (if
   installed); `cargo xtask gates` = every heavy gate in release, after a
   warning if `../remu64` is behind or dirty (it never pulls). Both print
   a pass/fail table; step names narrow a run
