@@ -44,7 +44,7 @@
 //! рабочего набора (BD-11, `working_set`). `signature` — L1: мала, её
 //! читают соседи, и вытеснение значило бы пересчёт по графу вызовов.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use vect_analysis::{LiftedFunc, SsaBuildError};
 use vect_decomp::abi::Abi;
@@ -504,13 +504,14 @@ pub(crate) fn decompile_value<'db>(
     decompile_with_names(db, img, f, None)
 }
 
-/// Печать C с опциональной картой имён. Overlay в salsa не пишется: карта —
-/// аргумент CLI/MCP, не вход базы.
+/// Печать C с опциональными именами функций по адресу
+/// ([`vect_decomp::NameLookup`]: карта или [`crate::FoldedNames`]). Overlay
+/// в salsa не пишется: имена — аргумент CLI/MCP, не вход базы.
 pub fn decompile_with_names<'db>(
     db: &'db dyn Db,
     img: ImageInput,
     f: Function<'db>,
-    names: Option<&BTreeMap<u64, String>>,
+    names: Option<&dyn vect_decomp::NameLookup>,
 ) -> Partial<Decompiled> {
     let _prof = prof_core::profile_scope!("db::decompile", "{:#x}", f.entry(db));
     // MEM-1b: отмена задания (закрытие, выход, сторож памяти) — и на входе

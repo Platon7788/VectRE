@@ -28,6 +28,7 @@ pub mod high;
 mod high_eval;
 mod high_simplify;
 mod infer;
+mod names;
 pub mod out_of_ssa;
 pub mod signature;
 pub mod structure;
@@ -51,6 +52,7 @@ pub use high::{
 pub use high_eval::{CalleeReads, EvalTrace, eval_high, eval_high_traced};
 pub use high_simplify::{simplify, simplify_wrong_add0_to_zero};
 pub use infer::infer;
+pub use names::NameLookup;
 pub use signature::{
     CallerSite, Confidence, Param, ParamLoc, Return, Signature, ValueKind, caller_site,
     caller_sites, infer_signature,

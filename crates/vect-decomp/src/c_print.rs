@@ -107,7 +107,7 @@ pub fn emit_c_named(
     addr: u64,
     bits: u32,
     types: Option<&TypeStore>,
-    names: Option<&BTreeMap<u64, String>>,
+    names: Option<&dyn crate::NameLookup>,
     imports: Option<&BTreeMap<u64, String>>,
 ) -> Decompiled {
     emit_c_capped(high, st, sig, addr, bits, types, names, imports, MAX_C_BYTES)
@@ -125,7 +125,7 @@ pub fn emit_c_capped(
     addr: u64,
     bits: u32,
     types: Option<&TypeStore>,
-    names: Option<&BTreeMap<u64, String>>,
+    names: Option<&dyn crate::NameLookup>,
     imports: Option<&BTreeMap<u64, String>>,
     max_bytes: usize,
 ) -> Decompiled {
@@ -2002,7 +2002,7 @@ struct Printer<'a> {
     emitted_labels: HashSet<u32>,
     used_vars: HashSet<VarId>,
     types: Option<&'a TypeStore>,
-    names: Option<&'a BTreeMap<u64, String>>,
+    names: Option<&'a dyn crate::NameLookup>,
     /// Ячейка IAT → имя импорта ([`emit_c_named`]); `None` — не печатать.
     imports: Option<&'a BTreeMap<u64, String>>,
     /// Не-φ переменная с ровно одним `Assign` → его источник (только при
@@ -2046,7 +2046,7 @@ impl<'a> Printer<'a> {
     fn new(
         abi: Abi,
         types: Option<&'a TypeStore>,
-        names: Option<&'a BTreeMap<u64, String>>,
+        names: Option<&'a dyn crate::NameLookup>,
     ) -> Self {
         Printer {
             text: String::new(),
@@ -2081,7 +2081,7 @@ impl<'a> Printer<'a> {
     }
 
     fn func_name(&self, addr: u64) -> String {
-        self.names.and_then(|m| m.get(&addr)).cloned().unwrap_or_else(|| format!("sub_{addr:X}"))
+        self.names.and_then(|m| m.function_name(addr)).unwrap_or_else(|| format!("sub_{addr:X}"))
     }
 
     /// Имя импорта, если цель косвенного вызова — чтение указательной
