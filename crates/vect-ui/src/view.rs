@@ -56,6 +56,13 @@ pub use snapshot::{
 /// гигабайты. LRU остаётся: запись всё ещё ~0,4 КиБ, а функций бывает 10^6.
 pub const SNAPSHOTS_LIGHT_CAP: usize = 2000;
 
+/// MEM-2 (INV-2 п. 3): сколько полных снимков держит вид. Полный снимок —
+/// листинг, C, CFG, перекрёстки, ~340 КБ; `gui_goto` агента ×1000 копил их
+/// без предела. Текущий снимок каждой вкладки закреплён и не вытесняется;
+/// под давлением памяти (`Shrink`) остаются только закреплённые
+/// ([`ViewState::shrink_full_snapshots`]).
+pub const SNAPSHOTS_FULL_CAP: usize = 64;
+
 /// Компактный статус функции для навигатора. Живёт в
 /// [`ViewState::nav_status`] независимо от карты снимков и переживает
 /// LRU-эвикцию light-снимка (D2-B4). Раньше navigator читал `snapshot_of`
@@ -178,6 +185,10 @@ pub struct ViewState {
     /// каждый — интерактивный клик пользователя, ценнее). Loading/Failed
     /// тоже не в LRU: Loading заменяется быстро, Failed мал (String).
     snapshots_light_lru: LightLru,
+    /// MEM-2: LRU полных Ready-снимков ([`SNAPSHOTS_FULL_CAP`]).
+    snapshots_full_lru: LightLru,
+    /// Давление памяти: полные снимки — только закреплённые.
+    full_snapshots_shrunk: bool,
     /// Растёт при любом изменении карты снимков или списков функций —
     /// навигатор пересчитывает статусы колонок только по ней, не на каждый кадр.
     snapshots_version: u64,

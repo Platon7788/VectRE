@@ -44,7 +44,7 @@
 //! рабочего набора (BD-11, `working_set`). `signature` — L1: мала, её
 //! читают соседи, и вытеснение значило бы пересчёт по графу вызовов.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use vect_analysis::{LiftedFunc, SsaBuildError};
 use vect_decomp::abi::Abi;
@@ -93,8 +93,17 @@ pub fn abi_of(db: &dyn Db, img: ImageInput) -> Abi {
 /// Слой L2 (BD-11): кадр — разметка SSA по `ValueId`, размером с саму SSA,
 /// и читают его вместе с ней. `lru = 0` — вытеснение спит до рабочего
 /// набора ([`crate::Database::set_decomp_working_set`]).
-#[salsa::tracked(returns(ref), lru = 0)]
-pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Frame> {
+/// Мемо — `l2_memo::frame` (значение освобождает утилизатор, MEM-2).
+pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> &'db Partial<Frame> {
+    crate::l2_memo::frame(db, img, f)
+}
+
+/// Тело [`frame`].
+pub(crate) fn frame_value<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> Partial<Frame> {
     let _prof = prof_core::profile_scope!("db::frame", "{:#x}", f.entry(db));
     // MEM-1b: отмена задания (закрытие, выход, сторож памяти) — и на входе
     // этого слоя, не только у подъёма.
@@ -153,8 +162,17 @@ pub(crate) fn frame_of<'db>(
 /// запрос обязан быть чистой функцией от входов (рулинг R12). Профиль
 /// Default, поэтому `simplify` и `deobf` зовутся всегда; Fast (если
 /// появится) их не зовёт — ядро `egraph_nodes` само в ноль не ставит.
-#[salsa::tracked(returns(ref), lru = 1024)]
-pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<HighFunc> {
+/// Мемо — `l2_memo::high` (значение освобождает утилизатор, MEM-2).
+pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> &'db Partial<HighFunc> {
+    crate::l2_memo::high(db, img, f)
+}
+
+/// Тело [`high`].
+pub(crate) fn high_value<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> Partial<HighFunc> {
     let _prof = prof_core::profile_scope!("db::high", "{:#x}", f.entry(db));
     // MEM-1b: отмена задания (закрытие, выход, сторож памяти) — и на входе
     // этого слоя, не только у подъёма.
@@ -292,8 +310,21 @@ pub fn callee_reads(db: &dyn Db, img: ImageInput, target: u64) -> Option<CalleeR
 ///
 /// Бюджет — [`Budget::deterministic`] с профилем Default: мемоизированный
 /// запрос обязан быть чистой функцией от входов (рулинг R12).
-#[salsa::tracked(returns(ref), lru = 1024)]
-pub fn structure<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Structured> {
+/// Мемо — `l2_memo::structure` (значение освобождает утилизатор, MEM-2).
+pub fn structure<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> &'db Partial<Structured> {
+    crate::l2_memo::structure(db, img, f)
+}
+
+/// Тело [`structure`].
+pub(crate) fn structure_value<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> Partial<Structured> {
     let _prof = prof_core::profile_scope!("db::structure", "{:#x}", f.entry(db));
     // MEM-1b: отмена задания (закрытие, выход, сторож памяти) — и на входе
     // этого слоя, не только у подъёма.
@@ -341,8 +372,17 @@ pub fn structure<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
 /// выбирает пользовательское имя (`point`, не `T_0`). Битый PDB —
 /// `PdbTypes` и арена как без PDB. Отказ Low/SSA — пустая арена с
 /// `Refusal`, как у [`high`].
-#[salsa::tracked(returns(ref), lru = 1024)]
-pub fn types<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<TypeStore> {
+/// Мемо — `l2_memo::types` (значение освобождает утилизатор, MEM-2).
+pub fn types<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> &'db Partial<TypeStore> {
+    crate::l2_memo::types(db, img, f)
+}
+
+/// Тело [`types`].
+pub(crate) fn types_value<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> Partial<TypeStore> {
     let _prof = prof_core::profile_scope!("db::types", "{:#x}", f.entry(db));
     // MEM-1b: отмена задания (закрытие, выход, сторож памяти) — и на входе
     // этого слоя, не только у подъёма.
@@ -445,19 +485,33 @@ fn remap_type(ty: &Type, map: &HashMap<TypeId, TypeId>) -> Type {
 /// с `Refusal` (спек §5.1). Иначе диагностики дерева (уже со слитыми High),
 /// типов и печати сливаются; `done` ложен, если High, дерево или типы
 /// частичны.
-#[salsa::tracked(returns(ref), lru = 1024)]
-pub fn decompile<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Decompiled> {
+/// Мемо — `l2_memo::decompile` (значение освобождает утилизатор, MEM-2).
+pub fn decompile<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> &'db Partial<Decompiled> {
+    crate::l2_memo::decompile(db, img, f)
+}
+
+/// Тело [`decompile`].
+pub(crate) fn decompile_value<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> Partial<Decompiled> {
     db.note_l2();
     decompile_with_names(db, img, f, None)
 }
 
-/// Печать C с опциональной картой имён. Overlay в salsa не пишется: карта —
-/// аргумент CLI/MCP, не вход базы.
+/// Печать C с опциональными именами функций по адресу
+/// ([`vect_decomp::NameLookup`]: карта или [`crate::FoldedNames`]). Overlay
+/// в salsa не пишется: имена — аргумент CLI/MCP, не вход базы.
 pub fn decompile_with_names<'db>(
     db: &'db dyn Db,
     img: ImageInput,
     f: Function<'db>,
-    names: Option<&BTreeMap<u64, String>>,
+    names: Option<&dyn vect_decomp::NameLookup>,
 ) -> Partial<Decompiled> {
     let _prof = prof_core::profile_scope!("db::decompile", "{:#x}", f.entry(db));
     // MEM-1b: отмена задания (закрытие, выход, сторож памяти) — и на входе
@@ -509,14 +563,4 @@ pub fn decompile_with_names<'db>(
         done: h.done && st.done && t.done && emitted.diagnostics.is_empty(),
         diagnostics,
     }
-}
-
-/// Рабочий набор L2 ([`crate::Database::set_decomp_working_set`]) для
-/// запросов этого модуля: `set_lru_capacity` salsa видна только здесь.
-pub(crate) fn set_l2_capacity(db: &mut dyn Db, functions: usize) {
-    frame::set_lru_capacity(db, functions);
-    high::set_lru_capacity(db, functions);
-    structure::set_lru_capacity(db, functions);
-    types::set_lru_capacity(db, functions);
-    decompile::set_lru_capacity(db, functions);
 }

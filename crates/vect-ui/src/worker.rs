@@ -451,6 +451,18 @@ impl WorkerPort {
         self.jobs.drop_agent_work();
     }
 
+    /// MEM-2: слоты пула — у сторожа памяти (зовётся, когда сторож
+    /// поставлен: окно GUI, `App::install_memory_governor`).
+    pub(crate) fn shed_on_pressure(&self) {
+        self.slots.shed_on_pressure();
+    }
+
+    /// MEM-2: счёт барьеров вытеснения слотов (замеры харнесса).
+    #[cfg(any(test, feature = "test-harness"))]
+    pub(crate) fn barrier_stats(&self) -> vect_db::slot::BarrierStats {
+        self.slots.barrier_stats()
+    }
+
     /// Пул остановлен (GUI закрывается).
     pub(crate) fn is_closed(&self) -> bool {
         self.jobs.closed.load(Ordering::Relaxed)

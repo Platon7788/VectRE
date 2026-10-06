@@ -131,6 +131,7 @@ mod fingerprint_query;
 mod frame_names;
 mod heaps_query;
 mod image_query;
+mod l2_memo;
 mod layout_query;
 mod listing_query;
 mod name_forms;
@@ -140,7 +141,9 @@ mod pages;
 mod perf_facts;
 mod plausibility;
 pub mod queries;
+pub mod reclaim;
 mod search;
+pub mod slot;
 mod ssa_census_query;
 mod summary_query;
 mod warm;
@@ -186,8 +189,8 @@ pub use name_forms::{
     name_forms, shown_name, symbol_class,
 };
 pub use names_query::{
-    RdexNames, export_names, fold_names, folded_function_name, import_slot_names, pdb_names,
-    plain_function_names, rdex_names,
+    FoldedNames, RdexNames, export_names, fold_names, folded_function_name, import_slot_names,
+    pdb_names, plain_function_name, plain_function_names, rdex_names,
 };
 pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, patch};
 pub use perf_facts::{FunctionSource, discovery_sources, function_sources, open_stats};

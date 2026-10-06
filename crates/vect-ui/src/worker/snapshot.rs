@@ -183,7 +183,7 @@ where
     };
     attach_cfg_lines(slot, addr, listing, &cfg, &shown, imports, &frame, &mut listing_insns);
     report(AnalysisPhase::Decompile, Some(0.90), format!("decompile 0x{addr:X}"));
-    let printed = decompile_with_names(&slot.db, slot.img, f, Some(&c_names));
+    let printed = decompile_with_names(&slot.db, slot.img, f, Some(&*c_names));
     let mut c = decompile_text(&slot.path, slot.bits, addr, &printed);
     let c_header_lines = 1;
     // RV-H H7: предел печати — текст режется по строке, спаны за срезом

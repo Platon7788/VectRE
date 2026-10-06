@@ -673,3 +673,36 @@ fn the_agent_highlight_is_per_tab_and_survives_clicks() {
     v.forget_image(1);
     assert_eq!(v.agent_highlight_count(1), 0, "a closed tab drops its highlight");
 }
+
+/// MEM-2 (INV-2 п. 3): полные снимки — LRU [`SNAPSHOTS_FULL_CAP`], текущий
+/// снимок вкладки закреплён; под давлением памяти — только закреплённые.
+#[test]
+fn full_snapshots_are_capped_and_the_current_one_is_pinned() {
+    let base = 0x1400_0000;
+    let mut v = ViewState::new();
+    v.set_project(PathBuf::from("a.vectre"), vec![tab(1, base)]);
+    let rows: Vec<FunctionRow> =
+        (1..=200u64).map(|i| FunctionRow::folded(base + i * 0x10, base, None, None)).collect();
+    v.set_functions(1, rows, None);
+    assert!(v.select_tab(1) || v.current_tab() == Some(1));
+    assert!(v.select_function(0x10));
+    let full = || FunctionSnapshot { light: false, ..Default::default() };
+    for i in 1..=100u64 {
+        v.set_snapshot(1, i * 0x10, full());
+    }
+    assert_eq!(v.full_snapshots(), SNAPSHOTS_FULL_CAP);
+    assert!(v.has_displayable_snapshot(1, 0x10), "the current snapshot is pinned");
+    assert!(!v.has_displayable_snapshot(1, 0x20), "the oldest unpinned one is evicted");
+    assert!(
+        matches!(v.nav_status_of(1, 0x20), Some(b) if b.kind == NavStatusKind::Ready),
+        "an evicted snapshot keeps its navigator status"
+    );
+    assert!(v.has_displayable_snapshot(1, 100 * 0x10));
+
+    v.shrink_full_snapshots(true);
+    assert_eq!(v.full_snapshots(), 1, "under memory pressure only the pinned one stays");
+    assert!(v.has_displayable_snapshot(1, 0x10));
+    v.shrink_full_snapshots(false);
+    v.set_snapshot(1, 0x30, full());
+    assert_eq!(v.full_snapshots(), 2);
+}

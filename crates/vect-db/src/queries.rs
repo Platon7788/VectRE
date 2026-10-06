@@ -566,8 +566,13 @@ pub fn is_noreturn<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> b
 /// не включит рабочий набор ([`crate::Database::set_decomp_working_set`]).
 ///
 /// На входе опрашивает пробу отмены базы (`cancel::poll`, RV-C 7).
-#[salsa::tracked(returns(ref), lru = 0)]
-pub fn vir_low<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> LiftedFunc {
+/// Мемо — `l2_memo::vir_low` (значение освобождает утилизатор, MEM-2).
+pub fn vir_low<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> &'db LiftedFunc {
+    crate::l2_memo::vir_low(db, img, f)
+}
+
+/// Тело [`vir_low`].
+pub(crate) fn vir_low_value<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> LiftedFunc {
     let _prof = prof_core::profile_scope!("db::vir_low", "{:#x}", f.entry(db));
     db.note_l2();
     lift_of(db, img, f)
@@ -654,8 +659,16 @@ pub(crate) fn purges_of(db: &dyn Db, img: ImageInput, low: &LiftedFunc) -> Image
 /// из кадра после вызова, читается с верным смещением.
 ///
 /// Слой L2, `lru` спит до рабочего набора — как у [`vir_low`].
-#[salsa::tracked(returns(ref), lru = 0)]
 pub fn vir_ssa_raw<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> &'db Result<SsaFunc, SsaBuildError> {
+    crate::l2_memo::vir_ssa_raw(db, img, f)
+}
+
+/// Тело [`vir_ssa_raw`].
+pub(crate) fn vir_ssa_raw_value<'db>(
     db: &'db dyn Db,
     img: ImageInput,
     f: Function<'db>,
@@ -689,8 +702,16 @@ pub(crate) fn ssa_raw_of<'db>(
 /// проходами. Карта переименования из `run_passes` здесь никому не нужна.
 ///
 /// Слой L2, `lru` спит до рабочего набора — как у [`vir_low`].
-#[salsa::tracked(returns(ref), lru = 0)]
 pub fn vir_ssa<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> &'db Result<SsaFunc, SsaBuildError> {
+    crate::l2_memo::vir_ssa(db, img, f)
+}
+
+/// Тело [`vir_ssa`].
+pub(crate) fn vir_ssa_value<'db>(
     db: &'db dyn Db,
     img: ImageInput,
     f: Function<'db>,
@@ -700,12 +721,4 @@ pub fn vir_ssa<'db>(
     let mut ssa = vir_ssa_raw(db, img, f).clone()?;
     run_passes(&mut ssa);
     Ok(ssa)
-}
-
-/// Рабочий набор L2 ([`crate::Database::set_decomp_working_set`]) для
-/// запросов этого модуля: `set_lru_capacity` salsa видна только здесь.
-pub(crate) fn set_l2_capacity(db: &mut dyn Db, functions: usize) {
-    vir_low::set_lru_capacity(db, functions);
-    vir_ssa_raw::set_lru_capacity(db, functions);
-    vir_ssa::set_lru_capacity(db, functions);
 }

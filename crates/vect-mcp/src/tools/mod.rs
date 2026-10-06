@@ -14,8 +14,8 @@
 //! `internal_error`.
 //!
 //! Переписи (`census`, `ssa_census`) идут по функциям и между функциями
-//! смотрят на токен запроса — тем же ходом (`census_walk`,
-//! `ssa_census_walk`) их считают задачи из [`crate::tasks`]. Записи —
+//! смотрят на токен запроса — тем же ходом (`census::census_walk`,
+//! порциями) их считают задачи из [`crate::tasks`]. Записи —
 //! `patch` (база сервера: [`ImageSlot::patch`] в `spawn_blocking`, ошибка
 //! ядра — `invalid_params`) и `rename` / `set_comment` / `make_function`
 //! (проект: асинхронный API [`crate::Workspace`] — у отдельного сервера
@@ -24,6 +24,7 @@
 
 pub mod args;
 mod bytes;
+pub(crate) mod census;
 pub mod cursor;
 pub mod diagnostics;
 pub mod gui;
@@ -43,8 +44,8 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use vect_db::queries::{Function, cfg, disassembler, function_bounds, vir_low};
 use vect_db::{
-    Census, Database, Db as _, ImageInput, PageSource, Pattern, SearchError, SearchMode,
-    SearchOptions, SearchQuery, SsaCensus, StringKind,
+    Database, Db as _, ImageInput, PageSource, Pattern, SearchError, SearchMode, SearchOptions,
+    SearchQuery, StringKind,
 };
 use vect_db::{
     abi_of, decompile as decompile_of, decompile_with_names, frame as frame_of, high as high_of,
@@ -57,16 +58,15 @@ use crate::tasks::Progress;
 use crate::workspace::{ImageId, ImageSlot, OpenFailure, ProjectFailure, ReadError};
 use args::{
     AddrArgs, BoundsOut, BytesArgs, BytesOut, CallOut, CallsOut, CensusArgs, CensusOut, CfgBlock,
-    CfgOut, Closed, CodeTally, DecompileOut, DeobfOut, DiagnosticOut, DisasmBlock, DisasmOut,
-    EntryOut, ExitOut, ExportOut, ExportsOut, FindBytesArgs, FindBytesOut, Finding, FlagsOut,
-    FrameOut, FunctionItem, FunctionOut, FunctionsArgs, FunctionsOut, HighBlockOut, HighOut,
-    HighVarOut, ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, MakeFunctionOut,
-    OpenArgs, Opened, ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut, PerfArgs, PerfItem,
-    PerfOut, ProjectCloseOut, ProjectOut, ProjectPathArgs, ReexecutedOut, RenameArgs, RenameOut,
-    RetOut, SearchArgs, SearchHitOut, SearchOut, SectionOut, SectionsOut, SetCommentArgs,
-    SetCommentOut, SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut,
-    SsaOut, StringOut, StringsArgs, StringsOut, StructureOut, TypesOut, VirOut, XrefOut, XrefsOut,
-    sections_of,
+    CfgOut, Closed, DecompileOut, DeobfOut, DiagnosticOut, DisasmBlock, DisasmOut, EntryOut,
+    ExitOut, ExportOut, ExportsOut, FindBytesArgs, FindBytesOut, FrameOut, FunctionItem,
+    FunctionOut, FunctionsArgs, FunctionsOut, HighBlockOut, HighOut, HighVarOut, ImageArgs,
+    ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, MakeFunctionOut, OpenArgs, Opened,
+    ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut, PerfArgs, PerfItem, PerfOut,
+    ProjectCloseOut, ProjectOut, ProjectPathArgs, ReexecutedOut, RenameArgs, RenameOut, RetOut,
+    SearchArgs, SearchHitOut, SearchOut, SectionOut, SectionsOut, SetCommentArgs, SetCommentOut,
+    SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut, StringOut,
+    StringsArgs, StringsOut, StructureOut, TypesOut, VirOut, XrefOut, XrefsOut, sections_of,
 };
 use bytes::{bytes_at, hex_or_hole, missing_spans};
 use cursor::scope_of;
@@ -490,7 +490,7 @@ impl VectServer {
                     .iter()
                     .find(|(s, _)| *s == addr)
                     .map(|&(start, end)| BoundsOut { start, end });
-                let name = fold_names(db, img, &[addr], &overlay).remove(&addr);
+                let name = vect_db::FoldedNames::new(db, img, &[addr], &overlay).name(addr);
                 let calls = vect_db::call_graph(db, img);
                 let callers = calls.callers.get(&addr).cloned().unwrap_or_default();
                 let callees = calls.callees.get(&addr).cloned().unwrap_or_default();
@@ -670,9 +670,12 @@ impl VectServer {
                     return Err(format!("{addr:#x} is not a function in {path}"));
                 }
                 let graph = vect_db::call_graph(db, img);
-                let names = fold_names(db, img, found, &overlay);
                 let from_addrs = graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]);
                 let to_addrs = graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]);
+                // MEM-2: имена только тех, кто в ответе (INV-2 п. 6).
+                let folded = vect_db::FoldedNames::new(db, img, found, &overlay);
+                let mut names = folded.of(from_addrs);
+                names.extend(folded.of(to_addrs));
                 let from = xref_out(from_addrs, &names);
                 let to = xref_out(to_addrs, &names);
                 let printed = vect_print::xrefs(
@@ -1131,7 +1134,7 @@ impl VectServer {
                 let sizes: BTreeMap<u64, u64> =
                     function_bounds(db, img).iter().map(|&(s, e)| (s, e - s)).collect();
                 if let Some(ref overlay) = overlay {
-                    let names = fold_names(db, img, found, overlay);
+                    let names = vect_db::FoldedNames::new(db, img, found, overlay).of(&page);
                     let rows: Vec<(u64, String)> = page
                         .iter()
                         .map(|&addr| {
@@ -1269,7 +1272,12 @@ impl VectServer {
         let answer = slot
             .with_db(ctx.ct, move |db, img| -> Result<(String, SearchOut), SearchError> {
                 let (found, _) = listed(db, img, &path);
-                let names = fold_names(db, img, found, &overlay);
+                // MEM-2: все имена — только поиску по имени.
+                let names = if mode == SearchMode::Name {
+                    fold_names(db, img, found, &overlay)
+                } else {
+                    BTreeMap::new()
+                };
                 let q = SearchQuery {
                     mode,
                     query: &query,
@@ -1637,7 +1645,8 @@ impl VectServer {
                 let bits = img.parsed(db).bits();
                 let named;
                 let p = if let Some(ref overlay) = overlay {
-                    let names = fold_names(db, img, listed(db, img, &path).0, overlay);
+                    let found = listed(db, img, &path).0;
+                    let names = vect_db::FoldedNames::new(db, img, found, overlay);
                     named = decompile_with_names(db, img, f, Some(&names));
                     &named
                 } else {
@@ -1744,19 +1753,14 @@ impl VectServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
-        let path = slot.path.clone();
         let top = top.unwrap_or(DEFAULT_TOP);
         let stop = self.stop_with(&ctx.ct);
-        let walk = Progress::of_walk(self);
-        let answer = slot
-            .with_db_bulk(ctx.ct, move |db, img| {
-                let w = census_walk(db, img, &path, &stop, &walk);
-                Some((census_out(&path, img.parsed(db).bits(), w.out?, top, intrinsics), w.reports))
-            })
+        let kind = crate::tasks::CensusKind::Lifter { top, intrinsics };
+        census::census_walk(&slot, ctx.ct, kind, stop, Progress::of_walk(self))
             .await
-            .map_err(read_failed)?;
-        let ((text, out), perf) = answer.ok_or_else(|| read_failed(ReadError::Cancelled))?;
-        Ok(with_perf(both(text, &out)?, &perf))
+            .map_err(read_failed)?
+            .result()
+            .unwrap_or_else(|| Err(read_failed(ReadError::Cancelled)))
     }
 
     #[tool(
@@ -1770,19 +1774,14 @@ impl VectServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
-        let path = slot.path.clone();
         let states = states_arg(states)?;
         let stop = self.stop_with(&ctx.ct);
-        let walk = Progress::of_walk(self);
-        let answer = slot
-            .with_db_bulk(ctx.ct, move |db, img| {
-                let w = ssa_census_walk(db, img, &path, states, &stop, &walk);
-                Some((ssa_census_out(&path, img.parsed(db).bits(), w.out?), w.reports))
-            })
+        let kind = crate::tasks::CensusKind::Ssa { states };
+        census::census_walk(&slot, ctx.ct, kind, stop, Progress::of_walk(self))
             .await
-            .map_err(read_failed)?;
-        let ((text, out), perf) = answer.ok_or_else(|| read_failed(ReadError::Cancelled))?;
-        Ok(with_perf(both(text, &out)?, &perf))
+            .map_err(read_failed)?
+            .result()
+            .unwrap_or_else(|| Err(read_failed(ReadError::Cancelled)))
     }
 
     #[tool(
@@ -1963,160 +1962,6 @@ impl Stop {
     }
 }
 
-/// Итог переписи: свёртка (`None` — отменено) и отчёты LOG-1 — о поиске
-/// функций, если он исполнился в этом обходе, и о самом обходе (он и при
-/// отмене: сколько сделано из скольких).
-pub(crate) struct Walked<T> {
-    pub(crate) out: Option<T>,
-    pub(crate) reports: Vec<vect_perf::PerfReport>,
-}
-
-/// Обход функций образа с проверкой `stop` между функциями, отчётом о ходе
-/// и замером (стена, CPU блокирующего потока, пик памяти): `each` —
-/// функции, `fold` — свёртка по мемо в конце.
-fn walk<'db, T>(
-    db: &'db Database,
-    img: ImageInput,
-    path: &str,
-    phase: vect_perf::Phase,
-    (stop, progress): (&Stop, &Progress),
-    each: impl Fn(Function<'db>),
-    fold: impl FnOnce() -> T,
-) -> Walked<T> {
-    let (found, discovery) = listed(db, img, path);
-    let total = found.len();
-    let meter = vect_perf::PhaseMeter::start(vect_perf::CpuSource::Thread);
-    let mut done = 0;
-    let mut out = None;
-    for &f in found {
-        if stop.is_cancelled() {
-            break;
-        }
-        each(Function::new(db, f));
-        done += 1;
-        progress.step(done, total);
-    }
-    if done == total && !stop.is_cancelled() {
-        out = Some(fold());
-    }
-    let report = vect_perf::PerfReport::measured(
-        phase,
-        vect_perf::image_name(Path::new(path)),
-        None,
-        if out.is_some() { vect_perf::Outcome::Completed } else { vect_perf::Outcome::Cancelled },
-        &meter.finish(),
-        vect_perf::Detail::Walk(vect_perf::WalkStats {
-            paused: std::time::Duration::ZERO,
-            done,
-            failed: 0,
-            cancelled: total - done,
-            total,
-        }),
-    );
-    vect_perf::publish(report.clone());
-    Walked { out, reports: discovery.into_iter().chain([report]).collect() }
-}
-
-/// Перепись лифтера по функциям: `function_census` каждой, с проверкой
-/// `stop` между функциями и отчётом о ходе; в конце — `census`, чья свёртка
-/// по готовым мемо мгновенна. `out: None` — отменено.
-pub(crate) fn census_walk<'db>(
-    db: &'db Database,
-    img: ImageInput,
-    path: &str,
-    stop: &Stop,
-    progress: &Progress,
-) -> Walked<&'db Census> {
-    walk(
-        db,
-        img,
-        path,
-        vect_perf::Phase::Census,
-        (stop, progress),
-        |f| {
-            vect_db::function_census(db, img, f);
-        },
-        || vect_db::census(db, img),
-    )
-}
-
-/// Текст и структура `census` из готовой переписи.
-pub(crate) fn census_out(
-    path: &str,
-    bits: u32,
-    c: &Census,
-    top: usize,
-    intrinsics: bool,
-) -> (String, CensusOut) {
-    let text = vect_print::census(path, bits, c, top, intrinsics);
-    let out = CensusOut {
-        functions: c.functions,
-        blocks: c.blocks,
-        insns: c.insns,
-        lifted: c.lifted,
-        intrinsic: c.intrinsic,
-        refused: c.refused,
-        by_code: c
-            .by_code
-            .iter()
-            .map(|(code, t)| CodeTally {
-                code: format!("{code:?}"),
-                seen: t.seen,
-                refused: t.refused,
-                intrinsic: t.intrinsic,
-            })
-            .collect(),
-    };
-    (text, out)
-}
-
-/// Перепись SSA по функциям: `ssa_verdict` каждой, с проверкой `stop`
-/// между функциями и отчётом о ходе; в конце — `ssa_census` по мемо.
-/// `out: None` — отменено.
-pub(crate) fn ssa_census_walk<'db>(
-    db: &'db Database,
-    img: ImageInput,
-    path: &str,
-    states: usize,
-    stop: &Stop,
-    progress: &Progress,
-) -> Walked<&'db SsaCensus> {
-    walk(
-        db,
-        img,
-        path,
-        vect_perf::Phase::SsaCensus,
-        (stop, progress),
-        |f| {
-            vect_db::ssa_verdict(db, img, f, states);
-        },
-        || vect_db::ssa_census(db, img, states),
-    )
-}
-
-/// Текст и структура `ssa_census` из готовой переписи.
-pub(crate) fn ssa_census_out(path: &str, bits: u32, c: &SsaCensus) -> (String, SsaCensusOut) {
-    let text = vect_print::ssa_census(path, bits, c, None);
-    let finding = |(addr, what): &(u64, String)| Finding { addr: *addr, what: what.clone() };
-    let out = SsaCensusOut {
-        functions: c.functions,
-        complete: c.complete,
-        same: c.same,
-        same_error: c.same_error,
-        diverged: c.diverged.iter().map(finding).collect(),
-        liveness_violations: c.liveness_violations.iter().map(finding).collect(),
-        flags: FlagsOut {
-            low_flag_ops: c.flags.low_flag_ops,
-            ssa_flag_ops: c.flags.ssa_flag_ops,
-            ssa_flag_reads: c.flags.ssa_flag_reads,
-        },
-        states: c.states,
-        error_reasons: c.error_reasons.clone(),
-        incomplete_reasons: c.incomplete_reasons.clone(),
-    };
-    (text, out)
-}
-
 /// Строка `images` об одном образе — та же у ресурса `vectre://{image}`.
 pub(crate) fn image_line(i: &ImageInfo) -> String {
     format!("{}: {}: {}-bit, {} patches\n", i.image, i.path, i.bits, i.patches)
@@ -2140,46 +1985,7 @@ pub(crate) fn sections_text(path: &str, sections: &[SectionOut]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Progress, Stop, parse_hex, ssa_census_walk};
-    use tokio_util::sync::CancellationToken;
-
-    /// Обход обычного инструмента останавливает любой из двух токенов —
-    /// запроса или сервера: транспорт без сессий гасит первый сам, но
-    /// Ctrl-C гасит только второй.
-    #[test]
-    fn a_walk_stops_on_either_token() {
-        let path = r"C:\Windows\System32\notepad.exe";
-        if !vect_image::test_input::present(path) {
-            return;
-        }
-        let file = std::fs::read(path).expect("read notepad.exe");
-        let (db, img) = vect_db::open(&file).unwrap();
-        let (request, shutdown) = (CancellationToken::new(), CancellationToken::new());
-        let stop = Stop::any_of([request.clone(), shutdown.clone()]);
-        let none = Progress::none();
-        shutdown.cancel();
-        let w = ssa_census_walk(&db, img, path, 1, &stop, &none);
-        assert!(w.out.is_none(), "shutdown ignored");
-        // LOG-1: остановленный обход — отчёт `cancelled`, ничего не сделано;
-        // поиск исполнился в первом обходе — отчёт о нём впереди.
-        let lines: Vec<String> = w.reports.iter().map(|r| r.machine_line()).collect();
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].contains(" phase=discovery ") && lines[0].contains(" outcome=completed "));
-        assert!(
-            lines[1].contains(" phase=ssa_census ") && lines[1].contains(" outcome=cancelled ")
-        );
-        assert!(lines[1].contains(" done=0 failed=0 cancelled="), "{}", lines[1]);
-        let stop = Stop::any_of([request.clone(), CancellationToken::new()]);
-        request.cancel();
-        let w = ssa_census_walk(&db, img, path, 1, &stop, &none);
-        assert!(w.out.is_none(), "request ignored");
-        assert_eq!(w.reports.len(), 1, "discovery is a memo hit now");
-        let stop = Stop::any_of([CancellationToken::new(), CancellationToken::new()]);
-        let w = ssa_census_walk(&db, img, path, 1, &stop, &none);
-        assert!(w.out.is_some());
-        let last = w.reports[0].machine_line();
-        assert!(last.contains(" outcome=completed ") && last.contains(" cancelled=0 "), "{last}");
-    }
+    use super::parse_hex;
 
     #[test]
     fn hex_with_or_without_spaces_and_the_three_refusals() {

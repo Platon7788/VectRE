@@ -1,0 +1,47 @@
+//! Живые байты кучи процесса — для замеров (MEM-2, сценарий INV-2):
+//! частные байты (`PrivateUsage`) держат и освобождённые страницы кучи, а
+//! «сколько памяти держат данные» — это выделенное в куче процесса сейчас.
+//!
+//! Windows: `HeapSummary` кучи процесса (`cbAllocated`) — туда выделяет
+//! `std::alloc::System`, и под учётом `prof-alloc` (GUI) тоже. Без фичи
+//! `measure` и вне Windows — `None`.
+
+/// Байты, выделенные в куче процесса сейчас (`HEAP_SUMMARY::cbAllocated`)
+/// и закоммиченные ею (`cbCommitted`).
+#[must_use]
+pub fn heap_bytes() -> Option<(u64, u64)> {
+    imp::heap_bytes()
+}
+
+#[cfg(all(windows, feature = "measure"))]
+#[allow(unsafe_code)]
+mod imp {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HEAP_SUMMARY, HeapSummary};
+
+    pub(super) fn heap_bytes() -> Option<(u64, u64)> {
+        let mut s = HEAP_SUMMARY { cb: size_of::<HEAP_SUMMARY>() as u32, ..Default::default() };
+        // SAFETY: куча процесса живёт, пока жив процесс; `s` — живая
+        // структура с верным `cb`, функция пишет не больше неё.
+        let ok = unsafe { HeapSummary(GetProcessHeap(), 0, &raw mut s) };
+        (ok != 0).then_some((s.cbAllocated as u64, s.cbCommitted as u64))
+    }
+}
+
+#[cfg(not(all(windows, feature = "measure")))]
+mod imp {
+    pub(super) fn heap_bytes() -> Option<(u64, u64)> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_heap_grows_by_what_is_allocated() {
+        let Some((before, _)) = super::heap_bytes() else { return };
+        let block = std::hint::black_box(vec![1u8; 64 << 20]);
+        let (during, _) = super::heap_bytes().expect("heap summary");
+        drop(std::hint::black_box(block));
+        assert!(during >= before + (60 << 20), "{before} -> {during}");
+    }
+}

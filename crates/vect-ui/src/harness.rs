@@ -345,6 +345,24 @@ impl GuiHarness {
         self.run(|app| app.harness_current_tab())
     }
 
+    /// MEM-2: давление памяти вместо сторожа процесса (`None` — сторож) —
+    /// для всего процесса: вид, слоты пула, переписи агента.
+    pub fn set_memory_pressure(&self, p: Option<vect_perf::governor::Pressure>) {
+        vect_perf::governor::override_pressure(p);
+        self.run(move |app| app.set_pressure_override(p));
+    }
+
+    /// MEM-2: сколько полных снимков держит вид (LRU, текущие закреплены).
+    pub fn full_snapshots(&self) -> usize {
+        self.run(|app| app.harness_full_snapshots())
+    }
+
+    /// MEM-2: барьеры вытеснения слотов пула — слившиеся, не слившиеся,
+    /// самое долгое ожидание `get` за барьером.
+    pub fn barrier_stats(&self) -> vect_db::slot::BarrierStats {
+        self.run(|app| app.harness_barrier_stats())
+    }
+
     /// MG-5: тексты тостов на экране.
     pub fn toasts(&self) -> Vec<String> {
         self.run(|app| app.harness_toasts())

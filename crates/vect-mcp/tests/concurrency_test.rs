@@ -219,7 +219,19 @@ async fn a_patch_through_mcp_recomputes_one_function() {
     let _serial = SERIAL.lock().await;
     let Some(path) = sample(NOTEPAD) else { return };
     let file = std::fs::read(path).unwrap();
-    let live = Arc::new(start().await);
+    // MEM-2: рабочий набор шире образа — иначе пересчёт после вытеснения
+    // (не после патча) попал бы в журнал; инкрементальность — свойство
+    // мемо, рабочий набор — свойство памяти.
+    let live = Arc::new(
+        common::start_server(
+            vect_mcp::VectServer::new(Arc::new(vect_mcp::Workspace::with_working_set(
+                std::num::NonZeroUsize::new(1 << 16).unwrap(),
+            ))),
+            vect_mcp::HttpConfig { token: None, port: 0 },
+            rmcp::model::ClientCapabilities::default(),
+        )
+        .await,
+    );
     let image = open(&live, path).await;
     let all = all_functions(&live, &image).await;
 

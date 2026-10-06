@@ -1,7 +1,7 @@
 //! Живые seed'ы «Сделать функцией» в слоте пула (MG-1, спек MG §5.5, §6.4).
 //!
 //! Seed пишется во вход базы слота ([`vect_db::set_user_seeds`]) барьером
-//! записи ([`super::slots::Slots::write`]) — заданием пула
+//! записи ([`vect_db::slot::Slots::write`]) — заданием пула
 //! [`Job::ApplySeeds`], никогда UI-потоком. Задание несёт **всё множество**
 //! seed'ов образа (ключи проекта, `VA − база`), не приращение: слияние серии
 //! (агент помечает 50 функций) — «последнее множество выигрывает», одна
@@ -10,12 +10,21 @@
 //! потоках, и младшее, пришедшее позже, не должно откатить старшее.
 //!
 //! **Discovery не перезапускается ради seed'а.** Пока discovery слота идёт
-//! (`functions_final == false`) или список после прошлой записи ещё не
-//! пересчитан ([`SeedState::stale`]), множество ждёт в
+//! (`functions_final == false`) или идёт пересчёт списка после прошлой
+//! записи ([`SeedState::refreshing`]), множество ждёт в
 //! [`SeedState::pending`] и пишется сразу после: конец discovery
 //! ([`finish_discovery`] + [`kick`]) и конец пересчёта ([`refresh`]) ставят
 //! [`Job::ApplySeeds`] заново. Поэтому запись не отменяет ни одного обхода —
 //! а обход, запрос без проб записи, иначе держал бы барьер до своего конца.
+//!
+//! **Серия пишется, пересчёт — один (MEM-2, дизайн §3.2 п. 7).** Агент
+//! помечает функции одну за другой и ждёт ответа на каждую: раньше каждая
+//! запись ждала пересчёта прошлой (discovery всего образа — 1,26 с на
+//! Engine.dll), и серия из N стоила N пересчётов. Теперь запись — только
+//! вход базы (миллисекунды): пока пересчёт ещё не начался, следующая
+//! запись идёт сразу, а сам пересчёт ждёт тишины [`REFRESH_QUIET`] после
+//! последней записи — серия стоит одного пересчёта. Настоящая
+//! инкрементальная discovery — стадия DISC.
 //!
 //! После записи — [`Job::RefreshFunctions`]: `functions_of` на новой
 //! ревизии и разница со списком, который UI уже получил
@@ -25,10 +34,15 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::opened::slot_for;
 use super::slots::Slots;
 use super::{Job, JobInbox, Msg, Opened, functions_of};
+
+/// Пересчёт списка функций ждёт столько тишины после последней записи
+/// seed'ов (модульный комментарий): серия записей — один пересчёт.
+pub(super) const REFRESH_QUIET: Duration = Duration::from_millis(200);
 
 /// Итог [`Job::ApplySeeds`] (ответ [`Msg::SeedsApplied`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,8 +75,12 @@ pub(super) struct SeedState {
     /// Барьер записи этого слота в пути.
     writing: bool,
     /// Вход записан, список функций ещё не пересчитан
-    /// ([`Job::RefreshFunctions`]) — следующая запись ждёт его.
+    /// ([`Job::RefreshFunctions`]).
     stale: bool,
+    /// Пересчёт идёт — следующая запись ждёт его конца.
+    refreshing: bool,
+    /// Когда записана последняя запись — пересчёт ждёт [`REFRESH_QUIET`].
+    last_write: Option<Instant>,
     /// [`Job::RefreshFunctions`] уже в очереди — второй не ставится.
     refresh_queued: bool,
     /// Функции, которые UI получил для этого слота (по возрастанию), —
@@ -115,7 +133,7 @@ pub(super) fn kick(opened: &Slots, jobs: &JobInbox, epoch: u64, image_id: u64) {
         return;
     };
     let st = lock(&state);
-    if st.writing || st.stale || !done.load(std::sync::atomic::Ordering::Relaxed) {
+    if st.writing || st.refreshing || !done.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     if let Some(seeds) = st.pending.clone() {
@@ -151,7 +169,7 @@ pub(super) fn apply(
         st.pending = Some(sorted(seeds));
         // `functions_final` поднимается под этим замком (`finish_discovery`).
         let discovering = !done.load(std::sync::atomic::Ordering::Relaxed);
-        if discovering || st.stale || st.writing {
+        if discovering || st.refreshing || st.writing {
             return reply(SeedsOutcome::Deferred);
         }
         let keys = st.pending.take().expect("set above");
@@ -187,6 +205,7 @@ pub(super) fn apply(
     }
     st.applied = keys;
     st.stale = true;
+    st.last_write = Some(Instant::now());
     // Множество, пришедшее во время записи, ждёт в `pending`: его поставит
     // конец пересчёта (`refresh`).
     if !st.refresh_queued {
@@ -214,6 +233,7 @@ impl Drop for Unstale<'_> {
             st.known = known;
         }
         st.stale = false;
+        st.refreshing = false;
         if let Some(seeds) = st.pending.clone() {
             let rev = st.rev;
             drop(st);
@@ -227,19 +247,30 @@ impl Drop for Unstale<'_> {
 /// seed'ов и разница со списком UI.
 pub(super) fn refresh(opened: &Slots, jobs: &JobInbox, epoch: u64, image_id: u64) -> Msg {
     let empty = || Msg::FunctionsDelta { image_id, added: Vec::new(), removed: Vec::new() };
+    // Только общие ячейки, без клона: записи серии идут, пока ждём тишины.
+    let Some(state) = slot_for(opened, image_id, epoch).map(|s| Arc::clone(&s.seeds)) else {
+        return empty();
+    };
+    let known = loop {
+        let mut st = lock(&state);
+        if !st.stale {
+            st.refresh_queued = false;
+            return empty();
+        }
+        let quiet =
+            st.last_write.map_or(Duration::ZERO, |t| REFRESH_QUIET.saturating_sub(t.elapsed()));
+        if quiet.is_zero() && !st.writing {
+            st.refresh_queued = false;
+            st.refreshing = true;
+            break Arc::clone(&st.known);
+        }
+        drop(st);
+        std::thread::sleep(quiet.max(Duration::from_millis(1)));
+    };
+    let mut guard = Unstale { state: &state, jobs, epoch, image_id, known: None };
     let Some(slot) = slot_for(opened, image_id, epoch) else {
         return empty();
     };
-    let state = Arc::clone(&slot.seeds);
-    let known = {
-        let mut st = lock(&state);
-        st.refresh_queued = false;
-        if !st.stale {
-            return empty();
-        }
-        Arc::clone(&st.known)
-    };
-    let mut guard = Unstale { state: &state, jobs, epoch, image_id, known: None };
     let found = functions_of(&slot.db, slot.img).clone();
     let added: Vec<u64> =
         found.iter().copied().filter(|a| known.binary_search(a).is_err()).collect();
@@ -467,37 +498,55 @@ mod tests {
         assert_eq!(seeds_in_db(&slots, 1), [seed]);
     }
 
-    /// Серия seed'ов, пришедшая, пока список после прошлой записи ещё не
-    /// пересчитан, сливается: конец пересчёта ставит последнее множество —
-    /// одна запись на серию.
+    /// MEM-2 (дизайн §3.2 п. 7): серия seed'ов, пришедшая до начала
+    /// пересчёта, пишется сразу (вход базы — миллисекунды), а пересчёт —
+    /// один на серию, после тишины `REFRESH_QUIET`; множество, пришедшее во
+    /// время пересчёта, ждёт его конца.
     #[test]
-    fn a_series_of_seed_sets_is_merged_into_one_write() {
+    fn a_series_of_seed_sets_costs_one_refresh() {
         let Some((slot, found)) = corpus_slot(true) else { return };
         let base = slot.img.parsed(&slot.db).base();
         let a = vect_project::annotation_key(inner_block(&slot.db, slot.img, &found), base);
-        let keys: Vec<u64> = found.iter().take(2).map(|&f| f - base).collect();
+        let keys: Vec<u64> = found.iter().take(3).map(|&f| f - base).collect();
         let slots = Arc::new(Slots::default());
         let jobs = inbox();
         assert!(slots.insert(&jobs, 1, slot));
 
         assert_eq!(outcome(apply(&slots, &jobs, 0, 1, 1, &[a])), SeedsOutcome::Applied);
-        assert_eq!(outcome(apply(&slots, &jobs, 0, 1, 2, &[a, keys[0]])), SeedsOutcome::Deferred);
+        assert_eq!(outcome(apply(&slots, &jobs, 0, 1, 2, &[a, keys[0]])), SeedsOutcome::Applied);
         assert_eq!(
             outcome(apply(&slots, &jobs, 0, 1, 3, &[a, keys[0], keys[1]])),
-            SeedsOutcome::Deferred
+            SeedsOutcome::Applied
         );
-        assert_eq!(slots.write_generation(1), 1, "deferred sets are not written yet");
-        assert!(matches!(queued(&jobs).as_slice(), [Job::RefreshFunctions { .. }]));
-        let _ = refresh(&slots, &jobs, 0, 1);
-        let mut after = queued(&jobs);
-        assert_eq!(after.len(), 1, "the refresh queues the latest set");
-        let Some(Job::ApplySeeds { rev, seeds, .. }) = after.pop() else {
-            panic!("an ApplySeeds");
+        assert_eq!(slots.write_generation(1), 3, "every set of the series is written at once");
+        assert!(
+            matches!(queued(&jobs).as_slice(), [Job::RefreshFunctions { .. }]),
+            "one refresh for the whole series"
+        );
+        // Пересчёт ждёт тишины; множество во время пересчёта — после него.
+        let t = Instant::now();
+        let refresher = {
+            let (slots, jobs) = (Arc::clone(&slots), Arc::clone(&jobs));
+            std::thread::spawn(move || refresh(&slots, &jobs, 0, 1))
         };
-        assert_eq!(rev, 3);
-        assert_eq!(outcome(apply(&slots, &jobs, 0, 1, rev, &seeds)), SeedsOutcome::Applied);
-        assert_eq!(slots.write_generation(1), 2, "one write for the whole series");
-        let mut want: Vec<u64> = [a, keys[0], keys[1]].iter().map(|&k| base + k).collect();
+        let state = Arc::clone(&slots.get(1).expect("slot").seeds);
+        wait_for("the refresh starts", || lock(&state).refreshing || refresher.is_finished());
+        let late = apply(&slots, &jobs, 0, 1, 4, &[a, keys[0], keys[1], keys[2]]);
+        let Msg::FunctionsDelta { added, .. } = refresher.join().expect("refresh") else {
+            panic!("refresh reply");
+        };
+        assert!(t.elapsed() >= REFRESH_QUIET / 2, "the refresh did not wait for quiet");
+        assert!(added.iter().any(|(f, _)| *f == base + a), "the series is in the list");
+        if outcome(late) == SeedsOutcome::Deferred {
+            let mut after = queued(&jobs);
+            assert_eq!(after.len(), 1, "the refresh queues the set that waited");
+            let Some(Job::ApplySeeds { rev, seeds, .. }) = after.pop() else {
+                panic!("an ApplySeeds");
+            };
+            assert_eq!(rev, 4);
+            assert_eq!(outcome(apply(&slots, &jobs, 0, 1, rev, &seeds)), SeedsOutcome::Applied);
+        }
+        let mut want: Vec<u64> = [a, keys[0], keys[1], keys[2]].iter().map(|&k| base + k).collect();
         want.sort_unstable();
         assert_eq!(seeds_in_db(&slots, 1), want);
     }

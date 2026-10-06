@@ -1,446 +1,118 @@
-//! Открытые образы пула и обслуживание слоя L2 их баз (BD-11, модель
-//! памяти `docs/architecture/2026-09-25-memory-model.md`).
+//! Открытые образы пула — слоты [`vect_db::slot::Slots`] (MEM-2: код слота,
+//! барьеров записи и вытеснения и обслуживания L2 общий с отдельным
+//! сервером `vectre-mcp`; модель — модульный комментарий `vect_db::slot`).
 //!
-//! Клик по функции и заголовки функций в чанке листинга считают конвейер
-//! декомпиляции (`high`, `signature`, `frame`, …), и его мемо — слой L2 —
-//! без вытеснения жили бы весь сеанс: 200 кликов по combase держали 1,75 ГБ.
-//! База слота открыта с рабочим набором
-//! ([`vect_db::Database::set_decomp_working_set`]), а вытесняет её
-//! [`Slots::upkeep`] — после каждого задания пула, если с прошлого
-//! вытеснения исполнялся хоть один запрос L2
-//! ([`vect_db::Database::l2_pending`]) и базу больше никто не держит.
+//! Здесь — только то, что знает пул: слот [`Opened`] как
+//! [`vect_db::slot::SlotDb`] (эпоха вкладки, фон уступает вытеснению только
+//! после discovery), отказ вставки по закрытой эпохе очереди, имя образа
+//! для корня сторожа памяти, паника вытеснения — в журнал.
 //!
-//! **Почему по исполнению, а не по виду задания (RV-C 5).** Раньше каждый
-//! чанк листинга и полный снимок помечали L2 к вытеснению — даже когда всё
-//! уже было в мемо. Вытеснение — исключительное обращение к базе: слот
-//! уходит в отлучку, фон уступает ему до [`YIELD_BOUND`], а каждое 256-е
-//! открывает у salsa новую ревизию. Счётчик базы видит ровно исполнения
-//! L2, какое бы задание их ни вызвало.
+//! **Почему по исполнению, а не по виду задания (RV-C 5).** Вытеснение —
+//! исключительное обращение к базе: слот уходит в отлучку, а каждое 256-е
+//! открывает у salsa новую ревизию. Счётчик базы
+//! ([`vect_db::Database::l2_pending`]) видит ровно исполнения L2, какое бы
+//! задание их ни вызвало; задания без L2 вытеснений не назначают.
 //!
-//! **Почему не под замком карты.** Вытеснение освобождает память
-//! замыкания клика — 0,8–1,9 с на самом тяжёлом клике combase. Под замком
-//! карты это остановило бы задания всех вкладок; поэтому слот на время
-//! обслуживания *вынимается* из карты («в отлучке»), вытесняется без замка
-//! и возвращается. Задание этой вкладки, пришедшее за слотом в это время,
-//! ждёт его возврата ([`Slots::get`]) — считать на базе посреди вытеснения
-//! оно не могло бы в любом случае; остальные вкладки не ждут.
-//!
-//! **Почему вытеснение не ждёт и не отменяет.** Исключительный доступ salsa
-//! ждёт, пока все клоны базы отпустят её, и отменяет их запросы.
-//! [`vect_db::Database::try_evict_l2`] вытесняет, только когда клонов нет, а
-//! клоны берутся только через [`Slots::get`] под замком карты: пока замок
-//! взят и ручка одна, новых не появится.
-//!
-//! **Фоновые задания уступают.** В насыщенном пуле (автоанализ) хоть одно
-//! задание держит клон почти всегда, и вытеснение не наступило бы, пока
-//! автоанализ не кончится. Поэтому light-снимок, пока у слота назрело
-//! вытеснение, сначала ждёт его ([`Slots::yield_to_upkeep`]) — не дольше
-//! [`YIELD_BOUND`]: долгое интерактивное задание (декомпиляция огромной
-//! функции) держит клон секунды, и пул тогда не стоит.
-//!
-//! **Паника вытеснения (RV-C 6).** Слот в отлучке держит [`AwayGuard`]:
-//! что бы ни случилось между выемкой и возвратом, слот возвращается
-//! (иначе [`Slots::get`] ждал бы его вечно, и потоки пула вставали бы один
-//! за другим). База после паники вытеснения остаётся — ответы заданий от
-//! значений мемо не зависят, — но вытеснение слота выключается
-//! ([`L2Upkeep::broken`]): повтор паниковал бы после каждого задания. Слот
-//! живёт без рабочего набора, как до BD-11; ошибка — в журнал, один раз.
-//!
-//! **Барьер записи (MG-1, спек MG §5.5).** Вход базы в сеансе меняют только
-//! seed'ы «Сделать функцией» ([`vect_db::set_user_seeds`]); сеттер salsa
-//! ждёт, пока все клоны базы отпустят её, и отменяет их запросы. Без
-//! барьера каждый seed отменял бы чанки и снимки в полёте («query
-//! cancelled»), а новые клоны, взятые во время ожидания, продлевали бы его.
-//! [`Slots::write`]: слот помечается «ждёт записи» — новые [`Slots::get`]
-//! этого образа ждут (как слот в отлучке), обслуживание его не трогает;
-//! клоны в полёте сливаются сами не дольше [`WRITE_DRAIN`]; затем слот
-//! вынимается в отлучку (под тем же [`AwayGuard`]), вход пишется, слот
-//! возвращается, ждущие будятся. Не слившиеся за [`WRITE_DRAIN`] клоны
-//! (долгая декомпиляция) salsa отменяет — лёгкое чтение, отменённое
+//! **Барьер записи (MG-1, спек MG §5.5).** Вход базы в сеансе меняют
+//! seed'ы «Сделать функцией» и решения об областях кода — заданием пула
+//! (`Job::ApplySeeds`), никогда UI-потоком; лёгкое чтение, отменённое
 //! записью, пул повторяет один раз (`worker::dispatch::run_one`, по
-//! [`Slots::write_generation`]). UI-поток барьера не ждёт никогда: запись
-//! идёт заданием пула (`Job::ApplySeeds`).
+//! [`vect_db::slot::Slots::write_generation`]).
+//!
+//! **Барьер вытеснения (MEM-2).** Задания агентов MCP фону не уступают и
+//! держат клоны непрерывно; `get` слота с L2 сверх `4 × рабочий набор` (или
+//! под давлением памяти) ждёт слива клонов не дольше 200 мс, вытесняет и
+//! выдаёт клон.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::PoisonError;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::ops::Deref;
+use std::sync::atomic::Ordering;
 
-// Замок карты и его условие — профилируемые (`prof_core::sync`): ожидание
-// слота в отлучке и конкуренция заданий за карту видны в виде Locks панели
-// (F11). Без записи — `std` плюс одна загрузка флага.
-use prof_core::sync::{Condvar, Mutex, MutexGuard};
+pub(super) use vect_db::slot::L2Upkeep;
+#[cfg(test)]
+pub(super) use vect_db::slot::WRITE_DRAIN;
+#[cfg(test)]
+use vect_db::slot::{YIELD_BOUND, is_due};
 
 use super::{JobInbox, Opened};
 
-/// Сколько фоновое задание ждёт вытеснения L2 своего слота, прежде чем
-/// взять клон всё равно: легкие задания в полёте отпускают базу за
-/// миллисекунды, и ожидание дольше значит, что базу держит долгое
-/// интерактивное задание.
-pub(super) const YIELD_BOUND: Duration = Duration::from_millis(200);
-
-/// Шаг ожидания: вытеснение будит ждущих само, а шаг ловит момент, когда
-/// последний клон отпустило задание, чей поток до обслуживания ещё не дошёл.
-const YIELD_STEP: Duration = Duration::from_millis(10);
-
-/// Сколько барьер записи ждёт, пока клоны базы уйдут сами (модульный
-/// комментарий): как [`YIELD_BOUND`] — лёгкие задания в полёте отпускают
-/// базу за миллисекунды; дольше держит только долгое задание, и его запрос
-/// отменяет сама запись.
-pub(super) const WRITE_DRAIN: Duration = Duration::from_millis(200);
-
-/// Состояние обслуживания L2 слота; общее у всех клонов слота.
-#[derive(Default)]
-pub(super) struct L2Upkeep {
-    /// Вытеснение этого слота однажды паниковало — больше не пробовать
-    /// (модульный комментарий).
-    broken: AtomicBool,
-}
-
-impl L2Upkeep {
-    fn is_broken(&self) -> bool {
-        self.broken.load(Ordering::Acquire)
+impl vect_db::slot::SlotDb for Opened {
+    fn database(&self) -> &vect_db::Database {
+        &self.db
     }
-}
 
-/// Назрело ли вытеснение L2 слота: с прошлого исполнялись запросы L2, и
-/// вытеснение не выключено паникой.
-fn is_due(slot: &Opened) -> bool {
-    slot.db.l2_pending() > 0 && !slot.l2.is_broken()
-}
-
-/// Слот в отлучке: вернётся в карту при `drop`, что бы ни случилось между
-/// выемкой и возвратом, — в том числе паника (RV-C 6).
-struct AwayGuard<'a> {
-    slots: &'a Slots,
-    id: u64,
-    slot: Option<Opened>,
-    /// Слот вынут барьером записи: возврат снимает и пометку «ждёт записи».
-    write: bool,
-}
-
-impl AwayGuard<'_> {
-    fn slot(&mut self) -> &mut Opened {
-        self.slot.as_mut().expect("the slot is here until drop")
+    fn database_mut(&mut self) -> &mut vect_db::Database {
+        &mut self.db
     }
-}
 
-impl Drop for AwayGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            self.slots.give_back(self.id, slot, self.write);
-        }
+    fn epoch(&self) -> u64 {
+        self.epoch
     }
-}
 
-/// Слот на обслуживании: вынут из карты, пока вытесняется.
-struct Away {
-    epoch: u64,
-    /// Вкладку закрыли (или открыли заново младшей эпохой), пока слот был в
-    /// отлучке: он не возвращается.
-    dropped: bool,
-}
+    fn l2(&self) -> &L2Upkeep {
+        &self.l2
+    }
 
-#[derive(Default)]
-struct SlotMap {
-    open: BTreeMap<u64, Opened>,
-    away: BTreeMap<u64, Away>,
-    /// Образы с записью в пути (барьер: слив клонов или сама запись) —
-    /// [`Slots::get`] их ждёт, обслуживание L2 не берёт.
-    writing: BTreeSet<u64>,
-    /// Счётчик записей образа, начатых барьером: +1 в начале каждой.
-    /// Задание, отменённое salsa, чей образ за время задания получил
-    /// запись, отменено ею — и только оно повторяется
-    /// ([`Slots::write_generation`]).
-    write_gens: BTreeMap<u64, u64>,
+    /// Пока discovery идёт, вытеснять нечего ждать: её задание держит клон
+    /// до конца.
+    fn yields_to_upkeep(&self) -> bool {
+        self.functions_final.load(Ordering::Relaxed)
+    }
 }
 
 /// Открытые образы пула: слот на `image_id`.
-pub(super) struct Slots {
-    map: Mutex<SlotMap>,
-    /// Слот вернулся с обслуживания — будит [`Slots::get`] и
-    /// [`Slots::yield_to_upkeep`].
-    returned: Condvar,
-}
+pub(super) struct Slots(std::sync::Arc<vect_db::slot::Slots<Opened>>);
 
-/// Не `#[derive(Default)]`, хотя `prof_core::sync::Condvar` теперь `Default`
-/// (egui-prof, 2026-09-26): замок карты — именованный (`worker.slots` в виде
-/// «Замки» профайлера, как `worker.jobs` / `worker.cancelled` у очереди), а
-/// `Mutex::default()` назвал бы его местом вызова в этом файле (EXT-1).
 impl Default for Slots {
     fn default() -> Self {
-        Self { map: Mutex::named("worker.slots", SlotMap::default()), returned: Condvar::new() }
+        // Замок карты — именованный (`worker.slots` в виде «Замки»
+        // профайлера, как `worker.jobs` у очереди).
+        Self(std::sync::Arc::new(
+            vect_db::slot::Slots::new("worker.slots", vect_db::INTERACTIVE_WORKING_SET)
+                .with_panic_report(|why| {
+                    tracing::error!("L2 eviction panicked, eviction is off for this image: {why}");
+                }),
+        ))
+    }
+}
+
+impl Deref for Slots {
+    type Target = vect_db::slot::Slots<Opened>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
 impl Slots {
-    fn lock(&self) -> MutexGuard<'_, SlotMap> {
-        self.map.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Положить слот. Отказ (`false`), если его эпоха уже закрыта
+    /// (`CloseImage` пришёл, пока шло открытие) или пул держит слот более
+    /// поздней эпохи — проверка и вставка под одним замком карты.
+    pub(super) fn insert(&self, jobs: &JobInbox, image_id: u64, slot: Opened) -> bool {
+        self.0.insert(image_id, slot, |epoch| jobs.is_cancelled(epoch))
     }
 
-    /// Клон слота (снимок базы для задания). Слот в отлучке — ждать его
-    /// возврата: столько, сколько идёт вытеснение, — до 0,8–1,9 с на самом
-    /// тяжёлом клике combase (см. модульный комментарий), обычно меньше; без
-    /// базы задание всё равно не посчитать.
-    ///
-    /// Слот, ждущий записи ([`Self::write`]), — тоже ждать: новый клон
-    /// продлил бы слив барьера, а запрос на нём отменила бы та же запись.
-    pub(super) fn get(&self, image_id: u64) -> Option<Opened> {
-        let mut map = self.lock();
-        loop {
-            if map.writing.contains(&image_id) {
-                map = self.returned.wait(map).unwrap_or_else(PoisonError::into_inner);
-                continue;
-            }
-            if let Some(slot) = map.open.get(&image_id) {
-                return Some(slot.clone());
-            }
-            if !map.away.contains_key(&image_id) {
-                return None;
-            }
-            map = self.returned.wait(map).unwrap_or_else(PoisonError::into_inner);
-        }
+    /// MEM-2: слоты — у сторожа памяти процесса (переход в `Shrink` —
+    /// вытеснение до сужённого рабочего набора сразу).
+    pub(super) fn shed_on_pressure(&self) {
+        self.0.shed_on_pressure(0);
     }
 
     /// Имя файла образа открытого слота (MEM-1b: корень задания для
     /// сторожа памяти) — без клона базы.
     pub(super) fn name_of(&self, image_id: u64) -> Option<String> {
-        let map = self.lock();
-        let path = &map.open.get(&image_id)?.path;
-        Some(vect_perf::image_name(std::path::Path::new(path)))
-    }
-
-    /// Держит ли пул образ (в карте или в отлучке).
-    #[cfg(test)]
-    pub(super) fn contains(&self, image_id: u64) -> bool {
-        let map = self.lock();
-        map.open.contains_key(&image_id) || map.away.get(&image_id).is_some_and(|a| !a.dropped)
-    }
-
-    /// Положить слот в карту. Отказ (`false`), если его эпоха уже закрыта
-    /// (`CloseImage` пришёл, пока шло открытие) или пул держит слот более
-    /// поздней эпохи. Проверка и вставка — под одним замком карты, поэтому
-    /// `CloseImage`, выставивший флаг до вставки, её не пропустит. Слот той
-    /// же вкладки в отлучке младшей эпохи больше не вернётся.
-    pub(super) fn insert(&self, jobs: &JobInbox, image_id: u64, slot: Opened) -> bool {
-        let mut map = self.lock();
-        if slot.epoch != 0 && jobs.is_cancelled(slot.epoch) {
-            return false;
-        }
-        if map.open.get(&image_id).is_some_and(|cur| cur.epoch > slot.epoch)
-            || map.away.get(&image_id).is_some_and(|a| !a.dropped && a.epoch > slot.epoch)
-        {
-            return false;
-        }
-        if let Some(away) = map.away.get_mut(&image_id) {
-            away.dropped = true;
-        }
-        let old = map.open.insert(image_id, slot);
-        drop(map);
-        // Задание, ждавшее слот младшей эпохи в отлучке, берёт новый сразу,
-        // а не после возврата старого.
-        self.returned.notify_all();
-        drop(old);
-        true
-    }
-
-    /// Снять слот вкладки эпохи `epoch`: `exact` — ровно этой (отменённое
-    /// открытие убирает за собой), иначе этой или более ранней
-    /// (`CloseImage`; эпоха `0` — любой). База уходит вне замка.
-    pub(super) fn remove(&self, image_id: u64, epoch: u64, exact: bool) {
-        let matches = |slot_epoch: u64| {
-            if exact { slot_epoch == epoch } else { epoch == 0 || slot_epoch <= epoch }
-        };
-        let mut map = self.lock();
-        let slot = if map.open.get(&image_id).is_some_and(|s| matches(s.epoch)) {
-            map.open.remove(&image_id)
-        } else {
-            None
-        };
-        if let Some(away) = map.away.get_mut(&image_id)
-            && matches(away.epoch)
-        {
-            away.dropped = true;
-        }
-        drop(map);
-        drop(slot);
-    }
-
-    /// Обслужить L2 всех слотов, у которых оно назрело и чью базу сейчас
-    /// никто не держит: вынуть из карты, вытеснить без замка, вернуть.
-    /// Зовётся после каждого задания пула.
-    pub(super) fn upkeep(&self) {
-        self.upkeep_with(|db| db.try_evict_l2());
-    }
-
-    /// [`Self::upkeep`] с вытеснением `evict` — тесты подставляют панику.
-    fn upkeep_with(&self, evict: impl Fn(&mut vect_db::Database) -> bool) {
-        // Все вынутые слоты — под стражами: паника на одном вернёт и
-        // остальные, ещё не обслуженные.
-        for mut away in self.take_due() {
-            // Клонов нет: взяты они могли быть только из карты, а слот вынут
-            // под тем же замком, где ручка была одна.
-            let slot = away.slot();
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| evict(&mut slot.db))) {
-                slot.l2.broken.store(true, Ordering::Release);
-                tracing::error!(
-                    image = %slot.path,
-                    "L2 eviction panicked, eviction is off for this image: {}",
-                    crate::panic_hook::payload_as_str(&*payload)
-                );
-            }
-        }
-    }
-
-    /// Вынуть в отлучку слоты с назревшим L2, чью базу никто не держит.
-    fn take_due(&self) -> Vec<AwayGuard<'_>> {
-        let mut map = self.lock();
-        // Слот, ждущий записи, — барьеру: вынутый на вытеснение, он пропал
-        // бы у барьера из карты посреди слива.
-        let ready: Vec<u64> = map
-            .open
-            .iter()
-            .filter(|(id, s)| is_due(s) && s.db.handles() == 1 && !map.writing.contains(id))
-            .map(|(&id, _)| id)
-            .collect();
-        let mut taken = Vec::with_capacity(ready.len());
-        for id in ready {
-            if let Some(slot) = map.open.remove(&id) {
-                map.away.insert(id, Away { epoch: slot.epoch, dropped: false });
-                taken.push(AwayGuard { slots: self, id, slot: Some(slot), write: false });
-            }
-        }
-        taken
-    }
-
-    /// Вернуть слот из отлучки — если за это время вкладку не закрыли и не
-    /// открыли заново; иначе база уходит (вне замка). `write` — слот вынимал
-    /// барьер записи: пометка «ждёт записи» снимается тем же замком. Будит
-    /// ждущих.
-    fn give_back(&self, id: u64, slot: Opened, write: bool) {
-        let mut map = self.lock();
-        if write {
-            map.writing.remove(&id);
-        }
-        let back = map.away.remove(&id).is_some_and(|a| !a.dropped);
-        let gone = if back && !map.open.contains_key(&id) {
-            map.open.insert(id, slot);
-            None
-        } else {
-            Some(slot)
-        };
-        drop(map);
-        self.returned.notify_all();
-        drop(gone);
-    }
-
-    /// Фоновое задание уступает вытеснению L2 своего слота (см. модульный
-    /// комментарий): пока оно назрело, дискавери кончилась, а база занята
-    /// заданиями в полёте, — ждать не дольше [`YIELD_BOUND`], обслуживая
-    /// слот самому, как только клонов не станет.
-    pub(super) fn yield_to_upkeep(&self, image_id: u64) {
-        let deadline = Instant::now() + YIELD_BOUND;
-        loop {
-            {
-                let map = self.lock();
-                // Слот ждёт записи — уступает ей сам `get` (задание ждёт
-                // возврата слота), обслуживание его до записи не возьмёт.
-                if map.writing.contains(&image_id) {
-                    return;
-                }
-                let Some(slot) = map.open.get(&image_id) else { return };
-                if !is_due(slot) || !slot.functions_final.load(Ordering::Relaxed) {
-                    return;
-                }
-                if slot.db.handles() != 1 {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return;
-                    }
-                    let step = (deadline - now).min(YIELD_STEP);
-                    drop(self.returned.wait_timeout(map, step));
-                    continue;
-                }
-            }
-            self.upkeep();
-        }
-    }
-
-    /// Сколько записей барьер начал на образе `image_id` (см.
-    /// `SlotMap::write_gens`). Задание запоминает число до того, как взять
-    /// слот: другое число после отмены — отменила запись.
-    pub(super) fn write_generation(&self, image_id: u64) -> u64 {
-        self.lock().write_gens.get(&image_id).copied().unwrap_or(0)
-    }
-
-    /// Барьер записи (модульный комментарий): исключительный доступ к базе
-    /// слота `image_id` эпохи `epoch` (`0` — любой, как у `slot_for`) для
-    /// `f`. Ждёт записи этого образа, идущей раньше, и слот в отлучке; затем
-    /// новые клоны не выдаются, клоны в полёте сливаются не дольше
-    /// [`WRITE_DRAIN`], слот вынимается, `f` пишет, слот возвращается.
-    /// `None` — слота нет (не открыт, закрыт по дороге, другая эпоха); `f`
-    /// тогда не звана.
-    ///
-    /// Блокирует поток, пока остальные клоны не отпустят базу: звать с
-    /// потока пула, **не держа клона этого образа** (сеттер salsa ждал бы
-    /// его вечно) и не с UI-потока.
-    pub(super) fn write<T>(
-        &self,
-        image_id: u64,
-        epoch: u64,
-        f: impl FnOnce(&mut Opened) -> T,
-    ) -> Option<T> {
-        let matches = |slot: &Opened| epoch == 0 || slot.epoch == 0 || slot.epoch == epoch;
-        let mut map = self.lock();
-        // Очередь записей образа и слот на обслуживании — дождаться.
-        loop {
-            if map.writing.contains(&image_id)
-                || (!map.open.contains_key(&image_id)
-                    && map.away.get(&image_id).is_some_and(|a| !a.dropped))
-            {
-                map = self.returned.wait(map).unwrap_or_else(PoisonError::into_inner);
-                continue;
-            }
-            break;
-        }
-        if !map.open.get(&image_id).is_some_and(matches) {
-            return None;
-        }
-        map.writing.insert(image_id);
-        *map.write_gens.entry(image_id).or_default() += 1;
-        let deadline = Instant::now() + WRITE_DRAIN;
-        loop {
-            let Some(slot) = map.open.get(&image_id).filter(|s| matches(s)) else {
-                // Вкладку закрыли (или открыли заново) посреди слива.
-                map.writing.remove(&image_id);
-                drop(map);
-                self.returned.notify_all();
-                return None;
-            };
-            let now = Instant::now();
-            if slot.db.handles() == 1 || now >= deadline {
-                break;
-            }
-            // Клон, ушедший с потока задания, никого не будит — шаг ловит его.
-            let step = (deadline - now).min(YIELD_STEP);
-            map = self.returned.wait_timeout(map, step).unwrap_or_else(PoisonError::into_inner).0;
-        }
-        let slot = map.open.remove(&image_id).expect("checked under the same lock");
-        map.away.insert(image_id, Away { epoch: slot.epoch, dropped: false });
-        drop(map);
-        let mut away = AwayGuard { slots: self, id: image_id, slot: Some(slot), write: true };
-        let _prof = prof_core::profile_scope!("worker::write_barrier", category = "worker");
-        Some(f(away.slot()))
+        self.0.peek(image_id, |s| vect_perf::image_name(std::path::Path::new(&s.path)))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::num::NonZeroUsize;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     use vect_db::queries::{Function, functions};
 

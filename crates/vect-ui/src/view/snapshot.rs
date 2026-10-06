@@ -1,7 +1,8 @@
 //! Снимок функции (листинг, C, CFG) и его жизнь в виде: загрузка, LRU light-снимков, nav-статус.
 
 use super::{
-    LightLru, LoadState, NavStatusBits, NavStatusKind, SNAPSHOTS_LIGHT_CAP, ViewState, XrefRow,
+    LightLru, LoadState, NavStatusBits, NavStatusKind, SNAPSHOTS_FULL_CAP, SNAPSHOTS_LIGHT_CAP,
+    ViewState, XrefRow,
 };
 
 /// Инструкция листинга: VA, байты и текст NASM. Строка таблицы, не заголовок блока.
@@ -200,6 +201,7 @@ impl ViewState {
         // Loading выбивает предыдущий light Ready из LRU: цвет навигатора
         // временно уходит в Loading, снимок больше не нужен.
         self.snapshots_light_lru.remove((image_id, rva));
+        self.snapshots_full_lru.remove((image_id, rva));
         self.touch_image_map(image_id);
     }
 
@@ -239,9 +241,11 @@ impl ViewState {
                 }
             }
         } else {
-            // Full snapshot заменил light: убираем из LRU, чтобы full не
-            // могли эвиктнуть (он не light — inconsistent, если бы попал).
+            // Full snapshot заменил light: из LRU light-снимков — в LRU
+            // полных (MEM-2), где текущий снимок вкладки закреплён.
             self.snapshots_light_lru.remove((image_id, rva));
+            self.snapshots_full_lru.touch((image_id, rva));
+            self.evict_full_snapshots();
         }
         self.touch_image_map(image_id);
     }
@@ -255,7 +259,51 @@ impl ViewState {
             Some(NavStatusBits { kind: NavStatusKind::Failed, suspicious_kinds: 0 }),
         );
         self.snapshots_light_lru.remove((image_id, rva));
+        self.snapshots_full_lru.remove((image_id, rva));
         self.touch_image_map(image_id);
+    }
+
+    /// MEM-2: снимок закреплён — текущий снимок своей вкладки.
+    fn pinned(&self, key: (u64, u64)) -> bool {
+        self.current_rva.get(&key.0) == Some(&key.1)
+    }
+
+    /// Вытеснить полные снимки сверх предела ([`SNAPSHOTS_FULL_CAP`], под
+    /// давлением памяти — ноль), кроме закреплённых. Статус навигатора
+    /// остаётся Ready: клик по функции перезапросит снимок
+    /// ([`Self::needs_snapshot`] увидит `None`).
+    fn evict_full_snapshots(&mut self) {
+        let cap = if self.full_snapshots_shrunk { 0 } else { SNAPSHOTS_FULL_CAP };
+        let mut pinned = Vec::new();
+        while self.snapshots_full_lru.len() > cap {
+            let Some(k) = self.snapshots_full_lru.pop_oldest() else { break };
+            if self.pinned(k) {
+                pinned.push(k);
+                continue;
+            }
+            if matches!(self.snapshots.get(&k), Some(LoadState::Ready(s)) if !s.light) {
+                self.snapshots.remove(&k);
+                self.full_upgrade_pending.remove(&k);
+                self.touch_image_map(k.0);
+            }
+        }
+        // Закреплённые — назад, свежими: их вытеснит следующий переход.
+        for k in pinned {
+            self.snapshots_full_lru.touch(k);
+        }
+    }
+
+    /// MEM-2: давление памяти (`Shrink` и выше) — полные снимки только
+    /// текущих функций вкладок; `false` — снова до [`SNAPSHOTS_FULL_CAP`].
+    pub fn shrink_full_snapshots(&mut self, shrunk: bool) {
+        self.full_snapshots_shrunk = shrunk;
+        self.evict_full_snapshots();
+    }
+
+    /// Число полных снимков в LRU — для тестов и замеров.
+    #[must_use]
+    pub fn full_snapshots(&self) -> usize {
+        self.snapshots_full_lru.len()
     }
 
     /// Drop a Loading slot (stale interactive Snapshot after gen bump).

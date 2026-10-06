@@ -672,8 +672,9 @@ fn decompile(path: &str, addr: u64, project: Option<&str>) -> Result<()> {
     let bits = img.parsed(&db).bits();
     let printed = match view {
         Some(view) => {
-            let names =
-                vect_db::fold_names(&db, img, perf::functions(&db, img, path), &view.overlay);
+            // MEM-2: имена по адресу — печати нужны только вызываемые.
+            let found = perf::functions(&db, img, path);
+            let names = vect_db::FoldedNames::new(&db, img, found, &view.overlay);
             let p = decompile_with_names(&db, img, f, Some(&names));
             vect_print::decompile_text(path, bits, addr, &p)
         }

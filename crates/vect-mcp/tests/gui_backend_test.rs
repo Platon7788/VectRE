@@ -271,7 +271,11 @@ async fn a_census_is_a_bulk_job_and_patches_are_not_listed() {
     call(&live, "images", json!({})).await;
     let got = call(&live, "census", json!({ "image": "img1" })).await;
     assert_ne!(got.is_error, Some(true), "{}", text(&got));
-    assert_eq!(link.jobs(), vec![AgentPriority::Bulk]);
+    // MEM-2: перепись порциями — список функций, порции по 256, свёртка:
+    // каждое — своё задание класса Bulk (клон отпускается между ними).
+    let jobs = link.jobs();
+    assert!(jobs.len() >= 3, "{jobs:?}");
+    assert!(jobs.iter().all(|j| *j == AgentPriority::Bulk), "{jobs:?}");
 
     let tools = live.client.list_all_tools().await.unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();

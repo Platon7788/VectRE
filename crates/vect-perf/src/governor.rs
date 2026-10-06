@@ -444,6 +444,26 @@ pub fn global() -> Option<&'static Governor> {
     GLOBAL.get()
 }
 
+/// Подмена ступени для тестов (`u8::MAX` — нет подмены).
+static PRESSURE_OVERRIDE: AtomicU8 = AtomicU8::new(u8::MAX);
+
+/// Ступень давления процесса сейчас (MEM-2: по ней хосты сужают рабочий
+/// набор L2, вытесняют снимки и отказывают переписям): подмена теста, иначе
+/// сторож процесса, без сторожа — [`Pressure::Normal`].
+#[must_use]
+pub fn current_pressure() -> Pressure {
+    match PRESSURE_OVERRIDE.load(Ordering::Relaxed) {
+        u8::MAX => global().map_or(Pressure::Normal, Governor::pressure),
+        v => Pressure::from_u8(v),
+    }
+}
+
+/// Тесты и замеры: ступень давления вместо сторожа (`None` — снять).
+#[doc(hidden)]
+pub fn override_pressure(p: Option<Pressure>) {
+    PRESSURE_OVERRIDE.store(p.map_or(u8::MAX, |p| p as u8), Ordering::Relaxed);
+}
+
 /// [`Governor::enter`] у сторожа процесса; без сторожа — [`Ticket::inert`].
 ///
 /// # Errors

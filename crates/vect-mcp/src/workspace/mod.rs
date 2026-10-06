@@ -453,7 +453,14 @@ fn join_text(e: &tokio::task::JoinError) -> String {
 impl Workspace {
     /// Рабочее пространство отдельного сервера (`vectre-mcp`).
     pub fn new() -> Self {
-        Self { backend: Backend::Headless(headless::Headless::default()) }
+        Self::with_working_set(vect_db::INTERACTIVE_WORKING_SET)
+    }
+
+    /// Отдельный сервер с рабочим набором L2 в `functions` функций на
+    /// образ (MEM-2; по умолчанию [`vect_db::INTERACTIVE_WORKING_SET`]).
+    /// Больше — меньше пересчётов при возврате к функциям, больше памяти.
+    pub fn with_working_set(functions: std::num::NonZeroUsize) -> Self {
+        Self { backend: Backend::Headless(headless::Headless::new(functions)) }
     }
 
     /// Рабочее пространство GUI-хоста: вкладки, база и проект — у GUI за

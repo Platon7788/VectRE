@@ -49,10 +49,8 @@ use vect_db::queries::function_bounds;
 
 use crate::VectServer;
 use crate::tools::args::{CensusArgs, SsaCensusArgs};
-use crate::tools::{
-    DEFAULT_TOP, Stop, both, census_out, census_walk, read_failed, ssa_census_out, ssa_census_walk,
-    states_arg, with_perf,
-};
+use crate::tools::census::census_walk;
+use crate::tools::{DEFAULT_TOP, Stop, read_failed, states_arg};
 use crate::workspace::{ImageSlot, ReadError};
 
 /// Сколько задача живёт без ответа, прежде чем `TaskManager` уронит её как
@@ -222,26 +220,13 @@ impl VectServer {
                 let (tx, rx) = mpsc::unbounded_channel();
                 let reporter = tokio::spawn(report(rx, tctx, progress_token, peer, ct.clone()));
 
-                let path = slot.path.clone();
                 let progress = walk.reporting_to(tx);
+                // MEM-2: перепись порциями (`tools::census`) — клон базы
+                // отпускается между порциями; отчёты LOG-1 — в `_meta` итога.
                 let work = {
                     let stop = Stop::any_of([ct.clone()]);
-                    crate::journal::measure_queued(slot.with_db_bulk(ct.clone(), move |db, img| {
-                        let bits = img.parsed(db).bits();
-                        match kind {
-                            // LOG-1: отчёты о поиске и обходе — в `_meta` итога.
-                            CensusKind::Ssa { states } => {
-                                let w = ssa_census_walk(db, img, &path, states, &stop, &progress);
-                                let (text, out) = ssa_census_out(&path, bits, w.out?);
-                                Some(both(text, &out).map(|r| with_perf(r, &w.reports)))
-                            }
-                            CensusKind::Lifter { top, intrinsics } => {
-                                let w = census_walk(db, img, &path, &stop, &progress);
-                                let (text, out) = census_out(&path, bits, w.out?, top, intrinsics);
-                                Some(both(text, &out).map(|r| with_perf(r, &w.reports)))
-                            }
-                        }
-                    }))
+                    let walk = census_walk(&slot, ct.clone(), kind, stop, progress);
+                    crate::journal::measure_queued(async move { walk.await.map(|w| w.result()) })
                 };
                 // `biased`: отмена, пришедшая в тот же опрос, что и ответ
                 // `with_db`, — отмена, а не итог; и `Cancelled` от самого

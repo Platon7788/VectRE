@@ -337,14 +337,28 @@ fn refusal_text(r: &CallToolResult) -> String {
 }
 
 /// Сериализованный размер ответа: `content` и `structuredContent`.
+///
+/// MEM-2 (дизайн §3.2 м1): счётом байт, без буфера — раньше каждый ответ
+/// сериализовался в `Vec` целиком ради длины (вторая копия ответа рядом с
+/// той, что пишет транспорт).
 fn result_bytes(r: &CallToolResult) -> usize {
-    let content = serde_json::to_vec(&r.content).map_or(0, |v| v.len());
-    let structured = r
-        .structured_content
-        .as_ref()
-        .and_then(|s| serde_json::to_vec(s).ok())
-        .map_or(0, |v| v.len());
-    content + structured
+    /// Писатель, который только считает.
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut n = Count(0);
+    let _ = serde_json::to_writer(&mut n, &r.content);
+    if let Some(s) = &r.structured_content {
+        let _ = serde_json::to_writer(&mut n, s);
+    }
+    n.0
 }
 
 /// Исход ошибки протокола: отменённый запрос — `Cancelled`, вина клиента —

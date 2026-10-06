@@ -176,3 +176,67 @@ pub fn fold_names(
     }
     names
 }
+
+/// Имя функции `addr` **без overlay проекта** — [`plain_function_names`]
+/// для одного адреса (карты источников — мемо базы, поиск — логарифм).
+pub fn plain_function_name(db: &dyn Db, img: ImageInput, addr: u64) -> String {
+    let exports = export_names(db, img);
+    let rdex = rdex_names(db, img);
+    folded_function_name(
+        addr,
+        None,
+        exports.get(&addr).or_else(|| rdex.declared.get(&addr)).map(String::as_str),
+        pdb_names(db, img).get(&addr).map(String::as_str),
+        rdex.derived.get(&addr).map(String::as_str),
+    )
+}
+
+/// [`fold_names`] по адресу, без карты всех имён (MEM-2, INV-2 п. 6): с
+/// проектом на тысячи имён свёртка всех стоила каждому вызову MCP ~6 мс,
+/// а печати C и перекрёсткам нужны десятки адресов. Ответ — тот же, что у
+/// `fold_names(db, img, found, overlay).get(&addr)`: имя overlay, если оно
+/// непусто; адрес из `found` или с записью overlay — имя без overlay; иначе
+/// `None` (печать даёт `sub_{ADDR}`).
+pub struct FoldedNames<'a> {
+    db: &'a dyn Db,
+    img: ImageInput,
+    base: u64,
+    found: &'a [u64],
+    overlay: &'a BTreeMap<u64, String>,
+}
+
+impl<'a> FoldedNames<'a> {
+    /// `found` — список функций по возрастанию (как у `functions`).
+    pub fn new(
+        db: &'a dyn Db,
+        img: ImageInput,
+        found: &'a [u64],
+        overlay: &'a BTreeMap<u64, String>,
+    ) -> Self {
+        Self { db, img, base: img.parsed(db).base(), found, overlay }
+    }
+
+    /// Свёрнутое имя `addr` (см. тип).
+    #[must_use]
+    pub fn name(&self, addr: u64) -> Option<String> {
+        match self.overlay.get(&addr.wrapping_sub(self.base)) {
+            Some(n) if !n.is_empty() => return Some(n.clone()),
+            Some(_) => {}
+            None if self.found.binary_search(&addr).is_err() => return None,
+            None => {}
+        }
+        Some(plain_function_name(self.db, self.img, addr))
+    }
+
+    /// Имена адресов `addrs` картой (для печати списков).
+    #[must_use]
+    pub fn of(&self, addrs: &[u64]) -> BTreeMap<u64, String> {
+        addrs.iter().filter_map(|&a| Some((a, self.name(a)?))).collect()
+    }
+}
+
+impl vect_decomp::NameLookup for FoldedNames<'_> {
+    fn function_name(&self, addr: u64) -> Option<String> {
+        self.name(addr)
+    }
+}

@@ -300,6 +300,14 @@ pub struct App {
     autoanalyze_inflight: HashSet<(u64, u64)>,
     /// MEM-1a: прогрев сигнатур образа после автоанализа (`app::warm`).
     warm: HashMap<u64, warm::WarmState>,
+    /// MEM-2: прогрев, остановленный давлением памяти (`Shrink`), — с какой
+    /// порции продолжить (`app::memory`).
+    warm_held: HashMap<u64, u32>,
+    /// MEM-2: ступень сторожа памяти, на которую App уже ответил.
+    memory_level: vect_perf::governor::Pressure,
+    /// Тесты и харнесс: давление вместо сторожа процесса.
+    #[cfg(any(test, feature = "test-harness"))]
+    pressure_override: Option<vect_perf::governor::Pressure>,
     /// MEM-1b: области кода образа и решения о них (`app::regions`).
     regions: HashMap<u64, regions::Regions>,
     /// LOG-1: итог вкладки на образ (с первого `LoadFunctions`).
@@ -515,6 +523,10 @@ impl App {
             autoanalyze: HashMap::new(),
             autoanalyze_inflight: HashSet::new(),
             warm: HashMap::new(),
+            warm_held: HashMap::new(),
+            memory_level: vect_perf::governor::Pressure::Normal,
+            #[cfg(any(test, feature = "test-harness"))]
+            pressure_override: None,
             regions: HashMap::new(),
             perf_sessions: HashMap::new(),
             image_open_gen: HashMap::new(),
@@ -638,6 +650,7 @@ impl App {
     pub(crate) fn tick_background(&mut self) {
         self.poll_worker();
         self.agent_tick();
+        self.memory_tick();
         self.request_missing();
         self.console_state
             .autosave_tick(self.settings.application.autosave_logs, Some(&self.agent.journal));

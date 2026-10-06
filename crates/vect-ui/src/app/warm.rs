@@ -75,7 +75,10 @@ impl App {
                         warm_detail(done, total),
                     );
                 }
-                self.send_job(Job::WarmSignatures { image_id, from });
+                // MEM-2: под давлением памяти прогрев ждёт (`app::memory`).
+                if !self.hold_warm(image_id, from) {
+                    self.send_job(Job::WarmSignatures { image_id, from });
+                }
             }
             None => {
                 let again = self.warm.insert(image_id, WarmState::Done) == Some(WarmState::Again);
