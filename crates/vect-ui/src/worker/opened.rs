@@ -47,10 +47,7 @@ pub(crate) fn open_job_image(
     }
 }
 
-/// Открыть образ базой без discovery — для пути с кэшированным индексом.
-/// `user_seeds` — B9b «Make function here» из `.vectre`; закладываем ДО
-/// возврата, чтобы будущие `functions_of` (например, из `Job::MakeFunction`
-/// на этом же слоте) их включали.
+/// Тесты: [`open_slot_with`] без решений об областях кода.
 #[cfg(test)]
 pub(super) fn open_slot(
     path: &std::path::Path,
@@ -60,9 +57,13 @@ pub(super) fn open_slot(
     open_slot_with(path, pdb, user_seeds, &std::collections::BTreeMap::new())
 }
 
-/// [`open_slot`] с решениями пользователя об областях кода из проекта
-/// (MEM-1b, `worker::regions`; ключ — `vect_project::annotation_key`
-/// начала области) — во вход базы до discovery, пока клонов нет.
+/// Открыть образ базой без discovery — для пути с кэшированным индексом и
+/// перед discovery. `user_seeds` — B9b «Make function here» из `.vectre`;
+/// закладываем ДО возврата, чтобы будущие `functions_of` (например, из
+/// `Job::MakeFunction` на этом же слоте) их включали. `regions` — решения
+/// пользователя об областях кода из проекта (MEM-1b, `worker::regions`;
+/// ключ — `vect_project::annotation_key` начала области) — во вход базы,
+/// пока клонов нет.
 pub(super) fn open_slot_with(
     path: &std::path::Path,
     pdb: Option<&std::path::Path>,

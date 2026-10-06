@@ -54,6 +54,8 @@ pub fn call_graph(db: &dyn Db, img: ImageInput) -> CallGraph {
     let found = functions(db, img);
     let mut g = CallGraph::default();
     for &caller in found {
+        // MEM-1b: как у `data_refs` — отмена на функцию, мемо `cfg` её не видит.
+        crate::cancel::poll(db);
         let callees: Vec<u64> = direct_calls(db, img, Function::new(db, caller))
             .iter()
             .copied()

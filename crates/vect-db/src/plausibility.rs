@@ -270,7 +270,10 @@ fn measure(db: &dyn Db, img: ImageInput, start: u64, end: u64, funcs: &[u64]) ->
     let get = |bits: &[u64], i: usize| bits[i / 64] >> (i % 64) & 1 == 1;
     let mut ev = RegionEvidence::default();
     let mut fans: Vec<u32> = Vec::with_capacity(funcs.len());
+    // Отмена (закрытие вкладки, выход, сторож памяти): мемо CFG проб не
+    // опрашивает — опрос здесь, на функцию и раз в 4096 инструкций.
     for &f in funcs {
+        crate::cancel::poll(db);
         let func = Function::new(db, f);
         fans.push(u32::try_from(direct_calls(db, img, func).len()).unwrap_or(u32::MAX));
         for (_, b) in cfg(db, img, func).blocks() {
@@ -309,6 +312,9 @@ fn measure(db: &dyn Db, img: ImageInput, start: u64, end: u64, funcs: &[u64]) ->
         };
         let d = dis.decode_insn(&bytes, at);
         ev.insns += 1;
+        if ev.insns.is_multiple_of(4096) {
+            crate::cancel::poll(db);
+        }
         if d.odd || d.flow == Flow::Invalid {
             ev.rare += 1;
         }

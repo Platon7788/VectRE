@@ -96,6 +96,9 @@ pub fn abi_of(db: &dyn Db, img: ImageInput) -> Abi {
 #[salsa::tracked(returns(ref), lru = 0)]
 pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Frame> {
     let _prof = prof_core::profile_scope!("db::frame", "{:#x}", f.entry(db));
+    // MEM-1b: отмена задания (закрытие, выход, сторож памяти) — и на входе
+    // этого слоя, не только у подъёма.
+    let _ = crate::cancel::poll(db);
     db.note_l2();
     frame_of(db, img, f, vir_low(db, img, f), vir_ssa(db, img, f))
 }
@@ -153,6 +156,9 @@ pub(crate) fn frame_of<'db>(
 #[salsa::tracked(returns(ref), lru = 1024)]
 pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<HighFunc> {
     let _prof = prof_core::profile_scope!("db::high", "{:#x}", f.entry(db));
+    // MEM-1b: отмена задания (закрытие, выход, сторож памяти) — и на входе
+    // этого слоя, не только у подъёма.
+    let _ = crate::cancel::poll(db);
     db.note_l2();
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
@@ -289,6 +295,9 @@ pub fn callee_reads(db: &dyn Db, img: ImageInput, target: u64) -> Option<CalleeR
 #[salsa::tracked(returns(ref), lru = 1024)]
 pub fn structure<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Structured> {
     let _prof = prof_core::profile_scope!("db::structure", "{:#x}", f.entry(db));
+    // MEM-1b: отмена задания (закрытие, выход, сторож памяти) — и на входе
+    // этого слоя, не только у подъёма.
+    let _ = crate::cancel::poll(db);
     db.note_l2();
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
@@ -335,6 +344,9 @@ pub fn structure<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
 #[salsa::tracked(returns(ref), lru = 1024)]
 pub fn types<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<TypeStore> {
     let _prof = prof_core::profile_scope!("db::types", "{:#x}", f.entry(db));
+    // MEM-1b: отмена задания (закрытие, выход, сторож памяти) — и на входе
+    // этого слоя, не только у подъёма.
+    let _ = crate::cancel::poll(db);
     db.note_l2();
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
@@ -448,6 +460,9 @@ pub fn decompile_with_names<'db>(
     names: Option<&BTreeMap<u64, String>>,
 ) -> Partial<Decompiled> {
     let _prof = prof_core::profile_scope!("db::decompile", "{:#x}", f.entry(db));
+    // MEM-1b: отмена задания (закрытие, выход, сторож памяти) — и на входе
+    // этого слоя, не только у подъёма.
+    let _ = crate::cancel::poll(db);
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
         return Partial::partial(

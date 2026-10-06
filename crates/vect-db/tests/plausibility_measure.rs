@@ -79,11 +79,15 @@ fn warm(path: &Path, policy: Option<RegionPolicy>) -> String {
     let file = std::fs::read(path).expect("the image");
     let (mut db, img) = vect_db::open(&file).expect("opens");
     let found = functions(&db, img).clone();
+    // CFG всех функций, граф вызовов и области — до замера, в обоих случаях:
+    // замер — прогрев сигнатур, а не автоанализ.
+    let regions = region_plausibility(&db, img).clone();
     if let Some(p) = policy {
-        let all: Arc<[(u64, RegionPolicy)]> =
-            region_plausibility(&db, img).iter().map(|r| (r.start, p)).collect();
+        let all: Arc<[(u64, RegionPolicy)]> = regions.iter().map(|r| (r.start, p)).collect();
         vect_db::set_region_policy(&mut db, img, all);
     }
+    let _ = vect_db::call_sccs(&db, img);
+    let _ = region_plausibility(&db, img);
     let t = Instant::now();
     warm_signatures(&db, img, |_, _| true);
     let secs = t.elapsed().as_secs_f64();
