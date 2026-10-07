@@ -35,6 +35,7 @@ impl App {
             flashing: lane.flashing(image_id, Instant::now()),
             suggested: lane.suggested(image_id),
             hints,
+            hints_version: lane.hints_version,
         }
     }
 

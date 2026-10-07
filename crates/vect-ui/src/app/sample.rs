@@ -324,6 +324,7 @@ impl App {
     }
 
     pub(super) fn close_sample_tab(&mut self, id: u64) {
+        self.preserve_listing_editors(id);
         self.view.remove_image_tab(id);
         self.forget_image(id);
     }
@@ -431,6 +432,7 @@ impl App {
     ///
     /// Новое поле «на образ» в `App` обязано чиститься здесь.
     pub(super) fn forget_image(&mut self, image_id: u64) {
+        self.preserve_listing_editors(image_id);
         self.finish_perf_session(image_id, vect_perf::Outcome::TabClosed);
         self.forget_agent_tab(image_id);
         self.search_state.forget(image_id);
@@ -457,7 +459,7 @@ impl App {
         self.chunk_failures.retain(|(img, _), _| *img != image_id);
         self.xrefs.remove(&image_id);
         self.slot_images.remove(&image_id);
-        self.xrefs_requested.retain(|(img, _)| *img != image_id);
+        self.xrefs_requested.retain(|(img, _), _| *img != image_id);
         self.string_xrefs_requested.retain(|(img, _)| *img != image_id);
         self.dirty_tabs.remove(&image_id);
         self.tables.remove(&image_id);
@@ -508,7 +510,7 @@ impl App {
         ids.extend(self.doc_requested.iter().map(|&(id, _)| id));
         ids.extend(self.chunk_failures.keys().map(|&(id, _)| id));
         ids.extend(self.xrefs.keys().copied());
-        ids.extend(self.xrefs_requested.iter().map(|&(id, _)| id));
+        ids.extend(self.xrefs_requested.keys().map(|&(id, _)| id));
         ids.extend(self.string_xrefs_requested.iter().map(|&(id, _)| id));
         ids.extend(self.dirty_tabs.iter().copied());
         ids.extend(self.tables.keys().copied());

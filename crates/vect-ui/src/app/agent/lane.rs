@@ -69,6 +69,8 @@ pub(crate) struct AgentLane {
     last_toast: HashMap<String, Instant>,
     /// Последние изменения агентов: вкладка → адрес → изменение.
     pub(crate) recent: HashMap<u64, BTreeMap<u64, RecentChange>>,
+    /// Версия подсказок; мигание и предложения её не меняют.
+    pub(crate) hints_version: u64,
     /// Изменения агентов, которых пользователь ещё не видел: вкладка → адреса.
     pub(crate) unseen: HashMap<u64, HashSet<u64>>,
     /// Вкладки, к которым агент позвал (`gui_focus`), пока пользователь не
@@ -150,6 +152,8 @@ impl AgentLane {
         change: RecentChange,
         visible: bool,
     ) {
+        self.hints_version =
+            self.hints_version.checked_add(1).expect("lane hint version exhausted");
         let tab = self.recent.entry(image_id).or_default();
         tab.insert(addr, change);
         while tab.len() > RECENT_PER_TAB {
@@ -179,6 +183,8 @@ impl AgentLane {
         self.suggestions.retain(|s| s.image_id != image_id);
         self.toasts.retain(|t| t.suggestion.image_id != image_id);
         self.recent.remove(&image_id);
+        self.hints_version =
+            self.hints_version.checked_add(1).expect("lane hint version exhausted");
         self.unseen.remove(&image_id);
         self.called.remove(&image_id);
         self.agent_moved.remove(&image_id);

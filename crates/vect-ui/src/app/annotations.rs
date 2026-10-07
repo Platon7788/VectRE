@@ -354,7 +354,7 @@ impl App {
         }
         self.doc_requested.retain(|(img, _)| *img != image_id);
         self.xrefs.remove(&image_id);
-        self.xrefs_requested.retain(|(img, _)| *img != image_id);
+        self.xrefs_requested.retain(|(img, _), _| *img != image_id);
     }
 }
 

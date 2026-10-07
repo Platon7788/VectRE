@@ -1,10 +1,5 @@
-# VectRE toolchain pin.
-#
-# `1.98` matches the `rust-version` of the remu64 workspace, which VectRE
-# depends on by path and will eventually absorb (see the design doc,
-# "Связь с remu64/rdex"). Both trees must build with one installed toolchain,
-# so this floor moves only when remu64's does.
+# VectRE: воспроизводимая сборка на стабильном Rust 1.99.0.
 [toolchain]
-channel    = "stable"
+channel    = "1.99.0"
 profile    = "default"
 components = ["rustfmt", "clippy"]

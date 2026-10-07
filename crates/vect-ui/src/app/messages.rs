@@ -333,6 +333,8 @@ impl App {
                 // Live fill while discovery is still naming functions. The image
                 // is not in the worker's `opened` yet: no snapshots until `Functions`.
                 self.view.extend_functions_partial(image_id, rows);
+                self.xrefs.remove(&image_id);
+                self.xrefs_requested.retain(|(img, _), _| *img != image_id);
             }
             Msg::Functions { image_id, bits, base, entry, rows } => {
                 self.image_state_mut(image_id).finish();
@@ -342,6 +344,8 @@ impl App {
                 // в App больше нет.
                 let n = rows.len();
                 self.view.set_functions(image_id, rows, entry);
+                self.xrefs.remove(&image_id);
+                self.xrefs_requested.retain(|(img, _), _| *img != image_id);
                 // D3: чанки, собранные линейной развёрткой, пересобираем с
                 // заголовками функций — документ забывает старые, следующий
                 // кадр перезапросит видимые.
@@ -534,11 +538,14 @@ impl App {
                     self.names_changed(image_id);
                 }
             }
-            Msg::ListingChunkFailed { image_id, key, err } => {
-                self.on_listing_chunk_failed(image_id, key, &err);
+            Msg::ListingChunkFailed { image_id, key, generation, err } => {
+                self.on_listing_chunk_failed(image_id, key, generation, &err);
             }
-            Msg::Xrefs { image_id, addr, to, from, names_version } => {
-                self.on_xrefs(image_id, addr, to, from, names_version);
+            Msg::Xrefs { image_id, addr, to, from, names_version, request_id } => {
+                self.on_xrefs(image_id, addr, to, from, names_version, request_id);
+            }
+            Msg::XrefsFailed { image_id, addr, names_version, request_id, err } => {
+                self.on_xrefs_failed(image_id, addr, names_version, request_id, err);
             }
             Msg::ChecksumVerified { image_id, warning, verified } => {
                 match verified {
@@ -729,7 +736,8 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::Perf { image_id, .. }
         | Msg::SeedsApplied { image_id, .. }
         | Msg::FunctionsDelta { image_id, .. }
-        | Msg::Xrefs { image_id, .. } => Some(*image_id),
+        | Msg::Xrefs { image_id, .. }
+        | Msg::XrefsFailed { image_id, .. } => Some(*image_id),
         Msg::Opened { image_id, .. } => Some(*image_id),
         Msg::OpenedProject { .. }
         | Msg::OpenedScratch { .. }

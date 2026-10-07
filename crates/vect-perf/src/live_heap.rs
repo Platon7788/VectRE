@@ -45,10 +45,21 @@ mod imp {
 mod tests {
     #[test]
     fn the_heap_grows_by_what_is_allocated() {
-        let Some((before, _)) = super::heap_bytes() else { return };
-        let block = std::hint::black_box(vec![1u8; 64 << 20]);
-        let (during, _) = super::heap_bytes().expect("heap summary");
-        drop(std::hint::black_box(block));
-        assert!(during >= before + (60 << 20), "{before} -> {during}");
+        if super::heap_bytes().is_none() {
+            return;
+        }
+        crate::test_process::isolated(
+            "live_heap::tests::the_heap_grows_by_what_is_allocated",
+            "VECT_LIVE_HEAP_ORACLE_CHILD",
+            || {
+                let (before, _) = super::heap_bytes().expect("heap summary");
+                let block = std::hint::black_box(vec![1u8; 64 << 20]);
+                let (during, _) = super::heap_bytes().expect("heap summary");
+                assert!(during >= before + (60 << 20), "{before} -> {during}");
+                drop(std::hint::black_box(block));
+                let (after, _) = super::heap_bytes().expect("heap summary");
+                assert!(during >= after + (60 << 20), "drop: {during} -> {after}");
+            },
+        );
     }
 }

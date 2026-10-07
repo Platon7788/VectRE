@@ -143,8 +143,7 @@ pub(super) fn harvest(dir: &Path) -> Vec<PreviousRun> {
         };
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         let run = parse(&text, pid);
-        let alive = pid != own && run.1.is_some_and(|c| os::process_created(pid) == Some(c));
-        if alive {
+        if pid != own && !is_previous(run.1, os::process_identity(pid)) {
             continue;
         }
         let _ = std::fs::remove_file(&path);
@@ -154,6 +153,17 @@ pub(super) fn harvest(dir: &Path) -> Vec<PreviousRun> {
     }
     out.sort_by_key(|r| r.pid);
     out
+}
+
+/// Unknown не доказывает смерть; Created требует валидный stamp для PID ABA.
+fn is_previous(recorded: Option<u64>, identity: os::ProcessIdentity) -> bool {
+    match identity {
+        os::ProcessIdentity::Gone => true,
+        os::ProcessIdentity::Created(actual) => {
+            recorded.filter(|&c| c != 0).is_some_and(|c| c != actual)
+        }
+        os::ProcessIdentity::Unknown => false,
+    }
 }
 
 /// Крошка → запуск и время создания процесса.
@@ -178,6 +188,7 @@ fn parse(text: &str, pid: u32) -> (PreviousRun, Option<u64>) {
 mod tests {
     use super::*;
 
+    #[cfg(all(windows, feature = "measure"))]
     #[test]
     fn a_crumb_of_a_dead_process_is_reported_once_and_removed() {
         let dir = std::env::temp_dir().join(format!("vect-crumbs-{}", std::process::id()));
@@ -203,6 +214,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Без probe нельзя объявить чужой процесс мёртвым и удалить его запись.
+    #[cfg(not(all(windows, feature = "measure")))]
+    #[test]
+    fn unavailable_process_identity_keeps_foreign_crumb_without_previous_report() {
+        let dir = std::env::temp_dir().join(format!("vect-crumbs-unknown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid = 4_000_000_001;
+        assert_ne!(pid, std::process::id());
+        assert_eq!(os::process_created(pid), None);
+        let file = dir.join(pid.to_string());
+        for created in [0, 123] {
+            let text = format!("exe=vect-ui.exe\ncreated={created}\nroot=census (live.dll)\n");
+            std::fs::write(&file, &text).unwrap();
+            assert!(harvest(&dir).is_empty(), "unknown identity is not a previous run");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_known_identity_proves_a_previous_run() {
+        use os::ProcessIdentity::{Created, Gone, Unknown};
+        assert!(!is_previous(Some(10), Created(10)));
+        assert!(is_previous(Some(10), Created(11)));
+        assert!(is_previous(Some(10), Gone));
+        assert!(!is_previous(Some(10), Unknown));
+        for stamp in [None, Some(0)] {
+            assert!(is_previous(stamp, Gone));
+            for identity in [Created(10), Unknown] {
+                assert!(!is_previous(stamp, identity));
+            }
+        }
+    }
+
     #[test]
     fn the_crumb_follows_the_running_roots_and_a_clean_exit_removes_it() {
         let dir = std::env::temp_dir().join(format!("vect-crumbs-own-{}", std::process::id()));
@@ -214,7 +260,9 @@ mod tests {
         assert!(text.contains("root=census (a.dll)"), "{text}");
         // Свой живой процесс — не «прошлый запуск».
         let (run, created) = parse(&text, std::process::id());
-        assert_eq!(created, os::process_created(std::process::id()));
+        // Без measure Crumbs записывает sentinel 0: parse обязан вернуть
+        // его же, а не Option системного вызова, который здесь отключён.
+        assert_eq!(created, Some(os::process_created(std::process::id()).unwrap_or(0)));
         assert_eq!(run.roots, ["census (a.dll)"]);
         c.remove();
         assert!(!c.file.exists());

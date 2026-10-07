@@ -4,6 +4,7 @@ use egui::Ui;
 
 use super::App;
 use crate::i18n::Key;
+use crate::listing_doc::ListingDoc;
 use crate::view::LoadState;
 use crate::worker::Job;
 
@@ -129,10 +130,15 @@ impl App {
             }
             _ => String::new(),
         };
-        // `egui-listing` не даёт открыть панель извне иначе, как полем
-        // состояния (просьба — `VECTRE-FEEDBACK.md`, `open_xrefs`).
-        self.tables.entry(image_id).or_default().listing.xref_popup =
-            Some(egui_listing::state::XrefPopup { addr, title, to, from });
+        // Внешняя панель использует тот же managed lifecycle; Source
+        // согласует фактическую версию и готовые секции перед рисованием.
+        let version = self.docs.get(&image_id).map_or(0, ListingDoc::version);
+        let state = &mut self.tables.entry(image_id).or_default().listing;
+        let _ = state.begin_xrefs_request(addr, title, version);
+        if let Some(popup) = state.xref_popup.as_mut() {
+            popup.to = to;
+            popup.from = from;
+        }
         self.request_xrefs(image_id, addr);
     }
 }

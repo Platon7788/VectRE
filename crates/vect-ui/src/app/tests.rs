@@ -8,6 +8,7 @@ mod functions_table;
 mod hub;
 mod layout;
 mod listing;
+mod listing_xrefs;
 mod make_function;
 mod names;
 mod project;

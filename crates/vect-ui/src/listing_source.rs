@@ -3,17 +3,64 @@
 //! (без повторной токенизации), адрес ↔ строка, версию, заголовок функции,
 //! стрелки и прогресс. Имена для `Ctrl+G` — из таблицы функций вкладки.
 //! Перекрёстные ссылки — из кэша ответов воркера на образ (`Job::Xrefs`):
-//! пока ответа нет, список пуст.
+//! отсутствие ответа — Pending; присутствующий пустой ответ — Ready.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 
 use egui_listing::{JumpArrow, LineBuilder, LineKind, LineMark, ListingSource, VisibleLines, Xref};
 
 mod frame_tip;
+#[cfg(test)]
+mod source_validation;
 
 use crate::listing_doc::ListingDoc;
 use crate::view::FunctionRow;
+
+/// Согласовать открытую панель с кэшем образа. Готовые векторы клонируются
+/// только при завершении запроса; обычный Ready-кадр к ним не обращается.
+/// Потребитель опрашивает `xrefs_request` после кадра, включая созданный здесь
+/// токен после смены версии, а не только событие от клавиши X.
+pub(crate) fn sync_xrefs(state: &mut egui_listing::ListingState, source: &dyn ListingSource) {
+    use egui_listing::{XrefAvailability, XrefReply, XrefStatus};
+    let Some(addr) = state.xref_popup.as_ref().map(|popup| popup.addr) else { return };
+    let version = source.version();
+    state.invalidate_xrefs(version);
+    let availability = source.xrefs_availability(addr);
+    if availability == XrefAvailability::Legacy
+        || (availability == XrefAvailability::Ready
+            && state.xrefs_status() == Some(&XrefStatus::Ready))
+    {
+        return;
+    }
+    let token = match state.xrefs_request() {
+        Some(token) => token.clone(),
+        None => {
+            // Ошибка ждёт явного Retry; Stale/legacy восстанавливают Loading,
+            // сохраняя прежние секции и scroll-id панели.
+            if availability == XrefAvailability::Pending
+                && matches!(state.xrefs_status(), Some(XrefStatus::Error(_)))
+            {
+                return;
+            }
+            let Ok(token) = state.refresh_xrefs_request(version) else { return };
+            token
+        }
+    };
+    if availability == XrefAvailability::Ready {
+        let mut reply = XrefReply::default();
+        source.xrefs_to(addr, &mut reply.to);
+        if source.version() != version {
+            state.invalidate_xrefs(source.version());
+            return;
+        }
+        source.xrefs_from(addr, &mut reply.from);
+        let current = source.version();
+        // apply проверяет версию, scope и поколение; дрейф не публикует смесь.
+        let _ = state.apply_xrefs_reply(&token, current, Ok(reply));
+    }
+}
 
 /// Перекрёстные ссылки одного адреса, как их считает воркер: «на адрес»
 /// (кто ссылается) и «из строки» (куда ведёт).
@@ -83,6 +130,8 @@ pub(crate) struct DocSource<'a> {
     pub doc: &'a ListingDoc,
     /// Функции вкладки — для `resolve_symbol` (`main`, `main+0x10`).
     pub functions: &'a [FunctionRow],
+    /// Версия имён/форм функций, в том числе промежуточных discovery-пачек.
+    pub names_version: u64,
     /// LST-1: режим имён и язык — подсказка к имени функции.
     pub names: NameTips,
     /// Ход автоанализа `(сделано, всего)` — полоска внизу виджета.
@@ -102,6 +151,8 @@ pub(crate) struct DocSource<'a> {
 /// MCP-1: что полоса агента рисует в листинге вкладки на этот кадр.
 #[derive(Debug, Default)]
 pub(crate) struct LaneMarks {
+    /// Ревизия подсказок: меняется при каждой правке `hints`, без учёта мигания.
+    pub hints_version: u64,
     /// Изменённые агентом строки, мигающие сейчас: адрес → цвет агента.
     pub flashing: BTreeMap<u64, egui::Color32>,
     /// Предложения агентов: адрес → цвет агента.
@@ -191,6 +242,27 @@ fn parse_hex(text: &str) -> Option<u64> {
     u64::from_str_radix(digits, 16).ok()
 }
 
+/// Host сохраняет переименование только стартов известных функций.
+/// У прочих символов сохраняем текст, ссылки и подсветку, снимая edit role.
+pub(crate) fn restrict_rename_tokens(line: &mut egui_listing::Line, functions: &[FunctionRow]) {
+    use egui_listing::EditableRole;
+    for token in line
+        .prefix
+        .iter_mut()
+        .chain(line.mnemonic.iter_mut())
+        .chain(line.operands.iter_mut())
+        .chain(line.comment.iter_mut())
+    {
+        if token.editable == EditableRole::Label
+            && !token.symbol.is_some_and(|symbol| {
+                functions.binary_search_by_key(&symbol.0, |row| row.addr).is_ok()
+            })
+        {
+            token.editable = EditableRole::None;
+        }
+    }
+}
+
 impl ListingSource for DocSource<'_> {
     fn line_count(&self) -> usize {
         self.doc.line_count()
@@ -205,6 +277,7 @@ impl ListingSource for DocSource<'_> {
             Some(Cow::Owned(line)) => *out.line_mut() = line,
             None => {}
         }
+        restrict_rename_tokens(out.line_mut(), self.functions);
     }
 
     fn find_by_address(&self, addr: u64) -> Option<usize> {
@@ -212,7 +285,32 @@ impl ListingSource for DocSource<'_> {
     }
 
     fn version(&self) -> u64 {
-        self.doc.version()
+        let mut h = std::hash::DefaultHasher::new();
+        self.doc.version().hash(&mut h);
+        self.doc.generation().hash(&mut h);
+        self.names_version.hash(&mut h);
+        self.names.mode.hash(&mut h);
+        (self.names.loc == crate::i18n::Locale::En).hash(&mut h);
+        self.names.bits.hash(&mut h);
+        self.lane.map_or(0, |lane| lane.hints_version).hash(&mut h);
+        h.finish()
+    }
+
+    fn xrefs_availability(&self, addr: u64) -> egui_listing::XrefAvailability {
+        if self.xrefs.contains_key(&addr) {
+            egui_listing::XrefAvailability::Ready
+        } else {
+            egui_listing::XrefAvailability::Pending
+        }
+    }
+
+    fn can_edit_comment(&self, index: usize) -> bool {
+        // Только сохранённая строка элемента. Заглушки и служебные строки
+        // не владеют пользовательским комментарием своего оценочного VA.
+        // Поиск в дереве документа O(log чанков), без построения готовой строки.
+        matches!(self.doc.line(index), Some(Cow::Borrowed(line))
+            if line.address.is_some()
+                && matches!(line.kind, LineKind::Instruction | LineKind::Data))
     }
 
     /// `main`, `main+0x10`, `main+10` (hex), `0x140001000`, `140001000h`,
@@ -278,8 +376,7 @@ impl ListingSource for DocSource<'_> {
         }
     }
 
-    /// Пусто, пока воркер не ответил: тогда виджет собирает «из строки» сам
-    /// по ссылкам её токенов.
+    /// Готовый ответ authoritative, в том числе пустой; до ответа доступность Pending.
     fn xrefs_from(&self, addr: u64, out: &mut Vec<Xref>) {
         out.clear();
         if let Some(x) = self.xrefs.get(&addr) {
@@ -368,12 +465,14 @@ mod tests {
     }
 
     #[test]
-    fn build_line_reproduces_the_stored_line_field_for_field() {
+    fn build_line_preserves_stored_fields_and_applies_rename_permissions() {
         let d = doc();
         let cache = BTreeMap::new();
+        let functions = [row("busy", 0x1_4000_101C)];
         let src = DocSource {
             doc: &d,
-            functions: &[],
+            functions: &functions,
+            names_version: 0,
             names: NameTips::default(),
             progress: None,
             xrefs: &cache,
@@ -388,7 +487,14 @@ mod tests {
             let mut b = LineBuilder::new(&mut out);
             src.build_line(1, &mut b);
         }
-        assert_eq!(out, rich_line());
+        let mut expected = rich_line();
+        expected
+            .operands
+            .iter_mut()
+            .find(|t| t.symbol == Some(SymbolId(0x1_4000_1010)))
+            .expect("block label")
+            .editable = egui_listing::EditableRole::None;
+        assert_eq!(out, expected);
         // Заглушка несчитанного чанка — с адресом начала чанка.
         let mut out = Line::default();
         {
@@ -417,6 +523,7 @@ mod tests {
         let mut src = DocSource {
             doc: &d,
             functions: &[],
+            names_version: 0,
             names: NameTips::default(),
             progress: None,
             xrefs: &cache,
@@ -439,6 +546,7 @@ mod tests {
         let src = DocSource {
             doc: &d,
             functions: &[],
+            names_version: 0,
             names: NameTips::default(),
             progress: Some((3, 10)),
             xrefs: &cache,
@@ -452,7 +560,8 @@ mod tests {
         // `[0x90]`: avg = (5+1)/2 = 3).
         let code_chunk = crate::listing_doc::CHUNK.div_ceil(d.avg_insn_len()) as usize;
         assert_eq!(src.line_count(), 3 + code_chunk + code_chunk);
-        assert_eq!(src.version(), d.version());
+        let revision = src.version();
+        assert_eq!(src.version(), revision, "source revision is stable");
         assert_eq!(src.find_by_address(0x1_4000_1002), Some(1), "inside the call");
         assert_eq!(src.find_by_address(0x1_4000_5000), None);
         assert_eq!(src.function_header_line(2), Some(0));
@@ -473,6 +582,7 @@ mod tests {
             let src = DocSource {
                 doc: &d,
                 functions: &[],
+                names_version: 0,
                 names: NameTips::default(),
                 progress: None,
                 xrefs: &cache,
@@ -499,6 +609,7 @@ mod tests {
         let src = DocSource {
             doc: &d,
             functions: &[],
+            names_version: 0,
             names: NameTips::default(),
             progress: None,
             xrefs: &cache,
@@ -595,6 +706,7 @@ mod tests {
             let src = DocSource {
                 doc: d,
                 functions: &[],
+                names_version: 0,
                 names: NameTips::default(),
                 progress: None,
                 xrefs: &cache,
@@ -654,6 +766,7 @@ mod tests {
         let src = DocSource {
             doc: &d,
             functions: &functions,
+            names_version: 0,
             names: NameTips::default(),
             progress: None,
             xrefs: &cache,
@@ -694,6 +807,7 @@ mod tests {
         let src = DocSource {
             doc: &d,
             functions: &functions,
+            names_version: 0,
             names: NameTips::default(),
             progress: None,
             xrefs: &cache,
@@ -733,6 +847,7 @@ mod tests {
         let src = DocSource {
             doc: &d,
             functions: &functions,
+            names_version: 0,
             names: NameTips::default(),
             progress: None,
             xrefs: &cache,

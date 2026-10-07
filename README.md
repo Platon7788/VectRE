@@ -12,7 +12,7 @@ same queries, same names, same overlay — so an agent and an operator work
 against exactly the same project state.
 
 Status: **v0.1.0, active development.** The workspace compiles clean and its
-gate suites are green on Windows 11 / stable Rust 1.98+. See "Testing" for
+gate suites are green on Windows 11; stable Rust 1.99.0 is pinned. See "Testing" for
 the invariants each stage protects.
 
 ## Highlights
@@ -25,6 +25,13 @@ the invariants each stage protects.
   caller lines, navigable symbol tokens, per-address preserved comments,
   packed section highlights, address navigator with per-column status
   bar (Loading / Ready / Failed / Suspicious / Packed).
+- **Listing edit recovery.** Interrupted listing and C-view drafts remain in a
+  session queue until safely reapplied or explicitly discarded; copying preserves
+  the queued original. Open
+  cross-reference panels refresh after discovery and renames; worker failures
+  offer an explicit retry. Rename editing is available for known function
+  starts, while other symbol links remain navigable. Drafts, markers and
+  bookmarks are session state; the exit confirmation warns about pending drafts.
 - **Live project journal** on redb (`.vectre`): renames and comments are
   atomic append-only ops, `Ctrl+S` fires a full function-index snapshot,
   a file watcher re-reads the overlay when a peer writer (`vectre-mcp` in
@@ -44,8 +51,9 @@ the invariants each stage protects.
 
 ## Requirements
 
-- Windows 10 / 11, macOS or Linux with an OpenGL 3.3+ driver
-- Rust **1.98+** with the 2024 edition (rust-toolchain pinned in
+- Windows 10 / 11 with a DirectX 12 compatible GPU for the GUI; the current
+  shell selects the wgpu DX12 backend
+- Rust **1.99.0** with the 2024 edition (rust-toolchain pinned in
   `rust-toolchain.toml`)
 - On Windows, MSVC toolchain (`link.exe`) — needed for the shell and for
   running the `oracle3_gate` suite that uses `cl.exe` when available

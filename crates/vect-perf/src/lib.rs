@@ -22,6 +22,14 @@ mod meter;
 mod report;
 pub mod stamp;
 mod sys;
+#[cfg(test)]
+mod test_process;
+
+// Фича библиотеки не выбирает аллокатор хоста; libtest — отдельный хост,
+// поэтому его Vec должны использовать тот же Counting, что и heap_bytes.
+#[cfg(all(test, feature = "mimalloc-trial"))]
+#[global_allocator]
+static TEST_ALLOCATOR: trial_alloc::TrialAlloc = trial_alloc::TRIAL_ALLOC;
 #[cfg(feature = "mimalloc-trial")]
 pub mod trial_alloc;
 

@@ -21,10 +21,10 @@ egui.workspace = true
 # Источник палитры для `NXT_DARK` и мостов виджетных тем.
 egui-theme.workspace = true
 egui-theme-night-rider.workspace = true
-# THM-1: проверка системного шрифта до передачи в egui — тот же парсер, что
-# у epaint (`FontFace::new` паникует на битом файле при старте). Версия и
-# фичи — ровно как у epaint 0.36, новых крейтов в дерево не приходит.
-skrifa = { version = "0.44", default-features = false, features = ["std"] }
+# THM-1: проверка системного шрифта до передачи в egui: актуальная skrifa.
+# epaint 0.36 остаётся на линии 0.44; совместимость принятых файлов
+# подтверждается тестом настоящей загрузки и раскладки в рендерере.
+skrifa = { version = "0.48", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

@@ -157,6 +157,8 @@ pub struct ViewState {
     /// листинга и переход по `mod!name` к экспорту другой вкладки по любому
     /// имени слота (F14).
     data_names: BTreeMap<u64, std::sync::Arc<crate::listing_source::DataNames>>,
+    /// Версии каталога данных не переиспользуются после закрытия образа.
+    data_names_versions: BTreeMap<u64, u64>,
     /// LST-4: диагностики образа группами (`Msg::Diagnostics`).
     diagnostics: BTreeMap<u64, Result<std::sync::Arc<[vect_db::DiagGroup]>, String>>,
     images: Vec<ImageTab>,

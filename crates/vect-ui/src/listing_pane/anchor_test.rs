@@ -64,6 +64,7 @@ fn src<'a>(d: &'a ListingDoc, xrefs: &'a crate::listing_source::XrefCache) -> Do
     DocSource {
         doc: d,
         functions: &[],
+        names_version: 0,
         names: NameTips::default(),
         progress: None,
         xrefs,

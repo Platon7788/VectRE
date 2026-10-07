@@ -286,12 +286,13 @@ fn retry_copy(job: &Job) -> Option<(u64, Job)> {
                 generation: *generation,
             }
         }
-        Job::Xrefs { image_id, addr, names, display, names_version } => Job::Xrefs {
+        Job::Xrefs { image_id, addr, names, display, names_version, request_id } => Job::Xrefs {
             image_id: *image_id,
             addr: *addr,
             names: Arc::clone(names),
             display: *display,
             names_version: *names_version,
+            request_id: *request_id,
         },
         Job::Search { image_id, seq, mode, query, addr, options, overlay, names } => Job::Search {
             image_id: *image_id,
@@ -464,8 +465,8 @@ pub(super) enum PanicFallback {
     ImageFacts { image_id: u64 },
     Regions { image_id: u64 },
     RegionPolicySet { image_id: u64 },
-    ListingChunkFailed { image_id: u64, key: u64 },
-    Xrefs { image_id: u64, addr: u64, names_version: u64 },
+    ListingChunkFailed { image_id: u64, key: u64, generation: u64 },
+    Xrefs { image_id: u64, addr: u64, names_version: u64, request_id: u64 },
     Renamed { image_id: u64, rva: u64, ticket: u64 },
     CommentSet { image_id: u64, rva: u64, ticket: u64 },
     UserFunctionAdded { image_id: u64, rva: u64, ticket: u64 },
@@ -528,12 +529,17 @@ pub(super) fn panic_fallback(job: &Job) -> PanicFallback {
         Job::SetRegionPolicy { image_id, .. } => {
             PanicFallback::RegionPolicySet { image_id: *image_id }
         }
-        Job::ListingChunk { image_id, key, .. } => {
-            PanicFallback::ListingChunkFailed { image_id: *image_id, key: *key }
-        }
-        Job::Xrefs { image_id, addr, names_version, .. } => {
-            PanicFallback::Xrefs { image_id: *image_id, addr: *addr, names_version: *names_version }
-        }
+        Job::ListingChunk { image_id, key, generation, .. } => PanicFallback::ListingChunkFailed {
+            image_id: *image_id,
+            key: *key,
+            generation: *generation,
+        },
+        Job::Xrefs { image_id, addr, names_version, request_id, .. } => PanicFallback::Xrefs {
+            image_id: *image_id,
+            addr: *addr,
+            names_version: *names_version,
+            request_id: *request_id,
+        },
         Job::RenameFunction { image_id, rva, ticket, .. } => {
             PanicFallback::Renamed { image_id: *image_id, rva: *rva, ticket: *ticket }
         }
@@ -584,12 +590,12 @@ impl PanicFallback {
             Self::RegionPolicySet { image_id } => {
                 Msg::RegionPolicySet { image_id, result: Err(err) }
             }
-            Self::ListingChunkFailed { image_id, key } => {
-                Msg::ListingChunkFailed { image_id, key, err }
+            Self::ListingChunkFailed { image_id, key, generation } => {
+                Msg::ListingChunkFailed { image_id, key, generation, err }
             }
-            Self::Xrefs { image_id, addr, names_version } => {
+            Self::Xrefs { image_id, addr, names_version, request_id } => {
                 tracing::warn!(image_id, addr, %err, "xrefs not computed");
-                Msg::Xrefs { image_id, addr, to: Vec::new(), from: Vec::new(), names_version }
+                Msg::XrefsFailed { image_id, addr, names_version, request_id, err }
             }
             Self::Renamed { image_id, rva, ticket } => {
                 Msg::Renamed { image_id, rva, result: Err(err), ticket }

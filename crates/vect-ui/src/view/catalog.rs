@@ -60,6 +60,13 @@ impl ViewState {
         names: std::sync::Arc<crate::listing_source::DataNames>,
     ) {
         self.data_names.insert(image_id, names);
+        let version = self.data_names_versions.entry(image_id).or_default();
+        *version = version.checked_add(1).expect("data-name version exhausted");
+    }
+
+    /// Дешёвый ключ C-кэша: меняется также при Some → Some.
+    pub(crate) fn data_names_version(&self, image_id: u64) -> u64 {
+        self.data_names_versions.get(&image_id).copied().unwrap_or(0)
     }
 
     /// LST-4: ответ воркера `Msg::Diagnostics` для образа.

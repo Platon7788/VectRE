@@ -62,6 +62,7 @@ fn double_clicking_a_code_xref_comment_goes_to_the_jump() {
     let src = DocSource {
         doc: &d,
         functions: &[],
+        names_version: 0,
         names: NameTips::default(),
         progress: None,
         xrefs: &cache,

@@ -268,8 +268,8 @@ impl SystemFallback {
     }
 }
 
-/// Whether epaint will accept `bytes` as face `index`: the same
-/// `skrifa::FontRef::from_index` its `FontFace::new` calls.
+/// Предварительная проверка SFNT/TTC актуальным skrifa. Совместимость с
+/// парсером epaint проверяется также настоящей загрузкой системных шрифтов.
 fn is_parsable_font(bytes: &[u8], index: u32) -> bool {
     skrifa::FontRef::from_index(bytes, index).is_ok()
 }
@@ -286,10 +286,10 @@ fn windows_fonts_dir() -> PathBuf {
     root.join("Fonts")
 }
 
-/// Read `path` and check face `ttc_index` with the parser epaint uses
-/// (THM-1): epaint's `FontFace::new` **panics** on a file it cannot parse,
-/// so one truncated or replaced system font would otherwise crash the app.
-/// `None` — no such file, or not a font.
+/// Прочитать `path` и проверить грань `ttc_index` актуальным валидатором.
+/// Совместимость с парсером epaint проверяется тестом раскладки: повреждённый
+/// системный шрифт иначе вызывает панику в `FontFace::new` при старте.
+/// `None` — файл отсутствует или не является допустимым шрифтом.
 fn read_font(path: &Path, ttc_index: u32) -> Option<FontData> {
     let bytes = std::fs::read(path).ok()?;
     if !is_parsable_font(&bytes, ttc_index) {
@@ -552,6 +552,55 @@ mod tests {
             let tail: Vec<&str> =
                 after[after.len() - expected.len()..].iter().map(String::as_str).collect();
             assert_eq!(tail, expected, "{fam:?}: {after:?}");
+        }
+    }
+
+    /// Предварительный валидатор и renderer используют разные версии
+    /// skrifa. Каждый принятый кандидат проходит настоящий layout epaint:
+    /// отдельное семейство содержит только его, без встроенного fallback.
+    #[test]
+    fn accepted_fonts_layout_as_the_only_face_in_the_renderer() {
+        let mut candidates = vec![
+            ("EmbeddedSans", FontData::from_static(NOTO_SANS)),
+            ("EmbeddedMono", FontData::from_static(NOTO_SANS_MONO)),
+        ];
+        candidates.extend(load_system_fallbacks());
+        let sample = "HÅЖ ⇒ ┼ カタカナ 汉字 한글 עברית देवनागरी ไทย 😀";
+        for (name, data) in candidates {
+            assert!(is_parsable_font(&data.font, data.index), "{name}: preliminary validator");
+            let mut definitions = FontDefinitions::default();
+            definitions.font_data.clear();
+            definitions.font_data.insert(name.to_owned(), std::sync::Arc::new(data));
+            for faces in definitions.families.values_mut() {
+                *faces = vec![name.to_owned()];
+            }
+            let family = FontFamily::Name("ParserCompatibility".into());
+            definitions.families.insert(family.clone(), vec![name.to_owned()]);
+            let ctx = egui::Context::default();
+            ctx.set_fonts(definitions);
+            let mut actual = None;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                actual = Some(ui.painter().layout_no_wrap(
+                    sample.to_owned(),
+                    egui::FontId::new(16.0, family.clone()),
+                    egui::Color32::WHITE,
+                ));
+            });
+            // Проверки только после очистки: assert не паникует при Drop дельт.
+            output.textures_delta.clear();
+            let galley = actual.expect("layout was called");
+            assert_eq!(galley.text(), sample, "{name}: source text is intact");
+            assert!(!galley.rows.is_empty(), "{name}: actual renderer rows");
+            assert!(
+                galley.rect.is_finite() && galley.rect.width() > 0.0,
+                "{name}: finite visible glyph geometry: {:?}",
+                galley.rect
+            );
+            let registered = ctx.fonts(|fonts| {
+                fonts.definitions().families[&FontFamily::Name("ParserCompatibility".into())]
+                    .clone()
+            });
+            assert_eq!(registered, [name], "no fallback can bypass the candidate");
         }
     }
 

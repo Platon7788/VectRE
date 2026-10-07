@@ -260,7 +260,8 @@ impl App {
     /// подсветка её адресов в листинге (как до H7); `N` — переименование,
     /// `;` — комментарий инструкции строки (пути листинга); переход по
     /// имени не своей функции — к ней; `X` — перекрёстки; `Ctrl+F` — поиск.
-    pub(crate) fn on_c_frame(&mut self, image_id: u64, ev: egui_listing::ListingEvents) {
+    pub(crate) fn on_c_frame(&mut self, image_id: u64, mut ev: egui_listing::ListingEvents) {
+        self.consume_listing_recovery(image_id, super::listing_recovery::RecoveryPane::C, &mut ev);
         if let Some(index) = ev.clicked {
             let line = u32::try_from(index).unwrap_or(u32::MAX).saturating_add(1);
             if !self.view.click_import_in_c_line(line) {

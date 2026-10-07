@@ -58,11 +58,9 @@ skip = [
     # winit 0.30.13 (egui-winit 0.36): windows-sys 0.52 → windows-targets /
     # windows_x86_64_msvc 0.52; smol_str 0.2.
     { crate = "windows-sys@0.52.0", reason = "winit 0.30.13 (egui-winit 0.36)" },
-    { crate = "windows-targets@0.52.6", reason = "windows-sys 0.52/0.59 (winit, winreg)" },
-    { crate = "windows_x86_64_msvc@0.52.6", reason = "windows-targets 0.52 (winit, winreg)" },
+    { crate = "windows-targets@0.52.6", reason = "windows-sys 0.52 (winit)" },
+    { crate = "windows_x86_64_msvc@0.52.6", reason = "windows-targets 0.52 (winit)" },
     { crate = "smol_str@0.2.2", reason = "winit 0.30.13" },
-    # winreg 0.55 ← embed-resource 3 (сборочный скрипт vect-ui).
-    { crate = "windows-sys@0.59.0", reason = "winreg 0.55 via embed-resource 3" },
     # arboard 3.6 (egui-winit) и notify 8.2 (vect-ui).
     { crate = "windows-sys@0.60.2", reason = "arboard 3.6 (egui-winit), notify 8.2" },
     # rustc-hash 1 ← naga 30; hashbrown 0.16 ← gpu-allocator 0.28 (wgpu-hal);
@@ -84,6 +82,10 @@ skip = [
     { crate = "scroll@0.12.0", reason = "pdb2 0.10.2" },
     # syn 2 — большая часть proc-macro апстрима; syn 3 — rmcp/async-trait.
     { crate = "syn@2.0.119", reason = "proc-macro crates still on syn 2" },
+    # epaint 0.36.2/harfrust 0.12 требуют прежний парсер; прямой
+    # валидатор vect-theme обновлён до актуальной skrifa 0.48.
+    { crate = "skrifa@0.44.0", reason = "epaint 0.36 font rendering; vect-theme validator uses skrifa 0.48" },
+    { crate = "read-fonts@0.41.0", reason = "skrifa 0.44 and harfrust 0.12 required by epaint 0.36" },
 ]
 wildcards = "deny"
 # Path-deps без версии у непубликуемых крейтов (свои, remu64/rdex,

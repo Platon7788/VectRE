@@ -116,6 +116,7 @@ pub(crate) fn show(
     state: &mut ListingState,
 ) -> PaneOutput {
     let _prof = prof_core::profile_scope!("ui::listing", category = "ui");
+    crate::listing_source::sync_xrefs(state, src);
     let events = listing(
         ui,
         listing_id(image_id),
@@ -151,7 +152,12 @@ pub(crate) fn link_addr(target: LinkTarget) -> u64 {
 impl App {
     /// События листинга за кадр → приложение.
     pub(crate) fn on_listing_frame(&mut self, image_id: u64, out: PaneOutput) {
-        let ev = out.events;
+        let mut ev = out.events;
+        self.consume_listing_recovery(
+            image_id,
+            crate::app::listing_recovery::RecoveryPane::Listing,
+            &mut ev,
+        );
         // MCP-1: клик, клавиша навигации — переход человека (следование за
         // агентом снято); переход, который вызвал агент, — нет.
         let moved = ev.navigated.is_some() || ev.cursor_moved.is_some();
@@ -285,19 +291,22 @@ impl App {
             self.view.set_status(Some(ViewStatus::XrefsWaitDiscovery));
             return;
         }
-        if !self.xrefs_requested.insert((image_id, addr)) {
+        if self.xrefs_requested.contains_key(&(image_id, addr)) {
             return;
         }
+        let request_id = self.next_xrefs_request.checked_add(1).expect("xref request ID exhausted");
+        self.next_xrefs_request = request_id;
+        self.xrefs_requested.insert((image_id, addr), request_id);
         let names = self.names_arc(image_id);
         let names_version = self.view.names_version(image_id);
         let display = self.view.name_display();
-        self.send_job(Job::Xrefs { image_id, addr, names, display, names_version });
+        self.send_job(Job::Xrefs { image_id, addr, names, display, names_version, request_id });
     }
 
     /// Ответ воркера на [`Job::Xrefs`]: в кэш образа; панель `X`, открытая
-    /// на этом адресе, получает списки сразу (виджет снимает их с источника
-    /// один раз при открытии). Пустое «из строки» не затирает то, что
-    /// виджет собрал сам по токенам.
+    /// на этом адресе, получает managed-ответ из Source перед рисованием.
+    /// Пустые секции подтверждены. У legacy-панелей сохраняется совместимый
+    /// fallback «из строки», пока потребитель не переведён на managed API.
     ///
     /// RV-H H3 (17): ответ, посчитанный с прежними именами (переименование
     /// случилось, пока задание шло), в кэш не ложится — иначе панель
@@ -310,25 +319,26 @@ impl App {
         to: Vec<Xref>,
         from: Vec<Xref>,
         names_version: u64,
+        request_id: u64,
     ) {
-        self.xrefs_requested.remove(&(image_id, addr));
         if !self.view.images().iter().any(|img| img.image_id == image_id) {
             return;
         }
-        if names_version != self.view.names_version(image_id) {
-            let popup_here = self.tables.get(&image_id).is_some_and(|t| {
-                [&t.listing, &t.c_pane.state]
-                    .iter()
-                    .any(|s| s.xref_popup.as_ref().is_some_and(|p| p.addr == addr))
-            });
-            if popup_here {
-                self.request_xrefs(image_id, addr);
-            }
+        // Старый ответ не снимает новое outstanding-задание того же адреса.
+        if names_version != self.view.names_version(image_id)
+            || self.xrefs_requested.get(&(image_id, addr)) != Some(&request_id)
+        {
             return;
         }
+        self.xrefs_requested.remove(&(image_id, addr));
         // Панель `X` листинга и панели C (RV-H H7) — у каждой своя.
         if let Some(t) = self.tables.get_mut(&image_id) {
             for state in [&mut t.listing, &mut t.c_pane.state] {
+                // Managed-панель получит кэш через Source с актуальной
+                // версией и проверкой токена перед следующим рисованием.
+                if state.xrefs_status().is_some() {
+                    continue;
+                }
                 if let Some(p) = state.xref_popup.as_mut()
                     && p.addr == addr
                 {

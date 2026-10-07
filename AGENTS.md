@@ -1,8 +1,8 @@
 # VectRE
 
 ## Stack
-Rust 2024 (edition 2024, rust-toolchain 1.98+). Salsa 2026 for the
-incremental DB, egui 0.36 (`eframe` + wgpu-glow) for the shell, redb
+Rust 2024 (edition 2024, rust-toolchain 1.99.0). Salsa 2026 for the
+incremental DB, egui 0.36.2 (`winit` + `egui-wgpu`) for the shell, redb
 for the `.vectre` project journal. Three binaries: `vect-ui` (GUI, one
 instance per installation and user, `--new-instance` for a second window;
 hosts MCP in the GUI — `vectre-gui` on 127.0.0.1:7392), `vectre` (CLI) and
