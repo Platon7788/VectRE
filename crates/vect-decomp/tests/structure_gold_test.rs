@@ -865,7 +865,10 @@ fn table_dest_in_high_is_case_body_not_return_dest() {
         end: DEST[0] + 8,
         succs: Vec::new(),
         preds: vec![table],
-        stmts: vec![Stmt::Return { val: Some(ten), addr: DEST[0] }],
+        stmts: vec![
+            Stmt::Assign { dst: v0, src: ten, addr: DEST[0] },
+            Stmt::Return { val: Some(ten), addr: DEST[0] + 4 },
+        ],
     });
     high.blocks.push(HighBlock {
         id: dest1,
@@ -873,7 +876,10 @@ fn table_dest_in_high_is_case_body_not_return_dest() {
         end: DEST[1] + 8,
         succs: Vec::new(),
         preds: vec![table],
-        stmts: vec![Stmt::Return { val: Some(twenty_one), addr: DEST[1] }],
+        stmts: vec![
+            Stmt::Assign { dst: v0, src: twenty_one, addr: DEST[1] },
+            Stmt::Return { val: Some(twenty_one), addr: DEST[1] + 4 },
+        ],
     });
 
     let mut table_bytes = Vec::with_capacity(16);
@@ -895,7 +901,15 @@ fn table_dest_in_high_is_case_body_not_return_dest() {
     };
     assert_eq!(*dispatch, Some(table), "Switch.dispatch — table leaf, не в C");
     assert_eq!(cases.len(), DEST.len(), "два слота: {cases:?}");
-    let r0 = skip_seq(&p.value, cases[0].1);
+    // The arm is the dest body: `eax = 10` (leaf), then its `Return`.
+    let r0 = match skip_seq(&p.value, cases[0].1) {
+        Region::Seq(xs)
+            if xs.len() == 2 && matches!(p.value.region(xs[0]), Region::Leaf(b) if *b == dest0) =>
+        {
+            p.value.region(xs[1])
+        }
+        r => r,
+    };
     let Region::Return { val: Some(v) } = r0 else {
         panic!("рука 0 — Return dest-тела, не {r0:?}: {:?}", p.value);
     };
@@ -918,8 +932,35 @@ fn table_dest_in_high_is_case_body_not_return_dest() {
         "eval: dispatch lea rcx=ImageBase, как High"
     );
 
-    let d = emit_c(&high, &p.value, &Signature::bottom(&Abi::for_bits(64)), ORIGIN, 64, None);
-    assert!(d.text.contains("return;"), "void C не возвращает машинную цель RET:\n{}", d.text);
+    // `Signature::bottom` is void now: the arm's value is checked under a
+    // confirmed 4-byte return, as the function really returns `eax`.
+    let mut sig = Signature::bottom(&Abi::for_bits(64));
+    sig.ret = Some(vect_decomp::Return {
+        kind: vect_decomp::ValueKind::Int,
+        size: 4,
+        confidence: vect_decomp::Confidence::Confirmed,
+    });
+    let d = emit_c(&high, &p.value, &sig, ORIGIN, 64, None);
+    // The printer returns the return register's value (out of SSA), not
+    // `Region::Return.val`: arm 0 writes 10 to it and returns that value —
+    // not a bare `return;`, not the unknown-return boundary.
+    let arm0 = d
+        .text
+        .split("case 0:")
+        .nth(1)
+        .and_then(|t| t.split("case 1:").next())
+        .unwrap_or_else(|| panic!("нет руки case 0:\n{}", d.text));
+    let ret_var = arm0
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("return ")?.strip_suffix(';'))
+        .unwrap_or_else(|| panic!("рука 0 возвращает значение:\n{}", d.text));
+    assert!(!ret_var.contains("__vect_unknown_return"), "C тела dest:\n{}", d.text);
+    let v0_is_10 = arm0.contains("v0 = 10;");
+    assert!(
+        v0_is_10 && (ret_var == "v0" || arm0.contains(&format!("{ret_var} = v0;"))),
+        "рука 0 — return 10 (через регистр возврата), не dest VA:\n{}",
+        d.text
+    );
     assert!(
         !d.text.contains(&DEST[0].to_string()),
         "C не должен печатать dest VA {}:\n{}",
