@@ -53,6 +53,17 @@ struct RecoveredDraft {
     image: Option<(PathBuf, [u8; 32])>,
 }
 
+impl RecoveredDraft {
+    /// Имя файла образа в окне черновика; номер — только когда образ
+    /// неизвестен (вкладка уже закрыта к моменту прерывания).
+    fn image_label(&self) -> String {
+        self.image
+            .as_ref()
+            .and_then(|(path, _)| path.file_name())
+            .map_or_else(|| self.image_id.to_string(), |name| name.to_string_lossy().into_owned())
+    }
+}
+
 impl App {
     /// Вызывается до удаления эпохи/метаданных вкладки или подтверждения
     /// выхода. Закрытие не превращается в молчаливый отказ от черновика.
@@ -211,7 +222,7 @@ impl App {
                 ui.label(
                     locale
                         .t(Key::RecoveryWhere)
-                        .replace("{image}", &item.image_id.to_string())
+                        .replace("{image}", &item.image_label())
                         .replace("{pane}", pane),
                 );
                 ui.label(locale.t(reason_key(item.interrupted.reason)));
@@ -324,6 +335,7 @@ mod tests {
         }
         assert!(output.copied_text().is_none());
         assert!(output.has_text("Сохранённый черновик"));
+        assert!(output.has_text("Образ 1 · Листинг"), "unknown image falls back to its number");
         let copy =
             output.text_hits().into_iter().find(|hit| hit.text == "Копировать черновик").unwrap();
         let output = rig
@@ -370,6 +382,7 @@ mod tests {
         }
         assert!(output.has_text("Recovered draft"));
         assert!(output.has_text("Editor moved outside the visible area"));
+        assert!(output.has_text("Image recovery.exe · C"), "file name, not the image number");
         let apply = output.text_hits().into_iter().find(|hit| hit.text == "Apply").unwrap();
         rig.frame(ev::click(apply.pos + egui::vec2(8.0, 6.0), egui::Modifiers::NONE), |ui| {
             app.show_listing_recovery(ui.ctx())
