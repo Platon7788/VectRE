@@ -1,6 +1,9 @@
 //! Bounded RSDS attachment metadata over the already parsed PE.
 //! The rdex facts facade currently exposes the directory geometry but not
 //! its debug reader. This adapter reads only CodeView linkage, never symbols.
+//! Temporary: format parsing belongs to rdex — request R30 in
+//! `docs/handoff/2026-09-23-remu64-requests.md`; when the fact lands this
+//! module is replaced by it.
 use crate::Image;
 
 /// Linker's CodeView identity and recorded PDB filename.
