@@ -1,7 +1,17 @@
 # ida_names_gate (vect-ui): binary	metric	value
+# Legacy keys retain the no-PDB population and original bounds unchanged.
+# 2026-10-08 with-pdb keys add the validated-symbol population, reviewed separately.
+# x64 +4 IDA wins are new call sites: 140001D20, 140001D75, 140002308, 140002A77.
+# Evidence: openspec/changes/nxt-quality-20261008/artifacts/ida-name-reviewed/
 traps-x64-Od	names.ida_right	51
 traps-x64-Od	names.ours_right	1
 traps-x64-Od	names.honest_unknown_wins	1
 traps-x86-Od	names.ida_right	16
 traps-x86-Od	names.ours_right	1
 traps-x86-Od	names.honest_unknown_wins	1
+traps-x64-Od-with-pdb	names.ida_right	55
+traps-x64-Od-with-pdb	names.ours_right	1
+traps-x64-Od-with-pdb	names.honest_unknown_wins	1
+traps-x86-Od-with-pdb	names.ida_right	2
+traps-x86-Od-with-pdb	names.ours_right	1
+traps-x86-Od-with-pdb	names.honest_unknown_wins	1

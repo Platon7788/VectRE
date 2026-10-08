@@ -29,6 +29,7 @@ pub mod diagnostics;
 pub mod gui;
 pub mod heaps;
 mod images;
+mod search;
 pub mod server_info;
 mod writes;
 
@@ -1066,56 +1067,15 @@ impl VectServer {
 
     #[tool(
         name = "search",
-        description = "Поиск: name (функции+overlay), string, insn (листинг текущей функции), hex, pattern с `??`, comment (только overlay-имена); текст — как `vectre search`",
+        description = "Поиск страницами: name (функции+overlay), string, insn (листинг текущей функции), hex, pattern с `??`, comment (только overlay-имена); текст — как `vectre search`",
         output_schema = schema_for_type::<SearchOut>()
     )]
     async fn search(
         &self,
-        Parameters(SearchArgs { image, mode, query, addr }): Parameters<SearchArgs>,
+        Parameters(args): Parameters<SearchArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let mode: SearchMode = mode.parse().map_err(invalid)?;
-        if mode == SearchMode::Insn && addr.is_none() {
-            return Err(invalid(SearchError::NeedAddr));
-        }
-        let slot = self.slot(&image)?;
-        let path = slot.path.clone();
-        let overlay = self.overlay_of(&slot).await?.unwrap_or_default();
-        let answer = slot
-            .with_db(ctx.ct, move |db, img| -> Result<(String, SearchOut), SearchError> {
-                let (found, _) = listed(db, img, &path);
-                // MEM-2: все имена — только поиску по имени.
-                let names = if mode == SearchMode::Name {
-                    fold_names(db, img, found, &overlay)
-                } else {
-                    BTreeMap::new()
-                };
-                let q = SearchQuery {
-                    mode,
-                    query: &query,
-                    insn_addr: addr,
-                    names: &names,
-                    overlay: &overlay,
-                };
-                // Отмена запроса видна поиску: флаг задания потока.
-                let opts = SearchOptions { cancel: vect_db::job_flag(), ..Default::default() };
-                let (hits, truncated) = vect_db::search_bounded(db, img, &q, &opts)?;
-                let text = vect_print::search(&path, mode, &query, &hits, truncated);
-                let items = hits.iter().map(SearchHitOut::of).collect();
-                Ok((text, SearchOut { total: hits.len(), truncated, items }))
-            })
-            .await
-            .map_err(read_failed)?;
-        // Отказ образа (адрес не функция) — ответ с `is_error`, как у
-        // `vectre` в stderr; неверный запрос — `invalid_params`.
-        match answer {
-            Ok((text, value)) => both(text, &value),
-            Err(SearchError::NeedFunction { addr }) => {
-                Ok(refused(format!("{addr:#x} is not a function in {}", slot.path)))
-            }
-            Err(SearchError::Cancelled) => Err(read_failed(ReadError::Cancelled)),
-            Err(e) => Err(invalid(e)),
-        }
+        self.read_search(Parameters(args), ctx).await
     }
 
     #[tool(

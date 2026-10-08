@@ -1,14 +1,14 @@
 //! Кто кого зовёт — прямыми `call`, запросами.
 //!
 //! [`direct_calls`] — запрос по функции: цели прямых вызовов из её `cfg`,
-//! ядром `direct_call_targets` — тем же, что ищет функции в
+//! из общего запроса [`call_sites`] — с теми же правилами, что у
 //! `discover_functions`. Байты — через [`PageSource`], так что после патча
 //! он исполняется заново только у функций, чьи страницы тронуты. Граф —
 //! свёртка по `functions` (рулинг R5, как `census`): дешёвый обход мемо.
 
 use std::collections::BTreeMap;
 
-use vect_analysis::{CodeSource, direct_call_targets};
+use vect_analysis::CodeSource;
 use vect_disasm::Flow;
 
 use crate::queries::{Function, cfg, disassembler, functions};
@@ -33,9 +33,9 @@ pub struct CallGraph {
 /// отбрасывает.
 #[salsa::tracked(returns(ref))]
 pub fn direct_calls<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Vec<u64> {
-    let dis = disassembler(img.parsed(db).bits());
-    let mut targets = direct_call_targets(&PageSource::new(db, img), &dis, cfg(db, img, f));
-    targets.sort_unstable();
+    // Both function-level xrefs and listing call-site xrefs share this scan.
+    // Sites are ordered by target, so deriving unique targets needs no sort.
+    let mut targets: Vec<_> = call_sites(db, img, f).iter().map(|&(_, target)| target).collect();
     targets.dedup();
     targets
 }
@@ -82,9 +82,15 @@ pub fn call_sites<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Ve
     let dis = disassembler(img.parsed(db).bits());
     let src = PageSource::new(db, img);
     let mut out = Vec::new();
+    let mut scanned = 0usize;
     for (_, block) in cfg(db, img, f).blocks() {
+        crate::cancel::poll(db);
         let mut at = block.start;
         while at < block.end {
+            if scanned.is_multiple_of(4096) {
+                crate::cancel::poll(db);
+            }
+            scanned += 1;
             let want = dis.max_insn_len().min((block.end - at) as usize);
             let Some(bytes) = (1..=want).rev().find_map(|n| src.bytes_at(at, n)) else { break };
             let d = dis.decode_insn(&bytes, at);

@@ -39,7 +39,7 @@ pub fn function_map(db: &dyn Db, img: ImageInput) -> Option<Arc<FunctionMap>> {
 /// функций считаются устаревшими. Двигается и тогда, когда при тех же фактах
 /// меняется ответ обнаружения: 2 — RV-B (2), семена `.pdata` модулей дампа
 /// ниже первого модуля списка больше не теряются.
-const DISCOVERY_FACTS_FORMAT: &str = "discovery-facts/2";
+const DISCOVERY_FACTS_FORMAT: &str = "discovery-facts/3";
 
 /// Отпечаток фактов rdex, из которых `queries::functions` и свёртка имён
 /// строят список функций образа (P7.4, план rdex-интеграции §7.3): точка
@@ -93,6 +93,12 @@ pub fn discovery_facts(db: &dyn Db, img: ImageInput) -> String {
         image.exports_slice(),
         image.imports_slice(),
     );
+    // PDB now contributes starts and names. Changing its contents must
+    // invalidate persisted function rows, including a missing -> present PDB.
+    if let Some(digest) = crate::pdb_query::pdb_fingerprint(db, img) {
+        h.0.update(b"\naccepted-pdb\n");
+        h.0.update(digest);
+    }
     let digest = h.0.finalize();
     let mut out = String::with_capacity(DISCOVERY_FACTS_FORMAT.len() + 65);
     out.push_str(DISCOVERY_FACTS_FORMAT);

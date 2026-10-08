@@ -443,7 +443,10 @@ impl App {
                     // и соседей (снимок, RV-H H3). Раньше `Graph::new()`
                     // строился каждый кадр — вместе с `fit_on_change=true`
                     // затирал зум пользователя мгновенно.
-                    let key = GraphKey::new(row.addr, (names_version, snap.names_version));
+                    let key = GraphKey::new(
+                        row.addr,
+                        (names_version, snap.names_version, snap.seq, &name),
+                    );
                     if cache.as_ref().map(|(k, _)| *k) != Some(key) {
                         let g = crate::graph::xref_flow_graph(
                             &name,
@@ -452,6 +455,12 @@ impl App {
                             &snap.xrefs_to,
                         );
                         let same_function = cache.as_ref().is_some_and(|(k, _)| k.func == key.func);
+                        crate::graph::refresh_identity(
+                            cache.as_ref().map(|(_, g)| g),
+                            &g,
+                            state,
+                            same_function,
+                        );
                         *cache = Some((key, g));
                         if !same_function {
                             state.fit_all();

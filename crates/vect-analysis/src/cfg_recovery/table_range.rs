@@ -1,0 +1,64 @@
+//! Guarded table bounds without instruction-set knowledge in CFG recovery.
+use crate::CodeSource;
+use vect_ir::ImageHashMap;
+
+pub(super) struct CachedTargets {
+    pub in_block: usize,
+    pub image_base: Option<u64>,
+    pub guard_generation: Option<usize>,
+    pub targets: Vec<u64>,
+}
+pub(super) type TableCache = ImageHashMap<u64, CachedTargets>;
+use std::collections::BTreeMap;
+use vect_disasm::{Disassembler, Flow, Insn};
+
+pub(super) fn guard(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    insns: &BTreeMap<u64, Insn>,
+    jump: u64,
+) -> Option<vect_disasm::GuardedTable> {
+    let tail: Vec<_> = insns
+        .range(..=jump)
+        .rev()
+        .take(4)
+        .map(|(&a, i)| Some((a, code.bytes_at(a, usize::from(i.len))?)))
+        .collect::<Option<Vec<_>>>()?;
+    let packed: Vec<_> = tail.iter().rev().map(|(a, b)| (*a, b.as_ref())).collect();
+    dis.guarded_jump_table(&packed)
+        .or_else(|| dis.guarded_jump_table(packed.get(packed.len().checked_sub(3)?..)?))
+}
+
+pub(super) fn guarded_slots(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    insns: &BTreeMap<u64, Insn>,
+    entry: u64,
+    jump: u64,
+    table: u64,
+) -> Option<usize> {
+    let range = guard(code, dis, insns, jump)?;
+    if range.table != table || (range.fall..=jump).contains(&entry) {
+        return None;
+    }
+    // A branch from outside the guard may enter with an unconstrained selector.
+    if insns.values().any(|i| {
+        matches!(i.flow, Flow::Jump | Flow::CondJump)
+            && i.addr != range.guard
+            && i.target.is_some_and(|t| (range.fall..=jump).contains(&t))
+    }) {
+        return None;
+    }
+    // Another recovered table can enter this path too. An unresolved
+    // register jump gives no exclusion proof, so retain conservative targets.
+    for i in insns.values().filter(|i| i.flow == Flow::IndirectJump && i.addr != jump) {
+        let mem = i.mem_ref?;
+        if crate::discovery::table_entries(code, (dis.bits() / 8) as usize, mem, |v| v)
+            .take_while(|&target| code.is_executable(target))
+            .any(|target| (range.fall..=jump).contains(&target))
+        {
+            return None;
+        }
+    }
+    Some(range.slots)
+}

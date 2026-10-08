@@ -63,8 +63,7 @@ impl Drop for Collector {
 pub fn open(path: &str) -> Result<(Database, ImageInput)> {
     let meter = PhaseMeter::start(CpuSource::Process);
     let file_size = std::fs::metadata(path).ok().map(|m| m.len());
-    let pdb = vect_db::sidecar_pdb(Path::new(path));
-    let opened = vect_db::open_path_with_pdb(Path::new(path), pdb.as_deref());
+    let opened = vect_db::open_path_with_sidecar(Path::new(path), &vect_image::Cancel::none());
     let (outcome, parsed) = match &opened {
         Ok((db, img)) => (Outcome::Completed, Some(vect_db::open_stats(img.parsed(db)))),
         Err(_) => (Outcome::Failed, None),

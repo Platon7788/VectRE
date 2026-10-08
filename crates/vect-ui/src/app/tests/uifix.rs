@@ -39,26 +39,45 @@ fn centre_of(shapes: &[egui::epaint::ClippedShape], text: &str) -> egui::Pos2 {
         .unwrap_or_else(|| panic!("{text:?} is painted: {:?}", painted_texts(shapes)))
 }
 
-/// Centre of the topmost modal's × — two diagonals in `ModalTheme::close`
-/// (the public colour of the crate's cross, `rgb(220, 90, 90)`; +20 % under
-/// the pointer, so the red family is matched, not one value); the topmost
+/// Centre of the topmost modal's × — diagonals in `ModalTheme::close`
+/// or its documented +20 % hover/focus colour; the topmost
 /// layer is painted last. No tool window is open in these tests, so their
 /// red crosses do not mix in.
 fn cross_of(shapes: &[egui::epaint::ClippedShape]) -> egui::Pos2 {
     let red = crate::theme::modal_theme().close;
-    let reddish = |c: egui::Color32| {
-        c == red || (c.g() == c.b() && i32::from(c.r()) - i32::from(c.g()) >= 0x60)
-    };
+    let brighter = |v: u8| (f32::from(v) * 1.2).round().min(255.0) as u8;
+    let hover = egui::Color32::from_rgba_premultiplied(
+        brighter(red.r()),
+        brighter(red.g()),
+        brighter(red.b()),
+        red.a(),
+    );
     shapes
         .iter()
         .rev()
         .find_map(|s| match &s.shape {
-            egui::Shape::LineSegment { points, stroke } if reddish(stroke.color) => {
+            egui::Shape::LineSegment { points, stroke }
+                if (stroke.color == red || stroke.color == hover)
+                    && (points[1].x - points[0].x).abs() > 1.0
+                    && (points[1].y - points[0].y).abs() > 1.0 =>
+            {
                 Some(points[0].lerp(points[1], 0.5))
             }
             _ => None,
         })
-        .expect("the modal paints its ×")
+        .unwrap_or_else(|| {
+            panic!(
+                "the modal paints its ×; lines={:?}; texts={:?}",
+                shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::LineSegment { points, stroke } => Some((points, stroke.color)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                painted_texts(shapes)
+            )
+        })
 }
 
 /// A point of the backdrop: the screen corner, far from any centred card.

@@ -23,6 +23,10 @@ use egui_listing::CodeText;
 use crate::i18n::{Key, Locale};
 use crate::theme::{ink, ink_dim, muted};
 use crate::view::{CfgBlock, CfgEdge, CfgEdgeKind, FunctionSnapshot, ListingInsn, XrefRow};
+mod identity;
+#[cfg(test)]
+mod reliability;
+pub(crate) use identity::refresh_identity;
 
 /// Тема графа: хром — из палитры Night Rider (мост kit), поверх — цвета
 /// для рёбер CFG (те же, что были у ручного `draw_cfg` — привычно).
@@ -247,7 +251,7 @@ pub fn cfg_graph(snap: &FunctionSnapshot, bits: u32) -> Graph<u64> {
             g.set_entry(Some(node));
         }
     }
-    for edge in cfg_edges(&snap.cfg) {
+    for edge in cfg_edges(snap) {
         let (Some(&from), Some(&to)) = (node_of.get(&edge.from), node_of.get(&edge.to)) else {
             continue;
         };
@@ -303,7 +307,8 @@ fn fill_body(body: &mut Body, insns: &[&ListingInsn], bits: u32) {
 /// Собрать `Vec<CfgEdge>` из блоков (та же семантика, что в
 /// `crate::view::layout_cfg`, но без layered-раскладки — она теперь на
 /// стороне `egui-graph`).
-fn cfg_edges(blocks: &[CfgBlock]) -> Vec<CfgEdge> {
+fn cfg_edges(snap: &FunctionSnapshot) -> Vec<CfgEdge> {
+    let blocks = &snap.cfg;
     let by_start: std::collections::BTreeMap<u32, u64> =
         blocks.iter().map(|b| (b.id, b.start)).collect();
     let mut out = Vec::with_capacity(blocks.len());
@@ -311,15 +316,12 @@ fn cfg_edges(blocks: &[CfgBlock]) -> Vec<CfgEdge> {
         let from_addr = b.start;
         for (i, &succ) in b.succs.iter().enumerate() {
             let Some(&to_addr) = by_start.get(&succ) else { continue };
-            let kind = if to_addr <= from_addr {
-                CfgEdgeKind::Back
-            } else if b.succs.len() == 1 {
-                CfgEdgeKind::Uncond
-            } else if i == 0 {
-                CfgEdgeKind::Taken
-            } else {
-                CfgEdgeKind::Fall
-            };
+            let kind = crate::view::edge_kind(
+                snap.cfg_conditional.contains(&b.id),
+                b.succs.len(),
+                i,
+                to_addr <= from_addr,
+            );
             out.push(CfgEdge { from: b.id, to: succ, kind });
         }
     }
@@ -344,27 +346,35 @@ pub fn xref_flow_graph(fname: &str, addr: u64, from: &[XrefRow], to: &[XrefRow])
     g.set_entry(Some(center));
     let step_y = 60.0;
     let col_x = 240.0;
+    let mut nodes = std::collections::BTreeMap::from([(addr, center)]);
+    let mut edges = std::collections::BTreeSet::new();
     for (i, xref) in to.iter().enumerate() {
         let y = (i as f32 - (to.len() as f32 - 1.0) / 2.0) * step_y;
-        let n = g
-            .node_builder(xref.addr)
-            .title(xref.name.clone())
-            .subtitle(format!("{:X}", xref.addr))
-            .kind(NodeKind::Block)
-            .pos(egui::pos2(-col_x, y))
-            .finish();
-        g.connect(n, center, EdgeKind::Flow);
+        let n = *nodes.entry(xref.addr).or_insert_with(|| {
+            g.node_builder(xref.addr)
+                .title(xref.name.clone())
+                .subtitle(format!("{:X}", xref.addr))
+                .kind(NodeKind::Block)
+                .pos(egui::pos2(-col_x, y))
+                .finish()
+        });
+        if edges.insert((xref.addr, addr)) {
+            g.connect(n, center, EdgeKind::Flow);
+        }
     }
     for (i, xref) in from.iter().enumerate() {
         let y = (i as f32 - (from.len() as f32 - 1.0) / 2.0) * step_y;
-        let n = g
-            .node_builder(xref.addr)
-            .title(xref.name.clone())
-            .subtitle(format!("{:X}", xref.addr))
-            .kind(NodeKind::Block)
-            .pos(egui::pos2(col_x, y))
-            .finish();
-        g.connect(center, n, EdgeKind::Flow);
+        let n = *nodes.entry(xref.addr).or_insert_with(|| {
+            g.node_builder(xref.addr)
+                .title(xref.name.clone())
+                .subtitle(format!("{:X}", xref.addr))
+                .kind(NodeKind::Block)
+                .pos(egui::pos2(col_x, y))
+                .finish()
+        });
+        if edges.insert((addr, xref.addr)) {
+            g.connect(center, n, EdgeKind::Flow);
+        }
     }
     g
 }
@@ -372,6 +382,7 @@ pub fn xref_flow_graph(fname: &str, addr: u64, from: &[XrefRow], to: &[XrefRow])
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view::CfgBlock;
     use egui_listing::{Line, LineBuilder, LineKind, SymbolId};
 
     fn mov_line(addr: u64) -> Line {

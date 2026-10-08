@@ -421,7 +421,17 @@ pub(crate) fn types_value<'db>(
 #[salsa::tracked(returns(ref))]
 fn pdb_type_store(db: &dyn Db, img: ImageInput) -> Partial<Option<TypeStore>> {
     let _prof = prof_core::profile_scope!("db::pdb_type_store", category = "db");
-    let Some(bytes) = img.pdb(db) else {
+    if let crate::PdbStatus::Rejected(message) = crate::pdb_status(db, img) {
+        return Partial::partial(
+            None,
+            Diagnostic {
+                kind: DiagnosticKind::PdbTypes,
+                addr: img.parsed(db).base(),
+                message: message.clone(),
+            },
+        );
+    }
+    let Some(bytes) = crate::pdb_query::accepted_pdb(db, img) else {
         return Partial::complete(None);
     };
     match TypeStore::from_pdb(bytes) {
@@ -462,6 +472,14 @@ fn remap_type(ty: &Type, map: &HashMap<TypeId, TypeId>) -> Type {
         Type::Ptr { pointee, size } => Type::Ptr { pointee: resolve(*pointee), size: *size },
         Type::Array { elem, count } => Type::Array { elem: resolve(*elem), count: *count },
         Type::Struct { name, size, fields } => Type::Struct {
+            name: name.clone(),
+            size: *size,
+            fields: fields
+                .iter()
+                .map(|f| Field { name: f.name.clone(), offset: f.offset, ty: resolve(f.ty) })
+                .collect(),
+        },
+        Type::Union { name, size, fields } => Type::Union {
             name: name.clone(),
             size: *size,
             fields: fields

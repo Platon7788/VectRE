@@ -136,8 +136,12 @@ impl Machine {
         let call_results = f.call_results();
 
         let synthetic = f.synthetic_entry.then_some(f.entry);
-        let by_start: ImageHashMap<u64, BlockId> =
-            f.blocks.iter().filter(|b| Some(b.id) != synthetic).map(|b| (b.start, b.id)).collect();
+        // Continuations of one instruction can share its address. A machine
+        // address enters the original block, never a continuation.
+        let mut by_start: ImageHashMap<u64, BlockId> = ImageHashMap::default();
+        for b in f.blocks.iter().filter(|b| Some(b.id) != synthetic) {
+            by_start.entry(b.start).or_insert(b.id);
+        }
         let resolve = |t: u64| -> Target {
             if t == exit {
                 return Target::Stop(Stop::Exit);
@@ -219,7 +223,13 @@ impl Machine {
                 None if block.succs.is_empty() => {
                     Target::Stop(if block.end == exit { Stop::Exit } else { Stop::Left(block.end) })
                 }
-                None => resolve(block.end),
+                None if block.end == exit => Target::Stop(Stop::Exit),
+                None => block
+                    .succs
+                    .iter()
+                    .rev()
+                    .find(|&&s| f.block(s).start == block.end)
+                    .map_or_else(|| resolve(block.end), |&s| Target::Block(s)),
             };
             cur = match target {
                 Target::Block(b) => b,

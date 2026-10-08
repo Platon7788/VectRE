@@ -167,6 +167,9 @@ pub struct SearchOptions {
     pub scope: Option<u64>,
     /// Предел находок; `None` — [`MAX_HITS`].
     pub limit: Option<usize>,
+    /// Inclusive address to resume from. Text/string deduplication keeps the
+    /// same priority as a full scan, including matches before this address.
+    pub from: u64,
     /// Поднятый флаг прерывает поиск с [`SearchError::Cancelled`]: окно
     /// поиска поднимает его, когда запускает следующий.
     pub cancel: Option<Arc<AtomicBool>>,
@@ -241,6 +244,9 @@ pub fn search_with(
         return Ok(Vec::new());
     }
     opts.check()?;
+    if opts.limit() == 0 {
+        return Ok(Vec::new());
+    }
     let extent = match opts.scope {
         Some(entry) => Some(function_extent(db, img, entry)?),
         None => None,
@@ -255,6 +261,7 @@ pub fn search_with(
         SearchMode::Comment => search_comment(db, img, &m, q.overlay),
     };
     opts.check()?;
+    hits.retain(|h| h.addr >= opts.from);
     if let Some(extent) = &extent {
         hits.retain(|h| extent.contains(h.addr));
         let entry = opts.scope.unwrap_or_default();
@@ -356,6 +363,7 @@ fn search_name(
     let parsed = img.parsed(db);
     let base = parsed.base();
     let found = functions(db, img);
+    let aliases = crate::pdb_query::pdb_aliases(db, img);
     let mut hits = Vec::new();
     for (i, &addr) in found.iter().enumerate() {
         if i % 4096 == 0 {
@@ -364,6 +372,11 @@ fn search_name(
         let name = names.get(&addr).cloned().unwrap_or_else(|| format!("sub_{addr:X}"));
         if any_form(&name, |n| m.is_match(n)) {
             hits.push(hit(addr, HitKind::Function, name, Some(addr)));
+        } else if let Some(alias) = aliases
+            .get(&addr)
+            .and_then(|names| names.iter().find(|name| any_form(name, |n| m.is_match(n))))
+        {
+            hits.push(hit(addr, HitKind::Function, alias.clone(), Some(addr)));
         }
     }
     for (&rva, name) in overlay {
@@ -453,6 +466,11 @@ fn search_string(
         let Some((off, len)) = m.find(&s.text) else {
             continue;
         };
+        // Strings are address ordered; future match intervals cannot start
+        // before this string. Keep only intervals that may still overlap.
+        while taken.first_key_value().is_some_and(|(_, &end)| end <= s.addr) {
+            taken.pop_first();
+        }
         let (kind, width) = match s.kind {
             StringKind::Ascii => (HitKind::Ascii, 1),
             StringKind::Utf16 => (HitKind::Utf16, 2),
@@ -466,6 +484,9 @@ fn search_string(
             continue;
         }
         taken.insert(lo, hi);
+        if s.addr < opts.from {
+            continue;
+        }
         let preview = preview(&format!("{kind}  {}", s.text));
         hits.push(SearchHit {
             addr: s.addr,
@@ -558,7 +579,10 @@ fn byte_hits(
         let mut at = Vec::new();
         'ranges: for &(start, end) in &extent.0 {
             opts.check()?;
-            for addr in start..end {
+            for addr in start.max(opts.from)..end {
+                if (addr - start).is_multiple_of(4096) {
+                    opts.check()?;
+                }
                 if src.bytes_at(addr, n).is_some_and(|b| pred(&b)) {
                     at.push(addr);
                     if at.len() >= limit {
@@ -569,10 +593,15 @@ fn byte_hits(
         }
         return Ok(byte_hits_at(db, img, &src, n, at));
     }
-    // Отмена внутри `scan_code`: после флага каждое окно — «находка», предел
-    // набирается сразу и обход кончается; результат ниже выбрасывается.
-    let code_pred = |w: &[u8]| opts.cancelled() || pred(w);
-    let mut at = crate::find::scan_code(db, img, n, limit, code_pred);
+    let mut at = Vec::new();
+    crate::find::scan_code_from(db, img, n, opts.from, &pred, &|| opts.cancelled(), |addr| {
+        at.push(addr);
+        if at.len() >= limit {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    });
     opts.check()?;
     at.extend(scan_data(img.parsed(db), n, limit, opts, &pred)?);
     at.sort_unstable();
@@ -645,7 +674,7 @@ fn scan_data(
         // плоском буфере); окно с байтом, которого у образа нет, — без
         // находок, как раньше секция целиком.
         let last = start + (len - n as u64);
-        let mut at = start;
+        let mut at = start.max(opts.from);
         while at <= last {
             opts.check()?;
             let span = (last - at).min(SCAN_WINDOW - 1) + 1;

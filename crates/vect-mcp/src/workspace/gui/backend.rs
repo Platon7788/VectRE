@@ -223,8 +223,7 @@ impl Gui {
                 let shown = path.clone();
                 let parsed = tokio::task::spawn_blocking(move || {
                     let path = Path::new(&shown);
-                    let pdb = vect_db::sidecar_pdb(path);
-                    vect_db::open_path_with_pdb(path, pdb.as_deref()).err()
+                    vect_db::open_path_with_sidecar(path, &vect_image::Cancel::none()).err()
                 })
                 .await;
                 match parsed {

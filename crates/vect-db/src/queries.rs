@@ -146,6 +146,7 @@ pub(crate) struct SeedSets {
     /// Эвристики среди `loader` (слоты таблиц указателей).
     pub(crate) pointers: Vec<u64>,
     pub(crate) pdata: Vec<u64>,
+    pub(crate) pdb: Vec<u64>,
     pub(crate) user: Vec<u64>,
     pub(crate) checked: Vec<u64>,
 }
@@ -155,12 +156,18 @@ impl SeedSets {
     /// пользователь.
     pub(crate) fn trusted(&self) -> Vec<u64> {
         let mut seeds = Vec::with_capacity(
-            self.exports.len() + 1 + self.loader.len() + self.pdata.len() + self.user.len(),
+            self.exports.len()
+                + 1
+                + self.loader.len()
+                + self.pdata.len()
+                + self.pdb.len()
+                + self.user.len(),
         );
         seeds.extend_from_slice(&self.exports);
         seeds.extend(self.entry);
         seeds.extend_from_slice(&self.loader);
         seeds.extend_from_slice(&self.pdata);
+        seeds.extend_from_slice(&self.pdb);
         seeds.extend_from_slice(&self.user);
         seeds
     }
@@ -227,9 +234,19 @@ pub(crate) fn seed_sets(db: &dyn Db, img: ImageInput) -> SeedSets {
     // источнике выше.
     let pointers: Vec<u64> =
         loader_seeds().filter(|s| s.kind.needs_code_check()).map(|s| s.addr).collect();
-    let mut sets = SeedSets { exports, entry, loader, pointers, pdata, user, checked: Vec::new() };
+    let symbols = crate::pdb_function_symbols(db, img);
+    let mut pdb: Vec<u64> = symbols.iter().map(|f| f.addr).collect();
+    pdb.sort_unstable();
+    pdb.dedup();
+    let procedures: std::collections::BTreeSet<_> =
+        symbols.iter().filter(|f| f.len > 0).map(|f| f.addr).collect();
+    let mut sets =
+        SeedSets { exports, entry, loader, pointers, pdata, pdb, user, checked: Vec::new() };
     let mut checked = sets.pointers.clone();
     checked.extend(unproven);
+    checked.extend(
+        symbols.iter().filter(|f| f.len == 0 && !procedures.contains(&f.addr)).map(|f| f.addr),
+    );
     if !checked.is_empty() {
         // `seed_entries` без дублей по адресу, так что адрес семени-эвристики
         // встречается в доверенных семенах ещё раз, только если его назвал

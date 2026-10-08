@@ -33,6 +33,7 @@ pub fn discovery_sources(db: &dyn Db, img: ImageInput) -> vect_perf::SourceCount
     for (_, source) in function_sources(db, img) {
         let row = match source {
             FunctionSource::Pdata => &mut c.pdata,
+            FunctionSource::Pdb => &mut c.pdb,
             FunctionSource::Export => &mut c.exports,
             FunctionSource::Entry => &mut c.entry,
             FunctionSource::Loader => &mut c.loader,
@@ -51,6 +52,8 @@ pub fn discovery_sources(db: &dyn Db, img: ImageInput) -> vect_perf::SourceCount
 pub enum FunctionSource {
     /// Запись `.pdata` (x64).
     Pdata,
+    /// Соответствующий образу PDB (процедура или function public).
+    Pdb,
     /// Экспорт.
     Export,
     /// Точка входа образа.
@@ -71,6 +74,7 @@ impl FunctionSource {
     pub fn key(self) -> &'static str {
         match self {
             Self::Pdata => "pdata",
+            Self::Pdb => "pdb",
             Self::Export => "export",
             Self::Entry => "entry",
             Self::Loader => "loader",
@@ -94,6 +98,7 @@ pub fn function_sources(db: &dyn Db, img: ImageInput) -> Vec<(u64, FunctionSourc
         v
     };
     let pdata = sorted(sets.pdata);
+    let pdb = sorted(sets.pdb);
     let exports = sorted(sets.exports);
     let pointers = sorted(sets.pointers);
     let loader =
@@ -113,6 +118,8 @@ pub fn function_sources(db: &dyn Db, img: ImageInput) -> Vec<(u64, FunctionSourc
                 FunctionSource::Loader
             } else if has(&user, a) {
                 FunctionSource::User
+            } else if has(&pdb, a) {
+                FunctionSource::Pdb
             } else if has(&pointers, a) {
                 FunctionSource::Pointer
             } else {

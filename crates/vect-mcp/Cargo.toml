@@ -76,6 +76,7 @@ testkit = []
 mimalloc-trial = ["vect-perf/mimalloc-trial"]
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 vect-mcp = { path = ".", features = ["test-hooks", "testkit"] }
 # Подложить в `.vectre` запись, какую UI не пишет (сетевой путь) — security-тест.
 redb.workspace = true

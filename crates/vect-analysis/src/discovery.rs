@@ -628,7 +628,7 @@ impl Owner<'_> {
     /// Адрес — блок этой функции: не раньше её начала и до её конца (если
     /// известен), либо внутри любого диапазона `.pdata`; исполняемый и
     /// похожий на код.
-    fn owns_block(&self, code: &dyn CodeSource, dis: &Disassembler, addr: u64) -> bool {
+    pub(crate) fn owns_block(&self, code: &dyn CodeSource, dis: &Disassembler, addr: u64) -> bool {
         let in_range = (addr >= self.function && self.limit.is_none_or(|end| addr < end))
             || self.bounds.contains(addr);
         in_range && code.is_executable(addr) && looks_like_code(code, dis, addr)
@@ -892,7 +892,7 @@ pub(crate) fn rva_table(
 
 /// Элементы таблицы по `width` байт от `table`, до конца образа или
 /// [`MAX_TABLE_SLOTS`], каждый через `to_addr`.
-fn table_entries<'a>(
+pub(crate) fn table_entries<'a>(
     code: &'a dyn CodeSource,
     width: usize,
     table: u64,

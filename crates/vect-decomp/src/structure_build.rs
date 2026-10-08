@@ -26,6 +26,9 @@ use crate::structure::{Label, Region, RegionId, Structured, SwitchArm};
 use crate::structure_eval::expr_signed;
 use crate::switch_sel::{Chain, Cmp, Rel, case_key, mask, sign_ext};
 
+mod init;
+mod switch_emit;
+
 /// Deopt §4.1.1: пустой блок и константный `cbranch` схлопываются в ребро.
 /// High после прохода даёт тот же 2′ (смысл не меняется).
 pub fn deopt_jump_thread(high: &HighFunc) -> HighFunc {
@@ -629,6 +632,8 @@ struct Builder<'a> {
     doomed: FxHashSet<BlockId>,
     meter: Meter,
     st: Structured,
+    /// Append-only arena proofs; shared suffix checks do not rescan old nodes.
+    exit_proofs: Vec<switch_emit::ExitProof>,
     by_id: FxHashMap<BlockId, usize>,
     leaves: FxHashMap<BlockId, RegionId>,
     seen: FxHashSet<BlockId>,
@@ -699,88 +704,6 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn new(
-        high: &'a HighFunc,
-        overlay: Overlay,
-        loops: Vec<Loop>,
-        budget: Budget,
-        ssa: Option<&'a SsaFunc>,
-        code: Option<&'a dyn vect_analysis::CodeSource>,
-    ) -> Self {
-        let by_id = high.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-        let mut innermost = FxHashMap::default();
-        for (i, lp) in loops.iter().enumerate() {
-            for &n in &lp.nodes {
-                match innermost.get(&n).copied() {
-                    None => {
-                        innermost.insert(n, i);
-                    }
-                    Some(j) if lp.nodes.len() < loops[j].nodes.len() => {
-                        innermost.insert(n, i);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let small = small_tails(high, &overlay);
-        let private = private_regions(high, &overlay);
-        // Рёбра выхода из цикла ранним выходом не бывают: без такого ребра
-        // из латча у цикла пропадал естественный выход, и постдоминатором
-        // первой развилки тела становилась другая её рука (lua x64-O2
-        // `str_format`: `if (c == '%')` сходился на разборе формата).
-        let mut loop_exits: FxHashSet<(BlockId, BlockId)> = FxHashSet::default();
-        for lp in &loops {
-            for &n in &lp.nodes {
-                for &s in overlay.succs(n) {
-                    if !lp.nodes.contains(&s) {
-                        loop_exits.insert((n, s));
-                    }
-                }
-            }
-        }
-        let early = Early { small: &small, private: &private, loop_exits: &loop_exits };
-        let (ipdom, doomed) = postdoms(high, &overlay, &early);
-        let next_label = high.blocks.iter().map(|b| b.id.index() as u32 + 1).max().unwrap_or(0);
-        Builder {
-            high,
-            overlay,
-            loops,
-            innermost,
-            ipdom,
-            doomed,
-            meter: Meter::new(budget),
-            st: Structured::empty(),
-            by_id,
-            leaves: FxHashMap::default(),
-            seen: FxHashSet::default(),
-            in_progress: FxHashSet::default(),
-            diagnostics: Vec::new(),
-            noted: ImageHashSet::default(),
-            ssa,
-            code,
-            depth: 0,
-            depth_capped: false,
-            dup_left: dup_budget(high),
-            loop_regions: FxHashMap::default(),
-            loop_labels: FxHashMap::default(),
-            next_label,
-            joins: FxHashMap::default(),
-            early_depth: 0,
-            side: 0,
-            building_loops: FxHashSet::default(),
-            loop_conts: FxHashMap::default(),
-            switch_loops: Vec::new(),
-            small,
-            private,
-            loop_exits,
-            var_defs: std::cell::OnceCell::new(),
-            dispatch_memo: FxHashMap::default(),
-            ssa_view: std::cell::OnceCell::new(),
-            ktrue: std::cell::OnceCell::new(),
-            phi_at: std::cell::OnceCell::new(),
-        }
-    }
-
     fn block(&self, id: BlockId) -> &HighBlock {
         &self.high.blocks[self.by_id[&id]]
     }
@@ -2147,7 +2070,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        if pairs.len() < 2 {
+        if !crate::cmp_switch_safety::is_disjoint(&self.overlay.preds, &chain, &pairs) {
             return None;
         }
         let key_cmp = key?;
@@ -2300,222 +2223,6 @@ impl<'a> Builder<'a> {
         }
         let br = self.intern(Region::Break);
         self.seq([arm, br])
-    }
-
-    fn emit_switch(
-        &mut self,
-        id: BlockId,
-        leaf: Option<RegionId>,
-        mut shape: SwitchShape,
-        stop: &FxHashSet<BlockId>,
-        ctx: Option<LoopCtx>,
-        pending: &mut Vec<Fin>,
-    ) -> Step {
-        for &c in &shape.chain {
-            self.seen.insert(c);
-            if c != id {
-                self.in_progress.remove(&c);
-            }
-        }
-        let jump_table = self.is_jump_table(&shape);
-        if jump_table {
-            shape.join = self.table_join(id, &shape, ctx);
-        }
-        if shape.join.is_some_and(|j| stop.contains(&j)) {
-            shape.join = None;
-        }
-        let mut arm_stop = stop.clone();
-        if let Some(j) = shape.join {
-            arm_stop.insert(j);
-            self.joins.insert(j, (ctx.map(|c| c.idx), self.early_depth));
-        }
-        if !jump_table {
-            for &(_, b) in &shape.cases {
-                arm_stop.insert(b);
-            }
-            if let Some(d) = shape.default {
-                arm_stop.insert(d);
-            }
-        }
-        let table = shape.chain.get(1).copied().unwrap_or(id);
-        self.switch_loops.push(ctx.map(|c| c.idx));
-        let mut cases: Vec<(SwitchArm, RegionId)> = Vec::new();
-        // Arms whose body falls into the default body (no join after the
-        // switch: the default is a dead end — a call that never returns —
-        // and the arm shares it). `break` there would skip the default's
-        // code; the default region is appended to them once it is built.
-        let mut into_default: Vec<usize> = Vec::new();
-        let default_body = shape
-            .default
-            .filter(|&d| Some(d) != shape.join && shape.cases.iter().all(|&(_, b)| b != d));
-        if jump_table {
-            // Каждая рука таблицы — своё тело, как рука `if`: до точки
-            // слияния (`break`), `continue`/`break` цикла или выхода. Прежде
-            // рукой было только тело, кончающееся `return`, прочие печатались
-            // переходом таблицы `goto *v` (RV-H H1c), а продолжение за
-            // `switch` строилось в каждой руке заново (RV-H H2).
-            for (arm, body) in &shape.cases {
-                let mut body_stop = arm_stop.clone();
-                // Своё тело — из `stop` (в нём тела всех рук цепочки), но не
-                // точка слияния и не блок из внешнего `stop`: туда рука
-                // приходит, а не строит его у себя (lua x86-O2 `markmt`:
-                // латч цикла внутри руки исполнялся дважды).
-                if !stop.contains(body) && shape.join != Some(*body) {
-                    body_stop.remove(body);
-                }
-                let r = self.switch_arm(&shape.chain, *body, &body_stop, ctx);
-                let r = self.table_break(r);
-                cases.push((arm.clone(), r));
-            }
-            // Цели вне найденных блоков: переход таблицы, как был.
-            for (arm, dest) in std::mem::take(&mut shape.missing) {
-                cases.push((arm, self.emit_table_arm(table, dest)));
-            }
-        } else {
-            // Own body (no dispatch prefix). Fall-through is baked into the
-            // matched arm so eval does not re-run later `sub`/`cmp` prefixes.
-            let mut prepared: Vec<(SwitchArm, RegionId, bool, bool)> = Vec::new();
-            for (i, (arm, body)) in shape.cases.iter().enumerate() {
-                let next = shape.cases.get(i + 1).map(|(_, b)| *b);
-                let mut body_stop = arm_stop.clone();
-                // Своё тело — из `stop` (в нём тела всех рук цепочки), но не
-                // точка слияния и не блок из внешнего `stop`: туда рука
-                // приходит, а не строит его у себя (lua x86-O2 `markmt`:
-                // латч цикла внутри руки исполнялся дважды).
-                if !stop.contains(body) && shape.join != Some(*body) {
-                    body_stop.remove(body);
-                }
-                let r = self.switch_arm(&shape.chain, *body, &body_stop, ctx);
-                // `arm` on a Return in `stop` already inlined the tail; baking
-                // the next case would run that leaf twice.
-                // По выходам всего региона руки, не только её головы: рука из
-                // нескольких блоков (`if` внутри) падает в следующую своим
-                // последним блоком (lua_tolstring: case 3 → case 4), и
-                // `break` там уводил за `switch` мимо тела следующей руки.
-                let exit = self.sole_exit(r);
-                let falls = !region_stops(&self.st, r)
-                    && (self.falls_to_next(*body, next) || (next.is_some() && exit == next));
-                let to_default = !falls
-                    && default_body.is_some()
-                    && (self.unique_succ(*body) == default_body || exit == default_body)
-                    && !region_stops(&self.st, r);
-                let r = if falls || to_default {
-                    r
-                } else {
-                    self.maybe_break(r, *body, next, shape.join)
-                };
-                prepared.push((arm.clone(), r, falls, to_default));
-            }
-            for i in 0..prepared.len() {
-                let mut bodies = vec![prepared[i].1];
-                let mut last = i;
-                if prepared[i].2 {
-                    for (k, succ) in prepared.iter().enumerate().skip(i + 1) {
-                        bodies.push(succ.1);
-                        last = k;
-                        if !succ.2 {
-                            break;
-                        }
-                    }
-                }
-                if prepared[last].3 {
-                    into_default.push(i);
-                }
-                let r = self.seq(bodies);
-                let prefix = shape.prefixes.get(i).cloned().unwrap_or_default();
-                cases.push((prepared[i].0.clone(), self.with_prefix(&prefix, r)));
-            }
-        }
-        let default = match shape.default {
-            // `default` — сама точка слияния: без руки, мимо `switch`.
-            Some(d) if Some(d) == shape.join => None,
-            Some(d) => {
-                // Jump-table default is the bound-check `ja` body. Sharing a
-                // table arm would run the table block on that path (rcx / Stop).
-                if !jump_table && let Some(i) = shape.cases.iter().position(|(_, b)| *b == d) {
-                    Some(cases[i].1)
-                } else if stop.contains(&d)
-                    && ctx.is_none_or(|c| {
-                        d != c.header && Some(d) != c.after && self.in_loop(c.idx, d)
-                    })
-                {
-                    // In-loop join / do-while latch is already sequenced after
-                    // the Switch. Inlining it as default replays that leaf
-                    // (High took `ja` to the latch once). Header/after/exit
-                    // still go through `arm` (Continue/Break/Goto).
-                    None
-                } else {
-                    let mut ds = arm_stop.clone();
-                    ds.remove(&d);
-                    let r = self.switch_arm(&shape.chain, d, &ds, ctx);
-                    // Default that falls into a case body (lua type-switch:
-                    // typeerror then the shared continuation) must bake that
-                    // arm; `stop` would otherwise emit an empty Seq and Exit.
-                    let r = if !jump_table
-                        && let Some(succ) = self.unique_succ(d).or_else(|| {
-                            (!region_stops(&self.st, r)).then(|| self.sole_exit(r)).flatten()
-                        })
-                        && let Some(i) = shape.cases.iter().position(|(_, b)| *b == succ)
-                    {
-                        self.seq([r, cases[i].1])
-                    } else {
-                        self.maybe_break(r, d, None, shape.join)
-                    };
-                    let rest: Vec<BlockId> = if jump_table {
-                        Vec::new()
-                    } else {
-                        shape.chain.iter().skip(1).copied().collect()
-                    };
-                    Some(self.with_prefix(&rest, r))
-                }
-            }
-            None => None,
-        };
-        if let Some(dr) = default {
-            for i in into_default {
-                let (arm, r) = cases[i].clone();
-                cases[i] = (arm, self.seq([r, dr]));
-            }
-        }
-        self.switch_loops.pop();
-        if let Some(j) = shape.join {
-            self.joins.remove(&j);
-        }
-        let dispatch = self.dispatcher_kind(&shape);
-        let table_dispatch = shape.chain.get(1).copied().filter(|&b| {
-            jump_table && matches!(terminator(self.block(b)), Some(Stmt::JumpInd { .. }))
-        });
-        let sw = self.intern(Region::Switch {
-            val: shape.val,
-            cases,
-            default,
-            dispatch: table_dispatch,
-        });
-        if let Some(kind) = dispatch {
-            self.note(kind, self.block(id).start);
-        }
-        let mut parts: Vec<RegionId> = Vec::new();
-        if let Some(l) = leaf {
-            parts.push(l);
-        }
-        for &c in &shape.chain {
-            if c == id {
-                continue;
-            }
-            // Chain assigns live in interned leaves for coverage, but must
-            // not run before every arm: High only executes them on the
-            // taken path (table block) or not at all (cmp/`je` temps).
-            let _ = self.leaf(c);
-        }
-        parts.push(sw);
-        if let Some(j) = shape.join
-            && !stop.contains(&j)
-        {
-            // Loop header as join is Continue, not a recursive Goto (extra latch).
-            pending.push(Fin::Seq(parts.into()));
-            return Step::Tail(Tail::Join(j));
-        }
-        Step::Done(self.seq(parts))
     }
 
     fn with_prefix(&mut self, prefix: &[BlockId], body: RegionId) -> RegionId {

@@ -84,7 +84,16 @@ pub(super) fn infer_return(
     };
     match (from_callers, int, float) {
         (Some(kind), _, _) => {
-            Some(Return { kind, size: width(kind), confidence: Confidence::Confirmed })
+            let size = width(kind);
+            // CallerSite records kind, not which half of EDX:EAX was read.
+            // A changed EDX is only own-code evidence for a wide return;
+            // consuming EAX cannot promote that guessed width to confirmed.
+            let confidence = if abi.bits == 32 && kind == ValueKind::Int && size > abi.ptr {
+                Confidence::Hypothesis
+            } else {
+                Confidence::Confirmed
+            };
+            Some(Return { kind, size, confidence })
         }
         (None, Some(size), _) => {
             Some(Return { kind: ValueKind::Int, size, confidence: Confidence::Hypothesis })

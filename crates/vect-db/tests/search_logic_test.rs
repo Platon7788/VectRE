@@ -7,6 +7,8 @@
 mod minidump;
 #[path = "helpers/pe_fixture.rs"]
 mod pe_fixture;
+#[path = "helpers/search_fixture.rs"]
+mod search_fixture;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -380,4 +382,67 @@ fn dump_regions_are_searched_in_address_order() {
     let q = SearchQuery { mode: SearchMode::Hex, query: "65 65 64 6c", ..q };
     let hits = search(&db, img, &q).unwrap();
     assert_eq!(addrs(&hits), [hi + 0x201], "{hits:?}");
+}
+
+#[test]
+fn paging_all_modes_agrees_with_full_ordered_search_beyond_the_default_limit() {
+    let count = 640usize;
+    let mut text = vec![0x90; count + 1];
+    text[count] = 0xc3;
+    let code = search_fixture::image(text);
+    let mut text = vec![0; count * 12 + 1];
+    text[0] = 0xc3;
+    for i in 0..count {
+        let at = 1 + i * 12;
+        text[at..at + 10].copy_from_slice(b"NeedleText");
+    }
+    let strings = search_fixture::image(text);
+    let names = BTreeMap::new();
+    let overlay: BTreeMap<_, _> =
+        (0..count).map(|i| (i as u64 + 0x1000, format!("Needle{i}"))).collect();
+    for (mode, query, file, addr) in [
+        (SearchMode::Name, "needle", &code, None),
+        (SearchMode::Comment, "needle", &code, None),
+        (SearchMode::String, "needle", &strings, None),
+        (SearchMode::Insn, "nop", &code, Some(TEXT)),
+        (SearchMode::Hex, "90", &code, None),
+        (SearchMode::Pattern, "90 ??", &code, None),
+    ] {
+        let (db, img) = vect_db::open(file).unwrap();
+        let q = SearchQuery { mode, query, insn_addr: addr, names: &names, overlay: &overlay };
+        let full =
+            search_with(&db, img, &q, &SearchOptions { limit: Some(10_000), ..Default::default() })
+                .unwrap();
+        assert!(full.len() > 500, "non-vacuous {mode} oracle: {}", full.len());
+        let mut paged = Vec::new();
+        let mut from = 0;
+        loop {
+            let opts = SearchOptions { from, limit: Some(37), ..Default::default() };
+            let (page, more) = vect_db::search_bounded(&db, img, &q, &opts).unwrap();
+            assert!(page.len() <= 37);
+            if more {
+                assert_eq!(page.len(), 37);
+                let next = page.last().unwrap().addr.checked_add(1).unwrap();
+                assert!(next > from);
+                from = next;
+            }
+            paged.extend(page);
+            if !more {
+                break;
+            }
+            assert!(paged.len() <= full.len(), "{mode} page must progress");
+        }
+        assert_eq!(paged, full, "all addresses/previews/kinds and priority: {mode}");
+    }
+}
+
+#[test]
+fn string_paging_does_not_resurrect_the_overlapping_utf16_match() {
+    let file = strings_pe();
+    let all = strings_of(&file, "e", &SearchOptions::default());
+    let from = TEXT + 0x81;
+    let page =
+        strings_of(&file, "e", &SearchOptions { from, limit: Some(1), ..Default::default() });
+    let expected: Vec<_> = all.into_iter().filter(|h| h.addr >= from).take(1).collect();
+    assert_eq!(page, expected);
 }

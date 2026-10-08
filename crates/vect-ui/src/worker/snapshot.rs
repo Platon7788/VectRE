@@ -160,6 +160,17 @@ where
             succs: b.succs.iter().map(|s| s.index() as u32).collect(),
         })
         .collect();
+    let cfg_dis = vect_db::queries::disassembler(slot.bits);
+    let conditional_starts: std::collections::BTreeSet<_> = listing
+        .blocks
+        .iter()
+        .filter_map(|b| {
+            let i = b.insns.last()?;
+            (cfg_dis.decode_insn(&i.bytes, i.addr).flow == Flow::CondJump).then_some(b.start)
+        })
+        .collect();
+    let cfg_conditional =
+        cfg.iter().filter(|b| conditional_starts.contains(&b.start)).map(|b| b.id).collect();
     let base = slot.img.parsed(&slot.db).base();
     // MEM-1a: клик прогревает замыкание вызываемых снизу вверх (до
     // `CLOSURE_MAX`), прежде чем `high` спросит их сигнатуры: стек — на одну
@@ -217,6 +228,7 @@ where
         spans,
         cfg,
         cfg_entry,
+        cfg_conditional,
         xrefs_from,
         xrefs_to,
         suspicious_kinds,
@@ -465,22 +477,25 @@ pub(super) fn load_catalog(
     }
     let pdb_bytes = match pdb {
         Some(p) if p.is_file() => std::fs::read(p).ok(),
-        _ => vect_db::sidecar_pdb(path),
+        _ => vect_db::sidecar_pdb_for_image(path, &image),
     };
     let types = match pdb_bytes {
         None => Ok(Vec::new()),
-        Some(bytes) => match vect_types::TypeStore::from_pdb(&bytes) {
-            Ok(store) => Ok(vect_print::local_type_entries(&store)
-                .into_iter()
-                .map(|(id, name, size, definition)| TypeRow {
-                    id: id.0,
-                    name,
-                    size,
-                    kind: LocalTypeKind::Struct,
-                    definition,
-                })
-                .collect()),
-            Err(e) => Err(e.to_string()),
+        Some(bytes) => match vect_db::validate_pdb(&image, Some(&bytes)) {
+            vect_db::PdbStatus::Rejected(message) => Err(message),
+            _ => match vect_types::TypeStore::from_pdb(&bytes) {
+                Ok(store) => Ok(vect_print::local_type_entries(&store)
+                    .into_iter()
+                    .map(|(id, name, size, definition)| TypeRow {
+                        id: id.0,
+                        name,
+                        size,
+                        kind: LocalTypeKind::Struct,
+                        definition,
+                    })
+                    .collect()),
+                Err(e) => Err(e.to_string()),
+            },
         },
     };
     Ok(Catalog { imports, exports, types })

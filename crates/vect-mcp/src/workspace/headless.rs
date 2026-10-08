@@ -167,8 +167,7 @@ pub(super) fn open_slot(
     // LOG-1: чтение и разбор в блокирующем потоке — CPU этого потока.
     let meter = vect_perf::PhaseMeter::start(vect_perf::CpuSource::Thread);
     let file_size = std::fs::metadata(&key).ok().map(|m| m.len());
-    let pdb = vect_db::sidecar_pdb(path);
-    let opened = vect_db::open_path_with_pdb(path, pdb.as_deref());
+    let opened = vect_db::open_path_with_sidecar(path, &vect_image::Cancel::none());
     let (outcome, parsed) = match &opened {
         Ok((db, img)) => (vect_perf::Outcome::Completed, Some(vect_db::open_stats(img.parsed(db)))),
         Err(_) => (vect_perf::Outcome::Failed, None),

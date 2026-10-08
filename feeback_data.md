@@ -1,0 +1,230 @@
+# Актуальный feedback VectRE — 2026-10-08
+
+## Статус и порядок чтения
+
+Это текущий список замечаний для возвращающегося агента. Имя `feeback_data.md`
+сохранено по запросу владельца. Исправленные проявления удалены из активной
+очереди; их постоянные ID и исходные контрпримеры сохранены в
+[журнале VP-001–066](../../Revr/vectre-probe.md) и исторических отчётах.
+Здесь различаются подтверждённые остатки, необходимая повторная проверка и
+непокрытые возможности. Непроверенное не считается ни исправленным, ни новым багом.
+
+Сначала читать [AGENTS.md](AGENTS.md), этот файл и
+[последнюю передачу AppendStr/X_GetPeb/hde64s](docs/handoff/2026-10-08-c-quality-closure.md).
+[Live GUI pipeline VP-064](docs/handoff/2026-10-08-reborn-lu4-pipeline.md) и
+[NxT implementation](docs/handoff/2026-10-08-nxt-quality.md) — предыдущие стадии,
+а не очередь повторного исправления уже закрытых проявлений.
+
+Изменения продукта находятся в незакоммиченном рабочем дереве VectRE;
+HEAD `89c313c09b83cf04d10d967dc6fe507cf2cb4c13` не определяет dirty-tree build.
+При этой актуализации повторно сверены **784 файла исходников/конфигурации и
+6 проверенных бинарников: дрейфа нет**. Rust-код, тесты и входные DLL/PDB не
+менялись; это обновление документов, без нового семантического прогона.
+
+## Проверенная сборка и область результатов
+
+Последний снимок: `2026-10-08T20:06:38Z`, локальные квитанции
+`openspec/changes/nxt-quality-20261008/artifacts/c-quality-closure-20261008/`.
+`final-state.json`, `frozen-source.json`, `input-source-identities.json` и
+`artifact-manifest.json` фиксируют конкретные источники/входы/результаты.
+`openspec/` игнорируется Git; команды воспроизведения находятся в
+[Git-visible runner](tools/probes/c-quality-20261008/README.md).
+При отсутствии квитанций или дрейфе относящегося к изменению кода нужен rerun.
+
+| Файл `target/release/` | SHA-256 последней проверенной сборки |
+|---|---|
+| `vectre.exe` | `8f8623cc78efffa214a879110c4dc34a1fb36053e1277d4eb740c21f6430ac15` |
+| `vectre-mcp.exe` | `0eb099ed44b5d719c49558862db4d4f7021cae6c7309842b05d6c7da36cc6214` |
+| `vect-ui.exe` | `45e031be0cdea5a57b9c49e894b62447705a734febe7b23145cb8d703edbf81a` |
+
+Основные входы: reborn_base.dll PE32/x86 SHA-256
+`732cd16d9197746dc0a7f37e4bb79bbd33a60a522d675be8898e260893590fbe`
+и lu4.dll PE32+/x64
+`cd64bac4949303f4289bc58086ef9bb2588156e0e0bac5dca0b65b507efdd0d8`.
+Их пути, PDB и исходники указаны в handoff/runner. Более ранний reborn с SHA
+`573D…`/PDB age144 — другой снимок, не текущий age145.
+Пользовательский GUI во время реализации не перезапускался. Последние CLI/MCP
+и headless GUI-host результаты нельзя приписывать старому запущенному процессу.
+
+## Активные подтверждённые замечания
+
+### C-01 / VECT-F04 / N02 — не все напечатанные C-чтения определены, P1
+
+**Остаток:** zero idiom больше не читает неопределённый вход, известные
+caller-clobber/return/native-transfer границы диагностируются, но dead SP,
+копии и некоторые входящие phi ещё могут читать неинициализированные locals.
+Свежий x64 AppendStr содержит `v11 + 24` без определения v11; полезный результат
+совпадает в выбранных случаях, однако вычисление такого C не становится
+универсально определённым. В семантической матрице сохранены **32 compiler
+invocations с предупреждениями**; это не число независимых дефектов.
+
+**Владелец:** vect-decomp High/liveness/out_of_ssa/c_print и completion boundary.
+Сопоставлять [out_of_ssa.rs](crates/vect-decomp/src/out_of_ssa.rs),
+[liveness.rs](crates/vect-decomp/src/c_print/liveness.rs),
+[c_print.rs](crates/vect-decomp/src/c_print.rs) с actual emitted reads.
+
+**Закрытие:** defined-use проверка напечатанного C на всех путях;
+мёртвые выражения удаляются только с доказательством отсутствия effects,
+живые неизвестные входы получают явную boundary/partial. Нужны branch/loop/phi,
+call-clobber, alias и O0/O2 original↔C controls с памятью. Инициализация всего
+нулём и подавление compiler warnings не являются исправлением.
+**Квитанции:** `witness-results.json`, `full-real-c-syntax.json`, `fresh-*/current.c`.
+
+### C-08 — nonleaf C не имеет полного контекста объявлений вызовов, P2
+
+**Новое подтверждённое проявление:** полный hde64_disasm
+`0x180022BF0` вызывает необъявленные `sub_180001636` и `sub_180023D00`.
+Отдельный C11 syntax control: **8/9 raw snippets PASS, hde raw RED с двумя
+ошибками**. Это следующий барьер после исправления C-04/05, а не возврат
+старой ошибки anonymous tags/union layout.
+
+**Владелец:** vect-decomp C printer/API composition, DB function-type/call
+context consumers. Отдельные declaration-only unknown-prototype зависимости
+позволяют разобрать тело, но не доказывают ABI и не дают реализации callees.
+Исходный raw файл и неуспешная квитанция сохранены.
+
+**Закрытие:** воспроизводимая translation-unit closure с проверенными
+типами функций и provenance; direct/indirect/import/recursive/void/narrow/wide
+call controls. Неразрешённая зависимость явно ограничивает результат.
+Не придумывать прототип ради зелёного compiler result.
+**Квитанции:** `full-real-c-syntax.json`, `full-hde-declaration-context.json`;
+[syntax_probe.py](tools/probes/c-quality-20261008/syntax_probe.py) сейчас
+намеренно завершает raw проверку с exit1.
+
+### ABI-01 / VECT-F02 / C-07 — номинальный и многорегистровый ABI неполон, P2
+
+Физический ParamLoc adapter проверяет конкретное исполнение, но не подтверждает
+номинальный прототип. Extra hypothesis inputs, signed/narrow/void параметры,
+x87/SIMD returns, method/variadic conventions и callee effects остаются открытыми.
+Старые PDB count/width screens — кандидаты, не столько независимых ABI bugs.
+
+**C-07 ограничен честным fallback:** caller kind не доказывает EDX:EAX width,
+поэтому wide candidate остаётся Hypothesis. Confirmed wide x86 integer return
+и explicit wide stack integer argument дают Refusal/partial. Inferred eight-byte
+physical register slot не считается доказанным wide formal argument.
+Полная поддержка ABI этим отказом не реализована; прежние 30 counterexamples
+сохранены, а не переведены в семантический PASS.
+
+**Владелец:** vect-decomp signature/ABI/High/calls, vect-symbols/DB function types.
+**Закрытие:** source/PDB→physical locations→Low/SSA/High→compiled C, O0/O2;
+void/narrow/signed/float/stack/register/multi-register inputs/returns и память.
+Гипотеза и доказанный nominal type должны оставаться различимыми.
+Регрессии: [signature_width_test.rs](crates/vect-decomp/tests/signature_width_test.rs),
+[c_layout_test.rs](crates/vect-decomp/tests/c_layout_test.rs), frame/signature/oracle gates.
+
+### TYPE-01 — field-shape не подтверждает имя типа параметра, P2
+
+AppendStr char* ещё может получить имя `xhook_jmp32*` по совпадению формы полей.
+C-03 address corruption устранён: слабая подсказка теперь использует **текущий**
+указатель или raw access и не разрешает подменить адрес начальным параметром.
+Номинальная атрибуция типа всё ещё эвристическая.
+
+**Владелец:** vect-decomp bind_params/infer и PDB function-parameter consumers.
+**Закрытие:** nominal PDB identity имеет явную provenance и приоритет;
+shape-only тип отражён как inferred, не как подтверждённый. Сохранить immutable
+home и moving-pointer typed views, width-aware fields и semantic alias controls.
+
+### MCP-02 — confirmed описан неоднозначно, P2
+
+В актуальном [SignatureOut](crates/vect-mcp/src/tools/args/decomp.rs) описание
+`confirmed` говорит о количестве подтверждённых позиций. Реализация
+`Signature::confirmed_count()` — **max confirmed index + 1**, то есть prefix
+bound с возможными hypothesis holes. Source discrepancy повторно проверен;
+это внешний контракт, не доказанная ошибка вычисления prefix bound.
+
+**Владелец:** vect-mcp schema/docs и vect-print. **Закрытие:** явно различить
+prefix/minimum arity и количество confirmed ParamOut; проверить hole-пример
+на JSON, text и tools/list. Не менять ABI алгоритм без отдельного основания.
+
+### QUALITY-01 / N08 / A19–20 — масштаб и читаемость C остаются неполными, P2
+
+Shared function-exiting tails ограничены, безопасный zero folding добавлен.
+Последний Lua ratchet: **−100 963 C bytes**, те же 286 keys, zero goto/copied
+statement growth относительно его baseline. Однако dead/self copies, casts,
+materialization и большие dispatcher-функции ещё требуют effect-aware работы.
+Полный алгоритм hde64_disasm не доказан набором проверок его типа hde64s.
+
+**Владелец:** vect-decomp High/DCE/structure/C printer.
+**Закрытие:** размер, statements и locals уменьшаются вместе с independent
+return/data/call/effect controls; большие циклы/switch/shared tails обязательны.
+Глобальный SSA zero-fold кандидат отклонён из-за роста копий на двух Lua-функциях;
+не возвращать его только по локальному green. Copy/goto/output limits не подняты.
+
+## Известные наблюдения, требующие свежего воспроизведения
+
+Эти записи не закрыты, но последний этап не повторял всю исходную популяцию.
+Не выдавать старый census за текущий defect count или свежую проверку GUI.
+
+| ID / последний статус | Проверка возвращающегося агента / владелец |
+|---|---|
+| C-06, P2: undeclared `s0` в 14 старых x86 partial scopes | `0x10002770`, `0x100070C0` и ILT: новая raw C выдача + compiler/return-PC controls. `emit_frame_slots` всё ещё пропускает offset0; это основание исследовать, не свежий результат по всем 14. vect-decomp |
+| MCP-01, P2: клиентский каталог search отставал от direct tools/list | Старый GUI публиковал 9 search fields/46 tools, агент видел 4 поля. Свежий owned-host backend/options/parity PASS не проверяет refresh внешнего клиента. Controlled reconnect/list_changed + обычный client call; cache/connector owner пока не установлен |
+| VECT-F06 / VP-001, P2: PACKUSWB refusal и instruction location | Старый clmods `0x6D9E6530`, инструкция `0x6D9E6589`. Свежий lift/diagnostic repro + independent semantics; engine handler remu64 не доказывает наличие VectRE lift |
+| VECT-F02/04 clmods/VM проявления | PRGA length и wrappers VP-002–005/014–023: новая source/image identity и путь actual/formal/LEA/call result. Исправленные reborn/VEX examples не закрывают весь старый VM corpus |
+| CRT/table/name hints | Четыре x64 CRT/guard call sites из NxT handoff и missing table/name hints: PDB/bytes/slot provenance, separate legacy/expanded populations |
+
+## Исправленные проявления, исключённые из активной очереди
+
+PASS относится к указанному контракту и сборке, а не к целой области реализации.
+
+| Прежние ID | Что проверено и больше не является активным замечанием |
+|---|---|
+| VECT-F01 / VP-041 | Смежные guarded jump tables не смешиваются; unsigned guard/bypass regressions. Complex/RVA/byte-indexed range proofs остаются coverage gap |
+| VECT-F03 / VP-038 | Ошибка переноса shared tail в switch исправлена; source/original/emitted decoder corpus согласован. Это не proof всех structuring paths |
+| VECT-F02 / VP-039 | VEX helper argument/physical stack ParamLoc и private dead reservation manifestations исправлены; общий ABI остаётся ABI-01 |
+| A18 / VP-049–050 | REP zero-count SSA early-exit regression исправлена и отдельно перепроверена; SameError/fuel не переименованы в успех |
+| VECT-F05 / N01/N05/N06 | Wrong PDB trust, RSDS basename, executable procedure/public seeds и aliases исправлены. Старые «604 bodies без xrefs»/«OnCharPressed 0 hits» не актуальные totals |
+| N03/N04 и часть N02/F04 | Void RET→PC, missing return/native transfer/caller-clobber boundaries исправлены или явно partial; остаток undefined reads — C-01 |
+| N09 | Active request/idle/admission/cancel lifetime исправлен; controlled tests, real >300 s и full census receipts. Не proof любого proxy/restart/network failure |
+| N10 search | Pagination, six modes/options, bound cursors и stale/foreign refusal реализованы и проверены. «Поиск обрезан 500 без продолжения» удалён |
+| C-02 | FS/GS providers, оба X_GetPeb и четыре mode/segment combinations; controlled environment, не native Windows proof |
+| C-03 | Mutation-aware alias identity/current-base typed views; branch/loop/home/overlap/truncation/8192-chain/cycle controls и independent C witnesses |
+| C-04/05 | Anonymous type identity/C names/dependency order и union packed layout. hde64s size37, imm21/disp29/flags33; все 29 scalar leaves проверены. Полные alignment/by-value/bitfields не закрыты |
+| Graph cache/layout/xrefs manifestations | Snapshot refresh, edge kind, node/VA dedup/self-recursion и iterative layout регрессии проверены. Данные графа не сертифицируют native renderer |
+| GUI↔CLI mismatch при source/build skew | На синхронизированных frozen binaries 5 GUI-host mirrors PASS; прежний RED retained, отдельный current defect не воспроизведён |
+| Build/test harness manifestations | Queued exe deletion в disk guard исправлена. Wrong GDT, overlapping witness runs и MSVC C11 mode — сохранённые ошибки стенда; они не активные product semantic bugs |
+
+## Непокрытые возможности и отдельные контракты
+
+| Область / владелец | Следующее основание для оценки |
+|---|---|
+| Indirect/tail/EH/data/IAT refs, DB/analysis | Typed edges/sites и independent targets/effects. XREFS сейчас direct-call/indexed contract; отсутствие data refs не означает отсутствие данных |
+| Native renderer, vect-ui / renderer sibling | Router/LOD/camera/selection/cache, frame-time/GPU/memory на свежем GUI. Headless host mirrors и 20k-node layout stress не заменяют визуальную проверку |
+| Search/project/Unicode/exports | Positive overlay/comment mutation, close/reopen/restart cursor epochs, Unicode и unusual forwarder/alias forms; comment mode не обещает поиск тела комментария |
+| CPU/OS/x86/x64/WOW64 | Unsupported families, feature-disabled BSF/BSR paths, x87/SIMD, real OS calls и exceptions. PE32 на x64-host + Unicorn32 не равно native i686 analyser/WOW64 decompiler |
+| Hostile PE/PDB resources | Truncation/counts/streams/allocation/cancel/time controls; x86 max ImageBase требует policy proof. GUID/age refusal и старый bounded PE smoke не исчерпывают PDB parser |
+| C storage/layout/ABI | Overlapping stack storage, alignment, strict aliasing, bitfields и by-value ABI; packed byte-layout proof не заменяет их |
+| Load/performance/restart | Controlled idle cold/warm and saturation/abrupt-client/restart, p50/p95/p99/alloc/private. Walltime contended runs и рост memory без lifetime oracle не доказывают SLA/leak |
+| Build provenance | `server_info.build=89c313c` — HEAD label, не dirty-tree fingerprint. Последняя серия сохраняет manifest/SHA; автоматическая идентичность клиенту остаётся observability gap |
+
+## Последняя проверенная серия — результаты и ограничения
+
+| Проверка | Результат | Чего не утверждает |
+|---|---|---|
+| Serial original/formula/source↔compiled C O0/O2 | 16 646 observable comparisons, 0 divergence; 320 compiler/linker commands | Warnings сохранены; не все paths/ABI и не весь HDE algorithm |
+| Low/SSA/High/reference | 800 synthetic + 1 024 real-image states, successful agreement | Интерпретаторы имеют общую семантику; SameError не PASS |
+| hde64s layout/member values | 1 708 checks, 29 leaves, size/offset assertions | Pointer-free x64 PDB type проверен двумя C ABI; не x86 HDE PDB/full decoder |
+| Targeted Rust / DB / CLI+MCP | 40 PASS / 72 PASS+3 ignored / 183 PASS+4 ignored | Наборы именованные; ignores и старые long-wall controls отдельно |
+| Structure / High / out-of-SSA / signature / MSVC C11 | 11 / 1 / 1 / 3 / 32 PASS; measurement ignores перечислены в handoff | Structure gate raw C path сам по себе не тестирует typed-base rewrite |
+| Fresh own-host CLI/MCP parity | 50 exact texts, 20 schema-provided structured texts, 50 full repeats; host stopped | Не rerun пользовательского старого GUI/client schema refresh |
+| Fresh synchronized GUI-host | 5 PASS / 0 ignored, включая corpus/project/system images | Headless backend/bridge, не native renderer |
+| Full raw C11 syntax | 8/9 PASS; hde C-08 RED retained | Declaration-only context PASS не ABI/implementation proof |
+| Static / guards | All-target + shipped clippy, public/private rustdoc, scoped fmt и xtask78 PASS; size allowances only shrink | Не rerun всего workspace при этой doc-only актуализации |
+
+## Порядок продолжения и распределение по слоям
+
+1. **C-01:** минимальный defined-use RED через актуальный emitted C, затем
+   liveness/dominance и честные unknown boundaries; не маскировать warnings.
+2. **C-08 + ABI-01/TYPE-01:** checked function/parameter provenance и callee
+   context; сохранить FS/GS, current pointer bits и opaque/raw fallback.
+3. Свежий **C-06** repro, затем frame/return-PC boundary; отдельно **MCP-02**
+   schema meaning и **MCP-01** catalog refresh без предположения о backend.
+4. Большие C/graphs и coverage gaps расширять с независимым oracle и falsifier.
+   Профильные gates обеих разрядностей; budgets/exceptions/ceilings не расширять.
+
+Обладатель исправлений: VectRE image/symbols/analysis/lift/DB/decomp/MCP/UI.
+Новый подтверждённый engine/rdex defect remu64 этой серией не обнаружен;
+[remu64 feedback](../remu64/feeback_data.md) не переписывался. Sibling source
+не менять из VectRE; запрос по его слою требует отдельного воспроизведения.
+Число наблюдений, compiler warnings, совпавших correlated cases и `done=true`
+не дают общего reliability score 99.99%.

@@ -313,8 +313,10 @@ fn closing_a_tab_during_discovery_ends_the_job_and_a_reopen_is_complete() {
             _ => unreachable!(),
         }
     };
-    let file = std::fs::read(&path).expect("read");
-    let (db, img) = vect_db::open(&file).expect("open");
+    // Match the worker's discovery inputs: a matching local PDB also seeds
+    // functions. Comparing with a bytes-only database tests a different image.
+    let (db, img) =
+        vect_db::open_path_with_sidecar(&path, &vect_image::Cancel::none()).expect("open");
     assert_eq!(rows.len(), functions_of(&db, img).len(), "the reopened tab has the full list");
     // LOG-1: открытие и полный поиск с раскладкой по источникам.
     let phases: Vec<_> = perf.iter().map(|r| (r.phase, r.outcome)).collect();

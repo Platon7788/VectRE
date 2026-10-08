@@ -1192,8 +1192,6 @@ version = "0.1.0"
 dependencies = [
  "egui",
  "egui-mods-core",
- "emath",
- "epaint",
  "foldhash 0.2.0",
 ]
 
@@ -1204,8 +1202,6 @@ dependencies = [
  "egui",
  "egui-mods-core",
  "egui-vtable",
- "emath",
- "epaint",
  "foldhash 0.2.0",
 ]
 
@@ -1233,8 +1229,6 @@ version = "0.1.0"
 dependencies = [
  "egui",
  "egui-mods-core",
- "emath",
- "epaint",
 ]
 
 [[package]]
@@ -3581,6 +3575,7 @@ dependencies = [
 name = "prof-core-macros"
 version = "0.1.0"
 dependencies = [
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 3.0.6",

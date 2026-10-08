@@ -23,7 +23,8 @@ use std::sync::Arc;
 #[cfg(test)]
 use vect_project::ImageKind;
 
-pub use cfg_layout::layout_cfg;
+pub(crate) use cfg_layout::edge_kind;
+pub use cfg_layout::{layout_cfg, layout_cfg_with_conditionals};
 #[cfg(doc)]
 use functions::row_index_in;
 pub use import_ref::parse_import_ref;

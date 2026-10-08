@@ -17,6 +17,8 @@
 //! на 1 ГБ/с, останавливается отказом `memory_ceiling` до потолка, процесс
 //! жив и считает дальше.
 //!
+//! h1–h4 run in both PE32/x86 and PE32+/x64 with the same limits. This tests
+//! static analysis/ABI paths, not WOW64 context capture (a separate oracle).
 //! Release (`cargo xtask gates hostile_gate`); образы строятся в памяти, на
 //! диск ничего не пишется. Случаи — последовательно в одном тесте: пик
 //! частных байт — процесса; утечка — последней (сторож процесса ставится
@@ -235,17 +237,21 @@ fn run() {
 
     // (h1) большая компонента: вызываемые внутри неё — по локальной
     // сигнатуре, с диагностикой и тем же ответом в любом порядке.
-    if wanted("h1") {
-        h1();
-    }
-    if wanted("h2") {
-        h2();
-    }
-    if wanted("h3") {
-        h3();
-    }
-    if wanted("h4") {
-        h4();
+    // Identical relative CALL/RET shapes, separate PE32/PE32+ and ABI paths.
+    for bits64 in [false, true] {
+        eprintln!("hostile machine mode: {}", if bits64 { "x64" } else { "x86" });
+        if wanted("h1") {
+            h1(bits64);
+        }
+        if wanted("h2") {
+            h2(bits64);
+        }
+        if wanted("h3") {
+            h3(bits64);
+        }
+        if wanted("h4") {
+            h4(bits64);
+        }
     }
     if wanted("h5") {
         h5();
@@ -307,8 +313,8 @@ fn leak() {
     );
 }
 
-fn h1() {
-    let h1 = hostile_pe::h1_scc(false, H1_FUNCTIONS, H1_CALLS);
+fn h1(bits64: bool) {
+    let h1 = hostile_pe::h1_scc(bits64, H1_FUNCTIONS, H1_CALLS);
     let o = walk("h1 scc 20000 x32 calls", &h1).expect("h1 opens");
     within("h1", &o);
     kernels("h1", &h1, None);
@@ -327,15 +333,15 @@ fn h1() {
         std::env::var("VECTRE_HOSTILE_SCC").ok().and_then(|s| s.parse().ok()).unwrap_or(SCC_MAX);
     let calls =
         std::env::var("VECTRE_HOSTILE_SCC_CALLS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
-    let at_limit = hostile_pe::h1_scc(false, n, calls);
+    let at_limit = hostile_pe::h1_scc(bits64, n, calls);
     let o = walk("h1 scc at SCC_MAX x8 calls", &at_limit).expect("h1 at the limit opens");
     within("h1 at SCC_MAX", &o);
     assert_eq!(o.largest_scc, n);
 }
 
-fn h2() {
+fn h2(bits64: bool) {
     // (h2) цепочка: прогрев не тратит стек; без прогрева — полоса глубины.
-    let h2 = hostile_pe::h2_chain(false, H2_DEPTH);
+    let h2 = hostile_pe::h2_chain(bits64, H2_DEPTH);
     let o = walk("h2 chain 200000", &h2).expect("h2 opens");
     within("h2", &o);
     kernels("h2", &h2, None);
@@ -355,10 +361,10 @@ fn h2() {
     same_answer_in_any_order(&h2, 50);
 }
 
-fn h3() {
+fn h3(bits64: bool) {
     // (h3) веер: 150 000 вызываемых у входа, 150 000 вызывающих у стока
     // (больше `CALLERS_MAX`).
-    let h3 = hostile_pe::h3_fan(false, H3_FAN);
+    let h3 = hostile_pe::h3_fan(bits64, H3_FAN);
     let o = walk("h3 fan 150000", &h3).expect("h3 opens");
     within("h3", &o);
     kernels("h3", &h3, None);
@@ -381,7 +387,7 @@ fn h3() {
     // MEM-1b: веер на краю бюджета SSA (95 % `SSA_OPS_MAX` операций Low у
     // входа) — SSA строится, и каждое ядро клика всё равно ≤ 512 МиБ: порог
     // выведен из памяти ядер, а не только из замера нормальных функций.
-    let edge = edge_fan();
+    let edge = edge_fan(bits64);
     kernels("h3 fan at the SSA budget", &edge, None);
     let (db, img) = vect_db::open(&edge).unwrap();
     let entry = Function::new(&db, functions(&db, img)[0]);
@@ -390,18 +396,18 @@ fn h3() {
 
 /// Веер h3 с входом в ~95 % `SSA_OPS_MAX` операций Low: операций на вызов —
 /// по пробе в 1000 вызовов.
-fn edge_fan() -> Vec<u8> {
-    let probe = hostile_pe::h3_fan(false, 1000);
+fn edge_fan(bits64: bool) -> Vec<u8> {
+    let probe = hostile_pe::h3_fan(bits64, 1000);
     let (db, img) = vect_db::open(&probe).unwrap();
     let entry = Function::new(&db, functions(&db, img)[0]);
     let per_call = vect_db::queries::vir_low(&db, img, entry).ir.len() as f64 / 1000.0;
     let n = (vect_db::SSA_OPS_MAX as f64 * 0.95 / per_call) as u32;
-    hostile_pe::h3_fan(false, n)
+    hostile_pe::h3_fan(bits64, n)
 }
 
-fn h4() {
+fn h4(bits64: bool) {
     // (h4) перекрывающиеся инструкции.
-    let h4 = hostile_pe::h4_overlap(false, H4_SEGMENTS);
+    let h4 = hostile_pe::h4_overlap(bits64, H4_SEGMENTS);
     let o = walk("h4 overlap", &h4).expect("h4 opens");
     within("h4", &o);
     kernels("h4", &h4, None);

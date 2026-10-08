@@ -98,12 +98,14 @@ fn a_patch_reexecutes_direct_calls_only_where_cfg_reran_and_the_graph_folds_once
     db.take_executed();
     let mut reran_cfg = Vec::new();
     let mut reran_calls = Vec::new();
+    let mut reran_sites = Vec::new();
     for &entry in &all {
         direct_calls(&db, img, Function::new(&db, entry));
         for e in db.take_executed() {
             match name(&e) {
                 "cfg" => reran_cfg.push(entry),
                 "direct_calls" => reran_calls.push(entry),
+                "call_sites" => reran_sites.push(entry),
                 // `cfg` спрашивает `is_noreturn` своих вызываемых: неподвижная
                 // точка над образом пересчитывается на патче (и откатывается
                 // по дате, если набор не изменился).
@@ -115,6 +117,14 @@ fn a_patch_reexecutes_direct_calls_only_where_cfg_reran_and_the_graph_folds_once
     let strangers: Vec<u64> =
         reran_calls.iter().copied().filter(|e| !reran_cfg.contains(e)).collect();
     assert!(strangers.is_empty(), "direct_calls re-executed where cfg was not: {strangers:x?}");
+    assert!(
+        reran_sites.iter().all(|e| reran_cfg.contains(e)),
+        "site scan escaped the patched CFGs"
+    );
+    assert!(
+        reran_calls.iter().all(|e| reran_sites.contains(e)),
+        "targets must derive from the site scan"
+    );
     assert!(reran_calls.contains(&target.function));
     assert!(
         reran_cfg.len() * 2 < all.len(),

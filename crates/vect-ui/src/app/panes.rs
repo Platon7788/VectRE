@@ -240,7 +240,7 @@ pub(super) fn cfg_graph_pane(
                 ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                 return;
             };
-            let key = GraphKey::new(entry.start, (snap.light, snap.names_version));
+            let key = GraphKey::new(entry.start, (snap.light, snap.names_version, snap.seq));
             if cache.as_ref().map(|(k, _)| *k) != Some(key) {
                 let bits = view.current_image().map_or(64, |img| img.bits);
                 let g = crate::graph::cfg_graph(snap, bits);
@@ -249,6 +249,12 @@ pub(super) fn cfg_graph_pane(
                     return;
                 }
                 let same_function = cache.as_ref().is_some_and(|(k, _)| k.func == key.func);
+                crate::graph::refresh_identity(
+                    cache.as_ref().map(|(_, g)| g),
+                    &g,
+                    state,
+                    same_function,
+                );
                 *cache = Some((key, g));
                 if !same_function {
                     state.fit_all();

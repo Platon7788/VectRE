@@ -12,7 +12,29 @@ hosts share the tool code of `vect-mcp` ([docs/mcp.md](docs/mcp.md)). See
 one-page overview and [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept-v2.4.md)
 for the architecture.
 
+## Current review handoff
+
+Start with the current [feeback_data.md](feeback_data.md), the current diff and
+[AppendStr/X_GetPeb/hde64s implementation handoff](docs/handoff/2026-10-08-c-quality-closure.md).
+C-02/C-03/C-04/C-05 have bounded new-build regression evidence; do not reopen
+them solely from the old live audit. C-01 undefined C reads and C-08 missing
+callee declaration context remain open. C-07 has an honest unsupported ABI
+boundary, not full wide-x86 support. C-06 and the external MCP client catalog
+need a fresh reproduction; nominal types/ABI and renderer coverage remain gaps.
+
+[NxT quality](docs/handoff/2026-10-08-nxt-quality.md) and
+[the live x86/x64 audit](docs/handoff/2026-10-08-reborn-lu4-pipeline.md) retain
+earlier source maps and historical counterexamples. Their old-build findings
+and totals are not the current active queue. Reproduction commands are in
+[the C-quality runner](tools/probes/c-quality-20261008/README.md) and
+[the live-audit runner](tools/probes/gui-pipeline-20261008/README.md).
+Local `openspec/` evidence is ignored by Git and may be absent elsewhere;
+PASS requires matching source/binary/input identities. User GUI was not
+restarted by the implementation probe; headless GUI-host mirrors do not prove
+native rendering. These changes do not mark MCP/SCR/CAS/SIG/STR/CS/CLS complete.
+
 ## Build & test
+
 - `cargo test -p <crate>` — target the crate you changed; workspace-wide
   runs are slow and mostly redundant with the specialised gates in
   `vect-db/tests/*_gate.rs`.
@@ -70,6 +92,9 @@ for the architecture.
   (40; `0` = no cap) it sweeps superseded `deps` units down to the cap
   (`incremental` is left alone: a clean debug build of every target is
   already ~39 GB, 7.8 of it incremental).
+  Executable units and their companions are retained: a Cargo build lock
+  can be released before queued tests have executed. Retention can keep the
+  target above the advisory cap; the sweep is not full idle-only cleanup.
   The `cargo xtask` alias lives in the
   untracked `.cargo/config.toml`; without it use `cargo run -p xtask --`.
 

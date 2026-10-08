@@ -919,7 +919,7 @@ fn table_dest_in_high_is_case_body_not_return_dest() {
     );
 
     let d = emit_c(&high, &p.value, &Signature::bottom(&Abi::for_bits(64)), ORIGIN, 64, None);
-    assert!(d.text.contains("return 10"), "C тела dest, не dest VA:\n{}", d.text);
+    assert!(d.text.contains("return;"), "void C не возвращает машинную цель RET:\n{}", d.text);
     assert!(
         !d.text.contains(&DEST[0].to_string()),
         "C не должен печатать dest VA {}:\n{}",

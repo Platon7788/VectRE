@@ -55,6 +55,7 @@ fn discovery() -> PerfReport {
             cached: false,
             sources: Some(SourceCounts {
                 pdata: 1_990,
+                pdb: 0,
                 exports: 402,
                 entry: 1,
                 loader: 12,
@@ -257,7 +258,7 @@ fn machine_keys_are_frozen() {
         (
             Phase::Discovery,
             "v phase image sha outcome wall_ms functions cached src_pdata src_exports src_entry \
-             src_loader src_user src_pointers src_calls cpu_ms cpu_scope peak_private_mib ver \
+             src_loader src_user src_pdb src_pointers src_calls cpu_ms cpu_scope peak_private_mib ver \
              build profile",
         ),
         (

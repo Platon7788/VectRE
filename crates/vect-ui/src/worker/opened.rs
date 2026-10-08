@@ -73,9 +73,17 @@ pub(super) fn open_slot_with(
     let shown = path.display().to_string();
     let pdb_bytes = match pdb {
         Some(p) => std::fs::read(p).ok(),
-        None => vect_db::sidecar_pdb(path),
+        None => None,
     };
-    let (mut db, img) = open_job_db(path, pdb_bytes.as_deref())?;
+    let (mut db, img) = if pdb.is_some() {
+        open_job_db(path, pdb_bytes.as_deref())?
+    } else {
+        match vect_db::open_path_with_sidecar(path, &vect_db::job_cancel()) {
+            Ok(opened) => opened,
+            Err(e) if e.is_cancelled() => vect_db::unwind_cancelled(),
+            Err(e) => return Err(format!("parsing {}: {e}", path.display())),
+        }
+    };
     // UI телеметрию запросов не читает (см. load_functions).
     db.set_telemetry(false);
     // BD-11: слой L2 конвейера декомпиляции — рабочий набор; вытесняет

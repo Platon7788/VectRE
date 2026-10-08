@@ -128,12 +128,10 @@ impl<'a> Eval<'a> {
         let synthetic = synthetic_entry(high);
         let by_id: FxHashMap<BlockId, usize> =
             high.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-        let by_start: ImageHashMap<u64, BlockId> = high
-            .blocks
-            .iter()
-            .filter(|b| Some(b.id) != synthetic)
-            .map(|b| (b.start, b.id))
-            .collect();
+        let mut by_start: ImageHashMap<u64, BlockId> = ImageHashMap::default();
+        for b in high.blocks.iter().filter(|b| Some(b.id) != synthetic) {
+            by_start.entry(b.start).or_insert(b.id);
+        }
         Eval {
             machine,
             high,
@@ -299,7 +297,7 @@ impl<'a> Eval<'a> {
                 return Ok(None);
             }
             let from = self.high.blocks[bi].start;
-            cur = match self.resolve(self.block(dest).start, exit)? {
+            cur = match self.resolve_block(dest, exit) {
                 Dest::Block(id) => {
                     if !allowed.contains(&id) {
                         return Ok(None);
@@ -327,7 +325,7 @@ impl<'a> Eval<'a> {
 
     /// Продолжить High с блока `id` (как после `BranchInd` на `start` преемника).
     pub(crate) fn continue_from(&mut self, id: BlockId, exit: u64) -> Result<Stop, InterpError> {
-        match self.resolve(self.block(id).start, exit)? {
+        match self.resolve_block(id, exit) {
             Dest::Block(b) => self.loop_from(b, exit),
             Dest::Stop(s) => Ok(s),
         }
@@ -399,13 +397,10 @@ impl<'a> Eval<'a> {
             };
             let from = self.high.blocks[bi].start;
             cur = match dest {
-                Dest::Block(b) => {
-                    let start = self.block(b).start;
-                    match self.resolve(start, exit)? {
-                        Dest::Block(id) => id,
-                        Dest::Stop(s) => return Ok(s),
-                    }
-                }
+                Dest::Block(b) => match self.resolve_block(b, exit) {
+                    Dest::Block(id) => id,
+                    Dest::Stop(s) => return Ok(s),
+                },
                 Dest::Stop(s) => return Ok(s),
             };
             self.burn_backward_fall(&stmts, from, cur)?;
@@ -451,7 +446,17 @@ impl<'a> Eval<'a> {
         if self.high.blocks[bi].succs.is_empty() {
             return Ok(Dest::Stop(if end == exit { Stop::Exit } else { Stop::Left(end) }));
         }
+        if let Some(&id) =
+            self.high.blocks[bi].succs.iter().rev().find(|&&s| self.block(s).start == end)
+        {
+            return Ok(self.resolve_block(id, exit));
+        }
         self.resolve(end, exit)
+    }
+
+    /// Block ids already distinguish continuations at the same machine address.
+    fn resolve_block(&self, id: BlockId, exit: u64) -> Dest {
+        if self.block(id).start == exit { Dest::Stop(Stop::Exit) } else { Dest::Block(id) }
     }
 
     fn resolve(&self, addr: u64, exit: u64) -> Result<Dest, InterpError> {
@@ -703,6 +708,10 @@ fn var_size(hint: &TypeHint) -> u16 {
 /// Синтетический вход SSA: тот же адрес, что у настоящего, пустой, в `entry`.
 fn synthetic_entry(high: &HighFunc) -> Option<BlockId> {
     let id = high.entry?;
-    let start = high.block(id)?.start;
+    let entry = high.block(id)?;
+    if !entry.stmts.is_empty() || !entry.preds.is_empty() || entry.start != entry.end {
+        return None;
+    }
+    let start = entry.start;
     high.blocks.iter().any(|b| b.id != id && b.start == start).then_some(id)
 }

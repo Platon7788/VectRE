@@ -13,16 +13,19 @@
 //!   некого — **отказ** `503` с `Retry-After` и текстом
 //!   `too_many_sessions: …` (не молчаливый рост);
 //! - **одноразовые** (не больше одного вызова после рукопожатия) закрываются
-//!   после [`ONE_SHOT_IDLE`] простоя, остальные — по `keep_alive` SDK;
+//!   после [`ONE_SHOT_IDLE`] простоя, остальные — после [`SESSION_IDLE`];
+//!   активный ответ не является простоем, даже без ping клиента;
 //! - **учёт** ([`SessionBook`]): кто (ключ, `clientInfo`), вызовов, в полёте,
 //!   когда начата, последняя активность, когда и почему закрыта — консоль
 //!   MCP GUI и `server_info`.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
+use tokio::time::Instant;
 
 use futures_core::Stream;
 use rmcp::model::{ClientJsonRpcMessage, ClientRequest, ServerJsonRpcMessage};
@@ -34,10 +37,15 @@ use rmcp::transport::streamable_http_server::{SessionId, SessionManager};
 
 use crate::caller::Authed;
 
+#[cfg(test)]
+mod tests;
+
 /// Живых сессий не больше (дизайн §4.2).
 pub const MAX_SESSIONS: usize = 32;
 /// Одноразовая сессия закрывается после стольких секунд простоя.
 pub const ONE_SHOT_IDLE: Duration = Duration::from_secs(30);
+/// Сессия нескольких вызовов закрывается после пяти минут без активных ответов.
+pub const SESSION_IDLE: Duration = Duration::from_secs(300);
 /// На пределе вытесняется только сессия, простаивающая хотя бы столько.
 pub const EVICT_IDLE: Duration = Duration::from_secs(1);
 /// …а сделавшая ровно один вызов (скрипт) — простаивающая хотя бы столько.
@@ -52,8 +60,10 @@ const SWEEP_EVERY: Duration = Duration::from_secs(2);
 pub enum CloseReason {
     /// Клиент закрыл (`DELETE`).
     Deleted,
-    /// SDK закрыл: простой `keep_alive` (5 мин) или транспорт порвался.
+    /// Транспорт порвался или SDK закрыл сессию.
     Ended,
+    /// Сессия нескольких вызовов простаивала [`SESSION_IDLE`].
+    Idle,
     /// Одноразовая сессия простаивала [`ONE_SHOT_IDLE`].
     OneShotIdle,
     /// Вытеснена на пределе новой.
@@ -68,6 +78,7 @@ impl CloseReason {
         match self {
             Self::Deleted => "deleted",
             Self::Ended => "ended",
+            Self::Idle => "idle",
             Self::OneShotIdle => "one_shot_idle",
             Self::Evicted => "evicted",
             Self::Shutdown => "shutdown",
@@ -122,6 +133,19 @@ struct Inner {
     refused: u64,
 }
 
+impl Inner {
+    fn close(&mut self, id: &SessionId, reason: CloseReason) {
+        let Some(i) = self.live.iter().position(|l| &l.full == id) else { return };
+        let mut row = self.live.remove(i).row;
+        row.closed = Some((SystemTime::now(), reason));
+        row.in_flight = 0;
+        self.closed.push_back(row);
+        while self.closed.len() > CLOSED_KEPT {
+            self.closed.pop_front();
+        }
+    }
+}
+
 /// Учёт сессий: общий у менеджера и тех, кто показывает (консоль GUI,
 /// `server_info`).
 #[derive(Default)]
@@ -174,15 +198,23 @@ impl SessionBook {
 
     /// Закрыть запись (первая причина остаётся).
     fn close(&self, id: &SessionId, reason: CloseReason) {
+        self.inner().close(id, reason);
+    }
+
+    // Reserve before an SDK await. Reclamation removes the book entry under
+    // this same lock, so no new operation can lease a selected victim.
+    fn enter(self: &Arc<Self>, id: &SessionId, call: bool) -> Result<FlightGuard, SessionsError> {
         let mut inner = self.inner();
-        let Some(i) = inner.live.iter().position(|l| &l.full == id) else { return };
-        let mut row = inner.live.remove(i).row;
-        row.closed = Some((SystemTime::now(), reason));
-        row.in_flight = 0;
-        inner.closed.push_back(row);
-        while inner.closed.len() > CLOSED_KEPT {
-            inner.closed.pop_front();
-        }
+        let l = inner
+            .live
+            .iter_mut()
+            .find(|l| &l.full == id)
+            .ok_or_else(|| LocalSessionManagerError::SessionNotFound(id.clone()))?;
+        l.row.calls += u64::from(call);
+        l.row.in_flight += 1;
+        l.last = Instant::now();
+        l.row.last = SystemTime::now();
+        Ok(FlightGuard { book: Arc::clone(self), id: id.clone() })
     }
 }
 
@@ -213,6 +245,12 @@ pub enum SessionsError {
     /// Предел: вытеснить некого.
     #[error("{0}")]
     Full(String),
+    /// Остановка окончательна: новая сессия больше не принимается.
+    #[error("MCP session manager is shutting down")]
+    Shutdown,
+    /// Cleanup already started and cannot be cancelled by its caller.
+    #[error("session cleanup task failed: {0}")]
+    Cleanup(String),
 }
 
 /// Менеджер сессий с пределом и учётом (см. модуль).
@@ -221,6 +259,8 @@ pub struct BoundedSessions {
     book: Arc<SessionBook>,
     max: usize,
     one_shot_idle: Duration,
+    admission: Arc<tokio::sync::Mutex<()>>,
+    shutdown: AtomicBool,
     sweeper: Mutex<bool>,
     me: Weak<Self>,
 }
@@ -229,11 +269,17 @@ impl BoundedSessions {
     /// Менеджер с пределом `max` живых и простоем одноразовых `one_shot_idle`.
     #[must_use]
     pub fn new(book: Arc<SessionBook>, max: usize, one_shot_idle: Duration) -> Arc<Self> {
+        let mut sdk = LocalSessionManager::default();
+        // The SDK timer counts silence during a tool call as idle. VectRE
+        // owns the bounded idle policy and knows which replies are active.
+        sdk.session_config.keep_alive = None;
         Arc::new_cyclic(|me| Self {
-            inner: Arc::new(LocalSessionManager::default()),
+            inner: Arc::new(sdk),
             book,
             max,
             one_shot_idle,
+            admission: Arc::new(tokio::sync::Mutex::new(())),
+            shutdown: AtomicBool::new(false),
             sweeper: Mutex::new(false),
             me: me.clone(),
         })
@@ -256,48 +302,99 @@ impl BoundedSessions {
             loop {
                 tokio::time::sleep(SWEEP_EVERY).await;
                 let Some(m) = me.upgrade() else { return };
+                if m.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
                 m.sweep().await;
             }
         });
     }
 
-    /// Закрыть одноразовые сессии, простаивающие дольше предела.
+    /// Закрыть простаивающие сессии, не прерывая активные ответы.
     pub async fn sweep(&self) {
+        let admission = Arc::clone(&self.admission).lock_owned().await;
         let now = Instant::now();
-        let idle: Vec<SessionId> = {
-            let inner = self.book.inner();
-            inner
+        let idle: Vec<(SessionId, CloseReason)> = {
+            let mut inner = self.book.inner();
+            let idle: Vec<_> = inner
                 .live
                 .iter()
                 .filter(|l| {
-                    l.row.calls <= 1
-                        && l.row.in_flight == 0
-                        && now.duration_since(l.last) >= self.one_shot_idle
+                    l.row.in_flight == 0
+                        && now.duration_since(l.last)
+                            >= if l.row.calls <= 1 { self.one_shot_idle } else { SESSION_IDLE }
                 })
-                .map(|l| l.full.clone())
-                .collect()
+                .map(|l| {
+                    (
+                        l.full.clone(),
+                        if l.row.calls <= 1 { CloseReason::OneShotIdle } else { CloseReason::Idle },
+                    )
+                })
+                .collect();
+            for (id, reason) in &idle {
+                inner.close(id, *reason);
+            }
+            idle
         };
-        for id in idle {
-            self.book.close(&id, CloseReason::OneShotIdle);
-            let _ = self.inner.close_session(&id).await;
+        if let Err(error) =
+            self.complete_closes(admission, idle.into_iter().map(|(id, _)| id).collect()).await
+        {
+            tracing::warn!(%error, "MCP session sweep cleanup failed");
         }
     }
 
     /// Закрыть все (остановка сервера).
     pub async fn close_all(&self) {
+        let admission = Arc::clone(&self.admission).lock_owned().await;
+        self.shutdown.store(true, Ordering::Release);
         let ids: Vec<SessionId> = self.book.inner().live.iter().map(|l| l.full.clone()).collect();
-        for id in ids {
-            self.book.close(&id, CloseReason::Shutdown);
-            let _ = self.inner.close_session(&id).await;
+        for id in &ids {
+            self.book.close(id, CloseReason::Shutdown);
+        }
+        if let Err(error) = self.complete_closes(admission, ids).await {
+            tracing::warn!(%error, "MCP session shutdown cleanup failed");
         }
     }
 
+    /// Once the book detaches a row, SDK cleanup must outlive caller cancellation.
+    /// Its owned admission guard prevents replacement sessions from overtaking
+    /// cleanup, including while the SDK's map lock is unavailable.
+    async fn complete_closes(
+        &self,
+        admission: tokio::sync::OwnedMutexGuard<()>,
+        ids: Vec<SessionId>,
+    ) -> Result<
+        (tokio::sync::OwnedMutexGuard<()>, Vec<Result<(), LocalSessionManagerError>>),
+        SessionsError,
+    > {
+        if ids.is_empty() {
+            return Ok((admission, Vec::new()));
+        }
+        let sdk = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let mut results = Vec::with_capacity(ids.len());
+            for id in ids {
+                let result = sdk.close_session(&id).await;
+                if let Err(error) = &result {
+                    tracing::warn!(%error, "MCP SDK cleanup failed");
+                }
+                results.push(result);
+            }
+            (admission, results)
+        })
+        .await
+        .map_err(|e| SessionsError::Cleanup(e.to_string()))
+    }
+
     /// Место для новой сессии: вытеснить простаивающую или отказ.
-    async fn make_room(&self) -> Result<(), SessionsError> {
+    async fn make_room(
+        &self,
+        admission: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, SessionsError> {
         let victim = {
-            let inner = self.book.inner();
+            let mut inner = self.book.inner();
             if inner.live.len() < self.max {
-                return Ok(());
+                return Ok(admission);
             }
             let now = Instant::now();
             let quiet =
@@ -310,17 +407,20 @@ impl BoundedSessions {
                 .iter()
                 .filter(|l| l.row.calls == 1 && quiet(l, ONE_SHOT_EVICT))
                 .min_by_key(|l| l.last);
-            one_shot
+            let victim = one_shot
                 .or_else(|| {
                     inner.live.iter().filter(|l| quiet(l, EVICT_IDLE)).min_by_key(|l| l.last)
                 })
-                .map(|l| l.full.clone())
+                .map(|l| l.full.clone());
+            if let Some(id) = &victim {
+                inner.close(id, CloseReason::Evicted);
+            }
+            victim
         };
         match victim {
             Some(id) => {
-                self.book.close(&id, CloseReason::Evicted);
-                let _ = self.inner.close_session(&id).await;
-                Ok(())
+                let (admission, _) = self.complete_closes(admission, vec![id]).await?;
+                Ok(admission)
             }
             None => {
                 let mut inner = self.book.inner();
@@ -339,7 +439,7 @@ impl BoundedSessions {
 /// Поток ответа, держащий счёт «в полёте» своей сессии до конца.
 struct Tracked<S> {
     inner: Pin<Box<S>>,
-    _guard: FlightGuard,
+    guard: Option<FlightGuard>,
 }
 
 struct FlightGuard {
@@ -361,7 +461,11 @@ impl<S: Stream> Stream for Tracked<S> {
     type Item = S::Item;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.inner.as_mut().poll_next(cx)
+        let result = self.inner.as_mut().poll_next(cx);
+        if result.is_ready() && matches!(&result, Poll::Ready(None)) {
+            self.guard.take();
+        }
+        result
     }
 }
 
@@ -381,13 +485,22 @@ impl SessionManager for BoundedSessions {
     type Transport = <LocalSessionManager as SessionManager>::Transport;
 
     async fn create_session(&self) -> Result<(SessionId, Self::Transport), Self::Error> {
-        self.ensure_sweeper();
-        if let Err(e) = self.make_room().await {
-            if let Ok(slot) = REQUEST.try_with(|r| Arc::clone(&r.refused)) {
-                *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
-            }
-            return Err(e);
+        let admission = Arc::clone(&self.admission).lock_owned().await;
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(SessionsError::Shutdown);
         }
+        self.ensure_sweeper();
+        let _admission = match self.make_room(admission).await {
+            Ok(admission) => admission,
+            Err(e) => {
+                if matches!(&e, SessionsError::Full(_))
+                    && let Ok(slot) = REQUEST.try_with(|r| Arc::clone(&r.refused))
+                {
+                    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
+                }
+                return Err(e);
+            }
+        };
         let (id, transport) = self.inner.create_session().await?;
         let info = request_info();
         let now = SystemTime::now();
@@ -411,19 +524,28 @@ impl SessionManager for BoundedSessions {
         id: &SessionId,
         message: ClientJsonRpcMessage,
     ) -> Result<ServerJsonRpcMessage, Self::Error> {
+        let _guard = self.book.enter(id, false)?;
         let client = client_of(&message);
         self.book.with_live(id, |l| l.row.client = client);
         Ok(self.inner.initialize_session(id, message).await?)
     }
 
     async fn has_session(&self, id: &SessionId) -> Result<bool, Self::Error> {
+        if !self.book.inner().live.iter().any(|l| &l.full == id) {
+            return Ok(false);
+        }
         Ok(self.inner.has_session(id).await?)
     }
 
     async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
+        let admission = Arc::clone(&self.admission).lock_owned().await;
         let reason = if request_info().delete { CloseReason::Deleted } else { CloseReason::Ended };
         self.book.close(id, reason);
-        Ok(self.inner.close_session(id).await?)
+        let (_, results) = self.complete_closes(admission, vec![id.clone()]).await?;
+        for result in results {
+            result?;
+        }
+        Ok(())
     }
 
     async fn create_stream(
@@ -431,15 +553,9 @@ impl SessionManager for BoundedSessions {
         id: &SessionId,
         message: ClientJsonRpcMessage,
     ) -> Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error> {
+        let guard = self.book.enter(id, true)?;
         let stream = self.inner.create_stream(id, message).await?;
-        self.book.with_live(id, |l| {
-            l.row.calls += 1;
-            l.row.in_flight += 1;
-            l.last = Instant::now();
-            l.row.last = SystemTime::now();
-        });
-        let guard = FlightGuard { book: Arc::clone(&self.book), id: id.clone() };
-        Ok(Tracked { inner: Box::pin(stream), _guard: guard })
+        Ok(Tracked { inner: Box::pin(stream), guard: Some(guard) })
     }
 
     async fn accept_message(
@@ -447,10 +563,7 @@ impl SessionManager for BoundedSessions {
         id: &SessionId,
         message: ClientJsonRpcMessage,
     ) -> Result<(), Self::Error> {
-        self.book.with_live(id, |l| {
-            l.last = Instant::now();
-            l.row.last = SystemTime::now();
-        });
+        let _guard = self.book.enter(id, false)?;
         Ok(self.inner.accept_message(id, message).await?)
     }
 

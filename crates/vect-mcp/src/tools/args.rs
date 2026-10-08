@@ -571,7 +571,7 @@ pub struct XrefsOut {
     pub to: Vec<XrefOut>,
 }
 
-/// `search(image, mode, query, addr?)`.
+/// Search pages in increasing address order, with optional text rules/scope.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchArgs {
     /// Идентификатор образа из `open`.
@@ -583,6 +583,22 @@ pub struct SearchArgs {
     /// Адрес текущей функции — для `insn`.
     #[serde(default)]
     pub addr: Option<u64>,
+    /// Text modes: match case exactly.
+    #[serde(default)]
+    pub case_sensitive: bool,
+    /// Text modes: match the entire text.
+    #[serde(default)]
+    pub whole: bool,
+    /// Restrict matches to the CFG extent of this function.
+    #[serde(default)]
+    pub scope: Option<u64>,
+    /// Page size, 1..=10000; default 500.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 10000))]
+    pub limit: Option<usize>,
+    /// Opaque continuation issued by the same query and image version.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 /// Одна находка `search`.
@@ -599,12 +615,13 @@ pub struct SearchHitOut {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SearchOut {
     pub items: Vec<SearchHitOut>,
-    /// Сколько находок в `items`; всех находок столько же, если
-    /// `truncated` ложно.
+    /// Number of matches in this page, not the total over earlier pages.
     pub total: usize,
-    /// Находок больше, чем показано (предел — 500 первых по адресу):
-    /// `total` — нижняя граница.
+    /// More matches follow this page; resume with `next_cursor`.
     pub truncated: bool,
+    /// More matches are available through this cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Блок CFG.

@@ -18,7 +18,7 @@
 //!
 //! Харнесс — оракул 3 (`oracle3/mod.rs`): `decompile` → `cl /c /Od` → COFF →
 //! `remu64`, против той же функции образа в `remu64`. Сравнивается EAX.
-//! Секции образа мапятся рядом с объектом ([`run_coff_with_pe`]): C читает
+//! Секции образа мапятся рядом с объектом ([`run_coff_signature_with_pe`]): C читает
 //! глобалы образа по абсолютным адресам. Нет MSVC — тест сообщает и выходит.
 
 mod common;
@@ -27,9 +27,8 @@ mod oracle3;
 mod pe_fixture;
 
 use common::corpus::corpus_dir;
-use oracle3::{
-    compile_od, emit_c_fn_name, find_msvc, load_coff, run_coff_with_pe, run_pe_function,
-};
+use oracle3::physical::run_coff_signature_with_pe;
+use oracle3::{compile_od, emit_c_fn_name, find_msvc, load_coff, run_pe_function};
 use vect_db::queries::Function;
 use vect_db::{decompile, open};
 use vect_symbols::pdb_functions;
@@ -85,7 +84,14 @@ fn recompiled_mismatches(
     let mut bad = Vec::new();
     for args in inputs {
         let st = seed_with(*args);
-        let ours = run_coff_with_pe(&coff, entry, bits, &st, pe);
+        let ours = run_coff_signature_with_pe(
+            &coff,
+            entry,
+            bits,
+            &st,
+            &vect_db::signature(&db, img, Function::new(&db, addr)).value,
+            pe,
+        );
         let orig = run_pe_function(pe, addr, bits, &st);
         match (ours, orig) {
             (Ok((a, _)), Ok((b, _))) if a as u32 == b as u32 => {}

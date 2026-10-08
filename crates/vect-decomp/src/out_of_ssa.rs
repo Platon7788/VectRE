@@ -1708,8 +1708,8 @@ impl<'a> Cx<'a> {
                 continue;
             }
             let phi = self.high.phi.get(i).copied().unwrap_or(false);
-            if self.fixed[i] && !phi {
-                // Вход машины (регистр на входе / после вызова), закреплённая.
+            if self.fixed[i] && !phi && self.machine_input(VarId(i as u32)).is_none() {
+                // Начальный вход машины; прямое чтение clobber не исключается.
                 continue;
             }
             undefined.entry(kind_of(i)).or_default().push(v.name.clone());

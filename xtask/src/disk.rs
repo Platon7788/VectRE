@@ -24,7 +24,8 @@
 //!
 //! Чего страж не трогает никогда: ничего вне `<repo>/target` (другой
 //! `CARGO_TARGET_DIR` — только проверка порогов, без чистки), каталоги
-//! `build/`, `.fingerprint/`, поднятые в корень профиля бинарники и
+//! `build/`, `.fingerprint/`, исполняемые юниты `deps` со всеми спутниками,
+//! поднятые в корень профиля бинарники и
 //! профиль, чью блокировку сборки держит другой `cargo` (см. [`sweep`]).
 //!
 //! Почему «вытесненный» — по времени, а не по точному графу: имя артефакта
@@ -35,9 +36,10 @@
 //! команда ещё собирает старую конфигурацию (например, `-p` с другим
 //! объединением фич). Точного списка живых юнитов cargo на stable не даёт
 //! (`--unit-graph` — nightly), время доступа NTFS ненадёжно. Поэтому
-//! удаляются только не-новейшие хэши группы, от старых к новым и лишь до
-//! возврата выше порога; ошибка стоит одной пересборки юнита — cargo видит
-//! пропавший выход и собирает его заново, неверного результата не бывает.
+//! удаляются только не-новейшие хэши неисполняемых групп, от старых к новым
+//! и лишь до возврата выше порога. Исполняемые юниты сохраняются даже при
+//! свободной блокировке: `cargo test` освобождает её после сборки, до конца
+//! очереди тестов, и удалённый exe уже не будет пересобран этой командой.
 //!
 //! `CARGO_INCREMENTAL=0` для ворот не ставится: ворота — release, где
 //! инкрементальная сборка и так выключена (`target/release/incremental` после
@@ -281,9 +283,9 @@ fn dep_files(deps: &Path) -> Vec<DepFile> {
     out
 }
 
-/// Блокировки сборки cargo в каталоге профиля. Пока они у нас, ни один
-/// `cargo` не пишет и не читает этот профиль; если хоть одну держит
-/// другой процесс — профиль занят, его не трогаем.
+/// Блокировки сборки cargo в каталоге профиля. Если хоть одну держит
+/// другой процесс — профиль занят, его не трогаем. Свободная блокировка
+/// не означает пустую очередь запуска `cargo test`.
 struct ProfileLock(Vec<fs::File>);
 
 impl ProfileLock {
@@ -317,6 +319,8 @@ pub struct Swept {
     pub removed: Vec<(PathBuf, u64)>,
     /// Профили, занятые другим `cargo`.
     pub busy: Vec<PathBuf>,
+    /// Вытесненные исполняемые юниты, сохранённые для возможной очереди тестов.
+    pub retained_executables: usize,
 }
 
 impl Swept {
@@ -327,7 +331,7 @@ impl Swept {
 }
 
 /// Чистка своего `target`: при `incremental` — `*/incremental` всех
-/// свободных профилей, затем вытесненные юниты `deps` от старых к новым,
+/// свободных профилей, затем вытесненные неисполняемые юниты `deps` от старых к новым,
 /// пока `enough(удалено байт)` не ответит `true`. Спрашивается перед каждым
 /// юнитом; у стража это «свободное место вернулось выше мягкого порога» (его
 /// считает том, а не сумма размеров: поднятые бинарники — жёсткие ссылки на
@@ -363,7 +367,17 @@ pub fn sweep(target: &Path, incremental: bool, mut enough: impl FnMut(u64) -> bo
     let mut units: Vec<(PathBuf, Unit)> = Vec::new();
     for prof in &profiles {
         let deps = prof.join("deps");
-        units.extend(superseded(&dep_files(&deps)).into_iter().map(|u| (deps.clone(), u)));
+        for unit in superseded(&dep_files(&deps)) {
+            // Inspect outputs too: one hash may also have a library companion.
+            let executable = unit.files.iter().any(|name| {
+                parse_dep_name(name).is_some_and(|(_, _, ext)| ext == ".exe" || ext.is_empty())
+            });
+            if executable {
+                swept.retained_executables += 1;
+            } else {
+                units.push((deps.clone(), unit));
+            }
+        }
     }
     units.sort_by_key(|u| u.1.mtime);
     for (deps, unit) in units {
@@ -531,12 +545,18 @@ impl Guard {
             for b in &s.busy {
                 println!("disk guard: {} is in use by another cargo — left alone", b.display());
             }
+            if s.retained_executables > 0 {
+                println!(
+                    "disk guard: retained {} executable units — cargo may still have queued tests",
+                    s.retained_executables
+                );
+            }
             if let (Some(size), Some(cap)) = (size, self.cap)
                 && size.saturating_sub(s.bytes()) > cap
             {
                 println!(
-                    "disk guard: nothing superseded is left and {} is still above the cap — \
-                     these are live artifacts; `cargo clean` here or raise {CAP_ENV}",
+                    "disk guard: no more eligible artifacts can be removed from {} above the cap — \
+                     executable units and current artifacts stay; full cleanup requires idle cargo",
                     self.target.display()
                 );
             }
@@ -797,5 +817,55 @@ mod tests {
             assert_eq!(plain(PathBuf::from(r"\\?\UNC\h\s")), PathBuf::from(r"\\?\UNC\h\s"));
         }
         assert!(free_space(&std::env::temp_dir()).is_some_and(|b| b > 0));
+    }
+
+    #[test]
+    fn cargo_test_can_queue_old_executables_after_releasing_the_build_lock() {
+        let base = std::env::temp_dir().join(format!("xtask-queued-exe-{}", std::process::id()));
+        let target = base.join("target");
+        let profile = target.join("debug");
+        let deps = profile.join("deps");
+        fs::create_dir_all(&deps).unwrap();
+        let target = fs::canonicalize(&target).unwrap();
+        let lock = fs::File::create(profile.join(".cargo-lock")).unwrap();
+        lock.lock().unwrap();
+        lock.unlock().unwrap(); // Cargo releases this before executing its test queue.
+        let old = SystemTime::now() - Duration::from_secs(86_400);
+        let put = |name: &str, time: SystemTime| {
+            let path = deps.join(name);
+            fs::write(&path, b"artifact").unwrap();
+            fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        };
+        let queued = [
+            "queued-0000000000000001.exe",
+            "queued-0000000000000001.pdb",
+            "queued-0000000000000001.d",
+            "libqueued-0000000000000001.rlib",
+            "unix_queue-0000000000000001",
+            "unix_queue-0000000000000001.d",
+        ];
+        for name in queued {
+            put(name, old);
+        }
+        for name in [
+            "queued-0000000000000002.exe",
+            "libqueued-0000000000000002.rlib",
+            "unix_queue-0000000000000002",
+        ] {
+            put(name, SystemTime::now());
+        }
+        put("libreplaceable-0000000000000001.rlib", old);
+        put("libreplaceable-0000000000000002.rlib", SystemTime::now());
+        let swept = sweep(&target, false, |_| false);
+        assert!(swept.busy.is_empty(), "the build lock alone cannot protect the test queue");
+        assert_eq!(swept.retained_executables, 2);
+        for name in queued {
+            assert!(deps.join(name).is_file(), "queued executable unit was removed: {name}");
+        }
+        assert!(!deps.join("libreplaceable-0000000000000001.rlib").exists());
+        assert!(deps.join("libreplaceable-0000000000000002.rlib").is_file());
+        let resolved_base = fs::canonicalize(&base).unwrap();
+        assert_eq!(resolved_base.join("target"), target);
+        fs::remove_dir_all(resolved_base).unwrap();
     }
 }

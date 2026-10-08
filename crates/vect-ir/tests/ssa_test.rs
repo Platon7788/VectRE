@@ -8,6 +8,24 @@ fn layout() -> RegisterLayout {
     RegisterLayout::new(vec![Varnode::reg(0, 8)], vec![])
 }
 
+#[test]
+fn validation_rejects_an_early_exit_before_a_definition() {
+    let (mut f, _, body) = loop_func();
+    f.block_mut(body).ops.insert(
+        0,
+        SsaOp {
+            code: OpCode::CBranch,
+            output: None,
+            inputs: smallvec![
+                Operand::Const { value: 0x120, size: 8 },
+                Operand::Const { value: 1, size: 1 }
+            ],
+            addr: 0x110,
+        },
+    );
+    assert!(f.validate().unwrap_err().contains("operations after a control exit"));
+}
+
 // Два блока, φ на слиянии: `b0` — вход, `b1` — заголовок цикла с обратным
 // ребром на себя же, так что у его φ ровно два предшественника: `b0` (первый
 // заход) и сам `b1` (следующая итерация).

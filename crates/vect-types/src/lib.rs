@@ -32,8 +32,10 @@ pub enum Type {
     Int { signed: bool, size: u16 },
     /// Указатель: 4 или 8 байт.
     Ptr { pointee: TypeId, size: u16 },
-    /// Структура или объединение с именованными полями.
+    /// Структура с именованными полями.
     Struct { name: String, size: u32, fields: Vec<Field> },
+    /// Union with overlapping members, preserving PDB aggregate kind.
+    Union { name: String, size: u32, fields: Vec<Field> },
     /// Массив: `count` — число элементов, если его удалось вывести из размера.
     Array { elem: TypeId, count: Option<u32> },
     /// `void`.
@@ -42,6 +44,37 @@ pub enum Type {
     Float { size: u16 },
     /// Не разобрали: известен только размер, иногда 0.
     Unknown { size: u16 },
+}
+
+/// Aggregate kind is independent of field offsets: an empty union is still a union.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggregateKind {
+    Struct,
+    Union,
+}
+
+/// Borrowed aggregate facts, shared by all consumers of the type arena.
+pub struct AggregateRef<'a> {
+    /// Structure or union.
+    pub kind: AggregateKind,
+    /// Original nominal name; anonymous placeholders are not C identifiers.
+    pub name: &'a str,
+    /// Declared byte size.
+    pub size: u32,
+    /// Members and their original byte offsets.
+    pub fields: &'a [Field],
+}
+
+impl Type {
+    /// Aggregate facts, retaining the structure/union distinction.
+    pub fn aggregate(&self) -> Option<AggregateRef<'_>> {
+        let (kind, name, size, fields) = match self {
+            Self::Struct { name, size, fields } => (AggregateKind::Struct, name, size, fields),
+            Self::Union { name, size, fields } => (AggregateKind::Union, name, size, fields),
+            _ => return None,
+        };
+        Some(AggregateRef { kind, name, size: *size, fields })
+    }
 }
 
 /// Почему PDB не стал [`TypeStore`].
@@ -112,8 +145,8 @@ impl TypeStore {
     }
 
     fn remember(&mut self, id: TypeId, ty: &Type) {
-        if let Type::Struct { name, .. } = ty
-            && !name.is_empty()
+        if let Type::Struct { name, .. } | Type::Union { name, .. } = ty
+            && !anonymous_name(name)
         {
             self.by_name.insert(name.clone(), id);
         }
@@ -123,24 +156,31 @@ impl TypeStore {
         let mut store = Self::new();
         let mut map: HashMap<u32, TypeId> = HashMap::new();
 
-        let mut complete: HashMap<String, u32> = HashMap::new();
+        let mut complete: HashMap<(bool, String), u32> = HashMap::new();
         for (idx, rec) in tpi.iter() {
-            let TpiRec::Struct { name, fields, forward: false, .. } = rec else { continue };
-            if name.is_empty() {
+            let (TpiRec::Struct { name, fields, forward: false, .. }
+            | TpiRec::Union { name, fields, forward: false, .. }) = rec
+            else {
+                continue;
+            };
+            if anonymous_name(name) {
                 continue;
             }
-            match complete.get(name) {
+            let key = (matches!(rec, TpiRec::Union { .. }), name.clone());
+            match complete.get(&key) {
                 Some(&old) => {
                     let old_n = match tpi.get(old) {
-                        Some(TpiRec::Struct { fields, .. }) => fields.len(),
+                        Some(TpiRec::Struct { fields, .. } | TpiRec::Union { fields, .. }) => {
+                            fields.len()
+                        }
                         _ => 0,
                     };
                     if fields.len() > old_n {
-                        complete.insert(name.clone(), idx);
+                        complete.insert(key, idx);
                     }
                 }
                 None => {
-                    complete.insert(name.clone(), idx);
+                    complete.insert(key, idx);
                 }
             }
         }
@@ -184,6 +224,14 @@ impl TypeStore {
                         .map(|f| Field { name: f.name, offset: f.offset, ty: resolve(f.ty) })
                         .collect(),
                 },
+                TpiRec::Union { name, size, fields, .. } => Type::Union {
+                    name,
+                    size,
+                    fields: fields
+                        .into_iter()
+                        .map(|f| Field { name: f.name, offset: f.offset, ty: resolve(f.ty) })
+                        .collect(),
+                },
                 TpiRec::Alias { .. } => continue,
             };
             store.set(id, ty);
@@ -192,14 +240,19 @@ impl TypeStore {
     }
 }
 
-fn canonical(tpi: &TpiGraph, complete: &HashMap<String, u32>, mut idx: u32) -> u32 {
+fn canonical(tpi: &TpiGraph, complete: &HashMap<(bool, String), u32>, mut idx: u32) -> u32 {
     for _ in 0..32 {
         match tpi.get(idx) {
             Some(TpiRec::Alias { underlying }) => idx = *underlying,
-            Some(TpiRec::Struct { name, forward: true, .. }) => match complete.get(name) {
-                Some(&c) if c != idx => idx = c,
-                _ => break,
-            },
+            Some(
+                rec @ (TpiRec::Struct { name, forward: true, .. }
+                | TpiRec::Union { name, forward: true, .. }),
+            ) if !anonymous_name(name) => {
+                match complete.get(&(matches!(rec, TpiRec::Union { .. }), name.clone())) {
+                    Some(&c) if c != idx => idx = c,
+                    _ => break,
+                }
+            }
             _ => break,
         }
     }
@@ -209,7 +262,7 @@ fn canonical(tpi: &TpiGraph, complete: &HashMap<String, u32>, mut idx: u32) -> u
 fn resolve_id(
     ti: u32,
     tpi: &TpiGraph,
-    complete: &HashMap<String, u32>,
+    complete: &HashMap<(bool, String), u32>,
     map: &mut HashMap<u32, TypeId>,
     store: &mut TypeStore,
 ) -> TypeId {
@@ -235,11 +288,18 @@ fn tpi_size(tpi: &TpiGraph, idx: u32) -> Option<u32> {
             | TpiRec::Unknown { size }
             | TpiRec::Ptr { size, .. } => return Some(u32::from(*size)),
             TpiRec::Void => return Some(0),
-            TpiRec::Struct { size, .. } | TpiRec::Array { byte_len: size, .. } => {
+            TpiRec::Struct { size, .. }
+            | TpiRec::Union { size, .. }
+            | TpiRec::Array { byte_len: size, .. } => {
                 return Some(*size);
             }
             TpiRec::Alias { underlying } => idx = *underlying,
         }
     }
     None
+}
+
+/// Anonymous placeholders are not nominal type identities and must not merge.
+fn anonymous_name(name: &str) -> bool {
+    name.is_empty() || name.starts_with("<unnamed") || name.starts_with("<anonymous")
 }

@@ -35,8 +35,10 @@ pub enum TpiRec {
     Float { size: u16 },
     /// Указатель на `pointee` (индекс TPI).
     Ptr { pointee: u32, size: u16 },
-    /// Структура или union. `forward` — неполное определение (size 0, полей нет).
+    /// Структура. `forward` — неполное определение (size 0, полей нет).
     Struct { name: String, size: u32, fields: Vec<TpiField>, forward: bool },
+    /// Union keeps overlapping member identity independently of structures.
+    Union { name: String, size: u32, fields: Vec<TpiField>, forward: bool },
     /// Массив: `byte_len` — размер в байтах, как в PDB, не число элементов.
     Array { elem: u32, byte_len: u32 },
     /// `const`/`volatile`/typedef/enum/bitfield — смотреть `underlying`.
@@ -125,7 +127,9 @@ fn push_refs(rec: &TpiRec, out: &mut Vec<u32>) {
         TpiRec::Ptr { pointee, .. } => out.push(*pointee),
         TpiRec::Array { elem, .. } => out.push(*elem),
         TpiRec::Alias { underlying } => out.push(*underlying),
-        TpiRec::Struct { fields, .. } => out.extend(fields.iter().map(|f| f.ty)),
+        TpiRec::Struct { fields, .. } | TpiRec::Union { fields, .. } => {
+            out.extend(fields.iter().map(|f| f.ty))
+        }
         TpiRec::Void | TpiRec::Int { .. } | TpiRec::Float { .. } | TpiRec::Unknown { .. } => {}
     }
 }
@@ -159,7 +163,7 @@ fn rec_from_data(idx: u32, data: TypeData<'_>, finder: &TypeFinder<'_>, ptr_widt
         TypeData::Union(u) => {
             let forward = u.properties.forward_reference();
             let fields = if forward { Vec::new() } else { collect_fields(finder, u.fields) };
-            TpiRec::Struct {
+            TpiRec::Union {
                 name: u.name.to_string().into_owned(),
                 size: if forward { 0 } else { trunc_u32(u.size) },
                 fields,

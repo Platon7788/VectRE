@@ -187,7 +187,7 @@ pub(crate) fn scan_code(
 /// Скан [`scan_code`] с адреса `from`: каждую находку отдаёт `visit`
 /// (`Break` — хватит). `stop` спрашивается перед каждой страницей;
 /// `true` в ответе — скан прерван им.
-fn scan_code_from(
+pub(crate) fn scan_code_from(
     db: &dyn Db,
     img: ImageInput,
     n: usize,

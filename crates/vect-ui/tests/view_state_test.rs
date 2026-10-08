@@ -168,6 +168,7 @@ fn snap_with_spans(spans: Vec<CSpan>) -> FunctionSnapshot {
         spans,
         c_truncated: None,
         cfg: Vec::new(),
+        cfg_conditional: Default::default(),
         cfg_entry: None,
         xrefs_from: Vec::new(),
         xrefs_to: Vec::new(),
@@ -296,7 +297,7 @@ fn layered_layout_y_is_rpo_and_branch_kinds() {
         block(2, 0x1020, vec![3]),
         block(3, 0x1030, vec![]),
     ];
-    let layout = layout_cfg(&cfg, Some(0));
+    let layout = vect_ui::layout_cfg_with_conditionals(&cfg, Some(0), &[0].into());
     let node = |id: u32| layout.nodes.iter().find(|n| n.id == id).expect("node");
     assert_eq!(node(0).y, 0);
     // Binary branch: taken+fall share one layer under the parent.
@@ -325,7 +326,7 @@ fn back_edge_when_succ_rpo_leq_from_rpo() {
     let back = layout.edges.iter().find(|e| e.from == 1 && e.to == 0).expect("back-edge");
     assert_eq!(back.kind, CfgEdgeKind::Back);
     let fall = layout.edges.iter().find(|e| e.from == 1 && e.to == 2).expect("fall");
-    assert_eq!(fall.kind, CfgEdgeKind::Fall);
+    assert_eq!(fall.kind, CfgEdgeKind::Uncond);
 }
 
 #[test]

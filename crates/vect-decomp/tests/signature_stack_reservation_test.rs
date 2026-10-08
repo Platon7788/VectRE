@@ -1,0 +1,84 @@
+//! MSVC debug uses push ecx as stack allocation, not as an argument read.
+mod common;
+use common::{budget, build};
+use iced_x86::code_asm::*;
+use vect_decomp::{Abi, Convention, analyze_frame, infer_signature};
+
+fn retained(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) {
+    let ssa = build(32, |a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.push(ecx)?;
+        f(a)?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let sig = infer_signature(&ssa, &frame, &abi, &[], &[], budget());
+    assert!(sig.done, "{:?}", sig.diagnostics);
+    assert_eq!(sig.value.convention, Convention::Fastcall);
+    assert!(
+        sig.value
+            .params
+            .iter()
+            .any(|p| p.index == 0 && p.confidence == vect_decomp::Confidence::Confirmed)
+    );
+}
+
+#[test]
+fn a_reserved_value_read_before_overwrite_is_a_real_input() {
+    retained(|a| {
+        a.mov(eax, dword_ptr(ebp - 4))?;
+        a.mov(dword_ptr(ebp - 4), 7)
+    })
+}
+
+#[test]
+fn a_partial_overwrite_preserves_the_original_input() {
+    retained(|a| {
+        a.mov(byte_ptr(ebp - 4), 7)?;
+        a.mov(eax, dword_ptr(ebp - 4))
+    })
+}
+
+#[test]
+fn an_unknown_memory_alias_prevents_the_overwrite_proof() {
+    retained(|a| {
+        a.mov(eax, dword_ptr(esi))?;
+        a.mov(dword_ptr(ebp - 4), 7)?;
+        a.mov(eax, 1)
+    })
+}
+
+#[test]
+fn a_call_prevents_the_overwrite_proof() {
+    retained(|a| {
+        a.call(0x500000u64)?;
+        a.mov(dword_ptr(ebp - 4), 7)?;
+        a.mov(eax, 1)
+    })
+}
+
+#[test]
+fn overwritten_push_ecx_reserves_stack_without_a_fastcall_parameter() {
+    let ssa = build(32, |a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.push(ecx)?;
+        a.movzx(eax, byte_ptr(ebp + 8))?;
+        a.mov(dword_ptr(ebp - 4), eax)?;
+        a.mov(eax, dword_ptr(ebp - 4))?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget());
+    assert!(frame.done, "{:?}", frame.diagnostics);
+    let sig = infer_signature(&ssa, &frame.value, &abi, &[], &[], budget());
+    assert!(sig.done, "{:?}", sig.diagnostics);
+    assert_eq!(sig.value.convention, Convention::Cdecl, "{:?}", sig.value);
+    assert_eq!(sig.value.params.len(), 1);
+}

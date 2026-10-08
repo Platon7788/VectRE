@@ -38,13 +38,11 @@ pub fn import_slot_names(db: &dyn Db, img: ImageInput) -> BTreeMap<u64, String> 
 /// молчит, как молчал и раньше).
 #[salsa::tracked(returns(ref))]
 pub fn pdb_names(db: &dyn Db, img: ImageInput) -> BTreeMap<u64, String> {
-    let Some(bytes) = img.pdb(db) else {
-        return BTreeMap::new();
-    };
-    match vect_symbols::pdb_functions(bytes, img.parsed(db).base()) {
-        Ok(fns) => fns.into_iter().map(|f| (f.addr, f.name)).collect(),
-        Err(_) => BTreeMap::new(),
+    let mut out = BTreeMap::new();
+    for f in crate::pdb_function_symbols(db, img) {
+        out.entry(f.addr).or_insert_with(|| f.name.clone());
     }
+    out
 }
 
 /// Имена из карты функций rdex ([`crate::function_map`], R7 P7.2), которых
