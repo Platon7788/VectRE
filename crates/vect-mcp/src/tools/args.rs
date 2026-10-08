@@ -760,7 +760,7 @@ pub struct PerfItem {
     pub outcome: String,
     /// Строка человеку (EN).
     pub human: String,
-    /// Машинная строка `perf v=1 key=value …` (ключи — `docs/perf-log.md`).
+    /// Машинная строка `perf v=2 key=value …` (ключи — `docs/perf-log.md`).
     pub machine: String,
 }
 

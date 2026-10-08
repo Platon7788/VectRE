@@ -238,7 +238,7 @@ fn the_machine_line_of_a_completed_autoanalyze() {
     let r = walk(Outcome::Completed, 2_631, 2_631, Duration::ZERO);
     assert_eq!(
         r.machine_line_with(&build()),
-        "perf v=1 phase=autoanalyze image=kernel32.dll sha=0123456789abcdef outcome=completed \
+        "perf v=2 phase=autoanalyze image=kernel32.dll sha=0123456789abcdef outcome=completed \
          wall_ms=41200 paused_ms=0 active_ms=41200 done=2631 failed=0 cancelled=0 total=2631 \
          fn_per_s=63.9 cpu_ms=312000 cpu_scope=pool peak_private_mib=1126 ver=0.1.0 \
          build=1d743bd profile=release"
@@ -282,7 +282,7 @@ fn machine_keys_are_frozen() {
              aa_active_ms pool_cpu_ms peak_private_mib ver build profile",
         ),
     ];
-    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(SCHEMA_VERSION, 2);
     for (phase, keys) in frozen {
         let want: Vec<&str> = keys.split_whitespace().collect();
         assert_eq!(keys_of(phase), want, "{phase:?}");

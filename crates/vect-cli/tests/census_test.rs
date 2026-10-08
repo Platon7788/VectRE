@@ -95,7 +95,7 @@ fn the_stage_gate_is_zero_refusals_on_every_sample() {
 }
 
 /// LOG-1: `--perf` печатает отчёт о времени анализа в stderr — по фазе
-/// строку человеку и машинную `perf v=1` с ключами схемы, по порядку; stdout
+/// строку человеку и машинную `perf v=2` с ключами схемы, по порядку; stdout
 /// команды тот же, что без флага.
 #[test]
 fn perf_flag_prints_the_timing_report_to_stderr_and_leaves_stdout_alone() {
@@ -118,7 +118,7 @@ fn perf_flag_prints_the_timing_report_to_stderr_and_leaves_stdout_alone() {
     let (stdout, stderr) = run(true);
     assert_eq!(stdout, plain, "--perf must not touch stdout");
     assert!(!quiet.contains("perf v="), "{quiet}");
-    let machine: Vec<&str> = stderr.lines().filter(|l| l.starts_with("perf v=1 ")).collect();
+    let machine: Vec<&str> = stderr.lines().filter(|l| l.starts_with("perf v=2 ")).collect();
     let phases: Vec<&str> = machine
         .iter()
         .map(|l| l.split(' ').find_map(|w| w.strip_prefix("phase=")).expect("phase"))

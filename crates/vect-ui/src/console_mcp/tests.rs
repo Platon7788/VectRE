@@ -18,7 +18,7 @@ fn journal_with_calls() -> Arc<McpJournal> {
         write: true,
         change: Some(WriteChange::new("sub_401000", "parse_header")),
         queued: Duration::from_millis(2),
-        perf: vec!["perf v=1 rename".into()],
+        perf: vec!["perf v=2 rename".into()],
         ..record("rename", Outcome::Ok, 5)
     });
     sink.record(CallRecord {
@@ -84,7 +84,7 @@ fn details_and_autosave_lines_carry_the_error_and_the_change() {
     let d = details_text(rename, Locale::En);
     assert!(d.contains("before → after: \"sub_401000\" → \"parse_header\""), "{d}");
     assert!(d.contains("wall 5.0 ms (queue 2.0 ms)"), "{d}");
-    assert!(d.contains("perf v=1 rename"), "{d}");
+    assert!(d.contains("perf v=2 rename"), "{d}");
     let d = details_text(&s.rows[1], Locale::Ru);
     assert!(d.contains("ошибка: 0x10 is not code\tin a.exe"), "{d}");
     let line = autosave_line(&s.rows[2].rec);
