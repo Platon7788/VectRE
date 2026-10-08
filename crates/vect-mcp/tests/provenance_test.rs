@@ -177,3 +177,54 @@ async fn server_info_answers_do_you_see_the_gui_in_one_call() {
     assert!(info["limits"]["sessions_max"].as_u64().unwrap() > 0);
     assert!(info["memory"]["pressure"].is_string());
 }
+
+/// Общим токеном не назваться именем чужого ключа агента: подпись
+/// `agent:revr` (и `undo_origin` его правок) — только с секретом `revr`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_token_cannot_claim_the_name_of_an_agent_key() {
+    let dir = std::env::temp_dir().join(format!("vect-mcp-spoof-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let keys = std::sync::Arc::new(vect_mcp::credentials::Credentials::load(
+        &dir.join("credentials.json"),
+    ));
+    let secret = keys.add("revr").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = vect_mcp::router(
+        vect_mcp::VectServer::new(std::sync::Arc::new(vect_mcp::Workspace::new())),
+        vect_mcp::HttpConfig {
+            token: Some("shared".into()),
+            keys: Some(keys),
+            port,
+            ..Default::default()
+        },
+    );
+    let stop = tokio_util::sync::CancellationToken::new();
+    let _stop = stop.clone().drop_guard();
+    tokio::spawn(async move {
+        axum::serve(listener, app).with_graceful_shutdown(stop.cancelled_owned()).await.unwrap();
+    });
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let init = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": { "name": "raw", "version": "0" } }
+    });
+    let post = |bearer: &str, claim: &str| {
+        common::pooled()
+            .post(&url)
+            .header("Authorization", format!("Bearer {bearer}"))
+            .header("Accept", "application/json, text/event-stream")
+            .header("x-vectre-agent", claim)
+            .header("Content-Type", "application/json")
+            .body(init.to_string())
+            .send()
+    };
+    let spoof = post("shared", "REVR").await.unwrap();
+    assert_eq!(spoof.status(), reqwest::StatusCode::FORBIDDEN);
+    let why = spoof.text().await.unwrap();
+    assert!(why.contains("name of an agent key"), "{why}");
+    assert!(post("shared", "helper").await.unwrap().status().is_success());
+    assert!(post(&secret, "revr").await.unwrap().status().is_success());
+    let _ = std::fs::remove_dir_all(&dir);
+}

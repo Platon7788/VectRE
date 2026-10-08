@@ -38,6 +38,18 @@ pub struct Authed {
     pub claimed: Option<String>,
     /// Pid моста ([`BRIDGE_HEADER`]).
     pub bridge_pid: Option<u32>,
+    /// Имена именованных ключей агентов, которых этот запрос не предъявил
+    /// (вошёл общим токеном, ключом `default` или без двери): назваться ими
+    /// нельзя — ни заголовком (дверь отвечает `403`), ни `clientInfo`.
+    pub reserved: Vec<String>,
+}
+
+impl Authed {
+    /// `name` — имя чужого именованного ключа ([`Self::reserved`]).
+    #[must_use]
+    pub fn is_reserved(&self, name: &str) -> bool {
+        self.reserved.iter().any(|r| r.eq_ignore_ascii_case(name))
+    }
 }
 
 /// Ключ моста — не имя агента: агент за мостом называется сам.
@@ -76,12 +88,16 @@ impl Caller {
     ) -> Self {
         let key = authed.and_then(|a| a.key.clone());
         let named_key = key.as_deref().filter(|k| *k != BRIDGE_KEY && *k != DEFAULT_KEY);
-        let claimed = authed.and_then(|a| a.claimed.as_deref());
-        let client_name = client.map(|(n, _)| n).and_then(clean_name);
+        // Имя чужого именованного ключа — не подпись: его не доказали.
+        let free = |n: &String| !authed.is_some_and(|a| a.is_reserved(n));
+        let claimed = authed
+            .and_then(|a| a.claimed.as_deref())
+            .filter(|c| !authed.is_some_and(|a| a.is_reserved(c)));
+        let client_name = client.map(|(n, _)| n).and_then(clean_name).filter(free);
         let label = named_key
             .map(str::to_owned)
             .or_else(|| claimed.map(str::to_owned))
-            .or_else(|| fallback.and_then(clean_name))
+            .or_else(|| fallback.and_then(clean_name).filter(free))
             .or_else(|| client_name.clone())
             .unwrap_or_else(|| "agent".to_owned());
         let client =
@@ -139,22 +155,43 @@ mod tests {
 
     #[test]
     fn a_named_key_wins_then_the_claim_then_the_client() {
-        let key =
-            Authed { key: Some("claude-revr".into()), claimed: Some("x".into()), bridge_pid: None };
+        let key = Authed {
+            key: Some("claude-revr".into()),
+            claimed: Some("x".into()),
+            ..Authed::default()
+        };
         assert_eq!(Caller::of(Some(&key), Some(("claude-code", "2.1")), None).label, "claude-revr");
         let bridge = Authed {
             key: Some(BRIDGE_KEY.into()),
             claimed: Some("revr".into()),
             bridge_pid: Some(7),
+            ..Authed::default()
         };
         let c = Caller::of(Some(&bridge), Some(("claude-code", "2.1")), None);
         assert_eq!((c.label.as_str(), c.bridge_pid), ("revr", Some(7)));
         assert_eq!(c.client.as_deref(), Some("claude-code 2.1"));
-        let shared = Authed { key: Some(DEFAULT_KEY.into()), claimed: None, bridge_pid: None };
+        let shared = Authed { key: Some(DEFAULT_KEY.into()), ..Authed::default() };
         assert_eq!(Caller::of(Some(&shared), Some(("cursor", "")), None).label, "cursor");
         assert_eq!(Caller::of(None, None, Some("stdio-name")).label, "stdio-name");
         assert_eq!(Caller::of(None, None, None).label, "agent");
         assert_eq!(Caller::of(None, None, None).origin(), "agent:agent");
+    }
+
+    /// Общим токеном нельзя назваться именем чужого ключа: ни `clientInfo`,
+    /// ни заявкой (её дверь отвергает раньше, здесь — второй ремень).
+    #[test]
+    fn a_shared_door_cannot_take_the_name_of_an_agent_key() {
+        let shared = Authed {
+            claimed: Some("Claude-Revr".into()),
+            reserved: vec!["claude-revr".into()],
+            ..Authed::default()
+        };
+        assert!(shared.is_reserved("CLAUDE-REVR"));
+        let c = Caller::of(Some(&shared), Some(("claude-revr", "1")), Some("claude-revr"));
+        assert_eq!(c.label, "agent");
+        assert_eq!(c.origin(), "agent:agent");
+        let other = Authed { claimed: Some("helper".into()), ..shared };
+        assert_eq!(Caller::of(Some(&other), None, None).label, "helper");
     }
 
     #[test]

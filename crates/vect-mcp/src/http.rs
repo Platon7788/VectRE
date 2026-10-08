@@ -36,7 +36,7 @@ use axum::response::{IntoResponse, Response};
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 
 use crate::VectServer;
-use crate::caller::{AGENT_HEADER, Authed, BRIDGE_HEADER, BRIDGE_KEY, clean_name};
+use crate::caller::{AGENT_HEADER, Authed, BRIDGE_HEADER, BRIDGE_KEY, DEFAULT_KEY, clean_name};
 use crate::credentials::Credentials;
 use crate::sessions::{
     BoundedSessions, MAX_SESSIONS, ONE_SHOT_IDLE, REQUEST, RequestInfo, SessionBook,
@@ -159,6 +159,19 @@ fn admit(door: &Door, header: Option<&str>) -> Option<Option<String>> {
     door.keys.as_ref()?.verify(presented).map(Some)
 }
 
+/// Имена именованных ключей, которых запрос не предъявил: вошёл общим
+/// токеном, ключом `default` или без двери. Ключ моста — свой путь
+/// пользователя (его `--name` в команде, выданной GUI, может совпадать с
+/// именем ключа) — ему запретов нет, как и именованному ключу.
+fn reserved_names(door: &Door, key: Option<&str>) -> Vec<String> {
+    if key.is_some_and(|k| k != DEFAULT_KEY) {
+        return Vec::new();
+    }
+    door.keys.as_ref().map_or_else(Vec::new, |keys| {
+        keys.list().into_iter().map(|k| k.name).filter(|n| n != DEFAULT_KEY).collect()
+    })
+}
+
 async fn require_auth(State(door): State<Arc<Door>>, mut req: Request, next: Next) -> Response {
     // Заимствования запроса — в блоке: `&Request` (тело не `Sync`) через
     // `await` сделал бы будущее слоя не `Send`.
@@ -174,11 +187,24 @@ async fn require_auth(State(door): State<Arc<Door>>, mut req: Request, next: Nex
                 .into_response();
         };
         let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
-        Authed {
-            key,
+        let authed = Authed {
             claimed: text(AGENT_HEADER).as_deref().and_then(clean_name),
             bridge_pid: text(BRIDGE_HEADER).and_then(|p| p.trim().parse().ok()),
+            reserved: reserved_names(&door, key.as_deref()),
+            key,
+        };
+        // Общим токеном не назваться именем чужого ключа: подпись
+        // `agent:<имя>` и `undo_origin` его правок — только с его секретом.
+        if let Some(name) = authed.claimed.as_deref().filter(|c| authed.is_reserved(c)) {
+            return (
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{AGENT_HEADER}: {name:?} is the name of an agent key; only a request with                      that key's secret (Authorization: Bearer <secret>) may act as it — drop                      the header or pick another name"
+                ),
+            )
+                .into_response();
         }
+        authed
     };
     req.extensions_mut().insert(authed.clone());
     let refused = Arc::new(Mutex::new(None));
