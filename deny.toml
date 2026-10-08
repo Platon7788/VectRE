@@ -82,10 +82,6 @@ skip = [
     { crate = "scroll@0.12.0", reason = "pdb2 0.10.2" },
     # syn 2 — большая часть proc-macro апстрима; syn 3 — rmcp/async-trait.
     { crate = "syn@2.0.119", reason = "proc-macro crates still on syn 2" },
-    # epaint 0.36.2/harfrust 0.12 требуют прежний парсер; прямой
-    # валидатор vect-theme обновлён до актуальной skrifa 0.48.
-    { crate = "skrifa@0.44.0", reason = "epaint 0.36 font rendering; vect-theme validator uses skrifa 0.48" },
-    { crate = "read-fonts@0.41.0", reason = "skrifa 0.44 and harfrust 0.12 required by epaint 0.36" },
 ]
 wildcards = "deny"
 # Path-deps без версии у непубликуемых крейтов (свои, remu64/rdex,

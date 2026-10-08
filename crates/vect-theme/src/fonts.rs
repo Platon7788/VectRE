@@ -268,8 +268,8 @@ impl SystemFallback {
     }
 }
 
-/// Предварительная проверка SFNT/TTC актуальным skrifa. Совместимость с
-/// парсером epaint проверяется также настоящей загрузкой системных шрифтов.
+/// Whether epaint will accept `bytes` as face `index`: the same
+/// `skrifa::FontRef::from_index` its `FontFace::new` calls.
 fn is_parsable_font(bytes: &[u8], index: u32) -> bool {
     skrifa::FontRef::from_index(bytes, index).is_ok()
 }
@@ -286,10 +286,10 @@ fn windows_fonts_dir() -> PathBuf {
     root.join("Fonts")
 }
 
-/// Прочитать `path` и проверить грань `ttc_index` актуальным валидатором.
-/// Совместимость с парсером epaint проверяется тестом раскладки: повреждённый
-/// системный шрифт иначе вызывает панику в `FontFace::new` при старте.
-/// `None` — файл отсутствует или не является допустимым шрифтом.
+/// Read `path` and check face `ttc_index` with the parser epaint uses
+/// (THM-1): epaint's `FontFace::new` **panics** on a file it cannot parse,
+/// so one truncated or replaced system font would otherwise crash the app.
+/// `None` — no such file, or not a font.
 fn read_font(path: &Path, ttc_index: u32) -> Option<FontData> {
     let bytes = std::fs::read(path).ok()?;
     if !is_parsable_font(&bytes, ttc_index) {
@@ -555,9 +555,10 @@ mod tests {
         }
     }
 
-    /// Предварительный валидатор и renderer используют разные версии
-    /// skrifa. Каждый принятый кандидат проходит настоящий layout epaint:
-    /// отдельное семейство содержит только его, без встроенного fallback.
+    /// Валидатор и epaint — один и тот же skrifa (THM-1, версия в
+    /// `Cargo.toml` закреплена за epaint); тест дополнительно проводит
+    /// каждого принятого кандидата через настоящий layout epaint: отдельное
+    /// семейство содержит только его, без встроенного fallback.
     #[test]
     fn accepted_fonts_layout_as_the_only_face_in_the_renderer() {
         let mut candidates = vec![
