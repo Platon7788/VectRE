@@ -12,7 +12,7 @@ same queries, same names, same overlay — so an agent and an operator work
 against exactly the same project state.
 
 Status: **v0.1.0, active development.** The workspace compiles clean and its
-gate suites are green on Windows 11; stable Rust 1.99.0 is pinned. See "Testing" for
+gate suites are green on Windows 11 with stable Rust (MSRV 1.99). See "Testing" for
 the invariants each stage protects.
 
 ## Highlights
@@ -53,7 +53,7 @@ the invariants each stage protects.
 
 - Windows 10 / 11 with a DirectX 12 compatible GPU for the GUI; the current
   shell selects the wgpu DX12 backend
-- Rust **1.99.0** with the 2024 edition (rust-toolchain pinned in
+- Rust **1.99+** (stable channel, MSRV 1.99) with the 2024 edition (channel set in
   `rust-toolchain.toml`)
 - On Windows, MSVC toolchain (`link.exe`) — needed for the shell and for
   running the `oracle3_gate` suite that uses `cl.exe` when available

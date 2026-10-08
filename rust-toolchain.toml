@@ -1,5 +1,15 @@
-# VectRE: воспроизводимая сборка на стабильном Rust 1.99.0.
+# VectRE toolchain: `stable`, the same channel as `../remu64`.
+#
+# VectRE builds remu64/rdex by path and will eventually absorb them, so both
+# trees must build with the one installed toolchain. remu64 chose `stable`
+# deliberately (see its rust-toolchain.toml); an exact pin here would build
+# remu64 with an older compiler as soon as stable moves, and the first time
+# remu64 raised its MSRV this workspace would stop building.
+#
+# The MSRV is `rust-version` in Cargo.toml (1.99 — the same floor as remu64)
+# and moves only when remu64's does. Cost of `stable`: a new release can bring
+# clippy lints that turn `cargo xtask check` red without a change here.
 [toolchain]
-channel    = "1.99.0"
+channel    = "stable"
 profile    = "default"
 components = ["rustfmt", "clippy"]
