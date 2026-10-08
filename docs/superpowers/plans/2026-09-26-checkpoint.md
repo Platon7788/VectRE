@@ -1,8 +1,8 @@
 # Чекпоинт 2026-09-26 — где мы, что в дереве, что дальше
 
-## Дополнение 2026-10-08 — NxT quality, передача на ревью
+## Дополнение 2026-10-08 — стадия качества C другого агента (разбор — INT-1 в конце файла)
 
-Текущие замечания — [feeback_data.md](../../../feeback_data.md), последняя
+Замечания автора стадии — [feeback_data.md](../../../feeback_data.md), последняя
 передача — [AppendStr/X_GetPeb/hde64s](../../handoff/2026-10-08-c-quality-closure.md).
 C-02/C-03/C-04/C-05 исправлены в проверенных x86/x64 slices; C-01 undefined
 reads и новый C-08 callee context открыты. C-07 имеет explicit refusal,
@@ -12,17 +12,10 @@ C-06/client catalog требуют fresh repro. Старый
 Финальный serial C witness:16 646 comparisons/0 divergence; GUI-host5 PASS,
 CLI/MCP183 PASS. Это не native renderer/real WOW64/full ABI/HDE algorithm proof.
 
-Текущие проверенные изменения — незакоммиченное дерево `stage-mcp-1` на
-`89c313c`; сведения о старых ветках/HEAD ниже относятся к своим датам.
-Предыдущая передача: [NxT quality: код и проверки](../../handoff/2026-10-08-nxt-quality.md).
-PDB identity/names/seeds/cache, MCP active/idle/admission/cancellation cleanup,
-C value/control и shared-switch copy bounds, search paging и TZCNT/LZCNT
-исправлены в проверенных областях. Strict fast suite, профильные gates,
-fmt/clippy/docs и release smoke проходят; fresh visual GUI не запускался.
-`openspec/changes/nxt-quality-20261008` и большие квитанции локальные,
-исключены из Git; handoff выше содержит доступную для Git сводку и команды.
-Следующий агент начинает со сверки handoff/current diff и независимых controls.
-MCP-2/SCR/CAS/SIG/STR/CS/CLS этим этапом не закрыты; merge/push не выполнялись.
+Стадия качества C другого агента (2026-10-08) влита в ветку
+`stage-nxt-quality` коммитом `cb2a2180` и разобрана интеграцией — раздел
+«INT-1 — интеграция трёх слоёв» в конце файла; сведения о старых ветках/HEAD
+ниже относятся к своим датам.
 
 Ветка `stage-quality-hardening`, HEAD `f83520e`, 157 коммитов сверх
 `master`, ничего не запушено. Правило владельца: **агенты строго по
