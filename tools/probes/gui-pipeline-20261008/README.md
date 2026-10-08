@@ -17,6 +17,12 @@ Defaults identify the exact reborn/lu4 paths used in the report. The specialized
 helper/layout/chain witnesses include case addresses specific to these images;
 do not reuse their addresses or expected source semantics on other DLLs.
 
+The defaults are the owner's machine (`D:\GitHub\VsProjects\…`); on another
+machine set `VECTRE_PROBE_X86`, `VECTRE_PROBE_X64` and, for `layout_review.py`,
+`VECTRE_PROBE_HDE64_H` (xhook `hde64.h`). `VECTRE_PROBE_REPO` defaults to the
+repository that contains this folder. The input DLLs, PDBs and header are not
+in the repository, and no repository gate depends on these runners.
+
 ```powershell
 cd D:\GitHub\Rust_Projects\VectRE\tools\probes\gui-pipeline-20261008
 $env:VECTRE_PROBE_OUT = 'D:\GitHub\Rust_Projects\VectRE\target\probe-repeat-20261008'

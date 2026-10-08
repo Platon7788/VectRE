@@ -375,7 +375,8 @@ def hde_layout(w):
     body = '\nuint64_t sub_401000(uint64_t a0) {\n TYPE *p = (TYPE *)a0;\n' \
            'uint64_t *out = (uint64_t *)(a0 + 0x100);\n' + writes + '\nreturn sizeof(*p);\n}\n'
     generated = prefix + body.replace('TYPE', 'struct hde64s')
-    header = Path(r'D:\GitHub\VsProjects\xhook\src\hde\hde64.h')
+    header = Path(os.environ.get('VECTRE_PROBE_HDE64_H',
+                                 r'D:\GitHub\VsProjects\xhook\src\hde\hde64.h'))
     w.controls.append({'name': 'hde source-header identity', 'path': str(header),
                        'sha256': sha(header), 'pstdint_sha256': sha(header.with_name('pstdint.h'))})
     reference = f'#include "{header.as_posix()}"\n' + body.replace('TYPE', 'hde64s')

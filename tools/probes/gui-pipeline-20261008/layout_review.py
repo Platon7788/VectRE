@@ -1,8 +1,10 @@
 """Independent Clang sizeof/offset diagnostics of PDB/source and printed layout.
 Identifier/declaration-order repairs isolate layout ONLY; not an accepted C fix.
 """
+import os
 import re
 import subprocess
+from pathlib import Path
 from common import ROOT,load,save
 
 out=ROOT/'layout';out.mkdir(exist_ok=True)
@@ -15,7 +17,8 @@ assert len(extras)==2
 disp,imm=extras
 main=main.replace('struct <unnamed-tag> imm','struct printed_imm imm').replace('struct <unnamed-tag> disp','struct printed_disp disp')
 variant='#include <stdint.h>\n#include <stddef.h>\n'+f'struct printed_imm {{{imm}\n}};\nstruct printed_disp {{{disp}\n}};\nstruct printed_hde64s {{{main}\n}};\n'
-reference='#include <stddef.h>\n#include "D:/GitHub/VsProjects/xhook/src/hde/hde64.h"\n'
+hde64_h=Path(os.environ.get('VECTRE_PROBE_HDE64_H','D:/GitHub/VsProjects/xhook/src/hde/hde64.h')).as_posix()
+reference='#include <stddef.h>\n#include "'+hde64_h+'"\n'
 receipts=[]
 for name,code,ty in [('reference',reference,'hde64s'),('printed_names_order_only',variant,'struct printed_hde64s')]:
     code+=f'_Static_assert(sizeof({ty})==37,"PDB/source size 37");\n_Static_assert(offsetof({ty},imm)==21,"PDB/source imm at 21");\n_Static_assert(offsetof({ty},disp)==29,"PDB/source disp at 29");\n_Static_assert(offsetof({ty},flags)==33,"PDB/source flags at 33");\n'

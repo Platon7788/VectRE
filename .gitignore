@@ -58,3 +58,7 @@ workspace_test_output.txt
 /.zed/
 # openspec — рабочие контракты xflow-change, той же природы, что /.superpowers/ и /.xflow/
 /openspec/
+
+# Python bytecode of the probe runners in tools/ — not a deliverable.
+__pycache__/
+*.pyc

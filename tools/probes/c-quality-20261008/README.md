@@ -5,8 +5,17 @@ Requires Python pefile/unicorn, Clang/lld-link, prepared MSVC corpus and the own
 exact reborn/lu4 images, matching PDBs and hde64 header. Compiles generated C and
 emulates it; never loads target code natively.
 
+**Inputs on another machine (INT-1).** The paths below are the owner's machine.
+The runners read the inputs from environment variables and fall back to those
+paths: `VECTRE_PROBE_X64` (lu4.dll), `VECTRE_PROBE_X86` (reborn_base.dll),
+`VECTRE_PROBE_HDE64_H` (xhook `hde64.h`, `pstdint.h` beside it). The images,
+PDBs and header are not in the repository. `--previous` names an earlier capture
+of `../gui-pipeline-20261008` (the owner keeps one under the Git-ignored
+`openspec/`); without one, run that capture first into a directory of your own.
+Nothing in the repository's gates depends on these runners or on `openspec/`.
+
 ```powershell
-cd D:\GitHub\Rust_Projects\VectRE
+cd <repo root>
 $env:VECTRE_C_QUALITY_ARTIFACTS = 'D:\GitHub\Rust_Projects\VectRE\target\c-quality-repeat'
 $env:TEMP = "$env:VECTRE_C_QUALITY_ARTIFACTS\tmp"
 $env:TMP = $env:TEMP
