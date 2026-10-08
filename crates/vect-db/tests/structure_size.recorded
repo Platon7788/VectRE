@@ -1,7 +1,23 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
-# Reviewed 2026-10-08: pure C zero identities shrink 164/286 rows; goto/copied unchanged; c-quality-closure-20261008/structure-ratchet-review.json.
+# Net change vs master f439b0a9 (layer cb2a2180, reviewed INT-1 2026-10-09), sums goto/copied/bytes:
+#   lua-x64-O2 164->170 / 7548->7142 / 1644891->1600708; lua-x64-Od 86->88 / 5372->5159 / 2242687->2195222;
+#   lua-x86-O2 216->219 / 9055->8854 / 2878137->2692303; lua-x86-Od 113->113 / 6793->6761 / 3213664->2966746.
+# Causes: (a) switch_emit: shared switch tails pay the copy budget (copy_switch_exit/may_copy); an over-budget
+#   function-exiting tail becomes a goto. (b) cmp_switch_safety::is_disjoint refuses a comparison switch whose
+#   arm re-enters the dispatch chain. (c) vect-analysis ssa_build/control: a mid-block conditional branch (REP
+#   guard) splits the block, so `rep stos/movs` is a real guard+body loop with a visible exit.
+# New rows (growth hidden as rows): lua-x64-O2 luaK_indexed copied 63->68 (b): the `t->k == VUPVAL` test and the
+#   9/10 dispatch are no longer one switch; the dispatch switch keeps its own default (+2 copies of the 1-stmt
+#   default, +2 of the 2-stmt join, -1 dispatch read) at its 3 entries; master folded that default into the outer switch, so on
+#   re-entry a value other than 9/10 left the inner switch and ran the VINDEXUP tail in C.
+#   lua-x64-Od luaT_objtypename goto 0->1 (b): `(table && mt) || (udata && mt2)` was a switch on tt whose 69-arm
+#   re-entered the 71 test; now an if, and the mt==NULL edge into the 71 test (>16 stmts, SMALL_TAIL_STMTS) is a goto.
+# loadProtos x86-O2 goto 2->3, bytes 8386->8829 (c): `rep stosd` at 0x4240cc; master printed it as while(1) with no
+#   exit and dropped block 0x4240ce (the remainder test); now that path exists and enters the zeroing loop (a loop
+#   header, never copied) by goto, as does the v178>=v147 path.
+# VECTRE_STRUCTURE_RECORD=1 rewrites this file without these lines; the commit message keeps them.
 lua-x64-O2.exe	*	170	7142	1600708	
 lua-x64-O2.exe	adjustlocalvars	1	5	2143	BuilderLimit
 lua-x64-O2.exe	arith	2	0	4766	BuilderLimit
