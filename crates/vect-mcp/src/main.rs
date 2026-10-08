@@ -161,7 +161,15 @@ async fn serve_with(cli: Cli) -> anyhow::Result<()> {
     }
     // MCP-1: ключи агентов из `credentials.json` — те же между запусками;
     // `--token` добавляет общий токен, `--no-token` открывает дверь явно.
-    let keys = if cli.no_token { None } else { vect_mcp::credentials::Credentials::load_default() };
+    // Битый файл — отказ стартовать с его именем, а не «ключей нет» и новый
+    // `default` поверх ключей пользователя.
+    let keys = if cli.no_token {
+        None
+    } else {
+        vect_mcp::credentials::default_path()
+            .map(|p| vect_mcp::credentials::Credentials::try_load(&p))
+            .transpose()?
+    };
     let keys = keys.map(Arc::new);
     let mut first_secret = None;
     if let Some(k) = &keys
@@ -254,8 +262,12 @@ async fn keys_and_check(cli: &Cli) -> Option<anyhow::Result<()>> {
     if !wants_keys {
         return None;
     }
-    let Some(keys) = vect_mcp::credentials::Credentials::load_default() else {
+    let Some(path) = vect_mcp::credentials::default_path() else {
         return Some(Err(anyhow::anyhow!("no %LOCALAPPDATA% to keep credentials.json in")));
+    };
+    let keys = match vect_mcp::credentials::Credentials::try_load(&path) {
+        Ok(k) => k,
+        Err(e) => return Some(Err(e.into())),
     };
     let done = (|| -> anyhow::Result<()> {
         if let Some(name) = &cli.add_key {
