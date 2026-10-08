@@ -24,8 +24,8 @@
 //!
 //! Чего страж не трогает никогда: ничего вне `<repo>/target` (другой
 //! `CARGO_TARGET_DIR` — только проверка порогов, без чистки), каталоги
-//! `build/`, `.fingerprint/`, исполняемые юниты `deps` со всеми спутниками,
-//! поднятые в корень профиля бинарники и
+//! `build/`, `.fingerprint/`, исполняемые юниты `deps` моложе
+//! [`EXE_RETAIN_WINDOW`] со всеми спутниками, поднятые в корень профиля бинарники и
 //! профиль, чью блокировку сборки держит другой `cargo` (см. [`sweep`]).
 //!
 //! Почему «вытесненный» — по времени, а не по точному графу: имя артефакта
@@ -36,10 +36,12 @@
 //! команда ещё собирает старую конфигурацию (например, `-p` с другим
 //! объединением фич). Точного списка живых юнитов cargo на stable не даёт
 //! (`--unit-graph` — nightly), время доступа NTFS ненадёжно. Поэтому
-//! удаляются только не-новейшие хэши неисполняемых групп, от старых к новым
-//! и лишь до возврата выше порога. Исполняемые юниты сохраняются даже при
-//! свободной блокировке: `cargo test` освобождает её после сборки, до конца
-//! очереди тестов, и удалённый exe уже не будет пересобран этой командой.
+//! удаляются только не-новейшие хэши, от старых к новым и лишь до возврата
+//! выше порога. Исполняемые юниты моложе [`EXE_RETAIN_WINDOW`] (6 ч)
+//! сохраняются даже при свободной блокировке: `cargo test` освобождает её
+//! после сборки, до конца очереди тестов, и удалённый exe уже не будет
+//! пересобран этой командой; старше окна — вытесняются, иначе удержание
+//! держало бы `target` выше потолка бессрочно.
 //!
 //! `CARGO_INCREMENTAL=0` для ворот не ставится: ворота — release, где
 //! инкрементальная сборка и так выключена (`target/release/incremental` после
@@ -53,7 +55,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::bail;
 
@@ -68,6 +70,10 @@ const SOFT_DEFAULT_GB: u64 = 25;
 const HARD_DEFAULT_GB: u64 = 8;
 const CAP_DEFAULT_GB: u64 = 40;
 const GB: u64 = 1 << 30;
+/// Вытесненный исполняемый юнит моложе этого окна не удаляется: его может
+/// ещё запустить очередь тестов другого `cargo test`, отпустившего
+/// блокировку сборки. Старше — удаляется, как неисполняемый.
+const EXE_RETAIN_WINDOW: Duration = Duration::from_secs(6 * 3600);
 
 /// Где свободное место относительно порогов.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,6 +371,7 @@ pub fn sweep(target: &Path, incremental: bool, mut enough: impl FnMut(u64) -> bo
     }
 
     let mut units: Vec<(PathBuf, Unit)> = Vec::new();
+    let now = SystemTime::now();
     for prof in &profiles {
         let deps = prof.join("deps");
         for unit in superseded(&dep_files(&deps)) {
@@ -372,7 +379,12 @@ pub fn sweep(target: &Path, incremental: bool, mut enough: impl FnMut(u64) -> bo
             let executable = unit.files.iter().any(|name| {
                 parse_dep_name(name).is_some_and(|(_, _, ext)| ext == ".exe" || ext.is_empty())
             });
-            if executable {
+            // Очередь тестов чужого `cargo test` живёт часы, не дни: старше
+            // окна исполняемый юнит вытесняется, как любой другой, — иначе
+            // удержание держало бы target выше потолка бессрочно (INT-1).
+            let recent = now.duration_since(unit.mtime).is_ok_and(|age| age < EXE_RETAIN_WINDOW)
+                || unit.mtime > now;
+            if executable && recent {
                 swept.retained_executables += 1;
             } else {
                 units.push((deps.clone(), unit));
@@ -830,6 +842,8 @@ mod tests {
         let lock = fs::File::create(profile.join(".cargo-lock")).unwrap();
         lock.lock().unwrap();
         lock.unlock().unwrap(); // Cargo releases this before executing its test queue.
+        // Час назад — внутри окна удержания; сутки назад — за ним.
+        let queued_at = SystemTime::now() - Duration::from_secs(3600);
         let old = SystemTime::now() - Duration::from_secs(86_400);
         let put = |name: &str, time: SystemTime| {
             let path = deps.join(name);
@@ -845,8 +859,10 @@ mod tests {
             "unix_queue-0000000000000001.d",
         ];
         for name in queued {
-            put(name, old);
+            put(name, queued_at);
         }
+        put("stale-0000000000000001.exe", old);
+        put("stale-0000000000000002.exe", SystemTime::now());
         for name in [
             "queued-0000000000000002.exe",
             "libqueued-0000000000000002.rlib",
@@ -862,6 +878,11 @@ mod tests {
         for name in queued {
             assert!(deps.join(name).is_file(), "queued executable unit was removed: {name}");
         }
+        assert!(
+            !deps.join("stale-0000000000000001.exe").exists(),
+            "a superseded executable past the retention window is swept"
+        );
+        assert!(deps.join("stale-0000000000000002.exe").is_file());
         assert!(!deps.join("libreplaceable-0000000000000001.rlib").exists());
         assert!(deps.join("libreplaceable-0000000000000002.rlib").is_file());
         let resolved_base = fs::canonicalize(&base).unwrap();
