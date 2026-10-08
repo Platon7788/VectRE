@@ -527,13 +527,27 @@ impl Default for CPane {
 impl CPane {
     /// Сброс до ветвей Loading/Failed: прежний editor не должен владеть
     /// скрытым фокусом/документом, пока другая функция ещё вычисляется.
+    ///
+    /// Пользовательское состояние панели — маркеры, закладки (по адресам)
+    /// и история переходов (якорь — адрес) — переживает смену функции, как
+    /// до 89c313c0: `reset_document` сбрасывает всё, поэтому оно
+    /// переносится мимо сброса. Курсор, выделение, редактор и всплывающие
+    /// окна (перекрёстки, переход, маркер) принадлежат строкам прежнего
+    /// текста — они закрываются.
     fn prepare_document(&mut self, image_id: u64, rva: Option<u64>) -> egui_listing::ListingEvents {
         let mut events = egui_listing::ListingEvents::default();
         if self.document == Some((image_id, rva)) {
             return events;
         }
         self.document = Some((image_id, rva));
-        if let Some(draft) = self.state.reset_document() {
+        let history = std::mem::take(&mut self.state.history);
+        let bookmarks = std::mem::take(&mut self.state.bookmarks);
+        let marks = std::mem::take(&mut self.state.marks);
+        let draft = self.state.reset_document();
+        self.state.history = history;
+        self.state.bookmarks = bookmarks;
+        self.state.marks = marks;
+        if let Some(draft) = draft {
             events.edit_interrupted = Some(egui_listing::EditInterrupted {
                 draft,
                 reason: egui_listing::EditInterruptionReason::IdentityChanged,

@@ -241,3 +241,26 @@ fn refreshed_snapshot_of_the_same_c_function_keeps_document_state() {
     assert_eq!(pane.state.font_size, Some(17.0));
     assert!(!pane.state.hide_addr);
 }
+
+#[test]
+fn switching_c_function_keeps_marks_bookmarks_and_history() {
+    let mut view = lifecycle_view();
+    let rig = egui_test_rig::Rig::new([800.0, 600.0]);
+    let mut pane = CPane::default();
+    lifecycle_frame(&rig, &view, &mut pane);
+    let mark = egui_listing::Mark { color: egui::Color32::RED, label: "seen".into() };
+    pane.state.marks.set(0x1010, mark.clone());
+    assert!(pane.state.bookmarks.toggle(0x1020, "loop"));
+    pane.state.history.push(egui_listing::Anchor { address: 0x1005, viewport_offset: 3 });
+    pane.state.bookmark_popup = true;
+    pane.state.selection.replace_ranges(std::iter::once(1..2));
+    assert!(view.select_function(0x1000));
+    let (events, _) = lifecycle_frame(&rig, &view, &mut pane);
+    assert!(events.is_none(), "без редактора смена функции событий не даёт");
+    assert_eq!(pane.state.marks.get(0x1010), Some(&mark), "маркер по адресу пережил смену");
+    assert!(pane.state.bookmarks.contains(0x1020), "закладка пережила смену");
+    assert_eq!(pane.state.history.len(), 1, "история переходов пережила смену");
+    assert!(pane.state.history.can_back());
+    assert!(!pane.state.bookmark_popup, "всплывающие окна прежнего текста закрыты");
+    assert!(pane.state.selection.is_empty(), "выделение строк прежнего текста снято");
+}
