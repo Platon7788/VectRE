@@ -219,11 +219,20 @@ fn ida_names_gate() {
     let recorded = dir.join("recorded-names.txt");
     let text = rows.join("\n") + "\n";
     if std::env::var_os("VECTRE_IDA_PARITY_RECORD").is_some() {
-        std::fs::write(
-            &recorded,
-            format!("# ida_names_gate (vect-ui): binary\tmetric\tvalue\n{text}"),
-        )
-        .expect("write recorded-names.txt");
+        // Шапка из комментариев (почему сдвинулись числа) переживает
+        // перезапись; нет файла — одна строка формата.
+        let header: String = std::fs::read_to_string(&recorded)
+            .unwrap_or_default()
+            .lines()
+            .take_while(|l| l.starts_with('#'))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let header = if header.is_empty() {
+            "# ida_names_gate (vect-ui): binary\tmetric\tvalue\n".to_owned()
+        } else {
+            header
+        };
+        std::fs::write(&recorded, format!("{header}{text}")).expect("write recorded-names.txt");
         return;
     }
     let old = std::fs::read_to_string(&recorded).expect("recorded-names.txt");
