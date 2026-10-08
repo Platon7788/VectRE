@@ -856,4 +856,34 @@ keys! {
         "пользовательские функции образа не прочитаны из проекта",
         "the image's user functions could not be read from the project",
     ),
+    /// Окно черновиков прерванных редакторов листинга и C.
+    RecoveryTitle => ("Сохранённый черновик", "Recovered draft"),
+    RecoveryWhere => ("Образ {image} · {pane}", "Image {image} · {pane}"),
+    RecoverySavedDrafts => ("Сохранено черновиков: {count}", "Saved drafts: {count}"),
+    RecoveryAddress => ("Адрес: {addr}", "Address: {addr}"),
+    RecoveryNotApplied => (
+        "Текст не применён. Копирование сохраняет черновик целиком.",
+        "Text has not been applied. Copy preserves the entire draft.",
+    ),
+    RecoveryCopy => ("Копировать черновик", "Copy draft"),
+    RecoveryApply => ("Применить", "Apply"),
+    RecoveryApplyDisabled => (
+        "Образ, права или исходный текст изменились; скопируйте черновик.",
+        "Image, permission or original text changed; copy the draft instead.",
+    ),
+    RecoveryDiscard => ("Удалить черновик", "Discard draft"),
+    RecoveryNext => ("Следующий", "Next"),
+    RecoveryWhyTargetMissing => ("Исходная строка исчезла", "Original row is missing"),
+    RecoveryWhyIdentityChanged => ("Документ или строка изменились", "Document or row changed"),
+    RecoveryWhyTextConflict => ("Исходный текст изменился", "Original text changed"),
+    RecoveryWhyPermissionDenied => ("Правка больше не разрешена", "Editing is no longer allowed"),
+    RecoveryWhyAmbiguousTarget => ("Исходная строка неоднозначна", "Original row is ambiguous"),
+    RecoveryWhyOffscreen =>
+        ("Редактор вышел за видимую область", "Editor moved outside the visible area"),
+    RecoveryWhyDataChanged => ("Данные изменились во время кадра", "Data changed during the frame"),
+    RecoveryWhyMissingOrigin => ("Исходная сессия не найдена", "Editing session is missing"),
+    ConfirmExitDrafts => (
+        "Неприменённые черновики будут потеряны при выходе. Отмените выход, чтобы скопировать или применить их.",
+        "Unapplied drafts will be lost on exit. Cancel to copy or apply them.",
+    ),
 }

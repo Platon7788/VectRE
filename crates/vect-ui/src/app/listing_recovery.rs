@@ -6,42 +6,19 @@ use std::path::PathBuf;
 use egui_listing::{EditInterrupted, EditableRole, ListingEvents, SymbolRename};
 
 use super::App;
+use crate::i18n::Key;
 
-fn text(locale: crate::i18n::Locale, ru: &'static str, en: &'static str) -> &'static str {
-    match locale {
-        crate::i18n::Locale::Ru => ru,
-        crate::i18n::Locale::En => en,
-    }
-}
-
-fn reason_text(
-    locale: crate::i18n::Locale,
-    reason: egui_listing::EditInterruptionReason,
-) -> &'static str {
+fn reason_key(reason: egui_listing::EditInterruptionReason) -> Key {
     use egui_listing::EditInterruptionReason::*;
     match reason {
-        TargetMissing => text(locale, "Исходная строка исчезла", "Original row is missing"),
-        IdentityChanged => {
-            text(locale, "Документ или строка изменились", "Document or row changed")
-        }
-        TextConflict => text(locale, "Исходный текст изменился", "Original text changed"),
-        PermissionDenied => {
-            text(locale, "Редактирование больше не разрешено", "Editing is no longer allowed")
-        }
-        AmbiguousTarget => {
-            text(locale, "Исходная строка неоднозначна", "Original row is ambiguous")
-        }
-        Offscreen => text(
-            locale,
-            "Редактор вышел за видимую область",
-            "Editor moved outside the visible area",
-        ),
-        DataChanged => {
-            text(locale, "Данные изменились во время кадра", "Data changed during the frame")
-        }
-        MissingOrigin => {
-            text(locale, "Исходная сессия не найдена", "Original editing session is missing")
-        }
+        TargetMissing => Key::RecoveryWhyTargetMissing,
+        IdentityChanged => Key::RecoveryWhyIdentityChanged,
+        TextConflict => Key::RecoveryWhyTextConflict,
+        PermissionDenied => Key::RecoveryWhyPermissionDenied,
+        AmbiguousTarget => Key::RecoveryWhyAmbiguousTarget,
+        Offscreen => Key::RecoveryWhyOffscreen,
+        DataChanged => Key::RecoveryWhyDataChanged,
+        MissingOrigin => Key::RecoveryWhyMissingOrigin,
     }
 }
 
@@ -206,25 +183,32 @@ impl App {
         let allowed = self.recovered_target_is_current(item);
         let locale = self.locale();
         let mut action = None;
-        egui::Window::new(text(locale, "Сохранённый черновик", "Recovered draft"))
+        egui::Window::new(locale.t(Key::RecoveryTitle))
             .id(egui::Id::new("listing-recovery"))
             .default_width(460.0)
             .resizable(true)
             .show(ctx, |ui| {
                 let pane = match item.pane {
-                    RecoveryPane::Listing => text(locale, "Листинг", "Listing"),
+                    RecoveryPane::Listing => locale.t(Key::PaneListing),
                     RecoveryPane::C => "C",
                 };
-                ui.label(format!("{} {} · {pane}", text(locale, "Образ", "Image"), item.image_id));
-                ui.label(reason_text(locale, item.interrupted.reason));
-                ui.label(format!(
-                    "{}: {}",
-                    text(locale, "Сохранено черновиков", "Saved drafts"),
-                    self.listing_recovery.items.len()
-                ));
+                ui.label(
+                    locale
+                        .t(Key::RecoveryWhere)
+                        .replace("{image}", &item.image_id.to_string())
+                        .replace("{pane}", pane),
+                );
+                ui.label(locale.t(reason_key(item.interrupted.reason)));
+                ui.label(
+                    locale
+                        .t(Key::RecoverySavedDrafts)
+                        .replace("{count}", &self.listing_recovery.items.len().to_string()),
+                );
                 let draft = &item.interrupted.draft;
                 if let Some(address) = draft.address {
-                    ui.label(format!("{}: {address:#x}", text(locale, "Адрес", "Address")));
+                    ui.label(
+                        locale.t(Key::RecoveryAddress).replace("{addr}", &format!("{address:#x}")),
+                    );
                 }
                 let mut chars = draft.buffer.chars();
                 let mut preview: String = chars
@@ -236,33 +220,23 @@ impl App {
                     preview.push('…');
                 }
                 ui.label(preview);
-                ui.label(text(
-                    locale,
-                    "Текст не применён. Копирование сохраняет черновик целиком.",
-                    "Text has not been applied. Copy preserves the entire draft.",
-                ));
+                ui.label(locale.t(Key::RecoveryNotApplied));
                 ui.horizontal(|ui| {
-                    if ui.button(text(locale, "Копировать черновик", "Copy draft")).clicked()
-                    {
+                    if ui.button(locale.t(Key::RecoveryCopy)).clicked() {
                         action = Some(0);
                     }
                     if ui
-                        .add_enabled(allowed, egui::Button::new(text(locale, "Применить", "Apply")))
-                        .on_disabled_hover_text(text(
-                            locale,
-                            "Образ, права или исходный текст изменились; скопируйте черновик.",
-                            "Image, permission or original text changed; copy the draft instead.",
-                        ))
+                        .add_enabled(allowed, egui::Button::new(locale.t(Key::RecoveryApply)))
+                        .on_disabled_hover_text(locale.t(Key::RecoveryApplyDisabled))
                         .clicked()
                     {
                         action = Some(1);
                     }
-                    if ui.button(text(locale, "Удалить черновик", "Discard draft")).clicked()
-                    {
+                    if ui.button(locale.t(Key::RecoveryDiscard)).clicked() {
                         action = Some(2);
                     }
                     if self.listing_recovery.items.len() > 1
-                        && ui.button(text(locale, "Следующий", "Next")).clicked()
+                        && ui.button(locale.t(Key::RecoveryNext)).clicked()
                     {
                         action = Some(3);
                     }

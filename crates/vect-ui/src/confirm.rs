@@ -101,10 +101,7 @@ pub fn show(
         .show(ctx, |ui, m| {
             ui.label(RichText::new(body).size(13.5).color(crate::theme::ink_dim()));
             if matches!(kind, ConfirmKind::ExitApp) && state.drafts_pending != 0 {
-                let warning = match locale {
-                    Locale::Ru => "Неприменённые черновики будут потеряны при выходе. Отмените выход, чтобы скопировать или применить их.",
-                    Locale::En => "Unapplied drafts will be lost on exit. Cancel to copy or apply them.",
-                };
+                let warning = locale.t(Key::ConfirmExitDrafts);
                 ui.label(RichText::new(warning).color(crate::theme::ink()));
             }
             ui.add_space(8.0);
