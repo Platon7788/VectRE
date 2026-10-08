@@ -139,20 +139,30 @@ async fn serve_with(cli: Cli) -> anyhow::Result<()> {
     let stop = CancellationToken::new();
     let discovery = vect_mcp::discovery::default_path();
     if cli.stdio {
-        // MCP-1: живой GUI с хостом — мост к нему (агент видит вкладки);
-        // иначе — отдельный сервер в этом процессе.
+        // MCP-1: мост — перед каждым вызовом смотрит файл обнаружения:
+        // живой GUI с хостом — к нему (агент видит вкладки), иначе —
+        // отдельный сервер в этом процессе; GUI закрыли или запустили —
+        // следующий вызов уже у другого хоста.
         if !cli.headless
             && let Some(path) = &discovery
-            && let Some(gui) = vect_mcp::bridge::find_gui(path)
         {
-            let cfg = BridgeConfig { gui, discovery: path.clone(), name: cli.name.clone() };
+            let host = HostInfo {
+                transport: "stdio",
+                door: "stdio",
+                discovery: discovery.clone(),
+                ..HostInfo::default()
+            };
+            let (stop, working_set, name) = (stop.clone(), cli.working_set, cli.name.clone());
+            let local: vect_mcp::bridge::LocalServer =
+                Arc::new(move || server(working_set, name.as_deref(), &stop, host.clone()));
+            let cfg = BridgeConfig { discovery: path.clone(), name: cli.name.clone(), local };
             return vect_mcp::bridge::proxy(cfg).await;
         }
         tracing::info!(
             "serving over stdio (standalone: no VectRE GUI with its MCP host is running)"
         );
         let host = HostInfo { transport: "stdio", door: "stdio", discovery, ..HostInfo::default() };
-        let server = server(&cli, &stop, host);
+        let server = server(cli.working_set, cli.name.as_deref(), &stop, host);
         server.serve(stdio()).await.context("initializing over stdio")?.waiting().await?;
         return Ok(());
     }
@@ -198,7 +208,7 @@ async fn serve_with(cli: Cli) -> anyhow::Result<()> {
         sessions: Some(Arc::clone(&sessions)),
         ..HostInfo::default()
     };
-    let server = server(&cli, &stop, host);
+    let server = server(cli.working_set, cli.name.as_deref(), &stop, host);
     let cfg = HttpConfig {
         token: if cli.no_token { None } else { cli.token.clone() },
         port: addr.port(),
@@ -238,12 +248,17 @@ async fn serve_with(cli: Cli) -> anyhow::Result<()> {
 }
 
 /// Сервер этого процесса.
-fn server(cli: &Cli, stop: &CancellationToken, host: HostInfo) -> VectServer {
+fn server(
+    working_set: std::num::NonZeroUsize,
+    name: Option<&str>,
+    stop: &CancellationToken,
+    host: HostInfo,
+) -> VectServer {
     // LOG-2: строка журнала на вызов (цель `vect_mcp::journal`, stderr).
-    VectServer::new(Arc::new(Workspace::with_working_set(cli.working_set)))
+    VectServer::new(Arc::new(Workspace::with_working_set(working_set)))
         .with_shutdown_token(stop.child_token())
         .with_journal(Arc::new(vect_mcp::journal::TracingSink))
-        .with_default_name(cli.name.as_deref())
+        .with_default_name(name)
         .with_host_info(host)
 }
 

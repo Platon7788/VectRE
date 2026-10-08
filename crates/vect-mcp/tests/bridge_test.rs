@@ -7,7 +7,10 @@
 //! - файла нет — тот же бинарь отвечает отдельным сервером;
 //! - GUI перезапустили (новый порт и ключ) — мост перечитывает файл и
 //!   продолжает;
-//! - EOF stdin — мост закрывает свою сессию у GUI (`DELETE`) и выходит.
+//! - EOF stdin — мост закрывает свою сессию у GUI (`DELETE`) и выходит;
+//! - GUI закрыли посреди работы — следующий вызов отвечает отдельный сервер
+//!   внутри моста (без «переподключите»), с заметкой о смене хоста; GUI
+//!   запустили снова — следующий вызов уже у него.
 //!
 //! Каталог приложения ребёнка — свой (`VECTRE_APP_DIR`): GUI пользователя,
 //! если он запущен, тест не видит и не трогает.
@@ -85,7 +88,8 @@ async fn bridge_client(
 ) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
     let transport =
         TokioChildProcess::new(Command::new(env!("CARGO_BIN_EXE_vectre-mcp")).configure(|cmd| {
-            cmd.arg("--stdio").env(APP_DIR_ENV, dir);
+            // Ребёнок не переживает тест: и SDK его убивает, и tokio.
+            cmd.arg("--stdio").env(APP_DIR_ENV, dir).kill_on_drop(true);
             if let Some(n) = name {
                 cmd.args(["--name", n]);
             }
@@ -214,4 +218,91 @@ async fn eof_closes_the_bridge_session_and_ends_the_process() {
     let snap = book.snapshot();
     assert!(snap.live.is_empty(), "{snap:?}");
     assert_eq!(snap.closed[0].closed.map(|c| c.1), Some(CloseReason::Deleted));
+}
+
+/// Текст всех блоков `content` ответа.
+fn content_text(r: &rmcp::model::CallToolResult) -> String {
+    r.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join(
+        "
+",
+    )
+}
+
+/// Владелец 17.2: GUI закрыли — агент работает с отдельным сервером, не
+/// переподключаясь; GUI запустили — следующий вызов видит вкладки.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gui_going_away_hands_calls_to_a_standalone_server_and_back() {
+    const NOTE: &str = "the VectRE host behind this MCP server changed";
+    let dir = app_dir("flip");
+    let (_book, stop, port) = gui_host(&dir, "bk-flip-1").await;
+    let c = bridge_client(&dir, Some("flip")).await;
+    let r = c.call_tool(CallToolRequestParams::new("server_info")).await.unwrap();
+    let info = r.structured_content.clone().unwrap();
+    assert_eq!(info["host"], "gui", "{info}");
+    assert!(!content_text(&r).contains(NOTE));
+    let tab = info["images"][0]["image"].as_str().expect("the GUI tab").to_owned();
+
+    // GUI закрыт: хост остановлен, файла обнаружения нет.
+    drop(stop);
+    std::fs::remove_file(dir.join("gui-host.json")).unwrap();
+    let r = c.call_tool(CallToolRequestParams::new("server_info")).await.expect("no reconnect");
+    let info = r.structured_content.clone().unwrap();
+    assert_eq!(info["host"], "headless", "{info}");
+    assert_eq!(info["transport"], "stdio");
+    assert_eq!(info["caller"]["agent"], "flip");
+    assert!(content_text(&r).contains(NOTE), "{}", content_text(&r));
+    // Вкладки GUI здесь нет — обычный отказ инструмента и та же заметка.
+    let args = serde_json::json!({ "image": tab }).as_object().cloned().unwrap();
+    let said = match c.call_tool(CallToolRequestParams::new("functions").with_arguments(args)).await
+    {
+        Ok(r) => {
+            assert_eq!(r.is_error, Some(true), "{r:?}");
+            content_text(&r)
+        }
+        Err(e) => e.to_string(),
+    };
+    assert!(said.contains(NOTE), "{said}");
+    // Успешный вызов снимает заметку.
+    c.call_tool(CallToolRequestParams::new("images")).await.unwrap();
+    let r = c.call_tool(CallToolRequestParams::new("server_info")).await.unwrap();
+    assert!(!content_text(&r).contains(NOTE), "{}", content_text(&r));
+
+    // GUI запущен снова (другой порт, другой ключ) — следующий вызов у него.
+    let (book2, _stop2, port2) = gui_host(&dir, "bk-flip-2").await;
+    assert_ne!(port, port2);
+    let r = c.call_tool(CallToolRequestParams::new("server_info")).await.unwrap();
+    let info = r.structured_content.clone().unwrap();
+    assert_eq!(info["host"], "gui", "{info}");
+    assert_eq!(info["listen"], format!("127.0.0.1:{port2}"));
+    assert_eq!(info["caller"]["agent"], "flip");
+    assert!(content_text(&r).contains(NOTE), "{}", content_text(&r));
+    // Рукопожатие повторено один раз: у нового GUI одна сессия моста.
+    let live = book2.snapshot().live;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0].key.as_deref(), Some("bridge"));
+    c.cancel().await.unwrap();
+}
+
+/// Без GUI с самого начала — отдельный сервер в мосту; GUI появился —
+/// вызовы к нему; конкурентные вызовы в момент перехода открывают у GUI
+/// одну сессию моста, а не по одной на вызов.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gui_that_appears_later_takes_the_next_calls_with_one_session() {
+    let dir = app_dir("appear");
+    let c = std::sync::Arc::new(bridge_client(&dir, None).await);
+    assert_eq!(server_info(&c).await["host"], "headless");
+    let (book, _stop, _) = gui_host(&dir, "bk-appear").await;
+    let calls: Vec<_> = (0..8)
+        .map(|_| {
+            let c = std::sync::Arc::clone(&c);
+            tokio::spawn(async move { server_info(&c).await })
+        })
+        .collect();
+    for call in calls {
+        assert_eq!(call.await.unwrap()["host"], "gui");
+    }
+    let live = book.snapshot().live;
+    assert_eq!(live.len(), 1, "{live:?}");
+    let c = std::sync::Arc::into_inner(c).expect("one owner");
+    c.cancel().await.unwrap();
 }

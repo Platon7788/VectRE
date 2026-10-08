@@ -1,66 +1,70 @@
-//! Мост `vectre-mcp --stdio` → GUI-хост (MCP-1, дизайн 2026-10-05 §4.2):
-//! одна регистрация у клиента на оба случая — с GUI и без.
+//! Мост `vectre-mcp --stdio` (MCP-1, дизайн 2026-10-05 §4.2): одна
+//! регистрация у клиента на оба случая — с GUI и без, и на переходы между
+//! ними, пока клиент держит процесс.
 //!
-//! Клиент (Claude Code, Cursor) запускает `vectre-mcp --stdio`. При старте
-//! мост читает файл обнаружения ([`crate::discovery`]): живой GUI с
-//! включённым хостом — каждая строка JSON-RPC со stdin уходит `POST` на
-//! `http://127.0.0.1:<порт>/mcp` с ключом моста, ответ (JSON или SSE)
-//! возвращается строкой в stdout; иначе — тот же процесс работает отдельным
-//! сервером (`main`). Агент в обоих случаях видит одно имя сервера, а
-//! `server_info` говорит, какой хост перед ним.
+//! Клиент (Claude Code, Cursor) запускает `vectre-mcp --stdio`. Перед каждой
+//! строкой JSON-RPC со stdin мост читает файл обнаружения
+//! ([`crate::discovery`]; маленький файл и проверка pid — дёшево) и решает,
+//! кто ответит:
 //!
-//! - **Сессия** старого протокола: `Mcp-Session-Id` и версия протокола из
-//!   ответа на `initialize` идут в каждый следующий запрос.
-//! - **GUI перезапустили** (соединение отвергнуто, `404` сессии): мост
-//!   перечитывает файл, повторяет `initialize` клиента у нового хоста и
-//!   один раз — сам запрос. Не вышло — ответ-ошибка с тем, что делать, а не
-//!   тишина.
-//! - **EOF stdin** — `DELETE` сессии (не копить их у GUI) и выход: сирот
-//!   нет.
+//! - **живой GUI с включённым хостом** — строка уходит `POST` на
+//!   `http://127.0.0.1:<порт>/mcp` с ключом моста, ответ (JSON или SSE)
+//!   возвращается строкой в stdout (`bridge/gui.rs`);
+//! - **иначе** — отдельный сервер в этом же процессе (`bridge/local.rs`): тот же
+//!   [`crate::VectServer`], что у `--headless`, за трубой в памяти. Он
+//!   создаётся при первой нужде и живёт до конца процесса: его образы
+//!   переживают визит к GUI.
+//!
+//! Хост сменился (GUI закрыли, GUI запустили, GUI перезапустили) — мост
+//! повторяет у нового хоста рукопожатие клиента (`initialize` и
+//! `notifications/initialized`; ответ на повтор клиенту не идёт), и
+//! следующий вызов отвечает уже он: без «переподключите MCP-сервер».
+//! Образы, открытые у прежнего хоста, у нового не открыты — инструмент
+//! ответит своим обычным отказом «нет такого образа», а мост допишет к
+//! ответам-ошибкам и к `server_info` заметку о смене хоста, пока первый
+//! успешный вызов её не снимет. `server_info` отвечает тот хост, что
+//! ответил на самом деле.
+//!
+//! - **Смена — одна за раз** (`switching`): конкурентные вызовы не откроют
+//!   у GUI двух сессий моста.
+//! - **Повтор запроса** — только когда он точно не дошёл: соединение не
+//!   установлено или хост не знает сессию (`404`) — тогда вызов не
+//!   выполнялся. Связь порвалась после отправки — запрос (может быть
+//!   `rename`) не повторяется: ответ-ошибка «мог примениться, проверьте».
+//! - **Уведомления сервера → клиенту** от GUI-хоста (поток `GET`) мост не
+//!   пересылает — отложено в MCP-2 вместе с `tools/list_changed`; набор
+//!   инструментов клиент видит тот, что получил при подключении.
+//! - **EOF stdin** — `DELETE` сессии у GUI (не копить их), конец
+//!   встроенного сервера и выход: сирот нет.
 //! - Имя агента — `--name` (заголовок [`crate::caller::AGENT_HEADER`]),
 //!   иначе `clientInfo` клиента; pid моста — [`crate::caller::BRIDGE_HEADER`].
 
+mod gui;
+mod local;
+
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use reqwest::StatusCode;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-use crate::caller::{AGENT_HEADER, BRIDGE_HEADER};
 use crate::discovery::{self, GuiHost};
 
+/// Отдельный сервер для встроенного режима: зовётся один раз, когда GUI
+/// нет впервые.
+pub type LocalServer = Arc<dyn Fn() -> crate::VectServer + Send + Sync>;
+
 /// Что мосту нужно знать.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BridgeConfig {
-    /// Живой GUI с хостом (из файла обнаружения).
-    pub gui: GuiHost,
-    /// Файл обнаружения — перечитать, если GUI перезапустили.
+    /// Файл обнаружения — читается перед каждым вызовом.
     pub discovery: PathBuf,
     /// Имя агента (`--name`).
     pub name: Option<String>,
-}
-
-/// Состояние связи с хостом.
-#[derive(Debug, Default)]
-struct Link {
-    url: String,
-    key: String,
-    session: Option<String>,
-    protocol: Option<String>,
-    /// Строки клиента `initialize` и `notifications/initialized` — повторить
-    /// у перезапущенного GUI.
-    init: Option<String>,
-    initialized: Option<String>,
-}
-
-struct Bridge {
-    http: reqwest::Client,
-    link: Mutex<Link>,
-    out: tokio::sync::Mutex<tokio::io::Stdout>,
-    name: Option<String>,
-    discovery: PathBuf,
+    /// Отдельный сервер на случай «GUI нет».
+    pub local: LocalServer,
 }
 
 /// Живой GUI с включённым хостом по файлу обнаружения.
@@ -68,6 +72,67 @@ struct Bridge {
 pub fn find_gui(discovery_path: &std::path::Path) -> Option<GuiHost> {
     discovery::read_live(discovery_path).filter(|g| g.url().is_some() && g.bridge_key.is_some())
 }
+
+/// Кто отвечает.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Host {
+    /// GUI-хост: процесс (pid, время создания), адрес и ключ моста.
+    Gui(GuiId),
+    /// Отдельный сервер в этом процессе.
+    Local,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GuiId {
+    pid: u32,
+    created: u64,
+    url: String,
+    key: String,
+}
+
+impl GuiId {
+    fn of(g: &GuiHost) -> Self {
+        Self {
+            pid: g.pid,
+            created: g.created,
+            url: g.url().unwrap_or_default(),
+            key: g.bridge_key.clone().unwrap_or_default(),
+        }
+    }
+}
+
+impl Host {
+    fn describe(&self) -> String {
+        match self {
+            Self::Gui(g) => format!("the MCP host of the VectRE GUI (pid {}, {})", g.pid, g.url),
+            Self::Local => "a standalone vectre-mcp inside this stdio bridge".to_owned(),
+        }
+    }
+}
+
+/// Текущий маршрут. `generation` растёт на каждой смене — вызов, начатый
+/// при старом маршруте, узнаёт, что его уже сменили.
+#[derive(Debug)]
+struct Route {
+    host: Host,
+    generation: u64,
+    /// Сессия старого протокола у GUI-хоста.
+    session: Option<String>,
+    protocol: Option<String>,
+}
+
+/// Рукопожатие клиента — повторить у нового хоста.
+#[derive(Debug, Default)]
+struct Hello {
+    init: Option<String>,
+    initialized: Option<String>,
+    /// Клиент уже получил ответ на `initialize` — повтор у нового хоста
+    /// нужен (до того его `initialize` сам дойдёт до хоста).
+    answered: bool,
+}
+
+/// Префикс `id` повторного `initialize`: ответ на него клиенту не идёт.
+const REPLAY_ID: &str = "vectre-bridge-hello-";
 
 /// Ошибка JSON-RPC на запрос `id`.
 fn rpc_error(id: &Value, text: &str) -> String {
@@ -79,9 +144,36 @@ fn rpc_error(id: &Value, text: &str) -> String {
     .to_string()
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Bridge {
+    http: reqwest::Client,
+    out: tokio::sync::Mutex<tokio::io::Stdout>,
+    name: Option<String>,
+    discovery: PathBuf,
+    local_server: LocalServer,
+    route: Mutex<Route>,
+    /// Смена маршрута — одна за раз.
+    switching: tokio::sync::Mutex<()>,
+    hello: Mutex<Hello>,
+    local: tokio::sync::OnceCell<local::Local>,
+    /// Заметка о смене хоста — к ответам-ошибкам и `server_info`.
+    note: Mutex<Option<String>>,
+    /// `tools/call` в полёте: `id` (JSON) → имя инструмента.
+    calls: Mutex<HashMap<String, String>>,
+    replays: std::sync::atomic::AtomicU64,
+    /// GUI, отказавший мосту, и когда: не стучаться к нему на каждом вызове.
+    refused: Mutex<Option<(GuiId, std::time::Instant)>>,
+}
+
+/// Сколько не стучаться к GUI-хосту, отказавшему в рукопожатии.
+const REFUSED_BACKOFF: Duration = Duration::from_secs(5);
+
 impl Bridge {
-    fn link(&self) -> std::sync::MutexGuard<'_, Link> {
-        self.link.lock().unwrap_or_else(PoisonError::into_inner)
+    fn route(&self) -> MutexGuard<'_, Route> {
+        lock(&self.route)
     }
 
     async fn write_line(&self, line: &str) {
@@ -91,201 +183,172 @@ impl Bridge {
         let _ = out.flush().await;
     }
 
-    fn request(&self, body: String) -> reqwest::RequestBuilder {
-        let link = self.link();
-        let mut req = self
-            .http
-            .post(&link.url)
-            .header("Authorization", format!("Bearer {}", link.key))
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .header(BRIDGE_HEADER, std::process::id().to_string())
-            .body(body);
-        if let Some(s) = &link.session {
-            req = req.header("Mcp-Session-Id", s);
-        }
-        if let Some(p) = &link.protocol {
-            req = req.header("MCP-Protocol-Version", p);
-        }
-        if let Some(n) = &self.name {
-            req = req.header(AGENT_HEADER, n);
-        }
-        req
-    }
-
-    /// Переслать одну строку; ответы — в stdout.
-    async fn forward(&self, line: String, msg: Value) {
-        let id = msg.get("id").cloned();
-        let is_init = msg.get("method").and_then(Value::as_str) == Some("initialize");
-        let mut retried = false;
-        loop {
-            let sent = self.request(line.clone()).send().await;
-            let gone = match &sent {
-                Err(e) => e.is_connect() || e.is_request(),
-                Ok(r) => r.status() == StatusCode::NOT_FOUND && self.link().session.is_some(),
-            };
-            if gone && !retried && !is_init {
-                retried = true;
-                if self.reattach().await {
-                    continue;
-                }
-            }
-            match sent {
-                Ok(resp) => self.relay(resp, id.as_ref(), is_init).await,
-                Err(e) => {
-                    if let Some(id) = &id {
-                        let url = self.link().url.clone();
-                        let text = format!(
-                            "the VectRE GUI at {url} does not answer ({e}); it was closed or its MCP \
-                             host stopped. Start it (Settings → MCP → «MCP в GUI») and retry, or \
-                             reconnect this MCP server to work without the GUI"
-                        );
-                        self.write_line(&rpc_error(id, &text)).await;
-                    }
-                }
-            }
-            return;
+    /// Строка хоста → клиенту: ответ на повтор рукопожатия проглотить,
+    /// заметку о смене хоста дописать.
+    async fn emit(&self, line: &str) {
+        if let Some(line) = self.decorate(line) {
+            self.write_line(&line).await;
         }
     }
 
-    /// Ответ хоста → строки stdout.
-    async fn relay(&self, resp: reqwest::Response, id: Option<&Value>, is_init: bool) {
-        let status = resp.status();
-        if is_init
-            && let Some(s) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok())
+    /// `None` — строку клиенту не показывать.
+    fn decorate(&self, line: &str) -> Option<String> {
+        let line = line.trim();
+        let Ok(mut v) = serde_json::from_str::<Value>(line) else {
+            return Some(line.to_owned());
+        };
+        let Some(id) = v.get("id").cloned() else { return Some(line.to_owned()) };
+        if id.as_str().is_some_and(|s| s.starts_with(REPLAY_ID)) {
+            return None;
+        }
+        if v.get("result").is_none() && v.get("error").is_none() {
+            return Some(line.to_owned()); // запрос сервера к клиенту
+        }
+        let tool = lock(&self.calls).remove(&id.to_string());
+        let mut note = lock(&self.note);
+        let Some(text) = note.clone() else { return Some(line.to_owned()) };
+        if let Some(msg) = v.pointer_mut("/error/message")
+            && let Some(m) = msg.as_str()
         {
-            self.link().session = Some(s.to_owned());
+            *msg = Value::String(format!("{m} — {text}"));
+            return Some(v.to_string());
         }
-        if status == StatusCode::ACCEPTED || status == StatusCode::NO_CONTENT {
-            return;
+        let Some(tool) = tool else { return Some(line.to_owned()) };
+        let failed = v.pointer("/result/isError").and_then(Value::as_bool) == Some(true);
+        if !failed && tool != "server_info" {
+            *note = None; // первый успешный вызов у нового хоста
+            return Some(line.to_owned());
         }
-        let sse = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|c| c.starts_with("text/event-stream"));
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            if let Some(id) = id {
-                let text = format!("VectRE GUI answered HTTP {}: {}", status.as_u16(), body.trim());
-                self.write_line(&rpc_error(id, &text)).await;
+        if let Some(content) = v.pointer_mut("/result/content").and_then(Value::as_array_mut) {
+            content.push(serde_json::json!({ "type": "text", "text": text }));
+        }
+        Some(v.to_string())
+    }
+
+    /// Куда звать сейчас по файлу обнаружения.
+    fn wanted(&self) -> Host {
+        let Some(id) = find_gui(&self.discovery).map(|g| GuiId::of(&g)) else {
+            return Host::Local;
+        };
+        let refused = lock(&self.refused)
+            .as_ref()
+            .is_some_and(|(r, at)| *r == id && at.elapsed() < REFUSED_BACKOFF);
+        if refused && self.route().host == Host::Local { Host::Local } else { Host::Gui(id) }
+    }
+
+    /// Маршрут на этот вызов: если файл обнаружения говорит о другом хосте
+    /// (или `renew` — номер маршрута, чья сессия у GUI пропала), сменить его.
+    async fn settle(self: &Arc<Self>, renew: Option<u64>) -> (Host, u64) {
+        let fits = |r: &Route, want: &Host| r.host == *want && renew != Some(r.generation);
+        {
+            let want = self.wanted();
+            let r = self.route();
+            if fits(&r, &want) {
+                return (r.host.clone(), r.generation);
             }
-            return;
         }
-        if !sse {
-            let body = resp.text().await.unwrap_or_default();
-            self.note_protocol(&body, is_init);
-            if !body.trim().is_empty() {
-                self.write_line(body.trim()).await;
+        let _one = self.switching.lock().await;
+        let want = self.wanted();
+        let (cur, generation) = {
+            let r = self.route();
+            if fits(&r, &want) {
+                return (r.host.clone(), r.generation);
             }
-            return;
-        }
-        let mut resp = resp;
-        let mut buf = String::new();
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            let normalized = buf.replace("\r\n", "\n");
-            buf = normalized;
-            while let Some(end) = buf.find("\n\n") {
-                let event: String = buf.drain(..end + 2).collect();
-                let data: Vec<&str> = event
-                    .lines()
-                    .filter_map(|l| l.strip_prefix("data:"))
-                    .map(|d| d.strip_prefix(' ').unwrap_or(d))
-                    .collect();
-                let data = data.join("\n");
-                if data.trim().is_empty() {
-                    continue;
+            (r.host.clone(), r.generation)
+        };
+        let (host, session, protocol) = match &want {
+            Host::Gui(id) => match self.attach_gui(id).await {
+                Ok((s, p)) => (want.clone(), s, p),
+                Err(e) => {
+                    tracing::warn!("the VectRE GUI host at {} refused the bridge: {e}", id.url);
+                    *lock(&self.refused) = Some((id.clone(), std::time::Instant::now()));
+                    if cur == Host::Local {
+                        return (cur, generation);
+                    }
+                    self.attach_local().await;
+                    (Host::Local, None, None)
                 }
-                self.note_protocol(&data, is_init);
-                self.write_line(data.trim()).await;
+            },
+            Host::Local => {
+                self.attach_local().await;
+                (Host::Local, None, None)
             }
-        }
-    }
-
-    /// Версия протокола из ответа на `initialize`.
-    fn note_protocol(&self, body: &str, is_init: bool) {
-        if !is_init {
-            return;
-        }
-        let v: Option<Value> = serde_json::from_str(body).ok();
-        if let Some(p) = v.as_ref().and_then(|v| v["result"]["protocolVersion"].as_str()) {
-            self.link().protocol = Some(p.to_owned());
-        }
-    }
-
-    /// GUI перезапустили или сессия пропала: перечитать файл обнаружения и
-    /// повторить рукопожатие клиента. `false` — хоста нет.
-    async fn reattach(&self) -> bool {
-        let Some(gui) = find_gui(&self.discovery) else { return false };
-        let (init, initialized) = {
-            let mut link = self.link();
-            link.url = gui.url().unwrap_or_default();
-            link.key = gui.bridge_key.clone().unwrap_or_default();
-            link.session = None;
-            link.protocol = None;
-            (link.init.clone(), link.initialized.clone())
         };
-        let Some(init) = init else { return true };
-        let Ok(resp) = self.request(init.clone()).send().await else { return false };
-        if !resp.status().is_success() {
-            return false;
+        if host != cur && lock(&self.hello).answered {
+            let text = format!(
+                "note from the stdio bridge: the VectRE host behind this MCP server changed — \
+                 calls were served by {}, now by {}. Images opened before the change are not \
+                 open here (call `images`, `open(path)` again); the tool list is the one this \
+                 client got at connect time (`gui_*` tools exist only in the GUI host).",
+                cur.describe(),
+                host.describe()
+            );
+            tracing::info!("{text}");
+            *lock(&self.note) = Some(text);
         }
-        if let Some(s) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-            self.link().session = Some(s.to_owned());
-        }
-        // Ответ на повторное рукопожатие клиенту не нужен — он его уже видел.
-        let body = resp.text().await.unwrap_or_default();
-        let data = body
-            .lines()
-            .filter_map(|l| l.strip_prefix("data:"))
-            .map(str::trim)
-            .find(|d| !d.is_empty())
-            .map_or(body.clone(), str::to_owned);
-        self.note_protocol(&data, true);
-        if let Some(n) = initialized {
-            let _ = self.request(n).send().await;
-        }
-        true
+        let mut r = self.route();
+        r.generation = generation + 1;
+        r.host = host.clone();
+        r.session = session;
+        r.protocol = protocol;
+        (host, r.generation)
     }
 
-    /// Конец stdin: закрыть сессию у GUI (не копить их), не ждать дольше
-    /// полсекунды.
+    /// Строку — хосту `host` (маршрут `generation`). Встроенный сервер —
+    /// запись в трубу (по порядку строк); GUI — HTTP.
+    async fn send(self: &Arc<Self>, line: String, msg: Value, host: Host, generation: u64) {
+        match host {
+            Host::Local => self.to_local(&line, &msg).await,
+            Host::Gui(_) => self.to_gui(line, msg, generation).await,
+        }
+    }
+
+    /// Конец stdin: закрыть сессию у GUI, остановить встроенный сервер.
     async fn close(&self) {
-        let (url, key, session) = {
-            let l = self.link();
-            (l.url.clone(), l.key.clone(), l.session.clone())
+        let gui = {
+            let r = self.route();
+            match &r.host {
+                Host::Gui(id) => r.session.clone().map(|s| (id.clone(), s)),
+                Host::Local => None,
+            }
         };
-        let Some(session) = session else { return };
-        let del = self
-            .http
-            .delete(url)
-            .header("Authorization", format!("Bearer {key}"))
-            .header("Mcp-Session-Id", session)
-            .send();
-        let _ = tokio::time::timeout(Duration::from_millis(500), del).await;
+        if let Some((id, session)) = gui {
+            self.delete_session(&id, &session).await;
+        }
+        if let Some(local) = self.local.get() {
+            local.shutdown().await;
+        }
     }
 }
 
-/// Проксировать stdin/stdout к GUI-хосту до EOF stdin.
+/// Проксировать stdin/stdout до EOF stdin: к GUI-хосту, когда он есть, к
+/// встроенному отдельному серверу — когда нет.
 ///
 /// # Errors
 /// HTTP-клиент не создался; чтение stdin упало.
 pub async fn proxy(cfg: BridgeConfig) -> anyhow::Result<()> {
     let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(2)).build()?;
-    let link = Link {
-        url: cfg.gui.url().unwrap_or_default(),
-        key: cfg.gui.bridge_key.clone().unwrap_or_default(),
-        ..Link::default()
-    };
     let bridge = Arc::new(Bridge {
         http,
-        link: Mutex::new(link),
         out: tokio::sync::Mutex::new(tokio::io::stdout()),
         name: cfg.name,
         discovery: cfg.discovery,
+        local_server: cfg.local,
+        route: Mutex::new(Route {
+            host: Host::Local,
+            generation: 0,
+            session: None,
+            protocol: None,
+        }),
+        switching: tokio::sync::Mutex::new(()),
+        hello: Mutex::new(Hello::default()),
+        local: tokio::sync::OnceCell::new(),
+        note: Mutex::new(None),
+        calls: Mutex::new(HashMap::new()),
+        replays: std::sync::atomic::AtomicU64::new(0),
+        refused: Mutex::new(None),
     });
-    tracing::info!(url = %bridge.link().url, gui_pid = cfg.gui.pid, "stdio bridge to the VectRE GUI");
+    let mut first = true;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut running = tokio::task::JoinSet::new();
     while let Some(line) = lines.next_line().await? {
@@ -297,21 +360,62 @@ pub async fn proxy(cfg: BridgeConfig) -> anyhow::Result<()> {
             tracing::warn!("not JSON-RPC on stdin: {line:.80}");
             continue;
         };
-        match msg.get("method").and_then(Value::as_str) {
-            // Рукопожатие — по порядку: следующие запросы ждут его сессию.
-            Some("initialize") => {
-                bridge.link().init = Some(line.clone());
-                bridge.forward(line, msg).await;
-                continue;
+        let method = msg.get("method").and_then(Value::as_str);
+        match method {
+            Some("initialize") => lock(&bridge.hello).init = Some(line.clone()),
+            Some("notifications/initialized") => {
+                lock(&bridge.hello).initialized = Some(line.clone());
             }
-            Some("notifications/initialized") => bridge.link().initialized = Some(line.clone()),
+            Some("tools/call") => {
+                if let (Some(id), Some(name)) =
+                    (msg.get("id"), msg.pointer("/params/name").and_then(Value::as_str))
+                {
+                    lock(&bridge.calls).insert(id.to_string(), name.to_owned());
+                }
+            }
             _ => {}
         }
-        let b = Arc::clone(&bridge);
-        running.spawn(async move { b.forward(line, msg).await });
+        let (host, generation) = if first {
+            first = false;
+            bridge.first_route().await
+        } else {
+            bridge.settle(None).await
+        };
+        // Встроенному серверу — по порядку строк, здесь же; рукопожатие с
+        // GUI — тоже здесь (следующие запросы ждут его сессию); остальное к
+        // GUI — конкурентно.
+        if host == Host::Local || method == Some("initialize") {
+            bridge.send(line, msg, host, generation).await;
+        } else {
+            let b = Arc::clone(&bridge);
+            running.spawn(async move { b.send(line, msg, host, generation).await });
+        }
         while running.try_join_next().is_some() {}
     }
     bridge.close().await;
     running.abort_all();
     Ok(())
+}
+
+impl Bridge {
+    /// Первый маршрут: GUI по файлу — без рукопожатия (его пришлёт клиент);
+    /// иначе встроенный сервер.
+    async fn first_route(self: &Arc<Self>) -> (Host, u64) {
+        let host = self.wanted();
+        match &host {
+            Host::Gui(id) => {
+                tracing::info!(url = %id.url, gui_pid = id.pid, "stdio bridge to the VectRE GUI")
+            }
+            Host::Local => {
+                tracing::info!(
+                    "serving over stdio (standalone: no VectRE GUI with its MCP host is running)"
+                );
+                self.attach_local().await;
+            }
+        }
+        let mut r = self.route();
+        r.host = host.clone();
+        r.generation = 1;
+        (host, 1)
+    }
 }
