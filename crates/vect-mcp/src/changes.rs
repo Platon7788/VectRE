@@ -92,7 +92,8 @@ pub struct Since {
     pub next_seq: u64,
     /// Событий, выпавших из кольца, пока читатель не спрашивал.
     pub missed: u64,
-    /// `missed > 0`: перечитать то, что держишь.
+    /// `missed > 0` или `since` новее последнего номера (кольцо начато
+    /// заново): перечитать то, что держишь.
     pub resync: bool,
 }
 
@@ -175,9 +176,20 @@ impl ChangeRing {
     }
 
     /// События с номером больше `since`, не больше `limit`.
+    ///
+    /// `since` больше последнего номера — номер из прошлой жизни кольца
+    /// (хост перезапущен, номера пошли с 1, или мост `--stdio` сменил хост):
+    /// `resync: true` и события с начала кольца, а не пустой ответ, который
+    /// читатель принял бы за «ничего не менялось».
     #[must_use]
     pub fn since(&self, since: u64, limit: usize) -> Since {
         let inner = self.inner();
+        if since > inner.next - 1 {
+            let changes: Vec<Change> = inner.buf.iter().take(limit).cloned().collect();
+            let first = inner.buf.front().map_or(inner.next, |c| c.seq);
+            let next_seq = changes.last().map_or(inner.next - 1, |c| c.seq);
+            return Since { changes, next_seq, missed: first - 1, resync: true };
+        }
         let first = inner.buf.front().map_or(inner.next, |c| c.seq);
         // Выпали из кольца: (since, first) — открытый интервал.
         let missed = first.saturating_sub(since.saturating_add(1));
@@ -195,6 +207,9 @@ impl ChangeRing {
 
     /// Ждать события новее `since` не дольше `timeout`.
     pub async fn wait_after(&self, since: u64, timeout: std::time::Duration) {
+        if since > self.last_seq() {
+            return; // номер из прошлой жизни кольца: ответ — `resync`, ждать нечего
+        }
         let mut rx = self.subscribe();
         let _ = tokio::time::timeout(timeout, rx.wait_for(|&last| last > since)).await;
     }
@@ -236,6 +251,33 @@ mod tests {
         let s = r.since(6, 2);
         assert_eq!(s.changes.iter().map(|c| c.seq).collect::<Vec<_>>(), [7, 8]);
         assert_eq!(s.next_seq, 8);
+    }
+
+    /// Хост перезапущен: номера снова с 1, а читатель держит `since` из
+    /// прошлой жизни — `resync`, а не тишина.
+    #[tokio::test]
+    async fn a_number_from_before_a_restart_asks_for_a_resync() {
+        let r = ChangeRing::with_capacity(4);
+        let s = r.since(57, 100);
+        assert_eq!((s.changes.len(), s.next_seq, s.missed, s.resync), (0, 0, 0, true));
+        for n in 1..=2 {
+            push(&r, n);
+        }
+        let s = r.since(57, 100);
+        assert_eq!(s.changes.iter().map(|c| c.seq).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!((s.next_seq, s.missed, s.resync), (2, 0, true));
+        // После ответа читатель на своём номере — обычный ход.
+        assert!(!r.since(s.next_seq, 100).resync);
+        // Длинный опрос с чужим номером не ждёт.
+        let t0 = std::time::Instant::now();
+        r.wait_after(57, std::time::Duration::from_secs(30)).await;
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+        // Кольцо уже потеряло начало: пропущенное посчитано.
+        for n in 3..=6 {
+            push(&r, n);
+        }
+        let s = r.since(57, 100);
+        assert_eq!((s.changes.first().map(|c| c.seq), s.missed, s.resync), (Some(3), 2, true));
     }
 
     #[test]

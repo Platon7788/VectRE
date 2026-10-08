@@ -283,7 +283,7 @@ impl VectServer {
                     () = ring_wait => gui.context(),
                 };
                 let changed =
-                    on.moved(&got, since) || changes_since.is_some_and(|c| ring.last_seq() > c);
+                    on.moved(&got, since) || changes_since.is_some_and(|c| ring.last_seq() != c);
                 (got, changed, Some(wait_ms))
             }
         };

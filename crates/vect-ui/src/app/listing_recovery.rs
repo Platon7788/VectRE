@@ -29,6 +29,10 @@ pub(crate) enum RecoveryPane {
 }
 
 /// Очередь не имеет вытеснения: новый черновик не уничтожает прежний.
+/// Предела у неё нет намеренно: растёт она только редакторами, которые
+/// пользователь сам открыл и которые были прерваны (один черновик на
+/// прерванный редактор), а уходит из неё черновик только по явному
+/// «Применить» (принятому моделью) или «Удалить черновик».
 #[derive(Default)]
 pub(crate) struct ListingRecovery {
     items: VecDeque<RecoveredDraft>,
@@ -133,6 +137,9 @@ impl App {
     fn apply_recovered_draft(&mut self) {
         let Some(item) = self.listing_recovery.items.front() else { return };
         if !self.recovered_target_is_current(item) {
+            // Кнопка в этом состоянии выключена, но молча ничего не сделать
+            // на явное «Применить» нельзя.
+            self.recovery_apply_failed(Key::RecoveryApplyDisabled);
             return;
         }
         let image_id = item.image_id;
@@ -173,7 +180,16 @@ impl App {
         };
         if accepted {
             self.listing_recovery.items.pop_front();
+        } else {
+            self.recovery_apply_failed(Key::RecoveryNotAccepted);
         }
+    }
+
+    /// «Применить» не изменило модель: причина — тостом, как у прочих
+    /// отказов явных действий; черновик остаётся в очереди.
+    fn recovery_apply_failed(&mut self, why: Key) {
+        let loc = self.locale();
+        self.toasts.push_warn(loc.t(Key::RecoveryApplyFailed).replace("{why}", loc.t(why)));
     }
 
     /// Окно не исчезает по таймеру/смене вкладки; закрытие — отдельное явное
@@ -391,6 +407,10 @@ mod tests {
         app.apply_recovered_draft();
         assert_eq!(app.listing_recovery.len(), 1);
         assert_eq!(app.listing_recovery.items[0].interrupted.draft.buffer, " \t  ");
+        let loc = app.locale();
+        let why =
+            loc.t(Key::RecoveryApplyFailed).replace("{why}", loc.t(Key::RecoveryApplyDisabled));
+        assert!(app.toasts.texts().contains(&why.as_str()), "a failed Apply says why");
     }
 
     #[test]

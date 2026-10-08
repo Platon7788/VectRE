@@ -871,6 +871,14 @@ keys! {
         "Образ, права или исходный текст изменились; скопируйте черновик.",
         "Image, permission or original text changed; copy the draft instead.",
     ),
+    RecoveryApplyFailed => (
+        "Черновик не применён и остаётся в очереди: {why}",
+        "Draft not applied, it stays in the queue: {why}",
+    ),
+    RecoveryNotAccepted => (
+        "Правка не принята (метка блока или текст не изменился).",
+        "The edit was not accepted (block label, or the text did not change).",
+    ),
     RecoveryDiscard => ("Удалить черновик", "Discard draft"),
     RecoveryNext => ("Следующий", "Next"),
     RecoveryWhyTargetMissing => ("Исходная строка исчезла", "Original row is missing"),
