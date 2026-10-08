@@ -280,19 +280,27 @@ impl App {
     /// `X` в листинге: перекрёстные ссылки адреса — у воркера, один раз на
     /// адрес; ответ ложится в кэш образа и в открытую панель.
     pub(crate) fn request_xrefs(&mut self, image_id: u64, addr: u64) {
+        if self.queue_xrefs(image_id, addr) {
+            self.view.set_status(Some(ViewStatus::XrefsWaitDiscovery));
+        }
+    }
+
+    /// Задание перекрёстков без статуса; `true` — ждёт конца discovery.
+    /// Статус ставит вызывающий: явное `X` — каждый раз, обновление
+    /// открытых панелей на кадр — только при переходе в ожидание.
+    pub(crate) fn queue_xrefs(&mut self, image_id: u64, addr: u64) -> bool {
         if self.xrefs.get(&image_id).is_some_and(|m| m.contains_key(&addr)) {
-            return;
+            return false;
         }
         // UI-C-13 (аудит 2026-09-23): перекрёстки строятся по списку
         // функций; пока discovery идёт, `functions_of` на воркере ждал бы
         // её минуты, занимая поток пула. Панель покажет то, что виджет
         // собрал сам по токенам, а статус — почему нет входящих.
         if !self.view.functions_final(image_id) {
-            self.view.set_status(Some(ViewStatus::XrefsWaitDiscovery));
-            return;
+            return true;
         }
         if self.xrefs_requested.contains_key(&(image_id, addr)) {
-            return;
+            return false;
         }
         let request_id = self.next_xrefs_request.checked_add(1).expect("xref request ID exhausted");
         self.next_xrefs_request = request_id;
@@ -301,6 +309,7 @@ impl App {
         let names_version = self.view.names_version(image_id);
         let display = self.view.name_display();
         self.send_job(Job::Xrefs { image_id, addr, names, display, names_version, request_id });
+        false
     }
 
     /// Ответ воркера на [`Job::Xrefs`]: в кэш образа; панель `X`, открытая

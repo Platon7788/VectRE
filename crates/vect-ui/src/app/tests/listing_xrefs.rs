@@ -438,3 +438,33 @@ fn xrefs_request_counter_does_not_wrap_or_reset_with_cache() {
     assert!(app.xrefs_requested.is_empty());
     assert_eq!(app.next_xrefs_request, u64::MAX);
 }
+
+/// Обновление открытых панелей идёт каждый кадр: пока discovery идёт,
+/// статус ожидания ставится один раз — при переходе, — а не затирает
+/// каждый кадр другое сообщение. Снова — после выхода из ожидания.
+#[test]
+fn open_xrefs_wait_status_is_set_on_transition_only() {
+    use crate::view::ViewStatus;
+    let mut app = app_with_project_image();
+    let addr = 0x1400_1000;
+    app.view.set_functions_loading(1);
+    open_both(&mut app, addr);
+    app.request_open_xrefs();
+    assert_eq!(app.view.status(), Some(ViewStatus::XrefsWaitDiscovery));
+    app.view.set_status(Some(ViewStatus::RenameSessionOnly));
+    for _ in 0..3 {
+        app.request_open_xrefs();
+    }
+    assert_eq!(app.view.status(), Some(ViewStatus::RenameSessionOnly), "no per-frame overwrite");
+    let tables = app.tables.get_mut(&1).unwrap();
+    tables.listing.close_xrefs();
+    tables.c_pane.state.close_xrefs();
+    app.request_open_xrefs();
+    open_both(&mut app, addr);
+    app.request_open_xrefs();
+    assert_eq!(app.view.status(), Some(ViewStatus::XrefsWaitDiscovery), "new wait is reported");
+    // An explicit `X` always explains itself.
+    app.view.set_status(None);
+    app.request_xrefs(1, addr);
+    assert_eq!(app.view.status(), Some(ViewStatus::XrefsWaitDiscovery));
+}

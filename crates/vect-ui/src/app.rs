@@ -263,6 +263,9 @@ pub struct App {
     pub(crate) xrefs_requested: HashMap<(u64, u64), u64>,
     /// Уникальные ID запросов, не сбрасываются при инвалидации кэша.
     pub(crate) next_xrefs_request: u64,
+    /// Открытая панель перекрёстков ждала конца discovery в прошлый вызов
+    /// `request_open_xrefs`: статус ставится только при переходе.
+    open_xrefs_waiting: bool,
     /// Tabs with unsaved function-index / edits.
     dirty_tabs: HashSet<u64>,
     /// Local filter for the Functions virtual table (name or RVA).
@@ -513,6 +516,7 @@ impl App {
             slot_images: HashMap::new(),
             xrefs_requested: HashMap::new(),
             next_xrefs_request: 0,
+            open_xrefs_waiting: false,
             dirty_tabs: HashSet::new(),
             function_filter: String::new(),
             tables: HashMap::new(),
@@ -662,6 +666,7 @@ impl App {
         self.agent_tick();
         self.memory_tick();
         self.request_missing();
+        self.request_open_xrefs();
         self.console_state
             .autosave_tick(self.settings.application.autosave_logs, Some(&self.agent.journal));
     }

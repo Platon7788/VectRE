@@ -23,7 +23,6 @@ impl App {
     }
 
     pub(super) fn request_missing(&mut self) {
-        self.request_open_xrefs();
         let ids: Vec<u64> = self.view.images().iter().map(|img| img.image_id).collect();
         for id in ids {
             if self.hold_functions_load {

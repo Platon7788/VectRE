@@ -4,6 +4,8 @@ use super::App;
 
 impl App {
     /// Только постановка задания: вычисления остаются на worker-потоке.
+    /// Один вызов на кадр: в конце кадра окна (`shell`) либо в тике
+    /// скрытого окна (`tick_background`).
     /// Одна пара (образ, адрес) обслуживает обе панели и дедуплицируется.
     pub(super) fn request_open_xrefs(&mut self) {
         let mut addresses = Vec::new();
@@ -19,9 +21,16 @@ impl App {
         }
         addresses.sort_unstable();
         addresses.dedup();
+        let mut waiting = false;
         for (image_id, addr) in addresses {
-            self.request_xrefs(image_id, addr);
+            waiting |= self.queue_xrefs(image_id, addr);
         }
+        // Зовётся на каждый кадр: статус ожидания — только при переходе в
+        // него, иначе он затирал бы каждый кадр любое другое сообщение.
+        if waiting && !self.open_xrefs_waiting {
+            self.view.set_status(Some(crate::view::ViewStatus::XrefsWaitDiscovery));
+        }
+        self.open_xrefs_waiting = waiting;
     }
 
     /// Ошибка остаётся видимой до Retry; никакого Ready-empty и горячего
