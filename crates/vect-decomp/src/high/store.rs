@@ -3,18 +3,19 @@ use super::*;
 
 impl Builder<'_> {
     pub(super) fn emit_store(&mut self, bi: usize, oi: usize, op: &SsaOp) {
-        match crate::frame_dead::overwritten(self.ssa, self.frame, bi, oi, &mut self.meter) {
-            Ok(true) => return,
-            Ok(false) => {}
-            Err(e) => {
-                self.budget_noted = true;
-                self.diagnostics.push(Diagnostic {
-                    kind: DiagnosticKind::BudgetExhausted,
-                    addr: self.ssa.entry_addr,
-                    message: e.to_string(),
-                });
-                return;
-            }
+        let dead =
+            match crate::frame_dead::overwritten(self.ssa, self.frame, bi, oi, &mut self.meter) {
+                Ok(dead) => dead,
+                // The proof ran out of budget: the store stays (conservative).
+                // The meter is sticky, so `spend` meets the same exhaustion and
+                // writes the one `BudgetExhausted` (DEC-21: only it does).
+                Err(_) => {
+                    self.spend();
+                    false
+                }
+            };
+        if dead {
+            return;
         }
         let addr = op
             .inputs
