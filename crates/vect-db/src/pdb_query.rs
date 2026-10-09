@@ -17,7 +17,8 @@ pub fn validate_pdb(image: &vect_image::Image, bytes: Option<&[u8]>) -> PdbStatu
     let result = (|| {
         let identity =
             vect_symbols::pdb_identity(bytes).map_err(|e| format!("invalid PDB: {e}"))?;
-        let rsds = vect_image::codeview(image)
+        let rsds = image
+            .pdb_key()
             .map_err(|e| format!("PDB linkage: {e}"))?
             .ok_or("PDB linkage unavailable: image has no supported RSDS identity")?;
         if !identity.matches(&rsds.guid, rsds.age) {
@@ -64,6 +65,14 @@ pub fn pdb_function_symbols(db: &dyn Db, img: ImageInput) -> &[vect_symbols::Pdb
     pdb_symbols(db, img).as_deref().unwrap_or_default()
 }
 
+/// Отказы каталога отладки (rdex, с кодом) — PE-файла и каждого модуля
+/// дампа ([`vect_image::Image::debug_directory_diagnostics`]); считаются
+/// один раз на образ.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn debug_directory_diagnostics(db: &dyn Db, img: ImageInput) -> Vec<String> {
+    img.parsed(db).debug_directory_diagnostics()
+}
+
 #[salsa::tracked(returns(ref))]
 pub(crate) fn pdb_aliases(
     db: &dyn Db,
@@ -90,7 +99,7 @@ pub(crate) fn pdb_fingerprint(db: &dyn Db, img: ImageInput) -> Option<[u8; 32]> 
 /// image basename. Prefer a matching candidate; preserve a rejection if
 /// none match so callers receive a diagnostic instead of silent absence.
 pub fn sidecar_pdb_for_image(path: &std::path::Path, image: &vect_image::Image) -> Option<Vec<u8>> {
-    let recorded = vect_image::codeview(image).ok().flatten();
+    let recorded = image.pdb_key().ok().flatten();
     let mut candidates = Vec::new();
     if let Some(name) = recorded.as_ref().and_then(|r| vect_image::pdb_basename(&r.filename)) {
         candidates.push(path.parent()?.join(name));

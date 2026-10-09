@@ -4006,3 +4006,69 @@ memory, hostile, mirror, gui_mirror — PASS; structure — PASS после дв
 **Ресурсы.** `TMP`/`TEMP`, release-сборки, популяции, матрица и копии образцов владельца — в
 `E:/tmp/cs0`, удалено в конце пачки; отладочный `target/` очищен (`cargo clean`, 44 ГиБ) перед
 полным `cargo xtask check`.
+
+## DBG-1 — ключ PDB читает rdex (сделано 2026-10-09, ветка `stage-dbg-1`, не влита)
+
+**Что.** `crates/vect-image/src/codeview.rs` (наш разбор `RSDS`, R30) удалён;
+`crates/vect-image/src/debug_dir.rs` — тонкое правило поверх фактов rdex
+FACTS 20: `Image::pdb_key` (PE-файл, `read_pe_debug_directory_typed`),
+`Image::module_pdb_key` (модуль дампа, `read_pe_debug_directory_from_memory_typed`),
+`Image::debug_directory_diagnostics`, `PdbKeyError { Refused(PeDebugError),
+Ambiguous(n) }`, `pdb_basename`; `PdbInfo` — тип rdex, реэкспорт.
+`vect_db::validate_pdb` / `sidecar_pdb_for_image` — на `pdb_key`;
+`vect_db::image_diagnostics` добавляет строки каталога отладки (запрос
+`debug_directory_diagnostics`, раз на образ): `debug directory: PE02xx: …`
+у файла, `debug directory of <модуль> at <база>: PE02xx: …` у модуля дампа
+с захваченным `MZ`. Отвергнутый PDB называет тот же код (`PDB linkage: PE0237: …`).
+
+**Сверка до/после** (проба `pdb_lookup_probe`, временная, не в дереве):
+`corpus/build` (рекурсивно), `C:/Windows/System32`, `SysWOW64`,
+`System32/drivers`, `D:/Dll_DUMP` (рекурсивно) — 11 748 файлов, из них
+7 005 открываются как PE (остальное — `.bin` регионов дампов и .NET).
+GUID / age / путь и найденный рядом PDB (sha256, accepted) совпали у всех,
+кроме пяти строк, и все пять — в пользу байтов, ни одного потерянного ключа:
+
+| Образ | До | После | Байты |
+|---|---|---|---|
+| `SysWOW64/crtdll.dll` | ошибка «invalid CodeView payload location» | ключа нет | единственная запись — CodeView `NB10`, `AddressOfRawData = 0` (только в файле): ключа `RSDS` нет |
+| `ntdll.dll`, выгруженный из памяти L2 (4 папки `D:/Dll_DUMP`) | ключа нет (молча) | `PE0241` | на месте каталога — UTF-16 текст (`ation Layer Legacy…`), записи с типом 6357068 и размером 0x650079: каталог мусорный, отказ честнее |
+
+PDB рядом с образом (корпус): 84 из 84 accepted до и после. Дверь по памяти
+(новое — у дампа раньше ключа не было): 209 модулей двух дампов L2Reborn
+(`L2.bin_2268_state.dmp`, `L2.exe_2500_state.dmp`): 39 — ключ файла по
+записанному пути, 163 — ключ файла из `SysWOW64` (WoW64: дамп пишет путь
+`System32`, на диске там 64-битный файл), 1 — без захваченного заголовка
+(`PE0236` у двери; в диагностику не идёт — модуль без `MZ` молчит, как у
+остальных директорий; у файла `RSDS` нет), 6 — файла нет на этой машине.
+Расхождений с байтами 0.
+
+**Разница правил (по байтам, без потерь на сверке).** rdex читает запись без
+пути (24 байта) и путь без NUL до конца записи — ключ GUID/age цел, путь —
+только подсказка имени (`pdb_basename` такой не пропустит); мы отказывали.
+Директория с `rva`/`size`, один из которых 0, — «нет каталога» (как у
+загрузчика); мы отказывали. Потолок записей 64 (у нас было 4096; линкер
+пишет < 10). Обратная сторона «всё или ничего» у rdex: чужая запись сверх
+потолка или на незахваченной странице отказывает и ключ `RSDS` — на сверке
+0 случаев; просьба R30.2 (`DebugPayload::NotRead { size, refusal }` у записи для отказов
+уровня нагрузки, отказ целиком — только уровня каталога; по желанию). Запись
+CodeView только в файле (`AddressOfRawData = 0`) на сверке одна — `crtdll.dll` (`NB10`).
+
+**Тесты.** `debug_dir_test` (9): ключ в обоих режимах, нет каталога,
+`PE0237` (1/27/29 байт), `PE0238` (65 записей), две разные `RSDS` и повтор
+одной, `PE0239`/`PE0240`/`PE0241` нагрузки, короткая и незавершённая
+запись, модуль дампа дверью по памяти, незахваченная нагрузка `PE0243` с
+модулем и базой, `ntdll`/`kernel32`/`shell32` — один ключ обеими дверями,
+`pdb_basename`. `pdb_attachment_test`: отказ каталога — строка
+`image_diagnostics` с кодом (группа уровня ошибки) и отказ PDB с ним.
+
+**Ворота** (release, `target` на D:): `corpus_gate`, `c_honesty_gate`,
+`signature_gate`, `oracle3_gate`, `hostile_gate`, `rdex_parity` — PASS;
+`mirror_test` — первый прогон FAIL на `a_non_code_address_is_an_error_with_the_cli_text`:
+в stderr чужая строка хлебной крошки «the previous run of vectre.exe (pid …)
+ended while computing: vectre ssa notepad.exe» (прогон 703 с под нагрузкой
+сборок других агентов; не связано с каталогом отладки), повтор — PASS.
+`cargo xtask check` одним прогоном на `7bfd8d00` (код `d84b97e9`) — PASS, все 11 шагов
+(fmt, clippy, clippy-shipped, doc, doc-private, tests, tests-db, tests-lift, tests-mcp, tests-cli, deny).
+
+**Ресурсы.** `TMP`/`TEMP` — `target/tmp`; проба и выводы — `E:/tmp/dbg1`,
+удалено в конце пачки.

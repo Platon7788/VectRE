@@ -163,3 +163,28 @@ fn renamed_image_uses_the_rsds_basename_and_prefers_a_matching_sidecar() {
     assert_eq!(vect_db::pdb_status(&db, img), &vect_db::PdbStatus::Accepted);
     assert!(vect_db::pdb_names(&db, img).values().any(|n| n == "sign"));
 }
+
+#[path = "helpers/pe_fixture.rs"]
+mod pe_fixture;
+
+/// DBG-1: отказ rdex читать каталог отладки — строка диагностики образа с
+/// его кодом (группа ошибок по коду), и PDB к такому образу не
+/// прикладывается, называя тот же код.
+#[test]
+fn a_refused_debug_directory_is_an_image_diagnostic_and_rejects_the_pdb() {
+    let mut file = pe_fixture::x64().build();
+    let slot = 0x98 + 112 + 6 * 8;
+    file[slot..slot + 4].copy_from_slice(&0x3000u32.to_le_bytes());
+    file[slot + 4..slot + 8].copy_from_slice(&27u32.to_le_bytes());
+    let (db, img) = vect_db::open(&file).unwrap();
+    let lines = vect_db::image_diagnostics(&db, img);
+    let ours: Vec<_> = lines.iter().filter(|l| l.starts_with("debug directory: ")).collect();
+    assert!(matches!(&ours[..], [l] if l.starts_with("debug directory: PE0237: ")), "{lines:?}");
+    let groups = vect_db::group_diagnostics(lines);
+    let group = groups.iter().find(|g| g.code.as_deref() == Some("PE0237")).unwrap();
+    assert_eq!(group.level, vect_db::DiagLevel::Error);
+    let pdb = std::fs::read(corpus("cond-x64-Od.pdb")).unwrap();
+    let (db, img) = vect_db::open_with_pdb(&file, Some(&pdb)).unwrap();
+    let vect_db::PdbStatus::Rejected(message) = vect_db::pdb_status(&db, img) else { panic!() };
+    assert!(message.starts_with("PDB linkage: PE0237: "), "{message}");
+}
