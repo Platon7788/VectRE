@@ -87,15 +87,16 @@
 // прочие записи, из файла и из памяти), его отказ с кодами `PE0236`…`PE0243`
 // и типизированные двери (R30-CODES), `objects::ObjectExtent` — на чём
 // стоит протяжённость объекта у `Census::object_at`; `Census` закреплён
-// `Send + Sync`, цена переписи измерена. Нашему коду править нечего сейчас:
-// замена `vect_image::codeview` на читатель каталога отладки rdex — своя
-// пачка после паузы владельца. Поднят с локального `main` remu64 (f8c1d7c1)
+// `Send + Sync`, цена переписи измерена. Пачка DBG-1 заменила наш временный
+// разбор `RSDS` (`codeview.rs`, удалён) читателем rdex: ключ PDB —
+// `Image::pdb_key` (файл) и `Image::module_pdb_key` (модуль дампа, дверь по
+// памяти), отказ с кодом — в `vect_db::image_diagnostics`. Поднят с локального `main` remu64 (f8c1d7c1)
 // до публикации: `refs/facts/published` = 0f6148d4, там ещё 19 (проверено
 // 2026-10-09).
 const _: () = assert!(rdex::facts::FACTS_VERSION == 20);
 
 mod cancel;
-mod codeview;
+mod debug_dir;
 mod directories;
 mod exports;
 mod heaps;
@@ -109,7 +110,7 @@ mod seeds;
 pub mod test_input;
 
 pub use cancel::{Cancel, Cancelled};
-pub use codeview::{CodeView, codeview, pdb_basename};
+pub use debug_dir::{PdbKeyError, pdb_basename};
 pub use directories::{ExportedSymbol, FunctionBounds};
 pub use heaps::{HeapWalk, heap_diagnostics, width_bits};
 pub use imports::Import;
@@ -117,5 +118,7 @@ pub use minidump::{
     DumpMeta, GuessedProtection, HeaderlessModule, HiddenEvidence, HiddenModuleInfo, LdrList,
 };
 pub use pe::{ByteStretch, Image, ImageError, Module, Section};
+/// Ключ PDB (`RSDS`: GUID, age, записанный путь) — тип rdex как есть.
+pub use rdex::facts::PdbInfo;
 pub use relocs::PointerRelocations;
 pub use seeds::{SeedEntry, SeedKind};
