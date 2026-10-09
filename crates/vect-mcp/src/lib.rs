@@ -202,6 +202,9 @@ impl VectServer {
     pub fn new(ws: Arc<Workspace>) -> Self {
         let mut tool_router = Self::tool_router();
         tool_router.merge(Self::images_tool_router());
+        tool_router.merge(Self::image_tool_router());
+        tool_router.merge(Self::decomp_tool_router());
+        tool_router.merge(Self::patches_tool_router());
         tool_router.merge(Self::server_info_tool_router());
         tool_router.merge(Self::changes_tool_router());
         tool_router.merge(Self::writes_tool_router());

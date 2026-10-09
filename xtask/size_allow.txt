@@ -5,7 +5,6 @@
 crates/vect-decomp/src/structure_build.rs 3964
 crates/vect-decomp/src/out_of_ssa.rs 2759
 crates/vect-lift/tests/oracle_mode64.rs 1735
-crates/vect-mcp/src/tools/mod.rs 1694
 crates/vect-decomp/src/c_print.rs 1487
 crates/vect-image/src/pe.rs 1463
 crates/vect-project/src/lib.rs 1431
