@@ -95,7 +95,10 @@ pub(crate) fn stack_offset(high: &HighFunc, addr: ExprId, abi: &Abi) -> Option<i
                     }
                     None => None,
                 };
-                return base.map(|k| k.wrapping_add(acc));
+                // Адрес — в ширине указателя: на x86 `ebp + 4294967280` —
+                // это `ebp - 16`, не слот за 4 ГиБ.
+                let k = base?.wrapping_add(acc);
+                return Some(if abi.bits == 32 { i64::from(k as i32) } else { k });
             }
             ExprKind::Op {
                 code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt, args, ..
@@ -186,4 +189,29 @@ pub(crate) fn expr_is_sp_fp(high: &HighFunc, id: ExprId, abi: &Abi) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// На x86 смещение адреса — в ширине указателя: `ebp + 0xFFFFFFF0`
+    /// (так `lea eax, [ebp-10h]` приходит из подъёма в CRT) — это `ebp - 16`,
+    /// а не слот за 4 ГиБ (`&s4294967276` в печати до правки).
+    #[test]
+    fn a_32_bit_displacement_wraps_to_the_pointer_width() {
+        let abi = Abi::for_bits(32);
+        let mut h = HighFunc::empty();
+        let ebp = h.intern_var("v10".into(), TypeHint::Unknown { size: 4 }, VarOrigin::Scratch);
+        h.stack = vec![(ebp, Some(-4))];
+        let base = h.intern(ExprKind::Var(ebp));
+        let k = h.intern(ExprKind::Const { value: 0xFFFF_FFF0, size: 4 });
+        let addr = h.intern(ExprKind::Op {
+            code: OpCode::IntAdd,
+            args: smallvec::smallvec![base, k],
+            size: 4,
+        });
+        assert_eq!(stack_offset(&h, addr, &abi), Some(-20));
+        assert_eq!(stack_offset(&h, addr, &Abi::for_bits(64)), Some(0xFFFF_FFEC));
+    }
 }

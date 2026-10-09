@@ -8,7 +8,7 @@ use crate::frame::Rel;
 /// такие; `Some(k)` — если у всех одно и то же `Known(k)`.
 ///
 /// `Known` и `Indexed` — адрес стека (`Indexed` — массив в кадре, смещение
-/// не одно). `Lost` — «вело род от SP, стало неизвестно что»: у самого SP/FP
+/// не одно); без одного смещения в список попадает только SP/FP. `Lost` — «вело род от SP, стало неизвестно что»: у самого SP/FP
 /// это выровненный стек (`and esp, -8`) — адрес; у другой переменной — данные,
 /// посчитанные из адреса (`cookie ^ ebp` в `eax` для `__security_cookie`), и
 /// печать обязана их вывести, а не спрятать как SP.
@@ -23,12 +23,22 @@ pub(super) fn of_frame(
             matches!(x.origin, VarOrigin::LiveOut { slot } if slot == abi.sp.offset || slot == abi.fp.offset)
         })
     };
+    let sp_reg = |v: VarId| {
+        vars.get(v.index()).is_some_and(
+            |x| matches!(x.origin, VarOrigin::LiveOut { slot } if slot == abi.sp.offset),
+        )
+    };
     // Переменная → (все значения — стек, общее смещение).
     let mut by_var: std::collections::BTreeMap<u32, (bool, Option<Option<i64>>)> =
         std::collections::BTreeMap::new();
+    // Переменные, у которых есть значение с потерянным смещением (`Lost`).
+    let mut lost: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     for (i, v) in var_of.iter().enumerate() {
         let Some(v) = *v else { continue };
         let rel = frame.rel.get(i).copied().unwrap_or(Rel::Top);
+        if rel == Rel::Lost {
+            lost.insert(v.0);
+        }
         let here = match rel {
             Rel::Known(k) => Some(Some(k)),
             Rel::Indexed(_) => Some(None),
@@ -47,9 +57,18 @@ pub(super) fn of_frame(
             }
         }
     }
+    // Адрес без одного смещения (массив в кадре `Indexed`, разные смещения
+    // по путям) — обычное значение: его присваивание печатается
+    // (`v146 = &s_m88 + i * 16`), иначе чтение остаётся без определения
+    // (arrays-x64-O1 `0x14000103C`; `ebp` строки массива на x86 `-O1`). В
+    // списке без смещения остаются сам SP и потерянный адрес (`Lost`).
     by_var
         .into_iter()
-        .filter_map(|(v, (all, k))| if all { Some((VarId(v), k?)) } else { None })
+        .filter_map(|(v, (all, k))| {
+            let k = k?;
+            let keep = k.is_some() || sp_reg(VarId(v)) || lost.contains(&v);
+            (all && keep).then_some((VarId(v), k))
+        })
         .collect()
 }
 
