@@ -22,7 +22,14 @@ pub(super) struct Saves {
 
 impl Saves {
     /// Слоты сохранения по High (выход из SSA уже сделан: то, что печатается).
-    pub(super) fn find(high: &HighFunc, st: &Structured, abi: &Abi) -> Saves {
+    /// `taken` — слоты, чей адрес печать выводит (`&слот`): слот, адрес
+    /// которого ушёл, — не слот сохранения.
+    pub(super) fn find(
+        high: &HighFunc,
+        st: &Structured,
+        abi: &Abi,
+        taken: &BTreeSet<i64>,
+    ) -> Saves {
         let entry: HashMap<VarId, u64> = high
             .entry_values
             .iter()
@@ -106,7 +113,7 @@ impl Saves {
             .filter_map(|(k, reg)| {
                 let reg = reg?;
                 let back = restores.get(&k).is_none_or(|r| r.len() == 1 && r.contains(&reg));
-                (back && !other_reads.contains(&k)).then_some((k, reg))
+                (back && !other_reads.contains(&k) && !taken.contains(&k)).then_some((k, reg))
             })
             .collect();
         Saves { slots }

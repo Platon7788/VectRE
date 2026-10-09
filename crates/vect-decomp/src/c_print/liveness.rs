@@ -7,7 +7,7 @@ pub(super) fn reachable_print_vars(
     high: &HighFunc,
     st: &Structured,
     abi: &Abi,
-    saves: &saves::Saves,
+    fu: &FrameUse,
 ) -> HashSet<VarId> {
     let mut used = HashSet::new();
     let Some(root) = st.root else {
@@ -33,7 +33,7 @@ pub(super) fn reachable_print_vars(
                 // перед `switch` ([`emit_dispatch_copies`]).
                 if let Some(b) = dispatch.and_then(|d| high.block(d)) {
                     for s in b.stmts.iter().filter(|s| matches!(s, Stmt::Assign { .. })) {
-                        mark_stmt_print_vars(high, s, abi, saves, &mut used);
+                        mark_stmt_print_vars(high, s, abi, fu, &mut used);
                     }
                 }
             }
@@ -43,7 +43,7 @@ pub(super) fn reachable_print_vars(
             Region::Leaf(bid) => {
                 if let Some(b) = high.block(bid) {
                     for s in &b.stmts {
-                        mark_stmt_print_vars(high, s, abi, saves, &mut used);
+                        mark_stmt_print_vars(high, s, abi, fu, &mut used);
                     }
                 }
             }
@@ -62,30 +62,21 @@ pub(super) fn mark_stmt_print_vars(
     high: &HighFunc,
     s: &Stmt,
     abi: &Abi,
-    saves: &saves::Saves,
+    fu: &FrameUse,
     used: &mut HashSet<VarId>,
 ) {
     // Сохранение и восстановление callee-saved печать не выводит.
-    if saves.is_save(high, s, abi)
-        || matches!(s, Stmt::Assign { dst, src, .. } if saves.is_restore(high, *dst, *src, abi))
+    if fu.elides_store(high, s, abi)
+        || matches!(s, Stmt::Assign { dst, src, .. } if fu.elides_assign(high, *dst, *src, abi))
     {
         return;
     }
     match s {
         Stmt::Assign { dst, src, .. } => {
-            // Assign на SP/FP (или из них) печать пропускает целиком — ни dst,
-            // ни переменные источника (`v4 = rsp - 24`) не объявляем, если
-            // имя больше нигде не живёт. SP/FP в деревьях — mark_expr.
-            if !(is_sp_fp_id(high, *dst, abi) || expr_is_sp_fp(high, *src, abi)) {
-                used.insert(*dst);
-                mark_expr_print_vars(high, *src, abi, used);
-            }
+            used.insert(*dst);
+            mark_expr_print_vars(high, *src, abi, used);
         }
         Stmt::Store { addr, val, class, .. } => {
-            // Запись значения из SP/FP печать тоже пропускает.
-            if expr_is_sp_fp(high, *val, abi) {
-                return;
-            }
             if frame_slot(high, *addr, *class, abi).is_none() {
                 mark_expr_print_vars(high, *addr, abi, used);
             }
@@ -128,42 +119,57 @@ pub(super) fn mark_expr_print_vars(
         if !seen.insert(e) {
             continue;
         }
+        // Адрес стека печатается `&слот` — переменных в нём нет.
+        if stack_address(high, e, abi).is_some() {
+            continue;
+        }
         match *high.expr(e) {
-            ExprKind::Op { code, ref args, .. } if identities::zero(high, code, args) => {}
             ExprKind::Const { .. } => {}
             ExprKind::Var(v) => {
                 used.insert(v);
             }
-            ExprKind::Op { code: OpCode::Piece, ref args, .. } => {
-                stack.extend(args.get(1).or(args.first()).copied());
-            }
-            ExprKind::Op { code: OpCode::SubPiece, ref args, .. }
-                if abi.bits == 32
-                    && args
-                        .get(1)
-                        .and_then(|&k| as_const(high, k))
-                        .is_some_and(|b| b.saturating_mul(8) >= 32) =>
-            {
-                // Произведение через переменную печать берёт из последнего
-                // присваивания этой переменной — его операнды отмечены там.
-                if let Some(&a) = args.first() {
-                    match high.expr(a) {
-                        ExprKind::Op { code: OpCode::IntMult, args: m, .. } => {
-                            stack.extend(m.iter().copied());
-                        }
-                        ExprKind::Op { code: OpCode::IntSExt, args: m, .. } => {
-                            stack.extend(m.first().copied());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            ExprKind::Op { ref args, .. } => stack.extend(args.iter().copied()),
+            ExprKind::Op { .. } => printed_operands(high, e, abi, &mut stack),
             ExprKind::Load { addr, class, .. } => {
                 if frame_slot(high, addr, class, abi).is_none() {
                     stack.push(addr);
                 }
             }
         }
+    }
+}
+
+/// Операнды `e`, которые печать выводит ([`emit_op`]): у `piece` — младшая
+/// половина; на 32 битах `subpiece` старше слова — операнды произведения
+/// (`__vect_umulh`) или знакового расширения, иначе `0`; тождественный ноль
+/// — без операндов. Общие правила для всех, кто судит по напечатанному.
+pub(super) fn printed_operands(high: &HighFunc, e: ExprId, abi: &Abi, out: &mut Vec<ExprId>) {
+    let ExprKind::Op { code, ref args, .. } = *high.expr(e) else { return };
+    if identities::zero(high, code, args) {
+        return;
+    }
+    match code {
+        OpCode::Piece => out.extend(args.get(1).or(args.first()).copied()),
+        OpCode::SubPiece
+            if abi.bits == 32
+                && args
+                    .get(1)
+                    .and_then(|&k| as_const(high, k))
+                    .is_some_and(|b| b.saturating_mul(8) >= 32) =>
+        {
+            // Произведение через переменную печать берёт из последнего
+            // присваивания этой переменной — его операнды отмечены там.
+            if let Some(&a) = args.first() {
+                match high.expr(a) {
+                    ExprKind::Op { code: OpCode::IntMult, args: m, .. } => {
+                        out.extend(m.iter().copied());
+                    }
+                    ExprKind::Op { code: OpCode::IntSExt, args: m, .. } => {
+                        out.extend(m.first().copied());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => out.extend(args.iter().copied()),
     }
 }

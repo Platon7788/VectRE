@@ -252,44 +252,6 @@ pub(super) fn printed_vars(
     out
 }
 
-/// Значение выведено из SP/FP копиями, расширениями и `±` — печать такое
-/// присваивание не выводит.
-pub(super) fn expr_sp_fp(cx: &Cx<'_>, id: ExprId) -> bool {
-    let mut stack = vec![id];
-    let mut seen: FxHashSet<ExprId> = FxHashSet::default();
-    while let Some(e) = stack.pop() {
-        if !seen.insert(e) {
-            continue;
-        }
-        match cx.high.expr(e) {
-            ExprKind::Var(v) => {
-                if cx.vars.get(v.index()).is_some_and(|x| cx.is_sp_fp(x)) {
-                    return true;
-                }
-            }
-            // Адрес — только младшая часть: `piece(старое, адрес)`; старшая
-            // половина регистра поверх адреса (`subpiece(sp, 4)`) — не адрес.
-            ExprKind::Op { code: OpCode::Piece, args, .. } => stack.extend(args.get(1).copied()),
-            ExprKind::Op { code: OpCode::SubPiece, args, .. } => {
-                if args
-                    .get(1)
-                    .is_some_and(|&k| matches!(cx.high.expr(k), ExprKind::Const { value: 0, .. }))
-                {
-                    stack.extend(args.first().copied());
-                }
-            }
-            ExprKind::Op {
-                code:
-                    OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::IntAdd | OpCode::IntSub,
-                args,
-                ..
-            } => stack.extend(args.iter().copied()),
-            _ => {}
-        }
-    }
-    false
-}
-
 /// Выражение без чтений памяти и интринсиков: его можно не вычислять.
 pub(super) fn expr_pure(high: &HighFunc, id: ExprId) -> bool {
     let mut stack = vec![id];

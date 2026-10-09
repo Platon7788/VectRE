@@ -219,3 +219,24 @@ fn constant_conditions() {
 ";
     assert!(names(t).is_empty());
 }
+
+/// Унарный `&` — адрес слота, не чтение его значения; бинарный `&` — чтение.
+#[test]
+fn address_of_is_not_a_read() {
+    let t = "uint32_t f(uint32_t a0) {
+    uint32_t v1;
+    uint32_t s_m16;
+    sub_1((uint32_t)&s_m16);
+    v1 = (uint32_t)(a0 & s_m16);
+    return v1;
+}
+";
+    assert_eq!(names(t), vec!["s_m16".to_owned()]);
+    let t = "uint32_t f(uint32_t a0) {
+    uint32_t s_m16;
+    sub_1((uint32_t)&s_m16);
+    return a0;
+}
+";
+    assert!(names(t).is_empty());
+}

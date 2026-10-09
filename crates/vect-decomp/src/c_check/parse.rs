@@ -311,6 +311,11 @@ impl Parser {
             if before.ends_with("->") || before.ends_with('.') {
                 continue;
             }
+            // `&s_m16` — адрес, не чтение значения: печать ставит унарный
+            // `&` вплотную к имени, бинарные `&`/`&&` — с пробелами.
+            if start > 0 && b[start - 1] == b'&' && (start < 2 || b[start - 2] != b'&') {
+                continue;
+            }
             let word = &expr[start..k];
             if self.index.contains_key(word) || local_like(word) {
                 let i = self.name_index(word);

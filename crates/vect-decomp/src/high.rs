@@ -374,7 +374,7 @@ pub fn build_high(
     let (phi_blocks, entry_values) = var_provenance(ssa, &b.var_of);
     let (phi_args, ret_values) = ssa_edges(ssa, &b.var_of, &b.blocks);
     let stack = stack::of_frame(frame, &b.var_of, &b.vars, abi);
-    let high = HighFunc {
+    let mut high = HighFunc {
         exprs: b.exprs,
         vars: b.vars,
         phi: b.phi,
@@ -392,6 +392,10 @@ pub fn build_high(
         ret_values,
         stack,
     };
+    // Без сведений кадра печать судит по имени регистра — не смешивать.
+    if !high.stack.is_empty() {
+        stack::close_over_assigns(&mut high, abi);
+    }
     if b.diagnostics.is_empty() {
         Partial::complete(high)
     } else {

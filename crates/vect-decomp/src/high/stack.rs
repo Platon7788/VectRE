@@ -73,3 +73,64 @@ impl HighFunc {
         })
     }
 }
+
+/// Переменные, которых кадр не посчитал (временные High: `v5 = rsp - 120`
+/// на x64 — значение SSA без регистра), но **каждое** определение которых —
+/// `Assign` адреса стека с одним и тем же доказанным смещением: тоже адрес
+/// `SP входа + k`. Иначе присваивание такой переменной печать пропускала как
+/// «из SP», а чтение оставалось без определения (lu4 `0x18001CD10`:
+/// `sub_180001492(…, v5 + 64, 48)`). Переменная с результатом вызова, φ,
+/// параметр или значение на входе — не сюда. До неподвижной точки: цепочки
+/// `v6 = v5 + 8`.
+pub(super) fn close_over_assigns(high: &mut HighFunc, abi: &Abi) {
+    let n = high.vars.len();
+    let mut other_def = vec![false; n];
+    let mut defs: Vec<Vec<ExprId>> = vec![Vec::new(); n];
+    for b in &high.blocks {
+        for s in &b.stmts {
+            match s {
+                Stmt::Assign { dst, src, .. } if dst.index() < n => defs[dst.index()].push(*src),
+                Stmt::Call { ret: Some(r), .. } if r.index() < n => other_def[r.index()] = true,
+                _ => {}
+            }
+        }
+    }
+    for &(v, _) in &high.entry_values {
+        if v.index() < n {
+            other_def[v.index()] = true;
+        }
+    }
+    for (i, v) in high.vars.iter().enumerate() {
+        if matches!(v.origin, VarOrigin::Param { .. } | VarOrigin::Frame { .. })
+            || high.phi.get(i).copied().unwrap_or(false)
+        {
+            other_def[i] = true;
+        }
+    }
+    loop {
+        let mut added = Vec::new();
+        for i in 0..n {
+            let v = VarId(i as u32);
+            if other_def[i] || defs[i].is_empty() || high.stack_rel(v).is_some() {
+                continue;
+            }
+            let mut k = None;
+            let all =
+                defs[i].iter().all(|&src| match crate::c_print::stack_offset(high, src, abi) {
+                    Some(o) if k.is_none_or(|x| x == o) => {
+                        k = Some(o);
+                        true
+                    }
+                    _ => false,
+                });
+            if all && let Some(k) = k {
+                added.push((v, Some(k)));
+            }
+        }
+        if added.is_empty() {
+            break;
+        }
+        high.stack.extend(added);
+        high.stack.sort_by_key(|&(v, _)| v.0);
+    }
+}

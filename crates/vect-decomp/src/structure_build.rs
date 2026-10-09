@@ -2903,11 +2903,10 @@ fn block_cost(high: &HighFunc, b: BlockId) -> (u32, u32) {
     for s in &bl.stmts {
         let printed = match s {
             Stmt::Assign { dst, src, .. } => {
-                !crate::c_print::is_sp_fp_id(high, *dst, &abi)
-                    && !crate::c_print::expr_is_sp_fp(high, *src, &abi)
-                    && !restore(*dst, *src)
+                !crate::c_print::is_sp_fp_id(high, *dst, &abi) && !restore(*dst, *src)
             }
-            Stmt::Store { val, .. } => !crate::c_print::expr_is_sp_fp(high, *val, &abi),
+            // Адрес стека в слот кадра — служебная запись (оценка, не печать).
+            Stmt::Store { .. } => crate::c_print::frame_address_store(high, s, &abi).is_none(),
             Stmt::Call { .. } => {
                 calls = calls.saturating_add(1);
                 true

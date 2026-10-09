@@ -26,6 +26,14 @@ pub(super) fn emit_expr(p: &mut Printer, high: &HighFunc, id: ExprId) {
 }
 
 pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
+    // Адрес стека, смещение которого доказал кадр, — адрес слота (CS-0).
+    if let Some(k) = stack_address(high, id, &p.abi) {
+        p.write("(");
+        p.write(tname(&p.abi, false, p.abi.ptr));
+        p.write(")&");
+        p.write(&slot_c_name(k));
+        return;
+    }
     match high.expr(id) {
         ExprKind::Var(vid) => p.write(&var_c_name(&high.vars[vid.index()])),
         ExprKind::Const { value, size } => p.write(&const_in_width(*value, *size).to_string()),

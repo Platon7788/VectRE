@@ -149,19 +149,21 @@ impl<'a> Cx<'a> {
                         };
                         match s {
                             Stmt::Assign { dst, src, .. } => {
-                                let sp = self.is_sp_fp(&self.vars[dst.index()])
-                                    || expr_sp_fp(self, *src);
+                                // Присваивание адресу стека печать не выводит;
+                                // значение из адреса стека — выводит (`&слот`).
+                                let sp = self.is_sp_fp(&self.vars[dst.index()]);
                                 if !sp && !is_self_assign(self.high, s) {
                                     add(*src, false, &mut u);
                                 }
                             }
+                            // Запись адреса стека печать выводит (`&слот`),
+                            // кроме служебной; чтения сверх печатного —
+                            // лишь держат определения живыми.
                             Stmt::Store { addr, val, class, .. } => {
-                                if !expr_sp_fp(self, *val) {
-                                    if !matches!(class, crate::high::AliasClass::Frame { .. }) {
-                                        add(*addr, false, &mut u);
-                                    }
-                                    add(*val, false, &mut u);
+                                if !matches!(class, crate::high::AliasClass::Frame { .. }) {
+                                    add(*addr, false, &mut u);
                                 }
+                                add(*val, false, &mut u);
                             }
                             Stmt::Call { target, args, .. } => {
                                 if let CallTarget::Indirect(e) = target {

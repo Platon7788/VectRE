@@ -6,6 +6,12 @@
 use super::*;
 use crate::c_check::{CheckSkip, UndefinedRead, undefined_reads};
 
+/// Причина чтения слота, чей адрес печать вывела (`&слот`).
+const ESCAPED: &str = concat!(
+    "адрес слота кадра уходит из функции (вызов или память), ",
+    "запись в него не доказана — может писать вызываемый"
+);
+
 /// Сколько имён назвать в одной диагностике; остальные — «и ещё N».
 const NAMED: usize = 8;
 
@@ -67,12 +73,17 @@ pub(super) fn check(p: &mut Printer, high: &HighFunc) {
         .iter()
         .take(NAMED)
         .map(|r| {
-            let why = match by_name.get(&r.name) {
-                Some(v) => reason(v, &p.abi, &assigned, &entry),
-                None if r.name.starts_with('s') => {
-                    "слот кадра, смещение которого от SP входа не доказано, без объявления".into()
+            let taken = slot_offset(&r.name).filter(|k| p.frame.taken.contains(k));
+            let why = match (by_name.get(&r.name), slot_offset(&r.name)) {
+                // Адрес ушёл в вызов или в память: что туда пишут, сводки не
+                // доказывают — граница, не выдуманное определение.
+                _ if taken.is_some() => ESCAPED.into(),
+                (Some(v), _) => reason(v, &p.abi, &assigned, &entry),
+                (None, Some(k)) if p.frame.slots.contains_key(&k) => {
+                    "слот кадра читается до записи".into()
                 }
-                None => "имя без объявления".into(),
+                (None, Some(_)) => "слот кадра без объявления".into(),
+                (None, None) => "имя без объявления".into(),
             };
             format!("{} (строка {}) — {why}", r.name, r.line)
         })
@@ -85,6 +96,15 @@ pub(super) fn check(p: &mut Printer, high: &HighFunc) {
         addr,
         message: format!("печать C: чтение без определения на каком-то пути: {}", parts.join("; ")),
     });
+}
+
+/// Смещение слота кадра по имени печати: `s_m16` → -16, `s8` → 8.
+fn slot_offset(name: &str) -> Option<i64> {
+    let digits = |x: &str| x.parse::<i64>().ok();
+    match name.strip_prefix("s_m") {
+        Some(r) => digits(r).map(|k| -k),
+        None => name.strip_prefix('s').and_then(digits),
+    }
 }
 
 /// Адрес инструкции первого чтения: спан на его строке.

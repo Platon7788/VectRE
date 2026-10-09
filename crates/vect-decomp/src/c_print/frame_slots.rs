@@ -1,7 +1,10 @@
 //! Frame slots in C: SP/FP-relative addresses, slot names and declarations.
 use super::*;
 
-pub(super) fn emit_frame_slots(p: &mut Printer, high: &HighFunc, st: &Structured, sig: &Signature) {
+/// Поставщик значения слота адреса возврата (смещение 0 от SP на входе).
+pub(super) const RETURN_ADDRESS: &str = "__vect_return_address";
+
+pub(super) fn emit_frame_slots(p: &mut Printer, high: &HighFunc, sig: &Signature) {
     let named: Vec<i64> = high
         .vars
         .iter()
@@ -10,15 +13,22 @@ pub(super) fn emit_frame_slots(p: &mut Printer, high: &HighFunc, st: &Structured
             _ => None,
         })
         .collect();
-    for (offset, size) in collect_slots(high, st, &p.abi) {
-        if offset == 0 || named.contains(&offset) || p.saves.has(offset) {
+    let slots: Vec<(i64, u16)> = p.frame.slots.iter().map(|(&k, &s)| (k, s)).collect();
+    for (offset, size) in slots {
+        if named.contains(&offset) || p.frame.saves.has(offset) {
             continue;
         }
         p.write("    ");
         p.write(tname(&p.abi, false, size));
         p.write(" ");
         p.write(&slot_c_name(offset));
-        if let Some(i) = param_index_at(offset, &p.abi, sig) {
+        // Слот адреса возврата: значение задаёт вызывающий `call` — вход
+        // машины, как `__vect_fs_base()` (CS-0).
+        if offset == 0 {
+            p.write(" = ");
+            p.write(RETURN_ADDRESS);
+            p.write("()");
+        } else if let Some(i) = param_index_at(offset, &p.abi, sig) {
             p.write(" = a");
             p.write(&i.to_string());
         }
@@ -70,7 +80,7 @@ pub(super) fn as_const(high: &HighFunc, id: ExprId) -> Option<u64> {
 /// Одна ветка на уровень — константная сторона `IntAdd` не может быть
 /// стековой (`as_const` видит только `Const` за расширениями), так что
 /// обход линеен.
-pub(super) fn stack_offset(high: &HighFunc, addr: ExprId, abi: &Abi) -> Option<i64> {
+pub(crate) fn stack_offset(high: &HighFunc, addr: ExprId, abi: &Abi) -> Option<i64> {
     let mut e = addr;
     let mut acc = 0i64;
     for _ in 0..MAX_CHAIN {
@@ -88,10 +98,15 @@ pub(super) fn stack_offset(high: &HighFunc, addr: ExprId, abi: &Abi) -> Option<i
                 return base.map(|k| k.wrapping_add(acc));
             }
             ExprKind::Op {
-                code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece,
-                args,
-                ..
+                code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt, args, ..
             } => *args.first()?,
+            // Младшая часть адреса — тот же адрес; старшая — нет.
+            ExprKind::Op { code: OpCode::SubPiece, args, .. } => {
+                if args.get(1).and_then(|&k| as_const(high, k)) != Some(0) {
+                    return None;
+                }
+                *args.first()?
+            }
             ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
                 if let Some(c) = as_const(high, args[1]) {
                     acc = acc.wrapping_add(c as i64);
@@ -120,108 +135,6 @@ pub(super) fn frame_slot(
     match class {
         AliasClass::Frame { offset } => Some(offset),
         _ => stack_offset(high, addr, abi),
-    }
-}
-
-pub(super) fn collect_slots(high: &HighFunc, st: &Structured, abi: &Abi) -> BTreeMap<i64, u16> {
-    let mut m = BTreeMap::new();
-    let Some(root) = st.root else {
-        return m;
-    };
-    for id in regions_preorder(st, root) {
-        match *st.region(id) {
-            Region::If { cond, .. } | Region::While { cond, .. } | Region::DoWhile { cond, .. } => {
-                collect_slot_expr(high, abi, cond, &mut m);
-            }
-            Region::For { init, cond, step, .. } => {
-                if let Some(e) = init {
-                    collect_slot_expr(high, abi, e, &mut m);
-                }
-                collect_slot_expr(high, abi, cond, &mut m);
-                if let Some(e) = step {
-                    collect_slot_expr(high, abi, e, &mut m);
-                }
-            }
-            Region::Switch { val, .. } => collect_slot_expr(high, abi, val, &mut m),
-            Region::Return { val: Some(e) } | Region::JumpInd { target: e } => {
-                collect_slot_expr(high, abi, e, &mut m)
-            }
-            Region::Leaf(bid) => {
-                if let Some(b) = high.block(bid) {
-                    for s in &b.stmts {
-                        collect_slots_stmt(high, abi, s, &mut m);
-                    }
-                }
-            }
-            Region::Seq(_)
-            | Region::Opaque { .. }
-            | Region::Break
-            | Region::Continue
-            | Region::Goto(_)
-            | Region::Return { val: None } => {}
-        }
-    }
-    m
-}
-
-pub(super) fn collect_slots_stmt(high: &HighFunc, abi: &Abi, s: &Stmt, m: &mut BTreeMap<i64, u16>) {
-    match s {
-        Stmt::Assign { dst, src, .. } => {
-            if is_sp_fp_id(high, *dst, abi) || expr_is_sp_fp(high, *src, abi) {
-                return;
-            }
-            collect_slot_expr(high, abi, *src, m);
-        }
-        Stmt::Store { addr, val, size, class, .. } => {
-            if expr_is_sp_fp(high, *val, abi) {
-                return;
-            }
-            collect_slot_expr(high, abi, *addr, m);
-            collect_slot_expr(high, abi, *val, m);
-            if let Some(o) = frame_slot(high, *addr, *class, abi) {
-                m.entry(o).and_modify(|s| *s = (*s).max(*size)).or_insert(*size);
-            }
-        }
-        Stmt::Call { target, args, .. } => {
-            if let CallTarget::Indirect(e) = target {
-                collect_slot_expr(high, abi, *e, m);
-            }
-            for &a in args {
-                collect_slot_expr(high, abi, a, m);
-            }
-        }
-        Stmt::Branch { cond: Some(c), .. } => collect_slot_expr(high, abi, *c, m),
-        Stmt::Return { val: Some(v), .. } | Stmt::JumpInd { target: v, .. } => {
-            collect_slot_expr(high, abi, *v, m)
-        }
-        Stmt::Branch { cond: None, .. } | Stmt::Return { val: None, .. } => {}
-    }
-}
-
-/// Слоты кадра в дереве `id`: стеком, не рекурсией, и каждый узел — один
-/// раз (после деобфускации дерево может делить поддеревья).
-pub(super) fn collect_slot_expr(
-    high: &HighFunc,
-    abi: &Abi,
-    id: ExprId,
-    slots: &mut BTreeMap<i64, u16>,
-) {
-    let mut stack = vec![id];
-    let mut seen = HashSet::new();
-    while let Some(e) = stack.pop() {
-        if !seen.insert(e) {
-            continue;
-        }
-        match *high.expr(e) {
-            ExprKind::Const { .. } | ExprKind::Var(_) => {}
-            ExprKind::Op { ref args, .. } => stack.extend(args.iter().copied()),
-            ExprKind::Load { addr, size, class } => {
-                stack.push(addr);
-                if let Some(o) = frame_slot(high, addr, class, abi) {
-                    slots.entry(o).and_modify(|s| *s = (*s).max(size)).or_insert(size);
-                }
-            }
-        }
     }
 }
 

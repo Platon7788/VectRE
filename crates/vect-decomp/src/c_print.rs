@@ -18,7 +18,7 @@
 //! напечатанное присваивание `rax`». Объявления не инициализируются: чтение
 //! неопределённого значения — диагностика выхода из SSA, а не `= 0`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use vect_ir::{BlockId, OpCode, Varnode};
 
@@ -40,7 +40,10 @@ mod expr;
 use expr::*;
 mod frame_slots;
 use frame_slots::*;
-pub(crate) use frame_slots::{expr_is_sp_fp, is_sp_fp_id};
+mod frame_use;
+pub(crate) use frame_slots::{expr_is_sp_fp, is_sp_fp_id, stack_offset};
+pub(crate) use frame_use::frame_address_store;
+use frame_use::{FrameUse, stack_address};
 mod identities;
 mod liveness;
 mod printer;
@@ -185,10 +188,10 @@ pub fn emit_c_capped(
         p.param_alias = crate::infer::param_aliases(high);
         emit_struct_defs(&mut p);
     }
-    p.saves = saves::Saves::find(high, st, &p.abi);
-    p.used_vars = reachable_print_vars(high, st, &p.abi, &p.saves);
+    p.frame = FrameUse::find(high, st, &p.abi);
+    p.used_vars = reachable_print_vars(high, st, &p.abi, &p.frame);
     for s in &lowered.prologue {
-        mark_stmt_print_vars(high, s, &p.abi, &p.saves, &mut p.used_vars);
+        mark_stmt_print_vars(high, s, &p.abi, &p.frame, &mut p.used_vars);
     }
     for v in lowered.returns.values() {
         p.used_vars.insert(*v);
@@ -196,7 +199,7 @@ pub fn emit_c_capped(
     environment::declare(&mut p, high);
     emit_header(&mut p, high, sig, addr);
     emit_locals(&mut p, high);
-    emit_frame_slots(&mut p, high, st, sig);
+    emit_frame_slots(&mut p, high, sig);
     for s in &lowered.prologue {
         if let Stmt::Assign { dst, src, addr } = s {
             emit_assign(&mut p, high, *dst, *src, *addr, 1);
@@ -499,7 +502,7 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
         match stmt {
             Stmt::Assign { dst, src, addr } => emit_assign(p, high, *dst, *src, *addr, indent),
             Stmt::Store { addr, val, size, class, addr_insn, .. } => {
-                if expr_is_sp_fp(high, *val, &p.abi) || p.saves.is_save(high, stmt, &p.abi) {
+                if p.frame.elides_store(high, stmt, &p.abi) {
                     continue;
                 }
                 p.indent(indent);
@@ -554,6 +557,12 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                         p.write(", ");
                     }
                     emit_expr(p, high, *a);
+                    // Адрес локала уходит в вызов: что вызываемый в него
+                    // пишет, сводки не доказывают (CS-0) — чтение слота после
+                    // вызова без записи в C названо проверкой определённости.
+                    if stack_address(high, *a, &p.abi).is_some() {
+                        p.write(" /* may be written by callee */");
+                    }
                 }
                 p.write(");");
                 p.push_span(line, col_start, vec![*addr], None);
@@ -611,14 +620,11 @@ fn emit_dispatch_copies(p: &mut Printer, high: &HighFunc, d: BlockId, indent: u3
     }
 }
 
-/// `dst = src;`. Присваивания SP/FP (и значения из них) не печатаются:
-/// кадр печатается именами слотов.
+/// `dst = src;`. Присваивания переменных-адресов стека не печатаются: на
+/// месте их чтения печать пишет `&слот` ([`stack_address`]).
 fn emit_assign(p: &mut Printer, high: &HighFunc, dst: VarId, src: ExprId, addr: u64, indent: u32) {
     let var = &high.vars[dst.index()];
-    if is_sp_fp_id(high, dst, &p.abi)
-        || expr_is_sp_fp(high, src, &p.abi)
-        || p.saves.is_restore(high, dst, src, &p.abi)
-    {
+    if p.frame.elides_assign(high, dst, src, &p.abi) {
         return;
     }
     p.last_src.insert(dst, src);
@@ -728,9 +734,9 @@ struct Printer<'a> {
     last_src: HashMap<VarId, ExprId>,
     emitted_labels: HashSet<u32>,
     used_vars: HashSet<VarId>,
-    environment: HashMap<VarId, &'static str>,
-    /// Слоты сохранения callee-saved ([`saves::Saves`]).
-    saves: saves::Saves,
+    environment: HashMap<VarId, environment::EntryInit>,
+    /// Слоты кадра печати и что из записей не печатается ([`FrameUse`]).
+    frame: FrameUse,
     type_tags: HashMap<TypeId, String>,
     type_fields: HashMap<TypeId, Vec<String>>,
     invalid_types: HashSet<TypeId>,
