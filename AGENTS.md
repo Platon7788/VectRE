@@ -109,6 +109,22 @@ local scratch and never required to build, test or pass a gate.
   panel `egui-prof` lives in `../egui-custom-mods`). Same rules: live
   path-dep, feedback into `VECTRE-FEEDBACK.md`, no edits from VectRE.
 
+## Диски / Drives
+Владелец, 2026-10-09: **на C: ничего не писать** — он системный и забит до
+нуля, от этого падают компоновщик, временные папки харнесса и сама ОС. Всё
+рабочее — на **D:** или **E:**:
+- `TMP` / `TEMP` → `D:/GitHub/Rust_Projects/VectRE/target/tmp` (или каталог
+  на E:) для каждой сборки, теста, компилятора C и IDA;
+- release/gate-сборки — абсолютный `CARGO_TARGET_DIR` на D:/E: (не
+  относительный: дочерний cargo в зеркалах его теряет);
+- MSVC `cl`: `/Fo` и `/Fe` в каталог на D:/E:; IDA — свой `IDAUSR` на D:/E:;
+- копии образцов, PDB, баз IDA, выгрузки проб — `D:\tmp\…` или `E:\tmp\…`,
+  удалить в конце пачки;
+- код берёт временный каталог только через `std::env::temp_dir()` (он читает
+  `TMP`/`TEMP`), никогда не жёстко `C:\…`. Исключение — данные приложения
+  `%LOCALAPPDATA%\VectRE` (настройки, ключи агентов), это не временные файлы.
+Перед тяжёлой сборкой проверить свободное место на D:/E:; `target` ≤ 40 ГБ.
+
 ## Размер файлов / File size
 Owner's standing rule (2026-10-02): **no `.rs` file over 1000 lines**,
 target ≤ 700. Every line counts (docs, comments, blanks, tests). The xtask

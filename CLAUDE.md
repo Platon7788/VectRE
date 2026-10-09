@@ -39,6 +39,12 @@ See [README.md](README.md) and [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept
   for the latter goes into `../egui-custom-mods/docs/VECTRE-FEEDBACK.md`.
 - Create sibling worktrees (`../VectRE-a2`). Branch in place.
 - Save auto-notes / plan docs unless the user asked for them.
+- Write anything to drive **C:** (owner rule 2026-10-09: C: is full and
+  shared with the OS). Temp, build dirs, scratch copies, probe outputs and
+  IDA/compiler work go to **D:** or **E:** — set `TMP`/`TEMP` (e.g.
+  `D:/GitHub/Rust_Projects/VectRE/target/tmp`), an absolute
+  `CARGO_TARGET_DIR` on D:/E:, MSVC `/Fo` `/Fe` and IDA `IDAUSR` there too
+  (AGENTS.md «Диски / Drives»).
 
 ## This project has an xflow brain
 
