@@ -50,18 +50,24 @@ fn known_out(k: &KnownItem, mode: Option<vect_db::NameDisplay>) -> KnownOut {
     }
 }
 
+/// Страница, которую просит вызов: курсор и предел.
+struct PageAsk<'a> {
+    cursor: Option<&'a str>,
+    limit: Option<usize>,
+}
+
 impl VectServer {
-    /// Страница знаний `items` (уже по адресу) с текстом `what`.
+    /// Страница знаний `items` (уже по адресу) инструмента `tool`.
     fn knowledge_page(
         &self,
         tool: &str,
         slot: &ImageSlot,
         items: Vec<KnownOut>,
         args: &str,
-        cursor: Option<&str>,
-        limit: Option<usize>,
+        ask: PageAsk<'_>,
         no_project: bool,
     ) -> Result<CallToolResult, McpError> {
+        let PageAsk { cursor, limit } = ask;
         let limit = page_limit(limit)?;
         let scope = scope_of(tool, slot.id(), args);
         let (page, next_cursor) =
@@ -108,7 +114,8 @@ impl VectServer {
             .map(|k| known_out(k, None))
             .collect();
         let args = format!("origin={}", origin.as_deref().unwrap_or(""));
-        self.knowledge_page("comments", &slot, items, &args, cursor.as_deref(), limit, no_project)
+        let ask = PageAsk { cursor: cursor.as_deref(), limit };
+        self.knowledge_page("comments", &slot, items, &args, ask, no_project)
     }
 
     #[tool(
@@ -153,8 +160,7 @@ impl VectServer {
                 &slot,
                 items,
                 &args,
-                cursor.as_deref(),
-                limit,
+                PageAsk { cursor: cursor.as_deref(), limit },
                 false,
             );
         }
@@ -170,6 +176,7 @@ impl VectServer {
             .filter(|k| origin_fits(origin.as_deref(), &k.origin))
             .map(|k| known_out(k, mode))
             .collect();
-        self.knowledge_page("names", &slot, items, &args, cursor.as_deref(), limit, no_project)
+        let ask = PageAsk { cursor: cursor.as_deref(), limit };
+        self.knowledge_page("names", &slot, items, &args, ask, no_project)
     }
 }

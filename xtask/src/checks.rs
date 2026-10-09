@@ -217,6 +217,10 @@ const CHECK: &[Step] = &[
             "sessions_test",
             "--test",
             "provenance_test",
+            "--test",
+            "bridge_notify_test",
+            "--test",
+            "classes_test",
         ],
     ),
     step(

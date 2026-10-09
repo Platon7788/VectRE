@@ -119,7 +119,7 @@ pub fn free_samples(dir: &Path) -> Vec<FreeSample> {
             added: e.added,
         })
         .collect();
-    out.sort_by(|a, b| b.added.cmp(&a.added));
+    out.sort_by_key(|a| std::cmp::Reverse(a.added));
     out
 }
 

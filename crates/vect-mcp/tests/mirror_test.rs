@@ -483,6 +483,6 @@ async fn code_regions_and_census_agree_with_the_cli() {
         assert!(cli.contains(&line), "{line} not in:\n{cli}");
     }
     let census = call(&live, "census", serde_json::json!({ "image": image })).await;
-    assert_eq!(census.structured_content.unwrap()["excluded_functions"], 0);
+    assert_eq!(census.structured_content.as_ref().unwrap()["excluded_functions"], 0);
     assert_eq!(text(&census), vectre(&["census", &exe]));
 }
