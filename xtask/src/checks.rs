@@ -141,6 +141,8 @@ const CHECK: &[Step] = &[
             "--test",
             "rdex_cancel_test",
             "--test",
+            "refusal_diag_test",
+            "--test",
             "search_logic_test",
             "--test",
             "search_name_test",

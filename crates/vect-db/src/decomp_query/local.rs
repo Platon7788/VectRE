@@ -5,7 +5,7 @@
 //! сверх бюджета.
 
 use vect_decomp::signature::{Signature, infer_signature};
-use vect_decomp::{Budget, Diagnostic, DiagnosticKind, Partial, Profile};
+use vect_decomp::{Budget, Partial, Profile};
 
 use super::abi_of;
 use super::signature_query::with_frame_diagnostics;
@@ -67,10 +67,7 @@ pub fn local_facts<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> L
             &fr,
             entry,
         ),
-        Err(e) => Partial::partial(
-            Signature::bottom(&abi),
-            Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: e.to_string() },
-        ),
+        Err(e) => super::ssa_refused(Signature::bottom(&abi), entry, &t.low, e),
     };
     LocalFacts { frame, signature }
 }

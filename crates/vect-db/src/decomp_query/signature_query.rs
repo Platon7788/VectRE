@@ -126,10 +126,10 @@ pub fn signature<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
     let calls = match &facts.calls {
         Ok(calls) => calls,
         Err(e) => {
-            return Partial::partial(
-                Signature::bottom(&abi),
-                Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: e.clone() },
-            );
+            // SSA не построилась: если из-за отказа подъёма — назвать каждую
+            // отказанную инструкцию (транзитный Low — L1 не читает L2).
+            let low = transient(db, img, f).low;
+            return super::ssa_refused(Signature::bottom(&abi), entry, &low, e);
         }
     };
 
@@ -188,12 +188,7 @@ pub fn signature<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
     let t = transient(db, img, f);
     let ssa = match &t.ssa {
         Ok(ssa) => ssa,
-        Err(e) => {
-            return Partial::partial(
-                Signature::bottom(&abi),
-                Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: e.to_string() },
-            );
-        }
+        Err(e) => return super::ssa_refused(Signature::bottom(&abi), entry, &t.low, e),
     };
     let fr = t.frame(db, img, f);
     let p = infer_signature(
