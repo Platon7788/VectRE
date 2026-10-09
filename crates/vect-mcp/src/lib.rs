@@ -29,6 +29,7 @@ pub mod inflight;
 pub mod journal;
 pub mod resources;
 pub mod sessions;
+pub mod status;
 pub mod tasks;
 #[cfg(feature = "test-hooks")]
 pub mod test_hooks;
@@ -216,6 +217,12 @@ impl VectServer {
             }
             tool_router.merge(Self::gui_tool_router());
         }
+        // MCP-2: конверт `status` — в схеме ответа каждого инструмента.
+        for route in tool_router.map.values_mut() {
+            if let Some(out) = route.attr.output_schema.as_mut() {
+                status::inject_schema(Arc::make_mut(out));
+            }
+        }
         Self {
             ws,
             tool_router,
@@ -373,7 +380,9 @@ impl ServerHandler for VectServer {
         let flight = match self.inflight.enter(&who.label) {
             Ok(f) => f,
             Err(text) => {
-                let out = Ok(CallToolResponse::Complete(tools::refused(text)));
+                let mut refusal = tools::refused(text);
+                status::stamp(&request.name, &mut refusal);
+                let out = Ok(CallToolResponse::Complete(refusal));
                 if let Some(pending) = pending {
                     pending.finish_response(&out, false);
                 }
@@ -382,8 +391,15 @@ impl ServerHandler for VectServer {
         };
         // MEM-1b: чтения вызова назовут инструмент сторожу памяти.
         let tool = request.name.to_string();
+        let tool_name = tool.clone();
         let call = workspace::with_tool(tool, self.dispatch_tool(request, context));
-        let (out, measured) = journal::measure_call(caller::with_caller(who, call)).await;
+        let (mut out, measured) = journal::measure_call(caller::with_caller(who, call)).await;
+        // MCP-2: конверт состояния у каждого ответа и каждой ошибки.
+        match &mut out {
+            Ok(CallToolResponse::Complete(result)) => status::stamp(&tool_name, result),
+            Err(e) => status::stamp_error(e),
+            Ok(_) => {}
+        }
         drop(flight);
         if let Some(mut pending) = pending {
             pending.add_measured(measured);

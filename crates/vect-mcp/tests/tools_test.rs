@@ -135,7 +135,7 @@ async fn open_images_close_round_trip() {
     assert_eq!(common::text(&closed), format!("closed notepad.exe: {path}"));
     assert_eq!(
         closed.structured_content.unwrap(),
-        serde_json::json!({ "image": "notepad.exe", "path": path })
+        serde_json::json!({ "image": "notepad.exe", "path": path, "status": { "state": "ok" } })
     );
 
     let again = try_call(&live, "close", serde_json::json!({ "image": "img1" })).await;

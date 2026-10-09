@@ -371,7 +371,10 @@ async fn a_patch_through_mcp_recomputes_one_function() {
     let r =
         call(&live, "patch", json!({ "image": image, "addr": addr, "hex": format!("{new:02x}") }))
             .await;
-    assert_eq!(r.structured_content.unwrap(), json!({ "addr": addr, "applied": 1 }));
+    assert_eq!(
+        r.structured_content.unwrap(),
+        json!({ "addr": addr, "applied": 1, "status": { "state": "ok" } })
+    );
 
     let errors_after = warm(&live).await;
     assert_eq!(errors_before, errors_after, "the patch changed how many functions refuse");

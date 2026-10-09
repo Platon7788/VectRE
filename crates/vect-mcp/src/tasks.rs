@@ -197,6 +197,7 @@ impl VectServer {
         let options =
             TaskOptions::default().with_ttl_ms(self.task_ttl_ms).with_status_message("0 функций");
         let walk = Progress::of_walk(self);
+        let tool = if matches!(kind, CensusKind::Ssa { .. }) { "ssa_census" } else { "census" };
         self.tasks.spawn(options, move |tctx| {
             Box::pin(async move {
                 // Токен вычисления: его видит замыкание между функциями.
@@ -231,7 +232,7 @@ impl VectServer {
                 // `biased`: отмена, пришедшая в тот же опрос, что и ответ
                 // `with_db`, — отмена, а не итог; и `Cancelled` от самого
                 // `with_db` (токен погас между попытками) — тоже.
-                let out: Result<CallToolResult, TaskExit> = tokio::select! {
+                let mut out: Result<CallToolResult, TaskExit> = tokio::select! {
                     biased;
                     _ = ct.cancelled() => Err(TaskExit::Cancelled),
                     (r, queued) = work => {
@@ -245,6 +246,12 @@ impl VectServer {
                         }
                     }
                 };
+                // MCP-2: конверт состояния — и у итога задачи.
+                match &mut out {
+                    Ok(r) => crate::status::stamp(tool, r),
+                    Err(TaskExit::Error(e)) => crate::status::stamp_error(e),
+                    Err(TaskExit::Cancelled) => {}
+                }
                 if let Some(p) = pending {
                     match &out {
                         Ok(r) => p.finish_call(&Ok(r.clone()), false),

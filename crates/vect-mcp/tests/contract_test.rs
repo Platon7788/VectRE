@@ -301,8 +301,48 @@ async fn checked(
         errors.join("\n")
     );
     assert_payload(tool, &args, &result, &structured);
+    // MCP-2: конверт состояния у каждого успешного ответа.
+    let state = structured["status"]["state"].as_str();
+    assert!(state.is_some(), "{tool} {args}: no `status.state` in {structured}");
     seen.insert(tool);
     structured
+}
+
+/// MCP-2: отказ несёт конверт в `_meta["vectre/status"]` (код по тексту), у
+/// ошибки протокола — `error.data.status`; текст отказа — прежний.
+#[tokio::test(flavor = "multi_thread")]
+async fn refusals_and_protocol_errors_carry_the_status_envelope() {
+    let exe = corpus("calls-x64-O2.exe");
+    let live = start().await;
+    let image = common::open(&live, exe.to_str().unwrap()).await;
+    let base =
+        call(&live, "entry", json!({ "image": image })).await.structured_content.unwrap()["addr"]
+            .as_u64()
+            .unwrap();
+    let cases: [(&'static str, Value, &str); 3] = [
+        ("xrefs", json!({ "image": image, "addr": base + 1 }), "not_a_function"),
+        ("signature", json!({ "image": image, "addr": 1 }), "not_code"),
+        ("heaps", json!({ "image": image }), "not_a_dump"),
+    ];
+    for (tool, args, code) in cases {
+        let r = call(&live, tool, args.clone()).await;
+        assert_eq!(r.is_error, Some(true), "{tool} {args}");
+        let meta = r.meta.as_ref().and_then(|m| m.0.get("vectre/status")).cloned();
+        let meta = meta.unwrap_or_else(|| panic!("{tool}: no vectre/status in _meta"));
+        assert_eq!(meta["state"], "refused", "{tool}: {meta}");
+        assert_eq!(meta["code"], code, "{tool}: {meta}");
+        assert_eq!(meta["text"].as_str(), Some(text(&r).as_str()), "{tool}");
+    }
+    let gone = common::try_call(&live, "entry", json!({ "image": "nope.dll" })).await;
+    let rmcp::ServiceError::McpError(e) = gone.unwrap_err() else { panic!("not an MCP error") };
+    let status = &e.data.as_ref().expect("error data")["status"];
+    assert_eq!(status["state"], "gone", "{status}");
+    assert_eq!(status["code"], "no_such_image", "{status}");
+    let bad =
+        common::try_call(&live, "bytes", json!({ "image": image, "addr": base, "len": 1 << 20 }))
+            .await;
+    let rmcp::ServiceError::McpError(e) = bad.unwrap_err() else { panic!("not an MCP error") };
+    assert_eq!(e.data.as_ref().expect("error data")["status"]["state"], "invalid");
 }
 
 /// F17: `heaps` отвечает только дампу. Дамп-фикстура без нитей — обход с
@@ -405,7 +445,9 @@ async fn dump_heaps(live: &Live, schemas: &Map<String, Value>, seen: &mut BTreeS
         total: 1,
         next_cursor: Some("cursor".into()),
     };
-    let value = serde_json::to_value(&out).unwrap();
+    let mut value = serde_json::to_value(&out).unwrap();
+    // MCP-2: конверт кладёт сервер, а не структура инструмента.
+    value["status"] = json!({ "state": "ok" });
     let mut errors = Vec::new();
     validate(&schemas["heaps"], &value, &schemas["heaps"], "$", &mut errors);
     assert!(
