@@ -296,3 +296,48 @@ fn function_exit(st: &Structured, root: RegionId, proofs: &mut Vec<ExitProof>) -
     }
     proofs[root.index()].exits
 }
+
+pub(super) fn coalesce_missing(mut pairs: Vec<(i64, u64)>) -> Vec<(SwitchArm, u64)> {
+    pairs.sort_by_key(|p| p.0);
+    let mut groups: Vec<(u64, Vec<i64>)> = Vec::new();
+    for (v, addr) in pairs {
+        if let Some(last) = groups.last_mut()
+            && last.0 == addr
+            && last.1.last().is_some_and(|p| p.checked_add(1) == Some(v))
+        {
+            last.1.push(v);
+            continue;
+        }
+        groups.push((addr, vec![v]));
+    }
+    let mut used = vec![false; groups.len()];
+    let mut out = Vec::new();
+    for i in 0..groups.len() {
+        if used[i] {
+            continue;
+        }
+        let addr = groups[i].0;
+        let mut vals = groups[i].1.clone();
+        used[i] = true;
+        for j in i + 1..groups.len() {
+            if !used[j] && groups[j].0 == addr {
+                vals.extend_from_slice(&groups[j].1);
+                used[j] = true;
+            }
+        }
+        vals.sort_unstable();
+        vals.dedup();
+        out.push((arm_from_vals(&vals), addr));
+    }
+    out
+}
+
+pub(super) fn arm_from_vals(vals: &[i64]) -> SwitchArm {
+    match vals {
+        [v] => SwitchArm::Dense(*v),
+        xs if xs.len() > 1 && xs.windows(2).all(|w| w[0].checked_add(1) == Some(w[1])) => {
+            SwitchArm::Range { lo: xs[0], hi: *xs.last().unwrap() }
+        }
+        xs => SwitchArm::Cluster(xs.to_vec()),
+    }
+}
