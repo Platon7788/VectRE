@@ -117,3 +117,5 @@ d572479a92014646235049dec765866ad46854e3
 3b6835f9e12ffa5efeea8225c3c809727d567285
 # CS-0: switch arm helpers -> structure_build/switch_emit.rs (pure move)
 87eec4cfbc4f2997e6a1e8e5d2dfcf9d232eb095
+# CS-0: switch table reads -> structure_build/switch_emit.rs (pure move)
+de6215c752942389203deba1e63af2093dee0700
