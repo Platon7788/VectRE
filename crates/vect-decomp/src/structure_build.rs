@@ -28,7 +28,7 @@ use crate::switch_sel::{Chain, Cmp, Rel, case_key, mask, sign_ext};
 
 mod init;
 mod switch_emit;
-use switch_emit::{arm_from_vals, coalesce_missing};
+use switch_emit::{arm_from_vals, coalesce_missing, read_u8, read_u32, read_u64};
 
 /// Deopt §4.1.1: пустой блок и константный `cbranch` схлопываются в ребро.
 /// High после прохода даёт тот же 2′ (смысл не меняется).
@@ -3161,22 +3161,6 @@ fn region_stops(st: &Structured, id: RegionId) -> bool {
                 | Region::Goto(_)
         )
     )
-}
-
-fn read_u32(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u32> {
-    let b = code.bytes_at(addr, 4)?;
-    let a: [u8; 4] = b[..].try_into().ok()?;
-    Some(u32::from_le_bytes(a))
-}
-
-fn read_u8(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u8> {
-    code.bytes_at(addr, 1)?.first().copied()
-}
-
-fn read_u64(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u64> {
-    let b = code.bytes_at(addr, 8)?;
-    let a: [u8; 8] = b[..].try_into().ok()?;
-    Some(u64::from_le_bytes(a))
 }
 
 /// SSA для чтения таблиц `switch`: определение значения и блок по началу —

@@ -355,3 +355,19 @@ pub(super) fn arm_from_vals(vals: &[i64]) -> SwitchArm {
         xs => SwitchArm::Cluster(xs.to_vec()),
     }
 }
+
+pub(super) fn read_u32(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u32> {
+    let b = code.bytes_at(addr, 4)?;
+    let a: [u8; 4] = b[..].try_into().ok()?;
+    Some(u32::from_le_bytes(a))
+}
+
+pub(super) fn read_u8(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u8> {
+    code.bytes_at(addr, 1)?.first().copied()
+}
+
+pub(super) fn read_u64(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u64> {
+    let b = code.bytes_at(addr, 8)?;
+    let a: [u8; 8] = b[..].try_into().ok()?;
+    Some(u64::from_le_bytes(a))
+}
