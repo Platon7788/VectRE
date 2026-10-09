@@ -4067,7 +4067,8 @@ CodeView только в файле (`AddressOfRawData = 0`) на сверке �
 в stderr чужая строка хлебной крошки «the previous run of vectre.exe (pid …)
 ended while computing: vectre ssa notepad.exe» (прогон 703 с под нагрузкой
 сборок других агентов; не связано с каталогом отладки), повтор — PASS.
-`cargo xtask check` — см. итог пачки в отчёте координатору.
+`cargo xtask check` одним прогоном на `7bfd8d00` (код `d84b97e9`) — PASS, все 11 шагов
+(fmt, clippy, clippy-shipped, doc, doc-private, tests, tests-db, tests-lift, tests-mcp, tests-cli, deny).
 
 **Ресурсы.** `TMP`/`TEMP` — `target/tmp`; проба и выводы — `E:/tmp/dbg1`,
 удалено в конце пачки.
