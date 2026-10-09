@@ -45,7 +45,7 @@ pub(crate) fn without_relocation_directory(file: &[u8]) -> Option<Vec<u8>> {
 /// исполняемых секций модуля, которые загрузчик правит на дельту базы
 /// (`HIGHLOW` у PE32, `DIR64` у PE32+) — там лежит абсолютный адрес
 /// образа, что бы ни было в байтах. Факт о байтах файла: цепочка — правилом
-/// загрузчика ([`pointer_sites`]), таблица секций модуля — rdex.
+/// загрузчика (`pointer_sites`), таблица секций модуля — rdex.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PointerRelocations {
     /// Адреса слотов, по возрастанию, без повторов.

@@ -393,14 +393,20 @@ mod tests {
     #[cfg(all(windows, feature = "measure"))]
     #[test]
     fn the_peak_of_a_phase_sees_a_block_freed_before_its_end() {
-        let w = PeakWatch::start();
-        let (before, _) = sys::private_bytes().expect("counters");
-        let block = vec![1u8; 96 << 20];
-        std::hint::black_box(&block);
-        // Семплер или пик жизни процесса — блок виден в любом случае.
-        std::thread::sleep(PEAK_SAMPLE * 2);
-        drop(block);
-        let peak = w.finish().expect("peak");
-        assert!(peak >= before + (64 << 20), "{before} → {peak}");
+        crate::test_process::isolated(
+            "meter::tests::the_peak_of_a_phase_sees_a_block_freed_before_its_end",
+            "VECT_PHASE_PEAK_ORACLE_CHILD",
+            || {
+                let w = PeakWatch::start();
+                let (before, _) = sys::private_bytes().expect("counters");
+                sys::tests::with_committed_block(96 << 20, || {
+                    // Семплер или пик жизни процесса — блок виден в любом случае.
+                    std::thread::sleep(PEAK_SAMPLE * 2);
+                });
+                // Регион уже освобождён: проверяем именно запомненный пик.
+                let peak = w.finish().expect("peak");
+                assert!(peak >= before + (64 << 20), "{before} → {peak}");
+            },
+        );
     }
 }

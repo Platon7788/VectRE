@@ -260,7 +260,12 @@ pub struct App {
     /// RV-H H7: разобранный образ открытого слота вкладки (`Msg::Opened`, тот
     /// же `Arc`, что держит база, — памяти не добавляет): байты hex-панели.
     pub(crate) slot_images: HashMap<u64, Arc<vect_image::Image>>,
-    pub(crate) xrefs_requested: HashSet<(u64, u64)>,
+    pub(crate) xrefs_requested: HashMap<(u64, u64), u64>,
+    /// Уникальные ID запросов, не сбрасываются при инвалидации кэша.
+    pub(crate) next_xrefs_request: u64,
+    /// Открытая панель перекрёстков ждала конца discovery в прошлый вызов
+    /// `request_open_xrefs`: статус ставится только при переходе.
+    open_xrefs_waiting: bool,
     /// Tabs with unsaved function-index / edits.
     dirty_tabs: HashSet<u64>,
     /// Local filter for the Functions virtual table (name or RVA).
@@ -398,6 +403,7 @@ pub struct App {
     snapshot_gen: u64,
     error: Option<String>,
     toasts: ToastState,
+    listing_recovery: listing_recovery::ListingRecovery,
     /// Звуковые сигналы; устройство открывается при первом из них.
     sound: Sound,
     /// Фон-канвас пака Night Rider (тайлинговый hex `#3A4E68`): загружается
@@ -508,7 +514,9 @@ impl App {
             far_section_scans: std::cell::Cell::new(0),
             xrefs: HashMap::new(),
             slot_images: HashMap::new(),
-            xrefs_requested: HashSet::new(),
+            xrefs_requested: HashMap::new(),
+            next_xrefs_request: 0,
+            open_xrefs_waiting: false,
             dirty_tabs: HashSet::new(),
             function_filter: String::new(),
             tables: HashMap::new(),
@@ -564,6 +572,7 @@ impl App {
             snapshot_gen: 0,
             error: None,
             toasts: ToastState::default(),
+            listing_recovery: listing_recovery::ListingRecovery::default(),
             sound: Sound::new(),
             // Загрузим в первом же кадре — здесь нет `Context`.
             canvas: None,
@@ -621,7 +630,12 @@ impl App {
         match self.phase {
             Phase::Splash => ExitDecision::Immediate,
             Phase::Main => {
+                let images: Vec<_> = self.tables.keys().copied().collect();
+                for image_id in images {
+                    self.preserve_listing_editors(image_id);
+                }
                 self.confirm.open(ConfirmKind::ExitApp);
+                self.confirm.drafts_pending = self.listing_recovery.len();
                 ExitDecision::PendingConfirmation
             }
         }
@@ -652,6 +666,7 @@ impl App {
         self.agent_tick();
         self.memory_tick();
         self.request_missing();
+        self.request_open_xrefs();
         self.console_state
             .autosave_tick(self.settings.application.autosave_logs, Some(&self.agent.journal));
     }
@@ -738,6 +753,8 @@ struct PaneBehavior<'a> {
     data_names: Option<&'a crate::listing_source::DataNames>,
     /// MG-5: подсветка агента текущей вкладки — отметки в поле листинга.
     agent_marks: Option<&'a std::collections::BTreeSet<u64>>,
+    /// MCP-1: полоса агента текущей вкладки — предложения, мигание, подсказки.
+    lane: Option<&'a crate::listing_source::LaneMarks>,
     listing: Option<&'a mut egui_listing::ListingState>,
     /// Состояние `egui-graph` панели CFG — своё у образа. Flow-xrefs
     /// живут в отдельном tool-окне и берут своё состояние прямо из
@@ -771,6 +788,7 @@ mod panes_test;
 
 mod aa_start;
 mod agent;
+pub(crate) use agent::color_of;
 mod annotations;
 mod autoanalyze;
 mod diagnostics;
@@ -778,6 +796,8 @@ mod drop;
 mod hub;
 mod jobs;
 mod listing;
+pub(crate) mod listing_recovery;
+mod listing_xrefs;
 mod memory;
 mod messages;
 mod panes;

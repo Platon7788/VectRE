@@ -15,20 +15,24 @@ use super::Opened;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum JobPriority {
     High = 0,
+    /// MCP-1 (остаток 7c): короткое чтение агента
+    /// ([`vect_mcp::AgentPriority::Quick`]) — раньше остальных его чтений,
+    /// в доле агента плюс [`quick_extra`] места сверх неё.
+    AgentQuick,
     /// MG-3 (спек MG §5.2): чтение агента MCP, которого агент ждёт, — после
     /// работы пользователя, раньше поиска и каталога; одновременно не
     /// больше [`agent_limit`] (`max(1, N/2)`), чтобы клик
     /// пользователя всегда находил свободный поток.
-    Agent = 1,
-    Mid = 2,
+    Agent,
+    Mid,
     /// MG-3: перепись агента (`census`, `ssa_census`) — одна одновременно,
     /// перед автоанализом текущей вкладки: в FIFO Low она стояла бы за
     /// тысячами light-снимков.
-    Bulk = 3,
-    Low = 4,
+    Bulk,
+    Low,
     /// Autoanalyze of a tab the user is not looking at: after everything
     /// else, so the foreground tab's map fills first.
-    Background = 5,
+    Background,
 }
 
 /// MG-3: переписей агента одновременно (спек MG §5.2).
@@ -38,6 +42,13 @@ const BULK_LIMIT: usize = 1;
 /// потоков (спек MG §5.2; не настраивается, §14).
 pub(super) fn agent_limit(threads: usize) -> usize {
     (threads / 2).max(1)
+}
+
+/// MCP-1 (остаток 7c): мест сверх доли под короткие чтения агента — одно
+/// при 4 потоках и больше (тогда клику пользователя остаётся ≥ 1 поток;
+/// короткое чтение — миллисекунды).
+pub(super) fn quick_extra(threads: usize) -> usize {
+    usize::from(threads >= 4)
 }
 
 /// Светлые снимки (автоанализ) текущей вкладки идут раньше снимков
@@ -77,6 +88,7 @@ pub fn job_priority(job: &Job) -> JobPriority {
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
         | Job::MakeFunction { .. } => JobPriority::High,
+        Job::Agent { prio: vect_mcp::AgentPriority::Quick, .. } => JobPriority::AgentQuick,
         Job::Agent { prio: vect_mcp::AgentPriority::Interactive, .. } => JobPriority::Agent,
         Job::Agent { prio: vect_mcp::AgentPriority::Bulk, .. } => JobPriority::Bulk,
         _ => JobPriority::High,
@@ -124,6 +136,8 @@ type Queued = (u64, Job);
 
 pub(super) struct PriQueues {
     high: VecDeque<Queued>,
+    /// MCP-1: короткие чтения агента ([`JobPriority::AgentQuick`]).
+    quick: VecDeque<Queued>,
     /// MG-3: чтения агента ([`JobPriority::Agent`]).
     agent: VecDeque<Queued>,
     mid: VecDeque<Queued>,
@@ -135,28 +149,35 @@ pub(super) struct PriQueues {
     /// ([`JobInbox::agent_finished`]). Под тем же замком, что очереди:
     /// выдача и счёт — одно действие.
     agent_running: usize,
+    /// MCP-1: коротких чтений агента, выданных и не законченных.
+    quick_running: usize,
     bulk_running: usize,
     /// Предел одновременных Agent — [`agent_limit`] от числа потоков пула.
     agent_limit: usize,
+    /// MCP-1: мест сверх доли под короткие чтения ([`quick_extra`]).
+    quick_extra: usize,
 }
 
 impl PriQueues {
     #[cfg(test)]
     pub(super) fn new() -> Self {
-        Self::with_agent_limit(1)
+        Self::with_agent_limit(1, 0)
     }
 
-    pub(super) fn with_agent_limit(agent_limit: usize) -> Self {
+    pub(super) fn with_agent_limit(agent_limit: usize, quick_extra: usize) -> Self {
         Self {
             high: VecDeque::new(),
+            quick: VecDeque::new(),
             agent: VecDeque::new(),
             mid: VecDeque::new(),
             bulk: VecDeque::new(),
             low: VecDeque::new(),
             background: VecDeque::new(),
             agent_running: 0,
+            quick_running: 0,
             bulk_running: 0,
             agent_limit: agent_limit.max(1),
+            quick_extra,
         }
     }
 
@@ -168,6 +189,7 @@ impl PriQueues {
     pub(super) fn push_tagged(&mut self, epoch: u64, job: Job) {
         let queue = match job_priority(&job) {
             JobPriority::High => &mut self.high,
+            JobPriority::AgentQuick => &mut self.quick,
             JobPriority::Agent => &mut self.agent,
             JobPriority::Mid => &mut self.mid,
             JobPriority::Bulk => &mut self.bulk,
@@ -189,7 +211,17 @@ impl PriQueues {
         if let Some(job) = self.high.pop_front() {
             return Some(job);
         }
-        if self.agent_running < self.agent_limit
+        // MCP-1 (7c): все чтения агента вместе — не больше доли и места
+        // сверх неё; длинные — не больше доли, так место сверх доли всегда
+        // остаётся коротким.
+        let agents = self.agent_running + self.quick_running;
+        let room = agents < self.agent_limit + self.quick_extra;
+        if room && let Some(job) = self.quick.pop_front() {
+            self.quick_running += 1;
+            return Some(job);
+        }
+        if room
+            && self.agent_running < self.agent_limit
             && let Some(job) = self.agent.pop_front()
         {
             self.agent_running += 1;
@@ -213,15 +245,19 @@ impl PriQueues {
             vect_mcp::AgentPriority::Interactive => {
                 self.agent_running = self.agent_running.saturating_sub(1);
             }
+            vect_mcp::AgentPriority::Quick => {
+                self.quick_running = self.quick_running.saturating_sub(1);
+            }
             vect_mcp::AgentPriority::Bulk => {
                 self.bulk_running = self.bulk_running.saturating_sub(1);
             }
         }
     }
 
-    fn all_mut(&mut self) -> [&mut VecDeque<Queued>; 6] {
+    fn all_mut(&mut self) -> [&mut VecDeque<Queued>; 7] {
         [
             &mut self.high,
+            &mut self.quick,
             &mut self.agent,
             &mut self.mid,
             &mut self.bulk,
@@ -241,7 +277,7 @@ impl PriQueues {
     /// ответить ([`vect_mcp::AgentJob::slot_gone`]).
     fn take_agent_jobs(&mut self, mut pick: impl FnMut(u64) -> bool) -> Vec<vect_mcp::AgentJob> {
         let mut out = Vec::new();
-        for q in [&mut self.agent, &mut self.bulk] {
+        for q in [&mut self.quick, &mut self.agent, &mut self.bulk] {
             let mut keep = VecDeque::with_capacity(q.len());
             for (epoch, job) in q.drain(..) {
                 match job {
@@ -270,7 +306,7 @@ impl JobInbox {
         Arc::new(Self {
             q: prof_core::sync::Mutex::named(
                 "worker.jobs",
-                PriQueues::with_agent_limit(agent_limit(threads)),
+                PriQueues::with_agent_limit(agent_limit(threads), quick_extra(threads)),
             ),
             cv: prof_core::sync::Condvar::new(),
             closed: AtomicBool::new(false),

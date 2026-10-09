@@ -69,6 +69,8 @@ pub(super) fn handle_job(
         | Job::ProjectFile { .. }
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
+        | Job::ReadOwners { .. }
+        | Job::UndoOrigin { .. }
         | Job::MakeFunction { .. } => project.run_sync(job, msgs),
         Job::CloseImage { image_id } => {
             // Drop outside the lock: the database may be large. С эпохой —
@@ -499,29 +501,42 @@ pub(super) fn handle_job(
                     let (lines, arrows) = build_chunk(&slot, key, &names, &comments, display, look);
                     Msg::ListingChunk { image_id, key, lines, arrows, generation }
                 }
-                None => {
-                    Msg::ListingChunkFailed { image_id, key, err: "image is not loaded".into() }
-                }
+                None => Msg::ListingChunkFailed {
+                    image_id,
+                    key,
+                    generation,
+                    err: "image is not loaded".into(),
+                },
             }
         }
-        Job::Xrefs { image_id, addr, names, display, names_version } => {
+        Job::Xrefs { image_id, addr, names, display, names_version, request_id } => {
             let (to, from) = match slot_for(opened, image_id, msgs.epoch) {
                 // UI-C-13: до конца discovery `functions_of` блокировал бы
                 // поток пула на минуты — отвечаем сразу пустым.
                 Some(slot) if !slot.functions_final.load(Ordering::Relaxed) => {
-                    tracing::debug!(image_id, addr, "xrefs: discovery still running");
-                    (Vec::new(), Vec::new())
+                    return Msg::XrefsFailed {
+                        image_id,
+                        addr,
+                        names_version,
+                        request_id,
+                        err: "discovery still running".into(),
+                    };
                 }
                 Some(slot) => {
                     let shown = name_view(&slot, &names, View::Shown, display);
                     xrefs_of(&slot, addr, &shown)
                 }
                 None => {
-                    tracing::debug!(image_id, addr, "xrefs: image is not loaded");
-                    (Vec::new(), Vec::new())
+                    return Msg::XrefsFailed {
+                        image_id,
+                        addr,
+                        names_version,
+                        request_id,
+                        err: "image is not loaded".into(),
+                    };
                 }
             };
-            Msg::Xrefs { image_id, addr, to, from, names_version }
+            Msg::Xrefs { image_id, addr, to, from, names_version, request_id }
         }
         Job::Search { image_id, seq, mode, query, addr, options, overlay, names } => {
             let task = AnalysisTask::Search { image_id };

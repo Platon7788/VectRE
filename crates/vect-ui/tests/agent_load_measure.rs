@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{HANG, call, connect, text};
+use common::{HANG, call, connect_as, text};
 use serde_json::json;
 use vect_ui::harness::GuiHarness;
 
@@ -37,6 +37,8 @@ const AGENTS: usize = 8;
 const CALLS: usize = 1000;
 const GOTOS: usize = 1000;
 const TOOLS: [&str; 4] = ["decompile", "disasm", "xrefs", "functions"];
+/// Имя агента, за которым следует пользователь в `goto`.
+const LOADER: &str = "loader";
 
 fn image() -> PathBuf {
     std::env::var_os("VECTRE_LOAD_IMAGE")
@@ -178,13 +180,15 @@ async fn child(mode: &str) {
     let h = GuiHarness::start();
     let url = tokio::task::block_in_place(|| h.url()).expect("the host listens");
     let token = h.token();
-    let client = connect(&url, token.as_deref()).await;
+    // MCP-1: агент с именем — `goto` идёт за ним (следование), иначе
+    // `gui_goto` только предлагает и вид не двигается.
+    let client = connect_as(&url, token.as_deref(), LOADER).await;
     h.open(&path);
     let tab = tokio::task::block_in_place(|| h.wait_tab(&path, HANG)).expect("discovery");
     let images = call(&client, "images", json!({})).await;
     let image = images.structured_content.unwrap()["images"][0]["image"]
         .as_str()
-        .expect("the tab as imgN")
+        .expect("the tab id")
         .to_owned();
     let mut addrs = Vec::new();
     let mut cursor = serde_json::Value::Null;
@@ -216,8 +220,8 @@ async fn agents(
     tab: u64,
 ) {
     let mut clients = Vec::new();
-    for _ in 0..AGENTS {
-        clients.push(Arc::new(connect(url, token).await));
+    for i in 0..AGENTS {
+        clients.push(Arc::new(connect_as(url, token, &format!("agent-{i}")).await));
     }
     let addrs: Arc<[u64]> = Arc::from(addrs);
     let (l0, p0) = (live_bytes(), private_bytes());
@@ -306,13 +310,15 @@ async fn agents(
             l.iter().filter(|(k, _)| *k >= WARMUP).map(|(_, d)| *d).collect();
         println!(
             "MEASURE agents: {tool:<9} {} calls, p50/p95/p99/max {}; after the first {WARMUP} \
-             calls of each agent {}; max during them {:.1} ms",
+             calls of each agent {}; max during them {:.1} ms; {} calls >= 500 ms at the client",
             l.len(),
             latencies(l.iter().map(|(_, d)| *d).collect()),
             latencies(steady),
-            warm.as_secs_f64() * 1000.0
+            warm.as_secs_f64() * 1000.0,
+            l.iter().filter(|(_, d)| *d >= Duration::from_millis(500)).count()
         );
     }
+    light_calls_on_the_server(h);
     println!(
         "MEASURE agents: eviction barriers {} drained, {} undrained, longest wait behind a barrier \
          {:.1} ms, longest slot away on eviction {:.1} ms",
@@ -321,6 +327,37 @@ async fn agents(
         b.longest_wait_us as f64 / 1000.0,
         b.longest_away_us as f64 / 1000.0
     );
+}
+
+/// MCP-1 (остаток 7c): где лёгкий вызов (`disasm`, `xrefs`, `functions`)
+/// провёл секунды — журнал GUI-хоста (последние 5 000 вызовов) делит
+/// стену сервера на очередь пула и работу; разница со временем клиента —
+/// транспорт и рантайм клиента.
+fn light_calls_on_the_server(h: &GuiHarness) {
+    let journal = tokio::task::block_in_place(|| h.mcp_journal());
+    let mut light: Vec<_> = journal
+        .iter()
+        .filter(|r| matches!(r.name.as_str(), "disasm" | "xrefs" | "functions"))
+        .collect();
+    let slow = light.iter().filter(|r| r.wall >= Duration::from_millis(500)).count();
+    light.sort_by_key(|r| std::cmp::Reverse(r.wall));
+    println!(
+        "MEASURE agents: light calls in the host journal: {} kept, {slow} with a server wall >= \
+         500 ms",
+        light.len()
+    );
+    for r in light.iter().take(6) {
+        println!(
+            "MEASURE agents: slow light call on the server: {} {} by {}: wall {:.0} ms, queued in \
+             the GUI pool {:.0} ms, work {:.0} ms",
+            r.name,
+            r.args,
+            r.origin,
+            r.wall.as_secs_f64() * 1000.0,
+            r.queued.as_secs_f64() * 1000.0,
+            r.wall.saturating_sub(r.queued).as_secs_f64() * 1000.0
+        );
+    }
 }
 
 async fn goto(
@@ -336,6 +373,8 @@ async fn goto(
             h.set_memory_pressure(Some(vect_perf::governor::Pressure::Shrink));
         });
     }
+    // MCP-1: пользователь следует за агентом — `gui_goto` двигает вид.
+    tokio::task::block_in_place(|| h.follow(&format!("agent:{LOADER}"), true));
     let step = (addrs.len() / GOTOS).max(1);
     let (l0, p0) = (live_bytes(), private_bytes());
     let peaks = Peaks::start();

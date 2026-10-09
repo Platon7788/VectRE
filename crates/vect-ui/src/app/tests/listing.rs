@@ -56,7 +56,13 @@ fn a_failed_chunk_waits_for_its_backoff_or_a_change() {
         let keys: Vec<u64> =
             app.doc_requested.iter().filter(|(img, _)| *img == id).map(|&(_, k)| k).collect();
         for k in keys {
-            app.handle_msg(Msg::ListingChunkFailed { image_id: id, key: k, err: "boom".into() });
+            let generation = app.docs[&id].generation();
+            app.handle_msg(Msg::ListingChunkFailed {
+                image_id: id,
+                key: k,
+                generation,
+                err: "boom".into(),
+            });
         }
     };
     for _ in 0..100 {
@@ -202,4 +208,83 @@ fn an_automatic_region_exclusion_is_announced_once() {
     let generation = app.docs[&1].generation();
     app.handle_msg(Msg::RegionPolicySet { image_id: 1, result: Ok(()) });
     assert!(app.docs[&1].generation() > generation, "the listing is rebuilt");
+}
+
+/// Старый отказ не снимает новый pending того же ключа и не пишет backoff.
+#[test]
+fn old_chunk_failure_after_reset_does_not_poison_new_same_key_request() {
+    let mut app = app_with_project_image();
+    let id = 1;
+    let key = 0x1400_1000;
+    app.sample_sections.insert(id, vec![section(".text", key, key + 0x2000)]);
+    app.ensure_doc(id);
+    let old = app.docs[&id].generation();
+    app.docs.get_mut(&id).unwrap().clear_chunks();
+    let current = app.docs[&id].generation();
+    assert_ne!(old, current);
+    app.doc_requested.insert((id, key));
+    app.handle_msg(Msg::ListingChunkFailed {
+        image_id: id,
+        key,
+        generation: old,
+        err: "old error".into(),
+    });
+    assert!(app.doc_requested.contains(&(id, key)));
+    assert!(!app.chunk_failures.contains_key(&(id, key)));
+    assert!(!app.docs[&id].has_chunk(key));
+    app.handle_msg(Msg::ListingChunkFailed {
+        image_id: id,
+        key,
+        generation: current,
+        err: "current error".into(),
+    });
+    assert!(!app.doc_requested.contains(&(id, key)));
+    assert_eq!(app.chunk_failures[&(id, key)].generation, current);
+    assert_eq!(app.chunk_failures[&(id, key)].attempts, 1);
+    let retry = app.chunk_failures[&(id, key)].retry_at;
+    let line = format!("{:?}", app.docs[&id].line(0).unwrap());
+    assert!(line.contains("current error"));
+    app.handle_msg(Msg::ListingChunkFailed {
+        image_id: id,
+        key,
+        generation: old,
+        err: "late old error".into(),
+    });
+    assert_eq!(app.chunk_failures[&(id, key)].attempts, 1);
+    assert_eq!(app.chunk_failures[&(id, key)].retry_at, retry);
+    assert_eq!(format!("{:?}", app.docs[&id].line(0).unwrap()), line);
+}
+
+/// Два документа одного image/key не делят поколение после close/reopen.
+#[test]
+fn old_chunk_success_and_failure_after_document_recreation_leave_new_request_intact() {
+    let mut app = app_with_project_image();
+    let id = 1;
+    let key = 0x1400_1000;
+    app.sample_sections.insert(id, vec![section(".text", key, key + 0x2000)]);
+    app.ensure_doc(id);
+    let old = app.docs[&id].generation();
+    app.docs.remove(&id);
+    app.ensure_doc(id);
+    let current = app.docs[&id].generation();
+    assert_ne!(current, old);
+    app.doc_requested.insert((id, key));
+    let line = |text: &str| {
+        let mut line = egui_listing::Line::default();
+        egui_listing::LineBuilder::new(&mut line).address(key).mnemonic(text);
+        line
+    };
+    app.on_listing_chunk(id, key, old, vec![line("old-success")], Vec::new());
+    app.handle_msg(Msg::ListingChunkFailed {
+        image_id: id,
+        key,
+        generation: old,
+        err: "old-failure".into(),
+    });
+    assert!(app.doc_requested.contains(&(id, key)), "new same-key request still waits");
+    assert!(!app.chunk_failures.contains_key(&(id, key)));
+    assert!(!app.docs[&id].has_chunk(key));
+    app.on_listing_chunk(id, key, current, vec![line("fresh-success")], Vec::new());
+    assert!(!app.doc_requested.contains(&(id, key)));
+    assert!(format!("{:?}", app.docs[&id].line(0).unwrap()).contains("fresh-success"));
 }

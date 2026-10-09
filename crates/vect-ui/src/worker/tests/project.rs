@@ -121,6 +121,7 @@ fn a_moved_sample_keeps_its_names_comments_and_seeds() {
             image_id: id,
             rva: 0x10,
             name: "named".into(),
+            origin: "human".into(),
             ticket: 1,
         },
         Job::SetComment {
@@ -128,9 +129,16 @@ fn a_moved_sample_keeps_its_names_comments_and_seeds() {
             image_id: id,
             rva: 0x20,
             text: "note".into(),
+            origin: "human".into(),
             ticket: 2,
         },
-        Job::MakeFunction { project: a.clone(), image_id: id, rva: 0x30, ticket: 3 },
+        Job::MakeFunction {
+            project: a.clone(),
+            image_id: id,
+            rva: 0x30,
+            origin: "human".into(),
+            ticket: 3,
+        },
     ] {
         worker.send(job);
         let _ = recv_reply(&worker).expect("annotation reply");
@@ -172,7 +180,10 @@ fn a_cached_function_index_still_opens_the_image_at_the_worker() {
     let _ = std::fs::remove_file(&project);
     let p = vect_project::Project::create(&project).expect("create project");
     let image_id = p.add_image(&path, None).expect("add image");
-    let (db, img) = vect_db::open_path(&path).expect("open");
+    // The worker attaches the validated sidecar; the cache fingerprint must
+    // describe exactly those discovery inputs, including the PDB digest.
+    let (db, img) =
+        vect_db::open_path_with_sidecar(&path, &vect_image::Cancel::none()).expect("open");
     p.set_function_index(
         image_id,
         &vect_project::FunctionIndex {

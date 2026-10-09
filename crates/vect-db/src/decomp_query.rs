@@ -27,7 +27,7 @@
 //! — пустое дерево с `Refusal`, как у [`high`].
 //!
 //! [`decompile`] — печать C из дерева (B4). Цикла нет: читает [`structure`],
-//! [`high`], [`signature`] и [`types`], зовёт [`emit_c`]. `vect-print` не
+//! [`high`], [`signature`] и [`types`], зовёт `emit_c`. `vect-print` не
 //! зовётся (цикл `vect-print` → `vect-db`). Отказ Low/SSA — пустой текст с
 //! `Refusal`.
 //!
@@ -421,7 +421,17 @@ pub(crate) fn types_value<'db>(
 #[salsa::tracked(returns(ref))]
 fn pdb_type_store(db: &dyn Db, img: ImageInput) -> Partial<Option<TypeStore>> {
     let _prof = prof_core::profile_scope!("db::pdb_type_store", category = "db");
-    let Some(bytes) = img.pdb(db) else {
+    if let crate::PdbStatus::Rejected(message) = crate::pdb_status(db, img) {
+        return Partial::partial(
+            None,
+            Diagnostic {
+                kind: DiagnosticKind::PdbTypes,
+                addr: img.parsed(db).base(),
+                message: message.clone(),
+            },
+        );
+    }
+    let Some(bytes) = crate::pdb_query::accepted_pdb(db, img) else {
         return Partial::complete(None);
     };
     match TypeStore::from_pdb(bytes) {
@@ -469,10 +479,18 @@ fn remap_type(ty: &Type, map: &HashMap<TypeId, TypeId>) -> Type {
                 .map(|f| Field { name: f.name.clone(), offset: f.offset, ty: resolve(f.ty) })
                 .collect(),
         },
+        Type::Union { name, size, fields } => Type::Union {
+            name: name.clone(),
+            size: *size,
+            fields: fields
+                .iter()
+                .map(|f| Field { name: f.name.clone(), offset: f.offset, ty: resolve(f.ty) })
+                .collect(),
+        },
     }
 }
 
-/// Напечатанный C функции `f` (B4/C): [`emit_c`] из High, дерева, сигнатуры и [`types`].
+/// Напечатанный C функции `f` (B4/C): `emit_c` из High, дерева, сигнатуры и [`types`].
 ///
 /// **Не цикличный.** Читает [`structure`] (а через него [`high`]),
 /// [`signature`] и [`types`], но `decompile` вызываемых не спрашивает. Ядро

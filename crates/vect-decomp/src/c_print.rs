@@ -33,6 +33,18 @@ use crate::out_of_ssa;
 use crate::signature::{Signature, ValueKind};
 use crate::structure::{Region, RegionId, Structured, SwitchArm};
 
+mod control;
+mod environment;
+mod identities;
+mod liveness;
+use liveness::{mark_expr_print_vars, mark_stmt_print_vars, reachable_print_vars};
+mod switch;
+mod type_layout;
+mod types;
+use switch::emit_switch;
+pub use types::types_for_func;
+use types::{bind_params, emit_struct_defs, struct_ptr_ty, try_emit_typed_mem};
+
 /// Покрытие фрагмента напечатанного C: строка и колонки в байтах UTF-8.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -71,7 +83,7 @@ impl Decompiled {
 /// Пустой [`Structured`] (нет корня) даёт заголовок `stdint` и `/* empty */`.
 /// `bits` задаёт ABI: слоты SP/FP и регистр возврата, чтобы кадр не печатался
 /// как запись по нулевому указателю.
-/// `types` — PDB или вывод [`crate::infer`]; нет типов — как B4 (`uintN_t` / смещения).
+/// `types` — PDB или вывод [`crate::infer()`]; нет типов — как B4 (`uintN_t` / смещения).
 pub fn emit_c(
     high: &HighFunc,
     st: &Structured,
@@ -145,16 +157,7 @@ pub fn emit_c_capped(
         p.imports = Some(imports);
         p.single_defs = single_defs(high);
     }
-    p.write("#include <stdint.h>\n");
-    if bits == 32 {
-        p.write(
-            "static uint32_t __vect_umulh(uint32_t a, uint32_t b) {\n    \
-             uint32_t al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;\n    \
-             uint32_t p0 = al * bl, p1 = al * bh, p2 = ah * bl, p3 = ah * bh;\n    \
-             uint32_t c = (p0 >> 16) + (p1 & 0xffffu) + (p2 & 0xffffu);\n    \
-             return p3 + (p1 >> 16) + (p2 >> 16) + (c >> 16);\n}\n",
-        );
-    }
+    p.write(crate::c_preamble::preamble(high, bits));
     let Some(root) = st.root else {
         p.write("/* empty */\n");
         return p.finish();
@@ -162,12 +165,16 @@ pub fn emit_c_capped(
     for opaque in collect_opaques(high, st, root) {
         p.write(&format!("void {}(void);\n", opaque_name(opaque)));
     }
+    if control::needs_transfer(st, &p.tail_jumps) {
+        p.write(&format!("_Noreturn void {}(uintptr_t);\n", control::transfer_name(addr)));
+    }
+    control::declare_unknown_return(&mut p, sig, high, st);
     if let Some(store) = types {
         // Типы параметров — по High до выхода из SSA: слияние может
         // переименовать псевдоним параметра, а подбор структуры тот же, что
         // у [`types_for_func`].
-        p.param_alias = crate::infer::param_aliases(orig);
-        p.param_ty = bind_params(orig, store, &p.param_alias);
+        p.param_ty = bind_params(orig, store, &crate::infer::param_hints(orig));
+        p.param_alias = crate::infer::param_aliases(high);
         emit_struct_defs(&mut p);
     }
     p.used_vars = reachable_print_vars(high, st, &p.abi);
@@ -177,6 +184,7 @@ pub fn emit_c_capped(
     for v in lowered.returns.values() {
         p.used_vars.insert(*v);
     }
+    environment::declare(&mut p, high);
     emit_header(&mut p, high, sig, addr);
     emit_locals(&mut p, high);
     emit_frame_slots(&mut p, high, st, sig);
@@ -228,375 +236,8 @@ fn single_defs(high: &HighFunc) -> HashMap<VarId, ExprId> {
         .collect()
 }
 
-/// Срез арены: структуры параметров этой функции и их поля, не весь TPI.
-/// Циклы (`node.next` → тот же id) сохраняются: placeholder intern, затем set.
-pub fn types_for_func(high: &HighFunc, store: &TypeStore) -> TypeStore {
-    let aliases = crate::infer::param_aliases(high);
-    let bound = bind_params(high, store, &aliases);
-    let roots: Vec<TypeId> = bound.values().copied().collect();
-    let ids = used_structs(store, &roots);
-    slice_store(store, &ids)
-}
-
-fn slice_store(store: &TypeStore, roots: &[TypeId]) -> TypeStore {
-    let mut needed = Vec::new();
-    let mut stack = roots.to_vec();
-    let mut seen = HashSet::new();
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        needed.push(id);
-        match store.get(id) {
-            Type::Struct { fields, .. } => stack.extend(fields.iter().map(|f| f.ty)),
-            Type::Ptr { pointee, .. } | Type::Array { elem: pointee, .. } => stack.push(*pointee),
-            _ => {}
-        }
-    }
-    let mut out = TypeStore::new();
-    let mut map = HashMap::new();
-    for &id in &needed {
-        map.insert(id, out.intern(Type::Unknown { size: 0 }));
-    }
-    for &id in &needed {
-        out.set(map[&id], remap_into(store.get(id), &map));
-    }
-    out
-}
-
-fn remap_into(ty: &Type, map: &HashMap<TypeId, TypeId>) -> Type {
-    let resolve = |id: TypeId| map.get(&id).copied().expect("TypeId interned in order");
-    match ty {
-        Type::Int { signed, size } => Type::Int { signed: *signed, size: *size },
-        Type::Float { size } => Type::Float { size: *size },
-        Type::Void => Type::Void,
-        Type::Unknown { size } => Type::Unknown { size: *size },
-        Type::Ptr { pointee, size } => Type::Ptr { pointee: resolve(*pointee), size: *size },
-        Type::Array { elem, count } => Type::Array { elem: resolve(*elem), count: *count },
-        Type::Struct { name, size, fields } => Type::Struct {
-            name: name.clone(),
-            size: *size,
-            fields: fields
-                .iter()
-                .map(|f| Field { name: f.name.clone(), offset: f.offset, ty: resolve(f.ty) })
-                .collect(),
-        },
-    }
-}
-
-fn bind_params(
-    high: &HighFunc,
-    store: &TypeStore,
-    aliases: &crate::infer::ParamAliases,
-) -> HashMap<usize, TypeId> {
-    let accesses = collect_param_accesses(high, aliases);
-    let mut cands: BTreeMap<usize, Vec<TypeId>> = BTreeMap::new();
-    for (idx, acc) in &accesses {
-        if acc.is_empty() {
-            continue;
-        }
-        let cs = struct_candidates(store, *idx, acc);
-        if !cs.is_empty() {
-            cands.insert(*idx, cs);
-        }
-    }
-    let mut freq: HashMap<TypeId, usize> = HashMap::new();
-    for ids in cands.values() {
-        for &id in ids {
-            *freq.entry(id).or_insert(0) += 1;
-        }
-    }
-    let mut out = HashMap::new();
-    for (idx, ids) in cands {
-        if let Some(id) = pick_struct(store, &ids, &freq) {
-            out.insert(idx, id);
-        }
-    }
-    out
-}
-
-fn collect_param_accesses(
-    high: &HighFunc,
-    aliases: &crate::infer::ParamAliases,
-) -> BTreeMap<usize, BTreeMap<u32, u16>> {
-    let mut fields: BTreeMap<usize, BTreeMap<u32, u16>> = BTreeMap::new();
-    let mut add = |addr: ExprId, size: u16| {
-        let Some((idx, offset)) = param_base(high, addr, aliases) else {
-            return;
-        };
-        fields
-            .entry(idx)
-            .or_default()
-            .entry(offset)
-            .and_modify(|old| *old = (*old).max(size))
-            .or_insert(size);
-    };
-    for e in &high.exprs {
-        if let ExprKind::Load { addr, size, class } = e
-            && *size > 0
-            && !matches!(class, AliasClass::Frame { .. })
-        {
-            add(*addr, *size);
-        }
-    }
-    for b in &high.blocks {
-        for s in &b.stmts {
-            if let Stmt::Store { addr, size, class, .. } = s
-                && *size > 0
-                && !matches!(class, AliasClass::Frame { .. })
-            {
-                add(*addr, *size);
-            }
-        }
-    }
-    fields
-}
-
-fn param_base(
-    high: &HighFunc,
-    addr: ExprId,
-    aliases: &crate::infer::ParamAliases,
-) -> Option<(usize, u32)> {
-    crate::infer::peel_param(high, addr, aliases)
-}
-
-fn struct_candidates(store: &TypeStore, idx: usize, acc: &BTreeMap<u32, u16>) -> Vec<TypeId> {
-    let t_name = format!("T_{idx}");
-    let mut out = Vec::new();
-    for (id, ty) in store.iter() {
-        let Type::Struct { name, fields, .. } = ty else { continue };
-        if name.as_str() != t_name && (is_inferred_name(name) || !is_user_struct_name(name)) {
-            continue;
-        }
-        if fields_cover(store, fields, acc) {
-            out.push(id);
-        }
-    }
-    out
-}
-
-fn fields_cover(store: &TypeStore, fields: &[Field], acc: &BTreeMap<u32, u16>) -> bool {
-    acc.iter().all(|(&off, &sz)| {
-        fields.iter().any(|f| f.offset == off && type_size_of(store, f.ty) == Some(sz))
-    })
-}
-
-fn is_inferred_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("T_") else {
-        return false;
-    };
-    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_user_struct_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_alphabetic()
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !is_inferred_name(name)
-}
-
-fn pick_struct(store: &TypeStore, ids: &[TypeId], freq: &HashMap<TypeId, usize>) -> Option<TypeId> {
-    ids.iter().copied().min_by_key(|&id| {
-        let inferred = match store.get(id) {
-            Type::Struct { name, .. } if is_inferred_name(name) => 1u8,
-            _ => 0u8,
-        };
-        let nfields = match store.get(id) {
-            Type::Struct { fields, .. } => fields.len(),
-            _ => usize::MAX,
-        };
-        let rare = usize::MAX - freq.get(&id).copied().unwrap_or(0);
-        (inferred, rare, nfields, id.0)
-    })
-}
-
-fn type_size_of(store: &TypeStore, id: TypeId) -> Option<u16> {
-    match store.get(id) {
-        Type::Int { size, .. }
-        | Type::Float { size }
-        | Type::Ptr { size, .. }
-        | Type::Unknown { size } => Some(*size),
-        Type::Void => Some(0),
-        Type::Struct { size, .. } => u16::try_from(*size).ok(),
-        Type::Array { elem, count } => {
-            let es = type_size_of(store, *elem)?;
-            let n = (*count)?;
-            u16::try_from(u32::from(es).saturating_mul(n)).ok()
-        }
-    }
-}
-
-fn used_structs(store: &TypeStore, roots: &[TypeId]) -> Vec<TypeId> {
-    let mut out = Vec::new();
-    let mut stack: Vec<TypeId> = roots.to_vec();
-    let mut seen = HashSet::new();
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        match store.get(id) {
-            Type::Struct { fields, .. } => {
-                out.push(id);
-                for f in fields {
-                    stack.push(f.ty);
-                }
-            }
-            Type::Ptr { pointee, .. } | Type::Array { elem: pointee, .. } => stack.push(*pointee),
-            _ => {}
-        }
-    }
-    out.sort_by_key(|id| id.0);
-    out
-}
-
-fn emit_struct_defs(p: &mut Printer) {
-    let Some(store) = p.types else {
-        return;
-    };
-    let roots: Vec<TypeId> = p.param_ty.values().copied().collect();
-    let ids = used_structs(store, &roots);
-    for id in ids {
-        emit_one_struct(p, id);
-    }
-}
-
-fn emit_one_struct(p: &mut Printer, id: TypeId) {
-    let Some(store) = p.types else {
-        return;
-    };
-    let Type::Struct { name, size, fields } = store.get(id) else {
-        return;
-    };
-    let name = name.clone();
-    let size = *size;
-    let mut fields = fields.clone();
-    fields.sort_by_key(|f| f.offset);
-    p.write("struct ");
-    p.write(&name);
-    p.write(" {\n");
-    let mut off = 0u32;
-    for f in &fields {
-        if f.offset > off {
-            emit_pad(p, off, f.offset - off);
-        }
-        p.write("    ");
-        emit_field_decl(p, f);
-        p.write(";\n");
-        let sz = p.types.and_then(|s| type_size_of(s, f.ty)).unwrap_or(0);
-        off = off.max(f.offset.saturating_add(u32::from(sz)));
-    }
-    if off < size {
-        emit_pad(p, off, size - off);
-    }
-    p.write("};\n");
-}
-
-fn emit_pad(p: &mut Printer, offset: u32, gap: u32) {
-    p.write("    uint8_t _pad");
-    p.write(&offset.to_string());
-    p.write("[");
-    p.write(&gap.to_string());
-    p.write("];\n");
-}
-
-fn emit_field_decl(p: &mut Printer, f: &Field) {
-    let Some(store) = p.types else {
-        p.write("uint32_t ");
-        p.write(&f.name);
-        return;
-    };
-    match store.get(f.ty) {
-        Type::Array { elem, count } => {
-            let elem = *elem;
-            let count = *count;
-            let ty = c_type_id(p, elem);
-            p.write(&ty);
-            p.write(" ");
-            p.write(&f.name);
-            p.write("[");
-            if let Some(n) = count {
-                p.write(&n.to_string());
-            }
-            p.write("]");
-        }
-        _ => {
-            let ty = c_type_id(p, f.ty);
-            p.write(&ty);
-            p.write(" ");
-            p.write(&f.name);
-        }
-    }
-}
-
-fn c_type_id(p: &Printer, id: TypeId) -> String {
-    let Some(store) = p.types else {
-        return "uint32_t".to_owned();
-    };
-    match store.get(id) {
-        Type::Int { signed, size } => int_name(*signed, *size).to_owned(),
-        Type::Float { size } if *size == 4 => "float".to_owned(),
-        Type::Float { .. } => "double".to_owned(),
-        Type::Ptr { pointee, .. } => format!("{} *", c_type_id(p, *pointee)),
-        Type::Struct { name, .. } => format!("struct {name}"),
-        Type::Void => "void".to_owned(),
-        Type::Unknown { size } => int_name(false, if *size == 0 { 8 } else { *size }).to_owned(),
-        Type::Array { elem, count } => match count {
-            Some(n) => format!("{}[{n}]", c_type_id(p, *elem)),
-            None => format!("{}[]", c_type_id(p, *elem)),
-        },
-    }
-}
-
-fn struct_ptr_ty(p: &Printer, sid: TypeId) -> String {
-    match p.types.map(|s| s.get(sid)) {
-        Some(Type::Struct { name, .. }) => format!("struct {name} *"),
-        _ => "void *".to_owned(),
-    }
-}
-
-fn try_emit_typed_mem(p: &mut Printer, high: &HighFunc, addr: ExprId, size: u16) -> bool {
-    let Some((index, offset)) = crate::infer::peel_param(high, addr, &p.param_alias) else {
-        return false;
-    };
-    let Some(&sid) = p.param_ty.get(&index) else {
-        return false;
-    };
-    let Some(store) = p.types else {
-        return false;
-    };
-    let base = format!("a{index}");
-    if let Type::Struct { fields, .. } = store.get(sid)
-        && let Some(f) = fields.iter().find(|f| f.offset == offset)
-        && type_size_of(store, f.ty) == Some(size)
-    {
-        let fname = f.name.clone();
-        p.write(&base);
-        p.write("->");
-        p.write(&fname);
-        return true;
-    }
-    p.write("*(");
-    p.write(tname(&p.abi, false, size));
-    p.write(" *)((uint8_t *)");
-    p.write(&base);
-    if offset == 0 {
-        p.write(")");
-    } else {
-        p.write(" + ");
-        p.write(&offset.to_string());
-        p.write(")");
-    }
-    true
-}
-
 fn emit_header(p: &mut Printer, high: &HighFunc, sig: &Signature, addr: u64) {
-    let ret_ty = match sig.ret {
-        Some(r) => c_type(TypeHint::Unknown { size: r.size }, &p.abi),
-        None => "void".to_owned(),
-    };
+    let ret_ty = control::return_type(sig, &p.abi);
     p.ret_ty = sig.ret.map(|_| ret_ty.clone());
     p.write(&ret_ty);
     p.write(" ");
@@ -643,6 +284,7 @@ fn emit_locals(p: &mut Printer, high: &HighFunc) {
         p.write(&c_type(v.hint, &p.abi));
         p.write(" ");
         p.write(&name);
+        environment::initialize(p, v);
         p.write(";\n");
     }
 }
@@ -664,9 +306,7 @@ fn emit_frame_slots(p: &mut Printer, high: &HighFunc, st: &Structured, sig: &Sig
         p.write(tname(&p.abi, false, size));
         p.write(" ");
         p.write(&slot_c_name(offset));
-        if let Some(i) = param_index_at(offset, p.abi.ptr)
-            && sig.params.iter().any(|par| par.index == i)
-        {
+        if let Some(i) = param_index_at(offset, &p.abi, sig) {
             p.write(" = a");
             p.write(&i.to_string());
         }
@@ -697,12 +337,13 @@ fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, 
     match *st.region(id) {
         Region::Seq(_) => {}
         Region::If { cond, then, els } => {
+            let (then, els, invert) = crate::c_regions::if_arms(st, then, els);
             p.indent(indent);
             let line = p.line;
             let col_start = p.col;
-            p.write("if (");
+            p.write(if invert { "if (!(" } else { "if (" });
             emit_expr(p, high, cond);
-            p.write(")");
+            p.write(if invert { "))" } else { ")" });
             p.push_span(line, col_start, Vec::new(), Some(cond));
             p.write(" {\n");
             emit_region(p, high, st, then, indent + 1);
@@ -769,64 +410,8 @@ fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, 
         }
         Region::Break => emit_simple(p, indent, "break;", None),
         Region::Continue => emit_simple(p, indent, "continue;", None),
-        Region::Return { val } => {
-            p.indent(indent);
-            let line = p.line;
-            let col_start = p.col;
-            p.write("return");
-            // Значение возврата — переменная блока из выхода из SSA: блок —
-            // лист перед `Return` в `Seq`, иначе последний напечатанный лист.
-            // Без неё (сигнатура без возврата, дерево собрано руками) — как
-            // раньше, выражение региона.
-            let block = p.ret_blocks.get(&id).copied().or(p.cur_leaf);
-            if let Some(v) = block.and_then(|b| p.returns.get(&b)).copied() {
-                p.write(" ");
-                p.write(&var_c_name(&high.vars[v.index()]));
-            } else if block.is_some_and(|b| p.void_returns.contains(&b)) {
-                // Регистр возврата не пишется ни на одном пути: значения нет.
-            } else if let Some(e) = val {
-                p.write(" ");
-                emit_expr(p, high, e);
-            }
-            p.write(";");
-            p.push_span(line, col_start, Vec::new(), val);
-            p.write("\n");
-        }
-        Region::JumpInd { target } => {
-            // Косвенный переход без собранного `switch` — не `return` своего
-            // значения (RV-G). Блок без преемников уходит из функции:
-            // хвостовой вызов цели, её результат — наш (`jmp [__imp_X]`).
-            // Внутри функции (цели — преемники, таблица не собрана) —
-            // вычисляемый `goto` (GNU C), цель — адрес, как у машины.
-            p.indent(indent);
-            let line = p.line;
-            let col_start = p.col;
-            if p.tail_jumps.contains(&target) {
-                let ret_ty = p.ret_ty.clone();
-                if ret_ty.is_some() {
-                    p.write("return ");
-                }
-                match p.import_name(high, target) {
-                    Some(name) => p.write(name),
-                    None => {
-                        let ty = ret_ty.as_deref().unwrap_or("void");
-                        p.write(&format!("(({ty} (*)())("));
-                        emit_expr(p, high, target);
-                        p.write("))");
-                    }
-                }
-                p.write("();");
-                if ret_ty.is_none() {
-                    p.write(" return;");
-                }
-            } else {
-                p.write("goto *(");
-                emit_expr(p, high, target);
-                p.write(");");
-            }
-            p.push_span(line, col_start, Vec::new(), Some(target));
-            p.write("\n");
-        }
+        Region::Return { val } => control::emit_return(p, high, id, indent, val),
+        Region::JumpInd { target } => control::emit_jump(p, high, indent, target),
         Region::Goto(label) => {
             p.indent(indent);
             let line = p.line;
@@ -856,136 +441,6 @@ fn emit_simple(p: &mut Printer, indent: u32, text: &str, expr: Option<ExprId>) {
     p.write(text);
     p.push_span(line, col_start, Vec::new(), expr);
     p.write("\n");
-}
-
-fn emit_switch(
-    p: &mut Printer,
-    high: &HighFunc,
-    st: &Structured,
-    val: ExprId,
-    cases: &[(SwitchArm, RegionId)],
-    default: Option<RegionId>,
-    indent: u32,
-) {
-    p.indent(indent);
-    let line = p.line;
-    let col_start = p.col;
-    p.write("switch (");
-    emit_expr(p, high, val);
-    p.write(")");
-    p.push_span(line, col_start, Vec::new(), Some(val));
-    p.write(" {\n");
-    // Группы рук по телу в порядке печати: `(первая рука, конец, default?)`.
-    let mut groups: Vec<(usize, usize, bool, RegionId)> = Vec::new();
-    let mut emitted_default = false;
-    let mut i = 0;
-    while i < cases.len() {
-        let body = cases[i].1;
-        let mut j = i + 1;
-        while j < cases.len() && cases[j].1 == body {
-            j += 1;
-        }
-        let is_default = default == Some(body);
-        emitted_default |= is_default;
-        groups.push((i, j, is_default, body));
-        i = j;
-    }
-    if let Some(d) = default
-        && !emitted_default
-    {
-        groups.push((cases.len(), cases.len(), true, d));
-    }
-    // Рука дерева не проваливается в следующую: исполняется одна рука, а
-    // проваливание построитель вписывает в неё самой (тело руки — её
-    // операторы и тела следующих). В C руки идут подряд, поэтому рука, чей
-    // регион кончается регионом следующей печатаемой руки, печатается без
-    // этого хвоста (C провалится в него сам), а рука, которая может
-    // закончиться обычным путём, — с `break;`. Прежде `break` ставил только
-    // построитель и не везде: C проваливался туда, куда дерево не шло (lua
-    // `pmain`: `case 101` падал в `case 108: goto L_56;`, RV-H H2).
-    for (g, &(i, j, is_default, body)) in groups.iter().enumerate() {
-        for arm in cases[i..j].iter().map(|(a, _)| a) {
-            emit_arm_labels(p, arm, indent + 1);
-        }
-        if is_default {
-            p.indent(indent + 1);
-            p.write("default:\n");
-        }
-        let next = groups.get(g + 1).map(|x| x.3);
-        let own = seq_items(st, body);
-        // Хвост руки — сама следующая рука или её элементы подряд.
-        let keep = next.and_then(|n| {
-            if own.len() > 1 && own.last() == Some(&n) {
-                return Some(own.len() - 1);
-            }
-            let tail = seq_items(st, n);
-            (own.len() > tail.len() && own.ends_with(&tail)).then(|| own.len() - tail.len())
-        });
-        if let Some(k) = keep {
-            for &x in &own[..k] {
-                emit_region(p, high, st, x, indent + 2);
-            }
-            continue;
-        }
-        emit_region(p, high, st, body, indent + 2);
-        if next.is_some() && !region_ends_flow(st, body) {
-            emit_simple(p, indent + 2, "break;", None);
-        }
-    }
-    p.indent(indent);
-    p.write("}\n");
-}
-
-/// Элементы региона как последовательности: `Seq` — его дети, иначе сам.
-fn seq_items(st: &Structured, id: RegionId) -> Vec<RegionId> {
-    match st.region(id) {
-        Region::Seq(xs) => xs.clone(),
-        _ => vec![id],
-    }
-}
-
-/// Регион не кончается обычным путём: его последний элемент — `return`,
-/// косвенный переход, `break`, `continue` или `goto`.
-fn region_ends_flow(st: &Structured, mut id: RegionId) -> bool {
-    loop {
-        match st.region(id) {
-            Region::Seq(xs) => match xs.last() {
-                Some(&x) => id = x,
-                None => return false,
-            },
-            r => {
-                return matches!(
-                    r,
-                    Region::Return { .. }
-                        | Region::JumpInd { .. }
-                        | Region::Break
-                        | Region::Continue
-                        | Region::Goto(_)
-                );
-            }
-        }
-    }
-}
-
-fn emit_arm_labels(p: &mut Printer, arm: &SwitchArm, indent: u32) {
-    match arm {
-        SwitchArm::Dense(v) => {
-            p.indent(indent);
-            p.write(&format!("case {v}:\n"));
-        }
-        SwitchArm::Range { lo, hi } => {
-            for v in *lo..=*hi {
-                p.indent(indent);
-                p.write(&format!("case {v}:\n"));
-            }
-        }
-        SwitchArm::Cluster(xs) => {
-            for v in xs {
-                p.indent(indent);
-                p.write(&format!("case {v}:\n"));
-            }
-        }
-    }
 }
 
 /// Номера меток, на которые ведёт `goto` дерева (от корня; регионы — DAG,
@@ -1065,7 +520,7 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                 p.indent(indent);
                 let line = p.line;
                 let col_start = p.col;
-                if !try_emit_typed_mem(p, high, *addr, *size) {
+                if !try_emit_typed_mem(p, high, *addr, *size, false) {
                     if let Some(offset) = frame_slot(high, *addr, *class, &p.abi) {
                         p.write(&slot_c_name(offset));
                     } else {
@@ -1219,7 +674,7 @@ fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
         ExprKind::Var(vid) => p.write(&var_c_name(&high.vars[vid.index()])),
         ExprKind::Const { value, size } => p.write(&const_in_width(*value, *size).to_string()),
         ExprKind::Load { addr, size, class } => {
-            if !try_emit_typed_mem(p, high, *addr, *size) {
+            if !try_emit_typed_mem(p, high, *addr, *size, true) {
                 if let Some(offset) = frame_slot(high, *addr, *class, &p.abi) {
                     p.write(&slot_c_name(offset));
                 } else {
@@ -1236,6 +691,10 @@ fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
 }
 
 fn emit_op(p: &mut Printer, high: &HighFunc, code: OpCode, args: &[ExprId], size: u16) {
+    if identities::zero(high, code, args) {
+        p.write("0");
+        return;
+    }
     match code {
         OpCode::Copy => match args.first() {
             Some(&a) => emit_expr(p, high, a),
@@ -1735,150 +1194,6 @@ fn collect_slot_expr(high: &HighFunc, abi: &Abi, id: ExprId, slots: &mut BTreeMa
     }
 }
 
-/// Переменные, которые печать ещё назовёт: дерево регионов (не опустошённые
-/// блоки вне него — мусор диспетчера).
-fn reachable_print_vars(high: &HighFunc, st: &Structured, abi: &Abi) -> HashSet<VarId> {
-    let mut used = HashSet::new();
-    let Some(root) = st.root else {
-        return used;
-    };
-    for id in regions_preorder(st, root) {
-        match *st.region(id) {
-            Region::If { cond, .. } | Region::While { cond, .. } | Region::DoWhile { cond, .. } => {
-                mark_expr_print_vars(high, cond, abi, &mut used);
-            }
-            Region::For { init, cond, step, .. } => {
-                if let Some(e) = init {
-                    mark_expr_print_vars(high, e, abi, &mut used);
-                }
-                mark_expr_print_vars(high, cond, abi, &mut used);
-                if let Some(e) = step {
-                    mark_expr_print_vars(high, e, abi, &mut used);
-                }
-            }
-            Region::Switch { val, dispatch, .. } => {
-                mark_expr_print_vars(high, val, abi, &mut used);
-                // Присваивания блока таблицы, которые печать может вывести
-                // перед `switch` ([`emit_dispatch_copies`]).
-                if let Some(b) = dispatch.and_then(|d| high.block(d)) {
-                    for s in b.stmts.iter().filter(|s| matches!(s, Stmt::Assign { .. })) {
-                        mark_stmt_print_vars(high, s, abi, &mut used);
-                    }
-                }
-            }
-            Region::Return { val: Some(e) } | Region::JumpInd { target: e } => {
-                mark_expr_print_vars(high, e, abi, &mut used)
-            }
-            Region::Leaf(bid) => {
-                if let Some(b) = high.block(bid) {
-                    for s in &b.stmts {
-                        mark_stmt_print_vars(high, s, abi, &mut used);
-                    }
-                }
-            }
-            Region::Seq(_)
-            | Region::Opaque { .. }
-            | Region::Break
-            | Region::Continue
-            | Region::Goto(_)
-            | Region::Return { val: None } => {}
-        }
-    }
-    used
-}
-
-fn mark_stmt_print_vars(high: &HighFunc, s: &Stmt, abi: &Abi, used: &mut HashSet<VarId>) {
-    match s {
-        Stmt::Assign { dst, src, .. } => {
-            // Assign на SP/FP (или из них) печать пропускает целиком — ни dst,
-            // ни переменные источника (`v4 = rsp - 24`) не объявляем, если
-            // имя больше нигде не живёт. SP/FP в деревьях — mark_expr.
-            if !(is_sp_fp_id(high, *dst, abi) || expr_is_sp_fp(high, *src, abi)) {
-                used.insert(*dst);
-                mark_expr_print_vars(high, *src, abi, used);
-            }
-        }
-        Stmt::Store { addr, val, class, .. } => {
-            // Запись значения из SP/FP печать тоже пропускает.
-            if expr_is_sp_fp(high, *val, abi) {
-                return;
-            }
-            if frame_slot(high, *addr, *class, abi).is_none() {
-                mark_expr_print_vars(high, *addr, abi, used);
-            }
-            mark_expr_print_vars(high, *val, abi, used);
-        }
-        Stmt::Call { target, args, ret, .. } => {
-            if let CallTarget::Indirect(e) = target {
-                mark_expr_print_vars(high, *e, abi, used);
-            }
-            for &a in args {
-                mark_expr_print_vars(high, a, abi, used);
-            }
-            if let Some(r) = ret {
-                used.insert(*r);
-            }
-        }
-        Stmt::Branch { cond: Some(c), .. } => mark_expr_print_vars(high, *c, abi, used),
-        Stmt::Return { val: Some(v), .. } | Stmt::JumpInd { target: v, .. } => {
-            mark_expr_print_vars(high, *v, abi, used)
-        }
-        Stmt::Branch { cond: None, .. } | Stmt::Return { val: None, .. } => {}
-    }
-}
-
-/// Переменные, которые печать выведет в тексте выражения `id` — ровно по
-/// правилам [`emit_piece`] и [`emit_subpiece`]: у `piece` печатается только
-/// младшая половина; на 32 битах `subpiece` старше слова — произведение
-/// (`__vect_umulh` по операндам) или знаковое расширение, иначе `0`. Лишняя
-/// отметка — объявление без чтения (без `= 0` оно видно); недостающая —
-/// C2065, поэтому правила те же, что у печати.
-fn mark_expr_print_vars(high: &HighFunc, id: ExprId, abi: &Abi, used: &mut HashSet<VarId>) {
-    let mut stack = vec![id];
-    let mut seen = HashSet::new();
-    while let Some(e) = stack.pop() {
-        if !seen.insert(e) {
-            continue;
-        }
-        match *high.expr(e) {
-            ExprKind::Const { .. } => {}
-            ExprKind::Var(v) => {
-                used.insert(v);
-            }
-            ExprKind::Op { code: OpCode::Piece, ref args, .. } => {
-                stack.extend(args.get(1).or(args.first()).copied());
-            }
-            ExprKind::Op { code: OpCode::SubPiece, ref args, .. }
-                if abi.bits == 32
-                    && args
-                        .get(1)
-                        .and_then(|&k| as_const(high, k))
-                        .is_some_and(|b| b.saturating_mul(8) >= 32) =>
-            {
-                // Произведение через переменную печать берёт из последнего
-                // присваивания этой переменной — его операнды отмечены там.
-                if let Some(&a) = args.first() {
-                    match high.expr(a) {
-                        ExprKind::Op { code: OpCode::IntMult, args: m, .. } => {
-                            stack.extend(m.iter().copied());
-                        }
-                        ExprKind::Op { code: OpCode::IntSExt, args: m, .. } => {
-                            stack.extend(m.first().copied());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            ExprKind::Op { ref args, .. } => stack.extend(args.iter().copied()),
-            ExprKind::Load { addr, class, .. } => {
-                if frame_slot(high, addr, class, abi).is_none() {
-                    stack.push(addr);
-                }
-            }
-        }
-    }
-}
-
 fn expr_size(high: &HighFunc, id: ExprId) -> u16 {
     match high.expr(id) {
         ExprKind::Const { size, .. } | ExprKind::Load { size, .. } | ExprKind::Op { size, .. } => {
@@ -1896,12 +1211,16 @@ fn expr_size(high: &HighFunc, id: ExprId) -> u16 {
     }
 }
 
-fn param_index_at(offset: i64, ptr: u16) -> Option<usize> {
-    let ptr = i64::from(ptr);
-    if offset <= 0 || ptr == 0 || offset % ptr != 0 {
-        return None;
+fn param_index_at(offset: i64, abi: &Abi, sig: &Signature) -> Option<usize> {
+    use crate::signature::ParamLoc;
+    if let Some(p) = sig.params.iter().find(|p| p.loc == ParamLoc::Stack { offset }) {
+        return Some(p.index);
     }
-    usize::try_from(offset / ptr - 1).ok()
+    // Win64 home slots retain their register parameter positions.
+    let i = (abi.bits == 64 && (8..40).contains(&offset))
+        .then(|| abi.stack_arg_index(sig.convention, offset))
+        .flatten()?;
+    sig.params.iter().find(|p| p.index == i && matches!(p.loc, ParamLoc::Reg(_))).map(|p| p.index)
 }
 
 /// Выведено ли значение из SP/FP копиями, расширениями и `±`. Стеком и с
@@ -2001,6 +1320,10 @@ struct Printer<'a> {
     last_src: HashMap<VarId, ExprId>,
     emitted_labels: HashSet<u32>,
     used_vars: HashSet<VarId>,
+    environment: HashMap<VarId, &'static str>,
+    type_tags: HashMap<TypeId, String>,
+    type_fields: HashMap<TypeId, Vec<String>>,
+    invalid_types: HashSet<TypeId>,
     types: Option<&'a TypeStore>,
     names: Option<&'a dyn crate::NameLookup>,
     /// Ячейка IAT → имя импорта ([`emit_c_named`]); `None` — не печатать.
@@ -2064,6 +1387,10 @@ impl<'a> Printer<'a> {
             last_src: HashMap::new(),
             emitted_labels: HashSet::new(),
             used_vars: HashSet::new(),
+            environment: HashMap::new(),
+            type_tags: HashMap::new(),
+            type_fields: HashMap::new(),
+            invalid_types: HashSet::new(),
             types,
             names,
             imports: None,

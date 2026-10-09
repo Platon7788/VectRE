@@ -55,6 +55,8 @@ use smallvec::SmallVec;
 use crate::hash::{ImageHashMap, ImageHashSet};
 use crate::{BlockId, OpCode, RegisterLayout, Space, Varnode};
 
+mod control;
+
 /// Идентификатор SSA-значения: индекс в `SsaFunc::values`.
 ///
 /// Как и `BlockId`/`OpId`, снаружи не конструируется — единственный источник
@@ -98,7 +100,10 @@ pub struct Phi {
     pub args: Vec<(BlockId, ValueId)>,
 }
 
-/// Блок SSA-функции.
+/// Блок SSA-функции. A continuation within an instruction can share `start`
+/// with its original block; `BlockId` distinguishes them. Address transfers
+/// enter the original (first) block, fallthrough follows the successor edge.
+/// A guard ending within the same instruction may have `start == end`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SsaBlock {
     pub id: BlockId,
@@ -421,6 +426,7 @@ impl SsaFunc {
     /// Проверяет инварианты SSA (спек §5.3). Возвращает первое найденное
     /// нарушение с сообщением, что именно сломано.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_control_exits()?;
         self.validate_single_definitions()?;
         self.validate_phi_args()?;
         self.validate_no_forward_reads()?;

@@ -4,7 +4,7 @@
 //! несколько системных вызовов на фазу) и публикует отчёты
 //! ([`vect_perf::publish`]; в журнал — `RUST_LOG=vect_perf=info`). С `--perf`
 //! после вывода команды в **stderr** идут обе печати каждого отчёта —
-//! строка человеку (EN) и машинная `perf v=1 …`: stdout команды остаётся
+//! строка человеку (EN) и машинная `perf v=2 …`: stdout команды остаётся
 //! тем же, что без флага (его сверяют ворота и зеркало MCP). CPU — процесса
 //! (`cpu_scope=process`): команда и есть процесс.
 
@@ -63,8 +63,7 @@ impl Drop for Collector {
 pub fn open(path: &str) -> Result<(Database, ImageInput)> {
     let meter = PhaseMeter::start(CpuSource::Process);
     let file_size = std::fs::metadata(path).ok().map(|m| m.len());
-    let pdb = vect_db::sidecar_pdb(Path::new(path));
-    let opened = vect_db::open_path_with_pdb(Path::new(path), pdb.as_deref());
+    let opened = vect_db::open_path_with_sidecar(Path::new(path), &vect_image::Cancel::none());
     let (outcome, parsed) = match &opened {
         Ok((db, img)) => (Outcome::Completed, Some(vect_db::open_stats(img.parsed(db)))),
         Err(_) => (Outcome::Failed, None),

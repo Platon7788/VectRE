@@ -23,7 +23,8 @@ use std::sync::Arc;
 #[cfg(test)]
 use vect_project::ImageKind;
 
-pub use cfg_layout::layout_cfg;
+pub(crate) use cfg_layout::edge_kind;
+pub use cfg_layout::{layout_cfg, layout_cfg_with_conditionals};
 #[cfg(doc)]
 use functions::row_index_in;
 pub use import_ref::parse_import_ref;
@@ -157,6 +158,8 @@ pub struct ViewState {
     /// листинга и переход по `mod!name` к экспорту другой вкладки по любому
     /// имени слота (F14).
     data_names: BTreeMap<u64, std::sync::Arc<crate::listing_source::DataNames>>,
+    /// Версии каталога данных не переиспользуются после закрытия образа.
+    data_names_versions: BTreeMap<u64, u64>,
     /// LST-4: диагностики образа группами (`Msg::Diagnostics`).
     diagnostics: BTreeMap<u64, Result<std::sync::Arc<[vect_db::DiagGroup]>, String>>,
     images: Vec<ImageTab>,

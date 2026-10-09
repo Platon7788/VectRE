@@ -169,7 +169,7 @@ mod imp {
 }
 
 #[cfg(all(test, windows, feature = "measure"))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -190,11 +190,48 @@ mod tests {
 
     #[test]
     fn private_bytes_grow_with_a_committed_block_and_the_peak_is_not_below() {
+        const NAME: &str =
+            "sys::tests::private_bytes_grow_with_a_committed_block_and_the_peak_is_not_below";
+        const CHILD: &str = "VECT_PRIVATE_BYTES_ORACLE_CHILD";
+        crate::test_process::isolated(NAME, CHILD, committed_block_oracle);
+    }
+
+    fn committed_block_oracle() {
         let (before, _) = private_bytes().expect("counters");
-        let block = vec![1u8; 64 << 20];
-        let (during, peak) = private_bytes().expect("counters");
-        assert!(during >= before + (48 << 20), "{before} → {during}");
-        assert!(peak >= during);
-        drop(std::hint::black_box(block));
+        with_committed_block(64 << 20, || {
+            let (during, peak) = private_bytes().expect("counters");
+            assert!(during >= before + (48 << 20), "{before} → {during}");
+            assert!(peak >= during);
+        });
+    }
+
+    /// Vec может повторно занять уже committed-страницы кучи, поэтому для
+    /// проверки прироста commit нужен новый регион ОС, независимо от аллокатора.
+    #[allow(unsafe_code)]
+    pub(crate) fn with_committed_block(bytes: usize, oracle: impl FnOnce()) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        struct Committed(std::ptr::NonNull<std::ffi::c_void>);
+        impl Drop for Committed {
+            fn drop(&mut self) {
+                // SAFETY: указатель — начало нашего живого региона VirtualAlloc;
+                // единственный владелец освобождает весь регион, размер MEM_RELEASE — 0.
+                // Без assert в Drop: cleanup не создаёт второй panic при отказе oracle.
+                let _ = unsafe { VirtualFree(self.0.as_ptr(), 0, MEM_RELEASE) };
+            }
+        }
+        assert!(bytes > 0);
+        // SAFETY: адрес выбирает ОС; резервируем и commit-им новый регион bytes
+        // с правом записи. Нулевой результат проверяется до любого обращения.
+        let ptr = unsafe {
+            VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        };
+        let block = Committed(std::ptr::NonNull::new(ptr).expect("dedicated OS commit"));
+        // SAFETY: регион выше доступен для записи на все bytes байт; владелец
+        // жив до измерения, иных ссылок или пользователей этого региона нет.
+        unsafe { std::ptr::write_bytes(block.0.as_ptr().cast::<u8>(), 1, bytes) };
+        oracle();
+        drop(block);
     }
 }

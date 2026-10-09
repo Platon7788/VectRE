@@ -28,14 +28,14 @@ pub struct Live {
 /// Поднять сервер без токена на свободном порту и подключить клиента по
 /// протоколу 2026-07-28 (без сессий).
 pub async fn start() -> Live {
-    start_with(vect_mcp::HttpConfig { token: None, port: 0 }).await
+    start_with(vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() }).await
 }
 
 /// То же, но клиент объявляет расширение `tasks` (SEP-2663): переписи
 /// приходят задачами.
 pub async fn start_tasks() -> Live {
     start_full(
-        vect_mcp::HttpConfig { token: None, port: 0 },
+        vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() },
         ClientCapabilities::builder().enable_tasks().build(),
     )
     .await

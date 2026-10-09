@@ -165,12 +165,23 @@ impl App {
 
     /// RV-H H4 (16): воркер не построил чанк — заглушка с причиной и пауза
     /// до повтора, нарастающая с каждым отказом того же поколения.
-    pub(super) fn on_listing_chunk_failed(&mut self, image_id: u64, key: u64, err: &str) {
+    pub(super) fn on_listing_chunk_failed(
+        &mut self,
+        image_id: u64,
+        key: u64,
+        generation: u64,
+        err: &str,
+    ) {
+        // До pending/backoff/заглушки: старый отказ того же ключа не
+        // завершает запрос, отправленный после сброса документа.
+        if self.docs.get(&image_id).is_none_or(|doc| doc.generation() != generation) {
+            tracing::debug!(image_id, key, generation, "stale listing chunk failure dropped");
+            return;
+        }
         tracing::debug!(image_id, key, %err, "listing chunk not computed; will ask again later");
         self.doc_requested.remove(&(image_id, key));
         let text = format!("{}: {err}", self.locale().t(Key::ListingChunkFailed));
         let Some(doc) = self.docs.get_mut(&image_id) else { return };
-        let generation = doc.generation();
         doc.mark_failed(key, &text);
         let attempts = match self.chunk_failures.get(&(image_id, key)) {
             Some(f) if f.generation == generation => f.attempts.saturating_add(1),

@@ -108,6 +108,10 @@ pub struct McpSettings {
     /// Аргументы в журнале вызовов (`journal_args`): сводка или полный JSON
     /// до 2 КиБ (канал «MCP» консоли, MG-6).
     pub journal_args: JournalArgs,
+    /// MCP-1: агенты могут перезаписывать имена и комментарии, поставленные
+    /// человеком (`agents_may_overwrite_human`). По умолчанию **выкл.**:
+    /// такая запись агента — отказ `human_owned`.
+    pub agents_may_overwrite_human: bool,
     /// Порт отдельного `vectre-mcp` для сниппета запуска. Default 7391.
     pub port: u16,
     /// Сниппет `vectre-mcp` — с `--no-token`.
@@ -186,6 +190,7 @@ impl Default for McpSettings {
             gui_no_token: false,
             agent_writes: WritePolicy::Direct,
             journal_args: JournalArgs::Summary,
+            agents_may_overwrite_human: false,
             port: SERVER_PORT,
             no_token: false,
             token: String::new(),
@@ -397,6 +402,9 @@ impl Settings {
                     .get_str("mcp", "journal_args")
                     .and_then(JournalArgs::from_code)
                     .unwrap_or_default(),
+                agents_may_overwrite_human: doc
+                    .get_bool("mcp", "agents_may_overwrite_human")
+                    .unwrap_or(false),
                 port: mcp_port,
                 no_token: mcp_no_token,
                 token: mcp_token,
@@ -469,6 +477,7 @@ impl Settings {
             doc.set("mcp", "gui_no_token", Value::Bool(m.gui_no_token));
             doc.set("mcp", "agent_writes", Value::Str(m.agent_writes.code().to_owned()));
             doc.set("mcp", "journal_args", Value::Str(m.journal_args.code().to_owned()));
+            doc.set("mcp", "agents_may_overwrite_human", Value::Bool(m.agents_may_overwrite_human));
             doc.set("mcp", "port", Value::Int(i64::from(self.mcp.port)));
             doc.set("mcp", "no_token", Value::Bool(self.mcp.no_token));
             if !self.mcp.token.is_empty() {
@@ -662,6 +671,7 @@ mod tests {
             gui_no_token: true,
             agent_writes: WritePolicy::Paused,
             journal_args: JournalArgs::Full,
+            agents_may_overwrite_human: true,
             ..McpSettings::default()
         };
         let s = Settings { mcp, ..Default::default() };

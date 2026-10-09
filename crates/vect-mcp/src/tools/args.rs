@@ -15,11 +15,13 @@ pub(crate) use disasm::frame_texts;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+mod changes;
 mod decomp;
 mod disasm;
 mod gui;
 mod names;
 
+pub use changes::*;
 pub use decomp::*;
 pub use gui::*;
 
@@ -48,7 +50,7 @@ pub struct ProjectOut {
 /// Аргумент инструментов, которым нужен только образ.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ImageArgs {
-    /// Идентификатор образа из `open` (`img1`, …).
+    /// Идентификатор образа из `open` (`Engine.dll`; путь и `imgN` — тоже).
     pub image: String,
 }
 
@@ -189,6 +191,11 @@ pub struct RenameArgs {
     pub addr: u64,
     /// Новое имя. Пустая строка — снять overlay.
     pub name: String,
+    /// MCP-1: имя, которое ты видел (из `functions` / `function` /
+    /// `gui_context`); сейчас другое — отказ `conflict` (кто и когда его
+    /// поставил), ничего не записано. Без него — последний пишущий.
+    #[serde(default)]
+    pub expect: Option<String>,
 }
 
 /// Ответ `rename`.
@@ -207,6 +214,23 @@ pub struct SetCommentArgs {
     /// Адрес (VA), к которому привязан комментарий.
     pub addr: u64,
     /// Текст. Пустая строка — удалить комментарий (журнал сохраняет обе версии).
+    pub text: String,
+    /// MCP-1: комментарий, который ты видел (пусто — его не было); сейчас
+    /// другой — отказ `conflict`.
+    #[serde(default)]
+    pub expect: Option<String>,
+}
+
+/// Ответ `undo_origin`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct UndoOriginOut {
+    /// Агент, чьи правки откачены (ты).
+    pub agent: String,
+    /// Откачено правок.
+    pub reverted: usize,
+    /// Пропущено: элемент позже менял другой (кто).
+    pub skipped: Vec<String>,
+    /// Текст ответа целиком — тот же, что блок `content`.
     pub text: String,
 }
 
@@ -302,6 +326,9 @@ pub(crate) fn sections_of(image: &vect_image::Image) -> Vec<SectionOut> {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Closed {
     pub image: String,
+    /// Путь закрытого образа (MCP-1: имя и путь — в каждом ответе об образе).
+    #[serde(default)]
+    pub path: String,
 }
 
 /// Строка ответа `images`.
@@ -544,7 +571,7 @@ pub struct XrefsOut {
     pub to: Vec<XrefOut>,
 }
 
-/// `search(image, mode, query, addr?)`.
+/// Search pages in increasing address order, with optional text rules/scope.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchArgs {
     /// Идентификатор образа из `open`.
@@ -556,6 +583,22 @@ pub struct SearchArgs {
     /// Адрес текущей функции — для `insn`.
     #[serde(default)]
     pub addr: Option<u64>,
+    /// Text modes: match case exactly.
+    #[serde(default)]
+    pub case_sensitive: bool,
+    /// Text modes: match the entire text.
+    #[serde(default)]
+    pub whole: bool,
+    /// Restrict matches to the CFG extent of this function.
+    #[serde(default)]
+    pub scope: Option<u64>,
+    /// Page size, 1..=10000; default 500.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 10000))]
+    pub limit: Option<usize>,
+    /// Opaque continuation issued by the same query and image version.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 /// Одна находка `search`.
@@ -572,12 +615,13 @@ pub struct SearchHitOut {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SearchOut {
     pub items: Vec<SearchHitOut>,
-    /// Сколько находок в `items`; всех находок столько же, если
-    /// `truncated` ложно.
+    /// Number of matches in this page, not the total over earlier pages.
     pub total: usize,
-    /// Находок больше, чем показано (предел — 500 первых по адресу):
-    /// `total` — нижняя граница.
+    /// More matches follow this page; resume with `next_cursor`.
     pub truncated: bool,
+    /// More matches are available through this cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Блок CFG.
@@ -716,7 +760,7 @@ pub struct PerfItem {
     pub outcome: String,
     /// Строка человеку (EN).
     pub human: String,
-    /// Машинная строка `perf v=1 key=value …` (ключи — `docs/perf-log.md`).
+    /// Машинная строка `perf v=2 key=value …` (ключи — `docs/perf-log.md`).
     pub machine: String,
 }
 

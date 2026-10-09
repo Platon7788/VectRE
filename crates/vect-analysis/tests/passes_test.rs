@@ -480,11 +480,9 @@ fn a_call_in_a_merge_block_keeps_the_register_of_every_predecessor() {
 
 #[test]
 fn a_rep_at_the_function_bound_keeps_the_register_its_exit_sees() {
-    // Виток `rep` начинается с проверки счётчика и `CBranch` на следующую
-    // инструкцию — в голове блока, а не в конце. Граница функции стоит
-    // сразу за `rep`, лидера для следующей инструкции нет, единственный
-    // преемник блока — он сам, и уход наружу виден только по самой
-    // операции.
+    // SSA separates the zero-count guard from the REP body. At the bound,
+    // zero count leaves; the nonzero edge enters the body and its back edge
+    // returns to the guard. The reaching RDX version must survive both exits.
     let (_, mut ssa) = build_bounded(|a| {
         let mut end = a.create_label();
         a.and(rcx, 63i32)?;
@@ -498,17 +496,13 @@ fn a_rep_at_the_function_bound_keeps_the_register_its_exit_sees() {
     let rep = ssa
         .blocks
         .iter()
-        .find(|b| {
-            b.ops
-                .iter()
-                .position(|op| op.code == OpCode::CBranch)
-                .is_some_and(|i| i + 1 < b.ops.len())
-        })
-        .expect("блок витка: CBranch не последней операцией");
+        .find(|b| b.ops.last().is_some_and(|op| op.code == OpCode::CBranch))
+        .expect("guard before the REP body");
+    assert_eq!(rep.start, rep.end, "guard shares the instruction address with its continuation");
     assert_eq!(
         rep.succs,
-        [rep.id],
-        "виток — сам себе единственный преемник:
+        [ssa.blocks.iter().find(|b| b.preds == [rep.id]).expect("REP body").id],
+        "zero count leaves; nonzero count enters the body:
 {ssa}"
     );
 

@@ -60,7 +60,7 @@ async fn start_gated(
     let ws = Arc::new(vect_mcp::Workspace::new());
     let live = common::start_server(
         server(vect_mcp::VectServer::new(ws.clone()).with_walk_gate(gate.clone())),
-        vect_mcp::HttpConfig { token: None, port: 0 },
+        vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() },
         caps,
     )
     .await;
@@ -320,7 +320,7 @@ async fn a_finished_task_carries_the_plain_answer_and_the_last_progress() {
         let items = items.as_array().expect("an array");
         assert_eq!(items.len(), 1, "{items:?}");
         let machine = items[0]["machine"].as_str().expect("machine line");
-        assert!(machine.starts_with("perf v=1 phase=ssa_census image=kernel32.dll "), "{machine}");
+        assert!(machine.starts_with("perf v=2 phase=ssa_census image=kernel32.dll "), "{machine}");
         let done = format!(" done={total} failed=0 cancelled=0 total={total} ");
         assert!(machine.contains(&done), "{machine}");
     }

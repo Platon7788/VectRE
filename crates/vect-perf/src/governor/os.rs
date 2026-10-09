@@ -28,9 +28,30 @@ pub(super) fn update_job_limit(hard: u64) {
     imp::update_job_limit(hard);
 }
 
-/// Время создания процесса `pid` (FILETIME, 100 нс) — `None`, если его нет.
-pub(super) fn process_created(pid: u32) -> Option<u64> {
-    imp::process_created(pid)
+/// Время создания процесса `pid` (FILETIME, 100 нс) — `None`, если его нет
+/// или запрос запрещён/недоступен (вне Windows / без фичи `measure`).
+/// `None` не доказывает смерть процесса. Живой процесс отличается от
+/// мёртвого с тем же pid по этому времени (крошки сторожа, файл
+/// обнаружения GUI-хоста MCP).
+#[must_use]
+pub fn process_created(pid: u32) -> Option<u64> {
+    match process_identity(pid) {
+        ProcessIdentity::Created(created) => Some(created),
+        ProcessIdentity::Gone | ProcessIdentity::Unknown => None,
+    }
+}
+
+/// Отсутствие прав/probe не является доказательством смерти процесса.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(all(windows, feature = "measure")), allow(dead_code))]
+pub(super) enum ProcessIdentity {
+    Created(u64),
+    Gone,
+    Unknown,
+}
+
+pub(super) fn process_identity(pid: u32) -> ProcessIdentity {
+    imp::process_identity(pid)
 }
 
 #[cfg(all(windows, feature = "measure"))]
@@ -38,7 +59,10 @@ pub(super) fn process_created(pid: u32) -> Option<u64> {
 mod imp {
     use std::sync::{Mutex, PoisonError};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+    use super::ProcessIdentity;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
         JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
@@ -129,11 +153,13 @@ mod imp {
         }
     }
 
-    pub(super) fn process_created(pid: u32) -> Option<u64> {
-        // SAFETY: без указателей; нулевой дескриптор — процесса нет.
+    pub(super) fn process_identity(pid: u32) -> ProcessIdentity {
+        // SAFETY: без указателей; NULL означает отказ, его причину читаем сразу.
         let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if h.is_null() {
-            return None;
+            // SAFETY: GetLastError читается непосредственно после отказа OpenProcess.
+            let error = unsafe { GetLastError() };
+            return failed_open_identity(pid, error);
         }
         let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
         let (mut c, mut e, mut k, mut u) = (z, z, z, z);
@@ -141,7 +167,43 @@ mod imp {
         let ok = unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) };
         // SAFETY: дескриптор наш, закрывается один раз.
         unsafe { CloseHandle(h) };
-        (ok != 0).then(|| (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime))
+        if ok == 0 {
+            ProcessIdentity::Unknown
+        } else {
+            ProcessIdentity::Created(
+                (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime),
+            )
+        }
+    }
+    fn failed_open_identity(pid: u32, error: u32) -> ProcessIdentity {
+        // Фиксированные права и NULL security: INVALID_PARAMETER означает
+        // отсутствующий PID, кроме документированного исключения Idle PID 0.
+        // ACCESS_DENIED/System/CSRSS и прочие отказы — неизвестная identity.
+        // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess
+        if pid != 0 && error == ERROR_INVALID_PARAMETER {
+            ProcessIdentity::Gone
+        } else {
+            ProcessIdentity::Unknown
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn identity_distinguishes_live_absent_idle_and_query_refusal() {
+            assert!(
+                matches!(process_identity(std::process::id()), ProcessIdentity::Created(c) if c > 0)
+            );
+            assert_eq!(process_identity(4_000_000_001), ProcessIdentity::Gone);
+            assert_eq!(process_identity(0), ProcessIdentity::Unknown);
+            assert_eq!(
+                failed_open_identity(123, windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED),
+                ProcessIdentity::Unknown
+            );
+            assert_eq!(failed_open_identity(123, ERROR_INVALID_PARAMETER), ProcessIdentity::Gone);
+            assert_eq!(failed_open_identity(0, ERROR_INVALID_PARAMETER), ProcessIdentity::Unknown);
+        }
     }
 }
 
@@ -157,7 +219,7 @@ mod imp {
 
     pub(super) fn update_job_limit(_: u64) {}
 
-    pub(super) fn process_created(_: u32) -> Option<u64> {
-        None
+    pub(super) fn process_identity(_: u32) -> super::ProcessIdentity {
+        super::ProcessIdentity::Unknown
     }
 }

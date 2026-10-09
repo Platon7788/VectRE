@@ -90,6 +90,9 @@ impl ActiveHost {
         });
         // MEM-1b: сторож памяти и Job Object — только у окна GUI.
         app.install_memory_governor();
+        // MCP-1: файл обнаружения GUI и ключи агентов — в каталоге
+        // приложения пользователя (только у окна, не у харнесса).
+        app.announce_gui();
         app.open_paths(paths);
 
         let mut diag = Diagnostics::new();

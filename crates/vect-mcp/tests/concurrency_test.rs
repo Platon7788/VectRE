@@ -3,6 +3,123 @@
 
 mod common;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real 310-second HTTP lifetime control; run explicitly with --ignored --nocapture"]
+async fn actual_wall_clock_legacy_http_census_survives_300_seconds_without_ping() {
+    use vect_mcp::check::RawClient;
+    use vect_mcp::test_hooks::WalkGate;
+    struct Release(Arc<WalkGate>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let gate = WalkGate::after(1);
+    let _release = Release(Arc::clone(&gate));
+    let ws = Arc::new(vect_mcp::Workspace::new());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus/build/cond-x64-Od.exe")
+        .to_string_lossy()
+        .into_owned();
+    let (image, _, _) = ws.open_image(path).await.unwrap();
+    let live = common::start_server(
+        vect_mcp::VectServer::new(ws).with_walk_gate(Arc::clone(&gate)),
+        vect_mcp::HttpConfig::default(),
+        rmcp::model::ClientCapabilities::default(),
+    )
+    .await;
+    let mut first = RawClient::new(&live.url, None);
+    first.initialize("silent-real-wall-control", &[]).await.unwrap();
+    let started = Instant::now();
+    let census = tokio::spawn(async move {
+        let result = first.tool("census", json!({"image": image.0})).await.unwrap();
+        let after = first.tool("server_info", json!({})).await.unwrap();
+        first.close().await;
+        (result, after)
+    });
+    assert!(
+        tokio::task::spawn_blocking({
+            let gate = Arc::clone(&gate);
+            move || gate.wait_reached(Duration::from_secs(20))
+        })
+        .await
+        .unwrap()
+    );
+    // Real clock, actual worker and HTTP response. No ping, no observer on
+    // the tested SID and no paused-time advance throughout this interval.
+    tokio::time::sleep(Duration::from_secs(310)).await;
+    assert!(!census.is_finished(), "held response ended before the worker was released");
+    gate.release();
+    let (result, after) =
+        tokio::time::timeout(Duration::from_secs(30), census).await.unwrap().unwrap();
+    assert!(started.elapsed() > Duration::from_secs(300));
+    for reply in [result, after] {
+        assert_eq!(reply.status, 200, "{reply:?}");
+        let body = reply.body.unwrap();
+        assert!(body.get("error").is_none(), "{body}");
+        assert!(body["result"]["structuredContent"].is_object(), "{body}");
+        assert_ne!(body["result"]["isError"], true, "{body}");
+    }
+    eprintln!(
+        "real HTTP no-heartbeat response and same-session follow-up: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_census_does_not_block_another_clients_handshake() {
+    use vect_mcp::check::RawClient;
+    use vect_mcp::test_hooks::WalkGate;
+    struct Release(Arc<WalkGate>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let gate = WalkGate::after(1);
+    let _release = Release(Arc::clone(&gate));
+    let ws = Arc::new(vect_mcp::Workspace::new());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus/build/cond-x64-Od.exe")
+        .to_string_lossy()
+        .into_owned();
+    let (image, _, _) = ws.open_image(path).await.unwrap();
+    let live = common::start_server(
+        vect_mcp::VectServer::new(ws).with_walk_gate(Arc::clone(&gate)),
+        vect_mcp::HttpConfig::default(),
+        rmcp::model::ClientCapabilities::default(),
+    )
+    .await;
+    let mut first = RawClient::new(&live.url, None);
+    first.initialize("held-legacy-census", &[]).await.unwrap();
+    let census = tokio::spawn(async move {
+        let out = first.tool("census", json!({"image": image.0})).await;
+        first.close().await;
+        out
+    });
+    assert!(
+        tokio::task::spawn_blocking({
+            let gate = Arc::clone(&gate);
+            move || gate.wait_reached(Duration::from_secs(20))
+        })
+        .await
+        .unwrap(),
+        "the census must remain pending during the new handshake"
+    );
+    let mut second = RawClient::new(&live.url, None);
+    let handshake = tokio::time::timeout(
+        Duration::from_secs(5),
+        second.initialize("independent-observer", &[]),
+    )
+    .await;
+    gate.release();
+    assert!(handshake.is_ok(), "pending census blocked session admission");
+    handshake.unwrap().unwrap();
+    assert_eq!(second.tool("server_info", json!({})).await.unwrap().status, 200);
+    second.close().await;
+    assert_eq!(census.await.unwrap().unwrap().status, 200);
+}
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -227,7 +344,7 @@ async fn a_patch_through_mcp_recomputes_one_function() {
             vect_mcp::VectServer::new(Arc::new(vect_mcp::Workspace::with_working_set(
                 std::num::NonZeroUsize::new(1 << 16).unwrap(),
             ))),
-            vect_mcp::HttpConfig { token: None, port: 0 },
+            vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() },
             rmcp::model::ClientCapabilities::default(),
         )
         .await,
@@ -332,12 +449,15 @@ async fn a_patch_during_reads_lands_and_the_readers_answer() {
     }
     drop(quiet);
 
-    // Свой `Workspace`: тесту нужен слот — счёт живых снимков.
+    // Свой `Workspace`: тесту нужен слот — счёт живых снимков. Восемь
+    // читателей и патч идут от одного клиента (один агент): девятый вызов в
+    // полёте сверх предела агента (MCP-1, 8) был бы отказом — здесь предел
+    // шире, это «восемь агентов» одним клиентом.
     let ws = Arc::new(vect_mcp::Workspace::new());
     let live = Arc::new(
         common::start_server(
-            vect_mcp::VectServer::new(ws.clone()),
-            vect_mcp::HttpConfig { token: None, port: 0 },
+            vect_mcp::VectServer::new(ws.clone()).with_in_flight(16, 32),
+            vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() },
             rmcp::model::ClientCapabilities::default(),
         )
         .await,

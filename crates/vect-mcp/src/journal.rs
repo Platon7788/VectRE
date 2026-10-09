@@ -106,7 +106,7 @@ pub struct CallRecord {
     pub name: String,
     /// Сводка аргументов ([`summarize_args`]) или полные ([`ArgsMode::Full`]).
     pub args: String,
-    /// `imgN` из аргументов.
+    /// Идентификатор образа из аргументов.
     pub image: Option<String>,
     /// Ожидание в очереди пула GUI (0 у отдельного сервера).
     pub queued: Duration,
@@ -127,6 +127,8 @@ pub struct CallRecord {
     /// Запись агента: прежнее и новое значение, если хост их знает (GUI-хост
     /// — `rename`, `set_comment`; MG-6, спек MG §12).
     pub change: Option<WriteChange>,
+    /// MCP-1: кто звал — подпись агента ([`crate::caller::Caller::label`]).
+    pub origin: String,
 }
 
 /// Прежнее и новое значение записи агента (имя функции, комментарий):
@@ -183,12 +185,12 @@ impl CallSink for TracingSink {
         if r.outcome == Outcome::Internal {
             tracing::warn!(
                 target: TARGET, seq = r.seq, kind, image, outcome, wall_ms, queued_ms,
-                bytes = r.result_bytes, write = r.write, error, "{} {}", r.name, r.args
+                bytes = r.result_bytes, write = r.write, who = r.origin.as_str(), error, "{} {}", r.name, r.args
             );
         } else {
             tracing::info!(
                 target: TARGET, seq = r.seq, kind, image, outcome, wall_ms, queued_ms,
-                bytes = r.result_bytes, write = r.write, error, "{} {}", r.name, r.args
+                bytes = r.result_bytes, write = r.write, who = r.origin.as_str(), error, "{} {}", r.name, r.args
             );
         }
     }
@@ -410,6 +412,7 @@ impl Journal {
             image,
             queued: Duration::ZERO,
             change: None,
+            origin: crate::caller::current().label,
         }
     }
 }
@@ -426,6 +429,7 @@ pub(crate) struct Pending {
     image: Option<String>,
     queued: Duration,
     change: Option<WriteChange>,
+    origin: String,
 }
 
 /// Отказ или ошибка — для записи: исход, текст.
@@ -445,6 +449,11 @@ fn result_parts(r: &CallToolResult) -> (Outcome, String) {
 impl Pending {
     pub(crate) fn add_queued(&mut self, d: Duration) {
         self.queued += d;
+    }
+
+    /// Кто звал (MCP-1).
+    pub(crate) fn set_origin(&mut self, who: &str) {
+        who.clone_into(&mut self.origin);
     }
 
     /// То, что вызов собрал в своей области ([`measure_call`]): ожидание в
@@ -481,6 +490,7 @@ impl Pending {
             error,
             // Значение — только у записи, которая состоялась.
             change: if outcome == Outcome::Ok { self.change.take() } else { None },
+            origin: std::mem::take(&mut self.origin),
         });
     }
 

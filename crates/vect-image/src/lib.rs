@@ -77,6 +77,7 @@
 const _: () = assert!(rdex::facts::FACTS_VERSION == 18);
 
 mod cancel;
+mod codeview;
 mod directories;
 mod exports;
 mod heaps;
@@ -90,6 +91,7 @@ mod seeds;
 pub mod test_input;
 
 pub use cancel::{Cancel, Cancelled};
+pub use codeview::{CodeView, codeview, pdb_basename};
 pub use directories::{ExportedSymbol, FunctionBounds};
 pub use heaps::{HeapWalk, heap_diagnostics, width_bits};
 pub use imports::Import;

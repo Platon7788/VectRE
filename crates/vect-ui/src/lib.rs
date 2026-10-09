@@ -83,8 +83,8 @@ pub use view::SCRATCH_IMAGE_ID;
 pub use view::{
     CSpan, CfgBlock, CfgEdge, CfgEdgeKind, CfgLayout, CfgNode, ExportRow, FunctionRow,
     FunctionSnapshot, ImageTab, ImportRow, ListingInsn, LoadState, LocalTypeKind, SCRATCH_ID_BASE,
-    SearchHit, TypeRow, ViewState, ViewStatus, XrefRow, is_scratch, layout_cfg, parse_import_ref,
-    rva_of, scratch_image_id,
+    SearchHit, TypeRow, ViewState, ViewStatus, XrefRow, is_scratch, layout_cfg,
+    layout_cfg_with_conditionals, parse_import_ref, rva_of, scratch_image_id,
 };
 
 /// Открыть одно окно. `path` — `.vectre` или PE/minidump; без пути — пустой вид.

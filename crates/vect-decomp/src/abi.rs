@@ -89,6 +89,11 @@ pub const R13: Varnode = gp(13);
 pub const R14: Varnode = gp(14);
 pub const R15: Varnode = gp(15);
 
+/// Linear FS base supplied by the target environment, matching the x86 lifter.
+pub const FS_BASE: Varnode = Varnode { space: Space::Register, offset: 144, size: 8 };
+/// Linear GS base supplied by the target environment, matching the x86 lifter.
+pub const GS_BASE: Varnode = Varnode { space: Space::Register, offset: 152, size: 8 };
+
 /// Варнод регистра `xmm{n}` целиком — то же смещение и шаг, что у
 /// `regfile::xmm` (`XMM_BASE = 256`, шестнадцать байт на регистр); тест
 /// `every_abi_register_is_a_slot_of_the_lifter_layout` проверяет равенство

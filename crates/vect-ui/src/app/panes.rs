@@ -102,6 +102,7 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                             let src = DocSource {
                                 doc,
                                 functions: self.functions,
+                                names_version: self.view.names_version(image_id),
                                 names: crate::listing_source::NameTips {
                                     mode: self.view.name_display(),
                                     loc: self.locale,
@@ -111,6 +112,7 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                                 xrefs: self.xrefs.unwrap_or(&empty),
                                 data_names: self.data_names,
                                 agent_marks: self.agent_marks,
+                                lane: self.lane,
                             };
                             self.listing_out = Some(crate::listing_pane::show(
                                 ui,
@@ -238,7 +240,7 @@ pub(super) fn cfg_graph_pane(
                 ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                 return;
             };
-            let key = GraphKey::new(entry.start, (snap.light, snap.names_version));
+            let key = GraphKey::new(entry.start, (snap.light, snap.names_version, snap.seq));
             if cache.as_ref().map(|(k, _)| *k) != Some(key) {
                 let bits = view.current_image().map_or(64, |img| img.bits);
                 let g = crate::graph::cfg_graph(snap, bits);
@@ -247,6 +249,12 @@ pub(super) fn cfg_graph_pane(
                     return;
                 }
                 let same_function = cache.as_ref().is_some_and(|(k, _)| k.func == key.func);
+                crate::graph::refresh_identity(
+                    cache.as_ref().map(|(_, g)| g),
+                    &g,
+                    state,
+                    same_function,
+                );
                 *cache = Some((key, g));
                 if !same_function {
                     state.fit_all();

@@ -70,6 +70,10 @@ pub struct StatusBar<'a> {
     pub mcp: Option<u32>,
     /// Клик по точке «MCP» — открыть консоль на канале MCP.
     pub open_mcp: &'a mut bool,
+    /// MCP-1: подпись «Агенты» (за кем следует пользователь); `None` — нет.
+    pub agents: Option<&'a str>,
+    /// Клик по «Агенты» — открыть/закрыть панель агентов.
+    pub toggle_agents: &'a mut bool,
     pub locale: Locale,
 }
 
@@ -146,6 +150,33 @@ impl StatusBar<'_> {
                     }
                     let hint = self.locale.t(Key::McpStatusHint).replace("{n}", &calls.to_string());
                     let _ = resp.on_hover_text(hint);
+                    // MCP-1: «Агенты» — левее точки MCP.
+                    if let Some(label) = self.agents {
+                        let galley = painter.layout_no_wrap(
+                            label.to_owned(),
+                            FontId::proportional(FONT_SIZE),
+                            tokens.ink_dim.to_color32(),
+                        );
+                        let right = x0 - PAD;
+                        let w = galley.size().x;
+                        let chip = Rect::from_min_max(
+                            pos2(right - w - 4.0, rect.top() + 3.0),
+                            pos2(right + 4.0, rect.bottom() - 3.0),
+                        );
+                        let resp = ui.allocate_rect(chip, Sense::click());
+                        if resp.hovered() {
+                            painter.rect_filled(
+                                chip,
+                                CornerRadius::same(3),
+                                tokens.hair.alpha(140).to_color32(),
+                            );
+                        }
+                        paint_text(&painter, pos2(right - w, y), label, tokens.ink_dim);
+                        if resp.clicked() {
+                            *self.toggle_agents = true;
+                        }
+                        let _ = resp.on_hover_text(self.locale.t(Key::AgentsPanelHint));
+                    }
                 }
             });
     }
@@ -222,7 +253,8 @@ mod tests {
         egui_material_icons::initialize(&ctx);
         let mut console_open = false;
         let mut open_mcp = false;
-        // Без хоста и с ним (точка «MCP» с числом вызовов).
+        let mut toggle_agents = false;
+        // Без хоста и с ним (точка «MCP» с числом вызовов, «Агенты»).
         for mcp in [None, Some(0), Some(42)] {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 StatusBar {
@@ -231,12 +263,14 @@ mod tests {
                     console_open: &mut console_open,
                     mcp,
                     open_mcp: &mut open_mcp,
+                    agents: mcp.map(|_| "Agents"),
+                    toggle_agents: &mut toggle_agents,
                     locale: Locale::En,
                 }
                 .show(ui, &vect_theme::NXT_DARK);
             })
             .drop_without_applying_deltas();
         }
-        assert!(!console_open && !open_mcp);
+        assert!(!console_open && !open_mcp && !toggle_agents);
     }
 }

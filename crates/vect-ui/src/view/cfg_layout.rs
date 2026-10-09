@@ -6,6 +6,16 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Слоёная раскладка: Y = reverse-postorder, X = 0/1 у двух преемников
 /// (taken, затем fall). Пустой вход — пустой результат, не фейковый узел.
 pub fn layout_cfg(blocks: &[CfgBlock], entry: Option<u32>) -> CfgLayout {
+    layout_cfg_with_conditionals(blocks, entry, &BTreeSet::new())
+}
+
+/// Layout with proven conditional terminators. Without metadata, edges
+/// remain flow edges: even a two-target dispatch can be a jump table.
+pub fn layout_cfg_with_conditionals(
+    blocks: &[CfgBlock],
+    entry: Option<u32>,
+    conditional: &BTreeSet<u32>,
+) -> CfgLayout {
     if blocks.is_empty() {
         return CfgLayout::default();
     }
@@ -93,21 +103,26 @@ pub fn layout_cfg(blocks: &[CfgBlock], entry: Option<u32>) -> CfgLayout {
             let Some(&to_y) = y_of.get(&succ) else {
                 continue;
             };
-            let kind = if to_y <= from_y {
-                CfgEdgeKind::Back
-            } else if n == 1 {
-                CfgEdgeKind::Uncond
-            } else if i == 0 {
-                CfgEdgeKind::Taken
-            } else if i == 1 {
-                CfgEdgeKind::Fall
-            } else {
-                CfgEdgeKind::Uncond
-            };
+            let kind = edge_kind(conditional.contains(&id), n, i, to_y <= from_y);
             edges.push(CfgEdge { from: id, to: succ, kind });
         }
     }
     CfgLayout { nodes, edges }
+}
+
+pub(crate) fn edge_kind(
+    conditional: bool,
+    count: usize,
+    index: usize,
+    backwards: bool,
+) -> CfgEdgeKind {
+    if conditional && count == 2 {
+        if index == 0 { CfgEdgeKind::Taken } else { CfgEdgeKind::Fall }
+    } else if backwards {
+        CfgEdgeKind::Back
+    } else {
+        CfgEdgeKind::Uncond
+    }
 }
 
 fn reverse_postorder(blocks: &[CfgBlock], entry: Option<u32>) -> Vec<u32> {
@@ -130,13 +145,19 @@ fn dfs_post(
     visited: &mut BTreeSet<u32>,
     post: &mut Vec<u32>,
 ) {
-    if !visited.insert(id) {
-        return;
-    }
-    if let Some(block) = by_id.get(&id) {
-        for &succ in &block.succs {
-            dfs_post(succ, by_id, visited, post);
+    let mut stack = vec![(id, false)];
+    while let Some((id, exit)) = stack.pop() {
+        if exit {
+            post.push(id);
+            continue;
+        }
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(block) = by_id.get(&id) else { continue };
+        stack.push((id, true));
+        for &succ in block.succs.iter().rev() {
+            stack.push((succ, false));
         }
     }
-    post.push(id);
 }

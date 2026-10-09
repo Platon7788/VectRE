@@ -33,11 +33,13 @@ async fn wait_until(cond: impl Fn() -> bool, what: &str) {
 }
 
 #[test]
-fn the_same_file_opens_once_and_ids_count_from_one() {
+fn the_same_file_opens_once_under_its_file_name() {
     let Some(path) = notepad() else { return };
     let ws = Workspace::new();
     let (a, slot_a) = ws.open(Path::new(path)).unwrap();
-    assert_eq!(a, ImageId("img1".to_owned()));
+    assert_eq!(a, ImageId("notepad.exe".to_owned()));
+    assert_eq!(slot_a.id(), "notepad.exe");
+    assert!(ws.get(&ImageId("img1".to_owned())).is_some(), "the old alias");
     // Тот же файл другой записью пути — тот же слот.
     let (b, slot_b) = ws.open(Path::new(&path.to_lowercase())).unwrap();
     assert_eq!(a, b);
@@ -50,9 +52,12 @@ fn the_same_file_opens_once_and_ids_count_from_one() {
     assert!(ws.get(&a).is_none());
     assert!(!ws.close(&ImageId("nonsense".to_owned())));
 
-    // Заново открытый образ получает новый номер: старый не переиспользуется.
+    // Заново открытый образ — то же имя, новый номер-псевдоним: старый не
+    // переиспользуется.
     let (c, _) = ws.open(Path::new(path)).unwrap();
-    assert_eq!(c, ImageId("img2".to_owned()));
+    assert_eq!(c, ImageId("notepad.exe".to_owned()));
+    assert!(ws.get(&ImageId("img1".to_owned())).is_none());
+    assert!(ws.get(&ImageId("img2".to_owned())).is_some());
 }
 
 /// `open` открывает только обычный файл на локальном диске. Сетевой путь

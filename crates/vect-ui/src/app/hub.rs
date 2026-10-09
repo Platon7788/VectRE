@@ -323,6 +323,7 @@ impl App {
     /// UI-V-1 / UI-X-2: образ ушёл из проекта рабочей области — вкладка,
     /// все кэши и проектные аннотации (overlay, комментарии) вместе с ним.
     pub(super) fn drop_removed_image(&mut self, image_id: u64) {
+        self.preserve_listing_editors(image_id);
         self.view.remove_image_tab(image_id);
         self.view.drop_image_annotations(image_id);
         self.forget_image(image_id);

@@ -26,7 +26,8 @@ pub struct CSpan {
 }
 
 /// Блок CFG из запроса `cfg`: `[start, end)` и преемники по id арены.
-/// `succs[0]` — взятая ветвь, `succs[1]` — проваливание, когда их два.
+/// Для CondJump `succs[0]` — взятая ветвь, `succs[1]` — проваливание.
+/// Два преемника таблицы переходов не означают CondJump.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CfgBlock {
     pub id: u32,
@@ -54,7 +55,7 @@ pub enum CfgEdgeKind {
     Taken,
     /// `succs[1]` — fall-through (false).
     Fall,
-    /// Обратная дуга (цикл): RPO(to) ≤ RPO(from).
+    /// Обратный канал раскладки; сам по себе не доказывает цикл CFG.
     Back,
 }
 
@@ -103,6 +104,9 @@ pub struct FunctionSnapshot {
     pub c_truncated: Option<crate::c_view::CTruncated>,
     pub cfg: Vec<CfgBlock>,
     pub cfg_entry: Option<u32>,
+    /// Block ids whose actual terminator is a conditional direct branch.
+    /// Empty metadata is unknown, not proof that a two-target table is binary.
+    pub cfg_conditional: std::collections::BTreeSet<u32>,
     pub xrefs_from: Vec<XrefRow>,
     pub xrefs_to: Vec<XrefRow>,
     /// Stage G сигнал: битовая маска [`SuspiciousKind`], которые заявил

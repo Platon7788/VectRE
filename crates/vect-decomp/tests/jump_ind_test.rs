@@ -202,7 +202,11 @@ fn a_tail_jump_through_a_pointer_prints_a_tail_call_not_a_return() {
     assert!(o.returns.is_empty(), "возвратов нет: {:?}", o.returns);
     assert!(o.diagnostics.is_empty(), "{:?}", o.diagnostics);
     let d = emit_c(&high, &st, &sig, ssa.entry_addr, 64, None);
-    assert!(d.diagnostics.is_empty(), "{:?}\n{}", d.diagnostics, d.text);
+    assert!(
+        d.diagnostics.iter().any(|d| d.kind == vect_decomp::DiagnosticKind::IndirectUnresolved),
+        "{:?}",
+        d.diagnostics
+    );
     assert!(d.text.contains("return ((uint32_t (*)())("), "{}", d.text);
     assert!(d.text.contains("))();"), "{}", d.text);
     assert!(!names_ret(&d.text), "{}", d.text);
@@ -247,9 +251,17 @@ fn a_direct_jump_out_of_the_function_is_a_leave_not_a_return() {
     assert!(o.returns.is_empty(), "{:?}", o.returns);
     assert!(o.diagnostics.is_empty(), "{:?}", o.diagnostics);
     let d = emit_c(&high, &st, &sig, ssa.entry_addr, 64, None);
-    assert!(d.diagnostics.is_empty(), "{:?}\n{}", d.diagnostics, d.text);
-    assert!(d.text.contains(&format!("goto *({FAR});")), "{}", d.text);
-    assert!(!d.text.contains("return"), "{}", d.text);
+    assert!(
+        d.diagnostics.iter().any(|d| d.kind == vect_decomp::DiagnosticKind::IndirectUnresolved),
+        "{:?}",
+        d.diagnostics
+    );
+    assert!(
+        d.text.contains(&format!("__vect_transfer_140001000((uintptr_t)({FAR}));")),
+        "{}",
+        d.text
+    );
+    assert!(!d.text.contains("\n    return"), "{}", d.text);
 }
 
 /// `switch` с `case 5..=12` через таблицу со сдвигом: `edx = ecx - 5; if

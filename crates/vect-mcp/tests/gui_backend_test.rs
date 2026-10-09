@@ -48,7 +48,7 @@ async fn gui_host() -> (Live, Arc<FakeGuiLink>, Arc<Workspace>) {
     let ws = Arc::new(Workspace::gui(link.clone()));
     let live = start_server(
         VectServer::new(Arc::clone(&ws)),
-        vect_mcp::HttpConfig { token: None, port: 0 },
+        vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() },
         ClientCapabilities::default(),
     )
     .await;
@@ -99,26 +99,32 @@ async fn the_tabs_of_the_gui_are_the_images_of_the_agent() {
     let images = call(&live, "images", json!({})).await;
     let listed = images.structured_content.unwrap()["images"].clone();
     assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
-    assert_eq!(listed[0]["image"], "img1");
+    assert_eq!(listed[0]["image"], "calls-x64-O2.exe");
     assert_eq!(listed[0]["path"], path.display().to_string());
     assert_eq!(listed[0]["patches"], 0);
 
     // `open` того же файла — та же вкладка и тот же `imgN`, без команды GUI.
     let opened = call(&live, "open", json!({ "path": path.display().to_string() })).await;
-    assert_eq!(opened.structured_content.unwrap()["image"], "img1");
+    assert_eq!(opened.structured_content.unwrap()["image"], "calls-x64-O2.exe");
     assert!(link.commands().is_empty(), "{:?}", link.commands());
 
     // Файл без вкладки — GUI открывает его новой вкладкой.
     let other = corpus("calls-x86-O2.exe");
     let opened = call(&live, "open", json!({ "path": other.display().to_string() })).await;
-    assert_eq!(opened.structured_content.unwrap()["image"], "img2");
+    assert_eq!(opened.structured_content.unwrap()["image"], "calls-x86-O2.exe");
     assert!(matches!(&link.commands()[..], [AgentCmd::Open { .. }]), "{:?}", link.commands());
 
-    // Чтение идёт заданием в пул GUI.
+    // Чтение идёт заданием в пул GUI; страница списка — короткое (MCP-1,
+    // своя очередь), декомпиляция — обычное.
     let got = call(&live, "functions", json!({ "image": "img1", "limit": 3 })).await;
     assert_ne!(got.is_error, Some(true), "{}", text(&got));
     assert!(link.ran() >= 1);
-    assert_eq!(link.jobs()[0], AgentPriority::Interactive);
+    assert_eq!(link.jobs()[0], AgentPriority::Quick);
+    let first = got.structured_content.unwrap()["items"][0]["addr"].as_u64().unwrap();
+    let before = link.jobs().len();
+    let got = call(&live, "decompile", json!({ "image": "img1", "addr": first })).await;
+    assert_ne!(got.is_error, Some(true), "{}", text(&got));
+    assert_eq!(link.jobs()[before..].first(), Some(&AgentPriority::Interactive));
 
     // `close` — агент забывает `imgN`, вкладка остаётся.
     call(&live, "close", json!({ "image": "img1" })).await;
@@ -158,7 +164,7 @@ async fn a_tab_closed_under_a_queued_read_answers_closed() {
     link.close_tab(gui_id);
     hold.release();
     let e = protocol_error(reading.await.unwrap());
-    assert_eq!(e, "no such image: img1 (closed in the GUI)");
+    assert_eq!(e, "no such image: calls-x64-O2.exe (closed in the GUI)");
     assert_eq!(link.ran(), 0, "the job ran on a closed tab");
 }
 
@@ -256,7 +262,10 @@ async fn a_read_cancelled_by_a_seed_write_is_retried() {
     });
     wait(&hold).await;
     // Seed на байт после точки входа: запись ждёт, пока клон отпустят.
-    let reply = link.command(AgentCmd::MakeFunction { tab, addr: entry + 1 }).await.unwrap();
+    let reply = link
+        .command(AgentCmd::MakeFunction { tab, addr: entry + 1, origin: "agent:t".into() })
+        .await
+        .unwrap();
     assert_eq!(reply, AgentReply::Done { changed: true, change: None });
     let n = read.await.unwrap().expect("the read survives the write");
     assert!(n > 0);
@@ -370,10 +379,10 @@ async fn the_project_belongs_to_the_gui() {
     // тексты «no such image» и отдельного сервера, не текст GUI.
     let rename = json!({ "image": "img1", "addr": entry, "name": "z" });
     for (why, want) in [
-        (TabGone::Closed, "no such image: img1 (closed in the GUI)".to_owned()),
+        (TabGone::Closed, "no such image: calls-x64-O2.exe (closed in the GUI)".to_owned()),
         (
             TabGone::ProjectChanged,
-            "no such image: img1 (the project changed in the GUI)".to_owned(),
+            "no such image: calls-x64-O2.exe (the project changed in the GUI)".to_owned(),
         ),
         (
             TabGone::NoProject,
@@ -500,7 +509,7 @@ async fn gui_context_waits_for_the_user_to_move() {
     let now = call(&live, "gui_context", json!({})).await;
     let s = now.structured_content.clone().unwrap();
     assert_eq!(s["changed"], true, "{s}");
-    assert_eq!(s["current"]["image"], "img1", "the current tab gets its imgN: {s}");
+    assert_eq!(s["current"]["image"], "calls-x64-O2.exe", "the current tab gets its id: {s}");
     assert_eq!(s["tabs"][0]["current"], true, "{s}");
     assert_eq!(s["text"].as_str(), Some(text(&now).as_str()));
     let view = s["view_version"].as_u64().unwrap();
@@ -616,13 +625,35 @@ async fn gui_view_commands_check_the_image_and_the_tab() {
     let out = call(&live, "gui_goto", json!({ "image": "img1", "addr": 0x10 })).await;
     assert_eq!(out.is_error, Some(true));
     assert_eq!(text(&out), format!("0x10 is not in {}", path.display()));
+    // MCP-1: без «следовать» — предложение, вид пользователя на месте.
+    let before = link.current();
     let went = call(&live, "gui_goto", json!({ "image": "img1", "addr": entry })).await;
     assert_ne!(went.is_error, Some(true), "{}", text(&went));
-    assert_eq!(went.structured_content.unwrap()["activated"], true);
+    let out = went.structured_content.unwrap();
+    assert_eq!(
+        (out["delivered"].as_str(), out["activated"].as_bool()),
+        (Some("suggested"), Some(false))
+    );
+    assert_eq!(out["path"], path.display().to_string());
+    assert_eq!(link.current(), before, "the user's view did not move");
+    assert_eq!(link.suggestions().len(), 1);
     assert!(matches!(
         link.commands().last(),
         Some(AgentCmd::Goto { addr, activate: true, .. }) if *addr == entry
     ));
+    // Следует за агентом — вид двигается.
+    let origin = match link.commands().last() {
+        Some(AgentCmd::Goto { origin, .. }) => origin.clone(),
+        other => panic!("{other:?}"),
+    };
+    link.follow(&origin, true);
+    let went = call(&live, "gui_goto", json!({ "image": "img1", "addr": entry })).await;
+    let out = went.structured_content.unwrap();
+    assert_eq!(
+        (out["delivered"].as_str(), out["following"].as_bool()),
+        (Some("moved"), Some(true))
+    );
+    assert_eq!(link.current(), Some((first, Some(entry))));
 
     // Подсветка: replace, add, clear по адресам и целиком.
     let count = |r: CallToolResult| r.structured_content.unwrap()["count"].as_u64().unwrap();
@@ -647,12 +678,16 @@ async fn gui_view_commands_check_the_image_and_the_tab() {
     assert_eq!(bad_mode.is_error, Some(true));
     assert!(text(&bad_mode).contains("`replace`, `add`, `clear`"), "{}", text(&bad_mode));
 
-    // Фокус: другая вкладка — сменилась; та же — нет.
+    // Фокус: следует — другая вкладка сменилась, та же — нет; не следует —
+    // вкладка не переключается (бейдж и мигание).
     let focus = |image: &'static str| call(&live, "gui_focus", json!({ "image": image }));
+    link.follow(&origin, false);
+    assert_eq!(focus("img2").await.structured_content.unwrap()["switched"], false);
+    link.follow(&origin, true);
     assert_eq!(focus("img2").await.structured_content.unwrap()["switched"], true);
     assert_eq!(focus("img2").await.structured_content.unwrap()["switched"], false);
     let ctx = call(&live, "gui_context", json!({})).await.structured_content.unwrap();
-    assert_eq!(ctx["current"]["image"], "img2", "{ctx}");
+    assert_eq!(ctx["current"]["image"], "calls-x86-O2.exe", "{ctx}");
 
     // Сообщение: простой текст; управляющие — ошибка аргумента.
     let shown = call(&live, "gui_message", json!({ "text": "Нашёл\nдва вызова" })).await;

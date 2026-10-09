@@ -7,7 +7,7 @@ exclude = ["crates/vect-image/fuzz"]
 [workspace.package]
 version      = "0.1.0"
 edition      = "2024"
-rust-version = "1.98"
+rust-version = "1.99"
 authors      = ["Platon"]
 license      = "UNLICENSED"
 publish      = false
@@ -99,7 +99,7 @@ egui_material_icons = "0.8"
 rfd = "0.17"
 # Window / tray icon from app/VectRE.ico (same file the exe resource embeds).
 ico = "0.5"
-tray-icon = { version = "0.25", default-features = false }
+tray-icon = { version = "0.26", default-features = false }
 # HUD process CPU/RSS (F12); `system` only. 0.39 is on `windows` 0.62 —
 # the same line as the rest of the graph (0.36 pulled a second, 0.61).
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
@@ -138,7 +138,7 @@ rustc-hash = "2.1"
 foldhash   = "0.2"
 # STR-UI: фильтр окна «Строки» (подстрока и регулярное выражение). Уже в
 # графе через `regex-automata` / `regex-syntax`.
-regex      = "1.12"
+regex      = "1.13"
 # Строки хуков `egui-hex` (`HexView::resolve_pointer`) — тот же `0.3`, что у крейта.
 smol_str   = "0.3"
 smallvec   = "1.16"
@@ -159,9 +159,9 @@ sha2       = "0.11"
 object     = "0.40"
 egg        = "0.11"
 # `xtask split-verify` (SPLIT): элементы крейта до и после чистого переноса
-# по токенам. Обе линии уже в графе (syn 2 — у proc-macro апстрима, в
-# `deny.toml` skip); `full` — разбор всех видов элементов.
-syn        = { version = "2.0.119", features = ["full"] }
+# по токенам. Прямой парсер — syn 3; syn 2 остаётся у proc-macro апстрима
+# (`deny.toml` skip); `full` — разбор всех видов элементов.
+syn        = { version = "3.0.6", features = ["full"] }
 quote      = "1.0.47"
 proc-macro2 = "1.0.107"
 petgraph   = "0.8.3"
@@ -172,7 +172,7 @@ petgraph   = "0.8.3"
 # (0.8), иначе `nest_service` не сойдётся по типам; `base64` и `rand` — тех
 # же линий, что у `rmcp` (0.23 / 0.10). Второй `rand` (0.9) в графе всё
 # равно есть — его тянет `proptest` 1.11 (dev), не эти строки.
-rmcp               = "=3.4.1"
+rmcp               = "=3.5.1"
 tokio              = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
 tokio-util         = "0.7"
 axum               = "0.8"

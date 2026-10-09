@@ -32,6 +32,11 @@ pub struct GuiContextArgs {
     /// перемены.
     #[serde(default)]
     pub watch: Option<WatchArg>,
+    /// MCP-1: изменения после этого номера (`next_seq` прошлого ответа или
+    /// `changes`) — в поле `changes` ответа; с `since` ответ приходит и на
+    /// новое изменение (переименование, комментарий, вкладка…).
+    #[serde(default)]
+    pub changes_since: Option<u64>,
 }
 
 /// Функция в ответах `gui_*`.
@@ -88,6 +93,11 @@ pub struct GuiTabOut {
 /// Ответ `gui_context`.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GuiContextOut {
+    /// MCP-1: агенты, за которыми пользователь сейчас «следует» (их
+    /// `gui_goto` двигает его вид).
+    pub following: Vec<String>,
+    /// MCP-1: изменения после `changes_since` (без него — `null`).
+    pub changes: Option<super::changes::ChangesOut>,
     /// Номер публикации: растёт на любую перемену (`since` для `watch: "any"`).
     pub version: u64,
     /// Номер вида: растёт, только когда пользователь перешёл (`since` по
@@ -108,12 +118,12 @@ pub struct GuiContextOut {
 /// `gui_goto(image, addr, activate?)`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GuiGotoArgs {
-    /// Идентификатор образа (`img1`, … из `images` или `gui_context`).
+    /// Идентификатор образа (`Engine.dll` из `images` или `gui_context`; путь и `imgN` — тоже).
     pub image: String,
     /// Адрес — число, байт образа.
     pub addr: u64,
-    /// Сделать вкладку текущей (по умолчанию `true`); `false` — листинг
-    /// фоновой вкладки встанет на адрес, когда пользователь её откроет.
+    /// Просьба показать сейчас (по умолчанию `true`). Вид двигается, только
+    /// если пользователь следует за тобой; иначе — предложение.
     #[serde(default)]
     pub activate: Option<bool>,
 }
@@ -122,8 +132,15 @@ pub struct GuiGotoArgs {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GuiGotoOut {
     pub image: String,
+    /// Путь образа.
+    pub path: String,
     pub addr: u64,
-    /// Вкладка — текущая после перехода.
+    /// MCP-1: `suggested` — предложение (метка, бейдж, тост), вид
+    /// пользователя на месте; `moved` — вид перешёл (он следует за тобой).
+    pub delivered: String,
+    /// Пользователь следует за тобой.
+    pub following: bool,
+    /// Вкладка — текущая после вызова (только при `moved`).
     pub activated: bool,
     /// Функция, которую GUI выбрал для адреса; `null` — адрес вне кода или
     /// функций ещё нет.
@@ -147,7 +164,7 @@ pub enum HighlightModeArg {
 /// `gui_highlight(image, addrs, mode?)`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GuiHighlightArgs {
-    /// Идентификатор образа (`img1`, …).
+    /// Идентификатор образа (`Engine.dll`; путь и `imgN` — тоже).
     pub image: String,
     /// Адреса — числа, байты образа; не больше 4096 за вызов и на вкладке.
     #[serde(default)]
@@ -161,6 +178,8 @@ pub struct GuiHighlightArgs {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GuiHighlightOut {
     pub image: String,
+    /// Путь образа.
+    pub path: String,
     /// Адресов в подсветке агента на вкладке после вызова.
     pub count: usize,
     /// Текст ответа целиком — тот же, что блок `content`.
@@ -171,7 +190,10 @@ pub struct GuiHighlightOut {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GuiFocusOut {
     pub image: String,
-    /// Текущая вкладка сменилась (была другая).
+    /// Путь образа.
+    pub path: String,
+    /// Текущая вкладка сменилась (только если пользователь следует за
+    /// тобой; иначе — бейдж вкладки и мигание окна).
     pub switched: bool,
     /// Текст ответа целиком — тот же, что блок `content`.
     pub text: String,

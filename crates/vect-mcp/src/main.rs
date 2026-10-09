@@ -2,10 +2,13 @@
 //! stdio.
 //!
 //! `--listen 127.0.0.1:7391` (по умолчанию); не-loopback адрес отвергается
-//! при старте. Токен: `--token <str>` или сгенерированный (печатается в
-//! stderr); `--no-token` отключает проверку явно. `--stdio` — тот же
-//! сервер через stdin/stdout для клиента, который сам запускает процесс;
-//! токена там нет (дверь — сам клиент, запустивший процесс). Журнал —
+//! при старте. Дверь (MCP-1): ключи агентов из `credentials.json`
+//! (стабильны между запусками; ни одного — заводится `default`, секрет
+//! печатается один раз), `--token <str>` — ещё и общий токен,
+//! `--no-token` — без проверки явно. `--stdio` — для клиента, который сам
+//! запускает процесс: при живом GUI с включённым хостом — мост к нему
+//! (`vect_mcp::bridge`), иначе тот же сервер через stdin/stdout (дверь —
+//! сам клиент). `--check` — самопроверка подключения. Журнал —
 //! `tracing` в stderr, фильтр из `RUST_LOG` (по умолчанию `info`), в нём —
 //! строка на каждый вызов (цель `vect_mcp::journal`, LOG-2); stdout
 //! в stdio-режиме — протокол, и ничего больше туда не пишется.
@@ -20,7 +23,8 @@ use rmcp::ServiceExt as _;
 use rmcp::transport::stdio;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
-use vect_mcp::{HttpConfig, VectServer, Workspace, router};
+use vect_mcp::bridge::BridgeConfig;
+use vect_mcp::{HostInfo, HttpConfig, VectServer, Workspace, router};
 
 #[derive(Parser)]
 #[command(name = "vectre-mcp", about = "MCP-сервер VectRE: инструменты — запросы vect-db")]
@@ -37,9 +41,32 @@ struct Cli {
     /// Без токена: любой клиент на loopback допущен.
     #[arg(long)]
     no_token: bool,
-    /// Транспорт stdio вместо HTTP: клиент запускает процесс сам.
+    /// Транспорт stdio вместо HTTP: клиент запускает процесс сам. Запущен
+    /// GUI с включённым хостом MCP — мост к нему (агент видит вкладки), иначе
+    /// — отдельный сервер.
     #[arg(long, conflicts_with_all = ["listen", "token"])]
     stdio: bool,
+    /// С `--stdio`: не присоединяться к GUI, всегда отдельный сервер.
+    #[arg(long, requires = "stdio")]
+    headless: bool,
+    /// Имя агента — подпись его записей и строк журнала (`--stdio`; по HTTP
+    /// имя даёт ключ агента).
+    #[arg(long, value_name = "AGENT")]
+    name: Option<String>,
+    /// Самопроверка: найден ли GUI и его хост, куда подключится `--stdio`,
+    /// `tools/list`, пробный `images`; код возврата для скриптов.
+    #[arg(long, exclusive = true)]
+    check: bool,
+    /// Завести ключ агента `NAME` в `credentials.json`; секрет печатается
+    /// один раз.
+    #[arg(long, value_name = "NAME", exclusive = true)]
+    add_key: Option<String>,
+    /// Удалить ключ агента `NAME`: его секрет больше не открывает дверь.
+    #[arg(long, value_name = "NAME", exclusive = true)]
+    remove_key: Option<String>,
+    /// Перечислить ключи агентов (без секретов).
+    #[arg(long, exclusive = true)]
+    list_keys: bool,
     /// MEM-1b: потолок частной памяти процесса, ГиБ (сторож памяти + Job
     /// Object Windows). Без флага — по умолчанию для машины: меньшее из
     /// 60 % RAM и «RAM − 4 ГиБ»; допустимо 2 ГиБ … 90 % RAM. Выше
@@ -103,38 +130,110 @@ async fn serve() -> anyhow::Result<()> {
 }
 
 async fn serve_with(cli: Cli) -> anyhow::Result<()> {
+    if let Some(done) = keys_and_check(&cli).await {
+        return done;
+    }
     // Один токен на остановку: транспорт SDK (дочерний, в `router`),
     // переписи обычных инструментов (смотрят между функциями) и задачи
     // (`shutdown_tasks` роняет их будущие) — всё гаснет от Ctrl-C.
     let stop = CancellationToken::new();
-    // LOG-2: строка журнала на вызов (цель `vect_mcp::journal`, stderr).
-    let server = VectServer::new(Arc::new(Workspace::with_working_set(cli.working_set)))
-        .with_shutdown_token(stop.child_token())
-        .with_journal(Arc::new(vect_mcp::journal::TracingSink));
+    let discovery = vect_mcp::discovery::default_path();
     if cli.stdio {
-        tracing::info!("serving over stdio");
+        // MCP-1: мост — перед каждым вызовом смотрит файл обнаружения:
+        // живой GUI с хостом — к нему (агент видит вкладки), иначе —
+        // отдельный сервер в этом процессе; GUI закрыли или запустили —
+        // следующий вызов уже у другого хоста.
+        if !cli.headless
+            && let Some(path) = &discovery
+        {
+            let host = HostInfo {
+                transport: "stdio",
+                door: "stdio",
+                discovery: discovery.clone(),
+                ..HostInfo::default()
+            };
+            let (stop, working_set, name) = (stop.clone(), cli.working_set, cli.name.clone());
+            let local: vect_mcp::bridge::LocalServer =
+                Arc::new(move || server(working_set, name.as_deref(), &stop, host.clone()));
+            let cfg = BridgeConfig { discovery: path.clone(), name: cli.name.clone(), local };
+            return vect_mcp::bridge::proxy(cfg).await;
+        }
+        tracing::info!(
+            "serving over stdio (standalone: no VectRE GUI with its MCP host is running)"
+        );
+        let host = HostInfo { transport: "stdio", door: "stdio", discovery, ..HostInfo::default() };
+        let server = server(cli.working_set, cli.name.as_deref(), &stop, host);
         server.serve(stdio()).await.context("initializing over stdio")?.waiting().await?;
         return Ok(());
     }
     if !cli.listen.ip().is_loopback() {
         bail!("{} is not a loopback address: only loopback (127.0.0.1) is served", cli.listen);
     }
-    let token = match (cli.no_token, cli.token) {
-        (true, _) => None,
-        (false, Some(t)) => Some(t),
-        (false, None) => Some(vect_mcp::http::fresh_token()),
+    // MCP-1: ключи агентов из `credentials.json` — те же между запусками;
+    // `--token` добавляет общий токен, `--no-token` открывает дверь явно.
+    // Битый файл — отказ стартовать с его именем, а не «ключей нет» и новый
+    // `default` поверх ключей пользователя.
+    let keys = if cli.no_token {
+        None
+    } else {
+        vect_mcp::credentials::default_path()
+            .map(|p| vect_mcp::credentials::Credentials::try_load(&p))
+            .transpose()?
     };
-
+    let keys = keys.map(Arc::new);
+    let mut first_secret = None;
+    if let Some(k) = &keys
+        && k.is_empty()
+        && cli.token.is_none()
+    {
+        first_secret =
+            Some(k.add(vect_mcp::caller::DEFAULT_KEY).context("creating the default key")?);
+    }
+    let door =
+        match (cli.no_token, cli.token.is_some(), keys.as_ref().is_some_and(|k| !k.is_empty())) {
+            (true, ..) => "no-token",
+            (false, true, true) => "token+keys",
+            (false, true, false) => "token",
+            (false, false, _) => "keys",
+        };
     let listener = tokio::net::TcpListener::bind(cli.listen)
         .await
         .with_context(|| format!("binding {}", cli.listen))?;
     let addr = listener.local_addr()?;
-    let app = router(server.clone(), HttpConfig { token: token.clone(), port: addr.port() });
+    let sessions = Arc::new(vect_mcp::sessions::SessionBook::default());
+    let host = HostInfo {
+        listen: Some(addr),
+        door,
+        discovery,
+        sessions: Some(Arc::clone(&sessions)),
+        ..HostInfo::default()
+    };
+    let server = server(cli.working_set, cli.name.as_deref(), &stop, host);
+    let cfg = HttpConfig {
+        token: if cli.no_token { None } else { cli.token.clone() },
+        port: addr.port(),
+        keys: keys.clone(),
+        sessions: Some(sessions),
+        ..Default::default()
+    };
+    let app = router(server.clone(), cfg);
 
     eprintln!("vectre-mcp: listening on http://{addr}/mcp");
-    match &token {
-        Some(t) => eprintln!("vectre-mcp: token {t}"),
-        None => eprintln!("vectre-mcp: no token (--no-token)"),
+    if cli.no_token {
+        eprintln!("vectre-mcp: no token (--no-token)");
+    }
+    if cli.token.is_some() {
+        eprintln!("vectre-mcp: shared token from --token");
+    }
+    if let Some(k) = &keys {
+        let names: Vec<String> = k.list().into_iter().map(|k| k.name).collect();
+        eprintln!("vectre-mcp: agent keys from {}: {}", k.path().display(), names.join(", "));
+    }
+    if let Some(secret) = first_secret {
+        eprintln!(
+            "vectre-mcp: token {secret}\nvectre-mcp: (the key `default`, shown once; it stays the \
+             same after a restart — `--add-key <name>` makes a key per agent)"
+        );
     }
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -146,6 +245,73 @@ async fn serve_with(cli: Cli) -> anyhow::Result<()> {
         .await
         .context("serving")?;
     Ok(())
+}
+
+/// Сервер этого процесса.
+fn server(
+    working_set: std::num::NonZeroUsize,
+    name: Option<&str>,
+    stop: &CancellationToken,
+    host: HostInfo,
+) -> VectServer {
+    // LOG-2: строка журнала на вызов (цель `vect_mcp::journal`, stderr).
+    VectServer::new(Arc::new(Workspace::with_working_set(working_set)))
+        .with_shutdown_token(stop.child_token())
+        .with_journal(Arc::new(vect_mcp::journal::TracingSink))
+        .with_default_name(name)
+        .with_host_info(host)
+}
+
+/// `--check` и ключи агентов: сделать и выйти (`Some`); иначе `None`.
+async fn keys_and_check(cli: &Cli) -> Option<anyhow::Result<()>> {
+    if cli.check {
+        let path = vect_mcp::discovery::default_path();
+        let checked = vect_mcp::check::run(path.as_deref()).await;
+        print!("{}", checked.text);
+        if !checked.ok {
+            std::process::exit(1);
+        }
+        return Some(Ok(()));
+    }
+    let wants_keys = cli.add_key.is_some() || cli.remove_key.is_some() || cli.list_keys;
+    if !wants_keys {
+        return None;
+    }
+    let Some(path) = vect_mcp::credentials::default_path() else {
+        return Some(Err(anyhow::anyhow!("no %LOCALAPPDATA% to keep credentials.json in")));
+    };
+    let keys = match vect_mcp::credentials::Credentials::try_load(&path) {
+        Ok(k) => k,
+        Err(e) => return Some(Err(e.into())),
+    };
+    let done = (|| -> anyhow::Result<()> {
+        if let Some(name) = &cli.add_key {
+            let secret = keys.add(name)?;
+            println!("key {name}: {secret}");
+            println!("(shown once; saved as a hash in {})", keys.path().display());
+            println!(
+                "claude mcp add --transport http --scope user vectre http://127.0.0.1:7391/mcp \
+                 --header \"Authorization: Bearer {secret}\""
+            );
+        } else if let Some(name) = &cli.remove_key {
+            if keys.remove(name)? {
+                println!("key {name} removed");
+            } else {
+                anyhow::bail!("no key named {name}");
+            }
+        } else {
+            for k in keys.list() {
+                println!(
+                    "{}  created {}  last used {}",
+                    k.name,
+                    k.created,
+                    k.last_used.unwrap_or(0)
+                );
+            }
+        }
+        Ok(())
+    })();
+    Some(done)
 }
 
 /// `--token`: правило [`vect_mcp::http::check_token`].

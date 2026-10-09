@@ -50,6 +50,12 @@ pub fn pointer_relocations(db: &dyn Db, img: ImageInput) -> vect_image::PointerR
 pub fn image_diagnostics(db: &dyn Db, img: ImageInput) -> Vec<String> {
     let image = img.parsed(db);
     let mut out = image.diagnostics().to_vec();
+    if let crate::PdbStatus::Rejected(message) = crate::pdb_status(db, img) {
+        out.push(message.clone());
+    }
+    if let Err(message) = crate::pdb_query::pdb_symbols(db, img) {
+        out.push(message.clone());
+    }
     if image.is_dump() {
         out.extend(pointer_relocations(db, img).refused.iter().cloned());
         if let Some(heaps) = crate::dump_heaps(db, img).heaps() {

@@ -29,11 +29,16 @@ struct Step {
     advisory: bool,
     /// Внешняя подкоманда cargo, без которой шаг пропускается с пометкой.
     needs: Option<&'static str>,
+    /// Переменные окружения шага (`RUSTDOCFLAGS` у документации).
+    env: &'static [(&'static str, &'static str)],
 }
 
 const fn step(name: &'static str, args: &'static [&'static str]) -> Step {
-    Step { name, args, advisory: false, needs: None }
+    Step { name, args, advisory: false, needs: None, env: &[] }
 }
+
+/// Предупреждения rustdoc — ошибки (битая или неоднозначная ссылка в доках).
+const DOC_WARNINGS: &[(&str, &str)] = &[("RUSTDOCFLAGS", "-Dwarnings")];
 
 /// Быстрый набор: формат, clippy, тесты без ворот, cargo-deny. 10–15 минут
 /// с догоняющей сборкой (прогон 2026-09-23 — 12,5 мин без `fmt`).
@@ -50,6 +55,23 @@ const CHECK: &[Step] = &[
     // сборки (код, живой только под `test-harness`) там не видно. Без тестов
     // и примеров resolver 2 фичи dev-зависимостей не объединяет.
     step("clippy-shipped", &["clippy", "--workspace", "--lib", "--bins", "--", "-D", "warnings"]),
+    // MCP-1: документация всех членов без предупреждений rustdoc — в обоих
+    // вариантах: публичном (то, что видит пользователь крейта) и с
+    // приватными элементами (`vect-ui` ссылается на приватное нарочно).
+    Step {
+        name: "doc",
+        args: &["doc", "--workspace", "--no-deps"],
+        advisory: false,
+        needs: None,
+        env: DOC_WARNINGS,
+    },
+    Step {
+        name: "doc-private",
+        args: &["doc", "--workspace", "--no-deps", "--document-private-items"],
+        advisory: false,
+        needs: None,
+        env: DOC_WARNINGS,
+    },
     step(
         "tests",
         &[
@@ -74,6 +96,8 @@ const CHECK: &[Step] = &[
             "--lib",
             "--test",
             "calls_test",
+            "--test",
+            "calls_shared_test",
             "--test",
             "census_patch_test",
             "--test",
@@ -102,6 +126,8 @@ const CHECK: &[Step] = &[
             "noreturn_test",
             "--test",
             "open_path_test",
+            "--test",
+            "pdb_attachment_test",
             "--test",
             "oracle_test",
             "--test",
@@ -158,6 +184,8 @@ const CHECK: &[Step] = &[
             "--test",
             "tools_test",
             "--test",
+            "search_pages_test",
+            "--test",
             "security_test",
             "--test",
             "docs_test",
@@ -180,7 +208,15 @@ const CHECK: &[Step] = &[
             "--test",
             "dump_test",
             "--test",
+            "wow64_boundary_test",
+            "--test",
             "heaps_test",
+            "--test",
+            "bridge_test",
+            "--test",
+            "sessions_test",
+            "--test",
+            "provenance_test",
         ],
     ),
     step(
@@ -213,6 +249,7 @@ const CHECK: &[Step] = &[
         args: &["deny", "check", "--hide-inclusion-graph"],
         advisory: true,
         needs: Some("deny"),
+        env: &[],
     },
 ];
 
@@ -220,6 +257,7 @@ const CHECK: &[Step] = &[
 const GATES: &[Step] = &[
     step("corpus_gate", &["test", "-p", "vect-db", "--release", "--test", "corpus_gate"]),
     step("oracle_mode64", &["test", "-p", "vect-lift", "--release", "--test", "oracle_mode64"]),
+    step("zero_count", &["test", "-p", "vect-lift", "--release", "--test", "zero_count_test"]),
     step("oracle_mode32", &["test", "-p", "vect-lift", "--release", "--test", "oracle_mode32"]),
     step("structure_gate", &["test", "-p", "vect-db", "--release", "--test", "structure_gate"]),
     step("high_gate", &["test", "-p", "vect-db", "--release", "--test", "high_gate"]),
@@ -640,6 +678,7 @@ fn run(what: &str, steps: &[Step], filter: &[String]) -> anyhow::Result<()> {
         let ok = Command::new(&cargo)
             .current_dir(&root)
             .env(STRICT_ENV, &strict)
+            .envs(s.env.iter().copied())
             .args(s.args)
             .status()
             .map(|st| st.success())

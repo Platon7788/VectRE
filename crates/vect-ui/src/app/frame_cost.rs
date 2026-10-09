@@ -185,7 +185,13 @@ fn failed_chunk_requests() {
         let keys: Vec<u64> =
             app.doc_requested.iter().filter(|(img, _)| *img == ID).map(|&(_, k)| k).collect();
         for key in keys {
-            app.handle_msg(Msg::ListingChunkFailed { image_id: ID, key, err: "boom".into() });
+            let generation = app.docs[&ID].generation();
+            app.handle_msg(Msg::ListingChunkFailed {
+                image_id: ID,
+                key,
+                generation,
+                err: "boom".into(),
+            });
         }
     }
     println!("FRAME_COST (16) frames=100 chunk_jobs={}", app.chunk_jobs);

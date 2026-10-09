@@ -78,3 +78,27 @@ fn a_refusal_is_partial_and_names_the_reason() {
     assert!(text.contains("  structs: 0\n"), "{text}");
     assert!(text.contains("    Refusal @0x140001000: функция поднята не целиком\n"), "{text}");
 }
+
+#[test]
+fn union_members_overlap_and_malformed_type_cycles_are_bounded() {
+    let mut s = TypeStore::new();
+    let word = s.intern(Type::Int { signed: false, size: 4 });
+    let id = s.intern(Type::Union {
+        name: "Value".into(),
+        size: 8,
+        fields: vec![Field { name: "word".into(), offset: 0, ty: word }],
+    });
+    let text = vect_print::type_c_definition(&s, id).unwrap();
+    assert!(text.contains("union Value"), "{text}");
+    assert!(!text.contains("padding"), "{text}");
+    assert!(vect_print::type_struct_line(&s, id).unwrap().starts_with("union Value"));
+    let cycle = s.intern(Type::Unknown { size: 0 });
+    s.set(cycle, Type::Array { elem: cycle, count: Some(2) });
+    assert_eq!(vect_print::type_byte_size(&s, cycle), 0);
+    let bad = s.intern(Type::Struct {
+        name: "Bad".into(),
+        size: 4,
+        fields: vec![Field { name: "recursive".into(), offset: 0, ty: cycle }],
+    });
+    assert!(vect_print::type_c_definition(&s, bad).unwrap().contains("<recursive-or-deep-type>"));
+}

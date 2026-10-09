@@ -1,0 +1,76 @@
+//! Conservative local overwrite proof shared by ABI evidence and High.
+use crate::frame::{Frame, Rel, SlotKind};
+use crate::{Exhausted, Meter};
+use vect_ir::{OpCode, Operand, SsaFunc, SsaOp};
+
+/// At most 64 following operations, in this block only. Unknown aliases,
+/// calls, intrinsics and control flow stop the proof. A partial overwrite
+/// does not suffice. The written slot must be a balanced private local.
+pub(crate) fn overwritten(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    bi: usize,
+    oi: usize,
+    meter: &mut Meter,
+) -> Result<bool, Exhausted> {
+    if !frame.balanced {
+        return Ok(false);
+    }
+    let block = &ssa.blocks[bi];
+    let op = &block.ops[oi];
+    if op.code != OpCode::Store {
+        return Ok(false);
+    }
+    let Some((lo, hi)) = memory_range(ssa, frame, op) else { return Ok(false) };
+    // Frame slots are sorted, non-overlapping ranges; don't scan all locals
+    // for each store in a large function.
+    let slot = frame
+        .slots
+        .partition_point(|s| s.offset <= lo)
+        .checked_sub(1)
+        .and_then(|i| frame.slots.get(i));
+    if !slot.is_some_and(|s| {
+        s.kind == SlotKind::Local
+            && !s.indexed
+            && s.offset.checked_add(i64::from(s.size)).is_some_and(|end| hi <= end)
+    }) {
+        return Ok(false);
+    }
+    for next in block.ops.iter().skip(oi + 1).take(64) {
+        meter.spend_ops(1)?;
+        match next.code {
+            OpCode::Load | OpCode::Store => {
+                let Some((a, b)) = memory_range(ssa, frame, next) else { return Ok(false) };
+                if next.code == OpCode::Store && a <= lo && hi <= b {
+                    return Ok(true);
+                }
+                if a < hi && lo < b {
+                    return Ok(false);
+                }
+            }
+            OpCode::Call
+            | OpCode::CallInd
+            | OpCode::Intrinsic(_)
+            | OpCode::Branch
+            | OpCode::CBranch
+            | OpCode::BranchInd
+            | OpCode::Return => return Ok(false),
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+fn memory_range(ssa: &SsaFunc, frame: &Frame, op: &SsaOp) -> Option<(i64, i64)> {
+    let Operand::Value(addr) = op.inputs.first()? else { return None };
+    let Rel::Known(lo) = *frame.rel.get(addr.index())? else { return None };
+    let size = if op.code == OpCode::Store {
+        match op.inputs.get(1)? {
+            Operand::Value(v) => ssa.values.get(v.index())?.size,
+            Operand::Const { size, .. } => *size,
+        }
+    } else {
+        ssa.values.get(op.output?.index())?.size
+    };
+    (size != 0).then_some((lo, lo.checked_add(i64::from(size))?))
+}

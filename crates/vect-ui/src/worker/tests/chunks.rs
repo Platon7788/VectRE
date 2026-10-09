@@ -345,13 +345,15 @@ fn a_known_function_chunk_has_a_header_symbol_refs_labels_and_block_starts() {
         names: names.clone(),
         display: vect_db::NameDisplay::default(),
         names_version: 0,
+        request_id: 42,
     });
-    let Msg::Xrefs { addr, to, .. } =
+    let Msg::Xrefs { addr, to, request_id, .. } =
         recv_until(&worker, |m| matches!(m, Msg::Xrefs { addr, .. } if *addr == callee))
             .expect("xrefs reply")
     else {
         panic!("Xrefs");
     };
+    assert_eq!(request_id, 42, "worker echoes the request identity");
     assert_eq!(addr, callee);
     let from_main = to.iter().find(|x| x.addr == call_at).unwrap_or_else(|| {
         panic!("the call site {call_at:#x} in main is an xref to {callee:#x}: {to:?}")
@@ -365,13 +367,15 @@ fn a_known_function_chunk_has_a_header_symbol_refs_labels_and_block_starts() {
         names: names.clone(),
         display: vect_db::NameDisplay::default(),
         names_version: 0,
+        request_id: 42,
     });
-    let Msg::Xrefs { from, .. } =
+    let Msg::Xrefs { from, request_id, .. } =
         recv_until(&worker, |m| matches!(m, Msg::Xrefs { addr, .. } if *addr == call_at))
             .expect("xrefs reply")
     else {
         panic!("Xrefs");
     };
+    assert_eq!(request_id, 42, "worker echoes the request identity");
     assert_eq!(from.len(), 1, "one call target: {from:?}");
     assert_eq!(from[0].addr, callee);
     assert_eq!(from[0].kind, egui_listing::XrefKind::Call);
@@ -423,11 +427,11 @@ fn a_chunk_for_an_image_the_worker_has_not_opened_is_refused_by_name_not_as_func
         display: vect_db::NameDisplay::default(),
         look: Default::default(),
         comments: Arc::new(BTreeMap::new()),
-        generation: 0,
+        generation: 17,
     });
     let msg = recv_reply(&worker).expect("reply");
     assert!(
-        matches!(msg, Msg::ListingChunkFailed { image_id: 77, key: 0x1000, .. }),
+        matches!(msg, Msg::ListingChunkFailed { image_id: 77, key: 0x1000, generation: 17, .. }),
         "a chunk failure must not masquerade as a functions failure"
     );
 }
@@ -749,5 +753,47 @@ fn before_image_facts_a_chunk_is_a_first_show_without_whole_image_queries() {
             || t.contains("; hypothesis")
             || t.contains("; unknown")),
         "{full_meta:?}"
+    );
+}
+
+/// Общий fallback паники/отмены обязан возвращать поколение исходного Job.
+#[test]
+fn chunk_panic_and_cancellation_fallbacks_echo_the_request_generation() {
+    let job = Job::ListingChunk {
+        image_id: 77,
+        key: 0x1000,
+        names: Arc::new(BTreeMap::new()),
+        display: vect_db::NameDisplay::default(),
+        look: Default::default(),
+        comments: Arc::new(BTreeMap::new()),
+        generation: 1234,
+    };
+    let fail = super::super::dispatch::panic_fallback(&job);
+    let panic = fail.clone().into_msg("worker panicked".into());
+    assert!(
+        matches!(panic, Msg::ListingChunkFailed { image_id: 77, key: 0x1000, generation: 1234, err } if err == "worker panicked")
+    );
+    let (tx, _rx) = mpsc::channel();
+    let inbox = JobInbox::new(tx);
+    let cancelled = run_cancellable(&inbox, 0, &fail, || vect_db::unwind_cancelled());
+    assert!(
+        matches!(cancelled, Msg::ListingChunkFailed { image_id: 77, key: 0x1000, generation: 1234, err } if err == "query cancelled")
+    );
+}
+
+/// Паника xrefs отличается от подтверждённого пустого результата.
+#[test]
+fn failed_xrefs_worker_fallback_is_not_ready_empty() {
+    let job = Job::Xrefs {
+        image_id: 1,
+        addr: 0x1400_1000,
+        names: Arc::default(),
+        display: Default::default(),
+        names_version: 9,
+        request_id: 42,
+    };
+    let msg = super::super::dispatch::panic_fallback(&job).into_msg("cancelled".into());
+    assert!(
+        matches!(msg, Msg::XrefsFailed { names_version: 9, request_id: 42, err, .. } if err == "cancelled")
     );
 }

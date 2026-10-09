@@ -14,6 +14,7 @@ pub mod regfile;
 mod shift;
 mod sse;
 mod string;
+mod zero_count;
 
 use iced_x86::{Instruction, Mnemonic};
 use vect_ir::FuncIr;
@@ -49,10 +50,11 @@ use alu::alu_result_flags;
 /// | SSE-пересылки | `movups`, `movaps`, `movupd`, `movapd`, `movdqa`, `movdqu` целиком; `movsd`, `movss` дорожкой; `movlps`, `movlpd`, `movhps`, `movhpd` половиной; `movd`, `movq` между xmm и общими регистрами или памятью. Выравнивание не моделируется: `movaps` по невыровненному адресу поднимается как `movups`. |
 /// | SSE-побитовые | `xorps`, `xorpd`, `pxor`, `andps`, `andpd`, `pand`, `andnps`, `andnpd`, `pandn`, `orps`, `orpd`, `por`. |
 /// | Битовые проверки | `bt`, `bts`, `btr`, `btc`: регистровая и памятно-непосредственная формы — бит по модулю ширины; «память + регистр» — битовая строка, адресующая биты за операндом, читается и пишется один байт. Пишется только `CF`. |
+/// | Подсчёт нулей | `tzcnt`, `lzcnt`: 16/32/64 бит, нулевой вход даёт ширину; определены только `CF`/`ZF`. Семантика требует BMI1/LZCNT на целевом CPU; fallback этих кодировок в `bsf`/`bsr` без признака не моделируется. |
 /// | Сравнение с обменом | `cmpxchg` — полная формула `cmp` с аккумулятором, все шесть флагов; при равенстве приёмник получает источник, иначе — назад то, что прочитал, а аккумулятор при равенстве не пишется вовсе (измерено на хосте и подтверждено remu64). `cmpxchg8b`/`cmpxchg16b` — `edx:eax`/`rdx:rax` против памяти, пишется только `ZF`; `cmpxchg16b` — только в 64-битном режиме. |
 /// | Строковые | `stos`, `movs`, `lods`, `scas`, `cmps` в ширинах b/w/d/q, шаг по `DF`; `rep`/`repe`/`repne` — цикл переходами по адресу самой инструкции: проверка счётчика, виток, декремент, для `repe`/`repne` — проверка `ZF`. Строковые `movsd` и `cmpsd` делят мнемонику с SSE и отбираются по `Code` раньше всякого имени. |
 /// | Сегментные базы | префиксы `fs:`/`gs:` — ещё одно слагаемое адреса из `FS_BASE`/`GS_BASE`; `cs`/`ds`/`es`/`ss` — база ноль, префикс принимается и ничего не меняет. |
-/// | Префикс `lock` | не меняет подъёма: ни одна ветка на него не смотрит. |
+/// | Префикс `lock` | Обычно не меняет подъёма; у `tzcnt`/`lzcnt` недопустимый префикс отвергается. |
 /// | `nop` и подсказки | `nop`, `prefetch*`, `pause`, `lfence`, `mfence`, `sfence`, `endbr64`, `endbr32` — принимаются и не производят ни одной операции; это законный исход, отдельный от отказа. |
 ///
 /// Не подъём, но и не отказ — `INTRINSIC`, один узел на инструкцию с
@@ -246,6 +248,7 @@ impl Lifter for X86Lifter {
             Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
                 self.lift_bit_test(insn, out)
             }
+            Mnemonic::Tzcnt | Mnemonic::Lzcnt => self.lift_zero_count(insn, out),
             Mnemonic::Cmpxchg | Mnemonic::Cmpxchg8b | Mnemonic::Cmpxchg16b => {
                 self.lift_cmpxchg(insn, out)
             }

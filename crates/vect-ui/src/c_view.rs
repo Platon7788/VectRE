@@ -283,6 +283,8 @@ pub(crate) struct CSource<'a> {
     pub c: &'a str,
     pub model: &'a CModel,
     pub data_names: Option<&'a DataNames>,
+    /// Ревизия карты имён данных образа, включая замены Some → Some.
+    pub data_names_version: u64,
     /// Комментарии образа по VA — комментарий строки C — комментарий её
     /// адреса (инструкции).
     pub comments: Option<&'a BTreeMap<u64, String>>,
@@ -392,6 +394,7 @@ impl ListingSource for CSource<'_> {
                 },
             }
         }
+        crate::listing_source::restrict_rename_tokens(out.line_mut(), self.functions);
     }
 
     fn find_by_address(&self, addr: u64) -> Option<usize> {
@@ -404,7 +407,22 @@ impl ListingSource for CSource<'_> {
         self.names_version.hash(&mut h);
         self.comments_version.hash(&mut h);
         self.data_names.is_some().hash(&mut h);
+        self.data_names_version.hash(&mut h);
+        (self.names.loc == Locale::En).hash(&mut h);
         h.finish()
+    }
+
+    fn xrefs_availability(&self, addr: u64) -> egui_listing::XrefAvailability {
+        if self.xrefs.contains_key(&addr) {
+            egui_listing::XrefAvailability::Ready
+        } else {
+            egui_listing::XrefAvailability::Pending
+        }
+    }
+
+    fn can_edit_comment(&self, index: usize) -> bool {
+        self.model.line_addr(index).is_some()
+            && self.model.diag_from.is_none_or(|first| index < first as usize)
     }
 
     fn resolve_symbol(&self, name: &str) -> Option<u64> {
@@ -490,11 +508,55 @@ pub(crate) struct CPane {
     /// не подводим (у адреса могут быть и другие строки C — выбранная
     /// пользователем остаётся под курсором).
     pub skip: Option<u64>,
+    /// Функция — отдельный документ; seq той же функции меняет только версию.
+    document: Option<(u64, Option<u64>)>,
 }
 
 impl Default for CPane {
     fn default() -> Self {
-        Self { state: new_state(), model: CModel::default(), synced: None, skip: None }
+        Self {
+            state: new_state(),
+            model: CModel::default(),
+            synced: None,
+            skip: None,
+            document: None,
+        }
+    }
+}
+
+impl CPane {
+    /// Сброс до ветвей Loading/Failed: прежний editor не должен владеть
+    /// скрытым фокусом/документом, пока другая функция ещё вычисляется.
+    ///
+    /// Пользовательское состояние панели — маркеры, закладки (по адресам)
+    /// и история переходов (якорь — адрес) — переживает смену функции, как
+    /// до 89c313c0: `reset_document` сбрасывает всё, поэтому оно
+    /// переносится мимо сброса. Курсор, выделение, редактор и всплывающие
+    /// окна (перекрёстки, переход, маркер) принадлежат строкам прежнего
+    /// текста — они закрываются.
+    fn prepare_document(&mut self, image_id: u64, rva: Option<u64>) -> egui_listing::ListingEvents {
+        let mut events = egui_listing::ListingEvents::default();
+        if self.document == Some((image_id, rva)) {
+            return events;
+        }
+        self.document = Some((image_id, rva));
+        let history = std::mem::take(&mut self.state.history);
+        let bookmarks = std::mem::take(&mut self.state.bookmarks);
+        let marks = std::mem::take(&mut self.state.marks);
+        let draft = self.state.reset_document();
+        self.state.history = history;
+        self.state.bookmarks = bookmarks;
+        self.state.marks = marks;
+        if let Some(draft) = draft {
+            events.edit_interrupted = Some(egui_listing::EditInterrupted {
+                draft,
+                reason: egui_listing::EditInterruptionReason::IdentityChanged,
+            });
+        }
+        self.model = CModel::default();
+        self.synced = None;
+        self.skip = None;
+        events
     }
 }
 
@@ -528,23 +590,26 @@ pub(crate) fn show(
     use egui::RichText;
     let _prof = prof_core::profile_scope!("ui::c", category = "ui");
     let loc = f.locale;
+    let mut reset_events = pane.prepare_document(f.image_id, f.view.current_rva());
+    let non_ready =
+        |events: egui_listing::ListingEvents| events.edit_interrupted.is_some().then_some(events);
     let snap = match f.view.current_snapshot() {
         None if !f.analysis_open => {
             ui.label(RichText::new(loc.t(Key::SampleLockedHint)).color(crate::theme::muted()));
-            return None;
+            return non_ready(reset_events);
         }
         None | Some(LoadState::Loading) => {
             ui.label(RichText::new(loc.t(Key::StateComputing)).color(crate::theme::muted()));
-            return None;
+            return non_ready(reset_events);
         }
         // Light-снимок автоанализа — только статус (L1), текста в нём нет.
         Some(LoadState::Ready(snap)) if snap.light => {
             ui.label(RichText::new(loc.t(Key::StateComputing)).color(crate::theme::muted()));
-            return None;
+            return non_ready(reset_events);
         }
         Some(LoadState::Failed(err)) => {
             ui.label(RichText::new(err).color(crate::theme::danger()));
-            return None;
+            return non_ready(reset_events);
         }
         Some(LoadState::Ready(snap)) => snap,
     };
@@ -603,6 +668,7 @@ pub(crate) fn show(
         highlighted: f.view.highlighted_c_lines(),
         names_version: f.view.names_version(f.image_id),
         comments_version: f.view.comments_version(),
+        data_names_version: f.view.data_names_version(f.image_id),
         functions: match f.view.functions_of(f.image_id) {
             Some(LoadState::Ready(rows)) => rows,
             _ => &[],
@@ -613,7 +679,8 @@ pub(crate) fn show(
             bits: 0,
         },
     };
-    Some(egui_listing::listing(
+    crate::listing_source::sync_xrefs(&mut pane.state, &src);
+    let mut events = egui_listing::listing(
         ui,
         c_id(f.image_id),
         &src,
@@ -621,8 +688,15 @@ pub(crate) fn show(
         &crate::theme::listing_theme(),
         &keymap(),
         &mut pane.state,
-    ))
+    );
+    if reset_events.edit_interrupted.is_some() {
+        events.edit_interrupted = reset_events.edit_interrupted.take();
+    }
+    Some(events)
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod source_tests;

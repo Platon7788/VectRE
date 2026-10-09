@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use vect_mcp::testkit::{JobOutcome, agent_job};
 use vect_mcp::{AgentPriority, GuiContext, ReadError, TabInfo, TabRef, TabState, Workspace};
 
-use super::queue::agent_limit;
+use super::queue::{agent_limit, quick_extra};
 use super::{Job, JobPriority, Msg, PriQueues, Worker};
 use crate::mcp_host::{Bridge, UiLink};
 
@@ -55,6 +55,8 @@ fn label(job: Option<(u64, Job)>) -> Option<&'static str> {
         Job::Agent { image_id: 1, .. } => "A1",
         Job::Agent { image_id: 2, .. } => "A2",
         Job::Agent { image_id: 3, .. } => "A3",
+        Job::Agent { image_id: 21, .. } => "Q1",
+        Job::Agent { image_id: 22, .. } => "Q2",
         Job::Agent { image_id: 11, .. } => "B1",
         Job::Agent { image_id: 12, .. } => "B2",
         Job::DataNames { .. } => "M",
@@ -76,7 +78,7 @@ fn the_agent_queue_sits_between_high_and_mid_within_its_share() {
     assert_eq!(agent_limit(3), 1);
     assert_eq!(agent_limit(8), 4);
 
-    let mut q = PriQueues::with_agent_limit(2);
+    let mut q = PriQueues::with_agent_limit(2, 0);
     q.push_tagged(0, light_snapshot());
     q.push_tagged(0, queued_agent(11, Bulk));
     q.push_tagged(0, queued_agent(12, Bulk));
@@ -99,13 +101,40 @@ fn the_agent_queue_sits_between_high_and_mid_within_its_share() {
     assert_eq!(label(q.pop_tagged()), Some("B2"));
 
     // Mid за агентом, пока есть место в доле; на пределе — Mid идёт вперёд.
-    let mut q = PriQueues::with_agent_limit(1);
+    let mut q = PriQueues::with_agent_limit(1, 0);
     q.push_tagged(0, Job::DataNames { image_id: 9 });
     q.push_tagged(0, queued_agent(1, Interactive));
     q.push_tagged(0, queued_agent(2, Interactive));
     q.push_tagged(0, Job::LoadStrings { image_id: 9 });
     let order: Vec<_> = std::iter::from_fn(|| label(q.pop_tagged())).collect();
     assert_eq!(order, ["A1", "M", "M2"]);
+}
+
+/// MCP-1 (остаток 7c): короткое чтение агента не ждёт за длинными —
+/// декомпиляции соседей заняли долю, `disasm` идёт на месте сверх неё;
+/// длинные это место не берут никогда.
+#[test]
+fn a_quick_agent_read_does_not_wait_behind_long_ones() {
+    use AgentPriority::{Interactive, Quick};
+    assert!(JobPriority::High < JobPriority::AgentQuick);
+    assert!(JobPriority::AgentQuick < JobPriority::Agent);
+    assert_eq!((quick_extra(2), quick_extra(3), quick_extra(4), quick_extra(16)), (0, 0, 1, 1));
+    assert_eq!(job_priority_of(&queued_agent(21, Quick)), JobPriority::AgentQuick);
+
+    let mut q = PriQueues::with_agent_limit(2, 1);
+    for a in 1..=3 {
+        q.push_tagged(0, queued_agent(a, Interactive));
+    }
+    let order: Vec<_> = std::iter::from_fn(|| label(q.pop_tagged())).collect();
+    assert_eq!(order, ["A1", "A2"], "long reads stay within the share");
+    q.push_tagged(0, queued_agent(21, Quick));
+    q.push_tagged(0, queued_agent(22, Quick));
+    assert_eq!(label(q.pop_tagged()), Some("Q1"), "the place above the share");
+    assert_eq!(label(q.pop_tagged()), None, "the share and its extra place are taken");
+    q.agent_finished(Quick);
+    assert_eq!(label(q.pop_tagged()), Some("Q2"), "quick before the waiting long read");
+    q.agent_finished(Interactive);
+    assert_eq!(label(q.pop_tagged()), Some("A3"));
 }
 
 fn light_snapshot() -> Job {
@@ -201,12 +230,13 @@ fn fixture(threads: usize, name: &str, epoch: u64) -> Option<Fixture> {
         }
     }
     let image = worker.with_slot(IMAGE, |db, img| Arc::clone(img.parsed(db))).expect("slot");
-    let (bridge, _rx) = Bridge::new(Arc::new(|| {}));
+    let (bridge, _rx) = Bridge::new(Arc::new(|| {}), Arc::default());
     let tab = TabRef { gui_id: IMAGE, epoch };
     bridge.ctx.publish(GuiContext {
         version: 0,
         view_version: 0,
         project: None,
+        following: Vec::new(),
         tabs: vec![TabInfo {
             tab,
             path: vect_project::canonical_path(&path).unwrap_or(path),
@@ -354,7 +384,7 @@ fn closing_the_tab_answers_closed_to_running_and_queued_agent_reads() {
     }
     let t0 = Instant::now();
     fx.worker.send_tagged(fx.tab.epoch, Job::CloseImage { image_id: IMAGE });
-    let closed = ReadError::Closed("img1".into());
+    let closed = ReadError::Closed("calls-x64-O2.exe".into());
     assert_eq!(rt.block_on(running).unwrap(), Err(closed.clone()));
     assert_eq!(rt.block_on(queued).unwrap(), Err(closed.clone()));
     println!("MG-3: a closed tab answered its agent reads in {:?}", t0.elapsed());

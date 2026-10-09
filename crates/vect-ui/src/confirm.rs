@@ -49,12 +49,15 @@ pub enum ConfirmChoice {
 pub struct ConfirmState {
     pub open: bool,
     pub kind: Option<ConfirmKind>,
+    /// Неприменённые черновики живут только до подтверждённого выхода.
+    pub(crate) drafts_pending: usize,
 }
 
 impl ConfirmState {
     pub fn open(&mut self, kind: ConfirmKind) {
         self.open = true;
         self.kind = Some(kind);
+        self.drafts_pending = 0;
     }
 
     pub fn close(&mut self) {
@@ -97,6 +100,10 @@ pub fn show(
         .open(&mut state.open)
         .show(ctx, |ui, m| {
             ui.label(RichText::new(body).size(13.5).color(crate::theme::ink_dim()));
+            if matches!(kind, ConfirmKind::ExitApp) && state.drafts_pending != 0 {
+                let warning = locale.t(Key::ConfirmExitDrafts);
+                ui.label(RichText::new(warning).color(crate::theme::ink()));
+            }
             ui.add_space(8.0);
             let mut discard = false;
             m.footer(

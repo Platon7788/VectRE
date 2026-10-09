@@ -142,6 +142,8 @@ fn undefined_flags(insn: &Instruction) -> Flags {
         // исключала и ZF — цитата из SDM была искажена, и финальное ревью
         // это заметило; лифтер всё это время писал один CF.
         M::Bt | M::Bts | M::Btr | M::Btc => Flags::PF | Flags::AF | Flags::SF | Flags::OF,
+        // SDM: CF tests zero input; ZF tests zero count. Compare both.
+        M::Tzcnt | M::Lzcnt => Flags::PF | Flags::AF | Flags::SF | Flags::OF,
         // «The OF flag is affected only for single-bit rotates; it is
         // undefined for multi-bit rotates.» А при нулевом счётчике после
         // маски флаги не трогаются вовсе — OF в том числе, и это

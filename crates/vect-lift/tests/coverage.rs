@@ -9,6 +9,10 @@ use vect_ir::{FuncIr, OpCode};
 use vect_lift::Lifter;
 use vect_lift::x86::X86Lifter;
 
+#[path = "coverage/hints.rs"]
+mod hints;
+use hints::hints;
+
 /// Инструкции, которые стадия обязана поднимать честно — по одной форме на
 /// каждую мнемонику честных веток диспетчера в `x86/mod.rs`, в обоих
 /// режимах, и по нескольку там, где форма меняет кодировку или путь
@@ -29,6 +33,8 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
     };
 
     if bits == 64 {
+        add("tzcnt", &|a| a.tzcnt(rax, rcx));
+        add("lzcnt", &|a| a.lzcnt(rax, rcx));
         add("mov", &|a| a.mov(rbx, rax));
         add("add", &|a| a.add(rax, rcx));
         add("sub", &|a| a.sub(rax, rcx));
@@ -404,6 +410,10 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
     // Разбирается всё равно только первая инструкция, так что хвост из метки
     // и `nop` на перепись не влияет — он существует, чтобы ассемблеру было
     // куда целиться.
+    add("tzcnt r16", &|a| a.tzcnt(ax, cx));
+    add("lzcnt r16", &|a| a.lzcnt(ax, cx));
+    add("tzcnt r32", &|a| a.tzcnt(eax, ecx));
+    add("lzcnt r32", &|a| a.lzcnt(eax, ecx));
     type Transfer = fn(&mut CodeAssembler, CodeLabel) -> Result<(), IcedError>;
     const TRANSFERS: &[(&str, Transfer)] = &[
         ("jmp", |a, t| a.jmp(t)),
@@ -610,36 +620,6 @@ fn intrinsics(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("pinsrq", &|a| a.pinsrq(xmm0, rax, 1u32));
     }
 
-    out
-}
-
-/// Подсказки: принимаются, как `nop`, и не дают ни одной операции.
-fn hints(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
-    let mut out = Vec::new();
-    let mut add = |name: &'static str, f: &dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>| {
-        let mut a = CodeAssembler::new(bits).expect("assembler");
-        f(&mut a).expect(name);
-        out.push((name, a.assemble(0x1000).expect("encodes")));
-    };
-    if bits == 64 {
-        add("prefetchw", &|a| a.prefetchw(byte_ptr(rax)));
-        add("prefetcht0", &|a| a.prefetcht0(byte_ptr(rax)));
-        add("prefetcht1", &|a| a.prefetcht1(byte_ptr(rax)));
-        add("prefetcht2", &|a| a.prefetcht2(byte_ptr(rax)));
-        add("prefetchnta", &|a| a.prefetchnta(byte_ptr(rax)));
-    } else {
-        add("prefetchw", &|a| a.prefetchw(byte_ptr(eax)));
-        add("prefetcht0", &|a| a.prefetcht0(byte_ptr(eax)));
-        add("prefetcht1", &|a| a.prefetcht1(byte_ptr(eax)));
-        add("prefetcht2", &|a| a.prefetcht2(byte_ptr(eax)));
-        add("prefetchnta", &|a| a.prefetchnta(byte_ptr(eax)));
-    }
-    add("pause", &|a| a.pause());
-    add("lfence", &|a| a.lfence());
-    add("mfence", &|a| a.mfence());
-    add("sfence", &|a| a.sfence());
-    add("endbr64", &|a| a.endbr64());
-    add("endbr32", &|a| a.endbr32());
     out
 }
 

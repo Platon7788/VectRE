@@ -54,6 +54,8 @@ use vect_vir_interp::clobber;
 
 use crate::LiftedFunc;
 
+mod control;
+
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum SsaBuildError {
     /// Функция поднялась не целиком: SSA по функции с дырами лгала бы о
@@ -132,13 +134,13 @@ pub fn build_ssa_with_purges(
         return Err(SsaBuildError::Incomplete);
     }
     let entry = cfg.entry().ok_or(SsaBuildError::NoEntry)?;
-    let mut b = Builder::new(func, cfg, layout.clone(), entry, purges);
-    for bi in func.ir.blocks() {
+    let mut b = Builder::new(func, cfg, layout.clone(), entry, purges)?;
+    for bi in std::mem::take(&mut b.plan) {
         // Блок без предшественников — вход или недостижимый — запечатан
         // до заполнения: тогда чтения в нём сразу дают Entry-значения,
         // а не φ, которую тут же пришлось бы удалять как тривиальную.
         b.seal_if_ready(bi.id);
-        b.fill_block(bi)?;
+        b.fill_block(&bi)?;
         b.mark_filled_and_seal_ready(bi.id);
     }
     b.seal_all_remaining();
@@ -148,6 +150,8 @@ pub fn build_ssa_with_purges(
 }
 
 struct Builder<'a> {
+    plan: Vec<BlockIr>,
+    continuation: Vec<Option<BlockId>>,
     /// Операции Low с адресами, по индексу арены: `BlockIr::ops` — диапазон
     /// в ней.
     ops: Vec<(u64, &'a Op)>,
@@ -221,7 +225,7 @@ impl<'a> Builder<'a> {
         layout: RegisterLayout,
         entry: BlockId,
         purges: &'a ImageHashMap<u64, u32>,
-    ) -> Self {
+    ) -> Result<Self, SsaBuildError> {
         // Волатильный слот, которого в раскладке нет, не версионируется
         // вовсе — как и любой регистр вне раскладки.
         let volatile: Vec<Varnode> = clobber::volatile_slots(func.bits)
@@ -243,6 +247,9 @@ impl<'a> Builder<'a> {
                 live_out_candidates: Vec::new(),
             });
         }
+        let ops: Vec<_> = func.ir.ops().map(|(id, op)| (func.ir.addr_of(id), op)).collect();
+        let (plan, mut continuation) = control::normalize(&mut ssa, func, cfg, &ops)?;
+        ids = ssa.blocks.iter().map(|b| b.id).collect();
         // `preds` — из `succs`, по возрастанию id предшественника.
         for &id in &ids {
             for succ in ssa.block(id).succs.clone() {
@@ -254,6 +261,7 @@ impl<'a> Builder<'a> {
         // самого начала; чтение в нём даёт `Entry`-значение.
         let synthetic = (!ssa.block(entry).preds.is_empty()).then(|| ssa.add_synthetic_entry());
         ids.extend(synthetic);
+        continuation.extend(synthetic.map(|_| None));
         let n = ids.len();
         let mut sealed = vec![false; n];
         let mut filled = vec![false; n];
@@ -261,8 +269,10 @@ impl<'a> Builder<'a> {
             sealed[s.index()] = true;
             filled[s.index()] = true;
         }
-        Self {
-            ops: func.ir.ops().map(|(id, op)| (func.ir.addr_of(id), op)).collect(),
+        Ok(Self {
+            plan,
+            continuation,
+            ops,
             ssa,
             ids,
             current_def: vec![ImageHashMap::default(); n],
@@ -283,7 +293,7 @@ impl<'a> Builder<'a> {
             scratch_frames: Vec::new(),
             scratch_results: Vec::new(),
             scratch_pending: ImageHashMap::default(),
-        }
+        })
     }
 
     // ── Переменные (Braun et al., §2) ────────────────────────────────────
@@ -652,6 +662,20 @@ impl<'a> Builder<'a> {
     // ── Перевод операций ─────────────────────────────────────────────────
 
     fn fill_block(&mut self, bi: &BlockIr) -> Result<(), SsaBuildError> {
+        // Temps survive only a continuation of the SAME instruction. Their
+        // unique incoming edge dominates every use; registers use normal phis.
+        if let Some(pred) = self.continuation[bi.id.index()]
+            && let Some(&(addr, _)) = self.ops.get(bi.ops.start)
+            && self.insn == Some((pred, addr))
+        {
+            let temps: Vec<_> = self.current_def[pred.index()]
+                .iter()
+                .filter(|(v, _)| v.space == Space::Temp)
+                .map(|(&v, &id)| (v, id))
+                .collect();
+            self.current_def[bi.id.index()].extend(temps);
+            self.insn = Some((bi.id, addr));
+        }
         for i in bi.ops.clone() {
             let (addr, op) = self.ops[i];
             self.lower_op(bi.id, op, addr)?;

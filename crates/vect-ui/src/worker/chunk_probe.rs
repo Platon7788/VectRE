@@ -25,6 +25,16 @@ impl ChunkProbe {
         Self(open_slot(path, None, Arc::from(Vec::<u64>::new())).expect("open the sample"))
     }
 
+    /// Control for comparisons whose older scope deliberately had no symbols.
+    pub(crate) fn open_without_pdb(path: &Path) -> Self {
+        let missing = path.with_extension("vectre-no-pdb-control");
+        assert!(!missing.exists(), "the no-symbol control needs an absent sidecar");
+        Self(
+            open_slot(path, Some(&missing), Arc::from(Vec::<u64>::new()))
+                .expect("open the sample without symbols"),
+        )
+    }
+
     /// Discovery до конца и флаг D3 — как после `Msg::Functions`.
     pub(crate) fn finish_discovery(&self) -> Vec<u64> {
         let funcs = functions_of(&self.0.db, self.0.img).clone();

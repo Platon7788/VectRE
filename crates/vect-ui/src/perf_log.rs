@@ -115,7 +115,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 4, "{text}");
         assert_eq!(lines[0], "kernel32.dll: открыт за 120 мс (2,0 КБ)");
-        assert!(lines[1].starts_with("perf v=1 phase=open image=kernel32.dll "), "{}", lines[1]);
+        assert!(lines[1].starts_with("perf v=2 phase=open image=kernel32.dll "), "{}", lines[1]);
         assert_eq!(lines[2], "kernel32.dll: opened in 120 ms (2.0 KB)");
         assert_eq!(lines[3], lines[1]);
         let _ = std::fs::remove_dir_all(dir);

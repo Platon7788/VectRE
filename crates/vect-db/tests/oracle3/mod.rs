@@ -1,4 +1,4 @@
-//! Харнесс оракула 3: `cl /c /Od /TC` → COFF → `remu64::Engine`.
+//! Харнесс оракула 3: `cl /c /Od /TC /std:c11` → COFF → `remu64::Engine`.
 //!
 //! Remu не DLL и не rdex-процесс: объект мапится по секциям (`.text` / `.rdata` /
 //! `.data` / `.bss`), к нему применяются релоки, VirtualSize добивается нулями.
@@ -6,6 +6,8 @@
 //! x64: RSP вызывающего 16-выровнен, тень 0x20, RCX = a0.
 
 #![allow(dead_code)]
+
+pub mod physical;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -297,7 +299,7 @@ pub fn compile_od(src: &str, bits: u32) -> Result<Vec<u8>, String> {
     let obj_path = dir.join("t.obj");
     std::fs::write(&c_path, src).map_err(|e| e.to_string())?;
     let mut cmd = msvc.cl_command();
-    cmd.current_dir(&dir).args(["/nologo", "/c", "/Od", "/TC"]).arg({
+    cmd.current_dir(&dir).args(["/nologo", "/c", "/Od", "/TC", "/std:c11"]).arg({
         let mut a = std::ffi::OsString::from("/Fo");
         a.push(&obj_path);
         a
@@ -522,6 +524,16 @@ fn run_mapped(
     bits: u32,
     seed: &State,
 ) -> Result<(u64, Vec<u8>), String> {
+    run_mapped_args(sections, entry, bits, seed, None)
+}
+
+fn run_mapped_args(
+    sections: &[MappedSection],
+    entry: u64,
+    bits: u32,
+    seed: &State,
+    c_args: Option<&[u32]>,
+) -> Result<(u64, Vec<u8>), String> {
     let mode = match bits {
         64 => EngineMode::Mode64,
         32 => EngineMode::Mode32,
@@ -559,7 +571,7 @@ fn run_mapped(
         let esp = STACK - 4;
         engine.reg_write(RemuReg::RSP, esp);
         engine.memory.write(esp, &(RET_ADDR as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-        for (i, a) in args.iter().enumerate() {
+        for (i, a) in c_args.unwrap_or(&args).iter().enumerate() {
             engine
                 .memory
                 .write(esp + 4 + (i as u64) * 4, &a.to_le_bytes())
@@ -619,4 +631,29 @@ fn extract_c_function(tu: &str, name: &str) -> Result<String, String> {
     let mut body = tu[line..end].to_string();
     body = body.replace("NOINLINE ", "").replace("__declspec(noinline) ", "");
     Ok(body)
+}
+
+#[cfg(test)]
+mod compile_contract_tests {
+    use super::*;
+
+    #[test]
+    fn c11_layout_assertions_compile_and_false_assertions_are_rejected() {
+        let source = "#include <stddef.h>\n#pragma pack(push,1)\n\
+            struct S { char x; unsigned y; };\n#pragma pack(pop)\n\
+            _Static_assert(sizeof(struct S) == 5, \"size\");\n\
+            _Static_assert(offsetof(struct S, y) == 1, \"offset\");\n\
+            unsigned probe(void) { return sizeof(struct S); }\n";
+        for bits in [32, 64] {
+            if find_msvc(bits).is_none() {
+                vect_image::test_input::missing(format_args!(
+                    "MSVC {bits} absent for C11 contract"
+                ));
+                continue;
+            }
+            let correct = compile_od(source, bits).unwrap();
+            assert!(!correct.is_empty());
+            assert!(compile_od(&source.replace("== 5", "== 7"), bits).is_err());
+        }
+    }
 }

@@ -1,0 +1,124 @@
+//! A single checked attachment boundary for names, seeds, types and diagnostics.
+use crate::{Db, ImageInput};
+use std::sync::Arc;
+
+/// Status of a supplied PDB. Absent symbols are optional; rejected symbols
+/// must never become compiler truth for this image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PdbStatus {
+    Absent,
+    Accepted,
+    Rejected(String),
+}
+
+/// Validate supplied bytes against the image's RSDS GUID and linker age.
+pub fn validate_pdb(image: &vect_image::Image, bytes: Option<&[u8]>) -> PdbStatus {
+    let Some(bytes) = bytes else { return PdbStatus::Absent };
+    let result = (|| {
+        let identity =
+            vect_symbols::pdb_identity(bytes).map_err(|e| format!("invalid PDB: {e}"))?;
+        let rsds = vect_image::codeview(image)
+            .map_err(|e| format!("PDB linkage: {e}"))?
+            .ok_or("PDB linkage unavailable: image has no supported RSDS identity")?;
+        if !identity.matches(&rsds.guid, rsds.age) {
+            return Err(format!(
+                "PDB GUID/age mismatch: image {:02x?}/{}; PDB {:02x?}/{} (DBI {:?})",
+                rsds.guid, rsds.age, identity.guid, identity.info_age, identity.linker_age
+            ));
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => PdbStatus::Accepted,
+        Err(message) => PdbStatus::Rejected(message),
+    }
+}
+
+/// Shared high-durability identity check, recomputed if supplied bytes change.
+#[salsa::tracked(returns(ref))]
+pub fn pdb_status(db: &dyn Db, img: ImageInput) -> PdbStatus {
+    validate_pdb(img.parsed(db), img.pdb(db).as_deref())
+}
+
+pub(crate) fn accepted_pdb(db: &dyn Db, img: ImageInput) -> Option<&Arc<[u8]>> {
+    matches!(pdb_status(db, img), PdbStatus::Accepted).then(|| img.pdb(db).as_ref()).flatten()
+}
+
+/// Function labels from the accepted PDB, parsed once per image. Non-code
+/// symbols and out-of-image RVAs cannot seed discovery or name functions.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn pdb_symbols(
+    db: &dyn Db,
+    img: ImageInput,
+) -> Result<Vec<vect_symbols::PdbFunction>, String> {
+    let Some(bytes) = accepted_pdb(db, img) else { return Ok(Vec::new()) };
+    let image = img.parsed(db);
+    vect_symbols::pdb_function_symbols(bytes, image.base())
+        .map(|symbols| symbols.into_iter().filter(|f| image.is_executable(f.addr)).collect())
+        .map_err(|e| format!("PDB function symbols unavailable: {e}"))
+}
+
+/// Checked procedure and public labels. Read errors are surfaced separately
+/// by image diagnostics; they never become an unvalidated symbol table.
+pub fn pdb_function_symbols(db: &dyn Db, img: ImageInput) -> &[vect_symbols::PdbFunction] {
+    pdb_symbols(db, img).as_deref().unwrap_or_default()
+}
+
+#[salsa::tracked(returns(ref))]
+pub(crate) fn pdb_aliases(
+    db: &dyn Db,
+    img: ImageInput,
+) -> std::collections::BTreeMap<u64, Vec<String>> {
+    let mut out: std::collections::BTreeMap<u64, Vec<String>> = Default::default();
+    for f in pdb_function_symbols(db, img) {
+        out.entry(f.addr).or_default().push(f.name.clone());
+    }
+    for names in out.values_mut() {
+        names.sort();
+        names.dedup();
+    }
+    out
+}
+
+#[salsa::tracked(returns(ref))]
+pub(crate) fn pdb_fingerprint(db: &dyn Db, img: ImageInput) -> Option<[u8; 32]> {
+    use sha2::Digest as _;
+    accepted_pdb(db, img).map(|bytes| sha2::Sha256::digest(bytes.as_ref()).into())
+}
+
+/// Locate a local PDB using the recorded basename first, then the legacy
+/// image basename. Prefer a matching candidate; preserve a rejection if
+/// none match so callers receive a diagnostic instead of silent absence.
+pub fn sidecar_pdb_for_image(path: &std::path::Path, image: &vect_image::Image) -> Option<Vec<u8>> {
+    let recorded = vect_image::codeview(image).ok().flatten();
+    let mut candidates = Vec::new();
+    if let Some(name) = recorded.as_ref().and_then(|r| vect_image::pdb_basename(&r.filename)) {
+        candidates.push(path.parent()?.join(name));
+    }
+    let legacy = path.with_extension("pdb");
+    if !candidates.contains(&legacy) {
+        candidates.push(legacy);
+    }
+    let mut rejected = None;
+    for candidate in candidates {
+        if let Ok(bytes) = std::fs::read(candidate) {
+            if validate_pdb(image, Some(&bytes)) == PdbStatus::Accepted {
+                return Some(bytes);
+            }
+            if rejected.is_none() {
+                rejected = Some(bytes);
+            }
+        }
+    }
+    rejected
+}
+
+/// Parse the image once, then locate its PDB next to the file.
+pub fn open_path_with_sidecar(
+    path: &std::path::Path,
+    cancel: &vect_image::Cancel,
+) -> Result<(crate::Database, ImageInput), crate::OpenError> {
+    let image = Arc::new(vect_image::Image::open_path_with(path, cancel)?);
+    let pdb = sidecar_pdb_for_image(path, &image);
+    crate::build_database(image, pdb.as_deref())
+}

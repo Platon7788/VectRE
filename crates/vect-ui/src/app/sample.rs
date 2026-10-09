@@ -324,6 +324,7 @@ impl App {
     }
 
     pub(super) fn close_sample_tab(&mut self, id: u64) {
+        self.preserve_listing_editors(id);
         self.view.remove_image_tab(id);
         self.forget_image(id);
     }
@@ -358,6 +359,25 @@ impl App {
             &self.analysis_unlocked,
             |iid| busy_by_iid.get(&iid).copied(),
         );
+        // MCP-1: бейдж агентов на вкладках (предложения, изменения, зов).
+        for img in self.view.images() {
+            let id = img.image_id;
+            let n = self.agent.lane.badge(id);
+            let lines = if n > 0 {
+                let names = |addr: u64| {
+                    self.view.row_containing(id, addr).map_or_else(
+                        || format!("{addr:#x}"),
+                        |r| r.shown(self.view.name_display()).to_owned(),
+                    )
+                };
+                let mut l = vec![self.locale().t(Key::AgentBadgeTip).to_owned()];
+                l.extend(self.agent.lane.badge_lines(id, names));
+                l
+            } else {
+                Vec::new()
+            };
+            self.sample_tabs.set_agents(id, n, &lines);
+        }
         // 2) Отрисовка. Пустая полоса заменяется подсказкой «перетащи PE» —
         //    как до A13.
         crate::shell::chrome_row(ui, |ui| {
@@ -374,7 +394,13 @@ impl App {
             }
             for event in self.sample_tabs.render(ui) {
                 match event {
-                    SampleTabEvent::Activate(iid) => self.activate_sample(iid),
+                    SampleTabEvent::Activate(iid) => {
+                        // MCP-1: переход человека — следование снято; зов
+                        // агента к этой вкладке услышан.
+                        self.human_navigated();
+                        self.agent.lane.called.remove(&iid);
+                        self.activate_sample(iid);
+                    }
                     SampleTabEvent::CloseRequested(iid) => {
                         if self.dirty_tabs.contains(&iid) {
                             self.confirm.open(ConfirmKind::CloseTabDirty { image_id: iid });
@@ -406,6 +432,7 @@ impl App {
     ///
     /// Новое поле «на образ» в `App` обязано чиститься здесь.
     pub(super) fn forget_image(&mut self, image_id: u64) {
+        self.preserve_listing_editors(image_id);
         self.finish_perf_session(image_id, vect_perf::Outcome::TabClosed);
         self.forget_agent_tab(image_id);
         self.search_state.forget(image_id);
@@ -432,7 +459,7 @@ impl App {
         self.chunk_failures.retain(|(img, _), _| *img != image_id);
         self.xrefs.remove(&image_id);
         self.slot_images.remove(&image_id);
-        self.xrefs_requested.retain(|(img, _)| *img != image_id);
+        self.xrefs_requested.retain(|(img, _), _| *img != image_id);
         self.string_xrefs_requested.retain(|(img, _)| *img != image_id);
         self.dirty_tabs.remove(&image_id);
         self.tables.remove(&image_id);
@@ -483,7 +510,7 @@ impl App {
         ids.extend(self.doc_requested.iter().map(|&(id, _)| id));
         ids.extend(self.chunk_failures.keys().map(|&(id, _)| id));
         ids.extend(self.xrefs.keys().copied());
-        ids.extend(self.xrefs_requested.iter().map(|&(id, _)| id));
+        ids.extend(self.xrefs_requested.keys().map(|&(id, _)| id));
         ids.extend(self.string_xrefs_requested.iter().map(|&(id, _)| id));
         ids.extend(self.dirty_tabs.iter().copied());
         ids.extend(self.tables.keys().copied());

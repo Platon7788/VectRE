@@ -98,3 +98,17 @@ fn the_same_pdb_builds_the_same_store_every_time() {
         assert!(TypeStore::from_pdb(&pdb).unwrap() == first, "TypeStore differs between builds");
     }
 }
+
+#[test]
+fn real_x86_and_x64_pdbs_preserve_union_kind_and_overlapping_members() {
+    for name in ["lua-x86-Od.pdb", "lua-x86-O2.pdb", "lua-x64-Od.pdb", "lua-x64-O2.pdb"] {
+        let store = TypeStore::from_pdb(&corpus_pdb(name)).unwrap();
+        let id = store.struct_named("Value").expect("Lua Value union");
+        let Type::Union { fields, size, .. } = store.get(id) else {
+            panic!("{name}: {:?}", store.get(id))
+        };
+        assert_eq!(*size, 8, "{name}");
+        assert!(fields.len() >= 4, "{name}: {fields:?}");
+        assert!(fields.iter().all(|f| f.offset == 0), "{name}: {fields:?}");
+    }
+}

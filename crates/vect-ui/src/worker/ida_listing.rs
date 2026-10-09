@@ -6,6 +6,8 @@
 //!   расхождений против правды байтов (`proof.rs`), храповик
 //!   `recorded-names.txt` (`VECTRE_IDA_PARITY_RECORD=1` перезаписывает);
 //!   совпадение с IDA само по себе не ворота.
+//!   Прежняя область без PDB и текущая с проверенным PDB имеют отдельные
+//!   строки храповика; подключение символов не теряет прежние инструкции.
 //! - `ida_listing_dump` (`#[ignore]`) — дамп `OurLine` для
 //!   `cargo xtask compare-ida`: `VECTRE_IDA_LISTING=<бинарь>`,
 //!   `VECTRE_IDA_LISTING_OUT=<файл>`.
@@ -93,22 +95,30 @@ fn our_lines(probe: &ChunkProbe) -> Vec<OurLine> {
 }
 
 /// Сверка имён одного бинаря с экспортом IDA.
-fn compare(binary: &Path, export: &export::Export, cap: usize) -> NameStats {
-    let probe = ChunkProbe::open(binary);
+fn compare(
+    binary: &Path,
+    export: &export::Export,
+    cap: usize,
+    attach_pdb: bool,
+) -> (NameStats, BTreeMap<u64, u8>) {
+    let probe =
+        if attach_pdb { ChunkProbe::open(binary) } else { ChunkProbe::open_without_pdb(binary) };
     let lines = our_lines(&probe);
     let (db, img) = probe.db_img();
     let ptr_relocs = vect_db::pointer_relocations(db, img).sites.clone();
     let code_relocs = vect_db::code_relocations(db, img).sites.clone();
     let proof =
         proof::Proof { image: img.parsed(db), ptr_relocs: &ptr_relocs, code_relocs: &code_relocs };
-    names::compare(
+    let population = lines.iter().map(|line| (line.ea, line.len)).collect();
+    let stats = names::compare(
         export,
         &lines,
         &proof,
         &BTreeMap::new(),
         &pdb_names(binary, img.parsed(db).base()),
         cap,
-    )
+    );
+    (stats, population)
 }
 
 /// Имена функций из PDB рядом с бинарём корпуса — правда об именах (как
@@ -129,7 +139,7 @@ fn pdb_names(binary: &Path, base: u64) -> BTreeMap<u64, Vec<String>> {
     out
 }
 
-/// Метрики ворот имён: только против правды (байты, PDB).
+/// Метрики ворот имён: только против правды (байты, PDB), в фиксированной области.
 fn metrics(st: &NameStats) -> Vec<(String, usize)> {
     let sum = |f: fn(&names::NameClass) -> usize| st.classes.values().map(f).sum::<usize>();
     vec![
@@ -169,19 +179,60 @@ fn ida_names_gate() {
             std::fs::File::open(fx).expect("open the fixture"),
         ))
         .expect("read the fixture");
-        let st = compare(&binary, &export, 3);
-        for (k, v) in metrics(&st) {
-            rows.push(format!("{stem}\t{k}\t{v}"));
+        let evidence = std::env::var_os("VECTRE_IDA_PARITY_EVIDENCE").map(PathBuf::from);
+        let mut legacy = None;
+        for (scope, attach_pdb) in [("", false), ("-with-pdb", true)] {
+            let (st, population) = compare(
+                &binary,
+                &export,
+                if evidence.is_some() { usize::MAX } else { 3 },
+                attach_pdb,
+            );
+            if let Some(old_population) = &legacy {
+                let old_population: &BTreeMap<u64, u8> = old_population;
+                assert!(
+                    old_population.iter().all(|(ea, len)| population.get(ea) == Some(len)),
+                    "{stem}: attaching PDB lost or changed a previously discovered instruction"
+                );
+            } else {
+                legacy = Some(population.clone());
+            }
+            if let Some(dir) = &evidence {
+                std::fs::create_dir_all(dir).expect("create evidence directory");
+                std::fs::write(
+                    dir.join(format!("{stem}{scope}.json")),
+                    serde_json::to_vec_pretty(&st).expect("serialize name evidence"),
+                )
+                .expect("write name evidence");
+                std::fs::write(
+                    dir.join(format!("{stem}{scope}-population.json")),
+                    serde_json::to_vec_pretty(&population)
+                        .expect("serialize instruction population"),
+                )
+                .expect("write instruction population");
+            }
+            for (k, v) in metrics(&st) {
+                rows.push(format!("{stem}{scope}\t{k}\t{v}"));
+            }
         }
     }
     let recorded = dir.join("recorded-names.txt");
     let text = rows.join("\n") + "\n";
     if std::env::var_os("VECTRE_IDA_PARITY_RECORD").is_some() {
-        std::fs::write(
-            &recorded,
-            format!("# ida_names_gate (vect-ui): binary\tmetric\tvalue\n{text}"),
-        )
-        .expect("write recorded-names.txt");
+        // Шапка из комментариев (почему сдвинулись числа) переживает
+        // перезапись; нет файла — одна строка формата.
+        let header: String = std::fs::read_to_string(&recorded)
+            .unwrap_or_default()
+            .lines()
+            .take_while(|l| l.starts_with('#'))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let header = if header.is_empty() {
+            "# ida_names_gate (vect-ui): binary\tmetric\tvalue\n".to_owned()
+        } else {
+            header
+        };
+        std::fs::write(&recorded, format!("{header}{text}")).expect("write recorded-names.txt");
         return;
     }
     let old = std::fs::read_to_string(&recorded).expect("recorded-names.txt");

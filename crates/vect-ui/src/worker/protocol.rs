@@ -208,6 +208,8 @@ pub enum Job {
         image_id: u64,
         rva: u64,
         name: String,
+        /// MCP-1: кто пишет (`human` или `agent:<имя>`) — в журнал проекта.
+        origin: String,
         /// Номер правки у App (RV-H H3): эхо в `Msg::Renamed` снимает
         /// ровно её страж «не подтверждено», а не первую похожую правку
         /// (и не правку другого проекта с тем же `(image_id, rva)`).
@@ -222,6 +224,8 @@ pub enum Job {
         image_id: u64,
         rva: u64,
         text: String,
+        /// MCP-1: см. `RenameFunction::origin`.
+        origin: String,
         /// См. `RenameFunction::ticket`.
         ticket: u64,
     },
@@ -235,7 +239,22 @@ pub enum Job {
         project: PathBuf,
         image_id: u64,
         rva: u64,
+        /// MCP-1: см. `RenameFunction::origin`.
+        origin: String,
         /// См. `RenameFunction::ticket` (MG-4: ответ агенту — по нему).
+        ticket: u64,
+    },
+    /// MCP-1: владельцы имён и комментариев проекта (кто поставил) —
+    /// защита имён человека от перезаписи агентом. Ответ —
+    /// `Msg::ProjectOwners`.
+    ReadOwners {
+        project: PathBuf,
+    },
+    /// MCP-1: отменить все правки происхождения `origin` (пропуская позже
+    /// изменённые другим). Ответ — `Msg::OriginUndone`.
+    UndoOrigin {
+        project: PathBuf,
+        origin: String,
         ticket: u64,
     },
     /// MG-1: seed'ы «Сделать функцией» образа — **всё множество** (ключи
@@ -283,6 +302,8 @@ pub enum Job {
         /// Версия имён `names` (RV-H H3): эхо в `Msg::Xrefs`; ответ со
         /// старыми именами UI не кладёт в кэш.
         names_version: u64,
+        /// ID конкретного запроса; эхо сохраняется и при отказе.
+        request_id: u64,
     },
     /// D2-B1 (аудит 2026-09-23): SHA-256 семпла считаем на воркере, не на
     /// UI-потоке. Для 300 MB DLL `std::fs::read` + `Sha256::digest` —
@@ -330,6 +351,9 @@ pub enum ProjectFileOp {
         unreadable_ok: bool,
     },
 }
+
+/// MCP-1: элемент с владельцем: `(образ, вид, rva)`.
+pub(crate) type OwnerKey = (u64, vect_project::ItemKind, u64);
 
 pub enum Msg {
     OpenedProject {
@@ -629,6 +653,17 @@ pub enum Msg {
         /// Эхо `Job::MakeFunction::ticket`.
         ticket: u64,
     },
+    /// MCP-1: ответ на [`Job::ReadOwners`]: `(образ, вид, rva)` →
+    /// происхождение.
+    ProjectOwners {
+        path: PathBuf,
+        owners: Result<Vec<(OwnerKey, String)>, String>,
+    },
+    /// MCP-1: ответ на [`Job::UndoOrigin`].
+    OriginUndone {
+        ticket: u64,
+        result: Result<vect_project::UndoReport, String>,
+    },
     /// MG-1: ответ на [`Job::ApplySeeds`].
     SeedsApplied {
         image_id: u64,
@@ -647,15 +682,17 @@ pub enum Msg {
         removed: Vec<u64>,
     },
     /// Чанк не посчитан (образ ещё не открыт у воркера, паника): UI
-    /// забывает, что просил, и переспрашивает, когда снова понадобится.
+    /// забывает запрос только совпадающего поколения и повторяет позже.
     ListingChunkFailed {
         image_id: u64,
         key: u64,
+        /// Эхо поколения запроса: старый отказ не меняет новый документ.
+        generation: u64,
         err: String,
     },
     /// Ответ на [`Job::Xrefs`]: `to` — кто ссылается на `addr`, `from` —
-    /// куда ведёт инструкция по `addr`. Образ не открыт или паника — оба
-    /// списка пусты (причина — в журнале).
+    /// куда ведёт инструкция по `addr`. Пустые секции подтверждены;
+    /// отказ возвращается отдельным `XrefsFailed`.
     Xrefs {
         image_id: u64,
         addr: u64,
@@ -663,6 +700,17 @@ pub enum Msg {
         from: Vec<Xref>,
         /// Эхо `Job::Xrefs::names_version`.
         names_version: u64,
+        /// ID конкретного запроса; эхо сохраняется и при отказе.
+        request_id: u64,
+    },
+    /// Отказ не является подтверждённым пустым результатом.
+    XrefsFailed {
+        image_id: u64,
+        addr: u64,
+        names_version: u64,
+        /// ID конкретного запроса; эхо сохраняется и при отказе.
+        request_id: u64,
+        err: String,
     },
     /// D2-B1: ответ на `Job::VerifySampleChecksum`. `warning = None` —
     /// sha совпал (UI очистит `checksum_warning`). `Some(msg)` — надо

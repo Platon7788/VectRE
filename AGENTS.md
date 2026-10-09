@@ -1,8 +1,8 @@
 # VectRE
 
 ## Stack
-Rust 2024 (edition 2024, rust-toolchain 1.98+). Salsa 2026 for the
-incremental DB, egui 0.36 (`eframe` + wgpu-glow) for the shell, redb
+Rust 2024 (edition 2024, toolchain: stable, MSRV 1.99 — the same as `../remu64`). Salsa 2026 for the
+incremental DB, egui 0.36.2 (`winit` + `egui-wgpu`) for the shell, redb
 for the `.vectre` project journal. Three binaries: `vect-ui` (GUI, one
 instance per installation and user, `--new-instance` for a second window;
 hosts MCP in the GUI — `vectre-gui` on 127.0.0.1:7392), `vectre` (CLI) and
@@ -12,7 +12,20 @@ hosts share the tool code of `vect-mcp` ([docs/mcp.md](docs/mcp.md)). See
 one-page overview and [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept-v2.4.md)
 for the architecture.
 
+## Work queue
+
+The queue of stages and their order is
+[docs/superpowers/plans/2026-09-27-sequence.md](docs/superpowers/plans/2026-09-27-sequence.md)
+(details and numbers: [the checkpoint](docs/superpowers/plans/2026-09-26-checkpoint.md)).
+Findings from outside reviews (for example [feeback_data.md](feeback_data.md),
+the 2026-10-08 decompiler-quality audit) are mapped into that queue — the
+decompiler items into CS, the MCP contract items into MCP-2 — and are worked
+in queue order, not ahead of it. Evidence a gate needs lives in the
+repository; Git-ignored folders (`openspec/`, `.superpowers/`, `.xflow/`) are
+local scratch and never required to build, test or pass a gate.
+
 ## Build & test
+
 - `cargo test -p <crate>` — target the crate you changed; workspace-wide
   runs are slow and mostly redundant with the specialised gates in
   `vect-db/tests/*_gate.rs`.
@@ -25,12 +38,14 @@ for the architecture.
   (`../remu64`, `../egui-custom-mods`) that are not rustfmt-clean under
   their own config. Use `cargo fmt --check` at workspace root, or
   `cargo fmt -p <crate>` for one crate.
-- `vect-ui` docs are clean in both variants — keep them so (not part of
-  `cargo xtask check`; run it when you touch `vect-ui` docs or move code):
-  `RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps -p vect-ui` and the same
-  with `--document-private-items` (the crate's docs link private items on
+- Docs of every member are clean in both variants (MCP-1: steps `doc` and
+  `doc-private` of `cargo xtask check`):
+  `RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --workspace` and the same
+  with `--document-private-items` (`vect-ui` links private items on
   purpose; a link whose import went to a sibling file gets a
-  `#[cfg(doc)] use`).
+  `#[cfg(doc)] use`). A link from a public item to a private one, an
+  unresolved link and a name that is both a function and a module/macro
+  fail; write such a name as plain code (or a function as ``[`name()`]``).
 - Gate suites (`corpus_gate`, `oracle_mode64/32`, `frame_gate`,
   `structure_gate`, `high_gate`, `oracle3_gate`, `mirror_test` in
   `vect-mcp`, `gui_mirror_test` in `vect-ui` for the GUI host, `hostile_gate`
@@ -42,8 +57,8 @@ for the architecture.
   `decomp_query::transient`.
 - There is no cloud CI; builds are local. `cargo xtask check` = fmt
   check (members only), clippy (`--all-targets`, then the shipped
-  `--lib --bins` as `clippy-shipped`), the fast tests (with the file-size and
-  hash guards) and `cargo deny` (if
+  `--lib --bins` as `clippy-shipped`), docs (`doc`, `doc-private`), the
+  fast tests (with the file-size and hash guards) and `cargo deny` (if
   installed); `cargo xtask gates` = every heavy gate in release, after a
   warning if `../remu64` is behind or dirty (it never pulls). Both print
   a pass/fail table; step names narrow a run
@@ -68,6 +83,10 @@ for the architecture.
   (40; `0` = no cap) it sweeps superseded `deps` units down to the cap
   (`incremental` is left alone: a clean debug build of every target is
   already ~39 GB, 7.8 of it incremental).
+  Superseded executable units younger than 6 h are retained with their
+  companions (a Cargo build lock is released before queued tests run);
+  older ones are swept like any other unit, so retention cannot hold the
+  target above the cap for long.
   The `cargo xtask` alias lives in the
   untracked `.cargo/config.toml`; without it use `cargo run -p xtask --`.
 

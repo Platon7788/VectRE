@@ -2,8 +2,11 @@
 //! bar with the gear, close cross, resize handles — is the `egui-window`
 //! tool window the caller wraps it in (`app/tool_windows.rs::show_settings`).
 
+mod connect;
 mod listing;
 mod memory;
+
+pub(crate) use connect::ConnectState;
 
 pub(crate) use memory::ceiling_of;
 
@@ -36,12 +39,17 @@ pub enum SettingsTab {
 
 /// GUI-хост MCP на вкладке «MCP»: состояние — вход, «показать токен» —
 /// состояние окна, «Перезапустить» — выход.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct McpPanel {
     pub(crate) status: HostStatus,
     pub(crate) show_token: bool,
     /// Нажато «Перезапустить».
     pub(crate) restart: bool,
+    /// MCP-1: «Подключить агента» — состояние между кадрами.
+    pub(crate) connect: ConnectState,
+    /// MCP-1: файл ключей агентов и файл обнаружения GUI (`None` — нет).
+    pub(crate) credentials: Option<std::path::PathBuf>,
+    pub(crate) discovery: Option<std::path::PathBuf>,
 }
 
 /// Draw the settings form. Returns `true` if any value changed this frame.
@@ -90,6 +98,10 @@ pub(crate) fn show(
                     if show_mcp_gui_section(ui, tokens, settings, mcp) {
                         changed = true;
                     }
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(12.0);
+                    connect::show_connect(ui, tokens, settings, mcp);
                     ui.add_space(16.0);
                     ui.separator();
                     ui.add_space(12.0);
@@ -428,6 +440,14 @@ fn show_mcp_gui_section(
     ui.add_space(8.0);
     // MG-4: шлюз записей агента (`App::agent_write`) читает настройку на
     // каждой записи — перезапуск хоста не нужен.
+    // MCP-1: имена и комментарии человека — его, если он не разрешил иное.
+    if ui
+        .checkbox(&mut settings.mcp.agents_may_overwrite_human, loc.t(Key::SettingsMcpOverHuman))
+        .on_hover_text(loc.t(Key::SettingsMcpOverHumanHint))
+        .changed()
+    {
+        changed = true;
+    }
     let mut paused = settings.mcp.agent_writes == WritePolicy::Paused;
     if ui.checkbox(&mut paused, loc.t(Key::SettingsMcpAgentWritesPaused)).changed() {
         settings.mcp.agent_writes = if paused { WritePolicy::Paused } else { WritePolicy::Direct };
@@ -620,8 +640,14 @@ mod tests {
                 settings.mcp.gui_token = if i == 1 { String::new() } else { "3f1c".into() };
                 settings.mcp.agent_writes =
                     if i % 2 == 1 { WritePolicy::Paused } else { WritePolicy::Direct };
-                let mut panel =
-                    McpPanel { status: status.clone(), show_token: i == 2, restart: false };
+                let mut panel = McpPanel {
+                    status: status.clone(),
+                    show_token: i == 2,
+                    restart: false,
+                    connect: ConnectState::default(),
+                    credentials: None,
+                    discovery: None,
+                };
                 ctx.run_ui(egui::RawInput::default(), |ui| {
                     let tokens = vect_theme::NXT_DARK;
                     let mut tab = tab;

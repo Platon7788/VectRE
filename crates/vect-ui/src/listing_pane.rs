@@ -116,6 +116,7 @@ pub(crate) fn show(
     state: &mut ListingState,
 ) -> PaneOutput {
     let _prof = prof_core::profile_scope!("ui::listing", category = "ui");
+    crate::listing_source::sync_xrefs(state, src);
     let events = listing(
         ui,
         listing_id(image_id),
@@ -151,7 +152,20 @@ pub(crate) fn link_addr(target: LinkTarget) -> u64 {
 impl App {
     /// События листинга за кадр → приложение.
     pub(crate) fn on_listing_frame(&mut self, image_id: u64, out: PaneOutput) {
-        let ev = out.events;
+        let mut ev = out.events;
+        self.consume_listing_recovery(
+            image_id,
+            crate::app::listing_recovery::RecoveryPane::Listing,
+            &mut ev,
+        );
+        // MCP-1: клик, клавиша навигации — переход человека (следование за
+        // агентом снято); переход, который вызвал агент, — нет.
+        let moved = ev.navigated.is_some() || ev.cursor_moved.is_some();
+        let by_agent = moved && self.agent.lane.agent_moved.remove(&image_id);
+        if ev.clicked.is_some() || ev.double_clicked.is_some() || (moved && !by_agent) {
+            self.human_navigated();
+        }
+        self.note_visible_lines(image_id, out.visible.clone());
         // Клик по строке с `mod!name` — прыжок по импорту (как у старого
         // вида): вкладка сменилась, синхронить курсор в ней нечего.
         let import_jump = ev
@@ -168,7 +182,7 @@ impl App {
             && let Some(addr) = c.address
         {
             // Тот же путь, что у агента (MG-4): вид, чанк, проект.
-            let _ = self.apply_comment(image_id, addr, &c.text, false);
+            let _ = self.apply_comment(image_id, addr, &c.text, false, vect_project::origin::HUMAN);
         }
         if let Some(t) = ev.follow_failed {
             self.view.set_status(Some(ViewStatus::FollowFailed(link_addr(t))));
@@ -266,30 +280,42 @@ impl App {
     /// `X` в листинге: перекрёстные ссылки адреса — у воркера, один раз на
     /// адрес; ответ ложится в кэш образа и в открытую панель.
     pub(crate) fn request_xrefs(&mut self, image_id: u64, addr: u64) {
+        if self.queue_xrefs(image_id, addr) {
+            self.view.set_status(Some(ViewStatus::XrefsWaitDiscovery));
+        }
+    }
+
+    /// Задание перекрёстков без статуса; `true` — ждёт конца discovery.
+    /// Статус ставит вызывающий: явное `X` — каждый раз, обновление
+    /// открытых панелей на кадр — только при переходе в ожидание.
+    pub(crate) fn queue_xrefs(&mut self, image_id: u64, addr: u64) -> bool {
         if self.xrefs.get(&image_id).is_some_and(|m| m.contains_key(&addr)) {
-            return;
+            return false;
         }
         // UI-C-13 (аудит 2026-09-23): перекрёстки строятся по списку
         // функций; пока discovery идёт, `functions_of` на воркере ждал бы
         // её минуты, занимая поток пула. Панель покажет то, что виджет
         // собрал сам по токенам, а статус — почему нет входящих.
         if !self.view.functions_final(image_id) {
-            self.view.set_status(Some(ViewStatus::XrefsWaitDiscovery));
-            return;
+            return true;
         }
-        if !self.xrefs_requested.insert((image_id, addr)) {
-            return;
+        if self.xrefs_requested.contains_key(&(image_id, addr)) {
+            return false;
         }
+        let request_id = self.next_xrefs_request.checked_add(1).expect("xref request ID exhausted");
+        self.next_xrefs_request = request_id;
+        self.xrefs_requested.insert((image_id, addr), request_id);
         let names = self.names_arc(image_id);
         let names_version = self.view.names_version(image_id);
         let display = self.view.name_display();
-        self.send_job(Job::Xrefs { image_id, addr, names, display, names_version });
+        self.send_job(Job::Xrefs { image_id, addr, names, display, names_version, request_id });
+        false
     }
 
     /// Ответ воркера на [`Job::Xrefs`]: в кэш образа; панель `X`, открытая
-    /// на этом адресе, получает списки сразу (виджет снимает их с источника
-    /// один раз при открытии). Пустое «из строки» не затирает то, что
-    /// виджет собрал сам по токенам.
+    /// на этом адресе, получает managed-ответ из Source перед рисованием.
+    /// Пустые секции подтверждены. У legacy-панелей сохраняется совместимый
+    /// fallback «из строки», пока потребитель не переведён на managed API.
     ///
     /// RV-H H3 (17): ответ, посчитанный с прежними именами (переименование
     /// случилось, пока задание шло), в кэш не ложится — иначе панель
@@ -302,25 +328,26 @@ impl App {
         to: Vec<Xref>,
         from: Vec<Xref>,
         names_version: u64,
+        request_id: u64,
     ) {
-        self.xrefs_requested.remove(&(image_id, addr));
         if !self.view.images().iter().any(|img| img.image_id == image_id) {
             return;
         }
-        if names_version != self.view.names_version(image_id) {
-            let popup_here = self.tables.get(&image_id).is_some_and(|t| {
-                [&t.listing, &t.c_pane.state]
-                    .iter()
-                    .any(|s| s.xref_popup.as_ref().is_some_and(|p| p.addr == addr))
-            });
-            if popup_here {
-                self.request_xrefs(image_id, addr);
-            }
+        // Старый ответ не снимает новое outstanding-задание того же адреса.
+        if names_version != self.view.names_version(image_id)
+            || self.xrefs_requested.get(&(image_id, addr)) != Some(&request_id)
+        {
             return;
         }
+        self.xrefs_requested.remove(&(image_id, addr));
         // Панель `X` листинга и панели C (RV-H H7) — у каждой своя.
         if let Some(t) = self.tables.get_mut(&image_id) {
             for state in [&mut t.listing, &mut t.c_pane.state] {
+                // Managed-панель получит кэш через Source с актуальной
+                // версией и проверкой токена перед следующим рисованием.
+                if state.xrefs_status().is_some() {
+                    continue;
+                }
                 if let Some(p) = state.xref_popup.as_mut()
                     && p.addr == addr
                 {
@@ -341,7 +368,23 @@ impl App {
         let Some(image_id) = self.view.current_tab() else {
             return;
         };
+        // MCP-1: внешний переход (Функции, навигатор, поиск, окна) — переход
+        // человека; агент двигает вид своим путём (`move_view_for_agent`).
+        self.human_navigated();
         self.tables.entry(image_id).or_default().pending_goto = Some(addr);
+    }
+
+    /// MCP-1: видимые строки листинга вкладки — адреса первой и последней
+    /// (изменения агентов в них — просмотрены).
+    fn note_visible_lines(&mut self, image_id: u64, visible: Range<usize>) {
+        let Some(doc) = self.docs.get(&image_id) else { return };
+        let first = (visible.start..visible.end).find_map(|i| doc.line(i).and_then(|l| l.address));
+        let last =
+            (visible.start..visible.end).rev().find_map(|i| doc.line(i).and_then(|l| l.address));
+        if let (Some(lo), Some(hi)) = (first, last) {
+            self.agent.visible.insert(image_id, (lo, hi));
+            self.agent.lane.seen(image_id, lo, hi);
+        }
     }
 
     /// Отдать виджету накопленное намерение перехода — вызывается один раз
@@ -380,6 +423,8 @@ impl App {
     }
 }
 
+#[cfg(test)]
+mod anchor_test;
 #[cfg(test)]
 mod xref_nav_test;
 

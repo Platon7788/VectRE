@@ -8,8 +8,10 @@
 #![forbid(unsafe_code)]
 
 mod mem_operand;
+mod table_range;
 
 pub use mem_operand::{MemAccess, MemBase, MemOperand};
+pub use table_range::GuardedTable;
 
 use iced_x86::{
     Decoder, DecoderError, DecoderOptions, FlowControl, Formatter, FormatterOutput,

@@ -300,7 +300,7 @@ fn sites_for(sites: &[(u64, CallerSite)], entry: u64) -> impl Iterator<Item = Ca
 }
 
 /// Что функция `f` знает о своих прямых вызовах — L1, по одной SSA и кадру,
-/// построенным транзитно ([`transient`]).
+/// построенным транзитно (`transient`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallFacts {
     /// `(адрес вызова, цель)` прямых `call` на найденные функции, в порядке

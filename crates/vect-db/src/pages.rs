@@ -67,7 +67,7 @@ enum Repr {
 
 impl PageBytes {
     /// Страница владеет своей копией, потому что её патчили. Копия края
-    /// секции ([`Repr::Seam`]) — не патч: `false`.
+    /// секции (`Repr::Seam`) — не патч: `false`.
     pub fn is_owned(&self) -> bool {
         matches!(self.0, Repr::Owned(_))
     }

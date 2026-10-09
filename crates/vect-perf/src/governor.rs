@@ -1,6 +1,6 @@
 //! MEM-1b: сторож памяти процесса (дизайн 2026-10-05, §2.7f, C5) — последняя
 //! линия после бюджетов MEM-1a: поток опрашивает частные байты процесса
-//! (`PrivateUsage`, [`crate::sys::private_bytes`]) раз в [`POLL`], лестница
+//! (`PrivateUsage`, `crate::sys::private_bytes`) раз в [`POLL`], лестница
 //! давления относительно потолка ([`Pressure`]) зовёт зарегистрированных
 //! [`Shedder`]-ов, а на «срыве» ([`Pressure::Trip`]) останавливает идущую
 //! работу с наибольшим ростом памяти — её [`Ticket`] получает отказ
@@ -13,7 +13,7 @@
 //! ([`install`]) с потолком ([`Ceiling`]) и, если ОС даёт, защитой машины —
 //! Job Object с тем же пределом ([`limit_process_memory`], C6: при отказе
 //! сторожа выделение сверх потолка не проходит, машина не уходит в
-//! исчерпание commit). Хлебные крошки ([`crumbs`]): что считалось, когда
+//! исчерпание commit). Хлебные крошки (`crumbs`): что считалось, когда
 //! процесс кончился не сам, — при следующем старте ([`Governor::previous_runs`]).
 //!
 //! Сторож ловит только рост, проходящий через точки отмены (вход запроса,
@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 pub use crumbs::PreviousRun;
-pub use os::{limit_process_memory, physical_ram};
+pub use os::{limit_process_memory, physical_ram, process_created};
 
 /// Гибибайт.
 pub const GIB: u64 = 1 << 30;

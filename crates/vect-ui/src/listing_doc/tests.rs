@@ -593,3 +593,28 @@ fn a_touched_visible_chunk_outlives_newer_ones() {
     assert!(!d.has_chunk(CHUNK), "inserted early and never seen again");
     assert!(d.cached_lines <= CACHE_LINES);
 }
+
+#[test]
+fn document_generations_are_unique_across_creation_and_clear_without_changing_version_rules() {
+    let mut first = ListingDoc::new(Vec::new(), "…".into());
+    let mut second = ListingDoc::new(Vec::new(), "…".into());
+    let original = first.generation();
+    assert_ne!(original, second.generation());
+    assert_eq!(first.version(), second.version());
+    let version = first.version();
+    first.clear_chunks();
+    assert!(first.generation() > second.generation());
+    assert_eq!(first.version(), version + 1);
+    second.clear_chunks();
+    assert!(second.generation() > first.generation());
+    let recreated = ListingDoc::new(Vec::new(), "…".into());
+    assert!(recreated.generation() > second.generation());
+}
+
+#[test]
+fn exhausted_generation_allocator_refuses_without_wrapping() {
+    let counter = AtomicU64::new(u64::MAX - 1);
+    assert_eq!(allocate_generation(&counter), u64::MAX - 1);
+    assert!(std::panic::catch_unwind(|| allocate_generation(&counter)).is_err());
+    assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+}

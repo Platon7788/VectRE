@@ -50,6 +50,30 @@ pub async fn connect(url: &str, token: Option<&str>) -> Client {
     try_connect(url, token).await.expect("the client connects")
 }
 
+/// MCP-1: клиент, назвавшийся агентом `name` (заголовок `x-vectre-agent`).
+pub async fn connect_as(url: &str, token: Option<&str>, name: &str) -> Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(t) = token {
+        headers.insert(reqwest::header::AUTHORIZATION, format!("Bearer {t}").parse().unwrap());
+    }
+    headers.insert("x-vectre-agent", name.parse().unwrap());
+    let http = reqwest::Client::builder().default_headers(headers).build().unwrap();
+    let transport = StreamableHttpClientTransport::with_client(
+        http,
+        StreamableHttpClientTransportConfig::with_uri(url.to_owned()),
+    );
+    ClientConfig::new(ClientCapabilities::default(), Implementation::new("vect-ui-test", "0"))
+        .serve_with_lifecycle(
+            transport,
+            ClientLifecycleMode::Auto {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                legacy_version: None,
+            },
+        )
+        .await
+        .expect("the agent connects")
+}
+
 pub async fn try_connect(url: &str, token: Option<&str>) -> Result<Client, String> {
     let transport = StreamableHttpClientTransport::with_client(
         http(token),
@@ -72,7 +96,8 @@ pub async fn headless() -> (String, tokio_util::sync::DropGuard) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = vect_mcp::VectServer::new(std::sync::Arc::new(vect_mcp::Workspace::new()));
-    let app = vect_mcp::router(server, vect_mcp::HttpConfig { token: None, port });
+    let app =
+        vect_mcp::router(server, vect_mcp::HttpConfig { token: None, port, ..Default::default() });
     let ct = tokio_util::sync::CancellationToken::new();
     let stop = ct.clone();
     tokio::spawn(async move {

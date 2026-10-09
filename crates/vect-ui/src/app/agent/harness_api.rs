@@ -175,6 +175,8 @@ impl App {
     /// MG-5: пользователь щёлкнул строку листинга текущей вкладки.
     pub(crate) fn harness_click_listing(&mut self, addr: u64) {
         self.view.select_listing(addr);
+        // MCP-1: свой клик человека снимает следование за агентом.
+        self.human_navigated();
         self.publish_agent_frame();
     }
 
@@ -195,6 +197,38 @@ impl App {
             LoadState::Ready(s) if !s.light => Some(true),
             LoadState::Failed(_) => Some(false),
             _ => None,
+        }
+    }
+
+    /// MCP-1: вид пользователя.
+    pub(crate) fn harness_view_probe(&self) -> crate::harness::ViewProbe {
+        let tab = self.view.current_tab();
+        let t = tab.and_then(|id| self.tables.get(&id));
+        crate::harness::ViewProbe {
+            tab,
+            function: self.view.current_row().map(|r| r.addr),
+            pending_goto: t.and_then(|t| t.pending_goto),
+            selection: self.view.highlighted_listing_addrs().to_vec(),
+            scroll_milli: t.map_or(0, |t| (t.listing.scroll_row * 1000.0) as i64),
+        }
+    }
+
+    pub(crate) fn harness_suggestions(&self) -> Vec<(String, u64, u64)> {
+        self.agent.lane.suggestions.iter().map(|s| (s.origin.clone(), s.image_id, s.addr)).collect()
+    }
+
+    pub(crate) fn harness_follow(&mut self, origin: &str, yes: bool) {
+        self.agent.lane.set_follow(origin, yes);
+        self.publish_agent_frame();
+    }
+
+    pub(crate) fn harness_agent_badge(&self, image_id: u64) -> usize {
+        self.agent.lane.badge(image_id)
+    }
+
+    pub(crate) fn harness_scroll_listing(&mut self, line: f64) {
+        if let Some(id) = self.view.current_tab() {
+            self.tables.entry(id).or_default().listing.scroll_row = line;
         }
     }
 

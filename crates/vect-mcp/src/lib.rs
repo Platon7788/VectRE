@@ -18,9 +18,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bridge;
+pub mod caller;
+pub mod changes;
+pub mod check;
+pub mod credentials;
+pub mod discovery;
 pub mod http;
+pub mod inflight;
 pub mod journal;
 pub mod resources;
+pub mod sessions;
 pub mod tasks;
 #[cfg(feature = "test-hooks")]
 pub mod test_hooks;
@@ -37,9 +45,10 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CancelTaskParams, CreateTaskResult, GetTaskParams,
     GetTaskResult, Implementation, ListResourceTemplatesResult, ListResourcesResult,
     PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    ResourceContents, ServerCapabilities, ServerConfig, UpdateTaskParams,
+    ResourceContents, ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig,
+    SubscribeRequestParams, SubscriptionFilter, UnsubscribeRequestParams, UpdateTaskParams,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::task_manager::TaskManager;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool_handler};
 use tokio_util::sync::CancellationToken;
@@ -49,18 +58,24 @@ pub use tasks::{DEFAULT_TTL_MS, PROGRESS_EVERY, TASK_THRESHOLD};
 pub use tools::{both, parse_hex};
 pub use workspace::{
     AgentCmd, AgentJob, AgentPriority, AgentReply, AppliedPatch, ContextWatch, CurrentView,
-    GuiContext, GuiFunction, GuiGone, GuiLink, GuiProject, HighlightMode, ImageId, ImageSlot,
-    MAX_ATTEMPTS, MAX_HIGHLIGHT, MESSAGE_INTERVAL, MessageLevel, NoSuchImage, OpenFailure,
-    PatchFailure, PatchOutcome, ReadError, Reexecuted, SlotGone, TabGone, TabInfo, TabRef,
-    TabState, Workspace, context_moved,
+    Delivered, Expect, GuiContext, GuiFunction, GuiGone, GuiLink, GuiProject, HighlightMode,
+    ImageId, ImageSlot, MAX_ATTEMPTS, MAX_HIGHLIGHT, MESSAGE_INTERVAL, MessageLevel, NoSuchImage,
+    OpenFailure, PatchFailure, PatchOutcome, ReadError, Reexecuted, SlotGone, TabGone, TabInfo,
+    TabRef, TabState, Workspace, context_moved,
 };
 
 /// `instructions` отдельного `vectre-mcp` (ответ `initialize`).
-pub const INSTRUCTIONS: &str = "VectRE: статический анализ PE-образов x86/x64. Сначала `open(path)` — \
-     он даёт идентификатор образа (`img1`, …) для остальных инструментов; \
+pub const INSTRUCTIONS: &str = "VectRE (отдельный сервер `vectre-mcp`, без GUI: вкладок \
+     пользователя ты не видишь; `server_info` — какой хост перед тобой и запущен ли GUI): \
+     статический анализ PE-образов x86/x64. Сначала `open(path)` — \
+     он даёт идентификатор образа (имя файла, `Engine.dll`; путь тоже \
+     годится) для остальных инструментов; \
      `project_open` / `project_save` держат `.vectre` с overlay имён для \
      `functions` и `decompile` (`rename`, `set_comment`, `make_function` пишут \
-     в него); \
+     в него с твоим именем агента; имя или комментарий человека не \
+     перезаписываются — isError `human_owned`; `expect` — что ты видел; \
+     `undo_origin` откатывает твои правки); \
+     `changes(since)` — кто что изменил после твоего прошлого вопроса; \
      `images` перечисляет открытые, `close` освобождает. Каждый ответ — \
      структура (structuredContent) и текст, совпадающий с выводом `vectre`; \
      у `vir`, `ssa`, `structure`, `decompile`, `deobf` тот же текст — ещё и \
@@ -76,27 +91,33 @@ pub const INSTRUCTIONS: &str = "VectRE: статический анализ PE-�
 
 /// `instructions` GUI-хоста (MCP внутри VectRE GUI, MG-5): тот же анализ,
 /// но образы — вкладки пользователя, проект — его, и есть инструменты вида.
-pub const GUI_INSTRUCTIONS: &str = "VectRE GUI: статический анализ PE-образов x86/x64 в \
-     запущенном окне VectRE, рядом с пользователем. Образы — вкладки GUI: \
-     `images` перечисляет открытые вкладки (`img1`, … — идентификаторы для \
-     остальных инструментов), `open(path)` открывает файл новой вкладкой или \
+pub const GUI_INSTRUCTIONS: &str = "VectRE GUI (хост `vectre-gui` внутри запущенного окна \
+     VectRE — ты видишь вкладки пользователя): статический анализ PE-образов \
+     x86/x64 рядом с пользователем. Образы — вкладки GUI: \
+     `images` перечисляет открытые вкладки (идентификатор — имя файла, \
+     `Engine.dll`; путь тоже годится), `open(path)` открывает файл новой вкладкой или \
      отдаёт уже открытую, `close` только забывает идентификатор (вкладка \
      остаётся у пользователя). Анализ — тот, что GUI уже посчитал: \
      `functions`, `decompile` и остальные отвечают без повторного поиска \
      функций, тем же текстом, что `vectre`. Проект `.vectre` — проект GUI: \
      `rename`, `set_comment`, `make_function` пишут в него через GUI (видно \
-     пользователю сразу; на паузе записей агента — ответ с isError), \
+     пользователю сразу, на месте, с твоим именем; имя или комментарий \
+     человека не перезаписываются — isError `human_owned`; на паузе записей \
+     агента — ответ с isError), \
      `project_open` / `project_save` — только путь проекта, открытого в GUI, \
      `project_close` — отказ; `patch` и `patches` здесь нет (только в \
      отдельном `vectre-mcp`). Где пользователь — `gui_context` (текущая \
      вкладка, функция, курсор, выделение); ждать его перехода — \
      `gui_context(since=view_version)` в цикле (длинный опрос до 30 с). \
+     Вид пользователя ты не двигаешь: `gui_goto` — предложение (метка у \
+     строки, бейдж вкладки, «Перейти»), вид переходит, только если \
+     пользователь следует за тобой; `changes(since)` — кто что изменил. \
      Показать пользователю место — `gui_goto` (адрес в листинге), \
      `gui_highlight` (отметки у строк листинга), `gui_focus` (вкладка и \
      мигание окна), `gui_message` (короткое уведомление, не чаще раза в \
      секунду). Адреса в аргументах — числа; ответ с isError — отказ \
      (адрес вне образа, пауза, предел частоты), ошибка протокола — неверный \
-     аргумент или закрытая вкладка (`no such image: imgN (closed in the GUI)`).";
+     аргумент или закрытая вкладка (`no such image: … (closed in the GUI)`).";
 
 /// Инструменты только GUI-хоста (MG-5, спек MG §8, [`tools::gui`]): у
 /// отдельного `vectre-mcp` их нет в `tools/list`.
@@ -106,6 +127,38 @@ pub const GUI_ONLY: &[&str] =
 /// Инструменты, которых у GUI-хоста нет (спек MG §5.6): патч изменил бы базу
 /// под глазами пользователя, а GUI не умеет показать патч как патч.
 pub const NOT_IN_GUI: &[&str] = &["patch", "patches"];
+
+/// Как хост слушает и чем открыта дверь — то, что `server_info` говорит
+/// агенту о транспорте (MCP-1).
+#[derive(Debug, Clone)]
+pub struct HostInfo {
+    /// `http` или `stdio`.
+    pub transport: &'static str,
+    /// Адрес прослушивания (HTTP).
+    pub listen: Option<std::net::SocketAddr>,
+    /// `token`, `keys`, `token+keys`, `no-token`, `stdio`.
+    pub door: &'static str,
+    /// Файл обнаружения GUI ([`discovery`]) — отдельный сервер говорит по
+    /// нему, запущен ли GUI.
+    pub discovery: Option<std::path::PathBuf>,
+    /// Учёт сессий HTTP (тот же, что в [`HttpConfig::sessions`]).
+    pub sessions: Option<Arc<sessions::SessionBook>>,
+    /// Предел живых сессий.
+    pub sessions_max: usize,
+}
+
+impl Default for HostInfo {
+    fn default() -> Self {
+        Self {
+            transport: "http",
+            listen: None,
+            door: "no-token",
+            discovery: discovery::default_path(),
+            sessions: None,
+            sessions_max: sessions::MAX_SESSIONS,
+        }
+    }
+}
 
 /// Обработчик MCP. `Clone` — фабрика транспорта создаёт обработчик на каждый
 /// запрос без сессии; всё состояние за `Arc`, и клоны делят один
@@ -127,6 +180,13 @@ pub struct VectServer {
     shutdown: CancellationToken,
     /// Журнал вызовов ([`journal`]); `None` — не журналировать.
     journal: Option<Arc<journal::Journal>>,
+    /// MCP-1: имя агента по умолчанию — `--name` моста/stdio, когда запрос
+    /// сам не назвался ([`caller::Caller::of`]).
+    default_name: Option<Arc<str>>,
+    /// MCP-1: вызовы в полёте — пределы на агента и всего.
+    inflight: Arc<inflight::InFlight>,
+    /// MCP-1: как хост слушает и чем открыта дверь — для `server_info`.
+    host: Arc<HostInfo>,
     /// Засов обходов переписи — только для тестов (фича `test-hooks`).
     #[cfg(feature = "test-hooks")]
     walk_gate: Option<Arc<test_hooks::WalkGate>>,
@@ -141,6 +201,10 @@ impl VectServer {
     /// [`tools::diagnostics`], у обоих).
     pub fn new(ws: Arc<Workspace>) -> Self {
         let mut tool_router = Self::tool_router();
+        tool_router.merge(Self::images_tool_router());
+        tool_router.merge(Self::server_info_tool_router());
+        tool_router.merge(Self::changes_tool_router());
+        tool_router.merge(Self::writes_tool_router());
         tool_router.merge(Self::heaps_tool_router());
         tool_router.merge(Self::diagnostics_tool_router());
         if ws.is_gui() {
@@ -156,6 +220,9 @@ impl VectServer {
             task_ttl_ms: Some(tasks::DEFAULT_TTL_MS),
             shutdown: CancellationToken::new(),
             journal: None,
+            default_name: None,
+            inflight: Arc::default(),
+            host: Arc::default(),
             #[cfg(feature = "test-hooks")]
             walk_gate: None,
         }
@@ -243,13 +310,42 @@ impl VectServer {
     pub fn workspace(&self) -> &Arc<Workspace> {
         &self.ws
     }
+
+    /// Как хост слушает и чем открыта дверь (`server_info`).
+    pub fn with_host_info(mut self, host: HostInfo) -> Self {
+        self.host = Arc::new(host);
+        self
+    }
+
+    /// Имя агента, когда запрос сам не назвался (`vectre-mcp --stdio --name`).
+    pub fn with_default_name(mut self, name: Option<&str>) -> Self {
+        self.default_name = name.and_then(caller::clean_name).map(Arc::from);
+        self
+    }
+
+    /// Пределы вызовов в полёте (тесты; по умолчанию — [`inflight::PER_ORIGIN`],
+    /// [`inflight::TOTAL`]).
+    pub fn with_in_flight(mut self, per_origin: usize, total: usize) -> Self {
+        self.inflight = Arc::new(inflight::InFlight::new(per_origin, total));
+        self
+    }
+
+    /// Счёт вызовов в полёте.
+    pub fn in_flight(&self) -> &Arc<inflight::InFlight> {
+        &self.inflight
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for VectServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
-            ServerCapabilities::builder().enable_tools().enable_resources().enable_tasks().build(),
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_resources_subscribe()
+                .enable_tasks()
+                .build(),
         )
         .with_server_info(Implementation::new("vect-mcp", env!("CARGO_PKG_VERSION")))
         .with_instructions(if self.ws.is_gui() { GUI_INSTRUCTIONS } else { INSTRUCTIONS })
@@ -263,18 +359,109 @@ impl ServerHandler for VectServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let pending =
+        // MCP-1: кто зовёт — для записей, журнала и пределов.
+        let who = caller::Caller::of_request(&context, self.default_name.as_deref());
+        let mut pending =
             self.journal_begin(journal::CallKind::Tool, &request.name, request.arguments.as_ref());
+        if let Some(p) = pending.as_mut() {
+            p.set_origin(&who.label);
+        }
         let ct = context.ct.clone();
+        let flight = match self.inflight.enter(&who.label) {
+            Ok(f) => f,
+            Err(text) => {
+                let out = Ok(CallToolResponse::Complete(tools::refused(text)));
+                if let Some(pending) = pending {
+                    pending.finish_response(&out, false);
+                }
+                return out;
+            }
+        };
         // MEM-1b: чтения вызова назовут инструмент сторожу памяти.
         let tool = request.name.to_string();
         let call = workspace::with_tool(tool, self.dispatch_tool(request, context));
-        let (out, measured) = journal::measure_call(call).await;
+        let (out, measured) = journal::measure_call(caller::with_caller(who, call)).await;
+        drop(flight);
         if let Some(mut pending) = pending {
             pending.add_measured(measured);
             pending.finish_response(&out, ct.is_cancelled());
         }
         out
+    }
+
+    /// MCP-1 (2026-07-28): подписка `subscriptions/listen` — только на
+    /// ресурс кольца изменений.
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        let wants =
+            requested.resource_subscriptions.as_ref()?.iter().any(|u| u == changes::CHANGES_URI);
+        wants.then(|| {
+            SubscriptionFilter::builder().resource_subscription(changes::CHANGES_URI).build()
+        })
+    }
+
+    /// Каждое новое событие кольца — `resources/updated` без данных
+    /// (несколько подряд сливаются в одно), до отмены подписки или
+    /// остановки сервера.
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), McpError> {
+        let mut rx = self.ws.changes().subscribe();
+        loop {
+            tokio::select! {
+                () = context.cancelled() => return Ok(()),
+                () = self.shutdown.cancelled() => return Ok(()),
+                changed = rx.changed() => {
+                    if changed.is_err()
+                        || context.sink().notify_resource_updated(changes::CHANGES_URI).await.is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Старые протоколы: `resources/subscribe` на кольцо изменений —
+    /// уведомления идут, пока жива сессия (отписка — её конец).
+    #[allow(deprecated)]
+    async fn subscribe(
+        &self,
+        request: SubscribeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        if request.uri != changes::CHANGES_URI {
+            return Err(McpError::resource_not_found(
+                format!("only {} can be subscribed to", changes::CHANGES_URI),
+                None,
+            ));
+        }
+        let peer = context.peer.clone();
+        let mut rx = self.ws.changes().subscribe();
+        let stop = self.shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    changed = rx.changed() => {
+                        let param = ResourceUpdatedNotificationParam::new(changes::CHANGES_URI);
+                        if changed.is_err() || peer.notify_resource_updated(param).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    #[allow(deprecated)]
+    async fn unsubscribe(
+        &self,
+        _request: UnsubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        Ok(())
     }
 
     async fn get_task(
@@ -306,7 +493,9 @@ impl ServerHandler for VectServer {
         _request: Option<PaginatedRequestParams>,
         _ctx: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        Ok(ListResourcesResult { resources: resources::list(&self.ws), ..Default::default() })
+        let mut list = resources::list(&self.ws);
+        list.push(resources::changes_resource());
+        Ok(ListResourcesResult { resources: list, ..Default::default() })
     }
 
     async fn list_resource_templates(
@@ -325,6 +514,15 @@ impl ServerHandler for VectServer {
         request: ReadResourceRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
+        // MCP-1: кольцо изменений — последние события текстом `changes`.
+        if request.uri == changes::CHANGES_URI {
+            let since =
+                self.ws.changes().last_seq().saturating_sub(tools::changes::DEFAULT_LIMIT as u64);
+            let text = self.changes_out(since, tools::changes::DEFAULT_LIMIT).text;
+            return Ok(
+                ReadResourceResult::new(vec![ResourceContents::text(text, request.uri)]).into()
+            );
+        }
         let parsed = resources::parse(&request.uri);
         let pending = self.journal.as_ref().map(|j| {
             let (name, args) = resources::journal_entry(&request.uri, parsed.as_ref());

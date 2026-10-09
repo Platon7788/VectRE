@@ -64,7 +64,12 @@ fn corpus(name: &str) -> PathBuf {
 async fn journaled(ws: Workspace, caps: ClientCapabilities) -> (Live, Arc<Collect>) {
     let sink = Arc::new(Collect::default());
     let server = VectServer::new(Arc::new(ws)).with_journal(sink.clone());
-    let live = start_server(server, vect_mcp::HttpConfig { token: None, port: 0 }, caps).await;
+    let live = start_server(
+        server,
+        vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() },
+        caps,
+    )
+    .await;
     (live, sink)
 }
 

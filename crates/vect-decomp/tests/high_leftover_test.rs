@@ -182,8 +182,7 @@ fn xor_ecx_inc_loop_matches_ssa_ecx_and_both_leave() {
     }
 }
 
-/// Как `swapexps` Od: `rep stosb` — CBranch проверки rcx не последний в блоке.
-/// Latch `rcx -= 1` стоит после него; без fall-through High — OutOfFuel.
+/// REP guard and latch have separate blocks, joined by an explicit fall edge.
 #[test]
 fn rep_stosb_writes_rcx_latch_and_both_leave() {
     let ssa = build(64, |a| {
@@ -195,7 +194,7 @@ fn rep_stosb_writes_rcx_latch_and_both_leave() {
     });
     let high = from_ssa(&ssa);
     assert!(ecx_liveout_assign(&high), "dec rcx на latch оставляет Assign LiveOut");
-    assert!(cbranch_then_latch(&high), "CBranch витка не последний: latch после него");
+    assert!(cbranch_to_latch(&high), "REP guard must fall through to its latch block");
     agree_ecx_and_leave(&ssa, &high);
     for (i, st) in states().iter().take(STATES).enumerate() {
         let (s, h, ms, mh) = run_pair(&ssa, &high, st);
@@ -214,19 +213,17 @@ fn ecx_liveout_assign(high: &HighFunc) -> bool {
     })
 }
 
-fn cbranch_then_latch(high: &HighFunc) -> bool {
+fn cbranch_to_latch(high: &HighFunc) -> bool {
     high.blocks.iter().any(|b| {
-        let Some(i) = b.stmts.iter().position(|s| matches!(s, Stmt::Branch { cond: Some(_), .. }))
-        else {
+        let Some(Stmt::Branch { cond: Some(_), fall: Some(fall), .. }) = b.stmts.last() else {
             return false;
         };
-        i + 1 < b.stmts.len()
-            && b.stmts[i + 1..].iter().any(|s| match s {
+        high.block(*fall).is_some_and(|body| body.stmts.iter().any(|s| match s {
                 Stmt::Assign { dst, .. } => {
                     matches!(high.vars[dst.index()].origin, VarOrigin::LiveOut { slot } if slot == RCX.offset)
                 }
                 _ => false,
-            })
+            }))
     })
 }
 

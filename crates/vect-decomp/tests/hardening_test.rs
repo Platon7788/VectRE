@@ -107,21 +107,18 @@ fn a_hand_built_deep_tree_prints_a_stub_and_a_diagnostic() {
             let one = h.intern(ExprKind::Const { value: 1, size: 8 });
             e = h.intern(ExprKind::Op { code: OpCode::IntAdd, args: smallvec![e, one], size: 8 });
         }
-        let id = BlockId::after([]);
-        h.entry = Some(id);
-        h.blocks.push(HighBlock {
-            id,
-            start: 0x1000,
-            end: 0x1010,
-            succs: vec![],
-            preds: vec![],
-            stmts: vec![Stmt::Return { val: Some(e), addr: 0x1000 }],
-        });
+        // A pure C-expression fixture: no machine RET block/ABI binding.
         let mut st = Structured::empty();
         let root = st.intern(Region::Return { val: Some(e) });
         st.root = Some(root);
         let abi = Abi::for_bits(64);
-        emit_c(&h, &st, &Signature::bottom(&abi), 0x1000, 64, None)
+        let mut sig = Signature::bottom(&abi);
+        sig.ret = Some(vect_decomp::Return {
+            kind: vect_decomp::ValueKind::Int,
+            size: 8,
+            confidence: vect_decomp::Confidence::Confirmed,
+        });
+        emit_c(&h, &st, &sig, 0x1000, 64, None)
     });
     assert!(d.text.contains("за пределом печати"), "{}", &d.text[..d.text.len().min(400)]);
     assert!(
@@ -209,7 +206,13 @@ fn a_shared_subtree_dag_prints_within_the_node_cap() {
         let root = st.intern(Region::Return { val: Some(e) });
         st.root = Some(root);
         let abi = Abi::for_bits(64);
-        emit_c(&h, &st, &Signature::bottom(&abi), 0x1000, 64, None)
+        let mut sig = Signature::bottom(&abi);
+        sig.ret = Some(vect_decomp::Return {
+            kind: vect_decomp::ValueKind::Int,
+            size: 8,
+            confidence: vect_decomp::Confidence::Confirmed,
+        });
+        emit_c(&h, &st, &sig, 0x1000, 64, None)
     });
     assert!(d.text.len() < 8 << 20, "text {} bytes", d.text.len());
     assert!(!d.diagnostics.is_empty());

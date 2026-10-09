@@ -4,7 +4,7 @@
 //! меряется [`PhaseMeter`] — стена с вычетом пауз, CPU потоков, пик частных
 //! байт — и по окончании (завершена, ошибка, остановлена) становится
 //! [`PerfReport`]. У отчёта две печати: [`PerfReport::human_line`] на языке
-//! программы и [`PerfReport::machine_line`] — `perf v=1 key=value …` с
+//! программы и [`PerfReport::machine_line`] — `perf v=2 key=value …` с
 //! постоянными ключами и сборкой, чтобы сравнивать прогоны разных версий.
 //! Ключи и примеры — `docs/perf-log.md`.
 //!
@@ -22,6 +22,16 @@ mod meter;
 mod report;
 pub mod stamp;
 mod sys;
+#[cfg(test)]
+mod test_process;
+
+// Фича библиотеки не выбирает аллокатор хоста; libtest — отдельный хост,
+// поэтому его Vec должны использовать тот же Counting, что и heap_bytes.
+#[cfg(all(test, feature = "mimalloc-trial"))]
+#[global_allocator]
+static TEST_ALLOCATOR: trial_alloc::TrialAlloc = trial_alloc::TRIAL_ALLOC;
+#[cfg(feature = "mimalloc-trial")]
+pub mod trial_alloc;
 
 use std::collections::VecDeque;
 use std::path::Path;

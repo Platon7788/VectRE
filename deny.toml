@@ -58,11 +58,9 @@ skip = [
     # winit 0.30.13 (egui-winit 0.36): windows-sys 0.52 → windows-targets /
     # windows_x86_64_msvc 0.52; smol_str 0.2.
     { crate = "windows-sys@0.52.0", reason = "winit 0.30.13 (egui-winit 0.36)" },
-    { crate = "windows-targets@0.52.6", reason = "windows-sys 0.52/0.59 (winit, winreg)" },
-    { crate = "windows_x86_64_msvc@0.52.6", reason = "windows-targets 0.52 (winit, winreg)" },
+    { crate = "windows-targets@0.52.6", reason = "windows-sys 0.52 (winit)" },
+    { crate = "windows_x86_64_msvc@0.52.6", reason = "windows-targets 0.52 (winit)" },
     { crate = "smol_str@0.2.2", reason = "winit 0.30.13" },
-    # winreg 0.55 ← embed-resource 3 (сборочный скрипт vect-ui).
-    { crate = "windows-sys@0.59.0", reason = "winreg 0.55 via embed-resource 3" },
     # arboard 3.6 (egui-winit) и notify 8.2 (vect-ui).
     { crate = "windows-sys@0.60.2", reason = "arboard 3.6 (egui-winit), notify 8.2" },
     # rustc-hash 1 ← naga 30; hashbrown 0.16 ← gpu-allocator 0.28 (wgpu-hal);

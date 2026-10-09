@@ -46,6 +46,17 @@ thiserror.workspace          = true
 tracing.workspace            = true
 tracing-subscriber.workspace = true
 rand.workspace               = true
+# MCP-1: суффикс одноимённых образов (`Engine.dll~3f2a`) — хеш пути; хеш
+# секретов ключей агентов в `credentials.json`.
+sha2.workspace               = true
+# MCP-1: поток ответа сессии под учётом «в полёте» (`sessions.rs`).
+futures-core = "0.3"
+# MCP-1: мост `vectre-mcp --stdio` к GUI-хосту — HTTP к 127.0.0.1 (без TLS),
+# той же линии, что клиент тестов и `rmcp`.
+reqwest = { version = "0.13", default-features = false }
+# MCP-1: уведомления ФС о `.vectre` — штамп файла не читается на каждый
+# вызов (`workspace/headless/stamp_watch.rs`); та же линия, что у GUI.
+notify.workspace = true
 
 # Коммит сборки в отчёт (`vect_perf::stamp`); без замера Win32.
 [build-dependencies]
@@ -60,8 +71,12 @@ test-hooks = []
 # сценарии зеркала (`testkit::scenarios`) — для тестов vect-mcp и vect-ui
 # (MG-3, `gui_mirror_test`).
 testkit = []
+# MCP-1 (остаток 7e): пробный `mimalloc` в замере `headless_load`
+# (`vect_perf::trial_alloc`); `vectre-mcp` пользователя его не видит.
+mimalloc-trial = ["vect-perf/mimalloc-trial"]
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 vect-mcp = { path = ".", features = ["test-hooks", "testkit"] }
 # Подложить в `.vectre` запись, какую UI не пишет (сетевой путь) — security-тест.
 redb.workspace = true

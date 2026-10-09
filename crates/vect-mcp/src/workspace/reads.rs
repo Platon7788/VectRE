@@ -39,9 +39,21 @@ tokio::task_local! {
 }
 
 /// Исполнить будущее вызова инструмента `tool`: чтения внутри назовут его
-/// сторожу памяти ([`root_of`]).
+/// сторожу памяти (`root_of`).
 pub async fn with_tool<F: std::future::Future>(tool: String, f: F) -> F::Output {
     TOOL.scope(tool, f).await
+}
+
+/// MCP-1 (остаток 7c): инструменты, чьё чтение — одна функция или
+/// страница уже посчитанного списка; в GUI-хосте — класс
+/// [`super::AgentPriority::Quick`].
+pub const QUICK_TOOLS: &[&str] =
+    &["disasm", "xrefs", "functions", "function", "bytes", "sections", "entry", "images"];
+
+/// Идёт ли на этой задаче вызов короткого инструмента ([`QUICK_TOOLS`]).
+#[must_use]
+pub fn is_quick_tool() -> bool {
+    TOOL.try_with(|t| QUICK_TOOLS.contains(&t.as_str())).unwrap_or(false)
 }
 
 /// Корень чтения образа `image` для сторожа памяти: `mcp <инструмент> in

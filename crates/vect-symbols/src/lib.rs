@@ -23,7 +23,11 @@ use pdb2::{
     FallibleIterator, MachineType, PDB, PrimitiveKind, SymbolData, TypeData, TypeFinder, TypeIndex,
 };
 
+mod function_symbols;
+mod identity;
 mod tpi;
+pub use function_symbols::pdb_function_symbols;
+pub use identity::{PdbIdentity, pdb_identity};
 pub use tpi::{TpiField, TpiGraph, TpiRec, pdb_tpi};
 
 /// Функция, как её описывает PDB.

@@ -5,8 +5,10 @@ use vect_disasm::{Disassembler, Flow, Insn};
 use vect_ir::{BlockId, Cfg, CfgBuilder, ImageHashMap, ImageHashSet};
 
 use crate::CodeSource;
-use crate::discovery::{Bounds, Owner, is_image_base, jump_table, rva_table};
+use crate::discovery::{Bounds, Owner, is_image_base, jump_table, rva_table, table_entries};
 use crate::noreturn::{AllReturn, CallExits};
+mod table_range;
+use table_range::{CachedTargets, TableCache};
 
 /// Восстановить CFG функции, начинающейся в `entry`, рекурсивным спуском.
 ///
@@ -44,7 +46,7 @@ pub fn recover_cfg(
 /// [`recover_cfg`] с моделью вызовов, которые не возвращаются: блок
 /// кончается на таком вызове, дуги на следующую инструкцию нет, и байты за
 /// ним спуск из этого вызова не читает — это набивка, данные или соседняя
-/// функция (см. [`crate::noreturn`]). Достижимы они только чужой дугой.
+/// функция (см. `crate::noreturn`). Достижимы они только чужой дугой.
 pub fn recover_cfg_with(
     code: &dyn CodeSource,
     dis: &Disassembler,
@@ -61,7 +63,7 @@ pub fn recover_cfg_with(
 const STOP_CHECK_EVERY: usize = 4096;
 
 /// [`recover_cfg`], которое можно прервать: `stop` опрашивается каждые
-/// [`STOP_CHECK_EVERY`] декодированных инструкций, `true` — `None`, графа
+/// `STOP_CHECK_EVERY` декодированных инструкций, `true` — `None`, графа
 /// нет. Для обнаружения функций (UI-C-14): отмена не ждёт конца обхода
 /// одной огромной функции; для запроса `cfg` базы (RV-C 7) — отмена
 /// задания не ждёт спуска по функции в миллионы инструкций.
@@ -108,7 +110,7 @@ pub(crate) fn recover_cfg_and_insns(
     let mut image_base: Option<u64> = None;
     // Слоты таблицы на косвенный переход: `(jmp, инструкций в его блоке,
     // база) → цели`. Пересчёт — только когда что-то из ключа изменилось.
-    let mut tables: ImageHashMap<u64, (usize, Option<u64>, Vec<u64>)> = ImageHashMap::default();
+    let mut tables = TableCache::default();
 
     let mut queue = vec![entry];
     let mut seen: ImageHashSet<u64> = ImageHashSet::default();
@@ -348,7 +350,7 @@ fn ends_in_noreturn_call(insn: &Insn, exits: &dyn CallExits) -> bool {
 /// обходом всех инструкций функции.
 #[allow(clippy::too_many_arguments)]
 fn cached_table_targets<'t>(
-    tables: &'t mut ImageHashMap<u64, (usize, Option<u64>, Vec<u64>)>,
+    tables: &'t mut TableCache,
     code: &dyn CodeSource,
     dis: &Disassembler,
     insns: &BTreeMap<u64, Insn>,
@@ -359,14 +361,19 @@ fn cached_table_targets<'t>(
     jmp_addr: u64,
 ) -> &'t [u64] {
     let in_block = insns.range(block_start..=jmp_addr).count();
-    let fresh =
-        tables.get(&jmp_addr).is_some_and(|&(n, base, _)| n == in_block && base == image_base);
+    // A newly decoded branch can bypass a guard outside this block.
+    let guard_generation = table_range::guard(code, dis, insns, jmp_addr).map(|_| insns.len());
+    let fresh = tables.get(&jmp_addr).is_some_and(|cached| {
+        cached.in_block == in_block
+            && cached.image_base == image_base
+            && cached.guard_generation == guard_generation
+    });
     if !fresh {
         let targets =
             table_targets(code, dis, insns, image_base, entry, limit, block_start, jmp_addr);
-        tables.insert(jmp_addr, (in_block, image_base, targets));
+        tables.insert(jmp_addr, CachedTargets { in_block, image_base, guard_generation, targets });
     }
-    &tables[&jmp_addr].2
+    &tables[&jmp_addr].targets
 }
 
 /// Слоты таблицы этого `IndirectJump`: `mem_ref` / `indexed_disp` инструкций
@@ -391,7 +398,16 @@ fn table_targets(
         if let Some(mem) = insn.mem_ref
             && code.is_executable(mem)
         {
-            out.extend(jump_table(code, dis, ptr, mem, &owner));
+            let slots = table_range::guarded_slots(code, dis, insns, entry, jmp_addr, mem);
+            if let Some(slots) = slots {
+                out.extend(
+                    table_entries(code, ptr, mem, |v| v)
+                        .take(slots)
+                        .take_while(|&v| owner.owns_block(code, dis, v)),
+                );
+            } else {
+                out.extend(jump_table(code, dis, ptr, mem, &owner));
+            }
         }
     }
     if let Some(base) = image_base {

@@ -178,6 +178,7 @@ fn reason(o: Outcome, lang: Lang) -> &'static str {
 fn source_name(k: SourceKey, lang: Lang) -> &'static str {
     match (k, lang) {
         (SourceKey::Pdata, _) => ".pdata",
+        (SourceKey::Pdb, _) => "PDB",
         (SourceKey::Exports, Lang::En) => "exports",
         (SourceKey::Exports, Lang::Ru) => "экспорты",
         (SourceKey::Entry, Lang::En) => "entry",

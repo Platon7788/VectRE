@@ -103,7 +103,7 @@ const NORETURN_IMPORTS: &[&str] = &[
     "terminate",
 ];
 
-/// Импорт `name` не возвращается: он в [`NORETURN_IMPORTS`] или это
+/// Импорт `name` не возвращается: он в `NORETURN_IMPORTS` или это
 /// `std::_X…` из `msvcp` (`?_Xlength_error@std@@YAXPEBD@Z`,
 /// `?_Xbad_alloc@std@@YAXXZ`, …) — все объявлены `[[noreturn]]` и только
 /// бросают.
@@ -410,7 +410,7 @@ pub fn solve_noreturn(functions: &[SummaryOf<'_>]) -> Vec<u64> {
 const SOLVE_STOP_EVERY: usize = 4096;
 
 /// [`solve_noreturn`], которое можно прервать (RV-C 7): `stop`
-/// опрашивается раз в [`SOLVE_STOP_EVERY`] шагов; `true` — `None`, ответа
+/// опрашивается раз в `SOLVE_STOP_EVERY` шагов; `true` — `None`, ответа
 /// нет. Недосчитанная точка — не ответ: у наименьшей точки «возвращается»
 /// все, до кого волна не дошла, числились бы `noreturn`.
 pub fn solve_noreturn_until(

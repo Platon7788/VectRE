@@ -118,12 +118,15 @@ fn a_rename_reaches_the_callers_c_graph_names_map_and_xrefs() {
     assert_eq!(after.func, before.func, "the same function: the camera is kept");
     assert_ne!(after, before, "the graph is rebuilt from the reprint");
 
+    app.request_xrefs(1, base + caller);
+    let request_id = app.xrefs_requested[&(1, base + caller)];
     app.handle_msg(Msg::Xrefs {
         image_id: 1,
         addr: base + caller,
         to: Vec::new(),
         from: Vec::new(),
         names_version: asked_with,
+        request_id,
     });
     assert!(
         app.xrefs.get(&1).is_none_or(|m| !m.contains_key(&(base + caller))),
@@ -135,6 +138,7 @@ fn a_rename_reaches_the_callers_c_graph_names_map_and_xrefs() {
         to: Vec::new(),
         from: Vec::new(),
         names_version: app.view.names_version(1),
+        request_id,
     });
     assert!(app.xrefs[&1].contains_key(&(base + caller)));
 }
@@ -317,7 +321,7 @@ fn xrefs_wait_for_the_final_function_list() {
     assert_eq!(app.view.status(), Some(crate::view::ViewStatus::XrefsWaitDiscovery));
     app.view.set_functions(id, six_rows(), None);
     app.request_xrefs(id, 0x1400_1000);
-    assert!(app.xrefs_requested.contains(&(id, 0x1400_1000)));
+    assert!(app.xrefs_requested.contains_key(&(id, 0x1400_1000)));
 }
 
 #[test]
@@ -338,7 +342,8 @@ fn rename_flow_begins_on_the_current_function_and_commits_the_new_name() {
         }],
     );
     app.ensure_doc(crate::SCRATCH_IMAGE_ID);
-    app.on_listing_chunk(crate::SCRATCH_IMAGE_ID, 0x1400_1000, 0, vec![], vec![]);
+    let generation = app.docs[&crate::SCRATCH_IMAGE_ID].generation();
+    app.on_listing_chunk(crate::SCRATCH_IMAGE_ID, 0x1400_1000, generation, vec![], vec![]);
     assert!(app.docs[&crate::SCRATCH_IMAGE_ID].has_chunk(0x1400_1000));
 
     assert!(app.rename.is_none());

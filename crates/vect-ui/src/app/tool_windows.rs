@@ -81,6 +81,9 @@ impl App {
             status: self.agent.status(),
             show_token: self.agent.show_token,
             restart: false,
+            connect: std::mem::take(&mut self.agent.connect),
+            credentials: self.agent.credentials.clone(),
+            discovery: self.agent.discovery.clone(),
         };
         tool_window("vect_settings_window_v1", title, ICON_SETTINGS, &mut self.settings_open, spec)
             .show(&ctx, |ui| {
@@ -93,6 +96,7 @@ impl App {
                 );
             });
         self.agent.show_token = mcp.show_token;
+        self.agent.connect = mcp.connect;
         if mcp.restart {
             self.agent.request_restart();
         }
@@ -123,11 +127,14 @@ impl App {
             _ => None,
         };
         let mut changed = false;
+        let undo: Option<String>;
         {
             let mut mcp = crate::console_mcp::McpChannel {
                 journal: &self.agent.journal,
                 host,
                 settings: &mut self.settings.mcp,
+                sessions: host.map(|_| self.agent.sessions.snapshot()),
+                undo_agent: None,
             };
             let state = &mut self.console_state;
             tool_window(
@@ -140,6 +147,11 @@ impl App {
             .show(&ctx, |ui| {
                 changed = crate::console::show(ui, tokens, state, locale, Some(&mut mcp));
             });
+            undo = mcp.undo_agent.take();
+        }
+        // MCP-1: «Отменить всё агента» — писателю проекта.
+        if let Some(agent) = undo {
+            self.undo_agent(vect_project::origin::agent(&agent), None);
         }
         if !self.console_open {
             self.agent.journal.wake_on_record(false);
@@ -248,7 +260,8 @@ impl App {
     /// подсветка её адресов в листинге (как до H7); `N` — переименование,
     /// `;` — комментарий инструкции строки (пути листинга); переход по
     /// имени не своей функции — к ней; `X` — перекрёстки; `Ctrl+F` — поиск.
-    pub(crate) fn on_c_frame(&mut self, image_id: u64, ev: egui_listing::ListingEvents) {
+    pub(crate) fn on_c_frame(&mut self, image_id: u64, mut ev: egui_listing::ListingEvents) {
+        self.consume_listing_recovery(image_id, super::listing_recovery::RecoveryPane::C, &mut ev);
         if let Some(index) = ev.clicked {
             let line = u32::try_from(index).unwrap_or(u32::MAX).saturating_add(1);
             if !self.view.click_import_in_c_line(line) {
@@ -261,7 +274,7 @@ impl App {
         if let Some(c) = ev.comment_edited
             && let Some(addr) = c.address
         {
-            let _ = self.apply_comment(image_id, addr, &c.text, false);
+            let _ = self.apply_comment(image_id, addr, &c.text, false, vect_project::origin::HUMAN);
         }
         if let Some(t) = ev.follow_failed {
             self.follow_from_c(image_id, crate::listing_pane::link_addr(t));
@@ -430,7 +443,10 @@ impl App {
                     // и соседей (снимок, RV-H H3). Раньше `Graph::new()`
                     // строился каждый кадр — вместе с `fit_on_change=true`
                     // затирал зум пользователя мгновенно.
-                    let key = GraphKey::new(row.addr, (names_version, snap.names_version));
+                    let key = GraphKey::new(
+                        row.addr,
+                        (names_version, snap.names_version, snap.seq, &name),
+                    );
                     if cache.as_ref().map(|(k, _)| *k) != Some(key) {
                         let g = crate::graph::xref_flow_graph(
                             &name,
@@ -439,6 +455,12 @@ impl App {
                             &snap.xrefs_to,
                         );
                         let same_function = cache.as_ref().is_some_and(|(k, _)| k.func == key.func);
+                        crate::graph::refresh_identity(
+                            cache.as_ref().map(|(_, g)| g),
+                            &g,
+                            state,
+                            same_function,
+                        );
                         *cache = Some((key, g));
                         if !same_function {
                             state.fit_all();

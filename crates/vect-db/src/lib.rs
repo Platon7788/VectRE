@@ -57,7 +57,7 @@
 //!
 //! Стадия B2 (задача 6) добавила [`high`] — VIR-High функции: `build_high`
 //! из SSA, кадра и сигнатур, затем `simplify` (egg) и `vect_deobf::deobf` в
-//! [`Budget::deterministic(Default)`]. Запрос **не цикличный**: он читает
+//! `Budget::deterministic(Default)`. Запрос **не цикличный**: он читает
 //! [`signature`] (цикличный) и сигнатуры прямых вызываемых, но `high`
 //! вызываемых не спрашивает. Отказ лифтера или построителя SSA —
 //! `HighFunc::empty()` с `Refusal`, как у [`frame`]. Оракул 2′
@@ -138,6 +138,7 @@ mod name_forms;
 mod names_query;
 pub mod oracle;
 mod pages;
+mod pdb_query;
 mod perf_facts;
 mod plausibility;
 pub mod queries;
@@ -193,6 +194,10 @@ pub use names_query::{
     pdb_names, plain_function_name, plain_function_names, rdex_names,
 };
 pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, patch};
+pub use pdb_query::{
+    PdbStatus, open_path_with_sidecar, pdb_function_symbols, pdb_status, sidecar_pdb_for_image,
+    validate_pdb,
+};
 pub use perf_facts::{FunctionSource, discovery_sources, function_sources, open_stats};
 pub use plausibility::{
     MID_MIN, RARE_MIN, RegionEvidence, RegionPolicy, RegionVerdict, excluded_region,

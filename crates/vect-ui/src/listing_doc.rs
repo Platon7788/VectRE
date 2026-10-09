@@ -20,12 +20,23 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use egui_listing::{ArrowKind, JumpArrow, Line, LineBuilder, LineKind};
 
 #[cfg(test)]
 use index::estimated_lines;
 use index::{AVG_INSN_LEN, CALIBRATE_MAX_BYTES, DATA_BYTES_PER_LINE, build_index};
+
+// Поколение обозначает incarnation документа, а не локальный счетчик:
+// закрытие/повторное открытие того же image/key не принимает старый ответ.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_generation(counter: &AtomicU64) -> u64 {
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1))
+        .expect("listing document generation exhausted")
+}
 
 /// Размер чанка в байтах адресного пространства.
 pub const CHUNK: u64 = 4096;
@@ -162,7 +173,7 @@ pub struct ListingDoc {
     /// или сбросом документа.
     failed: BTreeMap<u64, Line>,
     version: u64,
-    /// UI-V-3 (аудит 2026-09-23): растёт на каждый [`Self::clear_chunks`].
+    /// Процессное поколение: новое значение при создании и clear_chunks.
     /// Чанк, запрошенный до сброса (со старыми именами), приходит после
     /// него — по поколению его отличают и не вставляют.
     generation: u64,
@@ -219,7 +230,7 @@ impl ListingDoc {
             pending,
             failed: BTreeMap::new(),
             version: 1,
-            generation: 0,
+            generation: allocate_generation(&NEXT_GENERATION),
             arrows_cache: std::cell::RefCell::new(None),
             #[cfg(test)]
             recounts: 0,
@@ -312,7 +323,7 @@ impl ListingDoc {
     /// и «память» о числе строк каждого чанка, и калибровку средней длины
     /// инструкции: свежий пересчёт начинается с чистого AVG.
     pub fn clear_chunks(&mut self) {
-        self.generation += 1;
+        self.generation = allocate_generation(&NEXT_GENERATION);
         self.chunks.clear();
         self.lru.clear();
         self.cached_lines = 0;
@@ -442,8 +453,9 @@ impl ListingDoc {
         }
     }
 
-    /// Поколение документа: растёт на каждый сброс чанков. Запрос чанка
-    /// несёт его, ответ с другим поколением устарел.
+    /// Поколение документа: уникально для new/clear_chunks в этом процессе.
+    /// Запрос несёт его; ответ другого incarnation устарел. При исчерпании
+    /// счетчика создание/сброс явно паникует, значения не переиспользуются.
     pub fn generation(&self) -> u64 {
         self.generation
     }

@@ -44,6 +44,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "callers",
             "census",
             "cfg",
+            "changes",
             "close",
             "decompile",
             "deobf",
@@ -70,6 +71,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "rename",
             "search",
             "sections",
+            "server_info",
             "set_comment",
             "signature",
             "ssa",
@@ -77,6 +79,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "strings",
             "structure",
             "types",
+            "undo_origin",
             "vir",
             "xrefs",
         ]
@@ -106,7 +109,8 @@ async fn open_images_close_round_trip() {
 
     let opened = call(&live, "open", serde_json::json!({ "path": path })).await;
     let o = opened.structured_content.clone().unwrap();
-    assert_eq!(o["image"], "img1");
+    // MCP-1: идентификатор — имя файла.
+    assert_eq!(o["image"], "notepad.exe");
     assert_eq!(o["path"], path);
     assert_eq!(o["bits"], 64);
     assert!(o["base"].as_u64().unwrap() > 0);
@@ -114,29 +118,37 @@ async fn open_images_close_round_trip() {
     let sections = o["sections"].as_array().unwrap();
     assert!(sections.iter().any(|s| s["name"] == ".text" && s["executable"] == true));
     let text = text(&opened);
-    assert!(text.starts_with(&format!("img1: {path}: 64-bit, base ")), "{text}");
+    assert!(text.starts_with(&format!("notepad.exe: {path}: 64-bit, base ")), "{text}");
     assert!(text.ends_with(&format!("{} sections", sections.len())), "{text}");
 
     // Тот же путь — тот же идентификатор.
-    assert_eq!(open(&live, path).await, "img1");
+    assert_eq!(open(&live, path).await, "notepad.exe");
 
     let listed = call(&live, "images", serde_json::json!({})).await;
-    assert_eq!(common::text(&listed), format!("img1: {path}: 64-bit, 0 patches\n"));
+    assert_eq!(common::text(&listed), format!("notepad.exe: {path}: 64-bit, 0 patches\n"));
     let l = listed.structured_content.unwrap();
-    assert_eq!(l["images"][0]["image"], "img1");
+    assert_eq!(l["images"][0]["image"], "notepad.exe");
     assert_eq!(l["images"][0]["patches"], 0);
 
+    // Старое `img1` — псевдоним того же образа; ответ — имя и путь.
     let closed = call(&live, "close", serde_json::json!({ "image": "img1" })).await;
-    assert_eq!(common::text(&closed), "closed img1");
-    assert_eq!(closed.structured_content.unwrap(), serde_json::json!({ "image": "img1" }));
+    assert_eq!(common::text(&closed), format!("closed notepad.exe: {path}"));
+    assert_eq!(
+        closed.structured_content.unwrap(),
+        serde_json::json!({ "image": "notepad.exe", "path": path })
+    );
 
     let again = try_call(&live, "close", serde_json::json!({ "image": "img1" })).await;
     assert_eq!(invalid_params(again.unwrap_err()), "no such image: img1");
     let gone = try_call(&live, "functions", serde_json::json!({ "image": "img1" })).await;
     assert_eq!(invalid_params(gone.unwrap_err()), "no such image: img1");
 
-    // Заново открытый — под новым номером, сервер жив.
-    assert_eq!(open(&live, path).await, "img2");
+    // Заново открытый — то же имя (номер-псевдоним новый), сервер жив.
+    assert_eq!(open(&live, path).await, "notepad.exe");
+    let gone = try_call(&live, "entry", serde_json::json!({ "image": "img1" })).await;
+    assert_eq!(invalid_params(gone.unwrap_err()), "no such image: img1");
+    call(&live, "entry", serde_json::json!({ "image": "img2" })).await;
+    call(&live, "entry", serde_json::json!({ "image": path.to_uppercase() })).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -572,10 +584,20 @@ async fn resources_list_the_images_and_read_what_the_tools_print() {
             "vectre://{image}/ssa/{addr}"
         ]
     );
-    assert!(live.client.list_all_resources().await.unwrap().is_empty());
+    // MCP-1: кольцо изменений — ресурс всегда (на него подписываются).
+    let only_changes: Vec<String> =
+        live.client.list_all_resources().await.unwrap().iter().map(|r| r.uri.clone()).collect();
+    assert_eq!(only_changes, [vect_mcp::changes::CHANGES_URI]);
 
     let image = open(&live, path).await;
-    let resources = live.client.list_all_resources().await.unwrap();
+    let resources: Vec<_> = live
+        .client
+        .list_all_resources()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.uri != vect_mcp::changes::CHANGES_URI)
+        .collect();
     assert_eq!(resources.len(), 1);
     assert_eq!(resources[0].uri, format!("vectre://{image}"));
     assert_eq!(resources[0].name, path);
@@ -787,7 +809,7 @@ async fn answers_carry_their_timing_reports_and_perf_lists_them() {
     assert_eq!(open.len(), 1, "{open:?}");
     assert_eq!(open[0].0, "open");
     assert!(
-        open[0].1.starts_with("perf v=1 phase=open image=notepad.exe sha=- outcome=completed ")
+        open[0].1.starts_with("perf v=2 phase=open image=notepad.exe sha=- outcome=completed ")
     );
     assert!(open[0].1.contains(" kind=pe bits=64 "), "{}", open[0].1);
     let image = opened.structured_content.unwrap()["image"].as_str().unwrap().to_owned();

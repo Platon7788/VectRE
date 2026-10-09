@@ -11,9 +11,12 @@ use vect_types::{Field, Type, TypeStore};
 
 use crate::high::{AliasClass, ExprId, ExprKind, HighFunc, Stmt, TypeHint, VarId, VarOrigin};
 
+mod copy_identity;
+mod frame_identity;
+
 /// Типы агрегатов по Load/Store High. PDB сюда не входит.
 pub fn infer(high: &HighFunc) -> TypeStore {
-    let aliases = param_aliases(high);
+    let aliases = param_hints(high);
     let mut fields: BTreeMap<usize, BTreeMap<u32, u16>> = BTreeMap::new();
     let mut ptr_size: BTreeMap<usize, u16> = BTreeMap::new();
 
@@ -81,27 +84,140 @@ fn record(
 pub(crate) struct ParamAliases {
     by_var: HashMap<VarId, usize>,
     by_frame: HashMap<i64, usize>,
+    frame_width: HashMap<i64, u16>,
+    /// Weak shape evidence may choose a checked cast of the current base,
+    /// but is never consulted by identity queries.
+    hints: Option<Box<ParamAliases>>,
 }
 
 impl ParamAliases {
-    pub(crate) fn of(&self, high: &HighFunc, var: VarId) -> Option<usize> {
-        if let Some(&i) = self.by_var.get(&var) {
-            return Some(i);
-        }
-        match high.vars.get(var.index()).map(|v| v.origin) {
-            Some(VarOrigin::Param { index }) => Some(index),
-            Some(VarOrigin::Frame { offset }) => self.of_frame(offset),
-            _ => None,
-        }
+    pub(crate) fn of(&self, _high: &HighFunc, var: VarId) -> Option<usize> {
+        self.by_var.get(&var).copied()
     }
 
     pub(crate) fn of_frame(&self, offset: i64) -> Option<usize> {
         self.by_frame.get(&offset).copied()
     }
+
+    fn frame_at(&self, offset: i64, size: u16) -> Option<usize> {
+        if self.frame_width.get(&offset).is_some_and(|&width| width != size) {
+            return None;
+        }
+        self.of_frame(offset)
+    }
 }
 
-/// Копии параметра-указателя: сам `Param` и `Assign` dst ← этот параметр.
+/// Address identity for C rewrites. Only immutable, width-preserving copies
+/// qualify. A stack home additionally requires entry initialization before
+/// every read and exclusion of overlapping or unknown writes.
 pub(crate) fn param_aliases(high: &HighFunc) -> ParamAliases {
+    let initialized = copy_identity::entry_definitions(high);
+    let mut defs: HashMap<VarId, Vec<Option<VarId>>> = HashMap::new();
+    for b in &high.blocks {
+        for stmt in &b.stmts {
+            match stmt {
+                Stmt::Assign { dst, src, .. } => {
+                    let src = expr_param_var(high, *src).filter(|&v| {
+                        hint_size(high.vars[v.index()].hint)
+                            == hint_size(high.vars[dst.index()].hint)
+                    });
+                    defs.entry(*dst).or_default().push(src);
+                }
+                Stmt::Call { ret: Some(dst), .. } => {
+                    defs.entry(*dst).or_default().push(None);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut by_var: HashMap<VarId, usize> = high
+        .vars
+        .iter()
+        .filter_map(|v| {
+            let VarOrigin::Param { index } = v.origin else { return None };
+            let unchanged = defs.get(&v.id).is_none_or(|ds| ds.iter().all(|&s| s == Some(v.id)));
+            unchanged.then_some((v.id, index))
+        })
+        .collect();
+    let mut copies: Vec<(VarId, VarId)> = defs
+        .iter()
+        .filter_map(|(&dst, sources)| {
+            if sources.len() != 1
+                || !initialized.contains(&dst)
+                || high.phi.get(dst.index()).copied().unwrap_or(false)
+                || matches!(high.vars[dst.index()].origin, VarOrigin::Param { .. })
+            {
+                return None;
+            }
+            Some((dst, sources[0]?))
+        })
+        .collect();
+    copies.sort_by_key(|(dst, _)| dst.index());
+    // A worklist over copy dependencies avoids quadratic rescanning of chains.
+    let mut users: HashMap<VarId, Vec<VarId>> = HashMap::new();
+    for (dst, src) in copies {
+        if !by_var.contains_key(&dst) {
+            users.entry(src).or_default().push(dst);
+        }
+    }
+    let mut work: Vec<VarId> = by_var.keys().copied().collect();
+    propagate(&mut by_var, &mut users, &mut work);
+    let mut aliases = ParamAliases { by_var, ..ParamAliases::default() };
+    let frames = frame_identity::prove(high, &aliases);
+    for (&offset, &(index, width)) in &frames {
+        aliases.by_frame.insert(offset, index);
+        aliases.frame_width.insert(offset, width);
+    }
+    for v in &high.vars {
+        if let VarOrigin::Frame { offset } = v.origin
+            && let Some(index) = aliases.frame_at(offset, hint_size(v.hint))
+            && aliases.by_var.insert(v.id, index).is_none()
+        {
+            work.push(v.id);
+        }
+    }
+    for b in &high.blocks {
+        for stmt in &b.stmts {
+            if let Stmt::Assign { dst, src, .. } = stmt
+                && defs.get(dst).is_some_and(|ds| ds.len() == 1)
+                && initialized.contains(dst)
+                && !high.phi.get(dst.index()).copied().unwrap_or(false)
+                && !matches!(high.vars[dst.index()].origin, VarOrigin::Param { .. })
+                && let Some((offset, width)) = frame_identity::load(high, *src)
+                && width == hint_size(high.vars[dst.index()].hint)
+                && let Some(index) = aliases.frame_at(offset, width)
+                && aliases.by_var.insert(*dst, index).is_none()
+            {
+                work.push(*dst);
+            }
+        }
+    }
+    propagate(&mut aliases.by_var, &mut users, &mut work);
+    aliases.hints = Some(Box::new(param_hints(high)));
+    aliases
+}
+
+fn propagate(
+    by_var: &mut HashMap<VarId, usize>,
+    users: &mut HashMap<VarId, Vec<VarId>>,
+    work: &mut Vec<VarId>,
+) {
+    while let Some(src) = work.pop() {
+        let index = by_var[&src];
+        if let Some(dsts) = users.remove(&src) {
+            for dst in dsts {
+                if by_var.insert(dst, index).is_none() {
+                    work.push(dst);
+                }
+            }
+        }
+    }
+}
+
+/// Structural hints for aggregate discovery, never proof for address rewrites.
+/// Home-slot and field-shape evidence may improve names while addresses in C
+/// continue to use the current value through `param_aliases`.
+pub(crate) fn param_hints(high: &HighFunc) -> ParamAliases {
     let mut m = HashMap::new();
     for v in &high.vars {
         if let VarOrigin::Param { index } = v.origin {
@@ -128,9 +244,16 @@ pub(crate) fn param_aliases(high: &HighFunc) -> ParamAliases {
     assigns.retain(|(_, v)| can_alias.contains(v));
     let mut poison = HashSet::new();
     let mut changed = true;
+    // Shape evidence is optional. Reverse chains must not turn naming into
+    // quadratic unbounded work; exhausted hints leave current/raw addresses.
+    let mut remaining = 200_000usize;
     while changed {
         changed = false;
         for (dst, src) in &assigns {
+            if remaining == 0 {
+                return ParamAliases::default();
+            }
+            remaining -= 1;
             if poison.contains(dst) {
                 continue;
             }
@@ -212,7 +335,7 @@ pub(crate) fn param_aliases(high: &HighFunc) -> ParamAliases {
             }
         }
     }
-    ParamAliases { by_var: m, by_frame }
+    ParamAliases { by_var: m, by_frame, ..ParamAliases::default() }
 }
 
 fn home_index(offset: i64, ptr: u16) -> Option<usize> {
@@ -236,7 +359,7 @@ fn expr_param_var(high: &HighFunc, e: ExprId) -> Option<VarId> {
                 code: OpCode::Copy | OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt,
                 args,
                 ..
-            } if !args.is_empty() => args[0],
+            } if preserves_width(high, e, args) => args[0],
             _ => return None,
         };
     }
@@ -272,28 +395,55 @@ pub(crate) fn peel_param(
     e: ExprId,
     aliases: &ParamAliases,
 ) -> Option<(usize, u32)> {
+    peel_base(high, e, aliases).map(|(index, offset, _)| (index, offset))
+}
+
+/// A proven identity may use the parameter name. Shape evidence can only cast
+/// the current base expression, retaining every address bit and mutable read.
+pub(crate) fn typed_base(
+    high: &HighFunc,
+    e: ExprId,
+    aliases: &ParamAliases,
+) -> Option<(usize, u32, Option<ExprId>)> {
+    if let Some((index, offset)) = peel_param(high, e, aliases) {
+        return Some((index, offset, None));
+    }
+    let (index, offset, base) = peel_base(high, e, aliases.hints.as_deref()?)?;
+    Some((index, offset, Some(base)))
+}
+
+fn peel_base(high: &HighFunc, e: ExprId, aliases: &ParamAliases) -> Option<(usize, u32, ExprId)> {
     let mut e = e;
     let mut acc = 0i64;
     for _ in 0..MAX_CHAIN {
         e = match high.expr(e) {
-            ExprKind::Var(v) => return Some((aliases.of(high, *v)?, u32::try_from(acc).ok()?)),
-            ExprKind::Load { class: AliasClass::Frame { offset }, .. } => {
-                return Some((aliases.of_frame(*offset)?, u32::try_from(acc).ok()?));
+            ExprKind::Var(v) => return Some((aliases.of(high, *v)?, u32::try_from(acc).ok()?, e)),
+            ExprKind::Load { class: AliasClass::Frame { offset }, size, .. } => {
+                return Some((aliases.frame_at(*offset, *size)?, u32::try_from(acc).ok()?, e));
             }
-            ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
+            ExprKind::Op { code: OpCode::IntAdd, args, size } if args.len() == 2 => {
                 match (signed_const(high, args[0]), signed_const(high, args[1])) {
                     (Some(c), None) => {
                         acc = acc.checked_add(c)?;
+                        if expr_width(high, args[1]) != *size {
+                            return None;
+                        }
                         args[1]
                     }
                     (None, Some(c)) => {
                         acc = acc.checked_add(c)?;
+                        if expr_width(high, args[0]) != *size {
+                            return None;
+                        }
                         args[0]
                     }
                     _ => return None,
                 }
             }
-            ExprKind::Op { code: OpCode::IntSub, args, .. } if args.len() == 2 => {
+            ExprKind::Op { code: OpCode::IntSub, args, size } if args.len() == 2 => {
+                if expr_width(high, args[0]) != *size {
+                    return None;
+                }
                 acc = acc.checked_sub(signed_const(high, args[1])?)?;
                 args[0]
             }
@@ -301,7 +451,7 @@ pub(crate) fn peel_param(
                 code: OpCode::Copy | OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt,
                 args,
                 ..
-            } if !args.is_empty() => args[0],
+            } if preserves_width(high, e, args) => args[0],
             _ => return None,
         };
     }
@@ -329,3 +479,26 @@ fn hint_size(hint: TypeHint) -> u16 {
         | TypeHint::Unknown { size } => size,
     }
 }
+
+fn expr_width(high: &HighFunc, e: ExprId) -> u16 {
+    match high.expr(e) {
+        ExprKind::Var(v) => hint_size(high.vars[v.index()].hint),
+        ExprKind::Const { size, .. } | ExprKind::Load { size, .. } | ExprKind::Op { size, .. } => {
+            *size
+        }
+    }
+}
+
+fn preserves_width(high: &HighFunc, e: ExprId, args: &[ExprId]) -> bool {
+    let Some(&src) = args.first() else { return false };
+    if expr_width(high, e) != expr_width(high, src) {
+        return false;
+    }
+    !matches!(high.expr(e), ExprKind::Op { code: OpCode::SubPiece, .. })
+        || args
+            .get(1)
+            .is_some_and(|&offset| matches!(high.expr(offset), ExprKind::Const { value: 0, .. }))
+}
+
+#[cfg(test)]
+mod tests;

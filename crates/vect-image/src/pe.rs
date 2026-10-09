@@ -115,7 +115,7 @@ pub struct Image {
     imports: Vec<crate::imports::Import>,
     diagnostics: Vec<String>,
     /// Метаданные писателя дампа (`CommentStreamA/W`, `MiscInfoStream`).
-    /// Заполняется в [`open_minidump_path`]; для PE — [`None`], и UI
+    /// Заполняется в `open_minidump_path`; для PE — [`None`], и UI
     /// пропускает соответствующие строки баннера.
     dump_meta: Option<crate::minidump::DumpMeta>,
     /// Директории PE, прочитанные в `open_pe` один раз (IMG-5, R1), — как

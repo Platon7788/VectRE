@@ -16,6 +16,12 @@
 
 mod common;
 
+/// MCP-1 (остаток 7e): пробный `mimalloc` (фича `mimalloc-trial`);
+/// без неё — `System`, как у `vectre-mcp`.
+#[cfg(feature = "mimalloc-trial")]
+#[global_allocator]
+static ALLOC: vect_perf::trial_alloc::TrialAlloc = vect_perf::trial_alloc::TRIAL_ALLOC;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;

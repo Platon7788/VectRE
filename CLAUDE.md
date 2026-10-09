@@ -23,7 +23,8 @@ See [README.md](README.md) and [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept
   memory — MEM-1a: L1 queries never read L2 memos).
 - No cloud CI: `cargo xtask check` (fmt check, clippy with tests,
   `clippy-shipped` — lib/bin targets without dev-dependency features, so a
-  user build's warnings are caught — fast tests, cargo-deny if installed) and `cargo xtask gates [<gate>...]` (heavy
+  user build's warnings are caught — rustdoc of every member with
+  `-Dwarnings` in both variants, fast tests, cargo-deny if installed) and `cargo xtask gates [<gate>...]` (heavy
   gates in release; warns if `../remu64` is behind/dirty, never pulls).
 - `cargo xtask size` — largest `.rs` files and those ≥ 900 lines;
   `cargo xtask split-verify --base <rev> --crate <path>` — proves a split

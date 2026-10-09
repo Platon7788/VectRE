@@ -22,7 +22,7 @@ use vect_image::Image;
 use vect_project::{ImageKind, canonical_path, input_annotation_key};
 
 use crate::workspace::{
-    AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, ContextWatch, CurrentView,
+    AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, ContextWatch, CurrentView, Delivered,
     GuiContext, GuiGone, GuiLink, GuiProject, HighlightMode, SlotGone, TabGone, TabInfo, TabRef,
     TabState, context_moved,
 };
@@ -144,6 +144,12 @@ struct Shared {
     ran: AtomicUsize,
     /// GUI «закрывается»: команды — `GuiGone`, задания роняются.
     gone: AtomicBool,
+    /// MCP-1: агенты, за которыми «пользователь» следует.
+    following: Mutex<Vec<String>>,
+    /// MCP-1: предложения `gui_goto`: (агент, вкладка) → адрес.
+    suggestions: Mutex<Vec<(String, u64, u64)>>,
+    /// MCP-1: кольцо изменений поддельного GUI.
+    changes: Arc<crate::changes::ChangeRing>,
 }
 
 /// Поддельный GUI (см. модуль).
@@ -163,6 +169,9 @@ impl Default for FakeGuiLink {
                 jobs: Mutex::default(),
                 ran: AtomicUsize::new(0),
                 gone: AtomicBool::new(false),
+                following: Mutex::default(),
+                suggestions: Mutex::default(),
+                changes: Arc::default(),
             }),
         }
     }
@@ -194,8 +203,14 @@ impl Shared {
             inner.current.filter(|(id, _)| inner.tabs.contains_key(id)).map(|(gui_id, cursor)| {
                 CurrentView { gui_id, function: None, cursor, highlighted: Vec::new() }
             });
-        let mut ctx =
-            GuiContext { project: inner.project.clone(), tabs, current, ..GuiContext::default() };
+        let following = lock(&self.following).clone();
+        let mut ctx = GuiContext {
+            project: inner.project.clone(),
+            tabs,
+            current,
+            following,
+            ..GuiContext::default()
+        };
         ctx.stamp(&self.ctx.borrow());
         self.ctx.send_replace(Arc::new(ctx));
     }
@@ -246,7 +261,7 @@ impl Shared {
         let tab = match cmd {
             AgentCmd::Goto { tab, .. }
             | AgentCmd::Highlight { tab, .. }
-            | AgentCmd::Focus { tab } => Some(*tab),
+            | AgentCmd::Focus { tab, .. } => Some(*tab),
             _ => None,
         };
         if let Some(tab) = tab
@@ -255,13 +270,24 @@ impl Shared {
             return AgentReply::Gone(TabGone::Closed);
         }
         let reply = match cmd {
-            AgentCmd::Goto { tab, addr, activate } => {
-                if *activate || inner.current.is_some_and(|(id, _)| id == tab.gui_id) {
-                    inner.current = Some((tab.gui_id, Some(*addr)));
-                }
-                AgentReply::Went { function: None }
+            AgentCmd::Goto { tab, addr, activate, origin } => {
+                // MCP-1: вид двигается, только если «пользователь» следует
+                // за агентом; иначе — предложение (одно на агента и вкладку).
+                let following = lock(&self.following).contains(origin);
+                let delivered = if following {
+                    if *activate || inner.current.is_some_and(|(id, _)| id == tab.gui_id) {
+                        inner.current = Some((tab.gui_id, Some(*addr)));
+                    }
+                    Delivered::Moved
+                } else {
+                    let mut s = lock(&self.suggestions);
+                    s.retain(|(o, t, _)| !(o == origin && *t == tab.gui_id));
+                    s.push((origin.clone(), tab.gui_id, *addr));
+                    Delivered::Suggested
+                };
+                AgentReply::Went { function: None, delivered, following }
             }
-            AgentCmd::Highlight { tab, addrs, mode } => {
+            AgentCmd::Highlight { tab, addrs, mode, .. } => {
                 let Some(t) = inner.tabs.get_mut(&tab.gui_id) else {
                     return AgentReply::Gone(TabGone::Closed);
                 };
@@ -273,8 +299,9 @@ impl Shared {
                 }
                 AgentReply::Highlighted { count: t.highlights.len() }
             }
-            AgentCmd::Focus { tab } => {
-                let changed = inner.current.is_none_or(|(id, _)| id != tab.gui_id);
+            AgentCmd::Focus { tab, origin } => {
+                let following = lock(&self.following).contains(origin);
+                let changed = following && inner.current.is_none_or(|(id, _)| id != tab.gui_id);
                 if changed {
                     inner.current = Some((tab.gui_id, None));
                 }
@@ -296,7 +323,7 @@ impl Shared {
         let (tab, addr) = match cmd {
             AgentCmd::Rename { tab, addr, .. }
             | AgentCmd::Comment { tab, addr, .. }
-            | AgentCmd::MakeFunction { tab, addr } => (*tab, *addr),
+            | AgentCmd::MakeFunction { tab, addr, .. } => (*tab, *addr),
             _ => return AgentReply::Done { changed: false, change: None },
         };
         let Some(t) = inner.tabs.get_mut(&tab.gui_id).filter(|t| t.tab == tab) else {
@@ -432,6 +459,36 @@ impl FakeGuiLink {
     pub fn ran(&self) -> usize {
         self.shared.ran.load(Ordering::SeqCst)
     }
+
+    /// MCP-1: «пользователь» следует за агентом `origin` (`agent:<имя>`) или
+    /// перестаёт.
+    pub fn follow(&self, origin: &str, yes: bool) {
+        {
+            let mut f = lock(&self.shared.following);
+            f.retain(|o| o != origin);
+            if yes {
+                f.push(origin.to_owned());
+            }
+        }
+        let mut inner = lock(&self.shared.inner);
+        self.shared.publish(&mut inner);
+    }
+
+    /// MCP-1: предложения `gui_goto`: (агент, вкладка, адрес).
+    pub fn suggestions(&self) -> Vec<(String, u64, u64)> {
+        lock(&self.shared.suggestions).clone()
+    }
+
+    /// MCP-1: кольцо изменений поддельного GUI (тест пишет в него, как
+    /// писал бы `App`).
+    pub fn ring(&self) -> Arc<crate::changes::ChangeRing> {
+        Arc::clone(&self.shared.changes)
+    }
+
+    /// MCP-1: где «пользователь» (вкладка и курсор).
+    pub fn current(&self) -> Option<(u64, Option<u64>)> {
+        lock(&self.shared.inner).current
+    }
 }
 
 impl GuiLink for FakeGuiLink {
@@ -489,6 +546,9 @@ impl GuiLink for FakeGuiLink {
                 | AgentCmd::Highlight { .. }
                 | AgentCmd::Focus { .. }
                 | AgentCmd::Message { .. } => shared.view(&cmd),
+                AgentCmd::UndoOrigin { .. } => {
+                    AgentReply::Undone { reverted: 0, skipped: Vec::new() }
+                }
                 _ => shared.write(&cmd),
             })
             .await
@@ -514,6 +574,10 @@ impl GuiLink for FakeGuiLink {
     ) -> BoxFuture<Result<Arc<GuiContext>, GuiGone>> {
         let rx = self.shared.ctx.subscribe();
         Box::pin(async move { Ok(context_moved(rx, since, on, timeout).await) })
+    }
+
+    fn changes(&self) -> Arc<crate::changes::ChangeRing> {
+        Arc::clone(&self.shared.changes)
     }
 
     fn slot_version(&self, tab: TabRef) -> u64 {

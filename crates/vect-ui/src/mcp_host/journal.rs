@@ -404,6 +404,7 @@ pub(crate) mod tests {
             perf: Vec::new(),
             error: String::new(),
             change: None,
+            origin: String::new(),
         }
     }
 

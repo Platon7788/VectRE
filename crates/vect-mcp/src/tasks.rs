@@ -76,7 +76,7 @@ pub const PROGRESS_EVERY: usize = 100;
 /// инструмент, которому ход не нужен.
 ///
 /// С фичей `test-hooks` несёт ещё засов обхода
-/// ([`crate::test_hooks::WalkGate`]); без неё поля нет вовсе.
+/// (`crate::test_hooks::WalkGate`); без неё поля нет вовсе.
 #[derive(Clone, Default)]
 pub struct Progress {
     tx: Option<mpsc::UnboundedSender<(usize, usize)>>,

@@ -555,6 +555,56 @@ mod tests {
         }
     }
 
+    /// Валидатор и epaint — один и тот же skrifa (THM-1, версия в
+    /// `Cargo.toml` закреплена за epaint); тест дополнительно проводит
+    /// каждого принятого кандидата через настоящий layout epaint: отдельное
+    /// семейство содержит только его, без встроенного fallback.
+    #[test]
+    fn accepted_fonts_layout_as_the_only_face_in_the_renderer() {
+        let mut candidates = vec![
+            ("EmbeddedSans", FontData::from_static(NOTO_SANS)),
+            ("EmbeddedMono", FontData::from_static(NOTO_SANS_MONO)),
+        ];
+        candidates.extend(load_system_fallbacks());
+        let sample = "HÅЖ ⇒ ┼ カタカナ 汉字 한글 עברית देवनागरी ไทย 😀";
+        for (name, data) in candidates {
+            assert!(is_parsable_font(&data.font, data.index), "{name}: preliminary validator");
+            let mut definitions = FontDefinitions::default();
+            definitions.font_data.clear();
+            definitions.font_data.insert(name.to_owned(), std::sync::Arc::new(data));
+            for faces in definitions.families.values_mut() {
+                *faces = vec![name.to_owned()];
+            }
+            let family = FontFamily::Name("ParserCompatibility".into());
+            definitions.families.insert(family.clone(), vec![name.to_owned()]);
+            let ctx = egui::Context::default();
+            ctx.set_fonts(definitions);
+            let mut actual = None;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                actual = Some(ui.painter().layout_no_wrap(
+                    sample.to_owned(),
+                    egui::FontId::new(16.0, family.clone()),
+                    egui::Color32::WHITE,
+                ));
+            });
+            // Проверки только после очистки: assert не паникует при Drop дельт.
+            output.textures_delta.clear();
+            let galley = actual.expect("layout was called");
+            assert_eq!(galley.text(), sample, "{name}: source text is intact");
+            assert!(!galley.rows.is_empty(), "{name}: actual renderer rows");
+            assert!(
+                galley.rect.is_finite() && galley.rect.width() > 0.0,
+                "{name}: finite visible glyph geometry: {:?}",
+                galley.rect
+            );
+            let registered = ctx.fonts(|fonts| {
+                fonts.definitions().families[&FontFamily::Name("ParserCompatibility".into())]
+                    .clone()
+            });
+            assert_eq!(registered, [name], "no fallback can bypass the candidate");
+        }
+    }
+
     #[test]
     fn install_is_idempotent_on_a_context() {
         let ctx = egui::Context::default();

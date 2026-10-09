@@ -29,6 +29,8 @@ use crate::signature::{
 };
 
 mod args;
+mod branch;
+mod store;
 
 use args::{ArgPlace, arg_places, operand_at_place};
 
@@ -270,7 +272,7 @@ impl HighFunc {
         id
     }
 
-    /// Положить переменную в арену и вернуть её идентификатор. Пара [`intern`]:
+    /// Положить переменную в арену и вернуть её идентификатор. Пара `intern`:
     /// ручная сборка `HighFunc` (печать, тесты) иначе не из чего взять [`VarId`].
     pub fn intern_var(&mut self, name: String, hint: TypeHint, origin: VarOrigin) -> VarId {
         let id = VarId(self.vars.len() as u32);
@@ -439,7 +441,7 @@ fn remap_stmt_vars(s: &mut Stmt, map: &[Option<VarId>]) {
 /// Построить VIR-High из SSA: однократные значения без разделяющего
 /// эффекта подставляются в дерево; φ, живые выходы и повторные использования
 /// остаются переменными. Аргументы прямого вызова — по сигнатуре цели, если
-/// её адрес есть в `callees`, иначе только то, что положил бы [`caller_site`].
+/// её адрес есть в `callees`, иначе только то, что положил бы `caller_site`.
 pub fn build_high(
     ssa: &SsaFunc,
     frame: &Frame,
@@ -851,7 +853,7 @@ impl<'a> Builder<'a> {
             }
             let op = self.ssa.blocks[bi].ops[oi].clone();
             match op.code {
-                OpCode::Store => self.emit_store(bi, &op),
+                OpCode::Store => self.emit_store(bi, oi, &op),
                 OpCode::Call | OpCode::CallInd => self.emit_call(bi, oi, &op),
                 OpCode::Branch | OpCode::CBranch | OpCode::BranchInd => {
                     if !edge {
@@ -917,26 +919,6 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn emit_store(&mut self, bi: usize, op: &SsaOp) {
-        let addr = op
-            .inputs
-            .first()
-            .map(|o| self.intern_operand(o))
-            .unwrap_or_else(|| self.intern(ExprKind::Const { value: 0, size: 0 }));
-        let val = op
-            .inputs
-            .get(1)
-            .map(|o| self.intern_operand(o))
-            .unwrap_or_else(|| self.intern(ExprKind::Const { value: 0, size: 0 }));
-        let size = match op.inputs.get(1) {
-            Some(Operand::Value(v)) => self.ssa.values[v.index()].size,
-            Some(Operand::Const { size, .. }) => *size,
-            None => 0,
-        };
-        let class = alias_of(self.frame, op.inputs.first());
-        self.blocks[bi].stmts.push(Stmt::Store { addr, val, size, class, addr_insn: op.addr });
-    }
-
     fn emit_call(&mut self, bi: usize, oi: usize, op: &SsaOp) {
         let target = if op.code == OpCode::Call {
             match op.inputs.first() {
@@ -1000,67 +982,6 @@ impl<'a> Builder<'a> {
             |&id| matches!(self.ssa.values[id.index()].location, Location::Slot(s) if s == slot),
         )?;
         Some(self.intern_var(v.index()))
-    }
-
-    fn emit_branch(&mut self, bi: usize, op: &SsaOp) {
-        // BranchInd — свой оператор, не `Return` (RV-G, ревью 8): выход из
-        // SSA иначе считал блок таблицы `switch` возвратом (копии
-        // `ret = rax`). eval_high идёт по цели, если это начало преемника в
-        // succs; иначе Left. Branch { taken: self } при пустых succs
-        // зацикливался.
-        if op.code == OpCode::BranchInd {
-            let target = match op.inputs.first() {
-                Some(o) => self.intern_operand(o),
-                None => self.intern(ExprKind::Const { value: 0, size: self.abi.ptr }),
-            };
-            self.blocks[bi].stmts.push(Stmt::JumpInd { target, addr: op.addr });
-            return;
-        }
-        let target = match op.inputs.first() {
-            Some(Operand::Const { value, .. }) => *value,
-            _ => self.ssa.blocks[bi].end,
-        };
-        let taken_id = self.ssa.blocks.iter().find(|b| b.start == target).map(|b| b.id);
-        let fall =
-            self.ssa.blocks[bi].succs.iter().copied().find(|&s| self.ssa.block(s).start != target);
-        let cond = if op.code == OpCode::CBranch {
-            op.inputs.get(1).map(|o| self.intern_operand(o))
-        } else {
-            None
-        };
-        match taken_id {
-            Some(id) => self.blocks[bi].stmts.push(Stmt::Branch {
-                cond,
-                taken: id,
-                fall,
-                leave: None,
-                addr: op.addr,
-            }),
-            // Прямой `jmp` на адрес вне блоков — уход `leave`, как у условного
-            // перехода, не `Return` (RV-G): выход из SSA ставил в такой блок
-            // значение возврата, печать — `return <адрес>;`, а на адрес конца
-            // функции исполнитель уходил `Left`, где SSA даёт `Exit`. Константа
-            // адреса — в арене: дерево строит по ней `JumpInd`.
-            None if cond.is_none() => {
-                if let Some(o) = op.inputs.first() {
-                    self.intern_operand(o);
-                }
-                self.blocks[bi].stmts.push(Stmt::Branch {
-                    cond: None,
-                    taken: self.ssa.blocks[bi].id,
-                    fall: None,
-                    leave: Some(target),
-                    addr: op.addr,
-                });
-            }
-            None => self.blocks[bi].stmts.push(Stmt::Branch {
-                cond,
-                taken: self.ssa.blocks[bi].id,
-                fall,
-                leave: Some(target),
-                addr: op.addr,
-            }),
-        }
     }
 
     fn emit_return(&mut self, bi: usize, op: &SsaOp) {

@@ -20,10 +20,14 @@
 
 pub mod abi;
 mod budget;
+mod c_preamble;
 pub mod c_print;
+mod c_regions;
+mod cmp_switch_safety;
 mod diagnostic;
 mod dispatcher;
 pub mod frame;
+mod frame_dead;
 pub mod high;
 mod high_eval;
 mod high_simplify;

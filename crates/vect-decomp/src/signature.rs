@@ -39,7 +39,7 @@
 //! каждому слоту каждого блока, поэтому на слиянии путей φ появляется и там,
 //! где регистр никому не нужен; считать её аргумент использованием
 //! параметра значит верить бухгалтерии построителя, а не коду. Считается
-//! обходом назад от операций ([`values_reaching_an_op`]), а не правилом по
+//! обходом назад от операций (`values_reaching_an_op`), а не правилом по
 //! форме φ.
 //!
 //! «Настоящая операция» в этом обходе — не всякая: правило 2 действует и
@@ -85,7 +85,7 @@
 //! класть в регистр мусор. «Положил» значит «написал операцией» (R17,
 //! задача 5b): волатильный регистр после чужого `call` перекрыт
 //! синтезированным результатом этого вызова, и это остаток, а не
-//! аргумент. Единственная оговорка — [`passed_on`] (R18): результат
+//! аргумент. Единственная оговорка — `passed_on` (R18): результат
 //! **непосредственно предыдущего** вызова того же блока, лежащий в
 //! регистре возврата своего рода, — настоящий аргумент: на Win64
 //! `float_args[0]` и `ret_float` — один и тот же `xmm0`, и `f(g())` с
@@ -121,7 +121,9 @@
 //! (`edx`) — `edx:eax`, ширина 8. `ret_float` (`xmm0`) не-входной → `Float`
 //! шириной 8 (или 4, если версию собрал `Piece`/`IntZExt` из
 //! четырёхбайтового куска). Вызывающие сильнее: `ret_used` хоть у одного —
-//! `Confirmed`. Свои свидетельства — `Hypothesis`; `Int` и `Float` вместе —
+//! `Confirmed`, кроме предполагаемого широкого целого возврата x86:
+//! `CallerSite` подтверждает род, но не чтение старшей половины `EDX:EAX`.
+//! Ширина такого возврата остаётся `Hypothesis`. Свои свидетельства — `Hypothesis`; `Int` и `Float` вместе —
 //! `Int` (позиция одна, а `xmm0` часто просто не тронут); ничего — `None`,
 //! то есть «похоже на void».
 //!
@@ -150,7 +152,7 @@
 //! же, как считался бы на `Return`, а уверенность сигнатуры целиком
 //! ограничена сверху `Hypothesis`: выхода мы не видели.
 //!
-//! **Потолок числа параметров.** Позиция за [`MAX_PARAMS`] — не параметр:
+//! **Потолок числа параметров.** Позиция за `MAX_PARAMS` — не параметр:
 //! `frame` называет `Arg { index }` любой прочитанный слот выше адреса
 //! возврата, и одно `[esp + 0x4000_0000]` дало бы список на сотни
 //! миллионов позиций. Такие свидетельства отбрасываются, а причина
@@ -179,6 +181,7 @@ use crate::abi::{Abi, Convention};
 use crate::frame::{Frame, Rel, Slot, SlotKind};
 use crate::{Budget, Diagnostic, DiagnosticKind, Exhausted, Meter, Partial};
 
+mod dead_inputs;
 mod exit_paths;
 mod sites;
 
@@ -739,6 +742,7 @@ fn values_reaching_an_op(
     ssa: &SsaFunc,
     abi: &Abi,
     meter: &mut Meter,
+    ignored: &dead_inputs::Ignored,
 ) -> Result<Vec<bool>, Exhausted> {
     let mut reaches = vec![false; ssa.values.len()];
     let mut work: Vec<ValueId> = Vec::new();
@@ -750,10 +754,13 @@ fn values_reaching_an_op(
             work.push(v);
         }
     };
-    for b in &ssa.blocks {
-        for op in &b.ops {
+    for (bi, b) in ssa.blocks.iter().enumerate() {
+        for (oi, op) in b.ops.iter().enumerate() {
             meter.spend_ops(1)?;
             for (i, input) in op.inputs.iter().enumerate() {
+                if ignored.input(bi, oi, i) {
+                    continue;
+                }
                 let Operand::Value(v) = *input else { continue };
                 // Достройка слота — не настоящая операция, и здесь, за φ,
                 // тоже (R19, задача 5b): то же правило R15, что и на прямых
@@ -796,9 +803,10 @@ fn entry_uses(
     entry_slot: &[Option<Varnode>],
     meter: &mut Meter,
 ) -> Result<ImageHashSet<Varnode>, Exhausted> {
-    let reaches = values_reaching_an_op(ssa, abi, meter)?;
+    let ignored = dead_inputs::collect(ssa, frame, abi, meter)?;
+    let reaches = values_reaching_an_op(ssa, abi, meter, &ignored)?;
     let mut used = ImageHashSet::default();
-    for b in &ssa.blocks {
+    for (bi, b) in ssa.blocks.iter().enumerate() {
         for phi in &b.phis {
             meter.spend_ops(1)?;
             // φ, чей выход не доходит ни до одной операции, — бухгалтерия
@@ -812,9 +820,12 @@ fn entry_uses(
                 }
             }
         }
-        for op in &b.ops {
+        for (oi, op) in b.ops.iter().enumerate() {
             meter.spend_ops(1)?;
             for (i, input) in op.inputs.iter().enumerate() {
+                if ignored.input(bi, oi, i) {
+                    continue;
+                }
                 let Operand::Value(v) = *input else { continue };
                 let Some(Some(slot)) = entry_slot.get(v.index()) else { continue };
                 // Пролог, сохраняющий callee-saved регистр, параметра не

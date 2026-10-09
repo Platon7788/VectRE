@@ -188,6 +188,7 @@ impl SearchState {
         entry.key = Some(key.clone());
         entry.state = Some(LoadState::Loading);
         let options = SearchOptions {
+            from: 0,
             case_sensitive: key.case_sensitive,
             whole: key.whole,
             scope: key.scope,

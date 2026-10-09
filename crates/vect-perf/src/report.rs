@@ -1,6 +1,6 @@
 //! Отчёт о фазе анализа образа и его машинная строка.
 //!
-//! Машинная строка — `perf v=1 key=value …`: префикс, версия схемы, ключи в
+//! Машинная строка — `perf v=2 key=value …`: префикс, версия схемы, ключи в
 //! постоянном порядке, у каждой фазы свой набор, и каждый ключ набора есть
 //! всегда (неизвестное — `-`). Так строки разных версий программы можно
 //! сравнивать `grep`-ом и разбирать по пробелам. Переименовать или убрать
@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::build::{BuildInfo, build_info};
 
 /// Версия схемы машинной строки (`v=`).
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Первое слово машинной строки.
 pub const LINE_PREFIX: &str = "perf";
@@ -153,6 +153,7 @@ pub struct ParsedStats {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SourceCounts {
     pub pdata: usize,
+    pub pdb: usize,
     pub exports: usize,
     pub entry: usize,
     pub loader: usize,
@@ -165,6 +166,7 @@ impl SourceCounts {
     #[must_use]
     pub fn total(&self) -> usize {
         self.pdata
+            + self.pdb
             + self.exports
             + self.entry
             + self.loader
@@ -175,13 +177,14 @@ impl SourceCounts {
 
     /// Ряды с ключами — для обеих печатей.
     #[must_use]
-    pub fn rows(&self) -> [(SourceKey, usize); 7] {
+    pub fn rows(&self) -> [(SourceKey, usize); 8] {
         [
             (SourceKey::Pdata, self.pdata),
             (SourceKey::Exports, self.exports),
             (SourceKey::Entry, self.entry),
             (SourceKey::Loader, self.loader),
             (SourceKey::User, self.user),
+            (SourceKey::Pdb, self.pdb),
             (SourceKey::Pointers, self.pointers),
             (SourceKey::Calls, self.calls),
         ]
@@ -192,6 +195,7 @@ impl SourceCounts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SourceKey {
     Pdata,
+    Pdb,
     Exports,
     Entry,
     Loader,
@@ -205,6 +209,7 @@ impl SourceKey {
     pub fn key(self) -> &'static str {
         match self {
             Self::Pdata => "pdata",
+            Self::Pdb => "pdb",
             Self::Exports => "exports",
             Self::Entry => "entry",
             Self::Loader => "loader",
@@ -289,7 +294,7 @@ pub const OPEN_KEYS: [&str; 9] = [
     "cpu_scope",
     "peak_private_mib",
 ];
-pub const DISCOVERY_KEYS: [&str; 12] = [
+pub const DISCOVERY_KEYS: [&str; 13] = [
     "functions",
     "cached",
     "src_pdata",
@@ -297,6 +302,7 @@ pub const DISCOVERY_KEYS: [&str; 12] = [
     "src_entry",
     "src_loader",
     "src_user",
+    "src_pdb",
     "src_pointers",
     "src_calls",
     "cpu_ms",
@@ -424,6 +430,7 @@ impl PerfReport {
                     ("src_entry", src(SourceKey::Entry)),
                     ("src_loader", src(SourceKey::Loader)),
                     ("src_user", src(SourceKey::User)),
+                    ("src_pdb", src(SourceKey::Pdb)),
                     ("src_pointers", src(SourceKey::Pointers)),
                     ("src_calls", src(SourceKey::Calls)),
                     ("cpu_ms", cpu_ms),
