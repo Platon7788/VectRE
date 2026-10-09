@@ -3,7 +3,12 @@ use super::*;
 
 /// Переменные, которые печать ещё назовёт: дерево регионов (не опустошённые
 /// блоки вне него — мусор диспетчера).
-pub(super) fn reachable_print_vars(high: &HighFunc, st: &Structured, abi: &Abi) -> HashSet<VarId> {
+pub(super) fn reachable_print_vars(
+    high: &HighFunc,
+    st: &Structured,
+    abi: &Abi,
+    saves: &saves::Saves,
+) -> HashSet<VarId> {
     let mut used = HashSet::new();
     let Some(root) = st.root else {
         return used;
@@ -28,7 +33,7 @@ pub(super) fn reachable_print_vars(high: &HighFunc, st: &Structured, abi: &Abi) 
                 // перед `switch` ([`emit_dispatch_copies`]).
                 if let Some(b) = dispatch.and_then(|d| high.block(d)) {
                     for s in b.stmts.iter().filter(|s| matches!(s, Stmt::Assign { .. })) {
-                        mark_stmt_print_vars(high, s, abi, &mut used);
+                        mark_stmt_print_vars(high, s, abi, saves, &mut used);
                     }
                 }
             }
@@ -38,7 +43,7 @@ pub(super) fn reachable_print_vars(high: &HighFunc, st: &Structured, abi: &Abi) 
             Region::Leaf(bid) => {
                 if let Some(b) = high.block(bid) {
                     for s in &b.stmts {
-                        mark_stmt_print_vars(high, s, abi, &mut used);
+                        mark_stmt_print_vars(high, s, abi, saves, &mut used);
                     }
                 }
             }
@@ -57,8 +62,15 @@ pub(super) fn mark_stmt_print_vars(
     high: &HighFunc,
     s: &Stmt,
     abi: &Abi,
+    saves: &saves::Saves,
     used: &mut HashSet<VarId>,
 ) {
+    // Сохранение и восстановление callee-saved печать не выводит.
+    if saves.is_save(high, s, abi)
+        || matches!(s, Stmt::Assign { dst, src, .. } if saves.is_restore(high, *dst, *src, abi))
+    {
+        return;
+    }
     match s {
         Stmt::Assign { dst, src, .. } => {
             // Assign на SP/FP (или из них) печать пропускает целиком — ни dst,

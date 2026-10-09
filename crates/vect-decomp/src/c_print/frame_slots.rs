@@ -11,7 +11,7 @@ pub(super) fn emit_frame_slots(p: &mut Printer, high: &HighFunc, st: &Structured
         })
         .collect();
     for (offset, size) in collect_slots(high, st, &p.abi) {
-        if offset == 0 || named.contains(&offset) {
+        if offset == 0 || named.contains(&offset) || p.saves.has(offset) {
             continue;
         }
         p.write("    ");
@@ -30,15 +30,11 @@ pub(super) fn slot_c_name(offset: i64) -> String {
     if offset < 0 { format!("s_m{}", offset.unsigned_abs()) } else { format!("s{offset}") }
 }
 
-pub(super) fn is_sp_fp_var(v: &Var, abi: &Abi) -> bool {
-    match v.origin {
-        VarOrigin::LiveOut { slot } => slot == abi.sp.offset || slot == abi.fp.offset,
-        _ => false,
-    }
-}
-
+/// Переменная держит адрес стека ([`HighFunc::is_stack_var`]: по кадру, у
+/// High без сведений кадра — SP/FP по имени). Печать не выводит её
+/// присваивания и записи её значения: кадр печатается именами слотов.
 pub(crate) fn is_sp_fp_id(high: &HighFunc, id: VarId, abi: &Abi) -> bool {
-    high.vars.get(id.index()).is_some_and(|v| is_sp_fp_var(v, abi))
+    high.is_stack_var(id, abi)
 }
 
 /// Предел шагов по цепочке `Copy`/расширений/`base + const`: цепочку задаёт
@@ -62,15 +58,35 @@ pub(super) fn as_const(high: &HighFunc, id: ExprId) -> Option<u64> {
     None
 }
 
-/// Смещение адреса от SP/FP: цепочка `Copy`/расширений и `± const`. Одна
-/// ветка на уровень — константная сторона `IntAdd` не может быть стековой
-/// (`as_const` видит только `Const` за расширениями), так что обход линеен.
+/// Смещение адреса **от SP на входе**: цепочка `Copy`/расширений и `± const`
+/// до переменной, смещение которой доказал кадр ([`HighFunc::stack_rel`]).
+/// CS-0 (C-06): прежде цепочка кончалась на **любой** версии SP/FP и
+/// смещение считалось от неё — после косвенного вызова с недоказанной
+/// очисткой три `push` в разные слоты печатались одной `s0`, а `[ebp + 4]`
+/// на `-O2`, где `ebp` — просто регистр с указателем, — параметром `s4`
+/// (lua-x86-O2: 44 полные функции). Без доказательства — `None`: печать
+/// оставляет сырую память. У High без сведений кадра доказательство — только
+/// значение SP на входе ([`HighFunc::entry_values`]).
+/// Одна ветка на уровень — константная сторона `IntAdd` не может быть
+/// стековой (`as_const` видит только `Const` за расширениями), так что
+/// обход линеен.
 pub(super) fn stack_offset(high: &HighFunc, addr: ExprId, abi: &Abi) -> Option<i64> {
     let mut e = addr;
     let mut acc = 0i64;
     for _ in 0..MAX_CHAIN {
         e = match high.expr(e) {
-            ExprKind::Var(v) if is_sp_fp_id(high, *v, abi) => return Some(acc),
+            ExprKind::Var(v) => {
+                let base = match high.stack_rel(*v) {
+                    Some(k) => k,
+                    None if high.stack.is_empty()
+                        && high.entry_values.contains(&(*v, abi.sp.offset)) =>
+                    {
+                        Some(0)
+                    }
+                    None => None,
+                };
+                return base.map(|k| k.wrapping_add(acc));
+            }
             ExprKind::Op {
                 code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece,
                 args,
@@ -236,15 +252,20 @@ pub(crate) fn expr_is_sp_fp(high: &HighFunc, id: ExprId, abi: &Abi) -> bool {
                     return true;
                 }
             }
+            // Адрес — только младшая часть: `piece(старое, адрес)`; старшая
+            // половина регистра поверх адреса (`subpiece(sp, 4)`) — не адрес.
+            ExprKind::Op { code: OpCode::Piece, args, .. } => stack.extend(args.get(1).copied()),
+            ExprKind::Op { code: OpCode::SubPiece, args, .. } => {
+                if args
+                    .get(1)
+                    .is_some_and(|&k| matches!(high.expr(k), ExprKind::Const { value: 0, .. }))
+                {
+                    stack.extend(args.first().copied());
+                }
+            }
             ExprKind::Op {
                 code:
-                    OpCode::Copy
-                    | OpCode::IntZExt
-                    | OpCode::IntSExt
-                    | OpCode::SubPiece
-                    | OpCode::Piece
-                    | OpCode::IntAdd
-                    | OpCode::IntSub,
+                    OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::IntAdd | OpCode::IntSub,
                 args,
                 ..
             } => stack.extend(args.iter().copied()),

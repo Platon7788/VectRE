@@ -568,8 +568,10 @@ impl<'a> Cx<'a> {
         self.assigned = assigned;
     }
 
+    /// Адрес стека ([`HighFunc::is_stack_var`]): печать не выводит его
+    /// присваивания. Свежие переменные выхода из SSA — не адреса стека.
     fn is_sp_fp(&self, v: &Var) -> bool {
-        matches!(v.origin, VarOrigin::LiveOut { slot } if slot == self.abi.sp.offset || slot == self.abi.fp.offset)
+        v.id.index() < self.high.vars.len() && self.high.is_stack_var(v.id, self.abi)
     }
 
     fn slot_of(&self, v: VarId) -> Option<u64> {

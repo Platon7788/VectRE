@@ -293,6 +293,12 @@ impl<'a> Cx<'a> {
         let removable: Vec<Vec<bool>> = (0..nblk)
             .map(|b| self.code[b].iter().map(|&ins| self.removable(b, ins).is_some()).collect())
             .collect();
+        // CS-0 (C-01): живость — по чтениям **напечатанного** C, не High.
+        // Копия, чьё значение High читает только там, куда печать не
+        // смотрит (старшая половина `piece` после записи `al`, старшее
+        // слово x86), в C мертва: оставленная, она читала вход, которого C
+        // не определяет (reborn `0x10001A32`: `v26 = v24`).
+        let printed = self.printed_uses_all();
         // Обход блока назад от живости на выходе: живость на входе и, если
         // нужно, какие инструкции оставить.
         let scan = |b: usize, live_in: &[BitSet], keep: Option<&mut Vec<bool>>| {
@@ -301,7 +307,6 @@ impl<'a> Cx<'a> {
                 live.union_with(&live_in[s]);
             }
             let mut keep = keep;
-            let mut buf = Vec::new();
             for (k, &ins) in self.code[b].iter().enumerate().rev() {
                 let def = self.ins_def(b, ins).map(|d| self.find_ro(d).index());
                 if removable[b][k] && def.is_some_and(|d| !live.contains(d)) {
@@ -313,9 +318,7 @@ impl<'a> Cx<'a> {
                 if let Some(d) = def {
                     live.remove(d);
                 }
-                buf.clear();
-                self.ins_uses(b, ins, &mut buf);
-                for &u in &buf {
+                for &(u, _) in &printed[b][k] {
                     live.insert(self.find_ro(u).index());
                 }
             }

@@ -267,15 +267,20 @@ pub(super) fn expr_sp_fp(cx: &Cx<'_>, id: ExprId) -> bool {
                     return true;
                 }
             }
+            // Адрес — только младшая часть: `piece(старое, адрес)`; старшая
+            // половина регистра поверх адреса (`subpiece(sp, 4)`) — не адрес.
+            ExprKind::Op { code: OpCode::Piece, args, .. } => stack.extend(args.get(1).copied()),
+            ExprKind::Op { code: OpCode::SubPiece, args, .. } => {
+                if args
+                    .get(1)
+                    .is_some_and(|&k| matches!(cx.high.expr(k), ExprKind::Const { value: 0, .. }))
+                {
+                    stack.extend(args.first().copied());
+                }
+            }
             ExprKind::Op {
                 code:
-                    OpCode::Copy
-                    | OpCode::IntZExt
-                    | OpCode::IntSExt
-                    | OpCode::SubPiece
-                    | OpCode::Piece
-                    | OpCode::IntAdd
-                    | OpCode::IntSub,
+                    OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::IntAdd | OpCode::IntSub,
                 args,
                 ..
             } => stack.extend(args.iter().copied()),

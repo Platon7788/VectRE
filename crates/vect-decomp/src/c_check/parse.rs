@@ -72,10 +72,14 @@ pub(super) struct Cond {
 
 /// Истинность условия-константы: скобки, касты к целому и число.
 fn const_truth(expr: &str) -> Option<bool> {
-    let mut t: String = expr.chars().filter(|c| !c.is_whitespace() && *c != '(' && *c != ')').collect();
+    let mut t: String =
+        expr.chars().filter(|c| !c.is_whitespace() && *c != '(' && *c != ')').collect();
     loop {
         let before = t.len();
-        for ty in ["uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t"] {
+        for ty in [
+            "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t", "int32_t",
+            "int64_t",
+        ] {
             if let Some(r) = t.strip_prefix(ty) {
                 t = r.to_owned();
             }

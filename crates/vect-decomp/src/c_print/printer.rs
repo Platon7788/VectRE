@@ -41,6 +41,7 @@ impl<'a> Printer<'a> {
             emitted_labels: HashSet::new(),
             used_vars: HashSet::new(),
             environment: HashMap::new(),
+            saves: saves::Saves::default(),
             type_tags: HashMap::new(),
             type_fields: HashMap::new(),
             invalid_types: HashSet::new(),

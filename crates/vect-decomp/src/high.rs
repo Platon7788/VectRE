@@ -34,6 +34,7 @@ mod facts;
 use facts::*;
 mod remap;
 use remap::*;
+mod stack;
 mod store;
 
 use args::{ArgPlace, arg_places, operand_at_place};
@@ -219,6 +220,13 @@ pub struct HighFunc {
     /// SSA берёт отсюда значение `return`. Условия и очистка — как у
     /// [`Self::phi_args`].
     pub ret_values: Vec<(BlockId, u64, VarId)>,
+    /// CS-0 (C-06): переменные, чьё значение по кадру — адрес стека
+    /// ([`crate::frame::Rel`] её значений SSA): `Some(k)` — SP на входе + k,
+    /// `None` — адрес стека, смещение которого потеряно (`Lost`, `Indexed`).
+    /// Переменной нет в списке — к стеку не относится (`ebp` на `-O2` — просто
+    /// регистр). Пусто у High, собранного руками: тогда печать судит по
+    /// имени регистра ([`Self::is_stack_var`]).
+    pub stack: Vec<(VarId, Option<i64>)>,
 }
 
 impl HighFunc {
@@ -237,6 +245,7 @@ impl HighFunc {
             entry_values: Vec::new(),
             phi_args: Vec::new(),
             ret_values: Vec::new(),
+            stack: Vec::new(),
         }
     }
 
@@ -339,6 +348,8 @@ impl HighFunc {
             self.phi_blocks.iter().filter_map(|&(v, b)| Some((remap(v)?, b))).collect();
         self.entry_values =
             self.entry_values.iter().filter_map(|&(v, s)| Some((remap(v)?, s))).collect();
+        self.stack = self.stack.iter().filter_map(|&(v, k)| Some((remap(v)?, k))).collect();
+        self.stack.sort_by_key(|&(v, _)| v.0);
     }
 }
 
@@ -362,6 +373,7 @@ pub fn build_high(
     b.intern(ExprKind::Const { value: 1, size: 1 });
     let (phi_blocks, entry_values) = var_provenance(ssa, &b.var_of);
     let (phi_args, ret_values) = ssa_edges(ssa, &b.var_of, &b.blocks);
+    let stack = stack::of_frame(frame, &b.var_of, &b.vars, abi);
     let high = HighFunc {
         exprs: b.exprs,
         vars: b.vars,
@@ -378,6 +390,7 @@ pub fn build_high(
         entry_values,
         phi_args,
         ret_values,
+        stack,
     };
     if b.diagnostics.is_empty() {
         Partial::complete(high)
