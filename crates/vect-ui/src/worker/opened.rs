@@ -11,9 +11,14 @@ use super::{Opened, seeds};
 /// Слот образа для задания эпохи `epoch`: `None`, если слота нет или он
 /// открыт другой эпохой (другой вкладкой с тем же id). Эпоха `0` — без
 /// проверки.
+///
+/// Снимок, взятый внутри задания пула, учтён его остановкой
+/// ([`vect_db::QueryStop::enter`]): закрытие эпохи и остановка пула
+/// отменяют его запросы на входе в salsa.
 pub(super) fn slot_for(opened: &Slots, image_id: u64, epoch: u64) -> Option<Opened> {
     let slot = opened.get(image_id)?;
     let slot = (epoch == 0 || slot.epoch == 0 || slot.epoch == epoch).then_some(slot)?;
+    vect_db::QueryStop::attach_current(&slot.db);
     #[cfg(test)]
     read_hook::run(image_id, &slot);
     Some(slot)

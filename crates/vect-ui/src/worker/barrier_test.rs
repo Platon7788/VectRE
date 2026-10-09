@@ -218,3 +218,40 @@ fn a_read_of_a_closed_tab_is_not_retried_even_after_a_write() {
     );
     assert_eq!(attempts.load(Ordering::SeqCst), 1, "not retried");
 }
+
+/// Флаг задания опрашивают discovery и двери rdex, но не снимок вида, чанк
+/// листинга и факты образа: остановка пула доходит до них отменой salsa
+/// снимка, который взяло задание (`opened::slot_for`). Крючок держит
+/// чтение, идущее по запросам salsa и не смотрящее на флаг; `shutdown`
+/// обязан дождаться пула в срок. До этого `shutdown` отсоединял такое
+/// задание и отвечал `false` — `gui_tools_test` под нагрузкой падал на
+/// `assert!(h.shutdown())`, когда снимок вкладки шёл дольше 750 мс.
+#[test]
+fn shutdown_stops_a_read_that_never_polls_the_job_flag() {
+    let Some(path) = corpus() else { return };
+    let mut worker = Worker::spawn(|| {});
+    let id = 0xB1_0004;
+    let (_, key) = open(&worker, id, path);
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let spins = Arc::new(AtomicUsize::new(0));
+    {
+        let spins = Arc::clone(&spins);
+        read_hook::set(id, move |slot| {
+            let _ = started_tx.send(());
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < deadline {
+                let _ = functions_of(&slot.db, slot.img);
+                spins.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+    // Задание без эпохи: его тоже останавливает остановка пула.
+    worker.send(chunk(id, key));
+    started_rx.recv_timeout(HANG).expect("the chunk took its slot");
+    let t = Instant::now();
+    let joined = worker.shutdown(Duration::from_secs(5));
+    let took = t.elapsed();
+    read_hook::clear(id);
+    assert!(spins.load(Ordering::Relaxed) > 0, "the read was running");
+    assert!(joined, "the pool did not stop in POOL_EXIT_WAIT (took {took:?})");
+}

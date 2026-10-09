@@ -198,22 +198,82 @@ impl QueryStop {
         self.0.flag.load(Ordering::SeqCst)
     }
 
+    /// Флаг остановки — тот, что [`Self::run`] ставит на поток (его видят
+    /// discovery, двери rdex, пробы `cfg` и сводок).
+    #[must_use]
+    pub fn flag(&self) -> &Arc<std::sync::atomic::AtomicBool> {
+        &self.0.flag
+    }
+
+    /// Та же остановка (один `Arc`), не просто равная.
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Учесть снимок `db`: [`Self::stop`] отменит и его запросы — salsa
+    /// проверяет локальный токен на входе каждого запроса, так что
+    /// остановку видит и чтение, которое флаг задания не опрашивает
+    /// (снимок вида, чанк листинга, факты образа). Остановка уже поднята —
+    /// снимок отменён сразу.
+    ///
+    /// salsa сбрасывает локальный токен, когда запрос верхнего уровня
+    /// кончается: остановка, пришедшая посреди короткого запроса, иначе
+    /// терялась бы. Поэтому на входе каждого запроса снимка, пока поток
+    /// стоит под остановкой ([`Self::enter`]), поднятая остановка взводит
+    /// токены заново (событие `WillCheckCancellation`);
+    /// решает раскрутку сама salsa — с учётом участков, где отмена у неё
+    /// выключена.
+    pub fn attach(&self, db: &crate::Database) {
+        use salsa::Database as _;
+        let token = db.cancellation_token();
+        let mut tokens = self.0.tokens.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Под замком: `stop` либо уже поднял флаг (и мы видим его), либо
+        // ещё возьмёт замок и увидит наш токен.
+        if self.0.flag.load(Ordering::SeqCst) {
+            token.cancel();
+        }
+        tokens.push(token);
+    }
+
+    /// Учесть снимок `db` остановкой, под которой стоит этот поток
+    /// ([`Self::enter`]); потока без остановки — ничего.
+    pub fn attach_current(db: &crate::Database) {
+        CURRENT.with(|current| {
+            if let Some(stop) = current.borrow().as_ref() {
+                stop.attach(db);
+            }
+        });
+    }
+
+    /// Поставить поток под эту остановку до конца жизни ответа (вложенный
+    /// вызов возвращает прежнюю): [`Self::attach_current`] учитывает ею
+    /// снимки, и поднятая остановка видна на входе каждого их запроса.
+    pub fn enter(&self) -> impl Drop + use<> {
+        struct Restore(Option<QueryStop>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let prev = self.0.take();
+                CURRENT.with(|current| *current.borrow_mut() = prev);
+            }
+        }
+        Restore(CURRENT.with(|current| current.replace(Some(self.clone()))))
+    }
+
+    /// Взвести токены снова — остановка поднята (см. [`Self::attach`]).
+    fn recancel(&self) {
+        let tokens = self.0.tokens.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for t in tokens.iter() {
+            t.cancel();
+        }
+    }
+
     /// Исполнить `f` на снимке `db` под этой остановкой. Остановленная
     /// работа раскручивается отменой salsa — звать внутри
     /// [`crate::catch_cancelled`].
     pub fn run<T>(&self, db: &crate::Database, f: impl FnOnce() -> T) -> T {
-        use salsa::Database as _;
-        let token = db.cancellation_token();
-        {
-            let mut tokens =
-                self.0.tokens.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Под замком: `stop` либо уже поднял флаг (и мы видим его), либо
-            // ещё возьмёт замок и увидит наш токен.
-            if self.0.flag.load(Ordering::SeqCst) {
-                token.cancel();
-            }
-            tokens.push(token);
-        }
+        self.attach(db);
+        let _current = self.enter();
         let root = if self.0.root.is_empty() { "query" } else { self.0.root.as_str() };
         let me = self.clone();
         let ticket = match vect_perf::governor::enter(root, false, Box::new(move || me.stop())) {
@@ -233,4 +293,25 @@ impl QueryStop {
         }
         out.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
     }
+}
+
+thread_local! {
+    /// Остановка, под которой стоит поток ([`QueryStop::enter`]).
+    static CURRENT: std::cell::RefCell<Option<QueryStop>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Событие salsa `WillCheckCancellation` (вход в запрос): остановка потока
+/// поднята — взвести токены её снимков, чтобы проверка, идущая следом,
+/// раскрутила запрос (см. [`QueryStop::attach`]). Горячий путь: без
+/// остановки — одно чтение thread-local.
+pub(crate) fn recheck_current() {
+    CURRENT.with(|current| {
+        if let Ok(current) = current.try_borrow()
+            && let Some(stop) = current.as_ref()
+            && stop.is_stopped()
+        {
+            stop.recancel();
+        }
+    });
 }

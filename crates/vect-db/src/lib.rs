@@ -590,6 +590,9 @@ fn build_database(
             // R8: пишущий клон поднял флаг ревизии и ждёт остальных —
             // двери rdex в их запросах должны остановиться (`cancel`).
             salsa::EventKind::DidSetCancellationFlag => writes.bump(),
+            // Вход в запрос: поднятая остановка потока не теряется сбросом
+            // токена salsa между запросами (`cancel::recheck_current`).
+            salsa::EventKind::WillCheckCancellation => cancel::recheck_current(),
             // `Debug` ключа печатает `имя(Id(n))`: salsa подключает базу
             // к потоку на время исполнения запроса, и имя ингредиента
             // доступно. Без подключённой базы печатались бы голые индексы.
