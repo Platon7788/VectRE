@@ -1,0 +1,221 @@
+use super::*;
+
+fn names(text: &str) -> Vec<String> {
+    undefined_reads(text).expect("checked").into_iter().map(|r| r.name).collect()
+}
+
+/// reborn `0x10001A32` до CS-0 (VERIFY-1 RED): `v26 = v24` на NULL-пути.
+const RED_A32: &str = "#include <stdint.h>
+uint32_t sub_10001A32(uint32_t a0, uint32_t a1, uint32_t a2) {
+    uint32_t v24;
+    uint32_t v26;
+    uint32_t v31;
+    uint32_t v42;
+    uint32_t s_m8;
+    uint32_t s4 = a2;
+    s_m8 = (uint32_t)(a0);
+    if ((uint8_t)(s4 == 0)) {
+        s_m8 = 0;
+        v26 = v24;
+    } else {
+        v26 = (uint32_t)(s4);
+        v31 = (uint32_t)(*(uint32_t *)((uint32_t)((uint32_t)(v26) + (uint32_t)28)));
+        s_m8 = (uint32_t)(v31);
+    }
+    v42 = (uint32_t)(s_m8);
+    return v42;
+}
+";
+
+#[test]
+fn red_a32_reads_entry_eax() {
+    let r = undefined_reads(RED_A32).unwrap();
+    assert_eq!(r, vec![UndefinedRead { name: "v24".into(), line: 12 }]);
+}
+
+#[test]
+fn both_arms_define() {
+    let t = "uint32_t f(uint32_t a0) {
+    uint32_t v1;
+    if (a0) {
+        v1 = 1;
+    } else {
+        v1 = 2;
+    }
+    return v1;
+}
+";
+    assert!(names(t).is_empty());
+}
+
+#[test]
+fn one_arm_defines() {
+    let t = "uint32_t f(uint32_t a0) {
+    uint32_t v1;
+    if (a0) {
+        v1 = 1;
+    }
+    return v1;
+}
+";
+    assert_eq!(names(t), ["v1"]);
+}
+
+#[test]
+fn loop_body_may_not_run() {
+    let t = "uint32_t f(uint32_t a0) {
+    uint32_t v1;
+    while ((a0 != 0)) {
+        v1 = a0;
+        a0 = (a0 - 1);
+    }
+    return v1;
+}
+";
+    assert_eq!(names(t), ["v1"]);
+}
+
+#[test]
+fn do_while_runs_once_and_break_exits() {
+    let t = "uint32_t f(uint32_t a0) {
+    uint32_t v1;
+    uint32_t v2;
+    do {
+        v1 = a0;
+        if (a0) {
+            break;
+        }
+        v2 = v1;
+    } while (v2);
+    return v1;
+}
+";
+    assert!(names(t).is_empty());
+}
+
+#[test]
+fn goto_back_and_labels() {
+    let t = "uint32_t f(uint32_t a0) {
+    uint32_t v1;
+    goto L_2;
+L_1:
+    return v1;
+L_2:
+    v1 = a0;
+    goto L_1;
+}
+";
+    assert!(names(t).is_empty());
+    let t = "uint32_t f(uint32_t a0) {
+    uint32_t v1;
+    if (a0) {
+        goto L_1;
+    }
+    v1 = a0;
+L_1:
+    return v1;
+}
+";
+    assert_eq!(names(t), ["v1"]);
+}
+
+#[test]
+fn switch_without_default_skips_the_body() {
+    let t = "uint32_t f(uint32_t a0) {
+    uint32_t v1;
+    switch (a0) {
+        case 0:
+            v1 = 1;
+            break;
+        case 1:
+            v1 = 2;
+            break;
+    }
+    return v1;
+}
+";
+    assert_eq!(names(t), ["v1"]);
+    let with_default = t.replace("        case 1:\n", "        default:\n");
+    assert!(names(&with_default).is_empty());
+}
+
+#[test]
+fn undeclared_slot_is_undefined_even_when_written() {
+    let t = "void f(uint32_t a0) {
+    s0 = 268998608;
+    return;
+}
+";
+    assert_eq!(names(t), ["s0"]);
+}
+
+#[test]
+fn initialized_declarations_fields_and_unreachable() {
+    let t = "#include <stdint.h>
+uint64_t __vect_fs_base(void);
+struct T { uint32_t v9; };
+uint32_t f(struct T *a0) {
+    uint64_t v7 = __vect_fs_base();
+    uint32_t s4 = a0;
+    uint32_t v9;
+    v9 = (a0->v9 + s4 + v7);
+    return v9;
+    v9 = v3;
+}
+";
+    assert!(names(t).is_empty());
+}
+
+#[test]
+fn for_step_and_comments() {
+    let t = "uint32_t f(uint32_t a0) {
+    uint32_t v1;
+    uint32_t v2;
+    v1 = 0;
+    for (v1; (v1 < a0); v2) {
+        v2 = (v1 + 1);
+    }
+    /* tail ABI arguments unresolved */ return ((uint32_t (*)())(v1))();
+}
+";
+    assert!(names(t).is_empty());
+}
+
+#[test]
+fn unknown_line_is_not_a_pass() {
+    let t = "uint32_t f(uint32_t a0) {
+    weird stuff here
+}
+";
+    assert!(matches!(undefined_reads(t), Err(CheckSkip::Unparsed { line: 2, .. })));
+    assert_eq!(undefined_reads("#include <stdint.h>\n/* empty */\n"), Err(CheckSkip::NoFunction));
+}
+
+#[test]
+fn constant_conditions() {
+    // `while (16)` — выход только по `break`.
+    let t = "uint64_t f(uint64_t a0) {
+    uint64_t v15;
+    while (16) {
+        v15 = a0;
+        if ((uint8_t)(a0 == 0)) {
+            break;
+        }
+    }
+    return v15;
+}
+";
+    assert!(names(t).is_empty());
+    let t = "uint64_t f(uint64_t a0) {
+    uint64_t v1;
+    do {
+        v1 = a0;
+    } while (0);
+    if ((uint8_t)(0)) {
+        return a0;
+    }
+    return v1;
+}
+";
+    assert!(names(t).is_empty());
+}

@@ -111,3 +111,5 @@ acfe8111f1cf269b906c69cd217323e09cc207e5
 91aee5e4ff8632ec026accee254841079c7618bc
 # CS-0: c_print.rs -> c_print/{expr,frame_slots,printer}.rs (pure move)
 d0b9f997e6fea7b4627bf03df053f0ba36f2bf8b
+# CS-0: out_of_ssa.rs -> out_of_ssa/{lower,liveness,coalesce,check,reaching,c_model,helpers,bitset}.rs (pure move)
+d572479a92014646235049dec765866ad46854e3
