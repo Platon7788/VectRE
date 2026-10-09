@@ -796,3 +796,26 @@ async fn disasm_names_the_frame_beside_the_machine_text() {
     }
     assert!(framed > 0, "x86 -Od reads its arguments through ebp");
 }
+
+/// MCP-02: `tools/list` объясняет оба числа `signature` и пример с дырами —
+/// в описании инструмента и в описаниях полей схемы ответа.
+#[tokio::test(flavor = "multi_thread")]
+async fn signature_tells_min_arity_from_confirmed_params_in_tools_list() {
+    let live = start().await;
+    let tools = live.client.list_all_tools().await.unwrap();
+    let sig = tools.iter().find(|t| t.name == "signature").unwrap();
+    let d = sig.description.as_deref().unwrap();
+    assert!(d.contains("min_arity") && d.contains("confirmed_params") && d.contains("дыры"), "{d}");
+    let schema = Value::Object((**sig.output_schema.as_ref().unwrap()).clone());
+    for f in ["confirmed", "min_arity", "confirmed_params"] {
+        let desc = schema["properties"][f]["description"].as_str().unwrap_or_default();
+        assert!(!desc.is_empty(), "{f}: no description in the output schema");
+    }
+    assert!(
+        schema["properties"]["confirmed"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("confirmed_params` = 1"),
+        "{schema}"
+    );
+}

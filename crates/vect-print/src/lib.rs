@@ -427,11 +427,13 @@ fn diagnostics_text(ds: &[Diagnostic]) -> String {
 
 /// Текст подкоманды `signature`.
 ///
-/// `params: N (confirmed M)` — два разных числа: `N` — сколько позиций у
-/// функции по нашему разбору, `M` — сколько из них подтверждены её
-/// собственным кодом; остальные держатся на гипотезах вызывающих. Читателю
-/// нужны оба, иначе «три параметра» звучит одинаково уверенно и там, где
-/// три раза прочитан регистр, и там, где вызывающий трижды что-то положил.
+/// `params: N (min arity A, confirmed C)` — три разных числа: `N` — сколько
+/// позиций у функции по нашему разбору; `A` — наименьшая доказанная арность
+/// (единица плюс старшая подтверждённая позиция, гипотезы ниже неё —
+/// «дыры»); `C` — сколько позиций подтверждены её собственным кодом,
+/// остальные держатся на гипотезах вызывающих. Читателю нужны все, иначе
+/// «три параметра» звучит одинаково уверенно и там, где трижды прочитан
+/// регистр, и там, где прочитан только третий (MCP-02: `A` 3, `C` 1).
 pub fn signature(path: &str, bits: u32, addr: u64, s: &Partial<Signature>, abi: &Abi) -> String {
     let v = &s.value;
     let mut out =
@@ -442,7 +444,13 @@ pub fn signature(path: &str, bits: u32, addr: u64, s: &Partial<Signature>, abi: 
         convention_word(v.convention),
         mark(v.convention_confidence)
     );
-    let _ = writeln!(out, "  params: {} (confirmed {})", v.count(), v.confirmed_count());
+    let _ = writeln!(
+        out,
+        "  params: {} (min arity {}, confirmed {})",
+        v.count(),
+        v.confirmed_count(),
+        v.confirmed_params()
+    );
     for p in &v.params {
         out.push_str(&param_line(p, abi));
     }

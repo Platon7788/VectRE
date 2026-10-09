@@ -104,7 +104,7 @@ impl VectServer {
 
     #[tool(
         name = "signature",
-        description = "Сигнатура функции: параметры, возврат, соглашение, сохраняемые регистры; текст — как `vectre signature`. Функция, которую разобрать не удалось, тоже отвечает: `done` = false и причина в `diagnostics`",
+        description = "Сигнатура функции: параметры, возврат, соглашение, сохраняемые регистры; текст — как `vectre signature`. `min_arity` (= прежнее `confirmed`) — старшая подтверждённая позиция + 1, `confirmed_params` — сколько позиций подтверждено: rcx, rdx — гипотезы, r8 подтверждён → 3 и 1 (дыры). Неразобранная функция тоже отвечает: `done` = false, причина в `diagnostics`",
         output_schema = schema_for_type::<SignatureOut>()
     )]
     async fn signature(
@@ -142,6 +142,8 @@ impl VectServer {
                         })
                         .collect(),
                     confirmed: v.confirmed_count(),
+                    min_arity: v.confirmed_count(),
+                    confirmed_params: v.confirmed_params(),
                     ret: v.ret.map(|r| RetOut {
                         kind: format!("{:?}", r.kind).to_lowercase(),
                         size: r.size,

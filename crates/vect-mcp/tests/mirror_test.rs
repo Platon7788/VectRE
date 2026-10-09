@@ -121,8 +121,17 @@ fn structure_checks(sc: &Scenario, p: &Probe, got: &CallToolResult) {
         (Group::Entry, "signature") => {
             addr_is_entry();
             // Подтверждённых не больше, чем всего: `confirmed` — префикс.
-            let params = out["params"].as_array().unwrap().len() as u64;
-            assert!(out["confirmed"].as_u64().unwrap() <= params, "{path}");
+            let params = out["params"].as_array().unwrap();
+            let n = params.len() as u64;
+            assert!(out["confirmed"].as_u64().unwrap() <= n, "{path}");
+            // MCP-02: `min_arity` — то же число, `confirmed_params` — счёт
+            // `confirmed`; дыры — разница, текст называет оба.
+            let min = out["min_arity"].as_u64().unwrap();
+            let counted = params.iter().filter(|p| p["confidence"] == "confirmed").count() as u64;
+            assert_eq!(min, out["confirmed"].as_u64().unwrap(), "{path}");
+            assert_eq!(out["confirmed_params"].as_u64().unwrap(), counted, "{path}");
+            assert!(counted <= min, "{path}");
+            assert!(printed.contains(&format!("(min arity {min}, confirmed {counted})")), "{path}");
         }
         (Group::Entry, "frame") => {
             addr_is_entry();

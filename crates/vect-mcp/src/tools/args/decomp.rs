@@ -52,8 +52,17 @@ pub struct SignatureOut {
     pub confidence: String,
     /// Все позиции, включая достроенные гипотезами.
     pub params: Vec<ParamOut>,
-    /// Сколько позиций подтверждено кодом самой функции.
+    /// Прежнее имя `min_arity` (MCP-02): наименьшая доказанная арность —
+    /// старшая подтверждённая позиция + 1, а не число подтверждённых.
+    /// Пример с дырами: `params` = [rcx hypothesis, rdx hypothesis, r8
+    /// confirmed] → `confirmed` = `min_arity` = 3, `confirmed_params` = 1.
     pub confirmed: usize,
+    /// Наименьшая доказанная арность (граница префикса): старшая
+    /// подтверждённая позиция + 1; гипотезы ниже неё — дыры.
+    pub min_arity: usize,
+    /// Сколько позиций `params` подтверждено кодом самой функции (число
+    /// `confidence: "confirmed"`).
+    pub confirmed_params: usize,
     pub ret: Option<RetOut>,
     pub purge: u32,
     pub preserved: Vec<String>,

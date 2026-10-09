@@ -64,7 +64,9 @@ fn win64_two_used_registers_are_two_confirmed_params() {
     assert_eq!(s.purge, 0);
 }
 
-/// Win64: используется только r8 — rcx и rdx заполнены гипотезами, count 3, confirmed_count 3.
+/// Win64: используется только r8 — rcx и rdx заполнены гипотезами, count 3,
+/// confirmed_count (наименьшая арность) 3, confirmed_params 1 — две дыры
+/// (MCP-02).
 #[test]
 fn a_gap_before_a_used_register_is_filled_with_hypotheses() {
     let ssa = build(64, |a| {
@@ -76,6 +78,7 @@ fn a_gap_before_a_used_register_is_filled_with_hypotheses() {
     let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
     assert_eq!(s.count(), 3);
     assert_eq!(s.confirmed_count(), 3);
+    assert_eq!(s.confirmed_params(), 1, "two hypothesis holes below the confirmed r8");
     assert_eq!(s.params[0].confidence, Confidence::Hypothesis);
     assert_eq!(s.params[2].confidence, Confidence::Confirmed);
     assert_eq!(s.confidence, Confidence::Hypothesis);
