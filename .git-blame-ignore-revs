@@ -101,3 +101,5 @@ c27d953e984ec4b469b1da5daa1dbd872353725f
 195212ed6a965ad7581e1e36b4f149d4de3eeebd
 # MCP-1: vect-mcp headless.rs -> headless/{project,tests}.rs, gui.rs -> gui/backend.rs (pure move)
 2a9fd810f874c0191a967fce858d31a625ae3343
+# INT-1: jump-table gold tests leave structure_gold_test.rs (pure move)
+7811a522568480462581c16bb331203e87948e56
