@@ -30,7 +30,7 @@
 | R8 | done (task R8) | в коде: `Cancel` во всех `_with`-дверях; без двери — `rebuild_imports_from_memory*`, `thread_stacks_all` (повтор ниже) |
 | R9 | in progress — T0, T1 merged; T2 pending review | ждём T3c–T5 для стадии CS (приоритет ниже) |
 | R10 | queued — order pending owner | **закрыть**: демангл один — `rdex::demangle` через фасад (R18); у VectRE своего нет (ниже) |
-| R11 | done (task R11) | в коде: ограда `rdex_facade_only`, пин `FACTS_VERSION == 17` (F17, 2026-10-02: блок 17 K1, additive — кучи захваченного процесса `rdex::dump_heap`; потребитель — запрос `vect_db::dump_heaps`, строки отказов в диагностике образа, MCP `heaps`; поднят с локального `main` 9d126cfd до публикации; `refs/facts/published` = 534af005 — версия 16; до того F16 — блок 16 P4, additive — запрос виртуальных вызовов, потребитель CLS; F15 — блок 15 R27, breaking; F14 — блок 14 R25, breaking; F13 — блок 13 DEMANGLE-SIG, F12 — блок 12 FUZZ-F1) |
+| R11 | done (task R11) | в коде: ограда `rdex_facade_only`, пин `FACTS_VERSION == 19` (F19, 2026-10-09: блок 19 K2 + WOW64-CTX + MODSRC, additive — перепись объектов дампа `rdex::objects`, контекст потока нужной ширины, набор модулей дампа; потребители — CLS / окно куч и первый читатель контекстов и набора модулей, сейчас не адаптировано ничего; поднят с локального `main` 0d93a343 до публикации; `refs/facts/published` = eb905e80 — версия 18; до того F18 — блок 18 PEB-TEB64, additive; F17, 2026-10-02: блок 17 K1, additive — кучи захваченного процесса `rdex::dump_heap`; потребитель — запрос `vect_db::dump_heaps`, строки отказов в диагностике образа, MCP `heaps`; поднят с локального `main` 9d126cfd до публикации; `refs/facts/published` = 534af005 — версия 16; до того F16 — блок 16 P4, additive — запрос виртуальных вызовов, потребитель CLS; F15 — блок 15 R27, breaking; F14 — блок 14 R25, breaking; F13 — блок 13 DEMANGLE-SIG, F12 — блок 12 FUZZ-F1) |
 | R12 | answered (task DEPS) | — |
 | R13 | done, awaiting review (task R13, rounds 1–3) | в коде: EXT-1 `99c1783` — `disjoint_functions` удалён, `PE0068` в диагностике |
 | R14 | done (FACADE2/3) | в коде (п. 1–4, 6); п. 5 `ImageSource` не нужен — дамп различаем по `DumpMeta` |
@@ -975,3 +975,28 @@ age, pdb_path }>` по PE и по модулю дампа (как остальн
 кодом при битом каталоге — отдельно от «записи нет»). Когда он появится,
 VectRE удалит свой читатель и возьмёт факт; до тех пор адаптер помечен
 временным в шапке модуля.
+
+**Статус (2026-10-09, MCP-2): не закрыто — читатели вне фасада.** rdex
+сообщил, что R30 опубликован при FACTS 18 (handoff `../remu64/docs/VECTRE-HANDOFF.md`,
+PE-читатели, п. 6): `read_pe_debug_directory(&PeImage)`,
+`read_pe_debug_directory_from_memory(&dyn MemoryTrait, base)` →
+`Result<Vec<DebugEntry>>`, `DebugPayload::CodeView(PdbInfo { guid, age,
+filename })`. Проверка на `../remu64` main `089bae66` (FACTS 18): все пять
+имён (`DebugEntry`, `DebugPayload`, `PdbInfo` и оба читателя) реэкспортированы
+только из корня крейта (`rdex/src/lib.rs:144`), **в `rdex::facts` их нет**
+(`rdex/src/facts.rs` — ни `pe_debug`, ни `DebugEntry`). Ограда VectRE
+`crates/vect-image/tests/rdex_facade_only.rs` пропускает только
+`rdex::facts::…` и исключений не имеет, поэтому `vect_image::codeview`
+остаётся до реэкспорта.
+
+Просьба R30.1: реэкспорт `DebugEntry`, `DebugPayload`, `PdbInfo`,
+`read_pe_debug_directory`, `read_pe_debug_directory_from_memory` (и
+`MAX_DEBUG_ENTRIES`, `MAX_DEBUG_PAYLOAD_SIZE`) в `rdex::facts` — аддитивно,
+FACTS 19; заодно — код отказа у `Err` (сегодня — текст без кода). План
+VectRE на день реэкспорта (готов, ничего не ждёт, кроме фасада): файл —
+`read_pe_debug_directory`, модуль дампа — `…_from_memory`; три состояния
+раздельно (`Ok(vec![])` — каталога нет; `Ok` без `CodeView` — нет RSDS,
+не-RSDS CodeView приходит как `Other`; `Err` — битый каталог → диагностика
+с нашим временным стабильным кодом до кодов rdex); два RSDS, не согласные
+между собой, — отказ, не выбор; PDB рядом — по GUID и age, как сейчас;
+`codeview_test` и `pdb_attachment_test` — поведение то же или объяснено.

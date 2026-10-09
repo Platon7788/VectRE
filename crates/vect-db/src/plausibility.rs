@@ -329,6 +329,13 @@ fn measure(db: &dyn Db, img: ImageInput, start: u64, end: u64, funcs: &[u64]) ->
     ev
 }
 
+/// Сколько найденных функций образа лежит в исключённых областях (строка
+/// переписи `vectre census` и `census` MCP, MEM-1b / MCP-2).
+pub fn excluded_function_count(db: &dyn Db, img: ImageInput) -> usize {
+    let found = functions(db, img);
+    found.iter().filter(|&&f| excluded_region(db, img, f).is_some()).count()
+}
+
 /// Исключённая область, в которой лежит `addr`, если есть.
 pub fn excluded_region(db: &dyn Db, img: ImageInput, addr: u64) -> Option<&RegionVerdict> {
     let all = region_plausibility(db, img);

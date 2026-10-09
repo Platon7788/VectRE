@@ -264,6 +264,21 @@ keys! {
     ),
     AgentsPanelCalls => ("{n} вызовов, последний {ago} назад", "{n} calls, the last {ago} ago"),
     AgentUndoAll => ("Отменить всё агента", "Undo all of the agent"),
+    // MCP-2: просьба агента закрыть вкладку (решает человек), «Конфликты».
+    AgentAsksClose => (
+        "Агент {agent} просит закрыть {image}",
+        "Agent {agent} asks to close {image}",
+    ),
+    AgentCloseYes => ("Закрыть", "Close"),
+    AgentCloseNo => ("Нет", "No"),
+    ConflictsTitle => ("Конфликты", "Conflicts"),
+    ConflictsHint => (
+        "Элементы, которые за этот сеанс правили несколько происхождений (вы и агенты или разные агенты).",
+        "Items changed in this session by more than one origin (you and agents, or different agents).",
+    ),
+    ConflictName => ("имя", "name"),
+    ConflictComment => ("комментарий", "comment"),
+    ConflictSeed => ("функция", "function"),
     McpUndoneAgent => (
         "Отменено правок агента {agent}: {n}; пропущено (позже менял другой): {skipped}",
         "Reverted edits of agent {agent}: {n}; skipped (changed later by someone else): {skipped}",

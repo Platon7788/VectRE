@@ -151,6 +151,13 @@ impl ImageSlot {
         self.own().is_some_and(|own| own.set_user_seeds(self.image.base(), rvas))
     }
 
+    /// MCP-2: решения пользователя об областях кода из проекта (ключ →
+    /// слово) во вход базы, как [`Self::set_user_seeds`]; GUI ставит свои
+    /// сам — здесь `false`.
+    pub fn set_region_policy(&self, words: &BTreeMap<u64, String>) -> bool {
+        self.own().is_some_and(|own| own.set_region_policy(self.image.base(), words))
+    }
+
     /// Журнал патчей в порядке применения, с числом пересчётов после каждого
     /// (см. [`AppliedPatch`]).
     pub fn patches(&self) -> Vec<AppliedPatch> {

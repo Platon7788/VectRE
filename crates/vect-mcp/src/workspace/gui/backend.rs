@@ -129,7 +129,7 @@ impl Gui {
         &self,
         id: &ImageId,
     ) -> Result<Arc<ImageSlot>, NoSuchImage> {
-        let unknown = || NoSuchImage::Unknown(id.to_string());
+        let unknown = || super::super::ids::unknown(id);
         let entry = {
             let ids = self.ids();
             let n = ids.lookup(&id.0).ok_or_else(unknown)?;
@@ -235,7 +235,8 @@ impl Gui {
             | AgentReply::Gone(_)
             | AgentReply::Undone { .. }
             | AgentReply::Went { .. }
-            | AgentReply::Highlighted { .. } => {
+            | AgentReply::Highlighted { .. }
+            | AgentReply::Ticket { .. } => {
                 Err(OpenFailure::Internal(format!("{path}: unexpected reply of the GUI to `open`")))
             }
         }
@@ -297,7 +298,8 @@ impl Gui {
             AgentReply::Opened { .. }
             | AgentReply::Went { .. }
             | AgentReply::Undone { .. }
-            | AgentReply::Highlighted { .. } => {
+            | AgentReply::Highlighted { .. }
+            | AgentReply::Ticket { .. } => {
                 Err(ProjectFailure::Internal("unexpected reply of the GUI to a write".to_owned()))
             }
         }
@@ -326,6 +328,11 @@ impl Gui {
                 "unexpected reply of the GUI to undo_origin: {other:?}"
             ))),
         }
+    }
+
+    /// MCP-2: знания вкладки, как их опубликовал GUI.
+    pub(crate) fn knowledge(&self, gui_id: u64) -> Option<Arc<super::super::Knowledge>> {
+        self.link.knowledge(gui_id)
     }
 
     // --- Инструменты `gui_*` (MG-5): вид GUI, не проект. ---

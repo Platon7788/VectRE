@@ -22,11 +22,13 @@
 //! общие для всех клиентов.
 
 mod api;
+mod api_mcp2;
 mod edits;
 pub mod gui;
 mod headless;
 mod ids;
 mod reads;
+mod requests;
 mod slot;
 
 use std::collections::BTreeMap;
@@ -39,13 +41,15 @@ use vect_db::{Database, ImageInput, OpenError, PatchError};
 use vect_image::Image;
 use vect_project::{ImageKind, Project, is_share_or_device};
 
+pub use api_mcp2::GuiActionFailure;
 pub use edits::Expect;
 pub use gui::{
     AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, ContextWatch, CurrentView, Delivered,
-    GuiContext, GuiFunction, GuiGone, GuiLink, GuiProject, HighlightMode, MAX_HIGHLIGHT,
+    GuiContext, GuiFunction, GuiGone, GuiLink, GuiProject, GuiSample, HighlightMode, MAX_HIGHLIGHT,
     MESSAGE_INTERVAL, MessageLevel, SlotGone, TabGone, TabInfo, TabRef, TabState, context_moved,
 };
 pub use reads::{ReadError, with_tool};
+pub use requests::{CLOSE_TTL, CloseRequest, CloseState, Knowledge, KnownItem, TabAnalysis};
 
 /// Отказ синхронного API отдельного сервера в GUI-хосте.
 const BLOCKING_IN_GUI: &str =
@@ -60,7 +64,7 @@ fn kind_of(image: &Image) -> ImageKind {
 /// Идентификатор открытого образа (MCP-1): имя файла (`Engine.dll`), у
 /// второго одноимённого — с суффиксом хеша пути (`Engine.dll~3f2a`);
 /// повторный `open` того же файла возвращает тот же идентификатор. Агент
-/// может звать образ и старым `imgN`, путём или `sha:<префикс>` — правила в
+/// может звать образ и старым `imgN`, путём или `path:<префикс>` — правила в
 /// `ids`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ImageId(pub String);
@@ -532,7 +536,7 @@ impl Workspace {
     /// Слот образа — или почему его нет (в GUI-хосте: вкладку закрыли).
     pub fn resolve(&self, id: &ImageId) -> Result<Arc<ImageSlot>, NoSuchImage> {
         match &self.backend {
-            Backend::Headless(h) => h.get(id).ok_or_else(|| NoSuchImage::Unknown(id.to_string())),
+            Backend::Headless(h) => h.get(id).ok_or_else(|| ids::unknown(id)),
             Backend::Gui(g) => g.resolve(id),
         }
     }

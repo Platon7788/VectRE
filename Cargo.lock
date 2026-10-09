@@ -5448,6 +5448,7 @@ dependencies = [
  "rand 0.10.3",
  "rdex",
  "redb",
+ "regex",
  "reqwest",
  "rmcp",
  "schemars",

@@ -23,11 +23,17 @@ pub(crate) struct ContextCell {
     /// Overlay по `gui_id` вкладки проекта и версия имён, из которой он
     /// собран.
     overlays: RwLock<HashMap<u64, (u64, Overlay)>>,
+    /// MCP-2: знания вкладки проекта с происхождением (`comments`, `names`).
+    knowledge: RwLock<HashMap<u64, Arc<vect_mcp::Knowledge>>>,
 }
 
 impl Default for ContextCell {
     fn default() -> Self {
-        Self { ctx: watch::Sender::new(Arc::default()), overlays: RwLock::default() }
+        Self {
+            ctx: watch::Sender::new(Arc::default()),
+            overlays: RwLock::default(),
+            knowledge: RwLock::default(),
+        }
     }
 }
 
@@ -62,6 +68,18 @@ impl ContextCell {
     /// Оставить overlay только вкладкам, для которых `keep` — `true`.
     pub(crate) fn retain_overlays(&self, mut keep: impl FnMut(u64) -> bool) {
         self.overlays.write().unwrap_or_else(PoisonError::into_inner).retain(|id, _| keep(*id));
+    }
+
+    pub(crate) fn set_knowledge(&self, gui_id: u64, k: Arc<vect_mcp::Knowledge>) {
+        self.knowledge.write().unwrap_or_else(PoisonError::into_inner).insert(gui_id, k);
+    }
+
+    pub(crate) fn retain_knowledge(&self, mut keep: impl FnMut(u64) -> bool) {
+        self.knowledge.write().unwrap_or_else(PoisonError::into_inner).retain(|id, _| keep(*id));
+    }
+
+    pub(crate) fn knowledge(&self, gui_id: u64) -> Option<Arc<vect_mcp::Knowledge>> {
+        self.knowledge.read().unwrap_or_else(PoisonError::into_inner).get(&gui_id).cloned()
     }
 
     pub(crate) fn overlay(&self, gui_id: u64) -> Option<Overlay> {

@@ -14,7 +14,7 @@ use tokio::process::Command;
 const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
 
 /// Инструментов у отдельного сервера (MCP-1: + `server_info`, `changes`, `undo_origin`).
-const TOOLS: usize = 43;
+const TOOLS: usize = 57;
 
 /// Каталог приложения ребёнка (MCP-1): свой, пустой — мост `--stdio` не
 /// найдёт там GUI пользователя и не присоединится к нему.
@@ -42,6 +42,23 @@ async fn over_stdio_functions_prints_what_the_cli_prints() {
 
     let tools = client.list_all_tools().await.unwrap();
     assert_eq!(tools.len(), TOOLS);
+
+    // MCP-2: сборка — коммит и отпечаток исходников бинаря, а не одна метка
+    // HEAD; грязное дерево видно в `build`.
+    let info = client
+        .call_tool(CallToolRequestParams::new("server_info"))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    let src = &info["build_source"];
+    let fp = src["fingerprint"].as_str().unwrap();
+    assert!(fp.len() == 16 && fp.bytes().all(|b| b.is_ascii_hexdigit()), "{info}");
+    let build = info["build"].as_str().unwrap();
+    assert!(build.starts_with(src["commit"].as_str().unwrap()), "{info}");
+    if src["dirty"] == true {
+        assert_eq!(build, format!("{}+dirty.{}", src["commit"].as_str().unwrap(), &fp[..8]));
+    }
 
     let opened =
         client

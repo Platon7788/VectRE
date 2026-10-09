@@ -13,6 +13,14 @@ use std::path::{Path, PathBuf};
 pub const SHORT: usize = 7;
 
 /// Вызвать из `build.rs`.
+///
+/// MCP-2: кроме коммита — отпечаток исходников (`VECTRE_SOURCE`: FNV-1a 64
+/// по путям и байтам `*.rs` / `*.toml` под `crates/`, корневым
+/// `Cargo.toml` и `Cargo.lock`) и «грязное» ли дерево (`VECTRE_DIRTY`:
+/// `1` / `0` по `git status --porcelain` тех же путей; `git` нет —
+/// переменной нет, `server_info` скажет `unknown`). За `crates/` и обоими
+/// файлами build-скрипт следит: правка исходника перезапускает его — бинарь
+/// и так пересобирается, потому что зависит от этих крейтов.
 pub fn emit() {
     let Some(dir) = std::env::var_os("CARGO_MANIFEST_DIR") else { return };
     let Some(found) = resolve(Path::new(&dir)) else { return };
@@ -22,6 +30,73 @@ pub fn emit() {
     if let Some(commit) = found.commit {
         println!("cargo:rustc-env=VECTRE_COMMIT={commit}");
     }
+    let Some(root) = Path::new(&dir).ancestors().find(|d| d.join(".git").exists()) else {
+        return;
+    };
+    for watched in ["crates", "Cargo.toml", "Cargo.lock"] {
+        println!("cargo:rerun-if-changed={}", root.join(watched).display());
+    }
+    println!("cargo:rustc-env=VECTRE_SOURCE={:016x}", source_fingerprint(root));
+    if let Some(dirty) = dirty_tree(root) {
+        println!("cargo:rustc-env=VECTRE_DIRTY={}", u8::from(dirty));
+    }
+}
+
+/// FNV-1a 64 по отсортированным относительным путям и байтам исходников
+/// воркспейса `root` (см. [`emit`]). Не криптография: два дерева с одним
+/// коммитом различаются, одно и то же дерево даёт одно число.
+#[must_use]
+pub fn source_fingerprint(root: &Path) -> u64 {
+    let mut files = Vec::new();
+    collect_sources(&root.join("crates"), &mut files);
+    for f in ["Cargo.toml", "Cargo.lock"] {
+        files.push(root.join(f));
+    }
+    files.sort();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for f in files {
+        let rel = f.strip_prefix(root).unwrap_or(&f).to_string_lossy().replace('\\', "/");
+        eat(rel.as_bytes());
+        eat(&[0]);
+        // Перевод строки не в счёт: `core.autocrlf` не делает дерево другим.
+        let bytes: Vec<u8> =
+            std::fs::read(&f).unwrap_or_default().into_iter().filter(|&b| b != b'\r').collect();
+        eat(&bytes);
+        eat(&[0]);
+    }
+    h
+}
+
+fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if e.file_name() != "target" {
+                collect_sources(&p, out);
+            }
+        } else if p.extension().is_some_and(|x| x == "rs" || x == "toml") {
+            out.push(p);
+        }
+    }
+}
+
+/// Есть ли незакоммиченные правки (и новые файлы) под `crates/`, в
+/// `Cargo.toml`, `Cargo.lock`; `None` — `git` не ответил.
+#[must_use]
+pub fn dirty_tree(root: &Path) -> Option<bool> {
+    let out = std::process::Command::new("git")
+        .args(["status", "--porcelain", "--", "crates", "Cargo.toml", "Cargo.lock"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    out.status.success().then(|| !out.stdout.iter().all(u8::is_ascii_whitespace))
 }
 
 /// Что нашлось в `.git`: коммит и файлы, за которыми следить.
@@ -145,5 +220,40 @@ mod tests {
             let c = f.commit.expect("HEAD resolves");
             assert_eq!(c.len(), SHORT);
         }
+    }
+
+    /// MCP-2: отпечаток меняется с байтами и с путём, не меняется от `\r`
+    /// и от `target/`.
+    #[test]
+    fn the_source_fingerprint_follows_bytes_and_paths_only() {
+        let root = temp("fp");
+        std::fs::create_dir_all(root.join("crates/a/src")).unwrap();
+        std::fs::create_dir_all(root.join("crates/a/target")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(root.join("crates/a/src/lib.rs"), "fn a() {}\n").unwrap();
+        let first = source_fingerprint(&root);
+        std::fs::write(root.join("crates/a/src/lib.rs"), "fn a() {}\r\n").unwrap();
+        std::fs::write(root.join("crates/a/target/x.rs"), "junk").unwrap();
+        std::fs::write(root.join("crates/a/src/notes.md"), "not a source").unwrap();
+        assert_eq!(source_fingerprint(&root), first);
+        std::fs::write(root.join("crates/a/src/lib.rs"), "fn b() {}\n").unwrap();
+        let second = source_fingerprint(&root);
+        assert_ne!(second, first);
+        std::fs::rename(root.join("crates/a/src/lib.rs"), root.join("crates/a/src/main.rs"))
+            .unwrap();
+        assert_ne!(source_fingerprint(&root), second);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_build_label_says_dirty_with_the_fingerprint() {
+        let b = crate::BuildInfo::new("0.1.0", Some("1d743bd"), false);
+        assert_eq!(b.label(), "1d743bd");
+        let clean = b.clone().with_source(Some("0123456789abcdef"), Some("0"));
+        assert_eq!(clean.label(), "1d743bd");
+        let dirty = b.clone().with_source(Some("0123456789abcdef"), Some("1"));
+        assert_eq!(dirty.label(), "1d743bd+dirty.01234567");
+        let unknown = b.with_source(Some("0123456789abcdef"), None);
+        assert_eq!(unknown.label(), "1d743bd+src.01234567");
     }
 }

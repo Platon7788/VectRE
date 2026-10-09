@@ -81,9 +81,9 @@ fn closing_an_epoch_mid_discovery_cancels_it_without_a_memo() {
     let (fresh_db, fresh_img) = vect_db::open(&file).expect("open");
     assert_eq!(after, *functions_of(&fresh_db, fresh_img), "no partial memo");
     // Закрытая эпоха — флаг сразу поднят; чужая — нет.
-    assert!(inbox.cancel_flag(5).is_some_and(|f| f.load(Ordering::Relaxed)));
-    assert!(inbox.cancel_flag(6).is_some_and(|f| !f.load(Ordering::Relaxed)));
-    assert!(inbox.cancel_flag(0).is_none());
+    assert!(inbox.cancel_flag(5).load(Ordering::Relaxed));
+    assert!(!inbox.cancel_flag(6).load(Ordering::Relaxed));
+    assert!(!inbox.cancel_flag(0).load(Ordering::Relaxed), "no tab closes epoch 0");
 }
 
 /// RV-C 19: отмена salsa в задании без эпохи — ответ-отказ «query

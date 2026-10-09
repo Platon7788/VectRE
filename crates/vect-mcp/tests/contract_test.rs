@@ -21,11 +21,14 @@ mod common;
 mod minidump;
 #[path = "../../vect-db/tests/helpers/pe_fixture.rs"]
 mod pe_fixture;
+#[path = "contract_test/schema.rs"]
+mod schema;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use common::{Live, call, start, text};
+use schema::validate;
 use serde_json::{Map, Value, json};
 
 fn corpus(name: &str) -> PathBuf {
@@ -49,119 +52,6 @@ struct Guard(PathBuf);
 impl Drop for Guard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-/// Проверить `value` против JSON Schema `schema` (подмножество, которое
-/// выдаёт `schemars`: `$ref` в `$defs`, `type` строкой или списком,
-/// `anyOf`/`oneOf`/`allOf`, `enum`/`const`, `required`/`properties`/
-/// `additionalProperties`, `items`/`prefixItems`, `minimum`). Ошибки — с
-/// JSON-путём.
-fn validate(schema: &Value, value: &Value, root: &Value, at: &str, errors: &mut Vec<String>) {
-    let Some(schema) = schema.as_object() else {
-        // `true` — любое значение; `false` — никакое.
-        if schema == &Value::Bool(false) {
-            errors.push(format!("{at}: schema `false` admits nothing"));
-        }
-        return;
-    };
-    if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
-        let target =
-            r.strip_prefix("#/").and_then(|p| p.split('/').try_fold(root, |v, seg| v.get(seg)));
-        match target {
-            Some(t) => validate(t, value, root, at, errors),
-            None => errors.push(format!("{at}: unresolved $ref {r}")),
-        }
-    }
-    for key in ["anyOf", "oneOf"] {
-        if let Some(branches) = schema.get(key).and_then(Value::as_array) {
-            let fits = branches.iter().any(|b| {
-                let mut e = Vec::new();
-                validate(b, value, root, at, &mut e);
-                e.is_empty()
-            });
-            if !fits {
-                errors.push(format!("{at}: no {key} branch fits {value}"));
-            }
-        }
-    }
-    if let Some(all) = schema.get("allOf").and_then(Value::as_array) {
-        for b in all {
-            validate(b, value, root, at, errors);
-        }
-    }
-    if let Some(ty) = schema.get("type") {
-        let types: Vec<&str> = match ty {
-            Value::String(s) => vec![s.as_str()],
-            Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
-            _ => Vec::new(),
-        };
-        let fits = types.iter().any(|t| match *t {
-            "object" => value.is_object(),
-            "array" => value.is_array(),
-            "string" => value.is_string(),
-            "integer" => value.is_i64() || value.is_u64(),
-            "number" => value.is_number(),
-            "boolean" => value.is_boolean(),
-            "null" => value.is_null(),
-            _ => false,
-        });
-        if !fits {
-            errors.push(format!("{at}: {value} is not {types:?}"));
-            return;
-        }
-    }
-    if let Some(options) = schema.get("enum").and_then(Value::as_array)
-        && !options.contains(value)
-    {
-        errors.push(format!("{at}: {value} not in enum {options:?}"));
-    }
-    if let Some(c) = schema.get("const")
-        && c != value
-    {
-        errors.push(format!("{at}: {value} != const {c}"));
-    }
-    if let (Some(min), Some(v)) = (schema.get("minimum").and_then(Value::as_f64), value.as_f64())
-        && v < min
-    {
-        errors.push(format!("{at}: {v} < minimum {min}"));
-    }
-    if let Some(obj) = value.as_object() {
-        let props = schema.get("properties").and_then(Value::as_object);
-        if let Some(required) = schema.get("required").and_then(Value::as_array) {
-            for key in required.iter().filter_map(Value::as_str) {
-                if !obj.contains_key(key) {
-                    errors.push(format!("{at}: required `{key}` is missing"));
-                }
-            }
-        }
-        for (key, v) in obj {
-            let path = format!("{at}.{key}");
-            match props.and_then(|p| p.get(key)) {
-                Some(s) => validate(s, v, root, &path, errors),
-                None => match schema.get("additionalProperties") {
-                    Some(Value::Bool(false)) => {
-                        errors.push(format!("{path}: not declared in the schema"));
-                    }
-                    Some(extra @ Value::Object(_)) => validate(extra, v, root, &path, errors),
-                    _ => {}
-                },
-            }
-        }
-    }
-    if let Some(items) = value.as_array() {
-        let prefix = schema.get("prefixItems").and_then(Value::as_array);
-        for (i, v) in items.iter().enumerate() {
-            let path = format!("{at}[{i}]");
-            match prefix.and_then(|p| p.get(i)) {
-                Some(s) => validate(s, v, root, &path, errors),
-                None => {
-                    if let Some(s) = schema.get("items") {
-                        validate(s, v, root, &path, errors);
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -242,6 +132,23 @@ fn payload(tool: &str) -> Payload {
         "gui_context" | "gui_goto" | "gui_highlight" | "gui_focus" | "gui_message" => Text,
         // MCP-1: ответ — и данные, и текст целиком в `text`.
         "server_info" | "changes" | "undo_origin" => Text,
+        // MCP-2: образцы, знания, анализ, дамп, строки, классы.
+        "projects" => Fields(&["current", "recent", "settings_dir"]),
+        "project_samples" => Fields(&["project", "samples"]),
+        "samples_recent" => Fields(&["scope", "samples"]),
+        "comments" | "names" => Fields(&["items", "total", "no_project"]),
+        "analysis_status" => Fields(&["image", "phase", "analyzed", "total", "paused"]),
+        "code_regions" => Fields(&["regions", "excluded_functions"]),
+        "modules" => Fields(&["modules", "hidden", "unloaded"]),
+        "regions" => Fields(&["regions", "total", "guessed_protection"]),
+        "string_xrefs" => Fields(&["addr", "refs"]),
+        "classes" => Fields(&["module", "items", "total", "coverage", "abi_seen"]),
+        "class" => Fields(&["module", "class", "slots", "proof", "derived"]),
+        "vtables" => Fields(&["module", "items", "total"]),
+        "virtual_call" => Fields(&["addr", "slot", "completeness", "reasons", "candidates"]),
+        "gui_open" => Fields(&["image", "path", "tab", "in_project"]),
+        "close_request" | "close_status" => Fields(&["ticket", "decision", "path", "origin"]),
+        "analysis_control" => Fields(&["image", "paused", "changed"]),
         other => panic!("{other}: no entry in `payload` - decide where its answer lives"),
     }
 }
@@ -301,8 +208,48 @@ async fn checked(
         errors.join("\n")
     );
     assert_payload(tool, &args, &result, &structured);
+    // MCP-2: конверт состояния у каждого успешного ответа.
+    let state = structured["status"]["state"].as_str();
+    assert!(state.is_some(), "{tool} {args}: no `status.state` in {structured}");
     seen.insert(tool);
     structured
+}
+
+/// MCP-2: отказ несёт конверт в `_meta["vectre/status"]` (код по тексту), у
+/// ошибки протокола — `error.data.status`; текст отказа — прежний.
+#[tokio::test(flavor = "multi_thread")]
+async fn refusals_and_protocol_errors_carry_the_status_envelope() {
+    let exe = corpus("calls-x64-O2.exe");
+    let live = start().await;
+    let image = common::open(&live, exe.to_str().unwrap()).await;
+    let base =
+        call(&live, "entry", json!({ "image": image })).await.structured_content.unwrap()["addr"]
+            .as_u64()
+            .unwrap();
+    let cases: [(&'static str, Value, &str); 3] = [
+        ("xrefs", json!({ "image": image, "addr": base + 1 }), "not_a_function"),
+        ("signature", json!({ "image": image, "addr": 1 }), "not_code"),
+        ("heaps", json!({ "image": image }), "not_a_dump"),
+    ];
+    for (tool, args, code) in cases {
+        let r = call(&live, tool, args.clone()).await;
+        assert_eq!(r.is_error, Some(true), "{tool} {args}");
+        let meta = r.meta.as_ref().and_then(|m| m.0.get("vectre/status")).cloned();
+        let meta = meta.unwrap_or_else(|| panic!("{tool}: no vectre/status in _meta"));
+        assert_eq!(meta["state"], "refused", "{tool}: {meta}");
+        assert_eq!(meta["code"], code, "{tool}: {meta}");
+        assert_eq!(meta["text"].as_str(), Some(text(&r).as_str()), "{tool}");
+    }
+    let gone = common::try_call(&live, "entry", json!({ "image": "nope.dll" })).await;
+    let rmcp::ServiceError::McpError(e) = gone.unwrap_err() else { panic!("not an MCP error") };
+    let status = &e.data.as_ref().expect("error data")["status"];
+    assert_eq!(status["state"], "gone", "{status}");
+    assert_eq!(status["code"], "no_such_image", "{status}");
+    let bad =
+        common::try_call(&live, "bytes", json!({ "image": image, "addr": base, "len": 1 << 20 }))
+            .await;
+    let rmcp::ServiceError::McpError(e) = bad.unwrap_err() else { panic!("not an MCP error") };
+    assert_eq!(e.data.as_ref().expect("error data")["status"]["state"], "invalid");
 }
 
 /// F17: `heaps` отвечает только дампу. Дамп-фикстура без нитей — обход с
@@ -321,6 +268,13 @@ async fn dump_heaps(live: &Live, schemas: &Map<String, Value>, seen: &mut BTreeS
     checked(live, schemas, seen, "heaps", json!({ "image": image })).await;
     checked(live, schemas, seen, "heaps", json!({ "image": image, "list": "blocks" })).await;
     checked(live, schemas, seen, "heaps", json!({ "image": image, "addr": base })).await;
+    // MCP-2: модули и регионы дампа.
+    let m = checked(live, schemas, seen, "modules", json!({ "image": image })).await;
+    assert_eq!(m["modules"][0]["base"], base, "{m}");
+    assert_eq!(m["status"]["state"], "ok", "{m}");
+    let r = checked(live, schemas, seen, "regions", json!({ "image": image })).await;
+    assert_eq!(r["total"], 1, "{r}");
+    assert_eq!(r["regions"][0]["start"], base, "{r}");
     // LST-4: у дампа без нитей обход куч отказывает — диагностики не пусты,
     // группа несёт свои строки как есть.
     let d = checked(live, schemas, seen, "diagnostics", json!({ "image": image })).await;
@@ -405,7 +359,9 @@ async fn dump_heaps(live: &Live, schemas: &Map<String, Value>, seen: &mut BTreeS
         total: 1,
         next_cursor: Some("cursor".into()),
     };
-    let value = serde_json::to_value(&out).unwrap();
+    let mut value = serde_json::to_value(&out).unwrap();
+    // MCP-2: конверт кладёт сервер, а не структура инструмента.
+    value["status"] = json!({ "state": "ok" });
     let mut errors = Vec::new();
     validate(&schemas["heaps"], &value, &schemas["heaps"], "$", &mut errors);
     assert!(
@@ -466,7 +422,35 @@ async fn exercise(
     checked(live, schemas, seen, "diagnostics", img.clone()).await;
     checked(live, schemas, seen, "imports", img.clone()).await;
     checked(live, schemas, seen, "exports", img.clone()).await;
-    checked(live, schemas, seen, "strings", json!({ "image": image, "limit": 5 })).await;
+    let strings = checked(
+        live,
+        schemas,
+        seen,
+        "strings",
+        json!({ "image": image, "limit": 5, "with_xrefs": true, "kinds": ["ascii"] }),
+    )
+    .await;
+    let s0 = &strings["items"][0];
+    assert_eq!(s0["encoding"], "ascii", "{strings}");
+    assert_eq!(s0["len_chars"], s0["len_bytes"], "{strings}");
+    assert!(s0["xrefs"].is_u64(), "{strings}");
+    checked(live, schemas, seen, "string_xrefs", json!({ "image": image, "addr": s0["addr"] }))
+        .await;
+    // MCP-2: у PE модулей и регионов нет — не ошибка, `not_applicable`.
+    for tool in ["modules", "regions"] {
+        let pe = checked(live, schemas, seen, tool, img.clone()).await;
+        assert_eq!(pe["status"]["state"], "not_applicable", "{pe}");
+        assert_eq!(pe["status"]["code"], "not_a_dump", "{pe}");
+    }
+    let st = checked(live, schemas, seen, "analysis_status", img.clone()).await;
+    assert_eq!(st["phase"], "on_demand", "{st}");
+    let cr = checked(live, schemas, seen, "code_regions", img.clone()).await;
+    assert!(!cr["regions"].as_array().unwrap().is_empty(), "{cr}");
+    let cls = checked(live, schemas, seen, "classes", img.clone()).await;
+    assert_eq!(cls["coverage"], json!(["rtti", "p2"]), "{cls}");
+    checked(live, schemas, seen, "vtables", img.clone()).await;
+    checked(live, schemas, seen, "projects", json!({})).await;
+    checked(live, schemas, seen, "samples_recent", json!({ "scope": "projectless" })).await;
     let bytes =
         checked(live, schemas, seen, "bytes", json!({ "image": image, "addr": main, "len": 4 }))
             .await;
@@ -547,11 +531,40 @@ async fn exercise(
         checked(live, schemas, seen, "make_function", json!({ "image": image, "addr": main + 1 }))
             .await;
     assert_eq!(made["added"], true, "{made}");
+    // MCP-2: знания с происхождением — имя и комментарий этого агента.
+    let names =
+        checked(live, schemas, seen, "names", json!({ "image": image, "names": "full" })).await;
+    let n = &names["items"][0];
+    assert_eq!((n["text"].as_str(), n["addr"].as_u64()), (Some("contract_main"), Some(main)));
+    assert!(n["origin"].as_str().unwrap().starts_with("agent:"), "{names}");
+    assert!(n["at_ms"].is_u64(), "{names}");
+    let auto =
+        checked(live, schemas, seen, "names", json!({ "image": image, "origin": "auto" })).await;
+    assert!(auto["items"].as_array().unwrap().iter().all(|i| i["origin"] == "auto"), "{auto}");
+    let notes = checked(live, schemas, seen, "comments", img.clone()).await;
+    assert_eq!(notes["items"][0]["text"], "contract", "{notes}");
+    let human =
+        checked(live, schemas, seen, "comments", json!({ "image": image, "origin": "human" }))
+            .await;
+    assert_eq!(human["total"], 0, "{human}");
+    let c1 = call(live, "decompile", at.clone()).await;
+    let c2 = call(live, "decompile", at.clone()).await;
+    assert!(text(&c1).contains("contract_main"), "{}", text(&c1));
+    assert_eq!(text(&c1), text(&c2));
+    assert_eq!(c1.structured_content, c2.structured_content);
+    let samples = checked(live, schemas, seen, "project_samples", json!({})).await;
+    let me = &samples["samples"][0];
+    assert_eq!(me["image_id"], image.as_str(), "{samples}");
+    assert_eq!(me["sha256"].as_str().map(str::len), Some(64), "{samples}");
     // MCP-1: кольцо изменений называет три записи; отмена своих правок.
     let ch = checked(live, schemas, seen, "changes", json!({ "limit": 10 })).await;
     assert!(ch["changes"].as_array().unwrap().len() >= 3, "{ch}");
     let undone = checked(live, schemas, seen, "undo_origin", json!({})).await;
     assert_eq!(undone["reverted"], 3, "{undone}");
+    // MCP-2: печать C с именами проекта — из мемо, пока overlay тот же;
+    // откат имени — новый ключ, имя ушло из текста.
+    let after = call(live, "decompile", at.clone()).await;
+    assert!(!text(&after).contains("contract_main"), "{}", text(&after));
     checked(live, schemas, seen, "project_close", json!({})).await;
 
     // Патч теми же байтами: журнал растёт, код не меняется.
@@ -605,37 +618,98 @@ async fn every_tool_answers_a_corpus_image_within_its_output_schema() {
             assert!(props.get("text").is_some(), "{}: `text` is not in the output schema", t.name);
         }
     }
+    classes_shapes(&live, &schemas, &mut seen).await;
     let listed: BTreeSet<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     let missing: Vec<&&str> = listed.iter().filter(|n| !seen.contains(**n)).collect();
     assert!(missing.is_empty(), "tools without a contract case: {missing:?}");
 }
 
-/// Самопроверка валидатора: без неё зелёный контракт мог бы значить
-/// «валидатор ничего не проверяет».
-#[test]
-fn the_validator_rejects_what_does_not_fit() {
-    let schema = json!({
-        "type": "object",
-        "required": ["addr", "items"],
-        "properties": {
-            "addr": { "type": "integer", "minimum": 0 },
-            "name": { "type": ["string", "null"] },
-            "items": { "type": "array", "items": { "$ref": "#/$defs/Item" } },
-        },
-        "$defs": { "Item": { "type": "object", "required": ["kind"],
-            "properties": { "kind": { "enum": ["a", "b"] } } } },
-    });
-    let check = |v: Value| {
-        let mut e = Vec::new();
-        validate(&schema, &v, &schema, "$", &mut e);
-        e
+/// MCP-2: `class` и `virtual_call` на образе корпуса без C++: класса нет —
+/// отказ с текстом; `call [reg+N]` образа `fptr -Od` (вызов через поле
+/// структуры) — ответ открыт (получатель неизвестен, RTTI нет), без
+/// кандидатов. Полные формы сверяются со схемой на собранных вручную
+/// ответах (C++ в корпусе нет; классы настоящих DLL — `tools_test`).
+async fn classes_shapes(
+    live: &Live,
+    schemas: &Map<String, Value>,
+    seen: &mut BTreeSet<&'static str>,
+) {
+    let exe = corpus("fptr-x64-Od.exe");
+    let image = common::open(live, exe.to_str().unwrap()).await;
+    let none = call(live, "class", json!({ "image": image, "name": "Nope" })).await;
+    assert_eq!(none.is_error, Some(true), "{}", text(&none));
+    // Первый `call [reg+N]` по дизассемблеру функций образа.
+    let funcs = call(live, "functions", json!({ "image": image, "limit": 200 })).await;
+    let mut sites = Vec::new();
+    for f in funcs.structured_content.unwrap()["items"].as_array().unwrap() {
+        let d = call(live, "disasm", json!({ "image": image, "addr": f["addr"] })).await;
+        for b in d.structured_content.unwrap()["blocks"].as_array().unwrap() {
+            for i in b["insns"].as_array().unwrap() {
+                let t = i["text"].as_str().unwrap().to_owned();
+                if t.starts_with("call ") && t.contains('[') && !t.contains("rip") {
+                    sites.push((i["addr"].as_u64().unwrap(), t));
+                }
+            }
+        }
+    }
+    let mut site = None;
+    for (addr, _) in &sites {
+        let r = call(live, "virtual_call", json!({ "image": image, "addr": addr })).await;
+        if r.is_error != Some(true) {
+            site = Some(*addr);
+            break;
+        }
+    }
+    let site = site.unwrap_or_else(|| panic!("no call [reg+N] among {sites:?}"));
+    let vc =
+        checked(live, schemas, seen, "virtual_call", json!({ "image": image, "addr": site })).await;
+    assert_eq!(vc["completeness"], "open", "{vc}");
+    assert!(
+        vc["reasons"].as_array().unwrap().iter().any(|r| r["code"] == "unknown_receiver"),
+        "{vc}"
+    );
+    let not_a_call = call(live, "virtual_call", json!({ "image": image, "addr": site + 1 })).await;
+    assert_eq!(not_a_call.is_error, Some(true), "{}", text(&not_a_call));
+
+    use vect_mcp::tools::args::*;
+    let class = ClassOut {
+        class_key: Some("52434c53".into()),
+        key_refusal: None,
+        name: "Foo".into(),
+        raw_name: Some(".?AVFoo@@".into()),
+        tier: "proven".into(),
+        source: "rtti+rttiless".into(),
+        abi: Some("msvc".into()),
+        vtables: vec![0x1000],
+        bases: vec!["52434c54".into()],
+        derived: 1,
     };
-    assert!(check(json!({ "addr": 1, "name": null, "items": [{ "kind": "a" }] })).is_empty());
-    assert!(!check(json!({ "items": [] })).is_empty(), "missing required");
-    assert!(!check(json!({ "addr": -1, "items": [] })).is_empty(), "below minimum");
-    assert!(!check(json!({ "addr": "1", "items": [] })).is_empty(), "wrong type");
-    assert!(!check(json!({ "addr": 1, "items": [{ "kind": "c" }] })).is_empty(), "enum via $ref");
-    assert!(!check(json!({ "addr": 1, "name": 5, "items": [] })).is_empty(), "type list");
+    let detail = ClassDetailOut {
+        module: 0x40_0000,
+        class,
+        slots: vec![SlotOut2 {
+            vtable: 0x1000,
+            index: 0,
+            addr: 0x1000,
+            target: 0x2000,
+            name: Some("Foo::f".into()),
+            slot_kind: "function_entry".into(),
+            symbol: None,
+        }],
+        proof: vec!["why".into()],
+        derived: vec!["52434c55".into()],
+    };
+    let mut value = serde_json::to_value(&detail).unwrap();
+    value["status"] = json!({ "state": "ok" });
+    let mut errors = Vec::new();
+    validate(&schemas["class"], &value, &schemas["class"], "$", &mut errors);
+    assert!(
+        errors.is_empty(),
+        "a full class answer does not fit its schema:\n{}",
+        errors.join("\n")
+    );
+    seen.insert("class");
+    call(live, "close", json!({ "image": image })).await;
 }
 
 /// GUI-хост (MG-5, поддельный GUI `testkit::FakeGuiLink`): у каждого
@@ -721,6 +795,40 @@ async fn every_gui_host_tool_has_a_payload_row_and_gui_tools_fit_their_schemas()
         json!({ "text": "contract", "level": "warn" }),
     )
     .await;
+    // MCP-2: открыть вкладку, попросить закрыть (человек решает), пауза
+    // автоанализа; знания вкладки проекта.
+    let other = corpus("calls-x86-O2.exe");
+    let opened = checked(
+        &live,
+        &schemas,
+        &mut seen,
+        "gui_open",
+        json!({ "path": other.display().to_string(), "into_project": true }),
+    )
+    .await;
+    assert!(opened["warning"].as_str().unwrap().contains("SCR-2"), "{opened}");
+    let other_id = opened["image"].as_str().unwrap().to_owned();
+    let asked =
+        checked(&live, &schemas, &mut seen, "close_request", json!({ "image": other_id })).await;
+    assert_eq!(asked["decision"], "pending", "{asked}");
+    assert_eq!(asked["status"]["state"], "pending", "{asked}");
+    let ticket = asked["ticket"].as_u64().unwrap();
+    assert_eq!(asked["status"]["ticket"], ticket.to_string(), "{asked}");
+    link.decide_close(ticket, true);
+    let decided =
+        checked(&live, &schemas, &mut seen, "close_status", json!({ "ticket": ticket })).await;
+    assert_eq!(decided["decision"], "approved", "{decided}");
+    let paused = checked(
+        &live,
+        &schemas,
+        &mut seen,
+        "analysis_control",
+        json!({ "image": "img1", "action": "pause" }),
+    )
+    .await;
+    assert_eq!((paused["paused"].as_bool(), paused["changed"].as_bool()), (Some(true), Some(true)));
+    let status = call(&live, "analysis_status", json!({ "image": "img1" })).await;
+    assert_eq!(status.structured_content.unwrap()["paused"], true);
     for name in vect_mcp::GUI_ONLY {
         assert!(seen.contains(name), "{name}: no GUI-host contract case");
     }
@@ -753,4 +861,27 @@ async fn disasm_names_the_frame_beside_the_machine_text() {
         }
     }
     assert!(framed > 0, "x86 -Od reads its arguments through ebp");
+}
+
+/// MCP-02: `tools/list` объясняет оба числа `signature` и пример с дырами —
+/// в описании инструмента и в описаниях полей схемы ответа.
+#[tokio::test(flavor = "multi_thread")]
+async fn signature_tells_min_arity_from_confirmed_params_in_tools_list() {
+    let live = start().await;
+    let tools = live.client.list_all_tools().await.unwrap();
+    let sig = tools.iter().find(|t| t.name == "signature").unwrap();
+    let d = sig.description.as_deref().unwrap();
+    assert!(d.contains("min_arity") && d.contains("confirmed_params") && d.contains("дыры"), "{d}");
+    let schema = Value::Object((**sig.output_schema.as_ref().unwrap()).clone());
+    for f in ["confirmed", "min_arity", "confirmed_params"] {
+        let desc = schema["properties"][f]["description"].as_str().unwrap_or_default();
+        assert!(!desc.is_empty(), "{f}: no description in the output schema");
+    }
+    assert!(
+        schema["properties"]["confirmed"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("confirmed_params` = 1"),
+        "{schema}"
+    );
 }

@@ -324,12 +324,13 @@ pub fn module_layout<'db>(db: &'db dyn Db, img: ImageInput, m: ModuleBase<'db>) 
     };
     let end = module.base.saturating_add(module.size);
     // R8: отменяемо (`crate::cancel`), отказ — отмена запроса без memo.
-    let types = crate::cancel::rdex(db, |cancel| image.module_types(base, cancel));
+    // MCP-2: типы модуля — общий запрос (их читают и инструменты классов).
+    let types = crate::module_types(db, img, m).clone();
     // RTTI — первыми: на одном адресе структура из типов (vftable с концом
     // слотов) сильнее записи карты о том же месте — экспортируемых данных
     // (msvcp140 экспортирует свои vftable'ы: прежняя карта оставляла от них
     // `Other` без конца). Сортировка устойчива, дедуп — первое по адресу.
-    let mut items = types.as_ref().map(|t| rtti_items(t, end)).unwrap_or_default();
+    let mut items = types.as_deref().map(|t| rtti_items(t, end)).unwrap_or_default();
     items.sort_by(|a, b| a.start.cmp(&b.start).then(a.symbol.cmp(&b.symbol)));
     let rtti = items.len();
     let mut other = |map_base: u64, data: &[DataSymbol]| {
@@ -349,7 +350,7 @@ pub fn module_layout<'db>(db: &'db dyn Db, img: ImageInput, m: ModuleBase<'db>) 
             other(map.base(), map.data());
         }
     } else if let Some(map) =
-        crate::cancel::rdex(db, |cancel| image.dump_module_map(base, types.as_ref(), cancel))
+        crate::cancel::rdex(db, |cancel| image.dump_module_map(base, types.as_deref(), cancel))
     {
         other(map.base(), map.data());
     }

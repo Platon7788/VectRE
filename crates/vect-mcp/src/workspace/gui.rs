@@ -253,6 +253,15 @@ pub enum AgentCmd {
     /// (простой текст, без управляющих символов, кроме перевода строки). Не
     /// чаще раза в [`MESSAGE_INTERVAL`] — иначе [`AgentReply::Refused`].
     Message { text: String, level: MessageLevel, origin: String },
+    /// MCP-2 (`close_request`): агент просит закрыть вкладку. GUI ничего не
+    /// закрывает сам: строка «агент X просит закрыть …» с кнопками
+    /// «Закрыть» / «Нет» в панели агентов, решение — в
+    /// [`GuiContext::close_requests`]. Ответ — [`AgentReply::Ticket`].
+    CloseRequest { tab: TabRef, origin: String },
+    /// MCP-2 (`analysis_control`): пауза или продолжение автоанализа
+    /// вкладки — через шлюз записей агента (на паузе записей — отказ).
+    /// Ответ — `Done { changed, .. }`.
+    Analysis { tab: TabRef, pause: bool, origin: String },
 }
 
 /// Чем стал `gui_goto` (MCP-1, модель внимания).
@@ -294,6 +303,8 @@ pub enum AgentReply {
     Undone { reverted: usize, skipped: Vec<String> },
     /// `Highlight` исполнен: столько адресов подсвечено на вкладке теперь.
     Highlighted { count: usize },
+    /// `CloseRequest` принят: билет просьбы.
+    Ticket { ticket: u64 },
 }
 
 /// Больше адресов подсветки агента на одной вкладке не бывает (спек MG §8.3).
@@ -318,11 +329,24 @@ pub enum TabGone {
 }
 
 /// Проект, открытый в GUI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GuiProject {
     pub path: PathBuf,
     /// Образов в проекте (ответ `project_open` / `project_save`).
     pub images: usize,
+    /// MCP-2: образцы проекта, как их знает хаб GUI (`project_samples`);
+    /// пусто, пока список не прочитан.
+    pub samples: Vec<GuiSample>,
+}
+
+/// Образец проекта GUI (MCP-2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiSample {
+    pub path: PathBuf,
+    /// `pe` или `minidump`.
+    pub kind: String,
+    /// sha256 содержимого файла, как записан в `.vectre`.
+    pub sha256: Option<[u8; 32]>,
 }
 
 /// Состояние вкладки.
@@ -352,6 +376,8 @@ pub struct TabInfo {
     pub image: Option<Arc<Image>>,
     /// LOG-1: отчёт об открытии слота, если он есть.
     pub open_report: Option<vect_perf::PerfReport>,
+    /// MCP-2: ход анализа вкладки (`analysis_status`).
+    pub analysis: super::TabAnalysis,
 }
 
 impl fmt::Debug for TabInfo {
@@ -397,6 +423,9 @@ pub struct GuiContext {
     /// MCP-1: агенты (`agent:<имя>`), за которыми пользователь следует —
     /// их `gui_goto` двигает его вид.
     pub following: Vec<String>,
+    /// MCP-2: просьбы агентов закрыть образ — ждущие и решённые (решённые
+    /// держатся [`super::CLOSE_TTL`], чтобы `close_status` их увидел).
+    pub close_requests: Vec<super::CloseRequest>,
 }
 
 impl GuiContext {
@@ -479,6 +508,10 @@ pub trait GuiLink: Send + Sync + 'static {
     /// MCP-1: кольцо изменений GUI (записи человека и агентов, вкладки,
     /// анализ) — живёт дольше запуска хоста.
     fn changes(&self) -> Arc<crate::changes::ChangeRing>;
+    /// MCP-2: имена и комментарии вкладки проекта с происхождением, как их
+    /// видит GUI (`comments`, `names`); `None` — вкладки нет или она не в
+    /// проекте.
+    fn knowledge(&self, gui_id: u64) -> Option<Arc<super::Knowledge>>;
 }
 
 /// Слот GUI-хоста: вкладка и связь.

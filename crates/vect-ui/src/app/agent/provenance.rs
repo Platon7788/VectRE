@@ -46,6 +46,8 @@ impl App {
     /// Правка `origin` легла в вид: владелец элемента, событие кольца
     /// изменений, у агента — мигание строки и счёт непросмотренных.
     pub(in crate::app) fn note_edit(&mut self, e: Edit, origin: &str) {
+        // MCP-2: «Конфликты» — кто правил элемент за сеанс.
+        self.note_touched((e.image_id, e.kind, e.rva), e.addr, origin, &e.new);
         self.agent.owners.insert((e.image_id, e.kind, e.rva), origin.to_owned());
         self.agent.owners_since_read.insert((e.image_id, e.kind, e.rva), origin.to_owned());
         let kind = match e.kind {
@@ -145,6 +147,7 @@ impl App {
                 let mut owners: std::collections::HashMap<_, _> = rows.into_iter().collect();
                 owners.extend(self.agent.owners_since_read.iter().map(|(k, v)| (*k, v.clone())));
                 self.agent.owners = owners;
+                self.agent.mcp2.owners_gen += 1;
             }
             Err(err) => tracing::warn!(%err, "project owners not read"),
         }

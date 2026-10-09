@@ -95,17 +95,24 @@ pub fn job_priority(job: &Job) -> JobPriority {
     }
 }
 
-/// Флаг отмены одного задания ([`JobInbox::cancel_flag`]): поднимают
-/// закрытие эпохи, остановка пула и сторож памяти (MEM-1b).
+/// Остановка одного задания ([`JobInbox::cancel_flag`]): поднимают
+/// закрытие эпохи, остановка пула и сторож памяти (MEM-1b). Флаг видят
+/// discovery и пробы rdex; снимки базы, взятые заданием
+/// ([`super::opened::slot_for`]), отменяются ею на входе каждого запроса
+/// salsa — остановку видит и чтение, которое флаг не опрашивает.
 pub(super) struct JobFlag<'a> {
     inbox: Option<&'a JobInbox>,
     epoch: u64,
-    flag: Arc<AtomicBool>,
+    stop: vect_db::QueryStop,
 }
 
 impl JobFlag<'_> {
     pub(super) fn flag(&self) -> &Arc<AtomicBool> {
-        &self.flag
+        self.stop.flag()
+    }
+
+    pub(super) fn stop(&self) -> &vect_db::QueryStop {
+        &self.stop
     }
 }
 
@@ -113,7 +120,7 @@ impl std::ops::Deref for JobFlag<'_> {
     type Target = AtomicBool;
 
     fn deref(&self) -> &AtomicBool {
-        &self.flag
+        self.stop.flag()
     }
 }
 
@@ -122,7 +129,7 @@ impl Drop for JobFlag<'_> {
         let Some(inbox) = self.inbox else { return };
         let mut flags = inbox.cancel_flags.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(list) = flags.get_mut(&self.epoch) {
-            list.retain(|f| !Arc::ptr_eq(f, &self.flag));
+            list.retain(|f| !f.same(&self.stop));
             if list.is_empty() {
                 flags.remove(&self.epoch);
             }
@@ -373,20 +380,18 @@ impl JobInbox {
     /// задания** (MEM-1b: сторож памяти останавливает одно задание, не
     /// вкладку); закрытие эпохи поднимает флаги всех её заданий, флаг уже
     /// поднят, если эпоха закрыта. `None` — задание без эпохи (его не
-    /// отменяют закрытием). Флаг снимается с учёта, когда [`JobFlag`]
-    /// уничтожен.
-    pub(super) fn cancel_flag(&self, epoch: u64) -> Option<JobFlag<'_>> {
-        if epoch == 0 {
-            return None;
-        }
+    /// отменяют закрытием вкладки — только остановкой пула). Флаг снимается
+    /// с учёта, когда [`JobFlag`] уничтожен.
+    pub(super) fn cancel_flag(&self, epoch: u64) -> JobFlag<'_> {
+        let stop = vect_db::QueryStop::new();
         let cancelled = self.cancelled.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.closed.load(Ordering::Relaxed) || cancelled.contains(&epoch) {
-            return Some(JobFlag { inbox: None, epoch, flag: Arc::new(AtomicBool::new(true)) });
+        if self.closed.load(Ordering::Relaxed) || (epoch != 0 && cancelled.contains(&epoch)) {
+            stop.stop();
+            return JobFlag { inbox: None, epoch, stop };
         }
-        let flag = Arc::new(AtomicBool::new(false));
         let mut flags = self.cancel_flags.lock().unwrap_or_else(PoisonError::into_inner);
-        flags.entry(epoch).or_default().push(Arc::clone(&flag));
-        Some(JobFlag { inbox: Some(self), epoch, flag })
+        flags.entry(epoch).or_default().push(stop.clone());
+        JobFlag { inbox: Some(self), epoch, stop }
     }
 
     /// Пометить эпоху закрытой и поднять флаги её заданий.
@@ -394,8 +399,8 @@ impl JobInbox {
         let mut cancelled = self.cancelled.lock().unwrap_or_else(PoisonError::into_inner);
         cancelled.insert(epoch);
         let flags = self.cancel_flags.lock().unwrap_or_else(PoisonError::into_inner).remove(&epoch);
-        for flag in flags.into_iter().flatten() {
-            flag.store(true, Ordering::Relaxed);
+        for stop in flags.into_iter().flatten() {
+            stop.stop();
         }
         drop(cancelled);
         // MG-3: идущие чтения агента этой вкладки — остановить: повтор
@@ -487,8 +492,8 @@ impl JobInbox {
             let _cancelled = self.cancelled.lock().unwrap_or_else(PoisonError::into_inner);
             self.closed.store(true, Ordering::Relaxed);
             let mut flags = self.cancel_flags.lock().unwrap_or_else(PoisonError::into_inner);
-            for flag in flags.drain().flat_map(|(_, f)| f) {
-                flag.store(true, Ordering::Relaxed);
+            for stop in flags.drain().flat_map(|(_, f)| f) {
+                stop.stop();
             }
         }
         // MG-3: задания агента в очереди роняются вместе с ней — их вызовы

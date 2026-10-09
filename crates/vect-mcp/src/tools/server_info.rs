@@ -81,6 +81,18 @@ pub struct CallerOut {
     pub bridge_pid: Option<u32>,
 }
 
+/// Из чего собран бинарь (MCP-2).
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct BuildSourceOut {
+    /// Короткий коммит HEAD при сборке (`unknown` вне git).
+    pub commit: String,
+    /// Отпечаток исходников (FNV-1a 64 по `crates/**.rs|toml`, `Cargo.toml`,
+    /// `Cargo.lock`), hex; `unknown` — не поставлен.
+    pub fingerprint: String,
+    /// Дерево было с незакоммиченными правками; `null` — неизвестно.
+    pub dirty: Option<bool>,
+}
+
 /// Ответ `server_info`.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ServerInfoOut {
@@ -89,8 +101,11 @@ pub struct ServerInfoOut {
     /// `gui` или `headless`.
     pub host: String,
     pub version: String,
-    /// Коммит сборки.
+    /// Сборка: короткий коммит; собрано из дерева с незакоммиченными
+    /// правками — `<коммит>+dirty.<отпечаток исходников>` (MCP-2).
     pub build: String,
+    /// MCP-2: из чего собрано — коммит, отпечаток исходников, грязное ли дерево.
+    pub build_source: BuildSourceOut,
     /// `release` или `debug`.
     pub profile: String,
     /// Версия протокола MCP этого вызова.
@@ -230,7 +245,12 @@ impl VectServer {
             server: if gui_host { "vectre-gui" } else { "vectre-mcp" }.to_owned(),
             host: if gui_host { "gui" } else { "headless" }.to_owned(),
             version: build.version.clone(),
-            build: build.commit.clone(),
+            build: build.label(),
+            build_source: BuildSourceOut {
+                commit: build.commit.clone(),
+                fingerprint: build.source.clone(),
+                dirty: build.dirty,
+            },
             profile: build.profile.to_owned(),
             protocol: ctx.protocol_version().map(|v| v.as_str().to_owned()),
             transport: self.host.transport.to_owned(),

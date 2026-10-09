@@ -20,10 +20,14 @@ mod decomp;
 mod disasm;
 mod gui;
 mod names;
+mod samples;
+mod text_data;
 
 pub use changes::*;
 pub use decomp::*;
 pub use gui::*;
+pub use samples::*;
+pub use text_data::*;
 
 /// `open(path)`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -102,24 +106,6 @@ pub struct FindBytesArgs {
     #[serde(default)]
     pub cursor: Option<String>,
     /// Сколько находок вернуть за раз: по умолчанию 500, от 1 до 10 000.
-    #[serde(default)]
-    #[schemars(range(min = 1, max = 10_000))]
-    pub limit: Option<usize>,
-}
-
-/// `strings(image, min_len?, cursor?, limit?)`.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct StringsArgs {
-    /// Идентификатор образа из `open`.
-    pub image: String,
-    /// Минимальная длина строки (по умолчанию 5; меньше 4 не бывает).
-    #[serde(default)]
-    pub min_len: Option<usize>,
-    /// Курсор из предыдущего ответа (`next_cursor`) того же инструмента,
-    /// образа и аргументов; курсор другого запроса отвергается.
-    #[serde(default)]
-    pub cursor: Option<String>,
-    /// Сколько строк вернуть за раз: по умолчанию 500, от 1 до 10 000.
     #[serde(default)]
     #[schemars(range(min = 1, max = 10_000))]
     pub limit: Option<usize>,
@@ -443,24 +429,6 @@ pub struct FindBytesOut {
     pub next_cursor: Option<String>,
 }
 
-/// Строка образа.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct StringOut {
-    pub addr: u64,
-    /// `ascii` или `utf16`.
-    pub kind: String,
-    pub text: String,
-}
-
-/// Ответ `strings`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct StringsOut {
-    pub items: Vec<StringOut>,
-    /// Сколько строк всего (не короче `min_len`).
-    pub total: usize,
-    pub next_cursor: Option<String>,
-}
-
 /// Строка ответа `functions`.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct FunctionItem {
@@ -569,6 +537,12 @@ pub struct XrefsOut {
     pub addr: u64,
     pub from: Vec<XrefOut>,
     pub to: Vec<XrefOut>,
+    /// MCP-2, `kind=data|all`: кто ссылается на `addr` как на данные.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_from: Option<Vec<DataXrefOut>>,
+    /// MCP-2, `kind=data|all` у функции: на какие данные ссылается она.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_to: Option<Vec<DataXrefOut>>,
 }
 
 /// Search pages in increasing address order, with optional text rules/scope.
@@ -709,6 +683,9 @@ pub struct CensusOut {
     pub refused: usize,
     /// По кодировке — все встреченные: полная таблица `Census::by_code`.
     pub by_code: Vec<CodeTally>,
+    /// MEM-1b / MCP-2: функций в областях кода, исключённых из
+    /// межпроцедурного анализа (`code_regions`).
+    pub excluded_functions: usize,
 }
 
 /// Адрес функции и что с ней не так.

@@ -65,7 +65,7 @@ fn a_signature_prints_one_line_per_field_and_a_mark_per_uncertain_fact() {
         text,
         "a.exe: 64-bit, signature of 0x140001000 (hypothesis)\n\
          \x20 convention: win64\n\
-         \x20 params: 4 (confirmed 3)\n\
+         \x20 params: 4 (min arity 3, confirmed 2)\n\
          \x20   0: rcx int:8\n\
          \x20   1: rdx int:8 ?\n\
          \x20   2: xmm2 float:8\n\
@@ -88,7 +88,7 @@ fn a_void_return_says_void_and_an_empty_preserved_list_says_none() {
     assert!(text.contains("  convention: cdecl ?\n"), "{text}");
     assert!(text.contains("  returns: void\n"), "{text}");
     assert!(text.contains("  preserved: none\n"), "{text}");
-    assert!(text.contains("  params: 0 (confirmed 0)\n"), "{text}");
+    assert!(text.contains("  params: 0 (min arity 0, confirmed 0)\n"), "{text}");
 }
 
 #[test]

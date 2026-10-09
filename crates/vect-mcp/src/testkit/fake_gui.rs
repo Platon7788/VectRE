@@ -22,9 +22,9 @@ use vect_image::Image;
 use vect_project::{ImageKind, canonical_path, input_annotation_key};
 
 use crate::workspace::{
-    AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, ContextWatch, CurrentView, Delivered,
-    GuiContext, GuiGone, GuiLink, GuiProject, HighlightMode, SlotGone, TabGone, TabInfo, TabRef,
-    TabState, context_moved,
+    AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, CloseRequest, CloseState,
+    ContextWatch, CurrentView, Delivered, GuiContext, GuiGone, GuiLink, GuiProject, HighlightMode,
+    Knowledge, KnownItem, SlotGone, TabAnalysis, TabGone, TabInfo, TabRef, TabState, context_moved,
 };
 
 /// Стек потока «пула» — как у пула GUI (`worker.rs`) и `vectre-mcp`.
@@ -122,6 +122,12 @@ struct FakeTab {
     seed_generation: u64,
     /// Подсветка агента (`gui_highlight`).
     highlights: BTreeSet<u64>,
+    /// MCP-2: комментарии вкладки (ключ проекта) и кто поставил имя (`'n'`)
+    /// или комментарий (`'c'`).
+    comments: BTreeMap<u64, String>,
+    owners: BTreeMap<(char, u64), String>,
+    /// MCP-2: автоанализ на паузе (`analysis_control`).
+    paused: bool,
 }
 
 #[derive(Default)]
@@ -132,6 +138,8 @@ struct Inner {
     next_epoch: u64,
     /// Текущая вкладка «пользователя» и курсор её листинга.
     current: Option<(u64, Option<u64>)>,
+    /// MCP-2: просьбы агентов закрыть вкладку.
+    close_requests: Vec<CloseRequest>,
 }
 
 struct Shared {
@@ -197,6 +205,7 @@ impl Shared {
                 highlights: t.highlights.len(),
                 image: Some(Arc::clone(&t.image)),
                 open_report: None,
+                analysis: TabAnalysis { paused: t.paused, ..TabAnalysis::default() },
             })
             .collect();
         let current =
@@ -209,6 +218,7 @@ impl Shared {
             tabs,
             current,
             following,
+            close_requests: inner.close_requests.clone(),
             ..GuiContext::default()
         };
         ctx.stamp(&self.ctx.borrow());
@@ -241,6 +251,9 @@ impl Shared {
                 seeds: BTreeSet::new(),
                 seed_generation: 0,
                 highlights: BTreeSet::new(),
+                comments: BTreeMap::new(),
+                owners: BTreeMap::new(),
+                paused: false,
             },
         );
         if inner.current.is_none() {
@@ -308,6 +321,30 @@ impl Shared {
                 AgentReply::Done { changed, change: None }
             }
             AgentCmd::Message { .. } => AgentReply::Done { changed: true, change: None },
+            AgentCmd::CloseRequest { tab, origin } => {
+                let Some(t) = inner.tabs.get(&tab.gui_id).filter(|t| t.tab == *tab) else {
+                    return AgentReply::Gone(TabGone::Closed);
+                };
+                let ticket = inner.close_requests.last().map_or(1, |r| r.ticket + 1);
+                let request = CloseRequest {
+                    ticket,
+                    origin: origin.clone(),
+                    gui_id: tab.gui_id,
+                    path: t.path.clone(),
+                    state: CloseState::Pending,
+                    asked: std::time::SystemTime::now(),
+                };
+                inner.close_requests.push(request);
+                AgentReply::Ticket { ticket }
+            }
+            AgentCmd::Analysis { tab, pause, .. } => {
+                let Some(t) = inner.tabs.get_mut(&tab.gui_id).filter(|t| t.tab == *tab) else {
+                    return AgentReply::Gone(TabGone::Closed);
+                };
+                let changed = t.paused != *pause;
+                t.paused = *pause;
+                AgentReply::Done { changed, change: None }
+            }
             _ => return AgentReply::Done { changed: false, change: None },
         };
         self.publish(&mut inner);
@@ -334,7 +371,18 @@ impl Shared {
         // Прежнее и новое значение — для журнала, как у `App` (MG-6).
         let mut change = None;
         let changed = match cmd {
-            AgentCmd::Rename { name, .. } => {
+            AgentCmd::Comment { text, origin, .. } => {
+                let before = t.comments.get(&key).cloned().unwrap_or_default();
+                change = Some(crate::journal::WriteChange::new(&before, text));
+                t.owners.insert(('c', key), origin.clone());
+                if text.is_empty() {
+                    t.comments.remove(&key).is_some()
+                } else {
+                    t.comments.insert(key, text.clone()).as_ref() != Some(text)
+                }
+            }
+            AgentCmd::Rename { name, origin, .. } => {
+                t.owners.insert(('n', key), origin.clone());
                 let mut overlay = (*t.overlay).clone();
                 let before = overlay.get(&key).cloned().unwrap_or_default();
                 change = Some(crate::journal::WriteChange::new(&before, name));
@@ -485,6 +533,28 @@ impl FakeGuiLink {
         Arc::clone(&self.shared.changes)
     }
 
+    /// MCP-2: «человек» решил просьбу закрыть вкладку: `approve` — закрыл
+    /// (вкладки больше нет), иначе отказал.
+    pub fn decide_close(&self, ticket: u64, approve: bool) {
+        let mut inner = lock(&self.shared.inner);
+        let Some(r) = inner.close_requests.iter_mut().find(|r| r.ticket == ticket) else { return };
+        r.state = if approve { CloseState::Approved } else { CloseState::Declined };
+        let gui_id = r.gui_id;
+        if approve {
+            inner.tabs.remove(&gui_id);
+        }
+        self.shared.publish(&mut inner);
+    }
+
+    /// MCP-2: просьба `ticket` истекла без решения.
+    pub fn expire_close(&self, ticket: u64) {
+        let mut inner = lock(&self.shared.inner);
+        if let Some(r) = inner.close_requests.iter_mut().find(|r| r.ticket == ticket) {
+            r.state = CloseState::Expired;
+        }
+        self.shared.publish(&mut inner);
+    }
+
     /// MCP-1: где «пользователь» (вкладка и курсор).
     pub fn current(&self) -> Option<(u64, Option<u64>)> {
         lock(&self.shared.inner).current
@@ -545,7 +615,9 @@ impl GuiLink for FakeGuiLink {
                 AgentCmd::Goto { .. }
                 | AgentCmd::Highlight { .. }
                 | AgentCmd::Focus { .. }
-                | AgentCmd::Message { .. } => shared.view(&cmd),
+                | AgentCmd::Message { .. }
+                | AgentCmd::CloseRequest { .. }
+                | AgentCmd::Analysis { .. } => shared.view(&cmd),
                 AgentCmd::UndoOrigin { .. } => {
                     AgentReply::Undone { reverted: 0, skipped: Vec::new() }
                 }
@@ -578,6 +650,28 @@ impl GuiLink for FakeGuiLink {
 
     fn changes(&self) -> Arc<crate::changes::ChangeRing> {
         Arc::clone(&self.shared.changes)
+    }
+
+    fn knowledge(&self, gui_id: u64) -> Option<Arc<Knowledge>> {
+        let inner = lock(&self.shared.inner);
+        let t = inner.tabs.get(&gui_id).filter(|t| t.in_project)?;
+        let va = |key: u64| {
+            if t.image.is_dump() { key } else { vect_project::annotation_va(key, t.image.base()) }
+        };
+        let item = |kind: char, key: u64, text: &String| KnownItem {
+            addr: va(key),
+            text: text.clone(),
+            origin: t
+                .owners
+                .get(&(kind, key))
+                .cloned()
+                .unwrap_or_else(|| vect_project::origin::HUMAN.to_owned()),
+            at_ms: None,
+        };
+        Some(Arc::new(Knowledge {
+            names: t.overlay.iter().map(|(k, v)| item('n', *k, v)).collect(),
+            comments: t.comments.iter().map(|(k, v)| item('c', *k, v)).collect(),
+        }))
     }
 
     fn slot_version(&self, tab: TabRef) -> u64 {

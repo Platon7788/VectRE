@@ -1,6 +1,6 @@
 # Актуальный feedback VectRE — 2026-10-08
 
-> **Где теперь пункты (INT-1, 2026-10-08):** очередь — [последовательность работ](docs/superpowers/plans/2026-09-27-sequence.md), раздел «INT-1 — находки аудита в очереди». C-01, C-08, ABI-01 (C-07, VECT-F02/04), TYPE-01, QUALITY-01, C-06 — **CS** (предварительный список); MCP-02 (`confirmed`) и MCP-01 (каталог клиента, `tools/list_changed`) — **MCP-2**; VECT-F06 PACKUSWB — **лифтер** ([бэклог](docs/superpowers/plans/2026-09-27-backlog.md), «LIFT»); CRT/имена — **DISC** (бэклог). Файл сохранён по просьбе владельца; ссылки на `openspec/` и `../../Revr/` — локальные квитанции автора, для ворот не нужны.
+> **Где теперь пункты (INT-1, 2026-10-08):** очередь — [последовательность работ](docs/superpowers/plans/2026-09-27-sequence.md), раздел «INT-1 — находки аудита в очереди». C-01, C-08, ABI-01 (C-07, VECT-F02/04), TYPE-01, QUALITY-01, C-06 — **CS** (предварительный список); MCP-02 (`confirmed`) и MCP-01 (каталог клиента, `tools/list_changed`) — **MCP-2**; VECT-F06 PACKUSWB — **лифтер** ([бэклог](docs/superpowers/plans/2026-09-27-backlog.md), «LIFT»); CRT/имена — **DISC** (бэклог). **MCP-2 (2026-10-09): MCP-02 и MCP-01 закрыты, отпечаток сборки в `server_info` — тоже** (строки в таблице проверенного ниже). Файл сохранён по просьбе владельца; ссылки на `openspec/` и `../../Revr/` — локальные квитанции автора, для ворот не нужны.
 
 ## Статус и порядок чтения
 
@@ -126,7 +126,14 @@ C-03 address corruption устранён: слабая подсказка теп
 shape-only тип отражён как inferred, не как подтверждённый. Сохранить immutable
 home и moving-pointer typed views, width-aware fields и semantic alias controls.
 
-### MCP-02 — confirmed описан неоднозначно, P2
+### MCP-02 — confirmed описан неоднозначно, P2 — закрыто MCP-2 (`c9a606eb`)
+
+**Закрыто:** текст `signature` — `params: N (min arity A, confirmed C)`; в
+JSON рядом с прежним `confirmed` (= минимальная арность, max подтверждённый
+индекс + 1) — `min_arity` и `confirmed_params` (число подтверждённых
+`ParamOut`); пример с дырой гипотезы — в описании `tools/list`, тексте и
+JSON (`contract_test::signature_tells_min_arity_from_confirmed_params_in_tools_list`,
+`mirror_test`). Алгоритм ABI не тронут. Ниже — исходная запись.
 
 В актуальном [SignatureOut](crates/vect-mcp/src/tools/args/decomp.rs) описание
 `confirmed` говорит о количестве подтверждённых позиций. Реализация
@@ -160,7 +167,7 @@ return/data/call/effect controls; большие циклы/switch/shared tails 
 | ID / последний статус | Проверка возвращающегося агента / владелец |
 |---|---|
 | C-06, P2: undeclared `s0` в 14 старых x86 partial scopes | `0x10002770`, `0x100070C0` и ILT: новая raw C выдача + compiler/return-PC controls. `emit_frame_slots` всё ещё пропускает offset0; это основание исследовать, не свежий результат по всем 14. vect-decomp |
-| MCP-01, P2: клиентский каталог search отставал от direct tools/list | Старый GUI публиковал 9 search fields/46 tools, агент видел 4 поля. Свежий owned-host backend/options/parity PASS не проверяет refresh внешнего клиента. Controlled reconnect/list_changed + обычный client call; cache/connector owner пока не установлен |
+
 | VECT-F06 / VP-001, P2: PACKUSWB refusal и instruction location | Старый clmods `0x6D9E6530`, инструкция `0x6D9E6589`. Свежий lift/diagnostic repro + independent semantics; engine handler remu64 не доказывает наличие VectRE lift |
 | VECT-F02/04 clmods/VM проявления | PRGA length и wrappers VP-002–005/014–023: новая source/image identity и путь actual/formal/LEA/call result. Исправленные reborn/VEX examples не закрывают весь старый VM corpus |
 | CRT/table/name hints | Четыре x64 CRT/guard call sites из NxT handoff и missing table/name hints: PDB/bytes/slot provenance, separate legacy/expanded populations |
@@ -184,6 +191,9 @@ PASS относится к указанному контракту и сборк
 | C-04/05 | Anonymous type identity/C names/dependency order и union packed layout. hde64s size37, imm21/disp29/flags33; все 29 scalar leaves проверены. Полные alignment/by-value/bitfields не закрыты |
 | Graph cache/layout/xrefs manifestations | Snapshot refresh, edge kind, node/VA dedup/self-recursion и iterative layout регрессии проверены. Данные графа не сертифицируют native renderer |
 | GUI↔CLI mismatch при source/build skew | На синхронизированных frozen binaries 5 GUI-host mirrors PASS; прежний RED retained, отдельный current defect не воспроизведён |
+| MCP-02 (MCP-2, `c9a606eb`) | `min_arity` и `confirmed_params` разведены в тексте, JSON и `tools/list`; пример с дырой гипотезы |
+| MCP-01 (MCP-2, `112eea6d`) | Оба хоста объявляют `tools.listChanged`; мост `--stdio` при смене хоста (GUI ↔ отдельный сервер) пишет клиенту `notifications/tools/list_changed` и пересылает поток `GET` сессии GUI-хоста (`resources/updated`, задачи) — `bridge_notify_test`. Обновит ли конкретный клиент кэш по уведомлению — дело клиента; сервер его теперь шлёт |
+| Build provenance (MCP-2, `46025e30`) | `server_info.build` = `<коммит>+dirty.<отпечаток исходников>`, `build_source` рядом |
 | Build/test harness manifestations | Queued exe deletion в disk guard исправлена. Wrong GDT, overlapping witness runs и MSVC C11 mode — сохранённые ошибки стенда; они не активные product semantic bugs |
 
 ## Непокрытые возможности и отдельные контракты
@@ -197,7 +207,6 @@ PASS относится к указанному контракту и сборк
 | Hostile PE/PDB resources | Truncation/counts/streams/allocation/cancel/time controls; x86 max ImageBase требует policy proof. GUID/age refusal и старый bounded PE smoke не исчерпывают PDB parser |
 | C storage/layout/ABI | Overlapping stack storage, alignment, strict aliasing, bitfields и by-value ABI; packed byte-layout proof не заменяет их |
 | Load/performance/restart | Controlled idle cold/warm and saturation/abrupt-client/restart, p50/p95/p99/alloc/private. Walltime contended runs и рост memory без lifetime oracle не доказывают SLA/leak |
-| Build provenance | `server_info.build=89c313c` — HEAD label, не dirty-tree fingerprint. Последняя серия сохраняет manifest/SHA; автоматическая идентичность клиенту остаётся observability gap |
 
 ## Последняя проверенная серия — результаты и ограничения
 
@@ -219,8 +228,8 @@ PASS относится к указанному контракту и сборк
    liveness/dominance и честные unknown boundaries; не маскировать warnings.
 2. **C-08 + ABI-01/TYPE-01:** checked function/parameter provenance и callee
    context; сохранить FS/GS, current pointer bits и opaque/raw fallback.
-3. Свежий **C-06** repro, затем frame/return-PC boundary; отдельно **MCP-02**
-   schema meaning и **MCP-01** catalog refresh без предположения о backend.
+3. Свежий **C-06** repro, затем frame/return-PC boundary (MCP-02 и MCP-01
+   закрыты в MCP-2).
 4. Большие C/graphs и coverage gaps расширять с независимым oracle и falsifier.
    Профильные gates обеих разрядностей; budgets/exceptions/ceilings не расширять.
 

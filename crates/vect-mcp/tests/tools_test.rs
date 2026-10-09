@@ -39,13 +39,18 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
     assert_eq!(
         names,
         [
+            "analysis_status",
             "bytes",
             "callees",
             "callers",
             "census",
             "cfg",
             "changes",
+            "class",
+            "classes",
             "close",
+            "code_regions",
+            "comments",
             "decompile",
             "deobf",
             "diagnostics",
@@ -61,14 +66,20 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "images",
             "imports",
             "make_function",
+            "modules",
+            "names",
             "open",
             "patch",
             "patches",
             "perf",
             "project_close",
             "project_open",
+            "project_samples",
             "project_save",
+            "projects",
+            "regions",
             "rename",
+            "samples_recent",
             "search",
             "sections",
             "server_info",
@@ -76,11 +87,14 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "signature",
             "ssa",
             "ssa_census",
+            "string_xrefs",
             "strings",
             "structure",
             "types",
             "undo_origin",
             "vir",
+            "virtual_call",
+            "vtables",
             "xrefs",
         ]
     );
@@ -135,7 +149,7 @@ async fn open_images_close_round_trip() {
     assert_eq!(common::text(&closed), format!("closed notepad.exe: {path}"));
     assert_eq!(
         closed.structured_content.unwrap(),
-        serde_json::json!({ "image": "notepad.exe", "path": path })
+        serde_json::json!({ "image": "notepad.exe", "path": path, "status": { "state": "ok" } })
     );
 
     let again = try_call(&live, "close", serde_json::json!({ "image": "img1" })).await;
@@ -579,6 +593,7 @@ async fn resources_list_the_images_and_read_what_the_tools_print() {
     assert_eq!(
         uris,
         [
+            "vectre://help/{tool}",
             "vectre://{image}/disasm/{addr}",
             "vectre://{image}/function/{addr}",
             "vectre://{image}/ssa/{addr}"

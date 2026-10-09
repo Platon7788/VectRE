@@ -74,7 +74,15 @@
 // только при доказанной ширине. Сигнатуры `peb_address`/`get_teb_address` те
 // же; нашему коду править нечего. Поднят с локального `main` remu64
 // (fe749b3d) до публикации (проверено 2026-10-03).
-const _: () = assert!(rdex::facts::FACTS_VERSION == 18);
+// 19 (K2 + WOW64-CTX + MODSRC, additive, F19): 44 строки `+`, ни `~`, ни
+// `-`: перепись объектов дампа `rdex::objects::*` (29 имён), контекст потока
+// нужной ширины `MinidumpLoader::thread_context_of_width` (`wow64_context::*`)
+// и набор модулей дампа `MinidumpLoader::module_set` (`minidump_modules::*`,
+// два предела в `limits`). Нашему коду править нечего: перепись — потребитель
+// стадии CLS / окна куч, контексты потоков и набор модулей — тому, кто первым
+// их прочитает. Поднят с локального `main` remu64 (0d93a343) до публикации:
+// `refs/facts/published` = eb905e80, там ещё 18 (проверено 2026-10-09).
+const _: () = assert!(rdex::facts::FACTS_VERSION == 19);
 
 mod cancel;
 mod codeview;

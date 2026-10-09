@@ -412,16 +412,16 @@ pub(super) fn try_cancellable(
     // заданий, сторож — одного. Задание без эпохи закрытием не отменяют,
     // но флаг для сторожа получает и оно; отмена salsa (патч в другом
     // клоне, ожидающая запись) доходит до любого — ловить её надо всегда,
-    // иначе она всплывает тостом «worker panicked» (RV-C 19).
+    // иначе она всплывает тостом «worker panicked» (RV-C 19). Остановка
+    // доходит и до снимков базы, взятых заданием (`opened::slot_for`):
+    // остановленный пул не ждёт чтения, которое флаг не опрашивает.
     let job_flag = jobs.cancel_flag(epoch);
-    let flag = job_flag.as_ref().map_or_else(
-        || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        |f| std::sync::Arc::clone(f.flag()),
-    );
+    let flag = std::sync::Arc::clone(job_flag.flag());
+    let _current = job_flag.stop().enter();
     let ticket = match (gov, root) {
         (Some(gov), Some((root, retry))) => {
-            let raise = std::sync::Arc::clone(&flag);
-            let stop = Box::new(move || raise.store(true, std::sync::atomic::Ordering::Relaxed));
+            let raise = job_flag.stop().clone();
+            let stop = Box::new(move || raise.stop());
             match gov.enter(&root, retry, stop) {
                 Ok(ticket) => Some(ticket),
                 Err(refusal) => {

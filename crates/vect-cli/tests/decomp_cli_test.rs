@@ -53,7 +53,7 @@ fn signature_of_a_two_argument_function_names_both_registers() {
     assert!(ok, "exit failure: {stderr}");
     assert!(stdout.contains(&format!("signature of {addr:#x}")), "{stdout}");
     assert!(stdout.contains("  convention: win64"), "{stdout}");
-    assert!(stdout.contains("  params: 2 (confirmed 2)"), "{stdout}");
+    assert!(stdout.contains("  params: 2 (min arity 2, confirmed 2)"), "{stdout}");
     assert!(stdout.contains("    0: rcx "), "{stdout}");
     assert!(stdout.contains("    1: rdx "), "{stdout}");
     assert!(stdout.contains("  noreturn: no"), "{stdout}");

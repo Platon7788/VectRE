@@ -169,7 +169,9 @@ fn fold(
     let bits = img.parsed(db).bits();
     let (text, value) = match kind {
         CensusKind::Lifter { top, intrinsics } => {
-            let (text, out) = census_out(path, bits, vect_db::census(db, img), top, intrinsics);
+            let excluded = vect_db::excluded_function_count(db, img);
+            let (text, out) =
+                census_out(path, bits, vect_db::census(db, img), top, intrinsics, excluded);
             (text, serde_json::to_value(out)?)
         }
         CensusKind::Ssa { states } => {
@@ -187,8 +189,11 @@ pub(crate) fn census_out(
     c: &Census,
     top: usize,
     intrinsics: bool,
+    excluded: usize,
 ) -> (String, CensusOut) {
-    let text = vect_print::census(path, bits, c, top, intrinsics);
+    // MCP-2: строка исключённых — как у `vectre census`.
+    let mut text = vect_print::census(path, bits, c, top, intrinsics);
+    text.push_str(&vect_print::census_excluded(excluded).unwrap_or_default());
     let out = CensusOut {
         functions: c.functions,
         blocks: c.blocks,
@@ -206,6 +211,7 @@ pub(crate) fn census_out(
                 intrinsic: t.intrinsic,
             })
             .collect(),
+        excluded_functions: excluded,
     };
     (text, out)
 }

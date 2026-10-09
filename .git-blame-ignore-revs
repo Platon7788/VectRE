@@ -103,3 +103,9 @@ c27d953e984ec4b469b1da5daa1dbd872353725f
 2a9fd810f874c0191a967fce858d31a625ae3343
 # INT-1: jump-table gold tests leave structure_gold_test.rs (pure move)
 7811a522568480462581c16bb331203e87948e56
+# MCP-2: vect-mcp tools/mod.rs -> image.rs, decomp.rs, patches.rs (pure move)
+acfe8111f1cf269b906c69cd217323e09cc207e5
+# MCP-2: vect-print lib.rs signature/frame -> signature_text.rs (pure move)
+7fc56918a094b3a26b8c5b08d9d1360b4ad6d3a1
+# MCP-2: vect-mcp contract_test validator -> contract_test/schema.rs (pure move)
+91aee5e4ff8632ec026accee254841079c7618bc

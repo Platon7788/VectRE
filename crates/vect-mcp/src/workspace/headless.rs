@@ -128,6 +128,9 @@ pub(super) struct OwnSlot {
     ledger: Arc<Mutex<Ledger>>,
     /// Пользовательские seed'ы (VA), которые сейчас стоят во входе базы.
     seeds: Mutex<Arc<[u64]>>,
+    /// MCP-2: решения пользователя об областях кода (VA, не `auto`), которые
+    /// сейчас стоят во входе базы — те же, что у GUI и `vectre --project`.
+    regions: Mutex<Arc<[(u64, vect_db::RegionPolicy)]>>,
     /// Живые снимки [`Self::with_db`] — см. [`ImageSlot::live_snapshots`].
     live: Arc<AtomicUsize>,
     /// Взведённый засов чтения — только для тестов (фича `test-hooks`,
@@ -198,6 +201,7 @@ pub(super) fn open_slot(
             db: slots,
             ledger: Arc::new(Mutex::new(Ledger::default())),
             seeds: Mutex::new(Arc::from(Vec::<u64>::new())),
+            regions: Mutex::new(Arc::from(Vec::new())),
             live: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "test-hooks")]
             read_hold: Mutex::new(None),
@@ -349,6 +353,30 @@ impl OwnSlot {
             self.ledger().seed_generation += 1;
         });
         *current = vas;
+        true
+    }
+
+    /// MCP-2: решения об областях проекта (ключ проекта → `auto` /
+    /// `include` / `exclude`) во вход базы; без изменений — ничего.
+    pub(super) fn set_region_policy(&self, base: u64, words: &BTreeMap<u64, String>) -> bool {
+        let mut policy: Vec<(u64, vect_db::RegionPolicy)> = words
+            .iter()
+            .filter_map(|(&key, word)| {
+                let p = vect_db::RegionPolicy::from_key(word)?;
+                (p != vect_db::RegionPolicy::Auto).then_some((annotation_va(key, base), p))
+            })
+            .collect();
+        policy.sort_unstable_by_key(|(va, _)| *va);
+        let mut current = self.regions.lock().unwrap_or_else(PoisonError::into_inner);
+        if **current == *policy {
+            return false;
+        }
+        let policy: Arc<[(u64, vect_db::RegionPolicy)]> = Arc::from(policy);
+        self.db.write(OWN_ID, 0, |g| {
+            let img = g.img;
+            vect_db::set_region_policy(&mut g.db, img, Arc::clone(&policy));
+        });
+        *current = policy;
         true
     }
 

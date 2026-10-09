@@ -121,8 +121,17 @@ fn structure_checks(sc: &Scenario, p: &Probe, got: &CallToolResult) {
         (Group::Entry, "signature") => {
             addr_is_entry();
             // Подтверждённых не больше, чем всего: `confirmed` — префикс.
-            let params = out["params"].as_array().unwrap().len() as u64;
-            assert!(out["confirmed"].as_u64().unwrap() <= params, "{path}");
+            let params = out["params"].as_array().unwrap();
+            let n = params.len() as u64;
+            assert!(out["confirmed"].as_u64().unwrap() <= n, "{path}");
+            // MCP-02: `min_arity` — то же число, `confirmed_params` — счёт
+            // `confirmed`; дыры — разница, текст называет оба.
+            let min = out["min_arity"].as_u64().unwrap();
+            let counted = params.iter().filter(|p| p["confidence"] == "confirmed").count() as u64;
+            assert_eq!(min, out["confirmed"].as_u64().unwrap(), "{path}");
+            assert_eq!(out["confirmed_params"].as_u64().unwrap(), counted, "{path}");
+            assert!(counted <= min, "{path}");
+            assert!(printed.contains(&format!("(min arity {min}, confirmed {counted})")), "{path}");
         }
         (Group::Entry, "frame") => {
             addr_is_entry();
@@ -446,4 +455,34 @@ async fn a_former_builder_refusal_now_mirrors_the_cli_as_ssa() {
         assert_eq!(front["preds"].as_array().unwrap().len(), 0);
         assert_eq!(front["succs"], serde_json::json!([addr]));
     }
+}
+
+/// MCP-2: `code_regions` — те же области и решения, что `vectre regions`
+/// (строка `  <секция> <начало>-<конец> <состояние> (policy …)` на каждую);
+/// `census` — та же строка исключённых, что `vectre census` (у корпуса их
+/// нет — строки нет у обоих, `excluded_functions` = 0).
+#[tokio::test(flavor = "multi_thread")]
+async fn code_regions_and_census_agree_with_the_cli() {
+    let exe = corpus_exe("calls-x64-O2.exe");
+    let live = start().await;
+    let image = open(&live, &exe).await;
+    let got = call(&live, "code_regions", serde_json::json!({ "image": image })).await;
+    let cli = vectre(&["regions", &exe]);
+    let out = got.structured_content.unwrap();
+    let regions = out["regions"].as_array().unwrap();
+    assert!(cli.starts_with(&format!("{exe}: {} executable regions\n", regions.len())), "{cli}");
+    for r in regions {
+        let state = if r["excluded"] == true { "EXCLUDED" } else { "analysed" };
+        let line = format!(
+            "  {} {:#x}-{:#x} {state} (policy {})",
+            r["section"].as_str().unwrap(),
+            r["start"].as_u64().unwrap(),
+            r["end"].as_u64().unwrap(),
+            r["policy"].as_str().unwrap()
+        );
+        assert!(cli.contains(&line), "{line} not in:\n{cli}");
+    }
+    let census = call(&live, "census", serde_json::json!({ "image": image })).await;
+    assert_eq!(census.structured_content.as_ref().unwrap()["excluded_functions"], 0);
+    assert_eq!(text(&census), vectre(&["census", &exe]));
 }

@@ -49,6 +49,7 @@ rand.workspace               = true
 # MCP-1: суффикс одноимённых образов (`Engine.dll~3f2a`) — хеш пути; хеш
 # секретов ключей агентов в `credentials.json`.
 sha2.workspace               = true
+regex.workspace              = true
 # MCP-1: поток ответа сессии под учётом «в полёте» (`sessions.rs`).
 futures-core = "0.3"
 # MCP-1: мост `vectre-mcp --stdio` к GUI-хосту — HTTP к 127.0.0.1 (без TLS),
