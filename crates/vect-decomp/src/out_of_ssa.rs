@@ -661,6 +661,12 @@ impl<'a> Cx<'a> {
     fn value_var(&self, v: VarId) -> bool {
         let i = v.index();
         let Some(var) = self.high.vars.get(i) else { return false };
+        // Адрес стека с доказанным смещением печать выводит значением
+        // (`&слот`, CS-0): копия φ из него — обычная копия, не модель слота
+        // (lua-x64-Od `swapexps`: `rdi = rsp + 32` перед `rep movsb`).
+        if self.high.stack_rel(v).is_some_and(|k| k.is_some()) {
+            return true;
+        }
         if self.is_sp_fp(var) || matches!(var.origin, VarOrigin::Frame { .. }) {
             return false;
         }

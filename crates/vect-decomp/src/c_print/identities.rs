@@ -24,7 +24,7 @@ pub(super) fn absorbed(high: &HighFunc, code: OpCode, args: &[ExprId], size: u16
 }
 
 /// Выражение без чтений памяти (и без интринсиков): его можно не печатать.
-fn pure(high: &HighFunc, id: ExprId) -> bool {
+pub(super) fn pure(high: &HighFunc, id: ExprId) -> bool {
     let mut stack = vec![id];
     let mut seen = HashSet::new();
     while let Some(e) = stack.pop() {

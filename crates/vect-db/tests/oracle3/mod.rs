@@ -37,6 +37,71 @@ const RET_ADDR: u64 = 0x4_0000;
 /// Детерминированный лимит insn remu. Наш C многословнее оригинала: collatz
 /// на 1000 шагов в `.obj` легко съедает десятки тысяч insn на итерацию.
 const FUEL: usize = 1_000_000;
+/// CS-0: входы машины печатного C (`__vect_entry_<reg>()`,
+/// `__vect_return_address()`). Страница значений регистров на входе в
+/// функцию (слот — [`entry_slot`]) и заглушки `mov rax/eax, [слот]; ret`.
+const PROVIDER: u64 = 0x5_0000;
+const STUBS: u64 = 0x5_1000;
+/// Слоты страницы входа: 16 GP по порядку [`GP`], адрес возврата, флаги.
+const ENTRY_SLOTS: usize = 24;
+const FLAG_BITS: [(&str, u32); 6] =
+    [("cf", 0), ("pf", 2), ("af", 4), ("zf", 6), ("sf", 7), ("of", 11)];
+
+/// Слот значения входа по имени поставщика без префикса: `rax`/`eax` → 0, …
+fn entry_slot(reg: &str) -> Option<usize> {
+    const R64: [&str; 16] = [
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
+        "r13", "r14", "r15",
+    ];
+    const R32: [&str; 8] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+    if reg == "return_address" {
+        return Some(16);
+    }
+    if let Some(i) = FLAG_BITS.iter().position(|(n, _)| *n == reg) {
+        return Some(17 + i);
+    }
+    R64.iter().position(|n| *n == reg).or_else(|| R32.iter().position(|n| *n == reg))
+}
+
+/// Имя поставщика входа (`__vect_entry_rax`, `___vect_entry_eax` x86) → слот.
+fn provider_slot(name: &str) -> Option<usize> {
+    let name = name.strip_prefix('_').filter(|n| n.starts_with("__vect")).unwrap_or(name);
+    if name == "__vect_return_address" {
+        return entry_slot("return_address");
+    }
+    entry_slot(name.strip_prefix("__vect_entry_")?)
+}
+
+/// Заглушки поставщиков: по 16 байт на слот.
+fn provider_stubs(bits: u32) -> Vec<u8> {
+    let mut out = vec![0xCCu8; ENTRY_SLOTS * 16];
+    for i in 0..ENTRY_SLOTS {
+        let slot = PROVIDER + 8 * i as u64;
+        let code: Vec<u8> = if bits == 64 {
+            [&[0x48, 0xA1][..], &slot.to_le_bytes(), &[0xC3]].concat()
+        } else {
+            [&[0xA1][..], &(slot as u32).to_le_bytes(), &[0xC3]].concat()
+        };
+        out[i * 16..i * 16 + code.len()].copy_from_slice(&code);
+    }
+    out
+}
+
+/// Страница значений входа для поставщиков: регистры `seed`, RSP входа,
+/// адрес возврата, флаги.
+fn provider_page(seed: &State, rsp: u64) -> Vec<u8> {
+    let mut page = vec![0u8; PAGE];
+    for i in 0..16 {
+        let v = if i == 4 { rsp } else { seed.gp[i] };
+        page[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    page[16 * 8..17 * 8].copy_from_slice(&RET_ADDR.to_le_bytes());
+    for (k, (_, bit)) in FLAG_BITS.iter().enumerate() {
+        let v = (seed.flags >> bit) & 1;
+        page[(17 + k) * 8..(18 + k) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    page
+}
 
 const GP: [RemuReg; 16] = [
     RemuReg::RAX,
@@ -392,6 +457,12 @@ pub fn load_coff(obj: &[u8]) -> Result<CoffImage, String> {
             symbols.entry(stripped.to_string()).or_insert(addr);
         }
     }
+    let bits = if file.architecture() == object::Architecture::X86_64 { 64 } else { 32 };
+    sections.push(MappedSection {
+        name: ".vect_entry".into(),
+        va: STUBS,
+        bytes: provider_stubs(bits),
+    });
     Ok(CoffImage { sections, symbols })
 }
 
@@ -447,6 +518,8 @@ fn reloc_symbol_va(
                     let name = sym.name().unwrap_or("?");
                     if name == "__ImageBase" || name == "___ImageBase" {
                         Ok(CODE)
+                    } else if let Some(slot) = provider_slot(name) {
+                        Ok(STUBS + 16 * slot as u64)
                     } else {
                         Err(format!("неразрешённый символ {name}"))
                     }
@@ -579,6 +652,8 @@ fn run_mapped_args(
         }
     }
 
+    let rsp = engine.reg_read(RemuReg::RSP);
+    map_bytes(&mut engine, PROVIDER, &provider_page(seed, rsp))?;
     engine.emu_start(entry, RET_ADDR, 0, FUEL).map_err(|e| e.to_string())?;
     let rip = engine.reg_read(RemuReg::RIP);
     if rip != RET_ADDR {

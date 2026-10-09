@@ -28,6 +28,8 @@ pub(super) struct FrameUse {
     dead_address_slots: HashSet<i64>,
     /// Слоты сохранения callee-saved ([`saves::Saves`]).
     pub saves: saves::Saves,
+    /// Переменные, чистые присваивания которых C не читает ([`dead::find`]).
+    pub dead: HashSet<VarId>,
 }
 
 /// Адрес стека с доказанным смещением от SP на входе: `(uintN_t)&слот`.
@@ -182,6 +184,8 @@ impl FrameUse {
         src: ExprId,
         abi: &Abi,
     ) -> bool {
-        is_sp_fp_id(high, dst, abi) || self.saves.is_restore(high, dst, src, abi)
+        is_sp_fp_id(high, dst, abi)
+            || self.saves.is_restore(high, dst, src, abi)
+            || (self.dead.contains(&dst) && identities::pure(high, src))
     }
 }

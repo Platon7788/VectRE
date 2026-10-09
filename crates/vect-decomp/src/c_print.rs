@@ -34,6 +34,7 @@ use crate::signature::{Signature, ValueKind};
 use crate::structure::{Region, RegionId, Structured, SwitchArm};
 
 mod control;
+mod dead;
 mod defined;
 mod environment;
 mod expr;
@@ -189,6 +190,8 @@ pub fn emit_c_capped(
         emit_struct_defs(&mut p);
     }
     p.frame = FrameUse::find(high, st, &p.abi);
+    let returns: Vec<VarId> = lowered.returns.values().copied().collect();
+    p.frame.dead = dead::find(high, st, &p.abi, &p.frame, &lowered.prologue, &returns);
     p.used_vars = reachable_print_vars(high, st, &p.abi, &p.frame);
     for s in &lowered.prologue {
         mark_stmt_print_vars(high, s, &p.abi, &p.frame, &mut p.used_vars);
