@@ -14,8 +14,10 @@
 //! - GUI-хост пускает по своему токену из Настроек **и** по ключам файла;
 //!   Настройки → MCP → «Подключить агента» заводят именованный ключ.
 //!
-//! Каталог приложения берётся из `VECTRE_APP_DIR`, если задан (тесты: свой
-//! каталог, файлы пользователя не трогаются), иначе `%LOCALAPPDATA%\VectRE`.
+//! Каталог приложения — одно правило на все хосты
+//! ([`vect_perf::app_dir`], APPDIR-1): `VECTRE_APP_DIR`, если задан (тесты:
+//! свой каталог, файлы пользователя не трогаются), иначе
+//! `%LOCALAPPDATA%\VectRE`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -24,17 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Переменная окружения каталога приложения (тесты).
-pub const APP_DIR_ENV: &str = "VECTRE_APP_DIR";
-
-/// Каталог приложения: [`APP_DIR_ENV`] или `%LOCALAPPDATA%\VectRE`.
-#[must_use]
-pub fn app_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os(APP_DIR_ENV).filter(|d| !d.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("VectRE"))
-}
+pub use vect_perf::app_dir::{APP_DIR_ENV, app_dir};
 
 /// Файл ключей по умолчанию: `<каталог приложения>\mcp\credentials.json`.
 #[must_use]

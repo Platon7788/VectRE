@@ -475,10 +475,12 @@ pub fn enter(root: &str, retry: bool, stop: Stop) -> Result<Ticket, Refusal> {
     }
 }
 
-/// Каталог крошек по умолчанию: `%LOCALAPPDATA%\VectRE\crumbs`.
+/// Каталог крошек по умолчанию: `<каталог приложения>\crumbs`
+/// ([`crate::app_dir::app_dir`]: `VECTRE_APP_DIR` или
+/// `%LOCALAPPDATA%\VectRE`, APPDIR-1).
 #[must_use]
 pub fn default_crumbs_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("VectRE").join("crumbs"))
+    crate::app_dir::app_dir().map(|d| d.join("crumbs"))
 }
 
 /// Сторож процесса хоста командной строки (`vectre`, `vectre-mcp`): потолок

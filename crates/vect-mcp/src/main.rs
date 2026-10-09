@@ -278,7 +278,9 @@ async fn keys_and_check(cli: &Cli) -> Option<anyhow::Result<()>> {
         return None;
     }
     let Some(path) = vect_mcp::credentials::default_path() else {
-        return Some(Err(anyhow::anyhow!("no %LOCALAPPDATA% to keep credentials.json in")));
+        return Some(Err(anyhow::anyhow!(
+            "no VECTRE_APP_DIR or %LOCALAPPDATA% to keep credentials.json in"
+        )));
     };
     let keys = match vect_mcp::credentials::Credentials::try_load(&path) {
         Ok(k) => k,
