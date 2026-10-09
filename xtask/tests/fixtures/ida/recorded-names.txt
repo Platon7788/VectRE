@@ -2,16 +2,21 @@
 # Legacy keys retain the no-PDB population and original bounds unchanged.
 # 2026-10-08 with-pdb keys add the validated-symbol population, reviewed separately.
 # x64 +4 IDA wins are new call sites: 140001D20, 140001D75, 140002308, 140002A77.
+# 2026-10-09 CS-0: the gate now builds chunks with the GUI's folded names (fold_names: PDB,
+# export, rdex) instead of an empty map. x64 ida_right 51->15 (no PDB: 5 FLIRT-only names such
+# as __security_check_cookie + 6 jpt_ + 4 byte_), with-pdb 55->10 (6 jpt_ + 4 byte_, DISC/LST);
+# x86 with-pdb 2->0. ours_right 1->88 (x64) / 1->133 (x86): IDA sub_/loc_/nullsub_ where PDB names
+# the target, and decorated vs undecorated text judged against the PDB.
 # Per-name evidence: VECTRE_IDA_PARITY_EVIDENCE=<dir> cargo test -p vect-ui --lib ida_names_gate.
-traps-x64-Od	names.ida_right	51
+traps-x64-Od	names.ida_right	15
 traps-x64-Od	names.ours_right	1
 traps-x64-Od	names.honest_unknown_wins	1
+traps-x64-Od-with-pdb	names.ida_right	10
+traps-x64-Od-with-pdb	names.ours_right	88
+traps-x64-Od-with-pdb	names.honest_unknown_wins	1
 traps-x86-Od	names.ida_right	16
 traps-x86-Od	names.ours_right	1
 traps-x86-Od	names.honest_unknown_wins	1
-traps-x64-Od-with-pdb	names.ida_right	55
-traps-x64-Od-with-pdb	names.ours_right	1
-traps-x64-Od-with-pdb	names.honest_unknown_wins	1
-traps-x86-Od-with-pdb	names.ida_right	2
-traps-x86-Od-with-pdb	names.ours_right	1
+traps-x86-Od-with-pdb	names.ida_right	0
+traps-x86-Od-with-pdb	names.ours_right	133
 traps-x86-Od-with-pdb	names.honest_unknown_wins	1

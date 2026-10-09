@@ -32,12 +32,18 @@ impl Builder<'_> {
             arm_stop.insert(j);
             self.joins.insert(j, (ctx.map(|c| c.idx), self.early_depth));
         }
+        // Тела рук, которые строит этот `switch` (не точка слияния и не блок
+        // внешнего `stop`): ветка в чужое тело изнутри руки — `goto`
+        // ([`Self::arm`]); раньше она становилась пустой рукой и код тела
+        // на этом пути пропадал.
+        let mut bodies: Vec<BlockId> = Vec::new();
         if !jump_table {
-            for &(_, b) in &shape.cases {
+            for b in shape.cases.iter().map(|&(_, b)| b).chain(shape.default) {
                 arm_stop.insert(b);
-            }
-            if let Some(d) = shape.default {
-                arm_stop.insert(d);
+                if !stop.contains(&b) && shape.join != Some(b) {
+                    bodies.push(b);
+                    *self.switch_bodies.entry(b).or_default() += 1;
+                }
             }
         }
         let table = shape.chain.get(1).copied().unwrap_or(id);
@@ -186,6 +192,14 @@ impl Builder<'_> {
         if let Some(j) = shape.join {
             self.joins.remove(&j);
         }
+        for b in bodies {
+            if let Some(n) = self.switch_bodies.get_mut(&b) {
+                *n -= 1;
+                if *n == 0 {
+                    self.switch_bodies.remove(&b);
+                }
+            }
+        }
         let dispatch = self.dispatcher_kind(&shape);
         let table_dispatch = shape.chain.get(1).copied().filter(|&b| {
             jump_table && matches!(terminator(self.block(b)), Some(Stmt::JumpInd { .. }))
@@ -295,4 +309,65 @@ fn function_exit(st: &Structured, root: RegionId, proofs: &mut Vec<ExitProof>) -
         proofs.push(ExitProof { escapes, exits: yes });
     }
     proofs[root.index()].exits
+}
+
+pub(super) fn coalesce_missing(mut pairs: Vec<(i64, u64)>) -> Vec<(SwitchArm, u64)> {
+    pairs.sort_by_key(|p| p.0);
+    let mut groups: Vec<(u64, Vec<i64>)> = Vec::new();
+    for (v, addr) in pairs {
+        if let Some(last) = groups.last_mut()
+            && last.0 == addr
+            && last.1.last().is_some_and(|p| p.checked_add(1) == Some(v))
+        {
+            last.1.push(v);
+            continue;
+        }
+        groups.push((addr, vec![v]));
+    }
+    let mut used = vec![false; groups.len()];
+    let mut out = Vec::new();
+    for i in 0..groups.len() {
+        if used[i] {
+            continue;
+        }
+        let addr = groups[i].0;
+        let mut vals = groups[i].1.clone();
+        used[i] = true;
+        for j in i + 1..groups.len() {
+            if !used[j] && groups[j].0 == addr {
+                vals.extend_from_slice(&groups[j].1);
+                used[j] = true;
+            }
+        }
+        vals.sort_unstable();
+        vals.dedup();
+        out.push((arm_from_vals(&vals), addr));
+    }
+    out
+}
+
+pub(super) fn arm_from_vals(vals: &[i64]) -> SwitchArm {
+    match vals {
+        [v] => SwitchArm::Dense(*v),
+        xs if xs.len() > 1 && xs.windows(2).all(|w| w[0].checked_add(1) == Some(w[1])) => {
+            SwitchArm::Range { lo: xs[0], hi: *xs.last().unwrap() }
+        }
+        xs => SwitchArm::Cluster(xs.to_vec()),
+    }
+}
+
+pub(super) fn read_u32(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u32> {
+    let b = code.bytes_at(addr, 4)?;
+    let a: [u8; 4] = b[..].try_into().ok()?;
+    Some(u32::from_le_bytes(a))
+}
+
+pub(super) fn read_u8(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u8> {
+    code.bytes_at(addr, 1)?.first().copied()
+}
+
+pub(super) fn read_u64(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u64> {
+    let b = code.bytes_at(addr, 8)?;
+    let a: [u8; 8] = b[..].try_into().ok()?;
+    Some(u64::from_le_bytes(a))
 }

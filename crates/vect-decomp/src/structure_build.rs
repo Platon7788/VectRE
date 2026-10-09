@@ -28,6 +28,7 @@ use crate::switch_sel::{Chain, Cmp, Rel, case_key, mask, sign_ext};
 
 mod init;
 mod switch_emit;
+use switch_emit::{arm_from_vals, coalesce_missing, read_u8, read_u32, read_u64};
 
 /// Deopt §4.1.1: пустой блок и константный `cbranch` схлопываются в ребро.
 /// High после прохода даёт тот же 2′ (смысл не меняется).
@@ -663,6 +664,8 @@ struct Builder<'a> {
     /// же цикле, — пустая: продолжение за конструкцией строится один раз
     /// ([`Self::arm_stopped`]).
     joins: FxHashMap<BlockId, (Option<usize>, u32)>,
+    /// Тела рук `switch` сравнений, чьи руки строятся сейчас ([`Self::arm`]).
+    switch_bodies: FxHashMap<BlockId, u32>,
     /// Глубина рук-ранних выходов ([`Self::early_edge`]), которые строятся
     /// сейчас. Точка слияния из [`Self::joins`] пуста для руки только на
     /// той глубине, где её завели: ранний выход в малый хвост доходит до
@@ -1645,6 +1648,11 @@ impl<'a> Builder<'a> {
             return r;
         }
         if stop.contains(&target) {
+            // CS-0: ветка внутри руки ведёт в тело другой руки (lua x86-O2
+            // `0x4102E0`: case 9 → тело default) — переход, не пустая рука.
+            if self.switch_bodies.contains_key(&target) && !self.is_join_here(target, ctx) {
+                return self.intern(Region::Goto(Self::label(target)));
+            }
             return self.arm_stopped(target, stop, ctx);
         }
         self.structure_from(target, stop, ctx)
@@ -2903,11 +2911,10 @@ fn block_cost(high: &HighFunc, b: BlockId) -> (u32, u32) {
     for s in &bl.stmts {
         let printed = match s {
             Stmt::Assign { dst, src, .. } => {
-                !crate::c_print::is_sp_fp_id(high, *dst, &abi)
-                    && !crate::c_print::expr_is_sp_fp(high, *src, &abi)
-                    && !restore(*dst, *src)
+                !crate::c_print::is_sp_fp_id(high, *dst, &abi) && !restore(*dst, *src)
             }
-            Stmt::Store { val, .. } => !crate::c_print::expr_is_sp_fp(high, *val, &abi),
+            // Адрес стека в слот кадра — служебная запись (оценка, не печать).
+            Stmt::Store { .. } => crate::c_print::frame_address_store(high, s, &abi).is_none(),
             Stmt::Call { .. } => {
                 calls = calls.saturating_add(1);
                 true
@@ -3112,51 +3119,6 @@ fn coalesce_arms_prefixed(
     (cases, prefixes)
 }
 
-fn coalesce_missing(mut pairs: Vec<(i64, u64)>) -> Vec<(SwitchArm, u64)> {
-    pairs.sort_by_key(|p| p.0);
-    let mut groups: Vec<(u64, Vec<i64>)> = Vec::new();
-    for (v, addr) in pairs {
-        if let Some(last) = groups.last_mut()
-            && last.0 == addr
-            && last.1.last().is_some_and(|p| p.checked_add(1) == Some(v))
-        {
-            last.1.push(v);
-            continue;
-        }
-        groups.push((addr, vec![v]));
-    }
-    let mut used = vec![false; groups.len()];
-    let mut out = Vec::new();
-    for i in 0..groups.len() {
-        if used[i] {
-            continue;
-        }
-        let addr = groups[i].0;
-        let mut vals = groups[i].1.clone();
-        used[i] = true;
-        for j in i + 1..groups.len() {
-            if !used[j] && groups[j].0 == addr {
-                vals.extend_from_slice(&groups[j].1);
-                used[j] = true;
-            }
-        }
-        vals.sort_unstable();
-        vals.dedup();
-        out.push((arm_from_vals(&vals), addr));
-    }
-    out
-}
-
-fn arm_from_vals(vals: &[i64]) -> SwitchArm {
-    match vals {
-        [v] => SwitchArm::Dense(*v),
-        xs if xs.len() > 1 && xs.windows(2).all(|w| w[0].checked_add(1) == Some(w[1])) => {
-            SwitchArm::Range { lo: xs[0], hi: *xs.last().unwrap() }
-        }
-        xs => SwitchArm::Cluster(xs.to_vec()),
-    }
-}
-
 /// Регион не передаёт управление за свои пределы: ни `Break`/`Continue`
 /// (они значили бы свой цикл там, где регион построен), ни `goto`, ни
 /// `Return`, ни непрозрачного куска. Такой регион — последовательность
@@ -3199,22 +3161,6 @@ fn region_stops(st: &Structured, id: RegionId) -> bool {
                 | Region::Goto(_)
         )
     )
-}
-
-fn read_u32(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u32> {
-    let b = code.bytes_at(addr, 4)?;
-    let a: [u8; 4] = b[..].try_into().ok()?;
-    Some(u32::from_le_bytes(a))
-}
-
-fn read_u8(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u8> {
-    code.bytes_at(addr, 1)?.first().copied()
-}
-
-fn read_u64(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u64> {
-    let b = code.bytes_at(addr, 8)?;
-    let a: [u8; 8] = b[..].try_into().ok()?;
-    Some(u64::from_le_bytes(a))
 }
 
 /// SSA для чтения таблиц `switch`: определение значения и блок по началу —

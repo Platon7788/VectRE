@@ -55,13 +55,16 @@ fn target_of(t: &egui_listing::Token) -> Option<u64> {
 fn our_lines(probe: &ChunkProbe) -> Vec<OurLine> {
     probe.finish_discovery();
     let _ = probe.code_refs();
+    // Имена функций — как у GUI (`names_arc` → `fold_names`): без них
+    // ворота меряли листинг, в котором вызовы названы `sub_…` (VERIFY-1).
+    let names = probe.folded_names();
     let mut out: BTreeMap<u64, OurLine> = BTreeMap::new();
     for s in probe.sections().iter().filter(|s| s.executable) {
         let mut key = ListingDoc::chunk_key(s.start);
         while key < s.end {
             let [short, full, mangled] =
                 [NameDisplay::Short, NameDisplay::Full, NameDisplay::Mangled]
-                    .map(|m| probe.chunk_shown(key, m).0);
+                    .map(|m| probe.chunk_named(key, m, &names).0);
             assert!(
                 short.len() == full.len() && short.len() == mangled.len(),
                 "chunk {key:#x}: the name mode changed the line count"

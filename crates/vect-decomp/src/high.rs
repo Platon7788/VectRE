@@ -30,6 +30,11 @@ use crate::signature::{
 
 mod args;
 mod branch;
+mod facts;
+use facts::*;
+mod remap;
+use remap::*;
+mod stack;
 mod store;
 
 use args::{ArgPlace, arg_places, operand_at_place};
@@ -215,6 +220,13 @@ pub struct HighFunc {
     /// SSA берёт отсюда значение `return`. Условия и очистка — как у
     /// [`Self::phi_args`].
     pub ret_values: Vec<(BlockId, u64, VarId)>,
+    /// CS-0 (C-06): переменные, чьё значение по кадру — адрес стека
+    /// ([`crate::frame::Rel`] её значений SSA): `Some(k)` — SP на входе + k,
+    /// `None` — адрес стека, смещение которого потеряно (`Lost`, `Indexed`).
+    /// Переменной нет в списке — к стеку не относится (`ebp` на `-O2` — просто
+    /// регистр). Пусто у High, собранного руками: тогда печать судит по
+    /// имени регистра ([`Self::is_stack_var`]).
+    pub stack: Vec<(VarId, Option<i64>)>,
 }
 
 impl HighFunc {
@@ -233,6 +245,7 @@ impl HighFunc {
             entry_values: Vec::new(),
             phi_args: Vec::new(),
             ret_values: Vec::new(),
+            stack: Vec::new(),
         }
     }
 
@@ -335,106 +348,8 @@ impl HighFunc {
             self.phi_blocks.iter().filter_map(|&(v, b)| Some((remap(v)?, b))).collect();
         self.entry_values =
             self.entry_values.iter().filter_map(|&(v, s)| Some((remap(v)?, s))).collect();
-    }
-}
-
-fn mark_stmt_vars(
-    high: &HighFunc,
-    s: &Stmt,
-    used: &mut HashSet<VarId>,
-    walked: &mut HashSet<ExprId>,
-) {
-    match s {
-        Stmt::Assign { dst, .. } => {
-            used.insert(*dst);
-        }
-        Stmt::Call { ret: Some(r), .. } => {
-            used.insert(*r);
-        }
-        _ => {}
-    }
-    for e in stmt_exprs(s) {
-        mark_expr_vars(high, e, used, walked);
-    }
-}
-
-/// Переменные дерева `id` — обход стеком, не рекурсией: глубина дерева —
-/// вход, а не константа кода. `walked` — уже обойдённые узлы (деревья
-/// делят поддеревья после деобфускации).
-fn mark_expr_vars(
-    high: &HighFunc,
-    id: ExprId,
-    used: &mut HashSet<VarId>,
-    walked: &mut HashSet<ExprId>,
-) {
-    let mut stack = vec![id];
-    while let Some(e) = stack.pop() {
-        if !walked.insert(e) {
-            continue;
-        }
-        match *high.expr(e) {
-            ExprKind::Const { .. } => {}
-            ExprKind::Var(v) => {
-                used.insert(v);
-            }
-            ExprKind::Op { ref args, .. } => stack.extend(args.iter().copied()),
-            ExprKind::Load { addr, .. } => stack.push(addr),
-        }
-    }
-}
-
-fn stmt_exprs(s: &Stmt) -> Vec<ExprId> {
-    match s {
-        Stmt::Assign { src, .. } => vec![*src],
-        Stmt::Store { addr, val, .. } => vec![*addr, *val],
-        Stmt::Call { target, args, .. } => {
-            let mut v = args.clone();
-            if let CallTarget::Indirect(e) = target {
-                v.push(*e);
-            }
-            v
-        }
-        Stmt::Branch { cond: Some(c), .. } => vec![*c],
-        Stmt::Return { val: Some(v), .. } => vec![*v],
-        Stmt::JumpInd { target, .. } => vec![*target],
-        Stmt::Branch { cond: None, .. } | Stmt::Return { val: None, .. } => Vec::new(),
-    }
-}
-
-fn remap_expr_vars(
-    high: &mut HighFunc,
-    id: ExprId,
-    map: &[Option<VarId>],
-    seen: &mut HashSet<ExprId>,
-) {
-    let mut stack = vec![id];
-    while let Some(e) = stack.pop() {
-        if !seen.insert(e) {
-            continue;
-        }
-        match &mut high.exprs[e.index()] {
-            ExprKind::Op { args, .. } => stack.extend(args.iter().copied()),
-            ExprKind::Load { addr, .. } => stack.push(*addr),
-            ExprKind::Var(v) => {
-                if let Some(n) = map.get(v.index()).copied().flatten() {
-                    *v = n;
-                }
-            }
-            ExprKind::Const { .. } => {}
-        }
-    }
-}
-
-fn remap_stmt_vars(s: &mut Stmt, map: &[Option<VarId>]) {
-    let map_var = |v: &mut VarId| {
-        if let Some(n) = map.get(v.index()).copied().flatten() {
-            *v = n;
-        }
-    };
-    match s {
-        Stmt::Assign { dst, .. } => map_var(dst),
-        Stmt::Call { ret: Some(dst), .. } => map_var(dst),
-        _ => {}
+        self.stack = self.stack.iter().filter_map(|&(v, k)| Some((remap(v)?, k))).collect();
+        self.stack.sort_by_key(|&(v, _)| v.0);
     }
 }
 
@@ -458,7 +373,8 @@ pub fn build_high(
     b.intern(ExprKind::Const { value: 1, size: 1 });
     let (phi_blocks, entry_values) = var_provenance(ssa, &b.var_of);
     let (phi_args, ret_values) = ssa_edges(ssa, &b.var_of, &b.blocks);
-    let high = HighFunc {
+    let stack = stack::of_frame(frame, &b.var_of, &b.vars, abi);
+    let mut high = HighFunc {
         exprs: b.exprs,
         vars: b.vars,
         phi: b.phi,
@@ -474,7 +390,12 @@ pub fn build_high(
         entry_values,
         phi_args,
         ret_values,
+        stack,
     };
+    // Без сведений кадра печать судит по имени регистра — не смешивать.
+    if !high.stack.is_empty() {
+        stack::close_over_assigns(&mut high, abi);
+    }
     if b.diagnostics.is_empty() {
         Partial::complete(high)
     } else {
@@ -1048,316 +969,4 @@ impl<'a> Builder<'a> {
             }
         }
     }
-}
-
-fn collect_uses(
-    ssa: &SsaFunc,
-    frame: &Frame,
-    abi: &Abi,
-    callees: &[(u64, Signature)],
-    sites: &SiteCtx,
-) -> Vec<UseSite> {
-    let mut uses = vec![UseSite::None; ssa.values.len()];
-    let add = |uses: &mut [UseSite], v: ValueId, block: usize, op: usize, phi: bool| {
-        uses[v.index()] = match uses[v.index()] {
-            UseSite::None => UseSite::One { block, op, phi },
-            _ => UseSite::Many,
-        };
-    };
-    for (bi, block) in ssa.blocks.iter().enumerate() {
-        for phi in &block.phis {
-            for (_, v) in &phi.args {
-                add(&mut uses, *v, bi, 0, true);
-            }
-        }
-        for (oi, op) in block.ops.iter().enumerate() {
-            for inp in &op.inputs {
-                if let Operand::Value(v) = inp {
-                    add(&mut uses, *v, bi, oi, false);
-                }
-            }
-            if matches!(op.code, OpCode::Call | OpCode::CallInd) {
-                for place in arg_places(ssa, frame, abi, callees, op, sites) {
-                    if let Some(Operand::Value(v)) =
-                        operand_at_place(ssa, frame, bi, oi, place, sites)
-                    {
-                        add(&mut uses, v, bi, oi, false);
-                    }
-                }
-            }
-        }
-    }
-    uses
-}
-
-fn live_out_values(ssa: &SsaFunc) -> Vec<bool> {
-    let mut live = vec![false; ssa.values.len()];
-    for b in &ssa.blocks {
-        for (_, v) in &b.live_out_candidates {
-            live[v.index()] = true;
-        }
-    }
-    live
-}
-
-/// Слот GPR/xmm, чьё `live_out_candidates` указывает на это значение.
-/// Temp от SP и xmm, у которых `Location` не регистр, всё равно LiveOut.
-fn live_out_reg_slots(ssa: &SsaFunc) -> Vec<Option<u64>> {
-    let mut slots = vec![None; ssa.values.len()];
-    for b in &ssa.blocks {
-        for (vn, v) in &b.live_out_candidates {
-            if vn.space == Space::Register && is_gp_or_xmm(vn.offset) && slots[v.index()].is_none()
-            {
-                slots[v.index()] = Some(vn.offset);
-            }
-        }
-    }
-    slots
-}
-
-/// GPR (0..128) и xmm (256..): не флаги/RIP/FS/GS. Запись SF-временных
-/// ломает leftover_sf; φ флагов оракул 2′ не сравнивает.
-fn is_gp_or_xmm(offset: u64) -> bool {
-    !(128..256).contains(&offset)
-}
-
-fn is_gp_or_xmm_location(ssa: &SsaFunc, index: usize) -> bool {
-    matches!(
-        ssa.values[index].location,
-        Location::Slot(vn) if vn.space == Space::Register && is_gp_or_xmm(vn.offset)
-    )
-}
-
-/// Свёрнутый Copy / Piece / ZExt / SubPiece в GPR/xmm — слот всё равно
-/// пишется: `live_out_candidates` после DCE неполон, без Assign eval не
-/// запишет регистр. Флаги не трогаем (`leftover_sf`).
-fn keep_folded_assign(ssa: &SsaFunc, op: &SsaOp, index: usize) -> bool {
-    match op.code {
-        OpCode::Copy | OpCode::Piece | OpCode::IntZExt | OpCode::SubPiece => {
-            is_gp_or_xmm_location(ssa, index)
-        }
-        _ => false,
-    }
-}
-
-/// Первое определение каждого значения — `(блок, операция)`.
-fn first_defs(ssa: &SsaFunc) -> Vec<Option<(u32, u32)>> {
-    let mut defs = vec![None; ssa.values.len()];
-    for (bi, b) in ssa.blocks.iter().enumerate() {
-        for (oi, op) in b.ops.iter().enumerate() {
-            if let Some(slot) = op.output.and_then(|o| defs.get_mut(o.index()))
-                && slot.is_none()
-            {
-                *slot = Some((bi as u32, oi as u32));
-            }
-        }
-    }
-    defs
-}
-
-fn writes_register_slot(ssa: &SsaFunc, index: usize, slot: u64) -> bool {
-    matches!(
-        ssa.values[index].location,
-        Location::Slot(vn) if vn.space == Space::Register && vn.offset == slot
-    )
-}
-
-/// Аргументы φ, чей выход — регистровый GPR/xmm: слот, который SSA пишет
-/// сквозь при определении аргумента. Первое вхождение, если значение кормит
-/// две φ — второе закроет [`Builder::emit_phi_edge_writes`].
-fn phi_reg_slots(ssa: &SsaFunc) -> Vec<Option<u64>> {
-    let mut slots = vec![None; ssa.values.len()];
-    for b in &ssa.blocks {
-        for phi in &b.phis {
-            let Location::Slot(vn) = ssa.values[phi.output.index()].location else {
-                continue;
-            };
-            if vn.space != Space::Register || !is_gp_or_xmm(vn.offset) {
-                continue;
-            }
-            for (_, arg) in &phi.args {
-                if slots[arg.index()].is_none() {
-                    slots[arg.index()] = Some(vn.offset);
-                }
-            }
-        }
-    }
-    slots
-}
-
-/// Предел глубины дерева, которое [`decide_fold`] соберёт из однократных
-/// значений. Цепочка длиннее (обфускатор, развёрнутый хэш) без него дала бы
-/// дерево в десятки тысяч уровней, а каждый обход High — печать, `simplify`,
-/// `eval_high`, деобфускатор — рекурсивен по глубине: переполнение стека
-/// аварийно снимает процесс, не отвечает `Partial`. Значение, чьё дерево
-/// вышло бы глубже, остаётся переменной (`Assign`), как многократное — смысл
-/// тот же, дерево короче. На корпусе предел 64 не срабатывает ни разу (C по
-/// всем 84 бинарям байт-в-байт тот же, что без него) и держит рекурсивную
-/// печать далеко от стека рабочего потока.
-pub(crate) const MAX_FOLD_DEPTH: u32 = 64;
-
-fn decide_fold(ssa: &SsaFunc, frame: &Frame, uses: &[UseSite]) -> Vec<bool> {
-    let n = ssa.values.len();
-    let mut can_fold = vec![false; n];
-    let mut folded_mem: Vec<Option<MemAccess>> = vec![None; n];
-    // Глубина дерева значения, если его свернуть: 1 + глубина самого
-    // глубокого свёрнутого входа. Несвёрнутый вход — лист `Var`.
-    let mut depth = vec![1u32; n];
-    for (bi, block) in ssa.blocks.iter().enumerate() {
-        for (oi, op) in block.ops.iter().enumerate() {
-            let Some(out) = op.output else { continue };
-            if !matches!(ssa.values[out.index()].origin, Origin::Op) {
-                continue;
-            }
-            if matches!(op.code, OpCode::Intrinsic(_)) {
-                continue;
-            }
-            let UseSite::One { block: ub, op: uo, phi: false } = uses[out.index()] else {
-                continue;
-            };
-            if ub != bi || uo <= oi {
-                continue;
-            }
-            let mut mc =
-                if op.code == OpCode::Load { Some(access_of(ssa, frame, op)) } else { None };
-            for inp in &op.inputs {
-                if let Operand::Value(v) = inp
-                    && can_fold[v.index()]
-                {
-                    mc = join_access(mc, folded_mem[v.index()]);
-                }
-            }
-            if let Some(acc) = mc
-                && mem_barrier(ssa, &block.ops, frame, oi, uo, acc)
-            {
-                continue;
-            }
-            let d = op
-                .inputs
-                .iter()
-                .filter_map(|inp| match inp {
-                    Operand::Value(v) if can_fold[v.index()] => Some(depth[v.index()]),
-                    _ => None,
-                })
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1);
-            if d > MAX_FOLD_DEPTH {
-                continue;
-            }
-            depth[out.index()] = d;
-            can_fold[out.index()] = true;
-            folded_mem[out.index()] = mc;
-        }
-    }
-    can_fold
-}
-
-fn alias_of(frame: &Frame, addr: Option<&Operand>) -> AliasClass {
-    match addr {
-        Some(Operand::Value(v)) => match frame.rel.get(v.index()) {
-            Some(Rel::Known(k)) => AliasClass::Frame { offset: *k },
-            _ => AliasClass::Unknown,
-        },
-        Some(Operand::Const { value, .. }) => AliasClass::Global { addr: *value },
-        _ => AliasClass::Unknown,
-    }
-}
-
-fn param_named(c: Confidence) -> bool {
-    matches!(c, Confidence::Confirmed | Confidence::Hypothesis)
-}
-
-fn frame_var_name(offset: i64) -> String {
-    if offset < 0 { format!("s_m{}", offset.unsigned_abs()) } else { format!("s{offset}") }
-}
-
-/// Доступ к памяти для барьера свёртки (DQ-25): класс псевдонима и
-/// полуинтервал байт `[lo, hi)`. Ширина `0` (неизвестна) — `hi == lo`,
-/// такой доступ пересекается с любым того же класса.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MemAccess {
-    Frame { lo: i64, hi: i64 },
-    Global { lo: u64, hi: u64 },
-    Unknown,
-}
-
-/// Доступ операции `Load`/`Store`: база — класс [`alias_of`], ширина —
-/// выход `Load` или значение `Store`.
-fn access_of(ssa: &SsaFunc, frame: &Frame, op: &SsaOp) -> MemAccess {
-    let size = match op.code {
-        OpCode::Load => op.output.map_or(0, |o| ssa.values[o.index()].size),
-        OpCode::Store => match op.inputs.get(1) {
-            Some(Operand::Value(v)) => ssa.values[v.index()].size,
-            Some(Operand::Const { size, .. }) => *size,
-            None => 0,
-        },
-        _ => 0,
-    };
-    match alias_of(frame, op.inputs.first()) {
-        AliasClass::Frame { offset } => {
-            MemAccess::Frame { lo: offset, hi: offset.saturating_add(i64::from(size)) }
-        }
-        AliasClass::Global { addr } => {
-            MemAccess::Global { lo: addr, hi: addr.saturating_add(u64::from(size)) }
-        }
-        AliasClass::Unknown => MemAccess::Unknown,
-    }
-}
-
-/// Пересекаются ли два доступа. Раньше сравнивались только смещения:
-/// 8-байтовая запись в `SP-16` и 4-байтовое чтение `SP-12` считались
-/// независимыми, и чтение переезжало через запись.
-fn aliases(a: MemAccess, b: MemAccess) -> bool {
-    fn overlap<T: Ord + Copy>(alo: T, ahi: T, blo: T, bhi: T) -> bool {
-        // Неизвестная ширина (пустой интервал) — пересечение.
-        alo == ahi || blo == bhi || (alo < bhi && blo < ahi)
-    }
-    match (a, b) {
-        (MemAccess::Unknown, _) | (_, MemAccess::Unknown) => true,
-        (MemAccess::Frame { lo: al, hi: ah }, MemAccess::Frame { lo: bl, hi: bh }) => {
-            overlap(al, ah, bl, bh)
-        }
-        (MemAccess::Global { lo: al, hi: ah }, MemAccess::Global { lo: bl, hi: bh }) => {
-            overlap(al, ah, bl, bh)
-        }
-        // Кадр и глобал не пересекаются (как и до DQ-25).
-        _ => false,
-    }
-}
-
-/// Доступы свёрнутого дерева: один класс — оболочка интервалов, разные —
-/// `Unknown`.
-fn join_access(a: Option<MemAccess>, b: Option<MemAccess>) -> Option<MemAccess> {
-    match (a, b) {
-        (None, x) | (x, None) => x,
-        (Some(MemAccess::Frame { lo: al, hi: ah }), Some(MemAccess::Frame { lo: bl, hi: bh })) => {
-            Some(MemAccess::Frame { lo: al.min(bl), hi: ah.max(bh) })
-        }
-        (
-            Some(MemAccess::Global { lo: al, hi: ah }),
-            Some(MemAccess::Global { lo: bl, hi: bh }),
-        ) => Some(MemAccess::Global { lo: al.min(bl), hi: ah.max(bh) }),
-        _ => Some(MemAccess::Unknown),
-    }
-}
-
-fn mem_barrier(
-    ssa: &SsaFunc,
-    ops: &[SsaOp],
-    frame: &Frame,
-    from: usize,
-    to: usize,
-    acc: MemAccess,
-) -> bool {
-    for op in &ops[from + 1..to] {
-        match op.code {
-            OpCode::Call | OpCode::CallInd => return true,
-            OpCode::Store | OpCode::Load if aliases(acc, access_of(ssa, frame, op)) => {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
 }

@@ -62,6 +62,26 @@ impl ChunkProbe {
         build_chunk(&self.0, key, &Arc::default(), &BTreeMap::new(), mode, Default::default())
     }
 
+    /// Свёрнутые имена функций образа (PDB, экспорт, rdex; без overlay
+    /// проекта) — та же карта, что GUI передаёт чанку из `names_arc`: строки
+    /// функций GUI — `fold_names` (`names_parity_test`). Звать после
+    /// [`Self::finish_discovery`].
+    pub(crate) fn folded_names(&self) -> Arc<BTreeMap<u64, String>> {
+        let found = functions_of(&self.0.db, self.0.img);
+        Arc::new(vect_db::fold_names(&self.0.db, self.0.img, found, &BTreeMap::new()))
+    }
+
+    /// Чанк в режиме имён `mode` с картой имён функций `names`, как в GUI
+    /// (CS-0: ворота имён без неё меряли листинг без имён).
+    pub(crate) fn chunk_named(
+        &self,
+        key: u64,
+        mode: vect_db::NameDisplay,
+        names: &Arc<BTreeMap<u64, String>>,
+    ) -> (Vec<Line>, Vec<ChunkArrow>) {
+        build_chunk(&self.0, key, names, &BTreeMap::new(), mode, Default::default())
+    }
+
     /// Чанк с видом листинга `look` (LST-2: имена кадра, предел XREF).
     pub(crate) fn chunk_look(
         &self,

@@ -25,6 +25,7 @@ fn every_abi_register_is_a_slot_of_the_lifter_layout() {
     assert_eq!(RCX, regfile::varnode_of(iced_x86::Register::RCX).unwrap());
     assert_eq!(vect_decomp::abi::FS_BASE, regfile::FS_BASE);
     assert_eq!(vect_decomp::abi::GS_BASE, regfile::GS_BASE);
+    assert_eq!(vect_decomp::abi::DF, regfile::DF);
 }
 
 #[test]

@@ -21,6 +21,15 @@ REGS64 = [UC_X86_REG_RAX, UC_X86_REG_RBX, UC_X86_REG_RCX, UC_X86_REG_RDX,
           UC_X86_REG_RSI, UC_X86_REG_RDI, UC_X86_REG_RBP, UC_X86_REG_R8,
           UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11, UC_X86_REG_R12,
           UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15]
+# CS-0 entry-input providers: `__vect_entry_<reg>()` reads the value the
+# register had when the function was entered, which `run` records at
+# PROVIDER + 0x100 + 8 * index; `__vect_return_address()` reads the return
+# address `run` pushed (STOP), recorded at PROVIDER + 0x80.
+ENTRY32 = ['eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi']
+ENTRY64 = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi',
+           'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15']
+FLAGS = {'cf': 0, 'pf': 2, 'af': 4, 'zf': 6, 'sf': 7, 'of': 11}
+ENTRY_NAMES = ENTRY32 + ENTRY64 + [f'xmm{i}' for i in range(16)] + list(FLAGS)
 
 
 def sha(path):
@@ -42,6 +51,13 @@ class Witness:
         # These providers are the explicit environment contract, controlled per run.
         providers = ''.join(f'uint64_t __vect_{segment}_base(void) {{ return *(volatile uint64_t *)0x{PROVIDER:X}; }}\n'
                             for segment in ('fs', 'gs') if f'__vect_{segment}_base' in source)
+        # CS-0 entry inputs: the register value at entry of the emitted function.
+        for ty, name, reg in re.findall(r'^(\w+) (__vect_entry_(\w+))\(void\);$', source, re.M):
+            slot = PROVIDER + 0x100 + 8 * ENTRY_NAMES.index(reg)
+            providers += f'{ty} {name}(void) {{ return ({ty})*(volatile uint64_t *)0x{slot:X}; }}\n'
+        for ty in re.findall(r'^(\w+) __vect_return_address\(void\);$', source, re.M):
+            providers += (f'{ty} __vect_return_address(void) '
+                          f'{{ return ({ty})*(volatile uint64_t *)0x{PROVIDER + 0x80:X}; }}\n')
         path.write_text(source + '\n' + providers, encoding='utf-8')
         function = re.search(r'\b(sub_[A-F0-9]+)\(', source).group(1)
         obj, dll = folder / 'exact.obj', folder / 'exact.dll'
@@ -140,6 +156,7 @@ def run(u, bits, addr, args=(), data=b'', aux=b'', original_register=False,
         words += [0] * 4 + list(args[4:])
     u.mem_write(STACK, b''.join((x & ((1 << bits) - 1)).to_bytes(width, 'little') for x in words))
     u.reg_write(UC_X86_REG_ESP if bits == 32 else UC_X86_REG_RSP, STACK)
+    record_entry(u, bits)
     try:
         u.emu_start(addr, STOP, count=100000)
         if u.reg_read(UC_X86_REG_EIP if bits == 32 else UC_X86_REG_RIP) != STOP:
@@ -155,6 +172,21 @@ def run(u, bits, addr, args=(), data=b'', aux=b'', original_register=False,
         return out
     except uc.UcError as error:
         return {'error': str(error)}
+
+
+def record_entry(u, bits):
+    """Entry register values for the `__vect_entry_<reg>()` providers."""
+    u.mem_write(PROVIDER + 0x80, STOP.to_bytes(8, 'little'))
+    names = ENTRY32 if bits == 32 else ENTRY64
+    flags = u.reg_read(UC_X86_REG_EFLAGS)
+    for i, name in enumerate(ENTRY_NAMES):
+        if name in names or (name.startswith('xmm') and (bits == 64 or int(name[3:]) < 8)):
+            value = u.reg_read(getattr(uc.x86_const, f'UC_X86_REG_{name.upper()}'))
+        elif name in FLAGS:
+            value = (flags >> FLAGS[name]) & 1
+        else:
+            value = 0
+        u.mem_write(PROVIDER + 0x100 + 8 * i, (value & ((1 << 64) - 1)).to_bytes(8, 'little'))
 
 
 def synthetic(w):

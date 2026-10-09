@@ -1,0 +1,155 @@
+//! Инвариант печати (CS-0, C-01): напечатанный C читает только значения,
+//! определённые на всех путях. Проверка — по готовому тексту
+//! ([`crate::undefined_reads`]); каждое чтение без определения названо
+//! диагностикой [`DiagnosticKind::UndefinedRead`] с причиной, и ответ
+//! перестаёт быть полным.
+use super::*;
+use crate::c_check::{CheckSkip, UndefinedRead, undefined_reads};
+
+/// Причина чтения слота, чей адрес печать вывела (`&слот`).
+const ESCAPED: &str = concat!(
+    "адрес слота кадра уходит из функции (вызов или память), ",
+    "запись в него не доказана — может писать вызываемый"
+);
+
+/// Причина чтения адреса стека без доказанного смещения.
+const LOST: &str = "адрес стека, смещение которого от SP входа кадр не доказал";
+
+/// Сколько имён назвать с причиной; остальные — «и ещё N: имена».
+const NAMED: usize = 8;
+
+/// Сколько ещё имён перечислить без причины.
+const LISTED: usize = 256;
+
+pub(super) fn check(p: &mut Printer, high: &HighFunc) {
+    if p.truncated {
+        return;
+    }
+    let reads = match undefined_reads(&p.text) {
+        Ok(r) => r,
+        Err(CheckSkip::NoFunction | CheckSkip::Truncated) => return,
+        Err(CheckSkip::Budget { bits }) => {
+            p.diagnostics.push(Diagnostic {
+                kind: DiagnosticKind::BudgetExhausted,
+                addr: p.func_addr,
+                message: format!(
+                    "печать C: проверка определённости чтений не сделана — граф × переменные \
+                     {bits} > {}",
+                    crate::c_check::CHECK_BITS
+                ),
+            });
+            return;
+        }
+        Err(CheckSkip::Unparsed { line, text }) => {
+            p.diagnostics.push(Diagnostic {
+                kind: DiagnosticKind::UndefinedRead,
+                addr: p.func_addr,
+                message: format!(
+                    "печать C: проверка определённости чтений не разобрала строку {line} \
+                     («{text}») — определённость не доказана"
+                ),
+            });
+            return;
+        }
+    };
+    if reads.is_empty() {
+        return;
+    }
+    let mut assigned = HashSet::new();
+    for b in &high.blocks {
+        for s in &b.stmts {
+            match s {
+                Stmt::Assign { dst, .. } | Stmt::Call { ret: Some(dst), .. } => {
+                    assigned.insert(*dst);
+                }
+                _ => {}
+            }
+        }
+    }
+    let entry: HashMap<VarId, u64> = high.entry_values.iter().copied().collect();
+    let by_name: HashMap<String, &Var> = high
+        .vars
+        .iter()
+        .rev()
+        .filter(|v| p.used_vars.contains(&v.id) || matches!(v.origin, VarOrigin::Frame { .. }))
+        .map(|v| (var_c_name(v), v))
+        .collect();
+    let addr = first_addr(p, &reads).unwrap_or(p.func_addr);
+    let mut parts: Vec<String> = reads
+        .iter()
+        .take(NAMED)
+        .map(|r| {
+            let taken = slot_offset(&r.name).filter(|k| p.frame.taken.contains(k));
+            let why = match (by_name.get(&r.name), slot_offset(&r.name)) {
+                // Адрес ушёл в вызов или в память: что туда пишут, сводки не
+                // доказывают — граница, не выдуманное определение.
+                _ if taken.is_some() => ESCAPED.into(),
+                // Адрес стека, смещение которого кадр потерял (вызов с
+                // недоказанной очисткой, `and esp, -16`): `&слот` не назвать.
+                (Some(v), _) if high.stack_rel(v.id) == Some(None) => LOST.into(),
+                (Some(v), _) => reason(v, &p.abi, &assigned, &entry),
+                (None, Some(k)) if p.frame.slots.contains_key(&k) => {
+                    "слот кадра читается до записи".into()
+                }
+                (None, Some(_)) => "слот кадра без объявления".into(),
+                (None, None) => "имя без объявления".into(),
+            };
+            format!("{} (строка {}) — {why}", r.name, r.line)
+        })
+        .collect();
+    if reads.len() > NAMED {
+        // Остальные — только по имени (до [`LISTED`]): каждое чтение без
+        // определения названо, причина — у первых [`NAMED`].
+        let rest: Vec<&str> =
+            reads.iter().skip(NAMED).take(LISTED).map(|r| r.name.as_str()).collect();
+        let more = reads.len() - NAMED - rest.len();
+        let tail = if more > 0 { format!(" и ещё {more}") } else { String::new() };
+        parts.push(format!("и ещё {}: {}{tail}", reads.len() - NAMED, rest.join(", ")));
+    }
+    p.diagnostics.push(Diagnostic {
+        kind: DiagnosticKind::UndefinedRead,
+        addr,
+        message: format!("печать C: чтение без определения на каком-то пути: {}", parts.join("; ")),
+    });
+}
+
+/// Смещение слота кадра по имени печати: `s_m16` → -16, `s8` → 8.
+fn slot_offset(name: &str) -> Option<i64> {
+    let digits = |x: &str| x.parse::<i64>().ok();
+    match name.strip_prefix("s_m") {
+        Some(r) => digits(r).map(|k| -k),
+        None => name.strip_prefix('s').and_then(digits),
+    }
+}
+
+/// Адрес инструкции первого чтения: спан на его строке.
+fn first_addr(p: &Printer, reads: &[UndefinedRead]) -> Option<u64> {
+    let line = reads.iter().map(|r| r.line).min()?;
+    p.spans.iter().find(|s| s.line == line).and_then(|s| s.addrs.first().copied())
+}
+
+fn reason(v: &Var, abi: &Abi, assigned: &HashSet<VarId>, entry: &HashMap<VarId, u64>) -> String {
+    let reg = |slot: u64| {
+        [8u16, 16]
+            .iter()
+            .find_map(|&size| {
+                abi.name(Varnode { space: vect_ir::Space::Register, offset: slot, size })
+            })
+            .map_or_else(|| format!("слот {slot}"), str::to_owned)
+    };
+    match v.origin {
+        VarOrigin::Frame { .. } => "слот кадра читается до записи".into(),
+        VarOrigin::LiveOut { slot } if entry.contains_key(&v.id) => {
+            if abi.nonvolatile.iter().any(|n| n.offset == slot) {
+                format!("значение сохраняемого регистра {} на входе", reg(slot))
+            } else {
+                format!("регистр {} на входе — ABI его не определяет", reg(slot))
+            }
+        }
+        _ if assigned.contains(&v.id) => "определена не на всех путях".into(),
+        VarOrigin::LiveOut { slot } => {
+            format!("регистр {} без определения (испорчен вызовом или не писан)", reg(slot))
+        }
+        _ => "значение без определения".into(),
+    }
+}

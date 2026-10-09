@@ -93,6 +93,10 @@ pub const R15: Varnode = gp(15);
 pub const FS_BASE: Varnode = Varnode { space: Space::Register, offset: 144, size: 8 };
 /// Linear GS base supplied by the target environment, matching the x86 lifter.
 pub const GS_BASE: Varnode = Varnode { space: Space::Register, offset: 152, size: 8 };
+/// Флаг направления (`regfile::DF`). Соглашения Windows x86 и x64 требуют
+/// `DF = 0` на входе в функцию и на выходе из неё: значение на входе — 0
+/// по ABI, а не неизвестный вход.
+pub const DF: Varnode = Varnode { space: Space::Register, offset: 134, size: 1 };
 
 /// Варнод регистра `xmm{n}` целиком — то же смещение и шаг, что у
 /// `regfile::xmm` (`XMM_BASE = 256`, шестнадцать байт на регистр); тест

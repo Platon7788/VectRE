@@ -141,6 +141,8 @@ const CHECK: &[Step] = &[
             "--test",
             "rdex_cancel_test",
             "--test",
+            "refusal_diag_test",
+            "--test",
             "search_logic_test",
             "--test",
             "search_name_test",
@@ -265,6 +267,10 @@ const GATES: &[Step] = &[
     step("oracle_mode32", &["test", "-p", "vect-lift", "--release", "--test", "oracle_mode32"]),
     step("structure_gate", &["test", "-p", "vect-db", "--release", "--test", "structure_gate"]),
     step("high_gate", &["test", "-p", "vect-db", "--release", "--test", "high_gate"]),
+    // CS-0 (C-01): напечатанный C полной функции читает только определённое
+    // на всех путях — проверка самого текста C по корпусу (и образам из
+    // VECTRE_HONESTY_IMAGES); безымянное чтение без определения — провал.
+    step("c_honesty_gate", &["test", "-p", "vect-db", "--release", "--test", "c_honesty_gate"]),
     // O4-lite (DQ-1): модель напечатанного C после выхода из SSA против SSA.
     step("out_of_ssa_gate", &["test", "-p", "vect-db", "--release", "--test", "out_of_ssa_gate"]),
     step("frame_gate", &["test", "-p", "vect-db", "--release", "--test", "frame_gate"]),

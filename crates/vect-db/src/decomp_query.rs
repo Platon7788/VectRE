@@ -46,7 +46,7 @@
 
 use std::collections::HashMap;
 
-use vect_analysis::{LiftedFunc, SsaBuildError};
+use vect_analysis::{LiftedFunc, Refusal, SsaBuildError};
 use vect_decomp::abi::Abi;
 use vect_decomp::frame::{Frame, analyze_frame_with};
 use vect_decomp::high::{HighFunc, build_high};
@@ -73,6 +73,55 @@ pub use signature_query::{CallFacts, call_facts, caller_sites, cap_cycle, signat
 /// ABI образа: `bits` только из `ImageInput.parsed`, как у `disassembler`.
 pub fn abi_of(db: &dyn Db, img: ImageInput) -> Abi {
     Abi::for_bits(img.parsed(db).bits())
+}
+
+/// Сколько отказов подъёма назвать поимённо; остальные — одной строкой.
+pub const REFUSALS_SHOWN: usize = 16;
+
+/// Ответ при отказе подъёма: по диагностике [`DiagnosticKind::Refusal`]
+/// на каждую отказанную инструкцию — с **её** адресом, а не входом функции
+/// (VERIFY-1: clmods `0x6D9E6530` — восемь `packuswb`, показывался один
+/// по адресу входа), не больше [`REFUSALS_SHOWN`]; сверх — «и ещё N» по
+/// адресу входа.
+pub(crate) fn lift_refused<T>(value: T, entry: u64, refused: &[Refusal]) -> Partial<T> {
+    let mut diagnostics: Vec<Diagnostic> = refused
+        .iter()
+        .take(REFUSALS_SHOWN)
+        .map(|r| Diagnostic {
+            kind: DiagnosticKind::Refusal,
+            addr: r.addr,
+            message: r.error.to_string(),
+        })
+        .collect();
+    if refused.len() > REFUSALS_SHOWN {
+        diagnostics.push(Diagnostic {
+            kind: DiagnosticKind::Refusal,
+            addr: entry,
+            message: format!(
+                "и ещё {} отказов подъёма (всего {})",
+                refused.len() - REFUSALS_SHOWN,
+                refused.len()
+            ),
+        });
+    }
+    Partial { value, done: false, diagnostics }
+}
+
+/// Отказ построителя SSA: если его причина — отказ подъёма, назвать сами
+/// отказы ([`lift_refused`]), а не общее «функция поднята не целиком».
+pub(crate) fn ssa_refused<T>(
+    value: T,
+    entry: u64,
+    low: &LiftedFunc,
+    error: &dyn std::fmt::Display,
+) -> Partial<T> {
+    if !low.refused.is_empty() {
+        return lift_refused(value, entry, &low.refused);
+    }
+    Partial::partial(
+        value,
+        Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: error.to_string() },
+    )
 }
 
 /// Кадр функции `f` (B1, задача 3): читает только `vir_low`/`vir_ssa` и
@@ -122,11 +171,9 @@ pub(crate) fn frame_of<'db>(
     ssa: &Result<SsaFunc, SsaBuildError>,
 ) -> Partial<Frame> {
     let entry = f.entry(db);
-    if let Some(r) = low.refused.first() {
-        return Partial::partial(
-            Frame::empty(),
-            Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: r.error.to_string() },
-        );
+    let refused = &low.refused;
+    if !refused.is_empty() {
+        return lift_refused(Frame::empty(), entry, refused);
     }
     let ssa = match ssa {
         Ok(ssa) => ssa,
@@ -179,11 +226,9 @@ pub(crate) fn high_value<'db>(
     let _ = crate::cancel::poll(db);
     db.note_l2();
     let entry = f.entry(db);
-    if let Some(r) = vir_low(db, img, f).refused.first() {
-        return Partial::partial(
-            HighFunc::empty(),
-            Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: r.error.to_string() },
-        );
+    let refused = &vir_low(db, img, f).refused;
+    if !refused.is_empty() {
+        return lift_refused(HighFunc::empty(), entry, refused);
     }
     let ssa = match vir_ssa(db, img, f) {
         Ok(ssa) => ssa,
@@ -331,11 +376,9 @@ pub(crate) fn structure_value<'db>(
     let _ = crate::cancel::poll(db);
     db.note_l2();
     let entry = f.entry(db);
-    if let Some(r) = vir_low(db, img, f).refused.first() {
-        return Partial::partial(
-            Structured::empty(),
-            Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: r.error.to_string() },
-        );
+    let refused = &vir_low(db, img, f).refused;
+    if !refused.is_empty() {
+        return lift_refused(Structured::empty(), entry, refused);
     }
     let ssa = match vir_ssa(db, img, f) {
         Ok(ssa) => ssa,
@@ -389,11 +432,9 @@ pub(crate) fn types_value<'db>(
     let _ = crate::cancel::poll(db);
     db.note_l2();
     let entry = f.entry(db);
-    if let Some(r) = vir_low(db, img, f).refused.first() {
-        return Partial::partial(
-            TypeStore::new(),
-            Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: r.error.to_string() },
-        );
+    let refused = &vir_low(db, img, f).refused;
+    if !refused.is_empty() {
+        return lift_refused(TypeStore::new(), entry, refused);
     }
     if let Err(e) = vir_ssa(db, img, f) {
         return Partial::partial(
@@ -536,11 +577,9 @@ pub fn decompile_with_names<'db>(
     // этого слоя, не только у подъёма.
     let _ = crate::cancel::poll(db);
     let entry = f.entry(db);
-    if let Some(r) = vir_low(db, img, f).refused.first() {
-        return Partial::partial(
-            Decompiled::empty(),
-            Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: r.error.to_string() },
-        );
+    let refused = &vir_low(db, img, f).refused;
+    if !refused.is_empty() {
+        return lift_refused(Decompiled::empty(), entry, refused);
     }
     if let Err(e) = vir_ssa(db, img, f) {
         return Partial::partial(
