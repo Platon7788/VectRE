@@ -14,8 +14,10 @@
 //! Образы: весь корпус (`corpus/build/*.exe`) и, если задано,
 //! `VECTRE_HONESTY_IMAGES` — пути через `;` (образы владельца: reborn, lu4;
 //! PDB рядом). `VECTRE_HONESTY_OUT=<каталог>` пишет строку на функцию с
-//! чтениями (`<образ>.tsv`) — для разбора классов. Таблица по образам и
-//! причинам печатается всегда.
+//! чтениями (`<образ>.tsv`) — для разбора классов; `VECTRE_HONESTY_TEXT=<каталог>`
+//! — напечатанный C каждой функции (`<образ>.c`, функции разделены строкой
+//! `//@ <адрес> done=<…>`, диагностики — строками `//! …`) — для сравнения
+//! печати до и после правки. Таблица по образам и причинам печатается всегда.
 
 mod common;
 use common::corpus::*;
@@ -76,6 +78,8 @@ fn run(path: &Path, out_dir: Option<&Path>) -> Tally {
     let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
     let mut t = Tally::default();
     let mut rows = String::new();
+    let text_dir = std::env::var_os("VECTRE_HONESTY_TEXT").map(PathBuf::from);
+    let mut texts = String::new();
     for &addr in functions(&db, img) {
         let f = Function::new(&db, addr);
         if cfg(&db, img, f).is_empty() {
@@ -86,6 +90,13 @@ fn run(path: &Path, out_dir: Option<&Path>) -> Tally {
         let p = decompile(&db, img, f);
         if p.done {
             t.done += 1;
+        }
+        if text_dir.is_some() {
+            let _ = writeln!(texts, "//@ {addr:#x} done={}", p.done);
+            texts.push_str(&p.value.text);
+            for d in &p.diagnostics {
+                let _ = writeln!(texts, "//! {:?} {:#x}: {}", d.kind, d.addr, d.message);
+            }
         }
         if p.value.text.is_empty() {
             continue;
@@ -138,6 +149,10 @@ fn run(path: &Path, out_dir: Option<&Path>) -> Tally {
     if let Some(dir) = out_dir {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join(format!("{stem}.tsv")), rows).unwrap();
+    }
+    if let Some(dir) = text_dir {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{stem}.c")), texts).unwrap();
     }
     t
 }
