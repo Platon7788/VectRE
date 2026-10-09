@@ -55,8 +55,8 @@ pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
 }
 
 pub(super) fn emit_op(p: &mut Printer, high: &HighFunc, code: OpCode, args: &[ExprId], size: u16) {
-    if identities::zero(high, code, args) {
-        p.write("0");
+    if let Some(v) = identities::absorbed(high, code, args, size) {
+        p.write(&v.to_string());
         return;
     }
     match code {

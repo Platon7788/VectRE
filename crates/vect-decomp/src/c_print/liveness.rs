@@ -143,8 +143,8 @@ pub(super) fn mark_expr_print_vars(
 /// (`__vect_umulh`) или знакового расширения, иначе `0`; тождественный ноль
 /// — без операндов. Общие правила для всех, кто судит по напечатанному.
 pub(super) fn printed_operands(high: &HighFunc, e: ExprId, abi: &Abi, out: &mut Vec<ExprId>) {
-    let ExprKind::Op { code, ref args, .. } = *high.expr(e) else { return };
-    if identities::zero(high, code, args) {
+    let ExprKind::Op { code, ref args, size } = *high.expr(e) else { return };
+    if identities::absorbed(high, code, args, size).is_some() {
         return;
     }
     match code {

@@ -69,6 +69,7 @@ impl<'a> Builder<'a> {
             loop_labels: FxHashMap::default(),
             next_label,
             joins: FxHashMap::default(),
+            switch_bodies: FxHashMap::default(),
             early_depth: 0,
             side: 0,
             building_loops: FxHashSet::default(),

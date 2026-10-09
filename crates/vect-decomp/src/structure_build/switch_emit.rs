@@ -32,12 +32,18 @@ impl Builder<'_> {
             arm_stop.insert(j);
             self.joins.insert(j, (ctx.map(|c| c.idx), self.early_depth));
         }
+        // Тела рук, которые строит этот `switch` (не точка слияния и не блок
+        // внешнего `stop`): ветка в чужое тело изнутри руки — `goto`
+        // ([`Self::arm`]); раньше она становилась пустой рукой и код тела
+        // на этом пути пропадал.
+        let mut bodies: Vec<BlockId> = Vec::new();
         if !jump_table {
-            for &(_, b) in &shape.cases {
+            for b in shape.cases.iter().map(|&(_, b)| b).chain(shape.default) {
                 arm_stop.insert(b);
-            }
-            if let Some(d) = shape.default {
-                arm_stop.insert(d);
+                if !stop.contains(&b) && shape.join != Some(b) {
+                    bodies.push(b);
+                    *self.switch_bodies.entry(b).or_default() += 1;
+                }
             }
         }
         let table = shape.chain.get(1).copied().unwrap_or(id);
@@ -185,6 +191,14 @@ impl Builder<'_> {
         self.switch_loops.pop();
         if let Some(j) = shape.join {
             self.joins.remove(&j);
+        }
+        for b in bodies {
+            if let Some(n) = self.switch_bodies.get_mut(&b) {
+                *n -= 1;
+                if *n == 0 {
+                    self.switch_bodies.remove(&b);
+                }
+            }
         }
         let dispatch = self.dispatcher_kind(&shape);
         let table_dispatch = shape.chain.get(1).copied().filter(|&b| {

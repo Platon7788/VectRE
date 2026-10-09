@@ -115,3 +115,5 @@ d0b9f997e6fea7b4627bf03df053f0ba36f2bf8b
 d572479a92014646235049dec765866ad46854e3
 # CS-0: high.rs -> high/{facts,remap}.rs (pure move)
 3b6835f9e12ffa5efeea8225c3c809727d567285
+# CS-0: switch arm helpers -> structure_build/switch_emit.rs (pure move)
+87eec4cfbc4f2997e6a1e8e5d2dfcf9d232eb095

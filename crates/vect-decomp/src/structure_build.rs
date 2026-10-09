@@ -664,6 +664,8 @@ struct Builder<'a> {
     /// же цикле, — пустая: продолжение за конструкцией строится один раз
     /// ([`Self::arm_stopped`]).
     joins: FxHashMap<BlockId, (Option<usize>, u32)>,
+    /// Тела рук `switch` сравнений, чьи руки строятся сейчас ([`Self::arm`]).
+    switch_bodies: FxHashMap<BlockId, u32>,
     /// Глубина рук-ранних выходов ([`Self::early_edge`]), которые строятся
     /// сейчас. Точка слияния из [`Self::joins`] пуста для руки только на
     /// той глубине, где её завели: ранний выход в малый хвост доходит до
@@ -1646,6 +1648,11 @@ impl<'a> Builder<'a> {
             return r;
         }
         if stop.contains(&target) {
+            // CS-0: ветка внутри руки ведёт в тело другой руки (lua x86-O2
+            // `0x4102E0`: case 9 → тело default) — переход, не пустая рука.
+            if self.switch_bodies.contains_key(&target) && !self.is_join_here(target, ctx) {
+                return self.intern(Region::Goto(Self::label(target)));
+            }
             return self.arm_stopped(target, stop, ctx);
         }
         self.structure_from(target, stop, ctx)
