@@ -71,10 +71,38 @@ async fn compare(headless: &Client, gui: &Client, probe: &Probe) {
         "vtables",
     ] {
         let args = if tool == "images" { json!({}) } else { json!({ "image": probe.image }) };
-        let want = answer(try_call(headless, tool, args.clone()).await);
-        let got = answer(try_call(gui, tool, args).await);
+        let (want, want_next) = paged(answer(try_call(headless, tool, args.clone()).await));
+        let (got, got_next) = paged(answer(try_call(gui, tool, args.clone()).await));
         assert_eq!(got, want, "{}: {tool}", probe.path);
+        // Курсор несёт версию слота своего хоста (эпоха вкладки GUI, спек
+        // MG §15) — у хостов разный; следующая страница по своему курсору —
+        // та же.
+        if let (Some(want_next), Some(got_next)) = (want_next, got_next) {
+            let mut next = args.clone();
+            next["cursor"] = json!(want_next);
+            let (want, _) = paged(answer(try_call(headless, tool, next.clone()).await));
+            next["cursor"] = json!(got_next);
+            let (got, _) = paged(answer(try_call(gui, tool, next).await));
+            assert_eq!(got, want, "{}: {tool}, page 2", probe.path);
+        }
     }
+}
+
+/// Ответ без значения `next_cursor` (оно своё у каждого хоста) и сам курсор.
+fn paged(
+    (is_error, text, structured): (Option<bool>, String, String),
+) -> ((Option<bool>, String, String), Option<String>) {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&structured) else {
+        return ((is_error, text, structured), None);
+    };
+    let cursor = value.get_mut("next_cursor").and_then(|c| {
+        let s = c.as_str().map(str::to_owned);
+        if s.is_some() {
+            *c = json!("<cursor>");
+        }
+        s
+    });
+    ((is_error, text, value.to_string()), cursor)
 }
 
 /// GUI разобрал вкладку — `functions` агента берёт список из мемо.
