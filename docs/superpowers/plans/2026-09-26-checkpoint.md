@@ -3787,7 +3787,10 @@ salsa «inline» 18–50 КБ → 1 КБ (в мемо теперь указат�
    сторож размера: `structure_gold_test.rs` 1403 > 1362 после
    восстановленного `return 10` → чистый перенос трёх тестов таблиц в
    `structure_table_test.rs` (`7811a52`, 20 тестов = 17 + 3).
-   Итоговый прогон одним запуском — CHECK3.
+   Итоговый прогон одним запуском на `d4a89d1` — **все 11 шагов PASS**:
+   fmt, clippy, clippy-shipped, doc, doc-private, tests 1814 (+31 ign.),
+   tests-db 203, tests-lift 54, tests-mcp 146, tests-cli 33, deny (advisories,
+   bans, licenses, sources ok).
 2. Приёмка MCP-1 (в `tests-mcp` / `tests`): `bridge_test` 5 (GUI нет →
    отдельный; GUI ушёл → отдельный → GUI вернулся; GUI появился при 8
    одновременных вызовах → одна сессия), `sessions_test` 3,
