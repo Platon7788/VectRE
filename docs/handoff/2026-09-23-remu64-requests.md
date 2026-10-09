@@ -975,3 +975,28 @@ age, pdb_path }>` по PE и по модулю дампа (как остальн
 кодом при битом каталоге — отдельно от «записи нет»). Когда он появится,
 VectRE удалит свой читатель и возьмёт факт; до тех пор адаптер помечен
 временным в шапке модуля.
+
+**Статус (2026-10-09, MCP-2): не закрыто — читатели вне фасада.** rdex
+сообщил, что R30 опубликован при FACTS 18 (handoff `../remu64/docs/VECTRE-HANDOFF.md`,
+PE-читатели, п. 6): `read_pe_debug_directory(&PeImage)`,
+`read_pe_debug_directory_from_memory(&dyn MemoryTrait, base)` →
+`Result<Vec<DebugEntry>>`, `DebugPayload::CodeView(PdbInfo { guid, age,
+filename })`. Проверка на `../remu64` main `089bae66` (FACTS 18): все пять
+имён (`DebugEntry`, `DebugPayload`, `PdbInfo` и оба читателя) реэкспортированы
+только из корня крейта (`rdex/src/lib.rs:144`), **в `rdex::facts` их нет**
+(`rdex/src/facts.rs` — ни `pe_debug`, ни `DebugEntry`). Ограда VectRE
+`crates/vect-image/tests/rdex_facade_only.rs` пропускает только
+`rdex::facts::…` и исключений не имеет, поэтому `vect_image::codeview`
+остаётся до реэкспорта.
+
+Просьба R30.1: реэкспорт `DebugEntry`, `DebugPayload`, `PdbInfo`,
+`read_pe_debug_directory`, `read_pe_debug_directory_from_memory` (и
+`MAX_DEBUG_ENTRIES`, `MAX_DEBUG_PAYLOAD_SIZE`) в `rdex::facts` — аддитивно,
+FACTS 19; заодно — код отказа у `Err` (сегодня — текст без кода). План
+VectRE на день реэкспорта (готов, ничего не ждёт, кроме фасада): файл —
+`read_pe_debug_directory`, модуль дампа — `…_from_memory`; три состояния
+раздельно (`Ok(vec![])` — каталога нет; `Ok` без `CodeView` — нет RSDS,
+не-RSDS CodeView приходит как `Other`; `Err` — битый каталог → диагностика
+с нашим временным стабильным кодом до кодов rdex); два RSDS, не согласные
+между собой, — отказ, не выбор; PDB рядом — по GUID и age, как сейчас;
+`codeview_test` и `pdb_attachment_test` — поведение то же или объяснено.
