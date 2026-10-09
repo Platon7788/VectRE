@@ -20,20 +20,27 @@
 //! `invalid_params`) и записи проекта (`writes.rs`: у отдельного сервера
 //! транзакция `.vectre`, у GUI-хоста команда его `App`).
 
+mod analysis;
 pub mod args;
 mod bytes;
 pub(crate) mod census;
 pub mod changes;
+mod classes;
 pub mod cursor;
 mod decomp;
 pub mod diagnostics;
+mod dump;
 pub mod gui;
+pub mod gui_requests;
 pub mod heaps;
 mod image;
 mod images;
+mod knowledge;
 mod patches;
+mod samples;
 mod search;
 pub mod server_info;
+mod strings;
 mod writes;
 
 use std::collections::BTreeMap;
@@ -51,7 +58,7 @@ use tokio_util::sync::CancellationToken;
 use vect_db::queries::{Function, cfg, disassembler, function_bounds, vir_low};
 use vect_db::{
     Database, Db as _, ImageInput, PageSource, Pattern, SearchError, SearchMode, SearchOptions,
-    SearchQuery, StringKind,
+    SearchQuery,
 };
 use vect_db::{
     abi_of, decompile as decompile_of, decompile_with_names, frame as frame_of, high as high_of,
@@ -71,8 +78,8 @@ use args::{
     ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut, PerfArgs, PerfItem, PerfOut,
     ProjectCloseOut, ProjectOut, ProjectPathArgs, ReexecutedOut, RenameArgs, RenameOut, RetOut,
     SearchArgs, SearchHitOut, SearchOut, SectionOut, SectionsOut, SetCommentArgs, SetCommentOut,
-    SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut, StringOut,
-    StringsArgs, StringsOut, StructureOut, TypesOut, VirOut, XrefOut, XrefsOut, sections_of,
+    SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut, StructureOut,
+    TypesOut, VirOut, XrefOut, XrefsOut, sections_of,
 };
 use bytes::{bytes_at, hex_or_hole, missing_spans};
 use cursor::scope_of;
@@ -629,7 +636,7 @@ impl VectServer {
                     &xref_print(from_addrs, &names),
                     &xref_print(to_addrs, &names),
                 );
-                Ok((printed, XrefsOut { addr, from, to }))
+                Ok((printed, XrefsOut { addr, from, to, data_from: None, data_to: None }))
             })
             .await
             .map_err(read_failed)?;
@@ -795,19 +802,6 @@ impl VectServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.calls(&image, addr, false, ctx.ct).await
-    }
-
-    #[tool(
-        name = "xrefs",
-        description = "Кодовые xrefs функции: from / to (кто зовёт и кого) по графу прямых `call` между найденными функциями, имена с overlay открытого проекта; текст — как `vectre xrefs --project`",
-        output_schema = schema_for_type::<XrefsOut>()
-    )]
-    async fn xrefs(
-        &self,
-        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        self.read_xrefs(&image, addr, ctx.ct).await
     }
 
     #[tool(

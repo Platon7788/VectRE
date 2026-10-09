@@ -5,6 +5,57 @@
 
 use super::*;
 
+/// MCP-2 (находка d MCP-1): печать C с именами проекта
+/// (`decompile_with_names`) в мемо базы не ложится — имена не вход базы.
+/// Мемо здесь: ключ — слот, адрес, версия слота (патчи, seed'ы) и
+/// отпечаток overlay (переименование — новый ключ); не больше
+/// [`NAMED_C_CAP`] ответов на процесс, вытесняется старейший.
+static NAMED_C: std::sync::Mutex<std::collections::VecDeque<(NamedKey, DecompileOut)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Сколько напечатанных с именами функций держит мемо.
+const NAMED_C_CAP: usize = 256;
+
+/// Ключ мемо печати с именами.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NamedKey {
+    slot: usize,
+    addr: u64,
+    version: u64,
+    overlay: u64,
+}
+
+/// Отпечаток overlay имён (FNV-1a по ключам и именам).
+fn overlay_print(overlay: &BTreeMap<u64, String>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for (k, v) in overlay {
+        eat(&k.to_le_bytes());
+        eat(v.as_bytes());
+        eat(&[0]);
+    }
+    h
+}
+
+fn named_c_get(key: NamedKey) -> Option<DecompileOut> {
+    let memo = NAMED_C.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    memo.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
+}
+
+fn named_c_put(key: NamedKey, out: &DecompileOut) {
+    let mut memo = NAMED_C.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    memo.retain(|(k, _)| *k != key);
+    memo.push_back((key, out.clone()));
+    while memo.len() > NAMED_C_CAP {
+        memo.pop_front();
+    }
+}
+
 #[tool_router(router = decomp_tool_router, vis = "pub(crate)")]
 impl VectServer {
     #[tool(
@@ -120,6 +171,8 @@ impl VectServer {
                 if cfg(db, img, f).is_empty() {
                     return Err(not_code(addr, &path));
                 }
+                // MEM-1a / MCP-2: замыкание вызываемых — сигнатуры снизу вверх.
+                let _ = vect_db::warm_closure(db, img, addr);
                 let bits = img.parsed(db).bits();
                 let abi = abi_of(db, img);
                 let p = signature_of(db, img, f);
@@ -184,6 +237,8 @@ impl VectServer {
                 if cfg(db, img, f).is_empty() {
                     return Err(not_code(addr, &path));
                 }
+                // MEM-1a / MCP-2: замыкание вызываемых — сигнатуры снизу вверх.
+                let _ = vect_db::warm_closure(db, img, addr);
                 let bits = img.parsed(db).bits();
                 let abi = abi_of(db, img);
                 let p = frame_of(db, img, f);
@@ -250,6 +305,8 @@ impl VectServer {
                 if cfg(db, img, f).is_empty() {
                     return Err(not_code(addr, &path));
                 }
+                // MEM-1a / MCP-2: замыкание вызываемых — сигнатуры снизу вверх.
+                let _ = vect_db::warm_closure(db, img, addr);
                 let bits = img.parsed(db).bits();
                 let abi = abi_of(db, img);
                 let p = high_of(db, img, f);
@@ -303,6 +360,8 @@ impl VectServer {
                 if cfg(db, img, f).is_empty() {
                     return Err(not_code(addr, &path));
                 }
+                // MEM-1a / MCP-2: замыкание вызываемых — сигнатуры снизу вверх.
+                let _ = vect_db::warm_closure(db, img, addr);
                 let bits = img.parsed(db).bits();
                 let h = high_of(db, img, f);
                 let p = structure_of(db, img, f);
@@ -339,19 +398,40 @@ impl VectServer {
         let slot = self.slot(&image)?;
         let path = slot.path.clone();
         let overlay = self.overlay_of(&slot).await?;
+        let memo_slot = Arc::as_ptr(&slot) as usize;
+        let versioned = slot.clone();
         let answer = slot
             .with_db(ctx.ct, move |db, img| -> Answer<DecompileOut> {
                 let f = Function::new(db, addr);
                 if cfg(db, img, f).is_empty() {
                     return Err(not_code(addr, &path));
                 }
+                // MEM-1a: замыкание вызываемых — сигнатуры снизу вверх.
+                let _ = vect_db::warm_closure(db, img, addr);
                 let bits = img.parsed(db).bits();
-                let named;
                 let p = if let Some(ref overlay) = overlay {
+                    let key = NamedKey {
+                        slot: memo_slot,
+                        addr,
+                        version: versioned.version(),
+                        overlay: overlay_print(overlay),
+                    };
+                    if let Some(out) = named_c_get(key) {
+                        return Ok((out.text.clone(), out));
+                    }
                     let found = listed(db, img, &path).0;
                     let names = vect_db::FoldedNames::new(db, img, found, overlay);
-                    named = decompile_with_names(db, img, f, Some(&names));
-                    &named
+                    let named = decompile_with_names(db, img, f, Some(&names));
+                    let text = vect_print::decompile_text(&path, bits, addr, &named);
+                    let out = DecompileOut {
+                        addr,
+                        done: named.done,
+                        diagnostics: diagnostics_out(&named.diagnostics),
+                        span_count: named.value.spans.len(),
+                        text,
+                    };
+                    named_c_put(key, &out);
+                    return Ok((out.text.clone(), out));
                 } else {
                     decompile_of(db, img, f)
                 };
@@ -388,6 +468,8 @@ impl VectServer {
                 if cfg(db, img, f).is_empty() {
                     return Err(not_code(addr, &path));
                 }
+                // MEM-1a / MCP-2: замыкание вызываемых — сигнатуры снизу вверх.
+                let _ = vect_db::warm_closure(db, img, addr);
                 let bits = img.parsed(db).bits();
                 let p = decompile_of(db, img, f);
                 let text = vect_print::deobf_text(&path, bits, addr, p);
@@ -423,6 +505,8 @@ impl VectServer {
                 if cfg(db, img, f).is_empty() {
                     return Err(not_code(addr, &path));
                 }
+                // MEM-1a / MCP-2: замыкание вызываемых — сигнатуры снизу вверх.
+                let _ = vect_db::warm_closure(db, img, addr);
                 let bits = img.parsed(db).bits();
                 let p = types_of(db, img, f);
                 let text = vect_print::types(&path, bits, addr, p);

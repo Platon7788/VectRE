@@ -191,6 +191,8 @@ struct CtxKey {
     current: Option<CurrentView>,
     /// MCP-1: за кем пользователь следует.
     following: Vec<String>,
+    /// MCP-2: просьбы агентов закрыть вкладку.
+    close_requests: Vec<vect_mcp::CloseRequest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +207,8 @@ struct TabKey {
     in_project: bool,
     /// Адресов в подсветке агента (MG-5).
     highlights: usize,
+    /// MCP-2: ход анализа вкладки (`analysis_status`).
+    analysis: vect_mcp::TabAnalysis,
 }
 
 /// Состояние стороны App (см. модуль).
@@ -280,6 +284,8 @@ pub(crate) struct AgentSide {
     announced: Option<Option<u16>>,
     /// MCP-1: «Подключить агента» в Настройках — между кадрами.
     pub(crate) connect: crate::settings::view::ConnectState,
+    /// MCP-2: просьбы закрыть, конфликты, ход анализа, знания вкладок.
+    pub(crate) mcp2: requests::Mcp2Side,
 }
 
 impl AgentSide {
@@ -304,6 +310,7 @@ impl AgentSide {
             bridge_key: None,
             announced: None,
             connect: crate::settings::view::ConnectState::default(),
+            mcp2: requests::Mcp2Side::default(),
             wake,
             tabs: HashMap::new(),
             reports: HashMap::new(),
@@ -373,6 +380,7 @@ impl App {
         }
         self.resolve_agent_opens();
         self.note_analysis_done();
+        self.tick_close_requests();
         // Страховка: seed, который слот так и не подтвердил, — ответ по
         // подтверждению писателя (запись в проекте есть).
         let now = Instant::now();
@@ -548,6 +556,14 @@ impl App {
             AgentCmd::Message { text, level, origin } => {
                 self.agent_message(env, &text, level, &origin);
             }
+            // MCP-2: просьба закрыть — решает человек (вид, не проект).
+            AgentCmd::CloseRequest { tab, origin } => {
+                self.agent_close_request(env, tab, &origin);
+            }
+            // MCP-2: пауза автоанализа — через политику записей агента.
+            AgentCmd::Analysis { tab, pause, .. } => {
+                self.agent_analysis(env, tab, pause, policy);
+            }
         }
     }
 
@@ -592,6 +608,7 @@ mod lane;
 mod lane_ui;
 mod opens;
 mod provenance;
+pub(crate) mod requests;
 mod view_cmds;
 mod writes;
 

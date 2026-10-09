@@ -212,6 +212,10 @@ impl GuiLink for UiLink {
     fn changes(&self) -> Arc<vect_mcp::changes::ChangeRing> {
         Arc::clone(&self.bridge.changes)
     }
+
+    fn knowledge(&self, gui_id: u64) -> Option<Arc<vect_mcp::Knowledge>> {
+        self.bridge.ctx.knowledge(gui_id)
+    }
 }
 
 #[cfg(test)]

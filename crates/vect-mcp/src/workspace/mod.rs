@@ -22,11 +22,13 @@
 //! общие для всех клиентов.
 
 mod api;
+mod api_mcp2;
 mod edits;
 pub mod gui;
 mod headless;
 mod ids;
 mod reads;
+mod requests;
 mod slot;
 
 use std::collections::BTreeMap;
@@ -39,13 +41,15 @@ use vect_db::{Database, ImageInput, OpenError, PatchError};
 use vect_image::Image;
 use vect_project::{ImageKind, Project, is_share_or_device};
 
+pub use api_mcp2::GuiActionFailure;
 pub use edits::Expect;
 pub use gui::{
     AgentCmd, AgentJob, AgentPriority, AgentReply, BoxFuture, ContextWatch, CurrentView, Delivered,
-    GuiContext, GuiFunction, GuiGone, GuiLink, GuiProject, HighlightMode, MAX_HIGHLIGHT,
+    GuiContext, GuiFunction, GuiGone, GuiLink, GuiProject, GuiSample, HighlightMode, MAX_HIGHLIGHT,
     MESSAGE_INTERVAL, MessageLevel, SlotGone, TabGone, TabInfo, TabRef, TabState, context_moved,
 };
 pub use reads::{ReadError, with_tool};
+pub use requests::{CLOSE_TTL, CloseRequest, CloseState, Knowledge, KnownItem, TabAnalysis};
 
 /// Отказ синхронного API отдельного сервера в GUI-хосте.
 const BLOCKING_IN_GUI: &str =

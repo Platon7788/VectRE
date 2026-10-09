@@ -220,6 +220,19 @@ pub fn ssa_refusals(refused: &[Refusal]) -> String {
     out
 }
 
+/// Строка переписи о функциях в областях кода, исключённых из
+/// межпроцедурного анализа (MEM-1b; `vectre census` и `census` MCP — одна
+/// строка); ни одной — ничего.
+#[must_use]
+pub fn census_excluded(excluded: usize) -> Option<String> {
+    (excluded > 0).then(|| {
+        format!(
+            "  в областях, исключённых из межпроцедурного анализа: {excluded} функций \
+             (`vectre regions`)\n"
+        )
+    })
+}
+
 /// Текст подкоманды `census`: перепись покрытия лифтера по всему образу.
 pub fn census(path: &str, bits: u32, c: &Census, top: usize, intrinsics: bool) -> String {
     let mut out = format!(

@@ -31,9 +31,18 @@
 //!   установлено или хост не знает сессию (`404`) — тогда вызов не
 //!   выполнялся. Связь порвалась после отправки — запрос (может быть
 //!   `rename`) не повторяется: ответ-ошибка «мог примениться, проверьте».
-//! - **Уведомления сервера → клиенту** от GUI-хоста (поток `GET`) мост не
-//!   пересылает — отложено в MCP-2 вместе с `tools/list_changed`; набор
-//!   инструментов клиент видит тот, что получил при подключении.
+//! - **Уведомления сервера → клиенту** (MCP-2, MCP-01): что GUI-хост шлёт в
+//!   ответе на запрос (SSE), мост пересылает построчно; что он шлёт потоком
+//!   сессии (`GET`: `resources/updated` подписки на кольцо изменений, ход
+//!   задач старых протоколов) — тоже: у сессии моста открыт свой `GET`
+//!   (`bridge/gui.rs`), он живёт, пока жив маршрут. Встроенный сервер
+//!   пишет в ту же трубу, что и ответы.
+//! - **Каталог инструментов** (MCP-2, MCP-01): оба хоста объявляют
+//!   `tools.listChanged`; когда хост за мостом сменился (GUI закрыли,
+//!   запустили, перезапустили другой сборкой), мост пишет клиенту
+//!   `notifications/tools/list_changed` — клиент перечитывает `tools/list`
+//!   (у отдельного сервера нет `gui_*`, у новой сборки GUI могут быть новые
+//!   поля), а не живёт с каталогом, полученным при подключении.
 //! - **EOF stdin** — `DELETE` сессии у GUI (не копить их), конец
 //!   встроенного сервера и выход: сирот нет.
 //! - Имя агента — `--name` (заголовок [`crate::caller::AGENT_HEADER`]),
@@ -134,6 +143,9 @@ struct Hello {
 /// Префикс `id` повторного `initialize`: ответ на него клиенту не идёт.
 const REPLAY_ID: &str = "vectre-bridge-hello-";
 
+/// MCP-01: уведомление клиенту — хост сменился, каталог инструментов тоже.
+const LIST_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+
 /// Ошибка JSON-RPC на запрос `id`.
 fn rpc_error(id: &Value, text: &str) -> String {
     serde_json::json!({
@@ -166,6 +178,8 @@ struct Bridge {
     replays: std::sync::atomic::AtomicU64,
     /// GUI, отказавший мосту, и когда: не стучаться к нему на каждом вызове.
     refused: Mutex<Option<(GuiId, std::time::Instant)>>,
+    /// MCP-01: поток `GET` сессии моста у GUI-хоста (уведомления сервера).
+    listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// Сколько не стучаться к GUI-хосту, отказавшему в рукопожатии.
@@ -286,12 +300,22 @@ impl Bridge {
             tracing::info!("{text}");
             *lock(&self.note) = Some(text);
         }
-        let mut r = self.route();
-        r.generation = generation + 1;
-        r.host = host.clone();
-        r.session = session;
-        r.protocol = protocol;
-        (host, r.generation)
+        let changed = host != cur && lock(&self.hello).answered;
+        let generation = {
+            let mut r = self.route();
+            r.generation = generation + 1;
+            r.host = host.clone();
+            r.session = session;
+            r.protocol = protocol;
+            r.generation
+        };
+        // MCP-01: поток уведомлений — у нового маршрута; клиенту — каталог
+        // инструментов сменился вместе с хостом.
+        self.listen(generation);
+        if changed {
+            self.write_line(LIST_CHANGED).await;
+        }
+        (host, generation)
     }
 
     /// Строку — хосту `host` (маршрут `generation`). Встроенный сервер —
@@ -312,6 +336,9 @@ impl Bridge {
                 Host::Local => None,
             }
         };
+        if let Some(listener) = lock(&self.listener).take() {
+            listener.abort();
+        }
         if let Some((id, session)) = gui {
             self.delete_session(&id, &session).await;
         }
@@ -347,6 +374,7 @@ pub async fn proxy(cfg: BridgeConfig) -> anyhow::Result<()> {
         calls: Mutex::new(HashMap::new()),
         replays: std::sync::atomic::AtomicU64::new(0),
         refused: Mutex::new(None),
+        listener: Mutex::new(None),
     });
     let mut first = true;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();

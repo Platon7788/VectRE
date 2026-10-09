@@ -29,13 +29,5 @@ pub(crate) fn run(path: &str, project: Option<&str>) -> Result<()> {
 /// Строка переписи (`vectre census`): сколько функций образа лежит в
 /// исключённых областях; ни одной — ничего.
 pub(crate) fn census_note(db: &vect_db::Database, img: vect_db::ImageInput) -> Option<String> {
-    let found = vect_db::queries::functions(db, img);
-    let excluded =
-        found.iter().filter(|&&f| vect_db::excluded_region(db, img, f).is_some()).count();
-    (excluded > 0).then(|| {
-        format!(
-            "  в областях, исключённых из межпроцедурного анализа: {excluded} функций \
-             (`vectre regions`)\n"
-        )
-    })
+    vect_print::census_excluded(vect_db::excluded_function_count(db, img))
 }

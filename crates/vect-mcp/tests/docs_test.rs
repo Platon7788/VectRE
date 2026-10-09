@@ -72,7 +72,7 @@ fn compare(heading: &str, table: &str, expected: &BTreeMap<String, String>) {
 }
 
 /// Инструментов у отдельного сервера (MCP-1: + `server_info`, `changes`, `undo_origin`).
-const TOOLS: usize = 43;
+const TOOLS: usize = 57;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tool_table_in_the_docs_is_list_tools() {
@@ -149,5 +149,48 @@ async fn the_docs_name_the_resources_and_the_connect_commands() {
         "\"Authorization\": \"Bearer ${VECTRE_GUI_TOKEN}\"",
     ] {
         assert!(doc.contains(needle), "docs/mcp.md does not say `{needle}`");
+    }
+}
+
+/// MCP-2 (дизайн §4.2): описание каждого инструмента обоих хостов — не
+/// длиннее 600 символов; полный текст, аргументы и поля ответа — ресурс
+/// `vectre://help/<tool>` (у сокращённых — с полным текстом).
+#[tokio::test(flavor = "multi_thread")]
+async fn descriptions_are_short_and_every_tool_has_a_help_resource() {
+    let link = vect_mcp::testkit::FakeGuiLink::new();
+    let gui = common::start_server(
+        vect_mcp::VectServer::new(std::sync::Arc::new(vect_mcp::Workspace::gui(link))),
+        vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() },
+        rmcp::model::ClientCapabilities::default(),
+    )
+    .await;
+    for live in [&start().await, &gui] {
+        for t in live.client.list_all_tools().await.unwrap() {
+            let d = t.description.as_deref().unwrap_or_default();
+            let n = d.chars().count();
+            assert!(n <= vect_mcp::help::MAX_DESCRIPTION, "{}: description is {n} chars", t.name);
+            let uri = format!("{}{}", vect_mcp::help::PREFIX, t.name);
+            let read = live
+                .client
+                .read_resource(rmcp::model::ReadResourceRequestParams::new(uri.clone()))
+                .await
+                .unwrap_or_else(|e| panic!("{uri}: {e}"));
+            let text = match &read.contents[0] {
+                rmcp::model::ResourceContents::TextResourceContents { text, .. } => text.clone(),
+                other => panic!("{uri}: {other:?}"),
+            };
+            assert!(text.starts_with(t.name.as_ref()), "{uri}: {text}");
+            if vect_mcp::help::long_tools().contains(&t.name.as_ref()) {
+                assert!(text.chars().count() > n, "{uri}: the long text is missing");
+                assert!(d.contains(&format!("vectre://help/{}", t.name)), "{}: no pointer", t.name);
+            }
+            if t.input_schema
+                .get("properties")
+                .and_then(|p| p.as_object())
+                .is_some_and(|p| !p.is_empty())
+            {
+                assert!(text.contains("Arguments:"), "{uri}: {text}");
+            }
+        }
     }
 }

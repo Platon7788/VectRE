@@ -322,7 +322,7 @@ async fn the_project_belongs_to_the_gui() {
     );
     assert_eq!(e, "no project open (run `project_open` or `project_save` first)");
 
-    link.set_project(Some(GuiProject { path: ours.clone(), images: 1 }));
+    link.set_project(Some(GuiProject { path: ours.clone(), images: 1, ..Default::default() }));
     let got = call(&live, "project_open", json!({ "path": ours_s })).await;
     assert_eq!(text(&got), format!("opened {ours_s}: 1 images"));
     let got = call(&live, "project_save", json!({ "path": ours_s })).await;

@@ -50,6 +50,8 @@ impl App {
         if !matches!(self.warm.get(&image_id), Some(WarmState::Running | WarmState::Again)) {
             return;
         }
+        // MCP-2: прогрев сигнатур вкладки — агенту (`analysis_status`).
+        self.agent.mcp2.warm.insert(image_id, (done, total));
         if let Some(doc) = self.docs.get(&image_id) {
             let keys: BTreeSet<u64> = warmed
                 .iter()

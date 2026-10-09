@@ -135,6 +135,10 @@ impl App {
         if matches!(report.detail, vect_perf::Detail::Open(_)) {
             self.agent.reports.insert(image_id, report.clone());
         }
+        // MCP-2: список функций — из индекса проекта или найден заново.
+        if let vect_perf::Detail::Discovery(d) = &report.detail {
+            self.agent.mcp2.index_restored.insert(image_id, d.cached);
+        }
     }
 
     /// Ключ контекста — то, что видит агент (см. модуль).
@@ -167,6 +171,7 @@ impl App {
                     names_version: self.view.names_version(id),
                     in_project: project.is_some() && !is_scratch(id),
                     highlights: self.view.agent_highlight_count(id),
+                    analysis: self.tab_analysis(id),
                 }
             })
             .collect();
@@ -186,7 +191,13 @@ impl App {
                 highlighted: highlighted[..highlighted.len().min(MAX_HIGHLIGHT)].to_vec(),
             }
         });
-        CtxKey { project, tabs, current, following: self.agent.lane.following.clone() }
+        CtxKey {
+            project,
+            tabs,
+            current,
+            following: self.agent.lane.following.clone(),
+            close_requests: self.agent.mcp2.close_requests.clone(),
+        }
     }
 
     /// Опубликовать контекст и overlay вкладок проекта, если что-то
@@ -208,6 +219,10 @@ impl App {
             }
         }
         bridge.ctx.retain_overlays(|id| key.tabs.iter().any(|t| t.gui_id == id && t.in_project));
+        // MCP-2: знания вкладок проекта с происхождением (`comments`, `names`).
+        let in_project: Vec<(u64, u64)> =
+            key.tabs.iter().filter(|t| t.in_project).map(|t| (t.gui_id, t.names_version)).collect();
+        self.publish_knowledge(&bridge, &in_project);
         let tabs = key
             .tabs
             .iter()
@@ -225,23 +240,41 @@ impl App {
                     highlights: t.highlights,
                     image: agent.map(|a| Arc::clone(&a.image)),
                     open_report: self.agent.reports.get(&t.gui_id).cloned(),
+                    analysis: t.analysis.clone(),
                 })
             })
             .collect();
         // Образов в проекте — список хаба (прочитан писателем при открытии
         // проекта); пока его нет — вкладки проекта.
         let project = key.project.clone().map(|path| {
-            let images = match self.project_modal.peek(&path) {
-                Some(crate::project_hub::SamplesPeek::Ready(list)) => list.len(),
-                _ => self.view.images().iter().filter(|i| !is_scratch(i.image_id)).count(),
+            let sample = |i: &crate::view::ImageTab| vect_mcp::GuiSample {
+                path: i.path.clone(),
+                kind: i.kind.as_str().to_owned(),
+                sha256: Some(i.sha256),
             };
-            GuiProject { path, images }
+            let (images, samples) = match self.project_modal.peek(&path) {
+                Some(crate::project_hub::SamplesPeek::Ready(list)) => {
+                    (list.len(), list.iter().map(sample).collect())
+                }
+                _ => {
+                    let own: Vec<vect_mcp::GuiSample> = self
+                        .view
+                        .images()
+                        .iter()
+                        .filter(|i| !is_scratch(i.image_id))
+                        .map(sample)
+                        .collect();
+                    (own.len(), own)
+                }
+            };
+            GuiProject { path, images, samples }
         });
         bridge.ctx.publish(GuiContext {
             project,
             tabs,
             current: key.current.clone(),
             following: key.following.clone(),
+            close_requests: key.close_requests.clone(),
             ..GuiContext::default()
         });
         self.agent.last_key = Some(key);

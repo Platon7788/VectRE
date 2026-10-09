@@ -384,6 +384,23 @@ pub fn schema() -> Value {
     })
 }
 
+/// Ответ инструмента со своим состоянием (не `ok`): как
+/// [`crate::tools::both`], и `status` — данный.
+///
+/// # Errors
+/// Структура не сериализуется — `internal_error`.
+pub fn both_with<T: Serialize>(
+    text: impl Into<String>,
+    value: &T,
+    status: &Status,
+) -> Result<CallToolResult, McpError> {
+    let mut result = crate::tools::both(text, value)?;
+    if let Some(Value::Object(map)) = result.structured_content.as_mut() {
+        map.insert("status".to_owned(), status.to_value());
+    }
+    Ok(result)
+}
+
 /// Вставить `status` в схему ответа: свойство и обязательное поле.
 pub fn inject_schema(output: &mut JsonObject) {
     let props = output.entry("properties").or_insert_with(|| json!({}));

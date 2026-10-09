@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 // `"hypothesis"` понятно без схемы, а номер варианта — нет.
 
 /// Диагностика стадии: почему ответ неполон.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct DiagnosticOut {
     /// `Refusal`, `FrameUnbalanced`, `BudgetExhausted`, …
     pub kind: String,
@@ -169,7 +169,7 @@ pub struct StructureOut {
 }
 
 /// Ответ `decompile`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct DecompileOut {
     pub addr: u64,
     /// `false`, если стадия чего-то не смогла: причина — в `diagnostics`.

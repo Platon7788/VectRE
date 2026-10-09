@@ -20,6 +20,10 @@ enum LaneAction {
     Dismiss(String, u64),
     SetFollow(String, bool),
     Undo(String),
+    /// MCP-2: решение человека по просьбе закрыть вкладку.
+    Close(u64, bool),
+    /// MCP-2: перейти к элементу «Конфликтов».
+    Goto(u64, u64),
 }
 
 impl App {
@@ -57,6 +61,7 @@ impl App {
         }
         let mut actions = Vec::new();
         self.agent_toasts(ctx, tokens, &mut actions);
+        self.close_request_toasts(ctx, tokens, &mut actions);
         if self.agent.lane.panel_open {
             self.agents_panel(ctx, tokens, &mut actions);
         }
@@ -67,6 +72,8 @@ impl App {
                 LaneAction::Dismiss(o, id) => self.agent.lane.drop_suggestion(&o, id),
                 LaneAction::SetFollow(o, yes) => self.agent.lane.set_follow(&o, yes),
                 LaneAction::Undo(o) => self.undo_agent(o, None),
+                LaneAction::Close(ticket, yes) => self.decide_close_request(ticket, yes),
+                LaneAction::Goto(image_id, addr) => self.goto_conflict(image_id, addr),
             }
         }
     }
@@ -113,6 +120,96 @@ impl App {
             });
     }
 
+    /// MCP-2: просьбы агентов закрыть вкладку — тосты до решения человека
+    /// (не модальные: кнопки «Закрыть» / «Нет»).
+    fn close_request_toasts(
+        &self,
+        ctx: &egui::Context,
+        tokens: &Tokens,
+        out: &mut Vec<LaneAction>,
+    ) {
+        let pending: Vec<&vect_mcp::CloseRequest> = self
+            .agent
+            .mcp2
+            .close_requests
+            .iter()
+            .filter(|r| r.state == vect_mcp::CloseState::Pending)
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let loc = self.locale();
+        egui::Area::new(egui::Id::new("vect_agent_close_requests"))
+            .anchor(Align2::RIGHT_TOP, egui::vec2(-16.0, 200.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                for r in pending {
+                    let image = r.path.file_name().map_or_else(
+                        || r.path.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    );
+                    Frame::new()
+                        .fill(tokens.surface.to_color32())
+                        .stroke(Stroke::new(1.0, color_of(&r.origin)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            let text = loc
+                                .t(Key::AgentAsksClose)
+                                .replace("{agent}", label(&r.origin))
+                                .replace("{image}", &image);
+                            ui.label(RichText::new(text).size(12.5).color(tokens.ink.to_color32()));
+                            ui.horizontal(|ui| {
+                                if ui.button(loc.t(Key::AgentCloseYes)).clicked() {
+                                    out.push(LaneAction::Close(r.ticket, true));
+                                }
+                                if ui.button(loc.t(Key::AgentCloseNo)).clicked() {
+                                    out.push(LaneAction::Close(r.ticket, false));
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+            });
+    }
+
+    /// MCP-2: «Конфликты» в панели агентов — элементы, которые за сеанс
+    /// правили ≥ 2 происхождения; «Перейти» — к адресу.
+    fn conflicts_section(&self, ui: &mut egui::Ui, tokens: &Tokens, out: &mut Vec<LaneAction>) {
+        let conflicts = self.conflicts();
+        if conflicts.is_empty() {
+            return;
+        }
+        let loc = self.locale();
+        ui.label(RichText::new(loc.t(Key::ConflictsTitle)).strong());
+        ui.label(
+            RichText::new(loc.t(Key::ConflictsHint)).size(11.0).color(tokens.muted.to_color32()),
+        );
+        for (image_id, kind, t) in conflicts.iter().take(50) {
+            let image = self
+                .view
+                .images()
+                .iter()
+                .find(|i| i.image_id == *image_id)
+                .map_or_else(String::new, |i| i.name.clone());
+            let what = match kind {
+                vect_project::ItemKind::Name => loc.t(Key::ConflictName),
+                vect_project::ItemKind::Comment => loc.t(Key::ConflictComment),
+                vect_project::ItemKind::Seed => loc.t(Key::ConflictSeed),
+            };
+            let who: Vec<&str> = t.origins.iter().map(|o| label(o)).collect();
+            ui.horizontal(|ui| {
+                let row = format!("{image} {:#x} {what}: {} — {}", t.addr, t.last, who.join(", "));
+                ui.label(RichText::new(row).size(11.5).color(tokens.ink.to_color32()));
+                if ui.small_button(loc.t(Key::AgentGo)).clicked() {
+                    out.push(LaneAction::Goto(*image_id, t.addr));
+                }
+            });
+        }
+        ui.add_space(6.0);
+    }
+
     fn agents_panel(&self, ctx: &egui::Context, tokens: &Tokens, out: &mut Vec<LaneAction>) {
         let loc = self.locale();
         let (_, records) = self.agent.journal.snapshot();
@@ -141,6 +238,7 @@ impl App {
                                     .color(tokens.ink_dim.to_color32()),
                             );
                         }
+                        self.conflicts_section(ui, tokens, out);
                         for a in &agents {
                             let origin = agent(&a.label);
                             ui.horizontal(|ui| {

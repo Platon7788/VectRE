@@ -237,6 +237,7 @@ fn fixture(threads: usize, name: &str, epoch: u64) -> Option<Fixture> {
         view_version: 0,
         project: None,
         following: Vec::new(),
+        close_requests: Vec::new(),
         tabs: vec![TabInfo {
             tab,
             path: vect_project::canonical_path(&path).unwrap_or(path),
@@ -248,6 +249,7 @@ fn fixture(threads: usize, name: &str, epoch: u64) -> Option<Fixture> {
             highlights: 0,
             image: Some(image),
             open_report: None,
+            analysis: vect_mcp::TabAnalysis::default(),
         }],
         current: None,
     });

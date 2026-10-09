@@ -1,0 +1,102 @@
+//! Справка по инструментам (MCP-2, дизайн §4.2): описание инструмента в
+//! `tools/list` — не длиннее [`MAX_DESCRIPTION`] символов (клиенты кладут
+//! весь список в контекст модели); полный текст, аргументы и поля ответа —
+//! ресурс `vectre://help/<tool>` ([`PREFIX`]).
+
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::model::ResourceTemplate;
+use serde_json::Value;
+
+/// Схема ресурса справки.
+pub const PREFIX: &str = "vectre://help/";
+
+/// Предел описания инструмента в `tools/list` (символов).
+pub const MAX_DESCRIPTION: usize = 600;
+
+/// Полные тексты инструментов, чьё описание в `tools/list` сокращено.
+const LONG: &[(&str, &str)] = &[
+    (
+        "gui_context",
+        "Где сейчас пользователь VectRE GUI: текущая вкладка (образ — имя файла, `Engine.dll`), \
+         выбранная функция, курсор и выделение листинга, все вкладки с ходом анализа, открытый \
+         проект, за кем из агентов он следует.\n\
+         Зови первым, чтобы узнать, на что смотрит пользователь: `current.image` и \
+         `current.function.addr` годятся в аргументы остальных инструментов (`decompile`, \
+         `xrefs`, …). Ждать, пока пользователь перейдёт (длинный опрос вместо уведомлений): \
+         передать `since` = `view_version` из прошлого ответа — ответ придёт, как только \
+         пользователь сменит вкладку, функцию, курсор или выделение, или по `timeout_ms` (по \
+         умолчанию 10 000, не больше 30 000) с `changed: false`; повторять в цикле. \
+         `watch: \"any\"` (с `since` = `version`) будит и на любую другую перемену (вкладки, ход \
+         анализа, имена). `changes_since` = `next_seq` прошлого ответа — изменения (кто что \
+         переименовал, прокомментировал, открыл) в поле `changes`; с `since` ответ приходит и на \
+         новое изменение. `following` — агенты, за которыми пользователь сейчас следует. Ничего \
+         не меняет.",
+    ),
+    (
+        "gui_goto",
+        "Предложить пользователю адрес. Вид пользователя (вкладка, прокрутка, выделение) по \
+         умолчанию НЕ двигается: у строки листинга появляется твоя метка, на вкладке — бейдж, \
+         всплывает «Агент <ты> предлагает: <функция> — Перейти / Следовать»; одно предложение на \
+         тебя и вкладку (новое заменяет прежнее). Вид переходит сам (как Ctrl+G), только если \
+         пользователь включил «Следовать за агентом» для тебя. Ответ: `delivered` — `suggested` \
+         или `moved`, `following`, образ и путь, адрес, функция адреса (`null` вне кода). Адрес \
+         вне образа — isError `<addr> is not in <path>`; вкладку закрыли — ошибка `no such image: \
+         … (closed in the GUI)`. Файл и проект не меняются.",
+    ),
+];
+
+/// Шаблон ресурса справки.
+#[must_use]
+pub fn template() -> ResourceTemplate {
+    ResourceTemplate::new(format!("{PREFIX}{{tool}}"), "help")
+        .with_description(
+            "Справка по инструменту: полное описание (в `tools/list` — не длиннее 600 символов), \
+             аргументы и поля ответа с пояснениями",
+        )
+        .with_mime_type("text/plain")
+}
+
+/// Свойства схемы с описаниями: `  имя — описание`.
+fn fields(out: &mut String, title: &str, schema: &serde_json::Map<String, Value>) {
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else { return };
+    if props.is_empty() {
+        return;
+    }
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    out.push_str(title);
+    out.push('\n');
+    for (name, p) in props {
+        let desc = p.get("description").and_then(Value::as_str).unwrap_or("");
+        let star = if required.contains(&name.as_str()) { " (required)" } else { "" };
+        out.push_str(&format!("  {name}{star} — {}\n", desc.replace('\n', " ")));
+    }
+}
+
+/// Текст справки `tool`; `None` — такого инструмента нет.
+#[must_use]
+pub fn text<S>(router: &ToolRouter<S>, tool: &str) -> Option<String>
+where
+    S: Send + Sync + 'static,
+{
+    let t = router.map.get(tool)?;
+    let long = LONG.iter().find(|(n, _)| *n == tool).map(|(_, l)| (*l).to_owned());
+    let mut out = format!(
+        "{tool}\n\n{}\n\n",
+        long.unwrap_or_else(|| { t.attr.description.as_deref().unwrap_or_default().to_owned() })
+    );
+    fields(&mut out, "Arguments:", &t.attr.input_schema);
+    if let Some(o) = &t.attr.output_schema {
+        fields(&mut out, "Answer fields (structuredContent):", o);
+    }
+    Some(out)
+}
+
+/// Инструменты со справкой длиннее описания (для проверки документации).
+#[must_use]
+pub fn long_tools() -> Vec<&'static str> {
+    LONG.iter().map(|(n, _)| *n).collect()
+}

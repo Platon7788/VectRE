@@ -208,6 +208,8 @@ pub fn is_write(tool: &str) -> bool {
             | "gui_highlight"
             | "gui_focus"
             | "gui_message"
+            | "close_request"
+            | "analysis_control"
     )
 }
 

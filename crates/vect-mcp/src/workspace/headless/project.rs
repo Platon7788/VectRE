@@ -48,6 +48,8 @@ struct ProjectCache {
     images: Arc<[ImageRecord]>,
     names: Arc<BTreeMap<u64, Arc<BTreeMap<u64, String>>>>,
     seeds: Arc<BTreeMap<u64, Vec<u64>>>,
+    /// MCP-2: решения об областях кода по образу (ключ → слово).
+    regions: Arc<BTreeMap<u64, BTreeMap<u64, String>>>,
     /// Ключ слота → id образа в проекте: сопоставление пути может стоить
     /// `canonicalize`, и на каждый `functions` его не повторяем.
     ids: Arc<Mutex<BTreeMap<PathBuf, Option<u64>>>>,
@@ -61,11 +63,19 @@ impl ProjectCache {
             names.entry(id).or_default().insert(rva, name);
         }
         let names = names.into_iter().map(|(id, m)| (id, Arc::new(m))).collect();
+        let mut regions = BTreeMap::new();
+        for r in images.iter() {
+            let words = project.region_policies_of_image(r.id)?;
+            if !words.is_empty() {
+                regions.insert(r.id, words);
+            }
+        }
         Ok(Self {
             stamp,
             images,
             names: Arc::new(names),
             seeds: Arc::new(project.user_functions()?),
+            regions: Arc::new(regions),
             ids: Arc::default(),
         })
     }
@@ -176,7 +186,54 @@ impl Headless {
         let id = cache.id_of(slot);
         let seeds = id.and_then(|id| cache.seeds.get(&id)).map(Vec::as_slice).unwrap_or(&[]);
         slot.set_user_seeds(seeds);
+        // MCP-2: решения об областях кода — те же, что у GUI и `vectre --project`.
+        let none = BTreeMap::new();
+        slot.set_region_policy(id.and_then(|id| cache.regions.get(&id)).unwrap_or(&none));
         Ok(Some(id.and_then(|id| cache.names.get(&id).cloned()).unwrap_or_default()))
+    }
+
+    /// MCP-2: имена и комментарии образа слота в открытом проекте с
+    /// происхождением (`owners`); `Ok(None)` — проекта нет, образа нет в
+    /// проекте — пусто. Блокирующий.
+    pub(in crate::workspace) fn knowledge(
+        &self,
+        slot: &ImageSlot,
+    ) -> Result<Option<crate::workspace::Knowledge>, ProjectFailure> {
+        use crate::workspace::{Knowledge, KnownItem};
+        let Some(cache) = self.project_cache()? else {
+            return Ok(None);
+        };
+        let Some(id) = cache.id_of(slot) else { return Ok(Some(Knowledge::default())) };
+        let dump = slot.image().is_dump();
+        let base = slot.image().base();
+        let va = |key: u64| if dump { key } else { annotation_va(key, base) };
+        self.read_project(|p| {
+            let owners = p.owners_of_image(id)?;
+            let item = |kind: vect_project::ItemKind, key: u64, text: String| {
+                let owner = owners.get(&(kind, key));
+                KnownItem {
+                    addr: va(key),
+                    text,
+                    origin: owner.map_or_else(
+                        || vect_project::origin::HUMAN.to_owned(),
+                        |o| o.origin.clone(),
+                    ),
+                    at_ms: owner.map(|o| o.at_ms),
+                }
+            };
+            Ok(Some(Knowledge {
+                names: p
+                    .names_of_image(id)?
+                    .into_iter()
+                    .map(|(k, v)| item(vect_project::ItemKind::Name, k, v))
+                    .collect(),
+                comments: p
+                    .comments_of_image(id)?
+                    .into_iter()
+                    .map(|(k, v)| item(vect_project::ItemKind::Comment, k, v))
+                    .collect(),
+            }))
+        })
     }
 
     /// Записать образ слота в открытый проект (если его там нет) и

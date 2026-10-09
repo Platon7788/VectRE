@@ -90,7 +90,13 @@ impl Bridge {
                 }
             }
             match sent {
-                Ok(resp) => self.relay(resp, id.as_ref(), is_init, generation).await,
+                Ok(resp) => {
+                    self.relay(resp, id.as_ref(), is_init, generation).await;
+                    // MCP-01: сессия рукопожатия есть — открыть её поток `GET`.
+                    if is_init {
+                        self.listen(generation);
+                    }
+                }
                 Err(e) => {
                     if let Some(id) = &id {
                         let text = if e.is_connect() {
@@ -290,6 +296,64 @@ impl Bridge {
             .header("Mcp-Session-Id", session)
             .send();
         let _ = tokio::time::timeout(Duration::from_millis(500), del).await;
+    }
+}
+
+impl Bridge {
+    /// MCP-01: поток `GET` сессии моста у GUI-хоста маршрута `generation`
+    /// — уведомления сервера (без `id` ответа) клиенту строками. Прежний
+    /// поток кончается; у маршрута без сессии (протокол без сессий,
+    /// встроенный сервер) потока нет — его уведомления идут в ответах.
+    pub(super) fn listen(self: &Arc<Self>, generation: u64) {
+        let link = self.link_of(generation).filter(|l| l.session.is_some());
+        let task = link.map(|link| {
+            let me = Arc::clone(self);
+            tokio::spawn(async move { me.stream(&link).await })
+        });
+        if let Some(old) = std::mem::replace(&mut *lock(&self.listener), task) {
+            old.abort();
+        }
+    }
+
+    /// Читать поток `GET` до конца, пересылая события.
+    async fn stream(&self, link: &Link) {
+        let mut req = self
+            .http
+            .get(&link.url)
+            .header("Authorization", format!("Bearer {}", link.key))
+            .header("Accept", "text/event-stream")
+            .header(BRIDGE_HEADER, std::process::id().to_string());
+        if let Some(s) = &link.session {
+            req = req.header("Mcp-Session-Id", s);
+        }
+        if let Some(p) = &link.protocol {
+            req = req.header("MCP-Protocol-Version", p);
+        }
+        if let Some(n) = &self.name {
+            req = req.header(AGENT_HEADER, n);
+        }
+        let Ok(mut resp) = req.send().await else { return };
+        if !resp.status().is_success() {
+            tracing::debug!(status = %resp.status(), "no session stream at the GUI host");
+            return;
+        }
+        let mut buf = String::new();
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            buf = buf.replace("\r\n", "\n");
+            while let Some(end) = buf.find("\n\n") {
+                let event: String = buf.drain(..end + 2).collect();
+                let data: Vec<&str> = event
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data:"))
+                    .map(|d| d.strip_prefix(' ').unwrap_or(d))
+                    .collect();
+                let data = data.join("\n");
+                if !data.trim().is_empty() {
+                    self.emit(data.trim()).await;
+                }
+            }
+        }
     }
 }
 

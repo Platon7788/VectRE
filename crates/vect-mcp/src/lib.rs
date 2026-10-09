@@ -20,10 +20,12 @@
 
 pub mod bridge;
 pub mod caller;
+pub mod catalog;
 pub mod changes;
 pub mod check;
 pub mod credentials;
 pub mod discovery;
+pub mod help;
 pub mod http;
 pub mod inflight;
 pub mod journal;
@@ -58,10 +60,11 @@ pub use http::{HttpConfig, router};
 pub use tasks::{DEFAULT_TTL_MS, PROGRESS_EVERY, TASK_THRESHOLD};
 pub use tools::{both, parse_hex};
 pub use workspace::{
-    AgentCmd, AgentJob, AgentPriority, AgentReply, AppliedPatch, ContextWatch, CurrentView,
-    Delivered, Expect, GuiContext, GuiFunction, GuiGone, GuiLink, GuiProject, HighlightMode,
-    ImageId, ImageSlot, MAX_ATTEMPTS, MAX_HIGHLIGHT, MESSAGE_INTERVAL, MessageLevel, NoSuchImage,
-    OpenFailure, PatchFailure, PatchOutcome, ReadError, Reexecuted, SlotGone, TabGone, TabInfo,
+    AgentCmd, AgentJob, AgentPriority, AgentReply, AppliedPatch, CLOSE_TTL, CloseRequest,
+    CloseState, ContextWatch, CurrentView, Delivered, Expect, GuiContext, GuiFunction, GuiGone,
+    GuiLink, GuiProject, GuiSample, HighlightMode, ImageId, ImageSlot, Knowledge, KnownItem,
+    MAX_ATTEMPTS, MAX_HIGHLIGHT, MESSAGE_INTERVAL, MessageLevel, NoSuchImage, OpenFailure,
+    PatchFailure, PatchOutcome, ReadError, Reexecuted, SlotGone, TabAnalysis, TabGone, TabInfo,
     TabRef, TabState, Workspace, context_moved,
 };
 
@@ -120,10 +123,20 @@ pub const GUI_INSTRUCTIONS: &str = "VectRE GUI (хост `vectre-gui` внутр
      (адрес вне образа, пауза, предел частоты), ошибка протокола — неверный \
      аргумент или закрытая вкладка (`no such image: … (closed in the GUI)`).";
 
-/// Инструменты только GUI-хоста (MG-5, спек MG §8, [`tools::gui`]): у
+/// Инструменты только GUI-хоста (MG-5, спек MG §8, [`tools::gui`]; MCP-2 —
+/// `gui_open`, `close_request`, `close_status`, `analysis_control`): у
 /// отдельного `vectre-mcp` их нет в `tools/list`.
-pub const GUI_ONLY: &[&str] =
-    &["gui_context", "gui_goto", "gui_highlight", "gui_focus", "gui_message"];
+pub const GUI_ONLY: &[&str] = &[
+    "gui_context",
+    "gui_goto",
+    "gui_highlight",
+    "gui_focus",
+    "gui_message",
+    "gui_open",
+    "close_request",
+    "close_status",
+    "analysis_control",
+];
 
 /// Инструменты, которых у GUI-хоста нет (спек MG §5.6): патч изменил бы базу
 /// под глазами пользователя, а GUI не умеет показать патч как патч.
@@ -211,11 +224,18 @@ impl VectServer {
         tool_router.merge(Self::writes_tool_router());
         tool_router.merge(Self::heaps_tool_router());
         tool_router.merge(Self::diagnostics_tool_router());
+        tool_router.merge(Self::samples_tool_router());
+        tool_router.merge(Self::knowledge_tool_router());
+        tool_router.merge(Self::analysis_tool_router());
+        tool_router.merge(Self::dump_tool_router());
+        tool_router.merge(Self::strings_tool_router());
+        tool_router.merge(Self::classes_tool_router());
         if ws.is_gui() {
             for name in NOT_IN_GUI {
                 tool_router.remove_route(name);
             }
             tool_router.merge(Self::gui_tool_router());
+            tool_router.merge(Self::gui_requests_tool_router());
         }
         // MCP-2: конверт `status` — в схеме ответа каждого инструмента.
         for route in tool_router.map.values_mut() {
@@ -352,6 +372,9 @@ impl ServerHandler for VectServer {
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
+                // MCP-2 (MCP-01): мост `--stdio` говорит `tools/list_changed`,
+                // когда сменился хост за ним.
+                .enable_tool_list_changed()
                 .enable_resources()
                 .enable_resources_subscribe()
                 .enable_tasks()
@@ -522,10 +545,10 @@ impl ServerHandler for VectServer {
         _request: Option<PaginatedRequestParams>,
         _ctx: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
-        Ok(ListResourceTemplatesResult {
-            resource_templates: resources::templates(),
-            ..Default::default()
-        })
+        let mut resource_templates = resources::templates();
+        // MCP-2: справка по инструменту — полный текст, аргументы, поля.
+        resource_templates.push(help::template());
+        Ok(ListResourceTemplatesResult { resource_templates, ..Default::default() })
     }
 
     async fn read_resource(
@@ -533,6 +556,18 @@ impl ServerHandler for VectServer {
         request: ReadResourceRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
+        // MCP-2: справка по инструменту.
+        if let Some(tool) = request.uri.strip_prefix(help::PREFIX) {
+            let Some(text) = help::text(&self.tool_router, tool) else {
+                return Err(McpError::resource_not_found(
+                    format!("no tool {tool:?} for help (see tools/list)"),
+                    None,
+                ));
+            };
+            return Ok(
+                ReadResourceResult::new(vec![ResourceContents::text(text, request.uri)]).into()
+            );
+        }
         // MCP-1: кольцо изменений — последние события текстом `changes`.
         if request.uri == changes::CHANGES_URI {
             let since =
@@ -570,12 +605,14 @@ impl ServerHandler for VectServer {
 mod tests {
     use super::*;
 
-    /// [`GUI_ONLY`] — ровно маршрутизатор `gui_*`, и ни один из них не
-    /// общий: отдельный хост их не видит, GUI-хост видит все.
+    /// [`GUI_ONLY`] — ровно маршрутизаторы GUI-хоста (`gui_*` и MCP-2), и
+    /// ни один из них не общий: отдельный хост их не видит, GUI-хост видит
+    /// все.
     #[test]
     fn gui_only_is_the_gui_router_and_nothing_shared() {
-        let gui: Vec<String> =
-            VectServer::gui_tool_router().list_all().iter().map(|t| t.name.to_string()).collect();
+        let mut router = VectServer::gui_tool_router();
+        router.merge(VectServer::gui_requests_tool_router());
+        let gui: Vec<String> = router.list_all().iter().map(|t| t.name.to_string()).collect();
         let mut want: Vec<String> = GUI_ONLY.iter().map(|s| (*s).to_owned()).collect();
         let mut got = gui.clone();
         want.sort();
@@ -584,9 +621,9 @@ mod tests {
         let shared = VectServer::tool_router();
         for name in GUI_ONLY {
             assert!(!shared.has_route(name), "{name} is a shared tool");
-            assert!(name.starts_with("gui_"), "{name}");
-            // Вид меняют все, кроме `gui_context` — он только читает.
-            assert_eq!(journal::is_write(name), *name != "gui_context", "{name}");
+            // Вид или вкладку меняют все, кроме чтений и открытия вкладки.
+            let reads = ["gui_context", "close_status", "gui_open"];
+            assert_eq!(journal::is_write(name), !reads.contains(name), "{name}");
         }
     }
 }

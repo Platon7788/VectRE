@@ -336,14 +336,21 @@ async fn every_agent_write_goes_through_the_gate() {
     let (h, c) = start(&fx).await;
     let id = fx.image_id;
     let entry = entry(&c).await;
-    // Записи проекта; `gui_*` (MG-5) меняют вид, не проект, — не шлюз.
+    // Записи проекта; `gui_*` (MG-5) меняют вид, не проект, — не шлюз;
+    // MCP-2: `close_request` решает человек, `analysis_control` — состояние
+    // анализа, не проект (пауза записей его останавливает — ниже).
+    let gui_state = ["close_request", "analysis_control"];
     let mut writes: Vec<String> = c
         .list_all_tools()
         .await
         .expect("tools/list")
         .iter()
         .map(|t| t.name.to_string())
-        .filter(|n| vect_mcp::journal::is_write(n) && !n.starts_with("gui_"))
+        .filter(|n| {
+            vect_mcp::journal::is_write(n)
+                && !n.starts_with("gui_")
+                && !gui_state.contains(&n.as_str())
+        })
         .collect();
     writes.sort();
     let args = |tool: &str| match tool {
@@ -362,6 +369,10 @@ async fn every_agent_write_goes_through_the_gate() {
         assert_eq!(got.is_error, Some(true), "{tool}: {}", text(&got));
         assert_eq!(text(&got), PAUSED, "{tool}");
     }
+    // MCP-2: пауза автоанализа агентом — та же политика записей.
+    let paused = call(&c, "analysis_control", json!({ "image": "img1", "action": "pause" })).await;
+    assert_eq!(paused.is_error, Some(true), "{}", text(&paused));
+    assert_eq!(text(&paused), PAUSED);
     block(|| {
         assert_eq!(h.gate_log(), writes, "every write tool reached the gate");
         assert_eq!(h.names_version(id), version, "the view is untouched");

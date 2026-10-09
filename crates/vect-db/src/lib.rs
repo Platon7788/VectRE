@@ -122,6 +122,7 @@ mod call_budget;
 mod calls_query;
 mod cancel;
 mod census_query;
+mod class_query;
 mod data_query;
 mod decomp_query;
 mod diag_groups;
@@ -157,6 +158,7 @@ pub use call_budget::{
 pub use calls_query::{CallGraph, call_graph, call_sites, direct_calls};
 pub use cancel::{QueryStop, job_cancel, job_flag, unwind_cancelled};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
+pub use class_query::{class_key_hex, module_types, types_near, virtual_call, virtual_slot};
 pub use data_query::{
     DataRef, DataRefKind, DataRefs, STRING_LABEL_MAX, data_refs, demangle, function_data_refs,
     sized_prefix, string_label, string_labels,
@@ -200,8 +202,8 @@ pub use pdb_query::{
 };
 pub use perf_facts::{FunctionSource, discovery_sources, function_sources, open_stats};
 pub use plausibility::{
-    MID_MIN, RARE_MIN, RegionEvidence, RegionPolicy, RegionVerdict, excluded_region,
-    region_plausibility,
+    MID_MIN, RARE_MIN, RegionEvidence, RegionPolicy, RegionVerdict, excluded_function_count,
+    excluded_region, region_plausibility,
 };
 pub use search::{
     HitKind, MAX_HITS, SearchError, SearchHit, SearchMode, SearchOptions, SearchQuery, search,

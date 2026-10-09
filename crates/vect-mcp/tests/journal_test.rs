@@ -172,7 +172,7 @@ async fn an_agent_write_records_the_old_and_the_new_value() {
     let dir = std::env::temp_dir().join(format!("vect-mcp-journal-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let project = dir.join("gui.vectre");
-    link.set_project(Some(vect_mcp::GuiProject { path: project, images: 1 }));
+    link.set_project(Some(vect_mcp::GuiProject { path: project, images: 1, ..Default::default() }));
 
     call(&live, "rename", json!({ "image": "img1", "addr": entry, "name": "first" })).await;
     let r = sink.last();
