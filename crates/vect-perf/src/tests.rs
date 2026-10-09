@@ -3,7 +3,7 @@ use std::time::Duration;
 use super::*;
 
 fn build() -> BuildInfo {
-    BuildInfo { version: "0.1.0".into(), commit: "1d743bd".into(), profile: "release" }
+    BuildInfo::new("0.1.0", Some("1d743bd"), false)
 }
 
 fn walk(outcome: Outcome, done: usize, total: usize, paused: Duration) -> PerfReport {

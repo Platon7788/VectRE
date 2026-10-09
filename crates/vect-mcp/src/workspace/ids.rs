@@ -7,8 +7,13 @@
 //!   держит простое имя; тот же файл после перезапуска сервера — то же имя,
 //!   если в этот раз он открыт первым из одноимённых.
 //! - Принимаются (без учёта регистра): идентификатор, имя файла, полный путь
-//!   (как его дали или канонический), `sha:<префикс>` хеша пути и старые
+//!   (как его дали или канонический), `path:<префикс>` хеша пути и старые
 //!   `imgN` — псевдоним на время жизни сервера.
+//! - Суффикс `~xxxx` и `path:` — хеш **пути**, не содержимого: два файла с
+//!   одними байтами — два образа. Прежнее `sha:` (MCP-1) агенты читали как
+//!   хеш образца; MCP-2 переименовал его в `path:`, а `sha:` отвечает
+//!   «нет такого образа» с подсказкой ([`unknown`]). Хеш содержимого образа
+//!   — `sha256` у `project_samples`.
 //!
 //! Книга общая для обоих хостов: отдельный сервер держит в ней свои образы,
 //! GUI-хост — вкладки, которые агент видел.
@@ -32,7 +37,7 @@ pub(crate) struct IdEntry {
     /// Читаемый идентификатор.
     pub(crate) id: ImageId,
     /// sha256 канонического пути, hex — суффикс при совпадении имён и
-    /// `sha:<префикс>`.
+    /// `path:<префикс>`.
     hash: String,
 }
 
@@ -58,6 +63,18 @@ fn path_hash(key: &Path) -> String {
 fn file_name(key: &Path) -> String {
     key.file_name()
         .map_or_else(|| key.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
+}
+
+/// «Нет такого образа» для `id`; прежний `sha:<префикс>` — с подсказкой.
+pub(crate) fn unknown(id: &ImageId) -> super::NoSuchImage {
+    let text = if id.0.trim().starts_with("sha:") {
+        format!(
+            "{id} (`sha:` was a hash of the path, not of the file, and is gone: use              `path:<prefix>`, the file name or the path)"
+        )
+    } else {
+        id.to_string()
+    };
+    super::NoSuchImage::Unknown(text)
 }
 
 impl IdBook {
@@ -108,7 +125,7 @@ impl IdBook {
         {
             return Some(n);
         }
-        if let Some(prefix) = text.strip_prefix("sha:") {
+        if let Some(prefix) = text.strip_prefix("path:") {
             let prefix = prefix.to_ascii_lowercase();
             let mut hits =
                 self.by_n.iter().filter(|(_, e)| !prefix.is_empty() && e.hash.starts_with(&prefix));
@@ -153,9 +170,12 @@ mod tests {
         assert_eq!(book.lookup(&format!("img{b}")), Some(b));
         assert_eq!(book.lookup("img07"), None, "a leading zero is not an alias");
         assert_eq!(book.lookup(r"c:\OTHER\engine.dll"), Some(b));
-        let sha = format!("sha:{}", &book.get(a).unwrap().hash[..6]);
-        assert_eq!(book.lookup(&sha), Some(a));
-        assert_eq!(book.lookup("sha:"), None);
+        let by_path = format!("path:{}", &book.get(a).unwrap().hash[..6]);
+        assert_eq!(book.lookup(&by_path), Some(a));
+        assert_eq!(book.lookup("path:"), None);
+        // MCP-2: `sha:` был хешем пути — его больше нет, отказ с подсказкой.
+        assert_eq!(book.lookup(&format!("sha:{}", &book.get(a).unwrap().hash[..6])), None);
+        assert!(unknown(&ImageId("sha:12ab".into())).to_string().contains("path:"));
         assert_eq!(book.lookup("nope.dll"), None);
         // Закрыли первый — имя свободно, следующий одноимённый получает его.
         book.remove(a);

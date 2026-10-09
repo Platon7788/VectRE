@@ -129,7 +129,7 @@ impl Gui {
         &self,
         id: &ImageId,
     ) -> Result<Arc<ImageSlot>, NoSuchImage> {
-        let unknown = || NoSuchImage::Unknown(id.to_string());
+        let unknown = || super::super::ids::unknown(id);
         let entry = {
             let ids = self.ids();
             let n = ids.lookup(&id.0).ok_or_else(unknown)?;

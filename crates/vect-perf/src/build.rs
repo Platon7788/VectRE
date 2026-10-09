@@ -15,6 +15,12 @@ pub struct BuildInfo {
     /// `release` или `debug` (по `debug_assertions` бинаря; `dist` — тоже
     /// `release`).
     pub profile: &'static str,
+    /// MCP-2: отпечаток исходников сборки (`VECTRE_SOURCE`,
+    /// [`crate::stamp::source_fingerprint`]); `unknown` — не поставлен.
+    pub source: String,
+    /// MCP-2: дерево было с незакоммиченными правками (`VECTRE_DIRTY`);
+    /// `None` — неизвестно (`git` не ответил).
+    pub dirty: Option<bool>,
 }
 
 impl BuildInfo {
@@ -26,6 +32,38 @@ impl BuildInfo {
             version: version.to_owned(),
             commit: commit.filter(|c| !c.is_empty()).unwrap_or("unknown").to_owned(),
             profile: if debug_assertions { "debug" } else { "release" },
+            source: "unknown".to_owned(),
+            dirty: None,
+        }
+    }
+
+    /// С отпечатком исходников и признаком грязного дерева — значения
+    /// `option_env!("VECTRE_SOURCE")` и `option_env!("VECTRE_DIRTY")`.
+    #[must_use]
+    pub fn with_source(mut self, source: Option<&str>, dirty: Option<&str>) -> Self {
+        if let Some(s) = source.filter(|s| !s.is_empty()) {
+            s.clone_into(&mut self.source);
+        }
+        self.dirty = match dirty {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        };
+        self
+    }
+
+    /// Метка сборки для людей и агентов: коммит; дерево с правками —
+    /// `<коммит>+dirty.<отпечаток>`; неизвестно, чистое ли, —
+    /// `<коммит>+src.<отпечаток>` (MCP-2: метка HEAD одна не отличает
+    /// две сборки одного коммита).
+    #[must_use]
+    pub fn label(&self) -> String {
+        let short = &self.source[..self.source.len().min(8)];
+        match self.dirty {
+            Some(false) => self.commit.clone(),
+            Some(true) => format!("{}+dirty.{short}", self.commit),
+            None if self.source == "unknown" => self.commit.clone(),
+            None => format!("{}+src.{short}", self.commit),
         }
     }
 }
@@ -51,10 +89,13 @@ pub fn build_info() -> BuildInfo {
 #[macro_export]
 macro_rules! set_build_from_env {
     () => {
-        $crate::set_build($crate::BuildInfo::new(
-            env!("CARGO_PKG_VERSION"),
-            option_env!("VECTRE_COMMIT"),
-            cfg!(debug_assertions),
-        ))
+        $crate::set_build(
+            $crate::BuildInfo::new(
+                env!("CARGO_PKG_VERSION"),
+                option_env!("VECTRE_COMMIT"),
+                cfg!(debug_assertions),
+            )
+            .with_source(option_env!("VECTRE_SOURCE"), option_env!("VECTRE_DIRTY")),
+        )
     };
 }
