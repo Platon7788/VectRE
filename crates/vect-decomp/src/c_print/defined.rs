@@ -15,8 +15,11 @@ const ESCAPED: &str = concat!(
 /// Причина чтения адреса стека без доказанного смещения.
 const LOST: &str = "адрес стека, смещение которого от SP входа кадр не доказал";
 
-/// Сколько имён назвать в одной диагностике; остальные — «и ещё N».
+/// Сколько имён назвать с причиной; остальные — «и ещё N: имена».
 const NAMED: usize = 8;
+
+/// Сколько ещё имён перечислить без причины.
+const LISTED: usize = 256;
 
 pub(super) fn check(p: &mut Printer, high: &HighFunc) {
     if p.truncated {
@@ -95,7 +98,13 @@ pub(super) fn check(p: &mut Printer, high: &HighFunc) {
         })
         .collect();
     if reads.len() > NAMED {
-        parts.push(format!("и ещё {}", reads.len() - NAMED));
+        // Остальные — только по имени (до [`LISTED`]): каждое чтение без
+        // определения названо, причина — у первых [`NAMED`].
+        let rest: Vec<&str> =
+            reads.iter().skip(NAMED).take(LISTED).map(|r| r.name.as_str()).collect();
+        let more = reads.len() - NAMED - rest.len();
+        let tail = if more > 0 { format!(" и ещё {more}") } else { String::new() };
+        parts.push(format!("и ещё {}: {}{tail}", reads.len() - NAMED, rest.join(", ")));
     }
     p.diagnostics.push(Diagnostic {
         kind: DiagnosticKind::UndefinedRead,
