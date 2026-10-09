@@ -22,6 +22,17 @@ pub(super) fn forms_of(name: &str) -> Option<NameForms> {
         };
         // LST-4: `std::` — typedef и аргументы по умолчанию, как у IDA.
         let short = super::std_names::std_short(&short);
+        // R28 (rdex eb905e80): хвост после конца искажённого имени (`_SEH`,
+        // `_1` — метки IDA) — во всех формах, иначе `…@Z` и `…@Z_1`
+        // показывались бы одним именем. Сырое имя (подсказка, MCP) — как есть.
+        let tail = answer.unconsumed.as_str();
+        if !tail.is_empty() {
+            return Some(NameForms {
+                full: format!("{full}{tail}"),
+                short: format!("{short}{tail}"),
+                bare: format!("{bare}{tail}"),
+            });
+        }
         return Some(NameForms { full, short, bare });
     }
     let full = crate::demangle(name)?;

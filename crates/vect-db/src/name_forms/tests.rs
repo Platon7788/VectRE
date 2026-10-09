@@ -276,3 +276,27 @@ fn std_typedefs_in_the_short_form_match_ida() {
     let op = "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@H@Z";
     assert_eq!(short(op), "std::ostream::operator<<(int)");
 }
+
+/// R28 (rdex eb905e80, `MsvcStructured::unconsumed`): метки IDA с хвостом
+/// после конца искажённого имени (`_SEH`, `_1` — из `Engine.dll` дампа
+/// владельца) показываются демангдом с хвостом во всех формах: `…@Z`,
+/// `…@Z_SEH` и `…@Z_1` — три разных имени; сырое — в режиме `mangled`.
+#[test]
+fn a_tail_after_the_mangled_name_stays_visible_in_every_form() {
+    let plain = "?Tick@AController@@UAEHMW4ELevelTick@@@Z";
+    let seh = "?Tick@AController@@UAEHMW4ELevelTick@@@Z_SEH";
+    let one = "?Tick@AController@@UAEHMW4ELevelTick@@@Z_1";
+    let p = name_forms(plain).unwrap();
+    assert_eq!(p.short, "AController::Tick(float,ELevelTick)");
+    for (raw, tail) in [(seh, "_SEH"), (one, "_1")] {
+        let f = name_forms(raw).unwrap();
+        assert_eq!(f.short, format!("{}{tail}", p.short), "{raw}");
+        assert_eq!(f.full, format!("{}{tail}", p.full), "{raw}");
+        assert_eq!(f.bare, format!("{}{tail}", p.bare), "{raw}");
+        for mode in NameDisplay::ALL {
+            assert_ne!(shown_name(raw, mode), shown_name(plain, mode), "{raw} {mode:?}");
+        }
+        assert_eq!(shown_name(raw, NameDisplay::Mangled), raw);
+    }
+    assert_ne!(name_forms(seh).unwrap().short, name_forms(one).unwrap().short);
+}
