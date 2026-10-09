@@ -1,5 +1,7 @@
 # Актуальный feedback VectRE — 2026-10-08
 
+> **VERIFY-1 (2026-10-09):** четыре пункта «требующих свежего воспроизведения» перепроверены на master `f2f771db` + F20 — вердикты, точные воспроизведения и SHA-256 в [отчёте](docs/superpowers/plans/2026-10-09-verify-1.md); C-06 и VECT-F06 подтверждены (ниже, в активных), VECT-F02/04 — частично, CRT/guard-имена — не дефект продукта (дефект ворот `ida_names_gate`); опорные числа C-01 для CS-0 — в C-01.
+>
 > **Где теперь пункты (INT-1, 2026-10-08):** очередь — [последовательность работ](docs/superpowers/plans/2026-09-27-sequence.md), раздел «INT-1 — находки аудита в очереди». C-01, C-08, ABI-01 (C-07, VECT-F02/04), TYPE-01, QUALITY-01, C-06 — **CS** (предварительный список); MCP-02 (`confirmed`) и MCP-01 (каталог клиента, `tools/list_changed`) — **MCP-2**; VECT-F06 PACKUSWB — **лифтер** ([бэклог](docs/superpowers/plans/2026-09-27-backlog.md), «LIFT»); CRT/имена — **DISC** (бэклог). **MCP-2 (2026-10-09): MCP-02 и MCP-01 закрыты, отпечаток сборки в `server_info` — тоже** (строки в таблице проверенного ниже). Файл сохранён по просьбе владельца; ссылки на `openspec/` и `../../Revr/` — локальные квитанции автора, для ворот не нужны.
 
 ## Статус и порядок чтения
@@ -71,6 +73,8 @@ invocations с предупреждениями**; это не число нез
 call-clobber, alias и O0/O2 original↔C controls с памятью. Инициализация всего
 нулём и подавление compiler warnings не являются исправлением.
 **Квитанции:** `witness-results.json`, `full-real-c-syntax.json`, `fresh-*/current.c`.
+
+**VERIFY-1 (2026-10-09), опора CS-0** ([отчёт](docs/superpowers/plans/2026-10-09-verify-1.md), §5): матрица на FACTS 20 — те же 16 646 сравнений без расхождений, 320 команд, **32 с предупреждениями, 28 с чтением неопределённого (11 пар исходник/переменная)**; копии входа x86 и мёртвый SP x64. Популяции (Clang C11, профиль потока): done-функций с неопределённым чтением **reborn 115** (аудит 134), **lu4 72** (85), **корпус MSVC 984**; пар в done 282 / 111 / 1 899 — **ни одна не названа диагностикой**. Классы done (корпус): копии 1 538 (callee-saved входа 827), call-clobber 171, `Scratch`+константа x64 94, мёртвый SP 49, входящая phi 8, прочее 39. Минимальные RED — `0x10001A32`, `0x18001CEF0`, `0x18000174E`, `0x100019A1`.
 
 ### C-08 — nonleaf C не имеет полного контекста объявлений вызовов, P2
 
@@ -159,18 +163,59 @@ return/data/call/effect controls; большие циклы/switch/shared tails 
 Глобальный SSA zero-fold кандидат отклонён из-за роста копий на двух Lua-функциях;
 не возвращать его только по локальному green. Copy/goto/output limits не подняты.
 
-## Известные наблюдения, требующие свежего воспроизведения
+## Подтверждено VERIFY-1 (2026-10-09)
 
-Эти записи не закрыты, но последний этап не повторял всю исходную популяцию.
-Не выдавать старый census за текущий defect count или свежую проверку GUI.
+Прежние записи «требующих свежего воспроизведения» перепроверены на
+текущей сборке; таблица заменена вердиктами. Подробности — [отчёт](docs/superpowers/plans/2026-10-09-verify-1.md).
 
-| ID / последний статус | Проверка возвращающегося агента / владелец |
-|---|---|
-| C-06, P2: undeclared `s0` в 14 старых x86 partial scopes | `0x10002770`, `0x100070C0` и ILT: новая raw C выдача + compiler/return-PC controls. `emit_frame_slots` всё ещё пропускает offset0; это основание исследовать, не свежий результат по всем 14. vect-decomp |
+### C-06 — `s0`: адрес от потерянного SP печатается слотом входа, P2 — подтверждено
 
-| VECT-F06 / VP-001, P2: PACKUSWB refusal и instruction location | Старый clmods `0x6D9E6530`, инструкция `0x6D9E6589`. Свежий lift/diagnostic repro + independent semantics; engine handler remu64 не доказывает наличие VectRE lift |
-| VECT-F02/04 clmods/VM проявления | PRGA length и wrappers VP-002–005/014–023: новая source/image identity и путь actual/formal/LEA/call result. Исправленные reborn/VEX examples не закрывают весь старый VM corpus |
-| CRT/table/name hints | Четыре x64 CRT/guard call sites из NxT handoff и missing table/name hints: PDB/bytes/slot provenance, separate legacy/expanded populations |
+Те же 14 x86 partial-функций reborn (`0x10002770`, `0x100070C0`, …), плюс
+87 функций корпуса MSVC (CRT x86, два x64: `lua-x64-O2` `read_numeral`,
+`traps-x64-Od` `trap_callpop`). Clang C11 и MSVC `/std:c11`: `s0` не
+объявлен. Корень — `stack_offset` (`c_print.rs`) считает смещение от
+**любой** версии SP/FP: после косвенного вызова с недоказанной очисткой
+`push` в три разных слота печатаются одной `s0` (в `0x100070C0` — два
+аргумента и адрес возврата `0x10007137`). Риск: ненулевое смещение молча
+совпадёт с объявленными `s4`/`s8` (слоты параметров). **Владелец — CS-0**
+(печать доказанного слота либо явная неизвестная база с partial), CS —
+вернуть смещение по сводкам вызовов.
+
+### VECT-F06 / VP-001 — `PACKUSWB` и место отказа, P2 — подтверждено
+
+clmods `0x6D9E6530`: отказ подъёма, но диагностика указывает вход функции
+и один отказ из восьми (`vectre ssa` видит все: `0x6D9E6589` …
+`0x6D9E65F0`). Не поднимается ни одна форма PACKUSWB (SSE2, MMX,
+VEX.128/256, EVEX), как и PACKSSWB/PACKSSDW/PACKUSDW/PMOVZX/PMOVSX/
+PSHUFLW/PSHUFHW; PUNPCK* xmm — непрозрачный INTRINSIC, MMX/VEX — отказ; в
+модели регистров нет MMX и ymm. **Владельцы:** семейство — LIFT; адрес и
+число отказов в диагностике (`decomp_query.rs`, 6 мест) — CS-0.
+
+### VECT-F02/04 на clmods (VP-002…023) — частично
+
+Держатся: VP-002 (PRGA `0x6D9E64C0` complete при неопределённых `v25`/
+`v160`, 6 параметров), VP-003/004 (`0x6D995470`/`0x6D995340`: аргументы
+косвенного вызова не по стеку, `lea`-адрес и результат вызова не
+определены), VP-005 только на PRGA, VP-014 (лишние параметры в C), VP-015,
+VP-017 (знаковое умножение — UB), VP-019 частично. Не воспроизводятся:
+VP-018, 020, 021, 022, 023 — строки в таблице исправленных ниже.
+**Владелец** — CS (ABI-01, сводки), CS-0 (complete при неопределённых
+чтениях, определённость арифметики C).
+
+### Ворота `ida_names_gate` не видят имён, P2 — новое
+
+`ChunkProbe::chunk_shown` строит листинг с пустой картой имён
+(`Arc::default()`), GUI — с `fold_names`. Все 45 «побед IDA» с PDB у
+`traps-x64-Od` (включая четыре места CRT/guard) — имена, которые VectRE
+знает; без PDB — 36 из 41. Ворота, не видящие имён, ничего не доказывают
+об именах. **Владелец — CS-0**, обязательно. Настоящий пробел — 10
+подсказок таблиц x64 (`jpt_` 6, `byte_` 4): DISC/LST.
+
+### Первый `decompile` через MCP на большом образе ждёт граф вызовов образа, P3 — новое
+
+clmods: 181–253 с против 0,3 с у CLI — `warm_closure` строит `call_graph`
+всего образа (28 738 функций) до ответа, даже при отказе подъёма.
+**Владелец** — CS (прогрев снизу вверх), бюджет первого вызова — ST.
 
 ## Исправленные проявления, исключённые из активной очереди
 
@@ -180,6 +225,8 @@ PASS относится к указанному контракту и сборк
 |---|---|
 | VECT-F01 / VP-041 | Смежные guarded jump tables не смешиваются; unsigned guard/bypass regressions. Complex/RVA/byte-indexed range proofs остаются coverage gap |
 | VECT-F03 / VP-038 | Ошибка переноса shared tail в switch исправлена; source/original/emitted decoder corpus согласован. Это не proof всех structuring paths |
+| VP-018, VP-020–023 (VERIFY-1) | clmods: FS:0 — `__vect_fs_base()`; bare return — `__vect_unknown_return` + partial; ECX и стековый аргумент разделены (поле +4 верно); неиспользуемый `__vect_umulh` не печатается; zero idiom — `v5 = 0`. ABI-остаток — VP-014/019 |
+| CRT/guard-имена, 4 места x64 (VERIFY-1) | У VectRE с PDB имена есть (`fold_names` = PDB S_PUB32/S_GPROC32); счёт «IDA права» — пустая карта имён в `ida_names_gate` (активная запись выше) |
 | VECT-F02 / VP-039 | VEX helper argument/physical stack ParamLoc и private dead reservation manifestations исправлены; общий ABI остаётся ABI-01 |
 | A18 / VP-049–050 | REP zero-count SSA early-exit regression исправлена и отдельно перепроверена; SameError/fuel не переименованы в успех |
 | VECT-F05 / N01/N05/N06 | Wrong PDB trust, RSDS basename, executable procedure/public seeds и aliases исправлены. Старые «604 bodies без xrefs»/«OnCharPressed 0 hits» не актуальные totals |
@@ -228,8 +275,8 @@ PASS относится к указанному контракту и сборк
    liveness/dominance и честные unknown boundaries; не маскировать warnings.
 2. **C-08 + ABI-01/TYPE-01:** checked function/parameter provenance и callee
    context; сохранить FS/GS, current pointer bits и opaque/raw fallback.
-3. Свежий **C-06** repro, затем frame/return-PC boundary (MCP-02 и MCP-01
-   закрыты в MCP-2).
+3. **C-06** подтверждён VERIFY-1 — честная печать слота в CS-0, смещение — CS
+   (MCP-02 и MCP-01 закрыты в MCP-2).
 4. Большие C/graphs и coverage gaps расширять с независимым oracle и falsifier.
    Профильные gates обеих разрядностей; budgets/exceptions/ceilings не расширять.
 
