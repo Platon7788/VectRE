@@ -26,6 +26,10 @@ See [README.md](README.md) and [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept
   user build's warnings are caught — rustdoc of every member with
   `-Dwarnings` in both variants, fast tests, cargo-deny if installed) and `cargo xtask gates [<gate>...]` (heavy
   gates in release; warns if `../remu64` is behind/dirty, never pulls).
+  Every test step selects `--workspace` (a `-p` step rebuilds the graph);
+  `[profile.test]` = line tables only. This keeps `target` near the 40 GB cap.
+  Above the cap, the guard (`xtask/src/disk.rs`) removes the idle
+  `incremental` dirs and then refuses.
 - `cargo xtask size` — largest `.rs` files and those ≥ 900 lines;
   `cargo xtask split-verify --base <rev> --crate <path>` — proves a split
   is a pure move.

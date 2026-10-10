@@ -7,6 +7,7 @@
 //! если хоть один обязательный шаг упал. Имена шагов после команды
 //! (`cargo xtask gates corpus_gate mirror_test`) запускают только их.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -31,10 +32,12 @@ struct Step {
     needs: Option<&'static str>,
     /// Переменные окружения шага (`RUSTDOCFLAGS` у документации).
     env: &'static [(&'static str, &'static str)],
+    /// Дописать `--test <имя>` каждого таргета из [`check_targets`].
+    every_test: bool,
 }
 
 const fn step(name: &'static str, args: &'static [&'static str]) -> Step {
-    Step { name, args, advisory: false, needs: None, env: &[] }
+    Step { name, args, advisory: false, needs: None, env: &[], every_test: false }
 }
 
 /// Предупреждения rustdoc — ошибки (битая или неоднозначная ссылка в доках).
@@ -64,6 +67,7 @@ const CHECK: &[Step] = &[
         advisory: false,
         needs: None,
         env: DOC_WARNINGS,
+        every_test: false,
     },
     Step {
         name: "doc-private",
@@ -71,231 +75,74 @@ const CHECK: &[Step] = &[
         advisory: false,
         needs: None,
         env: DOC_WARNINGS,
+        every_test: false,
     },
-    step(
-        "tests",
-        &[
-            "test",
-            "--workspace",
-            "--exclude",
-            "vect-db",
-            "--exclude",
-            "vect-lift",
-            "--exclude",
-            "vect-mcp",
-            "--exclude",
-            "vect-cli",
-        ],
-    ),
-    step(
-        "tests-db",
-        &[
-            "test",
-            "-p",
-            "vect-db",
-            "--lib",
-            "--test",
-            "calls_test",
-            "--test",
-            "calls_shared_test",
-            "--test",
-            "census_patch_test",
-            "--test",
-            "data_export_test",
-            "--test",
-            "data_refs_test",
-            "--test",
-            "decomp_query_test",
-            "--test",
-            "discovery_cancel_test",
-            "--test",
-            "facts_query_test",
-            "--test",
-            "find_test",
-            "--test",
-            "fingerprint_test",
-            "--test",
-            "frame_names_test",
-            "--test",
-            "hardening_test",
-            "--test",
-            "image_query_test",
-            "--test",
-            "listing_test",
-            "--test",
-            "noreturn_test",
-            "--test",
-            "open_path_test",
-            "--test",
-            "pdb_attachment_test",
-            "--test",
-            "oracle_test",
-            "--test",
-            "out_of_ssa_regress",
-            "--test",
-            "pages_test",
-            "--test",
-            "patch_test",
-            "--test",
-            "queries_test",
-            "--test",
-            "rdex_cancel_test",
-            "--test",
-            "refusal_diag_test",
-            "--test",
-            "search_logic_test",
-            "--test",
-            "search_name_test",
-            "--test",
-            "slot_test",
-            "--test",
-            "snapshot_test",
-            "--test",
-            "structure_ctor_test",
-            "--test",
-            "user_seeds_test",
-            "--test",
-            "working_set_test",
-        ],
-    ),
-    step(
-        "tests-lift",
-        &[
-            "test",
-            "-p",
-            "vect-lift",
-            "--lib",
-            "--test",
-            "coverage",
-            "--test",
-            "intrinsic_test",
-            "--test",
-            "regfile_test",
-        ],
-    ),
-    step(
-        "tests-mcp",
-        &[
-            "test",
-            "-p",
-            "vect-mcp",
-            "--lib",
-            "--bins",
-            "--test",
-            "contract_test",
-            "--test",
-            "tools_test",
-            "--test",
-            "search_pages_test",
-            "--test",
-            "security_test",
-            "--test",
-            "docs_test",
-            "--test",
-            "stdio_test",
-            "--test",
-            "project_test",
-            "--test",
-            "workspace_test",
-            "--test",
-            "tasks_test",
-            "--test",
-            "concurrency_test",
-            "--test",
-            "cancel_test",
-            "--test",
-            "gui_backend_test",
-            "--test",
-            "journal_test",
-            "--test",
-            "dump_test",
-            "--test",
-            "wow64_boundary_test",
-            "--test",
-            "heaps_test",
-            "--test",
-            "bridge_test",
-            "--test",
-            "sessions_test",
-            "--test",
-            "provenance_test",
-            "--test",
-            "bridge_notify_test",
-            "--test",
-            "classes_test",
-        ],
-    ),
-    step(
-        "tests-cli",
-        &[
-            "test",
-            "-p",
-            "vect-cli",
-            "--bins",
-            "--test",
-            "app_dir_test",
-            "--test",
-            "census_test",
-            "--test",
-            "decomp_cli_test",
-            "--test",
-            "not_a_pe_test",
-            "--test",
-            "project_cli_test",
-            "--test",
-            "real_image_test",
-            "--test",
-            "search_cli_test",
-            "--test",
-            "ssa_real_image_test",
-            "--test",
-            "xrefs_cli_test",
-        ],
-    ),
+    // TGT-1: один `cargo test --workspace` вместо `tests` + `tests-db` +
+    // `tests-lift` + `tests-mcp` + `tests-cli`. Набор тот же: `--lib --bins`
+    // всех членов и каждый тест-таргет, кроме ворот и замеров (их гоняют
+    // `gates`/`measure` в release) — список считает xtask по файлам
+    // ([`check_targets`]). Один выбор пакетов — одно объединение фич, один
+    // граф сборки на весь `check` (см. `test_targets.rs`).
+    Step {
+        name: "tests",
+        args: &["test", "--workspace", "--lib", "--bins"],
+        advisory: false,
+        needs: None,
+        env: &[],
+        every_test: true,
+    },
+    // Доктесты — отдельной командой (`--doc` не сочетается с выбором
+    // таргетов), тем же выбором пакетов.
+    step("doctests", &["test", "--workspace", "--doc"]),
     Step {
         name: "deny",
         args: &["deny", "check", "--hide-inclusion-graph"],
         advisory: true,
         needs: Some("deny"),
         env: &[],
+        every_test: false,
     },
 ];
 
-/// Тяжёлые ворота, в release — как их гоняют журналы стадий.
+/// Тяжёлые ворота, в release — как их гоняют журналы стадий. Выбор пакетов —
+/// `--workspace`, как у `check` (TGT-1): с `-p <крейт>` у каждого крейта свой
+/// набор фич, и шаги разных крейтов пересобирали release-граф (замер
+/// 2026-10-10: 33 мин сборки из 79 мин ворот). Имя тест-таргета ворот или
+/// замера уникально в воркспейсе — `--test` берёт таргет из любого члена
+/// (ограда `gate_and_measure_targets_are_unique`).
 const GATES: &[Step] = &[
-    step("corpus_gate", &["test", "-p", "vect-db", "--release", "--test", "corpus_gate"]),
-    step("oracle_mode64", &["test", "-p", "vect-lift", "--release", "--test", "oracle_mode64"]),
-    step("zero_count", &["test", "-p", "vect-lift", "--release", "--test", "zero_count_test"]),
-    step("oracle_mode32", &["test", "-p", "vect-lift", "--release", "--test", "oracle_mode32"]),
-    step("structure_gate", &["test", "-p", "vect-db", "--release", "--test", "structure_gate"]),
-    step("high_gate", &["test", "-p", "vect-db", "--release", "--test", "high_gate"]),
+    step("corpus_gate", &["test", "--workspace", "--release", "--test", "corpus_gate"]),
+    step("oracle_mode64", &["test", "--workspace", "--release", "--test", "oracle_mode64"]),
+    step("zero_count", &["test", "--workspace", "--release", "--test", "zero_count_test"]),
+    step("oracle_mode32", &["test", "--workspace", "--release", "--test", "oracle_mode32"]),
+    step("structure_gate", &["test", "--workspace", "--release", "--test", "structure_gate"]),
+    step("high_gate", &["test", "--workspace", "--release", "--test", "high_gate"]),
     // CS-0 (C-01): напечатанный C полной функции читает только определённое
     // на всех путях — проверка самого текста C по корпусу (и образам из
     // VECTRE_HONESTY_IMAGES); безымянное чтение без определения — провал.
-    step("c_honesty_gate", &["test", "-p", "vect-db", "--release", "--test", "c_honesty_gate"]),
+    step("c_honesty_gate", &["test", "--workspace", "--release", "--test", "c_honesty_gate"]),
     // O4-lite (DQ-1): модель напечатанного C после выхода из SSA против SSA.
-    step("out_of_ssa_gate", &["test", "-p", "vect-db", "--release", "--test", "out_of_ssa_gate"]),
-    step("frame_gate", &["test", "-p", "vect-db", "--release", "--test", "frame_gate"]),
-    step("signature_gate", &["test", "-p", "vect-db", "--release", "--test", "signature_gate"]),
+    step("out_of_ssa_gate", &["test", "--workspace", "--release", "--test", "out_of_ssa_gate"]),
+    step("frame_gate", &["test", "--workspace", "--release", "--test", "frame_gate"]),
+    step("signature_gate", &["test", "--workspace", "--release", "--test", "signature_gate"]),
     // Без MSVC ворота падают: xtask ставит строгий режим (VECTRE_GATES_STRICT).
-    step("oracle3_gate", &["test", "-p", "vect-db", "--release", "--test", "oracle3_gate"]),
-    step("incremental_gate", &["test", "-p", "vect-db", "--release", "--test", "incremental_gate"]),
+    step("oracle3_gate", &["test", "--workspace", "--release", "--test", "oracle3_gate"]),
+    step("incremental_gate", &["test", "--workspace", "--release", "--test", "incremental_gate"]),
     // Модель памяти (docs/architecture/2026-09-25-memory-model.md): наклон
     // L1 на блок CFG и плато L2 на образах System32 трёх масштабов.
-    step("memory_gate", &["test", "-p", "vect-db", "--release", "--test", "memory_gate"]),
+    step("memory_gate", &["test", "--workspace", "--release", "--test", "memory_gate"]),
     // MEM-1a: враждебные PE (h1–h5) — открытие, листинг, автоанализ и прогрев
     // сигнатур в пределах 2 ГиБ и 5 мин на образ, бюджеты с диагностикой;
     // MEM-1b: ядро клика ≤ 512 МиБ на вызов, утечка 1 ГБ/с — отказ сторожа.
-    step("hostile_gate", &["test", "-p", "vect-db", "--release", "--test", "hostile_gate"]),
-    step("mirror_test", &["test", "-p", "vect-mcp", "--release", "--test", "mirror_test"]),
+    step("hostile_gate", &["test", "--workspace", "--release", "--test", "hostile_gate"]),
+    step("mirror_test", &["test", "--workspace", "--release", "--test", "mirror_test"]),
     // MG-3: GUI-хост MCP (App без окна) == отдельный `vectre-mcp` на пяти
     // системных образах (`#[ignore]` в обычном прогоне) и корпусе.
     step(
         "gui_mirror_test",
         &[
             "test",
-            "-p",
-            "vect-ui",
+            "--workspace",
             "--release",
             "--test",
             "gui_mirror_test",
@@ -303,13 +150,13 @@ const GATES: &[Step] = &[
             "--include-ignored",
         ],
     ),
-    step("ssa_census_test", &["test", "-p", "vect-cli", "--release", "--test", "ssa_census_test"]),
+    step("ssa_census_test", &["test", "--workspace", "--release", "--test", "ssa_census_test"]),
     // Отпечаток открытия образа (rdex_parity.recorded): без шага в воротах он
     // устарел незамеченным — FunctionBounds получил поля handler и
     // unwind_info, а эталон не перезаписали (найдено в EXT-1).
     step(
         "rdex_parity",
-        &["test", "-p", "vect-image", "--release", "--test", "rdex_parity", "--", "--ignored"],
+        &["test", "--workspace", "--release", "--test", "rdex_parity", "--", "--ignored"],
     ),
 ];
 
@@ -323,8 +170,7 @@ const MEASURE: &[Step] = &[
         "function_map_parity",
         &[
             "test",
-            "-p",
-            "vect-db",
+            "--workspace",
             "--release",
             "--test",
             "function_map_parity",
@@ -339,8 +185,7 @@ const MEASURE: &[Step] = &[
         "concurrency_speedup",
         &[
             "test",
-            "-p",
-            "vect-mcp",
+            "--workspace",
             "--release",
             "--test",
             "concurrency_speedup",
@@ -392,8 +237,7 @@ const MEASURE: &[Step] = &[
         "gui_agent_memory",
         &[
             "test",
-            "-p",
-            "vect-ui",
+            "--workspace",
             "--release",
             "--test",
             "gui_memory_measure",
@@ -409,8 +253,7 @@ const MEASURE: &[Step] = &[
         "agent_load",
         &[
             "test",
-            "-p",
-            "vect-ui",
+            "--workspace",
             "--release",
             "--test",
             "agent_load_measure",
@@ -425,8 +268,7 @@ const MEASURE: &[Step] = &[
         "headless_load",
         &[
             "test",
-            "-p",
-            "vect-mcp",
+            "--workspace",
             "--release",
             "--test",
             "headless_load_measure",
@@ -441,8 +283,7 @@ const MEASURE: &[Step] = &[
         "gui_hostile",
         &[
             "test",
-            "-p",
-            "vect-ui",
+            "--workspace",
             "--release",
             "--test",
             "gui_hostile_measure",
@@ -457,8 +298,7 @@ const MEASURE: &[Step] = &[
         "stretch_at_measure",
         &[
             "test",
-            "-p",
-            "vect-db",
+            "--workspace",
             "--release",
             "--test",
             "stretch_at_measure",
@@ -473,8 +313,7 @@ const MEASURE: &[Step] = &[
         "decompile_clicks_alloc",
         &[
             "test",
-            "-p",
-            "vect-db",
+            "--workspace",
             "--release",
             "--test",
             "decompile_clicks_alloc",
@@ -488,8 +327,7 @@ const MEASURE: &[Step] = &[
         "structure_size_metrics",
         &[
             "test",
-            "-p",
-            "vect-db",
+            "--workspace",
             "--release",
             "--test",
             "structure_size_metrics",
@@ -503,8 +341,7 @@ const MEASURE: &[Step] = &[
         "out_of_ssa_metrics",
         &[
             "test",
-            "-p",
-            "vect-db",
+            "--workspace",
             "--release",
             "--test",
             "out_of_ssa_metrics",
@@ -519,8 +356,7 @@ const MEASURE: &[Step] = &[
         "function_identity",
         &[
             "test",
-            "-p",
-            "vect-db",
+            "--workspace",
             "--release",
             "--test",
             "function_identity",
@@ -535,8 +371,7 @@ const MEASURE: &[Step] = &[
         "call_budgets",
         &[
             "test",
-            "-p",
-            "vect-db",
+            "--workspace",
             "--release",
             "--test",
             "call_budgets",
@@ -551,8 +386,7 @@ const MEASURE: &[Step] = &[
         "plausibility",
         &[
             "test",
-            "-p",
-            "vect-db",
+            "--workspace",
             "--release",
             "--test",
             "plausibility_measure",
@@ -566,8 +400,7 @@ const MEASURE: &[Step] = &[
         "ssa_budget",
         &[
             "test",
-            "-p",
-            "vect-db",
+            "--workspace",
             "--release",
             "--test",
             "ssa_budget",
@@ -581,8 +414,7 @@ const MEASURE: &[Step] = &[
         "stack_probe",
         &[
             "test",
-            "-p",
-            "vect-db",
+            "--workspace",
             "--release",
             "--test",
             "stack_probe",
@@ -592,6 +424,30 @@ const MEASURE: &[Step] = &[
         ],
     ),
 ];
+
+/// Ворота, которые `check` гоняет и в debug: их обычные (не `#[ignore]`)
+/// тесты быстрые, а `check` — то, что запускают перед каждым коммитом.
+/// Остальные ворота и замеры в debug не идут (так было и до TGT-1).
+const ALSO_IN_CHECK: &[&str] = &["gui_mirror_test"];
+
+/// Имена `--test` шагов.
+fn test_names(steps: &[Step]) -> BTreeSet<&'static str> {
+    steps
+        .iter()
+        .flat_map(|s| s.args.windows(2).filter(|w| w[0] == "--test").map(|w| w[1]))
+        .collect()
+}
+
+/// Тест-таргеты шага `tests`: все тест-таргеты воркспейса, кроме ворот и
+/// замеров (и кроме [`ALSO_IN_CHECK`] из них).
+fn check_targets(root: &Path) -> anyhow::Result<BTreeSet<String>> {
+    let mut skip = test_names(GATES);
+    skip.extend(test_names(MEASURE));
+    skip.retain(|t| !ALSO_IN_CHECK.contains(t));
+    let mut all = crate::test_targets::names(root)?;
+    all.retain(|t| !skip.contains(t.as_str()));
+    Ok(all)
+}
 
 pub fn check(args: &[String]) -> anyhow::Result<()> {
     run("check", CHECK, args)
@@ -686,14 +542,21 @@ fn run(what: &str, steps: &[Step], filter: &[String]) -> anyhow::Result<()> {
             rows.push((s.name, Outcome::Skipped("not installed"), Duration::ZERO));
             continue;
         }
-        println!("\n=== {}: cargo {}", s.name, s.args.join(" "));
+        let mut args: Vec<String> = s.args.iter().map(|a| (*a).to_owned()).collect();
+        let mut shown = s.args.join(" ");
+        if s.every_test {
+            let targets = check_targets(&root)?;
+            shown += &format!(" --test <{} targets: all but gates and measures>", targets.len());
+            args.extend(targets.into_iter().flat_map(|t| ["--test".to_owned(), t]));
+        }
+        println!("\n=== {}: cargo {shown}", s.name);
         let started = Instant::now();
         let ok = Command::new(&cargo)
             .current_dir(&root)
             .env(STRICT_ENV, &strict)
             .env(crate::app_dir::ENV, app_dir.path())
             .envs(s.env.iter().copied())
-            .args(s.args)
+            .args(&args)
             .status()
             .map(|st| st.success())
             .unwrap_or_else(|e| {
@@ -745,123 +608,75 @@ fn has_subcommand(cargo: &str, sub: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    //! Ограда списков (RV-A): каждый тест-таргет каждого крейта (`tests/*.rs`,
-    //! `tests/*/main.rs`) гоняется хоть одним шагом `check`/`gates` или
-    //! назван замером в [`MEASURE`]. Раньше списки `--test` вели руками, и
-    //! шесть файлов `vect-db` не ходили нигде.
+    //! Ограда списков (RV-A, TGT-1): каждый тест-таргет каждого крейта
+    //! (`tests/*.rs`, `tests/*/main.rs`) гоняется шагом `tests` (список
+    //! считается) либо назван в воротах или замерах; все `cargo test` шагов
+    //! `check`/`gates` выбирают один и тот же набор пакетов — `--workspace`.
 
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
-    use super::{CHECK, GATES, MEASURE, Step};
+    use super::{ALSO_IN_CHECK, CHECK, GATES, MEASURE, Step, check_targets, test_names};
     use crate::corpus::repo_root;
-
-    /// Крейт → его тест-таргеты, по файлам в `tests/`.
-    fn test_targets() -> BTreeMap<String, BTreeSet<String>> {
-        let root = repo_root();
-        let mut dirs: Vec<_> = std::fs::read_dir(root.join("crates"))
-            .expect("crates/")
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.join("Cargo.toml").is_file())
-            .collect();
-        dirs.push(root.join("xtask"));
-        let mut out = BTreeMap::new();
-        for dir in dirs {
-            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-            let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
-            assert!(
-                manifest.contains(&format!("name = \"{name}\"")),
-                "{}: package name differs from the directory",
-                dir.display()
-            );
-            assert!(
-                !manifest.contains("[[test]]") && !manifest.contains("autotests"),
-                "{name}: explicit test targets — teach this guard about them"
-            );
-            let mut targets = BTreeSet::new();
-            if let Ok(entries) = std::fs::read_dir(dir.join("tests")) {
-                for p in entries.flatten().map(|e| e.path()) {
-                    let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
-                    if p.extension().is_some_and(|e| e == "rs")
-                        || (p.is_dir() && p.join("main.rs").is_file())
-                    {
-                        targets.insert(stem);
-                    }
-                }
-            }
-            out.insert(name, targets);
-        }
-        out
-    }
-
-    /// `(крейт, таргет)` каждого `-p <крейт> … --test <таргет>` шага.
-    fn named(steps: &[Step]) -> BTreeSet<(String, String)> {
-        let mut out = BTreeSet::new();
-        for s in steps {
-            let krate = s.args.windows(2).find(|w| w[0] == "-p").map(|w| w[1]);
-            for w in s.args.windows(2).filter(|w| w[0] == "--test") {
-                let krate = krate.unwrap_or_else(|| panic!("{}: --test without -p", s.name));
-                out.insert((krate.to_owned(), w[1].to_owned()));
-            }
-        }
-        out
-    }
-
-    /// Крейты, чьи тесты целиком идут в `cargo test --workspace` шага `tests`.
-    fn whole_crates(targets: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<String> {
-        let ws = CHECK
-            .iter()
-            .find(|s| s.args.first() == Some(&"test") && s.args.contains(&"--workspace"))
-            .expect("the workspace test step");
-        let excluded: BTreeSet<&str> =
-            ws.args.windows(2).filter(|w| w[0] == "--exclude").map(|w| w[1]).collect();
-        targets.keys().filter(|k| !excluded.contains(k.as_str())).cloned().collect()
-    }
+    use crate::test_targets;
 
     #[test]
     fn every_test_target_is_in_some_list() {
-        let targets = test_targets();
-        assert!(targets.len() > 10, "found only {} crates", targets.len());
-        let whole = whole_crates(&targets);
-        let mut listed = named(CHECK);
-        listed.extend(named(GATES));
-        let measured = named(MEASURE);
-        let mut missing = Vec::new();
-        for (krate, files) in &targets {
-            if whole.contains(krate) {
-                continue;
-            }
-            for t in files {
-                let key = (krate.clone(), t.clone());
-                if !listed.contains(&key) && !measured.contains(&key) {
-                    missing.push(format!("{krate}: tests/{t}"));
-                }
-            }
+        let root = repo_root();
+        let all = test_targets::names(&root).unwrap();
+        assert!(all.len() > 100, "found only {} test targets", all.len());
+        let mut covered = check_targets(&root).unwrap();
+        covered.extend(test_names(GATES).into_iter().map(str::to_owned));
+        covered.extend(test_names(MEASURE).into_iter().map(str::to_owned));
+        assert_eq!(covered, all, "test targets in no step and not a MEASURE entry");
+        // Ворота и замеры в debug не идут, кроме названных.
+        let check = check_targets(&root).unwrap();
+        for t in test_names(GATES).into_iter().chain(test_names(MEASURE)) {
+            assert_eq!(check.contains(t), ALSO_IN_CHECK.contains(&t), "{t}");
         }
-        assert!(
-            missing.is_empty(),
-            "test targets in no `check`/`gates` step and not a MEASURE entry \
-             (xtask/src/checks.rs):\n  {}",
-            missing.join("\n  ")
-        );
     }
 
     #[test]
     fn every_listed_test_target_exists() {
-        let targets = test_targets();
-        let mut all = named(CHECK);
-        all.extend(named(GATES));
-        all.extend(named(MEASURE));
-        let stale: Vec<String> = all
-            .iter()
-            .filter(|(k, t)| !targets.get(k).is_some_and(|ts| ts.contains(t)))
-            .map(|(k, t)| format!("{k}: {t}"))
-            .collect();
-        assert!(
-            stale.is_empty(),
-            "listed test targets that do not exist:\n  {}",
-            stale.join("\n  ")
-        );
+        let all = test_targets::names(&repo_root()).unwrap();
+        let mut listed = test_names(GATES);
+        listed.extend(test_names(MEASURE));
+        listed.extend(ALSO_IN_CHECK);
+        let stale: Vec<_> = listed.iter().filter(|t| !all.contains(**t)).collect();
+        assert!(stale.is_empty(), "listed test targets that do not exist: {stale:?}");
+    }
+
+    /// `--workspace --test <имя>` берёт таргет с этим именем в каждом члене:
+    /// имя ворот или замера — ровно у одного крейта, иначе шаг молча гонял
+    /// бы и чужой таргет.
+    #[test]
+    fn gate_and_measure_targets_are_unique() {
+        let mut owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (krate, targets) in test_targets::by_crate(&repo_root()).unwrap() {
+            for t in targets {
+                owners.entry(t).or_default().push(krate.clone());
+            }
+        }
+        for t in test_names(GATES).into_iter().chain(test_names(MEASURE)) {
+            assert_eq!(owners.get(t).map(Vec::len), Some(1), "{t}: {:?}", owners.get(t));
+        }
+    }
+
+    /// TGT-1: объединение фич cargo зависит от выбора пакетов; один выбор —
+    /// один граф. `-p`/`--exclude` у `cargo test` в `check`/`gates` снова
+    /// пересобирали бы граф на каждом шаге. Замеры с `--lib <фильтр>`
+    /// остаются на `-p` (иначе собрались бы тесты всех библиотек).
+    #[test]
+    fn test_steps_select_the_whole_workspace() {
+        let mut steps: Vec<&Step> = CHECK.iter().chain(GATES).collect();
+        steps.extend(MEASURE.iter().filter(|s| !s.args.contains(&"--lib")));
+        for s in steps.into_iter().filter(|s| s.args.first() == Some(&"test")) {
+            assert!(s.args.contains(&"--workspace"), "{}: no --workspace", s.name);
+            assert!(
+                !s.args.iter().any(|a| matches!(*a, "-p" | "--package" | "--exclude")),
+                "{}: a package selection of its own",
+                s.name
+            );
+        }
     }
 
     /// `check` линтует и сборку пользователя: шаг clippy по `--lib --bins`
@@ -882,13 +697,10 @@ mod tests {
         assert!(shipped.is_some(), "no clippy step over the shipped targets in CHECK");
     }
 
-    /// Замер не прячет ворота: в [`MEASURE`] только то, чего нет в `check`
-    /// и `gates`, и шаги с одним именем не повторяются между командами.
+    /// Замер не прячет ворота: в [`MEASURE`] только то, чего нет в `gates`.
     #[test]
     fn measurements_are_not_also_gates() {
-        let mut listed = named(CHECK);
-        listed.extend(named(GATES));
-        let both: Vec<_> = named(MEASURE).intersection(&listed).cloned().collect();
+        let both: Vec<_> = test_names(MEASURE).intersection(&test_names(GATES)).copied().collect();
         assert!(both.is_empty(), "both measured and gated: {both:?}");
     }
 }

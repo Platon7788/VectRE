@@ -71,24 +71,35 @@ local scratch and never required to build, test or pass a gate.
   breaks on the sibling path deps): `cargo update --dry-run` refreshes the
   index cache, then `cargo metadata` + that cache; `--offline` skips the
   refresh. Transitive `held` rows are upstream's call — no forks or
-  `[patch]`. A
-  file under any excluded crate's `tests/` must be added to one of the
-  three lists in `xtask/src/checks.rs` — an xtask test fails otherwise.
+  `[patch]`. Every `cargo test` step of `check`/`gates` selects
+  `--workspace` (TGT-1): cargo resolves features per package selection, and
+  a `-p` step rebuilt nearly the whole graph under new hashes. The `tests` step
+  of `check` is a single `cargo test --workspace --lib --bins` with a
+  `--test` for every test target except gates and measures (xtask computes
+  the list from `tests/`, see `xtask/src/test_targets.rs`). A new file under
+  `tests/` therefore runs in `check` on its own. A gate or measure must be
+  named in `GATES`/`MEASURE` with a name that is unique in the workspace, and an
+  xtask test enforces both rules.
   Before every step the disk guard (`xtask/src/disk.rs`) checks free
   space on the target volume: below `VECTRE_DISK_SOFT_GB` (25) it clears
   this repo's `target/*/incremental` and superseded `deps` units (never
   anything outside `target/`, never a profile another cargo is building),
   below `VECTRE_DISK_HARD_GB` (8) it stops the run. Whatever the free
   space, when this repo's `target/` is larger than `VECTRE_TARGET_CAP_GB`
-  (40; `0` = no cap) it sweeps superseded `deps` units down to the cap
-  (`incremental` is left alone: a clean debug build of every target is
-  already ~39 GB, 7.8 of it incremental).
+  (40; `0` = no cap) it sweeps superseded `deps` units down to the cap.
+  If the target is still above the cap, the guard removes the `incremental`
+  dirs of the idle profiles. If it is still above after that, the guard
+  refuses before the step and shows a per-profile breakdown (TGT-1; before,
+  it only warned). The cap is mostly met by keeping the live set small:
+  `[profile.test]` uses `debug = "line-tables-only"` for the whole graph
+  (backtraces keep file:line; `cargo build`/`run` keep full debug info), and
+  a full `check` is ~35 GB instead of 68.
   Superseded executable units younger than 6 h are retained with their
   companions (a Cargo build lock is released before queued tests run);
   older ones are swept like any other unit, so retention cannot hold the
   target above the cap for long.
   The `cargo xtask` alias lives in the
-  untracked `.cargo/config.toml`; without it use `cargo run -p xtask --`.
+  tracked `.cargo/config.toml`; without it use `cargo run -p xtask --`.
 
 ## Layout
 - `crates/` — 18 workspace members, one responsibility each
@@ -129,7 +140,9 @@ local scratch and never required to build, test or pass a gate.
   ребёнку свой `VECTRE_APP_DIR` — `vect_perf::app_dir::test_command(bin)` или
   `.env(APP_DIR_ENV, vect_perf::app_dir::for_tests())`; иначе ребёнок читает и
   **удаляет** крошки владельца (`…\VectRE\crumbs`) и печатает их в свой stderr.
-Перед тяжёлой сборкой проверить свободное место на D:/E:; `target` ≤ 40 ГБ.
+Перед тяжёлой сборкой проверить свободное место на D:/E:; `target` ≤ 40 ГБ
+(TGT-1: тесты — только таблицы строк; `check` ~35 ГБ, `check` + `gates` —
+пик ~43 ГБ, страж снимает `incremental` `debug` перед поздними воротами).
 
 ## Размер файлов / File size
 Owner's standing rule (2026-10-02): **no `.rs` file over 1000 lines**,

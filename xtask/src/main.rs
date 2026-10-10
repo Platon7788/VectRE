@@ -21,6 +21,7 @@ mod msvc;
 mod outdated;
 mod size_guard;
 mod split_verify;
+mod test_targets;
 mod traps;
 
 use std::process::Command;
