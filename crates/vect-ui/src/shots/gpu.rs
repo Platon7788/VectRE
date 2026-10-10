@@ -180,7 +180,7 @@ impl Offscreen {
         buffer.unmap();
         // Окно непрозрачно (`with_transparent(false)`): альфу поверхности
         // композитор не читает — в снимке её тоже нет.
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = u8::MAX;
         }
         Ok(pixels)
@@ -218,7 +218,7 @@ pub(crate) fn crop_2x(size: [u32; 2], rgba: &[u8], crop: [u32; 2]) -> ([u32; 2],
     for y in 0..h {
         let row = &rgba[y * stride * 4..(y * stride + w) * 4];
         let mut wide = Vec::with_capacity(w * 8);
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             wide.extend_from_slice(px);
             wide.extend_from_slice(px);
         }
