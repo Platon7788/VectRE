@@ -112,8 +112,7 @@ fn parse(text: &str, key: &str) -> Option<String> {
             let (k, v) = l.split_once('=')?;
             (k.trim() == key).then(|| v.trim().to_owned())
         })
-        .filter(|v| !v.is_empty())
-        .last()
+        .rfind(|v| !v.is_empty())
 }
 
 /// Текст файла с ключом `key = value` (или без него, `None`).

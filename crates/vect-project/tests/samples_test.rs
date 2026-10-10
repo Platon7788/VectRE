@@ -140,7 +140,7 @@ fn kill_child_writer() {
     let image = vect_project::prepare_image(&img, None).unwrap();
     let p = samples::ensure(Path::new(&store), &image).unwrap();
     let id = p.sample_image_id().unwrap();
-    for i in 0u64.. {
+    for i in 0..u64::MAX {
         if i % 2 == 0 {
             p.rename_function(id, 0x1000 + i, &format!("fn_{i}")).unwrap();
         } else {
