@@ -29,8 +29,11 @@ pub struct FunctionIndex {
 /// Версия штампа индекса. 2 — размер/mtime/seed'ы сняты при анализе
 /// ([`IndexSource`]), не при сохранении; записи версии 1 (штамп времени
 /// сохранения) устарели все: файл, пересобранный при открытой вкладке,
-/// получал новый размер/mtime рядом со старым списком.
-const STAMP_VERSION: u32 = 2;
+/// получал новый размер/mtime рядом со старым списком. 3 — в штампе версия
+/// анализатора (F10, SCR-1): индекс, посчитанный другим алгоритмом
+/// обнаружения при тех же байтах, устарел; записи версии 2 (без поля)
+/// устарели все — каким алгоритмом они посчитаны, неизвестно.
+const STAMP_VERSION: u32 = 3;
 
 /// Из чего посчитан сохранённый [`FunctionIndex`]: sha256 образа (из
 /// `images`), размер и mtime файла **на момент анализа**, хеш
@@ -54,6 +57,11 @@ struct IndexStamp {
     /// файл мог быть пересобран до анализа и возвращён после.
     #[serde(default)]
     content_verified: bool,
+    /// Версия обнаружения VectRE, посчитавшего индекс
+    /// (`vect_analysis::DISCOVERY_ANALYZER`, F10). Другая у читающего —
+    /// индекс устарел.
+    #[serde(default)]
+    analyzer: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,15 +79,22 @@ pub struct IndexSource {
     file: FileMeta,
     seeds: String,
     content: Option<[u8; 32]>,
+    analyzer: String,
 }
 
 impl IndexSource {
-    /// Отпечаток файла `path` и seed'ов, с которыми его будут анализировать.
+    /// Отпечаток файла `path` и seed'ов, с которыми его будут анализировать
+    /// обнаружением версии `analyzer` (`vect_analysis::DISCOVERY_ANALYZER`).
     ///
     /// # Errors
     /// `stat` файла не удался.
-    pub fn capture(path: &Path, seeds: &[u64]) -> std::io::Result<Self> {
-        Ok(Self { file: FileMeta::of(path)?, seeds: seeds_hash(seeds), content: None })
+    pub fn capture(path: &Path, seeds: &[u64], analyzer: &str) -> std::io::Result<Self> {
+        Ok(Self {
+            file: FileMeta::of(path)?,
+            seeds: seeds_hash(seeds),
+            content: None,
+            analyzer: analyzer.to_owned(),
+        })
     }
 
     /// Вызывающий ручается: байты с отпечатком [`Self::file`] хешируются в
@@ -120,6 +135,7 @@ impl Project {
             file_id: source.file.id,
             seeds: source.seeds.clone(),
             content_verified: source.content == Some(rec.sha256),
+            analyzer: source.analyzer.clone(),
         };
         let json = serde_json::to_string(&StampedIndex { stamp, index: index.clone() })
             .map_err(|e| Error::NotAVectre(format!("function_index encode: {e}")))?;
@@ -135,14 +151,19 @@ impl Project {
     /// Прочитать индекс функций; `Ok(None)`, если его не сохраняли или он
     /// устарел: образ удалён, sha256 образа другой, файл на диске изменился
     /// (размер/mtime другие и хеш не сошёлся), seed'ы пользователя другие,
-    /// запись старого формата без штампа.
+    /// индекс посчитан другой версией обнаружения (`analyzer` — версия
+    /// читающего, F10), запись старого формата без штампа.
     ///
     /// Сочетание [`Self::function_index_candidate`] →
     /// [`IndexCandidate::check_file`] → [`Self::confirm_function_index`] под
     /// одним открытием: хеш файла (если размер/mtime сдвинулись) — под
     /// замком. Делящие файл с другими зовут эти три шага сами.
-    pub fn function_index(&self, image_id: u64) -> Result<Option<FunctionIndex>, Error> {
-        let Some(candidate) = self.function_index_candidate(image_id)? else {
+    pub fn function_index(
+        &self,
+        image_id: u64,
+        analyzer: &str,
+    ) -> Result<Option<FunctionIndex>, Error> {
+        let Some(candidate) = self.function_index_candidate(image_id, analyzer)? else {
             return Ok(None);
         };
         match candidate.check_file() {
@@ -152,8 +173,13 @@ impl Project {
     }
 
     /// Шаг 1 (под замком, дёшево): сохранённый индекс, чей штамп сходится
-    /// с записью образа и текущими seed'ами. Файл образа не читается.
-    pub fn function_index_candidate(&self, image_id: u64) -> Result<Option<IndexCandidate>, Error> {
+    /// с записью образа, текущими seed'ами и версией обнаружения
+    /// `analyzer`. Файл образа не читается.
+    pub fn function_index_candidate(
+        &self,
+        image_id: u64,
+        analyzer: &str,
+    ) -> Result<Option<IndexCandidate>, Error> {
         let Some(raw) = self.function_index_raw(image_id)? else {
             return Ok(None);
         };
@@ -162,7 +188,7 @@ impl Project {
         let Ok(stamped) = serde_json::from_str::<StampedIndex>(&raw) else {
             return Ok(None);
         };
-        if stamped.stamp.v != STAMP_VERSION {
+        if stamped.stamp.v != STAMP_VERSION || stamped.stamp.analyzer != analyzer {
             return Ok(None);
         }
         let Some(rec) = self.image(image_id)? else {

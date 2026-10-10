@@ -206,7 +206,7 @@ fn a_cached_function_index_still_opens_the_image_at_the_worker() {
             ],
             facts: vect_db::discovery_facts(&db, img),
         },
-        &vect_project::IndexSource::capture(&path, &[]).expect("stat"),
+        &vect_project::IndexSource::capture(&path, &[], vect_db::DISCOVERY_ANALYZER).expect("stat"),
     )
     .expect("save index");
     drop(p);
@@ -259,9 +259,11 @@ fn a_cached_function_index_still_opens_the_image_at_the_worker() {
     // том же файле; запись до P7.4 — пустой) не отдаётся — полное
     // обнаружение.
     let p = vect_project::Project::open(&project).expect("reopen project");
-    let mut stale = p.function_index(image_id).expect("read").expect("saved");
+    let mut stale =
+        p.function_index(image_id, vect_db::DISCOVERY_ANALYZER).expect("read").expect("saved");
     stale.facts = "discovery-facts/1:older-rdex".into();
-    let source = vect_project::IndexSource::capture(&path, &[]).expect("stat");
+    let source =
+        vect_project::IndexSource::capture(&path, &[], vect_db::DISCOVERY_ANALYZER).expect("stat");
     p.set_function_index(image_id, &stale, &source).expect("save stale index");
     drop(p);
     let worker = Worker::spawn(|| {});

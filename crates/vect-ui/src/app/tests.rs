@@ -154,8 +154,12 @@ fn app_with_project_image() -> App {
         entry: None,
         dump_meta: None,
         facts: "discovery-facts/1:test".into(),
-        source: vect_project::IndexSource::capture(&std::env::current_exe().expect("exe"), &[])
-            .ok(),
+        source: vect_project::IndexSource::capture(
+            &std::env::current_exe().expect("exe"),
+            &[],
+            vect_db::DISCOVERY_ANALYZER,
+        )
+        .ok(),
         image: None,
         key: None,
     });

@@ -141,7 +141,9 @@ pub(super) fn handle_job(
             // RV-D 16: из чего посчитан список — снимается до чтения образа:
             // файл, пересобранный во время или после анализа, с этим
             // отпечатком уже не совпадёт, и сохранённый индекс устареет.
-            let source = vect_project::IndexSource::capture(&path, &user_seeds).ok();
+            let source =
+                vect_project::IndexSource::capture(&path, &user_seeds, vect_db::DISCOVERY_ANALYZER)
+                    .ok();
             // MG-3: ключ `imgN` агента — здесь, не на UI-потоке.
             let key = vect_project::canonical_path(&path).ok();
             let slot_refused = std::cell::Cell::new(false);

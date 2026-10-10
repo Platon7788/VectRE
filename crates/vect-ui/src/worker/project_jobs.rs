@@ -24,12 +24,11 @@ pub(super) fn try_load_function_index(
 ) -> Result<Option<vect_project::FunctionIndex>, String> {
     // RV-D 15: хеш образа (если размер/mtime сдвинулись) — на этом потоке,
     // без открытого проекта: писатель UI и MCP в это время пишут.
-    let out =
-        io.read(project, move |p| p.function_index_candidate(image_id)).and_then(|candidate| {
-            match candidate.and_then(vect_project::IndexCandidate::check_file) {
-                Some(checked) => io.read(project, move |p| p.confirm_function_index(checked)),
-                None => Ok(None),
-            }
+    let out = io
+        .read(project, move |p| p.function_index_candidate(image_id, vect_db::DISCOVERY_ANALYZER))
+        .and_then(|candidate| match candidate.and_then(vect_project::IndexCandidate::check_file) {
+            Some(checked) => io.read(project, move |p| p.confirm_function_index(checked)),
+            None => Ok(None),
         });
     if let Err(err) = &out {
         tracing::warn!(image_id, %err, "function index not read — full discovery");

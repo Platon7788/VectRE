@@ -206,8 +206,12 @@ fn background_light_snapshots_go_after_the_foreground_ones() {
             rows: vec![],
             facts: String::new(),
         },
-        source: vect_project::IndexSource::capture(&std::env::current_exe().expect("exe"), &[])
-            .expect("stat"),
+        source: vect_project::IndexSource::capture(
+            &std::env::current_exe().expect("exe"),
+            &[],
+            vect_db::DISCOVERY_ANALYZER,
+        )
+        .expect("stat"),
     });
     inbox.push(full_snapshot(0x30, 7));
     let mut q = inbox.q.lock().expect("inbox");

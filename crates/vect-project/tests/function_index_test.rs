@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use vect_project::{FunctionIndex, FunctionIndexRow, IndexSource, Project};
 
+/// Версия обнаружения в штампе индекса (F10).
+const A: &str = "discovery-test";
+
 fn tmp(name: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -56,9 +59,9 @@ fn function_index_round_trips() {
     drop(project);
 
     let project = Project::open(&path).unwrap();
-    let got = project.function_index(id).unwrap().expect("cached");
+    let got = project.function_index(id, A).unwrap().expect("cached");
     assert_eq!(got, index);
-    assert!(project.function_index(99).unwrap().is_none());
+    assert!(project.function_index(99, A).unwrap().is_none());
 }
 
 #[test]
@@ -66,7 +69,7 @@ fn empty_project_has_no_function_index() {
     let path = tmp("empty.vectre");
     let _g = Guard(vec![path.clone()]);
     let project = Project::create(&path).unwrap();
-    assert!(project.function_index(1).unwrap().is_none());
+    assert!(project.function_index(1, A).unwrap().is_none());
 }
 
 #[test]
@@ -86,16 +89,16 @@ fn a_user_seed_invalidates_the_index_and_undo_does_not_resurrect_it() {
     let project = Project::create(&path).unwrap();
     let id = project.add_image(&img, None).unwrap();
     project.set_function_index(id, &sample_index(), &source(&img, &[])).unwrap();
-    assert!(project.function_index(id).unwrap().is_some());
+    assert!(project.function_index(id, A).unwrap().is_some());
 
     project.add_user_function(id, 0x3000).unwrap();
-    assert!(project.function_index(id).unwrap().is_none(), "seed added → stale");
+    assert!(project.function_index(id, A).unwrap().is_none(), "seed added → stale");
 
     // Индекс, посчитанный уже с seed'ом, живёт, пока seed'ы те же.
     project.set_function_index(id, &sample_index(), &source(&img, &[0x3000])).unwrap();
-    assert!(project.function_index(id).unwrap().is_some());
+    assert!(project.function_index(id, A).unwrap().is_some());
     project.undo().unwrap();
-    assert!(project.function_index(id).unwrap().is_none(), "undo removed the seed → stale");
+    assert!(project.function_index(id, A).unwrap().is_none(), "undo removed the seed → stale");
 }
 
 #[test]
@@ -110,7 +113,7 @@ fn a_changed_file_on_disk_invalidates_the_index() {
 
     // Другие байты и другой размер.
     write_mdmp(&img, b"\x01\x02\x03");
-    assert!(project.function_index(id).unwrap().is_none());
+    assert!(project.function_index(id, A).unwrap().is_none());
 }
 
 #[test]
@@ -125,7 +128,7 @@ fn same_bytes_with_a_new_mtime_keep_the_index() {
 
     std::thread::sleep(std::time::Duration::from_millis(20));
     write_mdmp(&img, b"\0\0");
-    assert_eq!(project.function_index(id).unwrap(), Some(sample_index()));
+    assert_eq!(project.function_index(id, A).unwrap(), Some(sample_index()));
 }
 
 #[test]
@@ -140,13 +143,13 @@ fn a_removed_image_takes_its_index_along() {
     project.remove_image(id).unwrap();
     let again = project.add_image(&img, None).unwrap();
     assert_ne!(again, id, "ids are never reused");
-    assert!(project.function_index(id).unwrap().is_none());
-    assert!(project.function_index(again).unwrap().is_none());
+    assert!(project.function_index(id, A).unwrap().is_none());
+    assert!(project.function_index(again, A).unwrap().is_none());
 }
 
 /// Отпечаток файла «при анализе», без проверки содержимого.
 fn source(path: &Path, seeds: &[u64]) -> IndexSource {
-    IndexSource::capture(path, seeds).unwrap()
+    IndexSource::capture(path, seeds, A).unwrap()
 }
 
 /// Отпечаток, чьё содержимое проверено хешем (как делает UI после сверки
@@ -171,7 +174,7 @@ fn a_sample_rebuilt_after_analysis_does_not_serve_the_old_index() {
     std::thread::sleep(std::time::Duration::from_millis(20));
     write_mdmp(&img, b"\x01\x02\x03");
     project.set_function_index(id, &sample_index(), &at_analysis).unwrap();
-    assert!(project.function_index(id).unwrap().is_none(), "rebuilt sample → stale index");
+    assert!(project.function_index(id, A).unwrap().is_none(), "rebuilt sample → stale index");
 }
 
 /// Размер/mtime сдвинулись, а содержимое анализа не проверено: файл мог
@@ -185,10 +188,10 @@ fn a_moved_mtime_without_verified_content_is_stale() {
     let project = Project::create(&path).unwrap();
     let id = project.add_image(&img, None).unwrap();
     project.set_function_index(id, &sample_index(), &source(&img, &[])).unwrap();
-    assert!(project.function_index(id).unwrap().is_some());
+    assert!(project.function_index(id, A).unwrap().is_some());
     std::thread::sleep(std::time::Duration::from_millis(20));
     write_mdmp(&img, b"\0\0");
-    assert!(project.function_index(id).unwrap().is_none());
+    assert!(project.function_index(id, A).unwrap().is_none());
 }
 
 /// RV-D 15: хеш файла — без открытого проекта. Кандидат берётся под
@@ -208,7 +211,7 @@ fn the_file_is_checked_with_the_project_released() {
     };
     std::thread::sleep(std::time::Duration::from_millis(20));
     write_mdmp(&img, b"\0\0"); // тот же байт в байт, новый mtime — нужен хеш
-    let candidate = Project::open_read(&path).unwrap().function_index_candidate(id).unwrap();
+    let candidate = Project::open_read(&path).unwrap().function_index_candidate(id, A).unwrap();
     let candidate = candidate.expect("stamp matches the record and seeds");
     // Проект отпущен: другой писатель открывает его, пока идёт хеш.
     let other = Project::open(&path).expect("the project is not held during the hash");
@@ -252,7 +255,7 @@ fn an_index_stamped_at_save_time_by_an_older_build_is_stale() {
         txn.open_table(FUNCTION_INDEX).unwrap().insert(id, json.as_str()).unwrap();
         txn.commit().unwrap();
     }
-    assert!(Project::open(&path).unwrap().function_index(id).unwrap().is_none());
+    assert!(Project::open(&path).unwrap().function_index(id, A).unwrap().is_none());
 }
 
 /// Файл `with` того же размера ставится на место `img` переименованием, и
@@ -279,10 +282,10 @@ fn a_replacement_by_rename_with_the_same_size_and_mtime_is_stale() {
     let project = Project::create(&path).unwrap();
     let id = project.add_image(&img, None).unwrap();
     project.set_function_index(id, &sample_index(), &source(&img, &[])).unwrap();
-    assert!(project.function_index(id).unwrap().is_some());
+    assert!(project.function_index(id, A).unwrap().is_some());
 
     replace_keeping_size_and_mtime(&img, &other, b"\x01\x02");
-    assert!(project.function_index(id).unwrap().is_none(), "another file → stale index");
+    assert!(project.function_index(id, A).unwrap().is_none(), "another file → stale index");
 }
 
 /// Замена теми же байтами при проверенном содержимом: файл другой, хеш тот
@@ -299,7 +302,7 @@ fn a_replacement_with_the_same_verified_bytes_keeps_the_index() {
     project.set_function_index(id, &sample_index(), &verified(&img)).unwrap();
 
     replace_keeping_size_and_mtime(&img, &other, b"\0\0");
-    assert_eq!(project.function_index(id).unwrap(), Some(sample_index()));
+    assert_eq!(project.function_index(id, A).unwrap(), Some(sample_index()));
 }
 
 /// Штамп версии 2 без идентичности файла (записан до HASH-1): тот же файл
@@ -335,5 +338,22 @@ fn a_stamp_without_a_file_id_still_serves_the_same_file() {
         txn.open_table(FUNCTION_INDEX).unwrap().insert(id, old.as_str()).unwrap();
         txn.commit().unwrap();
     }
-    assert_eq!(Project::open(&path).unwrap().function_index(id).unwrap(), Some(sample_index()));
+    assert_eq!(Project::open(&path).unwrap().function_index(id, A).unwrap(), Some(sample_index()));
+}
+
+/// F10: индекс, посчитанный другой версией обнаружения при тех же байтах и
+/// seed'ах, устарел — иначе смена алгоритма discovery принимала бы старый
+/// список функций.
+#[test]
+fn an_index_of_another_analyzer_is_stale() {
+    let path = tmp("analyzer.vectre");
+    let img = tmp("analyzer.dmp");
+    let _g = Guard(vec![path.clone(), img.clone()]);
+    write_mdmp(&img, b"\0\0");
+    let project = Project::create(&path).unwrap();
+    let id = project.add_image(&img, None).unwrap();
+    project.set_function_index(id, &sample_index(), &source(&img, &[])).unwrap();
+    assert!(project.function_index(id, A).unwrap().is_some());
+    assert!(project.function_index(id, "discovery-next").unwrap().is_none());
+    assert!(project.function_index_candidate(id, "").unwrap().is_none());
 }

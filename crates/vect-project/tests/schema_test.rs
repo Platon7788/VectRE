@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use redb::{Database, ReadableDatabase, TableDefinition};
 use vect_project::{Error, Project};
 
+/// Версия обнаружения в штампе индекса (F10).
+const A: &str = "discovery-test";
+
 fn tmp(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -155,7 +158,7 @@ fn schema3_migrates_purging_orphans_and_seeding_the_id_counter() {
     assert!(project.user_functions().unwrap().is_empty());
     assert_eq!(project.names_of_image(1).unwrap().len(), 1);
     // Unstamped schema-3 index is not trusted.
-    assert!(project.function_index(1).unwrap().is_none());
+    assert!(project.function_index(1, A).unwrap().is_none());
     let id = project.add_image(&img, None).unwrap();
     assert_eq!(id, 2);
     assert!(project.comments_of_image(id).unwrap().is_empty());
@@ -305,7 +308,7 @@ fn a_read_only_open_of_schema3_leaves_the_file_untouched() {
         assert!(project.names_of_image(2).unwrap().is_empty());
         assert_eq!(project.name_of(2, 0x10).unwrap(), None);
         assert_eq!(project.name_of(1, 0x10).unwrap().as_deref(), Some("live_name"));
-        assert!(project.function_index(1).unwrap().is_none(), "unstamped");
+        assert!(project.function_index(1, A).unwrap().is_none(), "unstamped");
         // Второй читатель рядом — общий замок.
         let peer = Project::open_read(&path).unwrap();
         assert_eq!(peer.images().unwrap().len(), 1);
