@@ -195,10 +195,13 @@ fn vectre_bin() -> &'static PathBuf {
         let ours = PathBuf::from(env!("CARGO_BIN_EXE_vectre-mcp"));
         let dir = ours.parent().expect("a binary lives in a directory");
         let mut build = std::process::Command::new(env!("CARGO"));
-        build.args(["build", "-p", "vect-cli", "--bin", "vectre", "--quiet"]);
-        if dir.file_name().is_some_and(|d| d == "release") {
-            build.arg("--release");
-        }
+        build.args(["build", "--workspace", "--bin", "vectre", "--quiet"]);
+        // Тем же профилем и выбором пакетов, что и `cargo xtask check|gates`
+        // (TGT-1): `release` у ворот, иначе `test` — у него своя отладочная
+        // информация, `dev` собрал бы в том же `target/debug` второй граф, с
+        // полной; `-p vect-cli` — третий, со своим набором фич.
+        let release = dir.file_name().is_some_and(|d| d == "release");
+        build.args(["--profile", if release { "release" } else { "test" }]);
         let status = build.status().expect("cargo runs");
         assert!(status.success(), "building vectre");
         let bin = dir.join(format!("vectre{}", std::env::consts::EXE_SUFFIX));
