@@ -23,10 +23,8 @@
 
 use super::*;
 
-/// Каталог хранилищ образцов под каталогом артефактов.
-pub const SAMPLES_DIR: &str = "samples";
-
-/// Путь хранилища образца с sha256 `sha256` в каталоге `samples_dir`:
+/// Путь хранилища образца с sha256 `sha256` в каталоге `samples_dir`
+/// (`vect_perf::locations::samples_dir` — один на все хосты):
 /// `<samples_dir>/<sha256[0..2]>/<sha256>.vectre` (подкаталог по первому
 /// байту — не тысячи файлов в одном каталоге).
 #[must_use]
@@ -59,15 +57,23 @@ impl Knowledge {
 /// # Errors
 /// Ввод-вывод, замок, чужой файл.
 pub fn ensure(path: &Path, image: &PreparedImage) -> Result<Project, Error> {
-    if !path.is_file() {
-        create_atomically(path, image)?;
-    }
+    create(path, image)?;
     let project = Project::open(path)?;
     project.check_sample(&image.sha256())?;
     Ok(project)
 }
 
-fn create_atomically(path: &Path, image: &PreparedImage) -> Result<(), Error> {
+/// Создать хранилище образца `image` по пути `path`, если его нет
+/// (атомарно, см. модуль); есть — ничего. Кто держит файл открытым с
+/// терпением к чужому замку (писатель GUI), открывает его сам и сверяет
+/// образец ([`Project::check_sample`]).
+///
+/// # Errors
+/// Ввод-вывод, ошибка сборки файла.
+pub fn create(path: &Path, image: &PreparedImage) -> Result<(), Error> {
+    if path.is_file() {
+        return Ok(());
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(Error::Io)?;
     }
@@ -130,8 +136,12 @@ impl Project {
         }
     }
 
-    /// Хранилище — того образца, чей sha256 `sha256`.
-    fn check_sample(&self, sha256: &[u8; 32]) -> Result<(), Error> {
+    /// Хранилище — того образца, чей sha256 `sha256`; иначе
+    /// [`Error::NotAVectre`].
+    ///
+    /// # Errors
+    /// Ошибка чтения, не одна запись `images`, другой образец.
+    pub fn check_sample(&self, sha256: &[u8; 32]) -> Result<(), Error> {
         let id = self.sample_image_id()?;
         match self.image(id)? {
             Some(rec) if rec.sha256 == *sha256 => Ok(()),

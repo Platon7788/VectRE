@@ -68,6 +68,7 @@ pub(super) fn handle_job(
         | Job::PeekProjectImages { .. }
         | Job::ProjectFile { .. }
         | Job::RenameFunction { .. }
+        | Job::SampleStore { .. }
         | Job::SetComment { .. }
         | Job::ReadOwners { .. }
         | Job::UndoOrigin { .. }

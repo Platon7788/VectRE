@@ -369,6 +369,12 @@ impl Project {
         Ok(Self { db: Db::Read(db), dir: project_dir(path), schema, migration: None })
     }
 
+    /// Схема файла как открыт (у открытого на запись — всегда текущая).
+    #[must_use]
+    pub fn schema_version(&self) -> u64 {
+        self.schema
+    }
+
     /// Миграция, сделанная этим открытием (схема до неё и копия файла).
     #[must_use]
     pub fn migration(&self) -> Option<&Migration> {

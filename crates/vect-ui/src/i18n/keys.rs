@@ -181,7 +181,14 @@ keys! {
     SettingsProjectsDirHint =>
         ("Пусто — Documents/VectRE/Projects", "Empty — Documents/VectRE/Projects"),
     SettingsArtifactsDirHint =>
-        ("Пусто — LocalAppData/VectRE/scratch", "Empty — LocalAppData/VectRE/scratch"),
+        (
+            "Пусто — LocalAppData/VectRE/scratch. Общий с vectre-mcp и vectre \
+             (LocalAppData/VectRE/locations.txt); сохранённый анализ образцов без \
+             проекта — в samples\\ под ним",
+            "Empty — LocalAppData/VectRE/scratch. Shared with vectre-mcp and vectre \
+             (LocalAppData/VectRE/locations.txt); saved analysis of samples without \
+             a project lives in samples\\ under it",
+        ),
     ProjectTitle => ("Проект", "Project"),
     ProjectRecent => ("Недавние", "Recent"),
     SettingsBrowse => ("Обзор…", "Browse…"),
@@ -677,6 +684,10 @@ keys! {
     StatusRenameSessionOnly => (
         "Имя действует до закрытия: образ не в проекте",
         "Name lives until close: the sample is not in a project",
+    ),
+    SampleStoreFailed => (
+        "Сохранённый анализ образца недоступен — правки только до закрытия: {err}",
+        "The saved analysis of this sample is unavailable — edits last until close: {err}",
     ),
     RenameTitle => ("Имя функции", "Function name"),
     RenameHint => ("F2 / двойной клик — переименовать", "F2 / double-click — rename"),
