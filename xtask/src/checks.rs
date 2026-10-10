@@ -233,6 +233,8 @@ const CHECK: &[Step] = &[
             "vect-cli",
             "--bins",
             "--test",
+            "app_dir_test",
+            "--test",
             "census_test",
             "--test",
             "decomp_cli_test",
@@ -666,12 +668,7 @@ fn run(what: &str, steps: &[Step], filter: &[String]) -> anyhow::Result<()> {
     // разработчика сильнее.
     let strict = std::env::var(STRICT_ENV).unwrap_or_else(|_| "1".into());
     println!("{STRICT_ENV}={strict}");
-    // APPDIR-1: тест, забывший свой `VECTRE_APP_DIR`, не тронет крошки владельца.
-    let given = std::env::var_os("VECTRE_APP_DIR").filter(|d| !d.is_empty());
-    let app_dir = given.clone().map_or_else(
-        || std::env::temp_dir().join(format!("vectre-xtask-app-{}", std::process::id())),
-        std::path::PathBuf::from,
-    );
+    let app_dir = crate::app_dir::RunAppDir::new(); // APPDIR-1, см. `app_dir.rs`
     let root = repo_root();
     // Страж диска (RV-F1): перед каждым шагом — ниже порога чистит свой
     // `target`, ниже минимума останавливает прогон (см. `disk.rs`).
@@ -694,7 +691,7 @@ fn run(what: &str, steps: &[Step], filter: &[String]) -> anyhow::Result<()> {
         let ok = Command::new(&cargo)
             .current_dir(&root)
             .env(STRICT_ENV, &strict)
-            .env("VECTRE_APP_DIR", &app_dir)
+            .env(crate::app_dir::ENV, app_dir.path())
             .envs(s.env.iter().copied())
             .args(s.args)
             .status()
@@ -711,7 +708,6 @@ fn run(what: &str, steps: &[Step], filter: &[String]) -> anyhow::Result<()> {
         rows.push((s.name, outcome, started.elapsed()));
     }
 
-    let _ = given.is_none().then(|| std::fs::remove_dir_all(&app_dir));
     let failed = report(what, &rows);
     if failed > 0 {
         bail!("{failed} {what} step(s) failed");
