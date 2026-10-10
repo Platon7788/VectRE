@@ -16,11 +16,25 @@
 //!   ([`CAP_ENV`], 40 ГБ; `0` — без предела), чистятся вытесненные юниты
 //!   `deps`, пока он не станет не больше предела (EXT-1: `target` дорастал
 //!   до 50–70 ГБ и тогда, когда на томе ещё было место, — и отнимал его у
-//!   соседних репозиториев). `incremental` предел не трогает: это живой кэш
-//!   (старые сессии rustc убирает сам), а не рост, — после чистой сборки
-//!   `debug` всех целей он 7,8 ГБ из 39, и снос на каждом шаге пересобирал
-//!   бы его каждый раз. Если и без вытесненного `target` больше предела —
-//!   это живые артефакты: страж говорит об этом и идёт дальше.
+//!   соседних репозиториев). `incremental` на этой ступени не трогается: это
+//!   живой кэш (старые сессии rustc убирает сам), а не рост, и снос на
+//!   каждом шаге пересобирал бы его каждый раз;
+//! - если и без вытесненного `target` больше предела — вторая ступень
+//!   (TGT-1): `incremental` всех свободных профилей (перед воротами это
+//!   кэш `debug`, ~10 ГБ); не хватило и её — отказ перед шагом с разбивкой
+//!   по профилям: остались живые артефакты, и `cargo clean` (или больший
+//!   [`CAP_ENV`]) решает человек. Раньше страж в этом месте предупреждал и
+//!   шёл дальше — `target` дорастал до 85 ГБ.
+//!
+//! Предел держится не чисткой, а размером живого набора (TGT-1, замер
+//! 2026-10-10): `cargo xtask check` + `gates` с чистого `target` — ~68 ГБ
+//! → см. `AGENTS.md` «Диски». Две причины были структурными: полная
+//! отладочная информация всего графа в PDB каждого из ~240 тестовых exe
+//! (профиль `test` теперь только с таблицами строк, `Cargo.toml`) и свой
+//! набор фич у каждого `-p`-шага (шаги `check`/`gates` теперь все
+//! `--workspace`, `checks.rs`). Размер `target` страж считает по файлам —
+//! поднятые в корень профиля бинарники (жёсткие ссылки на `deps`) входят
+//! дважды, оценка с запасом.
 //!
 //! Чего страж не трогает никогда: ничего вне `<repo>/target` (другой
 //! `CARGO_TARGET_DIR` — только проверка порогов, без чистки), каталоги
@@ -566,11 +580,7 @@ impl Guard {
             if let (Some(size), Some(cap)) = (size, self.cap)
                 && size.saturating_sub(s.bytes()) > cap
             {
-                println!(
-                    "disk guard: no more eligible artifacts can be removed from {} above the cap — \
-                     executable units and current artifacts stay; full cleanup requires idle cargo",
-                    self.target.display()
-                );
+                self.over_cap_after_sweep(cap)?;
             }
         } else {
             println!(
@@ -586,15 +596,45 @@ impl Guard {
         Ok(())
     }
 
-    fn refusal(&self, vol: &str, free: u64) -> String {
-        let mut msg = format!(
-            "disk guard: only {} free on {vol}, below the hard minimum {} ({HARD_ENV}).\n\
-             {} occupies {}:",
-            gb(free),
-            gb(self.hard),
-            self.target.display(),
-            gb(tree_size(&self.target))
+    /// TGT-1: вытесненное убрано, а `target` всё ещё больше предела — вторая
+    /// ступень: `incremental` всех свободных профилей (кэш: стоит только
+    /// времени следующей сборки тронутых крейтов). Не хватило и её — отказ
+    /// перед шагом: остались живые артефакты (текущие юниты, исполняемые
+    /// моложе окна, профили, занятые другим `cargo`), а их страж не трогает.
+    fn over_cap_after_sweep(&self, cap: u64) -> anyhow::Result<()> {
+        let s = sweep(&self.target, true, |_| true);
+        let size = tree_size(&self.target);
+        println!(
+            "disk guard: still above the cap — removed incremental caches of idle profiles \
+             ({} entries, {}); target ~{}",
+            s.removed.len(),
+            gb(s.bytes()),
+            gb(size)
         );
+        if size <= cap {
+            return Ok(());
+        }
+        let mut msg = format!(
+            "disk guard: {} occupies {} even without superseded units and incremental \
+             caches — above the cap {} ({CAP_ENV}):{}",
+            self.target.display(),
+            gb(size),
+            gb(cap),
+            self.breakdown()
+        );
+        for b in &s.busy {
+            msg += &format!("\n  {} is in use by another cargo — left alone", b.display());
+        }
+        msg += &format!(
+            "\nWhat is left is live: run `cargo clean` (or `cargo clean --profile <p>`) \
+             when no cargo uses this target, or raise {CAP_ENV} (`0` — no cap)."
+        );
+        bail!(msg)
+    }
+
+    /// `deps`/`incremental`/`build` каждого профиля — для отказов.
+    fn breakdown(&self) -> String {
+        let mut msg = String::new();
         for p in profile_dirs(&self.target) {
             for sub in ["deps", "incremental", "build"] {
                 let size = tree_size(&p.join(sub));
@@ -603,6 +643,19 @@ impl Guard {
                 }
             }
         }
+        msg
+    }
+
+    fn refusal(&self, vol: &str, free: u64) -> String {
+        let mut msg = format!(
+            "disk guard: only {} free on {vol}, below the hard minimum {} ({HARD_ENV}).\n\
+             {} occupies {}:{}",
+            gb(free),
+            gb(self.hard),
+            self.target.display(),
+            gb(tree_size(&self.target)),
+            self.breakdown()
+        );
         msg += "\nThe rest of the volume is outside VectRE — free space there (other \
                  repos' target/ dirs, temp) or run `cargo clean` here; the guard never \
                  deletes outside this repo's target/.";

@@ -270,3 +270,34 @@ fn cargo_test_can_queue_old_executables_after_releasing_the_build_lock() {
     assert_eq!(resolved_base.join("target"), target);
     fs::remove_dir_all(resolved_base).unwrap();
 }
+
+/// TGT-1: вытесненного нет, а `target` больше предела — страж убирает
+/// `incremental` свободных профилей; если и без него больше — отказ перед
+/// шагом с разбивкой, а не предупреждение. Живые `deps` не трогаются.
+#[test]
+fn above_the_cap_without_superseded_units_drops_incremental_then_refuses() {
+    let base = std::env::temp_dir().join(format!("xtask-disk-cap-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let target = base.join("target");
+    let deps = target.join("debug").join("deps");
+    let inc = target.join("debug").join("incremental").join("vect_db-x").join("s-1");
+    fs::create_dir_all(&deps).unwrap();
+    fs::create_dir_all(&inc).unwrap();
+    fs::write(inc.join("dep-graph.bin"), [0u8; 1000]).unwrap();
+    fs::write(deps.join("liba-0000000000000001.rlib"), [0u8; 100]).unwrap();
+    let target = fs::canonicalize(&target).unwrap();
+    let guard =
+        |cap: u64| Guard { target: target.clone(), own: true, soft: 0, hard: 0, cap: Some(cap) };
+
+    // Без `incremental` — в пределе: шаг идёт дальше.
+    guard(500).over_cap_after_sweep(500).unwrap();
+    assert!(!target.join("debug").join("incremental").join("vect_db-x").exists());
+    assert!(deps.join("liba-0000000000000001.rlib").is_file());
+
+    // Живые артефакты сами больше предела — отказ с разбивкой.
+    let err = guard(50).over_cap_after_sweep(50).unwrap_err().to_string();
+    assert!(err.contains("even without superseded units"), "{err}");
+    assert!(err.contains("deps"), "{err}");
+    assert!(deps.join("liba-0000000000000001.rlib").is_file(), "live units stay");
+    let _ = fs::remove_dir_all(&base);
+}
