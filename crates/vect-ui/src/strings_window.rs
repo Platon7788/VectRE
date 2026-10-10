@@ -83,7 +83,8 @@ const CANCEL_STRIDE: usize = 8192;
 
 pub(crate) const STRINGS_WINDOW: WindowSpec =
     WindowSpec::sized([140.0, 90.0], [900.0, 540.0], [480.0, 260.0], [1800.0, 1200.0])
-        .collapsible();
+        .collapsible()
+        .escape_closes();
 
 /// Для чего посчитан порядок показа. Строки и счёт ссылок сверяются по
 /// указателю `Arc` (сам `Arc` держится ключом — адрес не переиспользуется).
@@ -382,6 +383,7 @@ pub(crate) fn show(
         egui_material_icons::icons::ICON_ABC,
         &mut open,
         STRINGS_WINDOW,
+        fr.loc,
     )
     .show(ctx, |ui| action = body(ui, fr, win));
     if !open {

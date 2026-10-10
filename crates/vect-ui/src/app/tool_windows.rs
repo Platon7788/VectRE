@@ -32,38 +32,43 @@ const C_WINDOW: WindowSpec =
         .collapsible();
 const HEX_WINDOW: WindowSpec =
     WindowSpec::sized([100.0, 80.0], [640.0, 420.0], [360.0, 240.0], [1200.0, 800.0]);
+// Esc закрывает окна-справочники (перекрёстки, каталоги, поиск, строки,
+// диагностики): из них уходят, найдя нужное. Граф, C, hex, консоль и
+// отладка — рабочие окна рядом с листингом, их Esc не трогает; Esc
+// листинга в фокусе — его «назад» (крейт окна уступает `consume_key`).
 const XREFS_WINDOW: WindowSpec =
-    WindowSpec::sized([120.0, 100.0], [520.0, 360.0], [320.0, 220.0], [900.0, 700.0]);
+    WindowSpec::sized([120.0, 100.0], [520.0, 360.0], [320.0, 220.0], [900.0, 700.0])
+        .escape_closes();
 /// Debug context: exception + threads + handles + unloaded modules.
 /// Пошире, чем xrefs — таблица handles часто широкая (type_name +
-/// object_name); collapsible нет — окно закрывается тем же chip'ом.
+/// object_name); сворачивается до заголовка, как граф и C.
 const DEBUG_WINDOW: WindowSpec =
     WindowSpec::sized([180.0, 140.0], [720.0, 520.0], [420.0, 300.0], [1200.0, 900.0])
         .collapsible();
 /// Импорты / Экспорты: ровно 640 × 700 без ресайза — только свернуть до
 /// заголовка или закрыть, так просил владелец.
 const CATALOG_SIZE: [f32; 2] = [640.0, 700.0];
-const IMPORTS_WINDOW: WindowSpec = WindowSpec::fixed([80.0, 70.0], CATALOG_SIZE).collapsible();
-const EXPORTS_WINDOW: WindowSpec = WindowSpec::fixed([100.0, 90.0], CATALOG_SIZE).collapsible();
+const IMPORTS_WINDOW: WindowSpec =
+    WindowSpec::fixed([80.0, 70.0], CATALOG_SIZE).collapsible().escape_closes();
+const EXPORTS_WINDOW: WindowSpec =
+    WindowSpec::fixed([100.0, 90.0], CATALOG_SIZE).collapsible().escape_closes();
 const TYPES_WINDOW: WindowSpec =
-    WindowSpec::sized([90.0, 60.0], [920.0, 520.0], [480.0, 280.0], [1600.0, 1000.0]).collapsible();
+    WindowSpec::sized([90.0, 60.0], [920.0, 520.0], [480.0, 280.0], [1600.0, 1000.0])
+        .collapsible()
+        .escape_closes();
 const SEARCH_WINDOW: WindowSpec =
-    WindowSpec::sized([160.0, 120.0], [760.0, 480.0], [480.0, 300.0], [1400.0, 1000.0]);
+    WindowSpec::sized([160.0, 120.0], [760.0, 480.0], [480.0, 300.0], [1400.0, 1000.0])
+        .escape_closes();
 pub(super) const RENAME_WINDOW: WindowSpec = WindowSpec::fixed([320.0, 220.0], [380.0, 112.0]);
 
-/// «Настройки»: при первом открытии — по центру `viewport` (позиция
-/// нужна крейту только пока окно не показывали), размер — в пределах
+/// «Настройки»: при первом открытии — по центру области окон
+/// (`default_pos_centered` крейта), размер — в пределах
 /// `settings::view::{MIN_SIZE, MAX_SIZE}`.
-fn settings_window(viewport: egui::Rect) -> WindowSpec {
-    let size = settings::view::SIZE;
-    let centre = viewport.center();
-    WindowSpec::sized(
-        [centre.x - size[0] / 2.0, centre.y - size[1] / 2.0],
-        size,
-        settings::view::MIN_SIZE,
-        settings::view::MAX_SIZE,
-    )
-}
+pub(super) const SETTINGS_WINDOW: WindowSpec = WindowSpec::sized_centered(
+    settings::view::SIZE,
+    settings::view::MIN_SIZE,
+    settings::view::MAX_SIZE,
+);
 
 impl App {
     /// «Настройки» — инструментальное окно (`egui-window`), не модалка:
@@ -74,8 +79,8 @@ impl App {
             return;
         }
         let ctx = ui.ctx().clone();
-        let title = self.locale().t(Key::SettingsTitle);
-        let spec = settings_window(ctx.viewport_rect());
+        let locale = self.locale();
+        let title = locale.t(Key::SettingsTitle);
         let mut changed = false;
         let mut mcp = settings::view::McpPanel {
             status: self.agent.status(),
@@ -85,16 +90,23 @@ impl App {
             credentials: self.agent.credentials.clone(),
             discovery: self.agent.discovery.clone(),
         };
-        tool_window("vect_settings_window_v1", title, ICON_SETTINGS, &mut self.settings_open, spec)
-            .show(&ctx, |ui| {
-                changed = settings::view::show(
-                    ui,
-                    tokens,
-                    &mut self.settings,
-                    &mut self.settings_tab,
-                    &mut mcp,
-                );
-            });
+        tool_window(
+            "vect_settings_window_v1",
+            title,
+            ICON_SETTINGS,
+            &mut self.settings_open,
+            SETTINGS_WINDOW,
+            locale,
+        )
+        .show(&ctx, |ui| {
+            changed = settings::view::show(
+                ui,
+                tokens,
+                &mut self.settings,
+                &mut self.settings_tab,
+                &mut mcp,
+            );
+        });
         self.agent.show_token = mcp.show_token;
         self.agent.connect = mcp.connect;
         if mcp.restart {
@@ -143,6 +155,7 @@ impl App {
                 ICON_TERMINAL,
                 &mut self.console_open,
                 CONSOLE_WINDOW,
+                locale,
             )
             .show(&ctx, |ui| {
                 changed = crate::console::show(ui, tokens, state, locale, Some(&mut mcp));
@@ -190,19 +203,26 @@ impl App {
             }
             None => (None, None, None),
         };
-        tool_window("vect_graph_v1", &title, ICON_ACCOUNT_TREE, &mut self.graph_open, GRAPH_WINDOW)
-            .show(&ctx, |ui| {
-                cfg_graph_pane(
-                    ui,
-                    &self.view,
-                    locale,
-                    &mut click,
-                    analysis_open,
-                    state,
-                    cfg_config,
-                    cache,
-                );
-            });
+        tool_window(
+            "vect_graph_v1",
+            &title,
+            ICON_ACCOUNT_TREE,
+            &mut self.graph_open,
+            GRAPH_WINDOW,
+            locale,
+        )
+        .show(&ctx, |ui| {
+            cfg_graph_pane(
+                ui,
+                &self.view,
+                locale,
+                &mut click,
+                analysis_open,
+                state,
+                cfg_config,
+                cache,
+            );
+        });
         if let Some(start) = click {
             self.view.select_graph_block(start);
             self.listing_goto(start);
@@ -233,7 +253,7 @@ impl App {
             None => locale.t(Key::PaneC).to_owned(),
         };
         let mut open = true;
-        tool_window("vect_c_v1", &title, ICON_CODE, &mut open, C_WINDOW)
+        tool_window("vect_c_v1", &title, ICON_CODE, &mut open, C_WINDOW, locale)
             .show(&ctx, |ui| self.c_body(ui, image_id));
         self.c_open &= open;
     }
@@ -315,8 +335,9 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let mut open = true;
-        let title = self.locale().t(Key::PaneHex);
-        tool_window("vect_hex_v1", title, ICON_TAG, &mut open, HEX_WINDOW)
+        let locale = self.locale();
+        let title = locale.t(Key::PaneHex);
+        tool_window("vect_hex_v1", title, ICON_TAG, &mut open, HEX_WINDOW, locale)
             .show(&ctx, |ui| self.hex_body(ui));
         self.hex_open &= open;
     }
@@ -402,6 +423,7 @@ impl App {
             ICON_ALT_ROUTE,
             &mut self.xrefs_open,
             XREFS_WINDOW,
+            locale,
         )
         .show(&ctx, |ui| match self.view.current_snapshot() {
             None | Some(LoadState::Loading) => {
@@ -543,6 +565,7 @@ impl App {
             egui_material_icons::icons::ICON_BUG_REPORT,
             &mut self.debug_open,
             DEBUG_WINDOW,
+            locale,
         )
         .show(&ctx, |ui| {
             events = crate::debug_pane::show(ui, locale, bits, meta, &symbols);
@@ -578,6 +601,7 @@ impl App {
             ICON_DOWNLOAD,
             &mut self.imports_open,
             IMPORTS_WINDOW,
+            cx.locale,
         )
         .show(&ctx, |ui| {
             jump = crate::tools::imports_pane(
@@ -606,6 +630,7 @@ impl App {
             ICON_UPLOAD,
             &mut self.exports_open,
             EXPORTS_WINDOW,
+            cx.locale,
         )
         .show(&ctx, |ui| {
             jump = crate::tools::exports_pane(
@@ -633,6 +658,7 @@ impl App {
             ICON_DATA_OBJECT,
             &mut self.types_open,
             TYPES_WINDOW,
+            cx.locale,
         )
         .show(&ctx, |ui| {
             crate::tools::types_pane(ui, &cx, &self.view, &mut self.type_filter, &mut self.tables);
@@ -656,6 +682,7 @@ impl App {
             ICON_SEARCH,
             &mut self.search_open,
             SEARCH_WINDOW,
+            locale,
         )
         .show(&ctx, |ui| {
             out = crate::search_window::body(ui, locale, state, image, bits);

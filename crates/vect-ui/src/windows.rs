@@ -1,26 +1,70 @@
 //! Инструментальные окна — консоль, граф, C, hex, xrefs, каталоги, поиск,
-//! переименование, диагностика, настройки — на [`egui_window::WindowPanel`].
-//! Блокирующие диалоги (проект, образ открыт, подтверждения) — не здесь: они
-//! на `egui_modal::Modal` у своих вызывающих.
+//! переименование, диагностика, настройки, черновик восстановления — на
+//! [`egui_window::WindowPanel`]. Блокирующие диалоги (проект, образ открыт,
+//! подтверждения) — не здесь: они на `egui_modal::Modal` у своих вызывающих.
 //!
 //! Рама у всех одна: заголовок с глифом Material, красный крестик,
 //! перетаскивание за заголовок, у сворачиваемых — стрелка, у изменяемых по
-//! размеру — хэндлы крейта. Позиция / размер / свёрнутость живут в
-//! `ctx.data` по id окна — окно возвращается туда, где его оставили.
-//! Отличаются окна только [`WindowSpec`]: геометрией и двумя флагами.
+//! размеру — хэндлы крейта, подписи кнопок для AccessKit — на языке
+//! интерфейса. Окно живёт под заголовком программы ([`window_area`]: его
+//! не затащить на кнопки окна ОС) и прилипает к краям и к соседним окнам
+//! ([`SNAP`]). Позиция / размер / свёрнутость живут в `ctx.data` по id
+//! окна — окно возвращается туда, где его оставили; окна вкладки, закрытой
+//! навсегда, забываются (`WindowPanel::forget`). Отличаются окна только
+//! [`WindowSpec`]: геометрией и флагами.
 
 use egui::{FontFamily, FontId, Ui};
 use egui_material_icons::MaterialIcon;
-use egui_window::{WindowPanel, WindowResponse};
+use egui_window::{WindowLabels, WindowPanel, WindowResponse};
+
+use crate::i18n::{Key, Locale};
 
 /// Размер шрифта заголовка окна.
 const TITLE_TEXT_SIZE: f32 = 13.0;
 
+/// Прилипание грани окна к краю области и к граням соседних окон, px.
+pub(crate) const SNAP: f32 = 8.0;
+
+/// Подписи кнопок заголовка (AccessKit) на языке `locale`.
+const fn labels_for(locale: Locale) -> WindowLabels {
+    use std::borrow::Cow::Borrowed;
+    WindowLabels {
+        close: Borrowed(locale.t(Key::WindowClose)),
+        overflow: Borrowed(locale.t(Key::WindowActions)),
+        collapse: Borrowed(locale.t(Key::WindowCollapse)),
+        expand: Borrowed(locale.t(Key::WindowExpand)),
+        maximize: Borrowed(locale.t(Key::WindowMaximize)),
+        restore: Borrowed(locale.t(Key::WindowRestore)),
+    }
+}
+
+static LABELS_RU: WindowLabels = labels_for(Locale::Ru);
+static LABELS_EN: WindowLabels = labels_for(Locale::En);
+
+/// Подписи кнопок заголовка окон на языке интерфейса.
+pub(crate) fn window_labels(locale: Locale) -> &'static WindowLabels {
+    match locale {
+        Locale::Ru => &LABELS_RU,
+        Locale::En => &LABELS_EN,
+    }
+}
+
+/// Где живут окна: экран без заголовка программы (`chrome::titlebar`).
+/// Иначе окно поднималось на его 28 px и закрывало кнопки окна ОС
+/// (свернуть / развернуть / закрыть). Над левой колонкой и строкой
+/// состояния окна ходят свободно.
+pub(crate) fn window_area(ctx: &egui::Context) -> egui::Rect {
+    let mut r = ctx.content_rect();
+    r.min.y = (r.min.y + crate::chrome::titlebar::TITLEBAR_HEIGHT).min(r.max.y);
+    r
+}
+
 /// Геометрия и поведение одного окна.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WindowSpec {
-    /// Где окно появляется, пока пользователь его не двигал.
-    pub default_pos: [f32; 2],
+    /// Где окно появляется, пока пользователь его не двигал; `None` — по
+    /// центру области окон (`default_pos_centered` крейта).
+    pub default_pos: Option<[f32; 2]>,
     pub default_size: [f32; 2],
     pub min_size: [f32; 2],
     pub max_size: [f32; 2],
@@ -28,6 +72,12 @@ pub(crate) struct WindowSpec {
     pub resizable: bool,
     /// Стрелка «свернуть до заголовка» и double-click по заголовку.
     pub collapsible: bool,
+    /// Крестик в заголовке. Без него окно уходит только по своим кнопкам
+    /// (черновик восстановления — «Удалить черновик»).
+    pub closable: bool,
+    /// Esc закрывает окно — после его тела: Esc, взятый виджетом
+    /// (листингом, полем ввода), окно не закрывает.
+    pub close_on_escape: bool,
 }
 
 impl WindowSpec {
@@ -38,24 +88,45 @@ impl WindowSpec {
         min_size: [f32; 2],
         max_size: [f32; 2],
     ) -> Self {
-        Self { default_pos, default_size, min_size, max_size, resizable: true, collapsible: false }
+        Self {
+            default_pos: Some(default_pos),
+            default_size,
+            min_size,
+            max_size,
+            resizable: true,
+            collapsible: false,
+            closable: true,
+            close_on_escape: false,
+        }
+    }
+
+    /// Окно с изменяемым размером, при первом показе — по центру.
+    pub(crate) const fn sized_centered(
+        default_size: [f32; 2],
+        min_size: [f32; 2],
+        max_size: [f32; 2],
+    ) -> Self {
+        Self { default_pos: None, ..Self::sized([0.0, 0.0], default_size, min_size, max_size) }
     }
 
     /// Окно ровно `size`, без ресайза.
     pub(crate) const fn fixed(default_pos: [f32; 2], size: [f32; 2]) -> Self {
-        Self {
-            default_pos,
-            default_size: size,
-            min_size: size,
-            max_size: size,
-            resizable: false,
-            collapsible: false,
-        }
+        Self { resizable: false, ..Self::sized(default_pos, size, size, size) }
     }
 
     /// То же окно, но со стрелкой сворачивания.
     pub(crate) const fn collapsible(self) -> Self {
         Self { collapsible: true, ..self }
+    }
+
+    /// То же окно, но Esc его закрывает.
+    pub(crate) const fn escape_closes(self) -> Self {
+        Self { close_on_escape: true, ..self }
+    }
+
+    /// То же окно, но без крестика.
+    pub(crate) const fn without_close(self) -> Self {
+        Self { closable: false, ..self }
     }
 }
 
@@ -67,34 +138,36 @@ pub(crate) fn tool_window<'a>(
     icon: MaterialIcon,
     open: &'a mut bool,
     spec: WindowSpec,
+    locale: Locale,
 ) -> ToolWindow<'a> {
-    ToolWindow(
-        WindowPanel::new(id)
-            .title(title)
-            // Глиф Material: шрифт иконок стоит младшим fallback семейства
-            // `Proportional` (`egui_material_icons::initialize`), которым
-            // крейт и рисует иконку.
-            .icon(icon.codepoint)
-            .title_font(FontId::new(
-                TITLE_TEXT_SIZE,
-                FontFamily::Name(vect_theme::UI_STRONG.into()),
-            ))
-            .theme(crate::theme::window_theme())
-            .open(open)
-            .draggable(true)
-            .closable(true)
-            .resizable(spec.resizable)
-            .collapsible(spec.collapsible)
-            .default_pos(spec.default_pos)
-            .default_size(spec.default_size)
-            .min_size(spec.min_size)
-            .max_size(spec.max_size),
-    )
+    let panel = WindowPanel::new(id)
+        .title(title)
+        // Глиф Material: шрифт иконок стоит младшим fallback семейства
+        // `Proportional` (`egui_material_icons::initialize`), которым
+        // крейт и рисует иконку.
+        .icon(icon.codepoint)
+        .title_font(FontId::new(TITLE_TEXT_SIZE, FontFamily::Name(vect_theme::UI_STRONG.into())))
+        .theme(crate::theme::window_theme())
+        .labels(window_labels(locale))
+        .open(open)
+        .draggable(true)
+        .closable(spec.closable)
+        .close_on_escape(spec.close_on_escape)
+        .snap(SNAP)
+        .resizable(spec.resizable)
+        .collapsible(spec.collapsible)
+        .default_size(spec.default_size)
+        .min_size(spec.min_size)
+        .max_size(spec.max_size);
+    ToolWindow(match spec.default_pos {
+        Some(pos) => panel.default_pos(pos),
+        None => panel.default_pos_centered(),
+    })
 }
 
 /// Рама окна вместе с прелюдией тела: единственный путь показать окно —
-/// [`Self::show`], и прелюдия ([`fill_body`]) не может быть забыта на одном
-/// из окон (забытая тихо вернула бы рисование поверх листинга).
+/// [`Self::show`], и прелюдия ([`fill_body`]) и область ([`window_area`])
+/// не могут быть забыты на одном из окон.
 pub(crate) struct ToolWindow<'a>(WindowPanel<'a>);
 
 impl ToolWindow<'_> {
@@ -104,19 +177,18 @@ impl ToolWindow<'_> {
         ctx: &egui::Context,
         body: impl FnOnce(&mut Ui) -> R,
     ) -> WindowResponse<R> {
-        self.0.show(ctx, |ui| {
+        self.0.constrain_to(window_area(ctx)).show(ctx, |ui| {
             fill_body(ui);
             body(ui)
         })
     }
 }
 
-/// Начало тела окна. Содержимое режется по телу — крейт своего clip не
-/// ставит, и таблица шире окна рисовалась бы поверх листинга (`egui::Window`
-/// резал через `Resize`). И занимает всё тело, чтобы ресайз растил панель, а
-/// не оставлял мёртвую полосу под коротким содержимым.
+/// Начало тела окна: оно занимает всё тело, чтобы ресайз растил панель, а
+/// не оставлял мёртвую полосу под коротким содержимым. Режет содержимое по
+/// телу сам крейт: таблица шире окна не рисуется поверх листинга (тест
+/// `body_shapes_are_clipped_to_the_window`).
 fn fill_body(ui: &mut Ui) {
-    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
     ui.set_min_size(ui.available_size());
 }
 
@@ -127,8 +199,8 @@ mod tests {
 
     const SCREEN: egui::Rect =
         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1200.0, 800.0));
-    const SPEC: WindowSpec =
-        WindowSpec::sized([80.0, 60.0], [400.0, 300.0], [200.0, 100.0], [900.0, 700.0]);
+    const POS: [f32; 2] = [80.0, 60.0];
+    const SPEC: WindowSpec = WindowSpec::sized(POS, [400.0, 300.0], [200.0, 100.0], [900.0, 700.0]);
 
     fn ctx() -> egui::Context {
         let ctx = egui::Context::default();
@@ -154,19 +226,18 @@ mod tests {
             time: Some(time),
             ..Default::default()
         };
-        let mut out = ctx.run_ui(input, |ui| {
-            // Прелюдию тела (clip + min size) ставит сама обёртка.
-            tool_window("vect_window_test", "Console", ICON_TERMINAL, open, SPEC).show(
-                ui.ctx(),
-                |ui| {
-                    ui.label("body");
-                    // Шире окна (400): без clip рисовалось бы поверх соседей.
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(900.0, 10.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
-                },
-            );
-        });
+        let mut out =
+            ctx.run_ui(input, |ui| {
+                // Прелюдию тела и область ставит сама обёртка.
+                tool_window("vect_window_test", "Console", ICON_TERMINAL, open, SPEC, Locale::Ru)
+                    .show(ui.ctx(), |ui| {
+                        ui.label("body");
+                        // Шире окна (400): без clip рисовалось бы поверх соседей.
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(900.0, 10.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
+                    });
+            });
         let shapes = std::mem::take(&mut out.shapes);
         out.drop_without_applying_deltas();
         shapes
@@ -205,7 +276,7 @@ mod tests {
         let mut open = true;
         let _ = frame(&ctx, &mut open, vec![], 0.0);
         let shapes = frame(&ctx, &mut open, vec![], 1.0);
-        let window = egui::Rect::from_min_size(SPEC.default_pos.into(), SPEC.default_size.into());
+        let window = egui::Rect::from_min_size(POS.into(), SPEC.default_size.into());
         let wide = shapes
             .iter()
             .find(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == egui::Color32::WHITE))
@@ -227,7 +298,7 @@ mod tests {
         // Крестик — отрезки в правых 40 px заголовка (цвет и размер — дело
         // крейта; окно не сворачиваемое, других отрезков там нет); кликают
         // в их общий центр.
-        let window = egui::Rect::from_min_size(SPEC.default_pos.into(), SPEC.default_size.into());
+        let window = egui::Rect::from_min_size(POS.into(), SPEC.default_size.into());
         let corner = egui::Rect::from_min_max(
             egui::pos2(window.right() - 40.0, window.top()),
             egui::pos2(window.right(), window.top() + 30.0),
@@ -267,5 +338,48 @@ mod tests {
         assert!(open, "the flag drops on release, not on press");
         let _ = frame(&ctx, &mut open, vec![release], 2.2);
         assert!(!open, "clicking the cross clears the bound flag");
+    }
+
+    /// UIA-1: окно не затащить на заголовок программы — тянем за свой
+    /// заголовок к самому верху экрана, верх окна остаётся под 28 px
+    /// заголовка (и кнопки окна ОС не закрыты).
+    #[test]
+    fn a_window_cannot_be_dragged_over_the_program_title_bar() {
+        let ctx = ctx();
+        let mut open = true;
+        let _ = frame(&ctx, &mut open, vec![], 0.0);
+        let _ = frame(&ctx, &mut open, vec![], 1.0);
+        let grab = egui::pos2(POS[0] + 120.0, POS[1] + 10.0);
+        let to = egui::pos2(grab.x, 0.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = frame(&ctx, &mut open, vec![egui::Event::PointerMoved(grab)], 2.0);
+        let _ = frame(&ctx, &mut open, vec![button(grab, true)], 2.1);
+        for (i, y) in [40.0, 20.0, 0.0].into_iter().enumerate() {
+            let p = egui::pos2(grab.x, y);
+            let _ =
+                frame(&ctx, &mut open, vec![egui::Event::PointerMoved(p)], 2.2 + i as f64 * 0.1);
+        }
+        let _ = frame(&ctx, &mut open, vec![button(to, false)], 2.6);
+        let _ = frame(&ctx, &mut open, vec![], 3.0);
+        let pos = WindowPanel::state(&ctx, "vect_window_test").and_then(|s| s.pos).expect("pos");
+        let title = crate::chrome::titlebar::TITLEBAR_HEIGHT;
+        assert!(pos.y < POS[1], "the window was dragged up: {pos:?}");
+        assert!(pos.y >= title, "it stops under the program title bar: {pos:?}");
+        assert_eq!(window_area(&ctx).top(), title);
+    }
+
+    /// UIA-1: подписи кнопок заголовка — на языке интерфейса.
+    #[test]
+    fn title_bar_labels_follow_the_interface_language() {
+        assert_eq!(window_labels(Locale::Ru).close, "Закрыть");
+        assert_eq!(window_labels(Locale::En).close, "Close");
+        assert_eq!(window_labels(Locale::En).overflow, "Window actions");
+        assert_eq!(window_labels(Locale::En).restore, "Restore size");
+        assert_eq!(*window_labels(Locale::Ru), WindowLabels::DEFAULT, "same Russian as the crate");
     }
 }

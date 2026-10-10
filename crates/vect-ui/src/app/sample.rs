@@ -463,6 +463,9 @@ impl App {
         self.string_xrefs_requested.retain(|(img, _)| *img != image_id);
         self.dirty_tabs.remove(&image_id);
         self.tables.remove(&image_id);
+        // Окна строк и диагностик этой вкладки — с её состоянием окон (место,
+        // размер): вкладки больше нет, в `ctx.data` им незачем жить.
+        self.forgotten_windows.push(image_id);
         self.names_arc_cache.remove(&image_id);
         self.index_incomplete.remove(&image_id);
         self.save_now_pending.remove(&image_id);

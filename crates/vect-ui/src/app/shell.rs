@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use egui::{Frame, Margin, RichText, Ui};
+use egui_window::WindowPanel;
 
 use super::drop::{sample_dialog, vectre_dialog};
 use super::{
@@ -28,6 +29,10 @@ impl App {
         {
             let _prof = prof_core::profile_scope!("app::poll_worker", category = "ui");
             self.poll_worker();
+        }
+        for image_id in std::mem::take(&mut self.forgotten_windows) {
+            let _ = WindowPanel::forget(ui.ctx(), crate::strings_window::window_id(image_id));
+            let _ = WindowPanel::forget(ui.ctx(), crate::diagnostics_window::window_id(image_id));
         }
         // MG-3: команды и контекст GUI-хоста MCP — сразу после ответов пула
         // (слот, открытый этим кадром, уже виден агенту).

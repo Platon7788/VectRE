@@ -268,6 +268,9 @@ pub struct App {
     open_xrefs_waiting: bool,
     /// Tabs with unsaved function-index / edits.
     dirty_tabs: HashSet<u64>,
+    /// Образы закрытых вкладок, чьи окна «Строки» и «Диагностики» кадр
+    /// забудет (`WindowPanel::forget`): у `forget_image` нет `Context`.
+    forgotten_windows: Vec<u64>,
     /// Local filter for the Functions virtual table (name or RVA).
     function_filter: String,
     /// Состояние таблиц и листинга образа — Сегменты, Функции, Импорты (со
@@ -528,6 +531,7 @@ impl App {
             next_xrefs_request: 0,
             open_xrefs_waiting: false,
             dirty_tabs: HashSet::new(),
+            forgotten_windows: Vec::new(),
             function_filter: String::new(),
             tables: HashMap::new(),
             import_filter: String::new(),

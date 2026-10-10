@@ -7,6 +7,12 @@ use egui_listing::{EditInterrupted, EditableRole, ListingEvents, SymbolRename};
 
 use super::App;
 use crate::i18n::Key;
+use crate::windows::{WindowSpec, tool_window};
+
+/// Окно черновика: по центру при первом показе; крестика нет — черновик
+/// уходит только явной кнопкой («Применить», «Удалить черновик»).
+const RECOVERY_WINDOW: WindowSpec =
+    WindowSpec::sized_centered([460.0, 300.0], [360.0, 220.0], [1000.0, 800.0]).without_close();
 
 fn reason_key(reason: egui_listing::EditInterruptionReason) -> Key {
     use egui_listing::EditInterruptionReason::*;
@@ -204,71 +210,74 @@ impl App {
     }
 
     /// Окно не исчезает по таймеру/смене вкладки; закрытие — отдельное явное
-    /// действие. Layout превью ограничен, полный текст доступен через Copy.
+    /// действие (крестика у окна нет). Layout превью ограничен, полный текст
+    /// доступен через Copy. Рама — общая инструментальная (`tool_window`).
     pub(super) fn show_listing_recovery(&mut self, ctx: &egui::Context) {
         let Some(item) = self.listing_recovery.items.front() else { return };
         let allowed = self.recovered_target_is_current(item);
         let locale = self.locale();
         let mut action = None;
-        egui::Window::new(locale.t(Key::RecoveryTitle))
-            .id(egui::Id::new("listing-recovery"))
-            .default_width(460.0)
-            .resizable(true)
-            .show(ctx, |ui| {
-                let pane = match item.pane {
-                    RecoveryPane::Listing => locale.t(Key::PaneListing),
-                    RecoveryPane::C => "C",
-                };
+        let mut open = true;
+        tool_window(
+            "vect_listing_recovery_v1",
+            locale.t(Key::RecoveryTitle),
+            egui_material_icons::icons::ICON_EDIT_NOTE,
+            &mut open,
+            RECOVERY_WINDOW,
+            locale,
+        )
+        .show(ctx, |ui| {
+            let pane = match item.pane {
+                RecoveryPane::Listing => locale.t(Key::PaneListing),
+                RecoveryPane::C => "C",
+            };
+            ui.label(
+                locale
+                    .t(Key::RecoveryWhere)
+                    .replace("{image}", &item.image_label())
+                    .replace("{pane}", pane),
+            );
+            ui.label(locale.t(reason_key(item.interrupted.reason)));
+            ui.label(
+                locale
+                    .t(Key::RecoverySavedDrafts)
+                    .replace("{count}", &self.listing_recovery.items.len().to_string()),
+            );
+            let draft = &item.interrupted.draft;
+            if let Some(address) = draft.address {
                 ui.label(
-                    locale
-                        .t(Key::RecoveryWhere)
-                        .replace("{image}", &item.image_label())
-                        .replace("{pane}", pane),
+                    locale.t(Key::RecoveryAddress).replace("{addr}", &format!("{address:#x}")),
                 );
-                ui.label(locale.t(reason_key(item.interrupted.reason)));
-                ui.label(
-                    locale
-                        .t(Key::RecoverySavedDrafts)
-                        .replace("{count}", &self.listing_recovery.items.len().to_string()),
-                );
-                let draft = &item.interrupted.draft;
-                if let Some(address) = draft.address {
-                    ui.label(
-                        locale.t(Key::RecoveryAddress).replace("{addr}", &format!("{address:#x}")),
-                    );
+            }
+            let mut chars = draft.buffer.chars();
+            let mut preview: String =
+                chars.by_ref().take(512).map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
+            if chars.next().is_some() {
+                preview.push('…');
+            }
+            ui.label(preview);
+            ui.label(locale.t(Key::RecoveryNotApplied));
+            ui.horizontal(|ui| {
+                if ui.button(locale.t(Key::RecoveryCopy)).clicked() {
+                    action = Some(0);
                 }
-                let mut chars = draft.buffer.chars();
-                let mut preview: String = chars
-                    .by_ref()
-                    .take(512)
-                    .map(|ch| if ch.is_control() { ' ' } else { ch })
-                    .collect();
-                if chars.next().is_some() {
-                    preview.push('…');
+                if ui
+                    .add_enabled(allowed, egui::Button::new(locale.t(Key::RecoveryApply)))
+                    .on_disabled_hover_text(locale.t(Key::RecoveryApplyDisabled))
+                    .clicked()
+                {
+                    action = Some(1);
                 }
-                ui.label(preview);
-                ui.label(locale.t(Key::RecoveryNotApplied));
-                ui.horizontal(|ui| {
-                    if ui.button(locale.t(Key::RecoveryCopy)).clicked() {
-                        action = Some(0);
-                    }
-                    if ui
-                        .add_enabled(allowed, egui::Button::new(locale.t(Key::RecoveryApply)))
-                        .on_disabled_hover_text(locale.t(Key::RecoveryApplyDisabled))
-                        .clicked()
-                    {
-                        action = Some(1);
-                    }
-                    if ui.button(locale.t(Key::RecoveryDiscard)).clicked() {
-                        action = Some(2);
-                    }
-                    if self.listing_recovery.items.len() > 1
-                        && ui.button(locale.t(Key::RecoveryNext)).clicked()
-                    {
-                        action = Some(3);
-                    }
-                });
+                if ui.button(locale.t(Key::RecoveryDiscard)).clicked() {
+                    action = Some(2);
+                }
+                if self.listing_recovery.items.len() > 1
+                    && ui.button(locale.t(Key::RecoveryNext)).clicked()
+                {
+                    action = Some(3);
+                }
             });
+        });
         match action {
             Some(0) => ctx.copy_text(item.interrupted.draft.buffer.clone()),
             Some(1) => {
@@ -291,6 +300,16 @@ mod tests {
     use super::*;
     use egui_listing::{EditContext, EditInterruptionReason};
     use egui_test_rig::{Rig, ev};
+
+    /// Rig со шрифтами, темой и иконками окна: рама окна черновика — общая
+    /// инструментальная, её заголовок рисуется шрифтом `UI_STRONG`.
+    fn themed_rig(size: [f32; 2]) -> Rig {
+        let rig = Rig::new(size);
+        vect_theme::install_fonts(rig.ctx());
+        vect_theme::apply(rig.ctx(), &vect_theme::NXT_DARK);
+        egui_material_icons::initialize(rig.ctx());
+        rig
+    }
 
     fn event(buffer: &str) -> ListingEvents {
         ListingEvents {
@@ -328,7 +347,7 @@ mod tests {
             "  строка 😀 e\u{301}  "
         );
         assert_eq!(app.listing_recovery.items[1].interrupted.draft.buffer, "second draft");
-        let rig = Rig::new([800.0, 600.0]);
+        let rig = themed_rig([800.0, 600.0]);
         let mut output = rig.frame(vec![], |ui| app.show_listing_recovery(ui.ctx()));
         for _ in 0..3 {
             output = rig.frame(vec![], |ui| app.show_listing_recovery(ui.ctx()));
@@ -375,7 +394,7 @@ mod tests {
         );
         app.image_epoch.insert(id, 11);
         app.settings.application.language = crate::i18n::Locale::En;
-        let rig = Rig::new([800.0, 600.0]);
+        let rig = themed_rig([800.0, 600.0]);
         let mut output = rig.frame(vec![], |ui| app.show_listing_recovery(ui.ctx()));
         for _ in 0..3 {
             output = rig.frame(vec![], |ui| app.show_listing_recovery(ui.ctx()));

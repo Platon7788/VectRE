@@ -16,6 +16,7 @@ mod project;
 mod search;
 mod tool_windows;
 mod uifix;
+mod window_frames;
 
 use std::path::Path;
 use std::sync::Arc;
