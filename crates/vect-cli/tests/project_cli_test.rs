@@ -4,7 +4,6 @@
 //! когда проект открыт через `--project`. Без проекта CLI как раньше.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn corpus(name: &str) -> PathBuf {
@@ -39,7 +38,8 @@ impl Drop for Guard<'_> {
 }
 
 fn run(args: &[String]) -> (String, String, bool) {
-    let out = Command::new(env!("CARGO_BIN_EXE_vectre")).args(args).output().unwrap();
+    let out =
+        vect_perf::app_dir::test_command(env!("CARGO_BIN_EXE_vectre")).args(args).output().unwrap();
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),

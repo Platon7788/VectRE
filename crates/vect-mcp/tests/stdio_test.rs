@@ -19,9 +19,7 @@ const TOOLS: usize = 57;
 /// Каталог приложения ребёнка (MCP-1): свой, пустой — мост `--stdio` не
 /// найдёт там GUI пользователя и не присоединится к нему.
 fn app_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("vect-mcp-stdio-app-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    vect_perf::app_dir::for_tests()
 }
 
 #[tokio::test(flavor = "multi_thread")]

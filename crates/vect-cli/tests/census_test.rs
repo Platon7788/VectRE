@@ -99,14 +99,13 @@ fn the_stage_gate_is_zero_refusals_on_every_sample() {
 /// команды тот же, что без флага.
 #[test]
 fn perf_flag_prints_the_timing_report_to_stderr_and_leaves_stdout_alone() {
-    use std::process::Command;
     let path = SAMPLES[0];
     if !Path::new(path).exists() {
         vect_image::test_input::missing(format_args!("{path}: not present on this host"));
         return;
     }
     let run = |perf: bool| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vectre"));
+        let mut cmd = vect_perf::app_dir::test_command(env!("CARGO_BIN_EXE_vectre"));
         if perf {
             cmd.arg("--perf");
         }

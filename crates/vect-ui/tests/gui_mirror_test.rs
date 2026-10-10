@@ -336,7 +336,8 @@ fn vectre_bin() -> &'static PathBuf {
 }
 
 fn vectre(args: &[&str]) -> (bool, String, String) {
-    let out = std::process::Command::new(vectre_bin()).args(args).output().expect("vectre runs");
+    let out =
+        vect_perf::app_dir::test_command(vectre_bin()).args(args).output().expect("vectre runs");
     (
         out.status.success(),
         String::from_utf8(out.stdout).expect("UTF-8"),
