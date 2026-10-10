@@ -4123,6 +4123,11 @@ check`/`gates` дают шагам свой `VECTRE_APP_DIR` (если не за
 `-p vect-ui` (683 + интеграционные) — PASS. Ворота (release):
 `memory_gate` PASS 304 с, `hostile_gate` PASS 423 с, `mirror_test` PASS 489 с,
 `gui_mirror_test` PASS 598 с. Остальные ворота наших бинарей не запускают.
+`cargo xtask check` одним прогоном на `6af5855a` (с чистого `target`) — PASS, все 11 шагов
+(fmt, clippy, clippy-shipped, doc, doc-private, tests, tests-db, tests-lift, tests-mcp,
+tests-cli, deny); первый прогон поймал `every_test_target_is_in_some_list` — новый
+`app_dir_test` добавлен в `tests-cli`, страховка xtask вынесена в `xtask/src/app_dir.rs`
+(`checks.rs` 894 строки, ниже порога предупреждения 900).
 `%LOCALAPPDATA%\VectRE` владельца — только чтение (`crumbs` пуст, изменён в
 01:19, до ветки).
 
