@@ -623,7 +623,7 @@ pub(crate) fn revert(
 }
 
 /// Строки происхождения образа `image_id` — прочь вместе с ним (журнал его
-/// правок снимает [`super::cascade_delete`]; `seqs` — их номера).
+/// правок снимает `images::cascade_delete`; `seqs` — их номера).
 pub(crate) fn cascade(txn: &WriteTransaction, image_id: u64, seqs: &[u64]) -> Result<(), Error> {
     let mut owners = txn.open_table(OWNERS).map_err(Error::from_redb)?;
     owners.retain(|(_, id, _), _| id != image_id).map_err(Error::from_redb)?;

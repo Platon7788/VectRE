@@ -91,7 +91,7 @@ const OPS: TableDefinition<u64, OpRow> = TableDefinition::new("ops");
 const OPS_V1: TableDefinition<u64, OpRowV1> = TableDefinition::new("ops");
 /// image_id → JSON `{stamp:{…}, index:{bits,base,entry,rows:[{rva,addr,name}]}}` —
 /// индекс функций (не CFG) со штампом того, из чего он посчитан
-/// (см. [`IndexStamp`]).
+/// (см. `index::IndexStamp`).
 const FUNCTION_INDEX: TableDefinition<u64, &str> = TableDefinition::new("function_index");
 /// Schema 4: `comments` / `user_functions` / op kinds `comment` и
 /// `user_func` (появились в 3 без поднятия версии), монотонный

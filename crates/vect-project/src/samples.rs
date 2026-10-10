@@ -77,9 +77,14 @@ pub fn create(path: &Path, image: &PreparedImage) -> Result<(), Error> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(Error::Io)?;
     }
+    // Имя временного файла — своё у каждого создателя: часы Windows грубые,
+    // два потока одного процесса получали одно и то же время (найдено
+    // `cargo xtask check`: «файл существует» / «не найден»).
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let mut name = path.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
-    name.push(format!(".{}-{nanos}.tmp", std::process::id()));
+    name.push(format!(".{}-{n}-{nanos}.tmp", std::process::id()));
     let tmp = path.with_file_name(name);
     let built = (|| {
         let project = Project::create(&tmp)?;
