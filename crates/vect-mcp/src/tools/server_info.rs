@@ -93,6 +93,17 @@ pub struct BuildSourceOut {
     pub dirty: Option<bool>,
 }
 
+/// SCR-1: где лежит сохранённый анализ образцов без проекта — общий
+/// каталог всех хостов (`vect_perf::locations`).
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SampleStoreOut {
+    /// Каталог хранилищ образцов (`<каталог артефактов>\samples`).
+    pub path: String,
+    /// Откуда путь: `locations.txt` (файл в каталоге приложения) или
+    /// `default`.
+    pub source: String,
+}
+
 /// Ответ `server_info`.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ServerInfoOut {
@@ -122,6 +133,8 @@ pub struct ServerInfoOut {
     pub gui: Option<GuiOut>,
     /// Открытый проект `.vectre`.
     pub project: Option<String>,
+    /// SCR-1: каталог хранилищ образцов; `null` — нет каталога приложения.
+    pub sample_store: Option<SampleStoreOut>,
     /// Открытые образы (у GUI-хоста — вкладки со слотом).
     pub images: Vec<ImageRefOut>,
     pub memory: MemoryOut,
@@ -259,6 +272,7 @@ impl VectServer {
             sees_gui_tabs: gui_host,
             gui,
             project: self.ws.project_path().map(|p| p.display().to_string()),
+            sample_store: sample_store(),
             images,
             memory,
             limits,
@@ -279,6 +293,14 @@ impl VectServer {
         let out = ServerInfoOut { text, ..out };
         both(out.text.clone(), &out)
     }
+}
+
+/// Каталог хранилищ образцов, как его видят все хосты.
+pub(crate) fn sample_store() -> Option<SampleStoreOut> {
+    vect_perf::locations::samples_dir().map(|l| SampleStoreOut {
+        path: l.path.display().to_string(),
+        source: l.source.word().to_owned(),
+    })
 }
 
 fn info_text(o: &ServerInfoOut) -> String {
@@ -307,6 +329,12 @@ fn info_text(o: &ServerInfoOut) -> String {
         }
     }
     let _ = writeln!(t, "project: {}", o.project.as_deref().unwrap_or("none"));
+    match &o.sample_store {
+        Some(s) => {
+            let _ = writeln!(t, "sample store: {} ({})", s.path, s.source);
+        }
+        None => t.push_str("sample store: none (no VECTRE_APP_DIR or %LOCALAPPDATA%)\n"),
+    }
     let _ = writeln!(t, "images: {}", o.images.len());
     for i in &o.images {
         let _ = writeln!(t, "  {}  {}", i.image, i.path);

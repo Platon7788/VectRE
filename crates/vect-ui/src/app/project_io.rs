@@ -42,6 +42,11 @@ impl App {
         if let Err(e) = settings::store::save(&self.settings) {
             tracing::warn!("failed to save VectRE.app: {e}");
         }
+        if !cfg!(test)
+            && let Err(e) = self.settings.publish_shared_locations()
+        {
+            tracing::warn!("failed to save locations.txt: {e}");
+        }
     }
 
     /// Explicit "Save now" — write the current tab's function index to the

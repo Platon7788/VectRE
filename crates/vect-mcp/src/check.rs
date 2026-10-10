@@ -227,6 +227,14 @@ pub async fn run(discovery_path: Option<&Path>) -> Checked {
     let mut out = String::new();
     let build = vect_perf::build_info();
     let _ = writeln!(out, "vectre-mcp {} ({}, {})", build.version, build.commit, build.profile);
+    // SCR-1: каталог сохранённого анализа образцов — тот же у GUI и у
+    // отдельного сервера (общий `locations.txt`).
+    match crate::tools::server_info::sample_store() {
+        Some(s) => {
+            let _ = writeln!(out, "sample store: {} ({})", s.path, s.source);
+        }
+        None => out.push_str("sample store: none (no VECTRE_APP_DIR or %LOCALAPPDATA%)\n"),
+    }
     let gui: Option<GuiHost> = discovery_path.and_then(discovery::read_live);
     match discovery_path {
         Some(p) => {

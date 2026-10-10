@@ -355,6 +355,9 @@ pub struct App {
     /// а смена проекта — все.
     pub(crate) unacked_renames: Vec<Unacked>,
     pub(crate) unacked_comments: Vec<Unacked>,
+    /// SCR-1: хранилища образцов, чьё создание уже ушло писателю в этой
+    /// сессии (`app/sample_store.rs`): создание — один раз на файл.
+    pub(crate) sample_stores: HashSet<PathBuf>,
     /// MG-1: seed'ы «Сделать функцией» образов проекта (`image_id` → ключи
     /// `VA − база`), как их знает App: с диска при открытии и reload,
     /// плюс свои правки. Всё множество образа уходит живому слоту
@@ -447,7 +450,14 @@ fn truncate_middle(s: &str, max_chars: usize) -> String {
 
 impl App {
     pub fn new(wake: impl Fn() + Send + 'static) -> Self {
-        Self::with_settings(settings::store::load_or_init(), true, wake)
+        let mut settings = settings::store::load_or_init();
+        // SCR-1: каталог артефактов — общий для всех хостов (`locations.txt`
+        // в каталоге приложения). Модульные тесты зовут `App::new` тоже —
+        // настоящий каталог приложения владельца им не трогать.
+        if !cfg!(test) {
+            settings.adopt_shared_locations();
+        }
+        Self::with_settings(settings, true, wake)
     }
 
     /// App без окна (тесты, фича `test-harness`): настройки — данные, не
@@ -545,6 +555,7 @@ impl App {
             pending_open_sample: None,
             unacked_renames: Vec::new(),
             unacked_comments: Vec::new(),
+            sample_stores: HashSet::new(),
             project_seeds: BTreeMap::new(),
             unacked_seeds: Vec::new(),
             seed_rev: 0,
@@ -804,6 +815,7 @@ mod panes;
 mod project_io;
 mod regions;
 mod sample;
+mod sample_store;
 mod shell;
 mod strings;
 mod tool_windows;
