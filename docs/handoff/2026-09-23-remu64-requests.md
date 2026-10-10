@@ -1067,3 +1067,75 @@ FACTS 20; `vect_image::codeview` удалён. Ключ PDB PE-файла —
 VectRE возьмёт (1) без изменения своего правила: ключ — единственная
 `RSDS`; `NotRead` у записи — строка диагностики образа с её кодом, как
 отказ сегодня.
+
+## R31–R35, повтор R16 — RX-INV, 2026-10-10
+
+Отправлено rdex (remu64-77) 2026-10-10 с согласия владельца; разбор — `docs/superpowers/plans/2026-10-10-rx-inv.md`.
+
+**Статус:** приняты в очередь rdex (их `VECTRE-REQUESTS-STATUS.md`, строки 61–66), место — после R9 T5. R31 — одна дверь `inspect_file` + вариант по `ByteSource` (не R31-alt), за ней вариант по памяти модуля дампа (закрывает R29); R32–R35 — как написаны, с вариантами по памяти дампа и типизированными отказами; R34 — `Budget` из словаря remu64, `CancelProbe` из `rdex::cancel`, после R21. Порядок rdex по нашей просьбе: K3 → ARCH-AUDIT → FACADE4 (R19′, R20) → R9 T3–T5 → K2-UNWIND → K5 → K4 → K6 → K7. Строка R24 у rdex отмечена сделанной (FACTS 15).
+
+**R31. Паспорт образца одной дверью (additive).**
+*Что.* `inspect_file(&[u8]) -> SampleFacts` и вариант по ограниченным чтениям
+файла (`Read + Seek` или `ByteSource`, без чтения целиком: GUI-проба не
+грузит файл). Поля: `rich` (`RichHeader` с `checksum_ok`), `rich_hash`,
+`imphash`, `authentihash` (SHA-256), подписанты из таблицы сертификатов
+(без проверки цепочки), `security` (`SecurityFeatures`), `anomalies`
+(`Anomaly` с кодом и секцией, энтропия, `packer_family`), `overlay`,
+`checksum_matches`, `clr` (`ClrHeader`), `version_info` (разобранный
+`VS_VERSIONINFO`: `VS_FIXEDFILEINFO` и `StringFileInfo` по языкам), сводка
+ресурсов (типы и счётчики, `embedded_images`), `refusals: Diagnostics`.
+*Запасной путь R31-alt:* реэкспорт `RichHeader`, `RichEntry`,
+`SecurityFeatures`, `Anomaly`, `ClrHeader`, `DynamicRelocationTable`,
+`DigestAlgorithm`, `PeCertificate`, `PeResource`, `StringTable`,
+`EmbeddedImage`, `PeProvenanceError` и функций `read_pe_certificates`,
+`read_pe_resources`, `string_tables_with_diagnostics`, `embedded_images`.
+*Зачем.* Паспорт INFO-1, PX-1; удаление самописного обхода ресурсов в
+`sample_probe.rs`. Закрывает R29 для PE: аномалии — второй свидетель
+`region_plausibility`; для области модуля дампа — то же по памяти.
+*Проверка.* Поля равны вызовам существующих читателей на корпусе и System32;
+у GUI-пробы чтение ограничено (нет чтения файла целиком).
+
+**R32. Таблицы переходов функции в фасаде (additive).**
+`jump_tables_in_with_diagnostics` (и вариант над `ParsedImage` / памятью
+модуля дампа) с `JumpSite`. *Зачем:* второй свидетель для `switch` в CFG
+VectRE; расхождения — диагностика, а не замена. *Проверка:* на корпусе
+VectRE число таблиц, где свидетели расходятся, печатается воротами
+`structure_gate`.
+
+**R33. Структура C++ EH и SEH x64 в фасаде (additive).**
+`FuncInfo3`/`FuncInfo4` (try-блоки, catch с типом по RTTI, ip→state,
+unwind-действия, разделённые сегменты) и `SehTargets`/`SehFunction` (scope-
+таблицы с диапазонами `__try`, обработчики, `ScopeRecognition`). Вариант по
+памяти модуля дампа. *Зачем:* `try/catch` и `__try/__except/__finally` в C
+(CS/DQ). Сейчас VectRE видит только семена funclet-ов. *Проверка:* PDB
+корпуса (`S_TRAMPOLINE`/funclet-ы, `/EHsc`-свидетели) и число try-блоков на
+System32.
+
+**R34. Дверь исполнения в фасаде (после R21, additive, за фичей `emulate`).**
+Узкая, не весь `FunctionExecutor`: `emulate_call(process: &dyn ProcessTrait,
+va, abi, args: &[Arg], budget: Budget, cancel: CancelProbe) -> Emulated {
+stop, return_value, sp_delta, api_calls, written: Vec<(va, bytes)>,
+read_uncaptured, diagnostics }`. Все типы `#[non_exhaustive]`, остановка
+типизирована (`Returned`, `Budget`, `UnknownApi { name }`, `Exception
+{ record }`, `Cancelled`, `Unmapped`). *Зачем:* EMU-2..4, PX-2. *Проверка:*
+свидетель с известными декрипторами (EMU-0), бюджет и отмена ≤ 100 мс.
+
+**R35. Номера syscall из заглушек `ntdll` образа или дампа (additive).**
+`syscall_numbers(ntdll: &PeImage | память модуля) -> Vec<(u32, String)>` по
+форме `mov eax, imm32; … syscall` (x64) и `mov eax, imm; call [edx]`/
+`Wow64Transition` (x86), с отказом на непохожих заглушках. Это «что за
+байты». *Зачем:* прямые `syscall` в образце (типично для малвари и
+античитов) получают имя `Nt*` в листинге и C. *Проверка:* хостовый `ntdll`
+против публичных таблиц для этой сборки.
+
+**Повторы (уже поданы, не сделаны):**
+- **R16** — распаковка эмуляцией. В реестре rdex её нет: «не дошла».
+  Переслать с ссылкой на EMU/PX-2.
+- **R19′, R20** (FACADE4) — поднять в очереди rdex перед K3c–K8: CS.
+- **R9 T3–T5** — прототипы и стек-очистка импортов для CS (в очереди rdex
+  пункт 6, не начат после T2).
+- **R21, R22, R23** — без изменений. R23 закрывает куку и `_tls_used` (№ 6).
+- **R29** — указать rdex, что `pe_anomalies` уже почти ответ: нужен
+  реэкспорт (R31) и вариант по области модуля дампа.
+- **Реестр rdex, строка 59 (R24):** отметить как сделанную в FACTS 15
+  (`DumpWithDiskImages`, `DiskImageOptions` в фасаде). Реестр отстал.
