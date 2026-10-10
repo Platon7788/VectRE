@@ -19,7 +19,7 @@ use crate::chrome::{self, ChromeAction};
 /// проходе; второй, без событий, отвечает `None`. Прежде действие брали из
 /// последнего прохода — и «Выйти» в диалоге выхода терялось: диалог
 /// закрывался, окно оставалось (баг владельца на Engine.dll).
-pub(super) fn run_frame(
+pub(crate) fn run_frame(
     ctx: &egui::Context,
     raw_input: egui::RawInput,
     mut pass: impl FnMut(&mut egui::Ui) -> Option<ChromeAction>,
@@ -70,7 +70,7 @@ pub(super) fn next_paint_deadline(
     if base == Duration::MAX { None } else { Some((now + base).max(last_paint + floor)) }
 }
 
-pub(super) fn ground_clear_color() -> wgpu::Color {
+pub(crate) fn ground_clear_color() -> wgpu::Color {
     let c = vect_theme::NXT_DARK.ground;
     wgpu::Color {
         r: f64::from(c.0) / 255.0,

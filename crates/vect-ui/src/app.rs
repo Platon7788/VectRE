@@ -817,6 +817,8 @@ mod regions;
 mod sample;
 mod sample_store;
 mod shell;
+#[cfg(feature = "test-harness")]
+mod shots_api;
 mod strings;
 mod tool_windows;
 mod toolbar;

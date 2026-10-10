@@ -99,6 +99,10 @@ egui_material_icons = "0.8"
 rfd = "0.17"
 # Window / tray icon from app/VectRE.ico (same file the exe resource embeds).
 ico = "0.5"
+# Снимки экрана UI без окна (`vect-ui`, фича `test-harness`, `cargo xtask
+# shots`): кадр, отрисованный wgpu в текстуру, — в PNG. Та же 0.18, что уже
+# в графе.
+png = "0.18"
 tray-icon = { version = "0.26", default-features = false }
 # Process memory in measurement reports (tests of vect-db / vect-ui); `system` only. 0.39 is on `windows` 0.62 —
 # the same line as the rest of the graph (0.36 pulled a second, 0.61).

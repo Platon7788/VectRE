@@ -2,7 +2,7 @@
 //! Образец — E-NxT `crates/shell/src/event_loop.rs`. Не eframe.
 
 mod host;
-mod util;
+pub(crate) mod util;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;

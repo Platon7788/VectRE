@@ -19,6 +19,7 @@ mod ida;
 mod msf;
 mod msvc;
 mod outdated;
+mod shots;
 mod size_guard;
 mod split_verify;
 mod test_targets;
@@ -40,10 +41,11 @@ fn main() -> anyhow::Result<()> {
         Some("functions-audit") => functions_audit::functions_audit(&args[1..]),
         Some("outdated") => outdated::outdated(&args[1..]),
         Some("size") => size_guard::size(&args[1..]),
+        Some("shots") => shots::shots(&args[1..]),
         Some("split-verify") => split_verify::split_verify(&args[1..]),
         other => {
             eprintln!(
-                "usage: cargo xtask <check [<step>...] | gates [<step>...] | measure [<step>...] | fuzz [image_open|minidump_open] [<secs>] | corpus [--rebuild] [--only <name>] | traps [--rebuild] | compare-ghidra <exe> [--ghidra <dir>] [--pdb <file>] [--json <file>] [--out <dir>] [--limit <n>] [--c] [--all] | compare-ida <binary> [--ida-export <file>] [--idat <path>] [--ida-db <.i64>] [--pdb <file>] [--listing <file> | --no-names] [--limit <n>] [--json] | functions-audit <exe> | outdated [--offline] | size [--tighten] | split-verify --base <rev> --crate <path>>\n  (got: {other:?})"
+                "usage: cargo xtask <check [<step>...] | gates [<step>...] | measure [<step>...] | fuzz [image_open|minidump_open] [<secs>] | corpus [--rebuild] [--only <name>] | traps [--rebuild] | compare-ghidra <exe> [--ghidra <dir>] [--pdb <file>] [--json <file>] [--out <dir>] [--limit <n>] [--c] [--all] | compare-ida <binary> [--ida-export <file>] [--idat <path>] [--ida-db <.i64>] [--pdb <file>] [--listing <file> | --no-names] [--limit <n>] [--json] | functions-audit <exe> | outdated [--offline] | size [--tighten] | shots [--batch <name>] [<scene>...] | split-verify --base <rev> --crate <path>>\n  (got: {other:?})"
             );
             std::process::exit(2);
         }

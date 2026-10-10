@@ -54,6 +54,8 @@ mod sample_tabs;
 mod search_window;
 mod settings;
 mod shell;
+#[cfg(feature = "test-harness")]
+pub mod shots;
 pub mod single_instance;
 mod sound;
 mod status_bar;
