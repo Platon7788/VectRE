@@ -3,8 +3,6 @@
 //! Бинарь запускается по-настоящему: цепочка `anyhow` собирается в `main`, и
 //! проверить её иначе нельзя.
 
-use std::process::Command;
-
 const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
 
 #[test]
@@ -16,8 +14,10 @@ fn a_file_that_is_not_a_pe_is_reported_once_with_the_image_error_text() {
         Err(e) => e,
     };
 
-    let out =
-        Command::new(env!("CARGO_BIN_EXE_vectre")).args(["functions", path]).output().unwrap();
+    let out = vect_perf::app_dir::test_command(env!("CARGO_BIN_EXE_vectre"))
+        .args(["functions", path])
+        .output()
+        .unwrap();
     assert!(!out.status.success());
     assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
     let stderr = String::from_utf8(out.stderr).unwrap();
@@ -47,8 +47,11 @@ fn an_image_ending_past_the_address_space_is_reported_as_the_loaders_finding() {
     let Some(pe) = image_ending_past_the_address_space() else { return };
     let path = std::env::temp_dir().join("vect-cli-geometry.exe");
     std::fs::write(&path, &pe).unwrap();
-    let out =
-        Command::new(env!("CARGO_BIN_EXE_vectre")).arg("functions").arg(&path).output().unwrap();
+    let out = vect_perf::app_dir::test_command(env!("CARGO_BIN_EXE_vectre"))
+        .arg("functions")
+        .arg(&path)
+        .output()
+        .unwrap();
     let _ = std::fs::remove_file(&path);
     assert!(!out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();

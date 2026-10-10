@@ -181,18 +181,7 @@ async fn with_a_token_the_origin_check_comes_after_the_door() {
 /// и файл обнаружения — во временном каталоге, файлы пользователя тест не
 /// трогает никогда; каталог свежий — первый старт печатает ключ `default`.
 fn server_command() -> std::process::Command {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "vect-mcp-security-app-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("the app dir");
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_vectre-mcp"));
-    cmd.env(vect_mcp::credentials::APP_DIR_ENV, dir);
-    cmd
+    vect_perf::app_dir::test_command(env!("CARGO_BIN_EXE_vectre-mcp"))
 }
 
 #[test]

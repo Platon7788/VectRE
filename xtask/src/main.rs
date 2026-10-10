@@ -7,6 +7,7 @@
 // `#[allow]`); `deny`, а не `forbid`, потому что `forbid` не снимается.
 #![deny(unsafe_code)]
 
+mod app_dir;
 mod checks;
 mod compare;
 mod corpus;

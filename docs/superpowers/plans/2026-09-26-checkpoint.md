@@ -4067,8 +4067,69 @@ CodeView только в файле (`AddressOfRawData = 0`) на сверке �
 в stderr чужая строка хлебной крошки «the previous run of vectre.exe (pid …)
 ended while computing: vectre ssa notepad.exe» (прогон 703 с под нагрузкой
 сборок других агентов; не связано с каталогом отладки), повтор — PASS.
+*Поправка (APPDIR-1):* это не шум. Причина — `default_crumbs_dir` сторожа
+читал `%LOCALAPPDATA%\VectRE\crumbs` мимо `VECTRE_APP_DIR`, а `vectre`,
+запущенный тестом, не получал своего каталога: ребёнок печатал крошку
+чужого (прерванного) прогона и **удалял** её — отчёт владельца о падении
+пропадал. Исправлено в APPDIR-1 (ниже).
 `cargo xtask check` одним прогоном на `7bfd8d00` (код `d84b97e9`) — PASS, все 11 шагов
 (fmt, clippy, clippy-shipped, doc, doc-private, tests, tests-db, tests-lift, tests-mcp, tests-cli, deny).
 
 **Ресурсы.** `TMP`/`TEMP` — `target/tmp`; проба и выводы — `E:/tmp/dbg1`,
 удалено в конце пачки.
+
+## APPDIR-1 — каталог приложения одним правилом (сделано 2026-10-10, ветка `stage-appdir-1`, не влита)
+
+**Дефект.** В DBG-1 `mirror_test::a_non_code_address_is_an_error_with_the_cli_text`
+упал на строке «the previous run of vectre.exe (pid …) ended while computing:
+vectre ssa notepad.exe» в stderr. Причина: `vect_perf::governor::default_crumbs_dir`
+читал `%LOCALAPPDATA%\VectRE\crumbs` напрямую, мимо `VECTRE_APP_DIR`
+(`vect_mcp::credentials::app_dir`), а тесты, запускавшие `vectre`, своего
+каталога ребёнку не давали вовсе. Ребёнок печатал крошку чужого прерванного
+прогона и **удалял** её: отчёт владельца «прошлый запуск кончился посреди …»
+пропадал. Потеря данных, а не только нестабильный тест.
+
+**Было списано правило.** `credentials::app_dir` (`VECTRE_APP_DIR` →
+`%LOCALAPPDATA%\VectRE`), `governor::default_crumbs_dir` (только
+`LOCALAPPDATA`), `discovery::default_path` (через `credentials`), GUI
+`settings::default_artifacts_dir` (только `LOCALAPPDATA` → `scratch`).
+Настройки GUI и логи лежат рядом с exe; канал и мьютекс единственного
+экземпляра — по exe и SID пользователя, не по каталогу: не тронуты.
+
+**Стало.** `vect_perf::app_dir` — `APP_DIR_ENV`, `app_dir()` (непустой
+`VECTRE_APP_DIR`, иначе `%LOCALAPPDATA%\VectRE`, пустой `LOCALAPPDATA` — нет
+каталога), `for_tests()` (новый каталог `temp_dir()\vectre-test-app\<pid>-<n>`
+на каждый запуск ребёнка; старше суток — убираются), `test_command(bin)`.
+vect-perf — нижний общий крейт: от него уже зависят vect-cli, vect-mcp,
+vect-ui, а сторож живёт в нём самом; своих зависимостей от крейтов VectRE у
+него нет, циклов нет. `vect_mcp::credentials::{APP_DIR_ENV, app_dir}` —
+реэкспорт (публичные имена те же).
+
+**Тесты изолированы.** vect-cli: census, decomp_cli, not_a_pe, project_cli,
+search_cli, xrefs_cli; vect-mcp: `common::vectre_run` (mirror_test и др.),
+security_test, stdio_test; vect-ui: gui_mirror_test (`vectre`),
+single_instance_test (`vect-ui`). Мостовые тесты vect-mcp уже давали свой
+каталог (там же поддельный GUI-хост) — оставлены. Страховка: `cargo xtask
+check`/`gates` дают шагам свой `VECTRE_APP_DIR` (если не задан
+вызывающим) и удаляют его в конце.
+
+**Регресс-тест** `crates/vect-cli/tests/app_dir_test.rs`: крошка мёртвого
+процесса (pid 4000000001) в `LOCALAPPDATA` ребёнка — `vectre` с другим
+`VECTRE_APP_DIR` не печатает её и не удаляет; в том же каталоге — печатает
+один раз и убирает. На старом `default_crumbs_dir` оба случая — FAIL
+(крошка напечатана и удалена), на новом — PASS.
+
+**Проверки.** `cargo test -p vect-perf` (36), `-p vect-cli`, `-p vect-mcp`,
+`-p vect-ui` (683 + интеграционные) — PASS. Ворота (release):
+`memory_gate` PASS 304 с, `hostile_gate` PASS 423 с, `mirror_test` PASS 489 с,
+`gui_mirror_test` PASS 598 с. Остальные ворота наших бинарей не запускают.
+`cargo xtask check` одним прогоном на `6af5855a` (с чистого `target`) — PASS, все 11 шагов
+(fmt, clippy, clippy-shipped, doc, doc-private, tests, tests-db, tests-lift, tests-mcp,
+tests-cli, deny); первый прогон поймал `every_test_target_is_in_some_list` — новый
+`app_dir_test` добавлен в `tests-cli`, страховка xtask вынесена в `xtask/src/app_dir.rs`
+(`checks.rs` 894 строки, ниже порога предупреждения 900).
+`%LOCALAPPDATA%\VectRE` владельца — только чтение (`crumbs` пуст, изменён в
+01:19, до ветки).
+
+**Ресурсы.** `TMP`/`TEMP` — `target/tmp`; скретч — `E:/tmp/appdir1`, удалён
+в конце пачки.

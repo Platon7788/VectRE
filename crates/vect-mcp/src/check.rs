@@ -232,7 +232,7 @@ pub async fn run(discovery_path: Option<&Path>) -> Checked {
         Some(p) => {
             let _ = writeln!(out, "GUI discovery file: {}", p.display());
         }
-        None => out.push_str("GUI discovery file: none (no %LOCALAPPDATA%)\n"),
+        None => out.push_str("GUI discovery file: none (no VECTRE_APP_DIR or %LOCALAPPDATA%)\n"),
     }
     let ok = match &gui {
         Some(g) if g.url().is_some() => {

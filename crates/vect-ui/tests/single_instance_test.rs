@@ -308,7 +308,7 @@ fn the_binary_forwards_its_paths_and_exits_zero() {
     let Some((mut held, exe)) = hold_the_binary_lock() else { return };
     let rx = serve_to_channel(&mut held);
     let dir = cwd();
-    let out = std::process::Command::new(&exe)
+    let out = vect_perf::app_dir::test_command(&exe)
         .args(["rel.exe", "--", "--odd-name.dll"])
         .current_dir(&dir)
         .output()
@@ -339,7 +339,7 @@ fn the_binary_exits_two_when_the_running_instance_does_not_take_the_paths() {
         },
         Duration::from_millis(100),
     );
-    let out = std::process::Command::new(&exe).arg("x.exe").output().unwrap();
+    let out = vect_perf::app_dir::test_command(&exe).arg("x.exe").output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("did not respond") && err.contains("--new-instance"), "{err}");
@@ -350,10 +350,10 @@ fn the_binary_exits_two_when_the_running_instance_does_not_take_the_paths() {
 #[test]
 fn the_binary_prints_help_and_rejects_unknown_flags() {
     let exe = env!("CARGO_BIN_EXE_vect-ui");
-    let out = std::process::Command::new(exe).arg("--help").output().unwrap();
+    let out = vect_perf::app_dir::test_command(exe).arg("--help").output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stdout).contains("--new-instance"));
-    let out = std::process::Command::new(exe).arg("--bogus").output().unwrap();
+    let out = vect_perf::app_dir::test_command(exe).arg("--bogus").output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown option --bogus"));
 }

@@ -1,6 +1,7 @@
 //! Файл обнаружения GUI (MCP-1, дизайн 2026-10-05 §4.2):
-//! `%LOCALAPPDATA%\VectRE\gui-host.json` — запущен ли GUI, включён ли в нём
-//! хост MCP, порт и ключ моста.
+//! `<каталог приложения>\gui-host.json` (`VECTRE_APP_DIR` или
+//! `%LOCALAPPDATA%\VectRE`, [`vect_perf::app_dir`]) — запущен ли GUI,
+//! включён ли в нём хост MCP, порт и ключ моста.
 //!
 //! Пишет GUI: при старте (хост выключен), при каждом запуске / остановке
 //! хоста; удаляет при выходе. Читают `vectre-mcp --stdio` (мост: живой GUI с
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 /// Файл по умолчанию: `<каталог приложения>\gui-host.json`.
 #[must_use]
 pub fn default_path() -> Option<PathBuf> {
-    crate::credentials::app_dir().map(|d| d.join("gui-host.json"))
+    vect_perf::app_dir::app_dir().map(|d| d.join("gui-host.json"))
 }
 
 /// Что GUI пишет о себе.

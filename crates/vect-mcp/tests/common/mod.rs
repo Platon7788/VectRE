@@ -169,7 +169,8 @@ pub fn vectre(args: &[&str]) -> String {
 /// Успех, stdout и stderr подкоманды `vectre` — для отказов, чей текст
 /// сверяется с `is_error` инструмента.
 pub fn vectre_run(args: &[&str]) -> (bool, String, String) {
-    let out = std::process::Command::new(vectre_bin()).args(args).output().expect("vectre runs");
+    let out =
+        vect_perf::app_dir::test_command(vectre_bin()).args(args).output().expect("vectre runs");
     (
         out.status.success(),
         String::from_utf8(out.stdout).expect("vectre prints UTF-8"),

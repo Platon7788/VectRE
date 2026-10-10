@@ -293,11 +293,13 @@ pub fn default_projects_dir() -> PathBuf {
     PathBuf::from("VectRE").join("Projects")
 }
 
-/// Default scratch artifacts folder: LocalAppData/VectRE/scratch (or home).
+/// Default scratch artifacts folder: `<app dir>/scratch` (APPDIR-1:
+/// `VECTRE_APP_DIR` or LocalAppData/VectRE, [`vect_perf::app_dir`]), else
+/// under home.
 #[must_use]
 pub fn default_artifacts_dir() -> PathBuf {
-    if let Ok(base) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(base).join("VectRE").join("scratch");
+    if let Some(app) = vect_perf::app_dir::app_dir() {
+        return app.join("scratch");
     }
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         return PathBuf::from(home).join(".local").join("share").join("VectRE").join("scratch");

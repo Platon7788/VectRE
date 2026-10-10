@@ -13,6 +13,7 @@
 //! человеку в консоль и обе — в `logs/perf.log`, CLI с `--perf` печатает их в
 //! stderr) и в кольцо последних ([`recent`]: инструмент MCP `perf`).
 
+pub mod app_dir;
 mod build;
 mod file;
 pub mod governor;
