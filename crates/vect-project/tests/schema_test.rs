@@ -1,4 +1,4 @@
-//! Schema 4: каскад удаления образа, монотонные id, миграция 3 → 4 с
+//! Schema 4–5: каскад удаления образа, монотонные id, миграция 3 → 5 с
 //! чисткой сирот, `Locked` вместо «битого файла», неизвестная запись
 //! журнала не клинит undo.
 
@@ -26,7 +26,7 @@ impl Drop for Guard {
             let _ = std::fs::remove_file(p);
             // Миграция копирует файл старой схемы в `<файл>.v<N>.bak`:
             // без этого каждый прогон оставлял копии во временном каталоге.
-            for v in 1..=3 {
+            for v in 1..=4 {
                 let _ = std::fs::remove_file(vect_project::backup_path(p, v));
             }
         }
@@ -170,7 +170,7 @@ fn schema3_migrates_purging_orphans_and_seeding_the_id_counter() {
     let db = Database::open(&path).unwrap();
     let txn = db.begin_read().unwrap();
     let meta = txn.open_table(META).unwrap();
-    assert_eq!(meta.get("schema_version").unwrap().unwrap().value(), 4);
+    assert_eq!(meta.get("schema_version").unwrap().unwrap().value(), 5);
 }
 
 #[test]
@@ -337,7 +337,7 @@ fn a_write_open_backs_up_schema3_before_migrating() {
     assert_eq!(migration.backup, bak);
     assert_eq!(std::fs::read(&bak).unwrap(), before, "the backup is the file before migration");
     drop(project);
-    assert_eq!(schema_on_disk(&path), 4);
+    assert_eq!(schema_on_disk(&path), 5);
     assert_eq!(schema_on_disk(&bak), 3);
     // Второе открытие — уже без миграции и без новой копии.
     let project = Project::open(&path).unwrap();

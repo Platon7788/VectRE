@@ -166,6 +166,15 @@ pub struct PreparedImage {
 }
 
 impl PreparedImage {
+    /// Образ, уже захешированный вызывающим (вкладка GUI знает путь, вид и
+    /// sha256 с открытия): файл не читается — вызывающий ручается за хеш.
+    ///
+    /// # Errors
+    /// Путь не UTF-8.
+    pub fn known(path: &Path, kind: ImageKind, sha256: [u8; 32]) -> Result<Self, Error> {
+        Ok(Self { path: path_utf8(path)?.to_owned(), kind, pdb: None, sha256 })
+    }
+
     #[must_use]
     pub fn sha256(&self) -> [u8; 32] {
         self.sha256
@@ -299,6 +308,7 @@ fn cascade_delete(txn: &WriteTransaction, image_id: u64) -> Result<(), Error> {
         }
     }
     ops.retain(|_, (_, id, _, _, _)| id != image_id).map_err(Error::from_redb)?;
+    knowledge::cascade(txn, image_id)?;
     origin::cascade(txn, image_id, &seqs)
 }
 

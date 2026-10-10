@@ -67,6 +67,13 @@ const OP_ORIGINS: TableDefinition<u64, OpOriginRow> = TableDefinition::new("op_o
 type OwnerKey = (u8, u64, u64);
 const OWNERS: TableDefinition<OwnerKey, (&str, u64)> = TableDefinition::new("owners");
 
+/// Завести таблицы происхождения (схема 5 заводит их явно).
+pub(crate) fn create_tables(txn: &WriteTransaction) -> Result<(), Error> {
+    txn.open_table(OP_ORIGINS).map_err(Error::from_redb)?;
+    txn.open_table(OWNERS).map_err(Error::from_redb)?;
+    Ok(())
+}
+
 /// Вид элемента с владельцем.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ItemKind {

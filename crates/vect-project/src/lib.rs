@@ -10,6 +10,10 @@
 //! счётчика `meta.next_image_id` — чужие комментарии, seed'ы и кэш функций
 //! удалённого образа по наследству не переходят.
 //!
+//! **Хранилище образца** ([`samples`], SCR-1): тот же формат с одной
+//! записью `images` — знания пользователя об образце без проекта,
+//! `<каталог артефактов>/samples/<sha256[0..2]>/<sha256>.vectre`.
+//!
 //! **Чтение и запись.** [`Project::open_read`] — только чтение: общий
 //! замок redb, файл не меняется (ни миграции, ни заголовка при закрытии),
 //! старая схема читается как есть. [`Project::open`] — запись: файл старой
@@ -28,10 +32,12 @@ mod annotations;
 mod file_id;
 mod images;
 mod index;
+mod knowledge;
 mod migrate;
 pub mod origin;
 mod paths;
 mod region_policy;
+pub mod samples;
 mod sharing;
 
 pub use file_id::{FileId, FileMeta};
@@ -90,7 +96,15 @@ const FUNCTION_INDEX: TableDefinition<u64, &str> = TableDefinition::new("functio
 /// Schema 4: `comments` / `user_functions` / op kinds `comment` и
 /// `user_func` (появились в 3 без поднятия версии), монотонный
 /// `meta.next_image_id`, штампованный `function_index`.
-const SCHEMA_VERSION: u64 = 4;
+///
+/// Schema 5 (SCR-1): таблицы знаний `encoding_policy` / `class_names`,
+/// таблицы происхождения (`op_origins`, `owners`) и `region_policy` —
+/// заводятся явно, и удаление образа чистит их все; штамп индекса функций
+/// с версией обнаружения (F10). Сборка схемы 4 удалила бы образ, оставив
+/// его знания сиротами, и не знает версии в штампе — файл схемы 5 она не
+/// пишет (отказ «newer than this VectRE understands»).
+const SCHEMA_VERSION: u64 = 5;
+const SCHEMA_V4: u64 = 4;
 const SCHEMA_V3: u64 = 3;
 const SCHEMA_V2: u64 = 2;
 const SCHEMA_V1: u64 = 1;
@@ -101,6 +115,8 @@ const KEY_NEXT_IMAGE_ID: &str = "next_image_id";
 /// Ревизия содержимого: +1 в каждой записи ([`Project::revision`]).
 /// Аддитивный ключ — сборки без него его просто не читают.
 const KEY_REVISION: &str = "revision";
+/// `1` — файл — хранилище образца ([`samples`]), не проект.
+const KEY_SAMPLE_STORE: &str = "sample_store";
 const KIND_PE: &str = "pe";
 const KIND_MINIDUMP: &str = "minidump";
 const KIND_RENAME: &str = "rename";
@@ -435,6 +451,7 @@ impl Project {
         txn.open_table(USER_FUNCTIONS).map_err(Error::from_redb)?;
         txn.open_table(OPS).map_err(Error::from_redb)?;
         txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
+        knowledge::create_tables(&txn)?;
         txn.commit().map_err(Error::from_redb)?;
         Ok(Self { db: Db::Write(db), dir, schema: SCHEMA_VERSION, migration: None })
     }

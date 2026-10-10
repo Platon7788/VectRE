@@ -142,6 +142,33 @@ impl Project {
                 .ok_or_else(|| Error::NotAVectre("image id overflow".into()))?;
             let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
             meta.insert(KEY_NEXT_IMAGE_ID, next).map_err(Error::from_redb)?;
+            meta.insert(KEY_SCHEMA, SCHEMA_V4).map_err(Error::from_redb)?;
+        }
+        txn.commit().map_err(Error::from_redb)?;
+        Ok(())
+    }
+
+    /// Schema 4 → 5 (SCR-1): таблицы знаний и происхождения — явно;
+    /// сироты `region_policy` (сборки схемы 4 не чистили её при удалении
+    /// образа) — прочь; сохранённые индексы функций — прочь: их штамп без
+    /// версии обнаружения (F10) устарел весь, обнаружение пересчитает.
+    fn migrate_v4_to_v5(db: &Database) -> Result<(), Error> {
+        let txn = db.begin_write().map_err(Error::from_redb)?;
+        bump_revision(&txn)?;
+        let live: BTreeSet<u64> = {
+            let table = txn.open_table(IMAGES).map_err(Error::from_redb)?;
+            let mut ids = BTreeSet::new();
+            for entry in table.iter().map_err(Error::from_redb)? {
+                ids.insert(entry.map_err(Error::from_redb)?.0.value());
+            }
+            ids
+        };
+        knowledge::create_tables(&txn)?;
+        knowledge::drop_orphans(&txn, &live)?;
+        {
+            let mut index = txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
+            index.retain(|_, _| false).map_err(Error::from_redb)?;
+            let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
             meta.insert(KEY_SCHEMA, SCHEMA_VERSION).map_err(Error::from_redb)?;
         }
         txn.commit().map_err(Error::from_redb)?;
@@ -234,6 +261,9 @@ pub(super) fn migrate(db: &Database, version: u64) -> Result<(), Error> {
     }
     if version <= SCHEMA_V3 {
         Project::migrate_v3_to_v4(db)?;
+    }
+    if version <= SCHEMA_V4 {
+        Project::migrate_v4_to_v5(db)?;
     }
     Ok(())
 }
