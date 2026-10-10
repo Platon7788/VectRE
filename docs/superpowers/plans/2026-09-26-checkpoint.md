@@ -4192,6 +4192,8 @@ doctests, deny). `cargo xtask gates` — 17/18 PASS; `mirror_test` FAIL до з�
 его держит MCP-сервер `vectre` чужой сессии Claude (`vectre-mcp.exe --stdio`,
 родитель `claude.exe`, запущен 12:15), конфиг MCP указывает прямо в
 `target/release`. На профиле test (`0d0c3adf`, `-p`-шаги) все 18 ворот PASS.
+Повтор `cargo xtask gates mirror_test` на `df5341bc` в отдельном `CARGO_TARGET_DIR`
+(E:, удалён после; `target/release` всё ещё занят чужим MCP) — PASS, 1074 с.
 `cargo test -p xtask` — 81 PASS (ограды: покрытие таргетов, уникальность имён
 ворот/замеров, `--workspace` у шагов; страж: вторая ступень и отказ).
 
