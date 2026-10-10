@@ -123,9 +123,31 @@ after the decompiler fix below:
   panel speaks the program's language (RU/EN, switched live; PR-5). The
   window repaints only when new data is published — no continuous repaint
   while idle, whether it is open or not.
-- Views (tabs of the panel): timeline, flame graph, stats, call tree,
-  messages, insights, find zone, compare, locks, memory. Right-click a zone
-  → "Do not record" / "Record 1 of 10" silences a noisy call site live.
+- **Organisation** (PROF-1, 2026-10-10 — the same as egui-prof's
+  `prof-demo`): the window hosts the guided investigation
+  (`ProfPanel::show_guided`, variant C of egui-prof's UI proposal). On top,
+  the *source* — live process `VectRE <version> · pid N · <backend> · <GPU>`,
+  capture version, zones, completeness (losses), receiving / paused /
+  detached, *Follow live*, *Clear* (with confirmation), *Save*, *Export*,
+  *Baseline*. Then the *question* — time, memory, waits, compare — and the
+  steps *scope → evidence → object → check*; every expert view (timeline,
+  stats, call tree, flame, messages, insights, find zone, compare, locks,
+  memory, stack / source) stays one click away in *Tools*. Above the panel
+  VectRE keeps only what the program owns: *Memory accounting* and *Stacks*
+  (our allocator), the `prof-viewer` state and the last save / load result.
+  Right-click a zone → "Do not record" / "Record 1 of 10" silences a noisy
+  call site live.
+- **Program metrics live in the recording** (the former F12 HUD is gone —
+  FPS, frame time and its histogram are the frame bar with the 60 fps
+  budget; ui / tessellate / gpu are zones). Plot lanes: `memory.private`
+  (private bytes, every 10 ms), `memory.ceiling`, `memory.pressure` (0
+  normal … 3 trip) and `process.cpu` (% of the machine, every 250 ms) from
+  the memory governor thread; `worker.queue` (jobs waiting for the pool);
+  `mcp.wall` / `mcp.queued` per agent call. Messages: every log event of
+  VectRE's crates (the console's targets — pressure changes, trips, agent
+  calls with their time, warnings) is a timeline message; Warn and Error
+  carry their call stack, and so do waits on `prof_core::sync` locks.
+  Saved `.prof` files keep all of it, the baseline compares it.
 - **Navigating the timeline** (egui-prof defaults since 2026-09-27, stages
   1–4; VectRE sets no `ProfConfig`, so these are what the window does):
   - *Live view*: the view follows the newest data (**● Live** in the
@@ -153,11 +175,13 @@ after the decompiler fix below:
   - The ruler shows time since the recording started; zone labels carry
     their duration when it fits; plots and counters scale to the visible
     window.
-- Toolbar **Save** writes a `.prof` capture, **Export** a Chrome Trace JSON
+- **Save** writes a `.prof` capture, **Export** a Chrome Trace JSON
   (Perfetto); both ask for a path and run on the panel's I/O thread
   (`ProfPanel::save_to` / `export_chrome_trace` / `load_baseline`, written
-  via `<path>.part` + rename). Double-click in stats / tree ("go to
-  source") copies `file:line` to the clipboard.
+  via a temporary file + rename). VectRE has no source editor: "go to
+  source" (stats / tree) copies `file:line`, "Open in IDE" (Stack / Source)
+  copies `file:line[:column]` of the file found on disk — paste it into the
+  IDE.
 - **Compare with a baseline**: in the *Compare* view either take the current
   history as the baseline in one click (before / after inside one session),
   or load a saved `.prof` (also one recorded by `vectre --prof`).
@@ -170,6 +194,11 @@ after the decompiler fix below:
   triples worker CPU and the history lags behind (see the CPU table above);
   `VECTRE_PROF_ALLOC_SAMPLE=65536` costs +39 % and loses nothing. The
   record itself takes memory; off, the wrapper is one load per allocation.
+  The panel's own frame is not accounted; the window is embedded in
+  VectRE's only viewport (the host is one winit window, no egui
+  multi-viewport), so egui's tessellation of the whole frame while the
+  window is open is accounted to the separate pool `egui-frame`
+  (egui-prof's frame-tail plugin) — filter it out under *Memory → Pools*.
 - **Locks**: the worker queue, the slot map (`worker/slots.rs`) and the log
   ring are `prof_core::sync` locks — contention and long holds show in the
   *Locks* view and as a band on thread lanes.

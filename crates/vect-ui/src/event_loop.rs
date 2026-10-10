@@ -16,7 +16,6 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::window::{Window, WindowId};
 
 use crate::app::App;
-use crate::diag::Diagnostics;
 use crate::gpu::GpuState;
 use crate::logs::{self, LogRing, RING_CAPACITY, RingBufferLayer};
 use crate::profiling::{Options as ProfOptions, Profiling};
@@ -38,13 +37,16 @@ const MIN_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
 pub fn run(paths: Vec<std::path::PathBuf>, instance: Option<Listener>) -> Result<()> {
     crate::panic_hook::install();
-    init_tracing();
+    // До журнала, окна и воркера: `VECTRE_PROF=1` пишет и их запуск, а
+    // события журнала становятся сообщениями таймлайна (слой профайлера).
+    let mut profiling = Profiling::install(ProfOptions::from_env());
+    init_tracing(&profiling);
+    // Транспорт во внешний `prof-viewer` — после журнала: его итог виден.
+    profiling.start_transport();
     // LOG-1: версия и коммит в машинной строке; отчёты — в консоль и
     // `logs/perf.log`.
     vect_perf::set_build_from_env!();
     crate::perf_log::install();
-    // До окна и воркера: `VECTRE_PROF=1` пишет и их запуск.
-    let profiling = Profiling::install(ProfOptions::from_env());
     let result = run_inner(paths, instance, profiling);
     if let Err(e) = &result {
         report_fatal(e);
@@ -99,7 +101,7 @@ enum UserEvent {
     Forward(Forwarded),
 }
 
-fn init_tracing() {
+fn init_tracing(profiling: &Profiling) {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::{EnvFilter, Layer, fmt};
@@ -118,8 +120,14 @@ fn init_tracing() {
     let ring = LogRing::new(RING_CAPACITY);
     logs::install_global_ring(ring.clone());
     let ring_layer = RingBufferLayer::new(ring).with_filter(ring_filter);
+    // PROF-1: события журнала программы (те же цели, что у консоли) —
+    // сообщения таймлайна egui-prof; без записи слой отвечает одной
+    // загрузкой флага.
+    let prof_layer = profiling.tracing_layer();
 
-    if let Err(e) = tracing_subscriber::registry().with(fmt_layer).with(ring_layer).try_init() {
+    if let Err(e) =
+        tracing_subscriber::registry().with(fmt_layer).with(ring_layer).with(prof_layer).try_init()
+    {
         // ENG-14: a second subscriber (tests, embedding) is not fatal, but say so.
         eprintln!("vect-ui: tracing subscriber not installed: {e}");
     }
@@ -148,7 +156,6 @@ struct ActiveHost {
     egui_state: egui_winit::State,
     renderer: Renderer,
     app: App,
-    diag: Diagnostics,
     /// Профайлер процесса и его окно (F11).
     profiling: Profiling,
     tray: Tray,

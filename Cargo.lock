@@ -3569,6 +3569,8 @@ dependencies = [
  "prof-fast",
  "prof-stack",
  "thread-id",
+ "tracing-core",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -5477,6 +5479,7 @@ version = "0.1.0"
 dependencies = [
  "libmimalloc-sys",
  "mimalloc",
+ "prof-core",
  "tracing",
  "windows-sys 0.61.2",
 ]

@@ -100,7 +100,7 @@ rfd = "0.17"
 # Window / tray icon from app/VectRE.ico (same file the exe resource embeds).
 ico = "0.5"
 tray-icon = { version = "0.26", default-features = false }
-# HUD process CPU/RSS (F12); `system` only. 0.39 is on `windows` 0.62 —
+# Process memory in measurement reports (tests of vect-db / vect-ui); `system` only. 0.39 is on `windows` 0.62 —
 # the same line as the rest of the graph (0.36 pulled a second, 0.61).
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 # Профайлер владельца (замена puffin): ядро `prof-core` в `../useful-lib`

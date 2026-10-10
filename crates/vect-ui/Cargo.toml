@@ -63,14 +63,16 @@ vect-decomp.workspace = true
 vect-disasm.workspace = true
 tracing.workspace    = true
 tracing-subscriber.workspace = true
-sysinfo.workspace    = true
 # STR-UI: фильтр окна «Строки» — подстрока и регулярное выражение.
 regex.workspace      = true
 # Профайлер (F11, `profiling.rs`): зоны и блокировки ядра, панель, учёт
 # памяти (`#[global_allocator]` крейта — обёртка `prof-alloc`; выключенный
 # учёт стоит одной загрузки флага на выделение). Ядро — с умолчаниями (TSC,
-# lz4 для «Сохранить .prof», Chrome Trace).
-prof-core = { workspace = true, default-features = true }
+# lz4 для «Сохранить .prof», Chrome Trace); PROF-1: `callstack` — стеки
+# сообщений Warn+ и ожиданий блокировок (`CallstackConfig`, как в демо
+# egui-prof), `tracing` — события журнала программы становятся сообщениями
+# таймлайна (`prof_core::tracing::ProfLayer`, только события, не спаны).
+prof-core = { workspace = true, default-features = true, features = ["callstack", "tracing"] }
 prof-alloc.workspace = true
 egui-prof.workspace  = true
 vect-print.workspace = true
@@ -118,6 +120,10 @@ rmcp = { workspace = true, features = ["client", "transport-streamable-http-clie
 reqwest = { version = "0.13", default-features = false }
 # Хаб: перетаскивание мышью по кадрам (`project_hub` тесты).
 egui-test-rig.workspace = true
+# Частные байты процесса в отчётах замеров (`autoanalyze_memory`,
+# `cpu_cost`, `gui_*_measure`). Программе не нужен: CPU и память процесса
+# на таймлайне профайлера пишет сторож памяти (`vect_perf::governor`).
+sysinfo.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 # Замер цены профайлера (`app/cpu_cost.rs`, PR-6): CPU потоков пула по

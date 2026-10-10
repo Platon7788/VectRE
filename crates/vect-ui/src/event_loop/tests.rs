@@ -1,5 +1,5 @@
 use super::util::{
-    backend_slug, compute_default_main_size, ground_clear_color, merge_pass_action, ms,
+    backend_slug, compute_default_main_size, ground_clear_color, merge_pass_action,
     next_paint_deadline, run_frame, to_winit_resize,
 };
 use super::*;
@@ -46,11 +46,6 @@ fn backend_slug_covers_dx12_without_a_window() {
     assert_eq!(backend_slug(wgpu::Backend::Dx12), "dx12");
     assert_eq!(backend_slug(wgpu::Backend::Vulkan), "vk");
     assert_eq!(backend_slug(wgpu::Backend::Noop), "noop");
-}
-
-#[test]
-fn ms_converts_a_frame_budget() {
-    assert!((ms(Duration::from_micros(16_667)) - 16.667).abs() < 0.01);
 }
 
 #[test]
