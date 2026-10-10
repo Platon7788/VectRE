@@ -41,8 +41,8 @@ const LUA: &str = "lua-x64-O2.exe";
 const STRINGS: &str = "strings-x64-Od.exe";
 const CALLS: &str = "calls-x64-Od.exe";
 
-/// Высота полосы сцены `tabs` (заголовок, навигатор, вкладки), px кадра.
-const TABS_STRIP: u32 = 120;
+/// Угол кадра сцены `tabs` (заголовок, вкладки, навигатор), px кадра.
+const TABS_STRIP: [u32; 2] = [800, 80];
 
 /// Сцены по порядку: имя файла и что делает.
 pub const SCENES: &[(&str, &str)] = &[
@@ -291,15 +291,15 @@ impl Stage {
         Ok(())
     }
 
-    /// Ещё один кадр — отрисовать и записать (`crop` — только полосу
-    /// сверху этой высоты, увеличенную вдвое: разглядеть мелочи).
-    fn shoot(&mut self, path: &Path, crop: Option<u32>) -> Result<()> {
+    /// Ещё один кадр — отрисовать и записать (`crop` — только левый
+    /// верхний угол этого размера, увеличенный вдвое: разглядеть мелочи).
+    fn shoot(&mut self, path: &Path, crop: Option<[u32; 2]>) -> Result<()> {
         let f = self.frame(vec![]);
         let rgba = self.gpu.render(&self.ctx, f.shapes, f.pixels_per_point)?;
         match crop {
             None => gpu::write_png(path, SIZE, &rgba),
-            Some(h) => {
-                let (size, px) = gpu::crop_top_2x(SIZE, &rgba, h);
+            Some(c) => {
+                let (size, px) = gpu::crop_2x(SIZE, &rgba, c);
                 gpu::write_png(path, size, &px)
             }
         }

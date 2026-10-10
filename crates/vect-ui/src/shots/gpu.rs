@@ -209,13 +209,14 @@ pub(crate) fn write_png(path: &std::path::Path, size: [u32; 2], rgba: &[u8]) -> 
     Ok(())
 }
 
-/// Верхняя полоса `height` px кадра `size`, увеличенная вдвое (каждый пиксель
-/// — квадрат 2 × 2, без сглаживания).
-pub(crate) fn crop_top_2x(size: [u32; 2], rgba: &[u8], height: u32) -> ([u32; 2], Vec<u8>) {
-    let (w, h) = (size[0] as usize, height.min(size[1]) as usize);
+/// Левый верхний угол `crop` px кадра `size`, увеличенный вдвое (каждый
+/// пиксель — квадрат 2 × 2, без сглаживания).
+pub(crate) fn crop_2x(size: [u32; 2], rgba: &[u8], crop: [u32; 2]) -> ([u32; 2], Vec<u8>) {
+    let stride = size[0] as usize;
+    let (w, h) = (crop[0].min(size[0]) as usize, crop[1].min(size[1]) as usize);
     let mut out = Vec::with_capacity(w * h * 16);
     for y in 0..h {
-        let row = &rgba[y * w * 4..(y + 1) * w * 4];
+        let row = &rgba[y * stride * 4..(y * stride + w) * 4];
         let mut wide = Vec::with_capacity(w * 8);
         for px in row.chunks_exact(4) {
             wide.extend_from_slice(px);
@@ -224,5 +225,5 @@ pub(crate) fn crop_top_2x(size: [u32; 2], rgba: &[u8], height: u32) -> ([u32; 2]
         out.extend_from_slice(&wide);
         out.extend_from_slice(&wide);
     }
-    ([size[0] * 2, h as u32 * 2], out)
+    ([w as u32 * 2, h as u32 * 2], out)
 }

@@ -12,7 +12,7 @@ use crate::windows::{WindowSpec, tool_window};
 /// Окно черновика: по центру при первом показе; крестика нет — черновик
 /// уходит только явной кнопкой («Применить», «Удалить черновик»).
 const RECOVERY_WINDOW: WindowSpec =
-    WindowSpec::sized_centered([460.0, 300.0], [360.0, 220.0], [1000.0, 800.0]).without_close();
+    WindowSpec::sized_centered([460.0, 210.0], [360.0, 180.0], [1000.0, 800.0]).without_close();
 
 fn reason_key(reason: egui_listing::EditInterruptionReason) -> Key {
     use egui_listing::EditInterruptionReason::*;

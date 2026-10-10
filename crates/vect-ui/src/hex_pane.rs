@@ -277,12 +277,22 @@ pub(crate) fn show(
         &pane.regions,
         cfg,
         &crate::theme::hex_theme(),
-        &KeyMap::default(),
+        &keymap(),
         &mut pane.state,
         names,
     ))
 }
 
+/// Раскладка hex — умолчание крейта, кроме слотов закладок: Ctrl+1…9 —
+/// вкладки образцов (UIA-3), поэтому переход к слоту — Alt+цифра, запись —
+/// Ctrl+Alt+цифра, как в листинге.
+fn keymap() -> KeyMap {
+    KeyMap {
+        bookmark_slot_goto: egui::Modifiers::ALT,
+        bookmark_slot_set: egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+        ..KeyMap::default()
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

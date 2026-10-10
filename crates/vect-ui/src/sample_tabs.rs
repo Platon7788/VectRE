@@ -1,15 +1,18 @@
 //! Полоса вкладок образцов на [`egui_tabs::TabControl`].
 //!
-//! Раньше `App::image_tabs` рисовал каждую вкладку сам (`Frame` + `Label` +
-//! свой крестик 24×24, свой «•» фонового автоанализа); после A13 полоса —
-//! готовый виджет, а этот модуль держит две обязанности: (1) синхронизирует
+//! Модуль держит две обязанности: (1) синхронизирует
 //! `TabControl<SampleTabItem>` с `ViewState::images` каждый кадр (добавить
 //! новый образ, обновить имя/подсказку/статус, удалить закрытый, выставить
-//! активную) и (2) переводит [`TabAction`] виджета в события уровня App —
-//! `Activate`/`CloseRequested`/`Reordered`. `defer_close = true` в
-//! конфиге — крестик (и средняя кнопка) не удаляет вкладку сразу, а даёт
-//! `CloseRequested`; своё подтверждение открывает App через
-//! [`ConfirmKind`][crate::confirm].
+//! активную) и (2) переводит действия виджета в события уровня App —
+//! [`SampleTabEvent`]. `defer_close = true` в конфиге — крестик, средняя
+//! кнопка и Ctrl+W не удаляют вкладку сразу, а дают `CloseRequested`; своё
+//! подтверждение открывает App через [`ConfirmKind`][crate::confirm].
+//!
+//! Вид — пресет крейта `TabControlConfig::compact()` (выбор владельца,
+//! 2026-10-11) с нашими полями поведения поверх; цвета — мост палитры
+//! (`crate::theme::tab_theme`). Клавиши крейта (`keyboard_shortcuts`):
+//! Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+PgUp / Ctrl+PgDn, Ctrl+1…8 / Ctrl+9
+//! (последняя), Ctrl+W. Правый клик — меню вкладки ([`TabMenu`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -19,6 +22,7 @@ use egui_tabs::{
 };
 use vect_project::ImageKind;
 
+use crate::i18n::{Key, Locale};
 use crate::view::ImageTab;
 
 /// Тег типа образа в бейдже вкладки: «PE» / «DMP».
@@ -43,6 +47,9 @@ pub struct SampleTabItem {
     /// показывает точку-статус после имени. Для активной вкладки прогресс
     /// показывает навигатор, а не полоса — поэтому здесь всегда `None`.
     pub busy: Option<(usize, usize)>,
+    /// У вкладки есть несохранённое (`App::has_unsaved` — то же, от чего
+    /// зелёная «Сохранить»).
+    pub dirty: bool,
     /// Вкладка — активная (из `sync`): тег типа зелёным (`ok`), у
     /// остальных — muted.
     pub active: bool,
@@ -67,10 +74,14 @@ impl TabItem for SampleTabItem {
 
     fn status(&self) -> TabStatus {
         if self.busy.is_some() {
-            // Warning-точка — тёплого цвета (`palette.warn`), сразу видно на
-            // тёмной полосе. Dirty здесь нельзя: виджет тогда прячет крестик,
-            // а закрывать грязную вкладку — можно, только со своим confirm.
+            // Идёт фоновый автоанализ — тёплая точка (`palette.warn`) после
+            // имени: он важнее несохранённого (сохранится и после него).
             TabStatus::Warning
+        } else if self.dirty {
+            // Несохранённое: точка в слоте крестика, на наведении она
+            // становится крестиком (README крейта «Status dots»); закрытие
+            // идёт тем же `CloseRequested` и нашим confirm с «Сохранить».
+            TabStatus::Dirty
         } else {
             // Явно: без точки (зелёной «Active» у нас не было и нет).
             TabStatus::None
@@ -100,17 +111,32 @@ impl TabItem for SampleTabItem {
     }
 }
 
-/// События виджета, которые App разбирает после [`SampleTabs::render`], в
-/// порядке возникновения за кадр (`TabControl::show`).
+/// События полосы, которые App разбирает после [`SampleTabs::render`], в
+/// порядке возникновения за кадр.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SampleTabEvent {
-    /// Клик по имени/бейджу вкладки.
+    /// Клик по имени/бейджу вкладки, Ctrl+Tab, Ctrl+цифра.
     Activate(u64),
-    /// Крестик или средняя кнопка (`defer_close` перевёл закрытие в
-    /// `CloseRequested`); App открывает `ConfirmKind::CloseTab`/`CloseTabDirty`.
+    /// Крестик, средняя кнопка, Ctrl+W, «Закрыть» в меню (`defer_close`
+    /// перевёл закрытие в `CloseRequested`); App открывает
+    /// `ConfirmKind::CloseTab`/`CloseTabDirty`.
     CloseRequested(u64),
+    /// Меню: «Закрыть остальные» / «Закрыть вкладки справа» — эти вкладки
+    /// (не пусто), App подтверждает их одним `ConfirmKind::CloseTabs`.
+    CloseMany(Vec<u64>),
+    /// Меню: «Копировать путь» файла вкладки.
+    CopyPath(u64),
     /// Drag-reorder применён виджетом; порядок `image_id` уже новый.
     Reordered(Vec<u64>),
+}
+
+/// Пункт меню вкладки (правый клик).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabMenu {
+    Close,
+    CloseOthers,
+    CloseToRight,
+    CopyPath,
 }
 
 /// Полоса вкладок образцов — обёртка над [`TabControl<SampleTabItem>`].
@@ -126,49 +152,65 @@ pub struct SampleTabs {
     /// подсказка и заголовок пересобираются только при их смене, не на
     /// каждый кадр.
     tip_src: HashMap<u64, (Option<String>, std::path::PathBuf)>,
+    /// Вкладка, чьё меню открыто (правый клик), пока меню на экране.
+    menu_tab: Option<TabId>,
+    /// Язык подписей AccessKit полосы (`close_label` …), уже в конфиге.
+    labels: Option<Locale>,
+}
+
+/// Конфиг полосы: вид и геометрия — пресет `compact()` крейта (явно, а не
+/// `Default`: смена умолчания крейта не меняет наш вид), поверх — только
+/// поля поведения.
+fn strip_config() -> TabControlConfig {
+    TabControlConfig {
+        // `defer_close = true`: крестик даёт `CloseRequested`, виджет
+        // вкладку НЕ удаляет; App показывает свою `ConfirmKind` и после
+        // «Закрыть» зовёт [`SampleTabs::close`]. Наш модал в i18n
+        // (RU/EN); встроенный `confirm_close` — русская модалка с
+        // зашитым текстом, поэтому он выключен.
+        defer_close: true,
+        confirm_close: false,
+        // «Добавить» есть у навигатора («Открыть образ»), полосе не нужна.
+        show_add_button: false,
+        // Overflow-выпадашка (▾) появляется, когда вкладок больше, чем
+        // помещается в ленту.
+        overflow_dropdown: true,
+        drag_reorder: true,
+        closable: true,
+        // Крестик — у каждой вкладки (умолчание крейта прячет его у
+        // неактивных без наведения).
+        close_on_hover_only: false,
+        // Средняя кнопка закрывает — через `defer_close`, то есть тем же
+        // `CloseRequested` и нашим подтверждением.
+        middle_click_close: true,
+        // Warning-точка фонового автоанализа не пульсирует: пульс держит
+        // перерисовку ≈30 Гц всё время прогона (минуты на больших
+        // образах) ради одной точки.
+        pulse_status: false,
+        animate_open: true,
+        // Клавиши вкладок без фокуса полосы (листинг почти всегда в
+        // фокусе); в поле ввода крейт их не берёт. С зажатым Alt полоса
+        // клавиш не берёт вовсе (`render`): Ctrl+Alt+цифра — слоты
+        // закладок листинга и hex.
+        keyboard_shortcuts: true,
+        // Имя + бейдж-тег «PE»/«DMP» + крестик: при 240 px длинное имя
+        // зажималось. 320 px — запас под ~28 символов имени. Ширины — от
+        // содержимого вкладки, а не от вида пресета.
+        tab_max_width: 320.0,
+        // Минимум чуть шире: даже пустое имя оставит место для тега.
+        tab_min_width: 96.0,
+        ..TabControlConfig::compact()
+    }
 }
 
 impl Default for SampleTabs {
     fn default() -> Self {
-        let cfg = TabControlConfig {
-            // `defer_close = true`: крестик даёт `CloseRequested`, виджет
-            // вкладку НЕ удаляет; App показывает свою `ConfirmKind` и после
-            // «Закрыть» зовёт [`SampleTabs::close`]. Наш модал в i18n
-            // (RU/EN); встроенный `confirm_close` — русская модалка с
-            // зашитым текстом, поэтому он выключен.
-            defer_close: true,
-            confirm_close: false,
-            // «Добавить» есть у навигатора («Открыть образ»), полосе не нужна.
-            show_add_button: false,
-            // Overflow-выпадашка (▾) появляется, когда вкладок больше, чем
-            // помещается в ленту — сейчас у нас их не бывает много, но
-            // пусть будет: пропадёт нижняя вкладка при разбитом окне.
-            overflow_dropdown: true,
-            drag_reorder: true,
-            closable: true,
-            // Крестик — у каждой вкладки, как было до волны egui-tabs
-            // 23.09 (новое умолчание прячет его у неактивных без наведения).
-            close_on_hover_only: false,
-            // Средняя кнопка закрывает — через `defer_close`, то есть тем же
-            // `CloseRequested` и нашим подтверждением.
-            middle_click_close: true,
-            // Warning-точка фонового автоанализа не пульсирует: пульс держит
-            // перерисовку ≈30 Гц всё время прогона (минуты на больших
-            // образах) ради одной точки.
-            pulse_status: false,
-            animate_open: true,
-            // Имя + бейдж-тег «PE»/«DMP» + крестик: при виджет-дефолте
-            // 240 px длинное имя зажималось. 320 px — запас под ~28
-            // символов имени в 13pt proportional.
-            tab_max_width: 320.0,
-            // Минимум чуть шире: даже пустое имя оставит место для тега.
-            tab_min_width: 96.0,
-            ..Default::default()
-        };
         Self {
-            ctl: TabControl::with_config("vect_sample_tabs", cfg),
+            ctl: TabControl::with_config("vect_sample_tabs", strip_config()),
             by_iid: HashMap::new(),
             tip_src: HashMap::new(),
+            menu_tab: None,
+            labels: None,
         }
     }
 }
@@ -176,6 +218,19 @@ impl Default for SampleTabs {
 impl SampleTabs {
     pub fn set_theme(&mut self, theme: TabTheme) {
         self.ctl.theme = theme;
+    }
+
+    /// Подписи AccessKit полосы (крестик, «+», «▾») на языке интерфейса;
+    /// конфиг трогается только при смене языка.
+    pub fn set_locale(&mut self, locale: Locale) {
+        if self.labels == Some(locale) {
+            return;
+        }
+        self.labels = Some(locale);
+        let c = &mut self.ctl.config;
+        c.close_label = locale.t(Key::CloseTabTitle).to_owned();
+        c.add_label = locale.t(Key::TabsAdd).to_owned();
+        c.overflow_label = locale.t(Key::TabsOverflow).to_owned();
     }
 
     /// `true`, если в полосе нет ни одной вкладки. Полосу пусто не рисуем —
@@ -190,10 +245,13 @@ impl SampleTabs {
     /// виджет, и полагаться на них проще, чем считать глифы в кадре.
     #[cfg(test)]
     pub fn is_busy(&self, image_id: u64) -> bool {
-        self.by_iid
-            .get(&image_id)
-            .and_then(|&tid| self.ctl.get(tid))
-            .is_some_and(|it| it.busy.is_some())
+        self.item(image_id).is_some_and(|it| it.busy.is_some())
+    }
+
+    /// Вкладка образа в виджете (тесты).
+    #[cfg(test)]
+    pub(crate) fn item(&self, image_id: u64) -> Option<&SampleTabItem> {
+        self.by_iid.get(&image_id).and_then(|&tid| self.ctl.get(tid))
     }
 
     /// Синхронизировать полосу с состоянием App за один кадр: добавить
@@ -204,9 +262,8 @@ impl SampleTabs {
     /// событие `Reordered`, иначе новые вкладки будут появляться в конце
     /// независимо от `ViewState`.
     ///
-    /// `busy` — замыкание, а не мапа, чтобы вызвать `App::aa_progress`
-    /// без лишнего клона; в App его удобно предвычислить в `HashMap` и
-    /// передать `|iid| map.get(&iid).copied()`.
+    /// `busy` и `dirty` — замыкания, а не мапы, чтобы спросить App без
+    /// лишнего клона.
     pub fn sync(
         &mut self,
         images: &[ImageTab],
@@ -214,6 +271,7 @@ impl SampleTabs {
         project_tip: Option<&str>,
         unlocked: &HashSet<u64>,
         busy: impl Fn(u64) -> Option<(usize, usize)>,
+        dirty: impl Fn(u64) -> bool,
     ) {
         // 1) Удалить исчезнувшие. Собираем сначала, потом трогаем — иначе
         //    Iterator::for_each на by_iid.keys() пересекётся с remove.
@@ -237,6 +295,7 @@ impl SampleTabs {
         for img in images {
             let unlocked_v = unlocked.contains(&img.image_id);
             let busy_v = busy(img.image_id);
+            let dirty_v = dirty(img.image_id);
             let active_v = current == Some(img.image_id);
             if let Some(&tid) = self.by_iid.get(&img.image_id) {
                 let tip_changed = self
@@ -255,6 +314,7 @@ impl SampleTabs {
                     }
                     it.unlocked = unlocked_v;
                     it.busy = busy_v;
+                    it.dirty = dirty_v;
                     it.active = active_v;
                 }
                 if tip_changed {
@@ -272,6 +332,7 @@ impl SampleTabs {
                     tooltip,
                     unlocked: unlocked_v,
                     busy: busy_v,
+                    dirty: dirty_v,
                     active: active_v,
                     agents: 0,
                     agents_tip: String::new(),
@@ -280,12 +341,15 @@ impl SampleTabs {
             }
         }
         // 3) Активная. Виджет уже показывает её же, если она не менялась;
-        //    но при внешней смене (клик по функции из другого модуля,
-        //    открытие проекта) — здесь единственная точка синхронизации.
+        //    при внешней смене (клик по функции из другого модуля, агент,
+        //    открытие проекта) — здесь единственная точка синхронизации, и
+        //    вкладка прокручивается в видимую часть ленты.
         if let Some(iid) = current
             && let Some(&tid) = self.by_iid.get(&iid)
+            && self.ctl.active() != Some(tid)
         {
             self.ctl.set_active(tid);
+            self.ctl.scroll_to(tid);
         }
     }
 
@@ -306,15 +370,63 @@ impl SampleTabs {
         };
     }
 
-    /// Отрисовать полосу и вернуть события кадра в порядке возникновения.
+    /// Отрисовать полосу и её меню, вернуть события кадра по порядку.
     ///
-    /// `TabControl::show`, а не `render`: `render` отдаёт одно «самое
-    /// значимое» действие, и `Activated` в кадре с `CloseRequested` или
-    /// `Reordered` терялся бы. Вкладку виджет сам не закрывает
-    /// (`defer_close`), так что `Closed` здесь не бывает.
-    pub fn render(&mut self, ui: &mut Ui) -> Vec<SampleTabEvent> {
-        let resp = self.ctl.show(ui);
-        self.events_of(resp.actions())
+    /// `show_with_shortcut_owner`, а не `render`: `render` отдаёт одно
+    /// «самое значимое» действие, и `Activated` в кадре с `CloseRequested`
+    /// или `Reordered` терялся бы. Вкладку виджет сам не закрывает
+    /// (`defer_close`), так что `Closed` здесь не бывает. С зажатым Alt
+    /// клавиш полоса не берёт: `consume_key` крейта не смотрит на лишний
+    /// Alt, и Ctrl+Alt+цифра (слот закладки листинга и hex) ушла бы в
+    /// Ctrl+цифру вкладок. Меню — `context_menu_requested` крейта и
+    /// всплывающее меню egui (у `show_with_context_menu` нет владельца
+    /// клавиш).
+    pub fn render(&mut self, ui: &mut Ui, locale: Locale) -> Vec<SampleTabEvent> {
+        let alt = ui.input(|i| i.modifiers.alt);
+        let resp = self.ctl.show_with_shortcut_owner(ui, !alt);
+        let mut events = self.events_of(resp.actions());
+        if let Some(tid) = resp.context_menu_requested() {
+            self.menu_tab = Some(tid);
+        }
+        let popup_id = ui.id().with("vect_sample_tab_menu");
+        let Some(tid) = self.menu_tab.filter(|&t| self.ctl.get(t).is_some()) else {
+            self.menu_tab = None;
+            egui::Popup::close_id(ui.ctx(), popup_id);
+            return events;
+        };
+        let (others, right) = (self.others(tid), self.to_the_right(tid));
+        let (any_others, any_right) = (!others.is_empty(), !right.is_empty());
+        let open = resp.context_menu_requested().map(|_| egui::SetOpenCommand::Bool(true));
+        let shown = egui::Popup::new(
+            popup_id,
+            ui.ctx().clone(),
+            egui::PopupAnchor::PointerFixed,
+            ui.layer_id(),
+        )
+        .kind(egui::PopupKind::Menu)
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .style(egui::containers::menu::menu_style)
+        .open_memory(open)
+        .show(|ui| menu_items(ui, locale, any_others, any_right));
+        match shown {
+            None => self.menu_tab = None,
+            Some(r) => {
+                let iid = self.ctl.get(tid).map(|t| t.image_id);
+                let event = match (r.inner, iid) {
+                    (Some(TabMenu::Close), Some(iid)) => Some(SampleTabEvent::CloseRequested(iid)),
+                    (Some(TabMenu::CloseOthers), _) => Some(SampleTabEvent::CloseMany(others)),
+                    (Some(TabMenu::CloseToRight), _) => Some(SampleTabEvent::CloseMany(right)),
+                    (Some(TabMenu::CopyPath), Some(iid)) => Some(SampleTabEvent::CopyPath(iid)),
+                    _ => None,
+                };
+                if let Some(e) = event {
+                    events.push(e);
+                    self.menu_tab = None;
+                    egui::Popup::close_id(ui.ctx(), popup_id);
+                }
+            }
+        }
+        events
     }
 
     fn events_of(&self, actions: &[TabAction]) -> Vec<SampleTabEvent> {
@@ -330,11 +442,33 @@ impl SampleTabs {
                 TabAction::Reordered(_) => {
                     Some(SampleTabEvent::Reordered(self.ctl.order().filter_map(iid).collect()))
                 }
-                // AddRequested — только с `show_add_button` (выключен);
-                // DoubleClicked нам не нужен.
+                // AddRequested — только с `show_add_button` (выключен) и
+                // Ctrl+T; DoubleClicked нам не нужен.
                 _ => None,
             })
             .collect()
+    }
+
+    /// Образы всех вкладок, кроме `tid`, в порядке ленты. Свой обход, а не
+    /// `close_others` крейта: тот удаляет молча, мимо нашего confirm и
+    /// «Сохранить» у несохранённых.
+    fn others(&self, tid: TabId) -> Vec<u64> {
+        self.ctl.visual_order().filter(|&t| t != tid).filter_map(|t| self.iid(t)).collect()
+    }
+
+    /// Образы вкладок правее `tid` в порядке ленты (как `close_to_right`
+    /// крейта, но без удаления).
+    fn to_the_right(&self, tid: TabId) -> Vec<u64> {
+        self.ctl
+            .visual_order()
+            .skip_while(|&t| t != tid)
+            .skip(1)
+            .filter_map(|t| self.iid(t))
+            .collect()
+    }
+
+    fn iid(&self, tid: TabId) -> Option<u64> {
+        self.ctl.get(tid).map(|t| t.image_id)
     }
 
     /// Удалить вкладку из виджета — App зовёт после того, как своё
@@ -349,80 +483,24 @@ impl SampleTabs {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use egui_tabs::TabItem;
-
-    fn item(kind: ImageKind, active: bool) -> SampleTabItem {
-        SampleTabItem {
-            image_id: 1,
-            name: "L2.bin".into(),
-            kind,
-            tooltip: "/tmp/L2.bin".into(),
-            unlocked: true,
-            busy: None,
-            agents: 0,
-            agents_tip: String::new(),
-            active,
-        }
+/// Пункты меню вкладки; `Some` — пункт нажат.
+fn menu_items(ui: &mut Ui, locale: Locale, others: bool, right: bool) -> Option<TabMenu> {
+    let mut picked = None;
+    if ui.button(locale.t(Key::CloseTabConfirm)).clicked() {
+        picked = Some(TabMenu::Close);
     }
-
-    /// T5: заголовок — чистое имя, тип — мягкий тег-бейдж: тёмная
-    /// полупрозрачная пилюля, текст — зелёный у активной, muted у прочих.
-    #[test]
-    fn the_kind_is_a_soft_badge_next_to_the_plain_name() {
-        let it = item(ImageKind::Pe, true);
-        assert_eq!(it.title(), "L2.bin");
-        let b = it.badge().expect("kind badge");
-        assert_eq!(b.text, "PE");
-        assert_eq!(b.fill, Color32::from_black_alpha(80));
-        assert_eq!(b.text_color, crate::theme::ok());
-        let b = item(ImageKind::Minidump, false).badge().expect("kind badge");
-        assert_eq!(b.text, "DMP");
-        assert_eq!(b.text_color, crate::theme::muted());
-        // Без автоанализа точки нет; идёт — тёплая Warning.
-        assert_eq!(it.status(), TabStatus::None);
-        let busy = SampleTabItem { busy: Some((1, 2)), ..item(ImageKind::Pe, false) };
-        assert_eq!(busy.status(), TabStatus::Warning);
+    if ui.add_enabled(others, egui::Button::new(locale.t(Key::TabMenuCloseOthers))).clicked() {
+        picked = Some(TabMenu::CloseOthers);
     }
-
-    /// Все действия кадра доходят до App по порядку — не одно «главное».
-    #[test]
-    fn every_action_of_a_frame_becomes_an_event_in_order() {
-        let mut tabs = SampleTabs::default();
-        let images: Vec<ImageTab> = [7u64, 9]
-            .into_iter()
-            .map(|image_id| {
-                let name = format!("s{image_id}.bin");
-                ImageTab::from_path(image_id, std::path::Path::new(&name), ImageKind::Pe)
-            })
-            .collect();
-        tabs.sync(&images, Some(7), None, &HashSet::new(), |_| None);
-        let t7 = tabs.by_iid[&7];
-        let t9 = tabs.by_iid[&9];
-        let got = tabs.events_of(&[
-            TabAction::CloseRequested(t9),
-            TabAction::Activated(t7),
-            TabAction::Reordered(t9),
-        ]);
-        assert_eq!(
-            got,
-            [
-                SampleTabEvent::CloseRequested(9),
-                SampleTabEvent::Activate(7),
-                SampleTabEvent::Reordered(vec![7, 9]),
-            ]
-        );
+    if ui.add_enabled(right, egui::Button::new(locale.t(Key::TabMenuCloseRight))).clicked() {
+        picked = Some(TabMenu::CloseToRight);
     }
-
-    /// Прежний UX полосы задан явно, не умолчаниями egui-tabs.
-    #[test]
-    fn strip_config_keeps_the_vectre_behaviour() {
-        let c = &SampleTabs::default().ctl.config;
-        assert!(c.defer_close && !c.confirm_close);
-        assert!(!c.close_on_hover_only, "cross on every tab");
-        assert!(c.middle_click_close, "middle click → CloseRequested → our confirm");
-        assert!(!c.pulse_status, "no 30 Hz repaint for the autoanalysis dot");
+    ui.separator();
+    if ui.button(locale.t(Key::TabMenuCopyPath)).clicked() {
+        picked = Some(TabMenu::CopyPath);
     }
+    picked
 }
+
+#[cfg(test)]
+mod tests;

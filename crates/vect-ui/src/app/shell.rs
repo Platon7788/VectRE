@@ -217,6 +217,19 @@ impl App {
                         let _ = self.persist_function_index(image_id);
                         self.close_sample_tab(image_id);
                     }
+                    (ConfirmKind::CloseTabs { image_ids, .. }, choice) => {
+                        // «Сохранить»: грязные индексы — писателю до закрытия
+                        // (ошибка придёт тостом и после); «Закрыть» / «Не
+                        // сохранять» — просто закрыть.
+                        for image_id in image_ids {
+                            if choice == ConfirmChoice::Confirm
+                                && self.dirty_tabs.contains(&image_id)
+                            {
+                                let _ = self.persist_function_index(image_id);
+                            }
+                            self.close_sample_tab(image_id);
+                        }
+                    }
                     (ConfirmKind::PauseAutoanalyze { image_id }, ConfirmChoice::Confirm) => {
                         self.confirm_pause(image_id);
                     }

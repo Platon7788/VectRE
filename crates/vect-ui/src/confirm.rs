@@ -25,7 +25,7 @@ use crate::i18n::{Key, Locale};
 /// Ширина карточки; высота — по содержимому.
 const WIDTH: f32 = 440.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmKind {
     /// Titlebar x, Alt+F4, or the OS close.
     ExitApp,
@@ -33,6 +33,10 @@ pub enum ConfirmKind {
     CloseTab { image_id: u64 },
     /// Close tab with unsaved function index / edits — offer save.
     CloseTabDirty { image_id: u64 },
+    /// Несколько вкладок разом (меню вкладки: остальные, справа); `dirty`
+    /// из них с несохранённым индексом — тогда «Сохранить» / «Не
+    /// сохранять», как у одной грязной.
+    CloseTabs { image_ids: Vec<u64>, dirty: usize },
     /// «Пауза» на панели инструментов, пока автоанализ образца идёт.
     PauseAutoanalyze { image_id: u64 },
 }
@@ -75,16 +79,28 @@ pub fn show(
     if !state.open {
         return None;
     }
-    let kind = state.kind?;
+    let kind = state.kind.clone()?;
 
-    let (title, body) = match kind {
-        ConfirmKind::ExitApp => (locale.t(Key::ConfirmExitTitle), locale.t(Key::ConfirmExitBody)),
-        ConfirmKind::CloseTab { .. } => (locale.t(Key::CloseTabTitle), locale.t(Key::CloseTabBody)),
+    let (title, body) = match &kind {
+        ConfirmKind::ExitApp => {
+            (locale.t(Key::ConfirmExitTitle), locale.t(Key::ConfirmExitBody).to_owned())
+        }
+        ConfirmKind::CloseTab { .. } => {
+            (locale.t(Key::CloseTabTitle), locale.t(Key::CloseTabBody).to_owned())
+        }
         ConfirmKind::CloseTabDirty { .. } => {
-            (locale.t(Key::CloseTabTitle), locale.t(Key::CloseTabDirtyBody))
+            (locale.t(Key::CloseTabTitle), locale.t(Key::CloseTabDirtyBody).to_owned())
+        }
+        ConfirmKind::CloseTabs { image_ids, dirty } => {
+            let body = if *dirty == 0 { Key::CloseTabsBody } else { Key::CloseTabsDirtyBody };
+            let body = locale
+                .t(body)
+                .replace("{n}", &image_ids.len().to_string())
+                .replace("{dirty}", &dirty.to_string());
+            (locale.t(Key::CloseTabsTitle), body)
         }
         ConfirmKind::PauseAutoanalyze { .. } => {
-            (locale.t(Key::PauseConfirmTitle), locale.t(Key::PauseConfirmBody))
+            (locale.t(Key::PauseConfirmTitle), locale.t(Key::PauseConfirmBody).to_owned())
         }
     };
 
@@ -112,13 +128,13 @@ pub fn show(
                     let _ =
                         s.button(ui, locale.t(Key::ConfirmCancel), ButtonKind::Default).cancel();
                 },
-                |ui, s| match kind {
+                |ui, s| match &kind {
                     ConfirmKind::ExitApp => {
                         let _ = s
                             .button(ui, locale.t(Key::ConfirmExitCta), ButtonKind::Danger)
                             .primary();
                     }
-                    ConfirmKind::CloseTab { .. } => {
+                    ConfirmKind::CloseTab { .. } | ConfirmKind::CloseTabs { dirty: 0, .. } => {
                         let _ = s
                             .button(ui, locale.t(Key::CloseTabConfirm), ButtonKind::Danger)
                             .primary();
@@ -127,7 +143,7 @@ pub fn show(
                         let _ =
                             s.button(ui, locale.t(Key::ConfirmYes), ButtonKind::Primary).primary();
                     }
-                    ConfirmKind::CloseTabDirty { .. } => {
+                    ConfirmKind::CloseTabDirty { .. } | ConfirmKind::CloseTabs { .. } => {
                         // Правая сторона футера кладёт справа налево:
                         // «Сохранить» у края, «Не сохранять» левее.
                         let _ = s
@@ -262,7 +278,7 @@ mod tests {
         let kind = ConfirmKind::PauseAutoanalyze { image_id: 4 };
         let ctx = ctx();
         let mut s = ConfirmState::default();
-        s.open(kind);
+        s.open(kind.clone());
         let _ = frame(&ctx, &mut s, vec![], 0.0);
         let (chosen, shapes) = frame(&ctx, &mut s, vec![], 1.0);
         let painted = texts(&shapes);
@@ -273,18 +289,18 @@ mod tests {
         assert_eq!(Locale::Ru.t(Key::PauseConfirmTitle), "Приостановить автоанализ?");
         assert!(chosen.is_none());
         let (chosen, _) = frame(&ctx, &mut s, vec![key(egui::Key::Enter)], 2.0);
-        assert_eq!(chosen, Some((kind, ConfirmChoice::Confirm)), "Enter confirms");
+        assert_eq!(chosen, Some((kind.clone(), ConfirmChoice::Confirm)), "Enter confirms");
         assert!(!s.open);
 
         let ctx = self::ctx();
         let mut s = ConfirmState::default();
-        s.open(kind);
+        s.open(kind.clone());
         let _ = frame(&ctx, &mut s, vec![], 0.0);
         let (chosen, _) = frame(&ctx, &mut s, vec![key(egui::Key::Escape)], 1.0);
         assert!(chosen.is_none() && !s.open, "Esc cancels");
 
         let mut s = ConfirmState::default();
-        s.open(kind);
+        s.open(kind.clone());
         let _ = frame(&ctx, &mut s, vec![], 3.0);
         let (_, shapes) = frame(&ctx, &mut s, vec![], 4.0);
         let cancel = centre_of(&shapes, Locale::Ru.t(Key::ConfirmCancel));
@@ -351,7 +367,7 @@ mod tests {
         for kind in [ConfirmKind::ExitApp, ConfirmKind::CloseTab { image_id: 3 }] {
             let ctx = ctx();
             let mut s = ConfirmState::default();
-            s.open(kind);
+            s.open(kind.clone());
             let _ = frame(&ctx, &mut s, vec![], 0.0);
             let (chosen, _) = frame(&ctx, &mut s, vec![key(egui::Key::Enter)], 1.0);
             assert!(chosen.is_none(), "{kind:?}");
@@ -365,7 +381,7 @@ mod tests {
         let ctx = ctx();
         let mut s = ConfirmState::default();
         let kind = ConfirmKind::CloseTabDirty { image_id: 7 };
-        s.open(kind);
+        s.open(kind.clone());
         let _ = frame(&ctx, &mut s, vec![], 0.0);
         let (chosen, _) = frame(&ctx, &mut s, vec![key(egui::Key::Enter)], 1.0);
         assert_eq!(chosen, Some((kind, ConfirmChoice::Confirm)));
@@ -377,7 +393,7 @@ mod tests {
         let ctx = ctx();
         let mut s = ConfirmState::default();
         let kind = ConfirmKind::CloseTabDirty { image_id: 7 };
-        s.open(kind);
+        s.open(kind.clone());
         let _ = frame(&ctx, &mut s, vec![], 0.0);
         let (_, shapes) = frame(&ctx, &mut s, vec![], 1.0);
         let discard = centre_of(&shapes, Locale::Ru.t(Key::CloseTabDiscard));
@@ -385,11 +401,13 @@ mod tests {
         assert!(!s.open);
     }
 
-    const ALL_KINDS: [ConfirmKind; 4] = [
+    const ALL_KINDS: [ConfirmKind; 6] = [
         ConfirmKind::ExitApp,
         ConfirmKind::CloseTab { image_id: 3 },
         ConfirmKind::CloseTabDirty { image_id: 3 },
         ConfirmKind::PauseAutoanalyze { image_id: 3 },
+        ConfirmKind::CloseTabs { image_ids: Vec::new(), dirty: 0 },
+        ConfirmKind::CloseTabs { image_ids: Vec::new(), dirty: 1 },
     ];
 
     /// UIFIX-1: a decision is never taken — nor lost — by a click outside
@@ -399,12 +417,12 @@ mod tests {
         for kind in ALL_KINDS {
             let ctx = ctx();
             let mut s = ConfirmState::default();
-            s.open(kind);
+            s.open(kind.clone());
             let _ = frame(&ctx, &mut s, vec![], 0.0);
             let _ = frame(&ctx, &mut s, vec![], 1.0);
             let chosen = click(&ctx, &mut s, egui::pos2(6.0, 790.0), 2.0);
             assert_eq!(chosen, None, "{kind:?}");
-            assert!(s.open && s.kind == Some(kind), "{kind:?} stays open");
+            assert!(s.open && s.kind.as_ref() == Some(&kind), "{kind:?} stays open");
         }
     }
 
@@ -415,7 +433,7 @@ mod tests {
         for kind in ALL_KINDS {
             let ctx = ctx();
             let mut s = ConfirmState::default();
-            s.open(kind);
+            s.open(kind.clone());
             let _ = frame(&ctx, &mut s, vec![], 0.0);
             let (_, shapes) = frame(&ctx, &mut s, vec![], 1.0);
             let cross = shapes

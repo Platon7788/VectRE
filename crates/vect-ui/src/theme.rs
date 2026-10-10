@@ -150,23 +150,21 @@ pub fn hex_theme() -> egui_hex::HexTheme {
     egui_theme_kit::widgets::hex_theme(palette())
 }
 
-/// Тема полосы вкладок `egui-tabs` из палитры Night Rider с одним
-/// override поверх моста: `accent` (базовая заливка активной вкладки)
-/// получает alpha ≈ 75%, чтобы полоса содержимого просвечивала под
-/// вкладкой мягче — visual weight active-таба падает, но подсветка
-/// остаётся читаемой на тёмной шапке.
+/// Тема полосы вкладок `egui-tabs`: мост палитры
+/// `egui_theme_kit::widgets::tab_theme` — единственная точка правды по
+/// цветам (лента, заливки, точки-статусы) — в паре с пресетом вида
+/// `TabControlConfig::compact()` (`sample_tabs`).
 ///
-/// Мост `egui_theme_kit::widgets::tab_theme` держит остальные слоты
-/// (strip_bg, text_muted, точки-статусы) — единственную точку правды
-/// по палитре не смещаем.
+/// Одна поправка — пара к `compact()`: шов по диагонали неактивных
+/// (`seam`) — деталь вида «IDE» (нейтральные поверхности), мост ставит его
+/// для умолчания крейта. На цветной заливке compact крейт его не рисует в
+/// своём же сравнении пресетов (`egui-tabs/examples/styles.rs`: compact —
+/// `seam = TRANSPARENT`). Пары «мост + compact» в kit нет — запрос в
+/// `egui-custom-mods/docs/VECTRE-FEEDBACK.md` (UI-1).
 #[must_use]
 pub fn tab_theme() -> egui_tabs::TabTheme {
     let mut t = egui_theme_kit::widgets::tab_theme(palette());
-    // `accent` в mesh-заливке идёт как есть (без premultiplied
-    // conversion): alpha работает буквально как opacity. 0xC0 =
-    // 75% — заметно, что вкладка «дышит», но не «растворяется».
-    let a = t.accent;
-    t.accent = egui::Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 0xC0);
+    t.seam = egui::Color32::TRANSPARENT;
     t
 }
 
