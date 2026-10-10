@@ -366,11 +366,31 @@ impl Default for McpJournal {
     }
 }
 
+/// PROF-1: вызов агента — в запись профайлера: сообщение таймлайна (кто,
+/// что, итог, стена и ожидание места) и графики `mcp.wall` / `mcp.queued`
+/// (длительности) — задержки MCP видны рядом с заданиями пула, которые их
+/// обслужили. Без записи — одна загрузка флага, строка не форматируется.
+fn profile_call(rec: &CallRecord) {
+    use prof_core::{PlotDef, PlotFormat};
+    let ns = |d: Duration| d.as_nanos() as f64;
+    prof_core::profile_plot!("mcp.wall", ns(rec.wall), PlotDef::new(PlotFormat::Duration));
+    prof_core::profile_plot!("mcp.queued", ns(rec.queued), PlotDef::new(PlotFormat::Duration));
+    prof_core::profile_message!(
+        "MCP {} {} — {} — {:.1} ms (queued {:.1} ms)",
+        rec.origin,
+        rec.name,
+        rec.outcome.key(),
+        rec.wall.as_secs_f64() * 1e3,
+        rec.queued.as_secs_f64() * 1e3
+    );
+}
+
 /// Приёмник хоста: тот же журнал за `Arc`.
 pub(crate) struct JournalSink(pub(crate) Arc<McpJournal>);
 
 impl CallSink for JournalSink {
     fn record(&self, rec: CallRecord) {
+        profile_call(&rec);
         self.0.push(rec);
     }
 

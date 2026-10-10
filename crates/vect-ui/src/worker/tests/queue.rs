@@ -145,6 +145,19 @@ fn priority_queue_pops_high_before_low() {
     assert_eq!(kinds, vec!["open", "probe", "snap"], "got {kinds:?}");
 }
 
+/// PROF-1: глубина очереди для графика `worker.queue` — все приоритеты.
+#[test]
+fn queued_counts_every_priority() {
+    let mut q = PriQueues::new();
+    assert_eq!(q.queued(), 0);
+    q.push(light_snapshot_of(99, 0, false));
+    q.push(Job::ProbeSample { image_id: 1, path: PathBuf::from("no-such-probe.bin") });
+    q.push(Job::Open { path: PathBuf::from("no-such-open-priority.exe") });
+    assert_eq!(q.queued(), 3);
+    let _ = q.pop().expect("job");
+    assert_eq!(q.queued(), 2);
+}
+
 #[test]
 fn job_priority_mapping() {
     let low = light_snapshot_of(1, 0, false);

@@ -94,7 +94,6 @@ keys! {
     ConfirmCancel => ("Отмена", "Cancel"),
     SettingsTitle => ("Настройки", "Settings"),
     ConsoleTitle => ("Консоль", "Console"),
-    DiagnosticsTitle => ("Диагностика", "Diagnostics"),
     ProfilerTitle => ("Профайлер", "Profiler"),
     ProfilerMemory => ("Учёт памяти", "Memory accounting"),
     ProfilerMemoryHint => (

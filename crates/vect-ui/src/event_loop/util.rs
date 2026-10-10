@@ -41,14 +41,8 @@ pub(super) fn merge_pass_action(
     this_pass.or(earlier)
 }
 
-/// Duration → milliseconds, for the diagnostics HUD.
-pub(super) fn ms(d: Duration) -> f32 {
-    d.as_secs_f32() * 1000.0
-}
-
-/// Short slug for a `wgpu::Backend` — matches the vocabulary the
-/// diagnostics HUD displays. Kept here (not in `diag`) so `diag.rs`
-/// doesn't have to pull `wgpu` into its own dependency list.
+/// Short slug for a `wgpu::Backend` — the profiler's source label
+/// (`Profiling::set_host`: `VectRE … · dx12 · <GPU>`).
 pub(super) fn backend_slug(backend: wgpu::Backend) -> &'static str {
     match backend {
         wgpu::Backend::Vulkan => "vk",

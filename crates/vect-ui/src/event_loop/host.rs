@@ -16,7 +16,7 @@ use winit::window::{UserAttentionType, WindowAttributes};
 use super::util::close_self_win32;
 use super::util::{
     apply_chrome_action, backend_slug, center_window, compute_default_main_size,
-    ground_clear_color, ms, next_paint_deadline, run_frame,
+    ground_clear_color, next_paint_deadline, run_frame,
 };
 use super::{
     ActiveHost, HIDDEN_TICK, MAIN_MIN_HEIGHT, MAIN_MIN_WIDTH, MIN_FRAME_INTERVAL, SPLASH_HEIGHT,
@@ -24,7 +24,6 @@ use super::{
 };
 use crate::app::{App, ExitDecision};
 use crate::chrome::{self, ChromeAction};
-use crate::diag::Diagnostics;
 use crate::gpu::GpuState;
 use crate::logs;
 use crate::profiling::Profiling;
@@ -35,7 +34,7 @@ impl ActiveHost {
         event_loop: &ActiveEventLoop,
         paths: Vec<std::path::PathBuf>,
         proxy: &EventLoopProxy<UserEvent>,
-        profiling: Profiling,
+        mut profiling: Profiling,
     ) -> Result<Self> {
         let attrs = WindowAttributes::default()
             .with_title("VectRE")
@@ -95,10 +94,10 @@ impl ActiveHost {
         app.announce_gui();
         app.open_paths(paths);
 
-        let mut diag = Diagnostics::new();
+        // Подпись источника записи в окне профайлера: версия, процесс, GPU.
         {
             let info = gpu.adapter.get_info();
-            diag.set_backend(backend_slug(info.backend), &info.name);
+            profiling.set_host(backend_slug(info.backend), &info.name);
         }
 
         if let Some(ring) = logs::global_ring() {
@@ -122,7 +121,6 @@ impl ActiveHost {
             egui_state,
             renderer,
             app,
-            diag,
             profiling,
             tray,
             focused: true,
@@ -162,7 +160,6 @@ impl ActiveHost {
             }
             WindowEvent::Focused(focused) => {
                 self.focused = *focused;
-                self.diag.set_focused(*focused);
                 self.request_paint();
             }
             WindowEvent::KeyboardInput {
@@ -175,12 +172,12 @@ impl ActiveHost {
                     },
                 ..
             } => {
-                match code {
-                    KeyCode::F12 => self.diag.toggle(),
-                    KeyCode::F11 => self.profiling.toggle(),
-                    _ => {}
+                // PROF-1: F11 — единственный вход в показатели программы
+                // (окно egui-prof); прежний HUD на F12 удалён.
+                if *code == KeyCode::F11 {
+                    self.profiling.toggle();
                 }
-                if response.repaint || matches!(code, KeyCode::F11 | KeyCode::F12) {
+                if response.repaint || *code == KeyCode::F11 {
                     self.request_paint();
                 }
             }
@@ -321,18 +318,12 @@ impl ActiveHost {
 
     fn schedule_next(&mut self, repaint_after: Duration) {
         // Animations used to force delay=0 + 16ms floor (~60 FPS attempts). With a
-        // heavy UI that meant ~30ms frames forever (AA strip / F12) ≈ several % CPU.
-        let floor = if self.diag.wants_continuous() {
-            Duration::from_millis(200) // HUD sparklines; 5 Hz is enough
-        } else if self.app.wants_animation() {
-            Duration::from_millis(100) // analysis pulse; 10 Hz
+        // heavy UI that meant ~30ms frames forever (AA strip) ≈ several % CPU.
+        // The profiler window repaints on its own events (egui-prof), never here.
+        let (floor, base) = if self.app.wants_animation() {
+            (Duration::from_millis(100), Duration::ZERO) // analysis pulse; 10 Hz
         } else {
-            self.frame_floor()
-        };
-        let base = if self.app.wants_animation() || self.diag.wants_continuous() {
-            Duration::ZERO
-        } else {
-            repaint_after
+            (self.frame_floor(), repaint_after)
         };
         self.redraw_at = next_paint_deadline(base, floor, Instant::now(), self.last_paint);
     }
@@ -368,10 +359,9 @@ impl ActiveHost {
     fn paint(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         self.last_paint = Instant::now();
 
+        // Кадр программы — полоса кадров профайлера (бюджет, хитчи); фазы
+        // кадра — зоны `ui` / `tessellate` / `gpu` ниже.
         Profiling::frame_mark();
-
-        self.diag.tick();
-        self.diag.maybe_refresh_system();
 
         if self.ui_poisoned {
             // Hook already logged + MessageBox. Stay up on the last frame.
@@ -381,14 +371,12 @@ impl ActiveHost {
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let ctx = self.egui_ctx.clone();
         let locale = self.app.locale();
-        let ui_start = Instant::now();
         let (mut full_output, chrome_action) = match catch_unwind(AssertUnwindSafe(|| {
             run_frame(&ctx, raw_input, |ui| {
                 let action = {
                     let _ui = prof_core::profile_scope!("ui", category = "ui");
                     self.app.ui(ui)
                 };
-                self.diag.show(ui.ctx(), &vect_theme::NXT_DARK, locale);
                 self.profiling.show(ui.ctx(), locale);
                 action
             })
@@ -400,7 +388,6 @@ impl ActiveHost {
                 return Ok(());
             }
         };
-        let ui_ms = ms(ui_start.elapsed());
         let repaint_after = full_output
             .viewport_output
             .get(&ViewportId::ROOT)
@@ -422,13 +409,10 @@ impl ActiveHost {
         self.attend_agent();
         self.egui_state.handle_platform_output(&self.window, full_output.platform_output);
 
-        let tess_start = Instant::now();
         let paint_jobs = {
             let _tess = prof_core::profile_scope!("tessellate", category = "ui");
             self.egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point)
         };
-        let tess_ms = ms(tess_start.elapsed());
-        let gpu_start = Instant::now();
         let _gpu = prof_core::profile_scope!("gpu", category = "ui");
         for (id, deltas) in &full_output.textures_delta.set {
             for delta in deltas {
@@ -501,10 +485,6 @@ impl ActiveHost {
         self.gpu.queue.submit(user_cmds.into_iter().chain([encoder.finish()]));
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
-
-        let gpu_ms = ms(gpu_start.elapsed());
-        self.diag.set_ppp(full_output.pixels_per_point);
-        self.diag.set_phases(ui_ms, tess_ms, gpu_ms);
 
         self.schedule_next(repaint_after);
         Ok(())

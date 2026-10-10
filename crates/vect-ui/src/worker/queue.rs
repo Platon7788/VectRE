@@ -212,6 +212,27 @@ impl PriQueues {
         self.pop_tagged().map(|(_, job)| job)
     }
 
+    /// Заданий в очередях всех приоритетов (ждут поток пула).
+    pub(super) fn queued(&self) -> usize {
+        [&self.high, &self.quick, &self.agent, &self.mid, &self.bulk, &self.low, &self.background]
+            .iter()
+            .map(|q| q.len())
+            .sum()
+    }
+
+    /// PROF-1: глубина очереди пула — график `worker.queue` профайлера
+    /// (рядом с зонами заданий видно, копится ли работа). Без записи — одна
+    /// загрузка флага, длина не считается.
+    fn plot_depth(&self) {
+        prof_core::profile_plot!(
+            "worker.queue",
+            self.queued() as f64,
+            prof_core::PlotDef::new(prof_core::PlotFormat::Number)
+                .style(prof_core::PlotStyle::Step)
+                .integer()
+        );
+    }
+
     /// Следующее задание по приоритету. Agent и Bulk — только в пределах
     /// своей доли: на пределе их очередь пропускается (задание ждёт, пока
     /// освободится своё место, а не чужой поток), выданное считается.
@@ -464,6 +485,7 @@ impl JobInbox {
                 }
             }
             q.push_tagged(epoch, job);
+            q.plot_depth();
         }
         self.cv.notify_all();
         for job in gone {
@@ -478,6 +500,7 @@ impl JobInbox {
                 return None;
             }
             if let Some(job) = q.pop_tagged() {
+                q.plot_depth();
                 return Some(job);
             }
             q = self.cv.wait(q).unwrap_or_else(PoisonError::into_inner);
