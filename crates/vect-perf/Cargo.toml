@@ -15,6 +15,10 @@ publish.workspace      = true
 # счётчиков Win32 требует `unsafe` (модуль `sys`).
 [dependencies]
 tracing.workspace = true
+# PROF-1: поток сторожа памяти пишет показатели процесса (частные байты,
+# потолок, ступень давления, CPU %) графиками профайлера — дорожки на
+# таймлайне egui-prof. Без записи — одна загрузка флага на отсчёт.
+prof-core.workspace = true
 # MCP-1 (остаток 7e): пробный `mimalloc` для замеров `agent_load` /
 # `headless_load` (`trial_alloc.rs`); только фича `mimalloc-trial`.
 mimalloc        = { version = "0.1.52", optional = true, default-features = false }

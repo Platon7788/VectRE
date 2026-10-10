@@ -22,6 +22,7 @@
 //! `hostile_gate`, ≤ 512 МБ на вызов) и Job Object.
 
 mod crumbs;
+mod metrics;
 mod os;
 #[cfg(test)]
 mod tests;
@@ -354,14 +355,17 @@ impl Drop for Ticket {
     }
 }
 
-/// Поток сторожа: опрос, ступени, срыв, крошки.
+/// Поток сторожа: опрос, ступени, срыв, крошки, графики профайлера
+/// ([`metrics`]).
 fn watch(weak: &Weak<Inner>, poll: Duration) {
+    let mut gauges = metrics::Gauges::new();
     loop {
         std::thread::sleep(poll);
         let Some(inner) = weak.upgrade() else { return };
         let Some(used) = (inner.used)() else { continue };
         let ceiling = Ceiling { hard: inner.hard.load(Ordering::Relaxed) };
         let p = ceiling.pressure(used);
+        gauges.sample(used, ceiling.hard, p);
         let before = Pressure::from_u8(inner.level.swap(p as u8, Ordering::Relaxed));
         if p != before {
             tracing::info!(target: "vect_perf::governor", ?p, used, ceiling = ceiling.hard, "memory pressure");
