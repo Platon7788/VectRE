@@ -15,7 +15,7 @@ use super::protocol::{Job, Msg, ProjectFileOp};
 use super::{Out, ProjectSink};
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 use crate::project_writer::Session;
-use crate::view::{ImageTab, scratch_image_id};
+use crate::view::{ImageTab, is_scratch, scratch_image_id};
 
 pub(super) fn try_load_function_index(
     io: &ProjectSink,
@@ -24,12 +24,11 @@ pub(super) fn try_load_function_index(
 ) -> Result<Option<vect_project::FunctionIndex>, String> {
     // RV-D 15: хеш образа (если размер/mtime сдвинулись) — на этом потоке,
     // без открытого проекта: писатель UI и MCP в это время пишут.
-    let out =
-        io.read(project, move |p| p.function_index_candidate(image_id)).and_then(|candidate| {
-            match candidate.and_then(vect_project::IndexCandidate::check_file) {
-                Some(checked) => io.read(project, move |p| p.confirm_function_index(checked)),
-                None => Ok(None),
-            }
+    let out = io
+        .read(project, move |p| p.function_index_candidate(image_id, vect_db::DISCOVERY_ANALYZER))
+        .and_then(|candidate| match candidate.and_then(vect_project::IndexCandidate::check_file) {
+            Some(checked) => io.read(project, move |p| p.confirm_function_index(checked)),
+            None => Ok(None),
         });
     if let Err(err) = &out {
         tracing::warn!(image_id, %err, "function index not read — full discovery");
@@ -144,10 +143,15 @@ pub(super) fn handle_project_job(
         // MCP-1: происхождение — в журнал проекта. Правило «имена человека
         // агент не перезаписывает» App проверил на UI-потоке (его вид — то,
         // что видел пользователь); писатель только записывает.
+        Job::SampleStore { store, image_id, create } => {
+            let restore = create.is_none();
+            let result = sample_store(session, &store, create.as_ref());
+            Msg::SampleStore { image_id, restore, result }
+        }
         Job::RenameFunction { project, image_id, rva, name, origin, ticket } => {
             let edit = vect_project::Edit { origin: &origin, expect: None, over_human: true };
             let result = session.with(&project, |p| {
-                p.rename_function_by(image_id, rva, &name, &edit)?
+                p.rename_function_by(target_id(p, image_id)?, rva, &name, &edit)?
                     .map(drop)
                     .map_err(vect_project::Error::Refused)
             });
@@ -156,7 +160,7 @@ pub(super) fn handle_project_job(
         Job::SetComment { project, image_id, rva, text, origin, ticket } => {
             let edit = vect_project::Edit { origin: &origin, expect: None, over_human: true };
             let result = session.with(&project, |p| {
-                p.set_comment_by(image_id, rva, &text, &edit)?
+                p.set_comment_by(target_id(p, image_id)?, rva, &text, &edit)?
                     .map(drop)
                     .map_err(vect_project::Error::Refused)
             });
@@ -184,6 +188,30 @@ pub(super) fn handle_project_job(
             let fail = panic_fallback(&other);
             fail.into_msg("not a project job".into())
         }
+    }
+}
+
+/// SCR-1: id образа в файле правки: у вкладки без проекта (scratch id) —
+/// единственный образ её хранилища образца, иначе — тот же id проекта.
+fn target_id(p: &Project, image_id: u64) -> Result<u64, vect_project::Error> {
+    if is_scratch(image_id) { p.sample_image_id() } else { Ok(image_id) }
+}
+
+/// SCR-1: [`Job::SampleStore`] на писателе — через ту же сессию, что и
+/// проект (терпение к чужому замку, уступка заявке `vectre-mcp`).
+fn sample_store(
+    session: &mut Session,
+    store: &Path,
+    create: Option<&vect_project::PreparedImage>,
+) -> Result<Option<vect_project::samples::Knowledge>, String> {
+    match create {
+        Some(image) => {
+            vect_project::samples::create(store, image).map_err(|e| e.to_string())?;
+            session.with(store, |p| p.check_sample(&image.sha256()))?;
+            Ok(None)
+        }
+        None if !store.is_file() => Ok(None),
+        None => session.read(store, |p| p.sample_knowledge()).map(Some),
     }
 }
 

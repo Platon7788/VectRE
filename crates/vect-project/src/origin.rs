@@ -67,6 +67,13 @@ const OP_ORIGINS: TableDefinition<u64, OpOriginRow> = TableDefinition::new("op_o
 type OwnerKey = (u8, u64, u64);
 const OWNERS: TableDefinition<OwnerKey, (&str, u64)> = TableDefinition::new("owners");
 
+/// Завести таблицы происхождения (схема 5 заводит их явно).
+pub(crate) fn create_tables(txn: &WriteTransaction) -> Result<(), Error> {
+    txn.open_table(OP_ORIGINS).map_err(Error::from_redb)?;
+    txn.open_table(OWNERS).map_err(Error::from_redb)?;
+    Ok(())
+}
+
 /// Вид элемента с владельцем.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ItemKind {
@@ -616,7 +623,7 @@ pub(crate) fn revert(
 }
 
 /// Строки происхождения образа `image_id` — прочь вместе с ним (журнал его
-/// правок снимает [`super::cascade_delete`]; `seqs` — их номера).
+/// правок снимает `images::cascade_delete`; `seqs` — их номера).
 pub(crate) fn cascade(txn: &WriteTransaction, image_id: u64, seqs: &[u64]) -> Result<(), Error> {
     let mut owners = txn.open_table(OWNERS).map_err(Error::from_redb)?;
     owners.retain(|(_, id, _), _| id != image_id).map_err(Error::from_redb)?;

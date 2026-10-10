@@ -202,7 +202,18 @@ pub enum Job {
         policy: vect_db::RegionPolicy,
         project: Option<PathBuf>,
     },
-    /// Имя функции в `.vectre` (overlay + журнал ops). Без проекта не шлётся.
+    /// SCR-1: хранилище образца вкладки без проекта (`store`,
+    /// `vect_project::samples`). `create: None` — прочитать знания, если файл
+    /// есть (открытие вкладки: имена и комментарии возвращаются); `Some` —
+    /// создать файл, если его нет, и сверить образец (перед первой правкой).
+    /// Ответ — `Msg::SampleStore`.
+    SampleStore {
+        store: PathBuf,
+        image_id: u64,
+        create: Option<vect_project::PreparedImage>,
+    },
+    /// Имя функции в `.vectre` (overlay + журнал ops): проекта или — у
+    /// вкладки без проекта (scratch id) — её хранилища образца (SCR-1).
     RenameFunction {
         project: PathBuf,
         image_id: u64,
@@ -415,6 +426,14 @@ pub enum Msg {
     },
     OpenedScratch {
         image: ImageTab,
+    },
+    /// SCR-1: ответ на [`Job::SampleStore`]. `restore` — это было чтение при
+    /// открытии вкладки (знания — в вид); иначе — создание перед правкой
+    /// (знаний нет, важна только ошибка).
+    SampleStore {
+        image_id: u64,
+        restore: bool,
+        result: Result<Option<vect_project::samples::Knowledge>, String>,
     },
     OpenFailed {
         err: String,

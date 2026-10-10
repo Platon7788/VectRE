@@ -30,6 +30,7 @@ pub(super) fn is_project_job(job: &Job) -> bool {
         | Job::ProjectFile { .. }
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
+        | Job::SampleStore { .. }
         | Job::ReadOwners { .. }
         | Job::UndoOrigin { .. }
         | Job::MakeFunction { .. } => true,
@@ -362,6 +363,7 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
         Job::Regions { .. } => zone!("job::regions", category = "job"),
         Job::SetRegionPolicy { .. } => zone!("job::set_region_policy", category = "job"),
         Job::RenameFunction { .. } => zone!("job::rename", category = "job"),
+        Job::SampleStore { .. } => zone!("job::sample_store", category = "job"),
         Job::SetComment { .. } => zone!("job::comment", category = "job"),
         Job::MakeFunction { .. } => zone!("job::make_function", category = "job"),
         Job::ReadOwners { .. } => zone!("job::read_owners", category = "job"),
@@ -472,6 +474,7 @@ pub(super) enum PanicFallback {
     UserFunctionAdded { image_id: u64, rva: u64, ticket: u64 },
     Seeds { image_id: u64, rev: u64 },
     Owners(PathBuf),
+    SampleStore { image_id: u64, restore: bool },
     OriginUndone { ticket: u64 },
     OpenFailed,
     SampleProbed(u64),
@@ -553,6 +556,9 @@ pub(super) fn panic_fallback(job: &Job) -> PanicFallback {
             PanicFallback::Seeds { image_id: *image_id, rev: *rev }
         }
         Job::ReadOwners { project } => PanicFallback::Owners(project.clone()),
+        Job::SampleStore { image_id, create, .. } => {
+            PanicFallback::SampleStore { image_id: *image_id, restore: create.is_none() }
+        }
         Job::UndoOrigin { ticket, .. } => PanicFallback::OriginUndone { ticket: *ticket },
         Job::RefreshFunctions { image_id } => PanicFallback::Seeds { image_id: *image_id, rev: 0 },
         Job::VerifySampleChecksum { image_id, .. } => {
@@ -610,6 +616,9 @@ impl PanicFallback {
                 Msg::SeedsApplied { image_id, rev, outcome: SeedsOutcome::Failed(err) }
             }
             Self::Owners(path) => Msg::ProjectOwners { path, owners: Err(err) },
+            Self::SampleStore { image_id, restore } => {
+                Msg::SampleStore { image_id, restore, result: Err(err) }
+            }
             Self::OriginUndone { ticket } => Msg::OriginUndone { ticket, result: Err(err) },
             Self::OpenFailed => Msg::OpenFailed { err },
             Self::Agent => Msg::WorkerPanicked { err },

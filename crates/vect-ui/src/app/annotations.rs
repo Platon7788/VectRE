@@ -172,7 +172,8 @@ impl App {
     /// Запись имени функции — общий путь пользователя (F2, `N`) и агента
     /// (MG-4, `rename`): overlay и строка вида, версия имён, образ проекта —
     /// писателю с номером правки (его и возвращает), scratch — только в
-    /// сессии. Пустое `name` снимает overlay (агент; у пользователя пустое
+    /// сессии (или в хранилище образца, SCR-1, [`Self::annotation_target`]).
+    /// Пустое `name` снимает overlay (агент; у пользователя пустое
     /// имя не доходит). Строки может ещё не быть — overlay ляжет на неё.
     pub(crate) fn write_rename(
         &mut self,
@@ -191,7 +192,7 @@ impl App {
         }
         let new = self.shown_function_name(image_id, rva, addr);
         self.note_edit(Edit { image_id, kind: ItemKind::Name, rva, addr, old, new }, origin);
-        match self.annotation_project(image_id) {
+        match self.annotation_target(image_id) {
             Some(project) => {
                 let ticket = self.next_ticket();
                 self.unacked_renames.push(Unacked { ticket, image_id, rva, text: name.clone() });
@@ -238,9 +239,9 @@ impl App {
         } else if !always {
             return None;
         }
-        // B9a: сохраняем в проект, если образ — его (scratch — только в
-        // сессии, RV-H H3). Ключ — из VA и базы образа.
-        let project = self.annotation_project(image_id)?;
+        // B9a: сохраняем в проект, если образ — его; вкладка без проекта —
+        // в хранилище образца (SCR-1), если оно есть. Ключ — из VA и базы.
+        let project = self.annotation_target(image_id)?;
         let base = self.view.image_base(image_id)?;
         let rva = crate::view::rva_of(addr, base);
         let ticket = self.next_ticket();

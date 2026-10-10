@@ -19,6 +19,7 @@ mod file;
 pub mod governor;
 mod human;
 pub mod live_heap;
+pub mod locations;
 mod meter;
 mod report;
 pub mod stamp;

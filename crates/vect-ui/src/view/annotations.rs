@@ -292,6 +292,29 @@ impl ViewState {
         changed
     }
 
+    /// SCR-1: знания хранилища образца вкладки без проекта — имена в
+    /// overlay (строки, если они уже есть), комментарии по RVA: сразу по VA,
+    /// если база вкладки известна, иначе в очередь до неё. `true` — имена
+    /// изменились.
+    pub fn restore_sample_knowledge(
+        &mut self,
+        image_id: u64,
+        names: &BTreeMap<u64, String>,
+        comments: &BTreeMap<u64, String>,
+    ) -> bool {
+        let mut renamed = false;
+        for (rva, name) in names {
+            renamed |= self.set_function_name(image_id, *rva, name);
+        }
+        if !comments.is_empty() {
+            self.pending_comments
+                .extend(comments.iter().map(|(rva, text)| ((image_id, *rva), text.clone())));
+            self.drain_pending_comments(image_id);
+            self.touch_comments();
+        }
+        renamed
+    }
+
     pub fn overlay_name(&self, image_id: u64, rva: u64) -> Option<&str> {
         self.overlay.get(&(image_id, rva)).map(String::as_str)
     }

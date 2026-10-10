@@ -35,7 +35,7 @@ fn read_samples(path: &Path) -> Result<Vec<SampleOut>, String> {
     Ok(records
         .into_iter()
         .map(|r| {
-            let index = match held.function_index_candidate(r.id) {
+            let index = match held.function_index_candidate(r.id, vect_db::DISCOVERY_ANALYZER) {
                 Ok(Some(c)) => Some(if c.check_file().is_some() { "fresh" } else { "stale" }),
                 Ok(None) => Some("none"),
                 Err(_) => None,

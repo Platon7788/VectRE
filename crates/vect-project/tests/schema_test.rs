@@ -1,4 +1,4 @@
-//! Schema 4: каскад удаления образа, монотонные id, миграция 3 → 4 с
+//! Schema 4–5: каскад удаления образа, монотонные id, миграция 3 → 5 с
 //! чисткой сирот, `Locked` вместо «битого файла», неизвестная запись
 //! журнала не клинит undo.
 
@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use redb::{Database, ReadableDatabase, TableDefinition};
 use vect_project::{Error, Project};
+
+/// Версия обнаружения в штампе индекса (F10).
+const A: &str = "discovery-test";
 
 fn tmp(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -23,7 +26,7 @@ impl Drop for Guard {
             let _ = std::fs::remove_file(p);
             // Миграция копирует файл старой схемы в `<файл>.v<N>.bak`:
             // без этого каждый прогон оставлял копии во временном каталоге.
-            for v in 1..=3 {
+            for v in 1..=4 {
                 let _ = std::fs::remove_file(vect_project::backup_path(p, v));
             }
         }
@@ -155,7 +158,7 @@ fn schema3_migrates_purging_orphans_and_seeding_the_id_counter() {
     assert!(project.user_functions().unwrap().is_empty());
     assert_eq!(project.names_of_image(1).unwrap().len(), 1);
     // Unstamped schema-3 index is not trusted.
-    assert!(project.function_index(1).unwrap().is_none());
+    assert!(project.function_index(1, A).unwrap().is_none());
     let id = project.add_image(&img, None).unwrap();
     assert_eq!(id, 2);
     assert!(project.comments_of_image(id).unwrap().is_empty());
@@ -167,7 +170,7 @@ fn schema3_migrates_purging_orphans_and_seeding_the_id_counter() {
     let db = Database::open(&path).unwrap();
     let txn = db.begin_read().unwrap();
     let meta = txn.open_table(META).unwrap();
-    assert_eq!(meta.get("schema_version").unwrap().unwrap().value(), 4);
+    assert_eq!(meta.get("schema_version").unwrap().unwrap().value(), 5);
 }
 
 #[test]
@@ -305,7 +308,7 @@ fn a_read_only_open_of_schema3_leaves_the_file_untouched() {
         assert!(project.names_of_image(2).unwrap().is_empty());
         assert_eq!(project.name_of(2, 0x10).unwrap(), None);
         assert_eq!(project.name_of(1, 0x10).unwrap().as_deref(), Some("live_name"));
-        assert!(project.function_index(1).unwrap().is_none(), "unstamped");
+        assert!(project.function_index(1, A).unwrap().is_none(), "unstamped");
         // Второй читатель рядом — общий замок.
         let peer = Project::open_read(&path).unwrap();
         assert_eq!(peer.images().unwrap().len(), 1);
@@ -334,7 +337,7 @@ fn a_write_open_backs_up_schema3_before_migrating() {
     assert_eq!(migration.backup, bak);
     assert_eq!(std::fs::read(&bak).unwrap(), before, "the backup is the file before migration");
     drop(project);
-    assert_eq!(schema_on_disk(&path), 4);
+    assert_eq!(schema_on_disk(&path), 5);
     assert_eq!(schema_on_disk(&bak), 3);
     // Второе открытие — уже без миграции и без новой копии.
     let project = Project::open(&path).unwrap();

@@ -35,6 +35,12 @@ pub struct ApplicationSettings {
     /// Directory for new `.vectre` files. Empty → [`default_projects_dir`].
     pub projects_dir: String,
     /// Scratch / no-project artifact directory. Empty → [`default_artifacts_dir`].
+    ///
+    /// SCR-1: the truth is the shared `locations.txt` in the app dir
+    /// (`vect_perf::locations`, read by `vectre-mcp` and `vectre` too) —
+    /// [`Settings::adopt_shared_locations`] reads it at start,
+    /// [`Settings::publish_shared_locations`] writes it on save. `VectRE.app`
+    /// keeps no copy (an old one is read once to seed the shared file).
     pub artifacts_dir: String,
     /// Absolute paths to recently opened `.vectre` files (newest first).
     pub recent_projects: Vec<String>,
@@ -322,6 +328,43 @@ impl Settings {
         if raw.is_empty() { default_artifacts_dir() } else { PathBuf::from(raw) }
     }
 
+    /// SCR-1: take the artifacts dir from the shared `locations.txt` (one
+    /// source for every host). No entry there and an old `VectRE.app` value
+    /// here — seed the shared file with it once.
+    pub fn adopt_shared_locations(&mut self) {
+        match vect_perf::locations::configured_artifacts_dir() {
+            Some(dir) => self.application.artifacts_dir = dir.display().to_string(),
+            None => {
+                let old = self.application.artifacts_dir.trim().to_owned();
+                if !old.is_empty()
+                    && let Err(e) = vect_perf::locations::set_artifacts_dir(Some(Path::new(&old)))
+                {
+                    tracing::warn!("artifacts dir not moved to locations.txt: {e}");
+                }
+            }
+        }
+    }
+
+    /// SCR-1: write the artifacts dir to the shared `locations.txt` when it
+    /// differs from what is there (empty — remove the entry: default).
+    ///
+    /// # Errors
+    /// No app dir, write failed.
+    pub fn publish_shared_locations(&self) -> std::io::Result<()> {
+        let want = self.application.artifacts_dir.trim();
+        let want = (!want.is_empty()).then(|| PathBuf::from(want));
+        if vect_perf::locations::configured_artifacts_dir() == want {
+            return Ok(());
+        }
+        vect_perf::locations::set_artifacts_dir(want.as_deref())
+    }
+
+    /// Per-sample stores (SCR-1): `<artifacts dir>/samples`.
+    #[must_use]
+    pub fn resolved_samples_dir(&self) -> PathBuf {
+        self.resolved_artifacts_dir().join(vect_perf::locations::SAMPLES_SUBDIR)
+    }
+
     /// Remember a `.vectre` path (dedupe, newest first, cap [`RECENT_PROJECTS_CAP`]).
     pub fn remember_project(&mut self, path: &Path) {
         let shown = path.to_string_lossy().into_owned();
@@ -433,13 +476,6 @@ impl Settings {
                 Value::Str(self.application.projects_dir.clone()),
             );
         }
-        if !self.application.artifacts_dir.is_empty() {
-            doc.set(
-                "application",
-                "artifacts_dir",
-                Value::Str(self.application.artifacts_dir.clone()),
-            );
-        }
         if !self.application.recent_projects.is_empty() {
             doc.set(
                 "application",
@@ -535,7 +571,6 @@ mod tests {
         let s = Settings {
             application: ApplicationSettings {
                 projects_dir: r"D:\data\projects".into(),
-                artifacts_dir: r"D:\data\scratch".into(),
                 recent_projects: vec![r"D:\a.vectre".into(), r"D:\b.vectre".into()],
                 ..Default::default()
             },

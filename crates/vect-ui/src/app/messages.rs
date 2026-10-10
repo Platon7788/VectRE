@@ -224,6 +224,8 @@ impl App {
                     // проба и предложение анализа — только если он ещё заперт.
                     self.activate_sample_with(id, Some(digest));
                 } else {
+                    // SCR-1: знания образца без проекта — из его хранилища.
+                    self.restore_sample_store(id);
                     self.kick_sample_probe(id, path);
                 }
             }
@@ -389,6 +391,7 @@ impl App {
             Msg::FunctionIndexSaved { .. }
             | Msg::Renamed { .. }
             | Msg::CommentSet { .. }
+            | Msg::SampleStore { .. }
             | Msg::UserFunctionAdded { .. } => {
                 // Разобраны в `handle_write_result`.
             }
@@ -609,6 +612,10 @@ impl App {
                 }
                 None
             }
+            Msg::SampleStore { image_id, restore, result } => {
+                self.on_sample_store(image_id, restore, result);
+                None
+            }
             Msg::CommentSet { image_id, rva, result, ticket } => {
                 self.unacked_comments.retain(|u| u.ticket != ticket);
                 self.agent_write_acked(ticket, result.clone().map(|()| true));
@@ -697,6 +704,7 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::ProjectFile { .. }
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
+        | Job::SampleStore { .. }
         | Job::ReadOwners { .. }
         | Job::UndoOrigin { .. }
         | Job::MakeFunction { .. } => None,
@@ -727,6 +735,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::Regions { image_id, .. }
         | Msg::RegionPolicySet { image_id, .. }
         | Msg::CommentSet { image_id, .. }
+        | Msg::SampleStore { image_id, .. }
         | Msg::UserFunctionAdded { image_id, .. }
         | Msg::ListingChunk { image_id, .. }
         | Msg::Renamed { image_id, .. }

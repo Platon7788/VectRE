@@ -209,6 +209,8 @@ pub use search::{
     HitKind, MAX_HITS, SearchError, SearchHit, SearchMode, SearchOptions, SearchQuery, search,
     search_bounded, search_with,
 };
+/// Версия обнаружения для штампа индекса функций (F10).
+pub use vect_analysis::DISCOVERY_ANALYZER;
 // Прогресс discovery для UI-heartbeat (`vect-ui`): чтобы `vect-ui` не тянул
 // `vect-analysis` напрямую, реэкспортируем через тот же слой, что даёт
 // `functions_of` и `PageSource`.

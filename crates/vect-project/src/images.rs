@@ -1,0 +1,349 @@
+//! Образы проекта: запись, перенос между проектами, удаление, хеш файла.
+
+use super::*;
+
+impl Project {
+    /// Записать путь образа и optional PDB: [`prepare_image`] (хеш файла)
+    /// и [`Self::add_prepared`] подряд. Хеш многогигабайтного дампа — секунды,
+    /// и всё это время проект заперт: тот, кто делит файл с другими (UI,
+    /// MCP), зовёт [`prepare_image`] до открытия проекта.
+    pub fn add_image(&self, path: &Path, pdb: Option<&Path>) -> Result<u64, Error> {
+        self.add_prepared(&prepare_image(path, pdb)?)
+    }
+
+    /// Записать подготовленный образ ([`prepare_image`]) — одна короткая
+    /// транзакция, без чтения файла образа.
+    pub fn add_prepared(&self, image: &PreparedImage) -> Result<u64, Error> {
+        let txn = self.write()?;
+        let id = insert_image(&txn, &image.path, image.kind, image.pdb.as_deref(), &image.sha256)?;
+        txn.commit().map_err(Error::from_redb)?;
+        Ok(id)
+    }
+
+    /// Всё, что проект знает об образе: запись, имена, комментарии, seed'ы и
+    /// сохранённый индекс функций — для переноса в другой проект
+    /// ([`Self::import_image`]). Журнал undo не переносится: это история
+    /// правок этого проекта. Нет образа — [`Error::MissingPath`].
+    pub fn export_image(&self, image_id: u64) -> Result<ImageBundle, Error> {
+        let record = self
+            .image(image_id)?
+            .ok_or_else(|| Error::MissingPath(format!("image id {image_id}")))?;
+        let index = {
+            let txn = self.read()?;
+            match txn.open_table(FUNCTION_INDEX) {
+                Ok(t) => t.get(image_id).map_err(Error::from_redb)?.map(|v| v.value().to_owned()),
+                Err(TableError::TableDoesNotExist(_)) => None,
+                Err(e) => return Err(Error::from_redb(e)),
+            }
+        };
+        Ok(ImageBundle {
+            path: path_utf8(&record.path)?.to_owned(),
+            kind: record.kind,
+            pdb: record.pdb.as_deref().map(path_utf8).transpose()?.map(str::to_owned),
+            sha256: record.sha256,
+            names: self.names_of_image(image_id)?,
+            comments: self.comments_of_image(image_id)?,
+            seeds: self.user_functions_of_image(image_id)?,
+            index,
+        })
+    }
+
+    /// Новый образ с аннотациями `bundle` — одна транзакция: либо всё, либо
+    /// ничего. Id — новый (из счётчика этого проекта). Файл образа не
+    /// читается: запись (путь, вид, PDB, sha256) — как в исходном проекте.
+    pub fn import_image(&self, bundle: &ImageBundle) -> Result<u64, Error> {
+        let txn = self.write()?;
+        let id =
+            insert_image(&txn, &bundle.path, bundle.kind, bundle.pdb.as_deref(), &bundle.sha256)?;
+        {
+            let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
+            for (rva, name) in &bundle.names {
+                overlay.insert((id, *rva), name.as_str()).map_err(Error::from_redb)?;
+            }
+            let mut comments = txn.open_table(COMMENTS).map_err(Error::from_redb)?;
+            for (rva, text) in &bundle.comments {
+                comments.insert((id, *rva), text.as_str()).map_err(Error::from_redb)?;
+            }
+            let mut seeds = txn.open_table(USER_FUNCTIONS).map_err(Error::from_redb)?;
+            for rva in &bundle.seeds {
+                seeds.insert((id, *rva), 1u8).map_err(Error::from_redb)?;
+            }
+            // Штамп индекса — sha256 записи, размер/mtime файла и seed'ы: всё
+            // это переехало как есть, штамп остаётся верным.
+            if let Some(index) = &bundle.index {
+                let mut table = txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
+                table.insert(id, index.as_str()).map_err(Error::from_redb)?;
+            }
+        }
+        txn.commit().map_err(Error::from_redb)?;
+        Ok(id)
+    }
+
+    /// Удалить образ и **всё** его: overlay имён, комментарии, seed'ы,
+    /// кэш функций и записи журнала (откатывать их некуда). Одна транзакция.
+    /// Id не переиспользуется (`meta.next_image_id`).
+    ///
+    /// Missing `image_id` → [`Error::MissingPath`].
+    pub fn remove_image(&self, image_id: u64) -> Result<(), Error> {
+        let txn = self.write()?;
+        {
+            let mut table = match txn.open_table(IMAGES) {
+                Ok(t) => t,
+                Err(TableError::TableDoesNotExist(_)) => {
+                    return Err(Error::MissingPath(format!("image id {image_id}")));
+                }
+                Err(e) => return Err(Error::from_redb(e)),
+            };
+            if table.remove(image_id).map_err(Error::from_redb)?.is_none() {
+                return Err(Error::MissingPath(format!("image id {image_id}")));
+            }
+        }
+        cascade_delete(&txn, image_id)?;
+        txn.commit().map_err(Error::from_redb)?;
+        Ok(())
+    }
+
+    /// Список образов, как лежит в redb. Потерянный файл на диске не стирает запись.
+    pub fn images(&self) -> Result<Vec<ImageRecord>, Error> {
+        let txn = self.read()?;
+        let table = match txn.open_table(IMAGES) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(Error::from_redb(e)),
+        };
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(Error::from_redb)? {
+            let (k, v) = entry.map_err(Error::from_redb)?;
+            let id = k.value();
+            let (stored_path, kind, pdb, sha) = v.value();
+            let sha256: [u8; 32] = sha
+                .try_into()
+                .map_err(|_| Error::NotAVectre(format!("image {id}: sha256 is not 32 bytes")))?;
+            out.push(ImageRecord {
+                id,
+                path: self.resolve(stored_path),
+                kind: ImageKind::parse(kind)?,
+                pdb: pdb.map(|p| self.resolve(p)),
+                sha256,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Одна запись `images`; нет такого id — `Ok(None)`.
+    pub fn image(&self, image_id: u64) -> Result<Option<ImageRecord>, Error> {
+        let txn = self.read()?;
+        let table = match txn.open_table(IMAGES) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(Error::from_redb(e)),
+        };
+        let Some(guard) = table.get(image_id).map_err(Error::from_redb)? else {
+            return Ok(None);
+        };
+        let (stored_path, kind, pdb, sha) = guard.value();
+        let sha256: [u8; 32] = sha
+            .try_into()
+            .map_err(|_| Error::NotAVectre(format!("image {image_id}: sha256 is not 32 bytes")))?;
+        Ok(Some(ImageRecord {
+            id: image_id,
+            path: self.resolve(stored_path),
+            kind: ImageKind::parse(kind)?,
+            pdb: pdb.map(|p| self.resolve(p)),
+            sha256,
+        }))
+    }
+}
+
+/// Образ, подготовленный к записи в проект: канонический путь, вид, PDB,
+/// sha256 байтов. Готовится **без** открытого проекта ([`prepare_image`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedImage {
+    path: String,
+    kind: ImageKind,
+    pdb: Option<String>,
+    sha256: [u8; 32],
+}
+
+impl PreparedImage {
+    /// Образ, уже захешированный вызывающим (вкладка GUI знает путь, вид и
+    /// sha256 с открытия): файл не читается — вызывающий ручается за хеш.
+    ///
+    /// # Errors
+    /// Путь не UTF-8.
+    pub fn known(path: &Path, kind: ImageKind, sha256: [u8; 32]) -> Result<Self, Error> {
+        Ok(Self { path: path_utf8(path)?.to_owned(), kind, pdb: None, sha256 })
+    }
+
+    #[must_use]
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> ImageKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        Path::new(&self.path)
+    }
+}
+
+/// Проверить и захешировать образ для [`Project::add_prepared`]: sha256 —
+/// потоково (файл целиком в память не читается); путь — канонический
+/// (см. [`canonical_path`]). Проект не нужен — звать до его открытия.
+///
+/// Сетевой путь или устройство здесь не отвергается — это политика
+/// вызывающего ([`is_share_or_device`]); UI может добавлять образы с
+/// сетевого диска осознанно.
+///
+/// # Errors
+/// Нет файла, не PE / minidump, путь не UTF-8, нет PDB.
+pub fn prepare_image(path: &Path, pdb: Option<&Path>) -> Result<PreparedImage, Error> {
+    let shown = path.display().to_string();
+    let canon = canonical_path(path).map_err(|e| Error::MissingPath(format!("{shown}: {e}")))?;
+    let path_s = path_utf8(&canon)?.to_owned();
+    let (sha256, kind) =
+        hash_and_sniff(&canon).map_err(|e| Error::MissingPath(format!("{shown}: {e}")))?;
+    let kind = kind.ok_or_else(|| Error::NotAnImage(shown.clone()))?;
+    let pdb = match pdb {
+        Some(p) => {
+            if !p.is_file() {
+                return Err(Error::MissingPath(p.display().to_string()));
+            }
+            let canon = canonical_path(p)
+                .map_err(|e| Error::MissingPath(format!("{}: {e}", p.display())))?;
+            Some(path_utf8(&canon)?.to_owned())
+        }
+        None => None,
+    };
+    Ok(PreparedImage { path: path_s, kind, pdb, sha256 })
+}
+
+/// sha256 файла потоком (буфер 1 МиБ) — без чтения файла в память целиком.
+///
+/// # Errors
+/// Ошибка чтения файла.
+pub fn hash_file(path: &Path) -> std::io::Result<[u8; 32]> {
+    hash_and_sniff(path).map(|(sha, _)| sha)
+}
+
+/// Образ со всеми аннотациями проекта ([`Project::export_image`]) — для
+/// переноса в другой проект одной транзакцией ([`Project::import_image`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageBundle {
+    path: String,
+    kind: ImageKind,
+    pdb: Option<String>,
+    sha256: [u8; 32],
+    pub names: BTreeMap<u64, String>,
+    pub comments: BTreeMap<u64, String>,
+    pub seeds: Vec<u64>,
+    /// Сохранённый индекс функций со штампом, как лежит.
+    index: Option<String>,
+}
+
+impl ImageBundle {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        Path::new(&self.path)
+    }
+
+    #[must_use]
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> ImageKind {
+        self.kind
+    }
+}
+
+/// Строка `images` + продвинутый `meta.next_image_id` в транзакции `txn`.
+fn insert_image(
+    txn: &WriteTransaction,
+    path: &str,
+    kind: ImageKind,
+    pdb: Option<&str>,
+    sha256: &[u8; 32],
+) -> Result<u64, Error> {
+    let mut table = txn.open_table(IMAGES).map_err(Error::from_redb)?;
+    let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
+    let stored_next = meta.get(KEY_NEXT_IMAGE_ID).map_err(Error::from_redb)?.map(|v| v.value());
+    // Защита от рассинхрона (ручная правка): не ниже `last + 1`.
+    let after_last = match table.last().map_err(Error::from_redb)? {
+        Some((k, _)) => {
+            k.value().checked_add(1).ok_or_else(|| Error::NotAVectre("image id overflow".into()))?
+        }
+        None => 1,
+    };
+    let id = stored_next.unwrap_or(1).max(after_last);
+    let next = id.checked_add(1).ok_or_else(|| Error::NotAVectre("image id overflow".into()))?;
+    meta.insert(KEY_NEXT_IMAGE_ID, next).map_err(Error::from_redb)?;
+    table.insert(id, (path, kind.as_str(), pdb, sha256.as_slice())).map_err(Error::from_redb)?;
+    Ok(id)
+}
+
+/// Все per-image таблицы: строки `image_id` прочь (в той же транзакции).
+fn cascade_delete(txn: &WriteTransaction, image_id: u64) -> Result<(), Error> {
+    let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
+    overlay.retain_in(image_range(image_id), |_, _| false).map_err(Error::from_redb)?;
+    let mut comments = txn.open_table(COMMENTS).map_err(Error::from_redb)?;
+    comments.retain_in(image_range(image_id), |_, _| false).map_err(Error::from_redb)?;
+    let mut seeds = txn.open_table(USER_FUNCTIONS).map_err(Error::from_redb)?;
+    seeds.retain_in(image_range(image_id), |_, _| false).map_err(Error::from_redb)?;
+    let mut index = txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
+    index.remove(image_id).map_err(Error::from_redb)?;
+    // Журнал ключуется seq: undo по удалённому образу воскресил бы его
+    // строки под мёртвым id — такие записи уходят вместе с образом.
+    let mut ops = txn.open_table(OPS).map_err(Error::from_redb)?;
+    let mut seqs = Vec::new();
+    for entry in ops.iter().map_err(Error::from_redb)? {
+        let (k, v) = entry.map_err(Error::from_redb)?;
+        if v.value().1 == image_id {
+            seqs.push(k.value());
+        }
+    }
+    ops.retain(|_, (_, id, _, _, _)| id != image_id).map_err(Error::from_redb)?;
+    knowledge::cascade(txn, image_id)?;
+    origin::cascade(txn, image_id, &seqs)
+}
+
+fn path_utf8(path: &Path) -> Result<&str, Error> {
+    path.to_str().ok_or_else(|| Error::NotAnImage(format!("path is not UTF-8: {}", path.display())))
+}
+
+fn sniff_kind(bytes: &[u8]) -> Option<ImageKind> {
+    if bytes.starts_with(MINIDUMP_MAGIC) {
+        Some(ImageKind::Minidump)
+    } else if bytes.starts_with(PE_MAGIC) {
+        Some(ImageKind::Pe)
+    } else {
+        None
+    }
+}
+
+/// sha256 файла потоком (буфер 1 МиБ, не весь файл) и вид по магии.
+fn hash_and_sniff(path: &Path) -> std::io::Result<([u8; 32], Option<ImageKind>)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut head: Vec<u8> = Vec::with_capacity(MINIDUMP_MAGIC.len());
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if head.len() < MINIDUMP_MAGIC.len() {
+            let want = (MINIDUMP_MAGIC.len() - head.len()).min(n);
+            head.extend_from_slice(&buf[..want]);
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok((hasher.finalize().into(), sniff_kind(&head)))
+}
