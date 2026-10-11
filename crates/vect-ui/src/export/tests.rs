@@ -159,21 +159,26 @@ fn a_million_rows_stream_in_frame_budgets() {
     let n = 1_000_000;
     let mut job = Job::start(TARGET, &path, plan((0..n).collect(), 1), wake()).expect("start");
     let src = Grid { rows: n };
+    // Кадры как у окна: шаг, затем ожидание до следующих 16 мс.
     let mut frames = 0usize;
     let mut worst = Duration::ZERO;
-    let until = Instant::now() + Duration::from_secs(120);
+    let started = Instant::now();
+    let until = started + Duration::from_secs(120);
     let done = loop {
         let t = Instant::now();
         let step = job.pump(&src, 1, FRAME_BUDGET);
-        worst = worst.max(t.elapsed());
+        let took = t.elapsed();
+        worst = worst.max(took);
         frames += 1;
         assert!(step.is_ok());
         if let Some(done) = job.poll() {
             break done;
         }
         assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(16).saturating_sub(took));
     };
     assert!(matches!(done, Done::Written { rows, .. } if rows == n), "{done:?}");
+    eprintln!("1M rows: {frames} frames, {:?} total, worst frame {worst:?}", started.elapsed());
     assert!(frames > 1, "the work is spread over frames");
     assert!(worst < Duration::from_millis(250), "worst frame {worst:?}");
     let lines = std::fs::read_to_string(&path).expect("file").lines().count();
