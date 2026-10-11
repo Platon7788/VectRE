@@ -88,10 +88,10 @@ pub(crate) fn show(ui: &Ui, menu: &mut Option<HexMenu>, loc: Locale) -> Option<H
                 }
             }
         });
-        if let Some(a) = addr {
-            if item(ui, Key::HexMenuCopyAddr, "") {
-                action = Some(HexMenuAction::CopyAddr(a));
-            }
+        if let Some(a) = addr
+            && item(ui, Key::HexMenuCopyAddr, "")
+        {
+            action = Some(HexMenuAction::CopyAddr(a));
         }
         ui.separator();
         if item(ui, Key::HexMenuGoto, "Ctrl+G") {

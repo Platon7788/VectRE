@@ -299,5 +299,4 @@ fn write_export(path: &Path, p: &PendingExport) -> Notice {
 }
 
 #[cfg(test)]
-#[path = "menu_tests.rs"]
 mod tests;

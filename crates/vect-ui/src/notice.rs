@@ -361,5 +361,4 @@ pub(crate) fn graph_events(
 }
 
 #[cfg(test)]
-#[path = "notice/tests.rs"]
 mod tests;
