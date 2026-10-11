@@ -118,8 +118,12 @@ impl TableRowCtx<Cx> for ConflictRow {
 
 fn columns(loc: Locale) -> [ColumnDef; 6] {
     [
-        ColumnDef::new(loc.t(Key::ConflictColImage)).min(80.0).sortable(true),
-        ColumnDef::new(loc.t(Key::ColAddr)).min(80.0).mono(true).align(Align::Right).sortable(true),
+        ColumnDef::new(loc.t(Key::ConflictColImage)).min(96.0).sortable(true),
+        ColumnDef::new(loc.t(Key::ColAddr))
+            .min(124.0)
+            .mono(true)
+            .align(Align::Right)
+            .sortable(true),
         ColumnDef::new(loc.t(Key::ColKind)).min(60.0).sortable(true),
         ColumnDef::new(loc.t(Key::ConflictColLast)).stretch(1.0).min(80.0).sortable(true),
         ColumnDef::new(loc.t(Key::ConflictColWho)).stretch(1.0).min(80.0).sortable(true),

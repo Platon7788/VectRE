@@ -135,6 +135,9 @@ impl App {
             HostStatus::Running { addr } => Some(addr),
             _ => None,
         };
+        let sessions = host.map(|_| self.agent.sessions.snapshot());
+        #[cfg(feature = "test-harness")]
+        let sessions = sessions.or_else(|| self.agent.shots_sessions.clone());
         let mut changed = false;
         let undo: Option<String>;
         {
@@ -142,7 +145,7 @@ impl App {
                 journal: &self.agent.journal,
                 host,
                 settings: &mut self.settings.mcp,
-                sessions: host.map(|_| self.agent.sessions.snapshot()),
+                sessions,
                 undo_agent: None,
             };
             let state = &mut self.console_state;

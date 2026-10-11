@@ -239,6 +239,9 @@ pub(crate) struct AgentSide {
     /// Тест шлюза: инструменты записей, прошедших [`App::agent_write`].
     #[cfg(any(test, feature = "test-harness"))]
     pub(super) gate_log: Vec<&'static str>,
+    /// Сцены снимков UI-4: учёт сессий без запущенного хоста.
+    #[cfg(feature = "test-harness")]
+    pub(crate) shots_sessions: Option<vect_mcp::sessions::SessionsSnapshot>,
     last_key: Option<CtxKey>,
     /// Конфигурация, с которой хост запущен (`None` — выключен).
     applied: Option<HostConfig>,
@@ -324,6 +327,8 @@ impl AgentSide {
             gone_with_project: HashSet::new(),
             #[cfg(any(test, feature = "test-harness"))]
             gate_log: Vec::new(),
+            #[cfg(feature = "test-harness")]
+            shots_sessions: None,
             last_key: None,
             applied: None,
             restart: false,

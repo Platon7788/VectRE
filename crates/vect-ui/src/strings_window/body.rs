@@ -124,7 +124,7 @@ pub(super) fn body(
         let shift = ui.input(|i| i.modifiers.shift);
         if egui_mods_core::input::take_copy_request(ui) {
             let what = if shift { CopyAs::AddrText } else { CopyAs::Text };
-            copy(ui.ctx(), what, &cx, &order, &win.table, &cols);
+            copy(ui.ctx(), what, &cx, &order, &win.table, &cols, win.copy_limits);
         }
         let xref = ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::X));
         if xref && let Some(addr) = win.table.cursor().and_then(addr_of) {
@@ -246,7 +246,7 @@ fn context_menu(
         });
     });
     if let Some(what) = copy_as {
-        copy(ui.ctx(), what, cx, order, &win.table, cols);
+        copy(ui.ctx(), what, cx, order, &win.table, cols, win.copy_limits);
     }
     if shown.is_none() || action.is_some() || copy_as.is_some() {
         win.menu = None;

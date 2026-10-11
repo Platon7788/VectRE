@@ -65,6 +65,15 @@ pub(crate) struct DebugTables {
     attrs_decided: bool,
 }
 
+impl DebugTables {
+    /// Сцены снимков: раздел окна (0 — исключение, 1 — нити, 2 —
+    /// дескрипторы, …).
+    #[cfg(feature = "test-harness")]
+    pub(crate) fn select_for_shots(&mut self, section: usize) {
+        self.section = Section::ALL.get(section).copied();
+    }
+}
+
 pub(crate) fn show(
     ui: &mut Ui,
     loc: Locale,
@@ -165,7 +174,14 @@ fn threads_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables) -> Option<u6
     let cols = threads::columns(cx.loc);
     let needle = crate::vtable::normalize_filter(&st.filters[slot]);
     tree.state.set_filter(&needle);
-    let shown = tree.state.filtered_len_with(&tree.arena, cx, &cols);
+    // Счёт — только под фильтром: без него дерево показывает все узлы, а
+    // «видимых строк» (раскрытых) из «всех узлов» — не о фильтре.
+    let total = tree.arena.len();
+    let shown = if needle.is_empty() {
+        total
+    } else {
+        tree.state.filtered_len_with(&tree.arena, cx, &cols)
+    };
     crate::vtable::filter_bar_counted(
         ui,
         cx.loc,
@@ -173,7 +189,7 @@ fn threads_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables) -> Option<u6
         &mut st.filters[slot],
         !needle.is_empty(),
         shown,
-        tree.arena.len(),
+        total,
     );
     let mut cfg = crate::vtable::tree_config();
     cfg.selection = egui_vtable::Selection::Multi;

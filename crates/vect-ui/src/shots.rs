@@ -17,6 +17,7 @@
 //! всегда 1600 × 1000 при `pixels_per_point = 1`.
 
 mod gpu;
+mod ui4;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -72,12 +73,19 @@ pub const SCENES: &[(&str, &str)] = &[
     ("splitter-drag", "the column splitter dragged 60 px to the right, button held"),
 ];
 
+/// Все сцены: [`SCENES`], затем сцены UI-4 ([`ui4::SCENES`]), но
+/// `splitter-drag` — последней (кнопка остаётся нажатой).
+fn all_scenes() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    let (last, head) = SCENES.split_last().expect("scenes");
+    head.iter().chain(ui4::SCENES).chain(std::iter::once(last))
+}
+
 /// Снять сцены `only` (пусто — все) в `out/<сцена>.png`; итог — пути
 /// снимков и строка «чем рисовали».
 pub fn run(corpus: &Path, out: &Path, only: &[String]) -> Result<(Vec<PathBuf>, String)> {
     for name in only {
-        if !SCENES.iter().any(|(s, _)| s == name) {
-            let known: Vec<&str> = SCENES.iter().map(|(s, _)| *s).collect();
+        if !all_scenes().any(|(s, _)| s == name) {
+            let known: Vec<&str> = all_scenes().map(|(s, _)| *s).collect();
             bail!("unknown scene {name:?}; known: {}", known.join(", "));
         }
     }
@@ -89,7 +97,7 @@ pub fn run(corpus: &Path, out: &Path, only: &[String]) -> Result<(Vec<PathBuf>, 
         let mut stage = Stage::new(corpus, &work)?;
         let adapter = stage.gpu.adapter.clone();
         let mut written = Vec::new();
-        for (name, _) in SCENES {
+        for (name, _) in all_scenes() {
             if !only.is_empty() && !only.iter().any(|o| o == name) {
                 continue;
             }
@@ -398,7 +406,10 @@ impl Stage {
                 }
                 self.settle(vec![])
             }
-            other => bail!("unknown scene {other:?}"),
+            other => match self.scene_ui4(other) {
+                Some(done) => done,
+                None => bail!("unknown scene {other:?}"),
+            },
         }
     }
 

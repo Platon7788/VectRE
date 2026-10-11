@@ -171,11 +171,12 @@ pub(crate) fn copy(
     order: &[StrIx],
     table: &TableState,
     cols: &[ColumnDef],
+    limits: CopyLimits,
 ) {
     if !table.has_selection() {
         return;
     }
-    match build(what, cx, order, table, cols, CopyLimits::default()) {
+    match build(what, cx, order, table, cols, limits) {
         Ok(copied) => copied.publish(ctx, Surface::Strings),
         Err(addr) => crate::notice::post(
             ctx,

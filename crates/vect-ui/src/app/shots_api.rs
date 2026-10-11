@@ -73,8 +73,16 @@ impl App {
         self.rename = None;
         for t in self.tables.values_mut() {
             t.strings.open = false;
+            t.strings.copy_limits = egui_vtable::CopyLimits::default();
             t.diagnostics.open = false;
         }
+        // UI-4: окна сцен «Конфликты», «Сессии», «Отладка» и их данные.
+        self.debug_open = false;
+        self.agent.lane.panel_open = false;
+        self.agent.mcp2.touched.clear();
+        self.agent.shots_sessions = None;
+        self.agent.journal.clear();
+        self.console_state.mcp_channel = false;
     }
 
     /// Открыть «Настройки».

@@ -186,6 +186,13 @@ pub(super) fn toolbar_second(
     locale: Locale,
 ) -> bool {
     let mut changed = false;
+    let host = match ch.host {
+        Some(addr) => {
+            (locale.t(Key::McpHostOn).replace("{addr}", &addr.to_string()), tokens.ok.to_color32())
+        }
+        None => (locale.t(Key::McpHostOff).to_owned(), tokens.muted.to_color32()),
+    };
+    let mut below = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let arrow = if state.metrics_open { "▾" } else { "▸" };
@@ -219,17 +226,24 @@ pub(super) fn toolbar_second(
             ch.journal.set_args_full(full);
             changed = true;
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (text, color) = match ch.host {
-                Some(addr) => (
-                    locale.t(Key::McpHostOn).replace("{addr}", &addr.to_string()),
-                    tokens.ok.to_color32(),
-                ),
-                None => (locale.t(Key::McpHostOff).to_owned(), tokens.muted.to_color32()),
-            };
-            ui.label(RichText::new(text).color(color));
-        });
+        // UI-4: состояние хоста — справа, если влезает; иначе строкой ниже
+        // (в узком окне оно ложилось поверх «Полных аргументов»).
+        let w = ui
+            .painter()
+            .layout_no_wrap(host.0.clone(), egui::TextStyle::Body.resolve(ui.style()), host.1)
+            .size()
+            .x;
+        if ui.available_width() >= w + 8.0 {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(&host.0).color(host.1));
+            });
+        } else {
+            below = true;
+        }
     });
+    if below {
+        ui.label(RichText::new(&host.0).color(host.1));
+    }
     changed
 }
 

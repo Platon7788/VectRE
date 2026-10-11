@@ -769,6 +769,8 @@ mod sample_store;
 mod shell;
 #[cfg(feature = "test-harness")]
 mod shots_api;
+#[cfg(feature = "test-harness")]
+mod shots_ui4;
 mod strings;
 mod tool_windows;
 mod toolbar;
