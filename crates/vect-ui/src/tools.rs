@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use egui::{Align, Layout, RichText, Ui};
 use egui_vtable::{ColumnDef, TableEvents, TableRow, TableRowCtx, TableState, virtual_table_with};
-use egui_vtree::{TreeConfig, virtual_tree};
+use egui_vtree::virtual_tree;
 
 use crate::catalog_rows::{ExportCtx, ImportNode, export_columns, import_columns, type_columns};
 use crate::i18n::{Key, Locale};
@@ -114,7 +114,7 @@ pub(crate) fn imports_pane(
     }
     let theme = crate::theme::table_theme();
     let cols = import_columns(loc, cx.bits);
-    let cfg = tree_config();
+    let cfg = crate::vtable::tree_config();
     let events = virtual_tree(
         ui,
         egui::Id::new(("imports", id)),
@@ -153,14 +153,6 @@ pub(crate) fn imports_pane(
 /// Конфиг дерева Импортов: тот же ряд 20 px, что у таблиц; клавиатурная
 /// навигация и Ctrl+C оставлены дефолтными. Меню скрытия колонок нам не
 /// нужно (все `hideable=false` в [`import_columns`]).
-#[allow(clippy::field_reassign_with_default)] // row_h + borders + selection поверх default
-fn tree_config() -> TreeConfig {
-    let mut c = TreeConfig::default();
-    c.row_h = crate::vtable::VT_ROW_H;
-    c.borders = egui_vtree::Borders { outer: false, inner_h: true, inner_v: false };
-    c.selection = egui_vtable::Selection::Single;
-    c
-}
 
 /// Таблица каталога, которую фильтрует сам виджет (Экспорты, Типы).
 /// `ctx` — контекст строк ([`TableRowCtx`]); у обычных [`TableRow`] — `()`.

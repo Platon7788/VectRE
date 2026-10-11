@@ -177,6 +177,10 @@ pub(crate) struct McpConsoleState {
     metrics_at: Option<(u64, Instant)>,
     metrics_version: u64,
     metrics_table: TableState,
+    /// UI-4: агенты снимка — раз на ревизию.
+    agents: sessions::AgentsSeen,
+    /// UI-4: таблица сессий.
+    sessions: sessions::SessionsView,
 }
 
 impl Default for McpConsoleState {
@@ -196,6 +200,8 @@ impl Default for McpConsoleState {
             metrics_at: None,
             metrics_version: 0,
             metrics_table: TableState::new(),
+            agents: sessions::AgentsSeen::default(),
+            sessions: sessions::SessionsView::default(),
         }
     }
 }
@@ -352,9 +358,19 @@ pub(crate) fn show(
     egui::CollapsingHeader::new(locale.t(Key::ConsoleMcpSessions))
         .id_salt("vect_console_mcp_sessions")
         .show(ui, |ui| {
-            let (_, records) = ch.journal.snapshot();
-            let agents = sessions::agents_of(&records);
-            sessions::panel(ui, tokens, ch.sessions.as_ref(), &agents, &mut ch.undo_agent, locale);
+            // Агенты — из снимка, который канал уже держит (ревизия та же).
+            let rev = state.cached_rev.unwrap_or(0);
+            let cached = &state.cached;
+            let agents = state.agents.of(rev, || cached.clone());
+            sessions::panel(
+                ui,
+                tokens,
+                ch.sessions.as_ref(),
+                agents,
+                &mut state.sessions,
+                &mut ch.undo_agent,
+                locale,
+            );
             ui.ctx().request_repaint_after(METRICS_EVERY);
         });
 

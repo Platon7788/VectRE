@@ -143,6 +143,18 @@ pub fn table_config() -> TableConfig {
     c
 }
 
+/// Конфиг деревьев `egui-vtree` (Импорты, нити «Отладки»): высота строки и
+/// линии — как у таблиц.
+#[must_use]
+#[allow(clippy::field_reassign_with_default)] // row_h + borders + selection поверх default
+pub(crate) fn tree_config() -> egui_vtree::TreeConfig {
+    let mut c = egui_vtree::TreeConfig::default();
+    c.row_h = VT_ROW_H;
+    c.borders = egui_vtree::Borders { outer: false, inner_h: true, inner_v: false };
+    c.selection = egui_vtable::Selection::Single;
+    c
+}
+
 /// Порядок строк без учёта регистра ASCII — без аллокаций на сравнение.
 pub(crate) fn cmp_ignore_ascii_case(a: &str, b: &str) -> Ordering {
     a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
@@ -271,6 +283,9 @@ pub struct ImageTables {
     /// LST-4: окно «Диагностики» образца — открыто ли, фильтр, сортировка,
     /// раскрытые группы. Своё у каждой вкладки, как окно строк.
     pub diagnostics: crate::diagnostics_window::DiagnosticsWindow,
+    /// UI-4: окно «Отладка» образца-дампа — раздел, таблицы, фильтры,
+    /// дерево нитей.
+    pub(crate) debug: crate::debug_pane::DebugTables,
     /// Дерево Импортов: арена `egui-vtree` (DLL→импорт) + `TreeState` +
     /// множество свёрнутых библиотек по имени, чтобы экспанды переживали
     /// смену фильтра/сортировки. `imports: TableState` больше не хранит
@@ -378,6 +393,7 @@ impl Default for ImageTables {
             types: sorted_by(TYPE_COL_NAME),
             strings: crate::strings_window::StringsWindow::default(),
             diagnostics: crate::diagnostics_window::DiagnosticsWindow::default(),
+            debug: crate::debug_pane::DebugTables::default(),
             imports_tree: ImportsTree::default(),
             synced_pos: None,
             synced_rva: None,

@@ -448,6 +448,7 @@ impl App {
             _ => Default::default(),
         };
         let mut events = crate::debug_pane::DebugPaneEvents::default();
+        let tables = self.tables.entry(image_id).or_default();
         tool_window(
             "vect_debug_v1",
             locale.t(Key::PaneDebug),
@@ -457,7 +458,7 @@ impl App {
             locale,
         )
         .show(&ctx, |ui| {
-            events = crate::debug_pane::show(ui, locale, bits, meta, &symbols);
+            events = crate::debug_pane::show(ui, locale, bits, meta, &symbols, &mut tables.debug);
         });
         if events.copied_stacks {
             self.toasts.push_info(locale.t(Key::DebugStacksCopied).to_owned());

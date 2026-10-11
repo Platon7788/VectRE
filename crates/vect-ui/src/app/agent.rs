@@ -603,6 +603,7 @@ impl App {
     }
 }
 
+mod conflicts;
 mod discovery;
 mod lane;
 mod lane_ui;

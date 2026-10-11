@@ -81,6 +81,10 @@ pub(crate) struct AgentLane {
     pub(crate) agent_moved: HashSet<u64>,
     /// Открыта панель агентов (статус-строка).
     pub(crate) panel_open: bool,
+    /// UI-4: таблица «Конфликтов» панели.
+    pub(crate) conflicts: super::conflicts::ConflictsView,
+    /// UI-4: агенты журнала — раз на ревизию журнала, не каждый кадр.
+    pub(crate) agents_seen: crate::console_mcp::sessions::AgentsSeen,
 }
 
 /// Цвет агента: устойчивый по имени, из восьми различимых.

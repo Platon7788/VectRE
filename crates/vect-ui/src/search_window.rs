@@ -487,7 +487,9 @@ pub(crate) fn body(
     // возьмёт таблица).
     entry.table.set_filter(&normalize_filter(&entry.filter));
     let shown = entry.table.filtered_len_with(hits, &cx, entry.version, &cols);
-    let active = !entry.filter.trim().is_empty();
+    // У поиска число находок — ответ сам по себе: счёт виден всегда, не
+    // только под фильтром (у прочих таблиц без фильтра он в заголовке).
+    let active = true;
     filter_bar_counted(
         ui,
         loc,
