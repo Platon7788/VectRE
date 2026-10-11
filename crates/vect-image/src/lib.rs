@@ -114,6 +114,7 @@ mod data_map;
 mod debug_dir;
 mod directories;
 mod exports;
+pub mod heap_words;
 mod heaps;
 mod imports;
 mod minidump;

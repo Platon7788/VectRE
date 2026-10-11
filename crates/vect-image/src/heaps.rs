@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rdex::facts::{DumpHeaps, HeapRefusal, HeapWidth, walk_dump_heaps};
+use rdex::facts::{Census, DumpHeaps, HeapRefusal, HeapWidth, census_of_dump, walk_dump_heaps};
 
 use crate::cancel::{Cancel, Cancelled};
 use crate::pe::{Image, Inner};
@@ -56,6 +56,22 @@ impl Image {
         let loader = dump.loader().expect("an opened dump keeps its loader (minidump::open_path)");
         let heaps = walk_dump_heaps(loader, &cancel.heap_options())?;
         Ok(HeapWalk::Walked(Arc::new(heaps)))
+    }
+
+    /// Перепись живых объектов C++ дампа (rdex K2, `census_of_dump`) над
+    /// уже обойдёнными кучами `heaps` (их же ответ [`Self::dump_heaps`]).
+    /// PE — `None` (объектов процесса у файла нет). Дорого: восстановление
+    /// RTTI и карты функций каждого модуля, стеки потоков — на дампе
+    /// L2Reborn 1,6 ГБ 28,8 с release (замер UI-5). Не кэшируется: окно
+    /// «Кучи» просит её явно и держит ответ, пока открыта вкладка.
+    pub fn dump_census(
+        &self,
+        heaps: &DumpHeaps,
+        cancel: &Cancel,
+    ) -> Result<Option<Census>, Cancelled> {
+        let Inner::Dump(dump) = &self.inner else { return Ok(None) };
+        let loader = dump.loader().expect("an opened dump keeps its loader (minidump::open_path)");
+        Ok(Some(census_of_dump(loader, heaps, &cancel.census_options())?))
     }
 }
 
