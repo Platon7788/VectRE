@@ -307,6 +307,21 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // F21: карта данных модуля (rdex K3) на большом дампе владельца — время
+    // и пик на модуль, строки диагностики по кодам (`PE0262`).
+    step(
+        "data_map_measure",
+        &[
+            "test",
+            "--workspace",
+            "--release",
+            "--test",
+            "data_map_measure",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // PR-1: клики декомпиляции по combase под `prof-alloc` — удержанное и
     // churn по местам выделения (вход BD-11b/d).
     step(

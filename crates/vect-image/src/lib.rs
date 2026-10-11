@@ -98,6 +98,7 @@
 const _: () = assert!(rdex::facts::FACTS_VERSION == 21);
 
 mod cancel;
+mod data_map;
 mod debug_dir;
 mod directories;
 mod exports;
@@ -112,6 +113,7 @@ mod seeds;
 pub mod test_input;
 
 pub use cancel::{Cancel, Cancelled};
+pub use data_map::DataMapDoor;
 pub use debug_dir::{PdbKeyError, pdb_basename};
 pub use directories::{ExportedSymbol, FunctionBounds};
 pub use heaps::{HeapWalk, heap_diagnostics, width_bits};
