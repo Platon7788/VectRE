@@ -93,6 +93,10 @@ pub fn run(corpus: &Path, out: &Path, only: &[String]) -> Result<(Vec<PathBuf>, 
             }
             stage.reset()?;
             stage.scene(name)?;
+            // Модалку сцены не просили ни одна: открытая — утечка состояния.
+            if let Some(modal) = stage.app.shots_open_modal() {
+                bail!("scene {name:?}: the {modal} modal is open");
+            }
             let path = out.join(format!("{name}.png"));
             let crop = stage.crop.take();
             stage.shoot(&path, crop)?;
@@ -190,6 +194,8 @@ impl Stage {
         self.app.shots_close_windows();
         self.app.shots_clear_recovery();
         self.app.shots_clear_toasts();
+        self.app.shots_close_modals();
+        egui::Popup::close_all(&self.ctx);
         self.app.shots_activate(self.lua);
         if let Some(entry) = self.app.shots_entry(self.lua) {
             self.app.harness_click_function(self.lua, entry);
@@ -333,6 +339,7 @@ impl Stage {
                 };
                 let at = egui::pos2(r.left() + 200.0, r.center().y);
                 self.right_click(at);
+                self.popup_shown(egui::Id::new("vect_hex_menu"))?;
                 // Указатель — на «Копировать как»: подменю форматов открыто.
                 let inside = at + egui::vec2(30.0, 14.0);
                 self.pointer = Some(inside);
@@ -340,17 +347,27 @@ impl Stage {
             }
             "graph-menu" => {
                 self.graph_on(self.lua, "main")?;
+                if !self.app.shots_graph_zoom_entry(self.lua) {
+                    bail!("the CFG entry block is not laid out");
+                }
+                self.settle(vec![])?;
                 let Some(at) = self.app.shots_graph_entry_at(self.lua) else {
                     bail!("the CFG entry block is not laid out");
                 };
                 self.right_click(at);
+                let id = egui::Id::new(("vect_graph_menu", crate::notice::Surface::Graph));
+                self.popup_shown(id)?;
                 let inside = at + egui::vec2(30.0, 14.0);
                 self.pointer = Some(inside);
                 self.settle(vec![egui::Event::PointerMoved(inside)])
             }
             "graph-tab2" => {
                 self.app.shots_activate(self.calls);
-                self.graph_on(self.calls, "busy")
+                self.graph_on(self.calls, "busy")?;
+                if !self.app.shots_graph_zoom_entry(self.calls) {
+                    bail!("the CFG entry block is not laid out");
+                }
+                self.settle(vec![])
             }
             other => bail!("unknown scene {other:?}"),
         }
@@ -368,6 +385,18 @@ impl Stage {
         })?;
         self.app.shots_open_graph();
         self.settle(vec![])
+    }
+
+    /// Кадры, пока попап `id` не откроется (egui открывает его кадром
+    /// позже щелчка); не открылся за 10 кадров — отказ сцены.
+    fn popup_shown(&mut self, id: egui::Id) -> Result<()> {
+        for _ in 0..10 {
+            if egui::Popup::is_id_open(&self.ctx, id) {
+                return Ok(());
+            }
+            let _ = self.frame(vec![]);
+        }
+        bail!("the popup {id:?} did not open")
     }
 
     /// Правый щелчок в `at` (указатель остаётся там).

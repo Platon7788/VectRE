@@ -163,17 +163,61 @@ impl App {
         Some(format!("{:016X}", addr & !0xF))
     }
 
-    /// Середина входного блока CFG вкладки на экране (последний кадр).
+    /// Точка у верха входного блока CFG вкладки на экране (последний кадр).
     pub(crate) fn shots_graph_entry_at(&self, image_id: u64) -> Option<egui::Pos2> {
         let t = self.tables.get(&image_id)?;
         let (_, g) = t.cfg_graph_cache.as_ref()?;
         let id = g.entry().or_else(|| g.nodes().next().map(|(id, _)| id))?;
         let r = t.cfg_graph.position(id)?;
-        Some(t.cfg_graph.graph_to_screen(r.center()))
+        Some(t.cfg_graph.graph_to_screen(egui::pos2(r.center().x, r.top() + 40.0)))
     }
 
     /// Тосты — убрать (сцена начинает без тостов прошлой).
     pub(crate) fn shots_clear_toasts(&mut self) {
         self.toasts = crate::toast::ToastState::default();
+    }
+
+    /// Закрыть модальные окна (подтверждение, хаб, переименование) —
+    /// сцена начинает без модалки прошлой.
+    pub(crate) fn shots_close_modals(&mut self) {
+        self.confirm.close();
+        self.project_open = false;
+        self.rename = None;
+    }
+
+    /// Открытое модальное окно, если есть (имя для отказа сцены).
+    pub(crate) fn shots_open_modal(&self) -> Option<&'static str> {
+        if self.confirm.open {
+            Some("confirm")
+        } else if self.project_open {
+            Some("project hub")
+        } else if self.rename.is_some() {
+            Some("rename")
+        } else if self.sample_offer.is_some() {
+            Some("sample offer")
+        } else {
+            None
+        }
+    }
+
+    /// CFG вкладки: масштаб 1 с центром на входном блоке — текст блока
+    /// читается (вписанный большой граф мелок).
+    pub(crate) fn shots_graph_zoom_entry(&mut self, image_id: u64) -> bool {
+        let Some(t) = self.tables.get_mut(&image_id) else {
+            return false;
+        };
+        let Some((_, g)) = t.cfg_graph_cache.as_ref() else {
+            return false;
+        };
+        let Some(id) = g.entry().or_else(|| g.nodes().next().map(|(id, _)| id)) else {
+            return false;
+        };
+        let Some(r) = t.cfg_graph.position(id) else {
+            return false;
+        };
+        let size = t.cfg_graph.canvas().size();
+        let top = egui::pos2(r.center().x, r.top() + size.y * 0.4);
+        t.cfg_graph.camera_mut().center_on(top, size, Some(1.0), false, 0.0);
+        true
     }
 }
