@@ -20,7 +20,6 @@ egui-wgpu.workspace  = true
 winit.workspace      = true
 wgpu.workspace       = true
 pollster.workspace   = true
-egui_tiles = { workspace = true, features = ["serde"] }
 egui_material_icons.workspace = true
 # Таблицы Сегментов / Функций: виртуальная таблица, рисуемая painter'ом.
 egui-vtable.workspace = true

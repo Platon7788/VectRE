@@ -5,14 +5,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui_tiles::Tree;
-
 use crate::analysis::AnalysisState;
 use crate::confirm::{ConfirmKind, ConfirmState};
 use crate::console::ConsoleState;
 use crate::i18n::Locale;
 use crate::listing_doc::ListingDoc;
-use crate::listing_pane::PaneOutput;
 use crate::listing_source::XrefCache;
 use crate::nav::NavState;
 use crate::navmap::NavCache;
@@ -20,10 +17,9 @@ use crate::project_hub::ProjectModalState;
 use crate::sample_probe::SampleProbe;
 use crate::settings::{self, Settings};
 use crate::sound::Sound;
-use crate::tiles::{self, Pane};
 use crate::toast::ToastState;
-use crate::view::{FunctionRow, ViewState};
-use crate::vtable::{GraphKey, ImageTables};
+use crate::view::ViewState;
+use crate::vtable::ImageTables;
 use crate::worker::{Job, Worker};
 use drop::DLG_OPEN;
 
@@ -34,7 +30,6 @@ use crate::chrome::ChromeAction;
 use crate::sound::Cue;
 
 const SPLASH_HOLD: Duration = Duration::from_millis(400);
-const TILES_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 /// UI-C-17: запись `VectRE.app` — не чаще, чем раз в эту паузу правок.
 const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 /// Сколько выход ждёт писателя проекта и пул (UI-C-11).
@@ -43,14 +38,9 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 /// статус-бара и правого края окна.
 const LEFT_PAD: i8 = 6;
 /// Зазор между блоками Сегменты и Функции и между колонкой и контентом — от
-/// рамки до рамки; в нём — грип «• • •» / «⋮», за него тянется сплиттер.
+/// рамки до рамки; в нём — линия сплиттера с грипом «• • •» / «⋮»
+/// (`crate::splitter`).
 const LEFT_GAP: i8 = 10;
-/// Радиус захвата рёбер сплиттеров. Ребро панели egui лежит у дальнего края
-/// её внешнего поля — то есть на дальней стороне зазора (`panel.rs`:
-/// `resize_pos` = `outer_rect.right()` / `.bottom()`), а зона захвата — это
-/// ребро ± радиус; чтобы тянуть за весь зазор, радиус не меньше зазора.
-const SPLIT_GRAB_RADIUS: f32 = LEFT_GAP as f32;
-const _: () = assert!(SPLIT_GRAB_RADIUS >= LEFT_GAP as f32);
 /// Карточка «Образ открыт» (`egui-modal`); высота — по фактам образа.
 const SAMPLE_OFFER_WIDTH: f32 = 500.0;
 
@@ -402,9 +392,6 @@ pub struct App {
     exit_confirmed: bool,
     pub(crate) view: ViewState,
     pub(crate) worker: Worker,
-    tiles: Tree<Pane>,
-    persisted_tiles: Tree<Pane>,
-    tiles_dirty_at: Option<Instant>,
     /// Bumped on each interactive Snapshot request; stale Msg dropped.
     snapshot_gen: u64,
     error: Option<String>,
@@ -483,7 +470,6 @@ impl App {
                 w();
             }
         });
-        let tiles = tiles::load(&settings.tiles.layout);
         let names = settings.application.name_display;
         Self {
             phase: Phase::Splash,
@@ -581,9 +567,6 @@ impl App {
                 let wake = Arc::clone(&wake);
                 move || wake()
             }),
-            persisted_tiles: tiles.clone(),
-            tiles,
-            tiles_dirty_at: None,
             snapshot_gen: 0,
             error: None,
             toasts: ToastState::default(),
@@ -748,45 +731,6 @@ struct RenameState {
     image_id: u64,
     rva: u64,
     text: String,
-}
-
-struct PaneBehavior<'a> {
-    view: &'a ViewState,
-    locale: Locale,
-    analysis_open: bool,
-    click_graph: Option<u64>,
-    /// Tab / || drag chrome — hidden when the dock is a single Listing leaf.
-    show_pane_header: bool,
-    /// Текущий образ: его документ листинга, функции (имена для `Ctrl+G`),
-    /// ход автоанализа, кэш перекрёстков и состояние виджета листинга.
-    image_id: Option<u64>,
-    doc: Option<&'a ListingDoc>,
-    functions: &'a [FunctionRow],
-    progress: Option<(u64, u64)>,
-    xrefs: Option<&'a XrefCache>,
-    /// Имена данных для `Ctrl+G` (`Msg::DataNames`).
-    data_names: Option<&'a crate::listing_source::DataNames>,
-    /// MG-5: подсветка агента текущей вкладки — отметки в поле листинга.
-    agent_marks: Option<&'a std::collections::BTreeSet<u64>>,
-    /// MCP-1: полоса агента текущей вкладки — предложения, мигание, подсказки.
-    lane: Option<&'a crate::listing_source::LaneMarks>,
-    listing: Option<&'a mut egui_listing::ListingState>,
-    /// Состояние `egui-graph` панели CFG — своё у образа. Flow-xrefs
-    /// живут в отдельном tool-окне и берут своё состояние прямо из
-    /// `ImageTables`, здесь не пробрасывается.
-    cfg_graph: Option<&'a mut egui_graph::GraphState>,
-    /// Конфиг CFG-графа — свой у образа: `wheel_zooms`, миникарта,
-    /// пульс — крутятся из тулбара графа.
-    cfg_config: Option<&'a mut egui_graph::GraphConfig>,
-    /// Кэш построенного CFG-графа: пересобирается только при смене
-    /// функции (см. `cfg_graph_pane`). Раньше строился каждый кадр →
-    /// зум/панорама пользователя затирались `fit_on_change`.
-    cfg_graph_cache: Option<&'a mut Option<(GraphKey, egui_graph::Graph<u64>)>>,
-    /// Разрядность образа (8 / 16 hex-цифр адреса) — прокидывается в
-    /// `ListingConfig::addr_format` через `AddrFormat::seg_offset_bits`.
-    va_bits: u8,
-    /// События листинга за кадр — разбирает `App::on_listing_frame`.
-    listing_out: Option<PaneOutput>,
 }
 
 #[cfg(test)]

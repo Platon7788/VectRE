@@ -1,6 +1,8 @@
 //! Typed settings model and its mapping to/from the `.app` [`Document`].
 //! Schema 1: `[meta]` + `[application]` (nav, language, dirs, recent) +
-//! optional `[tiles]`. No `[proxy]`. Additive keys load with defaults.
+//! optional `[layout]` (main panel sizes). No `[proxy]`. Additive keys load
+//! with defaults; keys of dropped sections (`[tiles]` before UI-2) are
+//! ignored on load and not written back.
 
 use std::path::{Path, PathBuf};
 
@@ -22,7 +24,7 @@ pub const RECENT_PROJECTS_CAP: usize = 8;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings {
     pub application: ApplicationSettings,
-    pub tiles: TilesSettings,
+    pub layout: LayoutSettings,
     pub mcp: McpSettings,
 }
 
@@ -79,15 +81,21 @@ impl Default for ApplicationSettings {
     }
 }
 
-/// `[tiles]` — serialized `egui_tiles` workspace tree.
-///
-/// Empty `layout` means "use the default listing|graph / C|hex split".
-/// Corrupt JSON is kept here (load of the `.app` file never fails) and
-/// interpreted as default by [`crate::tiles::load`].
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct TilesSettings {
-    pub layout: String,
+/// `[layout]` — sizes of the main panels the user dragged (UI-2), outer px
+/// of the egui panel (block plus its half of the splitter gap). `0` — never
+/// dragged: the shell's default. Out-of-range values are clamped by the
+/// panel's own minimum and the window, never refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayoutSettings {
+    /// Left column (Сегменты + Функции) width (`left_width`).
+    pub left_width: u32,
+    /// Сегменты block height inside the column (`segments_height`).
+    pub segments_height: u32,
 }
+
+/// Upper bound for a remembered panel size, px — a corrupt file never
+/// asks for a panel wider than any screen.
+pub const LAYOUT_MAX_PX: u32 = 16_384;
 
 /// `[mcp]` — MCP: GUI-хост внутри этого процесса (стадия MG, спек MG §14)
 /// и описание отдельного `vectre-mcp` для сниппета запуска.
@@ -412,7 +420,11 @@ impl Settings {
         let memory_ceiling_gib = doc
             .get_int("application", "memory_ceiling_gib")
             .map_or(0, |n| n.clamp(0, i64::from(MEMORY_CEILING_MAX_GIB)) as u32);
-        let layout = doc.get_str("tiles", "layout").unwrap_or("").to_owned();
+        let px = |key: &str| {
+            doc.get_int("layout", key).map_or(0, |n| n.clamp(0, i64::from(LAYOUT_MAX_PX)) as u32)
+        };
+        let layout =
+            LayoutSettings { left_width: px("left_width"), segments_height: px("segments_height") };
         let port = |key: &str, default: u16| {
             doc.get_int("mcp", key).unwrap_or(i64::from(default)).clamp(1, 65535) as u16
         };
@@ -433,7 +445,7 @@ impl Settings {
                 listing,
                 memory_ceiling_gib,
             },
-            tiles: TilesSettings { layout },
+            layout,
             mcp: McpSettings {
                 gui: doc.get_bool("mcp", "gui").unwrap_or(false),
                 gui_port: port("gui_port", GUI_PORT),
@@ -457,8 +469,8 @@ impl Settings {
         }
     }
 
-    /// Serialize the known schema: `[meta]`, `[application]`, and `[tiles]`
-    /// when a layout JSON is present.
+    /// Serialize the known schema: `[meta]`, `[application]`, and `[layout]`
+    /// when a panel was dragged.
     #[must_use]
     pub fn to_document(&self) -> Document {
         let mut doc = Document::new();
@@ -502,8 +514,10 @@ impl Settings {
             let gib = i64::from(self.application.memory_ceiling_gib);
             doc.set("application", "memory_ceiling_gib", Value::Int(gib));
         }
-        if !self.tiles.layout.is_empty() {
-            doc.set("tiles", "layout", Value::Str(self.tiles.layout.clone()));
+        if self.layout != LayoutSettings::default() {
+            let l = self.layout;
+            doc.set("layout", "left_width", Value::Int(i64::from(l.left_width)));
+            doc.set("layout", "segments_height", Value::Int(i64::from(l.segments_height)));
         }
         if self.mcp != McpSettings::default() {
             let m = &self.mcp;
@@ -548,7 +562,7 @@ mod tests {
         assert!(s.application.projects_dir.is_empty());
         assert!(s.application.artifacts_dir.is_empty());
         assert!(s.application.recent_projects.is_empty());
-        assert!(s.tiles.layout.is_empty());
+        assert_eq!(s.layout, LayoutSettings::default());
     }
 
     #[test]
@@ -597,16 +611,18 @@ mod tests {
     }
 
     #[test]
-    fn document_roundtrip_including_tiles_json() {
+    fn document_roundtrip_including_panel_sizes() {
         let s = Settings {
-            tiles: TilesSettings { layout: r#"{"root":1,"note":"a\"b"}"#.into() },
+            layout: LayoutSettings { left_width: 512, segments_height: 230 },
             ..Default::default()
         };
         let back = Settings::from_document(&s.to_document());
         assert_eq!(back, s);
         let text = crate::settings::format::serialize(&s.to_document());
-        assert!(text.contains("[tiles]"));
-        assert!(text.contains("layout = "));
+        assert!(text.contains("[layout]"));
+        assert!(text.contains("left_width = 512"));
+        let plain = crate::settings::format::serialize(&Settings::default().to_document());
+        assert!(!plain.contains("[layout]"));
     }
 
     #[test]
@@ -678,13 +694,13 @@ mod tests {
         let s = Settings::from_document(&doc);
         assert_eq!(s.application.nav_visibility, NavVisibility::AlwaysVisible);
         assert_eq!(s.application.language, Locale::Ru);
-        assert!(s.tiles.layout.is_empty());
+        assert_eq!(s.layout, LayoutSettings::default());
 
         let empty = crate::settings::format::parse("[meta]\nschema = 1\n").unwrap();
         let s = Settings::from_document(&empty);
         assert_eq!(s.application.nav_visibility, NavVisibility::AlwaysVisible);
         assert_eq!(s.application.language, Locale::Ru);
-        assert!(s.tiles.layout.is_empty());
+        assert_eq!(s.layout, LayoutSettings::default());
 
         let bogus_lang =
             crate::settings::format::parse("[application]\nlanguage = \"de\"\n").unwrap();
@@ -750,10 +766,21 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_tiles_layout_is_kept_on_the_model() {
-        let doc = crate::settings::format::parse("[tiles]\nlayout = \"{\"\n").unwrap();
-        let s = Settings::from_document(&doc);
-        assert_eq!(s.tiles.layout, "{");
+    fn an_old_tiles_section_is_ignored_and_not_written_back() {
+        // UI-2: the egui_tiles dock is gone; a `VectRE.app` from before keeps
+        // loading, its `[tiles]` key is dropped on the next save.
+        let text = "[application]\nlanguage = \"en\"\n[tiles]\nlayout = \"{}\"\n";
+        let s = Settings::from_document(&crate::settings::format::parse(text).unwrap());
+        assert_eq!(s.application.language, Locale::En);
+        assert_eq!(s.layout, LayoutSettings::default());
+        assert!(!crate::settings::format::serialize(&s.to_document()).contains("tiles"));
+    }
+
+    #[test]
+    fn panel_sizes_out_of_range_are_clamped() {
+        let text = "[layout]\nleft_width = -5\nsegments_height = 999999999\n";
+        let s = Settings::from_document(&crate::settings::format::parse(text).unwrap());
+        assert_eq!(s.layout, LayoutSettings { left_width: 0, segments_height: LAYOUT_MAX_PX });
     }
 
     #[test]

@@ -168,16 +168,17 @@ mod tests {
     }
 
     #[test]
-    fn save_then_load_roundtrips_nav_visibility_and_tiles() {
-        let p = temp_path("tiles-roundtrip");
+    fn save_then_load_roundtrips_nav_visibility_and_panel_sizes() {
+        let p = temp_path("layout-roundtrip");
         let s = Settings {
             application: ApplicationSettings {
                 nav_visibility: NavVisibility::AutoHide,
                 language: crate::i18n::Locale::En,
                 ..Default::default()
             },
-            tiles: crate::settings::model::TilesSettings {
-                layout: crate::tiles::to_json(&crate::tiles::default_tree()).unwrap(),
+            layout: crate::settings::model::LayoutSettings {
+                left_width: 470,
+                segments_height: 210,
             },
             ..Default::default()
         };
@@ -186,7 +187,7 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         assert_eq!(back.application.nav_visibility, NavVisibility::AutoHide);
         assert_eq!(back.application.language, crate::i18n::Locale::En);
-        assert_eq!(crate::tiles::load(&back.tiles.layout), crate::tiles::default_tree());
+        assert_eq!(back.layout, s.layout);
     }
 
     #[test]

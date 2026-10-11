@@ -23,7 +23,6 @@ impl App {
     /// ввод пути) — запись на диск отложена на [`SETTINGS_SAVE_DEBOUNCE`]
     /// после последней правки, а не на каждый кадр. Выход пишет сразу.
     pub(super) fn save_settings(&mut self) {
-        self.snapshot_tiles();
         self.settings_dirty_at.get_or_insert_with(Instant::now);
     }
 

@@ -92,7 +92,6 @@ raw-window-handle = "0.6.2"
 # Win32 DWM for borderless chrome (shadow, immersive dark, round corners).
 # Features are selected per crate; nothing here subclasses HWND.
 windows-sys = "0.61"
-egui_tiles = { version = "=0.17.1", default-features = false }
 # Material Symbols glyphs for the nav rail and status-bar Console button.
 # 0.8 targets egui 0.36, same pin as E-NxT. Default feature `filled`.
 egui_material_icons = "0.8"

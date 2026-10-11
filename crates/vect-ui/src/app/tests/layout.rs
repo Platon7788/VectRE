@@ -3,10 +3,11 @@
 use super::*;
 
 #[test]
-fn the_left_column_and_the_content_are_separated_by_the_gap_with_the_grip_inside() {
+fn the_left_column_and_the_content_are_separated_by_the_gap_with_the_line_and_grip_inside() {
     // Владелец: вертикальный сплиттер — такой же, как горизонтальный
     // между блоками: от рамок колонки до рамки контента ровно `LEFT_GAP`,
-    // в зазоре ничего, кроме грипа «⋮» по центру высоты. Всё — по
+    // в зазоре ничего, кроме линии сплиттера в покое (UI-2, 1 px тона
+    // `splitter`) и грипа «⋮» на ней по центру высоты. Всё — по
     // нарисованным фигурам, не по геометрии панели.
     let mut app = shell_app();
     let ctx = shell_ctx();
@@ -26,7 +27,15 @@ fn the_left_column_and_the_content_are_separated_by_the_gap_with_the_grip_inside
     let intruders: Vec<egui::Rect> = shapes
         .iter()
         .filter_map(|s| match &s.shape {
-            egui::Shape::Rect(r) if r.rect.intersects(interior) => Some(r.rect),
+            // Прозрачные рамки панелей (`Frame::NONE`) не видны — не в счёт.
+            egui::Shape::Rect(r)
+                if r.rect.intersects(interior)
+                    && (r.fill != egui::Color32::TRANSPARENT
+                        || (r.stroke.width > 0.0
+                            && r.stroke.color != egui::Color32::TRANSPARENT)) =>
+            {
+                Some(r.rect)
+            }
             _ => None,
         })
         .collect();
@@ -45,6 +54,23 @@ fn the_left_column_and_the_content_are_separated_by_the_gap_with_the_grip_inside
         "{segments:?} {functions:?} | {content:?}"
     );
     assert!(intruders.is_empty(), "rects inside the gap {gap_rect:?}: {intruders:?}");
+    let rest = crate::splitter::colors().rest;
+    let lines: Vec<f32> = shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::LineSegment { points, stroke }
+                if points[0].x == points[1].x
+                    && gap_rect.x_range().contains(points[0].x)
+                    && stroke.color == rest
+                    && stroke.width == crate::splitter::LINE =>
+            {
+                Some(points[0].x)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines.len(), 1, "one splitter line at rest in the gap: {lines:?}");
+    assert!((lines[0] - gap_rect.center().x).abs() <= 0.5, "line at mid-gap: {lines:?}");
     assert_eq!(dots.len(), 3, "three grip dots inside the gap {gap_rect:?}: {dots:?}");
     dots.sort_by(|a, b| a.y.total_cmp(&b.y));
     let x = gap_rect.center().x;
@@ -281,4 +307,85 @@ fn va_bits_before_the_probe_scans_the_sections_once_per_list() {
     );
     assert_eq!(app.va_bits(), 64, "a new list is scanned again");
     assert_eq!(app.far_section_scans.get(), 2);
+}
+
+/// Кадр App с событиями указателя `events` в момент `t`.
+fn pointer_frame(app: &mut App, ctx: &egui::Context, t: f64, events: Vec<egui::Event>) {
+    let input = egui::RawInput { time: Some(t), events, ..screen_input() };
+    run_ui(ctx, input, |ui| {
+        let _ = app.ui(ui);
+    });
+}
+
+/// Перетащить указатель из `from` в `to` с нажатой левой кнопкой.
+/// `t0` — время первого кадра (у egui время не идёт назад).
+fn drag(app: &mut App, ctx: &egui::Context, t0: f64, from: egui::Pos2, to: egui::Pos2) {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mid = from + (to - from) / 2.0;
+    let steps = [
+        vec![egui::Event::PointerMoved(from)],
+        vec![button(from, true)],
+        vec![egui::Event::PointerMoved(mid)],
+        vec![egui::Event::PointerMoved(to)],
+        vec![button(to, false)],
+        vec![],
+    ];
+    for (k, events) in steps.into_iter().enumerate() {
+        pointer_frame(app, ctx, t0 + k as f64 * 0.1, events);
+    }
+}
+
+#[test]
+fn dragged_splitters_are_remembered_and_restored_on_the_next_start() {
+    // UI-2: размеры колонки и блока Сегментов переживают перезапуск —
+    // `[layout]` в настройках; новый App с этими настройками и чистым
+    // контекстом (память egui не сохраняется) показывает те же размеры.
+    let mut app = shell_app();
+    let ctx = shell_ctx();
+    let (segments, functions, content) =
+        painted_boxes(&shapes_of(ctx.run_ui(screen_input(), |ui| {
+            let _ = app.ui(ui);
+        })));
+    assert_eq!(app.settings.layout, Default::default(), "nothing dragged — nothing remembered");
+    let column_right = segments.right().max(functions.right());
+    let x = (column_right + content.left()) / 2.0;
+    drag(&mut app, &ctx, 1.0, egui::pos2(x, 400.0), egui::pos2(x + 60.0, 400.0));
+    let y = (segments.bottom() + functions.top()) / 2.0;
+    let cx = segments.center().x;
+    drag(&mut app, &ctx, 2.0, egui::pos2(cx, y), egui::pos2(cx, y + 40.0));
+    let remembered = app.settings.layout;
+    assert!(remembered.left_width > 0 && remembered.segments_height > 0, "{remembered:?}");
+
+    let mut again = shell_app();
+    again.settings.layout = remembered;
+    let ctx = shell_ctx();
+    let (s2, f2, c2) = painted_boxes(&shapes_of(ctx.run_ui(screen_input(), |ui| {
+        let _ = again.ui(ui);
+    })));
+    assert!((s2.right() - (segments.right() + 60.0)).abs() <= 1.0, "{segments:?} → {s2:?}");
+    assert!((c2.left() - (content.left() + 60.0)).abs() <= 1.0, "{content:?} → {c2:?}");
+    assert!((s2.bottom() - (segments.bottom() + 40.0)).abs() <= 1.0, "{segments:?} → {s2:?}");
+    assert!((f2.top() - (functions.top() + 40.0)).abs() <= 1.0, "{functions:?} → {f2:?}");
+}
+
+#[test]
+fn the_column_keeps_its_minimum_width() {
+    // Минимум на панель: колонку не сжать уже 314 px блоков (три колонки
+    // Функций с именем), сколько ни тяни влево.
+    let mut app = shell_app();
+    let ctx = shell_ctx();
+    let (segments, _, content) = painted_boxes(&shapes_of(ctx.run_ui(screen_input(), |ui| {
+        let _ = app.ui(ui);
+    })));
+    let x = (segments.right() + content.left()) / 2.0;
+    drag(&mut app, &ctx, 1.0, egui::pos2(x, 400.0), egui::pos2(60.0, 400.0));
+    let (s2, _, _) = painted_boxes(&shapes_of(ctx.run_ui(screen_input(), |ui| {
+        let _ = app.ui(ui);
+    })));
+    assert!((s2.width() - 314.0).abs() <= 1.5, "column at its minimum: {s2:?}");
 }
