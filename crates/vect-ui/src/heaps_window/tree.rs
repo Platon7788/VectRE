@@ -125,7 +125,10 @@ pub(crate) fn heap_title(heap: &Heap, loc: Locale, out: &mut String) {
         out,
         "{:#X} {} {}-bit",
         heap.base,
-        kind_word(heap.kind).to_uppercase(),
+        match heap.kind {
+            rdex::facts::HeapKind::Nt => "NT".into(),
+            other => kind_word(other),
+        },
         width_bits(heap.width)
     );
     if !discovery_word(heap.discovery).1 {

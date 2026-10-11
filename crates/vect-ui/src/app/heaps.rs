@@ -62,7 +62,8 @@ impl App {
     }
 
     pub(super) fn on_heaps(&mut self, image_id: u64, walk: HeapsReply) {
-        let Some(t) = self.tables.get_mut(&image_id) else { return };
+        // Ответ закрытой вкладки отброшен раньше (эпоха, `is_stale_reply`).
+        let t = self.tables.entry(image_id).or_default();
         if let HeapsReply::Failed(err) = &walk {
             tracing::warn!(image_id, %err, "heap walk failed");
         }

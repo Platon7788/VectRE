@@ -167,10 +167,10 @@ pub(crate) fn columns(loc: Locale, bits: u32) -> [ColumnDef; COLS] {
     [
         hex_column(loc.t(Key::ColAddr), va_digits(bits)).sort_external(true),
         hex_column(loc.t(Key::HeapsColSize), 6).sort_external(true),
-        ColumnDef::new(loc.t(Key::HeapsColState)).min(90.0).sort_external(true),
-        ColumnDef::new(loc.t(Key::HeapsColUser)).min(150.0).mono(true).sort_external(true),
-        ColumnDef::new(loc.t(Key::HeapsColWhere)).min(110.0).sort_external(true),
-        ColumnDef::new(loc.t(Key::HeapsColProof)).stretch(1.0).min(110.0).sort_external(true),
+        ColumnDef::new(loc.t(Key::HeapsColState)).min(128.0).sort_external(true),
+        ColumnDef::new(loc.t(Key::HeapsColUser)).min(125.0).mono(true).sort_external(true),
+        ColumnDef::new(loc.t(Key::HeapsColWhere)).min(100.0).sort_external(true),
+        ColumnDef::new(loc.t(Key::HeapsColProof)).stretch(1.0).min(90.0).sort_external(true),
     ]
 }
 

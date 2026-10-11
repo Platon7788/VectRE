@@ -15,7 +15,7 @@ use crate::notice::Surface;
 use crate::theme::{danger, muted, warn};
 
 /// Высота блока под таблицей.
-const DETAIL_H: f32 = 150.0;
+const DETAIL_H: f32 = 178.0;
 
 fn line(ui: &mut Ui, text: &str, color: egui::Color32) {
     ui.label(RichText::new(text).color(color));

@@ -120,6 +120,7 @@ macro_rules! heap_keys {
         "перепись rdex: {tier}, класс {exact}, {state}{life} · {proofs}",
         "rdex census: {tier}, class {exact}, {state}{life} · {proofs}",
     ),
+    HeapsLifecycle => ("время жизни {l}", "lifecycle {l}"),
     HeapsCensusRun => ("Перепись объектов", "Object census"),
     HeapsCensusTip => (
         "Перепись живых объектов C++ дампа (rdex K2): RTTI и карты функций всех модулей, стеки — десятки секунд на большом дампе. Объект блока тогда берётся из неё.",

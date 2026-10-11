@@ -138,7 +138,7 @@ pub(crate) fn tier_text(loc: Locale, bits: u32, tier: &ObjectTier) -> String {
         ObjectTier::Census { start, tier, exactness, state, proofs, lifecycle } => {
             let mut life = String::new();
             if let Some(l) = lifecycle {
-                let _ = write!(life, ", {l}");
+                let _ = write!(life, ", {}", loc.t(Key::HeapsLifecycle).replace("{l}", l));
             }
             let mut text = loc
                 .t(Key::HeapsTierCensus)
