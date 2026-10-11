@@ -96,7 +96,7 @@ fn param_name(loc: ParamLoc, abi: &Abi, index: usize) -> String {
 ///    имена кадра включены.
 ///
 /// Всё считается через salsa (`signature`/`frame`/`call_graph`/`abi_of`) —
-/// memoized. Вызывается из [`build_chunk`] только по полному пути
+/// memoized. Вызывается из [`build_chunk_with_tips`] только по полному пути
 /// (`functions_final=true`): линейная развёртка (D3) заголовков не рисует.
 ///
 /// LST-1: `name` — показанное имя (строка `proc`), `sig_name` — имя для C
@@ -359,6 +359,7 @@ fn is_code_insn(code: &Code<'_>, funcs: &[u64], addr: u64) -> bool {
 /// функции, ссылки кода на данные (`data_refs`).
 /// Инструкции известных функций декодируются заново по байтам из запроса
 /// `listing` (тот же декодер, те же байты — тот же текст): нужны токены.
+#[cfg(test)]
 pub(super) fn build_chunk(
     slot: &Opened,
     key: u64,
@@ -367,6 +368,21 @@ pub(super) fn build_chunk(
     display: NameDisplay,
     look: ListingLook,
 ) -> (Vec<Line>, Vec<ChunkArrow>) {
+    let (lines, arrows, _) = build_chunk_with_tips(slot, key, raw_names, comments, display, look);
+    (lines, arrows)
+}
+
+/// Чанк, как его описывает `build_chunk` выше (у тестов — без подсказок),
+/// и подсказки строк данных с типом из карты данных (F21): адрес → вид,
+/// тип, ступень и доказательство rdex.
+pub(super) fn build_chunk_with_tips(
+    slot: &Opened,
+    key: u64,
+    raw_names: &Arc<BTreeMap<u64, String>>,
+    comments: &BTreeMap<u64, String>,
+    display: NameDisplay,
+    look: ListingLook,
+) -> (Vec<Line>, Vec<ChunkArrow>, Vec<(u64, String)>) {
     let _prof = prof_core::profile_scope!("worker::build_chunk", "{:#x}", key);
     // LST-1: имена функций и метки импортов — в режиме показа.
     let shown = name_view(slot, raw_names, View::Shown, display);
@@ -375,7 +391,7 @@ pub(super) fn build_chunk(
     let parsed = slot.img.parsed(&slot.db);
     let sections = slot_sections(slot);
     let Some((start, end)) = ListingDoc::range_of_chunk(sections, key) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
     let dis = vect_db::queries::disassembler(slot.bits);
     let full = slot.functions_final.load(Ordering::Relaxed);
@@ -427,6 +443,16 @@ pub(super) fn build_chunk(
         ptr: (slot.bits / 8) as usize,
         display,
         xref_cap: look.cap(),
+        // F21: карта данных модуля — только готовая (`worker::data_maps`).
+        data_types: vect_db::module_base_of(parsed, start)
+            .filter(|&b| slot.data_maps.is_ready(b))
+            .map(|b| {
+                vect_db::module_data_types(
+                    &slot.db,
+                    slot.img,
+                    vect_db::ModuleBase::new(&slot.db, b),
+                )
+            }),
     };
     let ctx = ChunkCtx {
         image: parsed,
@@ -476,7 +502,19 @@ pub(super) fn build_chunk(
     if analysed {
         excluded_region_bands(slot, start, end, &mut lines);
     }
-    (lines, arrows)
+    let mut tips: Vec<(u64, String)> = Vec::new();
+    if data.data_types.is_some() {
+        for a in lines.iter().filter_map(|l| l.address).filter(|a| (start..end).contains(a)) {
+            if tips.last().is_some_and(|t| t.0 == a) {
+                continue;
+            }
+            if let Some(row) = data.typed_at(a) {
+                tips.push((a, DataIndex::typed_tip(row)));
+            }
+        }
+        tips.dedup_by_key(|t| t.0);
+    }
+    (lines, arrows, tips)
 }
 
 /// MEM-1b: полоса под баннером области кода, исключённой из межпроцедурного

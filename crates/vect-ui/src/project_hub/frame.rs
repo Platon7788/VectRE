@@ -164,6 +164,9 @@ pub(crate) fn show(
 
     let tree_ev = tree_ev.unwrap_or_default();
     let free_ev = free_ev.unwrap_or_default();
+    // UI-3: отказы копирования и прерванная правка имени — уведомлением.
+    crate::notice::tree_events(&ctx, crate::notice::Surface::HubProjects, &tree_ev);
+    crate::notice::table_events(&ctx, crate::notice::Surface::HubFree, &free_ev);
     on_tree_events(&tree_ev, state, current, locale, &mut req);
     empty_hint(ui, tokens, tree_rect, state.arena.is_empty(), locale.t(Key::HubProjectsEmpty));
     on_free_events(&free_ev, state, &mut req);

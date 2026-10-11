@@ -91,6 +91,7 @@ fn a_rename_reaches_the_callers_c_graph_names_map_and_xrefs() {
                 Some(&mut state),
                 Some(&mut config),
                 Some(cache),
+                None,
             );
         });
         cache.as_ref().map(|(k, _)| *k).expect("a graph")

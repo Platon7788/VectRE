@@ -33,6 +33,7 @@ fn a_new_snapshot_rebuilds_cfg_without_a_rename_or_function_change() {
                 Some(&mut state),
                 Some(&mut config),
                 Some(cache),
+                None,
             );
         });
         let (key, graph) = cache.as_ref().unwrap();

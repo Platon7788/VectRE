@@ -197,6 +197,7 @@ impl App {
         drop(tool_windows);
         {
             let ctx = ui.ctx().clone();
+            self.deliver_notices(&ctx);
             self.toasts.show(&ctx, tokens);
             self.show_agent_lane(&ctx, tokens);
             if let Some((kind, choice)) = confirm::show(&ctx, &mut self.confirm, locale) {

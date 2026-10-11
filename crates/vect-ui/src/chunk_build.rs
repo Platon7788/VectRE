@@ -48,6 +48,7 @@ mod probe;
 mod structs;
 #[cfg(test)]
 mod tests;
+mod typed;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -394,6 +395,17 @@ fn item_starts(ctx: &ChunkCtx<'_>, start: u64, end: u64) -> Vec<u64> {
     let u = data.unwind.partition_point(|&x| x < start);
     out.extend(data.unwind[u..].iter().take_while(|&&x| x < end));
     out.extend(data.imports.range(start..end).map(|(&a, _)| a));
+    // F21: глобалы и структуры заголовка из карты данных.
+    if let Some(types) = data.data_types {
+        let from = types.rows.partition_point(|r| r.start < start);
+        out.extend(
+            types.rows[from..]
+                .iter()
+                .take_while(|r| r.start < end)
+                .filter(|r| data.typed_at(r.start).is_some())
+                .map(|r| r.start),
+        );
+    }
     out.retain(|&a| a >= start);
     out.sort_unstable();
     out.dedup();
@@ -413,6 +425,7 @@ fn wants_label(ctx: &ChunkCtx<'_>, at: u64) -> bool {
     data.is_ref_target(at)
         || ctx.names.contains_key(&at)
         || data.layout.is_some_and(|l| l.at(at).is_some())
+        || data.typed_at(at).is_some()
         || data.is_unwind(at)
 }
 

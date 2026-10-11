@@ -500,8 +500,12 @@ impl App {
                     }
                 }
             }
-            Msg::ListingChunk { image_id, key, lines, arrows, generation } => {
+            Msg::ListingChunk { image_id, key, lines, arrows, tips, generation } => {
                 self.on_listing_chunk(image_id, key, generation, lines, arrows);
+                self.on_chunk_tips(image_id, key, generation, tips);
+            }
+            Msg::DataMapReady { image_id, base, groups } => {
+                self.on_data_map_ready(image_id, base, groups);
             }
             Msg::SignaturesWarmed { image_id, warmed, next, done, total } => {
                 self.on_signatures_warmed(image_id, &warmed, next, done, total);
@@ -683,6 +687,7 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::StringXrefs { image_id, .. }
         | Job::DataNames { image_id }
         | Job::Diagnostics { image_id }
+        | Job::DataMap { image_id, .. }
         | Job::WarmSignatures { image_id, .. }
         | Job::ImageFacts { image_id }
         | Job::Regions { image_id }
@@ -730,6 +735,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::StringXrefs { image_id, .. }
         | Msg::DataNames { image_id, .. }
         | Msg::Diagnostics { image_id, .. }
+        | Msg::DataMapReady { image_id, .. }
         | Msg::SignaturesWarmed { image_id, .. }
         | Msg::ImageFacts { image_id, .. }
         | Msg::Regions { image_id, .. }

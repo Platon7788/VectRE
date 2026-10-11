@@ -272,7 +272,7 @@ pub(super) fn metrics_table(
     let cols = metrics_columns(locale);
     let width = ui.available_width();
     ui.allocate_ui(egui::vec2(width, h), |ui| {
-        let _ = virtual_table(
+        let events = virtual_table(
             ui,
             egui::Id::new("vect_console_mcp_metrics_v1"),
             &state.metrics,
@@ -282,6 +282,7 @@ pub(super) fn metrics_table(
             &theme,
             &mut state.metrics_table,
         );
+        crate::notice::table_events(ui.ctx(), crate::notice::Surface::McpMetrics, &events);
     });
     ui.separator();
 }

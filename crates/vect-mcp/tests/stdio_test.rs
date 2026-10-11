@@ -14,7 +14,7 @@ use tokio::process::Command;
 const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
 
 /// Инструментов у отдельного сервера (MCP-1: + `server_info`, `changes`, `undo_origin`).
-const TOOLS: usize = 57;
+const TOOLS: usize = 58;
 
 /// Каталог приложения ребёнка (MCP-1): свой, пустой — мост `--stdio` не
 /// найдёт там GUI пользователя и не присоединится к нему.

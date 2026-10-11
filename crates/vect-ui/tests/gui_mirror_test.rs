@@ -62,6 +62,7 @@ async fn compare(headless: &Client, gui: &Client, probe: &Probe) {
         "exports",
         "imports",
         "heaps",
+        "data_map",
         "diagnostics",
         "strings",
         "modules",

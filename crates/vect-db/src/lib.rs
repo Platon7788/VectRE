@@ -123,6 +123,7 @@ mod calls_query;
 mod cancel;
 mod census_query;
 mod class_query;
+mod data_map_query;
 mod data_query;
 mod decomp_query;
 mod diag_groups;
@@ -159,6 +160,10 @@ pub use calls_query::{CallGraph, call_graph, call_sites, direct_calls};
 pub use cancel::{QueryStop, job_cancel, job_flag, unwind_cancelled};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
 pub use class_query::{class_key_hex, module_types, types_near, virtual_call, virtual_slot};
+pub use data_map_query::{
+    DataTypeRow, DataTypes, PROOFS_SHOWN, data_map_diagnostics, data_types_near, dump_module_set,
+    module_data_types,
+};
 pub use data_query::{
     DataRef, DataRefKind, DataRefs, STRING_LABEL_MAX, data_refs, demangle, function_data_refs,
     sized_prefix, string_label, string_labels,

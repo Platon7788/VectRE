@@ -4560,3 +4560,196 @@ PASS, 5 тестов. Снимки: `target/shots/ui-2/{main,splitter-hover,spli
 **Ресурсы.** `CARGO_BUILD_JOBS=6`, `TMP`/`TEMP` — `target/tmp`, скретч
 `E:/tmp/ui2` (удалён). FACTS — 20 (у rdex в рабочем дереве агента — 21, в
 `main` — 20).
+
+## UI-3 — UIB-1: ни один отказ компонента не молчит (сделано 2026-10-11, ветка `stage-ui-3`, не влита)
+
+**Путь отказов.** `vect-ui/src/notice.rs`: `Notice` (место `Surface` +
+причина) — текст RU/EN (`i18n/keys_notices.rs`, цепочка
+`notice_keys!(main_keys)` → `window_keys!`), уровень, ключ группы.
+Места вызова виджетов зовут `table_events` / `tree_events` /
+`hex_events` / `graph_events` или `post` — ящик в `Context::data`;
+`App::deliver_notices` (перед `toasts.show`) забирает его раз в кадр в
+`ToastState::push_grouped`: повтор группы, пока тост виден, — «(×N)» и
+продление, в журнал (Консоль) — только первый. Листинг и C — напрямую
+`App::notify` (`listing_notices`). Вердикт (тост, не строка состояния) —
+sequence, «UI-3 — сделано».
+
+**Что слушается.** `copy_rejected` — Сегменты, Функции, Импорты (дерево),
+Экспорты, Типы, Поиск, Консоль, журнал и метрики MCP, хаб (проекты —
+дерево, свободные — таблица), CFG и перекрёстки (граф, с пределом
+`copy_limits`); `cell_edit_interrupted` — таблицы и деревья (в тексте —
+неприменённый черновик); `bulk_completed` листинга и C — всё, кроме успеха
+и отмены пользователем; hex `goto_out_of_range`, `copy_truncated`,
+`paste_rejected`, `follow` (раньше Enter на указателе ничего не делал);
+граф `layout_budget_exceeded` — тост при переходе и полоса в окне, пока
+раскладка сеткой (`GraphExtras::simplified` по `layout_rebuilt`).
+
+**F3.** `find_next_requested` листинга и C → `App::find_next`: следующая
+по адресу находка поиска образа после курсора, за последней — первая
+(тост «дошли до конца»); нет поиска / идёт / пусто — тост, курсор на месте.
+`SearchState::state_of` больше не только для тестов.
+
+**Меню.** Hex (`hex_menu.rs`, `app/context_menus.rs`): «Копировать как ▸»
+8 форматов крейта (`format_bytes`, предел `copy_limit`, тот же отказ
+`copy_truncated`), адрес, «Перейти к адресу…» (окно Ctrl+G крейта), по
+указателю (LE, ширина указателя образа, только внутрь образа — иначе
+отказ), в листинг, «Где этот адрес» (функция+смещение · секция). Граф
+(`graph/menu.rs`): блок в листинг, адрес, центр, копирование выделенных
+(или блока под щелчком), вписать, экспорт DOT/SVG — `egui_graph::
+export_dot` / `export_svg` этого кадра, путь — диалог «Сохранить»
+(`dialogs::spawn`, не блокирует), запись и итог — `poll_export` каждый
+кадр. Попапы — `egui::Popup` с `menu_style`, как меню Строк.
+
+**Id CFG.** `("cfg", вкладка)` вместо одного `"cfg"`; тест: ответ виджета
+под Id вкладки есть, под общим — нет.
+
+**Найдено и исправлено попутно.** Правый клик в hex считался щелчком
+(`any_click`) и вёл листинг («переход не удался … вне листинга»);
+тост warn/info — тёмный текст на светлой заливке; окно перекрёстков
+вынесено в `app/xrefs_window.rs` (`tool_windows.rs` 733 → 588 строк).
+
+**Тесты (новые).** notice: каждое событие (таблица, дерево, листинг,
+hex — goto из настоящего `hex_view`, граф) → текст с причиной RU/EN;
+группировка «×3»; ни одного `{…}` в тексте. app/notices: F3 к находке,
+F3 без поиска и без находок, отказ копирования листинга, ящик доставляется
+один раз, Id CFG на вкладку. hex_menu: копирование выделения / байта и
+обрезка; указатель только внутрь образа. graph/menu: бюджет копирования;
+полоса держится до следующей раскладки; правый клик открывает меню.
+
+**Пин FACTS.** Во время `xtask check` rdex влил FACTS 21 (K3 data map +
+R30.2) в локальный `main` remu64 → отдельный коммит `fbee6758` только с
+assert `== 21`; снять, если `main` вернётся к 20. `vect-image
+debug_dir_test` на 21 — 2 FAIL (поведение `pe_debug` R30.2) — пачке F21.
+
+**Проверки.** — sequence, «UI-3 — сделано».
+
+**Снимки** (`cargo xtask shots --batch ui-3`, RTX 3060 DX12):
+`target/shots/ui-3/{refusal-toast,hex-menu,graph-menu,graph-tab2}.png`.
+«До» не снимали.
+
+**Ресурсы.** `CARGO_BUILD_JOBS=6`, `TMP`/`TEMP` — `target/tmp`, скретч
+`E:/tmp/ui3` (удалён). `VECTRE-FEEDBACK.md` egui-custom-mods — дописан
+раздел «UI-3» (5 просьб).
+
+## F21 — FACTS 21: карта данных модуля (K3), R30.2 (сделано 2026-10-11, ветка `stage-f21`, не влита)
+
+**Пин.** FACTS 21 опубликован rdex 2026-10-11 (`origin/main` remu64 =
+99ff51ef, pre-push gate rdex), 372 имени, только `+`. Ветка от
+`stage-ui-3` (там assert `== 21`, `fbee6758`); комментарий пина дописан
+(`vect-image/src/lib.rs`), строка R11 в журнале просьб, R30.2 закрыт.
+`../remu64` на 99ff51ef всю пачку (FACTS 22 не появился).
+
+**R30.2.** `vect_image::debug_dir::read_of`: ключ — единственная различная
+`RSDS` среди прочитанных записей (правило прежнее); `DebugPayload::NotRead`
+— строка `debug directory[ of <модуль> at <база>]: <отказ rdex>` (код
+первым: `PE0239`…`PE0243`), `FileOnly` — строка без кода, уровень info
+(`OWN_LEVELS` «is only in the file»). Два теста, упавших на 21, —
+переписаны по контракту (`…_refused_per_entry_by_code`: код и номер
+записи; модуль дампа: `Ok(None)` + `PE0243` с модулем и базой); новые:
+целая `RSDS` рядом с плохой POGO (`PE0240`, entry 1 type 13) и рядом с
+`FileOnly`.
+
+**Двери.** `Image::module_data_map(base, types, functions, set, cancel)`:
+PE — `data_map` над `Image::parsed` (типы модуля и карта функций
+вызывающего); модуль дампа из набора rdex (`Image::dump_module_set`,
+`module_set_with` с пробой) — `data_map_of_dump_module` (свои типы строит
+сам; переписи не даём — 19 с); модуль вне набора — `data_map_of_memory`.
+Отмена — `DataMapOptions::cancel`; сертификаты эмуляции включены
+(умолчание rdex).
+
+**Запрос.** `vect_db::module_data_types(img, ModuleBase)` — карта
+транзитна, в memo проекция `DataTypes` (строка `DataTypeRow` на элемент
+в порядке обхода дерева; индекс верхнего уровня; статус; строки
+диагностики `data map[ of <модуль> at <база>]: <код>: …`; число таблиц
+CRT, обёрток, `atexit`). Условные имена заголовочных элементов (наше,
+только у сказанного заголовком): `__security_cookie`, `_tls_index`,
+`__guard_check_icall_fptr`, `_tls_used`, `_load_config_used`; типы
+структур — по `winnt.h`. `data_map_diagnostics` (PE — строки карты образа,
+дамп — пусто) входит в `image_diagnostic_groups`; баннер группирует
+только `image_diagnostics` и карты не ждёт. Вердикты (где карта в графе,
+как листинг берёт типы) — sequence, «F21 — сделано».
+
+**Цена (замер `cargo xtask measure data_map_measure`, release, RTX-хост,
+`L2.bin_2268_state.dmp` 1,5 ГиБ, 173 модуля; второй прогон — файл в кэше
+ОС).** Открытие 0,50 с (холодный кэш — 18,4 с), набор модулей 18 мс.
+`l2.bin` 117 мс, 351 строка; `Engine.dll` 1 502 мс, 11 038, +153 МиБ;
+`Core.dll` 355 мс, 862; `libcef.dll` 7 724 мс, 763 404, проекция 196,9 МиБ,
+пик фазы +1 213 МиБ, partial (`MAX_CRT_CONSUMER_CALLS` 64/192,
+`MAX_DATA_STRING_BYTES` 4096/54 436); итого 10,2 с, пик процесса 1 251 МиБ.
+Все 173 модуля: 27,4 с, пик 1 863 МиБ, проекций 554 МиБ; коды PE0244 ×3,
+PE0245 ×20, PE0247 ×540, PE0248 ×330, PE0249 ×1, PE0250 ×39, PE0251 ×2904,
+PE0256 ×27, PE0257 ×54, PE0258 ×65, PE0259 ×6, PE0260 ×1, PE0262 ×18.
+Сверка с HANDOFF rdex (тот же дамп): `Engine.dll` 1,62 с / 11 038 —
+совпало; `libcef.dll` 8,07 с / 763 404, пик 1 210 МиБ на раунд — совпало.
+Первый замер (до правки) — `Engine.dll` 4,0 с: запрос строил `module_types`
+и для двери дампа, которая их не берёт, — убрано. Бюджеты MEM-1/2
+(пик ≤ 4 ГБ на L2Reborn) выдержаны даже на всех модулях сразу; самое
+тяжёлое — проекция `libcef.dll` (197 МиБ, не вытесняется).
+
+**PE0262.** 18 модулей: заголовки не PE — `l2.bin`, `vorbis.dll`; таблица
+секций расходится с файлом — `Engine.dll`, `Core.dll` (секция 0
+0x60000020 / 0xe0000040, файл отложен); байты расходятся там, где файл
+подставлялся бы, — 14 (`libcef.dll` `.rsrc` 9 733, `.voltbl` 332;
+`client.dll`, `Window.dll`, `WinDrv.DLL`, `Fire.DLL`, `NWindow.DLL`,
+`chrome_elf.dll`, `WebView2Loader.dll`, `ogg.dll`, `wrap_oal.dll`,
+`DefOpenAL32.dll`, `npkcrypt.dll`, `npkscrypt.dll`, `XINPUT9_1_0.dll`).
+Ни один код не отброшен и не выделен: строки идут через тот же разбор
+групп (`data_map_test`: строк столько, сколько записей у карты rdex, все
+в группах).
+
+**MCP.** `data_map` (58 инструментов): проекция модуля (`module` — адрес
+в модуле, по умолчанию база), страницы `cursor`/`limit`, фильтр `kind`,
+`at` по `addr`, `done: false` → конверт `partial`; текст без курсора (он
+несёт версию слота хоста — `gui_mirror_test`). CLI эквивалента нет —
+`mirror_test` нечего зеркалить; `contract_test`, `docs/mcp.md`,
+`tools_test`, `stdio_test`, `docs_test` (58), `gui_mirror_test` (список
+инструментов образа) — дополнены.
+
+**Листинг.** `worker::data_maps`: готовность по базе модуля; у PE карту
+строит `Job::Diagnostics` (ответ `Msg::DataMapReady`), у модуля дампа —
+`Job::DataMap`, который ставит первый чанк модуля после discovery (на том
+же чтении слота — второе отменила бы запись seed'ов: это поймал
+`barrier_test`). `DataMapReady` — группы диагностик (у дампа — строки
+построенных карт) и пересборка чанков. `chunk_build/typed.rs`: глобал
+ширины директивы — одна строка `dd`/`dq` с меткой, структура или большой
+глобал — заголовок с типом и байты до конца; начала элементов — границы
+(`item_starts`), метка (`wants_label`), операнды — то же имя
+(`data_name`). Подсказка — `ListingDoc::tip_at` (подсказки несёт
+`Msg::ListingChunk::tips`).
+
+**Цена кадра (`cargo xtask measure ui_frame_cost`, до → после).** C 0,016 /
+0,124 → 0,015 / 0,124 мс; hex mshtml 0,237 / 0,346 → 0,236 / 0,340 мс,
+дамп 0,240 / 0,384 → 0,243 / 0,367 мс; индекс листинга дампа вставка
+37,9 → 38,4 мкс, строка адреса 0,16 → 0,14 мкс; навигатор 0,147 → 0,139
+мс; пачки функций 5,3 → 5,4 мс; сегменты 0,039 → 0,043 мс — в пределах
+шума: покадровые пути не тронуты (типы приходят в строках чанка).
+
+**Снимок.** `cargo xtask shots --batch f21 typed-data` →
+`target/shots/f21/typed-data.png`: вкладка `strings-x64-Od.exe`, `.data`,
+`__security_cookie dq 2B992DDFA232h ; uintptr_t · proven`, подсказка
+(вид, тип, ступень, «MSVC CRT convention», доказательство rdex, `value:
+file`); модальных окон нет.
+
+**«Данные» (UI-TB) — не делалось:** что окну нужно — в бэклоге, раздел
+UI-TB.
+
+**Ресурсы.** `CARGO_BUILD_JOBS=6`, `TMP`/`TEMP` — `target/tmp`, скретч
+`E:/tmp/f21` (удалён). Страж диска остановил `measure`/`gates` (target
+56 ГБ) → `cargo clean` без живых cargo, повтор.
+
+**Проверки.** По ходу: `cargo test -p vect-image` (debug_dir 11/11),
+`-p vect-db` (`data_map_test`, `data_map_query`, `diag_groups`,
+`pdb_attachment_test`), `-p vect-mcp` (`docs_test`, `tools_test`,
+`contract_test` строго, `stdio_test`), `-p vect-ui --features
+test-harness` (lib 712 PASS — `barrier_test` поймал второе чтение слота в
+`want`, исправлено; интеграционные — PASS). Ворота (release, строго):
+`corpus_gate` PASS 127,6 с, `incremental_gate` PASS 97,3 с, `memory_gate`
+PASS 44,2 с, `hostile_gate` PASS 236,6 с, `mirror_test` PASS 279,7 с,
+`rdex_parity` PASS 10,0 с, `gui_mirror_test` FAIL (курсор в тексте
+`data_map` — свой у каждого хоста) → исправлено, повтор PASS 181,9 с.
+Ворот листинга данных отдельно нет; `ida_names_gate` — в lib-тестах
+vect-ui, PASS. `cargo xtask check` (8 шагов): fmt, doc, tests (1 062 с),
+doctests, deny — PASS; clippy, clippy-shipped (`needless_borrow` в
+баннере), doc-private (ссылка на `build_chunk`, ставший `#[cfg(test)]`) —
+FAIL → исправлено, повтор clippy / clippy-shipped / doc-private / fmt —
+PASS.

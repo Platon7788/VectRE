@@ -358,6 +358,7 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
         Job::StringXrefs { .. } => zone!("job::string_xrefs", category = "job"),
         Job::DataNames { .. } => zone!("job::data_names", category = "job"),
         Job::Diagnostics { .. } => zone!("job::diagnostics", category = "job"),
+        Job::DataMap { .. } => zone!("job::data_map", category = "job"),
         Job::WarmSignatures { .. } => zone!("job::warm_signatures", category = "job"),
         Job::ImageFacts { .. } => zone!("job::image_facts", category = "job"),
         Job::Regions { .. } => zone!("job::regions", category = "job"),
@@ -463,6 +464,7 @@ pub(super) enum PanicFallback {
     ImageClosed { image_id: u64 },
     DataNames { image_id: u64 },
     Diagnostics { image_id: u64 },
+    DataMap { image_id: u64, base: u64 },
     SignaturesWarmed { image_id: u64 },
     ImageFacts { image_id: u64 },
     Regions { image_id: u64 },
@@ -524,6 +526,9 @@ pub(super) fn panic_fallback(job: &Job) -> PanicFallback {
         },
         Job::DataNames { image_id } => PanicFallback::DataNames { image_id: *image_id },
         Job::Diagnostics { image_id } => PanicFallback::Diagnostics { image_id: *image_id },
+        Job::DataMap { image_id, base } => {
+            PanicFallback::DataMap { image_id: *image_id, base: *base }
+        }
         Job::WarmSignatures { image_id, .. } => {
             PanicFallback::SignaturesWarmed { image_id: *image_id }
         }
@@ -578,6 +583,10 @@ impl PanicFallback {
                 Msg::DataNames { image_id, names: Arc::default() }
             }
             Self::Diagnostics { image_id } => Msg::Diagnostics { image_id, groups: Err(err) },
+            Self::DataMap { image_id, base } => {
+                tracing::warn!(image_id, base, %err, "data map not built");
+                Msg::DataMapReady { image_id, base, groups: None }
+            }
             // Порция упала — прогрев образа кончается: листинг остаётся на
             // локальных сигнатурах (помечены), паника — в журнале.
             Self::SignaturesWarmed { image_id } => Msg::SignaturesWarmed {

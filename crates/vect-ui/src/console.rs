@@ -475,7 +475,7 @@ pub(crate) fn show(
     };
     let theme = table_theme();
     let cols = log_columns(locale);
-    let _events = virtual_table(
+    let events = virtual_table(
         ui,
         egui::Id::new("vect_console_v1"),
         rows,
@@ -485,6 +485,7 @@ pub(crate) fn show(
         &theme,
         &mut state.table,
     );
+    crate::notice::table_events(ui.ctx(), crate::notice::Surface::Console, &events);
     false
 }
 

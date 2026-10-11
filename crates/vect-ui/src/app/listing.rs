@@ -60,6 +60,7 @@ impl App {
             &theme,
             &mut tables.segments,
         );
+        crate::notice::table_events(ui.ctx(), crate::notice::Surface::Segments, &events);
         self.handle_segment_events(image_id, &events);
     }
 
@@ -161,6 +162,41 @@ impl App {
         self.doc_requested.remove(&(image_id, key));
         self.chunk_failures.remove(&(image_id, key));
         doc.insert_chunk(key, lines, arrows);
+    }
+
+    /// F21: подсказки строк данных пришедшего чанка — после
+    /// [`Self::on_listing_chunk`] (устаревший чанк не вставлен — и подсказок
+    /// нет).
+    pub(super) fn on_chunk_tips(
+        &mut self,
+        image_id: u64,
+        key: u64,
+        generation: u64,
+        tips: Vec<(u64, String)>,
+    ) {
+        if let Some(doc) = self.docs.get_mut(&image_id)
+            && doc.generation() == generation
+        {
+            doc.set_chunk_tips(key, tips);
+        }
+    }
+
+    /// F21: карта данных модуля построена — диагностики с её строками, и
+    /// чанки документа пересобираются (строки данных — с типами из карты).
+    /// `None` — задание упало: показанное не трогается.
+    pub(super) fn on_data_map_ready(
+        &mut self,
+        image_id: u64,
+        base: u64,
+        groups: Option<std::sync::Arc<[vect_db::DiagGroup]>>,
+    ) {
+        let Some(groups) = groups else { return };
+        tracing::debug!(image_id, base, "data map ready");
+        self.view.set_diagnostics(image_id, Ok(groups));
+        if let Some(doc) = self.docs.get_mut(&image_id) {
+            doc.clear_chunks();
+        }
+        self.doc_requested.retain(|(img, _)| *img != image_id);
     }
 
     /// RV-H H4 (16): воркер не построил чанк — заглушка с причиной и пауза
@@ -415,6 +451,7 @@ impl App {
             }
         }
         if let Some((image_id, events)) = events {
+            crate::notice::table_events(ui.ctx(), crate::notice::Surface::Functions, &events);
             self.handle_function_events(image_id, &events);
             self.show_function_menu(ui, image_id);
         }

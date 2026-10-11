@@ -242,7 +242,7 @@ impl SearchState {
         }
     }
 
-    #[cfg(test)]
+    /// Находки образа (F3 листинга идёт по ним).
     pub(crate) fn state_of(&self, image_id: u64) -> Option<&LoadState<Vec<SearchHit>>> {
         self.images.get(&image_id).and_then(|e| e.state.as_ref())
     }
@@ -514,6 +514,7 @@ pub(crate) fn body(
         &theme,
         &mut entry.table,
     );
+    crate::notice::table_events(ui.ctx(), crate::notice::Surface::Search, &events);
     out.goto = activated(&events).and_then(|i| hits.get(i)).cloned();
     out
 }

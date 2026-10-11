@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use vect_db::{StringKind, strings as strings_of};
 
-use super::chunk::{build_chunk, data_names, string_xref_counts};
+use super::chunk::{build_chunk_with_tips, data_names, string_xref_counts};
 use super::discovery::{cached_rows, load_functions, stopped_discovery};
 use super::dispatch::{emit_progress, is_project_job};
 use super::name_views::{View, name_view};
@@ -469,11 +469,23 @@ pub(super) fn handle_job(
                 .unwrap_or_default();
             Msg::DataNames { image_id, names: Arc::new(names) }
         }
-        Job::Diagnostics { image_id } => Msg::Diagnostics {
-            image_id,
-            groups: slot_for(opened, image_id, msgs.epoch)
-                .map(|slot| Arc::from(&vect_db::image_diagnostic_groups(&slot.db, slot.img)[..]))
-                .ok_or_else(|| "image is not loaded".to_owned()),
+        // F21: у PE группы несут строки карты данных образа — карта
+        // построена, и ответ — `DataMapReady` (чанки пересоберутся с типами).
+        Job::Diagnostics { image_id } => match slot_for(opened, image_id, msgs.epoch) {
+            Some(slot) => {
+                let groups = super::data_maps::diagnostic_groups(&slot);
+                let parsed = slot.img.parsed(&slot.db);
+                if parsed.is_dump() {
+                    Msg::Diagnostics { image_id, groups: Ok(groups) }
+                } else {
+                    Msg::DataMapReady { image_id, base: parsed.base(), groups: Some(groups) }
+                }
+            }
+            None => Msg::Diagnostics { image_id, groups: Err("image is not loaded".to_owned()) },
+        },
+        Job::DataMap { image_id, base } => match slot_for(opened, image_id, msgs.epoch) {
+            Some(slot) => super::data_maps::compute(&slot, image_id, base),
+            None => Msg::DataMapReady { image_id, base, groups: None },
         },
         Job::Regions { image_id } => Msg::Regions {
             image_id,
@@ -501,8 +513,10 @@ pub(super) fn handle_job(
         Job::ListingChunk { image_id, key, names, display, look, comments, generation } => {
             match slot_for(opened, image_id, msgs.epoch) {
                 Some(slot) => {
-                    let (lines, arrows) = build_chunk(&slot, key, &names, &comments, display, look);
-                    Msg::ListingChunk { image_id, key, lines, arrows, generation }
+                    let (lines, arrows, tips) =
+                        build_chunk_with_tips(&slot, key, &names, &comments, display, look);
+                    super::data_maps::want(&slot, jobs, msgs.epoch, image_id, key);
+                    Msg::ListingChunk { image_id, key, lines, arrows, tips, generation }
                 }
                 None => Msg::ListingChunkFailed {
                     image_id,

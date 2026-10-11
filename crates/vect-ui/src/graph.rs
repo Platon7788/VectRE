@@ -24,6 +24,7 @@ use crate::i18n::{Key, Locale};
 use crate::theme::{ink, ink_dim, muted};
 use crate::view::{CfgBlock, CfgEdge, CfgEdgeKind, FunctionSnapshot, ListingInsn, XrefRow};
 mod identity;
+pub(crate) mod menu;
 #[cfg(test)]
 mod reliability;
 pub(crate) use identity::refresh_identity;

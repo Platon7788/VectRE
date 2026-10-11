@@ -24,6 +24,7 @@ pub(super) fn cfg_graph_pane(
     state: Option<&mut egui_graph::GraphState>,
     config: Option<&mut egui_graph::GraphConfig>,
     cache: Option<&mut Option<(GraphKey, egui_graph::Graph<u64>)>>,
+    extra: Option<&mut crate::graph::menu::GraphExtras>,
 ) {
     match view.current_snapshot() {
         None if !analysis_open => {
@@ -81,8 +82,29 @@ pub(super) fn cfg_graph_pane(
             let g = &cache.as_ref().expect("cache set above").1;
             let out = crate::graph::toolbar_ui(ui, loc, config);
             crate::graph::apply_toolbar(out, state);
+            if let Some(extra) = extra.as_deref() {
+                crate::graph::menu::simplified_band(ui, loc, extra);
+            }
             let theme = crate::graph::graph_theme();
-            let events = egui_graph::graph_view(ui, egui::Id::new("cfg"), g, config, &theme, state);
+            // UI-3: Id — на вкладку. Прежде `Id::new("cfg")` был один на все
+            // вкладки: фокус и память egui виджета делили разные образы.
+            let id = egui::Id::new(("cfg", view.current_tab().unwrap_or(0)));
+            let events = egui_graph::graph_view(ui, id, g, config, &theme, state);
+            if let Some(extra) = extra {
+                let frame = crate::graph::menu::GraphFrame {
+                    surface: crate::notice::Surface::Graph,
+                    loc,
+                    bits: view.current_image().map_or(64, |img| img.bits),
+                    graph: g,
+                    cfg: config,
+                    theme: &theme,
+                };
+                if let Some(addr) =
+                    crate::graph::menu::after_view(ui, &frame, state, &events, extra)
+                {
+                    *click = Some(addr);
+                }
+            }
             // Клик по строке блока — переход листинга по её адресу
             // (`data` = VA, кладётся в `line(addr)` при сборке body).
             // `NO_DATA` — строка без адреса (у наших строк его не бывает,

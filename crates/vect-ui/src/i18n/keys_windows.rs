@@ -2,9 +2,10 @@
 //! прерванных редакторов. Продолжение таблицы `keys.rs`: тот же формат
 //! `Имя => ("ru", "en")`, те же варианты [`super::Key`].
 
-/// Дописать строки этой темы к таблице `$then!` (`main_keys!` в `keys.rs`).
+/// Дописать строки этой темы (и `$more` — строки следующей темы) к таблице
+/// `$then!` (`main_keys!` в `keys.rs`).
 macro_rules! window_keys {
-    ($then:ident) => {
+    ($then:ident $(, $($more:tt)*)?) => {
         $then! {
     /// UI-2 (UI-TB): меню редких окон на панели инструментов.
     ToolbarWindows => ("Окна", "Windows"),
@@ -80,6 +81,7 @@ macro_rules! window_keys {
         "Неприменённые черновики будут потеряны при выходе. Отмените выход, чтобы скопировать или применить их.",
         "Unapplied drafts will be lost on exit. Cancel to copy or apply them.",
     ),
+        $($($more)*)?
         }
     };
 }

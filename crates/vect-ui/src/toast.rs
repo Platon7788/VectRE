@@ -22,6 +22,21 @@ struct Toast {
     level: ToastLevel,
     text: String,
     until: Instant,
+    /// UI-3: ключ группы ([`crate::notice::Notice::group`]) — повтор,
+    /// пока тост виден, не плодит тосты, а считает.
+    group: Option<u64>,
+    /// Сколько раз пришла группа (1 — без счётчика).
+    count: u32,
+}
+
+impl Toast {
+    fn shown(&self) -> std::borrow::Cow<'_, str> {
+        if self.count > 1 {
+            format!("{} (×{})", self.text, self.count).into()
+        } else {
+            self.text.as_str().into()
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -48,7 +63,33 @@ impl ToastState {
         self.push(ToastLevel::Info, text);
     }
 
+    /// UI-3: тост группы `group`. Если тост этой группы ещё виден — его
+    /// текст обновляется, счётчик растёт, срок продлевается; журнал (Консоль)
+    /// получает только первое уведомление группы. `true` — тост новый.
+    pub fn push_grouped(&mut self, level: ToastLevel, group: u64, text: impl Into<String>) -> bool {
+        let text = text.into();
+        let now = Instant::now();
+        if let Some(t) = self.items.iter_mut().find(|t| t.group == Some(group) && t.until > now) {
+            t.text = text;
+            t.level = level;
+            t.count = t.count.saturating_add(1);
+            t.until = now + Duration::from_secs(TOAST_SECS);
+            return false;
+        }
+        match level {
+            ToastLevel::Error => tracing::error!(%text, "toast"),
+            ToastLevel::Warn => tracing::warn!(%text, "toast"),
+            ToastLevel::Info => tracing::info!(%text, "toast"),
+        }
+        self.push_item(level, text, Some(group));
+        true
+    }
+
     fn push(&mut self, level: ToastLevel, text: String) {
+        self.push_item(level, text, None);
+    }
+
+    fn push_item(&mut self, level: ToastLevel, text: String, group: Option<u64>) {
         while self.items.len() >= MAX_TOASTS {
             self.items.pop_front();
         }
@@ -56,6 +97,8 @@ impl ToastState {
             level,
             text,
             until: Instant::now() + Duration::from_secs(TOAST_SECS),
+            group,
+            count: 1,
         });
     }
 
@@ -77,6 +120,13 @@ impl ToastState {
         self.items.iter().map(|t| t.text.as_str()).collect()
     }
 
+    /// Тексты так, как их видит пользователь (со счётчиком «×N»).
+    #[cfg(test)]
+    #[must_use]
+    pub fn shown_texts(&self) -> Vec<String> {
+        self.items.iter().map(|t| t.shown().into_owned()).collect()
+    }
+
     pub fn show(&mut self, ctx: &egui::Context, tokens: &Tokens) {
         let now = Instant::now();
         self.items.retain(|t| t.until > now);
@@ -95,8 +145,10 @@ impl ToastState {
                 for (i, toast) in self.items.iter().enumerate().rev() {
                     let (fill, fg) = match toast.level {
                         ToastLevel::Error => (tokens.danger.to_color32(), tokens.ink.to_color32()),
-                        ToastLevel::Warn => (tokens.warn.to_color32(), tokens.ink.to_color32()),
-                        ToastLevel::Info => (tokens.ok.to_color32(), tokens.ink.to_color32()),
+                        // UI-3: на светлых заливках (warn, ok) — тёмный текст фона:
+                        // светлый `ink` на жёлтом не читался.
+                        ToastLevel::Warn => (tokens.warn.to_color32(), tokens.ground.to_color32()),
+                        ToastLevel::Info => (tokens.ok.to_color32(), tokens.ground.to_color32()),
                     };
                     let resp = Frame::new()
                         .fill(fill)
@@ -104,7 +156,7 @@ impl ToastState {
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.set_max_width(396.0);
-                            ui.label(RichText::new(&toast.text).size(12.5).color(fg));
+                            ui.label(RichText::new(toast.shown()).size(12.5).color(fg));
                         })
                         .response
                         .on_hover_text("Click to dismiss")
@@ -115,13 +167,11 @@ impl ToastState {
                     ui.add_space(6.0);
                 }
             });
-        if let Some(i) = dismiss {
-            let from_front = self.items.len().saturating_sub(1).saturating_sub(i);
-            // we iterated rev so i is reverse index from end... actually enumerate().rev() gives original indices descending
-            if i < self.items.len() {
-                self.items.remove(i);
-            }
-            let _ = from_front;
+        // `enumerate().rev()` — индексы исходные, по убыванию.
+        if let Some(i) = dismiss
+            && i < self.items.len()
+        {
+            self.items.remove(i);
         }
     }
 }

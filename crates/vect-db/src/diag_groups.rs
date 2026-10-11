@@ -183,10 +183,17 @@ pub fn diagnostic_counts(groups: &[DiagGroup]) -> DiagCounts {
     c
 }
 
-/// Группы диагностик образа ([`crate::image_diagnostics`]) — см. модуль.
+/// Группы диагностик образа ([`crate::image_diagnostics`]) и, у PE, карты
+/// данных образа ([`crate::data_map_diagnostics`], F21: `PE0244`…`PE0262` и
+/// любой новый код rdex — тем же разбором, без выбора по коду) — см. модуль.
+/// У PE запрос строит карту данных (раз на образ, общий memo с листингом и
+/// MCP `data_map`); баннер листинга её не ждёт — он группирует только
+/// [`crate::image_diagnostics`].
 #[salsa::tracked(returns(ref))]
 pub fn image_diagnostic_groups(db: &dyn Db, img: ImageInput) -> Vec<DiagGroup> {
-    group_diagnostics(crate::image_diagnostics(db, img))
+    let mut lines = crate::image_diagnostics(db, img).clone();
+    lines.extend(crate::data_map_diagnostics(db, img).iter().cloned());
+    group_diagnostics(&lines)
 }
 
 /// Строки → группы. Порядок: уровень по убыванию, внутри — по первой
@@ -311,6 +318,10 @@ pub const OWN_LEVELS: &[(&str, DiagLevel)] = &[
     // Дамп: модуль без страниц заголовков прочитан с диска — rdex сверил
     // файл с записью дампа; результат полон (EXT-1).
     ("module(s) read from their image on disk", DiagLevel::Info),
+    // R30.2 (FACTS 21): нагрузка записи каталога отладки только в файле
+    // (`DebugPayload::FileOnly`, старые `NB10`) — загрузчик её не
+    // отображает; ключ PDB берётся из прочих записей.
+    ("is only in the file", DiagLevel::Info),
 ];
 
 /// Свои фразы о смысле кода для анализа; иначе — общая фраза для

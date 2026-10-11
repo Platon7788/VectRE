@@ -80,17 +80,75 @@ fn hostile_directories_are_refused_by_code() {
     assert_eq!(Image::open(&file).unwrap().pdb_key().unwrap(), Some(key("test.pdb")));
 }
 
-/// Полезная нагрузка вне RVA, вне образа и сверх потолка — отказ по коду.
+/// Строка диагностики PE-файла о записи, чью нагрузку rdex не прочитал
+/// (R30.2): ключа из неё нет, каталог не отвергнут, отказ — с кодом.
+fn entry_refused_code(file: &[u8]) -> String {
+    let image = Image::open(file).unwrap();
+    assert_eq!(image.pdb_key(), Ok(None), "the only RSDS was not read: no key, no refusal");
+    let lines = image.debug_directory_diagnostics();
+    let [line] = &lines[..] else { panic!("{lines:?}") };
+    let code = line.strip_prefix("debug directory: ").expect(line).split(": ").next().unwrap();
+    assert!(line.contains("entry 0") && line.contains("(type 2)"), "the entry is named: {line}");
+    code.to_owned()
+}
+
+/// Полезная нагрузка вне RVA, вне образа и сверх потолка — с FACTS 21
+/// (R30.2) отказ этой записи (`NotRead`) по коду, а не всего каталога.
 #[test]
-fn hostile_payloads_are_refused_by_code() {
+fn hostile_payloads_are_refused_per_entry_by_code() {
     let payload = |offset: usize, value: u32| {
         let mut file = pe(64, 28);
         file[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         file
     };
-    assert_eq!(refused_code(&payload(0x814, 0xffff_fff0)), "PE0239");
-    assert_eq!(refused_code(&payload(0x814, 0x3ff0)), "PE0240");
-    assert_eq!(refused_code(&payload(0x810, 0x1_0001)), "PE0241");
+    assert_eq!(entry_refused_code(&payload(0x814, 0xffff_fff0)), "PE0239");
+    assert_eq!(entry_refused_code(&payload(0x814, 0x3ff0)), "PE0240");
+    assert_eq!(entry_refused_code(&payload(0x810, 0x1_0001)), "PE0241");
+}
+
+/// Каталог из двух записей: CodeView с `RSDS` (запись 0) и вторая —
+/// копия первой с типом `kind`, полезная нагрузка которой задана `edit`.
+fn two_entries(kind: u32, edit: impl FnOnce(&mut [u8])) -> Vec<u8> {
+    let mut file = pe(64, 56);
+    file.copy_within(0x800..0x81c, 0x81c);
+    file[0x81c + 12..0x81c + 16].copy_from_slice(&kind.to_le_bytes());
+    edit(&mut file[0x81c..0x838]);
+    file
+}
+
+/// Суть R30.2: плохая нагрузка посторонней записи (POGO за `SizeOfImage`)
+/// не прячет целую `RSDS` рядом — ключ найден, о плохой записи — строка с
+/// кодом и номером записи.
+#[test]
+fn an_intact_rsds_is_found_next_to_a_bad_unrelated_entry() {
+    let file = two_entries(13, |e| e[20..24].copy_from_slice(&0x3ff0u32.to_le_bytes()));
+    let image = Image::open(&file).unwrap();
+    assert_eq!(image.pdb_key().unwrap(), Some(key("test.pdb")));
+    let lines = image.debug_directory_diagnostics();
+    assert!(
+        matches!(&lines[..], [l] if l.starts_with("debug directory: PE0240: ")
+            && l.contains("entry 1 (type 13)")),
+        "{lines:?}"
+    );
+}
+
+/// Нагрузка только в файле (`AddressOfRawData` 0, `SizeOfData` не 0) —
+/// `FileOnly`: не прочитана ни одной дверью; строка без кода, ключ из
+/// соседней `RSDS` цел.
+#[test]
+fn a_file_only_payload_is_a_line_and_keeps_the_key() {
+    let file = two_entries(2, |e| {
+        e[20..24].fill(0);
+        e[24..28].copy_from_slice(&0x1234u32.to_le_bytes());
+    });
+    let image = Image::open(&file).unwrap();
+    assert_eq!(image.pdb_key().unwrap(), Some(key("test.pdb")));
+    let lines = image.debug_directory_diagnostics();
+    assert!(
+        matches!(&lines[..], [l] if l.starts_with("debug directory: the payload of debug directory entry 1 (type 2) is only in the file")
+            && l.contains("at file offset 0x1234")),
+        "{lines:?}"
+    );
 }
 
 /// Где прежний разбор отказывал, а rdex читает — ключ по байтам цел: запись
@@ -128,16 +186,20 @@ fn a_dump_module_answers_its_key_through_the_memory_door() {
     assert!(image.debug_directory_diagnostics().is_empty());
 }
 
-/// Страница записи не захвачена — `PE0243` строкой с модулем и базой.
+/// Страница полезной нагрузки не захвачена — с FACTS 21 (R30.2) это
+/// `NotRead` записи: ключа нет, каталог не отвергнут, строка `PE0243` с
+/// модулем и базой.
 #[test]
 fn an_uncaptured_payload_of_a_dump_module_is_named_with_module_and_base() {
     let (dump, base) = dump_of(&pe(64, 28), 0x3040);
     let image = Image::open_path(&dump.0).unwrap();
-    let Err(PdbKeyError::Refused(e)) = image.module_pdb_key(base) else { panic!() };
-    assert_eq!(e.code(), "PE0243");
+    assert_eq!(image.module_pdb_key(base), Ok(None));
     let head = format!("debug directory of mapped.dll at {base:#x}: PE0243: ");
     let lines = image.debug_directory_diagnostics();
-    assert!(matches!(&lines[..], [l] if l.starts_with(&head)), "{lines:?}");
+    assert!(
+        matches!(&lines[..], [l] if l.starts_with(&head) && l.contains("entry 0 (type 2)")),
+        "{lines:?}"
+    );
 }
 
 /// Настоящие файлы: дверь по памяти над отображённым файлом отвечает тем же

@@ -93,9 +93,24 @@
 // памяти), отказ с кодом — в `vect_db::image_diagnostics`. Поднят с локального `main` remu64 (f8c1d7c1)
 // до публикации: `refs/facts/published` = 0f6148d4, там ещё 19 (проверено
 // 2026-10-09).
-const _: () = assert!(rdex::facts::FACTS_VERSION == 20);
+// 21 (K3 + R30.2, additive, F21): опубликован 2026-10-11 (`origin/main`
+// remu64 = 99ff51ef, прошёл pre-push gate rdex), 372 имени, ни `~`, ни `-`.
+// Карта данных модуля `rdex::data_map` — три двери (файл, память, модуль
+// дампа), потолки `limits::MAX_DATA_*` (в т. ч. `MAX_DATA_PROOFS_PER_RULE`,
+// `DataItem::repeated_proofs`), коды `PE0244`…`PE0262` (`PE0262` —
+// захваченный модуль дампа расходится с файлом, побеждают захваченные
+// байты); R30.2 — `DebugPayload::NotRead`/`FileOnly` у записи каталога
+// отладки вместо отказа всего каталога. Наше: двери — [`Image::module_data_map`]
+// (модуль дампа из набора rdex — дверь дампа, прочий — по памяти, PE — по
+// файлу), раз на модуль — запрос `vect_db::module_data_types` (проекция в
+// memo), типизированные глобалы в листинге, MCP `data_map`; строки карты с
+// кодом — в диагностике образа тем же разбором; ключ PDB — единственная
+// `RSDS` среди прочитанных записей, `NotRead`/`FileOnly` — строка
+// диагностики на запись (`debug_dir`).
+const _: () = assert!(rdex::facts::FACTS_VERSION == 21);
 
 mod cancel;
+mod data_map;
 mod debug_dir;
 mod directories;
 mod exports;
@@ -110,6 +125,7 @@ mod seeds;
 pub mod test_input;
 
 pub use cancel::{Cancel, Cancelled};
+pub use data_map::DataMapDoor;
 pub use debug_dir::{PdbKeyError, pdb_basename};
 pub use directories::{ExportedSymbol, FunctionBounds};
 pub use heaps::{HeapWalk, heap_diagnostics, width_bits};

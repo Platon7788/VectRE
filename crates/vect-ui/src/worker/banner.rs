@@ -109,7 +109,9 @@ fn build_banner_lines(slot: &Opened) -> Vec<Line> {
     if !late.is_empty() {
         log_diagnostics(&slot.path, &vect_db::group_diagnostics(late));
     }
-    banner_diagnostics(&mut texts, vect_db::image_diagnostic_groups(&slot.db, slot.img));
+    // F21: баннер не ждёт карты данных (её строки — в окне «Диагностики»,
+    // `image_diagnostic_groups`): только то, что сказали открытие и обходы.
+    banner_diagnostics(&mut texts, &vect_db::group_diagnostics(diags));
     texts.push(String::new());
 
     texts.into_iter().flat_map(|t| line_build::header_meta_wrapped(first, seg, &t)).collect()

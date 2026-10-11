@@ -27,6 +27,7 @@ pub(crate) mod census;
 pub mod changes;
 mod classes;
 pub mod cursor;
+pub mod data_map;
 mod decomp;
 pub mod diagnostics;
 mod dump;
