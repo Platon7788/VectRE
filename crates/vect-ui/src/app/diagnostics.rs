@@ -1,27 +1,22 @@
-//! Окно «Диагностики» вкладки (LST-4): чип панели инструментов, открытие, показ.
+//! Окно «Диагностики» вкладки (LST-4): пункт меню «Окна ▾», открытие, показ.
 
 use egui::Ui;
 
 use super::App;
 use crate::i18n::Key;
-use crate::shell::ChipTone;
 
 impl App {
-    /// Чип «Диагностики»: открыть окно текущей вкладки (или поднять уже
-    /// открытое). На чипе — число строк; тон — жёлтый, когда есть
-    /// warn/error, «включён» — пока окно открыто.
-    pub(super) fn diagnostics_chip(&mut self, ui: &mut Ui, enabled: bool) {
+    /// Подсказка и тон пункта «Диагностики» меню «Окна ▾» (UI-2; до него —
+    /// свой чип): число строк по уровням; `true` — есть warn/error, тогда
+    /// чип меню жёлтый, пока окно закрыто.
+    pub(super) fn diagnostics_hint(&self) -> (String, bool) {
         let loc = self.locale();
-        let current = self.view.current_tab();
-        let open = current.is_some_and(|id| self.diagnostics_window_open(id));
-        let counts = current
+        let counts = self
+            .view
+            .current_tab()
             .and_then(|id| self.view.diagnostics_of(id))
             .and_then(|r| r.as_ref().ok())
             .map(|g| vect_db::diagnostic_counts(g));
-        let label = match counts {
-            Some(c) if c.total() > 0 => format!("{} {}", loc.t(Key::PaneDiagnostics), c.total()),
-            _ => loc.t(Key::PaneDiagnostics).to_owned(),
-        };
         let tip = match counts {
             Some(c) if c.total() > 0 => {
                 loc.t(Key::DiagnosticsToolTip).replace("{counts}", &c.text())
@@ -29,16 +24,7 @@ impl App {
             Some(_) => loc.t(Key::DiagnosticsToolTipNone).to_owned(),
             None => loc.t(Key::DiagLoading).to_owned(),
         };
-        let tone = if open {
-            ChipTone::On
-        } else if counts.and_then(|c| c.worst()) > Some(vect_db::DiagLevel::Info) {
-            ChipTone::Warning
-        } else {
-            ChipTone::Plain
-        };
-        if crate::shell::tool_chip_tone(ui, &label, tone, enabled, &tip).clicked() {
-            self.open_diagnostics_window();
-        }
+        (tip, counts.and_then(|c| c.worst()) > Some(vect_db::DiagLevel::Info))
     }
 
     /// Открыть окно диагностик текущей вкладки или поднять открытое.

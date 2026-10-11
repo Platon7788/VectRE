@@ -586,7 +586,9 @@ macro_rules! main_keys {
     SampleOfferLabelVerOrig => ("OriginalFilename", "OriginalFilename"),
     PaneImports => ("Импорты", "Imports"),
     PaneExports => ("Экспорты", "Exports"),
-    PaneLocalTypes => ("Локальные типы", "Local Types"),
+    /// UI-2 (UI-TB): «Типы» — не только локальные: дальше у каждого типа
+    /// источник (PDB / RTTI / API / вывод / пользователь), CLS-STRUCT.
+    PaneTypes => ("Типы", "Types"),
     PaneStrings => ("Строки", "Strings"),
     AutoanalyzePause => ("Приостановить автоанализ", "Pause autoanalyze"),
     AutoanalyzeResume => ("Продолжить автоанализ", "Resume autoanalyze"),

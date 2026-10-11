@@ -56,6 +56,7 @@ impl App {
         if ctrl_r {
             self.reload_project_overlay();
         }
+        self.consume_window_hotkeys(ui);
     }
 
     /// «Пауза» на панели инструментов: идущий автоанализ — только после
@@ -170,33 +171,6 @@ impl App {
                 ) {
                     self.xrefs_open = !self.xrefs_open;
                 }
-                if crate::shell::tool_chip(
-                    ui,
-                    loc.t(Key::PaneImports),
-                    self.imports_open,
-                    enabled,
-                    "",
-                ) {
-                    self.imports_open = !self.imports_open;
-                }
-                if crate::shell::tool_chip(
-                    ui,
-                    loc.t(Key::PaneExports),
-                    self.exports_open,
-                    enabled,
-                    "",
-                ) {
-                    self.exports_open = !self.exports_open;
-                }
-                if crate::shell::tool_chip(
-                    ui,
-                    loc.t(Key::PaneLocalTypes),
-                    self.types_open,
-                    enabled,
-                    "",
-                ) {
-                    self.types_open = !self.types_open;
-                }
                 // STR-UI: окно строк текущего образца (своё у каждой вкладки).
                 let strings_open =
                     self.view.current_tab().is_some_and(|id| self.strings_window_open(id));
@@ -209,22 +183,13 @@ impl App {
                 ) {
                     self.open_strings_window();
                 }
-                // LST-4: окно диагностик текущего образца; число строк и тон
-                // худшего уровня — на чипе.
-                self.diagnostics_chip(ui, enabled);
-                // Debug: активен только для минидампа (DumpMeta есть).
-                // Для PE chip приглушён — эти поля пустые.
-                let debug_enabled = enabled
-                    && self.view.current_tab().is_some_and(|id| self.dump_meta.contains_key(&id));
-                if crate::shell::tool_chip(
-                    ui,
-                    loc.t(Key::PaneDebug),
-                    self.debug_open,
-                    debug_enabled,
-                    "",
-                ) {
-                    self.debug_open = !self.debug_open;
+                if crate::shell::tool_chip(ui, loc.t(Key::PaneTypes), self.types_open, enabled, "")
+                {
+                    self.types_open = !self.types_open;
                 }
+                // UI-2 (UI-TB): Импорты, Экспорты, Диагностики, Отладка (только
+                // минидамп), Поиск и Консоль — в меню «Окна ▾» с клавишами.
+                self.windows_menu_chip(ui, enabled);
 
                 // Пауза/продолжить автоанализ текущей вкладки — справа,
                 // только пока он идёт; у других вкладок — своя пауза.

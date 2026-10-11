@@ -380,7 +380,7 @@ fn tool_window_titles(app: &App) -> Vec<(String, &'static str)> {
         (loc.t(Key::XrefsHeader).to_owned(), ICON_ALT_ROUTE.codepoint),
         (loc.t(Key::PaneImports).to_owned(), ICON_DOWNLOAD.codepoint),
         (loc.t(Key::PaneExports).to_owned(), ICON_UPLOAD.codepoint),
-        (loc.t(Key::PaneLocalTypes).to_owned(), ICON_DATA_OBJECT.codepoint),
+        (loc.t(Key::PaneTypes).to_owned(), ICON_DATA_OBJECT.codepoint),
         (loc.t(Key::SearchTitle).to_owned(), ICON_SEARCH.codepoint),
         (loc.t(Key::RenameTitle).to_owned(), ICON_EDIT.codepoint),
         (loc.t(Key::SettingsTitle).to_owned(), ICON_SETTINGS.codepoint),

@@ -771,6 +771,7 @@ mod strings;
 mod tool_windows;
 mod toolbar;
 mod warm;
+pub(crate) mod windows_menu;
 
 #[cfg(all(test, windows))]
 mod cpu_cost;

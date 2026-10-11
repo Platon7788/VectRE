@@ -654,7 +654,7 @@ impl App {
         let cx = self.catalog_ctx();
         tool_window(
             "vect_types_v1",
-            cx.locale.t(Key::PaneLocalTypes),
+            cx.locale.t(Key::PaneTypes),
             ICON_DATA_OBJECT,
             &mut self.types_open,
             TYPES_WINDOW,
