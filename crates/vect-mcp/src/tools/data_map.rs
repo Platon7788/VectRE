@@ -186,8 +186,10 @@ fn text_of(path: &str, out: &DataMapOut) -> String {
     for i in &out.items {
         line(&mut text, i);
     }
-    if let Some(next) = &out.next_cursor {
-        let _ = writeln!(text, "  … {} in all; next_cursor {next}", out.total);
+    // Курсор — только в структуре: он несёт версию слота своего хоста, и
+    // текст у GUI-хоста и `vectre-mcp` один.
+    if out.next_cursor.is_some() {
+        let _ = writeln!(text, "  … {} in all; next page: `next_cursor`", out.total);
     }
     text
 }
