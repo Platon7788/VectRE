@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use crate::vtable::GraphKey;
 use egui::Ui;
 use egui_material_icons::icons::{
     ICON_ACCOUNT_TREE, ICON_ALT_ROUTE, ICON_CODE, ICON_DATA_OBJECT, ICON_DOWNLOAD, ICON_EDIT,
@@ -379,7 +380,7 @@ fn tool_window_titles(app: &App) -> Vec<(String, &'static str)> {
         (loc.t(Key::XrefsHeader).to_owned(), ICON_ALT_ROUTE.codepoint),
         (loc.t(Key::PaneImports).to_owned(), ICON_DOWNLOAD.codepoint),
         (loc.t(Key::PaneExports).to_owned(), ICON_UPLOAD.codepoint),
-        (loc.t(Key::PaneLocalTypes).to_owned(), ICON_DATA_OBJECT.codepoint),
+        (loc.t(Key::PaneTypes).to_owned(), ICON_DATA_OBJECT.codepoint),
         (loc.t(Key::SearchTitle).to_owned(), ICON_SEARCH.codepoint),
         (loc.t(Key::RenameTitle).to_owned(), ICON_EDIT.codepoint),
         (loc.t(Key::SettingsTitle).to_owned(), ICON_SETTINGS.codepoint),

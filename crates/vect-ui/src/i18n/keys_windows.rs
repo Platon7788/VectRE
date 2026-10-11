@@ -6,6 +6,12 @@
 macro_rules! window_keys {
     ($then:ident) => {
         $then! {
+    /// UI-2 (UI-TB): меню редких окон на панели инструментов.
+    ToolbarWindows => ("Окна", "Windows"),
+    ToolbarWindowsTip => (
+        "Остальные окна: импорты, экспорты, диагностики, отладка, поиск, консоль",
+        "More windows: imports, exports, diagnostics, debug, search, console",
+    ),
     CloseTabTitle => ("Закрыть вкладку", "Close tab"),
     CloseTabBody => ("Закрыть эту вкладку семпла?", "Close this sample tab?"),
     CloseTabDirtyBody => (

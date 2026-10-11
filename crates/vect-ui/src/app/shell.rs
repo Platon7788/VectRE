@@ -7,18 +7,15 @@ use egui::{Frame, Margin, RichText, Ui};
 use egui_window::WindowPanel;
 
 use super::drop::{sample_dialog, vectre_dialog};
-use super::{
-    App, DLG_OPEN, LEFT_GAP, LEFT_PAD, PaneBehavior, Phase, SETTINGS_SAVE_DEBOUNCE, SPLASH_HOLD,
-    SPLIT_GRAB_RADIUS,
-};
+use super::{App, DLG_OPEN, LEFT_GAP, LEFT_PAD, Phase, SETTINGS_SAVE_DEBOUNCE, SPLASH_HOLD};
 use crate::chrome::{self, ChromeAction};
 use crate::confirm::{self, ConfirmChoice, ConfirmKind};
 use crate::i18n::Key;
+use crate::listing_source::{DocSource, XrefCache};
 use crate::mcp_host::HostStatus;
 use crate::nav::{NavAction, NavItem};
 use crate::status_bar::{self, StatusBar};
 use crate::theme::{ground, hero_crest, ink, ink_dim, muted};
-use crate::tiles;
 use crate::view::{FunctionRow, LoadState};
 
 impl App {
@@ -271,13 +268,6 @@ impl App {
         // Раскладка по макету владельца (2026-09-18): верхние ряды — вкладки,
         // навигатор, чипы инструментов — идут ДО левой колонки, поэтому
         // занимают всю ширину; колонка Секции/Функции начинается под ними.
-        // Ребро сплиттера — у дальнего края зазора; радиус захвата не меньше
-        // зазора, так что тянуть можно за любую его точку (см. `SPLIT_GRAB_RADIUS`).
-        {
-            let style = ui.style_mut();
-            style.interaction.resize_grab_radius_side = SPLIT_GRAB_RADIUS;
-            style.interaction.resize_grab_radius_corner = 10.0;
-        }
         // Верхние ряды тулбаров/вкладок/навигатора — прозрачные (`Frame::NONE`),
         // чтобы под ними был виден фон-канвас пака (`paint_backdrop`). Их
         // собственная графика (чипы, вкладки, кнопки) — сама себя рисует.
@@ -294,48 +284,56 @@ impl App {
             .frame(Frame::NONE)
             .show(ui, |ui| self.paint_tools_strip(ui));
 
-        // Колонка без собственной рамки и без линии-разделителя: рамки — у
-        // двух её блоков (Сегменты, Функции). Справа у колонки нет внутреннего
-        // поля: от правой рамки блоков до рамки контента — ровно зазор
-        // `LEFT_GAP` во внешнем поле панели, такой же, как между блоками, с
-        // вертикальным грипом «⋮» по центру высоты. Зазор входит в панель, и
-        // её ребро-сплиттер лежит у его дальнего края. Размеры панели —
-        // внешние, с зазором: видимая колонка 400 px по умолчанию и не уже
-        // 320 — три колонки Функций с именем не уже 140 px.
+        // Колонка без собственной рамки: рамки — у двух её блоков (Сегменты,
+        // Функции). Между колонкой и контентом — зазор `LEFT_GAP`, такой же,
+        // как между блоками; в нём линия сплиттера (UI-2, `crate::splitter`):
+        // поле панели `near` до линии, линия, `far` до рамки контента. Размер
+        // панели — внешний (блоки + `LEFT_PAD` слева + `near` + линия): по
+        // умолчанию блоки 394 px, не уже 314 — три колонки Функций с именем
+        // не уже 140 px. Перетащенный размер — из `VectRE.app` `[layout]`.
         let gap = f32::from(LEFT_GAP);
-        let left = egui::Panel::left("left_stack")
-            .resizable(true)
-            .default_size(400.0 + gap)
-            .min_size(320.0 + gap)
-            .show_separator_line(false)
-            .frame(
-                // Прозрачно: сами блоки Сегменты/Функции внутри — с рамкой и
-                // своим фоном (`pane_box` + `TableTheme.bg`). Фон-канвас пака
-                // виден в промежутках между блоками и между колонкой и
-                // контентом (`LEFT_GAP`).
-                Frame::NONE
-                    .inner_margin(Margin {
+        let far = crate::splitter::far(LEFT_GAP);
+        let (left_default, left_min) = (400.0 + gap - far, 320.0 + gap - far);
+        let left_size = remembered(self.settings.layout.left_width, left_default);
+        let left = crate::splitter::styled(ui, LEFT_GAP, |ui, plain| {
+            egui::Panel::left("left_stack")
+                .resizable(true)
+                .default_size(left_size)
+                .min_size(left_min)
+                .show_separator_line(true)
+                .frame(
+                    // Прозрачно: сами блоки Сегменты/Функции внутри — с рамкой и
+                    // своим фоном (`pane_box` + `TableTheme.bg`). Фон-канвас пака
+                    // виден в промежутках между блоками и между колонкой и
+                    // контентом (`LEFT_GAP`).
+                    Frame::NONE.inner_margin(Margin {
                         left: LEFT_PAD,
-                        right: 0,
+                        right: crate::splitter::near(LEFT_GAP),
                         top: LEFT_PAD,
                         bottom: LEFT_PAD,
-                    })
-                    .outer_margin(Margin { right: LEFT_GAP, ..Margin::ZERO }),
-            )
-            .show(ui, |ui| self.left_stack(ui));
-        // `rect` панели включает внешнее поле — зазор; грип по его центру.
+                    }),
+                )
+                .show(ui, |ui| {
+                    ui.set_style(plain);
+                    self.left_stack(ui)
+                })
+        });
+        let segments_h = left.inner;
+        // Грип «⋮» — по центру линии, посередине высоты.
         let r = left.response.rect;
-        crate::shell::grip_dots(ui, egui::pos2(r.right() - gap / 2.0, r.center().y), false);
+        let line_x = r.right() - crate::splitter::line_center_inset();
+        crate::shell::grip_dots(ui, egui::pos2(line_x, r.center().y), false);
+        self.remember_panel_sizes(ui, r.width(), left_default, segments_h);
 
         // Контент — такой же блок в рамке, как два левых: те же 6 px до ряда
         // чипов, статус-бара и правого края окна (слева — зазор), верх вровень
         // с «Сегментами», низ — с «Функциями». Блок без заголовка: рамка
-        // заполняет весь остаток, плитки рисуются внутри неё и клипуются ею;
-        // сами плитки внешней обводки не рисуют (egui_tiles — только превью
-        // перетаскивания, Листинг — рамка без штриха), линии не двоятся.
+        // заполняет весь остаток, Листинг рисуется внутри неё и клипуется ею;
+        // своей обводки у Листинга нет, линии не двоятся. Слева — остаток
+        // зазора `far` за линией сплиттера.
         egui::CentralPanel::default()
             .frame(Frame::NONE.inner_margin(Margin {
-                left: 0,
+                left: far as i8,
                 right: LEFT_PAD,
                 top: LEFT_PAD,
                 bottom: LEFT_PAD,
@@ -344,30 +342,62 @@ impl App {
     }
 
     /// Левая колонка по макету: два обрамлённых блока — Сегменты над
-    /// Функциями — и зазор `LEFT_GAP` между ними с горизонтальным грипом
-    /// «• • •»; за зазор тянется сплиттер. Блок Сегментов — верхняя панель с
-    /// зазором в нижнем поле, блок Функций — весь остаток. Оба всегда открыты.
-    fn left_stack(&mut self, ui: &mut Ui) {
+    /// Функциями — и зазор `LEFT_GAP` между ними с линией сплиттера и
+    /// горизонтальным грипом «• • •» на ней (`crate::splitter`). Блок
+    /// Сегментов — верхняя панель, блок Функций — весь остаток. Оба всегда
+    /// открыты. Итог — внешняя высота панели Сегментов (для `[layout]`).
+    fn left_stack(&mut self, ui: &mut Ui) -> (f32, f32) {
         let header_h = crate::shell::PANEL_HEADER_H;
-        let gap = f32::from(LEFT_GAP);
-        // Default: 7 строк таблицы + её шапка + заголовок блока + зазор.
-        // Точно 7 узлов Сегментов помещаются без прокрутки при первом
-        // запуске; пользовательский ресайз egui сохраняет в memory —
-        // повторный запуск ту величину и покажет.
+        let near = crate::splitter::near(LEFT_GAP);
+        let edge = f32::from(near) + crate::splitter::LINE;
+        // Default: 7 строк таблицы + её шапка + заголовок блока + поле до
+        // линии: точно 7 узлов Сегментов помещаются без прокрутки при первом
+        // запуске. Перетащенная высота — из `VectRE.app` `[layout]`.
         let default_seven =
-            header_h + crate::vtable::VT_ROW_H + 7.0 * crate::vtable::VT_ROW_H + gap;
-        let top = egui::Panel::top("segments")
-            .resizable(true)
-            .default_size(default_seven)
-            // Не ниже заголовка блока, шапки таблицы и двух строк (шапка
-            // `virtual_table` — той же высоты, что строка).
-            .min_size(header_h + 3.0 * crate::vtable::VT_ROW_H + gap)
-            .show_separator_line(false)
-            .frame(Frame::NONE.inner_margin(Margin { bottom: LEFT_GAP, ..Margin::ZERO }))
-            .show(ui, |ui| self.segments_box(ui));
+            header_h + crate::vtable::VT_ROW_H + 7.0 * crate::vtable::VT_ROW_H + edge;
+        let size = remembered(self.settings.layout.segments_height, default_seven);
+        let top = crate::splitter::styled(ui, LEFT_GAP, |ui, plain| {
+            egui::Panel::top("segments")
+                .resizable(true)
+                .default_size(size)
+                // Не ниже заголовка блока, шапки таблицы и двух строк (шапка
+                // `virtual_table` — той же высоты, что строка).
+                .min_size(header_h + 3.0 * crate::vtable::VT_ROW_H + edge)
+                .show_separator_line(true)
+                .frame(Frame::NONE.inner_margin(Margin { bottom: near, ..Margin::ZERO }))
+                .show(ui, |ui| {
+                    ui.set_style(plain);
+                    self.segments_box(ui)
+                })
+        });
         let r = top.response.rect;
-        crate::shell::grip_dots(ui, egui::pos2(r.center().x, r.bottom() - gap / 2.0), true);
+        let line_y = r.bottom() - crate::splitter::line_center_inset();
+        crate::shell::grip_dots(ui, egui::pos2(r.center().x, line_y), true);
+        ui.add_space(crate::splitter::far(LEFT_GAP));
         self.functions_box(ui);
+        (r.height(), default_seven)
+    }
+
+    /// UI-2: запомнить размеры панелей, когда указатель отпущен и размер
+    /// отличается от запомненного (или умолчания) больше чем на пиксель —
+    /// то есть после перетаскивания сплиттера. Запись — общим отложенным
+    /// путём настроек ([`Self::save_settings`]).
+    fn remember_panel_sizes(&mut self, ui: &Ui, left: f32, left_default: f32, seg: (f32, f32)) {
+        if ui.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let moved =
+            |px: f32, stored: u32, default: f32| (px - remembered(stored, default)).abs() >= 1.0;
+        let l = self.settings.layout;
+        let (seg_h, seg_default) = seg;
+        if !moved(left, l.left_width, left_default) && !moved(seg_h, l.segments_height, seg_default)
+        {
+            return;
+        }
+        let px = |v: f32| (v.round().max(0.0) as u32).min(crate::settings::model::LAYOUT_MAX_PX);
+        self.settings.layout.left_width = px(left);
+        self.settings.layout.segments_height = px(seg_h);
+        self.save_settings();
     }
 
     /// Блок «Сегменты»: заголовок по центру, таблица Имя | Старт.
@@ -525,6 +555,7 @@ impl App {
     fn workspace(&mut self, ui: &mut Ui) {
         // Вкладки, навигатор и чипы — в `analysis_shell`, на всю ширину.
         // Errors/warnings surface as 5s toasts + Console, not a sticky banner.
+        // UIA-4: блок контента — один Листинг (Граф, C, Hex, Xrefs — окна).
 
         let image_id = self.view.current_tab();
         if let Some(id) = image_id {
@@ -534,57 +565,44 @@ impl App {
         }
         let locale = self.locale();
         let analysis_open = self.sample_analysis_open(image_id);
-        let show_pane_header = !tiles::is_single_leaf(&self.tiles);
         let progress = image_id
             .and_then(|id| self.aa_progress(id))
             .map(|(done, total)| (done as u64, total as u64));
+        let va_bits = self.va_bits() as u8;
+        // MCP-1: полоса агента текущей вкладки на этот кадр.
+        let lane = image_id.map(|id| self.lane_marks(id));
         let functions: &[FunctionRow] = match image_id.and_then(|id| self.view.functions_of(id)) {
             Some(LoadState::Ready(rows)) => rows,
             _ => &[],
         };
-        // Каждая панель тянет своё состояние из `ImageTables`; три поля
-        // структуры разделяются одним split-borrow, компилятор проверит
-        // непересечение.
-        let va_bits = self.va_bits() as u8;
-        // MCP-1: полоса агента текущей вкладки на этот кадр.
-        let lane = image_id.map(|id| self.lane_marks(id));
-        let (listing, cfg_graph, cfg_config, cfg_graph_cache) = match image_id {
-            Some(id) => {
-                let t = self.tables.entry(id).or_default();
-                (
-                    Some(&mut t.listing),
-                    Some(&mut t.cfg_graph),
-                    Some(&mut t.cfg_config),
-                    Some(&mut t.cfg_graph_cache),
-                )
+        let doc = image_id.and_then(|id| self.docs.get(&id));
+        let mut listing_out = None;
+        match (image_id, doc) {
+            (Some(image_id), Some(doc)) => {
+                let empty = XrefCache::new();
+                let src = DocSource {
+                    doc,
+                    functions,
+                    names_version: self.view.names_version(image_id),
+                    names: crate::listing_source::NameTips {
+                        mode: self.view.name_display(),
+                        loc: locale,
+                        bits: self.view.current_image().map_or(0, |i| i.bits),
+                    },
+                    progress,
+                    xrefs: self.xrefs.get(&image_id).unwrap_or(&empty),
+                    data_names: self.view.data_names_of(image_id),
+                    agent_marks: self.view.agent_highlight(image_id),
+                    lane: lane.as_ref(),
+                };
+                let state = &mut self.tables.entry(image_id).or_default().listing;
+                listing_out = Some(crate::listing_pane::show(ui, image_id, va_bits, &src, state));
             }
-            None => (None, None, None, None),
-        };
-        let mut behavior = PaneBehavior {
-            view: &self.view,
-            locale,
-            analysis_open,
-            click_graph: None,
-            show_pane_header,
-            image_id,
-            doc: image_id.and_then(|id| self.docs.get(&id)),
-            functions,
-            progress,
-            xrefs: image_id.and_then(|id| self.xrefs.get(&id)),
-            data_names: image_id.and_then(|id| self.view.data_names_of(id)),
-            agent_marks: image_id.and_then(|id| self.view.agent_highlight(id)),
-            lane: lane.as_ref(),
-            listing,
-            cfg_graph,
-            cfg_config,
-            cfg_graph_cache,
-            va_bits,
-            listing_out: None,
-        };
-        self.tiles.ui(&mut behavior, ui);
-        let click_g = behavior.click_graph;
-        let listing_out = behavior.listing_out.take();
-        drop(behavior);
+            _ => {
+                let key = if analysis_open { Key::StateComputing } else { Key::SampleLockedHint };
+                ui.label(RichText::new(locale.t(key)).color(muted()));
+            }
+        }
         if let Some(id) = image_id
             && let Some(out) = listing_out
         {
@@ -593,10 +611,10 @@ impl App {
         if let Some(at) = self.chunk_retry_wake.take() {
             ui.ctx().request_repaint_after(at.saturating_duration_since(Instant::now()));
         }
-        self.note_tiles_change(ui);
-        if let Some(start) = click_g {
-            self.view.select_graph_block(start);
-            self.listing_goto(start);
-        }
     }
+}
+
+/// Размер панели из `[layout]`: `0` — не перетаскивали, умолчание оболочки.
+fn remembered(stored: u32, default: f32) -> f32 {
+    if stored == 0 { default } else { stored as f32 }
 }

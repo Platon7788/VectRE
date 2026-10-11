@@ -70,7 +70,7 @@ const AUTO_HIDE_HYSTERESIS: f32 = 6.0;
 /// (Functions + image tabs + listing/graph/C/hex/xrefs/search).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavItem {
-    /// Current analysis tiles.
+    /// Current analysis workspace (Listing; tools are floating windows).
     Workspace,
     /// Image library (`.vectre` / PE tabs).
     Project,

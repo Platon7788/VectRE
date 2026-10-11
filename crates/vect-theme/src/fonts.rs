@@ -555,6 +555,36 @@ mod tests {
         }
     }
 
+    /// UI-2: подпись баннера листинга (`vect-ui` `worker/banner.rs`) —
+    /// каждый знак есть в моноширинной цепочке после фонового догруза:
+    /// `┻┳══━ ∀` — во встроенном Noto Sans Mono, `︻ 一 シ` — в японском
+    /// CJK-ряду (`SysCjkJp`: Yu Gothic, иначе MS Gothic; у MS Gothic нет
+    /// U+FE3B — его тогда даёт `SysCjkSc`, Microsoft YaHei). Шрифт не
+    /// вшивается: на хосте без CJK-рядов тест проверять нечего.
+    #[test]
+    fn the_listing_banner_signature_has_every_glyph_once_fallbacks_load() {
+        const SIGNATURE: &str =
+            "\u{FE3B}\u{253B}\u{2533}\u{2550}\u{2550}\u{2501}\u{4E00} Pl\u{2200}ton\u{30B7}";
+        let faces = load_system_fallbacks();
+        let loaded: Vec<&str> = faces.iter().map(|(n, _)| *n).collect();
+        if !loaded.iter().any(|n| n.starts_with("SysCjk")) {
+            return;
+        }
+        // По cmap граней цепочки: `Fonts::has_glyph` epaint ложно
+        // отрицательный для знаков грани, где лежит знак замены (Noto Mono).
+        use skrifa::MetadataProvider;
+        let mut chain = vec![FontData::from_static(NOTO_SANS_MONO)];
+        chain.extend(faces.iter().map(|(_, d)| d.clone()));
+        let covered = |c: char| {
+            chain.iter().any(|d| {
+                skrifa::FontRef::from_index(&d.font, d.index)
+                    .is_ok_and(|f| f.charmap().map(c).is_some())
+            })
+        };
+        let missing: Vec<char> = SIGNATURE.chars().filter(|&c| c != ' ' && !covered(c)).collect();
+        assert!(missing.is_empty(), "no face for {missing:?} (loaded: {loaded:?})");
+    }
+
     /// Валидатор и epaint — один и тот же skrifa (THM-1, версия в
     /// `Cargo.toml` закреплена за epaint); тест дополнительно проводит
     /// каждого принятого кандидата через настоящий layout epaint: отдельное

@@ -35,6 +35,9 @@ const HANG: Duration = Duration::from_secs(180);
 /// пару кадров, снимок не ловит полупрозрачный промежуток.
 const TICK: f64 = 0.25;
 
+/// Метка подписи баннера листинга (`worker/banner.rs`), сцена `banner`.
+const BANNER_MARK: &str = "Pl\u{2200}ton";
+
 /// Образы корпуса сцен: текущий (сохранён), с несохранённым индексом
 /// функций, ещё один сохранённый (под указателем в сцене `tabs`).
 const LUA: &str = "lua-x64-O2.exe";
@@ -43,6 +46,9 @@ const CALLS: &str = "calls-x64-Od.exe";
 
 /// Угол кадра сцены `tabs` (заголовок, вкладки, навигатор), px кадра.
 const TABS_STRIP: [u32; 2] = [800, 80];
+
+/// Вырез сцены `banner` вокруг подписи баннера листинга, px кадра.
+const BANNER_CROP: [u32; 2] = [560, 90];
 
 /// Сцены по порядку: имя файла и что делает.
 pub const SCENES: &[(&str, &str)] = &[
@@ -53,6 +59,11 @@ pub const SCENES: &[(&str, &str)] = &[
     ("diagnostics", "the Diagnostics window of the current tab"),
     ("recovery", "the listing recovery window with one draft"),
     ("tabs-menu", "right click on the second sample tab"),
+    ("splitter-hover", "the pointer over the Сегменты / Функции splitter"),
+    ("windows-menu", "the toolbar «Окна ▾» menu open"),
+    ("banner", "the listing banner signature, 2x"),
+    // Последней: кнопка остаётся нажатой, а размер колонки — в памяти egui.
+    ("splitter-drag", "the column splitter dragged 60 px to the right, button held"),
 ];
 
 /// Снять сцены `only` (пусто — все) в `out/<сцена>.png`; итог — пути
@@ -79,7 +90,8 @@ pub fn run(corpus: &Path, out: &Path, only: &[String]) -> Result<(Vec<PathBuf>, 
             stage.reset()?;
             stage.scene(name)?;
             let path = out.join(format!("{name}.png"));
-            stage.shoot(&path, (*name == "tabs").then_some(TABS_STRIP))?;
+            let crop = stage.crop.take();
+            stage.shoot(&path, crop)?;
             written.push(path);
         }
         stage.app.shutdown();
@@ -97,6 +109,9 @@ pub struct Stage {
     time: f64,
     /// Позиция указателя, пока сцена его держит (меню вкладки).
     pointer: Option<egui::Pos2>,
+    /// Вырез снимка сцены: левый верхний угол и размер, px кадра (снимок
+    /// увеличен вдвое); `None` — весь кадр.
+    crop: Option<([u32; 2], [u32; 2])>,
     /// Первый образ проекта (сохранён, текущий в сценах).
     lua: u64,
     /// Фигуры последнего кадра — найти, куда щёлкнуть.
@@ -141,6 +156,7 @@ impl Stage {
             gpu,
             time: 0.0,
             pointer: None,
+            crop: None,
             lua,
             last: Vec::new(),
             pending_free: Vec::new(),
@@ -163,6 +179,7 @@ impl Stage {
     /// Функциях — её точка входа.
     fn reset(&mut self) -> Result<()> {
         self.pointer = None;
+        self.crop = None;
         self.app.shots_close_windows();
         self.app.shots_clear_recovery();
         self.app.shots_activate(self.lua);
@@ -184,6 +201,7 @@ impl Stage {
                     bail!("the tab {CALLS:?} is not painted");
                 };
                 self.pointer = Some(at);
+                self.crop = Some(([0, 0], TABS_STRIP));
                 self.settle(vec![egui::Event::PointerMoved(at)])
             }
             "settings" => {
@@ -226,6 +244,63 @@ impl Stage {
                 let inside = at + egui::vec2(24.0, 14.0);
                 self.pointer = Some(inside);
                 self.settle(vec![egui::Event::PointerMoved(inside)])
+            }
+            "splitter-hover" => {
+                let Some(grip) = self.splitter_grip(false) else {
+                    bail!("the Сегменты / Функции splitter grip is not painted");
+                };
+                let at = grip - egui::vec2(120.0, 0.0);
+                self.pointer = Some(at);
+                self.settle(vec![egui::Event::PointerMoved(at)])
+            }
+            "splitter-drag" => {
+                let Some(grip) = self.splitter_grip(true) else {
+                    bail!("the column splitter grip is not painted");
+                };
+                let from = grip + egui::vec2(0.0, 80.0);
+                let to = from + egui::vec2(60.0, 0.0);
+                let press = egui::Event::PointerButton {
+                    pos: from,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                self.frame(vec![egui::Event::PointerMoved(from)]);
+                self.frame(vec![press]);
+                self.pointer = Some(to);
+                self.settle(vec![egui::Event::PointerMoved(to)])
+            }
+            "windows-menu" => {
+                let label = "Окна \u{25BE}";
+                let Some(at) = self.text_center(label) else {
+                    bail!("the chip {label:?} is not painted");
+                };
+                let click = |pressed| egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                self.pointer = Some(at);
+                self.frame(vec![egui::Event::PointerMoved(at)]);
+                self.frame(vec![click(true)]);
+                self.frame(vec![click(false)]);
+                // Указатель — на втором пункте, как у человека.
+                let inside = at + egui::vec2(30.0, 48.0);
+                self.pointer = Some(inside);
+                self.settle(vec![egui::Event::PointerMoved(inside)])
+            }
+            "banner" => {
+                let base = self.app.shots_base(self.lua);
+                self.app.listing_goto(base);
+                self.settle(vec![])?;
+                let Some(r) = self.text_rect(BANNER_MARK) else {
+                    bail!("the banner signature {BANNER_MARK:?} is not painted");
+                };
+                let x = (r.left() - 40.0).max(0.0) as u32;
+                let y = (r.top() - 30.0).max(0.0) as u32;
+                self.crop = Some(([x, y], BANNER_CROP));
+                Ok(())
             }
             other => bail!("unknown scene {other:?}"),
         }
@@ -293,16 +368,50 @@ impl Stage {
 
     /// Ещё один кадр — отрисовать и записать (`crop` — только левый
     /// верхний угол этого размера, увеличенный вдвое: разглядеть мелочи).
-    fn shoot(&mut self, path: &Path, crop: Option<[u32; 2]>) -> Result<()> {
+    fn shoot(&mut self, path: &Path, crop: Option<([u32; 2], [u32; 2])>) -> Result<()> {
         let f = self.frame(vec![]);
         let rgba = self.gpu.render(&self.ctx, f.shapes, f.pixels_per_point)?;
         match crop {
             None => gpu::write_png(path, SIZE, &rgba),
-            Some(c) => {
-                let (size, px) = gpu::crop_2x(SIZE, &rgba, c);
+            Some((at, c)) => {
+                let (size, px) = gpu::crop_2x(SIZE, &rgba, at, c);
                 gpu::write_png(path, size, &px)
             }
         }
+    }
+
+    /// Середина грипа сплиттера (три точки на его линии, `crate::shell::
+    /// grip_dots`) в последнем кадре: `vertical` — грип между колонкой и
+    /// контентом (точки столбиком), иначе между Сегментами и Функциями.
+    fn splitter_grip(&self, vertical: bool) -> Option<egui::Pos2> {
+        let dots: Vec<egui::Pos2> = self
+            .last
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c) => Some(c.center),
+                _ => None,
+            })
+            .collect();
+        dots.iter().copied().find(|d| {
+            let along = |o: &egui::Pos2| {
+                if vertical {
+                    o.x == d.x && (o.y - d.y).abs() == crate::shell::GRIP_STEP
+                } else {
+                    o.y == d.y && (o.x - d.x).abs() == crate::shell::GRIP_STEP
+                }
+            };
+            dots.iter().filter(|o| along(o)).count() == 2
+        })
+    }
+
+    /// Рамка первой надписи, содержащей `text`, в последнем кадре.
+    fn text_rect(&self, text: &str) -> Option<egui::Rect> {
+        self.last.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().contains(text) => {
+                Some(s.shape.visual_bounding_rect())
+            }
+            _ => None,
+        })
     }
 
     /// Центр надписи `text` в последнем кадре (верхняя из найденных).

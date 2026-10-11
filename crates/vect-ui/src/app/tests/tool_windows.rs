@@ -12,28 +12,17 @@ fn tool_strip_chips_sit_centred_in_the_strip_and_their_labels_in_the_chips() {
     let ctx = shell_ctx();
     let _ = tool_strip_geometry(&mut app, &ctx);
     let (strip, chips, inks) = tool_strip_geometry(&mut app, &ctx);
-    // 2 стрелки + 10 текстовых (LST-4: «Диагностики») + пауза, «Запустить
-    // автоанализ» (UIFIX-1: у `shell_app` он ещё не запускался), сохранить,
-    // перечитать, поиск.
-    assert_eq!(chips.len(), 17, "chips: {chips:?}");
+    // 2 стрелки + 7 текстовых (UI-2: Граф, C, Hex, Перекрёстки, Строки,
+    // Типы, «Окна ▾») + пауза, «Запустить автоанализ» (UIFIX-1: у
+    // `shell_app` он ещё не запускался), сохранить, перечитать, поиск.
+    assert_eq!(chips.len(), 14, "chips: {chips:?}");
     for chip in &chips {
         let (top, bottom) = (chip.top() - strip.top(), strip.bottom() - chip.bottom());
         assert!((top - bottom).abs() <= 0.5, "chip {chip:?} in {strip:?}: {top} vs {bottom}");
         assert!(top >= 2.0, "the chip has air above it: {top}");
     }
-    let labels = [
-        "Граф",
-        "C",
-        "Hex",
-        "Перекрёстки",
-        "Импорты",
-        "Экспорты",
-        "Локальные типы",
-        "Строки",
-        "Диагностики",
-        "Отладка",
-        "Запустить автоанализ",
-    ];
+    let labels =
+        ["Граф", "C", "Hex", "Перекрёстки", "Строки", "Типы", "Окна ▾", "Запустить автоанализ"];
     let mut seen = 0;
     for (text, ink) in &inks {
         let Some(chip) = chips.iter().find(|c| c.contains(ink.center())) else {
@@ -51,7 +40,7 @@ fn tool_strip_chips_sit_centred_in_the_strip_and_their_labels_in_the_chips() {
     for l in labels {
         assert!(inks.iter().any(|(t, _)| t == l), "{l:?} painted: {inks:?}");
     }
-    assert_eq!(seen, 17, "one label per chip: {inks:?}");
+    assert_eq!(seen, 14, "one label per chip: {inks:?}");
     // Одна базовая линия у всех подписей-текстов.
     let baselines: Vec<f32> = inks
         .iter()
@@ -86,6 +75,99 @@ fn the_strip_search_button_opens_the_search_window_like_ctrl_f() {
     assert!(app.search_open, "the magnifier opens the search window");
     assert_eq!(Locale::Ru.t(Key::SearchButtonTip), "Поиск (Ctrl+F)");
     assert_eq!(Locale::En.t(Key::SearchButtonTip), "Search (Ctrl+F)");
+}
+
+/// Щёлкнуть чип с подписью `label` полосы инструментов; итог — тексты
+/// последнего кадра (меню, если чип его открыл).
+fn click_strip_chip(app: &mut App, ctx: &egui::Context, label: &str) -> Vec<String> {
+    let (_, chips, inks) = tool_strip_geometry(app, ctx);
+    let ink = inks.iter().find(|(t, _)| t == label).map(|(_, r)| *r).expect("label painted");
+    let chip = *chips.iter().find(|c| c.contains(ink.center())).expect("in a chip");
+    let click = |pressed: bool| egui::Event::PointerButton {
+        pos: chip.center(),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut texts = Vec::new();
+    for events in [
+        vec![egui::Event::PointerMoved(chip.center())],
+        vec![click(true)],
+        vec![click(false)],
+        vec![],
+        vec![],
+    ] {
+        let input = egui::RawInput { events, ..screen_input() };
+        texts = painted_texts(&shapes_of(ctx.run_ui(input, |ui| app.paint_tools_strip(ui))));
+    }
+    texts
+}
+
+#[test]
+fn the_windows_menu_lists_the_rare_windows_with_their_hotkeys() {
+    // UI-2 (UI-TB): Импорты, Экспорты, Диагностики, Поиск, Консоль — в
+    // «Окна ▾», у каждого — клавиша; «Отладки» на вкладке PE нет (она
+    // только у минидампа); на самой полосе этих чипов больше нет.
+    let mut app = shell_app();
+    let ctx = shell_ctx();
+    let (_, _, strip) = tool_strip_geometry(&mut app, &ctx);
+    for gone in ["Импорты", "Экспорты", "Диагностики", "Отладка", "Локальные типы"]
+    {
+        assert!(!strip.iter().any(|(t, _)| t == gone), "{gone:?} left the strip");
+    }
+    let texts = click_strip_chip(&mut app, &ctx, "Окна ▾");
+    for (item, keys) in [
+        ("Импорты", "Ctrl+Shift+I"),
+        ("Экспорты", "Ctrl+Shift+E"),
+        ("Диагностики", "Ctrl+Shift+D"),
+        ("Поиск", "Ctrl+F"),
+        ("Консоль", "`"),
+    ] {
+        assert!(texts.iter().any(|t| t == item), "{item:?} in the menu: {texts:?}");
+        assert!(texts.iter().any(|t| t == keys), "{keys:?} in the menu: {texts:?}");
+    }
+    assert!(!texts.iter().any(|t| t == "Отладка"), "no Debug on a PE tab: {texts:?}");
+    assert!(!texts.iter().any(|t| t == "Ctrl+Shift+M"), "{texts:?}");
+}
+
+#[test]
+fn window_hotkeys_toggle_the_rare_windows_without_the_menu() {
+    use crate::app::windows_menu::WindowItem;
+    let mut app = shell_app();
+    let ctx = shell_ctx();
+    let press = |ks: egui::KeyboardShortcut| egui::Event::Key {
+        key: ks.logical_key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: ks.modifiers,
+    };
+    for (item, open) in [
+        (WindowItem::Imports, (|a: &App| a.imports_open) as fn(&App) -> bool),
+        (WindowItem::Exports, |a: &App| a.exports_open),
+    ] {
+        assert!(!open(&app));
+        let input = egui::RawInput { events: vec![press(item.shortcut())], ..screen_input() };
+        run_ui(&ctx, input, |ui| app.consume_tool_hotkeys(ui));
+        assert!(open(&app), "{item:?} opened by its key");
+    }
+    let input = egui::RawInput {
+        events: vec![press(WindowItem::Diagnostics.shortcut())],
+        ..screen_input()
+    };
+    run_ui(&ctx, input, |ui| app.consume_tool_hotkeys(ui));
+    assert!(app.diagnostics_window_open(crate::SCRATCH_IMAGE_ID));
+    // «Отладка» — только у минидампа: на PE её клавиша ничего не делает.
+    let input =
+        egui::RawInput { events: vec![press(WindowItem::Debug.shortcut())], ..screen_input() };
+    run_ui(&ctx, input, |ui| app.consume_tool_hotkeys(ui));
+    assert!(!app.debug_open);
+}
+
+#[test]
+fn local_types_are_now_types_in_both_languages() {
+    assert_eq!(Locale::Ru.t(Key::PaneTypes), "Типы");
+    assert_eq!(Locale::En.t(Key::PaneTypes), "Types");
 }
 
 #[test]
