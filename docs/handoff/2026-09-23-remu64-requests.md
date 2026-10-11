@@ -30,7 +30,7 @@
 | R8 | done (task R8) | в коде: `Cancel` во всех `_with`-дверях; без двери — `rebuild_imports_from_memory*`, `thread_stacks_all` (повтор ниже) |
 | R9 | in progress — T0, T1 merged; T2 pending review | ждём T3c–T5 для стадии CS (приоритет ниже) |
 | R10 | queued — order pending owner | **закрыть**: демангл один — `rdex::demangle` через фасад (R18); у VectRE своего нет (ниже) |
-| R11 | done (task R11) | в коде: ограда `rdex_facade_only`, пин `FACTS_VERSION == 20` (F20, 2026-10-09: блок 20 R30, additive — каталог отладки образа/модуля `rdex::pe_debug` (R30.1), его отказ с кодами PE0236–PE0243 и типизированные двери (R30-CODES), `objects::ObjectExtent` для `Census::object_at`, `Census: Send + Sync`, цена переписи; адаптировано в DBG-1 (2026-10-09): `vect_image::codeview` удалён, ключ PDB — двери rdex файла и памяти, отказы с кодом — в диагностике образа; поднят с локального `main` f8c1d7c1 до публикации; `refs/facts/published` = 0f6148d4 — версия 19; до того F19, 2026-10-09: блок 19 K2 + WOW64-CTX + MODSRC, additive — перепись объектов дампа `rdex::objects`, контекст потока нужной ширины, набор модулей дампа; потребители — CLS / окно куч и первый читатель контекстов и набора модулей, сейчас не адаптировано ничего; поднят с локального `main` 0d93a343 до публикации; `refs/facts/published` = eb905e80 — версия 18; до того F18 — блок 18 PEB-TEB64, additive; F17, 2026-10-02: блок 17 K1, additive — кучи захваченного процесса `rdex::dump_heap`; потребитель — запрос `vect_db::dump_heaps`, строки отказов в диагностике образа, MCP `heaps`; поднят с локального `main` 9d126cfd до публикации; `refs/facts/published` = 534af005 — версия 16; до того F16 — блок 16 P4, additive — запрос виртуальных вызовов, потребитель CLS; F15 — блок 15 R27, breaking; F14 — блок 14 R25, breaking; F13 — блок 13 DEMANGLE-SIG, F12 — блок 12 FUZZ-F1) |
+| R11 | done (task R11) | в коде: ограда `rdex_facade_only`, пин `FACTS_VERSION == 21` (F21, 2026-10-11: блок 21 K3 + R30.2, additive, опубликован — `origin/main` 99ff51ef; карта данных модуля `rdex::data_map` (три двери, потолки `limits::MAX_DATA_*`, коды PE0244–PE0262) — запрос `vect_db::module_data_types` (раз на модуль, проекция в memo), типизированные глобалы в листинге, MCP `data_map`, строки карты с кодом — в диагностике образа; R30.2 — `DebugPayload::NotRead`/`FileOnly` — строка диагностики на запись, ключ PDB — единственная `RSDS`; до того F20, 2026-10-09: блок 20 R30, additive — каталог отладки образа/модуля `rdex::pe_debug` (R30.1), его отказ с кодами PE0236–PE0243 и типизированные двери (R30-CODES), `objects::ObjectExtent` для `Census::object_at`, `Census: Send + Sync`, цена переписи; адаптировано в DBG-1 (2026-10-09): `vect_image::codeview` удалён, ключ PDB — двери rdex файла и памяти, отказы с кодом — в диагностике образа; поднят с локального `main` f8c1d7c1 до публикации; `refs/facts/published` = 0f6148d4 — версия 19; до того F19, 2026-10-09: блок 19 K2 + WOW64-CTX + MODSRC, additive — перепись объектов дампа `rdex::objects`, контекст потока нужной ширины, набор модулей дампа; потребители — CLS / окно куч и первый читатель контекстов и набора модулей, сейчас не адаптировано ничего; поднят с локального `main` 0d93a343 до публикации; `refs/facts/published` = eb905e80 — версия 18; до того F18 — блок 18 PEB-TEB64, additive; F17, 2026-10-02: блок 17 K1, additive — кучи захваченного процесса `rdex::dump_heap`; потребитель — запрос `vect_db::dump_heaps`, строки отказов в диагностике образа, MCP `heaps`; поднят с локального `main` 9d126cfd до публикации; `refs/facts/published` = 534af005 — версия 16; до того F16 — блок 16 P4, additive — запрос виртуальных вызовов, потребитель CLS; F15 — блок 15 R27, breaking; F14 — блок 14 R25, breaking; F13 — блок 13 DEMANGLE-SIG, F12 — блок 12 FUZZ-F1) |
 | R12 | answered (task DEPS) | — |
 | R13 | done, awaiting review (task R13, rounds 1–3) | в коде: EXT-1 `99c1783` — `disjoint_functions` удалён, `PE0068` в диагностике |
 | R14 | done (FACADE2/3) | в коде (п. 1–4, 6); п. 5 `ImageSource` не нужен — дамп различаем по `DumpMeta` |
@@ -1067,6 +1067,18 @@ FACTS 20; `vect_image::codeview` удалён. Ключ PDB PE-файла —
 VectRE возьмёт (1) без изменения своего правила: ключ — единственная
 `RSDS`; `NotRead` у записи — строка диагностики образа с её кодом, как
 отказ сегодня.
+
+**Статус (2026-10-11, F21): закрыто.** R30.2 пришёл в FACTS 21 (опубликован,
+99ff51ef) ровно как просили: (1) `DebugPayload::NotRead { size, refusal }` у
+записи, отказ каталога и записи — по-прежнему весь ответ; (3)
+`PeSymbolizer::debug_directory_refusal`; (4) `DebugPayload::FileOnly { size,
+file_offset }`. У VectRE (`vect_image::debug_dir`): ключ — единственная
+различная `RSDS` среди прочитанных записей (правило то же); `NotRead` —
+строка `debug directory[ of <модуль> at <база>]: <код>: …` (отказ rdex как
+есть), `FileOnly` — строка без кода уровня info. Тесты: отказ записи
+назван с кодом и номером, целая `RSDS` рядом с плохой записью POGO и рядом с
+`FileOnly` — ключ, незахваченная нагрузка модуля дампа — `Ok(None)` и
+`PE0243` с модулем и базой.
 
 ## R31–R35, повтор R16 — RX-INV, 2026-10-10
 
