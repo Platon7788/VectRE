@@ -44,9 +44,16 @@ pub(crate) fn copy_items(
 }
 
 /// Показать меню; `false` — закрыто (кликом мимо или выбором пункта).
-pub(crate) fn show(ui: &Ui, menu: &mut NameMenu, items: &[(&'static str, String)]) -> bool {
+/// `export` — таблица, которую пункт «Экспорт…» (UI-6) отдаст в файл.
+pub(crate) fn show(
+    ui: &Ui,
+    menu: &mut NameMenu,
+    items: &[(&'static str, String)],
+    export: Option<(crate::i18n::Locale, crate::export::Target)>,
+) -> bool {
     let set = std::mem::take(&mut menu.fresh).then_some(egui::SetOpenCommand::Bool(true));
     let mut copy = None;
+    let mut exported = false;
     let shown = egui::Popup::new(
         egui::Id::new(("vect_name_menu", menu.addr)),
         ui.ctx().clone(),
@@ -65,8 +72,12 @@ pub(crate) fn show(ui: &Ui, menu: &mut NameMenu, items: &[(&'static str, String)
                 copy = Some(text.clone());
             }
         }
+        if let Some((loc, target)) = export {
+            ui.separator();
+            exported = crate::export::ui::menu_item(ui, loc, target);
+        }
     });
-    let picked = copy.is_some();
+    let picked = copy.is_some() || exported;
     if let Some(text) = copy {
         ui.ctx().copy_text(text);
     }

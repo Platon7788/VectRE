@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use egui::{Color32, FontId, Ui};
+use egui::{FontId, Ui};
 
 use super::App;
 use crate::i18n::{Key, Locale};
@@ -84,7 +84,7 @@ fn paint_drop_overlay(ui: &Ui, locale: Locale, project_open: bool, hovered: &[eg
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ui.ctx(), |ui| {
-            ui.painter().rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(20, 24, 32, 160));
+            ui.painter().rect_filled(screen, 0.0, crate::theme::sem().scrim);
             let galley =
                 ui.painter().layout_no_wrap(hint.to_owned(), FontId::proportional(18.0), ink());
             let pos = screen.center() - galley.size() * 0.5;

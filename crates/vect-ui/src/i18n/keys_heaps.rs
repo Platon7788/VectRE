@@ -123,8 +123,12 @@ macro_rules! heap_keys {
     HeapsLifecycle => ("время жизни {l}", "lifecycle {l}"),
     HeapsCensusRun => ("Перепись объектов", "Object census"),
     HeapsCensusTip => (
-        "Перепись живых объектов C++ дампа (rdex K2): RTTI и карты функций всех модулей, стеки — десятки секунд на большом дампе. Объект блока тогда берётся из неё.",
-        "A census of the dump's live C++ objects (rdex K2): RTTI and function maps of every module, stacks — tens of seconds on a large dump. A block's object then comes from it.",
+        "Перепись живых объектов C++ всего дампа (rdex K2): RTTI и карты функций всех модулей, стеки нитей.
+Цена: ≈ 25–30 с на большом дампе (L2Reborn: ~20 тыс. объектов), один раз на вкладку; идёт в фоне, «Остановить» прерывает.
+Что даёт: объект блока — по переписи (ступень доказательства, точный класс, состояние, время жизни) вместо кандидата RTTI по vptr без доказательства.",
+        "A census of the whole dump's live C++ objects (rdex K2): RTTI and function maps of every module, thread stacks.
+Cost: ≈ 25–30 s on a large dump (L2Reborn: ~20k objects), once per tab; runs in the background, «Stop» interrupts it.
+What it gives: a block's object from the census (proof tier, exact class, state, lifecycle) instead of an unproven RTTI candidate by vptr.",
     ),
     HeapsCensusRunning => ("перепись… {secs} с", "census… {secs} s"),
     HeapsCensusReady => (

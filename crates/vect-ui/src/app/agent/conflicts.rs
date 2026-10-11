@@ -166,7 +166,7 @@ pub(crate) fn table(
                 view.version,
                 &cols,
                 &cfg,
-                &theme,
+                theme,
                 &mut view.table,
             )
         })

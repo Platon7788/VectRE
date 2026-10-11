@@ -398,5 +398,37 @@ pub(crate) fn show(
     action
 }
 
+/// UI-6: кадр экспорта таблицы строк — тот же порядок показа, те же строки
+/// и контекст ячеек, что у таблицы ([`crate::export::table_frame`]).
+/// Отметка — поколение порядка и счёт ссылок (пришёл новый — ячейки XREF
+/// другие). `None` — порядок ещё не посчитан.
+pub(crate) fn export_frame(
+    win: &mut StringsWindow,
+    xrefs: Option<&Arc<[u32]>>,
+    bits: u32,
+    loc: Locale,
+    what: &str,
+    plan: bool,
+    f: &mut dyn FnMut(&dyn crate::export::RowSource, u64),
+) -> Option<Option<crate::export::Plan>> {
+    let shown = win.shown.as_ref()?;
+    let (order, rows, generation) =
+        (Arc::clone(&shown.order), Arc::clone(&shown.key.rows), shown.generation);
+    let xrefs = xrefs.filter(|x| x.len() == rows.len());
+    let stamp = crate::export::stamp(&[generation, xrefs.map_or(0, |x| x.as_ptr() as u64)]);
+    let cx = table::StrCtx { rows: &rows, xrefs: xrefs.map(|x| &**x), bits, loc };
+    let cols = table::columns(loc, bits);
+    Some(crate::export::table_frame(
+        &mut win.table,
+        &order,
+        &cx,
+        generation,
+        &cols,
+        stamp,
+        what,
+        plan,
+        f,
+    ))
+}
 #[cfg(test)]
 mod tests;

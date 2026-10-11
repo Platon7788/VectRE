@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, CornerRadius, Frame, Margin, RichText, Sense};
-use vect_theme::Tokens;
+use vect_theme::Semantic;
 
 const TOAST_SECS: u64 = 5;
 const MAX_TOASTS: usize = 5;
@@ -141,6 +141,13 @@ impl ToastState {
         self.items.iter().map(|t| t.text.as_str()).collect()
     }
 
+    /// Подписи кнопок тостов (UI-5, UI-6) — для проверок.
+    #[cfg(test)]
+    #[must_use]
+    pub fn action_labels(&self) -> Vec<&str> {
+        self.items.iter().filter_map(|t| t.action.as_ref().map(|(l, _)| l.as_str())).collect()
+    }
+
     /// Тексты так, как их видит пользователь (со счётчиком «×N»).
     #[cfg(test)]
     #[must_use]
@@ -152,7 +159,7 @@ impl ToastState {
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,
-        tokens: &Tokens,
+        sem: &Semantic,
     ) -> Vec<crate::notice::NoticeAction> {
         let now = Instant::now();
         self.items.retain(|t| t.until > now);
@@ -170,13 +177,15 @@ impl ToastState {
             .show(ctx, |ui| {
                 ui.set_max_width(420.0);
                 for (i, toast) in self.items.iter().enumerate().rev() {
-                    let (fill, fg) = match toast.level {
-                        ToastLevel::Error => (tokens.danger.to_color32(), tokens.ink.to_color32()),
-                        // UI-3: на светлых заливках (warn, ok) — тёмный текст фона:
-                        // светлый `ink` на жёлтом не читался.
-                        ToastLevel::Warn => (tokens.warn.to_color32(), tokens.ground.to_color32()),
-                        ToastLevel::Info => (tokens.ok.to_color32(), tokens.ground.to_color32()),
+                    // UI-6: заливка — статус палитры, текст — контрастнейший
+                    // к ней токен палитры (AA, `Semantic::toasts`): прежний
+                    // светлый `ink` на `danger` давал 1,6:1.
+                    let tone = match toast.level {
+                        ToastLevel::Info => sem.toasts[0],
+                        ToastLevel::Warn => sem.toasts[1],
+                        ToastLevel::Error => sem.toasts[2],
                     };
+                    let (fill, fg) = (tone.fill, tone.ink);
                     let mut button = None;
                     let resp = Frame::new()
                         .fill(fill)

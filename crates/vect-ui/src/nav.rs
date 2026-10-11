@@ -362,7 +362,7 @@ fn nav_icon(
     // Keep the semantic hue at all times so the rail stays multicolored.
     // Selected/hover only grow the glyph and lift a little toward ink.
     let hue = item.icon_tint(tokens).to_color32();
-    let fg = lerp_color(hue, tokens.ink.to_color32(), boost * 0.35);
+    let fg = egui_mods_core::color::mix_toward(hue, tokens.ink.to_color32(), boost * 0.35);
 
     let painter = ui.painter_at(rect);
     painter.text(
@@ -398,28 +398,6 @@ fn collapsed_strip(ui: &mut Ui, tokens: &Tokens, state: &mut NavState, locale: L
         state.collapsed = false;
     }
     let _ = resp.on_hover_text(locale.t(Key::NavExpand));
-}
-
-/// Linear interpolation between two `Color32` values in the sRGB space.
-/// The rail's hover/select lift (semantic hue → a little `ink`) does
-/// not need perceptual (Oklab) accuracy — both endpoints are already
-/// bright on `chrome`, so channel-wise lerp reads fine.
-fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let ap = a.to_array();
-    let bp = b.to_array();
-    egui::Color32::from_rgba_unmultiplied(
-        lerp(ap[0], bp[0], t),
-        lerp(ap[1], bp[1], t),
-        lerp(ap[2], bp[2], t),
-        lerp(ap[3], bp[3], t),
-    )
-}
-
-fn lerp(a: u8, b: u8, t: f32) -> u8 {
-    let af = f32::from(a);
-    let bf = f32::from(b);
-    (af + (bf - af) * t).round().clamp(0.0, 255.0) as u8
 }
 
 #[cfg(test)]
@@ -473,13 +451,6 @@ mod tests {
         assert!(s.collapsed);
         s.collapsed = false;
         assert!(!s.collapsed);
-    }
-
-    #[test]
-    fn lerp_endpoints_match_and_midpoint_is_average() {
-        assert_eq!(lerp(0, 100, 0.0), 0);
-        assert_eq!(lerp(0, 100, 1.0), 100);
-        assert_eq!(lerp(0, 100, 0.5), 50);
     }
 
     #[test]

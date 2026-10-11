@@ -4908,3 +4908,71 @@ clippy-shipped, doc, doctests, deny — PASS; doc-private — FAIL (ссылки
 shots --batch …`). `../remu64` — 99ff51ef, FACTS 21 всю пачку. Просьбы:
 rdex R36 (`docs/handoff/2026-09-23-remu64-requests.md`), egui-custom-mods —
 раздел «UI-5» (2).
+
+## UI-6 — UIB-3: тема одним объектом, экспорт таблиц в файл (сделано 2026-10-11, ветка `stage-ui-6`, не влита)
+
+**Тема.** `crates/vect-ui/src/theme.rs`: `UiTheme` — токены пака
+(`vect_theme::Tokens`), смысловые цвета (`vect_theme::Semantic`), темы
+всех виджетов (`egui_theme_kit::WidgetThemes::from_palette` + правки
+VectRE в одной функции `widget_themes`: шапка таблиц на `well`, шрифт 12,
+`sticky_bg` листинга, текст графа, `seam` и `dot_dirty` вкладок). Объект
+строится раз на палитру (`install` при старте окна и снимков, `current()`
+— `&'static`, без пересборки мостов на кадре — было 14 мест). `vect-theme`:
+`Tokens::from_palette` / `palette()` (`NXT_DARK` — частный случай),
+`style` = `egui_theme::style_onto` + три правки (subpixel, отступ 6,
+подсказка 0,3 с) — состояния кнопок (наведение, нажатие) теперь из пака;
+`semantic.rs` — агенты (8 тонов), «упаковано», уровни журнала, рамка
+исключения, затемнение, сплиттер, тосты; каждый цвет поднят до порога на
+фонах пака (`readable_on`: текст 4,5:1, графика 3:1), тесты
+`semantic::tests`. В рабочем коде `vect-ui` нет ни цветовых литералов, ни
+`NXT_DARK` (тест-граница `theme/guard.rs`); свои lerp навигатора и
+титлбара — `mix_toward` mods-core.
+
+**Контраст (до → после).** Точка «не сохранено» на вкладке — акцент на
+акцентной заливке, 1,0:1 на активной и 1,9:1 на неактивной → `cta_ink`
+(4,7:1 на активной, выше — на неактивной) (22.2).
+Линия сплиттера в покое — `hair` 1,8:1 → 3:1, тише `ink_dim`. Выделение
+таблиц — акцент α42 → `selection_fill` пака (α70), то же у листинга и
+`Visuals`. Тег вкладки — `ok`/`muted` на тёмной подложке поверх акцента
+(3,8:1) → поднят до 4,5:1, тон сохранён. Тосты — `ink` на `danger` 1,6:1
+→ контрастнейший токен пака (тёмный). Рамка исключения «Отладки» —
+литерал → смесь `ground`/`danger` (`active_mix`), тексты AA на ней.
+
+**Экспорт.** `export.rs` + `export/{format,writer,imports,ui}.rs`,
+`app/export.rs`, `diagnostics_window/export.rs`, `*_window::export_frame`,
+`debug_pane::export_frame`. Снимок порядка показа (`TableState::view`) и
+отметки данных; на кадре App отдаёт задаче живой источник таблицы,
+задача формирует строки 6 мс, куски 256 КиБ — потоку записи через канал
+на 8 кусков; `.part` → имя. Смена данных / закрытая вкладка / «Отменить»
+/ ошибка записи — тост с причиной, файла нет. Карточка хода — через
+150 мс. Формат — по расширению (CSV с BOM / TSV без). Точки входа: кнопка
+окна (Строки, Диагностики, Кучи, Импорты, Экспорты, Отладка), пункт меню
+строки (Строки, Диагностики, Функции), кнопка тоста копии
+(`NoticeAction::ExportAll`). Диалог — `dialogs::spawn` (поток, без
+блокировки); ответ забирает только App, открывший его.
+
+**Замер.** Тест `export::tests::a_million_rows_stream_in_frame_budgets` (2 колонки, TSV, кадры по 16 мс): release — 10⁶ строк за 146 кадров, 2,36 с, худший кадр 6,05 мс (бюджет 6 мс + одна пачка из 64 строк); debug — 247 кадров, 4,0 с, худший 6,5 мс. Память — порядок (8 МБ на 10⁶ строк) и не больше 8 × 256 КиБ в канале.
+
+**Тесты (новые).** `vect-theme`: `semantic::tests` (пороги контраста всех
+смысловых цветов), `style::tests` (стиль = kit + три правки),
+`tokens::tests` (палитра туда-обратно). `vect-ui`: `theme::tests` (один
+объект, мосты, точка «не сохранено» на обеих заливках), `theme::guard`
+(нет литералов), `export::tests` (CSV/TSV, кавычки, формулы, порядок, BOM,
+смена данных, отмена, миллион строк кадрами), `export::imports::tests`,
+`diagnostics_window::export::tests`, `heaps_window::tests` (порядок
+блоков), `app::tests::export` (фильтр и сортировка Функций в файле, TSV,
+отмена диалога, смена данных, второй экспорт, кнопка тоста),
+`sample_tabs::tests` (тег AA, зелёный).
+
+**Снимки** (`cargo xtask shots --batch ui-6 main tabs splitters
+table-selection console strings-copy-truncated export-menu
+heaps-census-tip`, RTX 3060 DX12): `target/shots/ui-6/*.png`. Найдено
+снимками: подсказка egui не открывалась при `PointerMoved` каждый кадр
+(сцена шлёт один сдвиг); выделение «Строк» прошлой сцены переходило в
+следующую (`shots_close_windows` сбрасывает).
+
+**Проверки.** `cargo xtask check` (8 шагов: fmt, clippy, clippy-shipped, doc, doc-private, tests, doctests, deny) — PASS с первого прогона (tests: 2 396 тестов в 223 целях, 0 отказов). `cargo xtask gates gui_mirror_test` (release) — PASS, 5 тестов, 1 254 с.
+
+**Ресурсы.** `CARGO_BUILD_JOBS=6`, `TMP`/`TEMP` — `target/tmp`, скретч
+`E:/tmp/ui6` (удалён). `target` дорос до 48 ГБ — `cargo clean` в конце (чужих сборок в этом `target` не было; снимки `target/shots/ui-6` вынесены и возвращены). `../remu64` — FACTS 21 всю
+пачку. Просьбы egui-custom-mods — раздел «UI-6» (6).

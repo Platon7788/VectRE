@@ -4,6 +4,7 @@ mod annotations;
 mod autoanalyze;
 mod autoanalyze_strip;
 mod basics;
+mod export;
 mod functions_table;
 mod graph_refresh;
 mod heaps;

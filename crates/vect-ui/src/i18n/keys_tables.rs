@@ -3,10 +3,10 @@
 //! «Отладка». Продолжение таблицы `keys.rs` через `notice_keys!`: тот же
 //! формат `Имя => ("ru", "en")`.
 
-/// Дописать строки этой темы к таблице `$then!` вслед за `notice_keys!`.
+/// Дописать строки этой темы к таблице `$then!` вслед за `export_keys!`.
 macro_rules! table_keys {
     ($then:ident) => {
-        heap_keys! { $then,
+        export_keys! { $then,
         /// F21 → UI-4: подсказка строки глобала или структуры из карты данных.
         TypedKindGlobal => ("глобал", "global"),
         TypedKindStructure => ("структура", "structure"),

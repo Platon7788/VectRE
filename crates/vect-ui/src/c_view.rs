@@ -687,7 +687,7 @@ pub(crate) fn show(
         c_id(f.image_id),
         &src,
         &config(f.va_bits),
-        &crate::theme::listing_theme(),
+        crate::theme::listing_theme(),
         &keymap(),
         &mut pane.state,
     );

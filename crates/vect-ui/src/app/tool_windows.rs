@@ -442,14 +442,7 @@ impl App {
         // RUNTIME_FUNCTION; discovery присвоила ему имя, если PDB
         // содержал его. Пустой мап работает — debug_pane печатает
         // `sub_XXXX+off`, как WinDbg без символов.
-        let symbols: crate::debug_pane::SymbolIndex = match self.view.functions_of(image_id) {
-            Some(crate::view::LoadState::Ready(rows)) => rows
-                .iter()
-                .filter(|f| !f.name.is_empty())
-                .map(|f| (f.addr, f.shown(self.view.name_display()).to_owned()))
-                .collect(),
-            _ => Default::default(),
-        };
+        let symbols = debug_symbols(&self.view, image_id);
         let mut events = crate::debug_pane::DebugPaneEvents::default();
         let tables = self.tables.entry(image_id).or_default();
         tool_window(
@@ -461,7 +454,15 @@ impl App {
             locale,
         )
         .show(&ctx, |ui| {
-            events = crate::debug_pane::show(ui, locale, bits, meta, &symbols, &mut tables.debug);
+            events = crate::debug_pane::show(
+                ui,
+                image_id,
+                locale,
+                bits,
+                meta,
+                &symbols,
+                &mut tables.debug,
+            );
         });
         if events.copied_stacks {
             self.toasts.push_info(locale.t(Key::DebugStacksCopied).to_owned());
@@ -589,5 +590,22 @@ impl App {
             let _ = self.view.select_search_hit(&hit);
             self.listing_goto(hit.addr);
         }
+    }
+}
+
+/// Индекс `function_start → name` образа для окна «Отладка» (и его
+/// экспорта): имена discovery + PDB в режиме показа имён; пустой — окно
+/// печатает `sub_XXXX+off`, как WinDbg без символов.
+pub(super) fn debug_symbols(
+    view: &crate::view::ViewState,
+    image_id: u64,
+) -> crate::debug_pane::SymbolIndex {
+    match view.functions_of(image_id) {
+        Some(crate::view::LoadState::Ready(rows)) => rows
+            .iter()
+            .filter(|f| !f.name.is_empty())
+            .map(|f| (f.addr, f.shown(view.name_display()).to_owned()))
+            .collect(),
+        _ => Default::default(),
     }
 }

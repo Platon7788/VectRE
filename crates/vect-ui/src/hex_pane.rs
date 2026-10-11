@@ -278,7 +278,7 @@ pub(crate) fn show(
         src,
         &pane.regions,
         cfg,
-        &crate::theme::hex_theme(),
+        crate::theme::hex_theme(),
         &keymap(),
         &mut pane.state,
         names,

@@ -46,7 +46,9 @@ pub(super) fn body(
     win.sync_view(&rows, fr.xrefs, move || ctx.request_repaint());
     // Счёт — по порядку на экране (фон ещё считает новый — прежний).
     let shown_len = win.shown.as_ref().map_or(rows.len(), |s| s.order.len());
-    controls(ui, loc, win, &rows, shown_len);
+    let target =
+        crate::export::Target { image_id: fr.image_id, table: crate::export::Table::Strings };
+    controls(ui, loc, win, &rows, shown_len, target);
     if let Some(err) = win.error() {
         state_line(ui, &loc.t(Key::StringsRegexError).replace("{err}", err), danger());
     }
@@ -97,7 +99,7 @@ pub(super) fn body(
                 generation,
                 &cols,
                 &cfg,
-                &theme,
+                theme,
                 &mut win.table,
             )
         })
@@ -131,18 +133,27 @@ pub(super) fn body(
             action = Some(StringsAction::Xrefs(addr));
         }
     }
-    if let Some(a) = context_menu(ui, &cx, &order, &cols, win) {
+    if let Some(a) = context_menu(ui, &cx, &order, &cols, win, target) {
         action = Some(a);
     }
     action
 }
 
 /// Поле фильтра, переключатель regex, наименьшая длина, флажки видов.
-fn controls(ui: &mut Ui, loc: Locale, win: &mut StringsWindow, rows: &Arc<[StrRow]>, shown: usize) {
+fn controls(
+    ui: &mut Ui,
+    loc: Locale,
+    win: &mut StringsWindow,
+    rows: &Arc<[StrRow]>,
+    shown: usize,
+    target: crate::export::Target,
+) {
     let kinds = win.kinds_of(rows).to_vec();
     ui.horizontal(|ui| {
         // Правая часть — справа налево, поле фильтра забирает остаток.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // UI-6: вся таблица в файл — крайней справа.
+            crate::export::ui::button(ui, loc, target);
             for kind in kinds.iter().rev() {
                 let label = kind_label(*kind, loc);
                 let mut shown = !win.filter.hidden_kinds.contains(kind);
@@ -198,6 +209,7 @@ fn context_menu(
     order: &[StrIx],
     cols: &[ColumnDef],
     win: &mut StringsWindow,
+    target: crate::export::Target,
 ) -> Option<StringsAction> {
     let menu = win.menu.as_mut()?;
     let set = std::mem::take(&mut menu.fresh).then_some(egui::SetOpenCommand::Bool(true));
@@ -207,6 +219,7 @@ fn context_menu(
     let loc = cx.loc;
     let mut action = None;
     let mut copy_as: Option<CopyAs> = None;
+    let mut exported = false;
     let shown = egui::Popup::new(
         egui::Id::new(("vect_strings_menu", row)),
         ui.ctx().clone(),
@@ -244,11 +257,14 @@ fn context_menu(
                 }
             }
         });
+        // UI-6: вся таблица (фильтр, сортировка, видимые колонки) — в файл.
+        ui.separator();
+        exported = crate::export::ui::menu_item(ui, loc, target);
     });
     if let Some(what) = copy_as {
         copy(ui.ctx(), what, cx, order, &win.table, cols, win.copy_limits);
     }
-    if shown.is_none() || action.is_some() || copy_as.is_some() {
+    if shown.is_none() || action.is_some() || copy_as.is_some() || exported {
         win.menu = None;
     }
     action

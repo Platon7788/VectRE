@@ -441,7 +441,7 @@ pub(crate) fn paint_ida_nav_bar(
             egui::pos2(col_x(band.x0), inner.top()),
             egui::pos2(col_x(band.x1), inner.bottom()),
         );
-        painter.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(0xA0, 0x50, 0xE0, 0x38));
+        painter.rect_filled(r, 0.0, crate::theme::sem().packed_band);
     }
     for band in nav.map.bands() {
         let mut run_start = band.x0;
@@ -530,7 +530,7 @@ fn map_status_color(tokens: &Tokens, status: MapStatus, is_current: bool) -> egu
         // Packer / protector sections — magenta, the industry cue in
         // IDA and x64dbg for "not straight code" so an operator's eye
         // finds them at a glance without reading section names.
-        MapStatus::Packed => egui::Color32::from_rgb(0xA0, 0x50, 0xE0),
+        MapStatus::Packed => crate::theme::sem().packed,
         MapStatus::Empty => tokens.ground.to_color32(),
     };
     if is_current { tokens.hero_crest.to_color32() } else { base }
@@ -647,13 +647,7 @@ fn paint_busy_pipeline(
                 egui::vec2((cell.width() * fill_t).max(2.0), cell.height()),
             )
             .intersect(cell);
-            let mut color = tokens.hero_crest.to_color32();
-            color = egui::Color32::from_rgba_unmultiplied(
-                color.r(),
-                color.g(),
-                color.b(),
-                (220.0 * pulse) as u8,
-            );
+            let color = tokens.hero_crest.alpha((220.0 * pulse) as u8).to_color32();
             painter.rect_filled(fill, 1.0, color);
         } else {
             painter.rect_filled(cell, 1.0, tokens.hair.to_color32());

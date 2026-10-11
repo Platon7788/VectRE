@@ -60,18 +60,33 @@ fn catalog<'a, T>(
 }
 
 /// Поле фильтра над таблицей с общим счётом «N из M» внутри поля, когда
-/// фильтр задан (UI-4, [`crate::vtable::filter_bar_counted`]).
-fn catalog_filter(ui: &mut Ui, loc: Locale, filter: &mut String, shown: usize, total: usize) {
+/// фильтр задан (UI-4, [`crate::vtable::filter_bar_counted`]); справа —
+/// «Экспорт…» таблицы `export` (UI-6).
+fn catalog_filter(
+    ui: &mut Ui,
+    loc: Locale,
+    filter: &mut String,
+    shown: usize,
+    total: usize,
+    export: Option<crate::export::Target>,
+) {
     let active = !filter.trim().is_empty();
-    crate::vtable::filter_bar_counted(
-        ui,
-        loc,
-        loc.t(Key::TableFilterHint),
-        filter,
-        active,
-        shown,
-        total,
-    );
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(target) = export {
+                crate::export::ui::button(ui, loc, target);
+            }
+            crate::vtable::filter_bar_counted(
+                ui,
+                loc,
+                loc.t(Key::TableFilterHint),
+                filter,
+                active,
+                shown,
+                total,
+            );
+        });
+    });
 }
 
 /// Строка, по которой кликнули, нажали Enter или дважды кликнули.
@@ -107,7 +122,8 @@ pub(crate) fn imports_pane(
         tables.imports_tree.state.set_sort(tables.imports.sort());
     }
     tables.imports_tree.ensure(rows, version, &needle, tables.imports.sort(), cx.bits, loc);
-    catalog_filter(ui, loc, filter, tables.imports_tree.shown(), rows.len());
+    let export = crate::export::Target { image_id: id, table: crate::export::Table::Imports };
+    catalog_filter(ui, loc, filter, tables.imports_tree.shown(), rows.len(), Some(export));
     if tables.imports_tree.arena.is_empty() {
         state_line(ui, loc.t(Key::StateEmpty), muted());
         return None;
@@ -121,7 +137,7 @@ pub(crate) fn imports_pane(
         &mut tables.imports_tree.arena,
         &cols,
         &cfg,
-        &theme,
+        theme,
         &mut tables.imports_tree.state,
     );
     crate::notice::tree_events(ui.ctx(), crate::notice::Surface::Imports, &events);
@@ -161,6 +177,8 @@ struct FilteredTable<'a, R, C> {
     state: &'a mut TableState,
     /// UI-3: место для уведомлений об отказах таблицы.
     surface: crate::notice::Surface,
+    /// UI-6: таблица для «Экспорт…» (`None` — без кнопки).
+    export: Option<crate::export::Target>,
 }
 
 impl<R: TableRowCtx<C>, C> FilteredTable<'_, R, C> {
@@ -174,7 +192,7 @@ impl<R: TableRowCtx<C>, C> FilteredTable<'_, R, C> {
         let needle = normalize_filter(filter);
         self.state.set_filter(&needle);
         let shown = self.state.filtered_len_with(self.rows, self.ctx, self.version, self.cols);
-        catalog_filter(ui, loc, filter, shown, self.rows.len());
+        catalog_filter(ui, loc, filter, shown, self.rows.len(), self.export);
         if shown == 0 {
             state_line(ui, loc.t(Key::StateEmpty), muted());
             return None;
@@ -189,7 +207,7 @@ impl<R: TableRowCtx<C>, C> FilteredTable<'_, R, C> {
             self.version,
             self.cols,
             &cfg,
-            &theme,
+            theme,
             self.state,
         );
         crate::notice::table_events(ui.ctx(), self.surface, &events);
@@ -222,6 +240,7 @@ pub(crate) fn exports_pane(
         cols: &cols,
         state: &mut tables.exports,
         surface: crate::notice::Surface::Exports,
+        export: Some(crate::export::Target { image_id: id, table: crate::export::Table::Exports }),
     }
     .show(ui, loc, filter)?;
     export_row_activated(rows, &events)
@@ -290,6 +309,7 @@ pub(crate) fn types_pane(
                     cols: &cols,
                     state: &mut tables.types,
                     surface: crate::notice::Surface::Types,
+                    export: None,
                 }
                 .show(ui, loc, filter);
             },

@@ -189,7 +189,7 @@ fn chip_fg(tone: ChipTone, enabled: bool) -> Color32 {
     }
     match tone {
         ChipTone::Plain => ink_dim(),
-        ChipTone::On => Color32::WHITE,
+        ChipTone::On => crate::theme::cta_ink(),
         ChipTone::Success => ok(),
         ChipTone::Warning => warn(),
     }
@@ -231,7 +231,8 @@ fn chip_box(
 /// базовая линия, выносные элементы и диакритика в расчёт не входят.
 /// Округлено до пикселя, как сам тесселятор округляет позицию текста.
 pub(crate) fn cap_centered_top(ui: &Ui, font: &egui::FontId, center_y: f32) -> f32 {
-    let reference = ui.painter().layout_no_wrap("H".to_owned(), font.clone(), Color32::WHITE);
+    // Цвет не рисуется — галея только меряет.
+    let reference = ui.painter().layout_no_wrap("H".to_owned(), font.clone(), Color32::PLACEHOLDER);
     // Чернила `H` в координатах галеи: квад глифа тесселятора.
     let ink_center = reference
         .rows

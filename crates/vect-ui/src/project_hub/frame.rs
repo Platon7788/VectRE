@@ -110,7 +110,7 @@ pub(crate) fn show(
                         &rules,
                         &cols,
                         &cfg,
-                        &theme,
+                        theme,
                         &mut state.tree,
                     )
                 });
@@ -152,7 +152,7 @@ pub(crate) fn show(
                         state.rows_version,
                         &cols,
                         &cfg,
-                        &theme,
+                        theme,
                         &mut state.free_state,
                     )
                 });

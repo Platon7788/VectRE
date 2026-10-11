@@ -88,27 +88,44 @@ impl TabItem for SampleTabItem {
         }
     }
 
-    /// Тип образа — мягкий тег (T5): полупрозрачная тёмная пилюля, текст —
-    /// зелёный (`ok` палитры) на активной вкладке и muted на прочих.
+    /// Тип образа — мягкий тег (T5): подложка тега моста вкладок
+    /// (`TabTheme::tag_fill`), текст — зелёный (`ok` палитры) на активной
+    /// вкладке и `muted` на прочих. Цвет текста поднимается до AA на теге
+    /// поверх заливки вкладки ([`tag_ink`]): акцент на затемнённом акценте
+    /// активной вкладки не читался (UI-6).
     fn badge(&self) -> Option<Badge> {
+        let fill = crate::theme::tab_theme().tag_fill;
         // MCP-1: агенты что-то предложили или сделали — счёт цветом акцента.
         if self.agents > 0 {
             let text = format!("{} \u{25C6}{}", kind_tag(self.kind), self.agents);
-            return Some(Badge::styled(
-                text,
-                Color32::from_black_alpha(80),
-                crate::theme::accent(),
-            ));
+            return Some(Badge::styled(text, fill, tag_ink(crate::theme::accent())));
         }
         let text = if self.active { crate::theme::ok() } else { crate::theme::muted() };
-        Some(Badge::styled(kind_tag(self.kind), Color32::from_black_alpha(80), text))
+        Some(Badge::styled(kind_tag(self.kind), fill, tag_ink(text)))
     }
 
     fn text_color(&self) -> Option<[u8; 3]> {
         // Не unlocked (`analysis_unlocked` в App) — образ ждёт «Открыть»
-        // подтверждения, показываем его серым.
-        if self.unlocked { None } else { Some([0x88, 0x88, 0x88]) }
+        // подтверждения, показываем его приглушённым (`muted` палитры).
+        if self.unlocked {
+            None
+        } else {
+            let [r, g, b, _] = crate::theme::muted().to_array();
+            Some([r, g, b])
+        }
     }
+}
+
+/// Текст тега: `preferred`, поднятый до AA на теге поверх заливки и
+/// активной (акцент), и неактивной (приглушённый акцент) вкладки — тон
+/// остаётся (`vect_theme::lift`).
+fn tag_ink(preferred: Color32) -> Color32 {
+    use egui_mods_core::color::{AA_TEXT, blend_opaque, mix_toward};
+    let theme = crate::theme::tab_theme();
+    let active = crate::theme::accent();
+    let inactive = mix_toward(active, Color32::BLACK, theme.inactive_darken);
+    let under = [blend_opaque(active, theme.tag_fill), blend_opaque(inactive, theme.tag_fill)];
+    vect_theme::lift(preferred, &under, AA_TEXT)
 }
 
 /// События полосы, которые App разбирает после [`SampleTabs::render`], в

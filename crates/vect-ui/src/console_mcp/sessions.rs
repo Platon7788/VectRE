@@ -309,7 +309,7 @@ fn table(ui: &mut Ui, view: &mut SessionsView, loc: Locale) {
                 view.version,
                 &cols,
                 &cfg,
-                &theme,
+                theme,
                 &mut view.table,
             )
         })

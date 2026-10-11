@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use egui::{Align2, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use egui::{Align2, CornerRadius, Frame, Margin, RichText, Stroke};
 use vect_project::origin::{agent, label};
 use vect_theme::Tokens;
 
@@ -261,7 +261,9 @@ impl App {
                                     .t(Key::AgentsPanelCalls)
                                     .replace("{n}", &a.calls.to_string())
                                     .replace("{ago}", &crate::console_mcp::sessions::ago(a.last));
-                                ui.label(RichText::new(calls).size(11.0).color(Color32::GRAY));
+                                ui.label(
+                                    RichText::new(calls).size(11.0).color(crate::theme::muted()),
+                                );
                                 if ui.small_button(loc.t(Key::AgentUndoAll)).clicked() {
                                     out.push(LaneAction::Undo(origin.clone()));
                                 }

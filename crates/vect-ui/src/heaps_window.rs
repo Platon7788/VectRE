@@ -373,5 +373,35 @@ pub(crate) fn show(
     actions
 }
 
+/// UI-6: кадр экспорта таблицы блоков выбранной кучи — тот же порядок
+/// показа (фильтр, сортировка), те же ячейки, что у таблицы. Отметка —
+/// поколение порядка. `None` — порядок ещё не посчитан.
+pub(crate) fn export_frame(
+    win: &mut HeapsWindow,
+    bits: u32,
+    loc: Locale,
+    what: &str,
+    plan: bool,
+    f: &mut dyn FnMut(&dyn crate::export::RowSource, u64),
+) -> Option<Option<crate::export::Plan>> {
+    let shown = win.shown.as_ref()?;
+    let (order, heaps, hi, generation) =
+        (Arc::clone(&shown.order), Arc::clone(&shown.key.heaps), shown.key.heap, shown.generation);
+    let heap = heaps.heaps.get(hi as usize)?;
+    let cx = blocks::BlockCtx { heap, bits, loc };
+    let cols = blocks::columns(loc, bits);
+    let stamp = crate::export::stamp(&[generation, u64::from(hi)]);
+    Some(crate::export::table_frame(
+        &mut win.table,
+        &order,
+        &cx,
+        generation,
+        &cols,
+        stamp,
+        what,
+        plan,
+        f,
+    ))
+}
 #[cfg(test)]
 mod tests;

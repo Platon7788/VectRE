@@ -407,7 +407,7 @@ impl Profiling {
                     live.set_retention(HISTORY);
                     let mut panel = ProfPanel::new(egui::Id::new(PANEL_ID))
                         .with_live(live)
-                        .with_theme(crate::theme::prof_theme());
+                        .with_theme(crate::theme::prof_theme().clone());
                     // После `with_live` (он ставит безымянный живой источник):
                     // своя подпись, та же сессия до конца процесса.
                     panel.workspace.set_source(source(&self.host));

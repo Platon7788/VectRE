@@ -514,7 +514,7 @@ pub(crate) fn body(
         entry.version,
         &cols,
         &cfg,
-        &theme,
+        theme,
         &mut entry.table,
     );
     crate::notice::table_events(ui.ctx(), crate::notice::Surface::Search, &events);

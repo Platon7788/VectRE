@@ -8,7 +8,7 @@
 //! путь диалогом, запись и чтение — в фоне (`ProfPanel::save_to` /
 //! `export_chrome_trace` / `load_baseline`).
 
-use egui::{Color32, RichText};
+use egui::RichText;
 use egui_material_icons::icons::ICON_MONITORING;
 use egui_prof::{IoOp, ProfEvents, ProfStrings};
 
@@ -98,8 +98,7 @@ impl Profiling {
             }
             if let Some((text, ok)) = &self.status {
                 ui.separator();
-                let color =
-                    if *ok { crate::theme::ink_dim() } else { Color32::from_rgb(0xE0, 0x6C, 0x6C) };
+                let color = if *ok { crate::theme::ink_dim() } else { crate::theme::danger() };
                 ui.label(RichText::new(text).small().color(color));
             }
         });

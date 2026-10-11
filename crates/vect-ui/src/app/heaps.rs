@@ -263,6 +263,7 @@ impl App {
                     self.tables.entry(image_id).or_default().heaps.focus = Some(addr);
                 }
             }
+            NoticeAction::ExportAll(target) => self.export.asked.push(target),
         }
     }
 

@@ -19,6 +19,8 @@
 //! раз на ключ `(группы, фильтр, сортировка, раскрытые)`.
 
 mod body;
+mod export;
+pub(crate) use export::export_frame;
 mod regions;
 mod table;
 

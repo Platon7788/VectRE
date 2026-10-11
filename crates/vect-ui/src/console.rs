@@ -304,40 +304,28 @@ fn write_short_target(target: &str, out: &mut String) {
     }
 }
 
-/// Palette for the level cell: `fg` is a bright accent (readable), `bg` is a
-/// low-alpha tint that lets the row's normal background show through. Same
-/// hues as the pre-A14 hand-painted badge.
+/// Цвета плашки уровня: `fg` — текст (AA на подложке), `bg` — полупрозрачная
+/// подложка поверх фона строки. Смысловые цвета темы
+/// (`vect_theme::Semantic::levels`): тон уровня из палитры пака — `muted`,
+/// акцент, `warn`, `danger`.
 pub(crate) fn level_palette(level: LogLevel) -> (egui::Color32, egui::Color32) {
-    use egui::Color32;
-    match level {
-        LogLevel::Trace => {
-            (Color32::from_gray(0xa0), Color32::from_rgba_unmultiplied(0x50, 0x50, 0x50, 0x28))
-        }
-        LogLevel::Debug => {
-            (Color32::from_gray(0xb8), Color32::from_rgba_unmultiplied(0x40, 0x60, 0x80, 0x35))
-        }
-        LogLevel::Info => (
-            Color32::from_rgb(0xd0, 0xe4, 0xff),
-            Color32::from_rgba_unmultiplied(0x2c, 0x60, 0xa0, 0x50),
-        ),
-        LogLevel::Warn => (
-            Color32::from_rgb(0xff, 0xe6, 0xb0),
-            Color32::from_rgba_unmultiplied(0xa0, 0x70, 0x1c, 0x60),
-        ),
-        LogLevel::Error => (
-            Color32::from_rgb(0xff, 0xd0, 0xd0),
-            Color32::from_rgba_unmultiplied(0xa0, 0x30, 0x30, 0x70),
-        ),
-    }
+    let l = level_colors(level);
+    (l.badge_fg, l.badge_bg)
 }
 
-fn level_message_color(level: LogLevel, tokens: &Tokens) -> egui::Color32 {
-    match level {
-        LogLevel::Trace | LogLevel::Debug => tokens.ink_dim.to_color32(),
-        LogLevel::Info => tokens.ink.to_color32(),
-        LogLevel::Warn => egui::Color32::from_rgb(0xff, 0xd4, 0x80),
-        LogLevel::Error => egui::Color32::from_rgb(0xff, 0xa0, 0xa0),
-    }
+fn level_colors(level: LogLevel) -> vect_theme::LevelColors {
+    let i = match level {
+        LogLevel::Trace => 0,
+        LogLevel::Debug => 1,
+        LogLevel::Info => 2,
+        LogLevel::Warn => 3,
+        LogLevel::Error => 4,
+    };
+    crate::theme::sem().levels[i]
+}
+
+fn level_message_color(level: LogLevel) -> egui::Color32 {
+    level_colors(level).message
 }
 
 fn level_tag(level: LogLevel) -> &'static str {
@@ -442,7 +430,7 @@ pub(crate) fn show(
             .filter_map(|&i| state.cached.get(i as usize))
             .map(|arc| LogTableRow {
                 entry: Arc::clone(arc),
-                pal: RowPalette { message: level_message_color(arc.level, tokens), ..base },
+                pal: RowPalette { message: level_message_color(arc.level), ..base },
             })
             .collect();
         state.rows_version = Some(state.filtered_version);
@@ -486,7 +474,7 @@ pub(crate) fn show(
         state.filtered_version,
         &cols,
         &cfg,
-        &theme,
+        theme,
         &mut state.table,
     );
     crate::notice::table_events(ui.ctx(), crate::notice::Surface::Console, &events);

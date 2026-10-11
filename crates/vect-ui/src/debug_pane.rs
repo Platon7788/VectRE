@@ -28,7 +28,7 @@ use vect_image::{DumpMeta, HiddenEvidence, HiddenModuleInfo, LdrList};
 
 use crate::i18n::{Key, Locale};
 use crate::shell::format_va;
-use crate::theme::{danger, ink, muted};
+use crate::theme::{danger, muted};
 use tables::{DbgCtx, Ix, Section};
 
 const HEADER_SIZE: f32 = 12.5;
@@ -74,8 +74,49 @@ impl DebugTables {
     }
 }
 
+/// UI-6: экспортируемые разделы окна — таблицы (нити — дерево, его нет).
+pub(crate) fn export_section(slot: u8) -> Option<Key> {
+    let s = Section::ALL.get(usize::from(slot)).copied()?;
+    (s != Section::Threads).then(|| s.title())
+}
+
+/// Раздел-таблица на экране (`None` — нити или ещё не выбран).
+pub(crate) fn current_export_slot(st: &DebugTables) -> Option<u8> {
+    let s = st.section?;
+    (s != Section::Threads).then(|| u8::try_from(s.slot()).unwrap_or(0))
+}
+
+/// UI-6: кадр экспорта раздела-таблицы `slot` окна «Отладка» — тот же
+/// фильтр, сортировка и ячейки, что у таблицы. Данные дампа неизменны,
+/// отметка — число строк раздела.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_frame(
+    st: &mut DebugTables,
+    slot: u8,
+    meta: &DumpMeta,
+    symbols: &SymbolIndex,
+    bits: u32,
+    loc: Locale,
+    what: &str,
+    plan: bool,
+    f: &mut dyn FnMut(&dyn crate::export::RowSource, u64),
+) -> Option<Option<crate::export::Plan>> {
+    let section =
+        Section::ALL.get(usize::from(slot)).copied().filter(|s| *s != Section::Threads)?;
+    let total = section.len(meta);
+    if st.idx.len() < total {
+        st.idx = (0..total as u32).map(Ix).collect();
+    }
+    let cx = DbgCtx { meta, section, bits, loc, symbols };
+    let cols = tables::columns(section, loc);
+    let table = &mut st.tables[section.slot()];
+    let rows = &st.idx[..total];
+    Some(crate::export::table_frame(table, rows, &cx, 0, &cols, total as u64, what, plan, f))
+}
+
 pub(crate) fn show(
     ui: &mut Ui,
+    image_id: u64,
     loc: Locale,
     bits: u32,
     meta: &DumpMeta,
@@ -94,6 +135,13 @@ pub(crate) fn show(
         for s in Section::ALL {
             let label = format!("{} · {}", loc.t(s.title()), s.len(meta));
             ui.selectable_value(&mut chosen, s, label);
+        }
+        // UI-6: раздел-таблица целиком — в файл (у нитей дерево, его нет).
+        if let Some(slot) = (section != Section::Threads && section.len(meta) > 0)
+            .then(|| u8::try_from(section.slot()).unwrap_or(0))
+        {
+            let table = crate::export::Table::Debug(slot);
+            crate::export::ui::button(ui, loc, crate::export::Target { image_id, table });
         }
         if section == Section::Threads
             && !meta.call_stacks.is_empty()
@@ -158,7 +206,7 @@ fn table_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables, total: usize) 
         0,
         &cols,
         &cfg,
-        &theme,
+        theme,
         table,
     );
     crate::notice::table_events(ui.ctx(), crate::notice::Surface::Debug, &events);
@@ -201,7 +249,7 @@ fn threads_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables) -> Option<u6
         cx,
         &cols,
         &cfg,
-        &theme,
+        theme,
         &mut tree.state,
     );
     crate::notice::tree_events(ui.ctx(), crate::notice::Surface::Debug, &events);
@@ -225,6 +273,7 @@ fn crash_summary_banner(
         return;
     };
     let code = crate::worker::exception_code_label(summary.record.code);
+    let sem = crate::theme::sem();
     let where_str = crash_location(summary, symbols);
     let thread_name = meta
         .thread_names
@@ -233,7 +282,7 @@ fn crash_summary_banner(
         .map(|(_, n)| format!(" \"{n}\""))
         .unwrap_or_default();
     egui::Frame::new()
-        .fill(egui::Color32::from_rgba_premultiplied(0x50, 0x18, 0x18, 0xB0))
+        .fill(sem.exception_fill)
         .stroke(egui::Stroke::new(1.0, danger()))
         .corner_radius(egui::CornerRadius::same(3))
         .inner_margin(egui::Margin::symmetric(10, 6))
@@ -243,11 +292,14 @@ fn crash_summary_banner(
                     RichText::new(loc.t(Key::DebugCrashedIn))
                         .strong()
                         .size(HEADER_SIZE)
-                        .color(danger()),
+                        .color(sem.exception_title),
                 );
                 let resp = ui.add(
                     egui::Label::new(
-                        RichText::new(&where_str).monospace().size(HEADER_SIZE).color(ink()),
+                        RichText::new(&where_str)
+                            .monospace()
+                            .size(HEADER_SIZE)
+                            .color(sem.exception_ink),
                     )
                     .sense(Sense::click()),
                 );
@@ -264,7 +316,7 @@ fn crash_summary_banner(
                         code
                     ))
                     .size(BODY_SIZE)
-                    .color(muted()),
+                    .color(sem.exception_dim),
                 );
             });
         });

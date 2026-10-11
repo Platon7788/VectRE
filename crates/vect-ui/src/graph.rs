@@ -4,7 +4,7 @@
 //!
 //! `egui-graph` сам делает раскладку Sugiyama, ортогональный роутинг
 //! рёбер, LOD и кэш галлей — от нас данные и цвета. Тема виджета берётся
-//! из моста `egui_theme_kit::widgets::graph_theme(&palette)`, шрифты —
+//! из объекта темы (`crate::theme::graph_theme`, мост kit), шрифты —
 //! те же 12 mono, что у листинга и таблиц.
 //!
 //! Body узла CFG — строки листинга (`ListingInsn::line`, те же
@@ -15,31 +15,17 @@ use egui::Ui;
 use egui_graph::config::{
     Direction, EdgeStyle, GridStyle, InputConfig, InputPreset, LayoutConfig, LayoutKind,
 };
-use egui_graph::{
-    Body, EdgeKind, Graph, GraphConfig, GraphState, GraphTheme, NodeId, NodeKind, PulseConfig,
-};
+use egui_graph::{Body, EdgeKind, Graph, GraphConfig, GraphState, NodeId, NodeKind, PulseConfig};
 use egui_listing::CodeText;
 
 use crate::i18n::{Key, Locale};
-use crate::theme::{ink, ink_dim, muted};
+use crate::theme::{ink, muted};
 use crate::view::{CfgBlock, CfgEdge, CfgEdgeKind, FunctionSnapshot, ListingInsn, XrefRow};
 mod identity;
 pub(crate) mod menu;
 #[cfg(test)]
 mod reliability;
 pub(crate) use identity::refresh_identity;
-
-/// Тема графа: хром — из палитры Night Rider (мост kit), поверх — цвета
-/// для рёбер CFG (те же, что были у ручного `draw_cfg` — привычно).
-#[must_use]
-pub fn graph_theme() -> GraphTheme {
-    let mut t = egui_theme_kit::widgets::graph_theme(&egui_theme_kit::default_pack().palette);
-    // Стрелки CFG: True — зелёный (ok), False — красный (danger).
-    // Мост ставит `entry = ok`, `exit = danger` — используем те же для рёбер.
-    t.text = ink();
-    t.text_dim = ink_dim();
-    t
-}
 
 /// Пресет CFG-панели: IDA-like, но колесо сразу zoomит (пользователю не
 /// нужно ловить Ctrl), подписи T/F у ветвлений и миникарта включены
@@ -294,7 +280,7 @@ fn fill_body(body: &mut Body, insns: &[&ListingInsn], bits: u32) {
             continue;
         };
         scratch.clear();
-        scratch.push_listing_line(line, &theme, &cfg, &mut code);
+        scratch.push_listing_line(line, theme, &cfg, &mut code);
         let Some(bridged) = scratch.line_ref(0) else { continue };
         for sp in bridged.spans {
             lb.span(scratch.span_text(sp), sp.color, sp.font);
@@ -456,7 +442,7 @@ mod tests {
             assert_eq!(body.span_text(&l.spans[0]).trim_end(), va);
             assert_eq!(l.spans[0].color, muted());
             let line = mov_line(base);
-            let want = |t| egui_listing::token_color(&line, t, &theme, &cfg);
+            let want = |t| egui_listing::token_color(&line, t, theme, &cfg);
             assert_eq!(span("mov").color, want(egui_listing::TokenRef::Mnemonic));
             let rax = span("rax");
             assert_eq!(rax.color, want(egui_listing::TokenRef::Operand(0)));

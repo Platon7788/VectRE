@@ -117,7 +117,7 @@ impl App {
         // Capture the full window rect before any panel shrinks it, so
         // edge-resize hit zones span the whole window. A border-drag
         // takes priority over a titlebar action.
-        let tokens = &vect_theme::NXT_DARK;
+        let tokens = crate::theme::tokens();
         self.consume_file_drops(ui);
         let window_rect = ui.max_rect();
         let resize = chrome::show_resize(ui, window_rect, self.is_maximized);
@@ -198,8 +198,9 @@ impl App {
         drop(tool_windows);
         {
             let ctx = ui.ctx().clone();
+            self.export_frame(&ctx);
             self.deliver_notices(&ctx);
-            for action in self.toasts.show(&ctx, tokens) {
+            for action in self.toasts.show(&ctx, crate::theme::sem()) {
                 self.notice_action(action);
             }
             self.show_agent_lane(&ctx, tokens);
@@ -492,18 +493,19 @@ impl App {
     }
 
     fn nav_placeholder(&self, ui: &mut Ui, item: NavItem) {
-        egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(vect_theme::NXT_DARK.ground.to_color32()))
-            .show(ui, |ui| {
+        egui::CentralPanel::default().frame(Frame::NONE.fill(crate::theme::ground())).show(
+            ui,
+            |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(48.0);
                     ui.label(
                         RichText::new(item.label(self.locale()))
                             .size(16.0)
-                            .color(vect_theme::NXT_DARK.ink.to_color32()),
+                            .color(crate::theme::ink()),
                     );
                 });
-            });
+            },
+        );
     }
 
     fn status_line(&self) -> String {

@@ -19,6 +19,7 @@
 mod gpu;
 mod ui4;
 mod ui5;
+mod ui6;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -79,7 +80,11 @@ pub const SCENES: &[(&str, &str)] = &[
 /// `splitter-drag` — последней (кнопка остаётся нажатой).
 fn all_scenes() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
     let (last, head) = SCENES.split_last().expect("scenes");
-    head.iter().chain(ui4::SCENES).chain(ui5::SCENES).chain(std::iter::once(last))
+    head.iter()
+        .chain(ui4::SCENES)
+        .chain(ui5::SCENES)
+        .chain(ui6::SCENES)
+        .chain(std::iter::once(last))
 }
 
 /// Снять сцены `only` (пусто — все) в `out/<сцена>.png`; итог — пути
@@ -158,7 +163,7 @@ impl Stage {
         let gpu = gpu::Offscreen::new(SIZE)?;
         let ctx = egui::Context::default();
         vect_theme::install_fonts(&ctx);
-        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        crate::theme::install(&ctx, &crate::theme::startup_tokens());
         egui_material_icons::initialize(&ctx);
         // Шрифты-замены — тем же загрузчиком, что у окна, но дождавшись его:
         // у окна они приходят через кадр-другой, снимку нужны сразу.
@@ -409,7 +414,11 @@ impl Stage {
                 }
                 self.settle(vec![])
             }
-            other => match self.scene_ui4(other).or_else(|| self.scene_ui5(other)) {
+            other => match self
+                .scene_ui4(other)
+                .or_else(|| self.scene_ui5(other))
+                .or_else(|| self.scene_ui6(other))
+            {
                 Some(done) => done,
                 None => bail!("unknown scene {other:?}"),
             },

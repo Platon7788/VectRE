@@ -9,14 +9,14 @@
 //! она сама читает из стиля:
 //!
 //! - **линия в покое** — `widgets.noninteractive.bg_stroke` при
-//!   `show_separator_line(true)`: 1 px цвета `splitter` (тон `hair`);
+//!   `show_separator_line(true)`: 1 px цвета покоя (`hair`, поднятый до 3:1 — UI-6);
 //! - **наведение / перетаскивание** — `widgets.hovered.fg_stroke` /
 //!   `widgets.active.fg_stroke`: 2 px `splitter_hover` / `splitter_active`;
 //! - **зона захвата** — `interaction.resize_grab_radius_side`: половина
 //!   зазора по обе стороны ребра, на котором лежит линия.
 //!
 //! Цвета — то же правило, что у моста `egui_theme_kit::widgets::dock_theme`
-//! (сплиттеры egui-docking): `hair` → смесь `hair`/`accent` 50 % → `accent`.
+//! (сплиттеры egui-docking): покой → смесь покоя и `accent` 50 % → `accent`.
 //! Стиль ставится только на вызов панели и снимается сразу после, а
 //! содержимое панели рисуется исходным стилем ([`styled`]).
 //!
@@ -43,16 +43,15 @@ pub(crate) struct SplitterColors {
     pub active: Color32,
 }
 
-/// Цвета из палитры активного пака — правило `widgets::dock_theme` kit.
+/// Цвета из смысловых цветов темы (`vect_theme::Semantic::splitter`):
+/// покой — `hair`, поднятый до 3:1 на фонах пака (WCAG 1.4.11: линию
+/// видно, но она тише вторичного текста; чистый `hair` Night Rider давал
+/// 1,8:1 — «почти не видно», снимки UI-2), наведение — смесь покоя и
+/// акцента 50 %, перетаскивание — акцент (правило `widgets::dock_theme`).
 #[must_use]
 pub(crate) fn colors() -> SplitterColors {
-    let p = &egui_theme_kit::default_pack().palette;
-    let mid = p.hair.lerp(p.accent, 0.5);
-    SplitterColors {
-        rest: p.hair.to_color32(),
-        hover: Color32::from_rgb(mid.0, mid.1, mid.2),
-        active: p.accent.to_color32(),
-    }
+    let [rest, hover, active] = crate::theme::sem().splitter;
+    SplitterColors { rest, hover, active }
 }
 
 /// Поле панели со стороны ребра: блок кончается за `near` до линии.
@@ -108,7 +107,16 @@ mod tests {
     fn three_distinct_states_from_the_palette() {
         let c = colors();
         let p = &egui_theme_kit::default_pack().palette;
-        assert_eq!(c.rest, p.hair.to_color32());
+        // Покой — видимая, но тихая линия: 3:1 на ground, тише `ink_dim`.
+        let on_ground = egui_mods_core::color::contrast_ratio(c.rest, p.ground.to_color32());
+        assert!(on_ground >= egui_mods_core::color::AA_NON_TEXT, "rest {on_ground:.2}:1");
+        assert!(
+            on_ground
+                < egui_mods_core::color::contrast_ratio(
+                    p.ink_dim.to_color32(),
+                    p.ground.to_color32()
+                )
+        );
         assert_eq!(c.active, p.accent.to_color32());
         assert_ne!(c.rest, c.hover);
         assert_ne!(c.hover, c.active);
