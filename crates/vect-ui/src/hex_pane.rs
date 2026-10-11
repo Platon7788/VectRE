@@ -159,6 +159,8 @@ pub(crate) struct HexPane {
     /// Курсор листинга, пришедший с [`Self::pending`]: под него курсор hex не
     /// подводим — выделение диапазона остаётся.
     pub skip: Option<u64>,
+    /// UI-3: открытое контекстное меню (правый клик).
+    pub menu: Option<crate::hex_menu::HexMenu>,
 }
 
 impl HexPane {

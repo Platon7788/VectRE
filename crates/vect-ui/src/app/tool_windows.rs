@@ -1,9 +1,10 @@
-//! Окна инструментов: настройки, консоль, граф, C, hex, xrefs, отладка, каталоги, поиск.
+//! Окна инструментов: настройки, консоль, граф, C, hex, отладка, каталоги, поиск
+//! (перекрёстки — `xrefs_window.rs`).
 
 use egui::{RichText, Ui};
 use egui_material_icons::icons::{
-    ICON_ACCOUNT_TREE, ICON_ALT_ROUTE, ICON_CODE, ICON_DATA_OBJECT, ICON_DOWNLOAD, ICON_SEARCH,
-    ICON_SETTINGS, ICON_TAG, ICON_TERMINAL, ICON_UPLOAD,
+    ICON_ACCOUNT_TREE, ICON_CODE, ICON_DATA_OBJECT, ICON_DOWNLOAD, ICON_SEARCH, ICON_SETTINGS,
+    ICON_TAG, ICON_TERMINAL, ICON_UPLOAD,
 };
 
 use super::App;
@@ -11,10 +12,9 @@ use super::panes::cfg_graph_pane;
 use crate::i18n::Key;
 use crate::mcp_host::HostStatus;
 use crate::settings;
-use crate::theme::{danger, muted};
+use crate::theme::muted;
 use crate::tools::CatalogCtx;
 use crate::view::{FunctionRow, LoadState};
-use crate::vtable::GraphKey;
 use crate::windows::{WindowSpec, tool_window};
 
 // Геометрия инструментальных окон (`windows::tool_window`): где появляются
@@ -36,9 +36,6 @@ const HEX_WINDOW: WindowSpec =
 // диагностики): из них уходят, найдя нужное. Граф, C, hex, консоль и
 // отладка — рабочие окна рядом с листингом, их Esc не трогает; Esc
 // листинга в фокусе — его «назад» (крейт окна уступает `consume_key`).
-const XREFS_WINDOW: WindowSpec =
-    WindowSpec::sized([120.0, 100.0], [520.0, 360.0], [320.0, 220.0], [900.0, 700.0])
-        .escape_closes();
 /// Debug context: exception + threads + handles + unloaded modules.
 /// Пошире, чем xrefs — таблица handles часто широкая (type_name +
 /// object_name); сворачивается до заголовка, как граф и C.
@@ -196,12 +193,17 @@ impl App {
         // Состояние CFG-графа и его настройки — те же, что у панели
         // `Pane::Graph`: одна «камера» и один тулбар на образ, окно и
         // панель показывают один и тот же вид.
-        let (state, cfg_config, cache) = match self.view.current_tab() {
+        let (state, cfg_config, cache, extra) = match self.view.current_tab() {
             Some(id) => {
                 let t = self.tables.entry(id).or_default();
-                (Some(&mut t.cfg_graph), Some(&mut t.cfg_config), Some(&mut t.cfg_graph_cache))
+                (
+                    Some(&mut t.cfg_graph),
+                    Some(&mut t.cfg_config),
+                    Some(&mut t.cfg_graph_cache),
+                    Some(&mut t.cfg_extra),
+                )
             }
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
         tool_window(
             "vect_graph_v1",
@@ -221,6 +223,7 @@ impl App {
                 state,
                 cfg_config,
                 cache,
+                extra,
             );
         });
         if let Some(start) = click {
@@ -282,6 +285,8 @@ impl App {
     /// имени не своей функции — к ней; `X` — перекрёстки; `Ctrl+F` — поиск.
     pub(crate) fn on_c_frame(&mut self, image_id: u64, mut ev: egui_listing::ListingEvents) {
         self.consume_listing_recovery(image_id, super::listing_recovery::RecoveryPane::C, &mut ev);
+        // UI-3: отказы массовых действий — до разбора событий по полям.
+        let bulk = crate::notice::listing_notices(crate::notice::Surface::C, &ev);
         if let Some(index) = ev.clicked {
             let line = u32::try_from(index).unwrap_or(u32::MAX).saturating_add(1);
             if !self.view.click_import_in_c_line(line) {
@@ -304,6 +309,12 @@ impl App {
         }
         if ev.find_requested {
             self.search_open = true;
+        }
+        if ev.find_next_requested {
+            self.find_next(image_id);
+        }
+        for n in &bulk {
+            self.notify(n);
         }
     }
 
@@ -379,6 +390,7 @@ impl App {
         let Some(ev) = crate::hex_pane::show(ui, id, pane, &cfg, &names) else {
             return;
         };
+        self.after_hex(ui, id, &ev, &cfg);
         let clicked = ui.input(|i| i.pointer.any_click());
         let target = ev.navigated.or(ev.activated).or(ev.cursor_moved.filter(|_| clicked));
         if let Some(addr) = target {
@@ -399,130 +411,6 @@ impl App {
             .filter(|l| l.address == Some(addr))
             .map_or(1, |l| l.bytes.len() as u64);
         len.max(1)
-    }
-
-    /// Окно Перекрёстки: Flow-граф на `egui-graph`. Центр — текущая
-    /// функция, слева `xrefs_to` (кто её вызывает), справа `xrefs_from`
-    /// (кого вызывает она). Клик по любому узлу — переход к функции
-    /// (`select_function` + `focus_current_function`). Manual layout,
-    /// направление LeftRight — читается по стрелкам «слева→в центр→справа».
-    pub(super) fn show_xrefs(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
-        if !self.xrefs_open {
-            return;
-        }
-        let ctx = ui.ctx().clone();
-        let locale = self.locale();
-        let mut clicked_addr: Option<u64> = None;
-        // Состояние графа — на образ (как у CFG-панели).
-        let image_id = self.view.current_tab();
-        let current_row = self.view.current_row().cloned();
-        let names_version = image_id.map_or(0, |id| self.view.names_version(id));
-        tool_window(
-            "vect_xrefs_v1",
-            locale.t(Key::XrefsHeader),
-            ICON_ALT_ROUTE,
-            &mut self.xrefs_open,
-            XREFS_WINDOW,
-            locale,
-        )
-        .show(&ctx, |ui| match self.view.current_snapshot() {
-            None | Some(LoadState::Loading) => {
-                ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
-            }
-            Some(LoadState::Failed(err)) => {
-                ui.label(RichText::new(err).color(danger()));
-            }
-            Some(LoadState::Ready(snap)) => {
-                let Some(row) = current_row.as_ref() else {
-                    ui.label(RichText::new(locale.t(Key::StateEmpty)).color(muted()));
-                    return;
-                };
-                if snap.xrefs_from.is_empty() && snap.xrefs_to.is_empty() {
-                    ui.label(RichText::new(locale.t(Key::StateEmpty)).color(muted()));
-                    return;
-                }
-                let name = if row.name.is_empty() {
-                    format!("sub_{:X}", row.addr)
-                } else {
-                    row.shown(self.view.name_display()).to_owned()
-                };
-                let theme = crate::graph::graph_theme();
-                let (state, cfg, cache) = match image_id {
-                    Some(id) => {
-                        let t = self.tables.entry(id).or_default();
-                        (
-                            Some(&mut t.xref_graph),
-                            Some(&mut t.xref_config),
-                            Some(&mut t.xref_graph_cache),
-                        )
-                    }
-                    None => (None, None, None),
-                };
-                if let (Some(state), Some(cfg), Some(cache)) = (state, cfg, cache) {
-                    // Кэш flow-графа xrefs: пересобираем при смене функции
-                    // (и тогда `state.fit_all()`, как demo.rs при
-                    // регенерации графа) или имён — её собственного (строка)
-                    // и соседей (снимок, RV-H H3). Раньше `Graph::new()`
-                    // строился каждый кадр — вместе с `fit_on_change=true`
-                    // затирал зум пользователя мгновенно.
-                    let key = GraphKey::new(
-                        row.addr,
-                        (names_version, snap.names_version, snap.seq, &name),
-                    );
-                    if cache.as_ref().map(|(k, _)| *k) != Some(key) {
-                        let g = crate::graph::xref_flow_graph(
-                            &name,
-                            row.addr,
-                            &snap.xrefs_from,
-                            &snap.xrefs_to,
-                        );
-                        let same_function = cache.as_ref().is_some_and(|(k, _)| k.func == key.func);
-                        crate::graph::refresh_identity(
-                            cache.as_ref().map(|(_, g)| g),
-                            &g,
-                            state,
-                            same_function,
-                        );
-                        *cache = Some((key, g));
-                        if !same_function {
-                            state.fit_all();
-                        }
-                    }
-                    let g = &cache.as_ref().expect("cache set above").1;
-                    let out = crate::graph::toolbar_ui(ui, locale, cfg);
-                    crate::graph::apply_toolbar(out, state);
-                    let events = egui_graph::graph_view(
-                        ui,
-                        egui::Id::new(("xrefs", image_id.unwrap_or(0))),
-                        g,
-                        cfg,
-                        &theme,
-                        state,
-                    );
-                    if let Some(id) = events.clicked
-                        && let Some(node) = g.node(id)
-                    {
-                        clicked_addr = Some(node.payload);
-                    }
-                    if let Some(id) = events.activated
-                        && let Some(node) = g.node(id)
-                    {
-                        clicked_addr = Some(node.payload);
-                    }
-                }
-            }
-        });
-        if let Some(addr) = clicked_addr {
-            let rva =
-                self.view.current_image().map_or(addr, |img| crate::view::rva_of(addr, img.base));
-            if self.view.select_function(rva) {
-                self.focus_current_function();
-            } else {
-                // Функция не найдена (сторонний адрес) — просто перепрыгнем
-                // листингом.
-                self.listing_goto(addr);
-            }
-        }
     }
 
     /// Окно «Debug context» для минидампа: exception (клик по адресу

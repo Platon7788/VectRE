@@ -164,6 +164,8 @@ impl App {
             crate::app::listing_recovery::RecoveryPane::Listing,
             &mut ev,
         );
+        // UI-3: отказы массовых действий — до разбора событий по полям.
+        let bulk = crate::notice::listing_notices(crate::notice::Surface::Listing, &ev);
         // MCP-1: клик, клавиша навигации — переход человека (следование за
         // агентом снято); переход, который вызвал агент, — нет.
         let moved = ev.navigated.is_some() || ev.cursor_moved.is_some();
@@ -195,6 +197,13 @@ impl App {
         }
         if ev.find_requested {
             self.search_open = true;
+        }
+        // UI-3: F3 — следующая находка поиска; отказы массовых действий.
+        if ev.find_next_requested {
+            self.find_next(image_id);
+        }
+        for n in &bulk {
+            self.notify(n);
         }
         if let Some(addr) = ev.xrefs_shown {
             self.request_xrefs(image_id, addr);

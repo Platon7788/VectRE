@@ -750,6 +750,7 @@ mod agent;
 pub(crate) use agent::color_of;
 mod annotations;
 mod autoanalyze;
+mod context_menus;
 mod diagnostics;
 mod drop;
 mod hub;
@@ -759,6 +760,7 @@ pub(crate) mod listing_recovery;
 mod listing_xrefs;
 mod memory;
 mod messages;
+mod notices;
 mod panes;
 mod project_io;
 mod regions;
@@ -772,6 +774,7 @@ mod tool_windows;
 mod toolbar;
 mod warm;
 pub(crate) mod windows_menu;
+mod xrefs_window;
 
 #[cfg(all(test, windows))]
 mod cpu_cost;

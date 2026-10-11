@@ -302,6 +302,8 @@ pub struct ImageTables {
     /// убирает это ретригерение и делает зум/панораму стабильными между
     /// кадрами.
     pub cfg_graph_cache: Option<(GraphKey, egui_graph::Graph<u64>)>,
+    /// UI-3: меню и «раскладка упрощена» CFG вкладки.
+    pub(crate) cfg_extra: crate::graph::menu::GraphExtras,
     /// Flow xrefs: центр = функция, слева `to`, справа `from`. Своя у
     /// каждой вкладки — камера сохраняется до закрытия.
     pub xref_graph: egui_graph::GraphState,
@@ -312,6 +314,8 @@ pub struct ImageTables {
     /// версии имён — её собственного и снимка с именами соседей). См.
     /// комментарий у `cfg_graph_cache` — та же логика.
     pub xref_graph_cache: Option<(GraphKey, egui_graph::Graph<u64>)>,
+    /// UI-3: меню и «раскладка упрощена» перекрёстков вкладки.
+    pub(crate) xref_extra: crate::graph::menu::GraphExtras,
     /// Листинг образа (`egui-listing`): курсор, прокрутка, история,
     /// закладки, открытые панели — свои у каждой вкладки.
     pub listing: egui_listing::ListingState,
@@ -378,9 +382,11 @@ impl Default for ImageTables {
             cfg_graph: egui_graph::GraphState::default(),
             cfg_config: crate::graph::cfg_config(),
             cfg_graph_cache: None,
+            cfg_extra: Default::default(),
             xref_graph: egui_graph::GraphState::default(),
             xref_config: crate::graph::xref_config(),
             xref_graph_cache: None,
+            xref_extra: Default::default(),
             listing: egui_listing::ListingState::new(),
             synced_cursor: None,
             pending_goto: None,

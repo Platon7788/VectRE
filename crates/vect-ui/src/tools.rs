@@ -118,6 +118,7 @@ pub(crate) fn imports_pane(
         &theme,
         &mut tables.imports_tree.state,
     );
+    crate::notice::tree_events(ui.ctx(), crate::notice::Surface::Imports, &events);
     // Клик по треугольнику виджет обрабатывает сам (внутри
     // `arena.toggle_expand`); `toggled_expand` — уведомление, мы обновляем
     // множество свёрнутых, чтобы пересборка арены при смене
@@ -164,6 +165,8 @@ struct FilteredTable<'a, R, C> {
     version: u64,
     cols: &'a [ColumnDef],
     state: &'a mut TableState,
+    /// UI-3: место для уведомлений об отказах таблицы.
+    surface: crate::notice::Surface,
 }
 
 impl<R: TableRowCtx<C>, C> FilteredTable<'_, R, C> {
@@ -198,7 +201,7 @@ impl<R: TableRowCtx<C>, C> FilteredTable<'_, R, C> {
         }
         let theme = crate::theme::table_theme();
         let cfg = table_config();
-        Some(virtual_table_with(
+        let events = virtual_table_with(
             ui,
             self.id,
             self.rows,
@@ -208,7 +211,9 @@ impl<R: TableRowCtx<C>, C> FilteredTable<'_, R, C> {
             &cfg,
             &theme,
             self.state,
-        ))
+        );
+        crate::notice::table_events(ui.ctx(), self.surface, &events);
+        Some(events)
     }
 }
 
@@ -236,6 +241,7 @@ pub(crate) fn exports_pane(
         version,
         cols: &cols,
         state: &mut tables.exports,
+        surface: crate::notice::Surface::Exports,
     }
     .show(ui, loc, filter)?;
     export_row_activated(rows, &events)
@@ -303,6 +309,7 @@ pub(crate) fn types_pane(
                     version,
                     cols: &cols,
                     state: &mut tables.types,
+                    surface: crate::notice::Surface::Types,
                 }
                 .show(ui, loc, filter);
             },

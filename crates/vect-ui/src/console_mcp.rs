@@ -385,7 +385,7 @@ pub(crate) fn show(
     let theme = table_theme();
     let cols = mcp_columns(locale);
     ui.allocate_ui(egui::vec2(width, table_h), |ui| {
-        let _ = virtual_table(
+        let events = virtual_table(
             ui,
             egui::Id::new("vect_console_mcp_v1"),
             &state.rows,
@@ -395,6 +395,7 @@ pub(crate) fn show(
             &theme,
             &mut state.table,
         );
+        crate::notice::table_events(ui.ctx(), crate::notice::Surface::McpJournal, &events);
     });
     ui.separator();
     egui::ScrollArea::vertical().id_salt("vect_console_mcp_details").max_height(details_h).show(

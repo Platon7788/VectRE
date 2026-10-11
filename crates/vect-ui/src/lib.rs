@@ -31,6 +31,7 @@ mod gpu;
 mod graph;
 #[cfg(any(test, feature = "test-harness"))]
 pub mod harness;
+mod hex_menu;
 mod hex_pane;
 mod i18n;
 pub mod launch;
@@ -44,6 +45,7 @@ mod mcp_host;
 mod name_menu;
 mod nav;
 mod navmap;
+mod notice;
 mod panic_hook;
 mod perf_log;
 mod profiling;

@@ -60,6 +60,7 @@ impl App {
             &theme,
             &mut tables.segments,
         );
+        crate::notice::table_events(ui.ctx(), crate::notice::Surface::Segments, &events);
         self.handle_segment_events(image_id, &events);
     }
 
@@ -415,6 +416,7 @@ impl App {
             }
         }
         if let Some((image_id, events)) = events {
+            crate::notice::table_events(ui.ctx(), crate::notice::Surface::Functions, &events);
             self.handle_function_events(image_id, &events);
             self.show_function_menu(ui, image_id);
         }
