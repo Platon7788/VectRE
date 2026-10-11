@@ -66,7 +66,8 @@ pub const SCENES: &[(&str, &str)] = &[
     ("hex-menu", "right click on a hex byte, «Копировать как» open"),
     ("graph-menu", "right click on a CFG block of the first tab"),
     ("graph-tab2", "the Graph window on the third tab: its own CFG"),
-    ("typed-data", "the second tab's listing at __security_cookie: a typed global, its proof tip"),
+    ("typed-data", "the second tab's listing at __security_cookie: a typed global and its xrefs"),
+    ("typed-data-tip", "the same line hovered: the proof tip (i18n)"),
     // Последней: кнопка остаётся нажатой, а размер колонки — в памяти egui.
     ("splitter-drag", "the column splitter dragged 60 px to the right, button held"),
 ];
@@ -383,26 +384,11 @@ impl Stage {
                 self.settle(vec![])
             }
             "typed-data" => {
-                let Some(at) = self.cookie else {
-                    bail!("{STRINGS} states no security cookie in its data map");
-                };
-                self.app.shots_activate(self.strings);
-                self.app.listing_goto(at);
-                // Карту строит фон (задание диагностик); чанк пересобирается
-                // с типами, когда она готова.
-                let deadline = Instant::now() + HANG;
-                loop {
-                    self.settle(vec![])?;
-                    if self.text_rect("__security_cookie").is_some() {
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        bail!("the typed global __security_cookie is not painted");
-                    }
-                }
-                let Some(r) = self.text_rect("__security_cookie") else {
-                    bail!("the typed global __security_cookie is not painted");
-                };
+                self.typed_cookie()?;
+                self.settle(vec![])
+            }
+            "typed-data-tip" => {
+                let r = self.typed_cookie()?;
                 // Указатель на имени: подсказка с доказательством.
                 let on = r.center();
                 self.pointer = Some(on);
@@ -413,6 +399,28 @@ impl Stage {
                 self.settle(vec![])
             }
             other => bail!("unknown scene {other:?}"),
+        }
+    }
+
+    /// Листинг второй вкладки на `__security_cookie`, когда фон построил
+    /// карту данных и чанк пересобран с типами; итог — место имени.
+    fn typed_cookie(&mut self) -> Result<egui::Rect> {
+        let Some(at) = self.cookie else {
+            bail!("{STRINGS} states no security cookie in its data map");
+        };
+        self.app.shots_activate(self.strings);
+        self.app.listing_goto(at);
+        // Карту строит фон (задание диагностик); чанк пересобирается
+        // с типами, когда она готова.
+        let deadline = Instant::now() + HANG;
+        loop {
+            self.settle(vec![])?;
+            if let Some(r) = self.text_rect("__security_cookie") {
+                return Ok(r);
+            }
+            if Instant::now() >= deadline {
+                bail!("the typed global __security_cookie is not painted");
+            }
         }
     }
 

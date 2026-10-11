@@ -26,7 +26,7 @@ use super::Opened;
 use super::banner::banner_lines;
 use super::name_views::{View, imports_shown, name_view};
 use crate::chunk_build::{ChunkCtx, OVERFLOW, walk_chunk};
-use crate::data_items::DataIndex;
+use crate::data_items::{ChunkTip, DataIndex};
 use crate::line_build;
 use crate::listing_doc::{ChunkArrow, DocSection, ListingDoc};
 use crate::listing_look::ListingLook;
@@ -382,7 +382,7 @@ pub(super) fn build_chunk_with_tips(
     comments: &BTreeMap<u64, String>,
     display: NameDisplay,
     look: ListingLook,
-) -> (Vec<Line>, Vec<ChunkArrow>, Vec<(u64, String)>) {
+) -> (Vec<Line>, Vec<ChunkArrow>, Vec<ChunkTip>) {
     let _prof = prof_core::profile_scope!("worker::build_chunk", "{:#x}", key);
     // LST-1: имена функций и метки импортов — в режиме показа.
     let shown = name_view(slot, raw_names, View::Shown, display);
@@ -502,14 +502,14 @@ pub(super) fn build_chunk_with_tips(
     if analysed {
         excluded_region_bands(slot, start, end, &mut lines);
     }
-    let mut tips: Vec<(u64, String)> = Vec::new();
+    let mut tips: Vec<ChunkTip> = Vec::new();
     if data.data_types.is_some() {
         for a in lines.iter().filter_map(|l| l.address).filter(|a| (start..end).contains(a)) {
             if tips.last().is_some_and(|t| t.0 == a) {
                 continue;
             }
             if let Some(row) = data.typed_at(a) {
-                tips.push((a, DataIndex::typed_tip(row)));
+                tips.push((a, row.clone()));
             }
         }
         tips.dedup_by_key(|t| t.0);

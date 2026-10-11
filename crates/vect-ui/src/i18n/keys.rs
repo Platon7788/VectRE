@@ -883,4 +883,4 @@ macro_rules! main_keys {
     };
 }
 
-notice_keys!(main_keys);
+table_keys!(main_keys);

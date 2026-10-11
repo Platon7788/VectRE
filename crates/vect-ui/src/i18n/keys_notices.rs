@@ -2,9 +2,10 @@
 //! ([`crate::notice`]) и контекстных меню hex и графа. Продолжение таблицы
 //! `keys.rs` через `window_keys!`: тот же формат `Имя => ("ru", "en")`.
 
-/// Дописать строки этой темы к таблице `$then!` вслед за `window_keys!`.
+/// Дописать строки этой темы (и `$more` — строки следующей темы) к таблице
+/// `$then!` вслед за `window_keys!`.
 macro_rules! notice_keys {
-    ($then:ident) => {
+    ($then:ident $(, $($more:tt)*)?) => {
         window_keys! { $then,
     /// Подписи мест в начале текста уведомления.
     SurfaceSegments => ("Сегменты", "Segments"),
@@ -120,6 +121,7 @@ macro_rules! notice_keys {
     GraphMenuFit => ("Вписать граф", "Fit graph"),
     GraphMenuExportDot => ("Экспорт DOT…", "Export DOT…"),
     GraphMenuExportSvg => ("Экспорт SVG…", "Export SVG…"),
+            $($($more)*)?
         }
     };
 }

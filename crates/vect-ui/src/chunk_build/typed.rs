@@ -37,9 +37,13 @@ pub(super) fn typed_item(
     let ty = row.ty.as_deref().unwrap_or(row.kind);
     let mut comments = data.item_comments(at, None);
     let head = format!("{ty} · {}", row.tier);
+    // UI-4: тип и ступень — в начале первого комментария элемента, а не
+    // отдельной строкой перед ним: иначе первая `DATA XREF` уезжала на
+    // строку-продолжение, и элемент занимал на строку больше любого другого
+    // элемента данных (ссылка первого комментария остаётся его ссылкой).
     match comments.first_mut() {
-        Some(first) if first.link.is_none() => first.text = format!("{head} · {}", first.text),
-        _ => comments.insert(0, crate::data_items::ItemComment::plain(head)),
+        Some(first) => first.text = format!("{head} · {}", first.text),
+        None => comments.push(crate::data_items::ItemComment::plain(head)),
     }
     // Скаляр ширины директивы — одной строкой `dd`/`dq`.
     if row.kind == "global" && matches!(width, 1 | 2 | 4 | 8) && at + width <= bound {

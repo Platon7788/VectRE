@@ -172,7 +172,7 @@ impl App {
         image_id: u64,
         key: u64,
         generation: u64,
-        tips: Vec<(u64, String)>,
+        tips: Vec<crate::data_items::ChunkTip>,
     ) {
         if let Some(doc) = self.docs.get_mut(&image_id)
             && doc.generation() == generation

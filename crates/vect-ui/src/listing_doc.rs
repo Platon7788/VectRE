@@ -124,7 +124,7 @@ struct Chunk {
     arrows: Vec<ChunkArrow>,
     /// F21: подсказки строк данных с типом из карты данных (адрес → текст),
     /// по возрастанию адреса; живут и уходят вместе с чанком.
-    tips: Vec<(u64, String)>,
+    tips: Vec<crate::data_items::ChunkTip>,
     /// Штамп последнего касания (вставка или показ) — ключ в `lru`.
     stamp: u64,
 }
@@ -318,7 +318,7 @@ impl ListingDoc {
 
     /// F21: подсказки строк данных чанка `key` (адрес → текст) — после
     /// [`Self::insert_chunk`]; чанка нет — ничего.
-    pub fn set_chunk_tips(&mut self, key: u64, mut tips: Vec<(u64, String)>) {
+    pub fn set_chunk_tips(&mut self, key: u64, mut tips: Vec<crate::data_items::ChunkTip>) {
         if let Some(chunk) = self.chunks.get_mut(&key) {
             tips.sort_by_key(|t| t.0);
             chunk.tips = tips;
@@ -327,10 +327,10 @@ impl ListingDoc {
 
     /// F21: подсказка строки данных на `addr` (вид, тип, ступень,
     /// доказательство из карты данных), если чанк адреса её несёт.
-    pub fn tip_at(&self, addr: u64) -> Option<&str> {
+    pub fn tip_at(&self, addr: u64) -> Option<&vect_db::DataTypeRow> {
         let chunk = self.chunks.get(&Self::chunk_key(addr))?;
         let i = chunk.tips.binary_search_by_key(&addr, |t| t.0).ok()?;
-        Some(chunk.tips[i].1.as_str())
+        Some(&chunk.tips[i].1)
     }
 
     /// Строки посчитанного чанка (харнесс, тесты).
