@@ -474,7 +474,8 @@ impl App {
         let open = row.is_some_and(|r| {
             let items =
                 crate::name_menu::copy_items(&r.name, r.forms.as_deref(), mode, self.locale());
-            crate::name_menu::show(ui, &mut menu, &items)
+            let target = crate::export::Target { image_id, table: crate::export::Table::Functions };
+            crate::name_menu::show(ui, &mut menu, &items, Some((self.locale(), target)))
         });
         if let Some(t) = self.tables.get_mut(&image_id) {
             t.functions_menu = open.then_some(menu);

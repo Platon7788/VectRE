@@ -141,6 +141,13 @@ impl ToastState {
         self.items.iter().map(|t| t.text.as_str()).collect()
     }
 
+    /// Подписи кнопок тостов (UI-5, UI-6) — для проверок.
+    #[cfg(test)]
+    #[must_use]
+    pub fn action_labels(&self) -> Vec<&str> {
+        self.items.iter().filter_map(|t| t.action.as_ref().map(|(l, _)| l.as_str())).collect()
+    }
+
     /// Тексты так, как их видит пользователь (со счётчиком «×N»).
     #[cfg(test)]
     #[must_use]

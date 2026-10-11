@@ -74,8 +74,49 @@ impl DebugTables {
     }
 }
 
+/// UI-6: экспортируемые разделы окна — таблицы (нити — дерево, его нет).
+pub(crate) fn export_section(slot: u8) -> Option<Key> {
+    let s = Section::ALL.get(usize::from(slot)).copied()?;
+    (s != Section::Threads).then(|| s.title())
+}
+
+/// Раздел-таблица на экране (`None` — нити или ещё не выбран).
+pub(crate) fn current_export_slot(st: &DebugTables) -> Option<u8> {
+    let s = st.section?;
+    (s != Section::Threads).then(|| u8::try_from(s.slot()).unwrap_or(0))
+}
+
+/// UI-6: кадр экспорта раздела-таблицы `slot` окна «Отладка» — тот же
+/// фильтр, сортировка и ячейки, что у таблицы. Данные дампа неизменны,
+/// отметка — число строк раздела.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_frame(
+    st: &mut DebugTables,
+    slot: u8,
+    meta: &DumpMeta,
+    symbols: &SymbolIndex,
+    bits: u32,
+    loc: Locale,
+    what: &str,
+    plan: bool,
+    f: &mut dyn FnMut(&dyn crate::export::RowSource, u64),
+) -> Option<Option<crate::export::Plan>> {
+    let section =
+        Section::ALL.get(usize::from(slot)).copied().filter(|s| *s != Section::Threads)?;
+    let total = section.len(meta);
+    if st.idx.len() < total {
+        st.idx = (0..total as u32).map(Ix).collect();
+    }
+    let cx = DbgCtx { meta, section, bits, loc, symbols };
+    let cols = tables::columns(section, loc);
+    let table = &mut st.tables[section.slot()];
+    let rows = &st.idx[..total];
+    Some(crate::export::table_frame(table, rows, &cx, 0, &cols, total as u64, what, plan, f))
+}
+
 pub(crate) fn show(
     ui: &mut Ui,
+    image_id: u64,
     loc: Locale,
     bits: u32,
     meta: &DumpMeta,
@@ -94,6 +135,13 @@ pub(crate) fn show(
         for s in Section::ALL {
             let label = format!("{} · {}", loc.t(s.title()), s.len(meta));
             ui.selectable_value(&mut chosen, s, label);
+        }
+        // UI-6: раздел-таблица целиком — в файл (у нитей дерево, его нет).
+        if let Some(slot) = (section != Section::Threads && section.len(meta) > 0)
+            .then(|| u8::try_from(section.slot()).unwrap_or(0))
+        {
+            let table = crate::export::Table::Debug(slot);
+            crate::export::ui::button(ui, loc, crate::export::Target { image_id, table });
         }
         if section == Section::Threads
             && !meta.call_stacks.is_empty()

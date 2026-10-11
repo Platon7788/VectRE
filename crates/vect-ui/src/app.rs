@@ -205,6 +205,8 @@ pub struct App {
     /// / unloaded — приходит одним `Msg::Opened` вслед за открытием.
     /// Для PE — записи нет; `show_debug` смотрит на её наличие.
     dump_meta: HashMap<u64, vect_image::DumpMeta>,
+    /// UI-6: экспорт таблицы в файл — открытый диалог и идущая задача.
+    export: export::ExportState,
     /// P7.4: отпечаток фактов rdex открытого образа (`vect_db::discovery_facts`,
     /// из `Msg::Opened`) — штамп сохраняемого индекса функций.
     index_facts: HashMap<u64, String>,
@@ -498,6 +500,7 @@ impl App {
             analysis_unlocked: HashSet::new(),
             sample_sections: HashMap::new(),
             dump_meta: HashMap::new(),
+            export: export::ExportState::default(),
             index_facts: HashMap::new(),
             index_sources: HashMap::new(),
             verified_files: HashMap::new(),
@@ -753,6 +756,7 @@ mod autoanalyze;
 mod context_menus;
 mod diagnostics;
 mod drop;
+mod export;
 mod heaps;
 mod hub;
 mod jobs;
@@ -774,6 +778,8 @@ mod shots_api;
 mod shots_ui4;
 #[cfg(feature = "test-harness")]
 mod shots_ui5;
+#[cfg(feature = "test-harness")]
+mod shots_ui6;
 mod strings;
 mod tool_windows;
 mod toolbar;

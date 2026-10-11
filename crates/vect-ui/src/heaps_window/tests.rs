@@ -396,3 +396,33 @@ fn open_window() -> HeapsWindow {
     w.open = true;
     w
 }
+
+/// UI-6: экспорт блоков — порядок показа (фильтр «занят», размер ↓), все
+/// строки, ячейки таблицы; отметка — поколение порядка.
+#[test]
+fn the_blocks_export_takes_the_shown_order_and_cells() {
+    let d = sample();
+    let mut w = HeapsWindow::default();
+    w.heap = Some(0);
+    w.filter.state = StateFilter::Busy;
+    w.table.set_sort(Some((COL_SIZE, false)));
+    w.sync_order(&d, || {});
+    let expect = order(&w.filter, Some((COL_SIZE, false)));
+    let mut cells = Vec::new();
+    let plan = export_frame(&mut w, 64, Locale::En, "Heaps", true, &mut |src, _| {
+        let mut out = String::new();
+        src.cell(0, COL_ADDR, &mut out);
+        cells.push(out);
+    })
+    .expect("an order is shown")
+    .expect("a plan was asked");
+    let got: Vec<u32> = plan.order.iter().map(|&i| expect_ix(&w, i)).collect();
+    assert_eq!(got, expect, "the view order, every row under the filter");
+    assert_eq!(plan.columns.len(), 6, "all six columns are visible");
+    assert_eq!(cells[0], format!("{:016X}", d.heaps[0].blocks[expect[0] as usize].address));
+}
+
+/// Позиция в порядке показа → индекс блока.
+fn expect_ix(w: &HeapsWindow, pos: usize) -> u32 {
+    w.shown_order().expect("shown")[pos]
+}

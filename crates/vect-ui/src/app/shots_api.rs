@@ -74,6 +74,10 @@ impl App {
         for t in self.tables.values_mut() {
             t.strings.open = false;
             t.strings.copy_limits = egui_vtable::CopyLimits::default();
+            // UI-6: выделение прошлой сцены (Ctrl+A) не переходит в следующую.
+            t.strings.table.clear_selection();
+            t.functions.clear_selection();
+            t.synced_rva = None;
             t.diagnostics.open = false;
             t.heaps.open = false;
         }

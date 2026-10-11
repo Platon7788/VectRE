@@ -42,14 +42,17 @@ macro_rules! keys {
 // Таблица ключей — темы: `keys_tables` (таблицы, копирование, UI-4),
 // `keys_notices` (уведомления, меню hex/графа)
 // и `keys_windows` (окна, вкладки, черновики) дописывают строки к основной
-// `keys` через `table_keys!(main_keys)` → `heap_keys!` (`keys_heaps`, окно
-// «Кучи») → `notice_keys!` → `window_keys!`.
+// `keys` через `table_keys!(main_keys)` → `export_keys!` (`keys_export`,
+// экспорт таблиц) → `heap_keys!` (`keys_heaps`, окно «Кучи») →
+// `notice_keys!` → `window_keys!`.
 #[macro_use]
 mod keys_windows;
 #[macro_use]
 mod keys_notices;
 #[macro_use]
 mod keys_heaps;
+#[macro_use]
+mod keys_export;
 #[macro_use]
 mod keys_tables;
 mod keys;

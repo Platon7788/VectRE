@@ -69,6 +69,13 @@ pub(crate) fn spawn(ctx: &egui::Context, key: &str, kind: Kind, dialog: rfd::Fil
         if matches!(reg.get(key), Some(Slot::Open)) {
             return;
         }
+        // Тесты: ответ задан заранее — системного окна нет.
+        #[cfg(test)]
+        if let Some(paths) = preset().lock().unwrap_or_else(PoisonError::into_inner).remove(key) {
+            reg.insert(key.to_owned(), Slot::Done(paths));
+            ctx.request_repaint();
+            return;
+        }
         reg.insert(key.to_owned(), Slot::Open);
     }
     let key = key.to_owned();
@@ -112,6 +119,19 @@ pub(crate) fn take(key: &str) -> Option<Vec<PathBuf>> {
 /// Результат-одиночка: первый выбранный путь (отмена — `None` внутри).
 pub(crate) fn take_one(key: &str) -> Option<Option<PathBuf>> {
     take(key).map(|paths| paths.into_iter().next())
+}
+
+#[cfg(test)]
+fn preset() -> &'static Mutex<HashMap<String, Vec<PathBuf>>> {
+    static PRESET: OnceLock<Mutex<HashMap<String, Vec<PathBuf>>>> = OnceLock::new();
+    PRESET.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Тесты: следующий диалог `key` ответит `paths` сразу, без
+/// системного окна (пусто — «Отмена»).
+#[cfg(test)]
+pub(crate) fn answer_next(key: &str, paths: Vec<PathBuf>) {
+    preset().lock().unwrap_or_else(PoisonError::into_inner).insert(key.to_owned(), paths);
 }
 
 #[cfg(test)]

@@ -154,6 +154,8 @@ pub(crate) enum Notice {
 pub(crate) enum NoticeAction {
     /// Открыть окно «Кучи» вкладки на блоке, которому принадлежит `addr`.
     OpenHeapBlock { image_id: u64, addr: u64 },
+    /// UI-6: копирование упёрлось в предел — вся таблица в файл.
+    ExportAll(crate::export::Target),
 }
 
 impl NoticeAction {
@@ -161,6 +163,7 @@ impl NoticeAction {
     pub(crate) fn label(self) -> Key {
         match self {
             Self::OpenHeapBlock { .. } => Key::WhereOpenHeaps,
+            Self::ExportAll(_) => Key::ExportAll,
         }
     }
 }

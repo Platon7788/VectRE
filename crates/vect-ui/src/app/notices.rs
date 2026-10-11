@@ -19,7 +19,17 @@ impl App {
     pub(crate) fn notify(&mut self, n: &Notice) {
         let loc = self.locale();
         let text = n.text(loc, self.va_bits());
-        let action = n.action().map(|a| (loc.t(a.label()).to_owned(), a));
+        // UI-6: копия упёрлась в предел — в тосте кнопка «Экспортировать
+        // всё в файл…» той же таблицы.
+        let action = n
+            .action()
+            .or_else(|| match n {
+                Notice::CopyTruncated { surface, .. } | Notice::CopyRejected { surface, .. } => {
+                    self.export_target_of(*surface).map(notice::NoticeAction::ExportAll)
+                }
+                _ => None,
+            })
+            .map(|a| (loc.t(a.label()).to_owned(), a));
         self.toasts.push_grouped_with(n.level(), n.group(), text, action);
     }
 

@@ -254,7 +254,9 @@ fn blocks_pane(
         }
     }
     let shown_len = win.shown.as_ref().map_or(0, |s| s.order.len());
-    controls(ui, loc, win, shown_len, heap.blocks.len());
+    let target =
+        crate::export::Target { image_id: fr.image_id, table: crate::export::Table::HeapBlocks };
+    controls(ui, loc, win, shown_len, heap.blocks.len(), target);
     if heap.blocks.is_empty() {
         line(ui, loc.t(Key::HeapsNoBlocks), muted());
         return;
@@ -315,9 +317,18 @@ fn blocks_pane(
 }
 
 /// Поле фильтра со счётом «N из M», состояние, размер, CRT debug.
-fn controls(ui: &mut Ui, loc: Locale, win: &mut HeapsWindow, shown: usize, total: usize) {
+fn controls(
+    ui: &mut Ui,
+    loc: Locale,
+    win: &mut HeapsWindow,
+    shown: usize,
+    total: usize,
+    target: crate::export::Target,
+) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // UI-6: все блоки кучи под фильтром — в файл.
+            crate::export::ui::button(ui, loc, target);
             ui.checkbox(&mut win.filter.crt_only, loc.t(Key::HeapsCrtOnly))
                 .on_hover_text(loc.t(Key::HeapsCrtOnlyTip));
             ui.add(

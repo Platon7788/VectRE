@@ -35,7 +35,9 @@ pub(super) fn body(ui: &mut Ui, fr: &DiagnosticsFrame<'_>, win: &mut Diagnostics
     }
     let (rows, _) = win.rows(&groups);
     let shown_groups = rows.iter().filter(|r| r.line.is_none()).count();
-    controls(ui, loc, win, shown_groups, groups.len());
+    let target =
+        crate::export::Target { image_id: fr.image_id, table: crate::export::Table::Diagnostics };
+    controls(ui, loc, win, shown_groups, groups.len(), target);
     // Поле фильтра или флажок уровня сменили ключ — порядок этого кадра.
     let (rows, generation) = win.rows(&groups);
     let cx = DiagCtx { groups: &groups, loc };
@@ -88,13 +90,22 @@ pub(super) fn body(ui: &mut Ui, fr: &DiagnosticsFrame<'_>, win: &mut Diagnostics
     if focused && win.table.has_selection() && egui_mods_core::input::take_copy_request(ui) {
         copy_selection(ui.ctx(), &cx, &rows, &win.table);
     }
-    context_menu(ui, &cx, &rows, win);
+    context_menu(ui, &cx, &rows, win, target);
 }
 
 /// Поле фильтра (со счётом групп «N из M»), флажки уровней, «раскрыть все».
-fn controls(ui: &mut Ui, loc: Locale, win: &mut DiagnosticsWindow, shown: usize, total: usize) {
+fn controls(
+    ui: &mut Ui,
+    loc: Locale,
+    win: &mut DiagnosticsWindow,
+    shown: usize,
+    total: usize,
+    target: crate::export::Target,
+) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // UI-6: все строки всех групп под фильтром — в файл.
+            crate::export::ui::button(ui, loc, target);
             ui.toggle_value(&mut win.filter.expand_all, loc.t(Key::DiagExpandAll));
             for level in DiagLevel::ALL.into_iter().rev() {
                 let label = level_label(level, loc);
@@ -144,7 +155,13 @@ fn copy_rows(ctx: &egui::Context, cx: &DiagCtx<'_>, picked: &[DiagRow]) {
     .publish(ctx, crate::notice::Surface::Diagnostics);
 }
 
-fn context_menu(ui: &Ui, cx: &DiagCtx<'_>, rows: &[DiagRow], win: &mut DiagnosticsWindow) {
+fn context_menu(
+    ui: &Ui,
+    cx: &DiagCtx<'_>,
+    rows: &[DiagRow],
+    win: &mut DiagnosticsWindow,
+    target: crate::export::Target,
+) {
     let Some(menu) = win.menu.as_mut() else { return };
     let set = std::mem::take(&mut menu.fresh).then_some(egui::SetOpenCommand::Bool(true));
     let (row, pos) = (menu.row, menu.pos);
@@ -152,6 +169,7 @@ fn context_menu(ui: &Ui, cx: &DiagCtx<'_>, rows: &[DiagRow], win: &mut Diagnosti
     let mut toggle = false;
     let mut copy_row = false;
     let mut copy_sel = false;
+    let mut exported = false;
     let multi = cx.group(row).is_some_and(|g| g.count() > 1);
     let shown = egui::Popup::new(
         egui::Id::new(("vect_diagnostics_menu", row.group, row.line)),
@@ -181,6 +199,9 @@ fn context_menu(ui: &Ui, cx: &DiagCtx<'_>, rows: &[DiagRow], win: &mut Diagnosti
         {
             copy_sel = true;
         }
+        // UI-6: вся таблица — в файл.
+        ui.separator();
+        exported = crate::export::ui::menu_item(ui, loc, target);
     });
     if toggle {
         win.toggle(row.group);
@@ -191,7 +212,7 @@ fn context_menu(ui: &Ui, cx: &DiagCtx<'_>, rows: &[DiagRow], win: &mut Diagnosti
     if copy_sel {
         copy_selection(ui.ctx(), cx, rows, &win.table);
     }
-    if shown.is_none() || toggle || copy_row || copy_sel {
+    if shown.is_none() || toggle || copy_row || copy_sel || exported {
         win.menu = None;
     }
 }

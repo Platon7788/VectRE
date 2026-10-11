@@ -198,6 +198,7 @@ impl App {
         drop(tool_windows);
         {
             let ctx = ui.ctx().clone();
+            self.export_frame(&ctx);
             self.deliver_notices(&ctx);
             for action in self.toasts.show(&ctx, crate::theme::sem()) {
                 self.notice_action(action);

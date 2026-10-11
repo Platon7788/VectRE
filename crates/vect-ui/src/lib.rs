@@ -27,6 +27,7 @@ mod debug_pane;
 mod diagnostics_window;
 mod dialogs;
 mod event_loop;
+mod export;
 mod gpu;
 mod graph;
 #[cfg(any(test, feature = "test-harness"))]

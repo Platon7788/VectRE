@@ -59,7 +59,7 @@ fn frame_of(ctx: &egui::Context, m: &DumpMeta, st: &mut DebugTables) -> Duration
     let syms = SymbolIndex::new();
     let t0 = Instant::now();
     let out = ctx.run_ui(input, |ui| {
-        let _ = show(ui, Locale::Ru, 64, m, &syms, st);
+        let _ = show(ui, 1, Locale::Ru, 64, m, &syms, st);
     });
     let took = t0.elapsed();
     out.drop_without_applying_deltas();
