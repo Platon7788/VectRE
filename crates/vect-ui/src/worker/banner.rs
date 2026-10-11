@@ -111,7 +111,7 @@ fn build_banner_lines(slot: &Opened) -> Vec<Line> {
     }
     // F21: баннер не ждёт карты данных (её строки — в окне «Диагностики»,
     // `image_diagnostic_groups`): только то, что сказали открытие и обходы.
-    banner_diagnostics(&mut texts, &vect_db::group_diagnostics(&diags));
+    banner_diagnostics(&mut texts, &vect_db::group_diagnostics(diags));
     texts.push(String::new());
 
     texts.into_iter().flat_map(|t| line_build::header_meta_wrapped(first, seg, &t)).collect()

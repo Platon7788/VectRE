@@ -96,7 +96,7 @@ fn param_name(loc: ParamLoc, abi: &Abi, index: usize) -> String {
 ///    имена кадра включены.
 ///
 /// Всё считается через salsa (`signature`/`frame`/`call_graph`/`abi_of`) —
-/// memoized. Вызывается из [`build_chunk`] только по полному пути
+/// memoized. Вызывается из [`build_chunk_with_tips`] только по полному пути
 /// (`functions_final=true`): линейная развёртка (D3) заголовков не рисует.
 ///
 /// LST-1: `name` — показанное имя (строка `proc`), `sig_name` — имя для C
@@ -372,8 +372,9 @@ pub(super) fn build_chunk(
     (lines, arrows)
 }
 
-/// [`build_chunk`] и подсказки строк данных с типом из карты данных (F21):
-/// адрес → вид, тип, ступень и доказательство rdex.
+/// Чанк, как его описывает `build_chunk` выше (у тестов — без подсказок),
+/// и подсказки строк данных с типом из карты данных (F21): адрес → вид,
+/// тип, ступень и доказательство rdex.
 pub(super) fn build_chunk_with_tips(
     slot: &Opened,
     key: u64,
