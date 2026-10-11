@@ -52,8 +52,8 @@ impl Profiling {
                 .collapsible();
         let mut open = true;
         let title = locale.t(Key::ProfilerTitle);
-        let resp =
-            tool_window("vect_profiler", title, ICON_MONITORING, &mut open, spec).show(ctx, |ui| {
+        let resp = tool_window("vect_profiler", title, ICON_MONITORING, &mut open, spec, locale)
+            .show(ctx, |ui| {
                 self.header(ui, locale);
                 self.panel.as_mut().map(|p| p.show_guided(ui))
             });

@@ -1,7 +1,11 @@
 //! The key table: one row per [`Key`] variant, `Name => ("ru", "en")`,
 //! in declaration order. A row without both strings does not compile.
 
-keys! {
+/// Основная таблица; строки окон, вкладок и черновиков дописывает
+/// `keys_windows.rs` (`window_keys!`) — одна таблица на одно перечисление.
+macro_rules! main_keys {
+    ($($more:tt)*) => {
+        keys! {
     NavWorkspace => ("Рабочая область", "Workspace"),
     NavProject => ("Проект", "Project"),
     NavTypes => ("Типы", "Types"),
@@ -520,15 +524,6 @@ keys! {
     HubConfirmDiscard => ("Отбросить", "Discard"),
     HubSampleUnlocked => ("анализ открыт", "analysis open"),
     HubSampleAnalyzed => ("функции найдены", "functions ready"),
-    CloseTabTitle => ("Закрыть вкладку", "Close tab"),
-    CloseTabBody => ("Закрыть эту вкладку семпла?", "Close this sample tab?"),
-    CloseTabDirtyBody => (
-        "Есть несохранённые данные. Сохранить индекс функций в проект перед закрытием?",
-        "There are unsaved changes. Save the function index to the project before closing?",
-    ),
-    CloseTabSave => ("Сохранить", "Save"),
-    CloseTabDiscard => ("Не сохранять", "Don't save"),
-    CloseTabConfirm => ("Закрыть", "Close"),
     FunctionsFilterHint => ("имя или RVA…", "name or RVA…"),
     FunctionsLoading => ("поиск функций…", "finding functions…"),
     ColStart => ("Старт", "Start"),
@@ -881,42 +876,9 @@ keys! {
         "пользовательские функции образа не прочитаны из проекта",
         "the image's user functions could not be read from the project",
     ),
-    /// Окно черновиков прерванных редакторов листинга и C.
-    RecoveryTitle => ("Сохранённый черновик", "Recovered draft"),
-    RecoveryWhere => ("Образ {image} · {pane}", "Image {image} · {pane}"),
-    RecoverySavedDrafts => ("Сохранено черновиков: {count}", "Saved drafts: {count}"),
-    RecoveryAddress => ("Адрес: {addr}", "Address: {addr}"),
-    RecoveryNotApplied => (
-        "Текст не применён. Копирование сохраняет черновик целиком.",
-        "Text has not been applied. Copy preserves the entire draft.",
-    ),
-    RecoveryCopy => ("Копировать черновик", "Copy draft"),
-    RecoveryApply => ("Применить", "Apply"),
-    RecoveryApplyDisabled => (
-        "Образ, права или исходный текст изменились; скопируйте черновик.",
-        "Image, permission or original text changed; copy the draft instead.",
-    ),
-    RecoveryApplyFailed => (
-        "Черновик не применён и остаётся в очереди: {why}",
-        "Draft not applied, it stays in the queue: {why}",
-    ),
-    RecoveryNotAccepted => (
-        "Правка не принята (метка блока или текст не изменился).",
-        "The edit was not accepted (block label, or the text did not change).",
-    ),
-    RecoveryDiscard => ("Удалить черновик", "Discard draft"),
-    RecoveryNext => ("Следующий", "Next"),
-    RecoveryWhyTargetMissing => ("Исходная строка исчезла", "Original row is missing"),
-    RecoveryWhyIdentityChanged => ("Документ или строка изменились", "Document or row changed"),
-    RecoveryWhyTextConflict => ("Исходный текст изменился", "Original text changed"),
-    RecoveryWhyPermissionDenied => ("Правка больше не разрешена", "Editing is no longer allowed"),
-    RecoveryWhyAmbiguousTarget => ("Исходная строка неоднозначна", "Original row is ambiguous"),
-    RecoveryWhyOffscreen =>
-        ("Редактор вышел за видимую область", "Editor moved outside the visible area"),
-    RecoveryWhyDataChanged => ("Данные изменились во время кадра", "Data changed during the frame"),
-    RecoveryWhyMissingOrigin => ("Исходная сессия не найдена", "Editing session is missing"),
-    ConfirmExitDrafts => (
-        "Неприменённые черновики будут потеряны при выходе. Отмените выход, чтобы скопировать или применить их.",
-        "Unapplied drafts will be lost on exit. Cancel to copy or apply them.",
-    ),
+            $($more)*
+        }
+    };
 }
+
+window_keys!(main_keys);

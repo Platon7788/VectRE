@@ -484,9 +484,11 @@ pub(crate) fn config(va_bits: u8) -> ListingConfig {
     }
 }
 
+/// Раскладка клавиш — как у листинга (`listing_pane::keymap`): слоты
+/// закладок на Alt, Ctrl+цифра — вкладки образцов.
 #[must_use]
 pub(crate) fn keymap() -> KeyMap {
-    KeyMap::default()
+    crate::listing_pane::keymap()
 }
 
 /// Новое состояние виджета C: колонки адреса и байт скрыты.

@@ -87,6 +87,8 @@ anyhow.workspace     = true
 sha2.workspace       = true
 rfd.workspace        = true
 ico.workspace        = true
+# `shots` (только с фичей `test-harness`): кадр без окна — в PNG.
+png = { workspace = true, optional = true }
 # Сигнал о завершении автоанализа: mp3 из `app/` вшиты в бинарник, устройство
 # открывается лениво при первом сигнале (`sound.rs`).
 rodio.workspace      = true
@@ -105,8 +107,9 @@ axum.workspace       = true
 # App без окна для интеграционных тестов (`harness`): настоящие пул, слоты,
 # писатель проекта и GUI-хост MCP на порту 0, без `VectRE.app` рядом с exe.
 # Включает только dev-зависимость пакета на себя (как `test-hooks` у
-# vect-mcp): сборка `vect-ui.exe` его не видит.
-test-harness = []
+# vect-mcp): сборка `vect-ui.exe` его не видит. С ней же — `shots`: сцены
+# UI, отрисованные без окна в PNG (`cargo xtask shots`).
+test-harness = ["dep:png"]
 # MCP-1 (остаток 7e): пробный `mimalloc` под `prof-alloc` для замера
 # `agent_load` (`vect_perf::trial_alloc`); сборка пользователя его не видит.
 mimalloc-trial = ["vect-perf/mimalloc-trial"]

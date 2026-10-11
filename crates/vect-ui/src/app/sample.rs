@@ -1,6 +1,6 @@
 //! Вкладки образцов: предложение анализа, активация, проба, закрытие, забывание.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use egui::{RichText, Ui};
@@ -352,12 +352,22 @@ impl App {
         // пропускает. На 5–10 вкладок клоны копеечные, но `Vec<ImageTab>` +
         // `HashSet<u64>` без нужды дёргать аллокатор каждый кадр — расход,
         // от которого легко избавиться.
+        // UIA-3: точка `Dirty` — у того же, от чего зелёная «Сохранить».
+        let unsaved: HashSet<u64> = self
+            .view
+            .images()
+            .iter()
+            .map(|img| img.image_id)
+            .filter(|&id| self.has_unsaved(id))
+            .collect();
+        self.sample_tabs.set_locale(self.locale());
         self.sample_tabs.sync(
             self.view.images(),
             current,
             project_tip.as_deref(),
             &self.analysis_unlocked,
             |iid| busy_by_iid.get(&iid).copied(),
+            |iid| unsaved.contains(&iid),
         );
         // MCP-1: бейдж агентов на вкладках (предложения, изменения, зов).
         for img in self.view.images() {
@@ -392,7 +402,8 @@ impl App {
                 });
                 return;
             }
-            for event in self.sample_tabs.render(ui) {
+            let locale = self.locale();
+            for event in self.sample_tabs.render(ui, locale) {
                 match event {
                     SampleTabEvent::Activate(iid) => {
                         // MCP-1: переход человека — следование снято; зов
@@ -401,11 +412,11 @@ impl App {
                         self.agent.lane.called.remove(&iid);
                         self.activate_sample(iid);
                     }
-                    SampleTabEvent::CloseRequested(iid) => {
-                        if self.dirty_tabs.contains(&iid) {
-                            self.confirm.open(ConfirmKind::CloseTabDirty { image_id: iid });
-                        } else {
-                            self.confirm.open(ConfirmKind::CloseTab { image_id: iid });
+                    SampleTabEvent::CloseRequested(iid) => self.request_close_tabs(vec![iid]),
+                    SampleTabEvent::CloseMany(ids) => self.request_close_tabs(ids),
+                    SampleTabEvent::CopyPath(iid) => {
+                        if let Some(img) = self.view.images().iter().find(|i| i.image_id == iid) {
+                            ui.ctx().copy_text(img.path.display().to_string());
                         }
                     }
                     SampleTabEvent::Reordered(order) => {
@@ -414,6 +425,20 @@ impl App {
                 }
             }
         });
+    }
+
+    /// Закрыть вкладки `ids` — через подтверждение: одна вкладка —
+    /// `CloseTab` / `CloseTabDirty`, несколько (меню вкладки) — одно
+    /// `CloseTabs` на всех, с «Сохранить», если у кого-то индекс грязный.
+    pub(super) fn request_close_tabs(&mut self, ids: Vec<u64>) {
+        let dirty = ids.iter().filter(|id| self.dirty_tabs.contains(id)).count();
+        let kind = match ids.as_slice() {
+            [] => return,
+            [id] if dirty > 0 => ConfirmKind::CloseTabDirty { image_id: *id },
+            [id] => ConfirmKind::CloseTab { image_id: *id },
+            _ => ConfirmKind::CloseTabs { image_ids: ids, dirty },
+        };
+        self.confirm.open(kind);
     }
 
     /// The image still has a tab: worker replies for it are worth keeping.
@@ -463,6 +488,9 @@ impl App {
         self.string_xrefs_requested.retain(|(img, _)| *img != image_id);
         self.dirty_tabs.remove(&image_id);
         self.tables.remove(&image_id);
+        // Окна строк и диагностик этой вкладки — с её состоянием окон (место,
+        // размер): вкладки больше нет, в `ctx.data` им незачем жить.
+        self.forgotten_windows.push(image_id);
         self.names_arc_cache.remove(&image_id);
         self.index_incomplete.remove(&image_id);
         self.save_now_pending.remove(&image_id);

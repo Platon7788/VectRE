@@ -41,7 +41,8 @@ pub(crate) const COL_TEXT: usize = 4;
 
 pub(crate) const DIAGNOSTICS_WINDOW: WindowSpec =
     WindowSpec::sized([160.0, 110.0], [900.0, 420.0], [480.0, 220.0], [1800.0, 1200.0])
-        .collapsible();
+        .collapsible()
+        .escape_closes();
 
 /// Фильтр окна.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -222,6 +223,7 @@ pub(crate) fn show(ctx: &egui::Context, fr: &DiagnosticsFrame<'_>, win: &mut Dia
         egui_material_icons::icons::ICON_WARNING,
         &mut open,
         DIAGNOSTICS_WINDOW,
+        fr.loc,
     )
     .show(ctx, |ui| body(ui, fr, win));
     if !open {

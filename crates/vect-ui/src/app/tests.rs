@@ -13,9 +13,11 @@ mod listing_xrefs;
 mod make_function;
 mod names;
 mod project;
+mod sample_tabs;
 mod search;
 mod tool_windows;
 mod uifix;
+mod window_frames;
 
 use std::path::Path;
 use std::sync::Arc;

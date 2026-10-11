@@ -276,29 +276,36 @@ impl App {
         // Диалог живёт в `Option<RenameState>`, флага нет: крестик окна
         // опускает локальный `open`, и это — отмена.
         let mut open = true;
-        tool_window("vect_rename_v1", loc.t(Key::RenameTitle), ICON_EDIT, &mut open, RENAME_WINDOW)
-            .show(&ctx, |ui| {
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut state.text)
-                        .desired_width(f32::INFINITY)
-                        .font(egui::TextStyle::Monospace),
-                );
-                if !blocked && !edit.has_focus() && !edit.lost_focus() {
-                    edit.request_focus();
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(loc.t(Key::RenameHint)).size(10.5).color(muted()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(loc.t(Key::RenameApply)).clicked() {
-                            apply = true;
-                        }
-                        if ui.button(loc.t(Key::RenameCancel)).clicked() {
-                            cancel = true;
-                        }
-                    });
+        tool_window(
+            "vect_rename_v1",
+            loc.t(Key::RenameTitle),
+            ICON_EDIT,
+            &mut open,
+            RENAME_WINDOW,
+            loc,
+        )
+        .show(&ctx, |ui| {
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut state.text)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Monospace),
+            );
+            if !blocked && !edit.has_focus() && !edit.lost_focus() {
+                edit.request_focus();
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(loc.t(Key::RenameHint)).size(10.5).color(muted()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(loc.t(Key::RenameApply)).clicked() {
+                        apply = true;
+                    }
+                    if ui.button(loc.t(Key::RenameCancel)).clicked() {
+                        cancel = true;
+                    }
                 });
             });
+        });
         if enter {
             apply = true;
         }

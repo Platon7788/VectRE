@@ -1,0 +1,79 @@
+//! Строки окон, вкладок образцов и подтверждений их закрытия, черновиков
+//! прерванных редакторов. Продолжение таблицы `keys.rs`: тот же формат
+//! `Имя => ("ru", "en")`, те же варианты [`super::Key`].
+
+/// Дописать строки этой темы к таблице `$then!` (`main_keys!` в `keys.rs`).
+macro_rules! window_keys {
+    ($then:ident) => {
+        $then! {
+    CloseTabTitle => ("Закрыть вкладку", "Close tab"),
+    CloseTabBody => ("Закрыть эту вкладку семпла?", "Close this sample tab?"),
+    CloseTabDirtyBody => (
+        "Есть несохранённые данные. Сохранить индекс функций в проект перед закрытием?",
+        "There are unsaved changes. Save the function index to the project before closing?",
+    ),
+    CloseTabSave => ("Сохранить", "Save"),
+    CloseTabDiscard => ("Не сохранять", "Don't save"),
+    CloseTabConfirm => ("Закрыть", "Close"),
+    /// Несколько вкладок разом (меню вкладки: остальные, справа).
+    CloseTabsTitle => ("Закрыть вкладки", "Close tabs"),
+    CloseTabsBody => ("Закрыть вкладки: {n}?", "Close {n} tabs?"),
+    CloseTabsDirtyBody => (
+        "Закрыть вкладки: {n}. Несохранённый индекс функций у {dirty} из них — сохранить его в проект перед закрытием?",
+        "Close {n} tabs? {dirty} of them have an unsaved function index — save it to the project before closing?",
+    ),
+    /// Меню вкладки образца (правый клик).
+    TabMenuCloseOthers => ("Закрыть остальные", "Close others"),
+    TabMenuCloseRight => ("Закрыть вкладки справа", "Close tabs to the right"),
+    TabMenuCopyPath => ("Копировать путь", "Copy path"),
+    /// Подписи AccessKit полосы вкладок (крестик — `CloseTabTitle`).
+    TabsAdd => ("Новая вкладка", "New tab"),
+    TabsOverflow => ("Все вкладки", "All tabs"),
+    /// Подписи AccessKit кнопок заголовка инструментальных окон.
+    WindowClose => ("Закрыть", "Close"),
+    WindowActions => ("Действия окна", "Window actions"),
+    WindowCollapse => ("Свернуть", "Collapse"),
+    WindowExpand => ("Развернуть", "Expand"),
+    WindowMaximize => ("Во весь экран", "Maximize"),
+    WindowRestore => ("Восстановить размер", "Restore size"),
+    /// Окно черновиков прерванных редакторов листинга и C.
+    RecoveryTitle => ("Сохранённый черновик", "Recovered draft"),
+    RecoveryWhere => ("Образ {image} · {pane}", "Image {image} · {pane}"),
+    RecoverySavedDrafts => ("Сохранено черновиков: {count}", "Saved drafts: {count}"),
+    RecoveryAddress => ("Адрес: {addr}", "Address: {addr}"),
+    RecoveryNotApplied => (
+        "Текст не применён. Копирование сохраняет черновик целиком.",
+        "Text has not been applied. Copy preserves the entire draft.",
+    ),
+    RecoveryCopy => ("Копировать черновик", "Copy draft"),
+    RecoveryApply => ("Применить", "Apply"),
+    RecoveryApplyDisabled => (
+        "Образ, права или исходный текст изменились; скопируйте черновик.",
+        "Image, permission or original text changed; copy the draft instead.",
+    ),
+    RecoveryApplyFailed => (
+        "Черновик не применён и остаётся в очереди: {why}",
+        "Draft not applied, it stays in the queue: {why}",
+    ),
+    RecoveryNotAccepted => (
+        "Правка не принята (метка блока или текст не изменился).",
+        "The edit was not accepted (block label, or the text did not change).",
+    ),
+    RecoveryDiscard => ("Удалить черновик", "Discard draft"),
+    RecoveryNext => ("Следующий", "Next"),
+    RecoveryWhyTargetMissing => ("Исходная строка исчезла", "Original row is missing"),
+    RecoveryWhyIdentityChanged => ("Документ или строка изменились", "Document or row changed"),
+    RecoveryWhyTextConflict => ("Исходный текст изменился", "Original text changed"),
+    RecoveryWhyPermissionDenied => ("Правка больше не разрешена", "Editing is no longer allowed"),
+    RecoveryWhyAmbiguousTarget => ("Исходная строка неоднозначна", "Original row is ambiguous"),
+    RecoveryWhyOffscreen =>
+        ("Редактор вышел за видимую область", "Editor moved outside the visible area"),
+    RecoveryWhyDataChanged => ("Данные изменились во время кадра", "Data changed during the frame"),
+    RecoveryWhyMissingOrigin => ("Исходная сессия не найдена", "Editing session is missing"),
+    ConfirmExitDrafts => (
+        "Неприменённые черновики будут потеряны при выходе. Отмените выход, чтобы скопировать или применить их.",
+        "Unapplied drafts will be lost on exit. Cancel to copy or apply them.",
+    ),
+        }
+    };
+}
