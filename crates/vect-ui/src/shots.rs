@@ -62,6 +62,10 @@ pub const SCENES: &[(&str, &str)] = &[
     ("splitter-hover", "the pointer over the Сегменты / Функции splitter"),
     ("windows-menu", "the toolbar «Окна ▾» menu open"),
     ("banner", "the listing banner signature, 2x"),
+    ("refusal-toast", "Hex: Ctrl+G past the image three times — one toast «(×3)»"),
+    ("hex-menu", "right click on a hex byte, «Копировать как» open"),
+    ("graph-menu", "right click on a CFG block of the first tab"),
+    ("graph-tab2", "the Graph window on the third tab: its own CFG"),
     // Последней: кнопка остаётся нажатой, а размер колонки — в памяти egui.
     ("splitter-drag", "the column splitter dragged 60 px to the right, button held"),
 ];
@@ -114,6 +118,8 @@ pub struct Stage {
     crop: Option<([u32; 2], [u32; 2])>,
     /// Первый образ проекта (сохранён, текущий в сценах).
     lua: u64,
+    /// Третий образ (сцена `graph-tab2`).
+    calls: u64,
     /// Фигуры последнего кадра — найти, куда щёлкнуть.
     last: Vec<egui::epaint::ClippedShape>,
     /// Текстуры, отпущенные последним кадром: освобождаются перед
@@ -158,6 +164,7 @@ impl Stage {
             pointer: None,
             crop: None,
             lua,
+            calls,
             last: Vec::new(),
             pending_free: Vec::new(),
         };
@@ -182,6 +189,7 @@ impl Stage {
         self.crop = None;
         self.app.shots_close_windows();
         self.app.shots_clear_recovery();
+        self.app.shots_clear_toasts();
         self.app.shots_activate(self.lua);
         if let Some(entry) = self.app.shots_entry(self.lua) {
             self.app.harness_click_function(self.lua, entry);
@@ -302,8 +310,78 @@ impl Stage {
                 self.crop = Some(([x, y], BANNER_CROP));
                 Ok(())
             }
+            "refusal-toast" => {
+                self.app.shots_open_hex();
+                self.settle(vec![])?;
+                for _ in 0..3 {
+                    if !self.app.shots_hex_goto_past_end(self.lua) {
+                        bail!("the hex window has no bytes");
+                    }
+                    let _ = self.frame(vec![]);
+                    let _ = self.frame(vec![]);
+                }
+                self.settle(vec![])
+            }
+            "hex-menu" => {
+                self.app.shots_open_hex();
+                self.settle(vec![])?;
+                let Some(row) = self.app.shots_hex_row_text(self.lua) else {
+                    bail!("the hex window has no bytes");
+                };
+                let Some(r) = self.text_rect(&row) else {
+                    bail!("the hex row {row:?} is not painted");
+                };
+                let at = egui::pos2(r.left() + 200.0, r.center().y);
+                self.right_click(at);
+                // Указатель — на «Копировать как»: подменю форматов открыто.
+                let inside = at + egui::vec2(30.0, 14.0);
+                self.pointer = Some(inside);
+                self.settle(vec![egui::Event::PointerMoved(inside)])
+            }
+            "graph-menu" => {
+                self.graph_on(self.lua, "main")?;
+                let Some(at) = self.app.shots_graph_entry_at(self.lua) else {
+                    bail!("the CFG entry block is not laid out");
+                };
+                self.right_click(at);
+                let inside = at + egui::vec2(30.0, 14.0);
+                self.pointer = Some(inside);
+                self.settle(vec![egui::Event::PointerMoved(inside)])
+            }
+            "graph-tab2" => {
+                self.app.shots_activate(self.calls);
+                self.graph_on(self.calls, "busy")
+            }
             other => bail!("unknown scene {other:?}"),
         }
+    }
+
+    /// Окно Граф на функции `name` образа (нет такой — точка входа).
+    fn graph_on(&mut self, id: u64, name: &str) -> Result<()> {
+        let f = self.app.shots_function_named(id, name).or_else(|| self.app.shots_entry(id));
+        let Some(f) = f else {
+            bail!("no function to show in the graph");
+        };
+        self.app.harness_click_function(id, f);
+        self.wait("the graph function loads", move |app| {
+            app.harness_full_snapshot(id, f) == Some(true)
+        })?;
+        self.app.shots_open_graph();
+        self.settle(vec![])
+    }
+
+    /// Правый щелчок в `at` (указатель остаётся там).
+    fn right_click(&mut self, at: egui::Pos2) {
+        let click = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.pointer = Some(at);
+        self.frame(vec![egui::Event::PointerMoved(at)]);
+        self.frame(vec![click(true)]);
+        self.frame(vec![click(false)]);
     }
 
     /// Один кадр App: `run_frame` окна; новые текстуры — сразу в

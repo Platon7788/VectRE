@@ -391,7 +391,8 @@ impl App {
             return;
         };
         self.after_hex(ui, id, &ev, &cfg);
-        let clicked = ui.input(|i| i.pointer.any_click());
+        // Только левый щелчок ведёт листинг: правый открывает меню (UI-3).
+        let clicked = ui.input(|i| i.pointer.primary_clicked());
         let target = ev.navigated.or(ev.activated).or(ev.cursor_moved.filter(|_| clicked));
         if let Some(addr) = target {
             self.view.select_listing(addr);

@@ -121,4 +121,59 @@ impl App {
     pub(crate) fn shots_clear_recovery(&mut self) {
         self.listing_recovery = super::listing_recovery::ListingRecovery::default();
     }
+
+    /// UI-3: открыть окна Hex и Граф.
+    pub(crate) fn shots_open_hex(&mut self) {
+        self.hex_open = true;
+    }
+
+    pub(crate) fn shots_open_graph(&mut self) {
+        self.graph_open = true;
+    }
+
+    /// UI-3: переход hex за конец байт образа (как `Ctrl+G` на такой
+    /// адрес) — отказ крейта `goto_out_of_range`. `false` — hex ещё без
+    /// источника.
+    pub(crate) fn shots_hex_goto_past_end(&mut self, image_id: u64) -> bool {
+        let Some(pane) = self.tables.get_mut(&image_id).map(|t| &mut t.hex) else {
+            return false;
+        };
+        let Some(len) = pane.source.as_ref().map(egui_hex::HexSource::len) else {
+            return false;
+        };
+        pane.state.goto_offset(len + 0x100);
+        true
+    }
+
+    /// Адрес функции образа по имени (как её выбрал бы пользователь).
+    pub(crate) fn shots_function_named(&self, image_id: u64, name: &str) -> Option<u64> {
+        match self.view.functions_of(image_id)? {
+            crate::view::LoadState::Ready(rows) => {
+                rows.iter().find(|r| r.name == name).map(|r| r.addr)
+            }
+            _ => None,
+        }
+    }
+
+    /// Строка hex с адресом курсора — для щелчка по байтам.
+    pub(crate) fn shots_hex_row_text(&self, image_id: u64) -> Option<String> {
+        let pane = &self.tables.get(&image_id)?.hex;
+        let src = pane.source.as_ref()?;
+        let addr = egui_hex::HexSource::base(src) + pane.state.cursor_offset();
+        Some(format!("{:016X}", addr & !0xF))
+    }
+
+    /// Середина входного блока CFG вкладки на экране (последний кадр).
+    pub(crate) fn shots_graph_entry_at(&self, image_id: u64) -> Option<egui::Pos2> {
+        let t = self.tables.get(&image_id)?;
+        let (_, g) = t.cfg_graph_cache.as_ref()?;
+        let id = g.entry().or_else(|| g.nodes().next().map(|(id, _)| id))?;
+        let r = t.cfg_graph.position(id)?;
+        Some(t.cfg_graph.graph_to_screen(r.center()))
+    }
+
+    /// Тосты — убрать (сцена начинает без тостов прошлой).
+    pub(crate) fn shots_clear_toasts(&mut self) {
+        self.toasts = crate::toast::ToastState::default();
+    }
 }

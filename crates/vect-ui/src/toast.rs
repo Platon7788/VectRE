@@ -145,8 +145,10 @@ impl ToastState {
                 for (i, toast) in self.items.iter().enumerate().rev() {
                     let (fill, fg) = match toast.level {
                         ToastLevel::Error => (tokens.danger.to_color32(), tokens.ink.to_color32()),
-                        ToastLevel::Warn => (tokens.warn.to_color32(), tokens.ink.to_color32()),
-                        ToastLevel::Info => (tokens.ok.to_color32(), tokens.ink.to_color32()),
+                        // UI-3: на светлых заливках (warn, ok) — тёмный текст фона:
+                        // светлый `ink` на жёлтом не читался.
+                        ToastLevel::Warn => (tokens.warn.to_color32(), tokens.ground.to_color32()),
+                        ToastLevel::Info => (tokens.ok.to_color32(), tokens.ground.to_color32()),
                     };
                     let resp = Frame::new()
                         .fill(fill)
