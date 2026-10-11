@@ -51,6 +51,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "close",
             "code_regions",
             "comments",
+            "data_map",
             "decompile",
             "deobf",
             "diagnostics",

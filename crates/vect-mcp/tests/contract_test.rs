@@ -115,6 +115,18 @@ fn payload(tool: &str) -> Payload {
         "patches" => Fields(&["patches"]),
         "perf" => Fields(&["reports"]),
         "diagnostics" => Fields(&["total", "info", "warn", "error", "groups"]),
+        "data_map" => Fields(&[
+            "module",
+            "door",
+            "done",
+            "map_status",
+            "items_total",
+            "diagnostics",
+            "at",
+            "items",
+            "total",
+            "next_cursor",
+        ]),
         "heaps" => Fields(&[
             "heap_count",
             "block_count",
@@ -420,6 +432,15 @@ async fn exercise(
     checked(live, schemas, seen, "entry", img.clone()).await;
     checked(live, schemas, seen, "sections", img.clone()).await;
     checked(live, schemas, seen, "diagnostics", img.clone()).await;
+    // F21: карта данных образа — страница, фильтр по виду, элементы по адресу.
+    let map = checked(live, schemas, seen, "data_map", json!({ "image": image, "limit": 5 })).await;
+    assert_eq!(map["door"], "file", "{map}");
+    assert!(map["items_total"].as_u64().is_some_and(|n| n > 0), "{map}");
+    let first = map["items"][0]["start"].as_u64().unwrap();
+    let globals = json!({ "image": image, "kind": "global", "addr": first });
+    let g = checked(live, schemas, seen, "data_map", globals).await;
+    assert!(g["items"].as_array().unwrap().iter().all(|i| i["kind"] == "global"), "{g}");
+    assert_eq!(g["at"][0]["start"], first, "{g}");
     checked(live, schemas, seen, "imports", img.clone()).await;
     checked(live, schemas, seen, "exports", img.clone()).await;
     let strings = checked(
