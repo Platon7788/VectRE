@@ -169,6 +169,27 @@ pub enum Job {
     DataNames {
         image_id: u64,
     },
+    /// UI-5: кучи дампа для окна «Кучи» (`vect_db::dump_heaps`) под
+    /// остановкой окна. Ответ — `Msg::Heaps`.
+    Heaps {
+        image_id: u64,
+        stop: vect_db::QueryStop,
+    },
+    /// UI-5: перепись объектов дампа (rdex K2) над его кучами — по кнопке
+    /// окна, под его остановкой. Ответ — `Msg::HeapCensus`.
+    HeapCensus {
+        image_id: u64,
+        heaps: Arc<rdex::facts::DumpHeaps>,
+        stop: vect_db::QueryStop,
+    },
+    /// UI-5: объект блока, чьи пользовательские данные начинаются на
+    /// `addr` (ширина указателя кучи `width`). Ответ — `Msg::HeapObject`.
+    HeapObject {
+        image_id: u64,
+        addr: u64,
+        width: u64,
+        census: Option<Arc<rdex::facts::Census>>,
+    },
     /// LST-4: диагностики образа группами (`vect_db::image_diagnostic_groups`:
     /// открытие и, у дампа, обходы релокаций и куч). Ответ —
     /// `Msg::Diagnostics`; окно «Диагностики» и чип панели инструментов.
@@ -600,6 +621,23 @@ pub enum Msg {
     DataNames {
         image_id: u64,
         names: Arc<crate::listing_source::DataNames>,
+    },
+    /// Ответ на [`Job::Heaps`].
+    Heaps {
+        image_id: u64,
+        walk: crate::heaps_window::HeapsReply,
+    },
+    /// Ответ на [`Job::HeapCensus`]: перепись и её время; `Err` — почему
+    /// нет (пусто — остановлена).
+    HeapCensus {
+        image_id: u64,
+        census: Result<(Arc<rdex::facts::Census>, std::time::Duration), String>,
+    },
+    /// Ответ на [`Job::HeapObject`].
+    HeapObject {
+        image_id: u64,
+        addr: u64,
+        object: crate::heaps_window::HeapObject,
     },
     /// Ответ на [`Job::Diagnostics`]: группы или почему их нет (образ
     /// закрыт, паника).

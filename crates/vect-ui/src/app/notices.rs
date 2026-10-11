@@ -17,8 +17,10 @@ impl App {
     /// Одно уведомление — тост его группы (общий путь и для мест, у которых
     /// есть `&mut App`, но нет контекста).
     pub(crate) fn notify(&mut self, n: &Notice) {
-        let text = n.text(self.locale(), self.va_bits());
-        self.toasts.push_grouped(n.level(), n.group(), text);
+        let loc = self.locale();
+        let text = n.text(loc, self.va_bits());
+        let action = n.action().map(|a| (loc.t(a.label()).to_owned(), a));
+        self.toasts.push_grouped_with(n.level(), n.group(), text, action);
     }
 
     /// F3 в листинге: следующая по адресу находка текущего поиска после

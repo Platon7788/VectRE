@@ -75,6 +75,7 @@ impl App {
             t.strings.open = false;
             t.strings.copy_limits = egui_vtable::CopyLimits::default();
             t.diagnostics.open = false;
+            t.heaps.open = false;
         }
         // UI-4: окна сцен «Конфликты», «Сессии», «Отладка» и их данные.
         self.debug_open = false;

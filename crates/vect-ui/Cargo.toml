@@ -110,7 +110,7 @@ axum.workspace       = true
 # Включает только dev-зависимость пакета на себя (как `test-hooks` у
 # vect-mcp): сборка `vect-ui.exe` его не видит. С ней же — `shots`: сцены
 # UI, отрисованные без окна в PNG (`cargo xtask shots`).
-test-harness = ["dep:png"]
+test-harness = ["dep:png", "rdex/serde"]
 # MCP-1 (остаток 7e): пробный `mimalloc` под `prof-alloc` для замера
 # `agent_load` (`vect_perf::trial_alloc`); сборка пользователя его не видит.
 mimalloc-trial = ["vect-perf/mimalloc-trial"]

@@ -17,8 +17,8 @@
 use std::fmt;
 
 use rdex::facts::{
-    CancelProbe, DataMapOptions, FunctionMapOptions, HeapWalkOptions, PointerTableOptions,
-    ReadOptions, RecoverOptions,
+    CancelProbe, CensusOptions, DataMapOptions, FunctionMapOptions, HeapWalkOptions,
+    PointerTableOptions, ReadOptions, RecoverOptions,
 };
 
 /// Чтение отменено пробой [`Cancel`]: частичного результата нет, и
@@ -106,6 +106,14 @@ impl Cancel {
         match &self.0 {
             Some(probe) => DataMapOptions::new().cancel(probe.clone()),
             None => DataMapOptions::new(),
+        }
+    }
+
+    /// Опции переписи объектов дампа (K2, UI-5): только проба.
+    pub(crate) fn census_options(&self) -> CensusOptions {
+        match &self.0 {
+            Some(probe) => CensusOptions::new().with_cancel(probe.clone()),
+            None => CensusOptions::new(),
         }
     }
 

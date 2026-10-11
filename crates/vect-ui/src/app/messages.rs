@@ -504,6 +504,11 @@ impl App {
                 self.on_listing_chunk(image_id, key, generation, lines, arrows);
                 self.on_chunk_tips(image_id, key, generation, tips);
             }
+            Msg::Heaps { image_id, walk } => self.on_heaps(image_id, walk),
+            Msg::HeapCensus { image_id, census } => self.on_heap_census(image_id, census),
+            Msg::HeapObject { image_id, addr, object } => {
+                self.on_heap_object(image_id, addr, object);
+            }
             Msg::DataMapReady { image_id, base, groups } => {
                 self.on_data_map_ready(image_id, base, groups);
             }
@@ -688,6 +693,9 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::DataNames { image_id }
         | Job::Diagnostics { image_id }
         | Job::DataMap { image_id, .. }
+        | Job::Heaps { image_id, .. }
+        | Job::HeapCensus { image_id, .. }
+        | Job::HeapObject { image_id, .. }
         | Job::WarmSignatures { image_id, .. }
         | Job::ImageFacts { image_id }
         | Job::Regions { image_id }
@@ -736,6 +744,9 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::DataNames { image_id, .. }
         | Msg::Diagnostics { image_id, .. }
         | Msg::DataMapReady { image_id, .. }
+        | Msg::Heaps { image_id, .. }
+        | Msg::HeapCensus { image_id, .. }
+        | Msg::HeapObject { image_id, .. }
         | Msg::SignaturesWarmed { image_id, .. }
         | Msg::ImageFacts { image_id, .. }
         | Msg::Regions { image_id, .. }

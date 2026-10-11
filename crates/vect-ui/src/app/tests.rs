@@ -6,6 +6,7 @@ mod autoanalyze_strip;
 mod basics;
 mod functions_table;
 mod graph_refresh;
+mod heaps;
 mod hub;
 mod layout;
 mod listing;

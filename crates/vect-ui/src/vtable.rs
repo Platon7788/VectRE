@@ -286,6 +286,9 @@ pub struct ImageTables {
     /// UI-4: окно «Отладка» образца-дампа — раздел, таблицы, фильтры,
     /// дерево нитей.
     pub(crate) debug: crate::debug_pane::DebugTables,
+    /// UI-5: окно «Кучи» вкладки-дампа — данные обхода и переписи, дерево,
+    /// таблица блоков, выбор. Закрытие вкладки останавливает их задания.
+    pub(crate) heaps: crate::heaps_window::HeapsWindow,
     /// Дерево Импортов: арена `egui-vtree` (DLL→импорт) + `TreeState` +
     /// множество свёрнутых библиотек по имени, чтобы экспанды переживали
     /// смену фильтра/сортировки. `imports: TableState` больше не хранит
@@ -394,6 +397,7 @@ impl Default for ImageTables {
             strings: crate::strings_window::StringsWindow::default(),
             diagnostics: crate::diagnostics_window::DiagnosticsWindow::default(),
             debug: crate::debug_pane::DebugTables::default(),
+            heaps: crate::heaps_window::HeapsWindow::default(),
             imports_tree: ImportsTree::default(),
             synced_pos: None,
             synced_rva: None,

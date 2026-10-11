@@ -31,6 +31,7 @@ mod gpu;
 mod graph;
 #[cfg(any(test, feature = "test-harness"))]
 pub mod harness;
+mod heaps_window;
 mod hex_menu;
 mod hex_pane;
 mod i18n;

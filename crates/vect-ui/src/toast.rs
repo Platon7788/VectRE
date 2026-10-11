@@ -27,6 +27,9 @@ struct Toast {
     group: Option<u64>,
     /// Сколько раз пришла группа (1 — без счётчика).
     count: u32,
+    /// UI-5: кнопка тоста — подпись и действие
+    /// ([`crate::notice::Notice::Offer`]).
+    action: Option<(String, crate::notice::NoticeAction)>,
 }
 
 impl Toast {
@@ -66,12 +69,26 @@ impl ToastState {
     /// UI-3: тост группы `group`. Если тост этой группы ещё виден — его
     /// текст обновляется, счётчик растёт, срок продлевается; журнал (Консоль)
     /// получает только первое уведомление группы. `true` — тост новый.
+    #[cfg(test)]
     pub fn push_grouped(&mut self, level: ToastLevel, group: u64, text: impl Into<String>) -> bool {
+        self.push_grouped_with(level, group, text, None)
+    }
+
+    /// Тост группы (как `push_grouped` тестов) с кнопкой (UI-5): её нажатие вернёт
+    /// [`Self::show`].
+    pub(crate) fn push_grouped_with(
+        &mut self,
+        level: ToastLevel,
+        group: u64,
+        text: impl Into<String>,
+        action: Option<(String, crate::notice::NoticeAction)>,
+    ) -> bool {
         let text = text.into();
         let now = Instant::now();
         if let Some(t) = self.items.iter_mut().find(|t| t.group == Some(group) && t.until > now) {
             t.text = text;
             t.level = level;
+            t.action = action;
             t.count = t.count.saturating_add(1);
             t.until = now + Duration::from_secs(TOAST_SECS);
             return false;
@@ -82,6 +99,9 @@ impl ToastState {
             ToastLevel::Info => tracing::info!(%text, "toast"),
         }
         self.push_item(level, text, Some(group));
+        if let Some(t) = self.items.back_mut() {
+            t.action = action;
+        }
         true
     }
 
@@ -99,6 +119,7 @@ impl ToastState {
             until: Instant::now() + Duration::from_secs(TOAST_SECS),
             group,
             count: 1,
+            action: None,
         });
     }
 
@@ -127,11 +148,17 @@ impl ToastState {
         self.items.iter().map(|t| t.shown().into_owned()).collect()
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, tokens: &Tokens) {
+    /// Нарисовать тосты; ответ — нажатые кнопки тостов (UI-5).
+    pub(crate) fn show(
+        &mut self,
+        ctx: &egui::Context,
+        tokens: &Tokens,
+    ) -> Vec<crate::notice::NoticeAction> {
         let now = Instant::now();
         self.items.retain(|t| t.until > now);
+        let mut acted = Vec::new();
         if self.items.is_empty() {
-            return;
+            return acted;
         }
         ctx.request_repaint_after(Duration::from_millis(200));
 
@@ -150,6 +177,7 @@ impl ToastState {
                         ToastLevel::Warn => (tokens.warn.to_color32(), tokens.ground.to_color32()),
                         ToastLevel::Info => (tokens.ok.to_color32(), tokens.ground.to_color32()),
                     };
+                    let mut button = None;
                     let resp = Frame::new()
                         .fill(fill)
                         .corner_radius(CornerRadius::same(6))
@@ -157,11 +185,28 @@ impl ToastState {
                         .show(ui, |ui| {
                             ui.set_max_width(396.0);
                             ui.label(RichText::new(toast.shown()).size(12.5).color(fg));
+                            // Кнопка — подписью с рамкой; нажатие ловит
+                            // рамка тоста (она поверх), по месту указателя.
+                            if let Some((label, _)) = &toast.action {
+                                let text = RichText::new(format!("▸ {label}"))
+                                    .size(12.5)
+                                    .strong()
+                                    .underline()
+                                    .color(fg);
+                                button = Some(ui.label(text).rect);
+                            }
                         })
                         .response
                         .on_hover_text("Click to dismiss")
                         .interact(Sense::click());
                     if resp.clicked() {
+                        let at = resp.interact_pointer_pos();
+                        if let (Some(rect), Some(at), Some((_, action))) =
+                            (button, at, toast.action.as_ref())
+                            && rect.expand(3.0).contains(at)
+                        {
+                            acted.push(*action);
+                        }
                         dismiss = Some(i);
                     }
                     ui.add_space(6.0);
@@ -173,5 +218,6 @@ impl ToastState {
         {
             self.items.remove(i);
         }
+        acted
     }
 }
