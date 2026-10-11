@@ -114,8 +114,7 @@ fn the_threads_tree_has_every_frame_and_the_faulting_thread_open() {
 fn ten_thousand_handles_are_all_rows_and_the_frame_stays_cheap() {
     let m = meta(10_000, 200, 30);
     let ctx = ctx();
-    let mut st = DebugTables::default();
-    st.section = Some(Section::Handles);
+    let mut st = DebugTables { section: Some(Section::Handles), ..DebugTables::default() };
     let _ = frame_of(&ctx, &m, &mut st);
     let syms = SymbolIndex::new();
     let cx =

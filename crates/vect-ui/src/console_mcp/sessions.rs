@@ -64,11 +64,11 @@ pub(crate) struct AgentsSeen {
 
 impl AgentsSeen {
     /// Агенты на ревизию `rev`; `records` зовётся только при её смене.
-    pub(crate) fn of<'a>(
-        &'a mut self,
+    pub(crate) fn of(
+        &mut self,
         rev: u64,
         records: impl FnOnce() -> Vec<std::sync::Arc<CallRecord>>,
-    ) -> &'a [AgentSeen] {
+    ) -> &[AgentSeen] {
         if self.rev != Some(rev) {
             self.agents = agents_of(&records());
             self.rev = Some(rev);

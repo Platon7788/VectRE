@@ -77,7 +77,7 @@ impl ThreadNode {
         }
     }
 
-    fn frame<'m>(self, m: &'m DumpMeta) -> Option<&'m rdex::facts::Frame> {
+    fn frame(self, m: &DumpMeta) -> Option<&rdex::facts::Frame> {
         let (stack, frame) = match self {
             Self::Thread { stack, .. } => (stack?, 0),
             Self::Frame { stack, frame } => (stack, frame),
