@@ -89,6 +89,14 @@ fn levels_follow_the_rdex_registry_and_own_table() {
         diagnostic_level("3 module(s) read from their image on disk — the dump holds no page"),
         DiagLevel::Info
     );
+    assert_eq!(
+        diagnostic_level(
+            "debug directory: the payload of debug directory entry 1 (type 2) is only in the \
+             file (34 bytes at file offset 0x1234): not mapped, not read"
+        ),
+        DiagLevel::Info,
+        "R30.2 FileOnly"
+    );
     // Код, которого реестр не знает, — warn.
     assert_eq!(diagnostic_level("x: PE0999: future"), DiagLevel::Warn);
 }
