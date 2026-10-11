@@ -52,6 +52,11 @@ impl App {
         self.view.images().iter().find(|i| i.image_id == image_id)?.entry
     }
 
+    /// База образа (начало листинга: баннер — сцена `banner`).
+    pub(crate) fn shots_base(&self, image_id: u64) -> u64 {
+        self.view.images().iter().find(|i| i.image_id == image_id).map_or(0, |i| i.base)
+    }
+
     /// Закрыть все инструментальные окна и окна вкладок — сцена начинает с
     /// чистого главного окна.
     pub(crate) fn shots_close_windows(&mut self) {
