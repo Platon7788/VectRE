@@ -4479,3 +4479,84 @@ FAIL не по коду: сторож диска (`target` 41,3 ГБ > 40) уд�
 
 **Ресурсы.** `CARGO_BUILD_JOBS=6`, `TMP`/`TEMP` — `target/tmp`, скретч
 `E:/tmp/ui1` (удалён). FACTS — 20.
+
+## UI-2 — сплиттеры, «Окна ▾», «Типы», подпись баннера (сделано 2026-10-11, ветка `stage-ui-2`, не влита)
+
+**UIA-4.** Дерево egui_tiles всегда было одним листом «Листинг»
+(`insert_pane` нигде, `tiles::load` уводил Graph/C/Hex). Листинг теперь
+рисуется прямо в блоке контента (`App::workspace`); удалены `tiles.rs`,
+`impl Behavior`, шапка перетаскивания, мёртвая ветка панели графа в доке,
+`PaneBehavior`, `[tiles] layout` и зависимость `egui_tiles` (из
+`Cargo.lock` ушли `egui_tiles` и `enumn`). Старый `VectRE.app` с `[tiles]`
+грузится, ключ не читается и при следующей записи не пишется (тест).
+
+**SPLIT-UI — вердикт** — sequence, «UI-2 — сделано»: штатные
+`egui::Panel` со стилем из токенов (победитель), egui-docking не проходит
+ворота «минимум на панель» и вида, отдельного сплиттера нет ни в одном
+крейте. Устройство (`vect-ui/src/splitter.rs`): `styled(ui, gap, show)`
+ставит на вызов панели `noninteractive.bg_stroke` = 1 px `hair` (линия
+покоя, `show_separator_line(true)`), `hovered.fg_stroke` = 2 px
+`hair`/`accent` 50 %, `active.fg_stroke` = 2 px `accent` и
+`resize_grab_radius_side` = `gap / 2`, затем возвращает стиль; содержимое
+панели рисуется исходным стилем. Зазор 10 px = поле панели 5 + линия 1
+(egui резервирует её во внешнем поле) + остаток 4 у соседа: линия у
+середины зазора, ребро панели — на ней, захват — ребро ± 5. Прежний
+радиус захвата 10 «на остаток кадра» убран. Грип «⋮» / «• • •» — на
+линии. Размеры — `[layout] left_width / segments_height` (внешние px
+панели; 0 — умолчание): запоминаются, когда кнопка отпущена и размер
+разошёлся с запомненным больше чем на 1 px, общим отложенным путём
+`save_settings`; при старте — `default_size` панели. Минимумы на панель
+прежние (колонка ≥ 314 px блоков, Сегменты ≥ заголовок + шапка + 2
+строки).
+
+**Тесты (новые).** layout: линия покоя одна, у середины зазора, цвет и
+толщина токена; перетаскивание обоих сплиттеров → `[layout]`, новый App
+с этими настройками в чистом контексте показывает те же размеры;
+колонка не уже минимума. splitter: зазор = поле + линия + остаток;
+три состояния из палитры; стиль после панели прежний. settings: `[layout]`
+туда-обратно, `[tiles]` старого файла игнорируется и не пишется,
+размеры вне диапазона обрезаются. tool_windows: на полосе 14 чипов
+(7 текстовых), меню «Окна ▾» — пункты и клавиши, «Отладки» на PE нет;
+Ctrl+Shift+I/E/D открывают окна, M на PE — нет; «Типы» / "Types".
+vect-theme: знаки подписи баннера есть в цепочке (по cmap — `has_glyph`
+epaint ложно отрицателен для знаков грани с глифом замены).
+
+**«Окна ▾».** `app/windows_menu.rs`: `WindowItem` (Импорты, Экспорты,
+Диагностики, Отладка — только минидамп, Поиск, Консоль), меню —
+`egui::Popup::menu` под чипом со стилем `menu_style` (готового меню
+панели в egui-custom-mods нет), `Button::shortcut_text` — клавиша,
+`selected` — окно открыто. Новые клавиши Ctrl+Shift+I / E / D / M —
+свободны у egui-listing и egui-hex (там Ctrl+Shift — C, Z и цифры
+закладок); консоль подписана «`», а не egui-шным «Backtick». Чип
+«Диагностик» ушёл: число строк — в пункте, подсказка по уровням — на
+пункте, жёлтый тон при warn/error — у чипа «Окна ▾», пока окна меню
+закрыты.
+
+**Подпись баннера.** Глифов хватает: fontTools и тест по cmap —
+`┻┳═━∀` в Noto Sans Mono, `︻一シ` в Yu Gothic (`SysCjkJp`), у MS Gothic
+нет U+FE3B (его тогда даёт YaHei из `SysCjkSc`). Снимок с догрузом
+шрифтов после первого кадра листинга (временная правка сцены, не
+коммитилась) — вид тот же: egui-listing сбрасывает галлеи по зонду
+атласа. Тонкость «винтовки» — гарнитуры на 12 px; загрузчик не менялся.
+Своя гарнитура для отрезка — просьба 3 в egui-listing.
+
+**WIP egui-custom-mods.** egui-host (`fonts.rs`) и `Cargo.lock` у них —
+незакоммиченная WIP; сборку VectRE не ломала. В `VECTRE-FEEDBACK.md`
+только дописан раздел «UI-2».
+
+**Проверки.** `cargo xtask check`: fmt, clippy, clippy-shipped, doc, doc-private,
+tests (2609 с) — PASS; шаг doctests остановил сторож диска (`target`
+47,6 ГБ > 40) — `cargo clean`, повтор `check doctests deny` — PASS / PASS
+(8/8). `cargo test -p vect-ui --lib` — 693 PASS; один прогон раньше —
+`project_hub::tests::dnd_ui::invalid_targets_are_rejected_with_no_drop`
+FAIL под параллельной нагрузкой, отдельно 3/3 и полный повтор — PASS
+(нестабилен, к UI-2 не относится). `gui_mirror_test` (release, один раз) —
+PASS, 5 тестов. Снимки: `target/shots/ui-2/{main,splitter-hover,splitter-drag,windows-menu,banner,recovery}.png`.
+
+**Снимки** (`cargo xtask shots --batch ui-2`, RTX 3060 DX12):
+`target/shots/ui-2/{main,splitter-hover,splitter-drag,windows-menu,banner,recovery}.png`.
+«До» не снимали (решение владельца).
+
+**Ресурсы.** `CARGO_BUILD_JOBS=6`, `TMP`/`TEMP` — `target/tmp`, скретч
+`E:/tmp/ui2` (удалён). FACTS — 20 (у rdex в рабочем дереве агента — 21, в
+`main` — 20).
