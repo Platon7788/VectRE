@@ -101,6 +101,29 @@ local scratch and never required to build, test or pass a gate.
   The `cargo xtask` alias lives in the
   tracked `.cargo/config.toml`; without it use `cargo run -p xtask --`.
 
+## UI testing
+
+- **Logic of the UI** — `App` without a window: `cargo test -p vect-ui`
+  (`app/tests/*`: `ctx.run_ui` over `App::ui` with the real theme and
+  fonts; `egui-test-rig` for clicks, keys, text hits; `harness.rs` /
+  `GuiHarness` for a live pool, worker and MCP host).
+- **What the owner sees — screenshots without a window:**
+  `cargo xtask shots [--batch <name>] [<scene>...]` →
+  `target/shots/<name>/<scene>.png` (name defaults to the git branch).
+  `vect_ui::shots` (feature `test-harness`) runs a real `App` (default
+  settings, MCP host off, a three-sample corpus project in
+  `target/shots/<name>/.work`, removed after), paints `App::ui` with the
+  window's own `run_frame`, theme, fonts (incl. the system fallbacks) and
+  icons, renders it with `egui_wgpu` into a DX12 texture and writes PNG,
+  1600 × 1000 at `pixels_per_point = 1`. No OS window at any step; never
+  launch `vect-ui.exe` to look at the UI. GPU first, WARP when there is
+  none; `VECTRE_SHOTS_SOFTWARE=1` forces WARP. The run sets `TMP`/`TEMP`
+  to `target/tmp` and its own app dir.
+- Scenes live in `crates/vect-ui/src/shots.rs` (`SCENES`, `Stage::scene`);
+  App-side handles in `app/shots_api.rs`. A UI batch adds the scenes it
+  changes and hands the owner the PNG paths (only the final state — no
+  before/after runs).
+
 ## Layout
 - `crates/` — 18 workspace members, one responsibility each
   (see the crate table in `docs/VectRE-Concept-v2.4.md`)
