@@ -39,13 +39,16 @@ macro_rules! keys {
 }
 
 // После `keys!`: область видимости `macro_rules!` текстовая.
-// Таблица ключей — три темы: `keys_notices` (уведомления, меню hex/графа)
+// Таблица ключей — темы: `keys_tables` (таблицы, копирование, UI-4),
+// `keys_notices` (уведомления, меню hex/графа)
 // и `keys_windows` (окна, вкладки, черновики) дописывают строки к основной
-// `keys` через `notice_keys!(main_keys)` → `window_keys!`.
+// `keys` через `table_keys!(main_keys)` → `notice_keys!` → `window_keys!`.
 #[macro_use]
 mod keys_windows;
 #[macro_use]
 mod keys_notices;
+#[macro_use]
+mod keys_tables;
 mod keys;
 #[cfg(test)]
 mod tests;

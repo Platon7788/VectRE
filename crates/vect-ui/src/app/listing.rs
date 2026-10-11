@@ -172,7 +172,7 @@ impl App {
         image_id: u64,
         key: u64,
         generation: u64,
-        tips: Vec<(u64, String)>,
+        tips: Vec<crate::data_items::ChunkTip>,
     ) {
         if let Some(doc) = self.docs.get_mut(&image_id)
             && doc.generation() == generation
@@ -406,15 +406,16 @@ impl App {
                 let cols = crate::vtable::function_columns(loc, bits);
                 let shown = tables.functions.filtered_len_with(rows, &fctx, rows_version, &cols);
                 // Поиск — над таблицей: таблица забирает всю высоту блока.
-                // `shown / total` — только подсказкой поля при активном фильтре.
-                let field = crate::vtable::filter_bar(
+                // «N из M» — общий счёт в поле при активном фильтре (UI-4).
+                crate::vtable::filter_bar_counted(
                     ui,
+                    loc,
                     loc.t(Key::FunctionsFilterHint),
                     &mut self.function_filter,
+                    !filter.is_empty(),
+                    shown,
+                    total,
                 );
-                if !filter.is_empty() {
-                    field.on_hover_text(format!("{shown} / {total}"));
-                }
                 // Выделение таблицы — за выбранной функцией (листинг,
                 // навигатор, поиск): подводится при смене, не каждый кадр.
                 if tables.synced_rva != current_rva {

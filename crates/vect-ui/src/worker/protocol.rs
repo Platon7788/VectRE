@@ -660,7 +660,7 @@ pub enum Msg {
         arrows: Vec<ChunkArrow>,
         /// F21: подсказки строк данных с типом из карты данных — адрес →
         /// вид, тип, ступень и доказательство rdex.
-        tips: Vec<(u64, String)>,
+        tips: Vec<crate::data_items::ChunkTip>,
         /// Эхо `Job::ListingChunk::generation` (UI-V-3).
         generation: u64,
     },

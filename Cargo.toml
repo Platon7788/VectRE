@@ -35,6 +35,9 @@ egui-vtable = { path = "../egui-custom-mods/egui-vtable" }
 egui-vtree  = { path = "../egui-custom-mods/egui-vtree" }
 egui-window = { path = "../egui-custom-mods/egui-window" }
 egui-modal  = { path = "../egui-custom-mods/egui-modal" }
+# Общее ядро компонентов: `input::take_copy_request` (UI-4) — тот же разбор
+# Ctrl+C / `Event::Copy`, что у самих виджетов.
+egui-mods-core = { path = "../egui-custom-mods/egui-mods-core" }
 egui-listing = { path = "../egui-custom-mods/egui-listing" }
 egui-tabs    = { path = "../egui-custom-mods/egui-tabs" }
 # RV-H H7: hex-панель образа (источник с дырками, регионы секций, goto).

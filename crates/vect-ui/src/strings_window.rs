@@ -37,6 +37,7 @@
 //! порядок на 10⁶ — 30–100 мс фильтр, 0,2–0,65 с сортировка (в фоне).
 
 mod body;
+mod copy;
 mod filter;
 mod table;
 
@@ -158,6 +159,9 @@ pub(crate) struct StringsWindow {
     /// Сколько занял последний расчёт порядка (строка состояния, замер).
     pub last_took: Option<Duration>,
     menu: Option<Menu>,
+    /// UI-4: предел копирования (крейта по умолчанию; сцена снимков
+    /// `strings-copy-truncated` ставит малый).
+    pub(crate) copy_limits: egui_vtable::CopyLimits,
     /// Виды, что есть в строках (для флажков): считаются раз на строки.
     kinds: Option<(Arc<[StrRow]>, Vec<StringKind>)>,
 }
@@ -178,6 +182,7 @@ impl Default for StringsWindow {
             generation: 0,
             last_took: None,
             menu: None,
+            copy_limits: egui_vtable::CopyLimits::default(),
             kinds: None,
         }
     }

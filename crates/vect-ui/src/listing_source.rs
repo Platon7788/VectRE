@@ -402,10 +402,8 @@ impl ListingSource for DocSource<'_> {
             && ctx.prev.is_none_or(|p| p.address != ctx.line.address)
             && let Some(tip) = ctx.line.address.and_then(|a| self.doc.tip_at(a))
         {
-            let mut lines = tip.lines();
-            if let Some(title) = lines.next() {
-                out.title(title);
-            }
+            let (title, lines) = crate::data_items::DataIndex::typed_tip(tip, self.names.loc);
+            out.title(title);
             for l in lines {
                 out.push(egui_listing::HintKind::Text, l);
             }

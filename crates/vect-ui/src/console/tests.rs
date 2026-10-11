@@ -271,17 +271,21 @@ fn paints_at_min_and_wide_sizes_without_a_window() {
     assert!(state.filtered.is_empty());
 }
 
-/// A14: level column carries a `CellStyle { fg, bg }` (эмуляция pill-
-/// badge) для всех уровней; остальные — только `fg`.
+/// UI-4: уровень — плашка `CellKind::Badge` с цветами уровня для всех
+/// уровней (A14 эмулировал её `CellStyle { fg, bg }`); остальные — `fg`.
 #[test]
-fn level_cell_style_carries_bg_and_fg_for_every_level() {
+fn level_cell_is_a_badge_in_the_level_colours_for_every_level() {
     let tokens = vect_theme::NXT_DARK;
     for lvl in [LogLevel::Trace, LogLevel::Debug, LogLevel::Info, LogLevel::Warn, LogLevel::Error] {
         let e = entry(lvl, "vect_ui::x");
         let row = LogTableRow { entry: Arc::new(e), pal: test_palette(&tokens) };
-        let s = row.cell_style(COL_LEVEL).expect("level cell has style");
-        assert!(s.fg.is_some(), "{lvl:?} fg");
-        assert!(s.bg.is_some(), "{lvl:?} bg");
+        let (fg, bg) = level_palette(lvl);
+        assert_eq!(
+            row.cell_kind(COL_LEVEL),
+            egui_vtable::CellKind::Badge { fg, bg, corner_radius: None },
+            "{lvl:?}"
+        );
+        assert!(row.cell_style(COL_LEVEL).is_none(), "the badge carries the colours");
         // time — только fg, без фона.
         let ts = row.cell_style(COL_TIME).expect("time style");
         assert!(ts.fg.is_some() && ts.bg.is_none());

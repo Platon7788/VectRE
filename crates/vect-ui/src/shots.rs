@@ -17,6 +17,7 @@
 //! всегда 1600 × 1000 при `pixels_per_point = 1`.
 
 mod gpu;
+mod ui4;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -66,17 +67,25 @@ pub const SCENES: &[(&str, &str)] = &[
     ("hex-menu", "right click on a hex byte, «Копировать как» open"),
     ("graph-menu", "right click on a CFG block of the first tab"),
     ("graph-tab2", "the Graph window on the third tab: its own CFG"),
-    ("typed-data", "the second tab's listing at __security_cookie: a typed global, its proof tip"),
+    ("typed-data", "the second tab's listing at __security_cookie: a typed global and its xrefs"),
+    ("typed-data-tip", "the same line hovered: the proof tip (i18n)"),
     // Последней: кнопка остаётся нажатой, а размер колонки — в памяти egui.
     ("splitter-drag", "the column splitter dragged 60 px to the right, button held"),
 ];
+
+/// Все сцены: [`SCENES`], затем сцены UI-4 ([`ui4::SCENES`]), но
+/// `splitter-drag` — последней (кнопка остаётся нажатой).
+fn all_scenes() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    let (last, head) = SCENES.split_last().expect("scenes");
+    head.iter().chain(ui4::SCENES).chain(std::iter::once(last))
+}
 
 /// Снять сцены `only` (пусто — все) в `out/<сцена>.png`; итог — пути
 /// снимков и строка «чем рисовали».
 pub fn run(corpus: &Path, out: &Path, only: &[String]) -> Result<(Vec<PathBuf>, String)> {
     for name in only {
-        if !SCENES.iter().any(|(s, _)| s == name) {
-            let known: Vec<&str> = SCENES.iter().map(|(s, _)| *s).collect();
+        if !all_scenes().any(|(s, _)| s == name) {
+            let known: Vec<&str> = all_scenes().map(|(s, _)| *s).collect();
             bail!("unknown scene {name:?}; known: {}", known.join(", "));
         }
     }
@@ -88,7 +97,7 @@ pub fn run(corpus: &Path, out: &Path, only: &[String]) -> Result<(Vec<PathBuf>, 
         let mut stage = Stage::new(corpus, &work)?;
         let adapter = stage.gpu.adapter.clone();
         let mut written = Vec::new();
-        for (name, _) in SCENES {
+        for (name, _) in all_scenes() {
             if !only.is_empty() && !only.iter().any(|o| o == name) {
                 continue;
             }
@@ -383,26 +392,11 @@ impl Stage {
                 self.settle(vec![])
             }
             "typed-data" => {
-                let Some(at) = self.cookie else {
-                    bail!("{STRINGS} states no security cookie in its data map");
-                };
-                self.app.shots_activate(self.strings);
-                self.app.listing_goto(at);
-                // Карту строит фон (задание диагностик); чанк пересобирается
-                // с типами, когда она готова.
-                let deadline = Instant::now() + HANG;
-                loop {
-                    self.settle(vec![])?;
-                    if self.text_rect("__security_cookie").is_some() {
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        bail!("the typed global __security_cookie is not painted");
-                    }
-                }
-                let Some(r) = self.text_rect("__security_cookie") else {
-                    bail!("the typed global __security_cookie is not painted");
-                };
+                self.typed_cookie()?;
+                self.settle(vec![])
+            }
+            "typed-data-tip" => {
+                let r = self.typed_cookie()?;
                 // Указатель на имени: подсказка с доказательством.
                 let on = r.center();
                 self.pointer = Some(on);
@@ -412,7 +406,32 @@ impl Stage {
                 }
                 self.settle(vec![])
             }
-            other => bail!("unknown scene {other:?}"),
+            other => match self.scene_ui4(other) {
+                Some(done) => done,
+                None => bail!("unknown scene {other:?}"),
+            },
+        }
+    }
+
+    /// Листинг второй вкладки на `__security_cookie`, когда фон построил
+    /// карту данных и чанк пересобран с типами; итог — место имени.
+    fn typed_cookie(&mut self) -> Result<egui::Rect> {
+        let Some(at) = self.cookie else {
+            bail!("{STRINGS} states no security cookie in its data map");
+        };
+        self.app.shots_activate(self.strings);
+        self.app.listing_goto(at);
+        // Карту строит фон (задание диагностик); чанк пересобирается
+        // с типами, когда она готова.
+        let deadline = Instant::now() + HANG;
+        loop {
+            self.settle(vec![])?;
+            if let Some(r) = self.text_rect("__security_cookie") {
+                return Ok(r);
+            }
+            if Instant::now() >= deadline {
+                bail!("the typed global __security_cookie is not painted");
+            }
         }
     }
 

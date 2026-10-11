@@ -36,20 +36,25 @@ impl McpPalette {
 }
 
 /// Цвет итога — как у уровня журнала (спек §9.4): ok — ink, refused —
-/// warn, invalid / internal — error, cancelled — muted.
-fn outcome_style(o: Outcome, pal: McpPalette) -> CellStyle {
+/// warn, invalid / internal — error, cancelled — muted. Отказы — плашкой
+/// (`CellKind::Badge`, UI-4), как уровень в журнале программы.
+fn outcome_style(o: Outcome, pal: McpPalette) -> Option<CellStyle> {
     match o {
-        Outcome::Ok => CellStyle { fg: Some(pal.ink), bg: None },
-        Outcome::Refused => {
-            let (fg, bg) = level_palette(LogLevel::Warn);
-            CellStyle { fg: Some(fg), bg: Some(bg) }
-        }
-        Outcome::Invalid | Outcome::Internal => {
-            let (fg, bg) = level_palette(LogLevel::Error);
-            CellStyle { fg: Some(fg), bg: Some(bg) }
-        }
-        Outcome::Cancelled => CellStyle { fg: Some(pal.muted), bg: None },
+        Outcome::Ok => Some(CellStyle { fg: Some(pal.ink), bg: None }),
+        Outcome::Cancelled => Some(CellStyle { fg: Some(pal.muted), bg: None }),
+        Outcome::Refused | Outcome::Invalid | Outcome::Internal => None,
     }
+}
+
+/// Плашка итога-отказа; `None` — итог текстом ([`outcome_style`]).
+fn outcome_badge(o: Outcome) -> Option<egui_vtable::CellKind> {
+    let level = match o {
+        Outcome::Refused => LogLevel::Warn,
+        Outcome::Invalid | Outcome::Internal => LogLevel::Error,
+        Outcome::Ok | Outcome::Cancelled => return None,
+    };
+    let (fg, bg) = level_palette(level);
+    Some(egui_vtable::CellKind::Badge { fg, bg, corner_radius: None })
 }
 
 pub(super) fn unix_ms(r: &CallRecord) -> u64 {
@@ -109,9 +114,16 @@ impl TableRow for McpRow {
             COL_TIME | COL_SIZE => fg(self.pal.muted),
             COL_TOOL => fg(self.pal.ink),
             COL_ARGS | COL_IMAGE | COL_MS => fg(self.pal.ink_dim),
-            COL_OUTCOME => Some(outcome_style(self.rec.outcome, self.pal)),
+            COL_OUTCOME => outcome_style(self.rec.outcome, self.pal),
             COL_WRITE => fg(self.pal.accent),
             _ => None,
+        }
+    }
+
+    fn cell_kind(&self, col: usize) -> egui_vtable::CellKind {
+        match col {
+            COL_OUTCOME => outcome_badge(self.rec.outcome).unwrap_or_default(),
+            _ => egui_vtable::CellKind::Text,
         }
     }
 

@@ -1,16 +1,15 @@
 //! Тело окна строк: состояние, таблица, фильтры, строка состояния, копирование, контекстное меню.
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use egui::{RichText, Ui};
-use egui_vtable::{TableState, virtual_table_with};
+use egui_vtable::{ColumnDef, virtual_table_with};
 
-use super::filter::{escape_text, kind_label};
+use super::copy::{CopyAs, copy};
+use super::filter::kind_label;
 use super::table::{StrCtx, StrIx, columns};
 use super::{Menu, StringsAction, StringsFrame, StringsWindow};
 use crate::i18n::{Key, Locale};
-use crate::shell::va_digits;
 use crate::theme::{danger, muted};
 use crate::view::{LoadState, StrRow};
 
@@ -43,9 +42,11 @@ pub(super) fn body(
         state_line(ui, loc.t(Key::StringsEmpty), muted());
         return None;
     }
-    controls(ui, loc, win, &rows);
     let ctx = ui.ctx().clone();
     win.sync_view(&rows, fr.xrefs, move || ctx.request_repaint());
+    // Счёт — по порядку на экране (фон ещё считает новый — прежний).
+    let shown_len = win.shown.as_ref().map_or(rows.len(), |s| s.order.len());
+    controls(ui, loc, win, &rows, shown_len);
     if let Some(err) = win.error() {
         state_line(ui, &loc.t(Key::StringsRegexError).replace("{err}", err), danger());
     }
@@ -64,14 +65,25 @@ pub(super) fn body(
     let generation = shown.generation;
     let xrefs = fr.xrefs.filter(|x| x.len() == shown_rows.len()).map(|x| &**x);
     let cx = StrCtx { rows: &shown_rows, xrefs, bits: fr.bits, loc };
+    // UIB-2: пока фон считает новый порядок, на экране прежний — выделение,
+    // активация и копирование ждут (`egui-vtable`: принятая внешняя
+    // сортировка и готовность взаимодействий).
+    let accepted = shown.key.sort;
+    win.table.set_accepted_external_sort(accepted);
+    win.table.set_prepared_interactions_ready(!win.filtering());
 
-    let status_h = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+    let status = status_text(fr, win);
+    let status_h = if status.is_empty() {
+        0.0
+    } else {
+        ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y
+    };
     let table_h = (ui.available_height() - status_h).max(0.0);
     let table_id = egui::Id::new(("vect_strings_table", fr.image_id));
     let cols = columns(loc, fr.bits);
     let mut cfg = crate::vtable::table_config();
     cfg.selection = egui_vtable::Selection::Multi;
-    // Ctrl+C — адрес и текст, не все колонки (ниже).
+    // Ctrl+C — своя форма (текст; Ctrl+Shift+C — адрес ⇥ текст), ниже.
     cfg.copy_to_clipboard = false;
     let theme = crate::theme::table_theme();
     let events = ui
@@ -90,7 +102,9 @@ pub(super) fn body(
             )
         })
         .inner;
-    status_line(ui, fr, win, order.len(), shown_rows.len());
+    if !status.is_empty() {
+        state_line(ui, &status, muted());
+    }
 
     let addr_of = |pos: usize| order.get(pos).and_then(|ix| cx.row(*ix)).map(|r| r.addr);
     let mut action =
@@ -104,28 +118,27 @@ pub(super) fn body(
         win.menu = Some(Menu { row: ix.0, pos: at, fresh: true });
     }
     let focused = ui.memory(|m| m.has_focus(table_id));
-    if focused {
-        let (copy, xref) = ui.input(|i| {
-            let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy))
-                || (i.modifiers.command && i.key_pressed(egui::Key::C));
-            let xref = i.modifiers.is_none() && i.key_pressed(egui::Key::X);
-            (copy, xref)
-        });
-        if copy {
-            copy_selection(ui.ctx(), &cx, &order, &win.table);
+    if focused && !win.filtering() {
+        // Shift — до `take_copy_request`: тот сводит `Event::Copy` и
+        // Ctrl(+Shift)+C в один запрос и забирает их из ввода.
+        let shift = ui.input(|i| i.modifiers.shift);
+        if egui_mods_core::input::take_copy_request(ui) {
+            let what = if shift { CopyAs::AddrText } else { CopyAs::Text };
+            copy(ui.ctx(), what, &cx, &order, &win.table, &cols, win.copy_limits);
         }
+        let xref = ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::X));
         if xref && let Some(addr) = win.table.cursor().and_then(addr_of) {
             action = Some(StringsAction::Xrefs(addr));
         }
     }
-    if let Some(a) = context_menu(ui, &cx, &order, win) {
+    if let Some(a) = context_menu(ui, &cx, &order, &cols, win) {
         action = Some(a);
     }
     action
 }
 
 /// Поле фильтра, переключатель regex, наименьшая длина, флажки видов.
-fn controls(ui: &mut Ui, loc: Locale, win: &mut StringsWindow, rows: &Arc<[StrRow]>) {
+fn controls(ui: &mut Ui, loc: Locale, win: &mut StringsWindow, rows: &Arc<[StrRow]>, shown: usize) {
     let kinds = win.kinds_of(rows).to_vec();
     ui.horizontal(|ui| {
         // Правая часть — справа налево, поле фильтра забирает остаток.
@@ -152,76 +165,48 @@ fn controls(ui: &mut Ui, loc: Locale, win: &mut StringsWindow, rows: &Arc<[StrRo
                 .on_hover_text(loc.t(Key::StringsRegexTip));
             let hint =
                 if win.filter.regex { Key::StringsRegexHint } else { Key::StringsFilterHint };
-            ui.add(
-                egui::TextEdit::singleline(&mut win.filter.text)
-                    .hint_text(loc.t(hint))
-                    .desired_width(ui.available_width()),
+            // Общее поле фильтра таблиц и общий счёт «N из M» (UIB-2).
+            let active = !win.filter.text.trim().is_empty();
+            crate::vtable::filter_bar_counted(
+                ui,
+                loc,
+                loc.t(hint),
+                &mut win.filter.text,
+                active,
+                shown,
+                rows.len(),
             );
         });
     });
 }
 
-fn status_line(
-    ui: &mut Ui,
-    fr: &StringsFrame<'_>,
-    win: &StringsWindow,
-    shown: usize,
-    total: usize,
-) {
-    let loc = fr.loc;
-    let mut text = loc
-        .t(Key::StringsShown)
-        .replace("{shown}", &shown.to_string())
-        .replace("{total}", &total.to_string());
+/// Строка состояния: фон считает порядок, почему нет XREF; пусто — строки нет.
+fn status_text(fr: &StringsFrame<'_>, win: &StringsWindow) -> String {
+    let mut parts: Vec<&str> = Vec::new();
     if win.filtering() {
-        text.push_str(" · ");
-        text.push_str(loc.t(Key::StringsFiltering));
+        parts.push(fr.loc.t(Key::StringsFiltering));
     }
     if let Some(note) = fr.xrefs_note {
-        text.push_str(" · ");
-        text.push_str(note);
+        parts.push(note);
     }
-    state_line(ui, &text, muted());
-}
-
-/// Выделенные строки — «адрес`<TAB>`текст» по строке, в порядке показа.
-fn copy_selection(ctx: &egui::Context, cx: &StrCtx<'_>, order: &[StrIx], table: &TableState) {
-    let mut sel: Vec<usize> = table.selected().collect();
-    if sel.is_empty() {
-        return;
-    }
-    sel.sort_unstable();
-    let mut out = String::new();
-    for pos in sel {
-        if let Some(r) = order.get(pos).and_then(|ix| cx.row(*ix)) {
-            let _ = writeln!(
-                out,
-                "{:0w$X}\t{}",
-                r.addr,
-                escape_text(&r.text, usize::MAX),
-                w = va_digits(cx.bits)
-            );
-        }
-    }
-    ctx.copy_text(out);
+    parts.join(" · ")
 }
 
 fn context_menu(
     ui: &Ui,
     cx: &StrCtx<'_>,
     order: &[StrIx],
+    cols: &[ColumnDef],
     win: &mut StringsWindow,
 ) -> Option<StringsAction> {
     let menu = win.menu.as_mut()?;
     let set = std::mem::take(&mut menu.fresh).then_some(egui::SetOpenCommand::Bool(true));
     let (row, pos) = (menu.row, menu.pos);
     let r = cx.row(StrIx(row))?;
-    let (addr, len, text) = (r.addr, r.len, r.text.clone());
+    let (addr, len) = (r.addr, r.len);
     let loc = cx.loc;
-    let bits = cx.bits;
     let mut action = None;
-    let mut copy: Option<String> = None;
-    let mut copy_rows = false;
+    let mut copy_as: Option<CopyAs> = None;
     let shown = egui::Popup::new(
         egui::Id::new(("vect_strings_menu", row)),
         ui.ctx().clone(),
@@ -248,24 +233,35 @@ fn context_menu(
             action = Some(StringsAction::Xrefs(addr));
         }
         ui.separator();
-        if item(ui, loc.t(Key::StringsCopyAddr), "") {
-            copy = Some(crate::shell::format_va(addr, bits));
-        }
-        if item(ui, loc.t(Key::StringsCopyText), "") {
-            copy = Some(text.clone());
-        }
-        if item(ui, loc.t(Key::StringsCopyRows), "Ctrl+C") {
-            copy_rows = true;
-        }
+        // Подменю — по выделению (правый клик выделил строку, если она не
+        // была выделена).
+        ui.menu_button(loc.t(Key::StringsCopyAs), |ui| {
+            ui.set_min_width(260.0);
+            for what in CopyAs::MENU {
+                let (key, keys) = copy_as_label(what);
+                if item(ui, loc.t(key), keys) {
+                    copy_as = Some(what);
+                }
+            }
+        });
     });
-    if let Some(text) = copy {
-        ui.ctx().copy_text(text);
+    if let Some(what) = copy_as {
+        copy(ui.ctx(), what, cx, order, &win.table, cols, win.copy_limits);
     }
-    if copy_rows {
-        copy_selection(ui.ctx(), cx, order, &win.table);
-    }
-    if shown.is_none() || action.is_some() {
+    if shown.is_none() || action.is_some() || copy_as.is_some() {
         win.menu = None;
     }
     action
+}
+
+/// Подпись пункта «Копировать как…» и его сочетание клавиш.
+fn copy_as_label(what: CopyAs) -> (Key, &'static str) {
+    match what {
+        CopyAs::Text => (Key::StringsCopyAsText, "Ctrl+C"),
+        CopyAs::AddrText => (Key::StringsCopyAsAddrText, "Ctrl+Shift+C"),
+        CopyAs::Addr => (Key::StringsCopyAsAddr, ""),
+        CopyAs::Row => (Key::StringsCopyAsRow, ""),
+        CopyAs::CLiteral => (Key::StringsCopyAsC, ""),
+        CopyAs::Hex => (Key::StringsCopyAsHex, ""),
+    }
 }

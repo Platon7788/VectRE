@@ -4753,3 +4753,77 @@ doctests, deny — PASS; clippy, clippy-shipped (`needless_borrow` в
 баннере), doc-private (ссылка на `build_chunk`, ставший `#[cfg(test)]`) —
 FAIL → исправлено, повтор clippy / clippy-shipped / doc-private / fmt —
 PASS.
+
+## UI-4 — UIB-2 + UIB-6: таблицы на компонентах (сделано 2026-10-11, ветка `stage-ui-4`, не влита)
+
+**Дефект снимка F21.** «Шесть пустых строк» под `__security_cookie` —
+продолжения `DATA XREF` (4 кода + `.rdata`), закрытые подсказкой снимка.
+Своя доля: `chunk_build/typed.rs` вставлял заголовок `тип · ступень`
+отдельным комментарием, если у первой ссылки есть переход, — ссылки съезжали
+на строку. Теперь заголовок — префикс первого комментария (ссылка
+сохраняется). Подсказка: в чанке — строка карты (`data_items::ChunkTip`),
+текст — `DataIndex::typed_tip(row, loc)` при наведении (ключи
+`TypedKind*`, `TypedTier*`, `TypedTip*`); текст доказательства — как сказал
+rdex. Новая таблица ключей `i18n/keys_tables.rs` (цепочка
+`table_keys!(main_keys)` → `notice_keys!` → `window_keys!`).
+`qword_140004080` — без имени (карта K3 его не называет).
+
+**UIB-2.** `vtable/copy.rs` — `bounded()` поверх `CopyLimits` +
+`clipboard::BoundedTsv` крейта: всё влезло — текст; нет — начало (второй
+проход по уместившимся) и `Notice::CopyTruncated` «скопировано N из M —
+превышен предел (…)». «Строки» (`strings_window/copy.rs`): Ctrl+C — текст,
+Ctrl+Shift+C — адрес ⇥ текст (Shift читается до `take_copy_request`),
+«Копировать как…» — 6 форм; `cell` текста полный, `cell_display` — по ширине
+ячейки (не больше 512); байты — из текста и вида с проверкой длины, иначе
+отказ с адресом; `set_accepted_external_sort` +
+`set_prepared_interactions_ready(!filtering)`. `escape_text(…, usize::MAX)`
+переполнял `with_capacity` — исправлено (`saturating_add`). «Диагностики»:
+то же копирование (`DiagCtx::copy_lines`), `take_copy_request`; строка
+состояния без «показано N». Общий счёт — `vtable/filter.rs`
+(`filter_bar_counted`, `shown_of`, ключ `TableShownOf`); `filter_bar`
+без счёта убран. Экспорты и Типы — `filtered_len_with` вместо своего
+прохода с кэшем. Консоль: `CellKind::Badge` у уровня, журнал MCP — у
+отказов. Новая зависимость `egui-mods-core` (живой path-dep).
+
+**UIB-6.** `app/agent/conflicts.rs` — таблица «Конфликтов» (кнопка
+«Перейти» в строке), панель шире при конфликтах; `AgentLane::agents_seen`
+— агенты раз на ревизию журнала (`console_mcp::sessions::AgentsSeen`).
+`console_mcp/sessions.rs` — `SessionsView`: все живые и хранимые закрытые,
+плашка состояния, причины RU/EN. `debug_pane.rs` + `debug_pane/{tables,
+threads}.rs`: переключатель разделов, `egui-vtable` по индексам в
+`DumpMeta`, нити — `egui-vtree` (нить → кадры), переходы Enter / двойным
+кликом, атрибуты дескрипторов скрыты, если все 0; `tree_config` — в
+`vtable.rs`. Вердикты — sequence, «UI-4 — сделано».
+
+**Найдено снимками и исправлено.** Строка хоста MCP ложилась на «Полные
+аргументы» в узкой консоли — переносится на свою строку; дерево нитей без
+фильтра показывало «11 из 45»; колонка адреса «Конфликтов» обрезала VA.
+
+**Тесты (новые).** `worker/tests/typed_data` (строки куки, подсказка RU/EN),
+`vtable/copy` (обрезка по строкам, байтам, просмотру 10⁶), `vtable/filter`
+(счёт в поле, слева от лупы, только когда есть что сказать),
+`strings_window/copy` (все формы, полный текст, отказ байтов, окно: Ctrl+A,
+Ctrl+C на 10⁶ строк → 100 000 и уведомление), `diagnostics_window`
+(`copy_lines`), `console` (Badge), `console_mcp/sessions` (96 строк,
+фильтр, ревизия), `app/agent/conflicts` (> 50 строк), `debug_pane/tests_ui4`
+(ячейки RU/EN, переходы, дерево, 10⁴ дескрипторов). Замер (debug,
+`ten_thousand_handles…`): 10⁴ дескрипторов — медиана кадра 0,80 мс;
+200 нитей × 30 кадров — 0,83 мс.
+
+**Проверки.** `gui_mirror_test` (release, после `cargo clean`: `target`
+был 57 ГБ) — PASS, 5 тестов, 188,5 с. `cargo xtask check` (8 шагов): fmt,
+doc, doc-private, tests (1 257 с), doctests, deny — PASS; clippy и
+clippy-shipped — FAIL (`needless_lifetimes` ×2, пустая строка после
+док-комментария в `tools.rs`, `field_reassign_with_default` в тесте) →
+исправлено (`63eaa564`), повтор fmt / clippy / clippy-shipped — PASS.
+`../remu64` — 99ff51ef, FACTS 21 всю пачку.
+
+**Снимки** (`cargo xtask shots --batch ui-4`, RTX 3060 DX12):
+`target/shots/ui-4/{typed-data,typed-data-tip,strings,strings-copy-as,
+strings-copy-truncated,diagnostics,conflicts,sessions,debug,debug-threads}.png`.
+Данных «Конфликтов», «Сессий» и «Отладки» у корпуса снимков нет —
+подкладывает `app/shots_ui4.rs` (фича `test-harness`). «До» не снимали.
+
+**Ресурсы.** `CARGO_BUILD_JOBS=6`, `TMP`/`TEMP` — `target/tmp`, скретч
+`E:/tmp/ui4` (удалён). `VECTRE-FEEDBACK.md` egui-custom-mods — раздел
+«UI-4» (5 просьб).

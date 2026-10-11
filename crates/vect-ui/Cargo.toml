@@ -26,6 +26,8 @@ egui-vtable.workspace = true
 # Импорты по DLL: дерево с parent/child, экспандами, тем же индексом
 # видимых строк, что и `egui-vtable` (кросс-виджет паритет).
 egui-vtree.workspace = true
+# Общий разбор команды копирования (`input::take_copy_request`, UI-4).
+egui-mods-core.workspace = true
 # Инструментальные окна (консоль, граф, C, hex, …) и «Настройки»: рама с
 # иконкой, крестиком, сворачиванием и ресайз-хэндлами.
 egui-window.workspace = true

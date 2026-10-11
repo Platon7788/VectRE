@@ -29,7 +29,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use vect_db::{DataRef, DataRefKind, DataRefs, FoundString, LayoutItems, LayoutKind, StringKind};
 use vect_image::Image;
 
+use crate::i18n::{Key, Locale};
 use crate::listing_doc::DocSection;
+
+/// F21: подсказка строки данных с типом в чанке — адрес и строка карты
+/// данных; текст на языке интерфейса собирается при показе (UI-4,
+/// [`DataIndex::typed_tip`]).
+pub(crate) type ChunkTip = (u64, vect_db::DataTypeRow);
 
 mod xref;
 
@@ -280,24 +286,40 @@ impl DataIndex<'_> {
         })
     }
 
-    /// F21: подсказка строки элемента карты данных: `вид тип — ступень`,
-    /// затем доказательство и откуда значение.
-    pub fn typed_tip(row: &vect_db::DataTypeRow) -> String {
+    /// F21: подсказка строки элемента карты данных на языке `loc` (UI-4):
+    /// заголовок `вид тип — ступень`, затем строки имени, доказательства rdex
+    /// (его текст — как сказал rdex) и откуда значение.
+    pub fn typed_tip(row: &vect_db::DataTypeRow, loc: Locale) -> (String, Vec<String>) {
+        let kind = match row.kind {
+            "global" => loc.t(Key::TypedKindGlobal),
+            "structure" => loc.t(Key::TypedKindStructure),
+            other => other,
+        };
+        let tier = match row.tier.as_str() {
+            "proven" => loc.t(Key::TypedTierProven),
+            "inferred" => loc.t(Key::TypedTierInferred),
+            "candidate" => loc.t(Key::TypedTierCandidate),
+            other => other,
+        };
         let ty = row.ty.as_deref().unwrap_or("");
-        let mut tip = format!("{} {ty} — {}", row.kind, row.tier);
-        if let Some(name) = &row.name {
-            tip.push_str(&format!("\nname: {name} (artifact)"));
-        } else if let Some(name) = row.conventional {
-            tip.push_str(&format!("\nname: {name} (MSVC CRT convention)"));
+        let title = format!("{kind} {ty} — {tier}");
+        let mut lines = Vec::new();
+        let name =
+            |n: &str, from: Key| format!("{}: {n} ({})", loc.t(Key::TypedTipName), loc.t(from));
+        if let Some(n) = &row.name {
+            lines.push(name(n, Key::TypedTipFromArtifact));
+        } else if let Some(n) = row.conventional {
+            lines.push(name(n, Key::TypedTipFromConvention));
         }
         if !row.proof.is_empty() {
-            tip.push_str(&format!("\nproof: {}", row.proof));
+            lines.push(format!("{}: {}", loc.t(Key::TypedTipProof), row.proof));
         }
-        tip.push_str(&format!("\nvalue: {}", row.value));
+        let mut value = format!("{}: {}", loc.t(Key::TypedTipValue), row.value);
         if let Some(w) = row.word {
-            tip.push_str(&format!(" = {w:#x}"));
+            value.push_str(&format!(" = {w:#x}"));
         }
-        tip
+        lines.push(value);
+        (title, lines)
     }
 
     /// Имя структуры rdex в режиме показа.

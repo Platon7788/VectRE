@@ -324,6 +324,12 @@ impl McpJournal {
             .collect()
     }
 
+    /// Сцены снимков: запись, как от хоста.
+    #[cfg(feature = "test-harness")]
+    pub(crate) fn push_for_shots(&self, rec: CallRecord) {
+        self.push(rec);
+    }
+
     fn push(&self, rec: CallRecord) {
         let sec = self.now_sec();
         let internal = (rec.outcome == Outcome::Internal)

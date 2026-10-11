@@ -48,6 +48,11 @@ pub(crate) enum Surface {
     Hex,
     Graph,
     Xrefs,
+    Strings,
+    Diagnostics,
+    Conflicts,
+    Sessions,
+    Debug,
 }
 
 impl Surface {
@@ -69,6 +74,11 @@ impl Surface {
             Self::Hex => Key::SurfaceHex,
             Self::Graph => Key::SurfaceGraph,
             Self::Xrefs => Key::SurfaceXrefs,
+            Self::Strings => Key::SurfaceStrings,
+            Self::Diagnostics => Key::SurfaceDiagnostics,
+            Self::Conflicts => Key::SurfaceConflicts,
+            Self::Sessions => Key::SurfaceSessions,
+            Self::Debug => Key::SurfaceDebug,
         }
     }
 }
@@ -96,6 +106,9 @@ pub(crate) enum BulkWhat {
 pub(crate) enum Notice {
     /// Копирование не выполнено целиком: буфер обмена не тронут.
     CopyRejected { surface: Surface, limit: CopyLimit, max: usize, required: usize },
+    /// UI-4: в буфере начало — `copied` строк из `total`, дальше предел
+    /// ([`crate::vtable::copy`]).
+    CopyTruncated { surface: Surface, limit: CopyLimit, copied: usize, total: usize },
     /// Массовое действие листинга оборвано; `partial` — часть пометок уже
     /// применена (`applied` из `total`).
     BulkFailed {
@@ -148,7 +161,10 @@ impl Notice {
         let mut h = std::hash::DefaultHasher::new();
         std::mem::discriminant(self).hash(&mut h);
         match self {
-            Self::CopyRejected { surface, limit, .. } => (surface, limit).hash(&mut h),
+            Self::CopyRejected { surface, limit, .. }
+            | Self::CopyTruncated { surface, limit, .. } => {
+                (surface, limit).hash(&mut h);
+            }
             Self::BulkFailed { surface, what, why, partial, .. } => {
                 (surface, what, partial).hash(&mut h);
                 format!("{why:?}").hash(&mut h);
@@ -167,15 +183,26 @@ impl Notice {
     #[must_use]
     pub(crate) fn text(&self, loc: Locale, bits: u32) -> String {
         let at = |s: Surface, body: String| format!("{}: {body}", loc.t(s.key()));
+        let limit_what = |limit: &CopyLimit| {
+            loc.t(match limit {
+                CopyLimit::Rows => Key::NoticeLimitRows,
+                CopyLimit::Bytes => Key::NoticeLimitBytes,
+                CopyLimit::Cells => Key::NoticeLimitCells,
+                CopyLimit::ScanRows => Key::NoticeLimitScanRows,
+                CopyLimit::Nodes => Key::NoticeLimitNodes,
+            })
+        };
         match self {
+            Self::CopyTruncated { surface, limit, copied, total } => {
+                let body = loc
+                    .t(Key::NoticeCopyTruncated)
+                    .replace("{n}", &copied.to_string())
+                    .replace("{total}", &total.to_string())
+                    .replace("{what}", limit_what(limit));
+                at(*surface, body)
+            }
             Self::CopyRejected { surface, limit, max, required } => {
-                let what = loc.t(match limit {
-                    CopyLimit::Rows => Key::NoticeLimitRows,
-                    CopyLimit::Bytes => Key::NoticeLimitBytes,
-                    CopyLimit::Cells => Key::NoticeLimitCells,
-                    CopyLimit::ScanRows => Key::NoticeLimitScanRows,
-                    CopyLimit::Nodes => Key::NoticeLimitNodes,
-                });
+                let what = limit_what(limit);
                 let body = loc
                     .t(Key::NoticeCopyRejected)
                     .replace("{what}", what)
@@ -259,7 +286,7 @@ pub(crate) fn drain(ctx: &egui::Context) -> Vec<Notice> {
     ctx.data_mut(|d| std::mem::take(&mut d.get_temp_mut_or_default::<Mailbox>(mailbox_id()).0))
 }
 
-fn copy_limit(kind: egui_vtable::CopyLimitKind) -> CopyLimit {
+pub(crate) fn copy_limit(kind: egui_vtable::CopyLimitKind) -> CopyLimit {
     use egui_vtable::CopyLimitKind as K;
     match kind {
         K::Rows => CopyLimit::Rows,

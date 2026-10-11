@@ -28,20 +28,12 @@ impl DiagCtx<'_> {
         self.groups.get(row.group as usize)
     }
 
-    /// Текст строки для копирования: группа — все её строки, строка — она.
-    pub(super) fn copy_text(&self, row: DiagRow, out: &mut String) {
-        let Some(g) = self.group(row) else { return };
+    /// Строки для копирования: группа — все её строки, строка — она.
+    pub(super) fn copy_lines(&self, row: DiagRow) -> &[String] {
+        let Some(g) = self.group(row) else { return &[] };
         match row.line {
-            Some(li) => {
-                if let Some(l) = g.lines.get(li as usize) {
-                    let _ = writeln!(out, "{l}");
-                }
-            }
-            None => {
-                for l in &g.lines {
-                    let _ = writeln!(out, "{l}");
-                }
-            }
+            Some(li) => g.lines.get(li as usize..=li as usize).unwrap_or(&[]),
+            None => &g.lines,
         }
     }
 }

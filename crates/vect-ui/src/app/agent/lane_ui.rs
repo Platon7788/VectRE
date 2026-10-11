@@ -174,46 +174,38 @@ impl App {
             });
     }
 
-    /// MCP-2: «Конфликты» в панели агентов — элементы, которые за сеанс
-    /// правили ≥ 2 происхождения; «Перейти» — к адресу.
-    fn conflicts_section(&self, ui: &mut egui::Ui, tokens: &Tokens, out: &mut Vec<LaneAction>) {
-        let conflicts = self.conflicts();
-        if conflicts.is_empty() {
-            return;
-        }
-        let loc = self.locale();
-        ui.label(RichText::new(loc.t(Key::ConflictsTitle)).strong());
-        ui.label(
-            RichText::new(loc.t(Key::ConflictsHint)).size(11.0).color(tokens.muted.to_color32()),
-        );
-        for (image_id, kind, t) in conflicts.iter().take(50) {
-            let image = self
-                .view
-                .images()
-                .iter()
-                .find(|i| i.image_id == *image_id)
-                .map_or_else(String::new, |i| i.name.clone());
-            let what = match kind {
-                vect_project::ItemKind::Name => loc.t(Key::ConflictName),
-                vect_project::ItemKind::Comment => loc.t(Key::ConflictComment),
-                vect_project::ItemKind::Seed => loc.t(Key::ConflictSeed),
-            };
-            let who: Vec<&str> = t.origins.iter().map(|o| label(o)).collect();
-            ui.horizontal(|ui| {
-                let row = format!("{image} {:#x} {what}: {} — {}", t.addr, t.last, who.join(", "));
-                ui.label(RichText::new(row).size(11.5).color(tokens.ink.to_color32()));
-                if ui.small_button(loc.t(Key::AgentGo)).clicked() {
-                    out.push(LaneAction::Goto(*image_id, t.addr));
-                }
-            });
-        }
-        ui.add_space(6.0);
+    /// MCP-2: строки «Конфликтов» — элементы, которые за сеанс правили ≥ 2
+    /// происхождения ([`super::conflicts`]).
+    fn conflict_rows(&self) -> Vec<super::conflicts::ConflictRow> {
+        self.conflicts()
+            .into_iter()
+            .map(|(image_id, kind, t)| super::conflicts::ConflictRow {
+                image_id,
+                image: self
+                    .view
+                    .images()
+                    .iter()
+                    .find(|i| i.image_id == image_id)
+                    .map_or_else(String::new, |i| i.name.clone()),
+                addr: t.addr,
+                what: match kind {
+                    vect_project::ItemKind::Name => Key::ConflictName,
+                    vect_project::ItemKind::Comment => Key::ConflictComment,
+                    vect_project::ItemKind::Seed => Key::ConflictSeed,
+                },
+                who: t.origins.iter().map(|o| label(o)).collect::<Vec<_>>().join(", "),
+                last: t.last,
+            })
+            .collect()
     }
 
-    fn agents_panel(&self, ctx: &egui::Context, tokens: &Tokens, out: &mut Vec<LaneAction>) {
+    fn agents_panel(&mut self, ctx: &egui::Context, tokens: &Tokens, out: &mut Vec<LaneAction>) {
         let loc = self.locale();
-        let (_, records) = self.agent.journal.snapshot();
-        let agents = crate::console_mcp::sessions::agents_of(&records);
+        let rows = self.conflict_rows();
+        let journal = std::sync::Arc::clone(&self.agent.journal);
+        let lane = &mut self.agent.lane;
+        lane.conflicts.set(rows);
+        let agents = lane.agents_seen.of(journal.revision(), || journal.snapshot().1).to_vec();
         egui::Area::new(egui::Id::new("vect_agents_panel"))
             .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -34.0))
             .order(egui::Order::Foreground)
@@ -224,7 +216,12 @@ impl App {
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(12, 10))
                     .show(ui, |ui| {
-                        ui.set_max_width(380.0);
+                        // Таблица «Конфликтов» — шесть колонок: панель шире.
+                        let wide = !lane.conflicts.is_empty();
+                        ui.set_max_width(if wide { 640.0 } else { 380.0 });
+                        if wide {
+                            ui.set_min_width(640.0);
+                        }
                         ui.label(RichText::new(loc.t(Key::AgentsPanelTitle)).strong());
                         ui.label(
                             RichText::new(loc.t(Key::AgentsPanelHint))
@@ -238,12 +235,25 @@ impl App {
                                     .color(tokens.ink_dim.to_color32()),
                             );
                         }
-                        self.conflicts_section(ui, tokens, out);
+                        if !lane.conflicts.is_empty() {
+                            ui.label(RichText::new(loc.t(Key::ConflictsTitle)).strong());
+                            ui.label(
+                                RichText::new(loc.t(Key::ConflictsHint))
+                                    .size(11.0)
+                                    .color(tokens.muted.to_color32()),
+                            );
+                            if let Some((image_id, addr)) =
+                                super::conflicts::table(ui, &mut lane.conflicts, loc)
+                            {
+                                out.push(LaneAction::Goto(image_id, addr));
+                            }
+                            ui.add_space(6.0);
+                        }
                         for a in &agents {
                             let origin = agent(&a.label);
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("\u{25CF}").color(color_of(&origin)));
-                                let mut follow = self.agent.lane.follows(&origin);
+                                let mut follow = lane.follows(&origin);
                                 if ui.checkbox(&mut follow, a.label.as_str()).changed() {
                                     out.push(LaneAction::SetFollow(origin.clone(), follow));
                                 }

@@ -552,7 +552,6 @@ macro_rules! main_keys {
     SearchMatchCase => ("Учитывать регистр", "Match case"),
     SearchWhole => ("Целиком", "Whole string"),
     SearchNoFunction => ("Нет текущей функции", "No current function"),
-    SearchOf => ("из", "of"),
     SearchLimitReached => (
         "показаны первые находки: достигнут предел",
         "showing the first hits: limit reached",
@@ -811,8 +810,6 @@ macro_rules! main_keys {
     StringsMinLenTip => ("Не короче стольких символов", "At least this many characters"),
     /// Флажок вида строк; `{kind}` — подпись вида.
     StringsKindTip => ("Показывать строки вида {kind}", "Show {kind} strings"),
-    /// Строка состояния: `{shown}` из `{total}`.
-    StringsShown => ("{shown} из {total}", "{shown} of {total}"),
     StringsFiltering => ("фильтрация…", "filtering…"),
     StringsXrefsPending => ("ссылки считаются…", "counting references…"),
     StringsXrefsWait => (
@@ -821,10 +818,6 @@ macro_rules! main_keys {
     ),
     StringsGoListing => ("Перейти в листинг", "Go to listing"),
     StringsGoHex => ("Показать в Hex", "Show in Hex"),
-    StringsCopyAddr => ("Копировать адрес", "Copy address"),
-    StringsCopyText => ("Копировать текст", "Copy text"),
-    StringsCopyRows =>
-        ("Копировать выделенное (адрес и текст)", "Copy selection (address and text)"),
     StringsShowXrefs => ("Показать ссылки", "Show references"),
     ColXrefs => ("XREF", "XREF"),
     /// LST-4: чип «Диагностики» на панели инструментов и заголовок окна.
@@ -851,10 +844,7 @@ macro_rules! main_keys {
     DiagColCount => ("ЧИСЛО", "COUNT"),
     DiagColWhere => ("ГДЕ", "WHERE"),
     /// Строка состояния: строк, групп, показано строк таблицы.
-    DiagStatus => (
-        "{lines} строк в {groups} группах · показано {rows}",
-        "{lines} lines in {groups} groups · {rows} shown",
-    ),
+    DiagStatus => ("{lines} строк в {groups} группах", "{lines} lines in {groups} groups"),
     DiagToggle => ("Раскрыть / свернуть группу", "Expand / collapse group"),
     DiagCopyGroup => ("Копировать строки группы", "Copy the group's lines"),
     DiagCopyLine => ("Копировать строку", "Copy line"),
@@ -883,4 +873,4 @@ macro_rules! main_keys {
     };
 }
 
-notice_keys!(main_keys);
+table_keys!(main_keys);

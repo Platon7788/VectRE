@@ -135,6 +135,9 @@ impl App {
             HostStatus::Running { addr } => Some(addr),
             _ => None,
         };
+        let sessions = host.map(|_| self.agent.sessions.snapshot());
+        #[cfg(feature = "test-harness")]
+        let sessions = sessions.or_else(|| self.agent.shots_sessions.clone());
         let mut changed = false;
         let undo: Option<String>;
         {
@@ -142,7 +145,7 @@ impl App {
                 journal: &self.agent.journal,
                 host,
                 settings: &mut self.settings.mcp,
-                sessions: host.map(|_| self.agent.sessions.snapshot()),
+                sessions,
                 undo_agent: None,
             };
             let state = &mut self.console_state;
@@ -448,6 +451,7 @@ impl App {
             _ => Default::default(),
         };
         let mut events = crate::debug_pane::DebugPaneEvents::default();
+        let tables = self.tables.entry(image_id).or_default();
         tool_window(
             "vect_debug_v1",
             locale.t(Key::PaneDebug),
@@ -457,7 +461,7 @@ impl App {
             locale,
         )
         .show(&ctx, |ui| {
-            events = crate::debug_pane::show(ui, locale, bits, meta, &symbols);
+            events = crate::debug_pane::show(ui, locale, bits, meta, &symbols, &mut tables.debug);
         });
         if events.copied_stacks {
             self.toasts.push_info(locale.t(Key::DebugStacksCopied).to_owned());
