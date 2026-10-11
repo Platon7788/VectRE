@@ -85,6 +85,9 @@ pub(crate) struct DataIndex<'a> {
     /// LST-2: сколько ссылок `XREF` показывать у элемента (настройка
     /// «Листинг»).
     pub xref_cap: usize,
+    /// F21: карта данных модуля чанка (`vect_db::module_data_types`) — только
+    /// если она уже построена (`worker::data_maps`): чанк её не ждёт.
+    pub data_types: Option<&'a vect_db::DataTypes>,
 }
 
 /// Имя цели для операнда или указателя.
@@ -268,6 +271,35 @@ impl DataIndex<'_> {
         self.data_name(value)
     }
 
+    /// F21: элемент карты данных на `addr`, который листинг рисует строкой с
+    /// типом: глобал (заголовочный, класса, по искажённому имени) или
+    /// структура заголовка — с именем или типом.
+    pub fn typed_at(&self, addr: u64) -> Option<&vect_db::DataTypeRow> {
+        self.data_types?.starting_at(addr).iter().find(|r| {
+            matches!(r.kind, "global" | "structure") && (r.label().is_some() || r.ty.is_some())
+        })
+    }
+
+    /// F21: подсказка строки элемента карты данных: `вид тип — ступень`,
+    /// затем доказательство и откуда значение.
+    pub fn typed_tip(row: &vect_db::DataTypeRow) -> String {
+        let ty = row.ty.as_deref().unwrap_or("");
+        let mut tip = format!("{} {ty} — {}", row.kind, row.tier);
+        if let Some(name) = &row.name {
+            tip.push_str(&format!("\nname: {name} (artifact)"));
+        } else if let Some(name) = row.conventional {
+            tip.push_str(&format!("\nname: {name} (MSVC CRT convention)"));
+        }
+        if !row.proof.is_empty() {
+            tip.push_str(&format!("\nproof: {}", row.proof));
+        }
+        tip.push_str(&format!("\nvalue: {}", row.value));
+        if let Some(w) = row.word {
+            tip.push_str(&format!(" = {w:#x}"));
+        }
+        tip
+    }
+
     /// Имя структуры rdex в режиме показа.
     pub fn shown(&self, raw: &str) -> String {
         vect_db::shown_name(raw, self.display).into_owned()
@@ -288,6 +320,9 @@ impl DataIndex<'_> {
         }
         if let Some(item) = self.layout.and_then(|l| l.at(addr)) {
             return Some(TargetName::Data(self.shown(&item.symbol)));
+        }
+        if let Some(name) = self.typed_at(addr).and_then(vect_db::DataTypeRow::label) {
+            return Some(TargetName::Data(self.shown(name)));
         }
         if let Some(s) = self.string_at(addr) {
             return Some(TargetName::Str(self.string_name(s)));

@@ -7,6 +7,7 @@ use crate::line_build;
 use crate::listing_doc::ChunkArrow;
 
 use super::structs::{pdata_item, pointer_slot, struct_item, unwind_item};
+use super::typed::typed_item;
 use super::{
     ChunkCtx, DATA_ROW, FILL_MIN_DATA, FILL_MIN_EXEC, boundary, label_at, name_ctx, push_item,
     readable_end, string_extent, struct_end, struct_extent, wants_label,
@@ -118,6 +119,10 @@ pub(super) fn gap_item(
         return next;
     }
     if let Some(next) = unwind_item(ctx, at, struct_stop, seg, lines) {
+        return next;
+    }
+    // 4b. F21: глобал или структура заголовка из карты данных — с типом.
+    if let Some(next) = typed_item(ctx, at, bound, seg, lines) {
         return next;
     }
     // 5. Указатель.

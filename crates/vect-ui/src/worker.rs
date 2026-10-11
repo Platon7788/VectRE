@@ -14,6 +14,7 @@ mod barrier_test;
 mod chunk;
 #[cfg(test)]
 mod chunk_probe;
+mod data_maps;
 mod discovery;
 mod dispatch;
 #[cfg(test)]
@@ -182,6 +183,10 @@ struct Opened {
     /// (`Job::ImageFacts`); до них — первый показ (модуль `facts`). Общее у
     /// всех клонов слота.
     facts: Arc<facts::ImageFacts>,
+    /// F21: карты данных модулей, уже построенные (`Job::DataMap`); строки
+    /// данных листинга берут типы только у них (модуль `data_maps`). Общее
+    /// у всех клонов слота.
+    data_maps: Arc<data_maps::DataMaps>,
 }
 
 /// Канал ответов задания: каждое `Msg` уходит с эпохой задания, чтобы UI

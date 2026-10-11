@@ -392,6 +392,25 @@ impl ListingSource for DocSource<'_> {
             out.push(egui_listing::HintKind::Text, text.clone());
             return true;
         }
+        // F21: строка данных с типом из карты данных — вид, тип, ступень и
+        // доказательство rdex (только у строки элемента, не у продолжений).
+        if !named
+            && matches!(
+                ctx.line.kind,
+                egui_listing::LineKind::Data | egui_listing::LineKind::BlockLabel
+            )
+            && ctx.prev.is_none_or(|p| p.address != ctx.line.address)
+            && let Some(tip) = ctx.line.address.and_then(|a| self.doc.tip_at(a))
+        {
+            let mut lines = tip.lines();
+            if let Some(title) = lines.next() {
+                out.title(title);
+            }
+            for l in lines {
+                out.push(egui_listing::HintKind::Text, l);
+            }
+            return true;
+        }
         named
     }
 }

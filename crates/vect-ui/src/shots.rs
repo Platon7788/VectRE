@@ -66,6 +66,7 @@ pub const SCENES: &[(&str, &str)] = &[
     ("hex-menu", "right click on a hex byte, «Копировать как» open"),
     ("graph-menu", "right click on a CFG block of the first tab"),
     ("graph-tab2", "the Graph window on the third tab: its own CFG"),
+    ("typed-data", "the second tab's listing at __security_cookie: a typed global, its proof tip"),
     // Последней: кнопка остаётся нажатой, а размер колонки — в памяти egui.
     ("splitter-drag", "the column splitter dragged 60 px to the right, button held"),
 ];
@@ -124,6 +125,10 @@ pub struct Stage {
     lua: u64,
     /// Третий образ (сцена `graph-tab2`).
     calls: u64,
+    /// Второй образ и адрес его `__security_cookie` по карте данных
+    /// (сцена `typed-data`, F21).
+    strings: u64,
+    cookie: Option<u64>,
     /// Фигуры последнего кадра — найти, куда щёлкнуть.
     last: Vec<egui::epaint::ClippedShape>,
     /// Текстуры, отпущенные последним кадром: освобождаются перед
@@ -160,6 +165,12 @@ impl Stage {
         // несохранённое (первую сцена сохраняет явно).
         settings.application.autosave_functions_after_discover = false;
         let app = App::headless(settings, || {});
+        let cookie = std::fs::read(corpus.join(STRINGS)).ok().and_then(|file| {
+            let (db, img) = vect_db::open(&file).ok()?;
+            let m = vect_db::ModuleBase::new(&db, img.parsed(&db).base());
+            let types = vect_db::module_data_types(&db, img, m);
+            types.rows.iter().find(|r| r.label() == Some("__security_cookie")).map(|r| r.start)
+        });
         let mut stage = Self {
             app,
             ctx,
@@ -169,6 +180,8 @@ impl Stage {
             crop: None,
             lua,
             calls,
+            strings,
+            cookie,
             last: Vec::new(),
             pending_free: Vec::new(),
         };
@@ -366,6 +379,36 @@ impl Stage {
                 self.graph_on(self.calls, "busy")?;
                 if !self.app.shots_graph_zoom_entry(self.calls) {
                     bail!("the CFG entry block is not laid out");
+                }
+                self.settle(vec![])
+            }
+            "typed-data" => {
+                let Some(at) = self.cookie else {
+                    bail!("{STRINGS} states no security cookie in its data map");
+                };
+                self.app.shots_activate(self.strings);
+                self.app.listing_goto(at);
+                // Карту строит фон (задание диагностик); чанк пересобирается
+                // с типами, когда она готова.
+                let deadline = Instant::now() + HANG;
+                loop {
+                    self.settle(vec![])?;
+                    if self.text_rect("__security_cookie").is_some() {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        bail!("the typed global __security_cookie is not painted");
+                    }
+                }
+                let Some(r) = self.text_rect("__security_cookie") else {
+                    bail!("the typed global __security_cookie is not painted");
+                };
+                // Указатель на имени: подсказка с доказательством.
+                let on = r.center();
+                self.pointer = Some(on);
+                self.frame(vec![egui::Event::PointerMoved(on)]);
+                for _ in 0..40 {
+                    let _ = self.frame(vec![]);
                 }
                 self.settle(vec![])
             }

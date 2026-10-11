@@ -175,6 +175,13 @@ pub enum Job {
     Diagnostics {
         image_id: u64,
     },
+    /// F21: карта данных модуля с базой `base` (`vect_db::module_data_types`)
+    /// — для типов строк данных листинга. Ставит пул (модуль
+    /// `worker::data_maps`), не App. Ответ — `Msg::DataMapReady`.
+    DataMap {
+        image_id: u64,
+        base: u64,
+    },
     /// MEM-1a: порция прогрева сигнатур образа с компоненты `from` графа
     /// вызовов (`vect_db::warm_step`). Ответ — `Msg::SignaturesWarmed`.
     WarmSignatures {
@@ -600,6 +607,15 @@ pub enum Msg {
         image_id: u64,
         groups: Result<Arc<[vect_db::DiagGroup]>, String>,
     },
+    /// F21: карта данных модуля `base` построена (`Job::DataMap`; у PE —
+    /// `Job::Diagnostics`, который строит её ради строк диагностики): группы
+    /// диагностик со строками построенных карт и пересборка чанков
+    /// документа. `groups` — `None`: задание упало, карты нет.
+    DataMapReady {
+        image_id: u64,
+        base: u64,
+        groups: Option<Arc<[vect_db::DiagGroup]>>,
+    },
     /// Ответ на [`Job::WarmSignatures`]: прогретые функции (их заголовки в
     /// листинге — уже с полной сигнатурой), откуда продолжать (`None` —
     /// образ прогрет или закрыт), сколько прогрето из скольких.
@@ -642,6 +658,9 @@ pub enum Msg {
         key: u64,
         lines: Vec<Line>,
         arrows: Vec<ChunkArrow>,
+        /// F21: подсказки строк данных с типом из карты данных — адрес →
+        /// вид, тип, ступень и доказательство rdex.
+        tips: Vec<(u64, String)>,
         /// Эхо `Job::ListingChunk::generation` (UI-V-3).
         generation: u64,
     },
