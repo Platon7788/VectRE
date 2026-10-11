@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 
-use egui_vtable::{CellStyle, ColumnDef, TableRowCtx};
+use egui_vtable::{CellStyle, CellTextLayout, ColumnDef, TableRowCtx};
 
 use super::filter::{escape_text, kind_label, xref_at};
 use super::{
@@ -52,7 +52,10 @@ impl<'a> TableRowCtx<StrCtx<'a>> for StrIx {
             COL_LEN => {
                 let _ = write!(out, "{:X}", r.len);
             }
-            COL_TEXT => out.push_str(&escape_text(&r.text, TEXT_CELL_MAX)),
+            // UI-4: `cell` — канонический текст (копирование крейта, «вся
+            // строка»): целиком, управляющие экранированы; обрезка — только
+            // в `cell_display`.
+            COL_TEXT => out.push_str(&escape_text(&r.text, usize::MAX)),
             COL_XREFS => {
                 if let Some(n) = xref_at(cx.xrefs, self.0) {
                     let _ = write!(out, "{n}");
@@ -60,6 +63,26 @@ impl<'a> TableRowCtx<StrCtx<'a>> for StrIx {
             }
             _ => {}
         }
+    }
+
+    /// Показ текста: не больше символов, чем влезет в ширину ячейки (и не
+    /// больше [`TEXT_CELL_MAX`]) — галея длинной строки не строится целиком
+    /// на каждый кадр; копирование берёт `cell`.
+    fn cell_display(
+        &self,
+        cx: &StrCtx<'a>,
+        col: usize,
+        layout: &CellTextLayout<'_>,
+        out: &mut String,
+    ) {
+        if col != COL_TEXT {
+            return self.cell(cx, col, out);
+        }
+        out.clear();
+        let Some(r) = cx.row(*self) else {
+            return;
+        };
+        out.push_str(&escape_text(&r.text, display_chars(layout)));
     }
 
     fn cell_style(&self, _cx: &StrCtx<'a>, col: usize) -> Option<CellStyle> {
@@ -85,6 +108,18 @@ impl<'a> TableRowCtx<StrCtx<'a>> for StrIx {
         let r = cx.row(*self)?;
         (col == COL_TEXT && (r.text.len() >= TEXT_TIP_FROM || r.text.chars().any(char::is_control)))
             .then(|| escape_text(&r.text, TEXT_TIP_MAX))
+    }
+}
+
+/// Сколько символов текста может войти в ячейку: ширина на самый узкий
+/// знак (точка или `i`), с запасом в два, не больше [`TEXT_CELL_MAX`].
+fn display_chars(layout: &CellTextLayout<'_>) -> usize {
+    let narrow = layout.glyph_width('.').min(layout.glyph_width('i')).max(1.0);
+    let fit = (layout.available_width / narrow).ceil();
+    if fit.is_finite() {
+        (fit as usize).saturating_add(2).min(TEXT_CELL_MAX)
+    } else {
+        TEXT_CELL_MAX
     }
 }
 

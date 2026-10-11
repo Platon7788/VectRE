@@ -7,11 +7,10 @@
 //!
 //! ## Level column visual
 //!
-//! egui-vtable has no `CellKind::Badge` (see egui-custom-mods VECTRE-FEEDBACK
-//! backlog); the level column uses [`egui_vtable::CellStyle`] with both `fg`
-//! and `bg` — the whole cell is tinted in the level's colour and the tag text
-//! (`INFO` / `WARN` / …) is drawn in its bright variant. Same palette as the
-//! old hand-painted badge, minus the rounded pill.
+//! UI-4 (UIB-2): the level is a [`egui_vtable::CellKind::Badge`] pill — the
+//! tag (`INFO` / `WARN` / …) in the level's bright colour on its low-alpha
+//! tint ([`level_palette`]), hugging the text. Before UI-4 the whole cell was
+//! tinted through `CellStyle` (the crate had no badge then).
 //!
 //! ## Channels
 //!
@@ -235,10 +234,6 @@ impl TableRow for LogTableRow {
     fn cell_style(&self, col: usize) -> Option<CellStyle> {
         match col {
             COL_TIME => Some(CellStyle { fg: Some(self.pal.muted), bg: None }),
-            COL_LEVEL => {
-                let (fg, bg) = level_palette(self.entry.level);
-                Some(CellStyle { fg: Some(fg), bg: Some(bg) })
-            }
             COL_TARGET => {
                 let is_ours = self.entry.target.starts_with("vect_")
                     || self.entry.target.starts_with("vect-");
@@ -247,6 +242,15 @@ impl TableRow for LogTableRow {
             }
             COL_MESSAGE => Some(CellStyle { fg: Some(self.pal.message), bg: None }),
             _ => None,
+        }
+    }
+
+    fn cell_kind(&self, col: usize) -> egui_vtable::CellKind {
+        if col == COL_LEVEL {
+            let (fg, bg) = level_palette(self.entry.level);
+            egui_vtable::CellKind::Badge { fg, bg, corner_radius: None }
+        } else {
+            egui_vtable::CellKind::Text
         }
     }
 

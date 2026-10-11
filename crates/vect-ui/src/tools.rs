@@ -14,7 +14,7 @@ use crate::catalog_rows::{ExportCtx, ImportNode, export_columns, import_columns,
 use crate::i18n::{Key, Locale};
 use crate::theme::{danger, ink_dim, muted};
 use crate::view::{ExportRow, LoadState, TypeRow, ViewState};
-use crate::vtable::{ImageTables, filter_bar, normalize_filter, table_config};
+use crate::vtable::{ImageTables, normalize_filter, table_config};
 
 /// Что общее у трёх каталожных окон за кадр.
 #[derive(Clone, Copy, Debug)]
@@ -59,13 +59,19 @@ fn catalog<'a, T>(
     }
 }
 
-/// Поле фильтра над таблицей; `shown / total` — подсказкой поля при
-/// активном фильтре (как у Функций).
+/// Поле фильтра над таблицей с общим счётом «N из M» внутри поля, когда
+/// фильтр задан (UI-4, [`crate::vtable::filter_bar_counted`]).
 fn catalog_filter(ui: &mut Ui, loc: Locale, filter: &mut String, shown: usize, total: usize) {
-    let field = filter_bar(ui, loc.t(Key::TableFilterHint), filter);
-    if !filter.trim().is_empty() {
-        field.on_hover_text(format!("{shown} / {total}"));
-    }
+    let active = !filter.trim().is_empty();
+    crate::vtable::filter_bar_counted(
+        ui,
+        loc,
+        loc.t(Key::TableFilterHint),
+        filter,
+        active,
+        shown,
+        total,
+    );
 }
 
 /// Строка, по которой кликнули, нажали Enter или дважды кликнули.
@@ -170,30 +176,16 @@ struct FilteredTable<'a, R, C> {
 }
 
 impl<R: TableRowCtx<C>, C> FilteredTable<'_, R, C> {
-    /// Поле фильтра (нормализованный текст — виджету, `shown / total` —
-    /// подсказкой) и таблица; без строк под фильтром — «пусто» и `None`.
-    /// `shown` считается инлайн, чтобы кадр смены фильтра показывал
-    /// state_line корректно, а не с задержкой в кадр от `visible_len()`.
+    /// Поле фильтра (нормализованный текст — виджету, счёт «N из M» —
+    /// в поле) и таблица; без строк под фильтром — «пусто» и `None`.
+    /// `shown` — индекс самого виджета (`TableState::filtered_len_with`,
+    /// UIB-2): тот же фильтр, сортировка, строки и версия, что уйдут в
+    /// таблицу этого кадра — второго прохода нет, кадр смены фильтра видит
+    /// новый счёт.
     fn show(self, ui: &mut Ui, loc: Locale, filter: &mut String) -> Option<TableEvents> {
         let needle = normalize_filter(filter);
         self.state.set_filter(&needle);
-        // UI-V-4 (аудит 2026-09-23): счёт — один раз на `(фильтр, версия)`,
-        // не проход по 100k строк на каждый кадр.
-        let shown = if needle.is_empty() {
-            self.rows.len()
-        } else {
-            let key = self.id.with("vect_filter_shown");
-            let cached = ui.ctx().data_mut(|d| d.get_temp::<(String, u64, usize)>(key));
-            match cached {
-                Some((n, v, shown)) if n == needle && v == self.version => shown,
-                _ => {
-                    let shown = self.rows.iter().filter(|r| r.matches(self.ctx, &needle)).count();
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(key, (needle.clone(), self.version, shown)));
-                    shown
-                }
-            }
-        };
+        let shown = self.state.filtered_len_with(self.rows, self.ctx, self.version, self.cols);
         catalog_filter(ui, loc, filter, shown, self.rows.len());
         if shown == 0 {
             state_line(ui, loc.t(Key::StateEmpty), muted());

@@ -25,7 +25,7 @@ use crate::shell::va_digits;
 use crate::theme::{danger, muted};
 use crate::view::{LoadState, SearchHit, rva_of};
 use crate::vtable::{
-    cmp_ignore_ascii_case, dim_cell, filter_bar, filter_matches, hex_column, hex_matches,
+    cmp_ignore_ascii_case, dim_cell, filter_bar_counted, filter_matches, hex_column, hex_matches,
     normalize_filter, table_config,
 };
 
@@ -42,8 +42,6 @@ pub(crate) const COL_TEXT: usize = 3;
 
 /// Длиннее — текст ячейки подсказкой целиком (в ячейке он обрезан).
 const TOOLTIP_CHARS: usize = 40;
-/// Место под «N из M» справа от поля фильтра.
-const COUNT_W: f32 = 140.0;
 
 /// Что искали: без образа (ключи — свои у образа). `addr` — функция для
 /// `insn`, `scope` — функция «только в текущей функции».
@@ -484,18 +482,21 @@ pub(crate) fn body(
     }
     let cx = HitsCtx { bits, mode: state.display, loc };
     let cols = columns(loc, bits);
-    // Поле фильтра, затем «N из M» — по фильтру **этого** кадра
-    // (`filtered_len_with` строит тот же индекс, что возьмёт таблица).
-    ui.horizontal(|ui| {
-        let field_w = (ui.available_width() - COUNT_W).max(120.0);
-        ui.allocate_ui(egui::vec2(field_w, 0.0), |ui| {
-            filter_bar(ui, loc.t(Key::TableFilterHint), &mut entry.filter);
-        });
-        entry.table.set_filter(&normalize_filter(&entry.filter));
-        let shown = entry.table.filtered_len_with(hits, &cx, entry.version, &cols);
-        let count = format!("{shown} {} {}", loc.t(Key::SearchOf), hits.len());
-        ui.label(RichText::new(count).color(muted()));
-    });
+    // Поле фильтра с общим счётом «N из M» внутри (UI-4) — по фильтру
+    // **этого** кадра (`filtered_len_with` строит тот же индекс, что
+    // возьмёт таблица).
+    entry.table.set_filter(&normalize_filter(&entry.filter));
+    let shown = entry.table.filtered_len_with(hits, &cx, entry.version, &cols);
+    let active = !entry.filter.trim().is_empty();
+    filter_bar_counted(
+        ui,
+        loc,
+        loc.t(Key::TableFilterHint),
+        &mut entry.filter,
+        active,
+        shown,
+        hits.len(),
+    );
     if hits.len() >= UI_LIMIT {
         ui.label(RichText::new(loc.t(Key::SearchLimitReached)).color(muted()));
     }

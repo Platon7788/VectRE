@@ -89,10 +89,8 @@ fn window_state_recomputes_on_key_change_only() {
 fn copy_text_of_group_and_line() {
     let g = groups();
     let cx = table::DiagCtx { groups: &g, loc: Locale::En };
-    let mut out = String::new();
-    cx.copy_text(DiagRow { group: 2, line: None }, &mut out);
-    assert_eq!(out.lines().count(), 3);
-    out.clear();
-    cx.copy_text(DiagRow { group: 2, line: Some(1) }, &mut out);
-    assert!(out.contains("`.rdata`") && out.lines().count() == 1, "{out}");
+    assert_eq!(cx.copy_lines(DiagRow { group: 2, line: None }).len(), 3);
+    let one = cx.copy_lines(DiagRow { group: 2, line: Some(1) });
+    assert!(one.len() == 1 && one[0].contains("`.rdata`"), "{one:?}");
+    assert!(cx.copy_lines(DiagRow { group: 2, line: Some(99) }).is_empty());
 }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use egui::{RichText, Ui};
-use egui_vtable::{TableState, virtual_table_with};
+use egui_vtable::{CopyLimits, TableState, virtual_table_with};
 use vect_db::DiagLevel;
 
 use super::table::{DiagCtx, DiagRow, columns, level_label};
@@ -33,7 +33,10 @@ pub(super) fn body(ui: &mut Ui, fr: &DiagnosticsFrame<'_>, win: &mut Diagnostics
         state_line(ui, loc.t(Key::DiagEmpty), muted());
         return;
     }
-    controls(ui, loc, win);
+    let (rows, _) = win.rows(&groups);
+    let shown_groups = rows.iter().filter(|r| r.line.is_none()).count();
+    controls(ui, loc, win, shown_groups, groups.len());
+    // Поле фильтра или флажок уровня сменили ключ — порядок этого кадра.
     let (rows, generation) = win.rows(&groups);
     let cx = DiagCtx { groups: &groups, loc };
 
@@ -66,8 +69,7 @@ pub(super) fn body(ui: &mut Ui, fr: &DiagnosticsFrame<'_>, win: &mut Diagnostics
     let status = loc
         .t(Key::DiagStatus)
         .replace("{lines}", &counts.total().to_string())
-        .replace("{groups}", &counts.groups.to_string())
-        .replace("{rows}", &rows.len().to_string());
+        .replace("{groups}", &counts.groups.to_string());
     state_line(ui, &status, muted());
 
     let group_at = |pos: usize| rows.get(pos).filter(|r| r.line.is_none()).map(|r| r.group);
@@ -83,19 +85,14 @@ pub(super) fn body(ui: &mut Ui, fr: &DiagnosticsFrame<'_>, win: &mut Diagnostics
         win.menu = Some(Menu { row: *row, pos: at, fresh: true });
     }
     let focused = ui.memory(|m| m.has_focus(table_id));
-    if focused
-        && ui.input(|i| {
-            i.events.iter().any(|e| matches!(e, egui::Event::Copy))
-                || (i.modifiers.command && i.key_pressed(egui::Key::C))
-        })
-    {
+    if focused && win.table.has_selection() && egui_mods_core::input::take_copy_request(ui) {
         copy_selection(ui.ctx(), &cx, &rows, &win.table);
     }
     context_menu(ui, &cx, &rows, win);
 }
 
-/// Поле фильтра, флажки уровней, «раскрыть все».
-fn controls(ui: &mut Ui, loc: Locale, win: &mut DiagnosticsWindow) {
+/// Поле фильтра (со счётом групп «N из M»), флажки уровней, «раскрыть все».
+fn controls(ui: &mut Ui, loc: Locale, win: &mut DiagnosticsWindow, shown: usize, total: usize) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.toggle_value(&mut win.filter.expand_all, loc.t(Key::DiagExpandAll));
@@ -114,10 +111,15 @@ fn controls(ui: &mut Ui, loc: Locale, win: &mut DiagnosticsWindow) {
                     }
                 }
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut win.filter.text)
-                    .hint_text(loc.t(Key::StringsFilterHint))
-                    .desired_width(ui.available_width()),
+            let active = !win.filter.text.trim().is_empty();
+            crate::vtable::filter_bar_counted(
+                ui,
+                loc,
+                loc.t(Key::StringsFilterHint),
+                &mut win.filter.text,
+                active,
+                shown,
+                total,
             );
         });
     });
@@ -126,17 +128,20 @@ fn controls(ui: &mut Ui, loc: Locale, win: &mut DiagnosticsWindow) {
 /// Выделенные строки таблицы в порядке показа: группа — все её строки.
 fn copy_selection(ctx: &egui::Context, cx: &DiagCtx<'_>, rows: &[DiagRow], table: &TableState) {
     let mut sel: Vec<usize> = table.selected().collect();
-    if sel.is_empty() {
-        return;
-    }
     sel.sort_unstable();
-    let mut out = String::new();
-    for pos in sel {
-        if let Some(row) = rows.get(pos) {
-            cx.copy_text(*row, &mut out);
-        }
-    }
-    ctx.copy_text(out);
+    let picked: Vec<DiagRow> = sel.into_iter().filter_map(|p| rows.get(p).copied()).collect();
+    copy_rows(ctx, cx, &picked);
+}
+
+/// UI-4: строки диагностик как есть, строка на строку, с пределом
+/// `CopyLimits` крейта; вошло не всё — начало и уведомление «N из M».
+fn copy_rows(ctx: &egui::Context, cx: &DiagCtx<'_>, picked: &[DiagRow]) {
+    let total = picked.iter().map(|r| cx.copy_lines(*r).len()).sum();
+    let lines = || picked.iter().flat_map(|r| cx.copy_lines(*r).iter());
+    crate::vtable::copy::bounded(CopyLimits::default(), total, 1, None, lines, |l, _, out| {
+        out.push_str(l);
+    })
+    .publish(ctx, crate::notice::Surface::Diagnostics);
 }
 
 fn context_menu(ui: &Ui, cx: &DiagCtx<'_>, rows: &[DiagRow], win: &mut DiagnosticsWindow) {
@@ -181,9 +186,7 @@ fn context_menu(ui: &Ui, cx: &DiagCtx<'_>, rows: &[DiagRow], win: &mut Diagnosti
         win.toggle(row.group);
     }
     if copy_row {
-        let mut out = String::new();
-        cx.copy_text(row, &mut out);
-        ui.ctx().copy_text(out);
+        copy_rows(ui.ctx(), cx, &[row]);
     }
     if copy_sel {
         copy_selection(ui.ctx(), cx, rows, &win.table);

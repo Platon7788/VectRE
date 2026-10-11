@@ -5510,6 +5510,7 @@ dependencies = [
  "egui-hex",
  "egui-listing",
  "egui-modal",
+ "egui-mods-core",
  "egui-prof",
  "egui-tabs",
  "egui-test-rig",

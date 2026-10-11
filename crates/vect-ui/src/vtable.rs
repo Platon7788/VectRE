@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 
-use egui::{Margin, Ui};
+#[cfg(test)]
 use egui_material_icons::icons::ICON_SEARCH;
 #[cfg(test)]
 use egui_vtable::TableRow;
@@ -20,8 +20,11 @@ use crate::i18n::{Key, Locale};
 use crate::sample_probe::SectionInfo;
 use crate::theme::muted;
 
+pub(crate) mod copy;
+mod filter;
 mod functions;
 
+pub(crate) use filter::filter_bar_counted;
 pub use functions::{FunctionsCtx, name_tip};
 
 /// Case-insensitive substring match (ASCII-aware, no per-row allocation beyond
@@ -126,11 +129,12 @@ pub fn function_columns(loc: Locale, bits: u32) -> [ColumnDef; 2] {
 /// таблица не должна уезжать к последней строке. Крейт живой — новые поля
 /// берём из `Default`, а не ломаем сборку.
 #[must_use]
-#[allow(clippy::field_reassign_with_default)] // TableConfig — non_exhaustive
+#[allow(clippy::field_reassign_with_default)] // поля поверх дефолта
 pub fn table_config() -> TableConfig {
-    // `TableConfig` теперь `#[non_exhaustive]` (крейт живой, поля
-    // добавляются) — литерал с `..Default::default()` из внешнего крейта
-    // запрещён. Стартуем из дефолта и перезаписываем свои поля.
+    // Стартуем из дефолта и перезаписываем свои поля: крейт живой, поля
+    // `TableConfig` добавляются. (`#[non_exhaustive]` в `egui-vtable` — только
+    // у `TableEvents`; литерал `TableConfig { .., ..Default::default() }`
+    // тоже собрался бы — выбран стиль, не ограничение.)
     let mut c = TableConfig::default();
     c.row_h = VT_ROW_H;
     c.borders = Borders { outer: false, inner_h: true, inner_v: false };
@@ -396,38 +400,6 @@ impl Default for ImageTables {
     }
 }
 
-/// Отступ поля фильтра от рамки блока.
-const FILTER_PAD: i8 = 4;
-/// Место под лупу справа внутри поля: текст под неё не заходит.
-const FILTER_ICON_W: i8 = 20;
-
-/// Поле фильтра по макету: на всю ширину блока, лупа — справа **внутри**
-/// поля (поверх `TextEdit`, по правому краю его rect). Счётчика в строке нет —
-/// он в заголовке блока; `shown / total` вызывающий вешает подсказкой на
-/// возвращённый ответ, когда фильтр активен.
-pub fn filter_bar(ui: &mut Ui, hint: &str, filter: &mut String) -> egui::Response {
-    egui::Frame::NONE
-        .inner_margin(Margin::same(FILTER_PAD))
-        .show(ui, |ui| {
-            let resp = ui.add(
-                egui::TextEdit::singleline(filter)
-                    .hint_text(hint)
-                    .desired_width(ui.available_width())
-                    .margin(Margin { left: 4, right: FILTER_ICON_W, top: 2, bottom: 2 }),
-            );
-            let rect = resp.rect;
-            ui.painter_at(rect).text(
-                egui::pos2(rect.right() - 5.0, rect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                ICON_SEARCH.codepoint,
-                egui::FontId::new(13.0, ICON_SEARCH.font_family()),
-                muted(),
-            );
-            resp
-        })
-        .inner
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,7 +575,8 @@ mod tests {
         let mut field = egui::Rect::NOTHING;
         let out = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_max_width(300.0);
-            field = filter_bar(ui, "name or RVA…", &mut filter).rect;
+            field =
+                filter_bar_counted(ui, Locale::En, "name or RVA…", &mut filter, false, 3, 3).rect;
         });
         let icons: Vec<egui::Rect> = out
             .shapes

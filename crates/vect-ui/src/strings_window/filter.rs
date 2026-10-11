@@ -136,7 +136,7 @@ pub(crate) fn compute_order(
 /// последовательностями, не длиннее `max` символов (дальше `…`).
 #[must_use]
 pub(crate) fn escape_text(s: &str, max: usize) -> String {
-    let mut out = String::with_capacity(s.len().min(max + 8));
+    let mut out = String::with_capacity(s.len().min(max.saturating_add(8)));
     for (n, c) in s.chars().enumerate() {
         if n >= max {
             out.push('…');
