@@ -30,7 +30,7 @@ impl Rgba8 {
 /// The full palette. `Tokens` intentionally exposes every field as `pub` —
 /// this is a data record, not an object, and pattern-matching on it is how
 /// the style layer maps semantic roles onto egui `Visuals`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tokens {
     pub ground: Rgba8,
     pub surface: Rgba8,
@@ -59,6 +59,72 @@ pub struct Tokens {
     pub hero_crest: Rgba8,
 
     pub corner: f32,
+    /// Тёмная палитра (`ThemePalette::is_dark`): мосты и `Visuals` пака
+    /// выбирают по нему свои пресеты.
+    pub is_dark: bool,
+}
+
+/// Токен пака в наш `Rgba8` (тот же смысл, другой тип).
+const fn rgba(c: egui_theme::Rgba8) -> Rgba8 {
+    Rgba8(c.0, c.1, c.2, c.3)
+}
+
+/// Наш `Rgba8` обратно в токен пака.
+const fn kit(c: Rgba8) -> egui_theme::Rgba8 {
+    egui_theme::Rgba8(c.0, c.1, c.2, c.3)
+}
+
+impl Tokens {
+    /// Токены из палитры пака: поля `ThemePalette` один в один; полей,
+    /// которых в палитре нет, — выводятся из неё (см. [`NXT_DARK`]).
+    #[must_use]
+    pub const fn from_palette(p: &egui_theme::ThemePalette) -> Self {
+        Self {
+            ground: rgba(p.ground),
+            surface: rgba(p.surface),
+            hair: rgba(p.hair),
+            chrome: rgba(p.well),
+            ink: rgba(p.ink),
+            ink_dim: rgba(p.ink_dim),
+            muted: rgba(p.muted),
+            accent: rgba(p.accent),
+            selection_ink: rgba(p.selection_ink),
+            cta: rgba(p.cta),
+            cta_ink: rgba(p.cta_ink),
+            ok: rgba(p.ok),
+            warn: rgba(p.warn),
+            danger: rgba(p.danger),
+            hero_base: rgba(p.surface),
+            hero_crest: Rgba8::rgb(0x8A, 0xB0, 0xD0),
+            corner: p.corner,
+            is_dark: p.is_dark,
+        }
+    }
+
+    /// Палитра пака, из которой собраны токены (обратное
+    /// [`Self::from_palette`]): из неё строятся `Visuals` ([`crate::apply`]),
+    /// мосты виджетных тем и смысловые цвета ([`crate::Semantic`]).
+    #[must_use]
+    pub const fn palette(&self) -> egui_theme::ThemePalette {
+        egui_theme::ThemePalette {
+            ground: kit(self.ground),
+            surface: kit(self.surface),
+            well: kit(self.chrome),
+            hair: kit(self.hair),
+            ink: kit(self.ink),
+            ink_dim: kit(self.ink_dim),
+            muted: kit(self.muted),
+            accent: kit(self.accent),
+            selection_ink: kit(self.selection_ink),
+            cta: kit(self.cta),
+            cta_ink: kit(self.cta_ink),
+            ok: kit(self.ok),
+            warn: kit(self.warn),
+            danger: kit(self.danger),
+            corner: self.corner,
+            is_dark: self.is_dark,
+        }
+    }
 }
 
 /// Токены Night Rider: чарколь `#20/30/1A/48` (`ground/surface/well/hair`) с
@@ -77,38 +143,7 @@ pub struct Tokens {
 ///
 /// Значения `cta`/`cta_ink` совпадают с `accent`/белым текстом на акценте
 /// пака.
-pub const NXT_DARK: Tokens = {
-    let p = &egui_theme_night_rider::PALETTE;
-    Tokens {
-        ground: Rgba8(p.ground.0, p.ground.1, p.ground.2, p.ground.3),
-        surface: Rgba8(p.surface.0, p.surface.1, p.surface.2, p.surface.3),
-        hair: Rgba8(p.hair.0, p.hair.1, p.hair.2, p.hair.3),
-        chrome: Rgba8(p.well.0, p.well.1, p.well.2, p.well.3),
-
-        ink: Rgba8(p.ink.0, p.ink.1, p.ink.2, p.ink.3),
-        ink_dim: Rgba8(p.ink_dim.0, p.ink_dim.1, p.ink_dim.2, p.ink_dim.3),
-        muted: Rgba8(p.muted.0, p.muted.1, p.muted.2, p.muted.3),
-
-        accent: Rgba8(p.accent.0, p.accent.1, p.accent.2, p.accent.3),
-        selection_ink: Rgba8(
-            p.selection_ink.0,
-            p.selection_ink.1,
-            p.selection_ink.2,
-            p.selection_ink.3,
-        ),
-        cta: Rgba8(p.cta.0, p.cta.1, p.cta.2, p.cta.3),
-        cta_ink: Rgba8(p.cta_ink.0, p.cta_ink.1, p.cta_ink.2, p.cta_ink.3),
-
-        ok: Rgba8(p.ok.0, p.ok.1, p.ok.2, p.ok.3),
-        warn: Rgba8(p.warn.0, p.warn.1, p.warn.2, p.warn.3),
-        danger: Rgba8(p.danger.0, p.danger.1, p.danger.2, p.danger.3),
-
-        hero_base: Rgba8(p.surface.0, p.surface.1, p.surface.2, p.surface.3),
-        hero_crest: Rgba8::rgb(0x8A, 0xB0, 0xD0),
-
-        corner: p.corner,
-    }
-};
+pub const NXT_DARK: Tokens = Tokens::from_palette(&egui_theme_night_rider::PALETTE);
 
 #[cfg(test)]
 mod tests {
@@ -171,5 +206,31 @@ mod tests {
         assert_ne!(t.hero_crest, t.accent);
         assert_eq!(t.ground.3, 255);
         assert_eq!(t.surface.3, 255);
+        assert!(t.is_dark);
+    }
+
+    #[test]
+    fn the_palette_round_trips_through_tokens() {
+        let p = egui_theme_night_rider::PALETTE;
+        let back = Tokens::from_palette(&p).palette();
+        for (a, b) in [
+            (back.ground, p.ground),
+            (back.surface, p.surface),
+            (back.well, p.well),
+            (back.hair, p.hair),
+            (back.ink, p.ink),
+            (back.ink_dim, p.ink_dim),
+            (back.muted, p.muted),
+            (back.accent, p.accent),
+            (back.selection_ink, p.selection_ink),
+            (back.cta, p.cta),
+            (back.cta_ink, p.cta_ink),
+            (back.ok, p.ok),
+            (back.warn, p.warn),
+            (back.danger, p.danger),
+        ] {
+            assert_eq!(a, b);
+        }
+        assert_eq!((back.corner, back.is_dark), (p.corner, p.is_dark));
     }
 }

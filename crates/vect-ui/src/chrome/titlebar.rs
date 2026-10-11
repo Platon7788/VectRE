@@ -135,7 +135,7 @@ fn window_button(ui: &mut Ui, tokens: &Tokens, kind: WinButton) -> Response {
     let is_close = matches!(kind, WinButton::Close);
     let base = tokens.ink_dim.to_color32();
     let hot = if is_close { tokens.danger.to_color32() } else { tokens.ink.to_color32() };
-    let col = lerp_color(base, hot, hover_t);
+    let col = egui_mods_core::color::mix_toward(base, hot, hover_t);
     let thickness = if is_close { 1.8 } else { 1.5 };
     let stroke = Stroke::new(thickness, col);
 
@@ -189,16 +189,6 @@ fn draw_minimize(p: &Painter, c: Pos2, r: f32, stroke: Stroke) {
     p.line_segment([pos2(c.x - h, c.y), pos2(c.x + h, c.y)], stroke);
 }
 
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    Color32::from_rgb(lerp_u8(a.r(), b.r(), t), lerp_u8(a.g(), b.g(), t), lerp_u8(a.b(), b.b(), t))
-}
-
-fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
-    let a = f32::from(a);
-    let b = f32::from(b);
-    (a + (b - a) * t.clamp(0.0, 1.0)) as u8
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,14 +197,6 @@ mod tests {
     #[test]
     fn button_strip_is_three_buttons_wide() {
         assert_eq!(button_strip_width(), 3.0 * WINDOW_BUTTON_WIDTH);
-    }
-
-    #[test]
-    fn lerp_u8_hits_the_endpoints_and_clamps() {
-        assert_eq!(lerp_u8(0, 200, 0.0), 0);
-        assert_eq!(lerp_u8(0, 200, 1.0), 200);
-        assert_eq!(lerp_u8(0, 200, 0.5), 100);
-        assert_eq!(lerp_u8(0, 200, 2.0), 200); // t clamped
     }
 
     #[test]

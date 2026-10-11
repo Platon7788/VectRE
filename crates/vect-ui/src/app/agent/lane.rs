@@ -87,21 +87,13 @@ pub(crate) struct AgentLane {
     pub(crate) agents_seen: crate::console_mcp::sessions::AgentsSeen,
 }
 
-/// Цвет агента: устойчивый по имени, из восьми различимых.
+/// Цвет агента: устойчивый по имени, из восьми различимых (смысловые цвета
+/// темы, `vect_theme::Semantic::agents`).
 #[must_use]
 pub(crate) fn color_of(origin: &str) -> Color32 {
-    const PALETTE: [Color32; 8] = [
-        Color32::from_rgb(0x4e, 0xa8, 0xde),
-        Color32::from_rgb(0xe0, 0x8a, 0x3c),
-        Color32::from_rgb(0x9c, 0x6a, 0xde),
-        Color32::from_rgb(0x4c, 0xb8, 0x7a),
-        Color32::from_rgb(0xd8, 0x5a, 0x7a),
-        Color32::from_rgb(0xc8, 0xb8, 0x40),
-        Color32::from_rgb(0x40, 0xb8, 0xb0),
-        Color32::from_rgb(0xb0, 0x80, 0x60),
-    ];
+    let agents = &crate::theme::sem().agents;
     let h = origin.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
-    PALETTE[(h % 8) as usize]
+    agents[h as usize % agents.len()]
 }
 
 impl AgentLane {

@@ -121,7 +121,7 @@ pub(crate) fn imports_pane(
         &mut tables.imports_tree.arena,
         &cols,
         &cfg,
-        &theme,
+        theme,
         &mut tables.imports_tree.state,
     );
     crate::notice::tree_events(ui.ctx(), crate::notice::Surface::Imports, &events);
@@ -189,7 +189,7 @@ impl<R: TableRowCtx<C>, C> FilteredTable<'_, R, C> {
             self.version,
             self.cols,
             &cfg,
-            &theme,
+            theme,
             self.state,
         );
         crate::notice::table_events(ui.ctx(), self.surface, &events);

@@ -60,7 +60,7 @@ pub(super) fn body(ui: &mut Ui, fr: &DiagnosticsFrame<'_>, win: &mut Diagnostics
                 generation,
                 &cols,
                 &cfg,
-                &theme,
+                theme,
                 &mut win.table,
             )
         })

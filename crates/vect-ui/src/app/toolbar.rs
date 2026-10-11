@@ -315,7 +315,7 @@ impl App {
     }
 
     pub(super) fn paint_ida_strip(&mut self, ui: &mut Ui) {
-        let tokens = &vect_theme::NXT_DARK;
+        let tokens = crate::theme::tokens();
         let locale = self.locale();
         let mut click_addr: Option<u64> = None;
         let width = crate::analysis::nav_inner_width(ui.available_width());

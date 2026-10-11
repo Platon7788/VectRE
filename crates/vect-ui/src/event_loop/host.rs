@@ -55,7 +55,7 @@ impl ActiveHost {
         // Noto first (multilingual UI), then theme, then Material icons as a
         // lowest-priority proportional fallback for nav / console glyphs.
         vect_theme::install_fonts(&egui_ctx);
-        vect_theme::apply(&egui_ctx, &vect_theme::NXT_DARK);
+        crate::theme::install(&egui_ctx, &crate::theme::startup_tokens());
         egui_material_icons::initialize(&egui_ctx);
         {
             let proxy = proxy.clone();

@@ -158,7 +158,7 @@ impl Stage {
         let gpu = gpu::Offscreen::new(SIZE)?;
         let ctx = egui::Context::default();
         vect_theme::install_fonts(&ctx);
-        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        crate::theme::install(&ctx, &crate::theme::startup_tokens());
         egui_material_icons::initialize(&ctx);
         // Шрифты-замены — тем же загрузчиком, что у окна, но дождавшись его:
         // у окна они приходят через кадр-другой, снимку нужны сразу.

@@ -213,7 +213,7 @@ fn tree_pane(
         &cx,
         &cols,
         &cfg,
-        &theme,
+        theme,
         &mut win.tree.state,
     );
     crate::notice::tree_events(ui.ctx(), Surface::Heaps, &events);
@@ -287,7 +287,7 @@ fn blocks_pane(
                 generation,
                 &cols,
                 &cfg,
-                &theme,
+                theme,
                 &mut win.table,
             )
         })

@@ -1,306 +1,271 @@
-//! Тонкие Color32-обёртки над палитрой Night Rider и темы виджетов, собранные
-//! из той же палитры.
+//! Тема приложения одним объектом (UI-6, UIB-3, вердикт D1b разведки B).
 //!
-//! Источник цветов — `egui_theme_night_rider::PACK` через `egui-theme-kit`:
-//! мосты `widgets::listing_theme` / `widgets::table_theme` дают хром
-//! (`bg/fg/hair/accent/selection`), а мы поверх ставим то, чего мост не
-//! знает: моноширинный шрифт 12 (как у листинга), приглушённый hover α28
-//! из акцента и полоса `sticky_bg`/`header_bg` тона `chrome` (глубокий
-//! `well` Night Rider), а не тон карточек. Общие алиасы `ground()`, `ink()`
-//! и т. п. сохранены, чтобы шелл не переписывать построчно; сами они
-//! читаются из [`vect_theme::NXT_DARK`], который построен на той же
-//! палитре Night Rider.
+//! [`UiTheme`] держит всё, что окно берёт из темы: наши
+//! токены палитры пака ([`vect_theme::Tokens`]), смысловые цвета VectRE
+//! ([`vect_theme::Semantic`] — агенты, «упаковано», уровни журнала, …) и
+//! темы всех виджетов (`egui_theme_kit::WidgetThemes` с нашими правками в
+//! одной функции [`widget_themes`]). Объект строится **один раз** на палитру
+//! и пересобирается только при её смене ([`install`]); каждый кадр мост не
+//! зовётся ни в одном месте.
+//!
+//! Доступ — [`current`]: `&'static UiTheme` за неоспариваемым чтением
+//! `RwLock`. Объект прошлой палитры при смене не освобождается (ссылки на
+//! него могли уйти в окна текущего кадра — `egui-window` держит тему
+//! ссылкой на время жизни панели): смена палитры — действие пользователя,
+//! объект — единицы килобайт, утечка ограничена числом смен.
+//!
+//! Пак не переключается: kit собран с одним `night-rider`, выбора пака у
+//! владельца нет (D1: полный `ActiveTheme` — отдельным шагом, если
+//! владелец попросит светлую тему). [`install`] уже готов к смене.
+
+use std::sync::{PoisonError, RwLock};
 
 use egui::Color32;
 use egui_theme_kit::ThemePalette;
-use vect_theme::NXT_DARK;
+use egui_theme_kit::widgets::WidgetThemes;
+use vect_theme::{Semantic, Tokens};
 
-/// Палитра активного пака — источник цветов для мостов виджетных тем.
-/// Реестр kit собран с одним паком (`night-rider`), поэтому `default_pack`
-/// всегда возвращает его; при расширении списка пришедший `id` возьмётся из
-/// настроек.
+/// Размер шрифта таблиц (чисел и подписей) — тот же 12, что у листинга.
+const TABLE_FONT: f32 = 12.0;
+
+/// Тема окна: токены пака, смысловые цвета, темы виджетов.
+#[derive(Debug)]
+pub struct UiTheme {
+    pub tokens: Tokens,
+    pub sem: Semantic,
+    pub widgets: WidgetThemes,
+}
+
+impl UiTheme {
+    /// Собрать тему из токенов (палитра — [`Tokens::palette`]).
+    #[must_use]
+    pub fn new(tokens: &Tokens) -> Self {
+        let palette = tokens.palette();
+        Self {
+            sem: Semantic::from_palette(&palette),
+            widgets: widget_themes(&palette, tokens),
+            tokens: *tokens,
+        }
+    }
+}
+
+/// Темы виджетов: мосты kit из палитры и наши правки — **только здесь**.
+///
+/// - таблицы: шапка на полосе `well` (у моста — `surface`), шрифты чисел и
+///   подписей 12 (как у листинга). Выделение и hover — токены пака
+///   (`selection_fill` α70, `hover_overlay`): прежнее приглушённое
+///   выделение α42 владелец счёл слишком слабым (UI-4, Ctrl+A);
+/// - листинг: `sticky_bg` — полоса `well`, моноширинное семейство;
+/// - граф: текст узлов — `ink` / `ink_dim` палитры;
+/// - вкладки: без шва `seam` (пара пресету `compact()`, запрос UI-1), точка
+///   «не сохранено» — `cta_ink`, текст пака на `cta` (= акцент): у
+///   `compact()` вкладка залита акцентом (неактивная — приглушённым), и
+///   точка цвета акцента на ней не читалась (чек-лист 22.2).
 #[must_use]
-fn palette() -> &'static ThemePalette {
-    &egui_theme_kit::default_pack().palette
+fn widget_themes(p: &ThemePalette, t: &Tokens) -> WidgetThemes {
+    let mut w = WidgetThemes::from_palette(p);
+    let well = p.well.to_color32();
+    w.table.header_bg = well;
+    w.table.font_mono = egui::FontId::monospace(TABLE_FONT);
+    w.table.font_ui = egui::FontId::proportional(TABLE_FONT);
+    w.listing.sticky_bg = well;
+    w.listing.font_family = egui::FontFamily::Monospace;
+    w.graph.text = t.ink.to_color32();
+    w.graph.text_dim = t.ink_dim.to_color32();
+    w.tabs.seam = Color32::TRANSPARENT;
+    w.tabs.dot_dirty = p.cta_ink.to_color32();
+    w
+}
+
+static CURRENT: RwLock<Option<&'static UiTheme>> = RwLock::new(None);
+
+/// Текущая тема. Первый вызов строит тему Night Rider (её же ставит
+/// [`install`] при старте окна).
+#[must_use]
+pub fn current() -> &'static UiTheme {
+    if let Some(t) = *CURRENT.read().unwrap_or_else(PoisonError::into_inner) {
+        return t;
+    }
+    publish(&startup_tokens())
+}
+
+/// Токены пака, с которым окно стартует: пак по умолчанию реестра kit
+/// (собран с одним `night-rider`). Когда появится выбор пака, сюда придёт
+/// id из настроек (`egui_theme_kit::by_id_or_default`).
+#[must_use]
+pub fn startup_tokens() -> Tokens {
+    Tokens::from_palette(&egui_theme_kit::default_pack().palette)
+}
+
+/// Применить токены к контексту (`Visuals`) и сделать их текущей темой.
+/// Та же палитра — объект не пересобирается.
+pub fn install(ctx: &egui::Context, tokens: &Tokens) {
+    vect_theme::apply(ctx, tokens);
+    publish(tokens);
+}
+
+/// Опубликовать тему `tokens`: та же, что текущая, — ничего не строится;
+/// иначе новый объект (прежний остаётся жить, см. описание модуля).
+fn publish(tokens: &Tokens) -> &'static UiTheme {
+    let mut slot = CURRENT.write().unwrap_or_else(PoisonError::into_inner);
+    match *slot {
+        Some(t) if t.tokens == *tokens => t,
+        _ => {
+            let fresh: &'static UiTheme = Box::leak(Box::new(UiTheme::new(tokens)));
+            *slot = Some(fresh);
+            fresh
+        }
+    }
+}
+
+/// Токены текущей темы.
+#[must_use]
+pub fn tokens() -> &'static Tokens {
+    &current().tokens
+}
+
+/// Смысловые цвета текущей темы.
+#[must_use]
+pub fn sem() -> &'static Semantic {
+    &current().sem
 }
 
 #[must_use]
 #[cfg(test)]
 fn surface() -> Color32 {
-    NXT_DARK.surface.to_color32()
+    tokens().surface.to_color32()
 }
 
 #[must_use]
 pub fn ground() -> Color32 {
-    NXT_DARK.ground.to_color32()
+    tokens().ground.to_color32()
 }
 
 /// Полоса каркаса (титлбар/статус-бар/шапки таблиц/sticky-заголовок): тон
-/// `well` Night Rider — темнее ground/surface, отделяет каркас от контента.
+/// `well` — темнее ground/surface, отделяет каркас от контента.
 #[must_use]
 pub fn chrome_bg() -> Color32 {
-    NXT_DARK.chrome.to_color32()
+    tokens().chrome.to_color32()
 }
 
 #[must_use]
 pub fn hair() -> Color32 {
-    NXT_DARK.hair.to_color32()
+    tokens().hair.to_color32()
 }
 
 #[must_use]
 pub fn ink() -> Color32 {
-    NXT_DARK.ink.to_color32()
+    tokens().ink.to_color32()
 }
 
 #[must_use]
 pub fn ink_dim() -> Color32 {
-    NXT_DARK.ink_dim.to_color32()
+    tokens().ink_dim.to_color32()
 }
 
 #[must_use]
 pub fn muted() -> Color32 {
-    NXT_DARK.muted.to_color32()
+    tokens().muted.to_color32()
 }
 
 /// Зелёный «успех» палитры (тег типа образа на активной вкладке).
 #[must_use]
 pub fn ok() -> Color32 {
-    NXT_DARK.ok.to_color32()
+    tokens().ok.to_color32()
 }
 
 #[must_use]
 pub fn warn() -> Color32 {
-    NXT_DARK.warn.to_color32()
+    tokens().warn.to_color32()
 }
 
 /// Мягкая заливка «успеха» — чип «Сохранить», когда есть несохранённое:
 /// тот же `ok`, прозрачнее, чтобы иконка `ok` на нём читалась.
 #[must_use]
 pub fn ok_soft() -> Color32 {
-    NXT_DARK.ok.alpha(48).to_color32()
+    tokens().ok.alpha(48).to_color32()
 }
 
 /// Мягкая заливка «внимания» — чип «Пауза», пока идёт автоанализ.
 #[must_use]
 pub fn warn_soft() -> Color32 {
-    NXT_DARK.warn.alpha(48).to_color32()
+    tokens().warn.alpha(48).to_color32()
 }
 
 #[must_use]
 pub fn danger() -> Color32 {
-    NXT_DARK.danger.to_color32()
+    tokens().danger.to_color32()
 }
 
 #[must_use]
 pub fn hero_crest() -> Color32 {
-    NXT_DARK.hero_crest.to_color32()
+    tokens().hero_crest.to_color32()
 }
 
 #[must_use]
 pub fn accent() -> Color32 {
-    NXT_DARK.accent.to_color32()
+    tokens().accent.to_color32()
 }
 
-/// Мягкий hover: тот же акцент, что и выделение, но заметно прозрачнее —
-/// не спорит с `selection` и остаётся видимым на `surface`.
+/// Текст на заливке `cta` / акценте (чип во включённом состоянии).
 #[must_use]
-fn hover_soft() -> Color32 {
-    NXT_DARK.accent.alpha(28).to_color32()
+pub fn cta_ink() -> Color32 {
+    tokens().cta_ink.to_color32()
 }
 
-/// Тема таблиц `egui-vtable` (и `egui-vtree`) из палитры Night Rider.
-/// База — мост `egui_theme_kit::widgets::table_theme`; сверху наши
-/// доводки: шапка на полосе `chrome` (а не `surface`), hover — акцент α28
-/// (мягче стандартного белого α14 из моста), шрифты чисел и подписей —
-/// 12 (тот же, что у листинга и заголовков блоков).
+/// Тема таблиц `egui-vtable` (и `egui-vtree`).
 #[must_use]
-pub fn table_theme() -> egui_vtable::TableTheme {
-    let mut t = egui_theme_kit::widgets::table_theme(palette());
-    t.header_bg = chrome_bg();
-    t.hover = hover_soft();
-    t.font_mono = egui::FontId::monospace(12.0);
-    t.font_ui = egui::FontId::proportional(12.0);
-    // Bridge selection is accent @ alpha 70 in dark mode — that reads
-    // as a solid blue slab across multi-row selection in the Console
-    // and drowns the level-badge tint underneath. 42/255 keeps the
-    // "you are here" cue but lets the level bg and row content
-    // breathe through it.
-    t.selection = NXT_DARK.accent.alpha(42).to_color32();
-    t
+pub fn table_theme() -> &'static egui_vtable::TableTheme {
+    &current().widgets.table
 }
 
-/// Тема листинга `egui-listing` из палитры Night Rider. База — мост
-/// `egui_theme_kit::widgets::listing_theme` (хром + семантика токенов из
-/// пресета `dark()`); сверху наши доводки: `sticky_bg` — полоса `chrome`
-/// (а не `surface`), hover — акцент α28 (мост даёт белый α14),
-/// моноширинный шрифт 12 — тот же, что был у старого вида.
+/// Тема листинга `egui-listing`.
 #[must_use]
-pub fn listing_theme() -> egui_listing::ListingTheme {
-    let mut t = egui_theme_kit::widgets::listing_theme(palette());
-    t.sticky_bg = chrome_bg();
-    t.hover = hover_soft();
-    t.font_family = egui::FontFamily::Monospace;
-    t
+pub fn listing_theme() -> &'static egui_listing::ListingTheme {
+    &current().widgets.listing
 }
 
-/// RV-H H7: тема `egui-hex` — мост палитры Night Rider; шрифт ячеек —
-/// моноширинный шрифт приложения, как у листинга.
+/// Тема `egui-hex`.
 #[must_use]
-pub fn hex_theme() -> egui_hex::HexTheme {
-    egui_theme_kit::widgets::hex_theme(palette())
+pub fn hex_theme() -> &'static egui_hex::HexTheme {
+    &current().widgets.hex
 }
 
-/// Тема полосы вкладок `egui-tabs`: мост палитры
-/// `egui_theme_kit::widgets::tab_theme` — единственная точка правды по
-/// цветам (лента, заливки, точки-статусы) — в паре с пресетом вида
-/// `TabControlConfig::compact()` (`sample_tabs`).
-///
-/// Одна поправка — пара к `compact()`: шов по диагонали неактивных
-/// (`seam`) — деталь вида «IDE» (нейтральные поверхности), мост ставит его
-/// для умолчания крейта. На цветной заливке compact крейт его не рисует в
-/// своём же сравнении пресетов (`egui-tabs/examples/styles.rs`: compact —
-/// `seam = TRANSPARENT`). Пары «мост + compact» в kit нет — запрос в
-/// `egui-custom-mods/docs/VECTRE-FEEDBACK.md` (UI-1).
+/// Тема графов `egui-graph` (CFG, поток перекрёстных ссылок).
 #[must_use]
-pub fn tab_theme() -> egui_tabs::TabTheme {
-    let mut t = egui_theme_kit::widgets::tab_theme(palette());
-    t.seam = egui::Color32::TRANSPARENT;
-    t
+pub fn graph_theme() -> &'static egui_graph::GraphTheme {
+    &current().widgets.graph
 }
 
-/// Тема модалок `egui-modal` (подтверждения, хаб проекта, предложение
-/// анализа) — мост `egui_theme_kit::widgets::modal_theme` как есть: карточка
-/// `ground`, основное действие `cta`, опасное — `danger` палитры, а не
-/// умолчание крейта (чистый красный `from_visuals`).
+/// Тема полосы вкладок `egui-tabs` в паре с пресетом `compact()`
+/// (`sample_tabs`).
+#[must_use]
+pub fn tab_theme() -> &'static egui_tabs::TabTheme {
+    &current().widgets.tabs
+}
+
+/// Тема модалок `egui-modal`: карточка `ground`, основное действие `cta`,
+/// опасное — `danger` палитры.
 #[must_use]
 pub fn modal_theme() -> &'static egui_modal::ModalTheme {
-    static THEME: std::sync::LazyLock<egui_modal::ModalTheme> =
-        std::sync::LazyLock::new(|| egui_theme_kit::widgets::modal_theme(palette()));
-    &THEME
+    &current().widgets.modal
 }
 
-/// Тема инструментальных окон `egui-window` — мост
-/// `egui_theme_kit::widgets::window_theme` как есть: тело `surface`,
-/// заголовок `well`, рамка `hair`. Статическая: `WindowPanel::theme` берёт
-/// ссылку на время жизни панели.
+/// Тема инструментальных окон `egui-window`: тело `surface`, заголовок
+/// `well`, рамка `hair`.
 #[must_use]
 pub fn window_theme() -> &'static egui_window::WindowTheme {
-    static THEME: std::sync::LazyLock<egui_window::WindowTheme> =
-        std::sync::LazyLock::new(|| egui_theme_kit::widgets::window_theme(palette()));
-    &THEME
+    &current().widgets.window
 }
 
-/// Тема панели профайлера `egui-prof` (F11) — мост kit без доводок: панель
-/// живёт в своём окне, её таблицы и вкладки берут те же мосты, что наши.
+/// Тема панели профайлера `egui-prof`.
 #[must_use]
-pub fn prof_theme() -> egui_prof::ProfTheme {
-    egui_theme_kit::widgets::prof_theme(palette())
+pub fn prof_theme() -> &'static egui_prof::ProfTheme {
+    &current().widgets.prof
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use vect_theme::NXT_DARK;
+mod tests;
 
-    #[test]
-    fn modal_and_window_themes_are_the_night_rider_bridges() {
-        let m = modal_theme();
-        let p = palette();
-        assert_eq!(m.danger, p.danger.to_color32(), "danger — палитры, не чистый красный");
-        assert_ne!(m.danger, Color32::from_rgb(0xFF, 0, 0));
-        assert_eq!(m.primary, p.cta.to_color32());
-        assert_eq!(m.card_fill, ground());
-        assert_eq!(m.title_color, ink());
-        let w = window_theme();
-        assert_eq!(w.body_bg, Some(surface()));
-        assert_eq!(w.title_bg, Some(chrome_bg()));
-        assert_eq!(w.border, Some(hair()));
-        assert_eq!(w.text, Some(ink()));
-    }
-
-    #[test]
-    fn aliases_come_from_night_rider_via_nxt_dark() {
-        // `NXT_DARK` пересобран из `egui_theme_night_rider::PALETTE` —
-        // алиасы обязаны читаться из него, а не из старых литералов E-NxT.
-        // Заодно ловим кейс, когда апстрим Night Rider поменяет цвет: у нас
-        // не должно остаться забытой копии.
-        let p = palette();
-        assert_eq!(ground(), NXT_DARK.ground.to_color32());
-        assert_eq!(ground(), p.ground.to_color32());
-        assert_eq!(surface(), p.surface.to_color32());
-        assert_eq!(chrome_bg(), p.well.to_color32(), "chrome — тон well");
-        assert_eq!(hair(), p.hair.to_color32());
-        assert_eq!(ink(), p.ink.to_color32());
-        assert_eq!(ink_dim(), p.ink_dim.to_color32());
-        assert_eq!(muted(), p.muted.to_color32());
-        assert_eq!(accent(), p.accent.to_color32());
-        assert_eq!(warn(), p.warn.to_color32());
-        assert_eq!(danger(), p.danger.to_color32());
-        // Стальной акцент Night Rider — обязательный признак пака.
-        assert_eq!(accent(), Color32::from_rgb(0x47, 0x6B, 0xA2));
-    }
-
-    #[test]
-    fn listing_theme_is_the_kit_bridge_with_our_own_sticky_hover_and_font() {
-        // Хром и семантика токенов приходят через мост
-        // `egui_theme_kit::widgets::listing_theme`; наши поверх — `sticky_bg`
-        // на полосе `chrome`, hover — акцент α28 и моноширинный шрифт 12.
-        let t = listing_theme();
-        let bridged = egui_theme_kit::widgets::listing_theme(palette());
-        assert_eq!(t.bg, bridged.bg);
-        assert_eq!(t.fg, bridged.fg);
-        assert_eq!(t.hair, bridged.hair);
-        assert_eq!(t.accent, bridged.accent);
-        assert_eq!(t.selection, bridged.selection);
-        assert_eq!(t.addr, bridged.addr);
-        assert_eq!(t.bytes, bridged.bytes);
-        assert_eq!(t.arrow_active, bridged.arrow_active);
-        assert_eq!(t.progress, bridged.progress);
-        assert_eq!(t.bookmark, bridged.bookmark);
-        // Семантика токенов — из `dark()` крейта, мост её оставил на месте.
-        // Исключение: `plain` мост перекрывает на `p.ink` (обычный текст
-        // должен совпадать с ink палитры, а не с независимым `dark.plain`).
-        let dark = egui_listing::ListingTheme::dark();
-        for (ours, theirs) in [
-            (t.mnemonic, dark.mnemonic),
-            (t.register, dark.register),
-            (t.immediate, dark.immediate),
-            (t.address, dark.address),
-            (t.symbol, dark.symbol),
-            (t.label, dark.label),
-            (t.string, dark.string),
-            (t.keyword, dark.keyword),
-            (t.punct, dark.punct),
-            (t.comment, dark.comment),
-            (t.function, dark.function),
-        ] {
-            assert_eq!(ours, theirs);
-        }
-        assert_eq!(t.plain, palette().ink.to_color32(), "plain overridden to palette ink");
-        // Наши доводки.
-        assert_eq!(t.sticky_bg, chrome_bg(), "sticky — полоса каркаса, не карточка");
-        assert_eq!(t.hover, hover_soft());
-        assert_eq!(t.font_family, egui::FontFamily::Monospace);
-        assert_eq!(t.font(12.0), egui::FontId::monospace(12.0));
-    }
-
-    #[test]
-    fn table_theme_is_the_kit_bridge_with_our_own_header_hover_and_fonts() {
-        let t = table_theme();
-        let bridged = egui_theme_kit::widgets::table_theme(palette());
-        assert_eq!(t.bg, bridged.bg);
-        assert_eq!(t.fg, bridged.fg);
-        assert_eq!(t.fg_dim, bridged.fg_dim);
-        assert_eq!(t.hair, bridged.hair);
-        assert_eq!(t.accent, bridged.accent);
-        // Наши доводки.
-        assert_eq!(t.header_bg, chrome_bg());
-        assert_eq!(t.hover, hover_soft());
-        assert_eq!(t.font_mono, egui::FontId::monospace(12.0));
-        assert_eq!(t.font_ui, egui::FontId::proportional(12.0));
-        // Selection мы приглушаем над мостовым значением, чтобы синяя
-        // плита не забивала level-badge под ней. См. table_theme().
-        assert_eq!(t.selection, NXT_DARK.accent.alpha(42).to_color32());
-        assert_ne!(t.selection, bridged.selection, "must be softer than bridge");
-    }
-}
+#[cfg(test)]
+mod guard;

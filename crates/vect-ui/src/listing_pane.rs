@@ -128,7 +128,7 @@ pub(crate) fn show(
         listing_id(image_id),
         src,
         &config(va_bits),
-        &crate::theme::listing_theme(),
+        crate::theme::listing_theme(),
         &keymap(),
         state,
     );

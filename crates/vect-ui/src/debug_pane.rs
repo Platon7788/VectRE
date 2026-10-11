@@ -28,7 +28,7 @@ use vect_image::{DumpMeta, HiddenEvidence, HiddenModuleInfo, LdrList};
 
 use crate::i18n::{Key, Locale};
 use crate::shell::format_va;
-use crate::theme::{danger, ink, muted};
+use crate::theme::{danger, muted};
 use tables::{DbgCtx, Ix, Section};
 
 const HEADER_SIZE: f32 = 12.5;
@@ -158,7 +158,7 @@ fn table_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables, total: usize) 
         0,
         &cols,
         &cfg,
-        &theme,
+        theme,
         table,
     );
     crate::notice::table_events(ui.ctx(), crate::notice::Surface::Debug, &events);
@@ -201,7 +201,7 @@ fn threads_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables) -> Option<u6
         cx,
         &cols,
         &cfg,
-        &theme,
+        theme,
         &mut tree.state,
     );
     crate::notice::tree_events(ui.ctx(), crate::notice::Surface::Debug, &events);
@@ -225,6 +225,7 @@ fn crash_summary_banner(
         return;
     };
     let code = crate::worker::exception_code_label(summary.record.code);
+    let sem = crate::theme::sem();
     let where_str = crash_location(summary, symbols);
     let thread_name = meta
         .thread_names
@@ -233,7 +234,7 @@ fn crash_summary_banner(
         .map(|(_, n)| format!(" \"{n}\""))
         .unwrap_or_default();
     egui::Frame::new()
-        .fill(egui::Color32::from_rgba_premultiplied(0x50, 0x18, 0x18, 0xB0))
+        .fill(sem.exception_fill)
         .stroke(egui::Stroke::new(1.0, danger()))
         .corner_radius(egui::CornerRadius::same(3))
         .inner_margin(egui::Margin::symmetric(10, 6))
@@ -243,11 +244,14 @@ fn crash_summary_banner(
                     RichText::new(loc.t(Key::DebugCrashedIn))
                         .strong()
                         .size(HEADER_SIZE)
-                        .color(danger()),
+                        .color(sem.exception_title),
                 );
                 let resp = ui.add(
                     egui::Label::new(
-                        RichText::new(&where_str).monospace().size(HEADER_SIZE).color(ink()),
+                        RichText::new(&where_str)
+                            .monospace()
+                            .size(HEADER_SIZE)
+                            .color(sem.exception_ink),
                     )
                     .sense(Sense::click()),
                 );
@@ -264,7 +268,7 @@ fn crash_summary_banner(
                         code
                     ))
                     .size(BODY_SIZE)
-                    .color(muted()),
+                    .color(sem.exception_dim),
                 );
             });
         });

@@ -57,7 +57,7 @@ impl App {
             0,
             &cols,
             &crate::vtable::table_config(),
-            &theme,
+            theme,
             &mut tables.segments,
         );
         crate::notice::table_events(ui.ctx(), crate::notice::Surface::Segments, &events);
@@ -444,7 +444,7 @@ impl App {
                             rows_version,
                             &cols,
                             &crate::vtable::table_config(),
-                            &theme,
+                            theme,
                             &mut tables.functions,
                         ),
                     ));

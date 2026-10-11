@@ -576,7 +576,7 @@ impl App {
             canvas: None,
             sample_tabs: {
                 let mut tabs = crate::sample_tabs::SampleTabs::default();
-                tabs.set_theme(crate::theme::tab_theme());
+                tabs.set_theme(crate::theme::tab_theme().clone());
                 tabs
             },
             agent: agent::AgentSide::new(wake),

@@ -293,7 +293,7 @@ pub(super) fn metrics_table(
             state.metrics_version,
             &cols,
             &cfg,
-            &theme,
+            theme,
             &mut state.metrics_table,
         );
         crate::notice::table_events(ui.ctx(), crate::notice::Surface::McpMetrics, &events);

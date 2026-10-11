@@ -408,7 +408,7 @@ pub(crate) fn show(
             state.rows_version,
             &cols,
             &cfg,
-            &theme,
+            theme,
             &mut state.table,
         );
         crate::notice::table_events(ui.ctx(), crate::notice::Surface::McpJournal, &events);

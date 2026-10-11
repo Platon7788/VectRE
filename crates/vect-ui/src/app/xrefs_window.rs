@@ -62,7 +62,7 @@ impl App {
                 } else {
                     row.shown(self.view.name_display()).to_owned()
                 };
-                let theme = crate::graph::graph_theme();
+                let theme = crate::theme::graph_theme();
                 let (state, cfg, cache, extra) = match image_id {
                     Some(id) => {
                         let t = self.tables.entry(id).or_default();
@@ -116,7 +116,7 @@ impl App {
                         egui::Id::new(("xrefs", image_id.unwrap_or(0))),
                         g,
                         cfg,
-                        &theme,
+                        theme,
                         state,
                     );
                     if let Some(id) = events.clicked
@@ -135,7 +135,7 @@ impl App {
                         bits,
                         graph: g,
                         cfg,
-                        theme: &theme,
+                        theme,
                     };
                     if let Some(addr) =
                         crate::graph::menu::after_view(ui, &frame, state, &events, extra)

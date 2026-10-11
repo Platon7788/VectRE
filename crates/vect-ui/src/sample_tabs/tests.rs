@@ -67,11 +67,18 @@ fn the_kind_is_a_soft_badge_next_to_the_plain_name() {
     assert_eq!(it.title(), "L2.bin");
     let b = it.badge().expect("kind badge");
     assert_eq!(b.text, "PE");
-    assert_eq!(b.fill, Color32::from_black_alpha(80));
-    assert_eq!(b.text_color, crate::theme::ok());
+    assert_eq!(b.fill, crate::theme::tab_theme().tag_fill, "the tag fill of the tabs bridge");
+    // UI-6: зелёный `ok`, поднятый до AA на теге поверх акцента — тон
+    // зелёный (G — старший канал), контраст ≥ 4.5:1.
+    let under = egui_mods_core::color::blend_opaque(crate::theme::accent(), b.fill);
+    let c = egui_mods_core::color::contrast_ratio(b.text_color, under);
+    assert!(c >= 4.5, "tag text {c:.2}:1");
+    let [r, g, bl, _] = b.text_color.to_array();
+    assert!(g > r && g > bl, "still green: {:?}", b.text_color);
     let b = item(ImageKind::Minidump, false).badge().expect("kind badge");
     assert_eq!(b.text, "DMP");
-    assert_eq!(b.text_color, crate::theme::muted());
+    let under = egui_mods_core::color::blend_opaque(crate::theme::accent(), b.fill);
+    assert!(egui_mods_core::color::contrast_ratio(b.text_color, under) >= 4.5);
     // Без автоанализа точки нет; идёт — тёплая Warning.
     assert_eq!(it.status(), TabStatus::None);
     let busy = SampleTabItem { busy: Some((1, 2)), ..item(ImageKind::Pe, false) };

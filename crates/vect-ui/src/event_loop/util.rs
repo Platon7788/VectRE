@@ -71,7 +71,7 @@ pub(super) fn next_paint_deadline(
 }
 
 pub(crate) fn ground_clear_color() -> wgpu::Color {
-    let c = vect_theme::NXT_DARK.ground;
+    let c = crate::theme::tokens().ground;
     wgpu::Color {
         r: f64::from(c.0) / 255.0,
         g: f64::from(c.1) / 255.0,

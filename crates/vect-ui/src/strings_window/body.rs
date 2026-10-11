@@ -97,7 +97,7 @@ pub(super) fn body(
                 generation,
                 &cols,
                 &cfg,
-                &theme,
+                theme,
                 &mut win.table,
             )
         })
