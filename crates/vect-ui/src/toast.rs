@@ -74,7 +74,7 @@ impl ToastState {
         self.push_grouped_with(level, group, text, None)
     }
 
-    /// [`Self::push_grouped`] с кнопкой тоста (UI-5): её нажатие вернёт
+    /// Тост группы (как `push_grouped` тестов) с кнопкой (UI-5): её нажатие вернёт
     /// [`Self::show`].
     pub(crate) fn push_grouped_with(
         &mut self,
