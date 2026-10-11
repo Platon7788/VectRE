@@ -93,7 +93,9 @@
 // памяти), отказ с кодом — в `vect_db::image_diagnostics`. Поднят с локального `main` remu64 (f8c1d7c1)
 // до публикации: `refs/facts/published` = 0f6148d4, там ещё 19 (проверено
 // 2026-10-09).
-const _: () = assert!(rdex::facts::FACTS_VERSION == 20);
+// 21 (K3 data map + R30.2, additive, F21): поднят с локального `main`
+// remu64 до публикации; адаптация — своя пачка F21.
+const _: () = assert!(rdex::facts::FACTS_VERSION == 21);
 
 mod cancel;
 mod debug_dir;
