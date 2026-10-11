@@ -753,6 +753,7 @@ mod autoanalyze;
 mod context_menus;
 mod diagnostics;
 mod drop;
+mod heaps;
 mod hub;
 mod jobs;
 mod listing;
@@ -771,6 +772,8 @@ mod shell;
 mod shots_api;
 #[cfg(feature = "test-harness")]
 mod shots_ui4;
+#[cfg(feature = "test-harness")]
+mod shots_ui5;
 mod strings;
 mod tool_windows;
 mod toolbar;

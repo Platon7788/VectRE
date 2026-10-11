@@ -18,6 +18,7 @@
 
 mod gpu;
 mod ui4;
+mod ui5;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -73,11 +74,12 @@ pub const SCENES: &[(&str, &str)] = &[
     ("splitter-drag", "the column splitter dragged 60 px to the right, button held"),
 ];
 
-/// Все сцены: [`SCENES`], затем сцены UI-4 ([`ui4::SCENES`]), но
+/// Все сцены: [`SCENES`], затем сцены UI-4 ([`ui4::SCENES`]) и UI-5
+/// ([`ui5::SCENES`]), но
 /// `splitter-drag` — последней (кнопка остаётся нажатой).
 fn all_scenes() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
     let (last, head) = SCENES.split_last().expect("scenes");
-    head.iter().chain(ui4::SCENES).chain(std::iter::once(last))
+    head.iter().chain(ui4::SCENES).chain(ui5::SCENES).chain(std::iter::once(last))
 }
 
 /// Снять сцены `only` (пусто — все) в `out/<сцена>.png`; итог — пути
@@ -214,6 +216,7 @@ impl Stage {
         self.pointer = None;
         self.crop = None;
         self.app.shots_close_windows();
+        self.app.shots_clear_heaps();
         self.app.shots_clear_recovery();
         self.app.shots_clear_toasts();
         self.app.shots_close_modals();
@@ -406,7 +409,7 @@ impl Stage {
                 }
                 self.settle(vec![])
             }
-            other => match self.scene_ui4(other) {
+            other => match self.scene_ui4(other).or_else(|| self.scene_ui5(other)) {
                 Some(done) => done,
                 None => bail!("unknown scene {other:?}"),
             },

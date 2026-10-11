@@ -56,6 +56,20 @@ impl App {
         if ctrl_r {
             self.reload_project_overlay();
         }
+        // UI-5: Ctrl+Shift+H — «Кучи» (только дамп), Ctrl+Shift+W — «где
+        // этот адрес» для курсора листинга.
+        let ctrl_shift = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+        let heaps = egui::KeyboardShortcut::new(ctrl_shift, egui::Key::H);
+        let where_ = egui::KeyboardShortcut::new(ctrl_shift, egui::Key::W);
+        if self.view.current_tab().is_some_and(|id| self.is_dump_tab(id))
+            && ui.ctx().input_mut(|i| i.consume_shortcut(&heaps))
+        {
+            self.open_heaps_window();
+        }
+        if self.view.current_tab().is_some() && ui.ctx().input_mut(|i| i.consume_shortcut(&where_))
+        {
+            self.where_listing_cursor(ui.ctx());
+        }
         self.consume_window_hotkeys(ui);
     }
 
@@ -182,6 +196,20 @@ impl App {
                     loc.t(Key::StringsToolTip),
                 ) {
                     self.open_strings_window();
+                }
+                // UI-5 (UI-TB): «Кучи» — только у вкладки минидампа; у PE
+                // кнопки нет (не серая).
+                if let Some(id) = self.view.current_tab().filter(|&id| self.is_dump_tab(id)) {
+                    let heaps_open = self.heaps_window_open(id);
+                    if crate::shell::tool_chip(
+                        ui,
+                        loc.t(Key::PaneHeaps),
+                        heaps_open,
+                        enabled,
+                        loc.t(Key::HeapsToolTip),
+                    ) {
+                        self.open_heaps_window();
+                    }
                 }
                 if crate::shell::tool_chip(ui, loc.t(Key::PaneTypes), self.types_open, enabled, "")
                 {

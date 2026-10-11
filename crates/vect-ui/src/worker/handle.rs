@@ -483,6 +483,30 @@ pub(super) fn handle_job(
             }
             None => Msg::Diagnostics { image_id, groups: Err("image is not loaded".to_owned()) },
         },
+        Job::Heaps { image_id, stop } => match slot_for(opened, image_id, msgs.epoch) {
+            Some(slot) => super::heaps::walk(&slot, image_id, &stop),
+            None => Msg::Heaps {
+                image_id,
+                walk: crate::heaps_window::HeapsReply::Failed("image is not loaded".into()),
+            },
+        },
+        Job::HeapCensus { image_id, heaps, stop } => match slot_for(opened, image_id, msgs.epoch) {
+            Some(slot) => super::heaps::census(&slot, image_id, &heaps, &stop),
+            None => Msg::HeapCensus { image_id, census: Err("image is not loaded".into()) },
+        },
+        Job::HeapObject { image_id, addr, width, census } => {
+            match slot_for(opened, image_id, msgs.epoch) {
+                Some(slot) => super::heaps::object(&slot, image_id, addr, width, census.as_deref()),
+                None => Msg::HeapObject {
+                    image_id,
+                    addr,
+                    object: crate::heaps_window::HeapObject {
+                        word: None,
+                        answer: crate::heaps_window::ObjectAnswer::NoWord,
+                    },
+                },
+            }
+        }
         Job::DataMap { image_id, base } => match slot_for(opened, image_id, msgs.epoch) {
             Some(slot) => super::data_maps::compute(&slot, image_id, base),
             None => Msg::DataMapReady { image_id, base, groups: None },

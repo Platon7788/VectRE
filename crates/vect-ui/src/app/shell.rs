@@ -190,6 +190,7 @@ impl App {
         self.show_exports(ui, tokens);
         self.show_types(ui, tokens);
         self.show_strings(ui);
+        self.show_heaps(ui);
         self.show_diagnostics(ui);
         self.show_search(ui, tokens);
         self.show_sample_offer(ui, tokens);
@@ -198,7 +199,9 @@ impl App {
         {
             let ctx = ui.ctx().clone();
             self.deliver_notices(&ctx);
-            self.toasts.show(&ctx, tokens);
+            for action in self.toasts.show(&ctx, tokens) {
+                self.notice_action(action);
+            }
             self.show_agent_lane(&ctx, tokens);
             if let Some((kind, choice)) = confirm::show(&ctx, &mut self.confirm, locale) {
                 match (kind, choice) {

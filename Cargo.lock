@@ -3836,6 +3836,7 @@ dependencies = [
  "rdex-undname",
  "remu64",
  "rustc-demangle",
+ "serde",
  "sha1",
  "sha2",
 ]

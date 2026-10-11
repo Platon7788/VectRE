@@ -80,6 +80,9 @@ pub fn job_priority(job: &Job) -> JobPriority {
         | Job::LoadStrings { .. }
         | Job::StringXrefs { .. }
         | Job::DataNames { .. }
+        | Job::Heaps { .. }
+        | Job::HeapCensus { .. }
+        | Job::HeapObject { .. }
         | Job::Diagnostics { .. }
         | Job::VerifySampleChecksum { .. }
         | Job::ProbeSample { .. } => JobPriority::Mid,

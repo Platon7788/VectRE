@@ -53,6 +53,7 @@ pub(crate) enum Surface {
     Conflicts,
     Sessions,
     Debug,
+    Heaps,
 }
 
 impl Surface {
@@ -79,6 +80,7 @@ impl Surface {
             Self::Conflicts => Key::SurfaceConflicts,
             Self::Sessions => Key::SurfaceSessions,
             Self::Debug => Key::SurfaceDebug,
+            Self::Heaps => Key::SurfaceHeaps,
         }
     }
 }
@@ -142,6 +144,25 @@ pub(crate) enum Notice {
     Refused { surface: Surface, why: Key, detail: String },
     /// Итог действия меню (экспорт записан, скопировано, где адрес).
     Done { surface: Surface, what: Key, detail: String },
+    /// UI-5: итог, как [`Self::Done`], и кнопка в тосте — что сделать с
+    /// ним дальше («где этот адрес» в блоке кучи → «Открыть в «Кучах»»).
+    Offer { surface: Surface, what: Key, detail: String, action: NoticeAction },
+}
+
+/// Действие кнопки тоста ([`Notice::Offer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoticeAction {
+    /// Открыть окно «Кучи» вкладки на блоке, которому принадлежит `addr`.
+    OpenHeapBlock { image_id: u64, addr: u64 },
+}
+
+impl NoticeAction {
+    /// Подпись кнопки.
+    pub(crate) fn label(self) -> Key {
+        match self {
+            Self::OpenHeapBlock { .. } => Key::WhereOpenHeaps,
+        }
+    }
 }
 
 impl Notice {
@@ -149,8 +170,17 @@ impl Notice {
     #[must_use]
     pub(crate) fn level(&self) -> ToastLevel {
         match self {
-            Self::FindWrapped | Self::Done { .. } => ToastLevel::Info,
+            Self::FindWrapped | Self::Done { .. } | Self::Offer { .. } => ToastLevel::Info,
             _ => ToastLevel::Warn,
+        }
+    }
+
+    /// Кнопка тоста, если есть.
+    #[must_use]
+    pub(crate) fn action(&self) -> Option<NoticeAction> {
+        match self {
+            Self::Offer { action, .. } => Some(*action),
+            _ => None,
         }
     }
 
@@ -173,7 +203,9 @@ impl Notice {
                 surface.hash(&mut h);
             }
             Self::Refused { surface, why, .. } => (surface, *why as u32).hash(&mut h),
-            Self::Done { surface, what, detail } => (surface, *what as u32, detail).hash(&mut h),
+            Self::Done { surface, what, detail } | Self::Offer { surface, what, detail, .. } => {
+                (surface, *what as u32, detail).hash(&mut h);
+            }
             _ => {}
         }
         h.finish()
@@ -246,7 +278,8 @@ impl Notice {
             Self::FindNoHits => at(Surface::Listing, loc.t(Key::NoticeFindNoHits).to_owned()),
             Self::FindWrapped => at(Surface::Listing, loc.t(Key::NoticeFindWrapped).to_owned()),
             Self::Refused { surface, why: key, detail }
-            | Self::Done { surface, what: key, detail } => {
+            | Self::Done { surface, what: key, detail }
+            | Self::Offer { surface, what: key, detail, .. } => {
                 at(*surface, loc.t(*key).replace("{detail}", detail))
             }
         }

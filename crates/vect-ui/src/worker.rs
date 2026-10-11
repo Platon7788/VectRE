@@ -21,6 +21,7 @@ mod dispatch;
 mod exit_tests;
 mod facts;
 mod handle;
+mod heaps;
 #[cfg(test)]
 mod ida_listing;
 mod memory;

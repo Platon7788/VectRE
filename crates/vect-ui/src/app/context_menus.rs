@@ -88,13 +88,7 @@ impl App {
                 self.view.select_listing(addr);
                 self.listing_goto(addr);
             }
-            HexMenuAction::Where(addr) => {
-                let detail = self.where_is(image_id, addr);
-                notice::post(
-                    ctx,
-                    Notice::Done { surface: Surface::Hex, what: Key::NoticeWhereIs, detail },
-                );
-            }
+            HexMenuAction::Where(addr) => self.post_where_is(ctx, image_id, addr, Surface::Hex),
         }
     }
 

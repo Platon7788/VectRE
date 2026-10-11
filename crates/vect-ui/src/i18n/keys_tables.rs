@@ -6,7 +6,7 @@
 /// Дописать строки этой темы к таблице `$then!` вслед за `notice_keys!`.
 macro_rules! table_keys {
     ($then:ident) => {
-        notice_keys! { $then,
+        heap_keys! { $then,
         /// F21 → UI-4: подсказка строки глобала или структуры из карты данных.
         TypedKindGlobal => ("глобал", "global"),
         TypedKindStructure => ("структура", "structure"),
