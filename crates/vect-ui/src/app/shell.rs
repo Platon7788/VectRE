@@ -518,9 +518,6 @@ impl App {
                 let va = crate::shell::format_va(addr, self.va_bits());
                 parts.push(self.locale().t(Key::StatusFollowFailed).replace("{addr}", &va));
             }
-            Some(crate::view::ViewStatus::RenameLabelUnsupported) => {
-                parts.push(self.locale().t(Key::StatusRenameLabelUnsupported).to_string());
-            }
             Some(crate::view::ViewStatus::XrefsWaitDiscovery) => {
                 parts.push(self.locale().t(Key::StatusXrefsWaitDiscovery).to_string());
             }

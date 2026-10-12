@@ -249,18 +249,20 @@ impl App {
     }
 
     /// `N` в листинге: символ — начало функции → тот же путь, что у диалога
-    /// F2 (строка, overlay, снимок, чанки, `.vectre`); метка блока — пока
-    /// отказ в статус-строке.
+    /// F2 (строка, overlay, снимок, чанки, `.vectre`). FIX-RN: иначе — тост
+    /// с причиной и путём: список ещё строится; метка внутри функции —
+    /// какой; не функция — «Сделать функцией» (P), затем N.
     pub(crate) fn rename_from_listing(&mut self, image_id: u64, r: SymbolRename) {
         let name = r.new.trim().to_string();
         if name.is_empty() || name == r.old.as_str() {
             return;
         }
-        let rva = self.view.row_at_addr(image_id, r.symbol.0).map(|f| f.rva);
-        match rva {
-            Some(rva) => self.apply_rename(image_id, rva, name),
-            None => self.view.set_status(Some(ViewStatus::RenameLabelUnsupported)),
+        let addr = r.symbol.0;
+        if let Some(rva) = self.view.row_at_addr(image_id, addr).map(|f| f.rva) {
+            self.apply_rename(image_id, rva, name);
+            return;
         }
+        self.refuse_listing_rename(image_id, addr);
     }
 
     /// Пересчитать чанк заново (комментарий изменился): старые строки

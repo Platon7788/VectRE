@@ -18,6 +18,21 @@ use crate::worker::Job;
 #[cfg(doc)]
 use crate::worker::Msg;
 
+/// FIX-RN: почему индекс функций вкладки не уходит писателю.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexBlock {
+    /// Проект не открыт.
+    NoProject,
+    /// Вкладка без проекта рядом с открытым проектом.
+    Scratch,
+    /// Список функций ещё строится.
+    NotReady,
+    /// Seed'ы пользователя не прочитаны из проекта.
+    SeedsUnread,
+    /// Нет отпечатка анализа этой сессии (факты, штамп).
+    NoAnalysis,
+}
+
 impl App {
     /// UI-C-17 (аудит 2026-09-23): настройки меняются потоком (ползунок,
     /// ввод пути) — запись на диск отложена на [`SETTINGS_SAVE_DEBOUNCE`]
@@ -52,30 +67,60 @@ impl App {
     /// open project. Comments and renames already persist through the
     /// journal as the operator makes them; this call is for the function
     /// index, which normally lands only when an autoanalyze pass finishes.
-    /// Surfaces a toast so the operator sees what actually happened —
-    /// silent success is worse than a warn, and this button is the one an
-    /// operator hits when they are worried something did not save.
+    /// FIX-RN: every outcome is a toast with its reason — no tab, no
+    /// project, a tab outside the project, the list still loading, seeds
+    /// unread, no analysis stamp — and success says what was written
+    /// (`Msg::FunctionIndexSaved`). This is the button an operator hits when
+    /// they are worried something did not save.
     pub(super) fn save_now(&mut self) {
         let loc = self.locale();
         let Some(id) = self.view.current_tab() else {
+            self.toasts.push_info(loc.t(Key::SaveNoTab));
             return;
         };
-        if self.view.project_path().is_none() {
-            self.toasts.push_warn(loc.t(Key::SaveNoProject));
-            return;
-        }
-        if !self.view.functions_final(id) {
-            self.toasts.push_warn(loc.t(Key::SaveNotReady));
-            return;
-        }
         // UI-C-10: «сохранено» — по ответу писателя, не по нажатию.
-        if self.persist_function_index(id) {
-            self.save_now_pending.insert(id);
-        } else if self.index_incomplete.contains(&id) {
-            // Молча ничего не сделать на явное «Сохранить» нельзя.
-            let why = loc.t(Key::SaveBlockedSeeds);
-            self.toasts.push_warn(loc.t(Key::IndexNotSaved).replace("{err}", why));
+        match self.function_index_job(id) {
+            Ok(job) => {
+                self.send_job(job);
+                self.save_now_pending.insert(id);
+            }
+            Err(block) => {
+                let name = self.tab_file_name(id);
+                let text = match block {
+                    IndexBlock::NoProject => loc.t(Key::SaveNoProject).to_owned(),
+                    IndexBlock::Scratch => loc
+                        .t(Key::SaveScratchTab)
+                        .replace("{name}", &name)
+                        .replace("{project}", &self.project_file_name()),
+                    IndexBlock::NotReady => loc.t(Key::SaveNotReady).to_owned(),
+                    IndexBlock::SeedsUnread => {
+                        loc.t(Key::IndexNotSaved).replace("{err}", loc.t(Key::SaveBlockedSeeds))
+                    }
+                    IndexBlock::NoAnalysis => loc.t(Key::SaveNoAnalysis).replace("{name}", &name),
+                };
+                self.toasts.push_warn(text);
+            }
         }
+    }
+
+    /// Имя файла образа вкладки (для текстов тостов).
+    pub(super) fn tab_file_name(&self, image_id: u64) -> String {
+        self.view
+            .images()
+            .iter()
+            .find(|i| i.image_id == image_id)
+            .and_then(|i| i.path.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Имя файла открытого проекта (для текстов тостов).
+    pub(super) fn project_file_name(&self) -> String {
+        self.view
+            .project_path()
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
     }
 
     /// Trigger a background reload of the project overlay (names +
@@ -135,37 +180,57 @@ impl App {
     }
 
     /// Поставить индекс функций образа в очередь писателя проекта.
-    /// `false` — сохранять нечего или нельзя (нет проекта, scratch, список
-    /// не готов, seed'ы не прочитались). UI-C-10: вкладка остаётся
-    /// «грязной» до `Ok` писателя; ошибка оставляет её грязной и тостится.
+    /// `false` — сохранять нечего или нельзя (причина —
+    /// [`Self::function_index_job`]). UI-C-10: вкладка остаётся «грязной»
+    /// до `Ok` писателя; ошибка оставляет её грязной и тостится.
     pub(super) fn persist_function_index(&mut self, image_id: u64) -> bool {
-        let Some(project) = self.view.project_path().map(Path::to_path_buf) else {
-            return false;
-        };
+        match self.function_index_job(image_id) {
+            Ok(job) => {
+                self.send_job(job);
+                true
+            }
+            Err(IndexBlock::SeedsUnread) => {
+                tracing::warn!(image_id, "function index not saved: user seeds were not read");
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Задание писателю с индексом функций образа или почему его нет.
+    fn function_index_job(&self, image_id: u64) -> Result<Job, IndexBlock> {
+        let project = self.view.project_path().ok_or(IndexBlock::NoProject)?.to_path_buf();
         if is_scratch(image_id) {
-            return false;
+            return Err(IndexBlock::Scratch);
         }
         if self.index_incomplete.contains(&image_id) {
-            tracing::warn!(image_id, "function index not saved: user seeds were not read");
-            return false;
+            return Err(IndexBlock::SeedsUnread);
+        }
+        if !self.view.functions_final(image_id) {
+            return Err(IndexBlock::NotReady);
         }
         let Some(LoadState::Ready(rows)) = self.view.functions_of(image_id) else {
-            return false;
+            return Err(IndexBlock::NotReady);
         };
-        let Some(img) = self.view.images().iter().find(|i| i.image_id == image_id) else {
-            return false;
-        };
+        let img = self
+            .view
+            .images()
+            .iter()
+            .find(|i| i.image_id == image_id)
+            .ok_or(IndexBlock::NotReady)?;
         let entry = self.view.entry_of(image_id);
         // P7.4: без отпечатка фактов (слот не открывался в этой сессии)
         // индекс не сохраняем — прочитать его всё равно было бы нечем сверить.
-        let Some(facts) = self.index_facts.get(&image_id).filter(|f| !f.is_empty()).cloned() else {
-            return false;
-        };
+        let facts = self
+            .index_facts
+            .get(&image_id)
+            .filter(|f| !f.is_empty())
+            .cloned()
+            .ok_or(IndexBlock::NoAnalysis)?;
         // RV-D 16: штамп — с момента анализа; без него индекс не сохраняем
         // (сохранённый с отпечатком «сейчас» мог бы описывать другой файл).
-        let Some(mut source) = self.index_sources.get(&image_id).cloned() else {
-            return false;
-        };
+        let mut source =
+            self.index_sources.get(&image_id).cloned().ok_or(IndexBlock::NoAnalysis)?;
         // Хеш образа сверен с записью проекта при том же размере/mtime, что
         // и при анализе: байты анализа — те, что в записи.
         if self.verified_files.get(&image_id) == Some(&source.file()) {
@@ -181,9 +246,7 @@ impl App {
                 .map(|r| FunctionIndexRow { rva: r.rva, addr: r.addr, name: r.name.clone() })
                 .collect(),
         };
-        // Prefer entry from image meta if we stored it — bits/base already on ImageTab.
-        self.send_job(Job::PersistFunctionIndex { project, image_id, index, source });
-        true
+        Ok(Job::PersistFunctionIndex { project, image_id, index, source })
     }
 
     pub(super) fn maybe_autosave_after_autoanalyze(&mut self, image_id: u64) {

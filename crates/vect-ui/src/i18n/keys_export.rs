@@ -1,11 +1,11 @@
 //! UI-6: строки экспорта таблиц в файл ([`crate::export`]). Продолжение
-//! таблицы `keys.rs` через `heap_keys!`: тот же формат `Имя => ("ru", "en")`.
+//! таблицы `keys.rs` через `edit_keys!`: тот же формат `Имя => ("ru", "en")`.
 
 /// Дописать строки этой темы (и `$more`) к таблице `$then!` вслед за
-/// `heap_keys!`.
+/// `edit_keys!`.
 macro_rules! export_keys {
     ($then:ident $(, $($more:tt)*)?) => {
-        heap_keys! { $then,
+        edit_keys! { $then,
     /// Пункт меню и кнопка окна.
     ExportMenu => ("Экспорт…", "Export…"),
     ExportTip => (
