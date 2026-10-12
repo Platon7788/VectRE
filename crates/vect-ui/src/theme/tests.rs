@@ -24,8 +24,13 @@ fn the_theme_object_is_built_once_and_shared() {
 fn modal_and_window_themes_are_the_night_rider_bridges() {
     let m = modal_theme();
     let p = palette();
-    assert_eq!(m.danger, p.danger.to_color32(), "danger — палитры, не чистый красный");
-    assert_eq!(m.primary, p.cta.to_color32());
+    // Заливки кнопок — те, что даёт мост кита (с 2026-10-13 — заливки под
+    // светлые чернила: `accent_fill`, `status_fill`, а не цвета текста
+    // палитры, egui-custom-mods `a2e0fa1`), не чистый красный egui.
+    let kit = egui_theme_kit::widgets::modal_theme(&p);
+    assert_eq!(m.danger, kit.danger, "danger — моста палитры");
+    assert_ne!(m.danger, egui::Color32::RED, "не чистый красный");
+    assert_eq!(m.primary, kit.primary);
     assert_eq!(m.card_fill, ground());
     assert_eq!(m.title_color, ink());
     let w = window_theme();
