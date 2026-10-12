@@ -59,6 +59,7 @@ pub const SCENES: &[(&str, &str)] = &[
     ("main", "main window: three sample tabs, the second one with unsaved state"),
     ("tabs", "the sample tab strip, 2x: active, dirty and hovered tabs"),
     ("settings", "the Settings window"),
+    ("settings-places", "Settings → Projects: where files live (APPDIR)"),
     ("strings", "the Strings window of the current tab"),
     ("diagnostics", "the Diagnostics window of the current tab"),
     ("recovery", "the listing recovery window with one draft"),
@@ -252,6 +253,12 @@ impl Stage {
             }
             "settings" => {
                 self.app.shots_open_settings();
+                self.app.shots_settings_tab(crate::settings::SettingsTab::Program);
+                self.settle(vec![])
+            }
+            "settings-places" => {
+                self.app.shots_open_settings();
+                self.app.shots_settings_tab(crate::settings::SettingsTab::Projects);
                 self.settle(vec![])
             }
             "strings" => {

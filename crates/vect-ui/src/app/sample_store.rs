@@ -19,8 +19,8 @@ use crate::view::is_scratch;
 impl App {
     /// Каталог хранилищ образцов: у окна — из настроек (каталог артефактов
     /// из общего `locations.txt`); у безоконного App и в модульных тестах
-    /// (там и `App::new` — не окно владельца: его каталог приложения —
-    /// настоящий `%LOCALAPPDATA%`) — только заданный явно.
+    /// (там и `App::new` — не окно владельца: каталог приложения теста —
+    /// папка тестового exe или `VECTRE_APP_DIR`) — только заданный явно.
     pub(crate) fn sample_store_dir(&self) -> Option<PathBuf> {
         let explicit = !self.settings.application.artifacts_dir.trim().is_empty();
         let window = self.persist_settings && !cfg!(test);
@@ -47,7 +47,7 @@ impl App {
             return Some(project);
         }
         let store = self.sample_store_path(image_id)?;
-        if !self.sample_stores.contains(&store) {
+        if !self.sample_stores.contains_key(&store) {
             let img = self.view.images().iter().find(|i| i.image_id == image_id)?;
             let image = match vect_project::PreparedImage::known(&img.path, img.kind, img.sha256) {
                 Ok(image) => image,
@@ -56,7 +56,7 @@ impl App {
                     return None;
                 }
             };
-            self.sample_stores.insert(store.clone());
+            self.sample_stores.insert(store.clone(), !store.is_file());
             self.send_job(Job::SampleStore { store: store.clone(), image_id, create: Some(image) });
         }
         Some(store)
@@ -93,7 +93,11 @@ impl App {
                     "sample knowledge restored"
                 );
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if !restore {
+                    self.announce_new_sample_store(image_id);
+                }
+            }
             Err(err) => {
                 // Создание не удалось — следующая правка попробует снова.
                 if let Some(store) = self.sample_store_path(image_id) {

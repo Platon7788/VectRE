@@ -56,10 +56,19 @@ impl App {
         if let Err(e) = settings::store::save(&self.settings) {
             tracing::warn!("failed to save VectRE.app: {e}");
         }
-        if !cfg!(test)
-            && let Err(e) = self.settings.publish_shared_locations()
-        {
-            tracing::warn!("failed to save locations.txt: {e}");
+        if !cfg!(test) {
+            // APPDIR: хранилища в прежнем каталоге сами не переезжают —
+            // сказать, если они там есть.
+            let old = vect_perf::locations::samples_dir().map(|l| l.path);
+            match self.settings.publish_shared_locations() {
+                Ok(()) => {
+                    if let Some(old) = old {
+                        let new = self.settings.resolved_samples_dir();
+                        self.warn_stores_left_behind(&old, &new);
+                    }
+                }
+                Err(e) => tracing::warn!("failed to save locations.txt: {e}"),
+            }
         }
     }
 

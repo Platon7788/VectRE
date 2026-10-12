@@ -354,7 +354,9 @@ pub struct App {
     pub(crate) unacked_comments: Vec<Unacked>,
     /// SCR-1: хранилища образцов, чьё создание уже ушло писателю в этой
     /// сессии (`app/sample_store.rs`): создание — один раз на файл.
-    pub(crate) sample_stores: HashSet<PathBuf>,
+    /// Значение — файла не было до этой правки (APPDIR: ответ писателя
+    /// говорит тостом, где он создан).
+    pub(crate) sample_stores: HashMap<PathBuf, bool>,
     /// MG-1: seed'ы «Сделать функцией» образов проекта (`image_id` → ключи
     /// `VA − база`), как их знает App: с диска при открытии и reload,
     /// плюс свои правки. Всё множество образа уходит живому слоту
@@ -451,7 +453,10 @@ impl App {
         if !cfg!(test) {
             settings.adopt_shared_locations();
         }
-        Self::with_settings(settings, true, wake)
+        let mut app = Self::with_settings(settings, true, wake);
+        // APPDIR: переезд прежнего `%LOCALAPPDATA%\VectRE` (`vect_ui::run`).
+        app.announce_app_dir_move();
+        app
     }
 
     /// App без окна (тесты, фича `test-harness`): настройки — данные, не
@@ -551,7 +556,7 @@ impl App {
             pending_open_sample: None,
             unacked_renames: Vec::new(),
             unacked_comments: Vec::new(),
-            sample_stores: HashSet::new(),
+            sample_stores: HashMap::new(),
             project_seeds: BTreeMap::new(),
             unacked_seeds: Vec::new(),
             seed_rev: 0,
@@ -770,6 +775,7 @@ mod memory;
 mod messages;
 mod notices;
 mod panes;
+mod places;
 mod project_io;
 mod regions;
 mod sample;
