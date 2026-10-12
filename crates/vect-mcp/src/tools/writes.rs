@@ -49,6 +49,20 @@ fn not_a_function_start(addr: u64, path: &str, inside: Option<u64>) -> String {
     )
 }
 
+/// FIX-RN: `expect` в форме показа (демангл полный, короткий, голый)
+/// текущего искажённого имени — это и есть текущее имя: сырое.
+fn canonical_expect(want: String, current: &str) -> String {
+    if want == current {
+        return want;
+    }
+    match vect_db::name_forms(current) {
+        Some(f) if [&f.full, &f.short, &f.bare].iter().any(|form| **form == want) => {
+            current.to_owned()
+        }
+        _ => want,
+    }
+}
+
 /// Байт `addr` — в исполняемой секции образа.
 fn executable(db: &Database, img: ImageInput, addr: u64) -> bool {
     img.parsed(db).sections().iter().any(|s| s.executable && (s.start..s.end).contains(&addr))
@@ -121,9 +135,18 @@ impl VectServer {
         addr: u64,
         want: String,
     ) -> Result<Expect, McpError> {
-        let absent = slot
+        let overlay = self.overlay_of(slot).await?.unwrap_or_default();
+        let (want, absent) = slot
             .with_db(CancellationToken::new(), move |db, img| {
-                vect_db::plain_function_name(db, img, addr)
+                let absent = vect_db::plain_function_name(db, img, addr);
+                // FIX-RN: агент мог прочесть имя в форме демангла
+                // (`demangled` ответов, форма показа `names`) — та же
+                // функция, то же имя: сравнивается сырое, как хранится.
+                let current = vect_db::FoldedNames::new(db, img, &[addr], &overlay)
+                    .name(addr)
+                    .unwrap_or_else(|| absent.clone());
+                let want = canonical_expect(want.clone(), &current);
+                (want, absent)
             })
             .await
             .map_err(read_failed)?;
@@ -247,5 +270,22 @@ impl VectServer {
             format!("function {addr:#x} was already marked\n")
         };
         both(text, &MakeFunctionOut { addr, added })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_expect;
+
+    #[test]
+    fn an_expect_in_a_display_form_of_the_current_name_is_that_name() {
+        let raw = "?QueryInterface@UObject@@UAGKABVFGuid@@PAPAX@Z";
+        let forms = vect_db::name_forms(raw).expect("a mangled name");
+        for form in [&forms.full, &forms.short, &forms.bare] {
+            assert_eq!(canonical_expect(form.clone(), raw), raw, "{form}");
+        }
+        assert_eq!(canonical_expect(raw.to_owned(), raw), raw);
+        assert_eq!(canonical_expect("other".to_owned(), raw), "other", "a real conflict stays");
+        assert_eq!(canonical_expect("sub_1".to_owned(), "sub_2"), "sub_1");
     }
 }
