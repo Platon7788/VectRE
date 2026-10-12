@@ -20,6 +20,7 @@ mod gpu;
 mod ui4;
 mod ui5;
 mod ui6;
+mod ui7;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -84,6 +85,7 @@ fn all_scenes() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
         .chain(ui4::SCENES)
         .chain(ui5::SCENES)
         .chain(ui6::SCENES)
+        .chain(ui7::SCENES)
         .chain(std::iter::once(last))
 }
 
@@ -418,6 +420,7 @@ impl Stage {
                 .scene_ui4(other)
                 .or_else(|| self.scene_ui5(other))
                 .or_else(|| self.scene_ui6(other))
+                .or_else(|| self.scene_ui7(other))
             {
                 Some(done) => done,
                 None => bail!("unknown scene {other:?}"),

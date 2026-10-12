@@ -108,6 +108,33 @@ impl App {
     }
 }
 
+/// Ручки снимков UI-7 (`crate::shots::ui7`, фича `test-harness`).
+#[cfg(feature = "test-harness")]
+impl App {
+    /// Открыть или закрыть окно hex.
+    pub(crate) fn shots_set_hex_open(&mut self, open: bool) {
+        self.hex_open = open;
+    }
+
+    /// Запомненное в `[windows]` под ключом `key`.
+    pub(crate) fn shots_remembered(&self, key: &str) -> Option<egui_window::WindowState> {
+        self.settings.windows.get(key)
+    }
+
+    /// «Перезапуск» раскладки окон: контекст забывает окна программы,
+    /// как свежий, и следующий кадр ставит их из `[windows]`; без
+    /// `remembered` — и `[windows]` пуста (первый запуск).
+    pub(crate) fn shots_restart_window_layout(&mut self, ctx: &Context, remembered: bool) {
+        if !remembered {
+            self.settings.windows = WindowsSettings::default();
+        }
+        for &(_, id) in PERSISTED {
+            let _ = WindowPanel::forget(ctx, id);
+        }
+        self.windows_restored = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

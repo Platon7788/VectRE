@@ -4976,3 +4976,49 @@ heaps-census-tip`, RTX 3060 DX12): `target/shots/ui-6/*.png`. Найдено
 **Ресурсы.** `CARGO_BUILD_JOBS=6`, `TMP`/`TEMP` — `target/tmp`, скретч
 `E:/tmp/ui6` (удалён). `target` дорос до 48 ГБ — `cargo clean` в конце (чужих сборок в этом `target` не было; снимки `target/shots/ui-6` вынесены и возвращены). `../remu64` — FACTS 21 всю
 пачку. Просьбы egui-custom-mods — раздел «UI-6» (6).
+
+## UI-7 — UIA-2: геометрия окон между запусками (сделано 2026-10-12, ветка `stage-uia-2`, не влита)
+
+**Секция.** `crates/vect-ui/src/settings/windows.rs`: `[windows]` в
+`VectRE.app` — `WindowsSettings` (снимки официального
+`egui_window::WindowState` по стабильному ключу окна; своего зеркала нет,
+фича `serde` крейта не нужна — формат `.app` не serde). В файле — целые
+точки `<ключ>.x/.y/.w/.h`, `<ключ>.collapsed` / `.maximized` только когда
+`true`; `was_closed` не хранится. Неположительный размер / неполная пара
+координат — «не задано», запись без геометрии — прочь; координаты и
+стороны — в пределах ±16 384; незнакомые окна сохраняются (≤ 64), ключ с
+неверным именем или полем — прочь. `format::Document::entries` — ключи
+секции по порядку.
+
+**Запись и восстановление.** `windows.rs`: `ToolWindow::show` ставит
+`Id::new(id окна)` в очередь кадра (`ctx.data`), когда тяга или ресайз
+закончились или отменены, либо переключилось «свернуть / развернуть»
+(прошлые флаги окна — пара в `ctx.data`). `app/window_layout.rs` (≈150
+строк): константы id 14 окон программы и их ключи (call-сайты взяли
+константы), `restore` (первый кадр App, до окон: `WindowPanel::set_state`)
+и `capture` (конец кадра: `WindowPanel::state` → `remember` → общий
+отложенный `save_settings`, 400 мс). Окна вкладки (Строки, Диагностики,
+Кучи) — только сессия. `tool_windows.rs` не вырос (611 строк);
+`forgotten_windows` переехал в `window_layout_begin`.
+
+**Дефект (UI-5).** Окно «Кучи» закрытой вкладки оставалось в `ctx.data`:
+`forget_image` забывал только Строки и Диагностики. Теперь — все три
+(тест `per_tab_windows_are_session_only_and_forgotten_with_the_tab`).
+
+**Тесты (новые).** `settings::windows::tests` (6: файл туда-обратно,
+округление не будит запись, невалидное, файл без секции, незнакомые
+ключи, предел), `settings::store::tests::save_then_load_roundtrips_window_geometry`,
+`app::window_layout::tests` (ключи и id уникальны),
+`windows::tests::a_restored_window_idles_without_frames_or_geometry_events`
+(простой — `repaint_delay = MAX`), `app::tests::window_layout` (8, rig на
+App с новым `Context`: тяга, ресайз, ничего посреди жеста, отмена
+(потеря фокуса), свёрнутость, большой монитор, невалидное из файла, окна
+вкладки, простой без записи).
+
+**Снимки** (`cargo xtask shots --batch ui-7 main settings window-moved
+window-restored`, RTX 3060 DX12): `target/shots/ui-7/*.png`.
+`window-moved` — Hex перетащен за заголовок на 420 × 260 px;
+`window-restored` — после «перезапуска» раскладки (контекст забыл окна,
+следующий кадр поставил их из `[windows]`) Hex открыт на том же месте.
+
+**Проверки.** См. раздел UI-7 последовательности; итоговые числа — ниже.
