@@ -47,8 +47,11 @@ pub(crate) use frame_use::frame_address_store;
 use frame_use::{FrameUse, stack_address};
 mod identities;
 mod liveness;
+mod memory;
 mod printer;
+mod return_bits;
 mod saves;
+mod semantic;
 use liveness::{mark_expr_print_vars, mark_stmt_print_vars, reachable_print_vars};
 mod switch;
 mod type_layout;
@@ -154,8 +157,22 @@ pub fn emit_c_capped(
     max_bytes: usize,
 ) -> Decompiled {
     let abi = Abi::for_bits(bits);
-    let lowered = out_of_ssa::out_of_ssa(high, st, &abi, ret_slot(sig, &abi), addr);
     let orig = high;
+    // Preserve register provenance: out_of_ssa turns materialized GPR values
+    // into Scratch locals, which must never be narrowed based on width alone.
+    let projected = (bits == 32).then(|| {
+        let mut projected = high.clone();
+        return_bits::project_gp32(&mut projected, st, &abi);
+        projected
+    });
+    let mut lowered = out_of_ssa::out_of_ssa(
+        projected.as_ref().unwrap_or(orig),
+        st,
+        &abi,
+        ret_slot(sig, &abi),
+        addr,
+    );
+    return_bits::project(&mut lowered.high, &lowered.returns, sig, st);
     let high = &lowered.high;
     let mut p = Printer::new(abi, types, names);
     p.cap = max_bytes;
@@ -170,6 +187,9 @@ pub fn emit_c_capped(
         p.single_defs = single_defs(high);
     }
     p.write(crate::c_preamble::preamble(high, bits));
+    if sig.ret.is_some_and(|r| r.kind == ValueKind::Float) {
+        p.write("#include <string.h>\n");
+    }
     let Some(root) = st.root else {
         p.write("/* empty */\n");
         return p.finish();
@@ -192,6 +212,8 @@ pub fn emit_c_capped(
     p.frame = FrameUse::find(high, st, &p.abi);
     let returns: Vec<VarId> = lowered.returns.values().copied().collect();
     p.frame.dead = dead::find(high, st, &p.abi, &p.frame, &lowered.prologue, &returns);
+    memory::snapshots(&mut lowered.high, &p.frame.memory);
+    let high = &lowered.high;
     p.used_vars = reachable_print_vars(high, st, &p.abi, &p.frame);
     for s in &lowered.prologue {
         mark_stmt_print_vars(high, s, &p.abi, &p.frame, &mut p.used_vars);
@@ -200,9 +222,12 @@ pub fn emit_c_capped(
         p.used_vars.insert(*v);
     }
     environment::declare(&mut p, high);
+    semantic::declare(&mut p, high, st, sig);
+    memory::declare_helpers(&mut p, sig);
     emit_header(&mut p, high, sig, addr);
     emit_locals(&mut p, high);
     emit_frame_slots(&mut p, high, sig);
+    memory::initializers(&mut p, sig);
     for s in &lowered.prologue {
         if let Stmt::Assign { dst, src, addr } = s {
             emit_assign(&mut p, high, *dst, *src, *addr, 1);
@@ -511,6 +536,24 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                 p.indent(indent);
                 let line = p.line;
                 let col_start = p.col;
+                if *size > 8
+                    && frame_slot(high, *addr, *class, &p.abi)
+                        .is_none_or(|offset| !p.frame.memory.backed(offset))
+                {
+                    semantic::emit_unknown(p, high, OpCode::Store, &[*addr, *val], *size);
+                    p.write(";");
+                    p.push_span(line, col_start, vec![*addr_insn], Some(*val));
+                    p.write("\n");
+                    continue;
+                }
+                if let Some(offset) = frame_slot(high, *addr, *class, &p.abi)
+                    && memory::emit_store(p, high, offset, *size, *val)
+                {
+                    p.write(";");
+                    p.push_span(line, col_start, vec![*addr_insn], Some(*val));
+                    p.write("\n");
+                    continue;
+                }
                 if !try_emit_typed_mem(p, high, *addr, *size, false) {
                     if let Some(offset) = frame_slot(high, *addr, *class, &p.abi) {
                         p.write(&slot_c_name(offset));

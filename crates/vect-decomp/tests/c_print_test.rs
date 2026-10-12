@@ -213,7 +213,11 @@ fn a_uint8_add_emits_size_casts() {
     let mut st = Structured::empty();
     st.root = Some(st.intern(Region::Return { val: Some(add) }));
     let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64, None);
-    assert!(d.text.contains("(uint8_t)(a0 + (uint8_t)1)"), "{}", d.text);
+    assert!(
+        d.text.contains("(uint8_t)((uint32_t)(uint8_t)(a0) + (uint32_t)(uint8_t)(1))"),
+        "{}",
+        d.text
+    );
     assert!(!d.text.contains("uint8_t a0 + 1"), "{}", d.text);
 }
 
@@ -274,19 +278,25 @@ fn sp_liveout_used_in_expr_is_declared() {
 
 #[test]
 fn a_piece_emits_shift_or_of_halves() {
-    let (mut h, e0, sig) = a_param();
+    let (mut h, e0, mut sig) = a_param();
+    // Piece's result width is the sum of its two input widths. The shared
+    // parameter fixture is one byte, so extend it to the high four-byte half.
+    let high_half =
+        h.intern(ExprKind::Op { code: OpCode::IntZExt, args: [e0].into_iter().collect(), size: 4 });
+    sig.ret.as_mut().unwrap().size = 8;
     let one = h.intern(ExprKind::Const { value: 1, size: 4 });
     let piece = h.intern(ExprKind::Op {
         code: OpCode::Piece,
-        args: [e0, one].into_iter().collect(),
+        args: [high_half, one].into_iter().collect(),
         size: 8,
     });
     let mut st = Structured::empty();
     st.root = Some(st.intern(Region::Return { val: Some(piece) }));
     let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64, None);
+    assert!(d.diagnostics.is_empty(), "{d:?}");
     assert!(d.text.contains("(uint64_t)("), "{}", d.text);
     assert!(d.text.contains("1"), "{}", d.text);
-    assert!(!d.text.contains("<< 32"), "{}", d.text);
+    assert!(d.text.contains("<< 32"), "{}", d.text);
 }
 
 const GOLD_POINT: &str = "\
@@ -475,6 +485,6 @@ fn a_constant_prints_in_its_width() {
     st.root = Some(st.intern(Region::If { cond: eq, then, els: None }));
     let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64, None);
     assert!(d.text.contains("a0 == 255"), "{}", d.text);
-    assert!(d.text.contains("(uint8_t)255"), "{}", d.text);
+    assert!(d.text.contains("(uint8_t)(255)"), "{}", d.text);
     assert!(!d.text.contains("18446744073709551615"), "{}", d.text);
 }

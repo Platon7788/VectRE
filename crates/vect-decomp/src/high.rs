@@ -719,7 +719,18 @@ impl<'a> Builder<'a> {
     }
 
     fn build(&mut self) {
-        let uses = collect_uses(self.ssa, self.frame, self.abi, self.callees, &self.sites);
+        let uses = collect_uses(
+            self.ssa,
+            self.frame,
+            self.abi,
+            self.callees,
+            &self.sites,
+            &mut self.meter,
+        );
+        if self.meter.exhausted().is_some() {
+            self.spend();
+            return;
+        }
         let live_out = live_out_values(self.ssa);
         self.can_fold = decide_fold(self.ssa, self.frame, &uses);
 
@@ -854,10 +865,14 @@ impl<'a> Builder<'a> {
             }
         };
         let places = arg_places(self.ssa, self.frame, self.abi, self.callees, op, &self.sites);
-        let args: Vec<ExprId> = places.iter().map(|p| self.intern_place(bi, oi, *p)).collect();
+        let marked: Vec<_> = places.iter().map(|p| self.intern_place(bi, oi, *p)).collect();
+        let args: Vec<ExprId> = marked.iter().map(|&(arg, _)| arg).collect();
         // Регистр аргумента жив на вызове: SSA пишет слот, даже если дерево
         // подставили в Call.args. Без Assign rdx = n-1 в ackermann не пишется.
-        for (place, &src) in places.iter().zip(args.iter()) {
+        for (place, &(src, resolved)) in places.iter().zip(marked.iter()) {
+            if !resolved {
+                continue;
+            }
             let ArgPlace::Reg(slot) = *place else { continue };
             if slot.space != Space::Register || !is_gp_or_xmm(slot.offset) {
                 continue;
@@ -880,13 +895,6 @@ impl<'a> Builder<'a> {
         if let Some(dst) = ret {
             let src = self.intern(ExprKind::Var(dst));
             self.blocks[bi].stmts.push(Stmt::Assign { dst, src, addr: op.addr });
-        }
-    }
-
-    fn intern_place(&mut self, bi: usize, oi: usize, place: ArgPlace) -> ExprId {
-        match operand_at_place(self.ssa, self.frame, bi, oi, place, &self.sites) {
-            Some(op) => self.intern_operand(&op),
-            None => self.intern(ExprKind::Const { value: 0, size: self.abi.ptr }),
         }
     }
 

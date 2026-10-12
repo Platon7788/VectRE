@@ -556,15 +556,20 @@ impl<'a> Eval<'a> {
             CallTarget::Indirect(e) => self.eval_expr(*e)?.0 as u64,
             CallTarget::Direct(t) => *t,
         };
-        let mut vals = Vec::with_capacity(args.len());
-        for &a in args {
-            vals.push(self.eval_expr(a)?.0);
-        }
+        // Reconstructed arguments annotate the call; the machine CALL reads
+        // its target, then clobbers registers. Only an annotation-based trace
+        // consumes these expressions. Physical callee inputs are read directly.
         if self.calls.is_some() {
             let reads = self.callee.and_then(|f| f(dest));
             let seen = match reads {
                 Some(r) => self.callee_inputs(&r),
-                None => vals,
+                None => {
+                    let mut vals = Vec::with_capacity(args.len());
+                    for &a in args {
+                        vals.push(self.eval_expr(a)?.0);
+                    }
+                    vals
+                }
             };
             if let Some(calls) = &mut self.calls {
                 calls.push((dest, seen));

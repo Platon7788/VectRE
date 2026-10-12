@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use super::CheckSkip;
+mod frame_memory;
 
 /// Чтение: (номер имени, строка).
 pub(super) type Reads = Vec<(usize, u32)>;
@@ -23,6 +24,12 @@ pub(super) struct Func {
 
 /// Оператор C.
 pub(super) enum S {
+    /// A byte-memory store reads its value once, then defines each byte.
+    MemoryStore {
+        reads: Reads,
+        defs: Vec<usize>,
+        line: u32,
+    },
     /// Простой оператор: чтения, затем определение; `ends` — дальше по
     /// этому пути управление не идёт (`return`, переход без возврата).
     Simple {
@@ -105,6 +112,7 @@ struct Parser {
     index: HashMap<String, usize>,
     names: Vec<String>,
     declared: Vec<bool>,
+    frame_arrays: HashMap<String, usize>,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -131,6 +139,7 @@ pub(super) fn parse(text: &str) -> Result<Func, CheckSkip> {
         index: HashMap::new(),
         names: Vec::new(),
         declared: Vec::new(),
+        frame_arrays: HashMap::new(),
     };
     let mut entry_defs = Vec::new();
     for name in params(all[header]) {
@@ -151,6 +160,13 @@ pub(super) fn parse(text: &str) -> Result<Func, CheckSkip> {
     let mut body = Vec::new();
     while p.pos < p.lines.len() {
         let (no, ref raw) = p.lines[p.pos];
+        if let Some((name, size)) = frame_memory::array_declaration(raw) {
+            let name = name.to_owned();
+            p.declare(&name);
+            p.frame_arrays.insert(name, size);
+            p.pos += 1;
+            continue;
+        }
         let Some((name, init)) = declaration(raw) else { break };
         let name = name.to_owned();
         let init = init.map(str::to_owned);
@@ -317,6 +333,11 @@ impl Parser {
                 continue;
             }
             let word = &expr[start..k];
+            if let Some((end, reads)) = self.frame_load(expr, start, k, line) {
+                out.extend(reads);
+                k = end;
+                continue;
+            }
             if self.index.contains_key(word) || local_like(word) {
                 let i = self.name_index(word);
                 out.push((i, line));
@@ -433,6 +454,9 @@ impl Parser {
         let Some(body) = t.strip_suffix(';') else {
             return Err(self.unparsed(no, t));
         };
+        if body.starts_with("__vect_frame_store") {
+            return self.frame_store(body, no).ok_or_else(|| self.unparsed(no, t));
+        }
         let ends = body == "return"
             || body.starts_with("return ")
             || body.ends_with("; return")

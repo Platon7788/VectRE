@@ -1,0 +1,334 @@
+//! Explicit boundaries for operations whose machine semantics C cannot express yet.
+use super::*;
+
+fn unknown_name(p: &Printer, high: &HighFunc, code: OpCode, args: &[ExprId], size: u16) -> String {
+    let code = format!("{code:?}").replace(['(', ')', ' '], "_");
+    let widths = args.iter().map(|&a| format!("_{}", expr_size(high, a))).collect::<String>();
+    format!("__vect_unknown_{:X}_{code}_{size}{widths}", p.func_addr)
+}
+
+pub(super) fn supported(code: OpCode) -> bool {
+    bin_op(code).is_some()
+        || matches!(
+            code,
+            OpCode::Copy
+                | OpCode::IntZExt
+                | OpCode::IntSExt
+                | OpCode::SubPiece
+                | OpCode::Piece
+                | OpCode::BoolNot
+                | OpCode::IntNegate
+                | OpCode::IntNot
+                | OpCode::IntCarry
+                | OpCode::IntSCarry
+                | OpCode::IntSBorrow
+        )
+}
+
+fn helper_name(code: OpCode, width: u16) -> Option<String> {
+    let name = match code {
+        OpCode::IntCarry => "carry",
+        OpCode::IntSCarry => "scarry",
+        OpCode::IntSBorrow => "sborrow",
+        OpCode::IntLeft => "shl",
+        OpCode::IntRight => "shr",
+        OpCode::IntSRight => "sar",
+        _ => return None,
+    };
+    Some(format!("__vect_{name}_{width}"))
+}
+
+pub(super) fn emit_helper(p: &mut Printer, high: &HighFunc, code: OpCode, args: &[ExprId]) -> bool {
+    let Some(&first) = args.first() else { return false };
+    let Some(name) = helper_name(code, expr_size(high, first)) else { return false };
+    p.write(&format!("{name}_{:X}", p.func_addr));
+    p.write("(");
+    for (i, &a) in args.iter().enumerate() {
+        if i > 0 {
+            p.write(", ");
+        }
+        emit_expr(p, high, a);
+    }
+    p.write(")");
+    true
+}
+
+fn declare_helper(p: &mut Printer, code: OpCode, width: u16, name: &str) {
+    let bits = width * 8;
+    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let sign = 1u64 << (bits - 1);
+    // A narrow machine operation needs no 64-bit arithmetic runtime on x86.
+    // The shift count remains wide: reject overshifts before narrowing it.
+    let narrow = width <= 4;
+    let suffix = if narrow { "U" } else { "ULL" };
+    let value_type = if narrow { "uint32_t" } else { "uint64_t" };
+    let count = if narrow { "(uint32_t)y" } else { "y" };
+    let body = match code {
+        OpCode::IntCarry => format!("return x > {mask}{suffix} - y;"),
+        OpCode::IntSCarry => format!("return ((~(x ^ y) & (x ^ (x + y))) & {sign}{suffix}) != 0;"),
+        OpCode::IntSBorrow => format!("return (((x ^ y) & (x ^ (x - y))) & {sign}{suffix}) != 0;"),
+        OpCode::IntLeft => format!("return y >= {bits} ? 0 : (x << {count}) & {mask}{suffix};"),
+        OpCode::IntRight => format!("return y >= {bits} ? 0 : x >> {count};"),
+        OpCode::IntSRight => format!(
+            "if (y >= {bits}) return (x & {sign}{suffix}) ? {mask}{suffix} : 0; if (!y) return x; return (x >> {count}) | ((x & {sign}{suffix}) ? ({mask}{suffix} ^ ({mask}{suffix} >> {count})) : 0);"
+        ),
+        _ => unreachable!(),
+    };
+    let ty = if code.is_predicate() { "uint8_t" } else { value_type };
+    // Shift count has its own width; never mask it to the value's width.
+    let mask_y = if code.is_predicate() { format!(" y &= {mask}{suffix};") } else { String::new() };
+    let rhs_type = if code.is_predicate() { value_type } else { "uint64_t" };
+    p.write(&format!(
+        "static {ty} {name}({value_type} x, {rhs_type} y) {{ x &= {mask}{suffix};{mask_y} {body} }}\n"
+    ));
+}
+
+pub(super) fn needs_boundary(high: &HighFunc, code: OpCode, args: &[ExprId], size: u16) -> bool {
+    let structural = matches!(code, OpCode::Piece | OpCode::SubPiece);
+    let width_supported = |width| {
+        if structural { (1..=8).contains(&width) } else { matches!(width, 1 | 2 | 4 | 8) }
+    };
+    let arity = if matches!(code, OpCode::Intrinsic(_)) {
+        args.len()
+    } else if matches!(
+        code,
+        OpCode::Copy
+            | OpCode::IntZExt
+            | OpCode::IntSExt
+            | OpCode::BoolNot
+            | OpCode::IntNegate
+            | OpCode::IntNot
+    ) {
+        1
+    } else {
+        2
+    };
+    !supported(code)
+        || args.len() != arity
+        || !width_supported(size)
+        || args.iter().any(|&a| !width_supported(expr_size(high, a)))
+        || (code == OpCode::SubPiece
+            && subpiece_offset(high, args).is_none_or(|offset| {
+                args.first().is_none_or(|&a| {
+                    offset.saturating_add(u64::from(size)) > u64::from(expr_size(high, a))
+                })
+            }))
+        || (helper_name(code, 1).is_some()
+            && args.first().is_some_and(|&a| !matches!(expr_size(high, a), 1 | 2 | 4 | 8)))
+        || (code == OpCode::Piece
+            && (args.len() != 2
+                || !(2..=8).contains(&size)
+                || args
+                    .get(1)
+                    .is_some_and(|&a| expr_size(high, a) == 0 || expr_size(high, a) >= size)
+                || (args.len() == 2
+                    && expr_size(high, args[0]).saturating_add(expr_size(high, args[1])) != size)))
+}
+
+/// Only a literal offset has proven byte-offset semantics here. The frame
+/// address recognizer's `as_const` deliberately looks through other operations.
+pub(super) fn subpiece_offset(high: &HighFunc, args: &[ExprId]) -> Option<u64> {
+    match high.expr(*args.get(1)?) {
+        ExprKind::Const { value, size } => Some(const_in_width(*value, *size)),
+        _ => None,
+    }
+}
+
+/// Use a real unsigned C container without widening a proven 32-bit shift.
+pub(super) fn structural_carrier(size: u16) -> &'static str {
+    if size <= 4 { "uint32_t" } else { "uint64_t" }
+}
+
+pub(super) fn structural_mask(size: u16) -> String {
+    let suffix = if size <= 4 { "U" } else { "ULL" };
+    format!("{}{suffix}", const_in_width(u64::MAX, size))
+}
+
+/// Refuse representations for which `tname` would silently select another width.
+pub(super) fn representation_width(p: &mut Printer, size: u16) {
+    let message = if p.abi.bits == 32 && size > p.abi.ptr {
+        "C emission: x86 wide intermediate representation is not modelled completely".into()
+    } else if !matches!(size, 1 | 2 | 4 | 8) {
+        format!("C emission: integer representation width {size} is not modelled")
+    } else {
+        return;
+    };
+    let diagnostic = Diagnostic { kind: DiagnosticKind::Refusal, addr: p.func_addr, message };
+    if !p.diagnostics.contains(&diagnostic) {
+        p.diagnostics.push(diagnostic);
+    }
+}
+
+pub(super) fn declare(p: &mut Printer, high: &HighFunc, st: &Structured, sig: &Signature) {
+    for param in sig.params.iter().filter(|param| param.kind == ValueKind::Int) {
+        representation_width(p, param.size);
+    }
+    if let Some(ret) = sig.ret.filter(|ret| ret.kind == ValueKind::Int) {
+        representation_width(p, ret.size);
+    }
+    let mut names = BTreeSet::new();
+    let mut helpers = BTreeSet::new();
+    let mut roots = Vec::new();
+    for b in &high.blocks {
+        for s in &b.stmts {
+            match s {
+                Stmt::Assign { src, .. } => roots.push(*src),
+                Stmt::Store { addr, val, .. } => roots.extend([*addr, *val]),
+                Stmt::Call { target, args, .. } => {
+                    if let CallTarget::Indirect(e) = target {
+                        roots.push(*e);
+                    }
+                    roots.extend(args.iter().copied());
+                }
+                Stmt::Branch { cond, .. } => roots.extend(*cond),
+                Stmt::Return { val, .. } => roots.extend(*val),
+                Stmt::JumpInd { target, .. } => roots.push(*target),
+            }
+        }
+    }
+    for r in &st.regions {
+        match r {
+            Region::If { cond, .. } | Region::While { cond, .. } | Region::DoWhile { cond, .. } => {
+                roots.push(*cond)
+            }
+            Region::For { init, cond, step, .. } => {
+                roots.extend(*init);
+                roots.push(*cond);
+                roots.extend(*step);
+            }
+            Region::Switch { val, .. } => roots.push(*val),
+            Region::Return { val, .. } => roots.extend(*val),
+            Region::JumpInd { target } => roots.push(*target),
+            _ => {}
+        }
+    }
+    let mut reachable = HashSet::new();
+    while let Some(e) = roots.pop() {
+        if !reachable.insert(e) {
+            continue;
+        }
+        match high.expr(e) {
+            ExprKind::Op { args, .. } => roots.extend(args.iter().copied()),
+            ExprKind::Load { addr, .. } => roots.push(*addr),
+            _ => {}
+        }
+    }
+    for (index, e) in high.exprs.iter().enumerate() {
+        if !reachable.contains(&ExprId(index as u32)) {
+            continue;
+        }
+        let (code, args, size) = match e {
+            ExprKind::Op { code, args, size } => (*code, args.to_vec(), *size),
+            ExprKind::Load { addr, size, .. } if !matches!(size, 1 | 2 | 4 | 8) => {
+                (OpCode::Load, vec![*addr], *size)
+            }
+            _ => continue,
+        };
+        if !needs_boundary(high, code, &args, size)
+            && let Some(&first) = args.first()
+            && let Some(name) = helper_name(code, expr_size(high, first))
+            && helpers.insert(name.clone())
+        {
+            declare_helper(p, code, expr_size(high, first), &format!("{name}_{:X}", p.func_addr));
+        }
+        let x86_upper = p.abi.bits == 32
+            && code == OpCode::SubPiece
+            && args.get(1).and_then(|&a| as_const(high, a)).is_some_and(|n| n >= 4)
+            && return_bits::upper_word(high, &args, size).is_none();
+        if !needs_boundary(high, code, &args, size) && !x86_upper {
+            continue;
+        }
+        // Also declare malformed/too-wide supported operations' boundaries.
+        let name = unknown_name(p, high, code, &args, size);
+        if !names.insert(name.clone()) {
+            continue;
+        }
+        let result = int_name(false, size);
+        p.write(&format!("{result} {name}("));
+        if args.is_empty() {
+            p.write("void");
+        }
+        for (i, &a) in args.iter().enumerate() {
+            if i > 0 {
+                p.write(", ");
+            }
+            p.write(int_name(false, expr_size(high, a)));
+        }
+        p.write(");\n");
+    }
+    for b in &high.blocks {
+        for stmt in &b.stmts {
+            let Stmt::Store { addr, val, size, .. } = stmt else { continue };
+            if matches!(size, 1 | 2 | 4 | 8) {
+                continue;
+            }
+            let name = unknown_name(p, high, OpCode::Store, &[*addr, *val], *size);
+            if names.insert(name.clone()) {
+                p.write(&format!("void {name}(uint64_t, uint64_t);\n"));
+            }
+        }
+    }
+    if sig.params.iter().any(|p| p.kind == ValueKind::Float) {
+        p.diagnostics.push(Diagnostic {
+            kind: DiagnosticKind::Refusal,
+            addr: p.func_addr,
+            message: "C emission: floating parameter ABI/bit representation is not modelled yet"
+                .into(),
+        });
+    }
+    if let Some(r) = sig.ret.filter(|r| r.kind == ValueKind::Float) {
+        match r.size {
+            4 => declare_float_bits(p, 4),
+            8 => declare_float_bits(p, 8),
+            _ => {
+                p.diagnostics.push(Diagnostic {
+                    kind: DiagnosticKind::Refusal,
+                    addr: p.func_addr,
+                    message: format!(
+                        "C emission: floating return width {} is not modelled",
+                        r.size
+                    ),
+                });
+                declare_float_bits(p, 8);
+            }
+        }
+    }
+}
+
+fn declare_float_bits(p: &mut Printer, size: u16) {
+    let bits = size * 8;
+    let ty = if size == 4 { "float" } else { "double" };
+    p.write(&format!(
+        "#ifndef __VECT_BITS_F{bits}\n#define __VECT_BITS_F{bits}\n\
+         static {ty} __vect_bits_f{bits}(uint{bits}_t x) {{ {ty} y; memcpy(&y, &x, {size}); return y; }}\n\
+         #endif\n"
+    ));
+}
+
+pub(super) fn emit_unknown(
+    p: &mut Printer,
+    high: &HighFunc,
+    code: OpCode,
+    args: &[ExprId],
+    size: u16,
+) {
+    p.write(&unknown_name(p, high, code, args, size));
+    p.write("(");
+    for (i, &a) in args.iter().enumerate() {
+        if i > 0 {
+            p.write(", ");
+        }
+        emit_expr(p, high, a);
+    }
+    p.write(")");
+    let diagnostic = Diagnostic {
+        kind: DiagnosticKind::Refusal,
+        addr: p.cur_leaf.and_then(|b| high.block(b)).map_or(p.func_addr, |b| b.start),
+        message: format!(
+            "C emission: unresolved {code:?} ({size} bytes); explicit provider boundary, not a recovered value"
+        ),
+    };
+    if !p.diagnostics.contains(&diagnostic) {
+        p.diagnostics.push(diagnostic);
+    }
+}

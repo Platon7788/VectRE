@@ -1,6 +1,7 @@
 use super::*;
 
-/// `decompile` → `cl /Od` один раз → 32 состояния, EAX+DATA.
+/// `decompile` → `cl /Od` once → 32 states, EAX+DATA; this observation alone
+/// does not prove an inferred eight-byte x86 return ABI.
 pub(super) fn oracle3_constructor(bin: &str, func: &str) -> (usize, usize, usize) {
     assert!(
         !is_leftover_high(bin, func) && !is_named_2pp(bin, func),
@@ -17,8 +18,15 @@ pub(super) fn oracle3_constructor(bin: &str, func: &str) -> (usize, usize, usize
     let d = decompile(&db, img, f);
     let incomplete = named_done_false(bin, func);
     if !d.done {
-        let why =
-            incomplete.unwrap_or_else(|| panic!("{func}@{bin}: done=false {:?}", d.diagnostics));
+        let eax_boundary =
+            common::completeness::eax_abi_boundary(&db, img, f, d, &format!("{func}@{bin}"));
+        let why = incomplete
+            .or(eax_boundary.then_some(
+                "supported EAX C; hypothesized eight-byte x86 return ABI remains partial",
+            ))
+            .unwrap_or_else(|| {
+                panic!("{func}@{bin}: done=false {:?}\n{}", d.diagnostics, d.value.text)
+            });
         eprintln!("{func}@{bin}: done=false ({why})");
     }
     let text = &d.value.text;
@@ -85,4 +93,54 @@ pub(super) fn oracle3_constructor(bin: &str, func: &str) -> (usize, usize, usize
     }
     assert_eq!(diverged, 0, "{func}@{bin}: {diverged} расхождений EAX+DATA на 32");
     (completed, same_err, diverged)
+}
+
+/// Verify every constructor partial verdict without expanding the leftover list.
+pub(super) fn assert_done_false_named() {
+    let mut unnamed = Vec::new();
+    let mut named = Vec::new();
+    for (family, funcs) in [("cond", COND), ("loops", LOOPS), ("switch", SWITCH), ("goto", GOTO)] {
+        for bin in ctor_bins(family, true) {
+            let exe = corpus_dir().join("build").join(&bin);
+            let pe = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+            let (db, img) = open(&pe).unwrap();
+            let base = img.parsed(&db).base();
+            let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+            for func in funcs.iter().copied() {
+                let addr = addr_of(&pdb, base, func);
+                let d = decompile(&db, img, Function::new(&db, addr));
+                if d.done {
+                    assert!(
+                        named_done_false(&bin, func).is_none(),
+                        "{func}@{bin}: done=true, но в NAMED_DONE_FALSE"
+                    );
+                    continue;
+                }
+                if common::completeness::eax_abi_boundary(
+                    &db,
+                    img,
+                    Function::new(&db, addr),
+                    d,
+                    &format!("{func}@{bin}"),
+                ) {
+                    assert!(
+                        named_done_false(&bin, func).is_none(),
+                        "{func}@{bin}: ABI boundary must not enter a leftover list"
+                    );
+                    named.push(format!(
+                        "{func}@{bin}: proved EAX-only C, partial inferred x86 return ABI"
+                    ));
+                    continue;
+                }
+                match named_done_false(&bin, func) {
+                    Some(why) => named.push(format!("{func}@{bin}: {why}")),
+                    None => unnamed.push(format!("{func}@{bin}: {:?}", d.diagnostics)),
+                }
+            }
+        }
+    }
+    for n in &named {
+        eprintln!("done=false named: {n}");
+    }
+    assert!(unnamed.is_empty(), "unnamed done=false: {unnamed:#?}");
 }

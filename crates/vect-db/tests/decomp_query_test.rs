@@ -20,8 +20,7 @@ use vect_analysis::oracle2::{self, seed_machine};
 use vect_db::oracle::{PatchPlan, plan_patches};
 use vect_db::queries::{Function, call_purges, functions, image_map, stack_purge, vir_ssa};
 use vect_db::{
-    Database, ImageInput, cap_cycle, decompile, frame, high, open_with_pdb, patch, signature,
-    structure, types,
+    Database, ImageInput, cap_cycle, decompile, frame, high, open_with_pdb, patch, signature, types,
 };
 use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::frame::SlotKind;
@@ -794,7 +793,7 @@ fn trap_opaque_decompile_is_x_plus_5() {
             "{} trap_opaque: мёртвый else жив:\n{text}",
             t.arch
         );
-        assert!(d.done, "{} trap_opaque: done=false {:?}", t.arch, d.diagnostics);
+        common::completeness::assert_eax_c(&t.db, t.img, t.function("trap_opaque"), d, t.arch);
         assert!(
             d.diagnostics.iter().any(|diag| {
                 diag.kind == DiagnosticKind::OpaquePredicate && diag.message.contains("recovered")
@@ -891,7 +890,7 @@ fn trap_flatten_decompile_is_3x_plus_1() {
         let d = decompile(&t.db, t.img, t.function("trap_flatten"));
         let text = &d.value.text;
         assert!(!text.contains("switch"), "{} trap_flatten: диспетчер жив:\n{text}", t.arch);
-        assert!(d.done, "{} trap_flatten: done=false {:?}", t.arch, d.diagnostics);
+        common::completeness::assert_eax_c(&t.db, t.img, t.function("trap_flatten"), d, t.arch);
         // DEOBF-3: перепись сверена исполнением из каждого из шести
         // состояний диспетчера, а не только выборкой входов.
         let diag = d.diagnostics.iter().find(|diag| {
@@ -1214,7 +1213,7 @@ fn ordinary_lua_switches_are_not_dispatchers() {
         let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
         for &name in names {
             let f = Function::new(&db, addr_of(&pdb, base, name));
-            let st = structure(&db, img, f);
+            let st = common::completeness::structure_kernel(&db, img, f);
             assert!(
                 st.value.regions.iter().any(|r| matches!(r, vect_decomp::Region::Switch { .. })),
                 "{bin} {name}: no switch"

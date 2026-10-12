@@ -7,4 +7,5 @@
 
 #![allow(dead_code)]
 
+pub mod completeness;
 pub mod corpus;

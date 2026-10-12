@@ -79,11 +79,14 @@ pub(super) fn check(p: &mut Printer, high: &HighFunc) {
         .iter()
         .take(NAMED)
         .map(|r| {
-            let taken = slot_offset(&r.name).filter(|k| p.frame.taken.contains(k));
+            let taken = slot_offset(&r.name).filter(|k| {
+                p.frame.taken.contains(k) || p.frame.memory.escaped(*k, &p.frame.taken)
+            });
             let why = match (by_name.get(&r.name), slot_offset(&r.name)) {
                 // Адрес ушёл в вызов или в память: что туда пишут, сводки не
                 // доказывают — граница, не выдуманное определение.
                 _ if taken.is_some() => ESCAPED.into(),
+                _ if r.name.starts_with("__vect_frame_") => "байт кадра читается до записи".into(),
                 // Адрес стека, смещение которого кадр потерял (вызов с
                 // недоказанной очисткой, `and esp, -16`): `&слот` не назвать.
                 (Some(v), _) if high.stack_rel(v.id) == Some(None) => LOST.into(),
@@ -115,6 +118,10 @@ pub(super) fn check(p: &mut Printer, high: &HighFunc) {
 
 /// Смещение слота кадра по имени печати: `s_m16` → -16, `s8` → 8.
 fn slot_offset(name: &str) -> Option<i64> {
+    if let Some(rest) = name.strip_prefix("__vect_frame_") {
+        let (base, byte) = rest.split_once('[')?;
+        return slot_offset(base)?.checked_add(byte.strip_suffix(']')?.parse::<i64>().ok()?);
+    }
     let digits = |x: &str| x.parse::<i64>().ok();
     match name.strip_prefix("s_m") {
         Some(r) => digits(r).map(|k| -k),

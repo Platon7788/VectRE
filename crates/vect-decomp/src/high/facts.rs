@@ -7,6 +7,7 @@ pub(super) fn collect_uses(
     abi: &Abi,
     callees: &[(u64, Signature)],
     sites: &SiteCtx,
+    meter: &mut Meter,
 ) -> Vec<UseSite> {
     let mut uses = vec![UseSite::None; ssa.values.len()];
     let add = |uses: &mut [UseSite], v: ValueId, block: usize, op: usize, phi: bool| {
@@ -22,6 +23,9 @@ pub(super) fn collect_uses(
             }
         }
         for (oi, op) in block.ops.iter().enumerate() {
+            if meter.spend_ops(1).is_err() {
+                return uses;
+            }
             for inp in &op.inputs {
                 if let Operand::Value(v) = inp {
                     add(&mut uses, *v, bi, oi, false);
@@ -30,7 +34,7 @@ pub(super) fn collect_uses(
             if matches!(op.code, OpCode::Call | OpCode::CallInd) {
                 for place in arg_places(ssa, frame, abi, callees, op, sites) {
                     if let Some(Operand::Value(v)) =
-                        operand_at_place(ssa, frame, bi, oi, place, sites)
+                        operand_at_place(ssa, frame, bi, oi, place, sites, meter)
                     {
                         add(&mut uses, v, bi, oi, false);
                     }

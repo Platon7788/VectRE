@@ -26,18 +26,33 @@ pub(super) fn emit_expr(p: &mut Printer, high: &HighFunc, id: ExprId) {
 }
 
 pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
+    if matches!(high.expr(id), ExprKind::Var(_) | ExprKind::Load { .. }) {
+        semantic::representation_width(p, expr_size(high, id));
+    }
     // Адрес стека, смещение которого доказал кадр, — адрес слота (CS-0).
     if let Some(k) = stack_address(high, id, &p.abi) {
         p.write("(");
         p.write(tname(&p.abi, false, p.abi.ptr));
-        p.write(")&");
-        p.write(&slot_c_name(k));
+        p.write(")");
+        if !memory::emit_address(p, k) {
+            p.write("&");
+            p.write(&slot_c_name(k));
+        }
         return;
     }
     match high.expr(id) {
         ExprKind::Var(vid) => p.write(&var_c_name(&high.vars[vid.index()])),
         ExprKind::Const { value, size } => p.write(&const_in_width(*value, *size).to_string()),
         ExprKind::Load { addr, size, class } => {
+            if !matches!(size, 1 | 2 | 4 | 8) {
+                semantic::emit_unknown(p, high, OpCode::Load, &[*addr], *size);
+                return;
+            }
+            if let Some(offset) = frame_slot(high, *addr, *class, &p.abi)
+                && memory::emit_load(p, offset, *size)
+            {
+                return;
+            }
             if !try_emit_typed_mem(p, high, *addr, *size, true) {
                 if let Some(offset) = frame_slot(high, *addr, *class, &p.abi) {
                     p.write(&slot_c_name(offset));
@@ -55,14 +70,28 @@ pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
 }
 
 pub(super) fn emit_op(p: &mut Printer, high: &HighFunc, code: OpCode, args: &[ExprId], size: u16) {
+    if matches!(code, OpCode::Piece | OpCode::SubPiece) && (1..=8).contains(&size) {
+        if p.abi.bits == 32 && size > p.abi.ptr {
+            semantic::representation_width(p, size);
+        }
+    } else {
+        semantic::representation_width(p, size);
+    }
+    if semantic::needs_boundary(high, code, args, size) {
+        semantic::emit_unknown(p, high, code, args, size);
+        return;
+    }
     if let Some(v) = identities::absorbed(high, code, args, size) {
         p.write(&v.to_string());
+        return;
+    }
+    if semantic::emit_helper(p, high, code, args) {
         return;
     }
     match code {
         OpCode::Copy => match args.first() {
             Some(&a) => emit_expr(p, high, a),
-            None => p.write("0"),
+            None => semantic::emit_unknown(p, high, code, args, size),
         },
         OpCode::IntZExt => {
             p.write("(");
@@ -99,86 +128,66 @@ pub(super) fn emit_op(p: &mut Printer, high: &HighFunc, code: OpCode, args: &[Ex
         OpCode::IntNot => emit_unary(p, high, "~", args, size, true),
         _ => match bin_op(code) {
             Some(op) => emit_bin(p, high, op, args, size, is_arith(code), is_signed_code(code)),
-            None => p.write("0"),
+            None => semantic::emit_unknown(p, high, code, args, size),
         },
     }
 }
 
 pub(super) fn emit_subpiece(p: &mut Printer, high: &HighFunc, args: &[ExprId], size: u16) {
-    let shift = args.get(1).and_then(|&a| as_const(high, a)).unwrap_or(0).saturating_mul(8);
-    p.write("(");
-    p.write(tname(&p.abi, false, size));
-    p.write(")(");
+    let shift = semantic::subpiece_offset(high, args).expect("validated SubPiece offset") * 8;
+    if shift == 0 && return_bits::emit_low_product_gp32(p, high, args, size) {
+        return;
+    }
     if p.abi.bits == 32 && shift >= 32 {
-        let mul =
-            args.first().and_then(|&a| match high.expr(a) {
-                ExprKind::Op { code: OpCode::IntMult, .. } => Some(a),
-                ExprKind::Var(v) => p.last_src.get(v).copied().filter(|&e| {
-                    matches!(high.expr(e), ExprKind::Op { code: OpCode::IntMult, .. })
-                }),
-                _ => None,
-            });
-        if let Some(a) = mul {
-            let (x, y) = match high.expr(a) {
-                ExprKind::Op { args: m, .. } => (m.first().copied(), m.get(1).copied()),
-                _ => (None, None),
-            };
-            p.write("__vect_umulh(");
-            match x {
-                Some(e) => emit_expr(p, high, e),
-                None => p.write("0"),
-            }
-            p.write(", ");
-            match y {
-                Some(e) => emit_expr(p, high, e),
-                None => p.write("0"),
-            }
+        if !return_bits::emit_upper_word_gp32(p, high, args, size) {
+            semantic::emit_unknown(p, high, OpCode::SubPiece, args, size);
+        }
+        return;
+    }
+    p.write("(");
+    p.write(int_name(false, size.next_power_of_two()));
+    p.write(")(");
+    match args.first() {
+        Some(&a) if shift == 0 => emit_expr(p, high, a),
+        Some(&a) => {
+            p.write(&format!("(({})(", semantic::structural_carrier(expr_size(high, a))));
+            emit_expr(p, high, a);
+            p.write(") >> ");
+            p.write(&shift.to_string());
             p.write(")");
-            p.write(")");
-            return;
         }
-        match args.first() {
-            Some(&a) if matches!(high.expr(a), ExprKind::Op { code: OpCode::IntSExt, .. }) => {
-                let inner = match high.expr(a) {
-                    ExprKind::Op { args, .. } => args.first().copied(),
-                    _ => None,
-                };
-                p.write("((int32_t)(");
-                match inner {
-                    Some(x) => emit_expr(p, high, x),
-                    None => p.write("0"),
-                }
-                p.write(") >> 31)");
-            }
-            _ => p.write("0"),
-        }
-    } else {
-        match args.first() {
-            Some(&a) if shift == 0 => emit_expr(p, high, a),
-            Some(&a) => {
-                emit_expr(p, high, a);
-                p.write(" >> ");
-                p.write(&shift.to_string());
-            }
-            None => p.write("0"),
-        }
+        None => p.write("0"),
+    }
+    if !matches!(size, 1 | 2 | 4 | 8) {
+        p.write(&format!(" & {}", semantic::structural_mask(size)));
     }
     p.write(")");
 }
 
 pub(super) fn emit_piece(p: &mut Printer, high: &HighFunc, args: &[ExprId], size: u16) {
-    // Младшая половина — машинное слово (EAX на x86). Сдвиг uint64_t на x86
-    // тянет `__aullshr`; конструкторы сравнивают EAX, старшая половина слота
-    // в C не нужна.
-    let lo = args.get(1).copied().or_else(|| args.first().copied());
-    p.write("(");
-    p.write(tname(&p.abi, false, size));
-    p.write(")(");
-    match lo {
-        Some(e) => emit_expr(p, high, e),
-        None => p.write("0"),
+    let [hi, lo] = args else {
+        semantic::emit_unknown(p, high, OpCode::Piece, args, size);
+        return;
+    };
+    let lo_size = expr_size(high, *lo);
+    if !(2..=8).contains(&size)
+        || lo_size == 0
+        || lo_size >= size
+        || expr_size(high, *hi).saturating_add(lo_size) != size
+    {
+        semantic::emit_unknown(p, high, OpCode::Piece, args, size);
+        return;
     }
-    p.write(")");
+    let carrier = semantic::structural_carrier(size);
+    p.write(&format!("({})(((({carrier})(", int_name(false, size.next_power_of_two())));
+    emit_expr(p, high, *hi);
+    p.write(&format!(") << {}) | (({carrier})(", lo_size * 8));
+    emit_expr(p, high, *lo);
+    p.write(&format!(
+        ") & {})) & {})",
+        semantic::structural_mask(lo_size),
+        semantic::structural_mask(size)
+    ));
 }
 
 pub(super) fn emit_unary(
@@ -246,11 +255,36 @@ pub(super) fn emit_operand(
         }
         return;
     }
+    if arith && size < 4 {
+        p.write("(uint32_t)(");
+        p.write(int_name(false, size));
+        p.write(")(");
+        emit_expr(p, high, id);
+        p.write(")");
+        return;
+    }
     if arith && let ExprKind::Const { value, size: own } = high.expr(id) {
         p.write("(");
         p.write(tname(&p.abi, false, size));
         p.write(")");
         p.write(&const_in_width(*value, *own).to_string());
+        return;
+    }
+    // A signed hint or signed-producing expression must not change the
+    // interpretation of an unsigned opcode, including comparisons.
+    let signed_representation = match high.expr(id) {
+        ExprKind::Var(v) => matches!(high.vars[v.index()].hint, TypeHint::Signed { .. }),
+        ExprKind::Op { code, .. } => {
+            matches!(code, OpCode::IntSExt | OpCode::IntSDiv | OpCode::IntSRem | OpCode::IntSRight)
+        }
+        _ => false,
+    };
+    if signed_representation {
+        p.write("(");
+        p.write(int_name(false, size));
+        p.write(")(");
+        emit_expr(p, high, id);
+        p.write(")");
         return;
     }
     emit_expr(p, high, id);

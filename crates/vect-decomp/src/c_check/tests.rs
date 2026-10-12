@@ -1,5 +1,36 @@
 use super::*;
 
+#[test]
+fn frame_reads_require_each_byte_to_be_defined_on_every_path() {
+    let c = "uint32_t f(uint32_t a0) {
+    uint8_t __vect_frame_s_m8[4];
+    __vect_frame_store1(__vect_frame_s_m8, 0, 170);
+    if (a0) {
+        __vect_frame_store2(__vect_frame_s_m8, 1, 0);
+    }
+    return __vect_frame_load4(__vect_frame_s_m8, 0);
+}
+";
+    let reads = names(c);
+    assert_eq!(reads, ["__vect_frame_s_m8[1]", "__vect_frame_s_m8[2]", "__vect_frame_s_m8[3]"]);
+    let defined = c.replace(
+        "    __vect_frame_store1(__vect_frame_s_m8, 0, 170);",
+        "    __vect_frame_store4(__vect_frame_s_m8, 0, 0);\n    __vect_frame_store1(__vect_frame_s_m8, 0, 170);",
+    );
+    assert!(names(&defined).is_empty());
+}
+
+#[test]
+fn frame_store_reads_its_value_before_defining_destination_bytes() {
+    let c = "uint32_t f(void) {
+    uint8_t __vect_frame_s_m8[4];
+    __vect_frame_store4(__vect_frame_s_m8, 0, __vect_frame_load4(__vect_frame_s_m8, 0));
+    return __vect_frame_load4(__vect_frame_s_m8, 0);
+}
+";
+    assert_eq!(names(c).len(), 4);
+}
+
 fn names(text: &str) -> Vec<String> {
     undefined_reads(text).expect("checked").into_iter().map(|r| r.name).collect()
 }

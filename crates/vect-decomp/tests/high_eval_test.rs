@@ -350,3 +350,148 @@ fn traced_calls_record_callee_live_ins_or_all_arguments() {
     assert_eq!(all[0].1.len(), n_args, "all Call arguments recorded");
     assert!(n_args >= 2, "rcx and rdx are placed arguments: {n_args}");
 }
+
+/// An unresolved signature argument is not an operand of the machine CALL.
+/// Ordinary execution and physical-input tracing must still match SSA;
+/// requesting annotation values without a physical provider must fail honestly.
+#[test]
+fn unresolved_call_annotations_do_not_change_machine_execution() {
+    const CALLEE: u64 = ORIGIN + 0x1000;
+    let ssa = build(64, |a| {
+        a.mov(ecx, 5u32)?;
+        a.call(CALLEE)?;
+        a.ret()
+    });
+    let mut high = from_ssa(&ssa);
+    let unknown = high.intern_var(
+        "unresolved_argument".into(),
+        TypeHint::Unknown { size: 8 },
+        VarOrigin::Scratch,
+    );
+    let unknown_expr = high.intern(ExprKind::Var(unknown));
+    let call = high
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.stmts)
+        .find(|s| matches!(s, Stmt::Call { .. }))
+        .unwrap();
+    let Stmt::Call { args, .. } = call else { unreachable!() };
+    args.push(unknown_expr);
+    let seed = &states()[0];
+    let (ssa_stop, high_stop, m_ssa, m_high) = run_pair(&ssa, &high, seed);
+    assert_eq!(high_stop.unwrap(), ssa_stop.unwrap());
+    for offset in (0..128).step_by(8) {
+        let slot = Varnode::reg(offset, 8);
+        assert_eq!(m_high.read(&slot).unwrap(), m_ssa.read(&slot).unwrap(), "slot {offset}");
+    }
+    assert_eq!(m_high.overlay(), m_ssa.overlay());
+    let reads = |t| {
+        (t == CALLEE)
+            .then(|| vect_decomp::CalleeReads { regs: vec![Varnode::reg(8, 8)], stack: vec![] })
+    };
+    let mut machine = seed_machine(seed, 64, None);
+    let (stop, trace) = eval_high_traced(&mut machine, &high, ssa.entry_addr, ssa.end, &reads);
+    assert!(stop.is_ok(), "{stop:?}");
+    assert_eq!(trace.calls, vec![(CALLEE, vec![5])]);
+    let mut machine = seed_machine(seed, 64, None);
+    let (stop, trace) = eval_high_traced(&mut machine, &high, ssa.entry_addr, ssa.end, &|_| None);
+    assert!(matches!(stop, Err(InterpError::UndefinedValue(id)) if id == unknown.index() as u32));
+    assert!(trace.calls.is_empty());
+}
+
+#[test]
+fn skipping_call_annotations_never_skips_an_indirect_target() {
+    let ssa = build(64, |a| {
+        a.call(ORIGIN + 0x1000)?;
+        a.ret()
+    });
+    let mut high = from_ssa(&ssa);
+    let unknown = high.intern_var(
+        "unresolved_target".into(),
+        TypeHint::Unknown { size: 8 },
+        VarOrigin::Scratch,
+    );
+    let unknown_expr = high.intern(ExprKind::Var(unknown));
+    let call = high
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.stmts)
+        .find(|s| matches!(s, Stmt::Call { .. }))
+        .unwrap();
+    let Stmt::Call { target, .. } = call else { unreachable!() };
+    *target = vect_decomp::high::CallTarget::Indirect(unknown_expr);
+    let seed = &states()[0];
+    let mut machine = seed_machine(seed, 64, None);
+    let stop = eval_high(&mut machine, &high, ssa.entry_addr, ssa.end);
+    assert!(matches!(stop, Err(InterpError::UndefinedValue(id)) if id == unknown.index() as u32));
+    let mut machine = seed_machine(seed, 64, None);
+    let (stop, trace) = eval_high_traced(&mut machine, &high, ssa.entry_addr, ssa.end, &|_| {
+        Some(vect_decomp::CalleeReads::default())
+    });
+    assert!(matches!(stop, Err(InterpError::UndefinedValue(id)) if id == unknown.index() as u32));
+    assert!(trace.calls.is_empty());
+}
+
+#[test]
+fn inferred_missing_register_argument_never_creates_a_machine_assignment() {
+    use vect_decomp::{Confidence, DiagnosticKind, Param, ParamLoc, ValueKind};
+    const CALLEE: u64 = ORIGIN + 0x1000;
+    let ssa = build(64, |a| {
+        a.mov(ecx, 5u32)?;
+        a.call(CALLEE)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let mut callee = Signature::bottom(&abi);
+    for index in 0..2 {
+        callee.params.push(Param {
+            index,
+            loc: ParamLoc::Reg(abi.int_args[index]),
+            size: 8,
+            kind: ValueKind::Int,
+            confidence: Confidence::Hypothesis,
+        });
+    }
+    let built = build_high(
+        &ssa,
+        &Frame::empty(),
+        &abi,
+        &Signature::bottom(&abi),
+        &[(CALLEE, callee)],
+        budget(),
+    );
+    assert!(!built.done, "the missing argument must remain partial");
+    assert!(built.diagnostics.iter().any(|d| d.kind == DiagnosticKind::UndefinedRead));
+    let high = built.value;
+    let arg = high
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .find_map(|s| match s {
+            Stmt::Call { args, .. } => Some(args[1]),
+            _ => None,
+        })
+        .unwrap();
+    let ExprKind::Var(unknown) = high.expr(arg) else {
+        panic!("missing argument became a constant")
+    };
+    assert_eq!(high.vars[unknown.index()].origin, VarOrigin::Scratch);
+    assert!(
+        !high.blocks.iter().flat_map(|b| &b.stmts).any(|s| matches!(s,
+        Stmt::Assign { src, .. } if *src == arg)),
+        "annotation leaked into executable Assign"
+    );
+    for seed in states().iter().take(STATES) {
+        let (ssa_stop, high_stop, m_ssa, m_high) = run_pair(&ssa, &high, seed);
+        assert_eq!(high_stop.unwrap(), ssa_stop.unwrap());
+        for offset in (0..128).step_by(8) {
+            let slot = Varnode::reg(offset, 8);
+            assert_eq!(m_high.read(&slot).unwrap(), m_ssa.read(&slot).unwrap(), "slot {offset}");
+        }
+        assert_eq!(m_high.overlay(), m_ssa.overlay());
+    }
+    let mut machine = seed_machine(&states()[0], 64, None);
+    let (stop, trace) = eval_high_traced(&mut machine, &high, ssa.entry_addr, ssa.end, &|_| None);
+    assert!(matches!(stop, Err(InterpError::UndefinedValue(id)) if id == unknown.index() as u32));
+    assert!(trace.calls.is_empty());
+}

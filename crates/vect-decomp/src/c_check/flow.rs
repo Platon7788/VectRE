@@ -82,6 +82,11 @@ impl Builder {
 
     fn stmt(&mut self, s: &S) {
         match s {
+            S::MemoryStore { reads, defs, line } => {
+                self.reads(reads);
+                let n = self.here();
+                self.nodes[n].evs.extend(defs.iter().map(|&d| Ev::Def(d, *line)));
+            }
             S::Simple { reads, def, ends, line } => {
                 self.reads(reads);
                 let n = self.here();

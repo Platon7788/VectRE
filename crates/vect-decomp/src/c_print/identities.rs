@@ -37,8 +37,16 @@ pub(super) fn pure(high: &HighFunc, id: ExprId) -> bool {
         match high.expr(e) {
             ExprKind::Const { .. } | ExprKind::Var(_) => {}
             ExprKind::Load { .. } => return false,
-            ExprKind::Op { code, args, .. } => {
-                if matches!(code, OpCode::Intrinsic(_)) {
+            ExprKind::Op { code, args, size } => {
+                if matches!(
+                    code,
+                    OpCode::Intrinsic(_)
+                        | OpCode::IntDiv
+                        | OpCode::IntSDiv
+                        | OpCode::IntRem
+                        | OpCode::IntSRem
+                ) || semantic::needs_boundary(high, *code, args, *size)
+                {
                     return false;
                 }
                 stack.extend(args.iter().copied());
@@ -82,7 +90,8 @@ pub(super) fn zero(high: &HighFunc, code: OpCode, args: &[ExprId]) -> bool {
                 && matches!(
                     ca,
                     OpCode::Copy | OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt
-                ) =>
+                )
+                && !semantic::needs_boundary(high, *ca, aa, *sa) =>
             {
                 work.extend(aa.iter().copied().zip(ab.iter().copied()).map(|(a, b)| (a, b, false)));
             }

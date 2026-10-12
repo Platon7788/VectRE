@@ -60,6 +60,42 @@ fn an_unmapped_stack_slot_is_not_initialized_from_a_register_argument() {
 }
 
 #[test]
+fn byte_backing_initializes_only_the_known_parameter_width() {
+    use vect_decomp::high::{TypeHint, VarOrigin};
+    use vect_decomp::undefined_reads;
+    let abi = Abi::for_bits(32);
+    for (formal, access, unknown) in [(1, 4, 3), (4, 1, 0)] {
+        let mut sig = Signature::bottom(&abi);
+        sig.params.push(Param {
+            index: 0,
+            loc: ParamLoc::Stack { offset: 4 },
+            kind: ValueKind::Int,
+            size: formal,
+            confidence: Confidence::Confirmed,
+        });
+        sig.ret =
+            Some(Return { kind: ValueKind::Int, size: access, confidence: Confidence::Confirmed });
+        let mut high = HighFunc::empty();
+        high.intern_var(
+            "snapshot".into(),
+            TypeHint::Unknown { size: access },
+            VarOrigin::Frame { offset: 4 },
+        );
+        let addr = high.intern(ExprKind::Const { value: 0, size: 4 });
+        let value = high.intern(ExprKind::Load {
+            addr,
+            size: access,
+            class: AliasClass::Frame { offset: 4 },
+        });
+        let mut tree = Structured::empty();
+        tree.root = Some(tree.intern(Region::Return { val: Some(value) }));
+        let c = emit_c(&high, &tree, &sig, 0x401000, 32, None);
+        assert!(c.text.contains("__vect_frame_store1(__vect_frame_s4, 0, a0)"), "{}", c.text);
+        assert_eq!(undefined_reads(&c.text).unwrap().len(), unknown, "{}", c.text);
+    }
+}
+
+#[test]
 fn upper_multiply_keeps_its_required_helper() {
     let abi = Abi::for_bits(32);
     let mut sig = Signature::bottom(&abi);
@@ -67,6 +103,8 @@ fn upper_multiply_keeps_its_required_helper() {
     let mut h = HighFunc::empty();
     let x = h.intern(ExprKind::Const { value: u32::MAX as u64, size: 4 });
     let y = h.intern(ExprKind::Const { value: 7, size: 4 });
+    let x = h.intern(ExprKind::Op { code: OpCode::IntZExt, args: smallvec![x], size: 8 });
+    let y = h.intern(ExprKind::Op { code: OpCode::IntZExt, args: smallvec![y], size: 8 });
     let mult = h.intern(ExprKind::Op { code: OpCode::IntMult, args: smallvec![x, y], size: 8 });
     let shift = h.intern(ExprKind::Const { value: 4, size: 4 });
     let upper =

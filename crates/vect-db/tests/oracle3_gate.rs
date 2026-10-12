@@ -479,36 +479,7 @@ fn oracle3_skip_3_is_named_not_silent() {
 
 #[test]
 fn constructor_done_false_is_named() {
-    let mut unnamed = Vec::new();
-    let mut named = Vec::new();
-    for (family, funcs) in [("cond", COND), ("loops", LOOPS), ("switch", SWITCH), ("goto", GOTO)] {
-        for bin in ctor_bins(family, true) {
-            let exe = corpus_dir().join("build").join(&bin);
-            let pe = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
-            let (db, img) = open(&pe).unwrap();
-            let base = img.parsed(&db).base();
-            let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
-            for func in funcs.iter().copied() {
-                let addr = addr_of(&pdb, base, func);
-                let d = decompile(&db, img, Function::new(&db, addr));
-                if d.done {
-                    assert!(
-                        named_done_false(&bin, func).is_none(),
-                        "{func}@{bin}: done=true, но в NAMED_DONE_FALSE"
-                    );
-                    continue;
-                }
-                match named_done_false(&bin, func) {
-                    Some(why) => named.push(format!("{func}@{bin}: {why}")),
-                    None => unnamed.push(format!("{func}@{bin}: {:?}", d.diagnostics)),
-                }
-            }
-        }
-    }
-    for n in &named {
-        eprintln!("done=false named: {n}");
-    }
-    assert!(unnamed.is_empty(), "unnamed done=false: {unnamed:#?}");
+    constructor::assert_done_false_named();
 }
 
 #[test]

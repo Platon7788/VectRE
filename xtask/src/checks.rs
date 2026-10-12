@@ -127,6 +127,11 @@ const GATES: &[Step] = &[
     step("signature_gate", &["test", "--workspace", "--release", "--test", "signature_gate"]),
     // Без MSVC ворота падают: xtask ставит строгий режим (VECTRE_GATES_STRICT).
     step("oracle3_gate", &["test", "--workspace", "--release", "--test", "oracle3_gate"]),
+    // Original machine code vs compiled C on permanent synthetic audit witnesses.
+    step(
+        "c_reliability_gate",
+        &["test", "--workspace", "--release", "--test", "c_reliability_gate"],
+    ),
     step("incremental_gate", &["test", "--workspace", "--release", "--test", "incremental_gate"]),
     // Модель памяти (docs/architecture/2026-09-25-memory-model.md): наклон
     // L1 на блок CFG и плато L2 на образах System32 трёх масштабов.

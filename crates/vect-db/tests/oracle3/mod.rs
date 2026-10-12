@@ -1,4 +1,4 @@
-//! Харнесс оракула 3: `cl /c /Od /TC /std:c11` → COFF → `remu64::Engine`.
+//! Харнесс оракула 3: `cl /c /Od /TC /std:c11 /GS-` → COFF → `remu64::Engine`.
 //!
 //! Remu не DLL и не rdex-процесс: объект мапится по секциям (`.text` / `.rdata` /
 //! `.data` / `.bss`), к нему применяются релоки, VirtualSize добивается нулями.
@@ -8,6 +8,8 @@
 #![allow(dead_code)]
 
 pub mod physical;
+mod runtime;
+pub mod witness;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -356,15 +358,28 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// `cl /c /Od /TC` → сырой COFF. Нет `cl` — `Err`, не паника.
 pub fn compile_od(src: &str, bits: u32) -> Result<Vec<u8>, String> {
+    compile_opt(src, bits, "/Od")
+}
+
+/// Compile one witness with the requested optimization level.
+pub fn compile_opt(src: &str, bits: u32, opt: &str) -> Result<Vec<u8>, String> {
+    if !matches!(opt, "/Od" | "/O2") {
+        return Err(format!("unsupported optimization {opt}"));
+    }
     let msvc = find_msvc(bits).ok_or_else(|| "MSVC не найден".to_string())?;
     let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("vectre-oracle3-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let c_path = dir.join("t.c");
     let obj_path = dir.join("t.obj");
-    std::fs::write(&c_path, src).map_err(|e| e.to_string())?;
+    std::fs::write(&c_path, runtime::with_memcpy(src)).map_err(|e| e.to_string())?;
     let mut cmd = msvc.cl_command();
-    cmd.current_dir(&dir).args(["/nologo", "/c", "/Od", "/TC", "/std:c11"]).arg({
+    // vcvarsall's environment must not restore a full system-drive TEMP.
+    cmd.env("TMP", &dir).env("TEMP", &dir);
+    // The witness is freestanding COFF, without Windows security-cookie
+    // runtime initialization/checking. Addressable frame byte arrays must not
+    // inject CRT dependencies unrelated to the emitted function's semantics.
+    cmd.current_dir(&dir).args(["/nologo", "/c", opt, "/TC", "/std:c11", "/GS-"]).arg({
         let mut a = std::ffi::OsString::from("/Fo");
         a.push(&obj_path);
         a
@@ -410,6 +425,26 @@ pub fn load_coff(obj: &[u8]) -> Result<CoffImage, String> {
         }
     }
 
+    // MSVC /O2 can retain an undefined symbol-table entry for a call even
+    // though the same named function is defined in another COMDAT section.
+    // Resolve it like the linker: to actual mapped code, never a stand-in.
+    let mut definitions: vect_ir::ImageHashMap<String, u64> = vect_ir::ImageHashMap::default();
+    for symbol in file.symbols().filter(|symbol| symbol.is_global()) {
+        let va = match symbol.section() {
+            SymbolSection::Section(index) => {
+                let Some(&base) = vas.get(&index) else { continue };
+                base.checked_add(symbol.address()).ok_or("COFF: definition overflow")?
+            }
+            SymbolSection::Absolute => symbol.address(),
+            _ => continue,
+        };
+        let name = symbol.name().map_err(|e| e.to_string())?;
+        // Duplicate section names are local COFF symbols and are excluded.
+        // Different actual definitions of one external name are ambiguous.
+        if definitions.insert(name.to_owned(), va).is_some_and(|old| old != va) {
+            return Err(format!("COFF: ambiguous local definition of {name}"));
+        }
+    }
     for (i, idx) in loadable.iter().enumerate() {
         let section = file.section_by_index(*idx).map_err(|e| e.to_string())?;
         let place_base = vas[idx];
@@ -420,7 +455,7 @@ pub fn load_coff(obj: &[u8]) -> Result<CoffImage, String> {
                 } else {
                     0
                 };
-            let s = reloc_symbol_va(&file, &vas, reloc.target())?;
+            let s = reloc_symbol_va(&file, &vas, &definitions, reloc.target())?;
             let p = place_base + offset;
             let value = match reloc.kind() {
                 RelocationKind::Absolute => s as i64 + addend,
@@ -495,6 +530,7 @@ fn section_bytes(section: &object::Section<'_, '_>) -> Result<Vec<u8>, String> {
 fn reloc_symbol_va(
     file: &object::File<'_>,
     vas: &HashMap<SectionIndex, u64>,
+    definitions: &vect_ir::ImageHashMap<String, u64>,
     target: RelocationTarget,
 ) -> Result<u64, String> {
     match target {
@@ -516,7 +552,9 @@ fn reloc_symbol_va(
                 SymbolSection::Absolute => Ok(sym.address()),
                 SymbolSection::Undefined => {
                     let name = sym.name().unwrap_or("?");
-                    if name == "__ImageBase" || name == "___ImageBase" {
+                    if let Some(&va) = definitions.get(name) {
+                        Ok(va)
+                    } else if name == "__ImageBase" || name == "___ImageBase" {
                         Ok(CODE)
                     } else if let Some(slot) = provider_slot(name) {
                         Ok(STUBS + 16 * slot as u64)
@@ -729,6 +767,42 @@ mod compile_contract_tests {
             let correct = compile_od(source, bits).unwrap();
             assert!(!correct.is_empty());
             assert!(compile_od(&source.replace("== 5", "== 7"), bits).is_err());
+        }
+    }
+
+    #[test]
+    fn address_taken_frame_arrays_are_closed_freestanding_coff() {
+        let source = r#"
+__declspec(noinline) static void patch(unsigned char *bytes, unsigned value) {
+    bytes[0] = (unsigned char)value;
+    bytes[31] = (unsigned char)(value >> 8);
+}
+unsigned probe(unsigned value) {
+    unsigned char bytes[32];
+    patch(bytes, value);
+    return (unsigned)bytes[0] + bytes[31];
+}
+"#;
+        for bits in [32, 64] {
+            if find_msvc(bits).is_none() {
+                vect_image::test_input::missing(format_args!(
+                    "MSVC {bits} absent for freestanding frame-array contract"
+                ));
+                continue;
+            }
+            for opt in ["/Od", "/O2"] {
+                let object = compile_opt(source, bits, opt).unwrap();
+                let coff = load_coff(&object).unwrap_or_else(|e| panic!("{bits} {opt}: {e}"));
+                let entry = coff.symbol("probe").unwrap();
+                for value in [0u32, 1, 0x1234, 0x80FF, u32::MAX] {
+                    let mut seed = states::states()[0].clone();
+                    seed.gp[1] = u64::from(value);
+                    let actual = run_coff(&coff, entry, bits, &seed).unwrap();
+                    let expected = (value & 255) + ((value >> 8) & 255);
+                    assert_eq!(actual.0 as u32, expected, "{bits} {opt} {value:#x}");
+                    assert_eq!(actual.1, seed.page, "{bits} {opt}: DATA changed");
+                }
+            }
         }
     }
 }

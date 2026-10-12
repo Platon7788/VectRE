@@ -251,7 +251,7 @@ fn an_x86_wide_integer_signature_is_an_explicit_partial_boundary() {
 }
 
 #[test]
-fn an_inferred_edx_eax_candidate_is_not_a_confirmed_wide_abi() {
+fn inferred_wide_x86_contracts_remain_partial_until_native_width_is_selected() {
     let mut high = HighFunc::empty();
     let value = high.intern(ExprKind::Const { value: 17, size: 4 });
     let mut st = Structured::empty();
@@ -259,8 +259,12 @@ fn an_inferred_edx_eax_candidate_is_not_a_confirmed_wide_abi() {
     let mut sig = Signature::bottom(&Abi::for_bits(32));
     sig.ret = Some(Return { kind: ValueKind::Int, size: 8, confidence: Confidence::Hypothesis });
     let c = emit_c(&high, &st, &sig, 0x401000, 32, None);
-    assert!(!c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal));
+    // Hypothesis is not evidence for a complete EDX:EAX return contract.
+    // Selecting an EAX-only observation must be explicit at the caller.
+    assert!(c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal), "{c:?}");
     sig.ret = Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Confirmed });
+    let c = emit_c(&high, &st, &sig, 0x401000, 32, None);
+    assert!(c.diagnostics.is_empty(), "{c:?}");
     sig.params.push(Param {
         index: 0,
         loc: ParamLoc::Reg(Abi::for_bits(32).fastcall_args[0]),
@@ -269,5 +273,8 @@ fn an_inferred_edx_eax_candidate_is_not_a_confirmed_wide_abi() {
         confidence: Confidence::Hypothesis,
     });
     let c = emit_c(&high, &st, &sig, 0x401000, 32, None);
-    assert!(!c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal));
+    assert!(c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal), "{c:?}");
+    sig.params[0].size = 4;
+    let c = emit_c(&high, &st, &sig, 0x401000, 32, None);
+    assert!(c.diagnostics.is_empty(), "{c:?}");
 }

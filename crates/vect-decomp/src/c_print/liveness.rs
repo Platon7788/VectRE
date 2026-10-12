@@ -102,9 +102,9 @@ pub(super) fn mark_stmt_print_vars(
 }
 
 /// Переменные, которые печать выведет в тексте выражения `id` — ровно по
-/// правилам [`emit_piece`] и [`emit_subpiece`]: у `piece` печатается только
-/// младшая половина; на 32 битах `subpiece` старше слова — произведение
-/// (`__vect_umulh` по операндам) или знаковое расширение, иначе `0`. Лишняя
+/// правилам [`emit_piece`] и [`emit_subpiece`]: у `piece` печатаются обе
+/// половины; на 32 битах `subpiece` старше слова — произведение
+/// (`__vect_umulh` по доказанным операндам), точное знаковое слово либо явный provider. Лишняя
 /// отметка — объявление без чтения (без `= 0` оно видно); недостающая —
 /// C2065, поэтому правила те же, что у печати.
 pub(super) fn mark_expr_print_vars(
@@ -138,9 +138,9 @@ pub(super) fn mark_expr_print_vars(
     }
 }
 
-/// Операнды `e`, которые печать выводит ([`emit_op`]): у `piece` — младшая
-/// половина; на 32 битах `subpiece` старше слова — операнды произведения
-/// (`__vect_umulh`) или знакового расширения, иначе `0`; тождественный ноль
+/// Операнды `e`, которые печать выводит ([`emit_op`]): у `piece` — обе
+/// половины; на 32 битах `subpiece` старше слова — операнды произведения
+/// (`__vect_umulh`), точное знаковое слово либо provider; тождественный ноль
 /// — без операндов. Общие правила для всех, кто судит по напечатанному.
 pub(super) fn printed_operands(high: &HighFunc, e: ExprId, abi: &Abi, out: &mut Vec<ExprId>) {
     let ExprKind::Op { code, ref args, size } = *high.expr(e) else { return };
@@ -148,7 +148,7 @@ pub(super) fn printed_operands(high: &HighFunc, e: ExprId, abi: &Abi, out: &mut 
         return;
     }
     match code {
-        OpCode::Piece => out.extend(args.get(1).or(args.first()).copied()),
+        OpCode::Piece => out.extend(args.iter().copied()),
         OpCode::SubPiece
             if abi.bits == 32
                 && args
@@ -156,17 +156,13 @@ pub(super) fn printed_operands(high: &HighFunc, e: ExprId, abi: &Abi, out: &mut 
                     .and_then(|&k| as_const(high, k))
                     .is_some_and(|b| b.saturating_mul(8) >= 32) =>
         {
-            // Произведение через переменную печать берёт из последнего
-            // присваивания этой переменной — его операнды отмечены там.
-            if let Some(&a) = args.first() {
-                match high.expr(a) {
-                    ExprKind::Op { code: OpCode::IntMult, args: m, .. } => {
-                        out.extend(m.iter().copied());
-                    }
-                    ExprKind::Op { code: OpCode::IntSExt, args: m, .. } => {
-                        out.extend(m.first().copied());
-                    }
-                    _ => {}
+            match return_bits::upper_word(high, args, size) {
+                Some(return_bits::UpperWord::Product(inputs)) => out.extend(inputs),
+                Some(return_bits::UpperWord::Sign(source)) => out.push(source),
+                None => {
+                    // Unknown providers receive every original operand. A last
+                    // printed assignment is not a reaching-definition proof.
+                    out.extend(args.iter().copied());
                 }
             }
         }

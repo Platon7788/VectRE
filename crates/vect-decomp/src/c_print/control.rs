@@ -16,7 +16,18 @@ pub(super) fn emit_return(
     let block = p.ret_blocks.get(&id).copied().or(p.cur_leaf);
     if let Some(v) = block.and_then(|b| p.returns.get(&b)).copied() {
         p.write(" ");
+        let float_bits = match p.ret_ty.as_deref() {
+            Some("float") => Some("__vect_bits_f32("),
+            Some("double") => Some("__vect_bits_f64("),
+            _ => None,
+        };
+        if let Some(helper) = float_bits {
+            p.write(helper);
+        }
         p.write(&var_c_name(&high.vars[v.index()]));
+        if float_bits.is_some() {
+            p.write(")");
+        }
     } else if p.ret_ty.is_none() {
         // Void is a type decision, independent of the machine return PC.
     } else if !high.blocks.is_empty()
@@ -31,7 +42,18 @@ pub(super) fn emit_return(
         });
     } else if let Some(e) = val {
         p.write(" ");
+        let float_bits = match p.ret_ty.as_deref() {
+            Some("float") => Some("__vect_bits_f32("),
+            Some("double") => Some("__vect_bits_f64("),
+            _ => None,
+        };
+        if let Some(helper) = float_bits {
+            p.write(helper);
+        }
         emit_expr(p, high, e);
+        if float_bits.is_some() {
+            p.write(")");
+        }
     }
     p.write(";");
     p.push_span(line, col_start, Vec::new(), val);
@@ -134,7 +156,7 @@ pub(super) fn return_type(sig: &Signature, abi: &Abi) -> String {
     match sig.ret {
         // x87 return recovery is absent. Its explicit unknown boundary still
         // has the declared C type; never narrow a double to the pointer size.
-        Some(r) if r.kind == ValueKind::Float && abi.ret_float.is_none() => {
+        Some(r) if r.kind == ValueKind::Float => {
             if r.size == 4 { "float" } else { "double" }.to_owned()
         }
         Some(r) => c_type(TypeHint::Unknown { size: r.size }, abi),

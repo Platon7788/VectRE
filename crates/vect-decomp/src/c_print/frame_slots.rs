@@ -5,6 +5,7 @@ use super::*;
 pub(super) const RETURN_ADDRESS: &str = "__vect_return_address";
 
 pub(super) fn emit_frame_slots(p: &mut Printer, high: &HighFunc, sig: &Signature) {
+    memory::declarations(p);
     let named: Vec<i64> = high
         .vars
         .iter()
@@ -15,7 +16,7 @@ pub(super) fn emit_frame_slots(p: &mut Printer, high: &HighFunc, sig: &Signature
         .collect();
     let slots: Vec<(i64, u16)> = p.frame.slots.iter().map(|(&k, &s)| (k, s)).collect();
     for (offset, size) in slots {
-        if named.contains(&offset) || p.frame.saves.has(offset) {
+        if p.frame.memory.backed(offset) || named.contains(&offset) || p.frame.saves.has(offset) {
             continue;
         }
         p.write("    ");

@@ -48,7 +48,10 @@ fn a_stack_address_stored_through_fs_is_printed_as_the_slot_address() {
     });
     let t = &c.text;
     // ebp = SP входа − 4; ebp − 16 = SP входа − 20.
-    assert!(t.contains(" = (uint32_t)&s_m20;"), "запись адреса в fs:[0] пропала:\n{t}");
+    assert!(
+        t.contains(" = (uint32_t)&__vect_frame_s_m20[0];"),
+        "запись адреса в fs:[0] пропала:\n{t}"
+    );
     assert!(t.contains("__vect_fs_base"), "{t}");
     assert!(!t.contains("s_m8 = "), "служебная запись esp не печатается:\n{t}");
     assert!(undefined_reads(t).unwrap().is_empty(), "{t}");
@@ -69,13 +72,13 @@ fn a_local_passed_by_address_is_a_boundary_not_a_definition() {
         a.ret()
     });
     let t = &c.text;
-    assert!(t.contains("(uint64_t)&s_m24 /* may be written by callee */"), "{t}");
+    assert!(t.contains("(uint64_t)&__vect_frame_s_m24[0] /* may be written by callee */"), "{t}");
     let d = c
         .diagnostics
         .iter()
         .find(|d| d.kind == DiagnosticKind::UndefinedRead)
         .unwrap_or_else(|| panic!("нет UndefinedRead: {:?}\n{t}", c.diagnostics));
-    assert!(d.message.contains("s_m24"), "{}", d.message);
+    assert!(d.message.contains("__vect_frame_s_m24["), "{}", d.message);
     assert!(d.message.contains("может писать вызываемый"), "{}", d.message);
 }
 

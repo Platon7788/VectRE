@@ -17,6 +17,8 @@ use super::*;
 /// тем же правилам, что печать ([`emit_leaf`], [`emit_expr_inner`]).
 #[derive(Default)]
 pub(super) struct FrameUse {
+    /// Byte storage for accesses whose scalar slots would lose aliasing.
+    pub memory: memory::Memory,
     /// Слот → наибольшая ширина доступа: объявления ([`emit_frame_slots`]).
     pub slots: BTreeMap<i64, u16>,
     /// Слоты, которые C читает (`Load` с доказанным смещением).
@@ -108,8 +110,15 @@ impl FrameUse {
                 continue;
             }
             fu.slots.entry(k).and_modify(|s| *s = (*s).max(size)).or_insert(size);
+            fu.memory.access(k, size);
         }
         fu.saves = saves::Saves::find(high, st, abi, &fu.taken);
+        for var in &high.vars {
+            if let VarOrigin::Frame { offset } = var.origin {
+                fu.memory.snapshot(offset);
+            }
+        }
+        fu.memory.build(&fu.slots, &fu.taken);
         fu
     }
 
@@ -159,6 +168,7 @@ impl FrameUse {
                 ExprKind::Load { addr, size, class } => match frame_slot(high, addr, class, abi) {
                     Some(o) => {
                         self.read.insert(o);
+                        self.memory.access(o, size);
                         self.slots.entry(o).and_modify(|s| *s = (*s).max(size)).or_insert(size);
                     }
                     None => stack.push(addr),

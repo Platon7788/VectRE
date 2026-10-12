@@ -32,7 +32,7 @@
 //! `Refusal`.
 //!
 //! [`types`] — арена типов функции (C). Цикла нет: читает [`high`] и
-//! sidecar PDB из [`ImageInput::pdb`]. Нет PDB — [`infer`], `done: true`.
+//! sidecar PDB из [`ImageInput::pdb`]. Нет PDB — [`infer`], `done` как у High.
 //! PDB есть — `from_pdb` побеждает вывод (правило печати задачи 5). Битый
 //! PDB — `PdbTypes`, арена как без PDB.
 //!
@@ -62,11 +62,13 @@ use crate::queries::{Function, functions, vir_low, vir_ssa};
 use crate::{Db, ImageInput, PageSource};
 
 mod local;
+mod provenance;
 mod signature_query;
 pub(crate) mod transient;
 pub use transient::transient_divergence;
 
 pub use local::{FrameFacts, LocalFacts, frame_facts, local_facts, local_signature};
+use provenance::{inherit, inherit_all};
 use signature_query::direct_calls_of;
 pub use signature_query::{CallFacts, call_facts, caller_sites, cap_cycle, signature};
 
@@ -204,6 +206,8 @@ pub(crate) fn frame_of<'db>(
 /// называет инструкцию, а отказ построителя SSA на той же причине — только
 /// общее «функция поднята не целиком». И то и другое — `HighFunc::empty()`
 /// с `Refusal` (спек §5.1).
+/// Полнота и диагностики кадра, своей и прочитанных сигнатур вызываемых
+/// наследуются: локально построенное дерево не отменяет неполноту входов.
 ///
 /// Бюджет — [`Budget::deterministic`] с профилем Default: мемоизированный
 /// запрос обязан быть чистой функцией от входов (рулинг R12). Профиль
@@ -243,14 +247,23 @@ pub(crate) fn high_value<'db>(
     let self_sig = signature(db, img, f);
     let found = functions(db, img);
     let mut callees: Vec<(u64, Signature)> = Vec::new();
+    let mut callee_status = Vec::new();
     for (_, target) in direct_calls_of(ssa) {
         if found.binary_search(&target).is_err() {
             continue;
         }
-        callees.push((target, signature(db, img, Function::new(db, target)).value.clone()));
+        let sig = signature(db, img, Function::new(db, target));
+        callee_status.push(sig);
+        callees.push((target, sig.value.clone()));
     }
     let budget = Budget::deterministic(Profile::Default);
     let mut p = build_high(ssa, &fr.value, &abi_of(db, img), &self_sig.value, &callees, budget);
+    inherit_all(
+        &mut p,
+        [(fr.done, fr.diagnostics.as_slice()), (self_sig.done, self_sig.diagnostics.as_slice())]
+            .into_iter()
+            .chain(callee_status.iter().map(|sig| (sig.done, sig.diagnostics.as_slice()))),
+    );
     let mut meter = Meter::new(budget);
     if let Err(e) = simplify(&mut p.value, &mut meter) {
         p.done = false;
@@ -275,10 +288,7 @@ pub(crate) fn high_value<'db>(
         &callee,
         &mut deobf_meter,
     );
-    if !extra.done {
-        p.done = false;
-    }
-    p.diagnostics.extend(extra.diagnostics);
+    inherit_all(&mut p, std::iter::once((extra.done, extra.diagnostics.as_slice())));
     p
 }
 
@@ -393,14 +403,7 @@ pub(crate) fn structure_value<'db>(
     let pages = PageSource::new(db, img);
     let mut p =
         build_structure(&h.value, Some(ssa), Some(&pages), Budget::deterministic(Profile::Default));
-    if !h.done {
-        p.done = false;
-    }
-    if !h.diagnostics.is_empty() {
-        let mut all = h.diagnostics.clone();
-        all.append(&mut p.diagnostics);
-        p.diagnostics = all;
-    }
+    inherit(&mut p, h);
     p
 }
 
@@ -450,11 +453,10 @@ pub(crate) fn types_value<'db>(
         None => inferred,
     };
     let value = types_for_func(&h.value, &merged);
-    let mut diagnostics = h.diagnostics.clone();
-    if !pdb.diagnostics.is_empty() {
-        diagnostics.extend(pdb.diagnostics.iter().cloned());
-    }
-    Partial { value, done: h.done && pdb.done, diagnostics }
+    let mut p = Partial::complete(value);
+    inherit(&mut p, h);
+    inherit(&mut p, pdb);
+    p
 }
 
 /// TPI образа: один раз на `ImageInput`, не на функцию. Нет байт — `None`
@@ -542,7 +544,8 @@ fn remap_type(ty: &Type, map: &HashMap<TypeId, TypeId>) -> Type {
 /// называет инструкцию, а отказ построителя SSA на той же причине — только
 /// общее «функция поднята не целиком». И то и другое — [`Decompiled::empty`]
 /// с `Refusal` (спек §5.1). Иначе диагностики дерева (уже со слитыми High),
-/// типов и печати сливаются; `done` ложен, если High, дерево или типы
+/// сигнатуры, типов и печати сливаются; `done` ложен, если High, дерево,
+/// сигнатура или типы
 /// частичны.
 /// Мемо — `l2_memo::decompile` (значение освобождает утилизатор, MEM-2).
 pub fn decompile<'db>(
@@ -604,20 +607,14 @@ pub fn decompile_with_names<'db>(
         names,
         Some(imports),
     );
-    let mut diagnostics = st.diagnostics.clone();
-    if !t.diagnostics.is_empty() {
-        diagnostics.extend(t.diagnostics.iter().cloned());
-    }
-    if !emitted.diagnostics.is_empty() {
-        diagnostics.extend(emitted.diagnostics.iter().cloned());
-    }
-    Partial {
-        value: Decompiled {
-            text: emitted.text,
-            spans: emitted.spans,
-            diagnostics: diagnostics.clone(),
-        },
-        done: h.done && st.done && t.done && emitted.diagnostics.is_empty(),
-        diagnostics,
-    }
+    let mut p = Partial {
+        done: emitted.diagnostics.is_empty(),
+        diagnostics: emitted.diagnostics,
+        value: Decompiled { text: emitted.text, spans: emitted.spans, diagnostics: Vec::new() },
+    };
+    inherit(&mut p, st);
+    inherit(&mut p, sig);
+    inherit(&mut p, t);
+    p.value.diagnostics.clone_from(&p.diagnostics);
+    p
 }
