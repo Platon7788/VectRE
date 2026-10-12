@@ -88,7 +88,7 @@ impl App {
             discovery: self.agent.discovery.clone(),
         };
         tool_window(
-            "vect_settings_window_v1",
+            super::window_layout::SETTINGS,
             title,
             ICON_SETTINGS,
             &mut self.settings_open,
@@ -150,7 +150,7 @@ impl App {
             };
             let state = &mut self.console_state;
             tool_window(
-                "vect_console_v2",
+                super::window_layout::CONSOLE,
                 locale.t(Key::ConsoleTitle),
                 ICON_TERMINAL,
                 &mut self.console_open,
@@ -209,7 +209,7 @@ impl App {
             None => (None, None, None, None),
         };
         tool_window(
-            "vect_graph_v1",
+            super::window_layout::GRAPH,
             &title,
             ICON_ACCOUNT_TREE,
             &mut self.graph_open,
@@ -259,7 +259,7 @@ impl App {
             None => locale.t(Key::PaneC).to_owned(),
         };
         let mut open = true;
-        tool_window("vect_c_v1", &title, ICON_CODE, &mut open, C_WINDOW, locale)
+        tool_window(super::window_layout::C, &title, ICON_CODE, &mut open, C_WINDOW, locale)
             .show(&ctx, |ui| self.c_body(ui, image_id));
         self.c_open &= open;
     }
@@ -351,7 +351,7 @@ impl App {
         let mut open = true;
         let locale = self.locale();
         let title = locale.t(Key::PaneHex);
-        tool_window("vect_hex_v1", title, ICON_TAG, &mut open, HEX_WINDOW, locale)
+        tool_window(super::window_layout::HEX, title, ICON_TAG, &mut open, HEX_WINDOW, locale)
             .show(&ctx, |ui| self.hex_body(ui));
         self.hex_open &= open;
     }
@@ -446,7 +446,7 @@ impl App {
         let mut events = crate::debug_pane::DebugPaneEvents::default();
         let tables = self.tables.entry(image_id).or_default();
         tool_window(
-            "vect_debug_v1",
+            super::window_layout::DEBUG,
             locale.t(Key::PaneDebug),
             egui_material_icons::icons::ICON_BUG_REPORT,
             &mut self.debug_open,
@@ -490,7 +490,7 @@ impl App {
         let cx = self.catalog_ctx();
         let mut jump = None;
         tool_window(
-            "vect_imports_v1",
+            super::window_layout::IMPORTS,
             cx.locale.t(Key::PaneImports),
             ICON_DOWNLOAD,
             &mut self.imports_open,
@@ -519,7 +519,7 @@ impl App {
         let cx = self.catalog_ctx();
         let mut jump = None;
         tool_window(
-            "vect_exports_v1",
+            super::window_layout::EXPORTS,
             cx.locale.t(Key::PaneExports),
             ICON_UPLOAD,
             &mut self.exports_open,
@@ -547,7 +547,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let cx = self.catalog_ctx();
         tool_window(
-            "vect_types_v1",
+            super::window_layout::TYPES,
             cx.locale.t(Key::PaneTypes),
             ICON_DATA_OBJECT,
             &mut self.types_open,
@@ -571,7 +571,7 @@ impl App {
         self.search_state.display = self.view.name_display();
         let state = &mut self.search_state;
         tool_window(
-            "vect_search_v1",
+            super::window_layout::SEARCH,
             locale.t(Key::SearchTitle),
             ICON_SEARCH,
             &mut self.search_open,

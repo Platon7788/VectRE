@@ -140,6 +140,7 @@ pub(crate) fn tool_window<'a>(
     spec: WindowSpec,
     locale: Locale,
 ) -> ToolWindow<'a> {
+    let key = egui::Id::new(&id);
     let panel = WindowPanel::new(id)
         .title(title)
         // Глиф Material: шрифт иконок стоит младшим fallback семейства
@@ -159,16 +160,22 @@ pub(crate) fn tool_window<'a>(
         .default_size(spec.default_size)
         .min_size(spec.min_size)
         .max_size(spec.max_size);
-    ToolWindow(match spec.default_pos {
+    let panel = match spec.default_pos {
         Some(pos) => panel.default_pos(pos),
         None => panel.default_pos_centered(),
-    })
+    };
+    ToolWindow { panel, key }
 }
 
 /// Рама окна вместе с прелюдией тела: единственный путь показать окно —
 /// [`Self::show`], и прелюдия ([`fill_body`]) и область ([`window_area`])
 /// не могут быть забыты на одном из окон.
-pub(crate) struct ToolWindow<'a>(WindowPanel<'a>);
+pub(crate) struct ToolWindow<'a> {
+    panel: WindowPanel<'a>,
+    /// `Id::new(id окна)` — по нему `app::window_layout` узнаёт окно в
+    /// [`take_geometry_events`].
+    key: egui::Id,
+}
 
 impl ToolWindow<'_> {
     /// Нарисовать окно; `body` — его содержимое после прелюдии.
@@ -177,11 +184,46 @@ impl ToolWindow<'_> {
         ctx: &egui::Context,
         body: impl FnOnce(&mut Ui) -> R,
     ) -> WindowResponse<R> {
-        self.0.constrain_to(window_area(ctx)).show(ctx, |ui| {
+        let resp = self.panel.constrain_to(window_area(ctx)).show(ctx, |ui| {
             fill_body(ui);
             body(ui)
-        })
+        });
+        note_geometry_event(ctx, self.key, &resp);
+        resp
     }
+}
+
+/// Очередь кадра «у окна закончилось изменение геометрии» (`ctx.data`).
+const GEOMETRY_EVENTS: &str = "vect_window_geometry_events";
+
+/// UI-7 (UIA-2): окно попадает в очередь, когда пользователь закончил
+/// жест — тягу или ресайз, успешно или отменой (крейт оставляет на экране
+/// последнюю применённую геометрию, README советует сохранять и её), — или
+/// переключил «свернуть» / «развернуть». Посреди жеста — ничего: запись
+/// настроек не идёт каждый кадр. Простой кадр очередь не трогает, кроме
+/// одной пары флагов на открытое окно.
+fn note_geometry_event<R>(ctx: &egui::Context, key: egui::Id, resp: &WindowResponse<R>) {
+    let flags_key = key.with(GEOMETRY_EVENTS);
+    let flags = (resp.collapsed, resp.maximized);
+    let toggled = ctx.data_mut(|d| {
+        let before = d.get_temp::<(bool, bool)>(flags_key);
+        d.insert_temp(flags_key, flags);
+        before.is_some_and(|b| b != flags)
+    });
+    let gesture =
+        resp.drag_finished || resp.resize_finished || resp.drag_cancelled || resp.resize_cancelled;
+    if gesture || toggled {
+        ctx.data_mut(|d| {
+            d.get_temp_mut_or_default::<Vec<egui::Id>>(egui::Id::new(GEOMETRY_EVENTS)).push(key)
+        });
+    }
+}
+
+/// Забрать очередь кадра: `Id::new(id окна)` окон, чья геометрия
+/// изменилась. Пусто — одно чтение `ctx.data`.
+pub(crate) fn take_geometry_events(ctx: &egui::Context) -> Vec<egui::Id> {
+    ctx.data_mut(|d| d.remove_temp::<Vec<egui::Id>>(egui::Id::new(GEOMETRY_EVENTS)))
+        .unwrap_or_default()
 }
 
 /// Начало тела окна: оно занимает всё тело, чтобы ресайз растил панель, а
@@ -381,5 +423,44 @@ mod tests {
         assert_eq!(window_labels(Locale::En).overflow, "Window actions");
         assert_eq!(window_labels(Locale::En).restore, "Restore size");
         assert_eq!(*window_labels(Locale::Ru), WindowLabels::DEFAULT, "same Russian as the crate");
+    }
+
+    /// UI-7: окно с восстановленной геометрией в простое кадров не
+    /// заказывает и в очередь жестов не попадает.
+    #[test]
+    fn a_restored_window_idles_without_frames_or_geometry_events() {
+        let ctx = ctx();
+        let restored = egui_window::WindowState {
+            pos: Some(egui::pos2(300.0, 200.0)),
+            size: Some(egui::vec2(420.0, 260.0)),
+            ..Default::default()
+        };
+        WindowPanel::set_state(&ctx, "vect_window_test", restored);
+        let mut open = true;
+        let mut delay = std::time::Duration::ZERO;
+        for k in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(SCREEN),
+                time: Some(f64::from(k)),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                let _ = tool_window(
+                    "vect_window_test",
+                    "Console",
+                    ICON_TERMINAL,
+                    &mut open,
+                    SPEC,
+                    Locale::Ru,
+                )
+                .show(ui.ctx(), |ui| ui.label("body"));
+            });
+            delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            out.drop_without_applying_deltas();
+            assert!(take_geometry_events(&ctx).is_empty(), "frame {k}");
+        }
+        assert_eq!(delay, std::time::Duration::MAX);
+        let state = WindowPanel::state(&ctx, "vect_window_test").expect("shown");
+        assert_eq!((state.pos, state.size), (restored.pos, restored.size));
     }
 }

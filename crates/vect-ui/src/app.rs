@@ -260,9 +260,11 @@ pub struct App {
     open_xrefs_waiting: bool,
     /// Tabs with unsaved function-index / edits.
     dirty_tabs: HashSet<u64>,
-    /// Образы закрытых вкладок, чьи окна «Строки» и «Диагностики» кадр
+    /// Образы закрытых вкладок, чьи окна «Строки», «Диагностики» и «Кучи» кадр
     /// забудет (`WindowPanel::forget`): у `forget_image` нет `Context`.
     forgotten_windows: Vec<u64>,
+    /// UI-7: геометрия окон из `[windows]` уже отдана окнам (первый кадр).
+    windows_restored: bool,
     /// Local filter for the Functions virtual table (name or RVA).
     function_filter: String,
     /// Состояние таблиц и листинга образа — Сегменты, Функции, Импорты (со
@@ -521,6 +523,7 @@ impl App {
             open_xrefs_waiting: false,
             dirty_tabs: HashSet::new(),
             forgotten_windows: Vec::new(),
+            windows_restored: false,
             function_filter: String::new(),
             tables: HashMap::new(),
             import_filter: String::new(),
@@ -784,6 +787,7 @@ mod strings;
 mod tool_windows;
 mod toolbar;
 mod warm;
+pub(crate) mod window_layout;
 pub(crate) mod windows_menu;
 mod xrefs_window;
 

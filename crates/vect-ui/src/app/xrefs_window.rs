@@ -34,7 +34,7 @@ impl App {
         let names_version = image_id.map_or(0, |id| self.view.names_version(id));
         let bits = self.va_bits();
         tool_window(
-            "vect_xrefs_v1",
+            super::window_layout::XREFS,
             locale.t(Key::XrefsHeader),
             ICON_ALT_ROUTE,
             &mut self.xrefs_open,

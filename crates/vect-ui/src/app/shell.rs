@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use egui::{Frame, Margin, RichText, Ui};
-use egui_window::WindowPanel;
 
 use super::drop::{sample_dialog, vectre_dialog};
 use super::{App, DLG_OPEN, LEFT_GAP, LEFT_PAD, Phase, SETTINGS_SAVE_DEBOUNCE, SPLASH_HOLD};
@@ -27,10 +26,7 @@ impl App {
             let _prof = prof_core::profile_scope!("app::poll_worker", category = "ui");
             self.poll_worker();
         }
-        for image_id in std::mem::take(&mut self.forgotten_windows) {
-            let _ = WindowPanel::forget(ui.ctx(), crate::strings_window::window_id(image_id));
-            let _ = WindowPanel::forget(ui.ctx(), crate::diagnostics_window::window_id(image_id));
-        }
+        self.window_layout_begin(ui.ctx());
         // MG-3: команды и контекст GUI-хоста MCP — сразу после ответов пула
         // (слот, открытый этим кадром, уже виден агенту).
         self.agent_tick();
@@ -58,6 +54,7 @@ impl App {
             Phase::Main => self.main(ui),
         };
         self.show_listing_recovery(ui.ctx());
+        self.window_layout_end(ui.ctx());
         self.request_open_xrefs();
         // MG-4 (спек MG §6.3): правки пользователя этого кадра (имя,
         // комментарий, «Сделать функцией») — агенту сразу, а не со следующим
