@@ -366,5 +366,7 @@ fn rename_flow_begins_on_the_current_function_and_commits_the_new_name() {
     app.begin_rename();
     app.rename.as_mut().unwrap().text = "   ".into();
     app.commit_rename();
-    assert_eq!(app.view.current_row().unwrap().name, "parse_header", "empty name is a no-op");
+    // FIX-RN: пустое имя снимает своё имя (как у агента и в IDA).
+    assert_ne!(app.view.current_row().unwrap().name, "parse_header", "empty name clears it");
+    assert_eq!(app.view.overlay_name(crate::SCRATCH_IMAGE_ID, rva).filter(|n| !n.is_empty()), None);
 }
