@@ -4,6 +4,7 @@ mod annotations;
 mod autoanalyze;
 mod autoanalyze_strip;
 mod basics;
+mod dup;
 mod export;
 mod fix_rn;
 mod functions_table;

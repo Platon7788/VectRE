@@ -80,6 +80,17 @@ impl ViewState {
         self.status = None;
     }
 
+    /// DUP-1: вкладка образца с этим SHA-256 — одна на приложение
+    /// (вкладка проекта или без проекта). Нулевой хеш (запись проекта без
+    /// хеша, тестовые вкладки) неизвестен и ни с чем не совпадает.
+    #[must_use]
+    pub fn tab_of_sample(&self, sha256: &[u8; 32]) -> Option<u64> {
+        if *sha256 == [0u8; 32] {
+            return None;
+        }
+        self.images.iter().find(|img| img.sha256 == *sha256).map(|img| img.image_id)
+    }
+
     /// Close project: drop its path and tabs; scratch tabs stay.
     pub fn close_project(&mut self) {
         self.project_path = None;

@@ -468,6 +468,9 @@ pub enum Msg {
     },
     AddedImage {
         image: ImageTab,
+        /// DUP-1: образец с тем же хешем уже был в проекте — `image` — его
+        /// прежняя запись, новой нет.
+        existed: bool,
     },
     RemovedImage {
         image_id: u64,

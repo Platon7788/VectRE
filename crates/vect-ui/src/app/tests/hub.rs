@@ -139,7 +139,9 @@ fn re_dropping_an_open_file_does_not_hash_it_again() {
     assert_eq!(app.view.current_tab(), Some(a), "its tab is selected");
     assert_eq!(app.view.images().len(), 2);
     assert!(app.checksum_warning.is_none(), "the fresh digest proves the file: no re-read");
-    assert!(app.toasts.is_empty(), "…so no «could not read» warning either");
+    // …so no «could not read» warning either — only DUP-1's «already open».
+    let open = app.locale().t(Key::SampleOpenLoose).replace("{name}", "no-such-a.exe");
+    assert_eq!(app.toasts.texts(), vec![open.as_str()]);
 }
 
 /// Two real samples, opened one after the other without a project, both

@@ -1,5 +1,7 @@
 //! APPDIR: где лежат файлы — раздел «Где лежат файлы» в Настройки → Проекты,
-//! тосты переезда каталога приложения и первого хранилища образца.
+//! тосты переезда каталога приложения и первого хранилища образца; DUP-1 —
+//! где образец уже открыт (одна вкладка на образец) и выбор «без проекта →
+//! в проект».
 //! Продолжение таблицы `keys.rs` через `edit_keys!`: тот же формат
 //! `Имя => ("ru", "en")`.
 
@@ -48,6 +50,38 @@ macro_rules! place_keys {
         "The artifacts directory moved along: {from} → {to}",
     ),
     AppDirMoveFailed => ("Не перенесено, осталось на месте: {err}", "Not moved, left in place: {err}"),
+    SampleOpenInProject => (
+        "«{name}» уже открыт в проекте {project} — выбрана его вкладка",
+        "«{name}» is already open in project {project} — its tab is selected",
+    ),
+    SampleOpenLoose => (
+        "«{name}» уже открыт без проекта — выбрана его вкладка",
+        "«{name}» is already open without a project — its tab is selected",
+    ),
+    SampleInProjectHint => (
+        "«{name}» есть в открытом проекте {project}, а открыт без проекта: его имена и комментарии пойдут {where}, не в проект. Работать в проекте — откройте образец из хаба проектов.",
+        "«{name}» is in the open project {project} but opened without it: its names and comments go {where}, not into the project. To work in the project, open the sample from the project hub.",
+    ),
+    LooseWhereStore => ("в {store}", "to {store}"),
+    LooseWhereSession => (
+        "только в эту сессию (каталог образцов не задан)",
+        "into this session only (no samples folder is set)",
+    ),
+    LooseToProjectTitle => ("Образец уже открыт без проекта", "Sample already open without a project"),
+    LooseToProjectBody => (
+        "«{name}» уже открыт вкладкой без проекта. Открыть его в проекте {project}? Вкладка без проекта закроется; её имена и комментарии остаются {where} и в проект не переносятся.",
+        "«{name}» is already open in a tab without a project. Open it in project {project}? The tab without a project closes; its names and comments stay {where} and are not carried into the project.",
+    ),
+    LooseToProjectOpen => ("Открыть в проекте", "Open in the project"),
+    LooseToProjectKeep => ("Оставить без проекта", "Keep without a project"),
+    LooseClosedForProject => (
+        "Вкладка «{name}» без проекта закрыта; её имена и комментарии остаются {where}",
+        "The tab «{name}» without a project is closed; its names and comments stay {where}",
+    ),
+    SampleAlreadyInProject => (
+        "«{name}» уже есть в проекте (образец #{id}) — второй раз не добавлен",
+        "«{name}» is already in the project (sample #{id}) — not added a second time",
+    ),
             $($($more)*)?
         }
     };

@@ -116,8 +116,7 @@ impl App {
                 self.project_watcher = None;
                 self.spawn_project_watcher(path.clone());
                 self.project_modal.forget_peeks();
-                self.project_modal
-                    .set_peek(path.clone(), project_hub::SamplesPeek::Ready(images.clone()));
+                self.project_modal.set_peek(path.clone(), project_hub::SamplesPeek::Ready(images));
                 // Catalog lives in the hub / `.vectre`; workspace tabs are opt-in.
                 self.view.set_project(path, Vec::new());
                 for ((id, rva), name) in overlay {
@@ -137,11 +136,10 @@ impl App {
                 self.checksum_warning = None;
                 self.sample_offer = None;
                 self.hold_functions_load = false;
-                if let Some(id) = self.pending_hub_sample.take()
-                    && let Some(img) = images.into_iter().find(|img| img.image_id == id)
-                {
-                    self.view.push_image_ex(img, true);
-                    self.activate_sample(id);
+                // DUP-1: тем же путём, что выбор в хабе, — образец, уже
+                // открытый вкладкой без проекта, не получает второй.
+                if let Some(id) = self.pending_hub_sample.take() {
+                    self.open_project_sample(id);
                 }
                 // MCP-1: кто поставил имена и комментарии проекта.
                 self.agent.owners.clear();
@@ -209,29 +207,22 @@ impl App {
                 self.toasts.push_warn(loc.t(Key::SeedsUnreadable).replace("{err}", &err));
             }
             Msg::OpenedScratch { image } => {
-                self.analysis.finish();
-                let id = image.image_id;
-                let path = image.path.clone();
-                let digest = image.sha256;
-                let already_open = self.tab_open(id);
-                // Открыт без проекта — в хабе он среди свободных семплов.
-                self.project_modal.note_scratch(&image);
-                // Adds a tab: the samples already open keep their analysis.
-                self.view.add_scratch(image);
-                self.invalidate_search();
-                if already_open {
-                    // Тот же файл брошен второй раз: его вкладка выбрана;
-                    // проба и предложение анализа — только если он ещё заперт.
-                    self.activate_sample_with(id, Some(digest));
-                } else {
-                    // SCR-1: знания образца без проекта — из его хранилища.
-                    self.restore_sample_store(id);
-                    self.kick_sample_probe(id, path);
-                }
+                // DUP-1: образец уже открыт — его вкладка (`one_tab`).
+                let _ = self.opened_scratch(image, false);
             }
-            Msg::AddedImage { image } => {
+            Msg::AddedImage { image, existed } => {
                 self.analysis.finish();
                 self.error = None;
+                if existed {
+                    // DUP-1: образец с тем же хешем уже записан в проекте —
+                    // вторая запись не заводится.
+                    let loc = self.locale();
+                    self.toasts.push_info(
+                        loc.t(Key::SampleAlreadyInProject)
+                            .replace("{name}", &image.name)
+                            .replace("{id}", &image.image_id.to_string()),
+                    );
+                }
                 tracing::info!(
                     image_id = image.image_id,
                     name = %image.name,

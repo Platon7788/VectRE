@@ -111,7 +111,7 @@ fn a_moved_sample_keeps_its_names_comments_and_seeds() {
 
     let mut worker = Worker::spawn(|| {});
     worker.send(Job::AddImage { project: a.clone(), path: img.clone() });
-    let Some(Msg::AddedImage { image }) = recv_reply(&worker) else {
+    let Some(Msg::AddedImage { image, .. }) = recv_reply(&worker) else {
         panic!("AddImage");
     };
     let id = image.image_id;
@@ -309,7 +309,7 @@ fn a_pe_saved_as_bin_is_added_to_a_project_and_opens() {
 
     let worker = Worker::spawn(|| {});
     worker.send(Job::AddImage { project: project.clone(), path: bin.clone() });
-    let Some(Msg::AddedImage { image }) = recv_reply(&worker) else { panic!("AddImage .bin") };
+    let Some(Msg::AddedImage { image, .. }) = recv_reply(&worker) else { panic!("AddImage .bin") };
     assert_eq!(image.kind, vect_project::ImageKind::Pe);
     worker.send(Job::LoadFunctions {
         image_id: image.image_id,
@@ -335,5 +335,42 @@ fn a_pe_saved_as_bin_is_added_to_a_project_and_opens() {
         assert!(!err.to_ascii_lowercase().contains("extension"), "{err}");
     }
     drop(worker);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// DUP-1: тот же образец (тот же хеш, другой путь — копия) второй раз в
+/// проект не записывается: ответ — прежняя запись, `existed`.
+#[test]
+fn adding_a_sample_already_in_the_project_keeps_one_record() {
+    let dir = std::env::temp_dir().join(format!("vect-ui-dup-add-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let project = dir.join("p.vectre");
+    let _ = std::fs::remove_file(&project);
+    let one = dir.join("one.dmp");
+    let copy = dir.join("copy.dmp");
+    for p in [&one, &copy] {
+        std::fs::write(p, b"MDMP\0\0dup").expect("sample");
+    }
+    drop(Project::create(&project).expect("project"));
+
+    let worker = Worker::spawn(|| {});
+    worker.send(Job::AddImage { project: project.clone(), path: one.clone() });
+    let Some(Msg::AddedImage { image: first, existed: false }) = recv_reply(&worker) else {
+        panic!("first add");
+    };
+    worker.send(Job::AddImage { project: project.clone(), path: copy.clone() });
+    let Some(Msg::AddedImage { image: again, existed: true }) = recv_reply(&worker) else {
+        panic!("the copy is the same sample");
+    };
+    assert_eq!(again.image_id, first.image_id);
+    assert_eq!(again.path, first.path, "the record is the first one");
+    // Список — у писателя (он держит проект открытым).
+    worker.send(Job::PeekProjectImages { project: project.clone() });
+    let Some(Msg::ProjectImages { result: Ok(records), .. }) =
+        recv_until(&worker, |m| matches!(m, Msg::ProjectImages { .. }))
+    else {
+        panic!("the sample list");
+    };
+    assert_eq!(records.len(), 1, "one record per sample");
     let _ = std::fs::remove_dir_all(&dir);
 }
