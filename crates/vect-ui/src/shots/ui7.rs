@@ -32,8 +32,7 @@ impl Stage {
 
     /// Нарисованный прямоугольник окна Hex.
     fn hex_rect(&self) -> Option<egui::Rect> {
-        let layer = egui::Id::new(("egui-window", HEX));
-        self.ctx.memory(|m| m.area_rect(layer))
+        egui_window::WindowPanel::drawn_rect(&self.ctx, HEX)
     }
 
     /// Открыть Hex, перетащить за заголовок на [`MOVE`]; итог — новое
