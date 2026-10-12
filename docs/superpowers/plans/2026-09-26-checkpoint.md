@@ -5034,3 +5034,76 @@ gui_mirror_test` (release) — PASS, 5 тестов, 762 с. Параллель�
 **Ресурсы.** `TMP`/`TEMP` — `target/tmp`. Просьбы egui-custom-mods —
 раздел «UI-7» (3) в `../egui-custom-mods/docs/VECTRE-FEEDBACK.md` (не
 закоммичено — файл там уже был изменён до пачки).
+
+## FIX-RN — переименования и «Сохранить» (сделано 2026-10-12, ветка `stage-fix-rn`, не влита)
+
+**Жалоба.** Владелец: «не работает сохранение и запись переименований
+функций — отвергаются всегда». Во всех 12 проектах владельца `overlay` и
+`rename` в журнале — 0; в OrionTown — 36 комментариев агента
+`codex-mcp-client`. Журнал агента (`Revr/docs/oriontown-analysis/README.md`):
+`rename` → «is not a function» на адрес, который `function` / `decompile` /
+`disasm` разбирают; `set_comment` → ok, но `comments` пусто, повтор с
+`expect` → `conflict`.
+
+**Воспроизведение на копии** (`target/tmp/fix-rn/OrionTown.vectre` + дамп
+`D:\Dll_DUMP\OrionTown\L2.exe_dump_11-10-2026_15_41_45\Engine.dll`, образ 46,
+база `0x78DE0000`, GUI-хост в харнессе): `function 0x79317224` → «1 blocks,
+sub_79317224»; `rename` → «0x79317224 is not a function in …». Причина 1:
+`function` строит CFG от любого адреса кода, `rename` (`check_target`,
+`Target::Function`) — только по списку обхода; переходник импорта, на
+который указывает лишь vtable, обход не находит. Причина 2: знания вкладки
+(`comments`, `names`) GUI-хост публиковал внутри `publish_agent_context`
+после раннего выхода по ключу контекста, а версии комментариев и владельцев
+в ключе нет (тест `agent_readback_test` без правки — «0 comments»).
+Гипотеза «режим имён short ломает `expect`» не подтвердилась: строка
+Функций хранит сырое имя, `shown_function_name` от режима не зависит, MCP
+отдаёт сырое имя и `demangled` рядом; на копии WalhallaAge (`names =
+short`) 40 функций × `expect` = имя → ok. Сделано и обобщение: `expect` в
+форме демангла текущего имени принимается.
+
+**После правок на той же копии:** `function` → `found: false`; `rename` →
+отказ «… is not a function start …: discovery did not find a function here
+(call `make_function` with 0x79317224 first, then `rename`)»;
+`make_function` → ok; `rename` → ok; `names` → 1 имя
+`UObject_QueryInterface_ImportThunk [agent:…]`; `comments` → 36, новый текст
+читается сразу; повтор с `expect` = прочитанное → ok. На диске копии:
+`names` = `{(46, 0x537224): UObject_QueryInterface_ImportThunk}`, комментарий
+обновлён. Оригиналы владельца не открывались на запись.
+
+**Человек.** Все пути, где правка имени пропадала молча или с неверной
+причиной, — тосты с причиной и путём (`i18n/keys_edits.rs`): F2 без
+функции / пока строится список; имя функции, ушедшей из списка; `N` на метке
+(называет функцию: переименовать её или P, затем N) и вне функций; при
+частичном списке `N` раньше говорил «метки не переименовываются» даже на
+начале функции. Пустое имя в диалоге — снять своё имя (было — молча
+ничего). «Имя действует до закрытия» — только когда нет ни проекта, ни
+хранилища образца (SCR-1), и так и сказано.
+
+**«Сохранить».** `function_index_job` возвращает задание или причину
+(`IndexBlock`): нет проекта, вкладка без проекта рядом с проектом (было —
+молча), список строится, seed'ы не прочитаны, нет отпечатка анализа этой
+сессии (было — молча); без вкладки — тоже тост. Успех — «Сохранено в
+«проект»: индекс функций «файл» — N функций; имена и комментарии пишутся
+сразу, по каждой правке».
+
+**Проверки.** `cargo xtask check` (чистый `target`, egui-custom-mods
+`a326d80`): fmt, clippy, clippy-shipped, tests (187 целей: 2 476 прошло,
+0 упало, 33 игнор.), doctests, deny — PASS; doc и doc-private упали в
+этом прогоне только на незакоммиченной правке `../useful-lib/prof-core`
+(`capture/memory.rs:2262` — `duplicate definitions with name
+time_of_event`, чужая WIP RV-F4), повторены отдельно после её починки с
+`RUSTDOCFLAGS=-Dwarnings` — PASS. Предыдущий прогон упал на той же WIP
+другой ошибкой (`CallsiteMem::merge`, `project_test` пересобирал `vectre`).
+Ворота `cargo xtask gates gui_mirror_test mirror_test` — PASS (11 + 5,
+mirror 817 с, gui_mirror 582 с; предупреждение — `../remu64` с 2
+незакоммиченными правками, не наши). Одна вспышка под нагрузкой машины:
+`agent_readback_test` `h.shutdown()` не уложился в 5 с, пока слот
+переобходил после `make_function` (тот же порядок, что у
+`agent_write_test`; 3 из 3 повторов и прогон xtask — PASS).
+
+**Адаптация к egui-custom-mods.** `7973e38` (layout_changed, fit_restored,
+drawn_rect) и `886a438` (слоты закладок — умолчание крейта) приняты
+отдельными коммитами; `deca040`, `45fed27`, `dd9afa4`, `ccb1671`,
+`e855fff`, `826839a` сборку не ломали — замена своего кода их API
+вынесена в ADOPT-1 (план, «FIX-RN — сделано»).
+
