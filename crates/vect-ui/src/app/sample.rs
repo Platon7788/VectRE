@@ -230,8 +230,10 @@ impl App {
             };
             match self.project_modal.peek(&project) {
                 Some(project_hub::SamplesPeek::Ready(images)) => {
-                    match images.iter().find(|img| img.image_id == image_id) {
-                        Some(tab) => self.view.push_image_ex(tab.clone(), true),
+                    match images.iter().find(|img| img.image_id == image_id).cloned() {
+                        // DUP-1: образец уже открыт другой вкладкой — она.
+                        Some(tab) if !self.admit_project_tab(&tab) => return,
+                        Some(tab) => self.view.push_image_ex(tab, true),
                         None => {
                             tracing::warn!(image_id, "hub sample missing from .vectre");
                             return;

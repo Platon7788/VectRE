@@ -232,6 +232,23 @@ impl App {
                     (ConfirmKind::PauseAutoanalyze { image_id }, ConfirmChoice::Confirm) => {
                         self.confirm_pause(image_id);
                     }
+                    (
+                        ConfirmKind::LooseToProject {
+                            loose_id,
+                            project_image_id,
+                            project,
+                            store,
+                            ..
+                        },
+                        ConfirmChoice::Confirm,
+                    ) => {
+                        self.loose_to_project(
+                            loose_id,
+                            project_image_id,
+                            &project,
+                            store.as_deref(),
+                        );
+                    }
                     _ => {}
                 }
             }

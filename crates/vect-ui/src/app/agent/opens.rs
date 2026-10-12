@@ -59,14 +59,17 @@ impl App {
     pub(in crate::app) fn on_agent_reply(&mut self, tag: u64, msg: Msg) {
         match msg {
             Msg::OpenedScratch { image } => {
-                let id = image.image_id;
+                // DUP-1: образец уже открыт (вкладка проекта, копия под
+                // другим путём) — агенту id той вкладки, второй нет.
+                let id = self.opened_scratch(image, true);
                 if let Some(req) = self.agent.opening.remove(&tag) {
                     // Анализ — без предложения: агент на него не ответит.
                     self.analysis_unlocked.insert(id);
                     self.agent.unlock.insert(id);
                     self.agent.waiting.push((id, req));
                 }
-                self.handle_msg(Msg::OpenedScratch { image });
+                // Предложение анализа, поставленное пробой новой вкладки,
+                // снимает `resolve_agent_opens` по `unlock`.
             }
             Msg::OpenFailed { err } => {
                 // Ошибка агента — ему, не тостом пользователю (спек MG §15).

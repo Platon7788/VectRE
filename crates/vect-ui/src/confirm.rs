@@ -39,6 +39,18 @@ pub enum ConfirmKind {
     CloseTabs { image_ids: Vec<u64>, dirty: usize },
     /// «Пауза» на панели инструментов, пока автоанализ образца идёт.
     PauseAutoanalyze { image_id: u64 },
+    /// DUP-1: образец `project_image_id` проекта `project` уже открыт
+    /// вкладкой без проекта `loose_id`. «Открыть в проекте» закрывает её и
+    /// открывает вкладку проекта; Отмена (кнопка «Оставить без проекта»,
+    /// ×, Esc) оставляет как есть. `store` — файл образца, где остаются
+    /// знания вкладки без проекта (`None` — только в сессии).
+    LooseToProject {
+        loose_id: u64,
+        project_image_id: u64,
+        name: String,
+        project: String,
+        store: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +114,18 @@ pub fn show(
         ConfirmKind::PauseAutoanalyze { .. } => {
             (locale.t(Key::PauseConfirmTitle), locale.t(Key::PauseConfirmBody).to_owned())
         }
+        ConfirmKind::LooseToProject { name, project, store, .. } => {
+            let body = locale
+                .t(Key::LooseToProjectBody)
+                .replace("{name}", name)
+                .replace("{project}", project)
+                .replace("{where}", &loose_place(locale, store.as_deref()));
+            (locale.t(Key::LooseToProjectTitle), body)
+        }
+    };
+    let cancel = match &kind {
+        ConfirmKind::LooseToProject { .. } => Key::LooseToProjectKeep,
+        _ => Key::ConfirmCancel,
     };
 
     // Значение замыкания — «Не сохранять» нажата: она `.plain()`, крейт сам
@@ -125,8 +149,7 @@ pub fn show(
             m.footer(
                 ui,
                 |ui, s| {
-                    let _ =
-                        s.button(ui, locale.t(Key::ConfirmCancel), ButtonKind::Default).cancel();
+                    let _ = s.button(ui, locale.t(cancel), ButtonKind::Default).cancel();
                 },
                 |ui, s| match &kind {
                     ConfirmKind::ExitApp => {
@@ -142,6 +165,13 @@ pub fn show(
                     ConfirmKind::PauseAutoanalyze { .. } => {
                         let _ =
                             s.button(ui, locale.t(Key::ConfirmYes), ButtonKind::Primary).primary();
+                    }
+                    ConfirmKind::LooseToProject { .. } => {
+                        // Закрывает вкладку — только явным кликом (Danger:
+                        // фокус и Enter — у «Оставить без проекта»).
+                        let _ = s
+                            .button(ui, locale.t(Key::LooseToProjectOpen), ButtonKind::Danger)
+                            .primary();
                     }
                     ConfirmKind::CloseTabDirty { .. } | ConfirmKind::CloseTabs { .. } => {
                         // Правая сторона футера кладёт справа налево:
@@ -171,6 +201,14 @@ pub fn show(
         state.close();
     }
     chosen
+}
+
+/// Где остаются знания вкладки без проекта: файл образца или сессия.
+pub(crate) fn loose_place(locale: Locale, store: Option<&str>) -> String {
+    match store {
+        Some(store) => locale.t(Key::LooseWhereStore).replace("{store}", store),
+        None => locale.t(Key::LooseWhereSession).to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -401,13 +439,20 @@ mod tests {
         assert!(!s.open);
     }
 
-    const ALL_KINDS: [ConfirmKind; 6] = [
+    const ALL_KINDS: [ConfirmKind; 7] = [
         ConfirmKind::ExitApp,
         ConfirmKind::CloseTab { image_id: 3 },
         ConfirmKind::CloseTabDirty { image_id: 3 },
         ConfirmKind::PauseAutoanalyze { image_id: 3 },
         ConfirmKind::CloseTabs { image_ids: Vec::new(), dirty: 0 },
         ConfirmKind::CloseTabs { image_ids: Vec::new(), dirty: 1 },
+        ConfirmKind::LooseToProject {
+            loose_id: 3,
+            project_image_id: 4,
+            name: String::new(),
+            project: String::new(),
+            store: None,
+        },
     ];
 
     /// UIFIX-1: a decision is never taken — nor lost — by a click outside
@@ -448,6 +493,44 @@ mod tests {
             assert_eq!(click(&ctx, &mut s, cross, 2.0), None, "{kind:?}: × decides nothing");
             assert!(!s.open && s.kind.is_none(), "{kind:?}: × closes");
         }
+    }
+
+    /// DUP-1: «Образец уже открыт без проекта» — где останутся знания,
+    /// «Оставить без проекта» вместо «Отмены»; Enter не закрывает вкладку
+    /// (Danger), только клик по «Открыть в проекте».
+    #[test]
+    fn the_loose_to_project_choice_names_the_store_and_needs_a_click() {
+        let kind = ConfirmKind::LooseToProject {
+            loose_id: 3,
+            project_image_id: 4,
+            name: "p.exe".into(),
+            project: "D:\\w\\a.vectre".into(),
+            store: Some("D:\\art\\samples\\5a\\5a5a.vectre".into()),
+        };
+        let ctx = ctx();
+        let mut s = ConfirmState::default();
+        s.open(kind.clone());
+        let _ = frame(&ctx, &mut s, vec![], 0.0);
+        let (_, shapes) = frame(&ctx, &mut s, vec![], 1.0);
+        let painted = texts(&shapes).join(" ");
+        for want in [
+            Locale::Ru.t(Key::LooseToProjectTitle),
+            Locale::Ru.t(Key::LooseToProjectKeep),
+            Locale::Ru.t(Key::LooseToProjectOpen),
+            "5a5a.vectre",
+        ] {
+            assert!(painted.contains(want), "{want:?} painted: {painted}");
+        }
+        let (chosen, _) = frame(&ctx, &mut s, vec![key(egui::Key::Enter)], 2.0);
+        assert!(chosen.is_none(), "Enter keeps the loose tab");
+        if !s.open {
+            s.open(kind.clone());
+            let _ = frame(&ctx, &mut s, vec![], 3.0);
+        }
+        let (_, shapes) = frame(&ctx, &mut s, vec![], 4.0);
+        let open = centre_of(&shapes, Locale::Ru.t(Key::LooseToProjectOpen));
+        assert_eq!(click(&ctx, &mut s, open, 5.0), Some((kind, ConfirmChoice::Confirm)));
+        assert!(!s.open);
     }
 
     #[test]

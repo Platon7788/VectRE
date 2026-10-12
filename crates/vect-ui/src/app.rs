@@ -774,6 +774,7 @@ mod listing_xrefs;
 mod memory;
 mod messages;
 mod notices;
+mod one_tab;
 mod panes;
 mod places;
 mod project_io;

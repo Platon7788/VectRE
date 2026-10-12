@@ -1,0 +1,174 @@
+//! DUP-1: один образец (SHA-256) — не больше одной вкладки в приложении.
+//!
+//! Открытие образца, чья вкладка уже есть, — диалог, перетаскивание,
+//! аргументы второго запуска, свободный образец хаба, `open` агента, образец
+//! проекта из хаба — выбирает её и говорит тостом, где он открыт (агенту —
+//! id этой вкладки, без тоста). Вкладка без проекта и образец проекта с тем
+//! же хешем — выбор пользователя ([`ConfirmKind::LooseToProject`]): переноса
+//! знаний из файла образца в проект нет до SCR-2, поэтому ничего не
+//! сливается и не закрывается молча.
+//!
+//! Тождество образца — хеш вкладки ([`crate::view::ViewState::tab_of_sample`]),
+//! не id и не путь: id вкладки без проекта — от хеша, id образа проекта —
+//! номер записи `.vectre`, путь — у копии другой. MP-1..3 (несколько
+//! проектов сразу) наследует проверку по всем вкладкам как есть; меняется
+//! только место вкладки ([`App::sample_place_label`]): проект вкладки станет
+//! её собственным, а не `view.project_path()`.
+
+use super::App;
+use crate::confirm::{ConfirmKind, loose_place};
+use crate::i18n::Key;
+use crate::project_hub;
+use crate::view::{ImageTab, is_scratch};
+
+impl App {
+    /// Другая вкладка того же образца, что `image` (не сама `image`).
+    pub(super) fn other_tab_of(&self, image: &ImageTab) -> Option<u64> {
+        self.view.tab_of_sample(&image.sha256).filter(|&id| id != image.image_id)
+    }
+
+    /// Проект вкладки образца — для текстов (путь `.vectre`).
+    pub(super) fn sample_place_label(&self, _image_id: u64) -> String {
+        self.view.project_path().map(|p| p.display().to_string()).unwrap_or_default()
+    }
+
+    /// Тост «уже открыт …» про вкладку `id`.
+    fn note_already_open(&mut self, id: u64) {
+        let Some(name) =
+            self.view.images().iter().find(|i| i.image_id == id).map(|i| i.name.clone())
+        else {
+            return;
+        };
+        let loc = self.locale();
+        let text = if is_scratch(id) {
+            loc.t(Key::SampleOpenLoose).replace("{name}", &name)
+        } else {
+            loc.t(Key::SampleOpenInProject)
+                .replace("{name}", &name)
+                .replace("{project}", &self.sample_place_label(id))
+        };
+        self.toasts.push_info(text);
+    }
+
+    /// `Msg::OpenedScratch`: воркер открыл файл без проекта (`by_agent` —
+    /// по `open` агента: ему отвечает вызывающий, тостов нет).
+    ///
+    /// Образец уже открыт другой вкладкой (вкладка проекта, копия файла
+    /// под другим путём) — выбрана она, вкладка без проекта не заводится.
+    /// Ответ — вкладка, которой стал образец.
+    pub(in crate::app) fn opened_scratch(&mut self, image: ImageTab, by_agent: bool) -> u64 {
+        self.analysis.finish();
+        if let Some(held) = self.other_tab_of(&image) {
+            if by_agent {
+                return held;
+            }
+            tracing::info!(held, path = %image.path.display(), "sample already open — tab selected");
+            self.note_already_open(held);
+            self.activate_sample(held);
+            return held;
+        }
+        let id = image.image_id;
+        let path = image.path.clone();
+        let digest = image.sha256;
+        let already_open = self.tab_open(id);
+        if !by_agent && !already_open {
+            self.hint_sample_in_project(&image);
+        }
+        // Открыт без проекта — в хабе он среди свободных семплов.
+        self.project_modal.note_scratch(&image);
+        // Adds a tab: the samples already open keep their analysis.
+        self.view.add_scratch(image);
+        self.invalidate_search();
+        if already_open {
+            // Тот же файл брошен второй раз: его вкладка выбрана;
+            // проба и предложение анализа — только если он ещё заперт.
+            if !by_agent {
+                self.note_already_open(id);
+            }
+            self.activate_sample_with(id, Some(digest));
+        } else {
+            // SCR-1: знания образца без проекта — из его хранилища.
+            self.restore_sample_store(id);
+            self.kick_sample_probe(id, path);
+        }
+        id
+    }
+
+    /// Образец без проекта, который есть в открытом проекте (вкладки
+    /// проекта нет): одна вкладка — правило соблюдено, но правки пойдут в
+    /// файл образца, не в проект, — сказать, где они и как работать в проекте.
+    fn hint_sample_in_project(&mut self, image: &ImageTab) {
+        let Some(project) = self.view.project_path() else {
+            return;
+        };
+        let Some(project_hub::SamplesPeek::Ready(list)) = self.project_modal.peek(project) else {
+            return;
+        };
+        if image.sha256 == [0u8; 32] || !list.iter().any(|r| r.sha256 == image.sha256) {
+            return;
+        }
+        let store = vect_project::samples::store_path;
+        let store = self.sample_store_dir().map(|d| store(&d, &image.sha256).display().to_string());
+        let loc = self.locale();
+        let text = loc
+            .t(Key::SampleInProjectHint)
+            .replace("{name}", &image.name)
+            .replace("{project}", &self.sample_place_label(0))
+            .replace("{where}", &loose_place(loc, store.as_deref()));
+        self.toasts.push_info(text);
+    }
+
+    /// Можно ли открыть вкладку образца проекта `tab`. Нет — образец уже
+    /// открыт: вкладкой проекта (выбрана она, тост) или без проекта
+    /// (выбрана она и задан вопрос [`ConfirmKind::LooseToProject`]).
+    pub(super) fn admit_project_tab(&mut self, tab: &ImageTab) -> bool {
+        let Some(held) = self.other_tab_of(tab) else {
+            return true;
+        };
+        if !is_scratch(held) {
+            // Две записи одного образца в проекте (старый проект, `vectre
+            // add` дважды) — одна вкладка.
+            self.note_already_open(held);
+            self.activate_sample(held);
+            return false;
+        }
+        self.activate_sample(held);
+        self.confirm.open(ConfirmKind::LooseToProject {
+            loose_id: held,
+            project_image_id: tab.image_id,
+            name: tab.name.clone(),
+            project: self.sample_place_label(tab.image_id),
+            store: self.sample_store_path(held).map(|p| p.display().to_string()),
+        });
+        false
+    }
+
+    /// «Открыть в проекте»: вкладка без проекта закрывается (её записи уже
+    /// у писателя и дойдут — ответ писателя разбирается и после закрытия,
+    /// черновики листинга сохраняются), открывается вкладка проекта.
+    /// Проект сменился, пока вопрос был открыт, — ничего не делается.
+    pub(super) fn loose_to_project(
+        &mut self,
+        loose_id: u64,
+        project_image_id: u64,
+        project: &str,
+        store: Option<&str>,
+    ) {
+        if self.sample_place_label(project_image_id) != project {
+            tracing::warn!(project, "project changed under the loose-to-project choice — kept");
+            return;
+        }
+        let name =
+            self.view.images().iter().find(|i| i.image_id == loose_id).map(|i| i.name.clone());
+        if let Some(name) = name {
+            self.close_sample_tab(loose_id);
+            let loc = self.locale();
+            let text = loc
+                .t(Key::LooseClosedForProject)
+                .replace("{name}", &name)
+                .replace("{where}", &loose_place(loc, store));
+            self.toasts.push_info(text);
+        }
+        self.open_project_sample(project_image_id);
+    }
+}

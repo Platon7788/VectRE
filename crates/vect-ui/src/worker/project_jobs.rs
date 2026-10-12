@@ -334,15 +334,23 @@ fn move_image(session: &mut Session, from: &Path, image_id: u64, to: &Path) -> R
 
 /// Добавить образ в проект: хеш — на этом (рабочем) потоке, без открытого
 /// проекта; в писателя уходит только короткая запись.
+///
+/// DUP-1: образец с тем же хешем уже записан в проекте — второй записи нет,
+/// ответ — прежняя (`true`): две записи одного образца дали бы две вкладки
+/// и два набора имён одного файла.
 pub(super) fn add_image_to_project(
     io: &ProjectSink,
     project_path: &Path,
     image_path: &Path,
-) -> Result<ImageTab, String> {
+) -> Result<(ImageTab, bool), String> {
     let prepared = vect_project::prepare_image(image_path, None).map_err(|e| e.to_string())?;
-    let (id, records) = io.write(project_path, move |project| {
+    let (id, existed, records) = io.write(project_path, move |project| {
+        let records = project.images()?;
+        if let Some(r) = records.iter().find(|r| r.sha256 == prepared.sha256()) {
+            return Ok((r.id, true, records));
+        }
         let id = project.add_prepared(&prepared)?;
-        Ok((id, project.images()?))
+        Ok((id, false, project.images()?))
     })?;
     let rec = records
         .iter()
@@ -350,11 +358,12 @@ pub(super) fn add_image_to_project(
         .ok_or_else(|| format!("image {id} missing after add"))?;
     tracing::info!(
         image_id = id,
+        existed,
         path = %rec.path.display(),
         kind = rec.kind.as_str(),
         "sample added to project (metadata only; analysis locked)"
     );
-    Ok(ImageTab::from_path_with_hash(id, &rec.path, rec.kind, rec.sha256))
+    Ok((ImageTab::from_path_with_hash(id, &rec.path, rec.kind, rec.sha256), existed))
 }
 
 /// Только magic (до 4 байт). Не `std::fs::read` всего файла.

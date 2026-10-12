@@ -57,7 +57,7 @@ pub(super) fn handle_job(
                 path.display().to_string(),
             );
             match add_image_to_project(project, &project_path, &path) {
-                Ok(image) => Msg::AddedImage { image },
+                Ok((image, existed)) => Msg::AddedImage { image, existed },
                 Err(err) => Msg::OpenFailed { err },
             }
         }

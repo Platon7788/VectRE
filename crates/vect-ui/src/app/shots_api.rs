@@ -195,6 +195,21 @@ impl App {
         self.toasts = crate::toast::ToastState::default();
     }
 
+    /// DUP-1: открыть файл без проекта, как «Файл → Открыть».
+    pub(crate) fn shots_open_loose(&mut self, path: PathBuf) {
+        self.queue_open(path);
+    }
+
+    /// Сколько тостов на экране.
+    pub(crate) fn shots_toast_count(&self) -> usize {
+        self.toasts.texts().len()
+    }
+
+    /// Сколько вкладок образцов.
+    pub(crate) fn shots_tab_count(&self) -> usize {
+        self.view.images().len()
+    }
+
     /// Закрыть модальные окна (подтверждение, хаб, переименование) —
     /// сцена начинает без модалки прошлой.
     pub(crate) fn shots_close_modals(&mut self) {
