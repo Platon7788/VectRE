@@ -16,6 +16,7 @@
 //! загруженные до первой сцены. Чего здесь нет: масштаба экрана — кадр
 //! всегда 1600 × 1000 при `pixels_per_point = 1`.
 
+mod dup;
 mod gpu;
 mod ui4;
 mod ui5;
@@ -87,6 +88,7 @@ fn all_scenes() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
         .chain(ui5::SCENES)
         .chain(ui6::SCENES)
         .chain(ui7::SCENES)
+        .chain(dup::SCENES)
         .chain(std::iter::once(last))
 }
 
@@ -113,8 +115,9 @@ pub fn run(corpus: &Path, out: &Path, only: &[String]) -> Result<(Vec<PathBuf>, 
             }
             stage.reset()?;
             stage.scene(name)?;
-            // Модалку сцены не просили ни одна: открытая — утечка состояния.
-            if let Some(modal) = stage.app.shots_open_modal() {
+            // Модалку сцены просит только сцена вопроса (DUP-1); у прочих
+            // открытая — утечка состояния.
+            if let Some(modal) = stage.app.shots_open_modal().filter(|_| !dup::wants_modal(name)) {
                 bail!("scene {name:?}: the {modal} modal is open");
             }
             let path = out.join(format!("{name}.png"));
@@ -148,6 +151,8 @@ pub struct Stage {
     /// (сцена `typed-data`, F21).
     strings: u64,
     cookie: Option<u64>,
+    /// Каталог образов корпуса (сцены DUP-1 открывают их файлы ещё раз).
+    corpus: PathBuf,
     /// Фигуры последнего кадра — найти, куда щёлкнуть.
     last: Vec<egui::epaint::ClippedShape>,
     /// Текстуры, отпущенные последним кадром: освобождаются перед
@@ -201,6 +206,7 @@ impl Stage {
             calls,
             strings,
             cookie,
+            corpus: corpus.to_path_buf(),
             last: Vec::new(),
             pending_free: Vec::new(),
         };
@@ -428,6 +434,7 @@ impl Stage {
                 .or_else(|| self.scene_ui5(other))
                 .or_else(|| self.scene_ui6(other))
                 .or_else(|| self.scene_ui7(other))
+                .or_else(|| self.scene_dup(other))
             {
                 Some(done) => done,
                 None => bail!("unknown scene {other:?}"),
