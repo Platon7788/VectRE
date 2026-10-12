@@ -55,6 +55,15 @@ impl Document {
         keys.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
+    /// All keys of a section in file order (empty for an absent section) —
+    /// for sections keyed by data, such as `[windows]`.
+    pub fn entries(&self, section: &str) -> impl Iterator<Item = (&str, &Value)> {
+        self.sections
+            .iter()
+            .filter(move |(n, _)| n == section)
+            .flat_map(|(_, keys)| keys.iter().map(|(k, v)| (k.as_str(), v)))
+    }
+
     #[must_use]
     pub fn get_str(&self, section: &str, key: &str) -> Option<&str> {
         match self.get(section, key) {

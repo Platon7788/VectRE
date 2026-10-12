@@ -1,6 +1,7 @@
 //! Typed settings model and its mapping to/from the `.app` [`Document`].
 //! Schema 1: `[meta]` + `[application]` (nav, language, dirs, recent) +
-//! optional `[layout]` (main panel sizes). No `[proxy]`. Additive keys load
+//! optional `[layout]` (main panel sizes), `[mcp]`, `[windows]` (UI-7,
+//! `settings::windows`). No `[proxy]`. Additive keys load
 //! with defaults; keys of dropped sections (`[tiles]` before UI-2) are
 //! ignored on load and not written back.
 
@@ -26,6 +27,8 @@ pub struct Settings {
     pub application: ApplicationSettings,
     pub layout: LayoutSettings,
     pub mcp: McpSettings,
+    /// UI-7 (UIA-2): `[windows]` — геометрия окон уровня программы.
+    pub windows: crate::settings::windows::WindowsSettings,
 }
 
 /// `[application]` — general app preferences.
@@ -466,6 +469,7 @@ impl Settings {
                 no_token: mcp_no_token,
                 token: mcp_token,
             },
+            windows: crate::settings::windows::WindowsSettings::from_document(doc),
         }
     }
 
@@ -536,6 +540,7 @@ impl Settings {
                 doc.set("mcp", "token", Value::Str(self.mcp.token.clone()));
             }
         }
+        self.windows.write(&mut doc);
         doc
     }
 }

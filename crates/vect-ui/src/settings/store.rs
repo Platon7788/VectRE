@@ -190,6 +190,30 @@ mod tests {
         assert_eq!(back.layout, s.layout);
     }
 
+    /// UI-7: `[windows]` переживает запись и чтение файла; файл без неё
+    /// (до UI-7) читается без ошибки с пустой секцией.
+    #[test]
+    fn save_then_load_roundtrips_window_geometry() {
+        let p = temp_path("windows-roundtrip");
+        let mut s = Settings::default();
+        let hex = egui_window::WindowState {
+            pos: Some(egui::pos2(120.0, -16.0)),
+            size: Some(egui::vec2(640.0, 420.0)),
+            collapsed: true,
+            ..Default::default()
+        };
+        assert!(s.windows.remember("hex", hex));
+        save_to(&p, &s).unwrap();
+        let back = load_from(&p);
+        assert_eq!(back, s);
+        assert_eq!(back.windows.get("hex"), Some(hex));
+        std::fs::write(&p, "[meta]\nschema = 1\n[application]\nlanguage = \"en\"\n").unwrap();
+        let old = load_from(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(old.windows, Default::default());
+        assert_eq!(old.application.language, crate::i18n::Locale::En);
+    }
+
     #[test]
     fn save_overwrites_existing() {
         let p = temp_path("overwrite");
