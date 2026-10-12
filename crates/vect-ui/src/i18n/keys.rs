@@ -607,9 +607,10 @@ macro_rules! main_keys {
     ),
     /// Явное сохранение: кнопка в шапке пула и tooltip'ы.
     SaveNow => ("Сохранить сейчас (Ctrl+S)", "Save now (Ctrl+S)"),
-    SaveNoProject =>
-        ("Проект не открыт — сохранять некуда", "No project is open — nothing to save to"),
-    SaveDone => ("Проект сохранён", "Project saved"),
+    SaveNoProject => (
+        "Проект не открыт: индекс функций сохраняется только в проект. Имена и комментарии вкладки без проекта пишутся в хранилище образца сразу, по каждой правке",
+        "No project is open: the function index is saved only to a project. Names and comments of a tab without a project go to the sample store at once, edit by edit",
+    ),
     /// Пере-чтение overlay проекта (rename/comment писал другой процесс).
     ReloadFromDisk =>
         ("Перечитать имена и комментарии (Ctrl+R)", "Reload names and comments (Ctrl+R)"),
@@ -677,8 +678,8 @@ macro_rules! main_keys {
     GraphWheelZoom => ("колесо ↔ zoom", "wheel ↔ zoom"),
     StatusSample => ("образец:", "cur.sample:"),
     StatusRenameSessionOnly => (
-        "Имя действует до закрытия: образ не в проекте",
-        "Name lives until close: the sample is not in a project",
+        "Имя не сохранено: образ не в проекте, а хранилище образца недоступно — имя действует до закрытия вкладки",
+        "Name not saved: the sample is not in a project and its sample store is unavailable — the name lasts until the tab closes",
     ),
     SampleStoreFailed => (
         "Сохранённый анализ образца недоступен — правки только до закрытия: {err}",
@@ -722,10 +723,6 @@ macro_rules! main_keys {
         "Cannot follow: {addr} is not in the listing",
     ),
     /// Статус: `N` на метке блока — имена меток пока не хранятся.
-    StatusRenameLabelUnsupported => (
-        "Метки блоков пока не переименовываются — только функции",
-        "Block labels cannot be renamed yet — only functions",
-    ),
     /// Toast: комментарий не сохранён в `.vectre`. Подстрочный `{err}` —
     /// причина от redb / файловой системы.
     CommentNotSaved => (

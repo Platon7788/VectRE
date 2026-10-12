@@ -204,13 +204,21 @@ impl App {
     /// сменилось (спек MG §7).
     pub(super) fn publish_agent_context(&mut self) {
         let key = self.agent_ctx_key();
+        let Some(bridge) = self.agent.hosting.as_ref().map(|h| Arc::clone(&h.bridge)) else {
+            return;
+        };
+        // MCP-2: знания вкладок проекта с происхождением (`comments`,
+        // `names`) — по своему ключу (версии имён, комментариев, владельцев),
+        // не по ключу контекста: FIX-RN — комментарий агента в ключ контекста
+        // не входит, и `comments` отвечал старым, пока пользователь не
+        // шевельнётся (повтор записи с `expect` по прочитанному — conflict).
+        let in_project: Vec<(u64, u64)> =
+            key.tabs.iter().filter(|t| t.in_project).map(|t| (t.gui_id, t.names_version)).collect();
+        self.publish_knowledge(&bridge, &in_project);
         if self.agent.last_key.as_ref() == Some(&key) {
             return;
         }
         let _prof = prof_core::profile_scope!("app::publish_agent_context", category = "ui");
-        let Some(bridge) = self.agent.hosting.as_ref().map(|h| Arc::clone(&h.bridge)) else {
-            return;
-        };
         // Overlay — только вкладкам проекта и только по смене версии имён.
         for t in key.tabs.iter().filter(|t| t.in_project) {
             if bridge.ctx.overlay_version(t.gui_id) != Some(t.names_version) {
@@ -219,10 +227,6 @@ impl App {
             }
         }
         bridge.ctx.retain_overlays(|id| key.tabs.iter().any(|t| t.gui_id == id && t.in_project));
-        // MCP-2: знания вкладок проекта с происхождением (`comments`, `names`).
-        let in_project: Vec<(u64, u64)> =
-            key.tabs.iter().filter(|t| t.in_project).map(|t| (t.gui_id, t.names_version)).collect();
-        self.publish_knowledge(&bridge, &in_project);
         let tabs = key
             .tabs
             .iter()

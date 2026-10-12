@@ -17,6 +17,57 @@ enum Target {
     Code,
 }
 
+/// FIX-RN: найденная функция, в CFG которой лежит `addr` (сам `addr` —
+/// не начало найденной функции). Кандидаты — несколько ближайших начал не
+/// выше `addr`: функции перемежаются, но не на десятки стартов.
+pub(super) fn containing_function(
+    db: &Database,
+    img: ImageInput,
+    found: &[u64],
+    addr: u64,
+) -> Option<u64> {
+    let below = found.partition_point(|&s| s <= addr);
+    found[..below]
+        .iter()
+        .rev()
+        .take(8)
+        .copied()
+        .find(|&start| cfg(db, img, Function::new(db, start)).block_at(addr).is_some())
+}
+
+/// FIX-RN: почему `addr` — не начало функции, и что делать агенту:
+/// `function` / `disasm` разбирают любой адрес кода, а имя ставится только
+/// найденной функции (`make_function` добавляет её).
+fn not_a_function_start(addr: u64, path: &str, inside: Option<u64>) -> String {
+    let place = match inside {
+        Some(f) => format!("it is inside {f:#x} (rename that function, or "),
+        None => "discovery did not find a function here (".to_owned(),
+    };
+    format!(
+        "{addr:#x} is not a function start in {path}: {place}call `make_function` \
+         with {addr:#x} first, then `rename`)"
+    )
+}
+
+/// FIX-RN: `expect` в форме показа (демангл полный, короткий, голый)
+/// текущего искажённого имени — это и есть текущее имя: сырое.
+fn canonical_expect(want: String, current: &str) -> String {
+    if want == current {
+        return want;
+    }
+    match vect_db::name_forms(current) {
+        Some(f) if [&f.full, &f.short, &f.bare].iter().any(|form| **form == want) => {
+            current.to_owned()
+        }
+        _ => want,
+    }
+}
+
+/// Байт `addr` — в исполняемой секции образа.
+fn executable(db: &Database, img: ImageInput, addr: u64) -> bool {
+    img.parsed(db).sections().iter().any(|s| s.executable && (s.start..s.end).contains(&addr))
+}
+
 impl VectServer {
     /// Записи в проект без открытого проекта — отказ сразу, до проверки
     /// адреса (она может стоить поиска функций большого образа).
@@ -43,21 +94,30 @@ impl VectServer {
         let path = slot.path.clone();
         let refusal = slot
             .with_db(ct, move |db, img| match target {
-                Target::Function => (!listed(db, img, &path).0.contains(&addr))
-                    .then(|| format!("{addr:#x} is not a function in {path}")),
+                Target::Function => {
+                    let found = listed(db, img, &path).0;
+                    if found.binary_search(&addr).is_ok() {
+                        None
+                    } else if !mapped(db, img, addr) {
+                        Some(format!("{addr:#x} is not in {path}"))
+                    } else if !executable(db, img, addr) {
+                        Some(format!("{addr:#x} is not a function in {path}: not executable code"))
+                    } else {
+                        // FIX-RN: `function` / `disasm` разбирают и этот
+                        // адрес — отказ говорит, почему имя не ставится и
+                        // что сделать.
+                        let inside = containing_function(db, img, found, addr);
+                        Some(not_a_function_start(addr, &path, inside))
+                    }
+                }
                 Target::Mapped => {
                     (!mapped(db, img, addr)).then(|| format!("{addr:#x} is not in {path}"))
                 }
                 Target::Code => {
-                    let executable = img
-                        .parsed(db)
-                        .sections()
-                        .iter()
-                        .any(|s| s.executable && (s.start..s.end).contains(&addr));
                     if !mapped(db, img, addr) {
                         Some(format!("{addr:#x} is not in {path}"))
                     } else {
-                        (!executable).then(|| not_code(addr, &path))
+                        (!executable(db, img, addr)).then(|| not_code(addr, &path))
                     }
                 }
             })
@@ -75,9 +135,18 @@ impl VectServer {
         addr: u64,
         want: String,
     ) -> Result<Expect, McpError> {
-        let absent = slot
+        let overlay = self.overlay_of(slot).await?.unwrap_or_default();
+        let (want, absent) = slot
             .with_db(CancellationToken::new(), move |db, img| {
-                vect_db::plain_function_name(db, img, addr)
+                let absent = vect_db::plain_function_name(db, img, addr);
+                // FIX-RN: агент мог прочесть имя в форме демангла
+                // (`demangled` ответов, форма показа `names`) — та же
+                // функция, то же имя: сравнивается сырое, как хранится.
+                let current = vect_db::FoldedNames::new(db, img, &[addr], &overlay)
+                    .name(addr)
+                    .unwrap_or_else(|| absent.clone());
+                let want = canonical_expect(want.clone(), &current);
+                (want, absent)
             })
             .await
             .map_err(read_failed)?;
@@ -114,7 +183,7 @@ impl VectServer {
 
     #[tool(
         name = "rename",
-        description = "Задать overlay-имя функции в открытом `.vectre` (`project_open` заранее). Адрес — найденная функция образа, имя — до 512 байт без управляющих символов. Пустое `name` снимает overlay. Пишется через журнал с твоим именем агента: `undo` в UI вернёт прежнее, `undo_origin` откатит все твои правки. Имя, поставленное человеком, не перезаписывается — ответ с isError `human_owned: …` (оставь комментарий рядом); `expect` — имя, которое ты видел: сейчас другое — isError `conflict: …`.",
+        description = "Задать overlay-имя функции в открытом `.vectre` (`project_open` заранее). Адрес — начало найденной функции (`function` → `found: true`; иначе сначала `make_function`), имя — до 512 байт без управляющих символов. Пустое `name` снимает overlay. Пишется через журнал с твоим именем агента: `undo` в UI вернёт прежнее, `undo_origin` откатит все твои правки. Имя, поставленное человеком, не перезаписывается — ответ с isError `human_owned: …` (оставь комментарий рядом); `expect` — имя, которое ты видел: сейчас другое — isError `conflict: …`.",
         output_schema = schema_for_type::<RenameOut>()
     )]
     async fn rename(
@@ -201,5 +270,22 @@ impl VectServer {
             format!("function {addr:#x} was already marked\n")
         };
         both(text, &MakeFunctionOut { addr, added })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_expect;
+
+    #[test]
+    fn an_expect_in_a_display_form_of_the_current_name_is_that_name() {
+        let raw = "?QueryInterface@UObject@@UAGKABVFGuid@@PAPAX@Z";
+        let forms = vect_db::name_forms(raw).expect("a mangled name");
+        for form in [&forms.full, &forms.short, &forms.bare] {
+            assert_eq!(canonical_expect(form.clone(), raw), raw, "{form}");
+        }
+        assert_eq!(canonical_expect(raw.to_owned(), raw), raw);
+        assert_eq!(canonical_expect("other".to_owned(), raw), "other", "a real conflict stays");
+        assert_eq!(canonical_expect("sub_1".to_owned(), "sub_2"), "sub_1");
     }
 }

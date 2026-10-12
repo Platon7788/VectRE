@@ -594,7 +594,17 @@ impl App {
                         tracing::debug!(image_id, "function index persist ack");
                         self.dirty_tabs.remove(&image_id);
                         if explicit {
-                            self.toasts.push_info(loc.t(Key::SaveDone));
+                            // FIX-RN: что записано и куда.
+                            let n = match self.view.functions_of(image_id) {
+                                Some(crate::view::LoadState::Ready(rows)) => rows.len(),
+                                _ => 0,
+                            };
+                            let text = loc
+                                .t(Key::SaveDoneIndex)
+                                .replace("{project}", &self.project_file_name())
+                                .replace("{name}", &self.tab_file_name(image_id))
+                                .replace("{n}", &n.to_string());
+                            self.toasts.push_info(text);
                         }
                     }
                     Err(err) => {

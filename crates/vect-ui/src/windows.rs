@@ -159,7 +159,11 @@ pub(crate) fn tool_window<'a>(
         .collapsible(spec.collapsible)
         .default_size(spec.default_size)
         .min_size(spec.min_size)
-        .max_size(spec.max_size);
+        .max_size(spec.max_size)
+        // UI-7 №3 (egui-window `7973e38`): окно, восстановленное из
+        // `[windows]` с большего экрана, — целиком в области окон, пока
+        // пользователь сам его не двинет; запомненное не меняется.
+        .fit_restored(true);
     let panel = match spec.default_pos {
         Some(pos) => panel.default_pos(pos),
         None => panel.default_pos_centered(),
@@ -196,23 +200,15 @@ impl ToolWindow<'_> {
 /// Очередь кадра «у окна закончилось изменение геометрии» (`ctx.data`).
 const GEOMETRY_EVENTS: &str = "vect_window_geometry_events";
 
-/// UI-7 (UIA-2): окно попадает в очередь, когда пользователь закончил
-/// жест — тягу или ресайз, успешно или отменой (крейт оставляет на экране
-/// последнюю применённую геометрию, README советует сохранять и её), — или
-/// переключил «свернуть» / «развернуть». Посреди жеста — ничего: запись
-/// настроек не идёт каждый кадр. Простой кадр очередь не трогает, кроме
-/// одной пары флагов на открытое окно.
+/// UI-7 (UIA-2): окно попадает в очередь, когда крейт говорит
+/// «раскладка изменилась» (`WindowResponse::layout_changed`, egui-window
+/// `7973e38`): жест — тяга или ресайз — закончен или отменён (на экране
+/// последняя применённая геометрия, README советует сохранять и её),
+/// свёрнуто / развёрнуто / восстановлено, размер сброшен, окно закрыто.
+/// Посреди жеста и от `set_state` — ничего: запись настроек не идёт каждый
+/// кадр. Своё сравнение флагов в `ctx.data` больше не нужно.
 fn note_geometry_event<R>(ctx: &egui::Context, key: egui::Id, resp: &WindowResponse<R>) {
-    let flags_key = key.with(GEOMETRY_EVENTS);
-    let flags = (resp.collapsed, resp.maximized);
-    let toggled = ctx.data_mut(|d| {
-        let before = d.get_temp::<(bool, bool)>(flags_key);
-        d.insert_temp(flags_key, flags);
-        before.is_some_and(|b| b != flags)
-    });
-    let gesture =
-        resp.drag_finished || resp.resize_finished || resp.drag_cancelled || resp.resize_cancelled;
-    if gesture || toggled {
+    if resp.layout_changed {
         ctx.data_mut(|d| {
             d.get_temp_mut_or_default::<Vec<egui::Id>>(egui::Id::new(GEOMETRY_EVENTS)).push(key)
         });

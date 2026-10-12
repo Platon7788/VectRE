@@ -43,6 +43,7 @@ mod search;
 pub mod server_info;
 mod strings;
 mod writes;
+use writes::containing_function;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -448,11 +449,27 @@ impl VectServer {
                 let calls = vect_db::call_graph(db, img);
                 let callers = calls.callers.get(&addr).cloned().unwrap_or_default();
                 let callees = calls.callees.get(&addr).cloned().unwrap_or_default();
-                let out = FunctionOut::new(addr, name, bounds, graph.len(), callers, callees);
+                let mut out = FunctionOut::new(addr, name, bounds, graph.len(), callers, callees);
+                // FIX-RN: CFG строится от любого адреса кода — найдена ли
+                // функция здесь, говорит отдельное поле (имя ставится только
+                // найденной).
+                let found = listed(db, img, &path).0;
+                out.found = found.binary_search(&addr).is_ok();
+                if !out.found {
+                    out.inside = containing_function(db, img, found, addr);
+                }
 
                 let mut text = format!("{addr:#x}: {} blocks", out.blocks);
                 if let Some(n) = &out.name {
                     let _ = write!(text, ", {n}");
+                }
+                if !out.found {
+                    match out.inside {
+                        Some(f) => {
+                            let _ = write!(text, ", not a found function (inside {f:#x})");
+                        }
+                        None => text.push_str(", not a found function"),
+                    }
                 }
                 match &out.bounds {
                     Some(b) => {
@@ -755,7 +772,7 @@ impl VectServer {
 
     #[tool(
         name = "function",
-        description = "Одна функция: имя (overlay проекта ?? экспорт ?? PDB ?? `sub_*`), границы по `.pdata`, число блоков, кто её зовёт и кого зовёт она; первый вызов на большом образе строит граф вызовов (секунды на kernel32), дальше он в мемо",
+        description = "Одна функция: имя (overlay проекта ?? экспорт ?? PDB ?? `sub_*`), границы по `.pdata`, число блоков, кто её зовёт и кого зовёт она; первый вызов на большом образе строит граф вызовов (секунды на kernel32), дальше он в мемо; разбирает любой адрес кода — `found: false` (и `inside` — функция, внутри которой адрес), если обход функций здесь функции не нашёл: `rename` такого адреса — после `make_function`",
         output_schema = schema_for_type::<FunctionOut>()
     )]
     async fn function(

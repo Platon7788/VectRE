@@ -272,11 +272,13 @@ fn the_dirty_mark_follows_the_writers_answer_not_the_click() {
 #[test]
 fn save_now_reports_done_only_after_the_writer_acks() {
     let mut app = app_with_project_image();
-    let done = app.locale().t(Key::SaveDone);
+    let t = app.locale().t(Key::SaveDoneIndex);
+    let done = t.split('{').next().unwrap_or(t).to_owned();
+    let saved = |app: &App| app.toasts.texts().iter().any(|t| t.starts_with(&done));
     app.save_now();
-    assert!(!app.toasts.texts().contains(&done), "no «saved» before the writer answers");
+    assert!(!saved(&app), "no «saved» before the writer answers");
     app.handle_msg(Msg::FunctionIndexSaved { image_id: 1, result: Ok(()) });
-    assert!(app.toasts.texts().contains(&done));
+    assert!(saved(&app));
 
     let mut app = App::new(|| {});
     app.phase = Phase::Main;

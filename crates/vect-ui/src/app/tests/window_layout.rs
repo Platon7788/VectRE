@@ -9,10 +9,9 @@ use super::*;
 use crate::app::window_layout::HEX;
 use crate::settings::windows::WindowsSettings;
 
-/// Нарисованный прямоугольник окна (слой `egui::Area` окна крейта).
+/// Нарисованный прямоугольник окна (`WindowPanel::drawn_rect`, UI-7 №2).
 fn drawn_rect(ctx: &egui::Context, id: &str) -> egui::Rect {
-    let layer = egui::Id::new(("egui-window", id));
-    ctx.memory(|m| m.area_rect(layer)).expect("the window is drawn")
+    WindowPanel::drawn_rect(ctx, id).expect("the window is drawn")
 }
 
 /// App с открытым окном hex после пары установочных кадров.
@@ -104,8 +103,9 @@ fn a_cancelled_drag_remembers_what_the_window_shows() {
     assert_eq!(app.settings.windows.get("hex").and_then(|s| s.pos), Some(now));
 }
 
-/// Геометрия с большего монитора: окно рисуется в области окон, а
-/// запомненное не портится — на большом экране оно вернётся на место.
+/// Геометрия с большего монитора: окно рисуется целиком в области окон
+/// (`fit_restored`, UI-7 №3), а запомненное не портится — на большом
+/// экране оно вернётся на место.
 #[test]
 fn geometry_from_a_bigger_screen_is_drawn_inside_the_window_area() {
     let mut windows = WindowsSettings::default();
@@ -118,11 +118,8 @@ fn geometry_from_a_bigger_screen_is_drawn_inside_the_window_area() {
     let (app, ctx) = with_hex(windows);
     let area = crate::windows::window_area(&ctx);
     let drawn = drawn_rect(&ctx, HEX);
-    // Крейт ужимает размер под область и держит заголовок досягаемым:
-    // целиком по высоте и не меньше 96 px по ширине (`KEEP_VISIBLE`).
-    assert!(drawn.width() <= area.width() && drawn.height() <= area.height(), "{drawn:?}");
-    assert!(drawn.top() >= area.top() && drawn.top() + 26.0 <= area.bottom(), "{drawn:?}");
-    assert!(drawn.left() <= area.right() - 96.0 + 0.5, "{drawn:?} in {area:?}");
+    // `fit_restored`: окно целиком внутри области (ужато, если больше).
+    assert!(area.expand(0.5).contains_rect(drawn), "{drawn:?} in {area:?}");
     assert_eq!(WindowPanel::state(&ctx, HEX).and_then(|s| s.pos), big.pos, "requested kept");
     assert_eq!(app.settings.windows.get("hex"), Some(big), "showing it does not rewrite it");
 }
@@ -153,10 +150,7 @@ fn per_tab_windows_are_session_only_and_forgotten_with_the_tab() {
     pointer_frame(&mut app, &ctx, 0.0, vec![]);
     pointer_frame(&mut app, &ctx, 0.5, vec![]);
     let strings = crate::strings_window::window_id(id);
-    let rect = {
-        let layer = egui::Id::new(("egui-window", strings));
-        ctx.memory(|m| m.area_rect(layer)).expect("strings drawn")
-    };
+    let rect = WindowPanel::drawn_rect(&ctx, strings).expect("strings drawn");
     let grab = rect.min + egui::vec2(200.0, 12.0);
     drag(&mut app, &ctx, 1.0, grab, grab + egui::vec2(60.0, 30.0));
     let moved = WindowPanel::state(&ctx, strings).and_then(|s| s.pos);

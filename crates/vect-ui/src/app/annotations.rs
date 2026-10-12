@@ -20,24 +20,33 @@ use crate::windows::tool_window;
 use crate::worker::Job;
 
 impl App {
-    /// Открыть диалог имени для текущей функции.
+    /// Открыть диалог имени для текущей функции. FIX-RN: нет функции —
+    /// тост с причиной, не тишина.
     pub(super) fn begin_rename(&mut self) {
-        let Some(image_id) = self.view.current_tab() else {
-            return;
-        };
-        let Some(row) = self.view.current_row() else {
+        let row = self.view.current_tab().zip(self.view.current_row());
+        let Some((image_id, row)) = row else {
+            let key = match self.view.current_tab() {
+                Some(id) if !self.view.functions_final(id) => Key::RenameWaitFunctions,
+                _ => Key::RenameNoFunction,
+            };
+            self.toasts.push_info(self.locale().t(key));
             return;
         };
         self.rename = Some(RenameState { image_id, rva: row.rva, text: row.name.clone() });
     }
 
-    /// Применить имя из диалога (см. [`Self::apply_rename`]).
+    /// Применить имя из диалога (см. [`Self::apply_rename`]). Пустое имя
+    /// снимает своё имя функции (как у агента и в IDA) — имя образа
+    /// возвращается; своего имени нет — тост «ничего не изменилось».
     pub(super) fn commit_rename(&mut self) {
         let Some(state) = self.rename.take() else {
             return;
         };
         let name = state.text.trim().to_string();
-        if name.is_empty() {
+        if name.is_empty()
+            && self.view.overlay_name(state.image_id, state.rva).is_none_or(str::is_empty)
+        {
+            self.toasts.push_info(self.locale().t(Key::RenameEmptyNoop));
             return;
         }
         self.apply_rename(state.image_id, state.rva, name);
@@ -164,9 +173,39 @@ impl App {
     /// образ проекта — в `.vectre` через воркер, scratch — только в сессии.
     pub(crate) fn apply_rename(&mut self, image_id: u64, rva: u64, name: String) {
         if self.view.row_index(image_id, rva).is_none() {
+            // FIX-RN: функции нет в строках — тост с причиной, не тишина.
+            let loc = self.locale();
+            let text = if self.view.functions_final(image_id) {
+                let addr =
+                    self.view.image_base(image_id).map_or(rva, |b| crate::view::va_of(rva, b));
+                let va = crate::shell::format_va(addr, self.va_bits());
+                loc.t(Key::RenameFunctionGone).replace("{addr}", &va)
+            } else {
+                loc.t(Key::RenameWaitFunctions).to_owned()
+            };
+            self.toasts.push_info(text);
             return;
         }
         let _ = self.write_rename(image_id, rva, name, vect_project::origin::HUMAN);
+    }
+
+    /// FIX-RN: `N` не на начале функции — тост с причиной и путём: список
+    /// ещё строится; метка внутри функции — какой; не функция — «Сделать
+    /// функцией» (P), затем N.
+    pub(crate) fn refuse_listing_rename(&mut self, image_id: u64, addr: u64) {
+        let loc = self.locale();
+        let bits = self.va_bits();
+        let va = crate::shell::format_va(addr, bits);
+        let text = if !self.view.functions_final(image_id) {
+            loc.t(Key::RenameWaitFunctions).to_owned()
+        } else if let Some(f) = self.view.row_containing(image_id, addr) {
+            let name = f.shown(self.view.name_display());
+            let func = format!("{name} ({})", crate::shell::format_va(f.addr, bits));
+            loc.t(Key::RenameInsideFunction).replace("{addr}", &va).replace("{func}", &func)
+        } else {
+            loc.t(Key::RenameNotFunctionStart).replace("{addr}", &va)
+        };
+        self.toasts.push_info(text);
     }
 
     /// Запись имени функции — общий путь пользователя (F2, `N`) и агента

@@ -480,6 +480,12 @@ pub struct FunctionOut {
     pub callers: Vec<u64>,
     /// Функции, которые зовёт эта (прямые вызовы).
     pub callees: Vec<u64>,
+    /// FIX-RN: `addr` — начало найденной функции. CFG строится от любого
+    /// адреса кода; `rename` — только найденной (`make_function` добавляет).
+    pub found: bool,
+    /// FIX-RN: не найдена — найденная функция, внутри которой `addr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside: Option<u64>,
 }
 
 /// Инструкция листинга.
