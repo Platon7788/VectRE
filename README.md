@@ -88,6 +88,9 @@ the CLI `vectre.exe` and the standalone MCP server `vectre-mcp.exe`.
   (the second process exits with 0, or with 2 and the reason if the running
   one did not take the files). `--new-instance` starts a separate window
   beside it (debugging); `vect-ui --help` lists the options.
+  Settings, logs and agent keys live next to the program when its folder is
+  writable (portable), else in `%LOCALAPPDATA%\VectRE`; Settings → Projects
+  → «Где лежат файлы» shows the paths ([docs/files.md](docs/files.md)).
 - **CLI**: `cargo run --release --bin vectre -- functions <path-to-exe>` —
   prints the discovered function map. `vectre --help` shows every
   subcommand.
@@ -190,6 +193,10 @@ Honest edges, tracked in the change journals under
   and stage roadmap
 - [docs/mcp.md](docs/mcp.md) — MCP reference: standalone `vectre-mcp` and
   the GUI host
+- [docs/files.md](docs/files.md) — where VectRE keeps its files: the app
+  directory (portable: next to the program; `VECTRE_APP_DIR`; else
+  `%LOCALAPPDATA%\VectRE`), `locations.txt`, the artifacts dir and the
+  per-sample stores of tabs without a project
 - [docs/profiling.md](docs/profiling.md) — profiling: F11 profiler window
   (zones, locks, memory / leaks), `vectre --prof`, external `prof-viewer`
 - [AGENTS.md](AGENTS.md) / [CLAUDE.md](CLAUDE.md) — how AI collaborators
