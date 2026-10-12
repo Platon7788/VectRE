@@ -38,7 +38,7 @@ impl FunctionOut {
         callees: Vec<u64>,
     ) -> Self {
         let demangled = demangled_opt(name.as_ref());
-        Self { addr, name, demangled, bounds, blocks, callers, callees }
+        Self { addr, name, demangled, bounds, blocks, callers, callees, found: true, inside: None }
     }
 }
 
