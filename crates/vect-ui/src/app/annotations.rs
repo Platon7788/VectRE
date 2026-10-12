@@ -277,7 +277,7 @@ impl App {
         // опускает локальный `open`, и это — отмена.
         let mut open = true;
         tool_window(
-            "vect_rename_v1",
+            super::window_layout::RENAME,
             loc.t(Key::RenameTitle),
             ICON_EDIT,
             &mut open,

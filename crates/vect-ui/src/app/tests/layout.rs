@@ -310,7 +310,7 @@ fn va_bits_before_the_probe_scans_the_sections_once_per_list() {
 }
 
 /// Кадр App с событиями указателя `events` в момент `t`.
-fn pointer_frame(app: &mut App, ctx: &egui::Context, t: f64, events: Vec<egui::Event>) {
+pub(super) fn pointer_frame(app: &mut App, ctx: &egui::Context, t: f64, events: Vec<egui::Event>) {
     let input = egui::RawInput { time: Some(t), events, ..screen_input() };
     run_ui(ctx, input, |ui| {
         let _ = app.ui(ui);
@@ -319,7 +319,7 @@ fn pointer_frame(app: &mut App, ctx: &egui::Context, t: f64, events: Vec<egui::E
 
 /// Перетащить указатель из `from` в `to` с нажатой левой кнопкой.
 /// `t0` — время первого кадра (у egui время не идёт назад).
-fn drag(app: &mut App, ctx: &egui::Context, t0: f64, from: egui::Pos2, to: egui::Pos2) {
+pub(super) fn drag(app: &mut App, ctx: &egui::Context, t0: f64, from: egui::Pos2, to: egui::Pos2) {
     let button = |pos, pressed| egui::Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,

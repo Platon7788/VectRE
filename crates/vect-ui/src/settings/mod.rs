@@ -8,6 +8,7 @@ pub mod format;
 pub mod model;
 pub mod store;
 pub mod view;
+pub mod windows;
 
 pub use model::Settings;
 pub use view::SettingsTab;

@@ -52,11 +52,18 @@ impl Profiling {
                 .collapsible();
         let mut open = true;
         let title = locale.t(Key::ProfilerTitle);
-        let resp = tool_window("vect_profiler", title, ICON_MONITORING, &mut open, spec, locale)
-            .show(ctx, |ui| {
-                self.header(ui, locale);
-                self.panel.as_mut().map(|p| p.show_guided(ui))
-            });
+        let resp = tool_window(
+            crate::app::window_layout::PROFILER,
+            title,
+            ICON_MONITORING,
+            &mut open,
+            spec,
+            locale,
+        )
+        .show(ctx, |ui| {
+            self.header(ui, locale);
+            self.panel.as_mut().map(|p| p.show_guided(ui))
+        });
         ctx.data_mut(|d| d.insert_temp(egui::Id::new(HOVER_ID), resp.hovered));
         if let Some(Some(ev)) = resp.inner {
             self.handle(ctx, ev, locale);

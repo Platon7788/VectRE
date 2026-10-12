@@ -219,7 +219,7 @@ impl App {
         let mut action = None;
         let mut open = true;
         tool_window(
-            "vect_listing_recovery_v1",
+            super::window_layout::RECOVERY,
             locale.t(Key::RecoveryTitle),
             egui_material_icons::icons::ICON_EDIT_NOTE,
             &mut open,
