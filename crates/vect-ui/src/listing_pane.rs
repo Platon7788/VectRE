@@ -76,16 +76,13 @@ pub(crate) fn config(va_bits: u8) -> ListingConfig {
 }
 
 /// Раскладка клавиш — умолчание крейта, IDA-совместимое: `G`/`Ctrl+G`,
-/// `N`, `;`, `X`, `Esc`, `Ctrl+C`… Кроме слотов закладок: Ctrl+1…9 —
-/// вкладки образцов (UIA-3), поэтому переход к слоту — Alt+цифра, запись
-/// слота — Ctrl+Alt+цифра (полоса вкладок с Alt клавиш не берёт).
+/// `N`, `;`, `X`, `Esc`, `Ctrl+C`… Слоты закладок — тоже умолчание
+/// (egui-custom-mods `886a438`, просьба UI-1): переход — Alt+цифра, запись —
+/// Ctrl+Alt+цифра, сравнение точное; Ctrl+1…9 остаются вкладкам образцов
+/// (UIA-3). Прежде VectRE ставил эти слоты сам.
 #[must_use]
 pub(crate) fn keymap() -> KeyMap {
-    KeyMap {
-        bookmark_slot_goto: egui::Modifiers::ALT,
-        bookmark_slot_set: egui::Modifiers::COMMAND | egui::Modifiers::ALT,
-        ..KeyMap::default()
-    }
+    KeyMap::default()
 }
 
 /// Id виджета — на образ: у каждой вкладки свой фокус и своя память egui.
@@ -471,19 +468,14 @@ mod tests {
         assert_eq!(c.row_h, 0.0, "auto row height: font + 6");
         assert_eq!(c.row_height(12.0), 18.0, "the old ROW_H");
         let km = keymap();
-        // Всё — умолчание крейта, кроме слотов закладок: Ctrl+цифра —
-        // вкладки образцов (UIA-3).
+        // Всё — умолчание крейта; слоты закладок не на Ctrl+цифре —
+        // она у вкладок образцов (UIA-3).
         let alt = egui::Modifiers::ALT;
         assert_eq!(
             (km.bookmark_slot_goto, km.bookmark_slot_set),
             (alt, egui::Modifiers::COMMAND | alt)
         );
-        let slots_default = KeyMap {
-            bookmark_slot_goto: KeyMap::default().bookmark_slot_goto,
-            bookmark_slot_set: KeyMap::default().bookmark_slot_set,
-            ..km.clone()
-        };
-        assert_eq!(slots_default, KeyMap::default());
+        assert_eq!(km, KeyMap::default());
         assert_eq!(km.goto_alt.logical_key, egui::Key::G);
         assert_eq!(km.xrefs.logical_key, egui::Key::X);
         assert_eq!(km.rename.logical_key, egui::Key::N);
