@@ -18,6 +18,7 @@
 
 mod dup;
 mod gpu;
+mod mp;
 mod ui4;
 mod ui5;
 mod ui6;
@@ -89,6 +90,7 @@ fn all_scenes() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
         .chain(ui6::SCENES)
         .chain(ui7::SCENES)
         .chain(dup::SCENES)
+        .chain(mp::SCENES)
         .chain(std::iter::once(last))
 }
 
@@ -153,6 +155,10 @@ pub struct Stage {
     cookie: Option<u64>,
     /// Каталог образов корпуса (сцены DUP-1 открывают их файлы ещё раз).
     corpus: PathBuf,
+    /// Рабочий каталог сцен и проект сцен (MP-1: сцена второго проекта
+    /// кладёт свой рядом, `reset` закрывает все прочие).
+    work: PathBuf,
+    project: PathBuf,
     /// Фигуры последнего кадра — найти, куда щёлкнуть.
     last: Vec<egui::epaint::ClippedShape>,
     /// Текстуры, отпущенные последним кадром: освобождаются перед
@@ -207,6 +213,8 @@ impl Stage {
             strings,
             cookie,
             corpus: corpus.to_path_buf(),
+            work: work.to_path_buf(),
+            project: project.clone(),
             last: Vec::new(),
             pending_free: Vec::new(),
         };
@@ -234,6 +242,8 @@ impl Stage {
         self.app.shots_clear_recovery();
         self.app.shots_clear_toasts();
         self.app.shots_close_modals();
+        // MP-1: проекты, открытые сценой, — закрыть; проект сцен остаётся.
+        self.app.shots_keep_only_project(&self.project);
         egui::Popup::close_all(&self.ctx);
         self.app.shots_activate(self.lua);
         if let Some(entry) = self.app.shots_entry(self.lua) {
@@ -435,6 +445,7 @@ impl Stage {
                 .or_else(|| self.scene_ui6(other))
                 .or_else(|| self.scene_ui7(other))
                 .or_else(|| self.scene_dup(other))
+                .or_else(|| self.scene_mp(other))
             {
                 Some(done) => done,
                 None => bail!("unknown scene {other:?}"),

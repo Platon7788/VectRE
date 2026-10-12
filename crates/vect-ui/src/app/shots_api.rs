@@ -195,6 +195,24 @@ impl App {
         self.toasts = crate::toast::ToastState::default();
     }
 
+    /// MP-1: id вкладки записи `record` открытого проекта `project`.
+    pub(crate) fn shots_project_tab(&self, project: &std::path::Path, record: u64) -> Option<u64> {
+        self.view.tab_id_in(project, record)
+    }
+
+    /// MP-1: закрыть все открытые проекты, кроме `keep` (вкладки — с ними).
+    pub(crate) fn shots_keep_only_project(&mut self, keep: &std::path::Path) {
+        let others: Vec<PathBuf> = self
+            .view
+            .project_paths()
+            .into_iter()
+            .filter(|p| !crate::project_hub::same_path(p, keep))
+            .collect();
+        for path in others {
+            self.close_project(&path);
+        }
+    }
+
     /// DUP-1: открыть файл без проекта, как «Файл → Открыть».
     pub(crate) fn shots_open_loose(&mut self, path: PathBuf) {
         self.queue_open(path);
