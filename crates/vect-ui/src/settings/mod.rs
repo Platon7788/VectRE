@@ -1,7 +1,8 @@
 //! Settings: the `.app` config format, the typed model, the file store,
 //! and the Settings modal body (language, nav visibility, path dirs).
 //!
-//! File is [`store::FILE_NAME`] (`VectRE.app`) next to the executable.
+//! File is [`store::FILE_NAME`] (`VectRE.app`) in the app dir
+//! (`vect_perf::app_dir`; portable: next to the executable).
 //! No `[proxy]`.
 
 pub mod format;

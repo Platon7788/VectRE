@@ -1,5 +1,5 @@
 //! Файл обнаружения GUI (MCP-1, дизайн 2026-10-05 §4.2):
-//! `<каталог приложения>\gui-host.json` (`VECTRE_APP_DIR` или
+//! `<каталог приложения>\gui-host.json` (`VECTRE_APP_DIR`, папка exe или
 //! `%LOCALAPPDATA%\VectRE`, [`vect_perf::app_dir`]) — запущен ли GUI,
 //! включён ли в нём хост MCP, порт и ключ моста.
 //!

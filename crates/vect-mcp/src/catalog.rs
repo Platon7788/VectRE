@@ -1,20 +1,14 @@
 //! Что GUI помнит об образцах и проектах (MCP-2, дизайн §5.3): недавние
 //! проекты (`recent_projects` в `VectRE.app`) и свободные образцы — файлы
-//! вне проектов (`VectRE.samples.json`, реестр хаба). Оба файла лежат рядом
-//! с `vect-ui.exe` (портативно); `vectre-mcp` из той же папки читает их же.
-//! Только чтение: пишет их GUI.
-//!
-//! Каталог — [`SETTINGS_DIR_ENV`] или папка исполняемого файла процесса
-//! (GUI-хост — сам `vect-ui.exe`). Нет файла, битый файл — пустой список: это
-//! память GUI, не данные анализа.
+//! вне проектов (`VectRE.samples.json`, реестр хаба). Оба файла лежат в
+//! каталоге приложения (`vect_perf::app_dir`, APPDIR: переносная установка —
+//! рядом с `vect-ui.exe`); `vectre-mcp` из той же папки читает их же. Только
+//! чтение: пишет их GUI. Нет файла, битый файл — пустой список: это память
+//! GUI, не данные анализа.
 
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-
-/// Переменная окружения каталога настроек GUI (тесты, нестандартная
-/// раскладка).
-pub const SETTINGS_DIR_ENV: &str = "VECTRE_SETTINGS_DIR";
 
 /// Файл настроек GUI (`vect-ui/src/settings/store.rs`).
 pub const SETTINGS_FILE: &str = "VectRE.app";
@@ -22,13 +16,10 @@ pub const SETTINGS_FILE: &str = "VectRE.app";
 /// Реестр свободных образцов хаба (`vect-ui/src/project_hub/registry.rs`).
 pub const SAMPLES_FILE: &str = "VectRE.samples.json";
 
-/// Каталог настроек GUI.
+/// Каталог настроек GUI — каталог приложения (одно правило у всех хостов).
 #[must_use]
 pub fn settings_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os(SETTINGS_DIR_ENV).filter(|d| !d.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+    vect_perf::app_dir::app_dir()
 }
 
 /// Недавние проекты GUI (новые первыми), как их записал GUI.
