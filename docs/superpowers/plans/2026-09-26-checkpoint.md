@@ -5107,3 +5107,67 @@ drawn_rect) и `886a438` (слоты закладок — умолчание к�
 `e855fff`, `826839a` сборку не ломали — замена своего кода их API
 вынесена в ADOPT-1 (план, «FIX-RN — сделано»).
 
+## APPDIR — где лежат файлы (сделано 2026-10-12, ветка `stage-appdir`, не влита)
+
+**Жалоба.** Владелец запускает `D:\Новая папка\vect-ui.exe`: `VectRE.app` и
+`VectRE.samples.json` рядом с exe, а `locations.txt` (`artifacts_dir =
+D:\VectRE-scratch`, его записал `adopt_shared_locations` SCR-1) и `crumbs\` —
+в `%LOCALAPPDATA%\VectRE` на C:. Где лежит анализ образцов без проекта —
+непонятно (`D:\VectRE-scratch\samples` пуст, пока нет правок).
+
+**Причина — два правила.** `settings::store::path()` (за ним
+`FreeRegistry::default_path`, `logs::default_logs_dir`, у `vectre-mcp` —
+`catalog::settings_dir`) — `current_exe().parent()`; `vect_perf::app_dir`
+(APPDIR-1: `locations.txt`, `crumbs\`, `mcp\credentials.json`,
+`gui-host.json`, `scratch\`) — `VECTRE_APP_DIR`, иначе всегда
+`%LOCALAPPDATA%\VectRE`. Других писателей файлов установки нет
+(`bridge_exe` и имя замка экземпляра — путь exe, не файлы; временные — через
+`temp_dir()`).
+
+**Правило** (`app_dir::resolved`, одно у GUI, `vectre`, `vectre-mcp`):
+`VECTRE_APP_DIR` → папка exe, если пробный файл в ней создаётся и она не под
+`ProgramFiles` / `ProgramFiles(x86)` / `ProgramW6432` / `SystemRoot` /
+`windir` (без учёта регистра) → `%LOCALAPPDATA%\VectRE`. Решение о папке exe
+— одно на процесс (`OnceLock`). Маркер (`VectRE.app` рядом) отвергнут: его
+создаёт сам GUI, и `vectre-mcp`, запущенный до первого GUI, выбрал бы другое
+место. Следствие для разработки: `cargo run` из `target\release` держит
+файлы в `target\release` — как `VectRE.app` и раньше.
+
+**Переезд** (`app_dir::migrate_legacy`, раз на процесс; GUI — в
+`vect_ui::run`, `vectre` / `vectre-mcp` — в `install_for_host` до сбора
+крошек). Только когда каталог — папка exe; никогда при `VECTRE_APP_DIR` и из
+`…\deps` (модульные тесты без переменной не уносят данные пользователя).
+Переносится всё дерево; совпавшие файлы — один; разные — новее на имени,
+другой `.bak` / `.bak2`; `gui-host.json` удаляется (адрес живого GUI);
+`artifacts_dir` под старым каталогом перенаправляется; опустевший старый
+каталог удаляется; замок `.migrate.lock` — два хоста по очереди; ошибка
+файла — строка «left in place», данные на старом месте. GUI — тосты по
+фактам, CLI/MCP — строки журнала после строки потолка.
+
+**GUI.** Настройки → Проекты начинаются с «Где лежат файлы»: каталог
+приложения и откуда (переменная / рядом с программой / LocalAppData),
+анализ образцов без проекта (`<артефакты>\samples`, «ещё не создан»),
+проекты; «Открыть» — проводник (неактивна, пока папки нет); вкладка
+прокручивается. Первая правка вкладки без проекта говорит тостом, где
+создано хранилище (один раз; `sample_stores` — путь → «файла до правки не
+было»). Смена каталога артефактов хранилища не переносит (их держат
+писатель GUI и `vectre-mcp`; перенос между дисками — копия многих redb) —
+тост называет непустой старый `samples` и говорит перенести его руками при
+закрытом VectRE.
+
+**Проверки.** Модульные: `app_dir` — порядок трёх источников, проба записи
+и Program Files; `migrate` — перенос всего, конфликт (`.bak`, `.bak2`,
+одинаковые), перенаправление `artifacts_dir`, нет старого каталога, `deps`
+(всё на временных каталогах под `target\tmp`, настоящий LocalAppData не
+трогается); App — раздел «Где лежат файлы» (три «Открыть», путь каталога
+приложения и `samples`), тост первого хранилища один раз; тосты переезда.
+`cargo xtask check` (чистый `target`): fmt, clippy, clippy-shipped, doc,
+doc-private, doctests, deny — PASS; tests — FAIL одним тестом (число ключей
+i18n 793 → 809, исправлено `541a5e91`), повтор `check tests fmt` — PASS
+(215 целей: 2 486 прошло, 0 упало, 33 игнор.). Ворота `cargo xtask gates
+gui_mirror_test mirror_test` — PASS (mirror 11 + 1 игнор., 789 с;
+gui_mirror 5, 562 с). Снимки `cargo xtask shots settings settings-places`:
+`target\shots\stage-appdir\settings.png`, `settings-places.png`.
+`target` перед прогоном 52 ГБ (выше предела) — `cargo clean` (VectRE не
+собирался никем; два `cargo` — чужой проект `D:\wa3a`); после — 34 ГБ.
+

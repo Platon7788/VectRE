@@ -95,6 +95,11 @@ impl App {
         self.settings_open = true;
     }
 
+    /// Вкладка окна Настроек.
+    pub(crate) fn shots_settings_tab(&mut self, tab: crate::settings::SettingsTab) {
+        self.settings_tab = tab;
+    }
+
     /// Строки окна строк вкладки загружены.
     pub(crate) fn shots_strings_ready(&self, image_id: u64) -> bool {
         matches!(self.view.strings_of(image_id), Some(crate::view::LoadState::Ready(_)))

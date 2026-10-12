@@ -1,18 +1,19 @@
-//! Portable config store: `VectRE.app` next to the executable. Load never
-//! fails (defaults on any error); save writes atomically (temp file + rename).
+//! Config store: `VectRE.app` in the app dir (APPDIR, `vect_perf::app_dir`:
+//! `VECTRE_APP_DIR`, else next to the executable when it is writable —
+//! portable — else `%LOCALAPPDATA%\VectRE`). Load never fails (defaults on
+//! any error); save writes atomically (temp file + rename).
 
 use std::path::{Path, PathBuf};
 
 use crate::settings::{format, model::Settings};
 
-/// Config file name, alongside the executable.
+/// Config file name, in the app dir.
 pub const FILE_NAME: &str = "VectRE.app";
 
-/// Full path to the config file, or `None` if the exe path is unavailable.
+/// Full path to the config file, or `None` if there is no app dir.
 #[must_use]
 pub fn path() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.join(FILE_NAME))
+    vect_perf::app_dir::app_dir().map(|d| d.join(FILE_NAME))
 }
 
 /// Load settings from a specific path. Any error (missing, IO, parse) yields

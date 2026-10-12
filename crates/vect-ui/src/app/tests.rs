@@ -16,6 +16,7 @@ mod listing_xrefs;
 mod make_function;
 mod names;
 mod notices;
+mod places;
 mod project;
 mod sample_tabs;
 mod search;

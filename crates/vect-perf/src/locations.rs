@@ -90,7 +90,12 @@ pub fn set_artifacts_dir(dir: Option<&Path>) -> std::io::Result<()> {
             "no app dir (VECTRE_APP_DIR, LOCALAPPDATA)",
         )
     })?;
-    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    write_artifacts_dir(&file, dir)
+}
+
+/// [`set_artifacts_dir`] в заданный файл расположений.
+fn write_artifacts_dir(file: &Path, dir: Option<&Path>) -> std::io::Result<()> {
+    let old = std::fs::read_to_string(file).unwrap_or_default();
     let value = dir.map(|d| d.display().to_string()).filter(|s| !s.trim().is_empty());
     let text = with_key(&old, KEY_ARTIFACTS_DIR, value.as_deref());
     if let Some(parent) = file.parent() {
@@ -98,7 +103,29 @@ pub fn set_artifacts_dir(dir: Option<&Path>) -> std::io::Result<()> {
     }
     let tmp = file.with_extension("txt.tmp");
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &file)
+    std::fs::rename(&tmp, file)
+}
+
+/// APPDIR: каталог артефактов в файле `file`, лежавший под старым каталогом
+/// приложения `from`, переехал вместе с ним — перенаправить его под `to`.
+/// Ответ — (было, стало), если запись сменилась.
+///
+/// # Errors
+/// Ошибка записи файла.
+pub(crate) fn rebase_artifacts_dir(
+    file: &Path,
+    from: &Path,
+    to: &Path,
+) -> std::io::Result<Option<(PathBuf, PathBuf)>> {
+    let Ok(text) = std::fs::read_to_string(file) else { return Ok(None) };
+    let Some(old) = parse(&text, KEY_ARTIFACTS_DIR).map(PathBuf::from) else { return Ok(None) };
+    if !crate::app_dir::is_under(&old, from) {
+        return Ok(None);
+    }
+    let rest = old.components().skip(from.components().count());
+    let new = rest.fold(to.to_path_buf(), |p, c| p.join(c));
+    write_artifacts_dir(file, Some(&new))?;
+    Ok(Some((old, new)))
 }
 
 /// Значение ключа `key` (последнее, непустое).

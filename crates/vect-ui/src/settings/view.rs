@@ -5,6 +5,7 @@
 mod connect;
 mod listing;
 mod memory;
+pub(crate) mod places;
 
 pub(crate) use connect::ConnectState;
 
@@ -89,9 +90,13 @@ pub(crate) fn show(
                 }
             }
             SettingsTab::Projects => {
-                if show_projects_tab(ui, tokens, settings) {
-                    changed = true;
-                }
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    places::show_places(ui, tokens, settings);
+                    ui.add_space(16.0);
+                    if show_projects_tab(ui, tokens, settings) {
+                        changed = true;
+                    }
+                });
             }
             SettingsTab::Mcp => {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {

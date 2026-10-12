@@ -155,10 +155,12 @@ local scratch and never required to build, test or pass a gate.
 - копии образцов, PDB, баз IDA, выгрузки проб — `D:\tmp\…` или `E:\tmp\…`,
   удалить в конце пачки;
 - код берёт временный каталог только через `std::env::temp_dir()` (он читает
-  `TMP`/`TEMP`), никогда не жёстко `C:\…`. Исключение — данные приложения
-  `%LOCALAPPDATA%\VectRE` (настройки, ключи агентов), это не временные файлы.
-  Путь к нему — только `vect_perf::app_dir::app_dir()` (`VECTRE_APP_DIR`,
-  иначе `%LOCALAPPDATA%\VectRE`; APPDIR-1);
+  `TMP`/`TEMP`), никогда не жёстко `C:\…`. Данные приложения (настройки,
+  `locations.txt`, ключи агентов, крошки, журналы) — не временные файлы;
+  путь к ним — только `vect_perf::app_dir::app_dir()` (`VECTRE_APP_DIR`,
+  иначе папка exe, если в неё можно писать, иначе `%LOCALAPPDATA%\VectRE`;
+  APPDIR, `docs/files.md`). Своего `current_exe().parent()` для файлов
+  установки не заводить;
 - **тест, запускающий наш бинарь** (`vectre`, `vectre-mcp`, `vect-ui`), даёт
   ребёнку свой `VECTRE_APP_DIR` — `vect_perf::app_dir::test_command(bin)` или
   `.env(APP_DIR_ENV, vect_perf::app_dir::for_tests())`; иначе ребёнок читает и

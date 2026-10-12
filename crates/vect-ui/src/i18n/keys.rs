@@ -185,11 +185,11 @@ macro_rules! main_keys {
         ("Пусто — Documents/VectRE/Projects", "Empty — Documents/VectRE/Projects"),
     SettingsArtifactsDirHint =>
         (
-            "Пусто — LocalAppData/VectRE/scratch. Общий с vectre-mcp и vectre \
-             (LocalAppData/VectRE/locations.txt); сохранённый анализ образцов без \
+            "Пусто — <каталог приложения>\\scratch. Общий с vectre-mcp и vectre \
+             (locations.txt в каталоге приложения); сохранённый анализ образцов без \
              проекта — в samples\\ под ним",
-            "Empty — LocalAppData/VectRE/scratch. Shared with vectre-mcp and vectre \
-             (LocalAppData/VectRE/locations.txt); saved analysis of samples without \
+            "Empty — <app directory>\\scratch. Shared with vectre-mcp and vectre \
+             (locations.txt in the app directory); saved analysis of samples without \
              a project lives in samples\\ under it",
         ),
     ProjectTitle => ("Проект", "Project"),

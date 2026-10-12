@@ -2,10 +2,10 @@
 //! таблицы `keys.rs` через `edit_keys!`: тот же формат `Имя => ("ru", "en")`.
 
 /// Дописать строки этой темы (и `$more`) к таблице `$then!` вслед за
-/// `edit_keys!`.
+/// `place_keys!`.
 macro_rules! export_keys {
     ($then:ident $(, $($more:tt)*)?) => {
-        edit_keys! { $then,
+        place_keys! { $then,
     /// Пункт меню и кнопка окна.
     ExportMenu => ("Экспорт…", "Export…"),
     ExportTip => (

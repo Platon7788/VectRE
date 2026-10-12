@@ -227,20 +227,29 @@ pub async fn run(discovery_path: Option<&Path>) -> Checked {
     let mut out = String::new();
     let build = vect_perf::build_info();
     let _ = writeln!(out, "vectre-mcp {} ({}, {})", build.version, build.commit, build.profile);
+    // APPDIR: каталог приложения и откуда он — тот же у GUI из той же папки.
+    match vect_perf::app_dir::resolved() {
+        Some(d) => {
+            let _ = writeln!(out, "app dir: {} ({})", d.path.display(), d.origin.word());
+        }
+        None => {
+            out.push_str("app dir: none (no VECTRE_APP_DIR, writable exe dir or %LOCALAPPDATA%)\n")
+        }
+    }
     // SCR-1: каталог сохранённого анализа образцов — тот же у GUI и у
     // отдельного сервера (общий `locations.txt`).
     match crate::tools::server_info::sample_store() {
         Some(s) => {
             let _ = writeln!(out, "sample store: {} ({})", s.path, s.source);
         }
-        None => out.push_str("sample store: none (no VECTRE_APP_DIR or %LOCALAPPDATA%)\n"),
+        None => out.push_str("sample store: none (no app dir)\n"),
     }
     let gui: Option<GuiHost> = discovery_path.and_then(discovery::read_live);
     match discovery_path {
         Some(p) => {
             let _ = writeln!(out, "GUI discovery file: {}", p.display());
         }
-        None => out.push_str("GUI discovery file: none (no VECTRE_APP_DIR or %LOCALAPPDATA%)\n"),
+        None => out.push_str("GUI discovery file: none (no app dir)\n"),
     }
     let ok = match &gui {
         Some(g) if g.url().is_some() => {

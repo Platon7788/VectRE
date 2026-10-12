@@ -121,7 +121,7 @@ fn learn_into(e: &mut FreeEntry, kind: Option<ImageKind>, sha256: Option<[u8; 32
 }
 
 impl FreeRegistry {
-    /// Путь по умолчанию: рядом с `VectRE.app`.
+    /// Путь по умолчанию: рядом с `VectRE.app` (каталог приложения).
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
         crate::settings::store::path().map(|p| p.with_file_name(FILE_NAME))

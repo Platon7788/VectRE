@@ -178,11 +178,11 @@ fn lock(
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Same directory the Console autosave / export uses: `<exe>/logs`.
+/// Same directory the Console autosave / export uses: `<app dir>/logs`
+/// (APPDIR: portable — next to the executable).
 pub(crate) fn default_logs_dir() -> std::path::PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("logs")))
+    vect_perf::app_dir::app_dir()
+        .map(|d| d.join("logs"))
         .unwrap_or_else(|| std::path::PathBuf::from("logs"))
 }
 

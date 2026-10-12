@@ -333,7 +333,7 @@ fn info_text(o: &ServerInfoOut) -> String {
         Some(s) => {
             let _ = writeln!(t, "sample store: {} ({})", s.path, s.source);
         }
-        None => t.push_str("sample store: none (no VECTRE_APP_DIR or %LOCALAPPDATA%)\n"),
+        None => t.push_str("sample store: none (no app dir)\n"),
     }
     let _ = writeln!(t, "images: {}", o.images.len());
     for i in &o.images {
