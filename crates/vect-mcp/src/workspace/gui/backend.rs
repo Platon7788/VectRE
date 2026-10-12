@@ -167,6 +167,26 @@ impl Gui {
         Some((entry.id.clone(), self.slot(&entry, tab, image)))
     }
 
+    /// Вкладка `gui_id` со слотом — её `imgN` (по пути вкладки) и слот.
+    /// Путь вкладки — не `asked` (копия того же образца) — имя нового
+    /// `imgN` по пути вкладки, не по пути агента.
+    fn tab_slot_of(
+        &self,
+        gui_id: u64,
+        asked: &Path,
+        shown: &str,
+    ) -> Option<(ImageId, Arc<ImageSlot>)> {
+        let key = {
+            let ctx = self.link.context();
+            ctx.tabs.iter().find(|t| t.tab.gui_id == gui_id && t.image.is_some())?.path.clone()
+        };
+        if key == asked {
+            self.tab_slot(&key, shown)
+        } else {
+            self.tab_slot(&key, &key.display().to_string())
+        }
+    }
+
     /// `open`: файл, уже открытый вкладкой, — её слот; иначе GUI открывает
     /// его новой вкладкой (как drop), с проектом — в проект.
     pub(in crate::workspace) async fn open(
@@ -209,8 +229,11 @@ impl Gui {
         let cmd = AgentCmd::Open { path: key.clone(), shown: path.clone(), tab };
         let reply = self.link.command(cmd).await.map_err(|e| OpenFailure::Internal(gone(e)))?;
         match reply {
-            AgentReply::Opened { warning, .. } => {
-                let (id, slot) = self.tab_slot(&key, &path).ok_or_else(|| {
+            AgentReply::Opened { gui_id, warning } => {
+                // DUP-1: GUI держит одну вкладку на образец — копия того же
+                // файла под другим путём получает вкладку, что уже открыта
+                // (её путь, её `imgN`), не вторую.
+                let (id, slot) = self.tab_slot_of(gui_id, &key, &path).ok_or_else(|| {
                     OpenFailure::Gui(format!("{path}: the GUI has no slot for it after opening"))
                 })?;
                 Ok((id, slot, warning))

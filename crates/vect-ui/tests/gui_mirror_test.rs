@@ -187,6 +187,47 @@ async fn a_tab_the_user_opened_is_an_image_of_the_agent() {
     assert_eq!(opened.structured_content.unwrap()["image"], "calls-x64-Od.exe");
 }
 
+/// DUP-1: копия открытого образца (другой путь, тот же хеш) — та же
+/// вкладка и тот же `imgN`: и `open` агента, и пути второго запуска
+/// (`forward`, как «Файл → Открыть»). До DUP-1 `open` копии отвечал «the GUI
+/// has no slot for it after opening»: GUI выбирал вкладку образца, а
+/// сторона MCP искала вкладку по пути агента.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_of_an_open_sample_is_the_same_tab_and_image() {
+    let Some(path) = corpus("calls-x64-Od.exe") else { return };
+    let dir = std::env::temp_dir().join(format!("vect-ui-gui-dup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let copy = dir.join("copy-of-calls.exe");
+    std::fs::copy(&path, &copy).unwrap();
+    let (harness, url, token) = start_gui();
+    tokio::task::block_in_place(|| {
+        harness.open(&path);
+        assert!(harness.wait_tab(&path, HANG).is_some(), "the tab never got ready");
+    });
+    let gui = connect(&url, token.as_deref()).await;
+    let opened = call(&gui, "open", json!({ "path": copy.display().to_string() })).await;
+    assert_ne!(opened.is_error, Some(true), "{}", text(&opened));
+    let o = opened.structured_content.unwrap();
+    assert_eq!(o["image"], "calls-x64-Od.exe", "{o}");
+    let images = call(&gui, "images", json!({})).await;
+    let listed = images.structured_content.unwrap()["images"].clone();
+    assert_eq!(listed.as_array().unwrap().len(), 1, "one sample, one image: {listed}");
+    tokio::task::block_in_place(|| {
+        harness.forward(vec![copy.clone()]);
+        // Ответ воркера на открытие копии — через кадр-другой.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !harness.toasts().iter().any(|t| t.contains("calls-x64-Od.exe")) {
+            assert!(std::time::Instant::now() < deadline, "no «already open» toast");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(harness.tab_count(&path), 1);
+        assert!(harness.tab(&copy).is_none(), "no tab of the copy");
+    });
+    drop(gui);
+    assert!(tokio::task::block_in_place(|| harness.shutdown()), "the GUI stopped in time");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Не PE: отказ `open` — ошибкой протокола, как у отдельного хоста; вкладка
 /// пользователю не открывается и тостом он не тревожится.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
