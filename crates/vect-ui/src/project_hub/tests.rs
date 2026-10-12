@@ -87,11 +87,15 @@ fn a_filter_reads_every_project_a_few_at_a_time_and_finds_collapsed_matches() {
 fn accept_of_a_destructive_plan_needs_confirmation() {
     let mut state = ProjectModalState::default();
     state.stage_free_for_test(PathBuf::from("C:/samples/a.exe"));
-    assert_eq!(state.request_accept(None, None), Some(None), "adding a free sample is safe");
+    assert_eq!(
+        state.request_accept(Open::default(), None),
+        Some(None),
+        "adding a free sample is safe"
+    );
     state.plan.clear();
     let a = PathBuf::from("C:/p/A.vectre");
     state.projects = vec![a.clone()];
-    state.stage(None, Locale::En, vec![Op::DeleteProject(a.clone())]);
+    state.stage(Open::default(), Locale::En, vec![Op::DeleteProject(a.clone())]);
     assert_eq!(state.pending(), 0, "RV-H 11: the samples of A are not read yet");
     let tab = |id, name: &str| {
         ImageTab::from_path_with_hash(
@@ -102,9 +106,9 @@ fn accept_of_a_destructive_plan_needs_confirmation() {
         )
     };
     state.set_peek(a.clone(), SamplesPeek::Ready(vec![tab(1, "one.dll"), tab(2, "two.dll")]));
-    state.stage(None, Locale::En, vec![Op::DeleteProject(a.clone())]);
+    state.stage(Open::default(), Locale::En, vec![Op::DeleteProject(a.clone())]);
     assert_eq!(state.pending(), 1);
-    assert_eq!(state.request_accept(None, None), None);
+    assert_eq!(state.request_accept(Open::default(), None), None);
     let Some(Confirm::Apply { focus: None, deletes }) = &state.confirm else {
         panic!("{:?}", state.confirm);
     };
@@ -136,7 +140,7 @@ fn deleting_an_unread_project_reads_its_samples_first() {
     let _ = frame(&ctx, &mut state, &env);
     let id = rows::keys_of(&state.arena)[&rows::project_key(&a)];
     state.tree.select(id);
-    remove_selected(&mut state, None, Locale::En, Pane::Tree);
+    remove_selected(&mut state, Open::default(), Locale::En, Pane::Tree);
     assert_eq!(state.pending(), 0, "not staged before the list is read");
     assert_eq!(state.peek_wanted, std::slice::from_ref(&a), "the list is requested");
     assert!(state.status.as_ref().is_some_and(|s| s.text.contains("Unread")));

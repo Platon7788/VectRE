@@ -144,7 +144,7 @@ fn closing_a_tab_forgets_its_autoanalyze_and_opening_a_project_keeps_scratch_run
         comments: BTreeMap::new(),
         user_functions: BTreeMap::new(),
     });
-    assert_eq!(app.view.project_path(), Some(Path::new("foo.vectre")));
+    assert_eq!(app.view.active_project(), Some(Path::new("foo.vectre")));
     assert_eq!(app.view.images().len(), 1, "the scratch tab survives the project open");
     assert!(app.analysis_unlocked.contains(&a));
     assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (4, 2));

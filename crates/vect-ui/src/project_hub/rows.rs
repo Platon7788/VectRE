@@ -261,8 +261,8 @@ pub struct BuildCtx<'a> {
     pub locale: Locale,
     pub palette: Palette,
     pub prober: &'a Prober,
-    /// Состояние семпла `image_id` текущего проекта.
-    pub work: &'a dyn Fn(u64) -> Option<WorkState>,
+    /// Состояние семпла (проект, номер записи) открытого проекта.
+    pub work: &'a dyn Fn(&Path, u64) -> Option<WorkState>,
     /// Раскрыт ли проект (ключ — [`path_key`]).
     pub expanded: &'a dyn Fn(&Path) -> bool,
 }
@@ -383,7 +383,7 @@ fn sample_row(p: &ProjectView, s: &super::model::SampleView, cx: &BuildCtx<'_>) 
     } else if s.pending.is_some() {
         (loc.t(Key::HubStAdded).to_owned(), Tone::Pending)
     } else if p.current {
-        match s.image_id.and_then(|id| (cx.work)(id)) {
+        match s.image_id.and_then(|id| (cx.work)(&p.path, id)) {
             Some(WorkState::Analyzed) => (loc.t(Key::HubSampleAnalyzed).to_owned(), Tone::Normal),
             Some(WorkState::Unlocked) => (loc.t(Key::HubSampleUnlocked).to_owned(), Tone::Normal),
             Some(WorkState::Open) => (loc.t(Key::HubStOpen).to_owned(), Tone::Normal),
@@ -565,7 +565,7 @@ mod tests {
     }
 
     fn build(view: &View, prober: &Prober) -> (TreeArena<TreeRow>, Vec<FreeRow>) {
-        let work = |id: u64| (id == 1).then_some(WorkState::Analyzed);
+        let work = |_: &Path, id: u64| (id == 1).then_some(WorkState::Analyzed);
         let expanded = |p: &Path| p.ends_with("A.vectre") || p.ends_with("B.vectre");
         let cx = BuildCtx {
             locale: Locale::En,

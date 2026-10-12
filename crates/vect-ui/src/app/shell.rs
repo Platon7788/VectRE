@@ -540,18 +540,28 @@ impl App {
             }
             None => {}
         }
-        if let Some(path) = self.view.project_path() {
+        // MP-1: активный проект (текущей вкладки или выбранный последним),
+        // его вкладки; открыто несколько — и их число.
+        if let Some((slot, path)) = self.view.active_slot().zip(self.view.active_project()) {
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            let n = self.view.images().len();
-            parts.push(format!(
+            let n = self.view.tabs_of_slot(slot).len();
+            let mut text = format!(
                 "{} {} · {}",
                 self.locale().t(Key::LibraryProject),
                 name,
                 self.locale().library_images(n)
-            ));
+            );
+            let open = self.view.projects().len();
+            if open > 1 {
+                text.push_str(" · ");
+                text.push_str(
+                    &self.locale().t(Key::StatusProjectsOpen).replace("{n}", &open.to_string()),
+                );
+            }
+            parts.push(text);
         }
         if let Some(img) = self.view.current_image() {
             parts.push(format!("{} {}", self.locale().t(Key::StatusSample), img.name));

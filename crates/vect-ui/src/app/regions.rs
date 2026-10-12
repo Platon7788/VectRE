@@ -52,9 +52,8 @@ impl App {
     /// Пользователь решил об области `start`: в слот и, если вкладка в
     /// проекте, в `.vectre`.
     pub(crate) fn set_region_policy(&mut self, image_id: u64, start: u64, policy: RegionPolicy) {
-        let project = (!crate::view::is_scratch(image_id))
-            .then(|| self.view.project_path().map(std::path::Path::to_path_buf))
-            .flatten();
+        // MP-1: решение — в проект самой вкладки.
+        let project = self.view.project_of_tab(image_id).map(std::path::Path::to_path_buf);
         self.send_job(Job::SetRegionPolicy { image_id, start, policy, project });
     }
 

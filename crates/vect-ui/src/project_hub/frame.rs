@@ -10,6 +10,7 @@ use egui_vtable::{DropPositions, Selection, TableConfig, virtual_table_with};
 use egui_vtree::{NodeId, TreeConfig, virtual_tree_with};
 use vect_theme::Tokens;
 
+use super::Open;
 use super::actions::{keyboard, on_free_events, on_tree_events};
 use super::menu::context_menu;
 use super::model::{Op, SampleMeta, Src, View, path_key};
@@ -34,8 +35,10 @@ pub(crate) fn show(
     state: &mut ProjectModalState,
 ) -> HubRequest {
     let ctx = ui.ctx().clone();
-    let current = env.view.project_path().map(Path::to_path_buf);
-    let current = current.as_deref();
+    // MP-1: открытые проекты — все «текущие» в дереве; активный — цель
+    // действий по умолчанию.
+    let all = env.view.project_paths();
+    let current = Open { active: env.view.active_project(), all: &all };
     let mut req = HubRequest::None;
     let busy = state.is_busy();
 
@@ -188,7 +191,7 @@ fn prepare(
     ctx: &egui::Context,
     env: &HubEnv<'_>,
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
     locale: Locale,
     req: &mut HubRequest,
 ) {
@@ -218,8 +221,8 @@ fn prepare(
             projects.push(p);
         }
     };
-    if let Some(c) = current {
-        push(c.to_path_buf());
+    for c in current.all {
+        push(c.clone());
     }
     for p in &env.settings.application.recent_projects {
         push(PathBuf::from(p));
@@ -232,7 +235,7 @@ fn prepare(
     state.projects = projects;
     if state.fresh {
         state.expanded.clear();
-        if let Some(c) = current {
+        for c in current.all {
             state.expanded.insert(path_key(c));
         }
         state.expanded_gen += 1;
@@ -344,7 +347,7 @@ fn prepare(
 /// запросить.
 pub(super) fn stage_deletes_after_read(
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
     locale: Locale,
 ) {
     if state.delete_after_read.is_empty() {
@@ -382,7 +385,7 @@ fn rebuild(
     ctx: &egui::Context,
     env: &HubEnv<'_>,
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
     locale: Locale,
 ) {
     // RV-H 28: состояние семплов текущего проекта («Открыт», «Разблокирован»,
@@ -430,7 +433,7 @@ fn rebuild(
         state.prober.want(ctx, &f.meta.path, f.meta.sha256.is_none());
     }
 
-    let work = |id: u64| work_state(env.view, env.unlocked, id);
+    let work = |project: &Path, record: u64| work_state(env.view, env.unlocked, project, record);
     let expanded_set = &state.expanded;
     let expanded = |p: &Path| expanded_set.contains(&path_key(p));
     let cx = BuildCtx { locale, palette, prober: &state.prober, work: &work, expanded: &expanded };
@@ -475,7 +478,7 @@ fn rebuild(
     }
     if state.tree.selection_len() == 0
         && state.free_state.selection_len() == 0
-        && let Some(c) = current
+        && let Some(c) = current.active
         && let Some(&id) = new_ids.get(&rows::project_key(c))
     {
         state.tree.select(id);
@@ -483,8 +486,15 @@ fn rebuild(
     }
 }
 
-/// Состояние семпла `id` текущего проекта в рабочей области.
-fn work_state(view: &ViewState, unlocked: &HashSet<u64>, id: u64) -> Option<WorkState> {
+/// Состояние семпла (запись `record` открытого проекта `project`) в
+/// рабочей области — по id его вкладки (MP-1: слот проекта и запись).
+fn work_state(
+    view: &ViewState,
+    unlocked: &HashSet<u64>,
+    project: &Path,
+    record: u64,
+) -> Option<WorkState> {
+    let id = view.tab_id_in(project, record)?;
     if matches!(view.functions_of(id), Some(LoadState::Ready(_))) {
         Some(WorkState::Analyzed)
     } else if unlocked.contains(&id) {
@@ -506,7 +516,7 @@ fn work_fingerprint(projection: &View, view: &ViewState, unlocked: &HashSet<u64>
         if let model::SamplesView::Ready(samples) = &p.samples {
             for s in samples.iter().filter(|s| s.pending.is_none()) {
                 if let Some(id) = s.image_id {
-                    (id, work_state(view, unlocked, id)).hash(&mut h);
+                    (id, work_state(view, unlocked, &p.path, id)).hash(&mut h);
                 }
             }
         }

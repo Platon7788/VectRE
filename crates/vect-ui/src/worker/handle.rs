@@ -19,6 +19,7 @@ use super::snapshot::{load_catalog, search_of, snapshot_of, xrefs_of};
 use super::{JobInbox, Loaded, Opened, Out, ProjectSink, perf, seeds};
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 use crate::sample_probe::SampleProbe;
+use crate::view::record_of;
 use crate::view::{FunctionRow, FunctionSnapshot, StrRow};
 
 pub(super) fn handle_job(
@@ -117,7 +118,7 @@ pub(super) fn handle_job(
             // UI-C-12: отказ чтения — не «seed'ов нет»: UI узнаёт об этом
             // и не сохраняет индекс, посчитанный без них.
             let user_seeds: Arc<[u64]> = match project.as_deref() {
-                Some(p) => match load_user_seeds(project_io, p, image_id) {
+                Some(p) => match load_user_seeds(project_io, p, record_of(image_id)) {
                     Ok(seeds) => seeds,
                     Err(err) => {
                         tracing::warn!(image_id, %err, "user_functions read failed");
@@ -132,7 +133,7 @@ pub(super) fn handle_job(
             // вход базы слота; ошибка чтения — без них (авто), с warn'ом.
             let regions = match project.as_deref() {
                 Some(p) => project_io
-                    .read(p, move |proj| proj.region_policies_of_image(image_id))
+                    .read(p, move |proj| proj.region_policies_of_image(record_of(image_id)))
                     .unwrap_or_else(|err| {
                         tracing::warn!(image_id, %err, "region_policy read failed");
                         std::collections::BTreeMap::new()
@@ -200,7 +201,9 @@ pub(super) fn handle_job(
             // открытие слота внутри не считается (у него свой отчёт).
             let mut index_phase = Some(perf.begin(vect_perf::Phase::Discovery));
             let cached = match project.as_ref() {
-                Some(project_path) => try_load_function_index(project_io, project_path, image_id),
+                Some(project_path) => {
+                    try_load_function_index(project_io, project_path, record_of(image_id))
+                }
                 None => Ok(None),
             };
             // Кэш экономит discovery, но не открытие: без `Opened` у

@@ -10,10 +10,11 @@
 //!
 //! Тождество образца — хеш вкладки ([`crate::view::ViewState::tab_of_sample`]),
 //! не id и не путь: id вкладки без проекта — от хеша, id образа проекта —
-//! номер записи `.vectre`, путь — у копии другой. MP-1..3 (несколько
-//! проектов сразу) наследует проверку по всем вкладкам как есть; меняется
-//! только место вкладки ([`App::sample_place_label`]): проект вкладки станет
-//! её собственным, а не `view.project_path()`.
+//! номер записи `.vectre` (MP-1: со слотом проекта), путь — у копии
+//! другой. MP-1 (несколько проектов сразу) оставляет проверку по всем
+//! вкладкам: образец двух проектов — тоже одна вкладка (GUI-хост MCP
+//! выдаёт `imgN` по пути вкладки; вкладка на (проект, образец) — MP-3).
+//! Место вкладки ([`App::sample_place_label`]) — её собственный проект.
 
 use super::App;
 use crate::confirm::{ConfirmKind, loose_place};
@@ -27,9 +28,10 @@ impl App {
         self.view.tab_of_sample(&image.sha256).filter(|&id| id != image.image_id)
     }
 
-    /// Проект вкладки образца — для текстов (путь `.vectre`).
-    pub(super) fn sample_place_label(&self, _image_id: u64) -> String {
-        self.view.project_path().map(|p| p.display().to_string()).unwrap_or_default()
+    /// Проект вкладки образца — для текстов (путь `.vectre`); у вкладки без
+    /// проекта — пусто.
+    pub(super) fn sample_place_label(&self, image_id: u64) -> String {
+        self.view.project_of_tab(image_id).map(|p| p.display().to_string()).unwrap_or_default()
     }
 
     /// Тост «уже открыт …» про вкладку `id`.
@@ -98,22 +100,27 @@ impl App {
     /// проекта нет): одна вкладка — правило соблюдено, но правки пойдут в
     /// файл образца, не в проект, — сказать, где они и как работать в проекте.
     fn hint_sample_in_project(&mut self, image: &ImageTab) {
-        let Some(project) = self.view.project_path() else {
-            return;
-        };
-        let Some(project_hub::SamplesPeek::Ready(list)) = self.project_modal.peek(project) else {
-            return;
-        };
-        if image.sha256 == [0u8; 32] || !list.iter().any(|r| r.sha256 == image.sha256) {
+        if image.sha256 == [0u8; 32] {
             return;
         }
+        // MP-1: первый из открытых проектов, где образец записан.
+        let holder = self.view.projects().iter().find_map(|p| {
+            let Some(project_hub::SamplesPeek::Ready(list)) = self.project_modal.peek(&p.path)
+            else {
+                return None;
+            };
+            list.iter().any(|r| r.sha256 == image.sha256).then(|| p.path.display().to_string())
+        });
+        let Some(holder) = holder else {
+            return;
+        };
         let store = vect_project::samples::store_path;
         let store = self.sample_store_dir().map(|d| store(&d, &image.sha256).display().to_string());
         let loc = self.locale();
         let text = loc
             .t(Key::SampleInProjectHint)
             .replace("{name}", &image.name)
-            .replace("{project}", &self.sample_place_label(0))
+            .replace("{project}", &holder)
             .replace("{where}", &loose_place(loc, store.as_deref()));
         self.toasts.push_info(text);
     }

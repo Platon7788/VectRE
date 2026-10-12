@@ -40,7 +40,8 @@ impl App {
             let overlay = self.view.overlay_of_image(id);
             let path = img.path.clone();
             let pdb = sidecar_pdb_path(&img.path);
-            let project = self.view.project_path().map(PathBuf::from);
+            // MP-1: индекс и seed'ы — из проекта самой вкладки.
+            let project = self.view.project_of_tab(id).map(PathBuf::from);
             let sha = vect_perf::sha_prefix(&img.sha256);
             self.perf_sessions.entry(id).or_insert_with(|| PerfSession {
                 image: img.name.clone(),

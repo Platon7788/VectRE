@@ -16,7 +16,7 @@ impl Fixture {
     fn base(&self) -> Base<'_> {
         Base {
             projects: &self.projects,
-            current: self.current.as_deref(),
+            current: Open { active: self.current.as_deref(), all: self.current.as_slice() },
             peeks: &self.peeks,
             free: &self.free,
             loading: &not_loading,

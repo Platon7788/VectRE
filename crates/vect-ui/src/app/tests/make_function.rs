@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn make_function_here_without_project_shows_a_toast_and_does_not_send_a_job() {
     let mut app = app_with_exec_section();
-    assert!(app.view.project_path().is_none());
+    assert!(app.view.active_project().is_none());
     app.make_function_here(crate::SCRATCH_IMAGE_ID, 0x1400_2000);
     assert!(!app.toasts.is_empty(), "MakeFunctionNoProject toast");
     assert!(

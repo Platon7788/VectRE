@@ -130,8 +130,8 @@ fn a_hub_sample_of_a_project_being_opened_asks_too() {
     app.phase = Phase::Main;
     let lid = scratch_image_id(&SHA);
     app.handle_msg(Msg::OpenedScratch { image: loose("p.exe") });
-    app.pending_hub_sample = Some(7);
     let path = project_path("pending");
+    app.pending_hub_sample = Some((path.clone(), 7));
     app.handle_msg(Msg::OpenedProject {
         path: path.clone(),
         images: vec![record(7, "p.exe")],

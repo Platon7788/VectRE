@@ -40,6 +40,9 @@ pub fn kind_tag(kind: ImageKind) -> &'static str {
 pub struct SampleTabItem {
     pub image_id: u64,
     pub name: String,
+    /// Заголовок: имя файла и, когда открыто больше одного проекта, —
+    /// проект вкладки (MP-1, [`TabPlace::tag`]).
+    pub title: String,
     pub kind: ImageKind,
     pub tooltip: String,
     pub unlocked: bool,
@@ -62,7 +65,7 @@ pub struct SampleTabItem {
 
 impl TabItem for SampleTabItem {
     fn title(&self) -> &str {
-        &self.name
+        &self.title
     }
 
     fn tooltip(&self) -> Option<&str> {
@@ -128,6 +131,44 @@ fn tag_ink(preferred: Color32) -> Color32 {
     vect_theme::lift(preferred, &under, AA_TEXT)
 }
 
+/// MP-1: чья вкладка — для заголовка и подсказки. Вкладка без проекта —
+/// `None` (подсказка — путь файла).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabPlace<'a> {
+    /// Короткое имя проекта в заголовке — когда открыто больше одного
+    /// проекта (иначе `None`: однопроектный вид не меняется).
+    pub tag: Option<&'a str>,
+    /// Путь `.vectre` — первая строка подсказки.
+    pub tip: &'a str,
+}
+
+/// Заголовок вкладки: имя и, если есть, проект.
+fn title_of(name: &str, place: Option<TabPlace<'_>>) -> String {
+    match place.and_then(|p| p.tag) {
+        Some(tag) => format!("{name} · {tag}"),
+        None => name.to_owned(),
+    }
+}
+
+/// Из чего собраны заголовок и подсказка вкладки (UI-V-22, MP-1).
+type TipSrc = (Option<String>, Option<String>, String, std::path::PathBuf);
+
+fn tip_src_of(name: &str, place: Option<TabPlace<'_>>, path: &std::path::Path) -> TipSrc {
+    (
+        place.map(|p| p.tip.to_owned()),
+        place.and_then(|p| p.tag).map(str::to_owned),
+        name.to_owned(),
+        path.to_path_buf(),
+    )
+}
+
+fn same_src(src: &TipSrc, name: &str, place: Option<TabPlace<'_>>, path: &std::path::Path) -> bool {
+    src.0.as_deref() == place.map(|p| p.tip)
+        && src.1.as_deref() == place.and_then(|p| p.tag)
+        && src.2 == name
+        && src.3 == path
+}
+
 /// События полосы, которые App разбирает после [`SampleTabs::render`], в
 /// порядке возникновения за кадр.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,10 +206,10 @@ pub enum TabMenu {
 pub struct SampleTabs {
     ctl: TabControl<SampleTabItem>,
     by_iid: HashMap<u64, TabId>,
-    /// UI-V-22: из чего собрана подсказка вкладки (проект, путь) —
-    /// подсказка и заголовок пересобираются только при их смене, не на
+    /// UI-V-22: из чего собраны подсказка и заголовок вкладки (проект,
+    /// его метка, имя, путь) — они пересобираются только при их смене, не на
     /// каждый кадр.
-    tip_src: HashMap<u64, (Option<String>, std::path::PathBuf)>,
+    tip_src: HashMap<u64, TipSrc>,
     /// Вкладка, чьё меню открыто (правый клик), пока меню на экране.
     menu_tab: Option<TabId>,
     /// Язык подписей AccessKit полосы (`close_label` …), уже в конфиге.
@@ -281,11 +322,11 @@ impl SampleTabs {
     ///
     /// `busy` и `dirty` — замыкания, а не мапы, чтобы спросить App без
     /// лишнего клона.
-    pub fn sync(
+    pub fn sync<'p>(
         &mut self,
         images: &[ImageTab],
         current: Option<u64>,
-        project_tip: Option<&str>,
+        place: impl Fn(u64) -> Option<TabPlace<'p>>,
         unlocked: &HashSet<u64>,
         busy: impl Fn(u64) -> Option<(usize, usize)>,
         dirty: impl Fn(u64) -> bool,
@@ -305,8 +346,13 @@ impl SampleTabs {
             self.tip_src.remove(&iid);
         }
         // 2) Добавить / обновить.
-        let tooltip_of = |img: &ImageTab| match project_tip {
-            Some(proj) => format!("{proj}\n{}", img.path.display()),
+        let tooltip_of = |img: &ImageTab, place: Option<TabPlace<'_>>| match place {
+            Some(p) => format!(
+                "{}
+{}",
+                p.tip,
+                img.path.display()
+            ),
             None => img.path.display().to_string(),
         };
         for img in images {
@@ -314,37 +360,36 @@ impl SampleTabs {
             let busy_v = busy(img.image_id);
             let dirty_v = dirty(img.image_id);
             let active_v = current == Some(img.image_id);
+            let place_v = place(img.image_id);
             if let Some(&tid) = self.by_iid.get(&img.image_id) {
                 let tip_changed = self
                     .tip_src
                     .get(&img.image_id)
-                    .is_none_or(|(proj, path)| proj.as_deref() != project_tip || *path != img.path);
+                    .is_none_or(|src| !same_src(src, &img.name, place_v, &img.path));
                 if let Some(it) = self.ctl.get_mut(tid) {
-                    if it.name != img.name {
-                        // Имя сменилось (rename файла в проекте) — иначе без
-                        // аллокаций на кадр.
+                    if tip_changed {
+                        // Имя сменилось (rename файла в проекте) или проект
+                        // вкладки — иначе без аллокаций на кадр.
                         it.name.clone_from(&img.name);
+                        it.title = title_of(&img.name, place_v);
+                        it.tooltip = tooltip_of(img, place_v);
                     }
                     it.kind = img.kind;
-                    if tip_changed {
-                        it.tooltip = tooltip_of(img);
-                    }
                     it.unlocked = unlocked_v;
                     it.busy = busy_v;
                     it.dirty = dirty_v;
                     it.active = active_v;
                 }
                 if tip_changed {
-                    self.tip_src
-                        .insert(img.image_id, (project_tip.map(str::to_owned), img.path.clone()));
+                    self.tip_src.insert(img.image_id, tip_src_of(&img.name, place_v, &img.path));
                 }
             } else {
-                let tooltip = tooltip_of(img);
-                self.tip_src
-                    .insert(img.image_id, (project_tip.map(str::to_owned), img.path.clone()));
+                let tooltip = tooltip_of(img, place_v);
+                self.tip_src.insert(img.image_id, tip_src_of(&img.name, place_v, &img.path));
                 let tid = self.ctl.add(SampleTabItem {
                     image_id: img.image_id,
                     name: img.name.clone(),
+                    title: title_of(&img.name, place_v),
                     kind: img.kind,
                     tooltip,
                     unlocked: unlocked_v,

@@ -102,7 +102,7 @@ impl App {
                 self.settings.remember_project(&path);
                 self.save_settings();
             }
-            HubRequest::CloseWorkspaceProject => self.close_workspace_project(),
+            HubRequest::CloseWorkspaceProject(path) => self.close_project(&path),
         }
         if let Some(outcome) = project_hub::show_confirm(&ctx, &mut self.project_modal, locale) {
             match outcome {
@@ -118,29 +118,23 @@ impl App {
         self.project_modal.on_closed();
     }
 
-    /// Закрыть проект рабочей области (файлы не меняются).
-    fn close_workspace_project(&mut self) {
-        self.forget_project_state();
-        self.view.close_project();
-        self.project_watcher = None;
-        self.invalidate_search();
-    }
-
     /// «Принять»: разрушительный план — сначала подтверждение.
     fn hub_accept(&mut self, focus: Option<project_hub::Focus>) {
         if self.project_modal.is_busy() {
             return;
         }
-        let current = self.view.project_path().map(Path::to_path_buf);
-        if let Some(focus) = self.project_modal.request_accept(current.as_deref(), focus) {
+        let all = self.view.project_paths();
+        let current = project_hub::Open { active: self.view.active_project(), all: &all };
+        if let Some(focus) = self.project_modal.request_accept(current, focus) {
             self.hub_start(focus);
         }
     }
 
     /// Исполнить план; пустой — сразу открыть выбранное и закрыть хаб.
     fn hub_start(&mut self, focus: Option<project_hub::Focus>) {
-        let current = self.view.project_path().map(Path::to_path_buf);
-        if !self.project_modal.start(current.as_deref(), focus.clone()) {
+        let all = self.view.project_paths();
+        let current = project_hub::Open { active: self.view.active_project(), all: &all };
+        if !self.project_modal.start(current, focus.clone()) {
             self.close_hub();
             self.open_hub_focus(focus);
         }
@@ -177,12 +171,13 @@ impl App {
         let job = match action {
             project_hub::Action::File(op) => {
                 if let ProjectFileOp::Delete { path, .. } = &op
-                    && self.view.project_path().is_some_and(|c| project_hub::same_path(c, path))
+                    && let Some(slot) = self.view.project_slot(path)
                 {
                     // Файл уходит — сохранять индекс некуда; образы проекта
                     // забываются до удаления, чтобы писатель его не держал.
-                    self.dirty_tabs.clear();
-                    self.close_workspace_project();
+                    // MP-1: только его вкладки — другие проекты открыты.
+                    self.dirty_tabs.retain(|&id| crate::view::slot_of(id) != Some(slot));
+                    self.close_project(&path.clone());
                 }
                 Job::ProjectFile { op }
             }
@@ -241,19 +236,17 @@ impl App {
             }
             Msg::RemovedImage { image_id } => {
                 self.analysis.finish();
-                // Id образа — нумерация *его* проекта: вкладку закрываем,
-                // только если это проект рабочей области.
-                let here = claim.as_ref().is_some_and(|c| match &c.action {
-                    project_hub::Action::Remove { project, .. } => self
-                        .view
-                        .project_path()
-                        .is_some_and(|cur| project_hub::same_path(cur, project)),
-                    _ => false,
+                // Id образа — номер записи *его* проекта: вкладку закрываем,
+                // только если этот проект открыт (MP-1: её id — со слотом).
+                let tab = claim.as_ref().and_then(|c| match &c.action {
+                    project_hub::Action::Remove { project, .. } => {
+                        self.view.tab_id_in(project, image_id)
+                    }
+                    _ => None,
                 });
-                if here {
-                    self.drop_removed_image(image_id);
-                } else {
-                    self.project_modal.forget_peeks();
+                match tab {
+                    Some(tab) => self.drop_removed_image(tab),
+                    None => self.project_modal.forget_peeks(),
                 }
             }
             _ => {}
@@ -264,12 +257,12 @@ impl App {
         }
     }
 
-    /// Образ `image_id` ушёл из проекта `from` в другой (RV-D 14): вкладку
-    /// закрываем, только если `from` — проект рабочей области (id — его
-    /// нумерация); просмотры хаба устарели в любом случае.
-    pub(super) fn after_move(&mut self, from: &Path, image_id: u64) {
-        if self.view.project_path().is_some_and(|cur| project_hub::same_path(cur, from)) {
-            self.drop_removed_image(image_id);
+    /// Образ (запись `record`) ушёл из проекта `from` в другой (RV-D 14):
+    /// вкладку закрываем, только если `from` открыт (MP-1: id вкладки —
+    /// слот `from` и запись); просмотры хаба устарели в любом случае.
+    pub(super) fn after_move(&mut self, from: &Path, record: u64) {
+        if let Some(tab) = self.view.tab_id_in(from, record) {
+            self.drop_removed_image(tab);
         }
         self.project_modal.forget_peeks();
     }
@@ -294,23 +287,24 @@ impl App {
         let Some(focus) = focus else {
             return;
         };
-        let current = self.view.project_path().map(Path::to_path_buf);
-        let is_current =
-            |p: &Path| current.as_deref().is_some_and(|c| project_hub::same_path(c, p));
+        // MP-1: открытый проект — уже открыт (он становится активным),
+        // другой — открывается рядом, вкладки открытых остаются.
         match focus {
             project_hub::Focus::Project(path) => {
-                if !is_current(&path) {
-                    self.nav.selected = NavItem::Workspace;
-                    self.queue_open(path);
+                if self.view.activate_project(&path) {
+                    return;
                 }
+                self.nav.selected = NavItem::Workspace;
+                self.queue_open(path);
             }
             project_hub::Focus::Sample { project, image_id } => {
                 self.nav.selected = NavItem::Workspace;
-                if is_current(&project) {
-                    self.open_project_sample(image_id);
-                } else {
-                    self.pending_hub_sample = Some(image_id);
-                    self.queue_open(project);
+                match self.view.tab_id_in(&project, image_id) {
+                    Some(tab) => self.open_project_sample(tab),
+                    None => {
+                        self.pending_hub_sample = Some((project.clone(), image_id));
+                        self.queue_open(project);
+                    }
                 }
             }
             project_hub::Focus::Free(path) => {
@@ -356,10 +350,10 @@ impl App {
                     .retain(|p| !project_hub::same_path(Path::new(p), &from));
                 self.settings.remember_project(&to);
                 self.project_modal.forget_peeks();
-                if self.view.project_path().is_some_and(|c| project_hub::same_path(c, &from)) {
-                    self.view.set_project_path_only(to.clone());
+                if self.view.project_slot(&from).is_some() {
+                    self.view.set_project_path_only(&from, to.clone());
                     // Live-watcher переезжает на новый файл.
-                    self.project_watcher = None;
+                    self.project_watchers.retain(|p, _| !project_hub::same_path(p, &from));
                     self.spawn_project_watcher(to);
                 }
                 self.save_settings();

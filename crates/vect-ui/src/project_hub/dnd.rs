@@ -38,6 +38,7 @@ use egui_vtable::{
 };
 use egui_vtree::{NodeId, TreeEvents, TreeNode, TreeNodeCtx, dragged_nodes};
 
+use super::Open;
 use super::actions::move_items;
 use super::model::{self, SamplesView, View, same_path};
 use super::rows::{FreeRow, TreeRow, TreeWhat};
@@ -266,7 +267,7 @@ pub(super) fn on_tree(
     ctx: &egui::Context,
     ev: &TreeEvents,
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
     locale: Locale,
 ) {
     if ev.drag_started.is_some()
@@ -293,7 +294,7 @@ pub(super) fn on_free(
     ctx: &egui::Context,
     ev: &TableEvents,
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
     locale: Locale,
 ) {
     if ev.drag_started.is_some()
@@ -319,7 +320,7 @@ pub(super) fn on_free(
 /// плана.
 fn drop_into(
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
     locale: Locale,
     p: &RowDragPayload,
     target: Target,

@@ -11,7 +11,7 @@ use super::{App, SETTINGS_SAVE_DEBOUNCE};
 use crate::i18n::Key;
 use crate::listing_doc::ListingDoc;
 use crate::settings;
-use crate::view::{LoadState, is_scratch};
+use crate::view::{LoadState, is_scratch, slot_of};
 use crate::worker::Job;
 
 // Только для ссылок в доках (`cargo doc --document-private-items`).
@@ -100,7 +100,7 @@ impl App {
                     IndexBlock::Scratch => loc
                         .t(Key::SaveScratchTab)
                         .replace("{name}", &name)
-                        .replace("{project}", &self.project_file_name()),
+                        .replace("{project}", &self.project_file_name(None)),
                     IndexBlock::NotReady => loc.t(Key::SaveNotReady).to_owned(),
                     IndexBlock::SeedsUnread => {
                         loc.t(Key::IndexNotSaved).replace("{err}", loc.t(Key::SaveBlockedSeeds))
@@ -123,10 +123,14 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Имя файла открытого проекта (для текстов тостов).
-    pub(super) fn project_file_name(&self) -> String {
-        self.view
-            .project_path()
+    /// Имя файла проекта вкладки `image_id` (`None` — активного) для
+    /// текстов тостов.
+    pub(super) fn project_file_name(&self, image_id: Option<u64>) -> String {
+        let project = match image_id {
+            Some(id) => self.view.project_of_tab(id),
+            None => self.view.active_project(),
+        };
+        project
             .and_then(Path::file_name)
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
@@ -138,11 +142,11 @@ impl App {
     /// touching open tabs or snapshots.
     pub(super) fn reload_project_overlay(&mut self) {
         let loc = self.locale();
-        let Some(path) = self.view.project_path().map(Path::to_path_buf) else {
+        let Some(path) = self.view.active_project().map(Path::to_path_buf) else {
             self.toasts.push_warn(loc.t(Key::ReloadNoProject));
             return;
         };
-        self.manual_reload = true;
+        self.manual_reload = Some(path.clone());
         self.send_job(Job::ReloadProjectOverlay { project: path });
     }
 
@@ -152,7 +156,7 @@ impl App {
     /// что и Ctrl+R / кнопка «reload»; UI-thread не трогается.
     ///
     /// Отказ `notify::start` (WSL без inotify, права fs, «не тот»
-    /// backend) — молчаливый: `project_watcher` останется `None`,
+    /// backend) — молчаливый: записи в `project_watchers` не будет,
     /// user всё ещё может нажать Ctrl+R. Ошибка идёт в `tracing::warn!`
     /// — не toast: watcher — фонa, а не действие пользователя.
     pub(super) fn spawn_project_watcher(&mut self, path: PathBuf) {
@@ -175,7 +179,7 @@ impl App {
         match crate::watcher::ProjectWatcher::start(path.clone(), on_change) {
             Ok(w) => {
                 tracing::debug!(path = %path.display(), "project file watcher armed");
-                self.project_watcher = Some(w);
+                self.project_watchers.insert(path, w);
             }
             Err(err) => {
                 tracing::warn!(
@@ -183,7 +187,6 @@ impl App {
                     %err,
                     "project file watcher unavailable — Ctrl+R reload still works"
                 );
-                self.project_watcher = None;
             }
         }
     }
@@ -208,10 +211,16 @@ impl App {
 
     /// Задание писателю с индексом функций образа или почему его нет.
     fn function_index_job(&self, image_id: u64) -> Result<Job, IndexBlock> {
-        let project = self.view.project_path().ok_or(IndexBlock::NoProject)?.to_path_buf();
         if is_scratch(image_id) {
-            return Err(IndexBlock::Scratch);
+            return Err(if self.view.projects().is_empty() {
+                IndexBlock::NoProject
+            } else {
+                IndexBlock::Scratch
+            });
         }
+        // MP-1: индекс — в проект самой вкладки.
+        let project =
+            self.view.project_of_tab(image_id).ok_or(IndexBlock::NoProject)?.to_path_buf();
         if self.index_incomplete.contains(&image_id) {
             return Err(IndexBlock::SeedsUnread);
         }
@@ -279,13 +288,22 @@ impl App {
     /// живому слоту (`Job::ApplySeeds`); снятые seed'ы снимает разница
     /// списка (`Msg::FunctionsDelta`), а не App: функция снятого seed'а
     /// может остаться найденной обходом (её вызывает другая).
-    pub(super) fn apply_seeds_reload(&mut self, user_functions: BTreeMap<u64, Vec<u64>>) {
+    ///
+    /// MP-1: снимок — одного проекта (слот `slot`, ключи — id его вкладок):
+    /// seed'ы других проектов он не трогает.
+    pub(super) fn apply_seeds_reload(
+        &mut self,
+        slot: u32,
+        user_functions: BTreeMap<u64, Vec<u64>>,
+    ) {
+        let mine = |id: u64| slot_of(id) == Some(slot);
         let mut disk = seeds_by_image(user_functions);
-        for u in &self.unacked_seeds {
+        disk.retain(|&id, _| mine(id));
+        for u in self.unacked_seeds.iter().filter(|u| mine(u.image_id)) {
             disk.entry(u.image_id).or_default().insert(u.rva);
         }
         let mut images: BTreeSet<u64> = disk.keys().copied().collect();
-        images.extend(self.project_seeds.keys().copied());
+        images.extend(self.project_seeds.keys().copied().filter(|&id| mine(id)));
         for image_id in images {
             let now = disk.remove(&image_id).unwrap_or_default();
             let before = self.project_seeds.get(&image_id).cloned().unwrap_or_default();
@@ -339,29 +357,37 @@ impl App {
     /// У изменившихся образов листинг, перекрёстки, граф и кэш имён
     /// пересобираются, full-снимки их функций запрашиваются заново. Тост —
     /// только если что-то изменилось (или reload просил пользователь).
+    ///
+    /// MP-1: снимок — проекта `path` (ключи — id вкладок его слота); имена и
+    /// комментарии других проектов не трогаются.
     pub(super) fn apply_project_reload(
         &mut self,
+        path: &Path,
         mut overlay: BTreeMap<(u64, u64), String>,
         mut comments: BTreeMap<(u64, u64), String>,
     ) {
+        let Some(slot) = self.view.project_slot(path) else {
+            return;
+        };
+        let mine = |id: u64| slot_of(id) == Some(slot);
         // F27: неподтверждённое снятие имени — «overlay нет», не overlay `""`
         // (строка показала бы пустое имя до следующего reload).
-        for u in &self.unacked_renames {
+        for u in self.unacked_renames.iter().filter(|u| mine(u.image_id)) {
             if u.text.trim().is_empty() {
                 overlay.remove(&(u.image_id, u.rva));
             } else {
                 overlay.insert((u.image_id, u.rva), u.text.clone());
             }
         }
-        for u in &self.unacked_comments {
+        for u in self.unacked_comments.iter().filter(|u| mine(u.image_id)) {
             if u.text.trim().is_empty() {
                 comments.remove(&(u.image_id, u.rva));
             } else {
                 comments.insert((u.image_id, u.rva), u.text.clone());
             }
         }
-        let mut changed = self.view.replace_overlay(overlay);
-        changed.extend(self.view.replace_comments(comments));
+        let mut changed = self.view.replace_overlay(slot, overlay);
+        changed.extend(self.view.replace_comments(slot, comments));
         // RV-H H3 (17): только изменившиеся образы. Прежде reload
         // (любой — watcher на каждую запись MCP) поднимал версии строк всех
         // вкладок и перезапускал все поиски: таблицы Функций
@@ -371,7 +397,11 @@ impl App {
         for &image_id in &changed {
             self.names_changed(image_id);
         }
-        let manual = std::mem::take(&mut self.manual_reload);
+        let manual =
+            self.manual_reload.as_deref().is_some_and(|p| crate::project_hub::same_path(p, path));
+        if manual {
+            self.manual_reload = None;
+        }
         if !changed.is_empty() || manual {
             let loc = self.locale();
             self.toasts.push_info(loc.t(Key::ReloadDone));

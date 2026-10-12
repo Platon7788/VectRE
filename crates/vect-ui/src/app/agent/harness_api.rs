@@ -55,9 +55,19 @@ impl App {
         self.close_sample_tab(image_id);
     }
 
+    /// MP-1: проект открыт.
+    pub(crate) fn harness_project_open(&self, project: &std::path::Path) -> bool {
+        self.view.project_slot(project).is_some()
+    }
+
+    /// MP-1: пользователь закрыл проект в хабе.
+    pub(crate) fn harness_close_project(&mut self, project: &std::path::Path) {
+        self.close_project(project);
+    }
+
     /// Пользователь открыл проект и в хабе — образ `sample` вкладкой.
     pub(crate) fn harness_open_project(&mut self, project: PathBuf, sample: u64) {
-        self.pending_hub_sample = Some(sample);
+        self.pending_hub_sample = Some((project.clone(), sample));
         self.queue_open(project);
     }
 
@@ -123,7 +133,7 @@ impl App {
 
     /// Ctrl+R: перечитать overlay проекта с диска.
     pub(crate) fn harness_reload_project(&mut self) {
-        if let Some(project) = self.view.project_path().map(PathBuf::from) {
+        if let Some(project) = self.view.active_project().map(PathBuf::from) {
             self.send_job(Job::ReloadProjectOverlay { project });
         }
     }

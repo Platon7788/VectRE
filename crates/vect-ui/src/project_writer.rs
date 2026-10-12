@@ -75,7 +75,11 @@ fn settled_stamp(path: &Path, revision: u64) -> Option<Stamp> {
 /// это наше эхо, перечитывать нечего. Если между нашими пачками файл
 /// менял кто-то ещё, отпечаток сбрасывается, и следующее событие
 /// watcher'а честно перечитает проект.
-type OwnStamp = Arc<Mutex<Option<Stamp>>>;
+///
+/// MP-1: по отпечатку на файл — у каждого открытого проекта (и хранилища
+/// образца) свой; пачка в одном файле не стирает «наше» другого, и эхо
+/// записи в проект A после пачки в B не перечитывает A заново.
+type OwnStamp = Arc<Mutex<std::collections::HashMap<PathBuf, Stamp>>>;
 
 /// Как открыт проект в пачке.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,7 +150,7 @@ impl Session {
         if self.open.is_none() {
             yield_to_waiters(path);
             let before = stamp_of(path);
-            let own = self.own.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let own = self.own.lock().unwrap_or_else(PoisonError::into_inner).get(path).cloned();
             if own.is_none() || before != own {
                 self.foreign_change = true;
             }
@@ -197,7 +201,15 @@ impl Session {
         } else {
             revision.and_then(|r| settled_stamp(&path, r))
         };
-        *self.own.lock().unwrap_or_else(PoisonError::into_inner) = after;
+        let mut own = self.own.lock().unwrap_or_else(PoisonError::into_inner);
+        match after {
+            Some(stamp) => {
+                own.insert(path, stamp);
+            }
+            None => {
+                own.remove(&path);
+            }
+        }
         self.foreign_change = false;
         self.synced = false;
     }
@@ -271,7 +283,7 @@ impl ProjectWriter {
 
     fn spawn_with(opener: Opener) -> Self {
         let (tx, rx) = mpsc::channel();
-        let own: OwnStamp = Arc::new(Mutex::new(None));
+        let own: OwnStamp = Arc::default();
         let session = Session::new(opener, Arc::clone(&own));
         // Same stack as the pool (`WORKER_STACK_SIZE`): the writer serializes
         // the project state the pool produced.
@@ -318,7 +330,7 @@ impl WriterHandle {
     /// UI-C-9: файл `path` сейчас ровно такой, каким его оставила наша
     /// последняя пачка, — событие watcher'а об этом файле наше эхо.
     pub fn is_own_echo(&self, path: &Path) -> bool {
-        let own = self.own.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let own = self.own.lock().unwrap_or_else(PoisonError::into_inner).get(path).cloned();
         own.is_some_and(|own| own.path == path && stamp_of(path).as_ref() == Some(&own))
     }
 

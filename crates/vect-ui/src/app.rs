@@ -281,16 +281,17 @@ pub struct App {
     string_xrefs_requested: HashSet<(u64, u64)>,
     /// Last checksum mismatch warning (shown until next successful activate).
     checksum_warning: Option<String>,
-    /// Live-watcher `.vectre`: `Some`, пока открыт проект. Другой процесс
-    /// (MCP-tool) переписал файл — debounced-callback шлёт
-    /// `Job::ReloadProjectOverlay` без ожидания `Ctrl+R`. На закрытии /
-    /// смене проекта `None` — dropping разрывает notify-подписку и
-    /// debounce-поток завершается через `raw_rx.recv() == Disconnected`.
-    /// `Option<Result<...>>`, чтобы отказ `notify::start` (WSL без
-    /// inotify, права fs) не мешал ручному Ctrl+R.
-    project_watcher: Option<crate::watcher::ProjectWatcher>,
-    /// After Accept opens another project, activate this sample id once.
-    pending_hub_sample: Option<u64>,
+    /// Live-watcher `.vectre` на каждый открытый проект (MP-1; ключ —
+    /// путь проекта): другой процесс (MCP-tool) переписал файл —
+    /// debounced-callback шлёт `Job::ReloadProjectOverlay` без ожидания
+    /// `Ctrl+R`. Закрытие проекта убирает его запись — dropping разрывает
+    /// notify-подписку, и debounce-поток завершается через
+    /// `raw_rx.recv() == Disconnected`. Отказ `notify::start` (WSL без
+    /// inotify, права fs) — записи нет, ручной Ctrl+R остаётся.
+    project_watchers: HashMap<PathBuf, crate::watcher::ProjectWatcher>,
+    /// After Accept opens another project, activate this sample (project,
+    /// record number) once it is open.
+    pending_hub_sample: Option<(PathBuf, u64)>,
     sample_offer: Option<SampleOffer>,
     /// Автоанализ на образ: несколько образцов анализируются одновременно,
     /// каждый со своей очередью, счётчиком и паузой.
@@ -371,8 +372,9 @@ pub struct App {
     seed_rev: u64,
     /// Номер следующей правки, уходящей писателю (растёт всю сессию).
     next_ticket: u64,
-    /// Ctrl+R / кнопка: тост «перечитано» и без изменений.
-    manual_reload: bool,
+    /// Ctrl+R / кнопка: тост «перечитано» и без изменений — проекту, который
+    /// просили перечитать (MP-1).
+    manual_reload: Option<PathBuf>,
     /// UI-C-17: настройки изменены и ещё не записаны.
     settings_dirty_at: Option<Instant>,
     /// Кэш VA → имя функции на образ, разделяемый через `Arc` со всеми
@@ -536,7 +538,7 @@ impl App {
             type_filter: String::new(),
             string_xrefs_requested: HashSet::new(),
             checksum_warning: None,
-            project_watcher: None,
+            project_watchers: HashMap::new(),
             pending_hub_sample: None,
             sample_offer: None,
             autoanalyze: HashMap::new(),
@@ -561,7 +563,7 @@ impl App {
             unacked_seeds: Vec::new(),
             seed_rev: 0,
             next_ticket: 0,
-            manual_reload: false,
+            manual_reload: None,
             settings_dirty_at: None,
             names_arc_cache: HashMap::new(),
             search_state: crate::search_window::SearchState::default(),
@@ -751,6 +753,9 @@ mod autoanalyze_memory;
 mod live_seeds_test;
 
 #[cfg(test)]
+mod mp_live_test;
+
+#[cfg(test)]
 mod frame_cost;
 
 #[cfg(test)]
@@ -778,6 +783,7 @@ mod one_tab;
 mod panes;
 mod places;
 mod project_io;
+mod projects;
 mod regions;
 mod sample;
 mod sample_store;

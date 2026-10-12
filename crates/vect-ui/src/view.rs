@@ -10,6 +10,7 @@ mod functions;
 mod import_ref;
 mod name_display;
 mod navigation;
+mod projects;
 mod rows;
 mod snapshot;
 mod tabs;
@@ -88,9 +89,41 @@ pub enum NavStatusKind {
 }
 
 /// Старший бит id образа, открытого без `.vectre` («scratch»). Id образов
-/// проекта — малые числа redb (с 1), так что scratch-вкладка никогда не
+/// проекта — номер записи redb (с 1) и слот проекта (MP-1,
+/// [`project_tab_id`]) ниже этого бита, так что scratch-вкладка никогда не
 /// совпадает с образом проекта и переживает его открытие.
 pub const SCRATCH_ID_BASE: u64 = 1 << 63;
+
+/// MP-1: номер записи `.vectre` — младшие 32 бита id вкладки проекта.
+pub const RECORD_BITS: u32 = 32;
+
+/// MP-1: id вкладки образа проекта — слот открытого проекта (порядковый в
+/// сессии, наименьший свободный, [`ViewState::open_project`]) над номером
+/// записи `.vectre`. У первого открытого проекта слот 0 — id вкладки равен
+/// номеру записи, как до MP; у двух проектов с записью 1 — разные id.
+/// `None` — номер записи не помещается в 32 бита (такой проект вкладок не
+/// получает) или слот слишком велик.
+#[must_use]
+pub fn project_tab_id(slot: u32, record: u64) -> Option<u64> {
+    let slot = u64::from(slot);
+    (record >> RECORD_BITS == 0 && slot < (SCRATCH_ID_BASE >> RECORD_BITS))
+        .then_some((slot << RECORD_BITS) | record)
+}
+
+/// MP-1: номер записи `.vectre` по id вкладки проекта (у вкладки без
+/// проекта — сам id: её запись писатель ищет в хранилище образца). Писатель
+/// и пул зовут это на каждом обращении к проекту — id вкладки другого слота
+/// с номером записи не путается.
+#[must_use]
+pub fn record_of(image_id: u64) -> u64 {
+    if is_scratch(image_id) { image_id } else { image_id & ((1u64 << RECORD_BITS) - 1) }
+}
+
+/// MP-1: слот проекта вкладки (`None` — вкладка без проекта).
+#[must_use]
+pub fn slot_of(image_id: u64) -> Option<u32> {
+    (!is_scratch(image_id)).then_some((image_id >> RECORD_BITS) as u32)
+}
 
 /// Id scratch-вкладки — по SHA-256 файла: тот же файл, брошенный дважды, —
 /// та же вкладка, а два разных файла — две вкладки, каждая со своим анализом.
@@ -147,10 +180,21 @@ pub enum ViewStatus {
     XrefsWaitDiscovery,
 }
 
+/// MP-1: открытый проект — слот id его вкладок ([`project_tab_id`]) и файл.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenProject {
+    pub slot: u32,
+    pub path: PathBuf,
+}
+
 /// Вид — чистая функция от снимка и этого состояния (архитектура §8.1).
 #[derive(Debug, Clone, Default)]
 pub struct ViewState {
-    project_path: Option<PathBuf>,
+    /// MP-1: открытые проекты (слот → файл `.vectre`), по слоту.
+    projects: Vec<OpenProject>,
+    /// MP-1: слот проекта, выбранного последним (открытием или вкладкой), —
+    /// активный, когда у текущей вкладки проекта нет.
+    last_project: Option<u32>,
     /// Имена данных и экспортов образа (`Msg::DataNames`): `Ctrl+G`
     /// листинга и переход по `mod!name` к экспорту другой вкладки по любому
     /// имени слота (F14).

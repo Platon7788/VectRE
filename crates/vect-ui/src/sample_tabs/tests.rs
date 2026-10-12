@@ -7,6 +7,7 @@ fn item(kind: ImageKind, active: bool) -> SampleTabItem {
     SampleTabItem {
         image_id: 1,
         name: "L2.bin".into(),
+        title: "L2.bin".into(),
         kind,
         tooltip: "/tmp/L2.bin".into(),
         unlocked: true,
@@ -33,7 +34,7 @@ fn strip(ids: &[u64], current: u64, dirty: &[u64]) -> SampleTabs {
     tabs.sync(
         &images(ids),
         Some(current),
-        None,
+        |_| None,
         &HashSet::new(),
         |_| None,
         |id| dirty.contains(&id),

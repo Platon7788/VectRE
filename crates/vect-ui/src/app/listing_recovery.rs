@@ -109,7 +109,7 @@ impl App {
             pane,
             interrupted,
             epoch: self.image_epoch.get(&image_id).copied(),
-            project: self.view.project_path().map(PathBuf::from),
+            project: self.view.project_of_tab(image_id).map(PathBuf::from),
             image: self
                 .view
                 .images()
@@ -121,7 +121,7 @@ impl App {
 
     fn recovered_target_is_current(&self, item: &RecoveredDraft) -> bool {
         if item.epoch != self.image_epoch.get(&item.image_id).copied()
-            || item.project.as_deref() != self.view.project_path()
+            || item.project.as_deref() != self.view.project_of_tab(item.image_id)
             || item.image.is_none()
             || item.image
                 != self

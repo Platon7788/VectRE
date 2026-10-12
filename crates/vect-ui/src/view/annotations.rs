@@ -6,7 +6,7 @@ use std::sync::Arc;
 #[cfg(doc)]
 use super::FunctionRow;
 use super::functions::row_index_in;
-use super::{LoadState, ViewState, is_scratch, va_of};
+use super::{LoadState, ViewState, slot_of, va_of};
 
 impl ViewState {
     /// UI-V-2 (аудит 2026-09-23): заменить overlay имён снимком с диска и
@@ -22,15 +22,19 @@ impl ViewState {
     ///
     /// RV-H H3 (8): имена вкладок scratch на диске не живут — снимок с диска
     /// их не заменяет (прежде reload стирал их), а scratch-строки снимка
-    /// (сироты старых сборок) не принимаются.
-    pub fn replace_overlay(&mut self, mut overlay: BTreeMap<(u64, u64), String>) -> BTreeSet<u64> {
+    /// (сироты старых сборок) не принимаются. MP-1: снимок — одного проекта
+    /// (слот `slot`, ключи — уже id его вкладок): имена других проектов он
+    /// не заменяет, чужие строки не принимает.
+    pub fn replace_overlay(
+        &mut self,
+        slot: u32,
+        mut overlay: BTreeMap<(u64, u64), String>,
+    ) -> BTreeSet<u64> {
+        let mine = |id: u64| slot_of(id) == Some(slot);
         // F27: пустое имя — снятое имя, не overlay: в карте его не держим.
-        overlay.retain(|&(id, _), name| !is_scratch(id) && !name.trim().is_empty());
+        overlay.retain(|&(id, _), name| mine(id) && !name.trim().is_empty());
         overlay.extend(
-            self.overlay
-                .iter()
-                .filter(|((id, _), _)| is_scratch(*id))
-                .map(|(k, v)| (*k, v.clone())),
+            self.overlay.iter().filter(|((id, _), _)| !mine(*id)).map(|(k, v)| (*k, v.clone())),
         );
         let mut changed_keys: BTreeSet<(u64, u64)> = BTreeSet::new();
         for (k, name) in &overlay {
@@ -71,21 +75,22 @@ impl ViewState {
     ///
     /// RV-H H3 (8): комментарии вкладок scratch — только в памяти сессии:
     /// снимок с диска их не заменяет, его scratch-строки не принимаются.
+    /// MP-1: снимок — одного проекта (слот `slot`, как у
+    /// [`Self::replace_overlay`]).
     pub fn replace_comments(
         &mut self,
+        slot: u32,
         mut comments: BTreeMap<(u64, u64), String>,
     ) -> BTreeSet<u64> {
-        comments.retain(|&(id, _), _| !is_scratch(id));
+        let mine = |id: u64| slot_of(id) == Some(slot);
+        comments.retain(|&(id, _), _| mine(id));
         let old_pending = std::mem::take(&mut self.pending_comments);
         let old_live = std::mem::take(&mut self.comments);
         comments.extend(
-            old_pending.iter().filter(|((id, _), _)| is_scratch(*id)).map(|(k, v)| (*k, v.clone())),
+            old_pending.iter().filter(|((id, _), _)| !mine(*id)).map(|(k, v)| (*k, v.clone())),
         );
-        self.comments = old_live
-            .iter()
-            .filter(|(id, _)| is_scratch(**id))
-            .map(|(k, v)| (*k, v.clone()))
-            .collect();
+        self.comments =
+            old_live.iter().filter(|(id, _)| !mine(**id)).map(|(k, v)| (*k, v.clone())).collect();
         self.pending_comments = comments;
         let ids: Vec<u64> = self
             .images

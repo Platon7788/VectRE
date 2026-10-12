@@ -13,7 +13,7 @@ use crate::i18n::Key;
 use crate::project_hub;
 use crate::sample_probe;
 use crate::theme::{ink, ink_dim, muted};
-use crate::view::is_scratch;
+use crate::view::{record_of, slot_of};
 use crate::worker::Job;
 
 // Только для ссылок в доках (`cargo doc --document-private-items`).
@@ -223,19 +223,30 @@ impl App {
     /// sample's record comes from the hub's list read by the project writer
     /// — never a `Project::open` on the UI thread; while that list is still
     /// being read, the choice waits in `pending_open_sample`.
+    ///
+    /// MP-1: `image_id` is the tab id — the project slot over the record
+    /// number ([`crate::view::project_tab_id`]); the record is looked up in
+    /// the list of that project, never of whichever project is active.
     pub(super) fn open_project_sample(&mut self, image_id: u64) {
         if !self.view.images().iter().any(|img| img.image_id == image_id) {
-            let Some(project) = self.view.project_path().map(Path::to_path_buf) else {
+            let Some(project) = self.view.project_of_tab(image_id).map(Path::to_path_buf) else {
+                tracing::warn!(image_id, "sample of a project that is not open");
                 return;
             };
+            let record = record_of(image_id);
             match self.project_modal.peek(&project) {
                 Some(project_hub::SamplesPeek::Ready(images)) => {
-                    match images.iter().find(|img| img.image_id == image_id).cloned() {
-                        // DUP-1: образец уже открыт другой вкладкой — она.
-                        Some(tab) if !self.admit_project_tab(&tab) => return,
-                        Some(tab) => self.view.push_image_ex(tab, true),
+                    match images.iter().find(|img| img.image_id == record).cloned() {
+                        Some(mut tab) => {
+                            tab.image_id = image_id;
+                            // DUP-1: образец уже открыт другой вкладкой — она.
+                            if !self.admit_project_tab(&tab) {
+                                return;
+                            }
+                            self.view.push_image_ex(tab, true);
+                        }
                         None => {
-                            tracing::warn!(image_id, "hub sample missing from .vectre");
+                            tracing::warn!(image_id, record, "hub sample missing from .vectre");
                             return;
                         }
                     }
@@ -334,7 +345,18 @@ impl App {
     pub(super) fn image_tabs(&mut self, ui: &mut Ui) {
         use crate::sample_tabs::SampleTabEvent;
         let current = self.view.current_tab();
-        let project_tip = self.view.project_path().map(|p| p.display().to_string());
+        // MP-1: проект вкладки — путь в подсказке; метка в заголовке, когда
+        // открыто больше одного проекта.
+        let tagged = self.view.projects().len() > 1;
+        let places: HashMap<u32, (Option<String>, String)> = self
+            .view
+            .projects()
+            .iter()
+            .map(|p| {
+                let tag = tagged.then(|| crate::project_hub::project_label(&p.path));
+                (p.slot, (tag, p.path.display().to_string()))
+            })
+            .collect();
         // 1) Sync: полоса = `view.images` + активная = `current_tab`. Busy
         //    считаем только для фоновых вкладок — у текущей прогресс
         //    показывает навигатор, а не точка-статус.
@@ -366,7 +388,10 @@ impl App {
         self.sample_tabs.sync(
             self.view.images(),
             current,
-            project_tip.as_deref(),
+            |iid| {
+                let (tag, tip) = places.get(&slot_of(iid)?)?;
+                Some(crate::sample_tabs::TabPlace { tag: tag.as_deref(), tip })
+            },
             &self.analysis_unlocked,
             |iid| busy_by_iid.get(&iid).copied(),
             |iid| unsaved.contains(&iid),
@@ -510,19 +535,22 @@ impl App {
         }
     }
 
-    /// A project was (re)opened or closed: its tabs are gone, scratch tabs
-    /// keep their runs. Every image id App knows anything about that is not
-    /// scratch is forgotten through [`Self::forget_image`] — including
-    /// tabs that were never unlocked (UI-X-2). A dirty function index of the
-    /// old project is persisted first, while `view.project_path()` still
-    /// names it: the discovery result is not thrown away with the tab.
-    ///
-    /// The live watcher is not touched here (UI-C-1): the caller drops or
-    /// re-arms it for the project that is now current.
-    pub(super) fn forget_project_state(&mut self) {
+    /// MP-1: close one open project — its tabs and everything App holds
+    /// about its images go, other projects and loose tabs keep their runs.
+    /// Every image id of its slot App knows anything about is forgotten
+    /// through [`Self::forget_image`] — including tabs that were never
+    /// unlocked (UI-X-2). A dirty function index of the project is persisted
+    /// first, while the view still knows the project: the discovery result
+    /// is not thrown away with the tab. Its watcher, unacknowledged edits,
+    /// seeds and owners go with it.
+    pub(super) fn close_project(&mut self, path: &Path) {
+        let Some(slot) = self.view.project_slot(path) else {
+            return;
+        };
+        let mine = |id: u64| slot_of(id) == Some(slot);
         // MG-4: запись агента в образ уходящего проекта — «the project
         // changed in the GUI», а не «closed».
-        self.note_project_change();
+        self.note_project_change(slot);
         let mut ids: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
         ids.extend(self.view.images().iter().map(|img| img.image_id));
         ids.extend(self.image_epoch.keys().copied());
@@ -545,22 +573,31 @@ impl App {
         ids.extend(self.dirty_tabs.iter().copied());
         ids.extend(self.tables.keys().copied());
         ids.extend(self.names_arc_cache.keys().copied());
-        ids.retain(|id| !is_scratch(*id));
-        let dirty: Vec<u64> =
-            self.dirty_tabs.iter().copied().filter(|id| !is_scratch(*id)).collect();
+        ids.retain(|id| mine(*id));
+        let dirty: Vec<u64> = self.dirty_tabs.iter().copied().filter(|id| mine(*id)).collect();
         for image_id in dirty {
             let _ = self.persist_function_index(image_id);
         }
         for image_id in ids {
             self.forget_image(image_id);
         }
-        // Правки прежнего проекта к новому не относятся; их ответы придут
-        // с номерами, которых здесь уже нет. Как и Ctrl+R прежнего проекта:
-        // его ответ отбрасывается как чужой, флаг бы остался (RV-H H3, 36).
-        self.unacked_renames.clear();
-        self.unacked_comments.clear();
-        self.project_seeds.clear();
-        self.unacked_seeds.clear();
-        self.manual_reload = false;
+        // Правки этого проекта к другим не относятся; их ответы придут с
+        // номерами, которых здесь уже нет. Как и его Ctrl+R: ответ
+        // отбрасывается как чужой, флаг бы остался (RV-H H3, 36).
+        self.unacked_renames.retain(|u| !mine(u.image_id));
+        self.unacked_comments.retain(|u| !mine(u.image_id));
+        self.project_seeds.retain(|&id, _| !mine(id));
+        self.unacked_seeds.retain(|u| !mine(u.image_id));
+        self.agent.owners.retain(|&(id, _, _), _| !mine(id));
+        self.agent.owners_since_read.retain(|&(id, _, _), _| !mine(id));
+        if self.manual_reload.as_deref().is_some_and(|p| project_hub::same_path(p, path)) {
+            self.manual_reload = None;
+        }
+        if self.pending_open_sample.is_some_and(mine) {
+            self.pending_open_sample = None;
+        }
+        self.project_watchers.retain(|p, _| !project_hub::same_path(p, path));
+        let _ = self.view.close_project(path);
+        self.invalidate_search();
     }
 }
