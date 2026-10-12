@@ -5021,4 +5021,16 @@ window-restored`, RTX 3060 DX12): `target/shots/ui-7/*.png`.
 `window-restored` — после «перезапуска» раскладки (контекст забыл окна,
 следующий кадр поставил их из `[windows]`) Hex открыт на том же месте.
 
-**Проверки.** См. раздел UI-7 последовательности; итоговые числа — ниже.
+**Проверки.** `cargo xtask check` (8 шагов: fmt, clippy, clippy-shipped,
+doc, doc-private, tests, doctests, deny) — PASS (tests: 2 467 тестов в
+230 целях, 0 отказов; первый прогон упал на clippy — дубль имени ручки
+снимков `shots_open_hex`, исправлено до коммита). `cargo xtask gates
+gui_mirror_test` (release) — PASS, 5 тестов, 762 с. Параллельно на машине
+шёл чужой `cargo xtask gate` (`cargo test --workspace --no-fail-fast`) —
+отсюда долгие шаги tests (1 431 с). `mcp_host::journal::tests::an_internal_failure_also_warns_in_the_general_log`
+упал один раз из трёх полных прогонов `vect-ui` (гонка tracing-core,
+описана в самом тесте), повтор — PASS; к UI-7 не относится.
+
+**Ресурсы.** `TMP`/`TEMP` — `target/tmp`. Просьбы egui-custom-mods —
+раздел «UI-7» (3) в `../egui-custom-mods/docs/VECTRE-FEEDBACK.md` (не
+закоммичено — файл там уже был изменён до пачки).
