@@ -150,34 +150,6 @@ fn a_reload_of_one_project_does_not_touch_the_other() {
     assert_eq!(app.view.overlay_name(b1, 0x1000), Some("b_from_peer"));
 }
 
-/// DUP-1 stays global in MP-1: the same sample (hash) recorded in two
-/// projects is one tab — the second project's choice selects the first's
-/// tab and says where it is open (MCP `imgN` is keyed by the tab's path;
-/// per-project tabs come with MP-3).
-#[test]
-fn the_same_sample_in_two_projects_is_one_tab() {
-    let (a, b) = (mp_path("dup-a"), mp_path("dup-b"));
-    let mut app = App::new(|| {});
-    app.phase = Phase::Main;
-    app.handle_msg(opened(&a, vec![record(1, "same.exe", 0x5a)]));
-    app.open_project_sample(1);
-    app.handle_msg(opened(&b, vec![record(3, "same.exe", 0x5a), record(4, "other.exe", 0x44)]));
-    let b4 = app.view.tab_id_in(&b, 4).expect("B open");
-    app.open_project_sample(b4);
-    app.toasts = Default::default();
-
-    let b3 = app.view.tab_id_in(&b, 3).expect("B open");
-    app.open_project_sample(b3);
-    assert_eq!(names(&app), vec!["same.exe", "other.exe"], "no second tab of the sample");
-    assert_eq!(app.view.current_tab(), Some(1), "A's tab of it is selected");
-    let want = app
-        .locale()
-        .t(Key::SampleOpenInProject)
-        .replace("{name}", "same.exe")
-        .replace("{project}", &a.display().to_string());
-    assert_eq!(app.toasts.texts(), vec![want.as_str()], "the toast names A, not the active B");
-}
-
 /// The hub's choice of a sample of a project that is not open yet waits
 /// for that project (`pending_hub_sample` is (project, record)); a reply of
 /// another project does not take it.

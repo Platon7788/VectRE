@@ -59,15 +59,16 @@ impl ViewState {
         self.status = None;
     }
 
-    /// DUP-1: вкладка образца с этим SHA-256 — одна на приложение
-    /// (вкладка проекта или без проекта). Нулевой хеш (запись проекта без
+    /// DUP-1 / MP-3: вкладки образца с этим SHA-256, по порядку полосы —
+    /// не больше одной на проект и одной без проекта (кто из них держит
+    /// образец для открытия, решает App). Нулевой хеш (запись проекта без
     /// хеша, тестовые вкладки) неизвестен и ни с чем не совпадает.
     #[must_use]
-    pub fn tab_of_sample(&self, sha256: &[u8; 32]) -> Option<u64> {
+    pub fn tabs_of_sample(&self, sha256: &[u8; 32]) -> Vec<u64> {
         if *sha256 == [0u8; 32] {
-            return None;
+            return Vec::new();
         }
-        self.images.iter().find(|img| img.sha256 == *sha256).map(|img| img.image_id)
+        self.images.iter().filter(|img| img.sha256 == *sha256).map(|img| img.image_id).collect()
     }
 
     /// Все id, о которых вид что-то помнит (вкладки и любые карты по образу).
