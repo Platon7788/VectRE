@@ -139,3 +139,39 @@ fn ten_thousand_handles_are_all_rows_and_the_frame_stays_cheap() {
     eprintln!("debug window, 200 threads x 30 frames: median frame {:?}", times[10]);
     assert!(times[10] < limit, "{:?}", times[10]);
 }
+
+/// ADOPT-1: «N из M» дерева нитей — совпавшие узлы (`matched_len`), без
+/// нити-предка, показанной ради совпавшего кадра, и при свёрнутой нити.
+#[test]
+fn the_threads_filter_counts_matches_not_their_ancestors() {
+    let m = meta(0, 3, 5);
+    let ctx = ctx();
+    let mut st = DebugTables { section: Some(Section::Threads), ..DebugTables::default() };
+    st.filters[Section::Threads.slot()] = "2003".into();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))),
+        ..Default::default()
+    };
+    let syms = SymbolIndex::new();
+    let mut painted = Vec::new();
+    for _ in 0..2 {
+        let out = ctx.run_ui(input.clone(), |ui| {
+            let _ = show(ui, 1, Locale::Ru, 64, &m, &syms, &mut st);
+        });
+        painted = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        out.drop_without_applying_deltas();
+    }
+    let total = 3 + 3 * 5;
+    let want = Locale::Ru
+        .t(Key::TableShownOf)
+        .replace("{shown}", "1")
+        .replace("{total}", &total.to_string());
+    assert!(painted.contains(&want), "{want:?} in {painted:?}");
+}

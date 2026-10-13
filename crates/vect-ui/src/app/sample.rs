@@ -78,13 +78,11 @@ impl App {
             None => "—".into(),
         };
 
-        let out = Modal::new("vect_sample_offer_v1")
+        let out = Modal::decision("vect_sample_offer_v1")
             .theme(crate::theme::modal_theme())
             .title(locale.t(Key::SampleOfferTitle))
             .icon(ModalIcon::Info)
             .width(SAMPLE_OFFER_WIDTH)
-            .close_on_backdrop(false)
-            .close_button(true)
             .open(&mut open)
             .show(&ctx, |ui, m| {
                 ui.label(RichText::new(&p.name).size(13.5).strong().color(ink()));

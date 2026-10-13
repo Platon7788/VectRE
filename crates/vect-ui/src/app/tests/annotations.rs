@@ -162,12 +162,15 @@ fn a_failed_or_orphaned_manual_reload_leaves_no_spurious_toast() {
     app.handle_msg(Msg::ProjectOverlayFailed { path: path.clone(), err: "locked".into() });
     assert!(app.toasts.texts().iter().any(|t| t.contains("locked")));
     app.handle_msg(unchanged(&path));
-    assert!(!app.toasts.texts().contains(&done), "a watcher reload after a failed Ctrl+R");
+    assert!(
+        !app.toasts.texts().iter().any(|t| t == done),
+        "a watcher reload after a failed Ctrl+R"
+    );
 
     // Ctrl+R answered with changes / without: the toast still follows it.
     app.reload_project_overlay();
     app.handle_msg(unchanged(&path));
-    assert!(app.toasts.texts().contains(&done), "a manual reload is confirmed");
+    assert!(app.toasts.texts().iter().any(|t| t == done), "a manual reload is confirmed");
 
     // Ctrl+R, then another project opens before the answer.
     let before = app.toasts.texts().iter().filter(|t| **t == done).count();

@@ -170,7 +170,7 @@ pub(super) fn copy_rows(
     let cols = columns(cx.loc, cx.bits);
     let visible: Vec<usize> = (0..COLS).filter(|&c| !win.table.is_column_hidden(c)).collect();
     let header: Vec<&str> = visible.iter().map(|&c| cols[c].name.as_str()).collect();
-    let rows = || positions.iter().filter_map(|&p| order.get(p).copied());
+    let rows = positions.iter().filter_map(|&p| order.get(p).copied());
     bounded(win.copy_limits, positions.len(), visible.len(), Some(&header), rows, |ix, c, out| {
         ix.cell(cx, visible[c], out);
     })

@@ -1161,6 +1161,7 @@ dependencies = [
  "egui-theme-day-rider",
  "egui-theme-night-rider",
  "egui-theme-slate-rider",
+ "egui-toast",
  "egui-vtable",
  "egui-window",
 ]
@@ -1179,6 +1180,16 @@ version = "0.1.0"
 dependencies = [
  "egui",
  "egui-theme",
+]
+
+[[package]]
+name = "egui-toast"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-mods-core",
+ "emath",
+ "epaint",
 ]
 
 [[package]]
@@ -5516,6 +5527,7 @@ dependencies = [
  "egui-tabs",
  "egui-test-rig",
  "egui-theme-kit",
+ "egui-toast",
  "egui-vtable",
  "egui-vtree",
  "egui-wgpu",
@@ -5540,7 +5552,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "smol_str 0.3.6",
  "sysinfo",
  "tokio",
  "tokio-util",

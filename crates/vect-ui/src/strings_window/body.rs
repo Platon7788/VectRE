@@ -121,11 +121,10 @@ pub(super) fn body(
     }
     let focused = ui.memory(|m| m.has_focus(table_id));
     if focused && !win.filtering() {
-        // Shift — до `take_copy_request`: тот сводит `Event::Copy` и
-        // Ctrl(+Shift)+C в один запрос и забирает их из ввода.
-        let shift = ui.input(|i| i.modifiers.shift);
-        if egui_mods_core::input::take_copy_request(ui) {
-            let what = if shift { CopyAs::AddrText } else { CopyAs::Text };
+        // Ctrl+Shift+C — «адрес ⇥ текст»: модификаторы самой команды (у
+        // нативного `Event::Copy` — удерживаемые сейчас).
+        if let Some(mods) = egui_mods_core::input::take_copy_request_with(ui) {
+            let what = if mods.shift { CopyAs::AddrText } else { CopyAs::Text };
             copy(ui.ctx(), what, &cx, &order, &win.table, &cols, win.copy_limits);
         }
         let xref = ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::X));
@@ -177,13 +176,11 @@ fn controls(
             let hint =
                 if win.filter.regex { Key::StringsRegexHint } else { Key::StringsFilterHint };
             // Общее поле фильтра таблиц и общий счёт «N из M» (UIB-2).
-            let active = !win.filter.text.trim().is_empty();
             crate::vtable::filter_bar_counted(
                 ui,
                 loc,
                 loc.t(hint),
                 &mut win.filter.text,
-                active,
                 shown,
                 rows.len(),
             );

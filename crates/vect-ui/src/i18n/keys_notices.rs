@@ -85,6 +85,10 @@ macro_rules! notice_keys {
     NoticeFindPending => ("F3: поиск ещё идёт", "F3: the search is still running"),
     NoticeFindNoHits => ("F3: у поиска нет находок в этом образе", "F3: the search found nothing in this image"),
     NoticeFindWrapped => ("F3: дошли до конца — снова с первой находки", "F3: reached the end — back to the first hit"),
+    NoticeFindWrappedBack => (
+        "Shift+F3: дошли до начала — снова с последней находки",
+        "Shift+F3: reached the start — back to the last hit",
+    ),
     /// Меню: действие не выполнено, `{detail}` — подробность.
     NoticeNoPointer => (
         "по адресу {detail} нет указателя внутрь образа",
@@ -94,20 +98,27 @@ macro_rules! notice_keys {
     NoticeExported => ("Записано: {detail}", "Written: {detail}"),
     NoticeCopied => ("Скопировано: {detail}", "Copied: {detail}"),
     NoticeNoSelection => ("нечего копировать — ничего не выделено", "nothing to copy — nothing is selected"),
+    /// Hex: сжатие дырок отключилось — источник нарезан слишком мелко.
+    NoticeHexCollapseIncomplete => (
+        "дырки дампа не свёрнуты: отрезков слишком много — показана обычная сетка с ??",
+        "dump holes are not collapsed: too many pieces — the plain grid with ?? is shown",
+    ),
+    /// Hex: в скопированном выделении были дырки дампа — записаны `??`.
+    NoticeHexCopyHoles => (
+        "скопировано; недоступные байты (дырки дампа) записаны как ??",
+        "copied; unreadable bytes (dump holes) are written as ??",
+    ),
+    /// Hex: формат не умеет «неизвестный байт», а в выделении есть дырки.
+    NoticeHexCopyHolesRefused => (
+        "не скопировано: в выделении есть недоступные байты (дырки дампа), а этот формат их не передаёт — возьмите hex-формат",
+        "not copied: the selection has unreadable bytes (dump holes) and this format cannot carry them — use a hex format",
+    ),
     /// «Где этот адрес»: `{detail}` — «адрес: функция+смещение · секция».
     NoticeWhereIs => ("Где: {detail}", "Where: {detail}"),
     NoticeWhereNoFunction => ("вне функций", "outside functions"),
     NoticeWhereNoSection => ("вне секций", "outside sections"),
     /// Контекстное меню hex.
     HexMenuCopyAs => ("Копировать как", "Copy as"),
-    HexFmtHexSpaced => ("Hex через пробел", "Hex, spaced"),
-    HexFmtHexCompact => ("Hex слитно", "Hex, compact"),
-    HexFmtCArray => ("Массив C", "C array"),
-    HexFmtRustArray => ("Массив Rust", "Rust array"),
-    HexFmtPythonBytes => ("Python bytes", "Python bytes"),
-    HexFmtBase64 => ("Base64", "Base64"),
-    HexFmtText => ("Текст", "Text"),
-    HexFmtHexDump => ("Hex-дамп", "Hex dump"),
     HexMenuCopyAddr => ("Копировать адрес", "Copy address"),
     HexMenuGoto => ("Перейти к адресу…", "Go to address…"),
     HexMenuFollow => ("Перейти по указателю", "Follow pointer"),

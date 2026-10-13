@@ -37,6 +37,27 @@ fn f3_in_the_listing_goes_to_the_next_search_hit() {
     assert!(app.toasts.texts().is_empty(), "a found hit says nothing");
 }
 
+/// ADOPT-1: Shift+F3 (`find_prev_requested` egui-listing) — предыдущая
+/// находка; перед первой — последняя и уведомление о круге.
+#[test]
+fn shift_f3_in_the_listing_goes_to_the_previous_search_hit() {
+    let (mut app, id) = searched_app(vec![hit_at(0x1400_2000), hit_at(0x1400_1000)]);
+    let shift_f3 = egui_listing::ListingEvents { find_prev_requested: true, ..Default::default() };
+    listing_frame(&mut app, id, shift_f3.clone());
+    assert_eq!(pending_goto(&app), Some(0x1400_2000), "no cursor yet — the last hit by address");
+    assert!(app.toasts.texts().is_empty(), "a found hit says nothing");
+
+    let (mut app, id) = searched_app(vec![hit_at(0x1400_2000), hit_at(0x1400_1000)]);
+    let at = egui_listing::Cursor { line: 0, address: Some(0x1400_1000) };
+    app.tables.entry(id).or_default().listing.cursor = Some(at);
+    listing_frame(&mut app, id, shift_f3);
+    assert_eq!(pending_goto(&app), Some(0x1400_2000), "before the first — the last");
+    assert_eq!(
+        app.toasts.texts(),
+        vec!["Листинг: Shift+F3: дошли до начала — снова с последней находки"]
+    );
+}
+
 #[test]
 fn f3_without_a_search_or_hits_says_why_and_stays() {
     let id = crate::SCRATCH_IMAGE_ID;

@@ -197,7 +197,7 @@ impl App {
             let ctx = ui.ctx().clone();
             self.export_frame(&ctx);
             self.deliver_notices(&ctx);
-            for action in self.toasts.show(&ctx, crate::theme::sem()) {
+            for action in self.toasts.show(&ctx, locale) {
                 self.notice_action(action);
             }
             self.show_agent_lane(&ctx, tokens);

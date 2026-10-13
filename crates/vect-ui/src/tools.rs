@@ -70,7 +70,6 @@ fn catalog_filter(
     total: usize,
     export: Option<crate::export::Target>,
 ) {
-    let active = !filter.trim().is_empty();
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some(target) = export {
@@ -81,7 +80,6 @@ fn catalog_filter(
                 loc,
                 loc.t(Key::TableFilterHint),
                 filter,
-                active,
                 shown,
                 total,
             );

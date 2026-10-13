@@ -211,7 +211,7 @@ fn selected_snapshot_indices_maps_through_filtered() {
     // Widget selection speaks в терминах фильтрованных индексов; наш helper
     // переводит в snapshot-индексы.
     state.table.select(0);
-    state.table.toggle_selection(1);
+    assert!(state.table.toggle_selection(1), "the second row joins the selection");
     let mut got = state.selected_snapshot_indices();
     got.sort();
     assert_eq!(got, vec![1, 2]);

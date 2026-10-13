@@ -189,7 +189,7 @@ fn chip_fg(tone: ChipTone, enabled: bool) -> Color32 {
     }
     match tone {
         ChipTone::Plain => ink_dim(),
-        ChipTone::On => crate::theme::cta_ink(),
+        ChipTone::On => crate::theme::on_accent(),
         ChipTone::Success => ok(),
         ChipTone::Warning => warn(),
     }
@@ -214,7 +214,7 @@ fn chip_box(
     if ui.is_rect_visible(rect) {
         let hot = enabled && (resp.hovered() || resp.has_focus());
         let (fill, edge) = match (tone, enabled) {
-            (ChipTone::On, _) => (accent(), accent()),
+            (ChipTone::On, _) => (crate::theme::accent_fill(), crate::theme::accent_fill()),
             (ChipTone::Success, true) => (ok_soft(), ok()),
             (ChipTone::Warning, true) => (warn_soft(), warn()),
             _ => (chrome_bg(), if hot { accent() } else { hair() }),

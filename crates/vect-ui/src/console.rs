@@ -454,6 +454,7 @@ pub(crate) fn show(
         keyboard_nav: true,
         // TSV в буфер обмена по Ctrl+C — виджет сам форматирует.
         copy_to_clipboard: true,
+        copy_overflow: crate::vtable::COPY_OVERFLOW,
         text_editable: false,
         // Follow-tail: пока пользователь на дне, свежие записи двигают
         // прокрутку вниз. Прокрутил вверх — режим отключается до

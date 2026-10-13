@@ -111,22 +111,17 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// План по состоянию таблицы: её порядок показа (после фильтра и
-    /// сортировки) и видимые колонки. `state` должен быть приведён к
-    /// данным этого кадра (`filtered_len_with` теми же строками).
-    pub(crate) fn of_table(
-        state: &egui_vtable::TableState,
+    /// План по снимку порядка таблицы (`TableState::export_order_with`):
+    /// порядок показа после фильтра и сортировки и видимые колонки с их
+    /// заголовками.
+    pub(crate) fn of_view(
+        view: egui_vtable::ExportView,
         cols: &[egui_vtable::ColumnDef],
         stamp: u64,
         what: String,
     ) -> Self {
-        let columns = cols
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !state.is_column_hidden(*i))
-            .map(|(i, c)| (i, c.name.clone()))
-            .collect();
-        Self { order: state.view().to_vec(), columns, stamp, what }
+        let columns = view.columns.iter().map(|&i| (i, cols[i].name.clone())).collect();
+        Self { order: view.order, columns, stamp, what }
     }
 }
 
@@ -139,10 +134,16 @@ pub(crate) fn stamp(parts: &[u64]) -> u64 {
     h.finish()
 }
 
-/// Кадр источника-таблицы: если просят план — привести состояние таблицы
-/// к данным кадра (`filtered_len_with` — тот же индекс, что у виджета) и
-/// снять [`Plan`]; затем отдать `f` строки и отметку. Общий путь всех
-/// таблиц на `egui-vtable`.
+/// Кадр источника-таблицы: если просят план — снимок порядка крейта
+/// (`TableState::export_order_with` — тот же индекс, что у виджета, на
+/// данных кадра) в [`Plan`]; затем отдать `f` строки и отметку. Общий путь
+/// всех таблиц на `egui-vtable`.
+///
+/// Устаревание на кадре — по нашей отметке данных (`stamp`: версия строк и
+/// то, что кроме строк входит в ячейки — ссылки, поколения), а не
+/// `ExportView::is_stale`: тот считает устаревшим и снимок, у которого
+/// пользователь сменил фильтр, сортировку или колонки, а экспорт пишет
+/// порядок и колонки, снятые в начале, — смена вида его не портит.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn table_frame<R: egui_vtable::TableRowCtx<C>, C>(
     state: &mut egui_vtable::TableState,
@@ -156,8 +157,8 @@ pub(crate) fn table_frame<R: egui_vtable::TableRowCtx<C>, C>(
     f: &mut dyn FnMut(&dyn RowSource, u64),
 ) -> Option<Plan> {
     let p = plan.then(|| {
-        let _ = state.filtered_len_with(rows, ctx, version, cols);
-        Plan::of_table(state, cols, stamp, what.to_owned())
+        let view = state.export_order_with(rows, ctx, version, cols);
+        Plan::of_view(view, cols, stamp, what.to_owned())
     });
     f(&Rows { rows, ctx }, stamp);
     p

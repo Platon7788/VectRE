@@ -133,13 +133,23 @@ fn the_listing_cursor_brings_its_c_line_unless_the_c_click_put_it_there() {
     let _ = c_frame(&rig, &mut app);
     let _ = c_frame(&rig, &mut app);
     assert_eq!(app.tables[&ID].c_pane.state.cursor_line(), Some(33), "line of v30");
+    // ADOPT-1 (`reveal_line`): строка уже видна — курсор C идёт на неё,
+    // окно не прокручивается (прежде `scroll_to_line` центрировал).
+    let window = app.tables[&ID].c_pane.state.visible_range();
+    assert!(window.contains(&34), "{window:?}");
+    app.tables.get_mut(&ID).unwrap().listing.cursor =
+        Some(Cursor { line: 0, address: Some(at + 4) });
+    let _ = c_frame(&rig, &mut app);
+    let _ = c_frame(&rig, &mut app);
+    assert_eq!(app.tables[&ID].c_pane.state.cursor_line(), Some(34), "line of v31");
+    assert_eq!(app.tables[&ID].c_pane.state.visible_range(), window, "no scroll");
     // Курсор листинга от клика по строке C — строка C не прыгает.
     app.tables.get_mut(&ID).unwrap().c_pane.skip = Some(F + 4);
     app.tables.get_mut(&ID).unwrap().listing.cursor =
         Some(Cursor { line: 0, address: Some(F + 4) });
     let _ = c_frame(&rig, &mut app);
     let _ = c_frame(&rig, &mut app);
-    assert_eq!(app.tables[&ID].c_pane.state.cursor_line(), Some(33));
+    assert_eq!(app.tables[&ID].c_pane.state.cursor_line(), Some(34));
     assert_eq!(app.tables[&ID].c_pane.skip, None, "spent");
 }
 
@@ -214,6 +224,20 @@ fn image_bytes_agree_with_the_image_and_jump_holes() {
     }
     assert!(src.ranges().windows(2).all(|w| w[0].end < w[1].start), "merged and sorted");
     assert_eq!(holes == 0, src.ranges().len() <= 1);
+    // ADOPT-1 (`collapse_holes`): конец отрезка — строго дальше смещения,
+    // это начало дырки (или конец источника), в дырке ответа нет.
+    for r in src.ranges() {
+        let (start, end) = (r.start - src.base(), r.end - src.base());
+        for off in [start, (start + end) / 2, end - 1] {
+            assert_eq!(src.readable_end(off), Some(end), "{off:#x} in {r:x?}");
+        }
+        if end < src.len() {
+            assert_eq!(src.read(end, &mut b), 0, "{end:#x} starts a hole");
+            assert_eq!(src.readable_end(end), None, "{end:#x}: no end inside a hole");
+        }
+    }
+    let again = crate::hex_pane::ImageBytes::new(Arc::clone(&image));
+    assert_ne!(again.holes_version(), src.holes_version(), "a new source is a new map");
 }
 
 #[test]

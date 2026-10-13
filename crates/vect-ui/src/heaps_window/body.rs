@@ -346,13 +346,11 @@ fn controls(
                     }
                 });
             line(ui, loc.t(Key::HeapsFilterState), muted());
-            let active = win.filter != super::BlockFilter::default();
             crate::vtable::filter_bar_counted(
                 ui,
                 loc,
                 loc.t(Key::HeapsFilterHint),
                 &mut win.filter.text,
-                active,
                 shown,
                 total,
             );

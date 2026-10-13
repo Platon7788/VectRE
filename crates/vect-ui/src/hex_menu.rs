@@ -3,13 +3,14 @@
 //! попап egui в стиле темы.
 //!
 //! Пункты: копировать выделение (или байт под курсором) в формате крейта
-//! (`format_bytes`, тот же предел `copy_limit` и то же уведомление об
-//! обрезке), копировать адрес, перейти к адресу (окно `Ctrl+G` крейта),
-//! перейти по указателю, показать в листинге, «где этот адрес»
-//! (функция + смещение, секция).
+//! (`HexState::request_copy` — тот же путь, что Ctrl+C: предел
+//! `copy_limit`, дырки дампа — `??` или отказ, события те же), копировать
+//! адрес, перейти к адресу (окно `Ctrl+G` крейта), перейти по указателю,
+//! показать в листинге, «где этот адрес» (функция + смещение, секция).
+//! Названия форматов — тексты крейта на языке интерфейса (`HexLabels`).
 
 use egui::Ui;
-use egui_hex::{CopyFormat, HexConfig, HexSource, HexState, HexTarget, format_bytes};
+use egui_hex::{CopyFormat, HexLabels, HexSource, HexTarget};
 
 use crate::i18n::{Key, Locale};
 
@@ -45,21 +46,13 @@ pub(crate) enum HexMenuAction {
     Where(u64),
 }
 
-fn format_key(f: CopyFormat) -> Key {
-    match f {
-        CopyFormat::HexSpaced => Key::HexFmtHexSpaced,
-        CopyFormat::HexCompact => Key::HexFmtHexCompact,
-        CopyFormat::CArray => Key::HexFmtCArray,
-        CopyFormat::RustArray => Key::HexFmtRustArray,
-        CopyFormat::PythonBytes => Key::HexFmtPythonBytes,
-        CopyFormat::Base64 => Key::HexFmtBase64,
-        CopyFormat::Text => Key::HexFmtText,
-        CopyFormat::HexDump => Key::HexFmtHexDump,
-    }
-}
-
 /// Показать меню. `menu` сбрасывается, когда попап закрыт или выбран пункт.
-pub(crate) fn show(ui: &Ui, menu: &mut Option<HexMenu>, loc: Locale) -> Option<HexMenuAction> {
+pub(crate) fn show(
+    ui: &Ui,
+    menu: &mut Option<HexMenu>,
+    loc: Locale,
+    texts: &HexLabels,
+) -> Option<HexMenuAction> {
     let m = menu.as_mut()?;
     let set = std::mem::take(&mut m.fresh).then_some(egui::SetOpenCommand::Bool(true));
     let (addr, pos) = (m.addr, m.pos);
@@ -83,7 +76,7 @@ pub(crate) fn show(ui: &Ui, menu: &mut Option<HexMenu>, loc: Locale) -> Option<H
         ui.menu_button(loc.t(Key::HexMenuCopyAs), |ui| {
             ui.set_min_width(180.0);
             for f in CopyFormat::ALL {
-                if ui.button(loc.t(format_key(f))).clicked() {
+                if ui.button(f.label_in(texts)).clicked() {
                     action = Some(HexMenuAction::CopyAs(f));
                 }
             }
@@ -115,44 +108,6 @@ pub(crate) fn show(ui: &Ui, menu: &mut Option<HexMenu>, loc: Locale) -> Option<H
     action
 }
 
-/// Текст выделения (или байта под курсором) в формате `fmt`; `true` —
-/// выделение больше `copy_limit`, взято начало.
-#[must_use]
-pub(crate) fn copy_text(
-    src: &dyn HexSource,
-    state: &HexState,
-    cfg: &HexConfig,
-    fmt: CopyFormat,
-) -> Option<(String, bool)> {
-    let len = src.len();
-    if len == 0 {
-        return None;
-    }
-    let range = state
-        .selection_offsets()
-        .unwrap_or_else(|| state.cursor_offset()..state.cursor_offset().saturating_add(1));
-    let hi = range.end.min(len);
-    let lo = range.start;
-    if hi <= lo {
-        return None;
-    }
-    let limit = cfg.copy_limit.max(1);
-    let truncated = hi - lo > limit;
-    let hi = if truncated { lo + limit } else { hi };
-    let n = usize::try_from(hi - lo).ok()?;
-    let mut buf = vec![0u8; n];
-    state.read_patched(src, lo, &mut buf);
-    let text = format_bytes(
-        &buf,
-        fmt,
-        cfg.uppercase,
-        cfg.text_encoding,
-        src.base().saturating_add(lo),
-        16,
-    );
-    Some((text, truncated))
-}
-
 /// Указатель (little-endian, `size` байт) по адресу `addr`, если он сам
 /// внутри байт источника.
 #[must_use]
@@ -172,29 +127,6 @@ pub(crate) fn pointer_at(src: &dyn HexSource, addr: u64, size: usize) -> Option<
 mod tests {
     use super::*;
     use egui_hex::BytesSource;
-
-    #[test]
-    fn copy_takes_the_selection_or_the_cursor_byte_and_reports_truncation() {
-        let src = BytesSource::new(vec![0x4D, 0x5A, 0x90, 0x00], 0x400);
-        let mut state = HexState::new();
-        let mut cfg = HexConfig::default();
-        assert_eq!(
-            copy_text(&src, &state, &cfg, CopyFormat::CArray),
-            Some(("{ 0x4D }".to_owned(), false)),
-            "no selection — the byte under the cursor"
-        );
-        state.select_offsets(0..4);
-        assert_eq!(
-            copy_text(&src, &state, &cfg, CopyFormat::CArray),
-            Some(("{ 0x4D, 0x5A, 0x90, 0x00 }".to_owned(), false))
-        );
-        cfg.copy_limit = 2;
-        assert_eq!(
-            copy_text(&src, &state, &cfg, CopyFormat::HexSpaced),
-            Some(("4D 5A".to_owned(), true)),
-            "over the limit — the head, and the caller is told"
-        );
-    }
 
     #[test]
     fn a_pointer_is_followed_only_into_the_image() {

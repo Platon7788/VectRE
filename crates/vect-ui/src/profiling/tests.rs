@@ -1,5 +1,5 @@
 use super::*;
-use egui_prof::{ProfEvents, ProfStrings, SourceJump};
+use egui_prof::{ProfEvents, ProfStrings, SourceJump, SourceKind};
 
 fn vars(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
     move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned())
@@ -93,22 +93,45 @@ fn the_source_is_the_live_process_with_the_host_label() {
     assert!(q.panel.as_ref().expect("panel").workspace.source().label.ends_with("· vk · GPU"));
 }
 
-/// PROF-1: «открыть в IDE» и «к исходнику» — место в буфер обмена и строку
-/// статуса; IDE-переход (столбец) главнее.
+/// PROF-1: «открыть в IDE» и «к исходнику» — место в буфер обмена и итог в
+/// карточке источника панели (ADOPT-1: там же, где итоги её сохранения);
+/// IDE-переход (столбец) главнее.
 #[test]
-fn source_jumps_go_to_the_clipboard_and_the_status() {
+fn source_jumps_go_to_the_clipboard_and_the_source_card() {
     let ctx = egui::Context::default();
     let mut p = local();
+    p.toggle();
     let jump = |file: &str, line, column| {
         let mut ev = ProfEvents::default();
         ev.source_jump = Some(SourceJump { file: file.into(), line, column });
         ev
     };
+    let notice = |p: &Profiling| p.panel.as_ref().and_then(|x| x.workspace.notice()).cloned();
     p.handle(&ctx, jump("D:/src/a.rs", 12, Some(3)), Locale::En);
-    let (text, ok) = p.status.clone().expect("status");
-    assert!(ok && text.ends_with("D:/src/a.rs:12:3"), "{text}");
+    let n = notice(&p).expect("notice");
+    assert!(!n.error && n.text.ends_with("D:/src/a.rs:12:3"), "{n:?}");
     p.handle(&ctx, jump("b.rs", 7, None), Locale::En);
-    assert!(p.status.as_ref().is_some_and(|(t, _)| t.ends_with("b.rs:7")));
+    assert!(notice(&p).is_some_and(|n| n.text.ends_with("b.rs:7")));
+}
+
+/// ADOPT-1: источник — живой процесс этой программы (`in_process` от
+/// `with_live` не теряется подписью) и умеет учёт памяти; кнопка панели
+/// «Включить учёт памяти» включает `prof-alloc`.
+#[test]
+fn the_panel_asks_and_the_program_turns_memory_accounting_on() {
+    let ctx = egui::Context::default();
+    let mut p = local();
+    p.toggle();
+    let caps = p.panel.as_ref().expect("panel").workspace.source().capabilities;
+    assert!(caps.in_process && caps.memory_accounting, "{caps:?}");
+    let was = prof_core::mem::is_enabled();
+    prof_alloc::set_enabled(false);
+    let mut ev = ProfEvents::default();
+    ev.memory_accounting_requested = true;
+    p.handle(&ctx, ev, Locale::En);
+    let on = prof_core::mem::is_enabled();
+    prof_alloc::set_enabled(was);
+    assert!(on, "the request turned the accounting on");
 }
 
 /// PROF-1: события журнала целей программы — сообщения таймлайна; чужие

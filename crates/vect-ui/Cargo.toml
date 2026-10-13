@@ -34,6 +34,8 @@ egui-window.workspace = true
 # Блокирующие диалоги («Проект», «Образ открыт», подтверждения): карточка с
 # подложкой, Enter — primary, Esc — cancel.
 egui-modal.workspace = true
+# Уведомления (`toast.rs`, ADOPT-1): очередь, группировка «×N», кнопки.
+egui-toast.workspace = true
 # Полоса вкладок образцов: drag-reorder, overflow-выпадашка, дифференцированный
 # статус (бейдж/точка) фонового автоанализа, `defer_close` — внешнее
 # подтверждение перед удалением (у нас `ConfirmKind::CloseTabDirty`).
@@ -45,7 +47,6 @@ egui-listing.workspace = true
 # RV-H H7: hex-вид всего образа (`hex_pane.rs`) — байты `vect_image::Image`
 # без копии, дырки дампа — `??`, секции — регионы.
 egui-hex.workspace = true
-smol_str.workspace = true
 # CFG и Flow xrefs: слоённая раскладка Sugiyama + ортогональный роутинг.
 # Payload узлов — адрес; body — строки листинга (цвета токенов листинга).
 egui-graph.workspace = true

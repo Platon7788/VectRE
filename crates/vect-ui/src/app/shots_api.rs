@@ -192,7 +192,7 @@ impl App {
 
     /// Тосты — убрать (сцена начинает без тостов прошлой).
     pub(crate) fn shots_clear_toasts(&mut self) {
-        self.toasts = crate::toast::ToastState::default();
+        self.toasts = crate::toast::ToastState::for_shots();
     }
 
     /// MP-1: id вкладки записи `record` открытого проекта `project`.
@@ -220,7 +220,7 @@ impl App {
 
     /// Сколько тостов на экране.
     pub(crate) fn shots_toast_count(&self) -> usize {
-        self.toasts.texts().len()
+        self.toasts.queued()
     }
 
     /// Сколько вкладок образцов.

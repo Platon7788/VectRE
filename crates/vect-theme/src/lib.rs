@@ -14,6 +14,6 @@ pub mod style;
 pub mod tokens;
 
 pub use fonts::{UI_STRONG, install as install_fonts, spawn_fallback_fonts};
-pub use semantic::{LevelColors, Semantic, Tone, lift};
+pub use semantic::{LevelColors, Semantic, lift};
 pub use style::apply;
 pub use tokens::{NXT_DARK, Rgba8, Tokens};

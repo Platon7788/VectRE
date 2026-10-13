@@ -173,8 +173,8 @@ impl App {
     }
 
     /// MG-5: тексты тостов на экране.
-    pub(crate) fn harness_toasts(&self) -> Vec<String> {
-        self.toasts.texts().into_iter().map(str::to_owned).collect()
+    pub(crate) fn harness_toasts(&mut self) -> Vec<String> {
+        self.toasts.texts()
     }
 
     /// MG-5: флаг «внимание пользователя» — забрать, как хост окна.

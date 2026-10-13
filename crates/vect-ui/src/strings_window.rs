@@ -52,7 +52,6 @@ use crate::i18n::Locale;
 use crate::view::{LoadState, StrRow};
 use crate::windows::{WindowSpec, tool_window};
 use body::body;
-pub(crate) use filter::escape_text;
 use filter::{Sort, StringsFilter, compute_order, kind_rank};
 use table::StrIx;
 

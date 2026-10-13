@@ -110,7 +110,7 @@ pub(crate) enum Notice {
     CopyRejected { surface: Surface, limit: CopyLimit, max: usize, required: usize },
     /// UI-4: в буфере начало — `copied` строк из `total`, дальше предел
     /// ([`crate::vtable::copy`]).
-    CopyTruncated { surface: Surface, limit: CopyLimit, copied: usize, total: usize },
+    CopyTruncated { surface: Surface, limit: CopyLimit, copied: usize, total: Option<usize> },
     /// Массовое действие листинга оборвано; `partial` — часть пометок уже
     /// применена (`applied` из `total`).
     BulkFailed {
@@ -137,8 +137,9 @@ pub(crate) enum Notice {
     FindPending,
     /// F3: у поиска нет находок в этом образе.
     FindNoHits,
-    /// F3 дошёл до конца и начал с первой находки.
-    FindWrapped,
+    /// F3 дошёл до конца и начал с первой находки; Shift+F3 (`back`) —
+    /// до начала и начал с последней.
+    FindWrapped { back: bool },
     /// Действие меню не выполнено: причина — текст ключа, `{detail}` в нём
     /// — подробность.
     Refused { surface: Surface, why: Key, detail: String },
@@ -173,7 +174,7 @@ impl Notice {
     #[must_use]
     pub(crate) fn level(&self) -> ToastLevel {
         match self {
-            Self::FindWrapped | Self::Done { .. } | Self::Offer { .. } => ToastLevel::Info,
+            Self::FindWrapped { .. } | Self::Done { .. } | Self::Offer { .. } => ToastLevel::Info,
             _ => ToastLevel::Warn,
         }
     }
@@ -229,10 +230,17 @@ impl Notice {
         };
         match self {
             Self::CopyTruncated { surface, limit, copied, total } => {
+                // `total: None` — копию остановил предел просмотра строк, и
+                // крейт не пересчитывал весь вид: «из скольких» неизвестно.
+                let key = if total.is_some() {
+                    Key::NoticeCopyTruncated
+                } else {
+                    Key::NoticeCopyTruncatedOfMany
+                };
                 let body = loc
-                    .t(Key::NoticeCopyTruncated)
+                    .t(key)
                     .replace("{n}", &copied.to_string())
-                    .replace("{total}", &total.to_string())
+                    .replace("{total}", &total.unwrap_or_default().to_string())
                     .replace("{what}", limit_what(limit));
                 at(*surface, body)
             }
@@ -279,7 +287,10 @@ impl Notice {
             Self::FindNoSearch => at(Surface::Listing, loc.t(Key::NoticeFindNoSearch).to_owned()),
             Self::FindPending => at(Surface::Listing, loc.t(Key::NoticeFindPending).to_owned()),
             Self::FindNoHits => at(Surface::Listing, loc.t(Key::NoticeFindNoHits).to_owned()),
-            Self::FindWrapped => at(Surface::Listing, loc.t(Key::NoticeFindWrapped).to_owned()),
+            Self::FindWrapped { back } => {
+                let key = if *back { Key::NoticeFindWrappedBack } else { Key::NoticeFindWrapped };
+                at(Surface::Listing, loc.t(key).to_owned())
+            }
             Self::Refused { surface, why: key, detail }
             | Self::Done { surface, what: key, detail }
             | Self::Offer { surface, what: key, detail, .. } => {
@@ -332,7 +343,16 @@ pub(crate) fn copy_limit(kind: egui_vtable::CopyLimitKind) -> CopyLimit {
     }
 }
 
-fn table_copy(ctx: &egui::Context, surface: Surface, r: Option<&egui_vtable::CopyRejection>) {
+fn table_copy(
+    ctx: &egui::Context,
+    surface: Surface,
+    r: Option<&egui_vtable::CopyRejection>,
+    t: Option<&egui_vtable::CopyTruncated>,
+) {
+    if let Some(t) = t {
+        let limit = copy_limit(t.reason.reason);
+        post(ctx, Notice::CopyTruncated { surface, limit, copied: t.copied, total: t.total });
+    }
     if let Some(r) = r {
         post(
             ctx,
@@ -348,7 +368,7 @@ fn table_copy(ctx: &egui::Context, surface: Surface, r: Option<&egui_vtable::Cop
 
 /// Отказы таблицы: копирование по бюджету, прерванная правка ячейки.
 pub(crate) fn table_events(ctx: &egui::Context, surface: Surface, ev: &egui_vtable::TableEvents) {
-    table_copy(ctx, surface, ev.copy_rejected.as_ref());
+    table_copy(ctx, surface, ev.copy_rejected.as_ref(), ev.copy_truncated.as_ref());
     if let Some(e) = &ev.cell_edit_interrupted {
         post(ctx, Notice::EditInterrupted { surface, draft: e.draft.clone() });
     }
@@ -356,7 +376,7 @@ pub(crate) fn table_events(ctx: &egui::Context, surface: Surface, ev: &egui_vtab
 
 /// Отказы дерева — те же, что у таблицы.
 pub(crate) fn tree_events(ctx: &egui::Context, surface: Surface, ev: &egui_vtree::TreeEvents) {
-    table_copy(ctx, surface, ev.copy_rejected.as_ref());
+    table_copy(ctx, surface, ev.copy_rejected.as_ref(), ev.copy_truncated.as_ref());
     if let Some(e) = &ev.cell_edit_interrupted {
         post(ctx, Notice::EditInterrupted { surface, draft: e.draft.clone() });
     }
@@ -390,7 +410,8 @@ pub(crate) fn listing_notices(surface: Surface, ev: &egui_listing::ListingEvents
     out
 }
 
-/// Отказы hex: переход вне образа, обрезанное копирование, вставка.
+/// Отказы hex: переход вне образа, обрезанное копирование, копирование
+/// через дырку дампа (`??` в hex-форматах или отказ прочих), вставка.
 pub(crate) fn hex_events(ctx: &egui::Context, ev: &egui_hex::HexEvents, copy_limit: u64) {
     if let Some(addr) = ev.goto_out_of_range {
         post(ctx, Notice::HexGotoOutOfRange { addr });
@@ -398,8 +419,23 @@ pub(crate) fn hex_events(ctx: &egui::Context, ev: &egui_hex::HexEvents, copy_lim
     if ev.copy_truncated {
         post(ctx, Notice::HexCopyTruncated { limit: copy_limit });
     }
+    if ev.copy_had_holes {
+        let what = Key::NoticeHexCopyHoles;
+        post(ctx, Notice::Done { surface: Surface::Hex, what, detail: String::new() });
+    }
+    if let Some(r) = ev.copy_rejected {
+        let why = match r {
+            egui_hex::CopyRejection::Holes => Key::NoticeHexCopyHolesRefused,
+            _ => Key::NoticeNoSelection,
+        };
+        post(ctx, Notice::Refused { surface: Surface::Hex, why, detail: String::new() });
+    }
     if ev.paste_rejected {
         post(ctx, Notice::HexPasteRejected);
+    }
+    if ev.collapse_incomplete {
+        let what = Key::NoticeHexCollapseIncomplete;
+        post(ctx, Notice::Done { surface: Surface::Hex, what, detail: String::new() });
     }
 }
 
@@ -412,15 +448,27 @@ pub(crate) fn graph_events(
     nodes: usize,
 ) {
     if let Some(r) = ev.copy_rejected {
-        let (limit, max) = match r {
-            egui_graph::CopyRejection::NodeLimit => (CopyLimit::Nodes, cfg.copy_limits.max_nodes),
-            egui_graph::CopyRejection::ByteLimit => (CopyLimit::Bytes, cfg.copy_limits.max_bytes),
-        };
-        post(ctx, Notice::CopyRejected { surface, limit, max, required: max.saturating_add(1) });
+        graph_copy_rejected(ctx, surface, r, cfg);
     }
     if ev.layout_budget_exceeded {
         post(ctx, Notice::LayoutSimplified { surface, nodes });
     }
+}
+
+/// Отказ копирования графа по бюджету `copy_limits` — от Ctrl+C крейта и
+/// от пункта меню (`egui_graph::copy_text`); сколько требовалось, крейт не
+/// сообщает — «больше предела».
+pub(crate) fn graph_copy_rejected(
+    ctx: &egui::Context,
+    surface: Surface,
+    r: egui_graph::CopyRejection,
+    cfg: &egui_graph::GraphConfig,
+) {
+    let (limit, max) = match r {
+        egui_graph::CopyRejection::NodeLimit => (CopyLimit::Nodes, cfg.copy_limits.max_nodes),
+        egui_graph::CopyRejection::ByteLimit => (CopyLimit::Bytes, cfg.copy_limits.max_bytes),
+    };
+    post(ctx, Notice::CopyRejected { surface, limit, max, required: max.saturating_add(1) });
 }
 
 #[cfg(test)]

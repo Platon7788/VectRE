@@ -35,6 +35,7 @@ egui-vtable = { path = "../egui-custom-mods/egui-vtable" }
 egui-vtree  = { path = "../egui-custom-mods/egui-vtree" }
 egui-window = { path = "../egui-custom-mods/egui-window" }
 egui-modal  = { path = "../egui-custom-mods/egui-modal" }
+egui-toast  = { path = "../egui-custom-mods/egui-toast" }
 # Общее ядро компонентов: `input::take_copy_request` (UI-4) — тот же разбор
 # Ctrl+C / `Event::Copy`, что у самих виджетов.
 egui-mods-core = { path = "../egui-custom-mods/egui-mods-core" }
@@ -55,7 +56,7 @@ egui-graph = { path = "../egui-custom-mods/egui-graph", features = ["listing"] }
 # тянуть паки, которых у нас нет в переключателе, но оставляем `canvas`
 # (тайлинговый фон) и `widgets` (мосты в `hex`/`listing`/`graph`/`vtable`/
 # `tabs`). Реестр `by_id/default_pack/for_theme` работает и с одним паком.
-egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "hex", "listing", "vtable", "graph", "tabs", "modal", "window", "prof"] }
+egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "hex", "listing", "vtable", "graph", "tabs", "modal", "window", "prof", "toast"] }
 egui-theme-night-rider = { path = "../egui-custom-mods/Theme/NightRider" }
 egui-theme = { path = "../egui-custom-mods/Theme/egui-theme" }
 # Headless-стенд тестов виджетов (кадры с синтетическим вводом, разбор
@@ -145,8 +146,6 @@ foldhash   = "0.2"
 # STR-UI: фильтр окна «Строки» (подстрока и регулярное выражение). Уже в
 # графе через `regex-automata` / `regex-syntax`.
 regex      = "1.13"
-# Строки хуков `egui-hex` (`HexView::resolve_pointer`) — тот же `0.3`, что у крейта.
-smol_str   = "0.3"
 smallvec   = "1.16"
 # Единственный крейт, которому salsa виден, — `vect-db` (спек A4 §5.3).
 salsa      = "0.28.5"

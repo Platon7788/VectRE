@@ -301,11 +301,11 @@ fn save_now_reports_done_only_after_the_writer_acks() {
     let mut app = app_with_project_image();
     let t = app.locale().t(Key::SaveDoneIndex);
     let done = t.split('{').next().unwrap_or(t).to_owned();
-    let saved = |app: &App| app.toasts.texts().iter().any(|t| t.starts_with(&done));
+    let saved = |app: &mut App| app.toasts.texts().iter().any(|t| t.starts_with(&done));
     app.save_now();
-    assert!(!saved(&app), "no «saved» before the writer answers");
+    assert!(!saved(&mut app), "no «saved» before the writer answers");
     app.handle_msg(Msg::FunctionIndexSaved { image_id: 1, result: Ok(()) });
-    assert!(saved(&app));
+    assert!(saved(&mut app));
 
     let mut app = App::new(|| {});
     app.phase = Phase::Main;
@@ -314,7 +314,8 @@ fn save_now_reports_done_only_after_the_writer_acks() {
     app.view.push_image_ex(project_tab(1, "a.exe"), true);
     app.view.set_functions_loading(1);
     app.save_now();
-    assert!(app.toasts.texts().contains(&app.locale().t(Key::SaveNotReady)));
+    let want = app.locale().t(Key::SaveNotReady);
+    assert!(app.toasts.texts().iter().any(|t| t == want));
     assert!(app.save_now_pending.is_empty());
 }
 

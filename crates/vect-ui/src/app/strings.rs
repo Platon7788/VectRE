@@ -4,7 +4,6 @@ use egui::Ui;
 
 use super::App;
 use crate::i18n::Key;
-use crate::listing_doc::ListingDoc;
 use crate::view::LoadState;
 use crate::worker::Job;
 
@@ -111,34 +110,11 @@ impl App {
     }
 
     /// «Показать ссылки» из окна строк: листинг на адрес строки и панель
-    /// `X` листинга на нём — та же, что по `X` (ответ воркера ляжет в неё).
+    /// `X` листинга на нём — `ListingState::open_xrefs`, та же, что по `X`:
+    /// заголовок и «из строки» — по токенам строки, «на адрес» запрашивает
+    /// событие `xrefs_shown` в `on_listing_frame`.
     fn show_string_xrefs(&mut self, image_id: u64, addr: u64) {
         self.jump_to_va(addr);
-        let (to, from) = self
-            .xrefs
-            .get(&image_id)
-            .and_then(|m| m.get(&addr))
-            .map(|x| (x.to.clone(), x.from.clone()))
-            .unwrap_or_default();
-        let title = match self.view.strings_of(image_id) {
-            Some(LoadState::Ready(rows)) => {
-                let i = rows.partition_point(|r| r.addr < addr);
-                rows.get(i)
-                    .filter(|r| r.addr == addr)
-                    .map(|r| crate::strings_window::escape_text(&r.text, 40))
-                    .unwrap_or_default()
-            }
-            _ => String::new(),
-        };
-        // Внешняя панель использует тот же managed lifecycle; Source
-        // согласует фактическую версию и готовые секции перед рисованием.
-        let version = self.docs.get(&image_id).map_or(0, ListingDoc::version);
-        let state = &mut self.tables.entry(image_id).or_default().listing;
-        let _ = state.begin_xrefs_request(addr, title, version);
-        if let Some(popup) = state.xref_popup.as_mut() {
-            popup.to = to;
-            popup.from = from;
-        }
-        self.request_xrefs(image_id, addr);
+        self.tables.entry(image_id).or_default().listing.open_xrefs(addr);
     }
 }

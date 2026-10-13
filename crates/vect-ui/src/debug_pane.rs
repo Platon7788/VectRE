@@ -177,7 +177,10 @@ fn table_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables, total: usize) 
     }
     if cx.section == Section::Handles && !st.attrs_decided {
         let any = cx.meta.handles.iter().any(|h| h.attributes != 0);
-        let _ = st.tables[slot].set_column_hidden(tables::H_ATTRS, !any);
+        // `false` — колонки нет в хранилище состояния: H_ATTRS — колонка
+        // раздела «Дескрипторы», так быть не может.
+        let known = st.tables[slot].set_column_hidden(tables::H_ATTRS, !any);
+        debug_assert!(known, "H_ATTRS is a Handles column");
         st.attrs_decided = true;
     }
     let rows = &st.idx[..total];
@@ -191,7 +194,6 @@ fn table_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables, total: usize) 
         cx.loc,
         cx.loc.t(Key::TableFilterHint),
         &mut st.filters[slot],
-        !needle.is_empty(),
         shown,
         total,
     );
@@ -222,20 +224,15 @@ fn threads_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables) -> Option<u6
     let cols = threads::columns(cx.loc);
     let needle = crate::vtable::normalize_filter(&st.filters[slot]);
     tree.state.set_filter(&needle);
-    // Счёт — только под фильтром: без него дерево показывает все узлы, а
-    // «видимых строк» (раскрытых) из «всех узлов» — не о фильтре.
+    // «N из M» — совпавшие узлы из всех, без предков, показанных ради
+    // совпавших потомков, и независимо от раскрытия (`matched_len`).
     let total = tree.arena.len();
-    let shown = if needle.is_empty() {
-        total
-    } else {
-        tree.state.filtered_len_with(&tree.arena, cx, &cols)
-    };
+    let shown = tree.state.matched_len_with(&tree.arena, cx);
     crate::vtable::filter_bar_counted(
         ui,
         cx.loc,
         cx.loc.t(Key::TableFilterHint),
         &mut st.filters[slot],
-        !needle.is_empty(),
         shown,
         total,
     );

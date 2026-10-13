@@ -442,7 +442,7 @@ mod tests {
         let loc = app.locale();
         let why =
             loc.t(Key::RecoveryApplyFailed).replace("{why}", loc.t(Key::RecoveryApplyDisabled));
-        assert!(app.toasts.texts().contains(&why.as_str()), "a failed Apply says why");
+        assert!(app.toasts.texts().contains(&why), "a failed Apply says why");
     }
 
     #[test]

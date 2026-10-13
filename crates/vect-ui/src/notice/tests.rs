@@ -172,7 +172,7 @@ fn a_repeated_refusal_counts_in_one_toast_and_another_one_gets_its_own() {
     }
     let shown = toasts.shown_texts();
     assert_eq!(shown.len(), 2, "{shown:?}");
-    assert_eq!(shown[0], "Hex: cannot go to 00000010: outside the image bytes (×3)");
+    assert_eq!(shown[0], "Hex: cannot go to 00000010: outside the image bytes ×3");
     assert_eq!(shown[1], "Listing: F3: no search yet — open it with Ctrl+F");
     assert!(drain(&ctx).is_empty(), "the mailbox is emptied by a drain");
 }
@@ -208,7 +208,8 @@ fn every_notice_text_has_no_unfilled_placeholder() {
         Notice::FindNoSearch,
         Notice::FindPending,
         Notice::FindNoHits,
-        Notice::FindWrapped,
+        Notice::FindWrapped { back: false },
+        Notice::FindWrapped { back: true },
         Notice::Refused { surface: Surface::Hex, why: Key::NoticeNoPointer, detail: "x".into() },
         Notice::Done { surface: Surface::Graph, what: Key::NoticeExported, detail: "x".into() },
     ];
@@ -218,4 +219,124 @@ fn every_notice_text_has_no_unfilled_placeholder() {
             assert!(!t.contains('{'), "{t}");
         }
     }
+}
+
+/// Источник с дыркой: байты `[0, 4)` и `[8, 12)`, между ними — нет данных.
+struct Holey;
+
+impl egui_hex::HexSource for Holey {
+    fn len(&self) -> u64 {
+        12
+    }
+
+    fn base(&self) -> u64 {
+        0x1000
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> usize {
+        let readable = |o: u64| o < 4 || (8..12).contains(&o);
+        let mut n = 0;
+        for (i, b) in out.iter_mut().enumerate() {
+            let o = offset + i as u64;
+            if !readable(o) {
+                break;
+            }
+            *b = o as u8;
+            n += 1;
+        }
+        n
+    }
+
+    fn next_readable(&self, offset: u64) -> Option<u64> {
+        match offset {
+            0..4 | 8..12 => Some(offset),
+            4..8 => Some(8),
+            _ => None,
+        }
+    }
+}
+
+/// ADOPT-1: копия hex через дырку дампа — путь крейта (`request_copy`, как
+/// Ctrl+C): hex-формат пишет `??` и об этом говорит тост, массив C
+/// отказывает — тоже тостом, буфер не тронут.
+#[test]
+fn a_hex_copy_across_a_dump_hole_is_written_as_question_marks_or_refused() {
+    let ctx = egui::Context::default();
+    let regions = egui_hex::HexRegions::new();
+    let cfg = egui_hex::HexConfig::default();
+    let theme = egui_hex::HexTheme::default();
+    let mut state = egui_hex::HexState::new();
+    state.select_offsets(2..10);
+    let run = |state: &mut egui_hex::HexState| {
+        let mut events = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            events = Some(egui_hex::hex_view(
+                ui,
+                egui::Id::new("holes"),
+                &Holey,
+                &regions,
+                &cfg,
+                &theme,
+                &egui_hex::KeyMap::default(),
+                state,
+                &egui_hex::NoView,
+            ));
+        });
+        out.textures_delta.clear();
+        let copied = out.platform_output.commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        });
+        (events.expect("a frame"), copied)
+    };
+    let _ = run(&mut state);
+    state.request_copy(egui_hex::CopyFormat::HexSpaced);
+    let (ev, copied) = run(&mut state);
+    assert_eq!(copied.as_deref(), Some("02 03 ?? ?? ?? ?? 08 09"));
+    hex_events(&ctx, &ev, cfg.copy_limit);
+    assert_eq!(texts(&ctx, Locale::En), vec![format!("Hex: {}", Key::NoticeHexCopyHoles.en())]);
+
+    state.request_copy(egui_hex::CopyFormat::CArray);
+    let (ev, copied) = run(&mut state);
+    assert_eq!(copied, None, "the clipboard is untouched");
+    hex_events(&ctx, &ev, cfg.copy_limit);
+    let shown = texts(&ctx, Locale::En);
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].contains("dump holes"), "{shown:?}");
+}
+
+/// ADOPT-1 (решение владельца): копия сверх предела во всех таблицах и
+/// деревьях — начало и тост «скопировано N из M» (`CopyOverflow::Truncate`);
+/// «из скольких» неизвестно (`total: None`, предел просмотра) — «из многих».
+#[test]
+fn every_table_copy_over_the_limit_is_truncated_with_a_toast() {
+    use egui_vtable::{CopyLimitKind, CopyOverflow, CopyRejection, CopyTruncated};
+    assert_eq!(crate::vtable::table_config().copy_overflow, CopyOverflow::Truncate);
+    assert_eq!(crate::vtable::tree_config().copy_overflow, CopyOverflow::Truncate);
+    let ctx = egui::Context::default();
+    let reason = |reason| CopyRejection { reason, limit: 10, required_at_least: 11 };
+    let mut ev = egui_vtable::TableEvents::default();
+    ev.copy_truncated =
+        Some(CopyTruncated { copied: 10, total: Some(25), reason: reason(CopyLimitKind::Rows) });
+    table_events(&ctx, Surface::Functions, &ev);
+    let mut tree = egui_vtree::TreeEvents::default();
+    tree.copy_truncated =
+        Some(CopyTruncated { copied: 7, total: None, reason: reason(CopyLimitKind::ScanRows) });
+    tree_events(&ctx, Surface::Debug, &tree);
+    let shown = texts(&ctx, Locale::En);
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert!(shown[0].contains("copied 10 of 25"), "{shown:?}");
+    assert!(shown[1].contains("copied 7 of many"), "{shown:?}");
+}
+
+/// ADOPT-1: сжатие дырок отключилось (источник нарезан слишком мелко) —
+/// тост, а не молча обычная сетка.
+#[test]
+fn a_hex_collapse_that_gave_up_is_named() {
+    let ctx = egui::Context::default();
+    let ev = egui_hex::HexEvents { collapse_incomplete: true, ..Default::default() };
+    hex_events(&ctx, &ev, 4096);
+    let shown = texts(&ctx, Locale::En);
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].contains("not collapsed"), "{shown:?}");
 }

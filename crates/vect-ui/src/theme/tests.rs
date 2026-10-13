@@ -53,7 +53,6 @@ fn aliases_come_from_night_rider() {
     assert_eq!(accent(), p.accent.to_color32());
     assert_eq!(warn(), p.warn.to_color32());
     assert_eq!(danger(), p.danger.to_color32());
-    assert_eq!(cta_ink(), p.cta_ink.to_color32());
 }
 
 #[test]
@@ -80,6 +79,7 @@ fn table_theme_takes_selection_and_hover_from_the_pack() {
     assert_eq!(t.fg, bridged.fg);
     assert_eq!(t.hair, bridged.hair);
     assert_eq!(t.drop_target, bridged.drop_target);
+    assert_eq!((t.check_fill, t.check_mark), (bridged.check_fill, bridged.check_mark));
     // UI-6: выделение — `selection_fill` пака (α70), не приглушённое α42.
     assert_eq!(t.selection, p.selection_fill());
     assert_eq!(t.hover, p.hover_overlay());
@@ -89,21 +89,36 @@ fn table_theme_takes_selection_and_hover_from_the_pack() {
     assert_eq!(t.font_ui, egui::FontId::proportional(12.0));
 }
 
-/// Чек-лист 22.2: точка «не сохранено» читается и на активной вкладке
-/// (заливка — акцент), и на неактивной (акцент приглушён к чёрному).
+/// Чек-лист 22.2: точка «не сохранено» читается и на активной вкладке, и
+/// на неактивной, в покое и под курсором — тема ленты — мост kit под нашу
+/// конфигурацию (`tab_theme_for`, ADOPT-1), без шва.
 #[test]
 fn the_dirty_dot_reads_on_active_and_inactive_tabs() {
     let t = tab_theme();
     let p = palette();
+    let bridged = egui_theme_kit::widgets::tab_theme_for(&p, &crate::sample_tabs::strip_config());
+    assert_eq!(t.dot_dirty, bridged.dot_dirty);
+    assert_eq!(t.accent, bridged.accent);
     assert_eq!(t.seam, Color32::TRANSPARENT);
-    let active = p.accent.to_color32();
-    let inactive = egui_mods_core::color::mix_toward(active, Color32::BLACK, t.inactive_darken);
-    for fill in [active, inactive] {
-        let c = contrast_ratio(t.dot_dirty, fill);
-        assert!(c >= 3.0, "dirty dot {c:.2}:1 on {fill:?}");
+    for active in [true, false] {
+        for hover in [0.0, 1.0] {
+            let fill = t.colored_fill(t.accent, active, hover);
+            let c = contrast_ratio(t.dot_dirty, fill);
+            assert!(c >= 3.0, "dirty dot {c:.2}:1 on {fill:?}");
+            let ink = contrast_ratio(t.text_on_dark, fill);
+            assert!(ink >= 4.5, "tab text {ink:.2}:1 on {fill:?}");
+        }
     }
-    let old = contrast_ratio(p.accent.to_color32(), inactive);
-    assert!(old < 3.0, "the old accent dot was below 3:1 ({old:.2})");
+}
+
+/// ADOPT-1: включённый чип — заливка `accent_fill`, текст `on_accent` (AA).
+#[test]
+fn an_on_chip_reads_on_the_accent_fill() {
+    let p = palette();
+    assert_eq!(accent_fill(), p.accent_fill().to_color32());
+    assert_eq!(on_accent(), p.on_accent().to_color32());
+    assert!(contrast_ratio(on_accent(), accent_fill()) >= 4.5);
+    assert_eq!(splitter(), egui_theme_kit::widgets::splitter_colors(&p));
 }
 
 #[test]

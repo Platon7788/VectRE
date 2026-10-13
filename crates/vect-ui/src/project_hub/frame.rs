@@ -91,6 +91,7 @@ pub(crate) fn show(
                     let cols = tree_columns(locale);
                     let cfg = TreeConfig {
                         selection: Selection::Multi,
+                        copy_overflow: crate::vtable::COPY_OVERFLOW,
                         text_editable: !busy,
                         keyboard_nav: true,
                         row_h: 22.0,
@@ -131,6 +132,7 @@ pub(crate) fn show(
                     let cols = free_columns(locale);
                     let cfg = TableConfig {
                         selection: Selection::Multi,
+                        copy_overflow: crate::vtable::COPY_OVERFLOW,
                         row_h: 22.0,
                         borders: egui_vtable::Borders {
                             outer: true,
@@ -472,7 +474,9 @@ fn rebuild(
         state.edit_after_build = None;
         state.tree.select(id);
         state.tree.scroll_to_node(id);
-        let _ = state.tree.start_editing(id, rows::COL_NAME, model::project_label(&path));
+        if !state.tree.start_editing(id, rows::COL_NAME, model::project_label(&path)) {
+            tracing::warn!("project rename: the tree did not start editing");
+        }
         state.free_state.clear_selection();
         state.pane = Pane::Tree;
     }

@@ -108,7 +108,6 @@ macro_rules! main_keys {
     ),
     ProfilerStacks => ("Стеки", "Stacks"),
     ProfilerViewer => ("prof-viewer подключён", "prof-viewer connected"),
-    ProfilerSaved => ("Сохранено", "Saved"),
     ProfilerSourceCopied => ("Скопировано", "Copied"),
     PaneListing => ("Листинг", "Listing"),
     PaneGraph => ("Граф", "Graph"),

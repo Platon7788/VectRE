@@ -332,32 +332,12 @@ mod tests {
         let ctx = ctx();
         let mut open = true;
         let _ = frame(&ctx, &mut open, vec![], 0.0);
-        let shapes = frame(&ctx, &mut open, vec![], 1.0);
-        // Крестик — отрезки в правых 40 px заголовка (цвет и размер — дело
-        // крейта; окно не сворачиваемое, других отрезков там нет); кликают
-        // в их общий центр.
-        let window = egui::Rect::from_min_size(POS.into(), SPEC.default_size.into());
-        let corner = egui::Rect::from_min_max(
-            egui::pos2(window.right() - 40.0, window.top()),
-            egui::pos2(window.right(), window.top() + 30.0),
-        );
-        let points: Vec<egui::Pos2> = shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::LineSegment { points, .. }
-                    if points.iter().all(|p| corner.contains(*p)) =>
-                {
-                    Some(points)
-                }
-                _ => None,
-            })
-            .flatten()
-            .copied()
-            .collect();
-        assert!(points.len() >= 4, "two segments of the close cross: {points:?}");
-        let cross =
-            points.iter().fold(egui::Vec2::ZERO, |acc, p| acc + p.to_vec2()) / points.len() as f32;
-        let cross = egui::Pos2::ZERO + cross;
+        let _ = frame(&ctx, &mut open, vec![], 1.0);
+        // Крестик — тот прямоугольник, что крейт нарисовал и проверяет на
+        // клик в последнем кадре.
+        let cross = WindowPanel::close_button_rect(&ctx, "vect_window_test")
+            .expect("the close cross is drawn")
+            .center();
         let modifiers = egui::Modifiers::default();
         let press = egui::Event::PointerButton {
             pos: cross,

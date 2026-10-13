@@ -39,45 +39,12 @@ fn centre_of(shapes: &[egui::epaint::ClippedShape], text: &str) -> egui::Pos2 {
         .unwrap_or_else(|| panic!("{text:?} is painted: {:?}", painted_texts(shapes)))
 }
 
-/// Centre of the topmost modal's × — diagonals in `ModalTheme::close`
-/// or its documented +20 % hover/focus colour; the topmost
-/// layer is painted last. No tool window is open in these tests, so their
-/// red crosses do not mix in.
-fn cross_of(shapes: &[egui::epaint::ClippedShape]) -> egui::Pos2 {
-    let red = crate::theme::modal_theme().close;
-    let brighter = |v: u8| (f32::from(v) * 1.2).round().min(255.0) as u8;
-    let hover = egui::Color32::from_rgba_premultiplied(
-        brighter(red.r()),
-        brighter(red.g()),
-        brighter(red.b()),
-        red.a(),
-    );
-    shapes
-        .iter()
-        .rev()
-        .find_map(|s| match &s.shape {
-            egui::Shape::LineSegment { points, stroke }
-                if (stroke.color == red || stroke.color == hover)
-                    && (points[1].x - points[0].x).abs() > 1.0
-                    && (points[1].y - points[0].y).abs() > 1.0 =>
-            {
-                Some(points[0].lerp(points[1], 0.5))
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "the modal paints its ×; lines={:?}; texts={:?}",
-                shapes
-                    .iter()
-                    .filter_map(|s| match &s.shape {
-                        egui::Shape::LineSegment { points, stroke } => Some((points, stroke.color)),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>(),
-                painted_texts(shapes)
-            )
-        })
+/// Centre of the × of the modal `salt` — the rect the crate painted and
+/// hit-tests in the last frame (`Modal::close_button_rect`).
+fn cross_of(ctx: &egui::Context, salt: &str) -> egui::Pos2 {
+    egui_modal::Modal::close_button_rect(ctx, salt)
+        .unwrap_or_else(|| panic!("the modal {salt:?} paints its ×"))
+        .center()
 }
 
 /// A point of the backdrop: the screen corner, far from any centred card.
@@ -146,8 +113,8 @@ fn the_offer_cross_and_escape_are_not_now() {
     let ctx = shell_ctx();
     let mut app = offered_app();
     let _ = frame(&mut app, &ctx);
-    let shapes = frame(&mut app, &ctx);
-    click_at(&mut app, &ctx, cross_of(&shapes), 1.0);
+    let _ = frame(&mut app, &ctx);
+    click_at(&mut app, &ctx, cross_of(&ctx, "vect_sample_offer_v1"), 1.0);
     assert!(app.sample_offer.is_none(), "× closes the offer");
     assert!(app.analysis_unlocked.contains(&id) && !app.pending_autoanalyze.contains(&id));
     assert_eq!(app.aa_start_state(id), AaStart::Ready);
@@ -207,8 +174,8 @@ fn the_hub_cross_discards_staged_changes_and_writes_nothing() {
     app.project_open = true;
     let _ = frame(&mut app, &ctx);
     let _ = frame(&mut app, &ctx);
-    let shapes = frame(&mut app, &ctx);
-    click_at(&mut app, &ctx, cross_of(&shapes), 1.0);
+    let _ = frame(&mut app, &ctx);
+    click_at(&mut app, &ctx, cross_of(&ctx, "vect_project_hub_v1"), 1.0);
     assert!(!app.project_open, "× closes an untouched hub");
 
     let staged = PathBuf::from("C:/samples/staged.exe");
@@ -216,8 +183,8 @@ fn the_hub_cross_discards_staged_changes_and_writes_nothing() {
     app.project_modal.stage_free_for_test(staged.clone());
     let _ = frame(&mut app, &ctx);
     let _ = frame(&mut app, &ctx);
-    let shapes = frame(&mut app, &ctx);
-    click_at(&mut app, &ctx, cross_of(&shapes), 2.0);
+    let _ = frame(&mut app, &ctx);
+    click_at(&mut app, &ctx, cross_of(&ctx, "vect_project_hub_v1"), 2.0);
     assert!(app.project_open, "staged edits: × asks first");
     assert_eq!(app.project_modal.pending(), 1, "…and keeps them meanwhile");
 
@@ -251,18 +218,24 @@ fn the_hub_question_cancels_back_to_the_hub_on_escape_and_cross() {
     let _ = frame(&mut app, &ctx);
     click_at(&mut app, &ctx, OUTSIDE, 1.0);
     assert!(app.project_open, "a click outside the hub does nothing");
+    let question = |ctx: &egui::Context| egui_modal::Modal::card_rect(ctx, "vect_hub_confirm");
     let _ = key_frame(&mut app, &ctx, egui::Key::Escape);
     let _ = frame(&mut app, &ctx);
     let _ = frame(&mut app, &ctx);
+    assert!(question(&ctx).is_some(), "Esc with staged edits asks");
     let _ = key_frame(&mut app, &ctx, egui::Key::Escape);
+    let _ = frame(&mut app, &ctx);
     assert!(app.project_open && app.project_modal.pending() == 1, "Esc: back to the hub");
+    assert!(question(&ctx).is_none(), "…and the question is gone");
 
     let _ = key_frame(&mut app, &ctx, egui::Key::Escape);
     let _ = frame(&mut app, &ctx);
-    let shapes = frame(&mut app, &ctx);
-    click_at(&mut app, &ctx, cross_of(&shapes), 2.0);
+    let _ = frame(&mut app, &ctx);
+    assert!(question(&ctx).is_some(), "asked again");
+    click_at(&mut app, &ctx, cross_of(&ctx, "vect_hub_confirm"), 2.0);
     let _ = frame(&mut app, &ctx);
     assert!(app.project_open && app.project_modal.pending() == 1, "×: back to the hub");
+    assert!(question(&ctx).is_none(), "…and the question is gone");
 }
 
 /// The rename window reads Enter / Esc from the shared input and is drawn

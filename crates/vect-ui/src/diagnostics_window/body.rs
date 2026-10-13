@@ -122,13 +122,11 @@ fn controls(
                     }
                 }
             }
-            let active = !win.filter.text.trim().is_empty();
             crate::vtable::filter_bar_counted(
                 ui,
                 loc,
                 loc.t(Key::StringsFilterHint),
                 &mut win.filter.text,
-                active,
                 shown,
                 total,
             );
@@ -148,7 +146,7 @@ fn copy_selection(ctx: &egui::Context, cx: &DiagCtx<'_>, rows: &[DiagRow], table
 /// `CopyLimits` крейта; вошло не всё — начало и уведомление «N из M».
 fn copy_rows(ctx: &egui::Context, cx: &DiagCtx<'_>, picked: &[DiagRow]) {
     let total = picked.iter().map(|r| cx.copy_lines(*r).len()).sum();
-    let lines = || picked.iter().flat_map(|r| cx.copy_lines(*r).iter());
+    let lines = picked.iter().flat_map(|r| cx.copy_lines(*r).iter());
     crate::vtable::copy::bounded(CopyLimits::default(), total, 1, None, lines, |l, _, out| {
         out.push_str(l);
     })

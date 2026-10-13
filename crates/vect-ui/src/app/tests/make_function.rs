@@ -22,7 +22,7 @@ fn make_function_here_on_a_scratch_tab_next_to_a_project_is_refused() {
     app.view.set_project(PathBuf::from("t.vectre"), Vec::new());
     app.make_function_here(crate::SCRATCH_IMAGE_ID, 0x1400_2000);
     let no_project = app.locale().t(Key::MakeFunctionNoProject);
-    assert!(app.toasts.texts().contains(&no_project));
+    assert!(app.toasts.texts().iter().any(|t| t == no_project));
     assert!(app.view.functions_of(crate::SCRATCH_IMAGE_ID).is_none(), "no optimistic row");
 }
 
