@@ -104,6 +104,15 @@ impl App {
         self.console_state.mcp_channel = true;
     }
 
+    /// MP-3: журнал MCP с вызовами двух агентов и открытая панель агентов
+    /// (без консоли) — сцена `mp-undo-menu`.
+    pub(crate) fn shots_agents_panel(&mut self) {
+        self.shots_mcp_sessions();
+        self.console_open = false;
+        self.console_state.mcp_channel = false;
+        self.agent.lane.panel_open = true;
+    }
+
     /// Синтетический минидамп-контекст у вкладки и открытое окно «Отладка»
     /// на разделе `section` (0 — исключение, 1 — нити, 2 — дескрипторы).
     pub(crate) fn shots_debug_meta(&mut self, image_id: u64, base: u64, section: usize) {
