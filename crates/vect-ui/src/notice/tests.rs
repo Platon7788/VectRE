@@ -220,3 +220,87 @@ fn every_notice_text_has_no_unfilled_placeholder() {
         }
     }
 }
+
+/// Источник с дыркой: байты `[0, 4)` и `[8, 12)`, между ними — нет данных.
+struct Holey;
+
+impl egui_hex::HexSource for Holey {
+    fn len(&self) -> u64 {
+        12
+    }
+
+    fn base(&self) -> u64 {
+        0x1000
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> usize {
+        let readable = |o: u64| o < 4 || (8..12).contains(&o);
+        let mut n = 0;
+        for (i, b) in out.iter_mut().enumerate() {
+            let o = offset + i as u64;
+            if !readable(o) {
+                break;
+            }
+            *b = o as u8;
+            n += 1;
+        }
+        n
+    }
+
+    fn next_readable(&self, offset: u64) -> Option<u64> {
+        match offset {
+            0..4 | 8..12 => Some(offset),
+            4..8 => Some(8),
+            _ => None,
+        }
+    }
+}
+
+/// ADOPT-1: копия hex через дырку дампа — путь крейта (`request_copy`, как
+/// Ctrl+C): hex-формат пишет `??` и об этом говорит тост, массив C
+/// отказывает — тоже тостом, буфер не тронут.
+#[test]
+fn a_hex_copy_across_a_dump_hole_is_written_as_question_marks_or_refused() {
+    let ctx = egui::Context::default();
+    let regions = egui_hex::HexRegions::new();
+    let cfg = egui_hex::HexConfig::default();
+    let theme = egui_hex::HexTheme::default();
+    let mut state = egui_hex::HexState::new();
+    state.select_offsets(2..10);
+    let run = |state: &mut egui_hex::HexState| {
+        let mut events = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            events = Some(egui_hex::hex_view(
+                ui,
+                egui::Id::new("holes"),
+                &Holey,
+                &regions,
+                &cfg,
+                &theme,
+                &egui_hex::KeyMap::default(),
+                state,
+                &egui_hex::NoView,
+            ));
+        });
+        out.textures_delta.clear();
+        let copied = out.platform_output.commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        });
+        (events.expect("a frame"), copied)
+    };
+    let _ = run(&mut state);
+    state.request_copy(egui_hex::CopyFormat::HexSpaced);
+    let (ev, copied) = run(&mut state);
+    assert_eq!(copied.as_deref(), Some("02 03 ?? ?? ?? ?? 08 09"));
+    hex_events(&ctx, &ev, cfg.copy_limit);
+    assert_eq!(texts(&ctx, Locale::En), vec![format!("Hex: {}", Key::NoticeHexCopyHoles.en())]);
+
+    state.request_copy(egui_hex::CopyFormat::CArray);
+    let (ev, copied) = run(&mut state);
+    assert_eq!(copied, None, "the clipboard is untouched");
+    hex_events(&ctx, &ev, cfg.copy_limit);
+    let shown = texts(&ctx, Locale::En);
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].contains("dump holes"), "{shown:?}");
+}

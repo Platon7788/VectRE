@@ -290,7 +290,6 @@ fn table(ui: &mut Ui, view: &mut SessionsView, loc: Locale) {
         loc,
         loc.t(Key::TableFilterHint),
         &mut view.filter,
-        !needle.is_empty(),
         shown,
         view.rows.len(),
     );

@@ -122,13 +122,11 @@ fn controls(
                     }
                 }
             }
-            let active = !win.filter.text.trim().is_empty();
             crate::vtable::filter_bar_counted(
                 ui,
                 loc,
                 loc.t(Key::StringsFilterHint),
                 &mut win.filter.text,
-                active,
                 shown,
                 total,
             );

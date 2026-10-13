@@ -25,43 +25,22 @@ impl App {
         let loc = self.locale();
         let action = {
             let pane = &mut self.tables.entry(image_id).or_default().hex;
-            hex_menu::show(ui, &mut pane.menu, loc)
+            hex_menu::show(ui, &mut pane.menu, loc, &cfg.texts)
         };
         if let Some(action) = action {
-            self.hex_menu_action(ui.ctx(), image_id, action, cfg);
+            self.hex_menu_action(ui.ctx(), image_id, action);
         }
     }
 
-    fn hex_menu_action(
-        &mut self,
-        ctx: &egui::Context,
-        image_id: u64,
-        action: HexMenuAction,
-        cfg: &HexConfig,
-    ) {
+    fn hex_menu_action(&mut self, ctx: &egui::Context, image_id: u64, action: HexMenuAction) {
         let bits = self.va_bits();
         match action {
+            // Копию делает виджет на следующем кадре (как Ctrl+C); итог —
+            // события `copy_truncated` / `copy_had_holes` / `copy_rejected`
+            // → тосты в `notice::hex_events`.
             HexMenuAction::CopyAs(fmt) => {
-                let pane = &self.tables.entry(image_id).or_default().hex;
-                let Some(src) = pane.source.as_ref() else {
-                    return;
-                };
-                match hex_menu::copy_text(src, &pane.state, cfg, fmt) {
-                    Some((text, truncated)) => {
-                        ctx.copy_text(text);
-                        if truncated {
-                            notice::post(ctx, Notice::HexCopyTruncated { limit: cfg.copy_limit });
-                        }
-                    }
-                    None => notice::post(
-                        ctx,
-                        Notice::Refused {
-                            surface: Surface::Hex,
-                            why: Key::NoticeNoSelection,
-                            detail: String::new(),
-                        },
-                    ),
-                }
+                self.tables.entry(image_id).or_default().hex.state.request_copy(fmt);
+                ctx.request_repaint();
             }
             HexMenuAction::CopyAddr(addr) => ctx.copy_text(crate::shell::format_va(addr, bits)),
             HexMenuAction::Goto => {

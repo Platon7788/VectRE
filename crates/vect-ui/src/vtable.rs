@@ -10,8 +10,6 @@ use std::cmp::Ordering;
 use std::fmt::Write as _;
 
 #[cfg(test)]
-use egui_material_icons::icons::ICON_SEARCH;
-#[cfg(test)]
 use egui_vtable::TableRow;
 use egui_vtable::{Borders, CellStyle, ColumnDef, Selection, TableConfig, TableState};
 
@@ -24,7 +22,7 @@ pub(crate) mod copy;
 mod filter;
 mod functions;
 
-pub(crate) use filter::filter_bar_counted;
+pub(crate) use filter::{filter_bar_counted, shown_of};
 pub use functions::{FunctionsCtx, name_tip};
 
 /// Case-insensitive substring match (ASCII-aware, no per-row allocation beyond
@@ -586,43 +584,28 @@ mod tests {
     }
 
     #[test]
-    fn filter_bar_spans_the_block_and_paints_the_magnifier_inside_the_field_on_the_right() {
-        // Макет: `[ Search 🔍 ]` — поле на всю ширину блока, лупа справа
-        // внутри поля; счётчика в строке нет — он в заголовке блока.
+    fn filter_bar_spans_the_block_without_a_count_when_nothing_is_hidden() {
+        // Поле крейта (`egui_mods_core::filter_bar`, ADOPT-1) на всю ширину
+        // блока; без фильтра и скрытых строк счёта в поле нет — число строк
+        // в заголовке блока.
         let ctx = egui::Context::default();
-        egui_material_icons::initialize(&ctx);
         let mut filter = String::new();
-        let mut field = egui::Rect::NOTHING;
+        let mut bar = egui::Rect::NOTHING;
         let out = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_max_width(300.0);
-            field =
-                filter_bar_counted(ui, Locale::En, "name or RVA…", &mut filter, false, 3, 3).rect;
+            let _ = filter_bar_counted(ui, Locale::En, "name or RVA…", &mut filter, 3, 3);
+            bar = ui.min_rect();
         });
-        let icons: Vec<egui::Rect> = out
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == ICON_SEARCH.codepoint => {
-                    Some(s.shape.visual_bounding_rect())
-                }
-                _ => None,
-            })
-            .collect();
         let counts = out
             .shapes
             .iter()
-            .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains('/')))
+            .filter(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(" of ")),
+            )
             .count();
         out.drop_without_applying_deltas();
-        assert!(field.width() >= 280.0, "the field takes the block width: {field:?}");
-        assert_eq!(icons.len(), 1, "one magnifier: {icons:?}");
-        assert!(field.contains_rect(icons[0]), "inside the field {field:?}: {:?}", icons[0]);
-        assert!(
-            icons[0].center().x > field.center().x + 100.0,
-            "at the right edge: {:?}",
-            icons[0]
-        );
-        assert_eq!(counts, 0, "no `shown / total` in the bar");
+        assert!(bar.width() >= 290.0, "the bar takes the block width: {bar:?}");
+        assert_eq!(counts, 0, "no `shown of total` in the bar");
     }
 
     #[test]

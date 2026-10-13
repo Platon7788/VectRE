@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use egui::{Color32, Id, Ui};
 use egui_hex::{
-    AddressWidth, ColumnLabels, EditMode, HexConfig, HexEvents, HexRegions, HexSource, HexState,
-    HexView, KeyMap, Region, RegionKind, ScrollAlign, SmolStr, hex_view,
+    AddressWidth, ColumnLabels, EditMode, HexConfig, HexEvents, HexLabels, HexRegions, HexSource,
+    HexState, HexView, KeyMap, Region, RegionKind, ScrollAlign, SmolStr, hex_view,
 };
 
 use crate::i18n::Locale;
@@ -247,6 +247,11 @@ pub(crate) fn config(va_bits: u8, locale: Locale) -> HexConfig {
         labels: match locale {
             Locale::Ru => ColumnLabels::default(),
             Locale::En => ColumnLabels::english(),
+        },
+        // Тексты окон, меню и подсказок крейта — на языке интерфейса.
+        texts: match locale {
+            Locale::Ru => HexLabels::russian(),
+            Locale::En => HexLabels::english(),
         },
         ..HexConfig::default()
     };

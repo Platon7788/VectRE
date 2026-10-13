@@ -176,13 +176,11 @@ fn controls(
             let hint =
                 if win.filter.regex { Key::StringsRegexHint } else { Key::StringsFilterHint };
             // Общее поле фильтра таблиц и общий счёт «N из M» (UIB-2).
-            let active = !win.filter.text.trim().is_empty();
             crate::vtable::filter_bar_counted(
                 ui,
                 loc,
                 loc.t(hint),
                 &mut win.filter.text,
-                active,
                 shown,
                 rows.len(),
             );

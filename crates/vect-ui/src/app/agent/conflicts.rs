@@ -147,7 +147,6 @@ pub(crate) fn table(
         loc,
         loc.t(Key::TableFilterHint),
         &mut view.filter,
-        !needle.is_empty(),
         shown,
         view.rows.len(),
     );

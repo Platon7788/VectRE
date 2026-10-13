@@ -98,20 +98,22 @@ macro_rules! notice_keys {
     NoticeExported => ("Записано: {detail}", "Written: {detail}"),
     NoticeCopied => ("Скопировано: {detail}", "Copied: {detail}"),
     NoticeNoSelection => ("нечего копировать — ничего не выделено", "nothing to copy — nothing is selected"),
+    /// Hex: в скопированном выделении были дырки дампа — записаны `??`.
+    NoticeHexCopyHoles => (
+        "скопировано; недоступные байты (дырки дампа) записаны как ??",
+        "copied; unreadable bytes (dump holes) are written as ??",
+    ),
+    /// Hex: формат не умеет «неизвестный байт», а в выделении есть дырки.
+    NoticeHexCopyHolesRefused => (
+        "не скопировано: в выделении есть недоступные байты (дырки дампа), а этот формат их не передаёт — возьмите hex-формат",
+        "not copied: the selection has unreadable bytes (dump holes) and this format cannot carry them — use a hex format",
+    ),
     /// «Где этот адрес»: `{detail}` — «адрес: функция+смещение · секция».
     NoticeWhereIs => ("Где: {detail}", "Where: {detail}"),
     NoticeWhereNoFunction => ("вне функций", "outside functions"),
     NoticeWhereNoSection => ("вне секций", "outside sections"),
     /// Контекстное меню hex.
     HexMenuCopyAs => ("Копировать как", "Copy as"),
-    HexFmtHexSpaced => ("Hex через пробел", "Hex, spaced"),
-    HexFmtHexCompact => ("Hex слитно", "Hex, compact"),
-    HexFmtCArray => ("Массив C", "C array"),
-    HexFmtRustArray => ("Массив Rust", "Rust array"),
-    HexFmtPythonBytes => ("Python bytes", "Python bytes"),
-    HexFmtBase64 => ("Base64", "Base64"),
-    HexFmtText => ("Текст", "Text"),
-    HexFmtHexDump => ("Hex-дамп", "Hex dump"),
     HexMenuCopyAddr => ("Копировать адрес", "Copy address"),
     HexMenuGoto => ("Перейти к адресу…", "Go to address…"),
     HexMenuFollow => ("Перейти по указателю", "Follow pointer"),

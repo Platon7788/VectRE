@@ -91,6 +91,8 @@ macro_rules! table_keys {
         DebugNoName => ("(без имени)", "(no name)"),
         /// Общий счёт отфильтрованной таблицы (`vtable::shown_of`).
         TableShownOf => ("{shown} из {total}", "{shown} of {total}"),
+        /// Подсказка кнопки очистки поля фильтра (`filter_bar` крейта).
+        TableFilterClear => ("Очистить фильтр", "Clear filter"),
             }
     };
 }

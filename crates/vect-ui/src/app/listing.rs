@@ -412,7 +412,6 @@ impl App {
                     loc,
                     loc.t(Key::FunctionsFilterHint),
                     &mut self.function_filter,
-                    !filter.is_empty(),
                     shown,
                     total,
                 );

@@ -489,16 +489,26 @@ pub(crate) fn body(
     let shown = entry.table.filtered_len_with(hits, &cx, entry.version, &cols);
     // У поиска число находок — ответ сам по себе: счёт виден всегда, не
     // только под фильтром (у прочих таблиц без фильтра он в заголовке).
-    let active = true;
-    filter_bar_counted(
-        ui,
-        loc,
-        loc.t(Key::TableFilterHint),
-        &mut entry.filter,
-        active,
-        shown,
-        hits.len(),
-    );
+    // Поле крейта прячет счёт без фильтра (`count_visible`), режима
+    // «всегда» у него нет (просьба ADOPT-1 в VECTRE-FEEDBACK) — тогда
+    // счёт стоит справа от поля.
+    let total = hits.len();
+    let hidden = !egui_mods_core::filter_bar::count_visible(&entry.filter, shown, total);
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if hidden {
+                ui.label(RichText::new(crate::vtable::shown_of(loc, shown, total)).color(muted()));
+            }
+            filter_bar_counted(
+                ui,
+                loc,
+                loc.t(Key::TableFilterHint),
+                &mut entry.filter,
+                shown,
+                total,
+            );
+        });
+    });
     if hits.len() >= UI_LIMIT {
         ui.label(RichText::new(loc.t(Key::SearchLimitReached)).color(muted()));
     }

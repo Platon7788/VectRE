@@ -394,13 +394,25 @@ pub(crate) fn listing_notices(surface: Surface, ev: &egui_listing::ListingEvents
     out
 }
 
-/// Отказы hex: переход вне образа, обрезанное копирование, вставка.
+/// Отказы hex: переход вне образа, обрезанное копирование, копирование
+/// через дырку дампа (`??` в hex-форматах или отказ прочих), вставка.
 pub(crate) fn hex_events(ctx: &egui::Context, ev: &egui_hex::HexEvents, copy_limit: u64) {
     if let Some(addr) = ev.goto_out_of_range {
         post(ctx, Notice::HexGotoOutOfRange { addr });
     }
     if ev.copy_truncated {
         post(ctx, Notice::HexCopyTruncated { limit: copy_limit });
+    }
+    if ev.copy_had_holes {
+        let what = Key::NoticeHexCopyHoles;
+        post(ctx, Notice::Done { surface: Surface::Hex, what, detail: String::new() });
+    }
+    if let Some(r) = ev.copy_rejected {
+        let why = match r {
+            egui_hex::CopyRejection::Holes => Key::NoticeHexCopyHolesRefused,
+            _ => Key::NoticeNoSelection,
+        };
+        post(ctx, Notice::Refused { surface: Surface::Hex, why, detail: String::new() });
     }
     if ev.paste_rejected {
         post(ctx, Notice::HexPasteRejected);

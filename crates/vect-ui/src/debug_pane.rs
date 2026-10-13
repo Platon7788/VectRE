@@ -191,7 +191,6 @@ fn table_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables, total: usize) 
         cx.loc,
         cx.loc.t(Key::TableFilterHint),
         &mut st.filters[slot],
-        !needle.is_empty(),
         shown,
         total,
     );
@@ -231,7 +230,6 @@ fn threads_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables) -> Option<u6
         cx.loc,
         cx.loc.t(Key::TableFilterHint),
         &mut st.filters[slot],
-        !needle.is_empty(),
         shown,
         total,
     );
