@@ -213,6 +213,16 @@ impl App {
         }
     }
 
+    /// MP-2: бросить файл в окно, как из проводника (`handle_dropped_path`).
+    pub(crate) fn shots_drop_file(&mut self, path: PathBuf) {
+        self.handle_dropped_path(path);
+    }
+
+    /// MP-2: «Сохранить» (Ctrl+S) — проект текущей вкладки.
+    pub(crate) fn shots_save_now(&mut self) {
+        self.save_now();
+    }
+
     /// DUP-1: открыть файл без проекта, как «Файл → Открыть».
     pub(crate) fn shots_open_loose(&mut self, path: PathBuf) {
         self.queue_open(path);
@@ -234,6 +244,7 @@ impl App {
         self.confirm.close();
         self.project_open = false;
         self.rename = None;
+        self.drop_choice = None;
     }
 
     /// Открытое модальное окно, если есть (имя для отказа сцены).
@@ -246,6 +257,8 @@ impl App {
             Some("rename")
         } else if self.sample_offer.is_some() {
             Some("sample offer")
+        } else if self.drop_choice.is_some() {
+            Some("drop target")
         } else {
             None
         }
