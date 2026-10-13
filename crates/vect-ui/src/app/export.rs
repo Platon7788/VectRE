@@ -155,8 +155,8 @@ impl App {
         };
         let target = job.target;
         let mut step = Ok(Step::Working);
-        let found = self.export_source(target, false, &mut |src: &dyn RowSource, stamp| {
-            step = job.pump(src, stamp, crate::export::FRAME_BUDGET);
+        let found = self.export_source(target, false, &mut |src: &dyn RowSource, frame| {
+            step = job.pump(src, frame, crate::export::FRAME_BUDGET);
         });
         let step = match found {
             Ok(_) => step,
@@ -225,7 +225,7 @@ impl App {
         &mut self,
         target: Target,
         plan: bool,
-        f: &mut dyn FnMut(&dyn RowSource, u64),
+        f: &mut dyn FnMut(&dyn RowSource, crate::export::Frame<'_>),
     ) -> Result<Option<Plan>, Missing> {
         let id = target.image_id;
         let loc = self.locale();
@@ -240,7 +240,8 @@ impl App {
                 let version = self.view.function_rows_version(id);
                 let ctx = crate::vtable::FunctionsCtx { mode: self.view.name_display(), loc };
                 let cols = crate::vtable::function_columns(loc, bits);
-                let stamp = crate::export::stamp(&[version]);
+                // В ячейках — только строки и их версия (данные крейта).
+                let stamp = 0;
                 Ok(crate::export::table_frame(
                     &mut tables.functions,
                     rows,
@@ -260,7 +261,8 @@ impl App {
                 let version = self.view.catalog_version(id);
                 let ctx = crate::catalog_rows::ExportCtx::new(bits, loc);
                 let cols = crate::catalog_rows::export_columns(loc, bits);
-                let stamp = crate::export::stamp(&[version]);
+                // В ячейках — только строки и их версия (данные крейта).
+                let stamp = 0;
                 Ok(crate::export::table_frame(
                     &mut tables.exports,
                     rows,

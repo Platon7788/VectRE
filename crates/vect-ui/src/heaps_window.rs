@@ -374,15 +374,16 @@ pub(crate) fn show(
 }
 
 /// UI-6: кадр экспорта таблицы блоков выбранной кучи — тот же порядок
-/// показа (фильтр, сортировка), те же ячейки, что у таблицы. Отметка —
-/// поколение порядка. `None` — порядок ещё не посчитан.
+/// показа (фильтр, сортировка), те же ячейки, что у таблицы. Строки —
+/// поколение порядка (`data_stale` крейта), отметка — выбранная куча.
+/// `None` — порядок ещё не посчитан.
 pub(crate) fn export_frame(
     win: &mut HeapsWindow,
     bits: u32,
     loc: Locale,
     what: &str,
     plan: bool,
-    f: &mut dyn FnMut(&dyn crate::export::RowSource, u64),
+    f: &mut dyn FnMut(&dyn crate::export::RowSource, crate::export::Frame<'_>),
 ) -> Option<Option<crate::export::Plan>> {
     let shown = win.shown.as_ref()?;
     let (order, heaps, hi, generation) =
@@ -390,7 +391,8 @@ pub(crate) fn export_frame(
     let heap = heaps.heaps.get(hi as usize)?;
     let cx = blocks::BlockCtx { heap, bits, loc };
     let cols = blocks::columns(loc, bits);
-    let stamp = crate::export::stamp(&[generation, u64::from(hi)]);
+    // Строки — поколение порядка (данные крейта); ячейки — выбранной кучи.
+    let stamp = u64::from(hi);
     Some(crate::export::table_frame(
         &mut win.table,
         &order,

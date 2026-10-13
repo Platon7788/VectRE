@@ -38,6 +38,7 @@ fn plan(order: Vec<usize>, stamp: u64) -> Plan {
         columns: vec![(0, "Адрес".into()), (1, "Текст".into())],
         stamp,
         what: "Строки".into(),
+        view: None,
     }
 }
 
@@ -47,7 +48,7 @@ const TARGET: Target = Target { image_id: 1, table: Table::Strings };
 fn run(job: &mut Job, src: &dyn RowSource, stamp: u64) -> Done {
     let until = Instant::now() + Duration::from_secs(20);
     loop {
-        match job.pump(src, stamp, FRAME_BUDGET) {
+        match job.pump(src, Frame::stamp(stamp), FRAME_BUDGET) {
             Ok(_) => {}
             Err(stop) => return Done::Stopped(stop),
         }
@@ -132,7 +133,7 @@ fn changed_data_stops_the_export_and_leaves_no_file() {
     let path = d.join("changed.csv");
     let mut job = Job::start(TARGET, &path, plan((0..3).collect(), 5), wake()).expect("start");
     let src = Grid { rows: 3 };
-    assert_eq!(job.pump(&src, 6, FRAME_BUDGET), Err(Stop::Changed));
+    assert_eq!(job.pump(&src, Frame::stamp(6), FRAME_BUDGET), Err(Stop::Changed));
     wait_gone(&part_path(&path));
     assert!(!path.exists());
 }
@@ -166,7 +167,7 @@ fn a_million_rows_stream_in_frame_budgets() {
     let until = started + Duration::from_secs(120);
     let done = loop {
         let t = Instant::now();
-        let step = job.pump(&src, 1, FRAME_BUDGET);
+        let step = job.pump(&src, Frame::stamp(1), FRAME_BUDGET);
         let took = t.elapsed();
         worst = worst.max(took);
         frames += 1;
@@ -191,4 +192,78 @@ fn wait_gone(p: &Path) {
         assert!(Instant::now() < until, "{} still exists", p.display());
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// ADOPT-2: a table export through [`table_frame`] — the crate's
+/// `data_stale` / `columns_valid` decide. A filter (or sort) change after
+/// the start keeps writing the captured order; a new rows version (the
+/// data changed) or a shrunk column set stops it.
+#[test]
+fn a_table_export_survives_a_view_change_and_stops_on_a_data_change() {
+    use crate::i18n::Locale;
+    use crate::vtable::FunctionsCtx;
+    let loc = Locale::Ru;
+    let rows: Vec<crate::view::FunctionRow> = ["alpha", "beta", "alpine"]
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let addr = 0x1400_1000 + i as u64 * 0x1000;
+            crate::view::FunctionRow::folded(addr, 0x1400_0000, Some(n), None)
+        })
+        .collect();
+    let ctx = FunctionsCtx { mode: vect_db::NameDisplay::Short, loc };
+    let cols = crate::vtable::function_columns(loc, 64);
+    let d = dir();
+    let start = |name: &str, state: &mut egui_vtable::TableState| {
+        let plan = table_frame(state, &rows, &ctx, 1, &cols, 0, "Функции", true, &mut |_, _| {})
+            .expect("a plan");
+        Job::start(TARGET, &d.join(name), plan, wake()).expect("start")
+    };
+    let pump = |job: &mut Job, state: &mut egui_vtable::TableState, version: u64, n: usize| {
+        let mut out = Ok(Step::Working);
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let _ = table_frame(
+                state,
+                &rows,
+                &ctx,
+                version,
+                &cols[..n],
+                0,
+                "Функции",
+                false,
+                &mut |src, f| {
+                    out = job.pump(src, f, FRAME_BUDGET);
+                },
+            );
+            if let Err(stop) = &out {
+                return Done::Stopped(stop.clone());
+            }
+            if let Some(done) = job.poll() {
+                return done;
+            }
+            assert!(Instant::now() < until, "export did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    // A filter set after the start: still the three captured rows.
+    let mut state = egui_vtable::TableState::default();
+    let mut job = start("view-change.tsv", &mut state);
+    state.set_filter("al");
+    state.set_sort(Some((crate::vtable::FN_COL_NAME, false)));
+    match pump(&mut job, &mut state, 1, cols.len()) {
+        Done::Written { rows, .. } => assert_eq!(rows, 3, "the captured order, not the new view"),
+        other => panic!("a view change stopped the export: {other:?}"),
+    }
+
+    // The rows' version moved: the data changed under the export.
+    let mut state = egui_vtable::TableState::default();
+    let mut job = start("data-change.tsv", &mut state);
+    assert_eq!(pump(&mut job, &mut state, 2, cols.len()), Done::Stopped(Stop::Changed));
+
+    // The column set shrank under the captured columns.
+    let mut state = egui_vtable::TableState::default();
+    let mut job = start("cols-change.tsv", &mut state);
+    assert_eq!(pump(&mut job, &mut state, 1, 1), Done::Stopped(Stop::Changed));
 }

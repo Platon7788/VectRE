@@ -63,7 +63,7 @@ pub(crate) fn export_frame(
     loc: Locale,
     what: &str,
     plan: bool,
-    f: &mut dyn FnMut(&dyn RowSource, u64),
+    f: &mut dyn FnMut(&dyn RowSource, crate::export::Frame<'_>),
 ) -> Option<Plan> {
     let stamp = crate::export::stamp(&[groups.as_ptr() as *const u8 as u64]);
     let p = plan.then(|| {
@@ -80,9 +80,10 @@ pub(crate) fn export_frame(
                 .collect(),
             stamp,
             what: what.to_owned(),
+            view: None,
         }
     });
-    f(&Source { groups, loc }, stamp);
+    f(&Source { groups, loc }, crate::export::Frame::stamp(stamp));
     p
 }
 

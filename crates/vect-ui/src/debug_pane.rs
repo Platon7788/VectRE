@@ -99,7 +99,7 @@ pub(crate) fn export_frame(
     loc: Locale,
     what: &str,
     plan: bool,
-    f: &mut dyn FnMut(&dyn crate::export::RowSource, u64),
+    f: &mut dyn FnMut(&dyn crate::export::RowSource, crate::export::Frame<'_>),
 ) -> Option<Option<crate::export::Plan>> {
     let section =
         Section::ALL.get(usize::from(slot)).copied().filter(|s| *s != Section::Threads)?;
@@ -111,7 +111,8 @@ pub(crate) fn export_frame(
     let cols = tables::columns(section, loc);
     let table = &mut st.tables[section.slot()];
     let rows = &st.idx[..total];
-    Some(crate::export::table_frame(table, rows, &cx, 0, &cols, total as u64, what, plan, f))
+    // Строки раздела — неизменный дамп (версия 0), их число — данные крейта.
+    Some(crate::export::table_frame(table, rows, &cx, 0, &cols, 0, what, plan, f))
 }
 
 pub(crate) fn show(
