@@ -88,6 +88,8 @@ pub struct GuiTabOut {
     pub highlights: usize,
     /// Это текущая вкладка пользователя.
     pub current: bool,
+    /// MP-3: проект вкладки (путь `.vectre`); `null` — вкладка без проекта.
+    pub project: Option<String>,
 }
 
 /// Ответ `gui_context`.
@@ -106,8 +108,11 @@ pub struct GuiContextOut {
     /// С `since`: `true` — контекст ушёл от него, `false` — истёк
     /// `timeout_ms`. Без `since` — `true`.
     pub changed: bool,
-    /// Путь проекта `.vectre`, открытого в GUI; `null` — проекта нет.
+    /// Путь активного проекта `.vectre` GUI (проект текущей вкладки, иначе
+    /// выбранный последним); `null` — проектов нет.
     pub project: Option<String>,
+    /// MP-3: все проекты, открытые в GUI.
+    pub projects: Vec<String>,
     /// Текущая вкладка; `null` — вкладок нет.
     pub current: Option<GuiCurrentOut>,
     pub tabs: Vec<GuiTabOut>,

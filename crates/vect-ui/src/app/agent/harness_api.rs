@@ -50,6 +50,34 @@ impl App {
         })
     }
 
+    /// MP-3: вкладка файла `key` в проекте `project` (`None` — без
+    /// проекта): один файл бывает вкладкой нескольких проектов.
+    pub(crate) fn harness_tab_in(
+        &self,
+        project: Option<&std::path::Path>,
+        key: &std::path::Path,
+    ) -> Option<crate::harness::TabProbe> {
+        let mine = |id: u64| self.view.project_of_tab(id) == project;
+        let id = self
+            .agent
+            .tabs
+            .iter()
+            .find(|(id, t)| t.key == key && mine(**id))
+            .map(|(&id, _)| id)
+            .or_else(|| {
+                self.view
+                    .images()
+                    .iter()
+                    .find(|i| i.path == key && mine(i.image_id))
+                    .map(|i| i.image_id)
+            })?;
+        Some(crate::harness::TabProbe {
+            image_id: id,
+            slot: self.agent.tabs.contains_key(&id),
+            ready: self.view.functions_final(id),
+        })
+    }
+
     /// Пользователь закрыл вкладку.
     pub(crate) fn harness_close(&mut self, image_id: u64) {
         self.close_sample_tab(image_id);

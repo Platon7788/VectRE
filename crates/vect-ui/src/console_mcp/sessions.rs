@@ -232,15 +232,48 @@ fn columns(loc: Locale) -> [ColumnDef; 8] {
     ]
 }
 
+/// MP-3: «Отменить всё агента». Открыт один проект (или ни одного) —
+/// кнопка, нажата — `Some(None)` (проект решит App: единственный); открыто
+/// несколько — меню с проектом на пункт, выбран — `Some(Some(путь))`:
+/// правки агента откатываются только в нём, догадки «какой» нет.
+pub(crate) fn undo_all_button(
+    ui: &mut Ui,
+    projects: &[std::path::PathBuf],
+    locale: Locale,
+) -> Option<Option<std::path::PathBuf>> {
+    if projects.len() < 2 {
+        return ui.small_button(locale.t(Key::AgentUndoAll)).clicked().then_some(None);
+    }
+    let title = format!("{} \u{25BE}", locale.t(Key::AgentUndoAll));
+    let picked = ui.menu_button(title, |ui| {
+        let mut picked = None;
+        for p in projects {
+            let name = p
+                .file_stem()
+                .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+            let text = locale.t(Key::AgentUndoAllIn).replace("{project}", &name);
+            if ui.button(text).on_hover_text(p.display().to_string()).clicked() {
+                picked = Some(p.clone());
+                ui.close();
+            }
+        }
+        picked
+    });
+    picked.inner.flatten().map(Some)
+}
+
 /// Панель (в свёрнутом заголовке канала). `undo` — нажато «Отменить всё
-/// агента» (подпись агента).
+/// агента»: подпись агента и проект (MP-3: при нескольких открытых — тот,
+/// что выбран в меню кнопки; `projects` — открытые проекты).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn panel(
     ui: &mut Ui,
     tokens: &Tokens,
     sessions: Option<&SessionsSnapshot>,
     agents: &[AgentSeen],
     view: &mut SessionsView,
-    undo: &mut Option<String>,
+    undo: &mut Option<(String, Option<std::path::PathBuf>)>,
+    projects: &[std::path::PathBuf],
     locale: Locale,
 ) {
     let dim = tokens.ink_dim.to_color32();
@@ -258,9 +291,9 @@ pub(crate) fn panel(
                 .replace("{ago}", &ago(a.last));
             ui.label(RichText::new(calls).color(dim));
             if a.label != vect_project::origin::HUMAN
-                && ui.small_button(locale.t(Key::AgentUndoAll)).clicked()
+                && let Some(project) = undo_all_button(ui, projects, locale)
             {
-                *undo = Some(a.label.clone());
+                *undo = Some((a.label.clone(), project));
             }
         });
     }

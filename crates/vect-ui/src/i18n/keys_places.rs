@@ -88,9 +88,15 @@ macro_rules! place_keys {
     ),
     StatusProjectsOpen => ("открыто проектов: {n}", "{n} projects open"),
     UndoSeveralProjects => (
-        "Отмена правок агента — по одному проекту, а открыто несколько. Закройте лишние проекты и повторите.",
-        "Undoing an agent's edits works on one project and several are open. Close the other projects and try again.",
+        "Отмена правок агента — по одному проекту, а открыто несколько: выберите проект в меню «Отменить всё».",
+        "Undoing an agent's edits works on one project and several are open: pick the project in the «Undo all» menu.",
     ),
+    // MP-3: «Отменить всё агента» по проекту.
+    UndoProjectClosed => (
+        "Проект {project} уже закрыт — правки агента в нём не отменены",
+        "Project {project} is already closed — the agent's edits in it were not undone",
+    ),
+    AgentUndoAllIn => ("в «{project}»", "in «{project}»"),
     // MP-2: «Сохранить» по проекту вкладки, «Сохранить всё», выбор проекта
     // для брошенного файла.
     SaveNowIn => ("Сохранить «{project}» сейчас (Ctrl+S)", "Save «{project}» now (Ctrl+S)"),

@@ -36,6 +36,7 @@ pub mod gui_requests;
 pub mod heaps;
 mod image;
 mod images;
+pub(crate) use images::image_line;
 mod knowledge;
 mod patches;
 mod samples;
@@ -895,11 +896,6 @@ impl Stop {
     pub(crate) fn is_cancelled(&self) -> bool {
         self.0.iter().any(CancellationToken::is_cancelled)
     }
-}
-
-/// Строка `images` об одном образе — та же у ресурса `vectre://{image}`.
-pub(crate) fn image_line(i: &ImageInfo) -> String {
-    format!("{}: {}: {}-bit, {} patches\n", i.image, i.path, i.bits, i.patches)
 }
 
 /// Текст `sections` — тот же у ресурса `vectre://{image}`.

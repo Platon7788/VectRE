@@ -9,15 +9,48 @@ impl Workspace {
         self: &Arc<Self>,
         path: String,
     ) -> Result<(ImageId, Arc<ImageSlot>, Option<String>), OpenFailure> {
+        self.open_image_in(path, None).await
+    }
+
+    /// MP-3: `open(path, project?)`. GUI-хост — вкладка файла в названном
+    /// открытом проекте (или его образец, открытый вкладкой этого проекта);
+    /// отдельный сервер — `project` должен быть его открытым проектом.
+    pub async fn open_image_in(
+        self: &Arc<Self>,
+        path: String,
+        project: Option<String>,
+    ) -> Result<(ImageId, Arc<ImageSlot>, Option<String>), OpenFailure> {
         match &self.backend {
             Backend::Headless(_) => {
                 let ws = Arc::clone(self);
-                tokio::task::spawn_blocking(move || ws.open_registered(Path::new(&path)))
-                    .await
-                    .map_err(|e| OpenFailure::Internal(join_text(&e)))?
+                tokio::task::spawn_blocking(move || {
+                    if let Some(asked) = &project {
+                        ws.own_project(asked).map_err(|e| OpenFailure::Gui(e.to_string()))?;
+                    }
+                    ws.open_registered(Path::new(&path))
+                })
+                .await
+                .map_err(|e| OpenFailure::Internal(join_text(&e)))?
             }
-            Backend::Gui(g) => g.open(path).await,
+            Backend::Gui(g) => g.open(path, project).await,
         }
+    }
+
+    /// Отдельный сервер: проект `asked` (путь или имя без `.vectre`) — его
+    /// открытый проект; иначе отказ. Блокирующий (`canonicalize`).
+    fn own_project(&self, asked: &str) -> Result<PathBuf, ProjectFailure> {
+        let Some(open) = self.project_path() else { return Err(ProjectFailure::NoProject) };
+        let as_path = Path::new(asked.trim());
+        let by_name = open
+            .file_stem()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(asked.trim()));
+        if by_name || (!vect_project::is_share_or_device(as_path) && paths_eq(&open, as_path)) {
+            return Ok(open);
+        }
+        Err(ProjectFailure::Gui(format!(
+            "project {asked} is not open here: this server has {} open",
+            open.display()
+        )))
     }
 
     /// Overlay образа для свёртки имён ([`Self::overlay_for`]); у отдельного
@@ -133,14 +166,24 @@ impl Workspace {
     /// `undo_origin` инструмента: правки происхождения вызова — прочь (в
     /// обратном порядке, пропуская позже изменённые другим). Отчёт:
     /// откачено, пропущено (кем).
-    pub async fn undo_origin(self: &Arc<Self>) -> Result<(usize, Vec<String>), ProjectFailure> {
+    /// MP-3: `project` — в каком проекте (у GUI-хоста при нескольких
+    /// открытых — обязателен); итог называет проект.
+    pub async fn undo_origin(
+        self: &Arc<Self>,
+        project: Option<String>,
+    ) -> Result<(usize, Vec<String>, Option<PathBuf>), ProjectFailure> {
         let origin = crate::caller::current().origin();
         match &self.backend {
             Backend::Headless(_) => {
                 let ws = Arc::clone(self);
-                let report = tokio::task::spawn_blocking(move || ws.undo_origin_sync(&origin))
-                    .await
-                    .map_err(|e| ProjectFailure::Internal(join_text(&e)))??;
+                let (report, path) = tokio::task::spawn_blocking(move || {
+                    if let Some(asked) = &project {
+                        ws.own_project(asked)?;
+                    }
+                    Ok::<_, ProjectFailure>((ws.undo_origin_sync(&origin)?, ws.project_path()))
+                })
+                .await
+                .map_err(|e| ProjectFailure::Internal(join_text(&e)))??;
                 let skipped = report
                     .skipped
                     .iter()
@@ -152,9 +195,11 @@ impl Workspace {
                         )
                     })
                     .collect();
-                Ok((report.reverted, skipped))
+                Ok((report.reverted, skipped, path))
             }
-            Backend::Gui(g) => g.undo_origin(origin).await,
+            Backend::Gui(g) => {
+                g.undo_origin(origin, project).await.map(|(n, skipped, p)| (n, skipped, Some(p)))
+            }
         }
     }
 

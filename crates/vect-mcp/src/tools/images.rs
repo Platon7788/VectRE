@@ -3,21 +3,29 @@
 
 use super::*;
 
+/// Строка `images` об одном образе — та же у ресурса `vectre://{image}`.
+pub(crate) fn image_line(i: &ImageInfo) -> String {
+    let project = i.project.as_deref().map(|p| format!(", project {p}")).unwrap_or_default();
+    format!("{}: {}: {}-bit, {} patches{project}\n", i.image, i.path, i.bits, i.patches)
+}
+
 #[tool_router(router = images_tool_router, vis = "pub(crate)")]
 impl VectServer {
     #[tool(
         name = "open",
-        description = "Открыть PE-образ; возвращает идентификатор образа для остальных инструментов — имя файла (`Engine.dll`; второй одноимённый — `Engine.dll~3f2a`), тот же после перезапуска сервера; `image` принимает и путь, и прежние `imgN`. Число открытых образов ничем не ограничено, а каждый — база в памяти сервера (около 400 МиБ на прогретый образ размера kernel32): `close` освобождает",
+        description = "Открыть PE-образ; возвращает идентификатор образа для остальных инструментов — имя файла (`Engine.dll`; второй одноимённый — `Engine.dll~3f2a`, образ второго проекта GUI — `Engine.dll@<проект>`), тот же после перезапуска сервера; `image` принимает и путь, и прежние `imgN`. `project` — открытый проект, чьим образом станет файл (у GUI-хоста нужен, когда файл открыт вкладками нескольких проектов); ответ называет проект образа. Каждый образ — база в памяти сервера (около 400 МиБ на прогретый образ размера kernel32): `close` освобождает",
         output_schema = schema_for_type::<Opened>()
     )]
     async fn open(
         &self,
-        Parameters(OpenArgs { path }): Parameters<OpenArgs>,
+        Parameters(OpenArgs { path, project }): Parameters<OpenArgs>,
     ) -> Result<CallToolResult, McpError> {
         // Чтение файла и разбор — в блокирующем потоке: исполнитель tokio не
         // ждёт диска.
-        let (id, slot, warning) = self.ws.open_image(path.clone()).await.map_err(open_failed)?;
+        let (id, slot, warning) =
+            self.ws.open_image_in(path.clone(), project).await.map_err(open_failed)?;
         let image = slot.image();
+        let project = self.ws.image_project(&slot).map(|p| p.display().to_string());
         let out = Opened {
             image: id.0.clone(),
             path,
@@ -26,6 +34,7 @@ impl VectServer {
             entry: image.entry_point(),
             sections: sections_of(image),
             warning: warning.clone(),
+            project,
         };
         let entry = match out.entry {
             Some(e) => format!("entry {e:#x}"),
@@ -70,7 +79,7 @@ impl VectServer {
 
     #[tool(
         name = "project_open",
-        description = "Открыть файл `.vectre` в рабочем пространстве; последующие `open` регистрируют пути, `functions` и `decompile` читают overlay имён",
+        description = "Открыть файл `.vectre` в рабочем пространстве; последующие `open` регистрируют пути, `functions` и `decompile` читают overlay имён. У GUI-хоста проекты открывает пользователь: ответ — сводка проекта, открытого в GUI (любого из открытых), иначе отказ со списком открытых",
         output_schema = schema_for_type::<ProjectOut>()
     )]
     async fn project_open(
@@ -101,7 +110,7 @@ impl VectServer {
 
     #[tool(
         name = "project_save",
-        description = "Сохранить открытые образы в файл `.vectre` (создать, если нет); overlay и список образов остаются на диске",
+        description = "Сохранить открытые образы в файл `.vectre` (создать, если нет); overlay и список образов остаются на диске. У GUI-хоста — сводка проекта, открытого в GUI (любого из открытых): его записи уже в файле, вкладки без проекта в него не добавляются",
         output_schema = schema_for_type::<ProjectOut>()
     )]
     async fn project_save(
@@ -118,7 +127,7 @@ impl VectServer {
 
     #[tool(
         name = "images",
-        description = "Открытые образы: идентификатор, путь, разрядность, число патчей",
+        description = "Открытые образы: идентификатор, путь, разрядность, число патчей и проект (`project`, `null` — без проекта). У GUI-хоста — вкладки; один файл во вкладках двух проектов — два образа с разными идентификаторами",
         output_schema = schema_for_type::<ImagesOut>()
     )]
     async fn images(&self) -> Result<CallToolResult, McpError> {
@@ -127,6 +136,7 @@ impl VectServer {
             .list()
             .into_iter()
             .map(|(id, slot)| ImageInfo {
+                project: self.ws.image_project(&slot).map(|p| p.display().to_string()),
                 image: id.0,
                 path: slot.path.clone(),
                 bits: slot.bits(),

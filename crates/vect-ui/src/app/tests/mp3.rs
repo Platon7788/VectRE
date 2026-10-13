@@ -1,6 +1,7 @@
 //! MP-3: a tab per (project, sample). The same sample recorded in two open
 //! projects is two tabs; inside one project, and between a loose tab and a
-//! project, DUP-1 holds as before (one tab, the question).
+//! project, DUP-1 holds as before (one tab, the question). «Undo all of an
+//! agent» works on the project it names.
 
 use super::mp::{mp_path, names, opened, record};
 use super::*;
@@ -89,4 +90,28 @@ fn a_loose_tab_still_asks_before_a_project_tab_of_the_same_sample() {
         ),
         "the DUP-1 question"
     );
+}
+
+/// «Undo all of an agent» with several projects: the named project gets the
+/// undo; none named — the refusal of MP-1 (no guess).
+#[test]
+fn undo_all_of_an_agent_goes_to_the_project_it_names() {
+    let (mut app, a, b) = same_sample_in_two("undo");
+    app.undo_agent("agent:scout".to_owned(), None, None);
+    assert_eq!(app.toasts.texts(), vec![app.locale().t(Key::UndoSeveralProjects)]);
+    assert!(app.pending_undo_projects().is_empty());
+    app.toasts = Default::default();
+    app.undo_agent("agent:scout".to_owned(), Some(b.clone()), None);
+    assert_eq!(app.pending_undo_projects(), vec![b.clone()]);
+    assert!(app.toasts.is_empty(), "{:?}", app.toasts.texts());
+    // A project that is not open: a toast, no undo.
+    let gone = mp_path("undo-gone");
+    app.undo_agent("agent:scout".to_owned(), Some(gone), None);
+    assert_eq!(app.pending_undo_projects(), vec![b]);
+    assert_eq!(app.toasts.texts().len(), 1);
+    // One project open: no name needed.
+    app.close_project(&a);
+    app.toasts = Default::default();
+    app.undo_agent("agent:other".to_owned(), None, None);
+    assert_eq!(app.pending_undo_projects().len(), 2);
 }

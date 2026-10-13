@@ -255,6 +255,20 @@ impl GuiHarness {
         self.wait(limit, move |app| app.harness_tab(&path).filter(|t| t.slot && t.ready))
     }
 
+    /// MP-3: ждать вкладку `path` проекта `project` (`None` — без проекта)
+    /// со слотом и готовым списком функций.
+    pub fn wait_tab_in(
+        &self,
+        project: Option<&Path>,
+        path: &Path,
+        limit: Duration,
+    ) -> Option<TabProbe> {
+        let (project, path) = (project.map(Path::to_path_buf), path.to_path_buf());
+        self.wait(limit, move |app| {
+            app.harness_tab_in(project.as_deref(), &path).filter(|t| t.slot && t.ready)
+        })
+    }
+
     /// Пользователь закрыл вкладку.
     pub fn close_tab(&self, image_id: u64) {
         self.run(move |app| app.harness_close(image_id));
@@ -484,7 +498,7 @@ impl GuiHarness {
     /// MCP-1: пользователь нажал «Отменить всё агента» (консоль, панель).
     pub fn undo_agent(&self, origin: &str) {
         let origin = origin.to_owned();
-        self.run(move |app| app.undo_agent(origin, None));
+        self.run(move |app| app.undo_agent(origin, None, None));
     }
 
     /// MCP-1: настройка «агенты могут менять мои имена».

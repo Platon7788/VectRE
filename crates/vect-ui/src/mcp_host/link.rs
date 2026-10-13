@@ -236,7 +236,12 @@ mod tests {
     }
 
     fn cmd() -> AgentCmd {
-        AgentCmd::Open { path: PathBuf::from("a.exe"), shown: "a.exe".into(), tab: None }
+        AgentCmd::Open {
+            path: PathBuf::from("a.exe"),
+            shown: "a.exe".into(),
+            tab: None,
+            project: None,
+        }
     }
 
     fn runtime() -> tokio::runtime::Runtime {

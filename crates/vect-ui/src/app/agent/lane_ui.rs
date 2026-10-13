@@ -19,7 +19,9 @@ enum LaneAction {
     Follow(String, u64),
     Dismiss(String, u64),
     SetFollow(String, bool),
-    Undo(String),
+    /// «Отменить всё агента» — агент и проект (MP-3: выбранный в меню
+    /// кнопки при нескольких открытых).
+    Undo(String, Option<std::path::PathBuf>),
     /// MCP-2: решение человека по просьбе закрыть вкладку.
     Close(u64, bool),
     /// MCP-2: перейти к элементу «Конфликтов».
@@ -71,7 +73,7 @@ impl App {
                 LaneAction::Follow(o, id) => self.follow_agent(&o, id),
                 LaneAction::Dismiss(o, id) => self.agent.lane.drop_suggestion(&o, id),
                 LaneAction::SetFollow(o, yes) => self.agent.lane.set_follow(&o, yes),
-                LaneAction::Undo(o) => self.undo_agent(o, None),
+                LaneAction::Undo(o, project) => self.undo_agent(o, project, None),
                 LaneAction::Close(ticket, yes) => self.decide_close_request(ticket, yes),
                 LaneAction::Goto(image_id, addr) => self.goto_conflict(image_id, addr),
             }
@@ -206,6 +208,7 @@ impl App {
         let lane = &mut self.agent.lane;
         lane.conflicts.set(rows);
         let agents = lane.agents_seen.of(journal.revision(), || journal.snapshot().1).to_vec();
+        let projects = self.view.project_paths();
         egui::Area::new(egui::Id::new("vect_agents_panel"))
             .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -34.0))
             .order(egui::Order::Foreground)
@@ -264,8 +267,12 @@ impl App {
                                 ui.label(
                                     RichText::new(calls).size(11.0).color(crate::theme::muted()),
                                 );
-                                if ui.small_button(loc.t(Key::AgentUndoAll)).clicked() {
-                                    out.push(LaneAction::Undo(origin.clone()));
+                                if let Some(project) =
+                                    crate::console_mcp::sessions::undo_all_button(
+                                        ui, &projects, loc,
+                                    )
+                                {
+                                    out.push(LaneAction::Undo(origin.clone(), project));
                                 }
                             });
                         }

@@ -62,6 +62,9 @@ pub struct Change {
     pub kind: ChangeKind,
     /// Канонический путь образа.
     pub image: Option<PathBuf>,
+    /// MP-3: проект вкладки образа (у GUI-хоста один файл бывает вкладкой
+    /// двух проектов — идентификатор события берётся по паре).
+    pub project: Option<PathBuf>,
     pub addr: Option<u64>,
     /// Было (имя, комментарий) — урезано до [`TEXT_MAX`] символов.
     pub old: Option<String>,
@@ -143,6 +146,21 @@ impl ChangeRing {
         new: Option<String>,
         origin: &str,
     ) -> u64 {
+        self.push_in(kind, image, None, addr, old, new, origin)
+    }
+
+    /// [`Self::push`] с проектом образа (MP-3, GUI-хост).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_in(
+        &self,
+        kind: ChangeKind,
+        image: Option<PathBuf>,
+        project: Option<PathBuf>,
+        addr: Option<u64>,
+        old: Option<String>,
+        new: Option<String>,
+        origin: &str,
+    ) -> u64 {
         let at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -154,6 +172,7 @@ impl ChangeRing {
                 seq,
                 kind,
                 image,
+                project,
                 addr,
                 old: old.map(clip),
                 new: new.map(clip),

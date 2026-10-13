@@ -25,11 +25,27 @@ pub struct ProjectRefOut {
     pub images: Option<usize>,
 }
 
+/// Проект, открытый у хоста (MP-3: у GUI-хоста — каждый открытый в GUI).
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct OpenProjectOut {
+    pub path: String,
+    /// Имя файла без `.vectre` — так его называют идентификаторы образов
+    /// (`Engine.dll@<имя>`) и аргумент `project`.
+    pub name: String,
+    /// Образов в проекте.
+    pub images: Option<usize>,
+    /// Активный проект GUI (проект текущей вкладки, иначе выбранный
+    /// последним) — тот, что в `current`.
+    pub active: bool,
+}
+
 /// Ответ `projects`.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectsOut {
-    /// Проект, открытый у этого хоста (у GUI-хоста — проект GUI).
+    /// Проект, открытый у этого хоста (у GUI-хоста — активный проект GUI).
     pub current: Option<String>,
+    /// MP-3: все открытые проекты (у GUI-хоста их бывает несколько).
+    pub open: Vec<OpenProjectOut>,
     /// Недавние проекты GUI (новые первыми; `VectRE.app` рядом с GUI).
     pub recent: Vec<ProjectRefOut>,
     /// Где читались настройки GUI; `null` — каталог не найден.
@@ -68,6 +84,11 @@ pub struct SampleOut {
     /// Откуда строка у `samples_recent`: `project` или `projectless`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// MP-3: проект образца (путь `.vectre`); `image_id` — образ вкладки
+    /// этого проекта (иначе — вкладки без проекта). Нет у образцов без
+    /// проекта.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Ответ `project_samples`.
@@ -272,11 +293,16 @@ pub struct PagedImageArgs {
     pub limit: Option<usize>,
 }
 
-/// `gui_open(path, into_project?)`.
+/// `gui_open(path, project?, into_project?)`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GuiOpenArgs {
     /// Путь файла образа (PE или дамп).
     pub path: String,
+    /// MP-3: открытый проект GUI (путь `.vectre` или имя), чьей вкладкой
+    /// должен стать файл — его образец; без него файл, открытый вкладками
+    /// нескольких проектов, — отказ со списком идентификаторов.
+    #[serde(default)]
+    pub project: Option<String>,
     /// Добавить в проект GUI — приходит в SCR-2; сейчас файл вне проекта
     /// открывается вкладкой без проекта, и ответ это говорит.
     #[serde(default)]
@@ -292,6 +318,8 @@ pub struct GuiOpenOut {
     pub tab: u64,
     /// Вкладка — образ проекта GUI.
     pub in_project: bool,
+    /// MP-3: проект вкладки (путь `.vectre`); `null` — без проекта.
+    pub project: Option<String>,
     pub warning: Option<String>,
 }
 

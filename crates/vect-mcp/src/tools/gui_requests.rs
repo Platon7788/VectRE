@@ -73,23 +73,21 @@ fn find_request(ctx: &GuiContext, ticket: u64) -> Option<&CloseRequest> {
 impl VectServer {
     #[tool(
         name = "gui_open",
-        description = "Открыть файл образа (PE или дамп) в GUI вкладкой — как перетаскивание; уже открытый — его вкладка, и копия того же образца под другим путём тоже (одна вкладка на образец). Ответ: идентификатор, вкладка, в проекте ли она. Файл вне проекта GUI открывается вкладкой без проекта; `into_project: true` (добавить в проект от имени агента) — стадия SCR-2, сейчас ответ говорит об этом в `warning`. `open` у GUI-хоста делает то же.",
+        description = "Открыть файл образа (PE или дамп) в GUI вкладкой — как перетаскивание; уже открытый — его вкладка (одна на образец в каждом проекте и одна без проекта; копия под другим путём — та же). Ответ: идентификатор, вкладка, `in_project` и `project`. `project` — открытый проект GUI (путь или имя), чьей вкладкой станет файл: его образец, иначе отказ; файл во вкладках нескольких проектов без `project` — отказ со списком. Файл вне проектов — вкладка без проекта; `into_project: true` — стадия SCR-2 (сейчас — `warning`). `open` у GUI-хоста делает то же.",
         output_schema = schema_for_type::<GuiOpenOut>()
     )]
     async fn gui_open(
         &self,
-        Parameters(GuiOpenArgs { path, into_project }): Parameters<GuiOpenArgs>,
+        Parameters(GuiOpenArgs { path, project, into_project }): Parameters<GuiOpenArgs>,
     ) -> Result<CallToolResult, McpError> {
         if self.ws.gui_backend().is_none() {
             return Err(invalid(GuiActionFailure::NotGui("gui_open")));
         }
-        let (id, slot, warning) = self.ws.open_image(path.clone()).await.map_err(open_failed)?;
+        let (id, slot, warning) =
+            self.ws.open_image_in(path.clone(), project).await.map_err(open_failed)?;
         let tab = slot.gui_tab().map_or(0, |t| t.gui_id);
-        let in_project = self
-            .ws
-            .gui_context()
-            .and_then(|c| c.tabs.iter().find(|t| t.tab.gui_id == tab).map(|t| t.in_project))
-            .unwrap_or(false);
+        let project = slot.gui_project().map(|p| p.display().to_string());
+        let in_project = project.is_some();
         let mut warnings: Vec<String> = warning.into_iter().collect();
         if into_project && !in_project {
             warnings.push(
@@ -100,14 +98,17 @@ impl VectServer {
         }
         let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         let mut text = format!(
-            "{id}: {path} open in the GUI (tab {tab}{})",
-            if in_project { ", in the project" } else { ", without the project" }
+            "{id}: {path} open in the GUI (tab {tab}, {})",
+            match &project {
+                Some(p) => format!("in the project {p}"),
+                None => "without a project".to_owned(),
+            }
         );
         if let Some(w) = &warning {
             let _ = write!(text, "\nwarning: {w}");
         }
         text.push('\n');
-        let out = GuiOpenOut { image: id.0, path, tab, in_project, warning };
+        let out = GuiOpenOut { image: id.0, path, tab, in_project, project, warning };
         both(text, &out)
     }
 

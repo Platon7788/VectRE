@@ -143,6 +143,7 @@ fn context_out(
                 analyzed: t.analyzed,
                 highlights: t.highlights,
                 current: current_id == Some(t.tab.gui_id),
+                project: t.project.as_ref().map(|p| p.to_string_lossy().into_owned()),
             }
         })
         .collect();
@@ -157,7 +158,9 @@ fn context_out(
             highlights: tab.highlights,
         })
     });
-    let project = ctx.project.as_ref().map(|p| p.path.to_string_lossy().into_owned());
+    let project = ctx.project().map(|p| p.path.to_string_lossy().into_owned());
+    let projects: Vec<String> =
+        ctx.projects.iter().map(|p| p.path.to_string_lossy().into_owned()).collect();
 
     let mut text =
         format!("GUI context: version {}, view_version {}\n", ctx.version, ctx.view_version);
@@ -167,6 +170,9 @@ fn context_out(
         let _ = writeln!(text, "no change in {ms} ms");
     }
     let _ = writeln!(text, "project: {}", project.as_deref().unwrap_or("none"));
+    if projects.len() > 1 {
+        let _ = writeln!(text, "open projects: {}", projects.join(", "));
+    }
     match &current {
         None => text.push_str("current: none (no tabs open)\n"),
         Some(c) => {
@@ -208,6 +214,11 @@ fn context_out(
         if t.highlights > 0 {
             let _ = write!(text, ", {} highlighted", t.highlights);
         }
+        if projects.len() > 1
+            && let Some(p) = &t.project
+        {
+            let _ = write!(text, ", project {p}");
+        }
         if t.current {
             text.push_str("  (current)");
         }
@@ -223,6 +234,7 @@ fn context_out(
         view_version: ctx.view_version,
         changed,
         project,
+        projects,
         current,
         tabs,
         text,

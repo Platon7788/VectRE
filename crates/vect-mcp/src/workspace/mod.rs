@@ -109,6 +109,12 @@ pub enum NoSuchImage {
     /// прежнего проекта).
     #[error("no such image: {0} (the project changed in the GUI)")]
     ProjectChanged(String),
+    /// MP-3: путь или имя файла подходят нескольким образам (один файл во
+    /// вкладках двух проектов GUI) — какой, решает агент по идентификатору.
+    #[error(
+        "ambiguous image: {asked} names {ids}; pass one of these ids (`images` shows each one's project)"
+    )]
+    Ambiguous { asked: String, ids: String },
 }
 
 /// Сколько раз [`ImageSlot::with_db`] повторяет `f` после отмены патчем,
@@ -324,8 +330,14 @@ impl Workspace {
 
     /// Идентификатор и путь образа по каноническому пути — для событий
     /// кольца: образ в книге — его идентификатор, иначе имя файла.
-    pub fn id_for_path(&self, key: &Path) -> (String, String) {
-        let found = self.list().into_iter().find(|(_, s)| s.key == key);
+    /// MP-3: `project` — проект вкладки образа (у GUI-хоста образ — пара
+    /// проекта и пути; у отдельного сервера не сверяется).
+    pub fn id_for_path(&self, key: &Path, project: Option<&Path>) -> (String, String) {
+        let gui = self.is_gui();
+        let found = self
+            .list()
+            .into_iter()
+            .find(|(_, s)| s.key == key && (!gui || s.gui_project() == project));
         match found {
             Some((id, slot)) => (id.0, slot.path.clone()),
             None => (
@@ -361,11 +373,31 @@ impl Workspace {
         self.headless().ok_or_else(|| e(BLOCKING_IN_GUI.to_owned()))
     }
 
-    /// Путь открытого `.vectre`, если он есть (в GUI-хосте — проект GUI).
+    /// Путь открытого `.vectre`, если он есть (в GUI-хосте — активный проект
+    /// GUI; все открытые — [`Self::project_paths`]).
     pub fn project_path(&self) -> Option<PathBuf> {
         match &self.backend {
             Backend::Headless(h) => h.project_path(),
             Backend::Gui(g) => g.project_path(),
+        }
+    }
+
+    /// MP-3: проект образа — куда идут его записи и чей overlay он читает: у
+    /// GUI-хоста проект вкладки (`None` — вкладка без проекта), у отдельного
+    /// сервера — его открытый проект.
+    pub fn image_project(&self, slot: &ImageSlot) -> Option<PathBuf> {
+        match &self.backend {
+            Backend::Headless(h) => h.project_path(),
+            Backend::Gui(_) => slot.gui_project().map(Path::to_path_buf),
+        }
+    }
+
+    /// MP-3: все открытые проекты — у GUI-хоста каждый открытый в GUI (первым
+    /// открытый раньше), у отдельного сервера — его один.
+    pub fn project_paths(&self) -> Vec<PathBuf> {
+        match &self.backend {
+            Backend::Headless(h) => h.project_path().into_iter().collect(),
+            Backend::Gui(g) => g.project_paths(),
         }
     }
 
@@ -536,7 +568,7 @@ impl Workspace {
     /// Слот образа — или почему его нет (в GUI-хосте: вкладку закрыли).
     pub fn resolve(&self, id: &ImageId) -> Result<Arc<ImageSlot>, NoSuchImage> {
         match &self.backend {
-            Backend::Headless(h) => h.get(id).ok_or_else(|| ids::unknown(id)),
+            Backend::Headless(h) => h.resolve(id),
             Backend::Gui(g) => g.resolve(id),
         }
     }

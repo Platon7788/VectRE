@@ -82,8 +82,11 @@ pub(crate) struct McpChannel<'a> {
     pub(crate) settings: &'a mut McpSettings,
     /// MCP-1: учёт сессий хоста.
     pub(crate) sessions: Option<vect_mcp::sessions::SessionsSnapshot>,
-    /// MCP-1: нажато «Отменить всё агента» — подпись агента.
-    pub(crate) undo_agent: Option<String>,
+    /// MCP-1: нажато «Отменить всё агента» — подпись агента и проект
+    /// (MP-3: выбранный в меню кнопки при нескольких открытых).
+    pub(crate) undo_agent: Option<(String, Option<std::path::PathBuf>)>,
+    /// MP-3: открытые проекты — пункты меню «Отменить всё агента».
+    pub(crate) projects: Vec<std::path::PathBuf>,
 }
 
 impl McpChannel<'_> {
@@ -369,6 +372,7 @@ pub(crate) fn show(
                 agents,
                 &mut state.sessions,
                 &mut ch.undo_agent,
+                &ch.projects,
                 locale,
             );
             ui.ctx().request_repaint_after(METRICS_EVERY);

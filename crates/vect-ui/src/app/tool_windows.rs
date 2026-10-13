@@ -139,7 +139,7 @@ impl App {
         #[cfg(feature = "test-harness")]
         let sessions = sessions.or_else(|| self.agent.shots_sessions.clone());
         let mut changed = false;
-        let undo: Option<String>;
+        let undo: Option<(String, Option<std::path::PathBuf>)>;
         {
             let mut mcp = crate::console_mcp::McpChannel {
                 journal: &self.agent.journal,
@@ -147,6 +147,7 @@ impl App {
                 settings: &mut self.settings.mcp,
                 sessions,
                 undo_agent: None,
+                projects: self.view.project_paths(),
             };
             let state = &mut self.console_state;
             tool_window(
@@ -163,8 +164,8 @@ impl App {
             undo = mcp.undo_agent.take();
         }
         // MCP-1: «Отменить всё агента» — писателю проекта.
-        if let Some(agent) = undo {
-            self.undo_agent(vect_project::origin::agent(&agent), None);
+        if let Some((agent, project)) = undo {
+            self.undo_agent(vect_project::origin::agent(&agent), project, None);
         }
         if !self.console_open {
             self.agent.journal.wake_on_record(false);

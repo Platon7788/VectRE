@@ -42,6 +42,8 @@ pub struct GuiOut {
 pub struct ImageRefOut {
     pub image: String,
     pub path: String,
+    /// MP-3: проект образа (путь `.vectre`); `null` — без проекта.
+    pub project: Option<String>,
 }
 
 /// Память процесса сервера.
@@ -131,8 +133,12 @@ pub struct ServerInfoOut {
     pub sees_gui_tabs: bool,
     /// Что известно о GUI; `null` — GUI не запущен.
     pub gui: Option<GuiOut>,
-    /// Открытый проект `.vectre`.
+    /// Открытый проект `.vectre` (у GUI-хоста — активный: проект текущей
+    /// вкладки, иначе выбранный последним).
     pub project: Option<String>,
+    /// MP-3: все открытые проекты (у GUI-хоста их бывает несколько; запись
+    /// идёт в проект образа, `undo_origin` — в названный).
+    pub projects: Vec<String>,
     /// SCR-1: каталог хранилищ образцов; `null` — нет каталога приложения.
     pub sample_store: Option<SampleStoreOut>,
     /// Открытые образы (у GUI-хоста — вкладки со слотом).
@@ -218,7 +224,7 @@ impl VectServer {
 impl VectServer {
     #[tool(
         name = "server_info",
-        description = "Какой это сервер: GUI-хост внутри запущенного VectRE (видит вкладки пользователя) или отдельный `vectre-mcp` (свои образы); версия, транспорт, запущен ли GUI и включён ли в нём хост, проект, открытые образы (идентификатор и путь), память и ступень давления, пределы, кто зовёт, прошлый запуск, кончившийся посреди работы, и подсказка. Зови первым, когда не знаешь, куда подключён (например, «видишь ли ты GUI?»). Ничего не меняет.",
+        description = "Какой это сервер: GUI-хост внутри запущенного VectRE (видит вкладки пользователя) или отдельный `vectre-mcp` (свои образы); версия, транспорт, запущен ли GUI и включён ли в нём хост, проект (`project` — активный, `projects` — все открытые: в GUI их бывает несколько), открытые образы (идентификатор, путь и проект), память и ступень давления, пределы, кто зовёт, прошлый запуск, кончившийся посреди работы, и подсказка. Зови первым, когда не знаешь, куда подключён (например, «видишь ли ты GUI?»). Ничего не меняет.",
         output_schema = schema_for_type::<ServerInfoOut>()
     )]
     async fn server_info(
@@ -233,7 +239,11 @@ impl VectServer {
             .ws
             .list()
             .into_iter()
-            .map(|(id, slot)| ImageRefOut { image: id.0, path: slot.path.clone() })
+            .map(|(id, slot)| ImageRefOut {
+                project: self.ws.image_project(&slot).map(|p| p.display().to_string()),
+                image: id.0,
+                path: slot.path.clone(),
+            })
             .collect();
         let gov = vect_perf::governor::global();
         let pressure = pressure_word(vect_perf::governor::current_pressure()).to_owned();
@@ -272,6 +282,7 @@ impl VectServer {
             sees_gui_tabs: gui_host,
             gui,
             project: self.ws.project_path().map(|p| p.display().to_string()),
+            projects: self.ws.project_paths().iter().map(|p| p.display().to_string()).collect(),
             sample_store: sample_store(),
             images,
             memory,
@@ -329,6 +340,9 @@ fn info_text(o: &ServerInfoOut) -> String {
         }
     }
     let _ = writeln!(t, "project: {}", o.project.as_deref().unwrap_or("none"));
+    if o.projects.len() > 1 {
+        let _ = writeln!(t, "open projects: {}", o.projects.join(", "));
+    }
     match &o.sample_store {
         Some(s) => {
             let _ = writeln!(t, "sample store: {} ({})", s.path, s.source);
@@ -337,7 +351,8 @@ fn info_text(o: &ServerInfoOut) -> String {
     }
     let _ = writeln!(t, "images: {}", o.images.len());
     for i in &o.images {
-        let _ = writeln!(t, "  {}  {}", i.image, i.path);
+        let project = i.project.as_deref().map(|p| format!("  (project {p})")).unwrap_or_default();
+        let _ = writeln!(t, "  {}  {}{project}", i.image, i.path);
     }
     let m = &o.memory;
     let _ = writeln!(

@@ -43,9 +43,9 @@ mod stamp_watch;
 mod tests;
 
 use super::{
-    AppliedPatch, ImageId, ImageSlot, MAX_ATTEMPTS, OpenFailure, PatchOutcome, ProjectFailure,
-    ProjectInfo, ReadError, Reexecuted, SlotBackend, StopOnDrop, kind_of, local_file_key,
-    panic_text, paths_eq,
+    AppliedPatch, ImageId, ImageSlot, MAX_ATTEMPTS, NoSuchImage, OpenFailure, PatchOutcome,
+    ProjectFailure, ProjectInfo, ReadError, Reexecuted, SlotBackend, StopOnDrop, kind_of,
+    local_file_key, panic_text, paths_eq,
 };
 use project::OpenProject;
 
@@ -504,10 +504,12 @@ impl Headless {
         images.slots.remove(&n).is_some()
     }
 
-    pub(super) fn get(&self, id: &ImageId) -> Option<Arc<ImageSlot>> {
+    /// Слот по любому имени образа — или почему его нет (неоднозначное имя
+    /// файла — со списком идентификаторов).
+    pub(super) fn resolve(&self, id: &ImageId) -> Result<Arc<ImageSlot>, NoSuchImage> {
         let images = self.images.read().unwrap_or_else(PoisonError::into_inner);
-        let n = images.book.lookup(&id.0)?;
-        images.slots.get(&n).cloned()
+        let n = images.book.resolve(&id.0).map_err(|m| m.into_error(id))?;
+        images.slots.get(&n).cloned().ok_or_else(|| super::ids::unknown(id))
     }
 
     pub(super) fn list(&self) -> Vec<(ImageId, Arc<ImageSlot>)> {

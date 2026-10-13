@@ -216,6 +216,7 @@ impl VectServer {
     fn read_image(&self, image: &str) -> Result<String, McpError> {
         let slot = self.slot(image)?;
         let info = ImageInfo {
+            project: self.ws.image_project(&slot).map(|p| p.display().to_string()),
             image: image.to_owned(),
             path: slot.path.clone(),
             bits: slot.bits(),
