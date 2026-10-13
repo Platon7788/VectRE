@@ -43,14 +43,14 @@ pub(crate) struct SplitterColors {
     pub active: Color32,
 }
 
-/// Цвета из смысловых цветов темы (`vect_theme::Semantic::splitter`):
+/// Цвета темы (`egui_theme_kit::widgets::splitter_colors`, ADOPT-1):
 /// покой — `hair`, поднятый до 3:1 на фонах пака (WCAG 1.4.11: линию
 /// видно, но она тише вторичного текста; чистый `hair` Night Rider давал
 /// 1,8:1 — «почти не видно», снимки UI-2), наведение — смесь покоя и
 /// акцента 50 %, перетаскивание — акцент (правило `widgets::dock_theme`).
 #[must_use]
 pub(crate) fn colors() -> SplitterColors {
-    let [rest, hover, active] = crate::theme::sem().splitter;
+    let [rest, hover, active] = crate::theme::splitter();
     SplitterColors { rest, hover, active }
 }
 

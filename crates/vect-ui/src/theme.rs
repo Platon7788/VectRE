@@ -28,12 +28,21 @@ use vect_theme::{Semantic, Tokens};
 /// Размер шрифта таблиц (чисел и подписей) — тот же 12, что у листинга.
 const TABLE_FONT: f32 = 12.0;
 
-/// Тема окна: токены пака, смысловые цвета, темы виджетов.
+/// Тема окна: токены пака, смысловые цвета, темы виджетов и выводы kit из
+/// палитры, которые окно рисует само.
 #[derive(Debug)]
 pub struct UiTheme {
     pub tokens: Tokens,
     pub sem: Semantic,
     pub widgets: WidgetThemes,
+    /// Сплиттер панелей: покой, наведение, перетаскивание
+    /// (`egui_theme_kit::widgets::splitter_colors`).
+    pub splitter: [Color32; 3],
+    /// Заливка под акцентный контент и чернила на ней
+    /// (`ThemePalette::accent_fill` / `on_accent`): чип во включённом
+    /// состоянии.
+    pub accent_fill: Color32,
+    pub on_accent: Color32,
 }
 
 impl UiTheme {
@@ -44,6 +53,9 @@ impl UiTheme {
         Self {
             sem: Semantic::from_palette(&palette),
             widgets: widget_themes(&palette, tokens),
+            splitter: egui_theme_kit::widgets::splitter_colors(&palette),
+            accent_fill: palette.accent_fill().to_color32(),
+            on_accent: palette.on_accent().to_color32(),
             tokens: *tokens,
         }
     }
@@ -57,10 +69,10 @@ impl UiTheme {
 ///   выделение α42 владелец счёл слишком слабым (UI-4, Ctrl+A);
 /// - листинг: `sticky_bg` — полоса `well`, моноширинное семейство;
 /// - граф: текст узлов — `ink` / `ink_dim` палитры;
-/// - вкладки: без шва `seam` (пара пресету `compact()`, запрос UI-1), точка
-///   «не сохранено» — `cta_ink`, текст пака на `cta` (= акцент): у
-///   `compact()` вкладка залита акцентом (неактивная — приглушённым), и
-///   точка цвета акцента на ней не читалась (чек-лист 22.2).
+/// - вкладки: мост под нашу конфигурацию ленты (`tab_theme_for`, пресет
+///   `compact()` с цветной заливкой): без шва, заливка — `accent_fill`,
+///   затемнённый до 4.5:1 с чернилами, точка «не сохранено» — `cta_ink`,
+///   поднятый до 3:1 на всех заливках (чек-лист 22.2).
 #[must_use]
 fn widget_themes(p: &ThemePalette, t: &Tokens) -> WidgetThemes {
     let mut w = WidgetThemes::from_palette(p);
@@ -72,8 +84,7 @@ fn widget_themes(p: &ThemePalette, t: &Tokens) -> WidgetThemes {
     w.listing.font_family = egui::FontFamily::Monospace;
     w.graph.text = t.ink.to_color32();
     w.graph.text_dim = t.ink_dim.to_color32();
-    w.tabs.seam = Color32::TRANSPARENT;
-    w.tabs.dot_dirty = p.cta_ink.to_color32();
+    w.tabs = egui_theme_kit::widgets::tab_theme_for(p, &crate::sample_tabs::strip_config());
     w
 }
 
@@ -207,10 +218,24 @@ pub fn accent() -> Color32 {
     tokens().accent.to_color32()
 }
 
-/// Текст на заливке `cta` / акценте (чип во включённом состоянии).
+/// Заливка под акцентный контент — чип во включённом состоянии
+/// (`ThemePalette::accent_fill`: `cta`, если на нём читается текст, иначе
+/// акцент, затемнённый до 4.5:1).
 #[must_use]
-pub fn cta_ink() -> Color32 {
-    tokens().cta_ink.to_color32()
+pub fn accent_fill() -> Color32 {
+    current().accent_fill
+}
+
+/// Текст на [`accent_fill`].
+#[must_use]
+pub fn on_accent() -> Color32 {
+    current().on_accent
+}
+
+/// Сплиттер панелей: покой, наведение, перетаскивание.
+#[must_use]
+pub fn splitter() -> [Color32; 3] {
+    current().splitter
 }
 
 /// Тема таблиц `egui-vtable` (и `egui-vtree`).

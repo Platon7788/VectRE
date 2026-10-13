@@ -219,7 +219,7 @@ pub struct SampleTabs {
 /// Конфиг полосы: вид и геометрия — пресет `compact()` крейта (явно, а не
 /// `Default`: смена умолчания крейта не меняет наш вид), поверх — только
 /// поля поведения.
-fn strip_config() -> TabControlConfig {
+pub(crate) fn strip_config() -> TabControlConfig {
     TabControlConfig {
         // `defer_close = true`: крестик даёт `CloseRequested`, виджет
         // вкладку НЕ удаляет; App показывает свою `ConfirmKind` и после
