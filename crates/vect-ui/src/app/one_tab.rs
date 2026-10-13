@@ -1,4 +1,6 @@
-//! DUP-1: один образец (SHA-256) — не больше одной вкладки в приложении.
+//! DUP-1 / MP-3: один образец (SHA-256) — не больше одной вкладки на
+//! открытый проект и одной без проекта; вкладка без проекта и вкладка
+//! проекта одного образца вместе не живут.
 //!
 //! Открытие образца, чья вкладка уже есть, — диалог, перетаскивание,
 //! аргументы второго запуска, свободный образец хаба, `open` агента, образец
@@ -8,24 +10,58 @@
 //! знаний из файла образца в проект нет до SCR-2, поэтому ничего не
 //! сливается и не закрывается молча.
 //!
-//! Тождество образца — хеш вкладки ([`crate::view::ViewState::tab_of_sample`]),
+//! Тождество образца — хеш вкладки ([`crate::view::ViewState::tabs_of_sample`]),
 //! не id и не путь: id вкладки без проекта — от хеша, id образа проекта —
 //! номер записи `.vectre` (MP-1: со слотом проекта), путь — у копии
-//! другой. MP-1 (несколько проектов сразу) оставляет проверку по всем
-//! вкладкам: образец двух проектов — тоже одна вкладка (GUI-хост MCP
-//! выдаёт `imgN` по пути вкладки; вкладка на (проект, образец) — MP-3).
-//! Место вкладки ([`App::sample_place_label`]) — её собственный проект.
+//! другой. MP-3: образец двух открытых проектов — вкладка каждого (у
+//! каждой свои имена, комментарии и записи; GUI-хост MCP выдаёт образ на
+//! пару (проект, путь)); образец проекта сверяется с вкладками своего
+//! проекта и вкладкой без проекта, а файл без проекта — со всеми. Место
+//! вкладки ([`App::sample_place_label`]) — её собственный проект.
 
 use super::App;
 use crate::confirm::{ConfirmKind, loose_place};
 use crate::i18n::Key;
 use crate::project_hub;
-use crate::view::{ImageTab, is_scratch};
+use crate::view::{ImageTab, is_scratch, slot_of};
 
 impl App {
-    /// Другая вкладка того же образца, что `image` (не сама `image`).
+    /// Другая вкладка того же образца, что `image` (не сама `image`), —
+    /// та, что его держит (MP-3). У вкладки проекта — вкладка того же
+    /// проекта или без проекта (вкладка другого проекта — не помеха). У
+    /// файла без проекта — вкладка без проекта, иначе текущая из держащих,
+    /// иначе первая в полосе.
     pub(super) fn other_tab_of(&self, image: &ImageTab) -> Option<u64> {
-        self.view.tab_of_sample(&image.sha256).filter(|&id| id != image.image_id)
+        let holders: Vec<u64> = self
+            .view
+            .tabs_of_sample(&image.sha256)
+            .into_iter()
+            .filter(|&id| id != image.image_id)
+            .collect();
+        match slot_of(image.image_id) {
+            Some(slot) => {
+                holders.into_iter().find(|&id| is_scratch(id) || slot_of(id) == Some(slot))
+            }
+            None => {
+                let current = self.view.current_tab();
+                holders
+                    .iter()
+                    .copied()
+                    .find(|&id| is_scratch(id))
+                    .or_else(|| holders.iter().copied().find(|&id| Some(id) == current))
+                    .or_else(|| holders.first().copied())
+            }
+        }
+    }
+
+    /// MP-3: вкладки разных проектов, держащие образец `image` (файл без
+    /// проекта) — больше одной: агенту, не назвавшему проект, — отказ.
+    pub(super) fn project_holders_of(&self, image: &ImageTab) -> Vec<u64> {
+        let holders = self.view.tabs_of_sample(&image.sha256);
+        if holders.iter().any(|&id| is_scratch(id)) {
+            return Vec::new();
+        }
+        holders
     }
 
     /// Проект вкладки образца — для текстов (путь `.vectre`); у вкладки без

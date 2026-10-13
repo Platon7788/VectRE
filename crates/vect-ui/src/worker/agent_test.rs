@@ -235,7 +235,8 @@ fn fixture(threads: usize, name: &str, epoch: u64) -> Option<Fixture> {
     bridge.ctx.publish(GuiContext {
         version: 0,
         view_version: 0,
-        project: None,
+        projects: Vec::new(),
+        active_project: None,
         following: Vec::new(),
         close_requests: Vec::new(),
         tabs: vec![TabInfo {
@@ -245,7 +246,7 @@ fn fixture(threads: usize, name: &str, epoch: u64) -> Option<Fixture> {
             functions: None,
             analyzed: 0,
             names_version: 0,
-            in_project: false,
+            project: None,
             highlights: 0,
             image: Some(image),
             open_report: None,

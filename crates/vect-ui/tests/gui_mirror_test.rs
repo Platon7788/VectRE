@@ -359,6 +359,129 @@ async fn the_gui_host_answers_a_project_session_like_vectre_mcp() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// MP-3: два проекта открыты в GUI, один образец — в обоих. Агент видит оба
+/// проекта и два образа (`calls-x64-Od.exe` и `calls-x64-Od.exe@beta`), запись
+/// через образ `beta` ложится в `beta.vectre` и только в него, а ответы на
+/// нём — те же, что у отдельного `vectre-mcp` со своей копией проекта; путь
+/// файла и `undo_origin` без проекта — отказ со списком, не догадка;
+/// `project_open` неактивного проекта — его сводка; образ закрытого проекта —
+/// «the project changed in the GUI».
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gui_host_addresses_two_projects_like_two_vectre_mcp_projects() {
+    let Some(sample) = corpus("calls-x64-Od.exe") else { return };
+    let dir = std::env::temp_dir().join(format!("vect-ui-gui-mp3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (alpha, beta, theirs) =
+        (dir.join("alpha.vectre"), dir.join("beta.vectre"), dir.join("headless.vectre"));
+    let mut record = 0;
+    for p in [&alpha, &beta, &theirs] {
+        let project = vect_project::Project::create(p).expect("a project");
+        record = project.add_image(&sample, None).expect("the sample");
+    }
+    let (harness, url, token) = start_gui();
+    tokio::task::block_in_place(|| {
+        for p in [&alpha, &beta] {
+            harness.open_project(p, record);
+            let tab = harness.wait_tab_in(Some(p), &sample, HANG);
+            assert!(tab.is_some(), "{}: the project tab never got ready", p.display());
+        }
+        assert_eq!(harness.tab_count(&sample), 2, "a tab of each project");
+    });
+    let gui = connect(&url, token.as_deref()).await;
+    let (a, b) = (alpha.display().to_string(), beta.display().to_string());
+    let shown = sample.display().to_string();
+
+    // Агент видит оба проекта и проект каждого образа.
+    let listed = call(&gui, "images", json!({})).await.structured_content.unwrap();
+    let images: Vec<(String, String)> = listed["images"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["image"].as_str().unwrap().into(), i["project"].as_str().unwrap().into()))
+        .collect();
+    assert_eq!(
+        images,
+        [("calls-x64-Od.exe".into(), a.clone()), ("calls-x64-Od.exe@beta".into(), b.clone())]
+    );
+    let info = call(&gui, "server_info", json!({})).await.structured_content.unwrap();
+    assert_eq!(info["projects"], json!([a, b]));
+    let ours = "calls-x64-Od.exe@beta";
+
+    // Запись через образ `beta` — в `beta.vectre`; ответы — как у отдельного
+    // хоста со своей копией проекта.
+    let (headless_url, _guard) = common::headless().await;
+    let headless = connect(&headless_url, None).await;
+    call(&headless, "project_open", json!({ "path": theirs.display().to_string() })).await;
+    call(&headless, "open", json!({ "path": shown })).await;
+    let entry =
+        call(&gui, "entry", json!({ "image": ours })).await.structured_content.unwrap()["addr"]
+            .as_u64()
+            .unwrap();
+    for (tool, args) in [
+        ("rename", json!({ "addr": entry, "name": "beta_entry" })),
+        ("set_comment", json!({ "addr": entry, "text": "beta only" })),
+        ("functions", json!({ "limit": 10_000 })),
+        ("decompile", json!({ "addr": entry })),
+    ] {
+        let mut want_args = args.clone();
+        want_args["image"] = json!("calls-x64-Od.exe");
+        let mut got_args = args;
+        got_args["image"] = json!(ours);
+        let want = answer(try_call(&headless, tool, want_args).await);
+        let got = answer(try_call(&gui, tool, got_args.clone()).await);
+        assert_eq!(got, want, "{tool} {got_args}");
+    }
+    let names = |p: &Path| {
+        let p = vect_project::open_patiently(p, true, HANG).expect("read");
+        (p.names().unwrap(), p.comments().unwrap())
+    };
+    let in_beta = tokio::task::block_in_place(|| names(&beta));
+    assert_eq!(
+        in_beta,
+        tokio::task::block_in_place(|| names(&theirs)),
+        "beta == the headless copy"
+    );
+    let (alpha_names, alpha_comments) = tokio::task::block_in_place(|| names(&alpha));
+    assert!(alpha_names.is_empty() && alpha_comments.is_empty(), "nothing reached alpha");
+
+    // Путь файла — две вкладки: отказ со списком; с `project` — образ его.
+    let e = protocol_error(try_call(&gui, "open", json!({ "path": shown })).await);
+    assert!(e.contains("calls-x64-Od.exe@beta (project beta)"), "{e}");
+    let opened = call(&gui, "open", json!({ "path": shown, "project": "beta" })).await;
+    assert_eq!(opened.structured_content.unwrap()["image"], ours);
+    // `undo_origin` — по названному проекту.
+    let e = protocol_error(try_call(&gui, "undo_origin", json!({})).await);
+    assert!(e.starts_with("several projects are open in the GUI"), "{e}");
+    let undone = call(&gui, "undo_origin", json!({ "project": b })).await;
+    assert_ne!(undone.is_error, Some(true), "{}", text(&undone));
+    assert_eq!(undone.structured_content.unwrap()["reverted"], 2);
+    let (beta_names, _) = tokio::task::block_in_place(|| names(&beta));
+    assert!(beta_names.is_empty(), "the agent's rename in beta is undone: {beta_names:?}");
+    // `project_open` неактивного проекта — его сводка, не отказ.
+    let got = call(&gui, "project_open", json!({ "path": a })).await;
+    assert_eq!(text(&got), format!("opened {a}: 1 images"));
+
+    // Проект закрыт — его образ отвечает «the project changed».
+    tokio::task::block_in_place(|| harness.close_project(&beta));
+    let e = protocol_error(
+        try_call(&gui, "rename", json!({ "image": ours, "addr": entry, "name": "late" })).await,
+    );
+    assert_eq!(e, format!("no such image: {ours} (the project changed in the GUI)"));
+    let left = call(&gui, "images", json!({})).await.structured_content.unwrap();
+    assert_eq!(left["images"].as_array().unwrap().len(), 1, "{left}");
+    drop(gui);
+    assert!(tokio::task::block_in_place(|| harness.shutdown()), "the GUI stopped in time");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn protocol_error(r: Result<rmcp::model::CallToolResult, rmcp::ServiceError>) -> String {
+    match r {
+        Err(rmcp::ServiceError::McpError(e)) => e.message.to_string(),
+        other => panic!("expected a protocol error, got {other:?}"),
+    }
+}
+
 /// Бинарь `vectre` рядом с `vect-ui` в каталоге сборки — тем же профилем.
 fn vectre_bin() -> &'static PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();

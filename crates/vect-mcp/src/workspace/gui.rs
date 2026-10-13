@@ -19,8 +19,13 @@
 //! `IdTable` сопоставляет их **каноническому пути файла**, а не id
 //! вкладки: id вкладки проекта мал и совпадает у разных проектов, а
 //! закрытая и открытая заново вкладка того же файла получает новую эпоху.
+//! MP-3: ключ — (проект вкладки, канонический путь): один файл во вкладках
+//! двух проектов — два образа, идентификатор второго называет свой проект
+//! (`calls.exe@beta`, см. `ids`), запись идёт в проект вкладки, а образ
+//! закрытого проекта отвечает «the project changed in the GUI».
 
 mod backend;
+mod projects;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -42,6 +47,7 @@ use super::{
     ImageId, ImageSlot, MAX_ATTEMPTS, NoSuchImage, OpenFailure, ProjectFailure, ProjectInfo,
     ReadError, SlotBackend, StopOnDrop, local_file_key, paths_eq,
 };
+use projects::place;
 
 /// Будущее через границу трейта: object-safe, `Send`, без заимствований.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -219,8 +225,10 @@ pub enum AgentCmd {
     /// проверенного локального файла; `shown` — путь, как его дал агент
     /// (для текстов ошибок, как у `vectre`). `tab` — вкладка этого файла,
     /// ещё без слота (вкладка проекта ждёт решения об анализе): GUI
-    /// разбирает её, а не открывает второй (MG-4).
-    Open { path: PathBuf, shown: String, tab: Option<TabRef> },
+    /// разбирает её, а не открывает второй (MG-4). MP-3: `project` —
+    /// открытый проект GUI, чьей вкладкой должен стать образ (агент назвал
+    /// его): файл — образец этого проекта, иначе отказ; `None` — как drop.
+    Open { path: PathBuf, shown: String, tab: Option<TabRef>, project: Option<PathBuf> },
     /// Overlay-имя функции; пустое `name` снимает overlay. MCP-1: `origin` —
     /// кто пишет (`agent:<имя>`); `expect` — имя, которое агент видел
     /// (другое сейчас — отказ `conflict`).
@@ -231,7 +239,9 @@ pub enum AgentCmd {
     MakeFunction { tab: TabRef, addr: u64, origin: String },
     /// MCP-1: отменить все правки происхождения `origin` в проекте GUI
     /// (пропуская позже изменённые другим). Ответ — [`AgentReply::Undone`].
-    UndoOrigin { origin: String },
+    /// MP-3: `project` — какой из открытых проектов (сторона MCP выбрала
+    /// его однозначно; закрыт к исполнению — `Gone(ProjectChanged)`).
+    UndoOrigin { origin: String, project: PathBuf },
     /// Показать адрес (MG-5, `gui_goto`; MCP-1 — модель внимания, дизайн
     /// 2026-10-05 §4.4): адрес уже проверен по образу. Вид пользователя
     /// двигается, только если он «следует» за агентом `origin`; иначе это
@@ -367,8 +377,9 @@ pub struct TabInfo {
     pub functions: Option<usize>,
     pub analyzed: usize,
     pub names_version: u64,
-    /// Образ вкладки в проекте GUI (не scratch).
-    pub in_project: bool,
+    /// MP-3: проект вкладки (путь `.vectre`, как его держит GUI); `None` —
+    /// вкладка без проекта (scratch).
+    pub project: Option<PathBuf>,
     /// Адресов в подсветке агента на вкладке (`gui_highlight`).
     pub highlights: usize,
     /// Разобранный образ слота; `None`, пока вкладка открывается — агент
@@ -386,9 +397,16 @@ impl fmt::Debug for TabInfo {
             .field("tab", &self.tab)
             .field("path", &self.path)
             .field("state", &self.state)
-            .field("in_project", &self.in_project)
+            .field("project", &self.project)
             .field("slot", &self.image.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+impl TabInfo {
+    /// Образ вкладки в проекте GUI (не scratch).
+    pub fn in_project(&self) -> bool {
+        self.project.is_some()
     }
 }
 
@@ -417,7 +435,11 @@ pub struct GuiContext {
     /// `gui_context` по умолчанию — по нему: ход автоанализа и счёт функций
     /// агента не будят.
     pub view_version: u64,
-    pub project: Option<GuiProject>,
+    /// MP-3: все открытые проекты GUI, в порядке открытия.
+    pub projects: Vec<GuiProject>,
+    /// Активный проект (проект текущей вкладки, иначе выбранный последним) —
+    /// один из `projects`.
+    pub active_project: Option<PathBuf>,
     pub tabs: Vec<TabInfo>,
     pub current: Option<CurrentView>,
     /// MCP-1: агенты (`agent:<имя>`), за которыми пользователь следует —
@@ -429,6 +451,17 @@ pub struct GuiContext {
 }
 
 impl GuiContext {
+    /// Активный проект GUI (`server_info.project`, `projects.current`).
+    pub fn project(&self) -> Option<&GuiProject> {
+        let active = self.active_project.as_ref()?;
+        self.projects.iter().find(|p| &p.path == active)
+    }
+
+    /// Открытый проект с путём `path`, как его держит GUI.
+    pub fn project_at(&self, path: &Path) -> Option<&GuiProject> {
+        self.projects.iter().find(|p| p.path == path)
+    }
+
     /// Версии этой публикации после `prev` — одно правило для любой связи
     /// (GUI, поддельный GUI тестов).
     pub fn stamp(&mut self, prev: &GuiContext) {
@@ -519,6 +552,8 @@ pub(super) struct GuiSlot {
     link: Arc<dyn GuiLink>,
     tab: TabRef,
     id: ImageId,
+    /// MP-3: проект вкладки, когда агент её получил.
+    project: Option<PathBuf>,
 }
 
 /// Бэкенд GUI-хоста.

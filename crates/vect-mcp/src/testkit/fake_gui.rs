@@ -116,7 +116,8 @@ struct FakeTab {
     path: PathBuf,
     db: Arc<Mutex<(Database, ImageInput)>>,
     image: Arc<Image>,
-    in_project: bool,
+    /// MP-3: проект вкладки; `None` — вкладка без проекта.
+    project: Option<PathBuf>,
     overlay: Arc<BTreeMap<u64, String>>,
     seeds: BTreeSet<u64>,
     seed_generation: u64,
@@ -133,7 +134,9 @@ struct FakeTab {
 #[derive(Default)]
 struct Inner {
     tabs: BTreeMap<u64, FakeTab>,
-    project: Option<GuiProject>,
+    /// MP-3: открытые проекты и активный.
+    projects: Vec<GuiProject>,
+    active: Option<PathBuf>,
     next_id: u64,
     next_epoch: u64,
     /// Текущая вкладка «пользователя» и курсор её листинга.
@@ -201,7 +204,7 @@ impl Shared {
                 functions: None,
                 analyzed: 0,
                 names_version: 0,
-                in_project: t.in_project,
+                project: t.project.clone(),
                 highlights: t.highlights.len(),
                 image: Some(Arc::clone(&t.image)),
                 open_report: None,
@@ -214,7 +217,8 @@ impl Shared {
             });
         let following = lock(&self.following).clone();
         let mut ctx = GuiContext {
-            project: inner.project.clone(),
+            projects: inner.projects.clone(),
+            active_project: inner.active.clone(),
             tabs,
             current,
             following,
@@ -225,10 +229,27 @@ impl Shared {
         self.ctx.send_replace(Arc::new(ctx));
     }
 
-    fn open_tab(&self, path: &Path, shown: &str) -> Result<u64, String> {
+    /// Вкладка файла: `project` — `None` (как drop: любая вкладка файла,
+    /// новая — в активном проекте) или `Some(Some(p))` / `Some(None)` —
+    /// вкладка именно этого проекта / без проекта (MP-3).
+    fn open_tab(
+        &self,
+        path: &Path,
+        shown: &str,
+        project: Option<Option<&Path>>,
+    ) -> Result<u64, String> {
         let key = canonical_path(path).map_err(|e| format!("reading {shown}: {e}"))?;
-        if let Some(t) = lock(&self.inner).tabs.values().find(|t| t.path == key) {
+        if let Some(t) = lock(&self.inner)
+            .tabs
+            .values()
+            .find(|t| t.path == key && project.is_none_or(|p| t.project.as_deref() == p))
+        {
             return Ok(t.tab.gui_id);
+        }
+        if let Some(Some(p)) = project
+            && !lock(&self.inner).projects.iter().any(|g| g.path == p)
+        {
+            return Err(format!("{}: the project is not open", p.display()));
         }
         let pdb = vect_db::sidecar_pdb(path);
         let (db, img) = vect_db::open_path_with_pdb(path, pdb.as_deref())
@@ -238,7 +259,10 @@ impl Shared {
         inner.next_id += 1;
         inner.next_epoch += 1;
         let tab = TabRef { gui_id: inner.next_id, epoch: inner.next_epoch };
-        let in_project = inner.project.is_some();
+        let tab_project = match project {
+            Some(p) => p.map(Path::to_path_buf),
+            None => inner.active.clone(),
+        };
         inner.tabs.insert(
             tab.gui_id,
             FakeTab {
@@ -246,7 +270,7 @@ impl Shared {
                 path: key,
                 db: Arc::new(Mutex::new((db, img))),
                 image,
-                in_project,
+                project: tab_project,
                 overlay: Arc::default(),
                 seeds: BTreeSet::new(),
                 seed_generation: 0,
@@ -425,7 +449,41 @@ impl FakeGuiLink {
 
     /// «Пользователь» открыл файл вкладкой; тот же файл — та же вкладка.
     pub fn open_tab(&self, path: &Path) -> Result<u64, String> {
-        self.shared.open_tab(path, &path.to_string_lossy())
+        self.shared.open_tab(path, &path.to_string_lossy(), None)
+    }
+
+    /// MP-3: вкладка файла в проекте `project` (`None` — без проекта); тот
+    /// же файл в другом проекте — другая вкладка.
+    pub fn open_tab_in(&self, path: &Path, project: Option<&Path>) -> Result<u64, String> {
+        self.shared.open_tab(path, &path.to_string_lossy(), Some(project))
+    }
+
+    /// MP-3: открыть ещё один проект рядом (вкладки других не трогаются);
+    /// активным становится он.
+    pub fn add_project(&self, project: GuiProject) {
+        let mut inner = lock(&self.shared.inner);
+        inner.active = Some(project.path.clone());
+        inner.projects.retain(|p| p.path != project.path);
+        inner.projects.push(project);
+        self.shared.publish(&mut inner);
+    }
+
+    /// MP-3: закрыть один проект — его вкладки уходят, другие остаются.
+    pub fn close_project(&self, path: &Path) {
+        let mut inner = lock(&self.shared.inner);
+        inner.projects.retain(|p| p.path != path);
+        inner.tabs.retain(|_, t| t.project.as_deref() != Some(path));
+        if inner.active.as_deref() == Some(path) {
+            inner.active = inner.projects.last().map(|p| p.path.clone());
+        }
+        self.shared.publish(&mut inner);
+    }
+
+    /// MP-3: активный проект (проект текущей вкладки «пользователя»).
+    pub fn activate_project(&self, path: &Path) {
+        let mut inner = lock(&self.shared.inner);
+        inner.active = Some(path.to_path_buf());
+        self.shared.publish(&mut inner);
     }
 
     /// «Пользователь» закрыл вкладку.
@@ -438,19 +496,21 @@ impl FakeGuiLink {
     /// Проект GUI; открытые вкладки — в нём (`Some`) или scratch (`None`).
     pub fn set_project(&self, project: Option<GuiProject>) {
         let mut inner = lock(&self.shared.inner);
-        let in_project = project.is_some();
+        let path = project.as_ref().map(|p| p.path.clone());
         for t in inner.tabs.values_mut() {
-            t.in_project = in_project;
+            t.project.clone_from(&path);
         }
-        inner.project = project;
+        inner.active = path;
+        inner.projects = project.into_iter().collect();
         self.shared.publish(&mut inner);
     }
 
     /// Вкладка — scratch рядом с проектом (`false`) или в проекте.
     pub fn set_in_project(&self, gui_id: u64, in_project: bool) {
         let mut inner = lock(&self.shared.inner);
+        let project = if in_project { inner.active.clone() } else { None };
         if let Some(t) = inner.tabs.get_mut(&gui_id) {
-            t.in_project = in_project;
+            t.project = project;
         }
         self.shared.publish(&mut inner);
     }
@@ -608,18 +668,25 @@ impl GuiLink for FakeGuiLink {
             }
             // Запись seed'а ждёт клоны — не на исполнителе.
             let reply = tokio::task::spawn_blocking(move || match &cmd {
-                AgentCmd::Open { path, shown, .. } => match shared.open_tab(path, shown) {
-                    Ok(gui_id) => AgentReply::Opened { gui_id, warning: None },
-                    Err(text) => AgentReply::Failed(text),
-                },
+                AgentCmd::Open { path, shown, project, .. } => {
+                    let want = project.as_ref().map(|p| Some(p.as_path()));
+                    match shared.open_tab(path, shown, want) {
+                        Ok(gui_id) => AgentReply::Opened { gui_id, warning: None },
+                        Err(text) => AgentReply::Failed(text),
+                    }
+                }
                 AgentCmd::Goto { .. }
                 | AgentCmd::Highlight { .. }
                 | AgentCmd::Focus { .. }
                 | AgentCmd::Message { .. }
                 | AgentCmd::CloseRequest { .. }
                 | AgentCmd::Analysis { .. } => shared.view(&cmd),
-                AgentCmd::UndoOrigin { .. } => {
-                    AgentReply::Undone { reverted: 0, skipped: Vec::new() }
+                AgentCmd::UndoOrigin { project, .. } => {
+                    if lock(&shared.inner).projects.iter().any(|p| &p.path == project) {
+                        AgentReply::Undone { reverted: 0, skipped: Vec::new() }
+                    } else {
+                        AgentReply::Gone(TabGone::ProjectChanged)
+                    }
                 }
                 _ => shared.write(&cmd),
             })
@@ -635,7 +702,7 @@ impl GuiLink for FakeGuiLink {
 
     fn overlay(&self, gui_id: u64) -> Option<Arc<BTreeMap<u64, String>>> {
         let inner = lock(&self.shared.inner);
-        inner.tabs.get(&gui_id).filter(|t| t.in_project).map(|t| Arc::clone(&t.overlay))
+        inner.tabs.get(&gui_id).filter(|t| t.project.is_some()).map(|t| Arc::clone(&t.overlay))
     }
 
     fn wait_context(
@@ -654,7 +721,7 @@ impl GuiLink for FakeGuiLink {
 
     fn knowledge(&self, gui_id: u64) -> Option<Arc<Knowledge>> {
         let inner = lock(&self.shared.inner);
-        let t = inner.tabs.get(&gui_id).filter(|t| t.in_project)?;
+        let t = inner.tabs.get(&gui_id).filter(|t| t.project.is_some())?;
         let va = |key: u64| {
             if t.image.is_dump() { key } else { vect_project::annotation_va(key, t.image.base()) }
         };

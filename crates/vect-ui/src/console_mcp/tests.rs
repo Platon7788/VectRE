@@ -122,6 +122,7 @@ fn paints_at_min_and_wide_sizes_without_a_window() {
                     settings: &mut settings,
                     sessions: None,
                     undo_agent: None,
+                    projects: Vec::new(),
                 };
                 crate::console::show(
                     ui,
@@ -156,6 +157,7 @@ fn the_channel_hides_without_a_host_and_records() {
             settings: &mut settings,
             sessions: None,
             undo_agent: None,
+            projects: Vec::new(),
         };
         assert!(!ch.visible());
         crate::console::show(ui, &vect_theme::NXT_DARK, &mut state, Locale::En, Some(&mut ch));
@@ -170,6 +172,7 @@ fn the_channel_hides_without_a_host_and_records() {
         settings: &mut settings,
         sessions: None,
         undo_agent: None,
+        projects: Vec::new(),
     };
     assert!(ch.visible(), "records keep the channel after the host stops");
 }

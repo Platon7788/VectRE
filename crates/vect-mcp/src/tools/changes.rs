@@ -36,7 +36,7 @@ impl VectServer {
             .map(|c| {
                 let (image, path) = match &c.image {
                     Some(key) => {
-                        let (id, path) = self.ws.id_for_path(key);
+                        let (id, path) = self.ws.id_for_path(key, c.project.as_deref());
                         (Some(id), Some(path))
                     }
                     None => (None, None),

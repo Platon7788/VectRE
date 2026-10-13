@@ -171,6 +171,8 @@ pub(super) struct AgentTab {
 struct OpenReq {
     env: Envelope,
     shown: String,
+    /// MP-3: проект, чьей вкладкой должен стать файл (агент его назвал).
+    project: Option<PathBuf>,
 }
 
 /// Запущенный хост и его мост.
@@ -185,7 +187,9 @@ struct Hosting {
 /// Ключ изменений контекста: публикуем, только когда он сменился.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CtxKey {
-    project: Option<PathBuf>,
+    /// MP-3: открытые проекты и активный.
+    projects: Vec<PathBuf>,
+    active: Option<PathBuf>,
     tabs: Vec<TabKey>,
     current: Option<CurrentView>,
     /// MCP-1: за кем пользователь следует.
@@ -203,7 +207,8 @@ struct TabKey {
     functions: Option<usize>,
     analyzed: usize,
     names_version: u64,
-    in_project: bool,
+    /// MP-3: проект вкладки; `None` — вкладка без проекта.
+    project: Option<PathBuf>,
     /// Адресов в подсветке агента (MG-5).
     highlights: usize,
     /// MCP-2: ход анализа вкладки (`analysis_status`).
@@ -524,7 +529,9 @@ impl App {
         env.accept();
         let policy = self.settings.mcp.agent_writes;
         match env.cmd.clone() {
-            AgentCmd::Open { path, shown, tab } => self.agent_open(env, path, shown, tab),
+            AgentCmd::Open { path, shown, tab, project } => {
+                self.agent_open(env, path, shown, tab, project);
+            }
             AgentCmd::Rename { tab, addr, name, origin, expect } => {
                 self.agent_write(
                     env,
@@ -543,11 +550,11 @@ impl App {
                 self.agent_write(env, AgentWrite::MakeFunction { tab, addr, origin }, policy);
             }
             // MCP-1: отмена своих правок — тоже запись, через ту же паузу.
-            AgentCmd::UndoOrigin { origin } => {
+            AgentCmd::UndoOrigin { origin, project } => {
                 if policy == crate::settings::model::WritePolicy::Paused {
                     env.reply(AgentReply::Refused(WRITES_PAUSED.to_owned()));
                 } else {
-                    self.undo_agent(origin, Some(env));
+                    self.undo_agent(origin, Some(project), Some(env));
                 }
             }
             // Вид, не проект (MG-5): мимо шлюза записей; MCP-1 — полоса агента.
@@ -592,16 +599,9 @@ impl App {
         self.release_seed_waits(|seed_image, _, _| seed_image == image_id);
         self.agent.live_seeds.remove(&image_id);
         if self.agent.tabs.remove(&image_id).is_some() {
-            let key = self.agent_key_of(image_id);
             let origin = vect_project::origin::HUMAN;
-            self.agent.changes.push(
-                vect_mcp::changes::ChangeKind::TabClose,
-                key,
-                None,
-                None,
-                None,
-                origin,
-            );
+            let kind = vect_mcp::changes::ChangeKind::TabClose;
+            self.push_change(kind, image_id, None, None, None, origin);
         }
         self.agent.reports.remove(&image_id);
         self.agent.unlock.remove(&image_id);

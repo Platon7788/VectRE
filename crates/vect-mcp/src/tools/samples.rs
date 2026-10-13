@@ -6,8 +6,8 @@
 use std::path::{Path, PathBuf};
 
 use super::args::{
-    NoArgs, ProjectRefOut, ProjectSamplesArgs, ProjectSamplesOut, ProjectsOut, SampleOut,
-    SamplesRecentArgs, SamplesRecentOut,
+    NoArgs, OpenProjectOut, ProjectRefOut, ProjectSamplesArgs, ProjectSamplesOut, ProjectsOut,
+    SampleOut, SamplesRecentArgs, SamplesRecentOut,
 };
 use super::*;
 use crate::catalog;
@@ -50,6 +50,7 @@ fn read_samples(path: &Path) -> Result<Vec<SampleOut>, String> {
                 index_state: index.map(str::to_owned),
                 added: None,
                 scope: None,
+                project: Some(path.display().to_string()),
             }
         })
         .collect())
@@ -63,22 +64,37 @@ fn count_images(path: &Path) -> Option<usize> {
 }
 
 impl VectServer {
-    /// Идентификаторы открытых у хоста образов по каноническому пути.
-    fn open_ids(&self) -> Vec<(PathBuf, String)> {
+    /// Идентификаторы открытых у хоста образов по каноническому пути — с
+    /// проектом образа (MP-3).
+    fn open_ids(&self) -> Vec<(PathBuf, Option<PathBuf>, String)> {
         self.ws
             .list()
             .into_iter()
             .filter_map(|(id, slot)| {
-                vect_project::canonical_path(Path::new(&slot.path)).ok().map(|k| (k, id.0))
+                let project = self.ws.image_project(&slot);
+                vect_project::canonical_path(Path::new(&slot.path)).ok().map(|k| (k, project, id.0))
             })
             .collect()
     }
 
-    /// Образцы открытого проекта: у GUI-хоста — список GUI (файл проекта
-    /// держит его писатель), у отдельного — из `.vectre`.
-    async fn current_samples(&self) -> Result<Option<(PathBuf, Vec<SampleOut>)>, McpError> {
+    /// Открытый у хоста проект, который назвал `asked` (по пути), или
+    /// активный (`None`).
+    fn open_project_named(&self, asked: Option<&str>) -> Option<PathBuf> {
+        match asked {
+            None => self.ws.project_path(),
+            Some(a) => self.ws.project_paths().into_iter().find(|c| paths_same(c, Path::new(a))),
+        }
+    }
+
+    /// Образцы открытого проекта `project`: у GUI-хоста — список GUI (файл
+    /// проекта держит его писатель; MP-3 — любой из открытых), у
+    /// отдельного — из `.vectre`.
+    async fn current_samples(
+        &self,
+        project: &Path,
+    ) -> Result<Option<(PathBuf, Vec<SampleOut>)>, McpError> {
         if let Some(ctx) = self.ws.gui_context() {
-            let Some(p) = &ctx.project else { return Ok(None) };
+            let Some(p) = ctx.project_at(project) else { return Ok(None) };
             let samples = p
                 .samples
                 .iter()
@@ -92,11 +108,12 @@ impl VectServer {
                     index_state: None,
                     added: None,
                     scope: None,
+                    project: Some(p.path.display().to_string()),
                 })
                 .collect();
             return Ok(Some((p.path.clone(), samples)));
         }
-        let Some(path) = self.ws.project_path() else { return Ok(None) };
+        let path = project.to_path_buf();
         let p = path.clone();
         let samples = tokio::task::spawn_blocking(move || read_samples(&p))
             .await
@@ -106,12 +123,24 @@ impl VectServer {
     }
 
     /// Проставить `image_id` образцам, открытым у хоста.
+    /// MP-3: у GUI-хоста — образ вкладки проекта образца (`s.project`),
+    /// иначе вкладки без проекта; вкладка того же файла в другом проекте —
+    /// не этот образец. У отдельного сервера — по пути, как раньше.
     fn mark_open(&self, samples: &mut [SampleOut]) {
         let open = self.open_ids();
+        let gui = self.ws.is_gui();
         for s in samples {
-            let key = vect_project::canonical_path(Path::new(&s.path)).ok();
-            s.image_id =
-                key.and_then(|k| open.iter().find(|(p, _)| *p == k).map(|(_, id)| id.clone()));
+            let Ok(key) = vect_project::canonical_path(Path::new(&s.path)) else {
+                s.image_id = None;
+                continue;
+            };
+            let want = s.project.as_deref().map(Path::new);
+            let of = |project: Option<&Path>| {
+                open.iter()
+                    .find(|(p, owner, _)| *p == key && (!gui || owner.as_deref() == project))
+                    .map(|(_, _, id)| id.clone())
+            };
+            s.image_id = of(want).or_else(|| if want.is_some() { of(None) } else { None });
         }
     }
 }
@@ -136,7 +165,7 @@ fn samples_text(title: &str, samples: &[SampleOut]) -> String {
 impl VectServer {
     #[tool(
         name = "projects",
-        description = "Проекты: открытый у этого хоста (у GUI-хоста — проект GUI) и недавние проекты GUI (`recent_projects` из `VectRE.app` рядом с GUI; только чтение) — путь, есть ли файл, сколько образов (`null` — файл занят или не читается). Открыть проект — `project_open` (у GUI-хоста — в самом GUI).",
+        description = "Проекты: открытые у этого хоста (`open`; у GUI-хоста — все открытые в GUI, активный — `current`) и недавние проекты GUI (`recent_projects` из `VectRE.app` рядом с GUI; только чтение) — путь, есть ли файл, сколько образов (`null` — файл занят или не читается). Открыть проект — `project_open` (у GUI-хоста — в самом GUI).",
         output_schema = schema_for_type::<ProjectsOut>()
     )]
     async fn projects(
@@ -144,9 +173,9 @@ impl VectServer {
         Parameters(NoArgs {}): Parameters<NoArgs>,
     ) -> Result<CallToolResult, McpError> {
         let current = self.ws.project_path();
+        let opened = self.ws.project_paths();
         let dir = catalog::settings_dir();
         let d = dir.clone();
-        let cur = current.clone();
         let recent = tokio::task::spawn_blocking(move || {
             let Some(d) = d else { return Vec::new() };
             catalog::recent_projects(&d)
@@ -154,7 +183,7 @@ impl VectServer {
                 .enumerate()
                 .map(|(rank, path)| {
                     // Открытый у GUI проект заперт его писателем: число — из контекста.
-                    let busy = cur.as_ref().is_some_and(|c| paths_same(c, &path));
+                    let busy = opened.iter().any(|c| paths_same(c, &path));
                     ProjectRefOut {
                         name: path
                             .file_stem()
@@ -171,20 +200,46 @@ impl VectServer {
         .await
         .map_err(join_failed)?;
         let mut recent = recent;
-        if let Some(ctx) = self.ws.gui_context()
-            && let Some(p) = &ctx.project
-        {
-            for r in &mut recent {
-                if paths_same(Path::new(&r.path), &p.path) {
-                    r.images = Some(p.images);
+        let ctx = self.ws.gui_context();
+        if let Some(ctx) = &ctx {
+            for p in &ctx.projects {
+                for r in &mut recent {
+                    if paths_same(Path::new(&r.path), &p.path) {
+                        r.images = Some(p.images);
+                    }
                 }
             }
         }
+        // MP-3: все открытые проекты — у GUI-хоста их бывает несколько.
+        let open: Vec<OpenProjectOut> = self
+            .ws
+            .project_paths()
+            .into_iter()
+            .map(|p| OpenProjectOut {
+                name: p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                images: ctx.as_ref().and_then(|c| c.project_at(&p)).map(|g| g.images),
+                active: current.as_ref() == Some(&p),
+                path: p.display().to_string(),
+            })
+            .collect();
         let mut text = format!(
-            "current project: {}\nrecent projects ({}):\n",
+            "current project: {}\n",
             current.as_ref().map_or_else(|| "none".to_owned(), |p| p.display().to_string()),
-            recent.len()
         );
+        if open.len() > 1 {
+            let _ = writeln!(text, "open projects ({}):", open.len());
+            for o in &open {
+                let _ = writeln!(
+                    text,
+                    "  {}  {}{}{}",
+                    o.name,
+                    o.path,
+                    o.images.map(|n| format!("  {n} images")).unwrap_or_default(),
+                    if o.active { "  (active)" } else { "" }
+                );
+            }
+        }
+        let _ = writeln!(text, "recent projects ({}):", recent.len());
         for r in &recent {
             let _ = writeln!(
                 text,
@@ -200,6 +255,7 @@ impl VectServer {
         }
         let out = ProjectsOut {
             current: current.map(|p| p.display().to_string()),
+            open,
             recent,
             settings_dir: dir.map(|d| d.display().to_string()),
         };
@@ -215,9 +271,9 @@ impl VectServer {
         &self,
         Parameters(ProjectSamplesArgs { project }): Parameters<ProjectSamplesArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let current = self.current_samples();
+        let named = self.open_project_named(project.as_deref());
         let (path, mut samples) = match project {
-            Some(p) if !self.ws.project_path().is_some_and(|c| paths_same(&c, Path::new(&p))) => {
+            Some(p) if named.is_none() => {
                 if vect_project::is_share_or_device(Path::new(&p)) {
                     return Err(invalid(format!(
                         "{p}: network paths and devices are not opened, only a regular file"
@@ -233,8 +289,11 @@ impl VectServer {
                     Err(text) => return Ok(refused(text)),
                 }
             }
-            _ => match current.await? {
-                Some(found) => found,
+            _ => match named {
+                Some(open) => match self.current_samples(&open).await? {
+                    Some(found) => found,
+                    None => return Err(invalid(crate::workspace::ProjectFailure::NoProject)),
+                },
                 None => return Err(invalid(crate::workspace::ProjectFailure::NoProject)),
             },
         };
@@ -265,11 +324,20 @@ impl VectServer {
         };
         let limit = limit.unwrap_or(RECENT_DEFAULT).clamp(1, MAX_LIMIT);
         let mut samples = Vec::new();
-        if with_project && let Some((_, mut found)) = self.current_samples().await? {
-            for s in &mut found {
-                s.scope = Some("project".to_owned());
+        // MP-3: образцы каждого открытого проекта (у GUI-хоста их бывает
+        // несколько), активный — первым.
+        let mut opened = self.ws.project_paths();
+        if let Some(active) = self.ws.project_path() {
+            opened.retain(|p| *p != active);
+            opened.insert(0, active);
+        }
+        for project in opened {
+            if with_project && let Some((_, mut found)) = self.current_samples(&project).await? {
+                for s in &mut found {
+                    s.scope = Some("project".to_owned());
+                }
+                samples.extend(found);
             }
-            samples.extend(found);
         }
         if projectless {
             let free = tokio::task::spawn_blocking(|| {
@@ -287,6 +355,7 @@ impl VectServer {
                 index_state: None,
                 added: Some(f.added),
                 scope: Some("projectless".to_owned()),
+                project: None,
             }));
         }
         samples.truncate(limit);

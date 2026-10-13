@@ -29,11 +29,17 @@ pub use gui::*;
 pub use samples::*;
 pub use text_data::*;
 
-/// `open(path)`.
+/// `open(path, project?)`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct OpenArgs {
     /// Путь к PE-файлу (`.exe`, `.dll`); печатается в заголовках как дан.
     pub path: String,
+    /// MP-3: открытый проект (путь `.vectre` или имя без расширения), чьим
+    /// образом должен стать файл. У GUI-хоста — вкладка файла в этом
+    /// проекте (файл — его образец, иначе отказ); нужен, когда файл открыт
+    /// вкладками нескольких проектов. У отдельного сервера — его проект.
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 /// `project_open(path)` / `project_save(path)`.
@@ -207,11 +213,23 @@ pub struct SetCommentArgs {
     pub expect: Option<String>,
 }
 
+/// `undo_origin(project?)`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct UndoOriginArgs {
+    /// MP-3: в каком открытом проекте (путь `.vectre` или имя без
+    /// расширения). У GUI-хоста при нескольких открытых проектах обязателен —
+    /// без него отказ со списком; при одном — он.
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
 /// Ответ `undo_origin`.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct UndoOriginOut {
     /// Агент, чьи правки откачены (ты).
     pub agent: String,
+    /// MP-3: проект, в котором откачено (путь `.vectre`).
+    pub project: Option<String>,
     /// Откачено правок.
     pub reverted: usize,
     /// Пропущено: элемент позже менял другой (кто).
@@ -292,6 +310,9 @@ pub struct Opened {
     /// Образ открыт, но в открытый `.vectre` не записан — почему (та же
     /// строка `warning: …` в тексте); `null` — предупреждений нет.
     pub warning: Option<String>,
+    /// MP-3: проект образа (путь `.vectre`) — куда идут записи; `null` — без
+    /// проекта.
+    pub project: Option<String>,
 }
 
 /// Секции образа как структура ответа.
@@ -325,6 +346,10 @@ pub struct ImageInfo {
     pub bits: u32,
     /// Сколько патчей применено к образу.
     pub patches: usize,
+    /// MP-3: проект образа (путь `.vectre`) — куда идут записи; `null` — без
+    /// проекта. У GUI-хоста — проект вкладки: один файл во вкладках двух
+    /// проектов — два образа.
+    pub project: Option<String>,
 }
 
 /// Ответ `images`.

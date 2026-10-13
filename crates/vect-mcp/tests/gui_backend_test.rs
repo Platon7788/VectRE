@@ -323,6 +323,10 @@ async fn the_project_belongs_to_the_gui() {
     assert_eq!(e, "no project open (run `project_open` or `project_save` first)");
 
     link.set_project(Some(GuiProject { path: ours.clone(), images: 1, ..Default::default() }));
+    // MP-3: образ — пара (проект, файл): вкладка, ставшая вкладкой проекта, —
+    // другой образ; агент забывает прежний и видит новый (`img2`).
+    assert!(call(&live, "close", json!({ "image": "img1" })).await.is_error != Some(true));
+    call(&live, "images", json!({})).await;
     let got = call(&live, "project_open", json!({ "path": ours_s })).await;
     assert_eq!(text(&got), format!("opened {ours_s}: 1 images"));
     let got = call(&live, "project_save", json!({ "path": ours_s })).await;
@@ -330,13 +334,16 @@ async fn the_project_belongs_to_the_gui() {
     let e = protocol_error(
         try_call(&live, "project_open", json!({ "path": theirs.display().to_string() })).await,
     );
-    assert_eq!(e, format!("the GUI has {} open: switch projects in the GUI", ours.display()));
+    assert_eq!(
+        e,
+        format!("the GUI has gui ({}) open: open {} in the GUI", ours.display(), theirs.display())
+    );
     let e = protocol_error(try_call(&live, "project_close", json!({})).await);
     assert_eq!(e, "the project belongs to the GUI: close it in the GUI");
 
     // Запись — команда `App`; следующий `functions` видит имя из overlay GUI.
     let got =
-        call(&live, "rename", json!({ "image": "img1", "addr": entry, "name": "gui_entry" })).await;
+        call(&live, "rename", json!({ "image": "img2", "addr": entry, "name": "gui_entry" })).await;
     assert_ne!(got.is_error, Some(true), "{}", text(&got));
     assert!(
         link.commands()
@@ -345,14 +352,14 @@ async fn the_project_belongs_to_the_gui() {
         "{:?}",
         link.commands()
     );
-    let listed = call(&live, "functions", json!({ "image": "img1", "limit": 10_000 })).await;
+    let listed = call(&live, "functions", json!({ "image": "img2", "limit": 10_000 })).await;
     assert!(text(&listed).contains("gui_entry"), "{}", text(&listed));
     let total = |r: &CallToolResult| r.structured_content.as_ref().unwrap()["total"].as_u64();
 
     // `make_function` — команда `App`; seed в живом слоте GUI, следующий
     // `functions` видит функцию (версия слота выросла — курсоры прежней
     // отвергаются).
-    let made = call(&live, "make_function", json!({ "image": "img1", "addr": entry + 1 })).await;
+    let made = call(&live, "make_function", json!({ "image": "img2", "addr": entry + 1 })).await;
     assert_ne!(made.is_error, Some(true), "{}", text(&made));
     assert_eq!(made.structured_content.as_ref().unwrap()["added"], true);
     assert!(
@@ -362,22 +369,22 @@ async fn the_project_belongs_to_the_gui() {
         "{:?}",
         link.commands()
     );
-    let after = call(&live, "functions", json!({ "image": "img1", "limit": 10_000 })).await;
+    let after = call(&live, "functions", json!({ "image": "img2", "limit": 10_000 })).await;
     assert_eq!(total(&after).unwrap(), total(&listed).unwrap() + 1);
     // Не код — отказ до команды, текстом отдельного сервера.
     let path = exe().display().to_string();
-    let got = call(&live, "make_function", json!({ "image": "img1", "addr": 0x10 })).await;
+    let got = call(&live, "make_function", json!({ "image": "img2", "addr": 0x10 })).await;
     assert_eq!(text(&got), format!("0x10 is not in {path}"));
 
     // Пауза записей в GUI — ответ с `is_error`, не ошибка протокола.
     link.reply_to_writes(Some(AgentReply::Refused("agent writes are paused in the GUI".into())));
     let got =
-        call(&live, "set_comment", json!({ "image": "img1", "addr": entry, "text": "t" })).await;
+        call(&live, "set_comment", json!({ "image": "img2", "addr": entry, "text": "t" })).await;
     assert_eq!(got.is_error, Some(true));
     assert_eq!(text(&got), "agent writes are paused in the GUI");
     // MG-4: GUI проверил вкладку записи заново и не нашёл её в проекте —
     // тексты «no such image» и отдельного сервера, не текст GUI.
-    let rename = json!({ "image": "img1", "addr": entry, "name": "z" });
+    let rename = json!({ "image": "img2", "addr": entry, "name": "z" });
     for (why, want) in [
         (TabGone::Closed, "no such image: calls-x64-O2.exe (closed in the GUI)".to_owned()),
         (
@@ -399,10 +406,17 @@ async fn the_project_belongs_to_the_gui() {
     }
     link.reply_to_writes(None);
 
-    // Scratch-вкладка рядом с проектом — отказ отдельного сервера.
+    // Scratch-вкладка рядом с проектом — отказ отдельного сервера. MP-3:
+    // вкладка без проекта — другой образ (`img3`); образ проекта, чьей
+    // вкладки больше нет, — «closed in the GUI».
     link.set_in_project(gui_id, false);
     let e = protocol_error(
-        try_call(&live, "rename", json!({ "image": "img1", "addr": entry, "name": "y" })).await,
+        try_call(&live, "rename", json!({ "image": "img2", "addr": entry, "name": "y" })).await,
+    );
+    assert_eq!(e, "no such image: img2 (closed in the GUI)");
+    call(&live, "images", json!({})).await;
+    let e = protocol_error(
+        try_call(&live, "rename", json!({ "image": "img3", "addr": entry, "name": "y" })).await,
     );
     assert_eq!(
         e,

@@ -18,8 +18,10 @@ use super::lane::RecentChange;
 use crate::worker::Job;
 use crate::worker::OwnerKey;
 
-/// MP-1: ответ `undo_origin` агенту, когда открыто несколько проектов.
-const UNDO_SEVERAL_PROJECTS: &str = "several projects are open in the VectRE GUI and      undo_origin works on one project — close the other projects in the GUI, then call it again";
+/// MP-3: ответ `undo_origin` без проекта, когда открыто несколько (сторона
+/// MCP называет проект сама — это страховка команды).
+const UNDO_NAME_THE_PROJECT: &str =
+    "several projects are open in the VectRE GUI: undo_origin needs `project`";
 
 /// Правка, только что легшая в вид.
 #[derive(Debug, Clone)]
@@ -58,12 +60,11 @@ impl App {
             ItemKind::Comment => ChangeKind::Comment,
             ItemKind::Seed => ChangeKind::MakeFunction,
         };
-        let key = self.agent_key_of(e.image_id);
         let (old, new) = match e.kind {
             ItemKind::Seed => (None, None),
             _ => (Some(e.old.clone()).filter(|s| !s.is_empty()), Some(e.new.clone())),
         };
-        self.agent.changes.push(kind, key, Some(e.addr), old, new, origin);
+        self.push_change(kind, e.image_id, Some(e.addr), old, new, origin);
         if is_agent(origin) {
             let what = match e.kind {
                 ItemKind::Name => "renamed",
@@ -93,6 +94,22 @@ impl App {
         self.agent.tabs.get(&image_id).map(|t| t.key.clone()).or_else(|| {
             self.view.images().iter().find(|i| i.image_id == image_id).map(|i| i.path.clone())
         })
+    }
+
+    /// Событие кольца об образе вкладки `image_id` — с проектом вкладки
+    /// (MP-3: агент получает идентификатор образа именно этого проекта).
+    pub(in crate::app) fn push_change(
+        &self,
+        kind: ChangeKind,
+        image_id: u64,
+        addr: Option<u64>,
+        old: Option<String>,
+        new: Option<String>,
+        origin: &str,
+    ) {
+        let key = self.agent_key_of(image_id);
+        let project = self.view.project_of_tab(image_id).map(std::path::Path::to_path_buf);
+        self.agent.changes.push_in(kind, key, project, addr, old, new, origin);
     }
 
     /// Владелец элемента: строка владельцев или — значение есть — человек.
@@ -163,37 +180,66 @@ impl App {
         }
     }
 
-    /// Отменить все правки агента `origin` (агент — `undo_origin`, человек
-    /// — консоль MCP «Отменить всё агента»): писатель проекта откатывает,
-    /// вид перечитывает проект. `env` — ответ агенту, если звал он.
-    pub(crate) fn undo_agent(&mut self, origin: String, env: Option<crate::mcp_host::Envelope>) {
-        // MP-1: правки агента живут в проекте; при нескольких открытых
-        // проектах «какой» — неоднозначно, догадки нет (адрес проекта —
-        // MP-3).
-        if self.view.projects().len() > 1 {
-            match env {
-                Some(env) => self
-                    .agent
-                    .ready
-                    .push((env, vect_mcp::AgentReply::Failed(UNDO_SEVERAL_PROJECTS.to_owned()))),
-                None => {
-                    let loc = self.locale();
-                    self.toasts.push_warn(loc.t(crate::i18n::Key::UndoSeveralProjects));
+    /// Отменить все правки агента `origin` в проекте `project` (агент —
+    /// `undo_origin`, человек — «Отменить всё агента» в панели агентов и
+    /// консоли MCP): писатель проекта откатывает, вид перечитывает проект.
+    /// `env` — ответ агенту, если звал он.
+    ///
+    /// MP-3: проект называют всегда, когда открыто несколько (сторона MCP
+    /// выбрала его однозначно, кнопки человека — меню проектов); не назван
+    /// — только единственный открытый, иначе отказ без догадки. Названный
+    /// проект закрыт — `ProjectChanged` агенту, тост человеку.
+    pub(crate) fn undo_agent(
+        &mut self,
+        origin: String,
+        project: Option<std::path::PathBuf>,
+        env: Option<crate::mcp_host::Envelope>,
+    ) {
+        use crate::i18n::Key;
+        use vect_mcp::{AgentReply, TabGone};
+        let open = self.view.project_paths();
+        let target = match project {
+            Some(p) => match self.view.project_slot(&p).and_then(|s| self.view.project_at(s)) {
+                Some(open) => Ok(open.to_path_buf()),
+                None => Err((
+                    AgentReply::Gone(TabGone::ProjectChanged),
+                    self.locale()
+                        .t(Key::UndoProjectClosed)
+                        .replace("{project}", &p.display().to_string()),
+                )),
+            },
+            None => match open.as_slice() {
+                [one] => Ok(one.clone()),
+                [] => Err((AgentReply::Gone(TabGone::NoProject), String::new())),
+                _ => Err((
+                    AgentReply::Failed(UNDO_NAME_THE_PROJECT.to_owned()),
+                    self.locale().t(Key::UndoSeveralProjects).to_owned(),
+                )),
+            },
+        };
+        let project = match target {
+            Ok(p) => p,
+            Err((reply, text)) => {
+                match env {
+                    Some(env) => self.agent.ready.push((env, reply)),
+                    None if !text.is_empty() => self.toasts.push_warn(text),
+                    None => {}
                 }
+                return;
             }
-            return;
-        }
-        let Some(project) = self.view.active_project().map(std::path::Path::to_path_buf) else {
-            if let Some(env) = env {
-                self.agent
-                    .ready
-                    .push((env, vect_mcp::AgentReply::Gone(vect_mcp::TabGone::NoProject)));
-            }
-            return;
         };
         let ticket = self.next_ticket();
         self.agent.undos.insert(ticket, (origin.clone(), env, project.clone()));
         self.send_job(Job::UndoOrigin { project, origin, ticket });
+    }
+
+    /// Проекты отмен, ждущих писателя (тесты MP-3).
+    #[cfg(test)]
+    pub(in crate::app) fn pending_undo_projects(&self) -> Vec<std::path::PathBuf> {
+        let mut out: Vec<(u64, std::path::PathBuf)> =
+            self.agent.undos.iter().map(|(t, (_, _, p))| (*t, p.clone())).collect();
+        out.sort();
+        out.into_iter().map(|(_, p)| p).collect()
     }
 
     /// `Msg::OriginUndone`: проект перечитывается (имена, комментарии,

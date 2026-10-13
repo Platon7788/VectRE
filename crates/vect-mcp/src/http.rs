@@ -199,7 +199,7 @@ async fn require_auth(State(door): State<Arc<Door>>, mut req: Request, next: Nex
             return (
                 StatusCode::FORBIDDEN,
                 format!(
-                    "{AGENT_HEADER}: {name:?} is the name of an agent key; only a request with                      that key's secret (Authorization: Bearer <secret>) may act as it — drop                      the header or pick another name"
+                    "{AGENT_HEADER}: {name:?} is the name of an agent key; only a request with that key's secret (Authorization: Bearer <secret>) may act as it — drop the header or pick another name"
                 ),
             )
                 .into_response();

@@ -73,7 +73,7 @@ fn read_of(entries: Result<Vec<DebugEntry>, PeDebugError>) -> DebugRead {
             }
             DebugPayload::NotRead { refusal, .. } => notes.push(refusal.to_refusal().to_string()),
             DebugPayload::FileOnly { size, file_offset } => notes.push(format!(
-                "the payload of debug directory entry {index} (type {}) is only in the file                  ({size} bytes at file offset {file_offset:#x}): not mapped, not read",
+                "the payload of debug directory entry {index} (type {}) is only in the file ({size} bytes at file offset {file_offset:#x}): not mapped, not read",
                 entry.kind
             )),
             _ => {}

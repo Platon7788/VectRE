@@ -3,7 +3,8 @@
 //! заголовки вкладок называют проект, строка состояния — активный и число
 //! открытых (MP-1); «Сохранить» — по проекту текущей вкладки, «Сохранить
 //! всё» — рядом; брошенный файл при вкладке без проекта — вопрос «в какой
-//! проект» (MP-2).
+//! проект» (MP-2); тот же образец во втором проекте — вторая вкладка, «Отменить
+//! всё агента» — меню проектов (MP-3).
 
 use std::path::PathBuf;
 
@@ -29,6 +30,14 @@ pub(super) const SCENES: &[(&str, &str)] = &[
         "mp-save-per-project",
         "two projects; Save on the second project's tab saved it: its Save is plain, Save all is green (the first still has unsaved), the toast names the second",
     ),
+    (
+        "mp-same-sample",
+        "the scenes' sample lua-x64-O2.exe opened in a third project too: two tabs of one file, each named with its project",
+    ),
+    (
+        "mp-undo-menu",
+        "two projects open, the agents panel: «Отменить всё агента ▾» opened — one item per project",
+    ),
     // Последней из модуля: вкладка без проекта остаётся (сцены после неё
     // её не трогают).
     (
@@ -49,6 +58,8 @@ impl Stage {
             "mp-two-projects" => self.mp_two_projects(),
             "mp-save-per-project" => self.mp_save_per_project(),
             "mp-drop-ask" => self.mp_drop_ask(),
+            "mp-same-sample" => self.mp_same_sample(),
+            "mp-undo-menu" => self.mp_undo_menu(),
             _ => return None,
         })
     }
@@ -83,6 +94,53 @@ impl Stage {
             app.shots_open_modal() == Some("drop target")
         })?;
         self.settle(vec![])
+    }
+
+    /// MP-3: образец проекта сцен ([`super::LUA`]) — и в третьем проекте:
+    /// его выбор в хабе открывает вкладку третьего, вкладка проекта сцен
+    /// остаётся (до MP-3 — выбиралась она, второй вкладки не было).
+    fn mp_same_sample(&mut self) -> Result<()> {
+        let third: PathBuf = self.work.join("third.vectre");
+        if !third.is_file() {
+            let p = vect_project::Project::create(&third).context("create the third project")?;
+            p.add_image(&self.corpus.join(super::LUA), None).context(super::LUA)?;
+        }
+        let tabs = self.app.shots_tab_count();
+        self.app.shots_open_project(third.clone(), 1);
+        let wanted = third.clone();
+        self.wait("the third project's tab of the same sample opens", move |app| {
+            app.shots_project_tab(&wanted, 1).is_some_and(|id| app.shots_tab_ready(id))
+        })?;
+        if self.app.shots_tab_count() != tabs + 1 {
+            bail!("the same sample in another project did not get a tab of its own");
+        }
+        self.settle(vec![])
+    }
+
+    /// MP-3: два проекта и агенты в журнале; панель агентов, у первого
+    /// агента нажато «Отменить всё агента ▾» — пункт на каждый проект.
+    fn mp_undo_menu(&mut self) -> Result<()> {
+        let _ = self.open_second_project()?;
+        self.app.shots_agents_panel();
+        self.settle(vec![])?;
+        let Some(at) = self.text_center("Отменить всё агента \u{25BE}") else {
+            bail!("no «Отменить всё агента ▾» menu button with two projects open");
+        };
+        let click = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.pointer = Some(at);
+        self.frame(vec![egui::Event::PointerMoved(at)]);
+        self.frame(vec![click(true)]);
+        self.frame(vec![click(false)]);
+        self.settle(vec![])?;
+        if self.text_rect("в «second»").is_none() {
+            bail!("the undo menu has no item for the second project");
+        }
+        Ok(())
     }
 
     /// Второй проект (рядом с проектом сцен) с образцом [`SECOND`] —

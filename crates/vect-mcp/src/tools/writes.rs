@@ -1,7 +1,7 @@
 //! Записи агента в проект: `rename`, `set_comment`, `make_function` и
 //! проверка их адреса.
 
-use super::args::UndoOriginOut;
+use super::args::{UndoOriginArgs, UndoOriginOut};
 use super::*;
 use crate::workspace::Expect;
 
@@ -72,10 +72,12 @@ impl VectServer {
     /// Записи в проект без открытого проекта — отказ сразу, до проверки
     /// адреса (она может стоить поиска функций большого образа).
     fn require_project(&self) -> Result<(), McpError> {
-        match self.ws.project_path() {
-            Some(_) => Ok(()),
-            None => Err(invalid(crate::workspace::ProjectFailure::NoProject)),
+        // MP-3: у GUI-хоста — любой открытый проект; в какой пишет запись,
+        // решает проект вкладки образа.
+        if self.ws.project_paths().is_empty() {
+            return Err(invalid(crate::workspace::ProjectFailure::NoProject));
         }
+        Ok(())
     }
 
     /// Проверка адреса записи в проект (RV-H 34): `None` — годится, иначе
@@ -158,17 +160,24 @@ impl VectServer {
 impl VectServer {
     #[tool(
         name = "undo_origin",
-        description = "Откатить все свои правки в открытом проекте (`rename`, `set_comment`, `make_function` этого агента) в обратном порядке. Элемент, который после тебя менял кто-то другой (человек или другой агент), пропускается — в ответе: сколько откачено и что пропущено (кем изменено). Чужие правки не трогает.",
+        description = "Откатить все свои правки в открытом проекте (`rename`, `set_comment`, `make_function` этого агента) в обратном порядке. Элемент, который после тебя менял кто-то другой (человек или другой агент), пропускается — в ответе: сколько откачено и что пропущено (кем изменено). Чужие правки не трогает. `project` — в каком проекте (путь `.vectre` или имя): у GUI-хоста с несколькими открытыми проектами обязателен, без него — отказ со списком; ответ называет проект.",
         output_schema = schema_for_type::<UndoOriginOut>()
     )]
-    async fn undo_origin(&self) -> Result<CallToolResult, McpError> {
+    async fn undo_origin(
+        &self,
+        Parameters(UndoOriginArgs { project }): Parameters<UndoOriginArgs>,
+    ) -> Result<CallToolResult, McpError> {
         self.require_project()?;
         let agent = crate::caller::current().label;
-        let (reverted, skipped) = match self.ws.undo_origin().await {
+        let (reverted, skipped, project) = match self.ws.undo_origin(project).await {
             Ok(r) => r,
             Err(e) => return project_failed(e),
         };
+        let project = project.map(|p| p.display().to_string());
         let mut text = format!("{agent}: {reverted} edits reverted");
+        if let Some(p) = &project {
+            let _ = write!(text, " in {p}");
+        }
         if skipped.is_empty() {
             text.push('\n');
         } else {
@@ -177,7 +186,7 @@ impl VectServer {
                 let _ = writeln!(text, "  {s}");
             }
         }
-        let out = UndoOriginOut { agent, reverted, skipped, text };
+        let out = UndoOriginOut { agent, project, reverted, skipped, text };
         both(out.text.clone(), &out)
     }
 

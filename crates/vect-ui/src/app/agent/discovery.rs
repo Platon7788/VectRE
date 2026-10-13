@@ -70,8 +70,7 @@ impl App {
 
     /// Слот вкладки открыт — событие кольца «вкладка открыта».
     pub(super) fn note_tab_opened(&mut self, image_id: u64) {
-        let key = self.agent_key_of(image_id);
-        self.agent.changes.push(ChangeKind::TabOpen, key, None, None, None, HUMAN);
+        self.push_change(ChangeKind::TabOpen, image_id, None, None, None, HUMAN);
     }
 
     /// Анализ вкладки дошёл до конца (список функций окончательный) —
@@ -86,13 +85,12 @@ impl App {
             .collect();
         for id in done {
             self.agent.analysed.insert(id);
-            let key = self.agent_key_of(id);
             let n = match self.view.functions_of(id) {
                 Some(crate::view::LoadState::Ready(rows)) => rows.len(),
                 _ => 0,
             };
             let text = format!("{n} functions");
-            self.agent.changes.push(ChangeKind::Analysis, key, None, None, Some(text), HUMAN);
+            self.push_change(ChangeKind::Analysis, id, None, None, Some(text), HUMAN);
         }
     }
 }

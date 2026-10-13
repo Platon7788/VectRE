@@ -99,13 +99,25 @@ impl Gui {
                 link: Arc::clone(&self.link),
                 tab: tab.tab,
                 id: e.id.clone(),
+                project: tab.project.clone(),
             }),
             open_reports: tab.open_report.clone().into_iter().collect(),
         })
     }
 
+    /// Активный проект GUI.
     pub(in crate::workspace) fn project_path(&self) -> Option<PathBuf> {
-        self.link.context().project.as_ref().map(|p| p.path.clone())
+        self.link.context().project().map(|p| p.path.clone())
+    }
+
+    /// MP-3: все открытые проекты GUI.
+    pub(in crate::workspace) fn project_paths(&self) -> Vec<PathBuf> {
+        self.link.context().projects.iter().map(|p| p.path.clone()).collect()
+    }
+
+    /// Номер образа вкладки `tab` (MP-3: по её проекту и пути).
+    fn issue(ids: &mut IdBook, tab: &TabInfo) -> u32 {
+        ids.issue_in(tab.project.as_deref(), &tab.path, || tab.path.to_string_lossy().into_owned())
     }
 
     /// Вкладки со слотом в пуле; каждой — идентификатор при первом показе.
@@ -115,7 +127,7 @@ impl Gui {
         let mut ids = self.ids();
         for tab in &ctx.tabs {
             let Some(image) = &tab.image else { continue };
-            let n = ids.issue(&tab.path, || tab.path.to_string_lossy().into_owned());
+            let n = Self::issue(&mut ids, tab);
             if out.contains_key(&n) {
                 continue;
             }
@@ -129,19 +141,25 @@ impl Gui {
         &self,
         id: &ImageId,
     ) -> Result<Arc<ImageSlot>, NoSuchImage> {
-        let unknown = || super::super::ids::unknown(id);
         let entry = {
             let ids = self.ids();
-            let n = ids.lookup(&id.0).ok_or_else(unknown)?;
-            ids.get(n).cloned().ok_or_else(unknown)?
+            let n = ids.resolve(&id.0).map_err(|m| m.into_error(id))?;
+            ids.get(n).cloned().ok_or_else(|| super::super::ids::unknown(id))?
         };
-        let key = entry.key.clone();
         let ctx = self.link.context();
-        ctx.tabs
-            .iter()
-            .find_map(|t| t.image.as_ref().filter(|_| t.path == key).map(|i| (t, Arc::clone(i))))
-            .map(|(tab, image)| self.slot(&entry, tab, image))
-            .ok_or_else(|| NoSuchImage::Closed(id.to_string()))
+        let found = ctx.tabs.iter().find_map(|t| {
+            let same = t.path == entry.key && t.project == entry.project;
+            t.image.as_ref().filter(|_| same).map(|i| (t, Arc::clone(i)))
+        });
+        match found {
+            Some((tab, image)) => Ok(self.slot(&entry, tab, image)),
+            // MP-3: идентификатор называет проект — проекта больше нет в GUI
+            // (закрыт, переименован): не вкладка того же файла в другом.
+            None if entry.project.as_ref().is_some_and(|p| ctx.project_at(p).is_none()) => {
+                Err(NoSuchImage::ProjectChanged(id.to_string()))
+            }
+            None => Err(NoSuchImage::Closed(id.to_string())),
+        }
     }
 
     /// Агент забывает идентификатор; вкладка пользователя остаётся.
@@ -151,47 +169,79 @@ impl Gui {
         ids.remove(n).is_some()
     }
 
-    /// Вкладка файла `key` со слотом — её `imgN` (выданный, если его ещё
-    /// нет) и слот.
-    fn tab_slot(&self, key: &Path, shown: &str) -> Option<(ImageId, Arc<ImageSlot>)> {
-        let ctx = self.link.context();
-        let (tab, image) = ctx
-            .tabs
-            .iter()
-            .find_map(|t| t.image.as_ref().filter(|_| t.path == key).map(|i| (t, Arc::clone(i))))?;
+    /// Вкладка `tab` со слотом — её `imgN` (выданный, если его ещё нет,
+    /// с путём `shown`) и слот.
+    fn slot_of_tab(&self, tab: &TabInfo, shown: &str) -> Option<(ImageId, Arc<ImageSlot>)> {
+        let image = Arc::clone(tab.image.as_ref()?);
         let entry = {
             let mut ids = self.ids();
-            let n = ids.issue(key, || shown.to_owned());
+            let n = ids.issue_in(tab.project.as_deref(), &tab.path, || shown.to_owned());
             ids.get(n).cloned()?
         };
         Some((entry.id.clone(), self.slot(&entry, tab, image)))
     }
 
-    /// Вкладка `gui_id` со слотом — её `imgN` (по пути вкладки) и слот.
-    /// Путь вкладки — не `asked` (копия того же образца) — имя нового
-    /// `imgN` по пути вкладки, не по пути агента.
+    /// Вкладка файла `key` со слотом (MP-3: `project` — только его; `None`
+    /// — любая). Несколько — отказ со списком: один файл открыт вкладками
+    /// двух проектов, и какая нужна, решает агент.
+    fn tab_slot(
+        &self,
+        key: &Path,
+        project: Option<&Path>,
+        shown: &str,
+    ) -> Result<Option<(ImageId, Arc<ImageSlot>)>, OpenFailure> {
+        let ctx = self.link.context();
+        let tabs: Vec<&TabInfo> = ctx
+            .tabs
+            .iter()
+            .filter(|t| t.image.is_some() && t.path == key)
+            .filter(|t| project.is_none_or(|p| t.project.as_deref() == Some(p)))
+            .collect();
+        match tabs.as_slice() {
+            [] => Ok(None),
+            [tab] => Ok(self.slot_of_tab(tab, shown)),
+            many => {
+                let ids: Vec<String> = many
+                    .iter()
+                    .filter_map(|t| self.slot_of_tab(t, &t.path.display().to_string()))
+                    .map(|(id, slot)| format!("{id} ({})", place(slot.gui_project())))
+                    .collect();
+                Err(OpenFailure::Gui(format!(
+                    "{shown} is open in the GUI as {} tabs: {}; pass `project` or use one of \
+                     these ids",
+                    ids.len(),
+                    ids.join(", ")
+                )))
+            }
+        }
+    }
+
+    /// Вкладка `gui_id` со слотом — её `imgN` (по проекту и пути вкладки)
+    /// и слот. Путь вкладки — не `asked` (копия того же образца) — имя
+    /// нового `imgN` по пути вкладки, не по пути агента.
     fn tab_slot_of(
         &self,
         gui_id: u64,
         asked: &Path,
         shown: &str,
     ) -> Option<(ImageId, Arc<ImageSlot>)> {
-        let key = {
-            let ctx = self.link.context();
-            ctx.tabs.iter().find(|t| t.tab.gui_id == gui_id && t.image.is_some())?.path.clone()
-        };
-        if key == asked {
-            self.tab_slot(&key, shown)
+        let ctx = self.link.context();
+        let tab = ctx.tabs.iter().find(|t| t.tab.gui_id == gui_id && t.image.is_some())?;
+        if tab.path == asked {
+            self.slot_of_tab(tab, shown)
         } else {
-            self.tab_slot(&key, &key.display().to_string())
+            self.slot_of_tab(tab, &tab.path.display().to_string())
         }
     }
 
     /// `open`: файл, уже открытый вкладкой, — её слот; иначе GUI открывает
-    /// его новой вкладкой (как drop), с проектом — в проект.
+    /// его новой вкладкой (как drop). MP-3: `project` (путь или имя
+    /// открытого проекта) — вкладка этого проекта; файл в нём не открыт —
+    /// GUI открывает его образец проекта (не образец — отказ).
     pub(in crate::workspace) async fn open(
         &self,
         path: String,
+        project: Option<String>,
     ) -> Result<(ImageId, Arc<ImageSlot>, Option<String>), OpenFailure> {
         let key = {
             let path = path.clone();
@@ -199,7 +249,11 @@ impl Gui {
                 .await
                 .map_err(|e| OpenFailure::Internal(e.to_string()))??
         };
-        if let Some((id, slot)) = self.tab_slot(&key, &path) {
+        let project = match project {
+            None => None,
+            Some(asked) => Some(self.pick_project(asked).await.map_err(OpenFailure::Gui)?),
+        };
+        if let Some((id, slot)) = self.tab_slot(&key, project.as_deref(), &path)? {
             return Ok((id, slot, None));
         }
         // Вкладка этого файла без слота (вкладка проекта ждёт решения об
@@ -212,6 +266,7 @@ impl Gui {
             .tabs
             .iter()
             .filter(|t| t.image.is_none())
+            .filter(|t| project.as_ref().is_none_or(|p| t.project.as_ref() == Some(p)))
             .map(|t| (t.tab, t.path.clone()))
             .collect();
         let tab = if slotless.is_empty() {
@@ -226,7 +281,7 @@ impl Gui {
             .await
             .map_err(|e| OpenFailure::Internal(e.to_string()))?
         };
-        let cmd = AgentCmd::Open { path: key.clone(), shown: path.clone(), tab };
+        let cmd = AgentCmd::Open { path: key.clone(), shown: path.clone(), tab, project };
         let reply = self.link.command(cmd).await.map_err(|e| OpenFailure::Internal(gone(e)))?;
         match reply {
             AgentReply::Opened { gui_id, warning } => {
@@ -271,7 +326,9 @@ impl Gui {
         &self,
         slot: &ImageSlot,
     ) -> Option<Arc<BTreeMap<u64, String>>> {
-        self.link.context().project.as_ref()?;
+        if self.link.context().projects.is_empty() {
+            return None;
+        }
         let SlotBackend::Gui(gui) = &slot.backend else { return Some(Arc::default()) };
         Some(self.link.overlay(gui.tab.gui_id).unwrap_or_default())
     }
@@ -284,13 +341,22 @@ impl Gui {
         make: impl FnOnce(TabRef) -> AgentCmd,
     ) -> Result<bool, ProjectFailure> {
         let ctx = self.link.context();
-        if ctx.project.is_none() {
+        if ctx.projects.is_empty() {
             return Err(ProjectFailure::NoProject);
         }
         let SlotBackend::Gui(gui) = &slot.backend else {
             return Err(ProjectFailure::Internal("a headless slot in the GUI host".to_owned()));
         };
-        let in_project = ctx.tabs.iter().any(|t| t.tab == gui.tab && t.in_project);
+        // MP-3: запись — в проект вкладки, которую агент получил: проекта
+        // больше нет в GUI — `ProjectChanged`, не запись мимо (вкладка той
+        // же эпохи с другим проектом невозможна: id вкладки несёт слот).
+        if let Some(p) = &gui.project
+            && ctx.project_at(p).is_none()
+        {
+            let gone = NoSuchImage::ProjectChanged(gui.id.to_string());
+            return Err(ProjectFailure::Gui(gone.to_string()));
+        }
+        let in_project = ctx.tabs.iter().any(|t| t.tab == gui.tab && t.in_project());
         if !in_project {
             return Err(ProjectFailure::NotInProject { path: slot.path.clone() });
         }
@@ -328,31 +394,6 @@ impl Gui {
         }
     }
 
-    /// `undo_origin` (MCP-1): команда GUI — писатель проекта GUI откатывает
-    /// правки `origin`; без проекта — отказ, как у записи.
-    pub(in crate::workspace) async fn undo_origin(
-        &self,
-        origin: String,
-    ) -> Result<(usize, Vec<String>), ProjectFailure> {
-        if self.link.context().project.is_none() {
-            return Err(ProjectFailure::NoProject);
-        }
-        let reply = self
-            .link
-            .command(AgentCmd::UndoOrigin { origin })
-            .await
-            .map_err(|e| ProjectFailure::Internal(gone(e)))?;
-        match reply {
-            AgentReply::Undone { reverted, skipped } => Ok((reverted, skipped)),
-            AgentReply::Refused(text) => Err(ProjectFailure::Refused(text)),
-            AgentReply::Failed(text) => Err(ProjectFailure::Gui(text)),
-            AgentReply::Gone(TabGone::NoProject) => Err(ProjectFailure::NoProject),
-            other => Err(ProjectFailure::Internal(format!(
-                "unexpected reply of the GUI to undo_origin: {other:?}"
-            ))),
-        }
-    }
-
     /// MCP-2: знания вкладки, как их опубликовал GUI.
     pub(crate) fn knowledge(&self, gui_id: u64) -> Option<Arc<super::super::Knowledge>> {
         self.link.knowledge(gui_id)
@@ -382,7 +423,7 @@ impl Gui {
             .iter()
             .filter(|t| t.image.is_some())
             .map(|t| {
-                let n = ids.issue(&t.path, || t.path.to_string_lossy().into_owned());
+                let n = Self::issue(&mut ids, t);
                 let e = ids.get(n).expect("just issued");
                 (t.tab.gui_id, (e.id.clone(), e.shown.clone()))
             })
@@ -404,40 +445,13 @@ impl ImageSlot {
             SlotBackend::Own(_) => None,
         }
     }
-}
 
-impl Gui {
-    /// `project_open`: только проект, открытый в GUI (спек §6.2).
-    pub(in crate::workspace) fn project_open(
-        &self,
-        path: &Path,
-    ) -> Result<ProjectInfo, ProjectFailure> {
-        self.same_project(path, "open")
-    }
-
-    /// `project_save`: образы уже в проекте GUI — scratch-вкладки в него не
-    /// добавляются (это решение пользователя).
-    pub(in crate::workspace) fn project_save(
-        &self,
-        path: &Path,
-    ) -> Result<ProjectInfo, ProjectFailure> {
-        self.same_project(path, "create or open")
-    }
-
-    fn same_project(&self, path: &Path, verb: &str) -> Result<ProjectInfo, ProjectFailure> {
-        let shown = path.to_string_lossy().into_owned();
-        if vect_project::is_share_or_device(path) {
-            return Err(ProjectFailure::NotAFile { path: shown });
-        }
-        match &self.link.context().project {
-            Some(p) if paths_eq(&p.path, path) => Ok(ProjectInfo { path: shown, images: p.images }),
-            Some(p) => Err(ProjectFailure::Gui(format!(
-                "the GUI has {} open: switch projects in the GUI",
-                p.path.display()
-            ))),
-            None => Err(ProjectFailure::Gui(format!(
-                "the GUI has no project open: {verb} {shown} in the GUI"
-            ))),
+    /// MP-3: проект вкладки GUI слота (`None` — вкладка без проекта или
+    /// слот отдельного сервера).
+    pub(crate) fn gui_project(&self) -> Option<&Path> {
+        match &self.backend {
+            SlotBackend::Gui(g) => g.project.as_deref(),
+            SlotBackend::Own(_) => None,
         }
     }
 }

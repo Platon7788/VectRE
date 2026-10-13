@@ -163,16 +163,19 @@ async fn every_outcome_leaves_exactly_one_record() {
 async fn an_agent_write_records_the_old_and_the_new_value() {
     let link = FakeGuiLink::new();
     let (live, sink) = journaled(Workspace::gui(link.clone()), ClientCapabilities::default()).await;
+    // MP-3: образ GUI-хоста — пара (проект, файл): проект открыт до того,
+    // как агент увидел вкладку (вкладка без проекта и вкладка проекта —
+    // разные образы).
+    let dir = std::env::temp_dir().join(format!("vect-mcp-journal-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let project = dir.join("gui.vectre");
+    link.set_project(Some(vect_mcp::GuiProject { path: project, images: 1, ..Default::default() }));
     link.open_tab(&corpus("calls-x64-O2.exe")).unwrap();
     call(&live, "images", json!({})).await;
     let entry = call(&live, "entry", json!({ "image": "img1" })).await.structured_content.unwrap()
         ["addr"]
         .as_u64()
         .unwrap();
-    let dir = std::env::temp_dir().join(format!("vect-mcp-journal-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let project = dir.join("gui.vectre");
-    link.set_project(Some(vect_mcp::GuiProject { path: project, images: 1, ..Default::default() }));
 
     call(&live, "rename", json!({ "image": "img1", "addr": entry, "name": "first" })).await;
     let r = sink.last();
