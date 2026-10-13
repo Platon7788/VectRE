@@ -59,6 +59,24 @@ pub(crate) enum Code {
     NotSuspended,
     /// v2: модуль записан с раскладкой файла, а не памяти. Пропущен.
     FileLayout,
+    /// RGN-3: сырой регион без разбираемого имени и без ответа — нужны база
+    /// и разрядность. Отказ.
+    RegionNeedsParams,
+    /// RGN-3: файл региона пуст. Отказ.
+    RegionEmpty,
+    /// RGN-3: база + длина за адресным пространством разрядности. Отказ.
+    RegionOutOfSpace,
+    /// RGN-3: разрядность не 32 и не 64. Отказ.
+    RegionBitness,
+    /// RGN-3: длина файла не равна размеру из имени.
+    RegionSize,
+    /// RGN-3: разрядность не названа (ни ответа, ни манифеста рядом, регион
+    /// ниже 4 ГиБ): принято 32.
+    RegionBitsAssumed,
+    /// RGN-3: файл лежит в папке дампа — её можно открыть целиком.
+    RegionInFolder,
+    /// RGN-3: база ответа не та, что в имени файла; ответ сильнее.
+    RegionBaseDiffers,
 }
 
 impl Code {
@@ -90,6 +108,14 @@ impl Code {
             Code::DumpStatus => "RGN0027",
             Code::NotSuspended => "RGN0028",
             Code::FileLayout => "RGN0029",
+            Code::RegionNeedsParams => "RGN0030",
+            Code::RegionEmpty => "RGN0031",
+            Code::RegionOutOfSpace => "RGN0032",
+            Code::RegionBitness => "RGN0033",
+            Code::RegionSize => "RGN0034",
+            Code::RegionBitsAssumed => "RGN0035",
+            Code::RegionInFolder => "RGN0036",
+            Code::RegionBaseDiffers => "RGN0037",
         }
     }
 
@@ -133,6 +159,24 @@ impl Code {
                 "the process was not suspended: regions were taken at different moments"
             }
             Code::FileLayout => "module written in file layout, not memory layout; skipped",
+            Code::RegionNeedsParams => {
+                "a raw memory region needs a base and a bitness: the file name is not                  region_<BASE16>_<SIZE8>_<PROT>.bin and no answer was given"
+            }
+            Code::RegionEmpty => "the region file is empty",
+            Code::RegionOutOfSpace => "base + length runs past the address space of the bitness",
+            Code::RegionBitness => "bitness must be 32 or 64",
+            Code::RegionSize => {
+                "file length differs from the size in its name; bytes past the region are not mapped"
+            }
+            Code::RegionBitsAssumed => {
+                "bitness is not in the file name and no dump manifest lies next to it:                  32 assumed (give --bits 64 / bits: 64 if the process was 64-bit)"
+            }
+            Code::RegionInFolder => {
+                "the region lies in a dump folder: open the folder for the whole process                  (modules, imports, other regions)"
+            }
+            Code::RegionBaseDiffers => {
+                "the base given differs from the base in the file name; the given base wins"
+            }
         }
     }
 }

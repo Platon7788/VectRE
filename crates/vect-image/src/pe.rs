@@ -30,6 +30,15 @@ pub enum ImageError {
     /// `RGN…` (`snapshot.rs`).
     #[error("not a usable dump folder: {0}")]
     NotASnapshot(String),
+    /// Файл сырого региона (RGN-3), который не открыть: фраза с кодом
+    /// `RGN…` (`region.rs`).
+    #[error("not a usable region file: {0}")]
+    NotARegion(String),
+    /// Сырой файл без разбираемого имени `region_…` и без ответа «база и
+    /// разрядность» (RGN-3, `RGN0030`): фраза называет нужные аргументы.
+    /// Хост, который умеет спросить (GUI), спрашивает.
+    #[error("{0}")]
+    RegionNeedsParams(String),
     /// Открытие остановила проба [`Cancel`] (R8: вкладку закрыли, пул
     /// остановлен) — не отказ образа: тот же файл без пробы откроется.
     #[error("opening was cancelled")]
@@ -300,6 +309,11 @@ impl Image {
     pub fn open_path_with(path: &Path, cancel: &Cancel) -> Result<Self, ImageError> {
         // RGN-1: папка дампа регионов — каталог или её манифест.
         if let Some(o) = crate::snapshot::open_path(path, cancel) {
+            let o = o?;
+            return Self::from_dump(o.dump, o.sections, o.modules, o.meta, o.diagnostics, cancel);
+        }
+        // RGN-3: сырой регион — по имени `region_…` или по ответу для пути.
+        if let Some(o) = crate::region::open(path) {
             let o = o?;
             return Self::from_dump(o.dump, o.sections, o.modules, o.meta, o.diagnostics, cancel);
         }
@@ -1068,7 +1082,20 @@ impl Image {
     /// Образ — папка дампа регионов (RGN-1), не minidump.
     #[must_use]
     pub fn is_snapshot(&self) -> bool {
-        matches!(&self.inner, Inner::Dump(d) if d.snapshot().is_some())
+        self.dump_meta.as_ref().is_some_and(|m| m.snapshot.is_some())
+    }
+
+    /// Образ — один файл сырого региона (RGN-3).
+    #[must_use]
+    pub fn is_region(&self) -> bool {
+        self.region().is_some()
+    }
+
+    /// Паспорт сырого региона (RGN-3): файл, база, разрядность, откуда
+    /// они; у прочих образов `None`.
+    #[must_use]
+    pub fn region(&self) -> Option<&crate::RegionInfo> {
+        self.dump_meta.as_ref()?.region.as_deref()
     }
 
     /// Слоты-указатели **в данных** образа по base relocations
