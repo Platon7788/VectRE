@@ -18,7 +18,7 @@
 //!   порог выполнялся (`egui_theme::readable_on`) — оттенок сохраняется.
 
 use egui::Color32;
-use egui_theme::{LogLevel, Rgba8, ThemePalette, mix, readable_on};
+use egui_theme::{LogLevel, Rgba8, SemanticTokens, ThemePalette, mix, readable_on};
 
 /// Порог контраста текста (WCAG 2.x AA).
 pub const TEXT: f32 = 4.5;
@@ -72,7 +72,7 @@ impl Semantic {
     #[must_use]
     pub fn from_palette(p: &ThemePalette) -> Self {
         let panes = [p.ground, p.surface, p.well];
-        let kit = p.derived_semantic();
+        let kit = SemanticTokens::derive(p);
         let special = kit.special;
         let level = |level: LogLevel, message: Rgba8| {
             let (bg, fg) = p.level_tint(level);
