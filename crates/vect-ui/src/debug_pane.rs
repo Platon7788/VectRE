@@ -177,7 +177,10 @@ fn table_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables, total: usize) 
     }
     if cx.section == Section::Handles && !st.attrs_decided {
         let any = cx.meta.handles.iter().any(|h| h.attributes != 0);
-        let _ = st.tables[slot].set_column_hidden(tables::H_ATTRS, !any);
+        // `false` — колонки нет в хранилище состояния: H_ATTRS — колонка
+        // раздела «Дескрипторы», так быть не может.
+        let known = st.tables[slot].set_column_hidden(tables::H_ATTRS, !any);
+        debug_assert!(known, "H_ATTRS is a Handles column");
         st.attrs_decided = true;
     }
     let rows = &st.idx[..total];
