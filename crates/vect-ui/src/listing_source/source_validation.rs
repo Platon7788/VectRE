@@ -149,15 +149,15 @@ fn pending_refresh_keeps_old_results_and_ready_reply_is_one_shot() {
     sync_xrefs(&mut state, &source(&doc, &cache));
     let token = state.xrefs_request().unwrap().clone();
     assert_eq!(state.xrefs_status(), Some(&XrefStatus::Loading));
-    assert_eq!(state.xref_popup.as_ref().unwrap().title, "title");
-    assert_eq!(state.xref_popup.as_ref().unwrap().to[0].label.as_str(), "old");
+    assert_eq!(state.xrefs_popup().unwrap().title, "title");
+    assert_eq!(state.xrefs_popup().unwrap().to[0].label.as_str(), "old");
     sync_xrefs(&mut state, &source(&doc, &cache));
     assert_eq!(state.xrefs_request(), Some(&token), "idle Pending never replaces its token");
     cache.insert(0x1000, Xrefs::default());
     sync_xrefs(&mut state, &source(&doc, &cache));
     assert_eq!(state.xrefs_status(), Some(&XrefStatus::Ready));
     assert!(state.xrefs_request().is_none());
-    assert!(state.xref_popup.as_ref().unwrap().to.is_empty());
+    assert!(state.xrefs_popup().unwrap().to.is_empty());
     sync_xrefs(&mut state, &source(&doc, &cache));
     assert_eq!(state.xrefs_status(), Some(&XrefStatus::Ready));
     assert!(state.xrefs_request().is_none());
@@ -217,7 +217,7 @@ fn ready_idle_never_clones_again_and_version_drift_cannot_publish_mixed_reply() 
     src.version.set(7);
     sync_xrefs(&mut state, &src);
     assert_eq!(src.calls.get(), 4);
-    assert_eq!(state.xref_popup.as_ref().unwrap().to[0].addr, 7);
+    assert_eq!(state.xrefs_popup().unwrap().to[0].addr, 7);
     let drifting = ReplySource {
         version: std::cell::Cell::new(9),
         calls: std::cell::Cell::new(0),
@@ -226,7 +226,7 @@ fn ready_idle_never_clones_again_and_version_drift_cannot_publish_mixed_reply() 
     sync_xrefs(&mut state, &drifting);
     assert_eq!(drifting.calls.get(), 1, "do not call second hook after a drift");
     assert_eq!(state.xrefs_status(), Some(&XrefStatus::Stale));
-    assert_eq!(state.xref_popup.as_ref().unwrap().to[0].addr, 7, "old complete result survives");
+    assert_eq!(state.xrefs_popup().unwrap().to[0].addr, 7, "old complete result survives");
     assert!(state.xrefs_request().is_none());
 }
 
@@ -312,7 +312,8 @@ fn adapter_restricts_unsupported_labels_but_preserves_function_refs_and_navigati
     let rig = egui_test_rig::Rig::new([800.0, 600.0]);
     let id = egui::Id::new("rename-policy");
     let mut state = ListingState::new();
-    let cfg = egui_listing::ListingConfig::default();
+    // ADOPT-3: правка у крейта — opt-in, как в нашем конфиге листинга.
+    let cfg = egui_listing::ListingConfig { editable: true, ..Default::default() };
     rig.frame(vec![], |ui| {
         egui_listing::listing(
             ui,
@@ -337,7 +338,7 @@ fn adapter_restricts_unsupported_labels_but_preserves_function_refs_and_navigati
             &mut state,
         );
     });
-    assert!(state.editing.is_none());
+    assert!(state.edit_context().is_none());
     state.scroll_to_line(0);
     rig.ctx().memory_mut(|memory| memory.request_focus(id));
     rig.frame(egui_test_rig::ev::key(egui::Key::N, egui::Modifiers::NONE), |ui| {
@@ -351,5 +352,5 @@ fn adapter_restricts_unsupported_labels_but_preserves_function_refs_and_navigati
             &mut state,
         );
     });
-    assert_eq!(state.editing.as_ref().unwrap().symbol, Some(SymbolId(0x1000)));
+    assert_eq!(state.edit_context().unwrap().symbol, Some(SymbolId(0x1000)));
 }

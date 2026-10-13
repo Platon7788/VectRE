@@ -42,7 +42,8 @@ pub(crate) fn show_confirm(
         ),
     };
     let mut open = true;
-    let out = egui_modal::Modal::decision("vect_hub_confirm")
+    let out = egui_modal::Modal::new("vect_hub_confirm")
+        .close_button(true)
         .theme(crate::theme::modal_theme())
         .title(title)
         .icon(egui_modal::ModalIcon::Warning)
@@ -54,7 +55,6 @@ pub(crate) fn show_confirm(
             }
             ui.add_space(8.0);
             m.footer(
-                ui,
                 |ui, s| {
                     let _ = s
                         .button(ui, t(Key::ConfirmCancel), egui_modal::ButtonKind::Default)
@@ -65,7 +65,7 @@ pub(crate) fn show_confirm(
                 },
             );
         });
-    if out.clicked_primary {
+    if out.action == Some(egui_modal::ModalAction::Primary) {
         state.confirm = None;
         return Some(match confirm {
             Confirm::Apply { focus, .. } => ConfirmOutcome::Apply(focus),

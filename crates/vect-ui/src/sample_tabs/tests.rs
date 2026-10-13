@@ -131,8 +131,8 @@ fn strip_config_is_compact_with_the_vectre_behaviour() {
     assert_eq!(c.skew_px, compact.skew_px);
     assert_eq!(c.overlap_px, compact.overlap_px);
     assert_eq!(c.title_font, compact.title_font);
-    assert_eq!(c.show_active_underline, compact.show_active_underline);
-    assert!(c.defer_close && !c.confirm_close);
+    assert!(c.defer_close);
+    assert!(c.drag_reorder, "tabs are reorderable (the crate default is off since ADOPT-3)");
     assert!(!c.close_on_hover_only, "cross on every tab");
     assert!(c.middle_click_close, "middle click → CloseRequested → our confirm");
     assert!(!c.pulse_status, "no 30 Hz repaint for the autoanalysis dot");

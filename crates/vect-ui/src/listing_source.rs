@@ -24,20 +24,17 @@ use crate::view::FunctionRow;
 /// токен после смены версии, а не только событие от клавиши X.
 pub(crate) fn sync_xrefs(state: &mut egui_listing::ListingState, source: &dyn ListingSource) {
     use egui_listing::{XrefAvailability, XrefReply, XrefStatus};
-    let Some(addr) = state.xref_popup.as_ref().map(|popup| popup.addr) else { return };
+    let Some(addr) = state.xrefs_popup().map(|popup| popup.addr) else { return };
     let version = source.version();
     state.invalidate_xrefs(version);
     let availability = source.xrefs_availability(addr);
-    if availability == XrefAvailability::Legacy
-        || (availability == XrefAvailability::Ready
-            && state.xrefs_status() == Some(&XrefStatus::Ready))
-    {
+    if availability == XrefAvailability::Ready && state.xrefs_status() == Some(&XrefStatus::Ready) {
         return;
     }
     let token = match state.xrefs_request() {
         Some(token) => token.clone(),
         None => {
-            // Ошибка ждёт явного Retry; Stale/legacy восстанавливают Loading,
+            // Ошибка ждёт явного Retry; Stale восстанавливает Loading,
             // сохраняя прежние секции и scroll-id панели.
             if availability == XrefAvailability::Pending
                 && matches!(state.xrefs_status(), Some(XrefStatus::Error(_)))

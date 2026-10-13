@@ -193,7 +193,7 @@ fn open_popup_paints_renamed_worker_reply_on_idle_frames() {
     assert!(!after.text_hits().iter().any(|hit| hit.text.contains("old_label")));
     let state = &app.tables[&1].listing;
     assert_eq!(state.xrefs_status(), Some(&XrefStatus::Ready));
-    assert!(state.xref_popup.as_ref().unwrap().from.is_empty());
+    assert!(state.xrefs_popup().unwrap().from.is_empty());
 }
 
 /// Факты образа инвалидируют ресурс без переименования: старый отказ
@@ -350,7 +350,7 @@ fn image_facts_late_xrefs_success_keeps_new_request_and_cache_empty() {
     assert!(!app.xrefs_requested.contains_key(&(1, addr)));
     for state in [&app.tables[&1].listing, &app.tables[&1].c_pane.state] {
         assert_eq!(state.xrefs_status(), Some(&XrefStatus::Ready));
-        assert_eq!(state.xref_popup.as_ref().unwrap().to[0].label.as_str(), "fresh cohort");
+        assert_eq!(state.xrefs_popup().unwrap().to[0].label.as_str(), "fresh cohort");
     }
 }
 

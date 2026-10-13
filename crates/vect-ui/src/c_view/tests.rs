@@ -204,7 +204,7 @@ fn changing_c_function_while_loading_resets_state_and_returns_actual_editor_draf
         names: crate::listing_source::NameTips::default(),
     };
     assert!(pane.state.begin_edit(&source, &config(64), 1, EditableRole::Comment, None));
-    pane.state.editing.as_mut().unwrap().buffer = "  draft 界😀 e\u{301}  ".into();
+    *pane.state.edit_buffer_mut().unwrap() = "  draft 界😀 e\u{301}  ".into();
     pane.state.font_size = Some(17.0);
     pane.state.hide_addr = false;
     pane.state.selection.replace_ranges(std::iter::once(1..3));
@@ -213,9 +213,9 @@ fn changing_c_function_while_loading_resets_state_and_returns_actual_editor_draf
     let interrupted = events.unwrap().edit_interrupted.unwrap();
     assert_eq!(interrupted.reason, egui_listing::EditInterruptionReason::IdentityChanged);
     assert_eq!(interrupted.draft.buffer, "  draft 界😀 e\u{301}  ");
-    assert!(pane.state.editing.is_none());
+    assert!(pane.state.edit_context().is_none());
     assert!(pane.state.selection.is_empty());
-    assert!(pane.state.char_sel.is_none() && pane.state.xref_popup.is_none());
+    assert!(pane.state.char_selection().is_none() && pane.state.xrefs_popup().is_none());
     assert_eq!(pane.state.font_size, Some(17.0));
     assert!(!pane.state.hide_addr && pane.state.hide_bytes);
     assert!(pane.model.key.is_none(), "старый документ не рисуется во время Loading");

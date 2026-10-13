@@ -14,7 +14,7 @@ impl App {
                 if matches!(state.xrefs_status(), Some(egui_listing::XrefStatus::Error(_))) {
                     continue;
                 }
-                if let Some(popup) = &state.xref_popup {
+                if let Some(popup) = state.xrefs_popup() {
                     addresses.push((image_id, popup.addr));
                 }
             }

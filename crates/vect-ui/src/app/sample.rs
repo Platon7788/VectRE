@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use egui::{RichText, Ui};
-use egui_modal::{ButtonKind, Modal, ModalIcon};
+use egui_modal::{ButtonKind, Modal, ModalAction, ModalIcon};
 use vect_project::ImageKind;
 
 use super::{App, SAMPLE_OFFER_WIDTH, format_bytes, truncate_middle};
@@ -78,7 +78,8 @@ impl App {
             None => "—".into(),
         };
 
-        let out = Modal::decision("vect_sample_offer_v1")
+        let out = Modal::new("vect_sample_offer_v1")
+            .close_button(true)
             .theme(crate::theme::modal_theme())
             .title(locale.t(Key::SampleOfferTitle))
             .icon(ModalIcon::Info)
@@ -178,7 +179,6 @@ impl App {
                 ui.label(RichText::new(locale.t(Key::SampleOfferBody)).size(12.0).color(ink_dim()));
                 ui.add_space(4.0);
                 m.footer(
-                    ui,
                     |ui, s| {
                         let _ = s
                             .button(ui, locale.t(Key::SampleOfferLater), ButtonKind::Default)
@@ -192,7 +192,7 @@ impl App {
                 );
             });
 
-        if out.clicked_primary {
+        if out.action == Some(ModalAction::Primary) {
             self.dismiss_sample_offer(true);
         } else if !open {
             self.dismiss_sample_offer(false);

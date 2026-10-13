@@ -47,6 +47,9 @@ pub fn cfg_config() -> GraphConfig {
     // ждут zoom).
     let mut input = InputConfig::preset(InputPreset::Disassembler);
     input.wheel_zooms = true;
+    // ADOPT-3: перетаскивание узлов у крейта — opt-in; узлы CFG двигаются,
+    // как и прежде.
+    input.node_drag = true;
     GraphConfig {
         input,
         edge_labels: true,
@@ -82,6 +85,8 @@ pub fn xref_config() -> GraphConfig {
     // на маленьких графах убирает ощущение «плавающих в пустоте» узлов.
     let mut input = InputConfig::preset(InputPreset::Editor);
     input.snap_to_grid = Some(8.0);
+    // ADOPT-3: узлы потока двигаются, как и прежде (у крейта — opt-in).
+    input.node_drag = true;
     let mut minimap = base.minimap;
     minimap.show = false; // demo.rs:419 — на flow миникарта дублирует холст
     GraphConfig {
