@@ -89,7 +89,11 @@ fn first_function(app: &App, id: u64) -> (u64, u64) {
     (row.rva, row.addr)
 }
 
-fn on_disk(project: &Path) -> (Vec<((u64, u64), String)>, Vec<((u64, u64), String)>) {
+/// Аннотации файла: `((запись, rva), текст)` по порядку.
+type Rows = Vec<((u64, u64), String)>;
+
+/// Имена и комментарии `.vectre` на диске.
+fn on_disk(project: &Path) -> (Rows, Rows) {
     let p = vect_project::open_patiently(project, true, HANG).expect("read the project");
     (
         p.names().expect("names").into_iter().collect(),
