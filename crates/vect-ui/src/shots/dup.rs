@@ -53,9 +53,12 @@ impl Stage {
         self.wait("the loose tab opens", |app| app.shots_tab_count() == 3)?;
         self.app.shots_clear_toasts();
         self.app.shots_open_sample(calls);
-        if self.app.shots_open_modal() != Some("confirm") {
-            bail!("no question for a sample open without a project");
-        }
+        // Список образцов проекта у хаба мог устареть (перечитывание проекта
+        // забывает его): тогда выбор ждёт ответа писателя (UI-X-1), и вопрос
+        // приходит кадрами позже, а не сразу.
+        self.wait("the question for a sample open without a project", |app| {
+            app.shots_open_modal() == Some("confirm")
+        })?;
         self.settle(vec![])
     }
 }
