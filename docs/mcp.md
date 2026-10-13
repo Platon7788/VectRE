@@ -823,6 +823,7 @@ claude mcp add --transport http --scope user vectre-gui http://127.0.0.1:7392/mc
 | `rename` / `set_comment` / `make_function` | запись через GUI (путь пользователя): видна в Функциях, листинге, C сразу; ответ — после записи в `.vectre`; «Пауза записей агента» — ответ с isError `agent writes are paused in the GUI` | транзакция `.vectre` |
 | `project_open` / `project_save` | только путь проекта, открытого в GUI; другой — `the GUI has <path> open: switch projects in the GUI`; scratch-вкладки в проект не добавляются | любой `.vectre` |
 | `project_close` | отказ `the project belongs to the GUI: close it in the GUI` | забыть проект |
+| несколько проектов в GUI (MP-1) | GUI держит открытыми несколько проектов сразу: `images` — вкладки всех; запись агента идёт в проект **своей вкладки**; «проект GUI» (`projects`, `server_info`, `project_open` / `project_save`) — активный: проект текущей вкладки, иначе открытый последним; `undo_origin` при двух и более открытых — isError `several projects are open in the VectRE GUI …` (откат — по одному проекту). Адрес проекта у агента и вкладка на (проект, образец) — MP-3 | один проект |
 | `patch` / `patches` | нет в `tools/list` | есть |
 | `gui_*` | есть (ниже) | нет в `tools/list` |
 | вкладку закрыли в GUI | `no such image: Engine.dll (closed in the GUI)` с путём; открыли снова — тот же идентификатор | — |
