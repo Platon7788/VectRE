@@ -9,6 +9,12 @@ publish.workspace      = true
 
 [dependencies]
 rdex.workspace          = true
+# RGN-1: память папки дампа — своя реализация `MemoryTrait` (ошибки движка).
+remu64.workspace        = true
+# RGN-1: манифесты папки дампа (JSON) и ключ папки (SHA-256 файлов).
+serde.workspace         = true
+serde_json.workspace    = true
+sha2.workspace          = true
 self_cell.workspace     = true
 thiserror.workspace     = true
 vect-analysis.workspace = true
@@ -17,8 +23,6 @@ vect-vir-interp.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-# `rdex_parity`: SHA-256 отпечаток полей образа (эталон интеграции rdex).
-sha2.workspace = true
 # Сквозной тест собирает `.text` руками и прогоняет его через анализ. Это тот
 # единственный крейт, что уже видит и `vect-image`, и `vect-analysis`
 # (последний уже в [dependencies]).

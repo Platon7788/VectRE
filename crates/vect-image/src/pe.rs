@@ -11,6 +11,9 @@ use crate::cancel::{Cancel, Cancelled};
 use crate::directories::{self, ExportedSymbol, FunctionBounds};
 use crate::minidump::{self, DumpImage};
 use crate::module_index::ModuleIndex;
+use crate::section_table::{
+    self, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE, disjoint as disjoint_spans,
+};
 use crate::seeds::{self, SeedEntry};
 
 /// Почему открытие образа может не состояться.
@@ -23,6 +26,10 @@ pub enum ImageError {
     NotAPe(String),
     #[error("not a usable minidump: {0}")]
     NotAMinidump(String),
+    /// Папка дампа регионов (RGN-1), которую не открыть: фраза с кодом
+    /// `RGN…` (`snapshot.rs`).
+    #[error("not a usable dump folder: {0}")]
+    NotASnapshot(String),
     /// Открытие остановила проба [`Cancel`] (R8: вкладку закрыли, пул
     /// остановлен) — не отказ образа: тот же файл без пробы откроется.
     #[error("opening was cancelled")]
@@ -79,7 +86,7 @@ fn gap_is_readable(kind: GapKind) -> bool {
 
 pub(crate) enum Inner {
     Pe(Box<PeImage>),
-    Dump(DumpImage),
+    Dump(Box<DumpImage>),
 }
 
 /// Статический read-only вид образа.
@@ -128,9 +135,6 @@ pub struct Image {
 /// Что читается по модулям дампа: экспорты, `.pdata`, импорты, диагностика.
 type DumpDirectories =
     (Vec<ExportedSymbol>, Vec<FunctionBounds>, Vec<crate::imports::Import>, Vec<String>);
-
-const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 /// Самый большой PE-файл, который [`Image::open_path`] читает в память:
 /// дважды `rdex::limits::MAX_IMAGE_SIZE` (1 GiB) — образ больше этого rdex
@@ -235,49 +239,15 @@ fn in_ranges(ranges: &[(u64, u64)], addr: u64) -> bool {
 type SectionSpan = (u64, u64, bool);
 
 /// Секции модуля дампа с базой `base` по его таблице секций в захваченной
-/// памяти: `(начало, конец, исполняемая)`. Заголовки проверяет rdex
-/// (`mapped_headers`); таблица — `SizeOfOptionalHeader` байт за
-/// опциональным заголовком, по 40 байт на секцию. `None` — заголовков нет
-/// или таблица не захвачена.
-fn module_section_spans(image: &Image, d: &DumpImage, base: u64) -> Option<Vec<SectionSpan>> {
-    let h = rdex::facts::mapped_headers(d.memory(), base).ok()?;
-    let opt = base.checked_add(u64::from(h.optional_header_rva))?;
-    let opt_size = image.bytes_at(opt.checked_sub(4)?, 2)?;
-    let opt_size = u64::from(u16::from_le_bytes([opt_size[0], opt_size[1]]));
-    let n = usize::from(h.section_count);
-    let table = image.bytes_at(opt.checked_add(opt_size)?, n.checked_mul(40)?)?;
-    let rd = |e: &[u8], i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
-    let spans: Vec<SectionSpan> = table
-        .as_chunks::<40>()
-        .0
-        .iter()
-        .filter_map(|e| {
-            let size = rd(e, 8).max(rd(e, 16));
-            let start = base.checked_add(u64::from(rd(e, 12)))?;
-            let end = start.checked_add(u64::from(size).next_multiple_of(0x1000))?;
-            (size != 0).then_some((start, end, rd(e, 36) & IMAGE_SCN_MEM_EXECUTE != 0))
-        })
+/// памяти (`section_table::sections`), непересекающимися кусками:
+/// `(начало, конец, исполняемая)`. `None` — заголовков нет или таблица не
+/// захвачена.
+fn module_section_spans(d: &DumpImage, base: u64) -> Option<Vec<SectionSpan>> {
+    let spans = section_table::sections(d.memory(), base)?
+        .into_iter()
+        .map(|s| (s.start, s.end, s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0))
         .collect();
     Some(disjoint_spans(spans))
-}
-
-/// Секции модуля как непересекающиеся куски по возрастанию начала: каждый
-/// адрес — за первой (по `(начало, конец, исполняемая)`) секцией, которая
-/// его содержит, как отвечал прежний линейный `find`. Таблица из файла:
-/// у враждебной секции пересекаются и вкладываются, а `NumberOfSections` —
-/// до 65535, и поиск по кускам — двоичный (RV-B, находка 12).
-fn disjoint_spans(mut spans: Vec<SectionSpan>) -> Vec<SectionSpan> {
-    spans.sort_unstable();
-    let mut out: Vec<SectionSpan> = Vec::with_capacity(spans.len());
-    let mut floor = 0u64;
-    for (start, end, exec) in spans {
-        let start = start.max(floor);
-        if start < end {
-            out.push((start, end, exec));
-            floor = end;
-        }
-    }
-    out
 }
 
 /// Кусок `[at, …)` региона `s` модуля с концом `module_end` по его
@@ -328,6 +298,11 @@ impl Image {
     /// [`ImageError::Cancelled`], образа нет. Без пробы — то же, что
     /// `open_path`, байт в байт (`rdex_parity`).
     pub fn open_path_with(path: &Path, cancel: &Cancel) -> Result<Self, ImageError> {
+        // RGN-1: папка дампа регионов — каталог или её манифест.
+        if let Some(o) = crate::snapshot::open_path(path, cancel) {
+            let o = o?;
+            return Self::from_dump(o.dump, o.sections, o.modules, o.meta, o.diagnostics, cancel);
+        }
         let mut magic = [0u8; 4];
         let sniff = std::fs::File::open(path).and_then(|mut f| {
             use std::io::Read as _;
@@ -375,9 +350,22 @@ impl Image {
 
     fn open_minidump_path(path: &Path, cancel: &Cancel) -> Result<Self, ImageError> {
         let (dump, sections, modules, meta) = minidump::open_path(path, cancel)?;
+        Self::from_dump(dump, sections, modules, meta, Vec::new(), cancel)
+    }
+
+    /// Образ дампа из его частей — минидамп или папка дампа (RGN-1);
+    /// `found` — находки открытия, первыми в диагностике образа.
+    fn from_dump(
+        dump: DumpImage,
+        sections: Vec<Section>,
+        modules: Vec<Module>,
+        meta: minidump::DumpMeta,
+        mut found: Vec<String>,
+        cancel: &Cancel,
+    ) -> Result<Self, ImageError> {
         let read_only = merged_ranges(dump.read_only.clone());
         let mut image = Self {
-            inner: Inner::Dump(dump),
+            inner: Inner::Dump(Box::new(dump)),
             exec: exec_ranges(&sections),
             read_only,
             sections,
@@ -394,7 +382,9 @@ impl Image {
             dump_meta: Some(meta),
             pe_directories: None,
         };
-        let (exports, bounds, imports, mut diagnostics) = image.dump_directories(cancel)?;
+        let (exports, bounds, imports, more) = image.dump_directories(cancel)?;
+        let mut diagnostics = std::mem::take(&mut found);
+        diagnostics.extend(more);
         if let Some(meta) = &image.dump_meta {
             diagnostics.extend(minidump::headerless_lines(&meta.headerless_modules));
         }
@@ -740,7 +730,7 @@ impl Image {
             .iter()
             .filter(|m| m.size > 0)
             .filter_map(|m| {
-                let spans = module_section_spans(self, d, m.base)?;
+                let spans = module_section_spans(d, m.base)?;
                 Some((m.base, m.base.saturating_add(m.size), spans))
             })
             .collect();
@@ -826,7 +816,27 @@ impl Image {
                     Err(_) => None,
                 }
             }
-            Inner::Dump(d) => d.bytes_at(addr, len).map(Cow::Borrowed),
+            Inner::Dump(d) => d.bytes_cow(addr, len),
+        }
+    }
+
+    /// Одолжит ли [`Self::bytes_lent`] эти байты — без их чтения: у папки
+    /// дампа (RGN-1) байты читаются окнами по требованию, и проверка
+    /// «одолжишь?» при нарезке страниц кода (`vect_db::PageMap`) не должна
+    /// читать весь код всех модулей при открытии.
+    pub fn can_lend(&self, addr: u64, len: usize) -> bool {
+        match &self.inner {
+            Inner::Dump(d) if d.snapshot().is_some() => d.can_lend(addr, len),
+            _ => self.bytes_lent(addr, len).is_some(),
+        }
+    }
+
+    /// Сколько байт папки дампа прочитано в память (RGN-1, замер); у PE и
+    /// минидампа — `None`.
+    pub fn snapshot_bytes_read(&self) -> Option<u64> {
+        match &self.inner {
+            Inner::Dump(d) => d.snapshot().map(|m| m.bytes_read()),
+            Inner::Pe(_) => None,
         }
     }
 
@@ -913,7 +923,7 @@ impl Image {
                 }
                 done
             }
-            Inner::Dump(d) => d.bytes_from(addr).map_or(0, |run| (run.len() as u64).min(max)),
+            Inner::Dump(d) => d.readable_len(addr, max),
         }
     }
 
@@ -981,11 +991,21 @@ impl Image {
                         }
                     };
                     let take = run.len().min(usize::try_from(end - at).unwrap_or(usize::MAX));
-                    out.push(ByteStretch {
-                        addr: at,
-                        bytes: Cow::Borrowed(&run[..take]),
-                        zero_after: 0,
-                    });
+                    // Папка дампа (RGN-1) отдаёт байты окнами: окна встык —
+                    // один отрезок, как куски PE встык.
+                    match out.last_mut() {
+                        Some(last)
+                            if d.snapshot().is_some()
+                                && last.addr + last.bytes.len() as u64 == at =>
+                        {
+                            last.bytes.to_mut().extend_from_slice(&run[..take]);
+                        }
+                        _ => out.push(ByteStretch {
+                            addr: at,
+                            bytes: Cow::Borrowed(&run[..take]),
+                            zero_after: 0,
+                        }),
+                    }
                     at = at.saturating_add(take as u64);
                 }
             }

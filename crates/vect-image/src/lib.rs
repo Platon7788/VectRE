@@ -121,7 +121,9 @@ mod minidump;
 mod module_index;
 mod pe;
 mod relocs;
+mod section_table;
 mod seeds;
+mod snapshot;
 #[doc(hidden)]
 pub mod test_input;
 
@@ -139,3 +141,7 @@ pub use pe::{ByteStretch, Image, ImageError, Module, Section};
 pub use rdex::facts::PdbInfo;
 pub use relocs::PointerRelocations;
 pub use seeds::{SeedEntry, SeedKind};
+pub use snapshot::{
+    MANIFEST_NAME, SkippedModule, SnapshotInfo, SnapshotModule, SnapshotRegion, snapshot_folder,
+    snapshot_identity,
+};

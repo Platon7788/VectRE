@@ -61,7 +61,11 @@ impl Image {
         cancel: &Cancel,
     ) -> Result<Option<Result<ModuleSet, String>>, Cancelled> {
         let Inner::Dump(dump) = &self.inner else { return Ok(None) };
-        let loader = dump.loader().expect("an opened dump keeps its loader (minidump::open_path)");
+        let Some(loader) = dump.loader() else {
+            // RGN-1: у папки дампа нет загрузчика минидампа — модули идут
+            // дверью по памяти.
+            return Ok(Some(Err(crate::heaps::FOLDER_MODULE_SET.to_owned())));
+        };
         match loader.module_set_with(&cancel.read_options()) {
             Ok(set) => Ok(Some(Ok(set))),
             Err(e) if is_cancelled(&e) => Err(Cancelled),
@@ -104,10 +108,9 @@ impl Image {
                 if self.module_at(module_base).is_none_or(|m| m.base != module_base) {
                     return Ok(None);
                 }
-                if let Some(module) = set.and_then(|s| s.by_base(module_base)) {
-                    let loader = dump
-                        .loader()
-                        .expect("an opened dump keeps its loader (minidump::open_path)");
+                if let Some((module, loader)) =
+                    set.and_then(|s| s.by_base(module_base)).zip(dump.loader())
+                {
                     let map = data_map_of_dump_module(loader, module, None, &options)?;
                     return Ok(Some((map, DataMapDoor::DumpModule)));
                 }
