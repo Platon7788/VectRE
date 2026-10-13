@@ -211,6 +211,13 @@ fn pe_and_minidump_files_are_not_raw_regions() {
     let mdmp = write(&d, "a.dmp", b"MDMP....");
     assert_eq!(raw_region(&pe), RawRegion::NotRaw);
     assert_eq!(raw_region(&mdmp), RawRegion::NotRaw);
+    // Не `.bin` без ответа — не повод спрашивать базу; с ответом — регион.
+    let text = write(&d, "notes.txt", b"hello");
+    assert_eq!(raw_region(&text), RawRegion::NotRaw);
+    assert_eq!(raw_region(&d.join("missing.bin")), RawRegion::NotRaw);
+    remember_region(&text, RegionParams { base: 0x1000, bits: 32, code: false });
+    assert!(matches!(raw_region(&text), RawRegion::Region(_)));
+    forget_region(&text);
     // `MZ` в начале региона с именем — PE в раскладке памяти, всё равно регион.
     let named = write(&d, "region_0000000000400000_00000008_R.bin", b"MZ\x90\0rest");
     assert!(matches!(raw_region(&named), RawRegion::Region(_)));

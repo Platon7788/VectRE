@@ -127,7 +127,8 @@ pub struct RegionInfo {
 /// (`vect_project::prepare_image`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RawRegion {
-    /// PE, минидамп или папка дампа — не сырой регион.
+    /// PE, минидамп, папка дампа, файл, которого нет, или не `.bin` без
+    /// ответа — не сырой регион.
     NotRaw,
     /// Сырой регион с известными параметрами.
     Region(RegionSpec),
@@ -184,23 +185,26 @@ pub fn region_answer(path: &Path) -> Option<RegionParams> {
     ANSWERS.lock().unwrap_or_else(PoisonError::into_inner).as_ref()?.get(&key).copied()
 }
 
-/// Что за файл по пути: папка дампа и минидамп — [`RawRegion::NotRaw`];
-/// ответ для пути — регион с ответом; имя `region_…` — регион по имени
-/// (даже с `MZ` в начале: это PE в раскладке памяти, а не файл PE); PE —
-/// `NotRaw`; прочее — [`RawRegion::NeedsAnswer`]. Файл не читается дальше
-/// первых четырёх байт.
+/// Что за файл по пути: папка дампа, минидамп и файл, который не
+/// открывается, — [`RawRegion::NotRaw`]; ответ для пути — регион с ответом
+/// (любой файл: ответ — явная воля); имя `region_…` — регион по имени (даже
+/// с `MZ` в начале: это PE в раскладке памяти, а не файл PE); PE — `NotRaw`;
+/// прочий файл `.bin` — [`RawRegion::NeedsAnswer`]; прочий файл другого
+/// расширения — `NotRaw` (текст или архив, брошенный в окно, — не повод
+/// спрашивать базу). Файл не читается дальше первых четырёх байт.
 #[must_use]
 pub fn raw_region(path: &Path) -> RawRegion {
     if path.is_dir() || crate::snapshot_folder(path).is_some() {
         return RawRegion::NotRaw;
     }
     let mut magic = [0u8; 4];
-    let n = std::fs::File::open(path)
-        .and_then(|mut f| {
-            use std::io::Read as _;
-            f.read(&mut magic)
-        })
-        .unwrap_or(0);
+    let read = std::fs::File::open(path).and_then(|mut f| {
+        use std::io::Read as _;
+        f.read(&mut magic)
+    });
+    let Ok(n) = read else {
+        return RawRegion::NotRaw;
+    };
     if n == 4 && &magic == b"MDMP" {
         return RawRegion::NotRaw;
     }
@@ -226,7 +230,8 @@ pub fn raw_region(path: &Path) -> RawRegion {
     if n >= 2 && magic.starts_with(b"MZ") {
         return RawRegion::NotRaw;
     }
-    RawRegion::NeedsAnswer
+    let bin = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("bin"));
+    if bin { RawRegion::NeedsAnswer } else { RawRegion::NotRaw }
 }
 
 /// Разрядность региона по имени: из `dump_manifest.json` рядом, иначе 64,

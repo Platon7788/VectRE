@@ -49,6 +49,7 @@ impl App {
             ImageKind::Pe => "PE",
             ImageKind::Minidump => "MDMP",
             ImageKind::Snapshot => "SNAP",
+            ImageKind::Region => "RGN",
         };
         let bits = if p.bits == 0 { "?".into() } else { format!("x{}", p.bits) };
         let entry = p.entry.map(|e| format!("{e:#x}")).unwrap_or_else(|| "—".into());

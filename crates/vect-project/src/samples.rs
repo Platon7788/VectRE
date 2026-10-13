@@ -170,3 +170,46 @@ impl Project {
         })
     }
 }
+
+/// RGN-3: где лежит ответ «база и разрядность» для сырого региона без
+/// имени `region_…` — по sha256 его байтов (ответ знают до базы, а ключ
+/// хранилища образца без базы не посчитать):
+/// `<samples_dir>/regions/<sha256>.txt`, текст — `RegionParams::to_text`.
+/// Один на все хосты, как хранилища образцов.
+#[must_use]
+pub fn region_answer_path(samples_dir: &Path, file_sha256: &[u8; 32]) -> PathBuf {
+    samples_dir.join("regions").join(format!("{}.txt", hex(file_sha256)))
+}
+
+/// Запомненный ответ для байтов `file_sha256`; нет файла или он не той
+/// формы — `None` (спросить снова).
+#[must_use]
+pub fn load_region_answer(
+    samples_dir: &Path,
+    file_sha256: &[u8; 32],
+) -> Option<vect_image::RegionParams> {
+    let text = std::fs::read_to_string(region_answer_path(samples_dir, file_sha256)).ok()?;
+    vect_image::RegionParams::parse_text(&text)
+}
+
+/// Записать ответ для байтов `file_sha256` (заменяет прежний): временный
+/// файл рядом и переименование — читатель видит старый ответ или новый,
+/// не половину.
+///
+/// # Errors
+/// Ввод-вывод.
+pub fn save_region_answer(
+    samples_dir: &Path,
+    file_sha256: &[u8; 32],
+    params: vect_image::RegionParams,
+) -> std::io::Result<()> {
+    let path = region_answer_path(samples_dir, file_sha256);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, params.to_text())?;
+    std::fs::rename(&tmp, &path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
