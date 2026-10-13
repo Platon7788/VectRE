@@ -376,17 +376,24 @@ impl Profiling {
         let mem = capture.mem();
         let totals = mem.totals();
         let s = live.stats();
+        // ADOPT-1: предел истории памяти (`Capture::mem_max_events`, 6 млн
+        // по умолчанию) — сколько событий держит история, срезала ли она
+        // начало и сколько записей памяти проредил бэклог.
         format!(
             "{} zones, {} allocations / {} frees recorded, {} live blocks / {} bytes in the \
-             memory record, dropped events {} (producer) / {} backlog blocks; ingest {} MB in \
+             memory record, {} memory events held (history cut: {}), dropped events {} \
+             (producer) / {} backlog blocks / {} memory events thinned; ingest {} MB in \
              {:.0} ms, {} publishes (last {:.1} ms)",
             capture.zone_count(),
             totals.allocs,
             totals.frees,
             mem.live_count(),
             mem.live_bytes(),
+            mem.events().len(),
+            capture.mem_retention_cut().is_some(),
             profiler.recorder_stats().dropped_events,
             s.backlog_dropped_blocks,
+            s.backlog_thinned_events,
             s.bytes >> 20,
             s.ingest_ns as f64 / 1e6,
             s.publishes,

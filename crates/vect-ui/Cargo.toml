@@ -34,6 +34,8 @@ egui-window.workspace = true
 # Блокирующие диалоги («Проект», «Образ открыт», подтверждения): карточка с
 # подложкой, Enter — primary, Esc — cancel.
 egui-modal.workspace = true
+# Уведомления (`toast.rs`, ADOPT-1): очередь, группировка «×N», кнопки.
+egui-toast.workspace = true
 # Полоса вкладок образцов: drag-reorder, overflow-выпадашка, дифференцированный
 # статус (бейдж/точка) фонового автоанализа, `defer_close` — внешнее
 # подтверждение перед удалением (у нас `ConfirmKind::CloseTabDirty`).

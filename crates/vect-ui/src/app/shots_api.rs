@@ -220,7 +220,7 @@ impl App {
 
     /// Сколько тостов на экране.
     pub(crate) fn shots_toast_count(&self) -> usize {
-        self.toasts.texts().len()
+        self.toasts.queued()
     }
 
     /// Сколько вкладок образцов.

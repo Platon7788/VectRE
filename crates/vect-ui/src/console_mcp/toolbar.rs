@@ -276,6 +276,7 @@ pub(super) fn metrics_table(
         hover: true,
         keyboard_nav: false,
         copy_to_clipboard: true,
+        copy_overflow: crate::vtable::COPY_OVERFLOW,
         text_editable: false,
         auto_scroll_on_append: false,
         snap_scroll: true,

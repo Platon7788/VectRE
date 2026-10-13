@@ -358,7 +358,7 @@ mod tests {
                 surface: Surface::Strings,
                 limit: crate::notice::copy_limit(CopyLimitKind::Rows),
                 copied: limit,
-                total: n as usize,
+                total: Some(n as usize),
             }),
             "{notices:?}"
         );

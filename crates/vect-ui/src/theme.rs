@@ -269,6 +269,13 @@ pub fn tab_theme() -> &'static egui_tabs::TabTheme {
     &current().widgets.tabs
 }
 
+/// Тема уведомлений `egui-toast` (мост kit: карточка `ground`, полоса
+/// вида — статус палитры, кнопка — `cta`).
+#[must_use]
+pub fn toast_theme() -> &'static egui_toast::ToastTheme {
+    &current().widgets.toast
+}
+
 /// Тема модалок `egui-modal`: карточка `ground`, основное действие `cta`,
 /// опасное — `danger` палитры.
 #[must_use]

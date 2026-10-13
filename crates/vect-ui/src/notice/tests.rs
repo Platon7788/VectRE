@@ -172,7 +172,7 @@ fn a_repeated_refusal_counts_in_one_toast_and_another_one_gets_its_own() {
     }
     let shown = toasts.shown_texts();
     assert_eq!(shown.len(), 2, "{shown:?}");
-    assert_eq!(shown[0], "Hex: cannot go to 00000010: outside the image bytes (×3)");
+    assert_eq!(shown[0], "Hex: cannot go to 00000010: outside the image bytes ×3");
     assert_eq!(shown[1], "Listing: F3: no search yet — open it with Ctrl+F");
     assert!(drain(&ctx).is_empty(), "the mailbox is emptied by a drain");
 }
@@ -303,4 +303,40 @@ fn a_hex_copy_across_a_dump_hole_is_written_as_question_marks_or_refused() {
     let shown = texts(&ctx, Locale::En);
     assert_eq!(shown.len(), 1);
     assert!(shown[0].contains("dump holes"), "{shown:?}");
+}
+
+/// ADOPT-1 (решение владельца): копия сверх предела во всех таблицах и
+/// деревьях — начало и тост «скопировано N из M» (`CopyOverflow::Truncate`);
+/// «из скольких» неизвестно (`total: None`, предел просмотра) — «из многих».
+#[test]
+fn every_table_copy_over_the_limit_is_truncated_with_a_toast() {
+    use egui_vtable::{CopyLimitKind, CopyOverflow, CopyRejection, CopyTruncated};
+    assert_eq!(crate::vtable::table_config().copy_overflow, CopyOverflow::Truncate);
+    assert_eq!(crate::vtable::tree_config().copy_overflow, CopyOverflow::Truncate);
+    let ctx = egui::Context::default();
+    let reason = |reason| CopyRejection { reason, limit: 10, required_at_least: 11 };
+    let mut ev = egui_vtable::TableEvents::default();
+    ev.copy_truncated =
+        Some(CopyTruncated { copied: 10, total: Some(25), reason: reason(CopyLimitKind::Rows) });
+    table_events(&ctx, Surface::Functions, &ev);
+    let mut tree = egui_vtree::TreeEvents::default();
+    tree.copy_truncated =
+        Some(CopyTruncated { copied: 7, total: None, reason: reason(CopyLimitKind::ScanRows) });
+    tree_events(&ctx, Surface::Debug, &tree);
+    let shown = texts(&ctx, Locale::En);
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert!(shown[0].contains("copied 10 of 25"), "{shown:?}");
+    assert!(shown[1].contains("copied 7 of many"), "{shown:?}");
+}
+
+/// ADOPT-1: сжатие дырок отключилось (источник нарезан слишком мелко) —
+/// тост, а не молча обычная сетка.
+#[test]
+fn a_hex_collapse_that_gave_up_is_named() {
+    let ctx = egui::Context::default();
+    let ev = egui_hex::HexEvents { collapse_incomplete: true, ..Default::default() };
+    hex_events(&ctx, &ev, 4096);
+    let shown = texts(&ctx, Locale::En);
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].contains("not collapsed"), "{shown:?}");
 }

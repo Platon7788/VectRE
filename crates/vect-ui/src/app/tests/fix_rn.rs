@@ -13,13 +13,13 @@ fn head(app: &App, key: Key) -> String {
     t.split('{').next().unwrap_or(t).to_owned()
 }
 
-fn toasted(app: &App, key: Key) -> bool {
+fn toasted(app: &mut App, key: Key) -> bool {
     let want = head(app, key);
     app.toasts.texts().iter().any(|t| t.starts_with(&want))
 }
 
-fn last_toast(app: &App) -> String {
-    app.toasts.texts().last().map(|t| (*t).to_owned()).unwrap_or_default()
+fn last_toast(app: &mut App) -> String {
+    app.toasts.texts().pop().unwrap_or_default()
 }
 
 fn n_rename(app: &mut App, addr: u64, new: &str) {
@@ -38,7 +38,7 @@ fn f2_without_a_function_says_why() {
     app.phase = Phase::Main;
     app.begin_rename();
     assert!(app.rename.is_none());
-    assert!(toasted(&app, Key::RenameNoFunction), "{:?}", app.toasts.texts());
+    assert!(toasted(&mut app, Key::RenameNoFunction), "{:?}", app.toasts.texts());
 
     // Список функций ещё строится — так и сказано.
     let path = std::env::temp_dir().join(format!("vect-ui-fixrn-{}.vectre", std::process::id()));
@@ -47,7 +47,7 @@ fn f2_without_a_function_says_why() {
     app.view.set_functions_loading(1);
     app.begin_rename();
     assert!(app.rename.is_none());
-    assert!(toasted(&app, Key::RenameWaitFunctions), "{:?}", app.toasts.texts());
+    assert!(toasted(&mut app, Key::RenameWaitFunctions), "{:?}", app.toasts.texts());
 }
 
 #[test]
@@ -55,8 +55,8 @@ fn applying_a_name_to_a_function_that_left_the_list_says_why() {
     let mut app = app_with_project_image();
     app.apply_rename(1, 0x9000, "ghost".into());
     assert!(app.unacked_renames.is_empty());
-    assert!(toasted(&app, Key::RenameFunctionGone), "{:?}", app.toasts.texts());
-    assert!(last_toast(&app).contains("14009000"), "{}", last_toast(&app));
+    assert!(toasted(&mut app, Key::RenameFunctionGone), "{:?}", app.toasts.texts());
+    assert!(last_toast(&mut app).contains("14009000"), "{}", last_toast(&mut app));
 }
 
 #[test]
@@ -69,14 +69,14 @@ fn n_in_the_listing_renames_a_function_and_explains_a_label_or_a_non_function() 
 
     // Метка внутри функции — названа функция и путь.
     n_rename(&mut app, BASE + 0x2010, "label");
-    assert!(toasted(&app, Key::RenameInsideFunction), "{:?}", app.toasts.texts());
-    let t = last_toast(&app);
+    assert!(toasted(&mut app, Key::RenameInsideFunction), "{:?}", app.toasts.texts());
+    let t = last_toast(&mut app);
     assert!(t.contains("14002010") && t.contains("sub_14002000"), "{t}");
     assert_eq!(app.unacked_renames.len(), 1, "nothing written");
 
     // До первой функции — не функция: «Сделать функцией», затем N.
     n_rename(&mut app, BASE + 0x10, "hdr");
-    assert!(toasted(&app, Key::RenameNotFunctionStart), "{:?}", app.toasts.texts());
+    assert!(toasted(&mut app, Key::RenameNotFunctionStart), "{:?}", app.toasts.texts());
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn an_empty_name_clears_the_own_name_or_says_nothing_changed() {
     app.begin_rename();
     app.rename.as_mut().unwrap().text = "  ".into();
     app.commit_rename();
-    assert!(toasted(&app, Key::RenameEmptyNoop), "{:?}", app.toasts.texts());
+    assert!(toasted(&mut app, Key::RenameEmptyNoop), "{:?}", app.toasts.texts());
     assert!(app.unacked_renames.is_empty());
 
     app.apply_rename(1, 0x1000, "mine".into());
@@ -104,21 +104,21 @@ fn save_says_what_it_did_or_why_not() {
     let mut app = App::new(|| {});
     app.phase = Phase::Main;
     app.save_now();
-    assert!(toasted(&app, Key::SaveNoTab), "{:?}", app.toasts.texts());
+    assert!(toasted(&mut app, Key::SaveNoTab), "{:?}", app.toasts.texts());
 
     // Успех: что и куда.
     let mut app = app_with_project_image();
     app.save_now();
     app.handle_msg(Msg::FunctionIndexSaved { image_id: 1, result: Ok(()) });
-    assert!(toasted(&app, Key::SaveDoneIndex), "{:?}", app.toasts.texts());
-    let t = last_toast(&app);
+    assert!(toasted(&mut app, Key::SaveDoneIndex), "{:?}", app.toasts.texts());
+    let t = last_toast(&mut app);
     assert!(t.contains("a.exe") && t.contains("6"), "{t}");
 
     // Без отпечатка анализа этой сессии.
     let mut app = app_with_project_image();
     app.index_sources.remove(&1);
     app.save_now();
-    assert!(toasted(&app, Key::SaveNoAnalysis), "{:?}", app.toasts.texts());
+    assert!(toasted(&mut app, Key::SaveNoAnalysis), "{:?}", app.toasts.texts());
     assert!(app.save_now_pending.is_empty());
 
     // Вкладка без проекта рядом с проектом.
@@ -130,7 +130,7 @@ fn save_says_what_it_did_or_why_not() {
     app.view.select_tab(s);
     assert_eq!(app.view.current_tab(), Some(s));
     app.save_now();
-    assert!(toasted(&app, Key::SaveScratchTab), "{:?}", app.toasts.texts());
-    assert!(last_toast(&app).contains("solo.exe"), "{}", last_toast(&app));
+    assert!(toasted(&mut app, Key::SaveScratchTab), "{:?}", app.toasts.texts());
+    assert!(last_toast(&mut app).contains("solo.exe"), "{}", last_toast(&mut app));
     assert!(app.save_now_pending.is_empty());
 }

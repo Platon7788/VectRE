@@ -28,13 +28,21 @@ use crate::view::FunctionRow;
 /// Байты образа для `egui-hex`: `[base, base + len)` — от меньшего
 /// читаемого адреса до конца большего; `ranges` — читаемые отрезки по
 /// возрастанию (дырки между ними — `??`, `next_readable` их перепрыгивает
-/// одним вызовом).
+/// одним вызовом). С `HexConfig::collapse_holes` (ADOPT-1) строки hex — только
+/// по отрезкам (`readable_end`), между ними — строка с размером пропуска:
+/// дамп процесса в десятки ТиБ адресов не тянет полосу прокрутки через `??`.
 pub(crate) struct ImageBytes {
     image: Arc<vect_image::Image>,
     base: u64,
     len: u64,
     ranges: Vec<Range<u64>>,
+    /// Версия набора отрезков (`HexSource::holes_version`): своя у каждого
+    /// источника — отрезки нового образа не берутся из кэша прежнего.
+    holes: u64,
 }
+
+/// Счётчик версий наборов отрезков ([`ImageBytes::holes`]).
+static HOLES_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl ImageBytes {
     /// Читаемые отрезки: заголовок до первой секции и каждая секция —
@@ -69,7 +77,8 @@ impl ImageBytes {
         }
         let base = ranges.first().map_or(image.base(), |r| r.start);
         let end = ranges.last().map_or(base, |r| r.end);
-        Self { image, base, len: end - base, ranges }
+        let holes = HOLES_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { image, base, len: end - base, ranges, holes }
     }
 
     /// Тот же образ (слот открыт заново — новый `Arc`).
@@ -112,6 +121,16 @@ impl HexSource for ImageBytes {
         let addr = self.base.checked_add(offset)?;
         let i = self.ranges.partition_point(|r| r.end <= addr);
         self.ranges.get(i).map(|r| r.start.max(addr) - self.base)
+    }
+
+    fn readable_end(&self, offset: u64) -> Option<u64> {
+        let addr = self.base.checked_add(offset)?;
+        let i = self.ranges.partition_point(|r| r.end <= addr);
+        self.ranges.get(i).filter(|r| r.start <= addr).map(|r| r.end - self.base)
+    }
+
+    fn holes_version(&self) -> u64 {
+        self.holes
     }
 }
 
@@ -243,6 +262,7 @@ pub(crate) fn config(va_bits: u8, locale: Locale) -> HexConfig {
     let mut cfg = HexConfig {
         address_width: AddressWidth::Digits(if va_bits == 32 { 8 } else { 16 }),
         edit: EditMode::ReadOnly,
+        collapse_holes: true,
         font_size: crate::listing_pane::FONT_SIZE,
         labels: match locale {
             Locale::Ru => ColumnLabels::default(),
@@ -306,5 +326,6 @@ mod tests {
         assert_eq!(config(32, Locale::Ru).detect.pointer_size, 4);
         assert_eq!(config(64, Locale::Ru).edit, EditMode::ReadOnly);
         assert_eq!(config(64, Locale::En).labels, ColumnLabels::english());
+        assert!(config(64, Locale::Ru).collapse_holes, "dump holes fold into one row");
     }
 }

@@ -110,7 +110,7 @@ pub(crate) enum Notice {
     CopyRejected { surface: Surface, limit: CopyLimit, max: usize, required: usize },
     /// UI-4: в буфере начало — `copied` строк из `total`, дальше предел
     /// ([`crate::vtable::copy`]).
-    CopyTruncated { surface: Surface, limit: CopyLimit, copied: usize, total: usize },
+    CopyTruncated { surface: Surface, limit: CopyLimit, copied: usize, total: Option<usize> },
     /// Массовое действие листинга оборвано; `partial` — часть пометок уже
     /// применена (`applied` из `total`).
     BulkFailed {
@@ -230,10 +230,17 @@ impl Notice {
         };
         match self {
             Self::CopyTruncated { surface, limit, copied, total } => {
+                // `total: None` — копию остановил предел просмотра строк, и
+                // крейт не пересчитывал весь вид: «из скольких» неизвестно.
+                let key = if total.is_some() {
+                    Key::NoticeCopyTruncated
+                } else {
+                    Key::NoticeCopyTruncatedOfMany
+                };
                 let body = loc
-                    .t(Key::NoticeCopyTruncated)
+                    .t(key)
                     .replace("{n}", &copied.to_string())
-                    .replace("{total}", &total.to_string())
+                    .replace("{total}", &total.unwrap_or_default().to_string())
                     .replace("{what}", limit_what(limit));
                 at(*surface, body)
             }
@@ -336,7 +343,16 @@ pub(crate) fn copy_limit(kind: egui_vtable::CopyLimitKind) -> CopyLimit {
     }
 }
 
-fn table_copy(ctx: &egui::Context, surface: Surface, r: Option<&egui_vtable::CopyRejection>) {
+fn table_copy(
+    ctx: &egui::Context,
+    surface: Surface,
+    r: Option<&egui_vtable::CopyRejection>,
+    t: Option<&egui_vtable::CopyTruncated>,
+) {
+    if let Some(t) = t {
+        let limit = copy_limit(t.reason.reason);
+        post(ctx, Notice::CopyTruncated { surface, limit, copied: t.copied, total: t.total });
+    }
     if let Some(r) = r {
         post(
             ctx,
@@ -352,7 +368,7 @@ fn table_copy(ctx: &egui::Context, surface: Surface, r: Option<&egui_vtable::Cop
 
 /// Отказы таблицы: копирование по бюджету, прерванная правка ячейки.
 pub(crate) fn table_events(ctx: &egui::Context, surface: Surface, ev: &egui_vtable::TableEvents) {
-    table_copy(ctx, surface, ev.copy_rejected.as_ref());
+    table_copy(ctx, surface, ev.copy_rejected.as_ref(), ev.copy_truncated.as_ref());
     if let Some(e) = &ev.cell_edit_interrupted {
         post(ctx, Notice::EditInterrupted { surface, draft: e.draft.clone() });
     }
@@ -360,7 +376,7 @@ pub(crate) fn table_events(ctx: &egui::Context, surface: Surface, ev: &egui_vtab
 
 /// Отказы дерева — те же, что у таблицы.
 pub(crate) fn tree_events(ctx: &egui::Context, surface: Surface, ev: &egui_vtree::TreeEvents) {
-    table_copy(ctx, surface, ev.copy_rejected.as_ref());
+    table_copy(ctx, surface, ev.copy_rejected.as_ref(), ev.copy_truncated.as_ref());
     if let Some(e) = &ev.cell_edit_interrupted {
         post(ctx, Notice::EditInterrupted { surface, draft: e.draft.clone() });
     }
@@ -416,6 +432,10 @@ pub(crate) fn hex_events(ctx: &egui::Context, ev: &egui_hex::HexEvents, copy_lim
     }
     if ev.paste_rejected {
         post(ctx, Notice::HexPasteRejected);
+    }
+    if ev.collapse_incomplete {
+        let what = Key::NoticeHexCollapseIncomplete;
+        post(ctx, Notice::Done { surface: Surface::Hex, what, detail: String::new() });
     }
 }
 

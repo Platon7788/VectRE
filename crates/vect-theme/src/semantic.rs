@@ -6,7 +6,7 @@
 //! категориальных цветов (агенты) и «особая» роль (`special` — «упаковано»),
 //! `ThemePalette::level_tint` — подложка и чернила уровня журнала. Здесь —
 //! только их назначение ролям VectRE и то, чего в kit нет (сообщение
-//! уровня, рамка исключения, затемнение, тосты до ADOPT-1 шага 6).
+//! уровня, рамка исключения, затемнение; тосты — тема `egui-toast` из kit).
 //! [`Semantic::from_palette`] строит всё из палитры активного пака, так что
 //! смена пака доходит и до них.
 //!
@@ -18,7 +18,7 @@
 //!   порог выполнялся (`egui_theme::readable_on`) — оттенок сохраняется.
 
 use egui::Color32;
-use egui_theme::{LogLevel, Rgba8, ThemePalette, contrast_ratio, mix, readable_on};
+use egui_theme::{LogLevel, Rgba8, ThemePalette, mix, readable_on};
 
 /// Порог контраста текста (WCAG 2.x AA).
 pub const TEXT: f32 = 4.5;
@@ -43,13 +43,6 @@ pub struct LevelColors {
     pub message: Color32,
 }
 
-/// Заливка тоста и текст на ней.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Tone {
-    pub fill: Color32,
-    pub ink: Color32,
-}
-
 /// Смысловые цвета VectRE из палитры пака.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Semantic {
@@ -72,8 +65,6 @@ pub struct Semantic {
     pub exception_dim: Color32,
     /// Затемнение окна под подсказкой «отпустите файл».
     pub scrim: Color32,
-    /// Тосты: Info, Warn, Error.
-    pub toasts: [Tone; 3],
 }
 
 impl Semantic {
@@ -103,10 +94,6 @@ impl Semantic {
         // ней — AA.
         let exception = mix(p.ground, p.danger, p.active_mix());
         let exception_rgba = Rgba8::rgb(exception.r(), exception.g(), exception.b());
-        let tone = |fill: Rgba8| Tone {
-            fill: fill.to_color32(),
-            ink: best_of(fill, &[p.ground, p.ink, p.cta_ink]).to_color32(),
-        };
         Self {
             agents: kit.categorical.map(Rgba8::to_color32),
             packed: special.to_color32(),
@@ -117,7 +104,6 @@ impl Semantic {
             exception_ink: readable_on(p.ink, &[exception_rgba], TEXT).to_color32(),
             exception_dim: readable_on(p.muted, &[exception_rgba], TEXT).to_color32(),
             scrim: p.well.alpha(SCRIM_ALPHA).to_color32(),
-            toasts: [tone(p.ok), tone(p.warn), tone(p.danger)],
         }
     }
 }
@@ -135,18 +121,11 @@ pub fn lift(fg: Color32, bgs: &[Color32], min: f32) -> Color32 {
     let bgs: Vec<Rgba8> = bgs.iter().map(|&c| rgba(c)).collect();
     readable_on(rgba(fg), &bgs, min).to_color32()
 }
-/// Самый контрастный к `bg` из кандидатов палитры.
-fn best_of(bg: Rgba8, candidates: &[Rgba8]) -> Rgba8 {
-    candidates
-        .iter()
-        .copied()
-        .max_by(|a, b| contrast_ratio(*a, bg).total_cmp(&contrast_ratio(*b, bg)))
-        .unwrap_or(bg)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_theme::contrast_ratio;
 
     fn rgba(c: Color32) -> Rgba8 {
         let [r, g, b, a] = c.to_srgba_unmultiplied();
@@ -198,12 +177,9 @@ mod tests {
     }
 
     #[test]
-    fn toasts_and_exception_meet_their_thresholds() {
+    fn the_exception_frame_meets_its_thresholds() {
         let p = p();
         let s = Semantic::from_palette(&p);
-        for t in s.toasts {
-            assert!(contrast_ratio(rgba(t.ink), rgba(t.fill)) >= TEXT, "{t:?}");
-        }
         for c in [s.exception_title, s.exception_ink, s.exception_dim] {
             assert!(contrast_ratio(rgba(c), rgba(s.exception_fill)) >= TEXT);
         }

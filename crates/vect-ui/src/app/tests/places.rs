@@ -60,7 +60,7 @@ fn the_first_edit_without_a_project_says_where_the_store_was_made_once() {
     app.handle_msg(Msg::OpenedScratch { image: tab });
     app.view.set_image_meta(id, 64, 0x1400_0000);
 
-    let made = |app: &App| {
+    let made = |app: &mut App| {
         app.toasts
             .texts()
             .iter()
@@ -71,7 +71,7 @@ fn the_first_edit_without_a_project_says_where_the_store_was_made_once() {
     pump(&mut app, &|a| a.unacked_renames.is_empty());
     // Задания писателя идут по порядку: создание хранилища ответило раньше
     // правки.
-    assert_eq!(made(&app), 1, "{:?}", app.toasts.texts());
+    assert_eq!(made(&mut app), 1, "{:?}", app.toasts.texts());
     let store = app.sample_store_path(id).expect("store path");
     assert!(store.is_file());
     let store = store.display().to_string();
@@ -83,7 +83,7 @@ fn the_first_edit_without_a_project_says_where_the_store_was_made_once() {
         app.poll_worker();
         thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(made(&app), 1, "said once: {:?}", app.toasts.texts());
+    assert_eq!(made(&mut app), 1, "said once: {:?}", app.toasts.texts());
     assert!(app.shutdown());
     let _ = std::fs::remove_dir_all(dir);
 }

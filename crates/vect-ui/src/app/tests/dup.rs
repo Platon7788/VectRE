@@ -119,7 +119,8 @@ fn a_project_sample_open_loose_asks_before_replacing_the_loose_tab() {
         .t(Key::LooseClosedForProject)
         .replace("{name}", "p.exe")
         .replace("{where}", &crate::confirm::loose_place(app.locale(), None));
-    assert!(app.toasts.texts().contains(&want.as_str()), "{:?}", app.toasts.texts());
+    let texts = app.toasts.texts();
+    assert!(texts.contains(&want), "{texts:?}");
 }
 
 /// Выбор в хабе образца *другого* проекта (`pending_hub_sample`, проект

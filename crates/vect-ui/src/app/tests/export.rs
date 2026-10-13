@@ -137,7 +137,7 @@ fn a_bounded_copy_toast_offers_the_export_of_its_table() {
         surface: Surface::Strings,
         limit: CopyLimit::Rows,
         copied: 10,
-        total: 100,
+        total: Some(100),
     };
     app.notify(&truncated);
     assert_eq!(app.toasts.action_labels(), ["Экспортировать всё в файл…"]);

@@ -138,8 +138,15 @@ pub fn table_config() -> TableConfig {
     c.borders = Borders { outer: false, inner_h: true, inner_v: false };
     c.selection = Selection::Single;
     c.auto_scroll_on_append = false;
+    c.copy_overflow = COPY_OVERFLOW;
     c
 }
+
+/// Копия сверх предела во всех таблицах и деревьях (решение владельца,
+/// ADOPT-1): в буфер — начало по границе строки и тост «скопировано N из
+/// M» (`TableEvents::copy_truncated` → `notice`), как у своих копий
+/// «Строк», «Диагностик» и «Куч» (`vtable::copy`), а не отказ целиком.
+pub(crate) const COPY_OVERFLOW: egui_vtable::CopyOverflow = egui_vtable::CopyOverflow::Truncate;
 
 /// Конфиг деревьев `egui-vtree` (Импорты, нити «Отладки»): высота строки и
 /// линии — как у таблиц.
@@ -150,6 +157,7 @@ pub(crate) fn tree_config() -> egui_vtree::TreeConfig {
     c.row_h = VT_ROW_H;
     c.borders = egui_vtree::Borders { outer: false, inner_h: true, inner_v: false };
     c.selection = egui_vtable::Selection::Single;
+    c.copy_overflow = COPY_OVERFLOW;
     c
 }
 

@@ -29,6 +29,12 @@ macro_rules! table_keys {
             "скопировано {n} из {total} — превышен предел ({what})",
             "copied {n} of {total} — limit exceeded ({what})",
         ),
+        /// То же, когда копию остановил предел просмотра строк и «из
+        /// скольких» не считалось (`CopyTruncated::total == None`).
+        NoticeCopyTruncatedOfMany => (
+            "скопировано {n} из многих — превышен предел ({what})",
+            "copied {n} of many — limit exceeded ({what})",
+        ),
         /// «Строки»: подменю копирования выделенных строк (UI-4).
         StringsCopyAs => ("Копировать как…", "Copy as…"),
         StringsCopyAsText => ("Текст", "Text"),

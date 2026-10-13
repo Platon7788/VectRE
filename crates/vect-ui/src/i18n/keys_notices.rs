@@ -98,6 +98,11 @@ macro_rules! notice_keys {
     NoticeExported => ("Записано: {detail}", "Written: {detail}"),
     NoticeCopied => ("Скопировано: {detail}", "Copied: {detail}"),
     NoticeNoSelection => ("нечего копировать — ничего не выделено", "nothing to copy — nothing is selected"),
+    /// Hex: сжатие дырок отключилось — источник нарезан слишком мелко.
+    NoticeHexCollapseIncomplete => (
+        "дырки дампа не свёрнуты: отрезков слишком много — показана обычная сетка с ??",
+        "dump holes are not collapsed: too many pieces — the plain grid with ?? is shown",
+    ),
     /// Hex: в скопированном выделении были дырки дампа — записаны `??`.
     NoticeHexCopyHoles => (
         "скопировано; недоступные байты (дырки дампа) записаны как ??",
