@@ -365,6 +365,7 @@ fn parse_kind(s: &str) -> Option<ImageKind> {
     match s {
         "pe" => Some(ImageKind::Pe),
         "minidump" => Some(ImageKind::Minidump),
+        "snapshot" => Some(ImageKind::Snapshot),
         _ => None,
     }
 }

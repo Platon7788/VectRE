@@ -390,7 +390,7 @@ impl Shared {
         let Some(t) = inner.tabs.get_mut(&tab.gui_id).filter(|t| t.tab == tab) else {
             return AgentReply::Gone(TabGone::Closed);
         };
-        let kind = if t.image.is_dump() { ImageKind::Minidump } else { ImageKind::Pe };
+        let kind = ImageKind::of(&t.image);
         let key = input_annotation_key(addr, t.image.base(), kind);
         // Прежнее и новое значение — для журнала, как у `App` (MG-6).
         let mut change = None;

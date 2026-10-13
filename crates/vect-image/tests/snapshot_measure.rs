@@ -25,6 +25,9 @@ fn folder() -> Option<PathBuf> {
 #[ignore = "measure: a real dump folder (cargo xtask measure snapshot_measure)"]
 fn open_a_real_dump_folder() {
     let Some(dir) = folder() else { return };
+    let mib = |b: u64| b as f64 / 1048576.0;
+    let private = || vect_perf::governor::private_now().unwrap_or(0);
+    let before = private();
     let t = Instant::now();
     let image = Image::open_path_with(&dir, &Cancel::none()).expect("the folder opens");
     let open = t.elapsed();
@@ -44,7 +47,8 @@ fn open_a_real_dump_folder() {
     println!("sections          {}", image.sections().len());
     println!("exports / imports {} / {}", image.exports_slice().len(), image.imports_slice().len());
     println!("bytes mapped      {:.1} MiB", mapped as f64 / 1048576.0);
-    println!("read at open      {:.1} MiB", read_at_open as f64 / 1048576.0);
+    println!("read at open      {:.1} MiB", mib(read_at_open));
+    println!("private at open   +{:.1} MiB", mib(private().saturating_sub(before)));
     for line in image.diagnostics().iter().filter(|l| l.starts_with("RGN")) {
         println!("diag              {line}");
     }
@@ -65,6 +69,7 @@ fn open_a_real_dump_folder() {
         held as f64 / 1048576.0,
         image.snapshot_bytes_read().unwrap_or(0) as f64 / 1048576.0
     );
+    println!("private after     +{:.1} MiB", mib(private().saturating_sub(before)));
     let t = Instant::now();
     let key = snapshot_identity(&dir).expect("key");
     println!("key               {:.3} s, {}", t.elapsed().as_secs_f64(), hex(&key));

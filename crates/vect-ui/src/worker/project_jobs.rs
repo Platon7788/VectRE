@@ -302,6 +302,9 @@ fn open_project_msg(session: &mut Session, path: &Path) -> Result<Msg, String> {
 }
 
 pub(super) fn open_scratch(path: &Path) -> Result<ImageTab, String> {
+    // RGN-1: манифест папки дампа открывает саму папку — вкладка одна.
+    let folder = vect_image::snapshot_folder(path);
+    let path = folder.as_deref().unwrap_or(path);
     // Хеш потоком: многогигабайтный дамп ради id вкладки в память не читается.
     let prepared = vect_project::prepare_image(path, None).map_err(|e| e.to_string())?;
     let digest = prepared.sha256();

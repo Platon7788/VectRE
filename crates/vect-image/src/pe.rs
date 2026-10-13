@@ -1059,10 +1059,16 @@ impl Image {
         Ok(Some(FunctionMap::of_parsed_with(&parsed, None, &cancel.map_options())?))
     }
 
-    /// Образ — minidump, а не PE-файл.
+    /// Образ — снимок процесса (minidump или папка дампа), а не PE-файл.
     #[must_use]
     pub fn is_dump(&self) -> bool {
         matches!(self.inner, Inner::Dump(_))
+    }
+
+    /// Образ — папка дампа регионов (RGN-1), не minidump.
+    #[must_use]
+    pub fn is_snapshot(&self) -> bool {
+        matches!(&self.inner, Inner::Dump(d) if d.snapshot().is_some())
     }
 
     /// Слоты-указатели **в данных** образа по base relocations

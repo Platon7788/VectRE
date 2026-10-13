@@ -203,6 +203,9 @@ impl PreparedImage {
 /// Нет файла, не PE / minidump, путь не UTF-8, нет PDB.
 pub fn prepare_image(path: &Path, pdb: Option<&Path>) -> Result<PreparedImage, Error> {
     let shown = path.display().to_string();
+    // RGN-1: папка дампа (каталог или её манифест) — образ-каталог.
+    let folder = vect_image::snapshot_folder(path);
+    let path = folder.as_deref().unwrap_or(path);
     let canon = canonical_path(path).map_err(|e| Error::MissingPath(format!("{shown}: {e}")))?;
     let path_s = path_utf8(&canon)?.to_owned();
     let (sha256, kind) =
@@ -222,7 +225,8 @@ pub fn prepare_image(path: &Path, pdb: Option<&Path>) -> Result<PreparedImage, E
     Ok(PreparedImage { path: path_s, kind, pdb, sha256 })
 }
 
-/// sha256 файла потоком (буфер 1 МиБ) — без чтения файла в память целиком.
+/// sha256 файла потоком (буфер 1 МиБ) — без чтения файла в память целиком;
+/// у папки дампа (RGN-1) — её ключ.
 ///
 /// # Errors
 /// Ошибка чтения файла.
@@ -326,8 +330,13 @@ fn sniff_kind(bytes: &[u8]) -> Option<ImageKind> {
     }
 }
 
-/// sha256 файла потоком (буфер 1 МиБ, не весь файл) и вид по магии.
+/// sha256 файла потоком (буфер 1 МиБ, не весь файл) и вид по магии; у
+/// папки дампа (RGN-1) — ключ папки (`vect_image::snapshot_identity`).
 fn hash_and_sniff(path: &Path) -> std::io::Result<([u8; 32], Option<ImageKind>)> {
+    if vect_image::snapshot_folder(path).is_some() {
+        let key = vect_image::snapshot_identity(path).map_err(std::io::Error::other)?;
+        return Ok((key, Some(ImageKind::Snapshot)));
+    }
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];

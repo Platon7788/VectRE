@@ -25,12 +25,14 @@ use vect_project::ImageKind;
 use crate::i18n::{Key, Locale};
 use crate::view::ImageTab;
 
-/// Тег типа образа в бейдже вкладки: «PE» / «DMP».
+/// Тег типа образа в бейдже вкладки: «PE» / «DMP» / «SNAP» (папка дампа
+/// регионов, RGN-1).
 #[must_use]
 pub fn kind_tag(kind: ImageKind) -> &'static str {
     match kind {
         ImageKind::Pe => "PE",
         ImageKind::Minidump => "DMP",
+        ImageKind::Snapshot => "SNAP",
     }
 }
 

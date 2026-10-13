@@ -48,11 +48,12 @@ impl App {
         let kind = match p.kind {
             ImageKind::Pe => "PE",
             ImageKind::Minidump => "MDMP",
+            ImageKind::Snapshot => "SNAP",
         };
         let bits = if p.bits == 0 { "?".into() } else { format!("x{}", p.bits) };
         let entry = p.entry.map(|e| format!("{e:#x}")).unwrap_or_else(|| "—".into());
         let entry_rva = p.entry_rva.map(|e| format!("{e:#x}")).unwrap_or_else(|| "—".into());
-        let virt = if p.kind == ImageKind::Minidump {
+        let virt = if p.kind != ImageKind::Pe {
             p.captured_bytes.unwrap_or(p.size_of_image)
         } else {
             p.size_of_image
@@ -137,7 +138,7 @@ impl App {
                                     locale.t(Key::SampleOfferLabelSections),
                                     &sections,
                                 );
-                                if p.kind == ImageKind::Minidump {
+                                if p.kind != ImageKind::Pe {
                                     sample_offer_row(
                                         ui,
                                         locale.t(Key::SampleOfferLabelModules),

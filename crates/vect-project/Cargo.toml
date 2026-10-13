@@ -11,6 +11,8 @@ publish.workspace      = true
 # sha2 — контрольная сумма байтов образа, не содержимое salsa.
 [dependencies]
 redb.workspace      = true
+# RGN-1: папка дампа — образец-каталог: распознать и посчитать её ключ.
+vect-image.workspace = true
 sha2.workspace      = true
 thiserror.workspace = true
 serde.workspace      = true

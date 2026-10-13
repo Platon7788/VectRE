@@ -150,7 +150,7 @@ impl PageMap {
                     .ok_or(OpenError::SectionOutsideImage(section.start))?;
                 // Заём, если образ держит страницу одним куском; иначе копия
                 // (край секции, F12) — те же байты, что прочёл бы `bytes_at`.
-                let repr = if image.bytes_lent(start, len).is_some() {
+                let repr = if image.can_lend(start, len) {
                     Repr::Shared { image: Arc::clone(image), addr: start, len }
                 } else {
                     let bytes = image

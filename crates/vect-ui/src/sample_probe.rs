@@ -80,6 +80,12 @@ impl SampleProbe {
     /// чтениями ([`pe_facts`]); дамп — по пути (rdex отображает файл, не
     /// копируя).
     pub fn probe(path: &Path) -> Result<Self, String> {
+        // RGN-1: папка дампа регионов (каталог или её манифест) — образ
+        // по пути, как дамп.
+        if let Some(folder) = vect_image::snapshot_folder(path) {
+            let name = folder.file_name().and_then(|s| s.to_str()).unwrap_or("dump").to_string();
+            return probe_minidump(&folder, name, 0, None);
+        }
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("sample").to_string();
         let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
         let file_size = meta.len();
@@ -118,10 +124,16 @@ fn probe_minidump(
     // R8: с флагом отмены задания — закрытая вкладка останавливает разбор.
     let image = crate::worker::open_job_image(path).map_err(|e| e.to_string())?;
     let modules = image.modules();
+    // Папка дампа: отображено — сумма модулей и регионов паспорта.
+    let snapshot = image.dump_meta().and_then(|m| m.snapshot.as_deref());
+    let captured = snapshot.map_or(file_size, |s| {
+        s.modules.iter().map(|m| m.mapped).sum::<u64>()
+            + s.regions.iter().map(|r| r.mapped).sum::<u64>()
+    });
     Ok(SampleProbe {
         path: path.to_path_buf(),
         name,
-        kind: ImageKind::Minidump,
+        kind: vect_project::ImageKind::of(&image),
         bits: image.bits(),
         base: image.base(),
         entry: image.entry_point(),
@@ -152,7 +164,7 @@ fn probe_minidump(
         pdb,
         version: VersionInfo::default(),
         module_count: Some(modules.len()),
-        captured_bytes: Some(file_size), // approximate until DumpImage exposes captured_len via Image
+        captured_bytes: Some(captured), // approximate for a minidump: its file size
     })
 }
 

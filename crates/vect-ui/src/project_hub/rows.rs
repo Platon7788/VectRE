@@ -467,6 +467,7 @@ pub fn kind_label(kind: Option<ImageKind>) -> &'static str {
     match kind {
         Some(ImageKind::Pe) => "PE",
         Some(ImageKind::Minidump) => "DMP",
+        Some(ImageKind::Snapshot) => "SNAP",
         None => "",
     }
 }

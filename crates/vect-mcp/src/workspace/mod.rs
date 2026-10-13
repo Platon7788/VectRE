@@ -58,7 +58,7 @@ const BLOCKING_IN_GUI: &str =
 /// Вид образа для [`vect_project::input_annotation_key`]: у дампа адрес ниже
 /// базы — VA.
 fn kind_of(image: &Image) -> ImageKind {
-    if image.is_dump() { ImageKind::Minidump } else { ImageKind::Pe }
+    ImageKind::of(image)
 }
 
 /// Идентификатор открытого образа (MCP-1): имя файла (`Engine.dll`), у
@@ -87,7 +87,7 @@ pub enum OpenFailure {
     /// Сетевой путь (`\\host\share\…`), устройство (`CON`, `\\.\pipe\…`)
     /// или каталог: см. [`Workspace::open`].
     #[error(
-        "{path}: сетевые пути и устройства не открываются, каталоги тоже — только обычный файл"
+        "{path}: сетевые пути и устройства не открываются, каталоги тоже — только обычный файл или папка дампа с dump_manifest.json"
     )]
     NotAFile { path: String },
     /// GUI не открыл файл: текст его ответа.
@@ -185,7 +185,7 @@ pub struct ProjectInfo {
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectFailure {
     #[error(
-        "{path}: сетевые пути и устройства не открываются, каталоги тоже — только обычный файл"
+        "{path}: сетевые пути и устройства не открываются, каталоги тоже — только обычный файл или папка дампа с dump_manifest.json"
     )]
     NotAFile { path: String },
     #[error("no project open (run `project_open` or `project_save` first)")]
@@ -602,13 +602,17 @@ fn local_file_key(
     if is_share_or_device(path) {
         return Err(not_a_file());
     }
-    let key = canon(path).unwrap_or_else(|_| path.to_path_buf());
+    // RGN-1: папка дампа регионов (каталог или её манифест) — образ-каталог,
+    // ключ слота — каталог: папка и манифест дают один образ.
+    let folder = vect_image::snapshot_folder(path);
+    let target = folder.as_deref().unwrap_or(path);
+    let key = canon(target).unwrap_or_else(|_| target.to_path_buf());
     if is_share_or_device(&key) {
         return Err(not_a_file());
     }
     let meta = std::fs::metadata(&key)
         .map_err(|source| OpenFailure::Read { path: shown.clone(), source })?;
-    if !meta.is_file() {
+    if !(meta.is_file() || folder.is_some() && meta.is_dir()) {
         return Err(not_a_file());
     }
     Ok(key)

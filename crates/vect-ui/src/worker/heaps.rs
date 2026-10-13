@@ -31,6 +31,7 @@ pub(super) fn walk(slot: &Opened, image_id: u64, stop: &vect_db::QueryStop) -> M
     });
     let walk = match got {
         Some(HeapWalk::NotADump) => HeapsReply::NotADump,
+        Some(HeapWalk::Unavailable(why)) => HeapsReply::Failed(why.to_owned()),
         Some(HeapWalk::Walked(heaps)) => HeapsReply::Walked(heaps, t0.elapsed()),
         None => match stop.refusal() {
             Some(refusal) => HeapsReply::Failed(refusal.to_string()),
