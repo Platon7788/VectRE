@@ -181,7 +181,7 @@ fn functions_below_a_dumps_base_keep_their_own_keys() {
         [(rva_of(low_a, base), "jit_a".to_owned())]
     );
     // A reload from disk lands on the right rows too.
-    v.replace_overlay([((1, rva_of(low_b, base)), "mod_b".to_owned())].into());
+    v.replace_overlay(0, [((1, rva_of(low_b, base)), "mod_b".to_owned())].into());
     let names: Vec<&str> = ready_rows(&v, 1).iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, ["mod_b", &format!("sub_{low_a:X}"), &format!("sub_{high:X}")]);
 
@@ -223,13 +223,13 @@ fn a_removed_overlay_restores_the_export_name() {
         ready_rows(v, 1).iter().map(|r| r.name.clone()).collect()
     };
     assert_eq!(names(&v), ["mine", "renamed"]);
-    v.replace_overlay([((1, 0x2000), "again".to_owned())].into());
+    v.replace_overlay(0, [((1, 0x2000), "again".to_owned())].into());
     assert_eq!(names(&v), ["CreateFileW", "again"]);
-    v.replace_overlay(BTreeMap::new());
+    v.replace_overlay(0, BTreeMap::new());
     assert_eq!(names(&v), ["CreateFileW", "pdb_name"]);
     // F27: an empty name anywhere is «no overlay», never an empty row.
-    v.replace_overlay([((1, 0x2000), "again".to_owned())].into());
-    v.replace_overlay([((1, 0x2000), " ".to_owned())].into());
+    v.replace_overlay(0, [((1, 0x2000), "again".to_owned())].into());
+    v.replace_overlay(0, [((1, 0x2000), " ".to_owned())].into());
     assert_eq!(names(&v), ["CreateFileW", "pdb_name"]);
     v.set_overlay_name(1, 0x1000, "");
     assert!(v.rename_function(1, 0x2000, "x") && v.rename_function(1, 0x2000, ""));
@@ -377,11 +377,11 @@ fn a_comment_reload_is_linear_in_the_comments() {
         (0..60_000u64).map(|i| ((1, i * 4), text.to_owned())).collect()
     };
     let started = std::time::Instant::now();
-    assert_eq!(v.replace_comments(many("a")), BTreeSet::from([1]));
-    assert!(v.replace_comments(many("a")).is_empty(), "nothing changed");
+    assert_eq!(v.replace_comments(0, many("a")), BTreeSet::from([1]));
+    assert!(v.replace_comments(0, many("a")).is_empty(), "nothing changed");
     let mut one_more = many("a");
     one_more.insert((2, 0), "b".into());
-    assert_eq!(v.replace_comments(one_more), BTreeSet::from([2]));
+    assert_eq!(v.replace_comments(0, one_more), BTreeSet::from([2]));
     assert_eq!(v.pending_comments_len(), 60_001);
     let took = started.elapsed();
     assert!(took < std::time::Duration::from_secs(10), "three reloads took {took:?}");
@@ -478,7 +478,7 @@ fn opening_a_project_keeps_scratch_tabs() {
     );
     v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base), tab(2, base)]);
     let ids: Vec<u64> = v.images().iter().map(|i| i.image_id).collect();
-    assert_eq!(ids, vec![1, 2, s.image_id], "scratch tabs trail the project's images");
+    assert_eq!(ids, vec![s.image_id, 1, 2], "MP-1: the project's tabs join the open ones");
     assert_eq!(v.current_tab(), Some(1));
     assert!(!v.library_collapsed());
     assert_eq!(ready_rows(&v, s.image_id)[0].name, "solo", "the scratch analysis is kept");
@@ -494,7 +494,7 @@ fn opening_a_project_keeps_scratch_tabs() {
     // Closing the project drops its tabs, not the session's scratch tabs.
     v.push_image(tab(1, base));
     assert_eq!(v.current_tab(), Some(1));
-    v.close_project();
+    assert_eq!(v.close_project(std::path::Path::new("foo.vectre")), Some(0));
     let ids: Vec<u64> = v.images().iter().map(|i| i.image_id).collect();
     assert_eq!(ids, vec![s.image_id]);
     assert_eq!(v.current_tab(), Some(s.image_id));
@@ -628,7 +628,7 @@ fn a_rename_makes_every_full_snapshot_of_the_image_stale() {
     assert_eq!(v.needs_snapshot(), None);
 
     // A reload that changes a name on disk does the same.
-    v.replace_overlay([((1, 0x2000), "from_mcp".to_owned())].into());
+    v.replace_overlay(0, [((1, 0x2000), "from_mcp".to_owned())].into());
     assert_eq!(v.needs_snapshot(), Some((1, base + 0x1000, 0x1000)));
 }
 

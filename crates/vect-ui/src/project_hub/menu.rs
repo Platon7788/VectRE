@@ -6,6 +6,7 @@ use egui::{RichText, Ui};
 use egui_vtree::NodeId;
 use vect_theme::Tokens;
 
+use super::Open;
 use super::actions::{
     add_files_dialog, forget_projects, free_items, move_items, remove_selected, start_rename,
     tree_items,
@@ -34,7 +35,7 @@ pub(super) fn context_menu(
     locale: Locale,
     env: &HubEnv<'_>,
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
     req: &mut HubRequest,
 ) {
     let Some(menu) = state.menu.as_mut() else {

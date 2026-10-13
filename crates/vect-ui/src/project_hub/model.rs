@@ -228,12 +228,29 @@ impl View {
     }
 }
 
+/// MP-1: проекты, открытые в рабочей области, — все и активный (проект
+/// текущей вкладки или выбранный последним).
+#[derive(Debug, Clone, Copy, Default, Hash)]
+pub struct Open<'a> {
+    pub active: Option<&'a Path>,
+    pub all: &'a [PathBuf],
+}
+
+impl Open<'_> {
+    /// Проект `path` открыт.
+    #[must_use]
+    pub fn contains(&self, path: &Path) -> bool {
+        self.all.iter().any(|c| same_path(c, path))
+    }
+}
+
 /// Что лежит на диске (насколько хаб это знает).
 #[derive(Clone, Copy)]
 pub struct Base<'a> {
-    /// Известные проекты по порядку (текущий, недавние, каталог проектов).
+    /// Известные проекты по порядку (открытые, недавние, каталог проектов).
     pub projects: &'a [PathBuf],
-    pub current: Option<&'a Path>,
+    /// Открытые в рабочей области (у них «текущий» в дереве).
+    pub current: Open<'a>,
     pub peeks: &'a HashMap<PathBuf, SamplesPeek>,
     pub free: &'a [FreeEntry],
     /// Ещё не прочитанные проекты считаются «Loading», а не «Unknown».

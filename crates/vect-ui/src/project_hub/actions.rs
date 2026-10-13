@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use egui_vtree::NodeId;
 
+use super::Open;
 use super::frame::stage_deletes_after_read;
 use super::model::{Op, Plan, Reject, Src, path_key, same_path};
 use super::panes::tree_targets;
@@ -18,7 +19,7 @@ use crate::settings::model::Settings;
 pub(super) fn on_tree_events(
     ev: &egui_vtree::TreeEvents,
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
     locale: Locale,
     req: &mut HubRequest,
 ) {
@@ -105,7 +106,7 @@ pub(super) fn free_items(state: &ProjectModalState) -> Vec<Item> {
 /// Разложить перенос элементов в правки плана.
 pub(super) fn move_items(
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
     locale: Locale,
     items: Vec<Item>,
     target: &Target,
@@ -159,7 +160,7 @@ pub(super) fn move_items(
 /// убрать из списка. Новые (ещё не созданные) — отменить их правку.
 pub(super) fn remove_selected(
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
     locale: Locale,
     pane: Pane,
 ) {
@@ -256,7 +257,7 @@ fn create_seq(plan: &Plan, path: &Path) -> Option<model::Seq> {
 
 pub(super) fn forget_projects(
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
     locale: Locale,
     env: &HubEnv<'_>,
 ) {
@@ -274,13 +275,13 @@ pub(super) fn start_rename(state: &mut ProjectModalState, id: NodeId) {
     {
         let name = model::project_label(path);
         state.tree.select(id);
-        state.tree.start_editing(id, rows::COL_NAME, name);
+        let _ = state.tree.start_editing(id, rows::COL_NAME, name);
     }
 }
 
 fn rename(
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
     locale: Locale,
     from: &Path,
     text: &str,
@@ -320,7 +321,7 @@ fn rename(
 pub(super) fn new_project(
     state: &mut ProjectModalState,
     env: &HubEnv<'_>,
-    current: Option<&Path>,
+    current: Open<'_>,
     locale: Locale,
 ) {
     let dir = env.settings.resolved_projects_dir();
@@ -372,7 +373,7 @@ pub(super) fn keyboard(
     ctx: &egui::Context,
     env: &HubEnv<'_>,
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
     locale: Locale,
 ) {
     if ctx.egui_wants_keyboard_input() || state.menu.is_some() || state.confirm.is_some() {
@@ -390,8 +391,9 @@ pub(super) fn keyboard(
     } else if take(none, egui::Key::Insert) {
         match state.pane {
             Pane::Tree => {
-                let to =
-                    tree_targets(state).target_project.or_else(|| current.map(Path::to_path_buf));
+                let to = tree_targets(state)
+                    .target_project
+                    .or_else(|| current.active.map(Path::to_path_buf));
                 if let Some(to) = to {
                     add_files_dialog(ctx, state, to);
                 }

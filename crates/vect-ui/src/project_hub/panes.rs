@@ -11,6 +11,7 @@ use egui_material_icons::icons::{
 use egui_vtable::{Align, ColumnDef};
 use vect_theme::Tokens;
 
+use super::Open;
 use super::actions::{
     add_files_dialog, forget_projects, free_items, move_items, new_project, open_dialog, refresh,
     remove_selected, spawn_files, start_rename,
@@ -70,7 +71,7 @@ pub(super) fn projects_header(
     locale: Locale,
     env: &HubEnv<'_>,
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
     busy: bool,
     req: &mut HubRequest,
 ) {
@@ -90,16 +91,25 @@ pub(super) fn projects_header(
             if icon_btn(ui, ICON_REFRESH, muted, locale.t(Key::HubRefresh), on).clicked() {
                 refresh(state);
             }
+            // MP-1: закрыть выбранный в дереве открытый проект, иначе —
+            // активный; остальные открытые остаются.
+            let closing = sel
+                .target_project
+                .as_deref()
+                .filter(|p| current.contains(p))
+                .or(current.active)
+                .map(Path::to_path_buf);
             if icon_btn(
                 ui,
                 ICON_CLOSE,
                 muted,
                 locale.t(Key::HubCloseWorkspace),
-                on && current.is_some(),
+                on && closing.is_some(),
             )
             .clicked()
+                && let Some(path) = closing
             {
-                *req = HubRequest::CloseWorkspaceProject;
+                *req = HubRequest::CloseWorkspaceProject(path);
             }
             let forget_tip = locale.t(Key::HubForgetProject);
             let can_forget = on && sel.forgettable(&env.settings.resolved_projects_dir());
@@ -124,7 +134,8 @@ pub(super) fn projects_header(
                 start_rename(state, id);
             }
             let add_tip = locale.t(Key::HubAddToProjectTip);
-            let target = sel.target_project.clone().or_else(|| current.map(Path::to_path_buf));
+            let target =
+                sel.target_project.clone().or_else(|| current.active.map(Path::to_path_buf));
             if icon_btn(ui, ICON_NOTE_ADD, accent, add_tip, on && target.is_some()).clicked()
                 && let Some(to) = target
             {
@@ -149,7 +160,7 @@ pub(super) fn free_header(
     tokens: &Tokens,
     locale: Locale,
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
     busy: bool,
 ) {
     ui.horizontal(|ui| {
@@ -169,8 +180,9 @@ pub(super) fn free_header(
             {
                 remove_selected(state, current, locale, Pane::Free);
             }
-            let target =
-                tree_targets(state).target_project.or_else(|| current.map(Path::to_path_buf));
+            let target = tree_targets(state)
+                .target_project
+                .or_else(|| current.active.map(Path::to_path_buf));
             let tip = match &target {
                 Some(t) => locale.t(Key::HubAttachTo).replace("{name}", &model::project_label(t)),
                 None => locale.t(Key::HubAttachNoTarget).to_owned(),
@@ -235,7 +247,7 @@ pub(super) fn pending_button(
     tokens: &Tokens,
     locale: Locale,
     state: &mut ProjectModalState,
-    current: Option<&Path>,
+    current: Open<'_>,
 ) {
     let n = state.plan.len();
     let text = if n == 0 {

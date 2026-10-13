@@ -1,13 +1,10 @@
 //! Ответы рабочего потока: приём, разбор `Msg`, ответы писателя.
 
-use std::path::Path;
 use std::sync::Arc;
 
-use super::project_io::seeds_by_image;
 use super::{App, SampleOffer};
 use crate::i18n::Key;
 use crate::project_hub;
-use crate::view::is_scratch;
 use crate::worker::{Job, Msg, SeedsOutcome};
 
 impl App {
@@ -90,96 +87,30 @@ impl App {
             }
             Msg::OpenedProject { path, images, overlay, comments, user_functions } => {
                 self.analysis.finish();
-                self.settings.remember_project(&path);
-                tracing::info!(
-                    path = %path.display(),
-                    samples = images.len(),
-                    user_seed_images = user_functions.len(),
-                    "project opened — working tabs stay empty until a sample is opened"
-                );
-                // Live-watcher: MCP-tool в другом процессе перезаписал
-                // `.vectre` — UI автоматически reload'ит имена/комменты/
-                // user-функции. Старый watcher (если проект менялся) —
-                // drop до старта нового; на отказ notify (WSL без
-                // inotify, права fs) молчим — ручной Ctrl+R остаётся
-                // как fallback.
-                //
-                // UI-C-1 (аудит 2026-09-23): watcher заводится **после**
-                // забывания старого проекта — раньше `forget_project_state`
-                // ниже обнулял только что поднятый watcher, и записи MCP
-                // больше не перечитывались.
-                //
-                // UI-V-1: сначала забыть образы старого проекта (пока
-                // `view.project_path()` ещё старый — грязный индекс функций
-                // уходит в свой `.vectre`), потом ставить новый.
-                self.forget_project_state();
-                self.project_watcher = None;
-                self.spawn_project_watcher(path.clone());
-                self.project_modal.forget_peeks();
-                self.project_modal.set_peek(path.clone(), project_hub::SamplesPeek::Ready(images));
-                // Catalog lives in the hub / `.vectre`; workspace tabs are opt-in.
-                self.view.set_project(path, Vec::new());
-                for ((id, rva), name) in overlay {
-                    self.view.set_overlay_name(id, rva, name);
-                }
-                // B9a: комментарии проекта — в очередь ожидания открытия
-                // образов. `ViewState::set_image_meta` (по `Msg::Opened`)
-                // сам разгрузит relevant для того image_id.
-                self.view.queue_pending_comments(comments);
-                // B9b / MG-1: seed'ы «Сделать функцией». В discovery образа они
-                // входят через `Job::LoadFunctions` (воркер читает их из
-                // `.vectre`); копия App — база сравнения reload'а и множество
-                // для живого слота (`push_seeds`).
-                self.project_seeds = seeds_by_image(user_functions);
-                self.invalidate_search();
-                self.save_settings();
-                self.checksum_warning = None;
-                self.sample_offer = None;
-                self.hold_functions_load = false;
-                // DUP-1: тем же путём, что выбор в хабе, — образец, уже
-                // открытый вкладкой без проекта, не получает второй.
-                if let Some(id) = self.pending_hub_sample.take() {
-                    self.open_project_sample(id);
-                }
-                // MCP-1: кто поставил имена и комментарии проекта.
-                self.agent.owners.clear();
-                self.request_owners();
+                // MP-1: открытые проекты остаются открытыми, их вкладки — тоже.
+                self.opened_project(path, images, overlay, comments, user_functions);
             }
             Msg::ProjectOverlayReloaded { path, overlay, comments, user_functions } => {
                 // A peer writer (typically an MCP tool in another process)
                 // touched the project's names / comments: apply them to the
-                // rows, listing and comments of the open tabs in place.
-                let current_path = self.view.project_path().map(Path::to_path_buf);
-                if current_path.as_deref() != Some(path.as_path()) {
-                    tracing::info!(
-                        arrived = %path.display(),
-                        current = ?current_path.as_ref().map(|p| p.display()),
-                        "overlay reload ignored: project changed under it"
-                    );
-                    return;
-                }
-                self.apply_project_reload(overlay, comments);
-                // MG-1 (спек MG §6.4): seed'ы внешнего писателя (CLI, MCP) —
-                // в живой слот без переоткрытия образа.
-                self.apply_seeds_reload(user_functions);
-                // Внешний писатель мог добавить / удалить образ.
-                self.project_modal.forget_peeks();
-                // MCP-1: и владельцы его правок.
-                self.request_owners();
+                // rows, listing and comments of that project's open tabs.
+                self.project_reloaded(&path, overlay, comments, user_functions);
             }
-            Msg::ProjectOwners { path, owners } => self.agent_owners_loaded(&path, owners),
+            Msg::ProjectOwners { path, owners } => self.project_owners_loaded(&path, owners),
             Msg::OriginUndone { ticket, result } => self.agent_origin_undone(ticket, result),
             Msg::ProjectOverlayFailed { path, err } => {
-                // UI-C-22: reload прошлого проекта (watcher успел выстрелить
-                // до смены) — не про текущий.
-                if self.view.project_path() != Some(path.as_path()) {
+                // UI-C-22: reload закрытого проекта (watcher успел выстрелить
+                // до закрытия) — не про открытые.
+                if self.view.project_slot(&path).is_none() {
                     tracing::debug!(path = %path.display(), %err, "stale overlay reload failure");
                     return;
                 }
                 // RV-H H3 (36): просьба пользователя отвечена — ошибкой; иначе
                 // флаг дожил бы до следующего reload от watcher'а и тот
                 // сказал бы «перечитано» ни с того ни с сего.
-                self.manual_reload = false;
+                if self.manual_reload.as_deref().is_some_and(|p| project_hub::same_path(p, &path)) {
+                    self.manual_reload = None;
+                }
                 let loc = self.locale();
                 self.toasts.push_error(format!("{}: {err}", loc.t(Key::ReloadFailed)));
             }
@@ -189,9 +120,14 @@ impl App {
                     Err(err) => project_hub::SamplesPeek::Failed(err),
                 };
                 self.project_modal.set_peek(path.clone(), peek);
-                if self.view.project_path() == Some(path.as_path())
-                    && let Some(id) = self.pending_open_sample.take()
+                // MP-1: выбор ждал список именно этого проекта.
+                if let Some(id) = self.pending_open_sample
+                    && self
+                        .view
+                        .project_of_tab(id)
+                        .is_some_and(|p| project_hub::same_path(p, &path))
                 {
+                    self.pending_open_sample = None;
                     self.open_project_sample(id);
                 }
             }
@@ -232,9 +168,13 @@ impl App {
                 self.project_modal.forget_peeks();
             }
             Msg::RemovedImage { image_id } => {
+                // Удаление шлёт только хаб (ответ с его меткой —
+                // `on_hub_reply`); без метки неизвестно, чей это номер
+                // записи (MP-1), — вкладок не трогаем.
                 self.analysis.finish();
                 self.error = None;
-                self.drop_removed_image(image_id);
+                tracing::warn!(image_id, "untagged image removal reply — tabs kept");
+                self.project_modal.forget_peeks();
             }
             Msg::MovedImage { from, image_id, to, new_id } => {
                 self.analysis.finish();
@@ -352,7 +292,7 @@ impl App {
                     offer.function_count = Some(n);
                 }
                 // UI-C-10: грязная до подтверждения записи — и при автосохранении.
-                if self.view.project_path().is_some() && !is_scratch(image_id) {
+                if self.view.project_of_tab(image_id).is_some() {
                     self.dirty_tabs.insert(image_id);
                 }
                 if self.settings.application.autosave_functions_after_discover {
@@ -592,17 +532,14 @@ impl App {
                             };
                             let text = loc
                                 .t(Key::SaveDoneIndex)
-                                .replace("{project}", &self.project_file_name())
+                                .replace("{project}", &self.project_file_name(Some(image_id)))
                                 .replace("{name}", &self.tab_file_name(image_id))
                                 .replace("{n}", &n.to_string());
                             self.toasts.push_info(text);
                         }
                     }
                     Err(err) => {
-                        if self.tab_open(image_id)
-                            && self.view.project_path().is_some()
-                            && !is_scratch(image_id)
-                        {
+                        if self.tab_open(image_id) && self.view.project_of_tab(image_id).is_some() {
                             self.dirty_tabs.insert(image_id);
                         }
                         self.toasts.push_warn(loc.t(Key::IndexNotSaved).replace("{err}", &err));

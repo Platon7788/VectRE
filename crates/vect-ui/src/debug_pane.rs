@@ -177,7 +177,7 @@ fn table_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables, total: usize) 
     }
     if cx.section == Section::Handles && !st.attrs_decided {
         let any = cx.meta.handles.iter().any(|h| h.attributes != 0);
-        st.tables[slot].set_column_hidden(tables::H_ATTRS, !any);
+        let _ = st.tables[slot].set_column_hidden(tables::H_ATTRS, !any);
         st.attrs_decided = true;
     }
     let rows = &st.idx[..total];

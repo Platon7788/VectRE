@@ -260,6 +260,19 @@ impl GuiHarness {
         self.run(move |app| app.harness_close(image_id));
     }
 
+    /// MP-1: пользователь закрыл проект `project` в хабе (другие открытые
+    /// остаются).
+    pub fn close_project(&self, project: &Path) {
+        let project = project.to_path_buf();
+        self.run(move |app| app.harness_close_project(&project));
+    }
+
+    /// MP-1: проект `project` открыт в GUI (среди открытых).
+    pub fn project_open(&self, project: &Path) -> bool {
+        let project = project.to_path_buf();
+        self.run(move |app| app.harness_project_open(&project))
+    }
+
     /// Пользователь открыл проект `project` и в хабе — его образ `sample`.
     pub fn open_project(&self, project: &Path, sample: u64) {
         let project = project.to_path_buf();

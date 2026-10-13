@@ -739,21 +739,24 @@ fn pending_comments_drain_into_view_on_set_image_meta() {
     assert_eq!(view.pending_comments_len(), 1);
 }
 
-/// B9a+: открытие нового проекта чистит pending прошлого — их image_id
-/// принадлежат другому digest.
+/// B9a+ / MP-1: ожидающие комментарии проекта живут, пока он открыт:
+/// открытие другого проекта рядом их не трогает, закрытие их проекта —
+/// снимает.
 #[test]
 fn set_project_clears_pending_comments_of_the_previous_project() {
     use std::collections::BTreeMap;
     let id = 7u64;
     let mut view = ViewState::new();
-    view.add_scratch(tab(id, "a.exe", 0));
+    view.set_project(PathBuf::from("old.vectre"), Vec::new());
     let mut pending: BTreeMap<(u64, u64), String> = BTreeMap::new();
     pending.insert((id, 0x1000), "will die".into());
     view.queue_pending_comments(pending);
     assert_eq!(view.pending_comments_len(), 1);
 
     view.set_project(PathBuf::from("new.vectre"), Vec::new());
-    assert_eq!(view.pending_comments_len(), 0, "pending от старого проекта не переносится");
+    assert_eq!(view.pending_comments_len(), 1, "another project open next to it keeps them");
+    view.close_project(std::path::Path::new("old.vectre"));
+    assert_eq!(view.pending_comments_len(), 0, "pending закрытого проекта не переносится");
 }
 
 /// UI-V-13: строки держатся по адресу, поиск строки — бинарный: список в

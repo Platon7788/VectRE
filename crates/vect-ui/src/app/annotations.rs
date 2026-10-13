@@ -15,7 +15,7 @@ use super::{App, RenameState, Unacked, UnackedSeed};
 use crate::i18n::Key;
 use crate::listing_doc::ListingDoc;
 use crate::theme::muted;
-use crate::view::{LoadState, ViewState, is_scratch};
+use crate::view::{LoadState, ViewState};
 use crate::windows::tool_window;
 use crate::worker::Job;
 
@@ -156,16 +156,13 @@ impl App {
         }
     }
 
-    /// Проект, в который пишутся аннотации образа: открытый проект, если
-    /// образ — его (RV-H H3, находка 8). Вкладка scratch живёт рядом с
-    /// проектом, но в нём её нет: её имена и комментарии — только в
-    /// памяти сессии, `.vectre` о них не знает (раньше они уходили туда под
-    /// фиктивным id и оставались сиротами).
+    /// Проект, в который пишутся аннотации образа: проект самой вкладки
+    /// (MP-1: по слоту её id, не «активный» — открыто может быть несколько;
+    /// RV-H H3, находка 8). Вкладка scratch живёт рядом с проектами, но ни в
+    /// одном её нет: её имена и комментарии — в её хранилище образца
+    /// (SCR-1), `.vectre` проекта о них не знает.
     pub(crate) fn annotation_project(&self, image_id: u64) -> Option<PathBuf> {
-        if is_scratch(image_id) {
-            return None;
-        }
-        self.view.project_path().map(Path::to_path_buf)
+        self.view.project_of_tab(image_id).map(Path::to_path_buf)
     }
 
     /// Новое имя функции — из диалога F2 или `N` в листинге: строка и

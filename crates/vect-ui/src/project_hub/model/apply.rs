@@ -35,7 +35,7 @@ pub(super) fn base_view(base: &Base<'_>) -> View {
                 path: path.clone(),
                 was: None,
                 new: false,
-                current: base.current.is_some_and(|c| same_path(c, path)),
+                current: base.current.contains(path),
                 samples,
             }
         })

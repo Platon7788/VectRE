@@ -488,7 +488,8 @@ async fn closed_tabs_and_project_changes_answer_pending_and_late_writes_cleanly(
     assert_eq!(reply(rx).await, AgentReply::Gone(TabGone::Closed));
     assert_eq!(block(|| h.pending_writes()), 0);
 
-    // Вкладка проекта снова; ушла писателю — и проект сменили.
+    // Вкладка проекта снова; ушла писателю — и рядом открыли другой проект
+    // (MP-1: прежний остаётся открытым), а затем прежний закрыли.
     let (tab, other) = block(|| {
         h.open_project(&fx.project, fx.image_id);
         assert!(h.wait_tab(&fx.sample, HANG).is_some());
@@ -512,19 +513,28 @@ async fn closed_tabs_and_project_changes_answer_pending_and_late_writes_cleanly(
     assert!(matches!(reply(rx).await, AgentReply::Done { changed: true, change: Some(c) }
             if c.after == "before_switch"),);
     assert_eq!(disk(&fx).names.get(&(id, key)).map(String::as_str), Some("before_switch"));
-    // Проект сменился — запись во вкладку прежнего: «project changed».
-    let switched = Instant::now();
-    loop {
-        let rx = block(|| h.inject(rename("after_switch")));
-        match reply(rx).await {
-            AgentReply::Gone(TabGone::ProjectChanged) => break,
-            // Проект ещё открывается: вкладка жива, запись — в прежний.
-            AgentReply::Done { .. } => {}
-            other => panic!("{other:?}"),
-        }
-        assert!(switched.elapsed() < HANG, "the project never switched");
+    // MP-1: другой проект открыт рядом — вкладка прежнего жива, запись
+    // идёт в её проект, не в открытый последним.
+    let opened = Instant::now();
+    while !block(|| h.project_open(&other)) {
+        assert!(opened.elapsed() < HANG, "the other project never opened");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let rx = block(|| h.inject(rename("next_to_other")));
+    assert!(matches!(reply(rx).await, AgentReply::Done { changed: true, .. }));
+    assert_eq!(disk(&fx).names.get(&(id, key)).map(String::as_str), Some("next_to_other"));
+    assert!(
+        vect_project::open_patiently(&other, true, HANG)
+            .expect("other")
+            .names()
+            .expect("names")
+            .is_empty(),
+        "nothing went into the other project"
+    );
+    // Прежний проект закрыт — запись во вкладку его: «project changed».
+    block(|| h.close_project(&fx.project));
+    let rx = block(|| h.inject(rename("after_close_project")));
+    assert_eq!(reply(rx).await, AgentReply::Gone(TabGone::ProjectChanged));
     drop(c);
     assert!(block(|| h.shutdown()));
 }

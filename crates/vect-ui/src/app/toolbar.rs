@@ -8,7 +8,7 @@ use super::autoanalyze::strip_analysis_of;
 use crate::confirm::ConfirmKind;
 use crate::i18n::Key;
 use crate::navmap::{NavKey, NavSection};
-use crate::view::{LoadState, is_scratch};
+use crate::view::LoadState;
 
 impl App {
     pub(super) fn consume_tool_hotkeys(&mut self, ui: &Ui) {
@@ -112,14 +112,13 @@ impl App {
     /// (`dirty_tabs`) с прихода нового списка функций в открытом проекте до
     /// ответа писателя `Ok`, и снова — после ошибки записи.
     ///
-    /// Итого `true` ⇔ открыт проект, образ не scratch, его индекс в
+    /// Итого `true` ⇔ открыт проект самой вкладки (MP-1), его индекс в
     /// `dirty_tabs` и сохранить его можно: пользовательские функции образа
     /// прочитаны (`index_incomplete` — индекс без них не пишется, о чём уже
     /// сказал тост `SeedsUnreadable`). Вкладка без проекта (scratch) —
     /// всегда `false`: сохранять некуда, кнопка там выключена.
     pub(crate) fn has_unsaved(&self, image_id: u64) -> bool {
-        self.view.project_path().is_some()
-            && !is_scratch(image_id)
+        self.view.project_of_tab(image_id).is_some()
             && self.dirty_tabs.contains(&image_id)
             && !self.index_incomplete.contains(&image_id)
     }
@@ -255,10 +254,10 @@ impl App {
                     self.paint_aa_start_chip(ui, loc);
                     // Explicit Save — active whenever a project is open;
                     // green while the current tab has something it writes.
-                    let save_active =
-                        enabled && self.view.project_path().is_some() && current.is_some();
+                    let any_project = !self.view.projects().is_empty();
+                    let save_active = enabled && any_project && current.is_some();
                     let dirty = current.is_some_and(|id| self.has_unsaved(id));
-                    let save_tip = if self.view.project_path().is_none() {
+                    let save_tip = if !any_project {
                         loc.t(Key::SaveNoProject)
                     } else if dirty {
                         loc.t(Key::SaveHasUnsaved)
@@ -284,8 +283,8 @@ impl App {
                     // Explicit Reload — picks up changes another writer
                     // (an MCP tool in a separate process) made to the
                     // project's names and comments while this UI was open.
-                    let reload_active = enabled && self.view.project_path().is_some();
-                    let reload_tip = if self.view.project_path().is_some() {
+                    let reload_active = enabled && self.view.active_project().is_some();
+                    let reload_tip = if self.view.active_project().is_some() {
                         loc.t(Key::ReloadFromDisk)
                     } else {
                         loc.t(Key::ReloadNoProject)

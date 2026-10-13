@@ -104,7 +104,7 @@ fn fixture(tag: &str) -> Option<Fixture> {
 fn open_app(fx: &Fixture, seen: &mut Seen) -> App {
     let mut app = App::new(|| {});
     app.phase = Phase::Main;
-    app.pending_hub_sample = Some(fx.image_id);
+    app.pending_hub_sample = Some((fx.project.clone(), fx.image_id));
     app.queue_open(fx.project.clone());
     let id = fx.image_id;
     pump_until(&mut app, seen, "the sample opens", |app, _| {

@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(hex[3], "1F 04 40 04 38 04 32 04 35 04 42 04");
         // Строка таблицы: видимые колонки с заголовком; скрытая не копируется.
         let mut t2 = all_selected(1);
-        t2.set_column_hidden(crate::strings_window::COL_SEG, true);
+        assert!(t2.set_column_hidden(crate::strings_window::COL_SEG, true));
         let row = copied(CopyAs::Row, &rows, &t2).text;
         let lines: Vec<&str> = row.lines().collect();
         assert_eq!(lines[0], "ADDR\tKIND\tLEN\tTEXT\tXREF");

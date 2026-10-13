@@ -146,7 +146,9 @@ impl App {
 
     /// Ключ контекста — то, что видит агент (см. модуль).
     fn agent_ctx_key(&self) -> CtxKey {
-        let project = self.view.project_path().map(PathBuf::from);
+        // MP-1: агенту — активный проект; проект каждой вкладки — `in_project`
+        // (адресация по проекту — MP-3).
+        let project = self.view.active_project().map(PathBuf::from);
         let tabs = self
             .view
             .images()

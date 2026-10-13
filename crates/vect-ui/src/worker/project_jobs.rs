@@ -15,7 +15,7 @@ use super::protocol::{Job, Msg, ProjectFileOp};
 use super::{Out, ProjectSink};
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 use crate::project_writer::Session;
-use crate::view::{ImageTab, is_scratch, scratch_image_id};
+use crate::view::{ImageTab, is_scratch, record_of, scratch_image_id};
 
 pub(super) fn try_load_function_index(
     io: &ProjectSink,
@@ -110,22 +110,24 @@ pub(super) fn handle_project_job(
             Msg::ProjectImages { path: project, result }
         }
         Job::RemoveImage { project, image_id } => {
-            match remove_image_from_project(session, &project, image_id) {
+            match remove_image_from_project(session, &project, record_of(image_id)) {
                 Ok(()) => Msg::RemovedImage { image_id },
                 Err(err) => Msg::OpenFailed { err },
             }
         }
-        Job::MoveImage { from, image_id, to } => match move_image(session, &from, image_id, &to) {
-            Ok(new_id) => Msg::MovedImage { from, image_id, to, new_id },
-            Err(err) => Msg::OpenFailed { err },
-        },
+        Job::MoveImage { from, image_id, to } => {
+            match move_image(session, &from, record_of(image_id), &to) {
+                Ok(new_id) => Msg::MovedImage { from, image_id, to, new_id },
+                Err(err) => Msg::OpenFailed { err },
+            }
+        }
         Job::PersistFunctionIndex { project, image_id, index, source } => {
             // D3-C1 / D4-D3 (аудит 2026-09-23): раньше только `warn!` в
             // журнал — ошибка сохранения индекса функций терялась. Теперь
             // `Result` едет в `Msg::FunctionIndexSaved`, App показывает
             // toast (`Msg::FunctionIndexSaved` handler + Key::IndexNotSaved).
-            let result =
-                session.with(&project, |p| p.set_function_index(image_id, &index, &source));
+            let result = session
+                .with(&project, |p| p.set_function_index(record_of(image_id), &index, &source));
             if let Err(err) = &result {
                 tracing::warn!(image_id, error = %err, "function index save failed");
             } else {
@@ -170,7 +172,8 @@ pub(super) fn handle_project_job(
             // Только файл: живой слот получает seed своим заданием пула
             // (`Job::ApplySeeds`, барьер записи — модуль `seeds`), которое App
             // шлёт вместе с этим (MG-1).
-            let result = session.with(&project, |p| p.add_user_function_by(image_id, rva, &origin));
+            let result = session
+                .with(&project, |p| p.add_user_function_by(record_of(image_id), rva, &origin));
             Msg::UserFunctionAdded { image_id, rva, result, ticket }
         }
         Job::ReadOwners { project } => {
@@ -192,9 +195,10 @@ pub(super) fn handle_project_job(
 }
 
 /// SCR-1: id образа в файле правки: у вкладки без проекта (scratch id) —
-/// единственный образ её хранилища образца, иначе — тот же id проекта.
+/// единственный образ её хранилища образца, иначе — номер записи проекта
+/// (MP-1: id вкладки несёт ещё и слот проекта, [`record_of`]).
 fn target_id(p: &Project, image_id: u64) -> Result<u64, vect_project::Error> {
-    if is_scratch(image_id) { p.sample_image_id() } else { Ok(image_id) }
+    if is_scratch(image_id) { p.sample_image_id() } else { Ok(record_of(image_id)) }
 }
 
 /// SCR-1: [`Job::SampleStore`] на писателе — через ту же сессию, что и

@@ -44,9 +44,9 @@ pub(crate) use confirm_dialog::show_confirm;
 pub(crate) use exec::{Claim, HUB_TAG, is_hub_tag};
 use exec::{Exec, Next};
 pub(crate) use frame::show;
-pub(crate) use model::same_path;
 pub(crate) use model::{Action, Effect, FreeEntry};
 use model::{Base, Op, Plan, Reject, SampleMeta, View};
+pub(crate) use model::{Open, project_label, same_path};
 use probe::Prober;
 use registry::FreeRegistry;
 use rows::{FreeRow, TreeRow, TreeWhat};
@@ -99,8 +99,9 @@ pub enum HubRequest {
     Accept(Option<Focus>),
     /// Существующий `.vectre` добавлен в список (в недавние проекты).
     RememberProject(PathBuf),
-    /// Закрыть проект рабочей области (файлы не меняются).
-    CloseWorkspaceProject,
+    /// Закрыть этот проект рабочей области (файлы не меняются; MP-1 —
+    /// другие открытые остаются).
+    CloseWorkspaceProject(PathBuf),
 }
 
 /// Итог подтверждения.
@@ -391,7 +392,7 @@ impl ProjectModalState {
     /// `Some(focus)` — исполнять можно сейчас.
     pub fn request_accept(
         &mut self,
-        current: Option<&Path>,
+        current: Open<'_>,
         focus: Option<Focus>,
     ) -> Option<Option<Focus>> {
         if !self.plan.is_empty() && self.plan.is_destructive() {
@@ -427,7 +428,7 @@ impl ProjectModalState {
     }
 
     /// Начать исполнение плана. `false` — план пуст.
-    pub fn start(&mut self, current: Option<&Path>, focus: Option<Focus>) -> bool {
+    pub fn start(&mut self, current: Open<'_>, focus: Option<Focus>) -> bool {
         if self.plan.is_empty() {
             return false;
         }
@@ -530,14 +531,10 @@ impl ProjectModalState {
     /// Тесты: отложить «добавить в свободные».
     #[cfg(test)]
     pub fn stage_free_for_test(&mut self, path: PathBuf) {
-        self.stage(None, Locale::En, vec![Op::AddFree(SampleMeta::of_path(path))]);
+        self.stage(Open::default(), Locale::En, vec![Op::AddFree(SampleMeta::of_path(path))]);
     }
 
-    fn with_base<R>(
-        &mut self,
-        current: Option<&Path>,
-        f: impl FnOnce(&mut Plan, &Base<'_>) -> R,
-    ) -> R {
+    fn with_base<R>(&mut self, current: Open<'_>, f: impl FnOnce(&mut Plan, &Base<'_>) -> R) -> R {
         let wanted = &self.peek_wanted;
         let loading = |p: &Path| wanted.iter().any(|w| w == p);
         let base = Base {
@@ -551,7 +548,7 @@ impl ProjectModalState {
     }
 
     /// Принять пачку правок; первая причина отказа — в строку состояния.
-    fn stage(&mut self, current: Option<&Path>, locale: Locale, ops: Vec<Op>) {
+    fn stage(&mut self, current: Open<'_>, locale: Locale, ops: Vec<Op>) {
         if ops.is_empty() {
             return;
         }

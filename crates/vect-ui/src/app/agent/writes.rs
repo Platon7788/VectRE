@@ -109,11 +109,16 @@ impl App {
     /// инструмент, мог устареть).
     fn write_target(&self, tab: TabRef) -> Result<(u64, Arc<vect_image::Image>), TabGone> {
         let (id, image) = self.live_tab(tab)?;
-        if self.view.project_path().is_none() {
-            return Err(TabGone::NoProject);
-        }
         if is_scratch(id) {
-            return Err(TabGone::NotInProject);
+            return Err(if self.view.projects().is_empty() {
+                TabGone::NoProject
+            } else {
+                TabGone::NotInProject
+            });
+        }
+        // MP-1: запись — в проект самой вкладки (`annotation_project`).
+        if self.view.project_of_tab(id).is_none() {
+            return Err(TabGone::NoProject);
         }
         Ok((id, image))
     }

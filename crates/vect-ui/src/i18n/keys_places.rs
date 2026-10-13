@@ -82,6 +82,19 @@ macro_rules! place_keys {
         "«{name}» уже есть в проекте (образец #{id}) — второй раз не добавлен",
         "«{name}» is already in the project (sample #{id}) — not added a second time",
     ),
+    ProjectRecordTooLarge => (
+        "Проект {project} не открыт: номер образца #{id} больше 4294967295 — такой номер вкладке не дать",
+        "Project {project} is not opened: sample number #{id} is above 4294967295 — a tab cannot carry it",
+    ),
+    StatusProjectsOpen => ("открыто проектов: {n}", "{n} projects open"),
+    DropSeveralProjects => (
+        "«{name}» не добавлен: открыто несколько проектов, а текущая вкладка — без проекта. Выберите вкладку нужного проекта или добавьте файл в хабе проектов.",
+        "«{name}» is not added: several projects are open and the current tab has no project. Select a tab of the project you mean, or add the file in the project hub.",
+    ),
+    UndoSeveralProjects => (
+        "Отмена правок агента — по одному проекту, а открыто несколько. Закройте лишние проекты и повторите.",
+        "Undoing an agent's edits works on one project and several are open. Close the other projects and try again.",
+    ),
             $($($more)*)?
         }
     };

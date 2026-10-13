@@ -1,7 +1,6 @@
 //! Вкладки и проект: список образов, текущая вкладка, мета образа, слоты воркера, версии карты.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
 
 #[cfg(doc)]
 use super::FunctionRow;
@@ -32,15 +31,6 @@ impl ViewState {
         self.image_map_version.get(&image_id).copied().unwrap_or(0)
     }
 
-    /// Без проекта — один файл, колонка библиотеки свёрнута.
-    pub fn library_collapsed(&self) -> bool {
-        self.project_path.is_none()
-    }
-
-    pub fn project_path(&self) -> Option<&Path> {
-        self.project_path.as_deref()
-    }
-
     pub fn images(&self) -> &[ImageTab] {
         &self.images
     }
@@ -54,19 +44,8 @@ impl ViewState {
         self.images.iter().find(|img| img.image_id == id)
     }
 
-    /// Открыть проект: его образы — вкладки; scratch-вкладки сессии остаются
-    /// в конце списка со всем своим анализом. Текущая — первый образ
-    /// проекта, а без них — первая (оставшаяся) scratch-вкладка.
-    pub fn set_project(&mut self, path: PathBuf, images: Vec<ImageTab>) {
-        self.project_path = Some(path);
-        self.replace_project_tabs(images);
-        // B9a: pending от прежнего проекта устарел (их image_id — из старого
-        // digests, к новым не привяжется).
-        self.pending_comments.clear();
-    }
-
-    /// Добавить образ без проекта. `project_path` не трогает: scratch живёт
-    /// и рядом с открытым проектом. Вкладка с таким id уже есть (тот же файл
+    /// Добавить образ без проекта. Проекты не трогает: scratch живёт и
+    /// рядом с открытыми проектами. Вкладка с таким id уже есть (тот же файл
     /// брошен второй раз) — только выбирается, ничего не открывается заново.
     pub fn add_scratch(&mut self, image: ImageTab) {
         let id = image.image_id;
@@ -91,37 +70,8 @@ impl ViewState {
         self.images.iter().find(|img| img.sha256 == *sha256).map(|img| img.image_id)
     }
 
-    /// Close project: drop its path and tabs; scratch tabs stay.
-    pub fn close_project(&mut self) {
-        self.project_path = None;
-        self.replace_project_tabs(Vec::new());
-    }
-
-    /// UI-V-1 (аудит 2026-09-23): id образов проекта — маленькие целые
-    /// redb (с 1), у двух проектов они совпадают. Смена проекта обязана
-    /// забыть **всё** по каждому не-scratch id — иначе образ 1 нового
-    /// проекта показывал бы функции / снимки / строки образа 1 старого.
-    /// Забываются и проектные аннотации (overlay, комментарии, pending):
-    /// новый проект приносит свои.
-    fn replace_project_tabs(&mut self, images: Vec<ImageTab>) {
-        let mut stale: BTreeSet<u64> = self.known_image_ids();
-        stale.retain(|id| !is_scratch(*id));
-        for id in stale {
-            self.forget_image(id);
-            self.drop_image_annotations(id);
-        }
-        self.pending_comments.retain(|&(id, _), _| is_scratch(id));
-        let scratch: Vec<ImageTab> =
-            self.images.drain(..).filter(|img| is_scratch(img.image_id)).collect();
-        self.images = images;
-        self.images.extend(scratch);
-        self.current_tab = self.images.first().map(|img| img.image_id);
-        self.clear_sync();
-        self.status = None;
-    }
-
     /// Все id, о которых вид что-то помнит (вкладки и любые карты по образу).
-    fn known_image_ids(&self) -> BTreeSet<u64> {
+    pub(super) fn known_image_ids(&self) -> BTreeSet<u64> {
         let mut ids: BTreeSet<u64> = self.images.iter().map(|img| img.image_id).collect();
         ids.extend(self.functions.keys().copied());
         ids.extend(self.current_rva.keys().copied());
@@ -246,11 +196,6 @@ impl ViewState {
         }
     }
 
-    /// Retarget the open project path after a rename on disk.
-    pub fn set_project_path_only(&mut self, path: PathBuf) {
-        self.project_path = Some(path);
-    }
-
     /// Append an image tab (project add). Selects the new tab.
     pub fn push_image(&mut self, image: ImageTab) {
         self.push_image_ex(image, true);
@@ -267,6 +212,7 @@ impl ViewState {
         }
         if select {
             self.current_tab = Some(id);
+            self.note_tab_project(id);
         }
         self.status = None;
     }
@@ -279,6 +225,7 @@ impl ViewState {
             self.clear_sync();
         }
         self.current_tab = Some(image_id);
+        self.note_tab_project(image_id);
         self.status = None;
         true
     }

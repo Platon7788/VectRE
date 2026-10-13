@@ -9,7 +9,7 @@ use super::*;
 #[test]
 fn a_project_reload_applies_names_and_comments_and_keeps_unacked_edits() {
     let mut app = app_with_project_image();
-    let path = app.view.project_path().unwrap().to_path_buf();
+    let path = app.view.active_project().unwrap().to_path_buf();
     let base = 0x1400_0000u64;
     let reload = |overlay: &[((u64, u64), &str)], comments: &[((u64, u64), &str)]| {
         Msg::ProjectOverlayReloaded {
@@ -150,7 +150,7 @@ fn a_rename_reaches_the_callers_c_graph_names_map_and_xrefs() {
 #[test]
 fn a_failed_or_orphaned_manual_reload_leaves_no_spurious_toast() {
     let mut app = app_with_project_image();
-    let path = app.view.project_path().unwrap().to_path_buf();
+    let path = app.view.active_project().unwrap().to_path_buf();
     let done = app.locale().t(Key::ReloadDone);
     let unchanged = |path: &Path| Msg::ProjectOverlayReloaded {
         path: path.to_path_buf(),
@@ -186,7 +186,7 @@ fn a_failed_or_orphaned_manual_reload_leaves_no_spurious_toast() {
 #[test]
 fn a_closed_tabs_unacked_rename_survives_a_stale_reload() {
     let mut app = app_with_project_image();
-    let path = app.view.project_path().unwrap().to_path_buf();
+    let path = app.view.active_project().unwrap().to_path_buf();
     let reload = |overlay: &[((u64, u64), &str)]| Msg::ProjectOverlayReloaded {
         path: path.clone(),
         overlay: overlay.iter().map(|(k, v)| (*k, v.to_string())).collect(),
@@ -218,9 +218,12 @@ fn a_closed_tabs_unacked_rename_survives_a_stale_reload() {
     app.handle_msg(Msg::Renamed { image_id: 1, rva: 0x3000, result: Ok(()), ticket: 0 });
     assert_eq!(app.unacked_renames.len(), 1);
 
-    // Another project: the old project's edits are not guarded there.
+    // MP-1: another project opened next to it keeps this project's guards;
+    // closing this project drops them.
     let other = std::env::temp_dir().join("vect-ui-h3-other.vectre");
     app.handle_msg(opened_project(&other, BTreeMap::new()));
+    assert_eq!(app.unacked_renames.len(), 1, "opening another project keeps the guards");
+    app.close_project(&path);
     assert!(app.unacked_renames.is_empty() && app.unacked_comments.is_empty());
 }
 
@@ -231,7 +234,7 @@ fn a_closed_tabs_unacked_rename_survives_a_stale_reload() {
 #[test]
 fn a_reload_during_an_unacked_unname_shows_the_name_without_overlay() {
     let mut app = app_with_project_image();
-    let path = app.view.project_path().unwrap().to_path_buf();
+    let path = app.view.active_project().unwrap().to_path_buf();
     let addr = 0x1400_3000;
     let plain = app.view.row_at_addr(1, addr).unwrap().name.clone();
     app.apply_rename(1, 0x3000, "mine".into());
@@ -258,7 +261,7 @@ fn a_reload_during_an_unacked_unname_shows_the_name_without_overlay() {
 #[test]
 fn scratch_annotations_stay_in_the_session_and_survive_a_project_reload() {
     let mut app = app_with_project_image();
-    let path = app.view.project_path().unwrap().to_path_buf();
+    let path = app.view.active_project().unwrap().to_path_buf();
     let s = crate::SCRATCH_IMAGE_ID;
     let base = 0x1400_0000u64;
     app.view.add_scratch(scratch_tab_id("solo.exe", s));

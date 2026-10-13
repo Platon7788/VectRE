@@ -59,7 +59,6 @@ use crate::mcp_host::{
     Bridge, Envelope, HostConfig, HostStatus, McpHost, McpJournal, UiLink, Waker,
 };
 use crate::settings::model::JournalArgs;
-use crate::view::is_scratch;
 // `super::Phase` в `harness_api` (дочерний модуль) идёт через этот импорт.
 #[cfg(any(test, feature = "test-harness"))]
 use super::Phase;
@@ -269,8 +268,9 @@ pub(crate) struct AgentSide {
     /// MCP-1: правки после последнего `Job::ReadOwners` — его ответ их не
     /// видел (писатель исполняет задания по порядку), они ложатся поверх.
     pub(crate) owners_since_read: HashMap<(u64, vect_project::ItemKind, u64), String>,
-    /// MCP-1: отмены по агенту у писателя: номер → (агент, ответ агенту).
-    undos: HashMap<u64, (String, Option<Envelope>)>,
+    /// MCP-1: отмены по агенту у писателя: номер → (агент, ответ агенту,
+    /// проект отмены — MP-1).
+    undos: HashMap<u64, (String, Option<Envelope>, std::path::PathBuf)>,
     /// MCP-1: видимые адреса листинга вкладки (первая и последняя строка).
     pub(crate) visible: HashMap<u64, (u64, u64)>,
     /// MCP-1: вкладки, о конце анализа которых кольцо уже знает.
@@ -572,15 +572,18 @@ impl App {
         }
     }
 
-    /// Смена проекта (`forget_project_state`): вкладки прежнего проекта —
-    /// запись агента в них отвечает «the project changed in the GUI».
-    pub(super) fn note_project_change(&mut self) {
-        self.agent.gone_with_project = self
+    /// Проект слота `slot` закрывается (`App::close_project`): вкладки этого
+    /// проекта — запись агента в них отвечает «the project changed in the
+    /// GUI». MP-1: вкладки других открытых проектов этим не помечаются;
+    /// пометки прежних закрытий остаются (эпохи уникальны за сессию).
+    pub(super) fn note_project_change(&mut self, slot: u32) {
+        let gone: Vec<(u64, u64)> = self
             .image_epoch
             .iter()
-            .filter(|(id, _)| !is_scratch(**id))
+            .filter(|(id, _)| crate::view::slot_of(**id) == Some(slot))
             .map(|(&id, &epoch)| (id, epoch))
             .collect();
+        self.agent.gone_with_project.extend(gone);
     }
 
     /// Вкладку закрыли: агент её больше не видит; `make_function`, ждущий

@@ -12,7 +12,10 @@ impl App {
     /// egui-winit already maps OS drag-drop into `raw.dropped_files` /
     /// `hovered_files`. One policy for the whole shell:
     /// - `.vectre` → open that project
-    /// - image + project open → persist via `AddImage`
+    /// - image + project open → persist via `AddImage` into the project of
+    ///   the current tab, or the only open project (MP-1); several projects
+    ///   and no project tab current → refused with a toast (which project
+    ///   is a guess)
     /// - image otherwise → open as scratch
     pub(super) fn consume_file_drops(&mut self, ui: &Ui) {
         let (hovered, dropped) =
@@ -27,7 +30,8 @@ impl App {
             return;
         }
         if !hovered.is_empty() {
-            paint_drop_overlay(ui, self.locale(), self.view.project_path().is_some(), &hovered);
+            let into_project = !self.view.projects().is_empty();
+            paint_drop_overlay(ui, self.locale(), into_project, &hovered);
         }
         for file in dropped {
             self.handle_dropped_path(file.path().to_path_buf());
@@ -35,15 +39,31 @@ impl App {
     }
 
     pub(super) fn handle_dropped_path(&mut self, path: PathBuf) {
-        match classify_drop(&path, self.view.project_path().is_some()) {
+        match classify_drop(&path, !self.view.projects().is_empty()) {
             DropAction::Open => self.queue_open(path),
-            DropAction::AddToProject => {
-                if let Some(project) = self.view.project_path().map(Path::to_path_buf) {
-                    self.queue_add_image(project, path);
-                } else {
-                    self.queue_open(path);
+            DropAction::AddToProject => match self.drop_target_project() {
+                Some(project) => self.queue_add_image(project, path),
+                None => {
+                    let loc = self.locale();
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                    self.toasts.push_warn(
+                        loc.t(Key::DropSeveralProjects)
+                            .replace("{name}", &name.unwrap_or_else(|| path.display().to_string())),
+                    );
                 }
-            }
+            },
+        }
+    }
+
+    /// MP-1: проект, в который ляжет брошенный образ, — проект текущей
+    /// вкладки или единственный открытый. `None` — открыто несколько, а
+    /// текущая вкладка без проекта (или вкладок нет): выбор — догадка.
+    pub(super) fn drop_target_project(&self) -> Option<PathBuf> {
+        let of_tab = self.view.current_tab().and_then(|id| self.view.project_of_tab(id));
+        match (of_tab, self.view.projects()) {
+            (Some(p), _) => Some(p.to_path_buf()),
+            (None, [only]) => Some(only.path.clone()),
+            _ => None,
         }
     }
 }

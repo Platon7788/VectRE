@@ -18,6 +18,9 @@ use super::lane::RecentChange;
 use crate::worker::Job;
 use crate::worker::OwnerKey;
 
+/// MP-1: ответ `undo_origin` агенту, когда открыто несколько проектов.
+const UNDO_SEVERAL_PROJECTS: &str = "several projects are open in the VectRE GUI and      undo_origin works on one project — close the other projects in the GUI, then call it again";
+
 /// Правка, только что легшая в вид.
 #[derive(Debug, Clone)]
 pub(in crate::app) struct Edit {
@@ -132,33 +135,31 @@ impl App {
             .then(|| Refusal::HumanOwned { kind, current: shown.to_owned(), at_ms: 0 }.to_string())
     }
 
-    /// `Msg::ProjectOwners`: владельцы открытого проекта.
+    /// `Msg::ProjectOwners`: владельцы открытого проекта слота `slot`
+    /// (ключи — уже id его вкладок, `App::project_owners_loaded`); владельцы
+    /// других проектов остаются (MP-1).
     pub(in crate::app) fn agent_owners_loaded(
         &mut self,
-        path: &std::path::Path,
+        slot: u32,
         owners: Result<Vec<(OwnerKey, String)>, String>,
     ) {
-        if self.view.project_path() != Some(path) {
-            return;
-        }
         match owners {
             Ok(rows) => {
+                let mine = |id: u64| crate::view::slot_of(id) == Some(slot);
+                self.agent.owners.retain(|&(id, _, _), _| !mine(id));
+                self.agent.owners.extend(rows);
                 // Правки, легшие в очередь писателя после чтения, — поверх.
-                let mut owners: std::collections::HashMap<_, _> = rows.into_iter().collect();
-                owners.extend(self.agent.owners_since_read.iter().map(|(k, v)| (*k, v.clone())));
-                self.agent.owners = owners;
+                let since: Vec<(OwnerKey, String)> = self
+                    .agent
+                    .owners_since_read
+                    .iter()
+                    .filter(|((id, _, _), _)| mine(*id))
+                    .map(|(k, v)| (*k, v.clone()))
+                    .collect();
+                self.agent.owners.extend(since);
                 self.agent.mcp2.owners_gen += 1;
             }
             Err(err) => tracing::warn!(%err, "project owners not read"),
-        }
-    }
-
-    /// Проект открыт или перечитан — владельцев заново.
-    pub(in crate::app) fn request_owners(&mut self) {
-        if let Some(project) = self.view.project_path().map(std::path::Path::to_path_buf) {
-            // Правки до этой точки — в очереди писателя раньше чтения.
-            self.agent.owners_since_read.clear();
-            self.send_job(Job::ReadOwners { project });
         }
     }
 
@@ -166,7 +167,23 @@ impl App {
     /// — консоль MCP «Отменить всё агента»): писатель проекта откатывает,
     /// вид перечитывает проект. `env` — ответ агенту, если звал он.
     pub(crate) fn undo_agent(&mut self, origin: String, env: Option<crate::mcp_host::Envelope>) {
-        let Some(project) = self.view.project_path().map(std::path::Path::to_path_buf) else {
+        // MP-1: правки агента живут в проекте; при нескольких открытых
+        // проектах «какой» — неоднозначно, догадки нет (адрес проекта —
+        // MP-3).
+        if self.view.projects().len() > 1 {
+            match env {
+                Some(env) => self
+                    .agent
+                    .ready
+                    .push((env, vect_mcp::AgentReply::Failed(UNDO_SEVERAL_PROJECTS.to_owned()))),
+                None => {
+                    let loc = self.locale();
+                    self.toasts.push_warn(loc.t(crate::i18n::Key::UndoSeveralProjects));
+                }
+            }
+            return;
+        }
+        let Some(project) = self.view.active_project().map(std::path::Path::to_path_buf) else {
             if let Some(env) = env {
                 self.agent
                     .ready
@@ -175,7 +192,7 @@ impl App {
             return;
         };
         let ticket = self.next_ticket();
-        self.agent.undos.insert(ticket, (origin.clone(), env));
+        self.agent.undos.insert(ticket, (origin.clone(), env, project.clone()));
         self.send_job(Job::UndoOrigin { project, origin, ticket });
     }
 
@@ -186,13 +203,13 @@ impl App {
         ticket: u64,
         result: Result<vect_project::UndoReport, String>,
     ) {
-        let Some((origin, env)) = self.agent.undos.remove(&ticket) else { return };
+        let Some((origin, env, project)) = self.agent.undos.remove(&ticket) else { return };
         let reply = match &result {
             Ok(report) => {
-                if let Some(project) = self.view.project_path().map(std::path::Path::to_path_buf) {
+                if self.view.project_slot(&project).is_some() {
+                    self.request_owners(&project);
                     self.send_job(Job::ReloadProjectOverlay { project });
                 }
-                self.request_owners();
                 if report.reverted > 0 {
                     let text = format!("{} edits of {}", report.reverted, label(&origin));
                     self.agent.changes.push(

@@ -2,11 +2,13 @@
 
 use super::*;
 
-/// UI-V-1 (аудит 2026-09-23): id образов проекта — маленькие целые с
-/// 1, у двух проектов совпадают. После смены проекта образ 1 нового
-/// проекта не должен показать ничего от образа 1 старого — ни строк, ни
-/// снимков, ни строк-литералов, ни имён / комментариев, ни документа
-/// листинга, ни таблиц; ответ воркера старой вкладки отбрасывается.
+/// UI-V-1 (аудит 2026-09-23): номера записей проекта — маленькие целые с
+/// 1, у двух проектов совпадают. MP-1: образ 1 второго открытого проекта —
+/// другая вкладка (id со слотом проекта) и не показывает ничего от образа 1
+/// первого — ни строк, ни снимков, ни имён / комментариев; первый при этом
+/// остаётся как был. Закрытие первого проекта забывает всё его — строки,
+/// строки-литералы, документ листинга, таблицы; ответ воркера его вкладки
+/// отбрасывается.
 #[test]
 fn switching_projects_forgets_everything_of_the_old_image_with_the_same_id() {
     let mut app = App::new(|| {});
@@ -50,42 +52,67 @@ fn switching_projects_forgets_everything_of_the_old_image_with_the_same_id() {
     assert!(app.docs.contains_key(&1));
 
     app.handle_msg(opened_project(&p2, BTreeMap::new()));
-    app.view.push_image_ex(project_tab(1, "new.exe"), true);
+    let b1 = crate::view::project_tab_id(1, 1).expect("slot 1, record 1");
+    app.view.push_image_ex(project_tab(b1, "new.exe"), true);
 
-    assert!(app.view.functions_of(1).is_none(), "no rows of the old image 1");
-    assert!(app.view.snapshot_of(1, 0x1000).is_none(), "no snapshot of the old image 1");
+    // The second project's image 1 is a tab of its own.
+    assert!(app.view.functions_of(b1).is_none(), "no rows of the other image 1");
+    assert!(app.view.snapshot_of(b1, 0x1000).is_none(), "no snapshot of the other image 1");
+    assert_eq!(app.view.overlay_name(b1, 0x1000), None, "no names of the other project");
+    assert_eq!(app.view.comment(b1, 0x1400_1010), None, "no comments of the other project");
+    assert!(app.view.needs_functions_load(b1), "the new image 1 is loaded afresh");
+    assert!(!app.analysis_unlocked.contains(&b1), "the new image 1 is locked until offered");
+    assert_ne!(app.epoch_of(b1), old_epoch);
+    // ...and the first project's image 1 is untouched.
+    assert!(matches!(app.view.functions_of(1), Some(LoadState::Ready(_))));
+    assert_eq!(app.view.overlay_name(1, 0x1000), Some("old_project_name"));
+    assert!(app.docs.contains_key(&1));
+
+    app.close_project(&p1);
+    assert!(app.view.functions_of(1).is_none(), "no rows of the closed image 1");
+    assert!(app.view.snapshot_of(1, 0x1000).is_none(), "no snapshot of the closed image 1");
     assert!(app.view.nav_status_of(1, 0x1000).is_none(), "no navigator colour either");
-    assert!(app.view.strings_of(1).is_none(), "no strings of the old image 1");
+    assert!(app.view.strings_of(1).is_none(), "no strings of the closed image 1");
     assert!(!app.view.is_slot_open(1), "the old worker slot is not ours");
-    assert_eq!(app.view.overlay_name(1, 0x1000), None, "no names of the old project");
-    assert_eq!(app.view.comment(1, 0x1400_1010), None, "no comments of the old project");
+    assert_eq!(app.view.overlay_name(1, 0x1000), None, "no names of the closed project");
+    assert_eq!(app.view.comment(1, 0x1400_1010), None, "no comments of the closed project");
     assert_eq!(app.view.pending_comments_len(), 0);
-    assert!(app.view.needs_functions_load(1), "the new image 1 is loaded afresh");
-    assert!(!app.docs.contains_key(&1), "no listing document of the old image");
+    assert!(!app.docs.contains_key(&1), "no listing document of the closed image");
     assert!(!app.tables.contains_key(&1));
     assert!(!app.sample_sections.contains_key(&1));
     assert!(!app.names_arc_cache.contains_key(&1));
-    assert!(!app.analysis_unlocked.contains(&1), "the new image 1 is locked until offered");
+    assert!(!app.analysis_unlocked.contains(&1));
+    assert!(app.view.images().iter().any(|i| i.image_id == b1), "the other project's tab stays");
 
-    // A reply of the old tab still in flight is not the new tab's.
+    // A reply of the closed tab still in flight is not ours; the same
+    // record opened again later is a new epoch.
+    let late = Msg::Functions { image_id: 1, bits: 64, base: 0, entry: None, rows: six_rows() };
+    assert!(app.is_stale_reply(old_epoch, &late));
+    app.handle_msg(opened_project(&p1, BTreeMap::new()));
+    app.view.push_image_ex(project_tab(1, "old.exe"), true);
     let new_epoch = app.epoch_of(1);
     assert_ne!(new_epoch, old_epoch);
-    let late = Msg::Functions { image_id: 1, bits: 64, base: 0, entry: None, rows: six_rows() };
     assert!(app.is_stale_reply(old_epoch, &late));
     assert!(!app.is_stale_reply(new_epoch, &late));
 }
 
 /// UI-C-1: watcher `.vectre` жив после открытия проекта — раньше
-/// `forget_project_state` обнулял его сразу после запуска.
+/// `forget_project_state` обнулял его сразу после запуска. MP-1: у каждого
+/// открытого проекта свой; закрытие одного снимает только его.
 #[test]
 fn the_project_watcher_survives_opening_a_project() {
     let mut app = App::new(|| {});
     app.phase = Phase::Main;
     let path = std::env::temp_dir().join(format!("vect-ui-uic1-{}.vectre", std::process::id()));
+    let other = std::env::temp_dir().join(format!("vect-ui-uic1b-{}.vectre", std::process::id()));
     app.handle_msg(opened_project(&path, BTreeMap::new()));
-    assert!(app.project_watcher.is_some(), "MCP writes must keep reloading the UI");
-    app.forget_project_state();
-    assert!(app.project_watcher.is_some(), "forgetting images does not drop the watcher");
+    assert!(app.project_watchers.contains_key(&path), "MCP writes must keep reloading the UI");
+    app.handle_msg(opened_project(&other, BTreeMap::new()));
+    assert!(app.project_watchers.contains_key(&path), "opening another project keeps it");
+    assert!(app.project_watchers.contains_key(&other));
+    app.close_project(&other);
+    assert!(app.project_watchers.contains_key(&path), "closing another project keeps it");
+    assert!(!app.project_watchers.contains_key(&other), "the closed project's watcher is gone");
 }
 
 /// Закрытая вкладка образа проекта не теряет его аннотации: overlay
