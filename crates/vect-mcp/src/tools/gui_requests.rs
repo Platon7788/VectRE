@@ -73,16 +73,17 @@ fn find_request(ctx: &GuiContext, ticket: u64) -> Option<&CloseRequest> {
 impl VectServer {
     #[tool(
         name = "gui_open",
-        description = "Открыть образ (PE, дамп или папку дампа) в GUI вкладкой — как перетаскивание; уже открытый — его вкладка (одна на образец в каждом проекте и одна без проекта; копия под другим путём — та же). Ответ: идентификатор, вкладка, `in_project` и `project`. `project` — открытый проект GUI (путь или имя), чьей вкладкой станет файл: его образец, иначе отказ; файл во вкладках нескольких проектов без `project` — отказ со списком. Файл вне проектов — вкладка без проекта; `into_project: true` — стадия SCR-2 (сейчас — `warning`). `open` у GUI-хоста делает то же.",
+        description = "Открыть образ (PE, дамп, папку дампа, сырой регион — аргументы как у `open`) в GUI вкладкой — как перетаскивание; уже открытый — его вкладка (одна на образец в каждом проекте и одна без проекта; копия под другим путём — та же). Ответ: идентификатор, вкладка, `in_project` и `project`. `project` — открытый проект GUI (путь или имя), чьей вкладкой станет файл: его образец, иначе отказ; файл во вкладках нескольких проектов без `project` — отказ со списком. Файл вне проектов — вкладка без проекта; `into_project: true` — стадия SCR-2 (сейчас — `warning`). `open` у GUI-хоста делает то же.",
         output_schema = schema_for_type::<GuiOpenOut>()
     )]
     async fn gui_open(
         &self,
-        Parameters(GuiOpenArgs { path, project, into_project }): Parameters<GuiOpenArgs>,
+        Parameters(GuiOpenArgs { path, project, into_project, region }): Parameters<GuiOpenArgs>,
     ) -> Result<CallToolResult, McpError> {
         if self.ws.gui_backend().is_none() {
             return Err(invalid(GuiActionFailure::NotGui("gui_open")));
         }
+        self.remember_region_args(&path, &region)?;
         let (id, slot, warning) =
             self.ws.open_image_in(path.clone(), project).await.map_err(open_failed)?;
         let tab = slot.gui_tab().map_or(0, |t| t.gui_id);
@@ -107,6 +108,7 @@ impl VectServer {
         if let Some(w) = &warning {
             let _ = write!(text, "\nwarning: {w}");
         }
+        super::images::region_notes(slot.image(), &mut text);
         text.push('\n');
         let out = GuiOpenOut { image: id.0, path, tab, in_project, project, warning };
         both(text, &out)

@@ -29,7 +29,7 @@ pub use gui::*;
 pub use samples::*;
 pub use text_data::*;
 
-/// `open(path, project?)`.
+/// `open(path, project?, base?, bits?, code?)`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct OpenArgs {
     /// Путь к PE-файлу (`.exe`, `.dll`); печатается в заголовках как дан.
@@ -40,6 +40,26 @@ pub struct OpenArgs {
     /// вкладками нескольких проектов. У отдельного сервера — его проект.
     #[serde(default)]
     pub project: Option<String>,
+    #[serde(flatten)]
+    pub region: RegionArgs,
+}
+
+/// RGN-3: ответ «база и разрядность» для файла сырого региона (`.bin` без
+/// заголовка PE). Файл с именем дампера `region_<BASE16>_<SIZE8>_<PROT>.bin`
+/// берёт их из имени; аргументы сильнее имени.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct RegionArgs {
+    /// База сырого региона — число (например, `113049600` для `0x6bd0000`).
+    /// Только вместе с `bits`.
+    #[serde(default)]
+    pub base: Option<u64>,
+    /// Разрядность сырого региона: 32 или 64 (вместе с `base`).
+    #[serde(default)]
+    pub bits: Option<u32>,
+    /// Сырой регион — код (по умолчанию: поиск функций от начала) или
+    /// данные (`false`: hex и строки).
+    #[serde(default)]
+    pub code: Option<bool>,
 }
 
 /// `project_open(path)` / `project_save(path)`.

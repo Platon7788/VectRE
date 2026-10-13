@@ -307,6 +307,8 @@ pub struct GuiOpenArgs {
     /// открывается вкладкой без проекта, и ответ это говорит.
     #[serde(default)]
     pub into_project: bool,
+    #[serde(flatten)]
+    pub region: super::RegionArgs,
 }
 
 /// Ответ `gui_open`.
