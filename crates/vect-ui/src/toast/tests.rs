@@ -88,5 +88,26 @@ fn the_action_button_returns_its_action_and_closes_the_toast() {
         let _ = frame(&mut toasts, &ctx, 0.5 + f64::from(i) * 0.1, vec![]);
     }
     assert_eq!(toasts.queued(), 0, "the action closes the toast");
-    assert!(toasts.actions.is_empty(), "its action is forgotten");
+}
+
+/// ADOPT-2: the action rides on the button (`Toast::action_with`), not in a
+/// side table: a repeat of the group replaces the button with its own
+/// action, and the click returns that one.
+#[test]
+fn a_group_repeat_replaces_the_button_action() {
+    let ctx = egui::Context::default();
+    let mut toasts = ToastState::default();
+    let first = NoticeAction::ExportAll(Target { image_id: 3, table: Table::Strings });
+    let second = NoticeAction::OpenHeapBlock { image_id: 4, addr: 0x1000 };
+    toasts.push_grouped_with(ToastLevel::Info, 7, "one", Some(("Do".into(), first)));
+    let _ = frame(&mut toasts, &ctx, 0.0, vec![]);
+    let new = toasts.push_grouped_with(ToastLevel::Info, 7, "two", Some(("Do".into(), second)));
+    assert!(!new, "the repeat merged into the shown toast");
+    let (_, painted) = frame(&mut toasts, &ctx, 0.1, vec![]);
+    let button = painted.iter().find(|(t, _)| t == "Do").expect("the button").1;
+    let mut acted = Vec::new();
+    for (i, ev) in click(button.center()).into_iter().enumerate() {
+        acted.extend(frame(&mut toasts, &ctx, 0.2 + i as f64 * 0.05, ev).0);
+    }
+    assert_eq!(acted, [second], "the repeat's action, not the first one");
 }
