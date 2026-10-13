@@ -48,9 +48,13 @@ impl App {
         self.post_where_is(ctx, image_id, addr, Surface::Hex);
     }
 
-    /// Сцены UI-5 не оставляют за собой «дамп» и окно куч.
+    /// Сцены UI-5 не оставляют за собой «дамп» и окно куч. Контекст
+    /// настоящего дампа (вкладка не PE — папка дампа RGN-1) остаётся.
     pub(crate) fn shots_clear_heaps(&mut self) {
-        self.dump_meta.clear();
+        let images = self.view.images();
+        self.dump_meta.retain(|id, _| {
+            images.iter().any(|t| t.image_id == *id && t.kind != vect_project::ImageKind::Pe)
+        });
         for t in self.tables.values_mut() {
             t.heaps = crate::heaps_window::HeapsWindow::default();
         }

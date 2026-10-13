@@ -233,6 +233,35 @@ impl App {
         self.toasts.queued()
     }
 
+    /// RGN-1: вкладка образца с путём `path` (папка дампа — её каталог).
+    pub(crate) fn shots_tab_of(&self, path: &std::path::Path) -> Option<u64> {
+        self.view.images().iter().find(|t| t.path == path).map(|t| t.image_id)
+    }
+
+    /// RGN-1: «Не сейчас» в окне «Образ открыт», если оно открыто.
+    pub(crate) fn shots_offer_later(&mut self) {
+        if self.sample_offer.is_some() {
+            self.dismiss_sample_offer(false);
+        }
+    }
+
+    /// RGN-1: окно «Образ открыт» — об образе `image_id` (проба пришла).
+    pub(crate) fn shots_offer_of(&self, image_id: u64) -> bool {
+        self.sample_offer.as_ref().is_some_and(|o| o.image_id == image_id)
+    }
+
+    /// RGN-1: контекст дампа вкладки `image_id` у App (пришёл с `Msg::Opened`).
+    pub(crate) fn shots_has_dump_meta(&self, image_id: u64) -> bool {
+        self.dump_meta.contains_key(&image_id)
+    }
+
+    /// RGN-1: окно «Отладка» вкладки `image_id` на разделе `section`
+    /// (6 — регионы папки дампа) — с её настоящим контекстом дампа.
+    pub(crate) fn shots_debug_section(&mut self, image_id: u64, section: usize) {
+        self.tables.entry(image_id).or_default().debug.select_for_shots(section);
+        self.debug_open = true;
+    }
+
     /// Сколько вкладок образцов.
     pub(crate) fn shots_tab_count(&self) -> usize {
         self.view.images().len()

@@ -95,6 +95,25 @@ macro_rules! table_keys {
         DebugColRip => ("RIP", "RIP"),
         DebugColSymbol => ("Модуль!функция", "Module!function"),
         DebugNoName => ("(без имени)", "(no name)"),
+        /// RGN-1: регионы папки дампа (паспорт `SnapshotInfo`) и модули,
+        /// которых в её адресном пространстве нет.
+        DebugRegionsHeader => ("Регионы папки", "Folder regions"),
+        DebugNoRegions => (
+            "Регионов нет — образ не папка дампа регионов",
+            "No regions — the image is not a dump folder",
+        ),
+        DebugSkippedHeader => ("Пропущенные модули", "Skipped modules"),
+        DebugNoSkipped => ("Пропущенных модулей нет", "No skipped modules"),
+        DebugColProt => ("Права", "Protection"),
+        DebugColCategory => ("Категория?", "Category?"),
+        DebugColHints => ("Подсказки дампера", "Dumper hints"),
+        DebugColMapped => ("Отображено", "Mapped"),
+        DebugColFile => ("Файл", "File"),
+        DebugColReason => ("Причина", "Reason"),
+        DebugHintTip => (
+            "Подсказка дампера, не факт: VectRE её не проверял",
+            "The dumper's hint, not a fact: VectRE has not checked it",
+        ),
         /// Общий счёт отфильтрованной таблицы (`vtable::shown_of`).
         TableShownOf => ("{shown} из {total}", "{shown} of {total}"),
         /// Подсказка кнопки очистки поля фильтра (`filter_bar` крейта).

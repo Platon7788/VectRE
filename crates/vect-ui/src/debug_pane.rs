@@ -53,8 +53,8 @@ pub(crate) struct DebugPaneEvents {
 pub(crate) struct DebugTables {
     /// `None` — ещё не выбран: исключение, если есть, иначе нити.
     section: Option<Section>,
-    tables: [TableState; 6],
-    filters: [String; 6],
+    tables: [TableState; 8],
+    filters: [String; 8],
     /// Строки-индексы `0..n` — общий срез для всех таблиц (растёт до
     /// наибольшего раздела, не пересобирается каждый кадр).
     idx: Vec<Ix>,

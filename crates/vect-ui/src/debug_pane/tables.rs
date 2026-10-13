@@ -27,16 +27,23 @@ pub(crate) enum Section {
     Unloaded,
     Hidden,
     Headerless,
+    /// RGN-1: регионы папки дампа — права (факт дампера), категория и
+    /// подсказки (подсказки, не факты), сколько отображено.
+    Regions,
+    /// RGN-1: модули папки, которых нет в адресном пространстве.
+    Skipped,
 }
 
 impl Section {
-    pub(super) const ALL: [Section; 6] = [
+    pub(super) const ALL: [Section; 8] = [
         Self::Exception,
         Self::Threads,
         Self::Handles,
         Self::Unloaded,
         Self::Hidden,
         Self::Headerless,
+        Self::Regions,
+        Self::Skipped,
     ];
 
     pub(super) fn title(self) -> Key {
@@ -47,6 +54,8 @@ impl Section {
             Self::Unloaded => Key::DebugUnloadedHeader,
             Self::Hidden => Key::DebugHiddenHeader,
             Self::Headerless => Key::DebugHeaderlessHeader,
+            Self::Regions => Key::DebugRegionsHeader,
+            Self::Skipped => Key::DebugSkippedHeader,
         }
     }
 
@@ -59,6 +68,8 @@ impl Section {
             Self::Unloaded => Key::DebugNoUnloaded,
             Self::Hidden => Key::DebugNoHidden,
             Self::Headerless => Key::DebugNoHeaderless,
+            Self::Regions => Key::DebugNoRegions,
+            Self::Skipped => Key::DebugNoSkipped,
         }
     }
 
@@ -74,6 +85,8 @@ impl Section {
             Self::Unloaded => meta.unloaded_modules.len(),
             Self::Hidden => meta.hidden_modules.len(),
             Self::Headerless => meta.headerless_modules.len(),
+            Self::Regions => meta.snapshot.as_ref().map_or(0, |s| s.regions.len()),
+            Self::Skipped => meta.snapshot.as_ref().map_or(0, |s| s.skipped_modules.len()),
         }
     }
 
@@ -86,6 +99,8 @@ impl Section {
             Self::Unloaded => 3,
             Self::Hidden => 4,
             Self::Headerless => 5,
+            Self::Regions => 6,
+            Self::Skipped => 7,
         }
     }
 }
@@ -125,8 +140,14 @@ impl DbgCtx<'_> {
             }
             Section::Hidden => self.meta.hidden_modules.get(i).map(|m| m.base),
             Section::Headerless => self.meta.headerless_modules.get(i).map(|m| m.base),
+            Section::Regions => self.region(i).map(|r| r.base),
             _ => None,
         }
+    }
+
+    /// Регион папки дампа `i`.
+    fn region(&self, i: usize) -> Option<&vect_image::SnapshotRegion> {
+        self.meta.snapshot.as_ref()?.regions.get(i)
     }
 }
 
@@ -198,6 +219,33 @@ impl<'a> TableRowCtx<DbgCtx<'a>> for Ix {
                     _ => {}
                 }
             }
+            Section::Regions => {
+                let Some(r) = cx.region(i) else { return };
+                match col {
+                    0 => out.push_str(&format_va(r.base, bits)),
+                    1 => {
+                        let _ = write!(out, "0x{:X}", r.size);
+                    }
+                    2 => out.push_str(&r.protection),
+                    3 => out.push_str(r.category.as_deref().unwrap_or("")),
+                    4 => out.push_str(&r.hints.join("; ")),
+                    5 => {
+                        let _ = write!(out, "0x{:X}", r.mapped);
+                    }
+                    6 => out.push_str(r.file.as_deref().unwrap_or("—")),
+                    _ => {}
+                }
+            }
+            Section::Skipped => {
+                let Some(s) = m.snapshot.as_ref().and_then(|s| s.skipped_modules.get(i)) else {
+                    return;
+                };
+                match col {
+                    0 => out.push_str(&s.name),
+                    1 => out.push_str(&s.reason),
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -218,6 +266,11 @@ impl<'a> TableRowCtx<DbgCtx<'a>> for Ix {
                 fg(warn())
             }
             Section::Handles if col == 4 => crate::vtable::dim_cell(),
+            // Категория и подсказки дампера — подсказки, не факты.
+            Section::Regions if col == 3 || col == 4 => crate::vtable::dim_cell(),
+            Section::Regions if col == 5 && cx.region(i).is_some_and(|r| r.mapped < r.size) => {
+                fg(warn())
+            }
             _ => None,
         }
     }
@@ -245,6 +298,16 @@ impl<'a> TableRowCtx<DbgCtx<'a>> for Ix {
             (Section::Headerless, 1) => {
                 Some((m.headerless_modules[a].size, m.headerless_modules[b].size))
             }
+            (Section::Regions, 0 | 1 | 5) => {
+                let key = |i| {
+                    cx.region(i).map_or(0, |r| match col {
+                        0 => r.base,
+                        1 => r.size,
+                        _ => r.mapped,
+                    })
+                };
+                Some((key(a), key(b)))
+            }
             (Section::Exception, _) => Some((a as u64, b as u64)),
             _ => None,
         };
@@ -262,7 +325,7 @@ impl<'a> TableRowCtx<DbgCtx<'a>> for Ix {
 
     fn matches(&self, cx: &DbgCtx<'a>, needle: &str) -> bool {
         let mut cell = String::new();
-        (0..5).any(|c| {
+        (0..7).any(|c| {
             self.cell(cx, c, &mut cell);
             crate::vtable::filter_matches(&cell, needle)
         })
@@ -291,6 +354,10 @@ impl<'a> TableRowCtx<DbgCtx<'a>> for Ix {
                 .headerless_modules
                 .get(i)
                 .map(|h| format!("{}\n{}", h.name, cx.loc.t(Key::DebugJumpTip))),
+            Section::Regions if col == 3 || col == 4 => cx
+                .region(i)
+                .map(|r| format!("{}\n{}", r.hints.join("\n"), cx.loc.t(Key::DebugHintTip))),
+            Section::Regions => Some(cx.loc.t(Key::DebugJumpTip).to_owned()),
             _ => None,
         }
     }
@@ -372,6 +439,19 @@ pub(super) fn columns(section: Section, loc: Locale) -> Vec<ColumnDef> {
             hex(Key::DebugColSize, 80.0),
             text(Key::DebugColBytes).min(170.0),
             ColumnDef::new(t(Key::DebugColName)).stretch(1.0).min(120.0).sortable(true),
+        ],
+        Section::Regions => vec![
+            hex(Key::DebugColBase, 120.0),
+            hex(Key::DebugColSize, 80.0),
+            text(Key::DebugColProt).min(60.0),
+            text(Key::DebugColCategory).min(150.0),
+            ColumnDef::new(t(Key::DebugColHints)).stretch(1.0).min(160.0).sortable(true),
+            hex(Key::DebugColMapped, 80.0),
+            text(Key::DebugColFile).min(200.0).hideable(true),
+        ],
+        Section::Skipped => vec![
+            text(Key::DebugColName).min(160.0),
+            ColumnDef::new(t(Key::DebugColReason)).stretch(1.0).min(200.0).sortable(true),
         ],
     }
 }
