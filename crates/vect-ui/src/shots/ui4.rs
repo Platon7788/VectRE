@@ -103,7 +103,10 @@ impl Stage {
         self.pointer = Some(away);
         self.settle(vec![egui::Event::PointerMoved(away)])?;
         if self.text_rect("скопировано 50 из").is_none() {
-            bail!("no «скопировано 50 из …» notice");
+            bail!(
+                "no «скопировано 50 из …» notice; {} toasts queued",
+                self.app.shots_toast_count()
+            );
         }
         Ok(())
     }

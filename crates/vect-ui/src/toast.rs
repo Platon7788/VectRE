@@ -182,6 +182,15 @@ impl ToastState {
         self.inner.visible(&ctx).collect()
     }
 
+    /// Очередь для снимков: срок — по времени кадров сцены (шаг 0,25 с), и
+    /// 5 с истекали бы за 20 кадров «успокоения» — у снимков срок долгий.
+    #[must_use]
+    pub fn for_shots() -> Self {
+        let mut me = Self::default();
+        me.inner = std::mem::take(&mut me.inner).default_duration(600.0);
+        me
+    }
+
     /// Сколько уведомлений в очереди (показанные и ждущие) — без кадра:
     /// снимки рисуют настоящие кадры и ждут появления тоста.
     #[must_use]
