@@ -29,48 +29,35 @@ pub(crate) struct Copied {
     pub limit: Option<CopyLimitKind>,
 }
 
-/// Строки `rows()` (их `total`) по `columns` колонок, `header` — первой
-/// строкой, если есть; ячейку пишет `cell(строка, колонка, буфер)`.
-/// `rows` вызывается заново для второго прохода: при превышении предела
-/// текст собирается ещё раз из уместившегося начала (сборщик крейта
-/// частичный текст не отдаёт).
-pub(crate) fn bounded<R, I>(
+/// Строки `rows` (их `total`) по `columns` колонок, `header` — первой
+/// строкой, если есть; ячейку пишет `cell(строка, колонка, буфер)`. Один
+/// проход: при превышении предела `BoundedTsv::finish_partial` отдаёт
+/// начало по границу последней полной строки.
+pub(crate) fn bounded<R>(
     limits: CopyLimits,
     total: usize,
     columns: usize,
     header: Option<&[&str]>,
-    rows: impl Fn() -> I,
+    rows: impl IntoIterator<Item = R>,
     mut cell: impl FnMut(&R, usize, &mut String),
-) -> Copied
-where
-    I: Iterator<Item = R>,
-{
-    let mut pass = |take: usize| -> (BoundedTsv, usize, Option<CopyLimitKind>) {
-        let mut w = BoundedTsv::new(limits);
-        if let Some(h) = header
-            && let Err(e) = w.push_row(columns, 0, |c, out| out.push_str(h.get(c).unwrap_or(&"")))
-        {
-            return (w, 0, Some(e.reason));
-        }
-        let mut done = 0;
-        for row in rows().take(take) {
+) -> Copied {
+    let mut w = BoundedTsv::new(limits);
+    let mut done = 0;
+    let head_ok = header.is_none_or(|h| {
+        w.push_row(columns, 0, |c, out| out.push_str(h.get(c).unwrap_or(&""))).is_ok()
+    });
+    if head_ok {
+        for row in rows {
             let step =
                 w.scan_row().and_then(|()| w.push_row(columns, 0, |c, out| cell(&row, c, out)));
-            if let Err(e) = step {
-                return (w, done, Some(e.reason));
+            if step.is_err() {
+                break;
             }
             done += 1;
         }
-        (w, done, None)
-    };
-    let (w, done, limit) = pass(usize::MAX);
-    let text = match limit {
-        None => w.finish().unwrap_or_default(),
-        // Второй проход — только уместившееся начало: те же строки, меньше
-        // работы, предел не превышается.
-        Some(_) => pass(done).0.finish().unwrap_or_default(),
-    };
-    Copied { text, copied: done, total, limit }
+    }
+    let (text, _, rejection) = w.finish_partial();
+    Copied { text, copied: done, total, limit: rejection.map(|r| r.reason) }
 }
 
 impl Copied {
@@ -98,8 +85,8 @@ impl Copied {
 mod tests {
     use super::*;
 
-    fn lines(n: usize) -> impl Fn() -> std::ops::Range<usize> {
-        move || 0..n
+    fn lines(n: usize) -> std::ops::Range<usize> {
+        0..n
     }
 
     #[test]

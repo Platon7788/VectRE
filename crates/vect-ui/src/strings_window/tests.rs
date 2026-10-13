@@ -1,5 +1,6 @@
 use egui_vtable::TableRowCtx;
 
+use super::filter::escape_text;
 use super::table::StrCtx;
 use super::*;
 use crate::i18n::Key;

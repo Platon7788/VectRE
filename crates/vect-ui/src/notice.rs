@@ -137,8 +137,9 @@ pub(crate) enum Notice {
     FindPending,
     /// F3: у поиска нет находок в этом образе.
     FindNoHits,
-    /// F3 дошёл до конца и начал с первой находки.
-    FindWrapped,
+    /// F3 дошёл до конца и начал с первой находки; Shift+F3 (`back`) —
+    /// до начала и начал с последней.
+    FindWrapped { back: bool },
     /// Действие меню не выполнено: причина — текст ключа, `{detail}` в нём
     /// — подробность.
     Refused { surface: Surface, why: Key, detail: String },
@@ -173,7 +174,7 @@ impl Notice {
     #[must_use]
     pub(crate) fn level(&self) -> ToastLevel {
         match self {
-            Self::FindWrapped | Self::Done { .. } | Self::Offer { .. } => ToastLevel::Info,
+            Self::FindWrapped { .. } | Self::Done { .. } | Self::Offer { .. } => ToastLevel::Info,
             _ => ToastLevel::Warn,
         }
     }
@@ -279,7 +280,10 @@ impl Notice {
             Self::FindNoSearch => at(Surface::Listing, loc.t(Key::NoticeFindNoSearch).to_owned()),
             Self::FindPending => at(Surface::Listing, loc.t(Key::NoticeFindPending).to_owned()),
             Self::FindNoHits => at(Surface::Listing, loc.t(Key::NoticeFindNoHits).to_owned()),
-            Self::FindWrapped => at(Surface::Listing, loc.t(Key::NoticeFindWrapped).to_owned()),
+            Self::FindWrapped { back } => {
+                let key = if *back { Key::NoticeFindWrappedBack } else { Key::NoticeFindWrapped };
+                at(Surface::Listing, loc.t(key).to_owned())
+            }
             Self::Refused { surface, why: key, detail }
             | Self::Done { surface, what: key, detail }
             | Self::Offer { surface, what: key, detail, .. } => {
@@ -412,15 +416,27 @@ pub(crate) fn graph_events(
     nodes: usize,
 ) {
     if let Some(r) = ev.copy_rejected {
-        let (limit, max) = match r {
-            egui_graph::CopyRejection::NodeLimit => (CopyLimit::Nodes, cfg.copy_limits.max_nodes),
-            egui_graph::CopyRejection::ByteLimit => (CopyLimit::Bytes, cfg.copy_limits.max_bytes),
-        };
-        post(ctx, Notice::CopyRejected { surface, limit, max, required: max.saturating_add(1) });
+        graph_copy_rejected(ctx, surface, r, cfg);
     }
     if ev.layout_budget_exceeded {
         post(ctx, Notice::LayoutSimplified { surface, nodes });
     }
+}
+
+/// Отказ копирования графа по бюджету `copy_limits` — от Ctrl+C крейта и
+/// от пункта меню (`egui_graph::copy_text`); сколько требовалось, крейт не
+/// сообщает — «больше предела».
+pub(crate) fn graph_copy_rejected(
+    ctx: &egui::Context,
+    surface: Surface,
+    r: egui_graph::CopyRejection,
+    cfg: &egui_graph::GraphConfig,
+) {
+    let (limit, max) = match r {
+        egui_graph::CopyRejection::NodeLimit => (CopyLimit::Nodes, cfg.copy_limits.max_nodes),
+        egui_graph::CopyRejection::ByteLimit => (CopyLimit::Bytes, cfg.copy_limits.max_bytes),
+    };
+    post(ctx, Notice::CopyRejected { surface, limit, max, required: max.saturating_add(1) });
 }
 
 #[cfg(test)]

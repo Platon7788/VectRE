@@ -45,7 +45,6 @@ egui-listing.workspace = true
 # RV-H H7: hex-вид всего образа (`hex_pane.rs`) — байты `vect_image::Image`
 # без копии, дырки дампа — `??`, секции — регионы.
 egui-hex.workspace = true
-smol_str.workspace = true
 # CFG и Flow xrefs: слоённая раскладка Sugiyama + ортогональный роутинг.
 # Payload узлов — адрес; body — строки листинга (цвета токенов листинга).
 egui-graph.workspace = true

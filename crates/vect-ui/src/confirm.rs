@@ -130,13 +130,11 @@ pub fn show(
 
     // Значение замыкания — «Не сохранять» нажата: она `.plain()`, крейт сам
     // модалку по ней не закрывает.
-    let out = Modal::new("vect_confirm_dialog")
+    let out = Modal::decision("vect_confirm_dialog")
         .theme(crate::theme::modal_theme())
         .title(title)
         .icon(ModalIcon::Question)
         .width(WIDTH)
-        .close_on_backdrop(false)
-        .close_button(true)
         .open(&mut state.open)
         .show(ctx, |ui, m| {
             ui.label(RichText::new(body).size(13.5).color(crate::theme::ink_dim()));
@@ -474,22 +472,15 @@ mod tests {
     /// The × in the title bar is «Отмена» for every kind.
     #[test]
     fn the_cross_cancels_every_confirmation() {
-        let red = crate::theme::modal_theme().close;
         for kind in ALL_KINDS {
             let ctx = ctx();
             let mut s = ConfirmState::default();
             s.open(kind.clone());
             let _ = frame(&ctx, &mut s, vec![], 0.0);
-            let (_, shapes) = frame(&ctx, &mut s, vec![], 1.0);
-            let cross = shapes
-                .iter()
-                .find_map(|c| match &c.shape {
-                    egui::Shape::LineSegment { points, stroke } if stroke.color == red => {
-                        Some(points[0].lerp(points[1], 0.5))
-                    }
-                    _ => None,
-                })
-                .expect("the × is painted");
+            let _ = frame(&ctx, &mut s, vec![], 1.0);
+            let cross = Modal::close_button_rect(&ctx, "vect_confirm_dialog")
+                .expect("the × is painted")
+                .center();
             assert_eq!(click(&ctx, &mut s, cross, 2.0), None, "{kind:?}: × decides nothing");
             assert!(!s.open && s.kind.is_none(), "{kind:?}: × closes");
         }

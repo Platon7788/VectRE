@@ -47,13 +47,11 @@ impl App {
         let busy = self.project_modal.is_busy();
         let pending = self.project_modal.pending();
         let mut accepted = false;
-        let out = Modal::new("vect_project_hub_v1")
+        let out = Modal::decision("vect_project_hub_v1")
             .theme(crate::theme::modal_theme())
             .title(locale.t(Key::ProjectTitle))
             .width(project_hub::WIDTH)
             .max_width(project_hub::WIDTH)
-            .close_on_backdrop(false)
-            .close_button(true)
             .busy(busy)
             .open(&mut open)
             .show(&ctx, |ui, m| {

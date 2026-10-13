@@ -322,7 +322,7 @@ impl ListingSource for CSource<'_> {
         let Some((text, in_block)) = self.model.line(self.c, index) else {
             return;
         };
-        out.kind(LineKind::Instruction);
+        out.kind(LineKind::Text);
         if let Some(a) = self.model.line_addr(index) {
             out.address(a);
             if let Some(c) = self.comments.and_then(|m| m.get(&a)) {
@@ -636,7 +636,13 @@ pub(crate) fn show(
         if f.listing_cursor.is_some() && pane.skip == f.listing_cursor {
             pane.skip = None;
         } else if let Some(line) = f.listing_cursor.and_then(|a| pane.model.line_of_addr(a)) {
-            pane.state.scroll_to_line(line);
+            // Курсор C — на строку адреса, прокрутка — только если строка
+            // вне окна (`reveal_line`): видимая строка не центрируется,
+            // событий `navigated`/`cursor_moved` панель C не поднимает.
+            let address = pane.model.line_addr(line);
+            pane.state.cursor = Some(egui_listing::Cursor { line, address });
+            pane.state.selection.single(line);
+            pane.state.reveal_line(line);
         }
     }
     if pane.model.partial || pane.model.truncated.is_some() {

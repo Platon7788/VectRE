@@ -85,6 +85,10 @@ macro_rules! notice_keys {
     NoticeFindPending => ("F3: поиск ещё идёт", "F3: the search is still running"),
     NoticeFindNoHits => ("F3: у поиска нет находок в этом образе", "F3: the search found nothing in this image"),
     NoticeFindWrapped => ("F3: дошли до конца — снова с первой находки", "F3: reached the end — back to the first hit"),
+    NoticeFindWrappedBack => (
+        "Shift+F3: дошли до начала — снова с последней находки",
+        "Shift+F3: reached the start — back to the last hit",
+    ),
     /// Меню: действие не выполнено, `{detail}` — подробность.
     NoticeNoPointer => (
         "по адресу {detail} нет указателя внутрь образа",

@@ -75,7 +75,7 @@ pub(crate) fn build(
     let rows = || selected_rows(cx, order, &positions);
     let w = va_digits(cx.bits);
     let one = |f: &dyn Fn(&StrRow, &mut String)| {
-        bounded(limits, total, 1, None, rows, |(_, r), _, out| f(r, out))
+        bounded(limits, total, 1, None, rows(), |(_, r), _, out| f(r, out))
     };
     Ok(match what {
         CopyAs::Text => one(&|r, out| out.push_str(&escape_text(&r.text, usize::MAX))),
@@ -89,7 +89,7 @@ pub(crate) fn build(
             }
             one(&|r, out| out.push_str(&hex_of(&bytes_of(r).unwrap_or_default())))
         }
-        CopyAs::AddrText => bounded(limits, total, 2, None, rows, |(_, r), c, out| {
+        CopyAs::AddrText => bounded(limits, total, 2, None, rows(), |(_, r), c, out| {
             if c == 0 {
                 let _ = write!(out, "{:0w$X}", r.addr);
             } else {
@@ -100,7 +100,7 @@ pub(crate) fn build(
             let visible: Vec<usize> =
                 (0..cols.len()).filter(|&c| !table.is_column_hidden(c)).collect();
             let header: Vec<&str> = visible.iter().map(|&c| cols[c].name.as_str()).collect();
-            bounded(limits, total, visible.len(), Some(&header), rows, |(ix, _), c, out| {
+            bounded(limits, total, visible.len(), Some(&header), rows(), |(ix, _), c, out| {
                 ix.cell(cx, visible[c], out);
             })
         }

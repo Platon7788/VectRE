@@ -222,14 +222,10 @@ fn threads_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables) -> Option<u6
     let cols = threads::columns(cx.loc);
     let needle = crate::vtable::normalize_filter(&st.filters[slot]);
     tree.state.set_filter(&needle);
-    // Счёт — только под фильтром: без него дерево показывает все узлы, а
-    // «видимых строк» (раскрытых) из «всех узлов» — не о фильтре.
+    // «N из M» — совпавшие узлы из всех, без предков, показанных ради
+    // совпавших потомков, и независимо от раскрытия (`matched_len`).
     let total = tree.arena.len();
-    let shown = if needle.is_empty() {
-        total
-    } else {
-        tree.state.filtered_len_with(&tree.arena, cx, &cols)
-    };
+    let shown = tree.state.matched_len_with(&tree.arena, cx);
     crate::vtable::filter_bar_counted(
         ui,
         cx.loc,

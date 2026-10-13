@@ -42,13 +42,11 @@ pub(crate) fn show_confirm(
         ),
     };
     let mut open = true;
-    let out = egui_modal::Modal::new("vect_hub_confirm")
+    let out = egui_modal::Modal::decision("vect_hub_confirm")
         .theme(crate::theme::modal_theme())
         .title(title)
         .icon(egui_modal::ModalIcon::Warning)
         .width(460.0)
-        .close_on_backdrop(false)
-        .close_button(true)
         .open(&mut open)
         .show(ctx, |ui, m| {
             for line in &lines {

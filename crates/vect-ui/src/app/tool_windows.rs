@@ -314,7 +314,10 @@ impl App {
             self.search_open = true;
         }
         if ev.find_next_requested {
-            self.find_next(image_id);
+            self.find_hit(image_id, false);
+        }
+        if ev.find_prev_requested {
+            self.find_hit(image_id, true);
         }
         for n in &bulk {
             self.notify(n);
@@ -394,9 +397,10 @@ impl App {
             return;
         };
         self.after_hex(ui, id, &ev, &cfg);
-        // Только левый щелчок ведёт листинг: правый открывает меню (UI-3).
-        let clicked = ui.input(|i| i.pointer.primary_clicked());
-        let target = ev.navigated.or(ev.activated).or(ev.cursor_moved.filter(|_| clicked));
+        // Только левый щелчок по байту ведёт листинг (`HexEvents::clicked`):
+        // правый открывает меню (UI-3), стрелки листинг не двигают.
+        let clicked = ev.clicked.map(|(addr, _)| addr);
+        let target = ev.navigated.or(ev.activated).or(clicked);
         if let Some(addr) = target {
             self.view.select_listing(addr);
             self.listing_goto(addr);

@@ -247,9 +247,9 @@ fn strip_config() -> TabControlConfig {
         pulse_status: false,
         animate_open: true,
         // Клавиши вкладок без фокуса полосы (листинг почти всегда в
-        // фокусе); в поле ввода крейт их не берёт. С зажатым Alt полоса
-        // клавиш не берёт вовсе (`render`): Ctrl+Alt+цифра — слоты
-        // закладок листинга и hex.
+        // фокусе); в поле ввода крейт их не берёт. Модификаторы крейт
+        // сверяет точно: Ctrl+Alt+цифра (слоты закладок листинга и hex)
+        // и Ctrl+Shift+цифра остаются в событиях.
         keyboard_shortcuts: true,
         // Имя + бейдж-тег «PE»/«DMP» + крестик: при 240 px длинное имя
         // зажималось. 320 px — запас под ~28 символов имени. Ширины — от
@@ -437,15 +437,13 @@ impl SampleTabs {
     /// `show_with_shortcut_owner`, а не `render`: `render` отдаёт одно
     /// «самое значимое» действие, и `Activated` в кадре с `CloseRequested`
     /// или `Reordered` терялся бы. Вкладку виджет сам не закрывает
-    /// (`defer_close`), так что `Closed` здесь не бывает. С зажатым Alt
-    /// клавиш полоса не берёт: `consume_key` крейта не смотрит на лишний
-    /// Alt, и Ctrl+Alt+цифра (слот закладки листинга и hex) ушла бы в
-    /// Ctrl+цифру вкладок. Меню — `context_menu_requested` крейта и
-    /// всплывающее меню egui (у `show_with_context_menu` нет владельца
-    /// клавиш).
+    /// (`defer_close`), так что `Closed` здесь не бывает. Меню —
+    /// `context_menu_requested` крейта и всплывающее меню egui, а не
+    /// `show_with_context_menu_and_owner`: пунктам «Закрыть остальные» /
+    /// «справа» нужно знать, есть ли что закрывать, а замыкание меню крейта
+    /// зовётся, пока лента занята (`&mut`), и спросить её не может.
     pub fn render(&mut self, ui: &mut Ui, locale: Locale) -> Vec<SampleTabEvent> {
-        let alt = ui.input(|i| i.modifiers.alt);
-        let resp = self.ctl.show_with_shortcut_owner(ui, !alt);
+        let resp = self.ctl.show_with_shortcut_owner(ui, true);
         let mut events = self.events_of(resp.actions());
         if let Some(tid) = resp.context_menu_requested() {
             self.menu_tab = Some(tid);
@@ -511,22 +509,17 @@ impl SampleTabs {
             .collect()
     }
 
-    /// Образы всех вкладок, кроме `tid`, в порядке ленты. Свой обход, а не
-    /// `close_others` крейта: тот удаляет молча, мимо нашего confirm и
-    /// «Сохранить» у несохранённых.
+    /// Образы всех вкладок, кроме `tid`, в порядке ленты — запрос крейта
+    /// `others_closable`, без удаления: закрывает App после своего confirm
+    /// и «Сохранить» у несохранённых.
     fn others(&self, tid: TabId) -> Vec<u64> {
-        self.ctl.visual_order().filter(|&t| t != tid).filter_map(|t| self.iid(t)).collect()
+        self.ctl.others_closable(tid).into_iter().filter_map(|t| self.iid(t)).collect()
     }
 
-    /// Образы вкладок правее `tid` в порядке ленты (как `close_to_right`
-    /// крейта, но без удаления).
+    /// Образы вкладок правее `tid` в порядке ленты (`to_right_closable`
+    /// крейта, без удаления).
     fn to_the_right(&self, tid: TabId) -> Vec<u64> {
-        self.ctl
-            .visual_order()
-            .skip_while(|&t| t != tid)
-            .skip(1)
-            .filter_map(|t| self.iid(t))
-            .collect()
+        self.ctl.to_right_closable(tid).into_iter().filter_map(|t| self.iid(t)).collect()
     }
 
     fn iid(&self, tid: TabId) -> Option<u64> {

@@ -208,7 +208,8 @@ fn every_notice_text_has_no_unfilled_placeholder() {
         Notice::FindNoSearch,
         Notice::FindPending,
         Notice::FindNoHits,
-        Notice::FindWrapped,
+        Notice::FindWrapped { back: false },
+        Notice::FindWrapped { back: true },
         Notice::Refused { surface: Surface::Hex, why: Key::NoticeNoPointer, detail: "x".into() },
         Notice::Done { surface: Surface::Graph, what: Key::NoticeExported, detail: "x".into() },
     ];

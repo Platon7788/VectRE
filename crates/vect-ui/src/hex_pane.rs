@@ -18,9 +18,8 @@ use std::sync::Arc;
 use egui::{Color32, Id, Ui};
 use egui_hex::{
     AddressWidth, ColumnLabels, EditMode, HexConfig, HexEvents, HexRegions, HexSource, HexState,
-    HexView, KeyMap, Region, RegionKind, ScrollAlign, hex_view,
+    HexView, KeyMap, Region, RegionKind, ScrollAlign, SmolStr, hex_view,
 };
-use smol_str::SmolStr;
 
 use crate::i18n::Locale;
 use crate::listing_source::DataNames;

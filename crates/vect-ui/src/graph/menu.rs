@@ -11,11 +11,11 @@ use std::sync::{Mutex, PoisonError};
 
 use egui::Ui;
 use egui_graph::{
-    ContextTarget, DotOptions, Graph, GraphConfig, GraphEvents, GraphState, GraphTheme, NodeId,
+    ContextTarget, DotOptions, Graph, GraphConfig, GraphEvents, GraphState, GraphTheme,
 };
 
 use crate::i18n::{Key, Locale};
-use crate::notice::{self, CopyLimit, Notice, Surface};
+use crate::notice::{self, Notice, Surface};
 
 /// Меню и состояние «раскладка упрощена» одного графа вкладки.
 #[derive(Debug, Default)]
@@ -82,9 +82,8 @@ pub(crate) fn after_view(
     extra: &mut GraphExtras,
 ) -> Option<u64> {
     notice::graph_events(ui.ctx(), f.surface, ev, f.cfg, f.graph.node_count());
-    if ev.layout_rebuilt || ev.layout_budget_exceeded {
-        extra.simplified = ev.layout_budget_exceeded.then_some(f.graph.node_count());
-    }
+    // Флаг крейта держится до следующей раскладки (событие — один кадр).
+    extra.simplified = state.layout_budget_fallback().then_some(f.graph.node_count());
     if let Some((target, pos)) = ev.context {
         extra.menu = Some(GraphMenu { target, pos, fresh: true });
     }
@@ -137,11 +136,12 @@ fn show_menu(
             }
         }
         if item(ui, Key::GraphMenuCopy, "Ctrl+C") {
-            let picked: Vec<NodeId> = match (state.selection_len(), node) {
-                (0, Some((id, _))) => vec![id],
-                _ => state.selected().collect(),
-            };
-            copy_nodes(ui.ctx(), f, &picked);
+            // Без выделения — узел под правым кликом: он выделяется, и
+            // копия идёт тем же путём, что Ctrl+C крейта.
+            if let (0, Some((id, _))) = (state.selection_len(), node) {
+                state.select_only(id);
+            }
+            copy_nodes(ui.ctx(), f, state);
             done = true;
         }
         ui.separator();
@@ -164,10 +164,11 @@ fn show_menu(
     goto
 }
 
-/// Текст узлов (заголовок, подзаголовок, тело) в буфер — с бюджетом
-/// `copy_limits` графа, как у `Ctrl+C` крейта: больше — отказ целиком.
-pub(crate) fn copy_nodes(ctx: &egui::Context, f: &GraphFrame<'_>, ids: &[NodeId]) {
-    match nodes_text(f.graph, f.cfg, ids) {
+/// Выделенные узлы в буфер — `egui_graph::copy_text`, тот же текст,
+/// порядок и бюджет `copy_limits`, что у `Ctrl+C` крейта: больше — отказ
+/// целиком, тот же тост.
+pub(crate) fn copy_nodes(ctx: &egui::Context, f: &GraphFrame<'_>, state: &GraphState) {
+    match egui_graph::copy_text(f.graph, state, f.cfg) {
         Ok(text) if !text.is_empty() => ctx.copy_text(text),
         Ok(_) => notice::post(
             ctx,
@@ -177,59 +178,8 @@ pub(crate) fn copy_nodes(ctx: &egui::Context, f: &GraphFrame<'_>, ids: &[NodeId]
                 detail: String::new(),
             },
         ),
-        Err(n) => notice::post(ctx, n_with_surface(n, f.surface)),
+        Err(r) => notice::graph_copy_rejected(ctx, f.surface, r, f.cfg),
     }
-}
-
-fn n_with_surface(n: Notice, surface: Surface) -> Notice {
-    match n {
-        Notice::CopyRejected { limit, max, required, .. } => {
-            Notice::CopyRejected { surface, limit, max, required }
-        }
-        other => other,
-    }
-}
-
-/// Текст узлов по порядку `ids` или отказ по бюджету.
-pub(crate) fn nodes_text(
-    g: &Graph<u64>,
-    cfg: &GraphConfig,
-    ids: &[NodeId],
-) -> Result<String, Notice> {
-    let limits = cfg.copy_limits;
-    if ids.len() > limits.max_nodes {
-        return Err(Notice::CopyRejected {
-            surface: Surface::Graph,
-            limit: CopyLimit::Nodes,
-            max: limits.max_nodes,
-            required: ids.len(),
-        });
-    }
-    let mut out = String::new();
-    for &id in ids {
-        let Some(node) = g.node(id) else {
-            continue;
-        };
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&node.title);
-        if let Some(sub) = &node.subtitle {
-            out.push_str("  ");
-            out.push_str(sub);
-        }
-        out.push('\n');
-        node.body.plain_text(&mut out);
-        if out.len() > limits.max_bytes {
-            return Err(Notice::CopyRejected {
-                surface: Surface::Graph,
-                limit: CopyLimit::Bytes,
-                max: limits.max_bytes,
-                required: out.len(),
-            });
-        }
-    }
-    Ok(out)
 }
 
 /// Экспорт, ждущий пути из диалога.

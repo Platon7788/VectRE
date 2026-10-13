@@ -195,9 +195,13 @@ impl App {
         if ev.find_requested {
             self.search_open = true;
         }
-        // UI-3: F3 — следующая находка поиска; отказы массовых действий.
+        // UI-3: F3 / Shift+F3 — следующая / предыдущая находка поиска;
+        // отказы массовых действий.
         if ev.find_next_requested {
-            self.find_next(image_id);
+            self.find_hit(image_id, false);
+        }
+        if ev.find_prev_requested {
+            self.find_hit(image_id, true);
         }
         for n in &bulk {
             self.notify(n);

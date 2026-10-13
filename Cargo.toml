@@ -145,8 +145,6 @@ foldhash   = "0.2"
 # STR-UI: фильтр окна «Строки» (подстрока и регулярное выражение). Уже в
 # графе через `regex-automata` / `regex-syntax`.
 regex      = "1.13"
-# Строки хуков `egui-hex` (`HexView::resolve_pointer`) — тот же `0.3`, что у крейта.
-smol_str   = "0.3"
 smallvec   = "1.16"
 # Единственный крейт, которому salsa виден, — `vect-db` (спек A4 §5.3).
 salsa      = "0.28.5"

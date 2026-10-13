@@ -28,9 +28,12 @@ fn app_with_rows() -> App {
     app
 }
 
-/// Кадры, пока экспорт идёт (с пределом).
+/// Кадры, пока экспорт идёт (с пределом по времени, а не по числу кадров:
+/// под нагрузкой полного прогона тестов поток экспорта получает процессор
+/// не сразу, и 2000 кадров по 1 мс не хватало).
 fn frames_until_done(app: &mut App, ctx: &egui::Context) {
-    for _ in 0..2000 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::time::Instant::now() < deadline {
         let _ = frame(app, ctx);
         if !app.export_running() {
             return;

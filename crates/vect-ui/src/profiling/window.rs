@@ -1,16 +1,17 @@
 //! Окно «Профайлер» (F11): tool window программы (`egui-window`, как
 //! остальные инструменты), внутри — исследование C egui-prof
-//! (`ProfPanel::show_guided`, организация демо `prof-demo`). Сверху —
-//! только то, чем владеет программа, а не панель: учёт памяти и стеки
-//! выделений (`#[global_allocator]` — наш, `prof-alloc`), состояние
-//! внешнего `prof-viewer` и итог последней операции окна. Сохранение,
-//! экспорт и база сравнения — кнопки самой панели; программа выбирает
-//! путь диалогом, запись и чтение — в фоне (`ProfPanel::save_to` /
-//! `export_chrome_trace` / `load_baseline`).
+//! (`ProfPanel::show_guided_with`, организация демо `prof-demo`). В слоте
+//! приложения карточки источника (строка «приём идёт / Пауза») — только то,
+//! чем владеет программа, а не панель: учёт памяти и стеки выделений
+//! (`#[global_allocator]` — наш, `prof-alloc`) и состояние внешнего
+//! `prof-viewer`. Сохранение, экспорт и база сравнения — кнопки самой
+//! панели; программа выбирает путь диалогом, запись и чтение — в фоне
+//! (`ProfPanel::save_to` / `export_chrome_trace` / `load_baseline`), итог
+//! панель показывает сама (`ProfWorkspace::notice`).
 
 use egui::RichText;
 use egui_material_icons::icons::ICON_MONITORING;
-use egui_prof::{IoOp, ProfEvents, ProfStrings};
+use egui_prof::{IoOp, ProfEvents, ProfStrings, SourceNotice};
 
 use super::{ALLOC, DEFAULT_STACK_DEPTH, Profiling};
 use crate::dialogs;
@@ -61,8 +62,11 @@ impl Profiling {
             locale,
         )
         .show(ctx, |ui| {
-            self.header(ui, locale);
-            self.panel.as_mut().map(|p| p.show_guided(ui))
+            #[cfg(windows)]
+            let viewer = self.shm.as_ref().map(|shm| shm.stats().connected);
+            #[cfg(not(windows))]
+            let viewer = None;
+            self.panel.as_mut().map(|p| p.show_guided_with(ui, |ui| slot(ui, locale, viewer)))
         });
         ctx.data_mut(|d| d.insert_temp(egui::Id::new(HOVER_ID), resp.hovered));
         if let Some(Some(ev)) = resp.inner {
@@ -73,46 +77,12 @@ impl Profiling {
         }
     }
 
-    /// Строка над панелью: учёт памяти, стеки, внешний вьюер, итог операции.
-    fn header(&mut self, ui: &mut egui::Ui, locale: Locale) {
-        ui.horizontal(|ui| {
-            let mut memory = prof_core::mem::is_enabled();
-            let r = ui
-                .checkbox(&mut memory, locale.t(Key::ProfilerMemory))
-                .on_hover_text(locale.t(Key::ProfilerMemoryHint));
-            if r.changed() {
-                prof_alloc::set_enabled(memory);
-            }
-            let mut stacks = ALLOC.callstack_depth() > 0;
-            let r = ui.add_enabled(
-                memory,
-                egui::Checkbox::new(&mut stacks, locale.t(Key::ProfilerStacks)),
-            );
-            if r.changed() {
-                ALLOC.set_callstack_depth(if stacks { DEFAULT_STACK_DEPTH } else { 0 });
-            }
-            #[cfg(windows)]
-            if let Some(shm) = &self.shm {
-                ui.separator();
-                let connected = shm.stats().connected;
-                let text =
-                    if connected { locale.t(Key::ProfilerViewer) } else { "prof-viewer …" };
-                ui.label(RichText::new(text).small().color(if connected {
-                    crate::theme::ink()
-                } else {
-                    crate::theme::muted()
-                }));
-            }
-            if let Some((text, ok)) = &self.status {
-                ui.separator();
-                let color = if *ok { crate::theme::ink_dim() } else { crate::theme::danger() };
-                ui.label(RichText::new(text).small().color(color));
-            }
-        });
-    }
-
     /// Запросы панели, которые выполняет приложение.
     pub(super) fn handle(&mut self, ctx: &egui::Context, ev: ProfEvents, locale: Locale) {
+        // «Включить учёт памяти» в «Фактах» вопроса «Память».
+        if ev.memory_accounting_requested {
+            prof_alloc::set_enabled(true);
+        }
         if ev.save_requested {
             let dialog = rfd::FileDialog::new()
                 .add_filter("prof", &["prof"])
@@ -141,21 +111,22 @@ impl Profiling {
             .or_else(|| ev.go_to_source.map(|s| format!("{}:{}", s.file, s.line)));
         if let Some(place) = place {
             ctx.copy_text(place.clone());
-            self.status = Some((format!("{} {place}", locale.t(Key::ProfilerSourceCopied)), true));
+            let text = format!("{} {place}", locale.t(Key::ProfilerSourceCopied));
+            self.notice(text, false);
         }
-        // Итоги фоновых операций панели (база сравнения уже применена).
+        // Итоги фоновых операций панель показывает сама; в журнал — ошибки.
         for done in ev.io {
-            let path = done.path.display().to_string();
-            self.status = Some(match (&done.result, done.op) {
-                (Err(e), _) => {
-                    tracing::warn!("profiler: {path}: {e}");
-                    (format!("{path}: {e}"), false)
-                }
-                (Ok(_), IoOp::Load) => (path, true),
-                (Ok(_), IoOp::Save | IoOp::ExportChromeTrace) => {
-                    (format!("{} {path}", locale.t(Key::ProfilerSaved)), true)
-                }
-            });
+            if let Err(e) = &done.result {
+                tracing::warn!("profiler: {}: {e}", done.path.display());
+            }
+        }
+    }
+
+    /// Итог действия окна — в карточку источника панели (там же, где итоги
+    /// её сохранения и загрузки).
+    fn notice(&mut self, text: String, error: bool) {
+        if let Some(panel) = &mut self.panel {
+            panel.workspace.set_notice(Some(SourceNotice { text, error }));
         }
     }
 
@@ -190,9 +161,32 @@ impl Profiling {
                 IoOp::Load => panel.load_baseline(path.clone()),
             };
             if let Err(e) = started {
-                self.status = Some((format!("{}: {e}", path.display()), false));
+                self.notice(format!("{}: {e}", path.display()), true);
             }
         }
+    }
+}
+
+/// Слот приложения в карточке источника: учёт памяти, стеки, внешний
+/// вьюер (`viewer` — подключён ли; `None` — транспорта нет).
+fn slot(ui: &mut egui::Ui, locale: Locale, viewer: Option<bool>) {
+    let mut memory = prof_core::mem::is_enabled();
+    let r = ui
+        .checkbox(&mut memory, locale.t(Key::ProfilerMemory))
+        .on_hover_text(locale.t(Key::ProfilerMemoryHint));
+    if r.changed() {
+        prof_alloc::set_enabled(memory);
+    }
+    let mut stacks = ALLOC.callstack_depth() > 0;
+    let r = ui.add_enabled(memory, egui::Checkbox::new(&mut stacks, locale.t(Key::ProfilerStacks)));
+    if r.changed() {
+        ALLOC.set_callstack_depth(if stacks { DEFAULT_STACK_DEPTH } else { 0 });
+    }
+    if let Some(connected) = viewer {
+        ui.separator();
+        let text = if connected { locale.t(Key::ProfilerViewer) } else { "prof-viewer …" };
+        let color = if connected { crate::theme::ink() } else { crate::theme::muted() };
+        ui.label(RichText::new(text).small().color(color));
     }
 }
 

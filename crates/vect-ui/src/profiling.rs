@@ -57,7 +57,7 @@ mod tests;
 use std::alloc::System;
 use std::sync::Arc;
 
-use egui_prof::{ProfPanel, ProfSymbols, SourceInfo, SourceKind};
+use egui_prof::{ProfPanel, ProfSymbols};
 use prof_core::{CallstackConfig, Level, LiveCollector, Profiler, Retention};
 use tracing_subscriber::registry::LookupSpan;
 
@@ -105,8 +105,8 @@ const MEMORY_BUDGET: usize = 128 << 20;
 const CALLSTACKS: CallstackConfig =
     CallstackConfig { messages: Some(Level::Warn), lock_waits: true, ..CallstackConfig::DEFAULT };
 
-/// Id панели и сессии записи: одна живая сессия на процесс — источник
-/// исследования C не меняется между снимками (`SourceInfo::id`).
+/// Id панели: одна на процесс; сессию живого источника (одна до конца
+/// процесса) задаёт `ProfPanel::with_live`.
 const PANEL_ID: &str = "vect_profiler_panel";
 
 const ENV_PROF: &str = "VECTRE_PROF";
@@ -189,8 +189,6 @@ pub(crate) struct Profiling {
     shm: Option<prof_shm::ShmProducer>,
     /// Язык строк панели (меняется в настройках без перезапуска).
     strings: Option<Locale>,
-    /// Последний итог для строки над панелью.
-    status: Option<(String, bool)>,
 }
 
 impl Profiling {
@@ -239,7 +237,6 @@ impl Profiling {
             #[cfg(windows)]
             shm: None,
             strings: None,
-            status: None,
         }
     }
 
@@ -308,11 +305,12 @@ impl Profiling {
         false
     }
 
-    /// Хост окна: бэкенд и GPU — в подпись источника записи.
+    /// Хост окна: бэкенд и GPU — в подпись источника записи (та же
+    /// сессия: выбор и результаты исследования живут).
     pub(crate) fn set_host(&mut self, backend: &str, gpu: &str) {
         self.host = host_label(backend, gpu);
-        if let Some(panel) = &mut self.panel {
-            panel.workspace.set_source(source(&self.host));
+        if let Some(panel) = self.panel.take() {
+            self.panel = Some(panel.with_source_label(self.host.clone()));
         }
     }
 
@@ -405,12 +403,20 @@ impl Profiling {
             match LiveCollector::new(profiler) {
                 Ok(live) => {
                     live.set_retention(HISTORY);
+                    // Подпись — после `with_live` (он ставит безымянный живой
+                    // источник этого процесса): `with_source_label` меняет
+                    // только её, сессия и возможности источника — его.
                     let mut panel = ProfPanel::new(egui::Id::new(PANEL_ID))
                         .with_live(live)
+                        .with_source_label(self.host.clone())
                         .with_theme(crate::theme::prof_theme().clone());
-                    // После `with_live` (он ставит безымянный живой источник):
-                    // своя подпись, та же сессия до конца процесса.
-                    panel.workspace.set_source(source(&self.host));
+                    // Учёт памяти включает программа (`prof-alloc` — её
+                    // `#[global_allocator]`): в «Фактах» вопроса «Память»
+                    // без событий памяти — кнопка панели «Включить учёт
+                    // памяти» (`ProfEvents::memory_accounting_requested`).
+                    let mut source = panel.workspace.source().clone();
+                    source.capabilities.memory_accounting = true;
+                    panel.workspace.set_source(source);
                     // Стеки — `функция (файл:строка)` по PDB, а не
                     // `модуль+смещение`; символы — в своём потоке.
                     match ProfSymbols::local() {
@@ -442,12 +448,6 @@ impl Profiling {
     pub(crate) fn frame_mark() {
         prof_core::profile_frame!();
     }
-}
-
-/// Источник исследования C: живой процесс; приём, очистка и запись
-/// разрешены (их выполняет панель и окно).
-fn source(label: &str) -> SourceInfo {
-    SourceInfo::new((PANEL_ID, "process"), label, SourceKind::Live)
 }
 
 /// `VectRE <версия> · pid N · dx12 · <GPU>`.
