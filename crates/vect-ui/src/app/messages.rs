@@ -186,7 +186,7 @@ impl App {
                     to = %to.display(),
                     "sample moved with its annotations"
                 );
-                self.after_move(&from, image_id);
+                self.after_move(&from, image_id, &to);
             }
             Msg::OpenFailed { err } => {
                 self.analysis.finish();

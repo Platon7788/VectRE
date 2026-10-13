@@ -2,20 +2,27 @@
 //!
 //! Здесь — только то, что знает программа, а не крейт: уровни VectRE
 //! ([`ToastLevel`] → `ToastKind`), запись в журнал (первое уведомление
-//! группы — один раз), действия кнопок ([`crate::notice::NoticeAction`] под
-//! числовыми id крейта), подписи на языке интерфейса и тема из палитры
+//! группы — один раз), действия кнопок ([`crate::notice::NoticeAction`] —
+//! данные кнопки крейта, `Toast::action_with`, ADOPT-2), подписи на языке интерфейса и тема из палитры
 //! (`egui_theme_kit::widgets::toast_theme`). Группировку повторов («×N» в
 //! карточке, срок заново, место прежнее), срок, паузу под курсором,
 //! крестик и событийную перерисовку (один `request_repaint_after` до
 //! ближайшего срока) делает крейт.
 
-use egui_toast::{Toast, ToastId, ToastKind, ToastLabels, Toasts};
+use egui_toast::{Toast, ToastActionEvent, ToastKind, ToastLabels, Toasts};
 
 use crate::i18n::Locale;
 use crate::notice::NoticeAction;
 
 const TOAST_SECS: f32 = 5.0;
 const MAX_TOASTS: usize = 5;
+/// Id кнопки действия: у тоста VectRE она одна, что делать — её данные.
+const ACTION_ID: u64 = 1;
+
+/// Действие нажатой кнопки — из её данных (`Toast::action_with`).
+fn action_of(ev: &ToastActionEvent) -> Option<NoticeAction> {
+    ev.payload.as_ref()?.downcast_ref::<NoticeAction>().copied()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastLevel {
@@ -46,15 +53,8 @@ impl ToastLevel {
 #[derive(Debug)]
 pub struct ToastState {
     inner: Toasts,
-    /// Кнопки уведомлений: (уведомление, id действия крейта, действие).
-    /// Чистится по `dismissed` крейта.
-    actions: Vec<(ToastId, u64, NoticeAction)>,
-    next_action: u64,
     /// Язык подписей крейта (крестик, скринридер), под который он собран.
     labels: Option<Locale>,
-    /// Кадры для проверок без окна ([`Self::visible_now`]).
-    #[cfg(any(test, feature = "test-harness"))]
-    probe: Option<(egui::Context, std::time::Instant)>,
 }
 
 impl Default for ToastState {
@@ -67,14 +67,7 @@ impl Default for ToastState {
             .max_visible(MAX_TOASTS)
             .default_duration(TOAST_SECS)
             .theme(crate::theme::toast_theme());
-        Self {
-            inner,
-            actions: Vec::new(),
-            next_action: 1,
-            labels: None,
-            #[cfg(any(test, feature = "test-harness"))]
-            probe: None,
-        }
+        Self { inner, labels: None }
     }
 }
 
@@ -116,17 +109,12 @@ impl ToastState {
     ) -> bool {
         let text = text.into();
         let mut toast = Toast::new(level.kind(), text.clone()).group_key(("vect_notice", group));
-        let mut registered = None;
+        // ADOPT-2: действие — данные самой кнопки; повтор группы заменяет
+        // кнопку вместе с данными (крейт), боковой таблицы нет.
         if let Some((label, act)) = action {
-            let id = self.next_action;
-            self.next_action += 1;
-            toast = toast.action(id, label);
-            registered = Some((id, act));
+            toast = toast.action_with(ACTION_ID, label, act);
         }
         let out = self.inner.push_outcome(toast);
-        if let Some((id, act)) = registered {
-            self.actions.push((out.id, id, act));
-        }
         if !out.merged {
             level.log(&text);
         }
@@ -144,42 +132,17 @@ impl ToastState {
             self.inner = std::mem::take(&mut self.inner).labels(labels);
         }
         let ev = self.inner.show(ctx);
-        let acted = ev
-            .action
-            .and_then(|(toast, id)| {
-                self.actions.iter().find(|a| a.0 == toast && a.1 == id).map(|a| a.2)
-            })
-            .into_iter()
-            .collect();
-        for (gone, _) in &ev.dismissed {
-            self.actions.retain(|a| a.0 != *gone);
-        }
-        acted
+        ev.action.as_ref().and_then(action_of).into_iter().collect()
     }
 }
 
-/// Проверки без окна: что видит пользователь — `Toasts::visible` после
-/// кадра крейта на своём контексте (время — с создания очереди).
+/// Проверки без окна: очередь крейта без кадра (`Toasts::queued`, ADOPT-2):
+/// видимые и ждущие (`shown` их различает), отправленное из других
+/// потоков — тоже.
 #[cfg(any(test, feature = "test-harness"))]
 impl ToastState {
     fn visible_now(&mut self) -> Vec<egui_toast::ToastInfo> {
-        let (ctx, born) = self
-            .probe
-            .get_or_insert_with(|| (egui::Context::default(), std::time::Instant::now()))
-            .clone();
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1600.0, 1000.0),
-            )),
-            time: Some(born.elapsed().as_secs_f64()),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(input, |ui| {
-            let _ = self.inner.show(ui.ctx());
-        });
-        out.textures_delta.clear();
-        self.inner.visible(&ctx).collect()
+        self.inner.queued().collect()
     }
 
     /// Очередь для снимков: срок — по времени кадров сцены (шаг 0,25 с), и

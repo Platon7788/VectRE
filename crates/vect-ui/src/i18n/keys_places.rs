@@ -87,13 +87,47 @@ macro_rules! place_keys {
         "Project {project} is not opened: sample number #{id} is above 4294967295 — a tab cannot carry it",
     ),
     StatusProjectsOpen => ("открыто проектов: {n}", "{n} projects open"),
-    DropSeveralProjects => (
-        "«{name}» не добавлен: открыто несколько проектов, а текущая вкладка — без проекта. Выберите вкладку нужного проекта или добавьте файл в хабе проектов.",
-        "«{name}» is not added: several projects are open and the current tab has no project. Select a tab of the project you mean, or add the file in the project hub.",
-    ),
     UndoSeveralProjects => (
         "Отмена правок агента — по одному проекту, а открыто несколько. Закройте лишние проекты и повторите.",
         "Undoing an agent's edits works on one project and several are open. Close the other projects and try again.",
+    ),
+    // MP-2: «Сохранить» по проекту вкладки, «Сохранить всё», выбор проекта
+    // для брошенного файла.
+    SaveNowIn => ("Сохранить «{project}» сейчас (Ctrl+S)", "Save «{project}» now (Ctrl+S)"),
+    SaveHasUnsavedIn => (
+        "Есть несохранённое в «{project}» — сохранить его (Ctrl+S)",
+        "Unsaved changes in «{project}» — save it (Ctrl+S)",
+    ),
+    SaveAllTip => (
+        "Сохранить все открытые проекты (Ctrl+Shift+S)",
+        "Save all open projects (Ctrl+Shift+S)",
+    ),
+    SaveAllHasUnsaved => (
+        "Есть несохранённое: {projects} — сохранить всё (Ctrl+Shift+S)",
+        "Unsaved changes: {projects} — save all (Ctrl+Shift+S)",
+    ),
+    SaveAllNothing => (
+        "Сохранять нечего: у открытых проектов нет несохранённого",
+        "Nothing to save: the open projects have no unsaved changes",
+    ),
+    SaveScratchTabMany => (
+        "«{name}» — вкладка без проекта (открыто проектов: {n}): индекс функций сохраняется только у образов проекта. «Сохранить всё» (Ctrl+Shift+S) пишет несохранённое всех открытых проектов. Имена и комментарии этой вкладки пишутся в хранилище образца сразу, по каждой правке",
+        "«{name}» is a tab without a project ({n} projects open): the function index is saved only for project images. Save all (Ctrl+Shift+S) writes what is unsaved in every open project. This tab's names and comments go to the sample store at once, edit by edit",
+    ),
+    DropAskProject => (
+        "Отпустите — спросим, в какой проект добавить",
+        "Drop — you will be asked which project to add to",
+    ),
+    DropTargetTitle => ("В какой проект добавить?", "Add to which project?"),
+    DropTargetBody => (
+        "{files}: открыто проектов — {n}, текущая вкладка без проекта. Выберите проект, в который добавить, или откройте без проекта.",
+        "{files}: {n} projects are open and the current tab has no project. Choose the project to add to, or open without a project.",
+    ),
+    DropTargetFiles => ("{n} файлов", "{n} files"),
+    DropTargetLoose => ("Открыть без проекта", "Open without a project"),
+    DropTargetGone => (
+        "Не добавлено: проект «{project}» уже закрыт — файлы не тронуты",
+        "Not added: project «{project}» is no longer open — the files are untouched",
     ),
             $($($more)*)?
         }

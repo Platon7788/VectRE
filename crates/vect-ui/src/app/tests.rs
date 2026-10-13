@@ -16,6 +16,7 @@ mod listing;
 mod listing_xrefs;
 mod make_function;
 mod mp;
+mod mp2;
 mod names;
 mod notices;
 mod places;

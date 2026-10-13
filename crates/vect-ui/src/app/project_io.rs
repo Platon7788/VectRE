@@ -20,7 +20,7 @@ use crate::worker::Msg;
 
 /// FIX-RN: почему индекс функций вкладки не уходит писателю.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IndexBlock {
+pub(super) enum IndexBlock {
     /// Проект не открыт.
     NoProject,
     /// Вкладка без проекта рядом с открытым проектом.
@@ -68,46 +68,6 @@ impl App {
                     }
                 }
                 Err(e) => tracing::warn!("failed to save locations.txt: {e}"),
-            }
-        }
-    }
-
-    /// Explicit "Save now" — write the current tab's function index to the
-    /// open project. Comments and renames already persist through the
-    /// journal as the operator makes them; this call is for the function
-    /// index, which normally lands only when an autoanalyze pass finishes.
-    /// FIX-RN: every outcome is a toast with its reason — no tab, no
-    /// project, a tab outside the project, the list still loading, seeds
-    /// unread, no analysis stamp — and success says what was written
-    /// (`Msg::FunctionIndexSaved`). This is the button an operator hits when
-    /// they are worried something did not save.
-    pub(super) fn save_now(&mut self) {
-        let loc = self.locale();
-        let Some(id) = self.view.current_tab() else {
-            self.toasts.push_info(loc.t(Key::SaveNoTab));
-            return;
-        };
-        // UI-C-10: «сохранено» — по ответу писателя, не по нажатию.
-        match self.function_index_job(id) {
-            Ok(job) => {
-                self.send_job(job);
-                self.save_now_pending.insert(id);
-            }
-            Err(block) => {
-                let name = self.tab_file_name(id);
-                let text = match block {
-                    IndexBlock::NoProject => loc.t(Key::SaveNoProject).to_owned(),
-                    IndexBlock::Scratch => loc
-                        .t(Key::SaveScratchTab)
-                        .replace("{name}", &name)
-                        .replace("{project}", &self.project_file_name(None)),
-                    IndexBlock::NotReady => loc.t(Key::SaveNotReady).to_owned(),
-                    IndexBlock::SeedsUnread => {
-                        loc.t(Key::IndexNotSaved).replace("{err}", loc.t(Key::SaveBlockedSeeds))
-                    }
-                    IndexBlock::NoAnalysis => loc.t(Key::SaveNoAnalysis).replace("{name}", &name),
-                };
-                self.toasts.push_warn(text);
             }
         }
     }
@@ -210,7 +170,7 @@ impl App {
     }
 
     /// Задание писателю с индексом функций образа или почему его нет.
-    fn function_index_job(&self, image_id: u64) -> Result<Job, IndexBlock> {
+    pub(super) fn function_index_job(&self, image_id: u64) -> Result<Job, IndexBlock> {
         if is_scratch(image_id) {
             return Err(if self.view.projects().is_empty() {
                 IndexBlock::NoProject

@@ -117,9 +117,13 @@ pub fn run(corpus: &Path, out: &Path, only: &[String]) -> Result<(Vec<PathBuf>, 
             }
             stage.reset()?;
             stage.scene(name)?;
-            // Модалку сцены просит только сцена вопроса (DUP-1); у прочих
+            // Модалку сцены просят только сцены вопроса (DUP-1, MP-2); у прочих
             // открытая — утечка состояния.
-            if let Some(modal) = stage.app.shots_open_modal().filter(|_| !dup::wants_modal(name)) {
+            if let Some(modal) = stage
+                .app
+                .shots_open_modal()
+                .filter(|_| !dup::wants_modal(name) && !mp::wants_modal(name))
+            {
                 bail!("scene {name:?}: the {modal} modal is open");
             }
             let path = out.join(format!("{name}.png"));

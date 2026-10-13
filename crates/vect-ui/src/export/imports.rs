@@ -49,7 +49,7 @@ pub(crate) fn imports_frame(
     bits: u32,
     what: &str,
     plan: bool,
-    f: &mut dyn FnMut(&dyn RowSource, u64),
+    f: &mut dyn FnMut(&dyn RowSource, super::Frame<'_>),
 ) -> Option<Plan> {
     let stamp = tree.rebuilt_gen();
     let p = plan.then(|| {
@@ -67,9 +67,9 @@ pub(crate) fn imports_frame(
                 .filter(|(i, _)| !tree.state.is_column_hidden(*i))
                 .map(|(i, c)| (i, c.name.clone())),
         );
-        Plan { order, columns, stamp, what: what.to_owned() }
+        Plan { order, columns, stamp, what: what.to_owned(), view: None }
     });
-    f(&Source { tree }, stamp);
+    f(&Source { tree }, super::Frame::stamp(stamp));
     p
 }
 

@@ -210,8 +210,6 @@ pub struct SampleTabs {
     /// его метка, имя, путь) — они пересобираются только при их смене, не на
     /// каждый кадр.
     tip_src: HashMap<u64, TipSrc>,
-    /// Вкладка, чьё меню открыто (правый клик), пока меню на экране.
-    menu_tab: Option<TabId>,
     /// Язык подписей AccessKit полосы (`close_label` …), уже в конфиге.
     labels: Option<Locale>,
 }
@@ -267,7 +265,6 @@ impl Default for SampleTabs {
             ctl: TabControl::with_config("vect_sample_tabs", strip_config()),
             by_iid: HashMap::new(),
             tip_src: HashMap::new(),
-            menu_tab: None,
             labels: None,
         }
     }
@@ -434,58 +431,32 @@ impl SampleTabs {
 
     /// Отрисовать полосу и её меню, вернуть события кадра по порядку.
     ///
-    /// `show_with_shortcut_owner`, а не `render`: `render` отдаёт одно
-    /// «самое значимое» действие, и `Activated` в кадре с `CloseRequested`
-    /// или `Reordered` терялся бы. Вкладку виджет сам не закрывает
-    /// (`defer_close`), так что `Closed` здесь не бывает. Меню —
-    /// `context_menu_requested` крейта и всплывающее меню egui, а не
-    /// `show_with_context_menu_and_owner`: пунктам «Закрыть остальные» /
-    /// «справа» нужно знать, есть ли что закрывать, а замыкание меню крейта
-    /// зовётся, пока лента занята (`&mut`), и спросить её не может.
+    /// `show_with_context_menu_and_owner` (поверх `show_with_shortcut_owner`),
+    /// а не `render`: `render` отдаёт одно «самое значимое» действие, и
+    /// `Activated` в кадре с `CloseRequested` или `Reordered` терялся бы.
+    /// Вкладку виджет сам не закрывает (`defer_close`), так что `Closed`
+    /// здесь не бывает. Меню — крейта: его замыкание получает снимок
+    /// `TabMenuInfo` (ADOPT-2), и «Закрыть остальные» / «справа» погашены,
+    /// когда закрывать нечего; списки вкладок для события собираются уже
+    /// после кадра, когда лента свободна.
     pub fn render(&mut self, ui: &mut Ui, locale: Locale) -> Vec<SampleTabEvent> {
-        let resp = self.ctl.show_with_shortcut_owner(ui, true);
+        let (resp, picked) = self.ctl.show_with_context_menu_and_owner(ui, true, |ui, info| {
+            let item = menu_items(ui, locale, info.others_closable > 0, info.to_right_closable > 0);
+            item.map(|m| (info.id, m))
+        });
         let mut events = self.events_of(resp.actions());
-        if let Some(tid) = resp.context_menu_requested() {
-            self.menu_tab = Some(tid);
-        }
-        let popup_id = ui.id().with("vect_sample_tab_menu");
-        let Some(tid) = self.menu_tab.filter(|&t| self.ctl.get(t).is_some()) else {
-            self.menu_tab = None;
-            egui::Popup::close_id(ui.ctx(), popup_id);
+        let Some((tid, item)) = picked.flatten() else {
             return events;
         };
-        let (others, right) = (self.others(tid), self.to_the_right(tid));
-        let (any_others, any_right) = (!others.is_empty(), !right.is_empty());
-        let open = resp.context_menu_requested().map(|_| egui::SetOpenCommand::Bool(true));
-        let shown = egui::Popup::new(
-            popup_id,
-            ui.ctx().clone(),
-            egui::PopupAnchor::PointerFixed,
-            ui.layer_id(),
-        )
-        .kind(egui::PopupKind::Menu)
-        .layout(egui::Layout::top_down_justified(egui::Align::Min))
-        .style(egui::containers::menu::menu_style)
-        .open_memory(open)
-        .show(|ui| menu_items(ui, locale, any_others, any_right));
-        match shown {
-            None => self.menu_tab = None,
-            Some(r) => {
-                let iid = self.ctl.get(tid).map(|t| t.image_id);
-                let event = match (r.inner, iid) {
-                    (Some(TabMenu::Close), Some(iid)) => Some(SampleTabEvent::CloseRequested(iid)),
-                    (Some(TabMenu::CloseOthers), _) => Some(SampleTabEvent::CloseMany(others)),
-                    (Some(TabMenu::CloseToRight), _) => Some(SampleTabEvent::CloseMany(right)),
-                    (Some(TabMenu::CopyPath), Some(iid)) => Some(SampleTabEvent::CopyPath(iid)),
-                    _ => None,
-                };
-                if let Some(e) = event {
-                    events.push(e);
-                    self.menu_tab = None;
-                    egui::Popup::close_id(ui.ctx(), popup_id);
-                }
-            }
-        }
+        let iid = self.iid(tid);
+        let event = match (item, iid) {
+            (TabMenu::Close, Some(iid)) => Some(SampleTabEvent::CloseRequested(iid)),
+            (TabMenu::CloseOthers, _) => Some(SampleTabEvent::CloseMany(self.others(tid))),
+            (TabMenu::CloseToRight, _) => Some(SampleTabEvent::CloseMany(self.to_the_right(tid))),
+            (TabMenu::CopyPath, Some(iid)) => Some(SampleTabEvent::CopyPath(iid)),
+            _ => None,
+        };
+        events.extend(event);
         events
     }
 

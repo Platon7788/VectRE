@@ -401,6 +401,8 @@ macro_rules! main_keys {
     HubNewProject => ("Новый проект (Ctrl+N)", "New project (Ctrl+N)"),
     HubOpenExisting => ("Добавить существующий проект… (Ctrl+O)", "Add existing project… (Ctrl+O)"),
     HubAddToProjectTip => ("Добавить семплы в проект… (Ins)", "Add samples to project… (Ins)"),
+    HubAddToProjectNamed =>
+        ("Добавить семплы в «{name}»… (Ins)", "Add samples to “{name}”… (Ins)"),
     HubRenameTip => ("Переименовать (F2)", "Rename (F2)"),
     HubRemoveTip => (
         "Удалить проект / убрать семпл из проекта (Del)",
@@ -408,9 +410,11 @@ macro_rules! main_keys {
     ),
     HubForgetProject => ("Убрать из списка (файл остаётся)", "Remove from list (file is kept)"),
     HubCloseWorkspace => (
-        "Закрыть текущий проект в рабочей области",
-        "Close the current project in the workspace",
+        "Закрыть открытый проект в рабочей области — выберите его в дереве",
+        "Close an open project in the workspace — select it in the tree",
     ),
+    HubCloseWorkspaceNamed =>
+        ("Закрыть «{name}» в рабочей области", "Close “{name}” in the workspace"),
     HubRefresh => ("Обновить (F5)", "Refresh (F5)"),
     HubAddFree => ("Добавить файлы в свободные… (Ins)", "Add files to free samples… (Ins)"),
     HubAttachTo => ("Добавить выбранные в проект «{name}»", "Add selected to project “{name}”"),

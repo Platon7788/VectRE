@@ -18,7 +18,8 @@ impl App {
         // F3 под указателем над окном профайлера — поиск зоны egui-prof, не
         // окно графа (EXT-1).
         let over_profiler = crate::profiling::pointer_over_window(ui.ctx());
-        let (f2, f3, f4, f5, f6, ctrl_f, ctrl_s, ctrl_r) = ui.ctx().input(|i| {
+        let (f2, f3, f4, f5, f6, ctrl_f, ctrl_s, ctrl_shift_s, ctrl_r) = ui.ctx().input(|i| {
+            let s = i.key_pressed(egui::Key::S) && i.modifiers.command;
             (
                 i.key_pressed(egui::Key::F2),
                 i.key_pressed(egui::Key::F3) && !over_profiler,
@@ -26,10 +27,15 @@ impl App {
                 i.key_pressed(egui::Key::F5),
                 i.key_pressed(egui::Key::F6),
                 i.key_pressed(egui::Key::F) && i.modifiers.command,
-                i.key_pressed(egui::Key::S) && i.modifiers.command,
+                // MP-2: Ctrl+Shift+S — «Сохранить всё», не ещё и Ctrl+S.
+                s && !i.modifiers.shift,
+                s && i.modifiers.shift,
                 i.key_pressed(egui::Key::R) && i.modifiers.command,
             )
         });
+        if ctrl_shift_s && !self.view.projects().is_empty() {
+            self.save_all();
+        }
         if self.view.current_tab().is_some() {
             if f2 {
                 self.begin_rename();
@@ -252,34 +258,7 @@ impl App {
                     // UIFIX-1: автоанализ, который ещё не запускался, —
                     // рядом с «Паузой» (та работает, пока он идёт).
                     self.paint_aa_start_chip(ui, loc);
-                    // Explicit Save — active whenever a project is open;
-                    // green while the current tab has something it writes.
-                    let any_project = !self.view.projects().is_empty();
-                    let save_active = enabled && any_project && current.is_some();
-                    let dirty = current.is_some_and(|id| self.has_unsaved(id));
-                    let save_tip = if !any_project {
-                        loc.t(Key::SaveNoProject)
-                    } else if dirty {
-                        loc.t(Key::SaveHasUnsaved)
-                    } else {
-                        loc.t(Key::SaveNow)
-                    };
-                    let save_tone = if dirty {
-                        crate::shell::ChipTone::Success
-                    } else {
-                        crate::shell::ChipTone::Plain
-                    };
-                    if crate::shell::tool_chip_icon_tone(
-                        ui,
-                        egui_material_icons::icons::ICON_SAVE,
-                        save_tone,
-                        save_active,
-                        save_tip,
-                    )
-                    .clicked()
-                    {
-                        self.save_now();
-                    }
+                    self.paint_save_chips(ui, enabled);
                     // Explicit Reload — picks up changes another writer
                     // (an MCP tool in a separate process) made to the
                     // project's names and comments while this UI was open.

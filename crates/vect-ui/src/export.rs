@@ -17,9 +17,13 @@
 //!   ([`FRAME_BUDGET`]); готовые куски уходят потоку записи через канал с
 //!   ограниченной ёмкостью: UI-поток не ждёт диск, память ограничена
 //!   [`CHUNK_BYTES`] × [`CHANNEL_CHUNKS`];
-//! - **данные сменились — экспорт прерван, а не перемешан:** отметка
-//!   источника на кадре не совпала со снимком — задача останавливается,
-//!   файл не пишется, уведомление называет причину;
+//! - **данные сменились — экспорт прерван, а не перемешан:** у таблиц
+//!   `egui-vtable` — `ExportView::data_stale` / `columns_valid` крейта
+//!   (ADOPT-2: фильтр, сортировка, маска, видимость колонок экспорт не
+//!   прерывают — он пишет захваченные порядок и колонки), плюс наша
+//!   отметка того, чего таблица не видит (ссылки, выбор кучи); у дерева и
+//!   окон без таблицы — только отметка ([`Frame`]). Сменилось — задача
+//!   останавливается, файл не пишется, уведомление называет причину;
 //! - **файл целиком или никак:** поток пишет в `<путь>.part` и
 //!   переименовывает его в `<путь>` только после последнего байта; отмена,
 //!   ошибка или прерывание удаляют `.part`.
@@ -103,11 +107,36 @@ impl<R: egui_vtable::TableRowCtx<C>, C: ?Sized> RowSource for Rows<'_, R, C> {
 pub(crate) struct Plan {
     pub order: Vec<usize>,
     pub columns: Vec<(usize, String)>,
-    /// Отметка данных таблицы (версия строк / поколение порядка): на кадре
+    /// Отметка того, что входит в ячейки, но не видно таблице (ссылки,
+    /// выбор кучи; у дерева и окон без `egui-vtable` — всё): на кадре
     /// источник обязан отдать ту же.
     pub stamp: u64,
     /// Подпись таблицы в уведомлениях («Строки»).
     pub what: String,
+    /// Снимок крейта (`TableState::export_order_with`, без `order` — он в
+    /// [`Self::order`]) для `data_stale` / `columns_valid`; `None` — источник
+    /// не таблица `egui-vtable`.
+    pub view: Option<Arc<egui_vtable::ExportView>>,
+}
+
+/// Проверка данных снимка таблицей на кадре (`data_stale || !columns_valid`).
+pub(crate) type StaleCheck<'a> = &'a dyn Fn(&egui_vtable::ExportView) -> bool;
+
+/// Что источник говорит о своих данных на кадре экспорта.
+pub(crate) struct Frame<'a> {
+    /// См. [`Plan::stamp`].
+    pub stamp: u64,
+    /// Таблица `egui-vtable`: устарели ли данные снимка на данных и
+    /// колонках этого кадра.
+    pub table: Option<StaleCheck<'a>>,
+}
+
+impl Frame<'_> {
+    /// Источник без таблицы `egui-vtable`: только отметка.
+    #[must_use]
+    pub(crate) fn stamp(stamp: u64) -> Self {
+        Self { stamp, table: None }
+    }
 }
 
 impl Plan {
@@ -115,13 +144,15 @@ impl Plan {
     /// порядок показа после фильтра и сортировки и видимые колонки с их
     /// заголовками.
     pub(crate) fn of_view(
-        view: egui_vtable::ExportView,
+        mut view: egui_vtable::ExportView,
         cols: &[egui_vtable::ColumnDef],
         stamp: u64,
         what: String,
     ) -> Self {
         let columns = view.columns.iter().map(|&i| (i, cols[i].name.clone())).collect();
-        Self { order: view.order, columns, stamp, what }
+        // Порядок — один (8 байт на строку): проверкам крейта он не нужен.
+        let order = std::mem::take(&mut view.order);
+        Self { order, columns, stamp, what, view: Some(Arc::new(view)) }
     }
 }
 
@@ -136,14 +167,16 @@ pub(crate) fn stamp(parts: &[u64]) -> u64 {
 
 /// Кадр источника-таблицы: если просят план — снимок порядка крейта
 /// (`TableState::export_order_with` — тот же индекс, что у виджета, на
-/// данных кадра) в [`Plan`]; затем отдать `f` строки и отметку. Общий путь
-/// всех таблиц на `egui-vtable`.
+/// данных кадра) в [`Plan`]; затем отдать `f` строки и [`Frame`]. Общий
+/// путь всех таблиц на `egui-vtable`.
 ///
-/// Устаревание на кадре — по нашей отметке данных (`stamp`: версия строк и
-/// то, что кроме строк входит в ячейки — ссылки, поколения), а не
-/// `ExportView::is_stale`: тот считает устаревшим и снимок, у которого
-/// пользователь сменил фильтр, сортировку или колонки, а экспорт пишет
-/// порядок и колонки, снятые в начале, — смена вида его не портит.
+/// Устаревание на кадре (ADOPT-2) — `ExportView::data_stale` (версия строк
+/// `version`, источник, усечение) и `columns_valid` крейта, а не `is_stale`:
+/// смена фильтра, сортировки, маски или колонок экспорт не прерывает — он
+/// пишет порядок и колонки, снятые в начале. `stamp` — только то, что
+/// входит в ячейки помимо строк (ссылки, выбор кучи). Контракт крейта:
+/// замена содержимого строк требует новой `version` — у каждого источника
+/// она растёт на любой пересборке (имена, каталог, поколение порядка).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn table_frame<R: egui_vtable::TableRowCtx<C>, C>(
     state: &mut egui_vtable::TableState,
@@ -154,13 +187,16 @@ pub(crate) fn table_frame<R: egui_vtable::TableRowCtx<C>, C>(
     stamp: u64,
     what: &str,
     plan: bool,
-    f: &mut dyn FnMut(&dyn RowSource, u64),
+    f: &mut dyn FnMut(&dyn RowSource, Frame<'_>),
 ) -> Option<Plan> {
     let p = plan.then(|| {
         let view = state.export_order_with(rows, ctx, version, cols);
         Plan::of_view(view, cols, stamp, what.to_owned())
     });
-    f(&Rows { rows, ctx }, stamp);
+    let state = &*state;
+    let stale =
+        |v: &egui_vtable::ExportView| v.data_stale(state, rows, version) || !v.columns_valid(cols);
+    f(&Rows { rows, ctx }, Frame { stamp, table: Some(&stale) });
     p
 }
 
@@ -251,15 +287,21 @@ impl Job {
     }
 
     /// Кадр: сформировать строки в пределах `budget` из живого источника.
-    /// `stamp` — отметка источника этого кадра; не совпала со снимком —
-    /// [`Stop::Changed`].
+    /// `frame` — что источник говорит о данных этого кадра; данные снимка
+    /// устарели — [`Stop::Changed`].
     pub(crate) fn pump(
         &mut self,
         src: &dyn RowSource,
-        stamp: u64,
+        frame: Frame<'_>,
         budget: Duration,
     ) -> Result<Step, Stop> {
-        if stamp != self.plan.stamp {
+        let table_stale = match (&self.plan.view, frame.table) {
+            (Some(view), Some(stale)) => stale(view),
+            (None, None) => false,
+            // Источник сменил вид (таблица и не таблица) — не тот.
+            _ => true,
+        };
+        if table_stale || frame.stamp != self.plan.stamp {
             self.writer.abort();
             return Err(Stop::Changed);
         }

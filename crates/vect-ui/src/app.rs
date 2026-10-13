@@ -292,6 +292,9 @@ pub struct App {
     /// After Accept opens another project, activate this sample (project,
     /// record number) once it is open.
     pending_hub_sample: Option<(PathBuf, u64)>,
+    /// MP-2: брошенные файлы ждут ответа «в какой проект» (несколько
+    /// проектов, текущая вкладка без проекта).
+    drop_choice: Option<drop_target::DropChoice>,
     sample_offer: Option<SampleOffer>,
     /// Автоанализ на образ: несколько образцов анализируются одновременно,
     /// каждый со своей очередью, счётчиком и паузой.
@@ -540,6 +543,7 @@ impl App {
             checksum_warning: None,
             project_watchers: HashMap::new(),
             pending_hub_sample: None,
+            drop_choice: None,
             sample_offer: None,
             autoanalyze: HashMap::new(),
             autoanalyze_inflight: HashSet::new(),
@@ -756,6 +760,9 @@ mod live_seeds_test;
 mod mp_live_test;
 
 #[cfg(test)]
+mod mp2_live_test;
+
+#[cfg(test)]
 mod frame_cost;
 
 #[cfg(test)]
@@ -769,6 +776,7 @@ mod autoanalyze;
 mod context_menus;
 mod diagnostics;
 mod drop;
+mod drop_target;
 mod export;
 mod heaps;
 mod hub;
@@ -787,6 +795,7 @@ mod projects;
 mod regions;
 mod sample;
 mod sample_store;
+mod save;
 mod shell;
 #[cfg(feature = "test-harness")]
 mod shots_api;

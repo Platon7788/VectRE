@@ -4,11 +4,13 @@
 //! внутри поля, кнопка очистки, Esc очищает), подписи — на языке
 //! интерфейса из i18n ([`labels`]). Счёт у всех отфильтрованных таблиц
 //! один и тот же и на том же месте; виден, когда фильтр задан или строк
-//! показано меньше, чем есть (`count_visible` крейта): без фильтра число
-//! строк — в заголовке блока или окна, и поле остаётся чистым (макет).
+//! показано меньше, чем есть (`FilterCount::WhenFiltered` крейта): без
+//! фильтра число строк — в заголовке блока или окна, и поле остаётся чистым
+//! (макет). Окно «Поиск», где число находок — сам ответ, держит счёт всегда
+//! (`FilterCount::Always`, [`filter_bar_always_counted`], ADOPT-2).
 
 use egui::{Margin, Ui};
-use egui_mods_core::filter_bar::{FilterBarLabels, FilterBarOptions, filter_bar};
+use egui_mods_core::filter_bar::{FilterBarLabels, FilterBarOptions, FilterCount, filter_bar};
 
 use crate::i18n::{Key, Locale};
 
@@ -45,11 +47,35 @@ pub(crate) fn filter_bar_counted(
     shown: usize,
     total: usize,
 ) -> egui::Response {
+    counted_with(ui, loc, hint, filter, (shown, total), FilterCount::WhenFiltered)
+}
+
+/// То же, но счёт «N из M» виден и без фильтра (окно «Поиск»).
+pub(crate) fn filter_bar_always_counted(
+    ui: &mut Ui,
+    loc: Locale,
+    hint: &str,
+    filter: &mut String,
+    shown: usize,
+    total: usize,
+) -> egui::Response {
+    counted_with(ui, loc, hint, filter, (shown, total), FilterCount::Always)
+}
+
+fn counted_with(
+    ui: &mut Ui,
+    loc: Locale,
+    hint: &str,
+    filter: &mut String,
+    (shown, total): (usize, usize),
+    count: FilterCount,
+) -> egui::Response {
     egui::Frame::NONE
         .inner_margin(Margin::same(FILTER_PAD))
         .show(ui, |ui| {
             let options = FilterBarOptions {
                 labels: labels(loc),
+                count,
                 ..FilterBarOptions::new(hint, shown, total)
             };
             filter_bar(ui, filter, options)

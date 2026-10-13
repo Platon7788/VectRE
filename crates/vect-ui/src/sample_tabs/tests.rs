@@ -244,3 +244,49 @@ fn the_tab_menu_turns_items_into_events() {
         [SampleTabEvent::CloseRequested(9)]
     );
 }
+
+/// ADOPT-2: the crate's menu gets `TabMenuInfo` — «Закрыть остальные» and
+/// «справа» are off when there is nothing to close: a click on them is no
+/// event (a single tab; the last tab for «справа»).
+#[test]
+fn the_tab_menu_disables_closing_when_there_is_nothing_to_close() {
+    let rig = rig();
+    let pick = |tabs: &mut SampleTabs, tab_text: &str, label: &str| {
+        let out = rig.frame(vec![], |ui| {
+            let _ = tabs.render(ui, Locale::Ru);
+        });
+        let tab = out.text_hits().into_iter().find(|h| h.text == tab_text).expect("tab painted");
+        let mut got = show(&rig, tabs, ev::right_click(tab.pos, egui::Modifiers::NONE));
+        let mut out = rig.frame(vec![], |ui| got.extend(tabs.render(ui, Locale::Ru)));
+        for _ in 0..2 {
+            out = rig.frame(vec![], |ui| got.extend(tabs.render(ui, Locale::Ru)));
+        }
+        let hits = out.text_hits();
+        let item = hits.iter().find(|h| h.text == label).cloned().expect("the item is painted");
+        for e in ev::click(item.pos + egui::vec2(4.0, 4.0), egui::Modifiers::NONE) {
+            got.extend(show(&rig, tabs, vec![e]));
+        }
+        got.extend(show(
+            &rig,
+            tabs,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ));
+        got.extend(show(&rig, tabs, vec![egui::Event::PointerGone]));
+        got
+    };
+    let mut one = strip(&[7], 7, &[]);
+    assert_eq!(pick(&mut one, "s7.bin", Locale::Ru.t(Key::TabMenuCloseOthers)), []);
+    let mut two = strip(&[7, 9], 7, &[]);
+    assert_eq!(pick(&mut two, "s9.bin", Locale::Ru.t(Key::TabMenuCloseRight)), []);
+    assert_eq!(
+        pick(&mut two, "s9.bin", Locale::Ru.t(Key::TabMenuCloseOthers)),
+        [SampleTabEvent::CloseMany(vec![7])],
+        "with a tab to close the item works"
+    );
+}
