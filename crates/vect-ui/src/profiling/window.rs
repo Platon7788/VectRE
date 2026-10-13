@@ -1,6 +1,6 @@
 //! Окно «Профайлер» (F11): tool window программы (`egui-window`, как
 //! остальные инструменты), внутри — исследование C egui-prof
-//! (`ProfPanel::show_guided_with`, организация демо `prof-demo`). В слоте
+//! (`ProfPanel::show_with`, организация демо `prof-demo`). В слоте
 //! приложения карточки источника (строка «приём идёт / Пауза») — только то,
 //! чем владеет программа, а не панель: учёт памяти и стеки выделений
 //! (`#[global_allocator]` — наш, `prof-alloc`) и состояние внешнего
@@ -66,7 +66,7 @@ impl Profiling {
             let viewer = self.shm.as_ref().map(|shm| shm.stats().connected);
             #[cfg(not(windows))]
             let viewer = None;
-            self.panel.as_mut().map(|p| p.show_guided_with(ui, |ui| slot(ui, locale, viewer)))
+            self.panel.as_mut().map(|p| p.show_with(ui, |ui| slot(ui, locale, viewer)))
         });
         ctx.data_mut(|d| d.insert_temp(egui::Id::new(HOVER_ID), resp.hovered));
         if let Some(Some(ev)) = resp.inner {

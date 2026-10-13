@@ -447,7 +447,9 @@ fn rebuild(
         rows::keys_of(&state.arena).into_iter().map(|(k, id)| (id, k)).collect();
     let new_ids = rows::keys_of(&arena);
     state.arena = arena;
-    let _ = state.tree.remap_selection(|id| old.get(&id).and_then(|k| new_ids.get(k)).copied());
+    let _ = state
+        .tree
+        .remap_selection(&state.arena, |id| old.get(&id).and_then(|k| new_ids.get(k)).copied());
     state.free_rows = free_rows;
     state.rows_version += 1;
 

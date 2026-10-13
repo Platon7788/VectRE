@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use egui::{RichText, Ui};
-use egui_modal::{ButtonKind, Modal, ModalIcon};
+use egui_modal::{ButtonKind, Modal, ModalAction, ModalIcon};
 use vect_project::ImageKind;
 
 use super::{App, SAMPLE_OFFER_WIDTH, format_bytes, truncate_middle};
@@ -48,11 +48,12 @@ impl App {
         let kind = match p.kind {
             ImageKind::Pe => "PE",
             ImageKind::Minidump => "MDMP",
+            ImageKind::Snapshot => "SNAP",
         };
         let bits = if p.bits == 0 { "?".into() } else { format!("x{}", p.bits) };
         let entry = p.entry.map(|e| format!("{e:#x}")).unwrap_or_else(|| "—".into());
         let entry_rva = p.entry_rva.map(|e| format!("{e:#x}")).unwrap_or_else(|| "—".into());
-        let virt = if p.kind == ImageKind::Minidump {
+        let virt = if p.kind != ImageKind::Pe {
             p.captured_bytes.unwrap_or(p.size_of_image)
         } else {
             p.size_of_image
@@ -78,7 +79,8 @@ impl App {
             None => "—".into(),
         };
 
-        let out = Modal::decision("vect_sample_offer_v1")
+        let out = Modal::new("vect_sample_offer_v1")
+            .close_button(true)
             .theme(crate::theme::modal_theme())
             .title(locale.t(Key::SampleOfferTitle))
             .icon(ModalIcon::Info)
@@ -136,7 +138,7 @@ impl App {
                                     locale.t(Key::SampleOfferLabelSections),
                                     &sections,
                                 );
-                                if p.kind == ImageKind::Minidump {
+                                if p.kind != ImageKind::Pe {
                                     sample_offer_row(
                                         ui,
                                         locale.t(Key::SampleOfferLabelModules),
@@ -178,7 +180,6 @@ impl App {
                 ui.label(RichText::new(locale.t(Key::SampleOfferBody)).size(12.0).color(ink_dim()));
                 ui.add_space(4.0);
                 m.footer(
-                    ui,
                     |ui, s| {
                         let _ = s
                             .button(ui, locale.t(Key::SampleOfferLater), ButtonKind::Default)
@@ -192,7 +193,7 @@ impl App {
                 );
             });
 
-        if out.clicked_primary {
+        if out.action == Some(ModalAction::Primary) {
             self.dismiss_sample_offer(true);
         } else if !open {
             self.dismiss_sample_offer(false);

@@ -183,7 +183,10 @@ impl ToastState {
     /// Подписи кнопок тостов (UI-5, UI-6) — для проверок.
     #[must_use]
     pub fn action_labels(&mut self) -> Vec<String> {
-        self.visible_now().into_iter().filter_map(|t| t.action_label).collect()
+        self.visible_now()
+            .into_iter()
+            .filter_map(|t| t.actions.first().map(|a| a.label.clone()))
+            .collect()
     }
 
     /// Тексты так, как их видит пользователь (со счётчиком «×N» крейта).

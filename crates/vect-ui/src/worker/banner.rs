@@ -80,7 +80,14 @@ fn build_banner_lines(slot: &Opened) -> Vec<Line> {
     } else {
         texts.push(format!("SHA256          : {sha}"));
     }
-    texts.push(format!("Format          : Portable executable for {arch} (PE)"));
+    match parsed.dump_meta().and_then(|m| m.snapshot.as_deref()) {
+        // RGN-1: папка дампа регионов — снимок процесса, не PE.
+        Some(s) => texts.push(format!(
+            "Format          : Dump folder, {}-bit process (manifest schema {})",
+            s.bitness, s.schema_version
+        )),
+        None => texts.push(format!("Format          : Portable executable for {arch} (PE)")),
+    }
     texts.push(format!("Imagebase       : {base:X}h"));
     texts.push(format!("Entry point     : {entry_text}"));
     texts.push(format!("Sections        : {}", sections.len()));
@@ -115,6 +122,25 @@ fn build_banner_lines(slot: &Opened) -> Vec<Line> {
     texts.push(String::new());
 
     texts.into_iter().flat_map(|t| line_build::header_meta_wrapped(first, seg, &t)).collect()
+}
+
+/// RGN-1: паспорт папки дампа — процесс, дампер, модули и регионы.
+fn push_snapshot(texts: &mut Vec<String>, s: &vect_image::SnapshotInfo) {
+    let name = s.process_name.as_deref().unwrap_or("?");
+    match s.pid {
+        Some(pid) => texts.push(format!("Process         : {name} (PID {pid})")),
+        None => texts.push(format!("Process         : {name}")),
+    }
+    if let Some(d) = &s.dumper {
+        texts.push(format!("Dumper          : {d}"));
+    }
+    let mapped = s.regions.iter().filter(|r| r.mapped > 0).count();
+    texts.push(format!(
+        "Folder          : {} module(s), {} skipped; {} region(s), {mapped} mapped",
+        s.modules.len(),
+        s.skipped_modules.len(),
+        s.regions.len()
+    ));
 }
 
 /// Сколько групп диагностик баннер пишет, прежде чем отослать к окну.
@@ -170,6 +196,9 @@ pub(crate) fn log_diagnostics(image: &str, groups: &[vect_db::DiagGroup]) {
 /// дампа зафиксировал о процессе. Пропускаем пустые поля, чтобы блок
 /// не расплывался у дампов, где писатель включил только заголовки.
 pub(super) fn push_dump_meta(texts: &mut Vec<String>, meta: &vect_image::DumpMeta) {
+    if let Some(s) = meta.snapshot.as_deref() {
+        push_snapshot(texts, s);
+    }
     // EXT-1: модули без страниц в дампе — сколько пришло с диска.
     if !meta.headerless_modules.is_empty() {
         let disk = meta.headerless_modules.iter().filter(|m| m.from_disk).count();

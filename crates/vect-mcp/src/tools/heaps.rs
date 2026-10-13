@@ -32,6 +32,8 @@ pub use args::{
 enum Fail {
     /// Образ — не дамп: текст отказа.
     NotADump,
+    /// Снимок процесса, у которого кучи не обойти (RGN-1: папка дампа).
+    Unavailable(&'static str),
     /// Курсор или список — ошибка аргумента.
     Arg(String),
 }
@@ -225,6 +227,7 @@ impl VectServer {
         let got = slot
             .with_db(ctx.ct, move |db, img| match vect_db::dump_heaps(db, img) {
                 HeapWalk::NotADump => Err(Fail::NotADump),
+                HeapWalk::Unavailable(why) => Err(Fail::Unavailable(why)),
                 HeapWalk::Walked(heaps) => answer(
                     heaps,
                     versioned.id(),
@@ -240,6 +243,7 @@ impl VectServer {
         match got {
             Ok(out) => both(text_of(&path, &out), &out),
             Err(Fail::NotADump) => Ok(refused(not_a_dump(&path))),
+            Err(Fail::Unavailable(why)) => Ok(refused(format!("{path}: {why}"))),
             Err(Fail::Arg(text)) => Err(invalid(text)),
         }
     }

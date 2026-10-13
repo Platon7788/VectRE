@@ -76,7 +76,6 @@ macro_rules! window_keys {
     RecoveryWhyOffscreen =>
         ("Редактор вышел за видимую область", "Editor moved outside the visible area"),
     RecoveryWhyDataChanged => ("Данные изменились во время кадра", "Data changed during the frame"),
-    RecoveryWhyMissingOrigin => ("Исходная сессия не найдена", "Editing session is missing"),
     ConfirmExitDrafts => (
         "Неприменённые черновики будут потеряны при выходе. Отмените выход, чтобы скопировать или применить их.",
         "Unapplied drafts will be lost on exit. Cancel to copy or apply them.",

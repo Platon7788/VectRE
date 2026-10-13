@@ -199,6 +199,21 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // RGN-1: папка дампа регионов владельца (AdenLand, 1,2 ГБ) — открытие,
+    // прочитанное при открытии, скан всех байт, ключ папки.
+    step(
+        "snapshot_measure",
+        &[
+            "test",
+            "--workspace",
+            "--release",
+            "--test",
+            "snapshot_measure",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // PR-6: цена профайлера в CPU на пути UI — потоки пула и процесс,
     // off / зоны / учёт памяти, каждый прогон отдельным процессом
     // (`vect-ui/src/app/cpu_cost.rs`, `docs/profiling.md`).

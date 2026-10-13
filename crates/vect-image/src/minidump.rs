@@ -20,7 +20,9 @@
 //! секциями модуля; какие модули пришли с диска, а каким образа не нашлось,
 //! — в [`DumpMeta::headerless_modules`] и строкой диагностики образа.
 
+use std::borrow::Cow;
 use std::path::Path;
+use std::sync::Arc;
 
 use rdex::facts::{
     CapturedRegion, CrashSummary, DiskImageOutcome, DiskImageRefusal, DumpWithDiskImages,
@@ -33,6 +35,7 @@ use rdex::facts::{
 use crate::cancel::{Cancel, Cancelled};
 use crate::module_index::ModuleIndex;
 use crate::pe::{ImageError, Module, Section};
+use crate::snapshot::SnapshotMemory;
 
 /// Один из трёх списков модулей в `PEB_LDR_DATA`. Копия
 /// `RdexLdrList`, не завязанная на non-exhaustive: если rdex добавит
@@ -158,6 +161,9 @@ pub struct DumpMeta {
     /// заголовков (`MiniDumpNormal` — все), по возрастанию базы: пришёл ли
     /// образ модуля с диска. Пусто у полного дампа.
     pub headerless_modules: Vec<HeaderlessModule>,
+    /// RGN-1: образ — папка дампа регионов, а не минидамп: паспорт папки
+    /// (процесс, модули, регионы с подсказками дампера). У минидампа `None`.
+    pub snapshot: Option<Box<crate::SnapshotInfo>>,
 }
 
 /// Модуль дампа без захваченной страницы заголовков (см. модуль).
@@ -224,9 +230,43 @@ pub(crate) struct DumpImage {
     /// Почему у модуля без страницы заголовков нет образа с диска — по
     /// строке на модуль, по возрастанию (F26, R26.3): в диагностику образа.
     pub(crate) no_disk_image: Vec<String>,
+    /// RGN-1: память папки дампа (та же, что `memory`), когда образ — папка.
+    /// Её байты читаются окнами, и диапазон через границу окна образ
+    /// собирает копией (`Image::bytes_at`).
+    snapshot: Option<Arc<SnapshotMemory>>,
 }
 
 impl DumpImage {
+    /// Образ папки дампа (RGN-1): память из кусков файлов, без загрузчика
+    /// минидампа (кучи, потоки, набор модулей rdex — его двери).
+    pub(crate) fn from_snapshot(
+        memory: SnapshotMemory,
+        bits: u32,
+        base: u64,
+        end: u64,
+        entry_point: Option<u64>,
+        read_only: Vec<(u64, u64)>,
+    ) -> Self {
+        let memory = Arc::new(memory);
+        Self {
+            memory: memory.clone(),
+            with_disk: None,
+            loader: None,
+            bits,
+            base,
+            end,
+            entry_point,
+            read_only,
+            no_disk_image: Vec::new(),
+            snapshot: Some(memory),
+        }
+    }
+
+    /// Память папки дампа, если образ — папка.
+    pub(crate) fn snapshot(&self) -> Option<&SnapshotMemory> {
+        self.snapshot.as_deref()
+    }
+
     pub(crate) fn bits(&self) -> u32 {
         self.bits
     }
@@ -280,6 +320,44 @@ impl DumpImage {
         }
         let off = usize::try_from(addr - region.address).ok()?;
         region.data.get(off..off.checked_add(len)?)
+    }
+
+    /// [`Self::bytes_at`] для `Image::bytes_at`: у папки дампа (RGN-1)
+    /// диапазон через границу окна или соседних кусков — копией, если все
+    /// его байты есть; у минидампа — только заём, как прежде.
+    pub(crate) fn bytes_cow(&self, addr: u64, len: usize) -> Option<Cow<'_, [u8]>> {
+        if let Some(b) = self.bytes_at(addr, len) {
+            return Some(Cow::Borrowed(b));
+        }
+        let mem = self.snapshot()?;
+        if addr.checked_add(len as u64)? > self.end {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        mem.read(addr, &mut buf).ok()?;
+        Some(Cow::Owned(buf))
+    }
+
+    /// Сколько байт подряд с `addr` читает `bytes_cow` (не больше `max`):
+    /// у минидампа — до конца захваченного диапазона, у папки — до конца
+    /// куска и дальше по кускам встык.
+    pub(crate) fn readable_len(&self, addr: u64, max: u64) -> u64 {
+        let Some(mem) = self.snapshot() else {
+            return self.bytes_from(addr).map_or(0, |run| (run.len() as u64).min(max));
+        };
+        let mut at = addr;
+        while at - addr < max {
+            match mem.stretch_at(at) {
+                Stretch::Held { end } if end > at => at = end,
+                _ => break,
+            }
+        }
+        (at - addr).min(max)
+    }
+
+    /// Одолжит ли папка `[addr, addr + len)` одним окном — без чтения.
+    pub(crate) fn can_lend(&self, addr: u64, len: usize) -> bool {
+        self.snapshot().is_some_and(|m| m.one_window(addr, len as u64))
     }
 }
 
@@ -602,6 +680,7 @@ fn meta_from_loader(
         guessed_protection: GuessedProtection::default(),
         // Заполняет `open_path` (`with_disk_images`).
         headerless_modules: Vec::new(),
+        snapshot: None,
     })
 }
 
@@ -720,6 +799,7 @@ fn from_loader(
         entry_point: None,
         read_only,
         no_disk_image: Vec::new(),
+        snapshot: None,
     };
     dump.entry_point = modules.first().and_then(|m| dump.mapped_entry_point(m.base));
     Ok((dump, sections, modules, guessed))

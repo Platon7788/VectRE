@@ -18,7 +18,7 @@
 //! красная, тоже только кликом.
 
 use egui::RichText;
-use egui_modal::{ButtonKind, Modal, ModalIcon};
+use egui_modal::{ButtonKind, Modal, ModalAction, ModalIcon};
 
 use crate::i18n::{Key, Locale};
 
@@ -130,7 +130,8 @@ pub fn show(
 
     // Значение замыкания — «Не сохранять» нажата: она `.plain()`, крейт сам
     // модалку по ней не закрывает.
-    let out = Modal::decision("vect_confirm_dialog")
+    let out = Modal::new("vect_confirm_dialog")
+        .close_button(true)
         .theme(crate::theme::modal_theme())
         .title(title)
         .icon(ModalIcon::Question)
@@ -145,7 +146,6 @@ pub fn show(
             ui.add_space(8.0);
             let mut discard = false;
             m.footer(
-                ui,
                 |ui, s| {
                     let _ = s.button(ui, locale.t(cancel), ButtonKind::Default).cancel();
                 },
@@ -187,7 +187,7 @@ pub fn show(
             discard
         });
 
-    let chosen = if out.clicked_primary {
+    let chosen = if out.action == Some(ModalAction::Primary) {
         Some((kind, ConfirmChoice::Confirm))
     } else if out.value == Some(true) {
         state.open = false;

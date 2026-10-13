@@ -57,7 +57,7 @@ pub(super) fn body(ui: &mut Ui, fr: &DiagnosticsFrame<'_>, win: &mut Diagnostics
             virtual_table_with(
                 ui,
                 table_id,
-                &rows,
+                &rows[..],
                 &cx,
                 generation,
                 &cols,

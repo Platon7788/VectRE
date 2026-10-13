@@ -61,6 +61,8 @@ mod shell;
 #[cfg(feature = "test-harness")]
 pub mod shots;
 pub mod single_instance;
+#[cfg(any(test, feature = "test-harness"))]
+mod snapshot_fixture;
 mod sound;
 mod splitter;
 mod status_bar;

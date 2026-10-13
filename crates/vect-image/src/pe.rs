@@ -11,6 +11,9 @@ use crate::cancel::{Cancel, Cancelled};
 use crate::directories::{self, ExportedSymbol, FunctionBounds};
 use crate::minidump::{self, DumpImage};
 use crate::module_index::ModuleIndex;
+use crate::section_table::{
+    self, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE, disjoint as disjoint_spans,
+};
 use crate::seeds::{self, SeedEntry};
 
 /// Почему открытие образа может не состояться.
@@ -23,6 +26,10 @@ pub enum ImageError {
     NotAPe(String),
     #[error("not a usable minidump: {0}")]
     NotAMinidump(String),
+    /// Папка дампа регионов (RGN-1), которую не открыть: фраза с кодом
+    /// `RGN…` (`snapshot.rs`).
+    #[error("not a usable dump folder: {0}")]
+    NotASnapshot(String),
     /// Открытие остановила проба [`Cancel`] (R8: вкладку закрыли, пул
     /// остановлен) — не отказ образа: тот же файл без пробы откроется.
     #[error("opening was cancelled")]
@@ -79,7 +86,7 @@ fn gap_is_readable(kind: GapKind) -> bool {
 
 pub(crate) enum Inner {
     Pe(Box<PeImage>),
-    Dump(DumpImage),
+    Dump(Box<DumpImage>),
 }
 
 /// Статический read-only вид образа.
@@ -128,9 +135,6 @@ pub struct Image {
 /// Что читается по модулям дампа: экспорты, `.pdata`, импорты, диагностика.
 type DumpDirectories =
     (Vec<ExportedSymbol>, Vec<FunctionBounds>, Vec<crate::imports::Import>, Vec<String>);
-
-const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 /// Самый большой PE-файл, который [`Image::open_path`] читает в память:
 /// дважды `rdex::limits::MAX_IMAGE_SIZE` (1 GiB) — образ больше этого rdex
@@ -235,49 +239,15 @@ fn in_ranges(ranges: &[(u64, u64)], addr: u64) -> bool {
 type SectionSpan = (u64, u64, bool);
 
 /// Секции модуля дампа с базой `base` по его таблице секций в захваченной
-/// памяти: `(начало, конец, исполняемая)`. Заголовки проверяет rdex
-/// (`mapped_headers`); таблица — `SizeOfOptionalHeader` байт за
-/// опциональным заголовком, по 40 байт на секцию. `None` — заголовков нет
-/// или таблица не захвачена.
-fn module_section_spans(image: &Image, d: &DumpImage, base: u64) -> Option<Vec<SectionSpan>> {
-    let h = rdex::facts::mapped_headers(d.memory(), base).ok()?;
-    let opt = base.checked_add(u64::from(h.optional_header_rva))?;
-    let opt_size = image.bytes_at(opt.checked_sub(4)?, 2)?;
-    let opt_size = u64::from(u16::from_le_bytes([opt_size[0], opt_size[1]]));
-    let n = usize::from(h.section_count);
-    let table = image.bytes_at(opt.checked_add(opt_size)?, n.checked_mul(40)?)?;
-    let rd = |e: &[u8], i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
-    let spans: Vec<SectionSpan> = table
-        .as_chunks::<40>()
-        .0
-        .iter()
-        .filter_map(|e| {
-            let size = rd(e, 8).max(rd(e, 16));
-            let start = base.checked_add(u64::from(rd(e, 12)))?;
-            let end = start.checked_add(u64::from(size).next_multiple_of(0x1000))?;
-            (size != 0).then_some((start, end, rd(e, 36) & IMAGE_SCN_MEM_EXECUTE != 0))
-        })
+/// памяти (`section_table::sections`), непересекающимися кусками:
+/// `(начало, конец, исполняемая)`. `None` — заголовков нет или таблица не
+/// захвачена.
+fn module_section_spans(d: &DumpImage, base: u64) -> Option<Vec<SectionSpan>> {
+    let spans = section_table::sections(d.memory(), base)?
+        .into_iter()
+        .map(|s| (s.start, s.end, s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0))
         .collect();
     Some(disjoint_spans(spans))
-}
-
-/// Секции модуля как непересекающиеся куски по возрастанию начала: каждый
-/// адрес — за первой (по `(начало, конец, исполняемая)`) секцией, которая
-/// его содержит, как отвечал прежний линейный `find`. Таблица из файла:
-/// у враждебной секции пересекаются и вкладываются, а `NumberOfSections` —
-/// до 65535, и поиск по кускам — двоичный (RV-B, находка 12).
-fn disjoint_spans(mut spans: Vec<SectionSpan>) -> Vec<SectionSpan> {
-    spans.sort_unstable();
-    let mut out: Vec<SectionSpan> = Vec::with_capacity(spans.len());
-    let mut floor = 0u64;
-    for (start, end, exec) in spans {
-        let start = start.max(floor);
-        if start < end {
-            out.push((start, end, exec));
-            floor = end;
-        }
-    }
-    out
 }
 
 /// Кусок `[at, …)` региона `s` модуля с концом `module_end` по его
@@ -328,6 +298,11 @@ impl Image {
     /// [`ImageError::Cancelled`], образа нет. Без пробы — то же, что
     /// `open_path`, байт в байт (`rdex_parity`).
     pub fn open_path_with(path: &Path, cancel: &Cancel) -> Result<Self, ImageError> {
+        // RGN-1: папка дампа регионов — каталог или её манифест.
+        if let Some(o) = crate::snapshot::open_path(path, cancel) {
+            let o = o?;
+            return Self::from_dump(o.dump, o.sections, o.modules, o.meta, o.diagnostics, cancel);
+        }
         let mut magic = [0u8; 4];
         let sniff = std::fs::File::open(path).and_then(|mut f| {
             use std::io::Read as _;
@@ -375,9 +350,22 @@ impl Image {
 
     fn open_minidump_path(path: &Path, cancel: &Cancel) -> Result<Self, ImageError> {
         let (dump, sections, modules, meta) = minidump::open_path(path, cancel)?;
+        Self::from_dump(dump, sections, modules, meta, Vec::new(), cancel)
+    }
+
+    /// Образ дампа из его частей — минидамп или папка дампа (RGN-1);
+    /// `found` — находки открытия, первыми в диагностике образа.
+    fn from_dump(
+        dump: DumpImage,
+        sections: Vec<Section>,
+        modules: Vec<Module>,
+        meta: minidump::DumpMeta,
+        mut found: Vec<String>,
+        cancel: &Cancel,
+    ) -> Result<Self, ImageError> {
         let read_only = merged_ranges(dump.read_only.clone());
         let mut image = Self {
-            inner: Inner::Dump(dump),
+            inner: Inner::Dump(Box::new(dump)),
             exec: exec_ranges(&sections),
             read_only,
             sections,
@@ -394,7 +382,9 @@ impl Image {
             dump_meta: Some(meta),
             pe_directories: None,
         };
-        let (exports, bounds, imports, mut diagnostics) = image.dump_directories(cancel)?;
+        let (exports, bounds, imports, more) = image.dump_directories(cancel)?;
+        let mut diagnostics = std::mem::take(&mut found);
+        diagnostics.extend(more);
         if let Some(meta) = &image.dump_meta {
             diagnostics.extend(minidump::headerless_lines(&meta.headerless_modules));
         }
@@ -740,7 +730,7 @@ impl Image {
             .iter()
             .filter(|m| m.size > 0)
             .filter_map(|m| {
-                let spans = module_section_spans(self, d, m.base)?;
+                let spans = module_section_spans(d, m.base)?;
                 Some((m.base, m.base.saturating_add(m.size), spans))
             })
             .collect();
@@ -826,7 +816,27 @@ impl Image {
                     Err(_) => None,
                 }
             }
-            Inner::Dump(d) => d.bytes_at(addr, len).map(Cow::Borrowed),
+            Inner::Dump(d) => d.bytes_cow(addr, len),
+        }
+    }
+
+    /// Одолжит ли [`Self::bytes_lent`] эти байты — без их чтения: у папки
+    /// дампа (RGN-1) байты читаются окнами по требованию, и проверка
+    /// «одолжишь?» при нарезке страниц кода (`vect_db::PageMap`) не должна
+    /// читать весь код всех модулей при открытии.
+    pub fn can_lend(&self, addr: u64, len: usize) -> bool {
+        match &self.inner {
+            Inner::Dump(d) if d.snapshot().is_some() => d.can_lend(addr, len),
+            _ => self.bytes_lent(addr, len).is_some(),
+        }
+    }
+
+    /// Сколько байт папки дампа прочитано в память (RGN-1, замер); у PE и
+    /// минидампа — `None`.
+    pub fn snapshot_bytes_read(&self) -> Option<u64> {
+        match &self.inner {
+            Inner::Dump(d) => d.snapshot().map(|m| m.bytes_read()),
+            Inner::Pe(_) => None,
         }
     }
 
@@ -913,7 +923,7 @@ impl Image {
                 }
                 done
             }
-            Inner::Dump(d) => d.bytes_from(addr).map_or(0, |run| (run.len() as u64).min(max)),
+            Inner::Dump(d) => d.readable_len(addr, max),
         }
     }
 
@@ -981,11 +991,21 @@ impl Image {
                         }
                     };
                     let take = run.len().min(usize::try_from(end - at).unwrap_or(usize::MAX));
-                    out.push(ByteStretch {
-                        addr: at,
-                        bytes: Cow::Borrowed(&run[..take]),
-                        zero_after: 0,
-                    });
+                    // Папка дампа (RGN-1) отдаёт байты окнами: окна встык —
+                    // один отрезок, как куски PE встык.
+                    match out.last_mut() {
+                        Some(last)
+                            if d.snapshot().is_some()
+                                && last.addr + last.bytes.len() as u64 == at =>
+                        {
+                            last.bytes.to_mut().extend_from_slice(&run[..take]);
+                        }
+                        _ => out.push(ByteStretch {
+                            addr: at,
+                            bytes: Cow::Borrowed(&run[..take]),
+                            zero_after: 0,
+                        }),
+                    }
                     at = at.saturating_add(take as u64);
                 }
             }
@@ -1039,10 +1059,16 @@ impl Image {
         Ok(Some(FunctionMap::of_parsed_with(&parsed, None, &cancel.map_options())?))
     }
 
-    /// Образ — minidump, а не PE-файл.
+    /// Образ — снимок процесса (minidump или папка дампа), а не PE-файл.
     #[must_use]
     pub fn is_dump(&self) -> bool {
         matches!(self.inner, Inner::Dump(_))
+    }
+
+    /// Образ — папка дампа регионов (RGN-1), не minidump.
+    #[must_use]
+    pub fn is_snapshot(&self) -> bool {
+        matches!(&self.inner, Inner::Dump(d) if d.snapshot().is_some())
     }
 
     /// Слоты-указатели **в данных** образа по base relocations
@@ -1309,155 +1335,4 @@ impl From<&Image> for vect_analysis::oracle2::ImageMap {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// IMG-4: дубль ищется по исходному срезу, не по дописываемому вектору.
-    /// Старый код на этом входе искал `30` в `[10, 30, 5, 20]` двоичным
-    /// поиском, не находил и дописывал второй `30`.
-    #[test]
-    fn merged_seeds_have_no_duplicates_and_loader_kinds_win() {
-        let s = |addr, kind| SeedEntry { addr, kind };
-        let loader = vec![s(10, crate::SeedKind::GuardCf), s(30, crate::SeedKind::TlsCallback)];
-        let pointer: Vec<SeedEntry> =
-            [5, 10, 20, 30].iter().map(|&a| s(a, crate::SeedKind::PointerTable)).collect();
-        let merged = merge_seeds(loader, pointer);
-        assert_eq!(
-            merged,
-            vec![
-                s(5, crate::SeedKind::PointerTable),
-                s(10, crate::SeedKind::GuardCf),
-                s(20, crate::SeedKind::PointerTable),
-                s(30, crate::SeedKind::TlsCallback),
-            ]
-        );
-    }
-
-    /// IMG-2: двоичный поиск по слитым диапазонам отвечает так же, как
-    /// линейный `any` по секциям.
-    /// RV-H (4): неизменяемая память — секции без `MEM_WRITE` за вычетом
-    /// записываемых, что на них налезли; диапазон — целиком внутри.
-    #[test]
-    fn read_only_ranges_exclude_writable_overlap_and_need_the_whole_span() {
-        let ro = merged_ranges(vec![(0x1000, 0x3000), (0x5000, 0x6000)]);
-        let rw = merged_ranges(vec![(0x2000, 0x2400), (0x5800, 0x7000)]);
-        let r = ranges_minus(&ro, &rw);
-        assert_eq!(r, vec![(0x1000, 0x2000), (0x2400, 0x3000), (0x5000, 0x5800)]);
-        assert!(span_in_ranges(&r, 0x1000, 0x1000));
-        assert!(!span_in_ranges(&r, 0x1ffc, 8), "straddles the writable hole");
-        assert!(!span_in_ranges(&r, 0x2100, 4));
-        assert!(span_in_ranges(&r, 0x57fc, 4));
-        assert!(!span_in_ranges(&r, 0x57fc, 5));
-        assert!(!span_in_ranges(&r, u64::MAX, 2));
-    }
-
-    #[test]
-    fn exec_ranges_answer_like_a_linear_scan() {
-        let sec = |start, end, executable| Section { name: String::new(), start, end, executable };
-        let sections = vec![
-            sec(0x3000, 0x3800, true),
-            sec(0x1000, 0x2000, true),
-            sec(0x2000, 0x2400, true),
-            sec(0x2400, 0x3000, false),
-            sec(0x5000, 0x5000, true),
-            sec(0x6000, 0x7000, true),
-        ];
-        let exec = exec_ranges(&sections);
-        assert_eq!(exec, vec![(0x1000, 0x2400), (0x3000, 0x3800), (0x6000, 0x7000)]);
-        for addr in (0..0x8000u64).step_by(0x80) {
-            let linear = sections.iter().any(|s| s.executable && s.contains(addr));
-            assert_eq!(in_ranges(&exec, addr), linear, "{addr:#x}");
-        }
-    }
-
-    /// RV-B (22): фильтр слотов релокаций по коду модуля — слитые
-    /// диапазоны и двоичный поиск; пересекающиеся и вложенные секции
-    /// (враждебная таблица) отвечают как линейный `any`.
-    #[test]
-    fn overlapping_code_ranges_answer_like_a_linear_scan() {
-        let raw = vec![
-            (0x1000, 0x3000),
-            (0x1800, 0x2000),
-            (0x2800, 0x4000),
-            (0x5000, 0x4000),
-            (0x6000, 0x6010),
-        ];
-        let merged = merged_ranges(raw.clone());
-        assert_eq!(merged, vec![(0x1000, 0x4000), (0x6000, 0x6010)]);
-        for addr in (0..0x7000u64).step_by(0x8) {
-            let linear = raw.iter().any(|r: &(u64, u64)| (r.0..r.1).contains(&addr));
-            assert_eq!(in_ranges(&merged, addr), linear, "{addr:#x}");
-        }
-    }
-
-    /// Прежняя нарезка региона (до RV-B 12): линейные `find`/`min` по
-    /// отсортированной таблице на каждый кусок.
-    fn region_piece_linear(s: &Section, me: u64, spans: &[SectionSpan], at: u64) -> (u64, bool) {
-        if at >= me {
-            (s.end, s.executable)
-        } else if let Some(&(_, e, x)) = spans.iter().find(|x| x.0 <= at && at < x.1) {
-            (e.min(s.end), x)
-        } else {
-            let next = spans.iter().map(|x| x.0).filter(|&a| a > at).min().unwrap_or(me);
-            (next.min(me).min(s.end), false)
-        }
-    }
-
-    fn cut(
-        s: &Section,
-        me: u64,
-        spans: &[SectionSpan],
-        piece: fn(&Section, u64, &[SectionSpan], u64) -> (u64, bool),
-    ) -> Vec<(u64, u64, bool)> {
-        let mut out = Vec::new();
-        let mut at = s.start;
-        while at < s.end {
-            let (stop, exec) = piece(s, me, spans, at);
-            let stop = stop.max(at + 1);
-            out.push((at, stop, exec));
-            at = stop;
-        }
-        out
-    }
-
-    /// RV-B (12): нарезка региона дампа по таблице секций модуля — двоичным
-    /// поиском по непересекающимся кускам — режет так же, как прежний
-    /// линейный поиск, и на враждебной таблице (пересечения, вложения,
-    /// равные начала; пустых `module_section_spans` не отдаёт).
-    #[test]
-    fn region_pieces_follow_the_first_section_like_the_linear_search() {
-        let mut spans: Vec<SectionSpan> = vec![
-            (0x1000, 0x3000, true),
-            (0x1000, 0x2000, false),
-            (0x1800, 0x5000, false),
-            (0x2800, 0x2900, true),
-            (0x7000, 0x8000, true),
-            (0x7800, 0x9000, false),
-            (0xB000, 0xC000, true),
-        ];
-        spans.sort_unstable();
-        let region = Section { name: "m".into(), start: 0x800, end: 0xE000, executable: true };
-        for me in [0xD000, 0xA000, 0x7400] {
-            assert_eq!(
-                cut(&region, me, &disjoint_spans(spans.clone()), region_piece),
-                cut(&region, me, &spans, region_piece_linear),
-                "module end {me:#x}"
-            );
-        }
-        // 65535 секций (`NumberOfSections` без потолка) — двоичный поиск.
-        let many: Vec<SectionSpan> = (0..0xFFFFu64)
-            .map(|i| (0x1000 + i * 0x10, 0x1000 + i * 0x10 + 8, i % 2 == 0))
-            .collect();
-        let big = Section { name: "m".into(), start: 0, end: 0x20_0000, executable: false };
-        assert_eq!(cut(&big, 0x20_0000, &disjoint_spans(many), region_piece).len(), 2 * 0xFFFF + 1);
-    }
-
-    /// IMG-12: файл больше потолка — отказ по имени, до чтения.
-    #[test]
-    fn a_pe_file_over_the_cap_is_refused_by_size_before_reading() {
-        assert!(check_pe_file_size(0).is_ok());
-        assert!(check_pe_file_size(MAX_PE_FILE_SIZE).is_ok());
-        let err = check_pe_file_size(MAX_PE_FILE_SIZE + 1).unwrap_err().to_string();
-        assert!(err.contains("cap for a PE file"), "{err}");
-    }
-}
+mod tests;

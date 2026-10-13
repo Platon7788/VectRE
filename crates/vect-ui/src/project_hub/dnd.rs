@@ -301,10 +301,10 @@ pub(super) fn on_free(
         && let Some(p) = payload(ctx).filter(|p| p.source == free_id())
     {
         let items = p
-            .rows()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|&i| state.free_rows.get(i))
+            .rows_iter()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| state.free_rows.get(i))
             .map(|r| Item::Free { meta: r.meta.clone() })
             .collect();
         start(ctx, state, free_id(), items);

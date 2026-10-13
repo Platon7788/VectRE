@@ -37,11 +37,12 @@ fn registry() -> &'static Mutex<HashMap<String, Slot>> {
 /// `MDMP`, `vect_project::prepare_image`), а «Все файлы» показывают любой.
 pub(crate) const IMAGE_EXTENSIONS: &[&str] = &[
     "exe", "dll", "sys", "ocx", "cpl", "drv", "efi", "scr", "mui", "ax", "acm", "ime", "tsp",
-    "pyd", "node", "xll", "winmd", "bin", "dmp", "mdmp",
+    "pyd", "node", "xll", "winmd", "bin", "dmp", "mdmp", "json",
 ];
 
-/// Подпись фильтра образов.
-pub(crate) const IMAGE_FILTER: &str = "PE / minidump";
+/// Подпись фильтра образов. `json` — манифест папки дампа регионов
+/// (`dump_manifest.json`, RGN-1): папка открывается через него.
+pub(crate) const IMAGE_FILTER: &str = "PE / minidump / dump folder";
 
 /// Подпись фильтра без ограничений.
 pub(crate) const ALL_FILES_FILTER: &str = "All files (*)";

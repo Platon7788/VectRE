@@ -40,11 +40,7 @@ impl App {
         // Адрес — как у отдельного сервера (`input_annotation_key`: у PE
         // адрес ниже базы — уже RVA); вид ключует VA — по базе образа.
         let base = image.base();
-        let kind = if image.is_dump() {
-            vect_project::ImageKind::Minidump
-        } else {
-            vect_project::ImageKind::Pe
-        };
+        let kind = vect_project::ImageKind::of(&image);
         let key = vect_project::input_annotation_key(write.addr(), base, kind);
         let va = vect_project::annotation_va(key, base);
         let origin = write.origin().to_owned();

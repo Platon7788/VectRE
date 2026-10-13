@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use egui::Ui;
-use egui_modal::{ButtonKind, Modal};
+use egui_modal::{ButtonKind, Modal, ModalAction};
 
 use super::{App, agent};
 use crate::i18n::Key;
@@ -47,7 +47,8 @@ impl App {
         let busy = self.project_modal.is_busy();
         let pending = self.project_modal.pending();
         let mut accepted = false;
-        let out = Modal::decision("vect_project_hub_v1")
+        let out = Modal::new("vect_project_hub_v1")
+            .close_button(true)
             .theme(crate::theme::modal_theme())
             .title(locale.t(Key::ProjectTitle))
             .width(project_hub::WIDTH)
@@ -62,7 +63,6 @@ impl App {
                 };
                 req = project_hub::show(ui, tokens, locale, &env, &mut self.project_modal);
                 m.footer(
-                    ui,
                     |ui, s| {
                         let _ =
                             s.button(ui, locale.t(Key::HubCancel), ButtonKind::Default).cancel();
@@ -87,7 +87,7 @@ impl App {
         for project in self.project_modal.take_peek_wanted() {
             self.send_job(Job::PeekProjectImages { project });
         }
-        if out.clicked_primary || accepted {
+        if out.action == Some(ModalAction::Primary) || accepted {
             req = HubRequest::Accept(self.project_modal.focus());
         } else if !open && !busy && self.project_modal.request_cancel() {
             self.close_hub();

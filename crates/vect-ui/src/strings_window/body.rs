@@ -94,7 +94,7 @@ pub(super) fn body(
             virtual_table_with(
                 ui,
                 table_id,
-                &order,
+                &order[..],
                 &cx,
                 generation,
                 &cols,

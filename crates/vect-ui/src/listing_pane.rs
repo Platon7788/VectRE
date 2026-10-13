@@ -358,24 +358,9 @@ impl App {
             return;
         }
         self.xrefs_requested.remove(&(image_id, addr));
-        // Панель `X` листинга и панели C (RV-H H7) — у каждой своя.
-        if let Some(t) = self.tables.get_mut(&image_id) {
-            for state in [&mut t.listing, &mut t.c_pane.state] {
-                // Managed-панель получит кэш через Source с актуальной
-                // версией и проверкой токена перед следующим рисованием.
-                if state.xrefs_status().is_some() {
-                    continue;
-                }
-                if let Some(p) = state.xref_popup.as_mut()
-                    && p.addr == addr
-                {
-                    p.to = to.clone();
-                    if !from.is_empty() {
-                        p.from = from.clone();
-                    }
-                }
-            }
-        }
+        // Панели `X` листинга и C (RV-H H7) — управляемые (ADOPT-3: другой у
+        // крейта нет): кэш доходит до них через Source с актуальной версией и
+        // проверкой токена перед следующим рисованием (`sync_xrefs`).
         self.xrefs.entry(image_id).or_default().insert(addr, Xrefs { to, from });
     }
 

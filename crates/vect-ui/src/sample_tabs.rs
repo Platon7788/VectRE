@@ -25,12 +25,14 @@ use vect_project::ImageKind;
 use crate::i18n::{Key, Locale};
 use crate::view::ImageTab;
 
-/// Тег типа образа в бейдже вкладки: «PE» / «DMP».
+/// Тег типа образа в бейдже вкладки: «PE» / «DMP» / «SNAP» (папка дампа
+/// регионов, RGN-1).
 #[must_use]
 pub fn kind_tag(kind: ImageKind) -> &'static str {
     match kind {
         ImageKind::Pe => "PE",
         ImageKind::Minidump => "DMP",
+        ImageKind::Snapshot => "SNAP",
     }
 }
 
@@ -107,15 +109,10 @@ impl TabItem for SampleTabItem {
         Some(Badge::styled(kind_tag(self.kind), fill, tag_ink(text)))
     }
 
-    fn text_color(&self) -> Option<[u8; 3]> {
+    fn text_color(&self) -> Option<Color32> {
         // Не unlocked (`analysis_unlocked` в App) — образ ждёт «Открыть»
         // подтверждения, показываем его приглушённым (`muted` палитры).
-        if self.unlocked {
-            None
-        } else {
-            let [r, g, b, _] = crate::theme::muted().to_array();
-            Some([r, g, b])
-        }
+        if self.unlocked { None } else { Some(crate::theme::muted()) }
     }
 }
 
@@ -222,10 +219,8 @@ pub(crate) fn strip_config() -> TabControlConfig {
         // `defer_close = true`: крестик даёт `CloseRequested`, виджет
         // вкладку НЕ удаляет; App показывает свою `ConfirmKind` и после
         // «Закрыть» зовёт [`SampleTabs::close`]. Наш модал в i18n
-        // (RU/EN); встроенный `confirm_close` — русская модалка с
-        // зашитым текстом, поэтому он выключен.
+        // (RU/EN); встроенной модалки у крейта больше нет (ADOPT-3).
         defer_close: true,
-        confirm_close: false,
         // «Добавить» есть у навигатора («Открыть образ»), полосе не нужна.
         show_add_button: false,
         // Overflow-выпадашка (▾) появляется, когда вкладок больше, чем

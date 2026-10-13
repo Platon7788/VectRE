@@ -45,7 +45,25 @@ impl FileMeta {
     /// Нет файла / нет прав.
     pub fn of(path: &Path) -> std::io::Result<Self> {
         let (meta, id) = sys::stat(path)?;
+        if meta.is_dir() {
+            return Self::of_folder(path, id);
+        }
         Ok(Self { len: meta.len(), mtime_ns: mtime_ns(&meta), id })
+    }
+
+    /// Папка-образец (папка дампа, RGN-1): правка файла в ней не меняет
+    /// mtime каталога, поэтому отпечаток — по её файлам (сумма длин, самый
+    /// поздний mtime) и идентичность каталога. Без чтения содержимого.
+    fn of_folder(path: &Path, id: Option<FileId>) -> std::io::Result<Self> {
+        let (mut len, mut mtime) = (0u64, None::<u128>);
+        for entry in std::fs::read_dir(path)? {
+            let meta = entry?.metadata()?;
+            if meta.is_file() {
+                len = len.wrapping_add(meta.len());
+                mtime = mtime.max(mtime_ns(&meta));
+            }
+        }
+        Ok(Self { len, mtime_ns: mtime, id })
     }
 
     /// Тот же файл, что снят в `earlier`: размер и mtime равны, и

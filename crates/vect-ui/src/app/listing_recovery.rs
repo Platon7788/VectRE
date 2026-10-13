@@ -24,7 +24,6 @@ fn reason_key(reason: egui_listing::EditInterruptionReason) -> Key {
         AmbiguousTarget => Key::RecoveryWhyAmbiguousTarget,
         Offscreen => Key::RecoveryWhyOffscreen,
         DataChanged => Key::RecoveryWhyDataChanged,
-        MissingOrigin => Key::RecoveryWhyMissingOrigin,
     }
 }
 
@@ -79,8 +78,8 @@ impl App {
         // только editor, не очищая session marks/bookmarks/курсор/выделение.
         // Widget entry с editing=None очищает приватный origin редактора.
         let drafts = [
-            (RecoveryPane::Listing, tables.listing.editing.take()),
-            (RecoveryPane::C, tables.c_pane.state.editing.take()),
+            (RecoveryPane::Listing, tables.listing.take_edit()),
+            (RecoveryPane::C, tables.c_pane.state.take_edit()),
         ];
         for (pane, draft) in drafts {
             if let Some(draft) = draft {
@@ -311,6 +310,46 @@ mod tests {
         rig
     }
 
+    /// Шестнадцать строк с адресами `0x1000 + i`; комментарий каждой правится.
+    struct Lines;
+
+    impl egui_listing::ListingSource for Lines {
+        fn line_count(&self) -> usize {
+            16
+        }
+        fn build_line(&self, index: usize, out: &mut egui_listing::LineBuilder<'_>) {
+            out.address(0x1000 + index as u64).mnemonic("nop");
+        }
+        fn find_by_address(&self, addr: u64) -> Option<usize> {
+            addr.checked_sub(0x1000).and_then(|i| usize::try_from(i).ok()).filter(|&i| i < 16)
+        }
+        fn version(&self) -> u64 {
+            1
+        }
+    }
+
+    /// Настоящая сессия правки комментария строки 7 (`0x1007`, как у
+    /// [`event`]) с черновиком `buffer`: ADOPT-3 — поле `editing` крейта
+    /// приватно, сессия открывается только `begin_edit`, текст —
+    /// `edit_buffer_mut`.
+    fn open_draft(state: &mut egui_listing::ListingState, buffer: &str) {
+        let rig = Rig::new([800.0, 600.0]);
+        let cfg = egui_listing::ListingConfig { editable: true, ..Default::default() };
+        rig.frame(vec![], |ui| {
+            egui_listing::listing(
+                ui,
+                egui::Id::new("draft"),
+                &Lines,
+                &cfg,
+                &egui_listing::ListingTheme::default(),
+                &egui_listing::KeyMap::default(),
+                state,
+            );
+        });
+        assert!(state.begin_edit(&Lines, &cfg, 7, EditableRole::Comment, None));
+        *state.edit_buffer_mut().unwrap() = buffer.into();
+    }
+
     fn event(buffer: &str) -> ListingEvents {
         ListingEvents {
             edit_interrupted: Some(EditInterrupted {
@@ -461,8 +500,8 @@ mod tests {
         });
         app.image_epoch.insert(id, 42);
         let tables = app.tables.entry(id).or_default();
-        tables.listing.editing = event("listing 😀").edit_interrupted.map(|event| event.draft);
-        tables.c_pane.state.editing = event("C 界").edit_interrupted.map(|event| event.draft);
+        open_draft(&mut tables.listing, "listing 😀");
+        open_draft(&mut tables.c_pane.state, "C 界");
         app.preserve_listing_editors(id);
         assert_eq!(app.listing_recovery.len(), 2);
         for draft in &app.listing_recovery.items {
@@ -490,6 +529,7 @@ mod tests {
         for (index, state) in
             [&mut tables.listing, &mut tables.c_pane.state].into_iter().enumerate()
         {
+            open_draft(state, "draft 😀");
             let address = 0x1007 + index as u64;
             state.marks.set(
                 address,
@@ -498,8 +538,11 @@ mod tests {
             state.bookmarks.set_slot(3, address, "keep bookmark");
             state.selection.replace_ranges(std::iter::once(7..9));
             state.cursor = Some(egui_listing::Cursor { line: 7, address: Some(address) });
-            state.char_sel = Some(egui_listing::CharSelection { line: 7, start: 1, end: 3 });
-            state.editing = event("draft 😀").edit_interrupted.map(|event| event.draft);
+            state.set_char_selection(Some(egui_listing::CharSelection {
+                line: 7,
+                start: 1,
+                end: 3,
+            }));
         }
         assert_eq!(app.request_exit(), super::super::ExitDecision::PendingConfirmation);
         assert_eq!(app.listing_recovery.len(), 2);
@@ -537,8 +580,8 @@ mod tests {
             assert_eq!(state.bookmarks.get(address).unwrap().label.as_str(), "keep bookmark");
             assert_eq!(state.selection.len(), 2);
             assert_eq!(state.cursor_address(), Some(address));
-            assert_eq!(state.char_sel.unwrap().normalized(), (1, 3));
-            assert!(state.editing.is_none());
+            assert_eq!(state.char_selection().unwrap().normalized(), (1, 3));
+            assert!(state.edit_context().is_none());
         }
         app.preserve_listing_editors(id);
         assert_eq!(app.listing_recovery.len(), 2, "повторная проверка не дублирует draft");

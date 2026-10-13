@@ -334,6 +334,10 @@ pub fn stat_file(path: &Path) -> FileStat {
     let Ok(meta) = std::fs::metadata(path) else {
         return FileStat { exists: Some(false), ..unknown };
     };
+    // RGN-1: папка дампа — образец-каталог (размера у неё нет).
+    if meta.is_dir() && vect_image::snapshot_folder(path).is_some() {
+        return FileStat { exists: Some(true), kind: Some(ImageKind::Snapshot), ..unknown };
+    }
     if !meta.is_file() {
         return FileStat { exists: Some(false), ..unknown };
     }
@@ -358,6 +362,9 @@ pub fn stat_file(path: &Path) -> FileStat {
 pub fn hash_file(path: &Path) -> Option<[u8; 32]> {
     if vect_project::is_share_or_device(path) {
         return None;
+    }
+    if path.is_dir() {
+        return vect_image::snapshot_identity(path).ok();
     }
     let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = Sha256::new();

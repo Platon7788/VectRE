@@ -1,7 +1,7 @@
 //! MP-2: брошенный файл при нескольких открытых проектах и текущей вкладке без проекта — вопрос «в какой проект», не отказ.
 //!
 //! MP-1 в этом случае отказывал тостом: проект был бы догадкой. Теперь —
-//! решающая модалка (`Modal::decision`: закрывается только кнопкой, × или
+//! решающая модалка (`Modal::new(…).close_button(true)`: закрывается только кнопкой, × или
 //! Esc; клик мимо карточки ничего не решает, UIFIX-1): по кнопке на каждый
 //! открытый проект, «Открыть без проекта» и «Отмена». Enter ничего не
 //! выбирает — основной кнопки нет, выбор только явным кликом. Файлы,
@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 
 use egui::RichText;
-use egui_modal::{ButtonKind, Modal, ModalIcon};
+use egui_modal::{ButtonKind, Modal, ModalAction, ModalIcon};
 
 use super::App;
 use crate::i18n::Key;
@@ -104,7 +104,8 @@ impl App {
             .replace("{n}", &choice.projects.len().to_string());
         let labels: Vec<String> = choice.projects.iter().map(|p| project_label(p)).collect();
         let mut open = true;
-        let out = Modal::decision("vect_drop_target")
+        let out = Modal::new("vect_drop_target")
+            .close_button(true)
             .theme(crate::theme::modal_theme())
             .title(loc.t(Key::DropTargetTitle))
             .icon(ModalIcon::Question)
@@ -125,7 +126,6 @@ impl App {
                     ui.add_space(4.0);
                 }
                 m.footer(
-                    ui,
                     |ui, s| {
                         let _ =
                             s.button(ui, loc.t(Key::ConfirmCancel), ButtonKind::Default).cancel();
@@ -141,7 +141,7 @@ impl App {
             });
         if let Some(answer) = out.value.flatten() {
             self.answer_drop_target(answer);
-        } else if !open || out.clicked_cancel {
+        } else if !open || out.action.is_some_and(ModalAction::is_cancel) {
             self.answer_drop_target(DropAnswer::Cancel);
         }
     }

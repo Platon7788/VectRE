@@ -119,3 +119,5 @@ d572479a92014646235049dec765866ad46854e3
 87eec4cfbc4f2997e6a1e8e5d2dfcf9d232eb095
 # CS-0: switch table reads -> structure_build/switch_emit.rs (pure move)
 de6215c752942389203deba1e63af2093dee0700
+# RGN-1: pe.rs tests -> pe/tests.rs (pure move)
+95721c85577a4b3f39dbbcf7ea68c75b8bd064a0

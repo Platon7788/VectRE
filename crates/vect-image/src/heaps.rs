@@ -32,7 +32,20 @@ pub enum HeapWalk {
     NotADump,
     /// Дамп обойдён: кучи, отказы мира и куч, заметки — как ответил rdex.
     Walked(Arc<DumpHeaps>),
+    /// Образ — снимок процесса, но обойти кучи нечем (RGN-1: у папки дампа
+    /// нет загрузчика минидампа, а обход rdex идёт через него) — с причиной.
+    Unavailable(&'static str),
 }
+
+/// Почему у папки дампа нет набора модулей rdex (RGN-1).
+pub(crate) const FOLDER_MODULE_SET: &str =
+    "a dump folder has no minidump loader: its modules are read through memory";
+
+/// Почему у папки дампа нет куч (RGN-1).
+pub(crate) const FOLDER_HEAPS: &str = concat!(
+    "a dump folder has no minidump loader, and rdex walks heaps through one; ",
+    "heaps of a folder wait for rdex's process-snapshot door (request R37)"
+);
 
 impl HeapWalk {
     /// Кучи обойдённого дампа; `None` — не дамп.
@@ -40,7 +53,7 @@ impl HeapWalk {
     pub fn heaps(&self) -> Option<&DumpHeaps> {
         match self {
             HeapWalk::Walked(heaps) => Some(heaps),
-            HeapWalk::NotADump => None,
+            HeapWalk::NotADump | HeapWalk::Unavailable(_) => None,
         }
     }
 }
@@ -53,7 +66,7 @@ impl Image {
     /// (`vect_db::dump_heaps`).
     pub fn dump_heaps(&self, cancel: &Cancel) -> Result<HeapWalk, Cancelled> {
         let Inner::Dump(dump) = &self.inner else { return Ok(HeapWalk::NotADump) };
-        let loader = dump.loader().expect("an opened dump keeps its loader (minidump::open_path)");
+        let Some(loader) = dump.loader() else { return Ok(HeapWalk::Unavailable(FOLDER_HEAPS)) };
         let heaps = walk_dump_heaps(loader, &cancel.heap_options())?;
         Ok(HeapWalk::Walked(Arc::new(heaps)))
     }
@@ -70,7 +83,7 @@ impl Image {
         cancel: &Cancel,
     ) -> Result<Option<Census>, Cancelled> {
         let Inner::Dump(dump) = &self.inner else { return Ok(None) };
-        let loader = dump.loader().expect("an opened dump keeps its loader (minidump::open_path)");
+        let Some(loader) = dump.loader() else { return Ok(None) };
         Ok(Some(census_of_dump(loader, heaps, &cancel.census_options())?))
     }
 }

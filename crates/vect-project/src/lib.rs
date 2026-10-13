@@ -119,6 +119,8 @@ const KEY_REVISION: &str = "revision";
 const KEY_SAMPLE_STORE: &str = "sample_store";
 const KIND_PE: &str = "pe";
 const KIND_MINIDUMP: &str = "minidump";
+/// RGN-1: папка дампа регионов (`dump_manifest.json` и файлы рядом).
+const KIND_SNAPSHOT: &str = "snapshot";
 const KIND_RENAME: &str = "rename";
 const KIND_COMMENT: &str = "comment";
 /// OPS-kind для «Make function» / «Remove user function» (B9b).
@@ -185,18 +187,35 @@ impl Error {
     }
 }
 
-/// PE (`MZ`) или minidump (`MDMP`).
+/// PE (`MZ`), minidump (`MDMP`) или папка дампа регионов (RGN-1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageKind {
     Pe,
     Minidump,
+    /// Папка дампа регионов — снимок процесса (`vect_image::snapshot_folder`):
+    /// путь образа — каталог, sha256 — ключ папки
+    /// (`vect_image::snapshot_identity`).
+    Snapshot,
 }
 
 impl ImageKind {
+    /// Вид открытого образа: папка дампа, minidump или PE.
+    #[must_use]
+    pub fn of(image: &vect_image::Image) -> Self {
+        if image.is_snapshot() {
+            Self::Snapshot
+        } else if image.is_dump() {
+            Self::Minidump
+        } else {
+            Self::Pe
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pe => KIND_PE,
             Self::Minidump => KIND_MINIDUMP,
+            Self::Snapshot => KIND_SNAPSHOT,
         }
     }
 
@@ -204,6 +223,7 @@ impl ImageKind {
         match s {
             KIND_PE => Ok(Self::Pe),
             KIND_MINIDUMP => Ok(Self::Minidump),
+            KIND_SNAPSHOT => Ok(Self::Snapshot),
             other => Err(Error::NotAVectre(format!("unknown image kind {other}"))),
         }
     }
