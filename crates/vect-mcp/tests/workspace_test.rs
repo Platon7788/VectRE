@@ -63,7 +63,8 @@ fn the_same_file_opens_once_under_its_file_name() {
 /// `open` открывает только обычный файл на локальном диске. Сетевой путь
 /// отвергается по тексту пути, до `canonicalize` (тот сам открыл бы файл —
 /// для чужого хоста это SMB с NTLM-ответом); устройство — до `read`
-/// (чтение с `CON` держало бы поток вечно); каталог — не файл.
+/// (чтение с `CON` держало бы поток вечно); каталог — не файл (кроме папки
+/// дампа регионов, RGN-1: `dump_folder_test`).
 #[test]
 fn opening_a_share_a_device_or_a_directory_is_refused_before_any_read() {
     let ws = Workspace::new();
@@ -74,7 +75,8 @@ fn opening_a_share_a_device_or_a_directory_is_refused_before_any_read() {
     assert_eq!(
         e,
         format!(
-            "{unc}: сетевые пути и устройства не открываются, каталоги тоже — только обычный файл"
+            "{unc}: сетевые пути и устройства не открываются, каталоги тоже — только обычный \
+             файл или папка дампа с dump_manifest.json"
         )
     );
     // Что отказ случается до `canonicalize` (без SMB-рукопожатия), а не

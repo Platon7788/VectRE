@@ -24,7 +24,7 @@ vect-vir-interp.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 # RGN-1 `snapshot_measure`: частные байты процесса до и после открытия папки.
-vect-perf.workspace = true
+vect-perf = { workspace = true, features = ["measure"] }
 # Сквозной тест собирает `.text` руками и прогоняет его через анализ. Это тот
 # единственный крейт, что уже видит и `vect-image`, и `vect-analysis`
 # (последний уже в [dependencies]).

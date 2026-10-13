@@ -42,7 +42,10 @@ pub(crate) const FOLDER_MODULE_SET: &str =
     "a dump folder has no minidump loader: its modules are read through memory";
 
 /// Почему у папки дампа нет куч (RGN-1).
-pub(crate) const FOLDER_HEAPS: &str = "a dump folder has no minidump loader, and rdex walks heaps      through one; heaps of a folder wait for rdex's process-snapshot door (request R31)";
+pub(crate) const FOLDER_HEAPS: &str = concat!(
+    "a dump folder has no minidump loader, and rdex walks heaps through one; ",
+    "heaps of a folder wait for rdex's process-snapshot door (request R37)"
+);
 
 impl HeapWalk {
     /// Кучи обойдённого дампа; `None` — не дамп.
