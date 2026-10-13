@@ -316,7 +316,7 @@ impl HeapsWindow {
             self.tree.arena.get(id).is_some_and(|n| *n.data() == tree::HeapNode::Heap(hi as u32))
         }) {
             self.tree.state.select(node);
-            self.tree.state.scroll_to(node);
+            self.tree.state.scroll_to_node(node);
         }
         true
     }

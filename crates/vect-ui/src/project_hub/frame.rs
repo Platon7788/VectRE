@@ -454,7 +454,7 @@ fn rebuild(
     if let Some(key) = state.select_after_build {
         if let Some(&id) = new_ids.get(&key) {
             state.tree.select(id);
-            state.tree.scroll_to(id);
+            state.tree.scroll_to_node(id);
             state.free_state.clear_selection();
             state.pane = Pane::Tree;
             state.select_after_build = None;
@@ -471,8 +471,8 @@ fn rebuild(
     {
         state.edit_after_build = None;
         state.tree.select(id);
-        state.tree.scroll_to(id);
-        state.tree.start_editing(id, rows::COL_NAME, model::project_label(&path));
+        state.tree.scroll_to_node(id);
+        let _ = state.tree.start_editing(id, rows::COL_NAME, model::project_label(&path));
         state.free_state.clear_selection();
         state.pane = Pane::Tree;
     }
@@ -482,7 +482,7 @@ fn rebuild(
         && let Some(&id) = new_ids.get(&rows::project_key(c))
     {
         state.tree.select(id);
-        state.tree.scroll_to(id);
+        state.tree.scroll_to_node(id);
     }
 }
 

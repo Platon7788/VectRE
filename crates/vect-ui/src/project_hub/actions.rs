@@ -275,7 +275,7 @@ pub(super) fn start_rename(state: &mut ProjectModalState, id: NodeId) {
     {
         let name = model::project_label(path);
         state.tree.select(id);
-        state.tree.start_editing(id, rows::COL_NAME, name);
+        let _ = state.tree.start_editing(id, rows::COL_NAME, name);
     }
 }
 

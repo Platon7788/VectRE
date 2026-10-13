@@ -321,7 +321,7 @@ fn strings_window_measure() {
         let len = rows.len() as f64;
         let scroll: Duration = (0..frames)
             .map(|k| {
-                win.table.set_scroll_row_debug(len * f64::from(k) / f64::from(frames));
+                win.table.set_scroll_row(len * f64::from(k) / f64::from(frames));
                 frame_time(&ctx, &fr, &mut win)
             })
             .sum();
