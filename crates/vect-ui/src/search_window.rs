@@ -25,8 +25,8 @@ use crate::shell::va_digits;
 use crate::theme::{danger, muted};
 use crate::view::{LoadState, SearchHit, rva_of};
 use crate::vtable::{
-    cmp_ignore_ascii_case, dim_cell, filter_bar_counted, filter_matches, hex_column, hex_matches,
-    normalize_filter, table_config,
+    cmp_ignore_ascii_case, dim_cell, filter_bar_always_counted, filter_matches, hex_column,
+    hex_matches, normalize_filter, table_config,
 };
 
 /// Предел находок окна: не «первые 500», как у CLI/MCP, — таблица
@@ -487,28 +487,17 @@ pub(crate) fn body(
     // возьмёт таблица).
     entry.table.set_filter(&normalize_filter(&entry.filter));
     let shown = entry.table.filtered_len_with(hits, &cx, entry.version, &cols);
-    // У поиска число находок — ответ сам по себе: счёт виден всегда, не
-    // только под фильтром (у прочих таблиц без фильтра он в заголовке).
-    // Поле крейта прячет счёт без фильтра (`count_visible`), режима
-    // «всегда» у него нет (просьба ADOPT-1 в VECTRE-FEEDBACK) — тогда
-    // счёт стоит справа от поля.
-    let total = hits.len();
-    let hidden = !egui_mods_core::filter_bar::count_visible(&entry.filter, shown, total);
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if hidden {
-                ui.label(RichText::new(crate::vtable::shown_of(loc, shown, total)).color(muted()));
-            }
-            filter_bar_counted(
-                ui,
-                loc,
-                loc.t(Key::TableFilterHint),
-                &mut entry.filter,
-                shown,
-                total,
-            );
-        });
-    });
+    // У поиска число находок — ответ сам по себе: счёт в поле виден всегда,
+    // не только под фильтром (у прочих таблиц без фильтра он в заголовке) —
+    // `FilterCount::Always` крейта (ADOPT-2; до него — своя метка справа).
+    filter_bar_always_counted(
+        ui,
+        loc,
+        loc.t(Key::TableFilterHint),
+        &mut entry.filter,
+        shown,
+        hits.len(),
+    );
     if hits.len() >= UI_LIMIT {
         ui.label(RichText::new(loc.t(Key::SearchLimitReached)).color(muted()));
     }
