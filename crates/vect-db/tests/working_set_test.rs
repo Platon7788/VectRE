@@ -172,7 +172,7 @@ fn a_revision_opened_by_eviction_does_not_reverify_the_database() {
     assert!(deep > 100, "a MEDIUM write re-verified only {deep} memos — the control is void");
     assert!(
         shallow * 20 < deep,
-        "the revision opened by evictions re-verified {shallow} memos (a real write: {deep}) —          a changing input is `LOW` again"
+        "the revision opened by evictions re-verified {shallow} memos (a real write: {deep}) — a changing input is `LOW` again"
     );
 }
 
