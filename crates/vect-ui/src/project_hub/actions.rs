@@ -395,7 +395,7 @@ pub(super) fn keyboard(
             Pane::Tree => {
                 let to = tree_targets(state)
                     .target_project
-                    .or_else(|| current.active.map(Path::to_path_buf));
+                    .or_else(|| current.default_target().map(Path::to_path_buf));
                 if let Some(to) = to {
                     add_files_dialog(ctx, state, to);
                 }

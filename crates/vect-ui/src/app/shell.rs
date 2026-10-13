@@ -176,6 +176,7 @@ impl App {
         let tool_windows = prof_core::profile_scope!("app::tool_windows", category = "ui");
         self.show_settings(ui, tokens);
         self.show_project(ui, tokens);
+        self.show_drop_target(ui.ctx());
         self.show_console(ui, tokens);
         self.consume_tool_hotkeys(ui);
         self.show_graph(ui, tokens);

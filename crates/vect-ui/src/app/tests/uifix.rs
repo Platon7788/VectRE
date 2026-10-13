@@ -6,7 +6,7 @@ use super::*;
 use crate::app::aa_start::AaStart;
 
 /// Click at `pos`: hover, press, release — one frame each.
-fn click_at(app: &mut App, ctx: &egui::Context, pos: egui::Pos2, t: f64) {
+pub(super) fn click_at(app: &mut App, ctx: &egui::Context, pos: egui::Pos2, t: f64) {
     let modifiers = egui::Modifiers::default();
     let button = egui::PointerButton::Primary;
     let input = |events: Vec<egui::Event>, t: f64| egui::RawInput {
@@ -29,7 +29,7 @@ fn click_at(app: &mut App, ctx: &egui::Context, pos: egui::Pos2, t: f64) {
 }
 
 /// Centre of the painted text `text` — where its button is clicked.
-fn centre_of(shapes: &[egui::epaint::ClippedShape], text: &str) -> egui::Pos2 {
+pub(super) fn centre_of(shapes: &[egui::epaint::ClippedShape], text: &str) -> egui::Pos2 {
     shapes
         .iter()
         .find_map(|s| match &s.shape {
@@ -41,14 +41,14 @@ fn centre_of(shapes: &[egui::epaint::ClippedShape], text: &str) -> egui::Pos2 {
 
 /// Centre of the × of the modal `salt` — the rect the crate painted and
 /// hit-tests in the last frame (`Modal::close_button_rect`).
-fn cross_of(ctx: &egui::Context, salt: &str) -> egui::Pos2 {
+pub(super) fn cross_of(ctx: &egui::Context, salt: &str) -> egui::Pos2 {
     egui_modal::Modal::close_button_rect(ctx, salt)
         .unwrap_or_else(|| panic!("the modal {salt:?} paints its ×"))
         .center()
 }
 
 /// A point of the backdrop: the screen corner, far from any centred card.
-const OUTSIDE: egui::Pos2 = egui::pos2(6.0, 790.0);
+pub(super) const OUTSIDE: egui::Pos2 = egui::pos2(6.0, 790.0);
 
 /// A scratch tab with its function list and the offer of that sample open.
 fn offered_app() -> App {

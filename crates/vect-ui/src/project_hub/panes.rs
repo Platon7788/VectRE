@@ -91,22 +91,23 @@ pub(super) fn projects_header(
             if icon_btn(ui, ICON_REFRESH, muted, locale.t(Key::HubRefresh), on).clicked() {
                 refresh(state);
             }
-            // MP-1: закрыть выбранный в дереве открытый проект, иначе —
-            // активный; остальные открытые остаются.
+            // MP-1: закрыть выбранный в дереве открытый проект; MP-2: без
+            // выбора — только единственный открытый (не «активный» из
+            // нескольких); остальные открытые остаются. Подсказка называет,
+            // какой закроется.
             let closing = sel
                 .target_project
                 .as_deref()
                 .filter(|p| current.contains(p))
-                .or(current.active)
+                .or(current.default_target())
                 .map(Path::to_path_buf);
-            if icon_btn(
-                ui,
-                ICON_CLOSE,
-                muted,
-                locale.t(Key::HubCloseWorkspace),
-                on && closing.is_some(),
-            )
-            .clicked()
+            let close_tip = match &closing {
+                Some(p) => locale
+                    .t(Key::HubCloseWorkspaceNamed)
+                    .replace("{name}", &model::project_label(p)),
+                None => locale.t(Key::HubCloseWorkspace).to_owned(),
+            };
+            if icon_btn(ui, ICON_CLOSE, muted, &close_tip, on && closing.is_some()).clicked()
                 && let Some(path) = closing
             {
                 *req = HubRequest::CloseWorkspaceProject(path);
@@ -133,10 +134,17 @@ pub(super) fn projects_header(
             {
                 start_rename(state, id);
             }
-            let add_tip = locale.t(Key::HubAddToProjectTip);
-            let target =
-                sel.target_project.clone().or_else(|| current.active.map(Path::to_path_buf));
-            if icon_btn(ui, ICON_NOTE_ADD, accent, add_tip, on && target.is_some()).clicked()
+            let target = sel
+                .target_project
+                .clone()
+                .or_else(|| current.default_target().map(Path::to_path_buf));
+            let add_tip = match &target {
+                Some(t) => {
+                    locale.t(Key::HubAddToProjectNamed).replace("{name}", &model::project_label(t))
+                }
+                None => locale.t(Key::HubAddToProjectTip).to_owned(),
+            };
+            if icon_btn(ui, ICON_NOTE_ADD, accent, &add_tip, on && target.is_some()).clicked()
                 && let Some(to) = target
             {
                 add_files_dialog(ui.ctx(), state, to);
@@ -182,7 +190,7 @@ pub(super) fn free_header(
             }
             let target = tree_targets(state)
                 .target_project
-                .or_else(|| current.active.map(Path::to_path_buf));
+                .or_else(|| current.default_target().map(Path::to_path_buf));
             let tip = match &target {
                 Some(t) => locale.t(Key::HubAttachTo).replace("{name}", &model::project_label(t)),
                 None => locale.t(Key::HubAttachNoTarget).to_owned(),

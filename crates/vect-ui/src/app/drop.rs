@@ -14,8 +14,9 @@ impl App {
     /// - `.vectre` → open that project
     /// - image + project open → persist via `AddImage` into the project of
     ///   the current tab, or the only open project (MP-1); several projects
-    ///   and no project tab current → refused with a toast (which project
-    ///   is a guess)
+    ///   and no project tab current → the user picks the project (MP-2,
+    ///   [`Self::ask_drop_target`]) — a guess would write into someone else's
+    ///   project
     /// - image otherwise → open as scratch
     pub(super) fn consume_file_drops(&mut self, ui: &Ui) {
         let (hovered, dropped) =
@@ -30,8 +31,12 @@ impl App {
             return;
         }
         if !hovered.is_empty() {
-            let into_project = !self.view.projects().is_empty();
-            paint_drop_overlay(ui, self.locale(), into_project, &hovered);
+            let into = match (self.view.projects().is_empty(), self.drop_target_project()) {
+                (true, _) => DropInto::Loose,
+                (false, Some(_)) => DropInto::Project,
+                (false, None) => DropInto::Ask,
+            };
+            paint_drop_overlay(ui, self.locale(), into, &hovered);
         }
         for file in dropped {
             self.handle_dropped_path(file.path().to_path_buf());
@@ -43,21 +48,16 @@ impl App {
             DropAction::Open => self.queue_open(path),
             DropAction::AddToProject => match self.drop_target_project() {
                 Some(project) => self.queue_add_image(project, path),
-                None => {
-                    let loc = self.locale();
-                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-                    self.toasts.push_warn(
-                        loc.t(Key::DropSeveralProjects)
-                            .replace("{name}", &name.unwrap_or_else(|| path.display().to_string())),
-                    );
-                }
+                // MP-2: проект — выбор пользователя, не догадка и не отказ.
+                None => self.ask_drop_target(path),
             },
         }
     }
 
     /// MP-1: проект, в который ляжет брошенный образ, — проект текущей
     /// вкладки или единственный открытый. `None` — открыто несколько, а
-    /// текущая вкладка без проекта (или вкладок нет): выбор — догадка.
+    /// текущая вкладка без проекта (или вкладок нет): выбор — догадка, и
+    /// MP-2 спрашивает ([`Self::ask_drop_target`]).
     pub(super) fn drop_target_project(&self) -> Option<PathBuf> {
         let of_tab = self.view.current_tab().and_then(|id| self.view.project_of_tab(id));
         match (of_tab, self.view.projects()) {
@@ -91,13 +91,26 @@ pub(super) fn classify_drop(path: &Path, project_open: bool) -> DropAction {
     }
 }
 
-fn paint_drop_overlay(ui: &Ui, locale: Locale, project_open: bool, hovered: &[egui::HoveredFile]) {
+/// Куда ляжет брошенный образ — для подписи над окном.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropInto {
+    /// Проектов нет — вкладка без проекта.
+    Loose,
+    /// В проект текущей вкладки или единственный открытый.
+    Project,
+    /// MP-2: открыто несколько, текущая вкладка без проекта — спросим.
+    Ask,
+}
+
+fn paint_drop_overlay(ui: &Ui, locale: Locale, into: DropInto, hovered: &[egui::HoveredFile]) {
     let hint = if hovered.iter().any(|f| f.path.as_ref().is_some_and(|p| is_vectre_path(p))) {
         locale.t(Key::DropOpenProject)
-    } else if project_open {
-        locale.t(Key::DropAddToProject)
     } else {
-        locale.t(Key::DropOpen)
+        match into {
+            DropInto::Project => locale.t(Key::DropAddToProject),
+            DropInto::Ask => locale.t(Key::DropAskProject),
+            DropInto::Loose => locale.t(Key::DropOpen),
+        }
     };
     let screen = ui.ctx().viewport_rect();
     egui::Area::new(egui::Id::new("vect_drop_overlay"))

@@ -228,9 +228,9 @@ impl App {
                 self.analysis.finish();
                 self.project_modal.forget_peeks();
             }
-            Msg::MovedImage { from, image_id, .. } => {
+            Msg::MovedImage { from, image_id, to, .. } => {
                 self.analysis.finish();
-                self.after_move(&from, image_id);
+                self.after_move(&from, image_id, &to);
             }
             Msg::RemovedImage { image_id } => {
                 self.analysis.finish();
@@ -255,14 +255,26 @@ impl App {
         }
     }
 
-    /// Образ (запись `record`) ушёл из проекта `from` в другой (RV-D 14):
+    /// Образ (запись `record`) ушёл из проекта `from` в `to` (RV-D 14):
     /// вкладку закрываем, только если `from` открыт (MP-1: id вкладки —
     /// слот `from` и запись); просмотры хаба устарели в любом случае.
-    pub(super) fn after_move(&mut self, from: &Path, record: u64) {
+    ///
+    /// MP-2: `to` тоже открыт — его имена, комментарии и seed'ы прочитаны
+    /// при открытии, новой записи (с именами, которые перенос взял с собой)
+    /// в них нет, а наблюдатель файла эхо своего писателя пропускает:
+    /// перечитать `to` (тем же путём, что Ctrl+R, без тоста), иначе
+    /// перенесённый образ открылся бы в `to` без своих имён.
+    pub(super) fn after_move(&mut self, from: &Path, record: u64, to: &Path) {
         if let Some(tab) = self.view.tab_id_in(from, record) {
             self.drop_removed_image(tab);
         }
         self.project_modal.forget_peeks();
+        if let Some(path) =
+            self.view.projects().iter().find(|p| project_hub::same_path(&p.path, to))
+        {
+            let project = path.path.clone();
+            self.send_job(Job::ReloadProjectOverlay { project });
+        }
     }
 
     fn apply_hub_effects(&mut self, effects: Vec<project_hub::Effect>) {

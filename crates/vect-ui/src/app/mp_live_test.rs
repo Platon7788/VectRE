@@ -11,9 +11,9 @@ use super::{App, Phase};
 use crate::view::LoadState;
 
 /// Предел — только против зависания.
-const HANG: Duration = Duration::from_secs(600);
+pub(super) const HANG: Duration = Duration::from_secs(600);
 
-fn pump(app: &mut App) {
+pub(super) fn pump(app: &mut App) {
     while let Some((epoch, msg)) = app.worker.try_recv_tagged() {
         if app.is_stale_reply(epoch, &msg) {
             continue;
@@ -26,7 +26,7 @@ fn pump(app: &mut App) {
     }
 }
 
-fn pump_until(app: &mut App, what: &str, mut done: impl FnMut(&App) -> bool) {
+pub(super) fn pump_until(app: &mut App, what: &str, mut done: impl FnMut(&App) -> bool) {
     let deadline = Instant::now() + HANG;
     while !done(app) {
         assert!(Instant::now() < deadline, "{what}: waited too long");
@@ -81,7 +81,7 @@ fn open_sample(app: &mut App, project: &Path) -> u64 {
     app.view.tab_id_in(&project, 1).expect("open")
 }
 
-fn first_function(app: &App, id: u64) -> (u64, u64) {
+pub(super) fn first_function(app: &App, id: u64) -> (u64, u64) {
     let Some(LoadState::Ready(rows)) = app.view.functions_of(id) else {
         panic!("rows of tab {id}");
     };
@@ -90,10 +90,10 @@ fn first_function(app: &App, id: u64) -> (u64, u64) {
 }
 
 /// Аннотации файла: `((запись, rva), текст)` по порядку.
-type Rows = Vec<((u64, u64), String)>;
+pub(super) type Rows = Vec<((u64, u64), String)>;
 
 /// Имена и комментарии `.vectre` на диске.
-fn on_disk(project: &Path) -> (Rows, Rows) {
+pub(super) fn on_disk(project: &Path) -> (Rows, Rows) {
     let p = vect_project::open_patiently(project, true, HANG).expect("read the project");
     (
         p.names().expect("names").into_iter().collect(),

@@ -242,6 +242,18 @@ impl Open<'_> {
     pub fn contains(&self, path: &Path) -> bool {
         self.all.iter().any(|c| same_path(c, path))
     }
+
+    /// MP-2: цель кнопки хаба, когда в дереве ничего не выбрано, — только
+    /// единственный открытый проект. При нескольких «активный» был бы
+    /// догадкой (проект текущей вкладки не виден в хабе): кнопка ждёт
+    /// выбора в дереве.
+    #[must_use]
+    pub fn default_target(&self) -> Option<&Path> {
+        match self.all {
+            [only] => Some(only.as_path()),
+            _ => None,
+        }
+    }
 }
 
 /// Что лежит на диске (насколько хаб это знает).

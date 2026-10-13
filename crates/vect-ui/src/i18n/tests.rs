@@ -20,7 +20,7 @@ fn language_codes_roundtrip() {
 
 #[test]
 fn every_key_has_non_empty_ru_and_en() {
-    assert_eq!(Key::ALL.len(), 821);
+    assert_eq!(Key::ALL.len(), 834);
     for &key in Key::ALL {
         assert!(!key.ru().is_empty(), "{key:?} ru");
         assert!(!key.en().is_empty(), "{key:?} en");

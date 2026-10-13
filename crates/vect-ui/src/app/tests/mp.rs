@@ -5,15 +5,15 @@
 use super::*;
 use crate::view::{ImageTab, project_tab_id, scratch_image_id};
 
-fn mp_path(tag: &str) -> PathBuf {
+pub(super) fn mp_path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("vect-ui-mp-{tag}-{}.vectre", std::process::id()))
 }
 
-fn opened(path: &Path, records: Vec<ImageTab>) -> Msg {
+pub(super) fn opened(path: &Path, records: Vec<ImageTab>) -> Msg {
     opened_with(path, records, BTreeMap::new(), BTreeMap::new())
 }
 
-fn opened_with(
+pub(super) fn opened_with(
     path: &Path,
     records: Vec<ImageTab>,
     overlay: BTreeMap<(u64, u64), String>,
@@ -29,16 +29,16 @@ fn opened_with(
 }
 
 /// Record `id` of a project, with its own hash (`sha` byte).
-fn record(id: u64, name: &str, sha: u8) -> ImageTab {
+pub(super) fn record(id: u64, name: &str, sha: u8) -> ImageTab {
     ImageTab { sha256: [sha; 32], ..project_tab(id, name) }
 }
 
-fn names(app: &App) -> Vec<&str> {
+pub(super) fn names(app: &App) -> Vec<&str> {
     app.view.images().iter().map(|i| i.name.as_str()).collect()
 }
 
 /// Projects A and B both open, record 1 of each opened as a tab.
-fn two_projects(a: &Path, b: &Path) -> (App, u64, u64) {
+pub(super) fn two_projects(a: &Path, b: &Path) -> (App, u64, u64) {
     let mut app = App::new(|| {});
     app.phase = Phase::Main;
     let mut overlay = BTreeMap::new();
@@ -225,10 +225,11 @@ fn tabs_name_their_project_when_several_are_open() {
 }
 
 /// A dropped image goes into the current tab's project; with several
-/// projects open and a loose tab current, which project is a guess — the
-/// drop is refused with a toast, nothing is added or opened.
+/// projects open and a loose tab current, which project is a guess — MP-1
+/// refused; MP-2 asks (`app/tests/mp2.rs`). Nothing is added or opened
+/// before the answer.
 #[test]
-fn a_drop_with_several_projects_goes_to_the_tabs_project_or_is_refused() {
+fn a_drop_with_several_projects_goes_to_the_tabs_project_or_asks() {
     let (a, b) = (mp_path("drop-a"), mp_path("drop-b"));
     let (mut app, a1, _b1) = two_projects(&a, &b);
     assert!(app.view.select_tab(a1));
@@ -239,7 +240,8 @@ fn a_drop_with_several_projects_goes_to_the_tabs_project_or_is_refused() {
     assert_eq!(app.drop_target_project(), None);
     app.toasts = Default::default();
     app.handle_dropped_path(PathBuf::from("new.exe"));
-    assert_eq!(app.toasts.texts().len(), 1, "refused with a reason");
+    assert!(app.drop_choice.is_some(), "asked, not refused");
+    assert!(app.toasts.texts().is_empty());
     assert_eq!(names(&app), vec!["a.exe", "b.exe", "l.exe"], "nothing opened");
 }
 
