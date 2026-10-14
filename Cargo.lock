@@ -1033,6 +1033,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-docking"
+version = "0.2.0"
+dependencies = [
+ "egui",
+ "egui-mods-core",
+ "egui-tabs",
+ "egui-window",
+]
+
+[[package]]
 name = "egui-graph"
 version = "0.1.0"
 dependencies = [
@@ -1148,6 +1158,7 @@ name = "egui-theme-kit"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "egui-docking",
  "egui-graph",
  "egui-hex",
  "egui-listing",
@@ -5521,6 +5532,7 @@ dependencies = [
  "anyhow",
  "axum",
  "egui",
+ "egui-docking",
  "egui-graph",
  "egui-hex",
  "egui-listing",

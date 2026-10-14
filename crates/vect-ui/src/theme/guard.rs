@@ -122,3 +122,41 @@ fn no_colour_literals_outside_the_theme() {
     }
     assert!(hits.is_empty(), "colour literals outside the theme:\n{}", hits.join("\n"));
 }
+
+/// SET-1: каждая модалка программы берёт тему из [`super::modal_theme`] —
+/// с ней приходит компактный заголовок «как у окна»
+/// (`ModalHeader::Window`); модалка без `.theme(…)` рисовала бы карточный
+/// заголовок крейта и выбивалась бы из ряда.
+#[test]
+fn every_modal_takes_the_theme_with_the_window_header() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rs_files(&root, &mut files);
+    let test_mods = test_modules(&files);
+    let mut modals = 0;
+    let mut bare = Vec::new();
+    for f in files {
+        if is_test_file(&f, &test_mods) {
+            continue;
+        }
+        let rel = f.strip_prefix(&root).unwrap_or(&f).to_string_lossy().replace('\\', "/");
+        let text = std::fs::read_to_string(&f).unwrap_or_default();
+        let lines: Vec<&str> = working_part(&text).lines().collect();
+        for (n, line) in lines.iter().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if !code.contains("Modal::new(") {
+                continue;
+            }
+            modals += 1;
+            // Цепочка билдера — до `.show(`: тема в ней обязательна.
+            let chain: Vec<&str> =
+                lines[n..].iter().take_while(|l| !l.contains(".show(")).copied().collect();
+            if !chain.iter().any(|l| l.contains(".theme(crate::theme::modal_theme())")) {
+                bare.push(format!("{rel}:{}", n + 1));
+            }
+        }
+    }
+    assert!(modals >= 6, "the walk found the modals: {modals}");
+    assert!(bare.is_empty(), "modals without the theme:\n{}", bare.join("\n"));
+    assert_eq!(super::modal_theme().header, egui_modal::ModalHeader::Window);
+}
