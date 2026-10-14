@@ -180,6 +180,7 @@ mod tests {
             layout: crate::settings::model::LayoutSettings {
                 left_width: 470,
                 segments_height: 210,
+                hub_split: 420,
             },
             ..Default::default()
         };
