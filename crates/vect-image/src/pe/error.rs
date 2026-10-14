@@ -25,7 +25,7 @@ pub enum ImageError {
     /// Хост, который умеет спросить (GUI), спрашивает.
     #[error("{0}")]
     RegionNeedsParams(String),
-    /// Открытие остановила проба [`Cancel`] (R8: вкладку закрыли, пул
+    /// Открытие остановила проба [`Cancel`](crate::Cancel) (R8: вкладку закрыли, пул
     /// остановлен) — не отказ образа: тот же файл без пробы откроется.
     #[error("opening was cancelled")]
     Cancelled,
