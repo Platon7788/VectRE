@@ -1,11 +1,18 @@
 //! Settings window body: tabbed Program / Projects / MCP. The frame — title
 //! bar with the gear, close cross, resize handles — is the `egui-window`
 //! tool window the caller wraps it in (`app/tool_windows.rs::show_settings`).
+//!
+//! SET-1: the tab row stays put and the page under it scrolls — each tab
+//! in its own `ScrollArea` (own offset), so a small window, a small screen
+//! or a small size restored from `[windows]` (UI-7) never cuts a setting
+//! off. The bar sits at the window's right edge, outside the page margin.
+//! Every section is drawn with [`style`]: one heading, hint and gap look.
 
 mod connect;
 mod listing;
 mod memory;
 pub(crate) mod places;
+mod style;
 
 pub(crate) use connect::ConnectState;
 
@@ -13,7 +20,7 @@ pub(crate) use memory::ceiling_of;
 
 use std::path::Path;
 
-use egui::{FontId, Frame, Margin, RichText, TextEdit, Ui};
+use egui::{Frame, Margin, RichText, TextEdit, Ui};
 use vect_theme::Tokens;
 
 use crate::i18n::{Key, Locale};
@@ -21,16 +28,23 @@ use crate::mcp_host::HostStatus;
 use crate::nav::NavVisibility;
 use crate::settings::model::{Settings, WritePolicy};
 
-/// Window size on first open — one tab of content at a time; the user may
-/// resize it within `MIN_SIZE..=MAX_SIZE`, and the window remembers that.
-pub(crate) const SIZE: [f32; 2] = [600.0, 480.0];
-pub(crate) const MIN_SIZE: [f32; 2] = [420.0, 320.0];
-pub(crate) const MAX_SIZE: [f32; 2] = [1000.0, 900.0];
+use style::{FIELD_GAP, combo_width, field_label, heading, hint, mono, warning};
+
+/// Window size on first open; the user may resize it within
+/// `MIN_SIZE..=MAX_SIZE`, and the window remembers that (UI-7). The page
+/// scrolls at any size, so the minimum only keeps a field row whole.
+pub(crate) const SIZE: [f32; 2] = [640.0, 620.0];
+pub(crate) const MIN_SIZE: [f32; 2] = [440.0, 280.0];
+pub(crate) const MAX_SIZE: [f32; 2] = [1000.0, 1000.0];
 const _: () = assert!(MIN_SIZE[0] <= SIZE[0] && SIZE[0] <= MAX_SIZE[0]);
 const _: () = assert!(MIN_SIZE[1] <= SIZE[1] && SIZE[1] <= MAX_SIZE[1]);
 
+/// Поля страницы: слева и справа — от рамки окна (полоса прокрутки — в
+/// правом поле, над содержимым она не лежит).
+const PAGE_X: i8 = 24;
+
 /// Which settings page is visible.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SettingsTab {
     #[default]
     Program,
@@ -53,6 +67,12 @@ pub(crate) struct McpPanel {
     pub(crate) discovery: Option<std::path::PathBuf>,
 }
 
+/// Id области прокрутки вкладки `tab` (тесты и снимки прокручивают её).
+#[must_use]
+pub(crate) fn scroll_id(tab: SettingsTab) -> egui::Id {
+    egui::Id::new(("vect_settings_page", tab))
+}
+
 /// Draw the settings form. Returns `true` if any value changed this frame.
 pub(crate) fn show(
     ui: &mut Ui,
@@ -61,79 +81,74 @@ pub(crate) fn show(
     tab: &mut SettingsTab,
     mcp: &mut McpPanel,
 ) -> bool {
+    let loc = settings.application.language;
+    // Ряд вкладок — над прокруткой: он не уезжает со страницей.
+    Frame::NONE.inner_margin(Margin { left: PAGE_X, right: PAGE_X, top: 12, bottom: 0 }).show(
+        ui,
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (which, key) in [
+                    (SettingsTab::Program, Key::SettingsTabProgram),
+                    (SettingsTab::Projects, Key::SettingsTabProjects),
+                    (SettingsTab::Mcp, Key::SettingsMcp),
+                ] {
+                    let text = RichText::new(loc.t(key)).size(13.0);
+                    if ui.selectable_label(*tab == which, text).clicked() {
+                        *tab = which;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.separator();
+        },
+    );
     let mut changed = false;
-    Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
-        let loc = settings.application.language;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (which, key) in [
-                (SettingsTab::Program, Key::SettingsTabProgram),
-                (SettingsTab::Projects, Key::SettingsTabProjects),
-                (SettingsTab::Mcp, Key::SettingsMcp),
-            ] {
-                let on = *tab == which;
-                let text = RichText::new(loc.t(key)).size(13.0);
-                let resp = ui.selectable_label(on, text);
-                if resp.clicked() {
-                    *tab = which;
-                }
-            }
-        });
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(12.0);
-
-        match *tab {
-            SettingsTab::Program => {
-                if show_program_tab(ui, tokens, settings) {
-                    changed = true;
-                }
-            }
-            SettingsTab::Projects => {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    places::show_places(ui, tokens, settings);
-                    ui.add_space(16.0);
-                    if show_projects_tab(ui, tokens, settings) {
-                        changed = true;
-                    }
+    egui::ScrollArea::vertical().id_salt(scroll_id(*tab)).auto_shrink([false, false]).show(
+        ui,
+        |ui| {
+            Frame::NONE
+                .inner_margin(Margin { left: PAGE_X, right: PAGE_X, top: 10, bottom: 20 })
+                .show(ui, |ui| {
+                    changed = match *tab {
+                        SettingsTab::Program => show_program_tab(ui, tokens, settings),
+                        SettingsTab::Projects => show_projects_tab(ui, tokens, settings),
+                        SettingsTab::Mcp => show_mcp_page(ui, tokens, settings, mcp),
+                    };
                 });
-            }
-            SettingsTab::Mcp => {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    if show_mcp_gui_section(ui, tokens, settings, mcp) {
-                        changed = true;
-                    }
-                    ui.add_space(16.0);
-                    ui.separator();
-                    ui.add_space(12.0);
-                    connect::show_connect(ui, tokens, settings, mcp);
-                    ui.add_space(16.0);
-                    ui.separator();
-                    ui.add_space(12.0);
-                    if show_mcp_tab(ui, tokens, settings) {
-                        changed = true;
-                    }
-                });
-            }
-        }
-    });
+            keep_focus_visible(ui);
+        },
+    );
     changed
+}
+
+/// Поле страницы, получившее фокус с клавиатуры (Tab, Shift+Tab), — в
+/// видимую часть: сама egui за фокусом не прокручивает, и Tab уводил бы
+/// фокус под нижний край окна. Уже видимое поле страница не двигает.
+fn keep_focus_visible(ui: &mut Ui) {
+    let Some(id) = ui.ctx().memory(egui::Memory::focused) else {
+        return;
+    };
+    let Some(widget) = ui.ctx().read_response(id) else {
+        return;
+    };
+    if widget.gained_focus()
+        && widget.layer_id == ui.layer_id()
+        && ui.min_rect().contains_rect(widget.rect)
+    {
+        ui.scroll_to_rect(widget.rect, None);
+    }
 }
 
 fn show_program_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
     let mut changed = false;
     let loc = settings.application.language;
 
-    ui.label(
-        RichText::new(loc.t(Key::SettingsLanguage))
-            .font(FontId::proportional(13.0))
-            .color(tokens.ink_dim.to_color32()),
-    );
-    ui.add_space(6.0);
+    heading(ui, tokens, loc.t(Key::SettingsLanguage), true);
     let mut language = settings.application.language;
     egui::ComboBox::from_id_salt("vect_language")
         .selected_text(language.native_name())
-        .width(220.0)
+        .width(combo_width(ui))
         .show_ui(ui, |ui| {
             for &mode in Locale::all() {
                 ui.selectable_value(&mut language, mode, mode.native_name());
@@ -145,17 +160,11 @@ fn show_program_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bo
     }
 
     let loc = settings.application.language;
-    ui.add_space(16.0);
-    ui.label(
-        RichText::new(loc.t(Key::SettingsNavRail))
-            .font(FontId::proportional(13.0))
-            .color(tokens.ink_dim.to_color32()),
-    );
-    ui.add_space(6.0);
+    heading(ui, tokens, loc.t(Key::SettingsNavRail), false);
     let mut vis = settings.application.nav_visibility;
     egui::ComboBox::from_id_salt("vect_nav_visibility")
         .selected_text(vis.label(loc))
-        .width(220.0)
+        .width(combo_width(ui))
         .show_ui(ui, |ui| {
             for &mode in NavVisibility::all() {
                 ui.selectable_value(&mut vis, mode, mode.label(loc));
@@ -165,72 +174,39 @@ fn show_program_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bo
         settings.application.nav_visibility = vis;
         changed = true;
     }
-    ui.add_space(8.0);
-    ui.label(
-        RichText::new(visibility_hint(loc, settings.application.nav_visibility))
-            .font(FontId::proportional(12.0))
-            .color(tokens.muted.to_color32()),
-    );
-    if show_names_setting(ui, tokens, settings) {
-        changed = true;
-    }
-    if listing::show_listing_setting(ui, tokens, settings) {
-        changed = true;
-    }
-    if memory::show_memory_setting(ui, tokens, settings) {
-        changed = true;
-    }
+    ui.add_space(4.0);
+    hint(ui, tokens, visibility_hint(loc, settings.application.nav_visibility));
 
-    ui.add_space(20.0);
-    ui.separator();
-    ui.add_space(12.0);
-    ui.label(
-        RichText::new(loc.t(Key::SettingsAutosave))
-            .font(FontId::proportional(13.0))
-            .color(tokens.ink_dim.to_color32()),
-    );
-    ui.add_space(8.0);
-    if ui
-        .checkbox(
-            &mut settings.application.autosave_functions_after_discover,
-            loc.t(Key::SettingsAutosaveDiscover),
-        )
-        .changed()
-    {
-        changed = true;
+    changed |= show_names_setting(ui, tokens, settings);
+    changed |= listing::show_listing_setting(ui, tokens, settings);
+    changed |= memory::show_memory_setting(ui, tokens, settings);
+    changed |= show_autosave(ui, tokens, settings);
+    changed
+}
+
+/// «Автосохранение»: индекс функций проекта и журнал консоли.
+fn show_autosave(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
+    let loc = settings.application.language;
+    let app = &mut settings.application;
+    heading(ui, tokens, loc.t(Key::SettingsAutosave), false);
+    let mut changed = false;
+    for (value, label, help) in [
+        (
+            &mut app.autosave_functions_after_discover,
+            Key::SettingsAutosaveDiscover,
+            Key::SettingsAutosaveDiscoverHint,
+        ),
+        (
+            &mut app.autosave_functions_after_autoanalyze,
+            Key::SettingsAutosaveAutoanalyze,
+            Key::SettingsAutosaveAutoanalyzeHint,
+        ),
+        (&mut app.autosave_logs, Key::SettingsAutosaveLogs, Key::SettingsAutosaveLogsHint),
+    ] {
+        changed |= ui.checkbox(value, loc.t(label)).changed();
+        hint(ui, tokens, loc.t(help));
+        ui.add_space(FIELD_GAP);
     }
-    ui.label(
-        RichText::new(loc.t(Key::SettingsAutosaveDiscoverHint))
-            .font(FontId::proportional(12.0))
-            .color(tokens.muted.to_color32()),
-    );
-    ui.add_space(8.0);
-    if ui
-        .checkbox(
-            &mut settings.application.autosave_functions_after_autoanalyze,
-            loc.t(Key::SettingsAutosaveAutoanalyze),
-        )
-        .changed()
-    {
-        changed = true;
-    }
-    ui.label(
-        RichText::new(loc.t(Key::SettingsAutosaveAutoanalyzeHint))
-            .font(FontId::proportional(12.0))
-            .color(tokens.muted.to_color32()),
-    );
-    ui.add_space(12.0);
-    if ui
-        .checkbox(&mut settings.application.autosave_logs, loc.t(Key::SettingsAutosaveLogs))
-        .changed()
-    {
-        changed = true;
-    }
-    ui.label(
-        RichText::new(loc.t(Key::SettingsAutosaveLogsHint))
-            .font(FontId::proportional(12.0))
-            .color(tokens.muted.to_color32()),
-    );
     changed
 }
 
@@ -245,61 +221,67 @@ fn show_names_setting(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> 
             NameDisplay::Mangled => Key::SettingsNamesMangled,
         })
     };
-    ui.add_space(16.0);
-    ui.label(
-        RichText::new(loc.t(Key::SettingsNames))
-            .font(FontId::proportional(13.0))
-            .color(tokens.ink_dim.to_color32()),
-    );
-    ui.add_space(6.0);
+    heading(ui, tokens, loc.t(Key::SettingsNames), false);
     let mut mode = settings.application.name_display;
     egui::ComboBox::from_id_salt("vect_name_display")
         .selected_text(label(mode))
-        .width(220.0)
+        .width(combo_width(ui))
         .show_ui(ui, |ui| {
             for m in NameDisplay::ALL {
                 ui.selectable_value(&mut mode, m, label(m));
             }
         });
-    ui.add_space(8.0);
-    ui.label(
-        RichText::new(loc.t(Key::SettingsNamesHint))
-            .font(FontId::proportional(12.0))
-            .color(tokens.muted.to_color32()),
-    );
+    ui.add_space(4.0);
+    hint(ui, tokens, loc.t(Key::SettingsNamesHint));
     let changed = mode != settings.application.name_display;
     settings.application.name_display = mode;
     changed
 }
 
+/// «Проекты»: два каталога, которые правятся, затем «Где лежат файлы» —
+/// то, что из них и из каталога приложения следует (только чтение).
 fn show_projects_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
     let mut changed = false;
     let loc = settings.application.language;
     let projects_resolved = settings.resolved_projects_dir();
-    if path_row(
+    heading(ui, tokens, loc.t(Key::SettingsProjectsDir), true);
+    changed |= path_row(
         ui,
-        tokens,
         loc,
-        Key::SettingsProjectsDir,
         Key::SettingsProjectsDirHint,
         &mut settings.application.projects_dir,
         &projects_resolved,
-    ) {
-        changed = true;
-    }
-    ui.add_space(12.0);
+    );
+    hint(ui, tokens, loc.t(Key::SettingsProjectsDirHint));
     let artifacts_resolved = settings.resolved_artifacts_dir();
-    if path_row(
+    heading(ui, tokens, loc.t(Key::SettingsArtifactsDir), false);
+    changed |= path_row(
         ui,
-        tokens,
         loc,
-        Key::SettingsArtifactsDir,
         Key::SettingsArtifactsDirHint,
         &mut settings.application.artifacts_dir,
         &artifacts_resolved,
-    ) {
-        changed = true;
-    }
+    );
+    hint(ui, tokens, loc.t(Key::SettingsArtifactsDirHint));
+    heading(ui, tokens, loc.t(Key::SettingsPlaces), false);
+    places::show_places(ui, tokens, settings);
+    changed
+}
+
+/// Вкладка «MCP»: хост в GUI, подключение агента, отдельный сервер.
+fn show_mcp_page(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    settings: &mut Settings,
+    mcp: &mut McpPanel,
+) -> bool {
+    let loc = settings.application.language;
+    heading(ui, tokens, loc.t(Key::SettingsMcpGuiTitle), true);
+    let mut changed = show_mcp_gui_section(ui, tokens, settings, mcp);
+    heading(ui, tokens, loc.t(Key::SettingsMcpConnectTitle), false);
+    connect::show_connect(ui, tokens, settings, mcp);
+    heading(ui, tokens, loc.t(Key::SettingsMcpServerTitle), false);
+    changed |= show_mcp_tab(ui, tokens, settings);
     changed
 }
 
@@ -320,11 +302,7 @@ fn status_text(loc: Locale, status: &HostStatus) -> String {
 fn port_row(ui: &mut Ui, tokens: &Tokens, loc: Locale, port: &mut u16) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(loc.t(Key::SettingsMcpPort))
-                .font(FontId::proportional(12.0))
-                .color(tokens.muted.to_color32()),
-        );
+        field_label(ui, tokens, loc.t(Key::SettingsMcpPort));
         let mut port_str = port.to_string();
         let resp = ui.add(TextEdit::singleline(&mut port_str).desired_width(72.0));
         if resp.changed()
@@ -350,43 +328,20 @@ fn show_mcp_gui_section(
 ) -> bool {
     let mut changed = false;
     let loc = settings.application.language;
-    ui.label(
-        RichText::new(loc.t(Key::SettingsMcpGuiTitle))
-            .font(FontId::proportional(13.0))
-            .color(tokens.ink_dim.to_color32()),
-    );
-    ui.add_space(6.0);
-    if ui.checkbox(&mut settings.mcp.gui, loc.t(Key::SettingsMcpGuiEnabled)).changed() {
-        changed = true;
-    }
-    ui.label(
-        RichText::new(loc.t(Key::SettingsMcpGuiHint))
-            .font(FontId::proportional(11.0))
-            .color(tokens.muted.to_color32()),
-    );
-    ui.add_space(6.0);
-    if port_row(ui, tokens, loc, &mut settings.mcp.gui_port) {
-        changed = true;
-    }
+    changed |= ui.checkbox(&mut settings.mcp.gui, loc.t(Key::SettingsMcpGuiEnabled)).changed();
+    hint(ui, tokens, loc.t(Key::SettingsMcpGuiHint));
+    ui.add_space(FIELD_GAP);
+    changed |= port_row(ui, tokens, loc, &mut settings.mcp.gui_port);
     ui.add_space(4.0);
-    if ui.checkbox(&mut settings.mcp.gui_no_token, loc.t(Key::SettingsMcpGuiNoToken)).changed() {
-        changed = true;
-    }
+    changed |=
+        ui.checkbox(&mut settings.mcp.gui_no_token, loc.t(Key::SettingsMcpGuiNoToken)).changed();
     if settings.mcp.gui_no_token {
-        ui.label(
-            RichText::new(loc.t(Key::SettingsMcpGuiNoTokenWarn))
-                .font(FontId::proportional(11.5))
-                .color(tokens.warn.to_color32()),
-        );
+        warning(ui, tokens, loc.t(Key::SettingsMcpGuiNoTokenWarn));
     } else {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(
-                RichText::new(loc.t(Key::SettingsMcpGuiToken))
-                    .font(FontId::proportional(12.0))
-                    .color(tokens.muted.to_color32()),
-            );
+            field_label(ui, tokens, loc.t(Key::SettingsMcpGuiToken));
             let shown = if settings.mcp.gui_token.is_empty() {
                 "—".to_owned()
             } else if mcp.show_token {
@@ -394,11 +349,9 @@ fn show_mcp_gui_section(
             } else {
                 "•".repeat(12)
             };
-            ui.label(
-                RichText::new(shown).font(FontId::monospace(12.0)).color(tokens.ink.to_color32()),
-            );
+            mono(ui, tokens, &shown);
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let toggle = if mcp.show_token { Key::SettingsMcpHide } else { Key::SettingsMcpShow };
             if ui.button(loc.t(toggle)).clicked() {
@@ -421,13 +374,9 @@ fn show_mcp_gui_section(
             }
         });
     }
-    ui.add_space(8.0);
-    ui.label(
-        RichText::new(settings.mcp.gui_endpoint())
-            .font(FontId::monospace(12.0))
-            .color(tokens.ink.to_color32()),
-    );
-    ui.add_space(6.0);
+    ui.add_space(FIELD_GAP);
+    mono(ui, tokens, &settings.mcp.gui_endpoint());
+    ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if ui.button(loc.t(Key::SettingsMcpCopyClaude)).clicked() {
@@ -437,45 +386,32 @@ fn show_mcp_gui_section(
             ui.ctx().copy_text(settings.mcp.gui_mcp_json());
         }
     });
-    ui.label(
-        RichText::new(loc.t(Key::SettingsMcpJsonHint))
-            .font(FontId::proportional(11.0))
-            .color(tokens.muted.to_color32()),
-    );
-    ui.add_space(8.0);
+    hint(ui, tokens, loc.t(Key::SettingsMcpJsonHint));
+    ui.add_space(FIELD_GAP);
     // MG-4: шлюз записей агента (`App::agent_write`) читает настройку на
     // каждой записи — перезапуск хоста не нужен.
     // MCP-1: имена и комментарии человека — его, если он не разрешил иное.
-    if ui
+    changed |= ui
         .checkbox(&mut settings.mcp.agents_may_overwrite_human, loc.t(Key::SettingsMcpOverHuman))
-        .on_hover_text(loc.t(Key::SettingsMcpOverHumanHint))
-        .changed()
-    {
-        changed = true;
-    }
+        .changed();
+    hint(ui, tokens, loc.t(Key::SettingsMcpOverHumanHint));
+    ui.add_space(4.0);
     let mut paused = settings.mcp.agent_writes == WritePolicy::Paused;
     if ui.checkbox(&mut paused, loc.t(Key::SettingsMcpAgentWritesPaused)).changed() {
         settings.mcp.agent_writes = if paused { WritePolicy::Paused } else { WritePolicy::Direct };
         changed = true;
     }
-    ui.label(
-        RichText::new(loc.t(Key::SettingsMcpAgentWritesHint))
-            .font(FontId::proportional(11.0))
-            .color(tokens.muted.to_color32()),
-    );
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
+    hint(ui, tokens, loc.t(Key::SettingsMcpAgentWritesHint));
+    ui.add_space(FIELD_GAP);
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let color = match &mcp.status {
             HostStatus::Running { .. } => tokens.ok.to_color32(),
             HostStatus::Failed(_) => tokens.danger.to_color32(),
             _ => tokens.muted.to_color32(),
         };
-        ui.label(
-            RichText::new(status_text(loc, &mcp.status))
-                .font(FontId::proportional(12.0))
-                .color(color),
-        );
+        field_label(ui, tokens, loc.t(Key::SettingsMcpStatus));
+        ui.label(RichText::new(status_text(loc, &mcp.status)).size(12.0).color(color));
         if settings.mcp.gui && ui.button(loc.t(Key::SettingsMcpRestart)).clicked() {
             mcp.restart = true;
         }
@@ -487,46 +423,26 @@ fn show_mcp_gui_section(
 fn show_mcp_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
     let mut changed = false;
     let loc = settings.application.language;
-    ui.label(
-        RichText::new(loc.t(Key::SettingsMcpServerTitle))
-            .font(FontId::proportional(13.0))
-            .color(tokens.ink_dim.to_color32()),
-    );
-    ui.add_space(6.0);
-    if port_row(ui, tokens, loc, &mut settings.mcp.port) {
-        changed = true;
-    }
+    hint(ui, tokens, loc.t(Key::SettingsMcpHint));
+    ui.add_space(FIELD_GAP);
+    changed |= port_row(ui, tokens, loc, &mut settings.mcp.port);
     ui.add_space(4.0);
-    let mut no_token = settings.mcp.no_token;
-    if ui.checkbox(&mut no_token, loc.t(Key::SettingsMcpNoToken)).changed() {
-        settings.mcp.no_token = no_token;
-        changed = true;
-    }
+    changed |= ui.checkbox(&mut settings.mcp.no_token, loc.t(Key::SettingsMcpNoToken)).changed();
     if !settings.mcp.no_token {
         ui.add_space(4.0);
-        ui.label(
-            RichText::new(loc.t(Key::SettingsMcpToken))
-                .font(FontId::proportional(12.0))
-                .color(tokens.muted.to_color32()),
-        );
+        field_label(ui, tokens, loc.t(Key::SettingsMcpToken));
         let resp = ui.add(
             TextEdit::singleline(&mut settings.mcp.token)
                 .desired_width(ui.available_width())
                 .password(true)
                 .hint_text("Bearer…"),
         );
-        if resp.changed() {
-            changed = true;
-        }
+        changed |= resp.changed();
     }
-    ui.add_space(8.0);
-    ui.label(
-        RichText::new(settings.mcp.http_endpoint())
-            .font(FontId::monospace(12.0))
-            .color(tokens.ink.to_color32()),
-    );
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    ui.add_space(FIELD_GAP);
+    mono(ui, tokens, &settings.mcp.http_endpoint());
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if ui.button(loc.t(Key::SettingsMcpCopyUrl)).clicked() {
             ui.ctx().copy_text(settings.mcp.http_endpoint());
@@ -538,42 +454,45 @@ fn show_mcp_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
             ui.ctx().copy_text(settings.mcp.launch_command());
         }
     });
-    ui.add_space(6.0);
-    ui.label(
-        RichText::new(loc.t(Key::SettingsMcpHint))
-            .font(FontId::proportional(11.0))
-            .color(tokens.muted.to_color32()),
-    );
     changed
 }
 
+/// Каталог: поле (пусто — `resolved` подсказкой), «Обзор…» и «Открыть»
+/// (проводник; нет каталога — кнопка выключена). Заголовок и пояснение
+/// рисует вызывающий; `dialog_key` различает диалоги полей.
 fn path_row(
     ui: &mut Ui,
-    tokens: &Tokens,
     loc: Locale,
-    label: Key,
-    hint_key: Key,
+    dialog_key: Key,
     value: &mut String,
     resolved: &Path,
 ) -> bool {
     let mut changed = false;
-    ui.label(
-        RichText::new(loc.t(label))
-            .font(FontId::proportional(13.0))
-            .color(tokens.ink_dim.to_color32()),
-    );
-    ui.add_space(4.0);
-    let hint = resolved.display().to_string();
+    let hint_text = resolved.display().to_string();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        let edit_w = (ui.available_width() - 72.0).max(120.0);
-        let resp = ui.add(TextEdit::singleline(value).desired_width(edit_w).hint_text(hint));
-        if resp.changed() {
-            changed = true;
-        }
+        let browse = loc.t(Key::SettingsBrowse);
+        let open = loc.t(Key::SettingsOpenFolder);
+        // Кнопки — по своему тексту, поле — всё, что осталось.
+        let buttons: f32 = [browse, open]
+            .into_iter()
+            .map(|t| {
+                let text = egui::WidgetText::from(t).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Button,
+                );
+                text.size().x + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
+            })
+            .sum();
+        let edit_w = (ui.available_width() - buttons).max(120.0);
+        changed |= ui
+            .add(TextEdit::singleline(value).desired_width(edit_w).hint_text(hint_text))
+            .changed();
         // UI-C-23: папку выбирает диалог на своём потоке; ключ — поле.
-        let key = format!("settings.dir.{hint_key:?}");
-        if ui.add_sized([64.0, 24.0], egui::Button::new(loc.t(Key::SettingsBrowse))).clicked() {
+        let key = format!("settings.dir.{dialog_key:?}");
+        if ui.button(browse).clicked() {
             crate::dialogs::spawn(
                 ui.ctx(),
                 &key,
@@ -585,12 +504,10 @@ fn path_row(
             *value = dir.to_string_lossy().into_owned();
             changed = true;
         }
+        if ui.add_enabled(resolved.is_dir(), egui::Button::new(open)).clicked() {
+            places::open_folder(resolved);
+        }
     });
-    ui.label(
-        RichText::new(loc.t(hint_key))
-            .font(FontId::proportional(11.0))
-            .color(tokens.muted.to_color32()),
-    );
     changed
 }
 
