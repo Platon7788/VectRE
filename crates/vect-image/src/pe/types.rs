@@ -7,6 +7,7 @@ use rdex::facts::{
 
 use super::{Image, Inner};
 use crate::cancel::{Cancel, Cancelled};
+use crate::directories::NOT_THIS_MACHINE;
 
 impl Image {
     /// Типы модуля с базой `module_base` — vftable'ы и объекты RTTI трёх ABI
@@ -25,6 +26,19 @@ impl Image {
         module_base: u64,
         cancel: &Cancel,
     ) -> Result<Option<TypeInfo>, Cancelled> {
+        Ok(self.module_types_or_refusal(module_base, cancel)?.and_then(Result::ok))
+    }
+
+    /// [`module_types`](Self::module_types) с отказом rdex (F22): `None` —
+    /// нет такого модуля; `Some(Err(фраза))` — rdex отказал в
+    /// восстановлении (заголовки, нечитаемая секция, машина), фраза — его
+    /// `Display`. Отказ не молчит: строкой его показывает диагностика типов
+    /// (`vect_db::module_types_answer`).
+    pub fn module_types_or_refusal(
+        &self,
+        module_base: u64,
+        cancel: &Cancel,
+    ) -> Result<Option<Result<TypeInfo, String>>, Cancelled> {
         let options = cancel.recover_options();
         let recovered = match &self.inner {
             Inner::Pe(pe) => {
@@ -38,9 +52,13 @@ impl Image {
             }
         };
         match recovered {
-            Ok(types) => Ok(Some(types)),
+            Ok(types) => Ok(Some(Ok(types))),
             Err(PeRttiError::Cancelled) => Err(Cancelled),
-            Err(_) => Ok(None),
+            // Не x86/AMD64 — не изъян модуля: фраза с уровнем Info (F22).
+            Err(PeRttiError::UnsupportedMachine { machine }) => Ok(Some(Err(format!(
+                "{NOT_THIS_MACHINE} {machine:#06x} (rdex recovers the types of x86 and AMD64 modules)"
+            )))),
+            Err(e) => Ok(Some(Err(e.to_string()))),
         }
     }
 

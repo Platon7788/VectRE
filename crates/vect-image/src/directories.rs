@@ -8,9 +8,9 @@
 use rdex::facts::{
     Diagnostics, ImportNote, LoadNote, MemoryTrait, ParsedImage, PeExceptionError, PeExport,
     PeExportTarget, PeExportsError, PeImage, PeImport, PeImportsError, PeRuntimeFunction,
-    chain_parent, read_pe_delay_imports_with_diagnostics, read_pe_exception_directory_from_memory,
-    read_pe_exception_directory_typed, read_pe_exports_with_notes_typed,
-    read_pe_imports_with_notes_typed,
+    chain_parent, read_pe_delay_imports_with_diagnostics,
+    read_pe_exception_directory_from_memory_typed, read_pe_exception_directory_typed,
+    read_pe_exports_with_notes_typed, read_pe_imports_with_notes_typed,
 };
 
 /// Экспортированный символ: имя (или `ord_N`, если в Name Pointer Table
@@ -222,11 +222,25 @@ pub(crate) fn bounds_of_dump_module(
     name: &str,
     base: u64,
 ) -> Read<FunctionBounds> {
-    match read_pe_exception_directory_from_memory(memory, base) {
+    match read_pe_exception_directory_from_memory_typed(memory, base) {
         Ok(table) => Read { items: bounds_from_table(base, &table, memory), refused: None },
+        // F22: PE32+ не AMD64 (ARM64, ARM64EC-модуль в дампе) — `.pdata`
+        // другой формы, rdex её не читает. Это не изъян модуля: границы
+        // функций берутся из кода, как у x86 (у PE32 `.pdata` нет вовсе, и
+        // rdex отвечает пустой таблицей — строки нет). Своя фраза, уровень
+        // Info (`vect_db::OWN_LEVELS`).
+        Err(PeExceptionError::UnsupportedMachine { machine, .. }) => Read::refused(format!(
+            "exception directory of {name} at {base:#x}: {NOT_THIS_MACHINE} {machine:#06x} \
+             (.pdata is read for AMD64 modules only; function bounds come from the code)"
+        )),
         Err(e) => Read::refused(format!("exception directory of {name} at {base:#x}: {e:#}")),
     }
 }
+
+/// Фраза строки о директории, которую rdex не читает для машины модуля
+/// (F22): `.pdata` PE32+ не AMD64, восстановление типов не x86/AMD64. По
+/// ней `vect_db::OWN_LEVELS` даёт строке уровень Info: это не изъян модуля.
+pub const NOT_THIS_MACHINE: &str = "not read for this module's machine";
 
 fn bounds_from_table(
     base: u64,

@@ -131,7 +131,7 @@ pub mod test_input;
 pub use cancel::{Cancel, Cancelled};
 pub use data_map::DataMapDoor;
 pub use debug_dir::{PdbKeyError, pdb_basename};
-pub use directories::{ExportedSymbol, FunctionBounds};
+pub use directories::{ExportedSymbol, FunctionBounds, NOT_THIS_MACHINE};
 pub use heaps::{HeapWalk, heap_diagnostics, width_bits};
 pub use imports::Import;
 pub use minidump::{
