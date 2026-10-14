@@ -287,9 +287,11 @@ fn a_cached_function_index_still_opens_the_image_at_the_worker() {
 }
 
 /// BIN (владелец, 2026-10-03): PE, записанный как `.bin`, добавляется в
-/// проект и открывается — образ узнаётся по содержимому, не по расширению;
-/// файл не-PE с тем же расширением — отказ с его именем и словами «не PE и
-/// не minidump», без жалобы на расширение.
+/// проект и открывается — образ узнаётся по содержимому, не по расширению.
+/// RGN-3: файл не-PE с тем же расширением — сырой регион без имени
+/// дампера: вопрос «база и разрядность» (`Msg::RegionAsk`, отказ RGN0030
+/// с его именем и что повторить), без жалобы на расширение; не-PE другого
+/// расширения — прежний отказ «not a PE or minidump».
 #[test]
 fn a_pe_saved_as_bin_is_added_to_a_project_and_opens() {
     let exe = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
@@ -325,15 +327,23 @@ fn a_pe_saved_as_bin_is_added_to_a_project_and_opens() {
     worker.send(Job::Open { path: bin.clone() });
     assert!(matches!(recv_reply(&worker), Some(Msg::OpenedScratch { .. })), "Open takes it too");
 
-    for job in [
-        Job::AddImage { project: project.clone(), path: text.clone() },
-        Job::Open { path: text.clone() },
+    for (job, into) in [
+        (Job::AddImage { project: project.clone(), path: text.clone() }, Some(project.clone())),
+        (Job::Open { path: text.clone() }, None),
     ] {
         worker.send(job);
-        let Some(Msg::OpenFailed { err }) = recv_reply(&worker) else { panic!("a refusal") };
-        assert!(err.contains("notes.bin") && err.contains("not a PE or minidump"), "{err}");
-        assert!(!err.to_ascii_lowercase().contains("extension"), "{err}");
+        let Some(Msg::RegionAsk { path, project, why, .. }) = recv_reply(&worker) else {
+            panic!("the base and bitness question")
+        };
+        assert_eq!((path.as_path(), project), (text.as_path(), into), "what to repeat");
+        assert!(why.contains("notes.bin") && why.contains("RGN0030"), "{why}");
+        assert!(!why.to_ascii_lowercase().contains("extension"), "{why}");
     }
+    let txt = dir.join("notes.txt");
+    std::fs::write(&txt, b"just some text, not an image").expect("text");
+    worker.send(Job::Open { path: txt });
+    let Some(Msg::OpenFailed { err }) = recv_reply(&worker) else { panic!("a refusal") };
+    assert!(err.contains("notes.txt") && err.contains("not a PE or minidump"), "{err}");
     drop(worker);
     let _ = std::fs::remove_dir_all(&dir);
 }
