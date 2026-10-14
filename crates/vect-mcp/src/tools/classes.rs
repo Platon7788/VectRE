@@ -352,7 +352,7 @@ impl VectServer {
 
     #[tool(
         name = "vtables",
-        description = "vtable модуля как факты rdex, в том числе без класса: адрес, источник (`rtti` / `rttiless` P2), ярус, классы, символы `??_7`, число слотов, почему кончились слоты, секция. У дампа — `module`. Страницами.",
+        description = "vtable модуля как факты rdex, в том числе без класса: адрес, источник (`rtti` / `rttiless` P2), ярус, классы, символы `??_7`, число слотов, почему кончились слоты (`not_read` — страницы нет в дампе), секция; `diagnostics` — что rdex сказал о типах модуля. У дампа — `module`. Страницами.",
         output_schema = schema_for_type::<VtablesOut>()
     )]
     async fn vtables(
@@ -362,7 +362,7 @@ impl VectServer {
     ) -> Result<CallToolResult, McpError> {
         let limit = page_limit(limit)?;
         let (slot, base, got) = self
-            .with_types(&image, module.as_deref(), ctx.ct, |_, _, _, t| {
+            .with_types(&image, module.as_deref(), ctx.ct.clone(), |_, _, _, t| {
                 let mut all: Vec<VtableOut> = t
                     .vtables
                     .iter()
@@ -396,6 +396,16 @@ impl VectServer {
             })
             .await?;
         let all = got.unwrap_or_default();
+        // F22: что rdex сказал о типах модуля (`PE0046` о непрочитанной
+        // странице — там слоты кончились, `not_read`; отказ целиком) —
+        // у дампа это единственный путь к этим строкам из MCP.
+        let diagnostics = slot
+            .with_db(ctx.ct.clone(), move |db, img| {
+                let m = vect_db::ModuleBase::new(db, base);
+                vect_db::module_types_answer(db, img, m).diagnostics.clone()
+            })
+            .await
+            .map_err(read_failed)?;
         let scope = scope_of("vtables", slot.id(), &format!("m={base:#x}"));
         let (items, next_cursor) =
             cursor::page(&all, cursor.as_deref(), &scope, limit, slot.version())
@@ -412,7 +422,10 @@ impl VectServer {
                 v.classes.join(", ")
             );
         }
-        both(text, &VtablesOut { module: base, items, total: all.len(), next_cursor })
+        for d in &diagnostics {
+            let _ = writeln!(text, "  diagnostic: {d}");
+        }
+        both(text, &VtablesOut { module: base, items, total: all.len(), next_cursor, diagnostics })
     }
 
     #[tool(

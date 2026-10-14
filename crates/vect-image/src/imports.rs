@@ -1,5 +1,5 @@
 use rdex::facts::{
-    ExportsOf, ImportName, ImportNote, MemoryTrait, ModuleInfo, PeImport,
+    ExportsOf, ImportName, ImportNote, MemoryTrait, ModuleInfo, PeImport, PeImportsRebuildError,
     read_pe_delay_imports_from_memory_typed, read_pe_imports_from_memory_with_notes_typed,
     rebuild_delay_imports_from_memory_typed, rebuild_imports_from_memory_typed,
 };
@@ -101,7 +101,10 @@ pub(crate) struct DumpExports<'a> {
 /// дескриптор: сторонних модулей в полном дампе десятки. Отложенные
 /// импорты, которые rdex прочитать отказался, — та же сборка по адресу
 /// (`rebuild_delay_imports_from_memory_typed`), и строка отказа говорит,
-/// сколько слотов она назвала.
+/// сколько слотов она назвала. С rdex ARCH-AUDIT-3c сборка читает
+/// директорию тем же обходом, и его отказ — её отказ
+/// (`PeImportsRebuildError::DelayDirectory`): строка говорит это одной
+/// фразой, без второй копии отказа (F22).
 pub(crate) fn imports_of_dump_module(
     memory: &dyn MemoryTrait,
     name: &str,
@@ -183,6 +186,13 @@ pub(crate) fn imports_of_dump_module(
                             .iter()
                             .filter_map(|i| import_of(base, i, true, Some(importer))),
                     );
+                }
+                // F22 (ARCH-AUDIT-3c): сборка читает директорию тем же
+                // обходом и отказывает его отказом — повторять фразу незачем.
+                Err(PeImportsRebuildError::DelayDirectory(inner))
+                    if inner.to_string() == e.to_string() =>
+                {
+                    line.push_str("; not rebuilt by address: the rebuild reads the directory through the same walk");
                 }
                 Err(e) => line.push_str(&format!("; rebuild refused: {e}")),
             }

@@ -107,6 +107,18 @@
 // кодом — в диагностике образа тем же разбором; ключ PDB — единственная
 // `RSDS` среди прочитанных записей, `NotRead`/`FileOnly` — строка
 // диагностики на запись (`debug_dir`).
+// 21 без смены версии (F22, 2026-10-14): `origin/main` remu64 = 54394514
+// (ARCH-AUDIT-3a..d, HOSTREAD, FLAKE-ROOT), подписи те же, ответы новые
+// (HANDOFF §1.4): образ из памяти отказывает по незахваченной странице, а
+// не читает нули; `.pdata` — только AMD64 (`UnsupportedMachine`); в конце
+// `#[non_exhaustive]` — `PeImportsError::NoLibraryName`,
+// `PeImportsRebuildError::DelayDirectory`, `VTableEnd::NotRead`,
+// `TableEnd::NotRead`; `PE0046` `Degraded` вместо молчаливого `None` (E6);
+// скан кода типов — до потолка 1 ГиБ. Наше: отказ и записи не-`Note` типов
+// модуля — `vect_db::module_types_answer` (строки в диагностике образа у
+// PE, по модулю у дампа, MCP `vtables`), машина не та — фраза
+// [`NOT_THIS_MACHINE`] уровня Info, отказ сборки отложенного импорта тем
+// же обходом — одной фразой; числа ворот не сдвинулись.
 const _: () = assert!(rdex::facts::FACTS_VERSION == 21);
 
 mod cancel;
@@ -131,7 +143,7 @@ pub mod test_input;
 pub use cancel::{Cancel, Cancelled};
 pub use data_map::DataMapDoor;
 pub use debug_dir::{PdbKeyError, pdb_basename};
-pub use directories::{ExportedSymbol, FunctionBounds};
+pub use directories::{ExportedSymbol, FunctionBounds, NOT_THIS_MACHINE};
 pub use heaps::{HeapWalk, heap_diagnostics, width_bits};
 pub use imports::Import;
 pub use minidump::{

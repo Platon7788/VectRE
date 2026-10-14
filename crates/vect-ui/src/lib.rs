@@ -83,6 +83,12 @@ mod worker;
 #[path = "../../vect-db/tests/helpers/pe_fixture.rs"]
 mod pe_fixture;
 
+/// Минидамп-фикстура `vect-image` (F22: модуль дампа для строк типов в
+/// окне «Диагностики»).
+#[cfg(test)]
+#[path = "../../vect-image/tests/common/minidump.rs"]
+mod minidump_fixture;
+
 use std::path::PathBuf;
 
 #[cfg(test)]

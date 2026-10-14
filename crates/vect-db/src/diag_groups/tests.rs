@@ -107,3 +107,23 @@ fn no_diagnostics_no_groups() {
     assert!(groups.is_empty());
     assert_eq!(diagnostic_counts(&groups).worst(), None);
 }
+
+/// F22: `PE0046` в диагностике — только записи `Degraded` (сводки `Note`
+/// отброшены), и они — Warn, хотя реестр rdex зовёт код только `Note`;
+/// директория, которую rdex не читает для машины модуля, — Info.
+#[test]
+fn f22_levels_of_type_recovery_and_machine_lines() {
+    assert_eq!(
+        diagnostic_level(
+            "type recovery of a.dll at 0x10000: PE0046: RVA 0x5000+0x1000 of section `.rdata` \
+             is not in the memory: nothing in it was read"
+        ),
+        DiagLevel::Warn
+    );
+    let line = format!(
+        "exception directory of a.dll at 0x10000: {} 0xaa64 (.pdata is read for AMD64 modules \
+         only; function bounds come from the code)",
+        vect_image::NOT_THIS_MACHINE
+    );
+    assert_eq!(diagnostic_level(&line), DiagLevel::Info);
+}

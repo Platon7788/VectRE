@@ -13,26 +13,85 @@ use std::sync::Arc;
 
 use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 use rdex::facts::{
-    PersistableClassKey, Receiver, SlotRef, TypeInfo, VirtualCallAnswer, VirtualCallIndex,
-    VirtualCallQuery,
+    PersistableClassKey, Receiver, Severity, SlotRef, TypeInfo, VirtualCallAnswer,
+    VirtualCallIndex, VirtualCallQuery,
 };
 
 use crate::layout_query::ModuleBase;
 use crate::{Db, ImageInput};
 
 /// Типы модуля с базой `m` (RTTI и P2) — `None`, если модуля нет или rdex
-/// отказал в восстановлении. Считается раз на образ; [`crate::module_layout`]
-/// берёт отсюда же.
-#[salsa::tracked(returns(ref))]
+/// отказал в восстановлении (отказ — строкой в
+/// [`ModuleTypes::diagnostics`]). Считается раз на образ;
+/// [`crate::module_layout`] берёт отсюда же.
 pub fn module_types<'db>(
     db: &'db dyn Db,
     img: ImageInput,
     m: ModuleBase<'db>,
-) -> Option<Arc<TypeInfo>> {
+) -> &'db Option<Arc<TypeInfo>> {
+    &module_types_answer(db, img, m).types
+}
+
+/// Восстановление типов модуля: сами типы и что rdex о нём сказал (F22).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModuleTypes {
+    /// Типы; `None` — модуля нет или rdex отказал.
+    pub types: Option<Arc<TypeInfo>>,
+    /// Строки для диагностики образа, `<где>: <код>: <фраза>`: записи
+    /// `TypeInfo::diagnostics` кроме `Note` (сводки скана — телеметрия, как
+    /// у таблиц указателей) — `PE0046` `Degraded` о странице, которой нет в
+    /// памяти (слоты vtable там кончились, `VTableEnd::NotRead`), о факте
+    /// образа, который rdex не прочёл (E6), потолки; и отказ rdex целиком
+    /// (`<где>: <фраза>`). «Где» — `type recovery` у PE, `type recovery of
+    /// <файл> at <база>` у модуля дампа.
+    pub diagnostics: Vec<String>,
+}
+
+/// [`module_types`] с отказом и записями rdex — см. [`ModuleTypes`].
+#[salsa::tracked(returns(ref))]
+pub fn module_types_answer<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    m: ModuleBase<'db>,
+) -> ModuleTypes {
     let base = m.base(db);
     let image = img.parsed(db);
-    image.module_at(base).filter(|x| x.base == base)?;
-    crate::cancel::rdex(db, |cancel| image.module_types(base, cancel)).map(Arc::new)
+    let Some(module) = image.module_at(base).filter(|x| x.base == base) else {
+        return ModuleTypes::default();
+    };
+    let place = if image.is_dump() {
+        let name = module.name.rsplit_once(['/', '\\']).map_or(module.name.as_str(), |(_, n)| n);
+        format!("type recovery of {name} at {base:#x}")
+    } else {
+        "type recovery".to_owned()
+    };
+    match crate::cancel::rdex(db, |cancel| image.module_types_or_refusal(base, cancel)) {
+        None => ModuleTypes::default(),
+        Some(Err(why)) => ModuleTypes { types: None, diagnostics: vec![format!("{place}: {why}")] },
+        Some(Ok(types)) => {
+            let diagnostics = types
+                .diagnostics
+                .entries
+                .iter()
+                .filter(|e| e.severity != Severity::Note)
+                .map(|e| format!("{place}: {e}"))
+                .collect();
+            ModuleTypes { types: Some(Arc::new(types)), diagnostics }
+        }
+    }
+}
+
+/// Строки диагностики типов образа: у PE — его модуля (один на образ); у
+/// дампа — пусто, как у карты данных: типы модуля строятся по запросу
+/// (листинг, MCP), и строить их ради списка у всех модулей дорого. Строки
+/// модуля дампа несёт [`ModuleTypes::diagnostics`]; GUI добавляет их в окно
+/// «Диагностики» по мере того, как листинг строит модули.
+pub fn type_diagnostics(db: &dyn Db, img: ImageInput) -> &[String] {
+    let image = img.parsed(db);
+    if image.is_dump() {
+        return &[];
+    }
+    &module_types_answer(db, img, ModuleBase::new(db, image.base())).diagnostics
 }
 
 /// Типы модуля, которому принадлежит `addr` (PE — сам образ).

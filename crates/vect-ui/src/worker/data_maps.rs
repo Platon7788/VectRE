@@ -7,7 +7,8 @@
 //! пула [`Job::DataMap`]: у PE — задание диагностик (`Job::Diagnostics`
 //! группирует и строки карты, `vect_db::image_diagnostic_groups`), у модуля
 //! дампа — первый чанк модуля после discovery ([`want`]). Ответ
-//! [`Msg::DataMapReady`] — группы диагностик с строками построенных карт и
+//! [`Msg::DataMapReady`] — группы диагностик со строками построенных карт (и
+//! строками типов их модулей, F22) и
 //! пересборка чанков документа: строки данных модуля приходят с типами.
 //!
 //! Готовность — множество баз модулей, чья проекция
@@ -97,6 +98,11 @@ pub(super) fn diagnostic_groups(slot: &Opened) -> Arc<[vect_db::DiagGroup]> {
     for base in slot.data_maps.ready() {
         let m = vect_db::ModuleBase::new(&slot.db, base);
         lines.extend(vect_db::module_data_types(&slot.db, slot.img, m).diagnostics.iter().cloned());
+        // F22: и строки типов модуля (`PE0046` о непрочитанных страницах,
+        // отказ rdex) — типы уже посчитал листинг модуля (`module_layout`).
+        lines.extend(
+            vect_db::module_types_answer(&slot.db, slot.img, m).diagnostics.iter().cloned(),
+        );
     }
     Arc::from(vect_db::group_diagnostics(&lines))
 }

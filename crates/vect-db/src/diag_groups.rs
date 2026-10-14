@@ -189,10 +189,15 @@ pub fn diagnostic_counts(groups: &[DiagGroup]) -> DiagCounts {
 /// У PE запрос строит карту данных (раз на образ, общий memo с листингом и
 /// MCP `data_map`); баннер листинга её не ждёт — он группирует только
 /// [`crate::image_diagnostics`].
+///
+/// F22: у PE — и строки восстановления типов ([`crate::type_diagnostics`]:
+/// `PE0046` `Degraded`, отказ rdex). Карта данных PE и так берёт типы
+/// модуля, так что лишней работы нет.
 #[salsa::tracked(returns(ref))]
 pub fn image_diagnostic_groups(db: &dyn Db, img: ImageInput) -> Vec<DiagGroup> {
     let mut lines = crate::image_diagnostics(db, img).clone();
     lines.extend(crate::data_map_diagnostics(db, img).iter().cloned());
+    lines.extend(crate::type_diagnostics(db, img).iter().cloned());
     group_diagnostics(&lines)
 }
 
@@ -296,6 +301,9 @@ fn level_of(code: Option<&str>, line: &str) -> DiagLevel {
         if LoadNote::CODES.contains(&code) {
             return DiagLevel::Info;
         }
+        if NOT_ONLY_NOTES.contains(&code) {
+            return DiagLevel::Warn;
+        }
         if let Some(entry) =
             registry_code(code).and_then(|c| Refusal::note("", "", c).registry_entry())
         {
@@ -312,6 +320,16 @@ fn level_of(code: Option<&str>, line: &str) -> DiagLevel {
     OWN_LEVELS.iter().find(|(part, _)| line.contains(part)).map_or(DiagLevel::Warn, |x| x.1)
 }
 
+/// Коды, которые rdex пишет и записью `Degraded`, хотя строка реестра
+/// называет только `Note`: `PE0046` — сводка скана типов и (FACTS после
+/// ARCH-AUDIT-3d, E6) «страница не в памяти, слоты там кончились», «факт
+/// образа не прочитан». В диагностику образа такие строки приходят только
+/// из записей не-`Note` ([`crate::ModuleTypes::diagnostics`] отбрасывает
+/// сводки), поэтому они — [`DiagLevel::Warn`], как у кода со смешанным
+/// реестром. Просьба к rdex (F22) — добавить `Degraded` в строку реестра;
+/// тогда запись здесь лишняя и снимается.
+const NOT_ONLY_NOTES: &[&str] = &["PE0046"];
+
 /// Строки без кода реестра, уровень которых известен: часть строки →
 /// уровень. Прочее без кода — `Warn`.
 pub const OWN_LEVELS: &[(&str, DiagLevel)] = &[
@@ -326,6 +344,10 @@ pub const OWN_LEVELS: &[(&str, DiagLevel)] = &[
     // ответ «база» сильнее имени файла — так велел пользователь.
     ("RGN0036:", DiagLevel::Info),
     ("RGN0037:", DiagLevel::Info),
+    // F22: директория, которую rdex не читает для машины модуля: `.pdata`
+    // PE32+ не AMD64 (ARM64; `PeExceptionError::UnsupportedMachine`), типы
+    // не x86/AMD64 (`PeRttiError::UnsupportedMachine`). Не изъян модуля.
+    (vect_image::NOT_THIS_MACHINE, DiagLevel::Info),
 ];
 
 /// Свои фразы о смысле кода для анализа; иначе — общая фраза для

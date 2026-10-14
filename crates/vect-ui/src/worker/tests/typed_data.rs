@@ -89,3 +89,40 @@ fn a_typed_global_appears_once_the_data_map_is_ready() {
     assert!(body.iter().any(|l| l.contains("соглашение MSVC CRT")), "{body:?}");
     assert!(body.iter().any(|l| l.starts_with("доказательство rdex: ")), "{body:?}");
 }
+
+/// F22: у дампа строки типов модуля (отказ rdex, `PE0046` о незахваченной
+/// странице) приходят в группы окна «Диагностики» вместе со строками его
+/// карты — когда задание карты модуля отработало. Модуль с `Machine` ARM64:
+/// типы rdex не читает, строка — уровня Info.
+#[test]
+fn type_lines_of_a_dump_module_join_the_groups_with_its_data_map() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+    if !path.is_file() {
+        vect_image::test_input::missing(format_args!("{}: not present", path.display()));
+        return;
+    }
+    let file = std::fs::read(&path).unwrap();
+    let pe = rdex::facts::PeImage::load(&file).unwrap();
+    let base = pe.base();
+    let mut mapped = pe.image().to_flat();
+    let nt = u32::from_le_bytes(mapped[0x3C..0x40].try_into().unwrap()) as usize;
+    mapped[nt + 4..nt + 6].copy_from_slice(&0xAA64u16.to_le_bytes());
+    let size = u32::try_from(mapped.len()).unwrap();
+    let dump =
+        crate::minidump_fixture::DumpFile::write(&crate::minidump_fixture::minidump_with_ranges(
+            &[(base, &mapped)],
+            base,
+            size,
+            r"C:\f22-nowhere\arm64.exe",
+        ));
+    let slot = open_slot(&dump.0, None, Arc::from(Vec::<u64>::new())).expect("the dump opens");
+    let msg = super::super::data_maps::compute(&slot, 1, base);
+    let Msg::DataMapReady { groups: Some(groups), .. } = msg else { panic!("no groups") };
+    let head = format!("type recovery of arm64.exe at {base:#x}: ");
+    let group = groups
+        .iter()
+        .find(|g| g.lines.iter().any(|l| l.starts_with(&head)))
+        .unwrap_or_else(|| panic!("no type line: {groups:#?}"));
+    assert_eq!(group.level, vect_db::DiagLevel::Info, "{group:?}");
+}

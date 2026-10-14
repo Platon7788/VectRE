@@ -214,6 +214,21 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // F22: восстановление типов модуля (rdex после ARCH-AUDIT-3d) на папке
+    // дампа владельца и больших модулях как PE — время, vtable'ы, `NotRead`.
+    step(
+        "types_measure",
+        &[
+            "test",
+            "--workspace",
+            "--release",
+            "--test",
+            "types_measure",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // RGN-3: один файл сырого региона кода владельца (AdenLand, 48 МБ RX) —
     // открытие, функции от начала региона, время, прочитанное окнами.
     step(

@@ -159,7 +159,10 @@ pub use call_budget::{
 pub use calls_query::{CallGraph, call_graph, call_sites, direct_calls};
 pub use cancel::{QueryStop, job_cancel, job_flag, unwind_cancelled};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
-pub use class_query::{class_key_hex, module_types, types_near, virtual_call, virtual_slot};
+pub use class_query::{
+    ModuleTypes, class_key_hex, module_types, module_types_answer, type_diagnostics, types_near,
+    virtual_call, virtual_slot,
+};
 pub use data_map_query::{
     DataTypeRow, DataTypes, PROOFS_SHOWN, data_map_diagnostics, data_types_near, dump_module_set,
     module_data_types,
