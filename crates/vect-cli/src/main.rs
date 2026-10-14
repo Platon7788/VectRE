@@ -57,8 +57,42 @@ struct Cli {
     /// `memory_ceiling: …`.
     #[arg(long, global = true, value_name = "GIB")]
     memory_ceiling: Option<u64>,
+    /// RGN-3: база сырого региона памяти (файл без заголовка PE, обычно
+    /// `.bin`), шестнадцатеричная. Только вместе с `--bits`. Файл с именем
+    /// дампера `region_<BASE16>_<SIZE8>_<PROT>.bin` берёт базу из имени и
+    /// без флагов; флаг сильнее имени.
+    #[arg(long, global = true, value_name = "HEX", value_parser = parse_addr)]
+    base: Option<u64>,
+    /// RGN-3: разрядность сырого региона, 32 или 64 (вместе с `--base`).
+    #[arg(long, global = true, value_name = "32|64", value_parser = parse_bits)]
+    bits: Option<u32>,
+    /// RGN-3: сырой регион — данные (без поиска функций); без флага — код
+    /// (обнаружение функций от начала региона).
+    #[arg(long, global = true)]
+    data: bool,
     #[command(subcommand)]
     command: Command,
+}
+
+impl Cli {
+    /// RGN-3: ответ «база и разрядность» из флагов — для файла команды
+    /// (`vect_image::remember_region`). Флаги порознь — ошибка с тем, чего
+    /// не хватает.
+    fn remember_region(&self) -> Result<()> {
+        let (base, bits) = match (self.base, self.bits) {
+            (None, None) if !self.data => return Ok(()),
+            (Some(base), Some(bits)) => (base, bits),
+            _ => bail!(
+                "a raw region needs both --base 0x<hex> and --bits 32|64 (--data is optional)"
+            ),
+        };
+        let Some(path) = self.command.region_path() else {
+            bail!("--base/--bits/--data name a raw region file; this command opens none");
+        };
+        let params = vect_image::RegionParams { base, bits, code: !self.data };
+        vect_image::remember_region(std::path::Path::new(path), params);
+        Ok(())
+    }
 }
 
 impl Command {
@@ -84,6 +118,15 @@ impl Command {
             | Command::Warm { path }
             | Command::Regions { path, .. } => Some(path),
             Command::Project { .. } => None,
+        }
+    }
+
+    /// Файл, к которому относятся `--base`/`--bits` (RGN-3): образ команды
+    /// или добавляемый в проект.
+    fn region_path(&self) -> Option<&str> {
+        match self {
+            Command::Project { command: ProjectCommand::Add { image, .. } } => Some(image),
+            other => other.image_path(),
         }
     }
 }
@@ -273,7 +316,8 @@ enum ProjectCommand {
     Add {
         /// Файл `.vectre`.
         project: String,
-        /// Путь к PE или minidump.
+        /// Путь к PE, minidump, папке дампа или файлу региона (`--base`,
+        /// `--bits` — у региона без имени `region_…`).
         image: String,
         /// Путь к PDB; без флага — `{image}.pdb`, если файл есть.
         #[arg(long)]
@@ -302,6 +346,14 @@ enum ProjectCommand {
 fn parse_addr(s: &str) -> Result<u64, String> {
     let t = s.trim_start_matches("0x").trim_start_matches("0X");
     u64::from_str_radix(t, 16).map_err(|e| format!("not a hex address: {e}"))
+}
+
+fn parse_bits(s: &str) -> Result<u32, String> {
+    match s.trim() {
+        "32" => Ok(32),
+        "64" => Ok(64),
+        other => Err(format!("bitness is 32 or 64, not {other}")),
+    }
 }
 
 fn parse_search_mode(s: &str) -> Result<vect_db::SearchMode, String> {
@@ -353,6 +405,7 @@ fn main() -> Result<()> {
     install_panic_hook();
     vect_perf::set_build_from_env!();
     let cli = Cli::parse();
+    cli.remember_region()?;
     let governor = memory::install(cli.memory_ceiling);
     // `--prof`: профайлер процесса с записью в файл; коллектор — фоновый:
     // без слива кольца потоков переполнились бы на первом же образе.

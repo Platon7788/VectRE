@@ -62,6 +62,17 @@ enum Repr {
     /// или нахлёст заходит в заполнение нулями или в соседнюю секцию встык.
     /// Копия при нарезке — по одной на край секции; не патч.
     Seam(Box<[u8]>),
+    /// RGN-3: шов образа, чьи байты читаются окнами по требованию (папка
+    /// дампа, файл сырого региона): копия — при первом чтении страницы, не
+    /// при нарезке. Иначе нарезка читала бы весь код при открытии — шов
+    /// есть у каждого окна (страница с нахлёстом через границу окна не
+    /// одалживается одним куском).
+    LazySeam {
+        image: Arc<Image>,
+        addr: u64,
+        len: usize,
+        bytes: Arc<std::sync::OnceLock<Box<[u8]>>>,
+    },
     Owned(Box<[u8]>),
 }
 
@@ -82,6 +93,14 @@ impl std::ops::Deref for PageBytes {
             // образ неизменяем. Пустой срез — страховка, не путь.
             Repr::Shared { image, addr, len } => image.bytes_lent(*addr, *len).unwrap_or(&[]),
             Repr::Seam(b) | Repr::Owned(b) => b,
+            // Как у `Shared`: диапазон проверен в `build`; не прочёлся
+            // (файл исчез после открытия) — пустой срез.
+            Repr::LazySeam { image, addr, len, bytes } => bytes.get_or_init(|| {
+                image
+                    .bytes_at(*addr, *len)
+                    .map(|b| b.into_owned().into_boxed_slice())
+                    .unwrap_or_default()
+            }),
         }
     }
 }
@@ -152,6 +171,13 @@ impl PageMap {
                 // (край секции, F12) — те же байты, что прочёл бы `bytes_at`.
                 let repr = if image.can_lend(start, len) {
                     Repr::Shared { image: Arc::clone(image), addr: start, len }
+                } else if image.snapshot_bytes_read().is_some() {
+                    Repr::LazySeam {
+                        image: Arc::clone(image),
+                        addr: start,
+                        len,
+                        bytes: Arc::default(),
+                    }
                 } else {
                     let bytes = image
                         .bytes_at(start, len)

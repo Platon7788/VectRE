@@ -164,6 +164,9 @@ pub struct DumpMeta {
     /// RGN-1: образ — папка дампа регионов, а не минидамп: паспорт папки
     /// (процесс, модули, регионы с подсказками дампера). У минидампа `None`.
     pub snapshot: Option<Box<crate::SnapshotInfo>>,
+    /// RGN-3: образ — один файл сырого региона: его паспорт (файл, база,
+    /// разрядность, откуда они). У прочих `None`.
+    pub region: Option<Box<crate::RegionInfo>>,
 }
 
 /// Модуль дампа без захваченной страницы заголовков (см. модуль).
@@ -681,6 +684,7 @@ fn meta_from_loader(
         // Заполняет `open_path` (`with_disk_images`).
         headerless_modules: Vec::new(),
         snapshot: None,
+        region: None,
     })
 }
 

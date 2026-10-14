@@ -177,6 +177,7 @@ impl App {
         self.show_settings(ui, tokens);
         self.show_project(ui, tokens);
         self.show_drop_target(ui.ctx());
+        self.show_region_ask(ui.ctx());
         self.show_console(ui, tokens);
         self.consume_tool_hotkeys(ui);
         self.show_graph(ui, tokens);

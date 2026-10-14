@@ -80,13 +80,21 @@ fn build_banner_lines(slot: &Opened) -> Vec<Line> {
     } else {
         texts.push(format!("SHA256          : {sha}"));
     }
-    match parsed.dump_meta().and_then(|m| m.snapshot.as_deref()) {
+    match (parsed.dump_meta().and_then(|m| m.snapshot.as_deref()), parsed.region()) {
         // RGN-1: папка дампа регионов — снимок процесса, не PE.
-        Some(s) => texts.push(format!(
+        (Some(s), _) => texts.push(format!(
             "Format          : Dump folder, {}-bit process (manifest schema {})",
             s.bitness, s.schema_version
         )),
-        None => texts.push(format!("Format          : Portable executable for {arch} (PE)")),
+        // RGN-3: один файл сырого региона.
+        (None, Some(r)) => texts.push(format!(
+            "Format          : Raw memory region, {}-bit {}",
+            r.params.bits,
+            if r.params.code { "code" } else { "data" }
+        )),
+        (None, None) => {
+            texts.push(format!("Format          : Portable executable for {arch} (PE)"))
+        }
     }
     texts.push(format!("Imagebase       : {base:X}h"));
     texts.push(format!("Entry point     : {entry_text}"));
@@ -191,6 +199,36 @@ pub(crate) fn log_diagnostics(image: &str, groups: &[vect_db::DiagGroup]) {
     }
 }
 
+/// RGN-3: паспорт сырого региона — откуда база и разрядность, права и
+/// размер из имени, сколько отображено, папка дампа рядом.
+fn push_region(texts: &mut Vec<String>, r: &vect_image::RegionInfo) {
+    let from = if r.from_name { "file name" } else { "answer" };
+    let bits = match r.bits_from {
+        vect_image::BitsFrom::Answer => "answer",
+        vect_image::BitsFrom::Manifest => "dump_manifest.json next to it",
+        vect_image::BitsFrom::AboveFourGiB => "ends above 4 GiB",
+        vect_image::BitsFrom::Assumed => "assumed (not in the name)",
+    };
+    texts.push(format!("Region base     : {:X}h (from the {from})", r.params.base));
+    texts.push(format!("Region bitness  : {} ({bits})", r.params.bits));
+    if let Some(p) = &r.protection {
+        texts.push(format!("Protection      : {p} (from the file name)"));
+    }
+    match r.named_size {
+        Some(size) if size != r.file_len => texts.push(format!(
+            "Region size     : {size:X}h by the name, file {:X}h, mapped {:X}h",
+            r.file_len, r.mapped
+        )),
+        _ => texts.push(format!("Region size     : {:X}h", r.mapped)),
+    }
+    if let Some(folder) = &r.dump_folder {
+        texts.push(format!(
+            "Dump folder     : {} (open it for the whole process)",
+            folder.display()
+        ));
+    }
+}
+
 /// Строки баннера для минидампа поверх PE-полей: `CommentStreamA` /
 /// `CommentStreamW` (10, 11) и `MiscInfoStream` (15) — что писатель
 /// дампа зафиксировал о процессе. Пропускаем пустые поля, чтобы блок
@@ -198,6 +236,9 @@ pub(crate) fn log_diagnostics(image: &str, groups: &[vect_db::DiagGroup]) {
 pub(super) fn push_dump_meta(texts: &mut Vec<String>, meta: &vect_image::DumpMeta) {
     if let Some(s) = meta.snapshot.as_deref() {
         push_snapshot(texts, s);
+    }
+    if let Some(r) = meta.region.as_deref() {
+        push_region(texts, r);
     }
     // EXT-1: модули без страниц в дампе — сколько пришло с диска.
     if !meta.headerless_modules.is_empty() {

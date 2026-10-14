@@ -468,6 +468,7 @@ pub fn kind_label(kind: Option<ImageKind>) -> &'static str {
         Some(ImageKind::Pe) => "PE",
         Some(ImageKind::Minidump) => "DMP",
         Some(ImageKind::Snapshot) => "SNAP",
+        Some(ImageKind::Region) => "RGN",
         None => "",
     }
 }

@@ -173,3 +173,34 @@ fn an_agent_open_in_a_project_without_the_sample_is_refused() {
     }
     assert_eq!(app.view.images().len(), 1);
 }
+
+/// RGN-3: `open` агента сырого региона без `base`/`bits` — отказ агенту с
+/// нужными аргументами, не модалка пользователю.
+#[test]
+fn an_agent_open_of_an_unanswered_region_is_refused_not_asked() {
+    use crate::worker::Msg;
+    let mut app = App::new(|| {});
+    let (env, _rx) = Envelope::for_test(vect_mcp::AgentCmd::Open {
+        path: "piece.bin".into(),
+        shown: "piece.bin".into(),
+        tab: None,
+        project: None,
+    });
+    let tag = agent_tag();
+    app.agent.opening.insert(tag, OpenReq { env, shown: "piece.bin".into(), project: None });
+    let why = "RGN0030: … give them: MCP open with base, bits".to_owned();
+    app.on_agent_reply(
+        tag,
+        Msg::RegionAsk {
+            path: "piece.bin".into(),
+            project: None,
+            file_sha256: [1; 32],
+            why: why.clone(),
+        },
+    );
+    assert!(app.region_asks.is_empty(), "the user is not asked for the agent");
+    assert!(
+        matches!(app.agent.ready.as_slice(), [(_, AgentReply::Failed(t))] if *t == why),
+        "the agent gets the refusal"
+    );
+}

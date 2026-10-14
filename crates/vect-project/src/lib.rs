@@ -121,6 +121,9 @@ const KIND_PE: &str = "pe";
 const KIND_MINIDUMP: &str = "minidump";
 /// RGN-1: папка дампа регионов (`dump_manifest.json` и файлы рядом).
 const KIND_SNAPSHOT: &str = "snapshot";
+/// RGN-3: один файл сырого региона; в записи — `region:<ответ>`
+/// (`vect_image::RegionParams::to_text`): база, разрядность, код/данные.
+const KIND_REGION: &str = "region";
 const KIND_RENAME: &str = "rename";
 const KIND_COMMENT: &str = "comment";
 /// OPS-kind для «Make function» / «Remove user function» (B9b).
@@ -151,6 +154,11 @@ pub enum Error {
     MissingPath(String),
     #[error("not a PE or minidump: {0}")]
     NotAnImage(String),
+    /// RGN-3: сырой файл без имени `region_…` и без ответа «база и
+    /// разрядность» (`RGN0030`). `file_sha256` — хеш байтов файла: по нему
+    /// хост ищет запомненный ответ, не читая файл второй раз.
+    #[error("{why}")]
+    RegionNeedsParams { why: String, file_sha256: [u8; 32] },
     #[error("nothing to undo")]
     NothingToUndo,
     /// Запись в проект, открытый [`Project::open_read`].
@@ -196,13 +204,20 @@ pub enum ImageKind {
     /// путь образа — каталог, sha256 — ключ папки
     /// (`vect_image::snapshot_identity`).
     Snapshot,
+    /// Один файл сырого региона (RGN-3, `vect_image::raw_region`): sha256 —
+    /// ключ региона (`vect_image::region_identity`: байты, база,
+    /// разрядность, код/данные), параметры — в записи
+    /// ([`ImageRecord::region`]).
+    Region,
 }
 
 impl ImageKind {
     /// Вид открытого образа: папка дампа, minidump или PE.
     #[must_use]
     pub fn of(image: &vect_image::Image) -> Self {
-        if image.is_snapshot() {
+        if image.is_region() {
+            Self::Region
+        } else if image.is_snapshot() {
             Self::Snapshot
         } else if image.is_dump() {
             Self::Minidump
@@ -216,15 +231,34 @@ impl ImageKind {
             Self::Pe => KIND_PE,
             Self::Minidump => KIND_MINIDUMP,
             Self::Snapshot => KIND_SNAPSHOT,
+            Self::Region => KIND_REGION,
         }
     }
 
-    fn parse(s: &str) -> Result<Self, Error> {
+    /// Вид записи и ответ региона: `region:<ответ>` — регион с ответом.
+    fn parse(s: &str) -> Result<(Self, Option<vect_image::RegionParams>), Error> {
         match s {
-            KIND_PE => Ok(Self::Pe),
-            KIND_MINIDUMP => Ok(Self::Minidump),
-            KIND_SNAPSHOT => Ok(Self::Snapshot),
-            other => Err(Error::NotAVectre(format!("unknown image kind {other}"))),
+            KIND_PE => Ok((Self::Pe, None)),
+            KIND_MINIDUMP => Ok((Self::Minidump, None)),
+            KIND_SNAPSHOT => Ok((Self::Snapshot, None)),
+            other => {
+                let params = other
+                    .strip_prefix(KIND_REGION)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                    .and_then(vect_image::RegionParams::parse_text);
+                match params {
+                    Some(p) => Ok((Self::Region, Some(p))),
+                    None => Err(Error::NotAVectre(format!("unknown image kind {other}"))),
+                }
+            }
+        }
+    }
+
+    /// Строка вида в записи `images`: у региона — с ответом.
+    fn record_text(self, region: Option<vect_image::RegionParams>) -> String {
+        match (self, region) {
+            (Self::Region, Some(p)) => format!("{KIND_REGION}:{}", p.to_text()),
+            _ => self.as_str().to_owned(),
         }
     }
 }
@@ -240,6 +274,11 @@ pub struct ImageRecord {
     pub kind: ImageKind,
     pub pdb: Option<PathBuf>,
     pub sha256: [u8; 32],
+    /// RGN-3: ответ «база и разрядность» сырого региона (у прочих `None`).
+    /// Чтение записи запоминает его для пути в процессе, если своего ответа
+    /// у процесса нет (`vect_image::remember_region_if_absent`): образ
+    /// записи открывается по пути, как любой другой.
+    pub region: Option<vect_image::RegionParams>,
 }
 
 enum Db {

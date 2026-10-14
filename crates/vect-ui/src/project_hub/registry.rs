@@ -366,6 +366,7 @@ fn parse_kind(s: &str) -> Option<ImageKind> {
         "pe" => Some(ImageKind::Pe),
         "minidump" => Some(ImageKind::Minidump),
         "snapshot" => Some(ImageKind::Snapshot),
+        "region" => Some(ImageKind::Region),
         _ => None,
     }
 }

@@ -23,6 +23,7 @@ mod notices;
 mod places;
 mod project;
 mod rgn;
+mod rgn3;
 mod sample_tabs;
 mod search;
 mod tool_windows;

@@ -3,6 +3,66 @@
 
 use super::*;
 
+/// RGN-3: у сырого региона — откуда база и разрядность и его строки
+/// `RGN003x` (разрядность принята, файл в папке дампа, …) — в текст ответа
+/// `open` / `gui_open`.
+pub(crate) fn region_notes(image: &vect_image::Image, text: &mut String) {
+    let Some(r) = image.region() else { return };
+    let from = if r.from_name { "the file name" } else { "the answer" };
+    let kind = if r.params.code { "code" } else { "data" };
+    let _ = write!(text, "\nraw region ({kind}): base and bitness from {from}");
+    for line in image.diagnostics().iter().filter(|l| l.starts_with("RGN003")) {
+        let _ = write!(text, "\nnote: {line}");
+    }
+}
+
+impl VectServer {
+    /// RGN-3: аргументы `base`/`bits`/`code` — ответ для файла `path` в
+    /// процессе (`vect_image::remember_region`). Порознь — отказ с тем, чего
+    /// не хватает; файл уже открыт с другим ответом — отказ (два ответа
+    /// одному пути процесс не держит, `close` сначала).
+    pub(crate) fn remember_region_args(
+        &self,
+        path: &str,
+        args: &super::args::RegionArgs,
+    ) -> Result<(), McpError> {
+        let (base, bits) = match (args.base, args.bits) {
+            (None, None) if args.code.is_none() => return Ok(()),
+            (Some(base), Some(bits)) => (base, bits),
+            _ => {
+                return Err(invalid(
+                    "a raw region needs both base and bits (32 or 64); code is optional",
+                ));
+            }
+        };
+        if !matches!(bits, 32 | 64) {
+            return Err(invalid(format!("bits is 32 or 64, not {bits}")));
+        }
+        let params = vect_image::RegionParams { base, bits, code: args.code.unwrap_or(true) };
+        let file = Path::new(path);
+        let same = |other: &Path| match (std::fs::canonicalize(other), std::fs::canonicalize(file))
+        {
+            (Ok(a), Ok(b)) => a == b,
+            _ => other == file,
+        };
+        for (id, slot) in self.ws.list() {
+            if let Some(r) = slot.image().region()
+                && r.params != params
+                && same(&r.file)
+            {
+                return Err(invalid(format!(
+                    "{id} is this file open as base {:#x}, {}-bit, {}: close it first",
+                    r.params.base,
+                    r.params.bits,
+                    if r.params.code { "code" } else { "data" }
+                )));
+            }
+        }
+        vect_image::remember_region(file, params);
+        Ok(())
+    }
+}
+
 /// Строка `images` об одном образе — та же у ресурса `vectre://{image}`.
 pub(crate) fn image_line(i: &ImageInfo) -> String {
     let project = i.project.as_deref().map(|p| format!(", project {p}")).unwrap_or_default();
@@ -13,13 +73,14 @@ pub(crate) fn image_line(i: &ImageInfo) -> String {
 impl VectServer {
     #[tool(
         name = "open",
-        description = "Открыть PE, минидамп или папку дампа (или её `dump_manifest.json`); возвращает идентификатор образа для остальных инструментов — имя файла (`Engine.dll`; второй одноимённый — `Engine.dll~3f2a`, образ второго проекта GUI — `Engine.dll@<проект>`), тот же после перезапуска сервера; `image` принимает и путь, и прежние `imgN`. `project` — открытый проект, чьим образом станет файл (у GUI-хоста нужен, когда файл открыт вкладками нескольких проектов); ответ называет проект образа. Каждый образ — база в памяти сервера (около 400 МиБ на прогретый образ размера kernel32): `close` освобождает",
+        description = "Открыть PE, минидамп, папку дампа (или её `dump_manifest.json`) или файл сырого региона (база из имени `region_<BASE16>_<SIZE8>_<PROT>.bin`, иначе `base` + `bits`; `code: false` — данные); возвращает идентификатор образа — имя файла (`Engine.dll`; второй одноимённый — `Engine.dll~3f2a`, образ второго проекта GUI — `Engine.dll@<проект>`), тот же после перезапуска; `image` принимает и путь, и `imgN`. `project` — открытый проект, чьим образом станет файл (у GUI-хоста — когда файл во вкладках нескольких проектов). Образ — база в памяти сервера (~400 МиБ на прогретый kernel32): `close` освобождает",
         output_schema = schema_for_type::<Opened>()
     )]
     async fn open(
         &self,
-        Parameters(OpenArgs { path, project }): Parameters<OpenArgs>,
+        Parameters(OpenArgs { path, project, region }): Parameters<OpenArgs>,
     ) -> Result<CallToolResult, McpError> {
+        self.remember_region_args(&path, &region)?;
         // Чтение файла и разбор — в блокирующем потоке: исполнитель tokio не
         // ждёт диска.
         let (id, slot, warning) =
@@ -51,6 +112,7 @@ impl VectServer {
         if let Some(w) = warning {
             let _ = write!(text, "\nwarning: {w}");
         }
+        region_notes(image, &mut text);
         // LOG-1: чтение и разбор этого слота (у образа, открытого раньше, —
         // того первого открытия).
         Ok(with_perf(both(text, &out)?, slot.open_reports()))

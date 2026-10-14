@@ -294,3 +294,9 @@ impl MemoryTrait for HeadMemory<'_> {
 pub(super) fn inspect(head: &[u8]) -> Option<PeInspect> {
     PeInspect::from_bytes(head).ok()
 }
+
+/// `bitness` файла регионов папки (RGN-3: разрядность региона по имени),
+/// находки чтения — мимо.
+pub(super) fn regions_bitness(folder: &Path, dm: &DumpManifest) -> Option<u64> {
+    regions_of(folder, dm, &mut Diags::default()).ok()?.1
+}

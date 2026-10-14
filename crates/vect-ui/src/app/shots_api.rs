@@ -274,6 +274,25 @@ impl App {
         self.project_open = false;
         self.rename = None;
         self.drop_choice = None;
+        self.region_asks.clear();
+    }
+
+    /// RGN-3: открыт вопрос «база и разрядность».
+    pub(crate) fn shots_region_asked(&self) -> bool {
+        !self.region_asks.is_empty()
+    }
+
+    /// RGN-3: «пользователь» набрал базу в вопросе.
+    pub(crate) fn shots_region_type_base(&mut self, base: &str) {
+        if let Some(ask) = self.region_asks.first_mut() {
+            ask.base = base.to_owned();
+        }
+    }
+
+    /// RGN-3: «Открыть» в вопросе (с набранным ответом).
+    pub(crate) fn shots_region_answer(&mut self) {
+        let answer = self.region_asks.first().and_then(|a| a.answer().ok());
+        self.answer_region(answer);
     }
 
     /// Открытое модальное окно, если есть (имя для отказа сцены).
@@ -288,6 +307,8 @@ impl App {
             Some("sample offer")
         } else if self.drop_choice.is_some() {
             Some("drop target")
+        } else if !self.region_asks.is_empty() {
+            Some("region question")
         } else {
             None
         }

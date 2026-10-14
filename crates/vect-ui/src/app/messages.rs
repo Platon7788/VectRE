@@ -188,6 +188,10 @@ impl App {
                 );
                 self.after_move(&from, image_id, &to);
             }
+            Msg::RegionAsk { path, project, file_sha256, why } => {
+                tracing::info!(path = %path.display(), %why, "raw region: base and bitness asked");
+                self.on_region_ask(path, project, file_sha256);
+            }
             Msg::OpenFailed { err } => {
                 self.analysis.finish();
                 tracing::error!(%err, "open failed");
@@ -706,6 +710,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         Msg::OpenedProject { .. }
         | Msg::OpenedScratch { .. }
         | Msg::OpenFailed { .. }
+        | Msg::RegionAsk { .. }
         | Msg::AddedImage { .. }
         | Msg::RemovedImage { .. }
         | Msg::MovedImage { .. }

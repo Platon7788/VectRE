@@ -46,3 +46,18 @@ pub fn present(path: impl AsRef<Path>) -> bool {
     missing(format_args!("{} is not present", path.display()));
     false
 }
+
+/// RGN-3: байты сырого региона x86 для тестов хостов (CLI, MCP, GUI): две
+/// функции — в начале (`push ebp; mov ebp, esp; call +3; pop ebp; ret`) и
+/// та, которую она зовёт, по смещению [`REGION_CALLEE`]; дальше `int3` до
+/// 4 КиБ. Обнаружение от начала региона находит обе.
+#[must_use]
+pub fn region_code32() -> Vec<u8> {
+    let mut v = vec![0x55, 0x8B, 0xEC, 0xE8, 0x03, 0x00, 0x00, 0x00, 0x5D, 0xC3, 0xCC];
+    v.extend_from_slice(&[0x55, 0x8B, 0xEC, 0x5D, 0xC3]);
+    v.resize(0x1000, 0xCC);
+    v
+}
+
+/// Смещение второй функции [`region_code32`].
+pub const REGION_CALLEE: u64 = 0xB;

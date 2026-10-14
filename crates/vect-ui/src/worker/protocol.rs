@@ -466,6 +466,16 @@ pub enum Msg {
     OpenFailed {
         err: String,
     },
+    /// RGN-3: `path` — сырой регион без имени дампера и без ответа «база и
+    /// разрядность»: App спросит (или возьмёт ответ, запомненный для этих
+    /// байт) и повторит открытие (`project` — `None`) или добавление в
+    /// `project`. `why` — отказ `RGN0030` (агенту — как есть).
+    RegionAsk {
+        path: std::path::PathBuf,
+        project: Option<std::path::PathBuf>,
+        file_sha256: [u8; 32],
+        why: String,
+    },
     AddedImage {
         image: ImageTab,
         /// DUP-1: образец с тем же хешем уже был в проекте — `image` — его

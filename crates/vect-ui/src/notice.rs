@@ -54,6 +54,8 @@ pub(crate) enum Surface {
     Sessions,
     Debug,
     Heaps,
+    /// RGN-3: образец целиком (вкладка, а не её окно).
+    Sample,
 }
 
 impl Surface {
@@ -81,6 +83,7 @@ impl Surface {
             Self::Sessions => Key::SurfaceSessions,
             Self::Debug => Key::SurfaceDebug,
             Self::Heaps => Key::SurfaceHeaps,
+            Self::Sample => Key::SurfaceSample,
         }
     }
 }
@@ -157,6 +160,8 @@ pub(crate) enum NoticeAction {
     OpenHeapBlock { image_id: u64, addr: u64 },
     /// UI-6: копирование упёрлось в предел — вся таблица в файл.
     ExportAll(crate::export::Target),
+    /// RGN-3: вкладка — регион из папки дампа: открыть всю папку.
+    OpenDumpFolder { image_id: u64 },
 }
 
 impl NoticeAction {
@@ -165,6 +170,7 @@ impl NoticeAction {
         match self {
             Self::OpenHeapBlock { .. } => Key::WhereOpenHeaps,
             Self::ExportAll(_) => Key::ExportAll,
+            Self::OpenDumpFolder { .. } => Key::RegionOpenFolder,
         }
     }
 }

@@ -16,31 +16,9 @@ use crate::section_table::{
 };
 use crate::seeds::{self, SeedEntry};
 
-/// Почему открытие образа может не состояться.
-///
-/// Один вариант, а не десять: вызывающему нужно знать, что файл не разобран,
-/// а подробность живёт в тексте. Разбирать причину программно некому.
-#[derive(Debug, thiserror::Error)]
-pub enum ImageError {
-    #[error("not a usable PE image: {0}")]
-    NotAPe(String),
-    #[error("not a usable minidump: {0}")]
-    NotAMinidump(String),
-    /// Папка дампа регионов (RGN-1), которую не открыть: фраза с кодом
-    /// `RGN…` (`snapshot.rs`).
-    #[error("not a usable dump folder: {0}")]
-    NotASnapshot(String),
-    /// Открытие остановила проба [`Cancel`] (R8: вкладку закрыли, пул
-    /// остановлен) — не отказ образа: тот же файл без пробы откроется.
-    #[error("opening was cancelled")]
-    Cancelled,
-}
+mod error;
 
-impl From<Cancelled> for ImageError {
-    fn from(_: Cancelled) -> Self {
-        ImageError::Cancelled
-    }
-}
+pub use error::ImageError;
 
 /// Одна секция образа в адресах, а не в RVA.
 #[derive(Debug, Clone)]
@@ -300,6 +278,11 @@ impl Image {
     pub fn open_path_with(path: &Path, cancel: &Cancel) -> Result<Self, ImageError> {
         // RGN-1: папка дампа регионов — каталог или её манифест.
         if let Some(o) = crate::snapshot::open_path(path, cancel) {
+            let o = o?;
+            return Self::from_dump(o.dump, o.sections, o.modules, o.meta, o.diagnostics, cancel);
+        }
+        // RGN-3: сырой регион — по имени `region_…` или по ответу для пути.
+        if let Some(o) = crate::region::open(path) {
             let o = o?;
             return Self::from_dump(o.dump, o.sections, o.modules, o.meta, o.diagnostics, cancel);
         }
@@ -1068,7 +1051,20 @@ impl Image {
     /// Образ — папка дампа регионов (RGN-1), не minidump.
     #[must_use]
     pub fn is_snapshot(&self) -> bool {
-        matches!(&self.inner, Inner::Dump(d) if d.snapshot().is_some())
+        self.dump_meta.as_ref().is_some_and(|m| m.snapshot.is_some())
+    }
+
+    /// Образ — один файл сырого региона (RGN-3).
+    #[must_use]
+    pub fn is_region(&self) -> bool {
+        self.region().is_some()
+    }
+
+    /// Паспорт сырого региона (RGN-3): файл, база, разрядность, откуда
+    /// они; у прочих образов `None`.
+    #[must_use]
+    pub fn region(&self) -> Option<&crate::RegionInfo> {
+        self.dump_meta.as_ref()?.region.as_deref()
     }
 
     /// Слоты-указатели **в данных** образа по base relocations

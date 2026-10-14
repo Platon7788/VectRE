@@ -27,10 +27,10 @@ use crate::cancel::Cancel;
 use crate::minidump::{DumpImage, DumpMeta};
 use crate::pe::{ImageError, Module, Section};
 
-mod diag;
+pub(crate) mod diag;
 mod identity;
 mod manifest;
-mod memory;
+pub(crate) mod memory;
 mod plan;
 #[cfg(test)]
 mod tests;
@@ -185,5 +185,29 @@ pub(crate) fn open_path(path: &Path, cancel: &Cancel) -> Option<Result<Opened, I
             format!("{} has no {MANIFEST_NAME}", path.display()),
         )))),
         None => None,
+    }
+}
+
+/// Права по строке дампера (`RX`, `RW`, `WC`, …); неизвестная — `None`.
+pub(crate) fn permission_of(s: &str) -> Option<rdex::facts::Permission> {
+    plan::protection(s)
+}
+
+/// Разрядность процесса по манифестам папки `folder`: `process.bitness`
+/// главного, иначе `bitness` файла регионов. Нет манифеста или числа нет —
+/// `None` (заголовки модулей здесь не читаются).
+pub(crate) fn folder_bitness(folder: &Path) -> Option<u32> {
+    let main = folder.join(MANIFEST_NAME);
+    if !main.is_file() {
+        return None;
+    }
+    let dm: manifest::DumpManifest = manifest::read(&main).ok()?;
+    let declared = match dm.process.as_ref().and_then(|p| p.bitness) {
+        Some(b) => Some(b),
+        None => plan::regions_bitness(folder, &dm),
+    };
+    match declared {
+        Some(b @ (32 | 64)) => Some(b as u32),
+        _ => None,
     }
 }
