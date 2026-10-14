@@ -47,6 +47,13 @@ pub(crate) const FOLDER_HEAPS: &str = concat!(
     "heaps of a folder wait for rdex's process-snapshot door (request R37)"
 );
 
+/// Почему у одного файла сырого региона нет куч (RGN-3).
+pub(crate) const REGION_HEAPS: &str = "a single raw region is not a process and has no heaps: \
+     open the whole dump folder or a minidump for them";
+
+/// Почему у одного файла сырого региона нет набора модулей (RGN-3).
+pub(crate) const REGION_MODULE_SET: &str = "a single raw region has no modules";
+
 impl HeapWalk {
     /// Кучи обойдённого дампа; `None` — не дамп.
     #[must_use]
@@ -66,7 +73,10 @@ impl Image {
     /// (`vect_db::dump_heaps`).
     pub fn dump_heaps(&self, cancel: &Cancel) -> Result<HeapWalk, Cancelled> {
         let Inner::Dump(dump) = &self.inner else { return Ok(HeapWalk::NotADump) };
-        let Some(loader) = dump.loader() else { return Ok(HeapWalk::Unavailable(FOLDER_HEAPS)) };
+        let Some(loader) = dump.loader() else {
+            let why = if self.is_region() { REGION_HEAPS } else { FOLDER_HEAPS };
+            return Ok(HeapWalk::Unavailable(why));
+        };
         let heaps = walk_dump_heaps(loader, &cancel.heap_options())?;
         Ok(HeapWalk::Walked(Arc::new(heaps)))
     }

@@ -63,8 +63,13 @@ impl Image {
         let Inner::Dump(dump) = &self.inner else { return Ok(None) };
         let Some(loader) = dump.loader() else {
             // RGN-1: у папки дампа нет загрузчика минидампа — модули идут
-            // дверью по памяти.
-            return Ok(Some(Err(crate::heaps::FOLDER_MODULE_SET.to_owned())));
+            // дверью по памяти; RGN-3: у сырого региона модулей нет вовсе.
+            let why = if self.is_region() {
+                crate::heaps::REGION_MODULE_SET
+            } else {
+                crate::heaps::FOLDER_MODULE_SET
+            };
+            return Ok(Some(Err(why.to_owned())));
         };
         match loader.module_set_with(&cancel.read_options()) {
             Ok(set) => Ok(Some(Ok(set))),

@@ -145,8 +145,12 @@ impl Project {
     }
 
     /// Запись `images` из строки таблицы. RGN-3: ответ сырого региона
-    /// запоминается для пути в процессе (`vect_image::remember_region`) —
-    /// открытие образа записи по пути (вкладка, MCP, CLI) берёт его.
+    /// запоминается для пути в процессе, если своего у процесса ещё нет
+    /// (`vect_image::remember_region_if_absent`) — открытие образа записи по
+    /// пути (вкладка, MCP, CLI) берёт его. Процесс держит один ответ на
+    /// путь: тот же файл, открытый с другим ответом раньше, остаётся с ним
+    /// (хеш файла тогда не сойдётся с записью — предупреждение «файл
+    /// изменился»).
     fn record(
         &self,
         id: u64,
@@ -158,7 +162,7 @@ impl Project {
         let (kind, region) = ImageKind::parse(kind)?;
         let path = self.resolve(stored_path);
         if let Some(p) = region {
-            vect_image::remember_region(&path, p);
+            vect_image::remember_region_if_absent(&path, p);
         }
         Ok(ImageRecord { id, path, kind, pdb: pdb.map(|p| self.resolve(p)), sha256, region })
     }
@@ -419,7 +423,7 @@ fn hash_and_sniff(path: &Path) -> std::io::Result<Sniffed> {
 }
 
 /// sha256 байтов файла потоком и вид по магии.
-fn stream_hash(path: &Path) -> std::io::Result<([u8; 32], Option<ImageKind>)> {
+pub(crate) fn stream_hash(path: &Path) -> std::io::Result<([u8; 32], Option<ImageKind>)> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];

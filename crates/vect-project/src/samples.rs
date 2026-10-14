@@ -213,3 +213,13 @@ pub fn save_region_answer(
         let _ = std::fs::remove_file(&tmp);
     })
 }
+
+/// sha256 байтов файла потоком (буфер 1 МиБ) — ключ запомненного ответа
+/// сырого региона ([`load_region_answer`]), когда файл уже открыт с ответом
+/// и спросить нужно снова.
+///
+/// # Errors
+/// Ввод-вывод.
+pub fn file_sha256(path: &Path) -> std::io::Result<[u8; 32]> {
+    super::images::stream_hash(path).map(|(sha, _)| sha)
+}

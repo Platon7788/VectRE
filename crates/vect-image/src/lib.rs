@@ -143,7 +143,7 @@ pub use rdex::facts::PdbInfo;
 pub use region::{
     BitsFrom, RawRegion, RegionInfo, RegionName, RegionParams, RegionSpec, forget_region,
     parse_hex, parse_region_name, raw_region, region_answer, region_dump_folder, region_identity,
-    remember_region,
+    remember_region, remember_region_if_absent,
 };
 pub use relocs::PointerRelocations;
 pub use seeds::{SeedEntry, SeedKind};

@@ -170,6 +170,20 @@ pub fn remember_region(path: &Path, params: RegionParams) {
         .insert(key, params);
 }
 
+/// Запомнить ответ записи (проекта, хранилища), если для пути ответа ещё
+/// нет: явный ответ этого процесса (модалка, `--base`, аргументы MCP)
+/// запись не перебивает. `true` — запомнен.
+pub fn remember_region_if_absent(path: &Path, params: RegionParams) -> bool {
+    let key = answer_key(path);
+    let mut answers = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let map = answers.get_or_insert_default();
+    if map.contains_key(&key) {
+        return false;
+    }
+    map.insert(key, params);
+    true
+}
+
 /// Забыть ответ для `path`.
 pub fn forget_region(path: &Path) {
     let key = answer_key(path);
