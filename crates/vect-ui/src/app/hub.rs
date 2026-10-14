@@ -87,6 +87,14 @@ impl App {
         for project in self.project_modal.take_peek_wanted() {
             self.send_job(Job::PeekProjectImages { project });
         }
+        // SET-1: доля списков после жеста сплиттера — в `[layout]`, общим
+        // отложенным путём настроек.
+        if let Some(split) = self.project_modal.take_split()
+            && split != self.settings.layout.hub_split
+        {
+            self.settings.layout.hub_split = split;
+            self.save_settings();
+        }
         if out.action == Some(ModalAction::Primary) || accepted {
             req = HubRequest::Accept(self.project_modal.focus());
         } else if !open && !busy && self.project_modal.request_cancel() {

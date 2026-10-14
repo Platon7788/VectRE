@@ -36,6 +36,9 @@ egui-window.workspace = true
 egui-modal.workspace = true
 # Уведомления (`toast.rs`, ADOPT-1): очередь, группировка «×N», кнопки.
 egui-toast.workspace = true
+# SET-1: сплиттер между «Проекты» и «Свободные семплы» в хабе проектов —
+# отдельный `egui_docking::splitter` с темой моста kit `dock_theme`.
+egui-docking.workspace = true
 # Полоса вкладок образцов: drag-reorder, overflow-выпадашка, дифференцированный
 # статус (бейдж/точка) фонового автоанализа, `defer_close` — внешнее
 # подтверждение перед удалением (у нас `ConfirmKind::CloseTabDirty`).

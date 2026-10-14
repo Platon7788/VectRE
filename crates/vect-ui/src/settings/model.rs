@@ -94,11 +94,18 @@ pub struct LayoutSettings {
     pub left_width: u32,
     /// Сегменты block height inside the column (`segments_height`).
     pub segments_height: u32,
+    /// SET-1: share of the project hub's width given to the «Проекты» tree,
+    /// per mille of the width both lists share (`hub_split`); the rest is
+    /// «Свободные семплы». `0` — never dragged: the hub's default.
+    pub hub_split: u16,
 }
 
 /// Upper bound for a remembered panel size, px — a corrupt file never
 /// asks for a panel wider than any screen.
 pub const LAYOUT_MAX_PX: u32 = 16_384;
+
+/// Upper bound for a per-mille share (`[layout] hub_split`).
+pub const PER_MILLE: u16 = 1000;
 
 /// `[mcp]` — MCP: GUI-хост внутри этого процесса (стадия MG, спек MG §14)
 /// и описание отдельного `vectre-mcp` для сниппета запуска.
@@ -426,8 +433,14 @@ impl Settings {
         let px = |key: &str| {
             doc.get_int("layout", key).map_or(0, |n| n.clamp(0, i64::from(LAYOUT_MAX_PX)) as u32)
         };
-        let layout =
-            LayoutSettings { left_width: px("left_width"), segments_height: px("segments_height") };
+        let hub_split = doc
+            .get_int("layout", "hub_split")
+            .map_or(0, |n| n.clamp(0, i64::from(PER_MILLE)) as u16);
+        let layout = LayoutSettings {
+            left_width: px("left_width"),
+            segments_height: px("segments_height"),
+            hub_split,
+        };
         let port = |key: &str, default: u16| {
             doc.get_int("mcp", key).unwrap_or(i64::from(default)).clamp(1, 65535) as u16
         };
@@ -522,6 +535,7 @@ impl Settings {
             let l = self.layout;
             doc.set("layout", "left_width", Value::Int(i64::from(l.left_width)));
             doc.set("layout", "segments_height", Value::Int(i64::from(l.segments_height)));
+            doc.set("layout", "hub_split", Value::Int(i64::from(l.hub_split)));
         }
         if self.mcp != McpSettings::default() {
             let m = &self.mcp;
@@ -618,7 +632,7 @@ mod tests {
     #[test]
     fn document_roundtrip_including_panel_sizes() {
         let s = Settings {
-            layout: LayoutSettings { left_width: 512, segments_height: 230 },
+            layout: LayoutSettings { left_width: 512, segments_height: 230, hub_split: 640 },
             ..Default::default()
         };
         let back = Settings::from_document(&s.to_document());
@@ -626,6 +640,7 @@ mod tests {
         let text = crate::settings::format::serialize(&s.to_document());
         assert!(text.contains("[layout]"));
         assert!(text.contains("left_width = 512"));
+        assert!(text.contains("hub_split = 640"));
         let plain = crate::settings::format::serialize(&Settings::default().to_document());
         assert!(!plain.contains("[layout]"));
     }
@@ -783,9 +798,11 @@ mod tests {
 
     #[test]
     fn panel_sizes_out_of_range_are_clamped() {
-        let text = "[layout]\nleft_width = -5\nsegments_height = 999999999\n";
+        let text = "[layout]\nleft_width = -5\nsegments_height = 999999999\nhub_split = 4000\n";
         let s = Settings::from_document(&crate::settings::format::parse(text).unwrap());
-        assert_eq!(s.layout, LayoutSettings { left_width: 0, segments_height: LAYOUT_MAX_PX });
+        let clamped =
+            LayoutSettings { left_width: 0, segments_height: LAYOUT_MAX_PX, hub_split: PER_MILLE };
+        assert_eq!(s.layout, clamped);
     }
 
     #[test]

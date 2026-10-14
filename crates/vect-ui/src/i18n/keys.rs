@@ -57,8 +57,8 @@ macro_rules! main_keys {
     ),
     SettingsMemoryCeiling => ("Потолок памяти процесса, ГиБ", "Process memory ceiling, GiB"),
     SettingsMemoryHint => (
-        "Сторож памяти останавливает тяжёлое задание (автоанализ, прогрев, декомпиляцию), когда процесс подходит к потолку, и говорит почему — VectRE не падает. Job Object Windows не даёт процессу выйти за потолок, что бы ни случилось. По умолчанию — меньшее из 60 % памяти машины и «память − 4 ГиБ» ({ram} ГиБ на этой машине); допустимо от 2 ГиБ до 90 % памяти. Потолок выше умолчания — на вашей ответственности: системе и другим программам может не хватить памяти.",
-        "The memory governor stops a heavy job (autoanalysis, warm-up, decompile) when the process nears the ceiling and says why — VectRE does not crash. A Windows Job Object keeps the process under the ceiling whatever happens. The default is the smaller of 60 % of the machine's memory and «memory − 4 GiB» ({ram} GiB on this machine); 2 GiB to 90 % of memory is allowed. A ceiling above the default is your responsibility: the system and other programs may run short of memory.",
+        "У потолка тяжёлое задание (автоанализ, прогрев, декомпиляция) останавливается и говорит почему — VectRE не падает; выше потолка процесс не пускает Job Object Windows. По умолчанию — меньшее из 60 % памяти машины и «память − 4 ГиБ»; допустимо от 2 ГиБ до 90 % памяти. Выше умолчания системе и другим программам может не хватить памяти.",
+        "Near the ceiling a heavy job (autoanalysis, warm-up, decompile) stops and says why — VectRE does not crash; a Windows Job Object keeps the process under it. The default is the smaller of 60 % of the machine's memory and «memory − 4 GiB»; 2 GiB to 90 % of memory is allowed. Above the default the system and other programs may run short of memory.",
     ),
     RegionExcludedToast => (
         "Область {region} исключена из межпроцедурного анализа: {evidence}. Почему и как вернуть — Диагностики → Области кода.",
@@ -129,21 +129,21 @@ macro_rules! main_keys {
     SectionsEmpty => ("Нет сегментов", "No segments"),
     SettingsAutosave => ("Автосохранение", "Autosave"),
     SettingsAutosaveDiscover =>
-        ("Индекс функций после discovery", "Function index after discovery"),
+        ("Индекс функций — после поиска функций", "Function index — after function discovery"),
     SettingsAutosaveDiscoverHint => (
-        "Писать список функций в `.vectre`, когда worker закончил поиск.",
-        "Write the function list into `.vectre` when discovery finishes.",
+        "Записать список функций в .vectre, как только поиск функций закончен.",
+        "Write the function list into the .vectre as soon as function discovery finishes.",
     ),
     SettingsAutosaveAutoanalyze =>
-        ("Индекс функций после автоанализа", "Function index after autoanalyze"),
+        ("Индекс функций — после автоанализа", "Function index — after autoanalysis"),
     SettingsAutosaveAutoanalyzeHint => (
-        "Повторить запись индекса, когда очередь light-snapshot опустела.",
-        "Write the function index again when the light-snapshot queue drains.",
+        "Записать индекс ещё раз, когда автоанализ закончен.",
+        "Write the index again when autoanalysis finishes.",
     ),
-    SettingsAutosaveLogs => ("Автоматически сохранять логи", "Automatically save logs"),
+    SettingsAutosaveLogs => ("Журнал консоли — в файл", "Console log — to a file"),
     SettingsAutosaveLogsHint => (
-        "Писать кольцо консоли в программа/logs/ДД_ММ_ГГГГ_ЧЧ_ММ_СС.log",
-        "Write the console ring to program/logs/DD_MM_YYYY_HH_MM_SS.log",
+        "<каталог приложения>\\logs\\ДД_ММ_ГГГГ_ЧЧ_ММ_СС.log",
+        "<app directory>\\logs\\DD_MM_YYYY_HH_MM_SS.log",
     ),
     SearchHint => ("поиск", "search"),
     ColAddr => ("АДРЕС", "ADDR"),
@@ -184,12 +184,10 @@ macro_rules! main_keys {
         ("Пусто — Documents/VectRE/Projects", "Empty — Documents/VectRE/Projects"),
     SettingsArtifactsDirHint =>
         (
-            "Пусто — <каталог приложения>\\scratch. Общий с vectre-mcp и vectre \
-             (locations.txt в каталоге приложения); сохранённый анализ образцов без \
-             проекта — в samples\\ под ним",
-            "Empty — <app directory>\\scratch. Shared with vectre-mcp and vectre \
-             (locations.txt in the app directory); saved analysis of samples without \
-             a project lives in samples\\ under it",
+            "Пусто — <каталог приложения>\\scratch. Общий с vectre-mcp и vectre; \
+             анализ образцов без проекта — в samples\\ под ним.",
+            "Empty — <app directory>\\scratch. Shared with vectre-mcp and vectre; \
+             the analysis of samples without a project lives in samples\\ under it.",
         ),
     ProjectTitle => ("Проект", "Project"),
     ProjectRecent => ("Недавние", "Recent"),
@@ -247,6 +245,7 @@ macro_rules! main_keys {
         ".mcp.json reads the token from the VECTRE_GUI_TOKEN environment variable, so it never lands in a repository.",
     ),
     SettingsMcpRestart => ("Перезапустить", "Restart"),
+    SettingsMcpStatus => ("Состояние:", "State:"),
     McpStatusOff => ("выключен", "off"),
     McpStatusStarting => ("запускается…", "starting…"),
     McpStatusRunning => ("слушает {addr}", "listening on {addr}"),
@@ -316,6 +315,7 @@ macro_rules! main_keys {
     SettingsMcpKeys => ("Ключи агентов", "Agent keys"),
     SettingsMcpKeyRemove => ("Удалить", "Remove"),
     SettingsMcpNoKeys => ("Ключей нет.", "No keys."),
+    SettingsMcpKeyLastUsed => ("последний вызов: {when}", "last used: {when}"),
     SettingsMcpCheck => ("Проверить подключение", "Check the connection"),
     SettingsMcpNoBridge => (
         "vectre-mcp не найден рядом с vect-ui — команда HTTP с ключом.",
@@ -398,6 +398,7 @@ macro_rules! main_keys {
     HubColState => ("Состояние", "State"),
     HubColDir => ("Каталог", "Folder"),
     HubColumns => ("Колонки", "Columns"),
+    HubSplitter => ("Граница списков проекта", "Project lists divider"),
     HubNewProject => ("Новый проект (Ctrl+N)", "New project (Ctrl+N)"),
     HubOpenExisting => ("Добавить существующий проект… (Ctrl+O)", "Add existing project… (Ctrl+O)"),
     HubAddToProjectTip => ("Добавить семплы в проект… (Ins)", "Add samples to project… (Ins)"),

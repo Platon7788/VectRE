@@ -21,7 +21,7 @@ use super::panes::{
 use super::rows::{BuildCtx, Palette, WorkState};
 use super::{
     DLG_ADD_FREE, DLG_ADD_TO_PROJECT, DLG_OPEN, FILTER_PEEKS, HubEnv, HubRequest, LIST_H, Pane,
-    ProjectModalState, SamplesPeek, Status, dnd, model, rows,
+    ProjectModalState, SamplesPeek, Status, dnd, model, rows, split,
 };
 use crate::i18n::{Key, Locale};
 use crate::view::{LoadState, ViewState};
@@ -70,10 +70,19 @@ pub(crate) fn show(
     });
     ui.add_space(6.0);
 
+    // SET-1: ширины списков — от сплиттера между ними (до самих списков:
+    // отпускание применяется в этом же кадре).
     let full = ui.available_width();
-    let gap = 12.0;
-    let left_w = ((full - gap) * 0.58).floor();
-    let right_w = full - gap - left_w;
+    let gap = split::GAP;
+    let top = ui.cursor().min;
+    let (left_w, right_w) = split::show(
+        ui,
+        &mut state.split,
+        env.settings.layout.hub_split,
+        top,
+        full,
+        locale.t(Key::HubSplitter),
+    );
     let mut tree_rect = Rect::NOTHING;
     let mut free_rect = Rect::NOTHING;
     let mut tree_ev = None;
@@ -166,6 +175,7 @@ pub(crate) fn show(
             },
         );
     });
+    state.split.set_block_height(tree_rect.bottom().max(free_rect.bottom()) - top.y);
 
     let tree_ev = tree_ev.unwrap_or_default();
     let free_ev = free_ev.unwrap_or_default();

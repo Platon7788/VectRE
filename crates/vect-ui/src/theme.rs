@@ -72,7 +72,11 @@ impl UiTheme {
 /// - вкладки: мост под нашу конфигурацию ленты (`tab_theme_for`, пресет
 ///   `compact()` с цветной заливкой): без шва, заливка — `accent_fill`,
 ///   затемнённый до 4.5:1 с чернилами, точка «не сохранено» — `cta_ink`,
-///   поднятый до 3:1 на всех заливках (чек-лист 22.2).
+///   поднятый до 3:1 на всех заливках (чек-лист 22.2);
+/// - модалки (SET-1): заголовок «как у окна» (`ModalHeader::Window`) —
+///   полоса 26 px на подложке `well`, как у `egui-window`. Все модалки
+///   программы (хаб, решения, вопросы, подтверждения) берут тему отсюда
+///   ([`modal_theme`]) и выглядят как инструментальные окна.
 #[must_use]
 fn widget_themes(p: &ThemePalette, t: &Tokens) -> WidgetThemes {
     let mut w = WidgetThemes::from_palette(p);
@@ -85,6 +89,7 @@ fn widget_themes(p: &ThemePalette, t: &Tokens) -> WidgetThemes {
     w.graph.text = t.ink.to_color32();
     w.graph.text_dim = t.ink_dim.to_color32();
     w.tabs = egui_theme_kit::widgets::tab_theme_for(p, &crate::sample_tabs::strip_config());
+    w.modal.header = egui_modal::ModalHeader::Window;
     w
 }
 
@@ -288,6 +293,15 @@ pub fn modal_theme() -> &'static egui_modal::ModalTheme {
 #[must_use]
 pub fn window_theme() -> &'static egui_window::WindowTheme {
     &current().widgets.window
+}
+
+/// Тема `egui-docking` — у нас только для отдельного сплиттера
+/// (`egui_docking::splitter`, SET-1: хаб проектов): цвета линии — мост kit
+/// `splitter_colors`, те же, что у сплиттеров основных панелей
+/// ([`splitter`]).
+#[must_use]
+pub fn dock_theme() -> &'static egui_docking::DockTheme {
+    &current().widgets.dock
 }
 
 /// Тема панели профайлера `egui-prof`.

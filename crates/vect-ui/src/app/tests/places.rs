@@ -27,7 +27,8 @@ fn settings_projects_tab_shows_where_files_live() {
     let not_yet = format!("— {}", loc.t(Key::SettingsNotCreatedYet));
     assert!(texts.contains(&not_yet), "the samples dir does not exist yet: {texts:?}");
     let open = loc.t(Key::SettingsOpenFolder);
-    assert_eq!(texts.iter().filter(|p| *p == open).count(), 3, "Open per row: {texts:?}");
+    // SET-1: «Открыть» у двух полей каталогов и у двух строк «Где лежат файлы».
+    assert_eq!(texts.iter().filter(|p| *p == open).count(), 4, "Open per row: {texts:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -13,10 +13,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use egui::{FontId, RichText, TextEdit, Ui};
+use egui::{RichText, TextEdit, Ui};
 use vect_theme::Tokens;
 
 use super::McpPanel;
+use super::style::{FIELD_GAP, field_label, hint, mono, warning};
 use crate::i18n::Key;
 use crate::settings::model::Settings;
 
@@ -61,23 +62,14 @@ pub(crate) fn http_command(port: u16, secret: &str) -> String {
     )
 }
 
-/// Раздел (см. модуль).
+/// Раздел (см. модуль); заголовок рисует вкладка.
 pub(crate) fn show_connect(ui: &mut Ui, tokens: &Tokens, settings: &Settings, mcp: &mut McpPanel) {
     let loc = settings.application.language;
     let st = &mut mcp.connect;
-    ui.label(
-        RichText::new(loc.t(Key::SettingsMcpConnectTitle))
-            .font(FontId::proportional(13.0))
-            .color(tokens.ink_dim.to_color32()),
-    );
-    ui.label(
-        RichText::new(loc.t(Key::SettingsMcpConnectHint))
-            .font(FontId::proportional(11.0))
-            .color(tokens.muted.to_color32()),
-    );
-    ui.add_space(6.0);
+    hint(ui, tokens, loc.t(Key::SettingsMcpConnectHint));
+    ui.add_space(FIELD_GAP);
     ui.horizontal(|ui| {
-        ui.label(loc.t(Key::SettingsMcpAgentName));
+        field_label(ui, tokens, loc.t(Key::SettingsMcpAgentName));
         ui.add(
             TextEdit::singleline(&mut st.agent_name).desired_width(180.0).hint_text("claude-revr"),
         );
@@ -87,22 +79,14 @@ pub(crate) fn show_connect(ui: &mut Ui, tokens: &Tokens, settings: &Settings, mc
     match bridge_exe() {
         Some(exe) => {
             let cmd = stdio_command(&exe, &agent);
-            ui.label(
-                RichText::new(&cmd).font(FontId::monospace(11.0)).color(tokens.ink.to_color32()),
-            );
+            mono(ui, tokens, &cmd);
             if ui.button(loc.t(Key::SettingsMcpCopyStdio)).clicked() {
                 ui.ctx().copy_text(cmd);
             }
         }
-        None => {
-            ui.label(
-                RichText::new(loc.t(Key::SettingsMcpNoBridge))
-                    .font(FontId::proportional(11.0))
-                    .color(tokens.warn.to_color32()),
-            );
-        }
+        None => warning(ui, tokens, loc.t(Key::SettingsMcpNoBridge)),
     }
-    ui.add_space(6.0);
+    ui.add_space(FIELD_GAP);
     if let Some(path) = &mcp.credentials {
         let keys = vect_mcp::credentials::Credentials::load(path);
         if ui.button(loc.t(Key::SettingsMcpCreateKeyButton)).clicked() {
@@ -123,26 +107,24 @@ pub(crate) fn show_connect(ui: &mut Ui, tokens: &Tokens, settings: &Settings, mc
                 RichText::new(loc.t(Key::SettingsMcpKeyShown).replace("{name}", name))
                     .color(tokens.ok.to_color32()),
             );
-            ui.add(
-                egui::Label::new(RichText::new(cmd).font(FontId::monospace(11.0))).selectable(true),
-            );
+            mono(ui, tokens, cmd);
         }
         if let Some(err) = &st.error {
             ui.label(RichText::new(err).color(tokens.danger.to_color32()));
         }
-        ui.add_space(4.0);
-        ui.label(RichText::new(loc.t(Key::SettingsMcpKeys)).color(tokens.ink_dim.to_color32()));
+        ui.add_space(FIELD_GAP);
+        field_label(ui, tokens, loc.t(Key::SettingsMcpKeys));
         let list = keys.list();
         if list.is_empty() {
-            ui.label(RichText::new(loc.t(Key::SettingsMcpNoKeys)).color(tokens.muted.to_color32()));
+            hint(ui, tokens, loc.t(Key::SettingsMcpNoKeys));
         }
         for k in list {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&k.name).monospace());
                 let used = k.last_used.map_or_else(|| "—".to_owned(), |t| t.to_string());
                 ui.label(
-                    RichText::new(format!("last used {used}"))
-                        .size(11.0)
+                    RichText::new(loc.t(Key::SettingsMcpKeyLastUsed).replace("{when}", &used))
+                        .size(12.0)
                         .color(tokens.muted.to_color32()),
                 );
                 if ui.small_button(loc.t(Key::SettingsMcpKeyRemove)).clicked() {
@@ -154,7 +136,7 @@ pub(crate) fn show_connect(ui: &mut Ui, tokens: &Tokens, settings: &Settings, mc
             });
         }
     }
-    ui.add_space(6.0);
+    ui.add_space(FIELD_GAP);
     if ui.button(loc.t(Key::SettingsMcpCheck)).clicked() {
         let slot = Arc::clone(&st.check);
         *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some("…".to_owned());
@@ -175,9 +157,7 @@ pub(crate) fn show_connect(ui: &mut Ui, tokens: &Tokens, settings: &Settings, mc
         }
     }
     if let Some(text) = st.check.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-        ui.add(
-            egui::Label::new(RichText::new(text).font(FontId::monospace(11.0))).selectable(true),
-        );
+        mono(ui, tokens, text);
     }
 }
 

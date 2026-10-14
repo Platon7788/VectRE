@@ -26,6 +26,7 @@ mod rgn;
 mod rgn3;
 mod sample_tabs;
 mod search;
+mod set1;
 mod tool_windows;
 mod uifix;
 mod window_frames;

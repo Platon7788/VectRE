@@ -32,6 +32,14 @@ mod panes;
 mod probe;
 mod registry;
 mod rows;
+mod split;
+
+/// Сплиттер хаба для тестов: доля по умолчанию, ‰.
+#[cfg(test)]
+pub(crate) use split::DEFAULT as SPLIT_DEFAULT;
+/// Сплиттер хаба для тестов и снимков: его id.
+#[cfg(any(test, feature = "test-harness"))]
+pub(crate) use split::id as split_id;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -60,7 +68,7 @@ use crate::view::{ImageTab, ViewState};
 use model::path_key;
 
 /// Ширина карточки хаба.
-pub(crate) const WIDTH: f32 = 1040.0;
+pub(crate) const WIDTH: f32 = 1200.0;
 /// Высота дерева и таблицы. Отведена заранее, а не взята из
 /// `available_height`: в карточке `egui-modal` (авто-высота, якорь по
 /// центру) та зависит от прошлого кадра, и список, заполняющий её, растил
@@ -211,6 +219,8 @@ pub struct ProjectModalState {
     fresh: bool,
     /// Откуда открывать диалог выбора семплов.
     samples_dir: PathBuf,
+    /// SET-1: сплиттер между списками ([`split`]).
+    split: split::SplitState,
 }
 
 impl Default for ProjectModalState {
@@ -266,6 +276,7 @@ impl ProjectModalState {
             os_drops: Vec::new(),
             fresh: true,
             samples_dir: PathBuf::new(),
+            split: split::SplitState::default(),
         }
     }
 
@@ -307,6 +318,19 @@ impl ProjectModalState {
         if !self.peeks.contains_key(path) && !self.peek_wanted.iter().any(|p| p == path) {
             self.peek_wanted.push(path.to_path_buf());
         }
+    }
+
+    /// SET-1: доля дерева после законченного жеста сплиттера (‰, `0` —
+    /// умолчание) — App пишет её в `[layout] hub_split`. Один раз.
+    pub fn take_split(&mut self) -> Option<u16> {
+        self.split.take_committed()
+    }
+
+    /// Снимки (SET-1): забыть долю сеанса — хаб снова возьмёт её из
+    /// настроек.
+    #[cfg(feature = "test-harness")]
+    pub(crate) fn forget_split(&mut self) {
+        self.split = split::SplitState::default();
     }
 
     /// Число отложенных правок.

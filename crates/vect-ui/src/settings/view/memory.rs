@@ -2,10 +2,11 @@
 //! памяти машины) или своё число ГиБ в допустимых пределах; применяется
 //! сразу (сторож и Job Object, `App::sync_memory_ceiling`).
 
-use egui::{FontId, RichText, Ui};
+use egui::Ui;
 use vect_perf::governor::{Ceiling, GIB, physical_ram};
 use vect_theme::Tokens;
 
+use super::style::{heading, hint};
 use crate::i18n::Key;
 use crate::settings::model::Settings;
 
@@ -16,13 +17,7 @@ pub(super) fn show_memory_setting(ui: &mut Ui, tokens: &Tokens, settings: &mut S
     let default_gib = Ceiling::default_for(ram).hard / GIB;
     let (lo, hi) = Ceiling::range(ram);
     let before = settings.application.memory_ceiling_gib;
-    ui.add_space(16.0);
-    ui.label(
-        RichText::new(loc.t(Key::SettingsMemory))
-            .font(FontId::proportional(13.0))
-            .color(tokens.ink_dim.to_color32()),
-    );
-    ui.add_space(6.0);
+    heading(ui, tokens, loc.t(Key::SettingsMemory), false);
     let mut auto = before == 0;
     let auto_text = loc.t(Key::SettingsMemoryAuto).replace("{gib}", &default_gib.to_string());
     if ui.checkbox(&mut auto, auto_text).changed() {
@@ -30,17 +25,13 @@ pub(super) fn show_memory_setting(ui: &mut Ui, tokens: &Tokens, settings: &mut S
             if auto { 0 } else { u32::try_from(default_gib).unwrap_or(u32::MAX) };
     }
     if settings.application.memory_ceiling_gib != 0 {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(loc.t(Key::SettingsMemoryCeiling));
             let range = u32::try_from(lo / GIB).unwrap_or(2)..=u32::try_from(hi / GIB).unwrap_or(2);
             ui.add(egui::DragValue::new(&mut settings.application.memory_ceiling_gib).range(range));
         });
     }
-    ui.label(
-        RichText::new(loc.t(Key::SettingsMemoryHint).replace("{ram}", &default_gib.to_string()))
-            .font(FontId::proportional(12.0))
-            .color(tokens.muted.to_color32()),
-    );
+    hint(ui, tokens, loc.t(Key::SettingsMemoryHint));
     settings.application.memory_ceiling_gib != before
 }
 

@@ -33,6 +33,14 @@ fn modal_and_window_themes_are_the_night_rider_bridges() {
     assert_eq!(m.primary, kit.primary);
     assert_eq!(m.card_fill, ground());
     assert_eq!(m.title_color, ink());
+    // SET-1: компактный заголовок «как у окна» на той же подложке `well`,
+    // что заголовок инструментальных окон.
+    assert_eq!(m.header, egui_modal::ModalHeader::Window);
+    assert_eq!(m.title_bg, chrome_bg());
+    // Сплиттер хаба (`egui_docking::splitter`) красится как сплиттеры
+    // основных панелей.
+    let d = dock_theme();
+    assert_eq!([d.splitter, d.splitter_hover, d.splitter_active], splitter());
     let w = window_theme();
     assert_eq!(w.body_bg, Some(surface()));
     assert_eq!(w.title_bg, Some(chrome_bg()));
