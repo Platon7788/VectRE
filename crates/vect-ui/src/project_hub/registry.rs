@@ -224,10 +224,11 @@ impl FreeRegistry {
         // сохранено): читать нечего, а замок рядом с файлом не создать —
         // «Обновить» хаба показывал «os error 3». Запись каталог создаёт.
         let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-        if write && !self.pending.is_empty() {
-            if let Some(dir) = dir {
-                std::fs::create_dir_all(dir)?;
-            }
+        if write
+            && !self.pending.is_empty()
+            && let Some(dir) = dir
+        {
+            std::fs::create_dir_all(dir)?;
         }
         let _lock = if dir.is_none_or(Path::exists) { Some(lock_registry(&path)?) } else { None };
         let mut merged = match read_entries(&path) {
