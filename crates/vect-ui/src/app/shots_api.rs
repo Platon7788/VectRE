@@ -334,4 +334,17 @@ impl App {
         t.cfg_graph.camera_mut().center_on(top, size, Some(1.0), false, 0.0);
         true
     }
+
+    /// SET-1: открыть хаб «Проект» со сплиттером в умолчании (доля в
+    /// настройках и в хабе забыта — сцена не зависит от прошлых).
+    pub(crate) fn shots_open_hub(&mut self) {
+        self.settings.layout.hub_split = 0;
+        self.project_modal.forget_split();
+        self.project_open = true;
+    }
+
+    /// SET-1: доля дерева хаба в настройках (`[layout] hub_split`).
+    pub(crate) fn shots_hub_split(&self) -> u16 {
+        self.settings.layout.hub_split
+    }
 }

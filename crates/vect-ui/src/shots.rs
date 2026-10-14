@@ -20,6 +20,7 @@ mod dup;
 mod gpu;
 mod mp;
 mod rgn;
+mod set1;
 mod ui4;
 mod ui5;
 mod ui6;
@@ -93,6 +94,7 @@ fn all_scenes() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
         .chain(dup::SCENES)
         .chain(mp::SCENES)
         .chain(rgn::SCENES)
+        .chain(set1::SCENES)
         .chain(std::iter::once(last))
 }
 
@@ -122,7 +124,10 @@ pub fn run(corpus: &Path, out: &Path, only: &[String]) -> Result<(Vec<PathBuf>, 
             // Модалку сцены просят только сцены вопроса (DUP-1, MP-2); у прочих
             // открытая — утечка состояния.
             if let Some(modal) = stage.app.shots_open_modal().filter(|_| {
-                !dup::wants_modal(name) && !mp::wants_modal(name) && !rgn::wants_modal(name)
+                !dup::wants_modal(name)
+                    && !mp::wants_modal(name)
+                    && !rgn::wants_modal(name)
+                    && !set1::wants_modal(name)
             }) {
                 bail!("scene {name:?}: the {modal} modal is open");
             }
@@ -451,6 +456,7 @@ impl Stage {
                 .or_else(|| self.scene_dup(other))
                 .or_else(|| self.scene_mp(other))
                 .or_else(|| self.scene_rgn(other))
+                .or_else(|| self.scene_set1(other))
             {
                 Some(done) => done,
                 None => bail!("unknown scene {other:?}"),
