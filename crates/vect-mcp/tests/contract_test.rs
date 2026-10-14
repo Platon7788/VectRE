@@ -156,7 +156,7 @@ fn payload(tool: &str) -> Payload {
         "string_xrefs" => Fields(&["addr", "refs"]),
         "classes" => Fields(&["module", "items", "total", "coverage", "abi_seen"]),
         "class" => Fields(&["module", "class", "slots", "proof", "derived"]),
-        "vtables" => Fields(&["module", "items", "total"]),
+        "vtables" => Fields(&["module", "items", "total", "diagnostics"]),
         "virtual_call" => Fields(&["addr", "slot", "completeness", "reasons", "candidates"]),
         "gui_open" => Fields(&["image", "path", "tab", "in_project"]),
         "close_request" | "close_status" => Fields(&["ticket", "decision", "path", "origin"]),

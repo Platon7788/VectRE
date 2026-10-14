@@ -258,7 +258,9 @@ pub struct VtableOut {
     /// Символы `??_7…`.
     pub symbols: Vec<String>,
     pub slots: usize,
-    /// Почему кончились слоты (rdex).
+    /// Почему кончились слоты (rdex, вариант `VTableEnd` в snake_case);
+    /// `not_read` — следующее слово на странице, которой нет в памяти
+    /// дампа: таблица — префикс (F22).
     pub ended_by: String,
     pub section: String,
 }
@@ -270,6 +272,11 @@ pub struct VtablesOut {
     pub items: Vec<VtableOut>,
     pub total: usize,
     pub next_cursor: Option<String>,
+    /// Что rdex сказал о восстановлении типов модуля (F22), строки
+    /// `<где>: <код>: <фраза>`: записи кроме `Note` (`PE0046` — страница не
+    /// в памяти, vtable там кончилась с `ended_by: not_read`; факт образа не
+    /// прочитан) и отказ целиком. Пусто — сказать нечего.
+    pub diagnostics: Vec<String>,
 }
 
 /// `virtual_call(image, addr)`.
