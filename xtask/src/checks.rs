@@ -214,6 +214,21 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // RGN-3: один файл сырого региона кода владельца (AdenLand, 48 МБ RX) —
+    // открытие, функции от начала региона, время, прочитанное окнами.
+    step(
+        "region_measure",
+        &[
+            "test",
+            "--workspace",
+            "--release",
+            "--test",
+            "region_measure",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // PR-6: цена профайлера в CPU на пути UI — потоки пула и процесс,
     // off / зоны / учёт памяти, каждый прогон отдельным процессом
     // (`vect-ui/src/app/cpu_cost.rs`, `docs/profiling.md`).

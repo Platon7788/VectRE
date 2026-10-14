@@ -160,7 +160,8 @@ impl Code {
             }
             Code::FileLayout => "module written in file layout, not memory layout; skipped",
             Code::RegionNeedsParams => {
-                "a raw memory region needs a base and a bitness: the file name is not                  region_<BASE16>_<SIZE8>_<PROT>.bin and no answer was given"
+                "a raw memory region needs a base and a bitness: the file name is not \
+                 region_<BASE16>_<SIZE8>_<PROT>.bin and no answer was given"
             }
             Code::RegionEmpty => "the region file is empty",
             Code::RegionOutOfSpace => "base + length runs past the address space of the bitness",
@@ -169,10 +170,12 @@ impl Code {
                 "file length differs from the size in its name; bytes past the region are not mapped"
             }
             Code::RegionBitsAssumed => {
-                "bitness is not in the file name and no dump manifest lies next to it:                  32 assumed (give --bits 64 / bits: 64 if the process was 64-bit)"
+                "bitness is not in the file name and no dump manifest lies next to it: 32 assumed \
+                 (give --bits 64 / bits: 64 if the process was 64-bit)"
             }
             Code::RegionInFolder => {
-                "the region lies in a dump folder: open the folder for the whole process                  (modules, imports, other regions)"
+                "the region lies in a dump folder: open the folder for the whole process \
+                 (modules, imports, other regions)"
             }
             Code::RegionBaseDiffers => {
                 "the base given differs from the base in the file name; the given base wins"
