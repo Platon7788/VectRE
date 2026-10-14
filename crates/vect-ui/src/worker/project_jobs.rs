@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -301,12 +301,50 @@ fn open_project_msg(session: &mut Session, path: &Path) -> Result<Msg, String> {
     Ok(Msg::OpenedProject { path: path.to_path_buf(), images, overlay, comments, user_functions })
 }
 
-pub(super) fn open_scratch(path: &Path) -> Result<ImageTab, String> {
+/// Почему файл не открылся (не добавился): сырому региону нужен ответ «база
+/// и разрядность» (RGN-3) — App спросит или возьмёт запомненный — или
+/// обычная ошибка.
+pub(super) enum OpenRefusal {
+    NeedsRegion { why: String, file_sha256: [u8; 32] },
+    Failed(String),
+}
+
+impl From<String> for OpenRefusal {
+    fn from(err: String) -> Self {
+        Self::Failed(err)
+    }
+}
+
+impl From<vect_project::Error> for OpenRefusal {
+    fn from(err: vect_project::Error) -> Self {
+        match err {
+            vect_project::Error::RegionNeedsParams { why, file_sha256 } => {
+                Self::NeedsRegion { why, file_sha256 }
+            }
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+
+impl OpenRefusal {
+    /// Ответ App: вопрос о регионе (что повторить — открытие `path` или
+    /// добавление в `project`) или `OpenFailed`.
+    pub(super) fn into_msg(self, path: PathBuf, project: Option<PathBuf>) -> Msg {
+        match self {
+            Self::NeedsRegion { why, file_sha256 } => {
+                Msg::RegionAsk { path, project, file_sha256, why }
+            }
+            Self::Failed(err) => Msg::OpenFailed { err },
+        }
+    }
+}
+
+pub(super) fn open_scratch(path: &Path) -> Result<ImageTab, OpenRefusal> {
     // RGN-1: манифест папки дампа открывает саму папку — вкладка одна.
     let folder = vect_image::snapshot_folder(path);
     let path = folder.as_deref().unwrap_or(path);
     // Хеш потоком: многогигабайтный дамп ради id вкладки в память не читается.
-    let prepared = vect_project::prepare_image(path, None).map_err(|e| e.to_string())?;
+    let prepared = vect_project::prepare_image(path, None)?;
     let digest = prepared.sha256();
     // Id по содержимому: тот же файл — та же вкладка, другой — своя.
     Ok(ImageTab::from_path_with_hash(scratch_image_id(&digest), path, prepared.kind(), digest))
@@ -349,12 +387,24 @@ pub(super) fn add_image_to_project(
     io: &ProjectSink,
     project_path: &Path,
     image_path: &Path,
-) -> Result<(ImageTab, bool), String> {
-    let prepared = vect_project::prepare_image(image_path, None).map_err(|e| e.to_string())?;
+) -> Result<(ImageTab, bool), OpenRefusal> {
+    let prepared = vect_project::prepare_image(image_path, None)?;
     let (id, existed, records) = io.write(project_path, move |project| {
         let records = project.images()?;
         if let Some(r) = records.iter().find(|r| r.sha256 == prepared.sha256()) {
             return Ok((r.id, true, records));
+        }
+        // RGN-3: процесс держит один ответ на путь — тот же файл региона с
+        // другим ответом в одном проекте переоткрывался бы чужим ответом.
+        if let Some(r) = records.iter().find(|r| {
+            r.region.is_some() && r.region != prepared.region() && r.path == prepared.path()
+        }) {
+            let now = r.region.map(|p| p.to_text()).unwrap_or_default();
+            return Err(vect_project::Error::NotAnImage(format!(
+                "{}: the project already holds this region file as {now} (#{}); remove it first",
+                prepared.path().display(),
+                r.id
+            )));
         }
         let id = project.add_prepared(&prepared)?;
         Ok((id, false, project.images()?))

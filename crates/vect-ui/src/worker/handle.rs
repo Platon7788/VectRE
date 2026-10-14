@@ -45,7 +45,7 @@ pub(super) fn handle_job(
             );
             match open_scratch(&path) {
                 Ok(image) => Msg::OpenedScratch { image },
-                Err(err) => Msg::OpenFailed { err },
+                Err(refusal) => refusal.into_msg(path, None),
             }
         }
         Job::AddImage { project: project_path, path } => {
@@ -59,7 +59,7 @@ pub(super) fn handle_job(
             );
             match add_image_to_project(project, &project_path, &path) {
                 Ok((image, existed)) => Msg::AddedImage { image, existed },
-                Err(err) => Msg::OpenFailed { err },
+                Err(refusal) => refusal.into_msg(path, Some(project_path)),
             }
         }
         Job::RemoveImage { .. }

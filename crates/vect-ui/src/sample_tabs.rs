@@ -182,6 +182,9 @@ pub enum SampleTabEvent {
     CloseMany(Vec<u64>),
     /// Меню: «Копировать путь» файла вкладки.
     CopyPath(u64),
+    /// RGN-3: меню вкладки сырого региона без проекта: «База и
+    /// разрядность…» — спросить снова.
+    RegionAnswer(u64),
     /// Drag-reorder применён виджетом; порядок `image_id` уже новый.
     Reordered(Vec<u64>),
 }
@@ -193,6 +196,7 @@ pub enum TabMenu {
     CloseOthers,
     CloseToRight,
     CopyPath,
+    RegionAnswer,
 }
 
 /// Полоса вкладок образцов — обёртка над [`TabControl<SampleTabItem>`].
@@ -436,8 +440,25 @@ impl SampleTabs {
     /// когда закрывать нечего; списки вкладок для события собираются уже
     /// после кадра, когда лента свободна.
     pub fn render(&mut self, ui: &mut Ui, locale: Locale) -> Vec<SampleTabEvent> {
+        // RGN-3: «База и разрядность…» — у вкладок сырого региона без
+        // проекта (у вкладки проекта ответ — в записи проекта).
+        let regions: HashSet<TabId> = self
+            .ctl
+            .order()
+            .filter(|&tid| {
+                self.ctl.get(tid).is_some_and(|t| {
+                    t.kind == ImageKind::Region && crate::view::is_scratch(t.image_id)
+                })
+            })
+            .collect();
         let (resp, picked) = self.ctl.show_with_context_menu_and_owner(ui, true, |ui, info| {
-            let item = menu_items(ui, locale, info.others_closable > 0, info.to_right_closable > 0);
+            let item = menu_items(
+                ui,
+                locale,
+                info.others_closable > 0,
+                info.to_right_closable > 0,
+                regions.contains(&info.id),
+            );
             item.map(|m| (info.id, m))
         });
         let mut events = self.events_of(resp.actions());
@@ -450,6 +471,7 @@ impl SampleTabs {
             (TabMenu::CloseOthers, _) => Some(SampleTabEvent::CloseMany(self.others(tid))),
             (TabMenu::CloseToRight, _) => Some(SampleTabEvent::CloseMany(self.to_the_right(tid))),
             (TabMenu::CopyPath, Some(iid)) => Some(SampleTabEvent::CopyPath(iid)),
+            (TabMenu::RegionAnswer, Some(iid)) => Some(SampleTabEvent::RegionAnswer(iid)),
             _ => None,
         };
         events.extend(event);
@@ -506,7 +528,13 @@ impl SampleTabs {
 }
 
 /// Пункты меню вкладки; `Some` — пункт нажат.
-fn menu_items(ui: &mut Ui, locale: Locale, others: bool, right: bool) -> Option<TabMenu> {
+fn menu_items(
+    ui: &mut Ui,
+    locale: Locale,
+    others: bool,
+    right: bool,
+    region: bool,
+) -> Option<TabMenu> {
     let mut picked = None;
     if ui.button(locale.t(Key::CloseTabConfirm)).clicked() {
         picked = Some(TabMenu::Close);
@@ -520,6 +548,9 @@ fn menu_items(ui: &mut Ui, locale: Locale, others: bool, right: bool) -> Option<
     ui.separator();
     if ui.button(locale.t(Key::TabMenuCopyPath)).clicked() {
         picked = Some(TabMenu::CopyPath);
+    }
+    if region && ui.button(locale.t(Key::TabMenuRegionAnswer)).clicked() {
+        picked = Some(TabMenu::RegionAnswer);
     }
     picked
 }

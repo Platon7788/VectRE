@@ -111,6 +111,8 @@ impl App {
         let already_open = self.tab_open(id);
         if !by_agent && !already_open {
             self.hint_sample_in_project(&image);
+            // RGN-3: регион из папки дампа — предложить всю папку.
+            self.offer_region_folder(&image);
         }
         // Открыт без проекта — в хабе он среди свободных семплов.
         self.project_modal.note_scratch(&image);

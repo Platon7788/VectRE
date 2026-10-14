@@ -264,6 +264,7 @@ impl App {
                 }
             }
             NoticeAction::ExportAll(target) => self.export.asked.push(target),
+            NoticeAction::OpenDumpFolder { image_id } => self.open_region_folder(image_id),
         }
     }
 

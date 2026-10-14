@@ -446,6 +446,7 @@ impl App {
                             ui.ctx().copy_text(img.path.display().to_string());
                         }
                     }
+                    SampleTabEvent::RegionAnswer(iid) => self.ask_region_again(iid),
                     SampleTabEvent::Reordered(order) => {
                         self.view.reorder_images(&order);
                     }

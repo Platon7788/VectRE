@@ -189,7 +189,9 @@ impl App {
                 // Предложение анализа, поставленное пробой новой вкладки,
                 // снимает `resolve_agent_opens` по `unlock`.
             }
-            Msg::OpenFailed { err } => {
+            // RGN-3: агенту не модалка — отказ с нужными аргументами
+            // (`base`, `bits`, `code` у `open` / `gui_open`).
+            Msg::RegionAsk { why: err, .. } | Msg::OpenFailed { err } => {
                 // Ошибка агента — ему, не тостом пользователю (спек MG §15).
                 self.analysis.finish();
                 tracing::info!(%err, "agent open failed");

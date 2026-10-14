@@ -295,6 +295,8 @@ pub struct App {
     /// MP-2: брошенные файлы ждут ответа «в какой проект» (несколько
     /// проектов, текущая вкладка без проекта).
     drop_choice: Option<drop_target::DropChoice>,
+    /// RGN-3: вопросы «база и разрядность» сырых регионов, по очереди.
+    region_asks: Vec<region_ask::RegionAsk>,
     sample_offer: Option<SampleOffer>,
     /// Автоанализ на образ: несколько образцов анализируются одновременно,
     /// каждый со своей очередью, счётчиком и паузой.
@@ -544,6 +546,7 @@ impl App {
             project_watchers: HashMap::new(),
             pending_hub_sample: None,
             drop_choice: None,
+            region_asks: Vec::new(),
             sample_offer: None,
             autoanalyze: HashMap::new(),
             autoanalyze_inflight: HashSet::new(),
@@ -792,6 +795,7 @@ mod panes;
 mod places;
 mod project_io;
 mod projects;
+mod region_ask;
 mod regions;
 mod sample;
 mod sample_store;

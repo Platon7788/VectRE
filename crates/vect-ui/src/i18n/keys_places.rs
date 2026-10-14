@@ -135,6 +135,33 @@ macro_rules! place_keys {
         "Не добавлено: проект «{project}» уже закрыт — файлы не тронуты",
         "Not added: project «{project}» is no longer open — the files are untouched",
     ),
+    /// RGN-3: вопрос «база и разрядность» сырого региона.
+    RegionAskTitle => ("База и разрядность", "Base and bitness"),
+    RegionAskBody => (
+        "«{file}» ({size} байт) — сырой регион памяти: заголовка PE нет, и имя не дамперское (region_<база>_<размер>_<права>.bin). Где он лежал в процессе? Ответ запомнится для этих байт; другая база — другой образец.",
+        "«{file}» ({size} bytes) is a raw memory region: no PE header, and the name is not the dumper's (region_<base>_<size>_<prot>.bin). Where did it live in the process? The answer is remembered for these bytes; another base is another sample.",
+    ),
+    RegionAskBase => ("База (hex)", "Base (hex)"),
+    RegionAskBits => ("Разрядность", "Bitness"),
+    RegionAskKind => ("Содержимое", "Contents"),
+    RegionAskCode => ("код — искать функции от начала", "code — find functions from the start"),
+    RegionAskData => ("данные — hex и строки", "data — hex and strings"),
+    RegionAskOpen => ("Открыть", "Open"),
+    RegionAskBadBase => (
+        "база — шестнадцатеричное число, например 6CD0000",
+        "the base is a hex number, such as 6CD0000",
+    ),
+    RegionAskOutOfSpace => (
+        "база + размер файла выходят за {bits}-битное адресное пространство",
+        "base + file size run past the {bits}-bit address space",
+    ),
+    RegionInFolder => (
+        "регион лежит в папке дампа «{detail}» — её можно открыть целиком: модули, импорты, остальные регионы",
+        "the region lies in the dump folder «{detail}» — it can be opened whole: modules, imports, the other regions",
+    ),
+    RegionOpenFolder => ("Открыть папку дампа", "Open the dump folder"),
+    TabMenuRegionAnswer => ("База и разрядность…", "Base and bitness…"),
+    SurfaceSample => ("Образец", "Sample"),
             $($($more)*)?
         }
     };

@@ -89,6 +89,11 @@ impl SampleProbe {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("sample").to_string();
         let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
         let file_size = meta.len();
+        // RGN-3: сырой регион (имя дампера или ответ «база и разрядность»)
+        // — образ по пути, как дамп: окна по требованию, без чтения целиком.
+        if matches!(vect_image::raw_region(path), vect_image::RawRegion::Region(_)) {
+            return probe_minidump(path, name, file_size, None);
+        }
         let read_err = |e: std::io::Error| format!("read {}: {e}", path.display());
         let mut file = std::fs::File::open(path).map_err(read_err)?;
         let magic = read_at(&mut file, file_size, 0, 4).map_err(read_err)?;
@@ -130,6 +135,8 @@ fn probe_minidump(
         s.modules.iter().map(|m| m.mapped).sum::<u64>()
             + s.regions.iter().map(|r| r.mapped).sum::<u64>()
     });
+    // RGN-3: у региона — отображённые байты (не больше размера из имени).
+    let captured = image.region().map_or(captured, |r| r.mapped);
     Ok(SampleProbe {
         path: path.to_path_buf(),
         name,
