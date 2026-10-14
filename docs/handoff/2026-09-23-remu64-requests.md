@@ -30,7 +30,7 @@
 | R8 | done (task R8) | в коде: `Cancel` во всех `_with`-дверях; без двери — `rebuild_imports_from_memory*`, `thread_stacks_all` (повтор ниже) |
 | R9 | in progress — T0, T1 merged; T2 pending review | ждём T3c–T5 для стадии CS (приоритет ниже) |
 | R10 | queued — order pending owner | **закрыть**: демангл один — `rdex::demangle` через фасад (R18); у VectRE своего нет (ниже) |
-| R11 | done (task R11) | в коде: ограда `rdex_facade_only`, пин `FACTS_VERSION == 21` (F21, 2026-10-11: блок 21 K3 + R30.2, additive, опубликован — `origin/main` 99ff51ef; карта данных модуля `rdex::data_map` (три двери, потолки `limits::MAX_DATA_*`, коды PE0244–PE0262) — запрос `vect_db::module_data_types` (раз на модуль, проекция в memo), типизированные глобалы в листинге, MCP `data_map`, строки карты с кодом — в диагностике образа; R30.2 — `DebugPayload::NotRead`/`FileOnly` — строка диагностики на запись, ключ PDB — единственная `RSDS`; до того F20, 2026-10-09: блок 20 R30, additive — каталог отладки образа/модуля `rdex::pe_debug` (R30.1), его отказ с кодами PE0236–PE0243 и типизированные двери (R30-CODES), `objects::ObjectExtent` для `Census::object_at`, `Census: Send + Sync`, цена переписи; адаптировано в DBG-1 (2026-10-09): `vect_image::codeview` удалён, ключ PDB — двери rdex файла и памяти, отказы с кодом — в диагностике образа; поднят с локального `main` f8c1d7c1 до публикации; `refs/facts/published` = 0f6148d4 — версия 19; до того F19, 2026-10-09: блок 19 K2 + WOW64-CTX + MODSRC, additive — перепись объектов дампа `rdex::objects`, контекст потока нужной ширины, набор модулей дампа; потребители — CLS / окно куч и первый читатель контекстов и набора модулей, сейчас не адаптировано ничего; поднят с локального `main` 0d93a343 до публикации; `refs/facts/published` = eb905e80 — версия 18; до того F18 — блок 18 PEB-TEB64, additive; F17, 2026-10-02: блок 17 K1, additive — кучи захваченного процесса `rdex::dump_heap`; потребитель — запрос `vect_db::dump_heaps`, строки отказов в диагностике образа, MCP `heaps`; поднят с локального `main` 9d126cfd до публикации; `refs/facts/published` = 534af005 — версия 16; до того F16 — блок 16 P4, additive — запрос виртуальных вызовов, потребитель CLS; F15 — блок 15 R27, breaking; F14 — блок 14 R25, breaking; F13 — блок 13 DEMANGLE-SIG, F12 — блок 12 FUZZ-F1) |
+| R11 | done (task R11) | в коде: ограда `rdex_facade_only`, пин `FACTS_VERSION == 21` (F22, 2026-10-14: `origin/main` 54394514 — ARCH-AUDIT-3a..d, HOSTREAD, FLAKE-ROOT; версия та же, подписи те же, ответы новые — отказ по незахваченной странице вместо нулей, `.pdata` только AMD64, `NoLibraryName`, `DelayDirectory`, `VTableEnd`/`TableEnd::NotRead`, `PE0046` Degraded; адаптировано: строки типов модуля — `vect_db::module_types_answer`, машина не та — Info, ворота без перезаписи; просьбы — R38; F21, 2026-10-11: блок 21 K3 + R30.2, additive, опубликован — `origin/main` 99ff51ef; карта данных модуля `rdex::data_map` (три двери, потолки `limits::MAX_DATA_*`, коды PE0244–PE0262) — запрос `vect_db::module_data_types` (раз на модуль, проекция в memo), типизированные глобалы в листинге, MCP `data_map`, строки карты с кодом — в диагностике образа; R30.2 — `DebugPayload::NotRead`/`FileOnly` — строка диагностики на запись, ключ PDB — единственная `RSDS`; до того F20, 2026-10-09: блок 20 R30, additive — каталог отладки образа/модуля `rdex::pe_debug` (R30.1), его отказ с кодами PE0236–PE0243 и типизированные двери (R30-CODES), `objects::ObjectExtent` для `Census::object_at`, `Census: Send + Sync`, цена переписи; адаптировано в DBG-1 (2026-10-09): `vect_image::codeview` удалён, ключ PDB — двери rdex файла и памяти, отказы с кодом — в диагностике образа; поднят с локального `main` f8c1d7c1 до публикации; `refs/facts/published` = 0f6148d4 — версия 19; до того F19, 2026-10-09: блок 19 K2 + WOW64-CTX + MODSRC, additive — перепись объектов дампа `rdex::objects`, контекст потока нужной ширины, набор модулей дампа; потребители — CLS / окно куч и первый читатель контекстов и набора модулей, сейчас не адаптировано ничего; поднят с локального `main` 0d93a343 до публикации; `refs/facts/published` = eb905e80 — версия 18; до того F18 — блок 18 PEB-TEB64, additive; F17, 2026-10-02: блок 17 K1, additive — кучи захваченного процесса `rdex::dump_heap`; потребитель — запрос `vect_db::dump_heaps`, строки отказов в диагностике образа, MCP `heaps`; поднят с локального `main` 9d126cfd до публикации; `refs/facts/published` = 534af005 — версия 16; до того F16 — блок 16 P4, additive — запрос виртуальных вызовов, потребитель CLS; F15 — блок 15 R27, breaking; F14 — блок 14 R25, breaking; F13 — блок 13 DEMANGLE-SIG, F12 — блок 12 FUZZ-F1) |
 | R12 | answered (task DEPS) | — |
 | R13 | done, awaiting review (task R13, rounds 1–3) | в коде: EXT-1 `99c1783` — `disjoint_functions` удалён, `PE0068` в диагностике |
 | R14 | done (FACADE2/3) | в коде (п. 1–4, 6); п. 5 `ImageSource` не нужен — дамп различаем по `DumpMeta` |
@@ -1242,3 +1242,66 @@ rdex» разбор манифеста дампера тоже ваш. Сейч�
 который дампер переписал; ваша заметка о модуле без `DYNAMIC_BASE`,
 перемещённом загрузчиком (`PeImage::from_mapped_memory`), для папки v1
 верна только если дампер переписал и его.
+
+## R38. После ARCH-AUDIT-3 (54394514) — F22, 2026-10-14 (черновик, отправляет координатор)
+
+VectRE принял `origin/main` 54394514 (ARCH-AUDIT-3a..d, HOSTREAD,
+FLAKE-ROOT) без правки подписей: `rdex_parity`, `corpus_gate`,
+`signature_gate`, `hostile_gate` прошли без перезаписи; папка AdenLand —
+154 модуля, 61 557 экспортов, 37 465 импортов, как до (RGN-1). Новые
+ответы разведены по диагностике (`vect_db::module_types_answer`, фраза
+`NOT_THIS_MACHINE`, одна фраза об отказе отложенного импорта). Что
+нашлось по дороге:
+
+**R38.1. `PE0046` в реестре — только `Note` (малое).** Скан типов пишет
+`PE0046` и записью `Degraded` («RVA … is not in the memory … (VTableEnd::NotRead)»,
+«the … was not read», «the import directory was refused by
+read_pe_imports», «the code scan stopped at …»), а строка реестра
+(`diagnostics.rs`, `RTTI_SCAN_SUMMARY`) — `severities: &[Severity::Note]`.
+Уровень строки VectRE берёт из реестра (`Refusal::registry_entry`), и
+такая строка вышла бы «info». Сейчас у нас запись-заплатка
+(`vect_db::diag_groups::NOT_ONLY_NOTES`). Просьба: `[Note, Degraded]` в
+строке реестра и тест «каждая пара (код, серьёзность), которую пишет
+rdex, есть в строке реестра». Тогда мы снимем заплатку.
+
+**R38.2. `NoLibraryName` отказывает всей директории (вопрос).** Дескриптор
+с `Name = 0` (не терминатор) — отказ `PeImportsError::NoLibraryName`, и
+модуль теряет все импорты, в том числе прочитанные до него. Загрузчик,
+насколько мы знаем, на таком дескрипторе цепочку **кончает**: ReactOS
+`LdrpWalkImportDescriptor` идёт `while (ImportEntry->Name &&
+ImportEntry->FirstThunk)`, ваш же комментарий у `library_name` говорит,
+что `delayhlp.cpp` кончает поиск на нулевом имени. Если хост-оракул
+подтвердит, что Windows грузит образ и связывает дескрипторы до нулевого
+имени, — просьба: конец цепочки с заметкой (как `PE1xxx` — послабление
+загрузчика), а не отказ. Если Windows такой образ не грузит — оставить
+отказ и сказать это в HANDOFF. Синтетика у нас:
+`vect-db/tests/partial_dump_test.rs`, `an_import_descriptor_without_a_library_name_is_a_refusal_line`
+(первый дескриптор `calls-x64-Od.exe` с `Name = 0`: сейчас — ни одного
+обычного импорта).
+
+**R38.3. Сборка отложенного импорта по адресу после 3c (вопрос).**
+`rebuild_delay_imports_from_memory*` читает директорию обходом
+`read_pe_delay_imports_from_memory_typed` и отказывает его отказом
+(`DelayDirectory`). VectRE зовёт сборку только когда обход отказал, — значит,
+теперь она не помогает никогда: модуль дампа, у которого не захвачена
+таблица имён отложенного импорта, а IAT захвачена и уже связана
+хелпером, раньше получал слоты по адресу, теперь — ничего. Так задумано
+(тогда напишите в HANDOFF, что по-адресу для отказанной директории нет, и
+мы перестанем звать сборку), или вернуть путь по IAT для отказанного
+обхода? На AdenLand (папка) и на наших дампах отказов отложенного импорта
+нет — цена сегодня нулевая; строка у нас уже говорит одной фразой «not
+rebuilt by address: the rebuild reads the directory through the same
+walk».
+
+**R38.4. Причины конца таблиц в фасаде (малое).** `VTableEnd`,
+`TableEnd` и `RttilessVTable` не в `rdex::facts`: поле `ended_by` мы
+видим через `TypeInfo`, но назвать тип не можем и сравниваем по `Debug`
+(`not_read` в MCP `vtables` — так). Просьба: реэкспорт трёх типов.
+
+| Что | Где у нас |
+|---|---|
+| `PE0046` `Degraded`, отказ типов | `vect_db::module_types_answer` → `image_diagnostic_groups` (PE), окно «Диагностики» по построенным модулям (дамп), MCP `vtables.diagnostics` |
+| `PeExceptionError::UnsupportedMachine`, `PeRttiError::UnsupportedMachine` | строка с `vect_image::NOT_THIS_MACHINE`, уровень Info; у PE32 строки нет |
+| `PeImportsRebuildError::DelayDirectory` | одна фраза в строке отложенного импорта модуля дампа |
+| `PeImportsError::NoLibraryName`, строже сборка | строка отказа директории (`Display`), Warn, как любой отказ импорта |
+| `VTableEnd::NotRead` | MCP `ended_by: not_read`; таблица — префикс (тест) |
