@@ -220,7 +220,16 @@ impl FreeRegistry {
                 path.display()
             )));
         }
-        let _lock = lock_registry(&path)?;
+        // SET-1: каталога приложения ещё нет (первый запуск, ничего не
+        // сохранено): читать нечего, а замок рядом с файлом не создать —
+        // «Обновить» хаба показывал «os error 3». Запись каталог создаёт.
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+        if write && !self.pending.is_empty() {
+            if let Some(dir) = dir {
+                std::fs::create_dir_all(dir)?;
+            }
+        }
+        let _lock = if dir.is_none_or(Path::exists) { Some(lock_registry(&path)?) } else { None };
         let mut merged = match read_entries(&path) {
             Ok(entries) => entries,
             Err(Problem::Corrupt { kept_as }) => {
@@ -403,6 +412,21 @@ mod tests {
             meta: SampleMeta { path: path.into(), kind: Some(ImageKind::Minidump), sha256: sha },
             added: 42,
         }
+    }
+
+    /// SET-1: каталога приложения ещё нет — «Обновить» не ошибка, первая
+    /// запись создаёт каталог.
+    #[test]
+    fn a_missing_app_dir_refreshes_clean_and_the_first_save_creates_it() {
+        let dir = temp("no-app-dir").with_extension("");
+        let path = dir.join("free_samples.json");
+        let mut r = FreeRegistry::load(Some(path.clone()));
+        r.refresh().expect("nothing to read is not an error");
+        assert!(!dir.exists(), "a refresh creates nothing");
+        assert!(r.add(entry("C:/bin/a.dmp", None)));
+        r.save().expect("the save makes the directory");
+        assert_eq!(FreeRegistry::load(Some(path)).entries().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
