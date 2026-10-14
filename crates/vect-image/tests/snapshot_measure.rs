@@ -52,6 +52,30 @@ fn open_a_real_dump_folder() {
     for line in image.diagnostics().iter().filter(|l| l.starts_with("RGN")) {
         println!("diag              {line}");
     }
+    // F22: строки модулей по директориям — что rdex отказал читать (страница
+    // не захвачена, дескриптор без имени, машина) и сколько.
+    for what in [
+        "export directory of ",
+        "import directory of ",
+        "delay-load import directory of ",
+        "exception directory of ",
+        "relocation directory of ",
+    ] {
+        let lines: Vec<&String> =
+            image.diagnostics().iter().filter(|l| l.starts_with(what)).collect();
+        let named = |part: &str| lines.iter().filter(|l| l.contains(part)).count();
+        println!(
+            "diag {what:<31}{} (uncaptured {}, no library name {}, machine {}, not rebuilt {})",
+            lines.len(),
+            named("does not hold") + named("not in the memory") + named("Unreadable"),
+            named("names no library"),
+            named(vect_image::NOT_THIS_MACHINE),
+            named("not rebuilt by address")
+        );
+        for l in lines.iter().take(3) {
+            println!("     e.g. {}", l.chars().take(240).collect::<String>());
+        }
+    }
     // Скан всех байт (как строки или указатели позже): сколько окон
     // прочитано и сколько это стоит.
     let t = Instant::now();
