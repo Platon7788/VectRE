@@ -40,8 +40,10 @@ pub(crate) struct RegionAsk {
     pub path: PathBuf,
     /// Добавить в этот проект (`Job::AddImage`), а не открыть вкладкой.
     pub project: Option<PathBuf>,
-    /// sha256 байтов файла — ключ запомненного ответа.
-    pub file_sha256: [u8; 32],
+    /// sha256 байтов файла — ключ запомненного ответа; `None` — ещё не
+    /// посчитан (вопрос из меню вкладки: хеш — в фоне при записи ответа, не
+    /// на потоке окна).
+    pub file_sha256: Option<[u8; 32]>,
     /// Длина файла: база + длина не должны выйти за разрядность.
     pub file_len: u64,
     /// Набранная база (hex).
@@ -64,6 +66,33 @@ impl RegionAsk {
     }
 }
 
+/// Записать ответ для байтов файла в каталог хранилищ. Хеш известен
+/// (вопрос воркера) — сразу; нет (вопрос из меню вкладки) — хеш и запись в
+/// фоне: многогигабайтный файл не держит окно. Процесс уже знает ответ —
+/// файл нужен следующему запуску.
+fn save_answer(dir: PathBuf, path: PathBuf, sha: Option<[u8; 32]>, params: RegionParams) {
+    let save = move |sha: [u8; 32]| {
+        if let Err(err) = vect_project::samples::save_region_answer(&dir, &sha, params) {
+            tracing::warn!(%err, "region answer not saved");
+        }
+    };
+    match sha {
+        Some(sha) => save(sha),
+        None => {
+            let spawned =
+                std::thread::Builder::new().name("region-answer".into()).spawn(move || {
+                    match vect_project::samples::file_sha256(&path) {
+                        Ok(sha) => save(sha),
+                        Err(err) => tracing::warn!(%err, "region answer not saved: hashing"),
+                    }
+                });
+            if let Err(err) = spawned {
+                tracing::warn!(%err, "region answer not saved: no thread");
+            }
+        }
+    }
+}
+
 impl App {
     /// Ответ воркера «нужны база и разрядность» для `path`.
     pub(crate) fn on_region_ask(
@@ -77,7 +106,8 @@ impl App {
             .sample_store_dir()
             .and_then(|dir| vect_project::samples::load_region_answer(&dir, &file_sha256))
         {
-            tracing::info!(path = %path.display(), answer = %params.to_text(), "remembered region answer");
+            let answer = params.to_text();
+            tracing::info!(path = %path.display(), %answer, "remembered region answer");
             vect_image::remember_region(&path, params);
             self.repeat_region_open(path, project);
             return;
@@ -89,7 +119,7 @@ impl App {
         self.region_asks.push(RegionAsk {
             path,
             project,
-            file_sha256,
+            file_sha256: Some(file_sha256),
             file_len,
             base: String::new(),
             bits: 32,
@@ -107,18 +137,11 @@ impl App {
             vect_image::RawRegion::Region(spec) => spec.params,
             _ => RegionParams { base: tab.base, bits: tab.bits.max(32), code: true },
         };
-        let file_sha256 = match vect_project::samples::file_sha256(&tab.path) {
-            Ok(sha) => sha,
-            Err(err) => {
-                self.toasts.push_error(format!("{}: {err}", tab.path.display()));
-                return;
-            }
-        };
         let file_len = std::fs::metadata(&tab.path).map_or(0, |m| m.len());
         self.region_asks.push(RegionAsk {
             path: tab.path,
             project: None,
-            file_sha256,
+            file_sha256: None,
             file_len,
             base: format!("{:X}", now.base),
             bits: now.bits,
@@ -147,11 +170,8 @@ impl App {
             self.close_sample_tab(old);
         }
         vect_image::remember_region(&ask.path, params);
-        if let Some(dir) = self.sample_store_dir()
-            && let Err(err) =
-                vect_project::samples::save_region_answer(&dir, &ask.file_sha256, params)
-        {
-            tracing::warn!(%err, "region answer not saved");
+        if let Some(dir) = self.sample_store_dir() {
+            save_answer(dir, ask.path.clone(), ask.file_sha256, params);
         }
         self.repeat_region_open(ask.path, ask.project);
     }

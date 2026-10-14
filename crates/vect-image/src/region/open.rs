@@ -11,6 +11,9 @@ use crate::snapshot::Opened;
 use crate::snapshot::diag::{Code, Diags, refusal};
 use crate::snapshot::memory::{Piece, SnapshotMemory};
 
+/// Имя единственной секции региона (в «Сегментах» и префиксе листинга).
+const SECTION_NAME: &str = "region";
+
 fn refuse(code: Code, detail: impl std::fmt::Display) -> ImageError {
     ImageError::NotARegion(refusal(code, detail))
 }
@@ -96,7 +99,8 @@ pub(crate) fn open_spec(path: &Path, spec: &RegionSpec) -> Result<Opened, ImageE
         SnapshotMemory::new(vec![Piece::new(p.base, mapped, path.to_path_buf(), 0, perms)]);
     let entry = p.code.then_some(p.base);
     let dump = DumpImage::from_snapshot(memory, p.bits, p.base, end, entry, read_only);
-    let sections = vec![Section { name: String::new(), start: p.base, end, executable: p.code }];
+    let sections =
+        vec![Section { name: SECTION_NAME.to_owned(), start: p.base, end, executable: p.code }];
     let info = RegionInfo {
         file: path.to_path_buf(),
         params: p,
