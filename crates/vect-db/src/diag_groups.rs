@@ -301,9 +301,6 @@ fn level_of(code: Option<&str>, line: &str) -> DiagLevel {
         if LoadNote::CODES.contains(&code) {
             return DiagLevel::Info;
         }
-        if NOT_ONLY_NOTES.contains(&code) {
-            return DiagLevel::Warn;
-        }
         if let Some(entry) =
             registry_code(code).and_then(|c| Refusal::note("", "", c).registry_entry())
         {
@@ -319,16 +316,6 @@ fn level_of(code: Option<&str>, line: &str) -> DiagLevel {
     }
     OWN_LEVELS.iter().find(|(part, _)| line.contains(part)).map_or(DiagLevel::Warn, |x| x.1)
 }
-
-/// Коды, которые rdex пишет и записью `Degraded`, хотя строка реестра
-/// называет только `Note`: `PE0046` — сводка скана типов и (FACTS после
-/// ARCH-AUDIT-3d, E6) «страница не в памяти, слоты там кончились», «факт
-/// образа не прочитан». В диагностику образа такие строки приходят только
-/// из записей не-`Note` ([`crate::ModuleTypes::diagnostics`] отбрасывает
-/// сводки), поэтому они — [`DiagLevel::Warn`], как у кода со смешанным
-/// реестром. Просьба к rdex (F22) — добавить `Degraded` в строку реестра;
-/// тогда запись здесь лишняя и снимается.
-const NOT_ONLY_NOTES: &[&str] = &["PE0046"];
 
 /// Строки без кода реестра, уровень которых известен: часть строки →
 /// уровень. Прочее без кода — `Warn`.

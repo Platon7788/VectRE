@@ -119,7 +119,14 @@
 // PE, по модулю у дампа, MCP `vtables`), машина не та — фраза
 // [`NOT_THIS_MACHINE`] уровня Info, отказ сборки отложенного импорта тем
 // же обходом — одной фразой; числа ворот не сдвинулись.
-const _: () = assert!(rdex::facts::FACTS_VERSION == 21);
+// 22 (R38, 2026-10-16, ломающая): `data_map::RttiObject` снят —
+// `ItemKind::Rtti` несёт `rtti::RttiKind`; варианты с полями —
+// `#[non_exhaustive]` (у нас `PeRttiError::UnsupportedMachine { machine, .. }`);
+// `PE0046`/`PE0042` в реестре — `[Degraded, Note]` (наша R38.1: обход
+// `NOT_ONLY_NOTES` в `vect_db::diag_groups` снят — уровень берётся из
+// реестра); импорт кончается на дескрипторе без имени (`PE0121`, `PE0122`
+// `Degraded`) вместо отказа всего каталога (R38.2).
+const _: () = assert!(rdex::facts::FACTS_VERSION == 22);
 
 mod cancel;
 mod data_map;

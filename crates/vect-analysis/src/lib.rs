@@ -65,8 +65,9 @@
 /// (семена паспорта дампера, поиск прологов в коде без затравок, бюджет
 /// проверки кандидата). v3 — STRUCT-RED (куски `.pdata` с
 /// `UNW_FLAG_CHAININFO` — части своей функции, хвост останавливается на
-/// чужом начале `.pdata`).
-pub const DISCOVERY_ANALYZER: &str = "discovery-v3";
+/// чужом начале `.pdata`). v4 — CRASH-CLM (цель вызова внутри чужой
+/// записи `.pdata` — не функция).
+pub const DISCOVERY_ANALYZER: &str = "discovery-v4";
 
 mod cfg_recovery;
 mod code_source;
