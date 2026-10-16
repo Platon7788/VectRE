@@ -202,14 +202,22 @@ fn a_known_function_chunk_has_a_header_symbol_refs_labels_and_block_starts() {
     assert_ne!(lines[hdr].comment.as_ref().map(|c| c.text.as_str()), Some("user note"));
     // B2 добавил блок `LineKind::Comment` перед `FunctionHeader` каждой
     // функции; тело `main` заканчивается на первой строке следующего
-    // блока — заголовке ИЛИ его комментариях с чужим адресом.
-    let body_end = lines[hdr + 1..]
-        .iter()
-        .position(|l| {
+    // блока — заголовке ИЛИ его комментариях с чужим адресом. Продолжение
+    // `CODE XREF` метки (вторая ссылка, `main+133↑j` на `loc_140028807`) —
+    // комментарий с адресом метки сразу за ней, не конец тела; `main endp`
+    // за инструкцией — конец.
+    let continues = |i: usize| {
+        let prev = &lines[i - 1];
+        prev.address == lines[i].address
+            && matches!(prev.kind, LineKind::BlockLabel | LineKind::Comment)
+    };
+    let body_end = (hdr + 1..lines.len())
+        .find(|&i| {
+            let l = &lines[i];
             l.kind == LineKind::FunctionHeader
-                || (l.kind == LineKind::Comment && l.address != Some(main.addr))
+                || (l.kind == LineKind::Comment && l.address != Some(main.addr) && !continues(i))
         })
-        .map_or(lines.len(), |i| hdr + 1 + i);
+        .unwrap_or(lines.len());
     let body = &lines[hdr + 1..body_end];
     // Набивка `int3` между блоками — `align 10h`, как в IDA, а не код.
     let not_code: Vec<&Line> = body

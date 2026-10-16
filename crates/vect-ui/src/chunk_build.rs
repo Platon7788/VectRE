@@ -205,16 +205,22 @@ pub(crate) fn walk_chunk(
         lines.push(line_build::data_row(at, &b, segment_of(at)));
     }
     // Цели переходов внутри чанка открывают базовые блоки (striping) —
-    // если перед инструкцией стоит метка, блок открывает она.
+    // если перед инструкцией стоит метка, блок открывает она. Между меткой
+    // и инструкцией — продолжения её `CODE XREF` (строка на вторую и
+    // следующие ссылки, с адресом метки): метка от них не перестаёт быть
+    // «перед инструкцией».
     let targets: BTreeSet<u64> = arrows.iter().map(|a| a.to).collect();
     for i in 0..lines.len() {
         let l = &lines[i];
         if l.kind != LineKind::Instruction || !l.address.is_some_and(|a| targets.contains(&a)) {
             continue;
         }
-        let labelled = i > 0
-            && lines[i - 1].kind == LineKind::BlockLabel
-            && lines[i - 1].address == lines[i].address;
+        let before = lines[..i]
+            .iter()
+            .rev()
+            .find(|p| !(p.kind == LineKind::Comment && p.address == l.address));
+        let labelled =
+            before.is_some_and(|p| p.kind == LineKind::BlockLabel && p.address == l.address);
         if !labelled {
             lines[i].block_start = true;
         }
