@@ -2,7 +2,8 @@ use vect_disasm::{Disassembler, Flow, Insn};
 use vect_ir::{Cfg, ImageHashMap, ImageHashSet};
 
 use crate::CodeSource;
-use crate::cfg_recovery::{STOP_CHECK_EVERY, recover_cfg_until};
+use crate::cfg_recovery::{STOP_CHECK_EVERY, recover_cfg_in, recover_cfg_until};
+use crate::extent::{Extent, FunctionChunks};
 use crate::noreturn::AllReturn;
 use crate::prologue::{starts_like_a_function, starts_with_prologue};
 
@@ -93,7 +94,7 @@ pub fn discover_functions(
     seeds: &[u64],
     bounds: &[(u64, u64)],
 ) -> Vec<u64> {
-    discover_functions_checked(code, dis, seeds, &[], bounds)
+    discover_functions_checked(code, dis, seeds, &[], bounds, &FunctionChunks::default())
 }
 
 /// [`discover_functions`], где затравки из `checked` (по возрастанию)
@@ -105,15 +106,18 @@ pub fn discover_functions(
 /// таблицы загрузчика) идут как есть. Затравка, которая есть и в `seeds`, и
 /// в `checked`, проверяется: вызывающий кладёт в `checked` только адреса,
 /// которых нет ни в одном доверенном источнике. Порядок `seeds` сохраняется.
+/// `chunks` — куски функций (`UNW_FLAG_CHAININFO`): спуск по функции идёт и
+/// в них ([`Extent`]), вызовы оттуда — тоже кандидаты.
 pub fn discover_functions_checked(
     code: &dyn CodeSource,
     dis: &Disassembler,
     seeds: &[u64],
     checked: &[u64],
     bounds: &[(u64, u64)],
+    chunks: &FunctionChunks,
 ) -> Vec<u64> {
     // Без флага отмены обход не прерывается: `Err` здесь не бывает.
-    discover(code, dis, seeds, checked, bounds, None).unwrap_or_default()
+    discover(code, dis, seeds, checked, bounds, chunks, None).unwrap_or_default()
 }
 
 /// Обнаружение прервано флагом отмены ([`install_cancel`]): частичный
@@ -135,9 +139,10 @@ pub fn discover_functions_cancellable(
     seeds: &[u64],
     checked: &[u64],
     bounds: &[(u64, u64)],
+    chunks: &FunctionChunks,
 ) -> Result<Vec<u64>, DiscoveryCancelled> {
     let flag = DISCOVERY_CANCEL.with(|slot| slot.borrow().clone());
-    discover(code, dis, seeds, checked, bounds, flag.as_deref())
+    discover(code, dis, seeds, checked, bounds, chunks, flag.as_deref())
 }
 
 /// Сколько инструкций спуска проверка кандидата-эвристики
@@ -168,9 +173,9 @@ impl Cancel<'_> {
         code: &dyn CodeSource,
         dis: &Disassembler,
         entry: u64,
-        limit: Option<u64>,
+        extent: Extent<'_>,
     ) -> Result<Cfg, DiscoveryCancelled> {
-        recover_cfg_until(code, dis, entry, limit, &AllReturn, &|| self.raised())
+        recover_cfg_in(code, dis, entry, extent, &AllReturn, &|| self.raised())
             .ok_or(DiscoveryCancelled)
     }
 
@@ -205,6 +210,7 @@ fn discover(
     seeds: &[u64],
     checked: &[u64],
     bounds: &[(u64, u64)],
+    chunks: &FunctionChunks,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<u64>, DiscoveryCancelled> {
     let cancel = Cancel { flag: cancel };
@@ -263,6 +269,7 @@ fn discover(
             dis,
             ptr,
             bounds,
+            chunks,
             &mut queue,
             &mut found,
             &mut scanned,
@@ -304,6 +311,7 @@ fn drain(
     dis: &Disassembler,
     ptr: usize,
     bounds: &Bounds,
+    chunks: &FunctionChunks,
     queue: &mut Vec<(u64, u64)>,
     found: &mut ImageHashSet<u64>,
     scanned: &mut ImageHashSet<u64>,
@@ -319,7 +327,7 @@ fn drain(
         progress_checked_add(1);
         progress_found_set(found.len());
         let limit = bounds.end_of(function);
-        let cfg = cancel.cfg(code, dis, root, limit)?;
+        let cfg = cancel.cfg(code, dis, root, chunks.extent(function, limit))?;
 
         // ANA-2: один проход по инструкциям CFG, без текста, вместо четырёх
         // (вызовы, хвостовые переходы, операнды, `push …; ret`) с форматтером.
@@ -481,33 +489,6 @@ fn data_pointer_seeds(
     Ok(out)
 }
 
-/// Границы `.pdata` для анализа: запись, чей конец заходит за начало
-/// следующей (по адресу) записи, кончается там, где та начинается. Порядок
-/// и число записей — как на входе.
-///
-/// Корректная `.pdata` отсортирована и не перекрывается (PE spec) — на
-/// ней это тождество. Враждебная (fuzz `slow-unit`, `image_open`: 1064
-/// записи, каждая до конца `.text`) иначе делает предел CFG каждой функции
-/// концом секции: обнаружение и каждый `cfg` проходят один и тот же код
-/// сотни раз — квадрат от размера (45,4 с в release на 196-КБ `.text` из
-/// NOP, 164 мс после усечения). Начало каждой записи остаётся
-/// началом функции; усекается только предел её обхода.
-pub fn clamp_overlapping_bounds(bounds: &[(u64, u64)]) -> Vec<(u64, u64)> {
-    let mut starts: Vec<u64> = bounds.iter().map(|&(s, _)| s).collect();
-    starts.sort_unstable();
-    starts.dedup();
-    bounds
-        .iter()
-        .map(|&(s, e)| {
-            let i = starts.partition_point(|&x| x <= s);
-            match starts.get(i) {
-                Some(&next) if next < e => (s, next),
-                _ => (s, e),
-            }
-        })
-        .collect()
-}
-
 /// Диапазоны `.pdata` с индексами для трёх вопросов обнаружения (ANA-1):
 /// конец записи, начинающейся ровно здесь; начало ближайшей записи после
 /// адреса; лежит ли адрес внутри какой-нибудь записи. Ответы — те же, что у
@@ -537,11 +518,6 @@ impl Bounds {
             max_end.push(m);
         }
         Self { end_by_start, sorted, max_end }
-    }
-
-    /// Пустой индекс — функция без `.pdata`.
-    pub(crate) fn empty() -> Self {
-        Self { end_by_start: ImageHashMap::default(), sorted: Vec::new(), max_end: Vec::new() }
     }
 
     /// Конец записи, начинающейся ровно в `start`.
@@ -1065,32 +1041,6 @@ fn push_ret_target(d: &Insn, recent: &[Option<Insn>; 2]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_well_formed_pdata_is_not_clamped() {
-        let table = [(0x1000, 0x1020), (0x1020, 0x1080), (0x1100, 0x1200)];
-        assert_eq!(clamp_overlapping_bounds(&table), table.to_vec());
-        assert!(clamp_overlapping_bounds(&[]).is_empty());
-    }
-
-    /// fuzz `slow-unit`: каждая запись тянется до конца `.text` — предел
-    /// обхода каждой становится началом следующей; порядок входа (у дампа
-    /// модули не по адресу) и записи с одним началом сохраняются.
-    #[test]
-    fn an_entry_overlapping_the_next_ends_where_the_next_begins() {
-        let table = [(0x1000, 0x9000), (0x1001, 0x9000), (0x1001, 0x1002), (0x8000, 0x9000)];
-        assert_eq!(
-            clamp_overlapping_bounds(&table),
-            vec![(0x1000, 0x1001), (0x1001, 0x8000), (0x1001, 0x1002), (0x8000, 0x9000)]
-        );
-        let unsorted = [(0x5000, 0x6000), (0x1000, 0x5800)];
-        assert_eq!(clamp_overlapping_bounds(&unsorted), vec![(0x5000, 0x6000), (0x1000, 0x5000)]);
-        // Сумма пределов не больше самого диапазона: обход линеен.
-        let hostile: Vec<(u64, u64)> = (0..1000).map(|i| (0x1000 + i, 0x40000)).collect();
-        let clamped = clamp_overlapping_bounds(&hostile);
-        let total: u64 = clamped.iter().map(|&(s, e)| e - s).sum();
-        assert_eq!(total, 0x40000 - 0x1000);
-    }
 
     /// Код исполняем, данные — нет; читаются оба.
     struct Memory {

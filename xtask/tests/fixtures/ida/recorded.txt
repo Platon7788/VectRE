@@ -1,7 +1,7 @@
 # ida_parity (xtask): binary	metric	value	kind (gate | ida | info)
-traps-x64-Od	code.ida_right	395	gate
+traps-x64-Od	code.ida_right	240	gate
 traps-x64-Od	code.ours_right	12	gate
-traps-x64-Od	frames.agree	0.938547	info
+traps-x64-Od	frames.agree	0.988827	info
 traps-x64-Od	functions.both	115	info
 traps-x64-Od	functions.ida.count	145	info
 traps-x64-Od	functions.ida.end_right	0.920455	ida
@@ -15,12 +15,12 @@ traps-x64-Od	functions.ours.end_right	0.806818	gate
 traps-x64-Od	functions.ours.false	0	gate
 traps-x64-Od	functions.ours.precision	1	gate
 traps-x64-Od	functions.ours.recall	0.732919	gate
-traps-x64-Od	insns.both	1417	info
+traps-x64-Od	insns.both	1572	info
 traps-x64-Od	insns.op_kinds	1	info
 traps-x64-Od	insns.same_len	1	info
 traps-x64-Od	insns.same_mnem	1	info
-traps-x64-Od	xrefs.ida_found_by_ours	0.943620	info
-traps-x64-Od	xrefs.ours_found_by_ida	0.996865	info
+traps-x64-Od	xrefs.ida_found_by_ours	0.947945	info
+traps-x64-Od	xrefs.ours_found_by_ida	0.997118	info
 traps-x86-Od	code.ida_right	545	gate
 traps-x86-Od	code.ours_right	16	gate
 traps-x86-Od	frames.agree	0.984456	info

@@ -7,8 +7,7 @@
 //! по счётчикам; и второй вызов запроса берётся из кэша, а не считается заново.
 
 use vect_analysis::{
-    LiftedFunc, build_ssa_with_purges, discover_functions, lift_function, recover_cfg, run_passes,
-    stack_purge,
+    AllReturn, LiftedFunc, build_ssa_with_purges, lift_function, run_passes, stack_purge,
 };
 use vect_db::queries::{
     Function, bounds_by_start, call_purges, cfg, function_bounds, functions, vir_low, vir_ssa,
@@ -42,10 +41,12 @@ struct Direct {
     dis: Disassembler,
     seeds: Vec<u64>,
     bounds: Vec<(u64, u64)>,
+    /// Куски функций — те же, что у запроса (`function_chunks`).
+    chunks: vect_analysis::FunctionChunks,
 }
 
 impl Direct {
-    fn of(image: &Image) -> Self {
+    fn of(image: &Image, chunks: &vect_analysis::FunctionChunks) -> Self {
         let dis = Disassembler::new(image.bits()).unwrap();
         let bounds = image.function_bounds_slice().iter().map(|b| (b.start, b.end)).collect();
         let mut seeds: Vec<u64> = image.exports_slice().iter().map(|e| e.addr).collect();
@@ -61,11 +62,19 @@ impl Direct {
         seeds.extend(
             image.function_bounds_slice().iter().filter(|b| b.parent.is_none()).map(|b| b.start),
         );
-        Self { dis, seeds, bounds }
+        Self { dis, seeds, bounds, chunks: chunks.clone() }
     }
 
     fn limit(&self, entry: u64) -> Option<u64> {
         self.bounds.iter().find(|(b, _)| *b == entry).map(|(_, e)| *e)
+    }
+
+    /// CFG функции, как его строит запрос `cfg`: до конца записи `.pdata`
+    /// и по её кускам.
+    fn cfg(&self, image: &Image, entry: u64) -> vect_ir::Cfg {
+        let extent = self.chunks.extent(entry, self.limit(entry));
+        vect_analysis::recover_cfg_in(image, &self.dis, entry, extent, &AllReturn, &|| false)
+            .expect("a stop that never fires")
     }
 
     /// Таблица снятий по Low, ядрами: каждая константная цель `Call` из
@@ -84,7 +93,7 @@ impl Direct {
             if op.code != OpCode::Call || found.binary_search(&t.offset).is_err() {
                 continue;
             }
-            let cfg = recover_cfg(image, &self.dis, t.offset, self.limit(t.offset));
+            let cfg = self.cfg(image, t.offset);
             let purge = stack_purge(&lift_function(image, &self.dis, &cfg, lifter)).unwrap_or(0);
             if purge != 0 {
                 out.insert(low.ir.addr_of(id), purge);
@@ -98,7 +107,7 @@ impl Direct {
 fn functions_and_bounds_agree_with_the_cores() {
     each_image(|path, db, img| {
         let image: &Image = img.parsed(&db);
-        let direct = Direct::of(image);
+        let direct = Direct::of(image, vect_db::queries::function_chunks(&db, img));
         assert_eq!(function_bounds(&db, img), &direct.bounds, "{path}");
         // Бинарный поиск по `bounds_by_start` = прежний линейный `find`.
         let by_start = bounds_by_start(&db, img);
@@ -108,7 +117,16 @@ fn functions_and_bounds_agree_with_the_cores() {
             let binary = by_start.binary_search_by_key(&s, |&(b, _)| b).ok().map(|i| by_start[i].1);
             assert_eq!(binary, linear, "{path}: {s:#x}");
         }
-        let expected = discover_functions(image, &direct.dis, &direct.seeds, &direct.bounds);
+        // Куски функций — те же, что видит запрос (`function_chunks`).
+        let chunks = vect_db::queries::function_chunks(&db, img);
+        let expected = vect_analysis::discover_functions_checked(
+            image,
+            &direct.dis,
+            &direct.seeds,
+            &[],
+            &direct.bounds,
+            chunks,
+        );
         assert!(!expected.is_empty(), "{path}: no functions found");
         assert_eq!(functions(&db, img), &expected, "{path}");
     });
@@ -118,7 +136,7 @@ fn functions_and_bounds_agree_with_the_cores() {
 fn cfg_vir_low_and_vir_ssa_agree_with_the_cores_on_the_first_functions() {
     each_image(|path, db, img| {
         let image: &Image = img.parsed(&db);
-        let direct = Direct::of(image);
+        let direct = Direct::of(image, vect_db::queries::function_chunks(&db, img));
         let lifter = X86Lifter::new(image.bits());
         let started = std::time::Instant::now();
         let found = functions(&db, img);
@@ -128,7 +146,7 @@ fn cfg_vir_low_and_vir_ssa_agree_with_the_cores_on_the_first_functions() {
         let mut purged = 0usize;
         for entry in sample {
             let f = Function::new(&db, entry);
-            let expected_cfg = recover_cfg(image, &direct.dis, entry, direct.limit(entry));
+            let expected_cfg = direct.cfg(image, entry);
             assert_eq!(cfg(&db, img, f), &expected_cfg, "{path}: cfg of {entry:#x}");
             let expected_low = lift_function(image, &direct.dis, &expected_cfg, &lifter);
             assert_eq!(vir_low(&db, img, f), &expected_low, "{path}: vir_low of {entry:#x}");

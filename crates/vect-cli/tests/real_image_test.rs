@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use vect_analysis::{discover_functions, recover_cfg};
+use vect_analysis::{AllReturn, FunctionChunks, discover_functions, recover_cfg, recover_cfg_in};
 use vect_db::queries::{Function, cfg};
 use vect_disasm::Disassembler;
 use vect_image::Image;
@@ -78,7 +78,10 @@ fn x86_system_dlls_yield_plausible_function_sets() {
 
 /// С A4 подкоманда `cfg` берёт граф из базы. Печатать она обязана то же,
 /// что печатала по ядру напрямую: обе строки — из той же функции печати,
-/// на входной функции notepad64, и сравниваются целиком.
+/// на входной функции notepad64, и сравниваются целиком. Прямой путь — с
+/// теми же пределами функции, что у базы ([`FunctionChunks`]): куски
+/// `.pdata` её, переход на чужое начало `.pdata` — хвост (вход notepad
+/// кончается `jmp __scrt_common_main_seh`); и на первой многоблочной.
 #[test]
 fn cfg_through_the_database_prints_what_the_direct_path_printed() {
     let path = r"C:\Windows\System32\notepad.exe";
@@ -90,14 +93,31 @@ fn cfg_through_the_database_prints_what_the_direct_path_printed() {
     let image = Image::open(&file).expect("valid PE");
     let dis = Disassembler::new(image.bits()).expect("32 or 64");
     let entry = image.entry_point().expect("у exe есть точка входа");
-    let limit = image.function_bounds_slice().iter().find(|b| b.start == entry).map(|b| b.end);
-    let direct = vect_print::cfg(entry, &recover_cfg(&image, &dis, entry, limit));
-
+    let bounds = image.function_bounds_slice();
+    let chunks =
+        FunctionChunks::new(bounds.iter().filter_map(|b| b.parent.map(|p| (p, b.start, b.end))))
+            .with_entries(bounds.iter().map(|b| b.start));
     let (db, img) = vect_db::open(&file).expect("valid PE");
-    let through_db = vect_print::cfg(entry, cfg(&db, img, Function::new(&db, entry)));
-
-    assert!(direct.lines().count() > 2, "у входной функции больше одного блока:\n{direct}");
+    let both = |start: u64| {
+        let limit = bounds.iter().find(|b| b.start == start).map(|b| b.end);
+        let extent = chunks.extent(start, limit);
+        let direct =
+            recover_cfg_in(&image, &dis, start, extent, &AllReturn, &|| false).expect("без отмены");
+        let direct = vect_print::cfg(start, &direct);
+        let through_db = vect_print::cfg(start, cfg(&db, img, Function::new(&db, start)));
+        (direct, through_db)
+    };
+    let (direct, through_db) = both(entry);
     assert_eq!(through_db, direct);
+    // Вход notepad — `call; jmp` в CRT: один блок. Многоблочная функция —
+    // первая первичная запись `.pdata` больше чем в два блока.
+    let big = bounds
+        .iter()
+        .filter(|b| b.parent.is_none())
+        .map(|b| both(b.start))
+        .find(|(direct, _)| direct.lines().count() > 3)
+        .expect("в notepad есть функция больше чем в два блока");
+    assert_eq!(big.1, big.0);
 }
 
 /// Строка времени в переписи SSA печатается только когда время передано:
