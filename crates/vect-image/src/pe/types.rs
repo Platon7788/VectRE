@@ -55,7 +55,7 @@ impl Image {
             Ok(types) => Ok(Some(Ok(types))),
             Err(PeRttiError::Cancelled) => Err(Cancelled),
             // Не x86/AMD64 — не изъян модуля: фраза с уровнем Info (F22).
-            Err(PeRttiError::UnsupportedMachine { machine }) => Ok(Some(Err(format!(
+            Err(PeRttiError::UnsupportedMachine { machine, .. }) => Ok(Some(Err(format!(
                 "{NOT_THIS_MACHINE} {machine:#06x} (rdex recovers the types of x86 and AMD64 modules)"
             )))),
             Err(e) => Ok(Some(Err(e.to_string()))),
