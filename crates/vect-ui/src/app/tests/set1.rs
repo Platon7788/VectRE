@@ -81,9 +81,34 @@ fn last_text(app: &App, tab: SettingsTab) -> &'static str {
     let loc = app.locale();
     match tab {
         SettingsTab::Program => loc.t(Key::SettingsAutosaveLogsHint),
-        SettingsTab::Projects => loc.t(Key::SettingsSamplesDirHint),
-        SettingsTab::Mcp => loc.t(Key::SettingsMcpCopyCmd),
+        SettingsTab::Projects => loc.t(Key::SettingsAutosaveAutoanalyzeHint),
+        SettingsTab::Mcp => loc.t(Key::SettingsAdvanced),
     }
+}
+
+/// SET-2 (владелец): флажки индекса функций — в конце вкладки «Проекты»
+/// (пишут в `.vectre`), журнал консоли — в конце «Программы»; отдельный
+/// `vectre-mcp` свёрнут под «Дополнительно».
+#[test]
+fn the_index_autosave_is_in_projects_and_the_standalone_server_is_folded() {
+    let size = egui::vec2(MIN_SIZE[0], MIN_SIZE[1]);
+    let at_end = |tab: SettingsTab| {
+        let (mut app, ctx, win) = settings_at(tab, SCREEN, egui::pos2(200.0, 120.0), size);
+        let shapes = wheel_to_end(&mut app, &ctx, SCREEN, win.center());
+        (app.locale(), shapes)
+    };
+    let (loc, program) = at_end(SettingsTab::Program);
+    let index = loc.t(Key::SettingsAutosaveDiscover);
+    assert!(text_rect(&program, loc.t(Key::SettingsAutosaveLogs)).is_some(), "log in «Программа»");
+    assert!(text_rect(&program, index).is_none(), "the index flags left «Программа»");
+    let (_, projects) = at_end(SettingsTab::Projects);
+    assert!(text_rect(&projects, index).is_some(), "the index flags are in «Проекты»");
+    let (_, mcp) = at_end(SettingsTab::Mcp);
+    assert!(text_rect(&mcp, loc.t(Key::SettingsAdvanced)).is_some(), "«Дополнительно»");
+    assert!(
+        text_rect(&mcp, loc.t(Key::SettingsMcpCopyUrl)).is_none(),
+        "the standalone server is folded by default"
+    );
 }
 
 #[test]

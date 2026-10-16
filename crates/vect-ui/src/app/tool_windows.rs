@@ -60,12 +60,14 @@ pub(super) const RENAME_WINDOW: WindowSpec = WindowSpec::fixed([320.0, 220.0], [
 
 /// «Настройки»: при первом открытии — по центру области окон
 /// (`default_pos_centered` крейта), размер — в пределах
-/// `settings::view::{MIN_SIZE, MAX_SIZE}`.
+/// `settings::view::{MIN_SIZE, MAX_SIZE}`; Esc закрывает, как Импорты /
+/// Поиск / Типы (владелец, SET-2).
 pub(super) const SETTINGS_WINDOW: WindowSpec = WindowSpec::sized_centered(
     settings::view::SIZE,
     settings::view::MIN_SIZE,
     settings::view::MAX_SIZE,
-);
+)
+.escape_closes();
 
 impl App {
     /// «Настройки» — инструментальное окно (`egui-window`), не модалка:

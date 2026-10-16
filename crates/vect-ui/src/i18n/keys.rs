@@ -382,6 +382,7 @@ macro_rules! main_keys {
         "wall {w} ms (queue {q} ms), answer {b}",
     ),
     SettingsMcpServerTitle => ("Отдельный сервер vectre-mcp", "Standalone vectre-mcp server"),
+    SettingsAdvanced => ("Дополнительно", "Advanced"),
     HubProjects => ("Проекты", "Projects"),
     HubAccept => ("Принять", "Accept"),
     HubCancel => ("Отмена", "Cancel"),
