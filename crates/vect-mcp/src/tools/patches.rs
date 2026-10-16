@@ -31,7 +31,7 @@ impl VectServer {
 
     #[tool(
         name = "perf",
-        description = "Последние отчёты о времени анализа (LOG-1): открытие, поиск функций, переписи — строка человеку и машинная `perf v=2 key=value`; ключи — `docs/perf-log.md`",
+        description = "Последние отчёты о времени анализа (LOG-1): открытие, поиск функций, переписи — строка человеку и машинная `perf v=3 key=value`; ключи — `docs/perf-log.md`",
         output_schema = schema_for_type::<PerfOut>()
     )]
     async fn perf(

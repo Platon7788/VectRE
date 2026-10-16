@@ -31,6 +31,7 @@ pub(crate) mod diag;
 mod identity;
 mod manifest;
 pub(crate) mod memory;
+pub(crate) mod passport;
 mod plan;
 #[cfg(test)]
 mod tests;
