@@ -61,8 +61,10 @@
 /// вместе с любым изменением, которое меняет список функций при тех же
 /// байтах, seed'ах и фактах rdex**: `discovery.rs` здесь, запросы
 /// обнаружения `vect-db` (семена, фильтры экспорта, слоты указателей),
-/// правила `noreturn`/`purge`, влияющие на границы.
-pub const DISCOVERY_ANALYZER: &str = "discovery-v1";
+/// правила `noreturn`/`purge`, влияющие на границы. v2 — DUMP-SEED
+/// (семена паспорта дампера, поиск прологов в коде без затравок, бюджет
+/// проверки кандидата).
+pub const DISCOVERY_ANALYZER: &str = "discovery-v2";
 
 mod cfg_recovery;
 mod code_source;
@@ -72,6 +74,7 @@ mod lift_function;
 mod noreturn;
 pub mod oracle2;
 mod passes;
+mod prologue;
 mod purge;
 pub mod scc;
 mod ssa_build;
@@ -80,8 +83,8 @@ mod ssa_metrics;
 pub use cfg_recovery::{recover_cfg, recover_cfg_until, recover_cfg_with};
 pub use code_source::CodeSource;
 pub use discovery::{
-    DiscoveryCancelled, DiscoveryProgress, clamp_overlapping_bounds, clear_cancel, clear_progress,
-    direct_call_targets, discover_functions, discover_functions_cancellable,
+    DiscoveryCancelled, DiscoveryProgress, SANE_INSNS_MAX, clamp_overlapping_bounds, clear_cancel,
+    clear_progress, direct_call_targets, discover_functions, discover_functions_cancellable,
     discover_functions_checked, discovery_stage, install_cancel, install_progress,
     installed_cancel,
 };
@@ -91,6 +94,7 @@ pub use noreturn::{
     is_noreturn_import, slot_of, solve_noreturn, solve_noreturn_until, summarize, summarize_until,
 };
 pub use passes::{eliminate_dead, fold_conditions, propagate_copies, run_passes};
+pub use prologue::seedless_starts;
 pub use purge::stack_purge;
 pub use ssa_build::{SsaBuildError, build_ssa, build_ssa_with_purges};
 pub use ssa_metrics::{FlagMetrics, flag_metrics};

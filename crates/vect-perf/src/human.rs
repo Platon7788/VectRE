@@ -189,6 +189,8 @@ fn source_name(k: SourceKey, lang: Lang) -> &'static str {
         (SourceKey::User, Lang::Ru) => "пользователь",
         (SourceKey::Pointers, Lang::En) => "pointers",
         (SourceKey::Pointers, Lang::Ru) => "указатели",
+        (SourceKey::Scan, Lang::En) => "prologue scan",
+        (SourceKey::Scan, Lang::Ru) => "поиск прологов",
         (SourceKey::Calls, Lang::En) => "calls",
         (SourceKey::Calls, Lang::Ru) => "вызовы",
     }

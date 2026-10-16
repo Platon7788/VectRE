@@ -2,8 +2,9 @@ use vect_disasm::{Disassembler, Flow, Insn};
 use vect_ir::{Cfg, ImageHashMap, ImageHashSet};
 
 use crate::CodeSource;
-use crate::cfg_recovery::recover_cfg_until;
+use crate::cfg_recovery::{STOP_CHECK_EVERY, recover_cfg_until};
 use crate::noreturn::AllReturn;
+use crate::prologue::{starts_like_a_function, starts_with_prologue};
 
 /// Найти начала функций образа.
 ///
@@ -139,6 +140,12 @@ pub fn discover_functions_cancellable(
     discover(code, dis, seeds, checked, bounds, flag.as_deref())
 }
 
+/// Сколько инструкций спуска проверка кандидата-эвристики
+/// (`Cancel::sane`) проходит до отказа: у семян таблиц указателей,
+/// неискажённых экспортов и начал по прологу. Доверенные семена (`.pdata`,
+/// вход, таблицы загрузчика) бюджета не имеют.
+pub const SANE_INSNS_MAX: usize = 1 << 18;
+
 /// Флаг отмены обхода. Опрос — одно `Relaxed`-чтение атомика, поэтому
 /// смотрят на него на каждом шаге: прежде (раз в 64 корня) один корень на
 /// 29 МБ нулей Engine.dll стоил 10–20 с, и отмена ждала минуты.
@@ -167,14 +174,28 @@ impl Cancel<'_> {
             .ok_or(DiscoveryCancelled)
     }
 
-    /// [`sane_function`] с опросом флага внутри спуска.
+    /// [`sane_function`] с опросом флага внутри спуска и бюджетом
+    /// [`SANE_INSNS_MAX`]: кандидат-эвристика, чей спуск идёт дальше, —
+    /// не функция (мусор протектора, данные), а не повод для обхода
+    /// мегабайт на каждого кандидата (CRASH-CLM).
     fn sane(
         &self,
         code: &dyn CodeSource,
         dis: &Disassembler,
         addr: u64,
     ) -> Result<bool, DiscoveryCancelled> {
-        sane_function(code, dis, addr, &|| self.raised()).ok_or(DiscoveryCancelled)
+        // Спуск опрашивает пробу раз в `STOP_CHECK_EVERY` инструкций в
+        // каждом из двух проходов.
+        let polls = std::cell::Cell::new(0usize);
+        let over = || {
+            polls.set(polls.get() + 1);
+            polls.get() >= 2 * SANE_INSNS_MAX / STOP_CHECK_EVERY
+        };
+        match sane_function(code, dis, addr, &|| self.raised() || over()) {
+            Some(sane) => Ok(sane),
+            None if self.raised() => Err(DiscoveryCancelled),
+            None => Ok(false),
+        }
     }
 }
 
@@ -458,79 +479,6 @@ fn data_pointer_seeds(
     }
     out.sort_unstable();
     Ok(out)
-}
-
-/// «Адрес выглядит как начало функции»: он числится в `bounds` (границы
-/// `.pdata`), либо предыдущего байта нет (начало диапазона), либо этот
-/// байт — типичный «хвост» кода перед функцией: `int3` (0xCC), `ret`
-/// (0xC3), `nop` (0x90) или второй байт `ud2` (0x0B). Пропуск отсеивает
-/// середины функций, на которые случайно указывают биты данных.
-fn starts_like_a_function(code: &dyn CodeSource, addr: u64, bounds: &Bounds) -> bool {
-    if bounds.end_of(addr).is_some() {
-        return true;
-    }
-    let Some(prev) = addr.checked_sub(1) else {
-        return true;
-    };
-    match code.bytes_at(prev, 1) {
-        None => true,
-        Some(b) => matches!(b[0], 0xCC | 0xC3 | 0x90 | 0x0B),
-    }
-}
-
-/// Первые байты кандидата похожи на пролог функции. Дополнительный фильтр
-/// прохода C2 по указателям в данных: `starts_like_a_function` пропустит
-/// середину функции, у которой перед ней в коде оказался `ret`/`int3`;
-/// прологовый набор (`push`, `sub rsp,imm`, thunk `jmp`, hot-patch
-/// `mov edi,edi`) отсеивает такие середины без специального `.pdata`.
-fn starts_with_prologue(code: &dyn CodeSource, addr: u64, bits: u32) -> bool {
-    // Хватает 4 байт для любого признака ниже; ближе к концу секции
-    // берём столько, сколько удаётся, но минимум 2 (пролог короче не бывает).
-    let Some(bytes) = (2..=4).rev().find_map(|n| code.bytes_at(addr, n)) else {
-        return false;
-    };
-    let b0 = bytes[0];
-    // `jmp rel32`, `jmp rel8`, `jmp [imm]` — thunks (impruntime, IAT).
-    if b0 == 0xE9 || b0 == 0xEB {
-        return true;
-    }
-    if b0 == 0xFF && bytes.len() >= 2 && matches!(bytes[1], 0x25 | 0x15) {
-        return true;
-    }
-    // `nop` (F3 90 endbr / 90 padding), `int3` — редко пролог, но
-    // MS hot-patchable функции иногда начинаются с `90` (endbr64 = `F3 0F 1E FA`).
-    if b0 == 0xF3 && bytes.len() >= 4 && bytes[..4] == [0xF3, 0x0F, 0x1E, 0xFA] {
-        return true; // endbr64
-    }
-    match bits {
-        64 => {
-            // REX.W префикс + `sub rsp, imm` / `push rbp` / `mov [rsp+…], reg` /
-            // REX-префикс + `push r8..r15` (`41 5x`).
-            if b0 == 0x55 {
-                return true; // push rbp
-            }
-            if (0x40..=0x4F).contains(&b0) && bytes.len() >= 2 {
-                // REX-префикс, следующая инструкция — push/sub rsp/mov.
-                let b1 = bytes[1];
-                return matches!(b1, 0x50..=0x57) // push reg
-                    || (b1 == 0x83 && bytes.len() >= 3 && bytes[2] == 0xEC) // sub rsp, imm8
-                    || (b1 == 0x81 && bytes.len() >= 3 && bytes[2] == 0xEC) // sub rsp, imm32
-                    || (b1 == 0x89 || b1 == 0x8B); // mov [rsp+…], reg / mov reg, [rsp+…]
-            }
-            // `mov edi, edi` hot-patch (`8B FF`) — WinAPI на x64 тоже.
-            b0 == 0x8B && bytes.len() >= 2 && bytes[1] == 0xFF
-        }
-        _ => {
-            // x86: push reg (50..57), sub esp,imm (83 EC / 81 EC), mov edi,edi (8B FF),
-            // xor ebp,ebp (33 ED / 31 ED) — стартовые wrappers.
-            matches!(b0, 0x50..=0x57)
-                || (b0 == 0x83 && bytes.len() >= 2 && bytes[1] == 0xEC)
-                || (b0 == 0x81 && bytes.len() >= 2 && bytes[1] == 0xEC)
-                || (b0 == 0x8B && bytes.len() >= 2 && bytes[1] == 0xFF)
-                || (b0 == 0x33 && bytes.len() >= 2 && bytes[1] == 0xED)
-                || (b0 == 0x31 && bytes.len() >= 2 && bytes[1] == 0xED)
-        }
-    }
 }
 
 /// Границы `.pdata` для анализа: запись, чей конец заходит за начало

@@ -27,6 +27,7 @@ pub(super) struct DumpManifest {
     /// v1: главный модуль.
     pub main: Option<ModuleEntry>,
     /// v1: остальные модули.
+    #[serde(deserialize_with = "nullable")]
     pub sidecars: Vec<ModuleEntry>,
     /// v2: все модули с базами (вместо `main` + `sidecars` или рядом).
     pub modules: Option<Vec<ModuleEntry>>,
@@ -35,6 +36,41 @@ pub(super) struct DumpManifest {
     /// Имя файла регионов рядом (v1 — всегда).
     pub loose_regions_manifest: Option<String>,
     pub dumper: Option<Dumper>,
+    /// v2: что о модулях записал загрузчик ОС (`LDR_DATA_TABLE_ENTRY`) —
+    /// база, размер, точка входа. Протектор вправе затереть
+    /// `AddressOfEntryPoint` в памяти, загрузчик свою запись хранит.
+    #[serde(deserialize_with = "nullable")]
+    pub module_observations: Vec<Observation>,
+    /// v2: потоки процесса на момент снятия.
+    #[serde(deserialize_with = "nullable")]
+    pub threads: Vec<Thread>,
+}
+
+/// v2 `module_observations[]`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Observation {
+    pub base: Option<Value>,
+    pub size: Option<u64>,
+    pub entry_point: Option<Value>,
+}
+
+/// v2 `threads[]`: адрес, с которого ОС запустила поток.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Thread {
+    pub start_address: Option<Value>,
+}
+
+/// `null` в поле, у которого есть пустое значение (список, число), —
+/// пустое значение: дампер v2 пишет `"holes": null` у свободных регионов, и
+/// `#[serde(default)]` закрывает только отсутствие поля, не `null`.
+fn nullable<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 /// `process`.
@@ -72,6 +108,9 @@ pub(super) struct ModuleEntry {
     pub size: Option<u64>,
     /// v2: `"memory"` или `"file"`.
     pub layout: Option<String>,
+    /// v2: файл для анализа (PE с восстановленными импортами) рядом с
+    /// `file` — тот, что открывает пользователь.
+    pub analysis_file: Option<String>,
 }
 
 /// Регион.
@@ -84,11 +123,13 @@ pub(super) struct RegionEntry {
     pub category: Option<String>,
     pub file: Option<String>,
     pub non_resident_bytes: Option<u64>,
+    #[serde(deserialize_with = "nullable")]
     pub hints: Vec<String>,
     /// v2: `"image"` / `"mapped"` / `"private"`.
     #[serde(rename = "type")]
     pub kind: Option<String>,
     /// v2: нечитаемые куски внутри региона.
+    #[serde(deserialize_with = "nullable")]
     pub holes: Vec<Hole>,
     pub skip_reason: Option<String>,
 }
@@ -97,7 +138,9 @@ pub(super) struct RegionEntry {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct Hole {
+    #[serde(deserialize_with = "nullable")]
     pub offset: u64,
+    #[serde(deserialize_with = "nullable")]
     pub size: u64,
 }
 
@@ -106,6 +149,7 @@ pub(super) struct Hole {
 #[serde(default)]
 pub(super) struct RegionsManifest {
     pub bitness: Option<u64>,
+    #[serde(deserialize_with = "nullable")]
     pub regions: Vec<RegionEntry>,
 }
 

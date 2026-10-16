@@ -13,9 +13,10 @@ use crate::module_index::ModuleIndex;
 use crate::section_table::{
     self, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE, disjoint as disjoint_spans,
 };
-use crate::seeds::{self, SeedEntry};
+use crate::seeds::{self, SeedEntry, merge_seeds};
 
 mod error;
+mod passport;
 mod types;
 
 pub use error::ImageError;
@@ -128,26 +129,6 @@ fn check_pe_file_size(len: u64) -> Result<(), ImageError> {
         )));
     }
     Ok(())
-}
-
-/// Слить семена таблиц загрузчика (`seeds`, по возрастанию адреса, без
-/// дублей) с семенами таблиц указателей (`pointer`, так же). Адрес, который
-/// есть в обоих, остаётся за `seeds`: GuardCf / TlsCallback / SeHandler
-/// специфичнее, чем «просто слот таблицы».
-///
-/// IMG-4: раньше дубль искался `binary_search` по вектору, в который тут же
-/// дописывались элементы — отсортированным он уже не был, и поиск мог и
-/// пропустить дубль, и потерять слот. Теперь поиск — по исходному срезу.
-fn merge_seeds(seeds: Vec<SeedEntry>, pointer: Vec<SeedEntry>) -> Vec<SeedEntry> {
-    let extra: Vec<SeedEntry> = pointer
-        .into_iter()
-        .filter(|p| seeds.binary_search_by_key(&p.addr, |s| s.addr).is_err())
-        .collect();
-    let mut merged = seeds;
-    merged.extend(extra);
-    merged.sort_by_key(|s| s.addr);
-    merged.dedup_by_key(|s| s.addr);
-    merged
 }
 
 /// Исполняемые секции как отсортированные непересекающиеся диапазоны:
@@ -279,7 +260,8 @@ impl Image {
         // RGN-1: папка дампа регионов — каталог или её манифест.
         if let Some(o) = crate::snapshot::open_path(path, cancel) {
             let o = o?;
-            return Self::from_dump(o.dump, o.sections, o.modules, o.meta, o.diagnostics, cancel);
+            return Self::from_dump(o.dump, o.sections, o.modules, o.meta, o.diagnostics, cancel)
+                .map(|image| image.with_folder_passport(path));
         }
         // RGN-3: сырой регион — по имени `region_…` или по ответу для пути.
         if let Some(o) = crate::region::open(path) {
@@ -309,7 +291,7 @@ impl Image {
         })?;
         let file = std::fs::read(path)
             .map_err(|e| ImageError::NotAPe(format!("reading {}: {e}", path.display())))?;
-        Self::open_pe(&file, cancel)
+        Self::open_pe(&file, cancel).map(|image| image.with_module_passport(path))
     }
 
     /// То же, что [`open`](Self::open): байты, не путь. Дамп из байтов не

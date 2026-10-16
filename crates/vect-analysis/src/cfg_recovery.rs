@@ -60,7 +60,7 @@ pub fn recover_cfg_with(
 
 /// Сколько инструкций спуск декодирует между опросами `stop` в
 /// [`recover_cfg_until`]: тысячи инструкций — десятые доли миллисекунды.
-const STOP_CHECK_EVERY: usize = 4096;
+pub(crate) const STOP_CHECK_EVERY: usize = 4096;
 
 /// [`recover_cfg`], которое можно прервать: `stop` опрашивается каждые
 /// `STOP_CHECK_EVERY` декодированных инструкций, `true` — `None`, графа

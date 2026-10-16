@@ -148,6 +148,9 @@ pub(crate) struct SeedSets {
     pub(crate) pdata: Vec<u64>,
     pub(crate) pdb: Vec<u64>,
     pub(crate) user: Vec<u64>,
+    /// Начала по прологу в исполняемых секциях без единой доверенной
+    /// затравки (DUMP-SEED); все — и в `checked`.
+    pub(crate) scan: Vec<u64>,
     pub(crate) checked: Vec<u64>,
 }
 
@@ -161,7 +164,8 @@ impl SeedSets {
                 + self.loader.len()
                 + self.pdata.len()
                 + self.pdb.len()
-                + self.user.len(),
+                + self.user.len()
+                + self.scan.len(),
         );
         seeds.extend_from_slice(&self.exports);
         seeds.extend(self.entry);
@@ -169,6 +173,7 @@ impl SeedSets {
         seeds.extend_from_slice(&self.pdata);
         seeds.extend_from_slice(&self.pdb);
         seeds.extend_from_slice(&self.user);
+        seeds.extend_from_slice(&self.scan);
         seeds
     }
 }
@@ -240,8 +245,17 @@ pub(crate) fn seed_sets(db: &dyn Db, img: ImageInput) -> SeedSets {
     pdb.dedup();
     let procedures: std::collections::BTreeSet<_> =
         symbols.iter().filter(|f| f.len > 0).map(|f| f.addr).collect();
-    let mut sets =
-        SeedSets { exports, entry, loader, pointers, pdata, pdb, user, checked: Vec::new() };
+    let mut sets = SeedSets {
+        exports,
+        entry,
+        loader,
+        pointers,
+        pdata,
+        pdb,
+        user,
+        scan: Vec::new(),
+        checked: Vec::new(),
+    };
     let mut checked = sets.pointers.clone();
     checked.extend(unproven);
     checked.extend(
@@ -259,8 +273,40 @@ pub(crate) fn seed_sets(db: &dyn Db, img: ImageInput) -> SeedSets {
         checked.retain(|a| hits.get(a).copied().unwrap_or(0) <= 1);
         checked.dedup();
     }
+    // Доказательство затравки — семя без проверки кода: слот таблицы
+    // указателей или неискажённый экспорт, которых проверка ещё может
+    // отвергнуть, секцию затравленной не делают.
+    let firm: Vec<u64> =
+        sets.trusted().into_iter().filter(|a| checked.binary_search(a).is_err()).collect();
+    sets.scan = seedless_scan(db, img, &firm);
+    checked.extend_from_slice(&sets.scan);
+    checked.sort_unstable();
+    checked.dedup();
     sets.checked = checked;
     sets
+}
+
+/// DUMP-SEED: кандидаты в начала функций в исполняемых секциях, куда не
+/// ведёт ни одна доверенная затравка без проверки кода (`trusted`). Так бывает у образа, чей
+/// вход затёр протектор (антидамп): 32-битный exe без `.pdata` и экспортов
+/// иначе даёт ноль функций. У обычного образа в каждой секции кода есть
+/// затравка — список пуст, и обнаружение не меняется. Каждый кандидат идёт
+/// через проверку кода (`checked`), с бюджетом спуска
+/// `vect_analysis::SANE_INSNS_MAX`.
+fn seedless_scan(db: &dyn Db, img: ImageInput, trusted: &[u64]) -> Vec<u64> {
+    let image = img.parsed(db);
+    let mut trusted = trusted.to_vec();
+    trusted.sort_unstable();
+    let code = PageSource::new(db, img);
+    let mut out = Vec::new();
+    for s in image.sections().iter().filter(|s| s.executable && s.start < s.end) {
+        let i = trusted.partition_point(|&a| a < s.start);
+        if trusted.get(i).is_some_and(|&a| a < s.end) {
+            continue;
+        }
+        out.extend(vect_analysis::seedless_starts(&code, image.bits(), s.start, s.end));
+    }
+    out
 }
 
 /// Сколько байт записи `.pdata` смотрит [`pdata_seed`]: заполнитель у rdex —

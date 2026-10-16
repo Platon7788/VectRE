@@ -58,6 +58,13 @@ pub enum SeedKind {
     /// вынес со своей записью `.pdata`: продолжение funclet-а, а не начало
     /// функции (rdex R7, расхождение 2: карта его началом не считает).
     CxxSeparatedSegment,
+    /// Точка входа модуля по записи загрузчика ОС (`LDR_DATA_TABLE_ENTRY`)
+    /// из паспорта дампера: протектор затирает `AddressOfEntryPoint` в
+    /// памяти (антидамп), запись загрузчика остаётся.
+    LoaderEntry,
+    /// Адрес, с которого ОС запустила поток процесса (паспорт дампера), —
+    /// начало процедуры потока.
+    ThreadStart,
     Other,
 }
 
@@ -92,6 +99,26 @@ impl SeedKind {
     pub fn needs_code_check(self) -> bool {
         matches!(self, SeedKind::PointerTable | SeedKind::Other)
     }
+}
+
+/// Слить семена таблиц загрузчика (`seeds`, по возрастанию адреса, без
+/// дублей) с семенами таблиц указателей (`pointer`, так же). Адрес, который
+/// есть в обоих, остаётся за `seeds`: GuardCf / TlsCallback / SeHandler
+/// специфичнее, чем «просто слот таблицы».
+///
+/// IMG-4: раньше дубль искался `binary_search` по вектору, в который тут же
+/// дописывались элементы — отсортированным он уже не был, и поиск мог и
+/// пропустить дубль, и потерять слот. Теперь поиск — по исходному срезу.
+pub(crate) fn merge_seeds(seeds: Vec<SeedEntry>, pointer: Vec<SeedEntry>) -> Vec<SeedEntry> {
+    let extra: Vec<SeedEntry> = pointer
+        .into_iter()
+        .filter(|p| seeds.binary_search_by_key(&p.addr, |s| s.addr).is_err())
+        .collect();
+    let mut merged = seeds;
+    merged.extend(extra);
+    merged.sort_by_key(|s| s.addr);
+    merged.dedup_by_key(|s| s.addr);
+    merged
 }
 
 /// Одно семя: адрес по базе образа и его источник.
