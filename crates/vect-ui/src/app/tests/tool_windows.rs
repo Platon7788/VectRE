@@ -232,7 +232,7 @@ fn f3_toggles_the_graph_except_over_the_profiler_window() {
 fn settings_window_paints_its_tabs_and_closes_via_the_flag() {
     // «Настройки» — окно на `egui_window` (иконка ICON_SETTINGS, заголовок
     // `Key::SettingsTitle`), не модалка: вкладки Программа / Проекты / MCP
-    // внутри, опущенный флаг убирает окно, Esc его не трогает.
+    // внутри, опущенный флаг убирает окно, Esc тоже (SET-2).
     let mut app = App::new(|| {});
     app.phase = Phase::Main;
     let ctx = shell_ctx();
@@ -249,11 +249,12 @@ fn settings_window_paints_its_tabs_and_closes_via_the_flag() {
         let tab = loc.t(key);
         assert_eq!(text_count(&open, tab), text_count(&closed, tab) + 1, "tab {tab:?}");
     }
+    // SET-2 (владелец): Esc закрывает окно, как Импорты / Поиск / Типы.
     let _ = key_frame(&mut app, &ctx, egui::Key::Escape);
-    assert!(app.settings_open, "a window, not a modal: Esc leaves it open");
+    let _ = frame(&mut app, &ctx);
+    assert!(!app.settings_open, "Esc closes the settings window");
     assert_eq!(app.nav.selected, NavItem::Workspace);
 
-    app.settings_open = false;
     let again = frame(&mut app, &ctx);
     assert_eq!(text_count(&again, title), text_count(&closed, title));
     assert_eq!(text_count(&again, icon), text_count(&closed, icon));

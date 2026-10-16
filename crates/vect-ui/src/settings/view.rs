@@ -180,12 +180,23 @@ fn show_program_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bo
     changed |= show_names_setting(ui, tokens, settings);
     changed |= listing::show_listing_setting(ui, tokens, settings);
     changed |= memory::show_memory_setting(ui, tokens, settings);
-    changed |= show_autosave(ui, tokens, settings);
+    changed |= show_log_autosave(ui, tokens, settings);
     changed
 }
 
-/// «Автосохранение»: индекс функций проекта и журнал консоли.
-fn show_autosave(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
+/// «Автосохранение» программы: журнал консоли.
+fn show_log_autosave(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
+    let loc = settings.application.language;
+    let app = &mut settings.application;
+    heading(ui, tokens, loc.t(Key::SettingsAutosave), false);
+    let changed = ui.checkbox(&mut app.autosave_logs, loc.t(Key::SettingsAutosaveLogs)).changed();
+    hint(ui, tokens, loc.t(Key::SettingsAutosaveLogsHint));
+    changed
+}
+
+/// «Автосохранение» проекта: индекс функций пишется в `.vectre` — место
+/// флажков во вкладке «Проекты» (владелец, SET-2).
+fn show_index_autosave(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
     let loc = settings.application.language;
     let app = &mut settings.application;
     heading(ui, tokens, loc.t(Key::SettingsAutosave), false);
@@ -201,7 +212,6 @@ fn show_autosave(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool 
             Key::SettingsAutosaveAutoanalyze,
             Key::SettingsAutosaveAutoanalyzeHint,
         ),
-        (&mut app.autosave_logs, Key::SettingsAutosaveLogs, Key::SettingsAutosaveLogsHint),
     ] {
         changed |= ui.checkbox(value, loc.t(label)).changed();
         hint(ui, tokens, loc.t(help));
@@ -265,6 +275,7 @@ fn show_projects_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> b
     hint(ui, tokens, loc.t(Key::SettingsArtifactsDirHint));
     heading(ui, tokens, loc.t(Key::SettingsPlaces), false);
     places::show_places(ui, tokens, settings);
+    changed |= show_index_autosave(ui, tokens, settings);
     changed
 }
 
@@ -280,8 +291,17 @@ fn show_mcp_page(
     let mut changed = show_mcp_gui_section(ui, tokens, settings, mcp);
     heading(ui, tokens, loc.t(Key::SettingsMcpConnectTitle), false);
     connect::show_connect(ui, tokens, settings, mcp);
-    heading(ui, tokens, loc.t(Key::SettingsMcpServerTitle), false);
-    changed |= show_mcp_tab(ui, tokens, settings);
+    // Отдельный сервер ничего не меняет в GUI — только собирает команду и
+    // `mcp.json` для ручного запуска; его заменяет «Подключить агента»
+    // (stdio-мост). Свёрнут под «Дополнительно» (владелец, SET-2).
+    ui.add_space(FIELD_GAP);
+    egui::CollapsingHeader::new(loc.t(Key::SettingsAdvanced))
+        .id_salt("vect_settings_mcp_advanced")
+        .default_open(false)
+        .show(ui, |ui| {
+            heading(ui, tokens, loc.t(Key::SettingsMcpServerTitle), true);
+            changed |= show_mcp_tab(ui, tokens, settings);
+        });
     changed
 }
 
