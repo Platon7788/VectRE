@@ -1,5 +1,5 @@
 use iced_x86::code_asm::*;
-use vect_analysis::{CodeSource, discover_functions};
+use vect_analysis::{CodeSource, FunctionChunks, discover_functions};
 use vect_disasm::Disassembler;
 
 const ORIGIN: u64 = 0x1_4000_1000;
@@ -601,13 +601,34 @@ fn an_untrusted_seed_must_look_like_a_function_a_trusted_one_need_not() {
     let code = Slice { base: ORIGIN, bytes };
     let dis = Disassembler::new(32).expect("valid bitness");
 
-    let found = discover_functions_checked(&code, &dis, &[good, junk], &[good, junk], &[]);
+    let found = discover_functions_checked(
+        &code,
+        &dis,
+        &[good, junk],
+        &[good, junk],
+        &[],
+        &FunctionChunks::default(),
+    );
     assert_eq!(found, vec![good], "text promoted from an untrusted seed: {found:x?}");
     // Середина инструкции `mov` — тоже не функция.
-    let found = discover_functions_checked(&code, &dis, &[good + 1], &[good + 1], &[]);
+    let found = discover_functions_checked(
+        &code,
+        &dis,
+        &[good + 1],
+        &[good + 1],
+        &[],
+        &FunctionChunks::default(),
+    );
     assert!(!found.contains(&(good + 1)), "{found:x?}");
     // Доверенное семя не проверяется: так было и остаётся.
-    let found = discover_functions_checked(&code, &dis, &[good, junk], &[], &[]);
+    let found = discover_functions_checked(
+        &code,
+        &dis,
+        &[good, junk],
+        &[],
+        &[],
+        &FunctionChunks::default(),
+    );
     assert_eq!(found, vec![good, junk]);
 }
 
@@ -666,13 +687,30 @@ fn a_flag_raised_mid_walk_cancels_discovery_and_a_cleared_one_does_not() {
         flag: flag.clone(),
     };
     install_cancel(flag);
-    let cancelled = discover_functions_cancellable(&code, &dis, &[ORIGIN], &[], &[]);
+    let cancelled = discover_functions_cancellable(
+        &code,
+        &dis,
+        &[ORIGIN],
+        &[],
+        &[],
+        &FunctionChunks::default(),
+    );
     clear_cancel();
     assert_eq!(cancelled, Err(DiscoveryCancelled));
 
     // Без флага на потоке — полный список.
     let code = Slice { base: ORIGIN, bytes };
-    assert_eq!(discover_functions_cancellable(&code, &dis, &[ORIGIN], &[], &[]), Ok(full));
+    assert_eq!(
+        discover_functions_cancellable(
+            &code,
+            &dis,
+            &[ORIGIN],
+            &[],
+            &[],
+            &FunctionChunks::default()
+        ),
+        Ok(full)
+    );
 }
 
 /// Задержка отмены не зависит от размера одной функции: флаг смотрят и
@@ -718,7 +756,14 @@ fn a_flag_raised_inside_one_huge_function_stops_the_walk_within_a_few_thousand_r
         flag: flag.clone(),
     };
     install_cancel(flag);
-    let result = discover_functions_cancellable(&code, &dis, &[ORIGIN], &[], &[]);
+    let result = discover_functions_cancellable(
+        &code,
+        &dis,
+        &[ORIGIN],
+        &[],
+        &[],
+        &FunctionChunks::default(),
+    );
     clear_cancel();
     assert_eq!(result, Err(DiscoveryCancelled));
     let reads = code.reads.load(Ordering::Relaxed);

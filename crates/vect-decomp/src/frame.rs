@@ -95,7 +95,9 @@
 //!    `balanced` ниже станет `false`, и причина должна быть названа.
 //!    **Хвостовой выход** — `Branch`/`CBranch` на константу, не
 //!    являющуюся началом блока: `jmp f` вместо `call f; ret`, у `CBranch` —
-//!    тоже выход (по взятой ветке). Именно «не начало блока», а не «вне
+//!    тоже выход (по взятой ветке); и `BranchInd` из блока без преемников
+//!    (не таблица `switch`): переходник `jmp [__imp_x]`, хвостовой вызов по
+//!    указателю. Именно «не начало блока», а не «вне
 //!    `[entry_addr, end)`»: `recover_cfg` идёт за прямым `jmp` в чужое
 //!    тело, и его блоки могут лежать *ниже* входа — переходы между ними
 //!    внутренние (то же правило, что у DCE для точек выхода). SP в точке
@@ -176,6 +178,7 @@ mod calls;
 mod stack_slots;
 
 use calls::call_sites;
+pub(crate) use stack_slots::frame_escapes;
 use stack_slots::{slots, stack_args};
 
 /// Отношение значения к SP на входе.
@@ -397,8 +400,9 @@ pub fn analyze_frame_with(
     let Exits { returns, tails, purge, balanced } =
         exits(ssa, abi, &rel, &defs, noreturn_calls, &mut diagnostics);
     let Slots { slots, owners } = slots(ssa, abi, &rel, &defs, &calls, &mut diagnostics);
+    let escapes = frame_escapes(ssa, abi, &rel);
     for (i, c) in calls.iter_mut().enumerate() {
-        c.stack_args = stack_args(&slots, &owners, i, c, abi);
+        c.stack_args = stack_args(&slots, &owners, i, c, abi, &escapes);
     }
     let frame = Frame { rel, slots, calls, returns, tails, purge, balanced };
     if balanced && diagnostics.is_empty() {
@@ -697,11 +701,23 @@ fn exits(
         for (i, op) in b.ops.iter().enumerate() {
             match op.code {
                 OpCode::Return => {}
-                OpCode::Branch | OpCode::CBranch => {
-                    if !leaves(&starts, op) {
+                OpCode::Branch | OpCode::CBranch | OpCode::BranchInd => {
+                    // Косвенный переход из блока без преемников (не таблица
+                    // `switch`) — тоже выход: переходник `jmp [__imp_x]`,
+                    // хвостовой вызов через указатель. Без него у переходника
+                    // «нет выхода», и неполнота переходила на каждого, кто
+                    // его зовёт.
+                    let indirect = op.code == OpCode::BranchInd;
+                    if !(if indirect { b.succs.is_empty() } else { leaves(&starts, op) }) {
                         continue;
                     }
                     let sp = sp_before(ssa, abi, rel, b, i);
+                    // Косвенный — выход, только если кадр уже снят (SP входа):
+                    // со смещённым SP это переход внутри функции, чья таблица
+                    // не прочиталась (`switch`), а не хвост.
+                    if indirect && sp != Rel::Known(0) {
+                        continue;
+                    }
                     tails.push((op.addr, sp));
                     match sp {
                         Rel::Known(0) => {}
@@ -784,12 +800,16 @@ fn exits(
 
 /// Управление из функции не уходит: нет `BranchInd` (его цель не видна —
 /// может быть и выходом), и каждый блок без преемников кончается вызовом из
-/// `noreturn_calls` (последняя **инструкция** блока: за `Call` построитель
+/// `noreturn_calls` или ловушкой (`int 29h`, `ud2` — `Intrinsic`) (последняя
+/// **инструкция** блока: за `Call` построитель
 /// кладёт ещё сдвиг SP того же адреса).
 fn never_leaves(ssa: &SsaFunc, noreturn_calls: &[u64]) -> bool {
     ssa.blocks.iter().all(|b| {
         !b.ops.iter().any(|op| op.code == OpCode::BranchInd)
             && (!b.succs.is_empty()
+                // Ловушка (`int 29h` — `__fastfail`, `ud2`): дизассемблер
+                // кончает на ней блок без преемников, подъём — `Intrinsic`.
+                || b.ops.last().is_some_and(|last| matches!(last.code, OpCode::Intrinsic(_)))
                 || b.ops.last().is_some_and(|last| {
                     noreturn_calls.binary_search(&last.addr).is_ok()
                         && b.ops

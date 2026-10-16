@@ -207,18 +207,17 @@ const SWITCH_X86_RANGES_WHY: &str = "ranges@switch-x86-O2: two-level table; case
 /// G Task 3: C называет четыре цели, но это чужие функции; obj без их тел.
 const TRAP_INDIRECT_WHY: &str = "trap_indirect: C зовёт четыре цели; obj без их тел, 3 не гоняется";
 
-/// goto.c x64 O2 `find_pair`: `leave` без Const-адреса в High
-/// (`IndirectUnresolved`) — в C `__opaque_`, объект не исполним. Остальные
-/// goto.c O1/O2 были именным пропуском «register-φ vs PE»; с выходом из SSA
-/// (DQ-1) — 3=0 на 32 состояниях. Безымянный skip — fail.
-const GOTO_OPT_WHY: &str = "goto.c x64 O2 find_pair: IndirectUnresolved leave → __opaque_ in C";
+/// Именной leftover оракула 3 на `goto.c` O1/O2. Od сюда не входит. Пуст:
+/// goto.c O1/O2 были именным пропуском «register-φ vs PE» — с выходом из
+/// SSA (DQ-1) 3=0 на 32 состояниях; x64 O2 `find_pair` (`leave` без
+/// Const-адреса, `IndirectUnresolved`) — с кусками `.pdata` (STRUCT-RED):
+/// спуск идёт в `UNW_FLAG_CHAININFO`-куски `[100f, 106b)`, а не обрывается
+/// на конце первичной записи. Безымянный skip — fail.
+const NAMED_GOTO_OPT: &[(&str, &str, &str)] = &[];
 
-/// Именной leftover оракула 3 на `goto.c` O1/O2. Od сюда не входит.
-const NAMED_GOTO_OPT: &[(&str, &str, &str)] = &[("goto-x64-O2.exe", "find_pair", GOTO_OPT_WHY)];
-
-/// `done == false` на конструкторе — именной why. Безымянный — fail.
-const NAMED_DONE_FALSE: &[(&str, &str, &str)] =
-    &[("goto-x64-O2.exe", "find_pair", "IndirectUnresolved: leave has no Const addr in High")];
+/// `done == false` на конструкторе — именной why. Безымянный — fail. Пуст с
+/// STRUCT-RED (`find_pair`, см. [`NAMED_GOTO_OPT`]).
+const NAMED_DONE_FALSE: &[(&str, &str, &str)] = &[];
 
 /// Ждёт стадию **CS** (сводки функций: анализ сохранения регистров, входы и
 /// порча вызываемых снизу вверх по SCC графа вызовов). RV-H H1 (9e8c336)
@@ -445,8 +444,7 @@ fn named_done_false(bin: &str, func: &str) -> Option<&'static str> {
 fn leftover_lists_are_copied_not_expanded() {
     assert_eq!(LEFTOVER_HIGH.len(), 11);
     assert_eq!(NAMED_2PP.len(), 4);
-    assert_eq!(NAMED_GOTO_OPT.len(), 1);
-    assert!(NAMED_GOTO_OPT.iter().all(|(b, ..)| !b.contains("-Od")));
+    assert!(NAMED_GOTO_OPT.is_empty());
     assert!(NAMED_DONE_FALSE.iter().all(|(b, f, _)| named_oracle3_skip_3(b, f).is_some()));
 }
 
@@ -465,11 +463,7 @@ fn oracle3_skip_3_is_named_not_silent() {
     for bin in ctor_bins("goto", true) {
         for &func in GOTO {
             let skip = named_oracle3_skip_3(&bin, func);
-            if bin == "goto-x64-O2.exe" && func == "find_pair" {
-                assert_eq!(skip, Some(GOTO_OPT_WHY), "{func}@{bin}");
-            } else {
-                assert_eq!(skip, None, "{func}@{bin}: не leftover (DQ-1)");
-            }
+            assert_eq!(skip, None, "{func}@{bin}: не leftover (DQ-1, STRUCT-RED)");
         }
     }
     assert_eq!(named_oracle3_skip_3("cond-x64-Od.exe", "sign"), None);

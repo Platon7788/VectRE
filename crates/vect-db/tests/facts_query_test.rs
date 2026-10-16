@@ -119,6 +119,7 @@ fn resume_points_are_not_seeded_and_hide_no_code() {
             &seeds,
             &[],
             function_bounds(&db, img),
+            vect_db::queries::function_chunks(&db, img),
         )
         .into_iter()
         .collect();

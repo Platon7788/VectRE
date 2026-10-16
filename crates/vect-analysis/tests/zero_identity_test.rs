@@ -69,14 +69,16 @@ fn distinct_operands_remain_live_and_a_wrong_zero_is_detected() {
         },
         |ssa| {
             run_passes(ssa);
-            let op = ssa
+            // `xor rax, rax` поднимается записью нуля (идиома обнуления, не
+            // чтение rax): портится сама эта константа.
+            let zero = ssa
                 .blocks
                 .iter_mut()
                 .flat_map(|b| &mut b.ops)
-                .find(|op| op.code == OpCode::IntXor)
+                .flat_map(|op| op.inputs.iter_mut())
+                .find(|i| matches!(i, Operand::Const { value: 0, size: 8 }))
                 .unwrap();
-            op.code = OpCode::Copy;
-            op.inputs = vec![Operand::Const { value: 1, size: 8 }].into();
+            *zero = Operand::Const { value: 1, size: 8 };
         },
     );
     assert!(corrupted.is_err(), "oracle missed deliberately incorrect zero");

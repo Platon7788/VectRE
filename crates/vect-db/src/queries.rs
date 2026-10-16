@@ -20,10 +20,10 @@
 use rdex::facts::{MAX_PDATA_FILLER_RUN, PdataStart, pdata_start};
 use vect_analysis::oracle2::ImageMap;
 use vect_analysis::{
-    CallExits, ExitSummary, LiftedFunc, NoReturnTargets, SsaBuildError, SummaryOf,
-    build_ssa_with_purges, direct_callee, discover_functions_cancellable, is_noreturn_import,
-    lift_function, recover_cfg_until, run_passes, slot_of, solve_noreturn_until,
-    stack_purge as purge_of, summarize_until,
+    CallExits, ExitSummary, Extent, FunctionChunks, LiftedFunc, NoReturnTargets, SsaBuildError,
+    SummaryOf, build_ssa_with_purges, direct_callee, discover_functions_cancellable,
+    is_noreturn_import, lift_function, recover_cfg_in, run_passes, slot_of, solve_noreturn_until,
+    stack_purge as purge_of, summarize_in,
 };
 use vect_disasm::{Disassembler, Flow, Insn};
 use vect_ir::{Cfg, ImageHashMap, OpCode, Space, SsaFunc};
@@ -67,6 +67,45 @@ pub fn function_bounds(db: &dyn Db, img: ImageInput) -> Vec<(u64, u64)> {
     vect_analysis::clamp_overlapping_bounds(&declared)
 }
 
+/// Куски функций (записи `.pdata` с `UNW_FLAG_CHAININFO`) по началу
+/// первичной записи, к которой ведёт их цепочка, — с концами, усечёнными
+/// как в [`function_bounds`]. CFG, сводка выходов и обнаружение идут по
+/// функции и в её куски ([`Extent`]): MSVC `/O2` выносит туда эпилог и
+/// холодные пути, и без кусков спуск обрывался на первом переходе в них. За
+/// прямым переходом на начало чужой записи `.pdata` спуск не идёт — это
+/// хвостовой вызов.
+#[salsa::tracked(returns(ref))]
+pub fn function_chunks(db: &dyn Db, img: ImageInput) -> FunctionChunks {
+    let declared = img.parsed(db).function_bounds_slice();
+    let parent: ImageHashMap<u64, u64> =
+        declared.iter().filter_map(|b| b.parent.map(|p| (b.start, p))).collect();
+    // Цепочка длиннее числа записей — петля: владелец — где обход встал.
+    let root = |mut at: u64| {
+        for _ in 0..=parent.len() {
+            match parent.get(&at) {
+                Some(&p) if p != at => at = p,
+                _ => break,
+            }
+        }
+        at
+    };
+    let clamped = function_bounds(db, img);
+    FunctionChunks::new(
+        declared
+            .iter()
+            .zip(clamped)
+            .filter(|(b, _)| b.parent.is_some())
+            .map(|(b, &(start, end))| (root(b.start), start, end)),
+    )
+    .with_entries(declared.iter().map(|b| b.start))
+}
+
+/// Пределы спуска по функции с началом `entry`: конец её записи `.pdata`
+/// ([`limit_of`]) и её куски ([`function_chunks`]).
+fn extent_of(db: &dyn Db, img: ImageInput, entry: u64) -> Extent<'_> {
+    function_chunks(db, img).extent(entry, limit_of(db, img, entry))
+}
+
 /// Память образа для оракула 2: секции как сегменты машины, один раз на
 /// образ. Читает только `ImageInput.parsed` — байты как в файле, патчей
 /// не замечает: патч меняет код, который исполнитель получает через
@@ -94,6 +133,7 @@ pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
         &seeds,
         &sets.checked,
         function_bounds(db, img),
+        function_chunks(db, img),
     );
     match found {
         Ok(found) => {
@@ -402,11 +442,11 @@ fn limit_of(db: &dyn Db, img: ImageInput, entry: u64) -> Option<u64> {
 pub fn cfg<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Cfg {
     let _prof = prof_core::profile_scope!("db::cfg", "{:#x}", f.entry(db));
     let entry = f.entry(db);
-    let limit = limit_of(db, img, entry);
+    let extent = extent_of(db, img, entry);
     let dis = disassembler(img.parsed(db).bits());
     let exits = DbExits { db, img, slots: noreturn_slots(db, img) };
     let cancel = crate::cancel::poll(db);
-    recover_cfg_until(&PageSource::new(db, img), &dis, entry, limit, &exits, &|| {
+    recover_cfg_in(&PageSource::new(db, img), &dis, entry, extent, &exits, &|| {
         cancel.is_cancelled()
     })
     .unwrap_or_else(|| crate::cancel::unwind(db))
@@ -425,11 +465,11 @@ pub fn cfg<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Cfg {
 /// Отмена — как у [`cfg()`] (проба базы, раскрутка `salsa::Cancelled`).
 pub fn local_cfg(db: &dyn Db, img: ImageInput, entry: u64) -> Cfg {
     let _prof = prof_core::profile_scope!("db::local_cfg", "{:#x}", entry);
-    let limit = limit_of(db, img, entry);
+    let extent = extent_of(db, img, entry);
     let dis = disassembler(img.parsed(db).bits());
     let exits = NoReturnTargets { functions: &[], slots: noreturn_slots(db, img) };
     let cancel = crate::cancel::poll(db);
-    recover_cfg_until(&PageSource::new(db, img), &dis, entry, limit, &exits, &|| {
+    recover_cfg_in(&PageSource::new(db, img), &dis, entry, extent, &exits, &|| {
         cancel.is_cancelled()
     })
     .unwrap_or_else(|| crate::cancel::unwind(db))
@@ -522,10 +562,10 @@ fn exit_summary_of(
     slots: &[u64],
     stop: &dyn Fn() -> bool,
 ) -> ExitSummary {
-    let limit = limit_of(db, img, entry);
+    let extent = extent_of(db, img, entry);
     let dis = disassembler(img.parsed(db).bits());
     let exits = NoReturnTargets { functions: &[], slots };
-    summarize_until(&PageSource::new(db, img), &dis, entry, limit, &exits, stop)
+    summarize_in(&PageSource::new(db, img), &dis, entry, extent, &exits, stop)
         .unwrap_or_else(|| crate::cancel::unwind(db))
 }
 

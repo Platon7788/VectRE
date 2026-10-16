@@ -14,7 +14,9 @@ use super::export::OpKind;
 /// Функция VectRE.
 #[derive(Debug, Clone)]
 pub struct OurFunc {
-    /// Тело — блоки CFG, слитые в полуинтервалы по возрастанию.
+    /// Тело — блоки CFG, слитые в полуинтервалы по возрастанию; на начале
+    /// своего куска `.pdata` интервал рвётся, даже если кусок прилегает
+    /// (основное тело PDB кончается там же).
     pub ranges: Vec<(u64, u64)>,
     /// Кто назвал начало.
     pub source: FunctionSource,
@@ -152,8 +154,10 @@ pub fn shape(tokens: &[vect_disasm::Tok]) -> (String, Vec<OpKind>) {
     (mnem, kinds)
 }
 
-/// Слить блоки в полуинтервалы.
-fn merge(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+/// Слить блоки в полуинтервалы и разрезать их на `cuts` (начала кусков):
+/// блок проходит в прилегающий кусок насквозь (`traps-x64-Od` 0x140002aa0 —
+/// блок `[2aa0, 2add)` поперёк начала куска 2aab).
+fn merge(mut v: Vec<(u64, u64)>, cuts: &[u64]) -> Vec<(u64, u64)> {
     v.sort_unstable();
     let mut out: Vec<(u64, u64)> = Vec::with_capacity(v.len());
     for (s, e) in v {
@@ -162,7 +166,17 @@ fn merge(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
             _ => out.push((s, e)),
         }
     }
-    out
+    let mut cut = Vec::with_capacity(out.len() + cuts.len());
+    for (mut s, e) in out {
+        let mut inside: Vec<u64> = cuts.iter().copied().filter(|&c| s < c && c < e).collect();
+        inside.sort_unstable();
+        for c in inside {
+            cut.push((s, c));
+            s = c;
+        }
+        cut.push((s, e));
+    }
+    cut
 }
 
 /// Собрать сторону VectRE. `framed` — для каких функций считать кадр (SSA —
@@ -174,9 +188,11 @@ pub fn collect(db: &vect_db::Database, img: ImageInput, framed: &BTreeSet<u64>) 
     let mut funcs = BTreeMap::new();
     let mut insns = BTreeMap::new();
     let mut code_xrefs = BTreeSet::new();
+    let chunks = vect_db::queries::function_chunks(db, img);
     for (start, source) in vect_db::function_sources(db, img) {
         let listing = vect_db::listing(db, img, Function::new(db, start));
-        let ranges = merge(listing.blocks.iter().map(|b| (b.start, b.end)).collect());
+        let cuts: Vec<u64> = chunks.of(start).iter().map(|&(s, _)| s).collect();
+        let ranges = merge(listing.blocks.iter().map(|b| (b.start, b.end)).collect(), &cuts);
         for b in &listing.blocks {
             for (k, i) in b.insns.iter().enumerate() {
                 let d = dis.decode_at(&i.bytes, i.addr);

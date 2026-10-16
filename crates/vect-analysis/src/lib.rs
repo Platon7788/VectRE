@@ -63,12 +63,15 @@
 /// обнаружения `vect-db` (семена, фильтры экспорта, слоты указателей),
 /// правила `noreturn`/`purge`, влияющие на границы. v2 — DUMP-SEED
 /// (семена паспорта дампера, поиск прологов в коде без затравок, бюджет
-/// проверки кандидата).
-pub const DISCOVERY_ANALYZER: &str = "discovery-v2";
+/// проверки кандидата). v3 — STRUCT-RED (куски `.pdata` с
+/// `UNW_FLAG_CHAININFO` — части своей функции, хвост останавливается на
+/// чужом начале `.pdata`).
+pub const DISCOVERY_ANALYZER: &str = "discovery-v3";
 
 mod cfg_recovery;
 mod code_source;
 mod discovery;
+mod extent;
 pub mod fingerprint;
 mod lift_function;
 mod noreturn;
@@ -80,18 +83,20 @@ pub mod scc;
 mod ssa_build;
 mod ssa_metrics;
 
-pub use cfg_recovery::{recover_cfg, recover_cfg_until, recover_cfg_with};
+pub use cfg_recovery::{recover_cfg, recover_cfg_in, recover_cfg_until, recover_cfg_with};
 pub use code_source::CodeSource;
 pub use discovery::{
-    DiscoveryCancelled, DiscoveryProgress, SANE_INSNS_MAX, clamp_overlapping_bounds, clear_cancel,
-    clear_progress, direct_call_targets, discover_functions, discover_functions_cancellable,
+    DiscoveryCancelled, DiscoveryProgress, SANE_INSNS_MAX, clear_cancel, clear_progress,
+    direct_call_targets, discover_functions, discover_functions_cancellable,
     discover_functions_checked, discovery_stage, install_cancel, install_progress,
     installed_cancel,
 };
+pub use extent::{Extent, FunctionChunks, clamp_overlapping_bounds};
 pub use lift_function::{LiftedFunc, Refusal, lift_function};
 pub use noreturn::{
     AllReturn, CallExits, ExitSummary, NoReturnTargets, SummaryOf, direct_callee, exit_summary,
-    is_noreturn_import, slot_of, solve_noreturn, solve_noreturn_until, summarize, summarize_until,
+    is_noreturn_import, slot_of, solve_noreturn, solve_noreturn_until, summarize, summarize_in,
+    summarize_until,
 };
 pub use passes::{eliminate_dead, fold_conditions, propagate_copies, run_passes};
 pub use prologue::seedless_starts;

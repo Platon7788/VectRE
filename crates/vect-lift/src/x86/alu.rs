@@ -1,8 +1,8 @@
-use iced_x86::{Instruction, Mnemonic};
+use iced_x86::{Instruction, Mnemonic, OpKind};
 use vect_ir::{OpCode, Varnode};
 
 use super::operand::{Emitter, read_operand, write_operand};
-use super::regfile::{AF, CF, OF, PF, SF, ZF};
+use super::regfile::{self, AF, CF, OF, PF, SF, ZF};
 use crate::LiftError;
 
 /// Записать флаги, зависящие только от результата: ZF, SF и PF.
@@ -179,6 +179,30 @@ impl super::X86Lifter {
                 e.binary(OpCode::IntSub, result, a, one);
                 e.binary(OpCode::IntSBorrow, OF, a, one);
                 aux_flag(&mut e, a, one, true);
+            }
+            alu_result_flags(&mut e, result);
+            return write_operand(&mut e, insn, 0, result, ptr, self.bits_inner());
+        }
+
+        // Идиома обнуления: `xor r, r` и `sub r, r` дают 0 при любом старом
+        // `r` — это запись, не чтение. Подъём «r ^ r» читал бы входное
+        // значение регистра, и сигнатура видела бы в нём параметр (`grid` в
+        // `loops-x64-O1`: `xor r8d,r8d` — «подтверждённый» третий параметр,
+        // и у вызывающего — аргумент без определения). Флаги — те же, что у
+        // общего пути на равных операндах: CF = OF = 0, у `sub` и AF = 0
+        // (у `xor` AF не задан и не пишется), ZF/SF/PF — от нуля.
+        if matches!(m, Mnemonic::Xor | Mnemonic::Sub)
+            && insn.op_kind(0) == OpKind::Register
+            && insn.op_kind(1) == OpKind::Register
+            && insn.op_register(0) == insn.op_register(1)
+            && let Some(reg) = regfile::varnode_of(insn.op_register(0))
+        {
+            let result = e.temp(reg.size);
+            e.unary(OpCode::Copy, result, Varnode::constant(0, reg.size));
+            e.unary(OpCode::Copy, CF, Varnode::constant(0, 1));
+            e.unary(OpCode::Copy, OF, Varnode::constant(0, 1));
+            if m == Mnemonic::Sub {
+                e.unary(OpCode::Copy, AF, Varnode::constant(0, 1));
             }
             alu_result_flags(&mut e, result);
             return write_operand(&mut e, insn, 0, result, ptr, self.bits_inner());

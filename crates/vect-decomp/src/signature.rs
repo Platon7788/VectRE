@@ -316,8 +316,16 @@ pub struct CallerSite {
     /// Адрес самого вызова.
     pub at: u64,
     /// Позиционные индексы, значение для которых вызывающий **определил**
-    /// (не своё входное): регистровые и стековые вперемешку, по возрастанию.
+    /// (не своё входное), по возрастанию. На x64 — регистровые и стековые
+    /// вперемешку (у Win64 это один счёт: позиция 4 — первый стековый). На
+    /// x86 — только стековые, от `[esp]` в точке вызова: регистры —
+    /// [`placed_regs`](Self::placed_regs), счёт у них свой.
     pub placed: Vec<(usize, ValueKind)>,
+    /// x86: позиции fastcall (`ecx`, `edx`), которые вызывающий определил.
+    /// Аргумент это лишь у fastcall/thiscall-цели; у cdecl- и
+    /// stdcall-цели — мусор вычисления, и стековую позицию с тем же номером
+    /// он не означает. На x64 пусто.
+    pub placed_regs: Vec<(usize, ValueKind)>,
     /// Сколько байт вызывающий снял со стека сам (`add esp, N`).
     pub cleanup: u32,
     /// Результат вызова, который кто-то читает.
@@ -332,15 +340,18 @@ pub(crate) struct SiteCtx {
     call_ops: ImageHashMap<u64, (usize, usize)>,
     pub(crate) calls: ImageHashMap<u64, Vec<ValueId>>,
     entries: ImageHashMap<Varnode, ValueId>,
-    /// Использований каждого значения (`SsaFunc::uses_of` для всех сразу) —
+    /// Читает ли значение операция (сама или через φ) — для всех сразу,
     /// при первом вопросе: вопрос на вызов обходил всю функцию (MEM-1a).
-    uses: std::cell::OnceCell<Vec<u32>>,
+    read: std::cell::OnceCell<Vec<bool>>,
     /// Адрес вызова → место в `Frame::calls` (первое с этим адресом) — при
     /// первом вопросе; кадр у всех вопросов одного `SiteCtx` один.
     frame_sites: std::cell::OnceCell<ImageHashMap<u64, usize>>,
     /// MEM-1b: адрес цели → место в списке сигнатур вызываемых (первое) —
     /// при первом вопросе ([`Self::callee`]); список у `SiteCtx` один.
     callee_at: std::cell::OnceCell<ImageHashMap<u64, usize>>,
+    /// Нижняя граница утёкших адресов кадра (`high::args::escape_floor`) —
+    /// при первом вопросе; кадр у всех вопросов одного `SiteCtx` один.
+    pub(crate) escape_floor: std::cell::OnceCell<i64>,
 }
 
 impl SiteCtx {
@@ -349,9 +360,10 @@ impl SiteCtx {
             call_ops: call_ops(ssa),
             calls: ssa.call_results(),
             entries: entry_values(ssa),
-            uses: std::cell::OnceCell::new(),
+            read: std::cell::OnceCell::new(),
             frame_sites: std::cell::OnceCell::new(),
             callee_at: std::cell::OnceCell::new(),
+            escape_floor: std::cell::OnceCell::new(),
         }
     }
 }
@@ -472,8 +484,15 @@ fn fill(
             }
         }
     }
+    // x86: регистры вызывающего — свидетельство только у fastcall, и тогда
+    // стековые позиции идут после регистровых.
+    let fastcall = abi.bits == 32 && convention == Convention::Fastcall;
+    let shift = if fastcall { abi.fastcall_args.len() } else { 0 };
     for c in callers {
         for &(index, kind) in &c.placed {
+            evidence.add(index + shift, kind, Confidence::Hypothesis);
+        }
+        for &(index, kind) in c.placed_regs.iter().filter(|_| fastcall) {
             evidence.add(index, kind, Confidence::Hypothesis);
         }
     }

@@ -27,40 +27,20 @@ use vect_vir_interp::{InterpError, Machine, Stop};
 /// цель оракула 2′. 32 влезло (~5 мин release на всём корпусе).
 const STATES: usize = 32;
 
-/// Именной остаток оракула 2′ после latch `rep` (CBranch не последний).
-/// Не потолок: безымянный промах — ошибка. Снято 4 OutOfFuel. Остаток —
-/// не счётчик цикла; why у пары.
+/// Именной остаток оракула 2′: (бинарь, функция, почему). Не потолок —
+/// безымянный промах — ошибка. Пуст с STRUCT-RED: все 13 прежних записей
+/// `lua-x64-O2` (`lua_getfield`, `lua_push{f,l,vf}string`, `lua_setfield`,
+/// `luaL_checknumber`, `luaL_newstate`, `luaC_freeallobjects`, `luaopen_io`,
+/// `luaX_token2str`, `getfield`, `luaK_int`, `sweeptolive`) были одной
+/// болезнью выхода из SSA для `eval_high` — значение волатильного регистра
+/// после вызова: φ перечитывалась на входе в чужой блок, результат вызова —
+/// после следующего вызова, а аргумент φ в своём слоте, который вызов
+/// портит, не копировался на ребре.
+const NAMED_LEFTOVER: &[(&str, &str, &str)] = &[];
+
 fn is_named_leftover(bin: &str, func: &str) -> bool {
-    matches!(
-        (bin, func.trim_start_matches('_')),
-        // rax 0xd/0xc: GPR tag, не fuel
-        ("lua-x64-O2.exe", "lua_getfield")
-            // rax: указатель/интерн строки, не fuel
-            | ("lua-x64-O2.exe", "lua_pushfstring")
-            | ("lua-x64-O2.exe", "lua_pushlstring")
-            | ("lua-x64-O2.exe", "lua_pushvfstring")
-            // память: High не записал байт, не fuel
-            | ("lua-x64-O2.exe", "lua_setfield")
-            // xmm0: не spill параметра, не fuel
-            | ("lua-x64-O2.exe", "luaL_checknumber")
-            // rax: указатель состояния, не fuel
-            | ("lua-x64-O2.exe", "luaL_newstate")
-            // rbx: расхождение слота, не fuel
-            | ("lua-x64-O2.exe", "luaC_freeallobjects")
-            // память 0xf/0x12, не fuel
-            | ("lua-x64-O2.exe", "luaopen_io")
-            // r8: старшая половина, не fuel
-            | ("lua-x64-O2.exe", "luaX_token2str")
-            // rax: не fuel
-            | ("lua-x64-O2.exe", "getfield")
-            // Видны с RV-F3 (перепись сверяет их целиком, `ssa_verdict`
-            // стал `Same`). rax: φ в волатильном регистре (rcx входа
-            // luaK_code, слитого хвостом; `p` цикла sweeplist) читается
-            // после вызова — `eval_high` перечитывает её из испорченного
-            // регистра (`refresh_clobbered`), SSA держит значение.
-            | ("lua-x64-O2.exe", "luaK_int")
-            | ("lua-x64-O2.exe", "sweeptolive")
-    )
+    let f = func.trim_start_matches('_');
+    NAMED_LEFTOVER.iter().any(|&(b, n, _)| b == bin && n == f)
 }
 
 fn recovered_cff_or_vm(diags: &[vect_decomp::Diagnostic]) -> bool {
@@ -309,6 +289,9 @@ fn high_agrees_with_ssa_on_every_complete_corpus_function() {
         unnamed.len(),
         states_used.len()
     );
+    for d in &named {
+        eprintln!("  именной: {d}");
+    }
     assert!(
         unnamed.is_empty(),
         "оракул 2′ разошёлся вне именного остатка ({}): {:#?}",

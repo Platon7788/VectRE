@@ -6,6 +6,7 @@ use vect_ir::{BlockId, Cfg, CfgBuilder, ImageHashMap, ImageHashSet};
 
 use crate::CodeSource;
 use crate::discovery::{Bounds, Owner, is_image_base, jump_table, rva_table, table_entries};
+use crate::extent::Extent;
 use crate::noreturn::{AllReturn, CallExits};
 mod table_range;
 use table_range::{CachedTargets, TableCache};
@@ -75,7 +76,21 @@ pub fn recover_cfg_until(
     exits: &dyn CallExits,
     stop: &dyn Fn() -> bool,
 ) -> Option<Cfg> {
-    recover_cfg_and_insns(code, dis, entry, limit, exits, stop).map(|(cfg, _)| cfg)
+    recover_cfg_in(code, dis, entry, Extent::up_to(limit), exits, stop)
+}
+
+/// [`recover_cfg_until`] в пределах [`Extent`]: до конца первичной записи
+/// `.pdata` и в кусках функции (`UNW_FLAG_CHAININFO`) — переход в свой
+/// кусок не обрывает спуск, как переход за предел.
+pub fn recover_cfg_in(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    entry: u64,
+    extent: Extent<'_>,
+    exits: &dyn CallExits,
+    stop: &dyn Fn() -> bool,
+) -> Option<Cfg> {
+    recover_cfg_and_insns(code, dis, entry, extent, exits, stop).map(|(cfg, _)| cfg)
 }
 
 /// [`recover_cfg_until`] вместе с декодированными инструкциями спуска —
@@ -86,11 +101,14 @@ pub(crate) fn recover_cfg_and_insns(
     code: &dyn CodeSource,
     dis: &Disassembler,
     entry: u64,
-    limit: Option<u64>,
+    extent: Extent<'_>,
     exits: &dyn CallExits,
     stop: &dyn Fn() -> bool,
 ) -> Option<(Cfg, BTreeMap<u64, Insn>)> {
-    let within = |addr: u64| code.is_executable(addr) && limit.is_none_or(|l| addr < l);
+    let within = |addr: u64| code.is_executable(addr) && extent.contains(addr);
+    // Чья таблица переходов: эта функция до предела и её куски.
+    let chunk_bounds = Bounds::new(extent.chunks());
+    let owner = Owner { function: entry, limit: extent.limit(), bounds: &chunk_bounds };
 
     if !within(entry) {
         return Some((CfgBuilder::new(entry).build(), BTreeMap::new()));
@@ -127,7 +145,8 @@ pub(crate) fn recover_cfg_and_insns(
                 if !within(addr) || !seen.insert(addr) {
                     break;
                 }
-                let Some(bytes) = window(code, addr, limit, dis.max_insn_len()) else {
+                let Some(bytes) = window(code, addr, extent.end_at(addr), dis.max_insn_len())
+                else {
                     break;
                 };
                 let d = dis.decode_insn(&bytes, addr);
@@ -157,6 +176,7 @@ pub(crate) fn recover_cfg_and_insns(
                 if let Some(target) = d.target
                     && matches!(d.flow, Flow::Jump | Flow::CondJump)
                     && within(target)
+                    && !extent.foreign(target)
                 {
                     leaders.insert(target);
                     queue.push(target);
@@ -170,8 +190,7 @@ pub(crate) fn recover_cfg_and_insns(
                         dis,
                         &insns,
                         image_base,
-                        entry,
-                        limit,
+                        &owner,
                         block_start,
                         addr,
                     );
@@ -212,8 +231,7 @@ pub(crate) fn recover_cfg_and_insns(
                 dis,
                 &insns,
                 image_base,
-                entry,
-                limit,
+                &owner,
                 block_start,
                 jmp,
             );
@@ -278,8 +296,7 @@ pub(crate) fn recover_cfg_and_insns(
                     dis,
                     &insns,
                     image_base,
-                    entry,
-                    limit,
+                    &owner,
                     start,
                     addr,
                 );
@@ -355,8 +372,7 @@ fn cached_table_targets<'t>(
     dis: &Disassembler,
     insns: &BTreeMap<u64, Insn>,
     image_base: Option<u64>,
-    entry: u64,
-    limit: Option<u64>,
+    owner: &Owner<'_>,
     block_start: u64,
     jmp_addr: u64,
 ) -> &'t [u64] {
@@ -369,8 +385,7 @@ fn cached_table_targets<'t>(
             && cached.guard_generation == guard_generation
     });
     if !fresh {
-        let targets =
-            table_targets(code, dis, insns, image_base, entry, limit, block_start, jmp_addr);
+        let targets = table_targets(code, dis, insns, image_base, owner, block_start, jmp_addr);
         tables.insert(jmp_addr, CachedTargets { in_block, image_base, guard_generation, targets });
     }
     &tables[&jmp_addr].targets
@@ -378,21 +393,18 @@ fn cached_table_targets<'t>(
 
 /// Слоты таблицы этого `IndirectJump`: `mem_ref` / `indexed_disp` инструкций
 /// его блока (включая сам jmp), плюс ImageBase, уже найденный в функции.
-/// `Owner` без `.pdata` — только `entry` и `limit` этой функции.
-#[allow(clippy::too_many_arguments)]
+/// `owner` — эта функция до предела и её куски, без остального `.pdata`.
 fn table_targets(
     code: &dyn CodeSource,
     dis: &Disassembler,
     insns: &BTreeMap<u64, Insn>,
     image_base: Option<u64>,
-    entry: u64,
-    limit: Option<u64>,
+    owner: &Owner<'_>,
     block_start: u64,
     jmp_addr: u64,
 ) -> Vec<u64> {
     let ptr = (dis.bits() / 8) as usize;
-    let no_bounds = Bounds::empty();
-    let owner = Owner { function: entry, limit, bounds: &no_bounds };
+    let entry = owner.function;
     let mut out = Vec::new();
     for insn in insns.range(block_start..=jmp_addr).map(|(_, i)| i) {
         if let Some(mem) = insn.mem_ref
@@ -406,7 +418,7 @@ fn table_targets(
                         .take_while(|&v| owner.owns_block(code, dis, v)),
                 );
             } else {
-                out.extend(jump_table(code, dis, ptr, mem, &owner));
+                out.extend(jump_table(code, dis, ptr, mem, owner));
             }
         }
     }
@@ -415,7 +427,7 @@ fn table_targets(
             if let Some(disp) = insn.indexed_disp
                 && let Some(table) = base.checked_add(disp)
             {
-                out.extend(rva_table(code, dis, base, table, &owner));
+                out.extend(rva_table(code, dis, base, table, owner));
             }
         }
     }

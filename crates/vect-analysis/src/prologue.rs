@@ -102,7 +102,7 @@ mod tests {
     use vect_disasm::Disassembler;
 
     use super::*;
-    use crate::{SANE_INSNS_MAX, discover_functions_checked};
+    use crate::{FunctionChunks, SANE_INSNS_MAX, discover_functions_checked};
 
     const CODE: u64 = 0x40_1000;
 
@@ -149,7 +149,17 @@ mod tests {
         let dis = Disassembler::new(32).expect("valid bitness");
         let cands = seedless_starts(&text, 32, CODE, CODE + text.0.len() as u64);
         assert_eq!(cands, vec![CODE, junk]);
-        assert_eq!(discover_functions_checked(&text, &dis, &cands, &cands, &[]), vec![CODE]);
+        assert_eq!(
+            discover_functions_checked(
+                &text,
+                &dis,
+                &cands,
+                &cands,
+                &[],
+                &FunctionChunks::default()
+            ),
+            vec![CODE]
+        );
     }
 
     #[test]
@@ -160,7 +170,20 @@ mod tests {
         code.push(0xC3);
         let text = Text(code);
         let dis = Disassembler::new(32).expect("valid bitness");
-        assert!(discover_functions_checked(&text, &dis, &[CODE], &[CODE], &[]).is_empty());
-        assert_eq!(discover_functions_checked(&text, &dis, &[CODE], &[], &[]), vec![CODE]);
+        assert!(
+            discover_functions_checked(
+                &text,
+                &dis,
+                &[CODE],
+                &[CODE],
+                &[],
+                &FunctionChunks::default()
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            discover_functions_checked(&text, &dis, &[CODE], &[], &[], &FunctionChunks::default()),
+            vec![CODE]
+        );
     }
 }

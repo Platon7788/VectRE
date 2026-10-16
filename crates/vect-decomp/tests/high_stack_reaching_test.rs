@@ -135,11 +135,16 @@ fn a_partial_overwrite_does_not_reuse_the_older_full_store() {
     assert!(matches!(call_arg(&high.value), ExprKind::Var(_)));
 }
 
+/// Запись по чужому указателю (`[rcx]`) может задеть слот, только если
+/// адрес кадра утёк (`lea rdx, [rsp+32]` — его можно было передать или
+/// сохранить); без утечки она кадра не касается
+/// (`high_eval_test::a_store_through_a_foreign_pointer_does_not_hide_a_stack_argument`).
 #[test]
 fn an_unknown_alias_write_blocks_an_older_store() {
     let ssa = build(64, |a| {
         a.sub(rsp, 40)?;
         a.mov(dword_ptr(rsp + 32), 7)?;
+        a.lea(rdx, qword_ptr(rsp + 32))?;
         a.mov(dword_ptr(rcx), 9)?;
         a.call(CALLEE)?;
         a.add(rsp, 40)?;

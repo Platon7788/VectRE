@@ -344,6 +344,7 @@ fn discovery_seeded_from_the_function_map_against_todays_functions() {
             &all_seeds,
             &checked,
             &bounds,
+            vect_db::queries::function_chunks(&db, img),
         )
         .into_iter()
         .collect();

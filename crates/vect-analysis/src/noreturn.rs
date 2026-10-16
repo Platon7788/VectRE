@@ -65,6 +65,7 @@ use vect_ir::{Cfg, ImageHashMap};
 use crate::CodeSource;
 use crate::cfg_recovery::recover_cfg_and_insns;
 use crate::discovery::for_each_block_insn;
+use crate::extent::Extent;
 use vect_disasm::Disassembler;
 
 /// Импорты, которые не возвращаются никогда, — по имени, без учёта DLL
@@ -264,7 +265,20 @@ pub fn summarize_until(
     exits: &dyn CallExits,
     stop: &dyn Fn() -> bool,
 ) -> Option<ExitSummary> {
-    let (cfg, insns) = recover_cfg_and_insns(code, dis, entry, limit, exits, stop)?;
+    summarize_in(code, dis, entry, Extent::up_to(limit), exits, stop)
+}
+
+/// [`summarize_until`] в пределах [`Extent`] — с кусками функции
+/// (`UNW_FLAG_CHAININFO`), как [`crate::recover_cfg_in`].
+pub fn summarize_in(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    entry: u64,
+    extent: Extent<'_>,
+    exits: &dyn CallExits,
+    stop: &dyn Fn() -> bool,
+) -> Option<ExitSummary> {
+    let (cfg, insns) = recover_cfg_and_insns(code, dis, entry, extent, exits, stop)?;
     Some(summary_of(code, &cfg, exits, &mut |block, visit| {
         let mut addr = block.start;
         while addr < block.end {
