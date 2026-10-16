@@ -431,6 +431,32 @@ fn a_jump_out_of_the_pdata_range_into_no_range_is_a_tail_call() {
     assert_eq!(found, vec![ORIGIN], "{found:x?}");
 }
 
+/// `call` в середину функции с записью `.pdata` — код той функции, не
+/// новая: компилятор x64 так не зовёт, VMP зовёт тысячами (CRASH-CLM,
+/// `clmods64.dll`). Без `.pdata` (x86) цель вызова — функция, как всегда.
+#[test]
+fn a_call_into_the_middle_of_a_pdata_function_is_not_a_function() {
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    let mut mid = a.create_label();
+    a.call(mid).expect("call");
+    a.ret().expect("ret");
+    a.nop().expect("g");
+    a.nop().expect("g");
+    a.set_label(&mut mid).expect("label");
+    a.mov(eax, 2).expect("body");
+    a.ret().expect("ret");
+    let bytes = a.assemble(ORIGIN).expect("encodes");
+    let g = ORIGIN + 5 + 1;
+    let end = ORIGIN + bytes.len() as u64;
+    let code = Slice { base: ORIGIN, bytes };
+    let dis = Disassembler::new(64).expect("valid bitness");
+
+    let found = discover_functions(&code, &dis, &[ORIGIN, g], &[(ORIGIN, g), (g, end)]);
+    assert_eq!(found, vec![ORIGIN, g], "{found:x?}");
+    let found = discover_functions(&code, &dis, &[ORIGIN], &[]);
+    assert_eq!(found, vec![ORIGIN, g + 2], "{found:x?}");
+}
+
 #[test]
 fn a_function_without_pdata_is_bounded_by_the_next_range_for_tail_calls() {
     // f без записи `.pdata`, за ней h с записью; `jmp g` вперёд за h — вызов.
