@@ -34,6 +34,26 @@ fn call(text: &str, name_end: usize) -> Option<(usize, Vec<&str>)> {
 }
 
 impl Parser {
+    /// Exact emitted zero-fill spelling, not a general library-call summary.
+    /// A symbolic count, unknown fill, offset overflow or out-of-area write
+    /// must not mark any frame bytes as definitely initialized.
+    pub(super) fn frame_zero16(&mut self, text: &str, line: u32) -> Option<S> {
+        let (end, args) = call(text, "memset".len())?;
+        let [destination, fill, size] = args.as_slice() else { return None };
+        if end != text.len() || fill.trim() != "0" || size.trim() != "16" {
+            return None;
+        }
+        let (name, offset) = destination.trim().split_once(" + ")?;
+        let offset: usize = offset.trim().parse().ok()?;
+        let capacity = *self.frame_arrays.get(name)?;
+        let end = offset.checked_add(16)?;
+        if end > capacity {
+            return None;
+        }
+        let defs = (offset..end).map(|k| self.declare(&format!("{name}[{k}]"))).collect();
+        Some(S::MemoryStore { reads: Vec::new(), defs, line })
+    }
+
     fn frame_bytes(&mut self, name: &str, offset: &str, size: usize) -> Option<Vec<usize>> {
         let name = name.trim();
         let offset: usize = offset.trim().parse().ok()?;

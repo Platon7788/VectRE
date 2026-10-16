@@ -56,6 +56,7 @@ use liveness::{mark_expr_print_vars, mark_stmt_print_vars, reachable_print_vars}
 mod switch;
 mod type_layout;
 mod types;
+mod zero16;
 use switch::emit_switch;
 pub use types::types_for_func;
 use types::{bind_params, emit_struct_defs, struct_ptr_ty, try_emit_typed_mem};
@@ -526,7 +527,9 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
         return;
     };
     p.cur_leaf = Some(bid);
+    let mut zero16 = zero16::Zero16::default();
     for stmt in &block.stmts {
+        zero16.observe(high, stmt);
         match stmt {
             Stmt::Assign { dst, src, addr } => emit_assign(p, high, *dst, *src, *addr, indent),
             Stmt::Store { addr, val, size, class, addr_insn, .. } => {
@@ -547,7 +550,7 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                     continue;
                 }
                 if let Some(offset) = frame_slot(high, *addr, *class, &p.abi)
-                    && memory::emit_store(p, high, offset, *size, *val)
+                    && memory::emit_store(p, high, offset, *size, *val, zero16.knows(high, *val))
                 {
                     p.write(";");
                     p.push_span(line, col_start, vec![*addr_insn], Some(*val));

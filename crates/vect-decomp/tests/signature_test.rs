@@ -94,7 +94,6 @@ fn a_gap_before_a_used_register_is_filled_with_hypotheses() {
 #[test]
 fn xmm_registers_are_float_params_and_a_float_return() {
     let ssa = build(64, |a| {
-        a.xorps(xmm1, xmm1)?;
         a.movaps(xmm0, xmm1)?;
         a.ret()
     });
@@ -103,6 +102,20 @@ fn xmm_registers_are_float_params_and_a_float_return() {
     let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
     assert_eq!(s.params[1].kind, ValueKind::Float);
     assert_eq!(s.params[1].loc, ParamLoc::Reg(xmm(1)));
+    assert_eq!(s.ret.map(|r| r.kind), Some(ValueKind::Float));
+}
+
+#[test]
+fn clearing_a_vector_register_does_not_invent_a_float_input_parameter() {
+    let ssa = build(64, |a| {
+        a.xorps(xmm1, xmm1)?;
+        a.movaps(xmm0, xmm1)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
+    assert!(s.params.is_empty(), "{:?}", s.params);
     assert_eq!(s.ret.map(|r| r.kind), Some(ValueKind::Float));
 }
 

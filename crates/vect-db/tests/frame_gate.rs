@@ -93,6 +93,12 @@ const STATES: usize = 8;
 /// вызовом или вечным циклом, сбалансирована по пустоте. `conv-*` `die` —
 /// 1 → 0; `lua-x64-O2` 154 → 133 (остаток — `.pdata`-фрагменты),
 /// `lua-x86-O2` 71 → 17, `lua-x86-Od` 47 → 1.
+///
+/// Подъём `lahf`/`sahf` (MSVC x86: `lahf; test ah, 44h` после сравнения
+/// x87/SSE) впервые пустил в ворота `luaH_newkey` и `pushline` — раньше
+/// лифтер их отказывал. Их дисбаланс — прежняя причина «адрес получен из
+/// SP, но смещение потеряно» (phi аргумента-указателя и адреса локальной на
+/// стеке), `check_frame` — 0 расхождений: `lua-x86-O2` 17 → 19.
 const UNBALANCED_CEILING: &[(&str, usize)] = &[
     ("arrays-x64-O2.exe", 2),
     ("fptr-x64-O1.exe", 2),
@@ -100,7 +106,7 @@ const UNBALANCED_CEILING: &[(&str, usize)] = &[
     ("goto-x64-O2.exe", 1),
     ("lua-x64-O2.exe", 133),
     ("lua-x64-Od.exe", 1),
-    ("lua-x86-O2.exe", 17),
+    ("lua-x86-O2.exe", 19),
     ("lua-x86-Od.exe", 1),
     ("recursion-x64-O2.exe", 1),
 ];

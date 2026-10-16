@@ -160,7 +160,14 @@ impl super::X86Lifter {
                 expect_width(insn, 1, b, 16)?;
                 match m {
                     Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor => {
-                        e.binary(OpCode::IntXor, a, a, b);
+                        if a == b {
+                            // The architectural result is independent of the
+                            // previous XMM contents. Do not create an undefined
+                            // live-in for a register-clearing idiom.
+                            e.unary(OpCode::Copy, a, Varnode::constant(0, 16));
+                        } else {
+                            e.binary(OpCode::IntXor, a, a, b);
+                        }
                     }
                     Mnemonic::Andps | Mnemonic::Andpd | Mnemonic::Pand => {
                         e.binary(OpCode::IntAnd, a, a, b);

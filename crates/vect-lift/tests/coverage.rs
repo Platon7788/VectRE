@@ -339,10 +339,10 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         ("cmpsd (string)", |a| a.cmpsd()),
         ("cld", |a| a.cld()),
         ("std", |a| a.std()),
-        // 16-битные `pushf`/`popf` — одним списком: `66 9C`/`66 9D`
-        // кодируются одинаково в обоих режимах. В `code_asm` они зовутся
-        // `pushf`/`popf` (не `pushfw`/`popfw` — тех имён нет), мнемоника
-        // `Pushf`/`Popf`.
+        ("lahf", |a| a.lahf()),
+        ("sahf", |a| a.sahf()),
+        // 16-bit 66 9C/66 9D encode identically in both modes;
+        // code_asm calls them pushf/popf, mnemonics Pushf/Popf.
         ("pushf", |a| a.pushf()),
         ("popf", |a| a.popf()),
         ("rep stosb", |a| a.rep().stosb()),
