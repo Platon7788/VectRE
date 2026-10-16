@@ -32,6 +32,7 @@ mod args;
 mod branch;
 mod facts;
 use facts::*;
+mod provenance;
 mod remap;
 use remap::*;
 mod stack;
@@ -206,6 +207,14 @@ pub struct HighFunc {
     /// сюда тоже входят. Выход из SSA берёт отсюда вход φ, по которому слот
     /// с начала функции не писали.
     pub entry_values: Vec<(VarId, u64)>,
+    /// Переменные, значение которых определяет машина на вызове (SSA
+    /// `Origin::Call { at }`): (переменная, адрес вызова), по адресу вызова.
+    /// [`crate::eval_high`] перечитывает такую переменную с машины только
+    /// после её вызова: результат первого вызова, который протяжка копий
+    /// оставила в `rax` вместо `rbx` (`lua_newstate`), второй вызов не
+    /// портит. Прочие неприсвоенные переменные волатильных слотов (и все —
+    /// у High, собранного руками) eval перечитывает после каждого вызова.
+    pub call_values: Vec<(VarId, u64)>,
     /// Аргументы φ из SSA: (φ-переменная, блок-предшественник, переменная
     /// аргумента). Точнее модели «последняя запись слота»: копия, которую
     /// протяжка копий убрала (`mov rbx, rax; call f; mov rax, rbx`), слот
@@ -243,6 +252,7 @@ impl HighFunc {
             params: Vec::new(),
             phi_blocks: Vec::new(),
             entry_values: Vec::new(),
+            call_values: Vec::new(),
             phi_args: Vec::new(),
             ret_values: Vec::new(),
             stack: Vec::new(),
@@ -348,6 +358,8 @@ impl HighFunc {
             self.phi_blocks.iter().filter_map(|&(v, b)| Some((remap(v)?, b))).collect();
         self.entry_values =
             self.entry_values.iter().filter_map(|&(v, s)| Some((remap(v)?, s))).collect();
+        self.call_values =
+            self.call_values.iter().filter_map(|&(v, at)| Some((remap(v)?, at))).collect();
         self.stack = self.stack.iter().filter_map(|&(v, k)| Some((remap(v)?, k))).collect();
         self.stack.sort_by_key(|&(v, _)| v.0);
     }
@@ -371,8 +383,9 @@ pub fn build_high(
     // чтобы первая ненулевая константа функции (её и печатают) не сдвинулась
     // (DEC-16: раньше без неё условием цикла становилось чужое `cond`).
     b.intern(ExprKind::Const { value: 1, size: 1 });
-    let (phi_blocks, entry_values) = var_provenance(ssa, &b.var_of);
-    let (phi_args, ret_values) = ssa_edges(ssa, &b.var_of, &b.blocks);
+    let (phi_blocks, mut entry_values, call_values) = provenance::var_provenance(ssa, &b.var_of);
+    args::param_entries(&b.vars, self_sig, &mut entry_values);
+    let (phi_args, ret_values) = provenance::ssa_edges(ssa, &b.var_of, &b.blocks);
     let stack = stack::of_frame(frame, &b.var_of, &b.vars, abi);
     let mut high = HighFunc {
         exprs: b.exprs,
@@ -388,6 +401,7 @@ pub fn build_high(
             .collect(),
         phi_blocks,
         entry_values,
+        call_values,
         phi_args,
         ret_values,
         stack,
@@ -401,97 +415,6 @@ pub fn build_high(
     } else {
         Partial { value: high, done: false, diagnostics: b.diagnostics }
     }
-}
-
-/// Блоки φ-переменных и переменные значений регистров на входе.
-type Provenance = (Vec<(VarId, BlockId)>, Vec<(VarId, u64)>);
-
-/// Блоки φ-переменных и переменные значений регистров на входе — по SSA,
-/// для выхода из SSA ([`HighFunc::phi_blocks`], [`HighFunc::entry_values`]).
-fn var_provenance(ssa: &SsaFunc, var_of: &[Option<VarId>]) -> Provenance {
-    let mut phi_blocks = Vec::new();
-    for b in &ssa.blocks {
-        for phi in &b.phis {
-            if let Some(v) = var_of.get(phi.output.index()).copied().flatten() {
-                phi_blocks.push((v, b.id));
-            }
-        }
-    }
-    let mut entry_values = Vec::new();
-    for (i, def) in ssa.values.iter().enumerate() {
-        if def.origin != Origin::Entry {
-            continue;
-        }
-        let Location::Slot(vn) = def.location else { continue };
-        if vn.space != Space::Register {
-            continue;
-        }
-        if let Some(v) = var_of.get(i).copied().flatten() {
-            entry_values.push((v, vn.offset));
-        }
-    }
-    (phi_blocks, entry_values)
-}
-
-/// Аргументы φ и значения регистров у `Return`.
-type SsaEdges = (Vec<(VarId, BlockId, VarId)>, Vec<(BlockId, u64, VarId)>);
-
-/// Аргументы φ по рёбрам и значения регистров GPR/xmm на выходе блоков с
-/// `Return` — из SSA, переменными High ([`HighFunc::phi_args`],
-/// [`HighFunc::ret_values`]). Переменная годится, если у неё есть
-/// определение в High: присваивание (оператор или результат вызова), либо
-/// она сама — φ, вход или значение после вызова (их определяет машина). φ,
-/// у которой хоть один аргумент не годится, не пишется вовсе: выход из SSA
-/// переведёт её по модели слота.
-fn ssa_edges(ssa: &SsaFunc, var_of: &[Option<VarId>], blocks: &[HighBlock]) -> SsaEdges {
-    let mut assigned: HashSet<VarId> = HashSet::new();
-    for b in blocks {
-        for s in &b.stmts {
-            match s {
-                Stmt::Assign { dst, .. } => {
-                    assigned.insert(*dst);
-                }
-                Stmt::Call { ret: Some(r), .. } => {
-                    assigned.insert(*r);
-                }
-                _ => {}
-            }
-        }
-    }
-    let var = |v: ValueId| -> Option<VarId> {
-        let id = var_of.get(v.index()).copied().flatten()?;
-        let by_machine = matches!(
-            ssa.values[v.index()].origin,
-            Origin::Phi | Origin::Entry | Origin::Call { .. }
-        );
-        (by_machine || assigned.contains(&id)).then_some(id)
-    };
-    let mut phi_args = Vec::new();
-    for b in &ssa.blocks {
-        for phi in &b.phis {
-            let Some(p) = var_of.get(phi.output.index()).copied().flatten() else { continue };
-            let args: Option<Vec<(BlockId, VarId)>> =
-                phi.args.iter().map(|&(pred, a)| Some((pred, var(a)?))).collect();
-            if let Some(args) = args {
-                phi_args.extend(args.into_iter().map(|(pred, a)| (p, pred, a)));
-            }
-        }
-    }
-    let mut ret_values = Vec::new();
-    for b in &ssa.blocks {
-        if !b.ops.iter().any(|op| op.code == OpCode::Return) {
-            continue;
-        }
-        for &(vn, v) in &b.live_out_candidates {
-            if vn.space != Space::Register || !is_gp_or_xmm(vn.offset) {
-                continue;
-            }
-            if let Some(x) = var(v) {
-                ret_values.push((b.id, vn.offset, x));
-            }
-        }
-    }
-    (phi_args, ret_values)
 }
 
 // ── Построение ───────────────────────────────────────────────────────────
@@ -822,7 +745,11 @@ impl<'a> Builder<'a> {
                 let Location::Slot(vn) = self.ssa.values[phi.output.index()].location else {
                     continue;
                 };
-                if vn.space != Space::Register || !is_gp_or_xmm(vn.offset) {
+                // Флаг — тоже: `cmp …; jmp L` и `cmp …; L: sete bl` (общий
+                // хвост MSVC, `luaV_equalobj`) сливают ZF φ, чьи входы —
+                // свёрнутые сравнения без слота; без записи ребра `sete`
+                // читал бы флаг машины, который High не писал.
+                if vn.space != Space::Register {
                     continue;
                 }
                 let Some((_, arg)) = phi.args.iter().find(|(p, _)| *p == pred) else {
@@ -830,8 +757,19 @@ impl<'a> Builder<'a> {
                 };
                 // Только собственный слот аргумента пишет его; `phi_reg` может
                 // быть Param/другой регистр (rcx→φ r8 в strcpy) — тогда запись
-                // ребра обязана скопировать значение в слот φ.
-                if writes_register_slot(self.ssa, arg.index(), vn.offset) {
+                // ребра обязана скопировать значение в слот φ. И свой слот —
+                // только если до конца предшественника его никто не переписал:
+                // результат первого вызова в `rax`, который после двух вызовов
+                // возвращает `mov rax, rbx` (`luaL_newstate`), — копия на ребре.
+                // Вызов после определения портит волатильный слот машины, даже
+                // когда по сигнатуре вызываемого SSA его не трогает
+                // (`lua_pushfstring`: `luaC_step` без результата в `rax`).
+                if writes_register_slot(self.ssa, arg.index(), vn.offset)
+                    && reaching_in(&self.sites, self.ssa, pred, self.ssa.blocks[bi].ops.len(), vn)
+                        .as_slice()
+                        == [*arg]
+                    && !self.call_clobbers_after(bi, *arg, vn)
+                {
                     continue;
                 }
                 let src = self.intern_operand(&Operand::Value(*arg));
@@ -851,6 +789,19 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// В блоке `bi` после определения `arg` (или во всём блоке, если `arg`
+    /// определён не операцией этого блока) есть вызов, а `slot` —
+    /// волатильный регистр: машина его портит.
+    fn call_clobbers_after(&self, bi: usize, arg: ValueId, slot: Varnode) -> bool {
+        let abi = self.abi;
+        if slot.offset == abi.sp.offset || abi.nonvolatile.iter().any(|n| n.offset == slot.offset) {
+            return false;
+        }
+        let ops = &self.ssa.blocks[bi].ops;
+        let from = ops.iter().position(|o| o.output == Some(arg)).map_or(0, |i| i + 1);
+        ops[from..].iter().any(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
+    }
+
     fn emit_call(&mut self, bi: usize, oi: usize, op: &SsaOp) {
         let target = if op.code == OpCode::Call {
             match op.inputs.first() {
@@ -864,7 +815,7 @@ impl<'a> Builder<'a> {
                 None => CallTarget::Direct(0),
             }
         };
-        let places = arg_places(self.ssa, self.frame, self.abi, self.callees, op, &self.sites);
+        let places = self.call_places(bi, oi, op);
         let marked: Vec<_> = places.iter().map(|p| self.intern_place(bi, oi, *p)).collect();
         let args: Vec<ExprId> = marked.iter().map(|&(arg, _)| arg).collect();
         // Регистр аргумента жив на вызове: SSA пишет слот, даже если дерево

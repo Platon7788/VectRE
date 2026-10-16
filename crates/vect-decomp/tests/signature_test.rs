@@ -259,6 +259,38 @@ fn a_caller_site_reports_what_it_places_and_what_it_reads() {
     );
 }
 
+/// `xmm0` после вызова на одном пути сливается φ с `xmm0` другого: φ, которого
+/// никто не читает, — не чтение результата (`lua_pushnil` x64-Od выходил
+/// `double`); φ, который читает операция, — чтение.
+#[test]
+fn a_call_result_merged_only_into_an_unread_phi_is_not_used() {
+    let site_of = |read_after: bool| {
+        let ssa = build(64, |a| {
+            let mut g = a.create_label();
+            let mut join = a.create_label();
+            a.sub(rsp, 40)?;
+            a.test(ecx, ecx)?;
+            a.je(join)?;
+            a.call(g)?;
+            a.set_label(&mut join)?;
+            if read_after {
+                a.movq(rax, xmm0)?;
+            } else {
+                a.xor(eax, eax)?;
+            }
+            a.add(rsp, 40)?;
+            a.ret()?;
+            a.set_label(&mut g)?;
+            a.ret()
+        });
+        let abi = Abi::for_bits(64);
+        let fr = analyze_frame(&ssa, &abi, budget()).value;
+        caller_site(&ssa, &fr, &abi, call_addr(&ssa)).unwrap().ret_used
+    };
+    assert_eq!(site_of(false), None, "φ xmm0 и rax после xor eax,eax никто не читает");
+    assert_eq!(site_of(true), Some(ValueKind::Float));
+}
+
 /// Косвенный вызов — тоже точка вызова: `call rbx` кладёт rcx и читает eax.
 #[test]
 fn an_indirect_call_is_a_caller_site_too() {
@@ -723,8 +755,44 @@ fn on_x86_a_leftover_call_result_places_nothing_at_all() {
     let fr = analyze_frame(&ssa, &abi, budget()).value;
     let calls = call_addrs(&ssa);
     assert_eq!(calls.len(), 2, "{calls:?}");
-    assert_eq!(caller_site(&ssa, &fr, &abi, calls[0]).unwrap().placed, vec![(0, ValueKind::Int)]);
-    assert_eq!(caller_site(&ssa, &fr, &abi, calls[1]).unwrap().placed, vec![]);
+    // x86: регистр — в своём счёте (`placed_regs`), не стековая позиция 0.
+    let first = caller_site(&ssa, &fr, &abi, calls[0]).unwrap();
+    assert_eq!((first.placed, first.placed_regs), (vec![], vec![(0, ValueKind::Int)]));
+    let second = caller_site(&ssa, &fr, &abi, calls[1]).unwrap();
+    assert_eq!((second.placed, second.placed_regs), (vec![], vec![]));
+}
+
+/// x86, cdecl-цель: `edx`, посчитанный вызывающим для своих нужд, — не
+/// второй параметр цели (`cond-x86-Od`: `imul edx,…; push edx; call
+/// classify` давал `classify` второй параметр `[esp+8]`, и у `main`
+/// аргумент «без определения»). Стековый аргумент — первый.
+#[test]
+fn on_x86_a_scratch_register_of_the_caller_is_no_cdecl_parameter() {
+    let ssa = build(32, |a| {
+        let mut g = a.create_label();
+        a.mov(ecx, 1)?;
+        a.mov(edx, 2)?;
+        a.push(edx)?;
+        a.call(g)?;
+        a.add(esp, 4)?;
+        a.ret()?;
+        a.set_label(&mut g)?;
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    let site = caller_site(&ssa, &fr, &abi, call_addr(&ssa)).unwrap();
+    assert_eq!(site.placed, vec![(0, ValueKind::Int)], "push edx — стековая позиция 0");
+    assert_eq!(site.placed_regs, vec![(0, ValueKind::Int), (1, ValueKind::Int)]);
+    // Цель без чтения регистров — cdecl: регистры вызывающего не в счёт.
+    let callee = build(32, |a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.ret()
+    });
+    let cfr = analyze_frame(&callee, &abi, budget()).value;
+    let s = infer_signature(&callee, &cfr, &abi, &[], &[site], budget()).value;
+    assert_eq!(s.count(), 1, "{:?}", s.params);
 }
 
 // ── Задача 5b, R18: результат предыдущего вызова, оставленный в xmm0 ──────

@@ -111,6 +111,17 @@ pub(crate) struct Eval<'a> {
     /// SP на входе (снят [`Eval::seed_slots`]): от него стоят стековые
     /// параметры ([`ParamLoc::Stack`]).
     entry_sp: Option<u64>,
+    /// φ-переменные по блоку их φ ([`HighFunc::phi_blocks`]): на входе в
+    /// блок слот с машины снимают только его φ. φ без записи там (High,
+    /// собранный руками) — в `phi_anywhere`: её снимают на входе в любой.
+    phi_at: FxHashMap<BlockId, Vec<usize>>,
+    phi_anywhere: Vec<usize>,
+    /// Переменная — результат какого-то вызова SSA ([`HighFunc::call_values`]):
+    /// её перечитывают только после её вызова.
+    of_call: Vec<bool>,
+    /// φ с блоком в [`HighFunc::phi_blocks`]: её значение — слот на входе в
+    /// этот блок, вызов после него его не меняет.
+    phi_placed: Vec<bool>,
 }
 
 impl<'a> Eval<'a> {
@@ -123,6 +134,23 @@ impl<'a> Eval<'a> {
                     Stmt::Call { ret: Some(dst), .. } => assigned[dst.index()] = true,
                     _ => {}
                 }
+            }
+        }
+        let mut phi_at: FxHashMap<BlockId, Vec<usize>> = FxHashMap::default();
+        let mut placed = vec![false; high.vars.len()];
+        for &(v, b) in &high.phi_blocks {
+            if let Some(p) = placed.get_mut(v.index()) {
+                *p = true;
+                phi_at.entry(b).or_default().push(v.index());
+            }
+        }
+        let phi_anywhere = (0..high.vars.len())
+            .filter(|&i| high.phi.get(i) == Some(&true) && !placed[i])
+            .collect();
+        let mut of_call = vec![false; high.vars.len()];
+        for &(v, _) in &high.call_values {
+            if let Some(c) = of_call.get_mut(v.index()) {
+                *c = true;
             }
         }
         let synthetic = synthetic_entry(high);
@@ -145,6 +173,10 @@ impl<'a> Eval<'a> {
             calls: None,
             callee: None,
             entry_sp: None,
+            phi_at,
+            phi_anywhere,
+            of_call,
+            phi_placed: placed,
         }
     }
 
@@ -182,7 +214,7 @@ impl<'a> Eval<'a> {
 
     /// Операторы блока High кроме терминатора: `Branch`/`Return` уже в дереве.
     pub(crate) fn exec_leaf(&mut self, id: BlockId) -> Result<(), InterpError> {
-        self.refresh_unassigned()?;
+        self.refresh_unassigned(id)?;
         let stmts = self.block(id).stmts.clone();
         for stmt in &stmts {
             if matches!(stmt, Stmt::Call { .. }) {
@@ -224,7 +256,7 @@ impl<'a> Eval<'a> {
         loop {
             let skip_body = std::mem::take(&mut resume);
             if !skip_body {
-                self.refresh_unassigned()?;
+                self.refresh_unassigned(cur)?;
             }
             let bi = self.by_id[&cur];
             let end = self.high.blocks[bi].end;
@@ -333,7 +365,7 @@ impl<'a> Eval<'a> {
 
     fn loop_from(&mut self, mut cur: BlockId, exit: u64) -> Result<Stop, InterpError> {
         loop {
-            self.refresh_unassigned()?;
+            self.refresh_unassigned(cur)?;
             let bi = self.by_id[&cur];
             let end = self.high.blocks[bi].end;
             let stmts = self.high.blocks[bi].stmts.clone();
@@ -475,9 +507,15 @@ impl<'a> Eval<'a> {
 
     /// φ: значение слота — то, что предшественник записал сквозь. Param и
     /// Entry уже сняты на входе; определённые `Assign`/`Call` не трогаем.
-    fn refresh_unassigned(&mut self) -> Result<(), InterpError> {
-        for i in 0..self.high.vars.len() {
-            if self.assigned[i] || self.high.phi.get(i) != Some(&true) {
+    /// φ блока `block` — значение слота на входе **в него** (смысл
+    /// [`HighFunc::phi_blocks`]): φ другого блока на входе сюда не
+    /// перечитывается. Иначе φ `rax` из `lua_pushlstring`, прочитанная после
+    /// вызова в следующем блоке, бралась бы из испорченного `rax`.
+    fn refresh_unassigned(&mut self, block: BlockId) -> Result<(), InterpError> {
+        let own = self.phi_at.get(&block).map(Vec::as_slice).unwrap_or_default();
+        let phis: Vec<usize> = own.iter().chain(&self.phi_anywhere).copied().collect();
+        for i in phis {
+            if self.assigned[i] {
                 continue;
             }
             let id = self.high.vars[i].id;
@@ -488,10 +526,25 @@ impl<'a> Eval<'a> {
         Ok(())
     }
 
-    fn refresh_clobbered(&mut self) -> Result<(), InterpError> {
+    /// После вызова по `addr`: значения, которые машина определила на нём.
+    /// Результат вызова SSA ([`HighFunc::call_values`]) — только после
+    /// своего вызова: результат первого вызова, который протяжка копий
+    /// оставила в `rax` (`lua_newstate`), второй не портит; φ своего блока
+    /// (`lua_pushlstring`) — никогда. Прочая
+    /// неприсвоенная переменная волатильного слота — после каждого вызова:
+    /// это регистр машины, испорченный вызовом (`undef_*` и `ret` модели C
+    /// из [`crate::out_of_ssa`], High, собранный руками). Вызов, которого
+    /// SSA не знает (ни одной записи с его адресом), перечитывает и
+    /// результаты вызовов.
+    fn refresh_clobbered(&mut self, addr: u64) -> Result<(), InterpError> {
+        let cv = &self.high.call_values;
+        let lo = cv.partition_point(|&(_, at)| at < addr);
+        let hi = cv.partition_point(|&(_, at)| at <= addr);
+        let known = lo < hi;
+        let own: Vec<VarId> = cv[lo..hi].iter().map(|&(v, _)| v).collect();
         let volatile = clobber::volatile_slots(self.machine.bits());
         for i in 0..self.high.vars.len() {
-            if self.assigned[i] {
+            if self.assigned[i] || self.phi_placed[i] {
                 continue;
             }
             if matches!(self.high.vars[i].origin, VarOrigin::Param { .. }) {
@@ -499,7 +552,12 @@ impl<'a> Eval<'a> {
             }
             let id = self.high.vars[i].id;
             let Some(vn) = self.slot(id) else { continue };
-            if volatile.iter().any(|v| v.offset == vn.offset) {
+            let refresh = if known && self.of_call[i] {
+                own.contains(&id)
+            } else {
+                volatile.iter().any(|v| v.offset == vn.offset)
+            };
+            if refresh {
                 self.vals[i] = Some(self.machine.read_wide(&vn)?);
             }
         }
@@ -580,7 +638,7 @@ impl<'a> Eval<'a> {
         // прочие живые выходы волатильных слотов (edx после `_allmul`) как
         // неassigned LiveOut — их значение с входа блока иначе переживает
         // clobber. Перечитать с машины, как `run_ssa` пишет синтетику.
-        self.refresh_clobbered()?;
+        self.refresh_clobbered(addr)?;
         if let Some(dst) = ret {
             let vn = self.slot(dst).unwrap_or_else(|| Abi::for_bits(self.machine.bits()).ret_int);
             self.define(dst, clobber::synthetic(addr, &vn))?;

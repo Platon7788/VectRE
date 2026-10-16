@@ -432,9 +432,12 @@ fn skipping_call_annotations_never_skips_an_indirect_target() {
     assert!(trace.calls.is_empty());
 }
 
-#[test]
-fn inferred_missing_register_argument_never_creates_a_machine_assignment() {
-    use vect_decomp::{Confidence, DiagnosticKind, Param, ParamLoc, ValueKind};
+/// Цель с двумя параметрами, вызывающий задал только `rcx`; второй
+/// параметр — `confidence` (`Confirmed`: цель читает `rdx`).
+fn high_with_unset_second_param(
+    confidence: vect_decomp::Confidence,
+) -> (vect_ir::SsaFunc, vect_decomp::Partial<vect_decomp::HighFunc>) {
+    use vect_decomp::{Confidence, Param, ParamLoc, ValueKind};
     const CALLEE: u64 = ORIGIN + 0x1000;
     let ssa = build(64, |a| {
         a.mov(ecx, 5u32)?;
@@ -449,7 +452,7 @@ fn inferred_missing_register_argument_never_creates_a_machine_assignment() {
             loc: ParamLoc::Reg(abi.int_args[index]),
             size: 8,
             kind: ValueKind::Int,
-            confidence: Confidence::Hypothesis,
+            confidence: if index == 0 { Confidence::Hypothesis } else { confidence },
         });
     }
     let built = build_high(
@@ -460,6 +463,40 @@ fn inferred_missing_register_argument_never_creates_a_machine_assignment() {
         &[(CALLEE, callee)],
         budget(),
     );
+    (ssa, built)
+}
+
+/// Гипотеза за доказанной арностью (выведена по другим вызывающим), которой
+/// этот вызывающий не задал, — не аргумент этого вызова: у вызова один
+/// аргумент, ни переменной «без определения», ни присваивания `rdx`.
+#[test]
+fn an_unset_hypothesis_argument_past_the_proven_arity_is_not_passed() {
+    let (ssa, built) = high_with_unset_second_param(vect_decomp::Confidence::Hypothesis);
+    assert!(built.done, "{:?}", built.diagnostics);
+    let high = built.value;
+    let args = high
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .find_map(|s| match s {
+            Stmt::Call { args, .. } => Some(args.len()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(args, 1);
+    for seed in states().iter().take(STATES) {
+        let (ssa_stop, high_stop, m_ssa, m_high) = run_pair(&ssa, &high, seed);
+        assert_eq!(high_stop.unwrap(), ssa_stop.unwrap());
+        assert_eq!(m_high.overlay(), m_ssa.overlay());
+    }
+}
+
+#[test]
+fn inferred_missing_register_argument_never_creates_a_machine_assignment() {
+    use vect_decomp::{Confidence, DiagnosticKind};
+    // Доказанный параметр (цель читает `rdx`), который вызывающий не задал,
+    // — настоящий пропуск: неполнота и `UndefinedRead`.
+    let (ssa, built) = high_with_unset_second_param(Confidence::Confirmed);
     assert!(!built.done, "the missing argument must remain partial");
     assert!(built.diagnostics.iter().any(|d| d.kind == DiagnosticKind::UndefinedRead));
     let high = built.value;
@@ -494,4 +531,105 @@ fn inferred_missing_register_argument_never_creates_a_machine_assignment() {
     let (stop, trace) = eval_high_traced(&mut machine, &high, ssa.entry_addr, ssa.end, &|_| None);
     assert!(matches!(stop, Err(InterpError::UndefinedValue(id)) if id == unknown.index() as u32));
     assert!(trace.calls.is_empty());
+}
+
+/// Вызывающий передаёт свой вход дальше, не трогая регистр: `call f` с
+/// `rcx` как пришёл. Значения `rcx` на входе в SSA нет (его заводит только
+/// чтение), а аргумент — параметр `a0` самого вызывающего, не
+/// «аргумент без определения»; исполнение High совпадает с SSA.
+#[test]
+fn a_register_passed_on_untouched_is_the_callers_own_parameter() {
+    use vect_decomp::{Confidence, Param, ParamLoc, ValueKind};
+    const CALLEE: u64 = ORIGIN + 0x1000;
+    let ssa = build(64, |a| {
+        a.sub(rsp, 40)?;
+        a.call(CALLEE)?;
+        a.add(rsp, 40)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let param = Param {
+        index: 0,
+        loc: ParamLoc::Reg(abi.int_args[0]),
+        size: 8,
+        kind: ValueKind::Int,
+        confidence: Confidence::Confirmed,
+    };
+    let mut callee = Signature::bottom(&abi);
+    callee.params.push(param.clone());
+    let mut own = Signature::bottom(&abi);
+    own.params.push(param);
+    let fr = vect_decomp::analyze_frame(&ssa, &abi, budget()).value;
+    let built = build_high(&ssa, &fr, &abi, &own, &[(CALLEE, callee)], budget());
+    assert!(built.done, "{:?}", built.diagnostics);
+    let high = built.value;
+    let arg = high
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .find_map(|s| match s {
+            Stmt::Call { args, .. } => args.first().copied(),
+            _ => None,
+        })
+        .expect("one argument");
+    let ExprKind::Var(v) = high.expr(arg) else { panic!("argument is not a variable") };
+    assert_eq!(high.vars[v.index()].origin, VarOrigin::Param { index: 0 });
+    assert!(high.entry_values.iter().any(|&(id, _)| id == *v));
+    for seed in states().iter().take(STATES) {
+        let (ssa_stop, high_stop, m_ssa, m_high) = run_pair(&ssa, &high, seed);
+        assert_eq!(high_stop.unwrap(), ssa_stop.unwrap());
+        assert_eq!(m_high.overlay(), m_ssa.overlay());
+    }
+}
+
+/// Пятый аргумент Win64 в `[rsp+20h]`, между его записью и вызовом — запись
+/// по чужому указателю (`mov [r8], eax`). Пока адрес кадра не утекал, она
+/// слота не касается, и аргумент — записанное значение; утёк (`lea r9,
+/// [rsp+20h]`) — аргумент не доказан.
+fn fifth_argument(leak: bool) -> vect_decomp::Partial<vect_decomp::HighFunc> {
+    use vect_decomp::{Confidence, Param, ParamLoc, ValueKind};
+    const CALLEE: u64 = ORIGIN + 0x1000;
+    let ssa = build(64, |a| {
+        a.sub(rsp, 56)?;
+        a.mov(ecx, 1u32)?;
+        a.mov(edx, 2u32)?;
+        a.mov(r8d, 3u32)?;
+        a.mov(r9d, 4u32)?;
+        a.mov(qword_ptr(rsp + 0x20), rcx)?;
+        if leak {
+            a.lea(r9, qword_ptr(rsp + 0x20))?;
+        }
+        a.mov(dword_ptr(r8), eax)?;
+        a.call(CALLEE)?;
+        a.add(rsp, 56)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let mut callee = Signature::bottom(&abi);
+    for index in 0..5 {
+        let loc = match abi.int_args.get(index) {
+            Some(&r) => ParamLoc::Reg(r),
+            None => ParamLoc::Stack { offset: 40 },
+        };
+        callee.params.push(Param {
+            index,
+            loc,
+            size: 8,
+            kind: ValueKind::Int,
+            confidence: Confidence::Confirmed,
+        });
+    }
+    let fr = vect_decomp::analyze_frame(&ssa, &abi, budget()).value;
+    build_high(&ssa, &fr, &abi, &Signature::bottom(&abi), &[(CALLEE, callee)], budget())
+}
+
+#[test]
+fn a_store_through_a_foreign_pointer_does_not_hide_a_stack_argument() {
+    let built = fifth_argument(false);
+    assert!(built.done, "{:?}", built.diagnostics);
+    let leaked = fifth_argument(true);
+    assert!(!leaked.done, "a leaked frame address must keep the argument unproven");
+    assert!(
+        leaked.diagnostics.iter().any(|d| d.kind == vect_decomp::DiagnosticKind::UndefinedRead)
+    );
 }

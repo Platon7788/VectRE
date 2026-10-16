@@ -34,10 +34,46 @@ pub(super) fn arg_places(
     let Some(site) = caller_site_in(sites, ssa, frame, abi, op.addr) else {
         return Vec::new();
     };
-    site.placed
-        .iter()
-        .map(|&(i, kind)| place_from_placed(frame, abi, sites, op.addr, i, kind))
-        .collect()
+    // x86: регистры (fastcall/thiscall: `this` в `ecx`), затем стек.
+    let regs = site.placed_regs.iter().filter_map(|&(i, kind)| match kind {
+        ValueKind::Int => abi.fastcall_args.get(i).map(|&r| ArgPlace::Reg(r)),
+        ValueKind::Float => abi.float_args.get(i).map(|&r| ArgPlace::Reg(r)),
+    });
+    let stack =
+        site.placed.iter().map(|&(i, kind)| place_from_placed(frame, abi, sites, op.addr, i, kind));
+    regs.chain(stack).collect()
+}
+
+/// Параметр-регистр, заведённый [`Builder::passed_on_param`] без значения
+/// SSA на входе, — тоже значение слота на входе ([`HighFunc::entry_values`]):
+/// выход из SSA берёт его как вход φ по нетронутому слоту.
+pub(super) fn param_entries(vars: &[Var], sig: &Signature, out: &mut Vec<(VarId, u64)>) {
+    for v in vars {
+        let VarOrigin::Param { index } = v.origin else { continue };
+        if out.iter().any(|&(id, _)| id == v.id) {
+            continue;
+        }
+        let reg = sig.params.iter().find_map(|p| match p.loc {
+            ParamLoc::Reg(r) if p.index == index => Some(r),
+            _ => None,
+        });
+        if let Some(r) = reg {
+            out.push((v.id, r.offset));
+        }
+    }
+}
+
+/// Сколько первых мест [`arg_places`] вызов обязан заполнить: у цели с
+/// сигнатурой — доказанная арность ([`Signature::confirmed_count`]),
+/// позиции за ней — гипотезы, выведенные по другим вызывающим; у вызова без
+/// сигнатуры — все места (это и так только то, что вызывающий определил).
+pub(super) fn required_args(callees: &[(u64, Signature)], op: &SsaOp, sites: &SiteCtx) -> usize {
+    match (op.code, op.inputs.first()) {
+        (OpCode::Call, Some(Operand::Const { value, .. })) => {
+            sites.callee(callees, *value).map_or(usize::MAX, Signature::confirmed_count)
+        }
+        _ => usize::MAX,
+    }
 }
 
 /// MEM-1b: место вызова в кадре — по индексу `sites` (у входа h3 150 000
@@ -70,9 +106,10 @@ fn place_from_placed(
     index: usize,
     kind: ValueKind,
 ) -> ArgPlace {
-    let int = if abi.bits == 64 { abi.int_args } else { abi.fastcall_args };
+    // x86: `placed` — только стековые позиции, регистров здесь нет.
     let reg = match kind {
-        ValueKind::Int => int.get(index),
+        _ if abi.bits != 64 => None,
+        ValueKind::Int => abi.int_args.get(index),
         ValueKind::Float => abi.float_args.get(index),
     };
     if let Some(&r) = reg {
@@ -99,9 +136,11 @@ fn place_from_placed(
     ArgPlace::Frame { offset, size }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn operand_at_place(
     ssa: &SsaFunc,
     frame: &Frame,
+    abi: &Abi,
     bi: usize,
     oi: usize,
     place: ArgPlace,
@@ -113,13 +152,33 @@ pub(super) fn operand_at_place(
             .first()
             .copied()
             .map(Operand::Value),
-        ArgPlace::Frame { offset, size } => stored_at(ssa, frame, bi, oi, offset, size, meter),
+        ArgPlace::Frame { offset, size } => {
+            let floor = *sites.escape_floor.get_or_init(|| escape_floor(ssa, frame, abi));
+            // Слот целиком ниже всех утёкших адресов кадра — запись по
+            // чужому указателю его не касается.
+            let private = offset.checked_add(i64::from(size)).is_some_and(|end| end <= floor);
+            stored_at(ssa, frame, bi, oi, offset, size, private, meter)
+        }
         ArgPlace::Unknown => None,
     }
 }
 
+/// Ниже какого смещения кадра запись по адресу, не связанному с SP
+/// (`Rel::Top`, константа), ничего не задевает: наименьший утёкший адрес
+/// ([`crate::frame::frame_escapes`]) — объект от него тянется вверх, а
+/// ниже указатель на кадр взять неоткуда (арифметика ниже начала объекта в
+/// C не определена). Утечки нет — `i64::MAX`; смещение потеряно (`Lost`) —
+/// `i64::MIN`, граница не известна.
+fn escape_floor(ssa: &SsaFunc, frame: &Frame, abi: &Abi) -> i64 {
+    crate::frame::frame_escapes(ssa, abi, &frame.rel).iter().fold(i64::MAX, |m, e| match *e {
+        Rel::Known(k) | Rel::Indexed(k) => m.min(k),
+        _ => i64::MIN,
+    })
+}
+
 /// Every predecessor must provide the same full-width store. Unknown aliases,
 /// calls and loops remain unresolved; the bounded walk never assumes a zero.
+#[allow(clippy::too_many_arguments)]
 fn stored_at(
     ssa: &SsaFunc,
     frame: &Frame,
@@ -127,6 +186,7 @@ fn stored_at(
     oi: usize,
     offset: i64,
     size: u16,
+    private: bool,
     meter: &mut Meter,
 ) -> Option<Operand> {
     if size == 0 {
@@ -163,9 +223,13 @@ fn stored_at(
             let address = match op.inputs.first()? {
                 Operand::Value(v) => match frame.rel.get(v.index())? {
                     Rel::Known(k) => *k,
+                    // Не от SP, и адрес кадра не утекал — не наш слот.
+                    Rel::Top if private => continue,
                     _ => return None,
                 },
-                // Absolute stores cannot be proven disjoint from the stack.
+                // Absolute stores cannot be proven disjoint from the stack —
+                // unless no frame address ever escaped.
+                Operand::Const { .. } if private => continue,
                 Operand::Const { .. } => return None,
             };
             let value = *op.inputs.get(1)?;
@@ -212,14 +276,70 @@ fn stored_at(
 }
 
 impl Builder<'_> {
-    pub(super) fn intern_place(&mut self, bi: usize, oi: usize, place: ArgPlace) -> (ExprId, bool) {
-        if let Some(op) =
-            operand_at_place(self.ssa, self.frame, bi, oi, place, &self.sites, &mut self.meter)
+    /// Места аргументов вызова `op` ([`arg_places`]) без хвоста гипотез:
+    /// гипотеза за доказанной арностью ([`required_args`]), которой этот
+    /// вызывающий не задал, — не аргумент этого вызова, а не «аргумент без
+    /// определения» (`UndefinedRead`).
+    pub(super) fn call_places(&mut self, bi: usize, oi: usize, op: &SsaOp) -> Vec<ArgPlace> {
+        let mut places = arg_places(self.ssa, self.frame, self.abi, self.callees, op, &self.sites);
+        let required = required_args(self.callees, op, &self.sites);
+        while places.len() > required
+            && places.last().is_some_and(|&p| {
+                let (ssa, frame, abi) = (self.ssa, self.frame, self.abi);
+                operand_at_place(ssa, frame, abi, bi, oi, p, &self.sites, &mut self.meter).is_none()
+            })
         {
+            places.pop();
+        }
+        places
+    }
+
+    /// Регистр аргумента, которого до вызова не писали ни на одном пути, и
+    /// это параметр самой функции (`a{i}` её сигнатуры): вызывающий передаёт
+    /// свой вход дальше (`mov ebx, r9d; call f` с `rcx`/`rdx` как пришли).
+    /// Значения на входе в SSA нет — его заводит только чтение, — и без
+    /// этого правила аргумент выходил «без определения» (`UndefinedRead`),
+    /// а до того печатался нулём.
+    fn passed_on_param(&mut self, bi: usize, oi: usize, place: ArgPlace) -> Option<VarId> {
+        let ArgPlace::Reg(slot) = place else { return None };
+        let (index, _) = self.sig_param_reg(slot)?;
+        let block = self.ssa.blocks[bi].id;
+        if !reaching_in(&self.sites, self.ssa, block, oi, slot).is_empty() {
+            return None;
+        }
+        let known = self.vars.iter().find(|v| v.origin == VarOrigin::Param { index });
+        if let Some(v) = known {
+            return Some(v.id);
+        }
+        let id = VarId(self.vars.len() as u32);
+        self.vars.push(Var {
+            id,
+            name: format!("a{index}"),
+            hint: TypeHint::Unknown { size: slot.size },
+            origin: VarOrigin::Param { index },
+        });
+        self.phi.push(false);
+        Some(id)
+    }
+
+    pub(super) fn intern_place(&mut self, bi: usize, oi: usize, place: ArgPlace) -> (ExprId, bool) {
+        if let Some(op) = operand_at_place(
+            self.ssa,
+            self.frame,
+            self.abi,
+            bi,
+            oi,
+            place,
+            &self.sites,
+            &mut self.meter,
+        ) {
             return (self.intern_operand(&op), true);
         }
         if self.meter.exhausted().is_some() {
             self.spend();
+        }
+        if let Some(var) = self.passed_on_param(bi, oi, place) {
+            return (self.intern(ExprKind::Var(var)), true);
         }
         let addr = self.ssa.blocks[bi].ops[oi].addr;
         let id = VarId(self.vars.len() as u32);

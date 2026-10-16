@@ -282,8 +282,45 @@ fn outgoing_area(c: &CallSite, abi: &Abi) -> std::ops::Range<i64> {
     }
 }
 
+/// Куда указывают утёкшие адреса кадра: `rel` каждого значения,
+/// производного от SP (`Known`, `Indexed`, `Lost`), которое записано в
+/// память, ушло во вход вызова или встроенной операции или лежит в
+/// регистре, кроме SP и указателя кадра (вызываемый читает регистры сам).
+/// Грубо, в безопасную сторону: `lea rax, [rsp+…]` под адресацию — тоже
+/// утечка. Пусто — на кадр не указывает ничто, кроме SP и FP.
+pub(crate) fn frame_escapes(ssa: &SsaFunc, abi: &Abi, rel: &[Rel]) -> Vec<Rel> {
+    let framed = |i: usize| match rel.get(i) {
+        Some(r @ (Rel::Known(_) | Rel::Indexed(_) | Rel::Lost)) => Some(*r),
+        _ => None,
+    };
+    let of = |o: &Operand| match o {
+        Operand::Value(v) => framed(v.index()),
+        Operand::Const { .. } => None,
+    };
+    let mut out = Vec::new();
+    for (i, def) in ssa.values.iter().enumerate() {
+        if let Location::Slot(vn) = def.location
+            && vn.space == vect_ir::Space::Register
+            && vn.offset != abi.sp.offset
+            && vn.offset != abi.fp.offset
+        {
+            out.extend(framed(i));
+        }
+    }
+    for op in ssa.blocks.iter().flat_map(|b| &b.ops) {
+        match op.code {
+            OpCode::Store => out.extend(op.inputs.get(1).and_then(of)),
+            OpCode::Call | OpCode::CallInd | OpCode::Intrinsic(_) => {
+                out.extend(op.inputs.iter().filter_map(of));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Исходящие аргументы точки вызова `call` (индекс в `Frame::calls`) — по
-/// трём условиям сразу (R13, задача 5b).
+/// четырём условиям сразу (R13, задача 5b).
 ///
 /// 1. Слот лежит в окне исходящих **этой** точки вызова.
 /// 2. Запись в него принадлежит этой точке: сделана до неё и после
@@ -293,14 +330,27 @@ fn outgoing_area(c: &CallSite, abi: &Abi) -> std::ops::Range<i64> {
 ///    функций `calls-x64-Od` выходил 12 при настоящей арности 0–6.
 /// 3. Функция слот не читает (`reads == 0`): исходящий аргумент вызывающему
 ///    больше не нужен, а локальная, которую он читает обратно, — нужна.
+/// 4. Слот ниже любого утёкшего адреса в окне ([`frame_escapes`]): `lea r8,
+///    [rsp+30h]` — объект, чей адрес передан, с неизвестной протяжённостью
+///    вверх, а не аргументы 6 и 7 (`lua-x64-O2`: локальный `TValue`, и у
+///    цели выходили лишние параметры с «дырой»). Утечка с потерянным
+///    смещением (`Lost`) закрывает окно целиком.
 pub(super) fn stack_args(
     slots: &[Slot],
     owners: &[Vec<usize>],
     call: usize,
     c: &CallSite,
     abi: &Abi,
+    escapes: &[Rel],
 ) -> Vec<StackArg> {
-    let area = outgoing_area(c, abi);
+    let mut area = outgoing_area(c, abi);
+    for e in escapes {
+        match *e {
+            Rel::Known(k) | Rel::Indexed(k) if area.contains(&k) => area.end = k,
+            Rel::Lost => area.end = area.start,
+            _ => {}
+        }
+    }
     let ptr = i64::from(abi.ptr);
     let base = if abi.bits == 64 { 4 } else { 0 };
     slots

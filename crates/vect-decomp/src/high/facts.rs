@@ -1,5 +1,6 @@
 //! SSA facts the builder consults: uses, live-outs, folding and memory aliasing.
 use super::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub(super) fn collect_uses(
     ssa: &SsaFunc,
@@ -34,7 +35,7 @@ pub(super) fn collect_uses(
             if matches!(op.code, OpCode::Call | OpCode::CallInd) {
                 for place in arg_places(ssa, frame, abi, callees, op, sites) {
                     if let Some(Operand::Value(v)) =
-                        operand_at_place(ssa, frame, bi, oi, place, sites, meter)
+                        operand_at_place(ssa, frame, abi, bi, oi, place, sites, meter)
                     {
                         add(&mut uses, v, bi, oi, false);
                     }
@@ -120,7 +121,47 @@ pub(super) fn writes_register_slot(ssa: &SsaFunc, index: usize, slot: u64) -> bo
 /// Аргументы φ, чей выход — регистровый GPR/xmm: слот, который SSA пишет
 /// сквозь при определении аргумента. Первое вхождение, если значение кормит
 /// две φ — второе закроет [`Builder::emit_phi_edge_writes`].
+///
+/// Аргумент, определённый выше своего ребра (в блоке `D`, не в
+/// предшественнике), пишет слот φ и на других путях из `D`. Это верно, пока
+/// каждый другой аргумент φ определён после `D` — на своём пути он слот
+/// перепишет (`trap_flatten`: `rcx` базы образа в диспетчере, другие руки
+/// кладут в `rcx` своё). Если же другой аргумент — старое значение слота,
+/// живое в `D` (вход функции или блок, до которого из `D` не дойти мимо
+/// стыка), запись в `D` его портит (`luaK_nil`: `movsxd rax, …` во входе,
+/// `mov r10, rax` в одной ветке, r10 входа — на другой); такой аргумент
+/// слот φ получает записью ребра. φ — определение в своём блоке.
 pub(super) fn phi_reg_slots(ssa: &SsaFunc) -> Vec<Option<u64>> {
+    let mut def_block: Vec<Option<BlockId>> = vec![None; ssa.values.len()];
+    for b in &ssa.blocks {
+        let phis = b.phis.iter().map(|phi| phi.output);
+        for out in phis.chain(b.ops.iter().filter_map(|op| op.output)) {
+            def_block[out.index()] = Some(b.id);
+        }
+    }
+    let at: FxHashMap<BlockId, usize> =
+        ssa.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    // Блоки, достижимые из `from` мимо `join` (сам `from` — нет).
+    let mut below: FxHashMap<(BlockId, BlockId), FxHashSet<BlockId>> = FxHashMap::default();
+    let mut reach = |from: BlockId, join: BlockId| -> FxHashSet<BlockId> {
+        below
+            .entry((from, join))
+            .or_insert_with(|| {
+                let mut seen = FxHashSet::default();
+                let mut work: Vec<BlockId> =
+                    at.get(&from).map(|&i| ssa.blocks[i].succs.clone()).unwrap_or_default();
+                while let Some(b) = work.pop() {
+                    if b == join || b == from || !seen.insert(b) {
+                        continue;
+                    }
+                    if let Some(&i) = at.get(&b) {
+                        work.extend(ssa.blocks[i].succs.iter().copied());
+                    }
+                }
+                seen
+            })
+            .clone()
+    };
     let mut slots = vec![None; ssa.values.len()];
     for b in &ssa.blocks {
         for phi in &b.phis {
@@ -130,8 +171,18 @@ pub(super) fn phi_reg_slots(ssa: &SsaFunc) -> Vec<Option<u64>> {
             if vn.space != Space::Register || !is_gp_or_xmm(vn.offset) {
                 continue;
             }
-            for (_, arg) in &phi.args {
-                if slots[arg.index()].is_none() {
+            for &(pred, arg) in &phi.args {
+                if slots[arg.index()].is_some() {
+                    continue;
+                }
+                let Some(d) = def_block[arg.index()] else { continue };
+                let safe = d == pred || {
+                    let after = reach(d, b.id);
+                    phi.args.iter().all(|&(_, other)| {
+                        other == arg || def_block[other.index()].is_some_and(|o| after.contains(&o))
+                    })
+                };
+                if safe {
                     slots[arg.index()] = Some(vn.offset);
                 }
             }

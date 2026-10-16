@@ -73,6 +73,9 @@ pub(crate) fn caller_site_in(
     let entries = &ctx.entries;
 
     let mut placed: Vec<(usize, ValueKind)> = Vec::new();
+    // x86: регистры — свой счёт ([`CallerSite::placed_regs`]).
+    let mut placed_regs: Vec<(usize, ValueKind)> = Vec::new();
+    let regs = if abi.bits == 64 { &mut placed } else { &mut placed_regs };
     // Ближайший предшествующий вызов **того же блока** — половина условия
     // R18; вторая половина (в слот между ним и `at` никто не писал) выходит
     // из `reaching` даром: она отдаёт последнее определение слота, и будь
@@ -104,9 +107,9 @@ pub(crate) fn caller_site_in(
             })
         };
         if defined(int_reg) {
-            placed.push((i, ValueKind::Int));
+            regs.push((i, ValueKind::Int));
         } else if defined(abi.float_args.get(i)) {
-            placed.push((i, ValueKind::Float));
+            regs.push((i, ValueKind::Float));
         }
     }
     let site = ctx.frame_call(frame, at);
@@ -120,7 +123,7 @@ pub(crate) fn caller_site_in(
         slot.is_some_and(|slot| {
             calls.get(&at).into_iter().flatten().any(|&v| {
                 ssa.values[v.index()].location == Location::Slot(slot)
-                    && use_counts(ctx, ssa)[v.index()] > 0
+                    && read_by_op(ctx, ssa, abi.ret_int)[v.index()]
             })
         })
     };
@@ -136,6 +139,7 @@ pub(crate) fn caller_site_in(
         caller: ssa.entry_addr,
         at,
         placed,
+        placed_regs,
         cleanup: site.map_or(0, |c| c.cleanup),
         ret_used,
     })
@@ -308,28 +312,64 @@ pub(super) fn call_ops(ssa: &SsaFunc) -> ImageHashMap<u64, (usize, usize)> {
     out
 }
 
-/// Сколько раз каждое значение читают операции и φ — `SsaFunc::uses_of`
-/// для всех значений одним обходом, при первом вопросе к `ctx`.
-fn use_counts<'a>(ctx: &'a SiteCtx, ssa: &SsaFunc) -> &'a [u32] {
-    ctx.uses.get_or_init(|| {
-        let mut count = vec![0u32; ssa.values.len()];
-        let mut note = |v: ValueId| {
-            if let Some(c) = count.get_mut(v.index()) {
-                *c += 1;
-            }
-        };
+/// Читает ли значение операция — сама или через цепочку φ, чей результат
+/// читает операция; для всех значений одним обходом, при первом вопросе к
+/// `ctx`.
+///
+/// Вещественный φ, который никто не читает, — не чтение: волатильный
+/// `xmm0` после вызова сливается на стыке с `xmm0` другого пути, и φ без
+/// читателя иначе делал вызывающего «потребителем» вещественного
+/// результата (`lua_pushnil` в `luaB_getmetatable` x64-Od — возврат `void`
+/// выходил `double`).
+///
+/// φ слота `ret_int` (`rax`) — чтение и без читателя: так стык путей
+/// `return f(x)` и `return y` у `Return` отдаёт результат вызова дальше
+/// (`luaL_addlstring` с `memcpy` в хвосте). Без этого вызываемый выходил
+/// `void`, а модель C читала у `Return` регистр, испорченный вызовом
+/// (out_of_ssa_gate: 13 → 200 расхождений).
+fn read_by_op<'a>(ctx: &'a SiteCtx, ssa: &SsaFunc, ret_int: Varnode) -> &'a [bool] {
+    ctx.read.get_or_init(|| {
+        let mut read = vec![false; ssa.values.len()];
+        let mut work: Vec<ValueId> = Vec::new();
         for block in &ssa.blocks {
             for phi in &block.phis {
-                phi.args.iter().for_each(|&(_, arg)| note(arg));
+                let id = phi.output;
+                if ssa.values[id.index()].location == Location::Slot(ret_int)
+                    && let Some(r) = read.get_mut(id.index())
+                    && !*r
+                {
+                    *r = true;
+                    work.push(id);
+                }
             }
             for op in &block.ops {
                 for input in &op.inputs {
-                    if let Operand::Value(id) = input {
-                        note(*id);
+                    if let Operand::Value(id) = *input
+                        && let Some(r) = read.get_mut(id.index())
+                        && !*r
+                    {
+                        *r = true;
+                        work.push(id);
                     }
                 }
             }
         }
-        count
+        let phis: ImageHashMap<ValueId, &[(BlockId, ValueId)]> = ssa
+            .blocks
+            .iter()
+            .flat_map(|b| &b.phis)
+            .map(|phi| (phi.output, phi.args.as_slice()))
+            .collect();
+        while let Some(v) = work.pop() {
+            for &(_, arg) in phis.get(&v).copied().unwrap_or_default() {
+                if let Some(r) = read.get_mut(arg.index())
+                    && !*r
+                {
+                    *r = true;
+                    work.push(arg);
+                }
+            }
+        }
+        read
     })
 }

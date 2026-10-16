@@ -553,6 +553,20 @@ fn a_conditional_jump_out_of_the_function_is_a_tail_too() {
     assert!(p.value.balanced);
 }
 
+/// Переходник импорта (`jmp [__imp_x]`, здесь `jmp [rax+…]`) — косвенный
+/// хвост, выход с SP входа.
+/// Прежде «нет выхода», и `done = false` у переходника переходил на каждого,
+/// кто его зовёт (`lua-x64-O2`: 45 функций).
+#[test]
+fn an_indirect_jump_without_successors_is_a_tail() {
+    let ssa = build(64, |a| a.jmp(qword_ptr(rax + 0x2000)));
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    assert_eq!(p.value.tails, vec![(ORIGIN, Rel::Known(0))]);
+    assert!(p.value.returns.is_empty());
+    assert!(p.value.balanced);
+}
+
 /// Несбалансированный хвост: `push rax; jmp <вне>` — SP в точке перехода
 /// смещён, диагностика по адресу перехода, `balanced == false`.
 #[test]
@@ -725,4 +739,58 @@ fn a_home_slot_of_our_own_parameter_is_not_an_outgoing_argument() {
     let home = f.slots.iter().find(|s| s.offset == 16).unwrap_or_else(|| panic!("{:?}", f.slots));
     assert_eq!((home.kind, home.reads, home.writes), (SlotKind::Home { index: 1 }, 0, 1));
     assert_eq!(f.calls[0].stack_args, vec![]);
+}
+
+/// Условие 4 исходящих (`lua-x64-O2`): локальный объект в окне исходящих,
+/// чей адрес передан (`lea r8, [rsp+30h]`), — не аргументы 6 и 7; пятый
+/// аргумент `[rsp+20h]` под ним остаётся.
+#[test]
+fn a_local_whose_address_is_passed_is_no_outgoing_argument() {
+    let ssa = build(64, |a| {
+        a.sub(rsp, 0x48)?;
+        a.lea(r8, qword_ptr(rsp + 0x30))?;
+        a.mov(qword_ptr(rsp + 0x30), rdi)?;
+        a.mov(byte_ptr(rsp + 0x38), 3)?;
+        a.mov(qword_ptr(rsp + 0x20), rax)?;
+        a.call(ORIGIN + 0x1000)?;
+        a.add(rsp, 0x48)?;
+        a.ret()
+    });
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    let call = &p.value.calls[0];
+    let args: Vec<usize> = call.stack_args.iter().map(|a| a.index).collect();
+    assert_eq!(args, vec![4], "{:?}", call.stack_args);
+}
+
+/// `__fastfail` (`int 29h`) не возвращается: выхода нет, и это не дисбаланс
+/// (`lua-x64-O2`: переходник `__report_gsfailure`-рода, зовут его многие).
+#[test]
+fn a_function_ending_in_a_trap_never_returns_and_is_balanced() {
+    let ssa = build(64, |a| {
+        a.mov(ecx, 2u32)?;
+        a.int(0x29)
+    });
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    assert!(p.value.balanced);
+}
+
+/// `jmp rcx` со смещённым SP — переход внутри функции (таблица `switch` не
+/// прочиталась), не хвост: выход — `ret`, и кадр сбалансирован.
+#[test]
+fn an_indirect_jump_with_a_shifted_sp_is_no_tail() {
+    let ssa = build(64, |a| {
+        let mut out = a.create_label();
+        a.sub(rsp, 40)?;
+        a.test(ecx, ecx)?;
+        a.jz(out)?;
+        a.jmp(rcx)?;
+        a.set_label(&mut out)?;
+        a.add(rsp, 40)?;
+        a.ret()
+    });
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    assert!(p.value.tails.is_empty());
+    assert!(p.value.balanced);
 }
