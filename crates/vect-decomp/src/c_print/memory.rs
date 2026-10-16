@@ -190,9 +190,16 @@ pub(super) fn emit_store(
     offset: i64,
     size: u16,
     val: ExprId,
+    zero16: bool,
 ) -> bool {
     let Some((area, displacement)) = p.frame.memory.at(offset, size) else { return false };
     let name = area.name();
+    if size == 16 && zero16 {
+        // Only an exact-width, locally proven zero has a 16-byte C spelling.
+        // Nonzero/unknown wide stores retain their explicit boundary.
+        p.write(&format!("memset({name} + {displacement}, 0, 16)"));
+        return true;
+    }
     if !matches!(size, 1 | 2 | 4 | 8) {
         p.diagnostics.push(Diagnostic {
             kind: DiagnosticKind::Refusal,

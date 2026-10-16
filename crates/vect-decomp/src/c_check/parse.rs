@@ -457,6 +457,9 @@ impl Parser {
         if body.starts_with("__vect_frame_store") {
             return self.frame_store(body, no).ok_or_else(|| self.unparsed(no, t));
         }
+        if body.starts_with("memset(__vect_frame_") {
+            return self.frame_zero16(body, no).ok_or_else(|| self.unparsed(no, t));
+        }
         let ends = body == "return"
             || body.starts_with("return ")
             || body.ends_with("; return")

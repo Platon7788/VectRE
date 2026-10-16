@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn exact_vector_zero_fill_defines_only_its_bounded_byte_range_on_all_paths() {
+    let c = "uint32_t f(void) {
+    uint8_t __vect_frame_s_m32[24];
+    memset(__vect_frame_s_m32 + 4, 0, 16);
+    return __vect_frame_load4(__vect_frame_s_m32, 4);
+}
+";
+    assert!(names(c).is_empty());
+    for offset in [0, 20] {
+        let outside = c.replace(
+            "load4(__vect_frame_s_m32, 4)",
+            &format!("load4(__vect_frame_s_m32, {offset})"),
+        );
+        assert_eq!(names(&outside).len(), 4);
+    }
+    let conditional = c.replace("f(void)", "f(uint32_t a0)").replace(
+        "    memset(__vect_frame_s_m32 + 4, 0, 16);",
+        "    if (a0) {\n        memset(__vect_frame_s_m32 + 4, 0, 16);\n    }",
+    );
+    assert_eq!(names(&conditional).len(), 4);
+    for wrong in ["+ 9, 0, 16", "+ 18446744073709551615, 0, 16", "+ 4, 0, a0", "+ 4, a0, 16"] {
+        let malformed = c.replace("+ 4, 0, 16", wrong);
+        assert!(matches!(undefined_reads(&malformed), Err(CheckSkip::Unparsed { .. })));
+    }
+}
+
+#[test]
 fn frame_reads_require_each_byte_to_be_defined_on_every_path() {
     let c = "uint32_t f(uint32_t a0) {
     uint8_t __vect_frame_s_m8[4];
