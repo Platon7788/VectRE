@@ -17,7 +17,7 @@ fn frame_on(
 ) -> Vec<egui::epaint::ClippedShape> {
     let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
     shapes_of(ctx.run_ui(input, |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     }))
 }
 

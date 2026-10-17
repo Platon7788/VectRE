@@ -272,7 +272,7 @@ fn idle_frame_cost_report() {
         let mut out = ctx.run_ui(input, |ui| {
             {
                 let _ui = prof_core::profile_scope!("ui", category = "ui");
-                let _ = app.ui(ui);
+                app.ui(ui, &mut egui_host::Frame::detached(true, false));
             }
             p.show(ui.ctx(), Locale::En);
         });

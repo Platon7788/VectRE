@@ -214,7 +214,7 @@ fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
 /// Один кадр каркаса; фигуры — для проверок.
 fn frame(app: &mut App, ctx: &egui::Context) -> Vec<egui::epaint::ClippedShape> {
     shapes_of(ctx.run_ui(screen_input(), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     }))
 }
 
@@ -448,7 +448,7 @@ fn key_frame(
         ..Default::default()
     };
     shapes_of(ctx.run_ui(input, |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     }))
 }
 

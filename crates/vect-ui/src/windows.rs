@@ -55,7 +55,7 @@ pub(crate) fn window_labels(locale: Locale) -> &'static WindowLabels {
 /// состояния окна ходят свободно.
 pub(crate) fn window_area(ctx: &egui::Context) -> egui::Rect {
     let mut r = ctx.content_rect();
-    r.min.y = (r.min.y + crate::chrome::titlebar::TITLEBAR_HEIGHT).min(r.max.y);
+    r.min.y = (r.min.y + crate::chrome::TITLEBAR_HEIGHT).min(r.max.y);
     r
 }
 
@@ -385,7 +385,7 @@ mod tests {
         let _ = frame(&ctx, &mut open, vec![button(to, false)], 2.6);
         let _ = frame(&ctx, &mut open, vec![], 3.0);
         let pos = WindowPanel::state(&ctx, "vect_window_test").and_then(|s| s.pos).expect("pos");
-        let title = crate::chrome::titlebar::TITLEBAR_HEIGHT;
+        let title = crate::chrome::TITLEBAR_HEIGHT;
         assert!(pos.y < POS[1], "the window was dragged up: {pos:?}");
         assert!(pos.y >= title, "it stops under the program title bar: {pos:?}");
         assert_eq!(window_area(&ctx).top(), title);

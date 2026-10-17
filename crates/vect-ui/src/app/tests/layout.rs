@@ -12,7 +12,7 @@ fn the_left_column_and_the_content_are_separated_by_the_gap_with_the_line_and_gr
     let mut app = shell_app();
     let ctx = shell_ctx();
     let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     }));
     let (segments, functions, content) = painted_boxes(&shapes);
     let gap = f32::from(LEFT_GAP);
@@ -91,7 +91,7 @@ fn the_content_box_is_framed_level_with_the_left_boxes() {
     let mut app = shell_app();
     let ctx = shell_ctx();
     let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     }));
     let (segments, functions, content) = painted_boxes(&shapes);
     let tall_vlines: Vec<f32> = shapes
@@ -205,11 +205,11 @@ fn the_scrollbar_reserves_its_strip_instead_of_covering_the_last_column() {
     };
     for t in 0..2 {
         run_ui(&ctx, input(f64::from(t)), |ui| {
-            let _ = app.ui(ui);
+            app.ui(ui, &mut egui_host::Frame::detached(true, false));
         });
     }
     let shapes = shapes_of(ctx.run_ui(input(2.0), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     }));
     let (_, functions, _) = painted_boxes(&shapes);
     let body_top = functions.top() + crate::shell::PANEL_HEADER_H + 80.0;
@@ -316,7 +316,7 @@ fn va_bits_before_the_probe_scans_the_sections_once_per_list() {
 pub(super) fn pointer_frame(app: &mut App, ctx: &egui::Context, t: f64, events: Vec<egui::Event>) {
     let input = egui::RawInput { time: Some(t), events, ..screen_input() };
     run_ui(ctx, input, |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     });
 }
 
@@ -352,7 +352,7 @@ fn dragged_splitters_are_remembered_and_restored_on_the_next_start() {
     let ctx = shell_ctx();
     let (segments, functions, content) =
         painted_boxes(&shapes_of(ctx.run_ui(screen_input(), |ui| {
-            let _ = app.ui(ui);
+            app.ui(ui, &mut egui_host::Frame::detached(true, false));
         })));
     assert_eq!(app.settings.layout, Default::default(), "nothing dragged — nothing remembered");
     let column_right = segments.right().max(functions.right());
@@ -368,7 +368,7 @@ fn dragged_splitters_are_remembered_and_restored_on_the_next_start() {
     again.settings.layout = remembered;
     let ctx = shell_ctx();
     let (s2, f2, c2) = painted_boxes(&shapes_of(ctx.run_ui(screen_input(), |ui| {
-        let _ = again.ui(ui);
+        again.ui(ui, &mut egui_host::Frame::detached(true, false));
     })));
     assert!((s2.right() - (segments.right() + 60.0)).abs() <= 1.0, "{segments:?} → {s2:?}");
     assert!((c2.left() - (content.left() + 60.0)).abs() <= 1.0, "{content:?} → {c2:?}");
@@ -383,12 +383,12 @@ fn the_column_keeps_its_minimum_width() {
     let mut app = shell_app();
     let ctx = shell_ctx();
     let (segments, _, content) = painted_boxes(&shapes_of(ctx.run_ui(screen_input(), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     })));
     let x = (segments.right() + content.left()) / 2.0;
     drag(&mut app, &ctx, 1.0, egui::pos2(x, 400.0), egui::pos2(60.0, 400.0));
     let (s2, _, _) = painted_boxes(&shapes_of(ctx.run_ui(screen_input(), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     })));
     assert!((s2.width() - 314.0).abs() <= 1.5, "column at its minimum: {s2:?}");
 }

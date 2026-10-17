@@ -335,15 +335,15 @@ fn enter_accepts_the_project_hub_unless_a_field_is_being_edited() {
         ..Default::default()
     };
     run_ui(&ctx, pointer(vec![egui::Event::PointerMoved(field)], 2.0), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     });
     let press = egui::Event::PointerButton { pos: field, button, pressed: true, modifiers };
     run_ui(&ctx, pointer(vec![press], 2.1), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     });
     let release = egui::Event::PointerButton { pos: field, button, pressed: false, modifiers };
     run_ui(&ctx, pointer(vec![release], 2.2), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     });
     assert!(ctx.text_edit_focused(), "the click focused the filter field");
     let _ = key_frame(&mut app, &ctx, egui::Key::Enter);
@@ -504,7 +504,7 @@ fn workspace_paints_on_nxt_dark_without_a_window() {
     egui_material_icons::initialize(&ctx);
     vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
     ctx.run_ui(egui::RawInput::default(), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     })
     .drop_without_applying_deltas();
     assert_eq!(app.nav.selected, NavItem::Workspace);

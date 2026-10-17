@@ -96,7 +96,7 @@ fn a_cancelled_drag_remembers_what_the_window_shows() {
     assert_eq!(app.settings.windows.get("hex"), None);
     let unfocused = egui::RawInput { time: Some(1.3), focused: false, ..screen_input() };
     run_ui(&ctx, unfocused, |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     });
     let (now, _) = shown(&ctx);
     assert_eq!(now, pos + egui::vec2(120.0, 40.0), "the crate keeps the applied position");

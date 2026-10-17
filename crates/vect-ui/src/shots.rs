@@ -551,7 +551,8 @@ impl Stage {
             ..Default::default()
         };
         let app = &mut self.app;
-        let (mut out, _) = crate::event_loop::util::run_frame(&self.ctx, input, |ui| app.ui(ui));
+        let mut frame = egui_host::Frame::detached(true, false);
+        let mut out = self.ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
         for (id, deltas) in &out.textures_delta.set {
             for image in deltas {
                 self.gpu.update_texture(*id, image);

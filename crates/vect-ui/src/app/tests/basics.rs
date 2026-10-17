@@ -92,7 +92,7 @@ fn backtick_toggles_console_without_a_window() {
         ..Default::default()
     };
     ctx.run_ui(input, |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     })
     .drop_without_applying_deltas();
     assert!(app.console_open);
@@ -120,7 +120,7 @@ fn mcp_records_wake_the_frame_only_while_the_channel_is_shown() {
     let sink = JournalSink(Arc::clone(&app.agent.journal));
     let frame = |app: &mut App| {
         ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = app.ui(ui);
+            app.ui(ui, &mut egui_host::Frame::detached(true, false));
         })
         .drop_without_applying_deltas();
     };

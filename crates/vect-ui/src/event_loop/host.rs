@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use egui_host::{CloseDecision, CreationContext, Frame, HostApp, WindowCtl};
 
-use super::util::{apply_chrome_action, main_window_size};
+use super::util::main_window_size;
 use super::{ANALYSIS_PULSE, HIDDEN_TICK, HostMsg, MAIN_MIN_HEIGHT, MAIN_MIN_WIDTH};
 use crate::app::{App, ExitDecision};
 use crate::i18n::{Key, Locale};
@@ -99,16 +99,12 @@ impl HostApp for VectreApp {
             self.profiling.toggle();
         }
         self.label_tray(frame);
-        self.app.set_is_maximized(frame.maximized());
         let locale = self.app.locale();
-        let action = {
+        {
             let _ui = prof_core::profile_scope!("ui", category = "ui");
-            self.app.ui(ui)
-        };
-        self.profiling.show(ui.ctx(), locale);
-        if let Some(action) = action {
-            apply_chrome_action(frame, action);
+            self.app.ui(ui, frame);
         }
+        self.profiling.show(ui.ctx(), locale);
         if self.app.take_entered_main() {
             let monitor = ui.ctx().input(|i| i.viewport().monitor_size);
             frame.resize_to(main_window_size(monitor), true);
@@ -155,7 +151,7 @@ impl HostApp for VectreApp {
 
     /// ✕, Alt+F4, панель задач, «Выход» трея. Сплэш закрывается сразу,
     /// главный экран спрашивает (`ConfirmKind::ExitApp`); подтверждение
-    /// приходит кадром как `ChromeAction::ConfirmedExit` → `exit()`.
+    /// приходит кадром: `App::ui` ставит `Frame::exit`.
     fn on_close_requested(&mut self, _win: &mut WindowCtl) -> CloseDecision {
         match self.app.request_exit() {
             ExitDecision::Immediate => CloseDecision::Close,
