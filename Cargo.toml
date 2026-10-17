@@ -43,6 +43,10 @@ egui-docking = { path = "../egui-custom-mods/egui-docking" }
 # Ctrl+C / `Event::Copy`, что у самих виджетов.
 egui-mods-core = { path = "../egui-custom-mods/egui-mods-core" }
 egui-listing = { path = "../egui-custom-mods/egui-listing" }
+# HOST-1: окно программы — общий хост (цикл winit, wgpu DX12 → WARP, темп
+# кадров, трей, DWM-рамка, пробуждения из потоков). Без умолчаний: трей и
+# доступность (AccessKit → UI Automation) — явно.
+egui-host = { path = "../egui-custom-mods/egui-host", default-features = false, features = ["tray", "accesskit"] }
 egui-tabs    = { path = "../egui-custom-mods/egui-tabs" }
 # RV-H H7: hex-панель образа (источник с дырками, регионы секций, goto).
 egui-hex     = { path = "../egui-custom-mods/egui-hex" }
@@ -88,28 +92,24 @@ vect-theme    = { path = "crates/vect-theme" }
 # остальные берут `features = ["measure"]`.
 vect-perf     = { path = "crates/vect-perf", default-features = false }
 
-# GUI (архитектура §11). Свой цикл winit + egui-wgpu, не eframe.
+# GUI (архитектура §11). Окно — `egui-host` (HOST-1), не eframe; wgpu и
+# egui-wgpu напрямую — только снимки без окна (`vect-ui`, `test-harness`),
+# те же версии, что у хоста.
 egui       = "=0.36.2"
-egui-winit = "=0.36.2"
 egui-wgpu  = "=0.36.2"
-winit      = "=0.30.13"
 wgpu       = "=30.0.1"
 pollster   = "1.0.1"
-raw-window-handle = "0.6.2"
-# Win32 DWM for borderless chrome (shadow, immersive dark, round corners).
-# Features are selected per crate; nothing here subclasses HWND.
+# Win32: окно сообщения, MG-7 (замок, канал), запись без замены; фичи — по
+# крейтам.
 windows-sys = "0.61"
 # Material Symbols glyphs for the nav rail and status-bar Console button.
 # 0.8 targets egui 0.36, same pin as E-NxT. Default feature `filled`.
 egui_material_icons = "0.8"
 rfd = "0.17"
-# Window / tray icon from app/VectRE.ico (same file the exe resource embeds).
-ico = "0.5"
 # Снимки экрана UI без окна (`vect-ui`, фича `test-harness`, `cargo xtask
 # shots`): кадр, отрисованный wgpu в текстуру, — в PNG. Та же 0.18, что уже
 # в графе.
 png = "0.18"
-tray-icon = { version = "0.26", default-features = false }
 # Process memory in measurement reports (tests of vect-db / vect-ui); `system` only. 0.39 is on `windows` 0.62 —
 # the same line as the rest of the graph (0.36 pulled a second, 0.61).
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }

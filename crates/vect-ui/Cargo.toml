@@ -11,15 +11,15 @@ publish.workspace      = true
 name = "vect-ui"
 path = "src/main.rs"
 
-# Одно окно: egui + свой цикл winit/wgpu, не eframe. salsa только на
-# рабочем потоке (`worker`); вид — снимок в `ViewState`.
+# Одно окно: egui на общем хосте `egui-host` (HOST-1), не eframe. salsa
+# только на рабочем потоке (`worker`); вид — снимок в `ViewState`.
 [dependencies]
 egui.workspace       = true
-egui-winit.workspace = true
-egui-wgpu.workspace  = true
-winit.workspace      = true
-wgpu.workspace       = true
-pollster.workspace   = true
+egui-host.workspace  = true
+# Снимки без окна (`shots`, фича `test-harness`): кадр wgpu в текстуру.
+egui-wgpu = { workspace = true, optional = true }
+wgpu      = { workspace = true, optional = true }
+pollster  = { workspace = true, optional = true }
 egui_material_icons.workspace = true
 # Таблицы Сегментов / Функций: виртуальная таблица, рисуемая painter'ом.
 egui-vtable.workspace = true
@@ -56,7 +56,6 @@ egui-graph.workspace = true
 # Пак темы Night Rider + мосты палитры в темы виджетов (`listing_theme`,
 # `table_theme`, `graph_theme`): чтобы не изобретать вторую палитру.
 egui-theme-kit.workspace = true
-raw-window-handle.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 vect-theme.workspace = true
@@ -91,7 +90,6 @@ vect-symbols.workspace = true
 anyhow.workspace     = true
 sha2.workspace       = true
 rfd.workspace        = true
-ico.workspace        = true
 # `shots` (только с фичей `test-harness`): кадр без окна — в PNG.
 png = { workspace = true, optional = true }
 # Сигнал о завершении автоанализа: mp3 из `app/` вшиты в бинарник, устройство
@@ -114,7 +112,7 @@ axum.workspace       = true
 # Включает только dev-зависимость пакета на себя (как `test-hooks` у
 # vect-mcp): сборка `vect-ui.exe` его не видит. С ней же — `shots`: сцены
 # UI, отрисованные без окна в PNG (`cargo xtask shots`).
-test-harness = ["dep:png", "rdex/serde"]
+test-harness = ["dep:png", "dep:egui-wgpu", "dep:wgpu", "dep:pollster", "rdex/serde"]
 # MCP-1 (остаток 7e): пробный `mimalloc` под `prof-alloc` для замера
 # `agent_load` (`vect_perf::trial_alloc`); сборка пользователя его не видит.
 mimalloc-trial = ["vect-perf/mimalloc-trial"]
@@ -151,12 +149,8 @@ vect-perf.workspace = true
 # `VECTRE_PROF_SHM=1`: запись и во внешний `prof-viewer` (разделяемая
 # память, только Windows) — замена `puffin_viewer`.
 prof-shm.workspace = true
-# tray-icon / muda need a platform backend; on Linux that is gtk, which
-# this crate does not use (`tray.rs` is a stub off Windows).
-tray-icon.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
-    "Win32_Graphics_Dwm",
     # MG-7 `single_instance/win32.rs`: дескриптор безопасности «только этот
     # пользователь» (SDDL, SID токена, владелец канала).
     "Win32_Security",
@@ -169,12 +163,11 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Pipes",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
-    "Win32_UI_Controls",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 # Своя таблица вместо `workspace = true`: Win32 (`chrome/win32.rs`,
-# `event_loop/util.rs`, `panic_hook.rs`, `single_instance/win32.rs`) требует `unsafe`, а `forbid`
+# `panic_hook.rs`, `single_instance/win32.rs`) требует `unsafe`, а `forbid`
 # воркспейса не снимается локальным `#[allow]`. `deny` + точечные
 # `#[allow(unsafe_code)]` у этих мест; остальное как в `[workspace.lints]`.
 [lints.rust]

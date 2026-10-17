@@ -1,12 +1,12 @@
-//! Borderless window chrome: custom titlebar + Win32 DWM tweaks.
+//! Borderless window chrome: custom titlebar and resize zones.
 //!
 //! - [`titlebar`] paints the top bar (wordmark + window buttons + drag zone)
-//!   and issues `ChromeAction`s for the event loop to apply on `winit::Window`.
-//! - [`win32`] is a thin Win32 layer that adds a native DWM shadow behind
-//!   the borderless window, enables the immersive-dark-mode attribute so
-//!   any residual system-rendered chrome (task-switcher preview, snap layout
-//!   flyout) uses a dark palette, and asks DWM for round corners
-//!   (`DWMWA_WINDOW_CORNER_PREFERENCE` / `DWMWCP_ROUND`).
+//!   and issues `ChromeAction`s; the window (`event_loop`) turns them into
+//!   `egui_host::Frame` commands.
+//! - [`resize`] is the edge/corner grab zones.
+//! - [`win32`] is the owner-less message box for a console-less release
+//!   build. DWM shadow, dark mode and round corners belong to the host
+//!   (`egui_host::ChromeConfig`, HOST-1).
 //!
 //! Nothing here subclasses the HWND or intercepts `WM_NCHITTEST`.
 
