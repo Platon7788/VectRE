@@ -80,7 +80,7 @@ fn backtick_toggles_console_without_a_window() {
     app.phase = Phase::Main;
     let ctx = egui::Context::default();
     vect_theme::install_fonts(&ctx);
-    egui_material_icons::initialize(&ctx);
+    egui_icons::install(&ctx);
     let input = egui::RawInput {
         events: vec![egui::Event::Key {
             key: egui::Key::Backtick,
@@ -116,7 +116,7 @@ fn mcp_records_wake_the_frame_only_while_the_channel_is_shown() {
     app.phase = Phase::Main;
     let ctx = egui::Context::default();
     vect_theme::install_fonts(&ctx);
-    egui_material_icons::initialize(&ctx);
+    egui_icons::install(&ctx);
     let sink = JournalSink(Arc::clone(&app.agent.journal));
     let frame = |app: &mut App| {
         ctx.run_ui(egui::RawInput::default(), |ui| {

@@ -49,6 +49,9 @@ egui-listing = { path = "../egui-custom-mods/egui-listing" }
 # (`fonts::install`, официальный провайдер egui 0.37) — явно.
 egui-host = { path = "../egui-custom-mods/egui-host", default-features = false, features = ["tray", "accesskit", "system-fonts"] }
 egui-tabs    = { path = "../egui-custom-mods/egui-tabs" }
+# ICONS-1: значки Material Symbols Rounded (рейл, чипы, кнопки) — шрифт через
+# FontProvider egui 0.37 (переживает `set_fonts`), вместо egui_material_icons.
+egui-icons   = { path = "../egui-custom-mods/egui-icons" }
 # RV-H H7: hex-панель образа (источник с дырками, регионы секций, goto).
 egui-hex     = { path = "../egui-custom-mods/egui-hex" }
 # Слоённая раскладка + ортогональный роутинг: CFG (payload=addr блока,
@@ -105,10 +108,6 @@ pollster   = "1.0.1"
 # Win32: окно сообщения, MG-7 (замок, канал), запись без замены; фичи — по
 # крейтам.
 windows-sys = "0.61"
-# Material Symbols glyphs for the nav rail and status-bar Console button.
-# 0.8 targets egui 0.36; for 0.37 it is patched below (`vendor/`) until
-# upstream publishes. Default feature `filled`.
-egui_material_icons = "0.8"
 rfd = "0.17"
 # Снимки экрана UI без окна (`vect-ui`, фича `test-harness`, `cargo xtask
 # shots`): кадр, отрисованный wgpu в текстуру, — в PNG. Та же 0.18, что уже
@@ -263,8 +262,3 @@ overflow-checks = false
 # профилем, собирает его `--profile test` (см. `vect-mcp/tests/common`).
 [profile.test]
 debug = "line-tables-only"
-
-# EGUI-37: egui_material_icons 0.8 требует egui ^0.36, выпуска под 0.37 ещё
-# нет — копия с одной правкой (версия egui), см. vendor/egui_material_icons.
-[patch.crates-io]
-egui_material_icons = { path = "vendor/egui_material_icons" }

@@ -5,7 +5,7 @@
 //! тот же путь, что у уведомлений ([`crate::notice`]).
 
 use egui::{Id, RichText, Ui};
-use egui_material_icons::icons::ICON_DOWNLOAD;
+use egui_icons::icons::ICON_DOWNLOAD;
 
 use super::Target;
 use crate::i18n::{Key, Locale};

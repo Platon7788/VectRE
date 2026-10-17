@@ -1,7 +1,7 @@
 //! Модалка подтверждения хаба: применить разрушительный план или отбросить его.
 
 use egui::{Align2, FontId, RichText, Sense, Ui, Vec2};
-use egui_material_icons::MaterialIcon;
+use egui_icons::Icon;
 
 use super::model::{Op, SampleMeta};
 use super::{Confirm, ConfirmOutcome, ProjectModalState, model};
@@ -100,7 +100,7 @@ pub(super) fn deleted_samples_line(locale: Locale, samples: Option<&[SampleMeta]
 
 pub(super) fn icon_btn(
     ui: &mut Ui,
-    icon: MaterialIcon,
+    icon: Icon,
     color: egui::Color32,
     tip: &str,
     enabled: bool,
@@ -118,7 +118,7 @@ pub(super) fn icon_btn(
         rect.center(),
         Align2::CENTER_CENTER,
         icon.codepoint,
-        FontId::new(16.0, icon.font_family()),
+        FontId::new(16.0, Icon::family()),
         tint,
     );
     if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }

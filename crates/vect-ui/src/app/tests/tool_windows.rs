@@ -501,7 +501,7 @@ fn workspace_paints_on_nxt_dark_without_a_window() {
     app.phase = Phase::Main;
     let ctx = egui::Context::default();
     vect_theme::install_fonts(&ctx);
-    egui_material_icons::initialize(&ctx);
+    egui_icons::install(&ctx);
     vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
     ctx.run_ui(egui::RawInput::default(), |ui| {
         app.ui(ui, &mut egui_host::Frame::detached(true, false));

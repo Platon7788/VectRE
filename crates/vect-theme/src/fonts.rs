@@ -22,11 +22,11 @@
 //! 1. Noto Sans (Mono), Noto Sans Arabic — embedded, from [`install`];
 //! 2. egui's built-ins — `Ubuntu-Light`/`Hack` and `egui-icons` (egui
 //!    feature `default_fonts`; egui 0.37 no longer bundles an emoji face);
-//! 3. Material icons (`egui_material_icons::initialize`, called after
+//! 3. Material icons (`egui_icons::initialize`, called after
 //!    [`install`]);
 //! 4. system faces found by the provider, per missing glyph.
 //!
-//! Call [`install`] once at startup **before** `egui_material_icons::initialize`,
+//! Call [`install`] once at startup **before** `egui_icons::initialize`,
 //! so icon glyphs stay a lower-priority fallback and never steal Cyrillic /
 //! Latin codepoints.
 

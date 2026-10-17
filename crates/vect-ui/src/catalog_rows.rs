@@ -230,9 +230,9 @@ impl ImportsTree {
         let collapsed = if apply_collapsed { &self.collapsed } else { &EMPTY_COLLAPSED };
         let (mut arena, shown) = build_arena(src, needle, sort, bits, loc, collapsed);
         // Выделение, якорь, курсор и прокрутка — на новую арену по ключам
-        // узлов (egui-vtree `remap_by_key`); раскрытие — правило Импортов
+        // узлов (egui-vtree `remap_selection_by_key`); раскрытие — правило Импортов
         // (фильтр раскрывает всё, свёрнутость библиотек — по имени).
-        crate::vtable::remap_keeping_expansion(&mut self.state, &self.arena, &mut arena);
+        let _ = self.state.remap_selection_by_key(&self.arena, &mut arena);
         self.arena = arena;
         self.shown = shown;
         self.key = Some(ImportsKey { catalog_version, needle: needle.to_owned(), sort, bits, loc });
@@ -684,7 +684,7 @@ mod tests {
     }
 
     /// Выделенный импорт переживает пересборку арены (сортировка, фильтр,
-    /// новый каталог): `remap_by_key` переносит выделение по ключу узла, а
+    /// новый каталог): `remap_selection_by_key` переносит выделение по ключу узла, а
     /// не теряет его, как раньше; правило раскрытия Импортов — поверх.
     #[test]
     fn the_selected_import_survives_a_rebuild() {

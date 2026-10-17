@@ -220,7 +220,7 @@ impl App {
         tool_window(
             super::window_layout::RECOVERY,
             locale.t(Key::RecoveryTitle),
-            egui_material_icons::icons::ICON_EDIT_NOTE,
+            egui_icons::icons::ICON_EDIT_NOTE,
             &mut open,
             RECOVERY_WINDOW,
             locale,
@@ -306,7 +306,7 @@ mod tests {
         let rig = Rig::new(size);
         vect_theme::install_fonts(rig.ctx());
         vect_theme::apply(rig.ctx(), &vect_theme::NXT_DARK);
-        egui_material_icons::initialize(rig.ctx());
+        egui_icons::install(rig.ctx());
         rig
     }
 

@@ -1,7 +1,7 @@
 //! Полосы инструментов вкладки и навигатора, горячие клавиши, пауза, «несохранённое».
 
 use egui::Ui;
-use egui_material_icons::icons::ICON_SEARCH;
+use egui_icons::icons::ICON_SEARCH;
 
 use super::App;
 use super::autoanalyze::strip_analysis_of;
@@ -146,7 +146,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if crate::shell::tool_chip_icon(
                     ui,
-                    egui_material_icons::icons::ICON_ARROW_BACK,
+                    egui_icons::icons::ICON_ARROW_BACK,
                     false,
                     enabled && self.view.can_nav_back(),
                     &format!("{} (Alt+←)", loc.t(Key::NavBack)),
@@ -156,7 +156,7 @@ impl App {
                 }
                 if crate::shell::tool_chip_icon(
                     ui,
-                    egui_material_icons::icons::ICON_ARROW_FORWARD,
+                    egui_icons::icons::ICON_ARROW_FORWARD,
                     false,
                     enabled && self.view.can_nav_forward(),
                     &format!("{} (Alt+→)", loc.t(Key::NavForward)),
@@ -238,9 +238,9 @@ impl App {
                     let paused =
                         current.and_then(|id| self.autoanalyze.get(&id)).is_some_and(|s| s.paused);
                     let (icon, tip) = if paused {
-                        (egui_material_icons::icons::ICON_PLAY_ARROW, loc.t(Key::AutoanalyzeResume))
+                        (egui_icons::icons::ICON_PLAY_ARROW, loc.t(Key::AutoanalyzeResume))
                     } else {
-                        (egui_material_icons::icons::ICON_PAUSE, loc.t(Key::AutoanalyzePause))
+                        (egui_icons::icons::ICON_PAUSE, loc.t(Key::AutoanalyzePause))
                     };
                     let tone = if paused {
                         crate::shell::ChipTone::On
@@ -270,7 +270,7 @@ impl App {
                     };
                     if crate::shell::tool_chip_icon(
                         ui,
-                        egui_material_icons::icons::ICON_REFRESH,
+                        egui_icons::icons::ICON_REFRESH,
                         false,
                         reload_active,
                         reload_tip,

@@ -18,8 +18,8 @@
 use egui::{
     Align2, CornerRadius, FontId, Frame, Painter, Panel, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2,
 };
-use egui_material_icons::MaterialIcon;
-use egui_material_icons::icons::ICON_MONITOR_HEART;
+use egui_icons::Icon;
+use egui_icons::icons::ICON_MONITOR_HEART;
 use vect_theme::{Rgba8, Tokens};
 
 use crate::i18n::{Key, Locale};
@@ -221,13 +221,13 @@ fn paint_console_button(
         rect.center(),
         Align2::CENTER_CENTER,
         ICON_MONITOR_HEART.codepoint,
-        icon_font(ICON_MONITOR_HEART, BTN_SIZE - 4.0),
+        icon_font(BTN_SIZE - 4.0),
         fg,
     );
 }
 
-fn icon_font(icon: MaterialIcon, size: f32) -> FontId {
-    FontId::new(size, icon.font_family())
+fn icon_font(size: f32) -> FontId {
+    FontId::new(size, Icon::family())
 }
 
 #[cfg(test)]
@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn paints_without_a_window() {
         let ctx = egui::Context::default();
-        egui_material_icons::initialize(&ctx);
+        egui_icons::install(&ctx);
         let mut console_open = false;
         let mut open_mcp = false;
         let mut toggle_agents = false;

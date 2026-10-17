@@ -25,8 +25,8 @@
 use egui::{
     Align2, CornerRadius, FontId, Frame, Panel, Rect, Response, Sense, Stroke, Ui, Vec2, pos2,
 };
-use egui_material_icons::MaterialIcon;
-use egui_material_icons::icons::{
+use egui_icons::Icon;
+use egui_icons::icons::{
     ICON_DATA_OBJECT, ICON_FOLDER, ICON_GRID_VIEW, ICON_KEYBOARD_DOUBLE_ARROW_LEFT,
     ICON_KEYBOARD_DOUBLE_ARROW_RIGHT, ICON_SETTINGS,
 };
@@ -99,7 +99,7 @@ impl NavItem {
     /// family, so it renders from the icon face regardless of the ambient
     /// text font.
     #[must_use]
-    pub const fn icon(self) -> MaterialIcon {
+    pub const fn icon(self) -> Icon {
         match self {
             NavItem::Workspace => ICON_GRID_VIEW,
             NavItem::Project => ICON_FOLDER,
@@ -226,9 +226,9 @@ pub fn apply_visibility_mode(state: &mut NavState, mode: NavVisibility, ui: &Ui)
     }
 }
 
-/// A [`FontId`] that renders `icon`'s glyph at `size` from its icon family.
-fn icon_font(icon: MaterialIcon, size: f32) -> FontId {
-    FontId::new(size, icon.font_family())
+/// A [`FontId`] of the icon family (`egui_icons`) at `size`.
+fn icon_font(size: f32) -> FontId {
+    FontId::new(size, Icon::family())
 }
 
 /// Draw the nav rail. Returns the [`NavItem`] the user clicked this
@@ -333,7 +333,7 @@ fn chevron_button(
         rect.center(),
         Align2::CENTER_CENTER,
         icon.codepoint,
-        icon_font(icon, size_now),
+        icon_font(size_now),
         tokens.muted.to_color32(),
     );
     let hint = locale.t(if collapsed_direction { Key::NavExpand } else { Key::NavCollapse });
@@ -369,7 +369,7 @@ fn nav_icon(
         rect.center(),
         Align2::CENTER_CENTER,
         item.icon().codepoint,
-        icon_font(item.icon(), icon_size),
+        icon_font(icon_size),
         fg,
     );
     resp.on_hover_text(item.label(locale))
@@ -391,7 +391,7 @@ fn collapsed_strip(ui: &mut Ui, tokens: &Tokens, state: &mut NavState, locale: L
         pos2(rect.center().x, rect.center().y),
         Align2::CENTER_CENTER,
         ICON_KEYBOARD_DOUBLE_ARROW_RIGHT.codepoint,
-        icon_font(ICON_KEYBOARD_DOUBLE_ARROW_RIGHT, TOGGLE_ICON_SIZE),
+        icon_font(TOGGLE_ICON_SIZE),
         tokens.muted.to_color32(),
     );
     if resp.clicked() {
@@ -492,7 +492,7 @@ mod tests {
     #[test]
     fn paints_expanded_and_collapsed_without_a_window() {
         let ctx = egui::Context::default();
-        egui_material_icons::initialize(&ctx);
+        egui_icons::install(&ctx);
         let tokens = &vect_theme::NXT_DARK;
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let mut state = NavState::default();
