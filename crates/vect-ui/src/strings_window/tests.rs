@@ -277,7 +277,7 @@ fn strings_window_measure() {
 
     let ctx = egui::Context::default();
     vect_theme::install_fonts(&ctx);
-    egui_material_icons::initialize(&ctx);
+    egui_icons::install(&ctx);
     vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
     for (name, rows, xrefs) in &sets {
         println!("\n== {name}: {} rows", rows.len());

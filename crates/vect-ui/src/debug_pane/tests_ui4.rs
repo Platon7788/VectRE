@@ -46,7 +46,7 @@ fn meta(handles: usize, threads: u32, frames: u32) -> DumpMeta {
 fn ctx() -> egui::Context {
     let ctx = egui::Context::default();
     vect_theme::install_fonts(&ctx);
-    egui_material_icons::initialize(&ctx);
+    egui_icons::install(&ctx);
     vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
     ctx
 }

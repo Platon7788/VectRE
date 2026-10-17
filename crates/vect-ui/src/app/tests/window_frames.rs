@@ -96,7 +96,7 @@ fn the_recovery_draft_window_uses_the_tool_window_frame() {
     let shapes = frame(&mut app, &ctx);
     let title = Locale::Ru.t(Key::RecoveryTitle);
     assert_eq!(text_count(&shapes, title), 1, "the title is painted in the title bar");
-    let icon = egui_material_icons::icons::ICON_EDIT_NOTE.codepoint;
+    let icon = egui_icons::icons::ICON_EDIT_NOTE.codepoint;
     assert_eq!(text_count(&shapes, icon), 1, "with the tool-window icon");
     let state = WindowPanel::state(&ctx, "vect_listing_recovery_v1").expect("an egui-window");
     assert!(state.pos.is_some());

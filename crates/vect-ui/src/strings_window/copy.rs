@@ -310,7 +310,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         vect_theme::install_fonts(&ctx);
-        egui_material_icons::initialize(&ctx);
+        egui_icons::install(&ctx);
         vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
         let raw = |events: Vec<egui::Event>, modifiers: egui::Modifiers| egui::RawInput {

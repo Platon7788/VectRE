@@ -14,7 +14,7 @@
 //! [`WindowSpec`]: геометрией и флагами.
 
 use egui::{FontFamily, FontId, Ui};
-use egui_material_icons::MaterialIcon;
+use egui_icons::Icon;
 use egui_window::{WindowLabels, WindowPanel, WindowResponse};
 
 use crate::i18n::{Key, Locale};
@@ -135,7 +135,7 @@ impl WindowSpec {
 pub(crate) fn tool_window<'a>(
     id: impl std::hash::Hash + std::fmt::Debug,
     title: &'a str,
-    icon: MaterialIcon,
+    icon: Icon,
     open: &'a mut bool,
     spec: WindowSpec,
     locale: Locale,
@@ -144,7 +144,7 @@ pub(crate) fn tool_window<'a>(
     let panel = WindowPanel::new(id)
         .title(title)
         // Глиф Material: шрифт иконок стоит младшим fallback семейства
-        // `Proportional` (`egui_material_icons::initialize`), которым
+        // `Proportional` (`egui_icons::initialize`), которым
         // крейт и рисует иконку.
         .icon(icon.codepoint)
         .title_font(FontId::new(TITLE_TEXT_SIZE, FontFamily::Name(vect_theme::UI_STRONG.into())))
@@ -233,7 +233,7 @@ fn fill_body(ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_material_icons::icons::ICON_TERMINAL;
+    use egui_icons::icons::ICON_TERMINAL;
 
     const SCREEN: egui::Rect =
         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1200.0, 800.0));
@@ -243,7 +243,7 @@ mod tests {
     fn ctx() -> egui::Context {
         let ctx = egui::Context::default();
         vect_theme::install_fonts(&ctx);
-        egui_material_icons::initialize(&ctx);
+        egui_icons::install(&ctx);
         vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
         ctx
     }

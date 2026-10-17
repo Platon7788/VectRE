@@ -2,7 +2,7 @@
 //! функции на `egui-graph`, его меню и отказы.
 
 use egui::{RichText, Ui};
-use egui_material_icons::icons::ICON_ALT_ROUTE;
+use egui_icons::icons::ICON_ALT_ROUTE;
 
 use super::App;
 use crate::i18n::Key;

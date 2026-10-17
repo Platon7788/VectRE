@@ -20,7 +20,7 @@ egui-host.workspace  = true
 egui-wgpu = { workspace = true, optional = true }
 wgpu      = { workspace = true, optional = true }
 pollster  = { workspace = true, optional = true }
-egui_material_icons.workspace = true
+egui-icons.workspace = true
 # Таблицы Сегментов / Функций: виртуальная таблица, рисуемая painter'ом.
 egui-vtable.workspace = true
 # Импорты по DLL: дерево с parent/child, экспандами, тем же индексом

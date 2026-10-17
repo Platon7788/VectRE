@@ -21,11 +21,9 @@ use crate::theme::muted;
 pub(crate) mod copy;
 mod filter;
 mod functions;
-mod tree_remap;
 
 pub(crate) use filter::{filter_bar_always_counted, filter_bar_counted};
 pub use functions::{FunctionsCtx, name_tip};
-pub(crate) use tree_remap::remap_keeping_expansion;
 
 /// Case-insensitive substring match (ASCII-aware, no per-row allocation beyond
 /// the needle).

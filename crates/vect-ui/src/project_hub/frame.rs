@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use egui::{FontId, Rect, RichText, TextEdit, Ui, Vec2};
-use egui_material_icons::icons::ICON_SEARCH;
+use egui_icons::icons::ICON_SEARCH;
 use egui_vtable::{DropPositions, Selection, TableConfig, virtual_table_with};
 use egui_vtree::{TreeConfig, virtual_tree_with};
 use vect_theme::Tokens;
@@ -50,7 +50,7 @@ pub(crate) fn show(
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(
             RichText::new(ICON_SEARCH.codepoint)
-                .font(FontId::new(15.0, ICON_SEARCH.font_family()))
+                .font(FontId::new(15.0, egui_icons::Icon::family()))
                 .color(tokens.muted.to_color32()),
         );
         let w = (ui.available_width() - 180.0).max(160.0);
@@ -453,9 +453,9 @@ fn rebuild(
     let free_rows = rows::build_free(&state.view, &cx);
 
     // Выделение, якорь, курсор и прокрутка — через пересборку по ключам
-    // строк (egui-vtree `remap_by_key`); раскрытие — по `state.expanded`,
+    // строк (egui-vtree `remap_selection_by_key`); раскрытие — по `state.expanded`,
     // как его собрал `build_tree`.
-    crate::vtable::remap_keeping_expansion(&mut state.tree, &state.arena, &mut arena);
+    let _ = state.tree.remap_selection_by_key(&state.arena, &mut arena);
     let new_ids = rows::keys_of(&arena);
     state.arena = arena;
     state.free_rows = free_rows;

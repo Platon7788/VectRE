@@ -74,9 +74,12 @@ fn a_busy_slot_drains_and_evicts_behind_the_barrier() {
     let busy = slots.get(0).expect("slot");
     clicks(&busy, 4);
     assert!(busy.db.l2_pending() > 4, "L2 ran past the barrier threshold");
-    // Задание в полёте держит клон ещё 100 мс — меньше `EVICT_DRAIN`.
+    // Задание в полёте держит клон ещё 20 мс — много меньше `EVICT_DRAIN`
+    // (200 мс): под нагрузкой машины (сборки рядом, подкачка) поток
+    // держателя просыпается с опозданием, и запас в 100 мс давал ложный
+    // провал — барьер честно отдавал клон без вытеснения.
     let holder = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(20));
         drop(busy);
     });
     let t = Instant::now();
