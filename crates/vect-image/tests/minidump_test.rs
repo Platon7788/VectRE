@@ -830,6 +830,42 @@ fn a_module_without_pages_in_the_dump_is_read_from_its_image_on_disk() {
     assert!(!diag.contains(&format!("module image of {name}")), "{diag}");
 }
 
+/// RGN-2: диапазон, который пишет загрузчик или сам модуль после старта, —
+/// здесь секция `.mrdata` («изменяемые данные только для чтения») — у
+/// модуля без страниц в дампе из файла **не** берётся: значение файла там —
+/// не значение процесса. До RGN-2 старый вид rdex отдавал его байтами файла
+/// и «только для чтения», то есть доказанным значением.
+#[test]
+fn a_range_the_loader_writes_is_not_read_from_the_modules_file() {
+    let mut pe_file = pe_fixture::x64().build();
+    let at = pe_file.windows(8).position(|w| w == b".edata\0\0").expect("the third section");
+    pe_file[at..at + 8].copy_from_slice(b".mrdata\0");
+    let module = ModuleFile::write(&pe_file);
+    let path = module.0.to_string_lossy().into_owned();
+    let base = pe_fixture::PREFERRED_BASE_64;
+    let window_at = base + u64::from(pe_fixture::TEXT_RVA);
+    let dump = DumpFile::write(&minidump_with_modules(
+        &[(window_at, &[0xC3u8; 0x10])],
+        &[(base, pe_fixture::SIZE_OF_IMAGE, &path)],
+    ));
+    let image = Image::open_path(&dump.0).expect("the dump opens");
+    assert!(image.dump_meta().expect("a dump").headerless_modules[0].from_disk);
+
+    // Заголовки и `.pdata` — из файла, только для чтения; `.mrdata` — нет.
+    let pdata_at = base + u64::from(pe_fixture::PDATA_RVA);
+    let mrdata_at = base + u64::from(pe_fixture::EDATA_RVA);
+    assert_eq!(image.bytes_at(base, 2).as_deref(), Some(&b"MZ"[..]));
+    assert!(image.is_read_only(pdata_at, 0x10));
+    assert_eq!(image.bytes_at(mrdata_at, 1), None);
+    assert!(!image.is_read_only(mrdata_at, 1));
+    let name = module.0.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        image.sections().iter().filter(|s| s.name == name).all(|s| s.end <= mrdata_at),
+        "{:x?}",
+        image.sections()
+    );
+}
+
 /// F26 (R26.3): файл модуля найден и совпал с записью дампа, но rdex не
 /// отображает его по базе модуля (фикстура без `.reloc`, модуль — не по
 /// предпочитаемой базе) — `Err` поиска, который вид держит как «нет

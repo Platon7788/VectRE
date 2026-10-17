@@ -127,10 +127,11 @@
 // реестра); импорт кончается на дескрипторе без имени (`PE0121`, `PE0122`
 // `Degraded`) вместо отказа всего каталога (R38.2).
 // 23 (ARCH-AUDIT-2a1, 2026-10-17, добавочная: 31 элемент — `ProcessSnapshot`,
-// `SnapshotMemory`, `PieceMemory`, `origin_at`): наш код их пока не зовёт
-// (переход — RGN-2 / F-пакет); ответы старых дверей те же — сверка до/после
-// на `gate-2a1` (rdex_parity, minidump/heaps/data_map/facts_query, L2Reborn
-// `regions` построчно) совпала.
+// `SnapshotMemory`, `PieceMemory`, `origin_at`): ответы старых дверей те же —
+// сверка до/после на `gate-2a1` (rdex_parity, minidump/heaps/data_map/
+// facts_query, L2Reborn `regions` построчно) совпала. RGN-2: модули минидампа
+// без страниц — через `snapshot(..).memory(IMAGE_STATIC)` вместо устаревшего
+// `memory_with_disk_images` (диапазоны загрузчика из файла не берутся).
 const _: () = assert!(rdex::facts::FACTS_VERSION == 23);
 
 mod cancel;
