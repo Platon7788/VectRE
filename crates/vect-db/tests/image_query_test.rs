@@ -37,7 +37,7 @@ fn strings_of_notepad64_contain_notepad_in_utf16_and_are_sorted() {
     let (db, img) = open(&file).unwrap();
     let list = strings(&db, img);
     assert!(
-        list.iter().any(|s| s.kind == StringKind::Utf16 && s.text.contains("Notepad")),
+        list.iter().any(|s| s.kind == StringKind::Utf16Le && s.text.contains("Notepad")),
         "no UTF-16 'Notepad' among {} strings",
         list.len()
     );

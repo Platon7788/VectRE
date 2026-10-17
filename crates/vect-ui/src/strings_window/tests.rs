@@ -6,11 +6,10 @@ use super::*;
 use crate::i18n::Key;
 
 fn row(addr: u64, kind: StringKind, seg: &str, text: &str) -> StrRow {
-    let unit = if kind == StringKind::Utf16 { 2 } else { 1 };
     StrRow {
         addr,
         segment: seg.into(),
-        len: text.chars().count() as u64 * unit,
+        len: kind.encode(text).len() as u64,
         kind,
         text: text.into(),
     }
@@ -19,10 +18,10 @@ fn row(addr: u64, kind: StringKind, seg: &str, text: &str) -> StrRow {
 fn sample() -> Vec<StrRow> {
     vec![
         row(0x1000, StringKind::Ascii, ".rdata", "Hello World"),
-        row(0x1010, StringKind::Utf16, ".rdata", "kernel32.dll"),
+        row(0x1010, StringKind::Utf16Le, ".rdata", "kernel32.dll"),
         row(0x1040, StringKind::Ascii, ".data", "GetProcAddress"),
         row(0x1060, StringKind::Ascii, ".rdata", "abc\tdef"),
-        row(0x1080, StringKind::Utf16, ".rsrc", "Привет, МИР"),
+        row(0x1080, StringKind::Utf16Le, ".rsrc", "Привет, МИР"),
     ]
 }
 
@@ -63,7 +62,7 @@ fn regex_filters_and_a_bad_one_is_an_error_not_a_panic() {
 #[test]
 fn kind_and_min_length_filters_combine_with_the_text() {
     let rows = sample();
-    let f = StringsFilter { hidden_kinds: vec![StringKind::Utf16], ..StringsFilter::default() };
+    let f = StringsFilter { hidden_kinds: vec![StringKind::Utf16Le], ..StringsFilter::default() };
     assert_eq!(order(&rows, &f, None), [0, 2, 3]);
     let f = StringsFilter { min_len: 12, ..StringsFilter::default() };
     assert_eq!(order(&rows, &f, None), [1, 2], "length in characters, not bytes");
@@ -263,7 +262,7 @@ fn strings_window_measure() {
     let n = 1_000_000u64;
     let synth: Arc<[StrRow]> = (0..n)
         .map(|i| {
-            let kind = if i % 3 == 0 { StringKind::Utf16 } else { StringKind::Ascii };
+            let kind = if i % 3 == 0 { StringKind::Utf16Le } else { StringKind::Ascii };
             row(
                 0x1_4000_0000 + i * 24,
                 kind,
@@ -345,7 +344,7 @@ fn strings_window_measure() {
 fn kinds_for_the_checkboxes_come_from_the_rows() {
     let rows: Arc<[StrRow]> = sample().into();
     let mut w = StringsWindow::default();
-    assert_eq!(w.kinds_of(&rows), [StringKind::Ascii, StringKind::Utf16]);
-    let only: Arc<[StrRow]> = vec![row(1, StringKind::Utf16, ".x", "abcd")].into();
-    assert_eq!(w.kinds_of(&only), [StringKind::Utf16]);
+    assert_eq!(w.kinds_of(&rows), [StringKind::Ascii, StringKind::Utf16Le]);
+    let only: Arc<[StrRow]> = vec![row(1, StringKind::Utf16Le, ".x", "abcd")].into();
+    assert_eq!(w.kinds_of(&only), [StringKind::Utf16Le]);
 }

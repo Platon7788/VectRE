@@ -212,7 +212,7 @@ fn strings_over_stretches_find_what_the_flat_scan_found() {
             new = new.min(t.elapsed());
             got = found
                 .iter()
-                .map(|s| (s.addr, s.kind == vect_db::StringKind::Utf16, s.text.clone()))
+                .map(|s| (s.addr, s.kind == vect_db::StringKind::Utf16Le, s.text.clone()))
                 .collect();
         }
         got.sort();

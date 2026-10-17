@@ -17,17 +17,27 @@ use vect_db::{DataRef, DataRefKind, StringKind};
 /// отказ аргумента, а не память сервера.
 const REGEX_SIZE: usize = 1 << 20;
 
+/// Вид строки в ответе. `utf16` — UTF-16LE, имя прежнее (до STR-1 других
+/// UTF-16 не было): подключённые агенты фильтруют по нему.
 fn kind_word(k: StringKind) -> &'static str {
     match k {
         StringKind::Ascii => "ascii",
-        StringKind::Utf16 => "utf16",
+        StringKind::Utf8 => "utf8",
+        StringKind::Utf16Le => "utf16",
+        StringKind::Utf16Be => "utf16be",
+        StringKind::Utf32Le => "utf32",
+        _ => "other",
     }
 }
 
 fn encoding_word(k: StringKind) -> &'static str {
     match k {
         StringKind::Ascii => "ascii",
-        StringKind::Utf16 => "utf-16le",
+        StringKind::Utf8 => "utf-8",
+        StringKind::Utf16Le => "utf-16le",
+        StringKind::Utf16Be => "utf-16be",
+        StringKind::Utf32Le => "utf-32le",
+        _ => "other",
     }
 }
 
@@ -159,11 +169,8 @@ fn string_out(
     xrefs: Option<usize>,
 ) -> StringOut {
     let chars = s.text.chars().count();
-    let unit = match s.kind {
-        StringKind::Ascii => 1,
-        StringKind::Utf16 => 2,
-    };
-    let len_bytes = chars * unit;
+    let unit = s.kind.unit() as usize;
+    let len_bytes = s.bytes as usize;
     let terminated = image
         .bytes_at(s.addr.saturating_add(len_bytes as u64), unit)
         .is_some_and(|b| b.iter().all(|&x| x == 0));

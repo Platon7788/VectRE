@@ -727,7 +727,10 @@ macro_rules! main_keys {
     TypesLoading => ("чтение типов…", "reading types…"),
     StringsLoading => ("чтение строк…", "reading strings…"),
     StringKindAscii => ("ASCII", "ASCII"),
-    StringKindUtf16 => ("UTF-16", "UTF-16"),
+    StringKindUtf8 => ("UTF-8", "UTF-8"),
+    StringKindUtf16 => ("UTF-16LE", "UTF-16LE"),
+    StringKindUtf16Be => ("UTF-16BE", "UTF-16BE"),
+    StringKindUtf32 => ("UTF-32", "UTF-32"),
     MainEntry => ("[main entry]", "[main entry]"),
     TypesDefEmpty => ("Выберите тип", "Select a type"),
     /// Статус: переход по ссылке листинга не удался (`{addr}` — адрес).

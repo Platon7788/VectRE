@@ -90,7 +90,8 @@ impl FromStr for SearchMode {
 }
 
 /// Что нашлось: имя функции, overlay-метка, экспорт, импорт, строка
-/// (ASCII / UTF-16LE), инструкция, байты, комментарий.
+/// (по виду строки образа: ASCII, UTF-8, UTF-16LE/BE, UTF-32LE), инструкция,
+/// байты, комментарий.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HitKind {
     Function,
@@ -98,7 +99,11 @@ pub enum HitKind {
     Export,
     Import,
     Ascii,
+    Utf8,
+    /// UTF-16LE (имя `utf16` — как было до STR-1).
     Utf16,
+    Utf16Be,
+    Utf32,
     Insn,
     Bytes,
     Comment,
@@ -112,7 +117,10 @@ impl HitKind {
             Self::Export => "export",
             Self::Import => "import",
             Self::Ascii => "ascii",
+            Self::Utf8 => "utf8",
             Self::Utf16 => "utf16",
+            Self::Utf16Be => "utf16be",
+            Self::Utf32 => "utf32",
             Self::Insn => "insn",
             Self::Bytes => "bytes",
             Self::Comment => "comment",
@@ -471,12 +479,17 @@ fn search_string(
         while taken.first_key_value().is_some_and(|(_, &end)| end <= s.addr) {
             taken.pop_first();
         }
-        let (kind, width) = match s.kind {
-            StringKind::Ascii => (HitKind::Ascii, 1),
-            StringKind::Utf16 => (HitKind::Utf16, 2),
+        let kind = match s.kind {
+            StringKind::Ascii => HitKind::Ascii,
+            StringKind::Utf8 => HitKind::Utf8,
+            StringKind::Utf16Le => HitKind::Utf16,
+            StringKind::Utf16Be => HitKind::Utf16Be,
+            StringKind::Utf32Le => HitKind::Utf32,
         };
-        let lo = s.addr + (off as u64) * width;
-        let hi = lo + (len as u64) * width;
+        // Границы совпадения в байтах образа: префикс и само совпадение в
+        // кодировке строки (UTF-8 и суррогаты — не «символ × ширина»).
+        let lo = s.addr + s.kind.encode(&s.text[..off]).len() as u64;
+        let hi = lo + s.kind.encode(&s.text[off..off + len]).len() as u64;
         if extent.is_some_and(|e| !e.contains(s.addr)) {
             continue;
         }

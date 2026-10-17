@@ -17,7 +17,11 @@ use crate::vtable::cmp_ignore_ascii_case;
 pub(crate) fn kind_label(kind: StringKind, loc: Locale) -> &'static str {
     match kind {
         StringKind::Ascii => loc.t(Key::StringKindAscii),
-        StringKind::Utf16 => loc.t(Key::StringKindUtf16),
+        StringKind::Utf8 => loc.t(Key::StringKindUtf8),
+        StringKind::Utf16Le => loc.t(Key::StringKindUtf16),
+        StringKind::Utf16Be => loc.t(Key::StringKindUtf16Be),
+        StringKind::Utf32Le => loc.t(Key::StringKindUtf32),
+        _ => "?",
     }
 }
 
@@ -26,7 +30,11 @@ pub(crate) fn kind_label(kind: StringKind, loc: Locale) -> &'static str {
 pub(crate) fn kind_rank(kind: StringKind) -> u8 {
     match kind {
         StringKind::Ascii => 0,
-        StringKind::Utf16 => 1,
+        StringKind::Utf8 => 1,
+        StringKind::Utf16Le => 2,
+        StringKind::Utf16Be => 3,
+        StringKind::Utf32Le => 4,
+        _ => u8::MAX,
     }
 }
 

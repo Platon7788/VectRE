@@ -1,0 +1,20 @@
+# Эталон строк literals.c (STR-1, «истина 2»): символ массива, вид, текст.
+# Текст — escape-запись Rust (`\t`, `\r`, `\n`, `\\`, `\u{...}`); вид — имя
+# `vect_db::StringKind`. `none` — в массиве не должно быть ни одной строки.
+s_ascii	Ascii	plain ascii string
+s_ascii_ctl	Ascii	%s\tcolumn\r\nnext line\n
+s_utf8_cyr	Utf8	Привет, мир
+s_utf8_cjk	Utf8	日本語のテキスト
+s_utf8_emoji	Utf8	emoji 😀 and 🚀
+s_utf8_mixed	Utf8	Файл: report.txt
+s_w_ascii	Utf16Le	wide ascii string
+s_w_cyr	Utf16Le	Широкая кириллица
+s_w_cjk	Utf16Le	漢字かな交じり文
+s_w_hangul	Utf16Le	한국어 문자열
+s_w_surrogate	Utf16Le	surrogate 😀 pair
+s_w_path	Utf16Le	C:\\Windows\\System32\\kernel32.dll
+s_u32_ascii	Utf32Le	utf32 ascii
+s_u32_mixed	Utf32Le	utf32 кириллица 😀
+s_be_ascii	Utf16Be	Big endian
+s_not_table	none
+s_not_short	none
