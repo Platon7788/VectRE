@@ -35,9 +35,6 @@ pub struct UiTheme {
     pub tokens: Tokens,
     pub sem: Semantic,
     pub widgets: WidgetThemes,
-    /// Сплиттер панелей: покой, наведение, перетаскивание
-    /// (`egui_theme_kit::widgets::splitter_colors`).
-    pub splitter: [Color32; 3],
     /// Заливка под акцентный контент и чернила на ней
     /// (`ThemePalette::accent_fill` / `on_accent`): чип во включённом
     /// состоянии.
@@ -53,7 +50,6 @@ impl UiTheme {
         Self {
             sem: Semantic::from_palette(&palette),
             widgets: widget_themes(&palette, tokens),
-            splitter: egui_theme_kit::widgets::splitter_colors(&palette),
             accent_fill: palette.accent_fill().to_color32(),
             on_accent: palette.on_accent().to_color32(),
             tokens: *tokens,
@@ -237,12 +233,6 @@ pub fn on_accent() -> Color32 {
     current().on_accent
 }
 
-/// Сплиттер панелей: покой, наведение, перетаскивание.
-#[must_use]
-pub fn splitter() -> [Color32; 3] {
-    current().splitter
-}
-
 /// Тема таблиц `egui-vtable` (и `egui-vtree`).
 #[must_use]
 pub fn table_theme() -> &'static egui_vtable::TableTheme {
@@ -295,10 +285,10 @@ pub fn window_theme() -> &'static egui_window::WindowTheme {
     &current().widgets.window
 }
 
-/// Тема `egui-docking` — у нас только для отдельного сплиттера
-/// (`egui_docking::splitter`, SET-1: хаб проектов): цвета линии — мост kit
-/// `splitter_colors`, те же, что у сплиттеров основных панелей
-/// ([`splitter`]).
+/// Тема `egui-docking` — у нас только для отдельных сплиттеров
+/// (`egui_docking::splitter`: основные панели — DOCK-1, хаб проектов —
+/// SET-1): цвета линии — мост kit `splitter_colors` (покой, наведение,
+/// перетаскивание).
 #[must_use]
 pub fn dock_theme() -> &'static egui_docking::DockTheme {
     &current().widgets.dock

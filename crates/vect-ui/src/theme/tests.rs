@@ -37,10 +37,13 @@ fn modal_and_window_themes_are_the_night_rider_bridges() {
     // что заголовок инструментальных окон.
     assert_eq!(m.header, egui_modal::ModalHeader::Window);
     assert_eq!(m.title_bg, chrome_bg());
-    // Сплиттер хаба (`egui_docking::splitter`) красится как сплиттеры
-    // основных панелей.
+    // Сплиттеры (`egui_docking::splitter`: основные панели, хаб) — мост
+    // kit `splitter_colors`.
     let d = dock_theme();
-    assert_eq!([d.splitter, d.splitter_hover, d.splitter_active], splitter());
+    assert_eq!(
+        [d.splitter, d.splitter_hover, d.splitter_active],
+        egui_theme_kit::widgets::splitter_colors(&p)
+    );
     let w = window_theme();
     assert_eq!(w.body_bg, Some(surface()));
     assert_eq!(w.title_bg, Some(chrome_bg()));
@@ -126,7 +129,6 @@ fn an_on_chip_reads_on_the_accent_fill() {
     assert_eq!(accent_fill(), p.accent_fill().to_color32());
     assert_eq!(on_accent(), p.on_accent().to_color32());
     assert!(contrast_ratio(on_accent(), accent_fill()) >= 4.5);
-    assert_eq!(splitter(), egui_theme_kit::widgets::splitter_colors(&p));
 }
 
 #[test]

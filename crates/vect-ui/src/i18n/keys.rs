@@ -400,6 +400,8 @@ macro_rules! main_keys {
     HubColDir => ("Каталог", "Folder"),
     HubColumns => ("Колонки", "Columns"),
     HubSplitter => ("Граница списков проекта", "Project lists divider"),
+    ColumnSplitter => ("Граница колонки Сегменты / Функции", "Segments / Functions column divider"),
+    SegmentsSplitter => ("Граница Сегментов и Функций", "Segments and Functions divider"),
     HubNewProject => ("Новый проект (Ctrl+N)", "New project (Ctrl+N)"),
     HubOpenExisting => ("Добавить существующий проект… (Ctrl+O)", "Add existing project… (Ctrl+O)"),
     HubAddToProjectTip => ("Добавить семплы в проект… (Ins)", "Add samples to project… (Ins)"),
