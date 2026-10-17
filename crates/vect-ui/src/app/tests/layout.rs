@@ -24,12 +24,19 @@ fn the_left_column_and_the_content_are_separated_by_the_gap_with_the_line_and_gr
     // Внутренность зазора — без его собственных рёбер, на которых
     // лежат рамки блоков и заливки панелей.
     let interior = gap_rect.shrink2(egui::vec2(0.5, 0.0));
+    let rest = crate::theme::dock_theme().splitter;
+    // Линия сплиттера в покое (DOCK-1: `egui_docking::splitter` рисует её
+    // залитым прямоугольником) — вертикальная полоса `LINE` тона покоя.
+    let is_line = |r: &egui::epaint::RectShape| {
+        r.fill == rest && r.rect.width() == crate::splitter::LINE && r.rect.height() > 100.0
+    };
     let intruders: Vec<egui::Rect> = shapes
         .iter()
         .filter_map(|s| match &s.shape {
             // Прозрачные рамки панелей (`Frame::NONE`) не видны — не в счёт.
             egui::Shape::Rect(r)
                 if r.rect.intersects(interior)
+                    && !is_line(r)
                     && (r.fill != egui::Color32::TRANSPARENT
                         || (r.stroke.width > 0.0
                             && r.stroke.color != egui::Color32::TRANSPARENT)) =>
@@ -54,17 +61,13 @@ fn the_left_column_and_the_content_are_separated_by_the_gap_with_the_line_and_gr
         "{segments:?} {functions:?} | {content:?}"
     );
     assert!(intruders.is_empty(), "rects inside the gap {gap_rect:?}: {intruders:?}");
-    let rest = crate::splitter::colors().rest;
     let lines: Vec<f32> = shapes
         .iter()
         .filter_map(|s| match &s.shape {
-            egui::Shape::LineSegment { points, stroke }
-                if points[0].x == points[1].x
-                    && gap_rect.x_range().contains(points[0].x)
-                    && stroke.color == rest
-                    && stroke.width == crate::splitter::LINE =>
+            egui::Shape::Rect(r)
+                if is_line(r) && gap_rect.x_range().contains(r.rect.center().x) =>
             {
-                Some(points[0].x)
+                Some(r.rect.center().x)
             }
             _ => None,
         })

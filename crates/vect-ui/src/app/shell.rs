@@ -307,44 +307,57 @@ impl App {
 
         // Колонка без собственной рамки: рамки — у двух её блоков (Сегменты,
         // Функции). Между колонкой и контентом — зазор `LEFT_GAP`, такой же,
-        // как между блоками; в нём линия сплиттера (UI-2, `crate::splitter`):
-        // поле панели `near` до линии, линия, `far` до рамки контента. Размер
+        // как между блоками; в нём линия сплиттера (DOCK-1, `crate::splitter`):
+        // поле панели `near` и линия до ребра, `far` до рамки контента. Размер
         // панели — внешний (блоки + `LEFT_PAD` слева + `near` + линия): по
         // умолчанию блоки 394 px, не уже 314 — три колонки Функций с именем
-        // не уже 140 px. Перетащенный размер — из `VectRE.app` `[layout]`.
+        // не уже 140 px; контенту остаётся не меньше `CONTENT_MIN`.
+        // Перетащенный размер — из `VectRE.app` `[layout]`.
         let gap = f32::from(LEFT_GAP);
         let far = crate::splitter::far(LEFT_GAP);
         let (left_default, left_min) = (400.0 + gap - far, 320.0 + gap - far);
-        let left_size = remembered(self.settings.layout.left_width, left_default);
-        let left = crate::splitter::styled(ui, LEFT_GAP, |ui, plain| {
-            egui::Panel::left("left_stack")
-                .resizable(true)
-                .default_size(left_size)
-                .min_size(left_min)
-                .show_separator_line(true)
-                .frame(
-                    // Прозрачно: сами блоки Сегменты/Функции внутри — с рамкой и
-                    // своим фоном (`pane_box` + `TableTheme.bg`). Фон-канвас пака
-                    // виден в промежутках между блоками и между колонкой и
-                    // контентом (`LEFT_GAP`).
-                    Frame::NONE.inner_margin(Margin {
-                        left: LEFT_PAD,
-                        right: crate::splitter::near(LEFT_GAP),
-                        top: LEFT_PAD,
-                        bottom: LEFT_PAD,
-                    }),
-                )
-                .show(ui, |ui| {
-                    ui.set_style(plain);
-                    self.left_stack(ui)
-                })
-        });
-        let segments_h = left.inner;
+        let area = ui.available_rect_before_wrap();
+        let left_max = (area.width() - CONTENT_MIN).max(left_min);
+        let stored = self.settings.layout.left_width;
+        let label = self.locale().t(Key::ColumnSplitter);
+        let (left_size, commit) = crate::splitter::main(
+            ui,
+            crate::splitter::Main {
+                id: egui::Id::new("vect_column_split"),
+                axis: egui_docking::SplitAxis::Horizontal,
+                area,
+                limits: (left_min, left_max),
+                default: left_default,
+                stored,
+                gap: LEFT_GAP,
+                label,
+            },
+        );
+        if let Some(px) = commit {
+            self.settings.layout.left_width = px;
+            self.save_settings();
+        }
+        let left = egui::Panel::left("left_stack")
+            .resizable(false)
+            .exact_size(left_size)
+            .show_separator_line(false)
+            .frame(
+                // Прозрачно: сами блоки Сегменты/Функции внутри — с рамкой и
+                // своим фоном (`pane_box` + `TableTheme.bg`). Фон-канвас пака
+                // виден в промежутках между блоками и между колонкой и
+                // контентом (`LEFT_GAP`). Справа — `near` и место линии.
+                Frame::NONE.inner_margin(Margin {
+                    left: LEFT_PAD,
+                    right: crate::splitter::edge(LEFT_GAP),
+                    top: LEFT_PAD,
+                    bottom: LEFT_PAD,
+                }),
+            )
+            .show(ui, |ui| self.left_stack(ui));
         // Грип «⋮» — по центру линии, посередине высоты.
         let r = left.response.rect;
         let line_x = r.right() - crate::splitter::line_center_inset();
         crate::shell::grip_dots(ui, egui::pos2(line_x, r.center().y), false);
-        self.remember_panel_sizes(ui, r.width(), left_default, segments_h);
 
         // Контент — такой же блок в рамке, как два левых: те же 6 px до ряда
         // чипов, статус-бара и правого края окна (слева — зазор), верх вровень
@@ -365,60 +378,52 @@ impl App {
     /// Левая колонка по макету: два обрамлённых блока — Сегменты над
     /// Функциями — и зазор `LEFT_GAP` между ними с линией сплиттера и
     /// горизонтальным грипом «• • •» на ней (`crate::splitter`). Блок
-    /// Сегментов — верхняя панель, блок Функций — весь остаток. Оба всегда
-    /// открыты. Итог — внешняя высота панели Сегментов (для `[layout]`).
-    fn left_stack(&mut self, ui: &mut Ui) -> (f32, f32) {
+    /// Сегментов — верхняя панель, блок Функций — весь остаток, не ниже
+    /// той же меры, что Сегменты. Оба всегда открыты.
+    fn left_stack(&mut self, ui: &mut Ui) {
         let header_h = crate::shell::PANEL_HEADER_H;
-        let near = crate::splitter::near(LEFT_GAP);
-        let edge = f32::from(near) + crate::splitter::LINE;
+        let edge = crate::splitter::edge(LEFT_GAP);
+        let far = crate::splitter::far(LEFT_GAP);
         // Default: 7 строк таблицы + её шапка + заголовок блока + поле до
         // линии: точно 7 узлов Сегментов помещаются без прокрутки при первом
-        // запуске. Перетащенная высота — из `VectRE.app` `[layout]`.
-        let default_seven =
-            header_h + crate::vtable::VT_ROW_H + 7.0 * crate::vtable::VT_ROW_H + edge;
-        let size = remembered(self.settings.layout.segments_height, default_seven);
-        let top = crate::splitter::styled(ui, LEFT_GAP, |ui, plain| {
-            egui::Panel::top("segments")
-                .resizable(true)
-                .default_size(size)
-                // Не ниже заголовка блока, шапки таблицы и двух строк (шапка
-                // `virtual_table` — той же высоты, что строка).
-                .min_size(header_h + 3.0 * crate::vtable::VT_ROW_H + edge)
-                .show_separator_line(true)
-                .frame(Frame::NONE.inner_margin(Margin { bottom: near, ..Margin::ZERO }))
-                .show(ui, |ui| {
-                    ui.set_style(plain);
-                    self.segments_box(ui)
-                })
-        });
+        // запуске. Не ниже заголовка блока, шапки таблицы и двух строк (шапка
+        // `virtual_table` — той же высоты, что строка). Перетащенная высота —
+        // из `VectRE.app` `[layout]`.
+        let row = crate::vtable::VT_ROW_H;
+        let default_seven = header_h + row + 7.0 * row + f32::from(edge);
+        let min = header_h + 3.0 * row + f32::from(edge);
+        let area = ui.available_rect_before_wrap();
+        let max = (area.height() - far - (min - f32::from(edge))).max(min);
+        let stored = self.settings.layout.segments_height;
+        let label = self.locale().t(Key::SegmentsSplitter);
+        let (size, commit) = crate::splitter::main(
+            ui,
+            crate::splitter::Main {
+                id: egui::Id::new("vect_segments_split"),
+                axis: egui_docking::SplitAxis::Vertical,
+                area,
+                limits: (min, max),
+                default: default_seven,
+                stored,
+                gap: LEFT_GAP,
+                label,
+            },
+        );
+        if let Some(px) = commit {
+            self.settings.layout.segments_height = px;
+            self.save_settings();
+        }
+        let top = egui::Panel::top("segments")
+            .resizable(false)
+            .exact_size(size)
+            .show_separator_line(false)
+            .frame(Frame::NONE.inner_margin(Margin { bottom: edge, ..Margin::ZERO }))
+            .show(ui, |ui| self.segments_box(ui));
         let r = top.response.rect;
         let line_y = r.bottom() - crate::splitter::line_center_inset();
         crate::shell::grip_dots(ui, egui::pos2(r.center().x, line_y), true);
-        ui.add_space(crate::splitter::far(LEFT_GAP));
+        ui.add_space(far);
         self.functions_box(ui);
-        (r.height(), default_seven)
-    }
-
-    /// UI-2: запомнить размеры панелей, когда указатель отпущен и размер
-    /// отличается от запомненного (или умолчания) больше чем на пиксель —
-    /// то есть после перетаскивания сплиттера. Запись — общим отложенным
-    /// путём настроек ([`Self::save_settings`]).
-    fn remember_panel_sizes(&mut self, ui: &Ui, left: f32, left_default: f32, seg: (f32, f32)) {
-        if ui.input(|i| i.pointer.any_down()) {
-            return;
-        }
-        let moved =
-            |px: f32, stored: u32, default: f32| (px - remembered(stored, default)).abs() >= 1.0;
-        let l = self.settings.layout;
-        let (seg_h, seg_default) = seg;
-        if !moved(left, l.left_width, left_default) && !moved(seg_h, l.segments_height, seg_default)
-        {
-            return;
-        }
-        let px = |v: f32| (v.round().max(0.0) as u32).min(crate::settings::model::LAYOUT_MAX_PX);
-        self.settings.layout.left_width = px(left);
-        self.settings.layout.segments_height = px(seg_h);
-        self.save_settings();
     }
 
     /// Блок «Сегменты»: заголовок по центру, таблица Имя | Старт.
@@ -643,7 +648,6 @@ impl App {
     }
 }
 
-/// Размер панели из `[layout]`: `0` — не перетаскивали, умолчание оболочки.
-fn remembered(stored: u32, default: f32) -> f32 {
-    if stored == 0 { default } else { stored as f32 }
-}
+/// Наименьшая ширина рабочей области справа от колонки, px: сплиттер
+/// колонки дальше не тянется.
+const CONTENT_MIN: f32 = 320.0;
