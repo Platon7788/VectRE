@@ -335,7 +335,7 @@ fn table(ui: &mut Ui, view: &mut SessionsView, loc: Locale) {
             ui.set_min_height(h);
             egui_vtable::virtual_table_with(
                 ui,
-                egui::Id::new("vect_console_mcp_sessions_table"),
+                egui::Id::unique("vect_console_mcp_sessions_table"),
                 &view.rows,
                 &cx,
                 view.version,

@@ -25,7 +25,6 @@ use drop::DLG_OPEN;
 
 // Только для ссылок в доках (`cargo doc --document-private-items`).
 #[cfg(doc)]
-use crate::chrome::ChromeAction;
 #[cfg(doc)]
 use crate::sound::Cue;
 
@@ -171,7 +170,6 @@ pub struct App {
     phase: Phase,
     splash_at: Instant,
     entered_main: bool,
-    is_maximized: bool,
     nav: NavState,
     settings: Settings,
     settings_open: bool,
@@ -401,7 +399,7 @@ pub struct App {
     image_analysis: HashMap<u64, AnalysisState>,
     confirm: ConfirmState,
     /// Set for one frame when exit-confirm is accepted; [`Self::ui`]
-    /// turns it into [`ChromeAction::ConfirmedExit`].
+    /// turns it into `Frame::exit`.
     exit_confirmed: bool,
     pub(crate) view: ViewState,
     pub(crate) worker: Worker,
@@ -491,7 +489,6 @@ impl App {
             phase: Phase::Splash,
             splash_at: Instant::now(),
             entered_main: false,
-            is_maximized: false,
             nav: NavState::default(),
             settings,
             settings_open: false,
@@ -636,10 +633,6 @@ impl App {
     #[cfg(test)]
     pub(crate) fn end_splash_hold(&mut self) {
         self.splash_at = Instant::now().checked_sub(SPLASH_HOLD).unwrap_or(self.splash_at);
-    }
-
-    pub fn set_is_maximized(&mut self, v: bool) {
-        self.is_maximized = v;
     }
 
     /// CloseRequested (taskbar, Alt+F4, titlebar ✕ via `WM_CLOSE`). Splash

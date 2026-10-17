@@ -283,7 +283,7 @@ pub(crate) fn config(va_bits: u8, locale: Locale) -> HexConfig {
 /// Id виджета — на образ.
 #[must_use]
 pub(crate) fn hex_id(image_id: u64) -> Id {
-    Id::new(("hex", image_id))
+    Id::unique(("hex", image_id))
 }
 
 /// Нарисовать панель. `None` — источника ещё нет.

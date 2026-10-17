@@ -413,7 +413,7 @@ impl Profiling {
                     // Подпись — после `with_live` (он ставит безымянный живой
                     // источник этого процесса): `with_source_label` меняет
                     // только её, сессия и возможности источника — его.
-                    let mut panel = ProfPanel::new(egui::Id::new(PANEL_ID))
+                    let mut panel = ProfPanel::new(egui::Id::unique(PANEL_ID))
                         .with_live(live)
                         .with_source_label(self.host.clone())
                         .with_theme(crate::theme::prof_theme().clone());

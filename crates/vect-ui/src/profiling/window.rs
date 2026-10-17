@@ -31,7 +31,7 @@ const DLG_BASELINE: &str = "profiling.baseline";
 /// себе под указателем (F3 / Shift+F3 — поиск зоны, этапы 1–4 от
 /// 2026-09-27), в этот момент не срабатывают у программы (EXT-1).
 pub(crate) fn pointer_over_window(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(egui::Id::new(HOVER_ID))).unwrap_or(false)
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(HOVER_ID))).unwrap_or(false)
 }
 
 impl Profiling {
@@ -40,7 +40,7 @@ impl Profiling {
     pub(crate) fn show(&mut self, ctx: &egui::Context, locale: Locale) {
         self.poll_dialogs();
         if !self.open {
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new(HOVER_ID), false));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(HOVER_ID), false));
             return;
         }
         self.set_strings(locale);
@@ -68,7 +68,7 @@ impl Profiling {
             let viewer = None;
             self.panel.as_mut().map(|p| p.show_with(ui, |ui| slot(ui, locale, viewer)))
         });
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(HOVER_ID), resp.hovered));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(HOVER_ID), resp.hovered));
         if let Some(Some(ev)) = resp.inner {
             self.handle(ctx, ev, locale);
         }

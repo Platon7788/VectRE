@@ -100,7 +100,7 @@ fn ctrl_shift_s_is_save_all_and_not_save() {
         ..Default::default()
     };
     let _ = shapes_of(ctx.run_ui(input, |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     }));
     // Nothing unsaved anywhere: Save all says so; Save would have toasted
     // B's tab state (no analysis stamp) instead.

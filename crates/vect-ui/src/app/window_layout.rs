@@ -73,7 +73,7 @@ pub(crate) fn capture(ctx: &Context, windows: &mut WindowsSettings) -> bool {
     let events = crate::windows::take_geometry_events(ctx);
     let mut changed = false;
     for event in events {
-        let Some(&(key, id)) = PERSISTED.iter().find(|(_, id)| Id::new(id) == event) else {
+        let Some(&(key, id)) = PERSISTED.iter().find(|(_, id)| Id::unique(id) == event) else {
             continue; // окно вкладки — только на сессию
         };
         if let Some(state) = WindowPanel::state(ctx, id) {

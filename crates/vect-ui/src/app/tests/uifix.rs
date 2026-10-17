@@ -16,15 +16,15 @@ pub(super) fn click_at(app: &mut App, ctx: &egui::Context, pos: egui::Pos2, t: f
         ..Default::default()
     };
     run_ui(ctx, input(vec![egui::Event::PointerMoved(pos)], t), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     });
     let press = egui::Event::PointerButton { pos, button, pressed: true, modifiers };
     run_ui(ctx, input(vec![press], t + 0.1), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     });
     let release = egui::Event::PointerButton { pos, button, pressed: false, modifiers };
     run_ui(ctx, input(vec![release], t + 0.2), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     });
 }
 

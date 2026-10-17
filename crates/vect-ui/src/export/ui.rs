@@ -14,7 +14,7 @@ use crate::i18n::{Key, Locale};
 struct Mailbox(Vec<Target>);
 
 fn mailbox_id() -> Id {
-    Id::new("vect_export_mailbox")
+    Id::unique("vect_export_mailbox")
 }
 
 /// Попросить экспорт таблицы `target` (диалог «Сохранить» откроет App).
@@ -61,7 +61,7 @@ pub(crate) struct Progress<'a> {
 pub(crate) fn progress_card(ctx: &egui::Context, loc: Locale, p: &Progress<'_>) -> bool {
     let mut cancel = false;
     let tokens = crate::theme::tokens();
-    egui::Area::new(Id::new("vect_export_progress"))
+    egui::Area::new(Id::unique("vect_export_progress"))
         .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(16.0, -40.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {

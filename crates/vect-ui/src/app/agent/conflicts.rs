@@ -159,7 +159,7 @@ pub(crate) fn table(
             ui.set_min_height(h);
             egui_vtable::virtual_table_with(
                 ui,
-                egui::Id::new("vect_agents_conflicts"),
+                egui::Id::unique("vect_agents_conflicts"),
                 &view.rows,
                 &cx,
                 view.version,

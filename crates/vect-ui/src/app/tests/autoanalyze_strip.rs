@@ -108,7 +108,7 @@ fn the_strip_shows_the_current_tabs_analysis_and_a_dot_marks_the_busy_background
     // случился (`shapes_of` заодно вытянет texture-deltas).
     let ctx = shell_ctx();
     let _ = shapes_of(ctx.run_ui(screen_input(), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     }));
     assert!(app.sample_tabs.is_busy(a), "A's tab carries the busy dot while B is current");
     assert!(!app.sample_tabs.is_busy(b), "B is current — its progress is on the strip, no dot");
@@ -121,7 +121,7 @@ fn the_strip_shows_the_current_tabs_analysis_and_a_dot_marks_the_busy_background
         "the strip shows A's own counter: {detail}"
     );
     let _ = shapes_of(ctx.run_ui(screen_input(), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     }));
     assert!(!app.sample_tabs.is_busy(a), "A is current now — progress on strip, no dot");
 }

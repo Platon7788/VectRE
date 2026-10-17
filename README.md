@@ -209,6 +209,6 @@ Honest edges, tracked in the change journals under
 ## Credits
 
 Author: Oleksandr (Platon).
-Built with the help of Claude (Opus 4.7 and 5) and Grok as pair-partners.
+Developed with Claude, Grok and Codex, used directly in the development.
 Standing on the shoulders of `iced-x86`, `salsa`, `egui`, `redb`,
 `petgraph`, `pdb2`, and the Noto fonts.

@@ -408,7 +408,7 @@ pub(crate) fn show(
     ui.allocate_ui(egui::vec2(width, table_h), |ui| {
         let events = virtual_table(
             ui,
-            egui::Id::new("vect_console_mcp_v1"),
+            egui::Id::unique("vect_console_mcp_v1"),
             &state.rows,
             state.rows_version,
             &cols,

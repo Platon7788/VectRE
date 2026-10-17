@@ -9,7 +9,7 @@ use super::*;
 fn gaps(app: &mut App, ctx: &egui::Context) -> (egui::Pos2, egui::Pos2) {
     let (segments, functions, content) =
         painted_boxes(&shapes_of(ctx.run_ui(screen_input(), |ui| {
-            let _ = app.ui(ui);
+            app.ui(ui, &mut egui_host::Frame::detached(true, false));
         })));
     let column =
         egui::pos2((segments.right().max(functions.right()) + content.left()) / 2.0, 400.0);
@@ -71,7 +71,7 @@ fn the_arrow_keys_move_a_focused_line_and_remember_it() {
         ("vect_column_split", egui::Key::ArrowRight, 1.0),
         ("vect_segments_split", egui::Key::ArrowDown, 2.0),
     ] {
-        ctx.memory_mut(|m| m.request_focus(egui::Id::new(id)));
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(id)));
         pointer_frame(&mut app, &ctx, t, vec![]);
         pointer_frame(&mut app, &ctx, t + 0.1, vec![key(k)]);
         pointer_frame(&mut app, &ctx, t + 0.2, vec![]);
@@ -89,7 +89,7 @@ fn a_remembered_width_wider_than_the_window_leaves_the_content_its_minimum() {
     app.settings.layout.left_width = 5000;
     let ctx = shell_ctx();
     let (_, _, content) = painted_boxes(&shapes_of(ctx.run_ui(screen_input(), |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     })));
     assert!(content.width() >= 300.0, "the content keeps its minimum: {content:?}");
     assert_eq!(app.settings.layout.left_width, 5000, "no gesture — the stored size stays");
@@ -104,7 +104,7 @@ fn a_narrow_window_does_not_overwrite_the_dragged_width() {
     let (wide, _) = gaps(&mut app, &ctx);
     let narrow = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 800.0));
     run_ui(&ctx, egui::RawInput { screen_rect: Some(narrow), ..Default::default() }, |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     });
     let (back, _) = gaps(&mut app, &ctx);
     assert!((back.x - wide.x).abs() <= 1.0, "the session size returns: {wide:?} → {back:?}");

@@ -7,7 +7,7 @@ use egui::{Frame, Margin, RichText, Ui};
 
 use super::drop::{sample_dialog, vectre_dialog};
 use super::{App, DLG_OPEN, LEFT_GAP, LEFT_PAD, Phase, SETTINGS_SAVE_DEBOUNCE, SPLASH_HOLD};
-use crate::chrome::{self, ChromeAction};
+use crate::chrome;
 use crate::confirm::{self, ConfirmChoice, ConfirmKind};
 use crate::i18n::Key;
 use crate::listing_source::{DocSource, XrefCache};
@@ -18,10 +18,11 @@ use crate::theme::{ground, hero_crest, ink, ink_dim, muted};
 use crate::view::{FunctionRow, LoadState};
 
 impl App {
-    /// One egui frame on the root `Ui`. Returns any chrome action the
-    /// titlebar/resize layer raised this frame.
-    #[must_use]
-    pub fn ui(&mut self, ui: &mut Ui) -> Option<ChromeAction> {
+    /// One egui frame on the root `Ui`. Window commands of the frame (the
+    /// titlebar and resize zones of `egui_host::chrome`, a confirmed exit)
+    /// go to `frame`: the host's in the window, `Frame::detached` in tests
+    /// and offline shots.
+    pub fn ui(&mut self, ui: &mut Ui, frame: &mut egui_host::Frame) {
         {
             let _prof = prof_core::profile_scope!("app::poll_worker", category = "ui");
             self.poll_worker();
@@ -46,13 +47,10 @@ impl App {
             self.request_missing();
         }
         self.paint_backdrop(ui);
-        let action = match self.phase {
-            Phase::Splash => {
-                self.splash(ui);
-                None
-            }
-            Phase::Main => self.main(ui),
-        };
+        match self.phase {
+            Phase::Splash => self.splash(ui),
+            Phase::Main => self.main(ui, frame),
+        }
         self.show_listing_recovery(ui.ctx());
         self.window_layout_end(ui.ctx());
         self.request_open_xrefs();
@@ -60,7 +58,6 @@ impl App {
         // комментарий, «Сделать функцией») — агенту сразу, а не со следующим
         // кадром, которого у неподвижного окна может долго не быть.
         self.publish_agent_frame();
-        action
     }
 
     /// Тайлинговый фон-канвас пака под всем окном. Загружается лениво в
@@ -110,15 +107,15 @@ impl App {
         }
     }
 
-    fn main(&mut self, ui: &mut Ui) -> Option<ChromeAction> {
+    fn main(&mut self, ui: &mut Ui, frame: &mut egui_host::Frame) {
         // Capture the full window rect before any panel shrinks it, so
-        // edge-resize hit zones span the whole window. A border-drag
-        // takes priority over a titlebar action.
+        // edge-resize hit zones span the whole window (drawn last: the
+        // resize cursor wins over the content's).
         let tokens = crate::theme::tokens();
         self.consume_file_drops(ui);
         let window_rect = ui.max_rect();
-        let resize = chrome::show_resize(ui, window_rect, self.is_maximized);
-        let action = chrome::show_titlebar(ui, tokens, self.is_maximized);
+        let chrome_style = chrome::style(tokens);
+        chrome::titlebar(ui, frame, &chrome_style, self.locale());
 
         // Bottom bar before the left rail, otherwise the rail eats the
         // strip the status bar owns (same order as E-NxT MainShell).
@@ -258,9 +255,10 @@ impl App {
         if self.take_confirmed_exit() {
             self.save_settings();
             self.flush_settings(true);
-            return Some(ChromeAction::ConfirmedExit);
+            // Выход, а не `close()`: тот снова спросил бы подтверждение.
+            frame.exit();
         }
-        resize.map(ChromeAction::BeginResize).or(action)
+        egui_host::chrome::resize_zones(ui, frame, window_rect, &chrome_style);
     }
 
     /// Current analysis: Functions + image tabs + listing/graph/C/hex + xrefs.
@@ -323,7 +321,7 @@ impl App {
         let (left_size, commit) = crate::splitter::main(
             ui,
             crate::splitter::Main {
-                id: egui::Id::new("vect_column_split"),
+                id: egui::Id::unique("vect_column_split"),
                 axis: egui_docking::SplitAxis::Horizontal,
                 area,
                 limits: (left_min, left_max),
@@ -399,7 +397,7 @@ impl App {
         let (size, commit) = crate::splitter::main(
             ui,
             crate::splitter::Main {
-                id: egui::Id::new("vect_segments_split"),
+                id: egui::Id::unique("vect_segments_split"),
                 axis: egui_docking::SplitAxis::Vertical,
                 area,
                 limits: (min, max),

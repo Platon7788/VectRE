@@ -17,7 +17,7 @@ fn frame_on(
 ) -> Vec<egui::epaint::ClippedShape> {
     let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
     shapes_of(ctx.run_ui(input, |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     }))
 }
 
@@ -38,6 +38,7 @@ fn wheel_to_end(
     at: egui::Pos2,
 ) -> Vec<egui::epaint::ClippedShape> {
     let wheel = egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Wheel,
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, -5000.0),
         phase: egui::TouchPhase::Move,

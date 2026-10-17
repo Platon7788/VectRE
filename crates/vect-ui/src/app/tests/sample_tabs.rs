@@ -37,7 +37,7 @@ fn ctrl_key_frame(app: &mut App, ctx: &egui::Context, key: egui::Key) {
         ..screen_input()
     };
     ctx.run_ui(input, |ui| {
-        let _ = app.ui(ui);
+        app.ui(ui, &mut egui_host::Frame::detached(true, false));
     })
     .drop_without_applying_deltas();
 }

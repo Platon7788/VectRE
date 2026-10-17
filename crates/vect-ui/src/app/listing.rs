@@ -51,7 +51,7 @@ impl App {
         // Ни фильтра, ни сортировки — индекс тождественный, версии строк не нужно.
         let events = egui_vtable::virtual_table_with(
             ui,
-            egui::Id::new(("segments", image_id)),
+            egui::Id::unique(("segments", image_id)),
             sections,
             &SegmentCtx { bits, loc },
             0,
@@ -437,7 +437,7 @@ impl App {
                         image_id,
                         virtual_table_with(
                             ui,
-                            egui::Id::new(("functions", image_id)),
+                            egui::Id::unique(("functions", image_id)),
                             rows,
                             &fctx,
                             rows_version,

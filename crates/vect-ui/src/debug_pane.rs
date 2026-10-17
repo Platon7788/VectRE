@@ -203,7 +203,7 @@ fn table_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables, total: usize) 
     let theme = crate::theme::table_theme();
     let events = egui_vtable::virtual_table_with(
         ui,
-        egui::Id::new(("vect_debug_table", slot)),
+        egui::Id::unique(("vect_debug_table", slot)),
         rows,
         cx,
         0,
@@ -242,7 +242,7 @@ fn threads_body(ui: &mut Ui, cx: &DbgCtx<'_>, st: &mut DebugTables) -> Option<u6
     let theme = crate::theme::table_theme();
     let events = egui_vtree::virtual_tree_with(
         ui,
-        egui::Id::new("vect_debug_threads"),
+        egui::Id::unique("vect_debug_threads"),
         &mut tree.arena,
         cx,
         &cols,

@@ -113,7 +113,7 @@ fn paint_drop_overlay(ui: &Ui, locale: Locale, into: DropInto, hovered: &[egui::
         }
     };
     let screen = ui.ctx().viewport_rect();
-    egui::Area::new(egui::Id::new("vect_drop_overlay"))
+    egui::Area::new(egui::Id::unique("vect_drop_overlay"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ui.ctx(), |ui| {

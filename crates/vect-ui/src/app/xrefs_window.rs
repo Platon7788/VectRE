@@ -113,7 +113,7 @@ impl App {
                     crate::graph::menu::simplified_band(ui, locale, extra);
                     let events = egui_graph::graph_view(
                         ui,
-                        egui::Id::new(("xrefs", image_id.unwrap_or(0))),
+                        egui::Id::unique(("xrefs", image_id.unwrap_or(0))),
                         g,
                         cfg,
                         theme,

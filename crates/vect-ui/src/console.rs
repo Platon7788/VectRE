@@ -470,7 +470,7 @@ pub(crate) fn show(
     let cols = log_columns(locale);
     let events = virtual_table(
         ui,
-        egui::Id::new("vect_console_v1"),
+        egui::Id::unique("vect_console_v1"),
         rows,
         state.filtered_version,
         &cols,

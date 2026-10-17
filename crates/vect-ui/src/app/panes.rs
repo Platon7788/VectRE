@@ -86,9 +86,9 @@ pub(super) fn cfg_graph_pane(
                 crate::graph::menu::simplified_band(ui, loc, extra);
             }
             let theme = crate::theme::graph_theme();
-            // UI-3: Id — на вкладку. Прежде `Id::new("cfg")` был один на все
+            // UI-3: Id — на вкладку. Прежде `Id::unique("cfg")` был один на все
             // вкладки: фокус и память egui виджета делили разные образы.
-            let id = egui::Id::new(("cfg", view.current_tab().unwrap_or(0)));
+            let id = egui::Id::unique(("cfg", view.current_tab().unwrap_or(0)));
             let events = egui_graph::graph_view(ui, id, g, config, theme, state);
             if let Some(extra) = extra {
                 let frame = crate::graph::menu::GraphFrame {

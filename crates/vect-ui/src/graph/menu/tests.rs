@@ -96,7 +96,7 @@ fn the_band_follows_the_crate_fallback_and_a_right_click_opens_the_menu() {
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, |ui| {
-            let ev = egui_graph::graph_view(ui, egui::Id::new("g"), g, &cfg, &theme, state);
+            let ev = egui_graph::graph_view(ui, egui::Id::unique("g"), g, &cfg, &theme, state);
             let _ = after_view(ui, &f, state, &ev, extra);
         });
         out.textures_delta.clear();
