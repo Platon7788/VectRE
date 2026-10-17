@@ -269,6 +269,10 @@ impl CodeSource for Patched<'_> {
     fn is_read_only(&self, addr: u64, len: u64) -> bool {
         self.inner.is_read_only(addr, len)
     }
+
+    fn module_of(&self, addr: u64) -> Option<u64> {
+        self.inner.module_of(addr)
+    }
 }
 
 struct Plan {

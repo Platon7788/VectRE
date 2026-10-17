@@ -145,6 +145,7 @@ mod perf_facts;
 mod plausibility;
 pub mod queries;
 pub mod reclaim;
+mod region_code;
 mod search;
 pub mod slot;
 mod ssa_census_query;

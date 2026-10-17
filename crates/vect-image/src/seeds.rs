@@ -65,6 +65,12 @@ pub enum SeedKind {
     /// Адрес, с которого ОС запустила поток процесса (паспорт дампера), —
     /// начало процедуры потока.
     ThreadStart,
+    /// Первый байт исполняемого региона папки дампа (RGN-2): выделение
+    /// памяти начинается с её базы, и код, который туда положили
+    /// (распакованный, переходник), обычно — с первого байта; так же сеет
+    /// один регион, открытый отдельно (RGN-3). Эвристика: проверяется как
+    /// код ([`Self::needs_code_check`]).
+    RegionStart,
     Other,
 }
 
@@ -91,13 +97,14 @@ impl SeedKind {
     /// Семя этого рода — эвристика, а не таблица загрузчика (ANA-5):
     /// слот таблицы указателей (`rdex::pointer_tables` узнаёт форму, но не
     /// гарантирует, что каждый слот — начало функции) и `Other` (будущие
-    /// варианты rdex). Discovery пропускает такое семя только через
+    /// варианты rdex), начало региона папки дампа ([`Self::RegionStart`]).
+    /// Discovery пропускает такое семя только через
     /// `looks_like_code` и `sane_function`
     /// (`vect_analysis::discover_functions_checked`). Таблицы загрузчика
     /// (TLS, GuardCF, SafeSEH, scope-таблицы UNWIND_INFO) — доверенные.
     #[must_use]
     pub fn needs_code_check(self) -> bool {
-        matches!(self, SeedKind::PointerTable | SeedKind::Other)
+        matches!(self, SeedKind::PointerTable | SeedKind::RegionStart | SeedKind::Other)
     }
 }
 

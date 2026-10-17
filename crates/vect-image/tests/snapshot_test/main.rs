@@ -10,6 +10,7 @@
 mod pe_fixture;
 
 mod bytes;
+mod code;
 mod open;
 mod passport;
 mod refuse;

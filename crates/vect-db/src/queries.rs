@@ -127,14 +127,56 @@ pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
     let sets = seed_sets(db, img);
     let seeds = sets.trusted();
     let dis = disassembler(image.bits());
-    let found = discover_functions_cancellable(
-        &PageSource::new(db, img),
-        &dis,
-        &seeds,
-        &sets.checked,
-        function_bounds(db, img),
-        function_chunks(db, img),
-    );
+    let code = PageSource::new(db, img);
+    let regions: Vec<u64> = image
+        .seed_entries()
+        .iter()
+        .filter(|s| s.kind == vect_image::SeedKind::RegionStart)
+        .map(|s| s.addr)
+        .collect();
+    let found = if regions.is_empty() {
+        discover_functions_cancellable(
+            &code,
+            &dis,
+            &seeds,
+            &sets.checked,
+            function_bounds(db, img),
+            function_chunks(db, img),
+        )
+    } else {
+        // RGN-2: модули — без кода регионов, регионы — следом
+        // ([`crate::region_code`]).
+        let modules = crate::region_code::ModulesOnly::new(&code);
+        discover_functions_cancellable(
+            &modules,
+            &dis,
+            &seeds,
+            &sets.checked,
+            function_bounds(db, img),
+            function_chunks(db, img),
+        )
+        .and_then(|mut found| {
+            let mut asked = modules.asked();
+            asked.extend(regions);
+            asked.sort_unstable();
+            asked.dedup();
+            let more = discover_functions_cancellable(
+                &code,
+                &dis,
+                &asked,
+                &asked,
+                function_bounds(db, img),
+                function_chunks(db, img),
+            )?;
+            found.extend(
+                more.into_iter()
+                    .filter(|&f| image.is_executable(f) && image.module_at(f).is_none()),
+            );
+            found.sort_unstable();
+            found.dedup();
+            Ok(found)
+        })
+    };
     match found {
         Ok(found) => {
             DISCOVERY_RUN.with(|r| *r.borrow_mut() = Some(meter.finish()));
@@ -316,8 +358,19 @@ pub(crate) fn seed_sets(db: &dyn Db, img: ImageInput) -> SeedSets {
     // Доказательство затравки — семя без проверки кода: слот таблицы
     // указателей или неискажённый экспорт, которых проверка ещё может
     // отвергнуть, секцию затравленной не делают.
-    let firm: Vec<u64> =
+    let mut firm: Vec<u64> =
         sets.trusted().into_iter().filter(|a| checked.binary_search(a).is_err()).collect();
+    // RGN-2: регион кода папки дампа затравлен своим первым байтом (семя с
+    // проверкой кода) и адресами, о которых спросил код модулей; началами
+    // по прологу его не прочёсывают — точность важнее полноты, как у одного
+    // региона, открытого отдельно (RGN-3).
+    firm.extend(
+        image
+            .seed_entries()
+            .iter()
+            .filter(|s| s.kind == vect_image::SeedKind::RegionStart)
+            .map(|s| s.addr),
+    );
     sets.scan = seedless_scan(db, img, &firm);
     checked.extend_from_slice(&sets.scan);
     checked.sort_unstable();

@@ -335,6 +335,16 @@ fn drain(
         // ANA-2: один проход по инструкциям CFG, без текста, вместо четырёх
         // (вызовы, хвостовые переходы, операнды, `push …; ret`) с форматтером.
         let scan = scan_cfg(code, dis, &cfg);
+        // RGN-2: код вне модулей (регион дампа) не делает функцией цель
+        // внутри модуля и не читает таблиц модуля: распакованный код
+        // протектора возвращается в середины функций модуля, и ложное начало
+        // резало бы настоящую функцию; таблица модуля, пройденная отсюда
+        // (`walked` — на весь обход), не прошлась бы больше из кода самого
+        // модуля. Функции модуля находит его собственный анализ (у папки
+        // дампа — отдельной фазой, `vect-db` `region_code`); ссылка через
+        // границу остаётся.
+        let outside = code.module_of(function).is_none();
+        let foreign = |a: u64| outside && code.module_of(a).is_some();
         let mut candidates: Vec<u64> = scan.calls;
         // Кандидаты из указателей — через `sane_function`.
         let mut pointed: Vec<u64> = Vec::new();
@@ -354,6 +364,9 @@ fn drain(
             if jumped_to.contains(&value) {
                 continue;
             }
+            if foreign(value) {
+                continue;
+            }
             if code.is_executable(value) {
                 if looks_like_code(code, dis, value) {
                     pointed.push(value);
@@ -365,6 +378,9 @@ fn drain(
         let mut roots: Vec<u64> = Vec::new();
         let owner = Owner { function, limit, bounds };
         for mem in refs.memory {
+            if foreign(mem) {
+                continue;
+            }
             if code.is_executable(mem) {
                 roots.extend(jump_table(code, dis, ptr, mem, &owner));
             } else {
@@ -395,7 +411,7 @@ fn drain(
         pointed.sort_unstable();
         pointed.dedup();
         for t in pointed {
-            if found.contains(&t) || scanned.contains(&t) || rejected.contains(&t) {
+            if foreign(t) || found.contains(&t) || scanned.contains(&t) || rejected.contains(&t) {
                 continue;
             }
             if cancel.sane(code, dis, t)? {
@@ -411,7 +427,7 @@ fn drain(
         // (`clmods64.dll` `.aaz2`, запись в 6,2 МБ): каждая такая «функция»
         // спускалась бы по тому же графу (CRASH-CLM).
         for target in candidates {
-            if bounds.contains(target) && bounds.end_of(target).is_none() {
+            if (bounds.contains(target) && bounds.end_of(target).is_none()) || foreign(target) {
                 continue;
             }
             if code.is_executable(target) && found.insert(target) {

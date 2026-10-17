@@ -1170,6 +1170,12 @@ impl vect_analysis::CodeSource for Image {
         Image::is_read_only(self, addr, len)
     }
 
+    /// Модуль по адресу ([`Image::module_at`]): у PE — сам образ, у дампа —
+    /// модуль дампа, регион папки — `None`.
+    fn module_of(&self, addr: u64) -> Option<u64> {
+        self.module_at(addr).map(|m| m.base)
+    }
+
     /// Только «read-only-ish»-секции — там живут vtable-ы и статические
     /// массивы указателей на функции (MSVC/Rust складывают их в `.rdata`,
     /// MinGW — туда же). `.data`/`.bss`/`.tls` из sweep исключены: там

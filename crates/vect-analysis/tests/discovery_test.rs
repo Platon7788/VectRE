@@ -795,3 +795,55 @@ fn a_flag_raised_inside_one_huge_function_stops_the_walk_within_a_few_thousand_r
     let reads = code.reads.load(Ordering::Relaxed);
     assert!(reads < RAISE_AT + 3 * 4096, "walk went on for {reads} reads after the flag");
 }
+
+/// Регион дампа `[ORIGIN, MODULE)` вне модулей и модуль с `MODULE`.
+struct WithModule(Slice);
+
+const MODULE: u64 = ORIGIN + 0x100;
+
+impl CodeSource for WithModule {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        self.0.bytes_at(addr, len)
+    }
+
+    fn is_executable(&self, addr: u64) -> bool {
+        self.0.is_executable(addr)
+    }
+
+    fn module_of(&self, addr: u64) -> Option<u64> {
+        (addr >= MODULE).then_some(MODULE)
+    }
+}
+
+/// RGN-2: распакованный код региона зовёт середину функции модуля и
+/// прыгает в неё (возврат за украденными байтами) — это не начало функции,
+/// и тело функции региона не заходит в модуль; функции модуля находит его
+/// собственный обход.
+#[test]
+fn region_code_does_not_make_a_function_inside_a_module() {
+    let mut r = CodeAssembler::new(64).expect("assembler");
+    r.call(MODULE + 5).expect("call into the middle");
+    r.jmp(MODULE + 5).expect("jump back into the middle");
+    let mut bytes = r.assemble(ORIGIN).expect("encodes");
+    bytes.resize(0x100, 0xCC);
+    let mut m = CodeAssembler::new(64).expect("assembler");
+    let mut g = m.create_label();
+    m.mov(eax, 1).expect("f, 5 bytes");
+    m.mov(eax, 2).expect("the middle");
+    m.call(g).expect("call");
+    m.ret().expect("ret");
+    m.set_label(&mut g).expect("label");
+    m.ret().expect("g");
+    let module = m.assemble(MODULE).expect("encodes");
+    let g_addr = MODULE + module.len() as u64 - 1;
+    bytes.extend(module);
+    let code = WithModule(Slice { base: ORIGIN, bytes });
+    let dis = Disassembler::new(64).expect("valid bitness");
+
+    let found = discover_functions(&code, &dis, &[ORIGIN], &[]);
+    assert_eq!(found, vec![ORIGIN], "{found:x?}");
+    let found = discover_functions(&code, &dis, &[ORIGIN, MODULE], &[]);
+    assert_eq!(found, vec![ORIGIN, MODULE, g_addr], "{found:x?}");
+    let cfg = vect_analysis::recover_cfg(&code, &dis, ORIGIN, None);
+    assert!(cfg.blocks().all(|(_, b)| b.end <= MODULE), "the region's body stays outside");
+}

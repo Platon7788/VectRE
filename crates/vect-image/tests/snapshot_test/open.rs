@@ -23,9 +23,9 @@ fn a_v1_folder_is_one_dump_image_with_modules_and_regions() {
     // Дыра между регионами — не нули, а ничего.
     assert_eq!(image.bytes_at(RW + 0x1000, 1), None);
     assert_eq!(image.bytes_at(RW + 0xFFE, 4), None, "a read into the hole");
-    // Код модуля — исполняемый, регион RX — пока нет (RGN-2).
+    // Код модуля — исполняемый, регион RX — тоже (RGN-2, `code.rs`).
     assert!(image.is_executable(MAIN + 0x1000));
-    assert!(!image.is_executable(RX));
+    assert!(image.is_executable(RX));
     assert!(image.is_read_only(RX, 1) && !image.is_read_only(RW, 1));
     let info = image.dump_meta().and_then(|m| m.snapshot.as_deref()).expect("passport");
     assert_eq!(info.schema_version, 1);
