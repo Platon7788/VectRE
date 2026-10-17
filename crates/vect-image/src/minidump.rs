@@ -421,6 +421,10 @@ fn with_disk_images(
         }
     }
     let headerless = kept;
+    // FACTS 23 пометил старую дверь устаревшей: она отдаёт записанные загрузчиком
+    // ячейки (кроме IAT) как байты файла. Ответ тот же до объявленного разрыва;
+    // переход на `snapshot(..)?.memory(OriginSet::IMAGE_STATIC)` — RGN-2.
+    #[allow(deprecated)]
     let view = DiskBacked::new(loader, |loader| loader.memory_with_disk_images());
     let mut captured: Vec<(u64, u64)> = sections.iter().map(|s| (s.start, s.end)).collect();
     captured.sort_unstable();
