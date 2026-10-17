@@ -187,7 +187,7 @@ impl Stage {
         let ctx = egui::Context::default();
         vect_theme::install_fonts(&ctx);
         crate::theme::install(&ctx, &crate::theme::startup_tokens());
-        egui_material_icons::initialize(&ctx);
+        egui_icons::install(&ctx);
         // Шрифты системы — тем же провайдером, что у окна: первый
         // недостающий знак ждёт перечисления шрифтов ОС, снимок от этого
         // только детерминированнее.

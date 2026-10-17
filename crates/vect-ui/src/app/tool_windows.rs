@@ -2,7 +2,7 @@
 //! (перекрёстки — `xrefs_window.rs`).
 
 use egui::{RichText, Ui};
-use egui_material_icons::icons::{
+use egui_icons::icons::{
     ICON_ACCOUNT_TREE, ICON_CODE, ICON_DATA_OBJECT, ICON_DOWNLOAD, ICON_SEARCH, ICON_SETTINGS,
     ICON_TAG, ICON_TERMINAL, ICON_UPLOAD,
 };
@@ -455,7 +455,7 @@ impl App {
         tool_window(
             super::window_layout::DEBUG,
             locale.t(Key::PaneDebug),
-            egui_material_icons::icons::ICON_BUG_REPORT,
+            egui_icons::icons::ICON_BUG_REPORT,
             &mut self.debug_open,
             DEBUG_WINDOW,
             locale,

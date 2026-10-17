@@ -214,7 +214,7 @@ fn frame(ctx: &egui::Context, p: &mut Profiling, time: f64) -> (Vec<String>, std
 fn the_window_paints_the_guided_workspace_and_idles_without_frames() {
     let ctx = egui::Context::default();
     vect_theme::install_fonts(&ctx);
-    egui_material_icons::initialize(&ctx);
+    egui_icons::install(&ctx);
     vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
     let mut p = local();
     // Первые кадры свежего контекста (шрифты, раскладка) egui
@@ -253,7 +253,7 @@ fn idle_frame_cost_report() {
     use std::time::{Duration, Instant};
     let ctx = egui::Context::default();
     vect_theme::install_fonts(&ctx);
-    egui_material_icons::initialize(&ctx);
+    egui_icons::install(&ctx);
     vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
     let mut app = crate::app::App::new(|| {});
     let mut p = Profiling::install(Options::default());

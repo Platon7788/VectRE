@@ -41,7 +41,7 @@ use std::time::Duration;
 
 use crate::vtable::GraphKey;
 use egui::Ui;
-use egui_material_icons::icons::{
+use egui_icons::icons::{
     ICON_ACCOUNT_TREE, ICON_ALT_ROUTE, ICON_CODE, ICON_DATA_OBJECT, ICON_DOWNLOAD, ICON_EDIT,
     ICON_SEARCH, ICON_SETTINGS, ICON_TAG, ICON_TERMINAL, ICON_UPLOAD,
 };
@@ -261,7 +261,7 @@ fn shell_app() -> App {
 fn shell_ctx() -> egui::Context {
     let ctx = egui::Context::default();
     vect_theme::install_fonts(&ctx);
-    egui_material_icons::initialize(&ctx);
+    egui_icons::install(&ctx);
     vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
     ctx
 }

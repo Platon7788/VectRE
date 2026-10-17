@@ -43,7 +43,7 @@ fn ground_clear_is_opaque_nxt_dark() {
 fn clicking_exit_in_the_confirm_exits_even_when_the_frame_is_rerun() {
     let ctx = egui::Context::default();
     vect_theme::install_fonts(&ctx);
-    egui_material_icons::initialize(&ctx);
+    egui_icons::install(&ctx);
     vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
     let mut app = App::new(|| {});
     let screen = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1200.0, 800.0));
@@ -118,7 +118,7 @@ fn event_loop_run_path_installs_panic_hook() {
 fn the_host_titlebar_queues_window_commands() {
     let ctx = egui::Context::default();
     vect_theme::install_fonts(&ctx);
-    egui_material_icons::initialize(&ctx);
+    egui_icons::install(&ctx);
     vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
     let mut app = App::new(|| {});
     app.end_splash_hold();

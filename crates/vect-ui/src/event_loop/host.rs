@@ -41,7 +41,7 @@ impl VectreApp {
         // lowest-priority proportional fallback for nav / console glyphs.
         vect_theme::install_fonts(ctx);
         crate::theme::install(ctx, &crate::theme::startup_tokens());
-        egui_material_icons::initialize(ctx);
+        egui_icons::install(ctx);
         // EGUI-37: всё остальное письмо (symbols, emoji, CJK, …) — с системы
         // по требованию, официальным провайдером egui 0.37: перечисление
         // шрифтов ОС — в фоне, файлы отображаются в память, провайдер

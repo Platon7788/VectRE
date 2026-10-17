@@ -286,7 +286,7 @@ pub(crate) fn tool_chip_tone(
 /// навигации и пауза автоанализа стоят в одном ряду с ними и не выше.
 pub(crate) fn tool_chip_icon(
     ui: &mut Ui,
-    icon: egui_material_icons::MaterialIcon,
+    icon: egui_icons::Icon,
     on: bool,
     enabled: bool,
     tip: &str,
@@ -298,7 +298,7 @@ pub(crate) fn tool_chip_icon(
 /// значок), а не по коробке строки шрифта иконок.
 pub(crate) fn tool_chip_icon_resp(
     ui: &mut Ui,
-    icon: egui_material_icons::MaterialIcon,
+    icon: egui_icons::Icon,
     on: bool,
     enabled: bool,
     tip: &str,
@@ -310,13 +310,13 @@ pub(crate) fn tool_chip_icon_resp(
 /// есть несохранённое; «Пауза» — жёлтая, пока идёт автоанализ.
 pub(crate) fn tool_chip_icon_tone(
     ui: &mut Ui,
-    icon: egui_material_icons::MaterialIcon,
+    icon: egui_icons::Icon,
     tone: ChipTone,
     enabled: bool,
     tip: &str,
 ) -> egui::Response {
     let fg = chip_fg(tone, enabled);
-    let font = egui::FontId::new(CHIP_ICON_SIZE, icon.font_family());
+    let font = egui::FontId::new(CHIP_ICON_SIZE, egui_icons::Icon::family());
     let galley = ui.painter().layout_no_wrap(icon.codepoint.to_owned(), font, fg);
     let resp = chip_box(ui, CHIP_ICON_W, tone, enabled, tip, tip);
     let rect = resp.rect;
@@ -538,12 +538,12 @@ mod tests {
     #[test]
     fn a_chip_paints_in_both_states_without_a_window() {
         let ctx = egui::Context::default();
-        egui_material_icons::initialize(&ctx);
+        egui_icons::install(&ctx);
         ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(!tool_chip(ui, "Graph", false, true, "tip"));
             assert!(!tool_chip(ui, "Hex", true, true, "tip"));
             assert!(!tool_chip(ui, "Types", false, false, "tip"));
-            let back = egui_material_icons::icons::ICON_ARROW_BACK;
+            let back = egui_icons::icons::ICON_ARROW_BACK;
             assert!(!tool_chip_icon(ui, back, false, true, "tip"));
             assert!(!tool_chip_icon(ui, back, true, false, "tip"));
         })
@@ -554,18 +554,13 @@ mod tests {
     fn icon_chips_are_exactly_as_tall_as_text_chips() {
         // Стрелки в одном ряду с чипами и не выше их — просьба владельца.
         let ctx = egui::Context::default();
-        egui_material_icons::initialize(&ctx);
+        egui_icons::install(&ctx);
         let mut heights = (0.0f32, 0.0f32);
         ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.horizontal(|ui| {
                 let text = tool_chip_resp(ui, "Graph", false, true, "");
-                let icon = tool_chip_icon_resp(
-                    ui,
-                    egui_material_icons::icons::ICON_ARROW_BACK,
-                    false,
-                    true,
-                    "",
-                );
+                let icon =
+                    tool_chip_icon_resp(ui, egui_icons::icons::ICON_ARROW_BACK, false, true, "");
                 heights = (text.rect.height(), icon.rect.height());
             });
         })
@@ -578,8 +573,8 @@ mod tests {
     #[test]
     fn chip_tones_paint_with_the_palette_tokens() {
         let ctx = egui::Context::default();
-        egui_material_icons::initialize(&ctx);
-        let icon = egui_material_icons::icons::ICON_SAVE;
+        egui_icons::install(&ctx);
+        let icon = egui_icons::icons::ICON_SAVE;
         let paint = |tone: ChipTone, enabled: bool| {
             let out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let _ = tool_chip_icon_tone(ui, icon, tone, enabled, "tip");

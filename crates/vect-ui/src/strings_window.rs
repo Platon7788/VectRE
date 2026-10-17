@@ -384,7 +384,7 @@ pub(crate) fn show(
     tool_window(
         window_id(fr.image_id),
         fr.title,
-        egui_material_icons::icons::ICON_ABC,
+        egui_icons::icons::ICON_ABC,
         &mut open,
         STRINGS_WINDOW,
         fr.loc,

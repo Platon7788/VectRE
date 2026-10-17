@@ -18,7 +18,7 @@ fn frame(ctx: &egui::Context, state: &mut ProjectModalState, env: &HubEnv<'_>) -
 #[test]
 fn paints_without_a_window_and_shows_staged_free_samples() {
     let ctx = egui::Context::default();
-    egui_material_icons::initialize(&ctx);
+    egui_icons::install(&ctx);
     let settings = Settings::default();
     let view = ViewState::new();
     let unlocked = HashSet::new();
@@ -43,7 +43,7 @@ fn paints_without_a_window_and_shows_staged_free_samples() {
 #[test]
 fn a_filter_reads_every_project_a_few_at_a_time_and_finds_collapsed_matches() {
     let ctx = egui::Context::default();
-    egui_material_icons::initialize(&ctx);
+    egui_icons::install(&ctx);
     let mut settings = Settings::default();
     settings.application.projects_dir =
         std::env::temp_dir().join("vectre-hub-no-such-dir").display().to_string();
@@ -127,7 +127,7 @@ fn accept_of_a_destructive_plan_needs_confirmation() {
 #[test]
 fn deleting_an_unread_project_reads_its_samples_first() {
     let ctx = egui::Context::default();
-    egui_material_icons::initialize(&ctx);
+    egui_icons::install(&ctx);
     let mut settings = Settings::default();
     settings.application.projects_dir =
         std::env::temp_dir().join("vectre-hub-no-such-dir").display().to_string();
@@ -182,7 +182,7 @@ fn deleting_an_unread_project_reads_its_samples_first() {
 #[test]
 fn the_analyzed_badge_follows_the_functions_of_the_image() {
     let ctx = egui::Context::default();
-    egui_material_icons::initialize(&ctx);
+    egui_icons::install(&ctx);
     let mut settings = Settings::default();
     settings.application.projects_dir =
         std::env::temp_dir().join("vectre-hub-no-such-dir").display().to_string();
@@ -273,7 +273,7 @@ mod dnd_ui {
     impl Hub {
         fn new() -> Self {
             let ctx = egui::Context::default();
-            egui_material_icons::initialize(&ctx);
+            egui_icons::install(&ctx);
             let mut settings = Settings::default();
             settings.application.projects_dir =
                 std::env::temp_dir().join("vectre-hub-no-such-dir").display().to_string();

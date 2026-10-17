@@ -222,7 +222,7 @@ pub(crate) fn show(ctx: &egui::Context, fr: &DiagnosticsFrame<'_>, win: &mut Dia
     tool_window(
         window_id(fr.image_id),
         fr.title,
-        egui_material_icons::icons::ICON_WARNING,
+        egui_icons::icons::ICON_WARNING,
         &mut open,
         DIAGNOSTICS_WINDOW,
         fr.loc,

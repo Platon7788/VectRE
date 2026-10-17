@@ -10,7 +10,7 @@
 //! панель показывает сама (`ProfWorkspace::notice`).
 
 use egui::RichText;
-use egui_material_icons::icons::ICON_MONITORING;
+use egui_icons::icons::ICON_MONITORING;
 use egui_prof::{IoOp, ProfEvents, ProfStrings, SourceNotice};
 
 use super::{ALLOC, DEFAULT_STACK_DEPTH, Profiling};

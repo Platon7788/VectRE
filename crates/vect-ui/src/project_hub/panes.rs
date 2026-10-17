@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use egui::{FontId, Rect, RichText, Ui, Vec2};
-use egui_material_icons::icons::{
+use egui_icons::icons::{
     ICON_CLOSE, ICON_CREATE_NEW_FOLDER, ICON_DELETE, ICON_DRIVE_FILE_MOVE, ICON_EDIT,
     ICON_FOLDER_OPEN, ICON_LIBRARY_ADD, ICON_NOTE_ADD, ICON_PLAYLIST_REMOVE, ICON_REFRESH,
     ICON_UNDO,

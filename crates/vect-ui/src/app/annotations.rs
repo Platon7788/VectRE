@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{RichText, Ui};
-use egui_material_icons::icons::ICON_EDIT;
+use egui_icons::icons::ICON_EDIT;
 
 use super::tool_windows::RENAME_WINDOW;
 use super::{App, RenameState, Unacked, UnackedSeed};

@@ -119,7 +119,7 @@ impl App {
     /// инструментов вкладки.
     pub(super) fn paint_save_chips(&mut self, ui: &mut egui::Ui, enabled: bool) {
         use crate::shell::{ChipTone, tool_chip_icon_tone};
-        use egui_material_icons::icons::{ICON_SAVE, ICON_SAVE_AS};
+        use egui_icons::icons::{ICON_SAVE, ICON_SAVE_AS};
         let tone = |dirty: bool| if dirty { ChipTone::Success } else { ChipTone::Plain };
         let any_project = !self.view.projects().is_empty();
         let (dirty, tip) = self.save_chip();

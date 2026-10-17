@@ -391,7 +391,7 @@ mod tests {
     /// Контекст с иконками Material: лупа поля фильтра рисуется их шрифтом.
     fn ctx() -> egui::Context {
         let ctx = egui::Context::default();
-        egui_material_icons::initialize(&ctx);
+        egui_icons::install(&ctx);
         ctx
     }
 

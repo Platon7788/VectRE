@@ -361,7 +361,7 @@ pub(crate) fn show(
     tool_window(
         window_id(fr.image_id),
         fr.title,
-        egui_material_icons::icons::ICON_MEMORY,
+        egui_icons::icons::ICON_MEMORY,
         &mut open,
         HEAPS_WINDOW,
         fr.loc,
