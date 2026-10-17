@@ -474,7 +474,7 @@ pub(crate) fn paint_ida_nav_bar(
         }
     }
 
-    let resp = ui.interact(inner, ui.id().with("ida_nav_map"), Sense::click());
+    let resp = ui.interact(inner, ui.scope_id().with("ida_nav_map"), Sense::click());
     let column_at = |pos: egui::Pos2| -> Option<u32> {
         let x = pos.x - inner.left();
         (x >= 0.0).then_some(x as u32)
@@ -600,7 +600,7 @@ fn paint_busy_pipeline(
             FontId::proportional(9.0),
             tokens.ink.to_color32(),
         );
-        let resp = ui.interact(track, ui.id().with("aa_frac"), Sense::hover());
+        let resp = ui.interact(track, ui.scope_id().with("aa_frac"), Sense::hover());
         if resp.hovered() {
             let tip = {
                 let shown = display_detail(&cur.detail);
@@ -652,7 +652,7 @@ fn paint_busy_pipeline(
         } else {
             painter.rect_filled(cell, 1.0, tokens.hair.to_color32());
         }
-        let resp = ui.interact(cell, ui.id().with(("ida_busy", i)), Sense::hover());
+        let resp = ui.interact(cell, ui.scope_id().with(("ida_busy", i)), Sense::hover());
         if resp.hovered() {
             let phase_name = locale.t(phase.key());
             let tip = if i == cur_idx {

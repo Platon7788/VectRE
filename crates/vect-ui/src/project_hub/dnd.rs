@@ -51,11 +51,11 @@ pub(super) const TREE_ID: &str = "vect_hub_tree";
 pub(super) const FREE_ID: &str = "vect_hub_free";
 
 pub(super) fn tree_id() -> Id {
-    Id::new(TREE_ID)
+    Id::unique(TREE_ID)
 }
 
 pub(super) fn free_id() -> Id {
-    Id::new(FREE_ID)
+    Id::unique(FREE_ID)
 }
 
 /// Перетаскивание хаба: источник и семплы, захваченные в кадр начала.
@@ -361,7 +361,7 @@ pub(super) fn feedback(
     let text = locale.t(Key::HubDropNowhere).replace("{n}", &drag.items.len().to_string());
     egui_vtable::dnd::paint_drag_label(
         ctx,
-        Id::new("vect_hub_dnd"),
+        Id::unique("vect_hub_dnd"),
         pos,
         text,
         theme.font_ui.clone(),

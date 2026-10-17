@@ -616,7 +616,7 @@ impl CPane {
 /// Id виджета C — на образ.
 #[must_use]
 pub(crate) fn c_id(image_id: u64) -> egui::Id {
-    egui::Id::new(("c", image_id))
+    egui::Id::unique(("c", image_id))
 }
 
 /// Что панели нужно от App на кадр.

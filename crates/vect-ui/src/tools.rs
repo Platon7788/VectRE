@@ -131,7 +131,7 @@ pub(crate) fn imports_pane(
     let cfg = crate::vtable::tree_config();
     let events = virtual_tree(
         ui,
-        egui::Id::new(("imports", id)),
+        egui::Id::unique(("imports", id)),
         &mut tables.imports_tree.arena,
         &cols,
         &cfg,
@@ -231,7 +231,7 @@ pub(crate) fn exports_pane(
     let tables = tables.entry(id).or_default();
     let cols = export_columns(loc, cx.bits);
     let events = FilteredTable {
-        id: egui::Id::new(("exports", id)),
+        id: egui::Id::unique(("exports", id)),
         rows,
         ctx: &ExportCtx::new(cx.bits, loc),
         version,
@@ -300,7 +300,7 @@ pub(crate) fn types_pane(
             |ui| {
                 let cols = type_columns(loc);
                 events = FilteredTable {
-                    id: egui::Id::new(("types", id)),
+                    id: egui::Id::unique(("types", id)),
                     rows,
                     ctx: &(),
                     version,

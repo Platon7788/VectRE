@@ -56,7 +56,7 @@ pub fn show(ui: &mut Ui, window_rect: Rect, is_maximized: bool) -> Option<Resize
     // Sense the press on a Foreground hit-rect so it beats any panel widget
     // sharing the edge (e.g. the caption drag zone along the top).
     let hit = strip(window_rect, dir);
-    let resp = Area::new(Id::new("vect_resize_border"))
+    let resp = Area::new(Id::unique("vect_resize_border"))
         .order(Order::Foreground)
         .fixed_pos(hit.min)
         .interactable(true)

@@ -49,7 +49,7 @@ impl SplitState {
 
 /// Id сплиттера (тесты и снимки находят по нему линию).
 pub(crate) fn id() -> Id {
-    Id::new("vect_hub_split")
+    Id::unique("vect_hub_split")
 }
 
 /// Пределы ширины дерева при ширине обоих списков `total`.

@@ -336,7 +336,7 @@ mod tests {
             copied
         };
         let _ = frame(&mut win, vec![], egui::Modifiers::NONE);
-        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("vect_strings_table", 7u64))));
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("vect_strings_table", 7u64))));
         let _ = frame(&mut win, vec![], egui::Modifiers::NONE);
         let key = |k| egui::Event::Key {
             key: k,

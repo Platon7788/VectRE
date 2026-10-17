@@ -58,7 +58,7 @@ pub(crate) fn show(
     let (addr, pos) = (m.addr, m.pos);
     let mut action = None;
     let shown = egui::Popup::new(
-        egui::Id::new("vect_hex_menu"),
+        egui::Id::unique("vect_hex_menu"),
         ui.ctx().clone(),
         egui::PopupAnchor::Position(pos),
         ui.layer_id(),

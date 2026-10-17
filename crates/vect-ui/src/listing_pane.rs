@@ -88,7 +88,7 @@ pub(crate) fn keymap() -> KeyMap {
 /// Id виджета — на образ: у каждой вкладки свой фокус и своя память egui.
 #[must_use]
 pub(crate) fn listing_id(image_id: u64) -> Id {
-    Id::new(("listing", image_id))
+    Id::unique(("listing", image_id))
 }
 
 /// Что панель отдала наверх за кадр: события виджета и видимый диапазон

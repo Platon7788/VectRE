@@ -107,7 +107,7 @@ fn show_menu(
     let mut goto = None;
     let mut done = false;
     let shown = egui::Popup::new(
-        egui::Id::new(("vect_graph_menu", f.surface)),
+        egui::Id::unique(("vect_graph_menu", f.surface)),
         ui.ctx().clone(),
         egui::PopupAnchor::Position(pos),
         ui.layer_id(),

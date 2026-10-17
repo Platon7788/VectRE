@@ -111,7 +111,7 @@ fn a_hex_goto_past_the_image_from_the_real_widget_is_named() {
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         events = Some(egui_hex::hex_view(
             ui,
-            egui::Id::new("t"),
+            egui::Id::unique("t"),
             &src,
             &regions,
             &cfg,
@@ -272,7 +272,7 @@ fn a_hex_copy_across_a_dump_hole_is_written_as_question_marks_or_refused() {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             events = Some(egui_hex::hex_view(
                 ui,
-                egui::Id::new("holes"),
+                egui::Id::unique("holes"),
                 &Holey,
                 &regions,
                 &cfg,

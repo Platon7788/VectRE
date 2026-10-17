@@ -86,7 +86,7 @@ impl App {
             return;
         }
         let loc = self.locale();
-        egui::Area::new(egui::Id::new("vect_agent_toasts"))
+        egui::Area::new(egui::Id::unique("vect_agent_toasts"))
             .anchor(Align2::RIGHT_TOP, egui::vec2(-16.0, 64.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -141,7 +141,7 @@ impl App {
             return;
         }
         let loc = self.locale();
-        egui::Area::new(egui::Id::new("vect_agent_close_requests"))
+        egui::Area::new(egui::Id::unique("vect_agent_close_requests"))
             .anchor(Align2::RIGHT_TOP, egui::vec2(-16.0, 200.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -209,7 +209,7 @@ impl App {
         lane.conflicts.set(rows);
         let agents = lane.agents_seen.of(journal.revision(), || journal.snapshot().1).to_vec();
         let projects = self.view.project_paths();
-        egui::Area::new(egui::Id::new("vect_agents_panel"))
+        egui::Area::new(egui::Id::unique("vect_agents_panel"))
             .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -34.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {

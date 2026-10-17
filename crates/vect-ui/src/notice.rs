@@ -325,7 +325,7 @@ fn bulk_why(why: egui_listing::BulkFailure) -> Key {
 struct Mailbox(Vec<Notice>);
 
 fn mailbox_id() -> Id {
-    Id::new("vect_notice_mailbox")
+    Id::unique("vect_notice_mailbox")
 }
 
 /// Положить уведомление в ящик кадра.

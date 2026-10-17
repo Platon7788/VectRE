@@ -55,7 +55,7 @@ pub(crate) fn show(
     let mut copy = None;
     let mut exported = false;
     let shown = egui::Popup::new(
-        egui::Id::new(("vect_name_menu", menu.addr)),
+        egui::Id::unique(("vect_name_menu", menu.addr)),
         ui.ctx().clone(),
         egui::PopupAnchor::Position(menu.pos),
         ui.layer_id(),

@@ -84,6 +84,7 @@ impl Stage {
         let at = win.center();
         self.pointer = Some(at);
         let wheel = |dy: f32| egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, dy),
             phase: egui::TouchPhase::Move,

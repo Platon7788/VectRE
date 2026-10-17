@@ -1,0 +1,30 @@
+# Временная копия egui_material_icons 0.8.0 (MIT, lucasmerlin/hello_egui;
+# шрифт Material Symbols — Apache-2.0, Google) с `egui = "0.37"`: upstream
+# под egui 0.37 ещё не выпущен (EGUI-37, 2026-10-17). Подключена через
+# `[patch.crates-io]` корневого Cargo.toml; код не менялся, кроме версии
+# egui. Удалить вместе с патчем, когда выйдет egui_material_icons под 0.37.
+[package]
+edition = "2021"
+name = "egui_material_icons"
+version = "0.8.0"
+description = "Material icons for egui."
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/lucasmerlin/hello_egui/tree/main/crates/egui_material_icons"
+publish = false
+
+[features]
+default = ["filled"]
+filled = []
+outline = []
+# Не включается: сжатие шрифта (`include-flate`) копии не нужно; объявлено,
+# чтобы `cfg(feature = "compressed")` исходника оставался известным.
+compressed = []
+
+[lib]
+name = "egui_material_icons"
+path = "src/lib.rs"
+
+[dependencies.egui]
+version = "0.37.0"
+default-features = false

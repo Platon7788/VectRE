@@ -289,7 +289,7 @@ pub(super) fn metrics_table(
     ui.allocate_ui(egui::vec2(width, h), |ui| {
         let events = virtual_table(
             ui,
-            egui::Id::new("vect_console_mcp_metrics_v1"),
+            egui::Id::unique("vect_console_mcp_metrics_v1"),
             &state.metrics,
             state.metrics_version,
             &cols,

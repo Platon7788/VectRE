@@ -147,8 +147,8 @@ fn the_cfg_widget_id_belongs_to_the_tab() {
         );
     });
     assert!(
-        ctx.read_response(egui::Id::new(("cfg", tab))).is_some(),
+        ctx.read_response(egui::Id::unique(("cfg", tab))).is_some(),
         "the graph's id is the tab's"
     );
-    assert!(ctx.read_response(egui::Id::new("cfg")).is_none(), "no id shared by every tab");
+    assert!(ctx.read_response(egui::Id::unique("cfg")).is_none(), "no id shared by every tab");
 }

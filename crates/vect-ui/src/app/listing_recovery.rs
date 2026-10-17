@@ -338,7 +338,7 @@ mod tests {
         rig.frame(vec![], |ui| {
             egui_listing::listing(
                 ui,
-                egui::Id::new("draft"),
+                egui::Id::unique("draft"),
                 &Lines,
                 &cfg,
                 &egui_listing::ListingTheme::default(),

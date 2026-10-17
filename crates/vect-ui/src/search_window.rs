@@ -507,7 +507,7 @@ pub(crate) fn body(
     let theme = crate::theme::table_theme();
     let events = virtual_table_with(
         ui,
-        egui::Id::new(("search_hits", image_id)),
+        egui::Id::unique(("search_hits", image_id)),
         hits.as_slice(),
         &cx,
         entry.version,

@@ -81,7 +81,7 @@ pub(super) fn body(
         ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y
     };
     let table_h = (ui.available_height() - status_h).max(0.0);
-    let table_id = egui::Id::new(("vect_strings_table", fr.image_id));
+    let table_id = egui::Id::unique(("vect_strings_table", fr.image_id));
     let cols = columns(loc, fr.bits);
     let mut cfg = crate::vtable::table_config();
     cfg.selection = egui_vtable::Selection::Multi;
@@ -218,7 +218,7 @@ fn context_menu(
     let mut copy_as: Option<CopyAs> = None;
     let mut exported = false;
     let shown = egui::Popup::new(
-        egui::Id::new(("vect_strings_menu", row)),
+        egui::Id::unique(("vect_strings_menu", row)),
         ui.ctx().clone(),
         egui::PopupAnchor::Position(pos),
         ui.layer_id(),

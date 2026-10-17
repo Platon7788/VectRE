@@ -38,6 +38,7 @@ fn wheel_to_end(
     at: egui::Pos2,
 ) -> Vec<egui::epaint::ClippedShape> {
     let wheel = egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Wheel,
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, -5000.0),
         phase: egui::TouchPhase::Move,

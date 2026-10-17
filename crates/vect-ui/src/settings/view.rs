@@ -70,7 +70,7 @@ pub(crate) struct McpPanel {
 /// Id области прокрутки вкладки `tab` (тесты и снимки прокручивают её).
 #[must_use]
 pub(crate) fn scroll_id(tab: SettingsTab) -> egui::Id {
-    egui::Id::new(("vect_settings_page", tab))
+    egui::Id::unique(("vect_settings_page", tab))
 }
 
 /// Draw the settings form. Returns `true` if any value changed this frame.

@@ -310,7 +310,7 @@ fn adapter_restricts_unsupported_labels_but_preserves_function_refs_and_navigati
     }
     // Реальный N не открывает неподдержанный editor, а функция остаётся editable.
     let rig = egui_test_rig::Rig::new([800.0, 600.0]);
-    let id = egui::Id::new("rename-policy");
+    let id = egui::Id::unique("rename-policy");
     let mut state = ListingState::new();
     // ADOPT-3: правка у крейта — opt-in, как в нашем конфиге листинга.
     let cfg = egui_listing::ListingConfig { editable: true, ..Default::default() };

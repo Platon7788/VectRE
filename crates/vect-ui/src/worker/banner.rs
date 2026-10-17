@@ -64,7 +64,7 @@ fn build_banner_lines(slot: &Opened) -> Vec<Line> {
     // Три строки в начале, отдельно от машинной метаданной образа.
     texts.push("Analyzed by     : VectRE".to_string());
     texts.push("Author          : ︻┻┳══━一 Pl∀tonシ".to_string());
-    texts.push("Built with      : Claude & Grok".to_string());
+    texts.push("Developed with  : Claude / Grok / Codex".to_string());
     texts.push(String::new());
     texts.push(format!("File Name       : {}", slot.path));
     // SHA256 — 64 hex-цифры. Одна строка шире типового окна листинга.

@@ -140,7 +140,7 @@ pub(crate) fn tool_window<'a>(
     spec: WindowSpec,
     locale: Locale,
 ) -> ToolWindow<'a> {
-    let key = egui::Id::new(&id);
+    let key = egui::Id::unique(&id);
     let panel = WindowPanel::new(id)
         .title(title)
         // Глиф Material: шрифт иконок стоит младшим fallback семейства
@@ -176,7 +176,7 @@ pub(crate) fn tool_window<'a>(
 /// не могут быть забыты на одном из окон.
 pub(crate) struct ToolWindow<'a> {
     panel: WindowPanel<'a>,
-    /// `Id::new(id окна)` — по нему `app::window_layout` узнаёт окно в
+    /// `Id::unique(id окна)` — по нему `app::window_layout` узнаёт окно в
     /// [`take_geometry_events`].
     key: egui::Id,
 }
@@ -210,15 +210,15 @@ const GEOMETRY_EVENTS: &str = "vect_window_geometry_events";
 fn note_geometry_event<R>(ctx: &egui::Context, key: egui::Id, resp: &WindowResponse<R>) {
     if resp.layout_changed {
         ctx.data_mut(|d| {
-            d.get_temp_mut_or_default::<Vec<egui::Id>>(egui::Id::new(GEOMETRY_EVENTS)).push(key)
+            d.get_temp_mut_or_default::<Vec<egui::Id>>(egui::Id::unique(GEOMETRY_EVENTS)).push(key)
         });
     }
 }
 
-/// Забрать очередь кадра: `Id::new(id окна)` окон, чья геометрия
+/// Забрать очередь кадра: `Id::unique(id окна)` окон, чья геометрия
 /// изменилась. Пусто — одно чтение `ctx.data`.
 pub(crate) fn take_geometry_events(ctx: &egui::Context) -> Vec<egui::Id> {
-    ctx.data_mut(|d| d.remove_temp::<Vec<egui::Id>>(egui::Id::new(GEOMETRY_EVENTS)))
+    ctx.data_mut(|d| d.remove_temp::<Vec<egui::Id>>(egui::Id::unique(GEOMETRY_EVENTS)))
         .unwrap_or_default()
 }
 

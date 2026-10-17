@@ -210,7 +210,7 @@ fn chip_box(
 ) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, CHIP_H), sense);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if ui.is_rect_visible(rect) {
         let hot = enabled && (resp.hovered() || resp.has_focus());
         let (fill, edge) = match (tone, enabled) {

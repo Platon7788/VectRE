@@ -208,7 +208,7 @@ fn tree_pane(
     let theme = crate::theme::table_theme();
     let events = egui_vtree::virtual_tree_with(
         ui,
-        egui::Id::new("vect_heaps_tree"),
+        egui::Id::unique("vect_heaps_tree"),
         &mut win.tree.arena,
         &cx,
         &cols,
@@ -277,7 +277,7 @@ fn blocks_pane(
     cfg.copy_to_clipboard = false;
     let theme = crate::theme::table_theme();
     let table_h = (ui.available_height() - DETAIL_H).max(80.0);
-    let table_id = egui::Id::new(("vect_heaps_blocks", fr.image_id));
+    let table_id = egui::Id::unique(("vect_heaps_blocks", fr.image_id));
     let events = ui
         .allocate_ui(egui::vec2(ui.available_width(), table_h), |ui| {
             ui.set_min_height(table_h);

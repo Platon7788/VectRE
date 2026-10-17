@@ -323,7 +323,7 @@ impl App {
         let (left_size, commit) = crate::splitter::main(
             ui,
             crate::splitter::Main {
-                id: egui::Id::new("vect_column_split"),
+                id: egui::Id::unique("vect_column_split"),
                 axis: egui_docking::SplitAxis::Horizontal,
                 area,
                 limits: (left_min, left_max),
@@ -399,7 +399,7 @@ impl App {
         let (size, commit) = crate::splitter::main(
             ui,
             crate::splitter::Main {
-                id: egui::Id::new("vect_segments_split"),
+                id: egui::Id::unique("vect_segments_split"),
                 axis: egui_docking::SplitAxis::Vertical,
                 area,
                 limits: (min, max),

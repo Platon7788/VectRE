@@ -44,7 +44,7 @@ pub(super) fn body(ui: &mut Ui, fr: &DiagnosticsFrame<'_>, win: &mut Diagnostics
 
     let status_h = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
     let table_h = (ui.available_height() - status_h).max(0.0);
-    let table_id = egui::Id::new(("vect_diagnostics_table", fr.image_id));
+    let table_id = egui::Id::unique(("vect_diagnostics_table", fr.image_id));
     let cols = columns(loc);
     let mut cfg = crate::vtable::table_config();
     cfg.selection = egui_vtable::Selection::Multi;
@@ -170,7 +170,7 @@ fn context_menu(
     let mut exported = false;
     let multi = cx.group(row).is_some_and(|g| g.count() > 1);
     let shown = egui::Popup::new(
-        egui::Id::new(("vect_diagnostics_menu", row.group, row.line)),
+        egui::Id::unique(("vect_diagnostics_menu", row.group, row.line)),
         ui.ctx().clone(),
         egui::PopupAnchor::Position(pos),
         ui.layer_id(),

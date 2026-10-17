@@ -71,7 +71,7 @@ fn the_arrow_keys_move_a_focused_line_and_remember_it() {
         ("vect_column_split", egui::Key::ArrowRight, 1.0),
         ("vect_segments_split", egui::Key::ArrowDown, 2.0),
     ] {
-        ctx.memory_mut(|m| m.request_focus(egui::Id::new(id)));
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(id)));
         pointer_frame(&mut app, &ctx, t, vec![]);
         pointer_frame(&mut app, &ctx, t + 0.1, vec![key(k)]);
         pointer_frame(&mut app, &ctx, t + 0.2, vec![]);

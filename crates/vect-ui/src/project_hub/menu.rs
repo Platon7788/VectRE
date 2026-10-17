@@ -95,7 +95,7 @@ pub(super) fn context_menu(
     };
     let mut cmd: Option<MenuCmd> = None;
     let shown = egui::Popup::new(
-        egui::Id::new("vect_hub_menu"),
+        egui::Id::unique("vect_hub_menu"),
         ui.ctx().clone(),
         egui::PopupAnchor::Position(pos),
         ui.layer_id(),

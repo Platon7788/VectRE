@@ -219,11 +219,11 @@ fn f3_toggles_the_graph_except_over_the_profiler_window() {
     assert!(!app.graph_open);
     let _ = key_frame(&mut app, &ctx, egui::Key::F3);
     assert!(app.graph_open, "F3 opens the graph");
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("vect_profiler.hovered"), true));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("vect_profiler.hovered"), true));
     assert!(crate::profiling::pointer_over_window(&ctx));
     let _ = key_frame(&mut app, &ctx, egui::Key::F3);
     assert!(app.graph_open, "F3 over the profiler is the profiler's");
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("vect_profiler.hovered"), false));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("vect_profiler.hovered"), false));
     let _ = key_frame(&mut app, &ctx, egui::Key::F3);
     assert!(!app.graph_open, "away from it F3 is the graph's again");
 }

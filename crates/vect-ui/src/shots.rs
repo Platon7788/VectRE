@@ -12,8 +12,8 @@
 //! Общая стартовая точка всех сцен — проект из двух образов корпуса
 //! (`lua-x64-O2.exe` сохранён, `strings-x64-Od.exe` с несохранённым
 //! индексом функций), текущая — первая, в Функциях выбрана точка входа.
-//! Шрифты-замены системы (`spawn_fallback_fonts`) — те же, что у окна,
-//! загруженные до первой сцены. Чего здесь нет: масштаба экрана — кадр
+//! Шрифты системы — тот же провайдер, что у окна (`egui_host::fonts`),
+//! подключённый до первой сцены. Чего здесь нет: масштаба экрана — кадр
 //! всегда 1600 × 1000 при `pixels_per_point = 1`.
 
 mod dup;
@@ -188,10 +188,10 @@ impl Stage {
         vect_theme::install_fonts(&ctx);
         crate::theme::install(&ctx, &crate::theme::startup_tokens());
         egui_material_icons::initialize(&ctx);
-        // Шрифты-замены — тем же загрузчиком, что у окна, но дождавшись его:
-        // у окна они приходят через кадр-другой, снимку нужны сразу.
-        let fonts = vect_theme::spawn_fallback_fonts(&ctx).context("the fallback font thread")?;
-        let _ = fonts.join();
+        // Шрифты системы — тем же провайдером, что у окна: первый
+        // недостающий знак ждёт перечисления шрифтов ОС, снимок от этого
+        // только детерминированнее.
+        egui_host::fonts::install(&ctx);
 
         let project = work.join("shots.vectre");
         let (lua, strings, calls) = {
@@ -403,7 +403,7 @@ impl Stage {
                 };
                 let at = egui::pos2(r.left() + 200.0, r.center().y);
                 self.right_click(at);
-                self.popup_shown(egui::Id::new("vect_hex_menu"))?;
+                self.popup_shown(egui::Id::unique("vect_hex_menu"))?;
                 // Указатель — на «Копировать как»: подменю форматов открыто.
                 let inside = at + egui::vec2(30.0, 14.0);
                 self.pointer = Some(inside);
@@ -419,7 +419,7 @@ impl Stage {
                     bail!("the CFG entry block is not laid out");
                 };
                 self.right_click(at);
-                let id = egui::Id::new(("vect_graph_menu", crate::notice::Surface::Graph));
+                let id = egui::Id::unique(("vect_graph_menu", crate::notice::Surface::Graph));
                 self.popup_shown(id)?;
                 let inside = at + egui::vec2(30.0, 14.0);
                 self.pointer = Some(inside);
