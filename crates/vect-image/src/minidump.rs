@@ -368,7 +368,8 @@ pub(crate) fn open_path(
     cancel.check()?;
     let mut meta = meta_from_loader(&loader, cancel)?;
     meta.guessed_protection = guessed;
-    meta.headerless_modules = with_disk_images(&mut dump, &mut sections, &modules, &loader, cancel)?;
+    meta.headerless_modules =
+        with_disk_images(&mut dump, &mut sections, &modules, &loader, cancel)?;
     dump.loader = Some(loader);
     Ok((dump, sections, modules, meta))
 }
