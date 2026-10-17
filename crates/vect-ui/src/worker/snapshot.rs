@@ -20,8 +20,8 @@ use super::{Catalog, Opened};
 use crate::analysis::AnalysisPhase;
 use crate::line_build::{self, NameCtx, hex_bytes};
 use crate::view::{
-    CSpan, CfgBlock, ExportRow, FunctionSnapshot, ImportRow, ListingInsn, LocalTypeKind, SearchHit,
-    TypeRow, XrefRow, rva_of,
+    CSpan, CSymbol, CfgBlock, ExportRow, FunctionSnapshot, ImportRow, ListingInsn, LocalTypeKind,
+    SearchHit, TypeRow, XrefRow, rva_of,
 };
 
 pub(super) fn xrefs_of(
@@ -208,6 +208,13 @@ where
         .filter(|s| shown_body.is_none_or(|n| s.line <= n))
         .map(|s| CSpan { line: s.line, addrs: s.addrs.clone() })
         .collect();
+    let c_symbols = printed
+        .value
+        .symbols
+        .iter()
+        .filter(|s| shown_body.is_none_or(|n| s.line <= n))
+        .map(CSymbol::from)
+        .collect();
     report(AnalysisPhase::Xrefs, Some(0.96), format!("xrefs 0x{addr:X}"));
     let graph = call_graph(&slot.db, slot.img);
     let xrefs_from =
@@ -226,6 +233,7 @@ where
         c_header_lines,
         c_truncated,
         spans,
+        c_symbols,
         cfg,
         cfg_entry,
         cfg_conditional,

@@ -34,8 +34,8 @@ pub use rows::{
     TypeRow, XrefRow,
 };
 pub use snapshot::{
-    CSpan, CfgBlock, CfgEdge, CfgEdgeKind, CfgLayout, CfgNode, FunctionSnapshot, ListingInsn,
-    SuspiciousKind,
+    CSpan, CSymbol, CSymbolTarget, CfgBlock, CfgEdge, CfgEdgeKind, CfgLayout, CfgNode,
+    FunctionSnapshot, ListingInsn, SuspiciousKind,
 };
 
 /// Верхний предел light snapshot'ов в памяти (D2-B4, LRU 2026-09-23).

@@ -76,6 +76,29 @@ pub struct Span {
     pub expr: Option<ExprId>,
 }
 
+/// Имя символа с адресом в тексте C (C-SPAN): строка и колонки — как у
+/// [`Span`], ровно байты напечатанного имени.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SymbolSpan {
+    /// 1-based номер строки в [`Decompiled::text`].
+    pub line: u32,
+    /// 1-based колонка начала имени, байты UTF-8.
+    pub col_start: u32,
+    /// 1-based колонка конца имени (исключая), байты UTF-8.
+    pub col_end: u32,
+    /// Чьё это имя.
+    pub symbol: Symbol,
+}
+
+/// Символ, имя которого напечатано.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Symbol {
+    /// Функция по адресу входа: заголовок и прямые вызовы.
+    Function(u64),
+    /// Импорт по адресу его ячейки IAT: косвенный вызов через ячейку.
+    Import(u64),
+}
+
 /// Напечатанный C, спаны покрытия и диагностики печати.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decompiled {
@@ -83,6 +106,9 @@ pub struct Decompiled {
     pub text: String,
     /// Покрытие операторов и выражений верхнего уровня.
     pub spans: Vec<Span>,
+    /// Имена символов с адресом, по порядку печати. Локальные и параметры
+    /// сюда не входят: их имена в функции уникальны и адреса не несут.
+    pub symbols: Vec<SymbolSpan>,
     /// То, что печать не смогла сделать или сочла подозрительным.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -90,7 +116,12 @@ pub struct Decompiled {
 impl Decompiled {
     /// Пустой текст: ответ при отказе Low/SSA (спек §5.1: тотальность).
     pub fn empty() -> Self {
-        Decompiled { text: String::new(), spans: Vec::new(), diagnostics: Vec::new() }
+        Decompiled {
+            text: String::new(),
+            spans: Vec::new(),
+            symbols: Vec::new(),
+            diagnostics: Vec::new(),
+        }
     }
 }
 
@@ -284,7 +315,7 @@ fn emit_header(p: &mut Printer, high: &HighFunc, sig: &Signature, addr: u64) {
     p.write(&ret_ty);
     p.write(" ");
     let name = p.func_name(addr);
-    p.write(&name);
+    p.write_symbol(&name, Symbol::Function(addr));
     p.write("(");
     for (i, param) in sig.params.iter().enumerate() {
         if i > 0 {
@@ -585,14 +616,14 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                 match target {
                     CallTarget::Direct(a) => {
                         let name = p.func_name(*a);
-                        p.write(&name);
+                        p.write_symbol(&name, Symbol::Function(*a));
                     }
                     // Косвенный вызов (IAT, виртуальный, указатель на функцию)
                     // — обычный оператор листа (DEC-4): приведение целиком в
                     // скобках, иначе C вызвал бы само число и привёл результат.
                     CallTarget::Indirect(e) => {
-                        if let Some(name) = p.import_name(high, *e) {
-                            p.write(name);
+                        if let Some((slot, name)) = p.import_name(high, *e) {
+                            p.write_symbol(name, Symbol::Import(slot));
                         } else {
                             p.write("((void (*)())(");
                             emit_expr(p, high, *e);
@@ -761,6 +792,7 @@ fn var_c_name(v: &Var) -> String {
 struct Printer<'a> {
     text: String,
     spans: Vec<Span>,
+    symbols: Vec<SymbolSpan>,
     line: u32,
     col: u32,
     abi: Abi,

@@ -9,7 +9,9 @@
 //! - `done=true` и чтение без определения;
 //! - чтение без определения, которое не названо диагностикой
 //!   [`DiagnosticKind::UndefinedRead`] (инвариант печати);
-//! - строка C вне грамматики проверки (печать и проверка разошлись).
+//! - строка C вне грамматики проверки (печать и проверка разошлись);
+//! - спан имени символа (C-SPAN, `Decompiled::symbols`) покрывает не то имя,
+//!   которое напечатано: `sub_…` функции или имя импорта её ячейки IAT.
 //!
 //! Образы: весь корпус (`corpus/build/*.exe`) и, если задано,
 //! `VECTRE_HONESTY_IMAGES` — пути через `;` (образы владельца: reborn, lu4;
@@ -28,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use vect_db::queries::{Function, cfg, functions};
 use vect_db::{decompile, warm_closure};
-use vect_decomp::{CheckSkip, DiagnosticKind, undefined_reads};
+use vect_decomp::{CheckSkip, Decompiled, DiagnosticKind, Symbol, undefined_reads};
 
 #[derive(Default, Debug)]
 struct Tally {
@@ -50,6 +52,28 @@ struct Tally {
     /// Предел проверки или обрыв печати (должны быть partial).
     skipped: usize,
     reasons: BTreeMap<String, usize>,
+    /// Спанов имён символов.
+    symbols: usize,
+    /// Спан не над своим именем — провал.
+    bad_symbols: Vec<String>,
+}
+
+/// Спаны имён, текст которых — не имя их символа.
+fn bad_symbol_spans(d: &Decompiled, imports: &BTreeMap<u64, String>) -> Vec<String> {
+    let lines: Vec<&str> = d.text.lines().collect();
+    d.symbols
+        .iter()
+        .filter_map(|s| {
+            let want = match s.symbol {
+                Symbol::Function(a) => format!("sub_{a:X}"),
+                Symbol::Import(slot) => imports.get(&slot).cloned().unwrap_or_default(),
+            };
+            let got = lines
+                .get((s.line as usize).wrapping_sub(1))
+                .and_then(|l| l.get(s.col_start as usize - 1..s.col_end as usize - 1));
+            (got != Some(want.as_str())).then(|| format!("{s:?}: {got:?} != {want:?}"))
+        })
+        .collect()
 }
 
 fn images() -> Vec<PathBuf> {
@@ -77,6 +101,7 @@ fn run(path: &Path, out_dir: Option<&Path>) -> Tally {
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
     let mut t = Tally::default();
+    let imports = vect_db::import_slot_names(&db, img);
     let mut rows = String::new();
     let text_dir = std::env::var_os("VECTRE_HONESTY_TEXT").map(PathBuf::from);
     let mut texts = String::new();
@@ -102,6 +127,10 @@ fn run(path: &Path, out_dir: Option<&Path>) -> Tally {
             continue;
         }
         t.with_c += 1;
+        t.symbols += p.value.symbols.len();
+        for bad in bad_symbol_spans(&p.value, imports) {
+            t.bad_symbols.push(format!("{stem} {addr:#x}: {bad}"));
+        }
         let reads = match undefined_reads(&p.value.text) {
             Ok(r) => r,
             Err(CheckSkip::Unparsed { line, text }) => {
@@ -204,6 +233,8 @@ fn printed_c_reads_only_defined_values() {
         total.skipped += t.skipped;
         total.undiagnosed.extend(t.undiagnosed.iter().cloned());
         total.unparsed.extend(t.unparsed.iter().cloned());
+        total.symbols += t.symbols;
+        total.bad_symbols.extend(t.bad_symbols.iter().cloned());
         for (k, v) in &t.reasons {
             *total.reasons.entry(k.clone()).or_default() += v;
         }
@@ -221,6 +252,12 @@ fn printed_c_reads_only_defined_values() {
         total.pairs,
         total.skipped
     );
+    let _ = writeln!(
+        report,
+        "спанов имён символов: {}, не над своим именем: {}",
+        total.symbols,
+        total.bad_symbols.len()
+    );
     let _ = writeln!(report, "причины (имя в диагностике, первые 8 на функцию):");
     for (k, v) in &total.reasons {
         let _ = writeln!(report, "  {v:>6}  {k}");
@@ -228,6 +265,13 @@ fn printed_c_reads_only_defined_values() {
     println!("{report}");
     let show = |v: &[String]| v.iter().take(40).cloned().collect::<Vec<_>>().join("\n");
     assert!(total.unparsed.is_empty(), "C вне грамматики проверки:\n{}", show(&total.unparsed));
+    assert!(total.symbols > 0, "ни одного спана имени символа");
+    assert!(
+        total.bad_symbols.is_empty(),
+        "спан имени не над своим именем ({}):\n{}",
+        total.bad_symbols.len(),
+        show(&total.bad_symbols)
+    );
     assert!(
         total.done_undefined.is_empty(),
         "done=true с чтением без определения ({}):\n{}",

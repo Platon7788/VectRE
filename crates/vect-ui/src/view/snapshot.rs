@@ -25,6 +25,36 @@ pub struct CSpan {
     pub addrs: Vec<u64>,
 }
 
+/// C-SPAN: имя символа в строке C из `Decompiled.symbols` — строка как у
+/// [`CSpan`], колонки 1-based в байтах, `[col_start, col_end)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CSymbol {
+    pub line: u32,
+    pub col_start: u32,
+    pub col_end: u32,
+    pub target: CSymbolTarget,
+}
+
+impl From<&vect_decomp::SymbolSpan> for CSymbol {
+    fn from(s: &vect_decomp::SymbolSpan) -> Self {
+        let target = match s.symbol {
+            vect_decomp::Symbol::Function(a) => CSymbolTarget::Function(a),
+            vect_decomp::Symbol::Import(a) => CSymbolTarget::Import(a),
+        };
+        Self { line: s.line, col_start: s.col_start, col_end: s.col_end, target }
+    }
+}
+
+/// Чьё имя напечатано.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CSymbolTarget {
+    /// Функция по адресу входа — ссылка.
+    Function(u64),
+    /// Импорт по ячейке IAT: токен импорта, переход — кликом по строке к
+    /// экспорту модуля, как прежде.
+    Import(u64),
+}
+
 /// Блок CFG из запроса `cfg`: `[start, end)` и преемники по id арены.
 /// Для CondJump `succs[0]` — взятая ветвь, `succs[1]` — проваливание.
 /// Два преемника таблицы переходов не означают CondJump.
@@ -99,6 +129,8 @@ pub struct FunctionSnapshot {
     /// Сколько ведущих строк в `c` не входят в `Decompiled.text` (заголовок CLI).
     pub c_header_lines: u32,
     pub spans: Vec<CSpan>,
+    /// C-SPAN: имена символов с адресом, по строкам и колонкам печати.
+    pub c_symbols: Vec<CSymbol>,
     /// RV-H H7: печать C обрезана пределом [`crate::c_view::C_PRINT_MAX_BYTES`]
     /// (сколько строк показано и было); `None` — целиком.
     pub c_truncated: Option<crate::c_view::CTruncated>,

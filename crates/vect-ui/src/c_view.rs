@@ -9,9 +9,10 @@
 //!
 //! Модель ([`CModel`]) считается раз на снимок функции (ключ — образ, RVA,
 //! номер снимка [`FunctionSnapshot::seq`]): начала строк тела, адрес
-//! каждой строки (меньший из её спанов B4), обратная карта адрес → строка
-//! и имена вызываемых. Строка токенизируется в `build_line` — память
-//! модели — 12 байт на строку, не на символ.
+//! каждой строки (меньший из её спанов B4), обратная карта адрес → строка,
+//! имена символов по спанам печати (C-SPAN, [`spans`]) и имена вызываемых —
+//! запасной путь для имён без спана. Строка токенизируется в `build_line` —
+//! память модели — 13 байт на строку и 16 на имя, не на символ.
 //!
 //! Что панель делает (чек-лист H7): цвет токенов (ключевые слова, типы,
 //! числа, строки, комментарии, препроцессор, импорты `mod!name`); имена
@@ -34,8 +35,9 @@ use egui_listing::{
 
 use crate::i18n::Locale;
 use crate::listing_source::{DataNames, XrefCache};
-use crate::view::{FunctionSnapshot, ViewState};
+use crate::view::{CSymbolTarget, FunctionSnapshot, ViewState};
 
+mod spans;
 mod tokens;
 
 pub(crate) use tokens::{CTok, tokenize};
@@ -107,8 +109,11 @@ pub(crate) struct CModel {
     line_addr: Vec<u64>,
     /// `(адрес, строка)` по возрастанию — адрес → строка C.
     by_addr: Vec<(u64, u32)>,
-    /// Имена вызываемых (перекрёстки снимка) → адрес, по имени.
+    /// Имена вызываемых (перекрёстки снимка) → адрес, по имени: запасной
+    /// путь для имён без спана.
     names: Vec<(Box<str>, u64)>,
+    /// C-SPAN: имена символов по спанам печати.
+    symbols: spans::Symbols,
     /// `done = false` печати: разбор кончился раньше функции.
     pub partial: bool,
     pub truncated: Option<CTruncated>,
@@ -177,6 +182,7 @@ impl CModel {
         }
         names.sort_unstable();
         names.dedup_by(|a, b| a.0 == b.0);
+        let symbols = spans::Symbols::new(&snap.c_symbols, starts.len());
         Self {
             key: Some(key),
             body_start,
@@ -185,6 +191,7 @@ impl CModel {
             line_addr,
             by_addr,
             names,
+            symbols,
             partial: banner.ends_with("(partial)"),
             truncated: snap.c_truncated,
         }
@@ -236,6 +243,20 @@ impl CModel {
             + self.line_addr.capacity() * 8
             + self.by_addr.capacity() * size_of::<(u64, u32)>()
             + self.names.iter().map(|(n, _)| n.len() + size_of::<(Box<str>, u64)>()).sum::<usize>()
+            + self.symbols.heap_bytes()
+    }
+
+    /// Ссылок, построенных сопоставлением имени в тексте (имя без спана
+    /// печати), в построенных строках.
+    #[must_use]
+    pub(crate) fn fallback_refs(&self) -> usize {
+        self.symbols.fallback_refs()
+    }
+
+    /// Имён символов со спаном печати.
+    #[must_use]
+    pub(crate) fn symbol_spans(&self) -> usize {
+        self.symbols.len()
     }
 
     fn name_addr(&self, name: &str) -> Option<u64> {
@@ -334,8 +355,14 @@ impl ListingSource for CSource<'_> {
         }
         let mut toks = Vec::with_capacity(16);
         tokenize(text, in_block, &mut toks);
-        // Конец имени вызываемого, взятого целиком (LST-1): токены внутри
-        // него уже напечатаны.
+        // Имена строки по спанам печати (C-SPAN): ссылка — по позиции,
+        // которую дала печать.
+        let symbols = self.model.symbols.on_line(index);
+        let mut next = 0usize;
+        // Ссылок, построенных сопоставлением текста (имя без спана).
+        let mut fallback = 0usize;
+        // Конец имени, взятого целиком (спан или LST-1): токены внутри него
+        // уже напечатаны.
         let mut taken = 0usize;
         for &(s, e, kind) in &toks {
             if s < taken {
@@ -345,12 +372,34 @@ impl ListingSource for CSource<'_> {
                 }
                 continue;
             }
+            while symbols.get(next).is_some_and(|y| (y.start as usize) < s) {
+                next += 1;
+            }
+            if let Some(y) = symbols.get(next).filter(|y| y.start as usize == s)
+                && let Some(t) = text.get(s..y.end as usize)
+            {
+                match y.target {
+                    CSymbolTarget::Function(a) => {
+                        out.symbol_ref(t, SymbolId(a), Some(a));
+                    }
+                    CSymbolTarget::Import(_) => {
+                        out.token(
+                            Token::new(t, TokenClass::Label)
+                                .with_highlight_key(Some(highlight_key_of(t))),
+                        );
+                    }
+                }
+                taken = y.end as usize;
+                next += 1;
+                continue;
+            }
             let t = &text[s..e];
             if kind == CTok::Ident
                 && let Some((len, a)) = self.model.longest_name_at(&text[s..], e - s)
             {
                 out.symbol_ref(&text[s..s + len], SymbolId(a), Some(a));
                 taken = s + len;
+                fallback += 1;
                 continue;
             }
             match kind {
@@ -384,6 +433,7 @@ impl ListingSource for CSource<'_> {
                 CTok::Ident => match self.symbol_addr(t) {
                     Some(a) => {
                         out.symbol_ref(t, SymbolId(a), Some(a));
+                        fallback += 1;
                     }
                     None => {
                         out.token(
@@ -394,6 +444,7 @@ impl ListingSource for CSource<'_> {
                 },
             }
         }
+        self.model.symbols.note_fallback(index, fallback);
         crate::listing_source::restrict_rename_tokens(out.line_mut(), self.functions);
     }
 
@@ -627,6 +678,14 @@ pub(crate) fn show(
             snap.xrefs_to.iter().chain(&snap.xrefs_from).filter_map(|x| {
                 f.view.row_at_addr(f.image_id, x.addr).map(|r| (c_name(r), x.addr))
             });
+        if pane.model.fallback_refs() > 0 {
+            tracing::debug!(
+                key = ?pane.model.key,
+                by_name = pane.model.fallback_refs(),
+                by_span = pane.model.symbol_spans(),
+                "C: references built by name match, not by print span"
+            );
+        }
         pane.model = CModel::new(key, snap, addr, &name).with_names(callees);
         // Новый снимок: строку C под курсор листинга подводим заново.
         pane.synced = None;
@@ -708,3 +767,6 @@ mod tests;
 
 #[cfg(test)]
 mod source_tests;
+
+#[cfg(test)]
+mod span_tests;

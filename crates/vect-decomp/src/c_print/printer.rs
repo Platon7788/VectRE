@@ -27,6 +27,7 @@ impl<'a> Printer<'a> {
         Printer {
             text: String::new(),
             spans: Vec::new(),
+            symbols: Vec::new(),
             line: 1,
             col: 1,
             abi,
@@ -68,8 +69,9 @@ impl<'a> Printer<'a> {
     /// Имя импорта, если цель косвенного вызова — чтение указательной
     /// ширины по константному адресу ячейки IAT: прямо (`call [slot]`,
     /// свёрнутое в выражение) или через переменную с единственным
-    /// определением (`v = *(slot); call v`). Иначе `None`.
-    pub(super) fn import_name(&self, high: &HighFunc, target: ExprId) -> Option<&'a str> {
+    /// определением (`v = *(slot); call v`). Ответ — адрес ячейки и имя;
+    /// иначе `None`.
+    pub(super) fn import_name(&self, high: &HighFunc, target: ExprId) -> Option<(u64, &'a str)> {
         let imports = self.imports?;
         let ptr = self.abi.ptr;
         let mut e = target;
@@ -81,7 +83,17 @@ impl<'a> Printer<'a> {
             return None;
         }
         let ExprKind::Const { value, .. } = high.expr(*addr) else { return None };
-        imports.get(value).map(String::as_str)
+        imports.get(value).map(|name| (*value, name.as_str()))
+    }
+
+    /// Имя символа и его спан ([`SymbolSpan`]); обрыв по пределу спана не
+    /// оставляет.
+    pub(super) fn write_symbol(&mut self, name: &str, symbol: Symbol) {
+        let (line, col_start) = (self.line, self.col);
+        self.write(name);
+        if !self.truncated && !name.is_empty() {
+            self.symbols.push(SymbolSpan { line, col_start, col_end: self.col, symbol });
+        }
     }
 
     pub(super) fn write(&mut self, s: &str) {
@@ -142,6 +154,11 @@ impl<'a> Printer<'a> {
                 message: format!("печать C: текст больше {cap} байт — оборван"),
             });
         }
-        Decompiled { text: self.text, spans: self.spans, diagnostics: self.diagnostics }
+        Decompiled {
+            text: self.text,
+            spans: self.spans,
+            symbols: self.symbols,
+            diagnostics: self.diagnostics,
+        }
     }
 }

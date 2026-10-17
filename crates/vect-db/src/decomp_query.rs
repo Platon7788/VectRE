@@ -610,7 +610,12 @@ pub fn decompile_with_names<'db>(
     let mut p = Partial {
         done: emitted.diagnostics.is_empty(),
         diagnostics: emitted.diagnostics,
-        value: Decompiled { text: emitted.text, spans: emitted.spans, diagnostics: Vec::new() },
+        value: Decompiled {
+            text: emitted.text,
+            spans: emitted.spans,
+            symbols: emitted.symbols,
+            diagnostics: Vec::new(),
+        },
     };
     inherit(&mut p, st);
     inherit(&mut p, sig);
