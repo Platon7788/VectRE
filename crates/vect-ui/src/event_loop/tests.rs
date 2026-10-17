@@ -1,32 +1,33 @@
+use std::time::Instant;
+
 use super::util::{
-    backend_slug, compute_default_main_size, ground_clear_color, merge_pass_action,
-    next_paint_deadline, run_frame, to_winit_resize,
+    ground_clear_color, main_window_size, merge_pass_action, run_frame, to_host_resize,
 };
 use super::*;
-use crate::app::ExitDecision;
+use crate::app::{App, ExitDecision};
 use crate::chrome;
 use crate::chrome::ChromeAction;
 
 #[test]
-fn compute_default_main_size_returns_configured_on_a_huge_monitor() {
-    let (w, h) = compute_default_main_size(Some((3840.0, 2160.0)));
-    assert_eq!(w, MAIN_DEFAULT_WIDTH);
-    assert_eq!(h, MAIN_DEFAULT_HEIGHT);
+fn the_main_window_is_the_default_on_a_big_monitor_and_fits_a_small_one() {
+    let big = main_window_size(Some(egui::vec2(3840.0, 2160.0)));
+    assert_eq!(big, egui::vec2(MAIN_DEFAULT_WIDTH, MAIN_DEFAULT_HEIGHT));
+    assert_eq!(main_window_size(None), big, "unknown monitor — the default");
+    // Ноутбук 1280×720: по высоте меньше умолчания с полем — но не ниже
+    // минимума окна.
+    let small = main_window_size(Some(egui::vec2(1280.0, 720.0)));
+    assert_eq!(small, egui::vec2(MAIN_DEFAULT_WIDTH, MAIN_MIN_HEIGHT));
+    let mid = main_window_size(Some(egui::vec2(1366.0, 820.0)));
+    assert_eq!(mid, egui::vec2(MAIN_DEFAULT_WIDTH, 820.0 - SCREEN_MARGIN));
 }
 
 #[test]
-fn deadline_parks_when_egui_is_idle() {
-    let t = Instant::now();
-    assert_eq!(next_paint_deadline(Duration::MAX, MIN_FRAME_INTERVAL, t, t), None);
-}
-
-#[test]
-fn resize_dir_maps_onto_winit_without_a_window() {
+fn resize_dir_maps_onto_the_host_without_a_window() {
     use chrome::ResizeDir;
-    use winit::window::ResizeDirection as W;
-    assert_eq!(to_winit_resize(ResizeDir::North), W::North);
-    assert_eq!(to_winit_resize(ResizeDir::SouthEast), W::SouthEast);
-    assert_eq!(to_winit_resize(ResizeDir::West), W::West);
+    use egui_host::ResizeDir as H;
+    assert_eq!(to_host_resize(ResizeDir::North), H::North);
+    assert_eq!(to_host_resize(ResizeDir::SouthEast), H::SouthEast);
+    assert_eq!(to_host_resize(ResizeDir::West), H::West);
 }
 
 #[test]
@@ -39,13 +40,6 @@ fn ground_clear_is_opaque_nxt_dark() {
     assert_eq!(c.a, 1.0);
     let expected_r = f64::from(vect_theme::NXT_DARK.ground.0) / 255.0;
     assert!((c.r - expected_r).abs() < 1e-9);
-}
-
-#[test]
-fn backend_slug_covers_dx12_without_a_window() {
-    assert_eq!(backend_slug(wgpu::Backend::Dx12), "dx12");
-    assert_eq!(backend_slug(wgpu::Backend::Vulkan), "vk");
-    assert_eq!(backend_slug(wgpu::Backend::Noop), "noop");
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Custom titlebar. Renders as a `Panel::top` inside the egui pass and
-//! reports what it wants the window to do via [`ChromeAction`] — the event
-//! loop is the only place allowed to touch `winit::Window`.
+//! reports what it wants the window to do via [`ChromeAction`] — the window
+//! (`event_loop`) turns it into an `egui_host::Frame` command.
 //!
 //! The system buttons are hand-drawn vector glyphs (not font glyphs), in the
 //! style of the E-NxT chrome: a clean cross / square / bar in a `[-r, +r]`
@@ -32,8 +32,8 @@ const HOVER_ZOOM: f32 = 1.20;
 const HOVER_FADE: f32 = 0.08;
 
 /// What the titlebar wants the shell to do this frame. The titlebar itself
-/// never calls `winit::Window` — the event loop translates each action into
-/// a `Window` method after the egui pass has ended.
+/// never touches the OS window — the window translates each action into an
+/// `egui_host::Frame` command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChromeAction {
     Minimize,
@@ -42,12 +42,11 @@ pub enum ChromeAction {
     /// Exit-confirm (`crate::confirm::ConfirmKind::ExitApp`) was accepted.
     /// Distinct from `Close`, which posts `WM_CLOSE` and re-opens confirm.
     ConfirmedExit,
-    /// The empty portion of the titlebar was pressed — the shell should
-    /// call `Window::drag_window()` to hand the drag over to the OS.
+    /// The empty portion of the titlebar was pressed — the drag goes over to
+    /// the OS (`Frame::begin_drag`).
     BeginDrag,
-    /// A window border was pressed — the shell should call
-    /// `Window::drag_resize_window()` in this direction to hand the resize
-    /// drag over to the OS.
+    /// A window border was pressed — the resize drag in this direction goes
+    /// over to the OS (`Frame::begin_resize`).
     BeginResize(super::resize::ResizeDir),
 }
 

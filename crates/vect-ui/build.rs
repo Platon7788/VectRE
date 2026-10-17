@@ -10,6 +10,15 @@ fn main() {
     println!("cargo:rerun-if-changed={}", ico.display());
     println!("cargo:rerun-if-changed={}", manifest.display());
 
+    // HOST-1: стек главного потока — 8 МиБ, а не 1 МиБ Windows по умолчанию.
+    // На нём живут цикл `egui-host` и весь кадр UI; отладочная сборка с
+    // хостом переполняла 1 МиБ на первом кадре с открытым образом (2 МиБ —
+    // уже хватало). Резерв адресов, не выделенная память: страницы
+    // занимаются по мере роста. Только для бинаря окна (MSVC `/STACK`).
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bin=vect-ui=/STACK:8388608");
+    }
+
     #[cfg(target_os = "windows")]
     {
         let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());

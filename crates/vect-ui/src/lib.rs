@@ -3,7 +3,7 @@
 //! salsa не на UI-потоке: запросы идут в [`worker`], вид держит снимок.
 //! Overlay ищется по RVA (`addr - image_base`). Не eframe.
 //!
-//! `unsafe` only in `chrome/win32.rs` (DWM FFI), `event_loop/util.rs` `WM_CLOSE`,
+//! `unsafe` only in `chrome/win32.rs` (message box FFI),
 //! `panic_hook` (`set_var` for `RUST_BACKTRACE` at process start) and
 //! `single_instance/win32.rs` (mutex / named pipe FFI, MG-7).
 //! Not `WM_NCHITTEST`.
@@ -28,7 +28,6 @@ mod diagnostics_window;
 mod dialogs;
 mod event_loop;
 mod export;
-mod gpu;
 mod graph;
 #[cfg(any(test, feature = "test-harness"))]
 pub mod harness;
@@ -70,7 +69,6 @@ mod strings_window;
 mod theme;
 mod toast;
 mod tools;
-mod tray;
 pub mod view;
 mod vtable;
 mod watcher;

@@ -1,91 +1,58 @@
-//! Активный хост окна: создание поверхности, события окна, трей, скрытый режим, расписание и отрисовка кадра.
+//! `App` под `egui_host::HostApp`: кадр, фон свёрнутого окна, закрытие,
+//! пересылки второго запуска, профайлер, рост сплэша до главного окна и
+//! внимание агента.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::{Context, Result};
-use egui::ViewportId;
-use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
-use winit::event::{ElementState, KeyEvent, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{UserAttentionType, WindowAttributes};
+use egui_host::{CloseDecision, CreationContext, Frame, HostApp, WindowCtl};
 
-#[cfg(windows)]
-use super::util::close_self_win32;
-use super::util::{
-    apply_chrome_action, backend_slug, center_window, compute_default_main_size,
-    ground_clear_color, next_paint_deadline, run_frame,
-};
-use super::{
-    ActiveHost, HIDDEN_TICK, MAIN_MIN_HEIGHT, MAIN_MIN_WIDTH, MIN_FRAME_INTERVAL, SPLASH_HEIGHT,
-    SPLASH_WIDTH, SURFACE_RETRY, UNFOCUSED_MIN_INTERVAL, UserEvent, VECTRE_ICO,
-};
+use super::util::{apply_chrome_action, main_window_size};
+use super::{ANALYSIS_PULSE, HIDDEN_TICK, HostMsg, MAIN_MIN_HEIGHT, MAIN_MIN_WIDTH};
 use crate::app::{App, ExitDecision};
-use crate::chrome::{self, ChromeAction};
-use crate::gpu::GpuState;
+use crate::i18n::{Key, Locale};
 use crate::logs;
 use crate::profiling::Profiling;
-use crate::tray::{self, Tray, TrayAction};
+use crate::single_instance::Listener;
 
-impl ActiveHost {
+pub(super) struct VectreApp {
+    app: App,
+    /// Профайлер процесса и его окно (F11).
+    profiling: Profiling,
+    /// MG-7: замок единственного экземпляра и его канал; закрывается первым
+    /// делом при выходе — следующий запуск становится GUI, а не отдаёт пути
+    /// уходящему.
+    instance: Option<Listener>,
+    /// Пробуждение цикла: тики логики свёрнутого окна (`wake_after`).
+    waker: egui_host::Waker,
+    /// Язык, которым подписан трей: меню трея следует за Настройками.
+    tray_locale: Option<Locale>,
+}
+
+impl VectreApp {
     pub(super) fn new(
-        event_loop: &ActiveEventLoop,
+        cc: &CreationContext<'_, HostMsg>,
         paths: Vec<std::path::PathBuf>,
-        proxy: &EventLoopProxy<UserEvent>,
         mut profiling: Profiling,
-    ) -> Result<Self> {
-        let attrs = WindowAttributes::default()
-            .with_title("VectRE")
-            .with_window_icon(tray::load_window_icon(VECTRE_ICO))
-            .with_inner_size(winit::dpi::LogicalSize::new(SPLASH_WIDTH, SPLASH_HEIGHT))
-            .with_decorations(false)
-            .with_transparent(false)
-            .with_visible(false)
-            .with_resizable(true);
-        let window = Arc::new(event_loop.create_window(attrs).context("create_window")?);
-        #[cfg(windows)]
-        chrome::win32::apply(&window);
-        center_window(&window, SPLASH_WIDTH, SPLASH_HEIGHT);
-        let gpu = GpuState::new(Arc::clone(&window))?;
-        window.set_visible(true);
-
-        let egui_ctx = egui::Context::default();
+        instance: Option<Listener>,
+    ) -> Self {
+        let ctx = cc.egui_ctx;
         // Noto first (multilingual UI), then theme, then Material icons as a
         // lowest-priority proportional fallback for nav / console glyphs.
-        vect_theme::install_fonts(&egui_ctx);
-        crate::theme::install(&egui_ctx, &crate::theme::startup_tokens());
-        egui_material_icons::initialize(&egui_ctx);
-        {
-            let proxy = proxy.clone();
-            egui_ctx.set_request_repaint_callback(move |info| {
-                let _ = proxy.send_event(UserEvent::Repaint(info.delay));
-            });
-        }
+        vect_theme::install_fonts(ctx);
+        crate::theme::install(ctx, &crate::theme::startup_tokens());
+        egui_material_icons::initialize(ctx);
         // Системные fallback-шрифты (symbols, emoji, CJK, …; десятки МБ) — в
-        // фоне, после иконок и после колбэка перерисовки: готовые шрифты
-        // будят цикл (THM-2). На старте — только встроенные, ноль чтений с
-        // диска. Не запустился поток — fallback'ов просто не будет.
-        if let Err(e) = vect_theme::spawn_fallback_fonts(&egui_ctx) {
+        // фоне: готовые шрифты будят цикл (THM-2). На старте — только
+        // встроенные, ноль чтений с диска. Не запустился поток — fallback'ов
+        // просто не будет.
+        if let Err(e) = vect_theme::spawn_fallback_fonts(ctx) {
             tracing::warn!("system font fallback thread: {e}");
         }
-
-        let egui_state = egui_winit::State::new(
-            egui_ctx.clone(),
-            ViewportId::ROOT,
-            &*window,
-            Some(window.scale_factor() as f32),
-            None,
-            Some(gpu.device.limits().max_texture_dimension_2d as usize),
-        );
-        let renderer = Renderer::new(&gpu.device, gpu.format, RendererOptions::default());
-        // Worker Msg must wake a parked Wait; try_recv inside ui() is not enough.
+        // Ответ пула будит цикл; разбор — в кадре или в `background`.
         let mut app = App::new({
-            let proxy = proxy.clone();
-            move || {
-                let _ = proxy.send_event(UserEvent::Repaint(Duration::ZERO));
-            }
+            let waker = cc.waker.clone();
+            move || waker.wake()
         });
         // MEM-1b: сторож памяти и Job Object — только у окна GUI.
         app.install_memory_governor();
@@ -93,400 +60,124 @@ impl ActiveHost {
         // приложения пользователя (только у окна, не у харнесса).
         app.announce_gui();
         app.open_paths(paths);
-
         // Подпись источника записи в окне профайлера: версия, процесс, GPU.
-        {
-            let info = gpu.adapter.get_info();
-            profiling.set_host(backend_slug(info.backend), &info.name);
-        }
-
+        profiling.set_host(cc.gpu.backend, &cc.gpu.adapter);
         if let Some(ring) = logs::global_ring() {
-            let proxy = proxy.clone();
-            ring.set_waker(move || {
-                let _ = proxy.send_event(UserEvent::Repaint(Duration::from_millis(100)));
-            });
+            let waker = cc.waker.clone();
+            ring.set_waker(move || waker.wake_after(Duration::from_millis(100)));
         }
-        let mut tray = Tray::new(VECTRE_ICO, "VectRE", {
-            let proxy = proxy.clone();
-            move || {
-                let _ = proxy.send_event(UserEvent::Repaint(Duration::ZERO));
-            }
-        });
-        tray.show();
-
-        Ok(Self {
-            window,
-            gpu,
-            egui_ctx,
-            egui_state,
-            renderer,
-            app,
-            profiling,
-            tray,
-            focused: true,
-            redraw_at: Some(Instant::now()),
-            last_paint: Instant::now() - MIN_FRAME_INTERVAL,
-            ui_poisoned: false,
-            occluded: false,
-        })
-    }
-
-    pub(super) fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
-        if matches!(&event, WindowEvent::Resized(_)) {
-            self.app.set_is_maximized(self.window.is_maximized());
-        }
-        let response = self.egui_state.on_window_event(&self.window, &event);
-        match &event {
-            WindowEvent::CloseRequested => self.on_exit_request(event_loop),
-            WindowEvent::Resized(size) => {
-                if size.width > 0 && size.height > 0 {
-                    self.occluded = false;
-                }
-                self.gpu.resize(size.width, size.height);
-                if let Err(e) = self.paint(event_loop) {
-                    tracing::error!("paint on resize failed: {e:#}");
-                }
-            }
-            WindowEvent::RedrawRequested => {
-                if let Err(e) = self.paint(event_loop) {
-                    tracing::error!("paint failed: {e:#}");
-                }
-            }
-            WindowEvent::Occluded(occluded) => {
-                self.occluded = *occluded;
-                if !*occluded {
-                    self.request_paint();
-                }
-            }
-            WindowEvent::Focused(focused) => {
-                self.focused = *focused;
-                self.request_paint();
-            }
-            WindowEvent::KeyboardInput {
-                event:
-                    KeyEvent {
-                        physical_key: PhysicalKey::Code(code),
-                        state: ElementState::Pressed,
-                        repeat: false,
-                        ..
-                    },
-                ..
-            } => {
-                // PROF-1: F11 — единственный вход в показатели программы
-                // (окно egui-prof); прежний HUD на F12 удалён.
-                if *code == KeyCode::F11 {
-                    self.profiling.toggle();
-                }
-                if response.repaint || *code == KeyCode::F11 {
-                    self.request_paint();
-                }
-            }
-            _ => {
-                if response.repaint {
-                    self.request_paint();
-                }
-            }
-        }
-    }
-
-    pub(super) fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.poll_tray(event_loop);
-        let now = Instant::now();
-        let wake = if let Some(t) = self.redraw_at {
-            if now >= t {
-                self.redraw_at = None;
-                if self.is_hidden() {
-                    // Невидимое окно кадров не получает — логика тикает сама.
-                    self.tick_hidden();
-                } else {
-                    self.window.request_redraw();
-                }
-                self.redraw_at
-            } else {
-                Some(t)
-            }
-        } else {
-            None
-        };
-        event_loop.set_control_flow(match wake {
-            Some(t) => ControlFlow::WaitUntil(t),
-            None => ControlFlow::Wait,
-        });
-    }
-
-    /// UI-C-20: события трея будят цикл сами (обработчик `tray-icon`) —
-    /// здесь только разбор накопленного, без таймера опроса.
-    fn poll_tray(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(action) = self.tray.poll() else {
-            return;
-        };
-        match action {
-            TrayAction::Restore => self.restore_window(),
-            TrayAction::Quit => {
-                self.window.set_visible(true);
-                self.on_exit_request(event_loop);
-            }
-        }
-    }
-
-    /// Окно из трея или свёрнутого — вперёд (трей «Развернуть», MG-7).
-    fn restore_window(&mut self) {
-        self.window.set_minimized(false);
-        self.window.set_visible(true);
-        self.window.focus_window();
-        self.request_paint();
-    }
-
-    /// MG-7: пути второго запуска — тем же путём, что аргументы старта и
-    /// «Файл → Открыть» (те же пробы, отказы, тосты); окно — вперёд.
-    /// Право на передний план дал второй (`AllowSetForegroundWindow`).
-    pub(super) fn open_forwarded(&mut self, paths: Vec<std::path::PathBuf>) {
-        self.app.open_paths(paths);
-        self.restore_window();
-    }
-
-    /// Close button, Alt+F4, tray Quit. UI-C-3: after a panic in
-    /// `App::ui` no frame is drawn any more, so the exit confirmation would
-    /// never appear and the window could not be closed — a poisoned UI
-    /// exits at once (`exiting` still saves what it can).
-    fn on_exit_request(&mut self, event_loop: &ActiveEventLoop) {
-        if self.ui_poisoned {
-            tracing::warn!("exit requested after a UI panic — closing without confirmation");
-            event_loop.exit();
-            return;
-        }
-        match self.app.request_exit() {
-            ExitDecision::Immediate => event_loop.exit(),
-            ExitDecision::PendingConfirmation => self.request_paint(),
-        }
-    }
-
-    /// Окно не показывает кадров: закрыто другими, свёрнуто, нулевого размера.
-    fn is_hidden(&self) -> bool {
-        let size = self.window.inner_size();
-        self.occluded
-            || size.width == 0
-            || size.height == 0
-            || self.window.is_minimized() == Some(true)
-    }
-
-    /// UI-C-6: тик логики без отрисовки — ответы воркера разбираются и
-    /// автоанализ подаёт задания, пока окно свёрнуто; следующий тик — не
-    /// раньше [`HIDDEN_TICK`], и только если App ещё занят.
-    fn tick_hidden(&mut self) {
-        if self.ui_poisoned {
-            return;
-        }
-        if catch_unwind(AssertUnwindSafe(|| self.app.tick_background())).is_err() {
-            self.ui_poisoned = true;
-            tracing::error!("App background tick panicked; further paints skipped");
-            return;
-        }
-        self.attend_agent();
-        if self.app.wants_animation() {
-            let at = Instant::now() + HIDDEN_TICK;
-            self.redraw_at = Some(self.redraw_at.map_or(at, |e| e.min(at)));
-        }
+        Self { app, profiling, instance, waker: cc.waker.clone(), tray_locale: None }
     }
 
     /// MG-5 `gui_focus`: агент просит внимания пользователя. Окно не
     /// выводится вперёд (фокус у пользователя не отнимается): не в фокусе
-    /// или свёрнуто — кнопка мигает в панели задач, пока окно не активируют
-    /// (`Informational`); в фокусе — нечего звать. Окно, спрятанное в трей,
-    /// кнопки не имеет — тогда не мигает ничего.
-    fn attend_agent(&mut self) {
-        if !self.app.take_attention_request() {
-            return;
-        }
-        if !self.focused || self.window.is_minimized() == Some(true) {
-            self.window.request_user_attention(Some(UserAttentionType::Informational));
+    /// или свёрнуто — кнопка мигает в панели задач, пока окно не
+    /// активируют; в фокусе — нечего звать. Окно в трее кнопки не имеет —
+    /// тогда не мигает ничего.
+    fn attend_agent(&mut self, win: &mut WindowCtl) {
+        if self.app.take_attention_request() && !win.focused() {
+            win.request_attention();
         }
     }
 
-    pub(super) fn on_repaint_request(&mut self, delay: Duration) {
-        let delay = if self.is_hidden() { delay.max(HIDDEN_TICK) } else { delay };
-        if let Some(at) =
-            next_paint_deadline(delay, self.frame_floor(), Instant::now(), self.last_paint)
-        {
-            self.redraw_at = Some(self.redraw_at.map_or(at, |e| e.min(at)));
-        }
-    }
-
-    fn frame_floor(&self) -> Duration {
-        if self.focused { MIN_FRAME_INTERVAL } else { UNFOCUSED_MIN_INTERVAL }
-    }
-
-    fn schedule_next(&mut self, repaint_after: Duration) {
-        // Animations used to force delay=0 + 16ms floor (~60 FPS attempts). With a
-        // heavy UI that meant ~30ms frames forever (AA strip) ≈ several % CPU.
-        // The profiler window repaints on its own events (egui-prof), never here.
-        let (floor, base) = if self.app.wants_animation() {
-            (Duration::from_millis(100), Duration::ZERO) // analysis pulse; 10 Hz
-        } else {
-            (self.frame_floor(), repaint_after)
-        };
-        self.redraw_at = next_paint_deadline(base, floor, Instant::now(), self.last_paint);
-    }
-
-    fn request_paint(&mut self) {
-        let at = self.last_paint + self.frame_floor();
-        self.redraw_at = Some(self.redraw_at.map_or(at, |e| e.min(at)));
-    }
-
-    fn grow_to_main(&mut self) {
-        let monitor_logical =
-            self.window.current_monitor().or_else(|| self.window.primary_monitor()).map(|m| {
-                let sf = self.window.scale_factor();
-                let size = m.size().to_logical::<f64>(sf);
-                (size.width, size.height)
-            });
-        let (w, h) = compute_default_main_size(monitor_logical);
-        let _ = self.window.request_inner_size(winit::dpi::LogicalSize::new(w, h));
-        self.window.set_min_inner_size(Some(winit::dpi::LogicalSize::new(
-            MAIN_MIN_WIDTH,
-            MAIN_MIN_HEIGHT,
-        )));
-        center_window(&self.window, w, h);
-    }
-
-    fn free_and_clear_textures(&mut self, delta: &mut egui::TexturesDelta) {
-        for id in &delta.free {
-            self.renderer.free_texture(id);
-        }
-        delta.clear();
-    }
-
-    fn paint(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
-        self.last_paint = Instant::now();
-
-        // Кадр программы — полоса кадров профайлера (бюджет, хитчи); фазы
-        // кадра — зоны `ui` / `tessellate` / `gpu` ниже.
-        Profiling::frame_mark();
-
-        if self.ui_poisoned {
-            // Hook already logged + MessageBox. Stay up on the last frame.
-            return Ok(());
-        }
-
-        let raw_input = self.egui_state.take_egui_input(&self.window);
-        let ctx = self.egui_ctx.clone();
+    /// Подписи меню трея — на языке программы, и после смены языка.
+    fn label_tray(&mut self, win: &mut WindowCtl) {
         let locale = self.app.locale();
-        let (mut full_output, chrome_action) = match catch_unwind(AssertUnwindSafe(|| {
-            run_frame(&ctx, raw_input, |ui| {
-                let action = {
-                    let _ui = prof_core::profile_scope!("ui", category = "ui");
-                    self.app.ui(ui)
-                };
-                self.profiling.show(ui.ctx(), locale);
-                action
-            })
-        })) {
-            Ok(output) => output,
-            Err(_) => {
-                self.ui_poisoned = true;
-                tracing::error!("App::ui panicked; further paints skipped (see panic-*.log)");
-                return Ok(());
-            }
+        if self.tray_locale != Some(locale) {
+            self.tray_locale = Some(locale);
+            win.set_tray_labels(locale.t(Key::TrayShow), locale.t(Key::TrayQuit));
+        }
+    }
+}
+
+impl HostApp for VectreApp {
+    type Msg = HostMsg;
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame) {
+        // Кадр программы — полоса кадров профайлера (бюджет, хитчи).
+        Profiling::frame_mark();
+        // PROF-1: F11 — единственный вход в показатели программы.
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
+            self.profiling.toggle();
+        }
+        self.label_tray(frame);
+        self.app.set_is_maximized(frame.maximized());
+        let locale = self.app.locale();
+        let action = {
+            let _ui = prof_core::profile_scope!("ui", category = "ui");
+            self.app.ui(ui)
         };
-        let repaint_after = full_output
-            .viewport_output
-            .get(&ViewportId::ROOT)
-            .map_or(Duration::MAX, |v| v.repaint_delay);
-        if let Some(action) = chrome_action {
-            match action {
-                ChromeAction::Close => {
-                    #[cfg(windows)]
-                    close_self_win32(&self.window);
-                    #[cfg(not(windows))]
-                    self.on_exit_request(event_loop);
-                }
-                other => apply_chrome_action(&self.window, event_loop, other),
-            }
+        self.profiling.show(ui.ctx(), locale);
+        if let Some(action) = action {
+            apply_chrome_action(frame, action);
         }
         if self.app.take_entered_main() {
-            self.grow_to_main();
+            let monitor = ui.ctx().input(|i| i.viewport().monitor_size);
+            frame.resize_to(main_window_size(monitor), true);
+            frame.set_min_size(Some(egui::vec2(MAIN_MIN_WIDTH, MAIN_MIN_HEIGHT)));
         }
-        self.attend_agent();
-        self.egui_state.handle_platform_output(&self.window, full_output.platform_output);
+        self.attend_agent(frame);
+    }
 
-        let paint_jobs = {
-            let _tess = prof_core::profile_scope!("tessellate", category = "ui");
-            self.egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point)
-        };
-        let _gpu = prof_core::profile_scope!("gpu", category = "ui");
-        for (id, deltas) in &full_output.textures_delta.set {
-            for delta in deltas {
-                self.renderer.update_texture(&self.gpu.device, &self.gpu.queue, *id, delta);
+    fn on_message(&mut self, msg: HostMsg, win: &mut WindowCtl) {
+        match msg {
+            HostMsg::Forward(fwd) => {
+                // `None` — слушатель уже ответил «занят»: не открывать молча.
+                let Some(paths) = fwd.accept() else {
+                    return;
+                };
+                tracing::info!(
+                    count = paths.len(),
+                    "single instance: a second launch forwarded paths"
+                );
+                // Те же пробы, отказы и тосты, что у аргументов старта; окно
+                // — вперёд (право на передний план дал второй запуск).
+                self.app.open_paths(paths);
+                win.restore();
+                win.show();
+                win.focus();
             }
         }
+    }
 
-        let frame = match self.gpu.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                let size = self.window.inner_size();
-                self.gpu.resize(size.width, size.height);
-                self.gpu.reconfigure();
-                self.free_and_clear_textures(&mut full_output.textures_delta);
-                // UI-C-6: повтор не сразу — иначе при нулевом размере
-                // (свёрнуто) это был busy-loop.
-                self.redraw_at = Some(Instant::now() + SURFACE_RETRY);
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => {
-                // До `Occluded(false)` / Resized кадров не просим вовсе.
-                self.occluded = true;
-                self.free_and_clear_textures(&mut full_output.textures_delta);
-                self.redraw_at = None;
-                return Ok(());
-            }
-            _other => {
-                self.free_and_clear_textures(&mut full_output.textures_delta);
-                self.redraw_at = Some(Instant::now() + SURFACE_RETRY);
-                return Ok(());
-            }
-        };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("egui encoder"),
-        });
-        let screen_descriptor = ScreenDescriptor {
-            size_in_pixels: [self.gpu.config.width, self.gpu.config.height],
-            pixels_per_point: full_output.pixels_per_point,
-        };
-        let user_cmds = self.renderer.update_buffers(
-            &self.gpu.device,
-            &self.gpu.queue,
-            &mut encoder,
-            &paint_jobs,
-            &screen_descriptor,
-        );
-        {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("egui pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(ground_clear_color()),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            let mut pass = pass.forget_lifetime();
-            self.renderer.render(&mut pass, &paint_jobs, &screen_descriptor);
+    /// UI-C-6: окно свёрнуто или в трее — кадров нет, а логика тикает:
+    /// ответы пула разбираются, автоанализ подаёт задания; следующий тик —
+    /// не раньше [`HIDDEN_TICK`], и только пока App занят.
+    fn background(&mut self, _ctx: &egui::Context, win: &mut WindowCtl) {
+        self.app.tick_background();
+        self.attend_agent(win);
+        if self.app.wants_animation() {
+            self.waker.wake_after(HIDDEN_TICK);
         }
-        self.free_and_clear_textures(&mut full_output.textures_delta);
-        self.gpu.queue.submit(user_cmds.into_iter().chain([encoder.finish()]));
-        self.window.pre_present_notify();
-        self.gpu.queue.present(frame);
+    }
 
-        self.schedule_next(repaint_after);
-        Ok(())
+    fn animation(&self) -> Option<Duration> {
+        self.app.wants_animation().then_some(ANALYSIS_PULSE)
+    }
+
+    /// ✕, Alt+F4, панель задач, «Выход» трея. Сплэш закрывается сразу,
+    /// главный экран спрашивает (`ConfirmKind::ExitApp`); подтверждение
+    /// приходит кадром как `ChromeAction::ConfirmedExit` → `exit()`.
+    fn on_close_requested(&mut self, _win: &mut WindowCtl) -> CloseDecision {
+        match self.app.request_exit() {
+            ExitDecision::Immediate => CloseDecision::Close,
+            ExitDecision::PendingConfirmation => CloseDecision::Pending,
+        }
+    }
+
+    fn on_exit(&mut self) {
+        // MG-7: сначала канал и замок — запуск во время сохранения станет
+        // новым GUI, ждущий ответа услышит «закрываюсь».
+        if let Some(listener) = self.instance.take() {
+            listener.shutdown();
+        }
+        // UI-C-11: every exit path (confirmed, tray Quit, poisoned UI)
+        // ends here — dirty indexes and settings are written and the
+        // project writer drains its queue before the process goes.
+        // Best effort: after a UI panic the app state may be torn.
+        // «Пул не остановился» App уже записал в журнал сам.
+        if catch_unwind(AssertUnwindSafe(|| self.app.shutdown())).is_err() {
+            tracing::error!("shutdown panicked — some state may not be saved");
+        }
     }
 }

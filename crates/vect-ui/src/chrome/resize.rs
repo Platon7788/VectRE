@@ -1,23 +1,20 @@
 //! Edge-resize for the borderless window.
 //!
-//! A borderless window (`with_decorations(false)`) has no system resize
-//! borders, so `with_resizable(true)` alone leaves the window a fixed size.
-//! This module restores resizing the way the chrome was always meant to do it
-//! (see `win32.rs`): detect the pointer over a thin border zone, show the
-//! matching resize cursor, and on a primary press hand the drag to the OS via
-//! winit's `drag_resize_window`.
+//! A borderless window has no system resize borders, so a resizable window
+//! alone stays a fixed size. This module restores resizing: detect the
+//! pointer over a thin border zone, show the matching resize cursor, and on a
+//! primary press hand the drag to the OS (`egui_host::Frame::begin_resize`).
 //!
-//! Like the titlebar, this file never touches `winit::Window`. It reports a
-//! [`ResizeDir`] and the event loop translates it into a `Window` call. The
+//! Like the titlebar, this file never touches the OS window. It reports a
+//! [`ResizeDir`] and the window translates it into a `Frame` command. The
 //! hit zones live in a `Foreground` layer so they win pointer priority over
 //! the panels beneath — the extreme edge resizes rather than clicking a widget
 //! behind it, matching native window behaviour.
 
 use egui::{Area, Id, Order, PointerButton, Pos2, Rect, Sense, Ui};
 
-/// Which window edge/corner the pointer is over. Chrome-local (winit-free) so
-/// this layer stays decoupled; the event loop maps it to
-/// `winit::window::ResizeDirection`.
+/// Which window edge/corner the pointer is over. Chrome-local so this layer
+/// stays decoupled; the window maps it to `egui_host::ResizeDir`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeDir {
     North,
