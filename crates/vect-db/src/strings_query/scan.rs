@@ -43,7 +43,9 @@ pub(super) fn text_char(c: char) -> bool {
         || u == 0xFEFF
         || (0xFFF0..=0xFFFF).contains(&u)
         || (0xE000..=0xF8FF).contains(&u)
-        || (0xF0000..=0x10FFFF).contains(&u)
+        // Плоскости 3–16: неназначенные, теги, частные — в строках их нет,
+        // а в UTF-32 из шума выпадают постоянно (U+40001, U+80001).
+        || u >= 0x30000
         || (0xFDD0..=0xFDEF).contains(&u)
         || (u & 0xFFFE) == 0xFFFE)
 }
@@ -53,9 +55,66 @@ pub(super) fn text_char(c: char) -> bool {
 fn combining(u: u32) -> bool {
     matches!(
         u,
-        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0x2DE0..=0x2DFF
+        0x0300..=0x036F
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0x2DE0..=0x2DFF
             | 0xFE20..=0xFE2F
     )
+}
+
+/// Одиночная буква не-ASCII письменности, вклеенная в чужой текст: рядом нет
+/// буквы той же письменности, зато есть буква или цифра другой (`h0Ç`,
+/// армянское `ՠ` в `A4ՠY`, `砒j`). В словах буквы идут подряд; однобуквенное
+/// слово между пробелами (`и`, `в`) — не вклеенное; латиница с диакритикой
+/// — та же письменность, что ASCII (`café`).
+fn isolated_letter(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let at = |i: Option<usize>| i.and_then(|i| chars.get(i)).copied();
+    chars.iter().enumerate().any(|(i, &c)| {
+        let Some(s) = script(c).filter(|_| !c.is_ascii() && c.is_alphabetic()) else {
+            return false;
+        };
+        let sides = [at(i.checked_sub(1)), at(Some(i + 1))];
+        let kin = sides.iter().flatten().any(|&n| script(n) == Some(s));
+        let foreign = sides.iter().flatten().any(|&n| n.is_alphanumeric() && script(n) != Some(s));
+        // Латиница с диакритикой — внутри слова: `é` в `café`; `Ĉ` между
+        // `=` и `\r` — шум.
+        (!kin && foreign) || (s == 0 && !kin)
+    })
+}
+
+/// Строка, где ASCII большинство, с не-ASCII знаками — без единого
+/// ASCII-слова из трёх букв подряд (`ZĄiJ`, `Z†ir`, `Z௰iB`): структура с
+/// байтами-буквами, а не текст («InstallShield 自動抽出 Exe», «© 2024 Contoso»).
+fn ascii_without_words(text: &str) -> bool {
+    if ascii_share(text) < 500 || text.is_ascii() {
+        return false;
+    }
+    let mut run = 0;
+    for c in text.chars() {
+        run = if c.is_ascii_alphabetic() { run + 1 } else { 0 };
+        if run >= 3 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Восточноазиатский текст без ASCII правдоподобен, только если в нём есть
+/// кана (японский: U+3040–U+30FF — 1/256 BMP, две подряд случайно не
+/// набираются) или
+/// пробел между словами (корейский). Иероглифы и слоги хангыля — треть BMP,
+/// шум таблиц и картинок читается ими постоянно (`袈袈躈`); чистый китайский
+/// и корейский без пробела скан теряет — их найдёт ссылка из кода (STR-2).
+fn east_asian_textlike(text: &str) -> bool {
+    // Кана — хотя бы две: одиночная (часто маленькая `ょ` в конце) случайно
+    // выпадает и из шума.
+    let kana = text.chars().filter(|&c| (0x3040..=0x30FF).contains(&u32::from(c))).count();
+    kana >= 2 || text.contains(' ')
 }
 
 /// Грубая письменность символа для правдоподобности: `None` — общие знаки
@@ -66,21 +125,29 @@ fn script(c: char) -> Option<u8> {
         _ if c.is_ascii_alphabetic() => 0,
         0x00C0..=0x024F | 0x1E00..=0x1EFF => 0, // латиница с диакритикой
         0x0370..=0x03FF => 1,
-        0x0400..=0x052F => 2,
+        // Кириллица — основной блок с Ё: расширения (U+0460–U+052F) в
+        // строках образов не встречаются, а из таблиц выпадают (`ԃԅԅԅ`).
+        0x0401..=0x0451 => 2,
         0x0530..=0x058F => 3,
         0x0590..=0x05FF => 4,
         0x0600..=0x06FF | 0x0750..=0x077F => 5,
         0x0900..=0x097F => 6,
         0x0E00..=0x0E7F => 7,
         0x10A0..=0x10FF => 8,
-        0x3040..=0x30FF | 0x31F0..=0x31FF => 9, // кана — с иероглифами одна
-        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF => 9,
-        0x1100..=0x11FF | 0xAC00..=0xD7AF => 10,
+        // Кана (и полуширинная) — с иероглифами одна письменность.
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF65..=0xFF9F => CJK,
+        // Полноширинная латиница — латиница.
+        0xFF21..=0xFF3A | 0xFF41..=0xFF5A => 0,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF => CJK,
+        0x1100..=0x11FF | 0xAC00..=0xD7AF => HANGUL,
         _ if c.is_alphabetic() => OTHER_LETTERS,
         _ => return None,
     })
 }
 
+/// [`script`]: иероглифы с каной, хангыль, прочие буквы (не из таблицы).
+const CJK: u8 = 9;
+const HANGUL: u8 = 10;
 /// [`script`] прочих букв (не из таблицы).
 const OTHER_LETTERS: u8 = 11;
 
@@ -92,7 +159,15 @@ const OTHER_LETTERS: u8 = 11;
 /// полноширинная): случайные 16-битные единицы разбросаны по всему BMP, и
 /// четыре знака одной письменности подряд с терминатором — редкость.
 fn plausible(text: &str, wide: bool) -> bool {
-    if !text.chars().any(char::is_alphanumeric) {
+    if !text.chars().any(char::is_alphanumeric)
+        || !text.chars().all(known_char)
+        || isolated_letter(text)
+        || lone_script(text)
+        || text.chars().any(|c| script(c) == Some(OTHER_LETTERS))
+        || glued_scripts(text)
+        || long_repeat(text)
+        || ascii_without_words(text)
+    {
         return false;
     }
     if wide && !text.chars().any(|c| c.is_ascii_alphanumeric()) {
@@ -111,6 +186,82 @@ fn plausible(text: &str, wide: bool) -> bool {
         }
     }
     true
+}
+
+/// Знак, который бывает в строках: буква, цифра, пробел или знак из
+/// известных блоков пунктуации и символов; вне BMP — только эмодзи. Всё
+/// прочее (неназначенные U+D7A8, модификаторы `˄`, огласовки, исторические
+/// письма плоскости 1) в данных выпадает из шума, а в строках не бывает.
+fn known_char(c: char) -> bool {
+    let u = u32::from(c);
+    if c.is_ascii() || c.is_whitespace() {
+        return true;
+    }
+    if u > 0xFFFF {
+        return (0x1F000..=0x1FAFF).contains(&u);
+    }
+    c.is_alphanumeric()
+        || matches!(
+            u,
+            0x00A0..=0x00AC | 0x00AE..=0x00BF
+                | 0x00D7
+                | 0x00F7
+                | 0x2000..=0x206F
+                | 0x20A0..=0x20CF
+                | 0x2100..=0x214F
+                | 0x2190..=0x22FF
+                | 0x2460..=0x24FF
+                | 0x2500..=0x27BF
+                | 0x3000..=0x303F
+                | 0xFF00..=0xFFEF
+        )
+}
+
+/// Одинокая не-латинская письменность: её буквы ни разу не стоят по две
+/// подряд (`堙` в конце ASCII, `ӯ` среди латиницы). Однобуквенное слово в
+/// тексте той же письменности (`и` рядом с «кириллицы») — не одинокое.
+fn lone_script(text: &str) -> bool {
+    let mut letters = [false; 12];
+    let mut run = [false; 12];
+    let mut prev: Option<u8> = None;
+    for c in text.chars() {
+        let s = script(c).filter(|&s| s != 0 && c.is_alphabetic());
+        if let Some(s) = s {
+            letters[usize::from(s)] = true;
+            if prev == Some(s) {
+                run[usize::from(s)] = true;
+            }
+        }
+        prev = s;
+    }
+    letters.iter().zip(run).any(|(&l, r)| l && !r)
+}
+
+/// ASCII-буква или цифра вплотную к не-латинской букве (`꒰0退`, `N瀄`,
+/// `HHHظ`): в смешанном тексте между ними пробел или знак препинания
+/// («InstallShield 自動抽出», «Файл: report»).
+fn glued_scripts(text: &str) -> bool {
+    let non_latin = |c: char| c.is_alphabetic() && !c.is_ascii() && script(c) != Some(0);
+    let chars: Vec<char> = text.chars().collect();
+    chars.windows(2).any(|w| {
+        (w[0].is_ascii_alphanumeric() && non_latin(w[1]))
+            || (non_latin(w[0]) && w[1].is_ascii_alphanumeric())
+    })
+}
+
+/// Буква или цифра четыре раза подряд и больше (`HHHHHHHH`, `ЄЄЄЄЄ`) —
+/// таблица, а не текст.
+fn long_repeat(text: &str) -> bool {
+    let mut prev = None;
+    let mut n = 0;
+    for c in text.chars() {
+        n = if Some(c) == prev { n + 1 } else { 1 };
+        prev = Some(c);
+        if n >= 4 && c.is_alphanumeric() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Одна известная письменность (не «прочие буквы»), кроме неё — пробел и
@@ -135,7 +286,13 @@ fn single_script(text: &str) -> bool {
             None => return false,
         }
     }
-    only.is_some()
+    match only {
+        Some(CJK | HANGUL) => east_asian_textlike(text),
+        // Латиница без единой ASCII-буквы (`āĀĀā`) — не текст.
+        Some(0) => false,
+        Some(_) => true,
+        None => false,
+    }
 }
 
 /// Латиница UTF-16, прочитанная со сдвигом на байт: у каждой не-ASCII
@@ -151,6 +308,51 @@ fn shifted_ascii(text: &str) -> bool {
         zero_low += usize::from(u32::from(c) & 0xFF == 0);
     }
     wide >= 2 && zero_low * 2 > wide
+}
+
+/// Иероглифы и хангыль из узкого набора байт: картинки и таблицы (`袈袈躈`
+/// — U+8888 U+8888 U+8E88) читаются знаками, собранными из 3–7 байт на
+/// десяток единиц; у текста байты разнообразны («漢字かな交じり文» — 0,81
+/// различных, «谢谢你们» — 0,75, шум — 0,39–0,63; порог 0,65). Только единицы CJK и
+/// хангыля (U+1100 и выше): у алфавитов старший байт один на всю строку, и
+/// признак о них ничего не говорит.
+fn byte_poor_ideographs(text: &str) -> bool {
+    let mut bytes = [false; 256];
+    let (mut units, mut distinct) = (0usize, 0usize);
+    for c in text.chars().filter(|&c| matches!(script(c), Some(CJK | HANGUL))) {
+        let u = u32::from(c);
+        if u > 0xFFFF {
+            continue;
+        }
+        units += 1;
+        for b in [u & 0xFF, u >> 8] {
+            distinct += usize::from(!std::mem::replace(&mut bytes[b as usize], true));
+        }
+    }
+    units >= 3 && distinct * 100 <= units * 2 * 65
+}
+
+/// Единица UTF-16 из двух печатных ASCII-байт (`se` → U+6573 `敳`).
+fn ascii_pair(c: char) -> bool {
+    let u = u32::from(c);
+    let printable = |b: u32| (0x20..=0x7E).contains(&b);
+    u <= 0xFFFF && printable(u & 0xFF) && printable(u >> 8)
+}
+
+/// Узкий текст, прочитанный парами байт: короткие узкие литералы подряд
+/// (`"set\0cur\0end"` → `敳 t 畣 r 湥 d`) — единицы из двух печатных байт
+/// вперемешку с одиночными ASCII (последний знак узкой строки и её NUL), и
+/// таких «пар» не меньше половины. Чистый CJK без ASCII так не выглядит (у
+/// каны U+30xx старший байт `0x30` печатен — её этим признаком не судить), у
+/// кириллицы старший байт `0x04` не печатен.
+fn narrow_pairs(text: &str) -> bool {
+    let (mut n, mut pairs, mut ascii) = (0usize, 0usize, 0usize);
+    for c in text.chars() {
+        n += 1;
+        pairs += usize::from(ascii_pair(c));
+        ascii += usize::from(c.is_ascii());
+    }
+    ascii > 0 && pairs > 0 && pairs * 2 >= n
 }
 
 /// Строка UTF-16BE принимается, только если она целиком ASCII: настоящие
@@ -287,7 +489,20 @@ fn utf16_at(bytes: &[u8], zero_after: bool, i: usize, be: bool) -> Try {
         }
     }
     let n = j - i;
-    if text.chars().count() >= MIN_LEN && plausible(&text, true) && !shifted_ascii(&text) {
+    // Строка, где ASCII большинство, с не-ASCII головой — хвост узкого текста,
+    // приклеенный к широкой (`"abc\0"` перед `L"C:\…"` читается
+    // `L"扡cC:\…"`): не принять, а перечитать с настоящего начала. Голова —
+    // сплошь пары печатных байт: следующая ASCII-единица — последний знак
+    // узкой строки и её NUL (`c\0`), её тоже за голову.
+    if let Some(skip) = narrow_head(&text, be) {
+        return Try::Skip(skip);
+    }
+    if text.chars().count() >= MIN_LEN
+        && plausible(&text, true)
+        && !shifted_ascii(&text)
+        && !narrow_pairs(&text)
+        && !byte_poor_ideographs(&text)
+    {
         Try::Found(text, n)
     } else {
         Try::Skip(n + 2)
@@ -300,14 +515,21 @@ pub(super) fn scan_utf16(base: u64, bytes: &[u8], zero_after: bool, out: &mut Ve
     while i + 1 < bytes.len() {
         let le = utf16_at(bytes, zero_after, i, false);
         let be = utf16_at(bytes, zero_after, i, true);
+        // Перед BE — ноль (терминатор прошлой строки, выравнивание) или
+        // начало отрезка: LE со сдвигом на байт и есть BE по чётному адресу
+        // (`N\0o\0t\0e\0` с нечётного — `\0o\0t\0e…` с чётного), но перед ней
+        // стоит буква, а не ноль.
+        let be_start = i == 0 || bytes[i - 1] == 0;
         let pick = match (le, be) {
             (Try::Found(l, _), Try::Found(b, bn))
-                if be_ascii(&b) && ascii_share(&b) > ascii_share(&l) =>
+                if be_start && be_ascii(&b) && ascii_share(&b) > ascii_share(&l) =>
             {
                 Ok((b, bn, StringKind::Utf16Be))
             }
             (Try::Found(l, ln), _) => Ok((l, ln, StringKind::Utf16Le)),
-            (Try::Skip(_), Try::Found(b, bn)) if be_ascii(&b) => Ok((b, bn, StringKind::Utf16Be)),
+            (Try::Skip(_), Try::Found(b, bn)) if be_start && be_ascii(&b) => {
+                Ok((b, bn, StringKind::Utf16Be))
+            }
             (Try::Skip(a), Try::Found(..)) => Err(a.max(2) & !1),
             // Обрыв в одном порядке — не обрыв в другом: пропуск до
             // ближнего из двух, чётный.
@@ -349,7 +571,11 @@ pub(super) fn scan_utf32(base: u64, bytes: &[u8], zero_after: bool, out: &mut Ve
                 None => break false,
             }
         };
-        if terminated && text.chars().count() >= MIN_LEN && plausible(&text, true) {
+        if terminated
+            && text.chars().count() >= MIN_LEN
+            && plausible(&text, true)
+            && !byte_poor_ideographs(&text)
+        {
             out.push(FoundString {
                 addr: base + i as u64,
                 kind: StringKind::Utf32Le,
@@ -361,6 +587,50 @@ pub(super) fn scan_utf32(base: u64, bytes: &[u8], zero_after: bool, out: &mut Ve
         // перечитывается.
         i = j + 4;
     }
+}
+
+/// Спор толкований одних байт, затем «один диапазон — одна строка»:
+///
+/// 1. Широкая строка, где ASCII **не** большинство, на байтах найденной
+///    8-битной — та же узкая строка, прочитанная парами (`(n` → `渨`): ASCII
+///    в данных несравнимо чаще, побеждает 8-битная. (Хвост узкой строки,
+///    приклеенный к широкой, отрезает уже сканер — `utf16_at`.)
+/// 2. [`drop_contained`].
+pub(super) fn resolve(v: &mut Vec<FoundString>) {
+    let mut narrow: Vec<(u64, u64)> = v
+        .iter()
+        .filter(|s| s.kind.unit() == 1)
+        .map(|s| (s.addr, s.addr + u64::from(s.bytes)))
+        .collect();
+    narrow.sort_unstable();
+    // 8-битные строки не пересекаются друг с другом (один проход по отрезку):
+    // с `[lo, hi)` может пересечься только последняя из начавшихся до `hi`.
+    let overlaps = |lo: u64, hi: u64| {
+        let i = narrow.partition_point(|&(a, _)| a < hi);
+        i > 0 && narrow[i - 1].1 > lo
+    };
+    v.retain(|s| {
+        s.kind.unit() == 1
+            || ascii_share(&s.text) >= 500
+            || !overlaps(s.addr, s.addr + u64::from(s.bytes))
+    });
+    drop_contained(v);
+}
+
+/// Байт не-ASCII головы широкой строки, где ASCII большинство (см.
+/// `utf16_at`); `None` — головы нет или строка не такая.
+fn narrow_head(text: &str, be: bool) -> Option<usize> {
+    if ascii_share(text) < 500 {
+        return None;
+    }
+    // Голова — только пары печатных байт: `©` в «© 2024» — часть строки.
+    let head = text.find(|c: char| c.is_ascii()).filter(|&h| h > 0)?;
+    if !text[..head].chars().all(ascii_pair) || text[head..].chars().count() <= MIN_LEN {
+        return None;
+    }
+    let head = head + 1;
+    let kind = if be { StringKind::Utf16Be } else { StringKind::Utf16Le };
+    Some(kind.encode(&text[..head]).len())
 }
 
 /// Один диапазон байт — одна строка: строка, целиком лежащая внутри более

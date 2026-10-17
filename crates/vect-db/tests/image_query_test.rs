@@ -42,8 +42,19 @@ fn strings_of_notepad64_contain_notepad_in_utf16_and_are_sorted() {
         list.len()
     );
     assert!(list.iter().any(|s| s.kind == StringKind::Ascii), "no ASCII strings at all");
-    assert!(list.iter().all(|s| s.text.len() >= 4), "a string shorter than 4");
-    assert!(list.iter().all(|s| s.text.bytes().all(|b| (0x20..=0x7e).contains(&b))));
+    assert!(list.iter().all(|s| s.text.chars().count() >= 4), "a string shorter than 4");
+    // STR-1: текст — печатные знаки любого письма и `\t \n \r`, без
+    // управляющих; байты текста — ровно байты образа в кодировке строки.
+    let fine = |c: char| !c.is_control() || matches!(c, '\t' | '\n' | '\r');
+    assert!(list.iter().all(|s| s.text.chars().all(fine)));
+    let image = img.parsed(&db);
+    for s in list.iter() {
+        let bytes = image.bytes_at(s.addr, s.bytes as usize).expect("string bytes");
+        assert_eq!(&*bytes, s.kind.encode(&s.text).as_slice(), "{s:?}");
+    }
+    for s in list.iter().filter(|s| !s.text.is_ascii()) {
+        eprintln!("  {:#x} {:?} {:?}", s.addr, s.kind, s.text);
+    }
     assert!(list.windows(2).all(|w| w[0].addr < w[1].addr), "not sorted by addr");
     eprintln!("notepad64: {} strings", list.len());
 }

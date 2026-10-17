@@ -260,7 +260,7 @@ impl VectServer {
 impl VectServer {
     #[tool(
         name = "strings",
-        description = "Строки образа по адресу, страницами: вид и кодировка явно (`ascii`, `utf-16le`), уверенность, длины, терминатор, секция; фильтры `kinds`, `encodings`, `regex`, `contains`, `min_len` (по умолчанию 5), `section`, `has_xrefs`; `with_xrefs` — число ссылок кода. Детектор сегодняшний (печатные ASCII, UTF-16 из ASCII); кириллица, UTF-8, ANSI — STR-1/2, форма ответа та же.",
+        description = "Строки образа по адресу, страницами: вид и кодировка явно, уверенность, длины, терминатор, секция; фильтры `kinds`, `encodings`, `regex`, `contains`, `min_len` (по умолчанию 5), `section`, `has_xrefs`; `with_xrefs` — число ссылок кода. Виды (`kind` / `encoding`): `ascii`, `utf8` / `utf-8`, `utf16` / `utf-16le`, `utf16be` / `utf-16be`, `utf32` / `utf-32le` (STR-1); скан — только строки с терминатором и выравниванием вида, только неисполняемые секции; ANSI с кодовой страницей, строки в коде и без терминатора — по ссылке, STR-2.",
         output_schema = schema_for_type::<StringsOut>()
     )]
     async fn strings(

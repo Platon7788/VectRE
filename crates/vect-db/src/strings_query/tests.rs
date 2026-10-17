@@ -1,13 +1,13 @@
 //! Сканер строк STR-1: виды, терминатор, выравнивание, правдоподобность,
 //! линейность.
 
-use super::scan::{drop_contained, scan_8bit, scan_utf16, scan_utf32};
+use super::scan::{drop_contained, resolve, scan_8bit, scan_utf16, scan_utf32};
 use super::{FoundString, StringKind, scan_stretch};
 
 fn all(base: u64, bytes: &[u8]) -> Vec<(u64, StringKind, String)> {
     let mut out = Vec::new();
     scan_stretch(base, bytes, false, &mut out);
-    drop_contained(&mut out);
+    resolve(&mut out);
     out.into_iter().map(|s| (s.addr, s.kind, s.text)).collect()
 }
 
@@ -203,4 +203,48 @@ fn random_bytes_give_almost_no_strings() {
     assert!(out.len() - wide <= 700, "{} 8-bit strings in noise", out.len() - wide);
     let w: Vec<_> = out.iter().filter(|s| s.kind.unit() > 1).collect();
     assert!(wide <= 5, "{wide} wide strings in noise: {w:?}");
+}
+
+/// Сверка с System32 (STR-1): настоящие не-ASCII строки kernel32/shell32
+/// находятся, мусор их таблиц и картинок — нет. Каждая строка — UTF-16LE
+/// с терминатором по чётному адресу, как в образе.
+#[test]
+fn real_wide_strings_pass_and_table_noise_does_not() {
+    let wide = |text: &str| {
+        let mut bytes = vec![0u8, 0];
+        bytes.extend(StringKind::Utf16Le.encode(text));
+        bytes.extend([0, 0]);
+        let mut out = Vec::new();
+        scan_utf16(0, &bytes, false, &mut out);
+        out.into_iter().map(|s| s.text).collect::<Vec<_>>()
+    };
+    for real in [
+        "InstallShield 自動抽出 Exe",
+        "PackageForTheWeb ｴﾗｰ",
+        "InstallShield Selbstausführbares Programm EXE",
+        "Microsoft® Windows® Operating System",
+        "смесь ascii и кириллицы",
+        "café au lait",
+        "© 2024 Contoso",
+    ] {
+        assert_eq!(wide(real), [real], "{real}");
+    }
+    for noise in [
+        "ZĄiJ",
+        "Z†ir",
+        "Z௰iB",
+        "HHHHHHHHظ",
+        "袈袈躈辇ゆ",
+        "裸纈衷蝸碈",
+        "ЀЀЫЫ",
+        "ԃԅԅԅ",
+        "āĀĀā",
+        "琚k㐚jĚh個",
+        "꒰0退ウ",
+        "1!s!\u{202c}",
+        "ċN瀄怃。",
+        "⬅2\u{3000}ԫ",
+    ] {
+        assert!(wide(noise).is_empty(), "{noise:?}: {:?}", wide(noise));
+    }
 }

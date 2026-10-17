@@ -77,18 +77,31 @@ impl FoundString {
 }
 
 /// Строки образа по неисполняемым секциям, по возрастанию адреса; один
-/// диапазон байт — одна строка.
+/// диапазон байт — одна строка. Это строки окна «Строки», поиска и MCP.
 #[salsa::tracked(returns(ref))]
 pub fn strings(db: &dyn Db, img: ImageInput) -> Vec<FoundString> {
     let _prof = prof_core::profile_scope!("db::strings", category = "db");
     let image = img.parsed(db);
+    all_strings(db, img).iter().filter(|s| !image.is_executable(s.addr)).cloned().collect()
+}
+
+/// Строки скана по **всем** секциям, исполняемым тоже — для листинга:
+/// строка в коде (UTF-16 за функцией, `/MERGE:.rdata=.text`, Delphi)
+/// показывается там, только если на неё есть ссылка или она широкая
+/// (правило листинга `DataIndex::listed` в vect-ui) — «в коде только по
+/// ссылке» дизайна §6.3; окно строк, поиск и MCP берут [`strings`]. Метки
+/// строк (`string_labels`) — по этому списку.
+#[salsa::tracked(returns(ref))]
+pub fn all_strings(db: &dyn Db, img: ImageInput) -> Vec<FoundString> {
+    let _prof = prof_core::profile_scope!("db::all_strings", category = "db");
+    let image = img.parsed(db);
     let mut out = Vec::new();
-    for section in image.sections().iter().filter(|s| !s.executable) {
+    for section in image.sections() {
         for stretch in image.stretches(section.start, section.end - section.start) {
             scan_stretch(stretch.addr, &stretch.bytes, stretch.zero_after > 0, &mut out);
         }
     }
-    scan::drop_contained(&mut out);
+    scan::resolve(&mut out);
     out
 }
 
