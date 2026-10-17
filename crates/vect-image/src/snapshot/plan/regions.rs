@@ -12,6 +12,15 @@ use super::super::memory::Piece;
 use super::{inside, protection, shown, space_end};
 use crate::pe::Section;
 
+/// Регион — отображённая секция файла: v2 `type: mapped`, v1 — подсказка
+/// дампера `MappedSection` (тип v2 сильнее подсказки).
+fn is_mapped_section(r: &RegionEntry) -> bool {
+    match r.kind.as_deref() {
+        Some(kind) => kind.eq_ignore_ascii_case("mapped"),
+        None => r.category.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("MappedSection")),
+    }
+}
+
 /// `[s, e)` без занятых `claimed` (по возрастанию, не пересекаются).
 fn uncovered(claimed: &[(u64, u64)], s: u64, e: u64) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
@@ -172,9 +181,17 @@ fn place_one(
         diags.push(Code::RegionOverlap, label.to_owned());
     }
     *floor = (*floor).max(base + len);
+    // RGN-2: исполняемый регион — код (`RX` / `RWX`, у дампера —
+    // `UnpackedCodeCandidate`), кроме отображённой секции файла: она по
+    // умолчанию не разбирается (строка `RGN0038`; прочитать её кодом —
+    // открыть файл региона отдельно, RGN-3).
+    let code = perms.contains(Permission::EXEC) && !is_mapped_section(r);
+    if perms.contains(Permission::EXEC) && !code {
+        diags.push(Code::MappedExecutable, format!("{label} ({len:#x} bytes)"));
+    }
     for (s, e) in keep {
         pieces.push(Piece::new(s, e - s, path.clone(), s - base, perms));
-        sections.push(Section { name: String::new(), start: s, end: e, executable: false });
+        sections.push(Section { name: String::new(), start: s, end: e, executable: code });
         if !perms.contains(Permission::WRITE) {
             read_only.push((s, e));
         }

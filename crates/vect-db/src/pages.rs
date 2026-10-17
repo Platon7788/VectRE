@@ -366,4 +366,9 @@ impl CodeSource for PageSource<'_> {
     fn is_read_only(&self, addr: u64, len: u64) -> bool {
         self.image.is_read_only(addr, len)
     }
+
+    /// Модули — образа.
+    fn module_of(&self, addr: u64) -> Option<u64> {
+        vect_analysis::CodeSource::module_of(self.image, addr)
+    }
 }

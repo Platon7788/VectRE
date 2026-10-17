@@ -15,7 +15,6 @@ remu64.workspace        = true
 serde.workspace         = true
 serde_json.workspace    = true
 sha2.workspace          = true
-self_cell.workspace     = true
 thiserror.workspace     = true
 vect-analysis.workspace = true
 # `Segment` карты памяти оракула 2 (`impl From<&Image> for ImageMap`).

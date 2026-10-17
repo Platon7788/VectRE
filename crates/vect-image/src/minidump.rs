@@ -10,13 +10,17 @@
 //! **Модули без страниц в дампе** (`MiniDumpNormal`, EXT-1): такой дамп не
 //! пишет страниц модулей вовсе — ни заголовков, ни `.pdata`, ни кода (кроме
 //! окна вокруг `rip` потоков). Если хоть у одного модуля из списка дампа нет
-//! захваченной страницы заголовков, память образа — вид rdex
-//! `MinidumpLoader::memory_with_disk_images`: байты дампа, а где их нет —
-//! внутри модуля, в его заголовках и секциях без права записи, мимо IAT —
-//! байты файла модуля с диска (путь, записанный в дампе, если он
-//! drive-absolute, затем локальные хранилища `_NT_SYMBOL_PATH`; файл
-//! принимается, только если его `TimeDateStamp`, `SizeOfImage` и `RSDS`
-//! совпадают с записью дампа — проверяет rdex). Такие куски становятся
+//! захваченной страницы заголовков, память образа — снимок процесса rdex
+//! (`MinidumpLoader::snapshot`, RGN-2) с набором происхождений
+//! `OriginSet::IMAGE_STATIC`: байты дампа, а где их нет — внутри модуля, в
+//! его заголовках и секциях без права записи — байты файла модуля с диска
+//! (путь, записанный в дампе, если он drive-absolute, затем локальные
+//! хранилища `_NT_SYMBOL_PATH`; файл принимается, только если его
+//! `TimeDateStamp`, `SizeOfImage` и `RSDS` совпадают с записью дампа, а
+//! захваченная таблица секций — с файлом; проверяет rdex). Диапазоны,
+//! которые пишет загрузчик (IAT, слоты `.00cfg`, cookie, DVRT, …), из файла
+//! **не** берутся: значение файла там — не значение процесса (до RGN-2
+//! старый вид отдавал их как байты файла, кроме IAT). Такие куски становятся
 //! секциями модуля; какие модули пришли с диска, а каким образа не нашлось,
 //! — в [`DumpMeta::headerless_modules`] и строкой диагностики образа.
 
@@ -25,11 +29,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rdex::facts::{
-    CapturedRegion, CrashSummary, DiskImageOutcome, DiskImageRefusal, DumpWithDiskImages,
+    CapturedRegion, CrashSummary, DiskImageOptions, DiskImageOutcome, DiskImageRefusal,
     ExceptionRecord, Frame, HandleEntry, HiddenEvidence as RdexHiddenEvidence, HiddenModule,
-    LdrList as RdexLdrList, MemoryTrait, MinidumpLoader, MiscInfo, Permission, ProcessArchitecture,
-    ProcessTrait, ProtectionSource, Stretch, VmMemory, iat_range_from_memory, is_cancelled,
-    mapped_headers,
+    LdrList as RdexLdrList, MemoryTrait, MinidumpLoader, MiscInfo, OriginSet, Permission,
+    ProcessArchitecture, ProcessSnapshot, ProcessTrait, ProtectionSource,
+    SnapshotMemory as ProcessView, Stretch, VmMemory, is_cancelled, mapped_headers,
 };
 
 use crate::cancel::{Cancel, Cancelled};
@@ -199,29 +203,17 @@ pub struct GuessedProtection {
 /// глубокие C++/Rust panic и Windows dispatch без хвоста.
 const STACK_FRAMES_CAP: usize = 32;
 
-/// Вид памяти с образами модулей с диска: загрузчик rdex и его
-/// `memory_with_disk_images()`, который его заимствует, — одним значением.
-/// Тип вида — сам `DumpWithDiskImages` (не `dyn MemoryTrait`): он же
-/// хранит ответ своего единственного поиска по модулю (F15, R27).
-type DiskView<'a> = DumpWithDiskImages<'a>;
-
-self_cell::self_cell!(
-    struct DiskBacked {
-        owner: MinidumpLoader<'static>,
-        #[covariant]
-        dependent: DiskView,
-    }
-);
-
 /// Память дампа как её отдал rdex, плюс то, что образу нужно знать о ней.
 pub(crate) struct DumpImage {
     /// Только захваченные страницы (`create_memory`).
     memory: VmMemory,
-    /// Они же и образы модулей с диска там, где страниц нет (см. модуль);
-    /// `None` — у всех модулей заголовки захвачены.
-    with_disk: Option<DiskBacked>,
-    /// Загрузчик rdex, когда вида с диска нет (у вида он — владелец):
-    /// обходу куч (`walk_dump_heaps`, F17) нужен загрузчик, а не память.
+    /// Они же и образы модулей с диска там, где страниц нет (см. модуль):
+    /// снимок процесса rdex под `IMAGE_STATIC`, он же хранит ответ своего
+    /// единственного поиска по модулю; `None` — у всех модулей заголовки
+    /// захвачены.
+    with_disk: Option<ProcessView>,
+    /// Загрузчик rdex минидампа (у папки дампа — `None`): обходу куч
+    /// (`walk_dump_heaps`, F17) нужен загрузчик, а не память.
     loader: Option<MinidumpLoader<'static>>,
     bits: u32,
     base: u64,
@@ -290,15 +282,12 @@ impl DumpImage {
     /// а у дампа с модулями без страниц — и образы этих модулей с диска.
     /// Загрузчик rdex этого дампа (сам или владелец вида с диска).
     pub(crate) fn loader(&self) -> Option<&MinidumpLoader<'static>> {
-        match &self.with_disk {
-            Some(view) => Some(view.borrow_owner()),
-            None => self.loader.as_ref(),
-        }
+        self.loader.as_ref()
     }
 
     pub(crate) fn memory(&self) -> &dyn MemoryTrait {
         match &self.with_disk {
-            Some(view) => view.borrow_dependent(),
+            Some(view) => view,
             None => &*self.memory,
         }
     }
@@ -379,30 +368,35 @@ pub(crate) fn open_path(
     cancel.check()?;
     let mut meta = meta_from_loader(&loader, cancel)?;
     meta.guessed_protection = guessed;
-    meta.headerless_modules = with_disk_images(&mut dump, &mut sections, &modules, loader, cancel)?;
+    meta.headerless_modules =
+        with_disk_images(&mut dump, &mut sections, &modules, &loader, cancel)?;
+    dump.loader = Some(loader);
     Ok((dump, sections, modules, meta))
 }
 
 /// EXT-1: модули без захваченной страницы заголовков получают образ с диска
-/// (см. модуль). Вид rdex ставится, только если такой модуль есть; каждый
-/// такой модуль — куски, которые вид отдаёт с диска, секциями модуля (по
-/// правам своей секции файла, без права записи — «только чтение»). Проба
-/// `cancel` — между модулями (загрузка образа с диска — чтение файла).
+/// (см. модуль). Снимок rdex ставится, только если такой модуль есть;
+/// каждый такой модуль — куски, которые снимок отдаёт с диска, секциями
+/// модуля (по правам своей секции файла, без права записи — «только
+/// чтение»: под `IMAGE_STATIC` это байты файла вне диапазонов загрузчика).
+/// Проба `cancel` — между модулями (загрузка образа с диска — чтение
+/// файла). Снимок, от которого rdex отказался (модули перекрываются, …),
+/// образов с диска не даёт: у каждого такого модуля — строка с отказом,
+/// старого вида в запасе нет.
 fn with_disk_images(
     dump: &mut DumpImage,
     sections: &mut Vec<Section>,
     modules: &[Module],
-    loader: MinidumpLoader<'static>,
+    loader: &MinidumpLoader<'static>,
     cancel: &Cancel,
 ) -> Result<Vec<HeaderlessModule>, Cancelled> {
     let mut headerless: Vec<&Module> =
         modules.iter().filter(|m| mapped_headers(&*dump.memory, m.base).is_err()).collect();
     if headerless.is_empty() {
-        dump.loader = Some(loader);
         return Ok(Vec::new());
     }
-    // Враждебный список модулей может поставить два модуля на одну базу. Вид
-    // rdex держит на базу один слот — первый модуль в порядке списка (R27,
+    // Враждебный список модулей может поставить два модуля на одну базу.
+    // Снимок rdex держит на базу один модуль — первый в порядке списка (R27,
     // fix round 1) — и ищет файл только для него; так и здесь: устойчивая
     // сортировка по базе, первый остаётся, о каждом следующем — строка, а не
     // чужой ответ поиска под его именем и не второй набор секций.
@@ -421,17 +415,36 @@ fn with_disk_images(
         }
     }
     let headerless = kept;
-    // FACTS 23 пометил старую дверь устаревшей: она отдаёт записанные загрузчиком
-    // ячейки (кроме IAT) как байты файла. Ответ тот же до объявленного разрыва;
-    // переход на `snapshot(..)?.memory(OriginSet::IMAGE_STATIC)` — RGN-2.
-    #[allow(deprecated)]
-    let view = DiskBacked::new(loader, |loader| loader.memory_with_disk_images());
+    let snapshot = match loader.snapshot(&DiskImageOptions::default()) {
+        Ok(snapshot) => snapshot,
+        Err(refusal) => {
+            for m in &headerless {
+                dump.no_disk_image.push(format!(
+                    "module image of {} at {:#x} not read from disk: rdex refused the dump's \
+                     process snapshot ({refusal})",
+                    file_name_of(&m.name),
+                    m.base
+                ));
+            }
+            dump.no_disk_image.sort();
+            return Ok(headerless
+                .into_iter()
+                .map(|m| HeaderlessModule {
+                    base: m.base,
+                    size: m.size,
+                    name: m.name.clone(),
+                    from_disk: false,
+                })
+                .collect());
+        }
+    };
+    let view = snapshot.memory(OriginSet::IMAGE_STATIC);
     let mut captured: Vec<(u64, u64)> = sections.iter().map(|s| (s.start, s.end)).collect();
     captured.sort_unstable();
     let mut out = Vec::with_capacity(headerless.len());
     for m in headerless {
         cancel.check()?;
-        let memory = view.borrow_dependent();
+        let memory = &view;
         let from_disk = mapped_headers(memory, m.base).is_ok();
         if from_disk {
             let name = file_name_of(&m.name);
@@ -449,7 +462,7 @@ fn with_disk_images(
             }
         }
         if !from_disk {
-            dump.no_disk_image.push(no_disk_image_line(memory, m));
+            dump.no_disk_image.push(no_disk_image_line(&snapshot, m));
         }
         out.push(HeaderlessModule { base: m.base, size: m.size, name: m.name.clone(), from_disk });
     }
@@ -474,18 +487,20 @@ fn with_disk_images(
 /// числом. Поиск rdex пробует не больше `1 + 2 × MAX_SYMBOL_STORES` путей.
 const SEARCHED_SHOWN: usize = 4;
 
-/// Строка диагностики о модуле без страницы заголовков, которому вид с
-/// образами с диска образа не дал: ответ **того же** поиска, которым вид
-/// искал файл модуля (F15, R27 — `disk_image_outcome`; вид ищет модуль один
-/// раз за жизнь, и чтение заголовков в `with_disk_images` его уже сделало).
-/// Второго поиска нет (до F15 его делал `module_image_from_disk`).
+/// Строка диагностики о модуле без страницы заголовков, которому снимок
+/// образа с диска не дал: ответ **того же** поиска, которым снимок искал
+/// файл модуля (F15, R27; снимок ищет модуль один раз за жизнь, и чтение
+/// заголовков в `with_disk_images` его уже сделало). Второго поиска нет.
 /// `NoFileMatches` — где искал (`PE0070`); `Refused` — отказ rdex его
 /// текстом и кодом, где у отказа есть код (`PE0077` — путь дампа не
-/// открыт по форме, `PE0071` — файл другой сборки), иначе текстом.
-/// `Found` при непрочитанных заголовках и `NotSearchedYet` после чтения
-/// не ожидаются — но если будут, строка говорит это прямо, а не молчит.
-fn no_disk_image_line(view: &DumpWithDiskImages<'_>, m: &Module) -> String {
-    let why = match view.disk_image_outcome(m.base) {
+/// открыт по форме, `PE0071` — файл другой сборки), иначе текстом;
+/// `SetAsideByLayout` — файл той сборки, но таблица секций, которую
+/// захватил дамп, другая (`PE0262`); `NoIdentity` — модулю не к чему
+/// привязать файл. `Found` при непрочитанных заголовках и `NotSearchedYet`
+/// после чтения не ожидаются — но если будут, строка говорит это прямо.
+fn no_disk_image_line(snapshot: &ProcessSnapshot, m: &Module) -> String {
+    let outcome = snapshot.module_at(m.base).map(|module| module.file_outcome_if_searched());
+    let why = match outcome {
         Some(DiskImageOutcome::NoFileMatches { searched, stores_not_searched }) => {
             let mut list = searched
                 .iter()
@@ -517,15 +532,24 @@ fn no_disk_image_line(view: &DumpWithDiskImages<'_>, m: &Module) -> String {
             None => refusal.to_string(),
         },
         Some(DiskImageOutcome::Found { path, .. }) => format!(
-            "rdex matched {} to the dump's record, but the dump's view served no headers from it",
+            "rdex matched {} to the dump's record, but the dump's snapshot served no headers \
+             from it",
             path.display()
         ),
+        Some(DiskImageOutcome::SetAsideByLayout { path, difference, .. }) => format!(
+            "{} has the module's identity, but the section table the dump captured differs \
+             from the file's (PE0262: {difference})",
+            path.display()
+        ),
+        Some(DiskImageOutcome::NoIdentity) => "the dump holds no identity of the module to hold \
+                                               a file to (PE0278)"
+            .to_owned(),
         Some(DiskImageOutcome::NotSearchedYet) => {
-            "the dump's view has not searched for its file (rdex answered NotSearchedYet)"
+            "the dump's snapshot has not searched for its file (rdex answered NotSearchedYet)"
                 .to_owned()
         }
         Some(other) => format!("rdex answered an outcome VectRE does not know yet: {other:?}"),
-        None => "the dump's view lists no module at this base".to_owned(),
+        None => "the dump's snapshot lists no module at this base".to_owned(),
     };
     format!("module image of {} at {:#x} not read from disk: {why}", file_name_of(&m.name), m.base)
 }
@@ -563,7 +587,9 @@ pub(crate) fn headerless_lines(modules: &[HeaderlessModule]) -> Vec<String> {
         out.push(format!(
             "{n} module(s) read from their image on disk — the dump holds no page of their \
              headers; rdex matched the file's TimeDateStamp, SizeOfImage and RSDS to the dump's \
-             record, writable sections and the IAT stay unmapped: {list}"
+             record and its section table to the captured one; writable sections and the \
+             ranges the loader writes (the IAT, load-config slots, the cookie, …) stay \
+             unmapped: {list}"
         ));
     }
     let (n, list) = names(false);
@@ -579,9 +605,9 @@ pub(crate) fn headerless_lines(modules: &[HeaderlessModule]) -> Vec<String> {
 
 /// Куски `[base, base + size)`, которые `memory` отдаёт **не** из дампа
 /// (`captured` — захваченные диапазоны, по возрастанию): образ модуля с
-/// диска, с правами своей секции. Где вид молчит — секция с правом записи,
-/// IAT (её байты в файле — не байты процесса), зазоры — шаг к следующей
-/// странице, а из IAT — сразу за её конец.
+/// диска, с правами своей секции. Где снимок молчит (секция с правом
+/// записи, диапазоны загрузчика, зазоры), он сам говорит без чтения, докуда
+/// (`Stretch::Absent`); иначе — шаг к следующей странице.
 fn disk_pieces(
     memory: &dyn MemoryTrait,
     captured: &[(u64, u64)],
@@ -589,10 +615,6 @@ fn disk_pieces(
     size: u64,
 ) -> Vec<(u64, u64, Permission)> {
     let end = base.saturating_add(size);
-    let iat = iat_range_from_memory(memory, base).ok().flatten().and_then(|(rva, len)| {
-        let start = base.checked_add(u64::from(rva))?;
-        Some((start, start.checked_add(u64::from(len))?))
-    });
     let mut out: Vec<(u64, u64, Permission)> = Vec::new();
     let mut at = base;
     while at < end {
@@ -619,14 +641,11 @@ fn disk_pieces(
             at = stop;
             continue;
         }
-        // R26.3: вид знает без чтения, докуда не отдаёт ничего (`Absent` —
-        // и `.data`, и IAT, и зазор) — шаг сразу туда, не по странице.
+        // R26.3: снимок знает без чтения, докуда не отдаёт ничего (`Absent`
+        // — и `.data`, и IAT, и зазор) — шаг сразу туда, не по странице.
         at = match memory.stretch_at(at) {
             Stretch::Absent { end } | Stretch::Zero { end } if end > at => end,
-            _ => match iat {
-                Some((s, e)) if (s..e).contains(&at) => e,
-                _ => (at | 0xFFF).saturating_add(1),
-            },
+            _ => (at | 0xFFF).saturating_add(1),
         };
     }
     out

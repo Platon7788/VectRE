@@ -66,8 +66,9 @@
 /// проверки кандидата). v3 — STRUCT-RED (куски `.pdata` с
 /// `UNW_FLAG_CHAININFO` — части своей функции, хвост останавливается на
 /// чужом начале `.pdata`). v4 — CRASH-CLM (цель вызова внутри чужой
-/// записи `.pdata` — не функция).
-pub const DISCOVERY_ANALYZER: &str = "discovery-v4";
+/// записи `.pdata` — не функция). v5 — RGN-2 (функция не выходит за свой
+/// модуль дампа; код вне модулей не делает функцией цель внутри модуля).
+pub const DISCOVERY_ANALYZER: &str = "discovery-v5";
 
 mod cfg_recovery;
 mod code_source;

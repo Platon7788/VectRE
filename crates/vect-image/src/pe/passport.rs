@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use super::Image;
-use crate::seeds::merge_seeds;
+use crate::seeds::{SeedEntry, SeedKind, merge_seeds};
 use crate::snapshot::passport::{Passport, of_folder, of_module_file};
 
 impl Image {
@@ -19,10 +19,35 @@ impl Image {
     }
 
     /// [`with_passport`](Self::with_passport) для образа папки дампа
-    /// `path`: семена — только по адресам его кода.
+    /// `path`: семена — только по адресам его кода; и первый байт каждого
+    /// исполняемого региона (RGN-2, [`SeedKind::RegionStart`]).
     pub(super) fn with_folder_passport(self, path: &Path) -> Self {
         let passport = of_folder(path, &|a| self.is_executable(a));
-        self.with_passport(passport)
+        self.with_passport(passport).with_region_starts()
+    }
+
+    /// Семена [`SeedKind::RegionStart`]: база каждого отображённого региона
+    /// папки, которая — код (`is_executable`: исполняемый и не
+    /// отображённая секция файла), и строка-объяснение.
+    fn with_region_starts(mut self) -> Self {
+        let regions = self.dump_meta.as_ref().and_then(|m| m.snapshot.as_deref());
+        let starts: Vec<SeedEntry> = regions
+            .into_iter()
+            .flat_map(|info| &info.regions)
+            .filter(|r| r.mapped > 0 && self.is_executable(r.base))
+            .map(|r| SeedEntry { addr: r.base, kind: SeedKind::RegionStart })
+            .collect();
+        if starts.is_empty() {
+            return self;
+        }
+        let note = format!(
+            "dump folder: the first byte of {} executable region(s) seeded as a function start \
+             where it reads as code",
+            starts.len()
+        );
+        self.seeds = merge_seeds(std::mem::take(&mut self.seeds), starts);
+        self.diagnostics.push(note);
+        self
     }
 
     /// [`with_passport`](Self::with_passport) для PE-файла `path`, если он

@@ -105,7 +105,15 @@ pub(crate) fn recover_cfg_and_insns(
     exits: &dyn CallExits,
     stop: &dyn Fn() -> bool,
 ) -> Option<(Cfg, BTreeMap<u64, Insn>)> {
-    let within = |addr: u64| code.is_executable(addr) && extent.contains(addr);
+    // RGN-2: функция вне модулей (код региона дампа) в модуль не входит —
+    // переход туда (возврат протектора за украденными байтами) — выход из
+    // функции, не её блок. Переходы между модулями — как прежде.
+    let outside = code.module_of(entry).is_none();
+    let within = |addr: u64| {
+        code.is_executable(addr)
+            && extent.contains(addr)
+            && !(outside && code.module_of(addr).is_some())
+    };
     // Чья таблица переходов: эта функция до предела и её куски.
     let chunk_bounds = Bounds::new(extent.chunks());
     let owner = Owner { function: entry, limit: extent.limit(), bounds: &chunk_bounds };

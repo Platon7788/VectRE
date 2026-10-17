@@ -77,6 +77,9 @@ pub(crate) enum Code {
     RegionInFolder,
     /// RGN-3: база ответа не та, что в имени файла; ответ сильнее.
     RegionBaseDiffers,
+    /// RGN-2: исполняемая отображённая секция файла (v2 `type: mapped`, v1
+    /// `MappedSection`) не разбирается как код по умолчанию.
+    MappedExecutable,
 }
 
 impl Code {
@@ -116,6 +119,7 @@ impl Code {
             Code::RegionBitsAssumed => "RGN0035",
             Code::RegionInFolder => "RGN0036",
             Code::RegionBaseDiffers => "RGN0037",
+            Code::MappedExecutable => "RGN0038",
         }
     }
 
@@ -179,6 +183,9 @@ impl Code {
             }
             Code::RegionBaseDiffers => {
                 "the base given differs from the base in the file name; the given base wins"
+            }
+            Code::MappedExecutable => {
+                "an executable mapped section (a file mapping, not the process's own memory) is                  not analysed as code; open its region file alone to read it as code"
             }
         }
     }

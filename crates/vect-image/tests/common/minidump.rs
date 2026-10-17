@@ -6,6 +6,13 @@
 
 use std::path::PathBuf;
 
+/// Байты, адрес и модуль фикстур `minidump_test` и `minidump_disk_test`.
+pub const PAYLOAD: &[u8] = b"vect-minidump-payload";
+pub const PAYLOAD_ADDR: u64 = 0x0001_4000_1000;
+pub const MODULE_BASE: u64 = 0x0001_4000_0000;
+pub const MODULE_SIZE: u32 = 0x2000;
+pub const MODULE_NAME: &str = r"C:\app.exe";
+
 /// Фикстура дампа на диске: rdex отображает файл (mmap), а не читает байты —
 /// поэтому путь. Файл удаляется при drop.
 pub struct DumpFile(pub PathBuf);
@@ -183,4 +190,25 @@ pub fn put32(f: &mut [u8], at: usize, v: u32) {
 
 pub fn put64(f: &mut [u8], at: usize, v: u64) {
     f[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Файл образа модуля для дампа — на диске, по drive-absolute пути (такой
+/// путь rdex открывает сам); удаляется при drop.
+pub struct ModuleFile(pub std::path::PathBuf);
+
+impl ModuleFile {
+    pub fn write(bytes: &[u8]) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("vect-image-test-module-{}-{seq}.dll", std::process::id()));
+        std::fs::write(&path, bytes).expect("write module file");
+        Self(path)
+    }
+}
+
+impl Drop for ModuleFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
