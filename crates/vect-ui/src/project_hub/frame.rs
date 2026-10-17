@@ -1,13 +1,13 @@
 //! Кадр хаба: рисование, подготовка (пробы, диалоги, брошенные файлы), пересборка строк.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use egui::{FontId, Rect, RichText, TextEdit, Ui, Vec2};
 use egui_material_icons::icons::ICON_SEARCH;
 use egui_vtable::{DropPositions, Selection, TableConfig, virtual_table_with};
-use egui_vtree::{NodeId, TreeConfig, virtual_tree_with};
+use egui_vtree::{TreeConfig, virtual_tree_with};
 use vect_theme::Tokens;
 
 use super::Open;
@@ -449,17 +449,15 @@ fn rebuild(
     let expanded_set = &state.expanded;
     let expanded = |p: &Path| expanded_set.contains(&path_key(p));
     let cx = BuildCtx { locale, palette, prober: &state.prober, work: &work, expanded: &expanded };
-    let arena = rows::build_tree(&state.view, &cx);
+    let mut arena = rows::build_tree(&state.view, &cx);
     let free_rows = rows::build_free(&state.view, &cx);
 
-    // Перенос выделения через пересборку — по ключам строк.
-    let old: HashMap<NodeId, u64> =
-        rows::keys_of(&state.arena).into_iter().map(|(k, id)| (id, k)).collect();
+    // Выделение, якорь, курсор и прокрутка — через пересборку по ключам
+    // строк (egui-vtree `remap_by_key`); раскрытие — по `state.expanded`,
+    // как его собрал `build_tree`.
+    crate::vtable::remap_keeping_expansion(&mut state.tree, &state.arena, &mut arena);
     let new_ids = rows::keys_of(&arena);
     state.arena = arena;
-    let _ = state
-        .tree
-        .remap_selection(&state.arena, |id| old.get(&id).and_then(|k| new_ids.get(k)).copied());
     state.free_rows = free_rows;
     state.rows_version += 1;
 
