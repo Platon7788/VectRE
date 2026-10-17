@@ -94,9 +94,9 @@ use std::path::PathBuf;
 #[cfg(test)]
 pub use view::SCRATCH_IMAGE_ID;
 pub use view::{
-    CSpan, CfgBlock, CfgEdge, CfgEdgeKind, CfgLayout, CfgNode, ExportRow, FunctionRow,
-    FunctionSnapshot, ImageTab, ImportRow, ListingInsn, LoadState, LocalTypeKind, SCRATCH_ID_BASE,
-    SearchHit, TypeRow, ViewState, ViewStatus, XrefRow, is_scratch, layout_cfg,
+    CSpan, CSymbol, CSymbolTarget, CfgBlock, CfgEdge, CfgEdgeKind, CfgLayout, CfgNode, ExportRow,
+    FunctionRow, FunctionSnapshot, ImageTab, ImportRow, ListingInsn, LoadState, LocalTypeKind,
+    SCRATCH_ID_BASE, SearchHit, TypeRow, ViewState, ViewStatus, XrefRow, is_scratch, layout_cfg,
     layout_cfg_with_conditionals, parse_import_ref, rva_of, scratch_image_id,
 };
 

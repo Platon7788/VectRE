@@ -7,6 +7,7 @@ fn recovered_flatten() -> Partial<Decompiled> {
         value: Decompiled {
             text: "int32_t sub_140001000(int32_t a0) {\n    return a0 * 3 + 1;\n}\n".to_owned(),
             spans: Vec::new(),
+            symbols: Vec::new(),
             diagnostics: Vec::new(),
         },
         done: true,

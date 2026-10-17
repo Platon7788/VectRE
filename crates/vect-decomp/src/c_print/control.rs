@@ -89,7 +89,7 @@ pub(super) fn emit_jump(p: &mut Printer, high: &HighFunc, indent: u32, target: E
             p.write("return ");
         }
         match p.import_name(high, target) {
-            Some(name) => p.write(name),
+            Some((slot, name)) => p.write_symbol(name, Symbol::Import(slot)),
             None => {
                 let ty = ret_ty.as_deref().unwrap_or("void");
                 p.write(&format!("(({ty} (*)())("));

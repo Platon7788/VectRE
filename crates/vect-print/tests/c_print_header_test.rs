@@ -23,6 +23,7 @@ uint8_t sub_140001000(uint8_t a0) {
 "
         .to_owned(),
         spans: Vec::new(),
+        symbols: Vec::new(),
         diagnostics: Vec::new(),
     })
 }

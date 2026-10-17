@@ -399,7 +399,34 @@ fn big_snapshot() -> FunctionSnapshot {
     let spans = (1..=BIG_C_LINES)
         .map(|line| crate::view::CSpan { line, addrs: vec![MSHTML_TEXT.0 + u64::from(line) * 4] })
         .collect();
-    FunctionSnapshot { c, c_header_lines: 1, spans, ..FunctionSnapshot::default() }
+    let c_symbols = big_c_symbols(&body);
+    FunctionSnapshot { c, c_header_lines: 1, spans, c_symbols, ..FunctionSnapshot::default() }
+}
+
+/// Спаны имён тела [`big_c_body`], как их дала бы печать (C-SPAN): `sub_…`
+/// — функции, `KERNEL32.dll!GetProcAddress` — импорт.
+fn big_c_symbols(body: &str) -> Vec<crate::view::CSymbol> {
+    use crate::view::{CSymbol, CSymbolTarget};
+    const IMPORT: &str = "KERNEL32.dll!GetProcAddress";
+    let mut out = Vec::new();
+    for (i, text) in body.lines().enumerate() {
+        let line = i as u32 + 1;
+        let at = |start: usize, len: usize, target| CSymbol {
+            line,
+            col_start: start as u32 + 1,
+            col_end: (start + len) as u32 + 1,
+            target,
+        };
+        if let Some(start) = text.find("sub_") {
+            let hex = text[start + 4..].bytes().take_while(u8::is_ascii_hexdigit).count();
+            let addr = u64::from_str_radix(&text[start + 4..start + 4 + hex], 16).unwrap_or(0);
+            out.push(at(start, 4 + hex, CSymbolTarget::Function(addr)));
+        }
+        if let Some(start) = text.find(IMPORT) {
+            out.push(at(start, IMPORT.len(), CSymbolTarget::Import(0)));
+        }
+    }
+    out
 }
 
 /// Вкладка размера mshtml, текущая функция — с [`big_snapshot`].
@@ -487,9 +514,11 @@ fn c_pane_of_a_big_function() {
         _ => 0,
     };
     let (idle, scroll, bytes) = pane_frames(&mut app, paint_c);
-    let model = app.tables.get(&ID).map_or(0, |t| t.c_pane.model.heap_bytes());
+    let pane = app.tables.get(&ID).map(|t| &t.c_pane.model);
+    let model = pane.map_or(0, crate::c_view::CModel::heap_bytes);
+    let fallback = pane.map_or(0, crate::c_view::CModel::fallback_refs);
     println!(
-        "FRAME_COST (1) c_lines={BIG_C_LINES} c_bytes={text} idle_frame_ms={idle:.3} scroll_frame_ms={scroll:.3} galley_bytes={bytes} model_bytes={model}"
+        "FRAME_COST (1) c_lines={BIG_C_LINES} c_bytes={text} idle_frame_ms={idle:.3} scroll_frame_ms={scroll:.3} galley_bytes={bytes} model_bytes={model} fallback_refs={fallback}"
     );
 }
 

@@ -166,6 +166,7 @@ fn snap_with_spans(spans: Vec<CSpan>) -> FunctionSnapshot {
         c: "#include\nint sub() {\n    return a0;\n}\n".into(),
         c_header_lines: 0,
         spans,
+        c_symbols: Vec::new(),
         c_truncated: None,
         cfg: Vec::new(),
         cfg_conditional: Default::default(),
