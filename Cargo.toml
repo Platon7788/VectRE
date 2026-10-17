@@ -135,7 +135,7 @@ prof-symbols = { path = "../useful-lib/prof-symbols" }
 egui-prof  = { path = "../egui-custom-mods/egui-prof" }
 # Звуковые сигналы UI (`sound.rs`): только вывод (cpal/WASAPI) и декодер
 # mp3 — ни записи, ни остальных кодеков, ни dither. Файлы вшиты в бинарник.
-rodio = { version = "0.22.2", default-features = false, features = ["playback", "symphonia-mp3"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3"] }
 
 # Тот же декодер, что в remu64. Расхождение версий превратило бы «другая
 # инструкция» в «другая семантика» в оракуле стадии A2.
@@ -159,6 +159,11 @@ salsa      = "0.28.5"
 # Приколочен: апгрейт формата файла — отдельное решение, не `cargo update`.
 # 4.3.0 (2026-09-23): файлы 4.2 открываются и пишутся без миграции
 # (`schema_test` + ручная проверка `vectre project open` на файле от 4.2).
+# 4.4.0 (2026-10-13) НЕ взят (DEPS-1, 2026-10-17): `&str` получил
+# `Value::NICHE`, кодирование и имя типа `Option<&str>` сменились — таблицы
+# `images` (`ImageRow`) и `ops` (`OpRow`) существующих `.vectre` не открылись
+# бы (`TableTypeMismatch`). Переход — отдельная стадия с миграцией схемы
+# (чтение старых таблиц через тип без ниши, тест на файле 4.3).
 redb       = "=4.3.0"
 clap       = { version = "4.6", features = ["derive"] }
 proptest   = { version = "1.11", default-features = false, features = ["std", "bit-set"] }

@@ -162,6 +162,20 @@ impl TreeNode for ImportNode {
                 .replace("{name}", name),
         })
     }
+
+    /// Ключ узла — переживает пересборку арены (фильтр, сортировка,
+    /// каталог): выделение, курсор и прокрутка переносятся по нему
+    /// ([`ImportsTree::ensure`]). Библиотека — по подписи группы, импорт —
+    /// по группе и IAT-слоту (в группе слот уникален).
+    fn key(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        match self {
+            Self::Library { name, .. } => (0u8, name).hash(&mut h),
+            Self::Import { library, iat_addr, .. } => (1u8, library, iat_addr).hash(&mut h),
+        }
+        Some(h.finish())
+    }
 }
 
 /// Пара «узел → id арены»: возврат из [`ImportsTree::node_of`] и
@@ -213,20 +227,16 @@ impl ImportsTree {
         // Активный фильтр раскрывает все группы (не хотим прятать
         // совпадения); свёрнутость запомнена, но сейчас не применяется.
         let apply_collapsed = needle.is_empty();
-        let (arena, shown) = build_arena(
-            src,
-            needle,
-            sort,
-            bits,
-            loc,
-            if apply_collapsed { &self.collapsed } else { &EMPTY_COLLAPSED },
-        );
+        let collapsed = if apply_collapsed { &self.collapsed } else { &EMPTY_COLLAPSED };
+        let (mut arena, shown) = build_arena(src, needle, sort, bits, loc, collapsed);
+        // Выделение, якорь, курсор и прокрутка — на новую арену по ключам
+        // узлов (egui-vtree `remap_by_key`); раскрытие — правило Импортов
+        // (фильтр раскрывает всё, свёрнутость библиотек — по имени).
+        crate::vtable::remap_keeping_expansion(&mut self.state, &self.arena, &mut arena);
         self.arena = arena;
         self.shown = shown;
         self.key = Some(ImportsKey { catalog_version, needle: needle.to_owned(), sort, bits, loc });
         self.rebuilt_gen = self.rebuilt_gen.wrapping_add(1);
-        // Курсор/выделение переносить нельзя — id узлов новой арены другие;
-        // виджет сам почистит стало-невалидные ссылки.
     }
 
     /// Число фактических пересборок арены (тесты; UI-6 — отметка экспорта:
@@ -363,13 +373,22 @@ fn build_arena(
                 },
             );
         }
-        // По умолчанию библиотека раскрыта — `TreeArena::add_root` создаёт
-        // узел свёрнутым; наш UX хочет обратного (импорты сразу видны).
-        // Свёрнутые пользователем DLL остаются в `collapsed` — не
-        // разворачиваем их.
-        let _ = arena.set_expanded(root, !collapsed.contains(&lib));
     }
+    apply_expansion(&mut arena, collapsed);
     (arena, shown)
+}
+
+/// Раскрытие библиотек Импортов: по умолчанию раскрыта — `add_root`
+/// создаёт узел свёрнутым, а наш UX хочет обратного (импорты сразу видны);
+/// свёрнутые пользователем DLL (`collapsed`, по имени) — свёрнуты.
+fn apply_expansion(arena: &mut TreeArena<ImportNode>, collapsed: &HashSet<String>) {
+    for root in arena.roots().to_vec() {
+        let open = match arena.get(root).map(|n| n.data()) {
+            Some(ImportNode::Library { name, .. }) => !collapsed.contains(name),
+            _ => continue,
+        };
+        let _ = arena.set_expanded(root, open);
+    }
 }
 
 /// Подпись группы импортов: `{importer} → {library}` у дампа, `library`
@@ -662,6 +681,45 @@ mod tests {
         tree.ensure(&rows, 1, "a", Some((IMP_COL_NAME, true)), 64, Locale::Ru);
         assert_eq!(tree_summary(&tree), ["ntdll.dll(1)+"]);
         assert_eq!(child_names(&tree, 0), ["A"]);
+    }
+
+    /// Выделенный импорт переживает пересборку арены (сортировка, фильтр,
+    /// новый каталог): `remap_by_key` переносит выделение по ключу узла, а
+    /// не теряет его, как раньше; правило раскрытия Импортов — поверх.
+    #[test]
+    fn the_selected_import_survives_a_rebuild() {
+        let rows = vec![
+            imp_row(0x10, "A", "ntdll.dll", None),
+            imp_row(0x20, "B", "KERNEL32.dll", None),
+            imp_row(0x30, "C", "KERNEL32.dll", None),
+        ];
+        let mut tree = crate::catalog_rows::ImportsTree::default();
+        tree.ensure(&rows, 1, "", None, 64, Locale::Ru);
+        let selected_name = |tree: &crate::catalog_rows::ImportsTree| -> Vec<String> {
+            tree.state
+                .selected()
+                .filter_map(|id| match tree.arena.get(id).map(|n| n.data()) {
+                    Some(ImportNode::Import { name, .. }) => Some(name.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let k32 = tree.arena.roots()[1];
+        let c = tree.arena.get(k32).unwrap().children()[1];
+        tree.state.select(c);
+        assert_eq!(selected_name(&tree), ["C"]);
+        // Сортировка по имени — K32 и ntdll меняются местами.
+        tree.ensure(&rows, 1, "", Some((IMP_COL_NAME, true)), 64, Locale::Ru);
+        assert_eq!(selected_name(&tree), ["C"], "sort");
+        // Фильтр, под которым «C» видно, — выделение на месте.
+        tree.ensure(&rows, 1, "kernel", Some((IMP_COL_NAME, true)), 64, Locale::Ru);
+        assert_eq!(selected_name(&tree), ["C"], "filter");
+        // Новый каталог (та же строка) — тоже.
+        tree.ensure(&rows, 2, "kernel", Some((IMP_COL_NAME, true)), 64, Locale::Ru);
+        assert_eq!(selected_name(&tree), ["C"], "catalog");
+        // Фильтр без «C» — выделения нет: узла с этим ключом нет.
+        tree.ensure(&rows, 2, "ntdll", Some((IMP_COL_NAME, true)), 64, Locale::Ru);
+        assert!(selected_name(&tree).is_empty());
     }
 
     #[test]
