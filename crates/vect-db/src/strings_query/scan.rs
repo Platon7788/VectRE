@@ -370,7 +370,7 @@ fn ascii_share(text: &str) -> u32 {
         n += 1;
         a += u32::from(c.is_ascii());
     }
-    if n == 0 { 0 } else { a * 1000 / n }
+    (a * 1000).checked_div(n).unwrap_or(0)
 }
 
 /// Байт отрезка `bytes` под индексом `i`; за концом — ноль, если за отрезком
@@ -511,7 +511,7 @@ fn utf16_at(bytes: &[u8], zero_after: bool, i: usize, be: bool) -> Try {
 
 /// UTF-16LE/BE по чётным адресам. `base` — адрес `bytes[0]`.
 pub(super) fn scan_utf16(base: u64, bytes: &[u8], zero_after: bool, out: &mut Vec<FoundString>) {
-    let mut i = usize::from(base % 2 != 0);
+    let mut i = usize::from(!base.is_multiple_of(2));
     while i + 1 < bytes.len() {
         let le = utf16_at(bytes, zero_after, i, false);
         let be = utf16_at(bytes, zero_after, i, true);

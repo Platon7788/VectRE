@@ -77,7 +77,7 @@ impl FoundString {
 }
 
 /// Строки образа по неисполняемым секциям, по возрастанию адреса; один
-/// диапазон байт — одна строка. Это строки окна «Строки», поиска и MCP.
+/// диапазон байт — одна строка. Это строки окна «Строки» и MCP `strings`.
 #[salsa::tracked(returns(ref))]
 pub fn strings(db: &dyn Db, img: ImageInput) -> Vec<FoundString> {
     let _prof = prof_core::profile_scope!("db::strings", category = "db");
@@ -89,8 +89,8 @@ pub fn strings(db: &dyn Db, img: ImageInput) -> Vec<FoundString> {
 /// строка в коде (UTF-16 за функцией, `/MERGE:.rdata=.text`, Delphi)
 /// показывается там, только если на неё есть ссылка или она широкая
 /// (правило листинга `DataIndex::listed` в vect-ui) — «в коде только по
-/// ссылке» дизайна §6.3; окно строк, поиск и MCP берут [`strings`]. Метки
-/// строк (`string_labels`) — по этому списку.
+/// ссылке» дизайна §6.3; окно строк и MCP `strings` берут [`strings`]. Поиск
+/// и метки строк (`string_labels`) — по этому списку.
 #[salsa::tracked(returns(ref))]
 pub fn all_strings(db: &dyn Db, img: ImageInput) -> Vec<FoundString> {
     let _prof = prof_core::profile_scope!("db::all_strings", category = "db");

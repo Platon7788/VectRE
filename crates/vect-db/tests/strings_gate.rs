@@ -69,7 +69,7 @@ fn literal(name: &str) -> Option<(u64, u64)> {
 /// печатные знаки (и `\t \n \r`), с буквой или цифрой, ≥ `MIN_LEN` знаков.
 /// Своя проверка, не сканера: истина не должна опираться на проверяемое.
 fn eligible(image: &vect_image::Image, addr: u64, unit: u64, len: u64) -> bool {
-    if len < unit * (MIN_LEN as u64 + 1) || addr % unit != 0 {
+    if len < unit * (MIN_LEN as u64 + 1) || !addr.is_multiple_of(unit) {
         return false;
     }
     let Some(bytes) = image.bytes_at(addr, len as usize) else { return false };
@@ -81,7 +81,7 @@ fn eligible(image: &vect_image::Image, addr: u64, unit: u64, len: u64) -> bool {
         },
         _ => {
             let units: Vec<u16> =
-                body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                body.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
             match String::from_utf16(&units) {
                 Ok(t) => t,
                 Err(_) => return false,
