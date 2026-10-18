@@ -22,7 +22,7 @@ fn paints_without_a_window_and_shows_staged_free_samples() {
     let settings = Settings::default();
     let view = ViewState::new();
     let unlocked = HashSet::new();
-    let env = HubEnv { settings: &settings, view: &view, unlocked: &unlocked };
+    let env = HubEnv { settings: &settings, view: &view, unlocked: &unlocked, samples_dir: None };
     let mut state = ProjectModalState::default();
     assert_eq!(frame(&ctx, &mut state, &env), HubRequest::None);
     assert!(state.free_rows.is_empty());
@@ -51,7 +51,7 @@ fn a_filter_reads_every_project_a_few_at_a_time_and_finds_collapsed_matches() {
     settings.application.recent_projects = (0..10).map(|i| path(i).display().to_string()).collect();
     let view = ViewState::new();
     let unlocked = HashSet::new();
-    let env = HubEnv { settings: &settings, view: &view, unlocked: &unlocked };
+    let env = HubEnv { settings: &settings, view: &view, unlocked: &unlocked, samples_dir: None };
     let mut state = ProjectModalState::default();
     let _ = frame(&ctx, &mut state, &env);
     assert!(state.peek_wanted.is_empty(), "collapsed projects are not read without a filter");
@@ -135,7 +135,7 @@ fn deleting_an_unread_project_reads_its_samples_first() {
     settings.application.recent_projects = vec![a.display().to_string()];
     let view = ViewState::new();
     let unlocked = HashSet::new();
-    let env = HubEnv { settings: &settings, view: &view, unlocked: &unlocked };
+    let env = HubEnv { settings: &settings, view: &view, unlocked: &unlocked, samples_dir: None };
     let mut state = ProjectModalState::default();
     let _ = frame(&ctx, &mut state, &env);
     let id = rows::keys_of(&state.arena)[&rows::project_key(&a)];
@@ -204,7 +204,8 @@ fn the_analyzed_badge_follows_the_functions_of_the_image() {
         s
     };
     {
-        let env = HubEnv { settings: &settings, view: &view, unlocked: &unlocked };
+        let env =
+            HubEnv { settings: &settings, view: &view, unlocked: &unlocked, samples_dir: None };
         let _ = frame(&ctx, &mut state, &env);
         // The first frame forgets old lists and asks for the current one.
         assert_eq!(state.take_peek_wanted(), std::slice::from_ref(&cur));
@@ -222,7 +223,8 @@ fn the_analyzed_badge_follows_the_functions_of_the_image() {
     assert_eq!(state_of(&state), Locale::Ru.t(Key::HubStOpen));
     view.set_functions(1, Vec::new(), None);
     {
-        let env = HubEnv { settings: &settings, view: &view, unlocked: &unlocked };
+        let env =
+            HubEnv { settings: &settings, view: &view, unlocked: &unlocked, samples_dir: None };
         let _ = frame(&ctx, &mut state, &env);
     }
     assert_eq!(state_of(&state), Locale::Ru.t(Key::HubSampleAnalyzed));
@@ -314,8 +316,12 @@ mod dnd_ui {
         }
 
         fn run(&mut self, input: egui::RawInput) -> FrameOutput {
-            let env =
-                HubEnv { settings: &self.settings, view: &self.view, unlocked: &self.unlocked };
+            let env = HubEnv {
+                settings: &self.settings,
+                view: &self.view,
+                unlocked: &self.unlocked,
+                samples_dir: None,
+            };
             let state = &mut self.state;
             self.rig.run(input, |ui| {
                 let _ = show(ui, &vect_theme::NXT_DARK, Locale::En, &env, state);

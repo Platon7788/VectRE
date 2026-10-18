@@ -241,6 +241,11 @@ pub struct UndoOriginArgs {
     /// без него отказ со списком; при одном — он.
     #[serde(default)]
     pub project: Option<String>,
+    /// SCR-2: образ без проекта — откатить свои правки в его хранилище
+    /// образца (там, куда легли `rename` / `set_comment` / `make_function`
+    /// без проекта). Образ проекта — то же, что `project` его вкладки.
+    #[serde(default)]
+    pub image: Option<String>,
 }
 
 /// Ответ `undo_origin`.

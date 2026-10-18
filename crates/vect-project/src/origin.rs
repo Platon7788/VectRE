@@ -47,6 +47,20 @@ pub fn is_agent(origin: &str) -> bool {
     origin.starts_with("agent:")
 }
 
+/// Происхождение правок, перенесённых импортом знаний (SCR-2,
+/// [`Project::import_knowledge`](crate::Project::import_knowledge)): `import:sample:<sha256[..16]>` — из хранилища
+/// образца в проект, `import:project:<имя файла>` — из проекта в хранилище.
+#[must_use]
+pub fn import(source: &str) -> String {
+    format!("import:{source}")
+}
+
+/// Правка импорта знаний (не человека и не агента).
+#[must_use]
+pub fn is_import(origin: &str) -> bool {
+    origin.starts_with("import:")
+}
+
 /// Подпись происхождения для людей: имя агента без префикса, `human` как
 /// есть.
 #[must_use]
@@ -64,7 +78,7 @@ pub(crate) fn as_plain(r: Result<Result<Option<String>, Refusal>, Error>) -> Res
 type OpOriginRow = (&'static str, u64, Option<&'static str>, u64);
 const OP_ORIGINS: TableDefinition<u64, OpOriginRow> = TableDefinition::new("op_origins");
 /// `(вид, образ, rva)` → (происхождение, мс).
-type OwnerKey = (u8, u64, u64);
+pub(crate) type OwnerKey = (u8, u64, u64);
 const OWNERS: TableDefinition<OwnerKey, (&str, u64)> = TableDefinition::new("owners");
 
 /// Завести таблицы происхождения (схема 5 заводит их явно).
@@ -86,7 +100,7 @@ pub enum ItemKind {
 }
 
 impl ItemKind {
-    fn code(self) -> u8 {
+    pub(crate) fn code(self) -> u8 {
         match self {
             Self::Name => 1,
             Self::Comment => 2,
@@ -193,7 +207,7 @@ fn now_ms() -> u64 {
 }
 
 /// Владелец элемента в транзакции записи; нет строки — `None`.
-fn owner_in(txn: &WriteTransaction, key: OwnerKey) -> Result<Option<Owner>, Error> {
+pub(crate) fn owner_in(txn: &WriteTransaction, key: OwnerKey) -> Result<Option<Owner>, Error> {
     let owners = txn.open_table(OWNERS).map_err(Error::from_redb)?;
     let got = owners.get(key).map_err(Error::from_redb)?;
     Ok(got.map(|v| {
@@ -212,7 +226,7 @@ fn set_owner(txn: &WriteTransaction, key: OwnerKey, owner: Option<&Owner>) -> Re
 }
 
 /// Записать происхождение правки `seq` и нового владельца элемента.
-fn record(
+pub(crate) fn record(
     txn: &WriteTransaction,
     seq: u64,
     key: OwnerKey,

@@ -80,6 +80,12 @@ impl VectServer {
         Ok(())
     }
 
+    /// SCR-2: запись в образ слота — до проверки адреса (она может стоить
+    /// поиска функций большого образа): нет файла знаний — отказ сразу.
+    fn require_target(&self, slot: &ImageSlot) -> Result<(), McpError> {
+        self.ws.can_write(slot).map_err(invalid)
+    }
+
     /// Проверка адреса записи в проект (RV-H 34): `None` — годится, иначе
     /// ответ-отказ с текстом (`is_error`, как у чтений: аргумент верный,
     /// образ на него не отвечает).
@@ -160,16 +166,26 @@ impl VectServer {
 impl VectServer {
     #[tool(
         name = "undo_origin",
-        description = "Откатить все свои правки в открытом проекте (`rename`, `set_comment`, `make_function` этого агента) в обратном порядке. Элемент, который после тебя менял кто-то другой (человек или другой агент), пропускается — в ответе: сколько откачено и что пропущено (кем изменено). Чужие правки не трогает. `project` — в каком проекте (путь `.vectre` или имя): у GUI-хоста с несколькими открытыми проектами обязателен, без него — отказ со списком; ответ называет проект.",
+        description = "Откатить все свои правки в открытом проекте (`rename`, `set_comment`, `make_function` этого агента) в обратном порядке. Элемент, который после тебя менял кто-то другой (человек или другой агент), пропускается — в ответе: сколько откачено и что пропущено (кем изменено). Чужие правки не трогает. `project` — в каком проекте (путь `.vectre` или имя): у GUI-хоста с несколькими открытыми проектами обязателен, без него — отказ со списком; ответ называет проект. `image` без проекта — откат в его хранилище образца.",
         output_schema = schema_for_type::<UndoOriginOut>()
     )]
     async fn undo_origin(
         &self,
-        Parameters(UndoOriginArgs { project }): Parameters<UndoOriginArgs>,
+        Parameters(UndoOriginArgs { project, image }): Parameters<UndoOriginArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.require_project()?;
+        let slot = match &image {
+            Some(image) => {
+                let slot = self.slot(image)?;
+                self.require_target(&slot)?;
+                Some(slot)
+            }
+            None => {
+                self.require_project()?;
+                None
+            }
+        };
         let agent = crate::caller::current().label;
-        let (reverted, skipped, project) = match self.ws.undo_origin(project).await {
+        let (reverted, skipped, project) = match self.ws.undo_origin(project, slot).await {
             Ok(r) => r,
             Err(e) => return project_failed(e),
         };
@@ -192,7 +208,7 @@ impl VectServer {
 
     #[tool(
         name = "rename",
-        description = "Задать overlay-имя функции в открытом `.vectre` (`project_open` заранее). Адрес — начало найденной функции (`function` → `found: true`; иначе сначала `make_function`), имя — до 512 байт без управляющих символов. Пустое `name` снимает overlay. Пишется через журнал с твоим именем агента: `undo` в UI вернёт прежнее, `undo_origin` откатит все твои правки. Имя, поставленное человеком, не перезаписывается — ответ с isError `human_owned: …` (оставь комментарий рядом); `expect` — имя, которое ты видел: сейчас другое — isError `conflict: …`.",
+        description = "Задать overlay-имя функции в открытом `.vectre` (без проекта — в хранилище образца). Адрес — начало найденной функции (`function` → `found: true`; иначе сначала `make_function`), имя — до 512 байт без управляющих символов. Пустое `name` снимает overlay. Пишется через журнал с твоим именем агента: `undo` в UI вернёт прежнее, `undo_origin` откатит все твои правки. Имя, поставленное человеком, не перезаписывается — ответ с isError `human_owned: …` (оставь комментарий рядом); `expect` — имя, которое ты видел: сейчас другое — isError `conflict: …`.",
         output_schema = schema_for_type::<RenameOut>()
     )]
     async fn rename(
@@ -203,7 +219,7 @@ impl VectServer {
         let slot = self.slot(&image)?;
         let name = name.trim().to_owned();
         check_text("name", &name, MAX_NAME, false)?;
-        self.require_project()?;
+        self.require_target(&slot)?;
         // RV-H 34: имя — функции образа (с seed'ами проекта); снять overlay
         // можно и там, где функции больше нет, но не вне образа.
         let target = if name.is_empty() { Target::Mapped } else { Target::Function };
@@ -227,7 +243,7 @@ impl VectServer {
 
     #[tool(
         name = "set_comment",
-        description = "Установить комментарий по адресу в открытом `.vectre` (`project_open` заранее). Адрес — байт образа, текст — до 16 КиБ. Пустое `text` — удалить комментарий (журнал сохраняет обе версии, `undo` вернёт; `undo_origin` откатит все твои правки). Комментарий человека не перезаписывается — isError `human_owned: …`; `expect` — комментарий, который ты видел (пусто — не было): сейчас другой — isError `conflict: …`.",
+        description = "Установить комментарий по адресу в открытом `.vectre` (без проекта — в хранилище образца). Адрес — байт образа, текст — до 16 КиБ. Пустое `text` — удалить комментарий (журнал сохраняет обе версии, `undo` вернёт; `undo_origin` откатит все твои правки). Комментарий человека не перезаписывается — isError `human_owned: …`; `expect` — комментарий, который ты видел (пусто — не было): сейчас другой — isError `conflict: …`.",
         output_schema = schema_for_type::<SetCommentOut>()
     )]
     async fn set_comment(
@@ -238,7 +254,7 @@ impl VectServer {
         let slot = self.slot(&image)?;
         let text = text.trim().to_owned();
         check_text("text", &text, MAX_COMMENT, true)?;
-        self.require_project()?;
+        self.require_target(&slot)?;
         // RV-H 34: комментарий — к байту образа, а не к адресу, которого нет.
         if let Some(refusal) = self.check_target(&slot, addr, Target::Mapped, ctx.ct).await? {
             return Ok(refusal);
@@ -254,7 +270,7 @@ impl VectServer {
 
     #[tool(
         name = "make_function",
-        description = "«Сделать функцией» (P в IDA): пометить адрес началом функции в открытом `.vectre` (`project_open` заранее) — seed проекта и входа базы; следующий `functions` находит её и её вызываемых. Адрес — байт исполняемой секции образа. Пишется через журнал: `undo` в UI вернёт.",
+        description = "«Сделать функцией» (P в IDA): пометить адрес началом функции в открытом `.vectre` (без проекта — в хранилище образца) — seed проекта и входа базы; следующий `functions` находит её и её вызываемых. Адрес — байт исполняемой секции образа. Пишется через журнал: `undo` в UI вернёт.",
         output_schema = schema_for_type::<MakeFunctionOut>()
     )]
     async fn make_function(
@@ -263,7 +279,7 @@ impl VectServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
-        self.require_project()?;
+        self.require_target(&slot)?;
         // Seed — только в коде: как «Сделать функцией» GUI
         // (`MakeFunctionNotCode`), текстом `vectre` для адреса вне кода.
         if let Some(refusal) = self.check_target(&slot, addr, Target::Code, ctx.ct).await? {

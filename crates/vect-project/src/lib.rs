@@ -31,6 +31,7 @@
 mod annotations;
 mod file_id;
 mod images;
+mod import;
 mod index;
 mod knowledge;
 mod migrate;
@@ -42,6 +43,7 @@ mod sharing;
 
 pub use file_id::{FileId, FileMeta};
 pub use images::{ImageBundle, PreparedImage, hash_file, prepare_image};
+pub use import::ImportReport;
 pub use index::{CheckedIndex, FunctionIndex, FunctionIndexRow, IndexCandidate, IndexSource};
 pub use migrate::backup_path;
 use migrate::{backup_file, check_schema, migrate, schema_of, v1_names};

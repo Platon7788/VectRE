@@ -361,6 +361,9 @@ pub struct App {
     /// Значение — файла не было до этой правки (APPDIR: ответ писателя
     /// говорит тостом, где он создан).
     pub(crate) sample_stores: HashMap<PathBuf, bool>,
+    /// SCR-2: вкладки без проекта, чьё хранилище перечитывается с заменой
+    /// знаний в виде (после отмены по происхождению).
+    pub(crate) store_reloads: HashSet<u64>,
     /// MG-1: seed'ы «Сделать функцией» образов проекта (`image_id` → ключи
     /// `VA − база`), как их знает App: с диска при открытии и reload,
     /// плюс свои правки. Всё множество образа уходит живому слоту
@@ -563,6 +566,7 @@ impl App {
             unacked_renames: Vec::new(),
             unacked_comments: Vec::new(),
             sample_stores: HashMap::new(),
+            store_reloads: HashSet::new(),
             project_seeds: BTreeMap::new(),
             unacked_seeds: Vec::new(),
             seed_rev: 0,
@@ -777,6 +781,7 @@ mod export;
 mod heaps;
 mod hub;
 mod jobs;
+mod knowledge_moves;
 mod listing;
 pub(crate) mod listing_recovery;
 mod listing_xrefs;

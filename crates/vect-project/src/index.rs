@@ -172,6 +172,11 @@ impl Project {
         }
     }
 
+    /// Есть ли у образа сохранённый индекс функций (любого штампа).
+    pub fn has_function_index(&self, image_id: u64) -> Result<bool, Error> {
+        Ok(self.function_index_raw(image_id)?.is_some())
+    }
+
     /// Шаг 1 (под замком, дёшево): сохранённый индекс, чей штамп сходится
     /// с записью образа, текущими seed'ами и версией обнаружения
     /// `analyzer`. Файл образа не читается.

@@ -33,20 +33,124 @@ pub fn store_path(samples_dir: &Path, sha256: &[u8; 32]) -> PathBuf {
     samples_dir.join(&h[..2]).join(format!("{h}.vectre"))
 }
 
-/// Знания хранилища образца ([`Project::sample_knowledge`]): ключи — RVA
-/// (ключ аннотации, [`annotation_key`]).
+/// Знания пользователя об образе ([`Project::sample_knowledge`],
+/// [`Project::image_knowledge`]): ключи — RVA (ключ аннотации,
+/// [`annotation_key`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Knowledge {
     pub names: BTreeMap<u64, String>,
     pub comments: BTreeMap<u64, String>,
     pub seeds: Vec<u64>,
+    /// Решения об областях кода: RVA начала → `include` / `exclude`.
+    pub regions: BTreeMap<u64, String>,
 }
 
 impl Knowledge {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.names.is_empty() && self.comments.is_empty() && self.seeds.is_empty()
+        self.names.is_empty()
+            && self.comments.is_empty()
+            && self.seeds.is_empty()
+            && self.regions.is_empty()
     }
+}
+
+/// SCR-2: что лежит в хранилище образца — для хаба («есть сохранённый
+/// анализ») и `samples_recent`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreSummary {
+    pub names: usize,
+    pub comments: usize,
+    pub seeds: usize,
+    pub regions: usize,
+    /// Сохранён индекс функций (для текущей версии обнаружения или нет).
+    pub function_index: bool,
+}
+
+impl StoreSummary {
+    /// В хранилище нечего показывать.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Сводка хранилища `path` на чтение (общий замок, файл не меняется);
+/// нет файла — `Ok(None)`. Файл — не хранилище образца — ошибка.
+///
+/// # Errors
+/// Ввод-вывод, замок дольше паузы повторов, чужой файл.
+pub fn summary(path: &Path) -> Result<Option<StoreSummary>, Error> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let held = open_patiently(path, true, PEER_WAIT)?;
+    if !held.is_sample_store()? {
+        return Err(Error::NotAVectre(format!("{} is not a sample store", path.display())));
+    }
+    let k = held.sample_knowledge()?;
+    let id = held.sample_image_id()?;
+    Ok(Some(StoreSummary {
+        names: k.names.len(),
+        comments: k.comments.len(),
+        seeds: k.seeds.len(),
+        regions: k.regions.len(),
+        function_index: held.has_function_index(id)?,
+    }))
+}
+
+/// Хранилища образцов под `samples_dir`: путь каждого `<sha>.vectre` в
+/// подкаталогах по первому байту (временные файлы создания пропускаются).
+/// Нет каталога — пусто.
+#[must_use]
+pub fn list(samples_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(dirs) = std::fs::read_dir(samples_dir) else { return out };
+    for dir in dirs.flatten() {
+        let name = dir.file_name();
+        let name = name.to_string_lossy();
+        if name.len() != 2 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(dir.path()) else { continue };
+        for f in files.flatten() {
+            let p = f.path();
+            let stem_ok = p
+                .file_stem()
+                .is_some_and(|s| s.len() == 64 && s.to_string_lossy().starts_with(&*name));
+            if stem_ok && p.extension().is_some_and(|e| e == "vectre") {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Убрать хранилище образца (SCR-2, «Очистить сохранённый анализ»):
+/// файл и его копии миграции рядом. Нет файла — `Ok(false)`.
+///
+/// # Errors
+/// Ввод-вывод (файл занят другим процессом — тоже ошибка, ничего не удалено).
+pub fn remove(path: &Path) -> std::io::Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+        let prefix = format!("{}.v", name.to_string_lossy());
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                if n.starts_with(&prefix) && n.ends_with(".bak") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Открыть хранилище образца `image` по пути `path` на запись; нет файла —
@@ -157,17 +261,13 @@ impl Project {
         }
     }
 
-    /// Знания единственного образа хранилища: имена, комментарии, seed'ы.
+    /// Знания единственного образа хранилища: имена, комментарии, seed'ы,
+    /// решения об областях.
     ///
     /// # Errors
     /// Ошибка чтения или не одна запись `images`.
     pub fn sample_knowledge(&self) -> Result<Knowledge, Error> {
-        let id = self.sample_image_id()?;
-        Ok(Knowledge {
-            names: self.names_of_image(id)?,
-            comments: self.comments_of_image(id)?,
-            seeds: self.user_functions_of_image(id)?,
-        })
+        self.image_knowledge(self.sample_image_id()?)
     }
 }
 

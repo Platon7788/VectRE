@@ -1,0 +1,64 @@
+//! SCR-2: строки сохранённого анализа образца без проекта — «Сохранить» во
+//! вкладке без проекта, хаб («есть сохранённый анализ», очистить, импорт в
+//! проект и обратно). Продолжение таблицы `keys.rs` через `edit_keys!`: тот
+//! же формат `Имя => ("ru", "en")`.
+
+/// Дописать строки этой темы (и `$more`) к таблице `$then!` вслед за
+/// `edit_keys!`.
+macro_rules! sample_keys {
+    ($then:ident $(, $($more:tt)*)?) => {
+        edit_keys! { $then,
+    SaveNowSample => (
+        "Сохранить список функций в хранилище образца (Ctrl+S)",
+        "Save the function list to the sample store (Ctrl+S)",
+    ),
+    SaveHasUnsavedSample => (
+        "Список функций не сохранён — сохранить в хранилище образца (Ctrl+S)",
+        "The function list is not saved — save it to the sample store (Ctrl+S)",
+    ),
+    SaveDoneIndexSample => (
+        "Сохранено в хранилище образца: индекс функций «{name}» — {n} функций. Имена, комментарии и «Сделать функцией» пишутся туда сразу, по каждой правке",
+        "Saved to the sample store: the function index of «{name}» — {n} functions. Names, comments and Make function go there at once, edit by edit",
+    ),
+    /// Отметка строки хаба: у образца есть хранилище образца.
+    HubStoredMark => ("сохранённый анализ", "saved analysis"),
+    HubStoredTip => (
+        "Сохранённый анализ без проекта: {path}",
+        "Saved analysis without a project: {path}",
+    ),
+    HubImportStored => (
+        "Импортировать сохранённый анализ",
+        "Import the saved analysis",
+    ),
+    HubClearStored => ("Очистить сохранённый анализ…", "Clear the saved analysis…"),
+    HubConfirmClearTitle => ("Очистить сохранённый анализ?", "Clear the saved analysis?"),
+    HubConfirmClearBody => (
+        "Сохранённый анализ «{name}» без проекта ({store}) будет удалён: имена, комментарии, «Сделать функцией», решения об областях и индекс функций этого образца вне проектов. Проекты не затрагиваются.",
+        "The saved analysis of «{name}» without a project ({store}) will be deleted: names, comments, Make function, region decisions and the function index of this sample outside projects. Projects are not touched.",
+    ),
+    HubConfirmClear => ("Очистить", "Clear"),
+    HubConfirmAnnotationsKept => (
+        "Семплов уходит из проектов: {n}. Их имена функций, комментарии, «Сделать функцией» и решения об областях перейдут в сохранённый анализ образца без проекта; индекс функций в прежнем проекте будет потерян.",
+        "Samples leaving projects: {n}. Their function names, comments, Make function and region decisions move into the sample's saved analysis without a project; the function index in the old project is lost.",
+    ),
+    KnowledgeImported => (
+        "Сохранённый анализ перенесён в «{project}»: имён {names}, комментариев {comments}, «Сделать функцией» {seeds}, решений об областях {regions}; бывшее в проекте не тронуто ({kept})",
+        "The saved analysis went into «{project}»: {names} names, {comments} comments, {seeds} Make function, {regions} region decisions; what the project had stays ({kept})",
+    ),
+    KnowledgeExported => (
+        "Знания образца из «{project}» сохранены в его анализе без проекта: имён {names}, комментариев {comments}, «Сделать функцией» {seeds}, решений об областях {regions}",
+        "The sample's knowledge from «{project}» is kept in its analysis without a project: {names} names, {comments} comments, {seeds} Make function, {regions} region decisions",
+    ),
+    KnowledgeFailed => (
+        "Сохранённый анализ не перенесён: {err}",
+        "The saved analysis was not moved: {err}",
+    ),
+    StoreCleared => ("Сохранённый анализ образца удалён", "The sample's saved analysis is deleted"),
+    StoreClearOpenTab => (
+        "«{name}» открыт вкладкой без проекта — закройте её, затем очистите сохранённый анализ",
+        "«{name}» is open in a tab without a project — close it, then clear the saved analysis",
+    ),
+            $($($more)*)?
+        }
+    };
+}

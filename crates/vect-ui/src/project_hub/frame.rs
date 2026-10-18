@@ -43,6 +43,7 @@ pub(crate) fn show(
     let busy = state.is_busy();
 
     dnd::sync(&ctx, state);
+    state.stores_known = env.samples_dir.is_some();
     prepare(&ctx, env, state, current, locale, &mut req);
 
     // Фильтр и отложенные изменения.
@@ -422,6 +423,8 @@ fn rebuild(
         locale.code().hash(&mut h);
         current.hash(&mut h);
         work_fp.hash(&mut h);
+        state.stores_gen.hash(&mut h);
+        env.samples_dir.hash(&mut h);
         [palette.accent, palette.ok, palette.warn, palette.danger].hash(&mut h);
         h.finish()
     };
@@ -448,7 +451,20 @@ fn rebuild(
     let work = |project: &Path, record: u64| work_state(env.view, env.unlocked, project, record);
     let expanded_set = &state.expanded;
     let expanded = |p: &Path| expanded_set.contains(&path_key(p));
-    let cx = BuildCtx { locale, palette, prober: &state.prober, work: &work, expanded: &expanded };
+    // SCR-2: отметка «сохранённый анализ» — есть ли файл хранилища
+    // (`stat` на строку при пересборке, не на кадр).
+    let stored = |sha: &[u8; 32]| {
+        let path = vect_project::samples::store_path(env.samples_dir?, sha);
+        path.is_file().then_some(path)
+    };
+    let cx = BuildCtx {
+        locale,
+        palette,
+        prober: &state.prober,
+        work: &work,
+        expanded: &expanded,
+        stored: &stored,
+    };
     let mut arena = rows::build_tree(&state.view, &cx);
     let free_rows = rows::build_free(&state.view, &cx);
 

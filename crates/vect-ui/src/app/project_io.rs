@@ -102,6 +102,15 @@ impl App {
     /// touching open tabs or snapshots.
     pub(super) fn reload_project_overlay(&mut self) {
         let loc = self.locale();
+        // SCR-2: текущая вкладка без проекта — её хранилище образца
+        // (правки другого процесса, `vectre-mcp` без проекта).
+        if let Some(id) = self.view.current_tab().filter(|&id| {
+            self.view.project_of_tab(id).is_none() && self.readable_knowledge_file(id).is_some()
+        }) {
+            self.reload_sample_store(id);
+            self.toasts.push_info(loc.t(Key::ReloadDone));
+            return;
+        }
         let Some(path) = self.view.active_project().map(Path::to_path_buf) else {
             self.toasts.push_warn(loc.t(Key::ReloadNoProject));
             return;
@@ -158,6 +167,9 @@ impl App {
     pub(super) fn persist_function_index(&mut self, image_id: u64) -> bool {
         match self.function_index_job(image_id) {
             Ok(job) => {
+                // SCR-2: хранилище образца вкладки без проекта — создать до
+                // записи (задания писателя идут по порядку).
+                let _ = self.annotation_target(image_id);
                 self.send_job(job);
                 true
             }
@@ -171,16 +183,15 @@ impl App {
 
     /// Задание писателю с индексом функций образа или почему его нет.
     pub(super) fn function_index_job(&self, image_id: u64) -> Result<Job, IndexBlock> {
-        if is_scratch(image_id) {
-            return Err(if self.view.projects().is_empty() {
-                IndexBlock::NoProject
-            } else {
+        // MP-1: индекс — в проект самой вкладки; SCR-2: у вкладки без
+        // проекта — в её хранилище образца, если каталог хранилищ известен.
+        let Some(project) = self.knowledge_file(image_id) else {
+            return Err(if is_scratch(image_id) && !self.view.projects().is_empty() {
                 IndexBlock::Scratch
+            } else {
+                IndexBlock::NoProject
             });
-        }
-        // MP-1: индекс — в проект самой вкладки.
-        let project =
-            self.view.project_of_tab(image_id).ok_or(IndexBlock::NoProject)?.to_path_buf();
+        };
         if self.index_incomplete.contains(&image_id) {
             return Err(IndexBlock::SeedsUnread);
         }
@@ -294,10 +305,10 @@ impl App {
 
     /// MG-1: всё множество seed'ов образа проекта ([`Self::project_seeds`])
     /// — живому слоту его вкладки (`Job::ApplySeeds`, барьер записи пула).
-    /// Scratch-вкладка и закрытая — ничего: у первой seed'ов нет, вторая
-    /// прочитает их из `.vectre` при открытии.
+    /// Вкладка без файла знаний (scratch без хранилища) и закрытая — ничего:
+    /// у первой seed'ов нет, вторая прочитает их из `.vectre` при открытии.
     pub(super) fn push_seeds(&mut self, image_id: u64) -> Option<u64> {
-        if self.annotation_project(image_id).is_none() || !self.tab_open(image_id) {
+        if self.knowledge_file(image_id).is_none() || !self.tab_open(image_id) {
             return None;
         }
         let seeds: Arc<[u64]> = self
@@ -323,13 +334,35 @@ impl App {
     pub(super) fn apply_project_reload(
         &mut self,
         path: &Path,
-        mut overlay: BTreeMap<(u64, u64), String>,
-        mut comments: BTreeMap<(u64, u64), String>,
+        overlay: BTreeMap<(u64, u64), String>,
+        comments: BTreeMap<(u64, u64), String>,
     ) {
         let Some(slot) = self.view.project_slot(path) else {
             return;
         };
-        let mine = |id: u64| slot_of(id) == Some(slot);
+        let changed =
+            self.apply_knowledge_reload(&|id| slot_of(id) == Some(slot), overlay, comments);
+        let manual =
+            self.manual_reload.as_deref().is_some_and(|p| crate::project_hub::same_path(p, path));
+        if manual {
+            self.manual_reload = None;
+        }
+        if !changed.is_empty() || manual {
+            let loc = self.locale();
+            self.toasts.push_info(loc.t(Key::ReloadDone));
+        }
+    }
+
+    /// Снимок имён и комментариев с диска — в вид образов, о которых `mine`
+    /// говорит «да» (проект слота или, SCR-2, одна вкладка без проекта):
+    /// неподтверждённые правки пользователя — поверх снимка; у изменившихся
+    /// образов — всё, что показывает имена, заново. Возвращает их.
+    pub(super) fn apply_knowledge_reload(
+        &mut self,
+        mine: &dyn Fn(u64) -> bool,
+        mut overlay: BTreeMap<(u64, u64), String>,
+        mut comments: BTreeMap<(u64, u64), String>,
+    ) -> BTreeSet<u64> {
         // F27: неподтверждённое снятие имени — «overlay нет», не overlay `""`
         // (строка показала бы пустое имя до следующего reload).
         for u in self.unacked_renames.iter().filter(|u| mine(u.image_id)) {
@@ -346,8 +379,8 @@ impl App {
                 comments.insert((u.image_id, u.rva), u.text.clone());
             }
         }
-        let mut changed = self.view.replace_overlay(slot, overlay);
-        changed.extend(self.view.replace_comments(slot, comments));
+        let mut changed = self.view.replace_overlay_of(mine, overlay);
+        changed.extend(self.view.replace_comments_of(mine, comments));
         // RV-H H3 (17): только изменившиеся образы. Прежде reload
         // (любой — watcher на каждую запись MCP) поднимал версии строк всех
         // вкладок и перезапускал все поиски: таблицы Функций
@@ -357,15 +390,7 @@ impl App {
         for &image_id in &changed {
             self.names_changed(image_id);
         }
-        let manual =
-            self.manual_reload.as_deref().is_some_and(|p| crate::project_hub::same_path(p, path));
-        if manual {
-            self.manual_reload = None;
-        }
-        if !changed.is_empty() || manual {
-            let loc = self.locale();
-            self.toasts.push_info(loc.t(Key::ReloadDone));
-        }
+        changed
     }
 }
 

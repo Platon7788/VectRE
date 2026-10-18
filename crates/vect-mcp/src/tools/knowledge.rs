@@ -90,7 +90,7 @@ impl VectServer {
 impl VectServer {
     #[tool(
         name = "comments",
-        description = "Комментарии образа в открытом проекте с происхождением: адрес, текст, кто поставил (`human`, `agent:<имя>`) и когда. `origin` — фильтр (`human`, `agent`, `agent:<имя>`); страницами (`cursor`, `limit`). Без проекта — пусто, `no_project: true`.",
+        description = "Комментарии образа в проекте (без проекта — в хранилище образца) с происхождением: адрес, текст, кто поставил (`human`, `agent:<имя>`) и когда. `origin` — фильтр (`human`, `agent`, `agent:<имя>`); страницами (`cursor`, `limit`). Ни проекта, ни хранилища — пусто, `no_project: true`.",
         output_schema = schema_for_type::<KnowledgeOut>()
     )]
     async fn comments(

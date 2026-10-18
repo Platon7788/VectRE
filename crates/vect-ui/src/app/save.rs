@@ -82,10 +82,18 @@ impl App {
     /// этот проект, когда открыто больше одного.
     pub(crate) fn save_chip(&self) -> (bool, String) {
         let loc = self.locale();
+        let current = self.view.current_tab();
+        // SCR-2: вкладка без проекта с хранилищем образца — её индекс туда.
+        if let Some(id) = current.filter(|&id| {
+            self.view.project_of_tab(id).is_none() && self.knowledge_file(id).is_some()
+        }) {
+            let dirty = self.has_unsaved(id);
+            let key = if dirty { Key::SaveHasUnsavedSample } else { Key::SaveNowSample };
+            return (dirty, loc.t(key).to_owned());
+        }
         if self.view.projects().is_empty() {
             return (false, loc.t(Key::SaveNoProject).to_owned());
         }
-        let current = self.view.current_tab();
         let project = current.and_then(|id| Some((slot_of(id)?, self.view.project_of_tab(id)?)));
         let dirty = project.is_some_and(|(slot, _)| !self.unsaved_tabs_of(slot).is_empty());
         let tip = match project {
@@ -121,9 +129,10 @@ impl App {
         use crate::shell::{ChipTone, tool_chip_icon_tone};
         use egui_icons::icons::{ICON_SAVE, ICON_SAVE_AS};
         let tone = |dirty: bool| if dirty { ChipTone::Success } else { ChipTone::Plain };
-        let any_project = !self.view.projects().is_empty();
+        let any_target = !self.view.projects().is_empty()
+            || self.view.current_tab().is_some_and(|id| self.knowledge_file(id).is_some());
         let (dirty, tip) = self.save_chip();
-        if tool_chip_icon_tone(ui, ICON_SAVE, tone(dirty), enabled && any_project, &tip).clicked() {
+        if tool_chip_icon_tone(ui, ICON_SAVE, tone(dirty), enabled && any_target, &tip).clicked() {
             self.save_now();
         }
         if let Some((dirty, tip)) = self.save_all_chip()
@@ -138,6 +147,8 @@ impl App {
     fn save_index_explicit(&mut self, id: u64) -> Result<(), IndexBlock> {
         // UI-C-10: «сохранено» — по ответу писателя, не по нажатию.
         let job = self.function_index_job(id)?;
+        // SCR-2: хранилище образца — создать до записи.
+        let _ = self.annotation_target(id);
         self.send_job(job);
         self.save_now_pending.insert(id);
         Ok(())

@@ -146,9 +146,11 @@ impl App {
                 // DUP-1: образец уже открыт — его вкладка (`one_tab`).
                 let _ = self.opened_scratch(image, false);
             }
-            Msg::AddedImage { image, existed } => {
+            Msg::AddedImage { image, existed, project } => {
                 self.analysis.finish();
                 self.error = None;
+                // SCR-2: новая запись — с сохранённым анализом образца.
+                self.on_added_image(project, &image, existed);
                 if existed {
                     // DUP-1: образец с тем же хешем уже записан в проекте —
                     // вторая запись не заводится.
@@ -296,7 +298,7 @@ impl App {
                     offer.function_count = Some(n);
                 }
                 // UI-C-10: грязная до подтверждения записи — и при автосохранении.
-                if self.view.project_of_tab(image_id).is_some() {
+                if self.knowledge_file(image_id).is_some() {
                     self.dirty_tabs.insert(image_id);
                 }
                 if self.settings.application.autosave_functions_after_discover {
@@ -323,6 +325,7 @@ impl App {
                     }
                 }
             }
+            Msg::KnowledgeDone { op, result } => self.on_knowledge_done(op, result),
             Msg::FunctionIndexSaved { .. }
             | Msg::Renamed { .. }
             | Msg::CommentSet { .. }
@@ -534,8 +537,14 @@ impl App {
                                 Some(crate::view::LoadState::Ready(rows)) => rows.len(),
                                 _ => 0,
                             };
+                            // SCR-2: вкладка без проекта — в хранилище образца.
+                            let key = if self.view.project_of_tab(image_id).is_some() {
+                                Key::SaveDoneIndex
+                            } else {
+                                Key::SaveDoneIndexSample
+                            };
                             let text = loc
-                                .t(Key::SaveDoneIndex)
+                                .t(key)
                                 .replace("{project}", &self.project_file_name(Some(image_id)))
                                 .replace("{name}", &self.tab_file_name(image_id))
                                 .replace("{n}", &n.to_string());
@@ -543,7 +552,7 @@ impl App {
                         }
                     }
                     Err(err) => {
-                        if self.tab_open(image_id) && self.view.project_of_tab(image_id).is_some() {
+                        if self.tab_open(image_id) && self.knowledge_file(image_id).is_some() {
                             self.dirty_tabs.insert(image_id);
                         }
                         self.toasts.push_warn(loc.t(Key::IndexNotSaved).replace("{err}", &err));
@@ -660,6 +669,7 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
         | Job::SampleStore { .. }
+        | Job::Knowledge { .. }
         | Job::ReadOwners { .. }
         | Job::UndoOrigin { .. }
         | Job::MakeFunction { .. } => None,
@@ -712,6 +722,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::OpenFailed { .. }
         | Msg::RegionAsk { .. }
         | Msg::AddedImage { .. }
+        | Msg::KnowledgeDone { .. }
         | Msg::RemovedImage { .. }
         | Msg::MovedImage { .. }
         | Msg::ImageClosed { .. }

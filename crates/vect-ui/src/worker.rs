@@ -24,6 +24,7 @@ mod handle;
 mod heaps;
 #[cfg(test)]
 mod ida_listing;
+mod knowledge_jobs;
 mod memory;
 mod name_views;
 #[cfg(test)]
@@ -80,7 +81,7 @@ pub(crate) use chunk::doc_sections;
 pub(crate) use chunk_probe::ChunkProbe;
 pub(crate) use opened::open_job_image;
 pub(crate) use protocol::OwnerKey;
-pub use protocol::{Job, Msg, ProjectFileOp};
+pub use protocol::{Job, KnowledgeOp, Msg, ProjectFileOp, StoreRead};
 #[cfg(test)]
 pub use queue::{JobPriority, job_priority};
 pub use seeds::SeedsOutcome;

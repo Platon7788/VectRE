@@ -68,7 +68,8 @@ impl App {
     /// - Строка с таким `addr` уже есть → тихий debug (P дважды на
     ///   одном месте — no-op).
     pub(crate) fn make_function_here(&mut self, image_id: u64, addr: u64) {
-        let Some(project) = self.annotation_project(image_id) else {
+        // SCR-2: вкладка без проекта — seed в её хранилище образца.
+        let Some(project) = self.annotation_target(image_id) else {
             let loc = self.locale();
             self.toasts.push_info(loc.t(Key::MakeFunctionNoProject));
             return;

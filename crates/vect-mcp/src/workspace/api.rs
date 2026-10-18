@@ -168,9 +168,12 @@ impl Workspace {
     /// откачено, пропущено (кем).
     /// MP-3: `project` — в каком проекте (у GUI-хоста при нескольких
     /// открытых — обязателен); итог называет проект.
+    /// SCR-2: `image` без проекта — откат в его хранилище образца; итог
+    /// называет файл хранилища.
     pub async fn undo_origin(
         self: &Arc<Self>,
         project: Option<String>,
+        image: Option<Arc<ImageSlot>>,
     ) -> Result<(usize, Vec<String>, Option<PathBuf>), ProjectFailure> {
         let origin = crate::caller::current().origin();
         match &self.backend {
@@ -179,6 +182,11 @@ impl Workspace {
                 let (report, path) = tokio::task::spawn_blocking(move || {
                     if let Some(asked) = &project {
                         ws.own_project(asked)?;
+                    }
+                    if ws.project_path().is_none()
+                        && let Some(slot) = &image
+                    {
+                        return ws.undo_store_sync(slot, &origin).map(|(r, p)| (r, Some(p)));
                     }
                     Ok::<_, ProjectFailure>((ws.undo_origin_sync(&origin)?, ws.project_path()))
                 })
@@ -197,9 +205,10 @@ impl Workspace {
                     .collect();
                 Ok((report.reverted, skipped, path))
             }
-            Backend::Gui(g) => {
-                g.undo_origin(origin, project).await.map(|(n, skipped, p)| (n, skipped, Some(p)))
-            }
+            Backend::Gui(g) => g
+                .undo_origin(origin, project, image.as_deref())
+                .await
+                .map(|(n, skipped, p)| (n, skipped, Some(p))),
         }
     }
 

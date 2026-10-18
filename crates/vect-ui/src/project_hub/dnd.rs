@@ -241,7 +241,7 @@ pub(super) fn sync(ctx: &egui::Context, state: &mut ProjectModalState) {
 /// Семпл строки дерева как перетаскиваемый элемент.
 pub(super) fn item_of(what: &TreeWhat) -> Option<Item> {
     match what {
-        TreeWhat::Sample { project, image_id: Some(id), pending: None, meta } => {
+        TreeWhat::Sample { project, image_id: Some(id), pending: None, meta, .. } => {
             Some(Item::Stored { project: project.clone(), image_id: *id, meta: meta.clone() })
         }
         TreeWhat::Sample { project, pending: Some(seq), .. } => {

@@ -6,10 +6,10 @@
 //! `Имя => ("ru", "en")`.
 
 /// Дописать строки этой темы (и `$more`) к таблице `$then!` вслед за
-/// `edit_keys!`.
+/// `sample_keys!`.
 macro_rules! place_keys {
     ($then:ident $(, $($more:tt)*)?) => {
-        edit_keys! { $then,
+        sample_keys! { $then,
     SettingsPlaces => ("Где лежат файлы", "Where files live"),
     SettingsAppDir => ("Каталог приложения", "App directory"),
     SettingsAppDirHint => (
@@ -24,8 +24,8 @@ macro_rules! place_keys {
     ),
     SettingsSamplesDir => ("Анализ образцов без проекта", "Analysis of samples without a project"),
     SettingsSamplesDirHint => (
-        "<каталог артефактов>\\samples\\<2 знака>\\<sha256>.vectre — файл образца создаётся первой правкой (имя, комментарий) во вкладке без проекта; открытие того же образца без проекта возвращает правки.",
-        "<artifacts dir>\\samples\\<2 chars>\\<sha256>.vectre — a sample's file is made by the first edit (name, comment) in a tab without a project; opening the same sample without a project brings the edits back.",
+        "<каталог артефактов>\\samples\\<2 знака>\\<sha256>.vectre — файл образца создаётся первой правкой во вкладке без проекта (имя, комментарий, «Сделать функцией», решение об области, «Сохранить»); открытие того же образца без проекта возвращает их. Хаб показывает такие образцы как «есть сохранённый анализ».",
+        "<artifacts dir>\\samples\\<2 chars>\\<sha256>.vectre — a sample's file is made by the first edit in a tab without a project (name, comment, Make function, a region decision, Save); opening the same sample without a project brings them back. The hub marks such samples «saved analysis».",
     ),
     SettingsOpenFolder => ("Открыть", "Open"),
     SettingsNotCreatedYet => ("ещё не создан", "not created yet"),
@@ -59,8 +59,8 @@ macro_rules! place_keys {
         "«{name}» is already open without a project — its tab is selected",
     ),
     SampleInProjectHint => (
-        "«{name}» есть в открытом проекте {project}, а открыт без проекта: его имена и комментарии пойдут {where}, не в проект. Работать в проекте — откройте образец из хаба проектов.",
-        "«{name}» is in the open project {project} but opened without it: its names and comments go {where}, not into the project. To work in the project, open the sample from the project hub.",
+        "«{name}» есть в открытом проекте {project}, а открыт без проекта: его имена и комментарии пойдут {where}, не в проект. Работать в проекте — откройте образец из хаба проектов: сохранённый анализ перенесётся в проект.",
+        "«{name}» is in the open project {project} but opened without it: its names and comments go {where}, not into the project. To work in the project, open the sample from the project hub: the saved analysis is carried into the project.",
     ),
     LooseWhereStore => ("в {store}", "to {store}"),
     LooseWhereSession => (
@@ -69,14 +69,14 @@ macro_rules! place_keys {
     ),
     LooseToProjectTitle => ("Образец уже открыт без проекта", "Sample already open without a project"),
     LooseToProjectBody => (
-        "«{name}» уже открыт вкладкой без проекта. Открыть его в проекте {project}? Вкладка без проекта закроется; её имена и комментарии остаются {where} и в проект не переносятся.",
-        "«{name}» is already open in a tab without a project. Open it in project {project}? The tab without a project closes; its names and comments stay {where} and are not carried into the project.",
+        "«{name}» уже открыт вкладкой без проекта. Открыть его в проекте {project}? Вкладка без проекта закроется; её сохранённый анализ ({where}) перенесётся в проект — то, что уже есть в проекте, не меняется.",
+        "«{name}» is already open in a tab without a project. Open it in project {project}? The tab without a project closes; its saved analysis ({where}) is carried into the project — what the project already has stays.",
     ),
     LooseToProjectOpen => ("Открыть в проекте", "Open in the project"),
     LooseToProjectKeep => ("Оставить без проекта", "Keep without a project"),
     LooseClosedForProject => (
-        "Вкладка «{name}» без проекта закрыта; её имена и комментарии остаются {where}",
-        "The tab «{name}» without a project is closed; its names and comments stay {where}",
+        "Вкладка «{name}» без проекта закрыта; её сохранённый анализ ({where}) переносится в проект",
+        "The tab «{name}» without a project is closed; its saved analysis ({where}) is carried into the project",
     ),
     SampleAlreadyInProject => (
         "«{name}» уже есть в проекте (образец #{id}) — второй раз не добавлен",

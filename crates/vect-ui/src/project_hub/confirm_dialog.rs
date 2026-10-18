@@ -31,7 +31,14 @@ pub(crate) fn show_confirm(
             let annotated =
                 state.plan.ops().iter().filter(|(_, op)| matches!(op, Op::Detach { .. })).count();
             if annotated > 0 {
-                lines.push(t(Key::HubConfirmAnnotations).replace("{n}", &annotated.to_string()));
+                // SCR-2: при известном каталоге хранилищ знания уходящих
+                // образцов ложатся в их сохранённый анализ.
+                let key = if state.stores_known {
+                    Key::HubConfirmAnnotationsKept
+                } else {
+                    Key::HubConfirmAnnotations
+                };
+                lines.push(t(key).replace("{n}", &annotated.to_string()));
             }
             (t(Key::HubConfirmApplyTitle), lines, t(Key::HubConfirmApply))
         }
@@ -39,6 +46,15 @@ pub(crate) fn show_confirm(
             t(Key::HubConfirmDiscardTitle),
             vec![t(Key::HubConfirmDiscardBody).replace("{n}", &state.plan.len().to_string())],
             t(Key::HubConfirmDiscard),
+        ),
+        Confirm::ClearStored { path, store, .. } => (
+            t(Key::HubConfirmClearTitle),
+            vec![
+                t(Key::HubConfirmClearBody)
+                    .replace("{name}", &model::file_label(path))
+                    .replace("{store}", &store.display().to_string()),
+            ],
+            t(Key::HubConfirmClear),
         ),
     };
     let mut open = true;
@@ -70,6 +86,7 @@ pub(crate) fn show_confirm(
         return Some(match confirm {
             Confirm::Apply { focus, .. } => ConfirmOutcome::Apply(focus),
             Confirm::Discard => ConfirmOutcome::Discard,
+            Confirm::ClearStored { path, sha, .. } => ConfirmOutcome::ClearStored { path, sha },
         });
     }
     if !open {

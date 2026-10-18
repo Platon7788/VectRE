@@ -8,6 +8,7 @@
 //! харнесс) — только если каталог артефактов задан явно, иначе вкладка без
 //! проекта, как прежде, помнит правки только в сессии.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::worker::Job;
@@ -36,6 +37,25 @@ impl App {
         let dir = self.sample_store_dir()?;
         let img = self.view.images().iter().find(|i| i.image_id == image_id)?;
         Some(vect_project::samples::store_path(&dir, &img.sha256))
+    }
+
+    /// SCR-2: файл знаний вкладки — проект её слота или хранилище образца
+    /// (вкладка без проекта, каталог хранилищ известен), создан он уже или
+    /// нет. Им пишутся имена, комментарии, seed'ы, решения об областях и
+    /// индекс функций («Сохранить»).
+    pub(crate) fn knowledge_file(&self, image_id: u64) -> Option<PathBuf> {
+        self.annotation_project(image_id).or_else(|| self.sample_store_path(image_id))
+    }
+
+    /// SCR-2: файл знаний вкладки для чтения при загрузке (seed'ы, области,
+    /// индекс функций): хранилище — только если оно есть на диске или его
+    /// создание уже ушло писателю (задания писателя идут по порядку).
+    pub(crate) fn readable_knowledge_file(&self, image_id: u64) -> Option<PathBuf> {
+        if let Some(project) = self.annotation_project(image_id) {
+            return Some(project);
+        }
+        let store = self.sample_store_path(image_id)?;
+        (self.sample_stores.contains_key(&store) || store.is_file()).then_some(store)
     }
 
     /// Куда писать правку аннотации образа: проект (образ — его) или
@@ -70,15 +90,70 @@ impl App {
         }
     }
 
+    /// SCR-2: открытая вкладка без проекта, чьё хранилище образца — `store`.
+    pub(crate) fn store_tab(&self, store: &std::path::Path) -> Option<u64> {
+        self.view.images().iter().map(|i| i.image_id).find(|&id| {
+            self.sample_store_path(id).is_some_and(|p| crate::project_hub::same_path(&p, store))
+        })
+    }
+
+    /// SCR-2: перечитать хранилище вкладки и **заменить** её знания в виде
+    /// (после отмены по происхождению: снятые имена, комментарии и seed'ы
+    /// уходят из вида), а не дополнить, как при открытии.
+    pub(crate) fn reload_sample_store(&mut self, image_id: u64) {
+        if let Some(store) = self.sample_store_path(image_id) {
+            self.store_reloads.insert(image_id);
+            self.send_job(Job::SampleStore { store, image_id, create: None });
+        }
+    }
+
+    /// Снимок хранилища — вместо знаний вкладки `image_id` в виде, seed'ах
+    /// и владельцах (неподтверждённые правки — поверх, как у проекта).
+    fn replace_sample_knowledge(&mut self, image_id: u64, read: crate::worker::StoreRead) {
+        let key = |m: BTreeMap<u64, String>| -> BTreeMap<(u64, u64), String> {
+            m.into_iter().map(|(rva, v)| ((image_id, rva), v)).collect()
+        };
+        let crate::worker::StoreRead { knowledge, owners } = read;
+        let mine = move |id: u64| id == image_id;
+        self.apply_knowledge_reload(&mine, key(knowledge.names), key(knowledge.comments));
+        let mut seeds: std::collections::BTreeSet<u64> = knowledge.seeds.into_iter().collect();
+        seeds.extend(self.unacked_seeds.iter().filter(|u| u.image_id == image_id).map(|u| u.rva));
+        if self.project_seeds.get(&image_id).cloned().unwrap_or_default() != seeds {
+            if seeds.is_empty() {
+                self.project_seeds.remove(&image_id);
+            } else {
+                self.project_seeds.insert(image_id, seeds);
+            }
+            self.push_seeds(image_id);
+        }
+        self.agent.owners.retain(|&(id, _, _), _| id != image_id);
+        for ((kind, key), origin) in owners {
+            self.agent.owners.insert((image_id, kind, key), origin);
+        }
+        self.agent.mcp2.owners_gen += 1;
+    }
+
     /// Ответ писателя о хранилище образца.
     pub(crate) fn on_sample_store(
         &mut self,
         image_id: u64,
         restore: bool,
-        result: Result<Option<vect_project::samples::Knowledge>, String>,
+        result: Result<Option<crate::worker::StoreRead>, String>,
     ) {
+        if restore && self.store_reloads.remove(&image_id) {
+            match result {
+                Ok(Some(read)) if self.tab_open(image_id) => {
+                    self.replace_sample_knowledge(image_id, read);
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!(image_id, %err, "sample store not re-read"),
+            }
+            return;
+        }
         match result {
-            Ok(Some(knowledge)) if restore && self.tab_open(image_id) => {
+            Ok(Some(crate::worker::StoreRead { knowledge, owners }))
+                if restore && self.tab_open(image_id) =>
+            {
                 if self.view.restore_sample_knowledge(
                     image_id,
                     &knowledge.names,
@@ -86,10 +161,27 @@ impl App {
                 ) {
                     self.names_changed(image_id);
                 }
+                // SCR-2: seed'ы хранилища — множество вкладки (его целиком
+                // получает живой слот при следующем «Сделать функцией»);
+                // в discovery их кладёт загрузка, читая то же хранилище.
+                if !knowledge.seeds.is_empty() {
+                    self.project_seeds.entry(image_id).or_default().extend(&knowledge.seeds);
+                }
+                // SCR-2: кто поставил имена и комментарии хранилища — правило
+                // «агент не перезаписывает человека» судит по ним (как у
+                // проекта); правки этой сессии, уже ушедшие писателю, — поверх.
+                if !owners.is_empty() {
+                    for ((kind, key), origin) in owners {
+                        self.agent.owners.entry((image_id, kind, key)).or_insert(origin);
+                    }
+                    self.agent.mcp2.owners_gen += 1;
+                }
                 tracing::info!(
                     image_id,
                     names = knowledge.names.len(),
                     comments = knowledge.comments.len(),
+                    seeds = knowledge.seeds.len(),
+                    regions = knowledge.regions.len(),
                     "sample knowledge restored"
                 );
             }
@@ -170,6 +262,66 @@ mod tests {
         assert_eq!(again.view.overlay_name(id, 0x1000), Some("solo_main"));
         assert_eq!(again.view.comment(id, base + 0x1004), Some("solo note"));
         assert!(again.shutdown());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// SCR-2: «Сделать функцией» вкладки без проекта — seed в хранилище
+    /// образца (тот же писатель, что и у проекта); новое открытие отдаёт его
+    /// множеству вкладки, загрузка читает его из того же файла, а
+    /// «Сохранить» у такой вкладки есть куда писать.
+    #[test]
+    fn a_projectless_tab_keeps_its_seeds_and_can_save_its_index() {
+        let dir = vect_perf::app_dir::for_tests();
+        let img = dir.join("seeded.dmp");
+        std::fs::write(&img, b"MDMP\0\x01").unwrap();
+        let sha = vect_project::hash_file(&img).unwrap();
+        let id = crate::view::scratch_image_id(&sha);
+        let base = 0x1400_0000u64;
+        let open = |app: &mut App| {
+            let tab = crate::view::ImageTab::from_path_with_hash(
+                id,
+                &img,
+                vect_project::ImageKind::Minidump,
+                sha,
+            );
+            app.handle_msg(Msg::OpenedScratch { image: tab });
+            app.view.set_image_meta(id, 64, base);
+        };
+
+        let mut app = app_with_store(&dir);
+        open(&mut app);
+        let store = app.sample_store_path(id).expect("store path");
+        assert_eq!(app.knowledge_file(id).as_deref(), Some(store.as_path()));
+        assert_eq!(app.readable_knowledge_file(id), None, "no store yet: nothing to read");
+        app.dirty_tabs.insert(id);
+        assert!(app.has_unsaved(id), "the index of a projectless tab has a place to go");
+        assert!(app.save_chip().0);
+        // Путь «Сделать функцией» (P и агент): файл знаний, затем seed.
+        let target = app.annotation_target(id).expect("the store is the target");
+        assert_eq!(target, store);
+        let written =
+            app.write_user_function(target, id, base + 0x2000, true, vect_project::origin::HUMAN);
+        assert!(written.is_some());
+        pump(&mut app, &|a| a.unacked_seeds.is_empty());
+        // Писатель держит файл — читаем с заявкой, как `vectre-mcp`.
+        let held = vect_project::open_patiently(&store, true, vect_project::PEER_WAIT).unwrap();
+        assert_eq!(held.sample_knowledge().unwrap().seeds, [0x2000]);
+        drop(held);
+        assert_eq!(app.readable_knowledge_file(id).as_deref(), Some(store.as_path()));
+        assert!(app.shutdown());
+
+        let mut again = app_with_store(&dir);
+        open(&mut again);
+        pump(&mut again, &|a| a.project_seeds.get(&id).is_some_and(|s| s.contains(&0x2000)));
+        assert!(again.shutdown());
+
+        // Без каталога хранилищ — как прежде: файла знаний нет.
+        let mut bare = App::headless(crate::settings::Settings::default(), || {});
+        open(&mut bare);
+        assert_eq!(bare.knowledge_file(id), None);
+        bare.dirty_tabs.insert(id);
+        assert!(!bare.has_unsaved(id));
+        assert!(bare.shutdown());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

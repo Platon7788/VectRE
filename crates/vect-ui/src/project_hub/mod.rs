@@ -110,6 +110,9 @@ pub enum HubRequest {
     /// Закрыть этот проект рабочей области (файлы не меняются; MP-1 —
     /// другие открытые остаются).
     CloseWorkspaceProject(PathBuf),
+    /// SCR-2: перенести сохранённый анализ образца в запись `image_id`
+    /// проекта `project`.
+    ImportStored { project: PathBuf, image_id: u64, sha: [u8; 32] },
 }
 
 /// Итог подтверждения.
@@ -117,6 +120,11 @@ pub enum HubRequest {
 pub enum ConfirmOutcome {
     Apply(Option<Focus>),
     Discard,
+    /// SCR-2: «Очистить сохранённый анализ» подтверждено.
+    ClearStored {
+        path: PathBuf,
+        sha: [u8; 32],
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +135,12 @@ enum Confirm {
         deletes: Vec<model::Deletion>,
     },
     Discard,
+    /// SCR-2: удалить сохранённый анализ свободного образца.
+    ClearStored {
+        path: PathBuf,
+        sha: [u8; 32],
+        store: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -221,6 +235,12 @@ pub struct ProjectModalState {
     samples_dir: PathBuf,
     /// SET-1: сплиттер между списками ([`split`]).
     split: split::SplitState,
+    /// SCR-2: хранилища образцов сменились (создано, очищено, перенесено) —
+    /// отметки «сохранённый анализ» пересобираются.
+    stores_gen: u64,
+    /// SCR-2: каталог хранилищ известен (текст подтверждения ухода
+    /// образца из проекта — знания не теряются).
+    stores_known: bool,
 }
 
 impl Default for ProjectModalState {
@@ -277,6 +297,8 @@ impl ProjectModalState {
             fresh: true,
             samples_dir: PathBuf::new(),
             split: split::SplitState::default(),
+            stores_gen: 0,
+            stores_known: false,
         }
     }
 
@@ -345,8 +367,15 @@ impl ProjectModalState {
         self.exec.is_some()
     }
 
+    /// SCR-2: хранилища образцов сменились — отметки пересобрать.
+    pub fn stores_changed(&mut self) {
+        self.stores_gen += 1;
+    }
+
     /// Хаб закрыт: забыть отложенное и мгновенное, но не кэши.
     pub fn on_closed(&mut self) {
+        // Хранилища могли смениться правками вкладок, пока хаб закрыт.
+        self.stores_gen += 1;
         self.plan.clear();
         self.menu = None;
         self.drag = None;
@@ -599,6 +628,8 @@ pub(crate) struct HubEnv<'a> {
     pub settings: &'a Settings,
     pub view: &'a ViewState,
     pub unlocked: &'a HashSet<u64>,
+    /// SCR-2: каталог хранилищ образцов (отметка «сохранённый анализ»).
+    pub samples_dir: Option<&'a Path>,
 }
 
 fn focus_of(what: &TreeWhat) -> Focus {

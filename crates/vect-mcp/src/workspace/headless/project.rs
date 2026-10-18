@@ -181,7 +181,8 @@ impl Headless {
         slot: &ImageSlot,
     ) -> Result<Option<Arc<BTreeMap<u64, String>>>, ProjectFailure> {
         let Some(cache) = self.project_cache()? else {
-            return Ok(None);
+            // SCR-2: без проекта — хранилище образца (если каталог задан).
+            return self.store_overlay(slot);
         };
         let id = cache.id_of(slot);
         let seeds = id.and_then(|id| cache.seeds.get(&id)).map(Vec::as_slice).unwrap_or(&[]);
@@ -199,41 +200,14 @@ impl Headless {
         &self,
         slot: &ImageSlot,
     ) -> Result<Option<crate::workspace::Knowledge>, ProjectFailure> {
-        use crate::workspace::{Knowledge, KnownItem};
+        use crate::workspace::Knowledge;
         let Some(cache) = self.project_cache()? else {
-            return Ok(None);
+            // SCR-2: без проекта — хранилище образца (если каталог задан).
+            return self.store_knowledge(slot);
         };
         let Some(id) = cache.id_of(slot) else { return Ok(Some(Knowledge::default())) };
-        let dump = slot.image().is_dump();
-        let base = slot.image().base();
-        let va = |key: u64| if dump { key } else { annotation_va(key, base) };
-        self.read_project(|p| {
-            let owners = p.owners_of_image(id)?;
-            let item = |kind: vect_project::ItemKind, key: u64, text: String| {
-                let owner = owners.get(&(kind, key));
-                KnownItem {
-                    addr: va(key),
-                    text,
-                    origin: owner.map_or_else(
-                        || vect_project::origin::HUMAN.to_owned(),
-                        |o| o.origin.clone(),
-                    ),
-                    at_ms: owner.map(|o| o.at_ms),
-                }
-            };
-            Ok(Some(Knowledge {
-                names: p
-                    .names_of_image(id)?
-                    .into_iter()
-                    .map(|(k, v)| item(vect_project::ItemKind::Name, k, v))
-                    .collect(),
-                comments: p
-                    .comments_of_image(id)?
-                    .into_iter()
-                    .map(|(k, v)| item(vect_project::ItemKind::Comment, k, v))
-                    .collect(),
-            }))
-        })
+        let (dump, base) = (slot.image().is_dump(), slot.image().base());
+        self.read_project(|p| Ok(Some(super::store::read_knowledge(p, id, dump, base)?)))
     }
 
     /// Записать образ слота в открытый проект (если его там нет) и
@@ -273,6 +247,10 @@ impl Headless {
         write: impl FnOnce(&Project, u64, u64) -> Result<T, vect_project::Error>,
         addr: u64,
     ) -> Result<T, ProjectFailure> {
+        // SCR-2: без проекта — в хранилище образца (каталога нет — `NoProject`).
+        if self.project_path().is_none() {
+            return self.write_store(slot, write, addr);
+        }
         self.with_project(|p| {
             let id = p
                 .images()?

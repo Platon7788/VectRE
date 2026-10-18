@@ -621,8 +621,8 @@ macro_rules! main_keys {
     /// Явное сохранение: кнопка в шапке пула и tooltip'ы.
     SaveNow => ("Сохранить сейчас (Ctrl+S)", "Save now (Ctrl+S)"),
     SaveNoProject => (
-        "Проект не открыт: индекс функций сохраняется только в проект. Имена и комментарии вкладки без проекта пишутся в хранилище образца сразу, по каждой правке",
-        "No project is open: the function index is saved only to a project. Names and comments of a tab without a project go to the sample store at once, edit by edit",
+        "Проект не открыт, а хранилище образца недоступно (каталог артефактов не задан): индекс функций сохранять некуда",
+        "No project is open and the sample store is unavailable (no artifacts directory): there is nowhere to save the function index",
     ),
     /// Пере-чтение overlay проекта (rename/comment писал другой процесс).
     ReloadFromDisk =>
@@ -769,8 +769,8 @@ macro_rules! main_keys {
     /// невозможен, seed прожил бы только эту сессию. Пока просто
     /// подсказка без выполнения действия.
     MakeFunctionNoProject => (
-        "«Сделать функцией»: образ не в проекте — семя сохраняется в .vectre",
-        "Make function: the sample is not in a project — the seed is persisted in .vectre",
+        "«Сделать функцией»: образ не в проекте, а хранилище образца недоступно — seed сохранить некуда",
+        "Make function: the sample is not in a project and its sample store is unavailable — there is nowhere to keep the seed",
     ),
     /// Toast: клик «Make function» по не-исполняемому адресу (data
     /// section, вне секций, между функциями). Действие отклонено.

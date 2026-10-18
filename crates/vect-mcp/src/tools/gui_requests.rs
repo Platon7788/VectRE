@@ -73,7 +73,7 @@ fn find_request(ctx: &GuiContext, ticket: u64) -> Option<&CloseRequest> {
 impl VectServer {
     #[tool(
         name = "gui_open",
-        description = "Открыть образ (PE, дамп, папку дампа, сырой регион — аргументы как у `open`) в GUI вкладкой — как перетаскивание; уже открытый — его вкладка (одна на образец в каждом проекте и одна без проекта; копия под другим путём — та же). Ответ: идентификатор, вкладка, `in_project` и `project`. `project` — открытый проект GUI (путь или имя), чьей вкладкой станет файл: его образец, иначе отказ; файл во вкладках нескольких проектов без `project` — отказ со списком. Файл вне проектов — вкладка без проекта; `into_project: true` — стадия SCR-2 (сейчас — `warning`). `open` у GUI-хоста делает то же.",
+        description = "Открыть образ (PE, дамп, папку дампа, сырой регион — аргументы как у `open`) в GUI вкладкой — как перетаскивание; уже открытый — его вкладка (одна на образец в каждом проекте и одна без проекта; копия под другим путём — та же). Ответ: идентификатор, вкладка, `in_project` и `project`. `project` — открытый проект GUI (путь или имя), чьей вкладкой станет файл: его образец, иначе отказ; файл во вкладках нескольких проектов без `project` — отказ со списком. Файл вне проектов — вкладка без проекта; `into_project: true` — `warning` (в проект добавляет человек). `open` у GUI-хоста делает то же.",
         output_schema = schema_for_type::<GuiOpenOut>()
     )]
     async fn gui_open(
@@ -92,8 +92,9 @@ impl VectServer {
         let mut warnings: Vec<String> = warning.into_iter().collect();
         if into_project && !in_project {
             warnings.push(
-                "into_project: adding a sample to the GUI project on an agent's behalf lands in \
-                 SCR-2; the file is open as a tab without the project"
+                "into_project: the GUI does not add a sample to a project on an agent's behalf \
+                 (the human does it in the project hub); the file is open as a tab without the \
+                 project, its edits go to the sample store"
                     .to_owned(),
             );
         }

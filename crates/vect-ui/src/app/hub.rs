@@ -56,10 +56,12 @@ impl App {
             .busy(busy)
             .open(&mut open)
             .show(&ctx, |ui, m| {
+                let samples_dir = self.sample_store_dir();
                 let env = HubEnv {
                     settings: &self.settings,
                     view: &self.view,
                     unlocked: &self.analysis_unlocked,
+                    samples_dir: samples_dir.as_deref(),
                 };
                 req = project_hub::show(ui, tokens, locale, &env, &mut self.project_modal);
                 m.footer(
@@ -109,11 +111,15 @@ impl App {
                 self.save_settings();
             }
             HubRequest::CloseWorkspaceProject(path) => self.close_project(&path),
+            HubRequest::ImportStored { project, image_id, sha } => {
+                self.import_stored(project, image_id, &sha);
+            }
         }
         if let Some(outcome) = project_hub::show_confirm(&ctx, &mut self.project_modal, locale) {
             match outcome {
                 ConfirmOutcome::Apply(focus) => self.hub_start(focus),
                 ConfirmOutcome::Discard => self.close_hub(),
+                ConfirmOutcome::ClearStored { path, sha } => self.clear_stored(&path, &sha),
             }
         }
         self.drive_hub();
@@ -189,6 +195,9 @@ impl App {
             }
             project_hub::Action::Add { project, path } => Job::AddImage { project, path },
             project_hub::Action::Remove { project, image_id } => {
+                // SCR-2: образец уходит в свободные — знания проекта о нём в
+                // его хранилище образца (до удаления: писатель по порядку).
+                self.export_before_remove(&project, image_id);
                 Job::RemoveImage { project, image_id }
             }
             project_hub::Action::Move { from, image_id, to } => {
@@ -232,7 +241,12 @@ impl App {
                     self.on_project_file_done(op, result, released);
                 }
             }
-            Msg::AddedImage { .. } | Msg::OpenFailed { .. } => {
+            Msg::AddedImage { image, existed, project } => {
+                self.analysis.finish();
+                self.project_modal.forget_peeks();
+                self.on_added_image(project, &image, existed);
+            }
+            Msg::OpenFailed { .. } => {
                 self.analysis.finish();
                 self.project_modal.forget_peeks();
             }
