@@ -44,8 +44,8 @@ macro_rules! edit_keys {
     ),
     /// «Сохранить» на вкладке без проекта при открытом проекте.
     SaveScratchTab => (
-        "«{name}» не в проекте «{project}»: индекс функций сохраняется только у образов проекта. Имена и комментарии этой вкладки пишутся в хранилище образца сразу, по каждой правке",
-        "«{name}» is not in project «{project}»: the function index is saved only for project images. This tab's names and comments go to the sample store at once, edit by edit",
+        "«{name}» не в проекте «{project}», а хранилище образца недоступно (каталог артефактов не задан): индекс функций сохранять некуда",
+        "«{name}» is not in project «{project}» and its sample store is unavailable (no artifacts directory): there is nowhere to save the function index",
     ),
     /// «Сохранить» без отпечатка анализа этой сессии.
     SaveNoAnalysis => (

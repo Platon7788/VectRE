@@ -44,6 +44,7 @@ macro_rules! keys {
 // и `keys_windows` (окна, вкладки, черновики) дописывают строки к основной
 // `keys` через `table_keys!(main_keys)` → `export_keys!` (`keys_export`,
 // экспорт таблиц) → `place_keys!` (`keys_places`, где лежат файлы, APPDIR)
+// → `sample_keys!` (`keys_samples`, сохранённый анализ образца, SCR-2)
 // → `edit_keys!` (`keys_edits`, отказы имён и «Сохранить»,
 // FIX-RN) → `heap_keys!` (`keys_heaps`, окно «Кучи») →
 // `notice_keys!` → `window_keys!`.
@@ -55,6 +56,8 @@ mod keys_notices;
 mod keys_heaps;
 #[macro_use]
 mod keys_edits;
+#[macro_use]
+mod keys_samples;
 #[macro_use]
 mod keys_places;
 #[macro_use]

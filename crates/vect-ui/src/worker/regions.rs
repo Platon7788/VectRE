@@ -10,9 +10,9 @@ use std::sync::Arc;
 use vect_db::{RegionPolicy, RegionVerdict};
 
 use super::opened::slot_for;
+use super::project_jobs::file_image_id;
 use super::slots::Slots;
 use super::{Msg, Opened, ProjectSink};
-use crate::view::record_of;
 
 /// Решения из проекта (ключ — `vect_project::annotation_key` начала) — входом базы при открытии
 /// слота. Незнакомое слово — `auto` (пропускается).
@@ -55,9 +55,9 @@ pub(super) fn set_policy(
     if let Some(project) = project {
         let key = vect_project::annotation_key(start, base);
         let word = policy.key();
-        if let Err(err) = io
-            .write(&project, move |p| p.set_region_policy(record_of(image_id), key, word).map(drop))
-        {
+        if let Err(err) = io.write(&project, move |p| {
+            p.set_region_policy(file_image_id(p, image_id)?, key, word).map(drop)
+        }) {
             return reply(Err(err));
         }
     }

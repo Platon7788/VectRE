@@ -17,6 +17,8 @@ use crate::analysis::{AnalysisPhase, AnalysisTask};
 use crate::project_writer::Session;
 use crate::view::{ImageTab, is_scratch, record_of, scratch_image_id};
 
+/// Сохранённый индекс функций вкладки `image_id` из её файла знаний
+/// (проект или хранилище образца, SCR-2).
 pub(super) fn try_load_function_index(
     io: &ProjectSink,
     project: &Path,
@@ -25,7 +27,9 @@ pub(super) fn try_load_function_index(
     // RV-D 15: хеш образа (если размер/mtime сдвинулись) — на этом потоке,
     // без открытого проекта: писатель UI и MCP в это время пишут.
     let out = io
-        .read(project, move |p| p.function_index_candidate(image_id, vect_db::DISCOVERY_ANALYZER))
+        .read(project, move |p| {
+            p.function_index_candidate(file_image_id(p, image_id)?, vect_db::DISCOVERY_ANALYZER)
+        })
         .and_then(|candidate| match candidate.and_then(vect_project::IndexCandidate::check_file) {
             Some(checked) => io.read(project, move |p| p.confirm_function_index(checked)),
             None => Ok(None),
@@ -126,8 +130,9 @@ pub(super) fn handle_project_job(
             // журнал — ошибка сохранения индекса функций терялась. Теперь
             // `Result` едет в `Msg::FunctionIndexSaved`, App показывает
             // toast (`Msg::FunctionIndexSaved` handler + Key::IndexNotSaved).
-            let result = session
-                .with(&project, |p| p.set_function_index(record_of(image_id), &index, &source));
+            let result = session.with(&project, |p| {
+                p.set_function_index(file_image_id(p, image_id)?, &index, &source)
+            });
             if let Err(err) = &result {
                 tracing::warn!(image_id, error = %err, "function index save failed");
             } else {
@@ -153,7 +158,7 @@ pub(super) fn handle_project_job(
         Job::RenameFunction { project, image_id, rva, name, origin, ticket } => {
             let edit = vect_project::Edit { origin: &origin, expect: None, over_human: true };
             let result = session.with(&project, |p| {
-                p.rename_function_by(target_id(p, image_id)?, rva, &name, &edit)?
+                p.rename_function_by(file_image_id(p, image_id)?, rva, &name, &edit)?
                     .map(drop)
                     .map_err(vect_project::Error::Refused)
             });
@@ -162,7 +167,7 @@ pub(super) fn handle_project_job(
         Job::SetComment { project, image_id, rva, text, origin, ticket } => {
             let edit = vect_project::Edit { origin: &origin, expect: None, over_human: true };
             let result = session.with(&project, |p| {
-                p.set_comment_by(target_id(p, image_id)?, rva, &text, &edit)?
+                p.set_comment_by(file_image_id(p, image_id)?, rva, &text, &edit)?
                     .map(drop)
                     .map_err(vect_project::Error::Refused)
             });
@@ -172,8 +177,9 @@ pub(super) fn handle_project_job(
             // Только файл: живой слот получает seed своим заданием пула
             // (`Job::ApplySeeds`, барьер записи — модуль `seeds`), которое App
             // шлёт вместе с этим (MG-1).
-            let result = session
-                .with(&project, |p| p.add_user_function_by(record_of(image_id), rva, &origin));
+            let result = session.with(&project, |p| {
+                p.add_user_function_by(file_image_id(p, image_id)?, rva, &origin)
+            });
             Msg::UserFunctionAdded { image_id, rva, result, ticket }
         }
         Job::ReadOwners { project } => {
@@ -197,7 +203,7 @@ pub(super) fn handle_project_job(
 /// SCR-1: id образа в файле правки: у вкладки без проекта (scratch id) —
 /// единственный образ её хранилища образца, иначе — номер записи проекта
 /// (MP-1: id вкладки несёт ещё и слот проекта, [`record_of`]).
-fn target_id(p: &Project, image_id: u64) -> Result<u64, vect_project::Error> {
+pub(super) fn file_image_id(p: &Project, image_id: u64) -> Result<u64, vect_project::Error> {
     if is_scratch(image_id) { p.sample_image_id() } else { Ok(record_of(image_id)) }
 }
 
@@ -243,16 +249,17 @@ fn reload_project_overlay(session: &mut Session, path: &Path) -> Result<OverlayR
     })
 }
 
-/// B9b: пользовательские seed'ы образа из `.vectre` (RVA; в VA их
-/// переводит загрузка по свежей `base`). UI-C-12: ошибка чтения — `Err`, не
-/// пустой список: вызывающий сообщает UI, что индекс функций без seed'ов
-/// сохранять нельзя.
+/// B9b: пользовательские seed'ы вкладки `image_id` из её файла знаний
+/// (проект или хранилище образца, SCR-2; RVA — в VA их переводит загрузка
+/// по свежей `base`). UI-C-12: ошибка чтения — `Err`, не пустой список:
+/// вызывающий сообщает UI, что индекс функций без seed'ов сохранять нельзя.
 pub(super) fn load_user_seeds(
     io: &ProjectSink,
     project_path: &Path,
     image_id: u64,
 ) -> Result<Arc<[u64]>, String> {
-    io.read(project_path, move |p| p.user_functions_of_image(image_id)).map(Arc::from)
+    io.read(project_path, move |p| p.user_functions_of_image(file_image_id(p, image_id)?))
+        .map(Arc::from)
 }
 
 fn project_file_op(op: &ProjectFileOp) -> Result<(), String> {

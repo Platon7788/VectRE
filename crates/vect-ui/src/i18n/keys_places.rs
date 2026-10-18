@@ -6,10 +6,10 @@
 //! `Имя => ("ru", "en")`.
 
 /// Дописать строки этой темы (и `$more`) к таблице `$then!` вслед за
-/// `edit_keys!`.
+/// `sample_keys!`.
 macro_rules! place_keys {
     ($then:ident $(, $($more:tt)*)?) => {
-        edit_keys! { $then,
+        sample_keys! { $then,
     SettingsPlaces => ("Где лежат файлы", "Where files live"),
     SettingsAppDir => ("Каталог приложения", "App directory"),
     SettingsAppDirHint => (
@@ -24,8 +24,8 @@ macro_rules! place_keys {
     ),
     SettingsSamplesDir => ("Анализ образцов без проекта", "Analysis of samples without a project"),
     SettingsSamplesDirHint => (
-        "<каталог артефактов>\\samples\\<2 знака>\\<sha256>.vectre — файл образца создаётся первой правкой (имя, комментарий) во вкладке без проекта; открытие того же образца без проекта возвращает правки.",
-        "<artifacts dir>\\samples\\<2 chars>\\<sha256>.vectre — a sample's file is made by the first edit (name, comment) in a tab without a project; opening the same sample without a project brings the edits back.",
+        "<каталог артефактов>\\samples\\<2 знака>\\<sha256>.vectre — файл образца создаётся первой правкой во вкладке без проекта (имя, комментарий, «Сделать функцией», решение об области, «Сохранить»); открытие того же образца без проекта возвращает их. Хаб показывает такие образцы как «есть сохранённый анализ».",
+        "<artifacts dir>\\samples\\<2 chars>\\<sha256>.vectre — a sample's file is made by the first edit in a tab without a project (name, comment, Make function, a region decision, Save); opening the same sample without a project brings them back. The hub marks such samples «saved analysis».",
     ),
     SettingsOpenFolder => ("Открыть", "Open"),
     SettingsNotCreatedYet => ("ещё не создан", "not created yet"),

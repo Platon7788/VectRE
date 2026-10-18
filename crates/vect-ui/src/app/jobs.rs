@@ -1,6 +1,5 @@
 //! Запросы рабочему потоку: отправка, эпохи, недостающие данные, каталоги, поиск.
 
-use std::path::PathBuf;
 use std::time::Instant;
 
 use super::messages::job_image;
@@ -40,8 +39,9 @@ impl App {
             let overlay = self.view.overlay_of_image(id);
             let path = img.path.clone();
             let pdb = sidecar_pdb_path(&img.path);
-            // MP-1: индекс и seed'ы — из проекта самой вкладки.
-            let project = self.view.project_of_tab(id).map(PathBuf::from);
+            // MP-1: индекс и seed'ы — из проекта самой вкладки; SCR-2: у
+            // вкладки без проекта — из её хранилища образца, если оно есть.
+            let project = self.readable_knowledge_file(id);
             let sha = vect_perf::sha_prefix(&img.sha256);
             self.perf_sessions.entry(id).or_insert_with(|| PerfSession {
                 image: img.name.clone(),

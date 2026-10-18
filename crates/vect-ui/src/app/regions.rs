@@ -49,11 +49,12 @@ impl App {
         self.regions.entry(image_id).or_default().verdicts = Some(regions);
     }
 
-    /// Пользователь решил об области `start`: в слот и, если вкладка в
-    /// проекте, в `.vectre`.
+    /// Пользователь решил об области `start`: в слот и в файл знаний
+    /// вкладки (проект или хранилище образца).
     pub(crate) fn set_region_policy(&mut self, image_id: u64, start: u64, policy: RegionPolicy) {
-        // MP-1: решение — в проект самой вкладки.
-        let project = self.view.project_of_tab(image_id).map(std::path::Path::to_path_buf);
+        // MP-1: решение — в проект самой вкладки; SCR-2: вкладка без
+        // проекта — в её хранилище образца (создаётся этой правкой).
+        let project = self.annotation_target(image_id);
         self.send_job(Job::SetRegionPolicy { image_id, start, policy, project });
     }
 
