@@ -320,17 +320,40 @@ impl Gui {
         }
     }
 
-    /// Overlay вкладки — как на экране. `None` — в GUI нет проекта; вкладка
-    /// не в проекте — пустая карта (как у отдельного сервера).
+    /// Overlay вкладки — как на экране. SCR-2: вкладка с файлом знаний
+    /// (проект или хранилище образца) — её overlay; иначе `None`, если в GUI
+    /// нет проекта, и пустая карта, если вкладка не в проекте (как у
+    /// отдельного сервера).
     pub(in crate::workspace) fn overlay(
         &self,
         slot: &ImageSlot,
     ) -> Option<Arc<BTreeMap<u64, String>>> {
-        if self.link.context().projects.is_empty() {
+        let ctx = self.link.context();
+        let SlotBackend::Gui(gui) = &slot.backend else {
+            return (!ctx.projects.is_empty()).then(Arc::default);
+        };
+        let writable = ctx.tabs.iter().any(|t| t.tab == gui.tab && t.writable());
+        if !writable && ctx.projects.is_empty() {
             return None;
         }
-        let SlotBackend::Gui(gui) = &slot.backend else { return Some(Arc::default()) };
         Some(self.link.overlay(gui.tab.gui_id).unwrap_or_default())
+    }
+
+    /// SCR-2: запись в образ слота возможна — у вкладки есть файл знаний;
+    /// иначе отказ теми же словами, что и у записи (`NoProject` без
+    /// проектов, `NotInProject` рядом с ними).
+    pub(in crate::workspace) fn can_write(&self, slot: &ImageSlot) -> Result<(), ProjectFailure> {
+        let ctx = self.link.context();
+        let SlotBackend::Gui(gui) = &slot.backend else {
+            return Err(ProjectFailure::Internal("a headless slot in the GUI host".to_owned()));
+        };
+        if ctx.tabs.iter().any(|t| t.tab == gui.tab && t.writable()) {
+            return Ok(());
+        }
+        if ctx.projects.is_empty() {
+            return Err(ProjectFailure::NoProject);
+        }
+        Err(ProjectFailure::NotInProject { path: slot.path.clone() })
     }
 
     /// Запись агента — команда `App`; отказы проекта — теми же текстами,
@@ -341,9 +364,6 @@ impl Gui {
         make: impl FnOnce(TabRef) -> AgentCmd,
     ) -> Result<bool, ProjectFailure> {
         let ctx = self.link.context();
-        if ctx.projects.is_empty() {
-            return Err(ProjectFailure::NoProject);
-        }
         let SlotBackend::Gui(gui) = &slot.backend else {
             return Err(ProjectFailure::Internal("a headless slot in the GUI host".to_owned()));
         };
@@ -356,9 +376,13 @@ impl Gui {
             let gone = NoSuchImage::ProjectChanged(gui.id.to_string());
             return Err(ProjectFailure::Gui(gone.to_string()));
         }
-        let in_project = ctx.tabs.iter().any(|t| t.tab == gui.tab && t.in_project());
-        if !in_project {
-            return Err(ProjectFailure::NotInProject { path: slot.path.clone() });
+        // SCR-2: вкладка без проекта с хранилищем образца — тоже цель записи.
+        if !ctx.tabs.iter().any(|t| t.tab == gui.tab && t.writable()) {
+            return Err(if ctx.projects.is_empty() {
+                ProjectFailure::NoProject
+            } else {
+                ProjectFailure::NotInProject { path: slot.path.clone() }
+            });
         }
         let reply = self
             .link

@@ -254,8 +254,12 @@ fn server(
     stop: &CancellationToken,
     host: HostInfo,
 ) -> VectServer {
+    // SCR-2: знания образцов без проекта — в их хранилищах, каталог тот же,
+    // что у GUI (`locations.txt`).
+    let ws = Workspace::with_working_set(working_set);
+    ws.set_sample_store(vect_perf::locations::samples_dir().map(|l| l.path));
     // LOG-2: строка журнала на вызов (цель `vect_mcp::journal`, stderr).
-    VectServer::new(Arc::new(Workspace::with_working_set(working_set)))
+    VectServer::new(Arc::new(ws))
         .with_shutdown_token(stop.child_token())
         .with_journal(Arc::new(vect_mcp::journal::TracingSink))
         .with_default_name(name)

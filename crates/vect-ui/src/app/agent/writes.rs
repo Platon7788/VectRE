@@ -16,8 +16,9 @@ impl App {
     /// Шлюз записей агента (спек MG §12) — единственная дверь агента в
     /// проект: каждая [`AgentWrite`] проходит здесь политику `policy`, затем
     /// путь пользователя. Ответ — по подтверждению писателя
-    /// ([`Self::agent_write_acked`]) или отказ сразу (пауза, вкладки записи
-    /// в проекте GUI нет); отказ ничего не меняет.
+    /// ([`Self::agent_write_acked`]) или отказ сразу (пауза, у вкладки
+    /// записи нет файла знаний); отказ ничего не меняет. SCR-2: вкладка без
+    /// проекта пишет в своё хранилище образца, как и правки человека.
     pub(super) fn agent_write(&mut self, env: Envelope, write: AgentWrite, policy: WritePolicy) {
         #[cfg(any(test, feature = "test-harness"))]
         self.agent.gate_log.push(write.tool());
@@ -33,7 +34,9 @@ impl App {
                 return;
             }
         };
-        let Some(project) = self.annotation_project(image_id) else {
+        // SCR-2: файл знаний вкладки — проект или её хранилище образца
+        // (создаётся перед первой правкой, задания писателя идут по порядку).
+        let Some(project) = self.annotation_target(image_id) else {
             self.agent.ready.push((env, AgentReply::Gone(TabGone::NotInProject)));
             return;
         };
@@ -100,11 +103,15 @@ impl App {
         }
     }
 
-    /// Вкладка записи агента: открыта той же эпохой, со слотом, в проекте
-    /// GUI — её id и образ; иначе — почему нет (контекст, по которому судил
-    /// инструмент, мог устареть).
+    /// Вкладка записи агента: открыта той же эпохой, со слотом, с файлом
+    /// знаний (проект GUI или, SCR-2, хранилище образца вкладки без
+    /// проекта) — её id и образ; иначе — почему нет (контекст, по которому
+    /// судил инструмент, мог устареть).
     fn write_target(&self, tab: TabRef) -> Result<(u64, Arc<vect_image::Image>), TabGone> {
         let (id, image) = self.live_tab(tab)?;
+        if is_scratch(id) && self.sample_store_path(id).is_some() {
+            return Ok((id, image));
+        }
         if is_scratch(id) {
             return Err(if self.view.projects().is_empty() {
                 TabGone::NoProject

@@ -392,6 +392,37 @@ impl Workspace {
         }
     }
 
+    /// SCR-2: каталог хранилищ образцов отдельного сервера
+    /// (`vect_perf::locations::samples_dir`, его ставит `vectre-mcp`): без
+    /// проекта знания образа читаются из его хранилища и пишутся туда.
+    /// `None` (по умолчанию) — записи без проекта отказываются. У GUI-хоста
+    /// ничего не делает: хранилища там ведёт GUI.
+    pub fn set_sample_store(&self, dir: Option<PathBuf>) {
+        if let Some(h) = self.headless() {
+            h.set_samples_dir(dir);
+        }
+    }
+
+    /// SCR-2: каталог хранилищ образцов этого хоста — у отдельного сервера
+    /// заданный [`Self::set_sample_store`], у GUI-хоста — опубликованный GUI.
+    pub fn sample_store_dir(&self) -> Option<PathBuf> {
+        match &self.backend {
+            Backend::Headless(h) => h.samples_dir(),
+            Backend::Gui(g) => g.context().samples_dir.clone(),
+        }
+    }
+
+    /// SCR-2: запись в образ слота возможна — у GUI-хоста у вкладки есть
+    /// файл знаний (проект или хранилище образца), у отдельного сервера
+    /// открыт проект или известен каталог хранилищ образцов. Иначе — отказ
+    /// теми же словами, что и у самой записи.
+    pub fn can_write(&self, slot: &ImageSlot) -> Result<(), ProjectFailure> {
+        match &self.backend {
+            Backend::Headless(h) => h.can_write(slot),
+            Backend::Gui(g) => g.can_write(slot),
+        }
+    }
+
     /// MP-3: все открытые проекты — у GUI-хоста каждый открытый в GUI (первым
     /// открытый раньше), у отдельного сервера — его один.
     pub fn project_paths(&self) -> Vec<PathBuf> {

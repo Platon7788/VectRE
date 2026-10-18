@@ -89,6 +89,25 @@ pub struct SampleOut {
     /// проекта.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// SCR-2: сохранённый анализ образца без проекта (его хранилище
+    /// образца); нет у образцов проекта и у образцов без хранилища.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<StoredOut>,
+}
+
+/// SCR-2: что лежит в хранилище образца без проекта.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct StoredOut {
+    /// Путь файла хранилища (`<каталог артефактов>\samples\…\<sha256>.vectre`).
+    pub store: String,
+    pub names: usize,
+    pub comments: usize,
+    /// «Сделать функцией».
+    pub seeds: usize,
+    /// Решения об областях кода.
+    pub regions: usize,
+    /// Сохранён индекс функций.
+    pub function_index: bool,
 }
 
 /// Ответ `project_samples`.
@@ -116,8 +135,8 @@ pub struct SamplesRecentArgs {
 pub struct SamplesRecentOut {
     pub scope: String,
     pub samples: Vec<SampleOut>,
-    /// Что ещё не знает этот инструмент (сохранённый анализ образца без
-    /// проекта — SCR).
+    /// Что ещё не знает этот инструмент (каталог хранилищ не задан —
+    /// сохранённый анализ образцов без проекта не прочитан).
     pub note: Option<String>,
 }
 

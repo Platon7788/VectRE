@@ -28,9 +28,18 @@ impl ViewState {
     pub fn replace_overlay(
         &mut self,
         slot: u32,
+        overlay: BTreeMap<(u64, u64), String>,
+    ) -> BTreeSet<u64> {
+        self.replace_overlay_of(&|id| slot_of(id) == Some(slot), overlay)
+    }
+
+    /// [`Self::replace_overlay`] для образов, о которых `mine` говорит «да»
+    /// (SCR-2: одна вкладка без проекта — снимок её хранилища образца).
+    pub fn replace_overlay_of(
+        &mut self,
+        mine: &dyn Fn(u64) -> bool,
         mut overlay: BTreeMap<(u64, u64), String>,
     ) -> BTreeSet<u64> {
-        let mine = |id: u64| slot_of(id) == Some(slot);
         // F27: пустое имя — снятое имя, не overlay: в карте его не держим.
         overlay.retain(|&(id, _), name| mine(id) && !name.trim().is_empty());
         overlay.extend(
@@ -80,9 +89,18 @@ impl ViewState {
     pub fn replace_comments(
         &mut self,
         slot: u32,
+        comments: BTreeMap<(u64, u64), String>,
+    ) -> BTreeSet<u64> {
+        self.replace_comments_of(&|id| slot_of(id) == Some(slot), comments)
+    }
+
+    /// [`Self::replace_comments`] для образов, о которых `mine` говорит «да»
+    /// (SCR-2: одна вкладка без проекта).
+    pub fn replace_comments_of(
+        &mut self,
+        mine: &dyn Fn(u64) -> bool,
         mut comments: BTreeMap<(u64, u64), String>,
     ) -> BTreeSet<u64> {
-        let mine = |id: u64| slot_of(id) == Some(slot);
         comments.retain(|&(id, _), _| mine(id));
         let old_pending = std::mem::take(&mut self.pending_comments);
         let old_live = std::mem::take(&mut self.comments);

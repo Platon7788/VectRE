@@ -91,6 +91,7 @@ pub fn job_priority(job: &Job) -> JobPriority {
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
         | Job::SampleStore { .. }
+        | Job::Knowledge { .. }
         | Job::MakeFunction { .. } => JobPriority::High,
         Job::Agent { prio: vect_mcp::AgentPriority::Quick, .. } => JobPriority::AgentQuick,
         Job::Agent { prio: vect_mcp::AgentPriority::Interactive, .. } => JobPriority::Agent,

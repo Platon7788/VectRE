@@ -94,11 +94,21 @@ pub struct HarnessOptions {
     /// `mcp/credentials.json` пишутся сюда; `None` — нигде (файлы
     /// пользователя тесты не трогают никогда).
     pub app_dir: Option<PathBuf>,
+    /// SCR-2: каталог артефактов харнесса — хранилища образцов вкладок без
+    /// проекта (`<каталог>\samples\…`); `None` — их нет (как прежде).
+    pub artifacts_dir: Option<PathBuf>,
 }
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        Self { host: true, port: 0, token: true, accept_offers: true, app_dir: None }
+        Self {
+            host: true,
+            port: 0,
+            token: true,
+            accept_offers: true,
+            app_dir: None,
+            artifacts_dir: None,
+        }
     }
 }
 
@@ -149,6 +159,9 @@ impl GuiHarness {
                 settings.mcp.gui = opts.host;
                 settings.mcp.gui_port = opts.port;
                 settings.mcp.gui_no_token = !opts.token;
+                if let Some(dir) = &opts.artifacts_dir {
+                    settings.application.artifacts_dir = dir.display().to_string();
+                }
                 let mut app = App::headless(settings, move || me.unpark());
                 if let Some(dir) = &opts.app_dir {
                     app.announce_gui_in(

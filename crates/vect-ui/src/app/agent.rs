@@ -196,6 +196,8 @@ struct CtxKey {
     following: Vec<String>,
     /// MCP-2: просьбы агентов закрыть вкладку.
     close_requests: Vec<vect_mcp::CloseRequest>,
+    /// SCR-2: каталог хранилищ образцов GUI.
+    samples_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +211,8 @@ struct TabKey {
     names_version: u64,
     /// MP-3: проект вкладки; `None` — вкладка без проекта.
     project: Option<PathBuf>,
+    /// SCR-2: хранилище образца вкладки без проекта.
+    store: Option<PathBuf>,
     /// Адресов в подсветке агента (MG-5).
     highlights: usize,
     /// MCP-2: ход анализа вкладки (`analysis_status`).

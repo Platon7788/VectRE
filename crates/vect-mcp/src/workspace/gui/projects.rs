@@ -90,8 +90,18 @@ impl Gui {
         &self,
         origin: String,
         project: Option<String>,
+        image: Option<&ImageSlot>,
     ) -> Result<(usize, Vec<String>, PathBuf), ProjectFailure> {
-        let project = self.target_project(project).await?;
+        // SCR-2: образ вкладки без проекта — её хранилище образца; образ
+        // проекта — проект его вкладки.
+        let tab = image.and_then(|slot| {
+            let gui = slot.gui_tab()?;
+            self.link.context().tabs.iter().find(|t| t.tab == gui).cloned()
+        });
+        let project = match tab.and_then(|t| t.project.or(t.store)) {
+            Some(file) => file,
+            None => self.target_project(project).await?,
+        };
         let cmd = AgentCmd::UndoOrigin { origin, project: project.clone() };
         let reply =
             self.link.command(cmd).await.map_err(|e| ProjectFailure::Internal(e.to_string()))?;

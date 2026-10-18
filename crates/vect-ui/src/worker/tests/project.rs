@@ -365,11 +365,11 @@ fn adding_a_sample_already_in_the_project_keeps_one_record() {
 
     let worker = Worker::spawn(|| {});
     worker.send(Job::AddImage { project: project.clone(), path: one.clone() });
-    let Some(Msg::AddedImage { image: first, existed: false }) = recv_reply(&worker) else {
+    let Some(Msg::AddedImage { image: first, existed: false, .. }) = recv_reply(&worker) else {
         panic!("first add");
     };
     worker.send(Job::AddImage { project: project.clone(), path: copy.clone() });
-    let Some(Msg::AddedImage { image: again, existed: true }) = recv_reply(&worker) else {
+    let Some(Msg::AddedImage { image: again, existed: true, .. }) = recv_reply(&worker) else {
         panic!("the copy is the same sample");
     };
     assert_eq!(again.image_id, first.image_id);

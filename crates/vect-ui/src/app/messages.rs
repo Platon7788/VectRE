@@ -146,9 +146,11 @@ impl App {
                 // DUP-1: образец уже открыт — его вкладка (`one_tab`).
                 let _ = self.opened_scratch(image, false);
             }
-            Msg::AddedImage { image, existed } => {
+            Msg::AddedImage { image, existed, project } => {
                 self.analysis.finish();
                 self.error = None;
+                // SCR-2: новая запись — с сохранённым анализом образца.
+                self.on_added_image(project, &image, existed);
                 if existed {
                     // DUP-1: образец с тем же хешем уже записан в проекте —
                     // вторая запись не заводится.
@@ -323,6 +325,7 @@ impl App {
                     }
                 }
             }
+            Msg::KnowledgeDone { op, result } => self.on_knowledge_done(op, result),
             Msg::FunctionIndexSaved { .. }
             | Msg::Renamed { .. }
             | Msg::CommentSet { .. }
@@ -666,6 +669,7 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
         | Job::SampleStore { .. }
+        | Job::Knowledge { .. }
         | Job::ReadOwners { .. }
         | Job::UndoOrigin { .. }
         | Job::MakeFunction { .. } => None,
@@ -718,6 +722,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::OpenFailed { .. }
         | Msg::RegionAsk { .. }
         | Msg::AddedImage { .. }
+        | Msg::KnowledgeDone { .. }
         | Msg::RemovedImage { .. }
         | Msg::MovedImage { .. }
         | Msg::ImageClosed { .. }

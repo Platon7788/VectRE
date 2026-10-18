@@ -239,6 +239,7 @@ fn fixture(threads: usize, name: &str, epoch: u64) -> Option<Fixture> {
         active_project: None,
         following: Vec::new(),
         close_requests: Vec::new(),
+        samples_dir: None,
         tabs: vec![TabInfo {
             tab,
             path: vect_project::canonical_path(&path).unwrap_or(path),
@@ -247,6 +248,7 @@ fn fixture(threads: usize, name: &str, epoch: u64) -> Option<Fixture> {
             analyzed: 0,
             names_version: 0,
             project: None,
+            store: None,
             highlights: 0,
             image: Some(image),
             open_report: None,

@@ -57,7 +57,7 @@ pub(super) fn handle_job(
                 path.display().to_string(),
             );
             match add_image_to_project(project, &project_path, &path) {
-                Ok((image, existed)) => Msg::AddedImage { image, existed },
+                Ok((image, existed)) => Msg::AddedImage { image, existed, project: project_path },
                 Err(refusal) => refusal.into_msg(path, Some(project_path)),
             }
         }
@@ -69,6 +69,7 @@ pub(super) fn handle_job(
         | Job::ProjectFile { .. }
         | Job::RenameFunction { .. }
         | Job::SampleStore { .. }
+        | Job::Knowledge { .. }
         | Job::SetComment { .. }
         | Job::ReadOwners { .. }
         | Job::UndoOrigin { .. }

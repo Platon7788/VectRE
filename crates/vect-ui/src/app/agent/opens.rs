@@ -296,6 +296,7 @@ impl App {
                     analyzed: self.autoanalyze.get(&id).map_or(0, |a| a.done),
                     names_version: self.view.names_version(id),
                     project: self.view.project_of_tab(id).map(PathBuf::from),
+                    store: self.sample_store_path(id),
                     highlights: self.view.agent_highlight_count(id),
                     analysis: self.tab_analysis(id),
                 }
@@ -324,6 +325,7 @@ impl App {
             current,
             following: self.agent.lane.following.clone(),
             close_requests: self.agent.mcp2.close_requests.clone(),
+            samples_dir: self.sample_store_dir(),
         }
     }
 
@@ -342,7 +344,7 @@ impl App {
         let in_project: Vec<(u64, u64)> = key
             .tabs
             .iter()
-            .filter(|t| t.project.is_some())
+            .filter(|t| t.project.is_some() || t.store.is_some())
             .map(|t| (t.gui_id, t.names_version))
             .collect();
         self.publish_knowledge(&bridge, &in_project);
@@ -350,16 +352,17 @@ impl App {
             return;
         }
         let _prof = prof_core::profile_scope!("app::publish_agent_context", category = "ui");
-        // Overlay — только вкладкам проекта и только по смене версии имён.
-        for t in key.tabs.iter().filter(|t| t.project.is_some()) {
+        // Overlay — только вкладкам с файлом знаний (проект или, SCR-2,
+        // хранилище образца) и только по смене версии имён.
+        for t in key.tabs.iter().filter(|t| t.project.is_some() || t.store.is_some()) {
             if bridge.ctx.overlay_version(t.gui_id) != Some(t.names_version) {
                 let overlay = Arc::new(self.view.overlay_of_image(t.gui_id));
                 bridge.ctx.set_overlay(t.gui_id, t.names_version, overlay);
             }
         }
-        bridge
-            .ctx
-            .retain_overlays(|id| key.tabs.iter().any(|t| t.gui_id == id && t.project.is_some()));
+        bridge.ctx.retain_overlays(|id| {
+            key.tabs.iter().any(|t| t.gui_id == id && (t.project.is_some() || t.store.is_some()))
+        });
         let tabs = key
             .tabs
             .iter()
@@ -374,6 +377,7 @@ impl App {
                     analyzed: t.analyzed,
                     names_version: t.names_version,
                     project: t.project.clone(),
+                    store: t.store.clone(),
                     highlights: t.highlights,
                     image: agent.map(|a| Arc::clone(&a.image)),
                     open_report: self.agent.reports.get(&t.gui_id).cloned(),
@@ -391,6 +395,7 @@ impl App {
             current: key.current.clone(),
             following: key.following.clone(),
             close_requests: key.close_requests.clone(),
+            samples_dir: key.samples_dir.clone(),
             ..GuiContext::default()
         });
         self.agent.last_key = Some(key);

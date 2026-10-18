@@ -230,6 +230,12 @@ pub enum Job {
         policy: vect_db::RegionPolicy,
         project: Option<PathBuf>,
     },
+    /// SCR-2: знания образа между хранилищем образца и проектом
+    /// ([`KnowledgeOp`]) — на писателе, по порядку с правками. Ответ —
+    /// `Msg::KnowledgeDone`.
+    Knowledge {
+        op: KnowledgeOp,
+    },
     /// SCR-1: хранилище образца вкладки без проекта (`store`,
     /// `vect_project::samples`). `create: None` — прочитать знания, если файл
     /// есть (открытие вкладки: имена и комментарии возвращаются); `Some` —
@@ -391,8 +397,36 @@ pub enum ProjectFileOp {
     },
 }
 
+/// SCR-2: перенос знаний образа (дизайн 2026-10-05 §8.1) — импорт с
+/// происхождением, дополняет и не перезаписывает
+/// ([`vect_project::Project::import_knowledge`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KnowledgeOp {
+    /// Хранилище образца `store` → образ `image_id` (номер записи) проекта
+    /// `project`: «В проект» (хаб, перетаскивание в проект), «Открыть в
+    /// проекте» вкладки без проекта, «Импортировать сохранённый анализ».
+    /// Нет файла хранилища — ничего (пустой отчёт).
+    Import { store: PathBuf, project: PathBuf, image_id: u64 },
+    /// Образ `image_id` проекта `project` → его хранилище образца в
+    /// каталоге `samples_dir` (создаётся, если знания есть): образец уходит
+    /// из проекта в свободные — его знания не теряются.
+    Export { project: PathBuf, image_id: u64, samples_dir: PathBuf },
+    /// Удалить хранилище образца `store` («Очистить сохранённый анализ»).
+    Clear { store: PathBuf },
+}
+
 /// MCP-1: элемент с владельцем: `(образ, вид, rva)`.
 pub(crate) type OwnerKey = (u64, vect_project::ItemKind, u64);
+
+/// SCR-2: прочитанное из хранилища образца при открытии вкладки — знания
+/// и владельцы элементов (кто поставил имя или комментарий: правило «агент
+/// не перезаписывает человека» судит по ним, как у проекта).
+#[derive(Debug, Clone, Default)]
+pub struct StoreRead {
+    pub knowledge: vect_project::samples::Knowledge,
+    /// `(вид, rva)` → происхождение.
+    pub owners: Vec<((vect_project::ItemKind, u64), String)>,
+}
 
 pub enum Msg {
     OpenedProject {
@@ -461,7 +495,7 @@ pub enum Msg {
     SampleStore {
         image_id: u64,
         restore: bool,
-        result: Result<Option<vect_project::samples::Knowledge>, String>,
+        result: Result<Option<StoreRead>, String>,
     },
     OpenFailed {
         err: String,
@@ -481,6 +515,13 @@ pub enum Msg {
         /// DUP-1: образец с тем же хешем уже был в проекте — `image` — его
         /// прежняя запись, новой нет.
         existed: bool,
+        /// SCR-2: проект, куда добавлен образ (импорт сохранённого анализа).
+        project: PathBuf,
+    },
+    /// SCR-2: ответ на [`Job::Knowledge`].
+    KnowledgeDone {
+        op: KnowledgeOp,
+        result: Result<vect_project::ImportReport, String>,
     },
     RemovedImage {
         image_id: u64,

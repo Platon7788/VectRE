@@ -199,6 +199,8 @@ impl App {
         use vect_mcp::{AgentReply, TabGone};
         let open = self.view.project_paths();
         let target = match project {
+            // SCR-2: хранилище образца открытой вкладки без проекта.
+            Some(p) if self.store_tab(&p).is_some() => Ok(p),
             Some(p) => match self.view.project_slot(&p).and_then(|s| self.view.project_at(s)) {
                 Some(open) => Ok(open.to_path_buf()),
                 None => Err((
@@ -255,6 +257,9 @@ impl App {
                 if self.view.project_slot(&project).is_some() {
                     self.request_owners(&project);
                     self.send_job(Job::ReloadProjectOverlay { project });
+                } else if let Some(image_id) = self.store_tab(&project) {
+                    // SCR-2: вид вкладки без проекта — снимком её хранилища.
+                    self.reload_sample_store(image_id);
                 }
                 if report.reverted > 0 {
                     let text = format!("{} edits of {}", report.reverted, label(&origin));

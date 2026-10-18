@@ -205,6 +205,7 @@ impl Shared {
                 analyzed: 0,
                 names_version: 0,
                 project: t.project.clone(),
+                store: None,
                 highlights: t.highlights.len(),
                 image: Some(Arc::clone(&t.image)),
                 open_report: None,

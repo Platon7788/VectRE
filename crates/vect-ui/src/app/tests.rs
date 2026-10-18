@@ -26,6 +26,7 @@ mod project;
 mod rgn;
 mod rgn3;
 mod sample_tabs;
+mod scr2;
 mod search;
 mod set1;
 mod tool_windows;

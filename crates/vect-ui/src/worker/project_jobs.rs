@@ -150,6 +150,10 @@ pub(super) fn handle_project_job(
         // MCP-1: происхождение — в журнал проекта. Правило «имена человека
         // агент не перезаписывает» App проверил на UI-потоке (его вид — то,
         // что видел пользователь); писатель только записывает.
+        Job::Knowledge { op } => {
+            let result = super::knowledge_jobs::run(session, &op);
+            Msg::KnowledgeDone { op, result }
+        }
         Job::SampleStore { store, image_id, create } => {
             let restore = create.is_none();
             let result = sample_store(session, &store, create.as_ref());
@@ -213,7 +217,7 @@ fn sample_store(
     session: &mut Session,
     store: &Path,
     create: Option<&vect_project::PreparedImage>,
-) -> Result<Option<vect_project::samples::Knowledge>, String> {
+) -> Result<Option<super::StoreRead>, String> {
     match create {
         Some(image) => {
             vect_project::samples::create(store, image).map_err(|e| e.to_string())?;
@@ -221,7 +225,17 @@ fn sample_store(
             Ok(None)
         }
         None if !store.is_file() => Ok(None),
-        None => session.read(store, |p| p.sample_knowledge()).map(Some),
+        None => session
+            .read(store, |p| {
+                let knowledge = p.sample_knowledge()?;
+                let owners = p
+                    .owners_of_image(p.sample_image_id()?)?
+                    .into_iter()
+                    .map(|(key, o)| (key, o.origin))
+                    .collect();
+                Ok(super::StoreRead { knowledge, owners })
+            })
+            .map(Some),
     }
 }
 

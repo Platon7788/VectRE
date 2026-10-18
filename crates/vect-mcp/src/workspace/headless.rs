@@ -33,12 +33,13 @@ use tokio_util::sync::CancellationToken;
 use vect_db::{Database, ImageInput, PatchError};
 use vect_image::Image;
 use vect_project::{
-    FileMeta, Held, ImageRecord, PEER_WAIT, Project, annotation_va, canonical_path,
+    FileMeta, Held, ImageRecord, PEER_WAIT, PreparedImage, Project, annotation_va, canonical_path,
     input_annotation_key, is_share_or_device, open_patiently, prepare_image,
 };
 
 mod project;
 mod stamp_watch;
+mod store;
 #[cfg(test)]
 mod tests;
 
@@ -456,11 +457,18 @@ pub(super) struct Headless {
     /// Только путь и кэш — замок держится на время работы с памятью, никогда
     /// на время ввода-вывода.
     project: Mutex<Option<OpenProject>>,
+    /// SCR-2: хранилища образцов без проекта ([`store`]).
+    stores: store::Stores,
 }
 
 impl Headless {
     pub(super) fn new(working_set: std::num::NonZeroUsize) -> Self {
-        Self { working_set, images: RwLock::default(), project: Mutex::default() }
+        Self {
+            working_set,
+            images: RwLock::default(),
+            project: Mutex::default(),
+            stores: store::Stores::default(),
+        }
     }
 
     pub(super) fn open_registered(

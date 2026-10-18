@@ -59,8 +59,8 @@ macro_rules! place_keys {
         "«{name}» is already open without a project — its tab is selected",
     ),
     SampleInProjectHint => (
-        "«{name}» есть в открытом проекте {project}, а открыт без проекта: его имена и комментарии пойдут {where}, не в проект. Работать в проекте — откройте образец из хаба проектов.",
-        "«{name}» is in the open project {project} but opened without it: its names and comments go {where}, not into the project. To work in the project, open the sample from the project hub.",
+        "«{name}» есть в открытом проекте {project}, а открыт без проекта: его имена и комментарии пойдут {where}, не в проект. Работать в проекте — откройте образец из хаба проектов: сохранённый анализ перенесётся в проект.",
+        "«{name}» is in the open project {project} but opened without it: its names and comments go {where}, not into the project. To work in the project, open the sample from the project hub: the saved analysis is carried into the project.",
     ),
     LooseWhereStore => ("в {store}", "to {store}"),
     LooseWhereSession => (
@@ -69,14 +69,14 @@ macro_rules! place_keys {
     ),
     LooseToProjectTitle => ("Образец уже открыт без проекта", "Sample already open without a project"),
     LooseToProjectBody => (
-        "«{name}» уже открыт вкладкой без проекта. Открыть его в проекте {project}? Вкладка без проекта закроется; её имена и комментарии остаются {where} и в проект не переносятся.",
-        "«{name}» is already open in a tab without a project. Open it in project {project}? The tab without a project closes; its names and comments stay {where} and are not carried into the project.",
+        "«{name}» уже открыт вкладкой без проекта. Открыть его в проекте {project}? Вкладка без проекта закроется; её сохранённый анализ ({where}) перенесётся в проект — то, что уже есть в проекте, не меняется.",
+        "«{name}» is already open in a tab without a project. Open it in project {project}? The tab without a project closes; its saved analysis ({where}) is carried into the project — what the project already has stays.",
     ),
     LooseToProjectOpen => ("Открыть в проекте", "Open in the project"),
     LooseToProjectKeep => ("Оставить без проекта", "Keep without a project"),
     LooseClosedForProject => (
-        "Вкладка «{name}» без проекта закрыта; её имена и комментарии остаются {where}",
-        "The tab «{name}» without a project is closed; its names and comments stay {where}",
+        "Вкладка «{name}» без проекта закрыта; её сохранённый анализ ({where}) переносится в проект",
+        "The tab «{name}» without a project is closed; its saved analysis ({where}) is carried into the project",
     ),
     SampleAlreadyInProject => (
         "«{name}» уже есть в проекте (образец #{id}) — второй раз не добавлен",

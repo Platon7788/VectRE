@@ -325,13 +325,35 @@ impl App {
     pub(super) fn apply_project_reload(
         &mut self,
         path: &Path,
-        mut overlay: BTreeMap<(u64, u64), String>,
-        mut comments: BTreeMap<(u64, u64), String>,
+        overlay: BTreeMap<(u64, u64), String>,
+        comments: BTreeMap<(u64, u64), String>,
     ) {
         let Some(slot) = self.view.project_slot(path) else {
             return;
         };
-        let mine = |id: u64| slot_of(id) == Some(slot);
+        let changed =
+            self.apply_knowledge_reload(&|id| slot_of(id) == Some(slot), overlay, comments);
+        let manual =
+            self.manual_reload.as_deref().is_some_and(|p| crate::project_hub::same_path(p, path));
+        if manual {
+            self.manual_reload = None;
+        }
+        if !changed.is_empty() || manual {
+            let loc = self.locale();
+            self.toasts.push_info(loc.t(Key::ReloadDone));
+        }
+    }
+
+    /// Снимок имён и комментариев с диска — в вид образов, о которых `mine`
+    /// говорит «да» (проект слота или, SCR-2, одна вкладка без проекта):
+    /// неподтверждённые правки пользователя — поверх снимка; у изменившихся
+    /// образов — всё, что показывает имена, заново. Возвращает их.
+    pub(super) fn apply_knowledge_reload(
+        &mut self,
+        mine: &dyn Fn(u64) -> bool,
+        mut overlay: BTreeMap<(u64, u64), String>,
+        mut comments: BTreeMap<(u64, u64), String>,
+    ) -> BTreeSet<u64> {
         // F27: неподтверждённое снятие имени — «overlay нет», не overlay `""`
         // (строка показала бы пустое имя до следующего reload).
         for u in self.unacked_renames.iter().filter(|u| mine(u.image_id)) {
@@ -348,8 +370,8 @@ impl App {
                 comments.insert((u.image_id, u.rva), u.text.clone());
             }
         }
-        let mut changed = self.view.replace_overlay(slot, overlay);
-        changed.extend(self.view.replace_comments(slot, comments));
+        let mut changed = self.view.replace_overlay_of(mine, overlay);
+        changed.extend(self.view.replace_comments_of(mine, comments));
         // RV-H H3 (17): только изменившиеся образы. Прежде reload
         // (любой — watcher на каждую запись MCP) поднимал версии строк всех
         // вкладок и перезапускал все поиски: таблицы Функций
@@ -359,15 +381,7 @@ impl App {
         for &image_id in &changed {
             self.names_changed(image_id);
         }
-        let manual =
-            self.manual_reload.as_deref().is_some_and(|p| crate::project_hub::same_path(p, path));
-        if manual {
-            self.manual_reload = None;
-        }
-        if !changed.is_empty() || manual {
-            let loc = self.locale();
-            self.toasts.push_info(loc.t(Key::ReloadDone));
-        }
+        changed
     }
 }
 

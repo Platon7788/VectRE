@@ -8,6 +8,7 @@
 //! харнесс) — только если каталог артефактов задан явно, иначе вкладка без
 //! проекта, как прежде, помнит правки только в сессии.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::worker::Job;
@@ -89,15 +90,70 @@ impl App {
         }
     }
 
+    /// SCR-2: открытая вкладка без проекта, чьё хранилище образца — `store`.
+    pub(crate) fn store_tab(&self, store: &std::path::Path) -> Option<u64> {
+        self.view.images().iter().map(|i| i.image_id).find(|&id| {
+            self.sample_store_path(id).is_some_and(|p| crate::project_hub::same_path(&p, store))
+        })
+    }
+
+    /// SCR-2: перечитать хранилище вкладки и **заменить** её знания в виде
+    /// (после отмены по происхождению: снятые имена, комментарии и seed'ы
+    /// уходят из вида), а не дополнить, как при открытии.
+    pub(crate) fn reload_sample_store(&mut self, image_id: u64) {
+        if let Some(store) = self.sample_store_path(image_id) {
+            self.store_reloads.insert(image_id);
+            self.send_job(Job::SampleStore { store, image_id, create: None });
+        }
+    }
+
+    /// Снимок хранилища — вместо знаний вкладки `image_id` в виде, seed'ах
+    /// и владельцах (неподтверждённые правки — поверх, как у проекта).
+    fn replace_sample_knowledge(&mut self, image_id: u64, read: crate::worker::StoreRead) {
+        let key = |m: BTreeMap<u64, String>| -> BTreeMap<(u64, u64), String> {
+            m.into_iter().map(|(rva, v)| ((image_id, rva), v)).collect()
+        };
+        let crate::worker::StoreRead { knowledge, owners } = read;
+        let mine = move |id: u64| id == image_id;
+        self.apply_knowledge_reload(&mine, key(knowledge.names), key(knowledge.comments));
+        let mut seeds: std::collections::BTreeSet<u64> = knowledge.seeds.into_iter().collect();
+        seeds.extend(self.unacked_seeds.iter().filter(|u| u.image_id == image_id).map(|u| u.rva));
+        if self.project_seeds.get(&image_id).cloned().unwrap_or_default() != seeds {
+            if seeds.is_empty() {
+                self.project_seeds.remove(&image_id);
+            } else {
+                self.project_seeds.insert(image_id, seeds);
+            }
+            self.push_seeds(image_id);
+        }
+        self.agent.owners.retain(|&(id, _, _), _| id != image_id);
+        for ((kind, key), origin) in owners {
+            self.agent.owners.insert((image_id, kind, key), origin);
+        }
+        self.agent.mcp2.owners_gen += 1;
+    }
+
     /// Ответ писателя о хранилище образца.
     pub(crate) fn on_sample_store(
         &mut self,
         image_id: u64,
         restore: bool,
-        result: Result<Option<vect_project::samples::Knowledge>, String>,
+        result: Result<Option<crate::worker::StoreRead>, String>,
     ) {
+        if restore && self.store_reloads.remove(&image_id) {
+            match result {
+                Ok(Some(read)) if self.tab_open(image_id) => {
+                    self.replace_sample_knowledge(image_id, read);
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!(image_id, %err, "sample store not re-read"),
+            }
+            return;
+        }
         match result {
-            Ok(Some(knowledge)) if restore && self.tab_open(image_id) => {
+            Ok(Some(crate::worker::StoreRead { knowledge, owners }))
+                if restore && self.tab_open(image_id) =>
+            {
                 if self.view.restore_sample_knowledge(
                     image_id,
                     &knowledge.names,
@@ -110,6 +166,15 @@ impl App {
                 // в discovery их кладёт загрузка, читая то же хранилище.
                 if !knowledge.seeds.is_empty() {
                     self.project_seeds.entry(image_id).or_default().extend(&knowledge.seeds);
+                }
+                // SCR-2: кто поставил имена и комментарии хранилища — правило
+                // «агент не перезаписывает человека» судит по ним (как у
+                // проекта); правки этой сессии, уже ушедшие писателю, — поверх.
+                if !owners.is_empty() {
+                    for ((kind, key), origin) in owners {
+                        self.agent.owners.entry((image_id, kind, key)).or_insert(origin);
+                    }
+                    self.agent.mcp2.owners_gen += 1;
                 }
                 tracing::info!(
                     image_id,

@@ -75,6 +75,8 @@ pub enum TreeWhat {
         image_id: Option<u64>,
         pending: Option<Seq>,
         meta: SampleMeta,
+        /// SCR-2: у образца есть сохранённый анализ без проекта.
+        stored: bool,
     },
     /// «загрузка…», «пусто…», ошибка чтения.
     Note {
@@ -146,6 +148,9 @@ pub struct FreeRow {
     pub key: u64,
     pub meta: SampleMeta,
     pub pending: Option<Seq>,
+    /// SCR-2: sha256 образца и есть ли у него сохранённый анализ.
+    pub sha: Option<[u8; 32]>,
+    pub stored: bool,
     cells: [String; FREE_COLS],
     size: Option<u64>,
     search: String,
@@ -265,6 +270,8 @@ pub struct BuildCtx<'a> {
     pub work: &'a dyn Fn(&Path, u64) -> Option<WorkState>,
     /// Раскрыт ли проект (ключ — [`path_key`]).
     pub expanded: &'a dyn Fn(&Path) -> bool,
+    /// SCR-2: хранилище образца с этим sha256, если оно есть на диске.
+    pub stored: &'a dyn Fn(&[u8; 32]) -> Option<PathBuf>,
 }
 
 /// Дерево проектов из проекции.
@@ -392,6 +399,20 @@ fn sample_row(p: &ProjectView, s: &super::model::SampleView, cx: &BuildCtx<'_>) 
     } else {
         (String::new(), Tone::Normal)
     };
+    let sha = s.meta.sha256.or_else(|| stat.and_then(|st| st.sha256));
+    let store = sha.and_then(|h| (cx.stored)(&h));
+    let mut tip = s.meta.path.display().to_string();
+    let state = match &store {
+        Some(path) => {
+            tip = format!(
+                "{tip}\n{}",
+                loc.t(Key::HubStoredTip).replace("{path}", &path.display().to_string())
+            );
+            let mark = loc.t(Key::HubStoredMark);
+            if state.is_empty() { mark.to_owned() } else { format!("{state} · {mark}") }
+        }
+        None => state,
+    };
     let (cells, size, search) = sample_cells(&s.meta, stat, state);
     TreeRow {
         key: sample_key(&p.path, s.image_id, s.pending),
@@ -400,12 +421,13 @@ fn sample_row(p: &ProjectView, s: &super::model::SampleView, cx: &BuildCtx<'_>) 
             image_id: s.image_id,
             pending: s.pending,
             meta: s.meta.clone(),
+            stored: store.is_some(),
         },
         cells,
         size,
         search,
         style: cx.palette.style(tone),
-        tip: s.meta.path.display().to_string(),
+        tip,
     }
 }
 
@@ -435,7 +457,12 @@ pub fn build_free(view: &View, cx: &BuildCtx<'_>) -> Vec<FreeRow> {
         .map(|f| {
             let stat = cx.prober.stat(&f.meta.path);
             let missing = stat.is_some_and(|s| s.exists == Some(false));
-            let dir = f.meta.path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+            let sha = f.meta.sha256.or_else(|| stat.and_then(|s| s.sha256));
+            let store = sha.and_then(|h| (cx.stored)(&h));
+            let mut dir = f.meta.path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+            if store.is_some() {
+                dir = format!("{} · {dir}", cx.locale.t(Key::HubStoredMark));
+            }
             let (cells, size, search) = sample_cells(&f.meta, stat, dir);
             let tone = if missing {
                 Tone::Missing
@@ -448,10 +475,17 @@ pub fn build_free(view: &View, cx: &BuildCtx<'_>) -> Vec<FreeRow> {
             if missing {
                 tip = format!("{tip}\n{}", cx.locale.t(Key::HubStMissing));
             }
+            if let Some(path) = &store {
+                let line =
+                    cx.locale.t(Key::HubStoredTip).replace("{path}", &path.display().to_string());
+                tip = format!("{tip}\n{line}");
+            }
             FreeRow {
                 key: free_key(&f.meta.path),
                 meta: f.meta.clone(),
                 pending: f.pending,
+                sha,
+                stored: store.is_some(),
                 cells,
                 size,
                 search,
@@ -567,6 +601,14 @@ mod tests {
     }
 
     fn build(view: &View, prober: &Prober) -> (TreeArena<TreeRow>, Vec<FreeRow>) {
+        build_with(view, prober, &|_| None)
+    }
+
+    fn build_with(
+        view: &View,
+        prober: &Prober,
+        stored: &dyn Fn(&[u8; 32]) -> Option<PathBuf>,
+    ) -> (TreeArena<TreeRow>, Vec<FreeRow>) {
         let work = |_: &Path, id: u64| (id == 1).then_some(WorkState::Analyzed);
         let expanded = |p: &Path| p.ends_with("A.vectre") || p.ends_with("B.vectre");
         let cx = BuildCtx {
@@ -575,8 +617,36 @@ mod tests {
             prober,
             work: &work,
             expanded: &expanded,
+            stored,
         };
         (build_tree(view, &cx), build_free(view, &cx))
+    }
+
+    /// SCR-2: образец с хранилищем образца — отметка «сохранённый анализ»
+    /// в состоянии (дерево) и в каталоге (свободные), путь — в подсказке.
+    #[test]
+    fn samples_with_a_saved_analysis_are_marked() {
+        let prober = Prober::default();
+        let mut v = view();
+        v.free[0].meta.sha256 = Some([0xfa; 32]);
+        let store = |sha: &[u8; 32]| (sha[0] == 0xfa).then(|| PathBuf::from("/s/fa.vectre"));
+        let (arena, free) = build_with(&v, &prober, &store);
+        let mark = Locale::En.t(Key::HubStoredMark);
+        let a = arena.get(arena.roots()[0]).expect("A");
+        let child = arena.get(a.children()[0]).expect("child").data();
+        assert!(cell(child, 4).contains(mark), "{}", cell(child, 4));
+        assert!(matches!(child.what, TreeWhat::Sample { stored: true, .. }));
+        assert!(TreeNode::hover_text(child, COL_NAME).unwrap().contains("/s/fa.vectre"));
+        assert!(free[0].stored);
+        let mut dir = String::new();
+        TableRow::cell(&free[0], FREE_COLS - 1, &mut dir);
+        assert!(dir.starts_with(mark), "{dir}");
+        // Без хранилища — без отметки.
+        let (arena, free) = build(&v, &prober);
+        let a = arena.get(arena.roots()[0]).expect("A");
+        let child = arena.get(a.children()[0]).expect("child").data();
+        assert!(!cell(child, 4).contains(mark));
+        assert!(!free[0].stored);
     }
 
     fn cell(row: &TreeRow, col: usize) -> String {

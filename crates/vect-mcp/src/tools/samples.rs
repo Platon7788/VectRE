@@ -5,9 +5,11 @@
 
 use std::path::{Path, PathBuf};
 
+use std::time::UNIX_EPOCH;
+
 use super::args::{
     NoArgs, OpenProjectOut, ProjectRefOut, ProjectSamplesArgs, ProjectSamplesOut, ProjectsOut,
-    SampleOut, SamplesRecentArgs, SamplesRecentOut,
+    SampleOut, SamplesRecentArgs, SamplesRecentOut, StoredOut,
 };
 use super::*;
 use crate::catalog;
@@ -51,6 +53,7 @@ fn read_samples(path: &Path) -> Result<Vec<SampleOut>, String> {
                 added: None,
                 scope: None,
                 project: Some(path.display().to_string()),
+                stored: None,
             }
         })
         .collect())
@@ -109,6 +112,7 @@ impl VectServer {
                     added: None,
                     scope: None,
                     project: Some(p.path.display().to_string()),
+                    stored: None,
                 })
                 .collect();
             return Ok(Some((p.path.clone(), samples)));
@@ -148,9 +152,20 @@ impl VectServer {
 fn samples_text(title: &str, samples: &[SampleOut]) -> String {
     let mut text = format!("{title}: {} samples\n", samples.len());
     for s in samples {
+        // SCR-2: сохранённый анализ образца без проекта — коротко.
+        let stored = s.stored.as_ref().map_or_else(String::new, |st| {
+            format!(
+                "  saved: {} names, {} comments, {} seeds, {} regions{}",
+                st.names,
+                st.comments,
+                st.seeds,
+                st.regions,
+                if st.function_index { ", function index" } else { "" }
+            )
+        });
         let _ = writeln!(
             text,
-            "  {}{}  {}  {}{}",
+            "  {}{}  {}  {}{}{stored}",
             s.name,
             s.image_id.as_ref().map(|i| format!(" [{i}]")).unwrap_or_default(),
             s.kind.as_deref().unwrap_or("?"),
@@ -304,7 +319,7 @@ impl VectServer {
 
     #[tool(
         name = "samples_recent",
-        description = "Недавние образцы: `scope` = `project` (образцы открытого проекта), `projectless` (свободные образцы хаба GUI — файлы вне проектов, новые первыми) или `all`. Сохранённый анализ образца без проекта — стадия SCR (поле `note`).",
+        description = "Недавние образцы: `scope` = `project` (образцы открытого проекта), `projectless` (образцы без проекта: свободные образцы хаба GUI, новые первыми, затем образцы, у которых есть только сохранённый анализ) или `all`. У образца без проекта поле `stored` — его сохранённый анализ (хранилище образца: имена, комментарии, seed'ы, решения об областях, индекс функций); `note` — если каталога хранилищ у этого хоста нет.",
         output_schema = schema_for_type::<SamplesRecentOut>()
     )]
     async fn samples_recent(
@@ -339,13 +354,61 @@ impl VectServer {
                 samples.extend(found);
             }
         }
+        let store_dir = self.ws.sample_store_dir();
         if projectless {
-            let free = tokio::task::spawn_blocking(|| {
-                catalog::settings_dir().map(|d| catalog::free_samples(&d)).unwrap_or_default()
-            })
-            .await
-            .map_err(join_failed)?;
-            samples.extend(free.into_iter().map(|f| SampleOut {
+            let dir = store_dir.clone();
+            let free = tokio::task::spawn_blocking(move || projectless_samples(dir.as_deref()))
+                .await
+                .map_err(join_failed)?;
+            samples.extend(free);
+        }
+        samples.truncate(limit);
+        self.mark_open(&mut samples);
+        let note = (projectless && store_dir.is_none()).then(|| {
+            "this host has no sample-store directory: the saved analysis of samples \
+             without a project is not read"
+                .to_owned()
+        });
+        let text = samples_text(&format!("recent samples ({scope})"), &samples);
+        both(text, &SamplesRecentOut { scope, samples, note })
+    }
+}
+
+/// SCR-2: образцы без проекта — свободные образцы хаба GUI (новые первыми)
+/// с их сохранённым анализом, затем образцы, у которых есть только
+/// хранилище (новые первыми по времени файла). Блокирующий.
+fn projectless_samples(store_dir: Option<&Path>) -> Vec<SampleOut> {
+    let free = catalog::settings_dir().map(|d| catalog::free_samples(&d)).unwrap_or_default();
+    let mut stores: Vec<(std::time::SystemTime, PathBuf)> = store_dir
+        .map(vect_project::samples::list)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), p))
+        .collect();
+    stores.sort_by(|a, b| b.0.cmp(&a.0));
+    let stored_of = |store: &Path| -> Option<StoredOut> {
+        let s = vect_project::samples::summary(store).ok()??;
+        Some(StoredOut {
+            store: store.display().to_string(),
+            names: s.names,
+            comments: s.comments,
+            seeds: s.seeds,
+            regions: s.regions,
+            function_index: s.function_index,
+        })
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<SampleOut> = free
+        .into_iter()
+        .map(|f| {
+            let sha = f.sha256.as_deref().and_then(parse_sha);
+            let store =
+                store_dir.zip(sha).map(|(d, sha)| vect_project::samples::store_path(d, &sha));
+            let stored = store.as_deref().filter(|p| p.is_file()).and_then(stored_of);
+            if let Some(p) = store {
+                seen.insert(p);
+            }
+            SampleOut {
                 image_id: None,
                 name: file_label(&f.path),
                 present: f.path.is_file(),
@@ -356,18 +419,44 @@ impl VectServer {
                 added: Some(f.added),
                 scope: Some("projectless".to_owned()),
                 project: None,
-            }));
-        }
-        samples.truncate(limit);
-        self.mark_open(&mut samples);
-        let note = projectless.then(|| {
-            "a projectless sample's stored analysis (names, comments without a project) \
-             lands with the per-sample store in SCR-1/SCR-2"
-                .to_owned()
+                stored,
+            }
+        })
+        .collect();
+    for (_, store) in stores.into_iter().filter(|(_, p)| !seen.contains(p)) {
+        let Ok(held) = vect_project::open_patiently(&store, true, vect_project::PEER_WAIT) else {
+            continue;
+        };
+        let rec = held.sample_image_id().ok().and_then(|id| held.image(id).ok().flatten());
+        drop(held);
+        let Some(rec) = rec else { continue };
+        out.push(SampleOut {
+            image_id: None,
+            name: file_label(&rec.path),
+            present: rec.path.is_file(),
+            path: rec.path.display().to_string(),
+            sha256: Some(sha_hex(&rec.sha256)),
+            kind: Some(rec.kind.as_str().to_owned()),
+            index_state: None,
+            added: None,
+            scope: Some("projectless".to_owned()),
+            project: None,
+            stored: stored_of(&store),
         });
-        let text = samples_text(&format!("recent samples ({scope})"), &samples);
-        both(text, &SamplesRecentOut { scope, samples, note })
     }
+    out
+}
+
+/// sha256 из hex.
+fn parse_sha(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Один ли это путь (канонически, без учёта регистра у Windows).

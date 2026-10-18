@@ -199,11 +199,19 @@ fn adding_a_sample_already_in_the_project_says_so() {
     let path = project_path("added");
     let mut app = app_with_project(&path, vec![record(7, "p.exe")]);
     app.toasts = Default::default();
-    app.handle_msg(Msg::AddedImage { image: record(7, "p.exe"), existed: true });
+    app.handle_msg(Msg::AddedImage {
+        image: record(7, "p.exe"),
+        existed: true,
+        project: PathBuf::new(),
+    });
     let want =
         app.locale().t(Key::SampleAlreadyInProject).replace("{name}", "p.exe").replace("{id}", "7");
     assert_eq!(app.toasts.texts(), vec![want.as_str()]);
-    app.handle_msg(Msg::AddedImage { image: record(9, "q.exe"), existed: false });
+    app.handle_msg(Msg::AddedImage {
+        image: record(9, "q.exe"),
+        existed: false,
+        project: PathBuf::new(),
+    });
     assert_eq!(app.toasts.len(), 1, "a new record is not news");
 }
 

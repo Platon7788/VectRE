@@ -1,0 +1,85 @@
+//! SCR-2: [`super::KnowledgeOp`] на писателе — перенос знаний образа между
+//! хранилищем образца и проектом (`vect_project::Project::import_knowledge`:
+//! дополняет, не перезаписывает, правки с происхождением `import:…`) и
+//! удаление хранилища. Через ту же сессию писателя, что и правки: файл,
+//! который писатель держит открытым, перед удалением отпускается.
+
+use std::path::Path;
+
+use vect_project::{ImportReport, PreparedImage, origin, samples};
+
+use super::protocol::KnowledgeOp;
+use crate::project_writer::Session;
+
+/// Происхождение импорта из хранилища образца: `import:sample:<sha256[..16]>`.
+#[must_use]
+pub(crate) fn from_sample(sha256: &[u8; 32]) -> String {
+    let hex: String = sha256[..8].iter().map(|b| format!("{b:02x}")).collect();
+    origin::import(&format!("sample:{hex}"))
+}
+
+/// Происхождение экспорта из проекта: `import:project:<имя файла>`.
+#[must_use]
+pub(crate) fn from_project(project: &Path) -> String {
+    let name = project.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    origin::import(&format!("project:{name}"))
+}
+
+pub(super) fn run(session: &mut Session, op: &KnowledgeOp) -> Result<ImportReport, String> {
+    match op {
+        KnowledgeOp::Import { store, project, image_id } => {
+            if !store.is_file() {
+                return Ok(ImportReport::default());
+            }
+            let (knowledge, sha) = session.read(store, |p| {
+                let id = p.sample_image_id()?;
+                let sha = p.image(id)?.map(|r| r.sha256).unwrap_or_default();
+                Ok((p.sample_knowledge()?, sha))
+            })?;
+            if knowledge.is_empty() {
+                return Ok(ImportReport::default());
+            }
+            let from = from_sample(&sha);
+            session.with(project, |p| {
+                // Хранилище — того же образца, что запись проекта.
+                match p.image(*image_id)? {
+                    Some(rec) if rec.sha256 == sha => {}
+                    _ => {
+                        return Err(vect_project::Error::NotAVectre(format!(
+                            "the sample store {} holds another sample than image {image_id}",
+                            store.display()
+                        )));
+                    }
+                }
+                p.import_knowledge(*image_id, &knowledge, &from)
+            })
+        }
+        KnowledgeOp::Export { project, image_id, samples_dir } => {
+            let (rec, knowledge) = session.read(project, |p| {
+                let rec = p.image(*image_id)?.ok_or_else(|| {
+                    vect_project::Error::MissingPath(format!("image id {image_id}"))
+                })?;
+                Ok((rec, p.image_knowledge(*image_id)?))
+            })?;
+            if knowledge.is_empty() {
+                return Ok(ImportReport::default());
+            }
+            let store = samples::store_path(samples_dir, &rec.sha256);
+            let prepared =
+                PreparedImage::known(&rec.path, rec.kind, rec.sha256).map_err(|e| e.to_string())?;
+            samples::create(&store, &prepared).map_err(|e| e.to_string())?;
+            let from = from_project(project);
+            session.with(&store, |p| {
+                p.check_sample(&rec.sha256)?;
+                p.import_knowledge(p.sample_image_id()?, &knowledge, &from)
+            })
+        }
+        KnowledgeOp::Clear { store } => {
+            // Писатель мог держать файл (правка вкладки без проекта) —
+            // Windows не удалит открытый.
+            session.close();
+            samples::remove(store).map_err(|e| format!("{}: {e}", store.display()))?;
+            Ok(ImportReport::default())
+        }
+    }
+}

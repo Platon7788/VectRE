@@ -380,6 +380,10 @@ pub struct TabInfo {
     /// MP-3: проект вкладки (путь `.vectre`, как его держит GUI); `None` —
     /// вкладка без проекта (scratch).
     pub project: Option<PathBuf>,
+    /// SCR-2: хранилище образца вкладки без проекта (путь `.vectre`, создан
+    /// он уже или нет) — туда идут её имена, комментарии и seed'ы, и агента
+    /// тоже; `None` — у вкладки проект или каталог хранилищ GUI неизвестен.
+    pub store: Option<PathBuf>,
     /// Адресов в подсветке агента на вкладке (`gui_highlight`).
     pub highlights: usize,
     /// Разобранный образ слота; `None`, пока вкладка открывается — агент
@@ -398,6 +402,7 @@ impl fmt::Debug for TabInfo {
             .field("path", &self.path)
             .field("state", &self.state)
             .field("project", &self.project)
+            .field("store", &self.store)
             .field("slot", &self.image.is_some())
             .finish_non_exhaustive()
     }
@@ -407,6 +412,12 @@ impl TabInfo {
     /// Образ вкладки в проекте GUI (не scratch).
     pub fn in_project(&self) -> bool {
         self.project.is_some()
+    }
+
+    /// SCR-2: у вкладки есть файл знаний — проект или хранилище образца:
+    /// запись агента в неё принимается.
+    pub fn writable(&self) -> bool {
+        self.project.is_some() || self.store.is_some()
     }
 }
 
@@ -448,6 +459,10 @@ pub struct GuiContext {
     /// MCP-2: просьбы агентов закрыть образ — ждущие и решённые (решённые
     /// держатся [`super::CLOSE_TTL`], чтобы `close_status` их увидел).
     pub close_requests: Vec<super::CloseRequest>,
+    /// SCR-2: каталог хранилищ образцов GUI (`samples_recent` читает
+    /// сохранённый анализ образцов без проекта оттуда); `None` — у GUI его
+    /// нет.
+    pub samples_dir: Option<PathBuf>,
 }
 
 impl GuiContext {

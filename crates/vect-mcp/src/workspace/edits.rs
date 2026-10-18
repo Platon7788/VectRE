@@ -117,6 +117,33 @@ impl Workspace {
         Ok(added)
     }
 
+    /// SCR-2: отменить правки `origin` в хранилище образца слота (сервер
+    /// без проекта); вход базы слота — заново из хранилища.
+    pub(crate) fn undo_store_sync(
+        &self,
+        slot: &ImageSlot,
+        origin: &str,
+    ) -> Result<(UndoReport, PathBuf), ProjectFailure> {
+        let h = self.headless_or(ProjectFailure::Gui)?;
+        let (report, path) = h.undo_store(slot, origin)?;
+        h.overlay_for(slot)?;
+        if report.reverted > 0 {
+            self.changes.push(
+                ChangeKind::Undo,
+                Some(slot.key.clone()),
+                None,
+                None,
+                Some(format!(
+                    "{} edits of {}",
+                    report.reverted,
+                    vect_project::origin::label(origin)
+                )),
+                origin,
+            );
+        }
+        Ok((report, path))
+    }
+
     /// Отменить все правки `origin` в открытом проекте (пропуская элементы,
     /// позже изменённые другим); seed'ы проекта — снова во входы баз.
     pub(crate) fn undo_origin_sync(&self, origin: &str) -> Result<UndoReport, ProjectFailure> {

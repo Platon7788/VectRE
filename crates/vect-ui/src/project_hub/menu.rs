@@ -26,6 +26,17 @@ enum MenuCmd {
     Forget,
     MoveTo(Target),
     Copy(String),
+    /// SCR-2: «Импортировать сохранённый анализ» образца проекта.
+    ImportStored {
+        project: PathBuf,
+        image_id: u64,
+        sha: [u8; 32],
+    },
+    /// SCR-2: «Очистить сохранённый анализ…» свободного образца.
+    ClearStored {
+        path: PathBuf,
+        sha: [u8; 32],
+    },
 }
 
 #[allow(clippy::too_many_lines)]
@@ -68,6 +79,17 @@ pub(super) fn context_menu(
             .cursor()
             .and_then(|i| state.free_rows.get(i))
             .map(|r| r.meta.path.clone()),
+        Pane::Tree => None,
+    };
+    // SCR-2: sha свободного образца под курсором, если у него есть
+    // сохранённый анализ.
+    let free_stored: Option<[u8; 32]> = match pane {
+        Pane::Free => state
+            .free_state
+            .cursor()
+            .and_then(|i| state.free_rows.get(i))
+            .filter(|r| r.stored)
+            .and_then(|r| r.sha),
         Pane::Tree => None,
     };
     let danger = tokens.danger.to_color32();
@@ -136,11 +158,22 @@ pub(super) fn context_menu(
                     cmd = Some(MenuCmd::Copy(path.display().to_string()));
                 }
             }
-            (Some((_, TreeWhat::Sample { project, meta, .. })), _) => {
+            (Some((_, TreeWhat::Sample { project, meta, image_id, pending, stored })), _) => {
                 if item(ui, t(Key::HubMenuOpen), "Enter", true)
                     && let Some((_, what)) = &cursor_what
                 {
                     cmd = Some(MenuCmd::Open(focus_of(what)));
+                }
+                // SCR-2: сохранённый анализ образца без проекта — в эту запись.
+                if *stored
+                    && let (Some(id), None, Some(sha)) = (image_id, pending, meta.sha256)
+                    && item(ui, t(Key::HubImportStored), "", true)
+                {
+                    cmd = Some(MenuCmd::ImportStored {
+                        project: project.clone(),
+                        image_id: *id,
+                        sha,
+                    });
                 }
                 if let Some(c) = move_menu(ui, t(Key::HubMoveTo), Some(project)) {
                     cmd = Some(c);
@@ -164,6 +197,13 @@ pub(super) fn context_menu(
                 }
                 if let Some(c) = move_menu(ui, t(Key::HubAttachMenu), None) {
                     cmd = Some(c);
+                }
+                if let Some(sha) = free_stored
+                    && ui
+                        .add(egui::Button::new(RichText::new(t(Key::HubClearStored)).color(danger)))
+                        .clicked()
+                {
+                    cmd = Some(MenuCmd::ClearStored { path: path.clone(), sha });
                 }
                 if ui
                     .add(
@@ -208,5 +248,14 @@ pub(super) fn context_menu(
             move_items(state, current, locale, items, &target);
         }
         MenuCmd::Copy(text) => ui.ctx().copy_text(text),
+        MenuCmd::ImportStored { project, image_id, sha } => {
+            *req = HubRequest::ImportStored { project, image_id, sha };
+        }
+        MenuCmd::ClearStored { path, sha } => {
+            if let Some(store) = env.samples_dir.map(|d| vect_project::samples::store_path(d, &sha))
+            {
+                state.confirm = Some(super::Confirm::ClearStored { path, sha, store });
+            }
+        }
     }
 }

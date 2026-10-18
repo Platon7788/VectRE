@@ -31,6 +31,7 @@ pub(super) fn is_project_job(job: &Job) -> bool {
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
         | Job::SampleStore { .. }
+        | Job::Knowledge { .. }
         | Job::ReadOwners { .. }
         | Job::UndoOrigin { .. }
         | Job::MakeFunction { .. } => true,
@@ -368,6 +369,7 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
         Job::SetRegionPolicy { .. } => zone!("job::set_region_policy", category = "job"),
         Job::RenameFunction { .. } => zone!("job::rename", category = "job"),
         Job::SampleStore { .. } => zone!("job::sample_store", category = "job"),
+        Job::Knowledge { .. } => zone!("job::knowledge", category = "job"),
         Job::SetComment { .. } => zone!("job::comment", category = "job"),
         Job::MakeFunction { .. } => zone!("job::make_function", category = "job"),
         Job::ReadOwners { .. } => zone!("job::read_owners", category = "job"),
@@ -483,6 +485,7 @@ pub(super) enum PanicFallback {
     Seeds { image_id: u64, rev: u64 },
     Owners(PathBuf),
     SampleStore { image_id: u64, restore: bool },
+    Knowledge(super::protocol::KnowledgeOp),
     OriginUndone { ticket: u64 },
     OpenFailed,
     SampleProbed(u64),
@@ -576,6 +579,7 @@ pub(super) fn panic_fallback(job: &Job) -> PanicFallback {
             PanicFallback::SampleStore { image_id: *image_id, restore: create.is_none() }
         }
         Job::UndoOrigin { ticket, .. } => PanicFallback::OriginUndone { ticket: *ticket },
+        Job::Knowledge { op } => PanicFallback::Knowledge(op.clone()),
         Job::RefreshFunctions { image_id } => PanicFallback::Seeds { image_id: *image_id, rev: 0 },
         Job::VerifySampleChecksum { image_id, .. } => {
             PanicFallback::ChecksumVerified { image_id: *image_id }
@@ -655,6 +659,7 @@ impl PanicFallback {
                 Msg::SampleStore { image_id, restore, result: Err(err) }
             }
             Self::OriginUndone { ticket } => Msg::OriginUndone { ticket, result: Err(err) },
+            Self::Knowledge(op) => Msg::KnowledgeDone { op, result: Err(err) },
             Self::OpenFailed => Msg::OpenFailed { err },
             Self::Agent => Msg::WorkerPanicked { err },
             Self::SampleProbed(image_id) => Msg::SampleProbed { image_id, probe: Err(err) },
