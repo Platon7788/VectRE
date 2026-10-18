@@ -139,8 +139,8 @@ impl App {
         };
         let Some(id) = record.and_then(|r| crate::view::project_tab_id(slot, r)) else {
             let text = format!(
-                "{shown} is not a sample of {place}: adding a sample on an agent's behalf \
-                 lands in SCR-2"
+                "{shown} is not a sample of {place}: the GUI does not add a sample to a \
+                 project on an agent's behalf (the human does it in the project hub)"
             );
             self.agent.ready.push((req.env, fail(text)));
             return;

@@ -48,7 +48,7 @@ pub fn is_agent(origin: &str) -> bool {
 }
 
 /// Происхождение правок, перенесённых импортом знаний (SCR-2,
-/// [`crate::import`]): `import:sample:<sha256[..16]>` — из хранилища
+/// [`Project::import_knowledge`](crate::Project::import_knowledge)): `import:sample:<sha256[..16]>` — из хранилища
 /// образца в проект, `import:project:<имя файла>` — из проекта в хранилище.
 #[must_use]
 pub fn import(source: &str) -> String {

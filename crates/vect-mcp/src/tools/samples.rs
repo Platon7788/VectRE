@@ -319,7 +319,7 @@ impl VectServer {
 
     #[tool(
         name = "samples_recent",
-        description = "Недавние образцы: `scope` = `project` (образцы открытого проекта), `projectless` (образцы без проекта: свободные образцы хаба GUI, новые первыми, затем образцы, у которых есть только сохранённый анализ) или `all`. У образца без проекта поле `stored` — его сохранённый анализ (хранилище образца: имена, комментарии, seed'ы, решения об областях, индекс функций); `note` — если каталога хранилищ у этого хоста нет.",
+        description = "Недавние образцы: `scope` = `project` (образцы открытого проекта), `projectless` (свободные образцы хаба GUI, новые первыми, и образцы только с сохранённым анализом) или `all`. `stored` — сохранённый анализ образца без проекта (имена, комментарии, seed'ы, области, индекс функций); `note` — каталога хранилищ у хоста нет.",
         output_schema = schema_for_type::<SamplesRecentOut>()
     )]
     async fn samples_recent(
@@ -385,7 +385,7 @@ fn projectless_samples(store_dir: Option<&Path>) -> Vec<SampleOut> {
         .into_iter()
         .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), p))
         .collect();
-    stores.sort_by(|a, b| b.0.cmp(&a.0));
+    stores.sort_by_key(|a| std::cmp::Reverse(a.0));
     let stored_of = |store: &Path| -> Option<StoredOut> {
         let s = vect_project::samples::summary(store).ok()??;
         Some(StoredOut {

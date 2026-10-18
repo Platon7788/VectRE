@@ -827,7 +827,7 @@ async fn every_gui_host_tool_has_a_payload_row_and_gui_tools_fit_their_schemas()
         json!({ "path": other.display().to_string(), "into_project": true }),
     )
     .await;
-    assert!(opened["warning"].as_str().unwrap().contains("SCR-2"), "{opened}");
+    assert!(opened["warning"].as_str().unwrap().contains("on an agent's behalf"), "{opened}");
     let other_id = opened["image"].as_str().unwrap().to_owned();
     let asked =
         checked(&live, &schemas, &mut seen, "close_request", json!({ "image": other_id })).await;

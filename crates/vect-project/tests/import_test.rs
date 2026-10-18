@@ -91,7 +91,7 @@ fn a_store_is_summarised_listed_and_removed_with_its_backups() {
     let store = filled_store(&dir, &image);
     let s = samples::summary(&store).unwrap().unwrap();
     assert_eq!((s.names, s.comments, s.seeds, s.regions, s.function_index), (2, 1, 1, 1, false));
-    assert_eq!(samples::list(&samples_dir), [store.clone()]);
+    assert_eq!(samples::list(&samples_dir), std::slice::from_ref(&store));
     // Файл не хранилища — отказ, не сводка.
     let project = dir.join("p.vectre");
     Project::create(&project).unwrap().add_prepared(&image).unwrap();

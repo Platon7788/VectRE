@@ -102,6 +102,15 @@ impl App {
     /// touching open tabs or snapshots.
     pub(super) fn reload_project_overlay(&mut self) {
         let loc = self.locale();
+        // SCR-2: текущая вкладка без проекта — её хранилище образца
+        // (правки другого процесса, `vectre-mcp` без проекта).
+        if let Some(id) = self.view.current_tab().filter(|&id| {
+            self.view.project_of_tab(id).is_none() && self.readable_knowledge_file(id).is_some()
+        }) {
+            self.reload_sample_store(id);
+            self.toasts.push_info(loc.t(Key::ReloadDone));
+            return;
+        }
         let Some(path) = self.view.active_project().map(Path::to_path_buf) else {
             self.toasts.push_warn(loc.t(Key::ReloadNoProject));
             return;
