@@ -332,8 +332,13 @@ impl Gui {
         let SlotBackend::Gui(gui) = &slot.backend else {
             return (!ctx.projects.is_empty()).then(Arc::default);
         };
-        let writable = ctx.tabs.iter().any(|t| t.tab == gui.tab && t.writable());
-        if !writable && ctx.projects.is_empty() {
+        // Хранилище, которого ещё нет, имён не даёт: вывод — как без
+        // проекта (тот же, что у `vectre-mcp` и `vectre`).
+        let known = ctx.tabs.iter().any(|t| {
+            t.tab == gui.tab
+                && (t.project.is_some() || t.store.as_deref().is_some_and(Path::is_file))
+        });
+        if !known && ctx.projects.is_empty() {
             return None;
         }
         Some(self.link.overlay(gui.tab.gui_id).unwrap_or_default())

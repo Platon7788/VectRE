@@ -122,11 +122,12 @@ impl Headless {
         Ok(Some((samples::store_path(&dir, &image.sha256()), image)))
     }
 
-    /// Прочитанное из хранилища слота: нет каталога — `None`, нет файла —
-    /// пусто. Сверяется по штампу файла хранилища.
+    /// Прочитанное из хранилища слота: нет каталога или файла — `None`
+    /// (как без проекта: имён нет, вывод тот же, что у `vectre` без
+    /// проекта). Сверяется по штампу файла хранилища.
     fn store_cache(&self, slot: &ImageSlot) -> Result<Option<Arc<StoreCache>>, ProjectFailure> {
         let Some((path, prepared)) = self.store_of(slot)? else { return Ok(None) };
-        let Ok(stamp) = FileMeta::of(&path) else { return Ok(Some(Arc::default())) };
+        let Ok(stamp) = FileMeta::of(&path) else { return Ok(None) };
         if let Some((seen, cache)) = lock(&self.stores.read).get(&path)
             && *seen == stamp
         {
@@ -147,7 +148,8 @@ impl Headless {
     }
 
     /// Overlay образа без проекта — из его хранилища, и попутно его seed'ы
-    /// и решения об областях во вход базы слота. `None` — каталога нет.
+    /// и решения об областях во вход базы слота. `None` — каталога или
+    /// хранилища нет.
     pub(super) fn store_overlay(
         &self,
         slot: &ImageSlot,
@@ -158,7 +160,8 @@ impl Headless {
         Ok(Some(Arc::clone(&cache.names)))
     }
 
-    /// Знания образа без проекта из его хранилища (`None` — каталога нет).
+    /// Знания образа без проекта из его хранилища (`None` — каталога или
+    /// хранилища нет).
     pub(super) fn store_knowledge(
         &self,
         slot: &ImageSlot,
