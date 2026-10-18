@@ -33,14 +33,16 @@ fn utf16(s: &str) -> Vec<u8> {
 
 /// `.text` — `ret` на входе и строки в **исполняемой** секции: ASCII
 /// `Hello World` (+0x10), UTF-16LE `WideSecret` (+0x40), стык ASCII→UTF-16
-/// `ABCDE\0F\0G\0H\0` (+0x80). `.pdata` (данные) — ASCII `data hello` (+0x20).
+/// `ABCDE\0F\0G\0H\0I\0J\0` (+0x80; STR-1 читает `E\0` концом узкой
+/// `ABCDE`, широкая — `FGHIJ` с +0x86). `.pdata` (данные) — ASCII `data
+/// hello` (+0x20).
 fn strings_pe() -> Vec<u8> {
     let mut text = vec![0u8; 0x100];
     text[0] = 0xC3;
     text[0x10..0x10 + 11].copy_from_slice(b"Hello World");
     let wide = utf16("WideSecret");
     text[0x40..0x40 + wide.len()].copy_from_slice(&wide);
-    let seam = b"ABCDE\0F\0G\0H\0";
+    let seam = b"ABCDE\0F\0G\0H\0I\0J\0";
     text[0x80..0x80 + seam.len()].copy_from_slice(seam);
     let mut file = pe_fixture::x64().with_text(text).build();
     file[DATA_RAW + 0x20..DATA_RAW + 0x20 + 10].copy_from_slice(b"data hello");
@@ -116,7 +118,9 @@ fn utf16_strings_in_an_executable_section_are_found() {
 
 #[test]
 fn a_match_on_the_ascii_utf16_seam_is_reported_once() {
-    // `ABCDE\0F\0G\0H\0`: ASCII-run `ABCDE` и UTF-16 run `EFGH` делят байт `E`.
+    // `ABCDE\0F\0G\0H\0I\0J\0`: ASCII `ABCDE` с терминатором и UTF-16
+    // `FGHIJ` — байт `E` в одной строке, не в двух (STR-1: `E\0` — конец
+    // узкой строки, широкая начинается за ним).
     let file = strings_pe();
     let d = SearchOptions::default();
     let e = strings_of(&file, "e", &d);
@@ -125,7 +129,7 @@ fn a_match_on_the_ascii_utf16_seam_is_reported_once() {
     assert_eq!((seam[0].addr, seam[0].kind), (TEXT + 0x80, HitKind::Ascii));
     // Совпадение только в UTF-16 части — одна находка UTF-16.
     let fg = strings_of(&file, "fg", &d);
-    assert_eq!(addrs(&fg), [TEXT + 0x84]);
+    assert_eq!(addrs(&fg), [TEXT + 0x86]);
     assert_eq!(fg[0].kind, HitKind::Utf16);
     // Разные байты у двух видов — обе находки.
     let both = strings_of(&file, "abc", &d);

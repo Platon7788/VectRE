@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::queries::{Function, cfg, functions};
-use crate::{Db, ImageInput, StringKind, any_form, listing, strings};
+use crate::{Db, ImageInput, StringKind, all_strings, any_form, listing};
 
 /// Сколько находок отдаём по умолчанию (CLI, MCP); дальше не сканируем.
 /// Окно поиска UI задаёт свой предел (`SearchOptions::limit`).
@@ -467,7 +467,10 @@ fn search_string(
     let mut hits = Vec::new();
     // Байты уже отданных совпадений: начало → конец, не пересекаются.
     let mut taken: BTreeMap<u64, u64> = BTreeMap::new();
-    for (i, s) in strings(db, img).iter().enumerate() {
+    // Строки листинга (`all_strings`): поиск находит то, что видно в
+    // листинге, и строку в коде тоже (мусор кода сюда не попадёт, пока
+    // не совпадёт с запросом).
+    for (i, s) in all_strings(db, img).iter().enumerate() {
         if i % 4096 == 0 {
             opts.check()?;
         }
