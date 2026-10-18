@@ -107,14 +107,10 @@ pub(crate) fn build(
     })
 }
 
-/// Байты строки в образе по её тексту и виду: текст строк — печатные ASCII
-/// (`vect_db::FoundString`), так что кодирование обратно точно; проверка —
-/// длина в байтах. `None` — не совпало (вид или текст новой стадии STR).
+/// Байты строки в образе по её тексту и виду (`StringKind::encode` —
+/// обратное к скану); проверка — длина в байтах. `None` — не совпало.
 pub(crate) fn bytes_of(r: &StrRow) -> Option<Vec<u8>> {
-    let bytes: Vec<u8> = match r.kind {
-        StringKind::Ascii => r.text.as_bytes().to_vec(),
-        StringKind::Utf16 => r.text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
-    };
+    let bytes = r.kind.encode(&r.text);
     (bytes.len() as u64 == r.len).then_some(bytes)
 }
 
@@ -129,14 +125,17 @@ fn hex_of(bytes: &[u8]) -> String {
     out
 }
 
-/// Литерал C: `"…"` (UTF-16 — `L"…"`), экранированы `\` `"` и управляющие;
+/// Литерал C: `"…"` (UTF-8 — `u8"…"`, UTF-16 — `L"…"`, UTF-32 — `U"…"`), экранированы `\` `"` и управляющие;
 /// не-ASCII — `\u`/`\U` (литерал остаётся ASCII и вставляется в любой
 /// исходник).
 pub(crate) fn c_literal(r: &StrRow) -> String {
     let mut out = String::with_capacity(r.text.len() + 3);
-    if r.kind == StringKind::Utf16 {
-        out.push('L');
-    }
+    out.push_str(match r.kind {
+        StringKind::Utf8 => "u8",
+        StringKind::Utf16Le | StringKind::Utf16Be => "L",
+        StringKind::Utf32Le => "U",
+        _ => "",
+    });
     out.push('"');
     for c in r.text.chars() {
         match c {
@@ -203,18 +202,16 @@ mod tests {
     use crate::view::LoadState;
 
     fn row(addr: u64, kind: StringKind, text: &str) -> StrRow {
-        let unit = if kind == StringKind::Utf16 { 2 } else { 1 };
-        let len = text.encode_utf16().count() as u64 * unit;
-        let len = if kind == StringKind::Ascii { text.len() as u64 } else { len };
+        let len = kind.encode(text).len() as u64;
         StrRow { addr, segment: ".rdata".into(), len, kind, text: text.into() }
     }
 
     fn sample() -> Vec<StrRow> {
         vec![
             row(0x1000, StringKind::Ascii, "Hello \"World\"\\"),
-            row(0x1010, StringKind::Utf16, "kernel32.dll"),
+            row(0x1010, StringKind::Utf16Le, "kernel32.dll"),
             row(0x1040, StringKind::Ascii, "abc\tdef"),
-            row(0x1080, StringKind::Utf16, "Привет"),
+            row(0x1080, StringKind::Utf16Le, "Привет"),
         ]
     }
 

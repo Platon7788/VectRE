@@ -17,17 +17,27 @@ use vect_db::{DataRef, DataRefKind, StringKind};
 /// отказ аргумента, а не память сервера.
 const REGEX_SIZE: usize = 1 << 20;
 
+/// Вид строки в ответе. `utf16` — UTF-16LE, имя прежнее (до STR-1 других
+/// UTF-16 не было): подключённые агенты фильтруют по нему.
 fn kind_word(k: StringKind) -> &'static str {
     match k {
         StringKind::Ascii => "ascii",
-        StringKind::Utf16 => "utf16",
+        StringKind::Utf8 => "utf8",
+        StringKind::Utf16Le => "utf16",
+        StringKind::Utf16Be => "utf16be",
+        StringKind::Utf32Le => "utf32",
+        _ => "other",
     }
 }
 
 fn encoding_word(k: StringKind) -> &'static str {
     match k {
         StringKind::Ascii => "ascii",
-        StringKind::Utf16 => "utf-16le",
+        StringKind::Utf8 => "utf-8",
+        StringKind::Utf16Le => "utf-16le",
+        StringKind::Utf16Be => "utf-16be",
+        StringKind::Utf32Le => "utf-32le",
+        _ => "other",
     }
 }
 
@@ -159,11 +169,8 @@ fn string_out(
     xrefs: Option<usize>,
 ) -> StringOut {
     let chars = s.text.chars().count();
-    let unit = match s.kind {
-        StringKind::Ascii => 1,
-        StringKind::Utf16 => 2,
-    };
-    let len_bytes = chars * unit;
+    let unit = s.kind.unit() as usize;
+    let len_bytes = s.bytes as usize;
     let terminated = image
         .bytes_at(s.addr.saturating_add(len_bytes as u64), unit)
         .is_some_and(|b| b.iter().all(|&x| x == 0));
@@ -253,7 +260,7 @@ impl VectServer {
 impl VectServer {
     #[tool(
         name = "strings",
-        description = "Строки образа по адресу, страницами: вид и кодировка явно (`ascii`, `utf-16le`), уверенность, длины, терминатор, секция; фильтры `kinds`, `encodings`, `regex`, `contains`, `min_len` (по умолчанию 5), `section`, `has_xrefs`; `with_xrefs` — число ссылок кода. Детектор сегодняшний (печатные ASCII, UTF-16 из ASCII); кириллица, UTF-8, ANSI — STR-1/2, форма ответа та же.",
+        description = "Строки образа по адресу, страницами: вид и кодировка явно, уверенность, длины, терминатор, секция; фильтры `kinds`, `encodings`, `regex`, `contains`, `min_len` (по умолчанию 5), `section`, `has_xrefs`; `with_xrefs` — число ссылок кода. Виды (`kind` / `encoding`): `ascii`, `utf8` / `utf-8`, `utf16` / `utf-16le`, `utf16be` / `utf-16be`, `utf32` / `utf-32le` (STR-1); скан — только строки с терминатором и выравниванием вида, только неисполняемые секции; ANSI с кодовой страницей, строки в коде и без терминатора — по ссылке, STR-2.",
         output_schema = schema_for_type::<StringsOut>()
     )]
     async fn strings(

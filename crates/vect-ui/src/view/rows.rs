@@ -150,7 +150,7 @@ pub struct TypeRow {
 pub struct StrRow {
     pub addr: u64,
     pub segment: String,
-    /// Длина в БАЙТАХ (ASCII: chars, UTF-16: chars*2). Терминатор не входит.
+    /// Длина в байтах кодировки (`FoundString::bytes`). Терминатор не входит.
     pub len: u64,
     pub kind: vect_db::StringKind,
     pub text: String,

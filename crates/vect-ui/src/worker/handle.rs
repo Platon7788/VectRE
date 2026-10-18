@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use vect_db::{StringKind, strings as strings_of};
+use vect_db::strings as strings_of;
 
 use super::chunk::{build_chunk_with_tips, data_names, string_xref_counts};
 use super::discovery::{cached_rows, load_functions, stopped_discovery};
@@ -435,16 +435,12 @@ pub(super) fn handle_job(
                 };
                 let rows: Vec<StrRow> = ss
                     .iter()
-                    .map(|s| {
-                        let unit = if matches!(s.kind, StringKind::Utf16) { 2 } else { 1 };
-                        let len = (s.text.chars().count() as u64) * unit as u64;
-                        StrRow {
-                            addr: s.addr,
-                            segment: seg_of(s.addr),
-                            len,
-                            kind: s.kind,
-                            text: s.text.clone(),
-                        }
+                    .map(|s| StrRow {
+                        addr: s.addr,
+                        segment: seg_of(s.addr),
+                        len: u64::from(s.bytes),
+                        kind: s.kind,
+                        text: s.text.clone(),
                     })
                     .collect();
                 Msg::Strings { image_id, rows }

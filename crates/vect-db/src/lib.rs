@@ -149,6 +149,7 @@ mod region_code;
 mod search;
 pub mod slot;
 mod ssa_census_query;
+mod strings_query;
 mod summary_query;
 mod warm;
 mod working_set;
@@ -189,7 +190,7 @@ pub use frame_names::{
     frame_refs, nasm_number,
 };
 pub use heaps_query::dump_heaps;
-pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
+pub use image_query::{Import, imports};
 pub use layout_query::{
     LayoutItem, LayoutItems, LayoutKind, ModuleBase, SectionSpan, code_relocations,
     data_pointer_refs, image_diagnostics, layout_near, module_base_of, module_layout,
@@ -218,6 +219,7 @@ pub use search::{
     HitKind, MAX_HITS, SearchError, SearchHit, SearchMode, SearchOptions, SearchQuery, search,
     search_bounded, search_with,
 };
+pub use strings_query::{FoundString, MIN_LEN, StringKind, all_strings, strings};
 /// Версия обнаружения для штампа индекса функций (F10).
 pub use vect_analysis::DISCOVERY_ANALYZER;
 // Прогресс discovery для UI-heartbeat (`vect-ui`): чтобы `vect-ui` не тянул

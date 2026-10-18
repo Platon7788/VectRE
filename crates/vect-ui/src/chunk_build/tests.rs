@@ -393,8 +393,10 @@ fn a_string_across_a_chunk_boundary_is_one_line_and_the_next_chunk_starts_after_
     let _ = std::fs::remove_file(path);
 }
 
-/// Пункт 2, край секции (у дампа секция — захваченный регион): строка
-/// у конца секции кончается с ней, даже если терминатор — в следующей.
+/// Пункт 2, край секции (у дампа секция — захваченный регион): данные у
+/// конца секции кончаются с ней. Печатные байты без NUL до конца секции —
+/// не строка скана (STR-1: только с терминатором; строку без NUL найдёт
+/// ссылка, STR-2), а байты `db` — и тоже не переходят в следующую секцию.
 #[test]
 fn a_string_at_the_end_of_a_section_stays_inside_it() {
     let mut rdata = vec![0u8; 0x1000];
@@ -407,9 +409,10 @@ fn a_string_at_the_end_of_a_section_stays_inside_it() {
     let s = at(&lines, RDATA + 0xFF8, LineKind::Data);
     assert_eq!(
         code_text(s).split_whitespace().collect::<Vec<_>>(),
-        ["aAbcdefgh", "db", "'ABCDEFGH'"],
-        "no terminator: it lies in .reloc"
+        ["db", "41h,", "42h,", "43h,", "44h,", "45h,", "46h,", "47h,", "48h"],
+        "no terminator before the end of the section — bytes, not a string"
     );
+    assert_eq!(s.address.map(|a| a + s.bytes.len() as u64), Some(RDATA + 0x1000));
     let (next, _) = probe.chunk(RDATA + 0x1000);
     assert_eq!(next.iter().find_map(|l| l.address), Some(RDATA + 0x1000), "{next:#?}");
     let _ = std::fs::remove_file(path);

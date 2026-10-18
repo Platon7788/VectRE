@@ -54,6 +54,8 @@ pub fn repo_root() -> PathBuf {
 pub struct Args {
     pub rebuild: bool,
     pub only: Option<String>,
+    /// STR-1: эталон строк `corpus/strings/literals.c` вместо корпуса.
+    pub strings: bool,
 }
 
 pub fn parse_args(args: &[String]) -> anyhow::Result<Args> {
@@ -62,11 +64,12 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Args> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--rebuild" => out.rebuild = true,
+            "--strings" => out.strings = true,
             "--only" => {
                 out.only = Some(it.next().context("--only needs a name")?.clone());
             }
             other => bail!(
-                "unknown argument {other:?}; usage: cargo xtask corpus [--rebuild] [--only <name>]"
+                "unknown argument {other:?}; usage: cargo xtask corpus [--rebuild] [--only <name>] [--strings]"
             ),
         }
     }
@@ -240,7 +243,23 @@ pub fn cl_link(
     keep: Keep,
 ) -> anyhow::Result<()> {
     let build_dir = root.join("corpus").join("build");
-    fs::create_dir_all(&build_dir)?;
+    cl_link_in(&build_dir, msvc, obj_dir, stem, opt, inputs, keep, &[])
+}
+
+/// [`cl_link`] в каталог `build_dir` с дополнительными ключами компилятора
+/// `extra` (STR-1: эталон строк — `/std:c11` в `corpus/strings/build`).
+#[allow(clippy::too_many_arguments)]
+pub fn cl_link_in(
+    build_dir: &Path,
+    msvc: &Msvc,
+    obj_dir: &Path,
+    stem: &str,
+    opt: &str,
+    inputs: &[PathBuf],
+    keep: Keep,
+    extra: &[&str],
+) -> anyhow::Result<()> {
+    fs::create_dir_all(build_dir)?;
     fs::create_dir_all(obj_dir)?;
     let exe = build_dir.join(format!("{stem}.exe"));
     let pdb = build_dir.join(format!("{stem}.pdb"));
@@ -263,6 +282,7 @@ pub fn cl_link(
         // выключает `/OPT:REF,ICF`).
         cmd.arg("/Gy");
     }
+    cmd.args(extra);
     cmd.arg(format!("/{opt}"))
         .arg("/D_CRT_SECURE_NO_WARNINGS")
         .arg({
@@ -319,9 +339,50 @@ fn pack_pdb(stem: &str, pdb: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// STR-1: эталон строк `corpus/strings/literals.c` — x64/x86 × `/Od`, `/O2`
+/// в `corpus/strings/build` (не `corpus/build`: иначе программа вошла бы в
+/// счёт всех ворот корпуса), C11 ради литералов `u8""`, `U""`.
+fn strings_corpus(root: &Path, rebuild: bool) -> anyhow::Result<()> {
+    let dir = root.join("corpus").join("strings");
+    let build_dir = dir.join("build");
+    let src = dir.join("literals.c");
+    ensure!(src.is_file(), "{} is missing", src.display());
+    for arch in [Arch::X64, Arch::X86] {
+        for opt in ["Od", "O2"] {
+            let stem = format!("literals-{}-{opt}", arch.name());
+            let (exe, pdb) =
+                (build_dir.join(format!("{stem}.exe")), build_dir.join(format!("{stem}.pdb")));
+            if !rebuild && exe.is_file() && pdb.is_file() {
+                continue;
+            }
+            let Some(msvc) = find_msvc(arch) else {
+                println!("MSVC не найден, эталон строк из репозитория ({stem} ждёт пересборки)");
+                return Ok(());
+            };
+            let obj_dir = root.join("target").join("corpus-obj").join(&stem);
+            let inputs = [src.clone()];
+            cl_link_in(
+                &build_dir,
+                &msvc,
+                &obj_dir,
+                &stem,
+                opt,
+                &inputs,
+                Keep::Referenced,
+                &["/std:c11"],
+            )?;
+        }
+    }
+    println!("strings: corpus/strings/build");
+    Ok(())
+}
+
 pub fn corpus(raw: &[String]) -> anyhow::Result<()> {
     let args = parse_args(raw)?;
     let root = repo_root();
+    if args.strings {
+        return strings_corpus(&root, args.rebuild);
+    }
     ensure_lua_sources(&root)?;
     let all = targets(&root.join("corpus").join("src"))?;
     let wanted: Vec<&Target> =
@@ -372,7 +433,8 @@ mod tests {
     #[test]
     fn args_parse_rebuild_and_only() {
         let a = parse_args(&["--rebuild".into(), "--only".into(), "lua".into()]).unwrap();
-        assert_eq!(a, Args { rebuild: true, only: Some("lua".into()) });
+        assert_eq!(a, Args { rebuild: true, only: Some("lua".into()), strings: false });
+        assert!(parse_args(&["--strings".into()]).unwrap().strings);
         assert_eq!(parse_args(&[]).unwrap(), Args::default());
         assert!(parse_args(&["--what".into()]).is_err());
         assert!(parse_args(&["--only".into()]).is_err());

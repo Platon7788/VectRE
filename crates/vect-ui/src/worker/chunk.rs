@@ -182,7 +182,7 @@ fn function_header_lines(
 /// (у дампа структуры считаются по модулю лениво — в имена не входят), и
 /// имена экспортов — все имена слота (F14).
 pub(super) fn data_names(slot: &Opened) -> crate::listing_source::DataNames {
-    let strings = strings_of(&slot.db, slot.img);
+    let strings = vect_db::all_strings(&slot.db, slot.img);
     let labels = vect_db::string_labels(&slot.db, slot.img);
     let mut pairs: Vec<(Box<str>, u64)> =
         labels.iter().zip(strings.iter()).map(|(l, s)| (l.as_str().into(), s.addr)).collect();
@@ -427,7 +427,7 @@ pub(super) fn build_chunk_with_tips(
     let data = DataIndex {
         image: parsed,
         sections,
-        strings: strings_of(&slot.db, slot.img),
+        strings: vect_db::all_strings(&slot.db, slot.img),
         string_labels: vect_db::string_labels(&slot.db, slot.img),
         imports: &imports,
         refs,

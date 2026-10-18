@@ -248,13 +248,13 @@ pub fn string_label(text: &str, addr: u64) -> String {
     if out.len() == 1 { format!("asc_{addr:X}") } else { out }
 }
 
-/// Имена строк образа — по одному на запись [`crate::strings`], в том же
+/// Имена строк образа — по одному на запись [`crate::all_strings`], в том же
 /// порядке, и все разные, как у IDA: первая строка с именем `aFoo` — `aFoo`,
 /// следующие по адресу — `aFoo_0`, `aFoo_1`, … Имя без суффикса, совпавшее
 /// с чужим суффиксным, тоже получает суффикс — дубликатов нет вовсе.
 #[salsa::tracked(returns(ref))]
 pub fn string_labels(db: &dyn Db, img: ImageInput) -> Vec<String> {
-    unique_labels(crate::strings(db, img).iter().map(|s| string_label(&s.text, s.addr)))
+    unique_labels(crate::all_strings(db, img).iter().map(|s| string_label(&s.text, s.addr)))
 }
 
 fn unique_labels(names: impl Iterator<Item = String>) -> Vec<String> {

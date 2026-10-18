@@ -226,6 +226,32 @@ pub fn pdb_public_functions(
     Ok(out)
 }
 
+/// Публичные символы данных (`S_PUB32` без признака функции): глобальные
+/// переменные с внешней компоновкой и литералы MSVC `??_C@…` — адрес и
+/// декорированное имя (`len` = 0). STR-1: правда о строках образа
+/// (`strings_gate`). Отсортировано по адресу, без дублей адреса.
+pub fn pdb_public_data(
+    pdb_bytes: &[u8],
+    image_base: u64,
+) -> Result<Vec<PdbFunction>, SymbolsError> {
+    let mut pdb = PDB::open(Cursor::new(pdb_bytes))?;
+    let map = pdb.address_map()?;
+    let globals = pdb.global_symbols()?;
+    let mut symbols = globals.iter();
+    let mut out = Vec::new();
+    while let Some(symbol) = symbols.next()? {
+        let Ok(SymbolData::Public(p)) = symbol.parse() else { continue };
+        if p.function {
+            continue;
+        }
+        let Some(rva) = p.offset.to_rva(&map) else { continue };
+        let Some(addr) = image_base.checked_add(u64::from(rva.0)) else { continue };
+        out.push(PdbFunction { addr, len: 0, name: p.name.to_string().into_owned() });
+    }
+    dedup_sorted(&mut out);
+    Ok(out)
+}
+
 /// Прототипы функций — правда компилятора из TPI, для сверки против того, что
 /// стадия B1 вывела из машинного кода.
 ///

@@ -121,6 +121,9 @@ const GATES: &[Step] = &[
     // на всех путях — проверка самого текста C по корпусу (и образам из
     // VECTRE_HONESTY_IMAGES); безымянное чтение без определения — провал.
     step("c_honesty_gate", &["test", "--workspace", "--release", "--test", "c_honesty_gate"]),
+    // STR-1: строки образа против литералов MSVC корпуса (полнота ≥ 0,99,
+    // точность ≥ 0,95) и эталона `corpus/strings/literals.c` (всё ровно).
+    step("strings_gate", &["test", "--workspace", "--release", "--test", "strings_gate"]),
     // O4-lite (DQ-1): модель напечатанного C после выхода из SSA против SSA.
     step("out_of_ssa_gate", &["test", "--workspace", "--release", "--test", "out_of_ssa_gate"]),
     step("frame_gate", &["test", "--workspace", "--release", "--test", "frame_gate"]),

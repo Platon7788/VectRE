@@ -138,14 +138,15 @@ impl DataIndex<'_> {
         Some(u64::from_le_bytes(v))
     }
 
-    /// Байт на символ строки.
+    /// Байт в единице кодировки строки (ширина терминатора).
     pub fn unit(s: &FoundString) -> u64 {
-        if s.kind == StringKind::Utf16 { 2 } else { 1 }
+        s.kind.unit()
     }
 
-    /// Длина текста строки в байтах, без терминатора.
+    /// Длина текста строки в байтах, без терминатора — из скана (UTF-8 и
+    /// суррогаты — не «символ × ширина»).
     pub fn text_bytes(s: &FoundString) -> u64 {
-        s.text.len() as u64 * Self::unit(s)
+        u64::from(s.bytes)
     }
 
     /// За текстом строки — нулевой символ её ширины.
@@ -186,7 +187,7 @@ impl DataIndex<'_> {
             return true;
         }
         self.terminated(s)
-            && (s.kind == StringKind::Utf16
+            && (!matches!(s.kind, StringKind::Ascii | StringKind::Utf8)
                 || s.text.len() >= EXEC_ASCII_MIN
                 || self.referenced(s.addr))
     }
