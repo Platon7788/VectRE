@@ -228,10 +228,10 @@ fn summaries_against_the_pdb() {
                     p.name, p.addr, ours[0], ours[1], local.value.inputs, full.value.inputs
                 );
             }
-            for k in 0..2 {
-                sc.exact[k] += usize::from(ours[k] == truth);
-                sc.over[k] += usize::from(ours[k] > truth);
-                sc.under[k] += usize::from(ours[k] < truth);
+            for (k, &n) in ours.iter().enumerate() {
+                sc.exact[k] += usize::from(n == truth);
+                sc.over[k] += usize::from(n > truth);
+                sc.under[k] += usize::from(n < truth);
             }
         }
         eprintln!(
