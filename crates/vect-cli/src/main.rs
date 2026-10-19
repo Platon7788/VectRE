@@ -15,6 +15,7 @@ mod prewarm;
 mod prof;
 mod project_cmd;
 mod regions;
+mod sigdb_cmd;
 
 use project_cmd::{
     apply_seeds, load_project, project_add, project_comment, project_new, project_open,
@@ -117,7 +118,7 @@ impl Command {
             | Command::Incremental { path, .. }
             | Command::Warm { path }
             | Command::Regions { path, .. } => Some(path),
-            Command::Project { .. } => None,
+            Command::Project { .. } | Command::Sigdb { .. } => None,
         }
     }
 
@@ -301,6 +302,12 @@ enum Command {
         #[arg(long)]
         project: Option<String>,
     },
+    /// SIG-0: база сигнатур функций — импорт корпуса, сводка, поиск,
+    /// проверка, уплотнение.
+    Sigdb {
+        #[command(subcommand)]
+        command: sigdb_cmd::SigdbCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -479,6 +486,7 @@ fn run(command: Command) -> Result<()> {
         Command::Incremental { path, patches } => incremental(&path, patches),
         Command::Warm { path } => prewarm::run(&path),
         Command::Regions { path, project } => regions::run(&path, project.as_deref()),
+        Command::Sigdb { command } => sigdb_cmd::run(command),
         Command::Project { command } => match command {
             ProjectCommand::New { path } => project_new(&path),
             ProjectCommand::Open { path } => project_open(&path),

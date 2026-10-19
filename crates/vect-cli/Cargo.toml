@@ -36,6 +36,8 @@ tracing-subscriber.workspace = true
 prof-core = { workspace = true, features = ["tsc", "compress"] }
 # LOG-1: отчёт о времени анализа (`--perf`, `perf.rs`).
 vect-perf = { workspace = true, features = ["measure"] }
+# SIG-0: `vectre sigdb` — база сигнатур функций.
+vect-sig.workspace      = true
 
 # Коммит сборки в отчёт (`vect_perf::stamp`); без замера Win32.
 [build-dependencies]
