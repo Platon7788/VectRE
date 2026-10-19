@@ -445,13 +445,13 @@ fn signature_cycle<'db>(
 /// не оговорка, а паника. Поэтому вторая запись `BudgetExhausted` не
 /// добавляется: обрыв на итерации `cap` даёт значение `X`, обрыв на `cap+1`
 /// — то же `X`, и цикл закрывается.
-pub fn cap_cycle(
-    last: &Partial<Signature>,
-    value: Partial<Signature>,
+pub fn cap_cycle<T: Clone>(
+    last: &Partial<T>,
+    value: Partial<T>,
     iteration: u32,
     cap: u32,
     addr: u64,
-) -> Partial<Signature> {
+) -> Partial<T> {
     if iteration < cap {
         return value;
     }

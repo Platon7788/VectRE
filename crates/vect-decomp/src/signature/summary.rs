@@ -114,6 +114,57 @@ pub struct LocalSummary {
     pub exits_assumed: bool,
     /// Мелкий отпечаток тела (FID-1, дизайн CS §3.2a).
     pub fingerprint: [u8; 32],
+    /// CS-2: от каких точек вызова зависит каждый регистр, который функция
+    /// сама не портит (по [`summary_registers`]) — для сборки с вызываемыми
+    /// ([`super::compose()`]).
+    pub deps: Vec<RegDeps>,
+    /// CS-2: какие входные значения доходят до точек прямых вызовов и
+    /// хвостов — транзитивные входы.
+    pub passes: Vec<CallPass>,
+    /// CS-2: входы, которые функция только кладёт в свой домашний слот и
+    /// сама его не читает (вариадическая `f(fmt, ...)` спасает `r8`/`r9`
+    /// для `va_arg`), — вход «может читаться», но через неё вызывающий
+    /// параметра не получает: транзитивно они не переносятся.
+    pub spilled: Vec<Varnode>,
+    /// CS-2: точек вызова больше [`PASSES_MAX`] — `passes` пуст, транзитивных
+    /// входов нет (вход только локальный).
+    pub passes_overflow: bool,
+}
+
+/// Сколько точек зависимости держит один регистр в [`RegDeps`]; больше —
+/// [`RegDeps::overflow`], и сборка берёт классификацию CS-1 (ABI).
+pub const SITES_MAX: usize = 512;
+/// Сколько точек вызова описывает [`LocalSummary::passes`].
+pub const PASSES_MAX: usize = 4096;
+
+/// От чего зависит регистр, который функция сама не пишет.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RegDeps {
+    pub reg: Varnode,
+    /// Адреса точек вызова и выходов-хвостов (в том числе косвенных), чьё
+    /// поведение решает судьбу регистра: значение вызова доходит до выхода,
+    /// неволатильный проходит сквозь вызов молча, хвост отдаёт регистр цели.
+    /// По возрастанию.
+    pub sites: Vec<u64>,
+    /// Хотя бы на одном выходе — восстановлен из своего слота `Saved`.
+    pub restored: bool,
+    /// Своя запись дошла бы до выхода, если вызываемый регистр не трогает
+    /// (значение до вызова — запись функции).
+    pub own_behind: bool,
+    /// Слот возврата: точки, чьё значение — единственный источник слота на
+    /// каком-то выходе (выход остаётся, только если они его определяют).
+    pub out_sites: Vec<u64>,
+    /// Точек больше [`SITES_MAX`]: сборка не уточняет регистр.
+    pub overflow: bool,
+}
+
+/// Входные значения, доходящие до одной точки вызова или хвоста.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CallPass {
+    pub at: u64,
+    /// Слот в точке вызова → маска регистров [`summary_registers`] (бит `i` —
+    /// `i`-й), чьё входное значение он может нести (сквозь копии и φ).
+    pub regs: Vec<(Varnode, u64)>,
 }
 
 impl LocalSummary {
@@ -131,7 +182,16 @@ impl LocalSummary {
             noreturn: false,
             exits_assumed: false,
             fingerprint,
+            deps: Vec::new(),
+            passes: Vec::new(),
+            passes_overflow: false,
+            spilled: Vec::new(),
         }
+    }
+
+    /// Зависимости регистра `reg` (CS-2).
+    pub fn deps_of(&self, reg: Varnode) -> Option<&RegDeps> {
+        self.deps.iter().find(|d| d.reg == reg)
     }
 
     /// Сохранён ли регистр `reg` (любой степени доказанности).
@@ -198,6 +258,7 @@ fn summarize(
 
     let mut s = LocalSummary::bottom(fingerprint);
     s.inputs = universe.iter().copied().filter(|r| used.contains(r)).collect();
+    s.spilled = spilled_inputs(ssa, frame, &entries, &s.inputs);
     s.stack_inputs = frame
         .slots
         .iter()
@@ -235,33 +296,141 @@ fn summarize(
         if frame.calls.is_empty() && ex.leaves == 0 { Proof::Proven } else { Proof::AssumedCallee };
     let ret_slots: Vec<Varnode> =
         std::iter::once(abi.ret_int).chain(abi.ret_hi).chain(abi.ret_float).collect();
+    let call_pos = call_positions(ssa);
+    let ctx = Ctx {
+        ssa,
+        frame,
+        defs: &defs,
+        phis: &phis,
+        abi,
+        calls_map: &calls_map,
+        entries: &entries,
+        call_pos: &call_pos,
+    };
+    // Точки вызова, мимо которых неволатильный доходит до выхода молча, — по
+    // выходу: вызовы блоков, из которых выход достижим.
+    let silent: Vec<Vec<u64>> =
+        ex.points.iter().map(|&(b, i, _)| calls_before(ssa, &call_pos, b, i)).collect();
     for r in universe {
         meter.spend_ops(1)?;
         let mut acc = Sources::default();
         let mut written_everywhere = true;
-        for &(block, index, leaves) in &ex.points {
+        let mut out_sites: Vec<u64> = Vec::new();
+        for (p, &(block, index, leaves)) in ex.points.iter().enumerate() {
             // Уход в чужую функцию (хвост, косвенный переход): её волатильные
             // по ABI портятся, как и после `call` (вызову это делает SSA).
             let mut here = Sources { call: leaves && !abi.is_nonvolatile(r), ..Sources::default() };
-            for v in reaching(ssa, &calls_map, &entries, block, index, r) {
-                classify(ssa, frame, &defs, &phis, abi, v, r, &mut here, meter)?;
+            let versions = reaching(ssa, &calls_map, &entries, block, index, r);
+            // Ни одной версии — слот в функции не тронут и не прочитан:
+            // входного значения в SSA нет, а на выходе — оно.
+            here.entry = versions.is_empty();
+            for v in versions {
+                classify(&ctx, v, r, &mut here, meter)?;
+            }
+            if leaves {
+                // Регистр на выходе хвостом — тот, с которым вернётся цель.
+                let at = ssa.blocks[block].ops[index].addr;
+                here.sites.push(at);
+                here.direct.push(at);
+            }
+            if here.entry && abi.is_nonvolatile(r) {
+                here.sites.extend_from_slice(&silent[p]);
+            }
+            if !here.own {
+                out_sites.extend_from_slice(&here.direct);
             }
             written_everywhere &= here.own || here.call;
             acc.merge(here);
         }
         if acc.own {
             s.may_write.push(Written { reg: r, by: WriteBy::Own });
-        } else if acc.call {
-            s.may_write.push(Written { reg: r, by: WriteBy::Call });
         } else {
-            let how = if acc.restored { KeptHow::Restored } else { KeptHow::Untouched };
-            s.preserved.push(Kept { reg: r, how, proof });
+            if acc.call {
+                s.may_write.push(Written { reg: r, by: WriteBy::Call });
+            } else {
+                let how = if acc.restored { KeptHow::Restored } else { KeptHow::Untouched };
+                s.preserved.push(Kept { reg: r, how, proof });
+            }
+            acc.sites.sort_unstable();
+            acc.sites.dedup();
+            out_sites.sort_unstable();
+            out_sites.dedup();
+            let overflow = acc.overflow || acc.sites.len() > SITES_MAX;
+            if overflow {
+                acc.sites.clear();
+                out_sites.clear();
+            }
+            s.deps.push(RegDeps {
+                reg: r,
+                sites: acc.sites,
+                restored: acc.restored,
+                own_behind: acc.own_behind,
+                out_sites: if ret_slots.contains(&r) { out_sites } else { Vec::new() },
+                overflow,
+            });
         }
         if written_everywhere && ret_slots.contains(&r) {
             s.outputs.push(r);
         }
     }
+    let (passes, overflow) =
+        super::summary_passes::call_passes(ssa, frame, abi, &calls_map, &entries, meter)?;
+    s.passes = passes;
+    s.passes_overflow = overflow;
     Ok(s)
+}
+
+/// Что нужно [`classify`] о функции.
+struct Ctx<'a> {
+    ssa: &'a SsaFunc,
+    frame: &'a Frame,
+    defs: &'a [Option<(usize, usize)>],
+    phis: &'a ImageHashMap<ValueId, &'a vect_ir::Phi>,
+    abi: &'a Abi,
+    calls_map: &'a ImageHashMap<u64, Vec<ValueId>>,
+    entries: &'a ImageHashMap<Varnode, ValueId>,
+    call_pos: &'a ImageHashMap<u64, (usize, usize)>,
+}
+
+/// Место (блок, операция) каждой `Call`/`CallInd` по адресу.
+fn call_positions(ssa: &SsaFunc) -> ImageHashMap<u64, (usize, usize)> {
+    let mut out = ImageHashMap::default();
+    for (bi, b) in ssa.blocks.iter().enumerate() {
+        for (oi, op) in b.ops.iter().enumerate() {
+            if matches!(op.code, OpCode::Call | OpCode::CallInd) {
+                out.entry(op.addr).or_insert((bi, oi));
+            }
+        }
+    }
+    out
+}
+
+/// Адреса вызовов, которые могут стоять на пути к операции `index` блока
+/// `block`: вызовы блоков, из которых блок достижим, и свои — до операции
+/// (все, если блок на витке). По возрастанию; больше [`SITES_MAX`] — сколько
+/// есть, сборка всё равно откажется.
+fn calls_before(
+    ssa: &SsaFunc,
+    call_pos: &ImageHashMap<u64, (usize, usize)>,
+    block: usize,
+    index: usize,
+) -> Vec<u64> {
+    let mut seen = vec![false; ssa.blocks.len()];
+    let mut work: Vec<usize> = ssa.blocks[block].preds.iter().map(|p| p.index()).collect();
+    while let Some(b) = work.pop() {
+        if std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        work.extend(ssa.blocks[b].preds.iter().map(|p| p.index()));
+    }
+    let on_loop = seen[block];
+    let mut out: Vec<u64> = call_pos
+        .iter()
+        .filter(|&(_, &(b, i))| seen[b] || (b == block && (on_loop || i < index)))
+        .map(|(&at, _)| at)
+        .collect();
+    out.sort_unstable();
+    out
 }
 
 /// Точки, где управление уходит из функции, и сколько из них — `Return`.
@@ -302,11 +471,24 @@ fn exit_points(ssa: &SsaFunc, frame: &Frame, meter: &mut Meter) -> Result<ExitPo
 }
 
 /// Источники версий регистра на выходе.
-#[derive(Default, Clone, Copy)]
+///
+/// `own`/`call`/`restored`/`entry` — то, что видно до первого вызова назад
+/// от выхода (классификация CS-1); `own_behind`, `sites` — и за вызовами
+/// (значение до вызова), для сборки CS-2.
+#[derive(Default, Clone)]
 struct Sources {
     own: bool,
     call: bool,
     restored: bool,
+    /// Входное значение самого регистра дошло до выхода без вызова на пути
+    /// в SSA.
+    entry: bool,
+    own_behind: bool,
+    /// Точки вызова, чьё значение — источник (на любой глубине), и хвосты.
+    sites: Vec<u64>,
+    /// Точки, чьё значение — источник напрямую (не за другим вызовом).
+    direct: Vec<u64>,
+    overflow: bool,
 }
 
 impl Sources {
@@ -314,45 +496,72 @@ impl Sources {
         self.own |= o.own;
         self.call |= o.call;
         self.restored |= o.restored;
+        self.entry |= o.entry;
+        self.own_behind |= o.own_behind;
+        self.overflow |= o.overflow;
+        self.sites.extend(o.sites);
+        self.direct.extend(o.direct);
     }
 }
 
 /// Свести версию `v` слота `r` к источникам (см. модуль). Обход в глубину
 /// со стеком и множеством посещённых: φ витка, вернувшийся к себе, ничего
-/// не добавляет (коиндукция).
-#[allow(clippy::too_many_arguments)]
+/// не добавляет (коиндукция). За значением вызова обход идёт в значение
+/// слота **до** вызова (`behind`): оно и останется, если вызываемый регистр
+/// не трогает.
 fn classify(
-    ssa: &SsaFunc,
-    frame: &Frame,
-    defs: &[Option<(usize, usize)>],
-    phis: &ImageHashMap<ValueId, &vect_ir::Phi>,
-    abi: &Abi,
+    ctx: &Ctx<'_>,
     v: ValueId,
     r: Varnode,
     out: &mut Sources,
     meter: &mut Meter,
 ) -> Result<(), Exhausted> {
+    let Ctx { ssa, frame, defs, phis, abi, .. } = *ctx;
     // Общий регистр 32-битного режима: архитектурны только младшие `ptr` байт.
     let narrow = abi.bits == 32 && r.offset < 128;
-    let mut seen: ImageHashSet<ValueId> = ImageHashSet::default();
-    let mut work = vec![v];
-    while let Some(cur) = work.pop() {
-        if !seen.insert(cur) {
+    let mut seen: ImageHashSet<(ValueId, bool)> = ImageHashSet::default();
+    let mut work = vec![(v, false)];
+    while let Some((cur, behind)) = work.pop() {
+        if !seen.insert((cur, behind)) {
             continue;
         }
         meter.spend_ops(1)?;
         let def = ssa.values[cur.index()];
+        let own = |out: &mut Sources| {
+            if behind {
+                out.own_behind = true;
+            } else {
+                out.own = true;
+            }
+        };
         match def.origin {
             Origin::Entry => {
                 if !is_entry_of(ssa, cur, r) {
                     // Входное значение другого слота: `mov rbx, rcx`.
-                    out.own = true;
+                    own(out);
+                } else if !behind {
+                    out.entry = true;
                 }
             }
-            Origin::Call { .. } => out.call = true,
+            Origin::Call { at } => {
+                if !behind {
+                    out.call = true;
+                    out.direct.push(at);
+                }
+                out.sites.push(at);
+                if out.sites.len() > SITES_MAX {
+                    out.overflow = true;
+                    continue;
+                }
+                if let Some(&(b, i)) = ctx.call_pos.get(&at) {
+                    for pre in reaching(ssa, ctx.calls_map, ctx.entries, b, i, r) {
+                        work.push((pre, true));
+                    }
+                }
+            }
             Origin::Phi => match phis.get(&cur) {
-                Some(phi) => work.extend(phi.args.iter().map(|&(_, a)| a)),
-                None => out.own = true,
+                Some(phi) => work.extend(phi.args.iter().map(|&(_, a)| (a, behind))),
+                None => own(out),
             },
             Origin::Op => {
                 if restores(ssa, frame, defs, cur, r) {
@@ -385,8 +594,8 @@ fn classify(
                     }
                 });
                 match follow {
-                    Some(next) => work.push(next),
-                    None => out.own = true,
+                    Some(next) => work.push((next, behind)),
+                    None => own(out),
                 }
             }
         }
@@ -405,4 +614,53 @@ fn tail_target(ssa: &SsaFunc, at: u64) -> Option<u64> {
             Operand::Value(_) => None,
         }
     })
+}
+
+/// Входы из `inputs`, чьё входное значение функция только сохраняет в слот
+/// `Home` (тень Win64), который сама не читает: каждое использование —
+/// `Store` в такой слот.
+fn spilled_inputs(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    entries: &ImageHashMap<Varnode, ValueId>,
+    inputs: &[Varnode],
+) -> Vec<Varnode> {
+    let of: ImageHashMap<ValueId, Varnode> =
+        inputs.iter().filter_map(|&r| entries.get(&r).map(|&v| (v, r))).collect();
+    if of.is_empty() {
+        return Vec::new();
+    }
+    let mut stored: ImageHashSet<Varnode> = ImageHashSet::default();
+    let mut other: ImageHashSet<Varnode> = ImageHashSet::default();
+    for b in &ssa.blocks {
+        for phi in &b.phis {
+            for (_, a) in &phi.args {
+                if let Some(&r) = of.get(a) {
+                    other.insert(r);
+                }
+            }
+        }
+        for op in &b.ops {
+            for (i, input) in op.inputs.iter().enumerate() {
+                let Operand::Value(v) = *input else { continue };
+                let Some(&r) = of.get(&v) else { continue };
+                let unread_home = op.code == OpCode::Store
+                    && i == 1
+                    && matches!(op.inputs.first(), Some(&Operand::Value(addr))
+                    if matches!(frame.rel.get(addr.index()), Some(&Rel::Known(k))
+                        if frame.slots.iter().any(|s| {
+                            s.offset <= k
+                                && k < s.offset + i64::from(s.size)
+                                && matches!(s.kind, SlotKind::Home { .. })
+                                && s.reads == 0
+                        })));
+                if unread_home {
+                    stored.insert(r);
+                } else {
+                    other.insert(r);
+                }
+            }
+        }
+    }
+    inputs.iter().copied().filter(|r| stored.contains(r) && !other.contains(r)).collect()
 }
