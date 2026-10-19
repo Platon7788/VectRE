@@ -103,7 +103,7 @@ plain!(StackPurge, 3, "stack_purge", "purge", 1, Now, false, Option<u32>);
 plain!(Local, 5, "local_facts", "local", 1, Now, false, LocalFacts);
 plain!(Calls, 6, "call_facts", "calls", 1, Now, false, CallFacts);
 plain!(Sig, 7, "signature", "sig", 1, Later, false, Partial<Signature>);
-// STR-2: версия 2 — письменности вне таблицы, ANSI.
+// STR-2: версия 2 — письменности вне прежней таблицы.
 plain!(Strings, 9, "all_strings", "strings", 2, Later, true, Vec<FoundString>);
 plain!(Fingerprints, 10, "fingerprints", "fprints", 1, Later, true, Vec<FunctionFingerprint>);
 plain!(RefStrings, 11, "referenced_strings", "refstr", 1, Later, true, Vec<FoundString>);
