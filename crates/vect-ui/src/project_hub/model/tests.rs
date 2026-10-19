@@ -216,7 +216,11 @@ fn deleting_a_project_frees_its_samples() {
     let steps = plan.compile(&fx.base());
     assert_eq!(
         steps[0].action,
-        Some(Action::File(ProjectFileOp::Delete { path: p("A"), unreadable_ok: false }))
+        Some(Action::File(ProjectFileOp::Delete {
+            path: p("A"),
+            unreadable_ok: false,
+            samples_dir: None
+        }))
     );
     assert_eq!(steps[0].on_ok.len(), 2);
     assert!(plan.is_destructive());
@@ -244,7 +248,11 @@ fn a_project_with_unread_samples_cannot_be_deleted() {
     let steps = plan.compile(&fx.base());
     assert_eq!(
         steps[0].action,
-        Some(Action::File(ProjectFileOp::Delete { path: p("C"), unreadable_ok: true }))
+        Some(Action::File(ProjectFileOp::Delete {
+            path: p("C"),
+            unreadable_ok: true,
+            samples_dir: None
+        }))
     );
 
     // A move out of A before its deletion: the moved sample is not

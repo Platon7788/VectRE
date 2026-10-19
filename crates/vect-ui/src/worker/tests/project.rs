@@ -35,7 +35,10 @@ fn project_file_operations_run_on_the_writer_and_report_back() {
     std::fs::remove_file(&b).expect("drop foreign b");
     assert_eq!(done(ProjectFileOp::Rename { from: a.clone(), to: b.clone() }), Ok(()));
     assert!(b.is_file() && !a.exists());
-    assert_eq!(done(ProjectFileOp::Delete { path: b.clone(), unreadable_ok: false }), Ok(()));
+    assert_eq!(
+        done(ProjectFileOp::Delete { path: b.clone(), unreadable_ok: false, samples_dir: None }),
+        Ok(())
+    );
     assert!(!b.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -71,7 +74,8 @@ fn deleting_a_project_returns_its_samples_and_keeps_an_unreadable_one() {
         let p = vect_project::Project::create(&a).expect("create");
         p.add_image(&exe, None).expect("add")
     };
-    let (result, released) = done(ProjectFileOp::Delete { path: a.clone(), unreadable_ok: false });
+    let (result, released) =
+        done(ProjectFileOp::Delete { path: a.clone(), unreadable_ok: false, samples_dir: None });
     assert_eq!(result, Ok(()));
     assert!(!a.exists());
     assert_eq!(released.len(), 1);
@@ -82,13 +86,64 @@ fn deleting_a_project_returns_its_samples_and_keeps_an_unreadable_one() {
     let bad = dir.join("bad.vectre");
     std::fs::write(&bad, b"not a redb file").expect("bad");
     let (result, released) =
-        done(ProjectFileOp::Delete { path: bad.clone(), unreadable_ok: false });
+        done(ProjectFileOp::Delete { path: bad.clone(), unreadable_ok: false, samples_dir: None });
     assert!(result.as_ref().is_err_and(|e| e.contains("not deleted")), "{result:?}");
     assert!(bad.is_file() && released.is_empty());
     // …unless the user confirmed deleting an unreadable project.
-    let (result, _) = done(ProjectFileOp::Delete { path: bad.clone(), unreadable_ok: true });
+    let (result, _) =
+        done(ProjectFileOp::Delete { path: bad.clone(), unreadable_ok: true, samples_dir: None });
     assert_eq!(result, Ok(()));
     assert!(!bad.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SCR-2b: знания образца не легли в его хранилище (каталог хранилищ —
+/// файл) — проект не удаляется, ответ знаний несёт ту же ошибку; без
+/// знаний хранилище не нужно, и удаление идёт.
+#[test]
+fn a_project_whose_knowledge_cannot_be_kept_is_not_deleted() {
+    let dir = std::env::temp_dir().join(format!("vect-ui-pkeep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let img = dir.join("s.dmp");
+    std::fs::write(&img, b"MDMP\0\x06").expect("img");
+    let a = dir.join("a.vectre");
+    let id = {
+        let p = vect_project::Project::create(&a).expect("create");
+        let prepared = vect_project::prepare_image(&img, None).expect("prepare");
+        p.add_prepared(&prepared).expect("add")
+    };
+    let not_a_dir = dir.join("stores-is-a-file");
+    std::fs::write(&not_a_dir, b"x").expect("file");
+    let worker = Worker::spawn(|| {});
+    let delete = |samples_dir: &std::path::Path| {
+        let op = ProjectFileOp::Delete {
+            path: a.clone(),
+            unreadable_ok: false,
+            samples_dir: Some(samples_dir.to_path_buf()),
+        };
+        worker.send(Job::ProjectFile { op });
+        let kept = match recv_until(&worker, |m| matches!(m, Msg::KnowledgeDone { .. })) {
+            Some(Msg::KnowledgeDone { op: KnowledgeOp::ExportProject { .. }, result }) => result,
+            _ => panic!("no KnowledgeDone before the delete"),
+        };
+        match recv_until(&worker, |m| matches!(m, Msg::ProjectFileDone { .. })) {
+            Some(Msg::ProjectFileDone { result, .. }) => (kept, result),
+            _ => panic!("no ProjectFileDone"),
+        }
+    };
+
+    vect_project::Project::open(&a).expect("open").rename_function(id, 0x10, "keep_me").unwrap();
+    let (kept, result) = delete(&not_a_dir);
+    assert!(kept.is_err(), "{kept:?}");
+    assert!(result.as_ref().is_err_and(|e| e.contains("not deleted")), "{result:?}");
+    assert!(a.is_file(), "the knowledge is not lost: the project stays");
+
+    let stores = dir.join("samples");
+    let (kept, result) = delete(&stores);
+    assert_eq!(kept.map(|r| r.names), Ok(1));
+    assert_eq!(result, Ok(()));
+    assert!(!a.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

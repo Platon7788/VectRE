@@ -120,3 +120,54 @@ fn a_sample_leaving_a_project_keeps_its_knowledge_and_clear_removes_it() {
     assert!(app.shutdown());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// SCR-2b: удаление проекта шагом хаба — знания каждого его образца
+/// (сначала писатель, потом файл) ложатся в хранилище образца, как при
+/// уходе одного образца в свободные; образец без знаний хранилища не
+/// получает.
+#[test]
+fn deleting_a_project_keeps_its_samples_knowledge_in_their_stores() {
+    let dir = vect_perf::app_dir::for_tests();
+    let project = dir.join("doomed.vectre");
+    let sample = |name: &str, magic: &[u8]| {
+        let img = dir.join(name);
+        std::fs::write(&img, magic).unwrap();
+        vect_project::prepare_image(&img, None).unwrap()
+    };
+    let (named, bare) = (sample("named.dmp", b"MDMP\0\x04"), sample("bare.dmp", b"MDMP\0\x05"));
+    {
+        let p = Project::create(&project).unwrap();
+        let id = p.add_prepared(&named).unwrap();
+        p.rename_function(id, 0x4000, "survives").unwrap();
+        p.set_comment(id, 0x4004, "so does this").unwrap();
+        p.add_prepared(&bare).unwrap();
+    }
+    let stores = dir.join("samples");
+
+    let mut app = app_with_store(&dir);
+    app.phase = Phase::Main;
+    app.project_open = true;
+    let op =
+        ProjectFileOp::Delete { path: project.clone(), unreadable_ok: false, samples_dir: None };
+    app.project_modal.exec_for_test(vec![project_hub::Action::File(op)]);
+    app.drive_hub();
+    let done = app.locale().t(Key::KnowledgeExportedProject).split('«').next().unwrap().to_owned();
+    // Кадр App ведёт план хаба (`drive_hub`) — здесь это делает ожидание.
+    pump(&mut app, &|a| {
+        a.drive_hub();
+        toasts_contain(a, &done) && !a.project_modal.is_busy()
+    });
+    assert!(!project.exists(), "the project file is deleted after its knowledge is kept");
+    assert!(app.shutdown());
+
+    let store = samples::store_path(&stores, &named.sha256());
+    let (knowledge, owner) = read(&store, |p| {
+        let id = p.sample_image_id().unwrap();
+        (p.sample_knowledge().unwrap(), p.owner_of(ItemKind::Name, id, 0x4000).unwrap())
+    });
+    assert_eq!(knowledge.names.get(&0x4000).map(String::as_str), Some("survives"));
+    assert_eq!(knowledge.comments.get(&0x4004).map(String::as_str), Some("so does this"));
+    assert!(origin::is_import(&owner.unwrap().origin), "carried with an import origin");
+    assert!(!samples::store_path(&stores, &bare.sha256()).exists(), "nothing to keep — no store");
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -1,7 +1,7 @@
 use egui::{Rect, Vec2};
 
 use super::actions::remove_selected;
-use super::confirm_dialog::deleted_samples_line;
+use super::confirm_dialog::{deleted_knowledge_line, deleted_samples_line};
 use super::model::{Src, path_key};
 use super::panes::tree_columns;
 use super::*;
@@ -119,6 +119,18 @@ fn accept_of_a_destructive_plan_needs_confirmation() {
         deleted_samples_line(Locale::En, None),
         Locale::En.t(Key::HubConfirmDeleteUnreadable)
     );
+    // SCR-2b: знания семплов — в их сохранённый анализ, если каталог задан.
+    let samples = deletes[0].samples.as_deref();
+    assert_eq!(
+        deleted_knowledge_line(Locale::En, samples, true).as_deref(),
+        Some(Locale::En.t(Key::HubConfirmDeleteKept))
+    );
+    assert_eq!(
+        deleted_knowledge_line(Locale::En, samples, false).as_deref(),
+        Some(Locale::En.t(Key::HubConfirmDeleteLost))
+    );
+    assert_eq!(deleted_knowledge_line(Locale::En, Some(&[]), true), None);
+    assert_eq!(deleted_knowledge_line(Locale::En, None, true), None);
 }
 
 /// RV-H 11: Del на проекте с непрочитанным списком семплов сначала

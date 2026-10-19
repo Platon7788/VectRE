@@ -231,7 +231,7 @@ fn hub_rename_and_delete_of_an_open_project_touch_only_its_tabs() {
     assert_eq!(on_disk(&b2).0, vec![((1, rva_b), "after_rename".to_owned())]);
     assert!(!fx.b.exists(), "nothing wrote to the old name");
 
-    let op = ProjectFileOp::Delete { path: b2.clone(), unreadable_ok: false };
+    let op = ProjectFileOp::Delete { path: b2.clone(), unreadable_ok: false, samples_dir: None };
     run_hub(&mut app, vec![project_hub::Action::File(op)]);
     assert!(!b2.exists(), "B is deleted");
     assert!(!app.tab_open(b1) && app.tab_open(a1));

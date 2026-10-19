@@ -7,7 +7,9 @@
 //!   в проект, «Открыть в проекте» вкладки без проекта — сохранённый анализ
 //!   образца переносится в проект;
 //! - образец уходит из проекта в свободные — знания проекта о нём ложатся в
-//!   его хранилище (не теряются, как прежде);
+//!   его хранилище (не теряются, как прежде); так же — у каждого образца
+//!   удаляемого проекта (SCR-2b: писатель перед удалением файла, см.
+//!   `ProjectFileOp::Delete`);
 //! - «Импортировать сохранённый анализ» у образца проекта и «Очистить
 //!   сохранённый анализ» у свободного — меню хаба.
 //!
@@ -107,12 +109,18 @@ impl App {
                     .replace("{project}", &project_hub::project_label(&project));
                 self.toasts.push_info(text);
             }
-            KnowledgeOp::Export { project, .. } => {
+            KnowledgeOp::Export { ref project, .. }
+            | KnowledgeOp::ExportProject { ref project, .. } => {
                 if report.imported() == 0 {
                     return;
                 }
-                let text = counts(loc.t(Key::KnowledgeExported))
-                    .replace("{project}", &project_hub::project_label(&project));
+                let key = if matches!(op, KnowledgeOp::ExportProject { .. }) {
+                    Key::KnowledgeExportedProject
+                } else {
+                    Key::KnowledgeExported
+                };
+                let text =
+                    counts(loc.t(key)).replace("{project}", &project_hub::project_label(project));
                 self.toasts.push_info(text);
             }
             KnowledgeOp::Clear { store } => {

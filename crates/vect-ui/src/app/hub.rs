@@ -181,15 +181,18 @@ impl App {
     /// писатель вернёт её с ответом (см. `project_hub::exec`).
     fn send_hub_action(&mut self, tag: u64, action: project_hub::Action) {
         let job = match action {
-            project_hub::Action::File(op) => {
-                if let ProjectFileOp::Delete { path, .. } = &op
-                    && let Some(slot) = self.view.project_slot(path)
-                {
-                    // Файл уходит — сохранять индекс некуда; образы проекта
-                    // забываются до удаления, чтобы писатель его не держал.
-                    // MP-1: только его вкладки — другие проекты открыты.
-                    self.dirty_tabs.retain(|&id| crate::view::slot_of(id) != Some(slot));
-                    self.close_project(&path.clone());
+            project_hub::Action::File(mut op) => {
+                if let ProjectFileOp::Delete { path, samples_dir, .. } = &mut op {
+                    // SCR-2b: знания образцов — в их хранилища до удаления.
+                    *samples_dir = self.sample_store_dir();
+                    if let Some(slot) = self.view.project_slot(path) {
+                        // Файл уходит — сохранять индекс некуда; образы
+                        // проекта забываются до удаления, чтобы писатель его
+                        // не держал. MP-1: только его вкладки — другие
+                        // проекты открыты.
+                        self.dirty_tabs.retain(|&id| crate::view::slot_of(id) != Some(slot));
+                        self.close_project(&path.clone());
+                    }
                 }
                 Job::ProjectFile { op }
             }

@@ -74,7 +74,7 @@ fn a_hub_delete_frees_the_samples_the_writer_read() {
     app.phase = Phase::Main;
     let gone = std::env::temp_dir().join(format!("vect-ui-hub-del-{}.vectre", std::process::id()));
     app.project_open = true;
-    let op = ProjectFileOp::Delete { path: gone.clone(), unreadable_ok: false };
+    let op = ProjectFileOp::Delete { path: gone.clone(), unreadable_ok: false, samples_dir: None };
     app.project_modal.exec_for_test(vec![project_hub::Action::File(op.clone())]);
     app.drive_hub();
     let tag = app.project_modal.inflight_tag().expect("the delete in flight");

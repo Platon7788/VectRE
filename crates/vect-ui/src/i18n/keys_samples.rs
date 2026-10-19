@@ -49,6 +49,18 @@ macro_rules! sample_keys {
         "Знания образца из «{project}» сохранены в его анализе без проекта: имён {names}, комментариев {comments}, «Сделать функцией» {seeds}, решений об областях {regions}",
         "The sample's knowledge from «{project}» is kept in its analysis without a project: {names} names, {comments} comments, {seeds} Make function, {regions} region decisions",
     ),
+    KnowledgeExportedProject => (
+        "Проект «{project}» удаляется — знания его образцов сохранены в их анализе без проекта: имён {names}, комментариев {comments}, «Сделать функцией» {seeds}, решений об областях {regions}",
+        "Project «{project}» is being deleted — its samples' knowledge is kept in their analysis without a project: {names} names, {comments} comments, {seeds} Make function, {regions} region decisions",
+    ),
+    HubConfirmDeleteKept => (
+        "Имена функций, комментарии, «Сделать функцией» и решения об областях его семплов перейдут в их сохранённый анализ без проекта; индекс функций проекта будет потерян.",
+        "Its samples' function names, comments, Make function and region decisions move into their saved analysis without a project; the project's function index is lost.",
+    ),
+    HubConfirmDeleteLost => (
+        "Имена функций, комментарии и индекс его семплов будут потеряны вместе с файлом (каталог сохранённого анализа не задан).",
+        "Its samples' function names, comments and index are lost with the file (no saved-analysis folder is set).",
+    ),
     KnowledgeFailed => (
         "Сохранённый анализ не перенесён: {err}",
         "The saved analysis was not moved: {err}",

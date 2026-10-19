@@ -269,6 +269,8 @@ impl Plan {
                     action: Some(Action::File(ProjectFileOp::Delete {
                         path: p.clone(),
                         unreadable_ok: unreadable,
+                        // Каталог хранилищ знает App — ставит при отправке.
+                        samples_dir: None,
                     })),
                     on_ok: freed,
                     label: project_label(p),
