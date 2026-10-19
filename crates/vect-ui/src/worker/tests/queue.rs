@@ -103,6 +103,7 @@ fn close_image_with_an_epoch_purges_that_tabs_jobs_only() {
         overlay: BTreeMap::new(),
         project: None,
         sha: None,
+        identity: None,
     };
     inbox.push_tagged(5, load(1));
     inbox.push_tagged(5, Job::LoadStrings { image_id: 1 });

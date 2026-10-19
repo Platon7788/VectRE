@@ -40,6 +40,7 @@ fn a_user_exclusion_reaches_the_slot_the_signature_and_the_listing() {
         overlay: BTreeMap::new(),
         project: None,
         sha: None,
+        identity: None,
     });
     let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
         panic!("LoadFunctions");

@@ -126,6 +126,7 @@ fn snapshot_from_cfg_query_has_edges() {
         overlay: BTreeMap::new(),
         project: None,
         sha: None,
+        identity: None,
     });
     let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
         panic!("LoadFunctions");
@@ -172,6 +173,7 @@ fn snapshot_of_busy_has_code_xrefs() {
         overlay: BTreeMap::new(),
         project: None,
         sha: None,
+        identity: None,
     });
     let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
         panic!("LoadFunctions");
@@ -219,6 +221,7 @@ fn search_string_and_hex_on_strings_corpus() {
         overlay: BTreeMap::new(),
         project: None,
         sha: None,
+        identity: None,
     });
     let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
         panic!("LoadFunctions");
@@ -375,6 +378,7 @@ fn load_strings_returns_the_string_index_of_the_image() {
         overlay: BTreeMap::new(),
         project: None,
         sha: None,
+        identity: None,
     });
     // Ждём Msg::Functions, чтобы слот был в карте воркера.
     let _ = recv_until(&worker, |m| matches!(m, Msg::Functions { .. })).expect("functions");

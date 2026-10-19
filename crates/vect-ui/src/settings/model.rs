@@ -18,6 +18,9 @@ pub const SCHEMA: i64 = 1;
 /// (ГиБ); у машины — свой предел `0,9 × RAM` при применении.
 pub const MEMORY_CEILING_MAX_GIB: u32 = 4096;
 
+/// CAS-1: наибольший предел кэша анализа, который настройка держит (ГиБ).
+pub const ANALYSIS_CACHE_MAX_GIB: u32 = 4096;
+
 /// Cap for remembered `.vectre` paths in Settings.
 pub const RECENT_PROJECTS_CAP: usize = 8;
 
@@ -64,6 +67,12 @@ pub struct ApplicationSettings {
     /// — сторож и Job Object; `0` — по умолчанию для этой машины
     /// (`vect_perf::governor::Ceiling::default_for`).
     pub memory_ceiling_gib: u32,
+    /// CAS-1: кэш производного анализа (`analysis_cache`) — повторное
+    /// открытие образца без пересчёта; корень — `<каталог артефактов>\cache`.
+    pub analysis_cache: bool,
+    /// CAS-1: предел кэша в ГиБ (`analysis_cache_gib`); `0` — min(10 ГБ,
+    /// 5 % тома).
+    pub analysis_cache_gib: u32,
 }
 
 impl Default for ApplicationSettings {
@@ -80,6 +89,8 @@ impl Default for ApplicationSettings {
             name_display: vect_db::NameDisplay::Short,
             listing: crate::listing_look::ListingLook::default(),
             memory_ceiling_gib: 0,
+            analysis_cache: true,
+            analysis_cache_gib: 0,
         }
     }
 }
@@ -383,6 +394,11 @@ impl Settings {
         self.resolved_artifacts_dir().join(vect_perf::locations::SAMPLES_SUBDIR)
     }
 
+    /// CAS-1: корень кэша производного анализа — `<каталог артефактов>\cache`.
+    pub fn resolved_cache_dir(&self) -> PathBuf {
+        self.resolved_artifacts_dir().join(vect_perf::locations::CACHE_SUBDIR)
+    }
+
     /// Remember a `.vectre` path (dedupe, newest first, cap [`RECENT_PROJECTS_CAP`]).
     pub fn remember_project(&mut self, path: &Path) {
         let shown = path.to_string_lossy().into_owned();
@@ -430,6 +446,10 @@ impl Settings {
         let memory_ceiling_gib = doc
             .get_int("application", "memory_ceiling_gib")
             .map_or(0, |n| n.clamp(0, i64::from(MEMORY_CEILING_MAX_GIB)) as u32);
+        let analysis_cache = doc.get_bool("application", "analysis_cache").unwrap_or(true);
+        let analysis_cache_gib = doc
+            .get_int("application", "analysis_cache_gib")
+            .map_or(0, |n| n.clamp(0, i64::from(ANALYSIS_CACHE_MAX_GIB)) as u32);
         let px = |key: &str| {
             doc.get_int("layout", key).map_or(0, |n| n.clamp(0, i64::from(LAYOUT_MAX_PX)) as u32)
         };
@@ -460,6 +480,8 @@ impl Settings {
                 name_display,
                 listing,
                 memory_ceiling_gib,
+                analysis_cache,
+                analysis_cache_gib,
             },
             layout,
             mcp: McpSettings {
@@ -530,6 +552,13 @@ impl Settings {
         if self.application.memory_ceiling_gib != 0 {
             let gib = i64::from(self.application.memory_ceiling_gib);
             doc.set("application", "memory_ceiling_gib", Value::Int(gib));
+        }
+        if !self.application.analysis_cache {
+            doc.set("application", "analysis_cache", Value::Bool(false));
+        }
+        if self.application.analysis_cache_gib != 0 {
+            let gib = i64::from(self.application.analysis_cache_gib);
+            doc.set("application", "analysis_cache_gib", Value::Int(gib));
         }
         if self.layout != LayoutSettings::default() {
             let l = self.layout;
@@ -690,6 +719,23 @@ mod tests {
         assert_eq!(Settings::from_document(&wide).application.listing.xref_cap, 64);
         let zero = crate::settings::format::parse("[application]\nlisting_xrefs = 0\n").unwrap();
         assert_eq!(Settings::from_document(&zero).application.listing.xref_cap, 1);
+    }
+
+    /// CAS-1: кэш анализа включён по умолчанию; выключенный и свой предел
+    /// переживают запись, умолчания не пишутся.
+    #[test]
+    fn analysis_cache_settings_round_trip() {
+        let s = Settings::default();
+        assert!(s.application.analysis_cache);
+        let text = crate::settings::format::serialize(&s.to_document());
+        assert!(!text.contains("analysis_cache"), "{text}");
+        let mut s = s;
+        s.application.analysis_cache = false;
+        s.application.analysis_cache_gib = 3;
+        let back = Settings::from_document(&s.to_document());
+        assert!(!back.application.analysis_cache);
+        assert_eq!(back.application.analysis_cache_gib, 3);
+        assert!(s.resolved_cache_dir().ends_with("cache"));
     }
 
     /// MEM-1b: потолок памяти — `memory_ceiling_gib`; `0` (по умолчанию

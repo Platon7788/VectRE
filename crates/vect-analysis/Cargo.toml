@@ -17,6 +17,8 @@ smallvec.workspace        = true
 thiserror.workspace       = true
 # FID-1: SHA-256 отпечатка функции (тот же sha2, что у vect-db).
 sha2.workspace            = true
+# CAS-1: мелкий отпечаток в значениях кэша анализа.
+serde.workspace           = true
 
 [dev-dependencies]
 iced-x86 = { workspace = true, features = ["code_asm"] }

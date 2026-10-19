@@ -22,6 +22,7 @@ fn a_text_chunk_covers_every_byte_exactly_once_with_function_headers_and_entry()
         overlay: BTreeMap::new(),
         project: None,
         sha: None,
+        identity: None,
     });
     let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
         panic!("LoadFunctions");
@@ -153,6 +154,7 @@ fn a_known_function_chunk_has_a_header_symbol_refs_labels_and_block_starts() {
         overlay: BTreeMap::new(),
         project: None,
         sha: None,
+        identity: None,
     });
     // lua-x64 has hundreds of functions: `FunctionsPartial` comes first.
     let Some(Msg::Functions { rows, .. }) =

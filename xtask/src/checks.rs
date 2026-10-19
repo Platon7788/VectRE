@@ -143,6 +143,12 @@ const GATES: &[Step] = &[
     // сигнатур в пределах 2 ГиБ и 5 мин на образ, бюджеты с диагностикой;
     // MEM-1b: ядро клика ≤ 512 МиБ на вызов, утечка 1 ГБ/с — отказ сторожа.
     step("hostile_gate", &["test", "--workspace", "--release", "--test", "hostile_gate"]),
+    // CAS-1: кэш анализа — ответы с кэшем и без равны по корпусу, второе
+    // открытие не считает ничего, порча и два процесса — 0 неверных
+    // ответов, переоткрытие Engine.dll ≤ 1 с; дайджесты продуктов пинуются
+    // с версией (`xtask/cache_digests.txt`).
+    step("cache_gate", &["test", "--workspace", "--release", "--test", "cache_gate"]),
+    step("cache_versions", &["test", "--workspace", "--release", "--test", "cache_versions"]),
     step("mirror_test", &["test", "--workspace", "--release", "--test", "mirror_test"]),
     // MG-3: GUI-хост MCP (App без окна) == отдельный `vectre-mcp` на пяти
     // системных образах (`#[ignore]` в обычном прогоне) и корпусе.

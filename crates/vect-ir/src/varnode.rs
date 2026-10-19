@@ -2,7 +2,9 @@
 ///
 /// Пространства не пересекаются между собой: смещение 0 в регистровом файле и
 /// адрес 0 в памяти — разные варноды, и никакая арифметика их не сближает.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Space {
     /// Регистровый файл. `offset` — смещение в байтах внутри файла, а не номер
     /// регистра: именно поэтому AL, AH, AX, EAX и RAX перестают быть пятью
@@ -24,7 +26,9 @@ pub enum Space {
 }
 
 /// Атом промежуточного представления: `(пространство, смещение, размер)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Varnode {
     pub space: Space,
     /// Для `Const` — значение; для остальных пространств — смещение в байтах.

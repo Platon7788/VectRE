@@ -18,7 +18,9 @@ use crate::{Db, ImageInput};
 /// Кодировка найденной строки. Новые виды (ANSI с кодовой страницей,
 /// с длиной, UE2 — STR-2) добавляются без поломки потребителей: окно строк
 /// и MCP берут вид из данных.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[non_exhaustive]
 pub enum StringKind {
     /// Печатные 7-битные и `\t \n \r`.
@@ -59,7 +61,7 @@ impl StringKind {
 /// Найденная строка: адрес первого байта, кодировка, текст и его длина в
 /// байтах (без терминатора: терминатор — [`StringKind::unit`] нулей сразу
 /// за ним).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FoundString {
     pub addr: u64,
     pub kind: StringKind,
@@ -93,6 +95,13 @@ pub fn strings(db: &dyn Db, img: ImageInput) -> Vec<FoundString> {
 /// и метки строк (`string_labels`) — по этому списку.
 #[salsa::tracked(returns(ref))]
 pub fn all_strings(db: &dyn Db, img: ImageInput) -> Vec<FoundString> {
+    crate::cache::serve::<crate::cache::products::Strings>(db, img, 0, || {
+        all_strings_compute(db, img)
+    })
+}
+
+/// Тело [`all_strings`] — без кэша (CAS-1).
+pub(crate) fn all_strings_compute(db: &dyn Db, img: ImageInput) -> Vec<FoundString> {
     let _prof = prof_core::profile_scope!("db::all_strings", category = "db");
     let image = img.parsed(db);
     let mut out = Vec::new();

@@ -59,7 +59,7 @@ pub(super) fn open_slot(
     pdb: Option<&std::path::Path>,
     user_seeds: Arc<[u64]>,
 ) -> Result<Opened, String> {
-    open_slot_with(path, pdb, user_seeds, &std::collections::BTreeMap::new())
+    open_slot_with(path, pdb, user_seeds, &std::collections::BTreeMap::new(), None)
 }
 
 /// Открыть образ базой без discovery — для пути с кэшированным индексом и
@@ -74,6 +74,7 @@ pub(super) fn open_slot_with(
     pdb: Option<&std::path::Path>,
     user_seeds: Arc<[u64]>,
     regions: &std::collections::BTreeMap<u64, String>,
+    identity: Option<[u8; 32]>,
 ) -> Result<Opened, String> {
     let shown = path.display().to_string();
     let pdb_bytes = match pdb {
@@ -106,6 +107,9 @@ pub(super) fn open_slot_with(
         let policy = super::regions::policy_from_project(regions, base);
         vect_db::set_region_policy(&mut db, img, policy);
     }
+    // CAS-1: кэш анализа — после семян и областей (эпоха считается по
+    // ним), пока клонов нет.
+    super::cache::enable(&mut db, img, path, identity);
     let bits = img.parsed(&db).bits();
     // functions_final=false: discovery ещё не запускалась. Кэш-путь
     // (`try_load_function_index`) сразу поднимает флаг у своего клона.

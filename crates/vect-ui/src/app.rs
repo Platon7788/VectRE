@@ -462,6 +462,7 @@ impl App {
             settings.adopt_shared_locations();
         }
         let mut app = Self::with_settings(settings, true, wake);
+        app.sync_cache_config();
         // APPDIR: переезд прежнего `%LOCALAPPDATA%\VectRE` (`vect_ui::run`).
         app.announce_app_dir_move();
         app
@@ -471,7 +472,9 @@ impl App {
     /// `VectRE.app` рядом с exe, и на диск не пишутся.
     #[cfg(any(test, feature = "test-harness"))]
     pub(crate) fn headless(settings: Settings, wake: impl Fn() + Send + 'static) -> Self {
-        Self::with_settings(settings, false, wake)
+        let app = Self::with_settings(settings, false, wake);
+        app.sync_cache_config();
+        app
     }
 
     fn with_settings(

@@ -92,7 +92,15 @@ pub(super) fn handle_job(
             );
             Msg::SampleProbed { image_id, probe: SampleProbe::probe(&path) }
         }
-        Job::LoadFunctions { image_id, path, pdb, overlay, project: project_path, sha } => {
+        Job::LoadFunctions {
+            image_id,
+            path,
+            pdb,
+            overlay,
+            project: project_path,
+            sha,
+            identity,
+        } => {
             let project_io = project;
             let project = project_path;
             let perf = perf::Sink::new(image_id, &path, sha, msgs, jobs, wake);
@@ -224,7 +232,13 @@ pub(super) fn handle_job(
                         g.pause();
                     }
                     let slot = perf.open(&path, || {
-                        open_slot_with(&path, pdb.as_deref(), Arc::clone(&user_seeds), &regions)
+                        open_slot_with(
+                            &path,
+                            pdb.as_deref(),
+                            Arc::clone(&user_seeds),
+                            &regions,
+                            identity,
+                        )
                     });
                     if let Some(g) = &mut index_phase {
                         g.resume();
@@ -328,6 +342,7 @@ pub(super) fn handle_job(
                     &overlay,
                     Arc::clone(&user_seeds),
                     &regions,
+                    identity,
                     reopened,
                     task,
                     msgs,

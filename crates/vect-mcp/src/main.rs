@@ -258,6 +258,13 @@ fn server(
     // что у GUI (`locations.txt`).
     let ws = Workspace::with_working_set(working_set);
     ws.set_sample_store(vect_perf::locations::samples_dir().map(|l| l.path));
+    // CAS-1: кэш производного анализа — тот же корень, что у GUI;
+    // `VECTRE_CACHE=off` — без кэша.
+    let cache_off =
+        std::env::var("VECTRE_CACHE").is_ok_and(|v| v.eq_ignore_ascii_case("off") || v == "0");
+    if !cache_off {
+        ws.set_analysis_cache(vect_perf::locations::cache_dir().map(|l| l.path));
+    }
     // LOG-2: строка журнала на вызов (цель `vect_mcp::journal`, stderr).
     VectServer::new(Arc::new(ws))
         .with_shutdown_token(stop.child_token())

@@ -93,6 +93,11 @@ GUI»: какой хост перед агентом (`vectre-gui` / `vectre-mcp
 [files.md](files.md)) или `default`. Каталог
 один у GUI, `vectre-mcp` и `vectre`: поле «Каталог артефактов» в Настройках GUI
 пишет тот же файл (`artifacts_dir = D:\VectRE\artifacts`).
+`analysis_cache` (CAS-1, только у `vectre-mcp`) — корень кэша производного
+анализа (`<каталог артефактов>\cache`) и `state`: `on` или `low space` (на
+томе меньше 2 ГБ — кэш не пишется); `null` — кэша нет (`VECTRE_CACHE=off`,
+нет каталога приложения) или это GUI-хост (кэш ведёт GUI). Что лежит в
+кэше и почему ответ с ним тот же — [files.md](files.md).
 
 **Самопроверка:** `vectre-mcp --check` — каталог хранилищ образцов, найден ли GUI и его хост, куда
 подключится `--stdio`, `tools/list`, пробный `images`; код возврата 0/1 для

@@ -10,11 +10,30 @@ use vect_ir::{OpCode, Operand, SsaFunc};
 use super::abi_of;
 use super::local::local_signature;
 use super::transient::transient;
+use crate::cache::products::Sig;
 use crate::call_budget::{CALLERS_MAX, DEPTH_BAND, SCC_MAX, call_sccs, depth_band};
 use crate::calls_query::call_graph;
 use crate::plausibility::excluded_region;
 use crate::queries::{Function, functions};
 use crate::{Db, ImageInput};
+
+/// Сигнатура функции `f` (B1, задача 5) — цикличный запрос по графу
+/// вызовов с неподвижной точкой; бюджеты, рулинги и диагностики — у мемо
+/// (`signature_memo`).
+///
+/// **Кэш (CAS-1).** Мемо внутри неподвижной точки только *читает* кэш —
+/// там лишь окончательные значения прошлых сеансов; пишет эта обёртка вне
+/// цикла (и прогрев по компонентам), иначе в кэш попало бы промежуточное
+/// значение итерации.
+pub fn signature<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> &'db Partial<Signature> {
+    let v = signature_memo(db, img, f);
+    crate::cache::remember::<Sig>(db, img, f.entry(db), v);
+    v
+}
 
 /// Сигнатура функции `f` (B1, задача 5) — **первый цикличный запрос
 /// проекта**.
@@ -58,7 +77,7 @@ use crate::{Db, ImageInput};
 ///
 /// **Зависимости от вызывающих нет — и это рулинг.** Свидетельство от
 /// вызывающих (что они кладут в аргументные регистры и читают ли результат)
-/// добывается [`caller_site`] по их **SSA и кадру**, а не по их сигнатуре:
+/// добывается [`caller_sites`] по их **SSA и кадру**, а не по их сигнатуре:
 /// возьми запрос зависимость от `signature` вызывающих — и каждое ребро
 /// графа стало бы циклом, а вся компонента связности — одним fixpoint'ом.
 /// Сквозная передача параметра («функция только передаёт `rdx` дальше»)
@@ -103,8 +122,27 @@ use crate::{Db, ImageInput};
 /// (`Signature::bottom`), вызывающий оттуда — не свидетель. Каждое —
 /// `ExcludedRegion` с доказательством области.
 #[salsa::tracked(returns(ref), cycle_fn = signature_cycle, cycle_initial = signature_initial)]
-pub fn signature<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Signature> {
+pub(crate) fn signature_memo<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> Partial<Signature> {
     let _prof = prof_core::profile_scope!("db::signature", "{:#x}", f.entry(db));
+    if let Some(v) = crate::cache::served_checked::<Sig>(db, img, f.entry(db)) {
+        return v;
+    }
+    crate::cache::computed::<Sig>(db, img);
+    signature_compute(db, img, f)
+}
+
+/// Тело [`signature_memo`] — без кэша (самопроверка зовёт его вне цикла:
+/// шаг неподвижной точки от окончательных сигнатур вызываемых должен дать
+/// то же значение).
+pub(crate) fn signature_compute<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> Partial<Signature> {
     let entry = f.entry(db);
     let abi = abi_of(db, img);
     if let Some(region) = excluded_region(db, img, entry) {
@@ -166,7 +204,7 @@ pub fn signature<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
             }
             _ => false,
         };
-        let sig = if local { local_signature(db, img, g) } else { signature(db, img, g) };
+        let sig = if local { local_signature(db, img, g) } else { signature_memo(db, img, g) };
         callees.push((at, &sig.value));
     }
 
@@ -296,7 +334,7 @@ fn sites_for(sites: &[(u64, CallerSite)], entry: u64) -> impl Iterator<Item = Ca
 
 /// Что функция `f` знает о своих прямых вызовах — L1, по одной SSA и кадру,
 /// построенным транзитно (`transient`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallFacts {
     /// `(адрес вызова, цель)` прямых `call` на найденные функции, в порядке
     /// блоков SSA; `Err` — SSA не построилась (текст ошибки построителя).
@@ -322,6 +360,13 @@ pub struct CallFacts {
 #[salsa::tracked(returns(ref))]
 pub fn call_facts<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> CallFacts {
     let _prof = prof_core::profile_scope!("db::call_facts", "{:#x}", f.entry(db));
+    crate::cache::serve::<crate::cache::products::Calls>(db, img, f.entry(db), || {
+        call_facts_compute(db, img, f)
+    })
+}
+
+/// Тело [`call_facts`] — без кэша.
+fn call_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> CallFacts {
     let t = transient(db, img, f);
     let ssa = match &t.ssa {
         Ok(ssa) => ssa,

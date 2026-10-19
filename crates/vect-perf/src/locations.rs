@@ -77,6 +77,16 @@ pub fn samples_dir() -> Option<Located> {
     artifacts_dir().map(|l| Located { path: l.path.join(SAMPLES_SUBDIR), source: l.source })
 }
 
+/// Подкаталог кэша производного анализа (CAS-1) под каталогом артефактов.
+pub const CACHE_SUBDIR: &str = "cache";
+
+/// Корень кэша производного анализа: `<каталог артефактов>\cache` — у GUI,
+/// `vectre-mcp` и `vectre` один (тот же файл расположений).
+#[must_use]
+pub fn cache_dir() -> Option<Located> {
+    artifacts_dir().map(|l| Located { path: l.path.join(CACHE_SUBDIR), source: l.source })
+}
+
 /// Записать каталог артефактов в файл расположений (`None` или пустой —
 /// снять: снова по умолчанию). Прочие строки файла сохраняются; запись —
 /// через временный файл.

@@ -13,7 +13,7 @@ mod op;
 mod ssa;
 mod varnode;
 
-pub use cfg::{BasicBlock, BlockId, Cfg, CfgBuilder};
+pub use cfg::{BasicBlock, BlockId, Cfg, CfgBuilder, CfgParts};
 pub use hash::{ImageHashMap, ImageHashSet, ImageHashState};
 pub use layout::RegisterLayout;
 pub use op::{BlockIr, FuncIr, IntrinsicId, Op, OpCode, OpId};

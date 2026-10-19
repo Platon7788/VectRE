@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 /// Род диагностики: что именно стадия встретила или не осилила.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, serde::Deserialize, JsonSchema)]
 pub enum DiagnosticKind {
     /// Уплощение потока управления (control-flow flattening).
     Flattening,
@@ -55,7 +55,7 @@ pub enum DiagnosticKind {
 }
 
 /// Одна диагностическая запись: род, адрес и человекочитаемое пояснение.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize, JsonSchema)]
 pub struct Diagnostic {
     /// Что именно стадия встретила или не осилила.
     pub kind: DiagnosticKind,

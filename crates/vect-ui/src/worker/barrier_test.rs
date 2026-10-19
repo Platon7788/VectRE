@@ -59,6 +59,7 @@ fn open(worker: &Worker, id: u64, path: PathBuf) -> (u64, u64) {
         overlay: BTreeMap::new(),
         project: None,
         sha: None,
+        identity: None,
     });
     let deadline = Instant::now() + HANG;
     loop {

@@ -55,6 +55,10 @@ pub(super) fn warm_batch(slot: &Opened, image_id: u64, from: u32) -> Msg {
     }
     let step = vect_db::warm_step(&slot.db, slot.img, from, BATCH);
     slot.sig_ready.mark(&step.warmed);
+    // CAS-1: образ прогрет — простой: записать кэш, самопроверка.
+    if step.next.is_none() {
+        super::cache::idle(slot);
+    }
     Msg::SignaturesWarmed {
         image_id,
         warmed: step.warmed,

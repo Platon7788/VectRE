@@ -17,6 +17,8 @@ path = "src/main.rs"
 # `vir` зовёт тот же принтер с тем же лифтером.
 [dependencies]
 vect-db.workspace    = true
+# CAS-1: запас тома кэша анализа в `server_info`.
+vect-cas.workspace   = true
 vect-print.workspace = true
 # Файл `.vectre` в workspace сервера; overlay имён — не salsa.
 vect-project.workspace = true

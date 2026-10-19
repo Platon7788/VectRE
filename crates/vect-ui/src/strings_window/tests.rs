@@ -220,6 +220,7 @@ fn strings_window_measure() {
             overlay: std::collections::BTreeMap::new(),
             project: None,
             sha: None,
+            identity: None,
         });
         let recv = |want: &dyn Fn(&Msg) -> bool| loop {
             let (_, m) = worker.recv_tagged_within(Duration::from_secs(1800)).expect("reply");

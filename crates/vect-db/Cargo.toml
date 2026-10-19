@@ -38,8 +38,20 @@ prof-core.workspace     = true
 # LOG-1: факты образа для отчёта о времени анализа (`open_stats`,
 # `discovery_sources`) — типы отчёта общие у UI, CLI и сервера.
 vect-perf = { workspace = true, features = ["measure"] }
+# CAS-1: кэш производного анализа — хранение (`vect-cas`) и значения
+# (postcard через serde у типов продуктов).
+vect-cas.workspace      = true
+serde.workspace         = true
+postcard.workspace      = true
+tracing.workspace       = true
+
+[build-dependencies]
+# CAS-1: отпечаток исходников анализа (`build.rs`).
+sha2.workspace = true
 
 [dev-dependencies]
+# CAS-1: ворота кэша — тождество образца как у хранилища (`hash_file`).
+vect-project.workspace = true
 # Тест листинга сверяет его с текстом `vect_print::vir`: `vect-print` зависит
 # от `vect-db` обычной зависимостью, а `vect-db` от него — только здесь; для
 # cargo это не цикл.

@@ -43,6 +43,8 @@ impl App {
             // вкладки без проекта — из её хранилища образца, если оно есть.
             let project = self.readable_knowledge_file(id);
             let sha = vect_perf::sha_prefix(&img.sha256);
+            // CAS-1: тождество образца — ключ эпохи кэша анализа.
+            let identity = img.sha256.iter().any(|&b| b != 0).then_some(img.sha256);
             self.perf_sessions.entry(id).or_insert_with(|| PerfSession {
                 image: img.name.clone(),
                 sha: sha.clone(),
@@ -51,7 +53,15 @@ impl App {
                 peak: None,
             });
             self.view.set_functions_loading(id);
-            self.send_job(Job::LoadFunctions { image_id: id, path, pdb, overlay, project, sha });
+            self.send_job(Job::LoadFunctions {
+                image_id: id,
+                path,
+                pdb,
+                overlay,
+                project,
+                sha,
+                identity,
+            });
         }
         if let Some((image_id, addr, rva)) = self.view.needs_snapshot() {
             // Keep a displayable (light) listing on screen while the full

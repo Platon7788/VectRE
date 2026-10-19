@@ -48,6 +48,12 @@ pub(crate) fn private_bytes() -> Option<(u64, u64)> {
     imp::private_bytes()
 }
 
+/// Свободное для текущего пользователя место на томе `path` и размер тома
+/// (CAS-1: предел и запас кэша анализа).
+pub(crate) fn disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
+    imp::disk_space(path)
+}
+
 #[cfg(all(windows, feature = "measure"))]
 #[allow(unsafe_code)]
 mod imp {
@@ -137,6 +143,21 @@ mod imp {
         };
         (ok != 0).then_some((pmc.PrivateUsage as u64, pmc.PeakPagefileUsage as u64))
     }
+
+    pub(crate) fn disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let (mut avail, mut total) = (0u64, 0u64);
+        // SAFETY: `wide` — строка с нулём в конце, живёт до конца вызова;
+        // два выходных указателя — на локальные `u64`, третий — null (API
+        // его допускает).
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, std::ptr::null_mut())
+        };
+        (ok != 0).then_some((avail, total))
+    }
 }
 
 #[cfg(not(all(windows, feature = "measure")))]
@@ -164,6 +185,10 @@ mod imp {
     }
 
     pub(crate) fn private_bytes() -> Option<(u64, u64)> {
+        None
+    }
+
+    pub(crate) fn disk_space(_: &std::path::Path) -> Option<(u64, u64)> {
         None
     }
 }

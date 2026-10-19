@@ -11,6 +11,8 @@ publish.workspace      = true
 rustc-hash.workspace = true
 foldhash.workspace   = true
 smallvec.workspace   = true
+# CAS-1: `Varnode` в значениях кэша анализа (сигнатуры).
+serde.workspace      = true
 
 [lints]
 workspace = true

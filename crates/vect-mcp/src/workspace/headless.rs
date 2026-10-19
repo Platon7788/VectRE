@@ -161,6 +161,41 @@ impl Drop for LiveSnapshot {
     }
 }
 
+/// CAS-1: корень кэша анализа процесса ([`super::Workspace::set_analysis_cache`]).
+static CACHE_ROOT: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+pub(super) fn set_cache_root(root: Option<PathBuf>) {
+    *CACHE_ROOT.write().unwrap_or_else(std::sync::PoisonError::into_inner) = root;
+}
+
+pub(super) fn cache_root() -> Option<PathBuf> {
+    CACHE_ROOT.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// Включить кэш анализа у только что открытой базы: тождество образца — как
+/// ключ его хранилища (`vect_project::hash_file`), до клонов.
+fn enable_cache(db: &mut vect_db::Database, img: vect_db::ImageInput, path: &Path) {
+    let Some(root) = cache_root() else { return };
+    let identity = match vect_project::hash_file(path) {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::info!(target: "vect_cas", path = %path.display(), %e, "analysis cache off: no sample identity");
+            return;
+        }
+    };
+    match vect_db::open_cache(&root, None) {
+        Ok(cache) => {
+            let state = vect_db::enable_cache(db, img, cache, identity);
+            if state != vect_db::CacheState::On {
+                tracing::info!(target: "vect_cas", path = %path.display(), ?state, "analysis cache not serving");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(target: "vect_cas", root = %root.display(), %e, "analysis cache unavailable")
+        }
+    }
+}
+
 /// Открыть файл в свой слот: чтение, разбор, база.
 pub(super) fn open_slot(
     path: &Path,
@@ -190,6 +225,7 @@ pub(super) fn open_slot(
     let image = img.parsed(&db).clone();
     // MEM-2: рабочий набор L2 — сейчас, пока клонов нет.
     db.set_decomp_working_set(working_set);
+    enable_cache(&mut db, img, path);
     let slots = Arc::new(vect_db::slot::Slots::new("vectre-mcp.slot", working_set));
     slots.insert(OWN_ID, OwnDb { db, img, l2: Arc::default() }, |_| false);
     slots.shed_on_pressure(0);

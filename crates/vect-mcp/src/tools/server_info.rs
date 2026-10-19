@@ -106,6 +106,17 @@ pub struct SampleStoreOut {
     pub source: String,
 }
 
+/// CAS-1: кэш производного анализа этого процесса.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AnalysisCacheOut {
+    /// Корень (`<каталог артефактов>\cache`).
+    pub path: String,
+    /// `on` — образы, открытые этим процессом, берут ответы из кэша; `off` —
+    /// выключен (`VECTRE_CACHE=off`, нет каталога); `low space` — на томе
+    /// меньше 2 ГБ свободно, кэш не пишется.
+    pub state: String,
+}
+
 /// Ответ `server_info`.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ServerInfoOut {
@@ -141,6 +152,9 @@ pub struct ServerInfoOut {
     pub projects: Vec<String>,
     /// SCR-1: каталог хранилищ образцов; `null` — нет каталога приложения.
     pub sample_store: Option<SampleStoreOut>,
+    /// CAS-1: кэш производного анализа; `null` — у GUI-хоста (кэш ведёт
+    /// GUI, его состояние — в строке состояния окна).
+    pub analysis_cache: Option<AnalysisCacheOut>,
     /// Открытые образы (у GUI-хоста — вкладки со слотом).
     pub images: Vec<ImageRefOut>,
     pub memory: MemoryOut,
@@ -284,6 +298,10 @@ impl VectServer {
             project: self.ws.project_path().map(|p| p.display().to_string()),
             projects: self.ws.project_paths().iter().map(|p| p.display().to_string()).collect(),
             sample_store: sample_store(),
+            analysis_cache: self.workspace().analysis_cache().map(|(root, low)| AnalysisCacheOut {
+                path: root.display().to_string(),
+                state: if low { "low space" } else { "on" }.to_owned(),
+            }),
             images,
             memory,
             limits,
@@ -348,6 +366,9 @@ fn info_text(o: &ServerInfoOut) -> String {
             let _ = writeln!(t, "sample store: {} ({})", s.path, s.source);
         }
         None => t.push_str("sample store: none (no app dir)\n"),
+    }
+    if let Some(c) = &o.analysis_cache {
+        let _ = writeln!(t, "analysis cache: {} ({})", c.path, c.state);
     }
     let _ = writeln!(t, "images: {}", o.images.len());
     for i in &o.images {

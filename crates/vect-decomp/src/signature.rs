@@ -191,7 +191,9 @@ pub use sites::{caller_site, caller_sites, reaching_versions};
 pub(crate) use sites::{caller_site_in, reaching_in};
 
 /// Насколько ядро ручается за утверждение сигнатуры.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum Confidence {
     /// Отказ: ядро не знает ничего.
     Unknown,
@@ -202,14 +204,14 @@ pub enum Confidence {
 }
 
 /// Род значения: в каком регистровом файле его передают.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ValueKind {
     Int,
     Float,
 }
 
 /// Где лежит параметр.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ParamLoc {
     Reg(Varnode),
     /// Слот кадра относительно SP на входе (положительное смещение — выше
@@ -220,7 +222,7 @@ pub enum ParamLoc {
 }
 
 /// Один позиционный параметр.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Param {
     pub index: usize,
     pub loc: ParamLoc,
@@ -232,7 +234,7 @@ pub struct Param {
 }
 
 /// Возвращаемое значение.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Return {
     pub kind: ValueKind,
     pub size: u16,
@@ -240,7 +242,7 @@ pub struct Return {
 }
 
 /// Сигнатура функции: всё, что B1 может сказать о её интерфейсе.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Signature {
     pub convention: Convention,
     pub convention_confidence: Confidence,
@@ -309,7 +311,7 @@ impl Signature {
 }
 
 /// Что вызывающий кладёт в одной точке вызова и что читает после неё.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallerSite {
     /// Адрес входа вызывающей функции.
     pub caller: u64,

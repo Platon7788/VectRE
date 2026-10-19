@@ -82,6 +82,8 @@ vect-analysis = { path = "crates/vect-analysis" }
 vect-vir-interp = { path = "crates/vect-vir-interp" }
 vect-lift     = { path = "crates/vect-lift" }
 vect-db       = { path = "crates/vect-db" }
+# CAS-1: кэш производного анализа (сегменты эпохи образа).
+vect-cas      = { path = "crates/vect-cas" }
 vect-print    = { path = "crates/vect-print" }
 vect-decomp   = { path = "crates/vect-decomp" }
 vect-deobf    = { path = "crates/vect-deobf" }
@@ -148,6 +150,9 @@ rustc-hash = "2.1"
 # HASH-1: таблицы с ключом из образа (`vect_ir::ImageMap`) — случайный сид
 # процесса, стойкость к подбору коллизий; `rustc-hash` — для плотных id.
 foldhash   = "0.2"
+# CAS-1: значения кэша анализа — postcard (serde, устойчивый формат 1.x);
+# без умолчаний (`heapless`) — только `std`.
+postcard   = { version = "1.1", default-features = false, features = ["use-std"] }
 # STR-UI: фильтр окна «Строки» (подстрока и регулярное выражение). Уже в
 # графе через `regex-automata` / `regex-syntax`.
 regex      = "1.13"

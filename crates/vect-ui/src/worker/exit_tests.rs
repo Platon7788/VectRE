@@ -77,6 +77,7 @@ fn shutdown_during_a_long_discovery_returns_quickly_and_joins_the_pool() {
             overlay: BTreeMap::new(),
             project: None,
             sha: None,
+            identity: None,
         },
     );
     // Ждать не время, а доклад heartbeat: discovery внутри спуска по

@@ -45,6 +45,7 @@ fn parallel_pool_speedup_bench() {
         overlay: BTreeMap::new(),
         project: None,
         sha: None,
+        identity: None,
     });
     let Msg::Functions { rows, .. } =
         recv_until(&worker_sample, |m| matches!(m, Msg::Functions { .. })).expect("functions")
@@ -93,6 +94,7 @@ fn parallel_pool_speedup_bench() {
         overlay: BTreeMap::new(),
         project: None,
         sha: None,
+        identity: None,
     });
     // LoadFunctions прогревает discovery, но не сигнатуры/декомпайл —
     // ровно то же, что до D1 делал первый LoadFunctions в UI.
