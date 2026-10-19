@@ -48,6 +48,10 @@ pub struct Summary {
     pub outputs: Vec<Varnode>,
     pub purge: u32,
     pub noreturn: bool,
+    /// Входы, которые функция только спасает в свой домашний слот
+    /// ([`LocalSummary::spilled`]) и не передаёт читающему вызываемому:
+    /// вызывающему они параметром не переносятся.
+    pub spilled: Vec<Varnode>,
 }
 
 impl Summary {
@@ -86,15 +90,21 @@ pub enum Callee<'a> {
 pub fn compose<'a>(local: &LocalSummary, abi: &Abi, callee: impl Fn(u64) -> Callee<'a>) -> Summary {
     let universe = summary_registers(abi);
     let mut inputs: Vec<Varnode> = local.inputs.clone();
+    // Входы, которые читает вызываемый: спасённый в домашний слот и переданный
+    // дальше — уже настоящий вход.
+    let mut passed: Vec<Varnode> = Vec::new();
     for pass in &local.passes {
         let Callee::Known(c) = callee(pass.at) else { continue };
         for &(slot, from) in &pass.regs {
-            if !c.inputs.contains(&slot) {
+            if !c.inputs.contains(&slot) || c.spilled.contains(&slot) {
                 continue;
             }
             for (i, &r) in universe.iter().enumerate() {
-                if from & (1 << i) != 0 && !inputs.contains(&r) {
-                    inputs.push(r);
+                if from & (1 << i) != 0 {
+                    passed.push(r);
+                    if !inputs.contains(&r) {
+                        inputs.push(r);
+                    }
                 }
             }
         }
@@ -107,6 +117,7 @@ pub fn compose<'a>(local: &LocalSummary, abi: &Abi, callee: impl Fn(u64) -> Call
         outputs: Vec::new(),
         purge: local.purge,
         noreturn: local.noreturn,
+        spilled: local.spilled.iter().copied().filter(|r| !passed.contains(r)).collect(),
     };
     for &r in &universe {
         if let Some(w) = local.may_write.iter().find(|w| w.reg == r)

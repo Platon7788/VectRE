@@ -121,6 +121,11 @@ pub struct LocalSummary {
     /// CS-2: какие входные значения доходят до точек прямых вызовов и
     /// хвостов — транзитивные входы.
     pub passes: Vec<CallPass>,
+    /// CS-2: входы, которые функция только кладёт в свой домашний слот и
+    /// сама его не читает (вариадическая `f(fmt, ...)` спасает `r8`/`r9`
+    /// для `va_arg`), — вход «может читаться», но через неё вызывающий
+    /// параметра не получает: транзитивно они не переносятся.
+    pub spilled: Vec<Varnode>,
     /// CS-2: точек вызова больше [`PASSES_MAX`] — `passes` пуст, транзитивных
     /// входов нет (вход только локальный).
     pub passes_overflow: bool,
@@ -180,6 +185,7 @@ impl LocalSummary {
             deps: Vec::new(),
             passes: Vec::new(),
             passes_overflow: false,
+            spilled: Vec::new(),
         }
     }
 
@@ -252,6 +258,7 @@ fn summarize(
 
     let mut s = LocalSummary::bottom(fingerprint);
     s.inputs = universe.iter().copied().filter(|r| used.contains(r)).collect();
+    s.spilled = spilled_inputs(ssa, frame, &entries, &s.inputs);
     s.stack_inputs = frame
         .slots
         .iter()
@@ -607,4 +614,53 @@ fn tail_target(ssa: &SsaFunc, at: u64) -> Option<u64> {
             Operand::Value(_) => None,
         }
     })
+}
+
+/// Входы из `inputs`, чьё входное значение функция только сохраняет в слот
+/// `Home` (тень Win64), который сама не читает: каждое использование —
+/// `Store` в такой слот.
+fn spilled_inputs(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    entries: &ImageHashMap<Varnode, ValueId>,
+    inputs: &[Varnode],
+) -> Vec<Varnode> {
+    let of: ImageHashMap<ValueId, Varnode> =
+        inputs.iter().filter_map(|&r| entries.get(&r).map(|&v| (v, r))).collect();
+    if of.is_empty() {
+        return Vec::new();
+    }
+    let mut stored: ImageHashSet<Varnode> = ImageHashSet::default();
+    let mut other: ImageHashSet<Varnode> = ImageHashSet::default();
+    for b in &ssa.blocks {
+        for phi in &b.phis {
+            for (_, a) in &phi.args {
+                if let Some(&r) = of.get(a) {
+                    other.insert(r);
+                }
+            }
+        }
+        for op in &b.ops {
+            for (i, input) in op.inputs.iter().enumerate() {
+                let Operand::Value(v) = *input else { continue };
+                let Some(&r) = of.get(&v) else { continue };
+                let unread_home = op.code == OpCode::Store
+                    && i == 1
+                    && matches!(op.inputs.first(), Some(&Operand::Value(addr))
+                    if matches!(frame.rel.get(addr.index()), Some(&Rel::Known(k))
+                        if frame.slots.iter().any(|s| {
+                            s.offset <= k
+                                && k < s.offset + i64::from(s.size)
+                                && matches!(s.kind, SlotKind::Home { .. })
+                                && s.reads == 0
+                        })));
+                if unread_home {
+                    stored.insert(r);
+                } else {
+                    other.insert(r);
+                }
+            }
+        }
+    }
+    inputs.iter().copied().filter(|r| stored.contains(r) && !other.contains(r)).collect()
 }

@@ -11,7 +11,10 @@
 //! - регистр из `preserved` равен входному (на x86 — младшие 32 бита);
 //! - изменившийся регистр — в `may_write`;
 //! - SP после возврата — вход + адрес возврата + `purge`;
-//! - тем же прогоном — `preserved` сигнатуры B1 (локальной).
+//! - тем же прогоном — `preserved` сигнатуры B1 (локальной);
+//! - тем же прогоном — те же утверждения **полной** сводки (CS-2,
+//!   `vect_db::summary`): сводки вызываемых сужают `may_write` и расширяют
+//!   `preserved`, и ложь там опаснее всего (дизайн CS §8).
 //!
 //! Ложное утверждение — провал с адресом функции и регистром. Прогон, не
 //! дошедший до возврата (топливо, страница, импорт без загрузчика,
@@ -28,7 +31,9 @@ use common::corpus::corpus_pairs;
 use remu64::memory::{MemoryTrait, OwnedMemory};
 use remu64::{Engine, EngineMode, HookManager, Permission, Register as R};
 use vect_db::queries::{Function, functions};
-use vect_decomp::signature::{Kept, KeptHow, LocalSummary, Proof, Signature, summary_registers};
+use vect_decomp::signature::{
+    Kept, KeptHow, LocalSummary, Proof, Signature, Summary, Written, summary_registers,
+};
 use vect_decomp::{Abi, Partial};
 use vect_image::Image;
 use vect_ir::Varnode;
@@ -226,8 +231,29 @@ fn run(e: &mut Engine<OwnedMemory>, bits: u32, entry: u64, purge: u32) -> Option
     Some(Outcome { changed, sp: (e.reg_read(R::RSP) & mask, sp + ptr + u64::from(purge)) })
 }
 
+/// Утверждения сводки о регистрах — локальной или полной.
+struct Claims<'a> {
+    may_write: &'a [Written],
+    preserved: &'a [Kept],
+    purge: u32,
+}
+
+impl Claims<'_> {
+    fn keeps(&self, r: Varnode) -> Option<Kept> {
+        self.preserved.iter().copied().find(|k| k.reg == r)
+    }
+}
+
+fn local_claims(s: &LocalSummary) -> Claims<'_> {
+    Claims { may_write: &s.may_write, preserved: &s.preserved, purge: s.purge }
+}
+
+fn full_claims(s: &Summary) -> Claims<'_> {
+    Claims { may_write: &s.may_write, preserved: &s.preserved, purge: s.purge }
+}
+
 /// Сверить сводку с прогоном.
-fn judge(bits: u32, entry: u64, s: &LocalSummary, o: &Outcome, tally: &mut Tally) {
+fn judge(bits: u32, entry: u64, s: &Claims<'_>, o: &Outcome, tally: &mut Tally) {
     if o.sp.0 != o.sp.1 {
         tally
             .violations
@@ -251,12 +277,53 @@ fn judge(bits: u32, entry: u64, s: &LocalSummary, o: &Outcome, tally: &mut Tally
     }
 }
 
-type JudgeOne<'a> = dyn FnMut(u32, u64, &LocalSummary, &Signature, &Outcome, &mut Tally) + 'a;
+/// Что получает судья одного прогона.
+struct Run<'a> {
+    bits: u32,
+    entry: u64,
+    local: &'a LocalSummary,
+    /// Полная сводка, если она `done`.
+    full: Option<&'a Summary>,
+    sig: &'a Signature,
+    outcome: &'a Outcome,
+}
 
-/// Прогнать корпус: `judge_one` получает сводку, локальную сигнатуру и
-/// прогон каждой функции с полной сводкой, дошедшей до возврата.
-fn each_run(judge_one: &mut JudgeOne<'_>) -> Tally {
+/// Судья: прогон, ведомость локальной сводки, ведомость полной.
+type JudgeOne<'a> = dyn FnMut(&Run<'_>, &mut Tally, &mut Tally) + 'a;
+
+impl Tally {
+    /// Прибавить ведомость одного бинаря.
+    fn add(&mut self, t: Tally, name: &str) {
+        self.functions += t.functions;
+        self.returned += t.returned;
+        self.preserved_checked[0] += t.preserved_checked[0];
+        self.preserved_checked[1] += t.preserved_checked[1];
+        self.written_checked += t.written_checked;
+        self.violations.extend(t.violations.into_iter().map(|v| format!("{name}: {v}")));
+        self.sig_checked += t.sig_checked;
+        self.sig_false.extend(t.sig_false.into_iter().map(|v| format!("{name}: {v}")));
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "сводок {}, вернулись {}, сохранённых проверено {} (доказ.) + {} (допущ.), \
+             испорченных {}, ложных {}",
+            self.functions,
+            self.returned,
+            self.preserved_checked[0],
+            self.preserved_checked[1],
+            self.written_checked,
+            self.violations.len()
+        )
+    }
+}
+
+/// Прогнать корпус: `judge_one` получает сводки, локальную сигнатуру и
+/// прогон каждой функции с локальной сводкой `done`, дошедшей до возврата.
+/// Ведомости — локальной сводки и полной.
+fn each_run(judge_one: &mut JudgeOne<'_>) -> (Tally, Tally) {
     let mut all = Tally::default();
+    let mut all_full = Tally::default();
     for (exe, _) in corpus_pairs() {
         let file = std::fs::read(&exe).unwrap();
         let (db, img) = vect_db::open(&file).unwrap();
@@ -264,6 +331,7 @@ fn each_run(judge_one: &mut JudgeOne<'_>) -> Tally {
         let bits = image.bits();
         let mut e = engine_for(image);
         let mut t = Tally::default();
+        let mut tf = Tally::default();
         for &entry in functions(&db, img).iter() {
             let f = Function::new(&db, entry);
             let s: &Partial<LocalSummary> = vect_db::local_summary(&db, img, f);
@@ -271,80 +339,80 @@ fn each_run(judge_one: &mut JudgeOne<'_>) -> Tally {
                 continue;
             }
             t.functions += 1;
+            let full = vect_db::summary(&db, img, f);
+            let full = full.done.then_some(&full.value);
+            tf.functions += usize::from(full.is_some());
             let Some(o) = run(&mut e, bits, entry, s.value.purge) else { continue };
             t.returned += 1;
+            tf.returned += usize::from(full.is_some());
             let sig = &vect_db::local_signature(&db, img, f).value;
-            judge_one(bits, entry, &s.value, sig, &o, &mut t);
+            let r = Run { bits, entry, local: &s.value, full, sig, outcome: &o };
+            judge_one(&r, &mut t, &mut tf);
         }
         let name = exe.file_name().unwrap().to_string_lossy().into_owned();
         eprintln!(
-            "{name}: сводок {}, вернулись {}, сохранённых проверено {} (доказ.) + {} (допущ.), \
-             испорченных {}, ложных {}; B1 preserved {} / ложных {}",
-            t.functions,
-            t.returned,
-            t.preserved_checked[0],
-            t.preserved_checked[1],
-            t.written_checked,
-            t.violations.len(),
+            "{name}: {}; B1 preserved {} / ложных {}; полная: {}",
+            t.line(),
             t.sig_checked,
-            t.sig_false.len()
+            t.sig_false.len(),
+            tf.line()
         );
-        all.functions += t.functions;
-        all.returned += t.returned;
-        all.preserved_checked[0] += t.preserved_checked[0];
-        all.preserved_checked[1] += t.preserved_checked[1];
-        all.written_checked += t.written_checked;
-        all.violations.extend(t.violations.into_iter().map(|v| format!("{name}: {v}")));
-        all.sig_checked += t.sig_checked;
-        all.sig_false.extend(t.sig_false.into_iter().map(|v| format!("{name}: {v}")));
+        all.add(t, &name);
+        all_full.add(tf, &name);
     }
-    all
+    (all, all_full)
 }
 
 #[test]
 fn summary_claims_hold_under_execution() {
-    let all = each_run(&mut |bits, entry, s, sig, o, t| {
-        judge(bits, entry, s, o, t);
-        for &r in &sig.preserved {
+    let (all, full) = each_run(&mut |r, t, tf| {
+        judge(r.bits, r.entry, &local_claims(r.local), r.outcome, t);
+        if let Some(s) = r.full {
+            judge(r.bits, r.entry, &full_claims(s), r.outcome, tf);
+        }
+        for &reg in &r.sig.preserved {
             t.sig_checked += 1;
-            if o.changed.contains(&r) {
-                t.sig_false.push(format!("{entry:#x}: {r:?}"));
+            if r.outcome.changed.contains(&reg) {
+                t.sig_false.push(format!("{:#x}: {reg:?}", r.entry));
             }
         }
     });
     eprintln!(
-        "ИТОГ: сводок {}, вернулись {} ({:.1} %), сохранённых проверено {} + {}, испорченных {}, \
-         ложных {}; B1 preserved {} / ложных {}",
-        all.functions,
-        all.returned,
+        "ИТОГ: {} ({:.1} % вернулись); B1 preserved {} / ложных {}",
+        all.line(),
         100.0 * all.returned as f64 / all.functions.max(1) as f64,
-        all.preserved_checked[0],
-        all.preserved_checked[1],
-        all.written_checked,
-        all.violations.len(),
         all.sig_checked,
         all.sig_false.len()
     );
+    eprintln!("ИТОГ полной сводки: {}", full.line());
     for v in all.violations.iter().chain(&all.sig_false).take(40) {
         eprintln!("  {v}");
+    }
+    for v in full.violations.iter().take(40) {
+        eprintln!("  полная: {v}");
     }
     assert!(all.returned * 4 >= all.functions, "оракул проверил меньше четверти функций");
     assert!(all.violations.is_empty(), "{} ложных утверждений сводки", all.violations.len());
     assert!(all.sig_false.is_empty(), "{} ложных preserved сигнатуры", all.sig_false.len());
+    assert!(full.returned * 4 >= full.functions, "оракул проверил меньше четверти полных сводок");
+    assert!(
+        full.violations.is_empty(),
+        "{} ложных утверждений полной сводки",
+        full.violations.len()
+    );
 }
 
 /// Оракул умеет падать: сводка «сохраняет всё, не портит ничего» на тех же
 /// прогонах лжёт о каждом изменившемся регистре.
 #[test]
 fn the_oracle_catches_a_summary_that_keeps_everything() {
-    let all = each_run(&mut |bits, entry, s, _, o, t| {
-        let mut liar = s.clone();
-        liar.may_write.clear();
-        liar.preserved = summary_registers(&Abi::for_bits(bits))
+    let (all, _) = each_run(&mut |r, t, _| {
+        let preserved: Vec<Kept> = summary_registers(&Abi::for_bits(r.bits))
             .into_iter()
             .map(|reg| Kept { reg, how: KeptHow::Untouched, proof: Proof::Proven })
             .collect();
-        judge(bits, entry, &liar, o, t);
+        let liar = Claims { may_write: &[], preserved: &preserved, purge: r.local.purge };
+        judge(r.bits, r.entry, &liar, r.outcome, t);
     });
     assert!(all.returned > 0);
     // По два на каждый изменившийся регистр: «заявлен сохранённым» и «нет в

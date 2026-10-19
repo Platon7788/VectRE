@@ -132,6 +132,9 @@ const GATES: &[Step] = &[
     // и `preserved` сигнатуры — против исполнения функций корпуса в remu64;
     // ложное утверждение — провал.
     step("summary_oracle", &["test", "--workspace", "--release", "--test", "summary_oracle"]),
+    // CS-2: полная сводка по SCC на корпусе — инварианты, неподвижная точка
+    // ≤ 3 итераций, сверка числа параметров с PDB (замер).
+    step("summary_gate", &["test", "--workspace", "--release", "--test", "summary_gate"]),
     // Без MSVC ворота падают: xtask ставит строгий режим (VECTRE_GATES_STRICT).
     step("oracle3_gate", &["test", "--workspace", "--release", "--test", "oracle3_gate"]),
     // Original machine code vs compiled C on permanent synthetic audit witnesses.

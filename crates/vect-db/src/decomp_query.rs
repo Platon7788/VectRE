@@ -64,6 +64,7 @@ use crate::{Db, ImageInput, PageSource};
 mod local;
 mod provenance;
 mod signature_query;
+mod summary_query;
 pub(crate) mod transient;
 pub use transient::transient_divergence;
 
@@ -72,6 +73,7 @@ use provenance::{inherit, inherit_all};
 use signature_query::direct_calls_of;
 pub(crate) use signature_query::signature_compute;
 pub use signature_query::{CallFacts, call_facts, caller_sites, cap_cycle, signature};
+pub use summary_query::summary;
 
 /// ABI образа: `bits` только из `ImageInput.parsed`, как у `disassembler`.
 pub fn abi_of(db: &dyn Db, img: ImageInput) -> Abi {

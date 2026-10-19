@@ -38,6 +38,7 @@ fn callee(writes: &[Varnode], inputs: &[Varnode], outputs: &[Varnode]) -> Summar
         outputs: outputs.to_vec(),
         purge: 0,
         noreturn: false,
+        spilled: Vec::new(),
     }
 }
 
@@ -259,4 +260,23 @@ fn mutual_recursion_converges_to_the_cycle_union() {
         assert!(s.keeps(RBX).is_some_and(|k| k.proof == Proof::Proven));
         assert_partition(s);
     }
+}
+
+/// Вариадическая `g(fmt, ...)` спасает `r8`/`r9` в домашние слоты и сама их
+/// не читает: это её входы «может читаться», но вызывающему, который
+/// передаёт ей только `rcx`, параметров `r8`/`r9` они не добавляют.
+#[test]
+fn spilled_home_registers_do_not_pass_to_the_caller() {
+    let g = build(64, |a| {
+        a.mov(qword_ptr(rsp + 0x18), r8)?;
+        a.mov(qword_ptr(rsp + 0x20), r9)?;
+        a.mov(rax, rcx)?;
+        a.ret()
+    });
+    let lg = local(&g);
+    assert!(lg.inputs.contains(&R8), "{:?}", lg.inputs);
+    assert!(lg.spilled.contains(&R8) && !lg.spilled.contains(&RCX), "{:?}", lg.spilled);
+    let sg = unknown(&lg);
+    let s = with(&local(&calls_g()), &sg);
+    assert_eq!(s.inputs, vec![RCX]);
 }
