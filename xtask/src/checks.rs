@@ -217,6 +217,21 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // 2a2 (O2 rdex): записанные векторы паритета каждой папки дампа под
+    // `D:\Dll_DUMP` — ключ, куски, счёт RGN; один TSV.
+    step(
+        "dump_folder_recorded",
+        &[
+            "test",
+            "--workspace",
+            "--release",
+            "--test",
+            "dump_folder_recorded",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // F22: восстановление типов модуля (rdex после ARCH-AUDIT-3d) на папке
     // дампа владельца и больших модулях как PE — время, vtable'ы, `NotRead`.
     step(
