@@ -11,7 +11,7 @@ use vect_project::ImageKind;
 use vect_project::Project;
 
 use super::dispatch::{emit_progress, panic_fallback};
-use super::protocol::{Job, Msg, ProjectFileOp};
+use super::protocol::{Job, KnowledgeOp, Msg, ProjectFileOp};
 use super::{Out, ProjectSink};
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 use crate::project_writer::Session;
@@ -71,7 +71,7 @@ pub(super) fn handle_project_job(
             // писателе, прямо перед удалением: план хаба мог устареть.
             let mut released = Vec::new();
             let checked = match &op {
-                ProjectFileOp::Delete { path, unreadable_ok } => {
+                ProjectFileOp::Delete { path, unreadable_ok, samples_dir } => {
                     match session.read(path, |p| p.images()) {
                         Ok(records) => {
                             released = records
@@ -80,7 +80,10 @@ pub(super) fn handle_project_job(
                                     ImageTab::from_path_with_hash(r.id, &r.path, r.kind, r.sha256)
                                 })
                                 .collect();
-                            Ok(())
+                            match samples_dir {
+                                Some(dir) => keep_knowledge(session, path, &records, dir, msgs),
+                                None => Ok(()),
+                            }
                         }
                         Err(err) if *unreadable_ok => {
                             tracing::warn!(path = %path.display(), %err,
@@ -299,6 +302,35 @@ fn project_file_op(op: &ProjectFileOp) -> Result<(), String> {
         ProjectFileOp::Delete { path, .. } => {
             std::fs::remove_file(path).map_err(|e| format!("delete: {e}"))
         }
+    }
+}
+
+/// SCR-2b: проект `path` удаляется — знания его образов `records` в их
+/// хранилища в `samples_dir` (как уход образца в свободные). Итог — отдельным
+/// `Msg::KnowledgeDone` (тост «сохранены в анализе без проекта»); не
+/// сохранились — ошибка удаления: файл остаётся, знания не потеряны.
+fn keep_knowledge(
+    session: &mut Session,
+    path: &Path,
+    records: &[vect_project::ImageRecord],
+    samples_dir: &Path,
+    msgs: &Out,
+) -> Result<(), String> {
+    let ids: Vec<u64> = records.iter().map(|r| r.id).collect();
+    let result = super::knowledge_jobs::export_project(session, path, &ids, samples_dir);
+    let err = result.as_ref().err().cloned();
+    let op = KnowledgeOp::ExportProject {
+        project: path.to_path_buf(),
+        samples_dir: samples_dir.to_path_buf(),
+    };
+    // Ответ удаления идёт следом и будит UI; этот — до него, по порядку.
+    let _ = msgs.send(Msg::KnowledgeDone { op, result });
+    match err {
+        None => Ok(()),
+        Some(err) => Err(format!(
+            "{}: the samples' knowledge was not kept in their stores ({err}) — not deleted",
+            path.display()
+        )),
     }
 }
 

@@ -391,9 +391,15 @@ pub enum ProjectFileOp {
     /// они становятся свободными. Список не прочитан — файл не удаляется,
     /// если только `unreadable_ok` (пользователь подтвердил удаление
     /// проекта, чей список хаб уже не смог прочитать).
+    ///
+    /// SCR-2b: `samples_dir` — каталог хранилищ образцов известен: до
+    /// удаления знания каждого образа проекта ложатся в его хранилище
+    /// ([`KnowledgeOp::ExportProject`], ответ — отдельным
+    /// `Msg::KnowledgeDone`); не сохранились — файл не удаляется.
     Delete {
         path: PathBuf,
         unreadable_ok: bool,
+        samples_dir: Option<PathBuf>,
     },
 }
 
@@ -411,6 +417,10 @@ pub enum KnowledgeOp {
     /// каталоге `samples_dir` (создаётся, если знания есть): образец уходит
     /// из проекта в свободные — его знания не теряются.
     Export { project: PathBuf, image_id: u64, samples_dir: PathBuf },
+    /// Все образы проекта `project` → их хранилища (как [`Self::Export`]
+    /// по каждому): проект удаляется — знания его образцов не теряются
+    /// (SCR-2b; писатель делает это сам перед [`ProjectFileOp::Delete`]).
+    ExportProject { project: PathBuf, samples_dir: PathBuf },
     /// Удалить хранилище образца `store` («Очистить сохранённый анализ»).
     Clear { store: PathBuf },
 }

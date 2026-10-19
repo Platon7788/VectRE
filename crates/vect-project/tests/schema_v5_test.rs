@@ -162,3 +162,34 @@ fn knowledge_tables_round_trip_and_go_with_their_image() {
     let txn = db.begin_read().unwrap();
     assert!(txn.open_table(REGION_POLICY).unwrap().get((id, 0x1000)).unwrap().is_none());
 }
+
+/// SCR-2b: хранилище образца старой схемы, мигрированное по-настоящему
+/// (открытие на запись), оставляет копию `<файл>.v4.bak`; «Очистить
+/// сохранённый анализ» (`samples::remove`) убирает и файл, и эту копию —
+/// имя копии берётся из миграции, не из догадки.
+#[test]
+fn removing_a_migrated_sample_store_removes_its_real_backup() {
+    let dir = tmp("store-dir");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = dir.join("s.dmp");
+    std::fs::write(&img, b"MDMP\0\0").unwrap();
+    let store = vect_project::samples::store_path(&dir, &[7u8; 32]);
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    write_v4(&store, &img);
+
+    let project = Project::open(&store).unwrap();
+    let backup = project.migration().expect("migrated").backup.clone();
+    project.check_sample(&[7u8; 32]).unwrap();
+    assert_eq!(
+        project.sample_knowledge().unwrap().names.get(&0x10).map(String::as_str),
+        Some("kept_name")
+    );
+    drop(project);
+    assert_eq!(backup, vect_project::backup_path(&store, 4));
+    assert!(backup.is_file(), "the migration left its copy");
+
+    assert!(vect_project::samples::remove(&store).unwrap());
+    assert!(!store.exists() && !backup.exists(), "the store and its migration copy are gone");
+    let _ = std::fs::remove_dir_all(&dir);
+}

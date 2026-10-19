@@ -220,7 +220,7 @@ fn a_hub_delete_of_one_open_project_leaves_the_other() {
     let (mut app, a1, b1) = two_projects(&a, &b);
     app.dirty_tabs.extend([a1, b1]);
     app.project_open = true;
-    let op = ProjectFileOp::Delete { path: b.clone(), unreadable_ok: false };
+    let op = ProjectFileOp::Delete { path: b.clone(), unreadable_ok: false, samples_dir: None };
     app.project_modal.exec_for_test(vec![project_hub::Action::File(op.clone())]);
     app.drive_hub();
     assert_eq!(app.view.project_slot(&b), None, "B is closed before its file goes");

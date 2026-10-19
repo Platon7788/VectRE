@@ -26,6 +26,11 @@ pub(crate) fn show_confirm(
                     t(Key::HubConfirmDelete).replace("{name}", &model::project_label(&d.project)),
                 );
                 lines.push(deleted_samples_line(locale, d.samples.as_deref()));
+                if let Some(line) =
+                    deleted_knowledge_line(locale, d.samples.as_deref(), state.stores_known)
+                {
+                    lines.push(line);
+                }
             }
             // Перенос в другой проект аннотации не теряет (RV-D 14).
             let annotated =
@@ -112,6 +117,25 @@ pub(super) fn deleted_samples_line(locale: Locale, samples: Option<&[SampleMeta]
                 .replace("{count}", &locale.samples_count(samples.len()))
                 .replace("{names}", &names.join(", "))
         }
+    }
+}
+
+/// SCR-2b: что станет со знаниями семплов удаляемого проекта — при
+/// известном каталоге хранилищ они переходят в сохранённый анализ (писатель
+/// делает это перед удалением), иначе теряются. Семплов нет или список не
+/// прочитан — строки нет (переносить нечего / неизвестно что).
+pub(super) fn deleted_knowledge_line(
+    locale: Locale,
+    samples: Option<&[SampleMeta]>,
+    stores_known: bool,
+) -> Option<String> {
+    match samples {
+        None | Some([]) => None,
+        Some(_) => Some(
+            locale
+                .t(if stores_known { Key::HubConfirmDeleteKept } else { Key::HubConfirmDeleteLost })
+                .to_owned(),
+        ),
     }
 }
 
