@@ -120,7 +120,7 @@ impl App {
                     Key::KnowledgeExported
                 };
                 let text =
-                    counts(loc.t(key)).replace("{project}", &project_hub::project_label(&project));
+                    counts(loc.t(key)).replace("{project}", &project_hub::project_label(project));
                 self.toasts.push_info(text);
             }
             KnowledgeOp::Clear { store } => {
