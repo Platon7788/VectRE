@@ -411,6 +411,16 @@ impl Workspace {
         headless::set_cache_root(root);
     }
 
+    /// CAS-1: корень кэша анализа отдельного сервера и «мало места» (на
+    /// томе меньше 2 ГБ — запись не идёт); `None` — кэша нет или GUI-хост.
+    pub fn analysis_cache(&self) -> Option<(PathBuf, bool)> {
+        self.headless()?;
+        let root = headless::cache_root()?;
+        let low = vect_perf::disk_space(root.ancestors().find(|p| p.exists()).unwrap_or(&root))
+            .is_some_and(|d| d.free < vect_cas::space::MIN_FREE);
+        Some((root, low))
+    }
+
     /// SCR-2: каталог хранилищ образцов этого хоста — у отдельного сервера
     /// заданный [`Self::set_sample_store`], у GUI-хоста — опубликованный GUI.
     pub fn sample_store_dir(&self) -> Option<PathBuf> {

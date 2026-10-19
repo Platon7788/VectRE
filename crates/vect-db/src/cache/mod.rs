@@ -321,6 +321,13 @@ pub(crate) fn serve<P: Product>(
     cas.computed[P::INDEX].fetch_add(1, Ordering::Relaxed);
     if let Some(bytes) = P::encode(&v) {
         store.put(P::TAG, P::VERSION, key, &bytes, t.elapsed());
+        // Продукт образа — секунды работы: в сегмент сразу (хост, убитый
+        // без закрытия образа, его не теряет).
+        if P::IMAGE
+            && let Err(e) = store.flush()
+        {
+            tracing::warn!(target: "vect_cas", %e, "cache flush failed");
+        }
     }
     v
 }

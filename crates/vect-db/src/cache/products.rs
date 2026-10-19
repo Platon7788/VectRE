@@ -39,6 +39,9 @@ pub(crate) trait Product {
     const CHECK: Check;
     /// Предел записей в эпохе (последние [`super::DECOMPILES_KEPT`]).
     const KEEP: bool = false;
+    /// Продукт образа (один ключ на образ, дорогой): записать сегмент
+    /// сразу после вычисления, не дожидаясь буфера.
+    const IMAGE: bool = false;
     type Value: PartialEq;
     fn encode(v: &Self::Value) -> Option<Vec<u8>>;
     fn decode(b: &[u8]) -> Option<Self::Value>;
@@ -74,7 +77,7 @@ fn from_postcard<T: DeserializeOwned>(b: &[u8]) -> Option<T> {
 
 /// Продукт, чьё значение хранится как есть (serde).
 macro_rules! plain {
-    ($ty:ident, $index:literal, $name:literal, $tag:literal, $ver:literal, $check:ident, $val:ty) => {
+    ($ty:ident, $index:literal, $name:literal, $tag:literal, $ver:literal, $check:ident, $image:literal, $val:ty) => {
         pub(crate) struct $ty;
         impl Product for $ty {
             const INDEX: usize = $index;
@@ -82,6 +85,7 @@ macro_rules! plain {
             const TAG: Tag = tag($tag);
             const VERSION: u32 = $ver;
             const CHECK: Check = Check::$check;
+            const IMAGE: bool = $image;
             type Value = $val;
             fn encode(v: &Self::Value) -> Option<Vec<u8>> {
                 postcard_of(v)
@@ -93,14 +97,14 @@ macro_rules! plain {
     };
 }
 
-plain!(Functions, 0, "functions", "funcs", 1, Later, Vec<u64>);
-plain!(NoReturn, 2, "noreturn_functions", "noret", 1, Later, Vec<u64>);
-plain!(StackPurge, 3, "stack_purge", "purge", 1, Now, Option<u32>);
-plain!(Local, 5, "local_facts", "local", 1, Now, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 1, Now, CallFacts);
-plain!(Sig, 7, "signature", "sig", 1, Later, Partial<Signature>);
-plain!(Strings, 9, "all_strings", "strings", 1, Later, Vec<FoundString>);
-plain!(Fingerprints, 10, "fingerprints", "fprints", 1, Later, Vec<FunctionFingerprint>);
+plain!(Functions, 0, "functions", "funcs", 1, Later, true, Vec<u64>);
+plain!(NoReturn, 2, "noreturn_functions", "noret", 1, Later, true, Vec<u64>);
+plain!(StackPurge, 3, "stack_purge", "purge", 1, Now, false, Option<u32>);
+plain!(Local, 5, "local_facts", "local", 1, Now, false, LocalFacts);
+plain!(Calls, 6, "call_facts", "calls", 1, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 1, Later, false, Partial<Signature>);
+plain!(Strings, 9, "all_strings", "strings", 1, Later, true, Vec<FoundString>);
+plain!(Fingerprints, 10, "fingerprints", "fprints", 1, Later, true, Vec<FunctionFingerprint>);
 
 /// CFG: блоки и вход ([`Cfg::to_parts`]); производные таблицы — заново.
 pub(crate) struct CfgOf;

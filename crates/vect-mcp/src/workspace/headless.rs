@@ -168,11 +168,14 @@ pub(super) fn set_cache_root(root: Option<PathBuf>) {
     *CACHE_ROOT.write().unwrap_or_else(std::sync::PoisonError::into_inner) = root;
 }
 
+pub(super) fn cache_root() -> Option<PathBuf> {
+    CACHE_ROOT.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
 /// Включить кэш анализа у только что открытой базы: тождество образца — как
 /// ключ его хранилища (`vect_project::hash_file`), до клонов.
 fn enable_cache(db: &mut vect_db::Database, img: vect_db::ImageInput, path: &Path) {
-    let root = CACHE_ROOT.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    let Some(root) = root else { return };
+    let Some(root) = cache_root() else { return };
     let identity = match vect_project::hash_file(path) {
         Ok(id) => id,
         Err(e) => {
