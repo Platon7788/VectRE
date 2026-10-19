@@ -184,3 +184,28 @@ fn forced_self_checks_agree_and_a_forged_value_is_caught() {
         assert!(root.join("repro").read_dir().unwrap().next().is_some());
     });
 }
+
+#[test]
+fn a_patch_after_answers_served_from_the_cache_matches_a_fresh_patched_base() {
+    let Some(path) = sample() else { return };
+    on_stack(move || {
+        let root = scratch("patch-after");
+        {
+            let (db, img) = opened(&path, Some(&root));
+            let _ = product_digests(&db, img, 4);
+            flush_cache(&db);
+        }
+        let (mut db, img) = opened(&path, Some(&root));
+        let served = product_digests(&db, img, 4);
+        assert!(cache_status(&db).products.iter().all(|p| p.computed == 0));
+        let found = crate::queries::functions(&db, img).clone();
+        // `ret` на входе средней функции — меняет её CFG, сигнатуру, C.
+        let at = found[found.len() / 2];
+        patch(&mut db, at, &[0xc3]).unwrap();
+        let after = product_digests(&db, img, 4);
+        let (mut bare, bare_img) = opened(&path, None);
+        patch(&mut bare, at, &[0xc3]).unwrap();
+        assert_eq!(after, product_digests(&bare, bare_img, 4));
+        assert_ne!(after, served, "the patch changed some answer");
+    });
+}
