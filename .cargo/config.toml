@@ -15,3 +15,12 @@
 #   fuzz   — cargo-fuzz цели vect-image (нужны nightly + cargo-fuzz)
 [alias]
 xtask = "run -p xtask --"
+
+# xshm 1.1 (через `prof-shm` → vect-ui) собирает C-ядро xipc из исходников
+# соседнего `xhook/ipc` (CMake + MSVC; сборка — в OUT_DIR под target). Путь —
+# от корня репо, как у path-dep `../remu64`. Своя переменная окружения
+# побеждает (`force` выключен). Build script требует ровно одну из
+# `XIPC_SOURCE_DIR` / `XIPC_SDK_PREFIX`: для готового SDK уберите эту строку
+# локально и задайте `XIPC_SDK_PREFIX`.
+[env]
+XIPC_SOURCE_DIR = { value = "../../VsProjects/xhook/ipc", relative = true }

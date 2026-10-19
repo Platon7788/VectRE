@@ -142,6 +142,9 @@ local scratch and never required to build, test or pass a gate.
 - `../useful-lib` — profiler core (`prof-core`, `prof-alloc`, `prof-shm`;
   panel `egui-prof` lives in `../egui-custom-mods`). Same rules: live
   path-dep, feedback into `VECTRE-FEEDBACK.md`, no edits from VectRE.
+- `../xshm` (через `prof-shm`) с 1.1 собирает C-ядро xipc из
+  `../../VsProjects/xhook/ipc` — `XIPC_SOURCE_DIR` в `.cargo/config.toml`
+  (CMake + MSVC, сборка в OUT_DIR под target на D:). Не редактировать.
 
 ## Диски / Drives
 Владелец, 2026-10-09: **на C: ничего не писать** — он системный и забит до
