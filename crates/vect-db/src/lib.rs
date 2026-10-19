@@ -181,7 +181,7 @@ pub use data_query::{
 pub use decomp_query::{
     CallFacts, FrameFacts, LocalFacts, REFUSALS_SHOWN, abi_of, call_facts, callee_reads,
     caller_sites, cap_cycle, decompile, decompile_with_names, frame, frame_facts, high,
-    local_facts, local_signature, signature, structure, transient_divergence, types,
+    local_facts, local_signature, local_summary, signature, structure, transient_divergence, types,
 };
 pub use diag_groups::{
     DiagCounts, DiagGroup, DiagLevel, diagnostic_counts, diagnostic_level, group_diagnostics,

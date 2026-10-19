@@ -128,6 +128,10 @@ const GATES: &[Step] = &[
     step("out_of_ssa_gate", &["test", "--workspace", "--release", "--test", "out_of_ssa_gate"]),
     step("frame_gate", &["test", "--workspace", "--release", "--test", "frame_gate"]),
     step("signature_gate", &["test", "--workspace", "--release", "--test", "signature_gate"]),
+    // CS-1: утверждения локальной сводки (сохранён / в may_write / снятие SP)
+    // и `preserved` сигнатуры — против исполнения функций корпуса в remu64;
+    // ложное утверждение — провал.
+    step("summary_oracle", &["test", "--workspace", "--release", "--test", "summary_oracle"]),
     // Без MSVC ворота падают: xtask ставит строгий режим (VECTRE_GATES_STRICT).
     step("oracle3_gate", &["test", "--workspace", "--release", "--test", "oracle3_gate"]),
     // Original machine code vs compiled C on permanent synthetic audit witnesses.

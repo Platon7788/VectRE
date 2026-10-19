@@ -100,7 +100,8 @@ macro_rules! plain {
 plain!(Functions, 0, "functions", "funcs", 1, Later, true, Vec<u64>);
 plain!(NoReturn, 2, "noreturn_functions", "noret", 1, Later, true, Vec<u64>);
 plain!(StackPurge, 3, "stack_purge", "purge", 1, Now, false, Option<u32>);
-plain!(Local, 5, "local_facts", "local", 1, Now, false, LocalFacts);
+// CS-1: версия 2 — поле `summary` (локальная сводка).
+plain!(Local, 5, "local_facts", "local", 2, Now, false, LocalFacts);
 plain!(Calls, 6, "call_facts", "calls", 1, Now, false, CallFacts);
 plain!(Sig, 7, "signature", "sig", 1, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы.

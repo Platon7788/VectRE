@@ -4,7 +4,9 @@
 //! межпроцедурного анализа, и что [`super::signature`] берёт за вызываемых
 //! сверх бюджета.
 
-use vect_decomp::signature::{Signature, infer_signature};
+use vect_decomp::signature::{
+    LocalSummary, Signature, infer_signature, local_summary as summarize_local,
+};
 use vect_decomp::{Budget, Partial, Profile};
 
 use super::abi_of;
@@ -33,6 +35,9 @@ pub struct FrameFacts {
 pub struct LocalFacts {
     pub frame: FrameFacts,
     pub signature: Partial<Signature>,
+    /// Локальная сводка (CS-1): входы, `may_write`, сохранённые регистры,
+    /// точки вызова, мелкий отпечаток тела — из той же SSA и кадра.
+    pub summary: Partial<LocalSummary>,
 }
 
 /// [`LocalFacts`] функции `f` — L1: десяток байт и сигнатура вместо кадра
@@ -61,6 +66,20 @@ fn local_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) 
         tails: u32::try_from(fr.value.tails.len()).unwrap_or(u32::MAX),
         sp_balanced: fr.value.balanced,
     };
+    let fingerprint = crate::fingerprint_query::shallow_of(db, img, f).hash;
+    let summary = match &t.ssa {
+        Ok(ssa) => with_frame_done(
+            summarize_local(
+                ssa,
+                &fr.value,
+                &abi,
+                fingerprint,
+                Budget::deterministic(Profile::Default),
+            ),
+            &fr,
+        ),
+        Err(e) => super::ssa_refused(LocalSummary::bottom(fingerprint), entry, &t.low, e),
+    };
     let signature = match &t.ssa {
         Ok(ssa) => with_frame_diagnostics(
             infer_signature(
@@ -76,7 +95,34 @@ fn local_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) 
         ),
         Err(e) => super::ssa_refused(Signature::bottom(&abi), entry, &t.low, e),
     };
-    LocalFacts { frame, signature }
+    LocalFacts { frame, signature, summary }
+}
+
+/// Сводка по кадру с диагностиками — не целиком: смещения слотов и
+/// восстановления опираются на кадр. Причины кадра — к своим, без повторов
+/// одного рода.
+fn with_frame_done(
+    mut p: Partial<LocalSummary>,
+    fr: &Partial<vect_decomp::Frame>,
+) -> Partial<LocalSummary> {
+    if !fr.done {
+        p.done = false;
+        for d in &fr.diagnostics {
+            if !p.diagnostics.iter().any(|x| x.kind == d.kind) {
+                p.diagnostics.push(d.clone());
+            }
+        }
+    }
+    p
+}
+
+/// Локальная сводка функции `f` (CS-1) — из [`local_facts`].
+pub fn local_summary<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> &'db Partial<LocalSummary> {
+    &local_facts(db, img, f).summary
 }
 
 /// [`FrameFacts`] функции `f` — из [`local_facts`].
