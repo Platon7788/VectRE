@@ -256,6 +256,7 @@ fn the_strings_window_belongs_to_its_tab() {
         len: 4,
         kind: vect_db::StringKind::Ascii,
         text: "abcd".into(),
+        by_ref: false,
     };
     app.handle_msg(Msg::Strings { image_id: 1, rows: vec![row(0x10), row(0x20)] });
     let fver = app.view.functions_version(1);
@@ -263,14 +264,31 @@ fn the_strings_window_belongs_to_its_tab() {
         image_id: 1,
         functions_version: fver.wrapping_add(1),
         counts: Some(vec![1, 2]),
+        rows: None,
     });
     assert!(app.view.string_xrefs_of(1).is_none(), "a stale count is dropped");
     app.handle_msg(Msg::StringXrefs {
         image_id: 1,
         functions_version: fver,
         counts: Some(vec![1, 2]),
+        rows: None,
     });
     assert_eq!(app.view.string_xrefs_of(1).map(|(_, c)| c.to_vec()), Some(vec![1, 2]));
+    // STR-2: после анализа строки окна — и найденные ссылкой; счёт — в их
+    // порядке.
+    let by_ref =
+        crate::view::StrRow { addr: 0x18, len: 1, text: "r".into(), by_ref: true, ..row(0) };
+    app.handle_msg(Msg::StringXrefs {
+        image_id: 1,
+        functions_version: fver,
+        counts: Some(vec![1, 3, 2]),
+        rows: Some(vec![row(0x10), by_ref.clone(), row(0x20)]),
+    });
+    assert_eq!(app.view.string_xrefs_of(1).map(|(_, c)| c.to_vec()), Some(vec![1, 3, 2]));
+    match app.view.strings_of(1) {
+        Some(crate::view::LoadState::Ready(rows)) => assert_eq!(rows[1], by_ref),
+        other => panic!("{other:?}"),
+    }
     app.close_sample_tab(1);
     assert!(!app.strings_window_open(1));
     assert!(app.view.strings_of(1).is_none());

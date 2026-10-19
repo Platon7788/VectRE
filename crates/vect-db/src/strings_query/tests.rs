@@ -1,6 +1,7 @@
 //! Сканер строк STR-1: виды, терминатор, выравнивание, правдоподобность,
 //! линейность.
 
+use super::by_ref::{Evidence, decode_at};
 use super::scan::{drop_contained, resolve, scan_8bit, scan_utf16, scan_utf32};
 use super::{FoundString, StringKind, scan_stretch};
 
@@ -247,4 +248,92 @@ fn real_wide_strings_pass_and_table_noise_does_not() {
     ] {
         assert!(wide(noise).is_empty(), "{noise:?}: {:?}", wide(noise));
     }
+}
+
+/// STR-2: письменности вне прежней таблицы (тамильский, эфиопский,
+/// сингальский, кхмерский, грузинский) — те же правила, что у тайского.
+#[test]
+fn scripts_beyond_the_old_table_are_text() {
+    for text in ["தமிழ் உரை", "ሰላም ዓለም", "සිංහල අකුරු", "ភាសាខ្មែរ", "ქართული ენა", "हिन्दी पाठ"]
+    {
+        let mut bytes = vec![0u8, 0];
+        bytes.extend(StringKind::Utf16Le.encode(text));
+        bytes.extend([0, 0]);
+        assert_eq!(all(0x7000, &bytes), [found(0x7002, StringKind::Utf16Le, text)], "{text}");
+    }
+}
+
+fn by_ref(addr: u64, bytes: &[u8], ev: Evidence) -> Option<(StringKind, String)> {
+    decode_at(addr, bytes, false, ev).map(|s| (s.kind, s.text))
+}
+
+const TAKEN: Evidence = Evidence { taken: true, access: 0 };
+
+#[test]
+fn by_reference_a_string_may_be_one_character_or_symbols_only() {
+    assert_eq!(by_ref(0x10, b"r\0\0\0next\0", TAKEN), Some((StringKind::Ascii, "r".into())));
+    assert_eq!(by_ref(0x10, b"\n\0next\0", TAKEN), Some((StringKind::Ascii, "\n".into())));
+    assert_eq!(by_ref(0x10, b", \0next\0", TAKEN), Some((StringKind::Ascii, ", ".into())));
+    // Счётчик `0x30` с нулями — не литерал: за ним не следующий литерал
+    // (`UNICODE_STRING` и прочие поля рядом со слотом указателя отсекает
+    // `referenced_compute`).
+    assert_eq!(by_ref(0x10, b"0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", TAKEN), None);
+    // Без терминатора — не строка и по ссылке.
+    assert_eq!(by_ref(0x10, b"point", TAKEN), None);
+    // Только обращение к памяти: от четырёх знаков, как у скана.
+    let read = Evidence { taken: false, access: 16 };
+    assert_eq!(by_ref(0x10, b"abc\0", read), None);
+    assert_eq!(by_ref(0x10, b"abcd\0", read), Some((StringKind::Ascii, "abcd".into())));
+}
+
+#[test]
+fn a_short_string_read_wider_than_itself_is_a_number() {
+    // `mov eax, dword [x]` у `"A\0\0\0"` — число 0x41.
+    let both = Evidence { taken: true, access: 4 };
+    assert_eq!(by_ref(0x10, b"A\0\0\0", both), None);
+    // `"abc\0"` целиком читает `mov eax, dword` (встроенный memcpy) — строка.
+    assert_eq!(by_ref(0x10, b"abc\0next\0", both), Some((StringKind::Ascii, "abc".into())));
+}
+
+#[test]
+fn by_reference_bare_east_asian_text_is_a_string() {
+    for text in ["中文字符串测试", "한국어문자열"] {
+        let mut bytes = StringKind::Utf16Le.encode(text);
+        bytes.extend([0, 0]);
+        // Скан такое не берёт (ни каны, ни пробела) ...
+        assert!(all(0x20, &bytes).is_empty(), "{text}");
+        // ... а по ссылке — да.
+        assert_eq!(by_ref(0x20, &bytes, TAKEN), Some((StringKind::Utf16Le, text.into())), "{text}");
+    }
+    // Узкий набор байт — шум и по ссылке.
+    let mut noise = StringKind::Utf16Le.encode("袈袈躈辇");
+    noise.extend([0, 0]);
+    assert_eq!(by_ref(0x20, &noise, TAKEN), None);
+}
+
+#[test]
+fn by_reference_utf16be_may_be_non_latin() {
+    let text = "Кириллица BE";
+    let mut bytes = StringKind::Utf16Be.encode(text);
+    bytes.extend([0, 0]);
+    assert_eq!(by_ref(0x30, &bytes, TAKEN), Some((StringKind::Utf16Be, text.into())));
+    // LE главнее, если читается.
+    let mut le = StringKind::Utf16Le.encode("Кириллица LE");
+    le.extend([0, 0]);
+    assert_eq!(by_ref(0x30, &le, TAKEN), Some((StringKind::Utf16Le, "Кириллица LE".into())));
+}
+
+#[test]
+fn by_reference_narrow_and_wide_readings_of_the_same_bytes() {
+    // `L"ab"`: узкое толкование — один знак, широкое — два.
+    assert_eq!(by_ref(0x40, b"a\0b\0\0\0next\0", TAKEN), Some((StringKind::Utf16Le, "ab".into())));
+    // `"ab"`: узкое — два знака, главнее.
+    assert_eq!(by_ref(0x40, b"ab\0\0next\0", TAKEN), Some((StringKind::Ascii, "ab".into())));
+    // `U"ab"` по адресу, кратному 4.
+    assert_eq!(
+        by_ref(0x40, b"a\0\0\0b\0\0\0\0\0\0\0next\0", TAKEN),
+        Some((StringKind::Utf32Le, "ab".into()))
+    );
+    // Нечётный адрес — только узкое.
+    assert_eq!(by_ref(0x41, b"a\0b\0\0\0next\0", TAKEN), Some((StringKind::Ascii, "a".into())));
 }

@@ -11,15 +11,22 @@ use serde::{Deserialize, Serialize};
 pub struct StringsArgs {
     /// Идентификатор образа из `open`.
     pub image: String,
-    /// Минимальная длина строки в символах (по умолчанию 5; меньше 4 не бывает).
+    /// Минимальная длина строки в символах (по умолчанию 5; у скана меньше 4
+    /// не бывает, по ссылке — от 1).
     #[serde(default)]
     pub min_len: Option<usize>,
-    /// Виды: `ascii`, `utf16`; по умолчанию все.
+    /// Виды: `ascii`, `utf8`, `utf16`, `utf16be`, `utf32`; по умолчанию все.
     #[serde(default)]
     pub kinds: Option<Vec<String>>,
-    /// Кодировки: `ascii`, `utf-16le`; по умолчанию все.
+    /// Кодировки: `ascii`, `utf-8`, `utf-16le`, `utf-16be`, `utf-32le`; по
+    /// умолчанию все.
     #[serde(default)]
     pub encodings: Option<Vec<String>>,
+    /// STR-2: чем найдены — `scan` (скан вне кода: сразу, без поиска функций)
+    /// и `reference` (по ссылке кода или слота: короткие, в коде, иероглифы
+    /// без каны; нужен поиск функций образа); по умолчанию оба.
+    #[serde(default)]
+    pub sources: Option<Vec<String>>,
     /// Регулярное выражение по тексту (синтаксис крейта `regex`).
     #[serde(default)]
     pub regex: Option<String>,
@@ -53,13 +60,15 @@ pub struct StringsArgs {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct StringOut {
     pub addr: u64,
-    /// `ascii` или `utf16` (вид; STR-1/2 добавят `utf8`, `ansi`, …).
+    /// Вид: `ascii`, `utf8`, `utf16` (LE), `utf16be`, `utf32`.
     pub kind: String,
     pub text: String,
     /// Секция (у дампа — модуль региона); пусто — вне секций.
     pub section: String,
-    /// Кодировка явно: `ascii`, `utf-16le`.
+    /// Кодировка явно: `ascii`, `utf-8`, `utf-16le`, `utf-16be`, `utf-32le`.
     pub encoding: String,
+    /// STR-2: `scan` или `reference` (см. `sources`).
+    pub found_by: String,
     /// Кодовая страница ANSI (STR-2); у этих кодировок поля нет.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codepage: Option<u32>,

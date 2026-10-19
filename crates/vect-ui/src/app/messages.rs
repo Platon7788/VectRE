@@ -292,6 +292,9 @@ impl App {
                     doc.clear_chunks();
                 }
                 self.doc_requested.retain(|(img, _)| *img != image_id);
+                // STR-2: имена `Ctrl+G` — и строк по ссылке (их видит только
+                // анализ).
+                self.send_job(Job::DataNames { image_id });
                 if let Some(offer) = self.sample_offer.as_mut()
                     && offer.image_id == image_id
                 {
@@ -428,13 +431,13 @@ impl App {
             Msg::StringsFailed { image_id, err } => {
                 self.view.set_strings_failed(image_id, err);
             }
-            Msg::StringXrefs { image_id, functions_version, counts } => {
+            Msg::StringXrefs { image_id, functions_version, counts, rows } => {
                 if let Some(counts) = counts {
                     self.string_xrefs_requested.remove(&(image_id, functions_version));
                     // Счёт прежней версии функций устарел: следующий кадр
                     // окна попросит новый.
                     if functions_version == self.view.functions_version(image_id) {
-                        self.view.set_string_xrefs(image_id, functions_version, counts);
+                        self.view.set_string_xrefs(image_id, functions_version, counts, rows);
                     }
                 }
             }

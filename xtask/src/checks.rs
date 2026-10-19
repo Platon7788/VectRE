@@ -386,6 +386,21 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // STR-2: строки скана и по ссылке по видам на System32 и целях —
+    // текст каждой в `target/strings-measure/<тег>` (сравнение прогонов).
+    step(
+        "strings",
+        &[
+            "test",
+            "--workspace",
+            "--release",
+            "--test",
+            "strings_measure",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // F21: карта данных модуля (rdex K3) на большом дампе владельца — время
     // и пик на модуль, строки диагностики по кодам (`PE0262`).
     step(

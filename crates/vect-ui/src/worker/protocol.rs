@@ -684,6 +684,10 @@ pub enum Msg {
         image_id: u64,
         functions_version: u64,
         counts: Option<Vec<u32>>,
+        /// STR-2: строки окна после анализа (`vect_db::strings_with_refs`:
+        /// и найденные ссылкой) — `counts` в их порядке; `None` вместе с
+        /// `counts`.
+        rows: Option<Vec<crate::view::StrRow>>,
     },
     /// Ответ на [`Job::DataNames`] (образ не открыт или паника — пусто).
     DataNames {

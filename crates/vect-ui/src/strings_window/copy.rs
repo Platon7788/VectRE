@@ -203,7 +203,7 @@ mod tests {
 
     fn row(addr: u64, kind: StringKind, text: &str) -> StrRow {
         let len = kind.encode(text).len() as u64;
-        StrRow { addr, segment: ".rdata".into(), len, kind, text: text.into() }
+        StrRow { addr, segment: ".rdata".into(), len, kind, text: text.into(), by_ref: false }
     }
 
     fn sample() -> Vec<StrRow> {
@@ -261,8 +261,8 @@ mod tests {
         assert!(t2.set_column_hidden(crate::strings_window::COL_SEG, true));
         let row = copied(CopyAs::Row, &rows, &t2).text;
         let lines: Vec<&str> = row.lines().collect();
-        assert_eq!(lines[0], "ADDR\tKIND\tLEN\tTEXT\tXREF");
-        assert_eq!(lines[1], "00001000\tASCII\tE\tHello \"World\"\\\t");
+        assert_eq!(lines[0], "ADDR\tKIND\tLEN\tTEXT\tXREF\tFound by");
+        assert_eq!(lines[1], "00001000\tASCII\tE\tHello \"World\"\\\t\tscan");
     }
 
     #[test]

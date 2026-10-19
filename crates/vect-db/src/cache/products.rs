@@ -103,8 +103,10 @@ plain!(StackPurge, 3, "stack_purge", "purge", 1, Now, false, Option<u32>);
 plain!(Local, 5, "local_facts", "local", 1, Now, false, LocalFacts);
 plain!(Calls, 6, "call_facts", "calls", 1, Now, false, CallFacts);
 plain!(Sig, 7, "signature", "sig", 1, Later, false, Partial<Signature>);
-plain!(Strings, 9, "all_strings", "strings", 1, Later, true, Vec<FoundString>);
+// STR-2: версия 2 — письменности вне прежней таблицы.
+plain!(Strings, 9, "all_strings", "strings", 2, Later, true, Vec<FoundString>);
 plain!(Fingerprints, 10, "fingerprints", "fprints", 1, Later, true, Vec<FunctionFingerprint>);
+plain!(RefStrings, 11, "referenced_strings", "refstr", 1, Later, true, Vec<FoundString>);
 
 /// CFG: блоки и вход ([`Cfg::to_parts`]); производные таблицы — заново.
 pub(crate) struct CfgOf;
@@ -165,7 +167,7 @@ impl Product for Decompile {
 }
 
 /// Все продукты — по индексу.
-pub const PRODUCTS: [ProductInfo; 11] = [
+pub const PRODUCTS: [ProductInfo; 12] = [
     info::<Functions>(),
     info::<CfgOf>(),
     info::<NoReturn>(),
@@ -177,6 +179,7 @@ pub const PRODUCTS: [ProductInfo; 11] = [
     info::<Decompile>(),
     info::<Strings>(),
     info::<Fingerprints>(),
+    info::<RefStrings>(),
 ];
 
 const fn info<P: Product>() -> ProductInfo {
@@ -188,7 +191,7 @@ const _: () = {
     assert!(Functions::INDEX == 0 && CfgOf::INDEX == 1 && NoReturn::INDEX == 2);
     assert!(StackPurge::INDEX == 3 && CallPurges::INDEX == 4 && Local::INDEX == 5);
     assert!(Calls::INDEX == 6 && Sig::INDEX == 7 && Decompile::INDEX == 8);
-    assert!(Strings::INDEX == 9 && Fingerprints::INDEX == 10);
+    assert!(Strings::INDEX == 9 && Fingerprints::INDEX == 10 && RefStrings::INDEX == 11);
 };
 
 /// Предел записей продуктов с LRU (`vect_cas::Limits::keep`).

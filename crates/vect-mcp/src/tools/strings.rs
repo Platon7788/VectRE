@@ -85,6 +85,10 @@ struct Filters {
     section: Option<String>,
     has_xrefs: Option<bool>,
     with_xrefs: bool,
+    /// STR-2: строки по ссылке (`sources` с `reference`).
+    by_ref: bool,
+    /// Строки скана (`sources` со `scan`).
+    scan: bool,
 }
 
 impl Filters {
@@ -115,15 +119,22 @@ impl Filters {
                 "confidence_min {c:?}: expected `detected` or `inferred`"
             )));
         }
+        let sources = words(&a.sources, &["scan", "reference"], "source")?;
         Ok(Self {
             min_len: a.min_len.unwrap_or(DEFAULT_MIN_LEN),
-            kinds: words(&a.kinds, &["ascii", "utf16"], "kind")?,
-            encodings: words(&a.encodings, &["ascii", "utf-16le"], "encoding")?,
+            kinds: words(&a.kinds, &["ascii", "utf8", "utf16", "utf16be", "utf32"], "kind")?,
+            encodings: words(
+                &a.encodings,
+                &["ascii", "utf-8", "utf-16le", "utf-16be", "utf-32le"],
+                "encoding",
+            )?,
             regex,
             contains: a.contains.as_ref().map(|c| c.to_lowercase()),
             section: a.section.as_ref().map(|s| s.to_lowercase()),
             has_xrefs: a.has_xrefs,
             with_xrefs: a.with_xrefs.unwrap_or(false) || a.has_xrefs.is_some(),
+            by_ref: sources.as_ref().is_none_or(|s| s.iter().any(|w| w == "reference")),
+            scan: sources.as_ref().is_none_or(|s| s.iter().any(|w| w == "scan")),
         })
     }
 
@@ -144,6 +155,7 @@ impl Filters {
         add("has_xrefs", a.has_xrefs.map(|b| b.to_string()));
         add("with_xrefs", a.with_xrefs.map(|b| b.to_string()));
         add("confidence_min", a.confidence_min.clone());
+        add("sources", a.sources.as_ref().map(|k| k.join(",")));
         key
     }
 
@@ -166,6 +178,7 @@ fn section_of(image: &vect_image::Image, addr: u64) -> String {
 fn string_out(
     image: &vect_image::Image,
     s: &vect_db::FoundString,
+    by_ref: bool,
     xrefs: Option<usize>,
 ) -> StringOut {
     let chars = s.text.chars().count();
@@ -180,6 +193,7 @@ fn string_out(
         text: s.text.clone(),
         section: section_of(image, s.addr),
         encoding: encoding_word(s.kind).to_owned(),
+        found_by: if by_ref { "reference" } else { "scan" }.to_owned(),
         codepage: None,
         encoding_confidence: "detected".to_owned(),
         len_bytes,
@@ -260,7 +274,7 @@ impl VectServer {
 impl VectServer {
     #[tool(
         name = "strings",
-        description = "Строки образа по адресу, страницами: вид и кодировка явно, уверенность, длины, терминатор, секция; фильтры `kinds`, `encodings`, `regex`, `contains`, `min_len` (по умолчанию 5), `section`, `has_xrefs`; `with_xrefs` — число ссылок кода. Виды (`kind` / `encoding`): `ascii`, `utf8` / `utf-8`, `utf16` / `utf-16le`, `utf16be` / `utf-16be`, `utf32` / `utf-32le` (STR-1); скан — только строки с терминатором и выравниванием вида, только неисполняемые секции; ANSI с кодовой страницей, строки в коде и без терминатора — по ссылке, STR-2.",
+        description = "Строки образа по адресу, страницами: вид и кодировка явно, длины, терминатор, секция, `found_by`; фильтры `kinds`, `encodings`, `regex`, `contains`, `min_len` (по умолчанию 5), `section`, `has_xrefs`, `sources` (`scan` — скан вне кода, сразу; `reference` — по ссылке кода или слота: короткие, в коде, иероглифы без каны, нужен поиск функций; по умолчанию оба); `with_xrefs` — число ссылок кода. Виды / кодировки: `ascii`, `utf8` / `utf-8`, `utf16` / `utf-16le`, `utf16be` / `utf-16be`, `utf32` / `utf-32le`.",
         output_schema = schema_for_type::<StringsOut>()
     )]
     async fn strings(
@@ -284,10 +298,18 @@ impl VectServer {
                 let count = |addr: u64| found_refs.as_ref().map(|r| r.to(addr).len());
                 // Сначала отбор ссылок, потом копии страницы: список строк
                 // образа (сотни тысяч у дампа) на страницу не копируется.
-                let all: Vec<&vect_db::FoundString> = vect_db::strings(db, img)
-                    .iter()
-                    .filter(|s| filters.fits(s, &section_of(image, s.addr)))
-                    .filter(|s| {
+                // STR-2: с `reference` — строки окна после анализа (нужен
+                // поиск функций); только `scan` — сразу.
+                let list: Vec<(&vect_db::FoundString, bool)> = if filters.by_ref {
+                    vect_db::strings_with_refs(db, img).iter().map(|(s, r)| (s, *r)).collect()
+                } else {
+                    vect_db::strings(db, img).iter().map(|s| (s, false)).collect()
+                };
+                let all: Vec<(&vect_db::FoundString, bool)> = list
+                    .into_iter()
+                    .filter(|&(_, r)| if r { filters.by_ref } else { filters.scan })
+                    .filter(|(s, _)| filters.fits(s, &section_of(image, s.addr)))
+                    .filter(|(s, _)| {
                         filters
                             .has_xrefs
                             .is_none_or(|want| (count(s.addr).unwrap_or(0) > 0) == want)
@@ -295,8 +317,10 @@ impl VectServer {
                     .collect();
                 let scope = scope_of("strings", versioned.id(), &key);
                 cursor::page(&all, cursor.as_deref(), &scope, limit, version).map(|(page, next)| {
-                    let items: Vec<StringOut> =
-                        page.into_iter().map(|s| string_out(image, s, count(s.addr))).collect();
+                    let items: Vec<StringOut> = page
+                        .into_iter()
+                        .map(|(s, r)| string_out(image, s, r, count(s.addr)))
+                        .collect();
                     (items, all.len(), next)
                 })
             })
@@ -329,9 +353,10 @@ impl VectServer {
         let out = slot
             .with_db(ctx.ct, move |db, img| {
                 let (found, _) = listed(db, img, &p);
-                let strings = vect_db::strings(db, img);
-                let i = strings.partition_point(|s| s.addr < addr);
-                let string = strings.get(i).filter(|s| s.addr == addr).map(|s| s.text.clone());
+                let strings = vect_db::strings_with_refs(db, img);
+                let i = strings.partition_point(|(s, _)| s.addr < addr);
+                let string =
+                    strings.get(i).filter(|(s, _)| s.addr == addr).map(|(s, _)| s.text.clone());
                 let refs = vect_db::data_refs(db, img)
                     .to(addr)
                     .iter()

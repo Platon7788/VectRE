@@ -154,6 +154,9 @@ pub struct StrRow {
     pub len: u64,
     pub kind: vect_db::StringKind,
     pub text: String,
+    /// STR-2: найдена ссылкой кода или слота (короткая, в коде, иероглифы
+    /// без каны), а не сканом вне кода.
+    pub by_ref: bool,
 }
 
 /// Кодовый xref текущей функции: имя + RVA. Данных (dw в .rdata) нет.

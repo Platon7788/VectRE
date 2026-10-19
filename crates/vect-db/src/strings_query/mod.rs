@@ -2,16 +2,24 @@
 //!
 //! Скан ([`scan`]) идёт только по **неисполняемым** секциям: x86-опкоды
 //! печатны слишком часто, и «строки» кода были главным мусором окна строк
-//! (F17, §6.1). Строки в коде и без терминатора найдёт ссылка из кода
-//! (STR-2). Секция читается отрезками байт, которые образ держит
+//! (F17, §6.1). Секция читается отрезками байт, которые образ держит
 //! ([`vect_image::Image::stretches`]): в заполнении нулями строк нет, а
 //! терминатор строки может лежать в нулях за концом отрезка.
+//!
+//! Строки в коде, короткие, иероглифы без каны и BE не латиницей находит
+//! ссылка (STR-2, [`referenced_strings`]): запрос ниже `data_refs`, ему
+//! нужна discovery — окно строк, MCP `strings` без ссылок и первый экран
+//! листинга его не ждут. Скан и ссылки вместе — [`listing_strings`] (для
+//! тех, кто и так ждёт функций: листинг проанализированного образа, поиск,
+//! `Ctrl+G`).
 
+mod by_ref;
+mod plausible;
 mod scan;
 #[cfg(test)]
 mod tests;
 
-pub use scan::MIN_LEN;
+pub use plausible::MIN_LEN;
 
 use crate::{Db, ImageInput};
 
@@ -112,6 +120,80 @@ pub(crate) fn all_strings_compute(db: &dyn Db, img: ImageInput) -> Vec<FoundStri
     }
     scan::resolve(&mut out);
     out
+}
+
+/// Строки по ссылкам кода и слотов-указателей, которых скан не нашёл
+/// ([`all_strings`]), по возрастанию адреса (правила — модуль `by_ref`).
+#[salsa::tracked(returns(ref))]
+pub fn referenced_strings(db: &dyn Db, img: ImageInput) -> Vec<FoundString> {
+    crate::cache::serve::<crate::cache::products::RefStrings>(db, img, 0, || {
+        by_ref::referenced_compute(db, img)
+    })
+}
+
+/// Тело [`referenced_strings`] — без кэша (CAS-1).
+pub(crate) fn referenced_compute(db: &dyn Db, img: ImageInput) -> Vec<FoundString> {
+    by_ref::referenced_compute(db, img)
+}
+
+/// Порядок слияния скана и строк по ссылке: `(по ссылке ли, индекс)` по
+/// адресу; строки скана, которые вытеснил хвост по ссылке (голова — данные
+/// перед литералом, на неё не ссылается никто), выпадают. Один порядок у
+/// [`listing_strings`] и `listing_string_labels`.
+pub(crate) fn listing_order(scan: &[FoundString], by_ref: &[FoundString]) -> Vec<(bool, usize)> {
+    let gone = by_ref::superseded(scan, by_ref);
+    let mut out = Vec::with_capacity(scan.len() + by_ref.len());
+    let (mut i, mut j) = (0, 0);
+    while i < scan.len() || j < by_ref.len() {
+        if j < by_ref.len() && scan.get(i).is_none_or(|s| by_ref[j].addr < s.addr) {
+            out.push((true, j));
+            j += 1;
+        } else {
+            if !gone[i] {
+                out.push((false, i));
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Скан ([`all_strings`]) и строки по ссылке ([`referenced_strings`]) одним
+/// списком по адресу — строки листинга проанализированного образа, поиска
+/// и имён `Ctrl+G` ([`listing_order`]). Строки не пересекаются.
+#[salsa::tracked(returns(ref))]
+pub fn listing_strings(db: &dyn Db, img: ImageInput) -> Vec<FoundString> {
+    let scan = all_strings(db, img);
+    let by_ref = referenced_strings(db, img);
+    listing_order(scan, by_ref)
+        .into_iter()
+        .map(|(r, i)| if r { by_ref[i].clone() } else { scan[i].clone() })
+        .collect()
+}
+
+/// Строки окна «Строки» и MCP `strings` после анализа: скан вне кода
+/// ([`strings`]), строки по ссылке ([`referenced_strings`]) и строки скана в
+/// исполняемых секциях, на начало которых ссылаются (`.ncg0` `Engine.dll`,
+/// `/MERGE:.rdata=.text`), — по адресу. Второе значение — у каждой строки,
+/// найдена ли она ссылкой (не сканом вне кода).
+#[salsa::tracked(returns(ref))]
+pub fn strings_with_refs(db: &dyn Db, img: ImageInput) -> Vec<(FoundString, bool)> {
+    let image = img.parsed(db);
+    let code_refs = crate::data_refs(db, img);
+    let ptr_refs = crate::data_pointer_refs(db, img);
+    let referenced = |a: u64| code_refs.is_target(a) || ptr_refs.is_target(a);
+    listing_strings(db, img)
+        .iter()
+        .filter_map(|s| {
+            let scan = all_strings(db, img).binary_search_by_key(&s.addr, |x| x.addr).is_ok();
+            let exec = image.is_executable(s.addr);
+            match (scan, exec) {
+                (true, false) => Some((s.clone(), false)),
+                (true, true) => referenced(s.addr).then(|| (s.clone(), true)),
+                (false, _) => Some((s.clone(), true)),
+            }
+        })
+        .collect()
 }
 
 /// Все проходы скана по одному отрезку. `zero_after` — за отрезком нули

@@ -105,6 +105,14 @@ impl App {
         matches!(self.view.strings_of(image_id), Some(crate::view::LoadState::Ready(_)))
     }
 
+    /// STR-2: у окна строк — строки после анализа (и найденные ссылкой) со
+    /// счётом ссылок.
+    pub(crate) fn shots_strings_with_refs(&self, image_id: u64) -> bool {
+        self.view.string_xrefs_of(image_id).is_some()
+            && matches!(self.view.strings_of(image_id),
+                Some(crate::view::LoadState::Ready(rows)) if rows.iter().any(|r| r.by_ref))
+    }
+
     /// Воркер ответил группами диагностик вкладки.
     pub(crate) fn shots_diagnostics_ready(&self, image_id: u64) -> bool {
         self.harness_diagnostics(image_id).is_some_and(|p| p.groups.is_some())

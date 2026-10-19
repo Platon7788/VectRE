@@ -1,6 +1,8 @@
 # Эталон строк literals.c (STR-1, «истина 2»): символ массива, вид, текст.
 # Текст — escape-запись Rust (`\t`, `\r`, `\n`, `\\`, `\u{...}`); вид — имя
-# `vect_db::StringKind`. `none` — в массиве не должно быть ни одной строки.
+# `vect_db::StringKind`, с `ref:` — строка находится только ссылкой (STR-2:
+# в окне после анализа, `found_by = reference`). `none` — в массиве не должно
+# быть ни одной строки.
 s_ascii	Ascii	plain ascii string
 s_ascii_ctl	Ascii	%s\tcolumn\r\nnext line\n
 s_utf8_cyr	Utf8	Привет, мир
@@ -17,4 +19,11 @@ s_u32_ascii	Utf32Le	utf32 ascii
 s_u32_mixed	Utf32Le	utf32 кириллица 😀
 s_be_ascii	Utf16Be	Big endian
 s_not_table	none
-s_not_short	none
+s_not_short	ref:Ascii	abc
+s_w_tamil	Utf16Le	தமிழ் உரை
+s_w_hindi	Utf16Le	हिन्दी पाठ
+s_short_r	ref:Ascii	r
+s_w_zh_bare	ref:Utf16Le	中文字符串测试
+s_w_ko_bare	ref:Utf16Le	한국어문자열
+s_be_cyr	ref:Utf16Be	Кириллица
+s_in_code	ref:Ascii	string in the code section
