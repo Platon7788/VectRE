@@ -1,0 +1,28 @@
+[package]
+name = "vect-cas"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+license.workspace      = true
+publish.workspace      = true
+
+# CAS-1 (дизайн 2026-10-05 §9): кэш производного анализа по содержимому —
+# неизменяемые сегменты в каталоге эпохи образа. Байты, не типы: что лежит в
+# значении, знает `vect-db`. Сегмент общий по формату с будущими `.vsig`
+# (SIG-0) — свой тег продукта, тот же заголовок и индекс.
+[dependencies]
+# Сжатие значений: чистый Rust, уже в графе (zstd — C). Без кадров `frame`
+# и без `twox-hash` 32 у lz4 — блоки со своей длиной.
+lz4_flex  = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+# Суммы значения и индекса: xxh3-64 (порча, не злоумышленник).
+twox-hash = { version = "2.1", default-features = false, features = ["std", "xxhash3_64"] }
+tracing.workspace = true
+# Место на томе (предел кэша и запас 2 ГБ).
+vect-perf = { workspace = true, features = ["measure"] }
+
+[dev-dependencies]
+vect-perf = { workspace = true, features = ["measure"] }
+
+[lints]
+workspace = true

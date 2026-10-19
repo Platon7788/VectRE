@@ -5849,6 +5849,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vect-cas"
+version = "0.1.0"
+dependencies = [
+ "lz4_flex",
+ "tracing",
+ "twox-hash",
+ "vect-perf",
+]
+
+[[package]]
 name = "vect-cli"
 version = "0.1.0"
 dependencies = [

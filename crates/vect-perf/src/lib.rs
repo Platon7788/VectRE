@@ -55,6 +55,20 @@ pub use report::{
 /// Цель `tracing` машинной строки.
 pub const TRACING_TARGET: &str = "vect_perf";
 
+/// Место на томе: свободное для текущего пользователя и размер тома.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSpace {
+    pub free: u64,
+    pub total: u64,
+}
+
+/// Место на томе пути `path` (CAS-1: предел и запас кэша анализа). Без
+/// фичи `measure` и вне Windows — `None`.
+#[must_use]
+pub fn disk_space(path: &Path) -> Option<DiskSpace> {
+    sys::disk_space(path).map(|(free, total)| DiskSpace { free, total })
+}
+
 /// Сколько последних отчётов держит [`recent`].
 pub const RECENT_CAPACITY: usize = 64;
 
