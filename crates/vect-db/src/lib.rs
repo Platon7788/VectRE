@@ -157,7 +157,7 @@ mod working_set;
 
 pub use cache::{
     ANALYZER_BUILD, Cache, CacheState, CacheStatus, CasState, CheckReport, PRODUCTS, ProductStats,
-    cache_status, enable_cache, flush_cache, open_cache, run_deferred_checks,
+    cache_status, default_cache_cap, enable_cache, flush_cache, open_cache, run_deferred_checks,
 };
 pub use call_budget::{
     CALLERS_MAX, CLOSURE_MAX, DEPTH_BAND, SCC_MAX, SSA_OPS_MAX, SccMap, SccOf, call_sccs,

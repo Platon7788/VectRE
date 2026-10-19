@@ -218,6 +218,7 @@ fn fixture(threads: usize, name: &str, epoch: u64) -> Option<Fixture> {
             overlay: BTreeMap::new(),
             project: None,
             sha: None,
+            identity: None,
         },
     );
     let deadline = Instant::now() + HANG;

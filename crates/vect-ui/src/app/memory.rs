@@ -36,6 +36,19 @@ impl App {
         }
     }
 
+    /// CAS-1: где кэш анализа и какой предел — воркеру (вкладки, открытые
+    /// после смены). Корень — как у хранилищ образцов: у окна — всегда, у
+    /// безоконного App и в тестах — только при явном каталоге артефактов.
+    pub(crate) fn sync_cache_config(&self) {
+        let app = &self.settings.application;
+        let explicit = !app.artifacts_dir.trim().is_empty();
+        let window = self.persist_settings && !cfg!(test);
+        let root = (app.analysis_cache && (window || explicit) && !cache_off_by_env())
+            .then(|| self.settings.resolved_cache_dir());
+        let cap = (app.analysis_cache_gib != 0).then(|| u64::from(app.analysis_cache_gib) << 30);
+        crate::worker::cache::configure(crate::worker::cache::Config { root, cap });
+    }
+
     /// Настройка потолка сменилась — сторож (и Job Object) берут новый.
     pub(super) fn sync_memory_ceiling(&self) {
         if let Some(gov) = vect_perf::governor::global() {
@@ -46,6 +59,12 @@ impl App {
             }
         }
     }
+}
+
+/// `VECTRE_CACHE=off` — кэш анализа выключен у всех хостов (сверки с
+/// чужой сборкой rdex через `--config paths`, отладка).
+pub(crate) fn cache_off_by_env() -> bool {
+    std::env::var("VECTRE_CACHE").is_ok_and(|v| v.eq_ignore_ascii_case("off") || v == "0")
 }
 
 impl App {

@@ -118,6 +118,7 @@ pub(super) fn load_functions<F, P, O>(
     overlay: &BTreeMap<u64, String>,
     user_seeds: Arc<[u64]>,
     regions: &BTreeMap<u64, String>,
+    identity: Option<[u8; 32]>,
     opened: Option<Opened>,
     task: AnalysisTask,
     msgs: &Out,
@@ -141,7 +142,7 @@ where
             let size_bit = file_size.map(format_bytes_short).unwrap_or_else(|| "…".to_string());
             report(AnalysisPhase::Reading, Some(0.08), format!("read · {size_bit}"));
             report(AnalysisPhase::Parsing, Some(0.18), format!("PE headers · {size_bit}"));
-            perf.open(path, || open_slot_with(path, pdb, user_seeds, regions))?
+            perf.open(path, || open_slot_with(path, pdb, user_seeds, regions, identity))?
         }
     };
     let parsed = slot.img.parsed(&slot.db);
@@ -236,6 +237,8 @@ where
     // тот же Arc<AtomicBool>: следующий `build_chunk` пойдёт по полному пути.
     // Список UI — база разницы живых seed'ов (модуль `seeds`).
     seeds::finish_discovery(&slot, &found);
+    // CAS-1: список функций — в кэш сразу, не дожидаясь закрытия вкладки.
+    vect_db::flush_cache(&slot.db);
     phase.finish(
         vect_perf::Outcome::Completed,
         vect_perf::Detail::Discovery(vect_perf::DiscoveryStats {

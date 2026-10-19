@@ -84,6 +84,7 @@ fn names_parity_test() {
                 overlay,
                 project: None,
                 sha: None,
+                identity: None,
             });
             let deadline = Instant::now() + Duration::from_secs(600);
             loop {

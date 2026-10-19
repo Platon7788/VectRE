@@ -20,6 +20,9 @@ use crate::{Counters, Lookup, now_nanos};
 pub const COMPACT_OVER: usize = 16;
 /// Буфер записи больше — сброс в сегмент сразу.
 const FLUSH_AT: usize = 8 << 20;
+/// Буфер старше — сброс на следующей записи (процесс, убитый без
+/// закрытия, теряет не больше этого).
+const FLUSH_AFTER: Duration = Duration::from_secs(15);
 /// Чужие сегменты — не чаще.
 const RELOAD_EVERY: Duration = Duration::from_secs(2);
 /// Замок уплотнения старше — брошен упавшим процессом.
@@ -34,6 +37,8 @@ struct Pending {
     values: HashMap<Product, Vec<(u64, Stored)>>,
     cost_ms: HashMap<Product, u64>,
     bytes: usize,
+    /// Первая запись, ещё не сброшенная в сегмент.
+    since: Option<Instant>,
 }
 
 /// Каталог эпохи (см. модуль). Делится между клонами базы одного образа.
@@ -276,7 +281,8 @@ impl EpochStore {
             p.bytes += stored.len();
             p.values.entry(product).or_default().push((key, stored));
             *p.cost_ms.entry(product).or_default() += cost.as_millis() as u64;
-            p.bytes >= FLUSH_AT
+            let since = *p.since.get_or_insert_with(Instant::now);
+            p.bytes >= FLUSH_AT || since.elapsed() >= FLUSH_AFTER
         };
         self.counters.puts.fetch_add(1, Ordering::Relaxed);
         if flush && let Err(e) = self.flush() {

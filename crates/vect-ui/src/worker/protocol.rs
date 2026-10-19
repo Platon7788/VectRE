@@ -64,6 +64,10 @@ pub enum Job {
         /// LOG-1: первые 16 цифр SHA-256 файла (`ImageTab::sha256`) для
         /// отчёта о времени; `None` — не посчитан.
         sha: Option<String>,
+        /// CAS-1: тождество образца (`ImageTab::sha256` — ключ хранилища
+        /// образца) — эпоха кэша анализа; `None` — воркер посчитает сам,
+        /// если кэш включён.
+        identity: Option<[u8; 32]>,
     },
     /// Persist function index into an open `.vectre` (fire-and-forget).
     PersistFunctionIndex {

@@ -43,6 +43,8 @@ const EPOCH_FORMAT: &[u8] = b"vectre-cas-epoch/1\n";
 pub const DECOMPILES_KEPT: usize = 4096;
 
 pub use vect_cas::Cache;
+/// Предел кэша по умолчанию для тома размером `total`: min(10 ГБ, 5 %).
+pub use vect_cas::space::default_cap as default_cache_cap;
 
 /// Кэш под корнем `root` с пределами продуктов VectRE — один на процесс и
 /// корень (вкладки и сессии одного процесса делят счётчики и вытеснение).

@@ -21,6 +21,7 @@ fn closing_an_image_releases_the_workers_slot() {
         overlay: BTreeMap::new(),
         project: None,
         sha: None,
+        identity: None,
     });
     recv_until(&worker, |m| matches!(m, Msg::Functions { .. })).expect("functions");
     assert!(worker.is_open(id), "LoadFunctions keeps the image open for snapshots and chunks");
@@ -172,6 +173,7 @@ fn closing_a_big_tab_mid_open_frees_the_worker_within_the_bound() {
             overlay: BTreeMap::new(),
             project: None,
             sha: None,
+            identity: None,
         },
     );
     std::thread::sleep(full_open / 3);
@@ -226,6 +228,7 @@ fn exiting_mid_open_of_a_big_image_joins_the_pool_within_the_bound() {
             overlay: BTreeMap::new(),
             project: None,
             sha: None,
+            identity: None,
         },
     );
     std::thread::sleep(full_open / 3);
@@ -257,6 +260,7 @@ fn closing_a_tab_during_discovery_ends_the_job_and_a_reopen_is_complete() {
         overlay: BTreeMap::new(),
         project: None,
         sha: None,
+        identity: None,
     };
     let next = |epoch: u64, want: &dyn Fn(&Msg) -> bool| -> Msg {
         let deadline = Instant::now() + REPLY_BOUND;

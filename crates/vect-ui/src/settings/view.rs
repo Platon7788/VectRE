@@ -8,6 +8,7 @@
 //! off. The bar sits at the window's right edge, outside the page margin.
 //! Every section is drawn with [`style`]: one heading, hint and gap look.
 
+mod cache;
 mod connect;
 mod listing;
 mod memory;
@@ -180,6 +181,7 @@ fn show_program_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bo
     changed |= show_names_setting(ui, tokens, settings);
     changed |= listing::show_listing_setting(ui, tokens, settings);
     changed |= memory::show_memory_setting(ui, tokens, settings);
+    changed |= cache::show_cache_setting(ui, tokens, settings);
     changed |= show_log_autosave(ui, tokens, settings);
     changed
 }

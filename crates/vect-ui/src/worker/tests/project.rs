@@ -274,6 +274,7 @@ fn a_cached_function_index_still_opens_the_image_at_the_worker() {
         overlay: [(0x1000, "renamed_since".to_owned())].into(),
         project: Some(project.clone()),
         sha: None,
+        identity: None,
     });
     let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
         panic!("LoadFunctions");
@@ -329,6 +330,7 @@ fn a_cached_function_index_still_opens_the_image_at_the_worker() {
         overlay: BTreeMap::new(),
         project: Some(project.clone()),
         sha: None,
+        identity: None,
     });
     let rows = loop {
         match recv_reply(&worker).expect("functions") {
@@ -375,6 +377,7 @@ fn a_pe_saved_as_bin_is_added_to_a_project_and_opens() {
         overlay: BTreeMap::new(),
         project: Some(project.clone()),
         sha: None,
+        identity: None,
     });
     let Some(Msg::Functions { rows, .. }) = recv_reply(&worker) else { panic!("functions") };
     assert!(!rows.is_empty(), "the .bin opens as the PE it is");

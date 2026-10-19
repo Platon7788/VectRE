@@ -297,6 +297,7 @@ fn heaps_window_measure() {
         overlay: std::collections::BTreeMap::new(),
         project: None,
         sha: None,
+        identity: None,
     });
     let _ = recv(&|m| matches!(m, Msg::Opened { .. }));
     println!("open: {}", ms(t0.elapsed()));

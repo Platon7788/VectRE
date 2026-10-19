@@ -403,6 +403,14 @@ impl Workspace {
         }
     }
 
+    /// CAS-1: корень кэша производного анализа отдельного сервера
+    /// (`vect_perf::locations::cache_dir`, его ставит `vectre-mcp`; тот же,
+    /// что у GUI) — образы, открытые после, берут ответы из кэша и пишут
+    /// туда. `None` (по умолчанию) — без кэша. Один на процесс.
+    pub fn set_analysis_cache(&self, root: Option<PathBuf>) {
+        headless::set_cache_root(root);
+    }
+
     /// SCR-2: каталог хранилищ образцов этого хоста — у отдельного сервера
     /// заданный [`Self::set_sample_store`], у GUI-хоста — опубликованный GUI.
     pub fn sample_store_dir(&self) -> Option<PathBuf> {

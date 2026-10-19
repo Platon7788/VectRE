@@ -11,6 +11,7 @@ mod agent_test;
 mod banner;
 #[cfg(test)]
 mod barrier_test;
+pub(crate) mod cache;
 mod chunk;
 #[cfg(test)]
 mod chunk_probe;

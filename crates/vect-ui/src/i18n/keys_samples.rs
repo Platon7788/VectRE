@@ -70,6 +70,25 @@ macro_rules! sample_keys {
         "«{name}» открыт вкладкой без проекта — закройте её, затем очистите сохранённый анализ",
         "«{name}» is open in a tab without a project — close it, then clear the saved analysis",
     ),
+    /// CAS-1: блок Настроек «Кэш анализа».
+    SettingsCache => ("Кэш анализа", "Analysis cache"),
+    SettingsCacheOn => (
+        "Повторное открытие образца — без пересчёта (кэш производного анализа)",
+        "Reopen a sample without recomputing (derived-analysis cache)",
+    ),
+    SettingsCacheAuto => ("Предел по умолчанию: {gib} ГиБ", "Default limit: {gib} GiB"),
+    SettingsCacheCap => ("Предел размера кэша, ГиБ", "Cache size limit, GiB"),
+    SettingsCacheHint => (
+        "Список функций, CFG, сигнатуры, строки, отпечатки и последние декомпиляции образца лежат в {path}. Ключ — содержимое образца, его семена и области, PDB и сборка VectRE: ответ с кэшем тот же, что без него, а после обновления VectRE кэш строится заново. Меньше 2 ГБ свободно на томе — кэш не пишется; сверх предела уходят давно не открытые образцы. Смена — для вкладок, открытых после неё.",
+        "The function list, CFGs, signatures, strings, fingerprints and the latest decompilations of a sample live in {path}. The key is the sample's contents, its seeds and regions, the PDB and the VectRE build: an answer from the cache is the same as without it, and after a VectRE update the cache is rebuilt. Below 2 GB free on the volume the cache is not written; past the limit, samples not opened for longest go first. A change applies to tabs opened after it.",
+    ),
+    /// CAS-1: строка состояния — кэш образа текущей вкладки не служит.
+    StatusCacheLowSpace => ("кэш анализа не пишется: на томе меньше 2 ГБ", "analysis cache not written: under 2 GB free"),
+    StatusCacheMismatch => (
+        "кэш анализа выключен для образа: самопроверка разошлась ({path})",
+        "analysis cache off for this image: the self-check disagreed ({path})",
+    ),
+    StatusCacheUnavailable => ("кэш анализа недоступен: {err}", "analysis cache unavailable: {err}"),
             $($($more)*)?
         }
     };

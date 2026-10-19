@@ -527,6 +527,25 @@ impl App {
         );
     }
 
+    /// CAS-1: кэш анализа образа `path` не служит — почему (строка
+    /// состояния); служит или выключен в Настройках — ничего.
+    fn cache_note(&self, path: &std::path::Path) -> Option<String> {
+        let status = crate::worker::cache::note(&path.display().to_string())?;
+        let loc = self.locale();
+        match status.state {
+            vect_db::CacheState::Mismatch(repro) => {
+                Some(loc.t(Key::StatusCacheMismatch).replace("{path}", &repro))
+            }
+            vect_db::CacheState::Unavailable(err) => {
+                Some(loc.t(Key::StatusCacheUnavailable).replace("{err}", &err))
+            }
+            vect_db::CacheState::On if status.low_space => {
+                Some(loc.t(Key::StatusCacheLowSpace).to_string())
+            }
+            _ => None,
+        }
+    }
+
     fn status_line(&self) -> String {
         let mut parts = Vec::new();
         match self.view.status() {
@@ -570,6 +589,9 @@ impl App {
         }
         if let Some(img) = self.view.current_image() {
             parts.push(format!("{} {}", self.locale().t(Key::StatusSample), img.name));
+            if let Some(note) = self.cache_note(&img.path) {
+                parts.push(note);
+            }
         }
         if let Some(cursor) = self.listing_cursor_text() {
             parts.push(cursor);
