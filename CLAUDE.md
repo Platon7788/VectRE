@@ -49,6 +49,11 @@ See [README.md](README.md) and [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept
   `D:/GitHub/Rust_Projects/VectRE/target/tmp`), an absolute
   `CARGO_TARGET_DIR` on D:/E:, MSVC `/Fo` `/Fe` and IDA `IDAUSR` there too
   (AGENTS.md «Диски / Drives»).
+- Delete, move, overwrite or clean anything under **`D:\vt`** — the
+  owner's irreplaceable signature corpus (`D:\vt\vectre-sigcorpus`,
+  `VECTRE-SIGPACK-V2.md`, `imports`, `work`, `attic`). Tools only read it
+  (`vectre sigdb import` writes to `<artifacts>\sigdb`); backup mirror
+  `E:\backup\vt` (`robocopy /MIR`, refresh after each corpus addition).
 
 ## This project has an xflow brain
 
