@@ -669,7 +669,7 @@ impl PanicFallback {
             Self::StringsFailed { image_id } => Msg::StringsFailed { image_id, err },
             Self::StringXrefs { image_id, functions_version } => {
                 tracing::warn!(image_id, %err, "string xref counts not computed");
-                Msg::StringXrefs { image_id, functions_version, counts: None }
+                Msg::StringXrefs { image_id, functions_version, counts: None, rows: None }
             }
             Self::FunctionIndexSaved { image_id } => {
                 Msg::FunctionIndexSaved { image_id, result: Err(err) }

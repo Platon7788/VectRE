@@ -88,9 +88,12 @@ fn in_literal_pool(bytes: &[u8], full: usize) -> bool {
     let Some(pad) = bytes.iter().skip(full).take(8).position(|&b| b != 0) else {
         return false;
     };
-    let next = &bytes[(full + pad).min(bytes.len())..];
-    let run = next.iter().take_while(|&&b| ascii_text(b) || b == 0x1b).count();
-    run > 0 && next.get(run) == Some(&0)
+    // Следующий литерал — узкий (ASCII, UTF-8) или широкий (`"r\0…"` и за
+    // ним `L"中文…"`).
+    let at = full + pad;
+    let next = &bytes[at.min(bytes.len())..];
+    narrow(next, false).is_some()
+        || matches!(utf16_at(next, false, 0, false, &Rules::referenced(2)), Try::Found(..))
 }
 
 /// Строка по ссылке с адреса `base` (= начало `bytes`); `None` — не строка.

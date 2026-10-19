@@ -7,8 +7,8 @@ use egui_vtable::{CellStyle, CellTextLayout, ColumnDef, TableRowCtx};
 
 use super::filter::{escape_text, kind_label, xref_at};
 use super::{
-    COL_ADDR, COL_KIND, COL_LEN, COL_SEG, COL_TEXT, COL_XREFS, TEXT_CELL_MAX, TEXT_TIP_FROM,
-    TEXT_TIP_MAX,
+    COL_ADDR, COL_KIND, COL_LEN, COL_SEG, COL_SOURCE, COL_TEXT, COL_XREFS, TEXT_CELL_MAX,
+    TEXT_TIP_FROM, TEXT_TIP_MAX,
 };
 use crate::i18n::{Key, Locale};
 use crate::shell::va_digits;
@@ -61,6 +61,11 @@ impl<'a> TableRowCtx<StrCtx<'a>> for StrIx {
                     let _ = write!(out, "{n}");
                 }
             }
+            COL_SOURCE => out.push_str(cx.loc.t(if r.by_ref {
+                Key::StringsFoundByRef
+            } else {
+                Key::StringsFoundByScan
+            })),
             _ => {}
         }
     }
@@ -99,9 +104,11 @@ impl<'a> TableRowCtx<StrCtx<'a>> for StrIx {
         true
     }
 
-    /// Индекс строки образа: выделение переживает новый порядок показа.
-    fn key(&self, _cx: &StrCtx<'a>) -> Option<u64> {
-        Some(u64::from(self.0))
+    /// Адрес строки: выделение переживает новый порядок показа и замену
+    /// строк скана строками после анализа (STR-2) — адрес у строки окна
+    /// один.
+    fn key(&self, cx: &StrCtx<'a>) -> Option<u64> {
+        cx.row(*self).map(|r| r.addr)
     }
 
     fn hover_text(&self, cx: &StrCtx<'a>, col: usize) -> Option<String> {
@@ -125,7 +132,7 @@ fn display_chars(layout: &CellTextLayout<'_>) -> usize {
 
 /// Колонки окна. Сортировка у всех — внешняя: клик по заголовку меняет
 /// ключ в `TableState`, порядок пересчитывает [`compute_order`].
-pub(crate) fn columns(loc: Locale, bits: u32) -> [ColumnDef; 6] {
+pub(crate) fn columns(loc: Locale, bits: u32) -> [ColumnDef; 7] {
     [
         hex_column(loc.t(Key::ColAddr), va_digits(bits)).sort_external(true),
         ColumnDef::new(loc.t(Key::ColSegment)).min(70.0).sort_external(true),
@@ -141,5 +148,6 @@ pub(crate) fn columns(loc: Locale, bits: u32) -> [ColumnDef; 6] {
             .align(egui_vtable::Align::Right)
             .mono(true)
             .sort_external(true),
+        ColumnDef::new(loc.t(Key::ColFoundBy)).min(60.0).sort_external(true),
     ]
 }

@@ -118,6 +118,10 @@ macro_rules! table_keys {
         TableShownOf => ("{shown} из {total}", "{shown} of {total}"),
         /// Подсказка кнопки очистки поля фильтра (`filter_bar` крейта).
         TableFilterClear => ("Очистить фильтр", "Clear filter"),
+        /// STR-2: колонка окна «Строки» — чем найдена строка.
+        ColFoundBy => ("Найдена", "Found by"),
+        StringsFoundByScan => ("скан", "scan"),
+        StringsFoundByRef => ("ссылка", "reference"),
             }
     };
 }

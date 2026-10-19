@@ -313,8 +313,9 @@ fn referenced_literals_of_any_length_are_found() {
     );
 }
 
-/// `literals.expected`: символ, вид (`StringKind` или `none`), текст.
-fn expected() -> Vec<(String, Option<StringKind>, String)> {
+/// `literals.expected`: символ, вид (`StringKind` или `none`; с `ref:` —
+/// находится только ссылкой), текст.
+fn expected() -> Vec<(String, Option<(StringKind, bool)>, String)> {
     let path = corpus_dir().join("strings").join("literals.expected");
     let text = std::fs::read_to_string(&path).unwrap();
     text.lines()
@@ -322,7 +323,12 @@ fn expected() -> Vec<(String, Option<StringKind>, String)> {
         .map(|l| {
             let mut f = l.splitn(3, '\t');
             let sym = f.next().unwrap().to_owned();
-            let kind = match f.next().unwrap() {
+            let word = f.next().unwrap();
+            let (by_ref, word) = match word.strip_prefix("ref:") {
+                Some(w) => (true, w),
+                None => (false, word),
+            };
+            let kind = match word {
                 "Ascii" => Some(StringKind::Ascii),
                 "Utf8" => Some(StringKind::Utf8),
                 "Utf16Le" => Some(StringKind::Utf16Le),
@@ -331,7 +337,7 @@ fn expected() -> Vec<(String, Option<StringKind>, String)> {
                 "none" => None,
                 other => panic!("{path:?}: unknown kind {other:?}"),
             };
-            (sym, kind, unescape(f.next().unwrap_or("")))
+            (sym, kind.map(|k| (k, by_ref)), unescape(f.next().unwrap_or("")))
         })
         .collect()
 }
@@ -383,7 +389,11 @@ fn every_synthetic_literal_is_found_with_its_kind_and_text() {
     let want = expected();
     let mut bad = Vec::new();
     for (exe, pdb) in &builds {
-        let (found, data, _) = scan(exe, pdb);
+        let (_, data, _) = scan(exe, pdb);
+        // STR-2: строки окна после анализа — скан и по ссылке.
+        let file = std::fs::read(exe).unwrap();
+        let (db, img) = vect_db::open(&file).unwrap();
+        let found = vect_db::strings_with_refs(&db, img);
         let name = exe.file_name().unwrap().to_string_lossy().into_owned();
         let sym = |s: &str| {
             data.iter()
@@ -396,17 +406,18 @@ fn every_synthetic_literal_is_found_with_its_kind_and_text() {
                 continue;
             };
             match kind {
-                Some(kind) => {
-                    let hit = found.iter().find(|f| f.addr == addr);
-                    if !hit.is_some_and(|f| f.kind == *kind && f.text == *text) {
+                Some((kind, by_ref)) => {
+                    let hit = found.iter().find(|(f, _)| f.addr == addr);
+                    if !hit.is_some_and(|(f, r)| f.kind == *kind && f.text == *text && r == by_ref)
+                    {
                         bad.push(format!(
-                            "{name} {s} @ {addr:#x}: want {kind:?} {text:?}, got {hit:?}"
+                            "{name} {s} @ {addr:#x}: want {kind:?} {text:?} by_ref {by_ref}, got {hit:?}"
                         ));
                     }
                 }
                 None => {
                     let inside: Vec<_> =
-                        found.iter().filter(|f| (addr..next).contains(&f.addr)).collect();
+                        found.iter().filter(|(f, _)| (addr..next).contains(&f.addr)).collect();
                     if !inside.is_empty() {
                         bad.push(format!("{name} {s} @ {addr:#x}: not a string, found {inside:?}"));
                     }

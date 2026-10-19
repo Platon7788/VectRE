@@ -145,7 +145,29 @@ impl ViewState {
     /// готовы и счёт им по длине (иначе он о другом наборе строк). Тот же
     /// счёт, что уже есть, лишь переносит отметку версии — окно не
     /// пересортировывает таблицу впустую после каждого переименования.
-    pub fn set_string_xrefs(&mut self, image_id: u64, functions_version: u64, counts: Vec<u32>) {
+    /// STR-2: `fresh` — строки окна после анализа (и найденные ссылкой):
+    /// они заменяют строки скана, счёт — в их порядке.
+    pub fn set_string_xrefs(
+        &mut self,
+        image_id: u64,
+        functions_version: u64,
+        counts: Vec<u32>,
+        fresh: Option<Vec<StrRow>>,
+    ) {
+        let Some(LoadState::Ready(rows)) = self.strings.get(&image_id) else {
+            return;
+        };
+        if let Some(fresh) = fresh
+            && (fresh.len() != rows.len() || fresh.iter().zip(rows.iter()).any(|(a, b)| a != b))
+        {
+            if fresh.len() != counts.len() {
+                return;
+            }
+            self.strings.insert(image_id, LoadState::Ready(fresh.into()));
+            self.string_xrefs.insert(image_id, (functions_version, counts.into()));
+            self.touch_strings(image_id);
+            return;
+        }
         let Some(LoadState::Ready(rows)) = self.strings.get(&image_id) else {
             return;
         };

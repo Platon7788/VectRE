@@ -148,7 +148,7 @@ pub(super) fn utf16_at(bytes: &[u8], zero_after: bool, i: usize, be: bool, r: &R
     // узкой строки и её NUL (`c\0`), её тоже за голову.
     // Начало, данное ссылкой, не перечитывается.
     if !r.anchored
-        && let Some(skip) = narrow_head(&text, be)
+        && let Some(skip) = narrow_head(&text, be, true)
     {
         return Try::Skip(skip);
     }
@@ -159,6 +159,13 @@ pub(super) fn utf16_at(bytes: &[u8], zero_after: bool, i: usize, be: bool, r: &R
         && !byte_poor_ideographs(&text)
     {
         Try::Found(text, n)
+    } else if !r.anchored
+        && let Some(skip) = narrow_head(&text, be, false)
+    {
+        // Неправдоподобный текст с той же головой из хвоста узкой строки
+        // (`"abc\0"` перед тамильской `L"…"` читается `扡c` + тамильский) —
+        // перечитать с конца головы, а не пропустить всё прочитанное.
+        Try::Skip(skip)
     } else {
         Try::Skip(n + 2)
     }
@@ -309,8 +316,8 @@ fn control_high(s: &FoundString) -> bool {
 
 /// Байт не-ASCII головы широкой строки, где ASCII большинство (см.
 /// `utf16_at`); `None` — головы нет или строка не такая.
-fn narrow_head(text: &str, be: bool) -> Option<usize> {
-    if ascii_share(text) < 500 {
+fn narrow_head(text: &str, be: bool, ascii_majority: bool) -> Option<usize> {
+    if ascii_majority && ascii_share(text) < 500 {
         return None;
     }
     // Голова — только пары печатных байт: `©` в «© 2024» — часть строки.

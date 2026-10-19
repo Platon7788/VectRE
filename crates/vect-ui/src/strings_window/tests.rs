@@ -12,6 +12,7 @@ fn row(addr: u64, kind: StringKind, seg: &str, text: &str) -> StrRow {
         len: kind.encode(text).len() as u64,
         kind,
         text: text.into(),
+        by_ref: false,
     }
 }
 

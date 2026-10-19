@@ -6,7 +6,8 @@ use std::fmt::Write as _;
 use vect_db::StringKind;
 
 use super::{
-    CANCEL_STRIDE, COL_ADDR, COL_KIND, COL_LEN, COL_SEG, COL_TEXT, COL_XREFS, REGEX_SIZE_LIMIT,
+    CANCEL_STRIDE, COL_ADDR, COL_KIND, COL_LEN, COL_SEG, COL_SOURCE, COL_TEXT, COL_XREFS,
+    REGEX_SIZE_LIMIT,
 };
 use crate::i18n::{Key, Locale};
 use crate::view::StrRow;
@@ -99,6 +100,7 @@ fn cmp_rows(rows: &[StrRow], xrefs: Option<&[u32]>, col: usize, a: u32, b: u32) 
         COL_LEN => x.len.cmp(&y.len).then(by_addr),
         COL_TEXT => cmp_ignore_ascii_case(&x.text, &y.text).then(by_addr),
         COL_XREFS => xref_at(xrefs, a).cmp(&xref_at(xrefs, b)).then(by_addr),
+        COL_SOURCE => x.by_ref.cmp(&y.by_ref).then(by_addr),
         _ => by_addr,
     }
 }

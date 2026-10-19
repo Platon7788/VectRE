@@ -438,40 +438,26 @@ pub(super) fn handle_job(
         },
         Job::LoadStrings { image_id } => match slot_for(opened, image_id, msgs.epoch) {
             Some(slot) => {
-                let parsed = slot.img.parsed(&slot.db);
-                let ss = strings_of(&slot.db, slot.img);
-                let seg_of = |addr: u64| {
-                    parsed
-                        .sections()
-                        .iter()
-                        .find(|s| (s.start..s.end).contains(&addr))
-                        .map(|s| s.name.clone())
-                        .unwrap_or_default()
-                };
-                let rows: Vec<StrRow> = ss
-                    .iter()
-                    .map(|s| StrRow {
-                        addr: s.addr,
-                        segment: seg_of(s.addr),
-                        len: u64::from(s.bytes),
-                        kind: s.kind,
-                        text: s.text.clone(),
-                    })
-                    .collect();
+                let rows =
+                    str_rows(&slot, strings_of(&slot.db, slot.img).iter().map(|s| (s, false)));
                 Msg::Strings { image_id, rows }
             }
             None => Msg::StringsFailed { image_id, err: "image is not loaded".into() },
         },
         Job::StringXrefs { image_id, functions_version } => {
-            let counts = match slot_for(opened, image_id, msgs.epoch) {
+            let found = match slot_for(opened, image_id, msgs.epoch) {
                 // Как у `Job::Xrefs` (UI-C-13): до конца discovery
                 // `functions_of` занял бы поток пула на минуты.
                 Some(slot) if slot.functions_final.load(Ordering::Relaxed) => {
-                    Some(string_xref_counts(&slot))
+                    // STR-2: после анализа окно — строки и по ссылке.
+                    let with_refs = vect_db::strings_with_refs(&slot.db, slot.img);
+                    let rows = str_rows(&slot, with_refs.iter().map(|(s, r)| (s, *r)));
+                    Some((rows, string_xref_counts(&slot)))
                 }
                 _ => None,
             };
-            Msg::StringXrefs { image_id, functions_version, counts }
+            let (rows, counts) = found.unzip();
+            Msg::StringXrefs { image_id, functions_version, counts, rows }
         }
         Job::ApplySeeds { image_id, rev, seeds } => {
             seeds::apply(opened, jobs, msgs.epoch, image_id, rev, &seeds)
@@ -639,4 +625,31 @@ pub(super) fn handle_job(
             Msg::WorkerPanicked { err }
         }
     }
+}
+
+/// Строки окна «Строки» (`StrRow`) из строк образа: секция по адресу и
+/// найдена ли строка ссылкой (STR-2).
+fn str_rows<'a>(
+    slot: &Opened,
+    strings: impl Iterator<Item = (&'a vect_db::FoundString, bool)>,
+) -> Vec<StrRow> {
+    let parsed = slot.img.parsed(&slot.db);
+    let seg_of = |addr: u64| {
+        parsed
+            .sections()
+            .iter()
+            .find(|s| (s.start..s.end).contains(&addr))
+            .map(|s| s.name.clone())
+            .unwrap_or_default()
+    };
+    strings
+        .map(|(s, by_ref)| StrRow {
+            addr: s.addr,
+            segment: seg_of(s.addr),
+            len: u64::from(s.bytes),
+            kind: s.kind,
+            text: s.text.clone(),
+            by_ref,
+        })
+        .collect()
 }

@@ -11,7 +11,6 @@ use vect_db::Cfg;
 use vect_db::queries::{Function, functions as functions_of};
 use vect_db::{
     CallGraph, NameDisplay, abi_of, call_graph, data_refs, frame_facts, local_signature, signature,
-    strings as strings_of,
 };
 use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::signature::{Confidence, ParamLoc, ValueKind};
@@ -182,8 +181,15 @@ fn function_header_lines(
 /// (у дампа структуры считаются по модулю лениво — в имена не входят), и
 /// имена экспортов — все имена слота (F14).
 pub(super) fn data_names(slot: &Opened) -> crate::listing_source::DataNames {
-    let strings = vect_db::all_strings(&slot.db, slot.img);
-    let labels = vect_db::string_labels(&slot.db, slot.img);
+    // STR-2: после discovery — и строки по ссылке.
+    let (strings, labels) = if slot.functions_final.load(Ordering::Relaxed) {
+        (
+            vect_db::listing_strings(&slot.db, slot.img),
+            vect_db::listing_string_labels(&slot.db, slot.img),
+        )
+    } else {
+        (vect_db::all_strings(&slot.db, slot.img), vect_db::string_labels(&slot.db, slot.img))
+    };
     let mut pairs: Vec<(Box<str>, u64)> =
         labels.iter().zip(strings.iter()).map(|(l, s)| (l.as_str().into(), s.addr)).collect();
     let parsed = slot.img.parsed(&slot.db);
@@ -427,8 +433,18 @@ pub(super) fn build_chunk_with_tips(
     let data = DataIndex {
         image: parsed,
         sections,
-        strings: vect_db::all_strings(&slot.db, slot.img),
-        string_labels: vect_db::string_labels(&slot.db, slot.img),
+        // STR-2: после анализа — и строки по ссылке (короткие, в коде,
+        // иероглифы без каны); имена строк скана при этом те же.
+        strings: if analysed {
+            vect_db::listing_strings(&slot.db, slot.img)
+        } else {
+            vect_db::all_strings(&slot.db, slot.img)
+        },
+        string_labels: if analysed {
+            vect_db::listing_string_labels(&slot.db, slot.img)
+        } else {
+            vect_db::string_labels(&slot.db, slot.img)
+        },
         imports: &imports,
         refs,
         ptr_refs: vect_db::data_pointer_refs(&slot.db, slot.img),
@@ -691,7 +707,8 @@ pub(super) fn data_ref_sets(slot: &Opened, addr: u64) -> [Option<&vect_db::DataR
 }
 
 /// STR-UI: число мест, ссылающихся на каждую строку образа как на данные
-/// (различные `from` из [`data_ref_sets`]) — в порядке `vect_db::strings`.
+/// (различные `from` из [`data_ref_sets`]) — в порядке
+/// `vect_db::strings_with_refs` (строки окна после анализа, STR-2).
 /// Все три набора — memo salsa, на строку — три двоичных поиска: mshtml.dll
 /// (275 тыс. строк) — 74 мс в release. Если `data_refs` образа ещё никто не
 /// строил (листинг данных, панель `X`), первое задание строит его — у
@@ -701,9 +718,9 @@ pub(super) fn data_ref_sets(slot: &Opened, addr: u64) -> [Option<&vect_db::DataR
 pub(super) fn string_xref_counts(slot: &Opened) -> Vec<u32> {
     let _prof = prof_core::profile_scope!("worker::string_xref_counts", category = "job");
     let mut froms: Vec<u64> = Vec::new();
-    strings_of(&slot.db, slot.img)
+    vect_db::strings_with_refs(&slot.db, slot.img)
         .iter()
-        .map(|s| {
+        .map(|(s, _)| {
             froms.clear();
             for refs in data_ref_sets(slot, s.addr).into_iter().flatten() {
                 froms.extend(refs.to(s.addr).iter().map(|r| r.from));
