@@ -52,7 +52,7 @@ fn every_product_digest_is_pinned_with_its_version() {
         .spawn(move || {
             let mut acc: BTreeMap<&'static str, (u32, Sha256)> = BTreeMap::new();
             for (exe, _) in &pairs {
-                let (mut db, img) = open_path_with_sidecar(exe, &vect_image::Cancel::none())
+                let (db, img) = open_path_with_sidecar(exe, &vect_image::Cancel::none())
                     .expect("a corpus binary opens");
                 db.set_telemetry(false);
                 let name = exe.file_name().unwrap().to_string_lossy().into_owned();
