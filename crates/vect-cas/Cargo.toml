@@ -17,6 +17,7 @@ publish.workspace      = true
 lz4_flex  = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 # Суммы значения и индекса: xxh3-64 (порча, не злоумышленник).
 twox-hash = { version = "2.1", default-features = false, features = ["std", "xxhash3_64"] }
+thiserror.workspace = true
 tracing.workspace = true
 # Место на томе (предел кэша и запас 2 ГБ).
 vect-perf = { workspace = true, features = ["measure"] }

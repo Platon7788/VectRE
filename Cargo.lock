@@ -5887,6 +5887,7 @@ name = "vect-cas"
 version = "0.1.0"
 dependencies = [
  "lz4_flex",
+ "thiserror 2.0.21",
  "tracing",
  "twox-hash",
  "vect-perf",

@@ -30,6 +30,9 @@ use std::path::Path;
 
 use twox_hash::XxHash3_64;
 
+mod stream;
+pub use stream::{SegmentError, SegmentFile, SegmentWriter};
+
 /// Тег продукта: ASCII, дополненный нулями.
 pub type Tag = [u8; 8];
 
