@@ -178,6 +178,141 @@ fn strings_match_the_msvc_literals_of_the_corpus() {
     assert!(bad.is_empty(), "{report}{}", bad.join("\n"));
 }
 
+/// Литерал любой длины, который строка по ссылке обязана найти, если на
+/// него ссылаются: текст без нулей внутри, печатные знаки (и `\t \n \r`),
+/// хотя бы один знак не пробел. Своя проверка, как у [`eligible`].
+fn eligible_any(image: &vect_image::Image, addr: u64, unit: u64, len: u64) -> bool {
+    if len < unit * 2 || !addr.is_multiple_of(unit) {
+        return false;
+    }
+    let Some(bytes) = image.bytes_at(addr, len as usize) else { return false };
+    let body = &bytes[..(len - unit) as usize];
+    let text = match unit {
+        1 => match std::str::from_utf8(body) {
+            Ok(t) => t.to_owned(),
+            Err(_) => return false,
+        },
+        _ => {
+            let units: Vec<u16> =
+                body.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+            match String::from_utf16(&units) {
+                Ok(t) => t,
+                Err(_) => return false,
+            }
+        }
+    };
+    let fine = |c: char| !c.is_control() || matches!(c, '\t' | '\n' | '\r');
+    !text.trim().is_empty()
+        && text.chars().all(fine)
+        && bytes[(len - unit) as usize..].iter().all(|&b| b == 0)
+}
+
+/// STR-2: литералы MSVC **любой длины**, на начало которых ссылается код
+/// или слот-указатель, — полнота строк листинга (скан ∪ по ссылке), и
+/// точность строк по ссылке: на литерале — ровно он; на публичном символе
+/// данных PDB, который **не** литерал (таблица, глобал, vftable), — ложная.
+#[test]
+fn referenced_literals_of_any_length_are_found() {
+    let pairs = corpus_pairs();
+    assert!(!pairs.is_empty(), "corpus/build is empty — run `cargo xtask corpus`");
+    let (mut eligible, mut exact, mut scan_exact) = (0u64, 0u64, 0u64);
+    let (mut by_ref, mut on_literal, mut on_literal_exact, mut on_data) = (0u64, 0u64, 0u64, 0u64);
+    let (mut misses, mut wrong, mut false_data) = (Vec::new(), Vec::new(), Vec::new());
+    for (exe, pdb) in &pairs {
+        let file = std::fs::read(exe).unwrap();
+        let (db, img) = vect_db::open(&file).unwrap();
+        let image = img.parsed(&db).clone();
+        let data: Vec<(u64, String)> = pdb_public_data(&std::fs::read(pdb).unwrap(), image.base())
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.addr, s.name))
+            .collect();
+        let listed = vect_db::listing_strings(&db, img);
+        let scan = vect_db::all_strings(&db, img);
+        let refs = vect_db::referenced_strings(&db, img);
+        let code = vect_db::data_refs(&db, img);
+        let ptrs = vect_db::data_pointer_refs(&db, img);
+        let lits: Vec<(u64, u64, u64)> = data
+            .iter()
+            .filter_map(|(a, n)| literal(n).map(|(unit, len)| (*a, unit, len)))
+            .collect();
+        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+        let at = |v: &[vect_db::FoundString], addr: u64| {
+            v.binary_search_by_key(&addr, |s| s.addr).ok().map(|i| v[i].clone())
+        };
+        for &(addr, unit, len) in &lits {
+            if !(code.is_target(addr) || ptrs.is_target(addr))
+                || !eligible_any(&image, addr, unit, len)
+            {
+                continue;
+            }
+            eligible += 1;
+            let hit = |s: &Option<vect_db::FoundString>| {
+                s.as_ref().is_some_and(|s| s.full_bytes() == len && s.kind.unit() == unit)
+            };
+            scan_exact += u64::from(hit(&at(scan, addr)));
+            let found = at(listed, addr);
+            if hit(&found) {
+                exact += 1;
+            } else {
+                let i = listed.partition_point(|s| s.addr <= addr);
+                let around = i.checked_sub(1).map(|i| &listed[i]);
+                let why = (code.to(addr), ptrs.to(addr));
+                misses.push(format!(
+                    "{name} {addr:#x} len {len}: {found:?}, after {around:?}, refs {why:?}"
+                ));
+            }
+        }
+        for s in refs {
+            by_ref += 1;
+            let i = lits.partition_point(|&(a, _, _)| a <= s.addr);
+            if let Some(&(addr, unit, len)) = i.checked_sub(1).map(|i| &lits[i])
+                && s.addr < addr + len
+            {
+                on_literal += 1;
+                if s.addr == addr && s.full_bytes() == len && s.kind.unit() == unit {
+                    on_literal_exact += 1;
+                } else {
+                    wrong.push(format!(
+                        "{name} {:#x} {:?} {:?} on {addr:#x}+{len}",
+                        s.addr, s.kind, s.text
+                    ));
+                }
+                continue;
+            }
+            if let Some((_, sym)) = data.iter().find(|(a, n)| *a == s.addr && literal(n).is_none())
+            {
+                on_data += 1;
+                false_data.push(format!("{name} {:#x} {:?} {:?} on {sym}", s.addr, s.kind, s.text));
+            } else if std::env::var_os("VECTRE_STRINGS_UNKNOWN").is_some() {
+                // Ни литерал, ни имя PDB: что это — читать глазами.
+                let near = data.partition_point(|(a, _)| *a <= s.addr);
+                let sym = near.checked_sub(1).map(|i| &data[i]);
+                eprintln!("unknown {name} {:#x} {:?} {:?} after {sym:?}", s.addr, s.kind, s.text);
+            }
+        }
+    }
+    let recall = exact as f64 / eligible.max(1) as f64;
+    let precision = on_literal_exact as f64 / on_literal.max(1) as f64;
+    let report = format!(
+        "referenced literals: {eligible}; listing exact {exact} = {recall:.4} (scan alone {scan_exact}); \
+         by reference {by_ref}: on a literal {on_literal_exact}/{on_literal} = {precision:.4}, \
+         on a named non-literal {on_data}"
+    );
+    eprintln!("STRINGS truth 1 by reference ({} binaries)\n{report}", pairs.len());
+    eprintln!("misses: {:?}", &misses[..misses.len().min(12)]);
+    eprintln!("wrong: {:?}", &wrong[..wrong.len().min(12)]);
+    eprintln!("false on data: {:?}", &false_data[..false_data.len().min(12)]);
+    assert!(eligible > 100, "{report}");
+    assert!(recall >= 0.99, "{report}\n{:?}", &misses[..misses.len().min(16)]);
+    assert!(precision >= 0.95, "{report}\n{:?}", &wrong[..wrong.len().min(16)]);
+    assert!(
+        on_data * 100 <= by_ref.max(1),
+        "{report}\n{:?}",
+        &false_data[..false_data.len().min(16)]
+    );
+}
+
 /// `literals.expected`: символ, вид (`StringKind` или `none`), текст.
 fn expected() -> Vec<(String, Option<StringKind>, String)> {
     let path = corpus_dir().join("strings").join("literals.expected");

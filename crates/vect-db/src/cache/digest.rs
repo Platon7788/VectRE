@@ -6,13 +6,13 @@
 use sha2::{Digest as _, Sha256};
 
 use super::products::{
-    CallPurges, Calls, CfgOf, Decompile, Fingerprints, Functions, Local, NoReturn, Product, Sig,
-    StackPurge, Strings,
+    CallPurges, Calls, CfgOf, Decompile, Fingerprints, Functions, Local, NoReturn, Product,
+    RefStrings, Sig, StackPurge, Strings,
 };
 use crate::queries::{Function, cfg, functions, noreturn_functions, stack_purge};
 use crate::{
-    Database, ImageInput, all_strings, call_facts, decompile, fingerprints, local_facts, signature,
-    warm_signatures,
+    Database, ImageInput, all_strings, call_facts, decompile, fingerprints, local_facts,
+    referenced_strings, signature, warm_signatures,
 };
 
 /// Дайджест продукта.
@@ -85,6 +85,8 @@ pub fn product_digests(db: &Database, img: ImageInput, decompiles: usize) -> Vec
     strings.add(0, all_strings(db, img));
     let mut prints = Acc::<Fingerprints>::new();
     prints.add(0, &fingerprints(db, img));
+    let mut by_ref = Acc::<RefStrings>::new();
+    by_ref.add(0, referenced_strings(db, img));
     vec![
         fns.done(),
         cfgs.done(),
@@ -97,5 +99,6 @@ pub fn product_digests(db: &Database, img: ImageInput, decompiles: usize) -> Vec
         decs.done(),
         strings.done(),
         prints.done(),
+        by_ref.done(),
     ]
 }

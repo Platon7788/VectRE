@@ -257,8 +257,33 @@ pub fn string_labels(db: &dyn Db, img: ImageInput) -> Vec<String> {
     unique_labels(crate::all_strings(db, img).iter().map(|s| string_label(&s.text, s.addr)))
 }
 
+/// Имена строк [`crate::listing_strings`] — в том же порядке. Имена строк
+/// скана — ровно [`string_labels`] (анализ образа не переименовывает
+/// `aFoo` в `aFoo_0`); строки по ссылке получают имена после них, с
+/// суффиксом при совпадении.
+#[salsa::tracked(returns(ref))]
+pub fn listing_string_labels(db: &dyn Db, img: ImageInput) -> Vec<String> {
+    let scan = crate::all_strings(db, img);
+    let scan_labels = string_labels(db, img);
+    let by_ref = crate::referenced_strings(db, img);
+    let mut taken: std::collections::HashSet<String> = scan_labels.iter().cloned().collect();
+    let ref_labels =
+        unique_labels_after(by_ref.iter().map(|s| string_label(&s.text, s.addr)), &mut taken);
+    crate::strings_query::listing_order(scan, by_ref)
+        .into_iter()
+        .map(|(r, i)| if r { ref_labels[i].clone() } else { scan_labels[i].clone() })
+        .collect()
+}
+
 fn unique_labels(names: impl Iterator<Item = String>) -> Vec<String> {
-    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+    unique_labels_after(names, &mut std::collections::HashSet::new())
+}
+
+/// [`unique_labels`], не занимая имён из `taken` (и дописывая туда свои).
+fn unique_labels_after(
+    names: impl Iterator<Item = String>,
+    taken: &mut std::collections::HashSet<String>,
+) -> Vec<String> {
     let mut next: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut out = Vec::new();
     for base in names {

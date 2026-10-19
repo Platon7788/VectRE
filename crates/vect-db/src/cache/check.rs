@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use vect_cas::EpochStore;
 
-use super::products::{Check, Fingerprints, Functions, NoReturn, PRODUCTS, Product, Sig, Strings};
+use super::products::{
+    Check, Fingerprints, Functions, NoReturn, PRODUCTS, Product, RefStrings, Sig, Strings,
+};
 use super::{CacheState, CasState, served};
 use crate::queries::Function;
 use crate::{Database, Db, ImageInput};
@@ -152,6 +154,9 @@ pub fn run_deferred_checks(db: &Database, img: ImageInput) -> CheckReport {
             }
             "all_strings" => recheck::<Strings>(db, img, key, || {
                 crate::strings_query::all_strings_compute(db, img)
+            }),
+            "referenced_strings" => recheck::<RefStrings>(db, img, key, || {
+                crate::strings_query::referenced_compute(db, img)
             }),
             "fingerprints" => recheck::<Fingerprints>(db, img, key, || {
                 crate::fingerprint_query::fingerprints_compute(db, img)

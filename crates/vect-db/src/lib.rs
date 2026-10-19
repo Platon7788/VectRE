@@ -150,7 +150,7 @@ mod region_code;
 mod search;
 pub mod slot;
 mod ssa_census_query;
-mod strings_query;
+pub(crate) mod strings_query;
 mod summary_query;
 mod warm;
 mod working_set;
@@ -176,7 +176,7 @@ pub use data_map_query::{
 };
 pub use data_query::{
     DataRef, DataRefKind, DataRefs, STRING_LABEL_MAX, data_refs, demangle, function_data_refs,
-    sized_prefix, string_label, string_labels,
+    listing_string_labels, sized_prefix, string_label, string_labels,
 };
 pub use decomp_query::{
     CallFacts, FrameFacts, LocalFacts, REFUSALS_SHOWN, abi_of, call_facts, callee_reads,
@@ -224,7 +224,10 @@ pub use search::{
     HitKind, MAX_HITS, SearchError, SearchHit, SearchMode, SearchOptions, SearchQuery, search,
     search_bounded, search_with,
 };
-pub use strings_query::{FoundString, MIN_LEN, StringKind, all_strings, strings};
+pub use strings_query::{
+    FoundString, MIN_LEN, StringKind, all_strings, listing_strings, referenced_strings, strings,
+    strings_with_refs,
+};
 /// Версия обнаружения для штампа индекса функций (F10).
 pub use vect_analysis::DISCOVERY_ANALYZER;
 // Прогресс discovery для UI-heartbeat (`vect-ui`): чтобы `vect-ui` не тянул
