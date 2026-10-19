@@ -106,7 +106,7 @@ pub(super) fn infer_return(
 }
 
 /// Входное ли это значение того же слота — то есть «регистр не тронут».
-fn is_entry_of(ssa: &SsaFunc, v: ValueId, slot: Varnode) -> bool {
+pub(super) fn is_entry_of(ssa: &SsaFunc, v: ValueId, slot: Varnode) -> bool {
     let def = ssa.values[v.index()];
     def.origin == Origin::Entry && def.location == Location::Slot(slot)
 }
@@ -202,7 +202,7 @@ pub(super) fn preserved(
 /// Восстановлено ли значение `v` из слота `Saved { reg }`: `Load` по адресу
 /// `Known(k)` — возможно, через `Copy`, который оставляет после себя
 /// протяжка копий на `pop reg`.
-fn restores(
+pub(super) fn restores(
     ssa: &SsaFunc,
     frame: &Frame,
     defs: &[Option<(usize, usize)>],
