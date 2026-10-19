@@ -39,7 +39,7 @@ pub(super) fn gap_item(
             && let Some(bytes) = image.bytes_at(at, n as usize)
         {
             let unit = DataIndex::unit(s);
-            let chars = (n.min(DataIndex::text_bytes(s)) / unit) as usize;
+            let shown = text_in_bytes(s, 0, n.min(DataIndex::text_bytes(s)));
             let terminated = n == data.full_bytes(s) && data.terminated(s);
             let label = ctx.names.get(&at).cloned().unwrap_or_else(|| data.string_name(s));
             let comments = data.item_comments(at, Some(&s.text));
@@ -47,7 +47,7 @@ pub(super) fn gap_item(
                 at,
                 Some(&label),
                 unit == 2,
-                &s.text[..chars],
+                shown,
                 terminated,
                 &bytes,
                 seg,
@@ -68,14 +68,13 @@ pub(super) fn gap_item(
             if n > 0
                 && let Some(bytes) = image.bytes_at(at, n as usize)
             {
-                let from = (off / unit) as usize;
-                let to = ((off + n).min(text_bytes) / unit) as usize;
+                let shown = text_in_bytes(s, off, (off + n).min(text_bytes));
                 let terminated = off + n == full && data.terminated(s);
                 lines.push(line_build::string_row(
                     at,
                     None,
                     unit == 2,
-                    &s.text[from..to],
+                    shown,
                     terminated,
                     &bytes,
                     seg,
@@ -265,4 +264,51 @@ fn fill_item(
     let align = [16u64, 8, 4].into_iter().find(|&a| end.is_multiple_of(a) && run < a);
     lines.push(line_build::fill_row(at, first, &bytes[..run as usize], align, seg));
     Some(end)
+}
+
+/// Часть текста строки, чьи байты кодировки лежат в `[from, to)` от её
+/// начала: строка, разрезанная чанком, показывается по своим байтам, а
+/// не «байт ÷ ширина» символов (кириллица UTF-8, иероглифы, суррогаты —
+/// больше байт на знак; срез по такому счёту — паника на границе знака).
+fn text_in_bytes(s: &vect_db::FoundString, from: u64, to: u64) -> &str {
+    let mut at = 0u64;
+    let (mut lo, mut hi) = (None, s.text.len());
+    for (i, c) in s.text.char_indices() {
+        if lo.is_none() && at >= from {
+            lo = Some(i);
+        }
+        let len = s.kind.encode(c.encode_utf8(&mut [0; 4])).len() as u64;
+        if at + len > to {
+            hi = i;
+            break;
+        }
+        at += len;
+    }
+    let lo = lo.unwrap_or(s.text.len()).min(hi);
+    &s.text[lo..hi]
+}
+
+#[cfg(test)]
+mod tests {
+    use vect_db::{FoundString, StringKind};
+
+    #[test]
+    fn a_string_cut_by_the_chunk_is_cut_at_its_bytes() {
+        let s = |kind: StringKind, text: &str| FoundString {
+            addr: 0,
+            kind,
+            bytes: kind.encode(text).len() as u32,
+            text: text.into(),
+        };
+        // UTF-8: «か» — три байта; пять байт — один знак, не срез посреди
+        // второго.
+        let u8s = s(StringKind::Utf8, "かなcd");
+        assert_eq!(super::text_in_bytes(&u8s, 0, 5), "か");
+        assert_eq!(super::text_in_bytes(&u8s, 0, 6), "かな");
+        assert_eq!(super::text_in_bytes(&u8s, 6, 8), "cd");
+        // UTF-16: суррогатная пара — четыре байта.
+        let w = s(StringKind::Utf16Le, "a😀b");
+        assert_eq!(super::text_in_bytes(&w, 0, 6), "a😀");
+        assert_eq!(super::text_in_bytes(&w, 6, 8), "b");
+    }
 }
