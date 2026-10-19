@@ -70,6 +70,7 @@ pub use transient::transient_divergence;
 pub use local::{FrameFacts, LocalFacts, frame_facts, local_facts, local_signature};
 use provenance::{inherit, inherit_all};
 use signature_query::direct_calls_of;
+pub(crate) use signature_query::signature_compute;
 pub use signature_query::{CallFacts, call_facts, caller_sites, cap_cycle, signature};
 
 /// ABI образа: `bits` только из `ImageInput.parsed`, как у `disassembler`.
@@ -563,7 +564,10 @@ pub(crate) fn decompile_value<'db>(
     f: Function<'db>,
 ) -> Partial<Decompiled> {
     db.note_l2();
-    decompile_with_names(db, img, f, None)
+    // CAS-1: печать без имён — продукт кэша (последние 4096 на эпоху).
+    crate::cache::serve::<crate::cache::products::Decompile>(db, img, f.entry(db), || {
+        decompile_with_names(db, img, f, None)
+    })
 }
 
 /// Печать C с опциональными именами функций по адресу

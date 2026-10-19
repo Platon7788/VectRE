@@ -41,7 +41,7 @@ mod store;
 use args::{ArgPlace, arg_places, operand_at_place};
 
 /// Индекс выражения в [`HighFunc::exprs`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ExprId(pub(crate) u32);
 
 impl ExprId {

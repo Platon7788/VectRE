@@ -47,7 +47,7 @@ pub trait FingerprintEnv {
 }
 
 /// Мелкий отпечаток функции.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Shallow {
     pub hash: Hash,
     /// Байтов в блоках (сумма длин инструкций).

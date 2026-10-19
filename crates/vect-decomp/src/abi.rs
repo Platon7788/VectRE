@@ -19,7 +19,7 @@ use vect_ir::{Space, Varnode};
 /// `Unknown` — не пятое соглашение, а честный "не знаю": `signature` кладёт
 /// его, когда пролог/эпилог не похож ни на одно из четырёх (например, тело
 /// ещё не проанализировано или это внешний импорт).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Convention {
     Win64,
     Cdecl,

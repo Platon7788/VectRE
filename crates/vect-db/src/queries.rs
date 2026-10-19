@@ -29,6 +29,7 @@ use vect_disasm::{Disassembler, Flow, Insn};
 use vect_ir::{Cfg, ImageHashMap, OpCode, Space, SsaFunc};
 use vect_lift::x86::X86Lifter;
 
+use crate::cache::products::{CallPurges, CfgOf, Functions, NoReturn, StackPurge};
 use crate::{Db, ImageInput, PageSource, SymbolClass, export_names_data, symbol_class};
 
 /// Функция — интернированный адрес входа: два `Function::new` с одним
@@ -118,8 +119,15 @@ pub fn image_map(db: &dyn Db, img: ImageInput) -> ImageMap {
 
 /// Найденные функции: `discover_functions` над страницами, с теми же
 /// семенами, что у `vect-cli` — адреса экспортов и точка входа.
+///
+/// CAS-1: продукт кэша производного анализа (`cache::serve`).
 #[salsa::tracked(returns(ref))]
 pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
+    crate::cache::serve::<Functions>(db, img, 0, || functions_compute(db, img))
+}
+
+/// Тело [`functions`] — без кэша (самопроверка зовёт его напрямую).
+pub(crate) fn functions_compute(db: &dyn Db, img: ImageInput) -> Vec<u64> {
     let _prof = prof_core::profile_scope!("db::functions", category = "db");
     // LOG-1: замер исполнения — на поток, для `functions_measured`.
     let meter = vect_perf::PhaseMeter::start(vect_perf::CpuSource::Thread);
@@ -495,14 +503,16 @@ fn limit_of(db: &dyn Db, img: ImageInput, entry: u64) -> Option<u64> {
 pub fn cfg<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Cfg {
     let _prof = prof_core::profile_scope!("db::cfg", "{:#x}", f.entry(db));
     let entry = f.entry(db);
-    let extent = extent_of(db, img, entry);
-    let dis = disassembler(img.parsed(db).bits());
-    let exits = DbExits { db, img, slots: noreturn_slots(db, img) };
-    let cancel = crate::cancel::poll(db);
-    recover_cfg_in(&PageSource::new(db, img), &dis, entry, extent, &exits, &|| {
-        cancel.is_cancelled()
+    crate::cache::serve::<CfgOf>(db, img, entry, || {
+        let extent = extent_of(db, img, entry);
+        let dis = disassembler(img.parsed(db).bits());
+        let exits = DbExits { db, img, slots: noreturn_slots(db, img) };
+        let cancel = crate::cancel::poll(db);
+        recover_cfg_in(&PageSource::new(db, img), &dis, entry, extent, &exits, &|| {
+            cancel.is_cancelled()
+        })
+        .unwrap_or_else(|| crate::cancel::unwind(db))
     })
-    .unwrap_or_else(|| crate::cancel::unwind(db))
 }
 
 /// CFG функции с началом `entry` **без межпроцедурного**: блок режут
@@ -669,6 +679,11 @@ pub fn handler_ranges(db: &dyn Db, img: ImageInput) -> Vec<(u64, u64)> {
 /// значит «все возвращаются» и запомнился бы как окончательный.
 #[salsa::tracked(returns(ref))]
 pub fn noreturn_functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
+    crate::cache::serve::<NoReturn>(db, img, 0, || noreturn_compute(db, img))
+}
+
+/// Тело [`noreturn_functions`] — без кэша.
+pub(crate) fn noreturn_compute(db: &dyn Db, img: ImageInput) -> Vec<u64> {
     let _prof = prof_core::profile_scope!("db::noreturn_functions", category = "db");
     let found = functions(db, img);
     let cancel = db.rdex_cancel();
@@ -755,7 +770,7 @@ pub(crate) fn lift_of<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -
 /// оставляло бы L2 всех вызываемых до вытеснения.
 #[salsa::tracked(returns(copy))]
 pub fn stack_purge<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Option<u32> {
-    purge_of(&lift_of(db, img, f))
+    crate::cache::serve::<StackPurge>(db, img, f.entry(db), || purge_of(&lift_of(db, img, f)))
 }
 
 /// Снятия аргументов вызываемыми по точкам вызова `f`: адрес `Call` с
@@ -778,7 +793,9 @@ pub fn call_purges<'db>(
     img: ImageInput,
     f: Function<'db>,
 ) -> ImageHashMap<u64, u32> {
-    purges_of(db, img, &lift_of(db, img, f))
+    crate::cache::serve::<CallPurges>(db, img, f.entry(db), || {
+        purges_of(db, img, &lift_of(db, img, f))
+    })
 }
 
 /// Таблица [`call_purges`] по готовому Low `low` — общая с транзитным

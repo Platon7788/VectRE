@@ -77,7 +77,7 @@ pub use structure_eval::eval_structure;
 /// бюджет, встретила обфускацию или отказалась разбирать вход — она не
 /// паникует и не возвращает пустоту, а кладёт значение (пусть частичное) в
 /// `value`, снимает `done` и называет причину в `diagnostics`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Partial<T> {
     /// Значение, полученное стадией — целиком при `done`, частично иначе.
     pub value: T,

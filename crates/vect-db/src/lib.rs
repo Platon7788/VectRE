@@ -118,6 +118,7 @@
 
 // Не `census`/`ssa_census`: `#[salsa::tracked]` заводит под именем запроса
 // и тип, и модуль с тем же именем рядом с `pub use` не уживается (E0255).
+pub mod cache;
 mod call_budget;
 mod calls_query;
 mod cancel;
@@ -154,6 +155,10 @@ mod summary_query;
 mod warm;
 mod working_set;
 
+pub use cache::{
+    ANALYZER_BUILD, Cache, CacheState, CacheStatus, CasState, CheckReport, PRODUCTS, ProductStats,
+    cache_status, enable_cache, flush_cache, open_cache, run_deferred_checks,
+};
 pub use call_budget::{
     CALLERS_MAX, CLOSURE_MAX, DEPTH_BAND, SCC_MAX, SSA_OPS_MAX, SccMap, SccOf, call_sccs,
     depth_band,
@@ -290,6 +295,12 @@ pub struct ImageInput {
     /// `CHANGING`, как у семян; UI хранит их в проекте.
     #[returns(ref)]
     pub region_policy: Arc<[(u64, RegionPolicy)]>,
+    /// CAS-1: эпоха кэша производного анализа (`cache`) — хеш всего, от
+    /// чего зависят ответы продуктов; `None` — кэш не служит (не включён,
+    /// байты пропатчены). Длительность `CHANGING`; ставит только фасад
+    /// (`enable_cache`, сеттеры семян и областей, `patch`).
+    #[returns(copy)]
+    pub cache_epoch: Option<[u8; 32]>,
 }
 
 /// База, какой её видят запросы: salsa плюс карта страниц.
@@ -313,6 +324,9 @@ pub trait Db: salsa::Database {
     /// Счётчик — [`Database::l2_pending`]; вытеснять, когда L2 не
     /// исполнялся, нечего (RV-C 5).
     fn note_l2(&self);
+
+    /// CAS-1: состояние кэша производного анализа базы (общее у клонов).
+    fn cas(&self) -> &cache::CasState;
 }
 
 /// Единственная реализация [`Db`]. `Clone` — снимок для другого потока:
@@ -340,6 +354,8 @@ pub struct Database {
     /// Сколько исполнений запросов L2 было с последнего вытеснения —
     /// общее у всех клонов ([`Database::l2_pending`]).
     l2_pending: Arc<AtomicUsize>,
+    /// CAS-1: кэш производного анализа образа — общий у всех клонов.
+    cas: Arc<cache::CasState>,
 }
 
 /// Сколько записей держит каждый буфер телеметрии, пока его не забрали.
@@ -400,6 +416,10 @@ impl Db for Database {
 
     fn note_l2(&self) {
         self.l2_pending.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn cas(&self) -> &cache::CasState {
+        &self.cas
     }
 }
 
@@ -578,6 +598,8 @@ pub fn open_path_with(
 pub fn set_user_seeds(db: &mut Database, img: ImageInput, seeds: Arc<[u64]>) {
     use salsa::Setter as _;
     img.set_user_seeds(db).to(seeds);
+    // CAS-1: другие семена — другая эпоха.
+    cache::refresh_epoch(db, img);
 }
 
 /// MEM-1b: решения пользователя об областях кода (`(начало области,
@@ -586,6 +608,8 @@ pub fn set_region_policy(db: &mut Database, img: ImageInput, policy: Arc<[(u64, 
     use salsa::Setter as _;
     if img.region_policy(db)[..] != policy[..] {
         img.set_region_policy(db).to(policy);
+        // CAS-1: другие решения об областях — другая эпоха.
+        cache::refresh_epoch(db, img);
     }
 }
 
@@ -632,13 +656,14 @@ fn build_database(
         writes,
         handles: Arc::new(()),
         l2_pending: Arc::default(),
+        cas: Arc::default(),
     };
     // Одна копия: срез → `Arc<[u8]>` (не `to_vec` и ещё раз в `Arc`).
     let pdb = pdb.map(Arc::<[u8]>::from);
     // B9b: пустой user_seeds на старт — реальные P-семена придут через
     // set_user_seeds после чтения `.vectre` или на клик «Make function».
     let user_seeds: Arc<[u64]> = Arc::new([]);
-    let img = ImageInput::builder(image.clone(), pdb, user_seeds, Arc::new([]))
+    let img = ImageInput::builder(image.clone(), pdb, user_seeds, Arc::new([]), None)
         .parsed_durability(salsa::Durability::HIGH)
         .pdb_durability(salsa::Durability::HIGH)
         // user_seeds и region_policy — меняющиеся входы ImageInput;
@@ -646,7 +671,9 @@ fn build_database(
         // долговечность остальных полей.
         .user_seeds_durability(CHANGING)
         .region_policy_durability(CHANGING)
+        .cache_epoch_durability(CHANGING)
         .new(&db);
+    db.cas.set_image(img);
     db.pages = Arc::new(PageMap::build(&db, &image)?);
     Ok((db, img))
 }

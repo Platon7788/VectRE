@@ -293,6 +293,7 @@ pub fn patch(db: &mut Database, addr: u64, bytes: &[u8]) -> Result<(), PatchErro
         return Ok(());
     }
     let covering: Vec<Page> = map.pages_covering(addr).collect();
+    let mut changed = false;
     for page in covering {
         let off = usize::try_from(addr - page.start(db)).expect("offset within a page");
         let stored = page.bytes(db);
@@ -305,6 +306,12 @@ pub fn patch(db: &mut Database, addr: u64, bytes: &[u8]) -> Result<(), PatchErro
         let mut new: Box<[u8]> = stored.to_vec().into_boxed_slice();
         new[off..off + n].copy_from_slice(&bytes[..n]);
         page.set_bytes(db).to(PageBytes(Repr::Owned(new)));
+        changed = true;
+    }
+    // CAS-1: байты кода уже не те, что в тождестве образа — эпохи нет до
+    // конца сеанса.
+    if changed {
+        crate::cache::on_patch(db);
     }
     Ok(())
 }

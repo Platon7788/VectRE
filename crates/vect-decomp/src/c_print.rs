@@ -62,7 +62,7 @@ pub use types::types_for_func;
 use types::{bind_params, emit_struct_defs, struct_ptr_ty, try_emit_typed_mem};
 
 /// Покрытие фрагмента напечатанного C: строка и колонки в байтах UTF-8.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Span {
     /// 1-based номер строки в [`Decompiled::text`].
     pub line: u32,
@@ -78,7 +78,7 @@ pub struct Span {
 
 /// Имя символа с адресом в тексте C (C-SPAN): строка и колонки — как у
 /// [`Span`], ровно байты напечатанного имени.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SymbolSpan {
     /// 1-based номер строки в [`Decompiled::text`].
     pub line: u32,
@@ -91,7 +91,7 @@ pub struct SymbolSpan {
 }
 
 /// Символ, имя которого напечатано.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Symbol {
     /// Функция по адресу входа: заголовок и прямые вызовы.
     Function(u64),
@@ -100,7 +100,7 @@ pub enum Symbol {
 }
 
 /// Напечатанный C, спаны покрытия и диагностики печати.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Decompiled {
     /// Текст C; перевод строки — `'\n'` даже на Windows.
     pub text: String,

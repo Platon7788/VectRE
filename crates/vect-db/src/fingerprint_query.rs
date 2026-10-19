@@ -15,7 +15,7 @@ use crate::queries::{Function, cfg, disassembler, functions};
 use crate::{Db, ImageInput, PageSource, code_relocations, imports, pointer_relocations};
 
 /// Отпечатки одной функции.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FunctionFingerprint {
     pub entry: u64,
     pub shallow: Shallow,
@@ -80,7 +80,16 @@ fn image_env(db: &dyn Db, img: ImageInput) -> ImageEnv {
 /// Отпечатки всех найденных функций образа ([`functions`]) по возрастанию
 /// входа. Функция без инструкций (вход не в коде) тоже в списке — с
 /// `insns == 0`; решать, считать ли её, — вызывающему.
+///
+/// CAS-1: продукт кэша — не мемо salsa, но эпоха образа та же.
 pub fn fingerprints(db: &dyn Db, img: ImageInput) -> Vec<FunctionFingerprint> {
+    crate::cache::serve::<crate::cache::products::Fingerprints>(db, img, 0, || {
+        fingerprints_compute(db, img)
+    })
+}
+
+/// Тело [`fingerprints`] — без кэша.
+pub(crate) fn fingerprints_compute(db: &dyn Db, img: ImageInput) -> Vec<FunctionFingerprint> {
     let _prof = prof_core::profile_scope!("db::fingerprints", category = "db");
     let env = image_env(db, img);
     let dis = disassembler(img.parsed(db).bits());

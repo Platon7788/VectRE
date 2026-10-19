@@ -15,7 +15,7 @@ use crate::{Db, ImageInput};
 
 /// Итог кадра, который показывает заголовок функции в листинге: сошёлся ли
 /// кадр целиком, сколько выходов `ret` и хвостовых переходов.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FrameFacts {
     /// Кадр посчитан целиком, без диагностик (`Partial::done`).
     pub balanced: bool,
@@ -29,7 +29,7 @@ pub struct FrameFacts {
 
 /// Локальные итоги функции: [`FrameFacts`] и сигнатура без вызываемых и
 /// вызывающих.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LocalFacts {
     pub frame: FrameFacts,
     pub signature: Partial<Signature>,
@@ -44,6 +44,13 @@ pub struct LocalFacts {
 #[salsa::tracked(returns(ref))]
 pub fn local_facts<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> LocalFacts {
     let _prof = prof_core::profile_scope!("db::local_facts", "{:#x}", f.entry(db));
+    crate::cache::serve::<crate::cache::products::Local>(db, img, f.entry(db), || {
+        local_facts_compute(db, img, f)
+    })
+}
+
+/// Тело [`local_facts`] — без кэша.
+fn local_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> LocalFacts {
     let entry = f.entry(db);
     let abi = abi_of(db, img);
     let t = transient(db, img, f);
