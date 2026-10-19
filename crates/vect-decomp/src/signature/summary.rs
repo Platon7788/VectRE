@@ -34,7 +34,7 @@
 //! (`push ecx` … `pop ecx`) кадр слотом `Saved` не называет — он уходит в
 //! `may_write`: это консервативно и измеряется оракулом `summary_oracle`.
 
-use super::exit_paths::{exits, is_entry_of, noreturn, restores};
+use super::exit_paths::{is_entry_of, noreturn, restores};
 use super::*;
 use crate::abi::xmm;
 
@@ -46,6 +46,8 @@ pub enum WriteBy {
     /// Только результат вызова (волатильный слот после `call`): допущение
     /// ABI о вызываемом.
     Call,
+    /// Выхода не видно, а `noreturn` не доказан: портиться может всё.
+    Unknown,
 }
 
 /// Регистр, который функция может оставить не таким, каким получила.
@@ -218,22 +220,29 @@ fn summarize(
     s.purge = if abi.bits == 64 { 0 } else { frame.purge.unwrap_or(0) };
     s.noreturn = noreturn(ssa, frame, meter)?;
 
-    let ex = exits(ssa, frame, meter)?;
-    s.exits_assumed = ex.assumed;
+    let ex = exit_points(ssa, frame, meter)?;
+    s.exits_assumed = ex.returns == 0 && ex.leaves > 0;
     if ex.points.is_empty() {
-        // Выхода нет: сохранять и портить не для кого.
+        if !s.noreturn {
+            // Выхода не видно, а «не возвращает» не доказано: обещать
+            // сохранение нечем.
+            s.may_write =
+                universe.iter().map(|&reg| Written { reg, by: WriteBy::Unknown }).collect();
+        }
         return Ok(s);
     }
     let proof =
-        if frame.calls.is_empty() && !ex.assumed { Proof::Proven } else { Proof::AssumedCallee };
+        if frame.calls.is_empty() && ex.leaves == 0 { Proof::Proven } else { Proof::AssumedCallee };
     let ret_slots: Vec<Varnode> =
         std::iter::once(abi.ret_int).chain(abi.ret_hi).chain(abi.ret_float).collect();
     for r in universe {
         meter.spend_ops(1)?;
         let mut acc = Sources::default();
         let mut written_everywhere = true;
-        for &(block, index) in &ex.points {
-            let mut here = Sources::default();
+        for &(block, index, leaves) in &ex.points {
+            // Уход в чужую функцию (хвост, косвенный переход): её волатильные
+            // по ABI портятся, как и после `call` (вызову это делает SSA).
+            let mut here = Sources { call: leaves && !abi.is_nonvolatile(r), ..Sources::default() };
             for v in reaching(ssa, &calls_map, &entries, block, index, r) {
                 classify(ssa, frame, &defs, &phis, abi, v, r, &mut here, meter)?;
             }
@@ -253,6 +262,43 @@ fn summarize(
         }
     }
     Ok(s)
+}
+
+/// Точки, где управление уходит из функции, и сколько из них — `Return`.
+struct ExitPoints {
+    /// (блок, операция, уходит ли управление в чужую функцию).
+    points: Vec<(usize, usize, bool)>,
+    returns: usize,
+    /// Хвостовые переходы и косвенные переходы без известных целей.
+    leaves: usize,
+}
+
+/// Все выходы функции сразу: `Return`, хвостовые `Branch`/`CBranch` кадра и
+/// `BranchInd` блока без преемников (переход по неразрешённой таблице или
+/// хвост через регистр). У сигнатуры выходы — `Return`, а хвосты лишь при их
+/// отсутствии; сводке нужен каждый путь наружу: регистр, испорченный перед
+/// хвостом к соседу, — испорчен.
+fn exit_points(ssa: &SsaFunc, frame: &Frame, meter: &mut Meter) -> Result<ExitPoints, Exhausted> {
+    let tails: ImageHashSet<u64> = frame.tails.iter().map(|&(at, _)| at).collect();
+    let mut ex = ExitPoints { points: Vec::new(), returns: 0, leaves: 0 };
+    for (bi, b) in ssa.blocks.iter().enumerate() {
+        for (oi, op) in b.ops.iter().enumerate() {
+            meter.spend_ops(1)?;
+            let leaves = match op.code {
+                OpCode::Return => false,
+                OpCode::Branch | OpCode::CBranch if tails.contains(&op.addr) => true,
+                OpCode::BranchInd if b.succs.is_empty() => true,
+                _ => continue,
+            };
+            if leaves {
+                ex.leaves += 1;
+            } else {
+                ex.returns += 1;
+            }
+            ex.points.push((bi, oi, leaves));
+        }
+    }
+    Ok(ex)
 }
 
 /// Источники версий регистра на выходе.

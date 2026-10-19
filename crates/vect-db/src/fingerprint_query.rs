@@ -25,7 +25,8 @@ pub struct FunctionFingerprint {
 }
 
 /// Что отпечатку нужно знать об образе.
-struct ImageEnv {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImageEnv {
     /// Места релокаций в коде, по возрастанию.
     sites: Vec<u64>,
     /// Релокаций у образа нет совсем: абсолютный адрес узнаётся по значению.
@@ -54,6 +55,20 @@ impl FingerprintEnv for ImageEnv {
     fn is_image_rva(&self, value: u64) -> bool {
         (self.first_rva..self.end - self.base).contains(&value)
     }
+}
+
+/// Среда отпечатка образа — один раз на образ (CS-1: мелкий отпечаток одной
+/// функции в [`crate::LocalFacts`] не строит её заново на каждую функцию).
+#[salsa::tracked(returns(ref))]
+pub(crate) fn fingerprint_env(db: &dyn Db, img: ImageInput) -> ImageEnv {
+    image_env(db, img)
+}
+
+/// Мелкий отпечаток одной функции (FID-1) — тот же, что в [`fingerprints`].
+pub(crate) fn shallow_of<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Shallow {
+    let dis = disassembler(img.parsed(db).bits());
+    let code = PageSource::new(db, img);
+    shallow_fingerprint(&code, &dis, cfg(db, img, f), fingerprint_env(db, img))
 }
 
 fn image_env(db: &dyn Db, img: ImageInput) -> ImageEnv {
@@ -91,14 +106,14 @@ pub fn fingerprints(db: &dyn Db, img: ImageInput) -> Vec<FunctionFingerprint> {
 /// Тело [`fingerprints`] — без кэша.
 pub(crate) fn fingerprints_compute(db: &dyn Db, img: ImageInput) -> Vec<FunctionFingerprint> {
     let _prof = prof_core::profile_scope!("db::fingerprints", category = "db");
-    let env = image_env(db, img);
+    let env = fingerprint_env(db, img);
     let dis = disassembler(img.parsed(db).bits());
     let code = PageSource::new(db, img);
     let shallow: Vec<(u64, Shallow)> = functions(db, img)
         .iter()
         .map(|&entry| {
             let g = cfg(db, img, Function::new(db, entry));
-            (entry, shallow_fingerprint(&code, &dis, g, &env))
+            (entry, shallow_fingerprint(&code, &dis, g, env))
         })
         .collect();
     let graph: ImageHashMap<u64, (Hash, Vec<u64>)> =

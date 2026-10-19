@@ -67,7 +67,7 @@ mod signature_query;
 pub(crate) mod transient;
 pub use transient::transient_divergence;
 
-pub use local::{FrameFacts, LocalFacts, frame_facts, local_facts, local_signature};
+pub use local::{FrameFacts, LocalFacts, frame_facts, local_facts, local_signature, local_summary};
 use provenance::{inherit, inherit_all};
 use signature_query::direct_calls_of;
 pub(crate) use signature_query::signature_compute;
