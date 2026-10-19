@@ -181,18 +181,21 @@ use crate::abi::{Abi, Convention};
 use crate::frame::{Frame, Rel, Slot, SlotKind};
 use crate::{Budget, Diagnostic, DiagnosticKind, Exhausted, Meter, Partial};
 
+mod compose;
 mod dead_inputs;
 mod exit_paths;
 mod sites;
 mod summary;
+mod summary_passes;
 
+pub use compose::{Callee, Summary, compose};
 use exit_paths::{exits, infer_return, noreturn, preserved};
 use sites::{call_ops, entry_values, reaching};
 pub use sites::{caller_site, caller_sites, reaching_versions};
 pub(crate) use sites::{caller_site_in, reaching_in};
 pub use summary::{
-    Kept, KeptHow, LocalSummary, Proof, SummaryCall, WriteBy, Written, local_summary,
-    summary_registers,
+    CallPass, Kept, KeptHow, LocalSummary, PASSES_MAX, Proof, RegDeps, SITES_MAX, SummaryCall,
+    WriteBy, Written, local_summary, summary_registers,
 };
 
 /// Насколько ядро ручается за утверждение сигнатуры.
