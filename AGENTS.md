@@ -172,6 +172,15 @@ local scratch and never required to build, test or pass a gate.
 (TGT-1: тесты — только таблицы строк; `check` ~35 ГБ, `check` + `gates` —
 пик ~43 ГБ, страж снимает `incremental` `debug` перед поздними воротами).
 
+**`D:\vt` — незаменимые данные владельца** (2026-10-19): корпус сигнатур
+`D:\vt\vectre-sigcorpus`, `VECTRE-SIGPACK-V2.md`, `imports`, `work`, `attic`.
+Никогда не удалять, не перемещать, не перезаписывать и не «чистить» —
+ни командой, ни тестом, ни скриптом. Инструменты его только читают
+(`vectre sigdb import` читает корпус, пишет в `<каталог артефактов>\sigdb`).
+База `.vsig` пересобирается из корпуса за ~1 мин, корпус — нет. Копия —
+`E:\backup\vt` (`robocopy D:\vt E:\backup\vt /MIR`), обновлять после
+каждого пополнения корпуса; нужна и копия вне этой машины.
+
 ## Размер файлов / File size
 Owner's standing rule (2026-10-02): **no `.rs` file over 1000 lines**,
 target ≤ 700. Every line counts (docs, comments, blanks, tests). The xtask

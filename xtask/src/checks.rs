@@ -149,6 +149,11 @@ const GATES: &[Step] = &[
     // с версией (`xtask/cache_digests.txt`).
     step("cache_gate", &["test", "--workspace", "--release", "--test", "cache_gate"]),
     step("cache_versions", &["test", "--workspace", "--release", "--test", "cache_versions"]),
+    // SIG-0: база сигнатур на всём корпусе `vectre-sigpack/2` (PE x86/x64) —
+    // ни один пакет не отвергнут, каждая запись равна записи пакета,
+    // индексы ровно по записям, повторный импорт пуст, открытие и поиск
+    // с порогами.
+    step("sigdb_gate", &["test", "--workspace", "--release", "--test", "sigdb_gate"]),
     step("mirror_test", &["test", "--workspace", "--release", "--test", "mirror_test"]),
     // MG-3: GUI-хост MCP (App без окна) == отдельный `vectre-mcp` на пяти
     // системных образах (`#[ignore]` в обычном прогоне) и корпусе.

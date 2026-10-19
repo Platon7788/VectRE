@@ -87,6 +87,16 @@ pub fn cache_dir() -> Option<Located> {
     artifacts_dir().map(|l| Located { path: l.path.join(CACHE_SUBDIR), source: l.source })
 }
 
+/// Подкаталог базы сигнатур функций (SIG-0) под каталогом артефактов.
+pub const SIGDB_SUBDIR: &str = "sigdb";
+
+/// База сигнатур функций: `<каталог артефактов>\sigdb` — у GUI,
+/// `vectre-mcp` и `vectre` одна.
+#[must_use]
+pub fn sigdb_dir() -> Option<Located> {
+    artifacts_dir().map(|l| Located { path: l.path.join(SIGDB_SUBDIR), source: l.source })
+}
+
 /// Записать каталог артефактов в файл расположений (`None` или пустой —
 /// снять: снова по умолчанию). Прочие строки файла сохраняются; запись —
 /// через временный файл.

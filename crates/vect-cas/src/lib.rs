@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use epoch::{COMPACT_OVER, EpochStore};
-pub use segment::{Tag, tag, tag_name};
+pub use segment::{Header, SegmentError, SegmentFile, SegmentWriter, Tag, tag, tag_name};
 pub use space::Evicted;
 
 /// Наносекунды с начала эпохи Unix (имена файлов, без часов в значениях).

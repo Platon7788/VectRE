@@ -1,0 +1,30 @@
+[package]
+name = "vect-sig"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+license.workspace      = true
+publish.workspace      = true
+
+# SIG-0: база сигнатур функций — формат `.vsig` на сегменте `vect-cas`,
+# импорт корпуса `vectre-sigpack/2`, манифест с поколениями. Сопоставление
+# (отпечаток функции, проход по образу) — rdex K7 → SIG-1.
+[dependencies]
+vect-cas.workspace   = true
+# Записи пакетов — JSONL в zstd: чистый Rust (zstd — C), уже в графе.
+ruzstd     = { version = "0.9.1", default-features = false, features = ["std"] }
+serde.workspace      = true
+serde_json.workspace = true
+base64.workspace     = true
+sha2.workspace       = true
+thiserror.workspace  = true
+tracing.workspace    = true
+twox-hash  = { version = "2.1", default-features = false, features = ["std", "xxhash3_64"] }
+
+[dev-dependencies]
+# Ворота: пропуск без корпуса — паника в строгом режиме (`test_input`).
+vect-image.workspace = true
+
+[lints]
+workspace = true

@@ -84,6 +84,7 @@ vect-lift     = { path = "crates/vect-lift" }
 vect-db       = { path = "crates/vect-db" }
 # CAS-1: кэш производного анализа (сегменты эпохи образа).
 vect-cas      = { path = "crates/vect-cas" }
+vect-sig      = { path = "crates/vect-sig" }
 vect-print    = { path = "crates/vect-print" }
 vect-decomp   = { path = "crates/vect-decomp" }
 vect-deobf    = { path = "crates/vect-deobf" }

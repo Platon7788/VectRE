@@ -121,7 +121,7 @@ the CLI `vectre.exe` and the standalone MCP server `vectre-mcp.exe`.
 
 ## Workspace layout
 
-Eighteen crates, each single-responsibility:
+Twenty crates, each single-responsibility:
 
 | Crate              | Role                                                                 |
 | ------------------ | -------------------------------------------------------------------- |
@@ -137,6 +137,8 @@ Eighteen crates, each single-responsibility:
 | `vect-types`       | Confidence / Rel / Diagnostic — shared type language                 |
 | `vect-db`          | Salsa 2026 database, tracked queries (`functions`, `signature`, …)   |
 | `vect-project`     | `.vectre` on redb: images, function index, rename / comment journal  |
+| `vect-cas`         | Content-addressed cache of derived analysis: immutable VSEG segments |
+| `vect-sig`         | Function-signature database `.vsig`: sigpack import, indexes, readers |
 | `vect-print`       | Text printers used by both CLI and MCP so their outputs match        |
 | `vect-cli`         | `vectre` CLI subcommands                                             |
 | `vect-mcp`         | MCP tools for both hosts (`vectre-mcp`, GUI host), task manager      |

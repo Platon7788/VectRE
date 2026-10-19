@@ -5887,6 +5887,7 @@ name = "vect-cas"
 version = "0.1.0"
 dependencies = [
  "lz4_flex",
+ "thiserror 2.0.21",
  "tracing",
  "twox-hash",
  "vect-perf",
@@ -5910,6 +5911,7 @@ dependencies = [
  "vect-perf",
  "vect-print",
  "vect-project",
+ "vect-sig",
  "vect-symbols",
  "vect-vir-interp",
 ]
@@ -6103,6 +6105,22 @@ dependencies = [
  "thiserror 2.0.21",
  "vect-image",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "vect-sig"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tracing",
+ "twox-hash",
+ "vect-cas",
+ "vect-image",
 ]
 
 [[package]]
