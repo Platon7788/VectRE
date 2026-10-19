@@ -313,9 +313,12 @@ fn referenced_literals_of_any_length_are_found() {
     );
 }
 
+/// Строка эталона: символ, вид и найдена ли только ссылкой, текст.
+type Expected = (String, Option<(StringKind, bool)>, String);
+
 /// `literals.expected`: символ, вид (`StringKind` или `none`; с `ref:` —
 /// находится только ссылкой), текст.
-fn expected() -> Vec<(String, Option<(StringKind, bool)>, String)> {
+fn expected() -> Vec<Expected> {
     let path = corpus_dir().join("strings").join("literals.expected");
     let text = std::fs::read_to_string(&path).unwrap();
     text.lines()
