@@ -238,3 +238,52 @@ fn an_exhausted_budget_gives_the_bottom_summary() {
     assert_eq!(p.diagnostics[0].kind, DiagnosticKind::BudgetExhausted);
     assert_eq!(p.value, LocalSummary::bottom(FP));
 }
+
+/// Хвост отдаёт цели и волатильные ABI: нетронутый `rdx` перед `jmp` —
+/// испорчен целью по допущению, как после `call`.
+#[test]
+fn a_tail_leaves_volatile_registers_to_its_target() {
+    let ssa = build(64, |a| {
+        a.mov(ecx, 1)?;
+        a.jmp(ORIGIN + 0x1000)
+    });
+    let s = summary(64, &ssa);
+    assert_eq!(written(&s, RDX), Some(WriteBy::Call));
+    assert_eq!(written(&s, xmm(0)), Some(WriteBy::Call));
+    assert_eq!(s.keeps(RSI).map(|k| k.proof), Some(Proof::AssumedCallee));
+    assert_partition(64, &s);
+}
+
+/// Возврат и хвост в одной функции: выходы — оба, и регистр, испорченный
+/// только на пути к хвосту, испорчен.
+#[test]
+fn a_tail_beside_a_return_is_an_exit_too() {
+    let ssa = build(64, |a| {
+        let mut tail = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jne(tail)?;
+        a.xor(eax, eax)?;
+        a.ret()?;
+        a.set_label(&mut tail)?;
+        a.mov(r8d, 5)?;
+        a.jmp(ORIGIN + 0x1000)
+    });
+    let s = summary(64, &ssa);
+    assert!(!s.exits_assumed);
+    assert_eq!(written(&s, vect_decomp::abi::R8), Some(WriteBy::Own));
+    assert_eq!(s.keeps(RBX).map(|k| k.proof), Some(Proof::AssumedCallee));
+    assert_partition(64, &s);
+}
+
+/// Переход через регистр без известных целей — выход в чужую функцию.
+#[test]
+fn an_indirect_jump_without_targets_is_an_exit() {
+    let ssa = build(64, |a| {
+        a.mov(eax, ecx)?;
+        a.jmp(rdx)
+    });
+    let s = summary(64, &ssa);
+    assert_eq!(written(&s, RAX), Some(WriteBy::Own));
+    assert!(!s.may_write.iter().any(|w| w.by == WriteBy::Unknown));
+    assert_partition(64, &s);
+}
