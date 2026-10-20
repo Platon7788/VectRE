@@ -165,7 +165,8 @@ pub fn seed_machine(st: &State, bits: u32, image: Option<&ImageMap>) -> Machine 
 /// которой построена `ssa` (`build_ssa_with_purges`). Обе машины её
 /// получают: Low двигает стек по ней в `callee_pops`, SSA — константой
 /// построителя, и без неё у Low-стороны `ret` вызывающего читал бы другой
-/// адрес возврата. Пустая таблица — поведение прежнее.
+/// адрес возврата. Пустая таблица — поведение прежнее. Что вызов не портит
+/// ([`vect_ir::SsaFunc::call_keeps`], CS-3), Low-сторона берёт из `ssa`.
 pub fn compare_one(
     lifted: &LiftedFunc,
     ssa: &SsaFunc,
@@ -178,6 +179,9 @@ pub fn compare_one(
     let mut m_ssa = seed_machine(st, bits, image);
     m_low.set_purges(purges.clone());
     m_ssa.set_purges(purges.clone());
+    // CS-3: Low портит за вызовом то же, что SSA (её таблица сохранённых
+    // слотов); `run_ssa` берёт таблицу из самой SSA.
+    m_low.set_call_keeps(ssa.call_keeps.clone());
     // Интринсик — хеш входов (RV-F3): Low ≡ SSA проверяется и за ним, а не
     // до первого `addsd`. Не в `seed_machine`: её берут и ворота High/C, у
     // исполнителей которых модели интринсика нет.

@@ -194,7 +194,7 @@ impl Machine {
                 }
                 if let Some(t) = self.next.take() {
                     if crate::is_call(&low) {
-                        self.clobber(op.addr)?;
+                        self.clobber_except(op.addr, f.call_keeps.at(op.addr))?;
                         for &v in call_results.get(&op.addr).into_iter().flatten() {
                             if let Location::Slot(slot) = f.values[v.index()].location {
                                 self.define(f, vals, v, clobber::synthetic(op.addr, &slot))?;
