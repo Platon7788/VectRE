@@ -68,3 +68,94 @@ impl Project {
         Ok(self.rekey_image(r.id, &old, &image.sha256())?.then_some(r.id))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::samples::{self, store_path};
+
+    const OLD: [u8; 32] = [0x11; 32];
+    const NEW: [u8; 32] = [0x22; 32];
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vect-project-rekey-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Образ папки дампа с ключом `sha256` и ключом до F24 `legacy`.
+    fn folder_image(sha256: [u8; 32], legacy: Option<[u8; 32]>) -> PreparedImage {
+        PreparedImage::snapshot_for_test("D:/dumps/app_dump", sha256, legacy)
+    }
+
+    /// Хранилище под ключом `sha256` с именем `name` по RVA 0x1000.
+    fn store_with(samples_dir: &Path, sha256: [u8; 32], name: &str) -> PathBuf {
+        let path = store_path(samples_dir, &sha256);
+        let p = samples::ensure(&path, &folder_image(sha256, None)).unwrap();
+        p.rename_function(p.sample_image_id().unwrap(), 0x1000, name).unwrap();
+        path
+    }
+
+    fn name_in(path: &Path, sha256: [u8; 32]) -> Option<String> {
+        let p = Project::open(path).unwrap();
+        p.check_sample(&sha256).unwrap();
+        p.name_of(p.sample_image_id().unwrap(), 0x1000).unwrap()
+    }
+
+    #[test]
+    fn only_the_old_store_moves_under_the_new_key_with_its_knowledge() {
+        let d = dir("only-v1");
+        let old = store_with(&d, OLD, "kept");
+        let r = samples::resolve(&d, &folder_image(NEW, Some(OLD))).unwrap();
+        assert_eq!(r.path, store_path(&d, &NEW));
+        assert!(r.note.as_deref().is_some_and(|n| n.contains("moved")), "{:?}", r.note);
+        assert!(!old.exists(), "the old file goes after the new one is in place");
+        assert_eq!(name_in(&r.path, NEW).as_deref(), Some("kept"));
+        let leftovers: Vec<_> = std::fs::read_dir(r.path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temporary file left");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_the_new_store_is_taken_as_it_is() {
+        let d = dir("only-v2");
+        let new = store_with(&d, NEW, "v2");
+        let r = samples::resolve(&d, &folder_image(NEW, Some(OLD))).unwrap();
+        assert_eq!((r.path.as_path(), r.note.as_deref()), (new.as_path(), None));
+        assert_eq!(name_in(&new, NEW).as_deref(), Some("v2"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn with_both_stores_the_new_one_is_used_and_the_old_one_is_left_alone() {
+        let d = dir("both");
+        let old = store_with(&d, OLD, "v1");
+        let new = store_with(&d, NEW, "v2");
+        let r = samples::resolve(&d, &folder_image(NEW, Some(OLD))).unwrap();
+        assert_eq!(r.path, new);
+        assert!(r.note.as_deref().is_some_and(|n| n.contains("two sample stores")), "{:?}", r.note);
+        assert_eq!(name_in(&new, NEW).as_deref(), Some("v2"));
+        assert_eq!(name_in(&old, OLD).as_deref(), Some("v1"), "the old store is not touched");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_project_record_under_the_old_key_is_adopted_in_place() {
+        let d = dir("project");
+        let p = Project::create(&d.join("p.vectre")).unwrap();
+        let id = p.add_prepared(&folder_image(OLD, None)).unwrap();
+        p.rename_function(id, 0x1000, "kept").unwrap();
+        assert_eq!(p.adopt_legacy_key(&folder_image(NEW, None)).unwrap(), None, "no legacy key");
+        assert_eq!(p.adopt_legacy_key(&folder_image(NEW, Some(OLD))).unwrap(), Some(id));
+        assert_eq!(p.image(id).unwrap().unwrap().sha256, NEW);
+        assert_eq!(p.name_of(id, 0x1000).unwrap().as_deref(), Some("kept"));
+        assert_eq!(p.images().unwrap().len(), 1, "no second record");
+        drop(p);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

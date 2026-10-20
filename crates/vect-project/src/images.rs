@@ -209,6 +209,25 @@ impl PreparedImage {
         })
     }
 
+
+    /// Папка дампа с ключом `sha256` и ключом до F24 `legacy` — для тестов
+    /// переноса ключа (файл не читается).
+    #[cfg(test)]
+    pub(crate) fn snapshot_for_test(
+        path: &str,
+        sha256: [u8; 32],
+        legacy: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            path: path.to_owned(),
+            kind: ImageKind::Snapshot,
+            pdb: None,
+            sha256,
+            legacy_sha256: legacy,
+            region: None,
+        }
+    }
+
     /// RGN-3: ответ сырого региона; у прочих `None`.
     #[must_use]
     pub fn region(&self) -> Option<vect_image::RegionParams> {

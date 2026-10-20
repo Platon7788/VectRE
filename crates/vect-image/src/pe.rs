@@ -3,7 +3,7 @@ use std::path::Path;
 
 use rdex::facts::{
     ByteSource as _, Chunk, FunctionMap, GapKind, LoadNote, MAX_IMAGE_SIZE, ModuleInfo,
-    ParsedImage, PeImage, PeLoadError, Stretch, is_cancelled, read_pe_exports_from_memory,
+    ParsedImage, PeImage, PeLoadError, is_cancelled, read_pe_exports_from_memory,
 };
 
 use crate::cancel::{Cancel, Cancelled};
@@ -907,73 +907,7 @@ impl Image {
                     at = at.saturating_add(n);
                 }
             }
-            Inner::Dump(d) => {
-                let end = addr.saturating_add(len);
-                let mut at = addr;
-                while at < end {
-                    let Some(run) = d.bytes_from(at) else {
-                        // Кусок файла, который rdex не одалживает (файл на
-                        // сетевом томе читается окнами), — копией, по
-                        // мегабайту.
-                        if d.pieced().is_some()
-                            && let Stretch::Held { end: held } = d.memory().stretch_at(at)
-                            && held > at
-                        {
-                            let n = (held.min(end) - at).min(1 << 20);
-                            if let Some(bytes) = d.bytes_cow(at, n as usize) {
-                                match out.last_mut() {
-                                    Some(last) if last.addr + last.bytes.len() as u64 == at => {
-                                        last.bytes.to_mut().extend_from_slice(&bytes);
-                                    }
-                                    _ => out.push(ByteStretch {
-                                        addr: at,
-                                        bytes: Cow::Owned(bytes.into_owned()),
-                                        zero_after: 0,
-                                    }),
-                                }
-                                at += n;
-                                continue;
-                            }
-                        }
-                        // Дырка: докуда в ней нечего читать, память дампа
-                        // знает без чтения (`stretch_at`). С R26.3 и вид с
-                        // образами с диска отвечает `Absent { end }` до
-                        // следующего захваченного диапазона, куска с диска
-                        // или границы модуля — не `Unknown` (F12b обходил
-                        // это своим `next_held_after`, F26 его убрал).
-                        // `Held` без байт у `bytes_from` — не байты этого
-                        // обхода, шаг за него; `Unknown` — конец.
-                        match d.memory().stretch_at(at) {
-                            Stretch::Absent { end }
-                            | Stretch::Zero { end }
-                            | Stretch::Held { end }
-                                if end > at =>
-                            {
-                                at = end;
-                                continue;
-                            }
-                            _ => break,
-                        }
-                    };
-                    let take = run.len().min(usize::try_from(end - at).unwrap_or(usize::MAX));
-                    // Папка дампа (RGN-1) отдаёт байты окнами: окна встык —
-                    // один отрезок, как куски PE встык.
-                    match out.last_mut() {
-                        Some(last)
-                            if d.pieced().is_some()
-                                && last.addr + last.bytes.len() as u64 == at =>
-                        {
-                            last.bytes.to_mut().extend_from_slice(&run[..take]);
-                        }
-                        _ => out.push(ByteStretch {
-                            addr: at,
-                            bytes: Cow::Borrowed(&run[..take]),
-                            zero_after: 0,
-                        }),
-                    }
-                    at = at.saturating_add(take as u64);
-                }
-            }
+            Inner::Dump(d) => d.stretches(addr, len, &mut out),
         }
         out
     }
