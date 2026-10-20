@@ -25,6 +25,9 @@ pub enum Job {
     /// Открыть `.vectre` или PE/minidump. I/O только здесь, не в `App::new`.
     Open {
         path: PathBuf,
+        /// F24: каталог хранилищ образцов — перенести хранилище, записанное
+        /// под ключом папки дампа до F24 (`vect_project::samples::resolve`).
+        samples: Option<PathBuf>,
     },
     /// Persist a PE/minidump into an open `.vectre` and return its tab.
     AddImage {

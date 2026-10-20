@@ -230,7 +230,12 @@ impl Headless {
                 self.with_project(|p| match find(p)? {
                     // Кто-то записал его, пока мы хешировали.
                     Some(id) => Ok(id),
-                    None => Ok(p.add_prepared(&prepared)?),
+                    // F24: та же папка дампа под ключом до F24 (другой путь
+                    // записи) — запись переносится под новый ключ.
+                    None => match p.adopt_legacy_key(&prepared)? {
+                        Some(id) if prepared.legacy_sha256().is_some() => Ok(id),
+                        _ => Ok(p.add_prepared(&prepared)?),
+                    },
                 })?
             }
         };

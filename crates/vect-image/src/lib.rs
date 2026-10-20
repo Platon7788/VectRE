@@ -183,6 +183,6 @@ pub use region::{
 pub use relocs::PointerRelocations;
 pub use seeds::{SeedEntry, SeedKind};
 pub use snapshot::{
-    MANIFEST_NAME, SkippedModule, SnapshotInfo, SnapshotModule, SnapshotRegion, snapshot_folder,
-    snapshot_identity,
+    MANIFEST_NAME, SkippedModule, SnapshotInfo, SnapshotKeys, SnapshotModule, SnapshotRegion,
+    snapshot_folder, snapshot_identity, snapshot_keys,
 };

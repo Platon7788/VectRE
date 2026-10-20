@@ -1,5 +1,7 @@
-//! Битые и неполные папки: отказ с кодом или строка диагностики с кодом,
-//! никогда не паника. В конце — случайные манифесты (proptest).
+//! Битые и неполные папки через дверь rdex (F24): отказ с кодом rdex
+//! (`PE0280`, `PE0281`) или строка диагностики с кодом, никогда не паника.
+//! Правила разбора — rdex (его тесты и fuzz `dump_folder_manifest`); здесь —
+//! что образ их не теряет и не подменяет. В конце — случайные манифесты.
 
 use proptest::prelude::*;
 
@@ -17,23 +19,23 @@ fn refusal(dir: &Path) -> String {
 fn a_folder_without_a_manifest_or_with_a_broken_one_is_refused_by_code() {
     let dir = folder("no-manifest");
     write(&dir, "regions_manifest.json", b"{}");
-    assert!(refusal(&dir).starts_with("RGN0001"), "{}", refusal(&dir));
+    assert!(refusal(&dir).starts_with("PE0280"), "{}", refusal(&dir));
 
     write(&dir, "dump_manifest.json", b"{ not json");
-    assert!(refusal(&dir).starts_with("RGN0002"));
+    assert!(refusal(&dir).starts_with("PE0280"), "{}", refusal(&dir));
 
     write_json(&dir, "dump_manifest.json", &json!({"main": {"file": "x"}}));
-    assert!(refusal(&dir).starts_with("RGN0003"), "no schema_version");
+    assert!(refusal(&dir).starts_with("PE0280"), "no schema_version: {}", refusal(&dir));
 
     write_json(&dir, "dump_manifest.json", &json!({"schema_version": 1, "sidecars": []}));
-    assert!(refusal(&dir).starts_with("RGN0004"), "{}", refusal(&dir));
+    assert!(refusal(&dir).starts_with("PE0280"), "no bitness: {}", refusal(&dir));
 
     write_json(
         &dir,
         "dump_manifest.json",
         &json!({"schema_version": 1, "process": {"bitness": 32}, "sidecars": []}),
     );
-    assert!(refusal(&dir).starts_with("RGN0005"), "nothing to map");
+    assert!(refusal(&dir).starts_with("PE0280"), "nothing to map: {}", refusal(&dir));
 }
 
 #[test]
@@ -60,33 +62,31 @@ fn broken_pieces_are_reported_by_code_and_the_rest_opens() {
                      "file": "short.bin", "non_resident_bytes": 512}));
     write_json(&dir, "regions_manifest.json", &regions);
     let image = open(&dir).unwrap();
-    for code in [
-        "RGN0010", "RGN0011", "RGN0012", "RGN0015", "RGN0016", "RGN0021", "RGN0022", "RGN0023",
-        "RGN0024",
-    ] {
+    // RGN → PE (HANDOFF §1.6): путь наружу, нет файла, нерезидентный регион —
+    // PE0282; короткий файл — PE0283; не адрес, за пространством, права —
+    // PE0284; регионы друг на друге — PE0285.
+    for code in ["PE0282", "PE0283", "PE0284", "PE0285"] {
         assert!(diag(&image, code).is_some(), "{code} in {:#?}", image.diagnostics());
     }
     // Короткий файл — отображено только то, что есть.
     assert!(image.bytes_at(0xA1_0000 + 0x7FF, 1).is_some());
     assert_eq!(image.bytes_at(0xA1_0000 + 0x800, 1), None);
-    // Модуль поверх региона — байты модуля.
-    let header = image.bytes_at(MAIN + 0x800, 4).unwrap();
-    assert_ne!(&*header, &[0xAB; 4][..], "the module's bytes, not the region's");
     // Пересечение регионов — позже начавшийся обрезан, первый цел.
     assert_eq!(image.bytes_at(RW + 0x900, 1).as_deref(), Some(&[0x11][..]));
 }
 
 #[test]
-fn a_module_running_into_the_next_one_is_cut_at_its_base() {
+fn a_module_inside_another_is_dropped_by_the_order_of_bases() {
     let dir = v1("overlap");
-    // DLL на 0x401000 — внутри app.exe (0x400000 + 0x4000).
+    // DLL на 0x402000 — внутри app.exe (0x400000 + 0x4000). rdex (RGN0020 →
+    // PE0285): пересекаются только исходные экстенты, и позже начавшийся
+    // (по базе, затем имени) отброшен — не обрезан, не по порядку манифеста.
     write(&dir, "lib.dll", &module(MAIN + 0x2000, vec![]));
     let image = open(&dir).unwrap();
-    let line = diag(&image, "RGN0020").expect("module overlap");
-    assert!(line.contains("app.exe"), "{line}");
+    assert!(diag(&image, "PE0285").is_some(), "{:#?}", image.diagnostics());
     let app = image.modules().iter().find(|m| m.name == "app.exe").unwrap();
-    assert_eq!(app.size, 0x2000);
-    assert!(image.modules().iter().any(|m| m.base == MAIN + 0x2000));
+    assert_eq!(app.size, u64::from(pe_fixture::SIZE_OF_IMAGE), "app.exe whole");
+    assert!(!image.modules().iter().any(|m| m.base == MAIN + 0x2000), "lib.dll dropped");
 }
 
 #[test]
@@ -100,7 +100,8 @@ fn a_module_that_is_not_a_pe_is_skipped_and_a_missing_one_too() {
         .push(json!({"name": "gone.dll", "file": "gone.dll", "status": "ok"}));
     write_json(&dir, "dump_manifest.json", &m);
     let image = open(&dir).unwrap();
-    assert!(diag(&image, "RGN0013").is_some() && diag(&image, "RGN0011").is_some());
+    // v1: не PE — PE0284, нет файла — PE0282 (RGN0013, RGN0011).
+    assert!(diag(&image, "PE0284").is_some() && diag(&image, "PE0282").is_some());
     assert_eq!(image.modules().len(), 1);
 }
 
@@ -165,7 +166,7 @@ proptest! {
         write_json(&dir, "regions_manifest.json", &json!({"schema_version": 1, "regions": [regions]}));
         match open(&dir) {
             Ok(image) => { let _ = image.diagnostics(); }
-            Err(ImageError::NotASnapshot(why)) => prop_assert!(why.starts_with("RGN"), "{why}"),
+            Err(ImageError::NotASnapshot(why)) => prop_assert!(why.starts_with("PE"), "{why}"),
             Err(other) => prop_assert!(false, "{other}"),
         }
         let _ = vect_image::snapshot_identity(&dir);

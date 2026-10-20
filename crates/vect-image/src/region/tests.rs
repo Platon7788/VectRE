@@ -191,9 +191,19 @@ fn a_size_that_disagrees_with_the_name_is_a_line_not_a_refusal() {
 #[test]
 fn a_region_in_a_dump_folder_takes_its_bitness_and_points_at_it() {
     let d = dir("folder");
+    // Папка, которую дверь rdex открывает: v1, файл регионов называет этот
+    // регион (файла главного модуля нет — строка, не отказ).
     std::fs::write(
         d.join(crate::MANIFEST_NAME),
-        br#"{"schema_version":1,"process":{"name":"x.exe","bitness":64},"main":{"file":"x.exe"}}"#,
+        br#"{"schema_version":1,"process":{"name":"x.exe","bitness":64},"main":{"file":"x.exe"},
+            "loose_regions_manifest":"regions_manifest.json"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("regions_manifest.json"),
+        br#"{"schema_version":1,"bitness":64,"regions":[{"base":"0x400000","size":4096,
+            "protection":"RX","file":"region_0000000000400000_00001000_RX.bin",
+            "non_resident_bytes":0,"hints":[]}]}"#,
     )
     .unwrap();
     let path = write(&d, "region_0000000000400000_00001000_RX.bin", &code32());
@@ -222,4 +232,20 @@ fn pe_and_minidump_files_are_not_raw_regions() {
     let named = write(&d, "region_0000000000400000_00000008_R.bin", b"MZ\x90\0rest");
     assert!(matches!(raw_region(&named), RawRegion::Region(_)));
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn protections_of_the_dumper_map_to_permissions() {
+    use rdex::facts::Permission;
+    let bits = |s: &str| name::protection(s).map(|p| p.bits());
+    let rw = Permission::READ | Permission::WRITE;
+    assert_eq!(bits("R"), Some(Permission::READ.bits()));
+    assert_eq!(bits("RW"), Some(rw.bits()));
+    assert_eq!(bits("rx"), Some((Permission::READ | Permission::EXEC).bits()));
+    assert_eq!(bits("RWX"), Some((rw | Permission::EXEC).bits()));
+    assert_eq!(bits("WC"), Some(rw.bits()), "write-copy reads and writes");
+    assert_eq!(bits("WCX"), Some((rw | Permission::EXEC).bits()));
+    assert_eq!(bits("NA"), Some(Permission::NONE.bits()));
+    assert_eq!(bits(""), None);
+    assert_eq!(bits("RQ"), None);
 }

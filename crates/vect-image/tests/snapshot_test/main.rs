@@ -109,7 +109,7 @@ pub fn open(dir: &Path) -> Result<Image, ImageError> {
     Image::open_path_with(dir, &Cancel::none())
 }
 
-/// Строка диагностики с кодом `code`, если есть.
+/// Строка диагностики с кодом `code` (`RGN…` наш, `PE…` rdex), если есть.
 pub fn diag<'a>(image: &'a Image, code: &str) -> Option<&'a String> {
     image.diagnostics().iter().find(|l| l.starts_with(code))
 }

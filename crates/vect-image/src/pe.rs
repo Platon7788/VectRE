@@ -259,7 +259,7 @@ impl Image {
         if let Some(o) = crate::snapshot::open_path(path, cancel) {
             let o = o?;
             return Self::from_dump(o.dump, o.sections, o.modules, o.meta, o.diagnostics, cancel)
-                .map(|image| image.with_folder_passport(path));
+                .map(|image| image.with_folder_passport(o.seeds));
         }
         // RGN-3: сырой регион — по имени `region_…` или по ответу для пути.
         if let Some(o) = crate::region::open(path) {
@@ -761,22 +761,23 @@ impl Image {
         }
     }
 
-    /// Одолжит ли [`Self::bytes_lent`] эти байты — без их чтения: у папки
-    /// дампа (RGN-1) байты читаются окнами по требованию, и проверка
-    /// «одолжишь?» при нарезке страниц кода (`vect_db::PageMap`) не должна
-    /// читать весь код всех модулей при открытии.
+    /// Одолжит ли [`Self::bytes_lent`] эти байты. У образа из кусков файлов
+    /// (RGN-1, RGN-3) это ответ без чтения: rdex отображает файлы, и заём
+    /// не трогает их страниц; кусок, который rdex читает окнами (сетевой
+    /// том), не одалживается — страницы кода (`vect_db::PageMap`) берут его
+    /// копией по требованию.
     pub fn can_lend(&self, addr: u64, len: usize) -> bool {
-        match &self.inner {
-            Inner::Dump(d) if d.snapshot().is_some() => d.can_lend(addr, len),
-            _ => self.bytes_lent(addr, len).is_some(),
-        }
+        self.bytes_lent(addr, len).is_some()
     }
 
-    /// Сколько байт папки дампа прочитано в память (RGN-1, замер); у PE и
-    /// минидампа — `None`.
+    /// Сколько байт прочитало открытие образа из кусков файлов (RGN-1:
+    /// манифесты, страницы заголовков модулей и приложения дампера — дверь
+    /// rdex `DumpFolder::load`; RGN-3: 0) — замер ленивого открытия. Байты
+    /// анализа дальше идут через отображение файлов и сюда не считаются. У
+    /// PE и минидампа — `None`.
     pub fn snapshot_bytes_read(&self) -> Option<u64> {
         match &self.inner {
-            Inner::Dump(d) => d.snapshot().map(|m| m.bytes_read()),
+            Inner::Dump(d) => d.pieced(),
             Inner::Pe(_) => None,
         }
     }
@@ -911,6 +912,29 @@ impl Image {
                 let mut at = addr;
                 while at < end {
                     let Some(run) = d.bytes_from(at) else {
+                        // Кусок файла, который rdex не одалживает (файл на
+                        // сетевом томе читается окнами), — копией, по
+                        // мегабайту.
+                        if d.pieced().is_some()
+                            && let Stretch::Held { end: held } = d.memory().stretch_at(at)
+                            && held > at
+                        {
+                            let n = (held.min(end) - at).min(1 << 20);
+                            if let Some(bytes) = d.bytes_cow(at, n as usize) {
+                                match out.last_mut() {
+                                    Some(last) if last.addr + last.bytes.len() as u64 == at => {
+                                        last.bytes.to_mut().extend_from_slice(&bytes);
+                                    }
+                                    _ => out.push(ByteStretch {
+                                        addr: at,
+                                        bytes: Cow::Owned(bytes.into_owned()),
+                                        zero_after: 0,
+                                    }),
+                                }
+                                at += n;
+                                continue;
+                            }
+                        }
                         // Дырка: докуда в ней нечего читать, память дампа
                         // знает без чтения (`stretch_at`). С R26.3 и вид с
                         // образами с диска отвечает `Absent { end }` до
@@ -936,7 +960,7 @@ impl Image {
                     // один отрезок, как куски PE встык.
                     match out.last_mut() {
                         Some(last)
-                            if d.snapshot().is_some()
+                            if d.pieced().is_some()
                                 && last.addr + last.bytes.len() as u64 == at =>
                         {
                             last.bytes.to_mut().extend_from_slice(&run[..take]);

@@ -610,7 +610,8 @@ impl App {
 
     /// Только `send(Job)`: `Project::open` / magic — на рабочем потоке.
     pub fn queue_open(&mut self, path: PathBuf) {
-        self.worker.send(Job::Open { path });
+        let samples = self.sample_store_dir();
+        self.worker.send(Job::Open { path, samples });
     }
 
     /// Аргументы старта и пути второго запуска (MG-7): каждый — как

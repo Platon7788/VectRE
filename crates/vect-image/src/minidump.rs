@@ -26,7 +26,6 @@
 
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::Arc;
 
 use rdex::facts::{
     CapturedRegion, CrashSummary, DiskImageOptions, DiskImageOutcome, DiskImageRefusal,
@@ -39,7 +38,6 @@ use rdex::facts::{
 use crate::cancel::{Cancel, Cancelled};
 use crate::module_index::ModuleIndex;
 use crate::pe::{ImageError, Module, Section};
-use crate::snapshot::SnapshotMemory;
 
 /// Один из трёх списков модулей в `PEB_LDR_DATA`. Копия
 /// `RdexLdrList`, не завязанная на non-exhaustive: если rdex добавит
@@ -225,26 +223,28 @@ pub(crate) struct DumpImage {
     /// Почему у модуля без страницы заголовков нет образа с диска — по
     /// строке на модуль, по возрастанию (F26, R26.3): в диагностику образа.
     pub(crate) no_disk_image: Vec<String>,
-    /// RGN-1: память папки дампа (та же, что `memory`), когда образ — папка.
-    /// Её байты читаются окнами, и диапазон через границу окна образ
-    /// собирает копией (`Image::bytes_at`).
-    snapshot: Option<Arc<SnapshotMemory>>,
+    /// RGN-1 / RGN-3: образ — куски файлов (папка дампа, сырой регион), а
+    /// не минидамп: сколько байт прочитало открытие (манифесты, страницы
+    /// заголовков модулей — дверь rdex; у региона — 0). Диапазон через
+    /// границу кусков образ собирает копией (`Image::bytes_at`).
+    pieced: Option<u64>,
 }
 
 impl DumpImage {
-    /// Образ папки дампа (RGN-1): память из кусков файлов, без загрузчика
-    /// минидампа (кучи, потоки, набор модулей rdex — его двери).
-    pub(crate) fn from_snapshot(
-        memory: SnapshotMemory,
+    /// Образ из кусков файлов (папка дампа — снимок rdex, сырой регион —
+    /// `PieceMemory`), без загрузчика минидампа (кучи, потоки — его двери).
+    /// `bytes_read` — сколько байт прочитало открытие.
+    pub(crate) fn from_pieces(
+        memory: VmMemory,
         bits: u32,
         base: u64,
         end: u64,
         entry_point: Option<u64>,
         read_only: Vec<(u64, u64)>,
+        bytes_read: u64,
     ) -> Self {
-        let memory = Arc::new(memory);
         Self {
-            memory: memory.clone(),
+            memory,
             with_disk: None,
             loader: None,
             bits,
@@ -253,13 +253,13 @@ impl DumpImage {
             entry_point,
             read_only,
             no_disk_image: Vec::new(),
-            snapshot: Some(memory),
+            pieced: Some(bytes_read),
         }
     }
 
-    /// Память папки дампа, если образ — папка.
-    pub(crate) fn snapshot(&self) -> Option<&SnapshotMemory> {
-        self.snapshot.as_deref()
+    /// Сколько байт прочитало открытие, если образ — куски файлов.
+    pub(crate) fn pieced(&self) -> Option<u64> {
+        self.pieced
     }
 
     pub(crate) fn bits(&self) -> u32 {
@@ -314,42 +314,37 @@ impl DumpImage {
         region.data.get(off..off.checked_add(len)?)
     }
 
-    /// [`Self::bytes_at`] для `Image::bytes_at`: у папки дампа (RGN-1)
-    /// диапазон через границу окна или соседних кусков — копией, если все
-    /// его байты есть; у минидампа — только заём, как прежде.
+    /// [`Self::bytes_at`] для `Image::bytes_at`: у образа из кусков файлов
+    /// (RGN-1, RGN-3) диапазон через границу соседних кусков — копией, если
+    /// все его байты есть; у минидампа — только заём, как прежде.
     pub(crate) fn bytes_cow(&self, addr: u64, len: usize) -> Option<Cow<'_, [u8]>> {
         if let Some(b) = self.bytes_at(addr, len) {
             return Some(Cow::Borrowed(b));
         }
-        let mem = self.snapshot()?;
+        self.pieced?;
         if addr.checked_add(len as u64)? > self.end {
             return None;
         }
         let mut buf = vec![0u8; len];
-        mem.read(addr, &mut buf).ok()?;
+        self.memory().read(addr, &mut buf).ok()?;
         Some(Cow::Owned(buf))
     }
 
     /// Сколько байт подряд с `addr` читает `bytes_cow` (не больше `max`):
-    /// у минидампа — до конца захваченного диапазона, у папки — до конца
-    /// куска и дальше по кускам встык.
+    /// у минидампа — до конца захваченного диапазона, у кусков файлов — до
+    /// конца куска и дальше по кускам встык.
     pub(crate) fn readable_len(&self, addr: u64, max: u64) -> u64 {
-        let Some(mem) = self.snapshot() else {
+        if self.pieced.is_none() {
             return self.bytes_from(addr).map_or(0, |run| (run.len() as u64).min(max));
-        };
+        }
         let mut at = addr;
         while at - addr < max {
-            match mem.stretch_at(at) {
+            match self.memory().stretch_at(at) {
                 Stretch::Held { end } if end > at => at = end,
                 _ => break,
             }
         }
         (at - addr).min(max)
-    }
-
-    /// Одолжит ли папка `[addr, addr + len)` одним окном — без чтения.
-    pub(crate) fn can_lend(&self, addr: u64, len: usize) -> bool {
-        self.snapshot().is_some_and(|m| m.one_window(addr, len as u64))
     }
 }
 
@@ -826,7 +821,7 @@ fn from_loader(
         entry_point: None,
         read_only,
         no_disk_image: Vec::new(),
-        snapshot: None,
+        pieced: None,
     };
     dump.entry_point = modules.first().and_then(|m| dump.mapped_entry_point(m.base));
     Ok((dump, sections, modules, guessed))

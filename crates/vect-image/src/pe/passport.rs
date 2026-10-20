@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::Image;
 use crate::seeds::{SeedEntry, SeedKind, merge_seeds};
-use crate::snapshot::passport::{Passport, of_folder, of_module_file};
+use crate::snapshot::passport::{Passport, collect, of_module_file};
 
 impl Image {
     /// Добавить затравки паспорта к семенам образа. Адрес, который уже
@@ -18,11 +18,11 @@ impl Image {
         self
     }
 
-    /// [`with_passport`](Self::with_passport) для образа папки дампа
-    /// `path`: семена — только по адресам его кода; и первый байт каждого
-    /// исполняемого региона (RGN-2, [`SeedKind::RegionStart`]).
-    pub(super) fn with_folder_passport(self, path: &Path) -> Self {
-        let passport = of_folder(path, &|a| self.is_executable(a));
+    /// [`with_passport`](Self::with_passport) для образа папки дампа:
+    /// затравки снимка (`seeds`) — только по адресам его кода; и первый байт
+    /// каждого исполняемого региона (RGN-2, [`SeedKind::RegionStart`]).
+    pub(super) fn with_folder_passport(self, seeds: Vec<SeedEntry>) -> Self {
+        let passport = collect(seeds, &|a| self.is_executable(a), "dump folder");
         self.with_passport(passport).with_region_starts()
     }
 
@@ -34,7 +34,13 @@ impl Image {
         let starts: Vec<SeedEntry> = regions
             .into_iter()
             .flat_map(|info| &info.regions)
-            .filter(|r| r.mapped > 0 && self.is_executable(r.base))
+            // Строка карты памяти под модулем (v2 `type: image`) — байты
+            // модуля, не регион: их затравки — его таблицы.
+            .filter(|r| {
+                r.mapped > 0
+                    && self.is_executable(r.base)
+                    && !self.modules.iter().any(|m| m.base <= r.base && r.base < m.base + m.size)
+            })
             .map(|r| SeedEntry { addr: r.base, kind: SeedKind::RegionStart })
             .collect();
         if starts.is_empty() {

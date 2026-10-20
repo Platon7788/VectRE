@@ -2,11 +2,14 @@
 //! кэша анализа (`cache::epoch_of`).
 //!
 //! Ответ запроса — функция байтов образа **и кода**, который его считает:
-//! крейтов анализа VectRE, живых path-зависимостей `rdex` и `remu64` (их
-//! правка меняет ответ без смены каких-либо версий), сторонних крейтов
-//! (`Cargo.lock`) и компилятора. Хеш — по исходникам (`src/**/*.rs`,
-//! `Cargo.toml`), а не по бинарю: GUI, `vectre-mcp` и `vectre` одной сборки
-//! делят кэш. Аналог `compiler_check` у ccache.
+//! крейтов анализа VectRE, сторонних крейтов (`Cargo.lock`), компилятора и
+//! кода rdex с `remu64` и деманглерами. Последнее — не здесь: с F25 эпоха
+//! берёт `rdex::facts::PRODUCER_DIGEST` (rdex хеширует себя, все свои path-
+//! зависимости, фичи, `rustc -vV`, цель и флаги компилятора; версии его
+//! крейтов с crates.io — в нашем `Cargo.lock`, он здесь). Хеш — по
+//! исходникам (`src/**/*.rs`, `Cargo.toml`), а не по бинарю: GUI,
+//! `vectre-mcp` и `vectre` одной сборки делят кэш. Аналог `compiler_check`
+//! у ccache.
 
 use std::path::{Path, PathBuf};
 
@@ -27,48 +30,6 @@ const OURS: &[&str] = &[
     "vect-db",
 ];
 
-/// Соседние репозитории (путь — как в `[workspace.dependencies]`). К ним —
-/// их path-зависимости по `Cargo.toml` (CAS-1b: деманглеры
-/// `vendor/undname`, `vendor/cpp_demangle`, от которых зависят имена).
-/// Временная мера: когда выйдет `rdex::facts::PRODUCER_DIGEST` (FACTS 25,
-/// хеш rdex по всем его path-зависимостям, фичам и rustc), эпоха берёт его,
-/// а здесь остаются только крейты VectRE.
-const SIBLINGS: &[&str] = &["../remu64/rdex", "../remu64/remu64"];
-
-/// Каталоги path-зависимостей манифеста `dir/Cargo.toml` (строки
-/// `path = "../…"`; пути целей `[[bin]]`/`[[bench]]` — внутри крейта, без `..`).
-fn path_deps(dir: &Path) -> Vec<PathBuf> {
-    let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml")) else { return Vec::new() };
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let Some(at) = line.find("path") else { continue };
-        let rest = line[at + 4..].trim_start();
-        let Some(rest) = rest.strip_prefix('=') else { continue };
-        let Some(rest) = rest.trim_start().strip_prefix('"') else { continue };
-        let Some(end) = rest.find('"') else { continue };
-        let p = &rest[..end];
-        if p.starts_with("..") && dir.join(p).join("Cargo.toml").is_file() {
-            out.push(dir.join(p));
-        }
-    }
-    out
-}
-
-/// `roots` и все их path-зависимости, транзитивно, без повторов.
-fn with_path_deps(roots: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut seen: Vec<PathBuf> = Vec::new();
-    let mut stack = roots;
-    while let Some(d) = stack.pop() {
-        let key = std::fs::canonicalize(&d).unwrap_or_else(|_| d.clone());
-        if seen.iter().any(|s| std::fs::canonicalize(s).unwrap_or_else(|_| s.clone()) == key) {
-            continue;
-        }
-        stack.extend(path_deps(&d));
-        seen.push(d);
-    }
-    seen
-}
-
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
@@ -85,11 +46,10 @@ fn main() {
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
     let workspace = manifest.join("../..");
     let mut crates: Vec<PathBuf> = OURS.iter().map(|c| workspace.join("crates").join(c)).collect();
-    crates.extend(with_path_deps(SIBLINGS.iter().map(|s| workspace.join(s)).collect()));
     // Порядок обхода не должен влиять на хеш.
     crates.sort_by_key(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.clone()));
     let mut h = Sha256::new();
-    h.update(b"vectre-analyzer-build/2\n");
+    h.update(b"vectre-analyzer-build/3\n");
     for dir in &crates {
         let src = dir.join("src");
         let toml = dir.join("Cargo.toml");

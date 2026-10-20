@@ -1,15 +1,15 @@
 //! Открыть файл сырого региона: проверки, кусок памяти, секция, паспорт.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use rdex::facts::Permission;
+use rdex::facts::{AddressWidth, Permission, Piece, PieceMemory};
 
 use super::{BitsFrom, RawRegion, RegionInfo, RegionSpec, raw_region, region_dump_folder};
 use crate::minidump::{DumpImage, DumpMeta};
 use crate::pe::{ImageError, Section};
 use crate::snapshot::Opened;
 use crate::snapshot::diag::{Code, Diags, refusal};
-use crate::snapshot::memory::{Piece, SnapshotMemory};
 
 /// Имя единственной секции региона (в «Сегментах» и префиксе листинга).
 const SECTION_NAME: &str = "region";
@@ -80,7 +80,7 @@ pub(crate) fn open_spec(path: &Path, spec: &RegionSpec) -> Result<Opened, ImageE
         diags.push(Code::RegionInFolder, folder.display().to_string());
     }
     let named_perms =
-        spec.name.as_ref().map(|n| (n, crate::snapshot::permission_of(&n.protection)));
+        spec.name.as_ref().map(|n| (n, super::name::protection(&n.protection)));
     if let Some((n, None)) = &named_perms {
         diags.push(Code::UnknownProtection, n.protection.clone());
     }
@@ -95,10 +95,13 @@ pub(crate) fn open_spec(path: &Path, spec: &RegionSpec) -> Result<Opened, ImageE
     let end = p.base + mapped;
     let read_only =
         if perms.contains(Permission::WRITE) { Vec::new() } else { vec![(p.base, end)] };
-    let memory =
-        SnapshotMemory::new(vec![Piece::new(p.base, mapped, path.to_path_buf(), 0, perms)]);
+    // Память — кусок файла через rdex (`PieceMemory`: отображение файла на
+    // локальном диске, окна — на сетевом); открытие байтов не читает.
+    let width = if p.bits == 32 { AddressWidth::Bits32 } else { AddressWidth::Bits64 };
+    let memory = PieceMemory::map(vec![Piece::new(p.base, mapped, path, 0, perms)], width)
+        .map_err(|e| ImageError::NotARegion(format!("{shown}: {e}")))?;
     let entry = p.code.then_some(p.base);
-    let dump = DumpImage::from_snapshot(memory, p.bits, p.base, end, entry, read_only);
+    let dump = DumpImage::from_pieces(Arc::new(memory), p.bits, p.base, end, entry, read_only, 0);
     let sections =
         vec![Section { name: SECTION_NAME.to_owned(), start: p.base, end, executable: p.code }];
     let info = RegionInfo {
@@ -113,5 +116,5 @@ pub(crate) fn open_spec(path: &Path, spec: &RegionSpec) -> Result<Opened, ImageE
         dump_folder,
     };
     let meta = DumpMeta { region: Some(Box::new(info)), ..DumpMeta::default() };
-    Ok(Opened { dump, sections, modules: Vec::new(), meta, diagnostics: diags.lines() })
+    Ok(Opened { dump, sections, modules: Vec::new(), meta, diagnostics: diags.lines(), seeds: Vec::new() })
 }
