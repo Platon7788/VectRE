@@ -7,7 +7,7 @@
 //! по счётчикам; и второй вызов запроса берётся из кэша, а не считается заново.
 
 use vect_analysis::{
-    AllReturn, LiftedFunc, build_ssa_with_purges, lift_function, run_passes, stack_purge,
+    AllReturn, LiftedFunc, build_ssa_with_keeps, lift_function, run_passes, stack_purge,
 };
 use vect_db::queries::{
     Function, bounds_by_start, call_purges, cfg, function_bounds, functions, vir_low, vir_ssa,
@@ -154,11 +154,18 @@ fn cfg_vir_low_and_vir_ssa_agree_with_the_cores_on_the_first_functions() {
             let expected_purges = direct.purges(image, &lifter, &expected_low, found);
             assert_eq!(call_purges(&db, img, f), &expected_purges, "{path}: purges of {entry:#x}");
             purged += usize::from(!expected_purges.is_empty());
-            let expected_raw = build_ssa_with_purges(
+            // CS-3: SSA декомпиляции строится с таблицей сохранённых слотов
+            // (`SsaFunc::call_keeps`, из сводок вызываемых) — ядро получает
+            // ту же таблицу; саму таблицу судят оракулы и сверка транзитного
+            // конвейера с мемо.
+            let keeps =
+                vir_ssa_raw(&db, img, f).as_ref().map(|s| s.call_keeps.clone()).unwrap_or_default();
+            let expected_raw = build_ssa_with_keeps(
                 &expected_low,
                 &expected_cfg,
                 &lifter.layout(),
                 &expected_purges,
+                &keeps,
             );
             assert_eq!(
                 vir_ssa_raw(&db, img, f),
