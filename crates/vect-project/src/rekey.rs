@@ -16,7 +16,12 @@ impl Project {
     ///
     /// # Errors
     /// Ошибка redb или битая запись.
-    pub(crate) fn rekey_image(&self, image_id: u64, old: &[u8; 32], new: &[u8; 32]) -> Result<bool, Error> {
+    pub(crate) fn rekey_image(
+        &self,
+        image_id: u64,
+        old: &[u8; 32],
+        new: &[u8; 32],
+    ) -> Result<bool, Error> {
         let txn = self.write()?;
         {
             let mut images = txn.open_table(IMAGES).map_err(Error::from_redb)?;
@@ -78,7 +83,8 @@ mod tests {
     const NEW: [u8; 32] = [0x22; 32];
 
     fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("vect-project-rekey-{}-{name}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("vect-project-rekey-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

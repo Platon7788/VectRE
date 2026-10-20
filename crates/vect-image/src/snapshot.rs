@@ -30,6 +30,7 @@ use crate::minidump::{DumpImage, DumpMeta};
 use crate::pe::{ImageError, Module, Section};
 use crate::seeds::SeedEntry;
 
+mod appendix;
 pub(crate) mod diag;
 mod info;
 mod keys;
@@ -66,8 +67,7 @@ pub fn snapshot_folder(path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?.to_str()?;
     let parent = path.parent()?;
     let named = name.eq_ignore_ascii_case(MANIFEST_NAME) || name.eq_ignore_ascii_case(REGIONS_NAME);
-    (named && path.is_file() && parent.join(MANIFEST_NAME).is_file())
-        .then(|| parent.to_path_buf())
+    (named && path.is_file() && parent.join(MANIFEST_NAME).is_file()).then(|| parent.to_path_buf())
 }
 
 /// Открытая папка — всё, из чего `Image` собирает образ дампа.
@@ -151,6 +151,11 @@ pub(crate) fn open(folder: &Path, cancel: &Cancel) -> Result<Opened, ImageError>
         })
         .collect();
     diagnostics.extend(built.mapped_executable);
+    let import_view =
+        appendix::import_view(&snap, passport, &snap_modules, world).map(|(view, line)| {
+            diagnostics.push(line);
+            view
+        });
     let info = info::of(&snap, passport, &modules, world.is_some());
     let seeds = passport::seeds(&snap, &snap_modules);
     let base = modules
@@ -171,7 +176,8 @@ pub(crate) fn open(folder: &Path, cancel: &Cancel) -> Result<Opened, ImageError>
         entry,
         built.read_only,
         bytes_read,
-    );
+    )
+    .with_import_view(import_view);
     let meta = DumpMeta { snapshot: Some(Box::new(info)), ..DumpMeta::default() };
     Ok(Opened { dump, sections: built.sections, modules, meta, diagnostics, seeds })
 }

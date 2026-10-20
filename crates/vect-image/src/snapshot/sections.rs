@@ -112,7 +112,8 @@ pub(super) fn build(
                             || format!("{:#x}", r.base),
                             |f| f.to_string_lossy().into_owned(),
                         );
-                        diags.push(Code::MappedExecutable, format!("{label} ({:#x} bytes)", r.size));
+                        diags
+                            .push(Code::MappedExecutable, format!("{label} ({:#x} bytes)", r.size));
                     }
                     Section { name, start: s, end: e, executable: exec && mapped.is_none() }
                 } else {

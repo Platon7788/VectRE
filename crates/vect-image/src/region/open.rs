@@ -79,8 +79,7 @@ pub(crate) fn open_spec(path: &Path, spec: &RegionSpec) -> Result<Opened, ImageE
     if let Some(folder) = &dump_folder {
         diags.push(Code::RegionInFolder, folder.display().to_string());
     }
-    let named_perms =
-        spec.name.as_ref().map(|n| (n, super::name::protection(&n.protection)));
+    let named_perms = spec.name.as_ref().map(|n| (n, super::name::protection(&n.protection)));
     if let Some((n, None)) = &named_perms {
         diags.push(Code::UnknownProtection, n.protection.clone());
     }
@@ -116,5 +115,12 @@ pub(crate) fn open_spec(path: &Path, spec: &RegionSpec) -> Result<Opened, ImageE
         dump_folder,
     };
     let meta = DumpMeta { region: Some(Box::new(info)), ..DumpMeta::default() };
-    Ok(Opened { dump, sections, modules: Vec::new(), meta, diagnostics: diags.lines(), seeds: Vec::new() })
+    Ok(Opened {
+        dump,
+        sections,
+        modules: Vec::new(),
+        meta,
+        diagnostics: diags.lines(),
+        seeds: Vec::new(),
+    })
 }

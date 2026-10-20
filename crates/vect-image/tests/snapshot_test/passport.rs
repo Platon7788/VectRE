@@ -1,6 +1,8 @@
 //! DUMP-SEED: паспорт дампера v2 в форме, которую пишет vex0r (папка
 //! Walhalla `l2.bin_dump_15-10-2026_22_49_30`): `null` вместо списков,
-//! запись загрузчика о входе модуля, старты потоков.
+//! запись загрузчика о входе модуля, старты потоков. Роль файла модуля
+//! (`file_role`, `capture_file`) — как у vex0r: без неё rdex читает папку
+//! диалектом паспорта, где `analysis_file` не читается (HANDOFF §1.6).
 
 use vect_image::SeedKind;
 
@@ -28,7 +30,8 @@ fn passport_folder(name: &str, main_base_in_manifest: u64) -> PathBuf {
             "loose_regions_manifest": null,
             "modules": [
                 {"name": "app.exe", "base": format!("{main_base_in_manifest:#x}"), "size": size,
-                 "file": "_capture/module_app.memory.bin", "analysis_file": "app.exe",
+                 "file": "_capture/module_app.memory.bin", "file_role": "captured",
+                 "capture_file": "_capture/module_app.memory.bin", "analysis_file": "app.exe",
                  "layout": "memory", "status": "ok", "skip_reason": null, "warnings": []}
             ],
             "module_observations": [
@@ -44,7 +47,15 @@ fn passport_folder(name: &str, main_base_in_manifest: u64) -> PathBuf {
                 {"tid": 4, "start_address": "0x7ffce3b16290"}
             ],
             "regions": [
-                {"base": format!("{RW:#x}"), "size": 0x3000, "protection": "RW",
+                // Строка карты под модулем (`MEM_IMAGE`, как у vex0r): по ней
+                // rdex отображает захваченный файл модуля.
+                {"base": format!("{MAIN:#x}"), "size": size, "allocation_base": format!("{MAIN:#x}"),
+                 "protect": "0x20", "protection": "RX", "state": "commit", "type": "image",
+                 "module": "app.exe", "module_base": format!("{MAIN:#x}"), "file": null,
+                 "holes": null, "hints": [], "status": "skipped",
+                 "skip_reason": "covered_by_saved_payload"},
+                {"base": format!("{RW:#x}"), "size": 0x3000, "allocation_base": format!("{RW:#x}"),
+                 "protect": "0x4", "protection": "RW", "state": "commit",
                  "type": "private", "file": region_name(RW, 0x3000, "RW"),
                  "holes": [], "category": null, "hints": null},
                 {"base": "0x1000", "size": 61440, "state": "free", "protection": null,

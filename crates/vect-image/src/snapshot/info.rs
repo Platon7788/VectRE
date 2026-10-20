@@ -81,7 +81,8 @@ pub struct SnapshotRegion {
 }
 
 fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+    path.file_name()
+        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 fn kind_text(kind: &FolderRegionKind) -> String {
@@ -99,11 +100,7 @@ fn kind_text(kind: &FolderRegionKind) -> String {
 fn captured_in(captured: &[(u64, u64)], base: u64, size: u64) -> u64 {
     let end = base.saturating_add(size);
     let first = captured.partition_point(|r| r.1 <= base);
-    captured[first..]
-        .iter()
-        .take_while(|r| r.0 < end)
-        .map(|&(s, e)| e.min(end) - s.max(base))
-        .sum()
+    captured[first..].iter().take_while(|r| r.0 < end).map(|&(s, e)| e.min(end) - s.max(base)).sum()
 }
 
 /// Паспорт образа: модули — те, что образ показывает (`shown`).

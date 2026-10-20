@@ -9,6 +9,9 @@ publish.workspace      = true
 
 [dependencies]
 rdex.workspace          = true
+# F24: вид для импортов с приложениями дампера — своя реализация
+# `MemoryTrait` (ошибки движка).
+remu64.workspace        = true
 # Ключ сырого региона (RGN-3): SHA-256 над хешем файла и параметрами.
 sha2.workspace          = true
 thiserror.workspace     = true

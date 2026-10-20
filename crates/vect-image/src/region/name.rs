@@ -13,8 +13,7 @@ impl RegionName {
     /// В правах есть исполнение (`X`): регион — код.
     #[must_use]
     pub fn executable(&self) -> bool {
-        protection(&self.protection)
-            .is_some_and(|p| p.contains(rdex::facts::Permission::EXEC))
+        protection(&self.protection).is_some_and(|p| p.contains(rdex::facts::Permission::EXEC))
     }
 }
 

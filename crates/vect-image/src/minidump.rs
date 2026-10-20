@@ -228,6 +228,10 @@ pub(crate) struct DumpImage {
     /// заголовков модулей — дверь rdex; у региона — 0). Диапазон через
     /// границу кусков образ собирает копией (`Image::bytes_at`).
     pieced: Option<u64>,
+    /// F24: вид для импортов модулей папки v1 — память с приложениями дампера
+    /// (`.idata2` за `SizeOfImage`, `snapshot/appendix.rs`); `None` — память
+    /// образа.
+    import_view: Option<VmMemory>,
 }
 
 impl DumpImage {
@@ -254,6 +258,23 @@ impl DumpImage {
             read_only,
             no_disk_image: Vec::new(),
             pieced: Some(bytes_read),
+            import_view: None,
+        }
+    }
+
+    /// F24: вид для импортов модулей (см. поле).
+    pub(crate) fn with_import_view(mut self, view: Option<VmMemory>) -> Self {
+        self.import_view = view;
+        self
+    }
+
+    /// Память, по которой читаются импорты модулей дампа: у папки v1 — с
+    /// таблицами импорта дампера в `.idata2` за `SizeOfImage` (rdex держит
+    /// их вне адресного пространства, HANDOFF §1.6), иначе — [`Self::memory`].
+    pub(crate) fn import_memory(&self) -> &dyn MemoryTrait {
+        match &self.import_view {
+            Some(view) => &**view,
+            None => self.memory(),
         }
     }
 
@@ -388,9 +409,7 @@ impl DumpImage {
                 // `Held` без байт у `bytes_from` — не байты этого
                 // обхода, шаг за него; `Unknown` — конец.
                 match d.memory().stretch_at(at) {
-                    Stretch::Absent { end }
-                    | Stretch::Zero { end }
-                    | Stretch::Held { end }
+                    Stretch::Absent { end } | Stretch::Zero { end } | Stretch::Held { end }
                         if end > at =>
                     {
                         at = end;
@@ -403,10 +422,7 @@ impl DumpImage {
             // Куски файлов (RGN-1, RGN-3) встык —
             // один отрезок, как куски PE встык.
             match out.last_mut() {
-                Some(last)
-                    if d.pieced().is_some()
-                        && last.addr + last.bytes.len() as u64 == at =>
-                {
+                Some(last) if d.pieced().is_some() && last.addr + last.bytes.len() as u64 == at => {
                     last.bytes.to_mut().extend_from_slice(&run[..take]);
                 }
                 _ => out.push(ByteStretch {
@@ -894,6 +910,7 @@ fn from_loader(
         read_only,
         no_disk_image: Vec::new(),
         pieced: None,
+        import_view: None,
     };
     dump.entry_point = modules.first().and_then(|m| dump.mapped_entry_point(m.base));
     Ok((dump, sections, modules, guessed))

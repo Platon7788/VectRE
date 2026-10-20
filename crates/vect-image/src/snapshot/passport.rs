@@ -53,7 +53,11 @@ pub(super) fn seeds(snap: &ProcessSnapshot, modules: &[&SnapshotModule]) -> Vec<
 
 /// Затравки `seeds`, которые `keep` оставляет, и строка о них; `None` —
 /// не осталось ни одной.
-pub(crate) fn collect(seeds: Vec<SeedEntry>, keep: &dyn Fn(u64) -> bool, what: &str) -> Option<Passport> {
+pub(crate) fn collect(
+    seeds: Vec<SeedEntry>,
+    keep: &dyn Fn(u64) -> bool,
+    what: &str,
+) -> Option<Passport> {
     let seeds: Vec<SeedEntry> = seeds.into_iter().filter(|s| keep(s.addr)).collect();
     if seeds.is_empty() {
         return None;
@@ -81,13 +85,12 @@ pub(crate) fn of_module_file(path: &Path, base: u64, size: u64) -> Option<Passpo
     let ro = Cancel::none().read_options();
     let snap = DumpFolder::load(folder, &ro).ok()?.into_snapshot(&super::files()).ok()?;
     let same_name = |f: &Option<std::path::PathBuf>| {
-        f.as_deref()
-            .and_then(Path::file_name)
-            .is_some_and(|f| f.eq_ignore_ascii_case(name))
+        f.as_deref().and_then(Path::file_name).is_some_and(|f| f.eq_ignore_ascii_case(name))
     };
-    let listed = snap.folder_passport()?.modules.iter().any(|m| {
-        m.base == base && (same_name(&m.analysis_file) || same_name(&m.captured_file))
-    });
+    let listed =
+        snap.folder_passport()?.modules.iter().any(|m| {
+            m.base == base && (same_name(&m.analysis_file) || same_name(&m.captured_file))
+        });
     if !listed {
         return None;
     }

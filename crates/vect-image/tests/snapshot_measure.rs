@@ -49,7 +49,9 @@ fn open_a_real_dump_folder() {
     println!("bytes mapped      {:.1} MiB", mapped as f64 / 1048576.0);
     println!("read at open      {:.1} MiB", mib(read_at_open));
     println!("private at open   +{:.1} MiB", mib(private().saturating_sub(before)));
-    for line in image.diagnostics().iter().filter(|l| l.starts_with("RGN") || l.starts_with("PE028")) {
+    for line in
+        image.diagnostics().iter().filter(|l| l.starts_with("RGN") || l.starts_with("PE028"))
+    {
         println!("diag              {line}");
     }
     // F22: строки модулей по директориям — что rdex отказал читать (страница
