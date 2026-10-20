@@ -132,7 +132,13 @@
 // facts_query, L2Reborn `regions` построчно) совпала. RGN-2: модули минидампа
 // без страниц — через `snapshot(..).memory(IMAGE_STATIC)` вместо устаревшего
 // `memory_with_disk_images` (диапазоны загрузчика из файла не берутся).
-const _: () = assert!(rdex::facts::FACTS_VERSION == 23);
+// 24 (ARCH-AUDIT-2a2, 2026-10-20, добавочная: `DumpFolder::load`,
+// `ProcessWorlds`, `SnapshotKeyVersion` V1/V2 и `key_with`,
+// `FolderRegionKind`, PE0280–PE0289): закрепление без перехода — сверка на
+// 5d04004b (вся сборка, тесты образов и папок дампа, записанные векторы
+// `dump_folder_recorded` по 23 папкам байт в байт). Загрузка папки дверью
+// rdex, ключ V2 и миграция хранилищ — отдельная пачка F24.
+const _: () = assert!(rdex::facts::FACTS_VERSION == 24);
 
 mod cancel;
 mod data_map;
