@@ -113,7 +113,9 @@ plain!(RefStrings, 11, "referenced_strings", "refstr", 1, Later, true, Vec<Found
 // штамп индекса функций и отказы читателей семян стоят секунды rdex на
 // большом образе (R39), а переоткрытие с кэшем их не ждёт.
 plain!(RdexNamesOf, 12, "rdex_names", "rnames", 1, Later, true, RdexNames);
-plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 1, Later, true, String);
+// F24: версия 2 — штамп пишет `FACTS_VERSION` (23 -> 24): ответ меняется с
+// каждой версией фактов по построению (индекс функций пересчитается раз).
+plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 2, Later, true, String);
 plain!(SeedNotes, 14, "seed_diagnostics", "seednote", 1, Later, true, Vec<String>);
 
 /// CFG: блоки и вход ([`Cfg::to_parts`]); производные таблицы — заново.
