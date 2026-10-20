@@ -37,7 +37,7 @@ use products::Product;
 pub const ANALYZER_BUILD: &str = env!("VECTRE_ANALYZER_BUILD");
 
 /// Формат эпохи: меняется — все эпохи другие.
-const EPOCH_FORMAT: &[u8] = b"vectre-cas-epoch/1\n";
+const EPOCH_FORMAT: &[u8] = b"vectre-cas-epoch/2\n";
 
 /// Сколько последних декомпиляций держит эпоха (спек §9.5).
 pub const DECOMPILES_KEPT: usize = 4096;
@@ -147,14 +147,21 @@ fn digest(parts: &[&[u8]]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Что анализ видит сверх байтов файла: факты rdex (семена паспорта
-/// папки, `.pdata`, экспорты, импорты), секции, модули, модули минидампа,
-/// прочитанные с диска, PDB.
+/// Что анализ видит сверх байтов образца (тождества эпохи): разметка
+/// открытия, модули минидампа с диска, затравки паспорта, регион, PDB.
 fn image_digest(db: &Database, img: ImageInput) -> [u8; 32] {
     let image = img.parsed(db);
-    let facts = crate::discovery_facts(db, img);
+    // CAS-1b: без производных фактов (семена таблиц указателей rdex,
+    // `discovery_facts`) — их чтение и есть то, что переоткрытие с кэшем
+    // пропускает. Они — функция байтов образца (тождество) и кода rdex
+    // (`ANALYZER_BUILD`, `FACTS_VERSION`); сверх байтов анализ видит только
+    // то, что ниже: разметку открытия, какие модули дампа пришли с диска
+    // (файл принят rdex по `TimeDateStamp`, `SizeOfImage` и `RSDS` — то же
+    // допущение, что у загрузчика), затравки паспорта дампера из его файла
+    // рядом с образом, параметры региона и PDB.
     let layout = format!(
-        "bits {} base {:#x} entry {:?}\nsections {:?}\nmodules {:?}\nfrom disk {:?}\nregion {:?}",
+        "bits {} base {:#x} entry {:?}\nsections {:?}\nmodules {:?}\nfrom disk {:?}\nregion {:?}\n\
+         open seeds {:?}",
         image.bits(),
         image.base(),
         image.entry_point(),
@@ -162,9 +169,10 @@ fn image_digest(db: &Database, img: ImageInput) -> [u8; 32] {
         image.modules(),
         image.dump_meta().map(|m| &m.headerless_modules),
         image.region(),
+        image.open_seeds(),
     );
     let pdb = img.pdb(db).as_ref().map(|b| digest(&[b])).unwrap_or([0; 32]);
-    digest(&[facts.as_bytes(), layout.as_bytes(), &pdb])
+    digest(&[layout.as_bytes(), &pdb])
 }
 
 /// Версии продуктов одной строкой (часть эпохи).

@@ -54,7 +54,7 @@ pub fn pdb_names(db: &dyn Db, img: ImageInput) -> BTreeMap<u64, String> {
 /// экспорт, и идёт в карту [`RdexNames::declared`]. С каждой функции карты —
 /// первое по рангу rdex имя допустимого источника (главное, потом
 /// псевдонимы). У дампа карты нет — карты имён пусты.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RdexNames {
     /// VA → rdex-производное имя (слот между PDB и `sub_`).
     pub derived: BTreeMap<u64, String>,
@@ -62,8 +62,17 @@ pub struct RdexNames {
     pub declared: BTreeMap<u64, String>,
 }
 
+/// Имена rdex образа ([`RdexNames`]). Продукт кэша анализа (CAS-1b): у
+/// переоткрытия с кэшем карта rdex не строится.
 #[salsa::tracked(returns(ref))]
 pub fn rdex_names(db: &dyn Db, img: ImageInput) -> RdexNames {
+    crate::cache::serve::<crate::cache::products::RdexNamesOf>(db, img, 0, || {
+        rdex_names_compute(db, img)
+    })
+}
+
+/// Тело [`rdex_names`] — без кэша (самопроверка зовёт его напрямую).
+pub(crate) fn rdex_names_compute(db: &dyn Db, img: ImageInput) -> RdexNames {
     let mut out = RdexNames::default();
     let Some(map) = crate::function_map(db, img) else {
         return out;

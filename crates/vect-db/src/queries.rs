@@ -137,7 +137,8 @@ pub(crate) fn functions_compute(db: &dyn Db, img: ImageInput) -> Vec<u64> {
     let dis = disassembler(image.bits());
     let code = PageSource::new(db, img);
     let regions: Vec<u64> = image
-        .seed_entries()
+        .seed_entries_with(&db.rdex_cancel())
+        .unwrap_or_else(|_| crate::cancel::unwind(db))
         .iter()
         .filter(|s| s.kind == vect_image::SeedKind::RegionStart)
         .map(|s| s.addr)
@@ -302,7 +303,8 @@ pub(crate) fn seed_sets(db: &dyn Db, img: ImageInput) -> SeedSets {
     // не начала функций (R7, расхождения 1–2): не сеются
     // (`SeedKind::starts_a_function`). Код за ними обход находит сам — это
     // продолжение функции, куда управление приходит и обычным путём.
-    let loader_seeds = || image.seed_entries().iter().filter(|s| s.kind.starts_a_function());
+    let seeds = crate::cancel::rdex(db, |c| image.seed_entries_with(c));
+    let loader_seeds = || seeds.iter().filter(|s| s.kind.starts_a_function());
     let loader: Vec<u64> = loader_seeds().map(|s| s.addr).collect();
     // C4: начала функций из `.pdata` — но НЕ фрагменты с `UNW_FLAG_CHAININFO`
     // (их семя дало бы отдельную функцию вместо продолжения родителя).
@@ -374,7 +376,8 @@ pub(crate) fn seed_sets(db: &dyn Db, img: ImageInput) -> SeedSets {
     // региона, открытого отдельно (RGN-3).
     firm.extend(
         image
-            .seed_entries()
+            .seed_entries_with(&db.rdex_cancel())
+            .unwrap_or_else(|_| crate::cancel::unwind(db))
             .iter()
             .filter(|s| s.kind == vect_image::SeedKind::RegionStart)
             .map(|s| s.addr),

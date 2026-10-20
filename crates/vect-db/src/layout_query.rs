@@ -46,10 +46,27 @@ pub fn pointer_relocations(db: &dyn Db, img: ImageInput) -> vect_image::PointerR
 /// отказы и заметки rdex строкой на код ([`vect_image::heap_diagnostics`]),
 /// после строк релокаций. Обход здесь и случается в GUI — в фоне, в
 /// задании баннера (см. `heaps_query`).
+/// Что сказали читатели семян rdex ([`vect_image::Image::seed_diagnostics_with`]):
+/// строки появляются, когда семена прочитаны. Продукт кэша анализа (CAS-1b).
+#[salsa::tracked(returns(ref))]
+pub fn seed_diagnostics(db: &dyn Db, img: ImageInput) -> Vec<String> {
+    crate::cache::serve::<crate::cache::products::SeedNotes>(db, img, 0, || {
+        seed_diagnostics_compute(db, img)
+    })
+}
+
+/// Тело [`seed_diagnostics`] — без кэша.
+pub(crate) fn seed_diagnostics_compute(db: &dyn Db, img: ImageInput) -> Vec<String> {
+    let image = img.parsed(db);
+    crate::cancel::rdex(db, |c| image.seed_diagnostics_with(c)).to_vec()
+}
+
 #[salsa::tracked(returns(ref))]
 pub fn image_diagnostics(db: &dyn Db, img: ImageInput) -> Vec<String> {
     let image = img.parsed(db);
     let mut out = image.diagnostics().to_vec();
+    // CAS-1b: отказы читателей семян — лениво, вместе с семенами.
+    out.extend(seed_diagnostics(db, img).iter().cloned());
     out.extend(crate::pdb_query::debug_directory_diagnostics(db, img).iter().cloned());
     if let crate::PdbStatus::Rejected(message) = crate::pdb_status(db, img) {
         out.push(message.clone());

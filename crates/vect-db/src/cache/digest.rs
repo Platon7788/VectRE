@@ -6,13 +6,13 @@
 use sha2::{Digest as _, Sha256};
 
 use super::products::{
-    CallPurges, Calls, CfgOf, Decompile, Fingerprints, Functions, Local, NoReturn, Product,
-    RefStrings, Sig, StackPurge, Strings,
+    CallPurges, Calls, CfgOf, Decompile, DiscoveryFacts, Fingerprints, Functions, Local, NoReturn,
+    Product, RdexNamesOf, RefStrings, SeedNotes, Sig, StackPurge, Strings,
 };
 use crate::queries::{Function, cfg, functions, noreturn_functions, stack_purge};
 use crate::{
-    Database, ImageInput, all_strings, call_facts, decompile, fingerprints, local_facts,
-    referenced_strings, signature, warm_signatures,
+    Database, ImageInput, all_strings, call_facts, decompile, discovery_facts, fingerprints,
+    local_facts, rdex_names, referenced_strings, seed_diagnostics, signature, warm_signatures,
 };
 
 /// Дайджест продукта.
@@ -87,6 +87,12 @@ pub fn product_digests(db: &Database, img: ImageInput, decompiles: usize) -> Vec
     prints.add(0, &fingerprints(db, img));
     let mut by_ref = Acc::<RefStrings>::new();
     by_ref.add(0, referenced_strings(db, img));
+    let mut names = Acc::<RdexNamesOf>::new();
+    names.add(0, rdex_names(db, img));
+    let mut facts = Acc::<DiscoveryFacts>::new();
+    facts.add(0, &discovery_facts(db, img));
+    let mut notes = Acc::<SeedNotes>::new();
+    notes.add(0, seed_diagnostics(db, img));
     vec![
         fns.done(),
         cfgs.done(),
@@ -100,5 +106,8 @@ pub fn product_digests(db: &Database, img: ImageInput, decompiles: usize) -> Vec
         strings.done(),
         prints.done(),
         by_ref.done(),
+        names.done(),
+        facts.done(),
+        notes.done(),
     ]
 }

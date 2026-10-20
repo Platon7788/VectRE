@@ -12,7 +12,7 @@ impl Image {
     /// назвала таблица загрузчика PE, остаётся за ней.
     pub(super) fn with_passport(mut self, passport: Option<Passport>) -> Self {
         if let Some(p) = passport {
-            self.seeds = merge_seeds(std::mem::take(&mut self.seeds), p.seeds);
+            self.seeds.extra = merge_seeds(std::mem::take(&mut self.seeds.extra), p.seeds);
             self.diagnostics.push(p.note);
         }
         self
@@ -45,7 +45,7 @@ impl Image {
              where it reads as code",
             starts.len()
         );
-        self.seeds = merge_seeds(std::mem::take(&mut self.seeds), starts);
+        self.seeds.extra = merge_seeds(std::mem::take(&mut self.seeds.extra), starts);
         self.diagnostics.push(note);
         self
     }

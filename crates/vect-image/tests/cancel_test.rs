@@ -50,8 +50,12 @@ fn a_silent_probe_opens_the_same_image_and_is_asked_inside_rdex() {
     // lua-x64-O2: `.pdata` есть — таблицы указателей и scope/C++-семена идут.
     let Some(path) = corpus("lua-x64-O2.exe") else { return };
     let plain = Image::open_path(&path).expect("open");
-    let (cancel, asks) = counting(None);
+    let (cancel, _) = counting(None);
     let probed = Image::open_path_with(&path, &cancel).expect("a silent probe cancels nothing");
+    // CAS-1b: семена читаются лениво — тоже с пробой, и та же проба молчит.
+    let (cancel, asks) = counting(None);
+    let seeds = probed.seed_entries_with(&cancel).expect("a silent probe").to_vec();
+    assert_eq!(seeds, plain.seed_entries(), "no probe, no change (R8 contract 1)");
     assert_eq!(facts_of(&plain), facts_of(&probed), "no probe, no change (R8 contract 1)");
     // Наших проверок между шагами — две; остальное спрашивает rdex.
     assert!(asks.load(Ordering::Relaxed) > 10, "rdex asked {} times", asks.load(Ordering::Relaxed));
@@ -60,23 +64,26 @@ fn a_silent_probe_opens_the_same_image_and_is_asked_inside_rdex() {
 #[test]
 fn a_probe_raised_mid_open_refuses_the_whole_open() {
     let Some(path) = corpus("lua-x64-O2.exe") else { return };
-    let (cancel, asks) = counting(None);
-    Image::open_path_with(&path, &cancel).expect("open");
-    let total = asks.load(Ordering::Relaxed);
-    // Стоп на каждом вопросе, от первого до последнего: только отказ или
-    // полный образ (стоп после конца работы — не ошибка, контракт 3), и
-    // никогда — образ с частью семян.
+    // Открытие: стоп на первом же вопросе — отказ целиком.
+    let (cancel, _) = counting(Some(1));
+    assert!(matches!(Image::open_path_with(&path, &cancel), Err(ImageError::Cancelled)));
+    // Семена (CAS-1b, лениво): стоп на каждом вопросе, от первого до
+    // последнего, — только отказ или все семена (стоп после конца работы —
+    // не ошибка, контракт 3), никогда — часть семян; отказ не запоминается.
     let full = facts_of(&Image::open_path(&path).expect("open"));
+    let (cancel, asks) = counting(None);
+    Image::open_path(&path).expect("open").seed_entries_with(&cancel).expect("silent");
+    let total = asks.load(Ordering::Relaxed);
     let mut refused = 0;
     for at in [1, 2, 3, total / 2, total.saturating_sub(1).max(1), total] {
+        let image = Image::open_path(&path).expect("open");
         let (cancel, _) = counting(Some(at));
-        match Image::open_path_with(&path, &cancel) {
-            Err(ImageError::Cancelled) => refused += 1,
-            Ok(image) => assert_eq!(facts_of(&image), full, "stop at ask {at} of {total}"),
-            Err(e) => panic!("stop at ask {at}: not a cancel: {e}"),
+        if image.seed_entries_with(&cancel) == Err(Cancelled) {
+            refused += 1;
         }
+        assert_eq!(facts_of(&image), full, "stop at ask {at} of {total}");
     }
-    assert!(refused >= 4, "a stop before the last ask refuses the open ({refused} of 6)");
+    assert!(refused >= 4, "a stop before the last ask refuses the seeds ({refused} of 6)");
     assert_eq!(ImageError::Cancelled.to_string(), "opening was cancelled");
 }
 
