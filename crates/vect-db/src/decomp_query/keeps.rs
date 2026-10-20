@@ -101,7 +101,12 @@ fn live_call_sites(ssa: &SsaFunc) -> Vec<(u64, u64, Vec<Varnode>)> {
 /// Неволатильные в порчу **не добавляются**, даже если сводка относит их к
 /// `may_write`: неточная `may_write` дала бы ложное «испорчено вызовом» там,
 /// где код ABI соблюдает (дизайн CS-3 в плане).
-fn keeps_for(db: &dyn Db, img: ImageInput, caller: u64, sites: &[(u64, u64, Vec<Varnode>)]) -> CallKeeps {
+fn keeps_for(
+    db: &dyn Db,
+    img: ImageInput,
+    caller: u64,
+    sites: &[(u64, u64, Vec<Varnode>)],
+) -> CallKeeps {
     let _prof = prof_core::profile_scope!("db::call_keeps", "{caller:#x}");
     let mut known: ImageHashMap<u64, bool> = ImageHashMap::default();
     CallKeeps::new(sites.iter().filter_map(|(at, target, slots)| {

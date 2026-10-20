@@ -9,7 +9,7 @@ use vect_analysis::{
     CodeSource, LiftedFunc, build_ssa, build_ssa_with_keeps, lift_function, recover_cfg,
 };
 use vect_disasm::Disassembler;
-use vect_ir::{CallKeeps, ImageHashMap, Location, OpCode, SsaFunc, Space, Varnode};
+use vect_ir::{CallKeeps, ImageHashMap, Location, OpCode, Space, SsaFunc, Varnode};
 use vect_lift::x86::X86Lifter;
 use vect_vir_interp::clobber::volatile_slots;
 use vect_vir_interp::states::{self, DATA};
@@ -60,8 +60,9 @@ fn build(keep: &[Varnode]) -> (LiftedFunc, SsaFunc) {
         .expect("вызов")
         .addr;
     let keeps = CallKeeps::new([(call, keep.to_vec())]);
-    let ssa = build_ssa_with_keeps(&lifted, &cfg, &lifter.layout(), &ImageHashMap::default(), &keeps)
-        .expect("builds");
+    let ssa =
+        build_ssa_with_keeps(&lifted, &cfg, &lifter.layout(), &ImageHashMap::default(), &keeps)
+            .expect("builds");
     ssa.validate().expect("valid SSA");
     (lifted, ssa)
 }

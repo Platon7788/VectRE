@@ -77,13 +77,19 @@ fn run(path: &Path, sample: bool, list: &mut Option<String>) -> Tally {
             let mut classes: Vec<String> = p
                 .diagnostics
                 .iter()
-                .filter(|d| matches!(d.kind, DiagnosticKind::OutOfSsa | DiagnosticKind::UndefinedRead))
+                .filter(|d| {
+                    matches!(d.kind, DiagnosticKind::OutOfSsa | DiagnosticKind::UndefinedRead)
+                })
                 .map(|d| format!("{:?}:{}", d.kind, class(&d.message)))
                 .collect();
             classes.sort();
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            out.push_str(&format!("{name}	{addr:#x}	{}	{}
-", p.done, classes.join(" | ")));
+            out.push_str(&format!(
+                "{name}	{addr:#x}	{}	{}
+",
+                p.done,
+                classes.join(" | ")
+            ));
         }
     }
     t.secs = start.elapsed().as_secs_f64();

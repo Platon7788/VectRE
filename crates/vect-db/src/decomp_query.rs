@@ -69,12 +69,12 @@ mod summary_query;
 pub(crate) mod transient;
 pub use transient::transient_divergence;
 
+pub(crate) use keeps::ssa_with_keeps;
 pub use local::{FrameFacts, LocalFacts, frame_facts, local_facts, local_signature, local_summary};
 use provenance::{inherit, inherit_all};
 use signature_query::direct_calls_of;
 pub(crate) use signature_query::signature_compute;
 pub use signature_query::{CallFacts, call_facts, caller_sites, cap_cycle, signature};
-pub(crate) use keeps::ssa_with_keeps;
 pub use summary_query::summary;
 
 /// ABI образа: `bits` только из `ImageInput.parsed`, как у `disassembler`.
