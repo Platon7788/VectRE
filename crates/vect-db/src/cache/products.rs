@@ -18,7 +18,7 @@ use vect_decomp::{Decompiled, Partial};
 use vect_ir::{Cfg, CfgParts, ImageHashMap};
 
 use super::CasState;
-use crate::{CallFacts, FoundString, FunctionFingerprint, LocalFacts};
+use crate::{CallFacts, FoundString, FunctionFingerprint, LocalFacts, RdexNames};
 
 /// Когда самопроверка пересчитывает попадание.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +109,12 @@ plain!(Sig, 7, "signature", "sig", 1, Later, false, Partial<Signature>);
 plain!(Strings, 9, "all_strings", "strings", 2, Later, true, Vec<FoundString>);
 plain!(Fingerprints, 10, "fingerprints", "fprints", 1, Later, true, Vec<FunctionFingerprint>);
 plain!(RefStrings, 11, "referenced_strings", "refstr", 1, Later, true, Vec<FoundString>);
+// CAS-1b: что открытие больше не считает само — карта функций rdex (имена),
+// штамп индекса функций и отказы читателей семян стоят секунды rdex на
+// большом образе (R39), а переоткрытие с кэшем их не ждёт.
+plain!(RdexNamesOf, 12, "rdex_names", "rnames", 1, Later, true, RdexNames);
+plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 1, Later, true, String);
+plain!(SeedNotes, 14, "seed_diagnostics", "seednote", 1, Later, true, Vec<String>);
 
 /// CFG: блоки и вход ([`Cfg::to_parts`]); производные таблицы — заново.
 pub(crate) struct CfgOf;
@@ -169,7 +175,7 @@ impl Product for Decompile {
 }
 
 /// Все продукты — по индексу.
-pub const PRODUCTS: [ProductInfo; 12] = [
+pub const PRODUCTS: [ProductInfo; 15] = [
     info::<Functions>(),
     info::<CfgOf>(),
     info::<NoReturn>(),
@@ -182,6 +188,9 @@ pub const PRODUCTS: [ProductInfo; 12] = [
     info::<Strings>(),
     info::<Fingerprints>(),
     info::<RefStrings>(),
+    info::<RdexNamesOf>(),
+    info::<DiscoveryFacts>(),
+    info::<SeedNotes>(),
 ];
 
 const fn info<P: Product>() -> ProductInfo {
@@ -194,6 +203,7 @@ const _: () = {
     assert!(StackPurge::INDEX == 3 && CallPurges::INDEX == 4 && Local::INDEX == 5);
     assert!(Calls::INDEX == 6 && Sig::INDEX == 7 && Decompile::INDEX == 8);
     assert!(Strings::INDEX == 9 && Fingerprints::INDEX == 10 && RefStrings::INDEX == 11);
+    assert!(RdexNamesOf::INDEX == 12 && DiscoveryFacts::INDEX == 13 && SeedNotes::INDEX == 14);
 };
 
 /// Предел записей продуктов с LRU (`vect_cas::Limits::keep`).

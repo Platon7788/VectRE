@@ -13,11 +13,11 @@ use crate::module_index::ModuleIndex;
 use crate::section_table::{
     self, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE, disjoint as disjoint_spans,
 };
-use crate::seeds::{self, SeedEntry, merge_seeds};
 
 mod analysis;
 mod error;
 mod passport;
+mod seeded;
 mod types;
 
 pub use error::ImageError;
@@ -90,12 +90,9 @@ pub struct Image {
     /// текст загрузчика как есть. `Arc<Image>` в salsa — неизменяемые данные.
     exports: Vec<ExportedSymbol>,
     bounds: Vec<FunctionBounds>,
-    /// Семена функций из таблиц загрузчика (TLS/CFG/SEH/EH/scope): их
-    /// адреса `queries::functions` добавляет в начальный список семян
-    /// `discover_functions`, помимо `entry_point()` и `exports()`.
-    /// PE — заполняется в `open_pe` через [`crate::seeds::seeds_of_pe`];
-    /// дамп — пусто.
-    seeds: Vec<SeedEntry>,
+    /// Семена функций (таблицы загрузчика и указателей, паспорт) — лениво,
+    /// [`Image::seed_entries`] (`pe/seeded.rs`).
+    seeds: seeded::Seeds,
     /// Импорты (обычные и отложенные), по возрастанию `iat_addr`. PE —
     /// прочитаны один раз в `open_pe` (IMG-5); дамп — каждого модуля с
     /// захваченными заголовками, с `importer` (R2).
@@ -342,7 +339,7 @@ impl Image {
             // Дамп: таблицы загрузчика семян отдельно не читаем — их
             // структуры лежат в отдельных модулях дампа, а не в едином
             // образе; для B2/D их можно вернуть отдельным проходом.
-            seeds: Vec::new(),
+            seeds: seeded::Seeds::default(),
             imports: Vec::new(),
             diagnostics: Vec::new(),
             dump_meta: Some(meta),
@@ -457,16 +454,6 @@ impl Image {
         &self.imports
     }
 
-    /// Семена функций из таблиц загрузчика (TLS-callbacks,
-    /// `GuardCFFunctionTable`, `GuardEHContinuationTable`,
-    /// `GuardLongJumpTargetTable`, `SEHandlerTable`, `__try`-scope
-    /// funclets) — то, до чего обходу от вызовов не дойти самому. У
-    /// дампа пусто. Читает `rdex::pe_seeds` в `open_pe`; отказы rdex —
-    /// в [`diagnostics`](Self::diagnostics).
-    pub fn seed_entries(&self) -> &[SeedEntry] {
-        &self.seeds
-    }
-
     /// Что загрузчик обошёл или отказался читать, но без чего образ
     /// разбирается: битая цепочка релокаций (анализ идёт по предпочитаемой
     /// базе, они не нужны), директория экспортов или `.pdata`, которую rdex
@@ -565,30 +552,19 @@ impl Image {
         let exports = directories::exports_of_pe(&pe, &dirs.exports);
         let export_notes = directories::export_note_lines(&dirs.export_notes, "export directory");
         let bounds = directories::bounds_of_pe(&pe, &dirs.pdata);
-        // R1: читатели семян rdex берут директории из `dirs`, не читая их
-        // снова. `parsed` занимает `pe` и `dirs` — живёт только в этом блоке:
-        // ниже `pe` переезжает в `Inner::Pe`.
-        let (seeds, ptr_seeds) = {
-            let parsed = dirs.parsed(&pe);
-            let seeds = seeds::seeds_of_pe(&parsed, &dirs, cancel)?;
-            let ptr_seeds = seeds::pointer_table_seeds_of_pe(&parsed, &dirs, cancel)?;
-            // Не `debug_assert!`: `never_panics` и fuzz `image_open` идут в
-            // debug, и на враждебном входе rdex вправе отбросить таблицу.
-            // Строка диагностики; `rdex_parity` и корпус требуют её отсутствия.
-            if !parsed.discarded().is_empty() {
-                diagnostics.push(format!(
-                    "rdex discarded the exception table VectRE read: {}",
-                    parsed.discarded().join("; ")
-                ));
-            }
-            (seeds, ptr_seeds)
-        };
+        // Семена — лениво, при первом вопросе (CAS-1b, `pe/seeded.rs`).
+        // Не `debug_assert!`: `never_panics` и fuzz `image_open` идут в
+        // debug, и на враждебном входе rdex вправе отбросить таблицу.
+        // Строка диагностики; `rdex_parity` и корпус требуют её отсутствия.
+        let discarded = dirs.parsed(&pe).discarded().join("; ");
+        if !discarded.is_empty() {
+            diagnostics
+                .push(format!("rdex discarded the exception table VectRE read: {discarded}"));
+        }
         let imports = crate::imports::imports_of_pe(base, &dirs);
         diagnostics.extend(export_notes);
         diagnostics.extend(exports.refused);
         diagnostics.extend(bounds.refused);
-        diagnostics.extend(seeds.refused);
-        diagnostics.extend(ptr_seeds.refused);
         diagnostics.extend(imports.refused);
         // F12b: что сказал обход цепочки релокаций — заметки rdex (`PE1015`,
         // `PE1001`, … — все, с кодом) и отказ (`SitesPastFile` и прочие) —
@@ -610,7 +586,6 @@ impl Image {
                 .filter(|n| !matches!(n, LoadNote::RelocationsNotWalked { .. }))
                 .map(|n| format!("image load: {n}")),
         );
-        let merged = merge_seeds(seeds.items, ptr_seeds.items);
         Ok(Self {
             inner: Inner::Pe(Box::new(pe)),
             exec: exec_ranges(&sections),
@@ -620,7 +595,7 @@ impl Image {
             modules,
             exports: exports.items,
             bounds: bounds.items,
-            seeds: merged,
+            seeds: seeded::Seeds::default(),
             imports: imports.items,
             diagnostics,
             dump_meta: None,

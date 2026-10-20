@@ -119,6 +119,13 @@ fn verify_exception_directory_size_offset() {
     assert_eq!(size, 12, "exception directory size offset is wrong: expected 12, got {}", size);
 }
 
+/// Строки открытия и читателей семян (CAS-1b: семена — лениво,
+/// `Image::seed_diagnostics_with`).
+fn all_diagnostics(image: &Image) -> String {
+    let seeds = image.seed_diagnostics_with(&vect_image::Cancel::none()).expect("no probe");
+    image.diagnostics().iter().chain(seeds).cloned().collect::<Vec<_>>().join("\n")
+}
+
 /// fuzz `slow-unit` (image_open, 2026-09-23): `.pdata`, отсортированная по
 /// `begin`, где каждая запись тянется до конца `.text`. rdex
 /// `pointer_tables` декодировал код каждой записи целиком — на 240-КБ входе
@@ -133,7 +140,7 @@ fn overlapping_pdata_entries_go_to_rdex_whole_and_come_back_as_pe0068() {
     let file = pe_fixture::x64().with_text(vec![0xC3; 0x100]).with_pdata(entries).build();
     let image = Image::open(&file).expect("the image itself is fine");
     assert_eq!(image.function_bounds_slice().len(), 40);
-    let diag = image.diagnostics().join("\n");
+    let diag = all_diagnostics(&image);
     assert!(!diag.contains("overlap the entry before them"), "VectRE's own filter is gone: {diag}");
     assert_eq!(diag.matches("PE0068: the entry").count(), 1, "one finding verbatim: {diag}");
     assert!(diag.contains("PE0068: 38 more such finding(s) listed by rdex"), "{diag}");
@@ -159,8 +166,9 @@ fn the_fuzz_slow_units_open_fast_and_name_the_overlap() {
     for p in inputs {
         let started = std::time::Instant::now();
         let image = Image::open_path(&p).expect("a slow unit opens");
+        // CAS-1b: семена (таблицы указателей — их `PE0068`) читаются лениво.
+        let diag = all_diagnostics(&image);
         let spent = started.elapsed();
-        let diag = image.diagnostics().join("\n");
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
         assert!(spent < std::time::Duration::from_secs(5), "{name}: {spent:?}");
         assert_eq!(diag.matches("PE0068: the entry").count(), 1, "{name}: {diag}");

@@ -59,13 +59,21 @@ const DISCOVERY_FACTS_FORMAT: &str = "discovery-facts/3";
 /// RTTI — их текст демангера rdex хеширует; смена написания тогда один
 /// раз пересчитает индекс, это цена, а не ошибка.
 ///
-/// Не запрос и не карта rdex: факты уже прочитаны открытием, хеш — доли
-/// миллисекунды на System32; строить `FunctionMap` (секунды на большом
-/// образе) ради штампа, пока обнаружение её не потребляет (P7.3), незачем.
-/// Когда P7.3 переключит семена на карту, сюда войдёт
-/// `FunctionMap::fingerprint` вместо `seed_entries`.
+/// Не карта rdex: строить `FunctionMap` (секунды на большом образе) ради
+/// штампа, пока обнаружение её не потребляет (P7.3), незачем. Когда P7.3
+/// переключит семена на карту, сюда войдёт `FunctionMap::fingerprint`
+/// вместо `seed_entries`. Семена читаются лениво (CAS-1b, таблицы
+/// указателей — до секунды на большом образе); отпечаток — продукт кэша
+/// анализа, так что у переоткрытия с кэшем ради штампа их не читают.
 #[must_use]
 pub fn discovery_facts(db: &dyn Db, img: ImageInput) -> String {
+    crate::cache::serve::<crate::cache::products::DiscoveryFacts>(db, img, 0, || {
+        discovery_facts_compute(db, img)
+    })
+}
+
+/// Тело [`discovery_facts`] — без кэша (самопроверка зовёт его напрямую).
+pub(crate) fn discovery_facts_compute(db: &dyn Db, img: ImageInput) -> String {
     use sha2::Digest as _;
     use std::fmt::Write as _;
 

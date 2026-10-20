@@ -200,7 +200,8 @@ pub use image_query::{Import, imports};
 pub use layout_query::{
     LayoutItem, LayoutItems, LayoutKind, ModuleBase, SectionSpan, code_relocations,
     data_pointer_refs, image_diagnostics, layout_near, module_base_of, module_layout,
-    module_rva_refs, pointer_relocations, rva_refs_near, section_at, section_index, unwind_infos,
+    module_rva_refs, pointer_relocations, rva_refs_near, section_at, section_index,
+    seed_diagnostics, unwind_infos,
 };
 pub use listing_query::{Insn, Listing, ListingBlock, listing, listing_in, listing_in_cfg};
 pub use name_forms::{
