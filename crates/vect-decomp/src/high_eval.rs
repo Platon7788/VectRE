@@ -542,7 +542,11 @@ impl<'a> Eval<'a> {
         let hi = cv.partition_point(|&(_, at)| at <= addr);
         let known = lo < hi;
         let own: Vec<VarId> = cv[lo..hi].iter().map(|&(v, _)| v).collect();
-        let volatile = clobber::volatile_slots(self.machine.bits());
+        let kept = self.high.call_keeps.at(addr);
+        let volatile: Vec<Varnode> = clobber::volatile_slots(self.machine.bits())
+            .into_iter()
+            .filter(|v| !kept.contains(v))
+            .collect();
         for i in 0..self.high.vars.len() {
             if self.assigned[i] || self.phi_placed[i] {
                 continue;
@@ -633,7 +637,7 @@ impl<'a> Eval<'a> {
                 calls.push((dest, seen));
             }
         }
-        self.machine.clobber(addr)?;
+        self.machine.clobber_except(addr, self.high.call_keeps.at(addr))?;
         // SSA в этот момент определяет все `Origin::Call`. High держит
         // прочие живые выходы волатильных слотов (edx после `_allmul`) как
         // неassigned LiveOut — их значение с входа блока иначе переживает

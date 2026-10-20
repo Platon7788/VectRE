@@ -16,7 +16,7 @@ use std::collections::HashSet;
 
 use smallvec::SmallVec;
 use vect_ir::{
-    BlockId, Location, OpCode, Operand, Origin, Space, SsaFunc, SsaOp, ValueId, Varnode,
+    BlockId, CallKeeps, Location, OpCode, Operand, Origin, Space, SsaFunc, SsaOp, ValueId, Varnode,
 };
 
 use crate::Partial;
@@ -215,6 +215,10 @@ pub struct HighFunc {
     /// портит. Прочие неприсвоенные переменные волатильных слотов (и все —
     /// у High, собранного руками) eval перечитывает после каждого вызова.
     pub call_values: Vec<(VarId, u64)>,
+    /// Что вызовы не портят (CS-3) — таблица SSA, по которой построен High
+    /// ([`vect_ir::SsaFunc::call_keeps`]): исполнитель и выход из SSA портят
+    /// за вызовом только остальные волатильные слоты.
+    pub call_keeps: CallKeeps,
     /// Аргументы φ из SSA: (φ-переменная, блок-предшественник, переменная
     /// аргумента). Точнее модели «последняя запись слота»: копия, которую
     /// протяжка копий убрала (`mov rbx, rax; call f; mov rax, rbx`), слот
@@ -253,6 +257,7 @@ impl HighFunc {
             phi_blocks: Vec::new(),
             entry_values: Vec::new(),
             call_values: Vec::new(),
+            call_keeps: CallKeeps::default(),
             phi_args: Vec::new(),
             ret_values: Vec::new(),
             stack: Vec::new(),
@@ -402,6 +407,7 @@ pub fn build_high(
         phi_blocks,
         entry_values,
         call_values,
+        call_keeps: ssa.call_keeps.clone(),
         phi_args,
         ret_values,
         stack,
@@ -799,7 +805,10 @@ impl<'a> Builder<'a> {
         }
         let ops = &self.ssa.blocks[bi].ops;
         let from = ops.iter().position(|o| o.output == Some(arg)).map_or(0, |i| i + 1);
-        ops[from..].iter().any(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
+        ops[from..].iter().any(|o| {
+            matches!(o.code, OpCode::Call | OpCode::CallInd)
+                && !self.ssa.call_keeps.at(o.addr).iter().any(|k| k.offset == slot.offset)
+        })
     }
 
     fn emit_call(&mut self, bi: usize, oi: usize, op: &SsaOp) {
