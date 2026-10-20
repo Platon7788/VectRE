@@ -3,7 +3,9 @@
 //! умолчанию `Engine.dll` AdenLand и `L2.exe` L2Reborn) — путь MCP
 //! `decompile` (`warm_closure`, затем `decompile`); счёт `done`, диагностик
 //! выхода из SSA по классам, чтений неопределённого и времени. Числа до/после
-//! CS-3 — этим же замером на master и на ветке.
+//! CS-3 — этим же замером на master и на ветке. `VECTRE_CLOBBER_LIST=<файл>`
+//! — построчно по функциям (образ, адрес, `done`, классы диагностик) для
+//! сравнения двух прогонов; `VECTRE_CLOBBER_IMAGES=` (пусто) — только корпус.
 //!
 //! ```text
 //! cargo xtask measure call_clobber_measure
@@ -43,7 +45,7 @@ fn class(message: &str) -> String {
     body[..cut].to_owned()
 }
 
-fn run(path: &Path, sample: bool) -> Tally {
+fn run(path: &Path, sample: bool, list: &mut Option<String>) -> Tally {
     let (db, img) = vect_db::open_path_with_sidecar(path, &vect_image::Cancel::none())
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let all: Vec<u64> = functions(&db, img).clone();
@@ -71,6 +73,18 @@ fn run(path: &Path, sample: bool) -> Tally {
             }
         }
         t.clobbered_fns += usize::from(clobbered);
+        if let Some(out) = list {
+            let mut classes: Vec<String> = p
+                .diagnostics
+                .iter()
+                .filter(|d| matches!(d.kind, DiagnosticKind::OutOfSsa | DiagnosticKind::UndefinedRead))
+                .map(|d| format!("{:?}:{}", d.kind, class(&d.message)))
+                .collect();
+            classes.sort();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            out.push_str(&format!("{name}	{addr:#x}	{}	{}
+", p.done, classes.join(" | ")));
+        }
     }
     t.secs = start.elapsed().as_secs_f64();
     t
@@ -98,9 +112,11 @@ fn call_clobbers_in_decompiled_c() {
 }
 
 fn inner() {
+    let list_path = std::env::var_os("VECTRE_CLOBBER_LIST").map(PathBuf::from);
+    let mut list = list_path.as_ref().map(|_| String::new());
     let mut total = Tally::default();
     for (exe, _) in corpus_pairs() {
-        let t = run(&exe, false);
+        let t = run(&exe, false, &mut list);
         total.functions += t.functions;
         total.done += t.done;
         total.clobbered_fns += t.clobbered_fns;
@@ -117,7 +133,10 @@ fn inner() {
             eprintln!("нет образа {}", path.display());
             continue;
         }
-        let t = run(&path, true);
+        let t = run(&path, true, &mut list);
         print(&path.file_name().unwrap().to_string_lossy(), &t);
+    }
+    if let (Some(p), Some(text)) = (list_path, list) {
+        std::fs::write(&p, text).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     }
 }
