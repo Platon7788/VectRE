@@ -228,10 +228,10 @@ pub(crate) struct DumpImage {
     /// заголовков модулей — дверь rdex; у региона — 0). Диапазон через
     /// границу кусков образ собирает копией (`Image::bytes_at`).
     pieced: Option<u64>,
-    /// F24: вид для импортов модулей папки v1 — память с приложениями дампера
-    /// (`.idata2` за `SizeOfImage`, `snapshot/appendix.rs`); `None` — память
-    /// образа.
-    import_view: Option<VmMemory>,
+    /// F24: виды для импортов модулей папки v1, по базе модуля — память с
+    /// приложением дампера этого модуля (`.idata2` за `SizeOfImage`,
+    /// `snapshot/appendix.rs`); модуля нет — память образа.
+    import_views: Vec<(u64, VmMemory)>,
 }
 
 impl DumpImage {
@@ -258,23 +258,25 @@ impl DumpImage {
             read_only,
             no_disk_image: Vec::new(),
             pieced: Some(bytes_read),
-            import_view: None,
+            import_views: Vec::new(),
         }
     }
 
-    /// F24: вид для импортов модулей (см. поле).
-    pub(crate) fn with_import_view(mut self, view: Option<VmMemory>) -> Self {
-        self.import_view = view;
+    /// F24: виды для импортов модулей (см. поле), по базе модуля.
+    pub(crate) fn with_import_views(mut self, mut views: Vec<(u64, VmMemory)>) -> Self {
+        views.sort_by_key(|(base, _)| *base);
+        self.import_views = views;
         self
     }
 
-    /// Память, по которой читаются импорты модулей дампа: у папки v1 — с
-    /// таблицами импорта дампера в `.idata2` за `SizeOfImage` (rdex держит
-    /// их вне адресного пространства, HANDOFF §1.6), иначе — [`Self::memory`].
-    pub(crate) fn import_memory(&self) -> &dyn MemoryTrait {
-        match &self.import_view {
-            Some(view) => &**view,
-            None => self.memory(),
+    /// Память, по которой читаются импорты модуля с базой `base`: у модуля
+    /// папки v1 — с его таблицей импорта дампера в `.idata2` за `SizeOfImage`
+    /// (rdex держит её вне адресного пространства, HANDOFF §1.6), иначе —
+    /// [`Self::memory`].
+    pub(crate) fn import_memory(&self, base: u64) -> &dyn MemoryTrait {
+        match self.import_views.binary_search_by_key(&base, |(b, _)| *b) {
+            Ok(i) => &*self.import_views[i].1,
+            Err(_) => self.memory(),
         }
     }
 
@@ -910,7 +912,7 @@ fn from_loader(
         read_only,
         no_disk_image: Vec::new(),
         pieced: None,
-        import_view: None,
+        import_views: Vec::new(),
     };
     dump.entry_point = modules.first().and_then(|m| dump.mapped_entry_point(m.base));
     Ok((dump, sections, modules, guessed))

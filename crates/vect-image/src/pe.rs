@@ -412,7 +412,7 @@ impl Image {
             bounds.extend(read.items);
             diagnostics.extend(read.refused);
             let read = crate::imports::imports_of_dump_module(
-                dump.import_memory(),
+                dump.import_memory(m.base),
                 &m.name,
                 m.base,
                 &dump_exports,

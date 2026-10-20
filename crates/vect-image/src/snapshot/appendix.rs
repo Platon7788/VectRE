@@ -144,7 +144,7 @@ fn size_of_image_in(path: &Path) -> Option<(u64, u32)> {
 fn rebuilt<'a>(
     passport: &FolderPassport,
     modules: &[&'a SnapshotModule],
-) -> Vec<(&'a str, Vec<(u64, Arc<[u8]>)>)> {
+) -> Vec<(u64, &'a str, bool, Vec<(u64, Arc<[u8]>)>)> {
     let mut out = Vec::new();
     for m in modules {
         let Some((rva, bytes)) = m.producer_appendix() else { continue };
@@ -159,51 +159,57 @@ fn rebuilt<'a>(
             continue;
         }
         let Some(at) = m.base.checked_add(u64::from(rva)) else { continue };
-        // Приложение — только до базы следующего модуля: заголовки соседа,
-        // отображённого встык, приложение не заслоняет (так и было до F24).
+        // Вид — свой у каждого модуля: приложение, легшее на базу соседа
+        // (дампер отображал модули встык), заслоняет соседа только в виде
+        // этого модуля, и импорты читаются у обоих (до F24 хвост обрезался
+        // по базе соседа, и импорты такого модуля терялись).
         let next = modules.iter().map(|o| o.base).filter(|&b| b > m.base).min();
-        let room = next.map_or(u64::MAX, |n| n.saturating_sub(at));
-        let len = usize::try_from(room.min(bytes.len() as u64)).unwrap_or(bytes.len());
-        if len == 0 {
-            continue;
-        }
-        let pieces = vec![
-            (m.base + field, Arc::from(&written.to_le_bytes()[..])),
-            (at, Arc::from(&bytes[..len])),
-        ];
-        out.push((crate::minidump::file_name_of(&m.name), pieces));
+        let over = next.is_some_and(|n| at.saturating_add(bytes.len() as u64) > n);
+        let pieces =
+            vec![(m.base + field, Arc::from(&written.to_le_bytes()[..])), (at, Arc::from(bytes))];
+        out.push((m.base, crate::minidump::file_name_of(&m.name), over, pieces));
     }
     out
 }
 
-/// Вид для импортов модулей `modules` и строка о них — если хоть у одного
-/// модуля импорты — перестройка дампера; иначе `None` (импорты читаются по
-/// памяти образа).
-pub(super) fn import_view(
+/// Виды для импортов модулей `modules` — по базе модуля, у кого импорты —
+/// перестройка дампера, — и строка о них; нет таких — `None` (импорты
+/// читаются по памяти образа).
+pub(super) fn import_views(
     snap: &ProcessSnapshot,
     passport: &FolderPassport,
     modules: &[&SnapshotModule],
     world: Option<TebWidth>,
-) -> Option<(VmMemory, String)> {
+) -> Option<(Vec<(u64, VmMemory)>, String)> {
     let found = rebuilt(passport, modules);
     if found.is_empty() {
         return None;
     }
-    let names: Vec<&str> = found.iter().map(|(n, _)| *n).collect();
-    let mut extras: Vec<(u64, Arc<[u8]>)> = found.into_iter().flat_map(|(_, p)| p).collect();
-    extras.sort_by_key(|(a, _)| *a);
-    let inner = match world {
-        Some(w) => snap.memory_in(w, super::ANALYSED),
-        None => snap.memory(super::ANALYSED),
-    };
+    let names: Vec<&str> = found.iter().map(|f| f.1).collect();
+    let over = found.iter().filter(|f| f.2).count();
+    let views = found
+        .into_iter()
+        .map(|(base, _, _, mut extras)| {
+            extras.sort_by_key(|(a, _)| *a);
+            let inner = match world {
+                Some(w) => snap.memory_in(w, super::ANALYSED),
+                None => snap.memory(super::ANALYSED),
+            };
+            (base, Arc::new(Overlaid { inner, extras }) as VmMemory)
+        })
+        .collect();
     let mut list = names.iter().take(8).copied().collect::<Vec<_>>().join(", ");
     if names.len() > 8 {
         list.push_str(&format!(", …and {} more", names.len() - 8));
     }
-    let line = format!(
-        "imports of {} module(s) read from the dumper's rebuilt import table (.idata2 past the \
-         original SizeOfImage: the dumper's appendix, not process memory): {list}",
+    let mut line = format!(
+        "imports of {} module(s) read from the dumper's rebuilt import table (.idata2 past the          original SizeOfImage: the dumper's appendix, not process memory): {list}",
         names.len()
     );
-    Some((Arc::new(Overlaid { inner, extras }), line))
+    if over > 0 {
+        line.push_str(&format!(
+            "; in {over} of them the appendix lies over the next module's base (the dumper              mapped the modules back to back): read for that module's imports only"
+        ));
+    }
+    Some((views, line))
 }

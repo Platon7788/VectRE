@@ -16,6 +16,7 @@ use super::diag::{Code, Diags};
 use crate::cancel::Cancel;
 use crate::minidump::file_name_of;
 use crate::pe::{ImageError, Module, Section};
+use crate::section_table;
 
 /// Шаг обхода куска, который снимок не одалживает (файл на сетевом томе:
 /// rdex читает его окнами): права спрашиваются постранично.
@@ -65,6 +66,17 @@ pub(super) fn build(
 ) -> Result<Built, ImageError> {
     let mut by_base: Vec<&Module> = modules.iter().collect();
     by_base.sort_by_key(|m| m.base);
+    // Границы секций модулей по их таблицам: сегменты модуля режутся по
+    // ним, как до F24 (и где права у соседних секций одинаковы).
+    let mut cuts: Vec<u64> = by_base
+        .iter()
+        .flat_map(|m| section_table::sections(memory, m.base).unwrap_or_default())
+        .flat_map(|r| [r.start, r.end])
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let next_cut =
+        |s: u64| cuts.get(cuts.partition_point(|&c| c <= s)).copied().unwrap_or(u64::MAX);
     let mut named: Vec<Section> = Vec::new();
     let mut named_writable: Vec<bool> = Vec::new();
     let mut anon: Vec<Section> = Vec::new();
@@ -98,7 +110,10 @@ pub(super) fn build(
                 let inside = i.checked_sub(1).map(|i| by_base[i]).filter(|m| s < m.base + m.size);
                 let next = by_base.get(i).map_or(u64::MAX, |m| m.base);
                 let (e, name) = match inside {
-                    Some(m) => (stop.min(m.base + m.size), file_name_of(&m.name).to_owned()),
+                    Some(m) => (
+                        stop.min(m.base + m.size).min(next_cut(s)),
+                        file_name_of(&m.name).to_owned(),
+                    ),
                     None => (stop.min(next), String::new()),
                 };
                 let exec = perms.contains(Permission::EXEC);
@@ -132,6 +147,7 @@ pub(super) fn build(
                     match (named.last_mut(), named_writable.last()) {
                         (Some(last), Some(&w))
                             if last.end == s
+                                && cuts.binary_search(&s).is_err()
                                 && last.name == section.name
                                 && last.executable == section.executable
                                 && w == writable =>

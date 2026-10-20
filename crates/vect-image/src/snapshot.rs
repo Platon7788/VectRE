@@ -151,11 +151,13 @@ pub(crate) fn open(folder: &Path, cancel: &Cancel) -> Result<Opened, ImageError>
         })
         .collect();
     diagnostics.extend(built.mapped_executable);
-    let import_view =
-        appendix::import_view(&snap, passport, &snap_modules, world).map(|(view, line)| {
+    let import_views = match appendix::import_views(&snap, passport, &snap_modules, world) {
+        Some((views, line)) => {
             diagnostics.push(line);
-            view
-        });
+            views
+        }
+        None => Vec::new(),
+    };
     let info = info::of(&snap, passport, &modules, world.is_some());
     let seeds = passport::seeds(&snap, &snap_modules);
     let base = modules
@@ -177,7 +179,7 @@ pub(crate) fn open(folder: &Path, cancel: &Cancel) -> Result<Opened, ImageError>
         built.read_only,
         bytes_read,
     )
-    .with_import_view(import_view);
+    .with_import_views(import_views);
     let meta = DumpMeta { snapshot: Some(Box::new(info)), ..DumpMeta::default() };
     Ok(Opened { dump, sections: built.sections, modules, meta, diagnostics, seeds })
 }
