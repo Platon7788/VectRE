@@ -1,5 +1,5 @@
 //! Наши коды `RGN…`: сырой регион, открытый один (RGN-3, `RGN0030`…`RGN0037`
-//! и его `RGN0011` / `RGN0023`), и политика анализа папки `RGN0038`. Коды
+//! и его `RGN0011` / `RGN0023`), и политика анализа папки `RGN0038`…`RGN0040`. Коды
 //! папки дампа `RGN0001`…`RGN0029` ушли к rdex (`PE0280`…`PE0289`, таблица
 //! RGN → PE — `../remu64/docs/VECTRE-HANDOFF.md` §1.6); их номера не
 //! переиспользуются. Строка — на код, а не на регион: «3804 раза одно и то
@@ -37,6 +37,14 @@ pub(crate) enum Code {
     /// v2 `type: mapped`, v1 `MappedSection`) не разбирается как код по
     /// умолчанию.
     MappedExecutable,
+    /// F24: страницы секции модуля, исполняемой по его таблице секций, на
+    /// момент снятия без права исполнения (карта памяти процесса: RW / R) —
+    /// разбираются как код, таблица — свидетель.
+    ExecutableByTable,
+    /// F24: 64-битный модуль в 32-битном виде процесса WOW64 (`wow64cpu.dll`,
+    /// `wow64*.dll`): байты, экспорты и импорты есть, 32-битным кодом не
+    /// разбирается.
+    ForeignWorld,
 }
 
 impl Code {
@@ -54,6 +62,8 @@ impl Code {
             Code::RegionInFolder => "RGN0036",
             Code::RegionBaseDiffers => "RGN0037",
             Code::MappedExecutable => "RGN0038",
+            Code::ExecutableByTable => "RGN0039",
+            Code::ForeignWorld => "RGN0040",
         }
     }
 
@@ -86,6 +96,12 @@ impl Code {
             Code::MappedExecutable => {
                 "an executable mapped section (a file mapping, not the process's own memory) is \
                  not analysed as code; open its region file alone to read it as code"
+            }
+            Code::ExecutableByTable => {
+                "a section executable by the module's section table had non-executable pages at                  capture (RW/R in the process's memory map, as protectors and unpackers set them):                  analysed as code"
+            }
+            Code::ForeignWorld => {
+                "a 64-bit module in the 32-bit view of a WOW64 process: its bytes, exports and                  imports are shown, its code is not decoded as 32-bit"
             }
         }
     }

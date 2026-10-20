@@ -61,6 +61,7 @@ fn region_of(regions: &[FolderRegion], addr: u64) -> Option<&FolderRegion> {
 pub(super) fn build(
     memory: &dyn MemoryTrait,
     modules: &[Module],
+    foreign: &[u64],
     regions: &[FolderRegion],
     cancel: &Cancel,
 ) -> Result<Built, ImageError> {
@@ -68,11 +69,23 @@ pub(super) fn build(
     by_base.sort_by_key(|m| m.base);
     // Границы секций модулей по их таблицам: сегменты модуля режутся по
     // ним, как до F24 (и где права у соседних секций одинаковы).
-    let mut cuts: Vec<u64> = by_base
+    let tables: Vec<section_table::SectionRange> = by_base
         .iter()
         .flat_map(|m| section_table::sections(memory, m.base).unwrap_or_default())
-        .flat_map(|r| [r.start, r.end])
         .collect();
+    let mut cuts: Vec<u64> = tables.iter().flat_map(|r| [r.start, r.end]).collect();
+    // Секции, исполняемые по таблице, — по возрастанию начала.
+    let mut by_table: Vec<(u64, u64)> = tables
+        .iter()
+        .filter(|r| r.characteristics & section_table::IMAGE_SCN_MEM_EXECUTE != 0)
+        .map(|r| (r.start, r.end))
+        .collect();
+    by_table.sort_unstable();
+    let exec_by_table = |s: u64| {
+        let i = by_table.partition_point(|r| r.0 <= s);
+        i.checked_sub(1).is_some_and(|i| s < by_table[i].1)
+    };
+    let mut rw_code: BTreeSet<String> = BTreeSet::new();
     cuts.sort_unstable();
     cuts.dedup();
     let next_cut =
@@ -131,8 +144,19 @@ pub(super) fn build(
                             .push(Code::MappedExecutable, format!("{label} ({:#x} bytes)", r.size));
                     }
                     Section { name, start: s, end: e, executable: exec && mapped.is_none() }
+                } else if foreign.contains(&inside.map_or(0, |m| m.base)) {
+                    // 64-битный модуль в 32-битном виде WOW64: его байты и
+                    // имена есть, но 32-битным кодом он не разбирается.
+                    Section { name, start: s, end: e, executable: false }
                 } else {
-                    Section { name, start: s, end: e, executable: exec }
+                    // Код по таблице секций, а страницы на момент снятия без
+                    // исполнения (протектор, распаковщик ставят RW): код —
+                    // таблица свидетель, права страниц — тоже; строка RGN0039.
+                    let by_table = !exec && perms.contains(Permission::READ) && exec_by_table(s);
+                    if by_table {
+                        rw_code.insert(name.clone());
+                    }
+                    Section { name, start: s, end: e, executable: exec || by_table }
                 };
                 let writable = perms.contains(Permission::WRITE);
                 if !writable {
@@ -167,5 +191,11 @@ pub(super) fn build(
         }
     }
     named.append(&mut anon);
+    for m in &rw_code {
+        diags.push(Code::ExecutableByTable, m.clone());
+    }
+    for m in by_base.iter().filter(|m| foreign.contains(&m.base)) {
+        diags.push(Code::ForeignWorld, file_name_of(&m.name).to_owned());
+    }
     Ok(Built { sections: named, read_only, end: end_of_image, mapped_executable: diags.lines() })
 }

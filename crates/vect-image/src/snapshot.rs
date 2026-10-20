@@ -129,7 +129,23 @@ pub(crate) fn open(folder: &Path, cancel: &Cancel) -> Result<Opened, ImageError>
         Some(w) => snap.memory_in(w, ANALYSED),
         None => snap.memory(ANALYSED),
     };
+    // У 32-битного вида WOW64 — и 64-битные модули ниже 4 ГиБ
+    // (`wow64cpu.dll`, `wow64*.dll`): их байты в этом виде есть, имена,
+    // экспорты и импорты показываются, кодом они не разбираются (`RGN0040`).
+    let mut foreign: Vec<u64> = Vec::new();
     let snap_modules: Vec<&rdex::facts::SnapshotModule> = match world {
+        Some(TebWidth::Bits32) => snap
+            .modules()
+            .iter()
+            .filter(|m| match m.world {
+                Some(TebWidth::Bits32) => true,
+                Some(TebWidth::Bits64) if m.base.saturating_add(m.size) <= 1 << 32 => {
+                    foreign.push(m.base);
+                    true
+                }
+                _ => false,
+            })
+            .collect(),
         Some(w) => snap.modules_in(w).collect(),
         None => snap.modules().iter().collect(),
     };
@@ -140,7 +156,7 @@ pub(crate) fn open(folder: &Path, cancel: &Cancel) -> Result<Opened, ImageError>
         .collect();
     // Главный первым (точка входа образа — его), дальше по базе.
     modules.sort_by_key(|m| (Some(m.base) != main_base, m.base));
-    let built = sections::build(&memory, &modules, &passport.regions, cancel)?;
+    let built = sections::build(&memory, &modules, &foreign, &passport.regions, cancel)?;
     // Находки rdex как есть, с предметом (файл, модуль, строка карты).
     let mut diagnostics: Vec<String> = snap
         .diagnostics()

@@ -15,6 +15,7 @@ mod idata2;
 mod open;
 mod passport;
 mod refuse;
+mod rights;
 mod v2;
 
 use std::path::{Path, PathBuf};
