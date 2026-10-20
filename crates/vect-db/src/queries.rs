@@ -851,8 +851,8 @@ pub(crate) fn vir_ssa_raw_value<'db>(
 ) -> Result<SsaFunc, SsaBuildError> {
     let _prof = prof_core::profile_scope!("db::vir_ssa_raw", "{:#x}", f.entry(db));
     db.note_l2();
-    let keeps = crate::call_keeps(db, img, f);
-    ssa_raw_of(db, img, f, vir_low(db, img, f), call_purges(db, img, f), keeps)
+    // CS-3: вызов не портит то, что вызываемый доказанно сохраняет.
+    crate::decomp_query::ssa_with_keeps(db, img, f, vir_low(db, img, f), call_purges(db, img, f))
 }
 
 /// SSA до проходов по готовым Low и таблице снятий — тело [`vir_ssa_raw`],

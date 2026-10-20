@@ -127,7 +127,7 @@ pub(crate) enum Verdict {
 }
 
 /// Правило «известного вызываемого» полной сводки — одно для [`summary`] и
-/// таблицы сохранённых слотов SSA декомпиляции ([`super::call_keeps`]).
+/// таблицы сохранённых слотов SSA декомпиляции (`keeps::ssa_with_keeps`).
 pub(crate) fn callee_verdict(db: &dyn Db, img: ImageInput, caller: u64, target: u64) -> Verdict {
     if functions(db, img).binary_search(&target).is_err() {
         return Verdict::NotFound;

@@ -1,63 +1,127 @@
-//! Что вызовы функции не портят (CS-3, дизайн CS §4.1–4.2) — таблица, с
-//! которой строится SSA декомпиляции (`vir_ssa_raw`, слой L2).
+//! Что вызовы функции не портят (CS-3, дизайн CS §4.1–4.2) — SSA
+//! декомпиляции (`vir_ssa_raw`, слой L2), построенная с таблицей
+//! [`CallKeeps`].
 
+use rustc_hash::FxHashSet;
+use vect_analysis::{LiftedFunc, SsaBuildError};
 use vect_decomp::signature::Proof;
-use vect_ir::{CallKeeps, ImageHashMap, OpCode, Space, Varnode};
-use vect_vir_interp::clobber;
+use vect_ir::{CallKeeps, ImageHashMap, Location, OpCode, Operand, SsaFunc, ValueId, Varnode};
 
-use super::summary_query::{Verdict, callee_verdict};
 use super::summary;
-use crate::queries::Function;
+use super::summary_query::{Verdict, callee_verdict};
+use crate::queries::{Function, ssa_raw_of};
 use crate::{Db, ImageInput};
 
-/// [`CallKeeps`] функции `f`: по каждой точке прямого вызова (`Call` Low с
-/// константной целью; хвост — выход, SSA за ним не продолжается) на
-/// известного вызываемого — правило [`summary`] — волатильные слоты ABI,
-/// которые его полная сводка **доказанно** сохраняет
-/// ([`Proof::Proven`]). Вызываемый со сводкой не целиком (`done = false`:
-/// кадр с диагностиками, бюджет) — порча по ABI: его «сохранён» опирается
-/// на кадр. Флаги — всегда по ABI: сводка о них не говорит.
+/// SSA функции `f` до проходов для декомпиляции: вызов не портит то, что
+/// вызываемый доказанно сохраняет.
+///
+/// Два шага. Сначала SSA с порчей по ABI; в ней — вызовы, чьё значение
+/// какого-то волатильного слота кто-то читает (операция, φ, выход функции):
+/// только там сохранение меняет SSA — значение, которое никто не читает,
+/// одинаково и испорченным, и сохранённым. Для таких точек с константной
+/// целью — [`keeps_for`]; таблица пуста — ответ первая SSA, иначе SSA
+/// строится заново с таблицей. Так сводки спрашиваются только у
+/// вызываемых, от которых что-то зависит: у входа-веера в десятки тысяч
+/// вызовов без живых значений сквозь них (h3 `hostile_gate`) — ни одной.
+/// Решать по точкам порознь можно: порча по ABI верна всегда, и вызов,
+/// оставленный по ABI, только консервативнее.
+///
+/// Сводки — L1: L2 читает L1, не наоборот, — MEM-1a цел.
+pub(crate) fn ssa_with_keeps<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+    low: &LiftedFunc,
+    purges: &ImageHashMap<u64, u32>,
+) -> Result<SsaFunc, SsaBuildError> {
+    let abi = ssa_raw_of(db, img, f, low, purges, &CallKeeps::default())?;
+    let sites = live_call_sites(&abi);
+    if sites.is_empty() {
+        return Ok(abi);
+    }
+    let keeps = keeps_for(db, img, f.entry(db), &sites);
+    if keeps.is_empty() {
+        return Ok(abi);
+    }
+    drop(abi);
+    ssa_raw_of(db, img, f, low, purges, &keeps)
+}
+
+/// Точки прямых вызовов (`Call` с константной целью) SSA, у которых версию
+/// вызова какого-то слота читают: адрес, цель и эти слоты.
+fn live_call_sites(ssa: &SsaFunc) -> Vec<(u64, u64, Vec<Varnode>)> {
+    let mut used: FxHashSet<ValueId> = FxHashSet::default();
+    for b in &ssa.blocks {
+        for op in &b.ops {
+            used.extend(op.inputs.iter().filter_map(|o| match o {
+                Operand::Value(v) => Some(*v),
+                Operand::Const { .. } => None,
+            }));
+        }
+        for phi in &b.phis {
+            used.extend(phi.args.iter().map(|&(_, v)| v));
+        }
+        let exit = b.succs.is_empty()
+            || b.ops.iter().any(|op| matches!(op.code, OpCode::Return | OpCode::BranchInd));
+        if exit {
+            used.extend(b.live_out_candidates.iter().map(|&(_, v)| v));
+        }
+    }
+    let results = ssa.call_results();
+    let mut out = Vec::new();
+    for op in ssa.blocks.iter().flat_map(|b| &b.ops) {
+        if op.code != OpCode::Call {
+            continue;
+        }
+        let Some(Operand::Const { value: target, .. }) = op.inputs.first() else { continue };
+        let slots: Vec<Varnode> = results
+            .get(&op.addr)
+            .into_iter()
+            .flatten()
+            .filter(|v| used.contains(v))
+            .filter_map(|v| match ssa.values[v.index()].location {
+                Location::Slot(s) => Some(s),
+                Location::Scratch => None,
+            })
+            .collect();
+        if !slots.is_empty() {
+            out.push((op.addr, *target, slots));
+        }
+    }
+    out
+}
+
+/// Таблица для точек `sites` (адрес, цель, слоты): по точке на известного
+/// вызываемого — правило [`summary`] (`callee_verdict`), — из её слотов те
+/// волатильные, что его полная сводка **доказанно** сохраняет
+/// ([`Proof::Proven`]) и не пишет. Сводка не целиком (`done = false`: кадр с
+/// диагностиками, бюджет) — порча по ABI: её «сохранён» опирается на кадр.
+/// Флаги — по ABI: сводка о них не говорит.
 ///
 /// Неволатильные в порчу **не добавляются**, даже если сводка относит их к
 /// `may_write`: неточная `may_write` дала бы ложное «испорчено вызовом» там,
 /// где код ABI соблюдает (дизайн CS-3 в плане).
-///
-/// Точки вызова — из Low самой функции (`vir_low`, тот же слой L2, что
-/// читающая таблицу SSA): локальная сводка своей функции ради них не нужна,
-/// а у функции у предела SSA (`SSA_OPS_MAX`) она стоила бы второй SSA.
-/// Сводки вызываемых — L1: L2 читает L1, не наоборот — MEM-1a цел. Таблица
-/// маленькая и сравнима: изменилась сводка вызываемого, а таблица та же —
-/// SSA не перестраивается.
-#[salsa::tracked(returns(ref))]
-pub fn call_keeps<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> CallKeeps {
-    let _prof = prof_core::profile_scope!("db::call_keeps", "{:#x}", f.entry(db));
-    let entry = f.entry(db);
-    let bits = img.parsed(db).bits();
-    let volatile: Vec<Varnode> = clobber::volatile_slots(bits);
-    let low = crate::queries::vir_low(db, img, f);
-    let calls = low.ir.ops().filter_map(|(id, op)| {
-        let target = op.inputs.first().filter(|v| v.space == Space::Const)?.offset;
-        (op.code == OpCode::Call).then(|| (low.ir.addr_of(id), target))
-    });
+fn keeps_for(db: &dyn Db, img: ImageInput, caller: u64, sites: &[(u64, u64, Vec<Varnode>)]) -> CallKeeps {
+    let _prof = prof_core::profile_scope!("db::call_keeps", "{caller:#x}");
     let mut known: ImageHashMap<u64, bool> = ImageHashMap::default();
-    CallKeeps::new(calls.filter_map(|(at, target)| {
+    CallKeeps::new(sites.iter().filter_map(|(at, target, slots)| {
         let is_known = *known
-            .entry(target)
-            .or_insert_with(|| callee_verdict(db, img, entry, target) == Verdict::Known);
+            .entry(*target)
+            .or_insert_with(|| callee_verdict(db, img, caller, *target) == Verdict::Known);
         if !is_known {
             return None;
         }
-        let s = summary(db, img, Function::new(db, target));
+        let s = summary(db, img, Function::new(db, *target));
         if !s.done {
             return None;
         }
-        let kept: Vec<Varnode> = volatile
+        let kept: Vec<Varnode> = slots
             .iter()
             .copied()
             .filter(|v| {
                 s.value.keeps(*v).is_some_and(|k| k.proof == Proof::Proven) && !s.value.writes(*v)
             })
             .collect();
-        Some((at, kept))
+        Some((*at, kept))
     }))
 }
