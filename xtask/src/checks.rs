@@ -235,6 +235,22 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // CAS-1b (R39 rdex): переоткрытие на границах rdex (`open_pe`,
+    // `function_map`, `rdex_names`) и до первого экрана — без кэша, с
+    // записью, с полным кэшем; пик памяти.
+    step(
+        "reopen_measure",
+        &[
+            "test",
+            "--workspace",
+            "--release",
+            "--test",
+            "reopen_measure",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // 2a2 (O2 rdex): записанные векторы паритета каждой папки дампа под
     // `D:\Dll_DUMP` — ключ, куски, счёт RGN; один TSV.
     step(
