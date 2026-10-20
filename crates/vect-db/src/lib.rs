@@ -179,7 +179,7 @@ pub use data_query::{
     listing_string_labels, sized_prefix, string_label, string_labels,
 };
 pub use decomp_query::{
-    CallFacts, FrameFacts, LocalFacts, REFUSALS_SHOWN, abi_of, call_facts, callee_reads,
+    CallFacts, FrameFacts, LocalFacts, REFUSALS_SHOWN, abi_of, call_facts, call_keeps, callee_reads,
     caller_sites, cap_cycle, decompile, decompile_with_names, frame, frame_facts, high,
     local_facts, local_signature, local_summary, signature, structure, summary,
     transient_divergence, types,

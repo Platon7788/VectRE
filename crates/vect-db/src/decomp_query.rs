@@ -61,6 +61,7 @@ use vect_types::{Field, Type, TypeId, TypeStore};
 use crate::queries::{Function, functions, vir_low, vir_ssa};
 use crate::{Db, ImageInput, PageSource};
 
+mod keeps;
 mod local;
 mod provenance;
 mod signature_query;
@@ -73,6 +74,7 @@ use provenance::{inherit, inherit_all};
 use signature_query::direct_calls_of;
 pub(crate) use signature_query::signature_compute;
 pub use signature_query::{CallFacts, call_facts, caller_sites, cap_cycle, signature};
+pub use keeps::call_keeps;
 pub use summary_query::summary;
 
 /// ABI образа: `bits` только из `ImageInput.parsed`, как у `disassembler`.

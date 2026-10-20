@@ -63,37 +63,20 @@ pub fn summary<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Parti
         return p;
     }
 
-    let found = functions(db, img);
-    let sccs = call_sccs(db, img);
-    let me = sccs.scc_of(entry);
+    let me = call_sccs(db, img).scc_of(entry);
     let (mut in_big_scc, mut other_band, mut excluded) = (0usize, 0usize, 0usize);
     let mut known: ImageHashMap<u64, &'db Summary> = ImageHashMap::default();
     for call in &local.value.calls {
         let Some(target) = call.target else { continue };
-        if found.binary_search(&target).is_err() {
-            continue;
-        }
-        if excluded_region(db, img, target).is_some() {
-            excluded += 1;
-            continue;
-        }
-        let over = match (me, sccs.scc_of(target)) {
-            (Some(m), Some(t)) if t.id == m.id => {
-                let big = m.size > SCC_MAX;
-                in_big_scc += usize::from(big);
-                big
+        match callee_verdict(db, img, entry, target) {
+            Verdict::Known => {
+                known.insert(call.at, &summary(db, img, Function::new(db, target)).value);
             }
-            (Some(m), Some(t)) => {
-                let other = depth_band(t.depth) != depth_band(m.depth);
-                other_band += usize::from(other);
-                other
-            }
-            _ => false,
-        };
-        if over {
-            continue;
+            Verdict::NotFound => {}
+            Verdict::Excluded => excluded += 1,
+            Verdict::InBigScc => in_big_scc += 1,
+            Verdict::OtherBand => other_band += 1,
         }
-        known.insert(call.at, &summary(db, img, Function::new(db, target)).value);
     }
     p.value = compose(&local.value, &abi, |at| match known.get(&at) {
         Some(s) => Callee::Known(s),
@@ -126,6 +109,40 @@ pub fn summary<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Parti
         });
     }
     p
+}
+
+/// Чем вызываемый `target` вызывающего `caller` служит сводке: известен
+/// (его полная сводка) или неизвестен — и почему.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Known,
+    /// Цели нет среди найденных функций.
+    NotFound,
+    /// Цель в исключённой области.
+    Excluded,
+    /// Та же компонента графа вызовов больше [`SCC_MAX`].
+    InBigScc,
+    /// Другая полоса глубины конденсации ([`DEPTH_BAND`]).
+    OtherBand,
+}
+
+/// Правило «известного вызываемого» полной сводки — одно для [`summary`] и
+/// таблицы сохранённых слотов SSA декомпиляции ([`super::call_keeps`]).
+pub(crate) fn callee_verdict(db: &dyn Db, img: ImageInput, caller: u64, target: u64) -> Verdict {
+    if functions(db, img).binary_search(&target).is_err() {
+        return Verdict::NotFound;
+    }
+    if excluded_region(db, img, target).is_some() {
+        return Verdict::Excluded;
+    }
+    let sccs = call_sccs(db, img);
+    match (sccs.scc_of(caller), sccs.scc_of(target)) {
+        (Some(m), Some(t)) if t.id == m.id && m.size > SCC_MAX => Verdict::InBigScc,
+        (Some(m), Some(t)) if t.id != m.id && depth_band(t.depth) != depth_band(m.depth) => {
+            Verdict::OtherBand
+        }
+        _ => Verdict::Known,
+    }
 }
 
 /// Голова цикла: локальная сводка при вызываемых «ничего не пишут,

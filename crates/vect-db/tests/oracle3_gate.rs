@@ -219,34 +219,44 @@ const NAMED_GOTO_OPT: &[(&str, &str, &str)] = &[];
 /// STRUCT-RED (`find_pair`, см. [`NAMED_GOTO_OPT`]).
 const NAMED_DONE_FALSE: &[(&str, &str, &str)] = &[];
 
-/// Ждёт стадию **CS** (сводки функций: анализ сохранения регистров, входы и
-/// порча вызываемых снизу вверх по SCC графа вызовов). RV-H H1 (9e8c336)
-/// оставляет в переписанной VM вызов проверки кадра из эпилога — это верно,
-/// но выход из SSA считает, что любой вызов портит регистр возврата, и C
-/// печатает `return ret`: `done = false` с диагностиками ниже. Отметка не
-/// пропуск: [`expect_pending_cs`] требует ровно этот отказ и падает, когда
-/// функция проходит, — CS обязана снять отметку.
-const PENDING_CS_WHY: &str = "stage CS (function summaries: preservation analysis, callee inputs/clobbers bottom-up over call-graph SCCs): out-of-SSA assumes every call clobbers the return register, the kept VM-epilogue frame-check call makes `return ret`";
+/// Ждёт пачку **CS-4** (аргументы вызовов и `signature` из сводок). RV-H H1
+/// (9e8c336) оставляет в переписанной VM вызов проверки кадра
+/// (`__security_check_cookie`) из эпилога. До CS-3 выход из SSA считал, что
+/// любой вызов портит регистр возврата, и C печатал `return ret`; CS-3
+/// сохраняет сквозь вызов то, что сводка вызываемого доказанно не трогает, —
+/// `return` теперь значение VM. Осталось одно: аргументы вызова берутся из
+/// сигнатуры вызываемого, она шире его входов (x64 — второй аргумент `rdx`
+/// без определения; x86 — восьмибайтный аргумент с неразрешённой верхней
+/// половиной). Отметка не пропуск: [`expect_pending_cs`] требует ровно эти
+/// диагностики и падает, когда функция проходит, — CS-4 обязана снять
+/// отметку.
+const PENDING_CS_WHY: &str = "batch CS-4 (call arguments and signature from summaries): the callee's signature is wider than its inputs, the frame-check call gets an argument without a definition";
 
-/// Вход — регистр возврата, испорченный вызовом.
-const CS_RET_CLOBBERED: &str = "выход из SSA: вход — регистр, испорченный вызовом (значение возврата; функция void или вызываемый вернул значение — сигнатура?): ret";
-
-/// `(bin, func, ожидаемые диагностики выхода из SSA — ровно этот список)`.
+/// `(bin, func, ожидаемые диагностики — ровно этот список, кроме сведений
+/// `VmDispatcher`)`.
 const PENDING_CS: &[(&str, &str, &[&str])] = &[
     (
         "traps-x64-Od.exe",
         "trap_vm",
         &[
-            CS_RET_CLOBBERED,
-            "выход из SSA: чтение неопределённого значения на каком-то пути (аргумент вызова; сигнатура вызываемого шире?): v305",
+            "выход из SSA: чтение неопределённого значения на каком-то пути (аргумент вызова; сигнатура вызываемого шире?): v293",
+            "печать C: чтение без определения на каком-то пути: v293 (строка 68) — регистр rdx без определения (испорчен вызовом или не писан)",
         ],
     ),
-    ("traps-x86-Od.exe", "trap_vm", &[CS_RET_CLOBBERED]),
+    (
+        "traps-x86-Od.exe",
+        "trap_vm",
+        &[
+            "C emission: x86 wide intermediate representation is not modelled completely",
+            "C emission: unresolved SubPiece (4 bytes); explicit provider boundary, not a recovered value",
+        ],
+    ),
 ];
 
-/// Отмечена ли функция как ждущая CS. Отмеченная обязана не пройти ровно
-/// так, как записано: `done == false`, диагностики выхода из SSA — точно
-/// ожидаемые. Прошла или отказ другой — fail с требованием снять отметку.
+/// Отмечена ли функция как ждущая CS-4. Отмеченная обязана не пройти ровно
+/// так, как записано: `done == false`, диагностики (кроме `VmDispatcher`) —
+/// точно ожидаемые. Прошла или отказ другой — fail с требованием снять
+/// отметку.
 fn expect_pending_cs(bin: &str, func: &str) -> bool {
     let Some(&(_, _, expected)) = PENDING_CS.iter().find(|&&(b, f, _)| b == bin && f == func)
     else {
@@ -261,20 +271,20 @@ fn expect_pending_cs(bin: &str, func: &str) -> bool {
     let d = decompile(&db, img, Function::new(&db, addr));
     assert!(
         !d.done,
-        "{func}@{bin}: done=true — отметка PENDING_CS устарела, стадия CS должна её снять ({PENDING_CS_WHY})"
+        "{func}@{bin}: done=true — отметка PENDING_CS устарела, её нужно снять ({PENDING_CS_WHY})"
     );
     let got: Vec<&str> = d
         .diagnostics
         .iter()
-        .filter(|x| x.kind == vect_decomp::DiagnosticKind::OutOfSsa)
+        .filter(|x| x.kind != vect_decomp::DiagnosticKind::VmDispatcher)
         .map(|x| x.message.as_str())
         .collect();
     assert_eq!(
         got, expected,
-        "{func}@{bin}: отказ не тот, что ждёт CS — разобрать ({PENDING_CS_WHY}); все: {:?}",
+        "{func}@{bin}: отказ не тот, что ждёт CS-4 — разобрать ({PENDING_CS_WHY}); все: {:?}",
         d.diagnostics
     );
-    eprintln!("{func}@{bin}: pending CS ({PENDING_CS_WHY})");
+    eprintln!("{func}@{bin}: pending CS-4 ({PENDING_CS_WHY})");
     true
 }
 
@@ -658,7 +668,7 @@ fn trap_flatten_on_traps_x86_od_compiles_and_oracle3_is_zero() {
 }
 
 /// G Task 5: `trap_vm` — C `(x+2)*3` компилируется, 3 = 0. Пока отмечена
-/// [`PENDING_CS`] — проверяется ровно ожидаемый отказ.
+/// [`PENDING_CS`] (ждёт CS-4) — проверяется ровно ожидаемый отказ.
 #[test]
 fn trap_vm_on_traps_x64_od_compiles_and_oracle3_is_zero() {
     if expect_pending_cs("traps-x64-Od.exe", "trap_vm") {

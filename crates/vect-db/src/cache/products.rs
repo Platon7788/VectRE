@@ -162,7 +162,9 @@ impl Product for Decompile {
     const INDEX: usize = 8;
     const NAME: &'static str = "decompile";
     const TAG: Tag = tag("decomp");
-    const VERSION: u32 = 1;
+    /// 2 — CS-3: SSA декомпиляции сохраняет сквозь вызов то, что сводка
+    /// вызываемого доказанно не трогает.
+    const VERSION: u32 = 2;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;
