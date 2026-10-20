@@ -362,6 +362,8 @@ pub(crate) struct SiteCtx {
     /// Нижняя граница утёкших адресов кадра (`high::args::escape_floor`) —
     /// при первом вопросе; кадр у всех вопросов одного `SiteCtx` один.
     pub(crate) escape_floor: std::cell::OnceCell<i64>,
+    /// Записи слотов по блокам — при первом вопросе (`sites::reaching_in`).
+    pub(crate) writes: std::cell::OnceCell<sites::Writes>,
 }
 
 impl SiteCtx {
@@ -374,6 +376,7 @@ impl SiteCtx {
             frame_sites: std::cell::OnceCell::new(),
             callee_at: std::cell::OnceCell::new(),
             escape_floor: std::cell::OnceCell::new(),
+            writes: std::cell::OnceCell::new(),
         }
     }
 }

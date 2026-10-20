@@ -207,7 +207,38 @@ pub fn reaching_versions(
     reaching(ssa, &ssa.call_results(), &entry_values(ssa), block.index(), op_index, slot)
 }
 
-/// [`reaching_versions`] на заранее посчитанных картах функции.
+/// Записи слотов функции: по (блок, слот) — (номер операции, версия) по
+/// возрастанию номера; у операции-вызова результат вызова идёт после её
+/// выхода (он его перекрывает, как в [`reaching`]).
+pub(crate) type Writes = ImageHashMap<(u32, Varnode), Vec<(u32, ValueId)>>;
+
+fn writes_of(ssa: &SsaFunc, calls: &ImageHashMap<u64, Vec<ValueId>>) -> Writes {
+    let mut out: Writes = ImageHashMap::default();
+    for (bi, b) in ssa.blocks.iter().enumerate() {
+        for (i, op) in b.ops.iter().enumerate() {
+            let mut note = |v: ValueId| {
+                if let Location::Slot(s) = ssa.values[v.index()].location {
+                    out.entry((bi as u32, s)).or_default().push((i as u32, v));
+                }
+            };
+            if let Some(o) = op.output {
+                note(o);
+            }
+            if matches!(op.code, OpCode::Call | OpCode::CallInd) {
+                for &v in calls.get(&op.addr).into_iter().flatten() {
+                    note(v);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// [`reaching_versions`] на заранее посчитанных картах функции. Последняя
+/// запись слота до операции — по индексу записей, а не обходом блока назад:
+/// за вызовом, который слот сохраняет (CS-3), обход шёл бы до начала блока
+/// на каждый вопрос — у блока-веера `hostile_gate` в десятки тысяч вызовов
+/// это квадрат.
 pub(crate) fn reaching_in(
     ctx: &SiteCtx,
     ssa: &SsaFunc,
@@ -215,7 +246,13 @@ pub(crate) fn reaching_in(
     op_index: usize,
     slot: Varnode,
 ) -> SmallVec<[ValueId; 2]> {
-    reaching(ssa, &ctx.calls, &ctx.entries, block.index(), op_index, slot)
+    let bi = block.index();
+    let writes = ctx.writes.get_or_init(|| writes_of(ssa, &ctx.calls));
+    let last = writes.get(&(bi as u32, slot)).and_then(|w| {
+        let n = w.partition_point(|&(j, _)| (j as usize) < op_index);
+        n.checked_sub(1).map(|k| w[k].1)
+    });
+    reaching_from(ssa, &ctx.entries, bi, slot, last)
 }
 
 /// Рабочая форма [`reaching_versions`]: карты вызовов и входных значений
@@ -240,6 +277,19 @@ pub(super) fn reaching(
             .flatten();
         call.or(op.output.filter(|&o| here(o)))
     });
+    reaching_from(ssa, entries, block, slot, last)
+}
+
+/// Остаток [`reaching`] по готовой последней записи слота в блоке.
+fn reaching_from(
+    ssa: &SsaFunc,
+    entries: &ImageHashMap<Varnode, ValueId>,
+    block: usize,
+    slot: Varnode,
+    last: Option<ValueId>,
+) -> SmallVec<[ValueId; 2]> {
+    let b = &ssa.blocks[block];
+    let here = |v: ValueId| ssa.values[v.index()].location == Location::Slot(slot);
     let mut cur: SmallVec<[ValueId; 2]> = SmallVec::new();
     if let Some(v) = last {
         cur.push(v);
