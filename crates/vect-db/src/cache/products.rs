@@ -115,7 +115,8 @@ plain!(RefStrings, 11, "referenced_strings", "refstr", 1, Later, true, Vec<Found
 plain!(RdexNamesOf, 12, "rdex_names", "rnames", 1, Later, true, RdexNames);
 // F24: версия 2 — штамп пишет `FACTS_VERSION` (23 -> 24): ответ меняется с
 // каждой версией фактов по построению (индекс функций пересчитается раз).
-plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 2, Later, true, String);
+// F25: версия 3 — то же, 24 -> 25.
+plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 3, Later, true, String);
 plain!(SeedNotes, 14, "seed_diagnostics", "seednote", 1, Later, true, Vec<String>);
 
 /// CFG: блоки и вход ([`Cfg::to_parts`]); производные таблицы — заново.
