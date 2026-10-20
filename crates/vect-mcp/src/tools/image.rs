@@ -83,12 +83,12 @@ impl VectServer {
 
     #[tool(
         name = "imports",
-        description = "Импорты образа: DLL, имя или ординал, адрес ячейки IAT; у дампа — ещё модуль-импортёр",
+        description = "Импорты образа: DLL, имя или ординал, адрес ячейки IAT; у дампа — ещё модуль-импортёр. `iat: true` — ещё таблица слотов IAT: имя каждого слота по двум путям (адрес загрузчика в снимке — основной, таблица импорта — свидетель) с источником и обращениями кода (тянет функции образа)",
         output_schema = schema_for_type::<ImportsOut>()
     )]
     async fn imports(
         &self,
-        Parameters(ImageArgs { image }): Parameters<ImageArgs>,
+        Parameters(ImportsArgs { image, iat }): Parameters<ImportsArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
@@ -108,7 +108,25 @@ impl VectServer {
                     let who = i.importer.as_deref().map(|m| format!("{m}: ")).unwrap_or_default();
                     let _ = writeln!(text, "  {:#018x}  {who}{}!{what}", i.iat_addr, i.dll);
                 }
-                (text, ImportsOut { imports })
+                let iat = iat.then(|| {
+                    let rows: Vec<IatSlotOut> =
+                        vect_db::iat_table(db, img).rows.iter().map(IatSlotOut::of).collect();
+                    let _ = writeln!(text, "{} IAT slots:", rows.len());
+                    for r in &rows {
+                        let what = match (&r.name, &r.source, &r.unnamed) {
+                            (Some(n), Some(s), _) => format!("{n} [{s}]"),
+                            (_, _, Some(why)) => format!("unnamed: {why}"),
+                            _ => "?".to_owned(),
+                        };
+                        let _ = writeln!(
+                            text,
+                            "  {:#018x}  {what}  (call {} jmp {} load {} load+call {} other {})",
+                            r.slot, r.calls, r.jumps, r.loads, r.loads_then_call, r.other
+                        );
+                    }
+                    rows
+                });
+                (text, ImportsOut { imports, iat })
             })
             .await
             .map_err(read_failed)?;

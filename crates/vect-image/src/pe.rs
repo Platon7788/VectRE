@@ -16,11 +16,13 @@ use crate::section_table::{
 
 mod analysis;
 mod error;
+mod forwarders;
 mod passport;
 mod seeded;
 mod types;
 
 pub use error::ImageError;
+pub use forwarders::ForwardTarget;
 
 /// Одна секция образа в адресах, а не в RVA.
 #[derive(Debug, Clone)]
@@ -255,13 +257,11 @@ impl Image {
     /// [`ImageError::Cancelled`], образа нет. Без пробы — то же, что
     /// `open_path`, байт в байт (`rdex_parity`).
     pub fn open_path_with(path: &Path, cancel: &Cancel) -> Result<Self, ImageError> {
-        // RGN-1: папка дампа регионов — каталог или её манифест.
         if let Some(o) = crate::snapshot::open_path(path, cancel) {
             let o = o?;
             return Self::from_dump(o.dump, o.sections, o.modules, o.meta, o.diagnostics, cancel)
                 .map(|image| image.with_folder_passport(o.seeds));
         }
-        // RGN-3: сырой регион — по имени `region_…` или по ответу для пути.
         if let Some(o) = crate::region::open(path) {
             let o = o?;
             return Self::from_dump(o.dump, o.sections, o.modules, o.meta, o.diagnostics, cancel);

@@ -76,13 +76,13 @@ use args::{
     AddrArgs, BoundsOut, BytesArgs, BytesOut, CallOut, CallsOut, CensusArgs, CensusOut, CfgBlock,
     CfgOut, Closed, DecompileOut, DeobfOut, DiagnosticOut, DisasmBlock, DisasmOut, EntryOut,
     ExitOut, ExportOut, ExportsOut, FindBytesArgs, FindBytesOut, FrameOut, FunctionItem,
-    FunctionOut, FunctionsArgs, FunctionsOut, HighBlockOut, HighOut, HighVarOut, ImageArgs,
-    ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, MakeFunctionOut, OpenArgs, Opened,
-    ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut, PerfArgs, PerfItem, PerfOut,
-    ProjectCloseOut, ProjectOut, ProjectPathArgs, ReexecutedOut, RenameArgs, RenameOut, RetOut,
-    SearchArgs, SearchHitOut, SearchOut, SectionOut, SectionsOut, SetCommentArgs, SetCommentOut,
-    SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut, StructureOut,
-    TypesOut, VirOut, XrefOut, XrefsOut, sections_of,
+    FunctionOut, FunctionsArgs, FunctionsOut, HighBlockOut, HighOut, HighVarOut, IatSlotOut,
+    ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsArgs, ImportsOut, InsnOut, MakeFunctionOut,
+    OpenArgs, Opened, ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut, PerfArgs, PerfItem,
+    PerfOut, ProjectCloseOut, ProjectOut, ProjectPathArgs, ReexecutedOut, RenameArgs, RenameOut,
+    RetOut, SearchArgs, SearchHitOut, SearchOut, SectionOut, SectionsOut, SetCommentArgs,
+    SetCommentOut, SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut,
+    SsaOut, StructureOut, TypesOut, VirOut, XrefOut, XrefsOut, sections_of,
 };
 use bytes::{bytes_at, hex_or_hole, missing_spans};
 use cursor::scope_of;

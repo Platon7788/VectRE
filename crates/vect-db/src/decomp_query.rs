@@ -603,8 +603,10 @@ pub fn decompile_with_names<'db>(
     let sig = signature(db, img, f);
     let t = types(db, img, f);
     let bits = img.parsed(db).bits();
-    // DEC-4: имена ячеек IAT — из образа, всегда (не overlay, не аргумент).
-    let imports = crate::names_query::import_slot_names(db, img);
+    // DEC-4: имена ячеек IAT — из образа, всегда (не overlay, не аргумент);
+    // F24: по двум путям ([`crate::iat_name`]) — у снимка процесса и слоты,
+    // которые назвал только загрузчик.
+    let imports = crate::iat_query::function_slot_names(db, img, f);
     let emitted = emit_c_named(
         &h.value,
         &st.value,
