@@ -21,12 +21,12 @@ use rdex::facts::{MAX_PDATA_FILLER_RUN, PdataStart, pdata_start};
 use vect_analysis::oracle2::ImageMap;
 use vect_analysis::{
     CallExits, ExitSummary, Extent, FunctionChunks, LiftedFunc, NoReturnTargets, SsaBuildError,
-    SummaryOf, build_ssa_with_purges, direct_callee, discover_functions_cancellable,
+    SummaryOf, build_ssa_with_keeps, direct_callee, discover_functions_cancellable,
     is_noreturn_import, lift_function, recover_cfg_in, run_passes, slot_of, solve_noreturn_until,
     stack_purge as purge_of, summarize_in,
 };
 use vect_disasm::{Disassembler, Flow, Insn};
-use vect_ir::{Cfg, ImageHashMap, OpCode, Space, SsaFunc};
+use vect_ir::{CallKeeps, Cfg, ImageHashMap, OpCode, Space, SsaFunc};
 use vect_lift::x86::X86Lifter;
 
 use crate::cache::products::{CallPurges, CfgOf, Functions, NoReturn, StackPurge};
@@ -851,7 +851,8 @@ pub(crate) fn vir_ssa_raw_value<'db>(
 ) -> Result<SsaFunc, SsaBuildError> {
     let _prof = prof_core::profile_scope!("db::vir_ssa_raw", "{:#x}", f.entry(db));
     db.note_l2();
-    ssa_raw_of(db, img, f, vir_low(db, img, f), call_purges(db, img, f))
+    // CS-3: вызов не портит то, что вызываемый доказанно сохраняет.
+    crate::decomp_query::ssa_with_keeps(db, img, f, vir_low(db, img, f), call_purges(db, img, f))
 }
 
 /// SSA до проходов по готовым Low и таблице снятий — тело [`vir_ssa_raw`],
@@ -862,6 +863,7 @@ pub(crate) fn ssa_raw_of<'db>(
     f: Function<'db>,
     low: &LiftedFunc,
     purges: &ImageHashMap<u64, u32>,
+    keeps: &CallKeeps,
 ) -> Result<SsaFunc, SsaBuildError> {
     // MEM-1b: бюджет SSA (`call_budget::SSA_OPS_MAX`) — до построения, по
     // размеру Low: функция больше — отказ с числами, как у любого отказа
@@ -871,7 +873,7 @@ pub(crate) fn ssa_raw_of<'db>(
         return Err(SsaBuildError::TooLarge { ops, limit: crate::SSA_OPS_MAX });
     }
     let layout = X86Lifter::new(img.parsed(db).bits()).layout();
-    build_ssa_with_purges(low, cfg(db, img, f), &layout, purges)
+    build_ssa_with_keeps(low, cfg(db, img, f), &layout, purges, keeps)
 }
 
 /// SSA функции `f` после проходов (§6): копия [`vir_ssa_raw`] с прогнанными

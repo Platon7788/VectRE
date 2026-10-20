@@ -235,6 +235,22 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // CS-3: что вызов портит в декомпиляции — `done`, диагностики выхода
+    // из SSA по классам, чтения неопределённого, время; корпус и выборка
+    // образов вне корпуса (`VECTRE_CLOBBER_IMAGES`).
+    step(
+        "call_clobber_measure",
+        &[
+            "test",
+            "--workspace",
+            "--release",
+            "--test",
+            "call_clobber_measure",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // CAS-1b (R39 rdex): переоткрытие на границах rdex (`open_pe`,
     // `function_map`, `rdex_names`) и до первого экрана — без кэша, с
     // записью, с полным кэшем; пик памяти.

@@ -103,5 +103,5 @@ pub use noreturn::{
 pub use passes::{eliminate_dead, fold_conditions, propagate_copies, run_passes};
 pub use prologue::seedless_starts;
 pub use purge::stack_purge;
-pub use ssa_build::{SsaBuildError, build_ssa, build_ssa_with_purges};
+pub use ssa_build::{SsaBuildError, build_ssa, build_ssa_with_keeps, build_ssa_with_purges};
 pub use ssa_metrics::{FlagMetrics, flag_metrics};

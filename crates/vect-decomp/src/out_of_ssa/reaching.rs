@@ -47,7 +47,10 @@ impl ReachingDefs {
                     last[bi] = Some(Def::Phi { block: bi as u32, var: ps[0] });
                 }
                 for (si, s) in b.stmts.iter().enumerate() {
-                    if matches!(s, Stmt::Call { .. }) && volatile.contains(&slot) {
+                    if let Stmt::Call { addr, .. } = s
+                        && volatile.contains(&slot)
+                        && !cx.high.call_keeps.at(*addr).iter().any(|k| k.offset == slot)
+                    {
                         last[bi] = Some(Def::Clobber { block: bi as u32, stmt: si as u32 });
                     }
                     if is_self_assign(cx.high, s) {

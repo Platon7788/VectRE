@@ -5,10 +5,10 @@
 crates/vect-decomp/src/structure_build.rs 3910
 crates/vect-lift/tests/oracle_mode64.rs 1735
 crates/vect-db/tests/structure_gate.rs 1328
-crates/vect-image/src/pe.rs 1157
 crates/vect-db/tests/decomp_query_test.rs 1240
-crates/vect-analysis/src/discovery.rs 1020
 crates/vect-analysis/tests/oracle2_test.rs 1144
-crates/vect-db/tests/oracle3_gate.rs 1092
-crates/vect-deobf/src/vm.rs 1038
+crates/vect-image/src/pe.rs 1132
 crates/vect-lift/tests/coverage.rs 1044
+crates/vect-deobf/src/vm.rs 1038
+crates/vect-db/tests/oracle3_gate.rs 1036
+crates/vect-analysis/src/discovery.rs 1020

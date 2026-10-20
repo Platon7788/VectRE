@@ -8,7 +8,10 @@ mod common;
 #[path = "oracle3_gate/constructor.rs"]
 mod constructor;
 mod oracle3;
+#[path = "oracle3_gate/pending_cs.rs"]
+mod pending_cs;
 use constructor::oracle3_constructor;
+use pending_cs::expect_pending_cs;
 
 use common::corpus::{corpus_dir, corpus_objects, module_file};
 use oracle3::{
@@ -218,65 +221,6 @@ const NAMED_GOTO_OPT: &[(&str, &str, &str)] = &[];
 /// `done == false` на конструкторе — именной why. Безымянный — fail. Пуст с
 /// STRUCT-RED (`find_pair`, см. [`NAMED_GOTO_OPT`]).
 const NAMED_DONE_FALSE: &[(&str, &str, &str)] = &[];
-
-/// Ждёт стадию **CS** (сводки функций: анализ сохранения регистров, входы и
-/// порча вызываемых снизу вверх по SCC графа вызовов). RV-H H1 (9e8c336)
-/// оставляет в переписанной VM вызов проверки кадра из эпилога — это верно,
-/// но выход из SSA считает, что любой вызов портит регистр возврата, и C
-/// печатает `return ret`: `done = false` с диагностиками ниже. Отметка не
-/// пропуск: [`expect_pending_cs`] требует ровно этот отказ и падает, когда
-/// функция проходит, — CS обязана снять отметку.
-const PENDING_CS_WHY: &str = "stage CS (function summaries: preservation analysis, callee inputs/clobbers bottom-up over call-graph SCCs): out-of-SSA assumes every call clobbers the return register, the kept VM-epilogue frame-check call makes `return ret`";
-
-/// Вход — регистр возврата, испорченный вызовом.
-const CS_RET_CLOBBERED: &str = "выход из SSA: вход — регистр, испорченный вызовом (значение возврата; функция void или вызываемый вернул значение — сигнатура?): ret";
-
-/// `(bin, func, ожидаемые диагностики выхода из SSA — ровно этот список)`.
-const PENDING_CS: &[(&str, &str, &[&str])] = &[
-    (
-        "traps-x64-Od.exe",
-        "trap_vm",
-        &[
-            CS_RET_CLOBBERED,
-            "выход из SSA: чтение неопределённого значения на каком-то пути (аргумент вызова; сигнатура вызываемого шире?): v305",
-        ],
-    ),
-    ("traps-x86-Od.exe", "trap_vm", &[CS_RET_CLOBBERED]),
-];
-
-/// Отмечена ли функция как ждущая CS. Отмеченная обязана не пройти ровно
-/// так, как записано: `done == false`, диагностики выхода из SSA — точно
-/// ожидаемые. Прошла или отказ другой — fail с требованием снять отметку.
-fn expect_pending_cs(bin: &str, func: &str) -> bool {
-    let Some(&(_, _, expected)) = PENDING_CS.iter().find(|&&(b, f, _)| b == bin && f == func)
-    else {
-        return false;
-    };
-    let exe = corpus_dir().join("build").join(bin);
-    let pe = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
-    let (db, img) = open(&pe).unwrap();
-    let base = img.parsed(&db).base();
-    let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
-    let addr = addr_of(&pdb, base, func);
-    let d = decompile(&db, img, Function::new(&db, addr));
-    assert!(
-        !d.done,
-        "{func}@{bin}: done=true — отметка PENDING_CS устарела, стадия CS должна её снять ({PENDING_CS_WHY})"
-    );
-    let got: Vec<&str> = d
-        .diagnostics
-        .iter()
-        .filter(|x| x.kind == vect_decomp::DiagnosticKind::OutOfSsa)
-        .map(|x| x.message.as_str())
-        .collect();
-    assert_eq!(
-        got, expected,
-        "{func}@{bin}: отказ не тот, что ждёт CS — разобрать ({PENDING_CS_WHY}); все: {:?}",
-        d.diagnostics
-    );
-    eprintln!("{func}@{bin}: pending CS ({PENDING_CS_WHY})");
-    true
-}
 
 fn is_leftover_high(bin: &str, func: &str) -> bool {
     let f = func.trim_start_matches('_');
@@ -658,7 +602,7 @@ fn trap_flatten_on_traps_x86_od_compiles_and_oracle3_is_zero() {
 }
 
 /// G Task 5: `trap_vm` — C `(x+2)*3` компилируется, 3 = 0. Пока отмечена
-/// [`PENDING_CS`] — проверяется ровно ожидаемый отказ.
+/// [`PENDING_CS`] (ждёт CS-4) — проверяется ровно ожидаемый отказ.
 #[test]
 fn trap_vm_on_traps_x64_od_compiles_and_oracle3_is_zero() {
     if expect_pending_cs("traps-x64-Od.exe", "trap_vm") {

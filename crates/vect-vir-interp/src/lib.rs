@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use vect_ir::ImageHashMap;
-use vect_ir::{BlockIr, FuncIr, Op, OpCode, Space, Varnode};
+use vect_ir::{BlockIr, CallKeeps, FuncIr, Op, OpCode, Space, Varnode};
 
 use eval::{divide, eval, mask};
 
@@ -155,6 +155,9 @@ pub struct Machine {
     /// вызова (B1, задача 3b): `ret N` у stdcall и у CRT-хелперов вроде
     /// `_allmul`. См. [`Machine::set_purges`].
     purges: ImageHashMap<u64, u32>,
+    /// Что вызов не портит (CS-3) — та же таблица, с которой построена SSA.
+    /// См. [`Machine::set_call_keeps`].
+    call_keeps: CallKeeps,
 }
 
 impl Machine {
@@ -170,6 +173,7 @@ impl Machine {
             lazy_memory: false,
             opaque_intrinsics: false,
             purges: ImageHashMap::default(),
+            call_keeps: CallKeeps::default(),
         }
     }
 
@@ -180,6 +184,15 @@ impl Machine {
     /// свойство точки вызова, как и константа построителя SSA на ней.
     pub fn set_purges(&mut self, purges: ImageHashMap<u64, u32>) {
         self.purges = purges;
+    }
+
+    /// Что вызов не портит (CS-3): [`Machine::clobber`] по адресу вызова
+    /// оставляет слоты `keeps.at(addr)` как были. Та же таблица, с которой
+    /// построена SSA ([`vect_ir::SsaFunc::call_keeps`]): Low, исполненный с
+    /// порчей по ABI, а SSA — со сохранением, разошлись бы на любом чтении
+    /// сохранённого слота за вызовом. Пустая таблица — порча по ABI.
+    pub fn set_call_keeps(&mut self, keeps: CallKeeps) {
+        self.call_keeps = keeps;
     }
 
     /// Ленивая память: байт, которого машина не видела, не отказ, а
@@ -237,7 +250,20 @@ impl Machine {
     /// оба, `run_ssa` — только этот, потому что в SSA возврат стека —
     /// явная операция построителя.
     pub fn clobber(&mut self, call_addr: u64) -> Result<(), InterpError> {
+        let keeps = std::mem::take(&mut self.call_keeps);
+        let r = self.clobber_except(call_addr, keeps.at(call_addr));
+        self.call_keeps = keeps;
+        r
+    }
+
+    /// Как [`Machine::clobber`], но слоты `kept` вызов сохраняет (CS-3):
+    /// [`Machine::run_ssa`] берёт их из [`vect_ir::SsaFunc::call_keeps`],
+    /// исполнитель High — из своей функции.
+    pub fn clobber_except(&mut self, call_addr: u64, kept: &[Varnode]) -> Result<(), InterpError> {
         for slot in clobber::volatile_slots(self.bits) {
+            if kept.contains(&slot) {
+                continue;
+            }
             if self.fits(&slot) {
                 self.write_wide(&slot, clobber::synthetic(call_addr, &slot))?;
             }

@@ -11,6 +11,8 @@
 //! выходе (`WriteBy::Unknown`), — испорчен. Остальные решают точки
 //! [`RegDeps::sites`]:
 //!
+//! - точка известного вызываемого, который не возвращает (`noreturn`), не
+//!   решает ничего: путь сквозь неё к выходу не ведёт (CS-3);
 //! - вызываемый в какой-то точке регистр пишет → испорчен вызовом;
 //!   известный вызываемый — по своей сводке, неизвестный (косвенный вызов,
 //!   цель вне функций, бюджет) — по ABI: волатильный пишет;
@@ -139,6 +141,10 @@ pub fn compose<'a>(local: &LocalSummary, abi: &Abi, callee: impl Fn(u64) -> Call
         let mut written = false;
         for &at in &d.sites {
             match callee(at) {
+                // Не возвращает (CS-3): путь сквозь него к выходу не ведёт —
+                // регистр он ни портит, ни сохраняет (`__security_check_cookie`
+                // хвостом уходит в `__report_gsfailure`).
+                Callee::Known(c) if c.noreturn => {}
                 Callee::Known(c) => {
                     if c.writes(r) {
                         written = true;
@@ -170,7 +176,7 @@ pub fn compose<'a>(local: &LocalSummary, abi: &Abi, callee: impl Fn(u64) -> Call
         let defined = local.deps_of(r).is_none_or(|d| {
             d.overflow
                 || d.out_sites.iter().all(|&at| match callee(at) {
-                    Callee::Known(c) => c.outputs.contains(&r),
+                    Callee::Known(c) => c.noreturn || c.outputs.contains(&r),
                     Callee::Unknown | Callee::Optimistic => true,
                 })
         });

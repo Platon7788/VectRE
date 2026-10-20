@@ -53,7 +53,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::hash::{ImageHashMap, ImageHashSet};
-use crate::{BlockId, OpCode, RegisterLayout, Space, Varnode};
+use crate::{BlockId, CallKeeps, OpCode, RegisterLayout, Space, Varnode};
 
 mod control;
 
@@ -175,6 +175,9 @@ pub struct SsaFunc {
     pub layout: RegisterLayout,
     pub entry_addr: u64,
     pub end: u64,
+    /// CS-3: слоты, которые вызовы сохраняют (вне таблицы — порча по ABI);
+    /// с ней построена SSA, с ней же её исполняют и выводят из SSA.
+    pub call_keeps: CallKeeps,
 }
 
 impl SsaFunc {
@@ -187,6 +190,7 @@ impl SsaFunc {
             layout,
             entry_addr,
             end,
+            call_keeps: CallKeeps::default(),
         }
     }
 

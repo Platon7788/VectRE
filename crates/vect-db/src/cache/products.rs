@@ -113,7 +113,10 @@ plain!(RefStrings, 11, "referenced_strings", "refstr", 1, Later, true, Vec<Found
 // штамп индекса функций и отказы читателей семян стоят секунды rdex на
 // большом образе (R39), а переоткрытие с кэшем их не ждёт.
 plain!(RdexNamesOf, 12, "rdex_names", "rnames", 1, Later, true, RdexNames);
-plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 1, Later, true, String);
+// F24: версия 2 — штамп пишет `FACTS_VERSION` (23 -> 24): ответ меняется с
+// каждой версией фактов по построению (индекс функций пересчитается раз).
+// F25: версия 3 — то же, 24 -> 25.
+plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 3, Later, true, String);
 plain!(SeedNotes, 14, "seed_diagnostics", "seednote", 1, Later, true, Vec<String>);
 
 /// CFG: блоки и вход ([`Cfg::to_parts`]); производные таблицы — заново.
@@ -162,7 +165,9 @@ impl Product for Decompile {
     const INDEX: usize = 8;
     const NAME: &'static str = "decompile";
     const TAG: Tag = tag("decomp");
-    const VERSION: u32 = 1;
+    /// 2 — CS-3: SSA декомпиляции сохраняет сквозь вызов то, что сводка
+    /// вызываемого доказанно не трогает.
+    const VERSION: u32 = 2;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

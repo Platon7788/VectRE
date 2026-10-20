@@ -19,7 +19,7 @@
 use vect_analysis::{LiftedFunc, SsaBuildError, run_passes};
 use vect_decomp::Partial;
 use vect_decomp::frame::Frame;
-use vect_ir::SsaFunc;
+use vect_ir::{CallKeeps, SsaFunc};
 
 use super::frame_of;
 use crate::queries::{Function, call_purges, lift_of, ssa_raw_of};
@@ -44,7 +44,9 @@ impl Transient {
 }
 
 /// Low, SSA до проходов и таблица снятий — то, что `vir_low`,
-/// `vir_ssa_raw` и `call_purges` ответили бы для `f`.
+/// `vir_ssa_raw` и `call_purges` ответили бы для `f`, но SSA — с порчей
+/// вызовов по ABI (CS-3: L1 сводок вызываемых не читает, иначе локальная
+/// сводка зависела бы от сводок своей же компоненты).
 pub(crate) fn transient_raw<'db>(
     db: &'db dyn Db,
     img: ImageInput,
@@ -53,32 +55,41 @@ pub(crate) fn transient_raw<'db>(
     let low = lift_of(db, img, f);
     // Таблица — через мемо `call_purges` (заслон от `functions`, см. его док).
     let purges = call_purges(db, img, f).clone();
-    let raw = ssa_raw_of(db, img, f, &low, &purges);
+    let raw = ssa_raw_of(db, img, f, &low, &purges, &CallKeeps::default());
     (low, raw, purges)
 }
 
 /// Low и SSA после проходов — то, что `vir_low` и `vir_ssa` ответили бы
-/// для `f` (`vir_ssa` — копия `vir_ssa_raw` с [`run_passes`]).
+/// для `f` (`vir_ssa` — копия `vir_ssa_raw` с [`run_passes`]), с порчей
+/// вызовов по ABI (см. [`transient_raw`]).
 pub(crate) fn transient<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Transient {
     let _prof = prof_core::profile_scope!("db::transient", "{:#x}", f.entry(db));
     let (low, raw, _) = transient_raw(db, img, f);
-    let ssa = raw.map(|mut ssa| {
+    Transient { low, ssa: passed(raw) }
+}
+
+fn passed(raw: Result<SsaFunc, SsaBuildError>) -> Result<SsaFunc, SsaBuildError> {
+    raw.map(|mut ssa| {
         run_passes(&mut ssa);
         ssa
-    });
-    Transient { low, ssa }
+    })
 }
 
 /// Сверка транзитного конвейера с мемо (`transient_matches_memo` в
 /// `signature_gate`): Low, SSA и кадр функции `f`, построенные без мемо,
-/// против `vir_low`, `vir_ssa` и `frame`. `None` — всё равно; иначе — что
+/// против `vir_low`, `vir_ssa` и `frame`. Транзитный конвейер строится
+/// тем же путём, что SSA декомпиляции (CS-3, `keeps::ssa_with_keeps`):
+/// сверяется общий путь, а не таблица. `None` — всё равно; иначе — что
 /// разошлось.
 pub fn transient_divergence<'db>(
     db: &'db dyn Db,
     img: ImageInput,
     f: Function<'db>,
 ) -> Option<String> {
-    let t = transient(db, img, f);
+    let low = lift_of(db, img, f);
+    let purges = call_purges(db, img, f).clone();
+    let ssa = passed(super::ssa_with_keeps(db, img, f, &low, &purges));
+    let t = Transient { low, ssa };
     if &t.low != crate::queries::vir_low(db, img, f) {
         return Some("Low".into());
     }

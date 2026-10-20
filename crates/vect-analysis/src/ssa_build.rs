@@ -42,11 +42,16 @@
 //! аргументы (`ret N`). Чтение `rax` после вызова читает версию вызова, а
 //! не ту, что была до него; исполнитель присваивает версиям вызова синтетику
 //! по адресу, а стек двигает этой операцией — без таблицы, она уже в SSA.
+//!
+//! CS-3: слоты из таблицы [`build_ssa_with_keeps`] вызываемый доказанно
+//! сохраняет — за таким вызовом их версий нет, и чтение после вызова видит
+//! значение до него. Таблица остаётся в [`SsaFunc::call_keeps`]: исполнитель
+//! и выход из SSA портят за вызовом ровно то же.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 use vect_ir::{
-    BlockId, BlockIr, Cfg, ImageHashMap, Location, Op, OpCode, Operand, Origin, Phi,
+    BlockId, BlockIr, CallKeeps, Cfg, ImageHashMap, Location, Op, OpCode, Operand, Origin, Phi,
     RegisterLayout, Space, SsaBlock, SsaFunc, SsaOp, ValueId, Varnode,
 };
 
@@ -130,11 +135,30 @@ pub fn build_ssa_with_purges(
     layout: &RegisterLayout,
     purges: &ImageHashMap<u64, u32>,
 ) -> Result<SsaFunc, SsaBuildError> {
+    build_ssa_with_keeps(func, cfg, layout, purges, &CallKeeps::default())
+}
+
+/// Как [`build_ssa_with_purges`], но вызов по адресу `at` не заводит версий
+/// слотов `keeps.at(at)` (CS-3): вызываемый доказанно их сохраняет, и
+/// значение до вызова живёт сквозь него. Таблица ложится в
+/// [`SsaFunc::call_keeps`] — по ней SSA исполняют и выводят из SSA.
+///
+/// # Errors
+///
+/// Те же, что у [`build_ssa`].
+pub fn build_ssa_with_keeps(
+    func: &LiftedFunc,
+    cfg: &Cfg,
+    layout: &RegisterLayout,
+    purges: &ImageHashMap<u64, u32>,
+    keeps: &CallKeeps,
+) -> Result<SsaFunc, SsaBuildError> {
     if !func.is_complete() {
         return Err(SsaBuildError::Incomplete);
     }
     let entry = cfg.entry().ok_or(SsaBuildError::NoEntry)?;
     let mut b = Builder::new(func, cfg, layout.clone(), entry, purges)?;
+    b.ssa.call_keeps = keeps.clone();
     for bi in std::mem::take(&mut b.plan) {
         // Блок без предшественников — вход или недостижимый — запечатан
         // до заполнения: тогда чтения в нём сразу дают Entry-значения,
@@ -712,6 +736,9 @@ impl<'a> Builder<'a> {
     /// запись слота с `SubPiece`/`Piece`, как у самого лифтера.
     fn call_returns(&mut self, block: BlockId, addr: u64) -> Result<(), SsaBuildError> {
         for slot in self.volatile.clone() {
+            if self.ssa.call_keeps.keeps(addr, slot) {
+                continue;
+            }
             let v = self.ssa.new_value(Location::Slot(slot), slot.size, Origin::Call { at: addr });
             self.write_variable(block, slot, v);
         }

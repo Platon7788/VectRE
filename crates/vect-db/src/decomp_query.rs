@@ -61,6 +61,7 @@ use vect_types::{Field, Type, TypeId, TypeStore};
 use crate::queries::{Function, functions, vir_low, vir_ssa};
 use crate::{Db, ImageInput, PageSource};
 
+mod keeps;
 mod local;
 mod provenance;
 mod signature_query;
@@ -68,6 +69,7 @@ mod summary_query;
 pub(crate) mod transient;
 pub use transient::transient_divergence;
 
+pub(crate) use keeps::ssa_with_keeps;
 pub use local::{FrameFacts, LocalFacts, frame_facts, local_facts, local_signature, local_summary};
 use provenance::{inherit, inherit_all};
 use signature_query::direct_calls_of;
