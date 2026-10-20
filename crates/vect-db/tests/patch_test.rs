@@ -124,6 +124,22 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], patched: (u
                 // через `stack_purge` — и откатывается по дате, если снятие
                 // не изменилось.
                 "call_purges" | "stack_purge" => {}
+                // CS-3: SSA декомпиляции спрашивает полные сводки вызываемых
+                // (L1) там, где сохранение меняет SSA; сводка — по локальным
+                // итогам и графу вызовов, и откатывается по дате, если не
+                // изменилась (раннее отсечение — `vir_ssa_raw` ниже судит
+                // `assert_within`).
+                "summary"
+                | "local_facts"
+                | "call_sites"
+                | "call_graph"
+                | "call_sccs"
+                | "functions"
+                | "noreturn_functions"
+                | "noreturn_calls"
+                | "handler_ranges"
+                | "is_noreturn"
+                | "region_plausibility" => {}
                 other => panic!("{other} re-executed for {entry:#x}"),
             }
         }
@@ -143,16 +159,21 @@ impl Reran {
     /// Ни одна функция вне `affected` не пересчитана, `entry` — пересчитана
     /// целиком, и каждый пересчёт тянет за собой нижние: `vir_ssa` заново
     /// только там, где заново `vir_ssa_raw`, тот — где заново `vir_low`, тот
-    /// — только там, где заново `cfg`.
-    fn assert_within(&self, affected: &[u64], entry: u64) {
+    /// — только там, где заново `cfg`. CS-3: SSA декомпиляции читает полные
+    /// сводки вызываемых, и `vir_ssa_raw` вправе исполниться заново у
+    /// вызывающих патченной функции (`callers`, транзитивно; дизайн CS §8 —
+    /// «её SCC и вызывающие»), не только у читателей страницы.
+    fn assert_within(&self, affected: &[u64], callers: &[u64], entry: u64) {
         for (what, set) in [
             ("cfg", &self.cfg),
             ("vir_low", &self.vir_low),
             ("vir_ssa_raw", &self.vir_ssa_raw),
             ("vir_ssa", &self.vir_ssa),
         ] {
-            let strangers: Vec<u64> =
-                set.iter().copied().filter(|e| !affected.contains(e)).collect();
+            let allowed = |e: &u64| {
+                affected.contains(e) || (what.starts_with("vir_ssa") && callers.contains(e))
+            };
+            let strangers: Vec<u64> = set.iter().copied().filter(|e| !allowed(e)).collect();
             assert!(strangers.is_empty(), "{what} re-executed off the page: {strangers:x?}");
             assert!(set.contains(&entry), "{what} not re-executed for {entry:#x}");
         }
@@ -163,7 +184,7 @@ impl Reran {
             self.vir_ssa_raw
         );
         assert!(
-            self.vir_ssa_raw.iter().all(|e| self.vir_low.contains(e)),
+            self.vir_ssa_raw.iter().all(|e| self.vir_low.contains(e) || callers.contains(e)),
             "{:x?} ⊄ {:x?}",
             self.vir_ssa_raw,
             self.vir_low
@@ -175,6 +196,22 @@ impl Reran {
             self.cfg
         );
     }
+}
+
+/// Вызывающие функции `entry` по графу вызовов — транзитивно.
+fn transitive_callers(db: &Database, img: ImageInput, entry: u64) -> Vec<u64> {
+    let graph = vect_db::call_graph(db, img);
+    let mut seen = vec![entry];
+    let mut i = 0;
+    while i < seen.len() {
+        for &c in graph.callers.get(&seen[i]).map_or(&[][..], Vec::as_slice) {
+            if !seen.contains(&c) {
+                seen.push(c);
+            }
+        }
+        i += 1;
+    }
+    seen
 }
 
 #[test]
@@ -220,8 +257,9 @@ fn patching_one_byte_reexecutes_ssa_only_for_the_functions_that_read_that_page()
     // откачены по дате — `vir_ssa` заново только у `f`, чей `vir_low`
     // изменился. Уже при первом патче: байты страницы `MEDIUM` с рождения, и
     // отказ salsa откатывать значение, ставшее менее долговечным, не срабатывает.
+    let callers = transitive_callers(&db, img, target.entry);
     let first = reexecuted_after(&mut db, img, &all, (target.addr, target.byte));
-    first.assert_within(&affected, target.entry);
+    first.assert_within(&affected, &callers, target.entry);
     assert_eq!(first.vir_ssa, [target.entry], "vir_ssa re-executed beyond the patched function");
     assert_ne!(
         vir_ssa(&db, img, Function::new(&db, target.entry)).as_ref().ok(),
@@ -230,7 +268,7 @@ fn patching_one_byte_reexecutes_ssa_only_for_the_functions_that_read_that_page()
 
     // Второй патч той же страницы (обратно) — та же картина.
     let second = reexecuted_after(&mut db, img, &all, (target.addr, target.byte ^ 0x01));
-    second.assert_within(&affected, target.entry);
+    second.assert_within(&affected, &callers, target.entry);
     assert_eq!(second.vir_ssa, [target.entry], "vir_ssa re-executed beyond the patched function");
     assert_eq!(second.cfg, first.cfg);
 
