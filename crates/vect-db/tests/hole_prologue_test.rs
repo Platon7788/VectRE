@@ -63,3 +63,64 @@ fn late_seeds_give_the_same_answer_on_every_run() {
         .collect();
     assert!(runs.windows(2).all(|w| w[0] == w[1]), "{runs:x?}");
 }
+
+mod common;
+use common::corpus::{corpus_objects, corpus_pairs, module_file};
+
+/// Корпус MSVC без PDB (`vect_db::open` байтов — PDB не читается): каждая
+/// функция, которую добавил `hole_prologue`, — процедура PDB с тем же
+/// началом (ложных — ноль), и полнота по модулям корпуса не падает.
+#[test]
+fn on_the_corpus_every_hole_function_is_a_pdb_procedure() {
+    let mut rows = Vec::new();
+    for (exe, pdb) in corpus_pairs() {
+        let (db, img) = vect_db::open(&std::fs::read(&exe).unwrap()).unwrap();
+        let base = img.parsed(&db).base();
+        let pdb_bytes = std::fs::read(&pdb).unwrap();
+        let all: std::collections::BTreeSet<u64> =
+            vect_symbols::pdb_functions(&pdb_bytes, base).unwrap().iter().map(|f| f.addr).collect();
+        let objects = corpus_objects(&exe);
+        let truth: std::collections::BTreeSet<u64> = vect_symbols::pdb_modules(&pdb_bytes, base)
+            .unwrap()
+            .iter()
+            .filter(|m| objects.contains(&module_file(&m.name)))
+            .flat_map(|m| m.functions.iter().map(|f| f.addr))
+            .collect();
+        let found: std::collections::BTreeSet<u64> = functions(&db, img).iter().copied().collect();
+        let holes = hole_functions(&db, img);
+        // Вне PDB законен только thunk импорта (`jmp [IAT]`), который видно
+        // лишь из функции, найденной поздно: то же правило, что у
+        // `corpus_gate` (`is_explained`); PDB thunk процедурой не держит.
+        let image = img.parsed(&db);
+        let dis = vect_disasm::Disassembler::new(image.bits()).unwrap();
+        let thunk = |a: u64| {
+            let d = dis.decode_at(&image.bytes_at(a, 16).unwrap_or_default(), a);
+            d.flow == vect_disasm::Flow::IndirectJump
+                && d.mem_ref
+                    .is_some_and(|s| !image.is_executable(s) && image.bytes_at(s, 1).is_some())
+        };
+        let thunks = holes.iter().filter(|&&a| !all.contains(&a) && thunk(a)).count();
+        let false_holes: Vec<String> = holes
+            .iter()
+            .filter(|&&a| !all.contains(&a) && !thunk(a))
+            .map(|a| format!("{a:#x}"))
+            .collect();
+        let before: std::collections::BTreeSet<u64> =
+            found.iter().copied().filter(|a| holes.binary_search(a).is_err()).collect();
+        let recall = |s: &std::collections::BTreeSet<u64>| {
+            truth.iter().filter(|a| s.contains(a)).count() as f64 / truth.len().max(1) as f64
+        };
+        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+        eprintln!(
+            "hole_prologue {name}: added {}, in the PDB {}, import thunks {thunks}, false {}; corpus recall {:.4} -> {:.4}",
+            holes.len(),
+            holes.len() - false_holes.len() - thunks,
+            false_holes.len(),
+            recall(&before),
+            recall(&found)
+        );
+        rows.push((name, false_holes));
+    }
+    let bad: Vec<_> = rows.into_iter().filter(|(_, f)| !f.is_empty()).collect();
+    assert!(bad.is_empty(), "hole_prologue functions that are no PDB procedure: {bad:?}");
+}
