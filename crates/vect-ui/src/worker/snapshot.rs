@@ -145,7 +145,7 @@ where
     let imports_arc = imports_shown(slot, display);
     let imports = &*imports_arc;
     let shown = name_view(slot, names, View::Merged, display);
-    let mut listing_insns = listing_insns(listing, imports, slot.bits);
+    let mut listing_insns = listing_insns(slot, listing, imports);
     let (listing_prev, listing_prev_name) = neighbor_listing(slot, prev_addr, imports, &shown);
     let (listing_next, listing_next_name) = neighbor_listing(slot, next_addr, imports, &shown);
     report(AnalysisPhase::Cfg, Some(0.78), format!("cfg 0x{addr:X}"));
@@ -282,7 +282,7 @@ fn neighbor_listing(
         return (Vec::new(), String::new());
     };
     let f = Function::new(&slot.db, addr);
-    let insns = listing_insns(&listing(&slot.db, slot.img, f), imports, slot.bits);
+    let insns = listing_insns(slot, &listing(&slot.db, slot.img, f), imports);
     let name = names.get(&addr).cloned().unwrap_or_else(|| format!("{addr:#x}"));
     (insns, name)
 }
@@ -322,19 +322,43 @@ pub(super) fn import_labels(slot: &Opened) -> &BTreeMap<u64, String> {
     })
 }
 
+/// Метка слота IAT по адресу `at`, к которому обращается инструкция: имя
+/// по двум путям (`vect_db::iat_name`, F24) в показе `imports` (там же —
+/// `Dll!` и режим имён), иначе — как его записала таблица; у имени, которое
+/// дал не тот путь, что у PE, — источник (`loader`, `dumper`, …).
+fn slot_label(slot: &Opened, imports: &BTreeMap<u64, String>, at: u64) -> Option<String> {
+    use vect_db::IatSource;
+    let n = vect_db::iat_name(&slot.db, slot.img, at).ok()?;
+    let shown = imports.get(&at).cloned().unwrap_or_else(|| n.token.clone());
+    match n.source {
+        IatSource::Both | IatSource::Table => Some(shown),
+        IatSource::LoaderOverDumper(_) | IatSource::Loader => {
+            Some(format!("{} [{}]", n.token, n.source.word()))
+        }
+        IatSource::Dumper => Some(format!("{shown} [{}]", n.source.word())),
+    }
+}
+
+/// Адрес памяти, к которому обращается инструкция (`call [x]`, `mov r, [x]`,
+/// `push [x]`…), — абсолютный или RIP-относительный.
+pub(super) fn mem_of(dis: &vect_disasm::Disassembler, addr: u64, bytes: &[u8]) -> Option<u64> {
+    dis.decode_at(bytes, addr).mem_ref
+}
+
 fn listing_insns(
+    slot: &Opened,
     listing: &Listing,
     imports: &BTreeMap<u64, String>,
-    bits: u32,
 ) -> Vec<ListingInsn> {
+    let dis = vect_db::queries::disassembler(slot.bits);
     let mut out = Vec::new();
     for b in &listing.blocks {
         for i in &b.insns {
-            let text = match iat_mem_target(i.addr, &i.bytes, bits).and_then(|at| imports.get(&at))
-            {
-                Some(tok) if !i.text.contains(tok) => format!("{}  {tok}", i.text),
-                _ => i.text.clone(),
-            };
+            let text =
+                match mem_of(&dis, i.addr, &i.bytes).and_then(|at| slot_label(slot, imports, at)) {
+                    Some(tok) if !i.text.contains(tok.as_str()) => format!("{}  {tok}", i.text),
+                    _ => i.text.clone(),
+                };
             out.push(ListingInsn { addr: i.addr, bytes: hex_bytes(&i.bytes), text, line: None });
         }
     }
@@ -371,33 +395,12 @@ fn attach_cfg_lines(
             crate::data_items::section_in(sections, i.addr).map_or("", |s| s.name.as_str());
         let d = dis.decode_at(&i.bytes, i.addr);
         let mut line = line_build::instruction(&d, &i.bytes, segment, &ctx);
-        if let Some(tok) =
-            iat_mem_target(i.addr, &i.bytes, slot.bits).and_then(|at| imports.get(&at))
+        if let Some(tok) = d.mem_ref.and_then(|at| slot_label(slot, imports, at))
             && !line.operands.iter().any(|t| t.text.contains(tok.as_str()))
         {
-            line.comment = Some(egui_listing::Token::new(tok, egui_listing::TokenClass::Comment));
+            line.comment = Some(egui_listing::Token::new(&tok, egui_listing::TokenClass::Comment));
         }
         insn.line = Some(line);
-    }
-}
-
-/// `call/jmp [IAT]`: x64 RIP-relative `FF 15/25`, x86 абсолютный disp32.
-pub(super) fn iat_mem_target(addr: u64, bytes: &[u8], bits: u32) -> Option<u64> {
-    let mut i = 0;
-    if bits == 64 && bytes.first().is_some_and(|b| (0x40..=0x4f).contains(b)) {
-        i = 1;
-    }
-    let op = *bytes.get(i)?;
-    let modrm = *bytes.get(i + 1)?;
-    if op != 0xFF || (modrm != 0x15 && modrm != 0x25) {
-        return None;
-    }
-    let disp = bytes.get(i + 2..i + 6)?;
-    let disp = i32::from_le_bytes(disp.try_into().ok()?);
-    if bits == 64 {
-        addr.checked_add((i + 6) as u64)?.checked_add_signed(i64::from(disp))
-    } else {
-        Some(disp as u32 as u64)
     }
 }
 

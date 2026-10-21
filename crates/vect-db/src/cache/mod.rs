@@ -36,8 +36,9 @@ use products::Product;
 /// Отпечаток кода анализа этой сборки (`build.rs`).
 pub const ANALYZER_BUILD: &str = env!("VECTRE_ANALYZER_BUILD");
 
-/// Формат эпохи: меняется — все эпохи другие.
-const EPOCH_FORMAT: &[u8] = b"vectre-cas-epoch/2\n";
+/// Формат эпохи: меняется — все эпохи другие. 3 (F25): в эпохе
+/// `rdex::facts::PRODUCER_DIGEST`, `ANALYZER_BUILD` — без исходников rdex.
+const EPOCH_FORMAT: &[u8] = b"vectre-cas-epoch/3\n";
 
 /// Сколько последних декомпиляций держит эпоха (спек §9.5).
 pub const DECOMPILES_KEPT: usize = 4096;
@@ -154,7 +155,7 @@ fn image_digest(db: &Database, img: ImageInput) -> [u8; 32] {
     // CAS-1b: без производных фактов (семена таблиц указателей rdex,
     // `discovery_facts`) — их чтение и есть то, что переоткрытие с кэшем
     // пропускает. Они — функция байтов образца (тождество) и кода rdex
-    // (`ANALYZER_BUILD`, `FACTS_VERSION`); сверх байтов анализ видит только
+    // (`PRODUCER_DIGEST`, `FACTS_VERSION`); сверх байтов анализ видит только
     // то, что ниже: разметку открытия, какие модули дампа пришли с диска
     // (файл принят rdex по `TimeDateStamp`, `SizeOfImage` и `RSDS` — то же
     // допущение, что у загрузчика), затравки паспорта дампера из его файла
@@ -172,7 +173,14 @@ fn image_digest(db: &Database, img: ImageInput) -> [u8; 32] {
         image.open_seeds(),
     );
     let pdb = img.pdb(db).as_ref().map(|b| digest(&[b])).unwrap_or([0; 32]);
-    digest(&[layout.as_bytes(), &pdb])
+    // F24: затравки паспорта PE-файла из папки дампа читаются лениво (их
+    // нет в `open_seeds`); их вход — папка, её паспорт — манифест рядом:
+    // ключ берёт его байты (килобайты), не открывая папку.
+    let passport = image
+        .module_passport_manifest()
+        .map(|m| std::fs::read(m).map_or([0xFF; 32], |b| digest(&[&b])))
+        .unwrap_or([0; 32]);
+    digest(&[layout.as_bytes(), &pdb, &passport])
 }
 
 /// Версии продуктов одной строкой (часть эпохи).
@@ -195,6 +203,10 @@ fn epoch_of(b: &Binding, seeds: &[u64], policy: &[(u64, RegionPolicy)]) -> [u8; 
         rdex::facts::FACTS_VERSION.to_string().as_bytes(),
         analyzer_set().as_bytes(),
         ANALYZER_BUILD.as_bytes(),
+        // F25: код rdex, remu64 и деманглеров, их фичи, rustc и флаги —
+        // отпечаток самого rdex (`PRODUCER_DIGEST`); `ANALYZER_BUILD` —
+        // только крейты VectRE, `Cargo.lock` и rustc.
+        &rdex::facts::PRODUCER_DIGEST,
     ])
 }
 

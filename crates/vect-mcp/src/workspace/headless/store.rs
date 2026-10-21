@@ -119,7 +119,12 @@ impl Headless {
     ) -> Result<Option<(PathBuf, PreparedImage)>, ProjectFailure> {
         let Some(dir) = self.samples_dir() else { return Ok(None) };
         let image = self.prepared(slot)?;
-        Ok(Some((samples::store_path(&dir, &image.sha256()), image)))
+        // F24: хранилище папки дампа под ключом до F24 — под новый ключ.
+        let resolved = samples::resolve(&dir, &image)?;
+        if let Some(note) = &resolved.note {
+            tracing::info!(target: "vect_project", path = %slot.key.display(), "{note}");
+        }
+        Ok(Some((resolved.path, image)))
     }
 
     /// Прочитанное из хранилища слота: нет каталога или файла — `None`

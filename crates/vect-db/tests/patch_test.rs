@@ -78,6 +78,17 @@ fn choose_target(file: &[u8], db: &Database, img: ImageInput, all: &[u64]) -> Ta
     panic!("no instruction whose last byte can be patched without touching the graph");
 }
 
+/// F24: после патча заново исполняется один обход (`discovery_split`) на
+/// оба продукта; `functions` и `hole_functions` с прежним ответом
+/// откатываются по дате и не исполняются.
+const DISCOVERY: [&str; 1] = ["discovery_split"];
+
+fn discovery_names(executed: &[String]) -> Vec<&str> {
+    let mut names: Vec<&str> = executed.iter().map(|e| name(e)).collect();
+    names.sort_unstable();
+    names
+}
+
 /// Пересчёты после патча: `functions` — заново и с прежним результатом; потом
 /// `vir_ssa` каждой функции по одной, и записи `executed` относятся к ней.
 /// Возвращает, для каких функций исполнились `cfg`, `vir_low`, `vir_ssa`.
@@ -88,8 +99,7 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], patched: (u
     // список. Запросы по функциям от него не зависят.
     assert_eq!(functions(db, img), all);
     let executed = db.take_executed();
-    let names: Vec<&str> = executed.iter().map(|e| name(e)).collect();
-    assert_eq!(names, ["functions"], "{executed:?}");
+    assert_eq!(discovery_names(&executed), DISCOVERY, "{executed:?}");
 
     let mut reran = Reran::default();
     // Сначала `cfg`/`vir_low` каждой функции отдельно: с задачи 3b (B1)
@@ -108,7 +118,8 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], patched: (u
                 // `cfg` спрашивает `is_noreturn` своих вызываемых: неподвижная
                 // точка над образом пересчитывается на патче (и откатывается
                 // по дате, если набор не изменился).
-                "noreturn_functions" | "handler_ranges" | "is_noreturn" | "functions" => {}
+                "noreturn_functions" | "handler_ranges" | "is_noreturn" | "functions"
+                | "discovery_split" | "hole_functions" => {}
                 other => panic!("{other} re-executed for {entry:#x} on the way to vir_low"),
             }
         }
@@ -135,6 +146,8 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], patched: (u
                 | "call_graph"
                 | "call_sccs"
                 | "functions"
+                | "discovery_split"
+                | "hole_functions"
                 | "noreturn_functions"
                 | "noreturn_calls"
                 | "handler_ranges"
@@ -363,8 +376,7 @@ fn after_a_patch_the_page_is_low_durability_and_the_rest_stay_high() {
     functions(&db, img);
     function_bounds(&db, img);
     let executed = db.take_executed();
-    let names: Vec<&str> = executed.iter().map(|e| name(e)).collect();
-    assert_eq!(names, ["functions"], "{executed:?}");
+    assert_eq!(discovery_names(&executed), DISCOVERY, "{executed:?}");
 }
 
 /// Патч, который ничего не меняет — те же байты или пустой, — сеттер не
@@ -401,8 +413,7 @@ fn a_patch_that_changes_nothing_reexecutes_nothing() {
     assert_eq!(byte_at(&db, img, addr), !same);
     functions(&db, img);
     let executed = db.take_executed();
-    let names: Vec<&str> = executed.iter().map(|e| name(e)).collect();
-    assert_eq!(names, ["functions"], "{executed:?}");
+    assert_eq!(discovery_names(&executed), DISCOVERY, "{executed:?}");
 }
 
 /// `bytes_at` во время `recover_cfg`: те же вызовы, что записывает salsa.

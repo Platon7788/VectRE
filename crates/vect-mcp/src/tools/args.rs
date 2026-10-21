@@ -19,6 +19,7 @@ mod changes;
 mod decomp;
 mod disasm;
 mod gui;
+mod iat;
 mod names;
 mod samples;
 mod text_data;
@@ -26,6 +27,7 @@ mod text_data;
 pub use changes::*;
 pub use decomp::*;
 pub use gui::*;
+pub use iat::*;
 pub use samples::*;
 pub use text_data::*;
 
@@ -440,6 +442,9 @@ pub struct ImportOut {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ImportsOut {
     pub imports: Vec<ImportOut>,
+    /// Таблица слотов IAT (`iat: true`); без неё поля нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iat: Option<Vec<IatSlotOut>>,
 }
 
 /// Полуоткрытый диапазон адресов `[start, end)`.
@@ -793,7 +798,7 @@ pub struct PerfItem {
     pub outcome: String,
     /// Строка человеку (EN).
     pub human: String,
-    /// Машинная строка `perf v=3 key=value …` (ключи — `docs/perf-log.md`).
+    /// Машинная строка `perf v=4 key=value …` (ключи — `docs/perf-log.md`).
     pub machine: String,
 }
 

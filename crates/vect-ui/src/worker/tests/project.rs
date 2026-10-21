@@ -382,12 +382,12 @@ fn a_pe_saved_as_bin_is_added_to_a_project_and_opens() {
     let Some(Msg::Functions { rows, .. }) = recv_reply(&worker) else { panic!("functions") };
     assert!(!rows.is_empty(), "the .bin opens as the PE it is");
 
-    worker.send(Job::Open { path: bin.clone() });
+    worker.send(Job::Open { path: bin.clone(), samples: None });
     assert!(matches!(recv_reply(&worker), Some(Msg::OpenedScratch { .. })), "Open takes it too");
 
     for (job, into) in [
         (Job::AddImage { project: project.clone(), path: text.clone() }, Some(project.clone())),
-        (Job::Open { path: text.clone() }, None),
+        (Job::Open { path: text.clone(), samples: None }, None),
     ] {
         worker.send(job);
         let Some(Msg::RegionAsk { path, project, why, .. }) = recv_reply(&worker) else {
@@ -399,7 +399,7 @@ fn a_pe_saved_as_bin_is_added_to_a_project_and_opens() {
     }
     let txt = dir.join("notes.txt");
     std::fs::write(&txt, b"just some text, not an image").expect("text");
-    worker.send(Job::Open { path: txt });
+    worker.send(Job::Open { path: txt, samples: None });
     let Some(Msg::OpenFailed { err }) = recv_reply(&worker) else { panic!("a refusal") };
     assert!(err.contains("notes.txt") && err.contains("not a PE or minidump"), "{err}");
     drop(worker);

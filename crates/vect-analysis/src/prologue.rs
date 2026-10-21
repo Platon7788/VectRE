@@ -95,6 +95,63 @@ pub fn seedless_starts(code: &dyn CodeSource, bits: u32, start: u64, end: u64) -
         .collect()
 }
 
+/// Кандидаты `hole_prologue` (F24): начала функций, до которых не дошёл ни
+/// один путь (не вызываются из найденного кода), в `[start, end)` секции,
+/// где затравки есть. Признак строже, чем у [`seedless_starts`], потому что
+/// прочёсывается и обычный код: перед адресом не меньше двух байт
+/// заполнителя одного вида (`CC` или `90`), адрес выровнен по 16 (x86 с
+/// hot-patch прологом — по 4: MSVC /O1 не выравнивает) и пролог из узкого
+/// набора — x86 `8B FF 55 8B EC`, `55 8B EC`; x64 `48 89 5C 24`, `40 53`,
+/// `48 83 EC`. Кандидат — семя с проверкой кода, как прочие эвристики.
+/// Байты читаются кусками: прочёсывается весь исполняемый код образа.
+#[must_use]
+pub fn hole_starts(code: &dyn CodeSource, bits: u32, start: u64, end: u64) -> Vec<u64> {
+    const CHUNK: u64 = 1 << 16;
+    let mut out = Vec::new();
+    let mut at = start;
+    while at < end {
+        let len = (end - at).min(CHUNK);
+        // Окно с запасом: 2 байта до и 5 после каждого адреса куска.
+        let lo = at.saturating_sub(2).max(start);
+        let hi = (at + len + 5).min(end);
+        let Ok(n) = usize::try_from(hi - lo) else { break };
+        if let Some(bytes) = code.bytes_at(lo, n) {
+            let first = at.next_multiple_of(4);
+            let mut a = first;
+            while a < at + len {
+                let i = usize::try_from(a - lo).unwrap_or(usize::MAX);
+                if i >= 2 && is_hole_start(&bytes, i, a, bits) {
+                    out.push(a);
+                }
+                a += 4;
+            }
+        }
+        at += len;
+    }
+    out
+}
+
+fn is_hole_start(bytes: &[u8], i: usize, addr: u64, bits: u32) -> bool {
+    let pad = bytes[i - 1];
+    if !matches!(pad, 0xCC | 0x90) || bytes[i - 2] != pad {
+        return false;
+    }
+    let tail = &bytes[i..];
+    let aligned16 = addr.is_multiple_of(16);
+    match bits {
+        64 => {
+            aligned16
+                && (tail.starts_with(&[0x48, 0x89, 0x5C, 0x24])
+                    || tail.starts_with(&[0x40, 0x53])
+                    || tail.starts_with(&[0x48, 0x83, 0xEC]))
+        }
+        _ => {
+            let hot = tail.starts_with(&[0x8B, 0xFF, 0x55, 0x8B, 0xEC]);
+            (hot && addr.is_multiple_of(4)) || (aligned16 && tail.starts_with(&[0x55, 0x8B, 0xEC]))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
@@ -185,5 +242,70 @@ mod tests {
             discover_functions_checked(&text, &dis, &[CODE], &[], &[], &FunctionChunks::default()),
             vec![CODE]
         );
+    }
+
+    /// `f` по `CODE`, `int3` до `at`, затем `body`.
+    fn at_offset(code: &mut Vec<u8>, at: usize, pad: u8, body: &[u8]) -> u64 {
+        code.resize(at, pad);
+        code.extend_from_slice(body);
+        CODE + at as u64
+    }
+
+    // mov edi,edi; push ebp; mov ebp,esp; pop ebp; ret
+    const HOT: [u8; 7] = [0x8B, 0xFF, 0x55, 0x8B, 0xEC, 0x5D, 0xC3];
+
+    #[test]
+    fn hole_starts_take_only_padded_aligned_strict_prologues() {
+        let mut code = F.to_vec();
+        let hot4 = at_offset(&mut code, 0x14, 0xCC, &HOT); // по 4, hot-patch
+        let plain16 = at_offset(&mut code, 0x30, 0xCC, &F); // по 16, 55 8B EC
+        let plain4 = at_offset(&mut code, 0x44, 0xCC, &F); // по 4, не hot-patch
+        let nops = at_offset(&mut code, 0x60, 0x90, &F); // заполнитель nop
+        // Один `int3` после `ret` — мало: `C3 CC` по 0x80.
+        let one = at_offset(&mut code, 0x7F, 0xC3, &[0xCC]) + 1;
+        code.extend(F);
+        let text = Text(code);
+        let end = CODE + text.0.len() as u64;
+        let got = hole_starts(&text, 32, CODE, end);
+        assert_eq!(got, vec![hot4, plain16, nops]);
+        assert!(!got.contains(&plain4) && !got.contains(&one));
+        // x64: `48 83 EC` по 16 за `CC CC`; `55` (push rbp) — не из узкого набора.
+        let mut code = vec![0xC3];
+        let sub = at_offset(
+            &mut code,
+            0x10,
+            0xCC,
+            &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0xC4, 0x28, 0xC3],
+        );
+        let _push = at_offset(&mut code, 0x20, 0xCC, &[0x55, 0xC3]);
+        let text = Text(code);
+        assert_eq!(hole_starts(&text, 64, CODE, CODE + text.0.len() as u64), vec![sub]);
+    }
+
+    #[test]
+    fn a_late_seed_counts_only_when_the_walk_did_not_reach_it() {
+        // CODE: f, который зовёт g; h никто не зовёт.
+        // f: push ebp; mov ebp,esp; call g; pop ebp; ret
+        let mut code = vec![0x55, 0x8B, 0xEC, 0xE8, 0, 0, 0, 0, 0x5D, 0xC3];
+        let g = at_offset(&mut code, 0x10, 0xCC, &HOT);
+        let rel = i32::try_from(g - (CODE + 8)).unwrap();
+        code[4..8].copy_from_slice(&rel.to_le_bytes());
+        let h = at_offset(&mut code, 0x20, 0xCC, &HOT);
+        let text = Text(code);
+        let dis = Disassembler::new(32).expect("valid bitness");
+        let late = hole_starts(&text, 32, CODE, CODE + text.0.len() as u64);
+        assert_eq!(late, vec![g, h]);
+        let (all, only_late) = crate::discover_functions_late(
+            &text,
+            &dis,
+            &[CODE],
+            &[],
+            &late,
+            &[],
+            &FunctionChunks::default(),
+        )
+        .unwrap();
+        assert_eq!(all, vec![CODE, g, h]);
+        assert_eq!(only_late, vec![h], "g is reached by the call, not by its prologue");
     }
 }

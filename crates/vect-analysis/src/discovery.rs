@@ -9,6 +9,11 @@ use crate::prologue::{starts_like_a_function, starts_with_prologue};
 
 mod bounds;
 pub(crate) use bounds::Bounds;
+mod progress;
+pub use progress::{DiscoveryProgress, clear_progress, discovery_stage, install_progress};
+use progress::{progress_checked_add, progress_found_set, progress_stage};
+mod tables;
+pub(crate) use tables::{jump_table, pointer_table, read_pointer, rva_table, table_entries};
 
 /// Найти начала функций образа.
 ///
@@ -120,7 +125,9 @@ pub fn discover_functions_checked(
     chunks: &FunctionChunks,
 ) -> Vec<u64> {
     // Без флага отмены обход не прерывается: `Err` здесь не бывает.
-    discover(code, dis, seeds, checked, bounds, chunks, None).unwrap_or_default()
+    discover(code, dis, seeds, checked, &[], bounds, chunks, None)
+        .map(|(f, _)| f)
+        .unwrap_or_default()
 }
 
 /// Обнаружение прервано флагом отмены ([`install_cancel`]): частичный
@@ -145,7 +152,26 @@ pub fn discover_functions_cancellable(
     chunks: &FunctionChunks,
 ) -> Result<Vec<u64>, DiscoveryCancelled> {
     let flag = DISCOVERY_CANCEL.with(|slot| slot.borrow().clone());
-    discover(code, dis, seeds, checked, bounds, chunks, flag.as_deref())
+    discover(code, dis, seeds, checked, &[], bounds, chunks, flag.as_deref()).map(|(f, _)| f)
+}
+
+/// [`discover_functions_cancellable`] с поздними затравками `late` (F24,
+/// `hole_prologue`; по возрастанию, все — с проверкой кода): они идут в
+/// обход только после того, как обход от `seeds` и проход по указателям в
+/// данных закончились, и только те, до которых обход не дошёл. Второй
+/// список ответа — функции, найденные лишь с поздних затравок (сами они и
+/// то, что видно только из них); первый — все функции.
+pub fn discover_functions_late(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    seeds: &[u64],
+    checked: &[u64],
+    late: &[u64],
+    bounds: &[(u64, u64)],
+    chunks: &FunctionChunks,
+) -> Result<(Vec<u64>, Vec<u64>), DiscoveryCancelled> {
+    let flag = DISCOVERY_CANCEL.with(|slot| slot.borrow().clone());
+    discover(code, dis, seeds, checked, late, bounds, chunks, flag.as_deref())
 }
 
 /// Сколько инструкций спуска проверка кандидата-эвристики
@@ -207,15 +233,17 @@ impl Cancel<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn discover(
     code: &dyn CodeSource,
     dis: &Disassembler,
     seeds: &[u64],
     checked: &[u64],
+    late: &[u64],
     bounds: &[(u64, u64)],
     chunks: &FunctionChunks,
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<Vec<u64>, DiscoveryCancelled> {
+) -> Result<(Vec<u64>, Vec<u64>), DiscoveryCancelled> {
     let cancel = Cancel { flag: cancel };
     cancel.check_now()?;
     // ANA-1: `.pdata` индексируется один раз — точный поиск начала, «следующее
@@ -298,11 +326,52 @@ fn discover(
         }
     }
 
+    // F24: поздние затравки — только те, до которых обход не дошёл; начало
+    // внутри чужой записи `.pdata` — середина функции, не кандидат.
+    let before = if late.is_empty() { ImageHashSet::default() } else { found.clone() };
+    for &addr in late {
+        let inside = bounds.contains(addr) && bounds.end_of(addr).is_none();
+        if found.contains(&addr) || inside || rejected.contains(&addr) {
+            continue;
+        }
+        if !(code.is_executable(addr)
+            && looks_like_code(code, dis, addr)
+            && cancel.sane(code, dis, addr)?)
+        {
+            rejected.insert(addr);
+            continue;
+        }
+        found.insert(addr);
+        scanned.insert(addr);
+        queue.push((addr, addr));
+    }
+    if !queue.is_empty() {
+        drain(
+            code,
+            dis,
+            ptr,
+            bounds,
+            chunks,
+            &mut queue,
+            &mut found,
+            &mut scanned,
+            &mut walked,
+            &mut rejected,
+            &cancel,
+        )?;
+    }
+
     progress_stage(discovery_stage::DONE);
     progress_found_set(found.len());
+    let mut late_found: Vec<u64> = if late.is_empty() {
+        Vec::new()
+    } else {
+        found.iter().copied().filter(|a| !before.contains(a)).collect()
+    };
+    late_found.sort_unstable();
     let mut out: Vec<u64> = found.into_iter().collect();
     out.sort_unstable();
-    Ok(out)
+    Ok((out, late_found))
 }
 
 /// Тело основного цикла [`discover_functions`], вынесенное отдельной
@@ -554,72 +623,6 @@ pub(crate) fn is_image_base(code: &dyn CodeSource, addr: u64) -> bool {
     !code.is_executable(addr) && code.bytes_at(addr, 2).as_deref() == Some(b"MZ")
 }
 
-/// Живой прогресс `discover_functions` для внешнего наблюдателя (UI): счётчики
-/// обновляются из горячего цикла (2 атомарных ops на итерацию), стадия —
-/// на переключениях фаз обхода. Snapshot читается heartbeat-потоком раз в
-/// 500 мс и превращается в человекочитаемый `detail` полосы прогресса.
-///
-/// Salsa-чистоту не ломает: `discover_functions` возвращает то же значение
-/// для тех же входов независимо от установленного прогресса — счётчики
-/// только записываются, не читаются алгоритмом.
-pub struct DiscoveryProgress {
-    /// Сколько функций подтверждено (добавлено в `found`).
-    pub found: std::sync::atomic::AtomicUsize,
-    /// Сколько адресов проверено (кандидаты + слоты таблиц) — грубая
-    /// метрика «работа идёт», монотонная.
-    pub checked: std::sync::atomic::AtomicUsize,
-    /// Стадия обхода: 0 — семена, 1 — основной цикл по коду, 2 — sweep
-    /// по указателям в данных, 3 — готово. Держим `u8`-атомик, а не
-    /// строку, чтобы не тянуть блокировку в горячий путь; строку
-    /// склеивает потребитель.
-    pub stage: std::sync::atomic::AtomicU8,
-}
-
-/// Стадии [`DiscoveryProgress::stage`].
-pub mod discovery_stage {
-    pub const SEEDS: u8 = 0;
-    pub const CODE_DRAIN: u8 = 1;
-    pub const DATA_SWEEP: u8 = 2;
-    pub const DONE: u8 = 3;
-}
-
-impl DiscoveryProgress {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            found: std::sync::atomic::AtomicUsize::new(0),
-            checked: std::sync::atomic::AtomicUsize::new(0),
-            stage: std::sync::atomic::AtomicU8::new(discovery_stage::SEEDS),
-        }
-    }
-}
-
-impl Default for DiscoveryProgress {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-std::thread_local! {
-    /// Прогресс текущего вызова [`discover_functions`] на этом потоке.
-    /// Устанавливается [`install_progress`] перед вызовом и снимается
-    /// [`clear_progress`] после. Гарантия «per thread» подходит и для
-    /// пула воркеров: у каждого потока — свой Arc.
-    static DISCOVERY_PROGRESS: std::cell::RefCell<Option<std::sync::Arc<DiscoveryProgress>>>
-        = const { std::cell::RefCell::new(None) };
-}
-
-/// Поставить прогресс на этот поток; следующий [`discover_functions`]
-/// начнёт заполнять его счётчики.
-pub fn install_progress(p: std::sync::Arc<DiscoveryProgress>) {
-    DISCOVERY_PROGRESS.with(|slot| *slot.borrow_mut() = Some(p));
-}
-
-/// Снять прогресс — счётчики больше не обновляются.
-pub fn clear_progress() {
-    DISCOVERY_PROGRESS.with(|slot| *slot.borrow_mut() = None);
-}
-
 std::thread_local! {
     /// Флаг отмены [`discover_functions_cancellable`] на этом потоке — пара
     /// к `DISCOVERY_PROGRESS` (UI-C-14).
@@ -644,30 +647,6 @@ pub fn installed_cancel() -> Option<std::sync::Arc<std::sync::atomic::AtomicBool
 /// Снять флаг отмены — обход на этом потоке больше не прерывается.
 pub fn clear_cancel() {
     DISCOVERY_CANCEL.with(|slot| *slot.borrow_mut() = None);
-}
-
-fn progress_stage(stage: u8) {
-    DISCOVERY_PROGRESS.with(|slot| {
-        if let Some(p) = slot.borrow().as_ref() {
-            p.stage.store(stage, std::sync::atomic::Ordering::Relaxed);
-        }
-    });
-}
-
-fn progress_checked_add(n: usize) {
-    DISCOVERY_PROGRESS.with(|slot| {
-        if let Some(p) = slot.borrow().as_ref() {
-            p.checked.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-        }
-    });
-}
-
-fn progress_found_set(n: usize) {
-    DISCOVERY_PROGRESS.with(|slot| {
-        if let Some(p) = slot.borrow().as_ref() {
-            p.found.store(n, std::sync::atomic::Ordering::Relaxed);
-        }
-    });
 }
 
 /// Верхняя граница таблицы в слотах: `luaL_Reg` самой большой библиотеки —
@@ -717,100 +696,6 @@ fn is_sentinel_word(value: u64, ptr: usize, anchor: u64) -> bool {
         // ни на x86 (>= 0x8000_0000 — ядро), ни на x64 (>= 0x8000_…_0000 —
         // канонично только в верхней половине, где userspace не живёт).
         high(value)
-    }
-}
-
-/// Пройти таблицу указателей от `anchor`: слот за слотом шириной `ptr`,
-/// исполняемые указатели, похожие на код, — в `out`; маленькие целые
-/// слоты (0 или значение вне образа без старшего бита) не обрывают
-/// обход, пока их подряд не более [`MAX_NON_POINTER_RUN`] — иначе
-/// Rust-vtable отдал бы лишь `drop`, до `size`/`align`. Указатели
-/// внутрь данных (RTTI-строка, вложенный vtable) продолжают таблицу и
-/// не тратят счётчик. Слот со «часовым» узором ([`is_sentinel_word`])
-/// или слот, уже пройденный из другого якоря (`walked`), — жёсткий
-/// конец: дальше по этой оси нечего искать.
-pub(crate) fn pointer_table(
-    code: &dyn CodeSource,
-    dis: &Disassembler,
-    ptr: usize,
-    anchor: u64,
-    walked: &mut ImageHashSet<u64>,
-    out: &mut Vec<u64>,
-) {
-    let mut slot = anchor;
-    let mut non_pointers = 0usize;
-    for _ in 0..MAX_TABLE_SLOTS {
-        if !walked.insert(slot) {
-            break;
-        }
-        let Some(value) = read_pointer(code, slot, ptr) else { break };
-        if value != 0 && code.is_executable(value) {
-            non_pointers = 0;
-            if looks_like_code(code, dis, value) {
-                out.push(value);
-            }
-        } else if value != 0 && code.bytes_at(value, 1).is_some() {
-            non_pointers = 0;
-        } else if is_sentinel_word(value, ptr, anchor) {
-            break;
-        } else {
-            non_pointers += 1;
-            if non_pointers > MAX_NON_POINTER_RUN {
-                break;
-            }
-        }
-        let Some(next) = slot.checked_add(ptr as u64) else { break };
-        slot = next;
-    }
-}
-
-/// Элементы таблицы переходов `switch` по адресу `table` в коде функции
-/// `owner`: слоты ширины `ptr`, пока каждый — блок этой функции
-/// ([`Owner::owns_block`]). Первый слот, что не таков, — конец таблицы: за
-/// ней идёт байтовая таблица индексов или следующая функция, и ни то ни
-/// другое такого числа не образует.
-pub(crate) fn jump_table(
-    code: &dyn CodeSource,
-    dis: &Disassembler,
-    ptr: usize,
-    table: u64,
-    owner: &Owner<'_>,
-) -> Vec<u64> {
-    table_entries(code, ptr, table, |v| v).take_while(|&v| owner.owns_block(code, dis, v)).collect()
-}
-
-/// То же для таблицы RVA на x64: элемент — 32 бита, адрес — `base + RVA`.
-pub(crate) fn rva_table(
-    code: &dyn CodeSource,
-    dis: &Disassembler,
-    base: u64,
-    table: u64,
-    owner: &Owner<'_>,
-) -> Vec<u64> {
-    table_entries(code, 4, table, move |v| base.saturating_add(v))
-        .take_while(|&v| owner.owns_block(code, dis, v))
-        .collect()
-}
-
-/// Элементы таблицы по `width` байт от `table`, до конца образа или
-/// [`MAX_TABLE_SLOTS`], каждый через `to_addr`.
-pub(crate) fn table_entries<'a>(
-    code: &'a dyn CodeSource,
-    width: usize,
-    table: u64,
-    to_addr: impl Fn(u64) -> u64 + 'a,
-) -> impl Iterator<Item = u64> + 'a {
-    (0..MAX_TABLE_SLOTS as u64)
-        .map_while(move |i| read_pointer(code, table.checked_add(i * width as u64)?, width))
-        .map(to_addr)
-}
-
-/// Слот ширины `ptr` (4 или 8) как число.
-fn read_pointer(code: &dyn CodeSource, slot: u64, ptr: usize) -> Option<u64> {
-    match *code.bytes_at(slot, ptr)? {
-        [a, b, c, d] => Some(u64::from(u32::from_le_bytes([a, b, c, d]))),
-        [a, b, c, d, e, f, g, h] => Some(u64::from_le_bytes([a, b, c, d, e, f, g, h])),
-        _ => None,
     }
 }
 

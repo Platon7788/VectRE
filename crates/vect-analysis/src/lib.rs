@@ -90,8 +90,8 @@ pub use code_source::CodeSource;
 pub use discovery::{
     DiscoveryCancelled, DiscoveryProgress, SANE_INSNS_MAX, clear_cancel, clear_progress,
     direct_call_targets, discover_functions, discover_functions_cancellable,
-    discover_functions_checked, discovery_stage, install_cancel, install_progress,
-    installed_cancel,
+    discover_functions_checked, discover_functions_late, discovery_stage, install_cancel,
+    install_progress, installed_cancel,
 };
 pub use extent::{Extent, FunctionChunks, clamp_overlapping_bounds};
 pub use lift_function::{LiftedFunc, Refusal, lift_function};
@@ -101,7 +101,7 @@ pub use noreturn::{
     summarize_until,
 };
 pub use passes::{eliminate_dead, fold_conditions, propagate_copies, run_passes};
-pub use prologue::seedless_starts;
+pub use prologue::{hole_starts, seedless_starts};
 pub use purge::stack_purge;
 pub use ssa_build::{SsaBuildError, build_ssa, build_ssa_with_keeps, build_ssa_with_purges};
 pub use ssa_metrics::{FlagMetrics, flag_metrics};

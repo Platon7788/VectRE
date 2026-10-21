@@ -19,7 +19,7 @@ use crate::project_writer::Session;
 /// Задание читает или пишет `.vectre` — его выполняет писатель проекта.
 pub(super) fn is_project_job(job: &Job) -> bool {
     match job {
-        Job::Open { path } => is_vectre_path(path),
+        Job::Open { path, .. } => is_vectre_path(path),
         // `AddImage` — на пуле: хеш образа не держит ни файл, ни писателя
         // (RV-D 15); запись — короткий вызов писателя.
         Job::RemoveImage { .. }

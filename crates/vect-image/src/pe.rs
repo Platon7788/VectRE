@@ -3,7 +3,7 @@ use std::path::Path;
 
 use rdex::facts::{
     ByteSource as _, Chunk, FunctionMap, GapKind, LoadNote, MAX_IMAGE_SIZE, ModuleInfo,
-    ParsedImage, PeImage, PeLoadError, Stretch, is_cancelled, read_pe_exports_from_memory,
+    ParsedImage, PeImage, PeLoadError, is_cancelled, read_pe_exports_from_memory,
 };
 
 use crate::cancel::{Cancel, Cancelled};
@@ -16,11 +16,13 @@ use crate::section_table::{
 
 mod analysis;
 mod error;
+mod forwarders;
 mod passport;
 mod seeded;
 mod types;
 
 pub use error::ImageError;
+pub use forwarders::ForwardTarget;
 
 /// Одна секция образа в адресах, а не в RVA.
 #[derive(Debug, Clone)]
@@ -255,13 +257,11 @@ impl Image {
     /// [`ImageError::Cancelled`], образа нет. Без пробы — то же, что
     /// `open_path`, байт в байт (`rdex_parity`).
     pub fn open_path_with(path: &Path, cancel: &Cancel) -> Result<Self, ImageError> {
-        // RGN-1: папка дампа регионов — каталог или её манифест.
         if let Some(o) = crate::snapshot::open_path(path, cancel) {
             let o = o?;
             return Self::from_dump(o.dump, o.sections, o.modules, o.meta, o.diagnostics, cancel)
-                .map(|image| image.with_folder_passport(path));
+                .map(|image| image.with_folder_passport(o.seeds));
         }
-        // RGN-3: сырой регион — по имени `region_…` или по ответу для пути.
         if let Some(o) = crate::region::open(path) {
             let o = o?;
             return Self::from_dump(o.dump, o.sections, o.modules, o.meta, o.diagnostics, cancel);
@@ -412,7 +412,7 @@ impl Image {
             bounds.extend(read.items);
             diagnostics.extend(read.refused);
             let read = crate::imports::imports_of_dump_module(
-                dump.memory(),
+                dump.import_memory(m.base),
                 &m.name,
                 m.base,
                 &dump_exports,
@@ -761,22 +761,23 @@ impl Image {
         }
     }
 
-    /// Одолжит ли [`Self::bytes_lent`] эти байты — без их чтения: у папки
-    /// дампа (RGN-1) байты читаются окнами по требованию, и проверка
-    /// «одолжишь?» при нарезке страниц кода (`vect_db::PageMap`) не должна
-    /// читать весь код всех модулей при открытии.
+    /// Одолжит ли [`Self::bytes_lent`] эти байты. У образа из кусков файлов
+    /// (RGN-1, RGN-3) это ответ без чтения: rdex отображает файлы, и заём
+    /// не трогает их страниц; кусок, который rdex читает окнами (сетевой
+    /// том), не одалживается — страницы кода (`vect_db::PageMap`) берут его
+    /// копией по требованию.
     pub fn can_lend(&self, addr: u64, len: usize) -> bool {
-        match &self.inner {
-            Inner::Dump(d) if d.snapshot().is_some() => d.can_lend(addr, len),
-            _ => self.bytes_lent(addr, len).is_some(),
-        }
+        self.bytes_lent(addr, len).is_some()
     }
 
-    /// Сколько байт папки дампа прочитано в память (RGN-1, замер); у PE и
-    /// минидампа — `None`.
+    /// Сколько байт прочитало открытие образа из кусков файлов (RGN-1:
+    /// манифесты, страницы заголовков модулей и приложения дампера — дверь
+    /// rdex `DumpFolder::load`; RGN-3: 0) — замер ленивого открытия. Байты
+    /// анализа дальше идут через отображение файлов и сюда не считаются. У
+    /// PE и минидампа — `None`.
     pub fn snapshot_bytes_read(&self) -> Option<u64> {
         match &self.inner {
-            Inner::Dump(d) => d.snapshot().map(|m| m.bytes_read()),
+            Inner::Dump(d) => d.pieced(),
             Inner::Pe(_) => None,
         }
     }
@@ -906,50 +907,7 @@ impl Image {
                     at = at.saturating_add(n);
                 }
             }
-            Inner::Dump(d) => {
-                let end = addr.saturating_add(len);
-                let mut at = addr;
-                while at < end {
-                    let Some(run) = d.bytes_from(at) else {
-                        // Дырка: докуда в ней нечего читать, память дампа
-                        // знает без чтения (`stretch_at`). С R26.3 и вид с
-                        // образами с диска отвечает `Absent { end }` до
-                        // следующего захваченного диапазона, куска с диска
-                        // или границы модуля — не `Unknown` (F12b обходил
-                        // это своим `next_held_after`, F26 его убрал).
-                        // `Held` без байт у `bytes_from` — не байты этого
-                        // обхода, шаг за него; `Unknown` — конец.
-                        match d.memory().stretch_at(at) {
-                            Stretch::Absent { end }
-                            | Stretch::Zero { end }
-                            | Stretch::Held { end }
-                                if end > at =>
-                            {
-                                at = end;
-                                continue;
-                            }
-                            _ => break,
-                        }
-                    };
-                    let take = run.len().min(usize::try_from(end - at).unwrap_or(usize::MAX));
-                    // Папка дампа (RGN-1) отдаёт байты окнами: окна встык —
-                    // один отрезок, как куски PE встык.
-                    match out.last_mut() {
-                        Some(last)
-                            if d.snapshot().is_some()
-                                && last.addr + last.bytes.len() as u64 == at =>
-                        {
-                            last.bytes.to_mut().extend_from_slice(&run[..take]);
-                        }
-                        _ => out.push(ByteStretch {
-                            addr: at,
-                            bytes: Cow::Borrowed(&run[..take]),
-                            zero_after: 0,
-                        }),
-                    }
-                    at = at.saturating_add(take as u64);
-                }
-            }
+            Inner::Dump(d) => d.stretches(addr, len, &mut out),
         }
         out
     }

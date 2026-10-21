@@ -38,7 +38,7 @@ fn a_v1_folder_is_one_dump_image_with_modules_and_regions() {
     assert!(info.modules.iter().all(|m| !m.base_from_manifest), "v1: bases from headers");
     assert_eq!(info.skipped_modules.len(), 1);
     assert!(info.skipped_modules[0].reason.contains("WOW64"));
-    let skipped = diag(&image, "RGN0017").expect("skipped module line");
+    let skipped = diag(&image, "PE0287").expect("skipped module line");
     assert!(skipped.contains("ntdll.dll"), "{skipped}");
 }
 

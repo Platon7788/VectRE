@@ -38,6 +38,7 @@ mod migrate;
 pub mod origin;
 mod paths;
 mod region_policy;
+mod rekey;
 pub mod samples;
 mod sharing;
 

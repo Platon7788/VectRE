@@ -49,7 +49,7 @@ pub(super) fn handle_project_job(
     wake: &dyn Fn(),
 ) -> Msg {
     match job {
-        Job::Open { path } => {
+        Job::Open { path, .. } => {
             let _ = emit_progress(
                 msgs,
                 &wake,
@@ -392,12 +392,26 @@ impl OpenRefusal {
     }
 }
 
-pub(super) fn open_scratch(path: &Path) -> Result<ImageTab, OpenRefusal> {
+pub(super) fn open_scratch(path: &Path, samples: Option<&Path>) -> Result<ImageTab, OpenRefusal> {
     // RGN-1: манифест папки дампа открывает саму папку — вкладка одна.
     let folder = vect_image::snapshot_folder(path);
     let path = folder.as_deref().unwrap_or(path);
     // Хеш потоком: многогигабайтный дамп ради id вкладки в память не читается.
     let prepared = vect_project::prepare_image(path, None)?;
+    // F24: хранилище образца папки дампа, записанное под ключом до F24, —
+    // под новый ключ, до того как вкладка его спросит.
+    if let Some(dir) = samples {
+        match vect_project::samples::resolve(dir, &prepared) {
+            Ok(r) => {
+                if let Some(note) = r.note {
+                    tracing::info!(target: "vect_project", path = %path.display(), "{note}");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(target: "vect_project", path = %path.display(), %e, "sample store not moved to its new key")
+            }
+        }
+    }
     let digest = prepared.sha256();
     // Id по содержимому: тот же файл — та же вкладка, другой — своя.
     Ok(ImageTab::from_path_with_hash(scratch_image_id(&digest), path, prepared.kind(), digest))
@@ -443,10 +457,11 @@ pub(super) fn add_image_to_project(
 ) -> Result<(ImageTab, bool), OpenRefusal> {
     let prepared = vect_project::prepare_image(image_path, None)?;
     let (id, existed, records) = io.write(project_path, move |project| {
-        let records = project.images()?;
-        if let Some(r) = records.iter().find(|r| r.sha256 == prepared.sha256()) {
-            return Ok((r.id, true, records));
+        // F24: запись папки дампа под ключом до F24 переносится под новый.
+        if let Some(id) = project.adopt_legacy_key(&prepared)? {
+            return Ok((id, true, project.images()?));
         }
+        let records = project.images()?;
         // RGN-3: процесс держит один ответ на путь — тот же файл региона с
         // другим ответом в одном проекте переоткрывался бы чужим ответом.
         if let Some(r) = records.iter().find(|r| {

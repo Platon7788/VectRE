@@ -40,6 +40,7 @@ pub fn discovery_sources(db: &dyn Db, img: ImageInput) -> vect_perf::SourceCount
             FunctionSource::User => &mut c.user,
             FunctionSource::Pointer => &mut c.pointers,
             FunctionSource::Scan => &mut c.scan,
+            FunctionSource::Holes => &mut c.holes,
             FunctionSource::Call => &mut c.calls,
         };
         *row += 1;
@@ -68,6 +69,10 @@ pub enum FunctionSource {
     /// Начало по прологу в коде, куда не ведёт ни одна затравка (эвристика с
     /// проверкой кода, DUMP-SEED).
     Scan,
+    /// Начало по строгому прологу, до которого обход не дошёл, или функция,
+    /// видная лишь из такого (F24, `hole_prologue`; эвристика с проверкой
+    /// кода).
+    Holes,
     /// Обход: цель вызова или перехода из уже найденной функции.
     Call,
 }
@@ -85,6 +90,7 @@ impl FunctionSource {
             Self::User => "user",
             Self::Pointer => "pointer",
             Self::Scan => "scan",
+            Self::Holes => "hole_prologue",
             Self::Call => "call",
         }
     }
@@ -107,6 +113,7 @@ pub fn function_sources(db: &dyn Db, img: ImageInput) -> Vec<(u64, FunctionSourc
     let exports = sorted(sets.exports);
     let pointers = sorted(sets.pointers);
     let scan = sorted(sets.scan);
+    let holes = crate::queries::hole_functions(db, img);
     let loader =
         sorted(sets.loader.into_iter().filter(|a| pointers.binary_search(a).is_err()).collect());
     let user = sorted(sets.user);
@@ -130,6 +137,8 @@ pub fn function_sources(db: &dyn Db, img: ImageInput) -> Vec<(u64, FunctionSourc
                 FunctionSource::Pointer
             } else if has(&scan, a) {
                 FunctionSource::Scan
+            } else if has(holes, a) {
+                FunctionSource::Holes
             } else {
                 FunctionSource::Call
             };

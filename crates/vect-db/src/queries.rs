@@ -22,14 +22,14 @@ use vect_analysis::oracle2::ImageMap;
 use vect_analysis::{
     CallExits, ExitSummary, Extent, FunctionChunks, LiftedFunc, NoReturnTargets, SsaBuildError,
     SummaryOf, build_ssa_with_keeps, direct_callee, discover_functions_cancellable,
-    is_noreturn_import, lift_function, recover_cfg_in, run_passes, slot_of, solve_noreturn_until,
-    stack_purge as purge_of, summarize_in,
+    discover_functions_late, is_noreturn_import, lift_function, recover_cfg_in, run_passes,
+    slot_of, solve_noreturn_until, stack_purge as purge_of, summarize_in,
 };
 use vect_disasm::{Disassembler, Flow, Insn};
 use vect_ir::{CallKeeps, Cfg, ImageHashMap, OpCode, Space, SsaFunc};
 use vect_lift::x86::X86Lifter;
 
-use crate::cache::products::{CallPurges, CfgOf, Functions, NoReturn, StackPurge};
+use crate::cache::products::{CallPurges, CfgOf, Functions, HoleFunctions, NoReturn, StackPurge};
 use crate::{Db, ImageInput, PageSource, SymbolClass, export_names_data, symbol_class};
 
 /// Функция — интернированный адрес входа: два `Function::new` с одним
@@ -123,11 +123,42 @@ pub fn image_map(db: &dyn Db, img: ImageInput) -> ImageMap {
 /// CAS-1: продукт кэша производного анализа (`cache::serve`).
 #[salsa::tracked(returns(ref))]
 pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
-    crate::cache::serve::<Functions>(db, img, 0, || functions_compute(db, img))
+    crate::cache::serve::<Functions>(db, img, 0, || {
+        // Пара в кэш сразу: тёплое открытие спросит раскладку по источникам,
+        // и промах `hole_functions` стоил бы обхода целиком.
+        let _ = hole_functions(db, img);
+        discovery_split(db, img).0.clone()
+    })
+}
+
+/// Функции, найденные только с затравок `hole_prologue` (F24): сами
+/// затравки, до которых обход не дошёл, и то, что видно лишь из них.
+/// Подмножество [`functions`]; провенанс `hole_prologue` в
+/// [`crate::function_sources`]. Продукт кэша рядом с [`functions`]: тёплое
+/// открытие не пересчитывает обход ради раскладки по источникам.
+#[salsa::tracked(returns(ref))]
+pub fn hole_functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
+    crate::cache::serve::<HoleFunctions>(db, img, 0, || discovery_split(db, img).1.clone())
+}
+
+/// Обход один на оба продукта ([`functions`], [`hole_functions`]): холодное
+/// открытие считает его раз, мемо держит оба списка.
+#[salsa::tracked(returns(ref))]
+fn discovery_split(db: &dyn Db, img: ImageInput) -> (Vec<u64>, Vec<u64>) {
+    discovery_split_compute(db, img)
 }
 
 /// Тело [`functions`] — без кэша (самопроверка зовёт его напрямую).
 pub(crate) fn functions_compute(db: &dyn Db, img: ImageInput) -> Vec<u64> {
+    discovery_split_compute(db, img).0
+}
+
+/// Тело [`hole_functions`] — без кэша.
+pub(crate) fn hole_functions_compute(db: &dyn Db, img: ImageInput) -> Vec<u64> {
+    discovery_split_compute(db, img).1
+}
+
+fn discovery_split_compute(db: &dyn Db, img: ImageInput) -> (Vec<u64>, Vec<u64>) {
     let _prof = prof_core::profile_scope!("db::functions", category = "db");
     // LOG-1: замер исполнения — на поток, для `functions_measured`.
     let meter = vect_perf::PhaseMeter::start(vect_perf::CpuSource::Thread);
@@ -144,11 +175,12 @@ pub(crate) fn functions_compute(db: &dyn Db, img: ImageInput) -> Vec<u64> {
         .map(|s| s.addr)
         .collect();
     let found = if regions.is_empty() {
-        discover_functions_cancellable(
+        discover_functions_late(
             &code,
             &dis,
             &seeds,
             &sets.checked,
+            &sets.holes,
             function_bounds(db, img),
             function_chunks(db, img),
         )
@@ -156,15 +188,16 @@ pub(crate) fn functions_compute(db: &dyn Db, img: ImageInput) -> Vec<u64> {
         // RGN-2: модули — без кода регионов, регионы — следом
         // ([`crate::region_code`]).
         let modules = crate::region_code::ModulesOnly::new(&code);
-        discover_functions_cancellable(
+        discover_functions_late(
             &modules,
             &dis,
             &seeds,
             &sets.checked,
+            &sets.holes,
             function_bounds(db, img),
             function_chunks(db, img),
         )
-        .and_then(|mut found| {
+        .and_then(|(mut found, holes)| {
             let mut asked = modules.asked();
             asked.extend(regions);
             asked.sort_unstable();
@@ -183,7 +216,7 @@ pub(crate) fn functions_compute(db: &dyn Db, img: ImageInput) -> Vec<u64> {
             );
             found.sort_unstable();
             found.dedup();
-            Ok(found)
+            Ok((found, holes))
         })
     };
     match found {
@@ -242,6 +275,11 @@ pub(crate) struct SeedSets {
     /// Начала по прологу в исполняемых секциях без единой доверенной
     /// затравки (DUMP-SEED); все — и в `checked`.
     pub(crate) scan: Vec<u64>,
+    /// Начала по строгому прологу в секциях с затравками (F24,
+    /// `hole_prologue`), по возрастанию: поздние затравки с проверкой кода —
+    /// обход берёт их после всех прочих ([`vect_analysis::discover_functions_late`]),
+    /// в [`Self::trusted`] и `checked` их нет.
+    pub(crate) holes: Vec<u64>,
     pub(crate) checked: Vec<u64>,
 }
 
@@ -346,6 +384,7 @@ pub(crate) fn seed_sets(db: &dyn Db, img: ImageInput) -> SeedSets {
         pdb,
         user,
         scan: Vec::new(),
+        holes: Vec::new(),
         checked: Vec::new(),
     };
     let mut checked = sets.pointers.clone();
@@ -383,6 +422,7 @@ pub(crate) fn seed_sets(db: &dyn Db, img: ImageInput) -> SeedSets {
             .map(|s| s.addr),
     );
     sets.scan = seedless_scan(db, img, &firm);
+    sets.holes = crate::hole_scan::hole_scan(db, img, &sets);
     checked.extend_from_slice(&sets.scan);
     checked.sort_unstable();
     checked.dedup();

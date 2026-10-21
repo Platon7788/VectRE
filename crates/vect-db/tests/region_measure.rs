@@ -65,7 +65,6 @@ fn discover_functions_in_a_real_code_region() {
         );
     }
     println!("read at open      {:.1} MiB", mib(read_open));
-    println!("read after all    {:.1} MiB", mib(image.snapshot_bytes_read().unwrap_or(0)));
     println!("private           +{:.1} MiB", mib(private().saturating_sub(before)));
     for line in image.diagnostics().iter().filter(|l| l.starts_with("RGN")) {
         println!("diag              {line}");

@@ -14,7 +14,7 @@ traps-x64-Od	names.honest_unknown_wins	1
 traps-x64-Od-with-pdb	names.ida_right	10
 traps-x64-Od-with-pdb	names.ours_right	88
 traps-x64-Od-with-pdb	names.honest_unknown_wins	1
-traps-x86-Od	names.ida_right	16
+traps-x86-Od	names.ida_right	5
 traps-x86-Od	names.ours_right	1
 traps-x86-Od	names.honest_unknown_wins	1
 traps-x86-Od-with-pdb	names.ida_right	0

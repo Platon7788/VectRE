@@ -134,7 +134,7 @@ fn priority_queue_pops_high_before_low() {
     let mut q = PriQueues::new();
     q.push(light_snapshot_of(99, 0, false));
     q.push(Job::ProbeSample { image_id: 1, path: PathBuf::from("no-such-probe.bin") });
-    q.push(Job::Open { path: PathBuf::from("no-such-open-priority.exe") });
+    q.push(Job::Open { path: PathBuf::from("no-such-open-priority.exe"), samples: None });
     let kinds: Vec<_> = (0..3)
         .map(|_| match q.pop().expect("job") {
             Job::Open { .. } => "open",
@@ -153,7 +153,7 @@ fn queued_counts_every_priority() {
     assert_eq!(q.queued(), 0);
     q.push(light_snapshot_of(99, 0, false));
     q.push(Job::ProbeSample { image_id: 1, path: PathBuf::from("no-such-probe.bin") });
-    q.push(Job::Open { path: PathBuf::from("no-such-open-priority.exe") });
+    q.push(Job::Open { path: PathBuf::from("no-such-open-priority.exe"), samples: None });
     assert_eq!(q.queued(), 3);
     let _ = q.pop().expect("job");
     assert_eq!(q.queued(), 2);
@@ -174,7 +174,7 @@ fn job_priority_mapping() {
         names: Arc::new(BTreeMap::new()),
     };
     assert_eq!(job_priority(&mid), JobPriority::Mid);
-    let high = Job::Open { path: PathBuf::from("a.exe") };
+    let high = Job::Open { path: PathBuf::from("a.exe"), samples: None };
     assert_eq!(job_priority(&high), JobPriority::High);
     let high_snap = Job::Snapshot {
         image_id: 1,

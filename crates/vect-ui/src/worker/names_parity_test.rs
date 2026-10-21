@@ -41,14 +41,17 @@ fn images() -> Vec<PathBuf> {
 }
 
 /// Overlay образа: каждая седьмая функция переименована, одна — пустым
-/// именем (пустое overlay-имя — как его отсутствие, у обеих свёрток).
-fn overlay_of(found: &[u64], base: u64) -> BTreeMap<u64, String> {
-    let mut overlay: BTreeMap<u64, String> = found
+/// именем (пустое overlay-имя — как его отсутствие, у обеих свёрток). Вход
+/// `entry` не трогается: его имя (`start` без PDB) тест проверяет отдельно,
+/// и какая функция седьмая, не должно решать, есть ли проверка.
+fn overlay_of(found: &[u64], base: u64, entry: Option<u64>) -> BTreeMap<u64, String> {
+    let others: Vec<u64> = found.iter().copied().filter(|&a| Some(a) != entry).collect();
+    let mut overlay: BTreeMap<u64, String> = others
         .iter()
         .step_by(7)
         .map(|&a| (rva_of(a, base), format!("user_{:x}", rva_of(a, base))))
         .collect();
-    if let Some(&a) = found.get(3) {
+    if let Some(&a) = others.get(3) {
         overlay.insert(rva_of(a, base), String::new());
     }
     overlay
@@ -109,7 +112,8 @@ fn names_parity_test() {
         check(&format!("{what} (no overlay)"), &rows, &found, &plain);
         assert!(rows.iter().all(|r| r.unnamed.is_none()), "{what}: no overlay, no unnamed");
 
-        let overlay = overlay_of(&found, base);
+        let entry = slot.img.parsed(&slot.db).entry_point();
+        let overlay = overlay_of(&found, base, entry);
         let expected = vect_db::fold_names(&slot.db, slot.img, &found, &overlay);
         let rows = load(id + 1, overlay.clone());
         check(&format!("{what} (overlay)"), &rows, &found, &expected);

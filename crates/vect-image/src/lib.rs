@@ -172,7 +172,7 @@ pub use imports::Import;
 pub use minidump::{
     DumpMeta, GuessedProtection, HeaderlessModule, HiddenEvidence, HiddenModuleInfo, LdrList,
 };
-pub use pe::{ByteStretch, Image, ImageError, Module, Section};
+pub use pe::{ByteStretch, ForwardTarget, Image, ImageError, Module, Section};
 /// Ключ PDB (`RSDS`: GUID, age, записанный путь) — тип rdex как есть.
 pub use rdex::facts::PdbInfo;
 pub use region::{
@@ -183,6 +183,6 @@ pub use region::{
 pub use relocs::PointerRelocations;
 pub use seeds::{SeedEntry, SeedKind};
 pub use snapshot::{
-    MANIFEST_NAME, SkippedModule, SnapshotInfo, SnapshotModule, SnapshotRegion, snapshot_folder,
-    snapshot_identity,
+    MANIFEST_NAME, SkippedModule, SnapshotInfo, SnapshotKeys, SnapshotModule, SnapshotRegion,
+    snapshot_folder, snapshot_identity, snapshot_keys,
 };

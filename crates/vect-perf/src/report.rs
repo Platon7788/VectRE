@@ -1,6 +1,6 @@
 //! Отчёт о фазе анализа образа и его машинная строка.
 //!
-//! Машинная строка — `perf v=3 key=value …`: префикс, версия схемы, ключи в
+//! Машинная строка — `perf v=4 key=value …`: префикс, версия схемы, ключи в
 //! постоянном порядке, у каждой фазы свой набор, и каждый ключ набора есть
 //! всегда (неизвестное — `-`). Так строки разных версий программы можно
 //! сравнивать `grep`-ом и разбирать по пробелам. Переименовать или убрать
@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::build::{BuildInfo, build_info};
 
 /// Версия схемы машинной строки (`v=`).
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Первое слово машинной строки.
 pub const LINE_PREFIX: &str = "perf";
@@ -161,6 +161,9 @@ pub struct SourceCounts {
     pub pointers: usize,
     /// Начала по прологу в коде без единой затравки (DUMP-SEED).
     pub scan: usize,
+    /// Начала по строгому прологу, до которых обход не дошёл (F24,
+    /// `hole_prologue`), и то, что видно лишь из них.
+    pub holes: usize,
     pub calls: usize,
 }
 
@@ -175,12 +178,13 @@ impl SourceCounts {
             + self.user
             + self.pointers
             + self.scan
+            + self.holes
             + self.calls
     }
 
     /// Ряды с ключами — для обеих печатей.
     #[must_use]
-    pub fn rows(&self) -> [(SourceKey, usize); 9] {
+    pub fn rows(&self) -> [(SourceKey, usize); 10] {
         [
             (SourceKey::Pdata, self.pdata),
             (SourceKey::Exports, self.exports),
@@ -190,6 +194,7 @@ impl SourceCounts {
             (SourceKey::Pdb, self.pdb),
             (SourceKey::Pointers, self.pointers),
             (SourceKey::Scan, self.scan),
+            (SourceKey::Holes, self.holes),
             (SourceKey::Calls, self.calls),
         ]
     }
@@ -206,6 +211,7 @@ pub enum SourceKey {
     User,
     Pointers,
     Scan,
+    Holes,
     Calls,
 }
 
@@ -221,6 +227,7 @@ impl SourceKey {
             Self::User => "user",
             Self::Pointers => "pointers",
             Self::Scan => "scan",
+            Self::Holes => "holes",
             Self::Calls => "calls",
         }
     }
@@ -300,7 +307,7 @@ pub const OPEN_KEYS: [&str; 9] = [
     "cpu_scope",
     "peak_private_mib",
 ];
-pub const DISCOVERY_KEYS: [&str; 14] = [
+pub const DISCOVERY_KEYS: [&str; 15] = [
     "functions",
     "cached",
     "src_pdata",
@@ -311,6 +318,7 @@ pub const DISCOVERY_KEYS: [&str; 14] = [
     "src_pdb",
     "src_pointers",
     "src_scan",
+    "src_holes",
     "src_calls",
     "cpu_ms",
     "cpu_scope",
@@ -440,6 +448,7 @@ impl PerfReport {
                     ("src_pdb", src(SourceKey::Pdb)),
                     ("src_pointers", src(SourceKey::Pointers)),
                     ("src_scan", src(SourceKey::Scan)),
+                    ("src_holes", src(SourceKey::Holes)),
                     ("src_calls", src(SourceKey::Calls)),
                     ("cpu_ms", cpu_ms),
                     ("cpu_scope", cpu_scope),

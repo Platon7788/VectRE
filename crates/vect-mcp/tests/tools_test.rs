@@ -825,7 +825,7 @@ async fn answers_carry_their_timing_reports_and_perf_lists_them() {
     assert_eq!(open.len(), 1, "{open:?}");
     assert_eq!(open[0].0, "open");
     assert!(
-        open[0].1.starts_with("perf v=3 phase=open image=notepad.exe sha=- outcome=completed ")
+        open[0].1.starts_with("perf v=4 phase=open image=notepad.exe sha=- outcome=completed ")
     );
     assert!(open[0].1.contains(" kind=pe bits=64 "), "{}", open[0].1);
     let image = opened.structured_content.unwrap()["image"].as_str().unwrap().to_owned();

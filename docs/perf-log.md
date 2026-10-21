@@ -6,7 +6,7 @@ what it cost — in the GUI, the CLI and the MCP server alike. One type
 
 - a **human line** in the program's language, e.g.
   `kernel32.dll: автоанализ — 2 631 функция за 41,2 с (63,9 фн/с), CPU пула 5 мин 12 с, пик памяти 1,1 ГБ`;
-- a **machine line** — `perf v=3 key=value …` with a fixed key set per phase,
+- a **machine line** — `perf v=4 key=value …` with a fixed key set per phase,
   the version, commit and profile of the build, so runs of different builds
   can be grepped and compared.
 
@@ -49,7 +49,7 @@ running one).
 ## Machine line
 
 ```
-perf v=3 phase=<phase> image=<file name> sha=<16 hex|-> outcome=<outcome> wall_ms=<n> <phase keys…> ver=<version> build=<commit|unknown> profile=<release|debug>
+perf v=4 phase=<phase> image=<file name> sha=<16 hex|-> outcome=<outcome> wall_ms=<n> <phase keys…> ver=<version> build=<commit|unknown> profile=<release|debug>
 ```
 
 Every key of a phase is always present, in this order; an unknown value is
@@ -60,7 +60,7 @@ accidental change.
 
 | Key | Phases | Meaning |
 |---|---|---|
-| `v` | all | schema version (3; v=2 had no `src_scan` — DUMP-SEED, v=1 had no `src_pdb` — INT-1) |
+| `v` | all | schema version (4; v=3 had no `src_holes` — F24, v=2 had no `src_scan` — DUMP-SEED, v=1 had no `src_pdb` — INT-1) |
 | `phase` | all | `open`, `discovery`, `autoanalyze`, `census`, `ssa_census`, `session` |
 | `image` | all | file name of the image |
 | `sha` | all | first 16 hex digits of the file's SHA-256 — GUI always, CLI with `--perf`, MCP `-` |
@@ -74,7 +74,7 @@ accidental change.
 | `disk_modules` | open | dump modules whose image was read from disk (`MiniDumpNormal`) |
 | `functions` | discovery, session | functions found |
 | `cached` | discovery | 1 — the list came from the project's saved index, no discovery |
-| `src_pdata` … `src_calls` | discovery | the found functions split by the source that named each start, in order of trust: `.pdata`, exports, entry, loader tables (TLS, CFG, SafeSEH, scope tables), user ("Make function"), a validated PDB (`src_pdb`, GUID/age match), pointer-table slots, prologue starts in code no seed reaches (`src_scan`: an image whose entry the protector wiped, with no `.pdata` or exports); `src_calls` — found by the walk. They sum to `functions`; `-` for cached / stopped |
+| `src_pdata` … `src_calls` | discovery | the found functions split by the source that named each start, in order of trust: `.pdata`, exports, entry, loader tables (TLS, CFG, SafeSEH, scope tables), user ("Make function"), a validated PDB (`src_pdb`, GUID/age match), pointer-table slots, prologue starts in code no seed reaches (`src_scan`: an image whose entry the protector wiped, with no `.pdata` or exports); `src_holes` — strict prologues behind padding that the walk never reached, and what only they reach (`hole_prologue`, F24); `src_calls` — found by the walk. They sum to `functions`; `-` for cached / stopped |
 | `paused_ms` | walks | time paused (the GUI's pause button) — not in `active_ms` / `fn_per_s` |
 | `active_ms` | walks | `wall_ms − paused_ms` |
 | `done` / `failed` / `cancelled` / `total` | walks | functions analysed, failed, not reached because the phase stopped, queued; `done + failed + cancelled = total` |
@@ -94,7 +94,7 @@ CPU and memory come from Win32 (`GetThreadTimes`, `GetProcessTimes`,
 
 ```pwsh
 # all autoanalyze runs of kernel32 in the GUI log
-Select-String -Path logs\perf.log, logs\perf.1.log -Pattern '^perf v=3 phase=autoanalyze image=kernel32.dll '
+Select-String -Path logs\perf.log, logs\perf.1.log -Pattern '^perf v=4 phase=autoanalyze image=kernel32.dll '
 # throughput per build
 Select-String logs\perf.log -Pattern 'phase=autoanalyze .*outcome=completed' |
   ForEach-Object { $k = @{}; $_.Line.Split(' ') | Where-Object { $_ -match '=' } |
@@ -104,7 +104,7 @@ Select-String logs\perf.log -Pattern 'phase=autoanalyze .*outcome=completed' |
 ```sh
 # CLI: before / after on the same image
 vectre --perf census C:/Windows/System32/kernel32.dll >/dev/null 2>>runs.log
-grep '^perf v=3 phase=census' runs.log | tr ' ' '\n' | grep -E '^(build|wall_ms|cpu_ms|fn_per_s)='
+grep '^perf v=4 phase=census' runs.log | tr ' ' '\n' | grep -E '^(build|wall_ms|cpu_ms|fn_per_s)='
 ```
 
 Compare like with like: the same `image`/`sha`, `profile=release`,
@@ -120,13 +120,13 @@ commit `8d52105`, 2026-09-27; the session line comes from `App::shutdown`):
 
 ```text
 kernel32.dll: открыт за 54 мс (PE, 64 бит, 817 КБ, 8 секций)
-perf v=3 phase=open image=kernel32.dll sha=9708e1b96005da3e outcome=completed wall_ms=54 size=836152 kind=pe bits=64 sections=8 modules=1 disk_modules=0 cpu_ms=46 cpu_scope=thread peak_private_mib=7 ver=0.1.0 build=8d52105 profile=release
+perf v=4 phase=open image=kernel32.dll sha=9708e1b96005da3e outcome=completed wall_ms=54 size=836152 kind=pe bits=64 sections=8 modules=1 disk_modules=0 cpu_ms=46 cpu_scope=thread peak_private_mib=7 ver=0.1.0 build=8d52105 profile=release
 kernel32.dll: поиск функций — 2 631 функция за 232 мс (.pdata 1 479, экспорты 928, таблицы загрузчика 21, вызовы 203)
-perf v=3 phase=discovery image=kernel32.dll sha=9708e1b96005da3e outcome=completed wall_ms=232 functions=2631 cached=0 src_pdata=1479 src_exports=928 src_entry=0 src_loader=21 src_user=0 src_pdb=0 src_pointers=0 src_scan=0 src_calls=203 cpu_ms=171 cpu_scope=thread peak_private_mib=13 ver=0.1.0 build=8d52105 profile=release
+perf v=4 phase=discovery image=kernel32.dll sha=9708e1b96005da3e outcome=completed wall_ms=232 functions=2631 cached=0 src_pdata=1479 src_exports=928 src_entry=0 src_loader=21 src_user=0 src_pdb=0 src_pointers=0 src_scan=0 src_holes=0 src_calls=203 cpu_ms=171 cpu_scope=thread peak_private_mib=13 ver=0.1.0 build=8d52105 profile=release
 kernel32.dll: автоанализ — 2 631 функция за 2,5 с (1 046,4 фн/с), CPU пула 609 мс, пик памяти 21 МБ
-perf v=3 phase=autoanalyze image=kernel32.dll sha=9708e1b96005da3e outcome=completed wall_ms=2514 paused_ms=0 active_ms=2514 done=2631 failed=0 cancelled=0 total=2631 fn_per_s=1046.4 cpu_ms=609 cpu_scope=pool peak_private_mib=21 ver=0.1.0 build=8d52105 profile=release
+perf v=4 phase=autoanalyze image=kernel32.dll sha=9708e1b96005da3e outcome=completed wall_ms=2514 paused_ms=0 active_ms=2514 done=2631 failed=0 cancelled=0 total=2631 fn_per_s=1046.4 cpu_ms=609 cpu_scope=pool peak_private_mib=21 ver=0.1.0 build=8d52105 profile=release
 kernel32.dll: сеанс завершён (выход из программы) через 2,9 с — открытие 54 мс, поиск функций 232 мс (2 631 функция), автоанализ 2 631 функция за 2,5 с, CPU пула 609 мс, пик памяти 21 МБ
-perf v=3 phase=session image=kernel32.dll sha=9708e1b96005da3e outcome=app_exit wall_ms=2915 open_ms=54 discovery_ms=232 functions=2631 aa_runs=1 aa_done=2631 aa_active_ms=2514 pool_cpu_ms=609 peak_private_mib=21 ver=0.1.0 build=8d52105 profile=release
+perf v=4 phase=session image=kernel32.dll sha=9708e1b96005da3e outcome=app_exit wall_ms=2915 open_ms=54 discovery_ms=232 functions=2631 aa_runs=1 aa_done=2631 aa_active_ms=2514 pool_cpu_ms=609 peak_private_mib=21 ver=0.1.0 build=8d52105 profile=release
 ```
 
 The same run in English: `kernel32.dll: autoanalysis — 2,631 functions in

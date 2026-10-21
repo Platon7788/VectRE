@@ -76,20 +76,22 @@ fn push_debug_context_writes_a_line_per_source_and_none_when_empty() {
 }
 
 #[test]
-fn iat_mem_target_rip_relative_call_and_x86_absolute() {
+fn a_slot_operand_is_found_in_any_instruction_rip_relative_and_x86_absolute() {
+    let dis64 = vect_db::queries::disassembler(64);
+    let dis32 = vect_db::queries::disassembler(32);
     let addr = 0x1400_1000;
-    let mut bytes = vec![0xFF, 0x15, 0, 0, 0, 0];
-    let disp = 0x2000i32 - 6;
-    bytes[2..6].copy_from_slice(&disp.to_le_bytes());
-    assert_eq!(iat_mem_target(addr, &bytes, 64), Some(addr + 0x2000));
-    let rex = {
-        let mut b = vec![0x48];
-        b.extend_from_slice(&bytes);
-        b
-    };
-    assert_eq!(iat_mem_target(addr, &rex, 64), Some(addr + 7 + (0x2000 - 6)));
+    let mut call = vec![0xFF, 0x15, 0, 0, 0, 0];
+    call[2..6].copy_from_slice(&(0x2000i32 - 6).to_le_bytes());
+    assert_eq!(mem_of(&dis64, addr, &call), Some(addr + 0x2000));
+    // `mov rax, [rip+…]` — загрузка слота в регистр (MSVC /O2).
+    let mut load = vec![0x48, 0x8B, 0x05, 0, 0, 0, 0];
+    load[3..7].copy_from_slice(&(0x2000i32 - 7).to_le_bytes());
+    assert_eq!(mem_of(&dis64, addr, &load), Some(addr + 0x2000));
     let abs = vec![0xFF, 0x15, 0x00, 0x20, 0x40, 0x00];
-    assert_eq!(iat_mem_target(0x401000, &abs, 32), Some(0x402000));
+    assert_eq!(mem_of(&dis32, 0x401000, &abs), Some(0x402000));
+    // `mov esi, [402000h]`, `push dword [402000h]`.
+    assert_eq!(mem_of(&dis32, 0x401000, &[0x8B, 0x35, 0x00, 0x20, 0x40, 0x00]), Some(0x402000));
+    assert_eq!(mem_of(&dis32, 0x401000, &[0xFF, 0x35, 0x00, 0x20, 0x40, 0x00]), Some(0x402000));
 }
 
 #[test]

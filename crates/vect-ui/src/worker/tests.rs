@@ -15,7 +15,7 @@ use super::chunk::data_names;
 use super::dispatch::{PanicFallback, run_cancellable};
 use super::opened::open_job_db;
 use super::project_jobs::sniff_magic;
-use super::snapshot::{iat_mem_target, load_catalog, snapshot_of};
+use super::snapshot::{load_catalog, mem_of, snapshot_of};
 use super::*;
 use crate::analysis::AnalysisPhase;
 use crate::line_build;

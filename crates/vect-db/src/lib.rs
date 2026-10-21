@@ -133,6 +133,9 @@ mod find;
 mod fingerprint_query;
 mod frame_names;
 mod heaps_query;
+mod hole_scan;
+mod iat_query;
+mod iat_slots;
 mod image_query;
 mod l2_memo;
 mod layout_query;
@@ -196,6 +199,10 @@ pub use frame_names::{
     frame_refs, nasm_number,
 };
 pub use heaps_query::dump_heaps;
+pub use iat_query::{
+    IatIndex, IatName, IatSource, IatUnnamed, function_slot_names, iat_index, iat_name,
+};
+pub use iat_slots::{IatRow, IatSites, IatTable, iat_table};
 pub use image_query::{Import, imports};
 pub use layout_query::{
     LayoutItem, LayoutItems, LayoutKind, ModuleBase, SectionSpan, code_relocations,

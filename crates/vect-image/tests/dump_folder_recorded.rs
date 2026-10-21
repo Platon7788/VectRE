@@ -1,23 +1,26 @@
-//! Записанные векторы паритета папок дампа (для rdex 2a2, `DumpFolder::load`;
+//! Записанные векторы паритета папок дампа (rdex 2a2, `DumpFolder::load`;
 //! `cargo xtask measure dump_folder_recorded`). Без порогов: обходит каждый
 //! `dump_manifest.json` под `VECTRE_DUMP_ROOT` (иначе `D:\Dll_DUMP`), открывает
-//! папку нашим загрузчиком (только чтение) и пишет один TSV в
+//! папку (дверь rdex, F24; только чтение) и пишет один TSV в
 //! `VECTRE_DFREC_OUT` (иначе `target/tmp/dump_folder_recorded.tsv`).
 //!
 //! Строки TSV (поля через табуляцию, папки по пути, куски по базе, затем
 //! по имени — порядок не зависит от обхода каталога):
-//! - `F folder schema key pieces rgn_total` — папка; `key` — наш ключ v1
-//!   ([`snapshot_identity`]) в hex либо `refused:<код>` (тогда `schema` и
+//! - `F folder schema key_v1 key pieces diag_total` — папка; `key_v1` —
+//!   ключ до F24 (`SnapshotKeys::legacy`: должен совпасть с колонкой `key`
+//!   записи 182338d7), `key` — ключ rdex V2
+//!   ([`snapshot_keys`]) в hex либо `refused:<код>` (тогда `schema` и
 //!   счёты — `-`);
 //! - `P folder kind base size file mapped name` — кусок: `module` или
 //!   `region` (`file` — `-`, если регион не записан);
-//! - `D folder code count` — диагностики `RGN…` по коду.
+//! - `D folder code count` — диагностики папки (`PE028…` rdex, наш
+//!   `RGN0038`) по коду.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use vect_image::{Cancel, Image, MANIFEST_NAME, snapshot_identity, test_input};
+use vect_image::{Cancel, Image, MANIFEST_NAME, snapshot_keys, test_input};
 
 const OWNER_ROOT: &str = r"D:\Dll_DUMP";
 
@@ -73,17 +76,17 @@ fn record(dir: &Path, out: &mut String) -> String {
         Ok(image) => image,
         Err(e) => {
             let c = e.to_string();
-            let _ = writeln!(out, "F\t{name}\t-\trefused:{}\t-\t-", code(&c));
+            let _ = writeln!(out, "F\t{name}\t-\t-\trefused:{}\t-\t-", code(&c));
             return format!("{name}: refused {}", code(&c));
         }
     };
     let Some(info) = image.dump_meta().and_then(|m| m.snapshot.as_deref()) else {
-        let _ = writeln!(out, "F\t{name}\t-\trefused:no-passport\t-\t-");
+        let _ = writeln!(out, "F\t{name}\t-\t-\trefused:no-passport\t-\t-");
         return format!("{name}: no passport");
     };
-    let key = match snapshot_identity(dir) {
-        Ok(k) => hex(&k),
-        Err(e) => format!("refused:{}", code(&e.to_string())),
+    let (key_v1, key) = match snapshot_keys(dir) {
+        Ok(k) => (k.legacy.map_or_else(|| "-".to_owned(), |l| hex(&l)), hex(&k.key)),
+        Err(e) => ("-".to_owned(), format!("refused:{}", code(&e.to_string()))),
     };
     let mut pieces: Vec<(u64, String, String)> = Vec::new();
     for m in &info.modules {
@@ -103,11 +106,17 @@ fn record(dir: &Path, out: &mut String) -> String {
     }
     pieces.sort();
     let mut rgn: BTreeMap<String, usize> = BTreeMap::new();
-    for line in image.diagnostics().iter().filter(|l| l.starts_with("RGN")) {
+    let folder_code = |l: &&String| l.starts_with("RGN") || code(l).starts_with("PE028");
+    for line in image.diagnostics().iter().filter(folder_code) {
         *rgn.entry(code(line).to_owned()).or_default() += count(line);
     }
     let total: usize = rgn.values().sum();
-    let _ = writeln!(out, "F\t{name}\t{}\t{key}\t{}\t{total}", info.schema_version, pieces.len());
+    let _ = writeln!(
+        out,
+        "F\t{name}\t{}\t{key_v1}\t{key}\t{}\t{total}",
+        info.schema_version,
+        pieces.len()
+    );
     for (_, _, row) in &pieces {
         let _ = writeln!(out, "P\t{name}\t{row}");
     }
@@ -116,9 +125,10 @@ fn record(dir: &Path, out: &mut String) -> String {
     }
     let rgn_list: Vec<String> = rgn.iter().map(|(c, n)| format!("{c}×{n}")).collect();
     format!(
-        "{name}: v{} key {} pieces {} rgn {total} [{}]",
+        "{name}: v{} key {} (v1 {}) pieces {} diag {total} [{}]",
         info.schema_version,
         key.get(..16).unwrap_or(&key),
+        key_v1.get(..16).unwrap_or(&key_v1),
         pieces.len(),
         rgn_list.join(", ")
     )
@@ -137,7 +147,7 @@ fn record_every_dump_folder() {
     manifests(&root, &mut dirs);
     dirs.sort();
     let mut out = String::from(
-        "# dump_folder_recorded v1: F folder schema key pieces rgn_total | P folder kind base size file mapped name | D folder code count\n",
+        "# dump_folder_recorded v2: F folder schema key_v1 key pieces diag_total | P folder kind base size file mapped name | D folder code count\n",
     );
     for dir in &dirs {
         println!("{}", record(dir, &mut out));

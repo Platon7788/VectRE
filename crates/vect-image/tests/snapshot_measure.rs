@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use vect_image::{Cancel, Image, snapshot_identity, test_input};
+use vect_image::{Cancel, Image, snapshot_keys, test_input};
 
 const OWNER_FOLDER: &str = r"D:\Dll_DUMP\AdenLand\L2.bin_dump_11-10-2026_19_41_25";
 
@@ -49,7 +49,9 @@ fn open_a_real_dump_folder() {
     println!("bytes mapped      {:.1} MiB", mapped as f64 / 1048576.0);
     println!("read at open      {:.1} MiB", mib(read_at_open));
     println!("private at open   +{:.1} MiB", mib(private().saturating_sub(before)));
-    for line in image.diagnostics().iter().filter(|l| l.starts_with("RGN")) {
+    for line in
+        image.diagnostics().iter().filter(|l| l.starts_with("RGN") || l.starts_with("PE028"))
+    {
         println!("diag              {line}");
     }
     // F22: строки модулей по директориям — что rdex отказал читать (страница
@@ -88,15 +90,16 @@ fn open_a_real_dump_folder() {
             .sum::<u64>();
     }
     println!(
-        "scan all          {:.3} s, {:.1} MiB held, {:.1} MiB read",
+        "scan all          {:.3} s, {:.1} MiB held ({:.1} MiB read at open)",
         t.elapsed().as_secs_f64(),
         held as f64 / 1048576.0,
         image.snapshot_bytes_read().unwrap_or(0) as f64 / 1048576.0
     );
     println!("private after     +{:.1} MiB", mib(private().saturating_sub(before)));
     let t = Instant::now();
-    let key = snapshot_identity(&dir).expect("key");
-    println!("key               {:.3} s, {}", t.elapsed().as_secs_f64(), hex(&key));
+    let keys = snapshot_keys(&dir).expect("key");
+    println!("key               {:.3} s, {}", t.elapsed().as_secs_f64(), hex(&keys.key));
+    println!("key before F24    {}", keys.legacy.map_or_else(|| "-".to_owned(), |k| hex(&k)));
 }
 
 fn hex(b: &[u8]) -> String {

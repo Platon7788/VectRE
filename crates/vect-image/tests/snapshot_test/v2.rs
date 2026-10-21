@@ -48,7 +48,6 @@ fn v2_bases_come_from_the_manifest_and_holes_are_unknown_bytes() {
     assert_eq!(info.dumper.as_deref(), Some("vex0r 1.4.0"));
     assert_eq!(info.wow64, Some(true));
     assert!(info.modules.iter().all(|m| m.base_from_manifest));
-    assert!(diag(&image, "RGN0014").is_none(), "manifest and header agree");
     // Дыра v2: второй лист региона не отображён.
     assert!(image.bytes_at(RW, 4).is_some());
     assert_eq!(image.bytes_at(RW + 0x1000, 1), None, "the hole is unknown, not zeros");
@@ -58,19 +57,19 @@ fn v2_bases_come_from_the_manifest_and_holes_are_unknown_bytes() {
     assert_eq!((rw.mapped, rw.holes.as_slice()), (0x2000, &[(0x1000, 0x1000)][..]));
     let reserve = info.regions.iter().find(|r| r.base == 0xA0_0000).unwrap();
     assert_eq!((reserve.file.as_deref(), reserve.mapped), (None, 0));
-    assert!(diag(&image, "RGN0018").is_some(), "a listed region without a file");
-    assert!(diag(&image, "RGN0028").is_some(), "not suspended");
+    assert!(diag(&image, "PE0287").is_some(), "not suspended");
     assert!(image.exports_slice().iter().any(|e| e.name == "Foo" && e.addr == DLL + 0x1000));
 }
 
 #[test]
-fn a_v2_base_that_differs_from_the_header_wins_and_is_reported() {
+fn a_v2_base_that_differs_from_the_header_wins() {
+    // Для модуля с фиксированной базой расхождение манифеста и заголовка —
+    // норма (HANDOFF §1.6, RGN0014 → PE0284 по строке карты): база —
+    // манифеста.
     let moved = 0x2000_0000;
     let dir = v2_folder("v2-moved", moved);
     let image = open(&dir).unwrap();
     assert!(image.modules().iter().any(|m| m.name == "lib.dll" && m.base == moved));
-    let line = diag(&image, "RGN0014").expect("base conflict");
-    assert!(line.contains("lib.dll") && line.contains("0x20000000"), "{line}");
 }
 
 #[test]
