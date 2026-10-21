@@ -5,6 +5,7 @@ use std::path::Path;
 
 use super::Image;
 use crate::seeds::{SeedEntry, SeedKind, merge_seeds};
+use crate::snapshot::MANIFEST_NAME;
 use crate::snapshot::passport::{Passport, collect, of_module_file};
 
 impl Image {
@@ -58,8 +59,34 @@ impl Image {
 
     /// [`with_passport`](Self::with_passport) для PE-файла `path`, если он
     /// — модуль папки дампа с той же базой.
-    pub(super) fn with_module_passport(self, path: &Path) -> Self {
-        let passport = self.modules.first().and_then(|m| of_module_file(path, m.base, m.size));
-        self.with_passport(passport)
+    ///
+    /// F24: лениво — папку открывает rdex (манифест, страница заголовков,
+    /// файлы кусков: на папке AdenLand ~0,17 с), а нужны затравки только
+    /// обходу; переоткрытие с кэшем анализа их не ждёт. При открытии
+    /// запоминается лишь путь и манифест рядом ([`Self::module_passport_manifest`]
+    /// — для ключа кэша); затравки и строка о них — с первым вопросом о
+    /// семенах ([`Self::seed_entries_with`], строка — в
+    /// [`Self::seed_diagnostics_with`]).
+    pub(super) fn with_module_passport(mut self, path: &Path) -> Self {
+        let in_folder = path.parent().is_some_and(|f| f.join(MANIFEST_NAME).is_file());
+        if in_folder && let Some(m) = self.modules.first() {
+            self.seeds.module_file = Some((path.to_path_buf(), m.base, m.size));
+        }
+        self
+    }
+
+    /// Манифест папки дампа рядом с PE-файлом образа, чьи затравки паспорта
+    /// читаются лениво; `None` — файл не из папки дампа. Ключ кэша анализа
+    /// учитывает его байты вместо самих затравок.
+    #[must_use]
+    pub fn module_passport_manifest(&self) -> Option<std::path::PathBuf> {
+        let (path, _, _) = self.seeds.module_file.as_ref()?;
+        Some(path.parent()?.join(MANIFEST_NAME))
+    }
+
+    /// Затравки паспорта PE-файла из папки дампа (ленивое чтение).
+    pub(super) fn module_passport(&self) -> Option<Passport> {
+        let (path, base, size) = self.seeds.module_file.as_ref()?;
+        of_module_file(path, *base, *size)
     }
 }

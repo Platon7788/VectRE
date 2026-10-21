@@ -173,7 +173,14 @@ fn image_digest(db: &Database, img: ImageInput) -> [u8; 32] {
         image.open_seeds(),
     );
     let pdb = img.pdb(db).as_ref().map(|b| digest(&[b])).unwrap_or([0; 32]);
-    digest(&[layout.as_bytes(), &pdb])
+    // F24: затравки паспорта PE-файла из папки дампа читаются лениво (их
+    // нет в `open_seeds`); их вход — папка, её паспорт — манифест рядом:
+    // ключ берёт его байты (килобайты), не открывая папку.
+    let passport = image
+        .module_passport_manifest()
+        .map(|m| std::fs::read(m).map_or([0xFF; 32], |b| digest(&[&b])))
+        .unwrap_or([0; 32]);
+    digest(&[layout.as_bytes(), &pdb, &passport])
 }
 
 /// Версии продуктов одной строкой (часть эпохи).

@@ -27,6 +27,9 @@ pub(super) struct Seeds {
     /// при открытии, по возрастанию адреса. Адрес, который назвала таблица
     /// загрузчика PE, остаётся за ней.
     pub(super) extra: Vec<SeedEntry>,
+    /// PE-файл из папки дампа (путь, база и размер модуля): его затравки
+    /// паспорта читаются с семенами, не при открытии (F24).
+    pub(super) module_file: Option<(std::path::PathBuf, u64, u64)>,
     read: OnceLock<Read>,
 }
 
@@ -71,7 +74,7 @@ impl Image {
         if let Some(r) = self.seeds.read.get() {
             return Ok(r);
         }
-        let read = match (&self.inner, &self.pe_directories) {
+        let mut read = match (&self.inner, &self.pe_directories) {
             (Inner::Pe(pe), Some(dirs)) => {
                 let parsed = dirs.parsed(pe);
                 let loader = seeds::seeds_of_pe(&parsed, dirs, cancel)?;
@@ -83,6 +86,12 @@ impl Image {
             }
             _ => Read { items: self.seeds.extra.clone(), notes: Vec::new() },
         };
+        // Затравки паспорта PE-файла из папки дампа: адрес, который уже
+        // назвала таблица загрузчика PE, остаётся за ней.
+        if let Some(p) = self.module_passport() {
+            read.items = merge_seeds(std::mem::take(&mut read.items), p.seeds);
+            read.notes.push(p.note);
+        }
         // Два потока, спросившие разом, считают одно и то же: остаётся первое.
         Ok(self.seeds.read.get_or_init(|| read))
     }
