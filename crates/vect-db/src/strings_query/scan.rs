@@ -171,12 +171,52 @@ pub(super) fn utf16_at(bytes: &[u8], zero_after: bool, i: usize, be: bool, r: &R
     }
 }
 
+/// Единица с `j` — знак текста вне суррогатов (не ноль): из такой цепочки
+/// чтение с любой её единицы идёт до той же точки обрыва.
+fn plain_text_unit(bytes: &[u8], zero_after: bool, j: usize, be: bool) -> bool {
+    unit16(bytes, zero_after, j, be).is_some_and(|u| {
+        u != 0 && !(0xD800..0xE000).contains(&u) && char::from_u32(u.into()).is_some_and(text_char)
+    })
+}
+
+/// Конец «мёртвого» отрезка одного порядка байт: `utf16_at` с `i` оборвал
+/// текст через `k` байт на не-тексте, и все единицы до обрыва — простые знаки
+/// (без суррогатов). Тогда чтение с любой единицы `[i, i + k)` оборвётся там
+/// же: `Skip` до той же точки, и читать заново не нужно. `None` — обрыв не
+/// такой (терминатор, правдоподобие, голова узкой строки).
+fn dead_end(bytes: &[u8], zero_after: bool, i: usize, k: usize, be: bool) -> Option<usize> {
+    let end = i + k;
+    let broke = !plain_text_unit(bytes, zero_after, end, be)
+        && unit16(bytes, zero_after, end, be) != Some(0);
+    (broke && (i..end).step_by(2).all(|j| plain_text_unit(bytes, zero_after, j, be))).then_some(end)
+}
+
 /// UTF-16LE/BE по чётным адресам. `base` — адрес `bytes[0]`.
+///
+/// Линеен: обрыв одного порядка байт на длинном отрезке «знаков» (код,
+/// таблицы читаются как CJK) запоминается ([`dead_end`]), и с каждой
+/// следующей единицы того же отрезка он не перечитывается — пропуск другого
+/// порядка мог быть короче, и прежде скан шёл по 2 байта, читая отрезок
+/// заново (на секции кода в 848 КиБ — 3,4 с, на папке дампа — часы).
 pub(super) fn scan_utf16(base: u64, bytes: &[u8], zero_after: bool, out: &mut Vec<FoundString>) {
     let mut i = usize::from(!base.is_multiple_of(2));
+    let (mut dead_le, mut dead_be) = (0usize, 0usize);
     while i + 1 < bytes.len() {
-        let le = utf16_at(bytes, zero_after, i, false, &Rules::SCAN);
-        let be = utf16_at(bytes, zero_after, i, true, &Rules::SCAN);
+        let read = |be: bool, dead: &mut usize| {
+            if i < *dead {
+                return Try::Skip(*dead - i);
+            }
+            let r = utf16_at(bytes, zero_after, i, be, &Rules::SCAN);
+            if let Try::Skip(k) = r
+                && k > 2
+                && let Some(end) = dead_end(bytes, zero_after, i, k, be)
+            {
+                *dead = end;
+            }
+            r
+        };
+        let le = read(false, &mut dead_le);
+        let be = read(true, &mut dead_be);
         // Перед BE — ноль (терминатор прошлой строки, выравнивание) или
         // начало отрезка: LE со сдвигом на байт и есть BE по чётному адресу
         // (`N\0o\0t\0e\0` с нечётного — `\0o\0t\0e…` с чётного), но перед ней
