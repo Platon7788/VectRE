@@ -97,7 +97,8 @@ macro_rules! plain {
     };
 }
 
-plain!(Functions, 0, "functions", "funcs", 1, Later, true, Vec<u64>);
+// F24: версия 2 — поздние затравки `hole_prologue` ([`HoleFunctions`]).
+plain!(Functions, 0, "functions", "funcs", 2, Later, true, Vec<u64>);
 plain!(NoReturn, 2, "noreturn_functions", "noret", 1, Later, true, Vec<u64>);
 plain!(StackPurge, 3, "stack_purge", "purge", 1, Now, false, Option<u32>);
 // CS-1: версия 2 — поле `summary` (локальная сводка); CS-2: 3 — зависимости
@@ -118,6 +119,9 @@ plain!(RdexNamesOf, 12, "rdex_names", "rnames", 1, Later, true, RdexNames);
 // F25: версия 3 — то же, 24 -> 25.
 plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 3, Later, true, String);
 plain!(SeedNotes, 14, "seed_diagnostics", "seednote", 1, Later, true, Vec<String>);
+// F24: функции, найденные только с затравок `hole_prologue` (подмножество
+// `functions`; провенанс без пересчёта обхода на тёплом открытии).
+plain!(HoleFunctions, 15, "hole_functions", "holes", 1, Later, true, Vec<u64>);
 
 /// CFG: блоки и вход ([`Cfg::to_parts`]); производные таблицы — заново.
 pub(crate) struct CfgOf;
@@ -180,7 +184,7 @@ impl Product for Decompile {
 }
 
 /// Все продукты — по индексу.
-pub const PRODUCTS: [ProductInfo; 15] = [
+pub const PRODUCTS: [ProductInfo; 16] = [
     info::<Functions>(),
     info::<CfgOf>(),
     info::<NoReturn>(),
@@ -196,6 +200,7 @@ pub const PRODUCTS: [ProductInfo; 15] = [
     info::<RdexNamesOf>(),
     info::<DiscoveryFacts>(),
     info::<SeedNotes>(),
+    info::<HoleFunctions>(),
 ];
 
 const fn info<P: Product>() -> ProductInfo {
@@ -209,6 +214,7 @@ const _: () = {
     assert!(Calls::INDEX == 6 && Sig::INDEX == 7 && Decompile::INDEX == 8);
     assert!(Strings::INDEX == 9 && Fingerprints::INDEX == 10 && RefStrings::INDEX == 11);
     assert!(RdexNamesOf::INDEX == 12 && DiscoveryFacts::INDEX == 13 && SeedNotes::INDEX == 14);
+    assert!(HoleFunctions::INDEX == 15);
 };
 
 /// Предел записей продуктов с LRU (`vect_cas::Limits::keep`).

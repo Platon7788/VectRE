@@ -133,6 +133,7 @@ mod find;
 mod fingerprint_query;
 mod frame_names;
 mod heaps_query;
+mod hole_scan;
 mod iat_query;
 mod iat_slots;
 mod image_query;

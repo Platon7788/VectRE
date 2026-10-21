@@ -146,10 +146,7 @@ type Rebuilt<'a> = (u64, &'a str, bool, Vec<(u64, Arc<[u8]>)>);
 
 /// Модули с приложением дампера, чьи импорты читаются по виду: имя и
 /// куски вида (приложение, `SizeOfImage` дампера).
-fn rebuilt<'a>(
-    passport: &FolderPassport,
-    modules: &[&'a SnapshotModule],
-) -> Vec<Rebuilt<'a>> {
+fn rebuilt<'a>(passport: &FolderPassport, modules: &[&'a SnapshotModule]) -> Vec<Rebuilt<'a>> {
     let mut out = Vec::new();
     for m in modules {
         let Some((rva, bytes)) = m.producer_appendix() else { continue };
