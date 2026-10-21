@@ -29,21 +29,28 @@ impl ForwardTarget {
 }
 
 impl Image {
-    /// Форвардер экспорта `name` модуля дампа с базой `base`, если этот
-    /// экспорт — форвардер; у PE и модуля без читаемой директории — `None`.
+    /// Все форвардеры модуля дампа с базой `base`: имя (и каждый псевдоним)
+    /// → цель, одним чтением директории экспорта. У PE и модуля без
+    /// читаемой директории — пусто.
     #[must_use]
-    pub fn export_forwarder(&self, base: u64, name: &str) -> Option<ForwardTarget> {
-        let Inner::Dump(dump) = &self.inner else { return None };
-        let exports = read_pe_exports_from_memory(dump.memory(), base).ok()?;
-        let e = exports.iter().find(|e| e.names().any(|n| n == name))?;
-        match &e.target {
-            PeExportTarget::ForwardByName { library, name } => {
-                Some(ForwardTarget::Name { library: library.clone(), name: name.clone() })
-            }
-            PeExportTarget::ForwardByOrdinal { library, ordinal } => {
-                Some(ForwardTarget::Ordinal { library: library.clone(), ordinal: *ordinal })
-            }
-            _ => None,
+    pub fn export_forwarders(&self, base: u64) -> Vec<(String, ForwardTarget)> {
+        let Inner::Dump(dump) = &self.inner else { return Vec::new() };
+        let Ok(exports) = read_pe_exports_from_memory(dump.memory(), base) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for e in exports.iter() {
+            let target = match &e.target {
+                PeExportTarget::ForwardByName { library, name } => {
+                    ForwardTarget::Name { library: library.clone(), name: name.clone() }
+                }
+                PeExportTarget::ForwardByOrdinal { library, ordinal } => {
+                    ForwardTarget::Ordinal { library: library.clone(), ordinal: *ordinal }
+                }
+                _ => continue,
+            };
+            out.extend(e.names().map(|n| (n.to_owned(), target.clone())));
         }
+        out
     }
 }

@@ -43,7 +43,8 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], addr: u64, 
         for e in db.take_executed() {
             match name(&e) {
                 "cfg" => reran.cfg.push(entry),
-                "functions" | "function_bounds" => {}
+                // F24: `functions` — пара `discovery_split` и `hole_functions`.
+                "functions" | "discovery_split" | "hole_functions" | "function_bounds" => {}
                 // `cfg` спрашивает `is_noreturn` своих вызываемых: неподвижная
                 // точка над образом пересчитывается на патче (и откатывается
                 // по дате, если набор не изменился).
@@ -64,7 +65,8 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], addr: u64, 
                 // туда же `call_purges` → `functions`/`stack_purge`: таблица
                 // снятий пересчитывается, когда меняется список функций, и
                 // откатывается по дате, если не изменилась.
-                "vir_low" | "vir_ssa_raw" | "call_purges" | "stack_purge" | "functions" => {}
+                "vir_low" | "vir_ssa_raw" | "call_purges" | "stack_purge" | "functions"
+                | "discovery_split" | "hole_functions" => {}
                 other => panic!("{other} re-executed for {entry:#x}"),
             }
         }

@@ -109,7 +109,8 @@ fn a_patch_reexecutes_direct_calls_only_where_cfg_reran_and_the_graph_folds_once
                 // `cfg` спрашивает `is_noreturn` своих вызываемых: неподвижная
                 // точка над образом пересчитывается на патче (и откатывается
                 // по дате, если набор не изменился).
-                "noreturn_functions" | "handler_ranges" | "is_noreturn" | "functions" => {}
+                "noreturn_functions" | "handler_ranges" | "is_noreturn" | "functions"
+                | "discovery_split" | "hole_functions" => {}
                 other => panic!("{other} re-executed for {entry:#x}"),
             }
         }

@@ -123,7 +123,12 @@ pub fn image_map(db: &dyn Db, img: ImageInput) -> ImageMap {
 /// CAS-1: продукт кэша производного анализа (`cache::serve`).
 #[salsa::tracked(returns(ref))]
 pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
-    crate::cache::serve::<Functions>(db, img, 0, || discovery_split(db, img).0.clone())
+    crate::cache::serve::<Functions>(db, img, 0, || {
+        // Пара в кэш сразу: тёплое открытие спросит раскладку по источникам,
+        // и промах `hole_functions` стоил бы обхода целиком.
+        let _ = hole_functions(db, img);
+        discovery_split(db, img).0.clone()
+    })
 }
 
 /// Функции, найденные только с затравок `hole_prologue` (F24): сами

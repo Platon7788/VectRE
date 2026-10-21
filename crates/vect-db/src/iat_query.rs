@@ -197,7 +197,8 @@ fn loaded<'a>(image: &vect_image::Image, ix: &'a IatIndex, slot: u64) -> Loaded<
 /// Имя из таблицы импорта `dll!name` совпадает с экспортом `names`: прямо
 /// (имя или псевдоним) или через форвардеры модуля `dll` в снимке.
 fn agrees(
-    image: &vect_image::Image,
+    db: &dyn Db,
+    img: ImageInput,
     ix: &IatIndex,
     dll: &str,
     name: &str,
@@ -209,7 +210,8 @@ fn agrees(
     let (mut lib, mut name) = (dll.to_owned(), name.to_owned());
     for _ in 0..4 {
         let Some(base) = ix.base_of(&lib) else { return false };
-        match image.export_forwarder(base, &name) {
+        let forwarders = module_forwarders(db, img, crate::ModuleBase::new(db, base));
+        match forwarders.get(&name).cloned() {
             Some(vect_image::ForwardTarget::Name { library, name: to }) => {
                 if names.contains(&to) {
                     return true;
@@ -220,6 +222,23 @@ fn agrees(
         }
     }
     false
+}
+
+/// Форвардеры модуля дампа с базой `base` (имя → цель): директория
+/// экспорта читается раз на модуль. Прежде каждый слот, чьё имя по таблице
+/// разошлось с экспортом, разбирал её заново, до четырёх раз на слот, и на
+/// большой папке дампа (сотни тысяч слотов) счёт уходил в часы.
+#[salsa::tracked(returns(ref))]
+fn module_forwarders<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    base: crate::ModuleBase<'db>,
+) -> BTreeMap<String, vect_image::ForwardTarget> {
+    let mut out = BTreeMap::new();
+    for (name, target) in img.parsed(db).export_forwarders(base.base(db)) {
+        out.entry(name).or_insert(target);
+    }
+    out
 }
 
 /// Имя слота `slot` образа `img` — см. модуль.
@@ -242,7 +261,7 @@ pub fn iat_name(db: &dyn Db, img: ImageInput, slot: u64) -> Result<IatName, IatU
         Loaded::Export { module, names } => {
             let token = format!("{module}!{}", names[0]);
             let source = match table {
-                Some((dll, Some(n), _)) if agrees(image, ix, dll, n, names) => IatSource::Both,
+                Some((dll, Some(n), _)) if agrees(db, img, ix, dll, n, names) => IatSource::Both,
                 Some(_) => match table_token {
                     Some(t) => IatSource::LoaderOverDumper(t),
                     None => IatSource::Loader,
