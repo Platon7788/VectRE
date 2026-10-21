@@ -145,8 +145,12 @@ fn names_parity_test() {
                 }
             }
         }
-        if what.starts_with("nopdb-") {
-            // Без PDB вход назван только картой rdex.
+        // Без PDB вход назван только картой rdex — если overlay теста (каждая
+        // седьмая функция) не переименовал его сам: какая функция седьмая,
+        // зависит от числа найденных (F24 `hole_prologue` их добавляет).
+        let entry = slot.img.parsed(&slot.db).entry_point();
+        let renamed = entry.is_some_and(|e| overlay.contains_key(&rva_of(e, base)));
+        if what.starts_with("nopdb-") && !renamed {
             assert!(rows.iter().any(|r| r.name == "start"), "{what}: no `start` row");
         }
         drop(slot);

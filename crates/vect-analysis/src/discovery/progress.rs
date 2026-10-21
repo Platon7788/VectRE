@@ -48,7 +48,7 @@ impl Default for DiscoveryProgress {
 }
 
 std::thread_local! {
-    /// Прогресс текущего вызова [`discover_functions`] на этом потоке.
+    /// Прогресс текущего вызова [`discover_functions`](super::discover_functions) на этом потоке.
     /// Устанавливается [`install_progress`] перед вызовом и снимается
     /// [`clear_progress`] после. Гарантия «per thread» подходит и для
     /// пула воркеров: у каждого потока — свой Arc.
@@ -56,7 +56,7 @@ std::thread_local! {
         = const { std::cell::RefCell::new(None) };
 }
 
-/// Поставить прогресс на этот поток; следующий [`discover_functions`]
+/// Поставить прогресс на этот поток; следующий [`discover_functions`](super::discover_functions)
 /// начнёт заполнять его счётчики.
 pub fn install_progress(p: std::sync::Arc<DiscoveryProgress>) {
     DISCOVERY_PROGRESS.with(|slot| *slot.borrow_mut() = Some(p));
