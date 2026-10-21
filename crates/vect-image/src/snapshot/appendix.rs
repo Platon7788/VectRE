@@ -139,12 +139,17 @@ fn size_of_image_in(path: &Path) -> Option<(u64, u32)> {
     Some((at as u64, dword(at)?))
 }
 
+/// Модуль, чьи импорты — перестройка дампера: база, имя файла, легло ли
+/// приложение на базу соседа, куски вида (`SizeOfImage` дампера,
+/// приложение).
+type Rebuilt<'a> = (u64, &'a str, bool, Vec<(u64, Arc<[u8]>)>);
+
 /// Модули с приложением дампера, чьи импорты читаются по виду: имя и
 /// куски вида (приложение, `SizeOfImage` дампера).
 fn rebuilt<'a>(
     passport: &FolderPassport,
     modules: &[&'a SnapshotModule],
-) -> Vec<(u64, &'a str, bool, Vec<(u64, Arc<[u8]>)>)> {
+) -> Vec<Rebuilt<'a>> {
     let mut out = Vec::new();
     for m in modules {
         let Some((rva, bytes)) = m.producer_appendix() else { continue };

@@ -211,7 +211,7 @@ fn agrees(
         let Some(base) = ix.base_of(&lib) else { return false };
         match image.export_forwarder(base, &name) {
             Some(vect_image::ForwardTarget::Name { library, name: to }) => {
-                if names.iter().any(|n| *n == to) {
+                if names.contains(&to) {
                     return true;
                 }
                 (lib, name) = (library, to);
