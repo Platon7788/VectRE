@@ -754,8 +754,8 @@ fn meta_from_loader(
     // ходит от текущего RIP до `EndOfStack` / `MaxFrames`. Для дампа
     // с 4-10 нитями это 50-200 мс; ARM64-дампы отсечены выше
     // (`from_loader` возвращает ошибку до `meta_from_loader`).
-    let call_stacks = loader.thread_stacks_all(STACK_FRAMES_CAP);
-    cancel.check()?;
+    // F30 (rdex FACTS 27, R8 повтор): раскрутка отменяется изнутри.
+    let call_stacks = loader.thread_stacks_all_with(STACK_FRAMES_CAP, &cancel.read_options())?;
     let crash_summary = loader.crash_summary();
     // T8: hidden modules идут через `_with_diagnostics`-вариант —
     // дамп без `PEB.Ldr` (частый `MiniDumpNormal`) или без

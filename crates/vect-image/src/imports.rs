@@ -1,8 +1,10 @@
 use rdex::facts::{
     ExportsOf, ImportName, ImportNote, MemoryTrait, ModuleInfo, PeImport, PeImportsRebuildError,
     read_pe_delay_imports_from_memory_typed, read_pe_imports_from_memory_with_notes_typed,
-    rebuild_delay_imports_from_memory_typed, rebuild_imports_from_memory_typed,
+    rebuild_delay_imports_from_memory_with, rebuild_imports_from_memory_with,
 };
+
+use crate::cancel::{Cancel, Cancelled};
 
 use crate::directories::{PeDirectories, Read};
 use crate::minidump::file_name_of;
@@ -95,22 +97,28 @@ pub(crate) struct DumpExports<'a> {
 /// Дескриптор без таблицы имён (`PE0120`: в памяти его IAT уже
 /// перезаписана адресами, имён в ней нет) — P2c: его слоты rdex
 /// восстанавливает по адресу через экспорты модулей дампа
-/// (`rebuild_imports_from_memory_typed` по `ImportNote::iat_range`); слот,
+/// (`rebuild_imports_from_memory_with` по `ImportNote::iat_range`); слот,
 /// адрес которого ничей экспорт, остаётся безымянным. Итог — **одна**
 /// строка на модуль (сколько слотов названо, сколько нет), не по строке на
 /// дескриптор: сторонних модулей в полном дампе десятки. Отложенные
 /// импорты, которые rdex прочитать отказался, — та же сборка по адресу
-/// (`rebuild_delay_imports_from_memory_typed`), и строка отказа говорит,
+/// (`rebuild_delay_imports_from_memory_with`), и строка отказа говорит,
 /// сколько слотов она назвала. С rdex ARCH-AUDIT-3c сборка читает
 /// директорию тем же обходом, и его отказ — её отказ
 /// (`PeImportsRebuildError::DelayDirectory`): строка говорит это одной
 /// фразой, без второй копии отказа (F22).
+///
+/// F30 (rdex FACTS 27): обе сборки по адресу — отменяемые двери `_with`;
+/// отмена — отказ всего открытия (`Err(Cancelled)`), не строка «rebuild
+/// refused».
 pub(crate) fn imports_of_dump_module(
     memory: &dyn MemoryTrait,
     name: &str,
     base: u64,
     dump: &DumpExports<'_>,
-) -> Read<Import> {
+    cancel: &Cancel,
+) -> Result<Read<Import>, Cancelled> {
+    let options = cancel.read_options();
     let importer = file_name_of(name);
     let mut refused = Vec::new();
     let mut out: Vec<Import> = Vec::new();
@@ -125,12 +133,13 @@ pub(crate) fn imports_of_dump_module(
                         descriptors += 1;
                         slots += u64::from(*n);
                         let Some(iat) = note.iat_range() else { continue };
-                        match rebuild_imports_from_memory_typed(
+                        match rebuild_imports_from_memory_with(
                             memory,
                             base,
                             iat,
                             dump.modules,
                             dump.exports_of,
+                            &options,
                         ) {
                             Ok(rebuilt) => {
                                 named += rebuilt.imports.len() as u64;
@@ -141,6 +150,7 @@ pub(crate) fn imports_of_dump_module(
                                         .filter_map(|i| import_of(base, i, false, Some(importer))),
                                 );
                             }
+                            Err(PeImportsRebuildError::Cancelled) => return Err(Cancelled),
                             Err(e) => rebuild_refused.push(e.to_string()),
                         }
                     }
@@ -167,11 +177,12 @@ pub(crate) fn imports_of_dump_module(
         Ok(raw) => out.extend(raw.iter().filter_map(|i| import_of(base, i, true, Some(importer)))),
         Err(e) => {
             let mut line = format!("delay-load import directory of {name} at {base:#x}: {e}");
-            match rebuild_delay_imports_from_memory_typed(
+            match rebuild_delay_imports_from_memory_with(
                 memory,
                 base,
                 dump.modules,
                 dump.exports_of,
+                &options,
             ) {
                 Ok(rebuilt) => {
                     line.push_str(&format!(
@@ -194,11 +205,12 @@ pub(crate) fn imports_of_dump_module(
                 {
                     line.push_str("; not rebuilt by address: the rebuild reads the directory through the same walk");
                 }
+                Err(PeImportsRebuildError::Cancelled) => return Err(Cancelled),
                 Err(e) => line.push_str(&format!("; rebuild refused: {e}")),
             }
             refused.push(line);
         }
     }
     let refused = (!refused.is_empty()).then(|| refused.join("; "));
-    Read { items: out, refused }
+    Ok(Read { items: out, refused })
 }

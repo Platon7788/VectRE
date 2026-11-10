@@ -416,7 +416,8 @@ impl Image {
                 &m.name,
                 m.base,
                 &dump_exports,
-            );
+                cancel,
+            )?;
             imports.extend(read.items);
             diagnostics.extend(read.refused);
         }

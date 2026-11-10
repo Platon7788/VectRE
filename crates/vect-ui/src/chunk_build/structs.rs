@@ -1,6 +1,7 @@
 //! Структуры в данных: слоты указателей, .pdata/RUNTIME_FUNCTION, структуры RTTI, UNWIND_INFO x64.
 
 use egui_listing::Line;
+use rdex::facts::{UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER, UnwindCode};
 use vect_db::LayoutKind;
 
 #[cfg(doc)]
@@ -236,22 +237,37 @@ const REG64: [&str; 16] = [
     "r14", "r15",
 ];
 
-/// Операция `UNWIND_CODE` и сколько слотов она занимает (с собой).
-fn unwind_op(op: u8, info: u8) -> (String, usize) {
-    let reg = REG64[usize::from(info & 15)];
-    match op {
-        0 => (format!("UWOP_PUSH_NONVOL {reg}"), 1),
-        1 => ("UWOP_ALLOC_LARGE".into(), if info == 0 { 2 } else { 3 }),
-        2 => (format!("UWOP_ALLOC_SMALL {}h", u32::from(info) * 8 + 8), 1),
-        3 => ("UWOP_SET_FPREG".into(), 1),
-        4 => (format!("UWOP_SAVE_NONVOL {reg}"), 2),
-        5 => (format!("UWOP_SAVE_NONVOL_FAR {reg}"), 3),
-        6 => ("UWOP_EPILOG".into(), 1),
-        7 => ("UWOP_SPARE_CODE".into(), 2),
-        8 => (format!("UWOP_SAVE_XMM128 xmm{info}"), 2),
-        9 => (format!("UWOP_SAVE_XMM128_FAR xmm{info}"), 3),
-        10 => ("UWOP_PUSH_MACHFRAME".into(), 1),
-        _ => (format!("UWOP_{op}"), 1),
+/// Текст кода раскрутки, разобранного rdex, и сколько слотов он занимает.
+/// Число слотов — раскладка, не смысл: у `ALLOC_LARGE` его говорит `OpInfo`
+/// первого слота (0 — размер/8 в одном слоте, 1 — 32 бита в двух), у
+/// `SAVE_*` — чётность кода операции (`_FAR` — нечётный, три слота).
+fn unwind_code_text(code: &UnwindCode, raw: [u8; 2]) -> (String, usize) {
+    let (op, info) = (raw[1] & 15, raw[1] >> 4);
+    let reg = |r: u8| REG64[usize::from(r & 15)];
+    let far = |near: usize| if op & 1 == 1 { near + 1 } else { near };
+    match *code {
+        UnwindCode::PushNonvol { reg: r, .. } => (format!("UWOP_PUSH_NONVOL {}", reg(r)), 1),
+        UnwindCode::AllocLarge { size, .. } => {
+            (format!("UWOP_ALLOC_LARGE {size:X}h"), if info == 0 { 2 } else { 3 })
+        }
+        UnwindCode::AllocSmall { size, .. } => (format!("UWOP_ALLOC_SMALL {size:X}h"), 1),
+        UnwindCode::SetFpreg { .. } => ("UWOP_SET_FPREG".into(), 1),
+        UnwindCode::SaveNonvol { reg: r, disp, .. } => {
+            let name = if op & 1 == 1 { "UWOP_SAVE_NONVOL_FAR" } else { "UWOP_SAVE_NONVOL" };
+            (format!("{name} {}, [frame+{disp:X}h]", reg(r)), far(2))
+        }
+        UnwindCode::SaveXmm128 { reg: r, disp, .. } => {
+            let name = if op & 1 == 1 { "UWOP_SAVE_XMM128_FAR" } else { "UWOP_SAVE_XMM128" };
+            (format!("{name} xmm{r}, [frame+{disp:X}h]"), far(2))
+        }
+        UnwindCode::PushMachframe { error_code, .. } => {
+            let tail = if error_code { " (error code)" } else { "" };
+            (format!("UWOP_PUSH_MACHFRAME{tail}"), 1)
+        }
+        UnwindCode::Epilog { offset, info, operand } => {
+            let at_end = if info & 1 == 1 { ", at end" } else { "" };
+            (format!("UWOP_EPILOG size {offset:X}h{at_end}, next {operand:X}h"), 2)
+        }
     }
 }
 
@@ -261,9 +277,9 @@ pub(super) fn unwind_len(ctx: &ChunkCtx<'_>, at: u64) -> Option<u64> {
     let hdr = ctx.image.bytes_at(at, 4)?;
     let count = u64::from(hdr[2]);
     let flags = hdr[0] >> 3;
-    let tail = if flags & 4 != 0 {
+    let tail = if flags & UNW_FLAG_CHAININFO != 0 {
         12
-    } else if flags & 3 != 0 {
+    } else if flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) != 0 {
         4
     } else {
         0
@@ -286,14 +302,12 @@ pub(super) fn unwind_item(
         return None;
     }
     let hdr = ctx.image.bytes_at(at, 4)?;
-    let (b0, prolog, count, frame) = (hdr[0], hdr[1], hdr[2], hdr[3]);
-    let (version, flags) = (b0 & 7, b0 >> 3);
-    let mut flag_names = Vec::new();
-    for (bit, name) in [(1, "EHANDLER"), (2, "UHANDLER"), (4, "CHAININFO")] {
-        if flags & bit != 0 {
-            flag_names.push(name);
-        }
-    }
+    let count = hdr[2];
+    let flags = hdr[0] >> 3;
+    // F30 (rdex FACTS 27): смысл полей и кодов — `read_unwind_info_typed`
+    // (через `Image::unwind_info`), свой декодер `UWOP_*` удалён. Отказ
+    // rdex — в строке версии, слоты тогда без расшифровки.
+    let info = ctx.image.unwind_info(module_base(ctx, at), at);
     let comments = data.item_comments(at, None);
     let name = label_at(ctx, at);
     push_item(
@@ -302,12 +316,6 @@ pub(super) fn unwind_item(
         &comments,
         seg,
     );
-    let flag_text = if flag_names.is_empty() { "none".into() } else { flag_names.join("|") };
-    let frame_text = if frame & 15 == 0 {
-        "no frame register".to_owned()
-    } else {
-        format!("frame register {}, offset {}h", REG64[usize::from(frame & 15)], (frame >> 4) * 16)
-    };
     let byte = |i: u64, text: &str| {
         line_build::field_row(
             at + i,
@@ -318,10 +326,42 @@ pub(super) fn unwind_item(
             text,
         )
     };
-    lines.push(byte(0, &format!("version {version}, flags {flag_text}")));
-    lines.push(byte(1, &format!("prolog size {prolog}")));
-    lines.push(byte(2, &format!("{count} unwind code slots")));
-    lines.push(byte(3, &frame_text));
+    match &info {
+        Ok(u) => {
+            let mut flag_names = Vec::new();
+            for (bit, name) in [
+                (UNW_FLAG_EHANDLER, "EHANDLER"),
+                (UNW_FLAG_UHANDLER, "UHANDLER"),
+                (UNW_FLAG_CHAININFO, "CHAININFO"),
+            ] {
+                if u.flags & bit != 0 {
+                    flag_names.push(name);
+                }
+            }
+            let flag_text =
+                if flag_names.is_empty() { "none".into() } else { flag_names.join("|") };
+            let frame_text = match u.frame_register {
+                None => "no frame register".to_owned(),
+                Some((r, off)) => format!(
+                    "frame register {}, offset {}h",
+                    REG64[usize::from(r & 15)],
+                    u32::from(off) * 16
+                ),
+            };
+            lines.push(byte(0, &format!("version {}, flags {flag_text}", u.version)));
+            lines.push(byte(1, &format!("prolog size {}", u.size_of_prolog)));
+            lines.push(byte(2, &format!("{count} unwind code slots")));
+            lines.push(byte(3, &frame_text));
+        }
+        Err(e) => {
+            lines.push(byte(0, &format!("refused: {e}")));
+            lines.push(byte(1, "prolog size"));
+            lines.push(byte(2, &format!("{count} unwind code slots")));
+            lines.push(byte(3, "frame register and offset"));
+        }
+    }
+    let codes = info.as_ref().map(|u| u.codes.as_slice()).unwrap_or(&[]);
+    let mut next_code = codes.iter();
     let mut p = at + 4;
     let slots = u64::from(count) + u64::from(count & 1);
     let codes_end = (p + 2 * slots).min(stop);
@@ -335,10 +375,12 @@ pub(super) fn unwind_item(
         } else if operand_left > 0 {
             operand_left -= 1;
             "operand".to_owned()
-        } else {
-            let (op, n) = unwind_op(b[1] & 15, b[1] >> 4);
+        } else if let Some(code) = next_code.next() {
+            let (op, n) = unwind_code_text(code, [b[0], b[1]]);
             operand_left = n - 1;
-            format!("prolog+{:X}h: {op}", b[0])
+            format!("prolog+{:X}h: {op}", code.offset())
+        } else {
+            "unwind code".to_owned()
         };
         lines.push(line_build::field_row(p, 2, value, seg, &b, &text));
         p += 2;
@@ -347,7 +389,7 @@ pub(super) fn unwind_item(
     if p < codes_end {
         return Some(p);
     }
-    if flags & 4 != 0 {
+    if flags & UNW_FLAG_CHAININFO != 0 {
         if p + 12 <= stop
             && let Some(bytes) = ctx.image.bytes_at(p, 12)
             && let Some(line) = runtime_function(ctx, p, &bytes, seg)
@@ -355,7 +397,7 @@ pub(super) fn unwind_item(
             lines.push(line);
             p += 12;
         }
-    } else if flags & 3 != 0
+    } else if flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) != 0
         && p + 4 <= stop
         && let Some(bytes) = ctx.image.bytes_at(p, 4)
     {

@@ -8,7 +8,8 @@
 use rdex::facts::{
     Diagnostics, ImportNote, LoadNote, MemoryTrait, ParsedImage, PeExceptionError, PeExport,
     PeExportTarget, PeExportsError, PeImage, PeImport, PeImportsError, PeRuntimeFunction,
-    chain_parent, read_pe_delay_imports_with_diagnostics,
+    FrameFactsError, HandlerKind, UnwindInfo, UnwindInfoError, chain_parent, frame_facts,
+    read_pe_delay_imports_with_diagnostics, read_unwind_info_typed,
     read_pe_exception_directory_from_memory_typed, read_pe_exception_directory_typed,
     read_pe_exports_with_notes_typed, read_pe_imports_with_notes_typed,
 };
@@ -179,8 +180,8 @@ pub(crate) fn export_note_lines(notes: &[LoadNote], who: &str) -> Vec<String> {
 /// его за хвостовой вызов новой функции.
 ///
 /// `handler` — у первичной записи есть обработчик исключений
-/// (`UNW_FLAG_EHANDLER`/`UHANDLER`; пока без различения голой проверки
-/// `/GS`, см. `has_handler`): `__try`/`catch` в функции, и управление может
+/// (`UNW_FLAG_EHANDLER`/`UHANDLER`, кроме голой проверки `/GS`, см.
+/// `has_handler`): `__try`/`catch` в функции, и управление может
 /// вернуться в неё из обработчика, мимо дуг CFG. Неясный ответ
 /// (UNWIND_INFO не читается) — `true`:
 /// читатель (`noreturn` в `vect-analysis`) по нему только отказывается от
@@ -279,32 +280,40 @@ fn bounds_from_table(
         .collect()
 }
 
-/// См. [`FunctionBounds::handler`]: у первичной записи поднят
-/// `UNW_FLAG_EHANDLER` или `UNW_FLAG_UHANDLER`.
+impl crate::Image {
+    /// `UNWIND_INFO` x64 по адресу `at` в модуле с базой `module_base`,
+    /// разобранный rdex (`read_unwind_info_typed`, FACTS 27) — один
+    /// декодер слотов `UWOP_*` на всех; отказ — с кодом rdex. Листинг
+    /// (`vect-ui`, структура `UNWIND_INFO`) пишет по нему строки полей.
+    pub fn unwind_info(&self, module_base: u64, at: u64) -> Result<UnwindInfo, UnwindInfoError> {
+        let rva = u32::try_from(at.wrapping_sub(module_base)).unwrap_or(u32::MAX);
+        match &self.inner {
+            crate::pe::Inner::Pe(pe) => read_unwind_info_typed(&pe.as_memory(), module_base, rva),
+            crate::pe::Inner::Dump(d) => read_unwind_info_typed(d.memory(), module_base, rva),
+        }
+    }
+}
+
+/// См. [`FunctionBounds::handler`]: у первичной записи цепочки есть
+/// обработчик, и он не голая проверка куки `/GS`.
 ///
-/// **Временно — байт заголовка здесь.** Читатель UNWIND_INFO
-/// (`read_unwind_info`) и опознание обработчика по форме кода
-/// (`identify_handler_by_code`: голая проверка `/GS` — не `__try`) есть в
-/// rdex, но не в фасаде `rdex::facts`, а ограда `rdex_facade_only` мимо
-/// фасада не пускает. До реэкспорта (просьба R19 в
-/// `docs/handoff/2026-09-23-remu64-requests.md`: оба читателя и
-/// `HandlerKind` в фасад) читается один байт — `Version | Flags << 3`, флаги
-/// в старших пяти битах (формат PE, не эвристика), — и без различения `/GS`:
-/// функция с одной проверкой куки тоже считается «с обработчиком». Ошибка
-/// в эту сторону безопасна — её `noreturn` лишь не выводится. RVA с битом
-/// `RUNTIME_FUNCTION_INDIRECT` и непрочитанный байт — «с обработчиком».
+/// F30 (rdex FACTS 27, R19′): ответ — `rdex::facts::frame_facts`
+/// (`UNWIND_INFO` с распутанным `RUNTIME_FUNCTION_INDIRECT` и цепочкой,
+/// вид обработчика по форме кода, `identify_handler_by_code`). Прежний
+/// байт заголовка и «`/GS` тоже обработчик» удалены. `__GSHandlerCheck`
+/// только проверяет куку и в функцию не возвращает — `false`; вид не
+/// опознан (`kind: None`, напр. thunk импорта `__C_specific_handler`) —
+/// `true`. Пустое `UnwindInfoAddress` (`PE0317`) — обработчика нет; любой
+/// иной отказ — `true`: ошибка в эту сторону безопасна, `noreturn` лишь
+/// не выводится.
 fn has_handler(memory: &dyn MemoryTrait, base: u64, f: &PeRuntimeFunction) -> bool {
-    const INDIRECT: u32 = 1;
-    const EHANDLER_OR_UHANDLER: u8 = 0b11;
-    if f.unwind_info & INDIRECT != 0 {
-        return true;
+    match frame_facts(memory, base, f) {
+        Ok(facts) => facts
+            .handler
+            .is_some_and(|h| !matches!(h.kind, Some(HandlerKind::GsHandlerCheck))),
+        Err(FrameFactsError::NoUnwindInfo { .. }) => false,
+        Err(_) => true,
     }
-    let Some(at) = base.checked_add(u64::from(f.unwind_info)) else { return true };
-    let mut header = [0u8; 1];
-    if memory.read(at, &mut header).is_err() {
-        return true;
-    }
-    (header[0] >> 3) & EHANDLER_OR_UHANDLER != 0
 }
 
 #[cfg(test)]
