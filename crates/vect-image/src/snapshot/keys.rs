@@ -3,7 +3,10 @@
 //! отсортированным списком `(база, размер, SHA-256 файла)` каждого файла,
 //! что держит хоть байт памяти снимка, с префиксом версии.
 //!
-//! **Две версии** (`SnapshotKeyVersion`): `V2` — ключ; `V1` — наш прежний
+//! **Версии** (`SnapshotKeyVersion`): ключ — тот, что выбирает rdex
+//! `key()`: `V3` у папки, где память даёт Memory64 (такие папки rdex
+//! открывает с FACTS 30 — прежде они не открывались, и хранилищ под иным
+//! ключом у них нет), иначе `V2`; `V1` — наш прежний
 //! (182338d7, префикс `vectre dump folder key v1\n`, состав — модули и
 //! регионы, которые отображал наш план), байт в байт на всех 21 папке
 //! корпуса rdex. `V1` нужен ровно для одного: найти хранилище образца или
@@ -26,7 +29,7 @@ use crate::pe::ImageError;
 /// Ключи папки дампа.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotKeys {
-    /// Ключ (`V2`).
+    /// Ключ (`V2`, у папки с Memory64 — `V3`).
     pub key: [u8; 32],
     /// Ключ до F24 (`V1`); `None` — наш прежний план эту папку не открывал
     /// (`KeyRefusal::NoLegacyKey`), записей под ним быть не может.
@@ -40,13 +43,20 @@ fn key_error(e: KeyRefusal) -> ImageError {
     }
 }
 
-/// Ключ версии `version` снимка `snap`.
+/// Ключ снимка `snap`: `None` — нынешний (rdex `key()` выбирает версию
+/// сам: V3 у папки с Memory64, иначе V2 — FACTS 30), `Some(v)` — версии
+/// `v` (V1 — только для переноса хранилищ).
 fn key_of(
     snap: &ProcessSnapshot,
-    version: SnapshotKeyVersion,
+    version: Option<SnapshotKeyVersion>,
     cancel: &Cancel,
 ) -> Result<Option<[u8; 32]>, KeyRefusal> {
-    Ok(snap.key_with(version, &cancel.read_options())?.map(|k| k.digest))
+    let options = cancel.read_options();
+    let key = match version {
+        None => snap.key(&options)?,
+        Some(v) => snap.key_with(v, &options)?,
+    };
+    Ok(key.map(|k| k.digest))
 }
 
 /// Оба ключа папки дампа по пути (папка, её манифест — [`snapshot_folder`]).
@@ -64,10 +74,10 @@ pub fn snapshot_keys(path: &Path) -> Result<SnapshotKeys, ImageError> {
     })?;
     let cancel = Cancel::none();
     let (snap, _) = load(&folder, &cancel)?;
-    let key = key_of(&snap, SnapshotKeyVersion::V2, &cancel)
+    let key = key_of(&snap, None, &cancel)
         .map_err(key_error)?
         .ok_or_else(|| ImageError::NotASnapshot(format!("{}: no key", folder.display())))?;
-    let legacy = match key_of(&snap, SnapshotKeyVersion::V1, &cancel) {
+    let legacy = match key_of(&snap, Some(SnapshotKeyVersion::V1), &cancel) {
         Ok(k) => k,
         Err(KeyRefusal::NoLegacyKey { .. }) => None,
         Err(e) => return Err(key_error(e)),
