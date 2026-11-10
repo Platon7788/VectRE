@@ -271,6 +271,8 @@ pub(crate) struct AgentSide {
     pub(crate) changes: Arc<vect_mcp::changes::ChangeRing>,
     /// MCP-1: полоса агента — предложения, следование, мигание строк.
     pub(crate) lane: lane::AgentLane,
+    /// MCP-1: тосты полосы (очередь `egui-toast`).
+    pub(crate) lane_toasts: lane_toasts::LaneToasts,
     /// MCP-1: кто поставил имя/комментарий/seed: `(образ, вид, ключ)` →
     /// происхождение (см. `provenance`).
     pub(crate) owners: HashMap<(u64, vect_project::ItemKind, u64), String>,
@@ -311,6 +313,7 @@ impl AgentSide {
             journal,
             changes: Arc::default(),
             lane: lane::AgentLane::default(),
+            lane_toasts: lane_toasts::LaneToasts::default(),
             owners: HashMap::new(),
             owners_since_read: HashMap::new(),
             undos: HashMap::new(),
@@ -618,6 +621,7 @@ impl App {
 mod conflicts;
 mod discovery;
 mod lane;
+mod lane_toasts;
 mod lane_ui;
 mod opens;
 mod provenance;

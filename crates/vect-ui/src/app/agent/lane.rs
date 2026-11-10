@@ -23,8 +23,9 @@ use egui::Color32;
 
 /// Тост одного агента — не чаще этого.
 pub(crate) const TOAST_EVERY: Duration = Duration::from_secs(5);
-/// Тост живёт столько.
-pub(crate) const TOAST_FOR: Duration = Duration::from_secs(8);
+/// Тост живёт столько секунд видимости (срок ведёт `egui-toast`, пауза
+/// под курсором).
+pub(crate) const TOAST_SECS: f32 = 8.0;
 /// Изменённая агентом строка мигает столько.
 pub(crate) const FLASH: Duration = Duration::from_millis(1500);
 /// Последних изменений на вкладку помнится не больше (подсказки строк).
@@ -40,11 +41,14 @@ pub(crate) struct Suggestion {
     pub(crate) label: String,
 }
 
-/// Тост предложения с кнопками.
+/// Тост предложения с кнопками (рисует и снимает по сроку `egui-toast`,
+/// [`super::lane_toasts`]).
 #[derive(Debug, Clone)]
 pub(crate) struct AgentToast {
     pub(crate) suggestion: Suggestion,
-    pub(crate) until: Instant,
+    /// Номер показа: новый — срок тоста заново; правка тоста на экране
+    /// (предложение сменилось между показами) номер не меняет.
+    pub(crate) serial: u64,
 }
 
 /// Изменение агента в строке.
@@ -67,6 +71,8 @@ pub(crate) struct AgentLane {
     pub(crate) suggestions: Vec<Suggestion>,
     pub(crate) toasts: Vec<AgentToast>,
     last_toast: HashMap<String, Instant>,
+    /// Последний выданный [`AgentToast::serial`].
+    toast_serial: u64,
     /// Последние изменения агентов: вкладка → адрес → изменение.
     pub(crate) recent: HashMap<u64, BTreeMap<u64, RecentChange>>,
     /// Версия подсказок; мигание и предложения её не меняют.
@@ -124,7 +130,8 @@ impl AgentLane {
         if due {
             self.last_toast.insert(s.origin.clone(), now);
             self.toasts.retain(|t| t.suggestion.origin != s.origin);
-            self.toasts.push(AgentToast { suggestion: s.clone(), until: now + TOAST_FOR });
+            self.toast_serial = self.toast_serial.checked_add(1).expect("toast serial exhausted");
+            self.toasts.push(AgentToast { suggestion: s.clone(), serial: self.toast_serial });
         } else if let Some(t) = self.toasts.iter_mut().find(|t| t.suggestion.origin == s.origin) {
             // Тост этого агента ещё на экране — он показывает новое.
             t.suggestion = s.clone();
@@ -137,6 +144,12 @@ impl AgentLane {
         self.suggestions.retain(|s| !(s.origin == origin && s.image_id == image_id));
         self.toasts
             .retain(|t| !(t.suggestion.origin == origin && t.suggestion.image_id == image_id));
+    }
+
+    /// Тост показа `serial` агента `origin` ушёл с экрана (срок, кнопка):
+    /// предложение остаётся (метка, бейдж), тоста нет.
+    pub(crate) fn toast_gone(&mut self, origin: &str, serial: u64) {
+        self.toasts.retain(|t| !(t.suggestion.origin == origin && t.serial == serial));
     }
 
     /// Изменение агента в строке `addr` вкладки; `visible` — строка сейчас
@@ -246,11 +259,10 @@ impl AgentLane {
             .collect()
     }
 
-    /// Тосты, чей срок вышел, — прочь; есть живые — кадр нужен снова.
-    pub(crate) fn expire(&mut self, now: Instant) -> bool {
-        self.toasts.retain(|t| t.until > now);
-        !self.toasts.is_empty()
-            || self.recent.values().any(|m| m.values().any(|c| now.duration_since(c.at) < FLASH))
+    /// Мигает ли ещё хоть одна строка — кадр нужен снова.
+    #[must_use]
+    pub(crate) fn flashing_any(&self, now: Instant) -> bool {
+        self.recent.values().any(|m| m.values().any(|c| now.duration_since(c.at) < FLASH))
     }
 }
 
@@ -295,6 +307,12 @@ mod tests {
         assert_eq!(lane.toasts.iter().filter(|t| t.suggestion.origin == "agent:a").count(), 1);
         lane.drop_suggestion("agent:a", 1);
         assert_eq!(lane.badge(1), 1);
+        let b = lane.toasts.iter().find(|t| t.suggestion.origin == "agent:b").unwrap().serial;
+        lane.toast_gone("agent:b", b + 1);
+        assert_eq!(lane.toasts.len(), 2, "a stale serial leaves the newer toast");
+        lane.toast_gone("agent:b", b);
+        assert_eq!(lane.toasts.len(), 1, "b's toast left the screen");
+        assert_eq!(lane.badge(1), 1, "the suggestion stays");
     }
 
     #[test]

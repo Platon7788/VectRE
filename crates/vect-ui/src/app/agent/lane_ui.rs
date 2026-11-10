@@ -1,20 +1,24 @@
 //! Полоса агента на экране (MCP-1, `lane`): тосты предложений с кнопками
-//! «Перейти / Следовать / Скрыть», панель агентов (статус-строка →
+//! «Перейти / Следовать / Скрыть» и просьб закрыть вкладку (очередь
+//! `egui-toast`, [`super::lane_toasts`]), панель агентов (статус-строка →
 //! «Агенты»: следовать, отменить всё агента), отметки листинга.
 
 use std::time::Instant;
 
 use egui::{Align2, CornerRadius, Frame, Margin, RichText, Stroke};
+use egui_toast::ToastKind;
 use vect_project::origin::{agent, label};
 use vect_theme::Tokens;
 
 use super::App;
 use super::lane::{change_hint, color_of};
+use super::lane_toasts::{LaneKey, Wanted};
 use crate::i18n::Key;
 use crate::listing_source::LaneMarks;
 
-/// Действие пользователя в тосте или панели.
-enum LaneAction {
+/// Действие пользователя в тосте или панели (данные кнопки тоста).
+#[derive(Debug, Clone)]
+pub(crate) enum LaneAction {
     Go(String, u64),
     Follow(String, u64),
     Dismiss(String, u64),
@@ -57,13 +61,21 @@ impl App {
 
     /// Тосты предложений и панель агентов (после тостов каркаса).
     pub(in crate::app) fn show_agent_lane(&mut self, ctx: &egui::Context, tokens: &Tokens) {
-        let now = Instant::now();
-        if self.agent.lane.expire(now) {
+        if self.agent.lane.flashing_any(Instant::now()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         let mut actions = Vec::new();
-        self.agent_toasts(ctx, tokens, &mut actions);
-        self.close_request_toasts(ctx, tokens, &mut actions);
+        let wanted = self.lane_toasts_wanted();
+        let locale = self.locale();
+        let toasts = &mut self.agent.lane_toasts;
+        toasts.sync(&wanted);
+        let ev = toasts.show(ctx, locale);
+        for (key, serial) in ev.gone {
+            if let LaneKey::Suggest(origin) = key {
+                self.agent.lane.toast_gone(&origin, serial);
+            }
+        }
+        actions.extend(ev.action);
         if self.agent.lane.panel_open {
             self.agents_panel(ctx, tokens, &mut actions);
         }
@@ -80,100 +92,62 @@ impl App {
         }
     }
 
-    fn agent_toasts(&self, ctx: &egui::Context, tokens: &Tokens, out: &mut Vec<LaneAction>) {
-        let toasts = &self.agent.lane.toasts;
-        if toasts.is_empty() {
-            return;
-        }
+    /// Тосты полосы на этот кадр: предложения агентов и (MCP-2) просьбы
+    /// закрыть вкладку — до решения человека, без срока.
+    fn lane_toasts_wanted(&self) -> Vec<Wanted> {
         let loc = self.locale();
-        egui::Area::new(egui::Id::unique("vect_agent_toasts"))
-            .anchor(Align2::RIGHT_TOP, egui::vec2(-16.0, 64.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui.set_max_width(420.0);
-                for t in toasts {
-                    let s = &t.suggestion;
-                    let color = color_of(&s.origin);
-                    Frame::new()
-                        .fill(tokens.surface.to_color32())
-                        .stroke(Stroke::new(1.0, color))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            let text = loc
-                                .t(Key::AgentSuggests)
-                                .replace("{agent}", label(&s.origin))
-                                .replace("{label}", &s.label);
-                            ui.label(RichText::new(text).size(12.5).color(tokens.ink.to_color32()));
-                            ui.horizontal(|ui| {
-                                if ui.button(loc.t(Key::AgentGo)).clicked() {
-                                    out.push(LaneAction::Go(s.origin.clone(), s.image_id));
-                                }
-                                if ui.button(loc.t(Key::AgentFollow)).clicked() {
-                                    out.push(LaneAction::Follow(s.origin.clone(), s.image_id));
-                                }
-                                if ui.small_button(loc.t(Key::AgentDismiss)).clicked() {
-                                    out.push(LaneAction::Dismiss(s.origin.clone(), s.image_id));
-                                }
-                            });
-                        });
-                    ui.add_space(6.0);
+        let mut out: Vec<Wanted> = self
+            .agent
+            .lane
+            .toasts
+            .iter()
+            .map(|t| {
+                let s = &t.suggestion;
+                let (o, id) = (s.origin.clone(), s.image_id);
+                Wanted {
+                    key: LaneKey::Suggest(o.clone()),
+                    serial: t.serial,
+                    kind: ToastKind::Info,
+                    text: loc
+                        .t(Key::AgentSuggests)
+                        .replace("{agent}", label(&s.origin))
+                        .replace("{label}", &s.label),
+                    actions: vec![
+                        (loc.t(Key::AgentGo).to_owned(), LaneAction::Go(o.clone(), id)),
+                        (loc.t(Key::AgentFollow).to_owned(), LaneAction::Follow(o.clone(), id)),
+                        (loc.t(Key::AgentDismiss).to_owned(), LaneAction::Dismiss(o, id)),
+                    ],
+                    sticky: false,
                 }
-            });
-    }
-
-    /// MCP-2: просьбы агентов закрыть вкладку — тосты до решения человека
-    /// (не модальные: кнопки «Закрыть» / «Нет»).
-    fn close_request_toasts(
-        &self,
-        ctx: &egui::Context,
-        tokens: &Tokens,
-        out: &mut Vec<LaneAction>,
-    ) {
-        let pending: Vec<&vect_mcp::CloseRequest> = self
+            })
+            .collect();
+        let pending = self
             .agent
             .mcp2
             .close_requests
             .iter()
-            .filter(|r| r.state == vect_mcp::CloseState::Pending)
-            .collect();
-        if pending.is_empty() {
-            return;
-        }
-        let loc = self.locale();
-        egui::Area::new(egui::Id::unique("vect_agent_close_requests"))
-            .anchor(Align2::RIGHT_TOP, egui::vec2(-16.0, 200.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui.set_max_width(420.0);
-                for r in pending {
-                    let image = r.path.file_name().map_or_else(
-                        || r.path.display().to_string(),
-                        |n| n.to_string_lossy().into_owned(),
-                    );
-                    Frame::new()
-                        .fill(tokens.surface.to_color32())
-                        .stroke(Stroke::new(1.0, color_of(&r.origin)))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            let text = loc
-                                .t(Key::AgentAsksClose)
-                                .replace("{agent}", label(&r.origin))
-                                .replace("{image}", &image);
-                            ui.label(RichText::new(text).size(12.5).color(tokens.ink.to_color32()));
-                            ui.horizontal(|ui| {
-                                if ui.button(loc.t(Key::AgentCloseYes)).clicked() {
-                                    out.push(LaneAction::Close(r.ticket, true));
-                                }
-                                if ui.button(loc.t(Key::AgentCloseNo)).clicked() {
-                                    out.push(LaneAction::Close(r.ticket, false));
-                                }
-                            });
-                        });
-                    ui.add_space(6.0);
-                }
-            });
+            .filter(|r| r.state == vect_mcp::CloseState::Pending);
+        out.extend(pending.map(|r| {
+            let image = r
+                .path
+                .file_name()
+                .map_or_else(|| r.path.display().to_string(), |n| n.to_string_lossy().into_owned());
+            Wanted {
+                key: LaneKey::Close(r.ticket),
+                serial: 0,
+                kind: ToastKind::Warning,
+                text: loc
+                    .t(Key::AgentAsksClose)
+                    .replace("{agent}", label(&r.origin))
+                    .replace("{image}", &image),
+                actions: vec![
+                    (loc.t(Key::AgentCloseYes).to_owned(), LaneAction::Close(r.ticket, true)),
+                    (loc.t(Key::AgentCloseNo).to_owned(), LaneAction::Close(r.ticket, false)),
+                ],
+                sticky: true,
+            }
+        }));
+        out
     }
 
     /// MCP-2: строки «Конфликтов» — элементы, которые за сеанс правили ≥ 2
