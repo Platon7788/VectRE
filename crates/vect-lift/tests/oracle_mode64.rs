@@ -1561,14 +1561,14 @@ fn single_string_ops_step_by_df() {
 }
 
 #[test]
-fn cld_and_std_write_df_and_the_string_ops_read_it() {
-    // DF задаётся и сравнивается оракулом; `cld`/`std` — единственные в
-    // стадии, кто его пишет. Третий и четвёртый случаи ставят флаг той же
-    // сборкой, что и строковая: шаг обязан взяться из только что
-    // записанного DF, а не из начального состояния.
+fn flag_writers_and_the_string_ops_reading_df() {
+    // DF/CF — от оракула; строковые читают DF, записанный той же сборкой.
     let mut o = Oracle::new(64);
     o.check(|a| a.cld()).expect("cld");
     o.check(|a| a.std()).expect("std");
+    o.check(|a| a.clc()).expect("clc");
+    o.check(|a| a.stc()).expect("stc");
+    o.check(|a| a.cmc()).expect("cmc: CF из случайного начального");
     o.check(|a| {
         a.std()?;
         a.lea(rdi, qword_ptr(rsp + 0x100))?;

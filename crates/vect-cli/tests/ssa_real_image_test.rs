@@ -225,9 +225,6 @@ fn the_image_is_what_a_real_function_reads_not_invented_bytes() {
 use vect_db::render_ssa;
 
 const WINTRUST64: &str = r"C:\Windows\System32\wintrust.dll";
-/// Точка входа внутри цикла — случай R4 стадии A3, до B0 (задача 4)
-/// единственный структурный отказ построителя в корпусе.
-const ENTRY_IN_A_LOOP: u64 = 0x1800022f5;
 
 #[test]
 fn a_function_whose_entry_sits_inside_a_loop_builds_through_a_synthetic_front_door() {
@@ -239,18 +236,25 @@ fn a_function_whose_entry_sits_inside_a_loop_builds_through_a_synthetic_front_do
     let image = Image::open(&file).expect("valid PE");
     let dis = Disassembler::new(image.bits()).expect("32 or 64");
     let lifter = X86Lifter::new(image.bits());
-    let limit =
-        image.function_bounds_slice().iter().find(|b| b.start == ENTRY_IN_A_LOOP).map(|b| b.end);
-    assert!(limit.is_some(), "{ENTRY_IN_A_LOOP:#x} — функция wintrust64 по .pdata");
-
-    let cfg = recover_cfg(&image, &dis, ENTRY_IN_A_LOOP, limit);
+    // Точка входа внутри цикла — случай R4 стадии A3, до B0 (задача 4)
+    // единственный структурный отказ построителя в корпусе: первая функция
+    // `.pdata`, на вход которой ведёт ребро и которую лифтер поднимает
+    // целиком. Адрес не зашит — обновление Windows переставляет функции
+    // (2026-11-08 прежний `0x1800022f5` стал другой функцией).
+    let (entry_in_a_loop, cfg, lifted) = image
+        .function_bounds_slice()
+        .iter()
+        .find_map(|b| {
+            let cfg = recover_cfg(&image, &dis, b.start, Some(b.end));
+            let entry = cfg.entry()?;
+            if !cfg.blocks().any(|(_, x)| x.succs.contains(&entry)) {
+                return None;
+            }
+            let lifted = lift_function(&image, &dis, &cfg, &lifter);
+            lifted.is_complete().then_some((b.start, cfg, lifted))
+        })
+        .expect("wintrust64 has a function whose entry sits inside a loop");
     let entry = cfg.entry().expect("вход есть");
-    assert!(
-        cfg.blocks().any(|(_, b)| b.succs.contains(&entry)),
-        "на вход {ENTRY_IN_A_LOOP:#x} ведёт ребро — иначе тест проверяет не то"
-    );
-    let lifted = lift_function(&image, &dis, &cfg, &lifter);
-    assert!(lifted.is_complete());
     let mut ssa = build_ssa(&lifted, &cfg, &lifter.layout()).expect("строится, а не отказывает");
     ssa.validate().expect("valid SSA");
     assert!(ssa.synthetic_entry);
@@ -258,7 +262,7 @@ fn a_function_whose_entry_sits_inside_a_loop_builds_through_a_synthetic_front_do
 
     let raw = render_ssa(&lifted, &ssa);
     let line = format!(
-        "; block {}: synthetic entry -> block {} @ {ENTRY_IN_A_LOOP:#x}",
+        "; block {}: synthetic entry -> block {} @ {entry_in_a_loop:#x}",
         ssa.entry.index(),
         entry.index()
     );

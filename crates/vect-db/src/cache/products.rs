@@ -99,16 +99,19 @@ macro_rules! plain {
 
 // F24: версия 2 — поздние затравки `hole_prologue` ([`HoleFunctions`]).
 plain!(Functions, 0, "functions", "funcs", 2, Later, true, Vec<u64>);
-plain!(NoReturn, 2, "noreturn_functions", "noret", 1, Later, true, Vec<u64>);
-plain!(StackPurge, 3, "stack_purge", "purge", 1, Now, false, Option<u32>);
+// F30: голая проверка `/GS` больше не обработчик (rdex `frame_facts`) —
+// `noreturn` выводится и у таких функций, и CFG/сводки за ним меняются;
+// лифтер поднимает `clc`/`stc`/`cmc`.
+plain!(NoReturn, 2, "noreturn_functions", "noret", 2, Later, true, Vec<u64>);
+plain!(StackPurge, 3, "stack_purge", "purge", 2, Now, false, Option<u32>);
 // CS-1: версия 2 — поле `summary` (локальная сводка); CS-2: 3 — зависимости
-// регистров и транзитивные входы сводки (`deps`, `passes`).
-plain!(Local, 5, "local_facts", "local", 3, Now, false, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 1, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 1, Later, false, Partial<Signature>);
+// регистров и транзитивные входы сводки (`deps`, `passes`); F30: 4.
+plain!(Local, 5, "local_facts", "local", 4, Now, false, LocalFacts);
+plain!(Calls, 6, "call_facts", "calls", 2, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 2, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы.
 plain!(Strings, 9, "all_strings", "strings", 2, Later, true, Vec<FoundString>);
-plain!(Fingerprints, 10, "fingerprints", "fprints", 1, Later, true, Vec<FunctionFingerprint>);
+plain!(Fingerprints, 10, "fingerprints", "fprints", 2, Later, true, Vec<FunctionFingerprint>);
 plain!(RefStrings, 11, "referenced_strings", "refstr", 1, Later, true, Vec<FoundString>);
 // CAS-1b: что открытие больше не считает само — карта функций rdex (имена),
 // штамп индекса функций и отказы читателей семян стоят секунды rdex на
@@ -116,8 +119,8 @@ plain!(RefStrings, 11, "referenced_strings", "refstr", 1, Later, true, Vec<Found
 plain!(RdexNamesOf, 12, "rdex_names", "rnames", 1, Later, true, RdexNames);
 // F24: версия 2 — штамп пишет `FACTS_VERSION` (23 -> 24): ответ меняется с
 // каждой версией фактов по построению (индекс функций пересчитается раз).
-// F25: версия 3 — то же, 24 -> 25.
-plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 3, Later, true, String);
+// F25: версия 3 — то же, 24 -> 25. F30: 4 — 25 -> 30.
+plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 4, Later, true, String);
 plain!(SeedNotes, 14, "seed_diagnostics", "seednote", 1, Later, true, Vec<String>);
 // F24: функции, найденные только с затравок `hole_prologue` (подмножество
 // `functions`; провенанс без пересчёта обхода на тёплом открытии).
@@ -129,7 +132,8 @@ impl Product for CfgOf {
     const INDEX: usize = 1;
     const NAME: &'static str = "cfg";
     const TAG: Tag = tag("cfg");
-    const VERSION: u32 = 1;
+    // F30: 2 — блоки кончаются у вызовов новых `noreturn` (см. `NoReturn`).
+    const VERSION: u32 = 2;
     const CHECK: Check = Check::Now;
     type Value = Cfg;
     fn encode(v: &Cfg) -> Option<Vec<u8>> {

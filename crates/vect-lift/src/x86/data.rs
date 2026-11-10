@@ -286,6 +286,20 @@ impl super::X86Lifter {
                 e.unary(OpCode::Copy, DF, Varnode::constant(1, 1));
                 Ok(())
             }
+            // CF целиком: `clc`/`stc` пишут константу, `cmc` — отрицание.
+            // Прочие флаги не трогают.
+            Mnemonic::Clc => {
+                e.unary(OpCode::Copy, CF, Varnode::constant(0, 1));
+                Ok(())
+            }
+            Mnemonic::Stc => {
+                e.unary(OpCode::Copy, CF, Varnode::constant(1, 1));
+                Ok(())
+            }
+            Mnemonic::Cmc => {
+                e.unary(OpCode::BoolNot, CF, CF);
+                Ok(())
+            }
             other => Err(LiftError::Unsupported(format!("{other:?}"))),
         }
     }

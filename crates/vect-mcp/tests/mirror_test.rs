@@ -405,8 +405,25 @@ async fn a_lifter_refusal_in_ssa_mirrors_the_cli_on_the_trap_corpus() {
     assert!(!refused.is_empty(), "{path}: no lifter refusal left to mirror — pick another binary");
 }
 
-/// Прежний единственный отказ построителя в корпусе — wintrust64
-/// `0x1800022f5`, точка входа внутри цикла (R4 стадии A3), — с B0 (задача 4)
+/// Функции wintrust64 по `.pdata`, на вход которых ведёт ребро своего CFG —
+/// точка входа внутри цикла (R4 стадии A3). Адрес не зашит: обновление
+/// Windows переставляет функции (2026-11-08 прежний `0x1800022f5` стал
+/// другой функцией), а случай в образе остаётся.
+fn entries_in_a_loop(path: &str) -> Vec<u64> {
+    let (db, img) = vect_db::open_path(std::path::Path::new(path)).expect("wintrust opens");
+    let starts: Vec<u64> =
+        img.parsed(&db).function_bounds_slice().iter().map(|b| b.start).collect();
+    starts
+        .into_iter()
+        .filter(|&start| {
+            let cfg = vect_db::queries::cfg(&db, img, vect_db::queries::Function::new(&db, start));
+            cfg.entry().is_some_and(|e| cfg.blocks().any(|(_, b)| b.succs.contains(&e)))
+        })
+        .collect()
+}
+
+/// Прежний единственный отказ построителя в корпусе — функция wintrust64
+/// с точкой входа внутри цикла (R4 стадии A3), — с B0 (задача 4)
 /// строится через синтетический входной блок, и `ssa` отвечает тем же
 /// текстом, что `vectre ssa`: одна строка про синтетический вход перед
 /// блоками. В структуре синтетический блок — блок без операций, `start =
@@ -418,15 +435,25 @@ async fn a_former_builder_refusal_now_mirrors_the_cli_as_ssa() {
         vect_image::test_input::missing(format_args!("{path}: not present on this host"));
         return;
     }
-    let addr = 0x1800022f5u64;
     let live = start().await;
     let image = open(&live, path).await;
+    // Первая такая функция, которую лифтер поднимает целиком.
+    let mut addr = None;
+    for a in entries_in_a_loop(path) {
+        let got = call(&live, "ssa", serde_json::json!({ "image": image, "addr": a })).await;
+        if got.is_error != Some(true) {
+            addr = Some(a);
+            break;
+        }
+    }
+    let addr = addr.unwrap_or_else(|| panic!("{path}: no function with its entry inside a loop"));
+    let at = hex(addr);
     for raw in [false, true] {
         let got =
             call(&live, "ssa", serde_json::json!({ "image": image, "addr": addr, "raw": raw }))
                 .await;
         assert_ne!(got.is_error, Some(true), "{path} {addr:#x}: {}", text(&got));
-        let mut args = vec!["ssa", path, "0x1800022f5"];
+        let mut args = vec!["ssa", path, at.as_str()];
         if raw {
             args.push("--raw");
         }
@@ -441,7 +468,7 @@ async fn a_former_builder_refusal_now_mirrors_the_cli_as_ssa() {
         // Настоящий вход — не нулевой блок: у функции есть блоки ниже точки
         // входа, и нумерация идёт по адресам.
         assert!(
-            line.contains("synthetic entry -> block ") && line.ends_with("@ 0x1800022f5"),
+            line.contains("synthetic entry -> block ") && line.ends_with(&format!("@ {at}")),
             "{line}"
         );
         let s = got.structured_content.unwrap();

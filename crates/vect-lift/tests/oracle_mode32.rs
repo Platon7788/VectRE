@@ -610,10 +610,13 @@ fn single_string_ops_step_by_df_in_32_bit_mode() {
 }
 
 #[test]
-fn cld_and_std_agree_in_32_bit_mode() {
+fn flag_writers_agree_in_32_bit_mode() {
     let mut o = Oracle::new(32);
     o.check(|a| a.cld()).expect("cld");
     o.check(|a| a.std()).expect("std");
+    o.check(|a| a.clc()).expect("clc");
+    o.check(|a| a.stc()).expect("stc");
+    o.check(|a| a.cmc()).expect("cmc");
     o.check(|a| {
         a.std()?;
         a.lea(edi, dword_ptr(esp + 0x100))?;

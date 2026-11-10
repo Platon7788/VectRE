@@ -243,7 +243,10 @@ impl Lifter for X86Lifter {
             | Mnemonic::Xadd
             | Mnemonic::Bswap
             | Mnemonic::Cld
-            | Mnemonic::Std => self.lift_data(insn, out),
+            | Mnemonic::Std
+            | Mnemonic::Clc
+            | Mnemonic::Stc
+            | Mnemonic::Cmc => self.lift_data(insn, out),
             Mnemonic::Pushf | Mnemonic::Pushfd | Mnemonic::Pushfq => self.lift_pushf(insn, out),
             Mnemonic::Popf | Mnemonic::Popfd | Mnemonic::Popfq => self.lift_popf(insn, out),
             Mnemonic::Lahf | Mnemonic::Sahf => self.lift_flag_byte(insn, out),

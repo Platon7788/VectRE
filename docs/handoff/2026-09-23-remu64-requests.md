@@ -1380,3 +1380,46 @@ rdex/remu64 (факты о байтах и эмулятор); **разметка
 подсказки — вместе с R16. У нас до этого — временные меры, которые уйдут
 после R31 + R41: подсветка секций навигатора по именам (`.vmp*`, `.aaz*`,
 `UPX*`) и заглушка протектора в CRASH-CLM.
+
+## После FACTS 26–30 — F30, 2026-11-10 (черновик, отправляет координатор)
+
+**Перенято** (ветка `stage-f30`, пин `FACTS_VERSION == 30`):
+R40 (`resource_facts_from` — место `VS_VERSIONINFO` в пробе файла),
+R19′ (`frame_facts` — признак обработчика у границ `.pdata`; голая `/GS`
+больше не «обработчик»), разбор `UNWIND_INFO` (`read_unwind_info_typed` —
+строки листинга), R20 (`mapped_sections` — таблицы секций модулей дампа и
+папки), повтор R8 (`rebuild_*_from_memory_with`,
+`thread_stacks_all_with`), ключ снимка через `key()` (V3 у Memory64),
+R42 (сдвиг `PRODUCER_DIGEST` — эпоха кэша сменилась сама). Свои разборы,
+которые двери заменили, удалены в той же пачке. R21 (зонд функции) и
+`crt_helpers` (R22) — отдельными пачками F30b/F30c.
+
+**Просьбы** (по сверке остатков ручного разбора в VectRE):
+
+1. **R31 — дописать.** Паспорт образа по ограниченному чтению
+   (`ByteSource`): `PointerToRawData` у `MappedSection` (или дверь
+   RVA → смещение в файле), слоты директорий у `PeInspect`, разобранные
+   строки `StringFileInfo` (`FileVersion`, `ProductVersion`,
+   `CompanyName`, `FileDescription`, `OriginalFilename`). Снимет наш разбор
+   заголовков в окне открытия (`vect-ui/src/sample_probe.rs`) и поиск
+   ключей UTF-16 в блоке версии, а также чтение `SizeOfImage` в
+   `vect-image/src/snapshot/appendix.rs`.
+2. **Раскладка полей объектов RTTI.** На `RttiObject` — поля: смещение,
+   ширина, род (u32 / RVA / указатель / имя). Листинг
+   (`chunk_build/structs.rs`) и ссылки RVA (`layout_query.rs`) держат
+   раскладку MSVC (COL 20/24, CHD, BCD, BCA, TD) у себя.
+3. **Место вызова → `SlotRef`.** Разбор `call [reg+N]` и формы CFG
+   (`mov reg,[reg+N]` перед диспетчером guard) по адресу; у нас —
+   `vect-db/src/class_query.rs` (`virtual_slot`).
+4. **Невозвратность.** Таблица невозвратных импортов/экспортов (у нас
+   `NORETURN_IMPORTS` в `vect-analysis/src/noreturn.rs`) и `CrtHelperKind`
+   для `_SEH_prolog4` / `_EH_prolog*` (R22b).
+5. **Реэкспорт в фасад** `Anomaly`, `RichHeader`, `ClrHeader`,
+   `SecurityFeatures`, `TlsDirectory` — ответы методов `PeInspect` /
+   `PeImage` нельзя разобрать через `rdex::facts`.
+6. **`.pdata` с адресом записи и длина `UNWIND_INFO`.** RVA самой записи
+   `RUNTIME_FUNCTION` и полная длина `UNWIND_INFO` (заголовок, слоты,
+   хвост) — листинг и раскладка перестанут искать `.pdata` по имени
+   секции и считать 12·i.
+7. **x86-поиск (FACTS 30).** Ждём набор 3 по clang-cl `/INCREMENTAL`;
+   до него — как в HANDOFF «FACTS 30 status».

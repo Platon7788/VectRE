@@ -6,12 +6,12 @@
 //! не было бы (handoff §2).
 
 use rdex::facts::{
-    Diagnostics, ImportNote, LoadNote, MemoryTrait, ParsedImage, PeExceptionError, PeExport,
-    PeExportTarget, PeExportsError, PeImage, PeImport, PeImportsError, PeRuntimeFunction,
-    FrameFactsError, HandlerKind, UnwindInfo, UnwindInfoError, chain_parent, frame_facts,
-    read_pe_delay_imports_with_diagnostics, read_unwind_info_typed,
-    read_pe_exception_directory_from_memory_typed, read_pe_exception_directory_typed,
-    read_pe_exports_with_notes_typed, read_pe_imports_with_notes_typed,
+    Diagnostics, FrameFactsError, HandlerKind, ImportNote, LoadNote, MemoryTrait, ParsedImage,
+    PeExceptionError, PeExport, PeExportTarget, PeExportsError, PeImage, PeImport, PeImportsError,
+    PeRuntimeFunction, UnwindInfo, UnwindInfoError, chain_parent, frame_facts,
+    read_pe_delay_imports_with_diagnostics, read_pe_exception_directory_from_memory_typed,
+    read_pe_exception_directory_typed, read_pe_exports_with_notes_typed,
+    read_pe_imports_with_notes_typed, read_unwind_info_typed,
 };
 
 /// Экспортированный символ: имя (или `ord_N`, если в Name Pointer Table
@@ -308,9 +308,9 @@ impl crate::Image {
 /// не выводится.
 fn has_handler(memory: &dyn MemoryTrait, base: u64, f: &PeRuntimeFunction) -> bool {
     match frame_facts(memory, base, f) {
-        Ok(facts) => facts
-            .handler
-            .is_some_and(|h| !matches!(h.kind, Some(HandlerKind::GsHandlerCheck))),
+        Ok(facts) => {
+            facts.handler.is_some_and(|h| !matches!(h.kind, Some(HandlerKind::GsHandlerCheck)))
+        }
         Err(FrameFactsError::NoUnwindInfo { .. }) => false,
         Err(_) => true,
     }
