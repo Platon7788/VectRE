@@ -16,7 +16,6 @@ use super::actions::{
     add_files_dialog, forget_projects, free_items, move_items, new_project, open_dialog, refresh,
     remove_selected, spawn_files, start_rename,
 };
-use super::confirm_dialog::icon_btn;
 use super::model::{Op, Src, same_path};
 use super::rows::TreeWhat;
 use super::{
@@ -24,6 +23,14 @@ use super::{
     registry,
 };
 use crate::i18n::{Key, Locale};
+
+/// Кнопка-значок панели хаба: `egui_icons::icon_button` (цвет — роль
+/// значка из темы, `IconRole`), недоступная — серая, подсказка в обоих
+/// состояниях.
+fn icon_action(ui: &mut Ui, icon: egui_icons::Icon, tip: &str, enabled: bool) -> egui::Response {
+    let resp = ui.add_enabled_ui(enabled, |ui| egui_icons::icon_button(ui, icon)).inner;
+    if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }
+}
 
 pub(super) fn tree_columns(locale: Locale) -> Vec<ColumnDef> {
     vec![
@@ -85,10 +92,7 @@ pub(super) fn projects_header(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let sel = tree_targets(state);
             let on = !busy;
-            let accent = tokens.accent.to_color32();
-            let muted = tokens.ink_dim.to_color32();
-            let danger = tokens.danger.to_color32();
-            if icon_btn(ui, ICON_REFRESH, muted, locale.t(Key::HubRefresh), on).clicked() {
+            if icon_action(ui, ICON_REFRESH, locale.t(Key::HubRefresh), on).clicked() {
                 refresh(state);
             }
             // MP-1: закрыть выбранный в дереве открытый проект; MP-2: без
@@ -107,25 +111,22 @@ pub(super) fn projects_header(
                     .replace("{name}", &model::project_label(p)),
                 None => locale.t(Key::HubCloseWorkspace).to_owned(),
             };
-            if icon_btn(ui, ICON_CLOSE, muted, &close_tip, on && closing.is_some()).clicked()
+            if icon_action(ui, ICON_CLOSE, &close_tip, on && closing.is_some()).clicked()
                 && let Some(path) = closing
             {
                 *req = HubRequest::CloseWorkspaceProject(path);
             }
             let forget_tip = locale.t(Key::HubForgetProject);
             let can_forget = on && sel.forgettable(&env.settings.resolved_projects_dir());
-            if icon_btn(ui, ICON_PLAYLIST_REMOVE, muted, forget_tip, can_forget).clicked() {
+            if icon_action(ui, ICON_PLAYLIST_REMOVE, forget_tip, can_forget).clicked() {
                 forget_projects(state, current, locale, env);
             }
-            if icon_btn(ui, ICON_DELETE, danger, locale.t(Key::HubRemoveTip), on && sel.any)
-                .clicked()
-            {
+            if icon_action(ui, ICON_DELETE, locale.t(Key::HubRemoveTip), on && sel.any).clicked() {
                 remove_selected(state, current, locale, Pane::Tree);
             }
-            if icon_btn(
+            if icon_action(
                 ui,
                 ICON_EDIT,
-                muted,
                 locale.t(Key::HubRenameTip),
                 on && sel.single_project.is_some(),
             )
@@ -144,18 +145,15 @@ pub(super) fn projects_header(
                 }
                 None => locale.t(Key::HubAddToProjectTip).to_owned(),
             };
-            if icon_btn(ui, ICON_NOTE_ADD, accent, &add_tip, on && target.is_some()).clicked()
+            if icon_action(ui, ICON_NOTE_ADD, &add_tip, on && target.is_some()).clicked()
                 && let Some(to) = target
             {
                 add_files_dialog(ui.ctx(), state, to);
             }
-            if icon_btn(ui, ICON_FOLDER_OPEN, accent, locale.t(Key::HubOpenExisting), on).clicked()
-            {
+            if icon_action(ui, ICON_FOLDER_OPEN, locale.t(Key::HubOpenExisting), on).clicked() {
                 open_dialog(ui.ctx(), env.settings);
             }
-            if icon_btn(ui, ICON_CREATE_NEW_FOLDER, accent, locale.t(Key::HubNewProject), on)
-                .clicked()
-            {
+            if icon_action(ui, ICON_CREATE_NEW_FOLDER, locale.t(Key::HubNewProject), on).clicked() {
                 new_project(state, env, current, locale);
             }
         });
@@ -181,11 +179,7 @@ pub(super) fn free_header(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let on = !busy;
             let has_sel = state.free_state.selection_len() > 0;
-            let accent = tokens.accent.to_color32();
-            let danger = tokens.danger.to_color32();
-            if icon_btn(ui, ICON_DELETE, danger, locale.t(Key::HubForgetFree), on && has_sel)
-                .clicked()
-            {
+            if icon_action(ui, ICON_DELETE, locale.t(Key::HubForgetFree), on && has_sel).clicked() {
                 remove_selected(state, current, locale, Pane::Free);
             }
             let target = tree_targets(state)
@@ -195,14 +189,14 @@ pub(super) fn free_header(
                 Some(t) => locale.t(Key::HubAttachTo).replace("{name}", &model::project_label(t)),
                 None => locale.t(Key::HubAttachNoTarget).to_owned(),
             };
-            if icon_btn(ui, ICON_DRIVE_FILE_MOVE, accent, &tip, on && has_sel && target.is_some())
+            if icon_action(ui, ICON_DRIVE_FILE_MOVE, &tip, on && has_sel && target.is_some())
                 .clicked()
                 && let Some(to) = target
             {
                 let items = free_items(state);
                 move_items(state, current, locale, items, &Target::Project(to));
             }
-            if icon_btn(ui, ICON_LIBRARY_ADD, accent, locale.t(Key::HubAddFree), on).clicked() {
+            if icon_action(ui, ICON_LIBRARY_ADD, locale.t(Key::HubAddFree), on).clicked() {
                 spawn_files(ui.ctx(), DLG_ADD_FREE, &state.samples_dir);
             }
         });
@@ -277,15 +271,7 @@ pub(super) fn pending_button(
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 for (seq, op) in state.plan.ops() {
                     ui.horizontal(|ui| {
-                        if icon_btn(
-                            ui,
-                            ICON_UNDO,
-                            tokens.ink_dim.to_color32(),
-                            locale.t(Key::HubUndo),
-                            true,
-                        )
-                        .clicked()
-                        {
+                        if icon_action(ui, ICON_UNDO, locale.t(Key::HubUndo), true).clicked() {
                             undo = Some(*seq);
                         }
                         let tone = if op.is_destructive() {

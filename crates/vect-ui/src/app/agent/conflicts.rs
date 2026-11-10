@@ -1,8 +1,9 @@
 //! MCP-2 → UI-4 (UIB-6): «Конфликты» в панели агентов — элементы, которые
 //! за сеанс правили ≥ 2 происхождения, — таблицей `egui-vtable`: все строки
 //! (виртуально, прокрутка внутри), сортировка, фильтр со счётом «N из M»,
-//! копирование крейта с пределом, «Перейти» — кнопкой в строке, двойным
-//! кликом или Enter. До UI-4 — первые 50 строк метками без пометки, что их
+//! копирование крейта с пределом, «Перейти» — ссылкой-действием в строке
+//! (`CellKind::ActionLink`, недоступна, пока образ закрыт), двойным кликом
+//! или Enter. До UI-4 — первые 50 строк метками без пометки, что их
 //! больше.
 
 use std::cmp::Ordering;
@@ -33,6 +34,8 @@ pub(crate) struct ConflictRow {
     pub last: String,
     /// Происхождения по порядку первой правки.
     pub who: String,
+    /// Вкладка образа открыта: «Перейти» доступна.
+    pub open: bool,
 }
 
 /// Состояние таблицы (живёт в полосе агента).
@@ -79,7 +82,11 @@ impl TableRowCtx<Cx> for ConflictRow {
     }
 
     fn cell_kind(&self, _cx: &Cx, col: usize) -> CellKind {
-        if col == COL_GO { CellKind::Button } else { CellKind::Text }
+        if col == COL_GO { CellKind::ActionLink } else { CellKind::Text }
+    }
+
+    fn cell_enabled(&self, _cx: &Cx, col: usize) -> bool {
+        col != COL_GO || self.open
     }
 
     fn cell_style(&self, _cx: &Cx, col: usize) -> Option<CellStyle> {
@@ -177,7 +184,7 @@ pub(crate) fn table(
         .map(|(r, _)| r)
         .or(events.double_clicked)
         .or(events.activated)?;
-    view.rows.get(go).map(|r| (r.image_id, r.addr))
+    view.rows.get(go).filter(|r| r.open).map(|r| (r.image_id, r.addr))
 }
 
 #[cfg(test)]
@@ -192,6 +199,7 @@ mod tests {
             what: Key::ConflictName,
             last: format!("name_{i}"),
             who: "you, agent:claude".into(),
+            open: i.is_multiple_of(2),
         }
     }
 
@@ -209,5 +217,7 @@ mod tests {
         v.table.set_filter("name_11");
         let n = v.table.filtered_len_with(&v.rows, &cx, v.version, &columns(Locale::En));
         assert_eq!(n, 11, "name_11 and name_110..=119");
+        assert!(v.rows[0].cell_enabled(&cx, COL_GO) && !v.rows[1].cell_enabled(&cx, COL_GO));
+        assert!(v.rows[1].cell_enabled(&cx, COL_ADDR), "only Go waits for the image");
     }
 }

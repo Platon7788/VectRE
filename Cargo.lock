@@ -1501,6 +1501,7 @@ dependencies = [
  "egui-docking",
  "egui-graph",
  "egui-hex",
+ "egui-icons",
  "egui-listing",
  "egui-modal",
  "egui-nav",

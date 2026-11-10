@@ -177,6 +177,8 @@ pub struct App {
     /// забирает хост (`take_profiler_toggle`).
     profiler_toggle: bool,
     settings_tab: settings::SettingsTab,
+    /// Лента вкладок Настроек (`egui-tabs`, сегменты).
+    settings_tabs: settings::view::SettingsTabs,
     project_open: bool,
     project_modal: ProjectModalState,
     console_open: bool,
@@ -503,6 +505,7 @@ impl App {
             settings_open: false,
             profiler_toggle: false,
             settings_tab: settings::SettingsTab::Program,
+            settings_tabs: settings::view::SettingsTabs::default(),
             project_open: false,
             project_modal: ProjectModalState::for_app(),
             console_open: false,

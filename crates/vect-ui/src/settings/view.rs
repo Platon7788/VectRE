@@ -14,6 +14,9 @@ mod listing;
 mod memory;
 pub(crate) mod places;
 mod style;
+mod tabs;
+
+pub(crate) use tabs::SettingsTabs;
 
 pub(crate) use connect::ConnectState;
 
@@ -80,6 +83,7 @@ pub(crate) fn show(
     tokens: &Tokens,
     settings: &mut Settings,
     tab: &mut SettingsTab,
+    strip: &mut SettingsTabs,
     mcp: &mut McpPanel,
 ) -> bool {
     let loc = settings.application.language;
@@ -87,19 +91,7 @@ pub(crate) fn show(
     Frame::NONE.inner_margin(Margin { left: PAGE_X, right: PAGE_X, top: 12, bottom: 0 }).show(
         ui,
         |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (which, key) in [
-                    (SettingsTab::Program, Key::SettingsTabProgram),
-                    (SettingsTab::Projects, Key::SettingsTabProjects),
-                    (SettingsTab::Mcp, Key::SettingsMcp),
-                ] {
-                    let text = RichText::new(loc.t(key)).size(13.0);
-                    if ui.selectable_label(*tab == which, text).clicked() {
-                        *tab = which;
-                    }
-                }
-            });
+            strip.show(ui, loc, tab);
             ui.add_space(4.0);
             ui.separator();
         },
@@ -595,7 +587,8 @@ mod tests {
                 ctx.run_ui(egui::RawInput::default(), |ui| {
                     let tokens = vect_theme::NXT_DARK;
                     let mut tab = tab;
-                    let _ = show(ui, &tokens, &mut settings, &mut tab, &mut panel);
+                    let mut strip = SettingsTabs::default();
+                    let _ = show(ui, &tokens, &mut settings, &mut tab, &mut strip, &mut panel);
                 })
                 .drop_without_applying_deltas();
                 assert!(!panel.restart);

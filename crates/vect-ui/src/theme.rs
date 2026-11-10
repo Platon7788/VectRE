@@ -122,7 +122,8 @@ pub fn startup_tokens() -> Tokens {
 /// Та же палитра — объект не пересобирается.
 pub fn install(ctx: &egui::Context, tokens: &Tokens) {
     vect_theme::apply(ctx, tokens);
-    publish(tokens);
+    // Цвета ролей значков (`egui_icons::IconRole`) — мост kit из палитры.
+    publish(tokens).widgets.icons.install(ctx);
 }
 
 /// Опубликовать тему `tokens`: та же, что текущая, — ничего не строится;

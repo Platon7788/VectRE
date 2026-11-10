@@ -4,8 +4,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use egui::{FontId, Rect, RichText, TextEdit, Ui, Vec2};
-use egui_icons::icons::ICON_SEARCH;
+use egui::{Rect, Ui, Vec2};
 use egui_vtable::{DropPositions, Selection, TableConfig, virtual_table_with};
 use egui_vtree::{TreeConfig, virtual_tree_with};
 use vect_theme::Tokens;
@@ -47,26 +46,36 @@ pub(crate) fn show(
     prepare(&ctx, env, state, current, locale, &mut req);
 
     // Фильтр и отложенные изменения.
+    // Общее поле фильтра (лупа, счёт «N из M» обоих списков, очистка, Esc).
+    let (shown, total) = {
+        let rules = dnd::Rules::new(state.drag.as_ref(), &state.view, locale);
+        let tree = state.tree.matched_len_with(&state.arena, &rules);
+        let free_cols = super::panes::free_columns(locale);
+        let free = state.free_state.filtered_len_with(
+            &state.free_rows,
+            &rules,
+            state.rows_version,
+            &free_cols,
+        );
+        (tree + free, state.arena.len() + state.free_rows.len())
+    };
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            RichText::new(ICON_SEARCH.codepoint)
-                .font(FontId::new(15.0, egui_icons::Icon::family()))
-                .color(tokens.muted.to_color32()),
-        );
-        let w = (ui.available_width() - 180.0).max(160.0);
-        let edit = ui.add(
-            TextEdit::singleline(&mut state.filter)
-                .desired_width(w)
-                .hint_text(locale.t(Key::HubFilterHint)),
-        );
-        if edit.changed() {
-            let f = state.filter.clone();
-            state.tree.set_filter(&f);
-            state.free_state.set_filter(&f);
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             pending_button(ui, tokens, locale, state, current);
+            let before = state.filter.clone();
+            crate::vtable::filter_bar_counted(
+                ui,
+                locale,
+                locale.t(Key::HubFilterHint),
+                &mut state.filter,
+                shown,
+                total,
+            );
+            if state.filter != before {
+                let f = state.filter.clone();
+                state.tree.set_filter(&f);
+                state.free_state.set_filter(&f);
+            }
         });
     });
     ui.add_space(6.0);

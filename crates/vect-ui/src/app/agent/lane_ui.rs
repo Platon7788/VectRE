@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use egui::{Align2, CornerRadius, Frame, Margin, RichText, Stroke};
+use egui::RichText;
 use egui_toast::ToastKind;
 use vect_project::origin::{agent, label};
 use vect_theme::Tokens;
@@ -15,6 +15,13 @@ use super::lane::{change_hint, color_of};
 use super::lane_toasts::{LaneKey, Wanted};
 use crate::i18n::Key;
 use crate::listing_source::LaneMarks;
+use crate::windows::{WindowSpec, tool_window};
+
+/// Окно «Агенты»: у правого нижнего угла при первом показе; таблица
+/// «Конфликтов» (шесть колонок) — во всю ширину, окно растягивается.
+const AGENTS_WINDOW: WindowSpec =
+    WindowSpec::sized([760.0, 360.0], [640.0, 320.0], [360.0, 160.0], [1600.0, 1100.0])
+        .escape_closes();
 
 /// Действие пользователя в тосте или панели (данные кнопки тоста).
 #[derive(Debug, Clone)]
@@ -163,6 +170,7 @@ impl App {
                     .iter()
                     .find(|i| i.image_id == image_id)
                     .map_or_else(String::new, |i| i.name.clone()),
+                open: self.tab_open(image_id),
                 addr: t.addr,
                 what: match kind {
                     vect_project::ItemKind::Name => Key::ConflictName,
@@ -175,6 +183,8 @@ impl App {
             .collect()
     }
 
+    /// Панель агентов — инструментальное окно (`egui-window`: место и размер
+    /// помнятся, крестик, Esc).
     fn agents_panel(&mut self, ctx: &egui::Context, tokens: &Tokens, out: &mut Vec<LaneAction>) {
         let loc = self.locale();
         let rows = self.conflict_rows();
@@ -183,74 +193,56 @@ impl App {
         lane.conflicts.set(rows);
         let agents = lane.agents_seen.of(journal.revision(), || journal.snapshot().1).to_vec();
         let projects = self.view.project_paths();
-        egui::Area::new(egui::Id::unique("vect_agents_panel"))
-            .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -34.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                Frame::new()
-                    .fill(tokens.surface.to_color32())
-                    .stroke(Stroke::new(1.0, tokens.hair.to_color32()))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        // Таблица «Конфликтов» — шесть колонок: панель шире.
-                        let wide = !lane.conflicts.is_empty();
-                        ui.set_max_width(if wide { 640.0 } else { 380.0 });
-                        if wide {
-                            ui.set_min_width(640.0);
-                        }
-                        ui.label(RichText::new(loc.t(Key::AgentsPanelTitle)).strong());
-                        ui.label(
-                            RichText::new(loc.t(Key::AgentsPanelHint))
-                                .size(11.0)
-                                .color(tokens.muted.to_color32()),
-                        );
-                        ui.add_space(4.0);
-                        if agents.is_empty() {
-                            ui.label(
-                                RichText::new(loc.t(Key::AgentsPanelNone))
-                                    .color(tokens.ink_dim.to_color32()),
-                            );
-                        }
-                        if !lane.conflicts.is_empty() {
-                            ui.label(RichText::new(loc.t(Key::ConflictsTitle)).strong());
-                            ui.label(
-                                RichText::new(loc.t(Key::ConflictsHint))
-                                    .size(11.0)
-                                    .color(tokens.muted.to_color32()),
-                            );
-                            if let Some((image_id, addr)) =
-                                super::conflicts::table(ui, &mut lane.conflicts, loc)
-                            {
-                                out.push(LaneAction::Goto(image_id, addr));
-                            }
-                            ui.add_space(6.0);
-                        }
-                        for a in &agents {
-                            let origin = agent(&a.label);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("\u{25CF}").color(color_of(&origin)));
-                                let mut follow = lane.follows(&origin);
-                                if ui.checkbox(&mut follow, a.label.as_str()).changed() {
-                                    out.push(LaneAction::SetFollow(origin.clone(), follow));
-                                }
-                                let calls = loc
-                                    .t(Key::AgentsPanelCalls)
-                                    .replace("{n}", &a.calls.to_string())
-                                    .replace("{ago}", &crate::console_mcp::sessions::ago(a.last));
-                                ui.label(
-                                    RichText::new(calls).size(11.0).color(crate::theme::muted()),
-                                );
-                                if let Some(project) =
-                                    crate::console_mcp::sessions::undo_all_button(
-                                        ui, &projects, loc,
-                                    )
-                                {
-                                    out.push(LaneAction::Undo(origin.clone(), project));
-                                }
-                            });
-                        }
-                    });
-            });
+        let mut open = true;
+        tool_window(
+            crate::app::window_layout::AGENTS,
+            loc.t(Key::AgentsPanelTitle),
+            egui_icons::icons::ICON_SMART_TOY,
+            &mut open,
+            AGENTS_WINDOW,
+            loc,
+        )
+        .show(ctx, |ui| {
+            let muted = tokens.muted.to_color32();
+            ui.label(RichText::new(loc.t(Key::AgentsPanelHint)).size(11.0).color(muted));
+            ui.add_space(4.0);
+            if agents.is_empty() {
+                let none = RichText::new(loc.t(Key::AgentsPanelNone));
+                ui.label(none.color(tokens.ink_dim.to_color32()));
+            }
+            if !lane.conflicts.is_empty() {
+                ui.label(RichText::new(loc.t(Key::ConflictsTitle)).strong());
+                ui.label(RichText::new(loc.t(Key::ConflictsHint)).size(11.0).color(muted));
+                if let Some((image_id, addr)) =
+                    super::conflicts::table(ui, &mut lane.conflicts, loc)
+                {
+                    out.push(LaneAction::Goto(image_id, addr));
+                }
+                ui.add_space(6.0);
+            }
+            for a in &agents {
+                let origin = agent(&a.label);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("\u{25CF}").color(color_of(&origin)));
+                    let mut follow = lane.follows(&origin);
+                    if ui.checkbox(&mut follow, a.label.as_str()).changed() {
+                        out.push(LaneAction::SetFollow(origin.clone(), follow));
+                    }
+                    let calls = loc
+                        .t(Key::AgentsPanelCalls)
+                        .replace("{n}", &a.calls.to_string())
+                        .replace("{ago}", &crate::console_mcp::sessions::ago(a.last));
+                    ui.label(RichText::new(calls).size(11.0).color(crate::theme::muted()));
+                    if let Some(project) =
+                        crate::console_mcp::sessions::undo_all_button(ui, &projects, loc)
+                    {
+                        out.push(LaneAction::Undo(origin.clone(), project));
+                    }
+                });
+            }
+        });
+        if !open {
+            lane.panel_open = false;
+        }
     }
 }

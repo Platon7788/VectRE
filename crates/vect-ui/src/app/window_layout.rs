@@ -39,6 +39,7 @@ pub(crate) const XREFS: &str = "vect_xrefs_v1";
 pub(crate) const RENAME: &str = "vect_rename_v1";
 pub(crate) const RECOVERY: &str = "vect_listing_recovery_v1";
 pub(crate) const PROFILER: &str = "vect_profiler";
+pub(crate) const AGENTS: &str = "vect_agents_v1";
 
 /// Окна уровня программы: (ключ в `[windows]`, id окна).
 pub(crate) const PERSISTED: &[(&str, &str)] = &[
@@ -56,6 +57,7 @@ pub(crate) const PERSISTED: &[(&str, &str)] = &[
     ("rename", RENAME),
     ("listing_recovery", RECOVERY),
     ("profiler", PROFILER),
+    ("agents", AGENTS),
 ];
 
 /// Поставить запомненную геометрию окнам (до их первого показа).

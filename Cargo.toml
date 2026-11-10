@@ -72,7 +72,7 @@ egui-graph = { path = "../egui-custom-mods/egui-graph", features = ["listing"] }
 # тянуть паки, которых у нас нет в переключателе, но оставляем `canvas`
 # (тайлинговый фон) и `widgets` (мосты в `hex`/`listing`/`graph`/`vtable`/
 # `tabs`). Реестр `by_id/default_pack/for_theme` работает и с одним паком.
-egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "hex", "listing", "vtable", "graph", "tabs", "modal", "window", "prof", "toast", "dock", "nav"] }
+egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "hex", "listing", "vtable", "graph", "tabs", "modal", "window", "prof", "toast", "dock", "nav", "icons"] }
 egui-theme-night-rider = { path = "../egui-custom-mods/Theme/NightRider" }
 egui-theme = { path = "../egui-custom-mods/Theme/egui-theme" }
 # Headless-стенд тестов виджетов (кадры с синтетическим вводом, разбор

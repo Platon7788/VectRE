@@ -103,6 +103,7 @@ impl App {
                 tokens,
                 &mut self.settings,
                 &mut self.settings_tab,
+                &mut self.settings_tabs,
                 &mut mcp,
             );
         });

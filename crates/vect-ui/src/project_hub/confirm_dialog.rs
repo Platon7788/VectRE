@@ -1,7 +1,6 @@
 //! Модалка подтверждения хаба: применить разрушительный план или отбросить его.
 
-use egui::{Align2, FontId, RichText, Sense, Ui, Vec2};
-use egui_icons::Icon;
+use egui::RichText;
 
 use super::model::{Op, SampleMeta};
 use super::{Confirm, ConfirmOutcome, ProjectModalState, model};
@@ -137,30 +136,4 @@ pub(super) fn deleted_knowledge_line(
                 .to_owned(),
         ),
     }
-}
-
-pub(super) fn icon_btn(
-    ui: &mut Ui,
-    icon: Icon,
-    color: egui::Color32,
-    tip: &str,
-    enabled: bool,
-) -> egui::Response {
-    let size = Vec2::splat(24.0);
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(size, sense);
-    let hover = enabled && resp.hovered();
-    let painter = ui.painter_at(rect);
-    if hover {
-        painter.rect_filled(rect.shrink(1.0), 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
-    }
-    let tint = if enabled { color } else { color.gamma_multiply(0.35) };
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        icon.codepoint,
-        FontId::new(16.0, Icon::family()),
-        tint,
-    );
-    if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }
 }
