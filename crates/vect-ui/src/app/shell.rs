@@ -135,6 +135,8 @@ impl App {
         if let Some(action) = picked {
             self.run_menu_action(action, &ui.ctx().clone());
         }
+        // Ctrl+K — палитра команд: после меню (его сочетания разобраны).
+        self.palette(&ui.ctx().clone());
 
         // Bottom bar before the left rail, otherwise the rail eats the
         // strip the status bar owns (same order as E-NxT MainShell).

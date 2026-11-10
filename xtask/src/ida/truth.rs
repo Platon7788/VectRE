@@ -92,6 +92,16 @@ impl FuncTruth {
                 }
             }
             starts.extend(publics.iter().map(|f| f.addr));
+            // Заглушка импорта — публичный символ без процедуры (линкер её
+            // не описывает длиной), но тело её известно по байтам: одна
+            // `jmp [ячейка IAT]` (6 байт). Без этого «код или нет» судил
+            // бы код заглушки ложью, хотя её начало правда знает.
+            let iat: BTreeSet<u64> = image.imports_slice().iter().map(|i| i.iat_addr).collect();
+            for f in &publics {
+                if let Some(end) = import_thunk_end(image, &iat, f.addr) {
+                    extents.push((f.addr, end));
+                }
+            }
             for f in procs.iter().chain(&publics) {
                 let v = names.entry(f.addr).or_default();
                 if !v.contains(&f.name) {
@@ -138,4 +148,22 @@ impl FuncTruth {
         let i = self.extents.partition_point(|&(s, _)| s < start);
         self.extents.get(i).filter(|&&(s, _)| s == start).map(|&(_, e)| e)
     }
+}
+
+/// Конец заглушки импорта с началом `addr`: `FF 25 disp32` — `jmp [slot]`,
+/// у x86 `disp32` — адрес ячейки, у x64 — смещение от конца инструкции; и
+/// ячейка — в IAT образа (`iat`). Иначе `None`.
+fn import_thunk_end(image: &vect_image::Image, iat: &BTreeSet<u64>, addr: u64) -> Option<u64> {
+    let b = image.bytes_at(addr, 6)?;
+    if b[..2] != [0xFF, 0x25] {
+        return None;
+    }
+    let disp = i32::from_le_bytes(b[2..6].try_into().ok()?);
+    let end = addr + 6;
+    let slot = if image.bits() == 64 {
+        end.wrapping_add_signed(i64::from(disp))
+    } else {
+        u64::from(disp as u32)
+    };
+    iat.contains(&slot).then_some(end)
 }

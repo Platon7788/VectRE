@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use rdex::facts::FunctionMap;
+use rdex::facts::{EntryKind, Evidence, FunctionMap};
 
 use crate::{Db, ImageInput};
 
@@ -114,5 +114,45 @@ pub(crate) fn discovery_facts_compute(db: &dyn Db, img: ImageInput) -> String {
     for b in digest {
         let _ = write!(out, "{b:02x}");
     }
+    out
+}
+
+/// Начала функций, которые карта rdex доказывает, а наше обнаружение само
+/// не выводит, — затравки обнаружения (источник `rdex_map`), по
+/// возрастанию:
+///
+/// - `JumpThunkTarget` — цель, к которой предложение (вызов) пришло через
+///   прямой переходник `jmp`. На x86 без `.pdata` у хвостового перехода в
+///   функцию за заполнителем нет нашего правила (`discovery.rs`, источник
+///   4): lua x86 `/O2` `checkcontrol`, `luaE_warning`. Сверка карты с PDB
+///   корпуса — 47 из 47 в PDB; отложенная проверка rdex (FACTS 30, S4) —
+///   4 ложных из 15 906.
+/// - `Seed(ExceptionHandler)` — языковой обработчик, который называет
+///   `UNWIND_INFO` (x64): у MSVC это часто переходник
+///   `jmp [__imp___C_specific_handler]`, к которому не ведёт ни вызов, ни
+///   таблица загрузчика (45 образцов корпуса, все в PDB).
+///
+/// Начала по перемещённому указателю (`RelocatedPointer`) здесь нет: у
+/// clang-cl `/INCREMENTAL` их точность ниже порога (FACTS 30, S4), и наш
+/// обход с проверкой кода их и так находит.
+#[must_use]
+pub fn map_seeds(db: &dyn Db, img: ImageInput) -> Vec<u64> {
+    let Some(map) = function_map(db, img) else { return Vec::new() };
+    let base = img.parsed(db).base();
+    let mut out: Vec<u64> = map
+        .functions()
+        .iter()
+        .filter(|f| {
+            f.evidence.iter().any(|e| {
+                matches!(
+                    e,
+                    Evidence::JumpThunkTarget { .. } | Evidence::Seed(EntryKind::ExceptionHandler)
+                )
+            })
+        })
+        .map(|f| base + u64::from(f.start))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
     out
 }

@@ -26,6 +26,17 @@ macro_rules! window_keys {
     MenuReload => ("Перечитать имена и комментарии", "Reload names and comments"),
     MenuSettings => ("Настройки…", "Settings…"),
     MenuRename => ("Переименовать функцию", "Rename function"),
+    /// Ctrl+K — палитра команд (`app/palette.rs`): пункты главного меню и
+    /// вкладки образцов в одном списке с фильтром.
+    PaletteTitle => ("Команды", "Commands"),
+    PalettePlaceholder => ("Команда или вкладка…", "Command or tab…"),
+    PaletteEmpty => ("Нет совпадений «{}»", "No matches for “{}”"),
+    PaletteHint => (
+        "Up/Down: выбор   Enter: выполнить   Esc: сброс, закрыть",
+        "Up/Down: pick   Enter: run   Esc: clear, close",
+    ),
+    PaletteRecent => ("Недавние", "Recent"),
+    PaletteTabs => ("Вкладки", "Tabs"),
     CloseTabTitle => ("Закрыть вкладку", "Close tab"),
     CloseTabBody => ("Закрыть эту вкладку семпла?", "Close this sample tab?"),
     CloseTabDirtyBody => (

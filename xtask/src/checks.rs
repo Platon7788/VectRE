@@ -82,10 +82,11 @@ const CHECK: &[Step] = &[
     // всех членов и каждый тест-таргет, кроме ворот и замеров (их гоняют
     // `gates`/`measure` в release) — список считает xtask по файлам
     // ([`check_targets`]). Один выбор пакетов — одно объединение фич, один
-    // граф сборки на весь `check` (см. `test_targets.rs`).
+    // граф сборки на весь `check` (см. `test_targets.rs`). `--no-fail-fast`:
+    // первый упавший таргет не прячет остальные — отчёт называет все.
     Step {
         name: "tests",
-        args: &["test", "--workspace", "--lib", "--bins"],
+        args: &["test", "--workspace", "--no-fail-fast", "--lib", "--bins"],
         advisory: false,
         needs: None,
         env: &[],

@@ -176,6 +176,8 @@ pub struct App {
     /// UI-M1: профайлер переключён из меню / F11 / заголовка в этом кадре;
     /// забирает хост (`take_profiler_toggle`).
     profiler_toggle: bool,
+    /// Ctrl+K — палитра команд (`app/palette.rs`).
+    palette: palette::Palette,
     settings_tab: settings::SettingsTab,
     /// Лента вкладок Настроек (`egui-tabs`, сегменты).
     settings_tabs: settings::view::SettingsTabs,
@@ -504,6 +506,7 @@ impl App {
             settings,
             settings_open: false,
             profiler_toggle: false,
+            palette: palette::Palette::default(),
             settings_tab: settings::SettingsTab::Program,
             settings_tabs: settings::view::SettingsTabs::default(),
             project_open: false,
@@ -802,6 +805,7 @@ mod memory;
 mod messages;
 mod notices;
 mod one_tab;
+mod palette;
 mod panes;
 mod places;
 mod project_io;

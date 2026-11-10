@@ -40,6 +40,7 @@ pub fn discovery_sources(db: &dyn Db, img: ImageInput) -> vect_perf::SourceCount
             FunctionSource::User => &mut c.user,
             FunctionSource::Pointer => &mut c.pointers,
             FunctionSource::Crt => &mut c.crt,
+            FunctionSource::RdexMap => &mut c.map,
             FunctionSource::Scan => &mut c.scan,
             FunctionSource::Holes => &mut c.holes,
             FunctionSource::Call => &mut c.calls,
@@ -68,6 +69,10 @@ pub enum FunctionSource {
     /// Тело помощника CRT, сертифицированное rdex по поведению (проба
     /// стека или alloca, проверка куки /GS, её отчёт о сбое — R22, F30c).
     Crt,
+    /// Начало, которое доказывает карта функций rdex и не выводит наш обход:
+    /// цель прямого переходника (хвостовой `jmp` на x86 без `.pdata`),
+    /// языковой обработчик `UNWIND_INFO`.
+    RdexMap,
     /// Слот таблицы указателей (эвристика с проверкой кода).
     Pointer,
     /// Начало по прологу в коде, куда не ведёт ни одна затравка (эвристика с
@@ -93,6 +98,7 @@ impl FunctionSource {
             Self::Loader => "loader",
             Self::User => "user",
             Self::Crt => "crt_helper",
+            Self::RdexMap => "rdex_map",
             Self::Pointer => "pointer",
             Self::Scan => "scan",
             Self::Holes => "hole_prologue",
@@ -118,6 +124,7 @@ pub fn function_sources(db: &dyn Db, img: ImageInput) -> Vec<(u64, FunctionSourc
     let exports = sorted(sets.exports);
     let pointers = sorted(sets.pointers);
     let crt = sorted(sets.crt);
+    let map = sorted(sets.map);
     let scan = sorted(sets.scan);
     let holes = crate::queries::hole_functions(db, img);
     let loader =
@@ -141,6 +148,8 @@ pub fn function_sources(db: &dyn Db, img: ImageInput) -> Vec<(u64, FunctionSourc
                 FunctionSource::Pdb
             } else if has(&crt, a) {
                 FunctionSource::Crt
+            } else if has(&map, a) {
+                FunctionSource::RdexMap
             } else if has(&pointers, a) {
                 FunctionSource::Pointer
             } else if has(&scan, a) {

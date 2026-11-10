@@ -273,6 +273,9 @@ pub(crate) struct SeedSets {
     pub(crate) pdb: Vec<u64>,
     /// Тела помощников CRT, сертифицированные rdex (`crt_query`, F30c).
     pub(crate) crt: Vec<u64>,
+    /// Начала, которые доказывает карта rdex и не выводит наш обход
+    /// (`facts_query::map_seeds`: цели переходников, обработчики `UNWIND_INFO`).
+    pub(crate) map: Vec<u64>,
     pub(crate) user: Vec<u64>,
     /// Начала по прологу в исполняемых секциях без единой доверенной
     /// затравки (DUMP-SEED); все — и в `checked`.
@@ -296,6 +299,7 @@ impl SeedSets {
                 + self.pdata.len()
                 + self.pdb.len()
                 + self.crt.len()
+                + self.map.len()
                 + self.user.len()
                 + self.scan.len(),
         );
@@ -305,6 +309,7 @@ impl SeedSets {
         seeds.extend_from_slice(&self.pdata);
         seeds.extend_from_slice(&self.pdb);
         seeds.extend_from_slice(&self.crt);
+        seeds.extend_from_slice(&self.map);
         seeds.extend_from_slice(&self.user);
         seeds.extend_from_slice(&self.scan);
         seeds
@@ -387,6 +392,7 @@ pub(crate) fn seed_sets(db: &dyn Db, img: ImageInput) -> SeedSets {
         pdata,
         pdb,
         crt: crate::crt_query::crt_bodies(db, img).to_vec(),
+        map: crate::facts_query::map_seeds(db, img),
         user,
         scan: Vec::new(),
         holes: Vec::new(),

@@ -163,11 +163,21 @@ fn write_size_record(
     rows: &SizeRecord,
     classes: &std::collections::BTreeMap<(String, String), &str>,
 ) {
-    let mut out = vec![
-        "# structure_gate: храповик размера структуры lua (RV-H H2).".to_owned(),
-        "# bin\tfunc\tgoto\tcopied\tbytes\t[класс goto]; func `*` — суммы бинаря по всем сравненным.".to_owned(),
-        "# Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.".to_owned(),
-    ];
+    // Шапка из комментариев (история причин сдвигов) переживает
+    // перезапись; нет файла — три строки формата.
+    let mut out: Vec<String> = std::fs::read_to_string(size_record_path())
+        .unwrap_or_default()
+        .lines()
+        .take_while(|l| l.starts_with('#'))
+        .map(str::to_owned)
+        .collect();
+    if out.is_empty() {
+        out = vec![
+            "# structure_gate: храповик размера структуры lua (RV-H H2).".to_owned(),
+            "# bin\tfunc\tgoto\tcopied\tbytes\t[класс goto]; func `*` — суммы бинаря по всем сравненным.".to_owned(),
+            "# Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.".to_owned(),
+        ];
+    }
     for ((bin, func), r) in rows {
         let class = classes.get(&(bin.clone(), func.clone())).copied().unwrap_or("");
         out.push(format!("{bin}\t{func}\t{}\t{}\t{}\t{class}", r.goto, r.copied, r.bytes));

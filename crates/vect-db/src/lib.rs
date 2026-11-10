@@ -193,7 +193,7 @@ pub use diag_groups::{
     DiagCounts, DiagGroup, DiagLevel, diagnostic_counts, diagnostic_level, group_diagnostics,
     image_diagnostic_groups,
 };
-pub use facts_query::{discovery_facts, function_map};
+pub use facts_query::{discovery_facts, function_map, map_seeds};
 pub use find::{FindScan, MAX_FIND_HITS, Pattern, PatternError, find_bytes, find_bytes_scan};
 pub use fingerprint_query::{FunctionFingerprint, fingerprints};
 pub use frame_names::{

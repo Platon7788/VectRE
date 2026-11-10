@@ -21,6 +21,7 @@ mod mp2;
 mod mp3;
 mod names;
 mod notices;
+mod palette;
 mod places;
 mod project;
 mod rgn;

@@ -161,6 +161,9 @@ pub struct SourceCounts {
     pub pointers: usize,
     /// Тела помощников CRT, сертифицированные rdex (R22, F30c).
     pub crt: usize,
+    /// Начала, которые доказывает карта функций rdex и не выводит наш обход
+    /// (цели переходников, обработчики `UNWIND_INFO`).
+    pub map: usize,
     /// Начала по прологу в коде без единой затравки (DUMP-SEED).
     pub scan: usize,
     /// Начала по строгому прологу, до которых обход не дошёл (F24,
@@ -180,6 +183,7 @@ impl SourceCounts {
             + self.user
             + self.pointers
             + self.crt
+            + self.map
             + self.scan
             + self.holes
             + self.calls
@@ -187,7 +191,7 @@ impl SourceCounts {
 
     /// Ряды с ключами — для обеих печатей.
     #[must_use]
-    pub fn rows(&self) -> [(SourceKey, usize); 11] {
+    pub fn rows(&self) -> [(SourceKey, usize); 12] {
         [
             (SourceKey::Pdata, self.pdata),
             (SourceKey::Exports, self.exports),
@@ -196,6 +200,7 @@ impl SourceCounts {
             (SourceKey::User, self.user),
             (SourceKey::Pdb, self.pdb),
             (SourceKey::Crt, self.crt),
+            (SourceKey::Map, self.map),
             (SourceKey::Pointers, self.pointers),
             (SourceKey::Scan, self.scan),
             (SourceKey::Holes, self.holes),
@@ -215,6 +220,7 @@ pub enum SourceKey {
     User,
     Pointers,
     Crt,
+    Map,
     Scan,
     Holes,
     Calls,
@@ -232,6 +238,7 @@ impl SourceKey {
             Self::User => "user",
             Self::Pointers => "pointers",
             Self::Crt => "crt",
+            Self::Map => "map",
             Self::Scan => "scan",
             Self::Holes => "holes",
             Self::Calls => "calls",
@@ -313,7 +320,7 @@ pub const OPEN_KEYS: [&str; 9] = [
     "cpu_scope",
     "peak_private_mib",
 ];
-pub const DISCOVERY_KEYS: [&str; 16] = [
+pub const DISCOVERY_KEYS: [&str; 17] = [
     "functions",
     "cached",
     "src_pdata",
@@ -323,6 +330,7 @@ pub const DISCOVERY_KEYS: [&str; 16] = [
     "src_user",
     "src_pdb",
     "src_crt",
+    "src_map",
     "src_pointers",
     "src_scan",
     "src_holes",
@@ -454,6 +462,7 @@ impl PerfReport {
                     ("src_user", src(SourceKey::User)),
                     ("src_pdb", src(SourceKey::Pdb)),
                     ("src_crt", src(SourceKey::Crt)),
+                    ("src_map", src(SourceKey::Map)),
                     ("src_pointers", src(SourceKey::Pointers)),
                     ("src_scan", src(SourceKey::Scan)),
                     ("src_holes", src(SourceKey::Holes)),

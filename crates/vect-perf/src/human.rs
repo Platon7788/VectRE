@@ -191,6 +191,8 @@ fn source_name(k: SourceKey, lang: Lang) -> &'static str {
         (SourceKey::Pointers, Lang::Ru) => "указатели",
         (SourceKey::Crt, Lang::En) => "CRT helpers",
         (SourceKey::Crt, Lang::Ru) => "помощники CRT",
+        (SourceKey::Map, Lang::En) => "rdex function map",
+        (SourceKey::Map, Lang::Ru) => "карта функций rdex",
         (SourceKey::Scan, Lang::En) => "prologue scan",
         (SourceKey::Scan, Lang::Ru) => "поиск прологов",
         (SourceKey::Holes, Lang::En) => "uncalled prologues",

@@ -26,10 +26,10 @@ fn levels() {
 fn a_target_above_the_cap_is_swept_even_with_space_to_spare() {
     let (soft, hard, cap) = (25 * GB, 8 * GB, Some(75 * GB));
     let plenty = 300 * GB;
-    let d = decide(plenty, Some(40 * GB), soft, hard, cap);
+    let d = decide(plenty, Some(75 * GB), soft, hard, cap);
     assert_eq!(d, Decision { level: Level::Ok, over_cap: false });
     assert!(!d.sweep(), "at the cap is within it");
-    let d = decide(plenty, Some(40 * GB + 1), soft, hard, cap);
+    let d = decide(plenty, Some(75 * GB + 1), soft, hard, cap);
     assert_eq!(d, Decision { level: Level::Ok, over_cap: true });
     assert!(d.sweep());
     // Предела нет или размер не мерили — решает только место.

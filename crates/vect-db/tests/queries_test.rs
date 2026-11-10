@@ -111,6 +111,9 @@ fn functions_and_bounds_agree_with_the_cores() {
         // F30c: тела помощников CRT rdex — затравки обнаружения (источник
         // `crt_helper`); ядро их не выводит, запрос сеет из `crt_facts`.
         direct.seeds.extend(&vect_db::crt_facts(&db, img).bodies);
+        // И начала, которые доказывает карта rdex (цели переходников,
+        // обработчики `UNWIND_INFO`; источник `rdex_map`).
+        direct.seeds.extend(vect_db::map_seeds(&db, img));
         assert_eq!(function_bounds(&db, img), &direct.bounds, "{path}");
         // Бинарный поиск по `bounds_by_start` = прежний линейный `find`.
         let by_start = bounds_by_start(&db, img);

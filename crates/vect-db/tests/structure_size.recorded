@@ -1,6 +1,9 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (F30, 2026-11-10) — rdex_map / crt_helper seeds (x86 discovery comparison), sums:
+#   lua-x86-O2 goto 184->186, copied 5562->5610, bytes 1823616->1831519; other binaries unchanged.
+#   Cause: checkcontrol (lua-x86-O2) is a newly found function (goto 2, copied 47, bytes 7190) and now compared.
 # Net change vs the previous record (CS-3, 2026-10-20) — F30 (rdex FACTS 30, 2026-11-10), sums goto/copied/bytes:
 #   lua-x64-O2 304->294 / 8049->7894 / 1878565->1895771; lua-x64-Od 163->150 / 4267->4228 / 3168349->3162327; x86 unchanged.
 # Cause: function bounds take the handler from rdex frame_facts — a bare /GS cookie check (__GSHandlerCheck)
@@ -227,7 +230,7 @@ lua-x64-Od.exe	tmove	3	12	8379	BuilderLimit
 lua-x64-Od.exe	trymt	2	0	3176	BuilderLimit
 lua-x64-Od.exe	txtToken	3	0	2581	BuilderLimit
 lua-x64-Od.exe	utf8_decode	1	19	7759	BuilderLimit
-lua-x86-O2.exe	*	184	5562	1823616	
+lua-x86-O2.exe	*	186	5610	1831519	
 lua-x86-O2.exe	adjust_assign	3	7	3222	BuilderLimit
 lua-x86-O2.exe	arith	5	0	8764	BuilderLimit
 lua-x86-O2.exe	auxresume	1	0	5779	BuilderLimit
@@ -235,6 +238,7 @@ lua-x86-O2.exe	basicgetobjname	0	83	15639
 lua-x86-O2.exe	body	4	36	18652	BuilderLimit
 lua-x86-O2.exe	byteoffset	9	178	23884	BuilderLimit
 lua-x86-O2.exe	check_readonly	5	6	4156	BuilderLimit
+lua-x86-O2.exe	checkcontrol	2	47	7190	BuilderLimit
 lua-x86-O2.exe	close_func	1	9	7529	BuilderLimit
 lua-x86-O2.exe	codearith	1	0	3960	BuilderLimit
 lua-x86-O2.exe	constructor	4	32	12960	BuilderLimit

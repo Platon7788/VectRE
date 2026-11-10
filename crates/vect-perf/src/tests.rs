@@ -62,6 +62,7 @@ fn discovery() -> PerfReport {
                 user: 0,
                 pointers: 0,
                 crt: 0,
+                map: 0,
                 scan: 0,
                 holes: 0,
                 calls: 226,
@@ -261,7 +262,7 @@ fn machine_keys_are_frozen() {
         (
             Phase::Discovery,
             "v phase image sha outcome wall_ms functions cached src_pdata src_exports src_entry \
-             src_loader src_user src_pdb src_crt src_pointers src_scan src_holes src_calls cpu_ms cpu_scope peak_private_mib ver \
+             src_loader src_user src_pdb src_crt src_map src_pointers src_scan src_holes src_calls cpu_ms cpu_scope peak_private_mib ver \
              build profile",
         ),
         (
@@ -285,7 +286,7 @@ fn machine_keys_are_frozen() {
              aa_active_ms pool_cpu_ms peak_private_mib ver build profile",
         ),
     ];
-    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(SCHEMA_VERSION, 5);
     for (phase, keys) in frozen {
         let want: Vec<&str> = keys.split_whitespace().collect();
         assert_eq!(keys_of(phase), want, "{phase:?}");
