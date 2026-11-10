@@ -1,45 +1,43 @@
 //! Окно «Диагностики» образца (LST-4, владелец 2026-10-02): что сказали
 //! загрузка, обходы директорий, релокаций и куч — **группами** по месту и
 //! коду (`vect_db::image_diagnostic_groups`), с уровнем по реестру rdex.
-//! Инструментальное окно `egui-window` со встроенной `egui-vtable`, как
+//! Инструментальное окно `egui-window` со встроенным `egui-vtree`, как
 //! окно строк: своё у каждой вкладки образца (состояние — в
 //! [`crate::vtable::ImageTables::diagnostics`]), открывается чипом
 //! «Диагностики» на панели инструментов (на чипе — число строк, тон —
 //! худший уровень), к нему отсылают строка консоли и баннер листинга.
 //!
-//! **Строки таблицы** — группа (`PE1011 ×10`, имена секций, смысл) и, если
-//! группа раскрыта, её строки как есть, под ней. Раскрыть — двойной клик,
-//! `Enter`, меню; «раскрыть все» — переключатель над таблицей. Фильтр —
-//! подстрока без учёта регистра по всему тексту группы и её строк (группа
-//! с совпавшей строкой показывается с ней), флажки уровней. Сортировка —
-//! по любой колонке, строки группы остаются под ней. Копирование — `Ctrl+C`
-//! (группа — все её строки, строка — она) и меню.
-//!
-//! Групп — десятки, строк — сотни: порядок считается сразу, на потоке UI,
-//! раз на ключ `(группы, фильтр, сортировка, раскрытые)`.
+//! **Дерево** (`egui-vtree`): группа (`PE1011 ×10`, имена секций, смысл)
+//! — узел, её строки как есть — дети. Раскрыть — треугольник, двойной
+//! клик, `→`, `Enter`, меню; «раскрыть все» / «свернуть все» — кнопки над
+//! деревом. Фильтр — подстрока без учёта регистра по тексту группы и её
+//! строк (группа с совпавшей строкой показывается с ней, раскрытой;
+//! совпавшая группа — со всеми строками), флажки уровней (дерево
+//! пересобирается, выделение и раскрытие переносятся по ключу узла).
+//! Сортировка — по любой колонке, строки группы остаются под ней.
+//! Копирование — `Ctrl+C` (группа — все её строки, строка — она) и меню.
 
 mod body;
 mod export;
 pub(crate) use export::export_frame;
 mod regions;
-mod table;
+mod tree;
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use egui_vtable::TableState;
+use egui_vtree::{TreeArena, TreeState};
 use vect_db::{DiagGroup, DiagLevel};
 
 use crate::i18n::Locale;
 use crate::windows::{WindowSpec, tool_window};
 use body::body;
-use table::DiagRow;
+use tree::{DiagCtx, DiagRow};
 
-pub(crate) const COL_LEVEL: usize = 0;
-pub(crate) const COL_CODE: usize = 1;
-pub(crate) const COL_COUNT: usize = 2;
-pub(crate) const COL_WHERE: usize = 3;
-pub(crate) const COL_TEXT: usize = 4;
+pub(crate) const COL_TEXT: usize = 0;
+pub(crate) const COL_LEVEL: usize = 1;
+pub(crate) const COL_CODE: usize = 2;
+pub(crate) const COL_COUNT: usize = 3;
+pub(crate) const COL_WHERE: usize = 4;
 
 pub(crate) const DIAGNOSTICS_WINDOW: WindowSpec =
     WindowSpec::sized([160.0, 110.0], [900.0, 420.0], [480.0, 220.0], [1800.0, 1200.0])
@@ -53,145 +51,93 @@ pub(crate) struct DiagFilter {
     pub text: String,
     /// Скрытые уровни.
     pub hidden: Vec<DiagLevel>,
-    /// Все группы раскрыты.
-    pub expand_all: bool,
 }
 
-/// Для чего посчитан порядок показа.
-#[derive(Clone)]
-struct ViewKey {
-    groups: Arc<[DiagGroup]>,
-    filter: DiagFilter,
-    sort: Option<(usize, bool)>,
-    expanded: BTreeSet<u32>,
-}
+/// Для чего построено дерево: группы (адрес `Arc`) и скрытые уровни.
+type Built = (usize, Vec<DiagLevel>);
 
-/// Контекстное меню строки.
+/// Контекстное меню узла.
 struct Menu {
+    node: egui_vtree::NodeId,
     row: DiagRow,
     pos: egui::Pos2,
     fresh: bool,
 }
 
 /// Состояние окна диагностик одной вкладки (живёт в `ImageTables`).
+#[derive(Default)]
 pub(crate) struct DiagnosticsWindow {
     pub open: bool,
     /// Поднять окно наверх на следующем кадре.
     pub raise: bool,
     pub filter: DiagFilter,
-    pub table: TableState,
-    /// Раскрытые группы — индексы в группах образа.
-    expanded: BTreeSet<u32>,
-    shown: Option<(ViewKey, Arc<[DiagRow]>)>,
-    generation: u64,
+    pub tree: TreeState,
+    arena: TreeArena<DiagRow>,
+    built: Option<Built>,
+    /// Групп под фильтром: (фильтр, число) — счёт «N из M».
+    shown_groups: Option<(String, usize)>,
     menu: Option<Menu>,
     /// MEM-1b: пользователь сменил решение об области (начало, решение) —
     /// App забирает и пишет в слот и проект.
     pub policy_change: Option<(u64, vect_db::RegionPolicy)>,
 }
 
-impl Default for DiagnosticsWindow {
-    fn default() -> Self {
-        let mut table = TableState::new();
-        // Как пришли: худший уровень сверху (порядок групп `vect_db`).
-        table.set_sort(None);
-        Self {
-            open: false,
-            raise: false,
-            filter: DiagFilter::default(),
-            table,
-            expanded: BTreeSet::new(),
-            shown: None,
-            generation: 0,
-            menu: None,
-            policy_change: None,
-        }
-    }
-}
-
 impl DiagnosticsWindow {
-    /// Раскрыть или свернуть группу.
-    pub(crate) fn toggle(&mut self, group: u32) {
-        if !self.expanded.remove(&group) {
-            self.expanded.insert(group);
+    /// Дерево для групп `groups` и скрытых уровней: построено — как есть;
+    /// сменились уровни — новое, с выделением и раскрытием прежнего (по
+    /// ключу узла); пришли новые группы — новое с нуля.
+    pub(crate) fn ensure(&mut self, groups: &Arc<[DiagGroup]>, loc: Locale) {
+        let key: Built = (Arc::as_ptr(groups).cast::<u8>() as usize, self.filter.hidden.clone());
+        if self.built.as_ref() == Some(&key) {
+            return;
         }
+        let same_groups = self.built.as_ref().is_some_and(|(p, _)| *p == key.0);
+        let mut arena = TreeArena::new();
+        for (gi, g) in groups.iter().enumerate() {
+            if self.filter.hidden.contains(&g.level) {
+                continue;
+            }
+            let group = gi as u32;
+            let root = arena.add_root(DiagRow { group, line: None });
+            if g.count() > 1 {
+                for li in 0..g.lines.len() {
+                    let _ = arena.add_child(root, DiagRow { group, line: Some(li as u32) });
+                }
+            }
+        }
+        if same_groups {
+            let cx = DiagCtx { groups, loc };
+            let _ = self.tree.remap_by_key_with(&self.arena, &mut arena, &cx);
+        }
+        self.arena = arena;
+        self.built = Some(key);
+        self.shown_groups = None;
     }
 
-    /// Порядок показа для текущих групп, фильтра, сортировки и раскрытых.
-    pub(crate) fn rows(&mut self, groups: &Arc<[DiagGroup]>) -> (Arc<[DiagRow]>, u64) {
-        let sort = self.table.sort();
-        if let Some((key, rows)) = &self.shown
-            && Arc::ptr_eq(&key.groups, groups)
-            && key.filter == self.filter
-            && key.sort == sort
-            && key.expanded == self.expanded
+    /// Групп под фильтром (корней с совпавшим узлом); без фильтра — все.
+    fn shown_groups(&mut self, cx: &DiagCtx<'_>) -> usize {
+        let text = self.filter.text.trim();
+        if text.is_empty() {
+            return self.arena.roots().len();
+        }
+        if let Some((f, n)) = &self.shown_groups
+            && f == text
         {
-            return (Arc::clone(rows), self.generation);
+            return *n;
         }
-        // Новые группы образа — прежние индексы раскрытых ни о чём.
-        if self.shown.as_ref().is_some_and(|(k, _)| !Arc::ptr_eq(&k.groups, groups)) {
-            self.expanded.clear();
-        }
-        let rows: Arc<[DiagRow]> = compute_rows(groups, &self.filter, sort, &self.expanded).into();
-        self.generation += 1;
-        let key = ViewKey {
-            groups: Arc::clone(groups),
-            filter: self.filter.clone(),
-            sort,
-            expanded: self.expanded.clone(),
-        };
-        self.shown = Some((key, Arc::clone(&rows)));
-        (rows, self.generation)
+        use egui_vtree::TreeNodeCtx as _;
+        let hit = |id| self.arena.get(id).is_some_and(|n| n.data().matches(cx, text));
+        let n = self
+            .arena
+            .roots()
+            .iter()
+            .filter(|&&r| {
+                hit(r) || self.arena.get(r).is_some_and(|n| n.children().iter().any(|&c| hit(c)))
+            })
+            .count();
+        self.shown_groups = Some((text.to_owned(), n));
+        n
     }
-}
-
-/// Порядок строк таблицы: группы, прошедшие фильтр, в порядке сортировки;
-/// под раскрытой — её строки (при фильтре по тексту — только совпавшие,
-/// если сама группа не совпала).
-pub(crate) fn compute_rows(
-    groups: &[DiagGroup],
-    filter: &DiagFilter,
-    sort: Option<(usize, bool)>,
-    expanded: &BTreeSet<u32>,
-) -> Vec<DiagRow> {
-    let needle = filter.text.trim().to_lowercase();
-    let hit = |s: &str| needle.is_empty() || s.to_lowercase().contains(&needle);
-    let mut order: Vec<(u32, Vec<u32>)> = Vec::new();
-    for (gi, g) in groups.iter().enumerate() {
-        if filter.hidden.contains(&g.level) {
-            continue;
-        }
-        let head = format!("{} {} {}", g.code.as_deref().unwrap_or(""), g.context, g.detail());
-        let all = hit(&head);
-        let lines: Vec<u32> =
-            (0..g.lines.len()).filter(|&li| all || hit(&g.lines[li])).map(|li| li as u32).collect();
-        if all || !lines.is_empty() {
-            order.push((gi as u32, lines));
-        }
-    }
-    if let Some((col, asc)) = sort {
-        order.sort_by(|(a, _), (b, _)| {
-            let (a, b) = (&groups[*a as usize], &groups[*b as usize]);
-            let o = match col {
-                COL_LEVEL => a.level.cmp(&b.level),
-                COL_CODE => a.code.cmp(&b.code),
-                COL_COUNT => a.count().cmp(&b.count()),
-                COL_WHERE => a.context.cmp(&b.context),
-                _ => a.detail().cmp(&b.detail()),
-            };
-            if asc { o } else { o.reverse() }
-        });
-    }
-    let mut rows = Vec::new();
-    for (gi, lines) in order {
-        rows.push(DiagRow { group: gi, line: None });
-        let g = &groups[gi as usize];
-        // Одиночную группу раскрывать незачем: её строка и есть текст.
-        if g.count() > 1 && (filter.expand_all || expanded.contains(&gi)) {
-            rows.extend(lines.into_iter().map(|li| DiagRow { group: gi, line: Some(li) }));
-        }
-    }
-    rows
 }
 
 /// Что окно знает об образе за кадр.

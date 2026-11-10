@@ -858,6 +858,7 @@ macro_rules! main_keys {
     /// Флажок уровня; `{level}` — подпись уровня.
     DiagLevelTip => ("Показывать уровень «{level}»", "Show level «{level}»"),
     DiagExpandAll => ("раскрыть все", "expand all"),
+    DiagCollapseAll => ("свернуть все", "collapse all"),
     DiagColLevel => ("УРОВЕНЬ", "LEVEL"),
     DiagColCode => ("КОД", "CODE"),
     DiagColCount => ("ЧИСЛО", "COUNT"),

@@ -1,6 +1,6 @@
 //! UI-6: экспорт диагностик в файл — каждая строка каждой группы под
-//! фильтром, а не только раскрытые: в таблице свёрнутая группа прячет свои
-//! строки за стрелкой, в файле их место — следом за группой. Строка группы
+//! фильтром, а не только раскрытые: в дереве свёрнутая группа прячет свои
+//! строки, в файле их место — следом за группой (`filtered_preorder`). Строка группы
 //! несёт уровень, код, число, место и текст; строка внутри группы —
 //! уровень, код и место своей группы (файл фильтруется по колонкам) и свой
 //! текст без отступа.
@@ -10,23 +10,18 @@ use std::sync::Arc;
 
 use vect_db::DiagGroup;
 
-use super::table::{DiagRow, columns, level_label};
-use super::{
-    COL_CODE, COL_COUNT, COL_LEVEL, COL_TEXT, COL_WHERE, DiagFilter, DiagnosticsWindow,
-    compute_rows,
-};
+use super::tree::{DiagCtx, DiagRow, columns, level_label};
+use super::{COL_CODE, COL_COUNT, COL_LEVEL, COL_TEXT, COL_WHERE, DiagnosticsWindow};
 use crate::export::{Plan, RowSource};
 use crate::i18n::Locale;
 
-/// Строка таблицы в индекс плана: группа в старших 32 битах, строка + 1 —
-/// в младших (0 — сама группа).
+/// Узел в индекс плана — его ключ ([`DiagRow::key`]).
 fn encode(r: DiagRow) -> usize {
-    ((r.group as usize) << 32) | r.line.map_or(0, |l| l as usize + 1)
+    usize::try_from(r.key()).expect("64-bit usize")
 }
 
 fn decode(ix: usize) -> DiagRow {
-    let low = (ix & 0xFFFF_FFFF) as u32;
-    DiagRow { group: (ix >> 32) as u32, line: low.checked_sub(1) }
+    DiagRow::from_key(ix as u64)
 }
 
 struct Source<'a> {
@@ -58,7 +53,7 @@ impl RowSource for Source<'_> {
 /// Кадр экспорта диагностик вкладки (`groups` — её группы). Отметка —
 /// указатель групп: пришли новые — экспорт прерывается.
 pub(crate) fn export_frame(
-    win: &DiagnosticsWindow,
+    win: &mut DiagnosticsWindow,
     groups: &Arc<[DiagGroup]>,
     loc: Locale,
     what: &str,
@@ -67,15 +62,20 @@ pub(crate) fn export_frame(
 ) -> Option<Plan> {
     let stamp = crate::export::stamp(&[groups.as_ptr() as *const u8 as u64]);
     let p = plan.then(|| {
-        let filter = DiagFilter { expand_all: true, ..win.filter.clone() };
-        let rows = compute_rows(groups, &filter, win.table.sort(), &win.expanded);
+        win.ensure(groups, loc);
         let cols = columns(loc);
+        let cx = DiagCtx { groups, loc };
+        let order = win
+            .tree
+            .filtered_preorder_with(&win.arena, &cx, &cols)
+            .filter_map(|id| win.arena.get(id).map(|n| encode(*n.data())))
+            .collect();
         Plan {
-            order: rows.into_iter().map(encode).collect(),
+            order,
             columns: cols
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| !win.table.is_column_hidden(*i))
+                .filter(|(i, _)| !win.tree.is_column_hidden(*i))
                 .map(|(i, c)| (i, c.name.clone()))
                 .collect(),
             stamp,
@@ -85,20 +85,4 @@ pub(crate) fn export_frame(
     });
     f(&Source { groups, loc }, crate::export::Frame::stamp(stamp));
     p
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rows_round_trip_through_plan_indices() {
-        for r in [
-            DiagRow { group: 0, line: None },
-            DiagRow { group: 7, line: Some(0) },
-            DiagRow { group: u32::MAX, line: Some(u32::MAX - 1) },
-        ] {
-            assert_eq!(decode(encode(r)), r);
-        }
-    }
 }

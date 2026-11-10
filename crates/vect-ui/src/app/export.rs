@@ -306,7 +306,7 @@ impl App {
                     return Err(Missing::NotReady);
                 };
                 Ok(crate::diagnostics_window::export_frame(
-                    &tables.diagnostics,
+                    &mut tables.diagnostics,
                     groups,
                     loc,
                     what,
