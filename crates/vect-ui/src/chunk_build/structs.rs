@@ -45,10 +45,12 @@ pub(super) fn pointer_slot(ctx: &ChunkCtx<'_>, at: u64, bound: u64) -> Option<(u
         .then(|| (value, TargetName::Data(data.data_label(value))))
 }
 
-/// `RUNTIME_FUNCTION` в `.pdata` x64: 12 байт `{begin, end, unwind}`.
+/// `RUNTIME_FUNCTION` директории исключений x64: 12 байт `{begin, end,
+/// unwind}`. Где директория — из заголовков модуля
+/// (`Image::exception_directory_at`, F30), не по имени секции `.pdata`.
 pub(super) fn pdata_item(ctx: &ChunkCtx<'_>, at: u64, bound: u64, seg: &str) -> Option<Line> {
-    let sec = ctx.data.section_of(at)?;
-    if sec.name != ".pdata" || !(at - sec.start).is_multiple_of(12) || at + 12 > bound {
+    let (start, end) = ctx.image.exception_directory_at(at)?;
+    if at < start || !(at - start).is_multiple_of(12) || at + 12 > bound.min(end) {
         return None;
     }
     let bytes = ctx.image.bytes_at(at, 12)?;
@@ -401,19 +403,28 @@ pub(super) fn unwind_item(
         && p + 4 <= stop
         && let Some(bytes) = ctx.image.bytes_at(p, 4)
     {
-        let rva = data.value_at(p, 4).unwrap_or(0);
-        let target = module_base(ctx, p).saturating_add(rva);
-        let name = data.pointer_target(target);
-        lines.push(line_build::ref_field_row(
-            p,
-            true,
-            4,
-            target,
-            name.as_ref(),
-            seg,
-            &bytes,
-            "exception handler",
-        ));
+        // Обработчик — `UnwindInfo::handler_rva` rdex; отказ rdex — поле без
+        // ссылки (его причина уже в строке версии).
+        match info.as_ref().ok().and_then(|u| u.handler_rva) {
+            Some(rva) => {
+                let target = module_base(ctx, p).saturating_add(u64::from(rva));
+                let name = data.pointer_target(target);
+                lines.push(line_build::ref_field_row(
+                    p,
+                    true,
+                    4,
+                    target,
+                    name.as_ref(),
+                    seg,
+                    &bytes,
+                    "exception handler",
+                ));
+            }
+            None => {
+                let value = data.value_at(p, 4).unwrap_or(0);
+                lines.push(line_build::field_row(p, 4, value, seg, &bytes, "exception handler"));
+            }
+        }
         p += 4;
     }
     Some(p)

@@ -77,7 +77,7 @@ pub(super) fn build(
     // Секции, исполняемые по таблице, — по возрастанию начала.
     let mut by_table: Vec<(u64, u64)> = tables
         .iter()
-        .filter(|r| r.characteristics & section_table::IMAGE_SCN_MEM_EXECUTE != 0)
+        .filter(|r| r.permission.contains(rdex::facts::Permission::EXEC))
         .map(|r| (r.start, r.end))
         .collect();
     by_table.sort_unstable();

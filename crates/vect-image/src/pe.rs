@@ -3,16 +3,14 @@ use std::path::Path;
 
 use rdex::facts::{
     ByteSource as _, Chunk, FunctionMap, GapKind, LoadNote, MAX_IMAGE_SIZE, ModuleInfo,
-    ParsedImage, PeImage, is_cancelled, read_pe_exports_from_memory,
+    ParsedImage, PeImage, Permission, is_cancelled, read_pe_exports_from_memory,
 };
 
 use crate::cancel::{Cancel, Cancelled};
 use crate::directories::{self, ExportedSymbol, FunctionBounds};
 use crate::minidump::{self, DumpImage};
 use crate::module_index::ModuleIndex;
-use crate::section_table::{
-    self, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE, disjoint as disjoint_spans,
-};
+use crate::section_table::{self, disjoint as disjoint_spans};
 
 mod analysis;
 mod error;
@@ -204,7 +202,7 @@ type SectionSpan = (u64, u64, bool);
 fn module_section_spans(d: &DumpImage, base: u64) -> Option<Vec<SectionSpan>> {
     let spans = section_table::sections(d.memory(), base)?
         .into_iter()
-        .map(|s| (s.start, s.end, s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0))
+        .map(|s| (s.start, s.end, s.permission.contains(Permission::EXEC)))
         .collect();
     Some(disjoint_spans(spans))
 }
@@ -518,7 +516,7 @@ impl Image {
                     s.name
                 ))
             })?;
-            if s.characteristics & IMAGE_SCN_MEM_WRITE != 0 {
+            if s.permission.contains(Permission::WRITE) {
                 rw.push((start, end));
             } else {
                 ro.push((start, end));
@@ -527,7 +525,7 @@ impl Image {
                 name: s.name.clone(),
                 start,
                 end,
-                executable: s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0,
+                executable: s.permission.contains(Permission::EXEC),
             });
         }
         let read_only = ranges_minus(&merged_ranges(ro), &merged_ranges(rw));
@@ -1030,7 +1028,7 @@ impl Image {
             let code = merged_ranges(
                 pe.sections()
                     .iter()
-                    .filter(|s| s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0)
+                    .filter(|s| s.permission.contains(Permission::EXEC))
                     .map(|s| {
                         let start = base.saturating_add(u64::from(s.rva));
                         (start, start.saturating_add(u64::from(s.mapped_size)))

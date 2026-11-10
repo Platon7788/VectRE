@@ -8,10 +8,10 @@
 use rdex::facts::{
     Diagnostics, FrameFactsError, HandlerKind, ImportNote, LoadNote, MemoryTrait, ParsedImage,
     PeExceptionError, PeExport, PeExportTarget, PeExportsError, PeImage, PeImport, PeImportsError,
-    PeRuntimeFunction, UnwindInfo, UnwindInfoError, chain_parent, frame_facts,
-    read_pe_delay_imports_with_diagnostics, read_pe_exception_directory_from_memory_typed,
-    read_pe_exception_directory_typed, read_pe_exports_with_notes_typed,
-    read_pe_imports_with_notes_typed, read_unwind_info_typed,
+    PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UnwindInfo, UnwindInfoError, chain_parent,
+    frame_facts, mapped_headers, read_pe_delay_imports_with_diagnostics,
+    read_pe_exception_directory_from_memory_typed, read_pe_exception_directory_typed,
+    read_pe_exports_with_notes_typed, read_pe_imports_with_notes_typed, read_unwind_info_typed,
 };
 
 /// Экспортированный символ: имя (или `ord_N`, если в Name Pointer Table
@@ -272,7 +272,8 @@ fn bounds_from_table(
             let handler = parent.is_none() && has_handler(memory, base, f);
             // `UnwindInfoAddress` без бита `RUNTIME_FUNCTION_INDIRECT` (с ним
             // поле — RVA другой записи `.pdata`, не `UNWIND_INFO`).
-            let unwind_info = (f.unwind_info != 0 && f.unwind_info & 1 == 0)
+            let unwind_info = (f.unwind_info != 0
+                && f.unwind_info & RUNTIME_FUNCTION_INDIRECT == 0)
                 .then(|| base.checked_add(u64::from(f.unwind_info)))
                 .flatten();
             Some(FunctionBounds { start, end, parent, handler, unwind_info })
@@ -280,7 +281,42 @@ fn bounds_from_table(
         .collect()
 }
 
+/// `IMAGE_DIRECTORY_ENTRY_EXCEPTION`.
+const DIR_EXCEPTION: usize = 3;
+
 impl crate::Image {
+    /// Директория исключений (`.pdata`) модуля, содержащего `addr`:
+    /// `[начало, конец)` в адресах, или `None`, когда её нет. Место — из
+    /// заголовков, не по имени секции (`/MERGE` и упаковщики кладут таблицу
+    /// куда угодно): у PE — `data_directory(3)` rdex, у модуля дампа — слот
+    /// директории по `mapped_headers(..).directory_slot_rva(3)` (дверь
+    /// `mapped_data_directory` вне фасада — просьба после F30).
+    #[must_use]
+    pub fn exception_directory_at(&self, addr: u64) -> Option<(u64, u64)> {
+        let (base, rva, size) = match &self.inner {
+            crate::pe::Inner::Pe(pe) => {
+                let (rva, size) = pe.data_directory(DIR_EXCEPTION)?;
+                (pe.base(), rva, size)
+            }
+            crate::pe::Inner::Dump(d) => {
+                let base = self.module_at(addr)?.base;
+                let headers = mapped_headers(d.memory(), base).ok()?;
+                let slot =
+                    base.checked_add(u64::from(headers.directory_slot_rva(DIR_EXCEPTION)?))?;
+                let mut raw = [0u8; 8];
+                d.memory().read(slot, &mut raw).ok()?;
+                let rva = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                let size = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                if rva == 0 || size == 0 {
+                    return None;
+                }
+                (base, rva, size)
+            }
+        };
+        let start = base.checked_add(u64::from(rva))?;
+        Some((start, start.checked_add(u64::from(size))?))
+    }
+
     /// `UNWIND_INFO` x64 по адресу `at` в модуле с базой `module_base`,
     /// разобранный rdex (`read_unwind_info_typed`, FACTS 27) — один
     /// декодер слотов `UWOP_*` на всех; отказ — с кодом rdex. Листинг

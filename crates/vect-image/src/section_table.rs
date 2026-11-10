@@ -2,18 +2,15 @@
 //! (`mapped_sections`, FACTS 27 — R20); здесь — секции в адресах и
 //! непересекающиеся куски для поиска по адресу.
 
-use rdex::facts::{MemoryTrait, mapped_sections};
-
-pub(crate) const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-pub(crate) const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+use rdex::facts::{MemoryTrait, Permission, mapped_sections};
 
 /// Секция модуля в адресах: `[start, end)` (конец — по `SectionAlignment`) и её
-/// `Characteristics`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// права (rdex `characteristics_to_permission`).
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct SectionRange {
     pub start: u64,
     pub end: u64,
-    pub characteristics: u32,
+    pub permission: Permission,
 }
 
 /// Секции модуля с базой `base` по его таблице секций в `memory`, в порядке
@@ -32,7 +29,7 @@ pub(crate) fn sections(memory: &dyn MemoryTrait, base: u64) -> Option<Vec<Sectio
             .filter_map(|s| {
                 let start = base.checked_add(u64::from(s.rva))?;
                 let end = start.checked_add(u64::from(s.mapped_size))?;
-                Some(SectionRange { start, end, characteristics: s.characteristics })
+                Some(SectionRange { start, end, permission: s.permission })
             })
             .collect(),
     )

@@ -14,7 +14,7 @@
 //! Всё считается один раз на образ (или на модуль дампа — RTTI), лениво:
 //! листинг спрашивает только то, что видно.
 
-use rdex::facts::{DataKind, DataSymbol, TypeInfo};
+use rdex::facts::{Abi, DataKind, DataSymbol, RttiKind, TypeInfo};
 
 use crate::data_query::{DataRef, DataRefKind, DataRefs};
 use crate::{Db, ImageInput};
@@ -301,21 +301,31 @@ impl LayoutItems {
     }
 }
 
-/// Вид по записи карты rdex: vftable — по `DataKind`, объект RTTI MSVC —
-/// по префиксу имени (`??_R0`..`??_R4`).
-fn layout_kind(kind: DataKind, symbol: &str) -> Option<LayoutKind> {
+/// Вид по записи карты rdex (прочие структуры: RTTI идёт из типов,
+/// [`rtti_items`]): vftable — по `DataKind`, слот IAT — не здесь.
+fn layout_kind(kind: DataKind) -> Option<LayoutKind> {
     Some(match kind {
         DataKind::VTable => LayoutKind::VTable,
         DataKind::IatSlot => return None,
-        _ => match symbol.get(..5) {
-            Some("??_R0") => LayoutKind::TypeDescriptor,
-            Some("??_R1") => LayoutKind::BaseClassDescriptor,
-            Some("??_R2") => LayoutKind::BaseClassArray,
-            Some("??_R3") => LayoutKind::ClassHierarchyDescriptor,
-            Some("??_R4") => LayoutKind::CompleteObjectLocator,
-            _ => LayoutKind::Other,
-        },
+        _ => LayoutKind::Other,
     })
+}
+
+/// Вид объекта RTTI по типам rdex (`RttiObject::kind`, `Abi`) — F30:
+/// прежде угадывался по префиксу имени `??_R0`..`??_R4`. Раскладка полей
+/// листинга — MSVC, поэтому объекты Itanium (`_ZTI`, `_ZTV`, …) — `Other`.
+fn rtti_layout_kind(abi: Abi, kind: RttiKind) -> LayoutKind {
+    if abi != Abi::Msvc {
+        return LayoutKind::Other;
+    }
+    match kind {
+        RttiKind::TypeDescriptor => LayoutKind::TypeDescriptor,
+        RttiKind::BaseClassDescriptor => LayoutKind::BaseClassDescriptor,
+        RttiKind::BaseClassArray => LayoutKind::BaseClassArray,
+        RttiKind::ClassHierarchyDescriptor => LayoutKind::ClassHierarchyDescriptor,
+        RttiKind::CompleteObjectLocator => LayoutKind::CompleteObjectLocator,
+        _ => LayoutKind::Other,
+    }
 }
 
 /// vftable'ы, RTTI и прочие именованные структуры модуля с базой `m`.
@@ -354,7 +364,7 @@ pub fn module_layout<'db>(db: &'db dyn Db, img: ImageInput, m: ModuleBase<'db>) 
     let mut other = |map_base: u64, data: &[DataSymbol]| {
         let at = |rva: u32| map_base.saturating_add(u64::from(rva));
         items.extend(data.iter().filter(|d| !is_rtti(d.kind)).filter_map(|d| {
-            let kind = layout_kind(d.kind, &d.name)?;
+            let kind = layout_kind(d.kind)?;
             Some(LayoutItem {
                 start: at(d.start),
                 end: d.extent.as_ref().map(|r| at(r.end)).filter(|&e| e > at(d.start)),
@@ -410,23 +420,25 @@ fn rtti_items(types: &TypeInfo, end: u64) -> Vec<LayoutItem> {
         });
     }
     let mut owned = std::collections::BTreeSet::new();
-    for object in types.classes.iter().flat_map(|c| &c.rtti_objects) {
-        owned.insert(object.va);
-        let Some(kind) = layout_kind(DataKind::Rtti, &object.symbol) else { continue };
-        if inside(object.va) {
-            out.push(LayoutItem {
-                start: object.va,
-                end: object.va.checked_add(u64::from(object.len)).filter(|&e| e > object.va),
-                symbol: object.symbol.clone(),
-                kind,
-            });
+    for class in &types.classes {
+        for object in &class.rtti_objects {
+            owned.insert(object.va);
+            let kind = rtti_layout_kind(class.abi, object.kind);
+            if inside(object.va) {
+                out.push(LayoutItem {
+                    start: object.va,
+                    end: object.va.checked_add(u64::from(object.len)).filter(|&e| e > object.va),
+                    symbol: object.symbol.clone(),
+                    kind,
+                });
+            }
         }
     }
     for d in &types.type_descriptors {
         if owned.contains(&d.va) || !inside(d.va) {
             continue;
         }
-        let Some(kind) = layout_kind(DataKind::TypeDescriptor, &d.symbol) else { continue };
+        let kind = rtti_layout_kind(d.abi, RttiKind::TypeDescriptor);
         let len = (kind == LayoutKind::TypeDescriptor)
             .then(|| u64::try_from(d.raw_name.len()).ok()?.checked_add(1 + 2 * width))
             .flatten();
@@ -479,15 +491,18 @@ pub fn module_rva_refs<'db>(db: &'db dyn Db, img: ImageInput, m: ModuleBase<'db>
     for item in module_layout(db, img, m).all() {
         rtti_rva_fields(item, &mut field);
     }
-    if image.modules().len() == 1 && base == image.base() {
-        for s in image.sections().iter().filter(|s| s.name == ".pdata") {
-            for at in (s.start..s.end.saturating_sub(11)).step_by(12) {
-                if rd(at) == Some(0) && rd(at + 4) == Some(0) {
-                    break;
-                }
-                if rd(at + 8).is_some_and(|u| u & 1 == 0) {
-                    field(at + 8);
-                }
+    // `UnwindInfoAddress` записей директории исключений модуля (место — из
+    // заголовков, `Image::exception_directory_at`, F30; не секция по имени
+    // `.pdata`); RVA с битом `RUNTIME_FUNCTION_INDIRECT` — другая запись.
+    if let Some((start, end)) = image.exception_directory_at(base) {
+        for at in (start..end.saturating_sub(11)).step_by(12) {
+            if rd(at) == Some(0) && rd(at + 4) == Some(0) {
+                break;
+            }
+            if rd(at + 8)
+                .is_some_and(|u| u & u64::from(rdex::facts::RUNTIME_FUNCTION_INDIRECT) == 0)
+            {
+                field(at + 8);
             }
         }
     }
@@ -550,27 +565,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layout_kinds_follow_the_msvc_prefixes() {
-        assert_eq!(layout_kind(DataKind::VTable, "??_7Foo@@6B@"), Some(LayoutKind::VTable));
+    fn layout_kinds_follow_the_typed_rtti_kinds() {
+        assert_eq!(layout_kind(DataKind::VTable), Some(LayoutKind::VTable));
+        assert_eq!(layout_kind(DataKind::IatSlot), None, "imports are named elsewhere");
+        let msvc = |k| rtti_layout_kind(Abi::Msvc, k);
+        assert_eq!(msvc(RttiKind::CompleteObjectLocator), LayoutKind::CompleteObjectLocator);
+        assert_eq!(msvc(RttiKind::TypeDescriptor), LayoutKind::TypeDescriptor);
+        assert_eq!(msvc(RttiKind::ClassHierarchyDescriptor), LayoutKind::ClassHierarchyDescriptor);
+        assert_eq!(msvc(RttiKind::BaseClassArray), LayoutKind::BaseClassArray);
+        assert_eq!(msvc(RttiKind::BaseClassDescriptor), LayoutKind::BaseClassDescriptor);
         assert_eq!(
-            layout_kind(DataKind::Rtti, "??_R4Foo@@6B@"),
-            Some(LayoutKind::CompleteObjectLocator)
+            rtti_layout_kind(Abi::Itanium, RttiKind::TypeDescriptor),
+            LayoutKind::Other,
+            "the listing lays out MSVC structures only"
         );
-        assert_eq!(
-            layout_kind(DataKind::Rtti, "??_R0?AVFoo@@@8"),
-            Some(LayoutKind::TypeDescriptor)
-        );
-        assert_eq!(
-            layout_kind(DataKind::Rtti, "??_R3Foo@@8"),
-            Some(LayoutKind::ClassHierarchyDescriptor)
-        );
-        assert_eq!(layout_kind(DataKind::Rtti, "??_R2Foo@@8"), Some(LayoutKind::BaseClassArray));
-        assert_eq!(
-            layout_kind(DataKind::Rtti, "??_R1A@?0A@EA@Foo@@8"),
-            Some(LayoutKind::BaseClassDescriptor)
-        );
-        assert_eq!(layout_kind(DataKind::Rtti, "_ZTI3Foo"), Some(LayoutKind::Other));
-        assert_eq!(layout_kind(DataKind::IatSlot, "__imp_f"), None, "imports are named elsewhere");
     }
 
     #[test]
