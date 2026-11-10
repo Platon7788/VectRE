@@ -162,6 +162,7 @@ impl Program {
                 entry,
                 summary,
                 handler: handlers.contains(&entry),
+                known_noreturn: false,
             })
             .collect();
         solve_noreturn(&items)
@@ -351,7 +352,12 @@ fn a_summary_stops_mid_descent_without_a_partial_answer() {
 fn the_fixpoint_stops_without_a_partial_answer() {
     let empty = ExitSummary::default();
     let items: Vec<SummaryOf<'_>> = (0..10_000u64)
-        .map(|i| SummaryOf { entry: CODE + i, summary: &empty, handler: false })
+        .map(|i| SummaryOf {
+            entry: CODE + i,
+            summary: &empty,
+            handler: false,
+            known_noreturn: false,
+        })
         .collect();
     let polls = std::cell::Cell::new(0usize);
     let stop_now = || {

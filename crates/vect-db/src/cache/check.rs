@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use vect_cas::EpochStore;
 
 use super::products::{
-    Check, DiscoveryFacts, Fingerprints, Functions, HoleFunctions, NoReturn, PRODUCTS, Product,
-    RdexNamesOf, RefStrings, SeedNotes, Sig, Strings,
+    Check, CrtFactsOf, DiscoveryFacts, Fingerprints, Functions, HoleFunctions, NoReturn, PRODUCTS,
+    Product, RdexNamesOf, RefStrings, SeedNotes, Sig, Strings,
 };
 use super::{CacheState, CasState, served};
 use crate::queries::Function;
@@ -171,6 +171,9 @@ pub fn run_deferred_checks(db: &Database, img: ImageInput) -> CheckReport {
             "discovery_facts" => recheck::<DiscoveryFacts>(db, img, key, || {
                 crate::facts_query::discovery_facts_compute(db, img)
             }),
+            "crt_facts" => {
+                recheck::<CrtFactsOf>(db, img, key, || crate::crt_query::crt_facts_compute(db, img))
+            }
             "seed_diagnostics" => recheck::<SeedNotes>(db, img, key, || {
                 crate::layout_query::seed_diagnostics_compute(db, img)
             }),

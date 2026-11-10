@@ -18,7 +18,7 @@ use vect_decomp::{Decompiled, Partial};
 use vect_ir::{Cfg, CfgParts, ImageHashMap};
 
 use super::CasState;
-use crate::{CallFacts, FoundString, FunctionFingerprint, LocalFacts, RdexNames};
+use crate::{CallFacts, CrtFacts, FoundString, FunctionFingerprint, LocalFacts, RdexNames};
 
 /// Когда самопроверка пересчитывает попадание.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,33 +98,48 @@ macro_rules! plain {
 }
 
 // F24: версия 2 — поздние затравки `hole_prologue` ([`HoleFunctions`]).
-plain!(Functions, 0, "functions", "funcs", 2, Later, true, Vec<u64>);
+// F30c: 3 — затравки `crt_helper` (тела помощников CRT rdex, `crt_query`).
+plain!(Functions, 0, "functions", "funcs", 3, Later, true, Vec<u64>);
 // F30: голая проверка `/GS` больше не обработчик (rdex `frame_facts`) —
 // `noreturn` выводится и у таких функций, и CFG/сводки за ним меняются;
 // лифтер поднимает `clc`/`stc`/`cmc`.
-plain!(NoReturn, 2, "noreturn_functions", "noret", 2, Later, true, Vec<u64>);
-plain!(StackPurge, 3, "stack_purge", "purge", 2, Now, false, Option<u32>);
+// F30c: 3 — отчёт о сбое /GS с наблюдённым rdex невозвратом — затравка
+// точки (`crt_noreturn`); x86-проба alloca сдвигает `esp` в Low.
+plain!(NoReturn, 2, "noreturn_functions", "noret", 3, Later, true, Vec<u64>);
+plain!(StackPurge, 3, "stack_purge", "purge", 3, Now, false, Option<u32>);
 // CS-1: версия 2 — поле `summary` (локальная сводка); CS-2: 3 — зависимости
 // регистров и транзитивные входы сводки (`deps`, `passes`); F30: 4.
-plain!(Local, 5, "local_facts", "local", 4, Now, false, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 2, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 2, Later, false, Partial<Signature>);
-// STR-2: версия 2 — письменности вне прежней таблицы.
-plain!(Strings, 9, "all_strings", "strings", 2, Later, true, Vec<FoundString>);
-plain!(Fingerprints, 10, "fingerprints", "fprints", 2, Later, true, Vec<FunctionFingerprint>);
-plain!(RefStrings, 11, "referenced_strings", "refstr", 1, Later, true, Vec<FoundString>);
+// F30c: Local 5, Calls 3, Sig 3 — сдвиг x86-пробы alloca в Low, кадр видит
+// вычитание значения, равного константе (`sub rsp, rax`).
+plain!(Local, 5, "local_facts", "local", 5, Now, false, LocalFacts);
+plain!(Calls, 6, "call_facts", "calls", 3, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 3, Later, false, Partial<Signature>);
+// STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
+// ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
+// при прежнем ответе на прежних образцах.
+plain!(Strings, 9, "all_strings", "strings", 3, Later, true, Vec<FoundString>);
+// F30c: Fingerprints 3, RefStrings 2 — список функций (затравки `crt_helper`).
+plain!(Fingerprints, 10, "fingerprints", "fprints", 3, Later, true, Vec<FunctionFingerprint>);
+plain!(RefStrings, 11, "referenced_strings", "refstr", 2, Later, true, Vec<FoundString>);
 // CAS-1b: что открытие больше не считает само — карта функций rdex (имена),
 // штамп индекса функций и отказы читателей семян стоят секунды rdex на
 // большом образе (R39), а переоткрытие с кэшем их не ждёт.
-plain!(RdexNamesOf, 12, "rdex_names", "rnames", 1, Later, true, RdexNames);
+plain!(RdexNamesOf, 12, "rdex_names", "rnames", 2, Later, true, RdexNames);
 // F24: версия 2 — штамп пишет `FACTS_VERSION` (23 -> 24): ответ меняется с
 // каждой версией фактов по построению (индекс функций пересчитается раз).
-// F25: версия 3 — то же, 24 -> 25. F30: 4 — 25 -> 30.
-plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 4, Later, true, String);
-plain!(SeedNotes, 14, "seed_diagnostics", "seednote", 1, Later, true, Vec<String>);
+// F25: версия 3 — то же, 24 -> 25. F30: 4 — 25 -> 30. F30c: 5 — корпус
+// (`frames-*`, см. `Strings`).
+plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 5, Later, true, String);
+// F30c: 2 — корпус (`frames-*`, см. `Strings`).
+plain!(SeedNotes, 14, "seed_diagnostics", "seednote", 2, Later, true, Vec<String>);
 // F24: функции, найденные только с затравок `hole_prologue` (подмножество
-// `functions`; провенанс без пересчёта обхода на тёплом открытии).
-plain!(HoleFunctions, 15, "hole_functions", "holes", 1, Later, true, Vec<u64>);
+// `functions`; провенанс без пересчёта обхода на тёплом открытии). F30c: 2 —
+// затравки `crt_helper` раньше поздних.
+plain!(HoleFunctions, 15, "hole_functions", "holes", 2, Later, true, Vec<u64>);
+// F30c: факты помощников CRT rdex (`crt_query`) — сдвиги x86-проб alloca,
+// невозврат отчёта /GS, затравки; без продукта подъём x86-функции на
+// тёплом открытии строил бы карту функций rdex (как `rdex_names`).
+plain!(CrtFactsOf, 16, "crt_facts", "crt", 1, Later, true, CrtFacts);
 
 /// CFG: блоки и вход ([`Cfg::to_parts`]); производные таблицы — заново.
 pub(crate) struct CfgOf;
@@ -133,7 +148,8 @@ impl Product for CfgOf {
     const NAME: &'static str = "cfg";
     const TAG: Tag = tag("cfg");
     // F30: 2 — блоки кончаются у вызовов новых `noreturn` (см. `NoReturn`).
-    const VERSION: u32 = 2;
+    // F30c: 3 — то же для отчёта о сбое /GS (`crt_noreturn`).
+    const VERSION: u32 = 3;
     const CHECK: Check = Check::Now;
     type Value = Cfg;
     fn encode(v: &Cfg) -> Option<Vec<u8>> {
@@ -151,7 +167,8 @@ impl Product for CallPurges {
     const INDEX: usize = 4;
     const NAME: &'static str = "call_purges";
     const TAG: Tag = tag("cpurges");
-    const VERSION: u32 = 1;
+    /// 2 — F30c: вызов x86-пробы alloca снятия не спрашивает (сдвиг в Low).
+    const VERSION: u32 = 2;
     const CHECK: Check = Check::Now;
     type Value = ImageHashMap<u64, u32>;
     fn encode(v: &Self::Value) -> Option<Vec<u8>> {
@@ -174,8 +191,9 @@ impl Product for Decompile {
     const NAME: &'static str = "decompile";
     const TAG: Tag = tag("decomp");
     /// 2 — CS-3: SSA декомпиляции сохраняет сквозь вызов то, что сводка
-    /// вызываемого доказанно не трогает.
-    const VERSION: u32 = 2;
+    /// вызываемого доказанно не трогает. 3 — F30c (сдвиг пробы alloca,
+    /// кадр через `sub rsp, rax`, невозврат отчёта /GS).
+    const VERSION: u32 = 3;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;
@@ -188,7 +206,7 @@ impl Product for Decompile {
 }
 
 /// Все продукты — по индексу.
-pub const PRODUCTS: [ProductInfo; 16] = [
+pub const PRODUCTS: [ProductInfo; 17] = [
     info::<Functions>(),
     info::<CfgOf>(),
     info::<NoReturn>(),
@@ -205,6 +223,7 @@ pub const PRODUCTS: [ProductInfo; 16] = [
     info::<DiscoveryFacts>(),
     info::<SeedNotes>(),
     info::<HoleFunctions>(),
+    info::<CrtFactsOf>(),
 ];
 
 const fn info<P: Product>() -> ProductInfo {
@@ -218,7 +237,7 @@ const _: () = {
     assert!(Calls::INDEX == 6 && Sig::INDEX == 7 && Decompile::INDEX == 8);
     assert!(Strings::INDEX == 9 && Fingerprints::INDEX == 10 && RefStrings::INDEX == 11);
     assert!(RdexNamesOf::INDEX == 12 && DiscoveryFacts::INDEX == 13 && SeedNotes::INDEX == 14);
-    assert!(HoleFunctions::INDEX == 15);
+    assert!(HoleFunctions::INDEX == 15 && CrtFactsOf::INDEX == 16);
 };
 
 /// Предел записей продуктов с LRU (`vect_cas::Limits::keep`).

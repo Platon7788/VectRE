@@ -7,7 +7,7 @@ B0 — `crates/vect-db/tests/corpus_gate.rs`: доля функций PDB, на�
 
 ## Состав
 
-`corpus/src/*.c` — тринадцать самостоятельных программ, по одной конструкции
+`corpus/src/*.c` — четырнадцать самостоятельных программ, по одной конструкции
 на каждую: `cond` (if/else, `&&`/`||`), `loops` (while/do/for, break/continue),
 `switch` (плотный, разреженный, с проваливанием, диапазоны), `calls`
 (0–6 аргументов, int/long long/char, callee-saved), `recursion`, `structs`,
@@ -16,7 +16,9 @@ B0 — `crates/vect-db/tests/corpus_gate.rs`: доля функций PDB, на�
 `__stdcall`/`__fastcall`/`__cdecl`, смешанные int/double, неиспользуемые
 параметры, широкие и узкие возвраты, `float`, указатель, void, семь
 аргументов, `noreturn`; на x64 `__stdcall` и `__fastcall` компилятор
-игнорирует — там всё Win64). `main` зовёт каждую функцию с
+игнорирует — там всё Win64), `frames` (кадры больше страницы и `_alloca`:
+проба стека CRT `_chkstk`/`_alloca_probe_16`, на x86 она сама опускает
+`esp` — F30c). `main` зовёт каждую функцию с
 аргументами из `argc` и возвращает сумму; `printf` нет. Функции помечены
 `__declspec(noinline)`: иначе `/O1`/`/O2` встраивают всё в `main`, и
 сверять становится нечего; тело каждой функции при этом оптимизируется как
@@ -35,10 +37,10 @@ sha256 `9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30`
 
 | программа | архитектуры | оптимизация |
 |---|---|---|
-| тринадцать `src/*.c` | x64, x86 | `/Od`, `/O1`, `/O2` |
+| четырнадцать `src/*.c` | x64, x86 | `/Od`, `/O1`, `/O2` |
 | lua | x64, x86 | `/Od`, `/O2` |
 
-Итого 82 бинаря: `corpus/build/<name>-<arch>-<opt>.exe` и `.pdb` рядом.
+Итого 88 бинарей: `corpus/build/<name>-<arch>-<opt>.exe` и `.pdb` рядом.
 
 Флаги: `cl /nologo /utf-8 /W3 /Zi /MD /Gy /<opt> /D_CRT_SECURE_NO_WARNINGS`,
 `/link /DEBUG:FULL /INCREMENTAL:NO /OPT:REF /OPT:ICF /PDBALTPATH:%_PDB%`.
@@ -114,6 +116,6 @@ cargo xtask traps --rebuild
 
 ## Размер
 
-`corpus/build` — 44.1 МБ на диске (78 маленьких: exe 9–16 КБ, pdb
+`corpus/build` — 47 МБ на диске (84 маленьких: exe 9–16 КБ, pdb
 450–510 КБ; lua: exe 246–334 КБ, pdb 1.3–1.9 МБ; ловушки: exe 12–16 КБ,
 pdb 530–545 КБ). В git — 5.2 МБ (весь `corpus/` — 5.5); предел 60 МБ.

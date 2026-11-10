@@ -47,7 +47,7 @@ struct Cli {
     prof: Option<PathBuf>,
     /// Отчёт о времени анализа (LOG-1) после вывода команды, в stderr: по
     /// фазе (открытие, поиск функций, перепись) строка человеку и машинная
-    /// `perf v=4 …` с версией и коммитом; см. `docs/perf-log.md`. stdout
+    /// `perf v=5 …` с версией и коммитом; см. `docs/perf-log.md`. stdout
     /// команды не меняется.
     #[arg(long, global = true)]
     perf: bool,

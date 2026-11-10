@@ -1426,3 +1426,16 @@ R42 (сдвиг `PRODUCER_DIGEST` — эпоха кэша сменилась с�
 8. **`mapped_data_directory` в фасад.** Директория модуля дампа по слоту
    заголовка — у нас `Image::exception_directory_at` читает 8 байт слота по
    `mapped_headers(..).directory_slot_rva(3)` сам.
+9. **R22 · слепой проход не предлагает `_alloca_probe_16`/`_8`
+   (F30c, 2026-11-10).** На `corpus/build/frames-x86-{Od,O1,O2}.exe`
+   (MSVC 19.x, `/MD`) без символов `crt_helpers` находит и сертифицирует
+   `_chkstk`/`_alloca_probe` (якорь `mov eax, N; call`), но выравнивающую
+   пробу (`push ecx; lea ecx,[esp+8]; sub ecx,eax; and ecx,0Fh; add eax,ecx;
+   sbb ecx,ecx; or eax,ecx; pop ecx; jmp _alloca_probe`) не предлагает даже
+   кандидатом. С PDB она — `AllocaProbeAligned { align: 16 }`, `Observed`.
+   Вызов её у `_alloca` переменного размера (`mov eax, edi; call
+   _alloca_probe_16`) — якорь, которого нет в `AnchorShape`; либо
+   переходник «выровнять `eax` и `jmp` в сертифицированную пробу» как
+   форма тела. Без неё вызов в образе без PDB остаётся обычным, и SP за
+   ним — «не знаем» (у нас это честно, но кадр теряется раньше, чем
+   нужно).

@@ -152,6 +152,7 @@
 const _: () = assert!(rdex::facts::FACTS_VERSION == 30);
 
 mod cancel;
+mod crt;
 mod data_map;
 mod debug_dir;
 mod directories;

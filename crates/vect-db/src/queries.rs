@@ -271,6 +271,8 @@ pub(crate) struct SeedSets {
     pub(crate) pointers: Vec<u64>,
     pub(crate) pdata: Vec<u64>,
     pub(crate) pdb: Vec<u64>,
+    /// Тела помощников CRT, сертифицированные rdex (`crt_query`, F30c).
+    pub(crate) crt: Vec<u64>,
     pub(crate) user: Vec<u64>,
     /// Начала по прологу в исполняемых секциях без единой доверенной
     /// затравки (DUMP-SEED); все — и в `checked`.
@@ -293,6 +295,7 @@ impl SeedSets {
                 + self.loader.len()
                 + self.pdata.len()
                 + self.pdb.len()
+                + self.crt.len()
                 + self.user.len()
                 + self.scan.len(),
         );
@@ -301,6 +304,7 @@ impl SeedSets {
         seeds.extend_from_slice(&self.loader);
         seeds.extend_from_slice(&self.pdata);
         seeds.extend_from_slice(&self.pdb);
+        seeds.extend_from_slice(&self.crt);
         seeds.extend_from_slice(&self.user);
         seeds.extend_from_slice(&self.scan);
         seeds
@@ -382,6 +386,7 @@ pub(crate) fn seed_sets(db: &dyn Db, img: ImageInput) -> SeedSets {
         pointers,
         pdata,
         pdb,
+        crt: crate::crt_query::crt_bodies(db, img).to_vec(),
         user,
         scan: Vec::new(),
         holes: Vec::new(),
@@ -756,10 +761,19 @@ pub(crate) fn noreturn_compute(db: &dyn Db, img: ImageInput) -> Vec<u64> {
             exit_summary_of(db, img, e, slots, &stop)
         })
         .collect();
+    // F30c: отчёт о сбое /GS, чей невозврат rdex наблюдал (`crt_noreturn`),
+    // — затравка точки: невозвратный, даже если наша сводка видит у него
+    // обычный выход, и его вызывающие решаются уже с этим фактом.
+    let known = crate::crt_noreturn(db, img);
     let items: Vec<SummaryOf<'_>> = nodes
         .iter()
         .zip(&summaries)
-        .map(|(&entry, summary)| SummaryOf { entry, summary, handler: has_handler(entry) })
+        .map(|(&entry, summary)| SummaryOf {
+            entry,
+            summary,
+            handler: has_handler(entry),
+            known_noreturn: known.binary_search(&entry).is_ok(),
+        })
         .collect();
     let mut out = solve_noreturn_until(&items, &stop).unwrap_or_else(|| crate::cancel::unwind(db));
     out.retain(|e| found.binary_search(e).is_ok());
@@ -801,7 +815,11 @@ pub(crate) fn lift_of<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -
     crate::cancel::poll(db);
     let bits = img.parsed(db).bits();
     let dis = disassembler(bits);
-    lift_function(&PageSource::new(db, img), &dis, cfg(db, img, f), &X86Lifter::new(bits))
+    let low =
+        lift_function(&PageSource::new(db, img), &dis, cfg(db, img, f), &X86Lifter::new(bits));
+    // F30c: x86-проба alloca опускает `esp` на `eax` — сдвиг перед вызовом
+    // (`crt_query`); на x64 таблица пуста, и Low тот же.
+    vect_analysis::apply_call_sp_effects(low, crate::call_sp_effects(db, img))
 }
 
 /// `ret imm` функции `f` по её Low: `imm`, если все её `Return` согласны,
@@ -851,7 +869,10 @@ pub(crate) fn purges_of(db: &dyn Db, img: ImageInput, low: &LiftedFunc) -> Image
             continue;
         }
         let Some(target) = op.inputs.first().filter(|t| t.space == Space::Const) else { continue };
-        if found.binary_search(&target.offset).is_err() {
+        // Проба alloca: сдвиг уже в Low (`lift_of`), её `ret` — не `ret N`.
+        if found.binary_search(&target.offset).is_err()
+            || crate::crt_query::is_sp_shift_target(db, img, target.offset)
+        {
             continue;
         }
         let purge = stack_purge(db, img, Function::new(db, target.offset)).unwrap_or(0);

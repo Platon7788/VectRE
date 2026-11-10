@@ -82,6 +82,7 @@ mod passes;
 mod prologue;
 mod purge;
 pub mod scc;
+mod sp_effects;
 mod ssa_build;
 mod ssa_metrics;
 
@@ -103,5 +104,6 @@ pub use noreturn::{
 pub use passes::{eliminate_dead, fold_conditions, propagate_copies, run_passes};
 pub use prologue::{hole_starts, seedless_starts};
 pub use purge::stack_purge;
+pub use sp_effects::{CallSpEffects, SpShift, apply_call_sp_effects};
 pub use ssa_build::{SsaBuildError, build_ssa, build_ssa_with_keeps, build_ssa_with_purges};
 pub use ssa_metrics::{FlagMetrics, flag_metrics};

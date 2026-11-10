@@ -107,7 +107,10 @@ impl Direct {
 fn functions_and_bounds_agree_with_the_cores() {
     each_image(|path, db, img| {
         let image: &Image = img.parsed(&db);
-        let direct = Direct::of(image, vect_db::queries::function_chunks(&db, img));
+        let mut direct = Direct::of(image, vect_db::queries::function_chunks(&db, img));
+        // F30c: тела помощников CRT rdex — затравки обнаружения (источник
+        // `crt_helper`); ядро их не выводит, запрос сеет из `crt_facts`.
+        direct.seeds.extend(&vect_db::crt_facts(&db, img).bodies);
         assert_eq!(function_bounds(&db, img), &direct.bounds, "{path}");
         // Бинарный поиск по `bounds_by_start` = прежний линейный `find`.
         let by_start = bounds_by_start(&db, img);
@@ -128,7 +131,17 @@ fn functions_and_bounds_agree_with_the_cores() {
             chunks,
         );
         assert!(!expected.is_empty(), "{path}: no functions found");
-        assert_eq!(functions(&db, img), &expected, "{path}");
+        // Поздние затравки `hole_prologue` (F24) ядро без них не выводит:
+        // их функции — отдельный продукт, остальное — то же множество
+        // (SysWOW64 `notepad.exe`: с функциями CRT в пробеле нашёлся
+        // hot-patch пролог 0x40a8f8).
+        let holes = vect_db::queries::hole_functions(&db, img);
+        let found: Vec<u64> = functions(&db, img)
+            .iter()
+            .copied()
+            .filter(|a| holes.binary_search(a).is_err())
+            .collect();
+        assert_eq!(found, expected, "{path}");
     });
 }
 

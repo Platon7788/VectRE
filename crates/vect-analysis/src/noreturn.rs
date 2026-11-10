@@ -399,12 +399,18 @@ fn hard_trap(code: &dyn CodeSource, addr: u64) -> bool {
     matches!(code.bytes_at(addr, 2).as_deref(), Some([0x0F, 0x0B | 0xB9 | 0xFF] | [0xCD, 0x29]))
 }
 
-/// Функция на вход неподвижной точки: начало, сводка и есть ли у неё
-/// обработчик исключений по таблицам образа (x64 `.pdata`).
+/// Функция на вход неподвижной точки: начало, сводка, есть ли у неё
+/// обработчик исключений по таблицам образа (x64 `.pdata`) и известен ли
+/// её невозврат извне.
 pub struct SummaryOf<'a> {
     pub entry: u64,
     pub summary: &'a ExitSummary,
     pub handler: bool,
+    /// Невозврат — внешний факт (rdex наблюдал его на прогонах: отчёт о
+    /// сбое /GS, F30c), а не вывод из сводки: функция остаётся
+    /// невозвратной, что бы сводка ни видела, и её вызывающие решаются уже
+    /// с ним. Обработчик исключений его не отменяет — факт сильнее.
+    pub known_noreturn: bool,
 }
 
 /// Начала функций, которые не возвращаются, по возрастанию — наименьшая
@@ -456,7 +462,7 @@ pub fn solve_noreturn_until(
             eh |= functions[c as usize].summary.seh_frame;
             callers[c as usize].push(i as u32);
         }
-        returns[i] = eh;
+        returns[i] = eh && !f.known_noreturn;
     }
     let mut work: Vec<u32> = (0..n as u32).rev().collect();
     let mut queued = vec![true; n];
@@ -465,7 +471,7 @@ pub fn solve_noreturn_until(
             return None;
         }
         queued[i as usize] = false;
-        if returns[i as usize] {
+        if returns[i as usize] || functions[i as usize].known_noreturn {
             continue;
         }
         let noreturn = |t: u64| index.get(&t).is_some_and(|&j| !returns[j as usize]);

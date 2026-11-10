@@ -33,7 +33,9 @@
 //!    `Copy` → `rel(in0)`; `IntAdd(v, Const c)`/
 //!    `IntAdd(Const c, v)` → `Known(k + sext(c))`, `IntSub(v, Const c)` →
 //!    `Known(k − sext(c))`, где `sext` — по `size` константы
-//!    (`0xFFFF_FFF8:4` — это −8); `SubPiece(v, Const 0)` при `out.size ==
+//!    (`0xFFFF_FFF8:4` — это −8); `Const c` здесь — и значение, равное
+//!    константе (`consts`: `sub rsp, rax` после `mov eax, N` у кадра больше
+//!    страницы, сдвиг x86-пробы alloca `esp − eax`, F30c); `SubPiece(v, Const 0)` при `out.size ==
 //!    ptr` → `rel(v)` (x86 читает `esp` как младшие четыре байта
 //!    восьмибайтового слота); `Piece(hi, lo)` при `lo.size == ptr` →
 //!    `rel(lo)` (x86 пишет `esp` обратно в слот); `IntZExt`/`IntSExt` при
@@ -175,6 +177,7 @@ use crate::abi::{Abi, Convention};
 use crate::{Budget, Diagnostic, DiagnosticKind, Exhausted, Meter, Partial};
 
 mod calls;
+mod consts;
 mod stack_slots;
 
 use calls::call_sites;
@@ -502,12 +505,31 @@ fn sext(value: u64, size: u16) -> i64 {
 
 /// Правило шага 2 для операции с выходом: аффинное — если подошло, иначе
 /// [`derived`].
-fn transfer(ssa: &SsaFunc, abi: &Abi, rel: &[Rel], op: &SsaOp, out: ValueId) -> Rel {
+///
+/// `consts` — значения, равные константе ([`consts::values`]): слагаемое
+/// `IntAdd`/`IntSub` с SP может быть таким значением (`sub rsp, rax` после
+/// `mov eax, N`, сдвиг x86-пробы alloca `esp - eax`).
+fn transfer(
+    ssa: &SsaFunc,
+    abi: &Abi,
+    rel: &[Rel],
+    consts: &[Option<u64>],
+    op: &SsaOp,
+    out: ValueId,
+) -> Rel {
     let ptr = abi.ptr;
+    // Слагаемое: операнд-константа или значение, равное константе, —
+    // знаково по своей ширине, как `const_in`.
+    let addend = |i: usize| {
+        const_in(op, i).or_else(|| {
+            let v = value_in(op, i)?;
+            Some(sext((*consts.get(v.index())?)?, size_of(ssa, v)?))
+        })
+    };
     let affine = match op.code {
         OpCode::Copy => value_in(op, 0).map(|v| rel_of(rel, v)),
         OpCode::IntAdd => {
-            match (value_in(op, 0), const_in(op, 1), const_in(op, 0), value_in(op, 1)) {
+            match (value_in(op, 0), addend(1), addend(0), value_in(op, 1)) {
                 (Some(v), Some(c), _, _) | (_, _, Some(c), Some(v)) => {
                     Some(rel_of(rel, v).shift(c))
                 }
@@ -524,7 +546,7 @@ fn transfer(ssa: &SsaFunc, abi: &Abi, rel: &[Rel], op: &SsaOp, out: ValueId) -> 
                 _ => None,
             }
         }
-        OpCode::IntSub => match (value_in(op, 0), const_in(op, 1)) {
+        OpCode::IntSub => match (value_in(op, 0), addend(1)) {
             (Some(v), Some(c)) => Some(rel_of(rel, v).shift(c.wrapping_neg())),
             _ => None,
         },
@@ -576,6 +598,7 @@ fn derived(rel: &[Rel], op: &SsaOp) -> Rel {
 /// изменившегося значения, и последний «проверочный» проход не нужен.
 /// Правило `Bottom` не тронуто: пересчёт — тот же [`transfer`].
 fn fixpoint(ssa: &SsaFunc, abi: &Abi, rel: &mut [Rel], meter: &mut Meter) -> Result<(), Exhausted> {
+    let consts = consts::values(ssa);
     // Узлы в порядке полного прохода: φ блока, затем его операции с выходом.
     enum Node {
         Phi(usize, usize),
@@ -633,7 +656,7 @@ fn fixpoint(ssa: &SsaFunc, abi: &Abi, rel: &mut [Rel], meter: &mut Meter) -> Res
                 Node::Op(bi, oi) => {
                     let op = &ssa.blocks[bi].ops[oi];
                     let Some(out) = op.output else { continue };
-                    (out, transfer(ssa, abi, rel, op, out))
+                    (out, transfer(ssa, abi, rel, &consts, op, out))
                 }
             };
             if update(rel, out, new) {
