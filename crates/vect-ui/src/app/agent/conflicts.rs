@@ -134,7 +134,7 @@ fn columns(loc: Locale) -> [ColumnDef; 6] {
         ColumnDef::new(loc.t(Key::ColKind)).min(60.0).sortable(true),
         ColumnDef::new(loc.t(Key::ConflictColLast)).stretch(1.0).min(80.0).sortable(true),
         ColumnDef::new(loc.t(Key::ConflictColWho)).stretch(1.0).min(80.0).sortable(true),
-        ColumnDef::new("").fixed(64.0).hideable(false),
+        ColumnDef::new("").min(84.0).hideable(false),
     ]
 }
 
