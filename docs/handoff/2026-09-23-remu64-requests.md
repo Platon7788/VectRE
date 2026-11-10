@@ -1423,3 +1423,6 @@ R42 (сдвиг `PRODUCER_DIGEST` — эпоха кэша сменилась с�
    секции и считать 12·i.
 7. **x86-поиск (FACTS 30).** Ждём набор 3 по clang-cl `/INCREMENTAL`;
    до него — как в HANDOFF «FACTS 30 status».
+8. **`mapped_data_directory` в фасад.** Директория модуля дампа по слоту
+   заголовка — у нас `Image::exception_directory_at` читает 8 байт слота по
+   `mapped_headers(..).directory_slot_rva(3)` сам.
