@@ -168,7 +168,7 @@ local scratch and never required to build, test or pass a gate.
   ребёнку свой `VECTRE_APP_DIR` — `vect_perf::app_dir::test_command(bin)` или
   `.env(APP_DIR_ENV, vect_perf::app_dir::for_tests())`; иначе ребёнок читает и
   **удаляет** крошки владельца (`…\VectRE\crumbs`) и печатает их в свой stderr.
-Перед тяжёлой сборкой проверить свободное место на D:/E:; `target` ≤ 40 ГБ
+Перед тяжёлой сборкой проверить свободное место на D:/E:; `target` ≤ 75 ГБ (владелец 2026-11-10, было 40)
 (TGT-1: тесты — только таблицы строк; `check` ~35 ГБ, `check` + `gates` —
 пик ~43 ГБ, страж снимает `incremental` `debug` перед поздними воротами).
 

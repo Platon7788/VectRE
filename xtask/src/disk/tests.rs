@@ -24,7 +24,7 @@ fn levels() {
 /// месту.
 #[test]
 fn a_target_above_the_cap_is_swept_even_with_space_to_spare() {
-    let (soft, hard, cap) = (25 * GB, 8 * GB, Some(40 * GB));
+    let (soft, hard, cap) = (25 * GB, 8 * GB, Some(75 * GB));
     let plenty = 300 * GB;
     let d = decide(plenty, Some(40 * GB), soft, hard, cap);
     assert_eq!(d, Decision { level: Level::Ok, over_cap: false });
@@ -40,8 +40,8 @@ fn a_target_above_the_cap_is_swept_even_with_space_to_spare() {
     assert_eq!(d, Decision { level: Level::Low, over_cap: false });
     assert!(d.sweep());
     assert_eq!(decide(GB, Some(70 * GB), soft, hard, cap).level, Level::Critical);
-    // Предел из окружения: по умолчанию 40 ГБ, `0` — выключен, мусор — ошибка.
-    assert_eq!(target_cap(|_| None).unwrap(), Some(40 * GB));
+    // Предел из окружения: по умолчанию 75 ГБ, `0` — выключен, мусор — ошибка.
+    assert_eq!(target_cap(|_| None).unwrap(), Some(75 * GB));
     assert_eq!(target_cap(|k| (k == CAP_ENV).then(|| "12".into())).unwrap(), Some(12 * GB));
     assert_eq!(target_cap(|k| (k == CAP_ENV).then(|| "0".into())).unwrap(), None);
     assert!(target_cap(|k| (k == CAP_ENV).then(|| "big".into())).is_err());
