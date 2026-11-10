@@ -49,6 +49,9 @@ egui-listing = { path = "../egui-custom-mods/egui-listing" }
 # (`fonts::install`, официальный провайдер egui 0.37) — явно.
 egui-host = { path = "../egui-custom-mods/egui-host", default-features = false, features = ["tray", "accesskit", "system-fonts"] }
 egui-tabs    = { path = "../egui-custom-mods/egui-tabs" }
+# UI-M1: главное меню в заголовке окна — данные вместо колбэков, «…» при
+# нехватке места, Alt/F10, единственный владелец глобальных сочетаний.
+egui-menu    = { path = "../egui-custom-mods/egui-menu" }
 # ICONS-1: значки Material Symbols Rounded (рейл, чипы, кнопки) — шрифт через
 # FontProvider egui 0.37 (переживает `set_fonts`), вместо egui_material_icons.
 egui-icons   = { path = "../egui-custom-mods/egui-icons" }

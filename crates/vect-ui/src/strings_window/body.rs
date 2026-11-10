@@ -127,7 +127,8 @@ pub(super) fn body(
             let what = if mods.shift { CopyAs::AddrText } else { CopyAs::Text };
             copy(ui.ctx(), what, &cx, &order, &win.table, &cols, win.copy_limits);
         }
-        let xref = ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::X));
+        let x = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::X);
+        let xref = egui_mods_core::shortcut::consume_first(ui.ctx(), &[(x, ())]).is_some();
         if xref && let Some(addr) = win.table.cursor().and_then(addr_of) {
             action = Some(StringsAction::Xrefs(addr));
         }

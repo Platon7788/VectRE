@@ -1,4 +1,5 @@
-//! Полосы инструментов вкладки и навигатора, горячие клавиши, пауза, «несохранённое».
+//! Полосы инструментов вкладки и навигатора, пауза, «несохранённое». Горячие
+//! клавиши чипов ловит главное меню в заголовке (`app/main_menu.rs`).
 
 use egui::Ui;
 use egui_icons::icons::ICON_SEARCH;
@@ -11,74 +12,6 @@ use crate::navmap::{NavKey, NavSection};
 use crate::view::LoadState;
 
 impl App {
-    pub(super) fn consume_tool_hotkeys(&mut self, ui: &Ui) {
-        if ui.ctx().text_edit_focused() {
-            return;
-        }
-        // F3 под указателем над окном профайлера — поиск зоны egui-prof, не
-        // окно графа (EXT-1).
-        let over_profiler = crate::profiling::pointer_over_window(ui.ctx());
-        let (f2, f3, f4, f5, f6, ctrl_f, ctrl_s, ctrl_shift_s, ctrl_r) = ui.ctx().input(|i| {
-            let s = i.key_pressed(egui::Key::S) && i.modifiers.command;
-            (
-                i.key_pressed(egui::Key::F2),
-                i.key_pressed(egui::Key::F3) && !over_profiler,
-                i.key_pressed(egui::Key::F4),
-                i.key_pressed(egui::Key::F5),
-                i.key_pressed(egui::Key::F6),
-                i.key_pressed(egui::Key::F) && i.modifiers.command,
-                // MP-2: Ctrl+Shift+S — «Сохранить всё», не ещё и Ctrl+S.
-                s && !i.modifiers.shift,
-                s && i.modifiers.shift,
-                i.key_pressed(egui::Key::R) && i.modifiers.command,
-            )
-        });
-        if ctrl_shift_s && !self.view.projects().is_empty() {
-            self.save_all();
-        }
-        if self.view.current_tab().is_some() {
-            if f2 {
-                self.begin_rename();
-            }
-            if f3 {
-                self.graph_open = !self.graph_open;
-            }
-            if f4 {
-                self.hex_open = !self.hex_open;
-            }
-            if f5 {
-                self.xrefs_open = !self.xrefs_open;
-            }
-            if f6 {
-                self.c_open = !self.c_open;
-            }
-            if ctrl_s {
-                self.save_now();
-            }
-        }
-        if ctrl_f {
-            self.search_open = true;
-        }
-        if ctrl_r {
-            self.reload_project_overlay();
-        }
-        // UI-5: Ctrl+Shift+H — «Кучи» (только дамп), Ctrl+Shift+W — «где
-        // этот адрес» для курсора листинга.
-        let ctrl_shift = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
-        let heaps = egui::KeyboardShortcut::new(ctrl_shift, egui::Key::H);
-        let where_ = egui::KeyboardShortcut::new(ctrl_shift, egui::Key::W);
-        if self.view.current_tab().is_some_and(|id| self.is_dump_tab(id))
-            && ui.ctx().input_mut(|i| i.consume_shortcut(&heaps))
-        {
-            self.open_heaps_window();
-        }
-        if self.view.current_tab().is_some() && ui.ctx().input_mut(|i| i.consume_shortcut(&where_))
-        {
-            self.where_listing_cursor(ui.ctx());
-        }
-        self.consume_window_hotkeys(ui);
-    }
-
     /// «Пауза» на панели инструментов: идущий автоанализ — только после
     /// подтверждения (`ConfirmKind::PauseAutoanalyze`); стоящий на паузе —
     /// продолжается сразу, как и раньше.

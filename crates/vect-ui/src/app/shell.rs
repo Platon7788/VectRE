@@ -6,6 +6,7 @@ use std::time::Instant;
 use egui::{Frame, Margin, RichText, Ui};
 
 use super::drop::{sample_dialog, vectre_dialog};
+use super::main_menu::MenuAction;
 use super::{App, DLG_OPEN, LEFT_GAP, LEFT_PAD, Phase, SETTINGS_SAVE_DEBOUNCE, SPLASH_HOLD};
 use crate::chrome;
 use crate::confirm::{self, ConfirmChoice, ConfirmKind};
@@ -115,7 +116,25 @@ impl App {
         self.consume_file_drops(ui);
         let window_rect = ui.max_rect();
         let chrome_style = chrome::style(tokens);
-        chrome::titlebar(ui, frame, &chrome_style, self.locale());
+        // UI-M1: главное меню в заголовке — единственный владелец глобальных
+        // горячих клавиш; рисуется первым, раньше панелей и окон кадра.
+        let menus = self.main_menu(ui.ctx());
+        let trailing = [
+            chrome::Trailing {
+                glyph: egui_icons::icons::ICON_SETTINGS.codepoint,
+                label: self.locale().t(Key::NavSettings),
+                action: MenuAction::Settings,
+            },
+            chrome::Trailing {
+                glyph: egui_icons::icons::ICON_MONITORING.codepoint,
+                label: self.locale().t(Key::ProfilerTitle),
+                action: MenuAction::Profiler,
+            },
+        ];
+        let picked = chrome::titlebar(ui, frame, &chrome_style, self.locale(), &menus, &trailing);
+        if let Some(action) = picked {
+            self.run_menu_action(action, &ui.ctx().clone());
+        }
 
         // Bottom bar before the left rail, otherwise the rail eats the
         // strip the status bar owns (same order as E-NxT MainShell).
@@ -176,7 +195,6 @@ impl App {
         self.show_drop_target(ui.ctx());
         self.show_region_ask(ui.ctx());
         self.show_console(ui, tokens);
-        self.consume_tool_hotkeys(ui);
         self.show_graph(ui, tokens);
         self.show_c(ui, tokens);
         self.show_hex(ui, tokens);
@@ -263,21 +281,6 @@ impl App {
 
     /// Current analysis: Functions + image tabs + listing/graph/C/hex + xrefs.
     fn analysis_shell(&mut self, ui: &mut Ui) {
-        // У листинга в фокусе `Alt+←/→` — его собственная история переходов
-        // (адресная, IDA); история функций каркаса — когда фокус не там.
-        if !ui.ctx().text_edit_focused() && !self.listing_has_focus(ui.ctx()) {
-            let (back, forward) = ui.ctx().input(|i| {
-                let alt = i.modifiers.alt;
-                (
-                    alt && i.key_pressed(egui::Key::ArrowLeft),
-                    alt && i.key_pressed(egui::Key::ArrowRight),
-                )
-            });
-            let moved = (back && self.view.nav_back()) || (forward && self.view.nav_forward());
-            if moved {
-                self.focus_current_function();
-            }
-        }
         // Sample tabs only appear once an image/project is open. Until then
         // show a quiet home — not empty Listing/Graph/C/Hex with "computing".
         if self.view.images().is_empty() {

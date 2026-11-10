@@ -173,6 +173,9 @@ pub struct App {
     nav: NavState,
     settings: Settings,
     settings_open: bool,
+    /// UI-M1: профайлер переключён из меню / F11 / заголовка в этом кадре;
+    /// забирает хост (`take_profiler_toggle`).
+    profiler_toggle: bool,
     settings_tab: settings::SettingsTab,
     project_open: bool,
     project_modal: ProjectModalState,
@@ -498,6 +501,7 @@ impl App {
             nav: NavState::default(),
             settings,
             settings_open: false,
+            profiler_toggle: false,
             settings_tab: settings::SettingsTab::Program,
             project_open: false,
             project_modal: ProjectModalState::for_app(),
@@ -789,6 +793,7 @@ mod knowledge_moves;
 mod listing;
 pub(crate) mod listing_recovery;
 mod listing_xrefs;
+pub(crate) mod main_menu;
 mod memory;
 mod messages;
 mod notices;

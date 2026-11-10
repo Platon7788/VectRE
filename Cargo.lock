@@ -1404,6 +1404,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-menu"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-mods-core",
+]
+
+[[package]]
 name = "egui-modal"
 version = "0.1.0"
 dependencies = [
@@ -6162,6 +6170,7 @@ dependencies = [
  "egui-host",
  "egui-icons",
  "egui-listing",
+ "egui-menu",
  "egui-modal",
  "egui-mods-core",
  "egui-prof",

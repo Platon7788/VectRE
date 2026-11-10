@@ -3,8 +3,9 @@
 //! у каждого пункта — его горячая клавиша.
 //!
 //! Меню — штатный `egui::Popup::menu` под чипом, со стилем меню egui из
-//! темы (`menu_style`); в egui-custom-mods готового меню панели нет.
-//! Клавиши пунктов работают и без меню ([`App::consume_window_hotkeys`]).
+//! темы (`menu_style`): у `egui_menu` пока нет галочек открытого окна и
+//! числа строк у пункта. Клавиши пунктов ловит только главное меню в
+//! заголовке (`app/main_menu.rs`, UI-M1) — чип их не перехватывает.
 
 use egui::{Key, KeyboardShortcut, Modifiers, Ui};
 
@@ -53,7 +54,7 @@ impl WindowItem {
         }
     }
 
-    fn label(self) -> K {
+    pub(super) fn label(self) -> K {
         match self {
             Self::Imports => K::PaneImports,
             Self::Exports => K::PaneExports,
@@ -103,22 +104,6 @@ impl App {
             WindowItem::Debug => self.debug_open = !self.debug_open,
             WindowItem::Search => self.search_open = true,
             WindowItem::Console => self.console_open = !self.console_open,
-        }
-    }
-
-    /// Клавиши пунктов вкладки (Ctrl+Shift+I/E/D/M), когда меню закрыто.
-    /// Поиск (Ctrl+F) и консоль (`` ` ``) ловятся там же, где раньше.
-    pub(super) fn consume_window_hotkeys(&mut self, ui: &Ui) {
-        if ui.ctx().text_edit_focused() || self.view.current_tab().is_none() {
-            return;
-        }
-        let items = [WindowItem::Imports, WindowItem::Exports, WindowItem::Diagnostics];
-        for item in items.into_iter().chain([WindowItem::Debug]) {
-            if self.window_item_shown(item)
-                && ui.ctx().input_mut(|i| i.consume_shortcut(&item.shortcut()))
-            {
-                self.toggle_window_item(item);
-            }
         }
     }
 

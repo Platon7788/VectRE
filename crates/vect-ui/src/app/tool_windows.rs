@@ -120,9 +120,6 @@ impl App {
     }
 
     pub(super) fn show_console(&mut self, ui: &mut Ui, tokens: &vect_theme::Tokens) {
-        if !ui.ctx().text_edit_focused() && ui.ctx().input(|i| i.key_pressed(egui::Key::Backtick)) {
-            self.console_open = !self.console_open;
-        }
         if !self.console_open {
             // Закрытой консоли новые записи кольца и журнала MCP кадр не
             // будят.

@@ -94,15 +94,16 @@ impl HostApp for VectreApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame) {
         // Кадр программы — полоса кадров профайлера (бюджет, хитчи).
         Profiling::frame_mark();
-        // PROF-1: F11 — единственный вход в показатели программы.
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
-            self.profiling.toggle();
-        }
         self.label_tray(frame);
         let locale = self.app.locale();
         {
             let _ui = prof_core::profile_scope!("ui", category = "ui");
             self.app.ui(ui, frame);
+        }
+        // PROF-1: F11 (пункт «Вид → Профайлер» главного меню, UI-M1) и
+        // кнопка в заголовке — вход в показатели программы.
+        if self.app.take_profiler_toggle() {
+            self.profiling.toggle();
         }
         self.profiling.show(ui.ctx(), locale);
         if self.app.take_entered_main() {

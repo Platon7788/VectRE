@@ -131,7 +131,9 @@ fn the_windows_menu_lists_the_rare_windows_with_their_hotkeys() {
 }
 
 #[test]
-fn window_hotkeys_toggle_the_rare_windows_without_the_menu() {
+fn window_hotkeys_toggle_the_rare_windows_through_the_main_menu() {
+    // UI-M1: клавиши ловит главное меню в заголовке (полный кадр App), не
+    // чип «Окна ▾» и не ручной разбор.
     use crate::app::windows_menu::WindowItem;
     let mut app = shell_app();
     let ctx = shell_ctx();
@@ -148,19 +150,19 @@ fn window_hotkeys_toggle_the_rare_windows_without_the_menu() {
     ] {
         assert!(!open(&app));
         let input = egui::RawInput { events: vec![press(item.shortcut())], ..screen_input() };
-        run_ui(&ctx, input, |ui| app.consume_tool_hotkeys(ui));
+        run_ui(&ctx, input, |ui| app.ui(ui, &mut egui_host::Frame::detached(true, false)));
         assert!(open(&app), "{item:?} opened by its key");
     }
     let input = egui::RawInput {
         events: vec![press(WindowItem::Diagnostics.shortcut())],
         ..screen_input()
     };
-    run_ui(&ctx, input, |ui| app.consume_tool_hotkeys(ui));
+    run_ui(&ctx, input, |ui| app.ui(ui, &mut egui_host::Frame::detached(true, false)));
     assert!(app.diagnostics_window_open(crate::SCRATCH_IMAGE_ID));
     // «Отладка» — только у минидампа: на PE её клавиша ничего не делает.
     let input =
         egui::RawInput { events: vec![press(WindowItem::Debug.shortcut())], ..screen_input() };
-    run_ui(&ctx, input, |ui| app.consume_tool_hotkeys(ui));
+    run_ui(&ctx, input, |ui| app.ui(ui, &mut egui_host::Frame::detached(true, false)));
     assert!(!app.debug_open);
 }
 

@@ -13,6 +13,19 @@ macro_rules! window_keys {
         "Остальные окна: импорты, экспорты, диагностики, отладка, поиск, консоль",
         "More windows: imports, exports, diagnostics, debug, search, console",
     ),
+    /// UI-M1: главное меню в заголовке окна (`app/main_menu.rs`).
+    MenuFile => ("Файл", "File"),
+    MenuEdit => ("Правка", "Edit"),
+    MenuNavigate => ("Переход", "Navigate"),
+    MenuView => ("Вид", "View"),
+    /// Доступное имя кнопки «…», куда уходят не влезшие меню.
+    MenuMore => ("Ещё", "More"),
+    MenuProjects => ("Проекты…", "Projects…"),
+    MenuSave => ("Сохранить", "Save"),
+    MenuSaveAll => ("Сохранить всё", "Save all"),
+    MenuReload => ("Перечитать имена и комментарии", "Reload names and comments"),
+    MenuSettings => ("Настройки…", "Settings…"),
+    MenuRename => ("Переименовать функцию", "Rename function"),
     CloseTabTitle => ("Закрыть вкладку", "Close tab"),
     CloseTabBody => ("Закрыть эту вкладку семпла?", "Close this sample tab?"),
     CloseTabDirtyBody => (

@@ -392,7 +392,8 @@ pub(crate) fn show(
 
     // Ctrl+A/Ctrl+C: `virtual_table` handles Ctrl+C via `copy_to_clipboard`
     // (TSV of selected rows); Ctrl+A is not built in — emulate.
-    let ctrl_a = ui.ctx().input(|i| i.key_pressed(egui::Key::A) && i.modifiers.command);
+    let select_all = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::A);
+    let ctrl_a = egui_mods_core::shortcut::consume_first(ui.ctx(), &[(select_all, ())]).is_some();
 
     toolbar(ui, tokens, state, ring, mcp_visible, locale);
     if let Some(Some(path)) = crate::dialogs::take_one(DLG_EXPORT) {
