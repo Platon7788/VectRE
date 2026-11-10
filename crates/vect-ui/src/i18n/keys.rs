@@ -17,16 +17,16 @@ macro_rules! main_keys {
     NavVisAlwaysVisible => ("Всегда видна", "Always visible"),
     SettingsNavRail => ("Панель навигации", "Navigation rail"),
     SettingsNavHintAutoHide => (
-        "Сворачивается, когда указатель покидает панель.",
-        "Collapses when the pointer leaves the rail.",
+        "Прячется, когда указатель покидает панель; вернуть — навести на левый край.",
+        "Hides when the pointer leaves the rail; hover the left edge to bring it back.",
     ),
     SettingsNavHintManual => (
-        "Кнопки-шевроны сворачивают и разворачивают панель.",
-        "Chevron buttons toggle collapse.",
+        "Кнопка сверху переключает панель с подписями и узкую панель значков.",
+        "The top button switches between the labelled panel and the icon rail.",
     ),
     SettingsNavHintAlwaysVisible => (
-        "Панель всегда развёрнута; шевроны скрыты.",
-        "Rail stays expanded; chevrons are hidden.",
+        "Панель значков видна всегда; кнопки сворачивания нет.",
+        "The icon rail is always shown; no collapse button.",
     ),
     SettingsNames => ("Имена C++", "C++ names"),
     SettingsNamesShort => ("Короткие, как у IDA", "Short, as in IDA"),

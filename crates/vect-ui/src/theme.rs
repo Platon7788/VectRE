@@ -86,6 +86,15 @@ fn widget_themes(p: &ThemePalette, t: &Tokens) -> WidgetThemes {
     w.graph.text_dim = t.ink_dim.to_color32();
     w.tabs = egui_theme_kit::widgets::tab_theme_for(p, &crate::sample_tabs::strip_config());
     w.modal.header = egui_modal::ModalHeader::Window;
+    // UI-M2: рейка навигации — полоса каркаса `chrome`, как заголовок и
+    // строка состояния; рейка значков 30 px, строки 40 px, значок 15 pt
+    // (метрики прежней рейки), подписанная панель (`Manual`) — 180 px.
+    w.nav.bg = t.chrome.to_color32();
+    w.nav.mini_width = 30.0;
+    w.nav.row_height = 40.0;
+    w.nav.icon_size = 15.0;
+    w.nav.header_height = 30.0;
+    w.nav.width = 180.0;
     w
 }
 
@@ -292,6 +301,13 @@ pub fn window_theme() -> &'static egui_window::WindowTheme {
 #[must_use]
 pub fn dock_theme() -> &'static egui_docking::DockTheme {
     &current().widgets.dock
+}
+
+/// Тема левой рейки `egui-nav` (мост kit `nav_theme` с правками
+/// [`widget_themes`]).
+#[must_use]
+pub fn nav_theme() -> &'static egui_nav::NavStyle {
+    &current().widgets.nav
 }
 
 /// Тема панели профайлера `egui-prof`.

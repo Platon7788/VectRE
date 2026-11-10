@@ -1431,6 +1431,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-nav"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-mods-core",
+]
+
+[[package]]
 name = "egui-prof"
 version = "0.2.0"
 dependencies = [
@@ -1495,6 +1503,7 @@ dependencies = [
  "egui-hex",
  "egui-listing",
  "egui-modal",
+ "egui-nav",
  "egui-prof",
  "egui-tabs",
  "egui-theme",
@@ -6173,6 +6182,7 @@ dependencies = [
  "egui-menu",
  "egui-modal",
  "egui-mods-core",
+ "egui-nav",
  "egui-prof",
  "egui-tabs",
  "egui-test-rig",

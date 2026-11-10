@@ -1,66 +1,35 @@
-//! Left navigation rail. An icon-only vertical strip: 42 px expanded, and a
-//! thin 14 px sliver when collapsed. Section names are never drawn as text —
-//! they surface as hover tooltips, so the rail stays narrow. Holds just
-//! [`NavState`]: the selected section and the collapsed flag.
+//! Left navigation rail on `egui_nav::Sidebar` (UI-M2): an icon rail
+//! (`NavMode::Mini`) with the section glyphs (egui-icons), Settings pinned to
+//! the bottom, section names as rail tooltips. Colours and metrics come from
+//! the theme-kit `nav` bridge with VectRE's tweaks (`theme::nav_theme`).
 //!
-//! # Focus / selection style
+//! [`NavState`] holds the selected section (the app's source of truth) next
+//! to the widget's own state (mode per view). The [`NavVisibility`] setting
+//! maps onto the widget's modes:
 //!
-//! The selected item is **not** filled with an accent tint — instead its
-//! icon is animated up from [`ICON_SIZE_NORMAL`] to [`ICON_SIZE_SELECTED`]
-//! and painted in that item's semantic hue ([`NavItem::icon_tint`]),
-//! lifting slightly toward `ink` so hover/selection stay readable on
-//! `chrome`. Hover on an unselected item animates halfway up. Same
-//! size idiom the borderless title bar uses for the window buttons:
-//! no fill chrome, just a slightly emphatic glyph that reads as
-//! "you are here".
+//! - `AlwaysVisible` — the icon rail, no collapse button;
+//! - `Manual` — `.collapsible(true)`: the header button toggles the labelled
+//!   sidebar (`Expanded`) and the icon rail (`Mini`);
+//! - `AutoHide` — the icon rail hides (`Hidden`) once the pointer leaves it;
+//!   the widget's 4 pt edge zone (`.auto_hide(true)`) brings it back on hover.
 //!
-//! # Collapse toggle
-//!
-//! Both ends of the rail carry a chevron button — the top and the bottom
-//! do the exact same thing (toggle `collapsed`), so an operator's
-//! mouse doesn't have to travel to the header just to pin the rail
-//! open. Direction of the chevron mirrors the state: `«` in expanded
-//! mode (click to collapse), `»` in collapsed mode (click to expand).
+//! Settings and Project open their windows instead of switching the section
+//! (`App::main`): the widget's selection is put back to [`NavState::selected`]
+//! after every frame.
 
-use egui::{
-    Align2, CornerRadius, FontId, Frame, Panel, Rect, Response, Sense, Stroke, Ui, Vec2, pos2,
-};
+use egui::{FontId, Frame, Panel, Stroke, Ui};
 use egui_icons::Icon;
-use egui_icons::icons::{
-    ICON_DATA_OBJECT, ICON_FOLDER, ICON_GRID_VIEW, ICON_KEYBOARD_DOUBLE_ARROW_LEFT,
-    ICON_KEYBOARD_DOUBLE_ARROW_RIGHT, ICON_SETTINGS,
-};
-use vect_theme::{Rgba8, Tokens};
+use egui_icons::icons::{ICON_DATA_OBJECT, ICON_FOLDER, ICON_GRID_VIEW, ICON_SETTINGS};
+use egui_nav::{Glyph, Group, Item, Nav, NavId, NavMode, Sidebar};
 
 use crate::i18n::{Key, Locale};
 
-/// Expanded rail width — wide enough for one centred icon, nothing more.
-const RAIL_WIDTH: f32 = 30.0;
-/// Collapsed sliver width — a grab strip, clickable to reopen.
-const COLLAPSED_WIDTH: f32 = 14.0;
+/// View key of the rail in `egui_nav::NavState` (mode, width).
+const VIEW: &str = "vect_nav";
 
-/// Height of the top and bottom chevron toggle rows.
-const TOGGLE_HEIGHT: f32 = 30.0;
-/// Height of each icon row.
-const ITEM_HEIGHT: f32 = 40.0;
-
-/// Base icon glyph size in points. ~17% down from the original 18px —
-/// the narrower 30px rail has less room either side of the glyph.
-const ICON_SIZE_NORMAL: f32 = 15.0;
-/// Icon glyph size when the item is fully selected (focused). Slightly
-/// larger than the base — 22 % — so the eye finds the current section
-/// without any background chrome.
-const ICON_SIZE_SELECTED: f32 = 18.0;
-/// Toggle chevron glyph size.
-const TOGGLE_ICON_SIZE: f32 = 12.0;
-
-/// Hover / selection animation duration (seconds). Fast — the operator
-/// should not feel a lag between click and visual confirmation.
-const ANIM_DURATION: f32 = 0.12;
-
-/// Pixel margin past the rail's right edge that still counts as
-/// "pointer over the nav" for [`apply_visibility_mode`]. Small buffer
-/// against jittery pointer motion near the border.
+/// Pixel margin past the rail's right edge that still counts as "pointer
+/// over the nav" for [`apply_visibility_mode`]. Small buffer against jittery
+/// pointer motion near the border.
 const AUTO_HIDE_HYSTERESIS: f32 = 6.0;
 
 /// One entry in the nav rail. `all()` drives iteration in one place so
@@ -76,7 +45,7 @@ pub enum NavItem {
     Project,
     /// Types query (placeholder until a later task).
     Types,
-    /// App-wide settings. Click opens the Settings modal; does not
+    /// App-wide settings. Click opens the Settings window; does not
     /// switch `NavState::selected` to Settings.
     Settings,
 }
@@ -119,16 +88,21 @@ impl NavItem {
         })
     }
 
-    /// Semantic icon hue from the shared token set. Each section keeps a
-    /// distinct colour so the rail is not a column of muted grey glyphs.
+    /// Stable widget id: selection survives a language change (labels are
+    /// localized).
     #[must_use]
-    pub const fn icon_tint(self, tokens: &Tokens) -> Rgba8 {
-        match self {
-            NavItem::Workspace => tokens.accent,
-            NavItem::Project => tokens.warn,
-            NavItem::Types => tokens.ok,
-            NavItem::Settings => tokens.danger,
-        }
+    fn id(self) -> NavId {
+        NavId::new(match self {
+            NavItem::Workspace => "workspace",
+            NavItem::Project => "project",
+            NavItem::Types => "types",
+            NavItem::Settings => "settings",
+        })
+    }
+
+    fn entry(self, locale: Locale, icon_size: f32) -> Item<NavItem> {
+        let glyph = Glyph::new(self.icon().codepoint).font(FontId::new(icon_size, Icon::family()));
+        Item::new(self.label(locale), self).icon(glyph).with_id(self.id())
     }
 }
 
@@ -136,12 +110,12 @@ impl NavItem {
 /// Persisted under `[application] nav_visibility` in `VectRE.app`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NavVisibility {
-    /// Rail auto-collapses when the pointer leaves the column.
+    /// Rail hides when the pointer leaves the column.
     AutoHide,
-    /// Chevron toggles drive collapse.
+    /// The collapse button toggles the labelled sidebar and the icon rail.
     Manual,
-    /// Rail pinned open; chevrons hidden. Default — the owner's mockup shows
-    /// four icons and nothing else on the rail.
+    /// Icon rail pinned open; no collapse button. Default — the owner's
+    /// mockup shows four icons and nothing else on the rail.
     #[default]
     AlwaysVisible,
 }
@@ -158,7 +132,7 @@ impl NavVisibility {
     }
 
     /// Parse a persisted code. Unknown values are `None` so the caller
-    /// can fall back to [`NavVisibility::Manual`].
+    /// can fall back to the default.
     #[must_use]
     pub fn from_code(s: &str) -> Option<Self> {
         match s {
@@ -186,223 +160,147 @@ impl NavVisibility {
     }
 }
 
+/// The rail's state: the selected section and the widget's own state (mode
+/// per view, its last wanted width — fed back to the panel every frame).
+/// Not persisted: the rail starts on Workspace, as an icon rail.
 pub struct NavState {
     pub selected: NavItem,
-    pub collapsed: bool,
+    rail: egui_nav::NavState,
+    width: Option<f32>,
 }
 
 impl Default for NavState {
     fn default() -> Self {
-        Self { selected: NavItem::Workspace, collapsed: false }
+        let mut rail = egui_nav::NavState::default();
+        rail.set_mode(VIEW, NavMode::Mini);
+        rail.select(&NavItem::Workspace.id());
+        Self { selected: NavItem::Workspace, rail, width: None }
     }
 }
 
-/// Apply the visibility policy to a [`NavState`] and report whether the
-/// manual collapse toggles should render this frame.
+impl NavState {
+    /// Mode of the rail: `Mini` (icons), `Expanded` (labels, `Manual`) or
+    /// `Hidden` (`AutoHide`, pointer away).
+    #[must_use]
+    pub fn mode(&self) -> NavMode {
+        self.rail.mode(VIEW)
+    }
+}
+
+/// Apply the visibility policy to the rail's mode before it is drawn.
 ///
-/// * `AlwaysVisible` pins `collapsed = false` and hides both toggles.
-/// * `AutoHide` sets `collapsed = !pointer_over_nav_column` on every frame.
-/// * `Manual` leaves `collapsed` alone and shows the toggles.
-///
-/// Returns whether [`show`] should draw the top + bottom chevrons.
-pub fn apply_visibility_mode(state: &mut NavState, mode: NavVisibility, ui: &Ui) -> bool {
-    match mode {
-        NavVisibility::AlwaysVisible => {
-            state.collapsed = false;
-            false
-        }
-        NavVisibility::Manual => true,
+/// * `AlwaysVisible` pins the icon rail (`Mini`).
+/// * `Manual` keeps what the collapse button chose (`Expanded` / `Mini`);
+///   a rail hidden by `AutoHide` comes back as `Mini`.
+/// * `AutoHide` hides the rail when the pointer is not over it (plus a small
+///   hysteresis); the widget's edge zone reveals it. No labels there.
+pub fn apply_visibility_mode(state: &mut NavState, mode: NavVisibility, ui: &Ui) {
+    let now = state.mode();
+    let next = match mode {
+        NavVisibility::AlwaysVisible => NavMode::Mini,
+        NavVisibility::Manual if now == NavMode::Hidden => NavMode::Mini,
+        NavVisibility::Manual => now,
         NavVisibility::AutoHide => {
-            let current_width = if state.collapsed { COLLAPSED_WIDTH } else { RAIL_WIDTH };
+            let width = state.width.unwrap_or_else(|| crate::theme::nav_theme().mini_width);
             let over_nav = ui.input(|i| {
-                i.pointer
-                    .hover_pos()
-                    .map(|p| p.x <= current_width + AUTO_HIDE_HYSTERESIS)
-                    .unwrap_or(false)
+                i.pointer.hover_pos().is_some_and(|p| p.x <= width + AUTO_HIDE_HYSTERESIS)
             });
-            state.collapsed = !over_nav;
-            false
+            match now {
+                NavMode::Hidden => NavMode::Hidden,
+                _ if !over_nav => NavMode::Hidden,
+                _ => NavMode::Mini,
+            }
         }
+    };
+    if next != now {
+        state.rail.set_mode(VIEW, next);
     }
 }
 
-/// A [`FontId`] of the icon family (`egui_icons`) at `size`.
-fn icon_font(size: f32) -> FontId {
-    FontId::new(size, Icon::family())
+/// The rail's model: sections in one untitled group, Settings pinned to the
+/// bottom.
+fn model(locale: Locale, icon_size: f32) -> Nav<NavItem> {
+    let main = NavItem::all()
+        .iter()
+        .filter(|&&i| i != NavItem::Settings)
+        .fold(Group::new(""), |g, &i| g.item(i.entry(locale, icon_size)));
+    Nav::new()
+        .group(main)
+        .pinned_bottom(Group::new("").item(NavItem::Settings.entry(locale, icon_size)))
 }
 
-/// Draw the nav rail. Returns the [`NavItem`] the user clicked this
-/// frame, if any — the caller (`App::ui`) decides how to route the click.
-///
-/// Regular section items switch `state.selected` when the caller
-/// receives them; [`NavItem::Settings`] is the one exception — the
-/// caller opens the settings modal instead of switching sections, so
-/// this function never mutates `state.selected` itself.
-///
-/// `collapse_toggle_visible` gates whether the top + bottom chevron
-/// buttons render.
+/// Draw the nav rail as a left panel. Returns the [`NavItem`] the user
+/// clicked this frame, if any — the caller (`App::main`) decides how to
+/// route it; the selection stays [`NavState::selected`] until the caller
+/// changes it. A hairline closes the rail on the right.
 #[must_use]
 pub fn show(
     ui: &mut Ui,
-    tokens: &Tokens,
     state: &mut NavState,
-    collapse_toggle_visible: bool,
+    visibility: NavVisibility,
     locale: Locale,
 ) -> Option<NavAction> {
-    let width = if state.collapsed { COLLAPSED_WIDTH } else { RAIL_WIDTH };
-
-    let mut clicked: Option<NavAction> = None;
-    Panel::left("vect_nav")
+    let style = *crate::theme::nav_theme();
+    let nav = model(locale, style.icon_size);
+    let width = state.width.unwrap_or(style.mini_width);
+    let hair = crate::theme::hair();
+    let out = Panel::left("vect_nav")
         .resizable(false)
         .exact_size(width)
-        .frame(
-            Frame::NONE
-                .fill(tokens.chrome.to_color32())
-                .stroke(Stroke::new(1.0, tokens.hair.to_color32())),
-        )
+        .show_separator_line(false)
+        .frame(Frame::NONE)
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            if state.collapsed {
-                collapsed_strip(ui, tokens, state, locale);
-                return;
+            let out = Sidebar::new(VIEW)
+                .style(style)
+                .collapsible(visibility == NavVisibility::Manual)
+                .auto_hide(visibility == NavVisibility::AutoHide)
+                .tooltips_in_mini(true)
+                .toggle_labels(locale.t(Key::NavCollapse), locale.t(Key::NavExpand))
+                .show(ui, &nav, &mut state.rail);
+            let r = out.used_rect;
+            if r.width() > 0.0 {
+                ui.painter().vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, hair));
             }
-
-            if collapse_toggle_visible && chevron_button(ui, tokens, false, locale).clicked() {
-                state.collapsed = true;
-            }
-
-            ui.add_space(4.0);
-
-            for &item in NavItem::all() {
-                let selected = state.selected == item;
-                if nav_icon(ui, tokens, item, selected, locale).clicked() {
-                    clicked = Some(NavAction::Section(item));
-                }
-            }
-
-            ui.add_space(8.0);
-            {
-                let sep = ui.available_rect_before_wrap();
-                let x0 = sep.left() + 6.0;
-                let x1 = sep.right() - 6.0;
-                if x1 > x0 {
-                    ui.painter().hline(
-                        x0..=x1,
-                        sep.top(),
-                        Stroke::new(1.0, tokens.hair.to_color32()),
-                    );
-                }
-            }
-
-            if collapse_toggle_visible {
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    if chevron_button(ui, tokens, false, locale).clicked() {
-                        state.collapsed = true;
-                    }
-                });
-            }
-        });
-    clicked
-}
-
-/// One chevron button (top or bottom). `collapsed_direction=true` paints
-/// a right-facing chevron (visible in the collapsed sliver, where a
-/// click expands the rail); `false` paints the left-facing one used in
-/// the expanded rail's top + bottom rows.
-fn chevron_button(
-    ui: &mut Ui,
-    tokens: &Tokens,
-    collapsed_direction: bool,
-    locale: Locale,
-) -> Response {
-    let size = Vec2::new(ui.available_width(), TOGGLE_HEIGHT);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), ANIM_DURATION);
-    let painter = ui.painter_at(rect);
-    if hover_t > 0.0 {
-        let a = (140.0 * hover_t) as u8;
-        painter.rect_filled(rect, CornerRadius::ZERO, tokens.hair.alpha(a).to_color32());
-    }
-    let icon = if collapsed_direction {
-        ICON_KEYBOARD_DOUBLE_ARROW_RIGHT
-    } else {
-        ICON_KEYBOARD_DOUBLE_ARROW_LEFT
-    };
-    let size_now = TOGGLE_ICON_SIZE + hover_t * 2.0;
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        icon.codepoint,
-        icon_font(size_now),
-        tokens.muted.to_color32(),
-    );
-    let hint = locale.t(if collapsed_direction { Key::NavExpand } else { Key::NavCollapse });
-    resp.on_hover_text(hint)
-}
-
-/// One icon row in the expanded rail. Selection is signalled by a
-/// slightly larger icon in the item's semantic hue — no background
-/// fill, no left-side bar. Hover interpolates half-way toward the
-/// selected size so the affordance reads even before a click.
-fn nav_icon(
-    ui: &mut Ui,
-    tokens: &Tokens,
-    item: NavItem,
-    selected: bool,
-    locale: Locale,
-) -> Response {
-    let size = Vec2::new(ui.available_width(), ITEM_HEIGHT);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), ANIM_DURATION);
-    let sel_t = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, ANIM_DURATION);
-
-    let boost = sel_t.max(hover_t * 0.5);
-    let icon_size = ICON_SIZE_NORMAL + (ICON_SIZE_SELECTED - ICON_SIZE_NORMAL) * boost;
-
-    // Keep the semantic hue at all times so the rail stays multicolored.
-    // Selected/hover only grow the glyph and lift a little toward ink.
-    let hue = item.icon_tint(tokens).to_color32();
-    let fg = egui_mods_core::color::mix_toward(hue, tokens.ink.to_color32(), boost * 0.35);
-
-    let painter = ui.painter_at(rect);
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        item.icon().codepoint,
-        icon_font(icon_size),
-        fg,
-    );
-    resp.on_hover_text(item.label(locale))
-}
-
-/// The collapsed 14 px sliver: a click target that reopens the rail,
-/// plus a small right-chevron so operators know it's the toggle.
-fn collapsed_strip(ui: &mut Ui, tokens: &Tokens, state: &mut NavState, locale: Locale) {
-    let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
-    let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), ANIM_DURATION);
-    let painter = ui.painter_at(rect);
-    if hover_t > 0.0 {
-        let a = (160.0 * hover_t) as u8;
-        painter.rect_filled(rect, CornerRadius::ZERO, tokens.hair.alpha(a).to_color32());
-    }
-    let tick = Rect::from_min_size(pos2(rect.left(), rect.top() + 6.0), Vec2::new(2.0, 18.0));
-    painter.rect_filled(tick, CornerRadius::ZERO, tokens.accent.to_color32());
-    painter.text(
-        pos2(rect.center().x, rect.center().y),
-        Align2::CENTER_CENTER,
-        ICON_KEYBOARD_DOUBLE_ARROW_RIGHT.codepoint,
-        icon_font(TOGGLE_ICON_SIZE),
-        tokens.muted.to_color32(),
-    );
-    if resp.clicked() {
-        state.collapsed = false;
-    }
-    let _ = resp.on_hover_text(locale.t(Key::NavExpand));
+            out
+        })
+        .inner;
+    state.width = Some(out.width);
+    // Settings / Project open windows: the section does not change.
+    state.rail.select(&state.selected.id());
+    out.action.map(NavAction::Section)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SCREEN: egui::Rect = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(400.0, 400.0));
+
+    fn ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        egui_icons::install(&ctx);
+        ctx
+    }
+
+    fn input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput { screen_rect: Some(SCREEN), events, ..Default::default() }
+    }
+
+    /// A frame of the rail; its action and the painted texts.
+    fn frame(
+        ctx: &egui::Context,
+        state: &mut NavState,
+        vis: NavVisibility,
+        events: Vec<egui::Event>,
+    ) -> Option<NavAction> {
+        let mut action = None;
+        ctx.run_ui(input(events), |ui| {
+            apply_visibility_mode(state, vis, ui);
+            action = show(ui, state, vis, Locale::En);
+        })
+        .drop_without_applying_deltas();
+        action
+    }
 
     #[test]
     fn all_lists_every_section() {
@@ -414,43 +312,22 @@ mod tests {
     }
 
     #[test]
-    fn nav_icon_tints_are_distinct_semantic_tokens() {
-        let tokens = &vect_theme::NXT_DARK;
-        assert_eq!(NavItem::Workspace.icon_tint(tokens), tokens.accent);
-        assert_eq!(NavItem::Project.icon_tint(tokens), tokens.warn);
-        assert_eq!(NavItem::Types.icon_tint(tokens), tokens.ok);
-        assert_eq!(NavItem::Settings.icon_tint(tokens), tokens.danger);
-        let tints: Vec<_> = NavItem::all().iter().map(|item| item.icon_tint(tokens)).collect();
-        for (i, a) in tints.iter().enumerate() {
-            for b in tints.iter().skip(i + 1) {
-                assert_ne!(a, b, "each nav icon must keep its own hue");
-            }
+    fn the_model_pins_settings_to_the_bottom_with_stable_ids() {
+        let nav = model(Locale::Ru, 15.0);
+        let flat = nav.flatten();
+        let actions: Vec<NavItem> = flat.iter().filter_map(|f| f.action.copied()).collect();
+        assert_eq!(actions, NavItem::all(), "rail order: workspace, project, types, settings");
+        for &item in NavItem::all() {
+            assert_eq!(nav.find(&item), Some(item.id()), "{item:?} keeps its id in any language");
         }
-        assert_ne!(NavItem::Workspace.icon_tint(tokens), tokens.ink);
-        assert_ne!(NavItem::Workspace.icon_tint(tokens), tokens.muted);
+        assert_eq!(model(Locale::En, 15.0).find(&NavItem::Settings), Some(NavItem::Settings.id()));
     }
 
     #[test]
-    fn default_state_is_workspace_expanded() {
+    fn default_state_is_workspace_icon_rail() {
         let s = NavState::default();
         assert_eq!(s.selected, NavItem::Workspace);
-        assert!(!s.collapsed);
-    }
-
-    #[test]
-    fn nav_order_is_workspace_project_types_settings() {
-        let all = NavItem::all();
-        assert_eq!(all, [NavItem::Workspace, NavItem::Project, NavItem::Types, NavItem::Settings]);
-    }
-
-    #[test]
-    fn collapse_flag_toggles_without_a_window() {
-        let mut s = NavState::default();
-        assert!(!s.collapsed);
-        s.collapsed = true;
-        assert!(s.collapsed);
-        s.collapsed = false;
-        assert!(!s.collapsed);
+        assert_eq!(s.mode(), NavMode::Mini);
     }
 
     #[test]
@@ -469,43 +346,63 @@ mod tests {
     }
 
     #[test]
-    fn visibility_mode_without_a_window() {
-        let ctx = egui::Context::default();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let mut state = NavState { selected: NavItem::Workspace, collapsed: true };
-            let toggles = apply_visibility_mode(&mut state, NavVisibility::AlwaysVisible, ui);
-            assert!(!toggles);
-            assert!(!state.collapsed);
+    fn visibility_maps_onto_the_widget_modes() {
+        let ctx = ctx();
+        ctx.run_ui(input(vec![]), |ui| {
+            let mut state = NavState::default();
+            state.rail.set_mode(VIEW, NavMode::Expanded);
+            apply_visibility_mode(&mut state, NavVisibility::AlwaysVisible, ui);
+            assert_eq!(state.mode(), NavMode::Mini, "always visible: the icon rail");
 
-            state.collapsed = true;
-            let toggles = apply_visibility_mode(&mut state, NavVisibility::Manual, ui);
-            assert!(toggles);
-            assert!(state.collapsed);
+            state.rail.set_mode(VIEW, NavMode::Expanded);
+            apply_visibility_mode(&mut state, NavVisibility::Manual, ui);
+            assert_eq!(state.mode(), NavMode::Expanded, "manual keeps the button's choice");
 
-            let toggles = apply_visibility_mode(&mut state, NavVisibility::AutoHide, ui);
-            assert!(!toggles);
-            assert!(state.collapsed, "no pointer → auto-hide collapses");
+            apply_visibility_mode(&mut state, NavVisibility::AutoHide, ui);
+            assert_eq!(state.mode(), NavMode::Hidden, "no pointer → auto-hide hides");
+
+            apply_visibility_mode(&mut state, NavVisibility::Manual, ui);
+            assert_eq!(state.mode(), NavMode::Mini, "back to manual: the icon rail");
         })
         .drop_without_applying_deltas();
     }
 
     #[test]
-    fn paints_expanded_and_collapsed_without_a_window() {
-        let ctx = egui::Context::default();
-        egui_icons::install(&ctx);
-        let tokens = &vect_theme::NXT_DARK;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let mut state = NavState::default();
-            let clicked = show(ui, tokens, &mut state, true, Locale::En);
-            assert!(clicked.is_none());
-            assert!(!state.collapsed);
-        })
-        .drop_without_applying_deltas();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let mut state = NavState { selected: NavItem::Workspace, collapsed: true };
-            let _ = show(ui, tokens, &mut state, true, Locale::Ru);
-            assert!(state.collapsed);
-        })
-        .drop_without_applying_deltas();
+    fn the_pointer_over_the_rail_keeps_it_with_auto_hide() {
+        let ctx = ctx();
+        let mut state = NavState::default();
+        let over = vec![egui::Event::PointerMoved(egui::pos2(10.0, 100.0))];
+        let _ = frame(&ctx, &mut state, NavVisibility::AutoHide, over);
+        assert_eq!(state.mode(), NavMode::Mini);
+        let away = vec![egui::Event::PointerMoved(egui::pos2(300.0, 100.0))];
+        let _ = frame(&ctx, &mut state, NavVisibility::AutoHide, away);
+        assert_eq!(state.mode(), NavMode::Hidden);
+    }
+
+    #[test]
+    fn settings_click_is_routed_without_switching_the_section() {
+        // Settings sits pinned at the bottom of the rail, on the icon axis.
+        let ctx = ctx();
+        let mut state = NavState::default();
+        let vis = NavVisibility::AlwaysVisible;
+        for _ in 0..2 {
+            let _ = frame(&ctx, &mut state, vis, vec![]);
+        }
+        let style = crate::theme::nav_theme();
+        let at = egui::pos2(style.mini_width / 2.0, SCREEN.bottom() - style.row_height / 2.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut got = None;
+        for events in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]]
+        {
+            got = got.or(frame(&ctx, &mut state, vis, events));
+        }
+        assert_eq!(got, Some(NavAction::Section(NavItem::Settings)));
+        assert_eq!(state.selected, NavItem::Workspace);
+        assert_eq!(state.rail.selected(), Some(&NavItem::Workspace.id()));
     }
 }

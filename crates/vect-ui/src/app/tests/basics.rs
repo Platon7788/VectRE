@@ -11,10 +11,10 @@ fn new_does_not_open_on_the_ui_thread() {
 }
 
 #[test]
-fn default_nav_is_workspace_expanded() {
+fn default_nav_is_workspace_icon_rail() {
     let app = App::new(|| {});
     assert_eq!(app.nav.selected, NavItem::Workspace);
-    assert!(!app.nav.collapsed);
+    assert_eq!(app.nav.mode(), egui_nav::NavMode::Mini, "the icon rail");
     assert!(!app.console_open);
     assert!(!app.confirm.open);
     assert!(!app.c_open);

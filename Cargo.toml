@@ -52,6 +52,8 @@ egui-tabs    = { path = "../egui-custom-mods/egui-tabs" }
 # UI-M1: главное меню в заголовке окна — данные вместо колбэков, «…» при
 # нехватке места, Alt/F10, единственный владелец глобальных сочетаний.
 egui-menu    = { path = "../egui-custom-mods/egui-menu" }
+# UI-M2: левая рейка навигации (`Sidebar` в режиме `Mini`), тема — мост kit `nav`.
+egui-nav     = { path = "../egui-custom-mods/egui-nav" }
 # ICONS-1: значки Material Symbols Rounded (рейл, чипы, кнопки) — шрифт через
 # FontProvider egui 0.37 (переживает `set_fonts`), вместо egui_material_icons.
 egui-icons   = { path = "../egui-custom-mods/egui-icons" }
@@ -70,7 +72,7 @@ egui-graph = { path = "../egui-custom-mods/egui-graph", features = ["listing"] }
 # тянуть паки, которых у нас нет в переключателе, но оставляем `canvas`
 # (тайлинговый фон) и `widgets` (мосты в `hex`/`listing`/`graph`/`vtable`/
 # `tabs`). Реестр `by_id/default_pack/for_theme` работает и с одним паком.
-egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "hex", "listing", "vtable", "graph", "tabs", "modal", "window", "prof", "toast", "dock"] }
+egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "hex", "listing", "vtable", "graph", "tabs", "modal", "window", "prof", "toast", "dock", "nav"] }
 egui-theme-night-rider = { path = "../egui-custom-mods/Theme/NightRider" }
 egui-theme = { path = "../egui-custom-mods/Theme/egui-theme" }
 # Headless-стенд тестов виджетов (кадры с синтетическим вводом, разбор

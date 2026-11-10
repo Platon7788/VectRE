@@ -167,8 +167,8 @@ impl App {
         }
 
         let vis = self.settings.application.nav_visibility;
-        let toggle_visible = crate::nav::apply_visibility_mode(&mut self.nav, vis, ui);
-        if let Some(action) = crate::nav::show(ui, tokens, &mut self.nav, toggle_visible, locale) {
+        crate::nav::apply_visibility_mode(&mut self.nav, vis, ui);
+        if let Some(action) = crate::nav::show(ui, &mut self.nav, vis, locale) {
             match action {
                 NavAction::Section(NavItem::Settings) => {
                     self.settings_open = !self.settings_open;
