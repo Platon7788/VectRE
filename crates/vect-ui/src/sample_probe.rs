@@ -6,7 +6,7 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use rdex::facts::PeInspect;
+use rdex::facts::{PeInspect, VersionInfoState, resource_facts_from};
 use vect_project::ImageKind;
 
 /// VERSIONINFO strings when the PE resource is present and readable.
@@ -69,8 +69,6 @@ const HEAD_LIMIT: u64 = 16 << 20;
 const VERSION_LIMIT: u32 = 1 << 20;
 /// `IMAGE_SCN_MEM_EXECUTE`.
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-/// `RT_VERSION`.
-const RT_VERSION: u32 = 16;
 
 impl SampleProbe {
     /// Факты для окна открытия — по заголовкам, без чтения образа целиком
@@ -413,41 +411,29 @@ impl SectionTable {
             .map(|s| u64::from(s.raw_ptr) + u64::from(rva - s.rva))
     }
 
-    /// Блок `VS_VERSIONINFO`: каталог ресурсов → `RT_VERSION` → первое имя
-    /// → первый язык → запись данных. Читаются только эти узлы и сам блок.
+    /// Блок `VS_VERSIONINFO`. Где он лежит, говорит rdex
+    /// (`resource_facts_from`, FACTS 26 — R40: обход дерева ресурсов тем же
+    /// путём, что `VerQueryValueW`, с отказами `PE0290..PE0304`); читаются
+    /// только узлы дерева и сам блок — по смещениям файла из таблицы секций.
+    /// F30: свой обход каталога `RT_VERSION` удалён.
     fn version_block<R: Read + Seek>(&self, r: &mut R, len: u64) -> Option<Vec<u8>> {
-        let (root, _) = self.resources.filter(|&(rva, _)| rva != 0)?;
-        let mut read = |rva: u32, n: u32| -> Option<Vec<u8>> {
-            let off = self.file_offset(rva, n)?;
-            let bytes = read_at(r, len, off, u64::from(n)).ok()?;
-            (bytes.len() == n as usize).then_some(bytes)
+        let (root, size) = self.resources.filter(|&(rva, _)| rva != 0)?;
+        let mut read = |rva: u32, buf: &mut [u8]| -> anyhow::Result<()> {
+            let n = u32::try_from(buf.len())?;
+            let off = self
+                .file_offset(rva, n)
+                .ok_or_else(|| anyhow::anyhow!("RVA {rva:#x} is not in a section's raw data"))?;
+            let bytes = read_at(r, len, off, u64::from(n))?;
+            anyhow::ensure!(bytes.len() == buf.len(), "the file ends inside RVA {rva:#x}");
+            buf.copy_from_slice(&bytes);
+            Ok(())
         };
-        // Каталог: 16 байт заголовка, затем записи по 8 байт — сначала
-        // именованные, потом по номеру. `want` — номер записи или любая
-        // первая. Ответ — смещение (от корня) и флаг «подкаталог».
-        let mut entry = |dir: u32, want: Option<u32>| -> Option<(u32, bool)> {
-            let at = root.checked_add(dir)?;
-            let header = read(at, 16)?;
-            let named = u32::from(u16_at(&header, 12)?);
-            let ids = u32::from(u16_at(&header, 14)?);
-            let total = named + ids;
-            let entries = read(at.checked_add(16)?, total.checked_mul(8)?)?;
-            (0..total).find_map(|i| {
-                let id = u32_at(&entries, u64::from(i) * 8)?;
-                let to = u32_at(&entries, u64::from(i) * 8 + 4)?;
-                let matches = match want {
-                    Some(w) => i >= named && id == w,
-                    None => true,
-                };
-                matches.then_some((to & 0x7FFF_FFFF, to & 0x8000_0000 != 0))
-            })
-        };
-        let (types, true) = entry(0, Some(RT_VERSION))? else { return None };
-        let (names, true) = entry(types, None)? else { return None };
-        let (data, false) = entry(names, None)? else { return None };
-        let record = read(root.checked_add(data)?, 16)?;
-        let (rva, size) = (u32_at(&record, 0)?, u32_at(&record, 4)?);
-        read(rva, size.min(VERSION_LIMIT))
+        let facts = resource_facts_from(root, size, &mut read).ok()?;
+        let VersionInfoState::Read(v) = facts.version else { return None };
+        let n = v.size.min(VERSION_LIMIT);
+        let mut block = vec![0u8; n as usize];
+        read(v.data_rva, &mut block).ok()?;
+        Some(block)
     }
 }
 
