@@ -142,7 +142,14 @@
 // отпечаток кода, произведшего rdex; ускорено переоткрытие, выходы вызовов
 // открытия VectRE rdex закрепил до/после): закрепление без перехода. Ключ
 // кэша на `PRODUCER_DIGEST` и загрузка папки дверью rdex — пачка F24+F25.
-const _: () = assert!(rdex::facts::FACTS_VERSION == 25);
+// 26–30 (2026-11-10, пачка F30): 26 R40 `resource_facts`; 27 FACADE4
+// `frame_facts`, разбор UNWIND_INFO, `mapped_sections`, отменяемые
+// перестройки импортов и стеки потоков; 28 R22 `crt_helpers`; 29 R21 зонд
+// функции (breaking: `RunError`/`WinEnvState` non_exhaustive); 30 x86-поиск
+// функций в `FunctionMap` по умолчанию (breaking: `ExtentRanges`, новый
+// домен отпечатка). Сверка x86 на отложенной выборке не прошла у clang-cl
+// `/INCREMENTAL` (HANDOFF «FACTS 30 status») — см. `cancel::map_options`.
+const _: () = assert!(rdex::facts::FACTS_VERSION == 30);
 
 mod cancel;
 mod data_map;
