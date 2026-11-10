@@ -170,7 +170,7 @@ fn schema3_migrates_purging_orphans_and_seeding_the_id_counter() {
     let db = Database::open(&path).unwrap();
     let txn = db.begin_read().unwrap();
     let meta = txn.open_table(META).unwrap();
-    assert_eq!(meta.get("schema_version").unwrap().unwrap().value(), 5);
+    assert_eq!(meta.get("schema_version").unwrap().unwrap().value(), 6);
 }
 
 #[test]
@@ -337,7 +337,7 @@ fn a_write_open_backs_up_schema3_before_migrating() {
     assert_eq!(migration.backup, bak);
     assert_eq!(std::fs::read(&bak).unwrap(), before, "the backup is the file before migration");
     drop(project);
-    assert_eq!(schema_on_disk(&path), 5);
+    assert_eq!(schema_on_disk(&path), 6);
     assert_eq!(schema_on_disk(&bak), 3);
     // Второе открытие — уже без миграции и без новой копии.
     let project = Project::open(&path).unwrap();

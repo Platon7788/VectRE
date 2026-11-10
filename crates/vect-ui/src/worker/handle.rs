@@ -71,6 +71,7 @@ pub(super) fn handle_job(
         | Job::SampleStore { .. }
         | Job::Knowledge { .. }
         | Job::SetComment { .. }
+        | Job::ListingMarks { .. }
         | Job::ReadOwners { .. }
         | Job::UndoOrigin { .. }
         | Job::MakeFunction { .. } => project.run_sync(job, msgs),

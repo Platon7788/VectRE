@@ -284,6 +284,13 @@ impl ViewState {
         self.images.iter().find(|img| img.image_id == image_id).map(|img| img.base)
     }
 
+    /// База образа, когда она уже известна (вместе с разрядностью: проба
+    /// или слот); до того у вкладки стоит 0.
+    pub fn known_base(&self, image_id: u64) -> Option<u64> {
+        self.tab_bits(image_id)?;
+        self.image_base(image_id)
+    }
+
     /// Разрядность вкладки, когда она известна (32 / 64).
     pub(super) fn tab_bits(&self, image_id: u64) -> Option<u32> {
         self.images

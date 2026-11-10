@@ -791,6 +791,7 @@ mod hub;
 mod jobs;
 mod knowledge_moves;
 mod listing;
+mod listing_marks;
 pub(crate) mod listing_recovery;
 mod listing_xrefs;
 pub(crate) mod main_menu;

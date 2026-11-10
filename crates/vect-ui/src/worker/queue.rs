@@ -90,6 +90,7 @@ pub fn job_priority(job: &Job) -> JobPriority {
         | Job::Xrefs { .. }
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
+        | Job::ListingMarks { .. }
         | Job::SampleStore { .. }
         | Job::Knowledge { .. }
         | Job::MakeFunction { .. } => JobPriority::High,

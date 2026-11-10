@@ -11,7 +11,7 @@ use vect_project::ImageKind;
 use vect_project::Project;
 
 use super::dispatch::{emit_progress, panic_fallback};
-use super::protocol::{Job, KnowledgeOp, Msg, ProjectFileOp};
+use super::protocol::{Job, KnowledgeOp, ListingMarksOp, Msg, ProjectFileOp};
 use super::{Out, ProjectSink};
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 use crate::project_writer::Session;
@@ -180,6 +180,10 @@ pub(super) fn handle_project_job(
             });
             Msg::CommentSet { image_id, rva, result, ticket }
         }
+        Job::ListingMarks { project, image_id, op } => {
+            let result = listing_marks(session, &project, image_id, op);
+            Msg::ListingMarks { image_id, result }
+        }
         Job::MakeFunction { project, image_id, rva, origin, ticket } => {
             // Только файл: живой слот получает seed своим заданием пула
             // (`Job::ApplySeeds`, барьер записи — модуль `seeds`), которое App
@@ -212,6 +216,31 @@ pub(super) fn handle_project_job(
 /// (MP-1: id вкладки несёт ещё и слот проекта, [`record_of`]).
 pub(super) fn file_image_id(p: &Project, image_id: u64) -> Result<u64, vect_project::Error> {
     if is_scratch(image_id) { p.sample_image_id() } else { Ok(record_of(image_id)) }
+}
+
+/// [`Job::ListingMarks`] на писателе: чтение — без записи (файл старой
+/// схемы не мигрирует), запись — порция изменений виджета.
+fn listing_marks(
+    session: &mut Session,
+    project: &Path,
+    image_id: u64,
+    op: ListingMarksOp,
+) -> Result<Option<vect_project::ListingMarks>, String> {
+    match op {
+        ListingMarksOp::Read => session
+            .read(project, |p| p.listing_marks_of_image(file_image_id(p, image_id)?))
+            .map(Some),
+        ListingMarksOp::Marks { rvas, mark } => session
+            .with(project, |p| {
+                p.set_listing_marks(file_image_id(p, image_id)?, &rvas, mark.as_ref())
+            })
+            .map(|()| None),
+        ListingMarksOp::Bookmark { rva, bookmark } => session
+            .with(project, |p| {
+                p.set_listing_bookmark(file_image_id(p, image_id)?, rva, bookmark.as_ref())
+            })
+            .map(|()| None),
+    }
 }
 
 /// SCR-1: [`Job::SampleStore`] на писателе — через ту же сессию, что и

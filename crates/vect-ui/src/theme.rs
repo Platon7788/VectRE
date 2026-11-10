@@ -273,6 +273,13 @@ pub fn tab_theme() -> &'static egui_tabs::TabTheme {
     &current().widgets.tabs
 }
 
+/// Цвет из данных пользователя (маркер листинга, сохранённый в проекте как
+/// `Color32::to_array`) — не литерал темы: им владеет пользователь.
+#[must_use]
+pub fn stored_color([r, g, b, a]: [u8; 4]) -> Color32 {
+    Color32::from_rgba_premultiplied(r, g, b, a)
+}
+
 /// Тема уведомлений `egui-toast` (мост kit: карточка `ground`, полоса
 /// вида — статус палитры, кнопка — `cta`).
 #[must_use]

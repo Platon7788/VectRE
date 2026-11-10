@@ -402,6 +402,7 @@ fn cascade_delete(txn: &WriteTransaction, image_id: u64) -> Result<(), Error> {
     }
     ops.retain(|_, (_, id, _, _, _)| id != image_id).map_err(Error::from_redb)?;
     knowledge::cascade(txn, image_id)?;
+    marks::cascade(txn, image_id)?;
     origin::cascade(txn, image_id, &seqs)
 }
 

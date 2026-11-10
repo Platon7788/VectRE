@@ -169,6 +169,20 @@ impl Project {
             let mut index = txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
             index.retain(|_, _| false).map_err(Error::from_redb)?;
             let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
+            meta.insert(KEY_SCHEMA, SCHEMA_V5).map_err(Error::from_redb)?;
+        }
+        txn.commit().map_err(Error::from_redb)?;
+        Ok(())
+    }
+
+    /// Schema 5 → 6: таблицы маркеров и закладок листинга — явно (данных
+    /// для переноса нет).
+    fn migrate_v5_to_v6(db: &Database) -> Result<(), Error> {
+        let txn = db.begin_write().map_err(Error::from_redb)?;
+        bump_revision(&txn)?;
+        marks::create_tables(&txn)?;
+        {
+            let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
             meta.insert(KEY_SCHEMA, SCHEMA_VERSION).map_err(Error::from_redb)?;
         }
         txn.commit().map_err(Error::from_redb)?;
@@ -264,6 +278,9 @@ pub(super) fn migrate(db: &Database, version: u64) -> Result<(), Error> {
     }
     if version <= SCHEMA_V4 {
         Project::migrate_v4_to_v5(db)?;
+    }
+    if version <= SCHEMA_V5 {
+        Project::migrate_v5_to_v6(db)?;
     }
     Ok(())
 }

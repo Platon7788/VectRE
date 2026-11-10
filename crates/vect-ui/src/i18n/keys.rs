@@ -745,6 +745,12 @@ macro_rules! main_keys {
         "Комментарий не сохранён в проект: {err}",
         "Comment not saved to the project: {err}",
     ),
+    /// Toast: маркеры / закладки листинга не записаны или не прочитаны
+    /// (`{err}` — причина от redb / файловой системы).
+    ListingMarksFailed => (
+        "Маркеры и закладки листинга: {err}",
+        "Listing marks and bookmarks: {err}",
+    ),
     /// Toast: rename не записан в `.vectre` (диск / redb сломались).
     /// In-memory rename применён — на следующем открытии проекта старое
     /// имя вернётся, поэтому пользователю надо это видеть, а не только

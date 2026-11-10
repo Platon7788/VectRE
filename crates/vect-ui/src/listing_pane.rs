@@ -183,6 +183,7 @@ impl App {
         if !import_jump {
             self.sync_listing_cursor(image_id, ev.clicked.is_some() || ev.navigated.is_some());
         }
+        self.persist_listing_marks(image_id, &ev);
         if let Some(r) = ev.symbol_renamed {
             self.rename_from_listing(image_id, r);
         }

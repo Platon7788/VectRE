@@ -214,6 +214,9 @@ impl App {
                         // Разрядность и базу вкладка знает уже отсюда — VA в
                         // таблицах не меняют ширину, когда придёт список функций.
                         self.view.set_image_meta(image_id, probe.bits, probe.base);
+                        // База известна: маркеры и закладки листинга — уже
+                        // отсюда (анализ может и не начаться).
+                        self.request_listing_marks(image_id);
                         self.sample_offer =
                             Some(SampleOffer { image_id, probe, function_count: None });
                     }
@@ -251,6 +254,8 @@ impl App {
                 self.view.set_image_meta(image_id, bits, base);
                 self.view.set_image_entry(image_id, entry);
                 self.view.mark_slot_open(image_id);
+                // Маркеры и закладки листинга — из файла знаний (база есть).
+                self.request_listing_marks(image_id);
                 // Имена данных для `Ctrl+G` листинга — у воркера, по слоту.
                 self.send_job(Job::DataNames { image_id });
                 // LST-4: диагностики группами — чип и окно «Диагностики».
@@ -332,6 +337,7 @@ impl App {
             Msg::FunctionIndexSaved { .. }
             | Msg::Renamed { .. }
             | Msg::CommentSet { .. }
+            | Msg::ListingMarks { .. }
             | Msg::SampleStore { .. }
             | Msg::UserFunctionAdded { .. } => {
                 // Разобраны в `handle_write_result`.
@@ -588,6 +594,10 @@ impl App {
                 }
                 None
             }
+            Msg::ListingMarks { image_id, result } => {
+                self.on_listing_marks(image_id, result);
+                None
+            }
             Msg::UserFunctionAdded { image_id, rva, result, ticket } => {
                 // MG-1: страж снимается и у закрытой вкладки (ответ до
                 // `handle_msg` не дойдёт).
@@ -671,6 +681,7 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::ProjectFile { .. }
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
+        | Job::ListingMarks { .. }
         | Job::SampleStore { .. }
         | Job::Knowledge { .. }
         | Job::ReadOwners { .. }
@@ -707,6 +718,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::Regions { image_id, .. }
         | Msg::RegionPolicySet { image_id, .. }
         | Msg::CommentSet { image_id, .. }
+        | Msg::ListingMarks { image_id, .. }
         | Msg::SampleStore { image_id, .. }
         | Msg::UserFunctionAdded { image_id, .. }
         | Msg::ListingChunk { image_id, .. }

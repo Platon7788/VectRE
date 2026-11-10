@@ -281,6 +281,14 @@ pub enum Job {
         /// См. `RenameFunction::ticket`.
         ticket: u64,
     },
+    /// Маркеры и закладки листинга вкладки в её файле знаний (проект или
+    /// хранилище образца): прочитать при открытии или записать порцию
+    /// изменений виджета. Ответ — `Msg::ListingMarks`.
+    ListingMarks {
+        project: PathBuf,
+        image_id: u64,
+        op: ListingMarksOp,
+    },
     /// B9b «Make function here» (P в IDA): пометить `rva` образа началом
     /// функции — в `.vectre` (таблица `user_functions` + журнал ops). Живой
     /// salsa-слот получает seed заданием [`Job::ApplySeeds`], которое App
@@ -408,6 +416,18 @@ pub enum ProjectFileOp {
         unreadable_ok: bool,
         samples_dir: Option<PathBuf>,
     },
+}
+
+/// Что сделать с маркерами и закладками листинга ([`Job::ListingMarks`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListingMarksOp {
+    /// Прочитать все маркеры и закладки образа.
+    Read,
+    /// Маркер `mark` на строках `rvas` (`None` — снять): одна порция
+    /// `ListingEvents::mark_changed`.
+    Marks { rvas: Vec<u64>, mark: Option<vect_project::ListingMark> },
+    /// Закладка строки `rva` (`None` — снята).
+    Bookmark { rva: u64, bookmark: Option<vect_project::ListingBookmark> },
 }
 
 /// SCR-2: перенос знаний образа (дизайн 2026-10-05 §8.1) — импорт с
@@ -793,6 +813,12 @@ pub enum Msg {
         result: Result<(), String>,
         /// Эхо `Job::SetComment::ticket`.
         ticket: u64,
+    },
+    /// Ответ [`Job::ListingMarks`]: прочитанное (`Some` — на `Read`) или
+    /// итог записи; `Err` — причина (тост).
+    ListingMarks {
+        image_id: u64,
+        result: Result<Option<vect_project::ListingMarks>, String>,
     },
     /// B9b: seed «Make function here» записан в `.vectre` (или нет, с
     /// причиной). Ok(true) — новый seed; Ok(false) — уже был (UI не

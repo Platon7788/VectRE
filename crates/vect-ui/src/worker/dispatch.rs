@@ -30,6 +30,7 @@ pub(super) fn is_project_job(job: &Job) -> bool {
         | Job::ProjectFile { .. }
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
+        | Job::ListingMarks { .. }
         | Job::SampleStore { .. }
         | Job::Knowledge { .. }
         | Job::ReadOwners { .. }
@@ -371,6 +372,7 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
         Job::SampleStore { .. } => zone!("job::sample_store", category = "job"),
         Job::Knowledge { .. } => zone!("job::knowledge", category = "job"),
         Job::SetComment { .. } => zone!("job::comment", category = "job"),
+        Job::ListingMarks { .. } => zone!("job::listing_marks", category = "job"),
         Job::MakeFunction { .. } => zone!("job::make_function", category = "job"),
         Job::ReadOwners { .. } => zone!("job::read_owners", category = "job"),
         Job::UndoOrigin { .. } => zone!("job::undo_origin", category = "job"),
@@ -481,6 +483,7 @@ pub(super) enum PanicFallback {
     Xrefs { image_id: u64, addr: u64, names_version: u64, request_id: u64 },
     Renamed { image_id: u64, rva: u64, ticket: u64 },
     CommentSet { image_id: u64, rva: u64, ticket: u64 },
+    ListingMarks { image_id: u64 },
     UserFunctionAdded { image_id: u64, rva: u64, ticket: u64 },
     Seeds { image_id: u64, rev: u64 },
     Owners(PathBuf),
@@ -568,6 +571,7 @@ pub(super) fn panic_fallback(job: &Job) -> PanicFallback {
         Job::SetComment { image_id, rva, ticket, .. } => {
             PanicFallback::CommentSet { image_id: *image_id, rva: *rva, ticket: *ticket }
         }
+        Job::ListingMarks { image_id, .. } => PanicFallback::ListingMarks { image_id: *image_id },
         Job::MakeFunction { image_id, rva, ticket, .. } => {
             PanicFallback::UserFunctionAdded { image_id: *image_id, rva: *rva, ticket: *ticket }
         }
@@ -648,6 +652,7 @@ impl PanicFallback {
             Self::CommentSet { image_id, rva, ticket } => {
                 Msg::CommentSet { image_id, rva, result: Err(err), ticket }
             }
+            Self::ListingMarks { image_id } => Msg::ListingMarks { image_id, result: Err(err) },
             Self::UserFunctionAdded { image_id, rva, ticket } => {
                 Msg::UserFunctionAdded { image_id, rva, result: Err(err), ticket }
             }

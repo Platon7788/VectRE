@@ -34,6 +34,7 @@ mod images;
 mod import;
 mod index;
 mod knowledge;
+mod marks;
 mod migrate;
 pub mod origin;
 mod paths;
@@ -46,6 +47,7 @@ pub use file_id::{FileId, FileMeta};
 pub use images::{ImageBundle, PreparedImage, hash_file, prepare_image};
 pub use import::ImportReport;
 pub use index::{CheckedIndex, FunctionIndex, FunctionIndexRow, IndexCandidate, IndexSource};
+pub use marks::{ListingBookmark, ListingMark, ListingMarks};
 pub use migrate::backup_path;
 use migrate::{backup_file, check_schema, migrate, schema_of, v1_names};
 pub use origin::{Edit, ItemKind, Owner, Refusal, UndoReport};
@@ -106,7 +108,12 @@ const FUNCTION_INDEX: TableDefinition<u64, &str> = TableDefinition::new("functio
 /// с версией обнаружения (F10). Сборка схемы 4 удалила бы образ, оставив
 /// его знания сиротами, и не знает версии в штампе — файл схемы 5 она не
 /// пишет (отказ «newer than this VectRE understands»).
-const SCHEMA_VERSION: u64 = 5;
+///
+/// Schema 6: маркеры и закладки листинга (`listing_marks`,
+/// `listing_bookmarks`) — заводятся явно и уходят с образом; сборка схемы
+/// 5 удалила бы образ, оставив их сиротами.
+const SCHEMA_VERSION: u64 = 6;
+const SCHEMA_V5: u64 = 5;
 const SCHEMA_V4: u64 = 4;
 const SCHEMA_V3: u64 = 3;
 const SCHEMA_V2: u64 = 2;
@@ -520,6 +527,7 @@ impl Project {
         txn.open_table(OPS).map_err(Error::from_redb)?;
         txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
         knowledge::create_tables(&txn)?;
+        marks::create_tables(&txn)?;
         txn.commit().map_err(Error::from_redb)?;
         Ok(Self { db: Db::Write(db), dir, schema: SCHEMA_VERSION, migration: None })
     }

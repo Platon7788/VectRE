@@ -101,7 +101,7 @@ fn schema4_migrates_to_5_keeping_knowledge_and_dropping_stale_rows() {
     assert!(project.comments_of_image(1).unwrap().is_empty());
     drop(project);
 
-    assert_eq!(schema_on_disk(&path), 5);
+    assert_eq!(schema_on_disk(&path), 6);
     let db = Database::open(&path).unwrap();
     let txn = db.begin_read().unwrap();
     let regions = txn.open_table(REGION_POLICY).unwrap();
