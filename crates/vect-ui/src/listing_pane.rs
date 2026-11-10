@@ -136,8 +136,10 @@ pub(crate) fn show(
     // виджет ставит focus на любой клик по строке.
     let has_focus = ui.ctx().memory(|m| m.has_focus(listing_id(image_id)));
     let make_function_here_addr = if has_focus {
-        let p = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::P);
-        let pressed_p = egui_mods_core::shortcut::consume_first(ui.ctx(), &[(p, ())]).is_some();
+        // Ровно P, без модификаторов (Shift+P — не «сделать функцией»).
+        let pressed_p = ui.ctx().input_mut(|i| {
+            egui_mods_core::input::consume_key_exact(i, egui::Modifiers::NONE, egui::Key::P)
+        });
         pressed_p.then(|| state.cursor_address()).flatten()
     } else {
         None
