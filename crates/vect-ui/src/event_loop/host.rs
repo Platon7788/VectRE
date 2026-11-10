@@ -5,7 +5,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
-use egui_host::{CloseDecision, CreationContext, Frame, HostApp, WindowCtl};
+use egui_host::{CloseDecision, CreationContext, Frame, HostApp, Presence, WindowCtl};
 
 use super::util::main_window_size;
 use super::{ANALYSIS_PULSE, HIDDEN_TICK, HostMsg, MAIN_MIN_HEIGHT, MAIN_MIN_WIDTH};
@@ -132,6 +132,18 @@ impl HostApp for VectreApp {
                 win.show();
                 win.focus();
             }
+        }
+    }
+
+    /// Окно скрыто (свёрнуто, в трее): кольцо журнала больше не будит цикл
+    /// на каждую запись — консоли не видно; открытая консоль включит
+    /// будильник снова первым же кадром после показа (UI-C-24). Тик логики
+    /// скрытого окна (`background`, UI-C-6) остаётся: анализ идёт и в трее.
+    fn on_presence(&mut self, presence: Presence, _win: &mut WindowCtl) {
+        if presence == Presence::Hidden
+            && let Some(ring) = logs::global_ring()
+        {
+            ring.wake_on_push(false);
         }
     }
 
