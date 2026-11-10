@@ -53,21 +53,20 @@ fn an_entry_whose_end_is_not_past_its_begin_is_dropped() {
 }
 
 #[test]
-fn a_directory_that_runs_past_size_of_image_refuses_the_image_by_name() {
-    // rdex отвергает такую директорию на `PeImage::load`: директории, не
-    // помещающейся в образ, который она описывает, верить нельзя. Раньше
-    // vect-image открывал образ и «читал сколько есть»; теперь отказ назван.
+fn a_directory_that_runs_past_size_of_image_is_dropped_by_name() {
+    // Директории, не помещающейся в образ, который она описывает, верить
+    // нельзя. Загрузка для анализа (`load_lenient`, F30) образ не закрывает:
+    // директория отброшена целиком и названа (`PE0002`), границ `.pdata` нет.
     let mut file = pe_fixture::x64()
         .with_pdata(vec![RuntimeFunction { begin_rva: 0x1000, end_rva: 0x1020 }])
         .build();
     let at = pe_fixture::exception_directory_size_offset();
     file[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-    let err = match Image::open(&file) {
-        Ok(_) => panic!("a forged directory size must refuse the image"),
-        Err(e) => e.to_string(),
-    };
-    assert!(err.contains("data directory 3"), "{err}");
-    assert!(err.contains("past SizeOfImage"), "{err}");
+    let image = Image::open(&file).expect("the image opens without the forged directory");
+    assert!(image.function_bounds_slice().is_empty());
+    let line = image.diagnostics().iter().find(|d| d.contains("PE0002")).cloned();
+    let line = line.unwrap_or_else(|| panic!("{:?}", image.diagnostics()));
+    assert!(line.contains("SizeOfImage"), "{line}");
 }
 
 #[test]

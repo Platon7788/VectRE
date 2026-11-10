@@ -130,14 +130,14 @@ fn every_relocation_walk_note_reaches_the_image_diagnostics_with_its_code() {
 }
 
 /// F12b: цепочка, которая декодирует больше записей, чем байтов в файле на
-/// них хватит (половина файла — FUZZ-F1 rdex 8307e8fb), у строгой загрузки —
-/// отказ `SitesPastFile`; его текст — строкой `Image::diagnostics`, образ
-/// открывается. Как её получить: `.pdata` и `.edata` отображают одни и те же
+/// них хватит (половина файла — FUZZ-F1 rdex 8307e8fb): у строгой загрузки —
+/// отказ `SitesPastFile`, у загрузки для анализа (F30) — обрез по потолку
+/// (`PE0134`); заметки — строками `Image::diagnostics`, образ открывается. Как её получить: `.pdata` и `.edata` отображают одни и те же
 /// 0x600 байт файла (с 0x400), и один блок идёт из сырых данных одной через
 /// заполнение нулями в сырые данные другой — одни байты перечислены дважды.
 #[test]
-fn a_chain_past_the_file_is_refused_by_name_in_the_diagnostics() {
-    use rdex::facts::RelocationRefusal;
+fn a_chain_past_the_file_is_cut_by_name_in_the_diagnostics() {
+    use rdex::facts::LoadNote;
     use vect_image::Cancel;
     let mut file = pe_fixture::x64().with_reloc_dir(pe_fixture::PDATA_RVA, 0x1600).build();
     assert_eq!(file.len(), 0xA00, "the ceiling is 0x500 entries");
@@ -153,19 +153,19 @@ fn a_chain_past_the_file_is_refused_by_name_in_the_diagnostics() {
     pe_fixture::write32(&mut file, 0x400, pe_fixture::TEXT_RVA);
     pe_fixture::write32(&mut file, 0x404, 0x1600);
 
-    let pe = rdex::facts::PeImage::load(&file).expect("strict load at the preferred base");
-    let refused = rdex::facts::relocation_blocks_typed(&pe).expect_err("past the file");
+    // Образ открывается загрузкой для анализа (`load_lenient`, F30): обход
+    // цепочки на нём упирается в потолок записей и режет её (`PE0134`), а
+    // не отвергает целиком — записи до обреза остаются.
+    let (pe, _) = rdex::facts::PeImage::load_lenient(&file).expect("lenient load");
+    let (_, notes) = rdex::facts::relocation_blocks_typed(&pe).expect("cut, not refused");
     assert!(
-        matches!(refused.refusal, RelocationRefusal::SitesPastFile { limit: 0x500, .. }),
-        "{:?}",
-        refused.refusal
+        notes.iter().any(|n| matches!(n, LoadNote::RelocationSitesCapped { limit: 0x500, .. })),
+        "{notes:?}"
     );
 
     let image = Image::open(&file).expect("the image opens");
-    // Заметки о блоках до отказа (здесь — `PE1015` заполнения нулями между
-    // двумя копиями) и затем сам отказ: всё, что вернул обход.
-    let said: Vec<String> =
-        refused.notes.iter().map(ToString::to_string).chain([refused.reason.clone()]).collect();
+    // Заметки обхода (здесь — `PE1015` заполнения нулями и обрез `PE0134`).
+    let said: Vec<String> = notes.iter().map(ToString::to_string).collect();
     assert!(said.len() > 1, "{said:?}");
     let want: Vec<String> = said.iter().map(|s| format!("relocation directory: {s}")).collect();
     assert_eq!(image.diagnostics(), &want[..]);

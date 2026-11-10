@@ -3,7 +3,7 @@ use std::path::Path;
 
 use rdex::facts::{
     ByteSource as _, Chunk, FunctionMap, GapKind, LoadNote, MAX_IMAGE_SIZE, ModuleInfo,
-    ParsedImage, PeImage, PeLoadError, is_cancelled, read_pe_exports_from_memory,
+    ParsedImage, PeImage, is_cancelled, read_pe_exports_from_memory,
 };
 
 use crate::cancel::{Cancel, Cancelled};
@@ -474,28 +474,22 @@ impl Image {
     }
 
     fn open_pe(file: &[u8], cancel: &Cancel) -> Result<Self, ImageError> {
-        let mut diagnostics = Vec::new();
-        let pe = match PeImage::load(file) {
-            Ok(pe) => pe,
-            // IMG-6: типизированный отказ rdex, не текст сообщения.
-            Err(e)
-                if matches!(
-                    e.downcast_ref::<PeLoadError>(),
-                    Some(PeLoadError::MalformedRelocations { .. })
-                ) =>
-            {
-                // Дамп, сохранённый как PE: релокации уже применены и цепочка
-                // битая. По предпочитаемой базе они не нужны — открываем без них.
-                let stripped = crate::relocs::without_relocation_directory(file)
-                    .ok_or_else(|| ImageError::NotAPe(e.to_string()))?;
-                let pe = PeImage::load(&stripped).map_err(|e2| {
-                    ImageError::NotAPe(format!("{e2} (after ignoring the relocation table: {e})"))
-                })?;
-                diagnostics.push(format!("relocation table ignored: {e}"));
-                pe
-            }
-            Err(e) => return Err(ImageError::NotAPe(e.to_string())),
-        };
+        // F30 (rdex «wave 6 task 1», просьба VectRE): загрузка для анализа —
+        // `load_lenient`. Релокации не читаются (дамп, сохранённый как PE, с
+        // битой цепочкой открывается; цепочку называет `pointer_relocations`),
+        // директория за `SizeOfImage` отброшена с `PE0002`, файл, кончающийся
+        // в сырых данных секции, отображён до конца с `PE0008`. На правильном
+        // файле — те же байты и заметки, что у `load`. Своя хирургия
+        // заголовка (копия с обнулённой директорией 5) удалена. Заметки
+        // (`Note`) в баннер не идут.
+        let (pe, notes) =
+            PeImage::load_lenient(file).map_err(|e| ImageError::NotAPe(e.to_string()))?;
+        let mut diagnostics: Vec<String> = notes
+            .entries
+            .iter()
+            .filter(|d| !matches!(d.severity, rdex::facts::Severity::Note))
+            .map(ToString::to_string)
+            .collect();
         let base = pe.base();
 
         // Арифметика адресов секций — checked, и это не педантизм.

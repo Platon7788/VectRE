@@ -65,7 +65,11 @@ fn hostile_directories_are_refused_by_code() {
         assert_eq!(refused_code(&pe(64, size)), "PE0237", "size {size}");
     }
     assert_eq!(refused_code(&pe(64, 28 * 65)), "PE0238");
-    assert!(Image::open(&pe(64, 28 * 4097)).is_err(), "PE geometry rejects this before rdex");
+    // Каталог за `SizeOfImage`: загрузка для анализа (`load_lenient`, F30)
+    // образ не закрывает — директория отброшена и названа (`PE0002`).
+    let image = Image::open(&pe(64, 28 * 4097)).expect("lenient load keeps the image");
+    assert_eq!(image.pdb_key().unwrap(), None);
+    assert!(image.diagnostics().iter().any(|d| d.contains("PE0002")), "{:?}", image.diagnostics());
     let mut file = pe(64, 56);
     file.copy_within(0x800..0x81c, 0x81c);
     file[0x81c + 20..0x81c + 24].copy_from_slice(&0x3080u32.to_le_bytes());
