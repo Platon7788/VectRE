@@ -16,6 +16,7 @@ use egui_modal::{ButtonKind, Modal, ModalAction, ModalIcon};
 
 use super::App;
 use crate::i18n::Key;
+use crate::overlay::Tip as _;
 use crate::project_hub::project_label;
 
 /// Ширина карточки вопроса.
@@ -120,7 +121,7 @@ impl App {
                     let twins = labels.iter().filter(|l| *l == label).count() > 1;
                     let text = if twins { path.display().to_string() } else { label.clone() };
                     let resp = m.button(ui, text, ButtonKind::Default).plain();
-                    if resp.on_hover_text(path.display().to_string()).clicked() {
+                    if resp.tip(path.display().to_string()).clicked() {
                         picked = Some(DropAnswer::Project(path.clone()));
                     }
                     ui.add_space(4.0);

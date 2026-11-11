@@ -33,6 +33,8 @@ fn rows_answer_by_start_and_by_containing_top_level_item() {
         conventional: None,
         tier: "proven".into(),
         proof: String::new(),
+        proof_kinds: Vec::new(),
+        proofs_more: 0,
         stated: true,
         value: "file",
         word: None,

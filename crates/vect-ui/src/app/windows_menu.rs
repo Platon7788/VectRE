@@ -2,12 +2,13 @@
 //! окна (Граф, C, Hex, Перекрёстки, Строки, Типы), остальные — в этом меню,
 //! у каждого пункта — его горячая клавиша.
 //!
-//! Меню — штатный `egui::Popup::menu` под чипом, со стилем меню egui из
-//! темы (`menu_style`): у `egui_menu` пока нет галочек открытого окна и
-//! числа строк у пункта. Клавиши пунктов ловит только главное меню в
+//! Меню — список под чипом в скине оверлеев (`overlay::menu_below`, UI-POP):
+//! у `egui_menu` пока нет галочек открытого окна и числа строк у пункта. Клавиши пунктов ловит только главное меню в
 //! заголовке (`app/main_menu.rs`, UI-M1) — чип их не перехватывает.
 
 use egui::{Key, KeyboardShortcut, Modifiers, Ui};
+
+use crate::overlay::Tip as _;
 
 use super::App;
 use crate::i18n::Key as K;
@@ -146,10 +147,11 @@ impl App {
                 (i, text, self.window_item_open(i), i.shortcut_text(ui.ctx()))
             })
             .collect();
-        let picked = egui::Popup::menu(&resp)
-            .style(egui::containers::menu::menu_style)
-            .show(|ui| {
-                ui.set_min_width(220.0);
+        let picked = crate::overlay::menu_below(
+            &resp,
+            crate::overlay::MENU_WIDTH,
+            egui::PopupCloseBehavior::CloseOnClick,
+            |ui| {
                 let mut picked = None;
                 for (item, text, open, keys) in &items {
                     let button = egui::Button::new(text.as_str())
@@ -157,15 +159,16 @@ impl App {
                         .shortcut_text(keys.as_str());
                     let mut r = ui.add(button);
                     if *item == WindowItem::Diagnostics {
-                        r = r.on_hover_text(diag_tip.as_str());
+                        r = r.tip(diag_tip.as_str());
                     }
                     if r.clicked() {
                         picked = Some(*item);
                     }
                 }
                 picked
-            })
-            .and_then(|r| r.inner);
+            },
+        )
+        .flatten();
         if let Some(item) = picked {
             self.toggle_window_item(item);
         }

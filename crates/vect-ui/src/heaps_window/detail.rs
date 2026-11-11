@@ -14,6 +14,7 @@ use super::blocks::{BlockCtx, BlockIx, COLS, columns, state_text, where_text};
 use super::{HeapObject, HeapsAction, HeapsFrame, HeapsWindow, ObjectAnswer, ObjectTier};
 use crate::i18n::{Key, Locale};
 use crate::notice::Surface;
+use crate::overlay::Tip as _;
 use crate::shell::format_va;
 use crate::theme::{ink, muted, ok};
 use crate::vtable::copy::bounded;
@@ -88,8 +89,7 @@ pub(super) fn detail(
         if ui.button(loc.t(Key::HeapsActListing)).clicked() {
             actions.push(HeapsAction::Listing(start));
         }
-        if ui.button(loc.t(Key::HeapsActRefs)).on_hover_text(loc.t(Key::HeapsActRefsTip)).clicked()
-        {
+        if ui.button(loc.t(Key::HeapsActRefs)).tip(loc.t(Key::HeapsActRefsTip)).clicked() {
             actions.push(HeapsAction::Refs { addr: start, width });
         }
         if ui.button(loc.t(Key::HeapsActCopy)).clicked() {

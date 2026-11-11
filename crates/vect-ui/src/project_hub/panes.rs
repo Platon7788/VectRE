@@ -23,13 +23,18 @@ use super::{
     registry,
 };
 use crate::i18n::{Key, Locale};
+use crate::overlay::Tip as _;
+
+/// Ширина списка несохранённых правок хаба (строка правки словами длиннее
+/// пункта меню).
+const HUB_PENDING_WIDTH: f32 = 360.0;
 
 /// Кнопка-значок панели хаба: `egui_icons::icon_button` (цвет — роль
 /// значка из темы, `IconRole`), недоступная — серая, подсказка в обоих
 /// состояниях.
 fn icon_action(ui: &mut Ui, icon: egui_icons::Icon, tip: &str, enabled: bool) -> egui::Response {
     let resp = ui.add_enabled_ui(enabled, |ui| egui_icons::icon_button(ui, icon)).inner;
-    if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }
+    resp.tip(tip)
 }
 
 pub(super) fn tree_columns(locale: Locale) -> Vec<ColumnDef> {
@@ -262,12 +267,14 @@ pub(super) fn pending_button(
         n > 0 && !state.is_busy(),
         egui::Button::new(RichText::new(text).size(12.0).color(color)).frame(n > 0),
     );
-    let resp = resp.on_hover_text(locale.t(Key::HubPendingTip));
+    let resp = resp.tip(locale.t(Key::HubPendingTip));
     let mut undo: Option<model::Seq> = None;
     let mut undo_all = false;
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(
+    crate::overlay::menu_below(
+        &resp,
+        HUB_PENDING_WIDTH,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
         |ui| {
-            ui.set_min_width(360.0);
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 for (seq, op) in state.plan.ops() {
                     ui.horizontal(|ui| {

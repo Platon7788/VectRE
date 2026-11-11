@@ -57,51 +57,46 @@ pub(crate) fn show(
     let set = std::mem::take(&mut m.fresh).then_some(egui::SetOpenCommand::Bool(true));
     let (addr, pos) = (m.addr, m.pos);
     let mut action = None;
-    let shown = egui::Popup::new(
+    let shown = crate::overlay::menu_at(
+        ui,
         egui::Id::unique("vect_hex_menu"),
-        ui.ctx().clone(),
-        egui::PopupAnchor::Position(pos),
-        ui.layer_id(),
-    )
-    .kind(egui::PopupKind::Menu)
-    .layout(egui::Layout::top_down_justified(egui::Align::Min))
-    .style(egui::containers::menu::menu_style)
-    .open_memory(set)
-    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-    .show(|ui| {
-        ui.set_min_width(220.0);
-        let item = |ui: &mut Ui, key: Key, shortcut: &str| {
-            ui.add(egui::Button::new(loc.t(key)).shortcut_text(shortcut)).clicked()
-        };
-        ui.menu_button(loc.t(Key::HexMenuCopyAs), |ui| {
-            ui.set_min_width(180.0);
-            for f in CopyFormat::ALL {
-                if ui.button(f.label_in(texts)).clicked() {
-                    action = Some(HexMenuAction::CopyAs(f));
+        pos,
+        set,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            let item = |ui: &mut Ui, key: Key, shortcut: &str| {
+                ui.add(egui::Button::new(loc.t(key)).shortcut_text(shortcut)).clicked()
+            };
+            ui.menu_button(loc.t(Key::HexMenuCopyAs), |ui| {
+                ui.set_min_width(crate::overlay::SUBMENU_WIDTH);
+                for f in CopyFormat::ALL {
+                    if ui.button(f.label_in(texts)).clicked() {
+                        action = Some(HexMenuAction::CopyAs(f));
+                    }
+                }
+            });
+            if let Some(a) = addr
+                && item(ui, Key::HexMenuCopyAddr, "")
+            {
+                action = Some(HexMenuAction::CopyAddr(a));
+            }
+            ui.separator();
+            if item(ui, Key::HexMenuGoto, "Ctrl+G") {
+                action = Some(HexMenuAction::Goto);
+            }
+            if let Some(a) = addr {
+                if item(ui, Key::HexMenuFollow, "") {
+                    action = Some(HexMenuAction::Follow(a));
+                }
+                if item(ui, Key::HexMenuListing, "") {
+                    action = Some(HexMenuAction::Listing(a));
+                }
+                if item(ui, Key::HexMenuWhere, "") {
+                    action = Some(HexMenuAction::Where(a));
                 }
             }
-        });
-        if let Some(a) = addr
-            && item(ui, Key::HexMenuCopyAddr, "")
-        {
-            action = Some(HexMenuAction::CopyAddr(a));
-        }
-        ui.separator();
-        if item(ui, Key::HexMenuGoto, "Ctrl+G") {
-            action = Some(HexMenuAction::Goto);
-        }
-        if let Some(a) = addr {
-            if item(ui, Key::HexMenuFollow, "") {
-                action = Some(HexMenuAction::Follow(a));
-            }
-            if item(ui, Key::HexMenuListing, "") {
-                action = Some(HexMenuAction::Listing(a));
-            }
-            if item(ui, Key::HexMenuWhere, "") {
-                action = Some(HexMenuAction::Where(a));
-            }
-        }
-    });
+        },
+    );
     if shown.is_none() || action.is_some() {
         *menu = None;
     }

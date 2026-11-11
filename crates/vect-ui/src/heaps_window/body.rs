@@ -12,6 +12,7 @@ use super::tree::{HeapNode, TreeCtx};
 use super::{CensusData, HeapsAction, HeapsData, HeapsFrame, HeapsReply, HeapsWindow};
 use crate::i18n::{Key, Locale};
 use crate::notice::Surface;
+use crate::overlay::Tip as _;
 use crate::theme::{danger, muted, warn};
 
 /// Высота блока под таблицей.
@@ -175,10 +176,7 @@ fn census_status(ui: &mut Ui, loc: Locale, census: &CensusData, actions: &mut Ve
             line(ui, &text, muted());
         }
         other => {
-            if ui
-                .small_button(loc.t(Key::HeapsCensusRun))
-                .on_hover_text(loc.t(Key::HeapsCensusTip))
-                .clicked()
+            if ui.small_button(loc.t(Key::HeapsCensusRun)).tip(loc.t(Key::HeapsCensusTip)).clicked()
             {
                 actions.push(HeapsAction::Census);
             }
@@ -330,13 +328,13 @@ fn controls(
             // UI-6: все блоки кучи под фильтром — в файл.
             crate::export::ui::button(ui, loc, target);
             ui.checkbox(&mut win.filter.crt_only, loc.t(Key::HeapsCrtOnly))
-                .on_hover_text(loc.t(Key::HeapsCrtOnlyTip));
+                .tip(loc.t(Key::HeapsCrtOnlyTip));
             ui.add(
                 egui::DragValue::new(&mut win.filter.min_size)
                     .range(0..=u64::from(u32::MAX))
                     .hexadecimal(1, false, true),
             )
-            .on_hover_text(loc.t(Key::HeapsMinSizeTip));
+            .tip(loc.t(Key::HeapsMinSizeTip));
             line(ui, loc.t(Key::HeapsMinSize), muted());
             egui::ComboBox::from_id_salt("vect_heaps_state")
                 .selected_text(win.filter.state.label(loc))

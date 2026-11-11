@@ -40,6 +40,9 @@ pub struct UiTheme {
     /// состоянии.
     pub accent_fill: Color32,
     pub on_accent: Color32,
+    /// UI-POP: скин всплывающих слоёв — меню, подсказок, панелей (мост kit
+    /// `overlay_skin`, тот же, что у тем листинга, hex и дока).
+    pub overlay: egui_mods_core::overlay::OverlaySkin,
 }
 
 impl UiTheme {
@@ -52,6 +55,7 @@ impl UiTheme {
             widgets: widget_themes(&palette, tokens),
             accent_fill: palette.accent_fill().to_color32(),
             on_accent: palette.on_accent().to_color32(),
+            overlay: egui_theme_kit::widgets::overlay_skin(&palette),
             tokens: *tokens,
         }
     }
@@ -122,8 +126,26 @@ pub fn startup_tokens() -> Tokens {
 /// Та же палитра — объект не пересобирается.
 pub fn install(ctx: &egui::Context, tokens: &Tokens) {
     vect_theme::apply(ctx, tokens);
+    let theme = publish(tokens);
+    // UI-POP: рамка всплывающих слоёв, которые рисует egui сам (выпадающие
+    // меню `egui-menu`, списки `ComboBox`), — та же, что у скина меню и
+    // подсказок ([`overlay_skin`]).
+    ctx.all_styles_mut(|s| popup_frame_from_skin(&mut s.visuals, &theme.overlay));
     // Цвета ролей значков (`egui_icons::IconRole`) — мост kit из палитры.
-    publish(tokens).widgets.icons.install(ctx);
+    theme.widgets.icons.install(ctx);
+}
+
+/// Рамка всплывающего слоя egui (`Frame::popup`: заливка, линия, тень,
+/// скругление меню) — из скина оверлеев. У kit `Visuals` пака заливка окна
+/// — `ground`, у скина — `surface`: без этого меню главного меню и списки
+/// `ComboBox` отличались бы от наших меню и подсказок. Окон `egui::Window`
+/// программа не рисует (окна — `egui-window`, модалки — `egui-modal`, у
+/// каждого своя тема), поэтому `window_*` трогает только всплывающие слои.
+pub fn popup_frame_from_skin(v: &mut egui::Visuals, skin: &egui_mods_core::overlay::OverlaySkin) {
+    v.window_fill = skin.bg;
+    v.window_stroke = egui::Stroke::new(1.0, skin.border);
+    v.popup_shadow = skin.shadow;
+    v.menu_corner_radius = egui::CornerRadius::same(skin.corner);
 }
 
 /// Опубликовать тему `tokens`: та же, что текущая, — ничего не строится;
@@ -241,6 +263,12 @@ pub fn accent_fill() -> Color32 {
 #[must_use]
 pub fn on_accent() -> Color32 {
     current().on_accent
+}
+
+/// UI-POP: скин всплывающих слоёв (меню, подсказки, панели) — `crate::overlay`.
+#[must_use]
+pub fn overlay_skin() -> &'static egui_mods_core::overlay::OverlaySkin {
+    &current().overlay
 }
 
 /// Тема таблиц `egui-vtable` (и `egui-vtree`).

@@ -47,6 +47,7 @@ mod name_menu;
 mod nav;
 mod navmap;
 mod notice;
+mod overlay;
 mod panic_hook;
 mod perf_log;
 mod profiling;

@@ -36,6 +36,7 @@ use vect_theme::Tokens;
 
 use crate::i18n::{Key, Locale};
 use crate::logs::{self, LogEntry, LogLevel};
+use crate::overlay::Tip as _;
 use crate::theme::table_theme;
 
 /// Row height that matches the other tables in the shell (same as
@@ -519,7 +520,7 @@ fn toolbar(
             }
             if ui
                 .button(locale.t(Key::ConsoleExport))
-                .on_hover_text(locale.t(Key::ConsoleExportHint))
+                .tip(locale.t(Key::ConsoleExportHint))
                 .clicked()
             {
                 crate::dialogs::spawn(

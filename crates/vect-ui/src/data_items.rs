@@ -288,9 +288,17 @@ impl DataIndex<'_> {
     }
 
     /// F21: подсказка строки элемента карты данных на языке `loc` (UI-4):
-    /// заголовок `вид тип — ступень`, затем строки имени, доказательства rdex
-    /// (его текст — как сказал rdex) и откуда значение.
-    pub fn typed_tip(row: &vect_db::DataTypeRow, loc: Locale) -> (String, Vec<String>) {
+    /// заголовок `вид тип — ступень`, затем строки имени, доказательства и
+    /// откуда значение. UI-POP: доказательство и значение — словами языка
+    /// интерфейса по виду (`proof_kinds`, `value`); текст rdex — только
+    /// приглушённой цитатой и только если среди видов есть незнакомый
+    /// (`other`): ни одного английского слова в русской подсказке, кроме
+    /// имён и кода.
+    pub fn typed_tip(
+        row: &vect_db::DataTypeRow,
+        loc: Locale,
+    ) -> (String, Vec<(egui_listing::HintKind, String)>) {
+        use egui_listing::HintKind;
         let kind = match row.kind {
             "global" => loc.t(Key::TypedKindGlobal),
             "structure" => loc.t(Key::TypedKindStructure),
@@ -308,18 +316,42 @@ impl DataIndex<'_> {
         let name =
             |n: &str, from: Key| format!("{}: {n} ({})", loc.t(Key::TypedTipName), loc.t(from));
         if let Some(n) = &row.name {
-            lines.push(name(n, Key::TypedTipFromArtifact));
+            lines.push((HintKind::Text, name(n, Key::TypedTipFromArtifact)));
         } else if let Some(n) = row.conventional {
-            lines.push(name(n, Key::TypedTipFromConvention));
+            lines.push((HintKind::Text, name(n, Key::TypedTipFromConvention)));
         }
-        if !row.proof.is_empty() {
-            lines.push(format!("{}: {}", loc.t(Key::TypedTipProof), row.proof));
+        let mut kinds: Vec<&str> = Vec::new();
+        for k in row.proof_kinds.iter().filter_map(|k| proof_key(k)).map(|k| loc.t(k)) {
+            if !kinds.contains(&k) {
+                kinds.push(k);
+            }
         }
-        let mut value = format!("{}: {}", loc.t(Key::TypedTipValue), row.value);
+        if !kinds.is_empty() {
+            let mut text = format!("{}: {}", loc.t(Key::TypedTipProof), kinds.join("; "));
+            if row.proofs_more > 0 {
+                let more = loc.t(Key::TypedProofMore).replace("{n}", &row.proofs_more.to_string());
+                text.push_str(&format!(" ({more})"));
+            }
+            lines.push((HintKind::Text, text));
+        }
+        if row.proof_kinds.iter().any(|k| proof_key(k).is_none()) {
+            let quote = loc.t(Key::TypedProofRdexQuote).replace("{text}", &row.proof);
+            lines.push((HintKind::Dim, quote));
+        }
+        let value_key = match row.value {
+            "file" => Key::TypedValueFile,
+            "zero-fill" => Key::TypedValueZeroFill,
+            "dump=file" => Key::TypedValueDumpEqualsFile,
+            "dump≠file" => Key::TypedValueDumpDiffers,
+            "not-captured" => Key::TypedValueNotCaptured,
+            "memory" => Key::TypedValueMemory,
+            _ => Key::TypedValueOther,
+        };
+        let mut value = format!("{}: {}", loc.t(Key::TypedTipValue), loc.t(value_key));
         if let Some(w) = row.word {
             value.push_str(&format!(" = {w:#x}"));
         }
-        lines.push(value);
+        lines.push((HintKind::Text, value));
         (title, lines)
     }
 
@@ -508,6 +540,51 @@ pub(crate) fn quote(text: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// UI-POP: ключ перевода вида доказательства rdex (`vect_db::proof_kind`);
+/// `None` — вид, которого этот VectRE не знает (`other`): подсказка
+/// показывает текст rdex цитатой.
+fn proof_key(kind: &str) -> Option<Key> {
+    Some(match kind {
+        "receiver_class" => Key::TypedProofReceiverClass,
+        "rtti_hierarchy" => Key::TypedProofRttiHierarchy,
+        "vtable_subobject" => Key::TypedProofVtableSubobject,
+        "vtable_slot" => Key::TypedProofVtableSlot,
+        "thunk_followed" => Key::TypedProofThunkFollowed,
+        "jump_stub_followed" => Key::TypedProofJumpStubFollowed,
+        "import_stub" => Key::TypedProofImportStub,
+        "subobject_unresolved" => Key::TypedProofSubobjectUnresolved,
+        "ambiguous_vtable" => Key::TypedProofAmbiguousVtable,
+        "slot_shape_only" => Key::TypedProofSlotShapeOnly,
+        "xfg_match" => Key::TypedProofXfgMatch,
+        "cfg_valid" => Key::TypedProofCfgValid,
+        "observed_in_dump" => Key::TypedProofObservedInDump,
+        "export_name" => Key::TypedProofExportName,
+        "symbol_name" => Key::TypedProofSymbolName,
+        "vptr_store" => Key::TypedProofVptrStore,
+        "constructor_store" => Key::TypedProofConstructorStore,
+        "pogo_group" => Key::TypedProofPogoGroup,
+        "relocation" => Key::TypedProofRelocation,
+        "header_stated" => Key::TypedProofHeaderStated,
+        "rtti_object" => Key::TypedProofRttiObject,
+        "pointer_table_scan" => Key::TypedProofPointerTableScan,
+        "jump_table_dispatch" => Key::TypedProofJumpTableDispatch,
+        "code_reference" => Key::TypedProofCodeReference,
+        "pointer_reference" => Key::TypedProofPointerReference,
+        "string_terminator" => Key::TypedProofStringTerminator,
+        "access_width" => Key::TypedProofAccessWidth,
+        "crt_consumer" => Key::TypedProofCrtConsumer,
+        "crt_bracket" => Key::TypedProofCrtBracket,
+        "crt_emulation_certificate" => Key::TypedProofCrtEmulationCertificate,
+        "init_final_store" => Key::TypedProofInitFinalStore,
+        "init_constructor_summary" => Key::TypedProofInitConstructorSummary,
+        "init_atexit_destructor" => Key::TypedProofInitAtexitDestructor,
+        "init_atexit_call" => Key::TypedProofInitAtexitCall,
+        "init_census_global" => Key::TypedProofInitCensusGlobal,
+        "atexit_decoded_entry" => Key::TypedProofAtexitDecodedEntry,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

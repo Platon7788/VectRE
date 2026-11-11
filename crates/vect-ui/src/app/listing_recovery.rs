@@ -7,6 +7,7 @@ use egui_listing::{EditInterrupted, EditableRole, ListingEvents, SymbolRename};
 
 use super::App;
 use crate::i18n::Key;
+use crate::overlay::Tip as _;
 use crate::windows::{WindowSpec, tool_window};
 
 /// Окно черновика: по центру при первом показе; крестика нет — черновик
@@ -262,7 +263,7 @@ impl App {
                 }
                 if ui
                     .add_enabled(allowed, egui::Button::new(locale.t(Key::RecoveryApply)))
-                    .on_disabled_hover_text(locale.t(Key::RecoveryApplyDisabled))
+                    .tip_disabled(locale.t(Key::RecoveryApplyDisabled))
                     .clicked()
                 {
                     action = Some(1);

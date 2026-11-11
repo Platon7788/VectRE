@@ -19,6 +19,7 @@
 mod dup;
 mod gpu;
 mod mp;
+mod pop;
 mod rgn;
 mod set1;
 mod str2;
@@ -97,6 +98,7 @@ fn all_scenes() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
         .chain(rgn::SCENES)
         .chain(set1::SCENES)
         .chain(str2::SCENES)
+        .chain(pop::SCENES)
         .chain(std::iter::once(last))
 }
 
@@ -460,6 +462,7 @@ impl Stage {
                 .or_else(|| self.scene_rgn(other))
                 .or_else(|| self.scene_set1(other))
                 .or_else(|| self.scene_str2(other))
+                .or_else(|| self.scene_pop(other))
             {
                 Some(done) => done,
                 None => bail!("unknown scene {other:?}"),

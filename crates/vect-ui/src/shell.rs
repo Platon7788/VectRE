@@ -9,6 +9,7 @@
 
 use egui::{Color32, CornerRadius, InnerResponse, Margin, Sense, Stroke, Ui};
 
+use crate::overlay::Tip as _;
 use crate::theme::{accent, chrome_bg, hair, ink, ink_dim, muted, ok, ok_soft, warn, warn_soft};
 
 /// Высота заголовка блока («Сегменты»).
@@ -222,7 +223,7 @@ fn chip_box(
         let stroke = Stroke::new(1.0, edge);
         ui.painter().rect(rect, CornerRadius::same(3), fill, stroke, egui::StrokeKind::Inside);
     }
-    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+    if tip.is_empty() { resp } else { resp.tip(tip) }
 }
 
 /// Верх галеи подписи так, чтобы **высота заглавных** шрифта (чернила `H`

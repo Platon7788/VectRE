@@ -27,6 +27,7 @@ use egui_vtable::TableState;
 use vect_image::{DumpMeta, HiddenEvidence, HiddenModuleInfo, LdrList};
 
 use crate::i18n::{Key, Locale};
+use crate::overlay::Tip as _;
 use crate::shell::format_va;
 use crate::theme::{danger, muted};
 use tables::{DbgCtx, Ix, Section};
@@ -304,7 +305,7 @@ fn crash_summary_banner(
                 if resp.clicked() {
                     *jump = Some(summary.record.address);
                 }
-                resp.on_hover_text(format_va(summary.record.address, bits));
+                resp.tip(format_va(summary.record.address, bits));
                 ui.label(
                     RichText::new(format!(
                         " · {} {}{} · {}",

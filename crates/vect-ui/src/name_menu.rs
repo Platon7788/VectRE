@@ -54,29 +54,24 @@ pub(crate) fn show(
     let set = std::mem::take(&mut menu.fresh).then_some(egui::SetOpenCommand::Bool(true));
     let mut copy = None;
     let mut exported = false;
-    let shown = egui::Popup::new(
+    let shown = crate::overlay::menu_at(
+        ui,
         egui::Id::unique(("vect_name_menu", menu.addr)),
-        ui.ctx().clone(),
-        egui::PopupAnchor::Position(menu.pos),
-        ui.layer_id(),
-    )
-    .kind(egui::PopupKind::Menu)
-    .layout(egui::Layout::top_down_justified(egui::Align::Min))
-    .style(egui::containers::menu::menu_style)
-    .open_memory(set)
-    .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
-    .show(|ui| {
-        ui.set_min_width(220.0);
-        for (label, text) in items {
-            if ui.button(*label).clicked() {
-                copy = Some(text.clone());
+        menu.pos,
+        set,
+        egui::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            for (label, text) in items {
+                if ui.button(*label).clicked() {
+                    copy = Some(text.clone());
+                }
             }
-        }
-        if let Some((loc, target)) = export {
-            ui.separator();
-            exported = crate::export::ui::menu_item(ui, loc, target);
-        }
-    });
+            if let Some((loc, target)) = export {
+                ui.separator();
+                exported = crate::export::ui::menu_item(ui, loc, target);
+            }
+        },
+    );
     let picked = copy.is_some() || exported;
     if let Some(text) = copy {
         ui.ctx().copy_text(text);

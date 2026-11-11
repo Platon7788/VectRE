@@ -12,6 +12,7 @@ use vect_theme::Tokens;
 
 use crate::i18n::{Key, Locale};
 use crate::navmap::NavEntry;
+use crate::overlay::Tip as _;
 
 const LOG_CAP: usize = 24;
 
@@ -494,7 +495,7 @@ pub(crate) fn paint_ida_nav_bar(
             tip.push_str("\nsuspicious: ");
             tip.push_str(&words);
         }
-        resp.clone().on_hover_text(tip);
+        resp.clone().tip(tip);
     }
     if resp.clicked()
         && let Some(pos) = resp.interact_pointer_pos()
@@ -610,7 +611,7 @@ fn paint_busy_pipeline(
                     format!("{} · {}", locale.t(cur.phase.key()), shown)
                 }
             };
-            resp.on_hover_text(tip);
+            resp.tip(tip);
         }
         return;
     }
@@ -669,7 +670,7 @@ fn paint_busy_pipeline(
             } else {
                 format!("{phase_name} · {}", locale.t(Key::AnalysisPhasePending))
             };
-            resp.on_hover_text(tip);
+            resp.tip(tip);
         }
     }
     let secs = cur.started.elapsed().as_secs();

@@ -1352,13 +1352,23 @@ name = "egui-hex"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "egui-hint",
  "egui-icons",
  "egui-mods-core",
+ "egui-popup",
  "emath",
  "epaint",
  "foldhash 0.2.0",
  "smallvec",
  "smol_str 0.3.6",
+]
+
+[[package]]
+name = "egui-hint"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-mods-core",
 ]
 
 [[package]]
@@ -1394,8 +1404,10 @@ name = "egui-listing"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "egui-hint",
  "egui-icons",
  "egui-mods-core",
+ "egui-popup",
  "emath",
  "epaint",
  "foldhash 0.2.0",
@@ -1432,6 +1444,14 @@ dependencies = [
 
 [[package]]
 name = "egui-nav"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-mods-core",
+]
+
+[[package]]
+name = "egui-popup"
 version = "0.1.0"
 dependencies = [
  "egui",
@@ -1504,6 +1524,7 @@ dependencies = [
  "egui-icons",
  "egui-listing",
  "egui-modal",
+ "egui-mods-core",
  "egui-nav",
  "egui-prof",
  "egui-tabs",
@@ -6177,6 +6198,7 @@ dependencies = [
  "egui-docking",
  "egui-graph",
  "egui-hex",
+ "egui-hint",
  "egui-host",
  "egui-icons",
  "egui-listing",
@@ -6184,6 +6206,7 @@ dependencies = [
  "egui-modal",
  "egui-mods-core",
  "egui-nav",
+ "egui-popup",
  "egui-prof",
  "egui-tabs",
  "egui-test-rig",

@@ -26,6 +26,7 @@ use vect_theme::Tokens;
 use crate::console::level_palette;
 use crate::i18n::{Key, Locale};
 use crate::logs::LogLevel;
+use crate::overlay::Tip as _;
 
 /// Агент по журналу: подпись, вызовов, последний вызов.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,7 +253,7 @@ pub(crate) fn undo_all_button(
                 .file_stem()
                 .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
             let text = locale.t(Key::AgentUndoAllIn).replace("{project}", &name);
-            if ui.button(text).on_hover_text(p.display().to_string()).clicked() {
+            if ui.button(text).tip(p.display().to_string()).clicked() {
                 picked = Some(p.clone());
                 ui.close();
             }

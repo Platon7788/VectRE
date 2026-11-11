@@ -401,8 +401,8 @@ impl ListingSource for DocSource<'_> {
         {
             let (title, lines) = crate::data_items::DataIndex::typed_tip(tip, self.names.loc);
             out.title(title);
-            for l in lines {
-                out.push(egui_listing::HintKind::Text, l);
+            for (kind, l) in lines {
+                out.push(kind, l);
             }
             return true;
         }

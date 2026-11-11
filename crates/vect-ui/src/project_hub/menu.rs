@@ -116,117 +116,116 @@ pub(super) fn context_menu(
         out
     };
     let mut cmd: Option<MenuCmd> = None;
-    let shown = egui::Popup::new(
+    let shown = crate::overlay::menu_at(
+        ui,
         egui::Id::unique("vect_hub_menu"),
-        ui.ctx().clone(),
-        egui::PopupAnchor::Position(pos),
-        ui.layer_id(),
-    )
-    .kind(egui::PopupKind::Menu)
-    .layout(egui::Layout::top_down_justified(egui::Align::Min))
-    .style(egui::containers::menu::menu_style)
-    .open_memory(set)
-    .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
-    .show(|ui| {
-        ui.set_min_width(220.0);
-        match (&cursor_what, &free_cursor) {
-            (Some((id, TreeWhat::Project { path, new, missing, .. })), _) => {
-                if item(ui, t(Key::HubMenuOpen), "Enter", !new && !missing) {
-                    cmd = Some(MenuCmd::Open(Focus::Project(path.clone())));
-                }
-                if item(ui, t(Key::HubAddToProjectTip), "Ins", true) {
-                    cmd = Some(MenuCmd::AddFiles(path.clone()));
-                }
-                if item(ui, t(Key::HubRenameTip), "F2", sel.single_project.is_some()) {
-                    cmd = Some(MenuCmd::Rename(*id));
-                }
-                ui.separator();
-                if item(ui, t(Key::HubForgetProject), "", sel.forgettable(&dir)) {
-                    cmd = Some(MenuCmd::Forget);
-                }
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(t(Key::HubDeleteProject)).color(danger))
+        pos,
+        set,
+        egui::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            match (&cursor_what, &free_cursor) {
+                (Some((id, TreeWhat::Project { path, new, missing, .. })), _) => {
+                    if item(ui, t(Key::HubMenuOpen), "Enter", !new && !missing) {
+                        cmd = Some(MenuCmd::Open(Focus::Project(path.clone())));
+                    }
+                    if item(ui, t(Key::HubAddToProjectTip), "Ins", true) {
+                        cmd = Some(MenuCmd::AddFiles(path.clone()));
+                    }
+                    if item(ui, t(Key::HubRenameTip), "F2", sel.single_project.is_some()) {
+                        cmd = Some(MenuCmd::Rename(*id));
+                    }
+                    ui.separator();
+                    if item(ui, t(Key::HubForgetProject), "", sel.forgettable(&dir)) {
+                        cmd = Some(MenuCmd::Forget);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(t(Key::HubDeleteProject)).color(danger),
+                            )
                             .shortcut_text("Del"),
-                    )
-                    .clicked()
-                {
-                    cmd = Some(MenuCmd::Remove(Pane::Tree));
-                }
-                ui.separator();
-                if item(ui, t(Key::HubCopyPath), "", true) {
-                    cmd = Some(MenuCmd::Copy(path.display().to_string()));
-                }
-            }
-            (Some((_, TreeWhat::Sample { project, meta, image_id, pending, stored })), _) => {
-                if item(ui, t(Key::HubMenuOpen), "Enter", true)
-                    && let Some((_, what)) = &cursor_what
-                {
-                    cmd = Some(MenuCmd::Open(focus_of(what)));
-                }
-                // SCR-2: сохранённый анализ образца без проекта — в эту запись.
-                if *stored
-                    && let (Some(id), None, Some(sha)) = (image_id, pending, meta.sha256)
-                    && item(ui, t(Key::HubImportStored), "", true)
-                {
-                    cmd = Some(MenuCmd::ImportStored {
-                        project: project.clone(),
-                        image_id: *id,
-                        sha,
-                    });
-                }
-                if let Some(c) = move_menu(ui, t(Key::HubMoveTo), Some(project)) {
-                    cmd = Some(c);
-                }
-                if item(ui, t(Key::HubDetach), "Del", true) {
-                    cmd = Some(MenuCmd::MoveTo(Target::Free));
-                }
-                ui.separator();
-                if item(ui, t(Key::HubCopyPath), "", true) {
-                    cmd = Some(MenuCmd::Copy(meta.path.display().to_string()));
-                }
-            }
-            (Some((_, TreeWhat::Note { project })), _) => {
-                if item(ui, t(Key::HubAddToProjectTip), "Ins", true) {
-                    cmd = Some(MenuCmd::AddFiles(project.clone()));
-                }
-            }
-            (None, Some(path)) => {
-                if item(ui, t(Key::HubMenuOpen), "Enter", true) {
-                    cmd = Some(MenuCmd::Open(Focus::Free(path.clone())));
-                }
-                if let Some(c) = move_menu(ui, t(Key::HubAttachMenu), None) {
-                    cmd = Some(c);
-                }
-                if let Some(sha) = free_stored
-                    && ui
-                        .add(egui::Button::new(RichText::new(t(Key::HubClearStored)).color(danger)))
+                        )
                         .clicked()
-                {
-                    cmd = Some(MenuCmd::ClearStored { path: path.clone(), sha });
+                    {
+                        cmd = Some(MenuCmd::Remove(Pane::Tree));
+                    }
+                    ui.separator();
+                    if item(ui, t(Key::HubCopyPath), "", true) {
+                        cmd = Some(MenuCmd::Copy(path.display().to_string()));
+                    }
                 }
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(t(Key::HubForgetFree)).color(danger))
-                            .shortcut_text("Del"),
-                    )
-                    .clicked()
-                {
-                    cmd = Some(MenuCmd::Remove(Pane::Free));
+                (Some((_, TreeWhat::Sample { project, meta, image_id, pending, stored })), _) => {
+                    if item(ui, t(Key::HubMenuOpen), "Enter", true)
+                        && let Some((_, what)) = &cursor_what
+                    {
+                        cmd = Some(MenuCmd::Open(focus_of(what)));
+                    }
+                    // SCR-2: сохранённый анализ образца без проекта — в эту запись.
+                    if *stored
+                        && let (Some(id), None, Some(sha)) = (image_id, pending, meta.sha256)
+                        && item(ui, t(Key::HubImportStored), "", true)
+                    {
+                        cmd = Some(MenuCmd::ImportStored {
+                            project: project.clone(),
+                            image_id: *id,
+                            sha,
+                        });
+                    }
+                    if let Some(c) = move_menu(ui, t(Key::HubMoveTo), Some(project)) {
+                        cmd = Some(c);
+                    }
+                    if item(ui, t(Key::HubDetach), "Del", true) {
+                        cmd = Some(MenuCmd::MoveTo(Target::Free));
+                    }
+                    ui.separator();
+                    if item(ui, t(Key::HubCopyPath), "", true) {
+                        cmd = Some(MenuCmd::Copy(meta.path.display().to_string()));
+                    }
                 }
-                ui.separator();
-                if item(ui, t(Key::HubCopyPath), "", true) {
-                    cmd = Some(MenuCmd::Copy(path.display().to_string()));
+                (Some((_, TreeWhat::Note { project })), _) => {
+                    if item(ui, t(Key::HubAddToProjectTip), "Ins", true) {
+                        cmd = Some(MenuCmd::AddFiles(project.clone()));
+                    }
+                }
+                (None, Some(path)) => {
+                    if item(ui, t(Key::HubMenuOpen), "Enter", true) {
+                        cmd = Some(MenuCmd::Open(Focus::Free(path.clone())));
+                    }
+                    if let Some(c) = move_menu(ui, t(Key::HubAttachMenu), None) {
+                        cmd = Some(c);
+                    }
+                    if let Some(sha) = free_stored
+                        && ui
+                            .add(egui::Button::new(
+                                RichText::new(t(Key::HubClearStored)).color(danger),
+                            ))
+                            .clicked()
+                    {
+                        cmd = Some(MenuCmd::ClearStored { path: path.clone(), sha });
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(t(Key::HubForgetFree)).color(danger))
+                                .shortcut_text("Del"),
+                        )
+                        .clicked()
+                    {
+                        cmd = Some(MenuCmd::Remove(Pane::Free));
+                    }
+                    ui.separator();
+                    if item(ui, t(Key::HubCopyPath), "", true) {
+                        cmd = Some(MenuCmd::Copy(path.display().to_string()));
+                    }
+                }
+                (None, None) => {
+                    ui.close();
                 }
             }
-            (None, None) => {
+            if cmd.is_some() {
                 ui.close();
             }
-        }
-        if cmd.is_some() {
-            ui.close();
-        }
-    });
+        },
+    );
     if shown.is_none() {
         state.menu = None;
     }

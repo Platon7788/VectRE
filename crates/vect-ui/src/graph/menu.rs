@@ -106,58 +106,53 @@ fn show_menu(
     let loc = f.loc;
     let mut goto = None;
     let mut done = false;
-    let shown = egui::Popup::new(
+    let shown = crate::overlay::menu_at(
+        ui,
         egui::Id::unique(("vect_graph_menu", f.surface)),
-        ui.ctx().clone(),
-        egui::PopupAnchor::Position(pos),
-        ui.layer_id(),
-    )
-    .kind(egui::PopupKind::Menu)
-    .layout(egui::Layout::top_down_justified(egui::Align::Min))
-    .style(egui::containers::menu::menu_style)
-    .open_memory(set)
-    .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
-    .show(|ui| {
-        ui.set_min_width(220.0);
-        let item = |ui: &mut Ui, key: Key, shortcut: &str| {
-            ui.add(egui::Button::new(loc.t(key)).shortcut_text(shortcut)).clicked()
-        };
-        if let Some((id, addr)) = node {
-            if item(ui, Key::GraphMenuListing, "") {
-                goto = Some(addr);
+        pos,
+        set,
+        egui::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            let item = |ui: &mut Ui, key: Key, shortcut: &str| {
+                ui.add(egui::Button::new(loc.t(key)).shortcut_text(shortcut)).clicked()
+            };
+            if let Some((id, addr)) = node {
+                if item(ui, Key::GraphMenuListing, "") {
+                    goto = Some(addr);
+                }
+                if item(ui, Key::GraphMenuCopyAddr, "") {
+                    ui.ctx().copy_text(crate::shell::format_va(addr, f.bits));
+                    done = true;
+                }
+                if item(ui, Key::GraphMenuCenter, "") {
+                    state.focus_node(id);
+                    done = true;
+                }
             }
-            if item(ui, Key::GraphMenuCopyAddr, "") {
-                ui.ctx().copy_text(crate::shell::format_va(addr, f.bits));
+            if item(ui, Key::GraphMenuCopy, "Ctrl+C") {
+                // Без выделения — узел под правым кликом: он выделяется, и
+                // копия идёт тем же путём, что Ctrl+C крейта.
+                if let (0, Some((id, _))) = (state.selection_len(), node) {
+                    state.select_only(id);
+                }
+                copy_nodes(ui.ctx(), f, state);
                 done = true;
             }
-            if item(ui, Key::GraphMenuCenter, "") {
-                state.focus_node(id);
+            ui.separator();
+            if item(ui, Key::GraphMenuFit, "") {
+                state.fit_all();
                 done = true;
             }
-        }
-        if item(ui, Key::GraphMenuCopy, "Ctrl+C") {
-            // Без выделения — узел под правым кликом: он выделяется, и
-            // копия идёт тем же путём, что Ctrl+C крейта.
-            if let (0, Some((id, _))) = (state.selection_len(), node) {
-                state.select_only(id);
+            if item(ui, Key::GraphMenuExportDot, "") {
+                start_export(ui.ctx(), f, state, ExportKind::Dot);
+                done = true;
             }
-            copy_nodes(ui.ctx(), f, state);
-            done = true;
-        }
-        ui.separator();
-        if item(ui, Key::GraphMenuFit, "") {
-            state.fit_all();
-            done = true;
-        }
-        if item(ui, Key::GraphMenuExportDot, "") {
-            start_export(ui.ctx(), f, state, ExportKind::Dot);
-            done = true;
-        }
-        if item(ui, Key::GraphMenuExportSvg, "") {
-            start_export(ui.ctx(), f, state, ExportKind::Svg);
-            done = true;
-        }
-    });
+            if item(ui, Key::GraphMenuExportSvg, "") {
+                start_export(ui.ctx(), f, state, ExportKind::Svg);
+                done = true;
+            }
+        },
+    );
     if shown.is_none() || done || goto.is_some() {
         extra.menu = None;
     }

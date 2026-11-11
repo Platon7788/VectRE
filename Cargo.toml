@@ -59,6 +59,10 @@ egui-nav     = { path = "../egui-custom-mods/egui-nav" }
 egui-icons   = { path = "../egui-custom-mods/egui-icons" }
 # RV-H H7: hex-панель образа (источник с дырками, регионы секций, goto).
 egui-hex     = { path = "../egui-custom-mods/egui-hex" }
+# UI-POP: всплывающие слои в одном скине (`egui_mods_core::overlay::OverlaySkin`,
+# мост kit `overlay_skin`): меню и панели — `egui-popup`, подсказки — `egui-hint`.
+egui-popup   = { path = "../egui-custom-mods/egui-popup" }
+egui-hint    = { path = "../egui-custom-mods/egui-hint" }
 # Слоённая раскладка + ортогональный роутинг: CFG (payload=addr блока,
 # body — строки листинга) и Flow xrefs (центр = функция, соседи слева/справа).
 # Фича `listing` — мост egui-listing → тело узла (`Body::push_listing_line`,
@@ -72,7 +76,7 @@ egui-graph = { path = "../egui-custom-mods/egui-graph", features = ["listing"] }
 # тянуть паки, которых у нас нет в переключателе, но оставляем `canvas`
 # (тайлинговый фон) и `widgets` (мосты в `hex`/`listing`/`graph`/`vtable`/
 # `tabs`). Реестр `by_id/default_pack/for_theme` работает и с одним паком.
-egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "hex", "listing", "vtable", "graph", "tabs", "modal", "window", "prof", "toast", "dock", "nav", "icons"] }
+egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "hex", "listing", "vtable", "graph", "tabs", "modal", "window", "prof", "toast", "dock", "nav", "icons", "overlay"] }
 egui-theme-night-rider = { path = "../egui-custom-mods/Theme/NightRider" }
 egui-theme = { path = "../egui-custom-mods/Theme/egui-theme" }
 # Headless-стенд тестов виджетов (кадры с синтетическим вводом, разбор

@@ -160,3 +160,43 @@ fn every_modal_takes_the_theme_with_the_window_header() {
     assert!(bare.is_empty(), "modals without the theme:\n{}", bare.join("\n"));
     assert_eq!(super::modal_theme().header, egui_modal::ModalHeader::Window);
 }
+
+/// UI-POP: всплывающие слои — только через `crate::overlay` (скин оверлеев:
+/// меню у точки и под кнопкой, подсказки `egui-hint`). Штатный попап egui со
+/// стилем `menu_style` или подсказка `on_hover_text` рисовались бы в виде
+/// egui, а не в общем скине, — так и разошлись прежние шесть меню.
+#[test]
+fn popups_and_tips_go_through_the_overlay_module() {
+    const RAW: &[&str] = &[
+        "Popup::new(",
+        "Popup::menu(",
+        "Popup::context_menu(",
+        "containers::menu::menu_style",
+        ".on_hover_text(",
+        ".on_hover_ui(",
+        ".on_disabled_hover_text(",
+        ".on_disabled_hover_ui(",
+        "Tooltip::",
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rs_files(&root, &mut files);
+    let test_mods = test_modules(&files);
+    let mut hits = Vec::new();
+    for f in files {
+        let rel = f.strip_prefix(&root).unwrap_or(&f).to_string_lossy().replace('\\', "/");
+        if rel == "overlay.rs" || rel == "theme/guard.rs" || is_test_file(&f, &test_mods) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&f).unwrap_or_default();
+        for (n, line) in working_part(&text).lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            for pat in RAW {
+                if code.contains(pat) {
+                    hits.push(format!("{rel}:{}: {pat}", n + 1));
+                }
+            }
+        }
+    }
+    assert!(hits.is_empty(), "popups and tips outside crate::overlay:\n{}", hits.join("\n"));
+}

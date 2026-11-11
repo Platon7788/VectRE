@@ -16,6 +16,7 @@ use egui_prof::{IoOp, ProfEvents, ProfStrings, SourceNotice};
 use super::{ALLOC, DEFAULT_STACK_DEPTH, Profiling};
 use crate::dialogs;
 use crate::i18n::{Key, Locale};
+use crate::overlay::Tip as _;
 use crate::windows::{WindowSpec, tool_window};
 
 /// Ключ временных данных egui: окно профайлера под указателем (и не
@@ -173,7 +174,7 @@ fn slot(ui: &mut egui::Ui, locale: Locale, viewer: Option<bool>) {
     let mut memory = prof_core::mem::is_enabled();
     let r = ui
         .checkbox(&mut memory, locale.t(Key::ProfilerMemory))
-        .on_hover_text(locale.t(Key::ProfilerMemoryHint));
+        .tip(locale.t(Key::ProfilerMemoryHint));
     if r.changed() {
         prof_alloc::set_enabled(memory);
     }

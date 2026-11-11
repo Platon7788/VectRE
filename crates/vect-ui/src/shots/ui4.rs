@@ -53,7 +53,7 @@ impl Stage {
 
     /// Окно строк первой вкладки; итог — место первой строки таблицы (под
     /// заголовком колонки «ТЕКСТ»).
-    fn strings_open(&mut self) -> Result<egui::Pos2> {
+    pub(super) fn strings_open(&mut self) -> Result<egui::Pos2> {
         self.app.open_strings_window();
         let id = self.lua;
         self.wait("the strings load", move |app| app.shots_strings_ready(id))?;

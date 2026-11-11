@@ -10,6 +10,7 @@ use super::filter::kind_label;
 use super::table::{StrCtx, StrIx, columns};
 use super::{Menu, StringsAction, StringsFrame, StringsWindow};
 use crate::i18n::{Key, Locale};
+use crate::overlay::Tip as _;
 use crate::theme::{danger, muted};
 use crate::view::{LoadState, StrRow};
 
@@ -161,7 +162,7 @@ fn controls(
                 let mut shown = !win.filter.hidden_kinds.contains(kind);
                 if ui
                     .toggle_value(&mut shown, label)
-                    .on_hover_text(loc.t(Key::StringsKindTip).replace("{kind}", label))
+                    .tip(loc.t(Key::StringsKindTip).replace("{kind}", label))
                     .changed()
                 {
                     if shown {
@@ -172,10 +173,10 @@ fn controls(
                 }
             }
             ui.add(egui::DragValue::new(&mut win.filter.min_len).range(0..=4096))
-                .on_hover_text(loc.t(Key::StringsMinLenTip));
+                .tip(loc.t(Key::StringsMinLenTip));
             ui.label(RichText::new(loc.t(Key::StringsMinLen)).color(muted()));
             ui.toggle_value(&mut win.filter.regex, RichText::new(".*").monospace())
-                .on_hover_text(loc.t(Key::StringsRegexTip));
+                .tip(loc.t(Key::StringsRegexTip));
             let hint =
                 if win.filter.regex { Key::StringsRegexHint } else { Key::StringsFilterHint };
             // Общее поле фильтра таблиц и общий счёт «N из M» (UIB-2).
@@ -220,47 +221,42 @@ fn context_menu(
     let mut action = None;
     let mut copy_as: Option<CopyAs> = None;
     let mut exported = false;
-    let shown = egui::Popup::new(
+    let shown = crate::overlay::menu_at(
+        ui,
         egui::Id::unique(("vect_strings_menu", row)),
-        ui.ctx().clone(),
-        egui::PopupAnchor::Position(pos),
-        ui.layer_id(),
-    )
-    .kind(egui::PopupKind::Menu)
-    .layout(egui::Layout::top_down_justified(egui::Align::Min))
-    .style(egui::containers::menu::menu_style)
-    .open_memory(set)
-    .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
-    .show(|ui| {
-        ui.set_min_width(220.0);
-        let item = |ui: &mut Ui, text: &str, key: &str| {
-            ui.add(egui::Button::new(text).shortcut_text(key)).clicked()
-        };
-        if item(ui, loc.t(Key::StringsGoListing), "Enter") {
-            action = Some(StringsAction::Listing(addr));
-        }
-        if item(ui, loc.t(Key::StringsGoHex), "") {
-            action = Some(StringsAction::Hex(addr, len));
-        }
-        if item(ui, loc.t(Key::StringsShowXrefs), "X") {
-            action = Some(StringsAction::Xrefs(addr));
-        }
-        ui.separator();
-        // Подменю — по выделению (правый клик выделил строку, если она не
-        // была выделена).
-        ui.menu_button(loc.t(Key::StringsCopyAs), |ui| {
-            ui.set_min_width(260.0);
-            for what in CopyAs::MENU {
-                let (key, keys) = copy_as_label(what);
-                if item(ui, loc.t(key), keys) {
-                    copy_as = Some(what);
-                }
+        pos,
+        set,
+        egui::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            let item = |ui: &mut Ui, text: &str, key: &str| {
+                ui.add(egui::Button::new(text).shortcut_text(key)).clicked()
+            };
+            if item(ui, loc.t(Key::StringsGoListing), "Enter") {
+                action = Some(StringsAction::Listing(addr));
             }
-        });
-        // UI-6: вся таблица (фильтр, сортировка, видимые колонки) — в файл.
-        ui.separator();
-        exported = crate::export::ui::menu_item(ui, loc, target);
-    });
+            if item(ui, loc.t(Key::StringsGoHex), "") {
+                action = Some(StringsAction::Hex(addr, len));
+            }
+            if item(ui, loc.t(Key::StringsShowXrefs), "X") {
+                action = Some(StringsAction::Xrefs(addr));
+            }
+            ui.separator();
+            // Подменю — по выделению (правый клик выделил строку, если она не
+            // была выделена).
+            ui.menu_button(loc.t(Key::StringsCopyAs), |ui| {
+                ui.set_min_width(crate::overlay::SUBMENU_WIDTH);
+                for what in CopyAs::MENU {
+                    let (key, keys) = copy_as_label(what);
+                    if item(ui, loc.t(key), keys) {
+                        copy_as = Some(what);
+                    }
+                }
+            });
+            // UI-6: вся таблица (фильтр, сортировка, видимые колонки) — в файл.
+            ui.separator();
+            exported = crate::export::ui::menu_item(ui, loc, target);
+        },
+    );
     if let Some(what) = copy_as {
         copy(ui.ctx(), what, cx, order, &win.table, cols, win.copy_limits);
     }

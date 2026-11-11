@@ -19,6 +19,7 @@ use egui_graph::{Body, EdgeKind, Graph, GraphConfig, GraphState, NodeId, NodeKin
 use egui_listing::CodeText;
 
 use crate::i18n::{Key, Locale};
+use crate::overlay::Tip as _;
 use crate::theme::{ink, muted};
 use crate::view::{CfgBlock, CfgEdge, CfgEdgeKind, FunctionSnapshot, ListingInsn, XrefRow};
 mod identity;
@@ -115,7 +116,7 @@ pub fn toolbar_ui(ui: &mut Ui, loc: Locale, cfg: &mut GraphConfig) -> ToolbarOut
         ui.spacing_mut().item_spacing.x = 6.0;
         if ui
             .small_button(format!("⤢ {}", loc.t(Key::GraphFit)))
-            .on_hover_text(loc.t(Key::GraphFit))
+            .tip(loc.t(Key::GraphFit))
             .clicked()
         {
             out.fit = true;
@@ -138,7 +139,7 @@ pub fn toolbar_ui(ui: &mut Ui, loc: Locale, cfg: &mut GraphConfig) -> ToolbarOut
         // на Ctrl+wheel). Дефолт `true` в наших пресетах, но пользователь
         // видит флаг и может переключить.
         ui.checkbox(&mut cfg.input.wheel_zooms, loc.t(Key::GraphWheelZoom))
-            .on_hover_text(loc.t(Key::GraphWheelZoom));
+            .tip(loc.t(Key::GraphWheelZoom));
         egui::ComboBox::from_id_salt("graph_dir")
             .selected_text(match cfg.layout.direction {
                 Direction::TopDown => "↓",
@@ -150,7 +151,7 @@ pub fn toolbar_ui(ui: &mut Ui, loc: Locale, cfg: &mut GraphConfig) -> ToolbarOut
                 ui.selectable_value(&mut cfg.layout.direction, Direction::LeftRight, "→");
             })
             .response
-            .on_hover_text(loc.t(Key::GraphDirection));
+            .tip(loc.t(Key::GraphDirection));
         egui::ComboBox::from_id_salt("graph_edges")
             .selected_text(match cfg.layout.edge_style {
                 EdgeStyle::Orthogonal => "∟",
@@ -164,7 +165,7 @@ pub fn toolbar_ui(ui: &mut Ui, loc: Locale, cfg: &mut GraphConfig) -> ToolbarOut
                 ui.selectable_value(&mut cfg.layout.edge_style, EdgeStyle::Straight, "—");
             })
             .response
-            .on_hover_text(loc.t(Key::GraphEdges));
+            .tip(loc.t(Key::GraphEdges));
     });
     out
 }

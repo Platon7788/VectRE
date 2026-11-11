@@ -23,6 +23,7 @@ use egui_icons::icons::ICON_MONITOR_HEART;
 use vect_theme::{Rgba8, Tokens};
 
 use crate::i18n::{Key, Locale};
+use crate::overlay::Tip as _;
 
 const STATUS_HEIGHT: f32 = 26.0;
 const FONT_SIZE: f32 = 11.0;
@@ -117,7 +118,7 @@ impl StatusBar<'_> {
                 if btn_resp.clicked() {
                     *self.console_open = !*self.console_open;
                 }
-                let _ = btn_resp.on_hover_text(self.locale.t(Key::Console));
+                let _ = btn_resp.tip(self.locale.t(Key::Console));
 
                 if let Some(calls) = self.mcp {
                     let label = format!("MCP {calls}");
@@ -149,7 +150,7 @@ impl StatusBar<'_> {
                         *self.open_mcp = true;
                     }
                     let hint = self.locale.t(Key::McpStatusHint).replace("{n}", &calls.to_string());
-                    let _ = resp.on_hover_text(hint);
+                    let _ = resp.tip(hint);
                     // MCP-1: «Агенты» — левее точки MCP.
                     if let Some(label) = self.agents {
                         let galley = painter.layout_no_wrap(
@@ -175,7 +176,7 @@ impl StatusBar<'_> {
                         if resp.clicked() {
                             *self.toggle_agents = true;
                         }
-                        let _ = resp.on_hover_text(self.locale.t(Key::AgentsPanelHint));
+                        let _ = resp.tip(self.locale.t(Key::AgentsPanelHint));
                     }
                 }
             });

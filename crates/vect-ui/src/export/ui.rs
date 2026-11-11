@@ -9,6 +9,7 @@ use egui_icons::icons::ICON_DOWNLOAD;
 
 use super::Target;
 use crate::i18n::{Key, Locale};
+use crate::overlay::Tip as _;
 
 #[derive(Clone, Default)]
 struct Mailbox(Vec<Target>);
@@ -31,17 +32,15 @@ pub(crate) fn drain(ctx: &egui::Context) -> Vec<Target> {
 /// Кнопка «Экспорт…» в строке управления окна.
 pub(crate) fn button(ui: &mut Ui, loc: Locale, target: Target) {
     let text = format!("{} {}", ICON_DOWNLOAD.codepoint, loc.t(Key::ExportMenu));
-    if ui.small_button(text).on_hover_text(loc.t(Key::ExportTip)).clicked() {
+    if ui.small_button(text).tip(loc.t(Key::ExportTip)).clicked() {
         request(ui.ctx(), target);
     }
 }
 
 /// Пункт «Экспорт…» контекстного меню; `true` — выбран (меню закрыть).
 pub(crate) fn menu_item(ui: &mut Ui, loc: Locale, target: Target) -> bool {
-    let clicked = ui
-        .add(egui::Button::new(loc.t(Key::ExportMenu)))
-        .on_hover_text(loc.t(Key::ExportTip))
-        .clicked();
+    let clicked =
+        ui.add(egui::Button::new(loc.t(Key::ExportMenu))).tip(loc.t(Key::ExportTip)).clicked();
     if clicked {
         request(ui.ctx(), target);
     }

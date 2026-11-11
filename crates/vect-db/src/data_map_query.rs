@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use rdex::facts::{
     DataItem, DataMap, DataMapStatus, GlobalType, HeaderGlobal, HeaderStructure, ItemExtent,
-    ItemKind, ModuleSet, PartialReason, ValueOrigin,
+    ItemKind, ModuleSet, PartialReason, ProofStep, ValueOrigin,
 };
 use vect_image::DataMapDoor;
 
@@ -68,6 +68,14 @@ pub struct DataTypeRow {
     /// Первые [`PROOFS_SHOWN`] доказательств текстом rdex через `; `, и
     /// `(+N more)`; пусто — доказательств нет.
     pub proof: String,
+    /// Виды тех же первых [`PROOFS_SHOWN`] доказательств — устойчивые коды
+    /// варианта `ProofStep` ([`proof_kind`]: `string_terminator`,
+    /// `code_reference`, …; `other` — вид, которого этот VectRE не знает):
+    /// по ним подсказка листинга пишет доказательство на языке интерфейса,
+    /// а не английским текстом rdex.
+    pub proof_kinds: Vec<&'static str>,
+    /// Сколько доказательств сверх показанных (то же `N`, что `(+N more)`).
+    pub proofs_more: u64,
     /// Конец сказан (`false` — `ItemExtent::AtLeast`: «не меньше»).
     pub stated: bool,
     /// Откуда значение (`file`, `zero-fill`, `dump=file`, `dump≠file`,
@@ -255,6 +263,7 @@ fn row(item: &DataItem, base: u64, depth: u8) -> DataTypeRow {
     if more > 0 {
         proof.push(format!("(+{more} more)"));
     }
+    let proof_kinds = item.proofs.iter().take(PROOFS_SHOWN).map(proof_kind).collect();
     DataTypeRow {
         start: base.saturating_add(u64::from(item.start)),
         end: base.saturating_add(u64::from(item.end)),
@@ -265,10 +274,58 @@ fn row(item: &DataItem, base: u64, depth: u8) -> DataTypeRow {
         conventional: conventional_name(&item.kind),
         tier: item.tier.to_string(),
         proof: proof.join("; "),
+        proof_kinds,
+        proofs_more: more,
         stated: matches!(item.extent, ItemExtent::Stated),
         value: value_key(item.value),
         word: item.current.as_ref().and_then(|c| c.word),
         contested: u32::try_from(item.contested.len()).unwrap_or(u32::MAX),
+    }
+}
+
+/// Устойчивый код вида доказательства rdex (вариант `ProofStep`, без
+/// полей): ключ перевода в интерфейсе. Новый вариант rdex — `other`, и
+/// подсказка показывает его текст rdex цитатой.
+#[must_use]
+pub fn proof_kind(step: &ProofStep) -> &'static str {
+    match step {
+        ProofStep::ReceiverClass { .. } => "receiver_class",
+        ProofStep::RttiHierarchy { .. } => "rtti_hierarchy",
+        ProofStep::VtableSubobject { .. } => "vtable_subobject",
+        ProofStep::VtableSlot { .. } => "vtable_slot",
+        ProofStep::ThunkFollowed { .. } => "thunk_followed",
+        ProofStep::JumpStubFollowed { .. } => "jump_stub_followed",
+        ProofStep::ImportStub { .. } => "import_stub",
+        ProofStep::SubobjectUnresolved { .. } => "subobject_unresolved",
+        ProofStep::AmbiguousVtable { .. } => "ambiguous_vtable",
+        ProofStep::SlotShapeOnly { .. } => "slot_shape_only",
+        ProofStep::XfgMatch { .. } => "xfg_match",
+        ProofStep::CfgValid => "cfg_valid",
+        ProofStep::ObservedInDump { .. } => "observed_in_dump",
+        ProofStep::ExportName { .. } => "export_name",
+        ProofStep::SymbolName { .. } => "symbol_name",
+        ProofStep::VptrStore { .. } => "vptr_store",
+        ProofStep::ConstructorStore { .. } => "constructor_store",
+        ProofStep::PogoGroup { .. } => "pogo_group",
+        ProofStep::Relocation { .. } => "relocation",
+        ProofStep::HeaderStated { .. } => "header_stated",
+        ProofStep::RttiObject { .. } => "rtti_object",
+        ProofStep::PointerTableScan { .. } => "pointer_table_scan",
+        ProofStep::JumpTableDispatch { .. } => "jump_table_dispatch",
+        ProofStep::CodeReference { .. } => "code_reference",
+        ProofStep::PointerReference { .. } => "pointer_reference",
+        ProofStep::StringTerminator { .. } => "string_terminator",
+        ProofStep::AccessWidth { .. } => "access_width",
+        ProofStep::CrtConsumer { .. } => "crt_consumer",
+        ProofStep::CrtBracket { .. } => "crt_bracket",
+        ProofStep::CrtEmulationCertificate { .. } => "crt_emulation_certificate",
+        ProofStep::InitFinalStore { .. } => "init_final_store",
+        ProofStep::InitConstructorSummary { .. } => "init_constructor_summary",
+        ProofStep::InitAtexitDestructor { .. } => "init_atexit_destructor",
+        ProofStep::InitAtexitCall { .. } => "init_atexit_call",
+        ProofStep::InitCensusGlobal { .. } => "init_census_global",
+        ProofStep::AtexitDecodedEntry { .. } => "atexit_decoded_entry",
+        _ => "other",
     }
 }
 

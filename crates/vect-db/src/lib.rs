@@ -178,7 +178,7 @@ pub use class_query::{
 pub use crt_query::{CrtFacts, CrtShift, call_sp_effects, crt_facts, crt_helpers, crt_noreturn};
 pub use data_map_query::{
     DataTypeRow, DataTypes, PROOFS_SHOWN, data_map_diagnostics, data_types_near, dump_module_set,
-    module_data_types,
+    module_data_types, proof_kind,
 };
 pub use data_query::{
     DataRef, DataRefKind, DataRefs, STRING_LABEL_MAX, data_refs, demangle, function_data_refs,

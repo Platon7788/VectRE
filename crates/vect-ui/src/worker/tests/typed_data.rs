@@ -81,13 +81,28 @@ fn a_typed_global_appears_once_the_data_map_is_ready() {
 
     let row = tips.iter().find(|t| t.0 == cookie).map(|t| &t.1).expect("a tip");
     let (title, body) = crate::data_items::DataIndex::typed_tip(row, Locale::En);
+    let texts: Vec<&str> = body.iter().map(|(_, l)| l.as_str()).collect();
     assert_eq!(title, "global uintptr_t — proven");
-    assert!(body.iter().any(|l| l.contains("MSVC CRT convention")), "{body:?}");
-    assert!(body.iter().any(|l| l.starts_with("rdex proof: ")), "{body:?}");
+    assert!(texts.iter().any(|l| l.contains("MSVC CRT convention")), "{texts:?}");
+    assert!(texts.iter().any(|l| l.starts_with("proof: ")), "{texts:?}");
     let (title, body) = crate::data_items::DataIndex::typed_tip(row, Locale::Ru);
+    let texts: Vec<&str> = body.iter().map(|(_, l)| l.as_str()).collect();
     assert_eq!(title, "глобал uintptr_t — доказано");
-    assert!(body.iter().any(|l| l.contains("соглашение MSVC CRT")), "{body:?}");
-    assert!(body.iter().any(|l| l.starts_with("доказательство rdex: ")), "{body:?}");
+    assert!(texts.iter().any(|l| l.contains("соглашение MSVC CRT")), "{texts:?}");
+    // UI-POP: доказательство и значение — по-русски, по виду; цитаты rdex
+    // нет — все виды доказательств cookie знакомы.
+    assert!(texts.iter().any(|l| l.starts_with("доказательство: ")), "{texts:?}");
+    assert!(texts.contains(&"значение: из файла"), "{texts:?}");
+    assert!(body.iter().all(|(k, _)| *k != egui_listing::HintKind::Dim), "{texts:?}");
+    let latin = |l: &&&str| {
+        l.split(|c: char| !c.is_alphanumeric())
+            .any(|w| w.len() > 3 && w.chars().all(|c| c.is_ascii_lowercase()))
+    };
+    // Ни одного английского слова, кроме имён и кода: строка имени
+    // (`__security_cookie`) не проверяется, тип — в заголовке.
+    let english: Vec<&&str> =
+        texts.iter().filter(|l| !l.starts_with("имя: ")).filter(latin).collect();
+    assert!(english.is_empty(), "English in the Russian tip: {english:?}");
 }
 
 /// F22: у дампа строки типов модуля (отказ rdex, `PE0046` о незахваченной

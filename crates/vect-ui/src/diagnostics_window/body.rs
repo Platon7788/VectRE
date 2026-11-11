@@ -10,6 +10,7 @@ use vect_db::DiagLevel;
 use super::tree::{DiagCtx, DiagRow, columns, level_label};
 use super::{DiagnosticsFrame, DiagnosticsWindow, Menu};
 use crate::i18n::{Key, Locale};
+use crate::overlay::Tip as _;
 use crate::theme::{danger, muted};
 
 fn state_line(ui: &mut Ui, text: &str, color: egui::Color32) {
@@ -113,7 +114,7 @@ fn controls(
                 let mut shown = !win.filter.hidden.contains(&level);
                 if ui
                     .toggle_value(&mut shown, label)
-                    .on_hover_text(loc.t(Key::DiagLevelTip).replace("{level}", label))
+                    .tip(loc.t(Key::DiagLevelTip).replace("{level}", label))
                     .changed()
                 {
                     if shown {
@@ -178,38 +179,35 @@ fn context_menu(
     let mut copy_sel = false;
     let mut exported = false;
     let multi = win.arena.get(node).is_some_and(|n| !n.children().is_empty());
-    let shown = egui::Popup::new(
+    let shown = crate::overlay::menu_at(
+        ui,
         egui::Id::unique(("vect_diagnostics_menu", row.group, row.line)),
-        ui.ctx().clone(),
-        egui::PopupAnchor::Position(pos),
-        ui.layer_id(),
-    )
-    .kind(egui::PopupKind::Menu)
-    .layout(egui::Layout::top_down_justified(egui::Align::Min))
-    .style(egui::containers::menu::menu_style)
-    .open_memory(set)
-    .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
-    .show(|ui| {
-        ui.set_min_width(220.0);
-        if multi
-            && ui.add(egui::Button::new(loc.t(Key::DiagToggle)).shortcut_text("Enter")).clicked()
-        {
-            toggle = true;
-        }
-        let copy_key = if row.line.is_none() { Key::DiagCopyGroup } else { Key::DiagCopyLine };
-        if ui.button(loc.t(copy_key)).clicked() {
-            copy_row = true;
-        }
-        if ui
-            .add(egui::Button::new(loc.t(Key::DiagCopySelection)).shortcut_text("Ctrl+C"))
-            .clicked()
-        {
-            copy_sel = true;
-        }
-        // UI-6: вся таблица — в файл.
-        ui.separator();
-        exported = crate::export::ui::menu_item(ui, loc, target);
-    });
+        pos,
+        set,
+        egui::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            if multi
+                && ui
+                    .add(egui::Button::new(loc.t(Key::DiagToggle)).shortcut_text("Enter"))
+                    .clicked()
+            {
+                toggle = true;
+            }
+            let copy_key = if row.line.is_none() { Key::DiagCopyGroup } else { Key::DiagCopyLine };
+            if ui.button(loc.t(copy_key)).clicked() {
+                copy_row = true;
+            }
+            if ui
+                .add(egui::Button::new(loc.t(Key::DiagCopySelection)).shortcut_text("Ctrl+C"))
+                .clicked()
+            {
+                copy_sel = true;
+            }
+            // UI-6: вся таблица — в файл.
+            ui.separator();
+            exported = crate::export::ui::menu_item(ui, loc, target);
+        },
+    );
     if toggle {
         let _ = win.arena.toggle_expand(node);
     }

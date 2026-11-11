@@ -13,6 +13,7 @@ use super::{DLG_EXPORT, METRICS_ROWS, McpChannel, McpConsoleState, McpRow, Outco
 use crate::console::{ROW_H, format_ts};
 use crate::i18n::{Key, Locale};
 use crate::mcp_host::McpJournal;
+use crate::overlay::Tip as _;
 use crate::settings::model::{JournalArgs, WritePolicy};
 use crate::theme::table_theme;
 
@@ -151,11 +152,7 @@ pub(super) fn toolbar(
                 ch.journal.clear();
                 state.table.clear_selection();
             }
-            if ui
-                .button(locale.t(Key::ConsoleExport))
-                .on_hover_text(locale.t(Key::McpExportHint))
-                .clicked()
-            {
+            if ui.button(locale.t(Key::ConsoleExport)).tip(locale.t(Key::McpExportHint)).clicked() {
                 crate::dialogs::spawn(
                     ui.ctx(),
                     DLG_EXPORT,
@@ -209,7 +206,7 @@ pub(super) fn toolbar_second(
         let mut paused = ch.settings.agent_writes == WritePolicy::Paused;
         if ui
             .checkbox(&mut paused, locale.t(Key::SettingsMcpAgentWritesPaused))
-            .on_hover_text(locale.t(Key::SettingsMcpAgentWritesHint))
+            .tip(locale.t(Key::SettingsMcpAgentWritesHint))
             .changed()
         {
             ch.settings.agent_writes =
@@ -219,7 +216,7 @@ pub(super) fn toolbar_second(
         let mut full = ch.settings.journal_args == JournalArgs::Full;
         if ui
             .checkbox(&mut full, locale.t(Key::McpFullArgs))
-            .on_hover_text(locale.t(Key::McpFullArgsHint))
+            .tip(locale.t(Key::McpFullArgsHint))
             .changed()
         {
             ch.settings.journal_args = if full { JournalArgs::Full } else { JournalArgs::Summary };
@@ -256,7 +253,7 @@ pub(super) fn metrics_table(
     ui.horizontal(|ui| {
         if ui
             .small_button(locale.t(Key::McpMetricsReset))
-            .on_hover_text(locale.t(Key::McpMetricsResetHint))
+            .tip(locale.t(Key::McpMetricsResetHint))
             .clicked()
         {
             // Ревизия журнала растёт — метрики пересчитываются ниже.
