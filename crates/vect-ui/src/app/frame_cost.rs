@@ -514,9 +514,9 @@ fn c_pane_of_a_big_function() {
         _ => 0,
     };
     let (idle, scroll, bytes) = pane_frames(&mut app, paint_c);
-    let pane = app.tables.get(&ID).map(|t| &t.c_pane.model);
-    let model = pane.map_or(0, crate::c_view::CModel::heap_bytes);
-    let fallback = pane.map_or(0, crate::c_view::CModel::fallback_refs);
+    let pane = app.tables.get(&ID).map(|t| &t.c_pane);
+    let model = pane.map_or(0, |p| p.model.heap_bytes());
+    let fallback = pane.map_or(0, crate::c_view::CPane::fallback_refs);
     println!(
         "FRAME_COST (1) c_lines={BIG_C_LINES} c_bytes={text} idle_frame_ms={idle:.3} scroll_frame_ms={scroll:.3} galley_bytes={bytes} model_bytes={model} fallback_refs={fallback}"
     );

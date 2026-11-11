@@ -9,14 +9,23 @@ use anyhow::{Result, bail};
 use super::Stage;
 
 /// Сцены этого модуля: имя и что делает.
-pub(super) const SCENES: &[(&str, &str)] =
-    &[("button-tip", "the pointer on the Strings window's «.*» toggle: a button tip")];
+pub(super) const SCENES: &[(&str, &str)] = &[
+    ("button-tip", "the pointer on the Strings window's «.*» toggle: a button tip"),
+    ("c-pane", "the C window of the entry function: the code editor, read-only, with links"),
+];
 
 impl Stage {
     /// Сцена UI-POP по имени; `None` — не этого модуля.
     pub(super) fn scene_pop(&mut self, name: &str) -> Option<Result<()>> {
         Some(match name {
             "button-tip" => self.button_tip(),
+            "c-pane" => {
+                self.app.shots_open_c();
+                for _ in 0..20 {
+                    let _ = self.frame(vec![]);
+                }
+                self.settle(vec![])
+            }
             _ => return None,
         })
     }

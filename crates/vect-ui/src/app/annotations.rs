@@ -11,7 +11,7 @@ use egui::{RichText, Ui};
 use egui_icons::icons::ICON_EDIT;
 
 use super::tool_windows::RENAME_WINDOW;
-use super::{App, RenameState, Unacked, UnackedSeed};
+use super::{App, CommentState, RenameState, Unacked, UnackedSeed};
 use crate::i18n::Key;
 use crate::listing_doc::ListingDoc;
 use crate::theme::muted;
@@ -289,41 +289,103 @@ impl App {
     }
 
     pub(super) fn show_rename(&mut self, ui: &mut Ui) {
-        if self.rename.is_none() {
-            return;
-        }
         let loc = self.locale();
         let ctx = ui.ctx().clone();
-        let Some(state) = self.rename.as_mut() else {
-            return;
-        };
-        let mut apply = false;
-        let mut cancel = false;
-        // UIFIX-1: окно имени — не модалка, его Enter / Esc читаются из
-        // общего ввода, и рисуется оно раньше подтверждений. Пока сверху
-        // модалка (выход, закрытие вкладки, пауза), её Enter / Esc — её:
-        // прежде Esc в подтверждении выхода заодно бросал набранное имя, а
-        // Enter — применял его. И фокус окно в это время себе не тянет.
-        let blocked = egui_modal::is_blocking(&ctx);
-        let (enter, esc) = if blocked {
-            (false, false)
-        } else {
-            ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)))
-        };
-        // Диалог живёт в `Option<RenameState>`, флага нет: крестик окна
-        // опускает локальный `open`, и это — отмена.
-        let mut open = true;
-        tool_window(
-            super::window_layout::RENAME,
-            loc.t(Key::RenameTitle),
-            ICON_EDIT,
-            &mut open,
-            RENAME_WINDOW,
-            loc,
-        )
-        .show(&ctx, |ui| {
+        if let Some(state) = self.rename.as_mut() {
+            match line_prompt(
+                &ctx,
+                loc,
+                loc.t(Key::RenameTitle),
+                loc.t(Key::RenameHint),
+                &mut state.text,
+            ) {
+                Prompt::Apply => self.commit_rename(),
+                Prompt::Cancel => self.rename = None,
+                Prompt::Open => {}
+            }
+        } else if let Some(state) = self.comment.as_mut() {
+            match line_prompt(
+                &ctx,
+                loc,
+                loc.t(Key::CommentTitle),
+                loc.t(Key::CommentHint),
+                &mut state.text,
+            ) {
+                Prompt::Apply => self.commit_comment(),
+                Prompt::Cancel => self.comment = None,
+                Prompt::Open => {}
+            }
+        }
+    }
+
+    /// `N` в панели C: имя функции по адресу входа — диалог имени (`F2`);
+    /// не начало функции — тост с причиной ([`Self::refuse_listing_rename`]).
+    pub(crate) fn begin_rename_at(&mut self, image_id: u64, addr: u64) {
+        match self.view.row_at_addr(image_id, addr) {
+            Some(row) => {
+                self.comment = None;
+                self.rename = Some(RenameState { image_id, rva: row.rva, text: row.name.clone() });
+            }
+            None => self.refuse_listing_rename(image_id, addr),
+        }
+    }
+
+    /// Применить комментарий из диалога: тот же путь, что у листинга и
+    /// агента ([`Self::apply_comment`]); пустой — снять.
+    pub(super) fn commit_comment(&mut self) {
+        if let Some(c) = self.comment.take() {
+            let _ =
+                self.apply_comment(c.image_id, c.addr, &c.text, false, vect_project::origin::HUMAN);
+        }
+    }
+
+    /// `;` в панели C: диалог комментария инструкции `addr` (текст —
+    /// нынешний комментарий). Окно — то же, что у имени: открытое имя
+    /// закрывается.
+    pub(crate) fn begin_comment(&mut self, image_id: u64, addr: u64) {
+        let text = self.view.comment(image_id, addr).unwrap_or_default().to_owned();
+        self.rename = None;
+        self.comment = Some(CommentState { image_id, addr, text });
+    }
+}
+
+/// Что сделал пользователь в окне строки за кадр.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prompt {
+    Open,
+    Apply,
+    Cancel,
+}
+
+/// Окно ввода одной строки (имя функции, комментарий): поле, подсказка,
+/// «Применить» / «Отмена», Enter / Esc.
+///
+/// UIFIX-1: окно — не модалка, его Enter / Esc читаются из общего ввода, и
+/// рисуется оно раньше подтверждений. Пока сверху модалка (выход,
+/// закрытие вкладки, пауза), её Enter / Esc — её: прежде Esc в
+/// подтверждении выхода заодно бросал набранное имя, а Enter — применял
+/// его. И фокус окно в это время себе не тянет. Флага открытия нет:
+/// крестик окна опускает локальный `open`, и это — отмена.
+fn line_prompt(
+    ctx: &egui::Context,
+    loc: crate::i18n::Locale,
+    title: &str,
+    hint: &str,
+    text: &mut String,
+) -> Prompt {
+    let blocked = egui_modal::is_blocking(ctx);
+    let (enter, esc) = if blocked {
+        (false, false)
+    } else {
+        ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)))
+    };
+    let mut apply = false;
+    let mut cancel = false;
+    let mut open = true;
+    tool_window(super::window_layout::RENAME, title, ICON_EDIT, &mut open, RENAME_WINDOW, loc)
+        .show(ctx, |ui| {
             let edit = ui.add(
-                egui::TextEdit::singleline(&mut state.text)
+                egui::TextEdit::singleline(text)
                     .desired_width(f32::INFINITY)
                     .font(egui::TextStyle::Monospace),
             );
@@ -332,7 +394,7 @@ impl App {
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(loc.t(Key::RenameHint)).size(10.5).color(muted()));
+                ui.label(RichText::new(hint).size(10.5).color(muted()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(loc.t(Key::RenameApply)).clicked() {
                         apply = true;
@@ -343,17 +405,12 @@ impl App {
                 });
             });
         });
-        if enter {
-            apply = true;
-        }
-        if esc || !open {
-            cancel = true;
-        }
-        if apply {
-            self.commit_rename();
-        } else if cancel {
-            self.rename = None;
-        }
+    if apply || enter {
+        Prompt::Apply
+    } else if cancel || esc || !open {
+        Prompt::Cancel
+    } else {
+        Prompt::Open
     }
 }
 

@@ -41,7 +41,7 @@ pub(crate) fn menu_at<R>(
     content: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
     let skin = crate::theme::overlay_skin();
-    let owned = skin.clone();
+    let owned = *skin;
     egui::Popup::new(id, ui.ctx().clone(), egui::PopupAnchor::Position(pos), ui.layer_id())
         .kind(egui::PopupKind::Menu)
         .layout(egui::Layout::top_down_justified(egui::Align::Min))
@@ -65,7 +65,7 @@ pub(crate) fn menu_below<R>(
     content: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
     let skin = crate::theme::overlay_skin();
-    let owned = skin.clone();
+    let owned = *skin;
     egui::Popup::menu(resp)
         .frame(skin.frame())
         .style(move |s: &mut egui::Style| owned.apply_menu(s))
@@ -81,7 +81,7 @@ pub(crate) fn menu_below<R>(
 pub(crate) trait Tip: Sized {
     /// Подсказка-текст.
     fn tip(self, text: impl Into<String>) -> Self {
-        self.hint(&Hint::new().text(text))
+        self.hint(Hint::new().text(text))
     }
 
     /// Подсказка-данные (`Hint`: заголовок, строки, приглушённые, клавиши).
@@ -95,8 +95,7 @@ impl Tip for Response {
     fn hint(self, hint: &Hint) -> Self {
         let skin = crate::theme::overlay_skin();
         if self.enabled() {
-            HintExt::hint(&self, skin, hint);
-            self
+            HintExt::hint(self, skin, hint)
         } else {
             self.on_disabled_hover_ui(|ui| {
                 ui.set_max_width(egui_mods_core::overlay::OverlayMetrics::default().hint_max_width);

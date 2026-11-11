@@ -283,6 +283,14 @@ pub fn listing_theme() -> &'static egui_listing::ListingTheme {
     &current().widgets.listing
 }
 
+/// Тема редактора кода панели C (`code-editor`, мост kit
+/// `code_editor_theme`: скин оверлеев, цвета ссылок и вхождений, классы
+/// токенов не ниже 4.5:1 на фоне пака).
+#[must_use]
+pub fn code_editor_theme() -> &'static code_editor::EditorTheme {
+    &current().widgets.code_editor
+}
+
 /// Тема `egui-hex`.
 #[must_use]
 pub fn hex_theme() -> &'static egui_hex::HexTheme {

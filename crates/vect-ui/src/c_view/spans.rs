@@ -1,11 +1,10 @@
-//! C-SPAN: имена символов строки C по спанам печати и счёт запасного пути.
+//! C-SPAN: имена символов строки C по спанам печати.
 //!
 //! Печать знает, где какое имя напечатано (`Decompiled.symbols`), — ссылка
 //! строится по этой позиции, а не по совпадению текста. Сопоставление имён
-//! в тексте (`CModel::longest_name_at`, `CSource::symbol_addr`) осталось
-//! для имён без спана; сколько ссылок построено им, модель считает.
-
-use std::sync::atomic::{AtomicU8, Ordering};
+//! в тексте (`CModel::longest_name_at`, имена данных, автоимена) осталось
+//! для имён без спана; сколько ссылок построено им, считает построитель
+//! слоёв ([`super::layers::Built::fallback`]).
 
 use crate::view::{CSymbol, CSymbolTarget};
 
@@ -18,13 +17,11 @@ pub(super) struct LineSymbol {
     pub target: CSymbolTarget,
 }
 
-/// Имена символов тела по строкам и ссылки запасного пути на строку.
+/// Имена символов тела по строкам.
 #[derive(Debug, Default)]
 pub(super) struct Symbols {
     /// По `(line, start)`.
     by_line: Vec<LineSymbol>,
-    /// Ссылок, построенных текстом, в последней сборке строки.
-    fallback: Vec<AtomicU8>,
 }
 
 impl Symbols {
@@ -40,7 +37,7 @@ impl Symbols {
             })
             .collect();
         by_line.sort_unstable_by_key(|s| (s.line, s.start));
-        Self { by_line, fallback: (0..lines).map(|_| AtomicU8::new(0)).collect() }
+        Self { by_line }
     }
 
     /// Имена строки `line` (0-based) по возрастанию начала.
@@ -51,18 +48,6 @@ impl Symbols {
         &self.by_line[from..to]
     }
 
-    /// Строка `line` построила `n` ссылок текстом.
-    pub(super) fn note_fallback(&self, line: usize, n: usize) {
-        if let Some(c) = self.fallback.get(line) {
-            c.store(u8::try_from(n).unwrap_or(u8::MAX), Ordering::Relaxed);
-        }
-    }
-
-    /// Ссылок запасного пути в построенных строках.
-    pub(super) fn fallback_refs(&self) -> usize {
-        self.fallback.iter().map(|c| usize::from(c.load(Ordering::Relaxed))).sum()
-    }
-
     /// Имён со спаном.
     pub(super) fn len(&self) -> usize {
         self.by_line.len()
@@ -70,6 +55,6 @@ impl Symbols {
 
     #[cfg(test)]
     pub(super) fn heap_bytes(&self) -> usize {
-        self.by_line.capacity() * std::mem::size_of::<LineSymbol>() + self.fallback.capacity()
+        self.by_line.capacity() * std::mem::size_of::<LineSymbol>()
     }
 }

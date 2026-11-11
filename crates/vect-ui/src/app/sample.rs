@@ -534,6 +534,9 @@ impl App {
         if self.rename.as_ref().is_some_and(|r| r.image_id == image_id) {
             self.rename = None;
         }
+        if self.comment.as_ref().is_some_and(|c| c.image_id == image_id) {
+            self.comment = None;
+        }
     }
 
     /// MP-1: close one open project — its tabs and everything App holds

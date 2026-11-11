@@ -122,6 +122,22 @@ macro_rules! main_keys {
         "обрезано пределом печати, строк показано",
         "truncated by the print limit, lines shown",
     ),
+    /// Панель C (редактор кода): контекстное меню и подсказка импорта.
+    CFollow => ("Перейти (Enter)", "Go to (Enter)"),
+    CRename => ("Переименовать (N)", "Rename (N)"),
+    CXrefs => ("Перекрёстки (X)", "Cross-references (X)"),
+    CComment => ("Комментарий (;)", "Comment (;)"),
+    CShowAddresses => ("Адреса строк", "Line addresses"),
+    CImportTip => (
+        "Импорт: двойной клик — к экспорту модуля проекта, иначе к IAT-слоту {addr}",
+        "Import: double-click goes to the export of a project module, else to IAT slot {addr}",
+    ),
+    /// Окно комментария инструкции (`;` в панели C).
+    CommentTitle => ("Комментарий", "Comment"),
+    CommentHint => (
+        "Enter — сохранить, пустой — снять комментарий",
+        "Enter saves, an empty one removes the comment",
+    ),
     PaneHex => ("Hex", "Hex"),
     LibraryProject => ("ПРОЕКТ", "PROJECT"),
     SymbolsHeader => ("Функции", "Functions"),

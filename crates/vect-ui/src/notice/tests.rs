@@ -193,7 +193,7 @@ fn every_notice_text_has_no_unfilled_placeholder() {
             required: 2,
         },
         Notice::BulkFailed {
-            surface: Surface::C,
+            surface: Surface::Listing,
             what: BulkWhat::Mark,
             why: egui_listing::BulkFailure::SelectionUnavailable,
             partial: false,

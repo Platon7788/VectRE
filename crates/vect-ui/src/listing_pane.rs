@@ -159,11 +159,7 @@ impl App {
     /// События листинга за кадр → приложение.
     pub(crate) fn on_listing_frame(&mut self, image_id: u64, out: PaneOutput) {
         let mut ev = out.events;
-        self.consume_listing_recovery(
-            image_id,
-            crate::app::listing_recovery::RecoveryPane::Listing,
-            &mut ev,
-        );
+        self.consume_listing_recovery(image_id, &mut ev);
         // UI-3: отказы массовых действий — до разбора событий по полям.
         let bulk = crate::notice::listing_notices(crate::notice::Surface::Listing, &ev);
         // MCP-1: клик, клавиша навигации — переход человека (следование за

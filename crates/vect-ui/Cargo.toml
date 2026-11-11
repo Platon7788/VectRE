@@ -58,6 +58,7 @@ egui-hex.workspace = true
 # UI-POP: меню у точки и подсказки в скине оверлеев (`overlay.rs`).
 egui-popup.workspace = true
 egui-hint.workspace = true
+code-editor.workspace = true
 # CFG и Flow xrefs: слоённая раскладка Sugiyama + ортогональный роутинг.
 # Payload узлов — адрес; body — строки листинга (цвета токенов листинга).
 egui-graph.workspace = true

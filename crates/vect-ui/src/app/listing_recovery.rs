@@ -28,12 +28,6 @@ fn reason_key(reason: egui_listing::EditInterruptionReason) -> Key {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum RecoveryPane {
-    Listing,
-    C,
-}
-
 /// Очередь не имеет вытеснения: новый черновик не уничтожает прежний.
 /// Предела у неё нет намеренно: растёт она только редакторами, которые
 /// пользователь сам открыл и которые были прерваны (один черновик на
@@ -52,7 +46,6 @@ impl ListingRecovery {
 
 struct RecoveredDraft {
     image_id: u64,
-    pane: RecoveryPane,
     interrupted: EditInterrupted,
     epoch: Option<u64>,
     project: Option<PathBuf>,
@@ -78,35 +71,23 @@ impl App {
         // Отмена подтверждения выхода оставляет тот же документ. Забираем
         // только editor, не очищая session marks/bookmarks/курсор/выделение.
         // Widget entry с editing=None очищает приватный origin редактора.
-        let drafts = [
-            (RecoveryPane::Listing, tables.listing.take_edit()),
-            (RecoveryPane::C, tables.c_pane.state.take_edit()),
-        ];
-        for (pane, draft) in drafts {
-            if let Some(draft) = draft {
-                let mut events = ListingEvents {
-                    edit_interrupted: Some(EditInterrupted {
-                        draft,
-                        reason: egui_listing::EditInterruptionReason::IdentityChanged,
-                    }),
-                    ..Default::default()
-                };
-                self.consume_listing_recovery(image_id, pane, &mut events);
-            }
+        if let Some(draft) = tables.listing.take_edit() {
+            let mut events = ListingEvents {
+                edit_interrupted: Some(EditInterrupted {
+                    draft,
+                    reason: egui_listing::EditInterruptionReason::IdentityChanged,
+                }),
+                ..Default::default()
+            };
+            self.consume_listing_recovery(image_id, &mut events);
         }
     }
 
     /// Потребляем событие один раз, до разбора остальных событий кадра.
-    pub(crate) fn consume_listing_recovery(
-        &mut self,
-        image_id: u64,
-        pane: RecoveryPane,
-        events: &mut ListingEvents,
-    ) {
+    pub(crate) fn consume_listing_recovery(&mut self, image_id: u64, events: &mut ListingEvents) {
         let Some(interrupted) = events.edit_interrupted.take() else { return };
         self.listing_recovery.items.push_back(RecoveredDraft {
             image_id,
-            pane,
             interrupted,
             epoch: self.image_epoch.get(&image_id).copied(),
             project: self.view.project_of_tab(image_id).map(PathBuf::from),
@@ -227,10 +208,7 @@ impl App {
             locale,
         )
         .show(ctx, |ui| {
-            let pane = match item.pane {
-                RecoveryPane::Listing => locale.t(Key::PaneListing),
-                RecoveryPane::C => "C",
-            };
+            let pane = locale.t(Key::PaneListing);
             ui.label(
                 locale
                     .t(Key::RecoveryWhere)
@@ -370,17 +348,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn both_panes_retain_multiple_lossless_drafts_and_only_explicit_copy_publishes_text() {
-        let mut app = App::new(|| {});
+    fn listing_frame(app: &mut App, image_id: u64, events: ListingEvents) {
         app.on_listing_frame(
-            1,
-            crate::listing_pane::PaneOutput {
-                events: event("  строка 😀 e\u{301}  "),
-                ..Default::default()
-            },
+            image_id,
+            crate::listing_pane::PaneOutput { events, ..Default::default() },
         );
-        app.on_c_frame(1, event("second draft"));
+    }
+
+    #[test]
+    fn the_queue_retains_multiple_lossless_drafts_and_only_explicit_copy_publishes_text() {
+        let mut app = App::new(|| {});
+        listing_frame(&mut app, 1, event("  строка 😀 e\u{301}  "));
+        listing_frame(&mut app, 1, event("second draft"));
         assert_eq!(app.listing_recovery.items.len(), 2);
         assert_eq!(
             app.listing_recovery.items[0].interrupted.draft.buffer,
@@ -421,7 +400,7 @@ mod tests {
             sha256: [0; 32],
         });
         app.image_epoch.insert(id, 11);
-        app.on_c_frame(id, event("recovered note"));
+        listing_frame(&mut app, id, event("recovered note"));
         assert!(app.view.comment(id, 0x1007).is_none(), "нет автоматического применения");
         assert!(app.recovered_target_is_current(&app.listing_recovery.items[0]));
         app.view.set_comment(id, 0x1007, "external edit");
@@ -441,7 +420,7 @@ mod tests {
         }
         assert!(output.has_text("Recovered draft"));
         assert!(output.has_text("Editor moved outside the visible area"));
-        assert!(output.has_text("Image recovery.exe · C"), "file name, not the image number");
+        assert!(output.has_text("Image recovery.exe · Listing"), "file name, not the image number");
         let apply = output.text_hits().into_iter().find(|hit| hit.text == "Apply").unwrap();
         rig.frame(ev::click(apply.pos + egui::vec2(8.0, 6.0), egui::Modifiers::NONE), |ui| {
             app.show_listing_recovery(ui.ctx())
@@ -474,7 +453,7 @@ mod tests {
         draft.role = EditableRole::Label;
         draft.symbol = Some(egui_listing::SymbolId(0x1000));
         draft.old = "f".into();
-        app.on_c_frame(id, events);
+        listing_frame(&mut app, id, events);
         assert!(!app.recovered_target_is_current(&app.listing_recovery.items[0]));
         app.apply_recovered_draft();
         assert_eq!(app.listing_recovery.len(), 1);
@@ -486,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn close_preserves_both_editors_before_metadata_is_dropped_and_never_duplicates_drafts() {
+    fn close_preserves_the_editor_before_metadata_is_dropped_and_never_duplicates_drafts() {
         let mut app = App::new(|| {});
         let id = crate::SCRATCH_IMAGE_ID;
         app.view.add_scratch(crate::view::ImageTab {
@@ -502,9 +481,8 @@ mod tests {
         app.image_epoch.insert(id, 42);
         let tables = app.tables.entry(id).or_default();
         open_draft(&mut tables.listing, "listing 😀");
-        open_draft(&mut tables.c_pane.state, "C 界");
         app.preserve_listing_editors(id);
-        assert_eq!(app.listing_recovery.len(), 2);
+        assert_eq!(app.listing_recovery.len(), 1);
         for draft in &app.listing_recovery.items {
             assert_eq!(draft.epoch, Some(42));
             assert!(draft.image.is_some());
@@ -514,24 +492,21 @@ mod tests {
             );
         }
         assert_eq!(app.listing_recovery.items[0].interrupted.draft.buffer, "listing 😀");
-        assert_eq!(app.listing_recovery.items[1].interrupted.draft.buffer, "C 界");
         app.preserve_listing_editors(id);
-        assert_eq!(app.listing_recovery.len(), 2);
+        assert_eq!(app.listing_recovery.len(), 1);
         app.image_epoch.remove(&id);
         assert!(!app.recovered_target_is_current(&app.listing_recovery.items[0]));
     }
 
     #[test]
-    fn exit_then_actual_cancel_keeps_both_panes_annotations_cursor_and_selection() {
+    fn exit_then_actual_cancel_keeps_the_listing_annotations_cursor_and_selection() {
         let mut app = App::new(|| {});
         app.phase = super::super::Phase::Main;
         let id = crate::SCRATCH_IMAGE_ID;
-        let tables = app.tables.entry(id).or_default();
-        for (index, state) in
-            [&mut tables.listing, &mut tables.c_pane.state].into_iter().enumerate()
+        let state = &mut app.tables.entry(id).or_default().listing;
         {
             open_draft(state, "draft 😀");
-            let address = 0x1007 + index as u64;
+            let address = 0x1007;
             state.marks.set(
                 address,
                 egui_listing::Mark { color: egui::Color32::RED, label: "keep marker".into() },
@@ -546,8 +521,8 @@ mod tests {
             }));
         }
         assert_eq!(app.request_exit(), super::super::ExitDecision::PendingConfirmation);
-        assert_eq!(app.listing_recovery.len(), 2);
-        assert_eq!(app.confirm.drafts_pending, 2);
+        assert_eq!(app.listing_recovery.len(), 1);
+        assert_eq!(app.confirm.drafts_pending, 1);
         let rig = Rig::new([900.0, 600.0]);
         let locale = crate::i18n::Locale::Ru;
         let mut choice = None;
@@ -573,9 +548,9 @@ mod tests {
             "реальная Cancel кнопка не подтверждает выход"
         );
         assert!(!app.exit_confirmed);
-        let tables = &app.tables[&id];
-        for (index, state) in [&tables.listing, &tables.c_pane.state].into_iter().enumerate() {
-            let address = 0x1007 + index as u64;
+        let state = &app.tables[&id].listing;
+        {
+            let address = 0x1007;
             assert_eq!(state.marks.get(address).unwrap().label.as_str(), "keep marker");
             assert_eq!(state.bookmarks.slot(3), Some(address));
             assert_eq!(state.bookmarks.get(address).unwrap().label.as_str(), "keep bookmark");
@@ -585,6 +560,6 @@ mod tests {
             assert!(state.edit_context().is_none());
         }
         app.preserve_listing_editors(id);
-        assert_eq!(app.listing_recovery.len(), 2, "повторная проверка не дублирует draft");
+        assert_eq!(app.listing_recovery.len(), 1, "повторная проверка не дублирует draft");
     }
 }

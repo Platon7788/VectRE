@@ -1,6 +1,6 @@
+use super::tokens::{CTok, block_state_after, tokenize};
 use super::*;
 use crate::view::{CSpan, XrefRow};
-use egui_listing::EditableRole;
 
 fn kinds(line: &str, in_block: bool) -> Vec<(&str, CTok)> {
     let mut v = Vec::new();
@@ -68,57 +68,26 @@ fn snap() -> FunctionSnapshot {
 
 #[test]
 fn the_model_indexes_lines_addresses_and_states() {
-    let m = CModel::new(CKey { image_id: 1, rva: 0, seq: 1 }, &snap(), 0x1000, "f");
     let s = snap();
+    let m = CModel::new(CKey { image_id: 1, rva: 0, seq: 1 }, &s, 0x1000, "f");
+    let body = m.body(&s.c);
+    assert!(body.starts_with("void f(void) {"), "the banner is not in the document");
     assert_eq!(m.line_count(), 5);
     assert!(m.partial, "banner says partial");
-    assert_eq!(m.line(&s.c, 0), Some(("void f(void) {", false)));
-    assert_eq!(m.line(&s.c, 2), Some(("    b */", true)), "inside the block comment");
-    assert_eq!(m.line(&s.c, 4), Some(("  diagnostics: none", false)));
+    assert_eq!(m.line(body, 0), Some(("void f(void) {", false)));
+    assert_eq!(m.line(body, 2), Some(("    b */", true)), "inside the block comment");
+    assert_eq!(m.line(body, 4), Some(("  diagnostics: none", false)));
+    assert_eq!(m.line_start(1), Some("void f(void) {\n".len()));
     assert_eq!(m.diag_from, Some(4));
     assert_eq!(m.line_addr(1), Some(0x1005), "the lower span address");
     assert_eq!(m.line_addr(0), None);
+    assert!(m.can_comment(1) && !m.can_comment(0) && !m.can_comment(4));
     assert_eq!(m.line_of_addr(0x1010), Some(1));
     assert_eq!(m.line_of_addr(0x1012), Some(1), "inside the instruction");
     assert_eq!(m.line_of_addr(0x1020), Some(3));
     assert_eq!(m.line_of_addr(0x4000), None, "outside the function");
     assert_eq!(m.name_addr("g"), Some(0x2000));
     assert_eq!(m.name_addr("f"), Some(0x1000));
-}
-
-#[test]
-fn lines_link_callees_and_auto_names_and_the_version_moves() {
-    let s = snap();
-    let m = CModel::new(CKey { image_id: 1, rva: 0, seq: 1 }, &s, 0x1000, "f");
-    let xrefs = XrefCache::new();
-    let mut comments = BTreeMap::new();
-    comments.insert(0x1005u64, "note".to_owned());
-    let src = CSource {
-        c: &s.c,
-        model: &m,
-        data_names: None,
-        comments: Some(&comments),
-        xrefs: &xrefs,
-        highlighted: &[2],
-        names_version: 1,
-        comments_version: 1,
-        data_names_version: 0,
-        functions: &[],
-        names: crate::listing_source::NameTips::default(),
-    };
-    let mut line = egui_listing::Line::default();
-    src.build_line(1, &mut LineBuilder::new(&mut line));
-    let g = line.operands.iter().find(|t| t.text == "g").expect("callee token");
-    assert_eq!(g.symbol, Some(SymbolId(0x2000)));
-    assert_eq!(line.address, Some(0x1005));
-    assert_eq!(line.comment.as_ref().map(|c| c.text.as_str()), Some("note"));
-    assert!(src.line_mark(1).is_some() && src.line_mark(0).is_none());
-    assert_eq!(src.resolve_symbol("dword_1400A000"), Some(0x1400_A000));
-    let v = src.version();
-    let renamed = CSource { names_version: 2, ..src };
-    assert_ne!(renamed.version(), v, "a rename moves the version");
-    let commented = CSource { comments_version: 2, ..renamed };
-    assert_ne!(commented.version(), renamed.version(), "a comment moves the version");
 }
 
 #[test]
@@ -157,14 +126,22 @@ fn lifecycle_view() -> ViewState {
     view
 }
 
+/// Стенд с темой и шрифтами программы (редактор кода рисует моноширинным).
+fn rig() -> egui_test_rig::Rig {
+    let rig = egui_test_rig::Rig::new([800.0, 600.0]);
+    crate::theme::install(rig.ctx(), &crate::theme::startup_tokens());
+    rig
+}
+
 fn lifecycle_frame(
     rig: &egui_test_rig::Rig,
+    events: Vec<egui::Event>,
     view: &ViewState,
     pane: &mut CPane,
-) -> (Option<egui_listing::ListingEvents>, egui_test_rig::FrameOutput) {
-    let mut events = None;
-    let output = rig.frame(vec![], |ui| {
-        events = show(
+) -> (CEvents, egui_test_rig::FrameOutput) {
+    let mut out = CEvents::default();
+    let output = rig.frame(events, |ui| {
+        out = show(
             ui,
             &CFrame {
                 image_id: crate::SCRATCH_IMAGE_ID,
@@ -178,89 +155,89 @@ fn lifecycle_frame(
             pane,
         );
     });
-    (events, output)
+    (out, output)
 }
 
 #[test]
-fn changing_c_function_while_loading_resets_state_and_returns_actual_editor_draft_once() {
-    let mut view = lifecycle_view();
-    let rig = egui_test_rig::Rig::new([800.0, 600.0]);
+fn the_document_is_the_body_with_symbols_and_the_editor_is_read_only() {
+    let view = lifecycle_view();
+    let rig = rig();
     let mut pane = CPane::default();
-    lifecycle_frame(&rig, &view, &mut pane);
-    let crate::view::LoadState::Ready(snapshot) = view.current_snapshot().unwrap() else {
-        panic!()
-    };
-    let source = CSource {
-        c: &snapshot.c,
-        model: &pane.model,
-        data_names: None,
-        comments: None,
-        xrefs: &NO_XREFS,
-        highlighted: &[],
-        names_version: view.names_version(crate::SCRATCH_IMAGE_ID),
-        comments_version: view.comments_version(),
-        data_names_version: 0,
-        functions: &[],
-        names: crate::listing_source::NameTips::default(),
-    };
-    assert!(pane.state.begin_edit(&source, &config(64), 1, EditableRole::Comment, None));
-    *pane.state.edit_buffer_mut().unwrap() = "  draft 界😀 e\u{301}  ".into();
-    pane.state.font_size = Some(17.0);
-    pane.state.hide_addr = false;
-    pane.state.selection.replace_ranges(std::iter::once(1..3));
+    let (_, output) = lifecycle_frame(&rig, vec![], &view, &mut pane);
+    let crate::view::LoadState::Ready(s) = view.current_snapshot().unwrap() else { panic!() };
+    assert_eq!(pane.editor.text(), pane.model.body(&s.c));
+    assert!(output.has_text("void f(void) {"), "{:?}", output.texts());
+    assert!(pane.editor.config.read_only && pane.editor.config.language == Language::C);
+    let g = s.c.find("g()").unwrap() - "a.exe: 64-bit, decompile of 0x1000 (partial)\n".len();
+    let span = pane.editor.span_at(g).expect("the callee is a symbol");
+    assert!(span.link);
+    assert_eq!(pane.target(span.symbol.unwrap()), Some(CTarget::Addr(0x2000)));
+    assert!(pane.editor.edit(0..0, "x").is_err(), "read-only refuses edits");
+}
+
+#[test]
+fn changing_c_function_while_loading_drops_the_old_document() {
+    let mut view = lifecycle_view();
+    let rig = rig();
+    let mut pane = CPane::default();
+    lifecycle_frame(&rig, vec![], &view, &mut pane);
+    pane.xrefs =
+        Some(XrefsPopup { addr: 0x2000, pos: egui::Pos2::ZERO, opening: false, error: None });
     assert!(view.select_function(0x1000));
-    let (events, output) = lifecycle_frame(&rig, &view, &mut pane);
-    let interrupted = events.unwrap().edit_interrupted.unwrap();
-    assert_eq!(interrupted.reason, egui_listing::EditInterruptionReason::IdentityChanged);
-    assert_eq!(interrupted.draft.buffer, "  draft 界😀 e\u{301}  ");
-    assert!(pane.state.edit_context().is_none());
-    assert!(pane.state.selection.is_empty());
-    assert!(pane.state.char_selection().is_none() && pane.state.xrefs_popup().is_none());
-    assert_eq!(pane.state.font_size, Some(17.0));
-    assert!(!pane.state.hide_addr && pane.state.hide_bytes);
+    let (events, output) = lifecycle_frame(&rig, vec![], &view, &mut pane);
+    assert_eq!(events, CEvents::default());
     assert!(pane.model.key.is_none(), "старый документ не рисуется во время Loading");
+    assert!(pane.editor.text().is_empty() && pane.xrefs.is_none());
     assert!(!output.has_text("void f(void) {"));
-    assert!(lifecycle_frame(&rig, &view, &mut pane).0.is_none(), "draft отдан ровно один раз");
 }
 
 #[test]
-fn refreshed_snapshot_of_the_same_c_function_keeps_document_state() {
+fn refreshed_snapshot_of_the_same_c_function_keeps_the_caret_and_addresses() {
     let mut view = lifecycle_view();
-    let rig = egui_test_rig::Rig::new([800.0, 600.0]);
+    let rig = rig();
     let mut pane = CPane::default();
-    lifecycle_frame(&rig, &view, &mut pane);
+    lifecycle_frame(&rig, vec![], &view, &mut pane);
     let old = pane.model.key;
-    pane.state.font_size = Some(17.0);
-    pane.state.hide_addr = false;
-    pane.state.selection.replace_ranges(std::iter::once(1..2));
+    pane.editor.set_cursor(2, 3);
+    pane.show_addr = true;
     view.set_snapshot(crate::SCRATCH_IMAGE_ID, 0, snap());
-    let (events, _) = lifecycle_frame(&rig, &view, &mut pane);
+    lifecycle_frame(&rig, vec![], &view, &mut pane);
     assert_ne!(pane.model.key, old, "seq действительно изменился");
-    assert!(events.unwrap().edit_interrupted.is_none());
-    assert!(!pane.state.selection.is_empty(), "seq refresh не является новым документом");
-    assert_eq!(pane.state.font_size, Some(17.0));
-    assert!(!pane.state.hide_addr);
+    assert_eq!(pane.editor.cursor(), (2, 3), "seq refresh не является новым документом");
+    assert!(pane.show_addr);
+    assert_eq!(pane.editor.gutter_labels().len(), 2, "addresses of the two spanned lines");
+    assert!(!pane.editor.spans().is_empty(), "symbols re-supplied after the reload");
 }
 
 #[test]
-fn switching_c_function_keeps_marks_bookmarks_and_history() {
-    let mut view = lifecycle_view();
-    let rig = egui_test_rig::Rig::new([800.0, 600.0]);
+fn host_keys_rename_comment_and_ask_for_xrefs_at_the_caret() {
+    let view = lifecycle_view();
+    let rig = rig();
     let mut pane = CPane::default();
-    lifecycle_frame(&rig, &view, &mut pane);
-    let mark = egui_listing::Mark { color: egui::Color32::RED, label: "seen".into() };
-    pane.state.marks.set(0x1010, mark.clone());
-    assert!(pane.state.bookmarks.toggle(0x1020, "loop"));
-    pane.state.history.push(egui_listing::Anchor { address: 0x1005, viewport_offset: 3 });
-    pane.state.bookmark_popup = true;
-    pane.state.selection.replace_ranges(std::iter::once(1..2));
-    assert!(view.select_function(0x1000));
-    let (events, _) = lifecycle_frame(&rig, &view, &mut pane);
-    assert!(events.is_none(), "без редактора смена функции событий не даёт");
-    assert_eq!(pane.state.marks.get(0x1010), Some(&mark), "маркер по адресу пережил смену");
-    assert!(pane.state.bookmarks.contains(0x1020), "закладка пережила смену");
-    assert_eq!(pane.state.history.len(), 1, "история переходов пережила смену");
-    assert!(pane.state.history.can_back());
-    assert!(!pane.state.bookmark_popup, "всплывающие окна прежнего текста закрыты");
-    assert!(pane.state.selection.is_empty(), "выделение строк прежнего текста снято");
+    lifecycle_frame(&rig, vec![], &view, &mut pane);
+    lifecycle_frame(&rig, vec![], &view, &mut pane);
+    // Клик по `g` — фокус и каретка на имени.
+    let at = pane.editor.text().find("g()").unwrap();
+    let rect = pane.editor.geometry().offset_to_rect(at).expect("g is visible");
+    let click = egui_test_rig::ev::click(rect.center(), Modifiers::NONE);
+    let (events, _) = lifecycle_frame(&rig, click, &view, &mut pane);
+    assert_eq!(events.clicked_line, Some(1), "a click on a line selects it");
+    let key = |k| egui_test_rig::ev::key(k, Modifiers::NONE);
+    let (events, _) = lifecycle_frame(&rig, key(EKey::N), &view, &mut pane);
+    assert_eq!(events.rename, Some(0x2000), "N on a function name");
+    let (events, _) = lifecycle_frame(&rig, key(EKey::Semicolon), &view, &mut pane);
+    assert_eq!(events.comment, Some(0x1005), "; — the instruction of the line");
+    let (events, _) = lifecycle_frame(&rig, key(EKey::X), &view, &mut pane);
+    assert_eq!(events.xrefs, Some(0x2000), "X on a name — its cross-references");
+    assert_eq!(pane.xrefs.as_ref().map(|p| p.addr), Some(0x2000), "the list opens");
+    let (events, output) = lifecycle_frame(&rig, vec![], &view, &mut pane);
+    assert_eq!(events, CEvents::default());
+    assert!(
+        output.has_text(Locale::Ru.t(crate::i18n::Key::StateComputing)),
+        "waiting for the worker"
+    );
+    // Двойной клик по имени — переход.
+    let dbl = egui_test_rig::ev::double_click(rect.center(), Modifiers::NONE);
+    let (events, _) = lifecycle_frame(&rig, dbl, &view, &mut pane);
+    assert_eq!(events.follow, Some(0x2000));
 }

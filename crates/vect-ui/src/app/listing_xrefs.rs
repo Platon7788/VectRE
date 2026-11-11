@@ -1,4 +1,5 @@
-//! Актуализация открытых панелей без повторного нажатия X или движения мыши.
+//! Актуализация открытых списков перекрёстков (листинг, панель C) без
+//! повторного нажатия X или движения мыши.
 
 use super::App;
 
@@ -10,13 +11,15 @@ impl App {
     pub(super) fn request_open_xrefs(&mut self) {
         let mut addresses = Vec::new();
         for (&image_id, tables) in &self.tables {
-            for state in [&tables.listing, &tables.c_pane.state] {
-                if matches!(state.xrefs_status(), Some(egui_listing::XrefStatus::Error(_))) {
-                    continue;
-                }
-                if let Some(popup) = state.xrefs_popup() {
-                    addresses.push((image_id, popup.addr));
-                }
+            let state = &tables.listing;
+            if !matches!(state.xrefs_status(), Some(egui_listing::XrefStatus::Error(_)))
+                && let Some(popup) = state.xrefs_popup()
+            {
+                addresses.push((image_id, popup.addr));
+            }
+            // Список перекрёстков панели C: отказ остаётся до нового `X`.
+            if let Some(popup) = tables.c_pane.xrefs.as_ref().filter(|p| p.error.is_none()) {
+                addresses.push((image_id, popup.addr));
             }
         }
         addresses.sort_unstable();
@@ -50,12 +53,12 @@ impl App {
         }
         self.xrefs_requested.remove(&(image_id, addr));
         if let Some(tables) = self.tables.get_mut(&image_id) {
-            for state in [&mut tables.listing, &mut tables.c_pane.state] {
-                if let Some(token) = state.xrefs_request().filter(|t| t.address() == addr).cloned()
-                {
-                    let _ =
-                        state.apply_xrefs_reply(&token, token.source_version(), Err(err.clone()));
-                }
+            let state = &mut tables.listing;
+            if let Some(token) = state.xrefs_request().filter(|t| t.address() == addr).cloned() {
+                let _ = state.apply_xrefs_reply(&token, token.source_version(), Err(err.clone()));
+            }
+            if let Some(popup) = tables.c_pane.xrefs.as_mut().filter(|p| p.addr == addr) {
+                popup.error = Some(err);
             }
         }
     }

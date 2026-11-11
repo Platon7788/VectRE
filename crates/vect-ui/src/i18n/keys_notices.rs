@@ -20,7 +20,6 @@ macro_rules! notice_keys {
     SurfaceHubProjects => ("Проекты", "Projects"),
     SurfaceHubFree => ("Свободные семплы", "Free samples"),
     SurfaceListing => ("Листинг", "Listing"),
-    SurfaceC => ("C", "C"),
     SurfaceHex => ("Hex", "Hex"),
     SurfaceGraph => ("Граф", "Graph"),
     SurfaceXrefs => ("Перекрёстки", "Xrefs"),

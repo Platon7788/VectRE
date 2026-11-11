@@ -1,15 +1,16 @@
-//! RV-H H7: панели C (`egui-listing`) и Hex (`egui-hex`) в `App` — без
+//! RV-H H7: панели C (`code-editor`) и Hex (`egui-hex`) в `App` — без
 //! окна, на стенде `egui-test-rig`: что рисуется, сколько строится, куда
 //! ведут события.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use egui_listing::{Cursor, LinkTarget, ListingEvents, SymbolId, SymbolRename};
+use egui_listing::Cursor;
 use egui_test_rig::Rig;
 use vect_project::ImageKind;
 
 use super::{App, Phase};
+use crate::c_view::CEvents;
 use crate::view::{CSpan, FunctionRow, FunctionSnapshot, ImageTab, XrefRow};
 
 const ID: u64 = crate::SCRATCH_IMAGE_ID;
@@ -70,6 +71,19 @@ fn app_with_c(extra: u32) -> App {
     app
 }
 
+fn c_rig() -> Rig {
+    let rig = Rig::new(egui::vec2(900.0, 600.0));
+    crate::theme::install(rig.ctx(), &crate::theme::startup_tokens());
+    rig
+}
+
+/// Кадры, пока не кончится плавная прокрутка редактора C.
+fn c_settle(rig: &Rig, app: &mut App) {
+    for _ in 0..40 {
+        let _ = c_frame(rig, app);
+    }
+}
+
 fn c_frame(rig: &Rig, app: &mut App) -> Vec<String> {
     rig.frame(Vec::new(), |ui| {
         egui::CentralPanel::default().show(ui, |ui| app.c_body(ui, ID));
@@ -80,7 +94,7 @@ fn c_frame(rig: &Rig, app: &mut App) -> Vec<String> {
 #[test]
 fn the_c_pane_lays_out_only_visible_lines_and_models_a_snapshot_once() {
     let mut app = app_with_c(20_000);
-    let rig = Rig::new(egui::vec2(900.0, 600.0));
+    let rig = c_rig();
     let texts = c_frame(&rig, &mut app);
     assert!(texts.iter().any(|t| t.contains("void f(void) {")), "{texts:?}");
     assert!(texts.len() < 200, "a window of lines, not 20 000: {} galleys", texts.len());
@@ -103,7 +117,7 @@ fn partial_and_truncated_states_show_above_the_text() {
     snap.c_truncated =
         Some(crate::c_view::CTruncated { shown_lines: 7, total_lines: 9, total_bytes: 999 });
     app.view.set_snapshot(ID, F - BASE, snap);
-    let rig = Rig::new(egui::vec2(900.0, 600.0));
+    let rig = c_rig();
     let texts = c_frame(&rig, &mut app);
     let loc = app.locale();
     assert!(texts.iter().any(|t| t == loc.t(crate::i18n::Key::CPartial)), "{texts:?}");
@@ -114,10 +128,10 @@ fn partial_and_truncated_states_show_above_the_text() {
 #[test]
 fn a_c_line_click_highlights_its_listing_addresses_and_keeps_the_c_line() {
     let mut app = app_with_c(4);
-    app.on_c_frame(ID, ListingEvents { clicked: Some(0), ..ListingEvents::default() });
+    app.on_c_frame(ID, CEvents { clicked_line: Some(0), ..CEvents::default() });
     // Строка 1 тела — `void f(void) {` — без спана: ничего не подсвечено.
     assert!(app.view.highlighted_listing_addrs().is_empty());
-    app.on_c_frame(ID, ListingEvents { clicked: Some(1), ..ListingEvents::default() });
+    app.on_c_frame(ID, CEvents { clicked_line: Some(1), ..CEvents::default() });
     assert_eq!(app.view.highlighted_listing_addrs(), &[F + 4]);
     assert_eq!(app.tables[&ID].pending_goto, Some(F + 4), "the listing goes to it");
     assert_eq!(app.tables[&ID].c_pane.skip, Some(F + 4), "and the C line stays");
@@ -126,71 +140,75 @@ fn a_c_line_click_highlights_its_listing_addresses_and_keeps_the_c_line() {
 #[test]
 fn the_listing_cursor_brings_its_c_line_unless_the_c_click_put_it_there() {
     let mut app = app_with_c(40);
-    let rig = Rig::new(egui::vec2(900.0, 300.0));
+    let rig = c_rig();
+    rig.set_size(egui::vec2(900.0, 300.0));
     let _ = c_frame(&rig, &mut app);
     let at = F + 0x20 + 30 * 4;
     app.tables.get_mut(&ID).unwrap().listing.cursor = Some(Cursor { line: 0, address: Some(at) });
-    let _ = c_frame(&rig, &mut app);
-    let _ = c_frame(&rig, &mut app);
-    assert_eq!(app.tables[&ID].c_pane.state.cursor_line(), Some(33), "line of v30");
+    c_settle(&rig, &mut app);
+    assert_eq!(app.tables[&ID].c_pane.editor.cursor().0, 33, "line of v30");
     // ADOPT-1 (`reveal_line`): строка уже видна — курсор C идёт на неё,
     // окно не прокручивается (прежде `scroll_to_line` центрировал).
-    let window = app.tables[&ID].c_pane.state.visible_range();
-    assert!(window.contains(&34), "{window:?}");
+    let window = app.tables[&ID].c_pane.editor.visible_line_range();
+    assert!(window.contains(&33) && window.contains(&32), "{window:?}");
     app.tables.get_mut(&ID).unwrap().listing.cursor =
-        Some(Cursor { line: 0, address: Some(at + 4) });
-    let _ = c_frame(&rig, &mut app);
-    let _ = c_frame(&rig, &mut app);
-    assert_eq!(app.tables[&ID].c_pane.state.cursor_line(), Some(34), "line of v31");
-    assert_eq!(app.tables[&ID].c_pane.state.visible_range(), window, "no scroll");
+        Some(Cursor { line: 0, address: Some(at - 4) });
+    c_settle(&rig, &mut app);
+    assert_eq!(app.tables[&ID].c_pane.editor.cursor().0, 32, "line of v29");
+    assert_eq!(app.tables[&ID].c_pane.editor.visible_line_range(), window, "no scroll");
     // Курсор листинга от клика по строке C — строка C не прыгает.
     app.tables.get_mut(&ID).unwrap().c_pane.skip = Some(F + 4);
     app.tables.get_mut(&ID).unwrap().listing.cursor =
         Some(Cursor { line: 0, address: Some(F + 4) });
-    let _ = c_frame(&rig, &mut app);
-    let _ = c_frame(&rig, &mut app);
-    assert_eq!(app.tables[&ID].c_pane.state.cursor_line(), Some(34));
+    c_settle(&rig, &mut app);
+    assert_eq!(app.tables[&ID].c_pane.editor.cursor().0, 32);
     assert_eq!(app.tables[&ID].c_pane.skip, None, "spent");
 }
 
 #[test]
 fn names_in_c_rename_and_lead_to_their_function() {
     let mut app = app_with_c(4);
-    let rename = SymbolRename {
-        symbol: SymbolId(G),
-        address: Some(F + 4),
-        old: "g".into(),
-        new: "callee".into(),
-    };
+    app.on_c_frame(ID, CEvents { rename: Some(G), ..CEvents::default() });
+    let r = app.rename.as_mut().expect("the F2 dialog for the callee");
+    assert_eq!((r.rva, r.text.as_str()), (G - BASE, "g"));
+    r.text = "callee".into();
     let names = app.view.names_version(ID);
-    app.on_c_frame(ID, ListingEvents { symbol_renamed: Some(rename), ..ListingEvents::default() });
+    app.commit_rename();
     assert_eq!(app.view.row_at_addr(ID, G).map(|r| r.name.as_str()), Some("callee"));
-    assert_ne!(app.view.names_version(ID), names, "the C source version moves with it");
-    app.on_c_frame(
-        ID,
-        ListingEvents { follow_failed: Some(LinkTarget::Address(G)), ..ListingEvents::default() },
-    );
+    assert_ne!(app.view.names_version(ID), names, "the C symbols are rebuilt with it");
+    app.on_c_frame(ID, CEvents { follow: Some(G), ..CEvents::default() });
     assert_eq!(app.view.current_rva(), Some(G - BASE), "the callee is selected");
     assert_eq!(app.tables[&ID].pending_goto, Some(G));
+    // Не начало функции — не диалог, а тост с причиной.
+    app.on_c_frame(ID, CEvents { rename: Some(F + 4), ..CEvents::default() });
+    assert!(app.rename.is_none());
 }
 
 #[test]
 fn a_comment_from_c_lands_on_the_instruction_of_its_line() {
     let mut app = app_with_c(4);
     let v = app.view.comments_version();
-    app.on_c_frame(
-        ID,
-        ListingEvents {
-            comment_edited: Some(egui_listing::CommentEdit {
-                line: 1,
-                address: Some(F + 4),
-                text: "calls g".into(),
-            }),
-            ..ListingEvents::default()
-        },
-    );
+    app.on_c_frame(ID, CEvents { comment: Some(F + 4), ..CEvents::default() });
+    app.comment.as_mut().expect("the comment dialog").text = "calls g".into();
+    app.commit_comment();
     assert_eq!(app.view.comment(ID, F + 4), Some("calls g"));
     assert_ne!(app.view.comments_version(), v);
+    // Тот же адрес — диалог с нынешним текстом; имя закрывает комментарий.
+    app.on_c_frame(ID, CEvents { comment: Some(F + 4), ..CEvents::default() });
+    assert_eq!(app.comment.as_ref().map(|c| c.text.as_str()), Some("calls g"));
+    app.on_c_frame(ID, CEvents { rename: Some(G), ..CEvents::default() });
+    assert!(app.comment.is_none() && app.rename.is_some(), "one line prompt at a time");
+}
+
+#[test]
+fn an_import_in_c_goes_to_its_iat_slot_when_the_module_is_not_in_the_project() {
+    let mut app = app_with_c(4);
+    let ev = CEvents {
+        import: Some(("KERNEL32.dll!Sleep".into(), Some(F + 0x800))),
+        ..CEvents::default()
+    };
+    app.on_c_frame(ID, ev);
+    assert_eq!(app.tables[&ID].pending_goto, Some(F + 0x800));
 }
 
 // ── Hex ──────────────────────────────────────────────────────────────────

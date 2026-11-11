@@ -226,6 +226,8 @@ pub struct App {
     nav_cache: NavCache,
     /// Открытый диалог переименования функции.
     rename: Option<RenameState>,
+    /// Открытый диалог комментария инструкции (`;` в панели C).
+    comment: Option<CommentState>,
     /// Непрерывный листинг: документ на образ и чанки, уже запрошенные у
     /// воркера (чтобы не просить дважды). Позиция и курсор — у виджета, в
     /// `ImageTables::listing`.
@@ -533,6 +535,7 @@ impl App {
             verified_files: HashMap::new(),
             nav_cache: NavCache::default(),
             rename: None,
+            comment: None,
             docs: HashMap::new(),
             doc_requested: HashSet::new(),
             chunk_jobs: 0,
@@ -761,6 +764,13 @@ pub(crate) struct UnackedSeed {
 struct RenameState {
     image_id: u64,
     rva: u64,
+    text: String,
+}
+
+/// Диалог комментария инструкции: адрес и что набрано.
+struct CommentState {
+    image_id: u64,
+    addr: u64,
     text: String,
 }
 

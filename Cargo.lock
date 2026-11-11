@@ -896,6 +896,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "code-editor"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-hint",
+ "egui-mods-core",
+ "egui-popup",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "codespan-reporting"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1328,6 +1339,7 @@ version = "0.2.0"
 dependencies = [
  "egui",
  "egui-mods-core",
+ "egui-popup",
  "egui-tabs",
  "egui-window",
 ]
@@ -1337,6 +1349,7 @@ name = "egui-graph"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "egui-hint",
  "egui-icons",
  "egui-listing",
  "egui-mods-core",
@@ -1517,6 +1530,7 @@ dependencies = [
 name = "egui-theme-kit"
 version = "0.1.0"
 dependencies = [
+ "code-editor",
  "egui",
  "egui-docking",
  "egui-graph",
@@ -6194,6 +6208,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "code-editor",
  "egui",
  "egui-docking",
  "egui-graph",

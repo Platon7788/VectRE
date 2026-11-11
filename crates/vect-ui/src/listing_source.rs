@@ -178,6 +178,17 @@ impl NameTips {
         out: &mut egui_listing::Hint,
     ) -> bool {
         let Some(addr) = ctx.token.and_then(|t| t.symbol).map(|s| s.0) else { return false };
+        self.function_hint(functions, addr, out)
+    }
+
+    /// Подсказка имени функции по адресу входа `addr` (листинг и панель C):
+    /// формы имени в режиме имён; не функция или формы нет — `false`.
+    pub(crate) fn function_hint(
+        self,
+        functions: &[FunctionRow],
+        addr: u64,
+        out: &mut egui_listing::Hint,
+    ) -> bool {
         let Ok(i) = functions.binary_search_by_key(&addr, |r| r.addr) else { return false };
         let row = &functions[i];
         let tip = crate::vtable::name_tip(&row.name, row.forms.as_deref(), self.mode, self.loc);

@@ -71,6 +71,7 @@ impl App {
         self.types_open = false;
         self.search_open = false;
         self.rename = None;
+        self.comment = None;
         for t in self.tables.values_mut() {
             t.strings.open = false;
             t.strings.copy_limits = egui_vtable::CopyLimits::default();
@@ -155,6 +156,11 @@ impl App {
 
     pub(crate) fn shots_open_graph(&mut self) {
         self.graph_open = true;
+    }
+
+    /// Открыть окно C текущей функции.
+    pub(crate) fn shots_open_c(&mut self) {
+        self.c_open = true;
     }
 
     /// UI-3: переход hex за конец байт образа (как `Ctrl+G` на такой
@@ -281,6 +287,7 @@ impl App {
         self.confirm.close();
         self.project_open = false;
         self.rename = None;
+        self.comment = None;
         self.drop_choice = None;
         self.region_asks.clear();
     }
@@ -311,6 +318,8 @@ impl App {
             Some("project hub")
         } else if self.rename.is_some() {
             Some("rename")
+        } else if self.comment.is_some() {
+            Some("comment")
         } else if self.sample_offer.is_some() {
             Some("sample offer")
         } else if self.drop_choice.is_some() {

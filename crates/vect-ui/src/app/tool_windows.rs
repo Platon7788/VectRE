@@ -279,50 +279,35 @@ impl App {
             listing_cursor: self.listing_cursor(image_id),
         };
         let pane = &mut self.tables.entry(image_id).or_default().c_pane;
-        if let Some(ev) = crate::c_view::show(ui, &frame, pane) {
-            self.on_c_frame(image_id, ev);
-        }
+        let ev = crate::c_view::show(ui, &frame, pane);
+        self.on_c_frame(image_id, ev);
     }
 
-    /// События панели C за кадр: клик по строке — переход по импорту или
-    /// подсветка её адресов в листинге (как до H7); `N` — переименование,
-    /// `;` — комментарий инструкции строки (пути листинга); переход по
-    /// имени не своей функции — к ней; `X` — перекрёстки; `Ctrl+F` — поиск.
-    pub(crate) fn on_c_frame(&mut self, image_id: u64, mut ev: egui_listing::ListingEvents) {
-        self.consume_listing_recovery(image_id, super::listing_recovery::RecoveryPane::C, &mut ev);
-        // UI-3: отказы массовых действий — до разбора событий по полям.
-        let bulk = crate::notice::listing_notices(crate::notice::Surface::C, &ev);
-        if let Some(index) = ev.clicked {
-            let line = u32::try_from(index).unwrap_or(u32::MAX).saturating_add(1);
-            if !self.view.click_import_in_c_line(line) {
-                self.select_c_line(line);
-            }
+    /// События панели C за кадр: клик по строке — подсветка её адресов в
+    /// листинге; переход по имени — функция или адрес; по импорту — экспорт
+    /// модуля проекта, иначе ячейка IAT; `N` — диалог имени функции, `;` —
+    /// диалог комментария инструкции; `X` — перекрёстки у воркера.
+    pub(crate) fn on_c_frame(&mut self, image_id: u64, ev: crate::c_view::CEvents) {
+        if let Some(index) = ev.clicked_line {
+            self.select_c_line(u32::try_from(index).unwrap_or(u32::MAX).saturating_add(1));
         }
-        if let Some(r) = ev.symbol_renamed {
-            self.rename_from_listing(image_id, r);
+        if let Some(addr) = ev.follow {
+            self.follow_from_c(image_id, addr);
         }
-        if let Some(c) = ev.comment_edited
-            && let Some(addr) = c.address
+        if let Some((text, iat)) = ev.import
+            && !self.view.click_import(&text)
+            && let Some(iat) = iat
         {
-            let _ = self.apply_comment(image_id, addr, &c.text, false, vect_project::origin::HUMAN);
+            self.follow_from_c(image_id, iat);
         }
-        if let Some(t) = ev.follow_failed {
-            self.follow_from_c(image_id, crate::listing_pane::link_addr(t));
+        if let Some(addr) = ev.rename {
+            self.begin_rename_at(image_id, addr);
         }
-        if let Some(addr) = ev.xrefs_shown {
+        if let Some(addr) = ev.comment {
+            self.begin_comment(image_id, addr);
+        }
+        if let Some(addr) = ev.xrefs {
             self.request_xrefs(image_id, addr);
-        }
-        if ev.find_requested {
-            self.search_open = true;
-        }
-        if ev.find_next_requested {
-            self.find_hit(image_id, false);
-        }
-        if ev.find_prev_requested {
-            self.find_hit(image_id, true);
-        }
-        for n in &bulk {
-            self.notify(n);
         }
     }
 

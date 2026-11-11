@@ -1,13 +1,23 @@
-//! Жизненный цикл перекрёстков обоих потребителей, без закрытия окна.
+//! Жизненный цикл перекрёстков обоих потребителей (список листинга и
+//! список панели C), без закрытия окна.
 
 use super::*;
 use egui_listing::{XrefReply, XrefStatus};
 
 fn open_both(app: &mut App, addr: u64) {
     let tables = app.tables.entry(1).or_default();
-    for state in [&mut tables.listing, &mut tables.c_pane.state] {
-        state.begin_xrefs_request(addr, "refs".into(), 1).unwrap();
-    }
+    tables.listing.begin_xrefs_request(addr, "refs".into(), 1).unwrap();
+    tables.c_pane.xrefs = Some(crate::c_view::XrefsPopup {
+        addr,
+        pos: egui::Pos2::ZERO,
+        opening: false,
+        error: None,
+    });
+}
+
+/// Отказ воркера в списке панели C.
+fn c_error(app: &App) -> Option<&str> {
+    app.tables[&1].c_pane.xrefs.as_ref().and_then(|p| p.error.as_deref())
 }
 
 #[test]
@@ -71,10 +81,9 @@ fn failed_xrefs_remain_error_without_retry_storm_or_fake_empty_cache() {
         request_id: app.xrefs_requested[&(1, addr)],
         err: "query failed".into(),
     });
-    let tables = &app.tables[&1];
-    for state in [&tables.listing, &tables.c_pane.state] {
-        assert_eq!(state.xrefs_status(), Some(&XrefStatus::Error("query failed".into())));
-    }
+    let state = &app.tables[&1].listing;
+    assert_eq!(state.xrefs_status(), Some(&XrefStatus::Error("query failed".into())));
+    assert_eq!(c_error(&app), Some("query failed"));
     assert!(!app.xrefs.contains_key(&1));
     for _ in 0..50 {
         app.request_open_xrefs();
@@ -113,9 +122,9 @@ fn stale_xref_failure_and_partial_discovery_do_not_reuse_old_cache() {
         err: "old failure".into(),
     });
     assert!(app.xrefs_requested.contains_key(&(1, addr)));
-    for state in [&app.tables[&1].listing, &app.tables[&1].c_pane.state] {
-        assert!(!matches!(state.xrefs_status(), Some(XrefStatus::Error(_))));
-    }
+    let state = &app.tables[&1].listing;
+    assert!(!matches!(state.xrefs_status(), Some(XrefStatus::Error(_))));
+    assert_eq!(c_error(&app), None, "an old failure does not land in the C list");
 }
 
 /// Реальный paint/event adapter: новое имя появляется без закрытия popup
@@ -218,10 +227,7 @@ fn image_facts_late_xrefs_failure_keeps_new_request_and_tokens() {
             agent_marks: None,
             lane: None,
         };
-        let tables = app.tables.get_mut(&1).unwrap();
-        for state in [&mut tables.listing, &mut tables.c_pane.state] {
-            sync_xrefs(state, &src);
-        }
+        sync_xrefs(&mut app.tables.get_mut(&1).unwrap().listing, &src);
     };
     let mut app = app_with_project_image();
     let addr = 0x1400_1000;
@@ -241,7 +247,6 @@ fn image_facts_late_xrefs_failure_keeps_new_request_and_tokens() {
     assert!(!app.xrefs_requested.contains_key(&(1, addr)));
     sync(&mut app);
     let fresh = app.tables[&1].listing.xrefs_request().unwrap().clone();
-    let fresh_c = app.tables[&1].c_pane.state.xrefs_request().unwrap().clone();
     assert_ne!(fresh, old_token);
     app.request_open_xrefs();
     assert!(app.xrefs_requested.contains_key(&(1, addr)));
@@ -255,10 +260,7 @@ fn image_facts_late_xrefs_failure_keeps_new_request_and_tokens() {
     assert!(app.xrefs_requested.contains_key(&(1, addr)), "late failure cannot release fresh job");
     assert!(!app.xrefs.contains_key(&1));
     assert_eq!(app.tables[&1].listing.xrefs_request(), Some(&fresh));
-    assert_eq!(app.tables[&1].c_pane.state.xrefs_request(), Some(&fresh_c));
-    for state in [&app.tables[&1].listing, &app.tables[&1].c_pane.state] {
-        assert_eq!(state.xrefs_status(), Some(&XrefStatus::Loading));
-    }
+    assert_eq!(app.tables[&1].listing.xrefs_status(), Some(&XrefStatus::Loading));
     app.handle_msg(Msg::Xrefs {
         image_id: 1,
         addr,
@@ -269,9 +271,7 @@ fn image_facts_late_xrefs_failure_keeps_new_request_and_tokens() {
     });
     sync(&mut app);
     assert!(!app.xrefs_requested.contains_key(&(1, addr)));
-    for state in [&app.tables[&1].listing, &app.tables[&1].c_pane.state] {
-        assert_eq!(state.xrefs_status(), Some(&XrefStatus::Ready));
-    }
+    assert_eq!(app.tables[&1].listing.xrefs_status(), Some(&XrefStatus::Ready));
 }
 
 /// Запоздалый успешный ответ также не публикует прежний payload в новом
@@ -297,10 +297,7 @@ fn image_facts_late_xrefs_success_keeps_new_request_and_cache_empty() {
             agent_marks: None,
             lane: None,
         };
-        let tables = app.tables.get_mut(&1).unwrap();
-        for state in [&mut tables.listing, &mut tables.c_pane.state] {
-            sync_xrefs(state, &src);
-        }
+        sync_xrefs(&mut app.tables.get_mut(&1).unwrap().listing, &src);
     };
     let mut app = app_with_project_image();
     let addr = 0x1400_1000;
@@ -320,7 +317,6 @@ fn image_facts_late_xrefs_success_keeps_new_request_and_cache_empty() {
     assert!(!app.xrefs_requested.contains_key(&(1, addr)));
     sync(&mut app);
     let fresh = app.tables[&1].listing.xrefs_request().unwrap().clone();
-    let fresh_c = app.tables[&1].c_pane.state.xrefs_request().unwrap().clone();
     assert_ne!(fresh, old_token);
     app.request_open_xrefs();
     assert!(app.xrefs_requested.contains_key(&(1, addr)));
@@ -337,7 +333,6 @@ fn image_facts_late_xrefs_success_keeps_new_request_and_cache_empty() {
     assert!(app.xrefs_requested.contains_key(&(1, addr)), "late success cannot release fresh job");
     assert!(!app.xrefs.contains_key(&1), "late payload cannot refill invalidated cache");
     assert_eq!(app.tables[&1].listing.xrefs_request(), Some(&fresh));
-    assert_eq!(app.tables[&1].c_pane.state.xrefs_request(), Some(&fresh_c));
     app.handle_msg(Msg::Xrefs {
         image_id: 1,
         addr,
@@ -348,10 +343,10 @@ fn image_facts_late_xrefs_success_keeps_new_request_and_cache_empty() {
     });
     sync(&mut app);
     assert!(!app.xrefs_requested.contains_key(&(1, addr)));
-    for state in [&app.tables[&1].listing, &app.tables[&1].c_pane.state] {
-        assert_eq!(state.xrefs_status(), Some(&XrefStatus::Ready));
-        assert_eq!(state.xrefs_popup().unwrap().to[0].label.as_str(), "fresh cohort");
-    }
+    let state = &app.tables[&1].listing;
+    assert_eq!(state.xrefs_status(), Some(&XrefStatus::Ready));
+    assert_eq!(state.xrefs_popup().unwrap().to[0].label.as_str(), "fresh cohort");
+    assert!(app.xrefs[&1][&addr].to[0].label == "fresh cohort", "the C list reads the cache");
 }
 
 /// Повторная доставка завершённого отказа/ответа не завершает Retry того
@@ -372,11 +367,10 @@ fn duplicate_xrefs_reply_after_error_does_not_consume_retry() {
         err: "first failure".into(),
     });
     assert!(!app.xrefs_requested.contains_key(&(1, addr)));
-    let tables = app.tables.get_mut(&1).unwrap();
-    for state in [&mut tables.listing, &mut tables.c_pane.state] {
-        assert_eq!(state.xrefs_status(), Some(&XrefStatus::Error("first failure".into())));
-        state.refresh_xrefs_request(1).unwrap();
-    }
+    assert_eq!(c_error(&app), Some("first failure"));
+    let state = &mut app.tables.get_mut(&1).unwrap().listing;
+    assert_eq!(state.xrefs_status(), Some(&XrefStatus::Error("first failure".into())));
+    state.refresh_xrefs_request(1).unwrap();
     app.request_open_xrefs();
     let fresh_id = app.xrefs_requested[&(1, addr)];
     assert!(fresh_id > old_id);
@@ -399,9 +393,7 @@ fn duplicate_xrefs_reply_after_error_does_not_consume_retry() {
     assert_eq!(app.xrefs_requested.get(&(1, addr)), Some(&fresh_id));
     assert!(!app.xrefs.contains_key(&1));
     assert_eq!(app.tables[&1].listing.xrefs_request(), Some(&fresh_token));
-    for state in [&app.tables[&1].listing, &app.tables[&1].c_pane.state] {
-        assert_eq!(state.xrefs_status(), Some(&XrefStatus::Loading));
-    }
+    assert_eq!(app.tables[&1].listing.xrefs_status(), Some(&XrefStatus::Loading));
     app.handle_msg(Msg::Xrefs {
         image_id: 1,
         addr,
@@ -412,12 +404,10 @@ fn duplicate_xrefs_reply_after_error_does_not_consume_retry() {
     });
     assert!(!app.xrefs_requested.contains_key(&(1, addr)));
     assert!(app.xrefs[&1].contains_key(&addr));
-    let tables = app.tables.get_mut(&1).unwrap();
-    for state in [&mut tables.listing, &mut tables.c_pane.state] {
-        let token = state.xrefs_request().unwrap().clone();
-        state.apply_xrefs_reply(&token, 1, Ok(XrefReply::default())).unwrap();
-        assert_eq!(state.xrefs_status(), Some(&XrefStatus::Ready));
-    }
+    let state = &mut app.tables.get_mut(&1).unwrap().listing;
+    let token = state.xrefs_request().unwrap().clone();
+    state.apply_xrefs_reply(&token, 1, Ok(XrefReply::default())).unwrap();
+    assert_eq!(state.xrefs_status(), Some(&XrefStatus::Ready));
 }
 
 /// Последний ID допустим; последующий запрос явно отказывается до вставки
@@ -458,7 +448,7 @@ fn open_xrefs_wait_status_is_set_on_transition_only() {
     assert_eq!(app.view.status(), Some(ViewStatus::RenameSessionOnly), "no per-frame overwrite");
     let tables = app.tables.get_mut(&1).unwrap();
     tables.listing.close_xrefs();
-    tables.c_pane.state.close_xrefs();
+    tables.c_pane.xrefs = None;
     app.request_open_xrefs();
     open_both(&mut app, addr);
     app.request_open_xrefs();
