@@ -168,7 +168,8 @@ fn forced_self_checks_agree_and_a_forged_value_is_caught() {
             }
         }
         {
-            let wrong = products::StackPurge::encode(&Some(0x7777)).unwrap();
+            let wrong =
+                products::StackPurge::encode(&vect_analysis::StackEffect::Purge(0x7777)).unwrap();
             let c = vect_cas::Cache::open(&root, vect_cas::Limits::default()).unwrap();
             let e = c.epoch(&ID, &epoch).unwrap();
             assert_eq!(e.dir(), dir);

@@ -3,6 +3,15 @@ use super::*;
 
 impl Builder<'_> {
     pub(super) fn emit_store(&mut self, bi: usize, oi: usize, op: &SsaOp) {
+        if crate::frame_dead::store_dead(
+            self.ssa,
+            self.frame,
+            &self.ssa.blocks[bi].ops,
+            oi,
+            self.escape_floor,
+        ) {
+            return;
+        }
         let dead =
             match crate::frame_dead::overwritten(self.ssa, self.frame, bi, oi, &mut self.meter) {
                 Ok(dead) => dead,

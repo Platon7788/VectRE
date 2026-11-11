@@ -66,6 +66,7 @@ use crate::CodeSource;
 use crate::cfg_recovery::recover_cfg_and_insns;
 use crate::discovery::for_each_block_insn;
 use crate::extent::Extent;
+use crate::noreturn_self::SelfTerminate;
 use vect_disasm::Disassembler;
 
 /// Импорты, которые не возвращаются никогда, — по имени, без учёта DLL
@@ -82,6 +83,9 @@ const NORETURN_IMPORTS: &[&str] = &[
     "FatalExit",
     "FreeLibraryAndExitThread",
     "RaiseFailFastException",
+    // `rpcdce.h`: `DECLSPEC_NORETURN` (combase: `push E_NOTIMPL; call
+    // [RpcRaiseException]` проваливался в соседний блок — оракул снятий).
+    "RpcRaiseException",
     "RtlExitUserProcess",
     "RtlExitUserThread",
     "RtlRaiseStatus",
@@ -117,6 +121,15 @@ pub fn is_noreturn_import(name: &str) -> bool {
 /// инструкцией `insn` (`call`, косвенный `call`, `jmp [ячейка]`).
 pub trait CallExits {
     fn never_returns(&self, insn: &Insn) -> bool;
+
+    /// [`never_returns`](Self::never_returns) с окном: `before` —
+    /// инструкции того же блока перед `insn`, ближайшая первой. Окно нужно
+    /// фактам, которые зависят от аргументов вызова
+    /// ([`crate::SelfTerminate`]); без них ответ тот же.
+    fn never_returns_after(&self, insn: &Insn, before: &mut dyn Iterator<Item = Insn>) -> bool {
+        let _ = before;
+        self.never_returns(insn)
+    }
 }
 
 /// Все вызовы возвращаются — CFG, каким он был без модели `noreturn`.
@@ -129,11 +142,13 @@ impl CallExits for AllReturn {
 }
 
 /// Цели, которые не возвращаются: начала функций (прямой `call`) и ячейки
-/// IAT (`call [slot]`, `jmp [slot]`). Оба среза — по возрастанию.
+/// IAT (`call [slot]`, `jmp [slot]`). Оба среза — по возрастанию. И
+/// `TerminateProcess` своего процесса ([`SelfTerminate`]), если задан.
 #[derive(Debug, Clone, Copy)]
 pub struct NoReturnTargets<'a> {
     pub functions: &'a [u64],
     pub slots: &'a [u64],
+    pub self_exit: Option<SelfTerminate<'a>>,
 }
 
 impl CallExits for NoReturnTargets<'_> {
@@ -147,6 +162,10 @@ impl CallExits for NoReturnTargets<'_> {
             }
             _ => false,
         }
+    }
+
+    fn never_returns_after(&self, insn: &Insn, before: &mut dyn Iterator<Item = Insn>) -> bool {
+        self.never_returns(insn) || self.self_exit.is_some_and(|x| x.ends_process(insn, before))
     }
 }
 
@@ -305,10 +324,16 @@ fn summary_of(
     // Синтетические узлы хвостов условных переходов идут после блоков.
     let mut tails: Vec<(u32, u64)> = Vec::new();
     let mut succ_lists: Vec<Vec<u32>> = Vec::with_capacity(cfg.len());
+    // Инструкции блока до текущей — окно `never_returns_after`; буфер один
+    // на функцию (сводки всех функций пересчитываются на каждом патче).
+    let mut window: Vec<Insn> = Vec::new();
     for (id, block) in cfg.blocks() {
         let calls_from = out.calls.len() as u32;
         let mut last: Option<Insn> = None;
         let mut cut = false;
+        window.clear();
+        // Последняя инструкция — `jmp` в то, что не возвращается.
+        let mut jump_ends = false;
         each_insn(block, &mut |d| {
             if cut {
                 return;
@@ -316,11 +341,15 @@ fn summary_of(
             if matches!(d.op0, Some(op) if op.is_fs_zero()) {
                 out.seh_frame = true;
             }
-            if matches!(d.flow, Flow::Call | Flow::IndirectCall) && exits.never_returns(d) {
+            let ends = matches!(d.flow, Flow::Call | Flow::IndirectCall | Flow::IndirectJump)
+                && exits.never_returns_after(d, &mut window.iter().rev().copied());
+            if ends && d.flow != Flow::IndirectJump {
                 cut = true;
             } else if let Some(t) = direct_callee(d) {
                 out.calls.push(t);
             }
+            jump_ends = ends && d.flow == Flow::IndirectJump;
+            window.push(*d);
             last = Some(*d);
         });
         let mut succs: Vec<u32> = block.succs.iter().map(|s| s.index() as u32).collect();
@@ -350,7 +379,7 @@ fn summary_of(
                     }
                     false
                 }
-                Flow::IndirectJump => !exits.never_returns(&d),
+                Flow::IndirectJump => !jump_ends,
                 Flow::Trap => !hard_trap(code, d.addr),
                 // Поток упёрся в предел функции: дальше — фрагмент
                 // `.pdata` той же функции (горячее/холодное разделение) или

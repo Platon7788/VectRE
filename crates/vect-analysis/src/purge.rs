@@ -21,12 +21,74 @@ use vect_vir_interp::clobber;
 
 use crate::LiftedFunc;
 
+/// Как функция обходится со стеком вызывающего.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StackEffect {
+    /// Обычная функция: `ret imm` снимает `imm` байт аргументов (0 у
+    /// простого `ret`).
+    Purge(u32),
+    /// Снятие не прочесть: `Return` нет, шаг SP не константа или `ret`
+    /// расходятся.
+    Unknown,
+    /// Функция пишет SP значением, прочитанным из памяти (`sub esp,
+    /// [esp+0Ch]` у `__EH_prolog3`, `__SEH_prolog4`): строит кадр
+    /// *вызывающего* и возвращается с другим SP. Её `ret` — не снятие
+    /// аргументов, и SP вызывающего после вызова из тела не выводится.
+    Reshapes,
+}
+
+/// [`StackEffect`] функции по её Low.
+pub fn stack_effect(func: &LiftedFunc) -> StackEffect {
+    if writes_sp_from_memory(func) {
+        return StackEffect::Reshapes;
+    }
+    stack_purge_of_rets(func).map_or(StackEffect::Unknown, StackEffect::Purge)
+}
+
+/// Снятие аргументов функции — [`StackEffect::Purge`], иначе `None`.
+pub fn stack_purge(func: &LiftedFunc) -> Option<u32> {
+    match stack_effect(func) {
+        StackEffect::Purge(p) => Some(p),
+        _ => None,
+    }
+}
+
+/// Какая-то инструкция пишет SP значением, загруженным из памяти ею же
+/// (`sub esp, [m]`, `mov esp, [m]`, `pop esp`). `pop reg` — нет: SP там
+/// двигает константа.
+fn writes_sp_from_memory(func: &LiftedFunc) -> bool {
+    let sp = clobber::stack_pointer(func.bits);
+    let mut insn_at = None;
+    // Слоты, чьё текущее значение в этой инструкции загружено из памяти
+    // (или посчитано из загруженного). По порядку операций: `leave` пишет
+    // `esp = ebp` раньше, чем `ebp` из памяти, — это не запись SP из памяти.
+    let mut loaded: Vec<vect_ir::Varnode> = Vec::new();
+    func.ir.ops().any(|(id, op)| {
+        let at = func.ir.addr_of(id);
+        if insn_at != Some(at) {
+            insn_at = Some(at);
+            loaded.clear();
+        }
+        let from_memory = op.code == OpCode::Load || op.inputs.iter().any(|i| loaded.contains(i));
+        if let Some(out) = op.output {
+            if from_memory && out == sp {
+                return true;
+            }
+            loaded.retain(|v| *v != out);
+            if from_memory {
+                loaded.push(out);
+            }
+        }
+        false
+    })
+}
+
 /// `ret imm` функции по её Low: `imm`, если все `Return` согласны;
 /// `Some(0)` у простого `ret`; `None` — в функции нет `Return`, или у
 /// какого-то из них шаг SP не константа той же инструкции, или они
 /// расходятся (`ret 8` на одном пути, `ret 16` на другом — прототипа у
 /// такой функции нет).
-pub fn stack_purge(func: &LiftedFunc) -> Option<u32> {
+fn stack_purge_of_rets(func: &LiftedFunc) -> Option<u32> {
     let sp = clobber::stack_pointer(func.bits);
     let ptr = u64::from(clobber::pointer_size(func.bits));
     let mut purge: Option<u32> = None;

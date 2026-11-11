@@ -96,7 +96,7 @@ fn a_call_that_never_returns_ends_the_block_without_a_fall_through_edge() {
         &dis(),
         CODE,
         None,
-        &NoReturnTargets { functions: &[die], slots: &[] },
+        &NoReturnTargets { functions: &[die], slots: &[], self_exit: None },
     );
     assert!(succs_of(&cut, e1).is_empty(), "e1 ends at its call");
     assert!(succs_of(&cut, e2).is_empty());
@@ -115,14 +115,14 @@ fn a_call_through_a_noreturn_import_slot_ends_the_block() {
         a.ret()?;
         Ok(vec![after])
     });
-    let exits = NoReturnTargets { functions: &[], slots: &[SLOT] };
+    let exits = NoReturnTargets { functions: &[], slots: &[SLOT], self_exit: None };
     let cfg = recover_cfg_with(&img, &dis(), CODE, None, &exits);
     assert_eq!(cfg.len(), 1);
     assert!(cfg.block_at(at[0]).is_none(), "the code after the call is not this path");
     let s = exit_summary(&img, &dis(), &cfg, &exits);
     assert!(!s.returns(&|_| false), "the only path ends in the import");
     // Другая ячейка — обычный вызов.
-    let other = NoReturnTargets { functions: &[], slots: &[SLOT + 4] };
+    let other = NoReturnTargets { functions: &[], slots: &[SLOT + 4], self_exit: None };
     assert_eq!(recover_cfg_with(&img, &dis(), CODE, None, &other).len(), 1);
     assert!(recover_cfg_with(&img, &dis(), CODE, None, &other).block_at(at[0]).is_some());
 }

@@ -7,7 +7,9 @@
 //! по счётчикам; и второй вызов запроса берётся из кэша, а не считается заново.
 
 use vect_analysis::{
-    AllReturn, LiftedFunc, build_ssa_with_keeps, lift_function, run_passes, stack_purge,
+    LiftedFunc, NoReturnTargets, SelfTerminate, StackEffect, build_ssa_with_keeps,
+    infer_call_purges, is_current_process_import, is_noreturn_import, is_terminate_import,
+    lift_function, run_passes, stack_effect,
 };
 use vect_db::queries::{
     Function, bounds_by_start, call_purges, cfg, function_bounds, functions, vir_low, vir_ssa,
@@ -43,10 +45,17 @@ struct Direct {
     bounds: Vec<(u64, u64)>,
     /// Куски функций — те же, что у запроса (`function_chunks`).
     chunks: vect_analysis::FunctionChunks,
+    /// Ячейки IAT и экспорты `TerminateProcess` / `GetCurrentProcess` —
+    /// модель завершения своего процесса ([`SelfTerminate`]), как у запроса.
+    exit: [Vec<u64>; 4],
+    /// Функции, которые не возвращаются (`noreturn_functions` — вход, как
+    /// `chunks`), и ячейки noreturn-импортов.
+    noreturn: Vec<u64>,
+    noreturn_slots: Vec<u64>,
 }
 
 impl Direct {
-    fn of(image: &Image, chunks: &vect_analysis::FunctionChunks) -> Self {
+    fn of(image: &Image, chunks: &vect_analysis::FunctionChunks, noreturn: &[u64]) -> Self {
         let dis = Disassembler::new(image.bits()).unwrap();
         let bounds = image.function_bounds_slice().iter().map(|b| (b.start, b.end)).collect();
         let mut seeds: Vec<u64> = image.exports_slice().iter().map(|e| e.addr).collect();
@@ -62,7 +71,47 @@ impl Direct {
         seeds.extend(
             image.function_bounds_slice().iter().filter(|b| b.parent.is_none()).map(|b| b.start),
         );
-        Self { dis, seeds, bounds, chunks: chunks.clone() }
+        let sorted = |mut v: Vec<u64>| {
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let slots = |keep: fn(&str) -> bool| {
+            sorted(
+                image
+                    .imports_slice()
+                    .iter()
+                    .filter(|i| i.name.as_deref().is_some_and(keep))
+                    .map(|i| i.iat_addr)
+                    .collect(),
+            )
+        };
+        let entries = |keep: fn(&str) -> bool| {
+            sorted(
+                image
+                    .exports_slice()
+                    .iter()
+                    .filter(|e| keep(&e.name) || e.aliases.iter().any(|a| keep(a)))
+                    .map(|e| e.addr)
+                    .collect(),
+            )
+        };
+        let exit = [
+            slots(is_terminate_import),
+            slots(is_current_process_import),
+            entries(is_terminate_import),
+            entries(is_current_process_import),
+        ];
+        let noreturn_slots = slots(is_noreturn_import);
+        Self {
+            dis,
+            seeds,
+            bounds,
+            chunks: chunks.clone(),
+            exit,
+            noreturn: noreturn.to_vec(),
+            noreturn_slots,
+        }
     }
 
     fn limit(&self, entry: u64) -> Option<u64> {
@@ -70,16 +119,33 @@ impl Direct {
     }
 
     /// CFG функции, как его строит запрос `cfg`: до конца записи `.pdata`
-    /// и по её кускам.
+    /// и по её кускам; не возвращаются noreturn-функции и импорты и
+    /// `TerminateProcess` своего процесса.
     fn cfg(&self, image: &Image, entry: u64) -> vect_ir::Cfg {
         let extent = self.chunks.extent(entry, self.limit(entry));
-        vect_analysis::recover_cfg_in(image, &self.dis, entry, extent, &AllReturn, &|| false)
+        let [terminate, current_process, terminate_entries, current_entries] = &self.exit;
+        let exits = NoReturnTargets {
+            functions: &self.noreturn,
+            slots: &self.noreturn_slots,
+            self_exit: (!terminate.is_empty() || !terminate_entries.is_empty()).then_some(
+                SelfTerminate {
+                    terminate,
+                    current_process,
+                    terminate_entries,
+                    current_entries,
+                    code: image,
+                    bits: image.bits(),
+                },
+            ),
+        };
+        vect_analysis::recover_cfg_in(image, &self.dis, entry, extent, &exits, &|| false)
             .expect("a stop that never fires")
     }
 
     /// Таблица снятий по Low, ядрами: каждая константная цель `Call` из
-    /// `found` поднимается заново, и её `stack_purge` — запись по адресу
-    /// вызова (нули не хранятся) — то, что делает запрос `call_purges`.
+    /// `found` поднимается заново, и её `stack_effect` — запись по адресу
+    /// вызова (нули не хранятся); снятия импортов и `call reg` — доказанные
+    /// выводом из баланса стека — то, что делает запрос `call_purges`.
     fn purges(
         &self,
         image: &Image,
@@ -88,16 +154,33 @@ impl Direct {
         found: &[u64],
     ) -> ImageHashMap<u64, u32> {
         let mut out = ImageHashMap::default();
+        let (mut unknown, mut reshaping) = (Vec::new(), Vec::new());
         for (id, op) in low.ir.ops() {
+            let at = low.ir.addr_of(id);
+            if op.code == OpCode::CallInd {
+                unknown.push(at);
+                continue;
+            }
             let Some(t) = op.inputs.first().filter(|t| t.space == Space::Const) else { continue };
-            if op.code != OpCode::Call || found.binary_search(&t.offset).is_err() {
+            if op.code != OpCode::Call {
+                continue;
+            }
+            if found.binary_search(&t.offset).is_err() {
+                unknown.push(at);
                 continue;
             }
             let cfg = self.cfg(image, t.offset);
-            let purge = stack_purge(&lift_function(image, &self.dis, &cfg, lifter)).unwrap_or(0);
-            if purge != 0 {
-                out.insert(low.ir.addr_of(id), purge);
+            match stack_effect(&lift_function(image, &self.dis, &cfg, lifter)) {
+                StackEffect::Purge(0) => {}
+                StackEffect::Purge(p) => {
+                    out.insert(at, p);
+                }
+                StackEffect::Reshapes => reshaping.push(at),
+                StackEffect::Unknown => unknown.push(at),
             }
+        }
+        if let Some(inferred) = infer_call_purges(low, &out, &unknown, &reshaping) {
+            out.extend(inferred.proven_purges().filter(|&(_, p)| p != 0));
         }
         out
     }
@@ -107,7 +190,11 @@ impl Direct {
 fn functions_and_bounds_agree_with_the_cores() {
     each_image(|path, db, img| {
         let image: &Image = img.parsed(&db);
-        let mut direct = Direct::of(image, vect_db::queries::function_chunks(&db, img));
+        let mut direct = Direct::of(
+            image,
+            vect_db::queries::function_chunks(&db, img),
+            vect_db::queries::noreturn_functions(&db, img),
+        );
         // F30c: тела помощников CRT rdex — затравки обнаружения (источник
         // `crt_helper`); ядро их не выводит, запрос сеет из `crt_facts`.
         direct.seeds.extend(&vect_db::crt_facts(&db, img).bodies);
@@ -152,7 +239,11 @@ fn functions_and_bounds_agree_with_the_cores() {
 fn cfg_vir_low_and_vir_ssa_agree_with_the_cores_on_the_first_functions() {
     each_image(|path, db, img| {
         let image: &Image = img.parsed(&db);
-        let direct = Direct::of(image, vect_db::queries::function_chunks(&db, img));
+        let direct = Direct::of(
+            image,
+            vect_db::queries::function_chunks(&db, img),
+            vect_db::queries::noreturn_functions(&db, img),
+        );
         let lifter = X86Lifter::new(image.bits());
         let started = std::time::Instant::now();
         let found = functions(&db, img);

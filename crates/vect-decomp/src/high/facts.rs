@@ -17,6 +17,9 @@ pub(super) fn collect_uses(
             _ => UseSite::Many,
         };
     };
+    // Запись в исходящий слот High выбрасывает (`frame_dead::store_dead`):
+    // её значение читает только вызов — как аргумент, ниже.
+    let floor = crate::frame_dead::escape_floor(ssa, frame, abi);
     for (bi, block) in ssa.blocks.iter().enumerate() {
         for phi in &block.phis {
             for (_, v) in &phi.args {
@@ -26,6 +29,9 @@ pub(super) fn collect_uses(
         for (oi, op) in block.ops.iter().enumerate() {
             if meter.spend_ops(1).is_err() {
                 return uses;
+            }
+            if crate::frame_dead::store_dead(ssa, frame, &block.ops, oi, floor) {
+                continue;
             }
             for inp in &op.inputs {
                 if let Operand::Value(v) = inp {

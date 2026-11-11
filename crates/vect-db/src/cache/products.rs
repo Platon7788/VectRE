@@ -105,15 +105,20 @@ plain!(Functions, 0, "functions", "funcs", 3, Later, true, Vec<u64>);
 // лифтер поднимает `clc`/`stc`/`cmc`.
 // F30c: 3 — отчёт о сбое /GS с наблюдённым rdex невозвратом — затравка
 // точки (`crt_noreturn`); x86-проба alloca сдвигает `esp` в Low.
-plain!(NoReturn, 2, "noreturn_functions", "noret", 3, Later, true, Vec<u64>);
-plain!(StackPurge, 3, "stack_purge", "purge", 3, Now, false, Option<u32>);
+// purge-infer: 4 — `SelfTerminate` и `RpcRaiseException` (см. `CfgOf`).
+plain!(NoReturn, 2, "noreturn_functions", "noret", 4, Later, true, Vec<u64>);
+// Задача purge-infer: 4 — `StackEffect` вместо `Option<u32>`: функция,
+// пишущая SP из памяти (`__EH_prolog3`), — не «ret 0», а `Reshapes`.
+plain!(StackPurge, 3, "stack_purge", "purge", 4, Now, false, vect_analysis::StackEffect);
 // CS-1: версия 2 — поле `summary` (локальная сводка); CS-2: 3 — зависимости
 // регистров и транзитивные входы сводки (`deps`, `passes`); F30: 4.
 // F30c: Local 5, Calls 3, Sig 3 — сдвиг x86-пробы alloca в Low, кадр видит
 // вычитание значения, равного константе (`sub rsp, rax`).
-plain!(Local, 5, "local_facts", "local", 5, Now, false, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 3, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 3, Later, false, Partial<Signature>);
+// purge-infer: Local 6, Calls 4, Sig 4 — выведенные снятия вызовов (SP за
+// импортом stdcall) и новый невозврат.
+plain!(Local, 5, "local_facts", "local", 6, Now, false, LocalFacts);
+plain!(Calls, 6, "call_facts", "calls", 4, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 4, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -149,7 +154,9 @@ impl Product for CfgOf {
     const TAG: Tag = tag("cfg");
     // F30: 2 — блоки кончаются у вызовов новых `noreturn` (см. `NoReturn`).
     // F30c: 3 — то же для отчёта о сбое /GS (`crt_noreturn`).
-    const VERSION: u32 = 3;
+    // purge-infer: 4 — `TerminateProcess` своего процесса и
+    // `RpcRaiseException` кончают блок (`SelfTerminate`).
+    const VERSION: u32 = 4;
     const CHECK: Check = Check::Now;
     type Value = Cfg;
     fn encode(v: &Cfg) -> Option<Vec<u8>> {
@@ -168,7 +175,9 @@ impl Product for CallPurges {
     const NAME: &'static str = "call_purges";
     const TAG: Tag = tag("cpurges");
     /// 2 — F30c: вызов x86-пробы alloca снятия не спрашивает (сдвиг в Low).
-    const VERSION: u32 = 2;
+    /// 3 — purge-infer: снятия импортов и `call reg` выводятся из баланса
+    /// стека (только доказанные, `purge_infer_gate`).
+    const VERSION: u32 = 3;
     const CHECK: Check = Check::Now;
     type Value = ImageHashMap<u64, u32>;
     fn encode(v: &Self::Value) -> Option<Vec<u8>> {
@@ -192,8 +201,9 @@ impl Product for Decompile {
     const TAG: Tag = tag("decomp");
     /// 2 — CS-3: SSA декомпиляции сохраняет сквозь вызов то, что сводка
     /// вызываемого доказанно не трогает. 3 — F30c (сдвиг пробы alloca,
-    /// кадр через `sub rsp, rax`, невозврат отчёта /GS).
-    const VERSION: u32 = 3;
+    /// кадр через `sub rsp, rax`, невозврат отчёта /GS). 4 — purge-infer
+    /// (выведенные снятия, мёртвые записи исходящих аргументов не печатаются).
+    const VERSION: u32 = 4;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

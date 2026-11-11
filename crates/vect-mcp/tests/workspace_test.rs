@@ -310,9 +310,19 @@ async fn readers_and_a_patch_loop_hammer_the_slot_without_deadlock() {
         let slot = slot.clone();
         let stop = stop.clone();
         let patched = patched.clone();
+        let answered = answered.clone();
         tokio::spawn(async move {
             let mut n = 0usize;
             while !stop.is_cancelled() {
+                // Темп: следующий патч — после хотя бы одного ответа с
+                // прошлого. Остальные читатели в этот миг посреди чтения —
+                // патч их отменяет, как и прежде; но молот не требует, чтобы
+                // чтение отладочной сборки успевало между двумя патчами
+                // (иначе он мерил бы скорость, а не взаимную блокировку).
+                let seen = answered.load(Ordering::SeqCst);
+                while n > 0 && answered.load(Ordering::SeqCst) == seen && !stop.is_cancelled() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
                 let slot = slot.clone();
                 let next = if n.is_multiple_of(2) { byte ^ 0x01 } else { byte };
                 tokio::task::spawn_blocking(move || slot.patch(entry, &[next]))

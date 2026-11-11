@@ -20,16 +20,17 @@
 use rdex::facts::{MAX_PDATA_FILLER_RUN, PdataStart, pdata_start};
 use vect_analysis::oracle2::ImageMap;
 use vect_analysis::{
-    CallExits, ExitSummary, Extent, FunctionChunks, LiftedFunc, NoReturnTargets, SsaBuildError,
-    SummaryOf, build_ssa_with_keeps, direct_callee, discover_functions_cancellable,
-    discover_functions_late, is_noreturn_import, lift_function, recover_cfg_in, run_passes,
-    slot_of, solve_noreturn_until, stack_purge as purge_of, summarize_in,
+    CallExits, ExitSummary, Extent, FunctionChunks, LiftedFunc, NoReturnTargets, SelfTerminate,
+    SsaBuildError, SummaryOf, build_ssa_with_keeps, direct_callee, discover_functions_cancellable,
+    discover_functions_late, is_current_process_import, is_noreturn_import, is_terminate_import,
+    lift_function, recover_cfg_in, run_passes, slot_of, solve_noreturn_until, summarize_in,
 };
 use vect_disasm::{Disassembler, Flow, Insn};
-use vect_ir::{CallKeeps, Cfg, ImageHashMap, OpCode, Space, SsaFunc};
+use vect_ir::{CallKeeps, Cfg, ImageHashMap, SsaFunc};
 use vect_lift::x86::X86Lifter;
 
-use crate::cache::products::{CallPurges, CfgOf, Functions, HoleFunctions, NoReturn, StackPurge};
+use crate::cache::products::{CfgOf, Functions, HoleFunctions, NoReturn};
+pub use crate::purge_query::{PurgeSites, call_purges, purge_sites, stack_effect, stack_purge};
 use crate::{Db, ImageInput, PageSource, SymbolClass, export_names_data, symbol_class};
 
 /// Функция — интернированный адрес входа: два `Function::new` с одним
@@ -560,12 +561,11 @@ pub fn cfg<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Cfg {
     crate::cache::serve::<CfgOf>(db, img, entry, || {
         let extent = extent_of(db, img, entry);
         let dis = disassembler(img.parsed(db).bits());
-        let exits = DbExits { db, img, slots: noreturn_slots(db, img) };
+        let code = PageSource::new(db, img);
+        let exits = DbExits::new(db, img, &code);
         let cancel = crate::cancel::poll(db);
-        recover_cfg_in(&PageSource::new(db, img), &dis, entry, extent, &exits, &|| {
-            cancel.is_cancelled()
-        })
-        .unwrap_or_else(|| crate::cancel::unwind(db))
+        recover_cfg_in(&code, &dis, entry, extent, &exits, &|| cancel.is_cancelled())
+            .unwrap_or_else(|| crate::cancel::unwind(db))
     })
 }
 
@@ -584,12 +584,15 @@ pub fn local_cfg(db: &dyn Db, img: ImageInput, entry: u64) -> Cfg {
     let _prof = prof_core::profile_scope!("db::local_cfg", "{:#x}", entry);
     let extent = extent_of(db, img, entry);
     let dis = disassembler(img.parsed(db).bits());
-    let exits = NoReturnTargets { functions: &[], slots: noreturn_slots(db, img) };
+    let code = PageSource::new(db, img);
+    let exits = NoReturnTargets {
+        functions: &[],
+        slots: noreturn_slots(db, img),
+        self_exit: self_terminate(db, img, &code),
+    };
     let cancel = crate::cancel::poll(db);
-    recover_cfg_in(&PageSource::new(db, img), &dis, entry, extent, &exits, &|| {
-        cancel.is_cancelled()
-    })
-    .unwrap_or_else(|| crate::cancel::unwind(db))
+    recover_cfg_in(&code, &dis, entry, extent, &exits, &|| cancel.is_cancelled())
+        .unwrap_or_else(|| crate::cancel::unwind(db))
 }
 
 /// Адреса вызовов, на которых [`cfg`] функции `f` кончил блок, потому что
@@ -601,11 +604,13 @@ pub fn noreturn_calls<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -
     let g = cfg(db, img, f);
     let dis = disassembler(img.parsed(db).bits());
     let code = PageSource::new(db, img);
-    let exits = DbExits { db, img, slots: noreturn_slots(db, img) };
+    let exits = DbExits::new(db, img, &code);
     let mut out = Vec::new();
     for (_, b) in g.blocks().filter(|(_, b)| b.succs.is_empty()) {
         let mut addr = b.start;
         let mut last: Option<Insn> = None;
+        // Инструкции блока до последней — окно `never_returns_after`.
+        let mut window: Vec<Insn> = Vec::new();
         while addr < b.end {
             let want = dis.max_insn_len().min(usize::try_from(b.end - addr).unwrap_or(usize::MAX));
             let Some(bytes) = (1..=want).rev().find_map(|n| code.bytes_at(addr, n)) else {
@@ -613,11 +618,11 @@ pub fn noreturn_calls<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -
             };
             let d = dis.decode_insn(&bytes, addr);
             addr = d.next_addr();
-            last = Some(d);
+            window.extend(last.replace(d));
         }
         if let Some(d) = last
             && matches!(d.flow, Flow::Call | Flow::IndirectCall)
-            && exits.never_returns(&d)
+            && exits.never_returns_after(&d, &mut window.iter().rev().copied())
         {
             out.push(d.addr);
         }
@@ -632,6 +637,13 @@ struct DbExits<'a> {
     db: &'a dyn Db,
     img: ImageInput,
     slots: &'a [u64],
+    self_exit: Option<SelfTerminate<'a>>,
+}
+
+impl<'a> DbExits<'a> {
+    fn new(db: &'a dyn Db, img: ImageInput, code: &'a PageSource<'a>) -> Self {
+        Self { db, img, slots: noreturn_slots(db, img), self_exit: self_terminate(db, img, code) }
+    }
 }
 
 impl CallExits for DbExits<'_> {
@@ -645,6 +657,68 @@ impl CallExits for DbExits<'_> {
             _ => false,
         }
     }
+
+    fn never_returns_after(&self, insn: &Insn, before: &mut dyn Iterator<Item = Insn>) -> bool {
+        self.never_returns(insn) || self.self_exit.is_some_and(|x| x.ends_process(insn, before))
+    }
+}
+
+/// Цели завершения своего процесса ([`vect_analysis::SelfTerminate`]):
+/// ячейки IAT `TerminateProcess` и `GetCurrentProcess`, затем начала
+/// экспортов образа с этими именами — каждый список по возрастанию.
+#[salsa::tracked(returns(ref))]
+pub fn self_terminate_targets(db: &dyn Db, img: ImageInput) -> [Vec<u64>; 4] {
+    let image = img.parsed(db);
+    let sorted = |mut v: Vec<u64>| {
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let slots = |keep: fn(&str) -> bool| {
+        sorted(
+            image
+                .imports_slice()
+                .iter()
+                .filter(|i| i.name.as_deref().is_some_and(keep))
+                .map(|i| i.iat_addr)
+                .collect(),
+        )
+    };
+    let entries = |keep: fn(&str) -> bool| {
+        sorted(
+            image
+                .exports_slice()
+                .iter()
+                .filter(|e| keep(&e.name) || e.aliases.iter().any(|a| keep(a)))
+                .map(|e| e.addr)
+                .collect(),
+        )
+    };
+    [
+        slots(is_terminate_import),
+        slots(is_current_process_import),
+        entries(is_terminate_import),
+        entries(is_current_process_import),
+    ]
+}
+
+/// [`SelfTerminate`] образа над `code`; `None` — завершать процесс нечем
+/// (распознавать нечего).
+fn self_terminate<'a>(
+    db: &'a dyn Db,
+    img: ImageInput,
+    code: &'a dyn vect_analysis::CodeSource,
+) -> Option<SelfTerminate<'a>> {
+    let [terminate, current_process, terminate_entries, current_entries] =
+        self_terminate_targets(db, img);
+    (!terminate.is_empty() || !terminate_entries.is_empty()).then_some(SelfTerminate {
+        terminate,
+        current_process,
+        terminate_entries,
+        current_entries,
+        code,
+        bits: img.parsed(db).bits(),
+    })
 }
 
 /// Ячейки IAT импортов, которые не возвращаются
@@ -681,8 +755,10 @@ fn exit_summary_of(
 ) -> ExitSummary {
     let extent = extent_of(db, img, entry);
     let dis = disassembler(img.parsed(db).bits());
-    let exits = NoReturnTargets { functions: &[], slots };
-    summarize_in(&PageSource::new(db, img), &dis, entry, extent, &exits, stop)
+    let code = PageSource::new(db, img);
+    let exits =
+        NoReturnTargets { functions: &[], slots, self_exit: self_terminate(db, img, &code) };
+    summarize_in(&code, &dis, entry, extent, &exits, stop)
         .unwrap_or_else(|| crate::cancel::unwind(db))
 }
 
@@ -826,67 +902,6 @@ pub(crate) fn lift_of<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -
     // F30c: x86-проба alloca опускает `esp` на `eax` — сдвиг перед вызовом
     // (`crt_query`); на x64 таблица пуста, и Low тот же.
     vect_analysis::apply_call_sp_effects(low, crate::call_sp_effects(db, img))
-}
-
-/// `ret imm` функции `f` по её Low: `imm`, если все её `Return` согласны,
-/// `Some(0)` у простого `ret`, `None` — нет `Return` или они расходятся
-/// ([`vect_analysis::stack_purge`]).
-///
-/// L1, и Low строит **транзитно** ([`lift_of`], MEM-1a «L1 не читает L2»):
-/// его спрашивают о каждом прямом вызываемом, и через мемо `vir_low` это
-/// оставляло бы L2 всех вызываемых до вытеснения.
-#[salsa::tracked(returns(copy))]
-pub fn stack_purge<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Option<u32> {
-    crate::cache::serve::<StackPurge>(db, img, f.entry(db), || purge_of(&lift_of(db, img, f)))
-}
-
-/// Снятия аргументов вызываемыми по точкам вызова `f`: адрес `Call` с
-/// константной целью из `functions` → [`stack_purge`] цели. Нули не
-/// хранятся — таблица без записи и означает «только адрес возврата», и
-/// у функции, все вызываемые которой `cdecl`, она пуста, как у x64 вообще.
-/// Цель, которой нет среди `functions`, пропускается: у неё нет CFG, и
-/// спрашивать её Low значило бы поднимать что попало.
-///
-/// L1, и Low своей функции строит транзитно ([`lift_of`], MEM-1a «L1 не
-/// читает L2»). Это мемо — и **заслон**: `vir_ssa_raw` и транзитный конвейер
-/// (`signature`, `call_facts`, `local_facts`, перепись SSA) читают таблицу
-/// через него, а не через [`purges_of`] напрямую, — иначе каждый из них
-/// зависел бы от `functions` сам, и патч, сдвинувший список функций без
-/// смены снятий, пересчитывал бы их по всему образу
-/// (`census_patch_test`).
-#[salsa::tracked(returns(ref))]
-pub fn call_purges<'db>(
-    db: &'db dyn Db,
-    img: ImageInput,
-    f: Function<'db>,
-) -> ImageHashMap<u64, u32> {
-    crate::cache::serve::<CallPurges>(db, img, f.entry(db), || {
-        purges_of(db, img, &lift_of(db, img, f))
-    })
-}
-
-/// Таблица [`call_purges`] по готовому Low `low` — общая с транзитным
-/// конвейером (MEM-1a), который строит Low сам.
-pub(crate) fn purges_of(db: &dyn Db, img: ImageInput, low: &LiftedFunc) -> ImageHashMap<u64, u32> {
-    let found = functions(db, img);
-    let mut purges = ImageHashMap::default();
-    for (id, op) in low.ir.ops() {
-        if op.code != OpCode::Call {
-            continue;
-        }
-        let Some(target) = op.inputs.first().filter(|t| t.space == Space::Const) else { continue };
-        // Проба alloca: сдвиг уже в Low (`lift_of`), её `ret` — не `ret N`.
-        if found.binary_search(&target.offset).is_err()
-            || crate::crt_query::is_sp_shift_target(db, img, target.offset)
-        {
-            continue;
-        }
-        let purge = stack_purge(db, img, Function::new(db, target.offset)).unwrap_or(0);
-        if purge != 0 {
-            purges.insert(low.ir.addr_of(id), purge);
-        }
-    }
-    purges
 }
 
 /// SSA функции `f` как её построил построитель — до проходов. `Err` —

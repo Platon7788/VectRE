@@ -453,6 +453,8 @@ struct Builder<'a> {
     /// Определяющая операция каждого значения — `(блок, операция)`, первая
     /// по порядку (DEC-5: раньше поиск по всем операциям на значение).
     defs: Vec<Option<(u32, u32)>>,
+    /// Нижняя граница утёкших адресов кадра ([`crate::frame_dead::escape_floor`]).
+    escape_floor: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -492,6 +494,7 @@ impl<'a> Builder<'a> {
             budget_noted: false,
             sites: SiteCtx::new(ssa),
             defs: first_defs(ssa),
+            escape_floor: crate::frame_dead::escape_floor(ssa, frame, abi),
         }
     }
 

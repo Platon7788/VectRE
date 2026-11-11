@@ -148,6 +148,7 @@ mod pages;
 mod pdb_query;
 mod perf_facts;
 mod plausibility;
+mod purge_query;
 pub mod queries;
 pub mod reclaim;
 mod region_code;

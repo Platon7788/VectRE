@@ -61,6 +61,72 @@ pub(crate) fn overwritten(
     Ok(false)
 }
 
+/// Lowest frame offset an escaped frame address points at
+/// ([`crate::frame::frame_escapes`]): a callee holding it may reach that slot
+/// and everything above. `Some(i64::MAX)` — nothing escapes; `None` — an
+/// address with a lost offset escapes and may point anywhere in the frame.
+pub(crate) fn escape_floor(ssa: &SsaFunc, frame: &Frame, abi: &crate::Abi) -> Option<i64> {
+    let mut floor = i64::MAX;
+    for e in crate::frame::frame_escapes(ssa, abi, &frame.rel) {
+        match e {
+            Rel::Known(k) | Rel::Indexed(k) => floor = floor.min(k),
+            Rel::Lost => return None,
+            _ => {}
+        }
+    }
+    Some(floor)
+}
+
+/// A store High drops as dead (`ops[oi]` of one block):
+///
+/// - to an outgoing argument slot (`SlotKind::Outgoing`: the function never
+///   loads it, it lies in a call's argument window) — the call takes the
+///   stored value as its argument directly;
+/// - the return address a `call` pushes (a store of the same instruction as
+///   the `Call`/`CallInd`) into a slot the function never loads.
+///
+/// Either way nothing else reads the slot, unless a frame address at or
+/// below it escapes (`floor`, [`escape_floor`]).
+pub(crate) fn store_dead(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    ops: &[SsaOp],
+    oi: usize,
+    floor: Option<i64>,
+) -> bool {
+    let op = &ops[oi];
+    if !frame.balanced || op.code != OpCode::Store {
+        return false;
+    }
+    let (Some((lo, hi)), Some(floor)) = (memory_range(ssa, frame, op), floor) else {
+        return false;
+    };
+    if hi > floor {
+        return false;
+    }
+    let pushes_return = ops[oi + 1..]
+        .iter()
+        .take_while(|o| o.addr == op.addr)
+        .any(|o| matches!(o.code, OpCode::Call | OpCode::CallInd));
+    if pushes_return {
+        // Слота может не быть вовсе: туда пишет только сам `call`.
+        return frame.slots.iter().all(|s| {
+            let end = s.offset.saturating_add(i64::from(s.size));
+            !(s.offset < hi && lo < end) || (s.reads == 0 && s.kind != SlotKind::ReturnAddress)
+        });
+    }
+    frame
+        .slots
+        .partition_point(|s| s.offset <= lo)
+        .checked_sub(1)
+        .and_then(|i| frame.slots.get(i))
+        .is_some_and(|s| {
+            s.kind == SlotKind::Outgoing
+                && !s.indexed
+                && s.offset.checked_add(i64::from(s.size)).is_some_and(|e| hi <= e)
+        })
+}
+
 fn memory_range(ssa: &SsaFunc, frame: &Frame, op: &SsaOp) -> Option<(i64, i64)> {
     let Operand::Value(addr) = op.inputs.first()? else { return None };
     let Rel::Known(lo) = *frame.rel.get(addr.index())? else { return None };

@@ -29,7 +29,7 @@
 mod common;
 use common::corpus::*;
 
-use vect_analysis::oracle2::{FUEL, seed_machine};
+use vect_analysis::oracle2::{FUEL, in_dead_frame, observable_overlay, seed_machine};
 use vect_db::queries::{Function, functions, image_map, vir_low, vir_ssa};
 use vect_db::{Comparison, ImageInput, SsaVerdict, high, signature, ssa_verdict, structure};
 use vect_decomp::out_of_ssa::{c_semantics, out_of_ssa};
@@ -104,6 +104,9 @@ fn visible_diff(a: &Run, b: &Run, ret: Option<Varnode>, ret_addr: Option<u64>) -
     }
     for i in 0..PAGE as u64 {
         let at = DATA + i;
+        if in_dead_frame(at) {
+            continue;
+        }
         let x = a.m.read(&Varnode::ram(at, 1)).expect("page");
         let y = b.m.read(&Varnode::ram(at, 1)).expect("page");
         if x != y {
@@ -178,15 +181,18 @@ fn seeded(st: &State, bits: u32, image: Option<&vect_analysis::oracle2::ImageMap
     m
 }
 
+/// Оверлеи без мёртвого кадра (`oracle2::in_dead_frame`): C, как и High,
+/// законно не пишет исходящие аргументы и адрес возврата.
 fn overlay_diff(a: &Machine, b: &Machine) -> Option<String> {
-    if a.overlay() == b.overlay() {
+    let (a, b) = (observable_overlay(a), observable_overlay(b));
+    if a == b {
         return None;
     }
-    let mut addrs: Vec<u64> = a.overlay().keys().chain(b.overlay().keys()).copied().collect();
+    let mut addrs: Vec<u64> = a.keys().chain(b.keys()).copied().collect();
     addrs.sort_unstable();
     addrs.dedup();
     addrs.into_iter().find_map(|at| {
-        let (x, y) = (a.overlay().get(&at), b.overlay().get(&at));
+        let (x, y) = (a.get(&at), b.get(&at));
         (x != y).then(|| format!("память [{at:#x}]: дерево {x:?}, C {y:?}"))
     })
 }

@@ -10,7 +10,7 @@ use super::products::{
     HoleFunctions, Local, NoReturn, Product, RdexNamesOf, RefStrings, SeedNotes, Sig, StackPurge,
     Strings,
 };
-use crate::queries::{Function, cfg, functions, hole_functions, noreturn_functions, stack_purge};
+use crate::queries::{Function, cfg, functions, hole_functions, noreturn_functions, stack_effect};
 use crate::{
     Database, ImageInput, all_strings, call_facts, crt_facts, decompile, discovery_facts,
     fingerprints, local_facts, rdex_names, referenced_strings, seed_diagnostics, signature,
@@ -67,7 +67,7 @@ pub fn product_digests(db: &Database, img: ImageInput, decompiles: usize) -> Vec
     for &e in &found {
         let f = Function::new(db, e);
         cfgs.add(e, cfg(db, img, f));
-        purges.add(e, &stack_purge(db, img, f));
+        purges.add(e, &stack_effect(db, img, f));
         call_purges.add(e, crate::queries::call_purges(db, img, f));
         locals.add(e, local_facts(db, img, f));
         calls.add(e, call_facts(db, img, f));

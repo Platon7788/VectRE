@@ -11,7 +11,7 @@
 mod common;
 use common::corpus::*;
 
-use vect_analysis::oracle2::{FUEL, seed_machine};
+use vect_analysis::oracle2::{FUEL, in_dead_frame, observable_overlay, seed_machine};
 use vect_db::queries::{Function, functions, image_map, vir_low, vir_ssa};
 use vect_db::{Comparison, ImageInput, SsaVerdict, frame, high, signature, ssa_verdict};
 use vect_decomp::{
@@ -108,12 +108,14 @@ fn outcome(r: &Result<Stop, InterpError>) -> String {
     }
 }
 
+/// Оверлеи без мёртвого кадра (`oracle2::in_dead_frame`): High законно не
+/// пишет исходящие аргументы и адрес возврата ниже SP входа.
 fn overlay_divergence(m_high: &Machine, m_ssa: &Machine) -> Option<Outcome> {
-    if m_high.overlay() == m_ssa.overlay() {
+    let (high, ssa) = (observable_overlay(m_high), observable_overlay(m_ssa));
+    if high == ssa {
         return None;
     }
-    let mut addrs: Vec<u64> =
-        m_high.overlay().keys().chain(m_ssa.overlay().keys()).copied().collect();
+    let mut addrs: Vec<u64> = high.keys().chain(ssa.keys()).copied().collect();
     addrs.sort_unstable();
     addrs.dedup();
     let show = |byte: Option<&u8>| match byte {
@@ -121,7 +123,7 @@ fn overlay_divergence(m_high: &Machine, m_ssa: &Machine) -> Option<Outcome> {
         None => "не записано".to_owned(),
     };
     addrs.into_iter().find_map(|at| {
-        let (a, b) = (m_high.overlay().get(&at), m_ssa.overlay().get(&at));
+        let (a, b) = (high.get(&at), ssa.get(&at));
         (a != b).then(|| Outcome::Diverged {
             what: format!("память [{at:#x}]"),
             high: show(a),
@@ -184,6 +186,9 @@ fn compare_one_high(
     }
     for i in 0..PAGE as u64 {
         let at = DATA + i;
+        if in_dead_frame(at) {
+            continue;
+        }
         let a = m_high.read(&Varnode::ram(at, 1)).expect("page");
         let b = m_ssa.read(&Varnode::ram(at, 1)).expect("page");
         if a != b {

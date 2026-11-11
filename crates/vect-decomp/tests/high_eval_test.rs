@@ -384,7 +384,7 @@ fn unresolved_call_annotations_do_not_change_machine_execution() {
         let slot = Varnode::reg(offset, 8);
         assert_eq!(m_high.read(&slot).unwrap(), m_ssa.read(&slot).unwrap(), "slot {offset}");
     }
-    assert_eq!(m_high.overlay(), m_ssa.overlay());
+    assert_eq!(oracle2::observable_overlay(&m_high), oracle2::observable_overlay(&m_ssa));
     let reads = |t| {
         (t == CALLEE)
             .then(|| vect_decomp::CalleeReads { regs: vec![Varnode::reg(8, 8)], stack: vec![] })
@@ -487,7 +487,7 @@ fn an_unset_hypothesis_argument_past_the_proven_arity_is_not_passed() {
     for seed in states().iter().take(STATES) {
         let (ssa_stop, high_stop, m_ssa, m_high) = run_pair(&ssa, &high, seed);
         assert_eq!(high_stop.unwrap(), ssa_stop.unwrap());
-        assert_eq!(m_high.overlay(), m_ssa.overlay());
+        assert_eq!(oracle2::observable_overlay(&m_high), oracle2::observable_overlay(&m_ssa));
     }
 }
 
@@ -525,7 +525,7 @@ fn inferred_missing_register_argument_never_creates_a_machine_assignment() {
             let slot = Varnode::reg(offset, 8);
             assert_eq!(m_high.read(&slot).unwrap(), m_ssa.read(&slot).unwrap(), "slot {offset}");
         }
-        assert_eq!(m_high.overlay(), m_ssa.overlay());
+        assert_eq!(oracle2::observable_overlay(&m_high), oracle2::observable_overlay(&m_ssa));
     }
     let mut machine = seed_machine(&states()[0], 64, None);
     let (stop, trace) = eval_high_traced(&mut machine, &high, ssa.entry_addr, ssa.end, &|_| None);
@@ -578,7 +578,7 @@ fn a_register_passed_on_untouched_is_the_callers_own_parameter() {
     for seed in states().iter().take(STATES) {
         let (ssa_stop, high_stop, m_ssa, m_high) = run_pair(&ssa, &high, seed);
         assert_eq!(high_stop.unwrap(), ssa_stop.unwrap());
-        assert_eq!(m_high.overlay(), m_ssa.overlay());
+        assert_eq!(oracle2::observable_overlay(&m_high), oracle2::observable_overlay(&m_ssa));
     }
 }
 

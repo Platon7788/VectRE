@@ -139,6 +139,9 @@ pub(crate) fn recover_cfg_and_insns(
     let mut tables = TableCache::default();
 
     let mut queue = vec![entry];
+    // Инструкции текущего линейного спуска до текущей — окно
+    // `ends_in_noreturn_call`; буфер один на функцию.
+    let mut run: Vec<Insn> = Vec::new();
     let mut seen: ImageHashSet<u64> = ImageHashSet::default();
     // Косвенные переходы: (начало блока, адрес jmp). Таблицу вяжем к этому jmp.
     let mut jmps: Vec<(u64, u64)> = Vec::new();
@@ -149,6 +152,7 @@ pub(crate) fn recover_cfg_and_insns(
     loop {
         while let Some(mut addr) = queue.pop() {
             let block_start = addr;
+            run.clear();
             loop {
                 if !within(addr) || !seen.insert(addr) {
                     break;
@@ -210,9 +214,10 @@ pub(crate) fn recover_cfg_and_insns(
                     }
                 }
 
-                if ends_in_noreturn_call(&d, exits) {
+                if ends_in_noreturn_call(&d, &run, exits) {
                     break;
                 }
+                run.push(d);
                 let next = d.next_addr();
                 if d.flow.terminates_block() {
                     // Блок кончился. У условного перехода поток продолжается и на
@@ -270,6 +275,7 @@ pub(crate) fn recover_cfg_and_insns(
 
     'blocks: for &start in &sorted {
         let mut addr = start;
+        run.clear();
         let end = loop {
             cut += 1;
             if cut.is_multiple_of(STOP_CHECK_EVERY) && stop() {
@@ -314,9 +320,10 @@ pub(crate) fn recover_cfg_and_insns(
                     }
                 }
             }
-            if ends_in_noreturn_call(&insn, exits) {
+            if ends_in_noreturn_call(&insn, &run, exits) {
                 break next;
             }
+            run.push(insn);
             if insn.flow.terminates_block() {
                 if insn.flow.falls_through() && leaders.contains(&next) {
                     edges.push((start, next));
@@ -364,8 +371,10 @@ fn drop_elsewhere<T: Send + 'static>(garbage: T) {
 }
 
 /// Вызов, после которого поток не продолжается: блок кончается на нём.
-fn ends_in_noreturn_call(insn: &Insn, exits: &dyn CallExits) -> bool {
-    matches!(insn.flow, Flow::Call | Flow::IndirectCall) && exits.never_returns(insn)
+/// `before` — инструкции блока перед ним (`CallExits::never_returns_after`).
+fn ends_in_noreturn_call(insn: &Insn, before: &[Insn], exits: &dyn CallExits) -> bool {
+    matches!(insn.flow, Flow::Call | Flow::IndirectCall)
+        && exits.never_returns_after(insn, &mut before.iter().rev().copied())
 }
 
 /// [`table_targets`] с памятью: ответ для `jmp` пересчитывается, только

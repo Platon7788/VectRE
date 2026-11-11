@@ -128,6 +128,7 @@ const GATES: &[Step] = &[
     // O4-lite (DQ-1): модель напечатанного C после выхода из SSA против SSA.
     step("out_of_ssa_gate", &["test", "--workspace", "--release", "--test", "out_of_ssa_gate"]),
     step("frame_gate", &["test", "--workspace", "--release", "--test", "frame_gate"]),
+    step("purge_infer_gate", &["test", "--workspace", "--release", "--test", "purge_infer_gate"]),
     step("signature_gate", &["test", "--workspace", "--release", "--test", "signature_gate"]),
     // CS-1: утверждения локальной сводки (сохранён / в may_write / снятие SP)
     // и `preserved` сигнатуры — против исполнения функций корпуса в remu64;

@@ -77,10 +77,12 @@ mod extent;
 pub mod fingerprint;
 mod lift_function;
 mod noreturn;
+mod noreturn_self;
 pub mod oracle2;
 mod passes;
 mod prologue;
 mod purge;
+mod purge_infer;
 pub mod scc;
 mod sp_effects;
 mod ssa_build;
@@ -101,9 +103,11 @@ pub use noreturn::{
     is_noreturn_import, slot_of, solve_noreturn, solve_noreturn_until, summarize, summarize_in,
     summarize_until,
 };
+pub use noreturn_self::{SelfTerminate, is_current_process_import, is_terminate_import};
 pub use passes::{eliminate_dead, fold_conditions, propagate_copies, run_passes};
 pub use prologue::{hole_starts, seedless_starts};
-pub use purge::stack_purge;
+pub use purge::{StackEffect, stack_effect, stack_purge};
+pub use purge_infer::{InferredPurges, PurgeKind, infer_call_purges};
 pub use sp_effects::{CallSpEffects, SpShift, apply_call_sp_effects};
 pub use ssa_build::{SsaBuildError, build_ssa, build_ssa_with_keeps, build_ssa_with_purges};
 pub use ssa_metrics::{FlagMetrics, flag_metrics};

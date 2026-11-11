@@ -62,10 +62,10 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], addr: u64, 
                 "function_census" => reran.function_census.push(entry),
                 "ssa_verdict" => reran.ssa_verdict.push(entry),
                 // `vir_low`/`vir_ssa_raw` — по дороге к вердикту; с задачи 3b
-                // туда же `call_purges` → `functions`/`stack_purge`: таблица
+                // туда же `call_purges` → `functions`/`stack_effect`: таблица
                 // снятий пересчитывается, когда меняется список функций, и
                 // откатывается по дате, если не изменилась.
-                "vir_low" | "vir_ssa_raw" | "call_purges" | "stack_purge" | "functions"
+                "vir_low" | "vir_ssa_raw" | "call_purges" | "stack_effect" | "functions"
                 | "discovery_split" | "hole_functions" => {}
                 other => panic!("{other} re-executed for {entry:#x}"),
             }

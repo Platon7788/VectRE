@@ -155,7 +155,8 @@ fn single_pass_summaries_equal_two_pass_ones_on_lua() {
         let (db, img) = vect_db::open(&file).unwrap();
         let dis = disassembler(img.parsed(&db).bits());
         let code = PageSource::new(&db, img);
-        let exits = NoReturnTargets { functions: &[], slots: noreturn_slots(&db, img) };
+        let exits =
+            NoReturnTargets { functions: &[], slots: noreturn_slots(&db, img), self_exit: None };
         for &f in functions(&db, img) {
             let cfg = recover_cfg_with(&code, &dis, f, None, &exits);
             let two = exit_summary(&code, &dis, &cfg, &exits);
