@@ -49,9 +49,44 @@ pub(super) fn infer_return(
             a == at && sig.ret.is_some_and(|r| r.kind == ValueKind::Int && r.size > abi.ptr)
         })
     };
-    let wrote_hi = |h: ValueId, hi: Varnode| match ssa.values[h.index()].origin {
-        Origin::Call { at } => wide_call(at),
-        _ => !is_entry_of(ssa, h, hi),
+    // Своя запись `edx` — старшая половина возврата, только если её
+    // вычислили ради выхода: значение, которое функция сама читает
+    // операцией (адрес, операнд, сравнение), — остаток вычисления, который
+    // просто дожил до `ret` (`mov edx, [ecx+8]; mov [eax], edx; ret`).
+    let read = if abi.ret_hi.is_some() { low_bytes_read(ssa, abi.ptr) } else { Vec::new() };
+    let phi_args: ImageHashMap<ValueId, &[(BlockId, ValueId)]> = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| &b.phis)
+        .map(|phi| (phi.output, phi.args.as_slice()))
+        .collect();
+    let wrote_hi = |h: ValueId, hi: Varnode| {
+        let mut stack = vec![h];
+        let mut seen = ImageHashSet::default();
+        while let Some(v) = stack.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            let def = ssa.values[v.index()];
+            let for_exit = match def.origin {
+                Origin::Call { at } => wide_call(at),
+                Origin::Entry => false,
+                Origin::Phi => {
+                    stack.extend(
+                        phi_args.get(&v).into_iter().flat_map(|a| a.iter().map(|&(_, x)| x)),
+                    );
+                    false
+                }
+                Origin::Op => {
+                    def.location == Location::Slot(hi)
+                        && !read.get(v.index()).copied().unwrap_or(false)
+                }
+            };
+            if for_exit {
+                return true;
+            }
+        }
+        false
     };
     let mut int: Option<u16> = None;
     let mut float: Option<u16> = None;
@@ -64,9 +99,7 @@ pub(super) fn infer_return(
             let mut width = width_of(ssa, defs, v, abi.ptr);
             // `edx:eax`: старшая половина тоже написана — возврат восьми байт.
             if let Some(hi) = abi.ret_hi
-                && reaching(ssa, calls, entries, block, index, hi)
-                    .iter()
-                    .any(|&h| wrote_hi(h, hi))
+                && reaching(ssa, calls, entries, block, index, hi).iter().any(|&h| wrote_hi(h, hi))
             {
                 width = 8;
             }
@@ -83,9 +116,23 @@ pub(super) fn infer_return(
         }
     }
 
+    // x86 `edx:eax`: вызывающие сильнее своих признаков и тут. Компилятор
+    // не читает после вызова испорченный регистр — читающий `edx` видел
+    // старшую половину возврата. Вызывающие есть, и ни один `edx` не читает
+    // и не отдаёт дальше в свой выход — возврат слово, а `edx` у выхода —
+    // остаток вычисления (`mov edx, [ecx+8]` по дороге).
+    let hi_read = callers.iter().any(|c| c.ret_hi == HighHalf::Read);
+    if abi.ret_hi.is_some() {
+        if hi_read {
+            int = Some(int.map_or(8, |w| w.max(8)));
+        } else if !callers.is_empty() && callers.iter().all(|c| c.ret_hi == HighHalf::Unused) {
+            int = int.map(|w| w.min(abi.ptr));
+        }
+    }
+
     // Вызывающий, который читает результат, сильнее собственных признаков:
     // он видел, что значение кому-то нужно.
-    let from_callers = if callers.iter().any(|c| c.ret_used == Some(ValueKind::Int)) {
+    let from_callers = if hi_read || callers.iter().any(|c| c.ret_used == Some(ValueKind::Int)) {
         Some(ValueKind::Int)
     } else if callers.iter().any(|c| c.ret_used == Some(ValueKind::Float)) {
         Some(ValueKind::Float)
@@ -99,14 +146,15 @@ pub(super) fn infer_return(
     match (from_callers, int, float) {
         (Some(kind), _, _) => {
             let size = width(kind);
-            // CallerSite records kind, not which half of EDX:EAX was read.
-            // A changed EDX is only own-code evidence for a wide return;
-            // consuming EAX cannot promote that guessed width to confirmed.
-            let confidence = if abi.bits == 32 && kind == ValueKind::Int && size > abi.ptr {
-                Confidence::Hypothesis
-            } else {
-                Confidence::Confirmed
-            };
+            // A wide x86 return is confirmed only by a caller that reads EDX;
+            // a changed EDX alone is own-code evidence, and consuming EAX
+            // cannot promote that guessed width to confirmed.
+            let confidence =
+                if abi.bits == 32 && kind == ValueKind::Int && size > abi.ptr && !hi_read {
+                    Confidence::Hypothesis
+                } else {
+                    Confidence::Confirmed
+                };
             Some(Return { kind, size, confidence })
         }
         (None, Some(size), _) => {

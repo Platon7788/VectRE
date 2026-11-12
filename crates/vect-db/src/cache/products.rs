@@ -118,9 +118,12 @@ plain!(StackPurge, 3, "stack_purge", "purge", 4, Now, false, vect_analysis::Stac
 // импортом stdcall) и новый невозврат.
 // x86-return: Local 7, Sig 5 — `edx`, испорченный вызовом, не делает возврат
 // восьмибайтным, если вызываемая сама не возвращает больше слова.
-plain!(Local, 5, "local_facts", "local", 7, Now, false, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 4, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 5, Later, false, Partial<Signature>);
+// x86-wide: Local 8, Calls 5, Sig 6 — точка вызова несёт, что вызывающий
+// делает с `edx` (`HighHalf`); ширина возврата x86 — по чтению `edx`
+// вызывающими и по тому, вычислен ли свой `edx` ради выхода.
+plain!(Local, 5, "local_facts", "local", 8, Now, false, LocalFacts);
+plain!(Calls, 6, "call_facts", "calls", 5, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 6, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -209,8 +212,9 @@ impl Product for Decompile {
     /// адреса, слияние частей регистра, `while (1)`), упрощения сравнений,
     /// имена данных образа (`aFoo`, `dword_X`) макросами. 6 — слот стекового
     /// параметра, который C только читает, печатается `aN`; x86-возврат не
-    /// раздувается `edx`, испорченным вызовом.
-    const VERSION: u32 = 6;
+    /// раздувается `edx`, испорченным вызовом. 7 — ширина x86-возврата по
+    /// чтению `edx` вызывающими (`HighHalf`).
+    const VERSION: u32 = 7;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

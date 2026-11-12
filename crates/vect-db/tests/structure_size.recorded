@@ -1,6 +1,10 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (x86 return width + parameter slots, 2026-11-12) — x86 return width from callers (2026-11-12):
+#   lua-x86-O2 bytes 1147327->1147323, lua-x86-Od bytes 1478114->1478113; no row changed. Cause: EDX:EAX
+#   width now follows the callers (one reading EDX confirms it, callers that never touch EDX narrow it) and
+#   an EDX the function itself consumes is a leftover; oracle 2'' diverged 0.
 # Net change vs the previous record (C quality batch 3, 2026-11-12) — x86 return width + parameter slots (2026-11-12), sums goto/copied/bytes:
 #   lua-x64-O2 285->285 / 8024->8024 / 1550587->1549325; lua-x64-Od 147->147 / 4194->4194 / 2873697->2872277;
 #   lua-x86-O2 156->156 / 7324->7324 / 1189309->1147327; lua-x86-Od 69->74 / 5452->5875 / 1454075->1478114.
@@ -258,7 +262,7 @@ lua-x64-Od.exe	tmove	3	10	7415	BuilderLimit
 lua-x64-Od.exe	trymt	2	0	2312	BuilderLimit
 lua-x64-Od.exe	txtToken	3	0	2420	BuilderLimit
 lua-x64-Od.exe	utf8_decode	1	19	7316	BuilderLimit
-lua-x86-O2.exe	*	156	7324	1147327	
+lua-x86-O2.exe	*	156	7324	1147323	
 lua-x86-O2.exe	adjust_assign	1	84	2305	BuilderLimit
 lua-x86-O2.exe	arith	4	35	2869	BuilderLimit
 lua-x86-O2.exe	auxresume	1	0	2957	BuilderLimit
@@ -327,7 +331,7 @@ lua-x86-O2.exe	tinsert	0	123	4298
 lua-x86-O2.exe	utf8_decode	2	51	3153	BuilderLimit
 lua-x86-O2.exe	utflen	0	114	8562	
 lua-x86-O2.exe	warnfoff	2	47	5113	BuilderLimit
-lua-x86-Od.exe	*	74	5875	1478114	
+lua-x86-Od.exe	*	74	5875	1478113	
 lua-x86-Od.exe	add_value	1	24	2915	BuilderLimit
 lua-x86-Od.exe	adjust_assign	1	24	2584	BuilderLimit
 lua-x86-Od.exe	auxresume	1	12	2521	BuilderLimit

@@ -135,6 +135,8 @@ pub(crate) fn caller_site_in(
         None
     };
 
+    let ret_hi = abi.ret_hi.map_or(HighHalf::Unused, |hi| high_half(ctx, ssa, abi, at, hi));
+
     Some(CallerSite {
         caller: ssa.entry_addr,
         at,
@@ -142,6 +144,7 @@ pub(crate) fn caller_site_in(
         placed_regs,
         cleanup: site.map_or(0, |c| c.cleanup),
         ret_used,
+        ret_hi,
     })
 }
 
@@ -360,6 +363,83 @@ pub(super) fn call_ops(ssa: &SsaFunc) -> ImageHashMap<u64, (usize, usize)> {
         }
     }
     out
+}
+
+/// Что вызывающий делает с `edx` вызова `at` ([`HighHalf`]): читает
+/// операцией (сама или через φ, который читают), или отдаёт как есть в
+/// свой `Return`, или ни то ни другое.
+fn high_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64, hi: Varnode) -> HighHalf {
+    let results: Vec<ValueId> = ctx
+        .calls
+        .get(&at)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|&v| ssa.values[v.index()].location == Location::Slot(hi))
+        .collect();
+    let read = ctx.hi_read.get_or_init(|| low_bytes_read(ssa, abi.ptr));
+    if results.iter().any(|&v| read.get(v.index()).copied().unwrap_or(false)) {
+        return HighHalf::Read;
+    }
+    let exits = ctx.exit_hi.get_or_init(|| {
+        let mut out = ImageHashSet::default();
+        for (bi, b) in ssa.blocks.iter().enumerate() {
+            for (oi, op) in b.ops.iter().enumerate() {
+                if op.code == OpCode::Return {
+                    out.extend(reaching(ssa, &ctx.calls, &ctx.entries, bi, oi, hi));
+                }
+            }
+        }
+        out
+    });
+    if results.iter().any(|v| exits.contains(v)) {
+        return HighHalf::Forwarded;
+    }
+    HighHalf::Unused
+}
+
+/// Читает ли операция **архитектурные** байты значения (сама или через φ,
+/// чей результат так читают). x86-регистр живёт в восьмибайтном слоте, и
+/// новая запись `edx` собирается `Piece(SubPiece(старый, 4), новое)` —
+/// чтение старших байт, которых у регистра нет; это не чтение значения.
+pub(super) fn low_bytes_read(ssa: &SsaFunc, ptr: u16) -> Vec<bool> {
+    let mut read = vec![false; ssa.values.len()];
+    let mut work: Vec<ValueId> = Vec::new();
+    for block in &ssa.blocks {
+        for op in &block.ops {
+            let upper_only = op.code == OpCode::SubPiece
+                && matches!(op.inputs.get(1), Some(Operand::Const { value, .. }) if *value >= u64::from(ptr));
+            if upper_only {
+                continue;
+            }
+            for input in &op.inputs {
+                if let Operand::Value(id) = *input
+                    && let Some(r) = read.get_mut(id.index())
+                    && !*r
+                {
+                    *r = true;
+                    work.push(id);
+                }
+            }
+        }
+    }
+    let phis: ImageHashMap<ValueId, &[(BlockId, ValueId)]> = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| &b.phis)
+        .map(|phi| (phi.output, phi.args.as_slice()))
+        .collect();
+    while let Some(v) = work.pop() {
+        for &(_, arg) in phis.get(&v).copied().unwrap_or_default() {
+            if let Some(r) = read.get_mut(arg.index())
+                && !*r
+            {
+                *r = true;
+                work.push(arg);
+            }
+        }
+    }
+    read
 }
 
 /// Читает ли значение операция — сама или через цепочку φ, чей результат

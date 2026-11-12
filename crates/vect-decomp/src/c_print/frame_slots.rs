@@ -48,9 +48,8 @@ impl FrameUse {
     /// нет, High не завёл по нему переменную. Такой слот на всём пути равен
     /// параметру — печать пишет `aN` вместо `uintN_t sK = aN;` и копий.
     pub(super) fn bind_params(&mut self, high: &HighFunc, abi: &Abi, sig: &Signature) {
-        let overlaps = |a: i64, asz: u16, b: i64, bsz: u16| {
-            a < b + i64::from(bsz) && b < a + i64::from(asz)
-        };
+        let overlaps =
+            |a: i64, asz: u16, b: i64, bsz: u16| a < b + i64::from(bsz) && b < a + i64::from(asz);
         let mut params = HashMap::new();
         for (&k, &size) in &self.slots {
             let Some(i) = (k != 0).then(|| param_index_at(k, abi, sig)).flatten() else {

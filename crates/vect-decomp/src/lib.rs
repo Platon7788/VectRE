@@ -61,7 +61,7 @@ pub use high_simplify::{simplify, simplify_wrong_add0_to_zero};
 pub use infer::infer;
 pub use names::{DataNames, DataSym, NameLookup};
 pub use signature::{
-    CallerSite, Confidence, Param, ParamLoc, Return, Signature, ValueKind, caller_site,
+    CallerSite, Confidence, HighHalf, Param, ParamLoc, Return, Signature, ValueKind, caller_site,
     caller_sites, infer_signature,
 };
 pub use structure::{CopyStats, Label, Region, RegionId, Structured, SwitchArm, copy_stats};

@@ -190,7 +190,7 @@ mod summary_passes;
 
 pub use compose::{Callee, Summary, compose};
 use exit_paths::{exits, infer_return, noreturn, preserved};
-use sites::{call_ops, entry_values, reaching};
+use sites::{call_ops, entry_values, low_bytes_read, reaching};
 pub use sites::{caller_site, caller_sites, reaching_versions};
 pub(crate) use sites::{caller_site_in, reaching_in};
 pub use summary::{
@@ -340,6 +340,23 @@ pub struct CallerSite {
     pub cleanup: u32,
     /// Результат вызова, который кто-то читает.
     pub ret_used: Option<ValueKind>,
+    /// x86: что вызывающий делает со старшей половиной `edx:eax` после
+    /// вызова ([`HighHalf`]). На x64 — всегда [`HighHalf::Unused`].
+    pub ret_hi: HighHalf,
+}
+
+/// Старшая половина возврата (`edx` на x86) у вызывающего после вызова —
+/// свидетельство ширины возврата цели ([`exit_paths::infer_return`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HighHalf {
+    /// Не читает и дальше не отдаёт: для этого вызывающего возврат — слово.
+    #[default]
+    Unused,
+    /// Отдаёт как есть в свой выход (`return f(x)`): ширину решает его
+    /// собственный возврат, а не этот вызов.
+    Forwarded,
+    /// Читает операцией (`mov edi, edx`): возврат цели шире слова.
+    Read,
 }
 
 /// Карты функции, нужные [`caller_site`] и [`reaching_versions`]: вызовы
@@ -364,6 +381,12 @@ pub(crate) struct SiteCtx {
     pub(crate) escape_floor: std::cell::OnceCell<i64>,
     /// Записи слотов по блокам — при первом вопросе (`sites::reaching_in`).
     pub(crate) writes: std::cell::OnceCell<sites::Writes>,
+    /// x86: версии `edx`, доходящие до `Return`, — при первом вопросе
+    /// ([`HighHalf::Forwarded`]).
+    exit_hi: std::cell::OnceCell<ImageHashSet<ValueId>>,
+    /// x86: читает ли операция младшие (архитектурные) байты значения —
+    /// при первом вопросе ([`HighHalf::Read`]).
+    hi_read: std::cell::OnceCell<Vec<bool>>,
 }
 
 impl SiteCtx {
@@ -377,6 +400,8 @@ impl SiteCtx {
             callee_at: std::cell::OnceCell::new(),
             escape_floor: std::cell::OnceCell::new(),
             writes: std::cell::OnceCell::new(),
+            exit_hi: std::cell::OnceCell::new(),
+            hi_read: std::cell::OnceCell::new(),
         }
     }
 }
@@ -547,7 +572,8 @@ fn fill(
 
     // 4. Выход: `Return`, а при их отсутствии — хвосты (выход предположен).
     let exits = exits(ssa, frame, meter)?;
-    signature.ret = infer_return(ssa, abi, &defs, &calls, &entries, &exits.points, callers, callees);
+    signature.ret =
+        infer_return(ssa, abi, &defs, &calls, &entries, &exits.points, callers, callees);
     signature.preserved = if exits.assumed {
         Vec::new()
     } else {
