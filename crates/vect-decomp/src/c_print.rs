@@ -60,6 +60,7 @@ use liveness::{mark_expr_print_vars, mark_stmt_print_vars, reachable_print_vars}
 mod switch;
 mod type_layout;
 mod types;
+mod wide_return;
 mod zero16;
 use switch::emit_switch;
 pub use types::types_for_func;
@@ -236,6 +237,7 @@ fn emit_c_impl(
     if bits == 32 {
         return_bits::project_gp32(&mut projected, st, &abi);
     }
+    let wide_ret = wide_return::compose(&mut projected, sig, &abi);
     let mut lowered = out_of_ssa::out_of_ssa(&projected, st, &abi, ret_slot(sig, &abi), addr);
     return_bits::project(&mut lowered.high, &lowered.returns, sig, st);
     let high = &lowered.high;
@@ -245,6 +247,7 @@ fn emit_c_impl(
     p.diagnostics.extend(lowered.diagnostics.iter().cloned());
     p.returns = lowered.returns.clone();
     p.void_returns = lowered.void_returns.clone();
+    p.wide_ret = wide_ret;
     p.ret_blocks = out_of_ssa::return_blocks(st);
     p.tail_jumps = tail_jumps(orig);
     if let Some(imports) = imports.filter(|m| !m.is_empty()) {
@@ -316,8 +319,10 @@ fn emit_c_impl(
 fn ret_slot(sig: &Signature, abi: &Abi) -> Option<Varnode> {
     let r = sig.ret?;
     match r.kind {
+        // An EDX:EAX return is composed into one eight-byte variable.
         ValueKind::Int if abi.bits == 32 => {
-            Some(Varnode { size: abi.ret_int.size.min(abi.ptr), ..abi.ret_int })
+            let size = if r.size > abi.ptr { r.size } else { abi.ret_int.size.min(abi.ptr) };
+            Some(Varnode { size, ..abi.ret_int })
         }
         ValueKind::Int => Some(abi.ret_int),
         ValueKind::Float => abi.ret_float,
@@ -870,6 +875,8 @@ struct Printer<'a> {
     ret_blocks: rustc_hash::FxHashMap<RegionId, BlockId>,
     /// Блоки, чей `Return` значения не несёт ([`out_of_ssa::OutOfSsa::void_returns`]).
     void_returns: rustc_hash::FxHashSet<BlockId>,
+    /// x86: the EDX:EAX return is composed at every exit ([`wide_return`]).
+    wide_ret: bool,
     /// Тип возврата функции в C; `None` — `void`. Хвостовой косвенный
     /// переход печатается `return f();` или `f(); return;`.
     ret_ty: Option<String>,

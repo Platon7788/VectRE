@@ -123,9 +123,11 @@ plain!(StackPurge, 3, "stack_purge", "purge", 4, Now, false, vect_analysis::Stac
 // вызывающими и по тому, вычислен ли свой `edx` ради выхода.
 // x86-wide-2: Local 9, Calls 6, Sig 7 — пересборка слота регистра
 // (`mov dl, x`) не чтение `edx`; регистровый аргумент вызова x86 — слово.
-plain!(Local, 5, "local_facts", "local", 9, Now, false, LocalFacts);
+// x86-wide-3: Local 10, Sig 8 — свой `edx` старшая половина только по форме
+// (старшее слово значения шире слова или константа).
+plain!(Local, 5, "local_facts", "local", 10, Now, false, LocalFacts);
 plain!(Calls, 6, "call_facts", "calls", 6, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 7, Later, false, Partial<Signature>);
+plain!(Sig, 7, "signature", "sig", 8, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -218,8 +220,10 @@ impl Product for Decompile {
     /// чтению `edx` вызывающими (`HighHalf`). 8 — на x86 настоящие 64-битные
     /// значения печатаются `uint64_t` (стековый параметр, qword, `Piece`),
     /// регистр — слово; младшее слово модульной арифметики считается в 32
-    /// битах; `xmm` с одним узким скаляром — этот скаляр.
-    const VERSION: u32 = 8;
+    /// битах; `xmm` с одним узким скаляром — этот скаляр. 9 — x86-возврат
+    /// EDX:EAX собирается в один `uint64_t` на каждом выходе. 10 — свой `edx`
+    /// старшая половина только по форме.
+    const VERSION: u32 = 10;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

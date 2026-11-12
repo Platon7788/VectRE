@@ -126,12 +126,40 @@ fn an_edx_the_function_consumes_is_not_the_high_half() {
     let frame = analyze_frame(&callee, &abi, budget()).value;
     let ret = infer_signature(&callee, &frame, &abi, &[], &[], budget()).value.ret.unwrap();
     assert_eq!(ret.size, 4, "EDX was an address, consumed by the load");
+    // Own evidence counts only in the shape of a high half: the upper word of
+    // a wider value (`mul`) or a constant. A loaded EDX without a caller that
+    // reads it is no evidence (a switch index or an address looks the same).
     let wide = build(32, |a| {
         a.mov(eax, dword_ptr(esp + 4))?;
-        a.mov(edx, dword_ptr(esp + 8))?;
+        a.mul(dword_ptr(esp + 8))?;
         a.ret()
     });
     let frame = analyze_frame(&wide, &abi, budget()).value;
     let ret = infer_signature(&wide, &frame, &abi, &[], &[], budget()).value.ret.unwrap();
-    assert_eq!(ret.size, 8, "EDX computed only for the exit stays the high half");
+    assert_eq!(ret.size, 8, "the high word of a product stays the high half");
+    let loaded = build(32, |a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.mov(edx, dword_ptr(esp + 8))?;
+        a.ret()
+    });
+    let frame = analyze_frame(&loaded, &abi, budget()).value;
+    let ret = infer_signature(&loaded, &frame, &abi, &[], &[], budget()).value.ret.unwrap();
+    assert_eq!(ret.size, 4, "a loaded EDX without a reading caller is a leftover");
+    // A high half on one exit only: the other exit leaves the entry EDX, so
+    // compiled code never meant EDX:EAX (a pointer function with one
+    // product path).
+    let one_path = build(32, |a| {
+        let mut other = a.create_label();
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.test(eax, eax)?;
+        a.je(other)?;
+        a.mul(dword_ptr(esp + 8))?;
+        a.ret()?;
+        a.set_label(&mut other)?;
+        a.mov(eax, 1)?;
+        a.ret()
+    });
+    let frame = analyze_frame(&one_path, &abi, budget()).value;
+    let ret = infer_signature(&one_path, &frame, &abi, &[], &[], budget()).value.ret.unwrap();
+    assert_eq!(ret.size, 4, "EDX untouched on one exit: no EDX:EAX return");
 }

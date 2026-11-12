@@ -655,6 +655,28 @@ fn run_mapped_args(
     seed: &State,
     c_args: Option<&[u32]>,
 ) -> Result<(u64, Vec<u8>), String> {
+    run_mapped_full(sections, entry, bits, seed, c_args).map(|(rax, _, data)| (rax, data))
+}
+
+/// x86: EDX:EAX of a compiled function returning an eight-byte integer, and
+/// the DATA page ([`run_coff`] reports EAX only).
+pub fn run_coff_edx_eax(
+    image: &CoffImage,
+    entry: u64,
+    seed: &State,
+) -> Result<(u64, Vec<u8>), String> {
+    run_mapped_full(&image.sections, entry, 32, seed, None)
+        .map(|(rax, rdx, data)| ((rdx & 0xFFFF_FFFF) << 32 | (rax & 0xFFFF_FFFF), data))
+}
+
+/// [`run_mapped_args`] with RDX too.
+fn run_mapped_full(
+    sections: &[MappedSection],
+    entry: u64,
+    bits: u32,
+    seed: &State,
+    c_args: Option<&[u32]>,
+) -> Result<(u64, u64, Vec<u8>), String> {
     let mode = match bits {
         64 => EngineMode::Mode64,
         32 => EngineMode::Mode32,
@@ -708,9 +730,10 @@ fn run_mapped_args(
         return Err(format!("fuel exhausted at {rip:#x}, entry {entry:#x}"));
     }
     let ret = engine.reg_read(RemuReg::RAX);
+    let hi = engine.reg_read(RemuReg::RDX);
     let mut data = vec![0u8; PAGE];
     engine.memory.read(DATA, &mut data).map_err(|e| e.to_string())?;
-    Ok((ret, data))
+    Ok((ret, hi, data))
 }
 
 fn map_bytes(engine: &mut Engine<OwnedMemory>, va: u64, data: &[u8]) -> Result<(), String> {

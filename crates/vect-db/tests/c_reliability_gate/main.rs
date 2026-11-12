@@ -6,6 +6,7 @@ mod operations;
 mod oracle3;
 #[path = "../helpers/pe_fixture.rs"]
 mod pe_fixture;
+mod wide_return;
 
 use iced_x86::code_asm::*;
 use oracle3::{compile_opt, emit_c_fn_name, find_msvc, load_coff, run_coff, run_pe_function};

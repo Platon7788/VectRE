@@ -35,6 +35,7 @@ impl<'a> Printer<'a> {
             returns: rustc_hash::FxHashMap::default(),
             ret_blocks: rustc_hash::FxHashMap::default(),
             void_returns: rustc_hash::FxHashSet::default(),
+            wide_ret: false,
             ret_ty: None,
             tail_jumps: HashSet::new(),
             elided_noted: false,

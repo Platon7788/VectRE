@@ -60,6 +60,9 @@ pub(super) fn infer_return(
         .flat_map(|b| &b.phis)
         .map(|phi| (phi.output, phi.args.as_slice()))
         .collect();
+    // Every leaf behind the phis must be a high half: compiled code sets EDX
+    // on every path of a wide return, so a path where it is the entry value
+    // or a call's leftover means the EDX at the exit is a leftover too.
     let wrote_hi = |h: ValueId, hi: Varnode| {
         let mut stack = vec![h];
         let mut seen = ImageHashSet::default();
@@ -80,14 +83,17 @@ pub(super) fn infer_return(
                 Origin::Op => {
                     def.location == Location::Slot(hi)
                         && !read.get(v.index()).copied().unwrap_or(false)
+                        && high_half_value(ssa, defs, v, abi.ptr)
                 }
             };
-            if for_exit {
-                return true;
+            if !for_exit && !matches!(def.origin, Origin::Phi) {
+                return false;
             }
         }
-        false
+        true
     };
+    // Own evidence for EDX:EAX holds only when it holds at every exit.
+    let mut wide_everywhere = abi.ret_hi.is_some();
     let mut int: Option<u16> = None;
     let mut float: Option<u16> = None;
     for &(block, index) in points {
@@ -96,12 +102,10 @@ pub(super) fn infer_return(
             if is_entry_of(ssa, v, abi.ret_int) {
                 continue;
             }
-            let mut width = width_of(ssa, defs, v, abi.ptr);
-            // `edx:eax`: старшая половина тоже написана — возврат восьми байт.
-            if let Some(hi) = abi.ret_hi
-                && reaching(ssa, calls, entries, block, index, hi).iter().any(|&h| wrote_hi(h, hi))
-            {
-                width = 8;
+            let width = width_of(ssa, defs, v, abi.ptr);
+            if let Some(hi) = abi.ret_hi {
+                let his = reaching(ssa, calls, entries, block, index, hi);
+                wide_everywhere &= !his.is_empty() && his.iter().all(|&h| wrote_hi(h, hi));
             }
             int = Some(int.map_or(width, |w| w.max(width)));
         }
@@ -114,6 +118,11 @@ pub(super) fn infer_return(
             let width = width_of(ssa, defs, v, 8);
             float = Some(float.map_or(width, |w| w.max(width)));
         }
+    }
+
+    // `edx:eax`: старшая половина написана у каждого выхода — восемь байт.
+    if wide_everywhere && int.is_some() {
+        int = Some(8);
     }
 
     // x86 `edx:eax`: вызывающие сильнее своих признаков и тут. Компилятор
@@ -164,6 +173,36 @@ pub(super) fn infer_return(
             Some(Return { kind: ValueKind::Float, size, confidence: Confidence::Hypothesis })
         }
         (None, None, None) => None,
+    }
+}
+
+/// Своя запись `edx` — старшая половина по форме: старшее слово значения
+/// шире слова (`mul`/`imul`/`cdq` — `SubPiece(x, ≥ptr)`) или константа
+/// (`xor edx, edx`, `mov edx, -1`). x86 пишет `edx` в восьмибайтный слот
+/// `Piece(SubPiece(старый, 4), новое)` — смотрим на новое слово. Прочее
+/// (`sub edx, 2` индекса `switch`, адрес, загрузка) без вызывающего,
+/// читающего `edx`, — остаток вычисления: `lua_topointer` выходил
+/// `uint64_t` с индексом таблицы переходов в старшей половине.
+fn high_half_value(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId, ptr: u16) -> bool {
+    let Some(op) = def_op(ssa, defs, v) else { return false };
+    let word = match op.code {
+        OpCode::Piece if op.inputs.len() == 2 => &op.inputs[1],
+        OpCode::Copy | OpCode::IntZExt if op.inputs.len() == 1 => &op.inputs[0],
+        _ => return false,
+    };
+    let src = match word {
+        Operand::Const { .. } => return true,
+        Operand::Value(w) => *w,
+    };
+    let Some(src_op) = def_op(ssa, defs, src) else { return false };
+    match src_op.code {
+        OpCode::SubPiece => {
+            let wide = operand_width(ssa, src_op.inputs.first()).is_some_and(|w| w > ptr);
+            let upper = matches!(src_op.inputs.get(1), Some(Operand::Const { value, .. }) if *value >= u64::from(ptr));
+            wide && upper
+        }
+        OpCode::Copy => matches!(src_op.inputs.first(), Some(Operand::Const { .. })),
+        _ => false,
     }
 }
 

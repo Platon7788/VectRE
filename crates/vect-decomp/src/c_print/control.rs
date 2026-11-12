@@ -117,9 +117,12 @@ pub(super) fn declare_unknown_return(
     st: &Structured,
 ) {
     // An eight-byte stack parameter is ABI-exact as `uint64_t` (cdecl lays it
-    // out in the same two slots). An EDX:EAX return needs both halves at the
-    // exit; until the printer composes them, the function is refused.
-    if p.abi.bits == 32 && sig.ret.is_some_and(|r| r.kind == ValueKind::Int && r.size > p.abi.ptr) {
+    // out in the same two slots). An EDX:EAX return needs both halves at every
+    // exit ([`wide_return::compose`]); without them the function is refused.
+    if p.abi.bits == 32
+        && !p.wide_ret
+        && sig.ret.is_some_and(|r| r.kind == ValueKind::Int && r.size > p.abi.ptr)
+    {
         p.diagnostics.push(Diagnostic {
             kind: DiagnosticKind::Refusal,
             addr: p.func_addr,
