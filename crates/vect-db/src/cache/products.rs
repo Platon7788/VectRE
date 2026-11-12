@@ -203,7 +203,10 @@ impl Product for Decompile {
     /// вызываемого доказанно не трогает. 3 — F30c (сдвиг пробы alloca,
     /// кадр через `sub rsp, rax`, невозврат отчёта /GS). 4 — purge-infer
     /// (выведенные снятия, мёртвые записи исходящих аргументов не печатаются).
-    const VERSION: u32 = 4;
+    /// 5 — печать C по типам (без лишних приведений, шестнадцатеричные
+    /// адреса, слияние частей регистра, `while (1)`), упрощения сравнений,
+    /// имена данных образа (`aFoo`, `dword_X`) макросами.
+    const VERSION: u32 = 5;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

@@ -113,6 +113,10 @@ struct Parser {
     names: Vec<String>,
     declared: Vec<bool>,
     frame_arrays: HashMap<String, usize>,
+    /// Имена `#define` перед функцией (данные образа: `aFoo` — адрес
+    /// строки, `dword_X` — `(*(uint32_t *)X)`): не переменные — ни чтения,
+    /// ни определения.
+    macros: std::collections::HashSet<String>,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -140,6 +144,7 @@ pub(super) fn parse(text: &str) -> Result<Func, CheckSkip> {
         names: Vec::new(),
         declared: Vec::new(),
         frame_arrays: HashMap::new(),
+        macros: all[..header].iter().filter_map(|l| macro_name(l)).map(str::to_owned).collect(),
     };
     let mut entry_defs = Vec::new();
     for name in params(all[header]) {
@@ -338,6 +343,9 @@ impl Parser {
                 k = end;
                 continue;
             }
+            if self.macros.contains(word) {
+                continue;
+            }
             if self.index.contains_key(word) || local_like(word) {
                 let i = self.name_index(word);
                 out.push((i, line));
@@ -472,7 +480,7 @@ impl Parser {
         let (lhs, rhs) = body.split_once(" = ").expect("checked above");
         let mut reads = self.reads(rhs, no);
         let lhs = lhs.trim();
-        let def = if is_ident(lhs) {
+        let def = if is_ident(lhs) && !self.macros.contains(lhs) {
             Some(self.name_index(lhs))
         } else {
             reads.extend(self.reads(lhs, no));
@@ -480,6 +488,13 @@ impl Parser {
         };
         Ok(S::Simple { reads, def, ends: false, line: no })
     }
+}
+
+/// Имя `#define NAME …` (без параметров макроса).
+fn macro_name(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("#define ")?;
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
 }
 
 /// Разбить по `sep` вне скобок.

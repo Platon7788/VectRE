@@ -436,7 +436,7 @@ fn an_indirect_call_is_a_leaf_not_an_opaque_region() {
     let abi = Abi::for_bits(64);
     let c = emit_c(&h, &p.value, &Signature::bottom(&abi), 0x1000, 64, None);
     assert!(!c.text.contains("__opaque"), "{}", c.text);
-    assert!(c.text.contains("((void (*)())(*(uint64_t *)(5368717312)))(a0);"), "{}", c.text);
+    assert!(c.text.contains("((void (*)())(*(uint64_t *)0x140002000))(a0);"), "{}", c.text);
 }
 
 /// DEC-4: `call [slot]` через ячейку IAT — имя импорта из карты `imports`
@@ -492,9 +492,9 @@ fn an_indirect_call_through_an_iat_slot_prints_the_import_name() {
     let sig = Signature::bottom(&abi);
     let c = vect_decomp::emit_c_named(&h, &p.value, &sig, 0x1000, 64, None, None, Some(&imports));
     assert!(c.text.contains("    CreateFileW(a0);"), "{}", c.text);
-    assert!(c.text.contains("v1 = *(uint64_t *)(5368717320);"), "{}", c.text);
+    assert!(c.text.contains("v1 = *(uint64_t *)0x140002008;"), "{}", c.text);
     assert!(c.text.contains("    CloseHandle(a0);"), "{}", c.text);
-    assert!(c.text.contains("((void (*)())(*(uint64_t *)(5368721408)))(a0);"), "{}", c.text);
+    assert!(c.text.contains("((void (*)())(*(uint64_t *)0x140003000))(a0);"), "{}", c.text);
 
     // Без карты — прежний текст.
     let plain = emit_c(&h, &p.value, &sig, 0x1000, 64, None);

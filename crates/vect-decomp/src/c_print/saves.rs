@@ -56,12 +56,22 @@ impl Saves {
             }
         }
         let mut exprs: Vec<ExprId> = region_exprs(st);
+        // Единственное определение переменной: копия входного значения
+        // (`v8 = v7; s_m4 = v8;` после выхода из SSA) — тоже вход.
+        let mut defs: HashMap<VarId, Option<ExprId>> = HashMap::new();
+        for b in blocks.iter().filter_map(|&b| high.block(b)) {
+            for s in &b.stmts {
+                if let Stmt::Assign { dst, src, .. } = s {
+                    defs.entry(*dst).and_modify(|d| *d = None).or_insert(Some(*src));
+                }
+            }
+        }
         for b in blocks.iter().filter_map(|&b| high.block(b)) {
             for s in &b.stmts {
                 match s {
                     Stmt::Store { addr, val, class, .. } => {
                         if let Some(k) = frame_slot(high, *addr, *class, abi) {
-                            let reg = entry_reg(high, *val, &entry);
+                            let reg = entry_reg(high, *val, &entry, &defs);
                             let e = stores.entry(k).or_insert(reg);
                             if *e != reg {
                                 *e = None;
@@ -143,12 +153,20 @@ impl Saves {
 }
 
 /// Регистр `R`, если `e` — значение сохраняемого `R` на входе (через копию,
-/// расширение, младшую часть).
-fn entry_reg(high: &HighFunc, e: ExprId, entry: &HashMap<VarId, u64>) -> Option<u64> {
+/// расширение, младшую часть, переменную с единственным определением).
+fn entry_reg(
+    high: &HighFunc,
+    e: ExprId,
+    entry: &HashMap<VarId, u64>,
+    defs: &HashMap<VarId, Option<ExprId>>,
+) -> Option<u64> {
     let mut e = e;
     for _ in 0..MAX_CHAIN {
         e = match high.expr(e) {
-            ExprKind::Var(v) => return entry.get(v).copied(),
+            ExprKind::Var(v) => match entry.get(v) {
+                Some(&reg) => return Some(reg),
+                None => (*defs.get(v)?)?,
+            },
             ExprKind::Op { code: OpCode::Copy | OpCode::IntZExt, args, .. } => *args.first()?,
             // Младшая часть: `subpiece(x, 0)`.
             ExprKind::Op { code: OpCode::SubPiece, args, .. }

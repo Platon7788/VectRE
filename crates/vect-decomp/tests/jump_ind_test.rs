@@ -257,7 +257,7 @@ fn a_direct_jump_out_of_the_function_is_a_leave_not_a_return() {
         d.diagnostics
     );
     assert!(
-        d.text.contains(&format!("__vect_transfer_140001000((uintptr_t)({FAR}));")),
+        d.text.contains(&format!("__vect_transfer_140001000((uintptr_t)(0x{FAR:X}));")),
         "{}",
         d.text
     );

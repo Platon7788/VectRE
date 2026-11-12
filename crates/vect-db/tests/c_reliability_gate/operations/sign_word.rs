@@ -134,7 +134,7 @@ fn x86_signword_matches_independent_bit_test_and_load_is_evaluated_once() {
         let c = source(case);
         assert!(c.diagnostics.is_empty(), "{c:?}");
         let text = if matches!(case, Case::Load) {
-            let load = format!("*(uint32_t *)({DATA})");
+            let load = format!("*(uint32_t *){DATA:#x}");
             assert_eq!(c.text.matches(&load).count(), 1, "{}", c.text);
             // Instrument only this retained input; its returned value is identical.
             let prefix = format!(

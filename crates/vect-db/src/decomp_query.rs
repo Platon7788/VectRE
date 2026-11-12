@@ -53,7 +53,7 @@ use vect_decomp::high::{HighFunc, build_high};
 use vect_decomp::signature::Signature;
 use vect_decomp::{
     Budget, CalleeReads, Decompiled, Diagnostic, DiagnosticKind, Meter, Partial, Profile,
-    Structured, build_structure, emit_c_named, infer, simplify, types_for_func,
+    Structured, build_structure, infer, simplify, types_for_func,
 };
 use vect_ir::{Operand, SsaFunc};
 use vect_types::{Field, Type, TypeId, TypeStore};
@@ -607,7 +607,9 @@ pub fn decompile_with_names<'db>(
     // F24: по двум путям ([`crate::iat_name`]) — у снимка процесса и слоты,
     // которые назвал только загрузчик.
     let imports = crate::iat_query::function_slot_names(db, img, f);
-    let emitted = emit_c_named(
+    // Имена данных образа по ссылкам функции: строки и ячейки.
+    let data = crate::c_names_query::c_data_names(db, img, f);
+    let emitted = vect_decomp::emit_c_full(
         &h.value,
         &st.value,
         &sig.value,
@@ -616,6 +618,7 @@ pub fn decompile_with_names<'db>(
         Some(&t.value),
         names,
         Some(imports),
+        Some(&data),
     );
     let mut p = Partial {
         done: emitted.diagnostics.is_empty(),

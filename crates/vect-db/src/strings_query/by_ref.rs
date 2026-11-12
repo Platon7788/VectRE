@@ -289,6 +289,24 @@ pub(crate) fn referenced_compute(db: &dyn crate::Db, img: crate::ImageInput) -> 
     out
 }
 
+/// Строка с начала `addr`, который код берёт как значение (`push offset s`,
+/// `lea rdx, [s]`): правила строк по ссылке (`decode_at`) для одного
+/// адреса в неисполняемой секции — без скана и ссылок всего образа (печать
+/// C одной функции не должна их строить). `None` — там не строка.
+pub fn string_at_reference(
+    db: &dyn crate::Db,
+    img: crate::ImageInput,
+    addr: u64,
+) -> Option<FoundString> {
+    let index = crate::layout_query::section_index(db, img);
+    let sec = crate::layout_query::section_at(index, addr).filter(|s| !s.executable)?;
+    let len = READ_MAX.min(sec.end - addr);
+    let image = img.parsed(db);
+    let stretch = image.stretches(addr, len).into_iter().next().filter(|s| s.addr == addr)?;
+    let taken = Evidence { taken: true, access: 0 };
+    decode_at(addr, &stretch.bytes, stretch.zero_after > 0, taken)
+}
+
 /// Строки скана, которые вытесняет хвост по ссылке (см. цикл
 /// [`referenced_compute`]): `true` у строки `scan[i]`, внутри которой
 /// начинается строка из `refs`. Оба списка — по адресу.

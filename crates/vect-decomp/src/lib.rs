@@ -45,8 +45,8 @@ pub use abi::{Abi, Convention};
 pub use budget::{Budget, Exhausted, Meter, Profile};
 pub use c_check::{CHECK_BITS, CheckSkip, UndefinedRead, undefined_reads};
 pub use c_print::{
-    Decompiled, MAX_C_BYTES, Span, Symbol, SymbolSpan, emit_c, emit_c_capped, emit_c_named,
-    types_for_func,
+    Decompiled, MAX_C_BYTES, Span, Symbol, SymbolSpan, emit_c, emit_c_capped, emit_c_full,
+    emit_c_named, types_for_func,
 };
 pub use diagnostic::{Diagnostic, DiagnosticKind};
 pub use frame::{
@@ -59,7 +59,7 @@ pub use high::{
 pub use high_eval::{CalleeReads, EvalTrace, eval_high, eval_high_traced};
 pub use high_simplify::{simplify, simplify_wrong_add0_to_zero};
 pub use infer::infer;
-pub use names::NameLookup;
+pub use names::{DataNames, DataSym, NameLookup};
 pub use signature::{
     CallerSite, Confidence, Param, ParamLoc, Return, Signature, ValueKind, caller_site,
     caller_sites, infer_signature,

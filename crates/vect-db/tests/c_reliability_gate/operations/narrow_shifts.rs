@@ -23,8 +23,8 @@ fn source(code: OpCode, width: u16, address: u64) -> String {
     let c = emit_c(&high, &st, &sig, address, 32, None);
     assert!(c.diagnostics.is_empty(), "{code:?} {width}: {:?}\n{}", c.diagnostics, c.text);
     assert!(!c.text.contains("uint64_t x"), "narrow helper widened its value:\n{}", c.text);
-    let value_load = format!("*(uint{}_t *)({DATA})", width * 8);
-    let count_load = format!("*(uint32_t *)({})", DATA + 4);
+    let value_load = format!("*(uint{}_t *){DATA:#x}", width * 8);
+    let count_load = format!("*(uint32_t *){:#x}", DATA + 4);
     assert_eq!(c.text.matches(&value_load).count(), 1, "{}", c.text);
     assert_eq!(c.text.matches(&count_load).count(), 1, "{}", c.text);
     // Instrument only the operands, preserving their loaded values and widths.

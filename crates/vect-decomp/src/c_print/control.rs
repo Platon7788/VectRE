@@ -50,7 +50,7 @@ pub(super) fn emit_return(
         if let Some(helper) = float_bits {
             p.write(helper);
         }
-        emit_expr(p, high, e);
+        emit_top(p, high, e);
         if float_bits.is_some() {
             p.write(")");
         }

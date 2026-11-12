@@ -118,6 +118,7 @@
 
 // Не `census`/`ssa_census`: `#[salsa::tracked]` заводит под именем запроса
 // и тип, и модуль с тем же именем рядом с `pub use` не уживается (E0255).
+mod c_names_query;
 pub mod cache;
 mod call_budget;
 mod calls_query;
@@ -160,6 +161,7 @@ mod summary_query;
 mod warm;
 mod working_set;
 
+pub use c_names_query::c_data_names;
 pub use cache::{
     ANALYZER_BUILD, Cache, CacheState, CacheStatus, CasState, CheckReport, PRODUCTS, ProductStats,
     cache_status, default_cache_cap, enable_cache, flush_cache, open_cache, run_deferred_checks,
@@ -237,8 +239,8 @@ pub use search::{
     search_bounded, search_with,
 };
 pub use strings_query::{
-    FoundString, MIN_LEN, StringKind, all_strings, listing_strings, referenced_strings, strings,
-    strings_with_refs,
+    FoundString, MIN_LEN, StringKind, all_strings, listing_strings, referenced_strings,
+    string_at_reference, strings, strings_with_refs,
 };
 /// Версия обнаружения для штампа индекса функций (F10).
 pub use vect_analysis::DISCOVERY_ANALYZER;

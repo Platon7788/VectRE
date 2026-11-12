@@ -114,7 +114,7 @@ fn leave_is_not_a_silent_return() {
     let c = vect_decomp::emit_c(&high, &p.value, &Signature::bottom(&abi), ORIGIN, 64, None);
     let transfer = format!("__vect_transfer_{ORIGIN:x}");
     assert!(c.text.contains(&format!("_Noreturn void {transfer}(uintptr_t);")), "{}", c.text);
-    assert!(c.text.contains(&format!("{transfer}((uintptr_t)({LEAVE}));")), "{}", c.text);
+    assert!(c.text.contains(&format!("{transfer}((uintptr_t)(0x{LEAVE:X}));")), "{}", c.text);
     assert!(!c.text.contains("goto *(") && !c.text.contains("    return"), "{}", c.text);
     assert!(
         c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::IndirectUnresolved),

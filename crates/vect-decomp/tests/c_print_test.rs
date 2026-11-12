@@ -213,11 +213,7 @@ fn a_uint8_add_emits_size_casts() {
     let mut st = Structured::empty();
     st.root = Some(st.intern(Region::Return { val: Some(add) }));
     let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64, None);
-    assert!(
-        d.text.contains("(uint8_t)((uint32_t)(uint8_t)(a0) + (uint32_t)(uint8_t)(1))"),
-        "{}",
-        d.text
-    );
+    assert!(d.text.contains("(uint8_t)((uint32_t)a0 + 1)"), "{}", d.text);
     assert!(!d.text.contains("uint8_t a0 + 1"), "{}", d.text);
 }
 
@@ -234,7 +230,7 @@ fn a_signed_less_equal_casts_operands_signed() {
     let then = st.intern(Region::Return { val: Some(e0) });
     st.root = Some(st.intern(Region::If { cond: cmp, then, els: None }));
     let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64, None);
-    assert!(d.text.contains("(int8_t)0 <= (int8_t)(a0)"), "{}", d.text);
+    assert!(d.text.contains("if ((int8_t)0 <= (int8_t)a0)"), "{}", d.text);
 }
 
 #[test]
@@ -484,7 +480,7 @@ fn a_constant_prints_in_its_width() {
     let then = st.intern(Region::Return { val: Some(add) });
     st.root = Some(st.intern(Region::If { cond: eq, then, els: None }));
     let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64, None);
-    assert!(d.text.contains("a0 == 255"), "{}", d.text);
-    assert!(d.text.contains("(uint8_t)(255)"), "{}", d.text);
+    assert!(d.text.contains("if (a0 == 255)"), "{}", d.text);
+    assert!(d.text.contains("(uint8_t)((uint32_t)a0 + 255)"), "{}", d.text);
     assert!(!d.text.contains("18446744073709551615"), "{}", d.text);
 }

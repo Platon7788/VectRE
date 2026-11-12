@@ -494,6 +494,14 @@ impl Cx<'_> {
             negated = !negated;
             cur = inner;
         }
+        // `0 <= t` — ровно `!(t < 0)`: так упрощение High пишет отрицание
+        // сравнения (`not-slt`).
+        if let Some((a, b)) = self.binop(cur, OpCode::IntSLessEqual)
+            && self.is_const(a, 0)
+            && high_util::size_of(self.high, self.peek(b).e) == 4
+        {
+            return Some((b, negated));
+        }
         let (a, b) = self.binop(cur, OpCode::IntSLess)?;
         // `t < 0` — истинно на отрицательных; `0 < t` — ложно на них.
         let (t, true_if_negative) = if self.is_const(b, 0) {

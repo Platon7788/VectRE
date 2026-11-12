@@ -85,7 +85,7 @@ fn nested_slices_in_arithmetic_preserve_structure_ids_and_effectful_high_reads()
         );
         if effectful {
             assert_eq!(
-                c.text.matches("1192960").count(),
+                c.text.matches("0x123400").count(),
                 1,
                 "effectful read lost or duplicated:\n{}",
                 c.text

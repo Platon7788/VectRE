@@ -141,7 +141,7 @@ pub(super) fn structural_carrier(size: u16) -> &'static str {
 
 pub(super) fn structural_mask(size: u16) -> String {
     let suffix = if size <= 4 { "U" } else { "ULL" };
-    format!("{}{suffix}", const_in_width(u64::MAX, size))
+    format!("{:#X}{suffix}", const_in_width(u64::MAX, size)).replacen("0X", "0x", 1)
 }
 
 /// Refuse representations for which `tname` would silently select another width.

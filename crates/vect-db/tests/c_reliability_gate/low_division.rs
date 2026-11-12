@@ -259,7 +259,7 @@ fn only_available_dominating_zero_high_and_scalar_divisor_can_be_projected() {
             }
             if matches!(case, Case::EffectfulHigh) {
                 assert!(
-                    c.text.contains(&DATA.to_string()),
+                    c.text.contains(&format!("{DATA:#x}")),
                     "effectful upper load disappeared:\n{}",
                     c.text
                 );

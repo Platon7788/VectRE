@@ -14,7 +14,7 @@ pub(super) fn emit_switch(
     let line = p.line;
     let col_start = p.col;
     p.write("switch (");
-    emit_expr(p, high, val);
+    emit_top(p, high, val);
     p.write(")");
     p.push_span(line, col_start, Vec::new(), Some(val));
     p.write(" {\n");

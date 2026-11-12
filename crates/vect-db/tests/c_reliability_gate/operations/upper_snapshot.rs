@@ -222,7 +222,7 @@ fn x86_snapshot_upper_word_matches_independent_arithmetic_and_loads_once() {
         let c = source(case);
         assert!(c.diagnostics.is_empty(), "{case:?}: {c:?}");
         let text = if matches!(case, Case::SavedLoad) {
-            let load = format!("*(uint32_t *)({DATA})");
+            let load = format!("*(uint32_t *){DATA:#x}");
             assert_eq!(c.text.matches(&load).count(), 2, "{}", c.text);
             // Replace only the rvalue load; the other occurrence is the Store
             // destination. An observable counter catches accidental replay.

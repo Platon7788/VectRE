@@ -137,6 +137,9 @@ fn simplify_with(
     // Символ `Other` → опкод: обратный путь не разбирает строку (DEC-20),
     // незнакомый символ — не паника, а отказ переписать этот корень.
     let mut ops: FxHashMap<Symbol, OpCode> = FxHashMap::default();
+    for &code in RULE_OPS {
+        ops.insert(op_symbol(code), code);
+    }
     let wall = meter.budget().wall.unwrap_or(Duration::MAX);
     let limit = meter.budget().egraph_nodes as usize;
     let mut runner = Runner::<HighLang, ()>::default()
@@ -203,8 +206,45 @@ fn rules() -> Vec<Rewrite<HighLang, ()>> {
             if is_one("?one")),
         rewrite!("mba-and-comm"; "(+ ?w (^ ?wx ?x ?y) (<< ?ws (& ?wa ?y ?x) ?one))" => "(+ ?w ?x ?y)"
             if is_one("?one")),
+        // `test eax, eax` → `(eax & eax) == 0`: идемпотентность `&` и `|`.
+        rewrite!("and-self"; "(& ?w ?x ?x)" => "?x"),
+        rewrite!("or-self"; "(IntOr ?w ?x ?x)" => "?x"),
+        // Отрицание сравнения — обратное сравнение (`!(a == b)` → `a != b`,
+        // `!(a < b)` → `b <= a`: для целых без NaN это тождества).
+        rewrite!("not-eq"; "(BoolNot ?w (IntEqual ?wc ?a ?b))" => "(IntNotEqual ?wc ?a ?b)"),
+        rewrite!("not-ne"; "(BoolNot ?w (IntNotEqual ?wc ?a ?b))" => "(IntEqual ?wc ?a ?b)"),
+        rewrite!("not-lt"; "(BoolNot ?w (IntLess ?wc ?a ?b))" => "(IntLessEqual ?wc ?b ?a)"),
+        rewrite!("not-le"; "(BoolNot ?w (IntLessEqual ?wc ?a ?b))" => "(IntLess ?wc ?b ?a)"),
+        rewrite!("not-slt"; "(BoolNot ?w (sls ?wc ?a ?b))" => "(IntSLessEqual ?wc ?b ?a)"),
+        rewrite!("not-sle"; "(BoolNot ?w (IntSLessEqual ?wc ?a ?b))" => "(sls ?wc ?b ?a)"),
+        // Сравнение булева результата сравнения с нулём (`setcc` + `test`):
+        // `(c != 0)` — это `c`, `(c == 0)` — его отрицание.
+        rewrite!("ne0-eq"; "(IntNotEqual ?w (IntEqual ?wc ?a ?b) ?z)" => "(IntEqual ?wc ?a ?b)" if is_zero("?z")),
+        rewrite!("ne0-ne"; "(IntNotEqual ?w (IntNotEqual ?wc ?a ?b) ?z)" => "(IntNotEqual ?wc ?a ?b)" if is_zero("?z")),
+        rewrite!("ne0-lt"; "(IntNotEqual ?w (IntLess ?wc ?a ?b) ?z)" => "(IntLess ?wc ?a ?b)" if is_zero("?z")),
+        rewrite!("ne0-le"; "(IntNotEqual ?w (IntLessEqual ?wc ?a ?b) ?z)" => "(IntLessEqual ?wc ?a ?b)" if is_zero("?z")),
+        rewrite!("ne0-slt"; "(IntNotEqual ?w (sls ?wc ?a ?b) ?z)" => "(sls ?wc ?a ?b)" if is_zero("?z")),
+        rewrite!("ne0-sle"; "(IntNotEqual ?w (IntSLessEqual ?wc ?a ?b) ?z)" => "(IntSLessEqual ?wc ?a ?b)" if is_zero("?z")),
+        rewrite!("eq0-eq"; "(IntEqual ?w (IntEqual ?wc ?a ?b) ?z)" => "(IntNotEqual ?wc ?a ?b)" if is_zero("?z")),
+        rewrite!("eq0-ne"; "(IntEqual ?w (IntNotEqual ?wc ?a ?b) ?z)" => "(IntEqual ?wc ?a ?b)" if is_zero("?z")),
+        rewrite!("eq0-lt"; "(IntEqual ?w (IntLess ?wc ?a ?b) ?z)" => "(IntLessEqual ?wc ?b ?a)" if is_zero("?z")),
+        rewrite!("eq0-le"; "(IntEqual ?w (IntLessEqual ?wc ?a ?b) ?z)" => "(IntLess ?wc ?b ?a)" if is_zero("?z")),
+        rewrite!("eq0-slt"; "(IntEqual ?w (sls ?wc ?a ?b) ?z)" => "(IntSLessEqual ?wc ?b ?a)" if is_zero("?z")),
+        rewrite!("eq0-sle"; "(IntEqual ?w (IntSLessEqual ?wc ?a ?b) ?z)" => "(sls ?wc ?b ?a)" if is_zero("?z")),
     ]
 }
+
+/// Опкоды, которые правила [`rules`] пишут, а вход может не содержать:
+/// обратный путь (`op_parts`) знает символ, только если он есть в `ops`.
+const RULE_OPS: &[OpCode] = &[
+    OpCode::IntOr,
+    OpCode::BoolNot,
+    OpCode::IntEqual,
+    OpCode::IntNotEqual,
+    OpCode::IntLess,
+    OpCode::IntLessEqual,
+    OpCode::IntSLessEqual,
+];
 
 fn wrong_add0_rules() -> Vec<Rewrite<HighLang, ()>> {
     vec![rewrite!("wrong-add-0"; "(+ ?w ?x ?c)" => "?c" if is_zero("?c"))]

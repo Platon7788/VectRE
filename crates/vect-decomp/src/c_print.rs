@@ -34,6 +34,9 @@ use crate::signature::{Signature, ValueKind};
 use crate::structure::{Region, RegionId, Structured, SwitchArm};
 
 mod control;
+mod ctype;
+mod data_names;
+use ctype::{CTy, Shape, UNKNOWN};
 mod dead;
 mod defined;
 mod environment;
@@ -188,6 +191,39 @@ pub fn emit_c_capped(
     imports: Option<&BTreeMap<u64, String>>,
     max_bytes: usize,
 ) -> Decompiled {
+    emit_c_impl(high, st, sig, addr, bits, types, names, imports, None, max_bytes)
+}
+
+/// [`emit_c_named`] и имена данных образа ([`crate::DataSym`]): строки и
+/// ячейки печатаются именами, объявленными макросами над их адресами.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_c_full(
+    high: &HighFunc,
+    st: &Structured,
+    sig: &Signature,
+    addr: u64,
+    bits: u32,
+    types: Option<&TypeStore>,
+    names: Option<&dyn crate::NameLookup>,
+    imports: Option<&BTreeMap<u64, String>>,
+    data: Option<&crate::DataNames>,
+) -> Decompiled {
+    emit_c_impl(high, st, sig, addr, bits, types, names, imports, data, MAX_C_BYTES)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_c_impl(
+    high: &HighFunc,
+    st: &Structured,
+    sig: &Signature,
+    addr: u64,
+    bits: u32,
+    types: Option<&TypeStore>,
+    names: Option<&dyn crate::NameLookup>,
+    imports: Option<&BTreeMap<u64, String>>,
+    data: Option<&crate::DataNames>,
+    max_bytes: usize,
+) -> Decompiled {
     let abi = Abi::for_bits(bits);
     let orig = high;
     // Preserve register provenance: out_of_ssa turns materialized GPR values
@@ -221,6 +257,10 @@ pub fn emit_c_capped(
     p.write(crate::c_preamble::preamble(high, bits));
     if sig.ret.is_some_and(|r| r.kind == ValueKind::Float) {
         p.write("#include <string.h>\n");
+    }
+    if let Some(data) = data.filter(|d| !d.is_empty()) {
+        p.data = Some(data);
+        data_names::declare(&mut p, high);
     }
     let Some(root) = st.root else {
         p.write("/* empty */\n");
@@ -389,9 +429,11 @@ fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, 
             p.indent(indent);
             let line = p.line;
             let col_start = p.col;
-            p.write(if invert { "if (!(" } else { "if (" });
-            emit_expr(p, high, cond);
-            p.write(if invert { "))" } else { ")" });
+            p.write(if invert { "if (!" } else { "if " });
+            emit_paren(p, high, cond);
+            if invert {
+                p.write(")");
+            }
             p.push_span(line, col_start, Vec::new(), Some(cond));
             p.write(" {\n");
             emit_region(p, high, st, then, indent + 1);
@@ -407,9 +449,8 @@ fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, 
             p.indent(indent);
             let line = p.line;
             let col_start = p.col;
-            p.write("while (");
-            emit_expr(p, high, cond);
-            p.write(")");
+            p.write("while ");
+            emit_loop_cond(p, high, cond);
             p.push_span(line, col_start, Vec::new(), Some(cond));
             p.write(" {\n");
             emit_region(p, high, st, body, indent + 1);
@@ -423,9 +464,8 @@ fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, 
             p.indent(indent);
             let line = p.line;
             let col_start = p.col;
-            p.write("} while (");
-            emit_expr(p, high, cond);
-            p.write(")");
+            p.write("} while ");
+            emit_loop_cond(p, high, cond);
             p.push_span(line, col_start, Vec::new(), Some(cond));
             p.write(";\n");
         }
@@ -591,16 +631,15 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                 if !try_emit_typed_mem(p, high, *addr, *size, false) {
                     if let Some(offset) = frame_slot(high, *addr, *class, &p.abi) {
                         p.write(&slot_c_name(offset));
-                    } else {
+                    } else if !data_names::emit_cell(p, high, *addr, *size) {
                         p.write("*(");
                         p.write(tname(&p.abi, false, *size));
-                        p.write(" *)(");
-                        emit_expr(p, high, *addr);
-                        p.write(")");
+                        p.write(" *)");
+                        emit_wrapped(p, high, *addr);
                     }
                 }
                 p.write(" = ");
-                emit_expr(p, high, *val);
+                emit_top(p, high, *val);
                 p.write(";");
                 p.push_span(line, col_start, vec![*addr_insn], Some(*val));
                 p.write("\n");
@@ -636,7 +675,7 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                     if i > 0 {
                         p.write(", ");
                     }
-                    emit_expr(p, high, *a);
+                    emit_top(p, high, *a);
                     // Адрес локала уходит в вызов: что вызываемый в него
                     // пишет, сводки не доказывают (CS-0) — чтение слота после
                     // вызова без записи в C названо проверкой определённости.
@@ -713,7 +752,7 @@ fn emit_assign(p: &mut Printer, high: &HighFunc, dst: VarId, src: ExprId, addr: 
     let col_start = p.col;
     p.write(&var_c_name(var));
     p.write(" = ");
-    emit_expr(p, high, src);
+    emit_top(p, high, src);
     p.write(";");
     p.push_span(line, col_start, vec![addr], Some(src));
     p.write("\n");
@@ -781,6 +820,29 @@ fn opaque_name(addr: u64) -> String {
     format!("__opaque_{addr:#X}")
 }
 
+/// Условие цикла в скобках: ненулевая константа — `(1)`. Бесконечный
+/// цикл дерево строит на первой ненулевой константе арены
+/// (`structure_build::ktrue`), и без этого C читал бы `while (5)` или
+/// `while (4379368)`.
+fn emit_loop_cond(p: &mut Printer, high: &HighFunc, cond: ExprId) {
+    match high.expr(cond) {
+        ExprKind::Const { value, size } if const_in_width(*value, *size) != 0 => p.write("(1)"),
+        _ => emit_paren(p, high, cond),
+    }
+}
+
+/// Выражение ровно в одних скобках (условие `if`/`while`): двуместная
+/// операция без приведения уже напечатана в скобках — `if (a == b)`, а не
+/// `if ((a == b))`.
+fn emit_paren(p: &mut Printer, high: &HighFunc, cond: ExprId) {
+    let m = p.mark();
+    emit_expr(p, high, cond);
+    if p.last_out.1 != Shape::Paren {
+        p.insert_at(m, "(");
+        p.write(")");
+    }
+}
+
 fn var_c_name(v: &Var) -> String {
     match v.origin {
         VarOrigin::Param { index } => format!("a{index}"),
@@ -825,6 +887,8 @@ struct Printer<'a> {
     names: Option<&'a dyn crate::NameLookup>,
     /// Ячейка IAT → имя импорта ([`emit_c_named`]); `None` — не печатать.
     imports: Option<&'a BTreeMap<u64, String>>,
+    /// Имена данных образа ([`emit_c_full`], [`data_names`]).
+    data: Option<&'a crate::DataNames>,
     /// Не-φ переменная с ровно одним `Assign` → его источник (только при
     /// `imports`).
     single_defs: HashMap<VarId, ExprId>,
@@ -834,6 +898,17 @@ struct Printer<'a> {
     /// уровня — пределы [`MAX_PRINT_DEPTH`] / [`MAX_PRINT_NODES`].
     expr_depth: u32,
     expr_nodes: u32,
+    /// Тип и форма текста последнего [`emit_expr`] ([`ctype`]) и уровень,
+    /// который их записал.
+    last_out: (CTy, Shape),
+    last_depth: u32,
+    /// Имя C переменной → её объявленный тип ([`Printer::var_ty`]), лениво.
+    var_tys: Option<HashMap<String, Option<CTy>>>,
+    /// Следующий [`emit_expr`] — значение оператора целиком
+    /// ([`emit_top`]): двуместной операции на этом уровне скобки не нужны.
+    bare_next: bool,
+    /// То же для текущего уровня (двуместная операция читает его первой).
+    top_bare: bool,
     diagnostics: Vec<Diagnostic>,
     /// Адрес функции — для диагностик печати.
     func_addr: u64,

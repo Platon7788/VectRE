@@ -19,6 +19,7 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
+pub use by_ref::string_at_reference;
 pub use plausible::MIN_LEN;
 
 use crate::{Db, ImageInput};

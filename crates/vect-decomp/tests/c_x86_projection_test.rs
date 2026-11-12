@@ -39,13 +39,10 @@ fn al_and_ah_updates_preserve_the_other_eax_bytes() {
     let st = build_structure(&high.value, Some(&ssa), None, budget());
     let c = emit_c(&high.value, &st.value, &sig, ssa.entry_addr, 32, None);
     assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
-    // Both byte updates remain, along with extraction of the preserved bytes.
-    assert!(
-        (c.text.contains("170") && c.text.contains("85")) || c.text.contains("21930"),
-        "{}",
-        c.text,
-    );
-    assert!(c.text.contains(">> 8") || c.text.contains(">> 16"), "{}", c.text);
+    // Both byte updates remain as merges that keep the other eax bytes:
+    // al — everything but byte 0, ah — everything but byte 1.
+    assert!(c.text.contains("& 0xFFFFFF00U) | 0xAAU"), "al update: {}", c.text);
+    assert!(c.text.contains("& 0xFFFF00FFU) | 0x5500U"), "ah update: {}", c.text);
     assert!(c.text.contains("a0"), "{}", c.text);
     if let Some(dir) = std::env::var_os("VECTRE_C_QUALITY_ARTIFACTS") {
         let dir = std::path::PathBuf::from(dir);
@@ -142,7 +139,7 @@ fn gp_projection_cannot_discard_an_effectful_high_piece() {
         })
     });
     assert!(c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal), "{c:?}");
-    assert!(c.text.contains("1192960"), "{}", c.text);
+    assert!(c.text.contains("0x123400"), "{}", c.text);
     assert!(c.text.contains("*(uint32_t *)"), "{}", c.text);
 }
 
@@ -158,7 +155,7 @@ fn gp_projection_does_not_claim_a_real_wide_division_is_supported() {
         })
     });
     assert!(c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal), "{c:?}");
-    assert!(c.text.contains("4294967303"), "{}", c.text);
+    assert!(c.text.contains("0x100000007"), "{}", c.text);
     assert!(c.text.contains(" / "), "{}", c.text);
 }
 
@@ -281,10 +278,10 @@ fn narrow_stores_project_structural_values_but_retain_effectful_high_operands() 
             c.diagnostics,
             c.text
         );
-        assert_eq!(c.text.matches("1192960").count(), 1, "low load evaluated once:\n{}", c.text);
-        assert!(c.text.contains("1193216"), "store address preserved:\n{}", c.text);
+        assert_eq!(c.text.matches("0x123400").count(), 1, "low load evaluated once:\n{}", c.text);
+        assert!(c.text.contains("0x123500"), "store address preserved:\n{}", c.text);
         if effectful_upper {
-            assert!(c.text.contains("1192964"), "effectful high load dropped:\n{}", c.text);
+            assert!(c.text.contains("0x123404"), "effectful high load dropped:\n{}", c.text);
         } else {
             assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
         }

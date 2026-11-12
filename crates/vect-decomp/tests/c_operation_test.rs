@@ -425,8 +425,14 @@ fn structural_seven_byte_slices_preserve_high_and_low_piece_bits() {
         let statement =
             c.text.lines().find(|line| line.trim_start().starts_with("return ")).unwrap();
         assert!(statement.contains("a0") && statement.contains("a1"), "{}", c.text);
-        assert!(statement.contains("72057594037927935ULL"), "exact seven-byte mask: {}", c.text);
-        assert!(statement.contains(if seven_is_high { "<< 8" } else { "<< 56" }), "{}", c.text);
+        if seven_is_high {
+            // `piece(subpiece(a0, 1), a1)` — запись младшего байта: a0 без
+            // младшего байта и a1 на его месте.
+            assert!(statement.contains("a0 & 0xFFFFFFFFFFFFFF00ULL"), "low-byte merge: {}", c.text);
+        } else {
+            assert!(statement.contains("0xFFFFFFFFFFFFFFULL"), "exact seven-byte mask: {}", c.text);
+            assert!(statement.contains("<< 56"), "{}", c.text);
+        }
         assert!(!statement.contains("__vect_unknown"), "{}", c.text);
     }
 }
@@ -441,7 +447,7 @@ fn subpiece_uses_unsigned_shift_and_exact_noncanonical_mask() {
     let c = emit(&high, value, &sig);
     assert!(c.diagnostics.is_empty(), "{c:?}");
     assert!(c.text.contains("((uint64_t)(a0) >> 8)"), "logical bit extraction: {}", c.text);
-    assert!(c.text.contains("& 16777215U"), "three-byte truncation: {}", c.text);
+    assert!(c.text.contains("& 0xFFFFFFU"), "three-byte truncation: {}", c.text);
 }
 
 #[test]
@@ -468,8 +474,13 @@ fn x86_partial_byte_updates_use_only_32bit_structural_carriers() {
             "32-bit register update needs no 64-bit CRT shifts: {}",
             c.text
         );
-        assert!(statement.contains("((uint32_t)(a0) >>"), "unsigned before shift: {}", c.text);
-        assert!(statement.contains("a1") && statement.contains("<<"), "{}", c.text);
+        // Запись байта `byte_offset`: a0 без него и a1 на его месте.
+        let keep = if byte_offset == 0 { "a0 & 0xFFFFFF00U" } else { "a0 & 0xFFFF00FFU" };
+        assert!(statement.contains(keep), "low-part merge: {}", c.text);
+        assert!(statement.contains("a1"), "{}", c.text);
+        if byte_offset == 1 {
+            assert!(statement.contains("<< 8"), "a1 above the kept low byte: {}", c.text);
+        }
     }
 }
 
