@@ -90,7 +90,7 @@ fn source(case: Case) -> vect_decomp::Decompiled {
 }
 
 #[test]
-fn signword_is_only_proven_for_exact_direct_sext32_to64_high32() {
+fn signword_keeps_the_32bit_form_and_prints_other_sign_extensions_as_uint64() {
     for case in [
         Case::Parameter,
         Case::Load,
@@ -104,9 +104,16 @@ fn signword_is_only_proven_for_exact_direct_sext32_to64_high32() {
     ] {
         let c = source(case);
         let positive = matches!(case, Case::Parameter | Case::Load);
+        // Only a 16-byte extension and a 3-byte copy have no C representation;
+        // an undefined snapshot is an undefined read; any other high word of a
+        // real 64-bit value prints as a `uint64_t` shift.
+        let refused = matches!(case, Case::Extension16 | Case::NestedUnsupported);
+        if matches!(case, Case::Snapshot) {
+            assert!(!c.diagnostics.is_empty(), "{case:?}: {}", c.text);
+        }
         assert_eq!(
             c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal),
-            !positive,
+            refused,
             "{case:?}: {:?}\n{}",
             c.diagnostics,
             c.text
@@ -171,6 +178,30 @@ __declspec(noinline) static uint32_t observed_load(void) {{
                     actual.1, expected_page,
                     "{case:?} {opt}: duplicated load or unintended writes"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn x86_narrow_sign_extension_high_word_matches_the_sign_bit() {
+    if find_msvc(32).is_none() {
+        vect_image::test_input::missing(format_args!("signword gate requires MSVC x86"));
+        return;
+    }
+    for (case, bits) in [(Case::Source1, 8u32), (Case::Source2, 16)] {
+        let c = source(case);
+        assert!(c.diagnostics.is_empty(), "{case:?}: {c:?}");
+        for opt in ["/Od", "/O2"] {
+            let coff = load_coff(&compile_opt(&c.text, 32, opt).unwrap()).unwrap();
+            let entry = coff.symbol(&emit_c_fn_name(ADDRESS)).unwrap();
+            for x in [0u32, 1, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x1234_5680] {
+                let negative = (x >> (bits - 1)) & 1 == 1;
+                let expected = if negative { u32::MAX } else { 0 };
+                let mut seed = states()[0].clone();
+                seed.gp[1] = u64::from(x);
+                let actual = run_coff(&coff, entry, 32, &seed).unwrap();
+                assert_eq!(actual.0 as u32, expected, "{case:?} {opt} {x:#x}\n{}", c.text);
             }
         }
     }

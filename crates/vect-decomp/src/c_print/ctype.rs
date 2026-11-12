@@ -120,10 +120,10 @@ impl Printer<'_> {
     }
 }
 
-/// Ширина типа, которым печать называет целое ширины `size`
-/// ([`tname`]: на x86 не шире указателя; ширины кроме 1/2/4/8 — 64-битные).
-pub(super) fn tw(abi: &Abi, size: u16) -> u16 {
-    norm(if abi.bits == 32 { size.min(abi.ptr) } else { size })
+/// Ширина типа, которым печать называет целое ширины `size` ([`tname`]:
+/// ширины кроме 1/2/4/8 — 64-битные).
+pub(super) fn tw(_abi: &Abi, size: u16) -> u16 {
+    norm(size)
 }
 
 /// Ширина [`int_name`] для `size`.

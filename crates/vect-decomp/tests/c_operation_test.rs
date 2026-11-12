@@ -71,12 +71,13 @@ fn representation_widths_cannot_bypass_operation_boundaries() {
     let upper = emit_bits(&high, upper, &sig, 32);
     assert!(upper.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal), "{upper:?}");
 
-    // A load has no operation node at which the old x86 width guard could run.
+    // An eight-byte load is a real 64-bit value on x86 too: `uint64_t`.
     let address = high.intern(ExprKind::Const { value: 0x2000, size: 4 });
     let load = high.intern(ExprKind::Load { addr: address, size: 8, class: AliasClass::Unknown });
     sig.params.clear();
     let load = emit_bits(&high, load, &sig, 32);
-    assert!(load.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal), "{load:?}");
+    assert!(!load.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal), "{load:?}");
+    assert!(load.text.contains("*(uint64_t *)"), "{}", load.text);
 
     // Even a small constant cannot prove a wide integer return ABI.
     sig.ret.as_mut().unwrap().size = 8;
@@ -142,16 +143,30 @@ fn discarded_wide_high_reads_do_not_require_a_c_representation() {
     let discarded = emit_c(&high, &st, &sig, ENTRY, 32, None);
     assert!(discarded.diagnostics.is_empty(), "discarded High: {discarded:?}");
     assert!(!discarded.text.contains("*("), "{}", discarded.text);
-    // The exact same representations must still refuse when the tree reads them.
+    // Read by the tree, an eight-byte load or scratch value is a real 64-bit
+    // C value on x86; an eight-byte register slot is not (it is a word).
     high.blocks.clear();
     high.entry = None;
     for value in [load, scratch_expr] {
         let emitted = emit_bits(&high, value, &sig, 32);
         assert!(
-            emitted.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal),
-            "actual wide read: {emitted:?}"
+            !emitted.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal),
+            "a real wide read: {emitted:?}"
         );
     }
+    // A GPR slot is narrowed to its word; the FS base slot is not, and it is
+    // 32-bit architecturally.
+    let register = high.intern_var(
+        "fs_base".into(),
+        TypeHint::Unknown { size: 8 },
+        VarOrigin::LiveOut { slot: vect_decomp::abi::FS_BASE.offset },
+    );
+    let register = high.intern(ExprKind::Var(register));
+    let emitted = emit_bits(&high, register, &sig, 32);
+    assert!(
+        emitted.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal),
+        "an eight-byte register slot: {emitted:?}"
+    );
 }
 
 #[test]
@@ -268,9 +283,10 @@ fn x86_low_product_projection_keeps_unproven_wide_products_partial() {
         let mut st = Structured::empty();
         st.root = Some(st.intern(Region::Return { val: Some(value) }));
         let c = emit_c(&high, &st, &sig, ENTRY, 32, None);
-        let proven = source_width == 4
-            && result_width == 4
-            && matches!(high.expr(offset), ExprKind::Const { value: 0, .. });
+        // Any word of the 64-bit product prints exactly (in `uint64_t` when
+        // no 32-bit form is proven); an eight-byte result is an EDX:EAX
+        // return, which the printer does not compose yet.
+        let proven = result_width == 4;
         assert_eq!(
             c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal),
             !proven,

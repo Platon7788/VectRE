@@ -368,6 +368,8 @@ impl Builder<'_> {
         let addr = self.ssa.blocks[bi].ops[oi].addr;
         let id = VarId(self.vars.len() as u32);
         let size = match place {
+            // x86: a GPR argument is a word, not its eight-byte lifter slot.
+            ArgPlace::Reg(r) if self.abi.bits == 32 && r.offset < 128 => r.size.min(self.abi.ptr),
             ArgPlace::Reg(r) => r.size,
             ArgPlace::Frame { size, .. } => size,
             ArgPlace::Unknown => self.abi.ptr,

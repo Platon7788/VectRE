@@ -307,9 +307,65 @@ fn byte_slice(
                 }))
             }
         }
+        // Low bytes of these results depend only on the low bytes of their
+        // operands (modular arithmetic, bitwise logic, a left shift whose
+        // count stays as is: a count of at least the narrow width yields
+        // zero in both widths). Every operand is retained, so nothing with
+        // an effect disappears; only the never-observed upper half does.
+        ExprKind::Op {
+            code:
+                code @ (OpCode::IntAdd
+                | OpCode::IntSub
+                | OpCode::IntMult
+                | OpCode::IntAnd
+                | OpCode::IntOr
+                | OpCode::IntXor),
+            args,
+            ..
+        } if offset == 0
+            && !identity
+            && args.len() == 2
+            && args.iter().all(|&a| expr_size(high, a) == width) =>
+        {
+            let left = byte_slice(high, args[0], 0, size, depth + 1, budget)?;
+            let right = byte_slice(high, args[1], 0, size, depth + 1, budget)?;
+            Some(narrow_op(high, code, [left, right], size))
+        }
+        ExprKind::Op { code: code @ (OpCode::IntNegate | OpCode::IntNot), args, .. }
+            if offset == 0 && !identity && args.len() == 1 && expr_size(high, args[0]) == width =>
+        {
+            let operand = byte_slice(high, args[0], 0, size, depth + 1, budget)?;
+            Some(narrow_op(high, code, [operand], size))
+        }
+        ExprKind::Op { code: OpCode::IntLeft, args, .. }
+            if offset == 0 && !identity && args.len() == 2 && expr_size(high, args[0]) == width =>
+        {
+            let value = byte_slice(high, args[0], 0, size, depth + 1, budget)?;
+            Some(narrow_op(high, OpCode::IntLeft, [value, args[1]], size))
+        }
+        // An extension wider than the requested slice: the slice is the same
+        // extension to the narrower width (the source fits below it).
+        ExprKind::Op { code: code @ (OpCode::IntZExt | OpCode::IntSExt), args, .. }
+            if offset == 0
+                && !identity
+                && args.len() == 1
+                && expr_size(high, args[0]) > 0
+                && expr_size(high, args[0]) < size =>
+        {
+            Some(narrow_op(high, code, [args[0]], size))
+        }
         _ if identity => Some(source),
         _ => Some(slice_expr(high, source, offset, size)),
     }
+}
+
+fn narrow_op<const N: usize>(
+    high: &mut HighFunc,
+    code: OpCode,
+    args: [ExprId; N],
+    size: u16,
+) -> ExprId {
+    high.intern(ExprKind::Op { code, args: args.into_iter().collect(), size })
 }
 
 fn slice_expr(high: &mut HighFunc, source: ExprId, offset: u16, size: u16) -> ExprId {

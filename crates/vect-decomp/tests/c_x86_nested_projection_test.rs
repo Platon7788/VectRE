@@ -76,9 +76,10 @@ fn nested_slices_in_arithmetic_preserve_structure_ids_and_effectful_high_reads()
         });
         sig.ret = Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Confirmed });
         let c = emit_c(&high, &st, &sig, 0x401000, 32, None);
-        assert_eq!(
-            c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal),
-            effectful,
+        // An effectful upper half cannot be dropped by narrowing; the whole
+        // Piece then prints as a real `uint64_t` (no refusal either way).
+        assert!(
+            !c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal),
             "{:?}\n{}",
             c.diagnostics,
             c.text

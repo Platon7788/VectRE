@@ -49,6 +49,7 @@ pub(crate) use frame_slots::{expr_is_sp_fp, is_sp_fp_id, stack_offset};
 pub(crate) use frame_use::frame_address_store;
 use frame_use::{FrameUse, stack_address};
 mod identities;
+mod lanes;
 mod liveness;
 mod memory;
 mod printer;
@@ -228,18 +229,14 @@ fn emit_c_impl(
     let orig = high;
     // Preserve register provenance: out_of_ssa turns materialized GPR values
     // into Scratch locals, which must never be narrowed based on width alone.
-    let projected = (bits == 32).then(|| {
-        let mut projected = high.clone();
+    // A vector register carrying only a narrow scalar is that scalar
+    // ([`lanes`]); on x86 a GPR is its low word ([`return_bits::project_gp32`]).
+    let mut projected = high.clone();
+    lanes::project(&mut projected, st);
+    if bits == 32 {
         return_bits::project_gp32(&mut projected, st, &abi);
-        projected
-    });
-    let mut lowered = out_of_ssa::out_of_ssa(
-        projected.as_ref().unwrap_or(orig),
-        st,
-        &abi,
-        ret_slot(sig, &abi),
-        addr,
-    );
+    }
+    let mut lowered = out_of_ssa::out_of_ssa(&projected, st, &abi, ret_slot(sig, &abi), addr);
     return_bits::project(&mut lowered.high, &lowered.returns, sig, st);
     let high = &lowered.high;
     let mut p = Printer::new(abi, types, names);
@@ -314,9 +311,14 @@ fn emit_c_impl(
 
 /// Слот возврата по сигнатуре: `rax`/`eax` для целого, `xmm0` для
 /// вещественного на x64; `void` — `None`.
+/// Слот значения возврата. x86: `eax` — слово, а не восьмибайтный слот
+/// лифтера (переменная слияния `ret` иначе объявлялась `uint64_t`).
 fn ret_slot(sig: &Signature, abi: &Abi) -> Option<Varnode> {
     let r = sig.ret?;
     match r.kind {
+        ValueKind::Int if abi.bits == 32 => {
+            Some(Varnode { size: abi.ret_int.size.min(abi.ptr), ..abi.ret_int })
+        }
         ValueKind::Int => Some(abi.ret_int),
         ValueKind::Float => abi.ret_float,
     }

@@ -8,29 +8,19 @@ use vect_db::{decompile, open};
 /// Ждёт **CS-4** (аргументы вызовов из сводок). В VM остаётся вызов проверки
 /// кадра из эпилога (RV-H H1); CS-3 сняла `return ret`, но аргумент вызова
 /// берётся из сигнатуры вызываемого, она шире его входов (x64: `rdx` без
-/// определения; x86: восьмибайтный аргумент). Не пропуск: [`expect_pending_cs`]
+/// определения; x86 прошла с регистровым аргументом-словом). Не пропуск: [`expect_pending_cs`]
 /// требует ровно эти диагностики и падает, когда функция проходит.
 const PENDING_CS_WHY: &str = "batch CS-4 (call arguments and signature from summaries): the callee's signature is wider than its inputs, the frame-check call gets an argument without a definition";
 
 /// `(bin, func, ровно эти диагностики, кроме `VmDispatcher`)`.
-const PENDING_CS: &[(&str, &str, &[&str])] = &[
-    (
-        "traps-x64-Od.exe",
-        "trap_vm",
-        &[
-            "выход из SSA: чтение неопределённого значения на каком-то пути (аргумент вызова; сигнатура вызываемого шире?): v293",
-            "печать C: чтение без определения на каком-то пути: v293 (строка 70) — регистр rdx без определения (испорчен вызовом или не писан)",
-        ],
-    ),
-    (
-        "traps-x86-Od.exe",
-        "trap_vm",
-        &[
-            "C emission: x86 wide intermediate representation is not modelled completely",
-            "C emission: unresolved SubPiece (4 bytes); explicit provider boundary, not a recovered value",
-        ],
-    ),
-];
+const PENDING_CS: &[(&str, &str, &[&str])] = &[(
+    "traps-x64-Od.exe",
+    "trap_vm",
+    &[
+        "выход из SSA: чтение неопределённого значения на каком-то пути (аргумент вызова; сигнатура вызываемого шире?): v293",
+        "печать C: чтение без определения на каком-то пути: v293 (строка 70) — регистр rdx без определения (испорчен вызовом или не писан)",
+    ],
+)];
 
 /// Отмечена ли функция как ждущая CS-4; отмеченная обязана не пройти ровно
 /// так, как записано, иначе — fail.

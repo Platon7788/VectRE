@@ -829,7 +829,11 @@ impl<'a> Builder<'a> {
         };
         let places = self.call_places(bi, oi, op);
         let marked: Vec<_> = places.iter().map(|p| self.intern_place(bi, oi, *p)).collect();
-        let args: Vec<ExprId> = marked.iter().map(|&(arg, _)| arg).collect();
+        let args: Vec<ExprId> = places
+            .iter()
+            .zip(&marked)
+            .map(|(&place, &(arg, _))| self.register_word(place, arg))
+            .collect();
         // Регистр аргумента жив на вызове: SSA пишет слот, даже если дерево
         // подставили в Call.args. Без Assign rdx = n-1 в ackermann не пишется.
         for (place, &(src, resolved)) in places.iter().zip(marked.iter()) {
@@ -859,6 +863,28 @@ impl<'a> Builder<'a> {
             let src = self.intern(ExprKind::Var(dst));
             self.blocks[bi].stmts.push(Stmt::Assign { dst, src, addr: op.addr });
         }
+    }
+
+    /// x86: регистровый аргумент — слово. Лифтер держит регистр в
+    /// восьмибайтном слоте, но старших байт у `ecx`/`edx` нет; аргумент из
+    /// слота целиком печатался 64-битной сборкой `Piece` из неопределённой
+    /// старшей половины.
+    fn register_word(&mut self, place: ArgPlace, arg: ExprId) -> ExprId {
+        let ArgPlace::Reg(slot) = place else { return arg };
+        if self.abi.bits != 32
+            || slot.space != Space::Register
+            || !is_gp_or_xmm(slot.offset)
+            || slot.offset >= 128
+            || slot.size <= self.abi.ptr
+        {
+            return arg;
+        }
+        let zero = self.intern(ExprKind::Const { value: 0, size: 1 });
+        self.intern(ExprKind::Op {
+            code: OpCode::SubPiece,
+            args: [arg, zero].into_iter().collect(),
+            size: self.abi.ptr,
+        })
     }
 
     fn call_ret(&mut self, op: &SsaOp, target: &CallTarget) -> Option<VarId> {

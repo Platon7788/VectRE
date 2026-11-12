@@ -116,21 +116,14 @@ pub(super) fn declare_unknown_return(
     high: &HighFunc,
     st: &Structured,
 ) {
-    if p.abi.bits == 32
-        && (sig.ret.is_some_and(|r| {
-            r.kind == ValueKind::Int
-                && r.size > p.abi.ptr
-                && r.confidence == crate::signature::Confidence::Confirmed
-        }) || sig.params.iter().any(|r| {
-            r.kind == ValueKind::Int
-                && r.size > p.abi.ptr
-                && matches!(r.loc, crate::signature::ParamLoc::Stack { .. })
-        }))
-    {
+    // An eight-byte stack parameter is ABI-exact as `uint64_t` (cdecl lays it
+    // out in the same two slots). An EDX:EAX return needs both halves at the
+    // exit; until the printer composes them, the function is refused.
+    if p.abi.bits == 32 && sig.ret.is_some_and(|r| r.kind == ValueKind::Int && r.size > p.abi.ptr) {
         p.diagnostics.push(Diagnostic {
             kind: DiagnosticKind::Refusal,
             addr: p.func_addr,
-            message: "C emission does not yet model x86 wide integer argument/return ABI; values may be truncated".into(),
+            message: "C emission does not yet compose an x86 wide integer (EDX:EAX) return; the value may be truncated".into(),
         });
     }
     if sig.ret.is_none() {

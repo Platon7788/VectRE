@@ -1,4 +1,6 @@
-//! Strict direct unsigned 32x32 high-word product versus wider arithmetic.
+//! x86 high word of a 64-bit product: the direct unsigned 32x32 form keeps its
+//! 32-bit helper, every other well-formed product prints as `uint64_t`
+//! arithmetic; both are compiled and run against independent arithmetic.
 use super::super::oracle3::{compile_opt, emit_c_fn_name, find_msvc, load_coff, run_coff};
 use vect_decomp::high::{ExprKind, TypeHint, VarOrigin};
 use vect_decomp::{
@@ -81,7 +83,7 @@ fn source(case: Case) -> vect_decomp::Decompiled {
 }
 
 #[test]
-fn high_product_only_accepts_direct_unsigned_32bit_factors_and_exact_high_word() {
+fn high_product_prints_every_well_formed_word_and_keeps_the_unsigned_helper() {
     for case in [
         Case::Unsigned32,
         Case::Signed32,
@@ -92,13 +94,24 @@ fn high_product_only_accepts_direct_unsigned_32bit_factors_and_exact_high_word()
     ] {
         let c = source(case);
         let positive = matches!(case, Case::Unsigned32);
+        // A real 64-bit product prints on x86 (`uint64_t`); a word at byte 5
+        // runs past the eight-byte product (a malformed slice, refused); an
+        // undefined snapshot stays incomplete (an undefined read).
+        let refused = matches!(case, Case::Offset5);
         assert_eq!(
             c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal),
-            !positive,
+            refused,
             "{case:?}: {:?}\n{}",
             c.diagnostics,
             c.text
         );
+        if matches!(case, Case::UnresolvedSnapshot) {
+            assert!(!c.diagnostics.is_empty(), "{case:?}: {}", c.text);
+            continue;
+        }
+        if refused {
+            continue;
+        }
         // The preamble also defines umulh; inspect the final function return.
         let returned =
             c.text.lines().rev().find(|line| line.trim_start().starts_with("return ")).unwrap();
@@ -109,7 +122,33 @@ fn high_product_only_accepts_direct_unsigned_32bit_factors_and_exact_high_word()
             assert_eq!(returned.matches("a1").count(), 1);
             assert!(!c.text.contains("__vect_unknown_"), "{}", c.text);
         } else {
-            assert!(returned.contains("__vect_unknown_"), "{}", c.text);
+            assert!(!c.text.contains("__vect_unknown_"), "{}", c.text);
+        }
+    }
+}
+
+#[test]
+fn x86_signed_high_product_matches_independent_i64_multiplication() {
+    if find_msvc(32).is_none() {
+        vect_image::test_input::missing(format_args!("upper product gate requires MSVC x86"));
+        return;
+    }
+    let c = source(Case::Signed32);
+    assert!(c.diagnostics.is_empty(), "{c:?}");
+    for opt in ["/Od", "/O2"] {
+        let coff = load_coff(&compile_opt(&c.text, 32, opt).unwrap()).unwrap();
+        let entry = coff.symbol(&emit_c_fn_name(ADDRESS)).unwrap();
+        for x in [0u32, 1, 0xFFFF, i32::MAX as u32, 0x80000000, u32::MAX] {
+            for y in [0u32, 1, 7, 0x10001, 0x80000000, u32::MAX] {
+                let product = i64::from(x as i32) * i64::from(y as i32);
+                let expected = (product >> 32) as u32;
+                let mut seed = states()[0].clone();
+                seed.gp[1] = u64::from(x);
+                seed.gp[2] = u64::from(y);
+                let actual = run_coff(&coff, entry, 32, &seed).unwrap();
+                assert_eq!(actual.0 as u32, expected, "{opt} ({x:#x},{y:#x})\n{}", c.text);
+                assert_eq!(actual.1, seed.page, "{opt}: unintended DATA writes");
+            }
         }
     }
 }

@@ -42,6 +42,9 @@ pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
     if matches!(high.expr(id), ExprKind::Var(_) | ExprKind::Load { .. }) {
         semantic::representation_width(p, expr_size(high, id));
     }
+    if let ExprKind::Var(v) = high.expr(id) {
+        semantic::register_slot_width(p, high, *v);
+    }
     // Адрес стека, смещение которого доказал кадр, — адрес слота (CS-0).
     if let Some(k) = stack_address(high, id, &p.abi) {
         p.write("(");
@@ -120,12 +123,20 @@ pub(super) fn emit_wrapped(p: &mut Printer, high: &HighFunc, id: ExprId) {
 }
 
 pub(super) fn emit_op(p: &mut Printer, high: &HighFunc, code: OpCode, args: &[ExprId], size: u16) {
-    if matches!(code, OpCode::Piece | OpCode::SubPiece) && (1..=8).contains(&size) {
-        if p.abi.bits == 32 && size > p.abi.ptr {
-            semantic::representation_width(p, size);
-        }
-    } else {
+    if !(matches!(code, OpCode::Piece | OpCode::SubPiece) && (1..=8).contains(&size)) {
         semantic::representation_width(p, size);
+    }
+    // x86 DIV/IDIV divide EDX:EAX and trap (#DE) when the quotient does not
+    // fit a word; a 64-bit C division would silently truncate instead. Only
+    // the proven word-sized forms ([`return_bits`] low division) print.
+    if p.abi.bits == 32
+        && size > p.abi.ptr
+        && matches!(code, OpCode::IntDiv | OpCode::IntSDiv | OpCode::IntRem | OpCode::IntSRem)
+    {
+        semantic::refuse(
+            p,
+            "C emission: an x86 64-bit division (DIV/IDIV traps on quotient overflow) is not modelled",
+        );
     }
     if semantic::needs_boundary(high, code, args, size) {
         semantic::emit_unknown(p, high, code, args, size);
@@ -217,10 +228,11 @@ pub(super) fn emit_subpiece(p: &mut Printer, high: &HighFunc, args: &[ExprId], s
     if shift == 0 && return_bits::emit_low_product_gp32(p, high, args, size) {
         return;
     }
-    if p.abi.bits == 32 && shift >= 32 {
-        if !return_bits::emit_upper_word_gp32(p, high, args, size) {
-            semantic::emit_unknown(p, high, OpCode::SubPiece, args, size);
-        }
+    // x86: the high word of a proven product / sign extension has a 32-bit
+    // form; any other high word of a real 64-bit value is a 64-bit shift
+    // (the source is at least `shift + size` wide, or `needs_boundary` would
+    // have stopped it before).
+    if p.abi.bits == 32 && shift >= 32 && return_bits::emit_upper_word_gp32(p, high, args, size) {
         return;
     }
     if shift == 0
@@ -831,8 +843,12 @@ pub(super) fn c_type(hint: TypeHint, abi: &Abi) -> String {
     }
 }
 
-pub(super) fn tname(abi: &Abi, signed: bool, size: u16) -> &'static str {
-    int_name(signed, if abi.bits == 32 { size.min(abi.ptr) } else { size })
+/// C type of an integer of `size` bytes. On x86 too an eight-byte value is
+/// `uint64_t`: the lifter's eight-byte GPR slots are narrowed to their word
+/// before printing ([`return_bits::project_gp32`]), so what stays eight bytes
+/// wide is a real 64-bit value (EDX:EAX product, `lua_Integer`, a qword).
+pub(super) fn tname(_abi: &Abi, signed: bool, size: u16) -> &'static str {
+    int_name(signed, size)
 }
 
 pub(super) fn int_name(signed: bool, size: u16) -> &'static str {

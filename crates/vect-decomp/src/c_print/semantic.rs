@@ -146,9 +146,7 @@ pub(super) fn structural_mask(size: u16) -> String {
 
 /// Refuse representations for which `tname` would silently select another width.
 pub(super) fn representation_width(p: &mut Printer, size: u16) {
-    let message = if p.abi.bits == 32 && size > p.abi.ptr {
-        "C emission: x86 wide intermediate representation is not modelled completely".into()
-    } else if !matches!(size, 1 | 2 | 4 | 8) {
+    let message = if !matches!(size, 1 | 2 | 4 | 8) {
         format!("C emission: integer representation width {size} is not modelled")
     } else {
         return;
@@ -159,9 +157,67 @@ pub(super) fn representation_width(p: &mut Printer, size: u16) {
     }
 }
 
+/// A refusal of the whole function, once per message.
+pub(super) fn refuse(p: &mut Printer, message: &str) {
+    let diagnostic =
+        Diagnostic { kind: DiagnosticKind::Refusal, addr: p.func_addr, message: message.into() };
+    if !p.diagnostics.contains(&diagnostic) {
+        p.diagnostics.push(diagnostic);
+    }
+}
+
+/// x86: a register variable still wider than a word is the lifter's
+/// eight-byte slot, not a value (a GPR is narrowed to its word before
+/// printing; FS/GS bases and other slots below the vector file are 32-bit
+/// architecturally). Its upper half does not exist — refuse rather than print
+/// a `uint64_t`. Vector registers (`xmm`, from slot 256) do carry eight-byte
+/// lanes.
+pub(super) fn register_slot_width(p: &mut Printer, high: &HighFunc, v: VarId) {
+    if p.abi.bits != 32 {
+        return;
+    }
+    let Some(var) = high.vars.get(v.index()) else { return };
+    let slot = match var.origin {
+        VarOrigin::LiveOut { slot } => slot,
+        _ => return,
+    };
+    let size = match var.hint {
+        TypeHint::Unsigned { size }
+        | TypeHint::Signed { size }
+        | TypeHint::Pointer { size }
+        | TypeHint::Unknown { size } => size,
+    };
+    if slot >= 256 || size <= p.abi.ptr {
+        return;
+    }
+    let diagnostic = Diagnostic {
+        kind: DiagnosticKind::Refusal,
+        addr: p.func_addr,
+        message: "C emission: an x86 register slot is wider than its register".into(),
+    };
+    if !p.diagnostics.contains(&diagnostic) {
+        p.diagnostics.push(diagnostic);
+    }
+}
+
 pub(super) fn declare(p: &mut Printer, high: &HighFunc, st: &Structured, sig: &Signature) {
     for param in sig.params.iter().filter(|param| param.kind == ValueKind::Int) {
         representation_width(p, param.size);
+        // x86: a register holds a word; an eight-byte register parameter is
+        // the lifter's slot width, not an ABI contract.
+        if p.abi.bits == 32
+            && param.size > p.abi.ptr
+            && matches!(param.loc, crate::signature::ParamLoc::Reg(_))
+        {
+            let diagnostic = Diagnostic {
+                kind: DiagnosticKind::Refusal,
+                addr: p.func_addr,
+                message: "C emission: an x86 register parameter is wider than its register".into(),
+            };
+            if !p.diagnostics.contains(&diagnostic) {
+                p.diagnostics.push(diagnostic);
+            }
+        }
     }
     if let Some(ret) = sig.ret.filter(|ret| ret.kind == ValueKind::Int) {
         representation_width(p, ret.size);
@@ -231,11 +287,7 @@ pub(super) fn declare(p: &mut Printer, high: &HighFunc, st: &Structured, sig: &S
         {
             declare_helper(p, code, expr_size(high, first), &format!("{name}_{:X}", p.func_addr));
         }
-        let x86_upper = p.abi.bits == 32
-            && code == OpCode::SubPiece
-            && args.get(1).and_then(|&a| as_const(high, a)).is_some_and(|n| n >= 4)
-            && return_bits::upper_word(high, &args, size).is_none();
-        if !needs_boundary(high, code, &args, size) && !x86_upper {
+        if !needs_boundary(high, code, &args, size) {
             continue;
         }
         // Also declare malformed/too-wide supported operations' boundaries.

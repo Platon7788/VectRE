@@ -7,6 +7,7 @@
 
 #![allow(dead_code)]
 
+mod crt32;
 pub mod physical;
 mod runtime;
 pub mod witness;
@@ -498,6 +499,13 @@ pub fn load_coff(obj: &[u8]) -> Result<CoffImage, String> {
         va: STUBS,
         bytes: provider_stubs(bits),
     });
+    if bits == 32 {
+        sections.push(MappedSection {
+            name: ".vect_crt".into(),
+            va: crt32::CRT32,
+            bytes: crt32::bytes(),
+        });
+    }
     Ok(CoffImage { sections, symbols })
 }
 
@@ -558,6 +566,8 @@ fn reloc_symbol_va(
                         Ok(CODE)
                     } else if let Some(slot) = provider_slot(name) {
                         Ok(STUBS + 16 * slot as u64)
+                    } else if let Some(va) = crt32::helper(name) {
+                        Ok(va)
                     } else {
                         Err(format!("неразрешённый символ {name}"))
                     }

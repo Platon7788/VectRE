@@ -398,18 +398,59 @@ fn high_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64, hi: Varnode) -> H
     HighHalf::Unused
 }
 
-/// Читает ли операция **архитектурные** байты значения (сама или через φ,
-/// чей результат так читают). x86-регистр живёт в восьмибайтном слоте, и
-/// новая запись `edx` собирается `Piece(SubPiece(старый, 4), новое)` —
-/// чтение старших байт, которых у регистра нет; это не чтение значения.
+/// Потребители значения: (операция, слот её выхода); φ — `None`.
+type Consumers = SmallVec<[Option<(OpCode, Location)>; 2]>;
+
+/// Читает ли операция **значение** (сама или через φ, чей результат
+/// читают), а не пересобирает слот того же регистра. x86-регистр живёт в
+/// восьмибайтном слоте: новая запись `edx` — `Piece(SubPiece(старый, 4),
+/// новое)`, запись `dl` — `Piece(SubPiece(старый, 1), новое)`. Это
+/// сохранение прежних байт, а не чтение: компилятор пишет `dl`, не глядя на
+/// остальное. Чтением не считаются `SubPiece` старших байт (`≥ ptr`, их у
+/// регистра нет) и `SubPiece`, чей результат идёт только в `Piece` того же
+/// слота.
 pub(super) fn low_bytes_read(ssa: &SsaFunc, ptr: u16) -> Vec<bool> {
-    let mut read = vec![false; ssa.values.len()];
+    let n = ssa.values.len();
+    let mut consumers: Vec<Consumers> = vec![SmallVec::new(); n];
+    for block in &ssa.blocks {
+        for phi in &block.phis {
+            for &(_, arg) in &phi.args {
+                if let Some(c) = consumers.get_mut(arg.index()) {
+                    c.push(None);
+                }
+            }
+        }
+        for op in &block.ops {
+            let out = op.output.map(|o| ssa.values[o.index()].location);
+            for input in &op.inputs {
+                if let Operand::Value(id) = *input
+                    && let Some(c) = consumers.get_mut(id.index())
+                {
+                    c.push(Some((op.code, out.unwrap_or(Location::Scratch))));
+                }
+            }
+        }
+    }
+    let preserves = |op: &SsaOp| -> bool {
+        if op.code != OpCode::SubPiece {
+            return false;
+        }
+        let Some(Operand::Value(src)) = op.inputs.first() else { return false };
+        let Some(Operand::Const { value, .. }) = op.inputs.get(1) else { return false };
+        if *value >= u64::from(ptr) {
+            return true;
+        }
+        let slot = ssa.values[src.index()].location;
+        let Some(out) = op.output else { return false };
+        let uses = &consumers[out.index()];
+        !uses.is_empty()
+            && uses.iter().all(|u| matches!(u, Some((OpCode::Piece, loc)) if *loc == slot))
+    };
+    let mut read = vec![false; n];
     let mut work: Vec<ValueId> = Vec::new();
     for block in &ssa.blocks {
         for op in &block.ops {
-            let upper_only = op.code == OpCode::SubPiece
-                && matches!(op.inputs.get(1), Some(Operand::Const { value, .. }) if *value >= u64::from(ptr));
-            if upper_only {
+            if preserves(op) {
                 continue;
             }
             for input in &op.inputs {

@@ -267,7 +267,7 @@ fn x86_low_extended_product_matches_wrapping_u32_at_both_optimizations() {
         st.root = Some(st.intern(Region::Return { val: Some(value) }));
         let c = emit_c(&high, &st, &sig, address, 32, None);
         assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
-        assert!(c.text.contains("(uint32_t)(a0) * (uint32_t)(a1)"), "{}", c.text);
+        assert!(c.text.contains("(uint32_t)a0 * (uint32_t)a1"), "{}", c.text);
         source.push_str(&c.text);
         source.push('\n');
         functions.push(address);

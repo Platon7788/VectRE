@@ -246,8 +246,11 @@ fn an_x86_wide_integer_signature_is_an_explicit_partial_boundary() {
         size: 8,
         confidence: Confidence::Confirmed,
     });
+    // An eight-byte stack parameter is ABI-exact as `uint64_t`: cdecl lays it
+    // out in the same two stack slots.
     let c = emit_c(&high, &st, &sig, 0x401000, 32, None);
-    assert!(c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal));
+    assert!(!c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal), "{c:?}");
+    assert!(c.text.contains("uint64_t a0"), "{}", c.text);
 }
 
 #[test]

@@ -121,9 +121,11 @@ plain!(StackPurge, 3, "stack_purge", "purge", 4, Now, false, vect_analysis::Stac
 // x86-wide: Local 8, Calls 5, Sig 6 — точка вызова несёт, что вызывающий
 // делает с `edx` (`HighHalf`); ширина возврата x86 — по чтению `edx`
 // вызывающими и по тому, вычислен ли свой `edx` ради выхода.
-plain!(Local, 5, "local_facts", "local", 8, Now, false, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 5, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 6, Later, false, Partial<Signature>);
+// x86-wide-2: Local 9, Calls 6, Sig 7 — пересборка слота регистра
+// (`mov dl, x`) не чтение `edx`; регистровый аргумент вызова x86 — слово.
+plain!(Local, 5, "local_facts", "local", 9, Now, false, LocalFacts);
+plain!(Calls, 6, "call_facts", "calls", 6, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 7, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -213,8 +215,11 @@ impl Product for Decompile {
     /// имена данных образа (`aFoo`, `dword_X`) макросами. 6 — слот стекового
     /// параметра, который C только читает, печатается `aN`; x86-возврат не
     /// раздувается `edx`, испорченным вызовом. 7 — ширина x86-возврата по
-    /// чтению `edx` вызывающими (`HighHalf`).
-    const VERSION: u32 = 7;
+    /// чтению `edx` вызывающими (`HighHalf`). 8 — на x86 настоящие 64-битные
+    /// значения печатаются `uint64_t` (стековый параметр, qword, `Piece`),
+    /// регистр — слово; младшее слово модульной арифметики считается в 32
+    /// битах; `xmm` с одним узким скаляром — этот скаляр.
+    const VERSION: u32 = 8;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

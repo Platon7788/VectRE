@@ -56,7 +56,8 @@ fn only_proven_gp_parameter_storage_is_normalized_to_x86_width() {
     for (loc, abi_size, partial) in [
         (ParamLoc::Reg(Varnode::reg(8, 8)), 4, false),
         (ParamLoc::Reg(Varnode::reg(8, 8)), 8, true),
-        (ParamLoc::Stack { offset: 4 }, 8, true),
+        // An eight-byte stack parameter is ABI-exact as `uint64_t`.
+        (ParamLoc::Stack { offset: 4 }, 8, false),
     ] {
         let mut high = HighFunc::empty();
         high.params.push((0, loc));
@@ -87,7 +88,8 @@ fn only_proven_gp_parameter_storage_is_normalized_to_x86_width() {
         );
         if !partial {
             assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
-            assert!(c.text.contains("uint32_t a0"), "{}", c.text);
+            let declared = if abi_size == 8 { "uint64_t a0" } else { "uint32_t a0" };
+            assert!(c.text.contains(declared), "{}", c.text);
         }
         // Emission projects a clone; analysis retains its wide storage model.
         assert_eq!(high.vars[param.index()].hint, TypeHint::Unknown { size: 8 });
@@ -138,9 +140,12 @@ fn gp_projection_cannot_discard_an_effectful_high_piece() {
             size: 8,
         })
     });
-    assert!(c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal), "{c:?}");
-    assert!(c.text.contains("0x123400"), "{}", c.text);
+    // The effectful high half stays: the Piece prints as a real `uint64_t`
+    // whose low word is assigned (no refusal, the load evaluated once).
+    assert!(!c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal), "{c:?}");
+    assert_eq!(c.text.matches("0x123400").count(), 1, "{}", c.text);
     assert!(c.text.contains("*(uint32_t *)"), "{}", c.text);
+    assert!(c.text.contains("uint64_t"), "{}", c.text);
 }
 
 #[test]
@@ -271,9 +276,10 @@ fn narrow_stores_project_structural_values_but_retain_effectful_high_operands() 
         let mut sig = signature();
         sig.params.clear();
         let c = emit_c(&high, &st, &sig, 0x401000, 32, None);
-        assert_eq!(
-            c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal),
-            effectful_upper,
+        // An effectful upper half cannot be dropped: the value then prints as
+        // a real `uint64_t`, with no refusal either way.
+        assert!(
+            !c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal),
             "{:?}\n{}",
             c.diagnostics,
             c.text
