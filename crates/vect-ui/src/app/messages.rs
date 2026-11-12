@@ -434,6 +434,11 @@ impl App {
             Msg::Diagnostics { image_id, groups } => {
                 self.view.set_diagnostics(image_id, groups);
             }
+            Msg::Vtables { image_id, addr, answer } => {
+                if let Some(t) = self.tables.get_mut(&image_id) {
+                    t.vftables.answer(addr, answer);
+                }
+            }
             Msg::StringsFailed { image_id, err } => {
                 self.view.set_strings_failed(image_id, err);
             }
@@ -653,6 +658,7 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::Search { image_id, .. }
         | Job::LoadCatalog { image_id, .. }
         | Job::LoadStrings { image_id }
+        | Job::LoadVtables { image_id, .. }
         | Job::StringXrefs { image_id, .. }
         | Job::DataNames { image_id }
         | Job::Diagnostics { image_id }
@@ -706,6 +712,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::CatalogFailed { image_id, .. }
         | Msg::Strings { image_id, .. }
         | Msg::StringsFailed { image_id, .. }
+        | Msg::Vtables { image_id, .. }
         | Msg::StringXrefs { image_id, .. }
         | Msg::DataNames { image_id, .. }
         | Msg::Diagnostics { image_id, .. }

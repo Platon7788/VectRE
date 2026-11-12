@@ -163,6 +163,13 @@ pub enum Job {
     LoadStrings {
         image_id: u64,
     },
+    /// Окно «Vftable»: таблицы модуля под адресом `addr` (PE — сам образ),
+    /// факты rdex `module_types` (salsa-memo, раз на модуль). Ответ —
+    /// `Msg::Vtables` с тем же `addr`.
+    LoadVtables {
+        image_id: u64,
+        addr: u64,
+    },
     /// STR-UI: число перекрёстных ссылок на каждую строку образа — в том же
     /// порядке, что строки [`Job::LoadStrings`] (`vect_db::strings`). Ответ
     /// — `Msg::StringXrefs`; пока discovery идёт, счёта нет (`None`).
@@ -699,6 +706,12 @@ pub enum Msg {
     StringsFailed {
         image_id: u64,
         err: String,
+    },
+    /// Ответ на [`Job::LoadVtables`] для адреса `addr`.
+    Vtables {
+        image_id: u64,
+        addr: u64,
+        answer: Result<crate::vftables_window::VtablesAnswer, String>,
     },
     /// Ответ на [`Job::StringXrefs`]: `counts[i]` — ссылки на `i`-ю строку
     /// `Msg::Strings`; `None` — не посчитано (discovery идёт, образ закрыт,

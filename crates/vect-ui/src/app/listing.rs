@@ -66,7 +66,7 @@ impl App {
 
     /// Позиция листинга для выделения в Сегментах: подсвеченный адрес, а без
     /// него — старт текущей функции.
-    fn listing_position(&self) -> Option<u64> {
+    pub(super) fn listing_position(&self) -> Option<u64> {
         self.view
             .highlighted_listing_addrs()
             .first()

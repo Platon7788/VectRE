@@ -14,26 +14,10 @@ use super::args::{
     SlotOut2, VirtualCallArgs, VirtualCallOut, VtableOut, VtablesOut,
 };
 use super::*;
+use vect_db::rdex_word;
 
 /// Кандидатов `virtual_call` по умолчанию.
 const CANDIDATES: usize = 64;
-
-/// Слово из `Debug` варианта rdex: `SlotRunCut { .. }` → `slot_run_cut`.
-fn snake(debug: &str) -> String {
-    let head = debug.split(['{', '(', ' ']).next().unwrap_or(debug);
-    let mut out = String::new();
-    for (i, c) in head.chars().enumerate() {
-        if c.is_uppercase() {
-            if i > 0 {
-                out.push('_');
-            }
-            out.extend(c.to_lowercase());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
 
 /// База модуля вопроса: у PE — образ; у дампа — `module` (имя файла или
 /// база) обязателен.
@@ -86,7 +70,7 @@ fn classes_of(types: &TypeInfo) -> Vec<ClassOut> {
                 raw_name: Some(c.raw_name.clone()),
                 tier: "proven".to_owned(),
                 source: "rtti".to_owned(),
-                abi: Some(snake(&format!("{:?}", c.abi))),
+                abi: Some(rdex_word(&format!("{:?}", c.abi))),
                 vtables: c
                     .vtables
                     .iter()
@@ -161,7 +145,7 @@ fn candidate(types: &TypeInfo, t: &VirtualTarget) -> CandidateOut {
         class: class.map(|c| c.name.clone()).unwrap_or_default(),
         vtable: types.vtables.get(t.vtable.0 as usize).map_or(0, |v| v.va),
         index: t.index,
-        slot_kind: snake(&format!("{:?}", t.kind)),
+        slot_kind: rdex_word(&format!("{:?}", t.kind)),
         tier: t.tier.name().to_owned(),
         abstract_vtable: t.abstract_vtable,
         proof: proof_text(&t.proof),
@@ -218,7 +202,7 @@ impl VectServer {
         let (slot, base, got) = self
             .with_types(&image, module.as_deref(), ctx.ct, |_, _, _, t| {
                 let abi: Vec<String> =
-                    t.abi_seen.iter().map(|a| snake(&format!("{a:?}"))).collect();
+                    t.abi_seen.iter().map(|a| rdex_word(&format!("{a:?}"))).collect();
                 (classes_of(t), abi)
             })
             .await?;
@@ -316,7 +300,7 @@ impl VectServer {
                         addr: vt + k as u64 * width,
                         target,
                         name: names.get(&target).cloned(),
-                        slot_kind: snake(&kind),
+                        slot_kind: rdex_word(&kind),
                         symbol,
                     })
                     .collect();
@@ -363,36 +347,19 @@ impl VectServer {
         let limit = page_limit(limit)?;
         let (slot, base, got) = self
             .with_types(&image, module.as_deref(), ctx.ct.clone(), |_, _, _, t| {
-                let mut all: Vec<VtableOut> = t
-                    .vtables
-                    .iter()
+                vect_db::vtable_rows(t)
+                    .into_iter()
                     .map(|v| VtableOut {
-                        addr: v.va,
-                        source: "rtti".to_owned(),
-                        tier: "proven".to_owned(),
-                        classes: v
-                            .class
-                            .and_then(|c| t.try_class(c))
-                            .map(|c| vec![c.name.clone()])
-                            .unwrap_or_default(),
-                        symbols: v.symbol.clone().into_iter().collect(),
+                        addr: v.addr,
+                        source: v.source.word().to_owned(),
+                        tier: v.tier,
+                        classes: v.classes,
+                        symbols: v.symbols,
                         slots: v.slots.len(),
-                        ended_by: snake(&format!("{:?}", v.ended_by)),
-                        section: v.section.clone(),
+                        ended_by: v.ended_by,
+                        section: v.section,
                     })
-                    .collect();
-                all.extend(t.rttiless.iter().map(|v| VtableOut {
-                    addr: v.va,
-                    source: "rttiless".to_owned(),
-                    tier: v.tier.name().to_owned(),
-                    classes: v.classes.clone(),
-                    symbols: v.symbols.clone(),
-                    slots: v.slots.len(),
-                    ended_by: snake(&format!("{:?}", v.ended_by)),
-                    section: v.section.clone(),
-                }));
-                all.sort_by_key(|v| v.addr);
-                all
+                    .collect::<Vec<_>>()
             })
             .await?;
         let all = got.unwrap_or_default();
@@ -455,7 +422,10 @@ impl VectServer {
                     .completeness
                     .reasons()
                     .iter()
-                    .map(|r| OpenReasonOut { code: snake(&format!("{r:?}")), text: r.to_string() })
+                    .map(|r| OpenReasonOut {
+                        code: rdex_word(&format!("{r:?}")),
+                        text: r.to_string(),
+                    })
                     .collect();
                 VirtualCallOut {
                     addr,

@@ -70,6 +70,7 @@ mod strings_window;
 mod theme;
 mod toast;
 mod tools;
+mod vftables_window;
 pub mod view;
 mod vtable;
 mod watcher;

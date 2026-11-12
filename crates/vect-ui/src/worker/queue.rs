@@ -78,6 +78,7 @@ pub fn job_priority(job: &Job) -> JobPriority {
         Job::Search { .. }
         | Job::LoadCatalog { .. }
         | Job::LoadStrings { .. }
+        | Job::LoadVtables { .. }
         | Job::StringXrefs { .. }
         | Job::DataNames { .. }
         | Job::Heaps { .. }

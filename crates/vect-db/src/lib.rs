@@ -158,6 +158,7 @@ pub mod slot;
 mod ssa_census_query;
 pub(crate) mod strings_query;
 mod summary_query;
+mod vtable_rows;
 mod warm;
 mod working_set;
 
@@ -244,6 +245,7 @@ pub use strings_query::{
 };
 /// Версия обнаружения для штампа индекса функций (F10).
 pub use vect_analysis::DISCOVERY_ANALYZER;
+pub use vtable_rows::{VtableRow, VtableSlot, VtableSource, rdex_word, vtable_rows};
 // Прогресс discovery для UI-heartbeat (`vect-ui`): чтобы `vect-ui` не тянул
 // `vect-analysis` напрямую, реэкспортируем через тот же слой, что даёт
 // `functions_of` и `PageSource`.

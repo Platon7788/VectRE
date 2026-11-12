@@ -445,6 +445,13 @@ pub(super) fn handle_job(
             }
             None => Msg::StringsFailed { image_id, err: "image is not loaded".into() },
         },
+        Job::LoadVtables { image_id, addr } => {
+            let answer = match slot_for(opened, image_id, msgs.epoch) {
+                Some(slot) => vtables_of(&slot, addr),
+                None => Err("image is not loaded".into()),
+            };
+            Msg::Vtables { image_id, addr, answer }
+        }
         Job::StringXrefs { image_id, functions_version } => {
             let found = match slot_for(opened, image_id, msgs.epoch) {
                 // Как у `Job::Xrefs` (UI-C-13): до конца discovery
@@ -653,4 +660,35 @@ fn str_rows<'a>(
             by_ref,
         })
         .collect()
+}
+
+/// [`Job::LoadVtables`]: таблицы модуля под `addr` (у PE — образ) — факты
+/// rdex `module_types` и что rdex о них сказал.
+pub(super) fn vtables_of(
+    slot: &Opened,
+    addr: u64,
+) -> Result<crate::vftables_window::VtablesAnswer, String> {
+    let parsed = slot.img.parsed(&slot.db);
+    let file = |p: &str| p.rsplit_once(['/', '\\']).map_or(p, |(_, n)| n).to_owned();
+    let (base, end, module) = if parsed.is_dump() {
+        let m = parsed.module_at(addr).ok_or_else(|| format!("no module at {addr:#x}"))?;
+        (m.base, m.base.saturating_add(m.size), file(&m.name))
+    } else {
+        (parsed.base(), parsed.end(), file(&slot.path))
+    };
+    let m = vect_db::ModuleBase::new(&slot.db, base);
+    let types = vect_db::module_types_answer(&slot.db, slot.img, m);
+    let rows = types.types.as_deref().map(vect_db::vtable_rows).unwrap_or_default();
+    if types.types.is_none()
+        && let Some(why) = types.diagnostics.first()
+    {
+        return Err(why.clone());
+    }
+    Ok(crate::vftables_window::VtablesAnswer {
+        base,
+        end,
+        module,
+        rows,
+        diagnostics: types.diagnostics.clone(),
+    })
 }

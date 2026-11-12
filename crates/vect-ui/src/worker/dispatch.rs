@@ -357,6 +357,7 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
         Job::Search { .. } => zone!("job::search", category = "job"),
         Job::LoadCatalog { .. } => zone!("job::load_catalog", category = "job"),
         Job::LoadStrings { .. } => zone!("job::load_strings", category = "job"),
+        Job::LoadVtables { .. } => zone!("job::load_vtables", category = "job"),
         Job::StringXrefs { .. } => zone!("job::string_xrefs", category = "job"),
         Job::DataNames { .. } => zone!("job::data_names", category = "job"),
         Job::Diagnostics { .. } => zone!("job::diagnostics", category = "job"),
@@ -496,6 +497,7 @@ pub(super) enum PanicFallback {
     SearchFailed { image_id: u64, seq: u64 },
     CatalogFailed { image_id: u64 },
     StringsFailed { image_id: u64 },
+    Vtables { image_id: u64, addr: u64 },
     StringXrefs { image_id: u64, functions_version: u64 },
     FunctionIndexSaved { image_id: u64 },
     OverlayReloadFailed(PathBuf),
@@ -532,6 +534,9 @@ pub(super) fn panic_fallback(job: &Job) -> PanicFallback {
         }
         Job::LoadCatalog { image_id, .. } => PanicFallback::CatalogFailed { image_id: *image_id },
         Job::LoadStrings { image_id } => PanicFallback::StringsFailed { image_id: *image_id },
+        Job::LoadVtables { image_id, addr } => {
+            PanicFallback::Vtables { image_id: *image_id, addr: *addr }
+        }
         Job::StringXrefs { image_id, functions_version } => PanicFallback::StringXrefs {
             image_id: *image_id,
             functions_version: *functions_version,
@@ -672,6 +677,7 @@ impl PanicFallback {
             Self::SearchFailed { image_id, seq } => Msg::SearchFailed { image_id, seq, err },
             Self::CatalogFailed { image_id } => Msg::CatalogFailed { image_id, err },
             Self::StringsFailed { image_id } => Msg::StringsFailed { image_id, err },
+            Self::Vtables { image_id, addr } => Msg::Vtables { image_id, addr, answer: Err(err) },
             Self::StringXrefs { image_id, functions_version } => {
                 tracing::warn!(image_id, %err, "string xref counts not computed");
                 Msg::StringXrefs { image_id, functions_version, counts: None, rows: None }

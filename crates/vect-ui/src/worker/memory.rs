@@ -31,6 +31,7 @@ pub(super) fn job_root(job: &Job, slots: &Slots) -> Option<(String, bool)> {
         Job::Search { image_id, .. } => ("search".to_owned(), *image_id, true),
         Job::LoadCatalog { image_id, .. } => ("catalog".to_owned(), *image_id, true),
         Job::LoadStrings { image_id } => ("strings".to_owned(), *image_id, true),
+        Job::LoadVtables { image_id, .. } => ("vftables".to_owned(), *image_id, true),
         Job::StringXrefs { image_id, .. } => ("string xrefs".to_owned(), *image_id, false),
         Job::DataNames { image_id } => ("data names".to_owned(), *image_id, false),
         Job::Diagnostics { image_id } => ("diagnostics".to_owned(), *image_id, true),

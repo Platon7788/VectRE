@@ -169,6 +169,21 @@ macro_rules! table_keys {
         ColFoundBy => ("Найдена", "Found by"),
         StringsFoundByScan => ("скан", "scan"),
         StringsFoundByRef => ("ссылка", "reference"),
+        /// Окно «Vftable»: таблицы виртуальных методов модуля (rdex).
+        PaneVftables => ("Vftable", "Vftables"),
+        VftablesLoading => ("Восстановление классов…", "Recovering classes…"),
+        VftablesEmpty => ("rdex не нашёл vftable в этом модуле", "rdex found no vftables in this module"),
+        VftablesNoModule => ("Нет модуля по адресу листинга", "No module at the listing address"),
+        VftablesHeader => ("{module}: {count} vftable", "{module}: {count} vftables"),
+        VftablesDiagnostics => ("rdex: {count} замечаний — окно «Диагностики»", "rdex: {count} notes — see Diagnostics"),
+        ColSlots => ("СЛОТЫ", "SLOTS"),
+        ColSource => ("ИСТОЧНИК", "SOURCE"),
+        VftSourceRtti => ("RTTI", "RTTI"),
+        VftSourceRttiless => ("без RTTI", "no RTTI"),
+        VftShared => ("общая для классов", "shared by classes"),
+        VftPartial => ("слоты обрезаны: страницы нет в дампе", "slots cut: the page is not in the dump"),
+        VftTipTable => ("{addr}: Enter или двойной клик — таблица в листинге", "{addr}: Enter or double-click — the table in the listing"),
+        VftTipSlot => ("слот {index} → {addr}: Enter или двойной клик — переход", "slot {index} → {addr}: Enter or double-click to go there"),
             }
     };
 }

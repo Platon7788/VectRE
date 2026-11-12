@@ -21,6 +21,8 @@ const CTRL_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
 pub(crate) enum WindowItem {
     Imports,
     Exports,
+    /// Таблицы виртуальных методов модуля (rdex).
+    Vftables,
     Diagnostics,
     /// Только у минидампа — на вкладке PE пункта нет.
     Debug,
@@ -30,8 +32,15 @@ pub(crate) enum WindowItem {
 
 impl WindowItem {
     /// Все пункты в порядке меню.
-    pub(crate) const ALL: [Self; 6] =
-        [Self::Imports, Self::Exports, Self::Diagnostics, Self::Debug, Self::Search, Self::Console];
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Imports,
+        Self::Exports,
+        Self::Vftables,
+        Self::Diagnostics,
+        Self::Debug,
+        Self::Search,
+        Self::Console,
+    ];
 
     /// Горячая клавиша пункта. Ctrl+Shift+буква свободны у листинга и hex
     /// (у них Ctrl+Shift — только C, Z и слоты закладок на цифрах).
@@ -39,6 +48,7 @@ impl WindowItem {
         match self {
             Self::Imports => KeyboardShortcut::new(CTRL_SHIFT, Key::I),
             Self::Exports => KeyboardShortcut::new(CTRL_SHIFT, Key::E),
+            Self::Vftables => KeyboardShortcut::new(CTRL_SHIFT, Key::V),
             Self::Diagnostics => KeyboardShortcut::new(CTRL_SHIFT, Key::D),
             Self::Debug => KeyboardShortcut::new(CTRL_SHIFT, Key::M),
             Self::Search => KeyboardShortcut::new(Modifiers::COMMAND, Key::F),
@@ -59,6 +69,7 @@ impl WindowItem {
         match self {
             Self::Imports => K::PaneImports,
             Self::Exports => K::PaneExports,
+            Self::Vftables => K::PaneVftables,
             Self::Diagnostics => K::PaneDiagnostics,
             Self::Debug => K::PaneDebug,
             Self::Search => K::SearchTitle,
@@ -83,6 +94,7 @@ impl App {
         match item {
             WindowItem::Imports => self.imports_open,
             WindowItem::Exports => self.exports_open,
+            WindowItem::Vftables => self.vftables_open,
             WindowItem::Diagnostics => {
                 self.view.current_tab().is_some_and(|id| self.diagnostics_window_open(id))
             }
@@ -99,6 +111,7 @@ impl App {
         match item {
             WindowItem::Imports => self.imports_open = !self.imports_open,
             WindowItem::Exports => self.exports_open = !self.exports_open,
+            WindowItem::Vftables => self.vftables_open = !self.vftables_open,
             WindowItem::Diagnostics => {
                 let _ = self.open_diagnostics_window();
             }

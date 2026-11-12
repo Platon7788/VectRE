@@ -195,6 +195,8 @@ pub struct App {
     c_open: bool,
     imports_open: bool,
     exports_open: bool,
+    /// Окно «Vftable» (таблицы модуля текущей вкладки).
+    vftables_open: bool,
     types_open: bool,
     pub(crate) search_open: bool,
     /// Hold `LoadFunctions` until the open-sample modal is dismissed.
@@ -522,6 +524,7 @@ impl App {
             c_open: false,
             imports_open: false,
             exports_open: false,
+            vftables_open: false,
             types_open: false,
             search_open: false,
             hold_functions_load: false,
@@ -837,6 +840,7 @@ mod shots_ui6;
 mod strings;
 mod tool_windows;
 mod toolbar;
+mod vftables;
 mod warm;
 pub(crate) mod window_layout;
 pub(crate) mod windows_menu;

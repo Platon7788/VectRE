@@ -62,7 +62,7 @@ fn catalog<'a, T>(
 /// Поле фильтра над таблицей с общим счётом «N из M» внутри поля, когда
 /// фильтр задан (UI-4, [`crate::vtable::filter_bar_counted`]); справа —
 /// «Экспорт…» таблицы `export` (UI-6).
-fn catalog_filter(
+pub(crate) fn catalog_filter(
     ui: &mut Ui,
     loc: Locale,
     filter: &mut String,
