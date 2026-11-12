@@ -547,7 +547,7 @@ fn fill(
 
     // 4. Выход: `Return`, а при их отсутствии — хвосты (выход предположен).
     let exits = exits(ssa, frame, meter)?;
-    signature.ret = infer_return(ssa, abi, &defs, &calls, &entries, &exits.points, callers);
+    signature.ret = infer_return(ssa, abi, &defs, &calls, &entries, &exits.points, callers, callees);
     signature.preserved = if exits.assumed {
         Vec::new()
     } else {

@@ -116,9 +116,11 @@ plain!(StackPurge, 3, "stack_purge", "purge", 4, Now, false, vect_analysis::Stac
 // вычитание значения, равного константе (`sub rsp, rax`).
 // purge-infer: Local 6, Calls 4, Sig 4 — выведенные снятия вызовов (SP за
 // импортом stdcall) и новый невозврат.
-plain!(Local, 5, "local_facts", "local", 6, Now, false, LocalFacts);
+// x86-return: Local 7, Sig 5 — `edx`, испорченный вызовом, не делает возврат
+// восьмибайтным, если вызываемая сама не возвращает больше слова.
+plain!(Local, 5, "local_facts", "local", 7, Now, false, LocalFacts);
 plain!(Calls, 6, "call_facts", "calls", 4, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 4, Later, false, Partial<Signature>);
+plain!(Sig, 7, "signature", "sig", 5, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -205,8 +207,10 @@ impl Product for Decompile {
     /// (выведенные снятия, мёртвые записи исходящих аргументов не печатаются).
     /// 5 — печать C по типам (без лишних приведений, шестнадцатеричные
     /// адреса, слияние частей регистра, `while (1)`), упрощения сравнений,
-    /// имена данных образа (`aFoo`, `dword_X`) макросами.
-    const VERSION: u32 = 5;
+    /// имена данных образа (`aFoo`, `dword_X`) макросами. 6 — слот стекового
+    /// параметра, который C только читает, печатается `aN`; x86-возврат не
+    /// раздувается `edx`, испорченным вызовом.
+    const VERSION: u32 = 6;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

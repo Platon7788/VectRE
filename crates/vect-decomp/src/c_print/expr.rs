@@ -82,7 +82,8 @@ pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
             }
             if !try_emit_typed_mem(p, high, *addr, *size, true) {
                 if let Some(offset) = frame_slot(high, *addr, *class, &p.abi) {
-                    p.write(&slot_c_name(offset));
+                    let name = p.frame.slot_name(offset);
+                    p.write(&name);
                 } else if data_names::emit_cell(p, high, *addr, *size) {
                     p.set_out(CTy::U(tw(&p.abi, *size)), Shape::Atom);
                 } else {

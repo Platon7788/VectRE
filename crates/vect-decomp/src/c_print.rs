@@ -282,6 +282,7 @@ fn emit_c_impl(
         emit_struct_defs(&mut p);
     }
     p.frame = FrameUse::find(high, st, &p.abi);
+    p.frame.bind_params(high, &p.abi, sig);
     let returns: Vec<VarId> = lowered.returns.values().copied().collect();
     p.frame.dead = dead::find(high, st, &p.abi, &p.frame, &lowered.prologue, &returns);
     memory::snapshots(&mut lowered.high, &p.frame.memory);

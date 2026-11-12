@@ -16,7 +16,11 @@ pub(super) fn emit_frame_slots(p: &mut Printer, high: &HighFunc, sig: &Signature
         .collect();
     let slots: Vec<(i64, u16)> = p.frame.slots.iter().map(|(&k, &s)| (k, s)).collect();
     for (offset, size) in slots {
-        if p.frame.memory.backed(offset) || named.contains(&offset) || p.frame.saves.has(offset) {
+        if p.frame.memory.backed(offset)
+            || named.contains(&offset)
+            || p.frame.saves.has(offset)
+            || p.frame.params.contains_key(&offset)
+        {
             continue;
         }
         p.write("    ");
@@ -34,6 +38,44 @@ pub(super) fn emit_frame_slots(p: &mut Printer, high: &HighFunc, sig: &Signature
             p.write(&i.to_string());
         }
         p.write(";\n");
+    }
+}
+
+impl FrameUse {
+    /// Слоты стековых параметров, которые C только читает: ни одной записи
+    /// в их байты, адрес не взят, не байтовое хранилище и не сохранение
+    /// регистра, ширина слота — ширина параметра, других доступов внахлёст
+    /// нет, High не завёл по нему переменную. Такой слот на всём пути равен
+    /// параметру — печать пишет `aN` вместо `uintN_t sK = aN;` и копий.
+    pub(super) fn bind_params(&mut self, high: &HighFunc, abi: &Abi, sig: &Signature) {
+        let overlaps = |a: i64, asz: u16, b: i64, bsz: u16| {
+            a < b + i64::from(bsz) && b < a + i64::from(asz)
+        };
+        let mut params = HashMap::new();
+        for (&k, &size) in &self.slots {
+            let Some(i) = (k != 0).then(|| param_index_at(k, abi, sig)).flatten() else {
+                continue;
+            };
+            let fits = sig.params.iter().any(|p| p.index == i && p.size == size);
+            let clean = !self.memory.backed(k)
+                && !self.taken.contains(&k)
+                && !self.saves.has(k)
+                && !self.stored.iter().any(|&(o, s)| overlaps(o, s, k, size))
+                && !self.slots.iter().any(|(&o, &s)| o != k && overlaps(o, s, k, size))
+                && !high.vars.iter().any(|v| v.origin == VarOrigin::Frame { offset: k });
+            if fits && clean {
+                params.insert(k, i);
+            }
+        }
+        self.params = params;
+    }
+
+    /// Имя слота в C: параметр, если слот ему равен ([`Self::bind_params`]).
+    pub(super) fn slot_name(&self, offset: i64) -> String {
+        match self.params.get(&offset) {
+            Some(i) => format!("a{i}"),
+            None => slot_c_name(offset),
+        }
     }
 }
 

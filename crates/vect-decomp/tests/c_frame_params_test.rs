@@ -39,9 +39,54 @@ fn fastcall_first_stack_slot_is_a2_not_a0() {
     }
     sig.ret = Some(Return { kind: ValueKind::Int, size: 1, confidence: Confidence::Confirmed });
     let c = frame_return(32, 4, &sig);
-    assert!(c.contains("uint8_t s4 = a2;"), "{c}");
-    assert!(!c.contains("s4 = a0"), "{c}");
+    // Слот только читается — он и есть параметр: без копии `s4 = a2`.
+    assert!(c.contains("return a2;"), "{c}");
+    assert!(!c.contains("s4"), "{c}");
     assert!(!c.contains("__vect_umulh"), "{c}");
+}
+
+#[test]
+fn a_written_parameter_slot_keeps_its_copy() {
+    use vect_decomp::high::{CallTarget, HighBlock, Stmt};
+    use vect_ir::BlockId;
+    let abi = Abi::for_bits(32);
+    let mut sig = Signature::bottom(&abi);
+    sig.params.push(Param {
+        index: 0,
+        loc: ParamLoc::Stack { offset: 4 },
+        kind: ValueKind::Int,
+        size: 1,
+        confidence: Confidence::Confirmed,
+    });
+    let mut h = HighFunc::empty();
+    let addr = h.intern(ExprKind::Const { value: 0, size: 4 });
+    let seven = h.intern(ExprKind::Const { value: 7, size: 1 });
+    let slot = AliasClass::Frame { offset: 4 };
+    let value = h.intern(ExprKind::Load { addr, size: 1, class: slot });
+    let id = BlockId::after([]);
+    h.entry = Some(id);
+    h.blocks.push(HighBlock {
+        id,
+        start: 0x40_1000,
+        end: 0x40_1010,
+        succs: vec![],
+        preds: vec![],
+        stmts: vec![
+            Stmt::Store { addr, val: seven, size: 1, class: slot, addr_insn: 0x40_1000 },
+            Stmt::Call {
+                target: CallTarget::Direct(0x40_2000),
+                args: vec![value],
+                ret: None,
+                addr: 0x40_1008,
+            },
+        ],
+    });
+    let mut tree = Structured::empty();
+    tree.root = Some(tree.intern(Region::Leaf(id)));
+    let c = emit_c(&h, &tree, &sig, 0x40_1000, 32, None).text;
+    assert!(c.contains("uint8_t s4 = a0;"), "{c}");
+    assert!(c.contains("s4 = 7;"), "{c}");
+    assert!(c.contains("(s4)"), "{c}");
 }
 
 #[test]

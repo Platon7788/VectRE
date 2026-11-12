@@ -32,6 +32,12 @@ pub(super) struct FrameUse {
     pub saves: saves::Saves,
     /// Переменные, чистые присваивания которых C не читает ([`dead::find`]).
     pub dead: HashSet<VarId>,
+    /// Все записи в слоты кадра: `(смещение, ширина)`.
+    pub stored: Vec<(i64, u16)>,
+    /// Слот стекового параметра, который C только читает, → номер
+    /// параметра: печать пишет `aN`, без слота-копии
+    /// ([`FrameUse::bind_params`]).
+    pub params: HashMap<i64, usize>,
 }
 
 /// Адрес стека с доказанным смещением от SP на входе: `(uintN_t)&слот`.
@@ -105,6 +111,7 @@ impl FrameUse {
                 fu.dead_address_slots.insert(k);
             }
         }
+        fu.stored = stores.iter().map(|&(k, size, _)| (k, size)).collect();
         for (k, size, address) in stores {
             if address && fu.dead_address_slots.contains(&k) {
                 continue;

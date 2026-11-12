@@ -76,6 +76,25 @@ pub(super) fn required_args(callees: &[(u64, Signature)], op: &SsaOp, sites: &Si
     }
 }
 
+/// Стековое место — исходящий аргумент этой точки вызова по кадру
+/// ([`crate::frame::CallSite::stack_args`]). Регистр и место без SP точки
+/// кадр не опровергает.
+fn placed_by_call(frame: &Frame, abi: &Abi, sites: &SiteCtx, at: u64, place: ArgPlace) -> bool {
+    let ArgPlace::Frame { offset, .. } = place else { return true };
+    let Some(c) = sites.frame_call(frame, at) else { return true };
+    let Some(sp) = c.sp else { return true };
+    let ptr = i64::from(abi.ptr);
+    let base = if abi.bits == 64 { 4 } else { 0 };
+    let Some(rel) = offset.checked_sub(sp).and_then(|d| d.checked_sub(abi.shadow)) else {
+        return true;
+    };
+    if rel < 0 || rel % ptr != 0 {
+        return false;
+    }
+    let index = (rel / ptr) as usize + base;
+    c.stack_args.iter().any(|a| a.index == index)
+}
+
 /// MEM-1b: место вызова в кадре — по индексу `sites` (у входа h3 150 000
 /// вызовов: поиск по `Frame::calls` на каждый был квадратом).
 fn place_from_loc(
@@ -279,14 +298,19 @@ impl Builder<'_> {
     /// Места аргументов вызова `op` ([`arg_places`]) без хвоста гипотез:
     /// гипотеза за доказанной арностью ([`required_args`]), которой этот
     /// вызывающий не задал, — не аргумент этого вызова, а не «аргумент без
-    /// определения» (`UndefinedRead`).
+    /// определения» (`UndefinedRead`). Не задал — значит в месте нет
+    /// значения, или кадр доказал, что стековая позиция не исходящий
+    /// аргумент этой точки (`push edi` сохранения прямо над аргументами:
+    /// в слоте есть запись, но это сохранённый регистр, а не аргумент).
     pub(super) fn call_places(&mut self, bi: usize, oi: usize, op: &SsaOp) -> Vec<ArgPlace> {
         let mut places = arg_places(self.ssa, self.frame, self.abi, self.callees, op, &self.sites);
         let required = required_args(self.callees, op, &self.sites);
         while places.len() > required
             && places.last().is_some_and(|&p| {
                 let (ssa, frame, abi) = (self.ssa, self.frame, self.abi);
-                operand_at_place(ssa, frame, abi, bi, oi, p, &self.sites, &mut self.meter).is_none()
+                !placed_by_call(frame, abi, &self.sites, op.addr, p)
+                    || operand_at_place(ssa, frame, abi, bi, oi, p, &self.sites, &mut self.meter)
+                        .is_none()
             })
         {
             places.pop();

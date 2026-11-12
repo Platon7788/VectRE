@@ -30,6 +30,7 @@ pub(super) fn exits(ssa: &SsaFunc, frame: &Frame, meter: &mut Meter) -> Result<E
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn infer_return(
     ssa: &SsaFunc,
     abi: &Abi,
@@ -38,7 +39,20 @@ pub(super) fn infer_return(
     entries: &ImageHashMap<Varnode, ValueId>,
     points: &[(usize, usize)],
     callers: &[CallerSite],
+    callees: &[(u64, &Signature)],
 ) -> Option<Return> {
+    // `edx` после вызова — это порча волатильного регистра, а не старшая
+    // половина возврата, если только вызываемая сама не возвращает больше
+    // слова (`return __alldiv(..)`). Неизвестная цель — не свидетель.
+    let wide_call = |at: u64| {
+        callees.iter().any(|&(a, sig)| {
+            a == at && sig.ret.is_some_and(|r| r.kind == ValueKind::Int && r.size > abi.ptr)
+        })
+    };
+    let wrote_hi = |h: ValueId, hi: Varnode| match ssa.values[h.index()].origin {
+        Origin::Call { at } => wide_call(at),
+        _ => !is_entry_of(ssa, h, hi),
+    };
     let mut int: Option<u16> = None;
     let mut float: Option<u16> = None;
     for &(block, index) in points {
@@ -52,7 +66,7 @@ pub(super) fn infer_return(
             if let Some(hi) = abi.ret_hi
                 && reaching(ssa, calls, entries, block, index, hi)
                     .iter()
-                    .any(|&h| !is_entry_of(ssa, h, hi))
+                    .any(|&h| wrote_hi(h, hi))
             {
                 width = 8;
             }
