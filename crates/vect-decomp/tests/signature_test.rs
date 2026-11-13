@@ -247,12 +247,13 @@ fn a_caller_site_reports_what_it_places_and_what_it_reads() {
     assert_eq!(site.ret_used, Some(ValueKind::Int));
     assert_eq!(site.cleanup, 0);
     assert!(caller_site(&ssa, &fr, &abi, at + 1).is_none(), "по адресу без вызова — None");
-    // Гипотезы от вызывающего поднимают count до 2 у функции, которая сама ничего не читает.
+    // Функция, видимая целиком и не читающая ничего, параметров не имеет,
+    // что бы ни клал вызывающий (`signature_callers_test`); возврат — по
+    // чтению вызывающего.
     let empty = build(64, |a| a.ret());
     let efr = analyze_frame(&empty, &abi, budget()).value;
     let s = infer_signature(&empty, &efr, &abi, &[], &[site], budget()).value;
-    assert_eq!(s.count(), 2);
-    assert_eq!(s.confirmed_count(), 0);
+    assert_eq!(s.count(), 0);
     assert_eq!(
         s.ret,
         Some(Return { kind: ValueKind::Int, size: 8, confidence: Confidence::Confirmed })

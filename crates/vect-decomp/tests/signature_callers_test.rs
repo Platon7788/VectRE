@@ -1,0 +1,119 @@
+//! Win64: what a caller leaves in a register is no parameter of a callee that
+//! never reads it. `movzx r8d, byte [rax+8]; and r8d, 3Fh` for a `switch`,
+//! then `call index2value` in one of its cases made `r8` a hypothesis of
+//! `index2value` and of every function passing its untouched `r8` on.
+
+mod common;
+use common::{budget, build};
+use iced_x86::code_asm::*;
+use vect_decomp::abi::{Abi, RCX, RDX};
+use vect_decomp::frame::analyze_frame;
+use vect_decomp::{CallerSite, ParamLoc, caller_site, infer_signature};
+use vect_ir::OpCode;
+
+fn first_call(ssa: &vect_ir::SsaFunc) -> u64 {
+    ssa.blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .find(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
+        .map(|o| o.addr)
+        .unwrap()
+}
+
+/// A caller computing `r8` for its own test and calling with it still there.
+fn leftover_r8_site(abi: &Abi) -> CallerSite {
+    let caller = build(64, |a| {
+        let mut callee = a.create_label();
+        a.sub(rsp, 0x28)?;
+        a.movzx(r8d, byte_ptr(rcx + 8))?;
+        a.and(r8d, 0x3F)?;
+        a.cmp(r8d, 6)?;
+        a.call(callee)?;
+        a.add(rsp, 0x28)?;
+        a.ret()?;
+        a.set_label(&mut callee)?;
+        a.ret()
+    });
+    let fr = analyze_frame(&caller, abi, budget()).value;
+    let site = caller_site(&caller, &fr, abi, first_call(&caller)).unwrap();
+    assert!(
+        site.placed.iter().any(|&(i, _)| i == 2),
+        "the caller does place r8: {:?}",
+        site.placed
+    );
+    site
+}
+
+#[test]
+fn a_register_the_callee_never_reads_is_no_parameter() {
+    let abi = Abi::for_bits(64);
+    let site = leftover_r8_site(&abi);
+    // `index2value(L, idx)`: reads rcx and rdx, calls nothing.
+    let callee = build(64, |a| {
+        a.mov(rax, qword_ptr(rcx + 0x10))?;
+        a.movsxd(rdx, edx)?;
+        a.lea(rax, qword_ptr(rax + rdx * 8))?;
+        a.ret()
+    });
+    let fr = analyze_frame(&callee, &abi, budget()).value;
+    let s = infer_signature(&callee, &fr, &abi, &[], &[site], budget()).value;
+    let locs: Vec<ParamLoc> = s.params.iter().map(|p| p.loc).collect();
+    assert_eq!(locs, [ParamLoc::Reg(RCX), ParamLoc::Reg(RDX)], "{:?}", s.params);
+}
+
+/// A callee making a call whose target's signature is unknown might pass the
+/// register on: the caller's placement stays a hypothesis.
+#[test]
+fn a_callee_with_an_unknown_call_keeps_the_callers_hypothesis() {
+    let abi = Abi::for_bits(64);
+    let site = leftover_r8_site(&abi);
+    let callee = build(64, |a| {
+        let mut far = a.create_label();
+        a.sub(rsp, 0x28)?;
+        a.mov(rax, qword_ptr(rcx + 0x10))?;
+        a.add(rax, rdx)?;
+        a.call(far)?;
+        a.add(rsp, 0x28)?;
+        a.ret()?;
+        a.set_label(&mut far)?;
+        a.ret()
+    });
+    let fr = analyze_frame(&callee, &abi, budget()).value;
+    let s = infer_signature(&callee, &fr, &abi, &[], &[site], budget()).value;
+    assert_eq!(s.count(), 3, "{:?}", s.params);
+}
+
+/// `v = case ? 5 : r9; f(.., v)`: the entry value reaches the callee's `r9`
+/// through a φ. No operation reads it, yet the callee does: a parameter.
+#[test]
+fn an_entry_register_carried_through_a_phi_into_a_callee_is_a_parameter() {
+    let abi = Abi::for_bits(64);
+    let far_body = build(64, |a| {
+        a.mov(rax, r9)?;
+        a.ret()
+    });
+    let far_fr = analyze_frame(&far_body, &abi, budget()).value;
+    let far_sig = infer_signature(&far_body, &far_fr, &abi, &[], &[], budget()).value;
+    assert!(far_sig.params.iter().any(|p| p.loc == ParamLoc::Reg(vect_decomp::abi::R9)));
+    let f = build(64, |a| {
+        let mut join = a.create_label();
+        let mut far = a.create_label();
+        a.test(ecx, ecx)?;
+        a.je(join)?;
+        a.mov(r9d, 5)?;
+        a.set_label(&mut join)?;
+        a.sub(rsp, 0x28)?;
+        a.call(far)?;
+        a.add(rsp, 0x28)?;
+        a.ret()?;
+        a.set_label(&mut far)?;
+        a.ret()
+    });
+    let fr = analyze_frame(&f, &abi, budget()).value;
+    let s = infer_signature(&f, &fr, &abi, &[(first_call(&f), &far_sig)], &[], budget()).value;
+    assert!(
+        s.params.iter().any(|p| p.loc == ParamLoc::Reg(vect_decomp::abi::R9)),
+        "{:?}",
+        s.params
+    );
+}

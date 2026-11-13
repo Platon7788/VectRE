@@ -182,6 +182,7 @@ use crate::abi::{Abi, Convention};
 use crate::frame::{Frame, Rel, Slot, SlotKind};
 use crate::{Budget, Diagnostic, DiagnosticKind, Exhausted, Meter, Partial};
 
+mod callers;
 mod compose;
 mod dead_inputs;
 mod exit_paths;
@@ -503,6 +504,7 @@ fn fill(
     own_registers(abi, convention, &used, &mut evidence);
     own_stack_slots(abi, convention, frame, va, &mut evidence);
     let reach = sites::EntryReach::new(ssa);
+    let phis = callers::phi_args(ssa);
     for &(at, sig) in callees {
         meter.spend_ops(1)?;
         let Some(&(block, index)) = call_ops.get(&at) else { continue };
@@ -524,24 +526,16 @@ fn fill(
             for v in versions {
                 // Насквозь передан тот регистр, чьё входное значение дошло
                 // до вызова, — не обязательно тот же, что у параметра цели.
-                let Some(Some(slot)) = entry_slot.get(v.index()) else { continue };
-                if let Some(j) = arg_index(abi, convention, *slot) {
-                    evidence.add(j, p.kind, p.confidence);
+                for slot in callers::entry_slots_through(&phis, &entry_slot, v) {
+                    if let Some(j) = arg_index(abi, convention, slot) {
+                        evidence.add(j, p.kind, p.confidence);
+                    }
                 }
             }
         }
     }
-    // x86: регистры вызывающего — свидетельство только у fastcall/thiscall
-    // (и только свои регистры соглашения), стековые позиции идут после них.
+    callers::add(ssa, frame, abi, convention, callees, callers, &used, va, &mut evidence);
     let regs = if abi.bits == 32 { abi.reg_args(convention).len() } else { 0 };
-    for c in callers {
-        for &(index, kind) in &c.placed {
-            evidence.add(index + regs, kind, Confidence::Hypothesis);
-        }
-        for &(index, kind) in c.placed_regs.iter().filter(|&&(i, _)| i < regs) {
-            evidence.add(index, kind, Confidence::Hypothesis);
-        }
-    }
 
     // 3. Число параметров: до наибольшей позиции со свидетельством, а на
     // x86 со снятием — до точного числа, которое снял вызываемый. И то и
