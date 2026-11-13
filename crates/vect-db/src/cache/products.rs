@@ -135,9 +135,12 @@ plain!(StackPurge, 3, "stack_purge", "purge", 4, Now, false, vect_analysis::Stac
 // области (`va_start`) не параметры.
 // unread-regs: Sig 13 — регистр, который видимая целиком функция не читает,
 // не параметр, что бы ни клали в него вызывающие.
-plain!(Local, 5, "local_facts", "local", 14, Now, false, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 10, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 13, Later, false, Partial<Signature>);
+// tail-callees: Local 15, Calls 11, Sig 14 — `CallFacts::tails`: хвостовой
+// переход отдаёт регистры цели, как вызов; домашний слот, ставший локалом
+// с убегающим адресом, — не `va_start`.
+plain!(Local, 5, "local_facts", "local", 15, Now, false, LocalFacts);
+plain!(Calls, 6, "call_facts", "calls", 11, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 14, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -245,8 +248,9 @@ impl Product for Decompile {
     /// копия неизменного параметра, печатается именем параметра. 18 —
     /// сигнатуры без протёкших через испорченный регистр параметров. 19 —
     /// вариадическая часть домашней области не параметры. 20 — регистр,
-    /// который видимая целиком функция не читает, не параметр.
-    const VERSION: u32 = 20;
+    /// который видимая целиком функция не читает, не параметр. 21 —
+    /// хвостовой переход отдаёт регистры цели, как вызов.
+    const VERSION: u32 = 21;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

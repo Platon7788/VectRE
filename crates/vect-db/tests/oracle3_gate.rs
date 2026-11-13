@@ -209,10 +209,10 @@ const SWITCH_X86_RANGES_WHY: &str = "ranges@switch-x86-O2: two-level table; case
 
 /// G Task 3: C называет четыре цели, но это чужие функции; obj без их тел.
 const TRAP_INDIRECT_WHY: &str = "trap_indirect: C зовёт четыре цели; obj без их тел, 3 не гоняется";
-/// x86 `trap_vm` полный (CS-4 больше не ждёт): его C зовёт проверку /GS
-/// `__security_check_cookie` (`sub_401480`), чьего тела в obj нет.
-const TRAP_VM_X86_WHY: &str =
-    "trap_vm x86: C зовёт __security_check_cookie (sub_401480); obj без её тела, 3 не гоняется";
+/// `trap_vm` полный на обеих разрядностях (CS-4 больше не ждёт): его C зовёт
+/// проверку кадра из эпилога (x86 `__security_check_cookie` `sub_401480`,
+/// x64 `sub_140001A50`), чьего тела в obj нет.
+const TRAP_VM_WHY: &str = "trap_vm: C зовёт проверку кадра (x86 sub_401480, x64 sub_140001A50); obj без её тела, 3 не гоняется";
 
 /// Именной leftover оракула 3 на `goto.c` O1/O2. Od сюда не входит. Пуст:
 /// goto.c O1/O2 были именным пропуском «register-φ vs PE» — с выходом из
@@ -380,8 +380,8 @@ fn named_oracle3_skip_3(bin: &str, func: &str) -> Option<&'static str> {
     if bin.starts_with("traps-") && f == "trap_indirect" {
         return Some(TRAP_INDIRECT_WHY);
     }
-    if bin == "traps-x86-Od.exe" && f == "trap_vm" {
-        return Some(TRAP_VM_X86_WHY);
+    if bin.starts_with("traps-") && bin.contains("-Od") && f == "trap_vm" {
+        return Some(TRAP_VM_WHY);
     }
     NAMED_GOTO_OPT.iter().find(|&&(b, n, _)| b == bin && n == f).map(|&(_, _, why)| why)
 }
@@ -608,8 +608,8 @@ fn trap_flatten_on_traps_x86_od_compiles_and_oracle3_is_zero() {
     assert_eq!(completed, 32, "trap_flatten x86: все 32 состояния дошли до ret");
 }
 
-/// G Task 5: `trap_vm` — C `(x+2)*3` компилируется, 3 = 0. Пока отмечена
-/// [`PENDING_CS`] (ждёт CS-4) — проверяется ровно ожидаемый отказ.
+/// G Task 5: `trap_vm` — C `(x+2)*3` полный и компилируется; 3 — именной
+/// пропуск [`TRAP_VM_WHY`].
 #[test]
 fn trap_vm_on_traps_x64_od_compiles_and_oracle3_is_zero() {
     if expect_pending_cs("traps-x64-Od.exe", "trap_vm") {
@@ -618,10 +618,11 @@ fn trap_vm_on_traps_x64_od_compiles_and_oracle3_is_zero() {
     if skip_without_cl() {
         return;
     }
-    let (completed, same_err, diverged) = oracle3_constructor("traps-x64-Od.exe", "trap_vm");
-    assert_eq!(diverged, 0);
-    assert_eq!(same_err, 0, "trap_vm без циклов: не должен исчерпать топливо");
-    assert_eq!(completed, 32, "trap_vm: все 32 состояния дошли до ret");
+    // Complete and compiled by `cl`; execution is a named skip (the frame
+    // check callee has no body in the obj).
+    assert_eq!(named_oracle3_skip_3("traps-x64-Od.exe", "trap_vm"), Some(TRAP_VM_WHY));
+    let counts = oracle3_constructor("traps-x64-Od.exe", "trap_vm");
+    assert_eq!(counts, (0, 0, 0));
 }
 
 #[test]
@@ -638,7 +639,7 @@ fn trap_vm_on_traps_x86_od_compiles_and_oracle3_is_zero() {
     }
     // Complete and compiled by `cl`; execution is a named skip (the /GS check
     // callee has no body in the obj).
-    assert_eq!(named_oracle3_skip_3("traps-x86-Od.exe", "trap_vm"), Some(TRAP_VM_X86_WHY));
+    assert_eq!(named_oracle3_skip_3("traps-x86-Od.exe", "trap_vm"), Some(TRAP_VM_WHY));
     let counts = oracle3_constructor("traps-x86-Od.exe", "trap_vm");
     assert_eq!(counts, (0, 0, 0));
 }

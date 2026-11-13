@@ -54,12 +54,7 @@ pub(super) fn infer_return(
     // операцией (адрес, операнд, сравнение), — остаток вычисления, который
     // просто дожил до `ret` (`mov edx, [ecx+8]; mov [eax], edx; ret`).
     let read = if abi.ret_hi.is_some() { low_bytes_read(ssa, abi.ptr) } else { Vec::new() };
-    let phi_args: ImageHashMap<ValueId, &[(BlockId, ValueId)]> = ssa
-        .blocks
-        .iter()
-        .flat_map(|b| &b.phis)
-        .map(|phi| (phi.output, phi.args.as_slice()))
-        .collect();
+    let phi_args = super::neighbours::phi_args(ssa);
     // Every leaf behind the phis must be a high half: compiled code sets EDX
     // on every path of a wide return, so a path where it is the entry value
     // or a call's leftover means the EDX at the exit is a leftover too.

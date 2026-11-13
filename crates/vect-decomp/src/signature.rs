@@ -182,7 +182,8 @@ use crate::abi::{Abi, Convention};
 use crate::frame::{Frame, Rel, Slot, SlotKind};
 use crate::{Budget, Diagnostic, DiagnosticKind, Exhausted, Meter, Partial};
 
-mod callers;
+mod neighbours;
+pub use neighbours::tail_targets;
 mod compose;
 mod dead_inputs;
 mod exit_paths;
@@ -490,7 +491,9 @@ fn fill(
     let entry_slot = entry_slots(ssa);
     let va = varargs::va_floor(ssa, frame, abi, &calls, &entries);
     let used = entry_uses(ssa, frame, abi, &entry_slot, va, meter)?;
-    let call_ops = call_ops(ssa);
+    // Хвостовой переход отдаёт регистры цели, как вызов.
+    let mut call_ops = call_ops(ssa);
+    neighbours::add_tail_ops(ssa, frame, &mut call_ops);
 
     // 1. Соглашение и снятие — от них зависят номера стековых позиций.
     let (convention, convention_confidence) = convention(abi, frame, &used, callers);
@@ -502,39 +505,25 @@ fn fill(
     // 2. Свидетельства о параметрах: свои, от вызываемых, от вызывающих.
     let mut evidence = Evidence::default();
     own_registers(abi, convention, &used, &mut evidence);
-    own_stack_slots(abi, convention, frame, va, &mut evidence);
-    let reach = sites::EntryReach::new(ssa);
-    let phis = callers::phi_args(ssa);
-    for &(at, sig) in callees {
-        meter.spend_ops(1)?;
-        let Some(&(block, index)) = call_ops.get(&at) else { continue };
-        for p in &sig.params {
-            let ParamLoc::Reg(r) = p.loc else { continue };
-            let versions = reaching(ssa, &calls, &entries, block, index, r);
-            if versions.is_empty() {
-                // Версий нет: входное значение доходит до вызова только по
-                // путям без портящего вызова ([`sites::EntryReach`]) —
-                // остаток чужого вызова, которого никто не читал, тоже без
-                // версии.
-                if let (Some(j), Some(reach)) =
-                    (arg_index(abi, convention, r), reach.at(ssa, block, index, r))
-                {
-                    evidence.add(j, p.kind, p.confidence.min(reach));
-                }
-                continue;
-            }
-            for v in versions {
-                // Насквозь передан тот регистр, чьё входное значение дошло
-                // до вызова, — не обязательно тот же, что у параметра цели.
-                for slot in callers::entry_slots_through(&phis, &entry_slot, v) {
-                    if let Some(j) = arg_index(abi, convention, slot) {
-                        evidence.add(j, p.kind, p.confidence);
-                    }
-                }
-            }
-        }
-    }
-    callers::add(ssa, frame, abi, convention, callees, callers, &used, va, &mut evidence);
+    own_stack_slots(ssa, abi, convention, frame, va, &mut evidence);
+    let flow = neighbours::Flow {
+        calls: &calls,
+        entries: &entries,
+        entry_slot: &entry_slot,
+        phis: neighbours::phi_args(ssa),
+        reach: sites::EntryReach::new(ssa),
+    };
+    neighbours::from_callees(
+        ssa,
+        abi,
+        convention,
+        callees,
+        &call_ops,
+        &flow,
+        meter,
+        &mut evidence,
+    )?;
+    neighbours::add(ssa, frame, abi, convention, callees, callers, &used, va, &flow, &mut evidence);
     let regs = if abi.bits == 32 { abi.reg_args(convention).len() } else { 0 };
 
     // 3. Число параметров: до наибольшей позиции со свидетельством, а на
@@ -679,6 +668,7 @@ fn own_registers(
 /// Собственные свидетельства из кадра: прочитанный слот аргумента (на Win64
 /// — и домашний слот) — параметр той позиции, которую даёт соглашение.
 fn own_stack_slots(
+    ssa: &SsaFunc,
     abi: &Abi,
     convention: Convention,
     frame: &Frame,
@@ -689,8 +679,12 @@ fn own_stack_slots(
         if slot.reads == 0 || !matches!(slot.kind, SlotKind::Arg { .. } | SlotKind::Home { .. }) {
             continue;
         }
-        // The variadic part of the home area ([`varargs`]).
-        if matches!(slot.kind, SlotKind::Home { .. }) && va.is_some_and(|f| slot.offset >= f) {
+        // The variadic part of the home area ([`varargs`]), or a home slot the function
+        // never spilled its register into (a local reusing it).
+        if matches!(slot.kind, SlotKind::Home { .. })
+            && (va.is_some_and(|f| slot.offset >= f)
+                || !varargs::spills_own_register(ssa, frame, abi, slot.offset))
+        {
             continue;
         }
         if let Some(index) = abi.stack_arg_index(convention, slot.offset) {

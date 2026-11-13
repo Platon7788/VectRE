@@ -4,7 +4,7 @@
 //! `index2value` and of every function passing its untouched `r8` on.
 
 mod common;
-use common::{budget, build};
+use common::{ORIGIN, budget, build};
 use iced_x86::code_asm::*;
 use vect_decomp::abi::{Abi, RCX, RDX};
 use vect_decomp::frame::analyze_frame;
@@ -116,4 +116,77 @@ fn an_entry_register_carried_through_a_phi_into_a_callee_is_a_parameter() {
         "{:?}",
         s.params
     );
+}
+
+/// `jmp f` in place of `call f; ret`: the tail target's signature speaks for
+/// the registers it receives, as a call's does — a target reading `r8` makes
+/// it a parameter, a target that does not leaves the caller's leftover out.
+#[test]
+fn a_tail_jump_hands_its_target_the_registers_like_a_call() {
+    let abi = Abi::for_bits(64);
+    // `if (t->x) return; jmp f` — f lies outside the function.
+    let f = build(64, |a| {
+        let mut out = a.create_label();
+        a.mov(rax, qword_ptr(rcx + 0x10))?;
+        a.test(rax, rax)?;
+        a.je(out)?;
+        a.ret()?;
+        a.set_label(&mut out)?;
+        a.jmp(ORIGIN + 0x1000)
+    });
+    let fr = analyze_frame(&f, &abi, budget()).value;
+    let tails = vect_decomp::tail_targets(&f, &fr);
+    assert_eq!(tails.len(), 1, "one tail jump: {:?}", fr.tails);
+    let r8_reader = build(64, |a| {
+        a.mov(rax, r8)?;
+        a.ret()
+    });
+    let rfr = analyze_frame(&r8_reader, &abi, budget()).value;
+    let reads_r8 = infer_signature(&r8_reader, &rfr, &abi, &[], &[], budget()).value;
+    let s = infer_signature(&f, &fr, &abi, &[(tails[0].0, &reads_r8)], &[], budget()).value;
+    assert!(
+        s.params.iter().any(|p| p.loc == ParamLoc::Reg(vect_decomp::abi::R8)),
+        "{:?}",
+        s.params
+    );
+
+    let rcx_only = build(64, |a| {
+        a.mov(rax, rcx)?;
+        a.ret()
+    });
+    let cfr = analyze_frame(&rcx_only, &abi, budget()).value;
+    let reads_rcx = infer_signature(&rcx_only, &cfr, &abi, &[], &[], budget()).value;
+    let site = leftover_r8_site(&abi);
+    let s = infer_signature(&f, &fr, &abi, &[(tails[0].0, &reads_rcx)], &[site], budget()).value;
+    let locs: Vec<ParamLoc> = s.params.iter().map(|p| p.loc).collect();
+    assert_eq!(locs, [ParamLoc::Reg(RCX)], "{:?}", s.params);
+}
+
+/// `luaZ_fill`: `reader(L, data, &size)` through a pointer. The unknown call
+/// sees what `rcx`/`rdx`/`r8` were set to, not their entry values, so a
+/// caller's leftover `r8` is no parameter; `r9` reaches the call untouched
+/// and the caller's placement stays a hypothesis.
+#[test]
+fn a_register_written_before_an_unknown_call_is_not_seen_by_it() {
+    let abi = Abi::for_bits(64);
+    let site = leftover_r8_site(&abi);
+    let callee = build(64, |a| {
+        a.sub(rsp, 0x28)?;
+        a.mov(rax, qword_ptr(rcx + 0x10))?;
+        a.mov(rdx, qword_ptr(rcx + 0x18))?;
+        a.lea(r8, qword_ptr(rsp + 0x30))?;
+        a.mov(rcx, qword_ptr(rcx + 0x20))?;
+        a.call(rax)?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    });
+    let fr = analyze_frame(&callee, &abi, budget()).value;
+    let s = infer_signature(&callee, &fr, &abi, &[], std::slice::from_ref(&site), budget()).value;
+    let locs: Vec<ParamLoc> = s.params.iter().map(|p| p.loc).collect();
+    assert_eq!(locs, [ParamLoc::Reg(RCX)], "{:?}", s.params);
+
+    let mut r9_site = site;
+    r9_site.placed.push((3, vect_decomp::ValueKind::Int));
+    let s = infer_signature(&callee, &fr, &abi, &[], &[r9_site], budget()).value;
+    assert_eq!(s.count(), 4, "r9 reaches the unknown call: {:?}", s.params);
 }

@@ -62,7 +62,7 @@ pub use infer::infer;
 pub use names::{DataNames, DataSym, NameLookup};
 pub use signature::{
     CallerSite, Confidence, HighHalf, Param, ParamLoc, Return, Signature, ValueKind, caller_site,
-    caller_sites, infer_signature,
+    caller_sites, infer_signature, tail_targets,
 };
 pub use structure::{CopyStats, Label, Region, RegionId, Structured, SwitchArm, copy_stats};
 pub use structure_build::{

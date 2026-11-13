@@ -184,7 +184,7 @@ pub(crate) fn signature_compute<'db>(
     let unknown = Signature::bottom(&abi);
     let mut into_excluded: Vec<&crate::RegionVerdict> = Vec::new();
     let mut callees: Vec<(u64, &Signature)> = Vec::with_capacity(calls.len());
-    for &(at, target) in calls {
+    for &(at, target) in calls.iter().chain(&facts.tails) {
         if let Some(region) = excluded_region(db, img, target) {
             into_excluded.push(region);
             callees.push((at, &unknown));
@@ -342,6 +342,10 @@ pub struct CallFacts {
     /// Точки вызова глазами вызывающего ([`caller_sites`]), **по цели**
     /// (устойчиво: у одной цели — в порядке блоков SSA).
     pub sites: Vec<(u64, CallerSite)>,
+    /// `(адрес перехода, цель)` хвостовых переходов на найденные функции
+    /// (`jmp f` вместо `call f; ret`): их сигнатура — такое же свидетельство
+    /// о регистрах, что и у вызова.
+    pub tails: Vec<(u64, u64)>,
 }
 
 /// [`CallFacts`] функции `f`.
@@ -370,23 +374,29 @@ fn call_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -
     let t = transient(db, img, f);
     let ssa = match &t.ssa {
         Ok(ssa) => ssa,
-        Err(e) => return CallFacts { calls: Err(e.to_string()), sites: Vec::new() },
+        Err(e) => {
+            return CallFacts { calls: Err(e.to_string()), sites: Vec::new(), tails: Vec::new() };
+        }
     };
     let found = functions(db, img);
     let calls: Vec<(u64, u64)> =
         direct_calls_of(ssa).filter(|(_, target)| found.binary_search(target).is_ok()).collect();
+    let fr = t.frame(db, img, f);
+    let tails: Vec<(u64, u64)> = vect_decomp::tail_targets(ssa, &fr.value)
+        .into_iter()
+        .filter(|(_, target)| found.binary_search(target).is_ok())
+        .collect();
     if calls.is_empty() {
-        return CallFacts { calls: Ok(calls), sites: Vec::new() };
+        return CallFacts { calls: Ok(calls), sites: Vec::new(), tails };
     }
     let ats: Vec<u64> = calls.iter().map(|&(at, _)| at).collect();
-    let fr = t.frame(db, img, f);
     let mut sites: Vec<(u64, CallerSite)> = calls
         .iter()
         .zip(caller_sites_at(ssa, &fr.value, &abi_of(db, img), &ats))
         .filter_map(|(&(_, target), site)| site.map(|s| (target, s)))
         .collect();
     sites.sort_by_key(|&(target, _)| target);
-    CallFacts { calls: Ok(calls), sites }
+    CallFacts { calls: Ok(calls), sites, tails }
 }
 
 /// Точки вызова функции `f` глазами вызывающего — свидетельство, которое

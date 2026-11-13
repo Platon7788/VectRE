@@ -11,7 +11,9 @@
 //! (`luaO_tostring` → `sprintf`).
 //!
 //! The floor is the lowest home offset whose address leaves as a value — in an
-//! argument register at a call, or as the value of a store. Home slots at or
+//! argument register at a call, or as the value of a store — and that holds
+//! its own register's spilled entry value (a home slot reused as a local is
+//! not `...`). Home slots at or
 //! above it are the variadic part. An Od function spilling its declared
 //! parameters and reading them back takes no home address: no floor.
 use super::*;
@@ -59,5 +61,30 @@ pub(super) fn va_floor(
             }
         }
     }
-    floor
+    // `va_start` takes the address of registers it spilled first: the slot
+    // at the floor holds its own register's entry value. A home slot reused
+    // as a local whose address escapes (`reader(L, data, &size)` with `size`
+    // in rcx's home) is no `...`.
+    floor.filter(|&k| spills_own_register(ssa, frame, abi, k))
+}
+
+/// Whether some store writes the entry value of the register whose home
+/// slot is at `k` into that slot. Win64 callers never fill the home area:
+/// without such a spill the slot holds no parameter, only what the function
+/// itself put there (a local reusing it).
+pub(super) fn spills_own_register(ssa: &SsaFunc, frame: &Frame, abi: &Abi, k: i64) -> bool {
+    let i = (k / 8 - 1) as usize;
+    let owners = [abi.int_args.get(i), abi.float_args.get(i)];
+    ssa.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+        let (Some(Operand::Value(addr)), Some(Operand::Value(val))) =
+            (op.inputs.first(), op.inputs.get(1))
+        else {
+            return false;
+        };
+        let def = ssa.values[val.index()];
+        op.code == OpCode::Store
+            && frame.rel.get(addr.index()) == Some(&Rel::Known(k))
+            && def.origin == Origin::Entry
+            && owners.iter().flatten().any(|&&r| def.location == Location::Slot(r))
+    })
 }
