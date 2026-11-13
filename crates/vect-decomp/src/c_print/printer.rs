@@ -53,6 +53,7 @@ impl<'a> Printer<'a> {
             data: None,
             single_defs: HashMap::new(),
             import_targets: HashSet::new(),
+            unread_rets: HashSet::new(),
             param_ty: HashMap::new(),
             param_alias: crate::infer::ParamAliases::default(),
             expr_depth: 0,

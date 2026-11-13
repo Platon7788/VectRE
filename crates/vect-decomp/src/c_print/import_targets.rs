@@ -45,3 +45,29 @@ pub(super) fn find(
     }
     out
 }
+
+/// Call results nobody reads: the call prints as a statement, without
+/// `v = `; a result defined only by its call is not declared either.
+/// `(unassigned, undeclared)`.
+pub(super) fn unread_call_results(
+    high: &HighFunc,
+    st: &Structured,
+    returns: &rustc_hash::FxHashMap<BlockId, VarId>,
+    prologue: &[Stmt],
+) -> (HashSet<VarId>, HashSet<VarId>) {
+    let (mut unassigned, mut undeclared) = (HashSet::new(), HashSet::new());
+    let Some((reads, defs)) = return_bits::store_slice::uses(high, st, returns, prologue) else {
+        return (unassigned, undeclared);
+    };
+    for s in high.blocks.iter().flat_map(|b| &b.stmts).chain(prologue) {
+        if let Stmt::Call { ret: Some(v), .. } = s
+            && !reads.contains_key(v)
+        {
+            unassigned.insert(*v);
+            if defs.get(v) == Some(&1) {
+                undeclared.insert(*v);
+            }
+        }
+    }
+    (unassigned, undeclared)
+}

@@ -136,3 +136,40 @@ fn a_variable_that_only_names_an_import_target_is_not_printed() {
     assert!(d.text.contains("CreateFileW(a0)"), "{}", d.text);
     assert!(!d.text.contains("v1"), "{}", d.text);
 }
+
+/// A call result nobody reads: the call is a statement, no `v = ` and no
+/// declaration; a read result keeps both.
+#[test]
+fn an_unread_call_result_prints_the_call_as_a_statement() {
+    let mut h = HighFunc::empty();
+    let a0 =
+        h.intern_var("a0".into(), TypeHint::Unknown { size: 8 }, VarOrigin::Param { index: 0 });
+    let arg = h.intern(ExprKind::Var(a0));
+    let unread = h.intern_var("v7".into(), TypeHint::Unknown { size: 8 }, VarOrigin::Scratch);
+    let read = h.intern_var("v9".into(), TypeHint::Unknown { size: 8 }, VarOrigin::Scratch);
+    let read_e = h.intern(ExprKind::Var(read));
+    let id = BlockId::after([]);
+    h.entry = Some(id);
+    let call = |ret, addr| Stmt::Call {
+        target: CallTarget::Direct(CALLEE),
+        args: vec![arg],
+        ret: Some(ret),
+        addr,
+    };
+    let stmts = vec![
+        call(unread, ENTRY),
+        call(read, ENTRY + 4),
+        Stmt::Return { val: Some(read_e), addr: ENTRY + 8 },
+    ];
+    h.blocks.push(HighBlock {
+        id,
+        start: ENTRY,
+        end: ENTRY + 9,
+        succs: vec![],
+        preds: vec![],
+        stmts,
+    });
+    let d = printed(&h, None);
+    assert!(!d.text.contains("v7"), "{}", d.text);
+    assert!(d.text.contains("v9 = "), "{}", d.text);
+}

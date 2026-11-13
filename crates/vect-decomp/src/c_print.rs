@@ -300,6 +300,12 @@ fn emit_c_impl(
     for v in &p.import_targets {
         p.used_vars.remove(v);
     }
+    let (unread, undeclared) =
+        import_targets::unread_call_results(high, st, &lowered.returns, &lowered.prologue);
+    p.unread_rets = unread;
+    for v in &undeclared {
+        p.used_vars.remove(v);
+    }
     environment::declare(&mut p, high);
     semantic::declare(&mut p, high, st, sig);
     memory::declare_helpers(&mut p, sig);
@@ -662,7 +668,7 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                 p.indent(indent);
                 let line = p.line;
                 let col_start = p.col;
-                if let Some(v) = ret {
+                if let Some(v) = ret.filter(|v| !p.unread_rets.contains(v)) {
                     p.write(&var_c_name(&high.vars[v.index()]));
                     p.write(" = ");
                 }
@@ -911,6 +917,8 @@ struct Printer<'a> {
     /// Variables that only name an import call's target ([`import_targets`]):
     /// neither declared nor assigned.
     import_targets: HashSet<VarId>,
+    /// Call results nobody reads: the call prints without `v = `.
+    unread_rets: HashSet<VarId>,
     param_ty: HashMap<usize, TypeId>,
     param_alias: crate::infer::ParamAliases,
     /// Вложенность текущего [`emit_expr`] и число узлов выражения верхнего
