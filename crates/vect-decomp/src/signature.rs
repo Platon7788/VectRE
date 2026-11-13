@@ -188,6 +188,7 @@ mod exit_paths;
 mod sites;
 mod summary;
 mod summary_passes;
+mod varargs;
 
 pub use compose::{Callee, Summary, compose};
 use exit_paths::{exits, infer_return, noreturn, preserved};
@@ -486,7 +487,8 @@ fn fill(
     let calls = ssa.call_results();
     let entries = entry_values(ssa);
     let entry_slot = entry_slots(ssa);
-    let used = entry_uses(ssa, frame, abi, &entry_slot, meter)?;
+    let va = varargs::va_floor(ssa, frame, abi, &calls, &entries);
+    let used = entry_uses(ssa, frame, abi, &entry_slot, va, meter)?;
     let call_ops = call_ops(ssa);
 
     // 1. Соглашение и снятие — от них зависят номера стековых позиций.
@@ -499,7 +501,7 @@ fn fill(
     // 2. Свидетельства о параметрах: свои, от вызываемых, от вызывающих.
     let mut evidence = Evidence::default();
     own_registers(abi, convention, &used, &mut evidence);
-    own_stack_slots(abi, convention, frame, &mut evidence);
+    own_stack_slots(abi, convention, frame, va, &mut evidence);
     let reach = sites::EntryReach::new(ssa);
     for &(at, sig) in callees {
         meter.spend_ops(1)?;
@@ -682,9 +684,19 @@ fn own_registers(
 
 /// Собственные свидетельства из кадра: прочитанный слот аргумента (на Win64
 /// — и домашний слот) — параметр той позиции, которую даёт соглашение.
-fn own_stack_slots(abi: &Abi, convention: Convention, frame: &Frame, evidence: &mut Evidence) {
+fn own_stack_slots(
+    abi: &Abi,
+    convention: Convention,
+    frame: &Frame,
+    va: Option<i64>,
+    evidence: &mut Evidence,
+) {
     for slot in &frame.slots {
         if slot.reads == 0 || !matches!(slot.kind, SlotKind::Arg { .. } | SlotKind::Home { .. }) {
+            continue;
+        }
+        // The variadic part of the home area ([`varargs`]).
+        if matches!(slot.kind, SlotKind::Home { .. }) && va.is_some_and(|f| slot.offset >= f) {
             continue;
         }
         if let Some(index) = abi.stack_arg_index(convention, slot.offset) {
@@ -873,6 +885,7 @@ fn entry_uses(
     frame: &Frame,
     abi: &Abi,
     entry_slot: &[Option<Varnode>],
+    va: Option<i64>,
     meter: &mut Meter,
 ) -> Result<ImageHashSet<Varnode>, Exhausted> {
     let ignored = dead_inputs::collect(ssa, frame, abi, meter)?;
@@ -905,6 +918,10 @@ fn entry_uses(
                 if op.code == OpCode::Store && i == 1 && saves(frame, op, *slot) {
                     continue;
                 }
+                // A spill into the variadic part of the home area ([`varargs`]).
+                if op.code == OpCode::Store && i == 1 && spills_variadic(frame, op, va) {
+                    continue;
+                }
                 // Байты слота выше ширины регистра — не регистр (R15).
                 if reads_above_the_register(abi, *slot, op, i) {
                     continue;
@@ -921,6 +938,14 @@ fn saves(frame: &Frame, op: &SsaOp, reg: Varnode) -> bool {
     let Some(Operand::Value(addr)) = op.inputs.first().copied() else { return false };
     let Some(Rel::Known(k)) = frame.rel.get(addr.index()).copied() else { return false };
     slot_at(frame, k).is_some_and(|s| s.kind == SlotKind::Saved { reg })
+}
+
+/// `op` stores into a home slot at or above the `va_start` floor.
+fn spills_variadic(frame: &Frame, op: &SsaOp, va: Option<i64>) -> bool {
+    let (Some(floor), Some(Operand::Value(addr))) = (va, op.inputs.first().copied()) else {
+        return false;
+    };
+    matches!(frame.rel.get(addr.index()), Some(&Rel::Known(k)) if (floor..40).contains(&k))
 }
 
 /// Слот кадра, в который попадает смещение `k`.

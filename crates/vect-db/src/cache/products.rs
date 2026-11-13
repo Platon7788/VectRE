@@ -131,9 +131,11 @@ plain!(StackPurge, 3, "stack_purge", "purge", 4, Now, false, vect_analysis::Stac
 // меняют SP за вызовами, а с ним кадр и всё ниже.
 // entry-reach: Local 13, Calls 9, Sig 11 — регистр без версии до вызова —
 // входное значение только по путям без портящего вызова.
-plain!(Local, 5, "local_facts", "local", 13, Now, false, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 9, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 11, Later, false, Partial<Signature>);
+// varargs: Local 14, Calls 10, Sig 12 — вариадическая часть домашней
+// области (`va_start`) не параметры.
+plain!(Local, 5, "local_facts", "local", 14, Now, false, LocalFacts);
+plain!(Calls, 6, "call_facts", "calls", 10, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 12, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -239,8 +241,9 @@ impl Product for Decompile {
     /// только несёт цель вызова импорта, не печатается. 16 — непрочитанный
     /// результат вызова: вызов — оператор, без `v = `. 17 — локал, что
     /// копия неизменного параметра, печатается именем параметра. 18 —
-    /// сигнатуры без протёкших через испорченный регистр параметров.
-    const VERSION: u32 = 18;
+    /// сигнатуры без протёкших через испорченный регистр параметров. 19 —
+    /// вариадическая часть домашней области не параметры.
+    const VERSION: u32 = 19;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;
