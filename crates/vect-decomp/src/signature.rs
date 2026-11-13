@@ -65,8 +65,9 @@
 //! чтение домашнего слота — такое же использование параметра, как чтение
 //! регистра. Индекс пересчитывается по **выбранному** соглашению
 //! ([`Abi::stack_arg_index`]), потому что кадр соглашения не знает и
-//! нумерует по `Cdecl`/`Win64`. x86: `fastcall_args[i]` использован →
-//! `(i, Int)`.
+//! нумерует по `Cdecl`/`Win64`. x86: регистр соглашения
+//! ([`Abi::reg_args`]: `ecx edx` у `fastcall`, `ecx` у `thiscall`)
+//! использован → `(i, Int)`.
 //!
 //! **От вызываемых (через цикл задачи 5).** Для каждой пары «адрес вызова —
 //! сигнатура цели» и каждого её регистрового параметра `p`: если версия
@@ -522,15 +523,14 @@ fn fill(
             }
         }
     }
-    // x86: регистры вызывающего — свидетельство только у fastcall, и тогда
-    // стековые позиции идут после регистровых.
-    let fastcall = abi.bits == 32 && convention == Convention::Fastcall;
-    let shift = if fastcall { abi.fastcall_args.len() } else { 0 };
+    // x86: регистры вызывающего — свидетельство только у fastcall/thiscall
+    // (и только свои регистры соглашения), стековые позиции идут после них.
+    let regs = if abi.bits == 32 { abi.reg_args(convention).len() } else { 0 };
     for c in callers {
         for &(index, kind) in &c.placed {
-            evidence.add(index + shift, kind, Confidence::Hypothesis);
+            evidence.add(index + regs, kind, Confidence::Hypothesis);
         }
-        for &(index, kind) in c.placed_regs.iter().filter(|_| fastcall) {
+        for &(index, kind) in c.placed_regs.iter().filter(|&&(i, _)| i < regs) {
             evidence.add(index, kind, Confidence::Hypothesis);
         }
     }
@@ -539,9 +539,10 @@ fn fill(
     // x86 со снятием — до точного числа, которое снял вызываемый. И то и
     // другое приходит из кадра и потому обрезается потолком.
     let mut count = evidence.count();
-    if abi.bits == 32 && matches!(convention, Convention::Stdcall | Convention::Fastcall) {
+    if abi.bits == 32
+        && matches!(convention, Convention::Stdcall | Convention::Fastcall | Convention::Thiscall)
+    {
         let on_stack = purge as usize / usize::from(abi.ptr);
-        let regs = if convention == Convention::Fastcall { abi.fastcall_args.len() } else { 0 };
         let total = evidence.cap(on_stack + regs);
         count = count.max(total);
     }
@@ -660,13 +661,7 @@ fn own_registers(
     used: &ImageHashSet<Varnode>,
     evidence: &mut Evidence,
 ) {
-    let int = if abi.bits == 64 {
-        abi.int_args
-    } else if convention == Convention::Fastcall {
-        abi.fastcall_args
-    } else {
-        &[]
-    };
+    let int = abi.reg_args(convention);
     for (i, r) in int.iter().enumerate() {
         if used.contains(r) {
             evidence.add(i, ValueKind::Int, Confidence::Confirmed);
@@ -696,13 +691,7 @@ fn own_stack_slots(abi: &Abi, convention: Convention, frame: &Frame, evidence: &
 /// на Win64 позиция общая, четвёртый параметр занимает либо `r9`, либо
 /// `xmm3`.
 fn arg_index(abi: &Abi, convention: Convention, slot: Varnode) -> Option<usize> {
-    let int = if abi.bits == 64 {
-        abi.int_args
-    } else if convention == Convention::Fastcall {
-        abi.fastcall_args
-    } else {
-        &[]
-    };
+    let int = abi.reg_args(convention);
     int.iter().position(|&r| r == slot).or_else(|| abi.float_args.iter().position(|&r| r == slot))
 }
 
@@ -714,7 +703,7 @@ fn param_loc(abi: &Abi, convention: Convention, index: usize, kind: ValueKind) -
     if let Some(offset) = abi.stack_arg_offset(convention, index) {
         return ParamLoc::Stack { offset };
     }
-    let int = if abi.bits == 64 { abi.int_args } else { abi.fastcall_args };
+    let int = abi.reg_args(convention);
     let regs = match kind {
         ValueKind::Int => int,
         ValueKind::Float => abi.float_args,
@@ -735,14 +724,24 @@ fn convention(
     if abi.bits == 64 {
         return (Convention::Win64, Confidence::Confirmed);
     }
-    let fast = abi.fastcall_args.iter().any(|r| used.contains(r));
+    // `edx` прочитан — `fastcall` (`ecx edx`); только `ecx` — `thiscall`:
+    // `this` в `ecx`, остальное на стеке. Для одного регистрового аргумента
+    // оба соглашения — один и тот же машинный контракт, а `edx` в нём не
+    // параметр; модель `fastcall` вписывала его каждому методу C++.
+    let ecx = used.contains(&abi.fastcall_args[0]);
+    let edx = abi.fastcall_args[1..].iter().any(|r| used.contains(r));
+    let regs = match (ecx, edx) {
+        (_, true) => Some(Convention::Fastcall),
+        (true, false) => Some(Convention::Thiscall),
+        (false, false) => None,
+    };
     let cleans = callers.iter().any(|c| c.cleanup > 0);
-    match (frame.purge.unwrap_or(0), fast, cleans) {
-        (p, true, _) if p > 0 => (Convention::Fastcall, Confidence::Confirmed),
-        (p, false, _) if p > 0 => (Convention::Stdcall, Confidence::Confirmed),
-        (_, true, _) => (Convention::Fastcall, Confidence::Hypothesis),
-        (_, false, true) => (Convention::Cdecl, Confidence::Confirmed),
-        (_, false, false) => (Convention::Cdecl, Confidence::Hypothesis),
+    match (frame.purge.unwrap_or(0), regs, cleans) {
+        (p, Some(conv), _) if p > 0 => (conv, Confidence::Confirmed),
+        (p, None, _) if p > 0 => (Convention::Stdcall, Confidence::Confirmed),
+        (_, Some(conv), _) => (conv, Confidence::Hypothesis),
+        (_, None, true) => (Convention::Cdecl, Confidence::Confirmed),
+        (_, None, false) => (Convention::Cdecl, Confidence::Hypothesis),
     }
 }
 

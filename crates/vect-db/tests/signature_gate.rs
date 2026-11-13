@@ -294,6 +294,7 @@ fn our_convention(c: Convention) -> Option<PdbConvention> {
         Convention::Win64 | Convention::Cdecl => Some(PdbConvention::NearC),
         Convention::Stdcall => Some(PdbConvention::NearStd),
         Convention::Fastcall => Some(PdbConvention::NearFast),
+        Convention::Thiscall => Some(PdbConvention::ThisCall),
         Convention::Unknown => None,
     }
 }
@@ -431,7 +432,17 @@ fn signatures_match_the_pdb_on_every_corpus_binary() {
             let ours = our_positions(s, bits, false);
             let confirmed = our_positions(s, bits, true);
 
-            let conv = our_convention(s.convention) == Some(p.convention);
+            // `thiscall` and a one-register `fastcall` are the same machine
+            // contract (`ecx`, then the stack, callee pops): nothing in the
+            // code tells them apart, so either name matches either.
+            let one_register = positions <= 1;
+            let conv = our_convention(s.convention) == Some(p.convention)
+                || (one_register
+                    && matches!(
+                        (s.convention, p.convention),
+                        (Convention::Thiscall, PdbConvention::NearFast)
+                            | (Convention::Fastcall, PdbConvention::ThisCall)
+                    ));
             let ret = match (s.ret.map(|r| class_of(r.kind)), p.ret.map(|r| r.class)) {
                 (None, None) => true,
                 (Some(o), Some(pc)) => same_class(o, pc),

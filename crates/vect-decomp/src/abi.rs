@@ -16,15 +16,21 @@ use vect_ir::{Space, Varnode};
 
 /// Соглашение о передаче параметров и очистке стека.
 ///
-/// `Unknown` — не пятое соглашение, а честный "не знаю": `signature` кладёт
-/// его, когда пролог/эпилог не похож ни на одно из четырёх (например, тело
+/// `Unknown` — не шестое соглашение, а честный "не знаю": `signature` кладёт
+/// его, когда пролог/эпилог не похож ни на одно из пяти (например, тело
 /// ещё не проанализировано или это внешний импорт).
+///
+/// `Thiscall` — метод C++ на x86 (MSVC): `this` в `ecx`, остальное на стеке,
+/// снимает вызываемый. `edx` у него не параметр — модель `Fastcall`
+/// приписывала каждому такому методу лишний `edx`, а с ним — неопределённый
+/// аргумент у каждого вызова после другого вызова.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Convention {
     Win64,
     Cdecl,
     Stdcall,
     Fastcall,
+    Thiscall,
     Unknown,
 }
 
@@ -213,6 +219,20 @@ impl Abi {
         self.nonvolatile.contains(&slot)
     }
 
+    /// Целочисленные регистры аргументов по позиции для соглашения `conv`:
+    /// Win64 — `rcx rdx r8 r9`; x86 `fastcall` — `ecx edx`; `thiscall` —
+    /// только `ecx` (`this`); прочие x86 — ни одного (всё на стеке).
+    pub fn reg_args(&self, conv: Convention) -> &'static [Varnode] {
+        if self.bits == 64 {
+            return self.int_args;
+        }
+        match conv {
+            Convention::Fastcall => self.fastcall_args,
+            Convention::Thiscall => &self.fastcall_args[..1],
+            _ => &[],
+        }
+    }
+
     /// Смещение слота кадра для позиционного стекового аргумента `index`
     /// (0-based по всей сигнатуре, включая те, что ушли в регистры).
     /// `None`, если по этой позиции и этому соглашению аргумент лежит в
@@ -228,6 +248,8 @@ impl Abi {
             Convention::Cdecl | Convention::Stdcall => Some(4 + 4 * index as i64),
             Convention::Fastcall if index < 2 => None,
             Convention::Fastcall => Some(4 + 4 * (index - 2) as i64),
+            Convention::Thiscall if index < 1 => None,
+            Convention::Thiscall => Some(4 + 4 * (index - 1) as i64),
             Convention::Unknown if self.bits == 64 => {
                 self.stack_arg_offset(Convention::Win64, index)
             }
@@ -255,6 +277,7 @@ impl Abi {
             Convention::Win64 => Some((((offset - 40) / 8) + 4) as usize),
             Convention::Cdecl | Convention::Stdcall => Some(((offset - 4) / 4) as usize),
             Convention::Fastcall => Some((((offset - 4) / 4) + 2) as usize),
+            Convention::Thiscall => Some((((offset - 4) / 4) + 1) as usize),
             Convention::Unknown if self.bits == 64 => {
                 self.stack_arg_index(Convention::Win64, offset)
             }

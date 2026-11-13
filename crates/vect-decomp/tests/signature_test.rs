@@ -595,13 +595,12 @@ fn reading_the_low_half_of_ecx_is_still_a_parameter() {
     });
     let fr = analyze_frame(&ssa, &abi, budget()).value;
     let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
-    assert_eq!(s.convention, Convention::Fastcall);
+    // Только `ecx`: `thiscall` (для одного регистра — тот же контракт, что
+    // `fastcall`), и `edx`, которого никто не читал, параметром не становится.
+    assert_eq!(s.convention, Convention::Thiscall);
     assert_eq!(s.params[0].loc, ParamLoc::Reg(RCX));
     assert_eq!(s.params[0].confidence, Confidence::Confirmed);
-    // Два, а не один: у `Fastcall` список достраивается до двух регистровых
-    // позиций (правило «`purge / 4` плюс регистровые»), и вторая — гипотеза.
-    assert_eq!(s.count(), 2, "{:?}", s.params);
-    assert_eq!(s.params[1].confidence, Confidence::Hypothesis);
+    assert_eq!(s.count(), 1, "{:?}", s.params);
 }
 
 /// R15 не трогает x64 — и это пинуется, а не рассуждается.
@@ -689,7 +688,7 @@ fn a_phi_whose_output_an_operation_reads_is_a_use_of_the_entry_register() {
     let ssa = x86_phi_over_ecx(true);
     let fr = analyze_frame(&ssa, &abi, budget()).value;
     let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
-    assert_eq!(s.convention, Convention::Fastcall, "{:?}\n{ssa}", s.params);
+    assert_eq!(s.convention, Convention::Thiscall, "{:?}\n{ssa}", s.params);
     assert_eq!(s.params[0].loc, ParamLoc::Reg(RCX));
     assert_eq!(s.params[0].confidence, Confidence::Confirmed);
 }

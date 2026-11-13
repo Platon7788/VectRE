@@ -44,7 +44,7 @@ pub struct RetOut {
 #[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct SignatureOut {
     pub addr: u64,
-    /// `"win64"`, `"cdecl"`, `"stdcall"`, `"fastcall"`, `"unknown"`. На
+    /// `"win64"`, `"cdecl"`, `"stdcall"`, `"fastcall"`, `"thiscall"`, `"unknown"`. На
     /// 64 битах соглашение одно, и `"win64"` тут — не вывод анализа.
     pub convention: String,
     pub convention_confidence: String,

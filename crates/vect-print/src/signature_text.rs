@@ -39,6 +39,7 @@ fn convention_word(c: Convention) -> &'static str {
         Convention::Cdecl => "cdecl",
         Convention::Stdcall => "stdcall",
         Convention::Fastcall => "fastcall",
+        Convention::Thiscall => "thiscall",
         Convention::Unknown => "unknown",
     }
 }

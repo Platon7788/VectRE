@@ -125,9 +125,11 @@ plain!(StackPurge, 3, "stack_purge", "purge", 4, Now, false, vect_analysis::Stac
 // (`mov dl, x`) не чтение `edx`; регистровый аргумент вызова x86 — слово.
 // x86-wide-3: Local 10, Sig 8 — свой `edx` старшая половина только по форме
 // (старшее слово значения шире слова или константа).
-plain!(Local, 5, "local_facts", "local", 10, Now, false, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 6, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 8, Later, false, Partial<Signature>);
+// thiscall: Local 11, Calls 7, Sig 9 — соглашение `Thiscall` (`this` в `ecx`,
+// `edx` не параметр); перечисление `Convention` выросло.
+plain!(Local, 5, "local_facts", "local", 11, Now, false, LocalFacts);
+plain!(Calls, 6, "call_facts", "calls", 7, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 9, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -222,8 +224,9 @@ impl Product for Decompile {
     /// регистр — слово; младшее слово модульной арифметики считается в 32
     /// битах; `xmm` с одним узким скаляром — этот скаляр. 9 — x86-возврат
     /// EDX:EAX собирается в один `uint64_t` на каждом выходе. 10 — свой `edx`
-    /// старшая половина только по форме.
-    const VERSION: u32 = 10;
+    /// старшая половина только по форме. 11 — `thiscall`: у метода C++ нет
+    /// параметра `edx` и неопределённого аргумента после вызова.
+    const VERSION: u32 = 11;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

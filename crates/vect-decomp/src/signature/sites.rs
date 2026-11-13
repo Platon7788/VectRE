@@ -85,6 +85,7 @@ pub(crate) fn caller_site_in(
         .rev()
         .find(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
         .map(|o| o.addr);
+    let target_regs = target_registers(ssa, block, index);
     let positions = abi.int_args.len().max(abi.fastcall_args.len()).max(abi.float_args.len());
     for i in 0..positions {
         let int_reg = if abi.bits == 64 { abi.int_args.get(i) } else { abi.fastcall_args.get(i) };
@@ -98,6 +99,9 @@ pub(crate) fn caller_site_in(
         let defined = |r: Option<&Varnode>| {
             r.is_some_and(|&r| {
                 reaching(ssa, calls, entries, block, index, r).iter().any(|&v| {
+                    if target_regs.contains(&v) {
+                        return false;
+                    }
                     match ssa.values[v.index()].origin {
                         Origin::Op | Origin::Phi => true,
                         Origin::Call { at } => passed_on(abi, r, at, prev_call),
@@ -146,6 +150,47 @@ pub(crate) fn caller_site_in(
         ret_used,
         ret_hi,
     })
+}
+
+/// Values that name the target of an indirect call at `(block, index)`: the
+/// target itself (`call edx`) and the base of the load that reads it
+/// (`mov edx, [ecx]; call [edx + 8]` — `edx` is the vtable). Such a register
+/// was written for the call instruction, not for the callee, so it is no
+/// argument. The object one load further (`ecx`, `this`) stays a candidate.
+fn target_registers(ssa: &SsaFunc, block: usize, index: usize) -> Vec<ValueId> {
+    let ops = &ssa.blocks[block].ops;
+    let call = &ops[index];
+    let mut out = Vec::new();
+    if call.code != OpCode::CallInd {
+        return out;
+    }
+    let Some(Operand::Value(target)) = call.inputs.first().copied() else { return out };
+    out.push(target);
+    let def = |v: ValueId| ops[..index].iter().rev().find(|o| o.output == Some(v));
+    let Some(load) = def(target).filter(|o| o.code == OpCode::Load) else { return out };
+    let Some(Operand::Value(mut addr)) = load.inputs.first().copied() else { return out };
+    // `base + offset` (and copies of it) down to the base value.
+    for _ in 0..4 {
+        out.push(addr);
+        let Some(op) = def(addr) else { break };
+        let next = match op.code {
+            OpCode::Copy | OpCode::IntZExt | OpCode::SubPiece | OpCode::IntAdd | OpCode::IntSub => {
+                op.inputs.iter().find_map(|i| match i {
+                    Operand::Value(v) => Some(*v),
+                    Operand::Const { .. } => None,
+                })
+            }
+            _ => None,
+        };
+        let Some(next) = next else { break };
+        if !matches!(op.code, OpCode::Copy | OpCode::IntZExt | OpCode::SubPiece)
+            && op.inputs.iter().filter(|i| matches!(i, Operand::Value(_))).count() != 1
+        {
+            break;
+        }
+        addr = next;
+    }
+    out
 }
 
 /// Единственная оговорка к «положил — значит написал операцией» (R18,

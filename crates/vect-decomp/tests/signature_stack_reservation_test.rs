@@ -18,7 +18,7 @@ fn retained(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) {
     let frame = analyze_frame(&ssa, &abi, budget()).value;
     let sig = infer_signature(&ssa, &frame, &abi, &[], &[], budget());
     assert!(sig.done, "{:?}", sig.diagnostics);
-    assert_eq!(sig.value.convention, Convention::Fastcall);
+    assert_eq!(sig.value.convention, Convention::Thiscall);
     assert!(
         sig.value
             .params

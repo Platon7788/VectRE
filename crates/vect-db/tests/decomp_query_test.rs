@@ -352,11 +352,13 @@ fn the_three_x86_conventions_of_conv_are_read_off_the_stack_purge() {
     assert!(matches!(fast3.value.params[0].loc, ParamLoc::Reg(_)));
     assert!(matches!(fast3.value.params[1].loc, ParamLoc::Reg(_)));
     assert_eq!(fast3.value.params[2].loc, ParamLoc::Stack { offset: 4 });
-    // `fast1(int)`: соглашение — гипотеза (снимать нечего), позиций две.
+    // `fast1(int)`: один регистр `ecx`, снимать нечего — машинно это тот же
+    // контракт, что `thiscall`; `edx` не читается и параметром не считается
+    // (раньше модель `fastcall` достраивала его гипотезой).
     let fast1 = c.sig("fast1");
-    assert_eq!(fast1.value.convention, Convention::Fastcall);
+    assert_eq!(fast1.value.convention, Convention::Thiscall);
     assert_eq!(fast1.value.convention_confidence, Confidence::Hypothesis);
-    assert_eq!((fast1.value.count(), fast1.value.confirmed_count()), (2, 1));
+    assert_eq!((fast1.value.count(), fast1.value.confirmed_count()), (1, 1));
     // `std3` снимает аргументы сам — соглашение подтверждено, а не гипотеза.
     assert_eq!(c.sig("std3").value.convention_confidence, Confidence::Confirmed);
 
