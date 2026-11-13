@@ -18,11 +18,7 @@ pub(super) fn arg_places(
     op: &SsaOp,
     sites: &SiteCtx,
 ) -> Vec<ArgPlace> {
-    let target = match (op.code, op.inputs.first()) {
-        (OpCode::Call, Some(Operand::Const { value, .. })) => Some(*value),
-        _ => None,
-    };
-    if let Some(addr) = target
+    if let Some(addr) = sites.callee_key(ssa, op)
         && let Some(sig) = sites.callee(callees, addr)
     {
         return sig
@@ -67,13 +63,16 @@ pub(super) fn param_entries(vars: &[Var], sig: &Signature, out: &mut Vec<(VarId,
 /// сигнатурой — доказанная арность ([`Signature::confirmed_count`]),
 /// позиции за ней — гипотезы, выведенные по другим вызывающим; у вызова без
 /// сигнатуры — все места (это и так только то, что вызывающий определил).
-pub(super) fn required_args(callees: &[(u64, Signature)], op: &SsaOp, sites: &SiteCtx) -> usize {
-    match (op.code, op.inputs.first()) {
-        (OpCode::Call, Some(Operand::Const { value, .. })) => {
-            sites.callee(callees, *value).map_or(usize::MAX, Signature::confirmed_count)
-        }
-        _ => usize::MAX,
-    }
+pub(super) fn required_args(
+    ssa: &SsaFunc,
+    callees: &[(u64, Signature)],
+    op: &SsaOp,
+    sites: &SiteCtx,
+) -> usize {
+    sites
+        .callee_key(ssa, op)
+        .and_then(|k| sites.callee(callees, k))
+        .map_or(usize::MAX, Signature::confirmed_count)
 }
 
 /// Стековое место — исходящий аргумент этой точки вызова по кадру
@@ -304,7 +303,7 @@ impl Builder<'_> {
     /// в слоте есть запись, но это сохранённый регистр, а не аргумент).
     pub(super) fn call_places(&mut self, bi: usize, oi: usize, op: &SsaOp) -> Vec<ArgPlace> {
         let mut places = arg_places(self.ssa, self.frame, self.abi, self.callees, op, &self.sites);
-        let required = required_args(self.callees, op, &self.sites);
+        let required = required_args(self.ssa, self.callees, op, &self.sites);
         while places.len() > required
             && places.last().is_some_and(|&p| {
                 let (ssa, frame, abi) = (self.ssa, self.frame, self.abi);

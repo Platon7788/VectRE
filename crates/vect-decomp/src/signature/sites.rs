@@ -58,6 +58,19 @@ impl SiteCtx {
             .get(&addr)
             .map(|&i| &callees[i].1)
     }
+
+    /// Ключ сигнатуры цели вызова `op` в списке вызываемых: константная цель
+    /// `call f` — её адрес; `call [slot]` — адрес ячейки (сигнатура импорта
+    /// лежит в списке под адресом своего слота IAT).
+    pub(crate) fn callee_key(&self, ssa: &SsaFunc, op: &SsaOp) -> Option<u64> {
+        match (op.code, op.inputs.first()?) {
+            (OpCode::Call, Operand::Const { value, .. }) => Some(*value),
+            (OpCode::CallInd, Operand::Value(v)) => {
+                self.slot_loads.get_or_init(|| crate::high::slot_loads(ssa)).get(v).copied()
+            }
+            _ => None,
+        }
+    }
 }
 
 /// [`caller_site`] на заранее посчитанных картах функции.

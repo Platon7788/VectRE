@@ -388,6 +388,9 @@ pub(crate) struct SiteCtx {
     /// x86: читает ли операция младшие (архитектурные) байты значения —
     /// при первом вопросе ([`HighHalf::Read`]).
     hi_read: std::cell::OnceCell<Vec<bool>>,
+    /// Значение, загруженное из константной ячейки, → её адрес — при первом
+    /// вопросе ([`Self::callee_key`]: `call [slot]` импорта).
+    slot_loads: std::cell::OnceCell<ImageHashMap<ValueId, u64>>,
 }
 
 impl SiteCtx {
@@ -403,6 +406,7 @@ impl SiteCtx {
             writes: std::cell::OnceCell::new(),
             exit_hi: std::cell::OnceCell::new(),
             hi_read: std::cell::OnceCell::new(),
+            slot_loads: std::cell::OnceCell::new(),
         }
     }
 }

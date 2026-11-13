@@ -370,6 +370,34 @@ impl HighFunc {
     }
 }
 
+/// Values loaded from a constant cell → the cell's address (`call [slot]`
+/// of an import: the lifter puts `[disp32]` as `Copy const`, then `Load`).
+pub fn slot_loads(ssa: &SsaFunc) -> vect_ir::ImageHashMap<vect_ir::ValueId, u64> {
+    let mut consts: vect_ir::ImageHashMap<vect_ir::ValueId, u64> = Default::default();
+    for o in ssa.blocks.iter().flat_map(|b| &b.ops) {
+        if let (OpCode::Copy, Some(out), Some(Operand::Const { value, .. })) =
+            (o.code, o.output, o.inputs.first())
+        {
+            consts.insert(out, *value);
+        }
+    }
+    let mut loads = vect_ir::ImageHashMap::default();
+    for o in ssa.blocks.iter().flat_map(|b| &b.ops) {
+        if o.code != OpCode::Load {
+            continue;
+        }
+        let addr = match o.inputs.first() {
+            Some(Operand::Const { value, .. }) => Some(*value),
+            Some(Operand::Value(v)) => consts.get(v).copied(),
+            None => None,
+        };
+        if let (Some(out), Some(addr)) = (o.output, addr) {
+            loads.insert(out, addr);
+        }
+    }
+    loads
+}
+
 /// Построить VIR-High из SSA: однократные значения без разделяющего
 /// эффекта подставляются в дерево; φ, живые выходы и повторные использования
 /// остаются переменными. Аргументы прямого вызова — по сигнатуре цели, если
@@ -887,11 +915,10 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn call_ret(&mut self, op: &SsaOp, target: &CallTarget) -> Option<VarId> {
-        let CallTarget::Direct(addr) = *target else {
-            return None;
-        };
-        let ret = self.sites.callee(self.callees, addr)?.ret?;
+    fn call_ret(&mut self, op: &SsaOp, _target: &CallTarget) -> Option<VarId> {
+        // `call f` by its address, `call [slot]` of an import by its slot.
+        let key = self.sites.callee_key(self.ssa, op)?;
+        let ret = self.sites.callee(self.callees, key)?.ret?;
         let slot = match ret.kind {
             ValueKind::Int => self.abi.ret_int,
             ValueKind::Float => self.abi.ret_float?,

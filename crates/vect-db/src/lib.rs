@@ -140,6 +140,7 @@ mod iat_query;
 mod iat_slots;
 mod image_query;
 mod import_purge;
+mod import_sig;
 mod l2_memo;
 mod layout_query;
 mod listing_query;

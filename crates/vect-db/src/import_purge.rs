@@ -94,7 +94,7 @@ fn function_purge(f: &MsvcFunction) -> Option<u32> {
 }
 
 /// Stack bytes of one x86 argument; `None` when the name does not say.
-fn stack_size(t: &MsvcType) -> Option<u32> {
+pub(crate) fn stack_size(t: &MsvcType) -> Option<u32> {
     match t {
         MsvcType::Builtin { kind, .. } => match kind {
             Builtin::Int64 | Builtin::UnsignedInt64 | Builtin::Double | Builtin::LongDouble => {
@@ -117,7 +117,7 @@ fn pointer_size(p: &PointerType) -> Option<u32> {
     p.member_of.is_none().then_some(4)
 }
 
-fn is_float(t: &MsvcType) -> bool {
+pub(crate) fn is_float(t: &MsvcType) -> bool {
     matches!(
         t,
         MsvcType::Builtin { kind: Builtin::Float | Builtin::Double | Builtin::LongDouble, .. }

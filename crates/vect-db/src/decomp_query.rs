@@ -72,9 +72,9 @@ pub use transient::transient_divergence;
 pub(crate) use keeps::ssa_with_keeps;
 pub use local::{FrameFacts, LocalFacts, frame_facts, local_facts, local_signature, local_summary};
 use provenance::{inherit, inherit_all};
-use signature_query::direct_calls_of;
 pub(crate) use signature_query::signature_compute;
 pub use signature_query::{CallFacts, call_facts, caller_sites, cap_cycle, signature};
+use signature_query::{direct_calls_of, import_slot_signature, slot_calls_of};
 pub use summary_query::summary;
 
 /// ABI образа: `bits` только из `ImageInput.parsed`, как у `disassembler`.
@@ -252,14 +252,33 @@ pub(crate) fn high_value<'db>(
     let self_sig = signature(db, img, f);
     let found = functions(db, img);
     let mut callees: Vec<(u64, Signature)> = Vec::new();
-    let mut callee_status = Vec::new();
+    // A callee's diagnostics are its own: they come labelled with the callee,
+    // so the caller's list never shows a foreign address as if it were here.
+    let mut callee_status: Vec<(bool, Vec<Diagnostic>)> = Vec::new();
     for (_, target) in direct_calls_of(ssa) {
         if found.binary_search(&target).is_err() {
             continue;
         }
         let sig = signature(db, img, Function::new(db, target));
-        callee_status.push(sig);
+        let labelled = sig
+            .diagnostics
+            .iter()
+            .map(|d| Diagnostic {
+                message: format!("в вызываемой {target:#x}: {}", d.message),
+                ..d.clone()
+            })
+            .collect();
+        callee_status.push((sig.done, labelled));
         callees.push((target, sig.value.clone()));
+    }
+    // Imports called through their IAT slot: the declaration from the name.
+    for (_, slot) in slot_calls_of(ssa) {
+        if callees.iter().any(|&(k, _)| k == slot) {
+            continue;
+        }
+        if let Some(sig) = import_slot_signature(db, img, slot) {
+            callees.push((slot, sig));
+        }
     }
     let budget = Budget::deterministic(Profile::Default);
     let mut p = build_high(ssa, &fr.value, &abi_of(db, img), &self_sig.value, &callees, budget);
@@ -267,7 +286,7 @@ pub(crate) fn high_value<'db>(
         &mut p,
         [(fr.done, fr.diagnostics.as_slice()), (self_sig.done, self_sig.diagnostics.as_slice())]
             .into_iter()
-            .chain(callee_status.iter().map(|sig| (sig.done, sig.diagnostics.as_slice()))),
+            .chain(callee_status.iter().map(|(done, d)| (*done, d.as_slice()))),
     );
     let mut meter = Meter::new(budget);
     if let Err(e) = simplify(&mut p.value, &mut meter) {

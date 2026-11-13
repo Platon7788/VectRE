@@ -498,3 +498,25 @@ pub(super) fn direct_calls_of(ssa: &SsaFunc) -> impl Iterator<Item = (u64, u64)>
         }
     })
 }
+
+/// `call [slot]` through a constant cell: `(call address, slot)` — the slot an
+/// import's signature is keyed by ([`crate::import_sig`]).
+pub(super) fn slot_calls_of(ssa: &SsaFunc) -> Vec<(u64, u64)> {
+    let loads = vect_decomp::high::slot_loads(ssa);
+    ssa.blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .filter(|op| op.code == OpCode::CallInd)
+        .filter_map(|op| match op.inputs.first() {
+            Some(Operand::Value(v)) => loads.get(v).map(|&slot| (op.addr, slot)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The signature of the import a slot names, from its decorated name.
+pub(super) fn import_slot_signature(db: &dyn Db, img: ImageInput, slot: u64) -> Option<Signature> {
+    let token = crate::iat_query::iat_name(db, img, slot).ok()?.token;
+    let name = token.rsplit_once('!').map_or(token.as_str(), |(_, n)| n);
+    crate::import_sig::import_signature(name, img.parsed(db).bits())
+}
