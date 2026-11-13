@@ -3,6 +3,7 @@ use super::*;
 mod low_division;
 mod native_environment;
 mod nested_slices;
+pub(super) mod store_slice;
 
 /// The low 32 bits of a 64-bit product of extended 32-bit values equal
 /// their unsigned 32-bit product, for both sign and zero extension. Print
@@ -329,7 +330,7 @@ fn byte_slice(
         {
             let left = byte_slice(high, args[0], 0, size, depth + 1, budget)?;
             let right = byte_slice(high, args[1], 0, size, depth + 1, budget)?;
-            Some(narrow_op(high, code, [left, right], size))
+            Some(fold_bitwise(high, code, left, right, size))
         }
         ExprKind::Op { code: code @ (OpCode::IntNegate | OpCode::IntNot), args, .. }
             if offset == 0 && !identity && args.len() == 1 && expr_size(high, args[0]) == width =>
@@ -357,6 +358,37 @@ fn byte_slice(
         _ if identity => Some(source),
         _ => Some(slice_expr(high, source, offset, size)),
     }
+}
+
+/// A narrowed bitwise operation with a constant operand that decides it:
+/// `x & 0` (the slice of `v & 0xFFFFFF00`) is `0`, `x | 0`, `x ^ 0` and
+/// `x & ~0` are `x`, `x | ~0` is `~0`. A dropped operand must be pure.
+fn fold_bitwise(
+    high: &mut HighFunc,
+    code: OpCode,
+    left: ExprId,
+    right: ExprId,
+    size: u16,
+) -> ExprId {
+    let ones = const_in_width(u64::MAX, size);
+    let value = |high: &HighFunc, e: ExprId| match high.expr(e) {
+        ExprKind::Const { value, .. } => Some(const_in_width(*value, size)),
+        _ => None,
+    };
+    for (c, other) in [(left, right), (right, left)] {
+        let Some(k) = value(high, c) else { continue };
+        let keep = match (code, k) {
+            (OpCode::IntOr | OpCode::IntXor, 0) => Some(other),
+            (OpCode::IntAnd, k) if k == ones => Some(other),
+            (OpCode::IntAnd, 0) if identities::pure(high, other) => Some(c),
+            (OpCode::IntOr, k) if k == ones && identities::pure(high, other) => Some(c),
+            _ => None,
+        };
+        if let Some(e) = keep {
+            return e;
+        }
+    }
+    narrow_op(high, code, [left, right], size)
 }
 
 fn narrow_op<const N: usize>(

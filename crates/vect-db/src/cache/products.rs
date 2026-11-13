@@ -225,8 +225,9 @@ impl Product for Decompile {
     /// битах; `xmm` с одним узким скаляром — этот скаляр. 9 — x86-возврат
     /// EDX:EAX собирается в один `uint64_t` на каждом выходе. 10 — свой `edx`
     /// старшая половина только по форме. 11 — `thiscall`: у метода C++ нет
-    /// параметра `edx` и неопределённого аргумента после вызова.
-    const VERSION: u32 = 11;
+    /// параметра `edx` и неопределённого аргумента после вызова. 12 — узкая
+    /// запись берёт срез значения (`mov al, [s]; mov [d], al` — копия байта).
+    const VERSION: u32 = 12;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

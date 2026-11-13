@@ -240,6 +240,7 @@ fn emit_c_impl(
     let wide_ret = wide_return::compose(&mut projected, sig, &abi);
     let mut lowered = out_of_ssa::out_of_ssa(&projected, st, &abi, ret_slot(sig, &abi), addr);
     return_bits::project(&mut lowered.high, &lowered.returns, sig, st);
+    return_bits::store_slice::fold(&mut lowered.high, st, &lowered.returns, &lowered.prologue);
     let high = &lowered.high;
     let mut p = Printer::new(abi, types, names);
     p.cap = max_bytes;
