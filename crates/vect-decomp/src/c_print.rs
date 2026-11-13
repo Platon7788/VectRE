@@ -53,6 +53,7 @@ mod import_targets;
 mod lanes;
 mod liveness;
 mod memory;
+mod param_copies;
 mod printer;
 mod return_bits;
 mod saves;
@@ -288,6 +289,13 @@ fn emit_c_impl(
     let returns: Vec<VarId> = lowered.returns.values().copied().collect();
     p.frame.dead = dead::find(high, st, &p.abi, &p.frame, &lowered.prologue, &returns);
     memory::snapshots(&mut lowered.high, &p.frame.memory);
+    // A local that is a parameter prints under its name ([`param_copies`]).
+    let aliases =
+        param_copies::find(&p, &lowered.high, st, &lowered.returns, &lowered.prologue, sig);
+    for (v, name) in aliases {
+        lowered.high.vars[v.index()].name = name;
+        p.elided_vars.insert(v);
+    }
     let high = &lowered.high;
     p.used_vars = reachable_print_vars(high, st, &p.abi, &p.frame);
     for s in &lowered.prologue {
@@ -296,8 +304,9 @@ fn emit_c_impl(
     for v in lowered.returns.values() {
         p.used_vars.insert(*v);
     }
-    p.import_targets = import_targets::find(&p, high, st, &lowered.returns, &lowered.prologue);
-    for v in &p.import_targets {
+    let targets = import_targets::find(&p, high, st, &lowered.returns, &lowered.prologue);
+    p.elided_vars.extend(targets);
+    for v in &p.elided_vars {
         p.used_vars.remove(v);
     }
     let (unread, undeclared) =
@@ -763,7 +772,7 @@ fn emit_dispatch_copies(p: &mut Printer, high: &HighFunc, d: BlockId, indent: u3
 /// месте их чтения печать пишет `&слот` ([`stack_address`]).
 fn emit_assign(p: &mut Printer, high: &HighFunc, dst: VarId, src: ExprId, addr: u64, indent: u32) {
     let var = &high.vars[dst.index()];
-    if p.frame.elides_assign(high, dst, src, &p.abi) || p.import_targets.contains(&dst) {
+    if p.frame.elides_assign(high, dst, src, &p.abi) || p.elided_vars.contains(&dst) {
         return;
     }
     p.last_src.insert(dst, src);
@@ -914,9 +923,10 @@ struct Printer<'a> {
     /// Не-φ переменная с ровно одним `Assign` → его источник (только при
     /// `imports`).
     single_defs: HashMap<VarId, ExprId>,
-    /// Variables that only name an import call's target ([`import_targets`]):
-    /// neither declared nor assigned.
-    import_targets: HashSet<VarId>,
+    /// Variables neither declared nor assigned: one that only names an import
+    /// call's target ([`import_targets`]), a local that is a parameter
+    /// ([`param_copies`], printed under the parameter's name).
+    elided_vars: HashSet<VarId>,
     /// Call results nobody reads: the call prints without `v = `.
     unread_rets: HashSet<VarId>,
     param_ty: HashMap<usize, TypeId>,

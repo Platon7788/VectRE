@@ -1,0 +1,175 @@
+//! A copy of a parameter that never changes is the parameter.
+//!
+//! `push esi; mov esi, [ebp+8]` / `mov edi, ecx` keep parameters in
+//! callee-saved registers, and out-of-SSA materializes those registers as
+//! locals: `v22 = a1; v39 = a0;` and then only `v22`, `v39` in the body.
+//! When the local is assigned exactly once, in the entry block before any
+//! read of it, from a parameter that is never assigned itself, every read of
+//! the local reads the parameter's value — the local is the parameter: it
+//! prints under the parameter's name and its copy is neither declared nor
+//! assigned (`*(uint32_t *)(a1 + 88)`, `return a0;`).
+use super::*;
+
+/// After out-of-SSA, once the frame binds parameter slots: each local that
+/// is a parameter, with the parameter's C name.
+pub(in crate::c_print) fn find(
+    p: &Printer,
+    high: &HighFunc,
+    st: &Structured,
+    returns: &rustc_hash::FxHashMap<BlockId, VarId>,
+    prologue: &[Stmt],
+    sig: &Signature,
+) -> Vec<(VarId, String)> {
+    let abi = &p.abi;
+    let mut out = Vec::new();
+    let Some(entry) = high.entry.and_then(|id| high.blocks.iter().position(|b| b.id == id)) else {
+        return out;
+    };
+    let Some((_, defs)) = return_bits::store_slice::uses(high, st, returns, prologue) else {
+        return out;
+    };
+    let untouched = untouched_arg_slots(high, prologue, abi);
+    for (si, s) in high.blocks[entry].stmts.iter().enumerate() {
+        let Stmt::Assign { dst, src, .. } = s else { continue };
+        let var = &high.vars[dst.index()];
+        let local = matches!(var.origin, VarOrigin::Scratch | VarOrigin::LiveOut { .. });
+        if !local || defs.get(dst) != Some(&1) {
+            continue;
+        }
+        let (name, index) = match parameter_of(high, *src, abi) {
+            Some(Source::Var(param)) if !defs.contains_key(&param) => {
+                let VarOrigin::Param { index } = high.vars[param.index()].origin else { continue };
+                (var_c_name(&high.vars[param.index()]), index)
+            }
+            Some(Source::Slot(off)) if untouched(off) => match p.frame.params.get(&off) {
+                Some(&index) => (format!("a{index}"), index),
+                None => continue,
+            },
+            _ => continue,
+        };
+        // The alias is the parameter as C declares it: the copy, the local
+        // and the declaration are one width (`v = (uint32_t)a0` of a 64-bit
+        // `a0` is its low half, not `a0`).
+        let Some(declared) = sig.params.iter().find(|q| q.index == index).map(|q| q.size) else {
+            continue;
+        };
+        if expr_size(high, *src) != declared || hint_size(&var.hint) != declared {
+            continue;
+        }
+        // No read of the local earlier in the entry block (nor in the
+        // prologue): the copy then precedes every read.
+        let earlier = high.blocks[entry].stmts[..si].iter().chain(prologue);
+        if earlier.into_iter().any(|s| stmt_reads(high, s, *dst)) {
+            continue;
+        }
+        out.push((*dst, name));
+    }
+    out
+}
+
+/// Where a copy's value comes from.
+enum Source {
+    /// A register parameter's entry value.
+    Var(VarId),
+    /// A stack argument slot (frame offset above the return address).
+    Slot(i64),
+}
+
+/// The parameter a copy source names: the parameter itself, a read of its
+/// stack argument slot, or its low bytes (`SubPiece(a, 0)`, an extension or
+/// a `Copy` of it).
+fn parameter_of(high: &HighFunc, src: ExprId, abi: &Abi) -> Option<Source> {
+    let mut e = src;
+    for _ in 0..3 {
+        match *high.expr(e) {
+            ExprKind::Var(v) => {
+                return matches!(high.vars[v.index()].origin, VarOrigin::Param { .. })
+                    .then_some(Source::Var(v));
+            }
+            ExprKind::Load { addr, class, .. } => {
+                let off = frame_slot(high, addr, class, abi)?;
+                return (off >= i64::from(abi.ptr)).then_some(Source::Slot(off));
+            }
+            // An extension changes the value: no alias through it.
+            ExprKind::Op { code: OpCode::Copy, ref args, .. } if args.len() == 1 => e = args[0],
+            ExprKind::Op { code: OpCode::SubPiece, ref args, .. }
+                if args.len() == 2
+                    && matches!(high.expr(args[1]), ExprKind::Const { value: 0, .. }) =>
+            {
+                e = args[0];
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether the stack argument slot at a frame offset keeps its entry value:
+/// no store anywhere reaches it, and no frame address in the argument area
+/// leaves in a call argument (a callee could write through it).
+fn untouched_arg_slots(
+    high: &HighFunc,
+    prologue: &[Stmt],
+    abi: &Abi,
+) -> impl Fn(i64) -> bool + use<> {
+    let ptr = i64::from(abi.ptr);
+    let mut stored: Vec<(i64, i64)> = Vec::new();
+    let mut escapes = false;
+    for s in high.blocks.iter().flat_map(|b| &b.stmts).chain(prologue) {
+        match s {
+            Stmt::Store { addr, size, class, .. } => match frame_slot(high, *addr, *class, abi) {
+                Some(off) => stored.push((off, off + i64::from(*size))),
+                // A store whose target is not a known frame slot but is
+                // computed from the stack pointer could reach any slot.
+                None if stack_address(high, *addr, abi).is_some() => escapes = true,
+                None => {}
+            },
+            Stmt::Call { args, .. } => {
+                escapes |=
+                    args.iter().any(|&a| stack_address(high, a, abi).is_some_and(|o| o >= ptr));
+            }
+            _ => {}
+        }
+    }
+    move |off: i64| !escapes && !stored.iter().any(|&(lo, hi)| lo < off + ptr && off < hi)
+}
+
+fn stmt_reads(high: &HighFunc, s: &Stmt, v: VarId) -> bool {
+    let roots: Vec<ExprId> = match s {
+        Stmt::Assign { src, .. } => vec![*src],
+        Stmt::Store { addr, val, .. } => vec![*addr, *val],
+        Stmt::Call { target, args, .. } => {
+            let mut r = args.clone();
+            if let CallTarget::Indirect(e) = target {
+                r.push(*e);
+            }
+            r
+        }
+        Stmt::Branch { cond, .. } => cond.iter().copied().collect(),
+        Stmt::Return { val, .. } => val.iter().copied().collect(),
+        Stmt::JumpInd { target, .. } => vec![*target],
+    };
+    let mut stack = roots;
+    let mut seen = HashSet::new();
+    while let Some(e) = stack.pop() {
+        if seen.len() > 1 << 12 || !seen.insert(e) {
+            continue;
+        }
+        match high.expr(e) {
+            ExprKind::Var(x) if *x == v => return true,
+            ExprKind::Var(_) | ExprKind::Const { .. } => {}
+            ExprKind::Op { args, .. } => stack.extend(args.iter().copied()),
+            ExprKind::Load { addr, .. } => stack.push(*addr),
+        }
+    }
+    false
+}
+
+fn hint_size(hint: &TypeHint) -> u16 {
+    match *hint {
+        TypeHint::Unsigned { size }
+        | TypeHint::Signed { size }
+        | TypeHint::Pointer { size }
+        | TypeHint::Unknown { size } => size,
+    }
+}
