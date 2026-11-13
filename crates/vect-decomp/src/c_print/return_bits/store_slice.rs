@@ -131,11 +131,11 @@ fn vars_of(high: &HighFunc, root: ExprId, out: &mut HashSet<VarId>) {
     }
 }
 
-type Counts = HashMap<VarId, u32>;
+pub(in crate::c_print) type Counts = HashMap<VarId, u32>;
 
 /// Reads (per root, each variable once — `1` means one root names it; a
 /// returned variable counts twice) and definitions. `None` past the budget.
-fn uses(
+pub(in crate::c_print) fn uses(
     high: &HighFunc,
     st: &Structured,
     returns: &rustc_hash::FxHashMap<BlockId, VarId>,

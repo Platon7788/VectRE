@@ -97,3 +97,42 @@ fn no_symbol_span_past_the_print_cap() {
         assert_eq!(text_of(&d, s.line, s.col_start, s.col_end), want);
     }
 }
+
+/// `v = *(slot); call v` (x86 `call dword [slot]`): the call prints by the
+/// import's name, and the variable that only carried the target is neither
+/// declared nor assigned — no dead `v = *(uint64_t *)slot;` line.
+#[test]
+fn a_variable_that_only_names_an_import_target_is_not_printed() {
+    let mut h = HighFunc::empty();
+    let a0 =
+        h.intern_var("a0".into(), TypeHint::Unknown { size: 8 }, VarOrigin::Param { index: 0 });
+    let arg = h.intern(ExprKind::Var(a0));
+    let slot = h.intern(ExprKind::Const { value: SLOT, size: 8 });
+    let load =
+        h.intern(ExprKind::Load { addr: slot, size: 8, class: AliasClass::Global { addr: SLOT } });
+    let v = h.intern_var("v1".into(), TypeHint::Unknown { size: 8 }, VarOrigin::Scratch);
+    let target = h.intern(ExprKind::Var(v));
+    let id = BlockId::after([]);
+    h.entry = Some(id);
+    let stmts = vec![
+        Stmt::Assign { dst: v, src: load, addr: ENTRY },
+        Stmt::Call {
+            target: CallTarget::Indirect(target),
+            args: vec![arg],
+            ret: None,
+            addr: ENTRY + 4,
+        },
+        Stmt::Return { val: None, addr: ENTRY + 8 },
+    ];
+    h.blocks.push(HighBlock {
+        id,
+        start: ENTRY,
+        end: ENTRY + 9,
+        succs: vec![],
+        preds: vec![],
+        stmts,
+    });
+    let d = printed(&h, None);
+    assert!(d.text.contains("CreateFileW(a0)"), "{}", d.text);
+    assert!(!d.text.contains("v1"), "{}", d.text);
+}

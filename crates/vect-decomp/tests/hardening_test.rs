@@ -441,8 +441,8 @@ fn an_indirect_call_is_a_leaf_not_an_opaque_region() {
 
 /// DEC-4: `call [slot]` через ячейку IAT — имя импорта из карты `imports`
 /// `emit_c_named`, и прямо (`Load` в цели), и через переменную с
-/// единственным определением (`v = *(slot); call v`). Само чтение в
-/// переменную печатается как было; адрес не из карты — прежняя форма.
+/// единственным определением (`v = *(slot); call v`). Переменная, что только
+/// несёт цель, не печатается; адрес не из карты — прежняя форма.
 #[test]
 fn an_indirect_call_through_an_iat_slot_prints_the_import_name() {
     let mut h = HighFunc::empty();
@@ -492,7 +492,9 @@ fn an_indirect_call_through_an_iat_slot_prints_the_import_name() {
     let sig = Signature::bottom(&abi);
     let c = vect_decomp::emit_c_named(&h, &p.value, &sig, 0x1000, 64, None, None, Some(&imports));
     assert!(c.text.contains("    CreateFileW(a0);"), "{}", c.text);
-    assert!(c.text.contains("v1 = *(uint64_t *)0x140002008;"), "{}", c.text);
+    // The variable only carried the named target: neither declared nor
+    // assigned (the named call is the slot read).
+    assert!(!c.text.contains("v1"), "{}", c.text);
     assert!(c.text.contains("    CloseHandle(a0);"), "{}", c.text);
     assert!(c.text.contains("((void (*)())(*(uint64_t *)0x140003000))(a0);"), "{}", c.text);
 

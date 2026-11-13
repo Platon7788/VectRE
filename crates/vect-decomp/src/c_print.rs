@@ -49,6 +49,7 @@ pub(crate) use frame_slots::{expr_is_sp_fp, is_sp_fp_id, stack_offset};
 pub(crate) use frame_use::frame_address_store;
 use frame_use::{FrameUse, stack_address};
 mod identities;
+mod import_targets;
 mod lanes;
 mod liveness;
 mod memory;
@@ -294,6 +295,10 @@ fn emit_c_impl(
     }
     for v in lowered.returns.values() {
         p.used_vars.insert(*v);
+    }
+    p.import_targets = import_targets::find(&p, high, st, &lowered.returns, &lowered.prologue);
+    for v in &p.import_targets {
+        p.used_vars.remove(v);
     }
     environment::declare(&mut p, high);
     semantic::declare(&mut p, high, st, sig);
@@ -752,7 +757,7 @@ fn emit_dispatch_copies(p: &mut Printer, high: &HighFunc, d: BlockId, indent: u3
 /// месте их чтения печать пишет `&слот` ([`stack_address`]).
 fn emit_assign(p: &mut Printer, high: &HighFunc, dst: VarId, src: ExprId, addr: u64, indent: u32) {
     let var = &high.vars[dst.index()];
-    if p.frame.elides_assign(high, dst, src, &p.abi) {
+    if p.frame.elides_assign(high, dst, src, &p.abi) || p.import_targets.contains(&dst) {
         return;
     }
     p.last_src.insert(dst, src);
@@ -903,6 +908,9 @@ struct Printer<'a> {
     /// Не-φ переменная с ровно одним `Assign` → его источник (только при
     /// `imports`).
     single_defs: HashMap<VarId, ExprId>,
+    /// Variables that only name an import call's target ([`import_targets`]):
+    /// neither declared nor assigned.
+    import_targets: HashSet<VarId>,
     param_ty: HashMap<usize, TypeId>,
     param_alias: crate::infer::ParamAliases,
     /// Вложенность текущего [`emit_expr`] и число узлов выражения верхнего
