@@ -127,9 +127,11 @@ plain!(StackPurge, 3, "stack_purge", "purge", 4, Now, false, vect_analysis::Stac
 // (старшее слово значения шире слова или константа).
 // thiscall: Local 11, Calls 7, Sig 9 — соглашение `Thiscall` (`this` в `ecx`,
 // `edx` не параметр); перечисление `Convention` выросло.
-plain!(Local, 5, "local_facts", "local", 11, Now, false, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 7, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 9, Later, false, Partial<Signature>);
+// import-purge: Local 12, Calls 8, Sig 10 — снятия импортов по именам
+// меняют SP за вызовами, а с ним кадр и всё ниже.
+plain!(Local, 5, "local_facts", "local", 12, Now, false, LocalFacts);
+plain!(Calls, 6, "call_facts", "calls", 8, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 10, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -187,8 +189,10 @@ impl Product for CallPurges {
     const TAG: Tag = tag("cpurges");
     /// 2 — F30c: вызов x86-пробы alloca снятия не спрашивает (сдвиг в Low).
     /// 3 — purge-infer: снятия импортов и `call reg` выводятся из баланса
-    /// стека (только доказанные, `purge_infer_gate`).
-    const VERSION: u32 = 3;
+    /// стека (только доказанные, `purge_infer_gate`). 4 — снятие импорта по
+    /// декорированному имени (`__thiscall`/`__stdcall` MSVC, `_Name@N`),
+    /// в том числе через переходник `jmp [slot]`.
+    const VERSION: u32 = 4;
     const CHECK: Check = Check::Now;
     type Value = ImageHashMap<u64, u32>;
     fn encode(v: &Self::Value) -> Option<Vec<u8>> {
@@ -227,7 +231,8 @@ impl Product for Decompile {
     /// старшая половина только по форме. 11 — `thiscall`: у метода C++ нет
     /// параметра `edx` и неопределённого аргумента после вызова. 12 — узкая
     /// запись берёт срез значения (`mov al, [s]; mov [d], al` — копия байта).
-    const VERSION: u32 = 12;
+    /// 13 — снятие стека импорта по декорированному имени.
+    const VERSION: u32 = 13;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

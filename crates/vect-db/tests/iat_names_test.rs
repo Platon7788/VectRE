@@ -37,7 +37,7 @@ fn memory_layout(file: &[u8]) -> Vec<u8> {
 fn app() -> Vec<u8> {
     let mut b = memory_layout(&pe_fixture::x86().with_base(MAIN).build());
     b.resize(IDATA2 as usize + 0x1000, 0);
-    let values = [FOO, FOO, FOO, DLL + 0x1004, RW + 0x10, 0x7000_0000, FOO];
+    let values = [FOO, FOO, FOO, DLL + 0x1004, RW + 0x10, 0x7000_0000, FOO, RW + 0x20, RW + 0x30];
     for (k, v) in values.into_iter().enumerate() {
         w32(&mut b, IAT as usize + 4 * k, v as u32);
     }
@@ -106,7 +106,15 @@ fn folder() -> PathBuf {
         .build();
     write("fwd.dll", &memory_layout(&fwd));
     let rw_name = format!("region_{RW:016X}_00001000_RW.bin");
-    write(&rw_name, &[0x90; 0x1000]);
+    // `RW + 0x20`: a redirect stub `jmp dword [RW + 0x40]`, the cell holding
+    // `lib.dll!Foo`; `RW + 0x30`: `jmp dword [RW + 0x44]` into lib.dll past
+    // its export (a hook) — no name.
+    let mut rw = vec![0x90u8; 0x1000];
+    rw[0x20..0x26].copy_from_slice(&[0xFF, 0x25, 0x40, 0, 0x90, 0]);
+    rw[0x30..0x36].copy_from_slice(&[0xFF, 0x25, 0x44, 0, 0x90, 0]);
+    rw[0x40..0x44].copy_from_slice(&(FOO as u32).to_le_bytes());
+    rw[0x44..0x48].copy_from_slice(&((DLL + 0x1004) as u32).to_le_bytes());
+    write(&rw_name, &rw);
     let size = pe_fixture::SIZE_OF_IMAGE;
     write(
         "dump_manifest.json",
@@ -165,6 +173,11 @@ fn a_slot_is_named_by_the_loaded_address_and_the_dumpers_table_is_its_witness() 
     // пути согласны через форвардер.
     let n = name(6).unwrap();
     assert_eq!((n.token.as_str(), n.source), ("lib.dll!Foo", IatSource::Both));
+    // 7: a stub outside the modules jumps through a cell onto `Foo`.
+    let n = name(7).unwrap();
+    assert_eq!((n.token.as_str(), n.source), ("lib.dll!Foo", IatSource::Stub(RW + 0x20)));
+    // 8: the stub lands inside lib.dll but not on an export — no name.
+    assert!(matches!(name(8), Err(IatUnnamed::OutsideModules { value }) if value == RW + 0x30));
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

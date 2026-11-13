@@ -61,6 +61,10 @@ pub fn call_purges<'db>(
 pub struct PurgeSites {
     /// Вызов → снятие по телу вызываемого в образе (`ret N`, в том числе 0).
     pub by_body: ImageHashMap<u64, u32>,
+    /// Вызов импорта → снятие по его декорированному имени (`__thiscall`
+    /// с параметрами по имени MSVC, `_Name@N`): тела нет, но объявление,
+    /// которое видел компилятор, названо ([`crate::import_purge`]).
+    pub by_name: ImageHashMap<u64, u32>,
     /// Вызовы, чьего снятия по телу не узнать: импорт, регистр, цель вне
     /// `functions` или без согласного `ret N`.
     pub unknown: Vec<u64>,
@@ -74,12 +78,22 @@ pub struct PurgeSites {
 pub fn purge_sites(db: &dyn Db, img: ImageInput, low: &LiftedFunc) -> PurgeSites {
     let found = functions(db, img);
     let mut sites = PurgeSites::default();
-    for (id, op) in low.ir.ops() {
-        let at = low.ir.addr_of(id);
+    let x86 = low.bits == 32;
+    let ops: Vec<(u64, &vect_ir::Op)> =
+        low.ir.ops().map(|(id, op)| (low.ir.addr_of(id), op)).collect();
+    for (i, &(at, op)) in ops.iter().enumerate() {
         let target = match op.code {
             OpCode::Call => op.inputs.first().filter(|t| t.space == Space::Const),
             OpCode::CallInd => {
-                sites.unknown.push(at);
+                // `call [slot]` through the import table: the import's name.
+                let insn: Vec<&vect_ir::Op> =
+                    ops[..i].iter().rev().take_while(|(a, _)| *a == at).map(|&(_, o)| o).collect();
+                match x86.then(|| slot_of(&insn, op)).flatten().and_then(|s| named(db, img, s)) {
+                    Some(p) => {
+                        sites.by_name.insert(at, p);
+                    }
+                    None => sites.unknown.push(at),
+                }
                 continue;
             }
             _ => continue,
@@ -95,10 +109,54 @@ pub fn purge_sites(db: &dyn Db, img: ImageInput, low: &LiftedFunc) -> PurgeSites
                 sites.by_body.insert(at, p);
             }
             Some(StackEffect::Reshapes) => sites.reshaping.push(at),
-            Some(StackEffect::Unknown) | None => sites.unknown.push(at),
+            Some(StackEffect::Unknown) | None => {
+                // `call thunk` where the thunk is `jmp [slot]`.
+                match x86.then(|| thunk_slot(db, img, target.offset)).flatten() {
+                    Some(p) => {
+                        sites.by_name.insert(at, p);
+                    }
+                    None => sites.unknown.push(at),
+                }
+            }
         }
     }
     sites
+}
+
+/// The constant cell an indirect call loads its target from, within the
+/// call instruction's own operations `insn` (`call dword [disp32]`).
+fn slot_of(insn: &[&vect_ir::Op], call: &vect_ir::Op) -> Option<u64> {
+    let via = *call.inputs.first()?;
+    let addr = insn
+        .iter()
+        .find(|o| o.code == OpCode::Load && o.output == Some(via))?
+        .inputs
+        .first()
+        .copied()?;
+    if addr.space == Space::Const {
+        return Some(addr.offset);
+    }
+    insn.iter()
+        .find(|o| o.output == Some(addr) && o.code == OpCode::Copy)
+        .and_then(|o| o.inputs.first())
+        .filter(|c| c.space == Space::Const)
+        .map(|c| c.offset)
+}
+
+/// The purge of the import named by the IAT cell `slot`.
+fn named(db: &dyn Db, img: ImageInput, slot: u64) -> Option<u32> {
+    let token = crate::iat_query::iat_name(db, img, slot).ok()?.token;
+    let name = token.rsplit_once('!').map_or(token.as_str(), |(_, n)| n);
+    crate::import_purge::import_purge(name)
+}
+
+/// A thunk `jmp dword [slot]` (`FF 25 disp32`) at `addr`: its import's purge.
+fn thunk_slot(db: &dyn Db, img: ImageInput, addr: u64) -> Option<u32> {
+    let bytes = img.parsed(db).bytes_at(addr, 6)?;
+    match bytes.as_ref() {
+        [0xFF, 0x25, a, b, c, d] => named(db, img, u64::from(u32::from_le_bytes([*a, *b, *c, *d]))),
+        _ => None,
+    }
 }
 
 /// Таблица [`call_purges`] по готовому Low `low` — общая с транзитным
@@ -106,7 +164,7 @@ pub fn purge_sites(db: &dyn Db, img: ImageInput, low: &LiftedFunc) -> PurgeSites
 fn purges_of(db: &dyn Db, img: ImageInput, low: &LiftedFunc) -> ImageHashMap<u64, u32> {
     let sites = purge_sites(db, img, low);
     let mut purges: ImageHashMap<u64, u32> =
-        sites.by_body.into_iter().filter(|&(_, p)| p != 0).collect();
+        sites.by_body.into_iter().chain(sites.by_name).filter(|&(_, p)| p != 0).collect();
     // x86: снятие остальных — из баланса стека самой функции
     // (`vect_analysis::infer_call_purges`). Берутся только доказанные: догадка
     // по месту вызова, которую не задают ни уравнения, ни очистка за вызовом,

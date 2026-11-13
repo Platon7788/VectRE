@@ -42,6 +42,11 @@ pub enum IatSource {
     /// Только таблица импорта образа: PE-файл (адресов загрузчика в нём нет)
     /// или минидамп, у которого путь 2 невозможен.
     Table,
+    /// Загрузчик через заглушку: слот ведёт в память вне модулей, а она —
+    /// прыжками `jmp [mem]` / `jmp rel32` / `push imm; ret` — ровно на
+    /// начало экспорта (перенаправление импортов протектором или хуком).
+    /// Поле — адрес заглушки.
+    Stub(u64),
 }
 
 impl IatSource {
@@ -54,6 +59,7 @@ impl IatSource {
             IatSource::LoaderOverDumper(d) => format!("loader (dumper disagrees: {d})"),
             IatSource::Dumper => "dumper".into(),
             IatSource::Table => "import table".into(),
+            IatSource::Stub(at) => format!("loader through stub {at:#x}"),
         }
     }
 }
@@ -169,6 +175,7 @@ impl IatIndex {
 /// Путь 2 по слоту.
 enum Loaded<'a> {
     Export { module: &'a str, names: &'a [String] },
+    Stub { module: &'a str, names: &'a [String], stub: u64 },
     Refused(IatUnnamed),
     Impossible,
 }
@@ -189,9 +196,54 @@ fn loaded<'a>(image: &vect_image::Image, ix: &'a IatIndex, slot: u64) -> Loaded<
         return Loaded::Refused(IatUnnamed::NotAnExport { module: module.to_owned(), value });
     }
     if image.bytes_at(value, 1).is_some() {
+        if let Some((module, names)) = through_stub(image, ix, value) {
+            return Loaded::Stub { module, names, stub: value };
+        }
         return Loaded::Refused(IatUnnamed::OutsideModules { value });
     }
     Loaded::Impossible
+}
+
+/// A stub outside every module that only jumps on: up to three hops of
+/// `jmp [mem]` (RIP-relative on x64), `jmp rel32` or `push imm32; ret`
+/// (x86), named only if they land exactly on an export's start. Landing
+/// anywhere else inside a module, or on code that does anything but jump,
+/// names nothing.
+fn through_stub<'a>(
+    image: &vect_image::Image,
+    ix: &'a IatIndex,
+    stub: u64,
+) -> Option<(&'a str, &'a [String])> {
+    let x64 = image.bits() == 64;
+    let width = if x64 { 8 } else { 4 };
+    let mut at = stub;
+    for _ in 0..3 {
+        let code = image.bytes_at(at, 6)?;
+        let d32 = |i: usize| i32::from_le_bytes([code[i], code[i + 1], code[i + 2], code[i + 3]]);
+        at = match code[..2] {
+            [0xFF, 0x25] => {
+                let cell = if x64 {
+                    at.wrapping_add(6).wrapping_add_signed(i64::from(d32(2)))
+                } else {
+                    u64::from(d32(2) as u32)
+                };
+                let p = image.bytes_at(cell, width)?;
+                let mut v = [0u8; 8];
+                v[..width].copy_from_slice(&p[..width]);
+                u64::from_le_bytes(v)
+            }
+            [0xE9, ..] => at.wrapping_add(5).wrapping_add_signed(i64::from(d32(1))),
+            [0x68, ..] if !x64 && code[5] == 0xC3 => u64::from(d32(1) as u32),
+            _ => return None,
+        };
+        if let Some((module, names)) = ix.exports.get(&at) {
+            return Some((module.as_str(), names.as_slice()));
+        }
+        if ix.module_at(at).is_some() {
+            return None;
+        }
+    }
+    None
 }
 
 /// Имя из таблицы импорта `dll!name` совпадает с экспортом `names`: прямо
@@ -269,6 +321,9 @@ pub fn iat_name(db: &dyn Db, img: ImageInput, slot: u64) -> Result<IatName, IatU
                 None => IatSource::Loader,
             };
             Ok(IatName { token, source })
+        }
+        Loaded::Stub { module, names, stub } => {
+            Ok(IatName { token: format!("{module}!{}", names[0]), source: IatSource::Stub(stub) })
         }
         Loaded::Refused(why) => Err(why),
         Loaded::Impossible => match table_token {

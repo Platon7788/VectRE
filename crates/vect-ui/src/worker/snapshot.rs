@@ -332,7 +332,7 @@ fn slot_label(slot: &Opened, imports: &BTreeMap<u64, String>, at: u64) -> Option
     let shown = imports.get(&at).cloned().unwrap_or_else(|| n.token.clone());
     match n.source {
         IatSource::Both | IatSource::Table => Some(shown),
-        IatSource::LoaderOverDumper(_) | IatSource::Loader => {
+        IatSource::LoaderOverDumper(_) | IatSource::Loader | IatSource::Stub(_) => {
             Some(format!("{} [{}]", n.token, n.source.word()))
         }
         IatSource::Dumper => Some(format!("{shown} [{}]", n.source.word())),

@@ -50,10 +50,10 @@ pub struct IatTable {
 impl IatTable {
     /// Счёт строк по источнику имени и по причине отказа:
     /// `(both, loader, loader_over_dumper, dumper, table, not_export,
-    /// outside, no_path)`.
+    /// outside, no_path, stub)`.
     #[must_use]
-    pub fn counts(&self) -> [usize; 8] {
-        let mut c = [0usize; 8];
+    pub fn counts(&self) -> [usize; 9] {
+        let mut c = [0usize; 9];
         for r in &self.rows {
             let i = match &r.name {
                 Ok(n) => match n.source {
@@ -62,6 +62,7 @@ impl IatTable {
                     IatSource::LoaderOverDumper(_) => 2,
                     IatSource::Dumper => 3,
                     IatSource::Table => 4,
+                    IatSource::Stub(_) => 8,
                 },
                 Err(IatUnnamed::NotAnExport { .. }) => 5,
                 Err(IatUnnamed::OutsideModules { .. }) => 6,
