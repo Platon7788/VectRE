@@ -182,23 +182,35 @@ fn classify(
     if slot.offset == 0 && i64::from(slot.size) == ptr {
         return SlotKind::ReturnAddress;
     }
+    let saved_reg = || {
+        let mut saved = stored.iter().map(|s| s.and_then(|v| entry_register(ssa, abi, defs, v)));
+        match saved.next() {
+            Some(Some(reg)) if saved.all(|r| r == Some(reg)) && abi.is_nonvolatile(reg) => {
+                Some(reg)
+            }
+            _ => None,
+        }
+    };
     if slot.offset >= ptr {
         // Кадр соглашения не знает: Win64 при 64 битах, `Cdecl` при 32 — для
         // `Fastcall` индексы пересчитает `signature`.
         let conv = if abi.bits == 64 { Convention::Win64 } else { Convention::Cdecl };
         if let Some(index) = abi.stack_arg_index(conv, slot.offset) {
             return if conv == Convention::Win64 && slot.offset < 40 {
-                SlotKind::Home { index }
+                // MSVC saves callee-saved registers in the home area
+                // (`mov [rsp+18h], rbx`): a home slot every write of which
+                // is a nonvolatile register's entry value holds that
+                // register, and reading it back is no use of the parameter.
+                match saved_reg() {
+                    Some(reg) => SlotKind::Saved { reg },
+                    None => SlotKind::Home { index },
+                }
             } else {
                 SlotKind::Arg { index }
             };
         }
     }
-    let mut saved = stored.iter().map(|s| s.and_then(|v| entry_register(ssa, abi, defs, v)));
-    if let Some(Some(reg)) = saved.next()
-        && saved.all(|r| r == Some(reg))
-        && abi.is_nonvolatile(reg)
-    {
+    if let Some(reg) = saved_reg() {
         return SlotKind::Saved { reg };
     }
     if stored.iter().flatten().any(|&v| is_cookie(ssa, rel, defs, v)) {

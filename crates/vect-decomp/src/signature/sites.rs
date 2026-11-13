@@ -227,7 +227,7 @@ fn target_registers(ssa: &SsaFunc, block: usize, index: usize) -> Vec<ValueId> {
 ///    `RAX` не аргумент, а `ECX`/`EDX` не возврат).
 ///
 /// Всё прочее остаётся остатком чужого вызова.
-fn passed_on(abi: &Abi, slot: Varnode, at: u64, prev: Option<u64>) -> bool {
+pub(crate) fn passed_on(abi: &Abi, slot: Varnode, at: u64, prev: Option<u64>) -> bool {
     prev == Some(at) && (abi.ret_float == Some(slot) || abi.ret_int == slot)
 }
 
@@ -407,6 +407,89 @@ pub(super) fn entry_values(ssa: &SsaFunc) -> ImageHashMap<Varnode, ValueId> {
         }
     }
     out
+}
+
+/// Whether a register's entry value can still be in it at a point, when SSA
+/// has no version of it there (nobody read it, so no value was made).
+///
+/// No version does not mean "untouched": a call clobbers a volatile register
+/// whether or not anyone reads the leftover, and SSA makes the call's result
+/// only for slots that are read. The entry value reaches the point only along
+/// paths from the entry with no clobbering call (a call whose summary keeps
+/// the slot does not clobber it). Per slot, a forward pass over the blocks:
+/// `(some path is clean, every path is clean)` at each block's start.
+pub(super) struct EntryReach {
+    index: ImageHashMap<BlockId, usize>,
+    by_slot: std::cell::RefCell<ImageHashMap<Varnode, Clean>>,
+}
+
+/// Per block start: (some path from the entry is clean, every path is).
+type Clean = (Vec<bool>, Vec<bool>);
+
+impl EntryReach {
+    pub(super) fn new(ssa: &SsaFunc) -> Self {
+        let index = ssa.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        EntryReach { index, by_slot: Default::default() }
+    }
+
+    /// `Confirmed`: the entry value reaches `(block, op)` on every path;
+    /// `Hypothesis`: on some; `None`: on none.
+    pub(super) fn at(
+        &self,
+        ssa: &SsaFunc,
+        block: usize,
+        op: usize,
+        slot: Varnode,
+    ) -> Option<Confidence> {
+        let clobbers = |o: &SsaOp| {
+            matches!(o.code, OpCode::Call | OpCode::CallInd) && !ssa.call_keeps.keeps(o.addr, slot)
+        };
+        if ssa.blocks[block].ops[..op].iter().any(clobbers) {
+            return None;
+        }
+        let mut cache = self.by_slot.borrow_mut();
+        let (any, all) = cache.entry(slot).or_insert_with(|| {
+            let n = ssa.blocks.len();
+            let clean: Vec<bool> = ssa.blocks.iter().map(|b| !b.ops.iter().any(clobbers)).collect();
+            let entry = self.index.get(&ssa.entry).copied();
+            let preds: Vec<Vec<usize>> = ssa
+                .blocks
+                .iter()
+                .map(|b| b.preds.iter().filter_map(|p| self.index.get(p).copied()).collect())
+                .collect();
+            // Least fixpoint for "some path", greatest for "every path".
+            let mut any = vec![false; n];
+            let mut all = vec![true; n];
+            loop {
+                let mut changed = false;
+                for b in 0..n {
+                    let (a, l) = if Some(b) == entry {
+                        (true, true)
+                    } else {
+                        (
+                            preds[b].iter().any(|&p| any[p] && clean[p]),
+                            !preds[b].is_empty() && preds[b].iter().all(|&p| all[p] && clean[p]),
+                        )
+                    };
+                    if a != any[b] || l != all[b] {
+                        (any[b], all[b]) = (a, l);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            (any, all)
+        });
+        if all[block] {
+            Some(Confidence::Confirmed)
+        } else if any[block] {
+            Some(Confidence::Hypothesis)
+        } else {
+            None
+        }
+    }
 }
 
 /// Адрес вызова → (индекс блока, индекс операции) первого `Call`/`CallInd`

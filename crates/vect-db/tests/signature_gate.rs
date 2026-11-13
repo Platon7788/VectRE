@@ -195,7 +195,10 @@ const FLOORS: &[(&str, f64, f64, f64, f64, f64)] = &[
     ("fptr-x86-O1.exe", 0.9166, 0.8232, 0.9899, 0.8232, 0.9899),
     ("fptr-x86-O2.exe", 1.0000, 0.9066, 0.9899, 0.9066, 0.9899),
     ("fptr-x86-Od.exe", 0.8332, 0.7399, 0.9899, 0.7399, 0.9899),
-    ("goto-x64-O1.exe", 1.0000, 0.9899, 0.9899, 0.7399, 0.9899),
+    // `main(int argc, char **argv)` never reads `argv` (`(void)argv;`): the
+    // old count 2 came from reading `rdx`'s home slot, which holds `rbx`
+    // (`mov [rsp+10h], rbx`); that is a save, not a parameter (2026-11-13).
+    ("goto-x64-O1.exe", 1.0000, 0.7399, 0.9899, 0.7399, 0.9899),
     ("goto-x64-O2.exe", 0.7499, 0.7399, 0.7399, 0.4899, 0.7399),
     ("goto-x64-Od.exe", 1.0000, 0.9899, 0.9899, 0.7399, 0.9899),
     ("goto-x86-O1.exe", 0.4999, 0.4899, 0.9899, 0.4899, 0.9899),

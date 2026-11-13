@@ -193,7 +193,7 @@ pub use compose::{Callee, Summary, compose};
 use exit_paths::{exits, infer_return, noreturn, preserved};
 use sites::{call_ops, entry_values, low_bytes_read, reaching};
 pub use sites::{caller_site, caller_sites, reaching_versions};
-pub(crate) use sites::{caller_site_in, reaching_in};
+pub(crate) use sites::{caller_site_in, passed_on, reaching_in};
 pub use summary::{
     CallPass, Kept, KeptHow, LocalSummary, PASSES_MAX, Proof, RegDeps, SITES_MAX, SummaryCall,
     WriteBy, Written, local_summary, summary_registers,
@@ -500,6 +500,7 @@ fn fill(
     let mut evidence = Evidence::default();
     own_registers(abi, convention, &used, &mut evidence);
     own_stack_slots(abi, convention, frame, &mut evidence);
+    let reach = sites::EntryReach::new(ssa);
     for &(at, sig) in callees {
         meter.spend_ops(1)?;
         let Some(&(block, index)) = call_ops.get(&at) else { continue };
@@ -507,13 +508,14 @@ fn fill(
             let ParamLoc::Reg(r) = p.loc else { continue };
             let versions = reaching(ssa, &calls, &entries, block, index, r);
             if versions.is_empty() {
-                // Версий нет — значит регистр не тронут, и до вызова доходит
-                // входное значение, которого в SSA просто нет: построитель
-                // заводит `Entry` только по чтению, а после вызова слот
-                // перекрывает `CALL_RESULT`, и читать его входное значение
-                // некому.
-                if let Some(j) = arg_index(abi, convention, r) {
-                    evidence.add(j, p.kind, p.confidence);
+                // Версий нет: входное значение доходит до вызова только по
+                // путям без портящего вызова ([`sites::EntryReach`]) —
+                // остаток чужого вызова, которого никто не читал, тоже без
+                // версии.
+                if let (Some(j), Some(reach)) =
+                    (arg_index(abi, convention, r), reach.at(ssa, block, index, r))
+                {
+                    evidence.add(j, p.kind, p.confidence.min(reach));
                 }
                 continue;
             }

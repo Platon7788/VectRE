@@ -94,6 +94,32 @@ fn placed_by_call(frame: &Frame, abi: &Abi, sites: &SiteCtx, at: u64, place: Arg
     c.stack_args.iter().any(|a| a.index == index)
 }
 
+/// A register place whose value at the call is only another call's leftover
+/// (a volatile register the earlier call clobbered): the caller put nothing
+/// there, so a hypothesis position on it is no argument of this call (R17 —
+/// the one exception is a result passed on as is, [`passed_on`]).
+fn leftover_register(
+    ssa: &SsaFunc,
+    abi: &Abi,
+    sites: &SiteCtx,
+    bi: usize,
+    oi: usize,
+    place: ArgPlace,
+) -> bool {
+    let ArgPlace::Reg(slot) = place else { return false };
+    let versions = reaching_in(sites, ssa, ssa.blocks[bi].id, oi, slot);
+    let prev = ssa.blocks[bi].ops[..oi]
+        .iter()
+        .rev()
+        .find(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
+        .map(|o| o.addr);
+    !versions.is_empty()
+        && versions.iter().all(|&v| match ssa.values[v.index()].origin {
+            Origin::Call { at } => !crate::signature::passed_on(abi, slot, at, prev),
+            _ => false,
+        })
+}
+
 /// MEM-1b: место вызова в кадре — по индексу `sites` (у входа h3 150 000
 /// вызовов: поиск по `Frame::calls` на каждый был квадратом).
 fn place_from_loc(
@@ -308,6 +334,7 @@ impl Builder<'_> {
             && places.last().is_some_and(|&p| {
                 let (ssa, frame, abi) = (self.ssa, self.frame, self.abi);
                 !placed_by_call(frame, abi, &self.sites, op.addr, p)
+                    || leftover_register(ssa, abi, &self.sites, bi, oi, p)
                     || operand_at_place(ssa, frame, abi, bi, oi, p, &self.sites, &mut self.meter)
                         .is_none()
             })
