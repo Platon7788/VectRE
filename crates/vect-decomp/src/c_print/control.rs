@@ -61,6 +61,12 @@ pub(super) fn emit_return(
 }
 
 pub(super) fn emit_jump(p: &mut Printer, high: &HighFunc, indent: u32, target: ExprId) {
+    // A tail call printed its own `return f(args);` ([`CallTarget::Tail`]).
+    if p.cur_leaf.and_then(|b| high.block(b)).is_some_and(|b| {
+        b.stmts.iter().any(|s| matches!(s, Stmt::Call { target: CallTarget::Tail(_), .. }))
+    }) {
+        return;
+    }
     // Косвенный переход без собранного `switch` — не `return` своего
     // значения (RV-G). Блок без преемников уходит из функции:
     // хвостовой вызов цели, её результат — наш (`jmp [__imp_X]`).
@@ -168,6 +174,25 @@ pub(super) fn transfer_name(addr: u64) -> String {
     format!("__vect_transfer_{addr:X}")
 }
 
-pub(super) fn needs_transfer(st: &Structured, tails: &HashSet<ExprId>) -> bool {
-    st.regions.iter().any(|r| matches!(r,Region::JumpInd{target} if !tails.contains(target)))
+pub(super) fn needs_transfer(high: &HighFunc, st: &Structured, tails: &HashSet<ExprId>) -> bool {
+    // A leave to `v` prints nothing when every block leaving to `v` makes it
+    // a tail call ([`CallTarget::Tail`]): no transfer to declare.
+    let tail_call_only = |v: u64| {
+        high.blocks
+            .iter()
+            .filter(|b| {
+                b.stmts.iter().any(|s| matches!(s, Stmt::Branch { leave: Some(l), .. } if *l == v))
+            })
+            .all(|b| {
+                b.stmts
+                    .iter()
+                    .any(|s| matches!(s, Stmt::Call { target: CallTarget::Tail(t), .. } if *t == v))
+            })
+    };
+    st.regions.iter().any(|r| match r {
+        Region::JumpInd { target } if !tails.contains(target) => {
+            !matches!(high.expr(*target), ExprKind::Const { value, .. } if tail_call_only(*value))
+        }
+        _ => false,
+    })
 }

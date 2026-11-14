@@ -256,8 +256,9 @@ impl Product for Decompile {
     /// 24 — скалярная арифметика и преобразования SSE печатаются через
     /// `double`/`float`-помощники. 25 — флаги скалярного сравнения
     /// (`ucomisd`/`comisd`) — по одному, своими помощниками; вещественный
-    /// параметр Win64 — `double` в заголовке, биты на входе.
-    const VERSION: u32 = 25;
+    /// параметр Win64 — `double` в заголовке, биты на входе. 26 — хвостовой
+    /// переход на функцию с известной сигнатурой — `return f(args);`.
+    const VERSION: u32 = 26;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

@@ -167,6 +167,12 @@ impl Stmt {
 pub enum CallTarget {
     Direct(u64),
     Indirect(ExprId),
+    /// A tail jump `jmp f` (a frame tail to a function with a known
+    /// signature), placed before the `Branch { leave }` that performs it: the
+    /// arguments are `f`'s parameters as the jump hands them over, and C
+    /// prints `return f(args);`. Evaluation skips it — the jump that follows
+    /// leaves the function, as the machine does.
+    Tail(u64),
 }
 
 /// Блок High: те же границы и рёбра, что у SSA, операторы вместо операций.
@@ -725,7 +731,7 @@ impl<'a> Builder<'a> {
                         self.emit_phi_edge_writes(bi);
                         edge = true;
                     }
-                    self.emit_branch(bi, &op);
+                    self.emit_branch(bi, oi, &op);
                 }
                 OpCode::Return => {
                     if !edge {

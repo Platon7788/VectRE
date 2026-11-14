@@ -271,6 +271,19 @@ pub(crate) fn high_value<'db>(
         callee_status.push((sig.done, labelled));
         callees.push((target, sig.value.clone()));
     }
+    // Tail jumps (`jmp f`) whose target's signature is complete: High prints
+    // them as `return f(args);` (`CallTarget::Tail`). An incomplete one leaves
+    // the jump a transfer — the arguments would rest on what is not known —
+    // and brings no diagnostics into this function.
+    for (_, target) in vect_decomp::tail_targets(ssa, &fr.value) {
+        if found.binary_search(&target).is_err() || callees.iter().any(|&(k, _)| k == target) {
+            continue;
+        }
+        let sig = signature(db, img, Function::new(db, target));
+        if sig.done {
+            callees.push((target, sig.value.clone()));
+        }
+    }
     // Imports called through their IAT slot: the declaration from the name.
     for (_, slot) in slot_calls_of(ssa) {
         if callees.iter().any(|&(k, _)| k == slot) {

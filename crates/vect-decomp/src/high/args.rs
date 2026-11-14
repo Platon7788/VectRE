@@ -98,7 +98,7 @@ fn placed_by_call(frame: &Frame, abi: &Abi, sites: &SiteCtx, at: u64, place: Arg
 /// (a volatile register the earlier call clobbered): the caller put nothing
 /// there, so a hypothesis position on it is no argument of this call (R17 —
 /// the one exception is a result passed on as is, [`passed_on`]).
-fn leftover_register(
+pub(super) fn leftover_register(
     ssa: &SsaFunc,
     abi: &Abi,
     sites: &SiteCtx,
@@ -350,7 +350,12 @@ impl Builder<'_> {
     /// Значения на входе в SSA нет — его заводит только чтение, — и без
     /// этого правила аргумент выходил «без определения» (`UndefinedRead`),
     /// а до того печатался нулём.
-    fn passed_on_param(&mut self, bi: usize, oi: usize, place: ArgPlace) -> Option<VarId> {
+    pub(super) fn passed_on_param(
+        &mut self,
+        bi: usize,
+        oi: usize,
+        place: ArgPlace,
+    ) -> Option<VarId> {
         let ArgPlace::Reg(slot) = place else { return None };
         let (index, _) = self.sig_param_reg(slot)?;
         let block = self.ssa.blocks[bi].id;

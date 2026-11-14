@@ -275,7 +275,7 @@ fn emit_c_impl(
     for opaque in collect_opaques(high, st, root) {
         p.write(&format!("void {}(void);\n", opaque_name(opaque)));
     }
-    if control::needs_transfer(st, &p.tail_jumps) {
+    if control::needs_transfer(high, st, &p.tail_jumps) {
         p.write(&format!("_Noreturn void {}(uintptr_t);\n", control::transfer_name(addr)));
     }
     control::declare_unknown_return(&mut p, sig, high, st);
@@ -689,8 +689,12 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                     p.write(&var_c_name(&high.vars[v.index()]));
                     p.write(" = ");
                 }
+                let tail = matches!(target, CallTarget::Tail(_));
+                if tail && p.ret_ty.is_some() {
+                    p.write("return ");
+                }
                 match target {
-                    CallTarget::Direct(a) => {
+                    CallTarget::Direct(a) | CallTarget::Tail(a) => {
                         let name = p.func_name(*a);
                         p.write_symbol(&name, Symbol::Function(*a));
                     }
@@ -721,6 +725,9 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                     }
                 }
                 p.write(");");
+                if tail && p.ret_ty.is_none() {
+                    p.write(" return;");
+                }
                 p.push_span(line, col_start, vec![*addr], None);
                 p.write("\n");
             }

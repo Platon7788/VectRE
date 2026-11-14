@@ -217,7 +217,7 @@ impl<'a> Eval<'a> {
         self.refresh_unassigned(id)?;
         let stmts = self.block(id).stmts.clone();
         for stmt in &stmts {
-            if matches!(stmt, Stmt::Call { .. }) {
+            if matches!(stmt, Stmt::Call { target, .. } if !matches!(target, CallTarget::Tail(_))) {
                 self.burn()?;
             }
             match stmt {
@@ -617,6 +617,8 @@ impl<'a> Eval<'a> {
         let dest = match target {
             CallTarget::Indirect(e) => self.eval_expr(*e)?.0 as u64,
             CallTarget::Direct(t) => *t,
+            // The `Branch { leave }` after it performs the jump.
+            CallTarget::Tail(_) => return Ok(()),
         };
         // Reconstructed arguments annotate the call; the machine CALL reads
         // its target, then clobbers registers. Only an annotation-based trace
@@ -755,7 +757,8 @@ enum Dest {
 }
 
 fn is_control(stmt: &Stmt) -> bool {
-    matches!(stmt, Stmt::Call { .. }) || stmt.is_terminator()
+    matches!(stmt, Stmt::Call { target, .. } if !matches!(target, CallTarget::Tail(_)))
+        || stmt.is_terminator()
 }
 
 /// Маска адреса разрядности: на x86 `esp + 4` считается в 32 битах.

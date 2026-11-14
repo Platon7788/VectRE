@@ -480,7 +480,7 @@ pub fn high_stmt(h: &HighFunc, stmt: &Stmt) -> String {
         }
         Stmt::Call { target, args, ret, .. } => {
             let t = match target {
-                CallTarget::Direct(a) => format!("{a:#x}"),
+                CallTarget::Direct(a) | CallTarget::Tail(a) => format!("{a:#x}"),
                 CallTarget::Indirect(e) => format!("*{}", expr_text(h, *e, true)),
             };
             let args: Vec<String> = args.iter().map(|e| expr_text(h, *e, false)).collect();
