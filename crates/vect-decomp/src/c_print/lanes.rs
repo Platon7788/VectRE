@@ -40,6 +40,15 @@ pub(super) fn project(high: &mut HighFunc, st: &Structured, bits: u32) {
     let mut scalar_roots: HashSet<ExprId> = HashSet::new();
     let mut disqualify = vec![false; n];
     for (v, _) in &high.entry_values {
+        // A Win64 floating parameter arrives as a scalar in its vector
+        // register: like a zero-extended definition, its lane is 8 bytes.
+        if bits == 64
+            && expr_var_size(high, *v) == 16
+            && matches!(high.vars[v.index()].origin, VarOrigin::Param { .. })
+        {
+            width[v.index()] = Some(Some(8));
+            continue;
+        }
         if let Some(d) = disqualify.get_mut(v.index()) {
             *d = true;
         }

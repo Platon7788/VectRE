@@ -237,6 +237,7 @@ fn emit_c_impl(
     // ([`lanes`]); on x86 a GPR is its low word ([`return_bits::project_gp32`]).
     let mut projected = high.clone();
     fp::normalize(&mut projected);
+    fp::split_compares(&mut projected);
     lanes::project(&mut projected, st, bits);
     if bits == 32 {
         return_bits::project_gp32(&mut projected, st, &abi);
@@ -403,11 +404,16 @@ fn emit_header(p: &mut Printer, high: &HighFunc, sig: &Signature, addr: u64) {
                 None => c_type(TypeHint::Unknown { size: param.size }, &p.abi),
             }
         };
+        if fp::float_param(p, param) {
+            p.write(&format!("double a{}_f", param.index));
+            continue;
+        }
         p.write(&ty);
         p.write(" ");
         p.write(&format!("a{}", param.index));
     }
     p.write(") {\n");
+    fp::float_param_bits(p, sig);
 }
 
 fn emit_locals(p: &mut Printer, high: &HighFunc) {

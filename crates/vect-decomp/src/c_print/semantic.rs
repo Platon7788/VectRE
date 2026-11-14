@@ -228,6 +228,7 @@ pub(super) fn declare(p: &mut Printer, high: &HighFunc, st: &Structured, sig: &S
     let mut names = BTreeSet::new();
     let mut helpers = BTreeSet::new();
     let mut fp_ops = HashSet::new();
+    let mut fp_flags = HashSet::new();
     let mut roots = Vec::new();
     for b in &high.blocks {
         for s in &b.stmts {
@@ -267,6 +268,16 @@ pub(super) fn declare(p: &mut Printer, high: &HighFunc, st: &Structured, sig: &S
         if !reachable.insert(e) {
             continue;
         }
+        // A compare flag prints as its helper over the compared operands:
+        // the three-byte compare node itself is never printed.
+        if let Some((width, flag, operands)) = fp::flag_of(high, e) {
+            let first = fp_ops.is_empty() && fp_flags.is_empty();
+            if fp_flags.insert((width, flag)) {
+                fp::declare_flag(p, width, flag, first);
+            }
+            roots.extend(operands);
+            continue;
+        }
         match high.expr(e) {
             ExprKind::Op { args, .. } => roots.extend(args.iter().copied()),
             ExprKind::Load { addr, .. } => roots.push(*addr),
@@ -274,7 +285,9 @@ pub(super) fn declare(p: &mut Printer, high: &HighFunc, st: &Structured, sig: &S
         }
     }
     for (index, e) in high.exprs.iter().enumerate() {
-        if !reachable.contains(&ExprId(index as u32)) {
+        if !reachable.contains(&ExprId(index as u32))
+            || fp::flag_of(high, ExprId(index as u32)).is_some()
+        {
             continue;
         }
         let (code, args, size) = match e {
@@ -285,7 +298,7 @@ pub(super) fn declare(p: &mut Printer, high: &HighFunc, st: &Structured, sig: &S
             _ => continue,
         };
         if let Some(op) = fp::op_of(high, code, &args, size) {
-            let first = fp_ops.is_empty();
+            let first = fp_ops.is_empty() && fp_flags.is_empty();
             if fp_ops.insert(op) {
                 fp::declare(p, op, first);
             }
@@ -331,7 +344,9 @@ pub(super) fn declare(p: &mut Printer, high: &HighFunc, st: &Structured, sig: &S
             }
         }
     }
-    if sig.params.iter().any(|p| p.kind == ValueKind::Float) {
+    // Win64 float parameters: `double` in the header, bits at entry.
+    fp::declare_float_params(p, sig);
+    if sig.params.iter().any(|q| q.kind == ValueKind::Float && !fp::float_param(p, q)) {
         p.diagnostics.push(Diagnostic {
             kind: DiagnosticKind::Refusal,
             addr: p.func_addr,

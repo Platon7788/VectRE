@@ -213,3 +213,91 @@ fn x64_scalar_conversions_match_the_machine() {
         0xFFFF_FFFF,
     );
 }
+
+#[test]
+fn x64_scalar_compares_match_the_machine() {
+    if find_msvc(64).is_none() {
+        vect_image::test_input::missing(format_args!("scalar FP witness requires MSVC x64"));
+        return;
+    }
+    // All three flags as bits of `eax`: CF | PF << 1 | ZF << 2.
+    type Cmp = fn(&mut CodeAssembler, AsmRegisterXmm, AsmRegisterXmm) -> Result<(), IcedError>;
+    let cmps: [(&str, Cmp); 2] =
+        [("ucomisd", |a, x, y| a.ucomisd(x, y)), ("comisd", |a, x, y| a.comisd(x, y))];
+    for (name, cmp) in cmps {
+        witness(
+            name,
+            |a| {
+                a.xor(eax, eax)?;
+                a.xor(r8d, r8d)?;
+                a.xor(r9d, r9d)?;
+                a.movq(xmm0, rcx)?;
+                a.movq(xmm1, rdx)?;
+                cmp(a, xmm0, xmm1)?;
+                a.setb(al)?;
+                a.setp(r8b)?;
+                a.sete(r9b)?;
+                a.shl(r8d, 1)?;
+                a.shl(r9d, 2)?;
+                a.or(eax, r8d)?;
+                a.or(eax, r9d)?;
+                a.ret()
+            },
+            &pairs(),
+            0xFFFF_FFFF,
+        );
+    }
+    // `a > b` the way compilers branch on it: `ja` (CF = 0 and ZF = 0).
+    witness(
+        "ucomisd ja",
+        |a| {
+            let mut no = a.create_label();
+            a.movq(xmm0, rcx)?;
+            a.movq(xmm1, rdx)?;
+            a.ucomisd(xmm0, xmm1)?;
+            a.jbe(no)?;
+            a.mov(eax, 1)?;
+            a.ret()?;
+            a.set_label(&mut no)?;
+            a.xor(eax, eax)?;
+            a.ret()
+        },
+        &pairs(),
+        0xFFFF_FFFF,
+    );
+}
+
+/// Win64 `double` parameters arrive in `xmm0`/`xmm1`: the C declares them
+/// `double` (the caller puts them in the same registers) and takes their
+/// bits at entry; NaN payloads and signed zeros pass unchanged.
+#[test]
+fn x64_double_parameters_arrive_in_their_vector_registers() {
+    if find_msvc(64).is_none() {
+        vect_image::test_input::missing(format_args!("scalar FP witness requires MSVC x64"));
+        return;
+    }
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.mulsd(xmm0, xmm1).unwrap();
+    a.movq(rax, xmm0).unwrap();
+    a.ret().unwrap();
+    let pe = pe_fixture::x64().with_text(a.assemble(ENTRY).unwrap()).build();
+    let (db, img) = open(&pe).unwrap();
+    let query = decompile(&db, img, Function::new(&db, ENTRY));
+    let c = &query.value.text;
+    assert!(query.done, "{:?}\n{c}", query.diagnostics);
+    assert!(c.contains("double a0_f") && c.contains("double a1_f"), "{c}");
+    for opt in ["/Od", "/O2"] {
+        let obj = compile_opt(c, 64, opt).unwrap_or_else(|e| panic!("{opt}: {e}\n{c}"));
+        let coff = load_coff(&obj).unwrap();
+        let entry = coff.symbol(&emit_c_fn_name(ENTRY)).unwrap();
+        for (x, y) in pairs() {
+            let mut seed = states()[0].clone();
+            seed.xmm[0] = u128::from(x) | 0xDEAD_BEEF_u128 << 64;
+            seed.xmm[1] = u128::from(y);
+            let original = run_pe_function(&pe, ENTRY, 64, &seed).unwrap();
+            let (compiled, _) = run_coff(&coff, entry, 64, &seed)
+                .unwrap_or_else(|e| panic!("{opt} ({x:#x}, {y:#x}): {e}\n{c}"));
+            assert_eq!(compiled, original.0, "{opt} ({x:#x}, {y:#x})\n{c}");
+        }
+    }
+}

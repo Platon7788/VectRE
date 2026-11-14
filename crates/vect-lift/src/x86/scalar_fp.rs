@@ -50,12 +50,41 @@ pub enum FpOp {
     Widen,
     /// `cvtsd2ss`: inputs `(dest, src)`, a `double` rounded to `float`.
     Narrow,
+    /// `ucomisd`/`comisd`/`ucomiss`/`comiss`: inputs `(a, b)`, no lane is
+    /// written; the output is the three flags it sets, one byte each, in the
+    /// order [`compare_flag`] names. (`comisd` differs from `ucomisd` only
+    /// in raising invalid on a quiet NaN, which is masked by default: the
+    /// flags are the same.)
+    Compare { width: u16 },
+}
+
+/// A flag a scalar compare sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FpFlag {
+    /// CF: `a < b` or unordered.
+    Carry,
+    /// PF: unordered (either operand NaN).
+    Parity,
+    /// ZF: `a == b` or unordered.
+    Zero,
+}
+
+/// The flag at byte `offset` of a compare's output. The lifter writes the
+/// flags an instruction sets in register-file order (CF, PF, ZF; AF, SF and
+/// OF are cleared by separate constant writes), one byte each.
+pub fn compare_flag(offset: u64) -> Option<FpFlag> {
+    match offset {
+        0 => Some(FpFlag::Carry),
+        1 => Some(FpFlag::Parity),
+        2 => Some(FpFlag::Zero),
+        _ => None,
+    }
 }
 
 impl FpOp {
     /// Whether the destination lane's old value is an operand.
     pub fn reads_dest(self) -> bool {
-        matches!(self, FpOp::Bin { .. })
+        matches!(self, FpOp::Bin { .. } | FpOp::Compare { .. })
     }
 }
 
@@ -89,6 +118,8 @@ pub fn scalar_fp(id: IntrinsicId) -> Option<FpOp> {
         Code::Cvttss2si_r64_xmmm32 => FpOp::ToIntTrunc { width: 4, int_width: 8 },
         Code::Cvtss2sd_xmm_xmmm32 => FpOp::Widen,
         Code::Cvtsd2ss_xmm_xmmm64 => FpOp::Narrow,
+        Code::Ucomisd_xmm_xmmm64 | Code::Comisd_xmm_xmmm64 => FpOp::Compare { width: 8 },
+        Code::Ucomiss_xmm_xmmm32 | Code::Comiss_xmm_xmmm32 => FpOp::Compare { width: 4 },
         _ => return None,
     })
 }
@@ -108,7 +139,8 @@ mod tests {
             scalar_fp(id(Code::Cvttsd2si_r32_xmmm64)),
             Some(FpOp::ToIntTrunc { width: 8, int_width: 4 })
         );
-        assert_eq!(scalar_fp(id(Code::Ucomisd_xmm_xmmm64)), None);
+        assert_eq!(scalar_fp(id(Code::Ucomisd_xmm_xmmm64)), Some(FpOp::Compare { width: 8 }));
+        assert_eq!(scalar_fp(id(Code::Pshufd_xmm_xmmm128_imm8)), None);
         assert_eq!(scalar_fp(IntrinsicId(u32::MAX)), None);
     }
 }

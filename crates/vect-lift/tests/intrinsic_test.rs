@@ -402,3 +402,24 @@ fn the_mxcsr_word_is_stored_and_loaded_as_an_opaque_node() {
     assert_eq!(op.inputs[0].size, 4);
     assert!(op.output.is_none());
 }
+
+/// `scalar_fp::compare_flag` names the bytes of a compare's output; this is
+/// the order the lifter actually writes them in.
+#[test]
+fn a_scalar_compare_writes_cf_pf_zf_in_the_order_compare_flag_names() {
+    use vect_lift::x86::scalar_fp::{FpFlag, FpOp, compare_flag, scalar_fp};
+    let ir = lift(64, |a| a.ucomisd(xmm0, xmm1));
+    let op = the_intrinsic(&ir);
+    let OpCode::Intrinsic(id) = op.code else { unreachable!() };
+    assert_eq!(scalar_fp(id), Some(FpOp::Compare { width: 8 }));
+    let result = op.output.expect("compare has an output");
+    assert_eq!(result.size, 3, "three flag bytes");
+    for (off, flag, reg) in [
+        (0, FpFlag::Carry, regfile::CF),
+        (1, FpFlag::Parity, regfile::PF),
+        (2, FpFlag::Zero, regfile::ZF),
+    ] {
+        assert_eq!(compare_flag(off), Some(flag));
+        assert_eq!(piece_lands_in(&ir, result, off), Some((OpCode::Copy, reg)), "byte {off}");
+    }
+}

@@ -98,6 +98,7 @@ pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
                 }
             }
         }
+        ExprKind::Op { .. } if fp::emit_flag(p, high, id) => {}
         ExprKind::Op { code, args, size } => emit_op(p, high, *code, args, *size),
     }
 }
