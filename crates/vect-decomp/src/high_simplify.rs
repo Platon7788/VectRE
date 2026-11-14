@@ -205,6 +205,11 @@ fn rules() -> Vec<Rewrite<HighLang, ()>> {
             if is_zero("?off")
             if width_matches("?w", "?a")
             if width_matches("?w", "?b")),
+        // Младшая часть `Piece(hi, lo)` шириной `lo` — это `lo` (`addsd`
+        // пишет младшую дорожку xmm, `movsd [m], xmm` её же и читает).
+        rewrite!("subpiece-piece-low"; "(subpiece ?w (Piece ?wp ?hi ?lo) ?off)" => "?lo"
+            if is_zero("?off")
+            if width_matches("?w", "?lo")),
         // Нет `IntSLess(x-y, 0) → IntSLess(x, y)`: это SF wrapping-sub, не SETL (SF⊕OF).
         rewrite!("mul-pow2"; "(* ?w ?x ?c)" => { MulPow2 { w: v("?w"), x: v("?x"), c: v("?c") } }
             if is_pow2("?c")),

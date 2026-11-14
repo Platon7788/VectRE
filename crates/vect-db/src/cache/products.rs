@@ -253,7 +253,9 @@ impl Product for Decompile {
     /// регистр с узким скаляром сужается и при непрочитанном φ на слиянии.
     /// 23 — Win64: векторный аргумент вызова, возврат и результат вызова —
     /// скаляр младшей дорожки; `Piece(hi, lo)` сужается, как `IntZExt(lo)`.
-    const VERSION: u32 = 23;
+    /// 24 — скалярная арифметика и преобразования SSE печатаются через
+    /// `double`/`float`-помощники.
+    const VERSION: u32 = 24;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

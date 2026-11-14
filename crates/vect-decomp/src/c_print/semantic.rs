@@ -84,6 +84,9 @@ fn declare_helper(p: &mut Printer, code: OpCode, width: u16, name: &str) {
 }
 
 pub(super) fn needs_boundary(high: &HighFunc, code: OpCode, args: &[ExprId], size: u16) -> bool {
+    if fp::op_of(high, code, args, size).is_some() {
+        return false;
+    }
     let structural = matches!(code, OpCode::Piece | OpCode::SubPiece);
     let width_supported = |width| {
         if structural { (1..=8).contains(&width) } else { matches!(width, 1 | 2 | 4 | 8) }
@@ -224,6 +227,7 @@ pub(super) fn declare(p: &mut Printer, high: &HighFunc, st: &Structured, sig: &S
     }
     let mut names = BTreeSet::new();
     let mut helpers = BTreeSet::new();
+    let mut fp_ops = HashSet::new();
     let mut roots = Vec::new();
     for b in &high.blocks {
         for s in &b.stmts {
@@ -280,6 +284,13 @@ pub(super) fn declare(p: &mut Printer, high: &HighFunc, st: &Structured, sig: &S
             }
             _ => continue,
         };
+        if let Some(op) = fp::op_of(high, code, &args, size) {
+            let first = fp_ops.is_empty();
+            if fp_ops.insert(op) {
+                fp::declare(p, op, first);
+            }
+            continue;
+        }
         if !needs_boundary(high, code, &args, size)
             && let Some(&first) = args.first()
             && let Some(name) = helper_name(code, expr_size(high, first))

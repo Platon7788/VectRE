@@ -11,6 +11,7 @@ mod intrinsic;
 mod mul;
 mod operand;
 pub mod regfile;
+pub mod scalar_fp;
 mod shift;
 mod sse;
 mod string;

@@ -1,0 +1,114 @@
+//! What a scalar SSE floating-point intrinsic computes, for consumers that
+//! print or evaluate it.
+//!
+//! The lifter keeps these instructions as `INTRINSIC` nodes numbered by their
+//! exact encoding ([`super::intrinsic`]). A consumer that wants their value —
+//! the C printer, which writes `double` arithmetic for them — asks here by
+//! that number instead of keeping its own table of encodings: the numbers are
+//! iced's, and this crate is the one that knows them.
+//!
+//! Node shape (see [`super::intrinsic`]): inputs are what the instruction
+//! reads — the destination lane first when it is read, then the source — and
+//! the output is the destination lane. Every operation here except the
+//! two-operand arithmetic ignores the destination lane's old value, but the
+//! decoder still names it as read (the upper lanes survive), so it arrives as
+//! the first input; [`FpOp::reads_dest`] says whether it matters.
+
+use iced_x86::Code;
+use vect_ir::IntrinsicId;
+
+/// A two-operand arithmetic operation: `dest = dest OP src`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FpBin {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    /// `MINSD`: `dest < src ? dest : src` (NaN or equal → `src`).
+    Min,
+    /// `MAXSD`: `dest > src ? dest : src` (NaN or equal → `src`).
+    Max,
+}
+
+/// A scalar SSE floating-point operation. Widths are in bytes: 4 is
+/// `float`, 8 is `double`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FpOp {
+    /// `addsd`/`addss`, …: inputs `(dest, src)`.
+    Bin { op: FpBin, width: u16 },
+    /// `sqrtsd`/`sqrtss`: inputs `(dest, src)`, the result is `sqrt(src)`.
+    Sqrt { width: u16 },
+    /// `cvtsi2sd`/`cvtsi2ss`: inputs `(dest, int)`, a signed integer of
+    /// `int_width` bytes rounded to the float (current rounding mode; the
+    /// default is to nearest).
+    FromInt { int_width: u16, width: u16 },
+    /// `cvttsd2si`/`cvttss2si`: input `(src)`, truncated toward zero to a
+    /// signed integer of `int_width` bytes; NaN or out of range gives the
+    /// integer indefinite (only the sign bit set).
+    ToIntTrunc { width: u16, int_width: u16 },
+    /// `cvtss2sd`: inputs `(dest, src)`, a `float` widened to `double`.
+    Widen,
+    /// `cvtsd2ss`: inputs `(dest, src)`, a `double` rounded to `float`.
+    Narrow,
+}
+
+impl FpOp {
+    /// Whether the destination lane's old value is an operand.
+    pub fn reads_dest(self) -> bool {
+        matches!(self, FpOp::Bin { .. })
+    }
+}
+
+/// The operation of an `INTRINSIC` node, if it is one of the scalar SSE
+/// floating-point instructions with a register or memory source.
+pub fn scalar_fp(id: IntrinsicId) -> Option<FpOp> {
+    let code = Code::try_from(usize::try_from(id.0).ok()?).ok()?;
+    use FpBin::*;
+    Some(match code {
+        Code::Addsd_xmm_xmmm64 => FpOp::Bin { op: Add, width: 8 },
+        Code::Subsd_xmm_xmmm64 => FpOp::Bin { op: Sub, width: 8 },
+        Code::Mulsd_xmm_xmmm64 => FpOp::Bin { op: Mul, width: 8 },
+        Code::Divsd_xmm_xmmm64 => FpOp::Bin { op: Div, width: 8 },
+        Code::Minsd_xmm_xmmm64 => FpOp::Bin { op: Min, width: 8 },
+        Code::Maxsd_xmm_xmmm64 => FpOp::Bin { op: Max, width: 8 },
+        Code::Addss_xmm_xmmm32 => FpOp::Bin { op: Add, width: 4 },
+        Code::Subss_xmm_xmmm32 => FpOp::Bin { op: Sub, width: 4 },
+        Code::Mulss_xmm_xmmm32 => FpOp::Bin { op: Mul, width: 4 },
+        Code::Divss_xmm_xmmm32 => FpOp::Bin { op: Div, width: 4 },
+        Code::Minss_xmm_xmmm32 => FpOp::Bin { op: Min, width: 4 },
+        Code::Maxss_xmm_xmmm32 => FpOp::Bin { op: Max, width: 4 },
+        Code::Sqrtsd_xmm_xmmm64 => FpOp::Sqrt { width: 8 },
+        Code::Sqrtss_xmm_xmmm32 => FpOp::Sqrt { width: 4 },
+        Code::Cvtsi2sd_xmm_rm32 => FpOp::FromInt { int_width: 4, width: 8 },
+        Code::Cvtsi2sd_xmm_rm64 => FpOp::FromInt { int_width: 8, width: 8 },
+        Code::Cvtsi2ss_xmm_rm32 => FpOp::FromInt { int_width: 4, width: 4 },
+        Code::Cvtsi2ss_xmm_rm64 => FpOp::FromInt { int_width: 8, width: 4 },
+        Code::Cvttsd2si_r32_xmmm64 => FpOp::ToIntTrunc { width: 8, int_width: 4 },
+        Code::Cvttsd2si_r64_xmmm64 => FpOp::ToIntTrunc { width: 8, int_width: 8 },
+        Code::Cvttss2si_r32_xmmm32 => FpOp::ToIntTrunc { width: 4, int_width: 4 },
+        Code::Cvttss2si_r64_xmmm32 => FpOp::ToIntTrunc { width: 4, int_width: 8 },
+        Code::Cvtss2sd_xmm_xmmm32 => FpOp::Widen,
+        Code::Cvtsd2ss_xmm_xmmm64 => FpOp::Narrow,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_number_is_the_encoding() {
+        let id = |c: Code| IntrinsicId(c as u32);
+        assert_eq!(
+            scalar_fp(id(Code::Mulsd_xmm_xmmm64)),
+            Some(FpOp::Bin { op: FpBin::Mul, width: 8 })
+        );
+        assert_eq!(
+            scalar_fp(id(Code::Cvttsd2si_r32_xmmm64)),
+            Some(FpOp::ToIntTrunc { width: 8, int_width: 4 })
+        );
+        assert_eq!(scalar_fp(id(Code::Ucomisd_xmm_xmmm64)), None);
+        assert_eq!(scalar_fp(IntrinsicId(u32::MAX)), None);
+    }
+}

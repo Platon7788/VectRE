@@ -6,6 +6,7 @@ mod operations;
 mod oracle3;
 #[path = "../helpers/pe_fixture.rs"]
 mod pe_fixture;
+mod scalar_fp;
 mod wide_return;
 
 use iced_x86::code_asm::*;
@@ -352,9 +353,13 @@ fn shared_memory_and_float_helpers_link_in_one_translation_unit() {
 fn unsupported_fp_and_cpuid_have_explicit_unknown_boundaries() {
     for name in ["fp", "cpuid", "vector"] {
         let pe = machine(|a| match name {
+            // `sqrtsd`: C's `sqrt` is a library call at /Od, and the emitted
+            // C links no runtime (scalar arithmetic and conversions print:
+            // `scalar_fp`).
             "fp" => {
-                a.cvtsi2sd(xmm0, ecx)?;
-                a.cvttsd2si(eax, xmm0)?;
+                a.movq(xmm1, rcx)?;
+                a.sqrtsd(xmm0, xmm1)?;
+                a.movq(rax, xmm0)?;
                 a.ret()
             }
             "cpuid" => {

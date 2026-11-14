@@ -21,11 +21,13 @@ rustc-hash.workspace      = true
 smallvec.workspace        = true
 egg.workspace             = true
 petgraph.workspace        = true
+# Scalar SSE intrinsics are numbered by their encoding; `vect-lift` (already
+# in the graph through `vect-analysis`) says what each computes.
+vect-lift.workspace       = true
 
 # Тесты гоняют лифтер и SSA-проходы на реальном коде: `Abi` сверяется со
 # слотами `X86Lifter::layout()`, а не просто верит числам в комментарии.
 [dev-dependencies]
-vect-lift.workspace     = true
 vect-disasm.workspace   = true
 iced-x86 = { workspace = true, features = ["code_asm"] }
 

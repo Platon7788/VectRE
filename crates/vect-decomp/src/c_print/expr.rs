@@ -147,7 +147,7 @@ pub(super) fn emit_op(p: &mut Printer, high: &HighFunc, code: OpCode, args: &[Ex
         p.set_out(ty, Shape::Atom);
         return;
     }
-    if semantic::emit_helper(p, high, code, args) {
+    if semantic::emit_helper(p, high, code, args) || fp::emit(p, high, code, args, size) {
         return;
     }
     match code {
