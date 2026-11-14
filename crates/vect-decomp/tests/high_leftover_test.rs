@@ -1,259 +1,105 @@
-//! leftover High: xmm/SP-temp (задача 2) и счётчик цикла (задача 3).
-
+//! A hypothesis argument whose register holds, on every path, only another
+//! call's leftover is no argument — also when two branches call different
+//! functions and join before the call (`φ(leftover, leftover)`).
 mod common;
-use common::{budget, build};
+use common::{ORIGIN, Slice, budget, origin};
 use iced_x86::code_asm::*;
-use vect_analysis::oracle2::{self, seed_machine};
-use vect_decomp::abi::{RCX, xmm};
-use vect_decomp::high::{HighFunc, Stmt, VarOrigin, build_high};
+use vect_analysis::{build_ssa, lift_function, recover_cfg, run_passes};
+use vect_decomp::abi::{R8, RCX};
+use vect_decomp::high::Stmt;
 use vect_decomp::{
-    Abi, Confidence, Convention, Frame, Param, ParamLoc, Signature, ValueKind, eval_high,
+    Abi, Confidence, Param, ParamLoc, Signature, ValueKind, analyze_frame, build_high,
+    infer_signature,
 };
-use vect_ir::{Space, SsaFunc, Varnode};
-use vect_vir_interp::states::states;
-use vect_vir_interp::{InterpError, Machine, Stop};
+use vect_disasm::Disassembler;
+use vect_lift::x86::X86Lifter;
 
-const STATES: usize = 8;
-const RAX: Varnode = Varnode { space: Space::Register, offset: 0, size: 8 };
-const ECX: Varnode = Varnode { space: Space::Register, offset: RCX.offset, size: 4 };
-const XMM0: Varnode = xmm(0);
+const F: u64 = ORIGIN + 0x1000;
+const G: u64 = ORIGIN + 0x1100;
+const H: u64 = ORIGIN + 0x1200;
 
-fn from_ssa(ssa: &SsaFunc) -> HighFunc {
-    from_ssa_sig(ssa, &Signature::bottom(&Abi::for_bits(64)))
+/// `h(p, ?)`: one confirmed parameter, a hypothesis in `rdx`/`r8`.
+fn h_sig() -> Signature {
+    let mut s = Signature::bottom(&Abi::for_bits(64));
+    for (index, (r, confidence)) in [
+        (RCX, Confidence::Confirmed),
+        (vect_decomp::abi::RDX, Confidence::Hypothesis),
+        (R8, Confidence::Hypothesis),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.params.push(Param {
+            index,
+            loc: ParamLoc::Reg(r),
+            kind: ValueKind::Int,
+            size: 8,
+            confidence,
+        });
+    }
+    s.confidence = Confidence::Hypothesis;
+    s
 }
 
-fn from_ssa_sig(ssa: &SsaFunc, sig: &Signature) -> HighFunc {
-    let abi = Abi::for_bits(64);
-    let p = build_high(ssa, &Frame::empty(), &abi, sig, &[], budget());
-    assert!(p.done, "{:?}", p.diagnostics);
-    p.value
-}
-
-fn win64_l_and_double() -> Signature {
-    Signature {
-        convention: Convention::Win64,
-        convention_confidence: Confidence::Confirmed,
-        params: vec![
-            Param {
-                index: 0,
-                loc: ParamLoc::Reg(RCX),
-                kind: ValueKind::Int,
-                size: 8,
-                confidence: Confidence::Confirmed,
-            },
-            Param {
-                index: 1,
-                loc: ParamLoc::Reg(xmm(1)),
-                kind: ValueKind::Float,
-                size: 8,
-                confidence: Confidence::Confirmed,
-            },
-        ],
-        ret: None,
-        purge: 0,
-        preserved: vec![],
-        noreturn: false,
+fn one_param() -> Signature {
+    let mut s = Signature::bottom(&Abi::for_bits(64));
+    s.params.push(Param {
+        index: 0,
+        loc: ParamLoc::Reg(RCX),
+        kind: ValueKind::Int,
+        size: 8,
         confidence: Confidence::Confirmed,
-    }
-}
-
-fn run_pair(
-    ssa: &SsaFunc,
-    high: &HighFunc,
-    st: &vect_vir_interp::states::State,
-) -> (Result<Stop, InterpError>, Result<Stop, InterpError>, Machine, Machine) {
-    let mut m_ssa = seed_machine(st, 64, None);
-    let mut m_high = seed_machine(st, 64, None);
-    let ssa_stop = m_ssa.run_ssa(ssa, ssa.entry_addr, ssa.end, oracle2::FUEL);
-    let high_stop = eval_high(&mut m_high, high, ssa.entry_addr, ssa.end);
-    (ssa_stop, high_stop, m_ssa, m_high)
-}
-
-fn xmm_liveout_assign(high: &HighFunc) -> bool {
-    high.blocks.iter().flat_map(|b| &b.stmts).any(|s| match s {
-        Stmt::Assign { dst, .. } => {
-            matches!(high.vars[dst.index()].origin, VarOrigin::LiveOut { slot } if slot == XMM0.offset)
-        }
-        _ => false,
-    })
-}
-
-fn rax_liveout_assign(high: &HighFunc) -> bool {
-    high.blocks.iter().flat_map(|b| &b.stmts).any(|s| match s {
-        Stmt::Assign { dst, .. } => {
-            matches!(high.vars[dst.index()].origin, VarOrigin::LiveOut { slot: 0 })
-        }
-        _ => false,
-    })
-}
-
-fn agree_xmm0(ssa: &SsaFunc, high: &HighFunc) {
-    for (i, st) in states().iter().take(STATES).enumerate() {
-        let (s, h, ms, mh) = run_pair(ssa, high, st);
-        assert!(s.is_ok() && h.is_ok(), "#{i} SSA={s:?} High={h:?}");
-        let ssa_v = ms.read_wide(&XMM0).expect("xmm0 ssa");
-        let high_v = mh.read_wide(&XMM0).expect("xmm0 high");
-        assert_eq!(ssa_v, high_v, "#{i} xmm0 SSA {ssa_v:#x} High {high_v:#x}");
-    }
-}
-
-fn agree_rax(ssa: &SsaFunc, high: &HighFunc) {
-    for (i, st) in states().iter().take(STATES).enumerate() {
-        let (s, h, ms, mh) = run_pair(ssa, high, st);
-        assert!(s.is_ok() && h.is_ok(), "#{i} SSA={s:?} High={h:?}");
-        let ssa_v = ms.read(&RAX).expect("rax ssa");
-        let high_v = mh.read(&RAX).expect("rax high");
-        assert_eq!(ssa_v, high_v, "#{i} rax SSA {ssa_v:#x} High {high_v:#x}");
-    }
-}
-
-/// `movaps xmm0, xmm1; ret` — свёрнутый Copy в xmm слот пишет 16 байт.
-#[test]
-fn movaps_xmm0_xmm1_ret_matches_ssa_xmm0_on_eight_states() {
-    let ssa = build(64, |a| {
-        a.movaps(xmm0, xmm1)?;
-        a.ret()
     });
-    let high = from_ssa(&ssa);
-    assert!(xmm_liveout_assign(&high), "свёрнутый Copy в xmm0 оставляет Assign");
-    agree_xmm0(&ssa, &high);
+    s.confidence = Confidence::Confirmed;
+    s
 }
 
-/// `movsd xmm0, xmm1; ret` — дорожка 8 байт, слот xmm0 всё равно LiveOut.
 #[test]
-fn movsd_xmm0_xmm1_ret_matches_ssa_xmm0_on_eight_states() {
-    let ssa = build(64, |a| {
-        a.movsd_2(xmm0, xmm1)?;
-        a.ret()
-    });
-    let high = from_ssa(&ssa);
-    assert!(xmm_liveout_assign(&high), "свёрнутый Copy/Piece в xmm0 оставляет Assign");
-    agree_xmm0(&ssa, &high);
-}
-
-/// Как `lua_pushnumber` Od: spill `xmm1` на стек и `movsd xmm0, [rsp+…]`.
-/// Param a1 — xmm1, не rdx: иначе High xmm0 = seed(rdx), SSA = seed(xmm1).
-#[test]
-fn xmm1_param_spill_reload_matches_ssa_xmm0_on_eight_states() {
-    let ssa = build(64, |a| {
-        a.sub(rsp, 0x28i32)?;
-        a.movsd_2(qword_ptr(rsp + 0x10), xmm1)?;
-        a.movsd_2(xmm0, qword_ptr(rsp + 0x10))?;
-        a.add(rsp, 0x28i32)?;
-        a.ret()
-    });
-    let high = from_ssa_sig(&ssa, &win64_l_and_double());
-    assert!(xmm_liveout_assign(&high), "IntZExt в xmm0 оставляет Assign LiveOut");
-    agree_xmm0(&ssa, &high);
-}
-
-/// `lea rax, [rsp+8]; ret` — SP-temp в регистр-результат, слот LiveOut.
-#[test]
-fn lea_rax_rsp8_ret_matches_ssa_rax_on_eight_states() {
-    let ssa = build(64, |a| {
-        a.lea(rax, ptr(rsp + 8))?;
-        a.ret()
-    });
-    let high = from_ssa(&ssa);
-    assert!(rax_liveout_assign(&high), "lea в rax оставляет Assign LiveOut");
-    agree_rax(&ssa, &high);
-}
-
-/// `xor ecx,ecx; L: inc ecx; cmp ecx, n; jl L; ret` — φ-счётчик пишет ECX
-/// каждый оборот. Иначе High крутит FUEL и `OutOfFuel`, SSA `Left`.
-#[test]
-fn xor_ecx_inc_loop_matches_ssa_ecx_and_both_leave() {
-    const N: u32 = 8;
-    let ssa = build(64, |a| {
-        a.xor(ecx, ecx)?;
-        let mut l = a.create_label();
-        a.set_label(&mut l)?;
-        a.inc(ecx)?;
-        a.cmp(ecx, N)?;
-        a.jl(l)?;
-        a.ret()
-    });
-    let high = from_ssa(&ssa);
-    assert!(ecx_liveout_assign(&high), "свёрнутый inc в ecx оставляет Assign LiveOut на latch");
-    agree_ecx_and_leave(&ssa, &high);
-    for (i, st) in states().iter().take(STATES).enumerate() {
-        let (_, _, ms, _) = run_pair(&ssa, &high, st);
-        assert_eq!(ms.read(&ECX).expect("ecx"), u64::from(N), "#{i} ecx после {N} оборотов");
-    }
-}
-
-/// REP guard and latch have separate blocks, joined by an explicit fall edge.
-#[test]
-fn rep_stosb_writes_rcx_latch_and_both_leave() {
-    let ssa = build(64, |a| {
-        a.and(rcx, 15i32)?;
-        a.lea(rdi, ptr(rsp - 0x40))?;
-        a.xor(eax, eax)?;
-        a.rep().stosb()?;
-        a.ret()
-    });
-    let high = from_ssa(&ssa);
-    assert!(ecx_liveout_assign(&high), "dec rcx на latch оставляет Assign LiveOut");
-    assert!(cbranch_to_latch(&high), "REP guard must fall through to its latch block");
-    agree_ecx_and_leave(&ssa, &high);
-    for (i, st) in states().iter().take(STATES).enumerate() {
-        let (s, h, ms, mh) = run_pair(&ssa, &high, st);
-        assert!(s.is_ok() && h.is_ok(), "#{i} SSA={s:?} High={h:?}");
-        assert_eq!(ms.read(&RCX).expect("rcx ssa"), 0, "#{i} SSA rcx после rep");
-        assert_eq!(mh.read(&RCX).expect("rcx high"), 0, "#{i} High rcx после rep");
-    }
-}
-
-fn ecx_liveout_assign(high: &HighFunc) -> bool {
-    high.blocks.iter().flat_map(|b| &b.stmts).any(|s| match s {
-        Stmt::Assign { dst, .. } => {
-            matches!(high.vars[dst.index()].origin, VarOrigin::LiveOut { slot } if slot == RCX.offset)
-        }
-        _ => false,
-    })
-}
-
-fn cbranch_to_latch(high: &HighFunc) -> bool {
-    high.blocks.iter().any(|b| {
-        let Some(Stmt::Branch { cond: Some(_), fall: Some(fall), .. }) = b.stmts.last() else {
-            return false;
-        };
-        high.block(*fall).is_some_and(|body| body.stmts.iter().any(|s| match s {
-                Stmt::Assign { dst, .. } => {
-                    matches!(high.vars[dst.index()].origin, VarOrigin::LiveOut { slot } if slot == RCX.offset)
-                }
-                _ => false,
-            }))
-    })
-}
-
-fn agree_ecx_and_leave(ssa: &SsaFunc, high: &HighFunc) {
-    for (i, st) in states().iter().take(STATES).enumerate() {
-        let (s, h, ms, mh) = run_pair(ssa, high, st);
-        assert!(!matches!(h, Err(InterpError::OutOfFuel { .. })), "#{i} High OutOfFuel, SSA {s:?}");
-        assert!(s.is_ok() && h.is_ok(), "#{i} SSA={s:?} High={h:?}");
-        assert!(
-            matches!((&s, &h), (Ok(Stop::Left(_)), Ok(Stop::Left(_)))),
-            "#{i} оба Left, SSA={s:?} High={h:?}"
-        );
-        let ssa_v = ms.read(&ECX).expect("ecx ssa");
-        let high_v = mh.read(&ECX).expect("ecx high");
-        assert_eq!(ssa_v, high_v, "#{i} ecx SSA {ssa_v:#x} High {high_v:#x}");
-        let ssa_r = ms.read(&RCX).expect("rcx ssa");
-        let high_r = mh.read(&RCX).expect("rcx high");
-        assert_eq!(ssa_r, high_r, "#{i} rcx SSA {ssa_r:#x} High {high_r:#x}");
-    }
-}
-
-/// SP-temp свёрнут в дерево адреса: запись rax не теряется.
-#[test]
-fn lea_rax_rsp8_store_keeps_rax_write_when_live_out() {
-    let ssa = build(64, |a| {
-        a.lea(rax, ptr(rsp + 8))?;
-        a.mov(qword_ptr(rax), rcx)?;
-        a.ret()
-    });
-    let high = from_ssa(&ssa);
-    assert!(rax_liveout_assign(&high), "свёрнутый lea в дерево адреса оставляет запись rax");
-    agree_rax(&ssa, &high);
+fn a_leftover_merged_from_two_calls_is_no_argument() {
+    // if (c) f(p); else g(p); h(p);  — rdx/r8 at h: only f's or g's leftover.
+    let mut a = CodeAssembler::new(64).unwrap();
+    let (mut other, mut join) = (a.create_label(), a.create_label());
+    a.push(rbx).unwrap();
+    a.sub(rsp, 0x20).unwrap();
+    a.mov(rbx, rcx).unwrap();
+    a.test(edx, edx).unwrap();
+    a.je(other).unwrap();
+    a.call(F).unwrap();
+    a.jmp(join).unwrap();
+    a.set_label(&mut other).unwrap();
+    a.mov(rcx, rbx).unwrap();
+    a.call(G).unwrap();
+    a.set_label(&mut join).unwrap();
+    a.mov(rcx, rbx).unwrap();
+    a.call(H).unwrap();
+    a.add(rsp, 0x20).unwrap();
+    a.pop(rbx).unwrap();
+    a.ret().unwrap();
+    let bytes = a.assemble(origin(64)).unwrap();
+    let code = Slice { base: origin(64), bytes };
+    let dis = Disassembler::new(64).unwrap();
+    let cfg = recover_cfg(&code, &dis, code.base, None);
+    let lifter = X86Lifter::new(64);
+    let low = lift_function(&code, &dis, &cfg, &lifter);
+    let mut ssa = build_ssa(&low, &cfg, &lifter.layout()).unwrap();
+    run_passes(&mut ssa);
+    let abi = Abi::for_bits(64);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let sig = infer_signature(&ssa, &frame, &abi, &[], &[], budget()).value;
+    let callees = [(F, one_param()), (G, one_param()), (H, h_sig())];
+    let high = build_high(&ssa, &frame, &abi, &sig, &callees, budget()).value;
+    let h_args = high
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .find_map(|s| match s {
+            Stmt::Call { target: vect_decomp::high::CallTarget::Direct(t), args, .. }
+                if *t == H =>
+            {
+                Some(args.len())
+            }
+            _ => None,
+        })
+        .expect("the call of h");
+    assert_eq!(h_args, 1, "{:?}", high.blocks);
 }

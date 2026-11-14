@@ -258,8 +258,9 @@ impl Product for Decompile {
     /// (`ucomisd`/`comisd`) — по одному, своими помощниками; вещественный
     /// параметр Win64 — `double` в заголовке, биты на входе. 26 — хвостовой
     /// переход на функцию с известной сигнатурой — `return f(args);`. 27 —
-    /// и хвостовой `jmp [slot]` импорта.
-    const VERSION: u32 = 27;
+    /// и хвостовой `jmp [slot]` импорта. 28 — остаток вызовов через φ
+    /// (две ветки, разные вызовы, слияние) — не аргумент гипотезы.
+    const VERSION: u32 = 28;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

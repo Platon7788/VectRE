@@ -113,11 +113,41 @@ pub(super) fn leftover_register(
         .rev()
         .find(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
         .map(|o| o.addr);
-    !versions.is_empty()
-        && versions.iter().all(|&v| match ssa.values[v.index()].origin {
-            Origin::Call { at } => !crate::signature::passed_on(abi, slot, at, prev),
-            _ => false,
-        })
+    if versions.is_empty() {
+        return false;
+    }
+    // Through φs too: two branches calling different functions and joining
+    // before this call leave `φ(leftover, leftover)` in the register — still
+    // nothing the caller put there. Every leaf must be a call's leftover (a
+    // leaf of another block is never the result passed on: that is only the
+    // call right before this one).
+    let mut stack: Vec<(ValueId, bool)> = versions.iter().map(|&v| (v, true)).collect();
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    while let Some((v, here)) = stack.pop() {
+        if !seen.insert(v) || seen.len() > 64 {
+            if seen.len() > 64 {
+                return false;
+            }
+            continue;
+        }
+        match ssa.values[v.index()].origin {
+            Origin::Call { at } => {
+                let prev = if here { prev } else { None };
+                if crate::signature::passed_on(abi, slot, at, prev) {
+                    return false;
+                }
+            }
+            Origin::Phi => {
+                let Some(phi) = ssa.blocks.iter().flat_map(|b| &b.phis).find(|p| p.output == v)
+                else {
+                    return false;
+                };
+                stack.extend(phi.args.iter().map(|&(_, a)| (a, false)));
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// MEM-1b: место вызова в кадре — по индексу `sites` (у входа h3 150 000
