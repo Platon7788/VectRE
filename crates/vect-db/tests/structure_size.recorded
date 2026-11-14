@@ -1,6 +1,11 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (constant lanes folded, 2026-11-14) — merged-argument variables, x86 entry-or-leftover ecx (2026-11-14):
+#   lua-x64-O2 goto 282->283, copied 7964->7977, bytes 1444611->1452165; lua-x64-Od copied 4163->4159, bytes 2703831->2704865;
+#   lua-x86-O2 goto 153->154, copied 6924->6948, bytes 1069159->1072610; lua-x86-Od bytes 1409945->1411099. Growth: an argument
+#   register set differently on joining paths prints its write on each edge (the value of one path was taken before); 46 rows
+#   change, 1 new (lua-x86-O2 g_read), none gone.
 # Net change vs the previous record (leftovers merged by φ, 2026-11-14) — constant lanes folded (2026-11-14):
 #   bytes only: lua-x64-O2 1445266->1444611, lua-x64-Od 2704421->2703831, lua-x86-O2 1069981->1069159, lua-x86-Od
 #   1410272->1409945; goto/copied unchanged; 7 rows fall (a zeroed vector lane prints as 0), none up, none new or gone.
@@ -223,36 +228,36 @@
 #   a later call clobbers the slot): whole functions that were partial or cut at a chunk boundary are now
 #   complete and printed whole (lua-x64-O2 High partial 563 -> 24 of 830), so more C and more gotos are
 #   counted, not worse C for the same code.
-lua-x64-O2.exe	*	282	7964	1444611	
-lua-x64-O2.exe	addliteral	8	58	14057	BuilderLimit
+lua-x64-O2.exe	*	283	7977	1452165	
+lua-x64-O2.exe	addliteral	8	58	14508	BuilderLimit
 lua-x64-O2.exe	arith	6	0	3367	BuilderLimit
-lua-x64-O2.exe	basicgetobjname	0	159	10829	
+lua-x64-O2.exe	basicgetobjname	0	159	10936	
 lua-x64-O2.exe	body	6	11	12433	BuilderLimit
 lua-x64-O2.exe	checkHeader	1	16	6411	BuilderLimit
 lua-x64-O2.exe	check_readonly	5	37	3158	BuilderLimit
 lua-x64-O2.exe	checktab	3	53	3486	BuilderLimit
-lua-x64-O2.exe	close_func	1	10	3658	BuilderLimit
+lua-x64-O2.exe	close_func	1	10	3811	BuilderLimit
 lua-x64-O2.exe	codearith	2	14	1337	BuilderLimit
-lua-x64-O2.exe	codeorder	9	18	6416	BuilderLimit
+lua-x64-O2.exe	codeorder	9	19	6416	BuilderLimit
 lua-x64-O2.exe	constfolding	0	70	7489	
-lua-x64-O2.exe	constructor	2	29	6894	BuilderLimit
+lua-x64-O2.exe	constructor	2	30	7107	BuilderLimit
 lua-x64-O2.exe	db_gethook	1	1	4606	BuilderLimit
 lua-x64-O2.exe	db_getinfo	1	17	15265	BuilderLimit
 lua-x64-O2.exe	exp2reg	1	11	4249	BuilderLimit
 lua-x64-O2.exe	findfield	1	21	1987	BuilderLimit
 lua-x64-O2.exe	funcnamefromcall	0	88	6591	
-lua-x64-O2.exe	funcstat	5	36	6691	BuilderLimit
-lua-x64-O2.exe	g_read	1	25	8827	BuilderLimit
-lua-x64-O2.exe	genstep	1	0	7249	BuilderLimit
+lua-x64-O2.exe	funcstat	5	36	6815	BuilderLimit
+lua-x64-O2.exe	g_read	2	25	9045	BuilderLimit
+lua-x64-O2.exe	genstep	1	0	7329	BuilderLimit
 lua-x64-O2.exe	getobjname	0	70	8205	
 lua-x64-O2.exe	gotostat	3	8	5332	BuilderLimit
 lua-x64-O2.exe	inclinenumber	2	44	2807	BuilderLimit
 lua-x64-O2.exe	io_popen	5	0	2030	BuilderLimit
-lua-x64-O2.exe	jumponcond	2	6	3856	BuilderLimit
+lua-x64-O2.exe	jumponcond	2	7	4228	BuilderLimit
 lua-x64-O2.exe	l_str2int	3	50	7064	BuilderLimit
 lua-x64-O2.exe	llex	1	1	5466	BuilderLimit
 lua-x64-O2.exe	loadFunction	3	30	9054	BuilderLimit
-lua-x64-O2.exe	localstat	12	27	12482	BuilderLimit
+lua-x64-O2.exe	localstat	12	27	12746	BuilderLimit
 lua-x64-O2.exe	luaB_auxwrap	1	17	1566	BuilderLimit
 lua-x64-O2.exe	luaB_close	1	0	1294	BuilderLimit
 lua-x64-O2.exe	luaB_setmetatable	1	0	842	BuilderLimit
@@ -264,42 +269,42 @@ lua-x64-O2.exe	luaH_next	1	12	6885	BuilderLimit
 lua-x64-O2.exe	luaH_set	1	37	2396	BuilderLimit
 lua-x64-O2.exe	luaK_dischargevars	0	76	11777	
 lua-x64-O2.exe	luaK_exp2K	3	22	3524	BuilderLimit
-lua-x64-O2.exe	luaK_indexed	7	28	7101	BuilderLimit
-lua-x64-O2.exe	luaK_infix	24	428	107847	BuilderLimit
-lua-x64-O2.exe	luaK_posfix	13	76	20747	BuilderLimit
-lua-x64-O2.exe	luaK_prefix	3	37	7272	BuilderLimit
-lua-x64-O2.exe	luaK_storevar	3	35	3826	BuilderLimit
+lua-x64-O2.exe	luaK_indexed	7	28	7336	BuilderLimit
+lua-x64-O2.exe	luaK_infix	24	431	108272	BuilderLimit
+lua-x64-O2.exe	luaK_posfix	13	76	20980	BuilderLimit
+lua-x64-O2.exe	luaK_prefix	3	38	7447	BuilderLimit
+lua-x64-O2.exe	luaK_storevar	3	35	4265	BuilderLimit
 lua-x64-O2.exe	luaL_argerror	1	27	3709	BuilderLimit
-lua-x64-O2.exe	luaL_loadfilex	6	20	10536	BuilderLimit
-lua-x64-O2.exe	luaL_tolstring	2	118	4457	BuilderLimit
+lua-x64-O2.exe	luaL_loadfilex	6	20	10512	BuilderLimit
+lua-x64-O2.exe	luaL_tolstring	2	118	4534	BuilderLimit
 lua-x64-O2.exe	luaL_typeerror	1	28	1627	BuilderLimit
-lua-x64-O2.exe	luaL_where	1	0	1933	BuilderLimit
+lua-x64-O2.exe	luaL_where	1	0	2058	BuilderLimit
 lua-x64-O2.exe	luaO_chunkid	1	7	3879	BuilderLimit
-lua-x64-O2.exe	luaO_rawarith	2	79	6681	BuilderLimit
-lua-x64-O2.exe	luaO_str2num	0	144	9258	
+lua-x64-O2.exe	luaO_rawarith	2	79	7138	BuilderLimit
+lua-x64-O2.exe	luaO_str2num	0	144	9239	
 lua-x64-O2.exe	luaS_new	1	15	2616	BuilderLimit
 lua-x64-O2.exe	luaS_newlstr	1	0	843	BuilderLimit
-lua-x64-O2.exe	luaV_equalobj	10	263	16150	BuilderLimit
+lua-x64-O2.exe	luaV_equalobj	10	263	16112	BuilderLimit
 lua-x64-O2.exe	luaV_flttointeger	4	52	5321	BuilderLimit
 lua-x64-O2.exe	luaV_lessequal	2	0	1445	BuilderLimit
 lua-x64-O2.exe	luaV_lessthan	2	0	1449	BuilderLimit
-lua-x64-O2.exe	luaZ_read	1	22	2160	BuilderLimit
+lua-x64-O2.exe	luaZ_read	1	22	2208	BuilderLimit
 lua-x64-O2.exe	lua_callk	1	0	1315	BuilderLimit
 lua-x64-O2.exe	lua_createtable	1	6	978	BuilderLimit
 lua-x64-O2.exe	lua_gc	0	95	9839	
 lua-x64-O2.exe	lua_getupvalue	2	50	3136	BuilderLimit
-lua-x64-O2.exe	lua_number2strx	7	11	11945	BuilderLimit
+lua-x64-O2.exe	lua_number2strx	7	11	12240	BuilderLimit
 lua-x64-O2.exe	lua_pcallk	1	0	4323	BuilderLimit
-lua-x64-O2.exe	lua_resume	3	121	9688	BuilderLimit
-lua-x64-O2.exe	lua_seti	1	14	3282	BuilderLimit
+lua-x64-O2.exe	lua_resume	3	121	9887	BuilderLimit
+lua-x64-O2.exe	lua_seti	1	14	3325	BuilderLimit
 lua-x64-O2.exe	lua_setupvalue	2	13	2889	BuilderLimit
 lua-x64-O2.exe	lua_strx2number	1	43	8981	BuilderLimit
 lua-x64-O2.exe	lua_topointer	3	18	2337	BuilderLimit
 lua-x64-O2.exe	lua_upvalueid	2	10	2010	BuilderLimit
-lua-x64-O2.exe	match	16	584	40027	BuilderLimit
+lua-x64-O2.exe	match	16	588	40105	BuilderLimit
 lua-x64-O2.exe	math_log	1	0	2754	BuilderLimit
 lua-x64-O2.exe	new_localvar	1	0	1715	BuilderLimit
-lua-x64-O2.exe	os_date	4	6	9538	BuilderLimit
+lua-x64-O2.exe	os_date	4	6	9559	BuilderLimit
 lua-x64-O2.exe	push_captures	1	11	1910	BuilderLimit
 lua-x64-O2.exe	pushline	1	12	4662	BuilderLimit
 lua-x64-O2.exe	read_numeral	3	0	7830	BuilderLimit
@@ -307,19 +312,19 @@ lua-x64-O2.exe	read_string	12	58	28789	BuilderLimit
 lua-x64-O2.exe	readutf8esc	0	67	9226	
 lua-x64-O2.exe	recfield	1	0	3314	BuilderLimit
 lua-x64-O2.exe	retstat	1	44	5551	BuilderLimit
-lua-x64-O2.exe	setpath	2	25	7895	BuilderLimit
-lua-x64-O2.exe	singlestep	0	71	5816	
+lua-x64-O2.exe	setpath	2	26	7893	BuilderLimit
+lua-x64-O2.exe	singlestep	0	71	5920	
 lua-x64-O2.exe	singlevaraux	2	48	7779	BuilderLimit
-lua-x64-O2.exe	skipcomment	1	42	2288	BuilderLimit
+lua-x64-O2.exe	skipcomment	1	42	2420	BuilderLimit
 lua-x64-O2.exe	statement	3	71	19405	BuilderLimit
 lua-x64-O2.exe	str_gsub	2	73	9026	BuilderLimit
 lua-x64-O2.exe	str_sub	0	70	2419	
-lua-x64-O2.exe	subexpr	8	43	16057	BuilderLimit
+lua-x64-O2.exe	subexpr	8	43	16417	BuilderLimit
 lua-x64-O2.exe	test_then_block	9	69	7661	BuilderLimit
 lua-x64-O2.exe	tmove	3	76	4526	BuilderLimit
 lua-x64-O2.exe	utflen	2	207	7012	BuilderLimit
 lua-x64-O2.exe	warnfon	1	23	4522	BuilderLimit
-lua-x64-Od.exe	*	142	4163	2703831	
+lua-x64-Od.exe	*	142	4159	2704865	
 lua-x64-Od.exe	add_value	1	19	4298	BuilderLimit
 lua-x64-Od.exe	addliteral	1	0	8527	BuilderLimit
 lua-x64-Od.exe	adjust_assign	1	17	5802	BuilderLimit
@@ -340,12 +345,12 @@ lua-x64-Od.exe	genstep	1	0	5867	BuilderLimit
 lua-x64-Od.exe	getoption	0	65	10013	
 lua-x64-Od.exe	hash_search	1	2	5215	BuilderLimit
 lua-x64-Od.exe	inclinenumber	2	17	5313	BuilderLimit
-lua-x64-Od.exe	io_popen	3	10	4870	BuilderLimit
+lua-x64-Od.exe	io_popen	3	11	4999	BuilderLimit
 lua-x64-Od.exe	isSCnumber	1	4	2790	BuilderLimit
 lua-x64-Od.exe	jumponcond	1	0	4957	BuilderLimit
 lua-x64-Od.exe	l_str2int	3	15	9022	BuilderLimit
 lua-x64-Od.exe	lastlistfield	1	27	4019	BuilderLimit
-lua-x64-Od.exe	llex	5	40	41021	BuilderLimit
+lua-x64-Od.exe	llex	5	40	41625	BuilderLimit
 lua-x64-Od.exe	luaB_auxwrap	1	53	6495	BuilderLimit
 lua-x64-Od.exe	luaB_close	1	2	3306	BuilderLimit
 lua-x64-Od.exe	luaB_collectgarbage	1	26	10325	BuilderLimit
@@ -362,7 +367,7 @@ lua-x64-Od.exe	luaK_prefix	4	18	2821	BuilderLimit
 lua-x64-Od.exe	luaK_storevar	0	64	8777	
 lua-x64-Od.exe	luaL_argerror	1	31	6028	BuilderLimit
 lua-x64-Od.exe	luaL_execresult	1	5	1650	BuilderLimit
-lua-x64-Od.exe	luaL_loadfilex	3	0	12821	BuilderLimit
+lua-x64-Od.exe	luaL_loadfilex	3	0	12773	BuilderLimit
 lua-x64-Od.exe	luaL_where	1	0	2420	BuilderLimit
 lua-x64-Od.exe	luaO_chunkid	1	1	9143	BuilderLimit
 lua-x64-Od.exe	luaO_rawarith	2	30	15297	BuilderLimit
@@ -400,24 +405,25 @@ lua-x64-Od.exe	tmove	3	8	6904	BuilderLimit
 lua-x64-Od.exe	trymt	2	0	2071	BuilderLimit
 lua-x64-Od.exe	txtToken	3	0	2389	BuilderLimit
 lua-x64-Od.exe	utf8_decode	1	19	6277	BuilderLimit
-lua-x86-O2.exe	*	153	6924	1069159	
+lua-x86-O2.exe	*	154	6948	1072610	
 lua-x86-O2.exe	adjust_assign	1	84	2167	BuilderLimit
-lua-x86-O2.exe	arith	4	35	2641	BuilderLimit
+lua-x86-O2.exe	arith	4	35	2757	BuilderLimit
 lua-x86-O2.exe	auxresume	1	0	2793	BuilderLimit
 lua-x86-O2.exe	basicgetobjname	0	83	12476	
-lua-x86-O2.exe	body	4	36	7884	BuilderLimit
+lua-x86-O2.exe	body	4	36	7978	BuilderLimit
 lua-x86-O2.exe	byteoffset	7	226	15472	BuilderLimit
 lua-x86-O2.exe	check_readonly	5	53	3325	BuilderLimit
 lua-x86-O2.exe	checkcontrol	2	47	5024	BuilderLimit
-lua-x86-O2.exe	checkformat	0	84	2542	
+lua-x86-O2.exe	checkformat	0	84	2692	
 lua-x86-O2.exe	close_func	1	9	3930	BuilderLimit
 lua-x86-O2.exe	codearith	1	0	1831	BuilderLimit
 lua-x86-O2.exe	constructor	4	58	6500	BuilderLimit
 lua-x86-O2.exe	exp2reg	1	15	3131	BuilderLimit
-lua-x86-O2.exe	f_parser	0	146	2958	
+lua-x86-O2.exe	f_parser	0	146	3001	
 lua-x86-O2.exe	funcargs	1	147	5051	BuilderLimit
 lua-x86-O2.exe	funcnamefromcall	0	104	7161	
-lua-x86-O2.exe	genstep	1	10	8054	BuilderLimit
+lua-x86-O2.exe	g_read	1	32	16175	BuilderLimit
+lua-x86-O2.exe	genstep	1	10	8193	BuilderLimit
 lua-x86-O2.exe	getfield	0	92	3170	
 lua-x86-O2.exe	gmatch	1	3	3504	BuilderLimit
 lua-x86-O2.exe	inclinenumber	2	62	2682	BuilderLimit
@@ -448,25 +454,25 @@ lua-x86-O2.exe	lua_seti	1	49	4238	BuilderLimit
 lua-x86-O2.exe	lua_setupvalue	2	20	3299	BuilderLimit
 lua-x86-O2.exe	lua_topointer	3	12	1927	BuilderLimit
 lua-x86-O2.exe	lua_upvalueid	2	9	2204	BuilderLimit
-lua-x86-O2.exe	match	20	618	47261	BuilderLimit
+lua-x86-O2.exe	match	20	626	47325	BuilderLimit
 lua-x86-O2.exe	new_localvar	1	0	1809	BuilderLimit
 lua-x86-O2.exe	os_date	12	19	24616	BuilderLimit
 lua-x86-O2.exe	os_time	1	0	8401	BuilderLimit
 lua-x86-O2.exe	push_captures	1	8	2162	BuilderLimit
 lua-x86-O2.exe	recfield	1	0	3728	BuilderLimit
 lua-x86-O2.exe	singlevaraux	3	68	8080	BuilderLimit
-lua-x86-O2.exe	skipcomment	1	54	1588	BuilderLimit
-lua-x86-O2.exe	sort	0	68	2071	
-lua-x86-O2.exe	str_gsub	8	31	16138	BuilderLimit
+lua-x86-O2.exe	skipcomment	1	54	1676	BuilderLimit
+lua-x86-O2.exe	sort	0	71	2370	
+lua-x86-O2.exe	str_gsub	8	35	16269	BuilderLimit
 lua-x86-O2.exe	str_rep	3	20	9553	BuilderLimit
-lua-x86-O2.exe	str_sub	1	19	5483	BuilderLimit
+lua-x86-O2.exe	str_sub	1	21	5554	BuilderLimit
 lua-x86-O2.exe	subexpr	4	72	20933	BuilderLimit
-lua-x86-O2.exe	tconcat	1	88	14944	BuilderLimit
-lua-x86-O2.exe	tinsert	0	123	3922	
+lua-x86-O2.exe	tconcat	1	90	15194	BuilderLimit
+lua-x86-O2.exe	tinsert	0	126	4221	
 lua-x86-O2.exe	utf8_decode	2	51	3153	BuilderLimit
 lua-x86-O2.exe	utflen	0	114	8176	
 lua-x86-O2.exe	warnfoff	2	47	5023	BuilderLimit
-lua-x86-Od.exe	*	83	5851	1409945	
+lua-x86-Od.exe	*	83	5851	1411099	
 lua-x86-Od.exe	add_value	1	24	2622	BuilderLimit
 lua-x86-Od.exe	adjust_assign	1	24	2401	BuilderLimit
 lua-x86-Od.exe	auxresume	1	12	2379	BuilderLimit

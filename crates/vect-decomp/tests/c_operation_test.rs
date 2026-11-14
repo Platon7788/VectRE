@@ -42,7 +42,18 @@ fn op(high: &mut HighFunc, code: OpCode, args: &[ExprId], size: u16) -> ExprId {
 fn unsupported_casts_cannot_disappear_through_self_xor() {
     for code in [OpCode::Copy, OpCode::IntZExt, OpCode::IntSExt, OpCode::SubPiece] {
         let (mut high, _, sig) = params(&[], 4);
-        let wide = high.intern(ExprKind::Const { value: 0, size: 16 });
+        // A 16-byte constant's slice folds to its value (`lanes`); a value
+        // the printer cannot narrow is what must stay a refused boundary.
+        let wide = if code == OpCode::SubPiece {
+            let v = high.intern_var(
+                "wide".into(),
+                TypeHint::Unknown { size: 16 },
+                VarOrigin::LiveOut { slot: 256 },
+            );
+            high.intern(ExprKind::Var(v))
+        } else {
+            high.intern(ExprKind::Const { value: 0, size: 16 })
+        };
         let offset = high.intern(ExprKind::Const { value: 0, size: 1 });
         let args = if code == OpCode::SubPiece { vec![wide, offset] } else { vec![wide] };
         let cast = op(&mut high, code, &args, 4);

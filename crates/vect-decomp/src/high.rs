@@ -39,7 +39,7 @@ use remap::*;
 mod stack;
 mod store;
 
-use args::{ArgPlace, arg_places, operand_at_place};
+use args::{ArgPlace, arg_places, merged_versions, operand_at_place};
 
 /// Индекс выражения в [`HighFunc::exprs`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -474,6 +474,10 @@ struct Builder<'a> {
     defs: Vec<Option<(u32, u32)>>,
     /// Нижняя граница утёкших адресов кадра ([`crate::frame_dead::escape_floor`]).
     escape_floor: Option<i64>,
+    /// Edge writes of merged call arguments ([`Builder::merged_arg`]):
+    /// `(predecessor, merge variable, version leaving it)`, placed once every
+    /// block is built.
+    merge_writes: Vec<(usize, VarId, ValueId)>,
 }
 
 #[derive(Clone, Copy)]
@@ -514,6 +518,7 @@ impl<'a> Builder<'a> {
             sites: SiteCtx::new(ssa),
             defs: first_defs(ssa),
             escape_floor: crate::frame_dead::escape_floor(ssa, frame, abi),
+            merge_writes: Vec::new(),
         }
     }
 
@@ -725,6 +730,7 @@ impl<'a> Builder<'a> {
         for bi in 0..self.ssa.blocks.len() {
             self.emit_block(bi, &live_out);
         }
+        self.place_merge_writes();
     }
 
     fn emit_block(&mut self, bi: usize, live_out: &[bool]) {

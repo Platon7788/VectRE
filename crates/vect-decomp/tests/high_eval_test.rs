@@ -446,10 +446,10 @@ fn high_with_unset_second_param(
     });
     let abi = Abi::for_bits(64);
     let mut callee = Signature::bottom(&abi);
-    for index in 0..2 {
+    for (index, &reg) in abi.int_args.iter().enumerate().take(2) {
         callee.params.push(Param {
             index,
-            loc: ParamLoc::Reg(abi.int_args[index]),
+            loc: ParamLoc::Reg(reg),
             size: 8,
             kind: ValueKind::Int,
             confidence: if index == 0 { Confidence::Hypothesis } else { confidence },

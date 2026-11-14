@@ -418,7 +418,9 @@ fn structural_bits_source(high_bytes: Option<u16>, address: u64) -> String {
     let mut high = HighFunc::empty();
     let mut sig = Signature::bottom(&abi);
     let mut inputs = Vec::new();
-    for index in 0..if high_bytes.is_some() { 2 } else { 1 } {
+    for (index, &reg) in
+        abi.int_args.iter().enumerate().take(if high_bytes.is_some() { 2 } else { 1 })
+    {
         let var = high.intern_var(
             format!("input{index}"),
             TypeHint::Signed { size: 8 },
@@ -427,7 +429,7 @@ fn structural_bits_source(high_bytes: Option<u16>, address: u64) -> String {
         inputs.push(high.intern(ExprKind::Var(var)));
         sig.params.push(Param {
             index,
-            loc: ParamLoc::Reg(abi.int_args[index]),
+            loc: ParamLoc::Reg(reg),
             kind: ValueKind::Int,
             size: 8,
             confidence: Confidence::Confirmed,

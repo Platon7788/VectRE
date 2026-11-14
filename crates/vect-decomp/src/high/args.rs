@@ -98,6 +98,11 @@ fn placed_by_call(frame: &Frame, abi: &Abi, sites: &SiteCtx, at: u64, place: Arg
 /// (a volatile register the earlier call clobbered): the caller put nothing
 /// there, so a hypothesis position on it is no argument of this call (R17 —
 /// the one exception is a result passed on as is, [`passed_on`]).
+///
+/// A path on which the register still holds its entry value counts as
+/// nothing placed too, when the register is not the caller's own parameter
+/// (`own_param`) and some other path holds a leftover: x86 `ecx` untouched on
+/// one branch and clobbered by a call on the other is no `thiscall` object.
 pub(super) fn leftover_register(
     ssa: &SsaFunc,
     abi: &Abi,
@@ -105,6 +110,7 @@ pub(super) fn leftover_register(
     bi: usize,
     oi: usize,
     place: ArgPlace,
+    own_param: bool,
 ) -> bool {
     let ArgPlace::Reg(slot) = place else { return false };
     let versions = reaching_in(sites, ssa, ssa.blocks[bi].id, oi, slot);
@@ -123,6 +129,7 @@ pub(super) fn leftover_register(
     // call right before this one).
     let mut stack: Vec<(ValueId, bool)> = versions.iter().map(|&v| (v, true)).collect();
     let mut seen: HashSet<ValueId> = HashSet::new();
+    let mut leftovers = false;
     while let Some((v, here)) = stack.pop() {
         if !seen.insert(v) || seen.len() > 64 {
             if seen.len() > 64 {
@@ -136,7 +143,9 @@ pub(super) fn leftover_register(
                 if crate::signature::passed_on(abi, slot, at, prev) {
                     return false;
                 }
+                leftovers = true;
             }
+            Origin::Entry if !own_param => {}
             Origin::Phi => {
                 let Some(phi) = ssa.blocks.iter().flat_map(|b| &b.phis).find(|p| p.output == v)
                 else {
@@ -147,7 +156,7 @@ pub(super) fn leftover_register(
             _ => return false,
         }
     }
-    true
+    leftovers
 }
 
 /// MEM-1b: место вызова в кадре — по индексу `sites` (у входа h3 150 000
@@ -222,10 +231,12 @@ pub(super) fn operand_at_place(
     meter: &mut Meter,
 ) -> Option<Operand> {
     match place {
-        ArgPlace::Reg(slot) => reaching_in(sites, ssa, ssa.blocks[bi].id, oi, slot)
-            .first()
-            .copied()
-            .map(Operand::Value),
+        // Several versions (paths joining with no φ: the call reads no
+        // register in SSA) are no one operand — [`merged_versions`].
+        ArgPlace::Reg(slot) => match reaching_in(sites, ssa, ssa.blocks[bi].id, oi, slot)[..] {
+            [v] => Some(Operand::Value(v)),
+            _ => None,
+        },
         ArgPlace::Frame { offset, size } => {
             let floor = *sites.escape_floor.get_or_init(|| escape_floor(ssa, frame, abi));
             // Слот целиком ниже всех утёкших адресов кадра — запись по
@@ -235,6 +246,37 @@ pub(super) fn operand_at_place(
         }
         ArgPlace::Unknown => None,
     }
+}
+
+/// The version of `slot` leaving each predecessor of block `bi`, when
+/// several versions reach op `oi` there: paths joining before a call with
+/// the argument register set differently (`xor edx,edx` / `mov edx,1`). SSA
+/// builds a φ only for a slot something reads, and a Low call reads no
+/// register, so the join has none. `None` with fewer than two versions, or
+/// when a predecessor's own value is not one version (then no merge is
+/// sound and the argument stays unresolved).
+pub(super) fn merged_versions(
+    ssa: &SsaFunc,
+    sites: &SiteCtx,
+    bi: usize,
+    oi: usize,
+    slot: Varnode,
+) -> Option<Vec<(usize, ValueId)>> {
+    let block = &ssa.blocks[bi];
+    if reaching_in(sites, ssa, block.id, oi, slot).len() < 2 {
+        return None;
+    }
+    let mut out: Vec<(usize, ValueId)> = Vec::new();
+    for &pred in &block.preds {
+        let p = pred.index();
+        if out.iter().any(|&(q, _)| q == p) {
+            continue;
+        }
+        let mut leaving = ssa.block(pred).live_out_candidates.iter().filter(|(s, _)| *s == slot);
+        let (Some(&(_, v)), None) = (leaving.next(), leaving.next()) else { return None };
+        out.push((p, v));
+    }
+    Some(out)
 }
 
 /// Ниже какого смещения кадра запись по адресу, не связанному с SP
@@ -360,13 +402,25 @@ impl Builder<'_> {
     pub(super) fn call_places(&mut self, bi: usize, oi: usize, op: &SsaOp) -> Vec<ArgPlace> {
         let mut places = arg_places(self.ssa, self.frame, self.abi, self.callees, op, &self.sites);
         let required = required_args(self.ssa, self.callees, op, &self.sites);
+        let own_regs: Vec<Varnode> = self
+            .self_sig
+            .params
+            .iter()
+            .filter_map(|q| match q.loc {
+                ParamLoc::Reg(r) => Some(r),
+                ParamLoc::Stack { .. } => None,
+            })
+            .collect();
+        let own = |p: ArgPlace| matches!(p, ArgPlace::Reg(r) if own_regs.contains(&r));
         while places.len() > required
             && places.last().is_some_and(|&p| {
                 let (ssa, frame, abi) = (self.ssa, self.frame, self.abi);
                 !placed_by_call(frame, abi, &self.sites, op.addr, p)
-                    || leftover_register(ssa, abi, &self.sites, bi, oi, p)
-                    || operand_at_place(ssa, frame, abi, bi, oi, p, &self.sites, &mut self.meter)
+                    || leftover_register(ssa, abi, &self.sites, bi, oi, p, own(p))
+                    || (operand_at_place(ssa, frame, abi, bi, oi, p, &self.sites, &mut self.meter)
                         .is_none()
+                        && !matches!(p, ArgPlace::Reg(r)
+                            if merged_versions(ssa, &self.sites, bi, oi, r).is_some()))
             })
         {
             places.pop();
@@ -423,6 +477,9 @@ impl Builder<'_> {
         if self.meter.exhausted().is_some() {
             self.spend();
         }
+        if let Some(e) = self.merged_arg(bi, oi, place) {
+            return (e, true);
+        }
         if let Some(var) = self.passed_on_param(bi, oi, place) {
             return (self.intern(ExprKind::Var(var)), true);
         }
@@ -448,5 +505,46 @@ impl Builder<'_> {
             message: "call argument has no unique reaching definition on every CFG path".into(),
         });
         (self.intern(ExprKind::Var(id)), false)
+    }
+
+    /// A register argument merged from several paths ([`merged_versions`]):
+    /// a variable written at the end of each predecessor with the version
+    /// leaving it, as a φ's edge writes are — not the value of one path.
+    fn merged_arg(&mut self, bi: usize, oi: usize, place: ArgPlace) -> Option<ExprId> {
+        let ArgPlace::Reg(slot) = place else { return None };
+        let leaving = merged_versions(self.ssa, &self.sites, bi, oi, slot)?;
+        let id = VarId(self.vars.len() as u32);
+        let size = if self.abi.bits == 32 && slot.offset < 128 {
+            slot.size.min(self.abi.ptr)
+        } else {
+            slot.size
+        };
+        self.vars.push(Var {
+            id,
+            name: format!("merged_{}_{}", slot.offset, id.0),
+            hint: TypeHint::Unknown { size },
+            origin: VarOrigin::LiveOut { slot: slot.offset },
+        });
+        self.phi.push(false);
+        self.merge_writes.extend(leaving.into_iter().map(|(p, v)| (p, id, v)));
+        Some(self.intern(ExprKind::Var(id)))
+    }
+
+    /// Places [`Self::merge_writes`] once every block is built (a
+    /// predecessor may come after the call): before the block's transfer,
+    /// after its φ edge writes.
+    pub(super) fn place_merge_writes(&mut self) {
+        for (p, dst, v) in std::mem::take(&mut self.merge_writes) {
+            let src = self.intern_operand(&Operand::Value(v));
+            let stmts = &self.blocks[p].stmts;
+            let at = stmts
+                .iter()
+                .position(|s| {
+                    matches!(s, Stmt::Branch { .. } | Stmt::Return { .. } | Stmt::JumpInd { .. })
+                })
+                .unwrap_or(stmts.len());
+            let addr = self.ssa.blocks[p].ops.last().map_or(self.ssa.blocks[p].start, |o| o.addr);
+            self.blocks[p].stmts.insert(at, Stmt::Assign { dst, src, addr });
+        }
     }
 }

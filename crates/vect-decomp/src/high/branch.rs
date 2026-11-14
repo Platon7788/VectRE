@@ -113,7 +113,9 @@ impl Builder<'_> {
         // A trailing hypothesis nothing puts in its register — or only a call's
         // leftover, as at a call ([`args::leftover_register`]) — is no argument.
         while let Some(&last) = places.last() {
-            let leftover = args::leftover_register(self.ssa, self.abi, &self.sites, bi, oi, last);
+            let own = matches!(last, ArgPlace::Reg(r) if self.sig_param_reg(r).is_some());
+            let leftover =
+                args::leftover_register(self.ssa, self.abi, &self.sites, bi, oi, last, own);
             if sig.params[places.len() - 1].confidence != Confidence::Hypothesis
                 || (self.resolves(bi, oi, last) && !leftover)
             {
@@ -148,6 +150,8 @@ impl Builder<'_> {
             &mut self.meter,
         )
         .is_some()
+            || matches!(place, ArgPlace::Reg(r)
+                if args::merged_versions(self.ssa, &self.sites, bi, oi, r).is_some())
             || self.passed_on_param(bi, oi, place).is_some()
     }
 
@@ -172,7 +176,15 @@ impl Builder<'_> {
             reaching_in(&b.sites, b.ssa, block, oi, r)
                 .iter()
                 .any(|&v| matches!(b.ssa.values[v.index()].origin, Origin::Op | Origin::Phi))
-                && !args::leftover_register(b.ssa, b.abi, &b.sites, bi, oi, ArgPlace::Reg(r))
+                && !args::leftover_register(
+                    b.ssa,
+                    b.abi,
+                    &b.sites,
+                    bi,
+                    oi,
+                    ArgPlace::Reg(r),
+                    b.sig_param_reg(r).is_some(),
+                )
         };
         let int: Vec<Varnode> = self.abi.reg_args(self.self_sig.convention).to_vec();
         let float: Vec<Varnode> = self.abi.float_args.to_vec();
