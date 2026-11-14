@@ -19,6 +19,7 @@ use smallvec::SmallVec;
 const MAX_NODES: usize = 1 << 18;
 
 pub(super) fn project(high: &mut HighFunc, st: &Structured, bits: u32) {
+    fold_constant_slices(high);
     if bits == 64 {
         low_lane_arguments(high);
     }
@@ -381,5 +382,26 @@ fn low_lane_arguments(high: &mut HighFunc) {
             (Stmt::Return { val, .. }, None) => *val = Some(lo),
             _ => {}
         }
+    }
+}
+
+/// `SubPiece(c, k)` of a constant wider than eight bytes (`xorps xmm0, xmm0`
+/// is a 16-byte zero): the constant arena holds the value as a `u64`, so the
+/// bytes above the eighth are zero and the slice is that constant's bytes.
+fn fold_constant_slices(high: &mut HighFunc) {
+    for i in 0..high.exprs.len() {
+        let ExprKind::Op { code: OpCode::SubPiece, args, size } = &high.exprs[i] else { continue };
+        let (&[c, k], size) = (&args[..], *size) else { continue };
+        let (ExprKind::Const { value, size: wide }, ExprKind::Const { value: off, .. }) =
+            (high.exprs[c.index()].clone(), high.exprs[k.index()].clone())
+        else {
+            continue;
+        };
+        if wide <= 8 || size > 8 {
+            continue;
+        }
+        let shifted = if off >= 8 { 0 } else { value >> (off * 8) };
+        let mask = if size >= 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
+        high.exprs[i] = ExprKind::Const { value: shifted & mask, size };
     }
 }

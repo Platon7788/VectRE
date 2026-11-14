@@ -148,3 +148,24 @@ fn a_double_returned_in_xmm0_and_stored_is_the_scalar() {
     );
     assert!(!text.contains("__vect_unknown"), "{text}");
 }
+
+/// `xorps xmm0, xmm0; movsd [rcx], xmm0`: the low eight bytes of a 16-byte
+/// zero are the constant zero, not an unresolved slice.
+#[test]
+fn the_low_lane_of_a_zeroed_vector_register_is_zero() {
+    let (ssa, base) = ssa_of(|a| {
+        a.xorps(xmm0, xmm0)?;
+        a.movsd_2(qword_ptr(rcx), xmm0)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let sig = infer_signature(&ssa, &frame, &abi, &[], &[], budget()).value;
+    let mut high = build_high(&ssa, &frame, &abi, &sig, &[], budget()).value;
+    simplify(&mut high, &mut Meter::new(budget())).unwrap();
+    let st = build_structure(&high, Some(&ssa), None, budget()).value;
+    let c = emit_c(&high, &st, &sig, base, 64, None);
+    assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
+    assert!(!c.text.contains("__vect_unknown"), "{}", c.text);
+}
