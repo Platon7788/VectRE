@@ -90,6 +90,14 @@ fn placed_by_call(frame: &Frame, abi: &Abi, sites: &SiteCtx, at: u64, place: Arg
     if rel < 0 || rel % ptr != 0 {
         return false;
     }
+    // x86: the bytes the call's arguments occupy are the bytes removed right
+    // after it — the caller's `add esp, N` or the callee's `ret N`. A slot
+    // at or beyond that holds what the caller pushed for a later call (MSVC
+    // pushes the next call's argument before this cleanup).
+    let removed = i64::from(c.cleanup.max(c.purge));
+    if abi.bits == 32 && removed > 0 && rel >= removed {
+        return false;
+    }
     let index = (rel / ptr) as usize + base;
     c.stack_args.iter().any(|a| a.index == index)
 }

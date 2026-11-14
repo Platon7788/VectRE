@@ -6,13 +6,18 @@
 mod conditions;
 mod copies;
 mod dce;
+mod slices;
 
 pub use conditions::fold_conditions;
 pub use copies::propagate_copies;
 pub use dce::eliminate_dead;
+pub use slices::fold_slices;
 use vect_ir::{SsaFunc, ValueId};
 
-/// Все проходы в порядке спека: копии → условия → DCE.
+/// Все проходы в порядке спека: срезы → копии → условия → DCE.
+///
+/// Свёртка срезов ([`fold_slices`]) — первой: целая половина сборки
+/// становится `Copy`, и протяжка копий доводит её читателей до источника.
 ///
 /// Свёртке условий нужны уже протянутые копии (`cond = Copy CF` у `jb`
 /// становится чтением `IntLess`), а DCE после неё уберёт флаги, которые
@@ -22,6 +27,7 @@ use vect_ir::{SsaFunc, ValueId};
 /// удалённых): копии и свёртка значений не выбрасывают, так что номера до
 /// `run_passes` — это номера до DCE.
 pub fn run_passes(f: &mut SsaFunc) -> Vec<Option<ValueId>> {
+    fold_slices(f);
     propagate_copies(f);
     fold_conditions(f);
     eliminate_dead(f)

@@ -131,8 +131,16 @@ pub(crate) fn caller_site_in(
         }
     }
     let site = ctx.frame_call(frame, at);
+    // x86: the bytes removed right after the call (`add esp, N` or `ret N`)
+    // bound its arguments; a slot beyond is the next call's early push
+    // (`high::args::placed_by_call`).
+    let removed = site.map_or(0, |c| u64::from(c.cleanup.max(c.purge)));
     for arg in site.iter().flat_map(|c| &c.stack_args) {
-        placed.push((arg.index, ValueKind::Int));
+        let beyond =
+            abi.bits == 32 && removed > 0 && (arg.index as u64) * u64::from(abi.ptr) >= removed;
+        if !beyond {
+            placed.push((arg.index, ValueKind::Int));
+        }
     }
     placed.sort_by_key(|&(i, _)| i);
     placed.dedup_by_key(|&mut (i, _)| i);
@@ -204,6 +212,16 @@ fn target_registers(ssa: &SsaFunc, block: usize, index: usize) -> Vec<ValueId> {
         }
         addr = next;
     }
+    // x86: the register's slot version assembles the 32-bit value
+    // (`Piece(hi, lo)`); after the slice fold (`vect_analysis::fold_slices`)
+    // the address reads `lo` directly, and the version is that assembly.
+    let assembled: Vec<ValueId> = ops[..index]
+        .iter()
+        .filter(|o| o.code == OpCode::Piece)
+        .filter(|o| matches!(o.inputs.get(1), Some(Operand::Value(lo)) if out.contains(lo)))
+        .filter_map(|o| o.output)
+        .collect();
+    out.extend(assembled);
     out
 }
 

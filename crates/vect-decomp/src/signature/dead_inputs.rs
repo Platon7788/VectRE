@@ -22,6 +22,7 @@ pub(super) fn collect(
     if !frame.balanced || !frame.slots.iter().any(|s| s.kind == SlotKind::Local && s.writes > 1) {
         return Ok(Ignored::default());
     }
+    let floor = crate::frame_dead::escape_floor(ssa, frame, abi);
     let mut out = Ignored::default();
     let mut uses = vec![0usize; ssa.values.len()];
     let mut defs = vec![None; ssa.values.len()];
@@ -29,7 +30,7 @@ pub(super) fn collect(
         for (oi, op) in b.ops.iter().enumerate() {
             meter.spend_ops(1)?;
             if op.code == OpCode::Store
-                && crate::frame_dead::overwritten(ssa, frame, bi, oi, meter)?
+                && crate::frame_dead::overwritten(ssa, frame, abi, bi, oi, floor, meter)?
             {
                 out.writes.insert((bi, oi));
             }

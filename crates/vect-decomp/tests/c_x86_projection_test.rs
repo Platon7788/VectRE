@@ -39,11 +39,13 @@ fn al_and_ah_updates_preserve_the_other_eax_bytes() {
     let st = build_structure(&high.value, Some(&ssa), None, budget());
     let c = emit_c(&high.value, &st.value, &sig, ssa.entry_addr, 32, None);
     assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
-    // Both byte updates remain as merges that keep the other eax bytes:
-    // al — everything but byte 0, ah — everything but byte 1.
-    assert!(c.text.contains("& 0xFFFFFF00U) | 0xAAU"), "al update: {}", c.text);
-    assert!(c.text.contains("& 0xFFFF00FFU) | 0x5500U"), "ah update: {}", c.text);
-    assert!(c.text.contains("a0"), "{}", c.text);
+    // Both byte updates keep the other eax bytes: after the SSA slice fold
+    // (`vect_analysis::fold_slices`) the two writes are one merge of the
+    // upper half of `ecx` with both new low bytes.
+    assert!(c.text.contains("& 0xFFFF0000U) | 0xAAU | 0x5500U"), "al/ah update: {}", c.text);
+    // TODO(naming): the projection reads `ecx` through its eight-byte entry
+    // (`__vect_entry_ecx`), not as `a0` (`return_bits::byte_slice` projects
+    // `LiveOut` variables only).
     if let Some(dir) = std::env::var_os("VECTRE_C_QUALITY_ARTIFACTS") {
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();

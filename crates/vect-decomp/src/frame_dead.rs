@@ -4,13 +4,23 @@ use crate::{Exhausted, Meter};
 use vect_ir::{OpCode, Operand, SsaFunc, SsaOp};
 
 /// At most 64 following operations, in this block only. Unknown aliases,
-/// calls, intrinsics and control flow stop the proof. A partial overwrite
-/// does not suffice. The written slot must be a balanced private local.
+/// intrinsics and control flow stop the proof. A partial overwrite does not
+/// suffice. The written slot must be a balanced private local.
+///
+/// A call passes when the slot lies above its argument window
+/// ([`above_arguments`]) and no escaped frame address reaches it (`floor`,
+/// [`escape_floor`], is at or above its end): a callee reaches a caller's
+/// private local only through such an address. MSVC x86 reserves a local
+/// with `push ecx` and first writes it after a call (`push ecx; …; call f;
+/// mov [esp+N], eax`) — `ecx` is no input of the function there; but `push
+/// ecx; call f` hands `ecx` to `f` as its first stack argument.
 pub(crate) fn overwritten(
     ssa: &SsaFunc,
     frame: &Frame,
+    abi: &crate::Abi,
     bi: usize,
     oi: usize,
+    floor: Option<i64>,
     meter: &mut Meter,
 ) -> Result<bool, Exhausted> {
     if !frame.balanced {
@@ -48,6 +58,9 @@ pub(crate) fn overwritten(
                     return Ok(false);
                 }
             }
+            OpCode::Call | OpCode::CallInd
+                if floor.is_some_and(|f| hi <= f) && above_arguments(frame, abi, next.addr, lo) => {
+            }
             OpCode::Call
             | OpCode::CallInd
             | OpCode::Intrinsic(_)
@@ -59,6 +72,19 @@ pub(crate) fn overwritten(
         }
     }
     Ok(false)
+}
+
+/// Whether frame offset `lo` lies above every argument the call at `at`
+/// may read: its stack arguments (`[sp + shadow + ptr*i]`), the bytes its
+/// caller cleans up and the bytes it purges itself. A call without a known
+/// SP may read anything.
+fn above_arguments(frame: &Frame, abi: &crate::Abi, at: u64, lo: i64) -> bool {
+    let Some(call) = frame.calls.iter().find(|c| c.at == at) else { return false };
+    let Some(sp) = call.sp else { return false };
+    let ptr = i64::from(abi.ptr);
+    let args = call.stack_args.iter().map(|a| a.index as i64 + 1).max().unwrap_or(0);
+    let window = (abi.shadow + ptr * args).max(i64::from(call.cleanup)).max(i64::from(call.purge));
+    lo >= sp + window
 }
 
 /// Lowest frame offset an escaped frame address points at

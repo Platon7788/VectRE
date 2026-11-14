@@ -12,17 +12,24 @@ impl Builder<'_> {
         ) {
             return;
         }
-        let dead =
-            match crate::frame_dead::overwritten(self.ssa, self.frame, bi, oi, &mut self.meter) {
-                Ok(dead) => dead,
-                // The proof ran out of budget: the store stays (conservative).
-                // The meter is sticky, so `spend` meets the same exhaustion and
-                // writes the one `BudgetExhausted` (DEC-21: only it does).
-                Err(_) => {
-                    self.spend();
-                    false
-                }
-            };
+        let dead = match crate::frame_dead::overwritten(
+            self.ssa,
+            self.frame,
+            self.abi,
+            bi,
+            oi,
+            self.escape_floor,
+            &mut self.meter,
+        ) {
+            Ok(dead) => dead,
+            // The proof ran out of budget: the store stays (conservative).
+            // The meter is sticky, so `spend` meets the same exhaustion and
+            // writes the one `BudgetExhausted` (DEC-21: only it does).
+            Err(_) => {
+                self.spend();
+                false
+            }
+        };
         if dead {
             return;
         }

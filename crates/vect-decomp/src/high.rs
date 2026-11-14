@@ -561,15 +561,23 @@ impl<'a> Builder<'a> {
             );
         }
         if let Some(offset) = self.load_frame_offset(index) {
-            if let Some((i, size)) = self.sig_param_stack(offset) {
-                return (
-                    format!("a{i}"),
-                    VarOrigin::Param { index: i },
-                    TypeHint::Unknown { size },
-                );
-            }
-            if self.is_named_frame_slot(offset) {
-                return (frame_var_name(offset), VarOrigin::Frame { offset }, hint);
+            // Only a load of the whole parameter is the parameter: a byte of
+            // a stack `int` (`mov cl, [ebp+0Ch]`) named `a1` would be read
+            // by eval at the parameter's width.
+            match self.sig_param_stack(offset) {
+                Some((i, size)) if size == def.size => {
+                    return (
+                        format!("a{i}"),
+                        VarOrigin::Param { index: i },
+                        TypeHint::Unknown { size },
+                    );
+                }
+                // A part of a parameter is neither it nor a frame variable.
+                Some(_) => {}
+                None if self.is_named_frame_slot(offset) => {
+                    return (frame_var_name(offset), VarOrigin::Frame { offset }, hint);
+                }
+                None => {}
             }
         }
         if let Location::Slot(vn) = def.location

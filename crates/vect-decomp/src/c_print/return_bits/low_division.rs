@@ -221,6 +221,9 @@ fn scalar(
     if expr_size(high, e) == 4 {
         return available(high, e, at, proof, true, depth + 1, budget).then_some(e);
     }
+    if let Some(low) = low_word_of_widened(high, e, at, proof, depth, budget) {
+        return Some(low);
+    }
     let (resolved, before) = expand(high, e, at, proof)?;
     if resolved != e {
         return scalar(high, resolved, before, proof, depth + 1, budget);
@@ -247,6 +250,50 @@ fn scalar(
         }
         _ => None,
     }
+}
+
+/// A uniquely defined earlier 64-bit snapshot `v = zext(x)` or
+/// `v = piece(0, x)` of a 32-bit `x` (impure: a load, which
+/// [`expand`] must not replay): its scalar is `subpiece(v, 0)` — the
+/// snapshot itself, read at its low word, no memory access repeated.
+fn low_word_of_widened(
+    high: &mut HighFunc,
+    e: ExprId,
+    at: At,
+    proof: &Evidence,
+    depth: u16,
+    budget: &mut u32,
+) -> Option<ExprId> {
+    let ExprKind::Var(v) = *high.expr(e) else { return None };
+    let (source, before) = proof.definition(high, v, at)?;
+    if identities::pure(high, source) {
+        return None; // [`expand`] takes the exact route.
+    }
+    let low = match high.expr(source).clone() {
+        ExprKind::Op { code: OpCode::IntZExt, args, size: 8 }
+            if args.len() == 1 && expr_size(high, args[0]) == 4 =>
+        {
+            args[0]
+        }
+        ExprKind::Op { code: OpCode::Piece, args, size: 8 }
+            if args.len() == 2
+                && expr_size(high, args[0]) == 4
+                && expr_size(high, args[1]) == 4
+                && zero(high, args[0], before, proof, depth + 1, budget) =>
+        {
+            args[1]
+        }
+        _ => return None,
+    };
+    if !available(high, low, before, proof, true, depth + 1, budget) {
+        return None;
+    }
+    let offset = high.intern(ExprKind::Const { value: 0, size: 1 });
+    Some(high.intern(ExprKind::Op {
+        code: OpCode::SubPiece,
+        args: [e, offset].into_iter().collect(),
+        size: 4,
+    }))
 }
 
 fn rewrite(

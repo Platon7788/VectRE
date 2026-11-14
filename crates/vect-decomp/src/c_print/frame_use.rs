@@ -204,5 +204,16 @@ impl FrameUse {
         is_sp_fp_id(high, dst, abi)
             || self.saves.is_restore(high, dst, src, abi)
             || (self.dead.contains(&dst) && identities::pure(high, src))
+            || self.param_reload(high, dst, src, abi)
+    }
+
+    /// `aN = <read of aN's own stack slot>`: the slot is bound to the
+    /// parameter ([`FrameUse::params`]), so the read prints as `aN` and the
+    /// assignment as `aN = aN;`. High names a stack parameter's load read
+    /// more than once by the parameter (`mov esi, [ebp+8]` kept in `esi`).
+    fn param_reload(&self, high: &HighFunc, dst: VarId, src: ExprId, abi: &Abi) -> bool {
+        let VarOrigin::Param { index } = high.vars[dst.index()].origin else { return false };
+        let ExprKind::Load { addr, class, .. } = *high.expr(src) else { return false };
+        frame_slot(high, addr, class, abi).is_some_and(|off| self.params.get(&off) == Some(&index))
     }
 }

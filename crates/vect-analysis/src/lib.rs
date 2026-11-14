@@ -104,7 +104,7 @@ pub use noreturn::{
     summarize_until,
 };
 pub use noreturn_self::{SelfTerminate, is_current_process_import, is_terminate_import};
-pub use passes::{eliminate_dead, fold_conditions, propagate_copies, run_passes};
+pub use passes::{eliminate_dead, fold_conditions, fold_slices, propagate_copies, run_passes};
 pub use prologue::{hole_starts, seedless_starts};
 pub use purge::{StackEffect, stack_effect, stack_purge};
 pub use purge_infer::{InferredPurges, PurgeKind, infer_call_purges};

@@ -82,3 +82,31 @@ fn overwritten_push_ecx_reserves_stack_without_a_fastcall_parameter() {
     assert_eq!(sig.value.convention, Convention::Cdecl, "{:?}", sig.value);
     assert_eq!(sig.value.params.len(), 1);
 }
+
+#[test]
+fn a_call_with_its_arguments_below_the_reservation_keeps_the_overwrite_proof() {
+    // MSVC /O2: `push ecx` reserves a local that is first written after a
+    // call whose own argument lies below it — `ecx` is no input.
+    let ssa = build(32, |a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.push(ecx)?;
+        a.push(esi)?;
+        a.push(5)?;
+        a.call(0x500000u64)?;
+        a.add(esp, 4)?;
+        a.mov(dword_ptr(ebp - 4), eax)?;
+        a.mov(eax, dword_ptr(ebp - 4))?;
+        a.pop(esi)?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget());
+    assert!(frame.done, "{:?}", frame.diagnostics);
+    let sig = infer_signature(&ssa, &frame.value, &abi, &[], &[], budget());
+    assert!(sig.done, "{:?}", sig.diagnostics);
+    assert_eq!(sig.value.convention, Convention::Cdecl, "{:?}", sig.value);
+    assert!(sig.value.params.is_empty(), "{:?}", sig.value);
+}

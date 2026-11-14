@@ -138,9 +138,13 @@ plain!(StackPurge, 3, "stack_purge", "purge", 4, Now, false, vect_analysis::Stac
 // tail-callees: Local 15, Calls 11, Sig 14 — `CallFacts::tails`: хвостовой
 // переход отдаёт регистры цели, как вызов; домашний слот, ставший локалом
 // с убегающим адресом, — не `va_start`.
-plain!(Local, 5, "local_facts", "local", 15, Now, false, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 11, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 14, Later, false, Partial<Signature>);
+// x86-reserve: Local 16, Calls 12, Sig 15 — SSA сворачивает срез собранного
+// значения (`mov cl, x; and cl` не читает `ecx`); `push ecx`-резерв,
+// перезаписанный после вызова, чьи аргументы ниже слота, — не вход;
+// `add esp, N` / `ret N` за вызовом ограничивает его стековые аргументы.
+plain!(Local, 5, "local_facts", "local", 16, Now, false, LocalFacts);
+plain!(Calls, 6, "call_facts", "calls", 12, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 15, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -262,8 +266,12 @@ impl Product for Decompile {
     /// (две ветки, разные вызовы, слияние) — не аргумент гипотезы. 29 —
     /// срез 16-байтной константы (`xorps`) — константа. 30 — регистр-
     /// аргумент, заданный по-разному на сходящихся путях, — переменная
-    /// слияния, записанная на каждом ребре, а не значение одного пути.
-    const VERSION: u32 = 30;
+    /// слияния, записанная на каждом ребре, а не значение одного пути. 31 —
+    /// SSA сворачивает срезы собранных значений; `push ecx`-резерв за
+    /// вызовом — не вход; `aN = <слот aN>` не печатается; очистка за
+    /// вызовом ограничивает аргументы гипотезы; байт стекового параметра —
+    /// не параметр; деление 32 бит доказывается по снимку расширения.
+    const VERSION: u32 = 31;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;
