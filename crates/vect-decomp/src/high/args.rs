@@ -429,6 +429,16 @@ impl Builder<'_> {
             })
             .collect();
         let own = |p: ArgPlace| matches!(p, ArgPlace::Reg(r) if own_regs.contains(&r));
+        // A callee without a signature takes every place its caller wrote —
+        // except a return register the previous call left that the previous
+        // callee's signature does not return (`call f; call [_errno]` on Win64:
+        // `xmm0` after an integer `f` is its leftover, not `f`'s result passed
+        // on).
+        if required == usize::MAX {
+            while places.last().is_some_and(|&p| self.unreturned_leftover(bi, oi, p)) {
+                places.pop();
+            }
+        }
         while places.len() > required
             && places.last().is_some_and(|&p| {
                 let (ssa, frame, abi) = (self.ssa, self.frame, self.abi);
@@ -443,6 +453,37 @@ impl Builder<'_> {
             places.pop();
         }
         places
+    }
+
+    /// Register place `p` at op `oi` holds only the previous call's leftover
+    /// in a return register its callee's known signature does not return
+    /// (the [`crate::signature::passed_on`] exception does not apply).
+    fn unreturned_leftover(&self, bi: usize, oi: usize, p: ArgPlace) -> bool {
+        let ArgPlace::Reg(slot) = p else { return false };
+        let [v] = reaching_in(&self.sites, self.ssa, self.ssa.blocks[bi].id, oi, slot)[..] else {
+            return false;
+        };
+        let Origin::Call { at } = self.ssa.values[v.index()].origin else { return false };
+        let Some(prev) = self.ssa.blocks[bi].ops[..oi]
+            .iter()
+            .rev()
+            .find(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
+        else {
+            return false;
+        };
+        if prev.addr != at || !crate::signature::passed_on(self.abi, slot, at, Some(prev.addr)) {
+            return false;
+        }
+        let Some(sig) =
+            self.sites.callee_key(self.ssa, prev).and_then(|k| self.sites.callee(self.callees, k))
+        else {
+            return false;
+        };
+        let returned = sig.ret.map(|r| match r.kind {
+            ValueKind::Int => Some(self.abi.ret_int),
+            ValueKind::Float => self.abi.ret_float,
+        });
+        returned != Some(Some(slot))
     }
 
     /// Регистр аргумента, которого до вызова не писали ни на одном пути, и

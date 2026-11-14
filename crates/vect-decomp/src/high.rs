@@ -922,15 +922,28 @@ impl<'a> Builder<'a> {
 
     fn call_ret(&mut self, op: &SsaOp, _target: &CallTarget) -> Option<VarId> {
         // `call f` by its address, `call [slot]` of an import by its slot.
-        let key = self.sites.callee_key(self.ssa, op)?;
-        let ret = self.sites.callee(self.callees, key)?.ret?;
-        let slot = match ret.kind {
-            ValueKind::Int => self.abi.ret_int,
-            ValueKind::Float => self.abi.ret_float?,
+        let known = self
+            .sites
+            .callee_key(self.ssa, op)
+            .and_then(|key| self.sites.callee(self.callees, key));
+        let slot = match known {
+            Some(sig) => match sig.ret?.kind {
+                ValueKind::Int => self.abi.ret_int,
+                ValueKind::Float => self.abi.ret_float?,
+            },
+            // No signature (an undecorated import, an unresolved indirect
+            // call): the integer return register is volatile, so a value of
+            // it the caller reads after the call is the call's result.
+            None => self.abi.ret_int,
         };
         let v = self.sites.calls.get(&op.addr).into_iter().flatten().copied().find(
             |&id| matches!(self.ssa.values[id.index()].location, Location::Slot(s) if s == slot),
         )?;
+        if known.is_none()
+            && !crate::signature::value_read(&self.sites, self.ssa, self.abi.ret_int, v)
+        {
+            return None;
+        }
         Some(self.intern_var(v.index()))
     }
 

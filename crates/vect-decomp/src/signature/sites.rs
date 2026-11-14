@@ -658,6 +658,12 @@ pub(super) fn low_bytes_read(ssa: &SsaFunc, ptr: u16) -> Vec<bool> {
 /// (`luaL_addlstring` с `memcpy` в хвосте). Без этого вызываемый выходил
 /// `void`, а модель C читала у `Return` регистр, испорченный вызовом
 /// (out_of_ssa_gate: 13 → 200 расхождений).
+/// Whether the caller reads value `v` (an op input, or through a φ of the
+/// integer return slot).
+pub(crate) fn value_read(ctx: &SiteCtx, ssa: &SsaFunc, ret_int: Varnode, v: ValueId) -> bool {
+    read_by_op(ctx, ssa, ret_int).get(v.index()).copied().unwrap_or(false)
+}
+
 fn read_by_op<'a>(ctx: &'a SiteCtx, ssa: &SsaFunc, ret_int: Varnode) -> &'a [bool] {
     ctx.read.get_or_init(|| {
         let mut read = vec![false; ssa.values.len()];

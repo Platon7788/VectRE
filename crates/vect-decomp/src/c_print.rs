@@ -685,7 +685,8 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                 p.indent(indent);
                 let line = p.line;
                 let col_start = p.col;
-                if let Some(v) = ret.filter(|v| !p.unread_rets.contains(v)) {
+                let printed_ret = ret.filter(|v| !p.unread_rets.contains(v));
+                if let Some(v) = printed_ret {
                     p.write(&var_c_name(&high.vars[v.index()]));
                     p.write(" = ");
                 }
@@ -705,7 +706,16 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                         if let Some((slot, name)) = p.import_name(high, *e) {
                             p.write_symbol(name, Symbol::Import(slot));
                         } else {
-                            p.write("((void (*)())(");
+                            // The pointer's return type is the value the
+                            // call yields here: the assigned variable, the
+                            // function's own result for a tail call, else
+                            // nothing.
+                            let fty = match printed_ret {
+                                Some(v) => c_type(high.vars[v.index()].hint, &p.abi),
+                                None if tail => p.ret_ty.clone().unwrap_or_else(|| "void".into()),
+                                None => "void".into(),
+                            };
+                            p.write(&format!("(({fty} (*)())("));
                             emit_expr(p, high, *e);
                             p.write("))");
                         }
