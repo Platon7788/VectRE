@@ -235,7 +235,7 @@ fn emit_c_impl(
     // A vector register carrying only a narrow scalar is that scalar
     // ([`lanes`]); on x86 a GPR is its low word ([`return_bits::project_gp32`]).
     let mut projected = high.clone();
-    lanes::project(&mut projected, st);
+    lanes::project(&mut projected, st, bits);
     if bits == 32 {
         return_bits::project_gp32(&mut projected, st, &abi);
     }

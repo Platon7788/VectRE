@@ -8,7 +8,9 @@
 //! every read takes only its low bytes (`SubPiece(v, 0)` of at most `W`), the
 //! upper bytes are never observed: the variable is the `W`-byte value itself.
 //! Anything else — a φ that is read, an entry value, a direct whole-register
-//! read, a call result — keeps the variable as it is. A φ nobody reads (the
+//! read, a call result — keeps the variable as it is. On Win64 a vector
+//! variable passed to a call or returned is a scalar (`__m128` goes by
+//! reference): that read takes the low lane only. A φ nobody reads (the
 //! builder merging `xmm0` with a call's clobber at a join) does not count.
 use super::*;
 use smallvec::SmallVec;
@@ -16,12 +18,26 @@ use smallvec::SmallVec;
 /// Upper bound on visited expression nodes (bounded like the other passes).
 const MAX_NODES: usize = 1 << 18;
 
-pub(super) fn project(high: &mut HighFunc, st: &Structured) {
+pub(super) fn project(high: &mut HighFunc, st: &Structured, bits: u32) {
+    if bits == 64 {
+        low_lane_arguments(high);
+    }
     let n = high.vars.len();
+    // Win64 call results in a vector register (`xmm0`): scalars, narrowed by
+    // the width of their low-lane reads.
+    let mut vector_ret = vec![false; n];
     // Width of the zero-extended source of every definition; `None` once a
     // definition of another shape is seen.
     let mut width: Vec<Option<Option<u16>>> = vec![None; n];
     let mut roots: Vec<ExprId> = Vec::new();
+    // Assignments, kept apart: one whose destination nobody reads (the
+    // builder's copies of a vector register into argument and φ variables)
+    // reads nothing that matters.
+    let mut assign_srcs: Vec<(VarId, ExprId)> = Vec::new();
+    // Win64 passes and returns only scalars in vector registers (`__m128`
+    // goes by reference): a whole vector variable as a call argument or a
+    // returned value is read for its low lane alone.
+    let mut scalar_roots: HashSet<ExprId> = HashSet::new();
     let mut disqualify = vec![false; n];
     for (v, _) in &high.entry_values {
         if let Some(d) = disqualify.get_mut(v.index()) {
@@ -31,8 +47,12 @@ pub(super) fn project(high: &mut HighFunc, st: &Structured) {
     for b in &high.blocks {
         for s in &b.stmts {
             match s {
+                // `v = v` (the builder's copy of a call result into itself)
+                // neither defines nor reads anything new.
+                Stmt::Assign { dst, src, .. } if matches!(high.expr(*src), ExprKind::Var(x) if x == dst) =>
+                    {}
                 Stmt::Assign { dst, src, .. } => {
-                    roots.push(*src);
+                    assign_srcs.push((*dst, *src));
                     let w = zext_source_width(high, *src);
                     if let Some(slot) = width.get_mut(dst.index()) {
                         *slot = match (*slot, w) {
@@ -44,18 +64,28 @@ pub(super) fn project(high: &mut HighFunc, st: &Structured) {
                 }
                 Stmt::Store { addr, val, .. } => roots.extend([*addr, *val]),
                 Stmt::Call { target, args, ret, .. } => {
-                    if let Some(v) = ret
-                        && let Some(d) = disqualify.get_mut(v.index())
-                    {
-                        *d = true;
+                    if let Some(v) = ret {
+                        if bits == 64 && expr_var_size(high, *v) == 16 && !vector_ret[v.index()] {
+                            vector_ret[v.index()] = true;
+                        } else if let Some(d) = disqualify.get_mut(v.index()) {
+                            *d = true;
+                        }
                     }
                     if let CallTarget::Indirect(e) = target {
                         roots.push(*e);
                     }
                     roots.extend(args.iter().copied());
+                    if bits == 64 {
+                        scalar_roots.extend(args.iter().copied());
+                    }
                 }
                 Stmt::Branch { cond, .. } => roots.extend(*cond),
-                Stmt::Return { val, .. } => roots.extend(*val),
+                Stmt::Return { val, .. } => {
+                    roots.extend(*val);
+                    if bits == 64 {
+                        scalar_roots.extend(*val);
+                    }
+                }
                 Stmt::JumpInd { target, .. } => roots.push(*target),
             }
         }
@@ -71,54 +101,64 @@ pub(super) fn project(high: &mut HighFunc, st: &Structured) {
                 roots.extend(*step);
             }
             Region::Switch { val, .. } => roots.push(*val),
-            Region::Return { val: Some(e) } => roots.push(*e),
+            Region::Return { val: Some(e) } => {
+                roots.push(*e);
+                if bits == 64 {
+                    scalar_roots.insert(*e);
+                }
+            }
             Region::JumpInd { target } => roots.push(*target),
             _ => {}
         }
     }
-    // Every variable some statement or region reads (φs aside): a φ whose
-    // output nobody reads, directly or through another read φ, is the
-    // builder's bookkeeping (`xmm0` merged with a call's clobber at a join of
-    // an int function) and does not make its arguments wide.
+    // Every variable something live reads: statements and regions other than
+    // assignments, then the sources of assignments to variables already read
+    // and the arguments of φs already read. A φ nobody reads is the builder's
+    // bookkeeping (`xmm0` merged with a call's clobber at a join of an int
+    // function) and does not make its arguments wide.
     let mut occurs = vec![false; n];
     {
+        let mut by_dst: HashMap<VarId, Vec<ExprId>> = HashMap::new();
+        for &(d, e) in &assign_srcs {
+            by_dst.entry(d).or_default().push(e);
+        }
+        let mut phi_of: HashMap<VarId, Vec<VarId>> = HashMap::new();
+        for &(p, _, a) in &high.phi_args {
+            phi_of.entry(p).or_default().push(a);
+        }
         let mut seen = HashSet::new();
         let mut stack = roots.clone();
-        while let Some(e) = stack.pop() {
-            if seen.len() >= MAX_NODES {
-                return;
+        let mut vars: Vec<VarId> = Vec::new();
+        loop {
+            while let Some(e) = stack.pop() {
+                if seen.len() >= MAX_NODES {
+                    return;
+                }
+                if !seen.insert(e) {
+                    continue;
+                }
+                match high.expr(e) {
+                    ExprKind::Var(v) => vars.push(*v),
+                    ExprKind::Op { args, .. } => stack.extend(args.iter().copied()),
+                    ExprKind::Load { addr, .. } => stack.push(*addr),
+                    ExprKind::Const { .. } => {}
+                }
             }
-            if !seen.insert(e) {
+            let Some(v) = vars.pop() else { break };
+            if occurs.get(v.index()).copied().unwrap_or(true) {
                 continue;
             }
-            match high.expr(e) {
-                ExprKind::Var(v) => {
-                    if let Some(o) = occurs.get_mut(v.index()) {
-                        *o = true;
-                    }
-                }
-                ExprKind::Op { args, .. } => stack.extend(args.iter().copied()),
-                ExprKind::Load { addr, .. } => stack.push(*addr),
-                ExprKind::Const { .. } => {}
+            occurs[v.index()] = true;
+            if let Some(srcs) = by_dst.get(&v) {
+                stack.extend(srcs.iter().copied());
+                roots.extend(srcs.iter().copied());
+            }
+            if let Some(args) = phi_of.get(&v) {
+                vars.extend(args.iter().copied());
             }
         }
     }
-    let mut live_phi = occurs.clone();
-    loop {
-        let mut changed = false;
-        for &(p, _, a) in &high.phi_args {
-            if live_phi.get(p.index()).copied().unwrap_or(false)
-                && let Some(l) = live_phi.get_mut(a.index())
-                && !*l
-            {
-                *l = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    let live_phi = occurs.clone();
     for &(p, _, a) in &high.phi_args {
         if live_phi.get(p.index()).copied().unwrap_or(false) {
             for v in [p, a] {
@@ -133,8 +173,15 @@ pub(super) fn project(high: &mut HighFunc, st: &Structured) {
             disqualify[i] = true;
         }
     }
-    // A root that is the variable itself reads all of it.
+    // A root that is the variable itself reads all of it — except a Win64
+    // scalar argument or return value of a vector variable.
     for &r in &roots {
+        if scalar_roots.contains(&r)
+            && let ExprKind::Var(v) = high.expr(r)
+            && expr_var_size(high, *v) == 16
+        {
+            continue;
+        }
         if let ExprKind::Var(v) = high.expr(r)
             && let Some(d) = disqualify.get_mut(v.index())
         {
@@ -181,6 +228,18 @@ pub(super) fn project(high: &mut HighFunc, st: &Structured) {
             }
         }
     }
+    // A vector call result takes the width of its low-lane reads; one that
+    // is also assigned, or never read low, stays as it is.
+    for i in 0..n {
+        if !vector_ret[i] {
+            continue;
+        }
+        let w = low_reads.iter().filter(|&&(_, v, _)| v.index() == i).map(|&(_, _, s)| s).max();
+        match (width[i], w) {
+            (None, Some(w)) if matches!(w, 1 | 2 | 4 | 8) => width[i] = Some(Some(w)),
+            _ => disqualify[i] = true,
+        }
+    }
     let mut oversized = Vec::new();
     for &(_, v, size) in &low_reads {
         if let Some(w) = target(high, &disqualify, &width, v)
@@ -203,15 +262,20 @@ pub(super) fn project(high: &mut HighFunc, st: &Structured) {
     for &(v, w) in &narrowed {
         high.vars[v.index()].hint = TypeHint::Unknown { size: w };
     }
-    for b in &mut high.blocks {
-        for s in &mut b.stmts {
+    let mut lows: Vec<(usize, usize, ExprId)> = Vec::new();
+    for (bi, b) in high.blocks.iter().enumerate() {
+        for (si, s) in b.stmts.iter().enumerate() {
             if let Stmt::Assign { dst, src, .. } = s
                 && widths.contains_key(dst)
-                && let ExprKind::Op { code: OpCode::IntZExt, args, .. } = &high.exprs[src.index()]
-                && let Some(&inner) = args.first()
+                && let Some(inner) = low_part(high, *src)
             {
-                *src = inner;
+                lows.push((bi, si, inner));
             }
+        }
+    }
+    for (bi, si, inner) in lows {
+        if let Stmt::Assign { src, .. } = &mut high.blocks[bi].stmts[si] {
+            *src = inner;
         }
     }
     for (e, v, size) in low_reads {
@@ -236,14 +300,26 @@ fn target(
     (expr_var_size(high, v) > w).then_some(w)
 }
 
-/// `IntZExt(x)` to more than eight bytes from at most eight: the width of `x`.
+/// `IntZExt(x)` to more than eight bytes from at most eight, or `Piece(hi,
+/// x)` of that width (an instruction that replaces only the low lane,
+/// `movlpd`/`mulsd`): the width of `x`. Either way the low bytes are `x`.
 fn zext_source_width(high: &HighFunc, src: ExprId) -> Option<u16> {
-    let ExprKind::Op { code: OpCode::IntZExt, args, size } = high.expr(src) else { return None };
-    if args.len() != 1 || *size <= 8 {
-        return None;
-    }
-    let w = expr_size(high, args[0]);
+    let low = low_part(high, src)?;
+    let w = expr_size(high, low);
     matches!(w, 1 | 2 | 4 | 8).then_some(w)
+}
+
+/// The low part `x` of a wide `IntZExt(x)` or `Piece(hi, x)`.
+fn low_part(high: &HighFunc, src: ExprId) -> Option<ExprId> {
+    match high.expr(src) {
+        ExprKind::Op { code: OpCode::IntZExt, args, size } if args.len() == 1 && *size > 8 => {
+            Some(args[0])
+        }
+        ExprKind::Op { code: OpCode::Piece, args, size } if args.len() == 2 && *size > 8 => {
+            Some(args[1])
+        }
+        _ => None,
+    }
 }
 
 fn expr_var_size(high: &HighFunc, v: VarId) -> u16 {
@@ -255,5 +331,46 @@ fn expr_var_size(high: &HighFunc, v: VarId) -> u16 {
             | TypeHint::Unknown { size },
         ) => size,
         None => 0,
+    }
+}
+
+/// Win64: a call argument or a returned value built as `Piece(hi, lo)` —
+/// `mulsd xmm0, x` keeps `xmm0`'s upper lane and replaces the low one — is
+/// its low lane `lo`: a vector register carries a scalar there.
+fn low_lane_arguments(high: &mut HighFunc) {
+    let low = |high: &HighFunc, e: ExprId| match high.expr(e) {
+        ExprKind::Op { code: OpCode::Piece, args, size: 16 }
+            if args.len() == 2 && matches!(expr_size(high, args[1]), 4 | 8) =>
+        {
+            Some(args[1])
+        }
+        _ => None,
+    };
+    let mut edits: Vec<(usize, usize, Option<usize>, ExprId)> = Vec::new();
+    for (bi, b) in high.blocks.iter().enumerate() {
+        for (si, s) in b.stmts.iter().enumerate() {
+            match s {
+                Stmt::Call { args, .. } => {
+                    for (ai, &a) in args.iter().enumerate() {
+                        if let Some(lo) = low(high, a) {
+                            edits.push((bi, si, Some(ai), lo));
+                        }
+                    }
+                }
+                Stmt::Return { val: Some(v), .. } => {
+                    if let Some(lo) = low(high, *v) {
+                        edits.push((bi, si, None, lo));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (bi, si, ai, lo) in edits {
+        match (&mut high.blocks[bi].stmts[si], ai) {
+            (Stmt::Call { args, .. }, Some(ai)) => args[ai] = lo,
+            (Stmt::Return { val, .. }, None) => *val = Some(lo),
+            _ => {}
+        }
     }
 }
