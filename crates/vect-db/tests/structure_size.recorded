@@ -1,6 +1,12 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (tail calls, 2026-11-14) — import tail calls (2026-11-14): lua-x64-O2 bytes
+#   1447563->1447543; everything else unchanged. Cause: `jmp [slot]` out of the function is `CallTarget::TailInd`
+#   (printed like an indirect call: the import's name, or a call through the slot); a declared import takes its
+#   arguments from the decorated name, an undeclared one (C name: `realloc`) from the registers written before the
+#   jump, contiguous from rcx, Win64 only and with a register to spare (x86 imports take stack arguments, and a fifth
+#   Win64 argument would be on the stack). lua-x64-O2 partial C 381 -> 333, x64-Od 373 -> 332. oracle 2'' diverged 0.
 # Net change vs the previous record (scalar compares and Win64 float params, 2026-11-14) — tail calls (2026-11-14):
 #   lua-x64-O2 goto 283, copied 7992->7936, bytes 1446219->1447563; other binaries unchanged. Rows present in both:
 #   296, 0 new, 0 gone; 11 fall; up in 6 (funcnamefromcall +165, luaD_growstack +66, luaL_tolstring +28 bytes;
@@ -206,7 +212,7 @@
 #   a later call clobbers the slot): whole functions that were partial or cut at a chunk boundary are now
 #   complete and printed whole (lua-x64-O2 High partial 563 -> 24 of 830), so more C and more gotos are
 #   counted, not worse C for the same code.
-lua-x64-O2.exe	*	283	7936	1447563	
+lua-x64-O2.exe	*	283	7936	1447543	
 lua-x64-O2.exe	addliteral	8	58	14057	BuilderLimit
 lua-x64-O2.exe	arith	6	0	3367	BuilderLimit
 lua-x64-O2.exe	basicgetobjname	0	159	10829	

@@ -74,7 +74,7 @@ pub use local::{FrameFacts, LocalFacts, frame_facts, local_facts, local_signatur
 use provenance::{inherit, inherit_all};
 pub(crate) use signature_query::signature_compute;
 pub use signature_query::{CallFacts, call_facts, caller_sites, cap_cycle, signature};
-use signature_query::{direct_calls_of, import_slot_signature, slot_calls_of};
+use signature_query::{direct_calls_of, import_slot_signature, slot_calls_of, slot_tails_of};
 pub use summary_query::summary;
 
 /// ABI образа: `bits` только из `ImageInput.parsed`, как у `disassembler`.
@@ -284,8 +284,9 @@ pub(crate) fn high_value<'db>(
             callees.push((target, sig.value.clone()));
         }
     }
-    // Imports called through their IAT slot: the declaration from the name.
-    for (_, slot) in slot_calls_of(ssa) {
+    // Imports called (or tail-jumped to) through their IAT slot: the
+    // declaration from the name.
+    for (_, slot) in slot_calls_of(ssa).into_iter().chain(slot_tails_of(ssa)) {
         if callees.iter().any(|&(k, _)| k == slot) {
             continue;
         }

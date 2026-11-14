@@ -63,7 +63,9 @@ pub(super) fn emit_return(
 pub(super) fn emit_jump(p: &mut Printer, high: &HighFunc, indent: u32, target: ExprId) {
     // A tail call printed its own `return f(args);` ([`CallTarget::Tail`]).
     if p.cur_leaf.and_then(|b| high.block(b)).is_some_and(|b| {
-        b.stmts.iter().any(|s| matches!(s, Stmt::Call { target: CallTarget::Tail(_), .. }))
+        b.stmts.iter().any(|s| {
+            matches!(s, Stmt::Call { target: CallTarget::Tail(_) | CallTarget::TailInd(_), .. })
+        })
     }) {
         return;
     }

@@ -524,6 +524,23 @@ pub(super) fn slot_calls_of(ssa: &SsaFunc) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// `jmp [slot]` out of the function (a block without successors: an import
+/// tail call): `(jump address, slot)`. Only the C printer takes these
+/// (`CallTarget::Tail`); signatures do not.
+pub(super) fn slot_tails_of(ssa: &SsaFunc) -> Vec<(u64, u64)> {
+    let loads = vect_decomp::high::slot_loads(ssa);
+    ssa.blocks
+        .iter()
+        .filter(|b| b.succs.is_empty())
+        .flat_map(|b| &b.ops)
+        .filter(|op| op.code == OpCode::BranchInd)
+        .filter_map(|op| match op.inputs.first() {
+            Some(Operand::Value(v)) => loads.get(v).map(|&slot| (op.addr, slot)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The signature of the import a slot names, from its decorated name.
 pub(super) fn import_slot_signature(db: &dyn Db, img: ImageInput, slot: u64) -> Option<Signature> {
     let token = crate::iat_query::iat_name(db, img, slot).ok()?.token;

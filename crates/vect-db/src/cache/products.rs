@@ -257,8 +257,9 @@ impl Product for Decompile {
     /// `double`/`float`-помощники. 25 — флаги скалярного сравнения
     /// (`ucomisd`/`comisd`) — по одному, своими помощниками; вещественный
     /// параметр Win64 — `double` в заголовке, биты на входе. 26 — хвостовой
-    /// переход на функцию с известной сигнатурой — `return f(args);`.
-    const VERSION: u32 = 26;
+    /// переход на функцию с известной сигнатурой — `return f(args);`. 27 —
+    /// и хвостовой `jmp [slot]` импорта.
+    const VERSION: u32 = 27;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

@@ -689,7 +689,7 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                     p.write(&var_c_name(&high.vars[v.index()]));
                     p.write(" = ");
                 }
-                let tail = matches!(target, CallTarget::Tail(_));
+                let tail = matches!(target, CallTarget::Tail(_) | CallTarget::TailInd(_));
                 if tail && p.ret_ty.is_some() {
                     p.write("return ");
                 }
@@ -701,7 +701,7 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                     // Косвенный вызов (IAT, виртуальный, указатель на функцию)
                     // — обычный оператор листа (DEC-4): приведение целиком в
                     // скобках, иначе C вызвал бы само число и привёл результат.
-                    CallTarget::Indirect(e) => {
+                    CallTarget::Indirect(e) | CallTarget::TailInd(e) => {
                         if let Some((slot, name)) = p.import_name(high, *e) {
                             p.write_symbol(name, Symbol::Import(slot));
                         } else {

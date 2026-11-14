@@ -173,6 +173,18 @@ pub enum CallTarget {
     /// prints `return f(args);`. Evaluation skips it — the jump that follows
     /// leaves the function, as the machine does.
     Tail(u64),
+    /// The same through a pointer: `jmp [slot]` of an import (its target the
+    /// loaded slot value). Printed like [`CallTarget::Indirect`], skipped by
+    /// evaluation like [`CallTarget::Tail`].
+    TailInd(ExprId),
+}
+
+impl CallTarget {
+    /// A tail call ([`CallTarget::Tail`], [`CallTarget::TailInd`]): printed,
+    /// not executed.
+    pub fn is_tail(&self) -> bool {
+        matches!(self, CallTarget::Tail(_) | CallTarget::TailInd(_))
+    }
 }
 
 /// Блок High: те же границы и рёбра, что у SSA, операторы вместо операций.

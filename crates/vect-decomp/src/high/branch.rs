@@ -13,6 +13,13 @@ impl Builder<'_> {
                 Some(o) => self.intern_operand(o),
                 None => self.intern(ExprKind::Const { value: 0, size: self.abi.ptr }),
             };
+            // `jmp [slot]` out of the function: an import tail call.
+            if self.ssa.blocks[bi].succs.is_empty()
+                && let Some(slot) = self.sites.callee_key(self.ssa, op)
+                && let Some(call) = self.tail_call(bi, oi, op, slot, CallTarget::TailInd(target))
+            {
+                self.blocks[bi].stmts.push(call);
+            }
             self.blocks[bi].stmts.push(Stmt::JumpInd { target, addr: op.addr });
             return;
         }
@@ -44,7 +51,7 @@ impl Builder<'_> {
                 if let Some(o) = op.inputs.first() {
                     self.intern_operand(o);
                 }
-                if let Some(call) = self.tail_call(bi, oi, op, target) {
+                if let Some(call) = self.tail_call(bi, oi, op, target, CallTarget::Tail(target)) {
                     self.blocks[bi].stmts.push(call);
                 }
                 self.blocks[bi].stmts.push(Stmt::Branch {
@@ -65,20 +72,31 @@ impl Builder<'_> {
         }
     }
 
-    /// `jmp f` at a frame tail, `f` with a known signature: the call the jump
+    /// `jmp f` (or `jmp [slot]` of an import, keyed by its slot) at a frame
+    /// tail, with a known signature: the call the jump
     /// makes, to print as `return f(args);` ([`CallTarget::Tail`]). Only when
     /// every parameter is a register that holds a value at the jump (a stack
     /// parameter would be read at the jump's incoming-argument offsets) and
     /// the results agree (the function returns nothing, or both return an
     /// integer); otherwise the jump stays a transfer.
-    fn tail_call(&mut self, bi: usize, oi: usize, op: &SsaOp, target: u64) -> Option<Stmt> {
+    fn tail_call(
+        &mut self,
+        bi: usize,
+        oi: usize,
+        op: &SsaOp,
+        key: u64,
+        call: CallTarget,
+    ) -> Option<Stmt> {
         if !self.frame.tails.iter().any(|&(at, _)| at == op.addr) {
             return None;
         }
-        let sig = self.sites.callee(self.callees, target)?.clone();
-        if sig.confidence == Confidence::Unknown {
-            return None;
-        }
+        let sig = match self.sites.callee(self.callees, key) {
+            Some(s) if s.confidence != Confidence::Unknown => s.clone(),
+            // An import without a declaration (a C name): what the jump hands
+            // over, as at a call to it ([`Self::placed_at_jump`]).
+            None if matches!(call, CallTarget::TailInd(_)) => self.placed_at_jump(bi, oi)?,
+            _ => return None,
+        };
         match (self.self_sig.ret, sig.ret) {
             (None, _) => {}
             (Some(a), Some(b)) if a.kind == ValueKind::Int && b.kind == ValueKind::Int => {}
@@ -113,7 +131,7 @@ impl Builder<'_> {
                 self.register_word(place, arg)
             })
             .collect();
-        Some(Stmt::Call { target: CallTarget::Tail(target), args, ret: None, addr: op.addr })
+        Some(Stmt::Call { target: call, args, ret: None, addr: op.addr })
     }
 
     /// Whether the value at `place` before op `oi` is known: a reaching
@@ -131,5 +149,53 @@ impl Builder<'_> {
         )
         .is_some()
             || self.passed_on_param(bi, oi, place).is_some()
+    }
+
+    /// The integer argument registers the function writes before the jump
+    /// at `(bi, oi)` — the arguments of an undeclared import it tail-calls
+    /// (`mov rcx, rdx; mov rdx, r9; jmp [realloc]`), as a caller site's
+    /// placed registers are for a call. Contiguous from the first register
+    /// (a gap would shift C's positional arguments); a register holding only
+    /// another call's leftover is not written; no vector register written
+    /// (its kind would be a guess). The function's own result passes through.
+    ///
+    /// Win64 only, and with a register left over: x86 imports take their
+    /// arguments on the stack — at the jump they are the caller's own
+    /// incoming ones, which no register shows — and with all four registers
+    /// written a fifth argument could be on the stack too.
+    fn placed_at_jump(&mut self, bi: usize, oi: usize) -> Option<Signature> {
+        if self.abi.bits != 64 {
+            return None;
+        }
+        let block = self.ssa.blocks[bi].id;
+        let written = |b: &mut Self, r: Varnode| {
+            reaching_in(&b.sites, b.ssa, block, oi, r)
+                .iter()
+                .any(|&v| matches!(b.ssa.values[v.index()].origin, Origin::Op | Origin::Phi))
+                && !args::leftover_register(b.ssa, b.abi, &b.sites, bi, oi, ArgPlace::Reg(r))
+        };
+        let int: Vec<Varnode> = self.abi.reg_args(self.self_sig.convention).to_vec();
+        let float: Vec<Varnode> = self.abi.float_args.to_vec();
+        if float.into_iter().any(|r| written(self, r)) {
+            return None;
+        }
+        let flags: Vec<bool> = int.iter().map(|&r| written(self, r)).collect();
+        let count = flags.iter().rposition(|&w| w).map_or(0, |i| i + 1);
+        if count == int.len() || flags[..count].iter().any(|&w| !w) {
+            return None;
+        }
+        let mut sig = Signature::bottom(self.abi);
+        for (index, &r) in int[..count].iter().enumerate() {
+            sig.params.push(crate::signature::Param {
+                index,
+                loc: ParamLoc::Reg(r),
+                kind: ValueKind::Int,
+                size: r.size,
+                confidence: Confidence::Hypothesis,
+            });
+        }
+        sig.ret = self.self_sig.ret;
+        sig.confidence = Confidence::Hypothesis;
+        Some(sig)
     }
 }

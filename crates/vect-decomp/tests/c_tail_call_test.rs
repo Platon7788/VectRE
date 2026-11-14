@@ -71,3 +71,75 @@ fn a_tail_jump_to_a_known_function_prints_as_return_of_its_call() {
     assert!(c.text.contains(&format!("sub_{TARGET:X}(a0, ")), "{}", c.text);
     assert!(!c.text.contains("__vect_transfer"), "{}", c.text);
 }
+
+/// `jmp [slot]` of an undeclared import (a C name: `realloc`): the arguments
+/// are the registers the function writes before the jump, contiguous from
+/// `rcx` (`mov rcx, rdx; mov rdx, r9`; `r8` untouched is no argument).
+#[test]
+fn an_import_tail_jump_passes_the_registers_written_before_it() {
+    // The IAT cell RIP-relative, as real imports are: `jmp [rip + slot]`.
+    let mut a = CodeAssembler::new(64).unwrap();
+    let mut slot = a.create_label();
+    a.mov(rcx, rdx).unwrap();
+    a.mov(rdx, r9).unwrap();
+    a.jmp(qword_ptr(slot)).unwrap();
+    a.set_label(&mut slot).unwrap();
+    a.dq(&[0x1_4000_9000]).unwrap();
+    let bytes = a.assemble(origin(64)).unwrap();
+    let code = Slice { base: origin(64), bytes };
+    let dis = Disassembler::new(64).unwrap();
+    let cfg = recover_cfg(&code, &dis, code.base, None);
+    let lifter = X86Lifter::new(64);
+    let low = lift_function(&code, &dis, &cfg, &lifter);
+    let mut ssa = build_ssa(&low, &cfg, &lifter.layout()).unwrap();
+    run_passes(&mut ssa);
+    let abi = Abi::for_bits(64);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let sig = infer_signature(&ssa, &frame, &abi, &[], &[], budget()).value;
+    let mut high = build_high(&ssa, &frame, &abi, &sig, &[], budget()).value;
+    assert!(
+        high.blocks.iter().flat_map(|b| &b.stmts).any(|s| matches!(
+            s,
+            Stmt::Call { target: CallTarget::TailInd(_), args, .. } if args.len() == 2
+        )),
+        "{:?}",
+        high.blocks
+    );
+    simplify(&mut high, &mut Meter::new(budget())).unwrap();
+    let st = build_structure(&high, Some(&ssa), None, budget()).value;
+    let c = emit_c(&high, &st, &sig, code.base, 64, None);
+    assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
+    assert!(!c.text.contains("tail ABI arguments unresolved"), "{}", c.text);
+    assert!(c.text.contains("(a1, a3)"), "{}", c.text);
+}
+
+/// x86: an import takes its arguments on the stack — at the jump they are the
+/// caller's own incoming ones, which no register shows. No guessed call.
+#[test]
+fn an_x86_import_tail_jump_stays_a_transfer() {
+    const SLOT32: u64 = common::ORIGIN32 + 0x2000;
+    let mut a = CodeAssembler::new(32).unwrap();
+    a.mov(ecx, dword_ptr(esp + 4)).unwrap();
+    a.jmp(dword_ptr(SLOT32)).unwrap();
+    let bytes = a.assemble(origin(32)).unwrap();
+    let code = Slice { base: origin(32), bytes };
+    let dis = Disassembler::new(32).unwrap();
+    let cfg = recover_cfg(&code, &dis, code.base, None);
+    let lifter = X86Lifter::new(32);
+    let low = lift_function(&code, &dis, &cfg, &lifter);
+    let mut ssa = build_ssa(&low, &cfg, &lifter.layout()).unwrap();
+    run_passes(&mut ssa);
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let sig = infer_signature(&ssa, &frame, &abi, &[], &[], budget()).value;
+    let high = build_high(&ssa, &frame, &abi, &sig, &[], budget()).value;
+    assert!(
+        !high
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .any(|s| matches!(s, Stmt::Call { target, .. } if target.is_tail())),
+        "{:?}",
+        high.blocks
+    );
+}

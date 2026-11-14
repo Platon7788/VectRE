@@ -65,7 +65,8 @@ impl SiteCtx {
     pub(crate) fn callee_key(&self, ssa: &SsaFunc, op: &SsaOp) -> Option<u64> {
         match (op.code, op.inputs.first()?) {
             (OpCode::Call, Operand::Const { value, .. }) => Some(*value),
-            (OpCode::CallInd, Operand::Value(v)) => {
+            // `jmp [slot]` (an import tail call) the same way.
+            (OpCode::CallInd | OpCode::BranchInd, Operand::Value(v)) => {
                 self.slot_loads.get_or_init(|| crate::high::slot_loads(ssa)).get(v).copied()
             }
             _ => None,
