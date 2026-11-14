@@ -7,8 +7,9 @@
 //! definition of the variable zero-extends a value of one width `W ≤ 8` and
 //! every read takes only its low bytes (`SubPiece(v, 0)` of at most `W`), the
 //! upper bytes are never observed: the variable is the `W`-byte value itself.
-//! Anything else — a φ, an entry value, a direct whole-register read, a call
-//! result — keeps the variable as it is.
+//! Anything else — a φ that is read, an entry value, a direct whole-register
+//! read, a call result — keeps the variable as it is. A φ nobody reads (the
+//! builder merging `xmm0` with a call's clobber at a join) does not count.
 use super::*;
 use smallvec::SmallVec;
 
@@ -24,18 +25,6 @@ pub(super) fn project(high: &mut HighFunc, st: &Structured) {
     let mut disqualify = vec![false; n];
     for (v, _) in &high.entry_values {
         if let Some(d) = disqualify.get_mut(v.index()) {
-            *d = true;
-        }
-    }
-    for &(p, _, a) in &high.phi_args {
-        for v in [p, a] {
-            if let Some(d) = disqualify.get_mut(v.index()) {
-                *d = true;
-            }
-        }
-    }
-    for (i, &is_phi) in high.phi.iter().enumerate() {
-        if is_phi && let Some(d) = disqualify.get_mut(i) {
             *d = true;
         }
     }
@@ -85,6 +74,63 @@ pub(super) fn project(high: &mut HighFunc, st: &Structured) {
             Region::Return { val: Some(e) } => roots.push(*e),
             Region::JumpInd { target } => roots.push(*target),
             _ => {}
+        }
+    }
+    // Every variable some statement or region reads (φs aside): a φ whose
+    // output nobody reads, directly or through another read φ, is the
+    // builder's bookkeeping (`xmm0` merged with a call's clobber at a join of
+    // an int function) and does not make its arguments wide.
+    let mut occurs = vec![false; n];
+    {
+        let mut seen = HashSet::new();
+        let mut stack = roots.clone();
+        while let Some(e) = stack.pop() {
+            if seen.len() >= MAX_NODES {
+                return;
+            }
+            if !seen.insert(e) {
+                continue;
+            }
+            match high.expr(e) {
+                ExprKind::Var(v) => {
+                    if let Some(o) = occurs.get_mut(v.index()) {
+                        *o = true;
+                    }
+                }
+                ExprKind::Op { args, .. } => stack.extend(args.iter().copied()),
+                ExprKind::Load { addr, .. } => stack.push(*addr),
+                ExprKind::Const { .. } => {}
+            }
+        }
+    }
+    let mut live_phi = occurs.clone();
+    loop {
+        let mut changed = false;
+        for &(p, _, a) in &high.phi_args {
+            if live_phi.get(p.index()).copied().unwrap_or(false)
+                && let Some(l) = live_phi.get_mut(a.index())
+                && !*l
+            {
+                *l = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for &(p, _, a) in &high.phi_args {
+        if live_phi.get(p.index()).copied().unwrap_or(false) {
+            for v in [p, a] {
+                if let Some(d) = disqualify.get_mut(v.index()) {
+                    *d = true;
+                }
+            }
+        }
+    }
+    for (i, &is_phi) in high.phi.iter().enumerate() {
+        if is_phi && live_phi.get(i).copied().unwrap_or(false) {
+            disqualify[i] = true;
         }
     }
     // A root that is the variable itself reads all of it.

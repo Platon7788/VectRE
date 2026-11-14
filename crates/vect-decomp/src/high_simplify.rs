@@ -193,6 +193,18 @@ fn rules() -> Vec<Rewrite<HighLang, ()>> {
         rewrite!("subpiece-zext"; "(subpiece ?w (zext ?wz ?x) ?off)" => "?x"
             if is_zero("?off")
             if width_matches("?w", "?x")),
+        // Младшие `w` байт произведения зависят только от младших `w` байт
+        // множителей: `imul r64` x64 поднят как 128-битное произведение
+        // расширенных до 16 байт операндов, из которого берут младшие 8
+        // (`SubPiece(IntMult(IntSExt(a), IntSExt(b)), 0)` — это `a * b`).
+        rewrite!("subpiece-mul-sext"; "(subpiece ?w (* ?wm (IntSExt ?wa ?a) (IntSExt ?wb ?b)) ?off)" => "(* ?w ?a ?b)"
+            if is_zero("?off")
+            if width_matches("?w", "?a")
+            if width_matches("?w", "?b")),
+        rewrite!("subpiece-mul-zext"; "(subpiece ?w (* ?wm (zext ?wa ?a) (zext ?wb ?b)) ?off)" => "(* ?w ?a ?b)"
+            if is_zero("?off")
+            if width_matches("?w", "?a")
+            if width_matches("?w", "?b")),
         // Нет `IntSLess(x-y, 0) → IntSLess(x, y)`: это SF wrapping-sub, не SETL (SF⊕OF).
         rewrite!("mul-pow2"; "(* ?w ?x ?c)" => { MulPow2 { w: v("?w"), x: v("?x"), c: v("?c") } }
             if is_pow2("?c")),
