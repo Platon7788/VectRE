@@ -142,9 +142,11 @@ plain!(StackPurge, 3, "stack_purge", "purge", 4, Now, false, vect_analysis::Stac
 // значения (`mov cl, x; and cl` не читает `ecx`); `push ecx`-резерв,
 // перезаписанный после вызова, чьи аргументы ниже слота, — не вход;
 // `add esp, N` / `ret N` за вызовом ограничивает его стековые аргументы.
-plain!(Local, 5, "local_facts", "local", 16, Now, false, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 12, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 15, Later, false, Partial<Signature>);
+// early-push: Local 17, Calls 13, Sig 16 — окно аргументов x86-вызова —
+// байты, снятые сразу за ним (`frame_dead::arguments_window`).
+plain!(Local, 5, "local_facts", "local", 17, Now, false, LocalFacts);
+plain!(Calls, 6, "call_facts", "calls", 13, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 16, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -270,8 +272,10 @@ impl Product for Decompile {
     /// SSA сворачивает срезы собранных значений; `push ecx`-резерв за
     /// вызовом — не вход; `aN = <слот aN>` не печатается; очистка за
     /// вызовом ограничивает аргументы гипотезы; байт стекового параметра —
-    /// не параметр; деление 32 бит доказывается по снимку расширения.
-    const VERSION: u32 = 31;
+    /// не параметр; деление 32 бит доказывается по снимку расширения. 32 —
+    /// стековый аргумент, положенный до предыдущего вызова (x86, выше его
+    /// аргументов, адрес кадра не утекал), переживает этот вызов.
+    const VERSION: u32 = 32;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

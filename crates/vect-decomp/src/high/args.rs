@@ -250,7 +250,9 @@ pub(super) fn operand_at_place(
             // Слот целиком ниже всех утёкших адресов кадра — запись по
             // чужому указателю его не касается.
             let private = offset.checked_add(i64::from(size)).is_some_and(|end| end <= floor);
-            stored_at(ssa, frame, bi, oi, offset, size, private, meter)
+            let crossable =
+                |at: u64| private && crate::frame_dead::above_arguments(frame, abi, at, offset);
+            stored_at(ssa, frame, bi, oi, offset, size, private, &crossable, meter)
         }
         ArgPlace::Unknown => None,
     }
@@ -300,8 +302,11 @@ fn escape_floor(ssa: &SsaFunc, frame: &Frame, abi: &Abi) -> i64 {
     })
 }
 
-/// Every predecessor must provide the same full-width store. Unknown aliases,
-/// calls and loops remain unresolved; the bounded walk never assumes a zero.
+/// Every predecessor must provide the same full-width store. Unknown aliases
+/// and loops remain unresolved; the bounded walk never assumes a zero. A call
+/// is crossed only when `crossable` proves it cannot reach the slot: no
+/// escaped frame address covers it and it lies above the call's arguments
+/// (x86: the early push of the next call's argument before a cleanup).
 #[allow(clippy::too_many_arguments)]
 fn stored_at(
     ssa: &SsaFunc,
@@ -311,6 +316,7 @@ fn stored_at(
     offset: i64,
     size: u16,
     private: bool,
+    crossable: &dyn Fn(u64) -> bool,
     meter: &mut Meter,
 ) -> Option<Operand> {
     if size == 0 {
@@ -338,6 +344,9 @@ fn stored_at(
         let mut found = None;
         for op in block.ops.get(..oi)?.iter().rev() {
             meter.spend_ops(1).ok()?;
+            if matches!(op.code, OpCode::Call | OpCode::CallInd) && crossable(op.addr) {
+                continue;
+            }
             if matches!(op.code, OpCode::Call | OpCode::CallInd | OpCode::Intrinsic(_)) {
                 return None;
             }

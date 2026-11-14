@@ -79,3 +79,65 @@ fn a_slot_beyond_the_cleanup_is_no_hypothesis_argument() {
     let high = build_high(&ssa, &frame, &abi, &sig, &callees, budget()).value;
     assert_eq!(args_of(&high, H32), 2, "{:?}", high.blocks);
 }
+
+/// `h(a, ?)` with one confirmed stack parameter and a hypothesis; `g(a, b, c)`.
+fn confirmed(abi: &Abi, n: usize) -> Signature {
+    let mut s = Signature::bottom(abi);
+    for index in 0..n {
+        s.params.push(Param {
+            index,
+            loc: ParamLoc::Stack { offset: 4 + 4 * index as i64 },
+            kind: ValueKind::Int,
+            size: 4,
+            confidence: Confidence::Confirmed,
+        });
+    }
+    s.confidence = Confidence::Confirmed;
+    s
+}
+
+#[test]
+fn an_early_pushed_argument_crosses_the_call_before_it() {
+    // MSVC /O2 `g(a, h(a, b), c)`: `c` is pushed first, then `h`'s two
+    // arguments; `add esp, 8` leaves `c` on the stack for `g`. `h` cannot
+    // reach that slot (above its arguments, no frame address escapes), so
+    // `g`'s third argument is the pushed `c`, not an unresolved value.
+    let abi = Abi::for_bits(32);
+    let mut a = CodeAssembler::new(32).unwrap();
+    a.push(dword_ptr(esp + 0xC)).unwrap();
+    a.push(dword_ptr(esp + 0xC)).unwrap();
+    a.push(dword_ptr(esp + 0xC)).unwrap();
+    a.call(H32).unwrap();
+    a.add(esp, 8).unwrap();
+    a.push(eax).unwrap();
+    a.push(dword_ptr(esp + 0xC)).unwrap();
+    a.call(F32).unwrap();
+    a.add(esp, 0xC).unwrap();
+    a.ret().unwrap();
+    let bytes = a.assemble(origin(32)).unwrap();
+    let code = Slice { base: origin(32), bytes };
+    let dis = Disassembler::new(32).unwrap();
+    let cfg = recover_cfg(&code, &dis, code.base, None);
+    let lifter = X86Lifter::new(32);
+    let low = lift_function(&code, &dis, &cfg, &lifter);
+    let mut ssa = build_ssa(&low, &cfg, &lifter.layout()).unwrap();
+    run_passes(&mut ssa);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let mut h = confirmed(&abi, 2);
+    h.params.push(Param {
+        index: 2,
+        loc: ParamLoc::Stack { offset: 12 },
+        kind: ValueKind::Int,
+        size: 4,
+        confidence: Confidence::Hypothesis,
+    });
+    h.confidence = Confidence::Hypothesis;
+    let g = confirmed(&abi, 3);
+    let refs = [(H32, &h), (F32, &g)];
+    let sig = infer_signature(&ssa, &frame, &abi, &refs, &[], budget()).value;
+    let callees = [(H32, h.clone()), (F32, g.clone())];
+    let high = build_high(&ssa, &frame, &abi, &sig, &callees, budget());
+    assert_eq!(args_of(&high.value, H32), 2, "{:?}", high.value.blocks);
+    assert_eq!(args_of(&high.value, F32), 3, "{:?}", high.value.blocks);
+    assert!(high.done, "{:?}", high.diagnostics);
+}

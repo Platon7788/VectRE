@@ -75,16 +75,28 @@ pub(crate) fn overwritten(
 }
 
 /// Whether frame offset `lo` lies above every argument the call at `at`
-/// may read: its stack arguments (`[sp + shadow + ptr*i]`), the bytes its
-/// caller cleans up and the bytes it purges itself. A call without a known
-/// SP may read anything.
-fn above_arguments(frame: &Frame, abi: &crate::Abi, at: u64, lo: i64) -> bool {
+/// may read or write ([`arguments_window`]). A call without a known SP may
+/// reach anything.
+pub(crate) fn above_arguments(frame: &Frame, abi: &crate::Abi, at: u64, lo: i64) -> bool {
     let Some(call) = frame.calls.iter().find(|c| c.at == at) else { return false };
     let Some(sp) = call.sp else { return false };
+    lo >= sp + arguments_window(call, abi)
+}
+
+/// Bytes above the call's SP its arguments occupy — the callee owns them and
+/// may write them. On x86 the bytes removed right after the call (the
+/// caller's `add esp, N` or the callee's `ret N`) are exactly its arguments:
+/// a slot pushed beyond is a later call's early push, which the compiler may
+/// not hand to this callee. Otherwise every stack argument the frame saw at
+/// this call (`[sp + shadow + ptr*i]`), and no less than either count.
+pub(crate) fn arguments_window(call: &crate::frame::CallSite, abi: &crate::Abi) -> i64 {
+    let removed = i64::from(call.cleanup.max(call.purge));
+    if abi.bits == 32 && removed > 0 {
+        return removed;
+    }
     let ptr = i64::from(abi.ptr);
     let args = call.stack_args.iter().map(|a| a.index as i64 + 1).max().unwrap_or(0);
-    let window = (abi.shadow + ptr * args).max(i64::from(call.cleanup)).max(i64::from(call.purge));
-    lo >= sp + window
+    (abi.shadow + ptr * args).max(removed)
 }
 
 /// Lowest frame offset an escaped frame address points at
