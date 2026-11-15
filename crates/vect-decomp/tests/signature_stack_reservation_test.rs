@@ -45,10 +45,13 @@ fn a_partial_overwrite_preserves_the_original_input() {
 
 #[test]
 fn an_unknown_memory_alias_prevents_the_overwrite_proof() {
+    // The slot is read back (and returned) after the overwrite, so only the
+    // overwrite proof could drop the reservation — and the unknown load in
+    // between stops it.
     retained(|a| {
         a.mov(eax, dword_ptr(esi))?;
         a.mov(dword_ptr(ebp - 4), 7)?;
-        a.mov(eax, 1)
+        a.mov(eax, dword_ptr(ebp - 4))
     })
 }
 
@@ -142,4 +145,34 @@ fn the_overwrite_window_counts_instructions_not_operations() {
     let sig = infer_signature(&ssa, &frame.value, &abi, &[], &[], budget());
     assert!(sig.done, "{:?}", sig.diagnostics);
     assert_eq!(sig.value.convention, Convention::Cdecl, "{:?}", sig.value);
+}
+
+/// `push ecx` reserving a local never written, popped back before `ret`
+/// into `pop`'s register `r`; the signature's convention.
+fn popped_into(r: AsmRegister32) -> Convention {
+    let ssa = build(32, |a| {
+        a.push(ecx)?;
+        a.push(esi)?;
+        a.mov(esi, dword_ptr(esp + 12))?;
+        a.push(esi)?;
+        a.call(0x500000u64)?;
+        a.add(esp, 4)?;
+        a.pop(esi)?;
+        a.pop(r)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget());
+    assert!(frame.done, "{:?}", frame.diagnostics);
+    let sig = infer_signature(&ssa, &frame.value, &abi, &[], &[], budget());
+    assert!(sig.done, "{:?}", sig.diagnostics);
+    sig.value.convention
+}
+
+#[test]
+fn a_reservation_popped_back_unread_is_no_input() {
+    // lua-x86-O2 luaV_finishget: `pop ecx` before `ret` — volatile, no result.
+    assert_eq!(popped_into(ecx), Convention::Cdecl);
+    // Popped into the result register, the caller's `ecx` is returned.
+    assert_eq!(popped_into(eax), Convention::Thiscall);
 }

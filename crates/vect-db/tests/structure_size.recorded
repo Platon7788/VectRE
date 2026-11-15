@@ -1,6 +1,12 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (overwrite window in instructions, 2026-11-15) — reservation popped back unread (2026-11-15):
+#   lua-x86-O2 copied 8562->8596, bytes 1203008->1203048; no recorded row changes (functions newly complete). Cause: a
+#   `push ecx` reservation never written and popped back into a volatile register before `ret` (every load of the
+#   local yields a value nobody demands) is no read of `ecx`: luaV_finishget and others lose the false `thiscall`.
+#   lua-x86-O2 census partial 297 -> 294. oracle 2' / 2'' diverged 0; oracle 3 zero.
+#
 # Net change vs the previous record (saved slots are no call arguments, 2026-11-15) — overwrite window in instructions (2026-11-15):
 #   lua-x86-O2 bytes 1203362->1203008 (codearith, codebinexpval fall); lua-x86-Od bytes 1714737->1715542 (no recorded row
 #   changes: functions newly complete). Cause: the proof that a `push ecx` reservation is overwritten before any read
@@ -477,7 +483,7 @@ lua-x64-Od.exe	tmove	3	8	6904	BuilderLimit
 lua-x64-Od.exe	trymt	2	0	2071	BuilderLimit
 lua-x64-Od.exe	txtToken	3	0	2389	BuilderLimit
 lua-x64-Od.exe	utf8_decode	1	19	6277	BuilderLimit
-lua-x86-O2.exe	*	177	8562	1203008	
+lua-x86-O2.exe	*	177	8596	1203048	
 lua-x86-O2.exe	adjust_assign	1	84	2167	BuilderLimit
 lua-x86-O2.exe	arith	4	35	2678	BuilderLimit
 lua-x86-O2.exe	auxresume	1	0	2793	BuilderLimit

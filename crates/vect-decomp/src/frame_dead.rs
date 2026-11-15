@@ -4,7 +4,9 @@ use crate::{Exhausted, Meter};
 use vect_ir::{OpCode, Operand, SsaFunc, SsaOp};
 
 mod out_calls;
+mod popped;
 pub(crate) use out_calls::{OutArgs, dead_before_read, no_out_args};
+pub(crate) use popped::never_observed;
 
 /// Machine instructions [`overwritten`] looks ahead for the overwrite.
 const OVERWRITE_WINDOW: usize = 32;

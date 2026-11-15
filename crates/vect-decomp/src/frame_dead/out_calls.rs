@@ -141,7 +141,7 @@ pub(crate) fn dead_before_read(
 /// An entry register's value, or its low bytes taken by the storing
 /// instruction itself (`push ecx` stores the low half of the 64-bit register
 /// slot): `before` are the ops preceding the store in its block.
-fn entry_value(ssa: &SsaFunc, before: &[SsaOp], at: u64, v: ValueId) -> bool {
+pub(super) fn entry_value(ssa: &SsaFunc, before: &[SsaOp], at: u64, v: ValueId) -> bool {
     let Some(d) = ssa.values.get(v.index()) else { return false };
     if d.origin == vect_ir::Origin::Entry {
         return true;
@@ -254,7 +254,7 @@ fn confined(
 /// assembly, slices, copies and φ only move a value: their inputs are
 /// demanded when their output is. The epilogue's `pop ecx` that discards a
 /// reservation loads it into `ecx`, where nothing reads it.
-fn used_loads(ssa: &SsaFunc, abi: &crate::Abi, meter: &mut Meter) -> Result<Vec<bool>, Exhausted> {
+pub(super) fn used_loads(ssa: &SsaFunc, abi: &crate::Abi, meter: &mut Meter) -> Result<Vec<bool>, Exhausted> {
     let n = ssa.values.len();
     let mut used = vec![false; n];
     let mut work = Vec::new();

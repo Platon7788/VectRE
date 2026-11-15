@@ -156,12 +156,14 @@ plain!(StackPurge, 3, "stack_purge", "purge", 5, Now, false, vect_analysis::Stac
 // заполняет через адрес раньше любого чтения, — не вход.
 // overwrite-window: Local 21, Sig 21 — доказательство перезаписи
 // резерва смотрит вперёд на 32 машинные инструкции, а не на 64 операции SSA.
-plain!(Local, 5, "local_facts", "local", 21, Now, false, LocalFacts);
+// popped-reservation: Local 22, Sig 22 — `push ecx`-резерв, снятый обратно в
+// волатильный регистр без чтения (`pop ecx` перед `ret`), — не вход.
+plain!(Local, 5, "local_facts", "local", 22, Now, false, LocalFacts);
 // saved-not-args: Calls 17, Sig 20 — слот `Saved` (входное значение
 // сохраняемого регистра) не исходящий аргумент точки вызова, даже если его
 // не сняли (функция кончается невозвратным вызовом).
 plain!(Calls, 6, "call_facts", "calls", 17, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 21, Later, false, Partial<Signature>);
+plain!(Sig, 7, "signature", "sig", 22, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -308,7 +310,8 @@ impl Product for Decompile {
     /// 8-байтная переменная результата, `eax`/`edx` — её половины. 38 —
     /// неснятый слот сохранения над аргументами — не аргумент вызова. 39 —
     /// окно доказательства перезаписи — 32 инструкции, не 64 операции.
-    const VERSION: u32 = 39;
+    /// 40 — резерв, снятый обратно без чтения (`pop ecx`), — не вход.
+    const VERSION: u32 = 40;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

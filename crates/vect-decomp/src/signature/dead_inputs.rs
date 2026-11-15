@@ -30,10 +30,13 @@ pub(super) fn collect(
             && ssa.blocks.iter().flat_map(|b| &b.ops).any(|o| {
                 matches!(o.code, OpCode::Call | OpCode::CallInd) && !out_args(o).is_empty()
             });
-    if !rewritten && !filled {
+    // A reservation popped back unread (`push ecx … pop ecx`): x86 only.
+    let reserved = abi.bits == 32 && frame.slots.iter().any(|s| s.kind == SlotKind::Local);
+    if !rewritten && !filled && !reserved {
         return Ok(Ignored::default());
     }
     let floor = crate::frame_dead::escape_floor(ssa, frame, abi);
+    let mut used = None;
     let mut out = Ignored::default();
     let mut uses = vec![0usize; ssa.values.len()];
     let mut defs = vec![None; ssa.values.len()];
@@ -46,6 +49,10 @@ pub(super) fn collect(
                     || (filled
                         && crate::frame_dead::dead_before_read(
                             ssa, frame, abi, out_args, bi, oi, meter,
+                        )?)
+                    || (reserved
+                        && crate::frame_dead::never_observed(
+                            ssa, frame, abi, bi, oi, floor, &mut used, meter,
                         )?))
             {
                 out.writes.insert((bi, oi));
