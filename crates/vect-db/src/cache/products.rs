@@ -144,9 +144,11 @@ plain!(StackPurge, 3, "stack_purge", "purge", 4, Now, false, vect_analysis::Stac
 // `add esp, N` / `ret N` за вызовом ограничивает его стековые аргументы.
 // early-push: Local 17, Calls 13, Sig 16 — окно аргументов x86-вызова —
 // байты, снятые сразу за ним (`frame_dead::arguments_window`).
-plain!(Local, 5, "local_facts", "local", 17, Now, false, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 13, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 16, Later, false, Partial<Signature>);
+// byte-demand: Local 18, Calls 14, Sig 17 — входной регистр читается, только
+// если настоящая операция требует его именуемый байт (через φ и сборки).
+plain!(Local, 5, "local_facts", "local", 18, Now, false, LocalFacts);
+plain!(Calls, 6, "call_facts", "calls", 14, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 17, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -277,8 +279,9 @@ impl Product for Decompile {
     /// аргументов, адрес кадра не утекал), переживает этот вызов. 33 —
     /// вызов без сигнатуры, чей регистр возврата читают, — с результатом;
     /// остаток регистра возврата, который прошлый вызов не возвращает, — не
-    /// аргумент вызова без сигнатуры.
-    const VERSION: u32 = 33;
+    /// аргумент вызова без сигнатуры. 34 — сигнатуры по байтовому спросу
+    /// входных регистров (`signature::entry_uses`).
+    const VERSION: u32 = 34;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

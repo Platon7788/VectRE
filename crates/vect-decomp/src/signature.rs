@@ -39,7 +39,7 @@
 //! каждому слоту каждого блока, поэтому на слиянии путей φ появляется и там,
 //! где регистр никому не нужен; считать её аргумент использованием
 //! параметра значит верить бухгалтерии построителя, а не коду. Считается
-//! обходом назад от операций (`values_reaching_an_op`), а не правилом по
+//! обходом назад от операций по байтам (`entry_uses::demanded_bytes`), а не правилом по
 //! форме φ.
 //!
 //! «Настоящая операция» в этом обходе — не всякая: правило 2 действует и
@@ -186,6 +186,7 @@ mod neighbours;
 pub use neighbours::tail_targets;
 mod compose;
 mod dead_inputs;
+mod entry_uses;
 mod exit_paths;
 mod sites;
 mod summary;
@@ -193,6 +194,7 @@ mod summary_passes;
 mod varargs;
 
 pub use compose::{Callee, Summary, compose};
+use entry_uses::{entry_slots, entry_uses, reads_above_the_register, slot_at, slot_of};
 use exit_paths::{exits, infer_return, noreturn, preserved};
 use sites::{call_ops, entry_values, low_bytes_read, reaching};
 pub use sites::{caller_site, caller_sites, reaching_versions};
@@ -749,196 +751,6 @@ fn convention(
         (_, None, true) => (Convention::Cdecl, Confidence::Confirmed),
         (_, None, false) => (Convention::Cdecl, Confidence::Hypothesis),
     }
-}
-
-// ── Использование входных значений ───────────────────────────────────────
-
-/// По индексу значения: слот, чьё это входное значение.
-fn entry_slots(ssa: &SsaFunc) -> Vec<Option<Varnode>> {
-    ssa.values
-        .iter()
-        .map(|d| match (d.origin, d.location) {
-            (Origin::Entry, Location::Slot(slot)) => Some(slot),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Ширина слота общего регистра в обоих режимах. В 32-битном режиме
-/// называемы только младшие `abi.ptr` его байт: восьмибайтовое имя есть
-/// лишь у `R`-регистров, а их не декодировать в 32 битах.
-const GP_SLOT: u16 = 8;
-
-/// Читает ли операция байты слота **выше** ширины регистра (R15, задача 5b).
-///
-/// Построитель держит общий регистр в восьмибайтовом слоте и в 32-битном
-/// режиме тоже, а 32-битному имени даёт ширину четыре; поэтому
-/// `Builder::write_operand`, записывая `ecx`, обязан достроить слот целиком
-/// — `SubPiece(старое, 4)` для старшей половины и `Piece`. Это не чтение
-/// регистра, а бухгалтерия ширины слота, и на x86-корпусе она была
-/// единственным «чтением» входных `ecx`/`edx` у 14 функций из 19.
-///
-/// Правило точное, а не эвристическое: назвать байты `[ptr, 8)` в 32-битном
-/// режиме нечем. На 64 битах оно молчит — в восьмибайтовом слоте смещения
-/// `>= 8` не бывает; слоты шире восьми (xmm) не трогаются вовсе: у них
-/// называема вся ширина.
-/// Слот, в котором живёт значение; `None` у временных (`Location::Scratch`).
-fn slot_of(ssa: &SsaFunc, v: ValueId) -> Option<Varnode> {
-    match ssa.values.get(v.index())?.location {
-        Location::Slot(s) => Some(s),
-        _ => None,
-    }
-}
-
-fn reads_above_the_register(abi: &Abi, slot: Varnode, op: &SsaOp, input: usize) -> bool {
-    if op.code != OpCode::SubPiece || input != 0 || slot.size != GP_SLOT {
-        return false;
-    }
-    matches!(op.inputs.get(1), Some(Operand::Const { value, .. }) if *value >= u64::from(abi.ptr))
-}
-
-/// Значения, чьё содержимое доходит до настоящей операции (R16, задача 5b).
-///
-/// Обход **назад от операций по φ**, а не эвристика: сначала помечается
-/// всё, что читает хоть одна не-φ операция, затем метка переносится с
-/// выхода φ на её аргументы — значение, втекающее в φ, доходит до операции
-/// ровно тогда, когда до неё доходит выход этой φ. Списком работ, а не
-/// итерациями: каждое значение метится один раз.
-///
-/// Нужно потому, что φ в этой SSA заводится не по чтению: построитель
-/// снимает `live_out_candidates` по **каждому** слоту каждого блока, и на
-/// слиянии путей φ появляется даже там, где регистр никому не нужен. Считать
-/// её аргумент использованием параметра значит верить бухгалтерии
-/// построителя, а не коду.
-fn values_reaching_an_op(
-    ssa: &SsaFunc,
-    abi: &Abi,
-    meter: &mut Meter,
-    ignored: &dead_inputs::Ignored,
-) -> Result<Vec<bool>, Exhausted> {
-    let mut reaches = vec![false; ssa.values.len()];
-    let mut work: Vec<ValueId> = Vec::new();
-    let mark = |v: ValueId, reaches: &mut Vec<bool>, work: &mut Vec<ValueId>| {
-        if let Some(seen) = reaches.get_mut(v.index())
-            && !*seen
-        {
-            *seen = true;
-            work.push(v);
-        }
-    };
-    for (bi, b) in ssa.blocks.iter().enumerate() {
-        for (oi, op) in b.ops.iter().enumerate() {
-            meter.spend_ops(1)?;
-            for (i, input) in op.inputs.iter().enumerate() {
-                if ignored.input(bi, oi, i) {
-                    continue;
-                }
-                let Operand::Value(v) = *input else { continue };
-                // Достройка слота — не настоящая операция, и здесь, за φ,
-                // тоже (R19, задача 5b): то же правило R15, что и на прямых
-                // входах, только одним шагом дальше. Без него бухгалтерия
-                // ширины слота пролезала в счёт через φ, и семь функций
-                // x86-корпуса из восемнадцати ложных `Fastcall` держались
-                // ровно ею.
-                if slot_of(ssa, v).is_some_and(|s| reads_above_the_register(abi, s, op, i)) {
-                    continue;
-                }
-                mark(v, &mut reaches, &mut work);
-            }
-        }
-    }
-    let mut args_of: FxHashMap<ValueId, &[(BlockId, ValueId)]> = FxHashMap::default();
-    for b in &ssa.blocks {
-        for phi in &b.phis {
-            meter.spend_ops(1)?;
-            args_of.insert(phi.output, &phi.args);
-        }
-    }
-    // Перенос метки: своей платы не берёт, и это не поблажка. Значение
-    // метится ровно один раз, поэтому списком работ пройдёт не больше
-    // `values.len()` шагов, а их появление уже оплачено обходами выше —
-    // операциями, которые их определили, и φ, которые их слили.
-    while let Some(v) = work.pop() {
-        let Some(args) = args_of.get(&v).copied() else { continue };
-        for &(_, a) in args {
-            mark(a, &mut reaches, &mut work);
-        }
-    }
-    Ok(reaches)
-}
-
-/// Слоты, чьё входное значение читают: `entry_used` для всех сразу.
-fn entry_uses(
-    ssa: &SsaFunc,
-    frame: &Frame,
-    abi: &Abi,
-    entry_slot: &[Option<Varnode>],
-    va: Option<i64>,
-    meter: &mut Meter,
-) -> Result<ImageHashSet<Varnode>, Exhausted> {
-    let ignored = dead_inputs::collect(ssa, frame, abi, meter)?;
-    let reaches = values_reaching_an_op(ssa, abi, meter, &ignored)?;
-    let mut used = ImageHashSet::default();
-    for (bi, b) in ssa.blocks.iter().enumerate() {
-        for phi in &b.phis {
-            meter.spend_ops(1)?;
-            // φ, чей выход не доходит ни до одной операции, — бухгалтерия
-            // построителя, а не чтение регистра (R16).
-            if !reaches.get(phi.output.index()).copied().unwrap_or(false) {
-                continue;
-            }
-            for &(_, v) in &phi.args {
-                if let Some(Some(slot)) = entry_slot.get(v.index()) {
-                    used.insert(*slot);
-                }
-            }
-        }
-        for (oi, op) in b.ops.iter().enumerate() {
-            meter.spend_ops(1)?;
-            for (i, input) in op.inputs.iter().enumerate() {
-                if ignored.input(bi, oi, i) {
-                    continue;
-                }
-                let Operand::Value(v) = *input else { continue };
-                let Some(Some(slot)) = entry_slot.get(v.index()) else { continue };
-                // Пролог, сохраняющий callee-saved регистр, параметра не
-                // читает: `Store` входного значения в свой слот `Saved`.
-                if op.code == OpCode::Store && i == 1 && saves(frame, op, *slot) {
-                    continue;
-                }
-                // A spill into the variadic part of the home area ([`varargs`]).
-                if op.code == OpCode::Store && i == 1 && spills_variadic(frame, op, va) {
-                    continue;
-                }
-                // Байты слота выше ширины регистра — не регистр (R15).
-                if reads_above_the_register(abi, *slot, op, i) {
-                    continue;
-                }
-                used.insert(*slot);
-            }
-        }
-    }
-    Ok(used)
-}
-
-/// Кладёт ли `op` входное значение `reg` в слот кадра рода `Saved { reg }`.
-fn saves(frame: &Frame, op: &SsaOp, reg: Varnode) -> bool {
-    let Some(Operand::Value(addr)) = op.inputs.first().copied() else { return false };
-    let Some(Rel::Known(k)) = frame.rel.get(addr.index()).copied() else { return false };
-    slot_at(frame, k).is_some_and(|s| s.kind == SlotKind::Saved { reg })
-}
-
-/// `op` stores into a home slot at or above the `va_start` floor.
-fn spills_variadic(frame: &Frame, op: &SsaOp, va: Option<i64>) -> bool {
-    let (Some(floor), Some(Operand::Value(addr))) = (va, op.inputs.first().copied()) else {
-        return false;
-    };
-    matches!(frame.rel.get(addr.index()), Some(&Rel::Known(k)) if (floor..40).contains(&k))
-}
-
-/// Слот кадра, в который попадает смещение `k`.
-fn slot_at(frame: &Frame, k: i64) -> Option<&Slot> {
-    frame.slots.iter().find(|s| s.offset <= k && k < s.offset + i64::from(s.size))
 }
 
 /// Точки выхода функции и то, предположены они или видны.

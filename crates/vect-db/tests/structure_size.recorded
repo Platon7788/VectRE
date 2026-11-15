@@ -1,6 +1,13 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (calls without a signature, 2026-11-14) — byte-demand entry uses (2026-11-15):
+#   lua-x64-Od bytes 2705639->2705703; lua-x86-O2 copied 7158->7155, bytes 1097928->1097830 (lua_rawequal now
+#   complete); lua-x86-Od bytes 1549447->1549434. Cause: an entry register is a parameter only when a real operation
+#   demands one of the bytes that name it; the builder's partial-write bookkeeping (`Piece` of a register slot and
+#   the slice feeding its untouched upper edge) passes demand through byte by byte, so a loop rewriting `dl`/`cl`
+#   no longer reads entry `edx`/`ecx` (false fastcall/thiscall gone, `sub_4102E0` cdecl(2)). oracle 2' / 2''
+#   diverged 0; oracle 3 zero.
 # Net change vs the previous record (x86 early-pushed arguments, 2026-11-14) — calls without a signature (2026-11-14):
 #   lua-x64-O2 goto 283->279, copied 7969->7908, bytes 1452412->1451790; lua-x64-Od copied 4156->4160,
 #   bytes 2704434->2705639; lua-x86-O2 goto 166->165, copied 7205->7158, bytes 1098330->1097928; lua-x86-Od
@@ -347,7 +354,7 @@ lua-x64-O2.exe	test_then_block	9	69	7661	BuilderLimit
 lua-x64-O2.exe	tmove	3	76	4526	BuilderLimit
 lua-x64-O2.exe	utflen	2	207	6962	BuilderLimit
 lua-x64-O2.exe	warnfon	1	23	4543	BuilderLimit
-lua-x64-Od.exe	*	142	4160	2705639	
+lua-x64-Od.exe	*	142	4160	2705703	
 lua-x64-Od.exe	add_value	1	19	4298	BuilderLimit
 lua-x64-Od.exe	addliteral	1	0	8527	BuilderLimit
 lua-x64-Od.exe	adjust_assign	1	17	5802	BuilderLimit
@@ -428,33 +435,33 @@ lua-x64-Od.exe	tmove	3	8	6904	BuilderLimit
 lua-x64-Od.exe	trymt	2	0	2071	BuilderLimit
 lua-x64-Od.exe	txtToken	3	0	2389	BuilderLimit
 lua-x64-Od.exe	utf8_decode	1	19	6277	BuilderLimit
-lua-x86-O2.exe	*	165	7158	1097928	
+lua-x86-O2.exe	*	165	7155	1097830	
 lua-x86-O2.exe	adjust_assign	1	84	2167	BuilderLimit
 lua-x86-O2.exe	arith	4	35	2757	BuilderLimit
 lua-x86-O2.exe	auxresume	1	0	2793	BuilderLimit
-lua-x86-O2.exe	basicgetobjname	0	83	12526	
-lua-x86-O2.exe	body	4	36	7873	BuilderLimit
+lua-x86-O2.exe	basicgetobjname	0	83	12450	
+lua-x86-O2.exe	body	4	36	7867	BuilderLimit
 lua-x86-O2.exe	byteoffset	7	226	15009	BuilderLimit
 lua-x86-O2.exe	check_readonly	5	53	3325	BuilderLimit
 lua-x86-O2.exe	checkcontrol	2	47	4550	BuilderLimit
 lua-x86-O2.exe	checkformat	0	87	2753	
-lua-x86-O2.exe	close_func	1	9	3930	BuilderLimit
+lua-x86-O2.exe	close_func	1	9	3905	BuilderLimit
 lua-x86-O2.exe	codearith	1	0	1773	BuilderLimit
 lua-x86-O2.exe	constructor	4	58	6500	BuilderLimit
 lua-x86-O2.exe	exp2reg	1	15	3105	BuilderLimit
-lua-x86-O2.exe	f_parser	0	146	3001	
+lua-x86-O2.exe	f_parser	0	144	2943	
 lua-x86-O2.exe	forlist	1	0	3955	BuilderLimit
 lua-x86-O2.exe	funcargs	0	189	5523	
 lua-x86-O2.exe	funcnamefromcall	0	104	7148	
 lua-x86-O2.exe	g_read	1	32	16128	BuilderLimit
-lua-x86-O2.exe	genstep	1	10	8193	BuilderLimit
+lua-x86-O2.exe	genstep	1	10	7793	BuilderLimit
 lua-x86-O2.exe	getfield	0	92	3170	
 lua-x86-O2.exe	gmatch	1	3	3504	BuilderLimit
 lua-x86-O2.exe	inclinenumber	2	62	2682	BuilderLimit
 lua-x86-O2.exe	io_popen	5	0	1886	BuilderLimit
 lua-x86-O2.exe	jumponcond	2	29	3814	BuilderLimit
-lua-x86-O2.exe	l_str2int	7	55	11247	BuilderLimit
-lua-x86-O2.exe	loadProtos	3	11	6212	BuilderLimit
+lua-x86-O2.exe	l_str2int	7	55	11308	BuilderLimit
+lua-x86-O2.exe	loadProtos	3	11	6187	BuilderLimit
 lua-x86-O2.exe	localstat	8	99	14178	BuilderLimit
 lua-x86-O2.exe	luaB_auxwrap	1	84	2607	BuilderLimit
 lua-x86-O2.exe	luaB_close	1	2	1353	BuilderLimit
@@ -463,7 +470,7 @@ lua-x86-O2.exe	luaB_tonumber	2	69	9375	BuilderLimit
 lua-x86-O2.exe	luaD_growstack	1	18	2099	BuilderLimit
 lua-x86-O2.exe	luaG_findlocal	1	38	3870	BuilderLimit
 lua-x86-O2.exe	luaH_getn	3	91	11171	BuilderLimit
-lua-x86-O2.exe	luaH_next	1	11	6699	BuilderLimit
+lua-x86-O2.exe	luaH_next	1	11	6686	BuilderLimit
 lua-x86-O2.exe	luaK_nil	0	93	3521	
 lua-x86-O2.exe	luaL_argerror	3	37	7974	BuilderLimit
 lua-x86-O2.exe	luaO_chunkid	1	0	5238	BuilderLimit
@@ -471,23 +478,24 @@ lua-x86-O2.exe	luaS_eqlngstr	1	36	2167	BuilderLimit
 lua-x86-O2.exe	luaS_new	4	12	4343	BuilderLimit
 lua-x86-O2.exe	luaS_newlstr	1	0	1629	BuilderLimit
 lua-x86-O2.exe	luaT_objtypename	2	8	1856	BuilderLimit
-lua-x86-O2.exe	luaV_equalobj	5	174	10449	BuilderLimit
+lua-x86-O2.exe	luaV_equalobj	5	174	10423	BuilderLimit
 lua-x86-O2.exe	luaV_objlen	0	98	3034	
 lua-x86-O2.exe	luaZ_read	1	20	2559	BuilderLimit
 lua-x86-O2.exe	lua_getupvalue	2	52	3806	BuilderLimit
-lua-x86-O2.exe	lua_seti	1	49	4238	BuilderLimit
-lua-x86-O2.exe	lua_setupvalue	2	20	3261	BuilderLimit
+lua-x86-O2.exe	lua_rawequal	0	66	1620	
+lua-x86-O2.exe	lua_seti	1	49	4232	BuilderLimit
+lua-x86-O2.exe	lua_setupvalue	2	10	3231	BuilderLimit
 lua-x86-O2.exe	lua_topointer	3	12	1823	BuilderLimit
 lua-x86-O2.exe	lua_upvalueid	2	9	2204	BuilderLimit
-lua-x86-O2.exe	match	20	626	46819	BuilderLimit
+lua-x86-O2.exe	match	20	618	46595	BuilderLimit
 lua-x86-O2.exe	new_localvar	1	0	1809	BuilderLimit
 lua-x86-O2.exe	os_date	12	23	24119	BuilderLimit
 lua-x86-O2.exe	os_time	1	0	8343	BuilderLimit
 lua-x86-O2.exe	push_captures	1	8	2037	BuilderLimit
 lua-x86-O2.exe	recfield	1	0	3607	BuilderLimit
-lua-x86-O2.exe	singlevaraux	3	68	8045	BuilderLimit
+lua-x86-O2.exe	singlevaraux	3	68	8058	BuilderLimit
 lua-x86-O2.exe	sort	0	71	2370	
-lua-x86-O2.exe	str_gsub	8	35	16288	BuilderLimit
+lua-x86-O2.exe	str_gsub	8	31	16135	BuilderLimit
 lua-x86-O2.exe	str_rep	3	20	9553	BuilderLimit
 lua-x86-O2.exe	str_sub	1	21	5554	BuilderLimit
 lua-x86-O2.exe	subexpr	4	72	20933	BuilderLimit
@@ -497,7 +505,7 @@ lua-x86-O2.exe	utf8_decode	2	51	3246	BuilderLimit
 lua-x86-O2.exe	utflen	0	114	8176	
 lua-x86-O2.exe	warnfoff	2	47	4548	BuilderLimit
 lua-x86-O2.exe	warnfon	4	35	6169	BuilderLimit
-lua-x86-Od.exe	*	93	6420	1549447	
+lua-x86-Od.exe	*	93	6420	1549434	
 lua-x86-Od.exe	add_value	1	24	2622	BuilderLimit
 lua-x86-Od.exe	adjust_assign	1	25	2401	BuilderLimit
 lua-x86-Od.exe	auxresume	1	12	2379	BuilderLimit
