@@ -110,6 +110,14 @@ fn the_caller_stores_the_double_result_and_reads_nothing_undefined() {
     let st = build_structure(&high.value, Some(&ssa), None, budget());
     let c = emit_c(&high.value, &st.value, &sig, ssa.entry_addr, 32, None);
     assert!(undefined_reads(&c.text).unwrap().is_empty(), "{}", c.text);
+    // `st0` holds a whole double: no word-width refusal on its variable.
+    assert!(
+        c.diagnostics.is_empty(),
+        "{:?}
+{}",
+        c.diagnostics,
+        c.text
+    );
     // High and SSA store the same eight bytes.
     let mut compared = 0;
     for (i, st) in states().iter().take(8).enumerate() {

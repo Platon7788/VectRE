@@ -174,7 +174,7 @@ pub(super) fn refuse(p: &mut Printer, message: &str) {
 /// printing; FS/GS bases and other slots below the vector file are 32-bit
 /// architecturally). Its upper half does not exist — refuse rather than print
 /// a `uint64_t`. Vector registers (`xmm`, from slot 256) do carry eight-byte
-/// lanes.
+/// lanes, and an x87 stack slot (`st0..st7`) holds a whole double.
 pub(super) fn register_slot_width(p: &mut Printer, high: &HighFunc, v: VarId) {
     if p.abi.bits != 32 {
         return;
@@ -190,7 +190,7 @@ pub(super) fn register_slot_width(p: &mut Printer, high: &HighFunc, v: VarId) {
         | TypeHint::Pointer { size }
         | TypeHint::Unknown { size } => size,
     };
-    if slot >= 256 || size <= p.abi.ptr {
+    if slot >= 256 || crate::abi::is_x87_slot(slot) || size <= p.abi.ptr {
         return;
     }
     let diagnostic = Diagnostic {

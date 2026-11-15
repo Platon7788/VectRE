@@ -100,6 +100,15 @@ pub const R15: Varnode = gp(15);
 /// bytes, the double the position holds.
 pub const ST0: Varnode = Varnode { space: Space::Register, offset: 160, size: 8 };
 
+/// The x87 stack slots `ST0..ST7` (offsets 160..224, eight bytes each):
+/// each holds a whole double, so on x86 such a slot is as wide as its value,
+/// unlike a general register's eight-byte slot.
+pub fn is_x87_slot(offset: u64) -> bool {
+    (ST0.offset..ST0.offset + 64).contains(&offset)
+}
+
+const X87_NAMES: [&str; 8] = ["st0", "st1", "st2", "st3", "st4", "st5", "st6", "st7"];
+
 /// Linear FS base supplied by the target environment, matching the x86 lifter.
 pub const FS_BASE: Varnode = Varnode { space: Space::Register, offset: 144, size: 8 };
 /// Linear GS base supplied by the target environment, matching the x86 lifter.
@@ -206,6 +215,9 @@ impl Abi {
     pub fn name(&self, slot: Varnode) -> Option<&'static str> {
         if slot.space != Space::Register {
             return None;
+        }
+        if slot.size == 8 && is_x87_slot(slot.offset) {
+            return X87_NAMES.get(((slot.offset - ST0.offset) / 8) as usize).copied();
         }
         if slot.size == 8 && slot.offset.is_multiple_of(8) {
             let idx = (slot.offset / 8) as usize;

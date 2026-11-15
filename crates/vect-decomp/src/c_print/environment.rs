@@ -83,7 +83,7 @@ pub(super) fn declare(p: &mut Printer, high: &HighFunc) {
             if !providers.iter().any(|(n, _)| *n == name) {
                 let ty = if (128..144).contains(&slot) {
                     "uint8_t"
-                } else if slot >= 256 {
+                } else if slot >= 256 || crate::abi::is_x87_slot(slot) {
                     "uint64_t"
                 } else {
                     tname(&p.abi, false, p.abi.ptr)

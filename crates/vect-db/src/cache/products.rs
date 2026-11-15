@@ -326,8 +326,9 @@ impl Product for Decompile {
     /// 42 — срез переменной с единственным определением широкой константой
     /// (`xorps xmm0, xmm0`, дошедший до слияния) — константа. 43 — x87:
     /// пересылки double подняты, `ST0` — вещественный возврат x86. 44 —
-    /// `ST0` портит вызов только на x86 (Win64 без слота x87).
-    const VERSION: u32 = 44;
+    /// `ST0` портит вызов только на x86 (Win64 без слота x87). 45 — слот
+    /// стека x87 держит double целиком: не «шире регистра», имя `st0..st7`.
+    const VERSION: u32 = 45;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;
