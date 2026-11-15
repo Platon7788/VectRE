@@ -110,3 +110,36 @@ fn a_call_with_its_arguments_below_the_reservation_keeps_the_overwrite_proof() {
     assert_eq!(sig.value.convention, Convention::Cdecl, "{:?}", sig.value);
     assert!(sig.value.params.is_empty(), "{:?}", sig.value);
 }
+
+#[test]
+fn the_overwrite_window_counts_instructions_not_operations() {
+    // lua-x86-O2 sub_401000: four saved registers and two pushed arguments
+    // between the reservation and its overwrite after the call — past 64
+    // SSA operations (a push is six, a call adds one per volatile register),
+    // well within the window in instructions.
+    let ssa = build(32, |a| {
+        a.push(ecx)?;
+        a.push(ebx)?;
+        a.push(ebp)?;
+        a.push(esi)?;
+        a.push(edi)?;
+        a.push(dword_ptr(esp + 32))?;
+        a.push(dword_ptr(esp + 28))?;
+        a.call(0x500000u64)?;
+        a.add(esp, 8)?;
+        a.mov(dword_ptr(esp + 16), eax)?;
+        a.mov(eax, dword_ptr(esp + 16))?;
+        a.pop(edi)?;
+        a.pop(esi)?;
+        a.pop(ebp)?;
+        a.pop(ebx)?;
+        a.pop(ecx)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget());
+    assert!(frame.done, "{:?}", frame.diagnostics);
+    let sig = infer_signature(&ssa, &frame.value, &abi, &[], &[], budget());
+    assert!(sig.done, "{:?}", sig.diagnostics);
+    assert_eq!(sig.value.convention, Convention::Cdecl, "{:?}", sig.value);
+}

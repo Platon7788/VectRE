@@ -6,7 +6,10 @@ use vect_ir::{OpCode, Operand, SsaFunc, SsaOp};
 mod out_calls;
 pub(crate) use out_calls::{OutArgs, dead_before_read, no_out_args};
 
-/// At most 64 following operations, in this block only. Unknown aliases,
+/// Machine instructions [`overwritten`] looks ahead for the overwrite.
+const OVERWRITE_WINDOW: usize = 32;
+
+/// At most [`OVERWRITE_WINDOW`] following instructions, in this block only. Unknown aliases,
 /// intrinsics and control flow stop the proof. A partial overwrite does not
 /// suffice. The written slot must be a balanced private local.
 ///
@@ -49,8 +52,21 @@ pub(crate) fn overwritten(
     }) {
         return Ok(false);
     }
-    for next in block.ops.iter().skip(oi + 1).take(64) {
+    // The window counts machine instructions, not SSA ops: an x86 `push` is
+    // six ops (the SP slices and the store) and a call adds a result per
+    // volatile register, so 64 ops ended before `push ecx; push a; push b;
+    // call f; add esp, 8; mov [esp+N], eax` reached its overwrite.
+    let mut insns = 0usize;
+    let mut at = op.addr;
+    for next in &block.ops[oi + 1..] {
         meter.spend_ops(1)?;
+        if next.addr != at {
+            at = next.addr;
+            insns += 1;
+            if insns > OVERWRITE_WINDOW {
+                return Ok(false);
+            }
+        }
         match next.code {
             OpCode::Load | OpCode::Store => {
                 let Some((a, b)) = memory_range(ssa, frame, next) else { return Ok(false) };

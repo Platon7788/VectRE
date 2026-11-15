@@ -1,6 +1,14 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (saved slots are no call arguments, 2026-11-15) — overwrite window in instructions (2026-11-15):
+#   lua-x86-O2 bytes 1203362->1203008 (codearith, codebinexpval fall); lua-x86-Od bytes 1714737->1715542 (no recorded row
+#   changes: functions newly complete). Cause: the proof that a `push ecx` reservation is overwritten before any read
+#   looks ahead 32 machine instructions instead of 64 SSA operations (a push is six, a call adds a result per volatile
+#   register): saved registers and pushed arguments before the overwriting call no longer exhaust it, so the false
+#   `thiscall` of such functions is gone. lua-x86 census partial: O2 298 -> 297, Od 334 -> 330.
+#   oracle 2' / 2'' diverged 0; oracle 3 zero.
+#
 # Net change vs the previous record (x86 EDX:EAX call results, 2026-11-15) — saved slots are no call arguments (2026-11-15):
 #   lua-x64-O2 bytes 1451826->1451574; lua-x86-O2 bytes 1204719->1203362; lua-x86-Od copied 6780->6816, bytes
 #   1714866->1714737; 5 rows fall in bytes (funcnamefromcall, luaS_newlstr, luaT_objtypename, str_sub, simpleexp),
@@ -469,7 +477,7 @@ lua-x64-Od.exe	tmove	3	8	6904	BuilderLimit
 lua-x64-Od.exe	trymt	2	0	2071	BuilderLimit
 lua-x64-Od.exe	txtToken	3	0	2389	BuilderLimit
 lua-x64-Od.exe	utf8_decode	1	19	6277	BuilderLimit
-lua-x86-O2.exe	*	177	8562	1203362	
+lua-x86-O2.exe	*	177	8562	1203008	
 lua-x86-O2.exe	adjust_assign	1	84	2167	BuilderLimit
 lua-x86-O2.exe	arith	4	35	2678	BuilderLimit
 lua-x86-O2.exe	auxresume	1	0	2793	BuilderLimit
@@ -480,8 +488,8 @@ lua-x86-O2.exe	check_readonly	5	53	3325	BuilderLimit
 lua-x86-O2.exe	checkcontrol	2	47	4550	BuilderLimit
 lua-x86-O2.exe	checkformat	0	87	2753	
 lua-x86-O2.exe	close_func	1	9	3905	BuilderLimit
-lua-x86-O2.exe	codearith	1	0	1773	BuilderLimit
-lua-x86-O2.exe	codebinexpval	0	89	1168	
+lua-x86-O2.exe	codearith	1	0	1619	BuilderLimit
+lua-x86-O2.exe	codebinexpval	0	89	1130	
 lua-x86-O2.exe	constructor	4	58	6500	BuilderLimit
 lua-x86-O2.exe	exp2reg	1	15	3105	BuilderLimit
 lua-x86-O2.exe	f_parser	0	144	2943	
@@ -547,7 +555,7 @@ lua-x86-O2.exe	utf8_decode	2	51	3246	BuilderLimit
 lua-x86-O2.exe	utflen	0	114	8346	
 lua-x86-O2.exe	warnfoff	2	47	4548	BuilderLimit
 lua-x86-O2.exe	warnfon	4	35	6169	BuilderLimit
-lua-x86-Od.exe	*	112	6816	1714737	
+lua-x86-Od.exe	*	112	6816	1715542	
 lua-x86-Od.exe	add_value	1	24	2622	BuilderLimit
 lua-x86-Od.exe	adjust_assign	1	25	2401	BuilderLimit
 lua-x86-Od.exe	auxresume	1	12	2379	BuilderLimit
