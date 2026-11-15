@@ -166,13 +166,16 @@ plain!(StackPurge, 3, "stack_purge", "purge", 6, Now, false, vect_analysis::Stac
 // x87: Local 24, Calls 18, Sig 24 — `ST0` — вещественный возврат x86 и
 // волатильный слот вызова; вызывающий, кладущий `ST0` вызова в память и не
 // читающий `eax`, — свидетель `double`.
-plain!(Local, 5, "local_facts", "local", 24, Now, false, LocalFacts);
+// wide-params: Local 25, Sig 26 — стековый параметр шире слова (x86
+// `double`) накрывает следующее слово: оно не параметр, индексы без
+// пропусков (после него индекс отстаёт от позиции слова).
+plain!(Local, 5, "local_facts", "local", 25, Now, false, LocalFacts);
 // saved-not-args: Calls 17, Sig 20 — слот `Saved` (входное значение
 // сохраняемого регистра) не исходящий аргумент точки вызова, даже если его
 // не сняли (функция кончается невозвратным вызовом).
 // x87-x86: Calls 19, Sig 25 — `ST0` портит вызов только на x86.
 plain!(Calls, 6, "call_facts", "calls", 19, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 25, Later, false, Partial<Signature>);
+plain!(Sig, 7, "signature", "sig", 26, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -331,7 +334,8 @@ impl Product for Decompile {
     /// 46 — x86 хвостовой переход в импорт без объявления (переходник
     /// `jmp [strstr]`) передаёт свои стековые параметры: `return strstr(a0,
     /// a1);`; стековый параметр цели читается в слоте кадра у перехода.
-    const VERSION: u32 = 46;
+    /// 47 — стековый параметр шире слова накрывает следующее слово.
+    const VERSION: u32 = 47;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

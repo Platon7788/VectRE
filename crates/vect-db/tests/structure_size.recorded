@@ -1,6 +1,14 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (stack arguments of tail calls, 2026-11-15) — x86 stack parameters wider than a word (2026-11-15):
+#   lua-x86-O2 goto 194->195, copied 8912->8969, bytes 1295854->1316648 (isSCnumber enters: goto 1, copied 15);
+#   lua-x86-Od goto 130->131, copied 7369->7510, bytes 1921794->1958991 (luaK_float enters: goto 1); x64 rows unchanged.
+#   Growth is functions entering the comparison. Cause: a stack parameter covers `size` bytes (a `double` at [esp+8]
+#   covers [esp+12]), so the word it covers is no parameter of its own — luaL_checkversion_ and luaV_flttointns had a
+#   phantom eight-byte parameter no caller could place; out-parameters and High params follow by stack offset.
+#   lua-x86 census partial: O2 227 -> 219, Od 162 -> 151. oracle 2' / 2'' diverged 0; oracle 3 zero.
+#
 # Net change vs the previous record (x87 double moves and ST0 returns, 2026-11-15) — stack arguments of tail calls (2026-11-15):
 #   lua-x64-O2 copied 7908->7912, bytes 1449980->1450216 (codearith copied 14->15: `return sub_140006D70(a0, v109,
 #   a2, a3, a4, a5);` — the fifth and sixth arguments are the stack slots at the jump, a transfer before); x86 rows
@@ -521,7 +529,7 @@ lua-x64-Od.exe	tmove	3	8	6904	BuilderLimit
 lua-x64-Od.exe	trymt	2	0	2071	BuilderLimit
 lua-x64-Od.exe	txtToken	3	0	2389	BuilderLimit
 lua-x64-Od.exe	utf8_decode	1	19	6277	BuilderLimit
-lua-x86-O2.exe	*	194	8912	1295854	
+lua-x86-O2.exe	*	195	8969	1316648	
 lua-x86-O2.exe	addliteral	3	71	24149	BuilderLimit
 lua-x86-O2.exe	adjust_assign	1	84	2167	BuilderLimit
 lua-x86-O2.exe	arith	4	35	2678	BuilderLimit
@@ -548,6 +556,7 @@ lua-x86-O2.exe	getfield	0	92	3263
 lua-x86-O2.exe	gmatch	1	3	3570	BuilderLimit
 lua-x86-O2.exe	inclinenumber	2	62	2682	BuilderLimit
 lua-x86-O2.exe	io_popen	5	0	1886	BuilderLimit
+lua-x86-O2.exe	isSCnumber	1	15	2045	BuilderLimit
 lua-x86-O2.exe	jumponcond	2	29	3814	BuilderLimit
 lua-x86-O2.exe	l_str2int	7	55	11308	BuilderLimit
 lua-x86-O2.exe	loadProtos	3	11	6245	BuilderLimit
@@ -607,7 +616,7 @@ lua-x86-O2.exe	utf8_decode	2	51	3246	BuilderLimit
 lua-x86-O2.exe	utflen	0	114	8193	
 lua-x86-O2.exe	warnfoff	2	49	4548	BuilderLimit
 lua-x86-O2.exe	warnfon	4	35	6169	BuilderLimit
-lua-x86-Od.exe	*	130	7369	1921794	
+lua-x86-Od.exe	*	131	7510	1958991	
 lua-x86-Od.exe	add_value	1	25	2705	BuilderLimit
 lua-x86-Od.exe	adjust_assign	1	26	2395	BuilderLimit
 lua-x86-Od.exe	auxresume	1	12	2379	BuilderLimit
@@ -641,6 +650,7 @@ lua-x86-Od.exe	luaB_select	0	158	8836
 lua-x86-Od.exe	luaB_setmetatable	1	0	850	BuilderLimit
 lua-x86-Od.exe	luaG_traceexec	2	22	8311	BuilderLimit
 lua-x86-Od.exe	luaH_getn	4	23	8585	BuilderLimit
+lua-x86-Od.exe	luaK_float	1	0	1397	BuilderLimit
 lua-x86-Od.exe	luaK_goiffalse	0	73	2121	
 lua-x86-Od.exe	luaK_nil	4	0	4260	BuilderLimit
 lua-x86-Od.exe	luaK_posfix	2	12	7783	BuilderLimit

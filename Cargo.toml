@@ -103,7 +103,6 @@ vect-deobf    = { path = "crates/vect-deobf" }
 vect-symbols  = { path = "crates/vect-symbols" }
 vect-types    = { path = "crates/vect-types" }
 vect-project  = { path = "crates/vect-project" }
-vect-ui       = { path = "crates/vect-ui" }
 # MG-3: GUI-хост MCP в vect-ui (сервер тот же, что `vectre-mcp`).
 vect-mcp      = { path = "crates/vect-mcp" }
 vect-theme    = { path = "crates/vect-theme" }
@@ -118,7 +117,7 @@ vect-perf     = { path = "crates/vect-perf", default-features = false }
 # egui-icons остаются хвостом за нашими Noto (vect-theme).
 egui       = { version = "=0.37.0", features = ["default_fonts"] }
 egui-wgpu  = "=0.37.0"
-wgpu       = "=30.0.1"
+wgpu       = "=30.0.2"
 pollster   = "1.0.1"
 # Win32: окно сообщения, MG-7 (замок, канал), запись без замены; фичи — по
 # крейтам.

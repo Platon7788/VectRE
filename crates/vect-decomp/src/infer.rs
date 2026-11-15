@@ -308,9 +308,19 @@ pub(crate) fn param_hints(high: &HighFunc) -> ParamAliases {
         })
         .filter(|&s| s == 4 || s == 8)
         .unwrap_or(8);
+    // A frame offset names the parameter whose stack location it is (x86:
+    // after a `double` the index runs behind the word); otherwise a Win64
+    // home slot, by position.
+    let param_at = |offset: i64| {
+        high.params
+            .iter()
+            .find(|(_, loc)| matches!(loc, crate::signature::ParamLoc::Stack { offset: o } if *o == offset))
+            .map(|&(index, _)| index)
+            .or_else(|| (ptr == 8).then(|| home_index(offset, ptr)).flatten())
+    };
     for v in &high.vars {
         let VarOrigin::Frame { offset } = v.origin else { continue };
-        let Some(idx) = home_index(offset, ptr) else { continue };
+        let Some(idx) = param_at(offset) else { continue };
         if !params.contains(&idx) {
             continue;
         }
@@ -318,7 +328,7 @@ pub(crate) fn param_hints(high: &HighFunc) -> ParamAliases {
         by_frame.entry(offset).or_insert(idx);
     }
     let mut seed_frame = |offset: i64| {
-        let Some(idx) = home_index(offset, ptr) else { return };
+        let Some(idx) = param_at(offset) else { return };
         if params.contains(&idx) {
             by_frame.entry(offset).or_insert(idx);
         }

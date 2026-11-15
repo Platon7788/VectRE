@@ -335,15 +335,32 @@ fn arg_positions(a: &PdbArg, bits: u32) -> usize {
     (size.max(1) as usize).div_ceil(ptr as usize)
 }
 
-/// Сколько позиций занимает наш список параметров: наибольшее «индекс плюс
+/// Позиция (слово) каждого нашего параметра: сумма ширин в словах тех, что
+/// перед ним. Параметры нумеруются без пропусков, а стековый `double` x86
+/// занимает два слова — после него индекс отстаёт от позиции.
+fn word_positions(s: &Signature, bits: u32) -> Vec<usize> {
+    let ptr = (bits / 8) as usize;
+    let mut at = 0usize;
+    s.params
+        .iter()
+        .map(|p| {
+            let here = at;
+            at += usize::from(p.size).max(1).div_ceil(ptr);
+            here
+        })
+        .collect()
+}
+
+/// Сколько позиций занимает наш список параметров: наибольшее «позиция плюс
 /// ширина в позициях». Стековый `double` x86 стоит на позиции `i` и
 /// занимает `i` и `i + 1` — ровно так же, как его считает правда.
 fn our_positions(s: &Signature, bits: u32, only_confirmed: bool) -> usize {
     let ptr = (bits / 8) as usize;
     s.params
         .iter()
-        .filter(|p| !only_confirmed || p.confidence == Confidence::Confirmed)
-        .map(|p| p.index + usize::from(p.size).max(1).div_ceil(ptr))
+        .zip(word_positions(s, bits))
+        .filter(|(p, _)| !only_confirmed || p.confidence == Confidence::Confirmed)
+        .map(|(p, at)| at + usize::from(p.size).max(1).div_ceil(ptr))
         .max()
         .unwrap_or(0)
 }
@@ -461,10 +478,13 @@ fn signatures_match_the_pdb_on_every_corpus_binary() {
             // Род каждой позиции правды — по нашему параметру, стоящему на
             // ней; широкий аргумент x86 занимает две, класс сверяем по первой.
             let mut at = 0usize;
+            let words = word_positions(s, bits);
             let kinds = ours == positions
                 && p.args.iter().all(|a| {
-                    let ok =
-                        s.params.get(at).is_some_and(|q| same_class(class_of(q.kind), a.class));
+                    let ok = words
+                        .iter()
+                        .position(|&w| w == at)
+                        .is_some_and(|i| same_class(class_of(s.params[i].kind), a.class));
                     at += arg_positions(a, bits);
                     ok
                 });

@@ -506,7 +506,7 @@ fn fill(
     let entry_slot = entry_slots(ssa);
     let va = varargs::va_floor(ssa, frame, abi, &calls, &entries);
     let callee_at: FxHashMap<u64, &Signature> = callees.iter().copied().collect();
-    let out_args = |op: &SsaOp| out_args_of(abi, callee_at.get(&op.addr).copied());
+    let out_args = |op: &SsaOp| out_args_of(callee_at.get(&op.addr).copied());
     let used = entry_uses(ssa, frame, abi, &entry_slot, va, &out_args, meter)?;
     // Хвостовой переход отдаёт регистры цели, как вызов.
     let mut call_ops = call_ops(ssa);
@@ -565,19 +565,33 @@ fn fill(
             ),
         });
     }
-    signature.params = (0..count)
-        .map(|index| {
-            let (kind, confidence) = evidence.at(index);
-            let loc = param_loc(abi, convention, index, kind);
-            let size = match loc {
-                ParamLoc::Stack { offset } => slot_at(frame, offset)
-                    .and_then(|s| u16::try_from(s.size).ok())
-                    .unwrap_or(abi.ptr),
-                ParamLoc::Reg(_) => abi.ptr,
-            };
-            Param { index, loc, kind, size, confidence }
-        })
-        .collect();
+    // Evidence is keyed by position (a register, then a stack word); a
+    // parameter wider than a word (x86 `double` at `[esp+8]`) covers the
+    // next words, which are no parameters of their own — params stay
+    // numbered without gaps, so after such a one the index runs behind the
+    // word position.
+    let mut position_of: Vec<usize> = Vec::new();
+    let mut covered_to: Option<i64> = None;
+    signature.params = Vec::new();
+    for position in 0..count {
+        let (kind, confidence) = evidence.at(position);
+        let loc = param_loc(abi, convention, position, kind);
+        let size = match loc {
+            ParamLoc::Stack { offset } => {
+                slot_at(frame, offset).and_then(|s| u16::try_from(s.size).ok()).unwrap_or(abi.ptr)
+            }
+            ParamLoc::Reg(_) => abi.ptr,
+        };
+        if let ParamLoc::Stack { offset } = loc {
+            if covered_to.is_some_and(|end| offset < end) {
+                continue;
+            }
+            covered_to = offset.checked_add(i64::from(size));
+        }
+        let index = signature.params.len();
+        signature.params.push(Param { index, loc, kind, size, confidence });
+        position_of.push(position);
+    }
 
     // 4. Выход: `Return`, а при их отсутствии — хвосты (выход предположен).
     let exits = exits(ssa, frame, meter)?;
@@ -595,7 +609,16 @@ fn fill(
     // stay, the diagnostic says the answer is incomplete.
     let count = signature.params.len();
     match out_params::out_params(ssa, frame, abi, convention, meter) {
-        Ok(out) => signature.out_params = out.into_iter().filter(|o| o.index < count).collect(),
+        // `out_params` names a position; the parameter there keeps its index.
+        Ok(out) => {
+            signature.out_params = out
+                .into_iter()
+                .filter_map(|o| {
+                    let index = position_of.iter().position(|&p| p == o.index)?;
+                    (index < count).then_some(OutParam { index, size: o.size })
+                })
+                .collect()
+        }
         Err(e) => diagnostics.push(Diagnostic {
             kind: DiagnosticKind::BudgetExhausted,
             addr: ssa.entry_addr,
@@ -794,11 +817,14 @@ struct Exits {
 /// The stack bytes a call to `callee` writes through its pointer arguments
 /// ([`crate::frame_dead::OutArgs`]): each out-parameter of the callee's
 /// signature that lies on the stack, at the entry offset the callee sees.
-pub(crate) fn out_args_of(abi: &Abi, callee: Option<&Signature>) -> Vec<(i64, u16)> {
+pub(crate) fn out_args_of(callee: Option<&Signature>) -> Vec<(i64, u16)> {
     let Some(sig) = callee else { return Vec::new() };
     sig.out_params
         .iter()
-        .filter_map(|o| Some((abi.stack_arg_offset(sig.convention, o.index)?, o.size)))
+        .filter_map(|o| match sig.params.get(o.index)?.loc {
+            ParamLoc::Stack { offset } => Some((offset, o.size)),
+            ParamLoc::Reg(_) => None,
+        })
         .collect()
 }
 
