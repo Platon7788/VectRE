@@ -157,6 +157,34 @@ fn win64_call_site_sees_its_sp_and_a_fifth_stack_argument() {
 }
 
 /// x86 cdecl-вызов: `push 2; push 1; call rel; add esp, 8; ret` — два стековых аргумента и cleanup 8.
+/// `push esi; push edi` saved above the arguments of a call and never
+/// popped (the function never returns, as after `lua_error`): the saved
+/// slots are written once and never read, but they hold callee-saved entry
+/// values — no arguments of the call.
+#[test]
+fn x86_saved_registers_never_popped_are_no_outgoing_arguments() {
+    let ssa = build(32, |a| {
+        let mut callee = a.create_label();
+        a.push(esi)?;
+        a.push(edi)?;
+        a.push(2)?;
+        a.push(1)?;
+        a.call(callee)?;
+        a.add(esp, 8)?;
+        let mut stop = a.create_label();
+        a.set_label(&mut stop)?;
+        a.jmp(stop)?;
+        a.set_label(&mut callee)?;
+        a.ret()
+    });
+    let f = analyze_frame(&ssa, &Abi::for_bits(32), budget()).value;
+    let kinds = slot_kinds(&f);
+    assert!(kinds.iter().any(|k| matches!(k.2, SlotKind::Saved { .. })), "{kinds:?}");
+    let c = &f.calls[0];
+    assert_eq!(c.sp, Some(-16));
+    assert_eq!(c.stack_args, vec![StackArg { index: 0, size: 4 }, StackArg { index: 1, size: 4 }]);
+}
+
 #[test]
 fn x86_pushes_are_outgoing_arguments_and_add_esp_is_the_cleanup() {
     let ssa = build(32, |a| {

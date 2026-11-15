@@ -347,6 +347,12 @@ pub(crate) fn frame_escapes(ssa: &SsaFunc, abi: &Abi, rel: &[Rel]) -> Vec<Rel> {
 ///    вверх, а не аргументы 6 и 7 (`lua-x64-O2`: локальный `TValue`, и у
 ///    цели выходили лишние параметры с «дырой»). Утечка с потерянным
 ///    смещением (`Lost`) закрывает окно целиком.
+///
+/// Слот `Saved` — не аргумент: каждая запись в него — входное значение
+/// сохраняемого регистра, мусор вызывающего. Функция, кончающаяся
+/// невозвратным вызовом (`lua_error`), не снимает `push esi`/`push edi`, и
+/// слоты сохранения над аргументами выглядели исходящими (`luaB_error`
+/// давал `luaL_optinteger` шесть параметров вместо четырёх).
 pub(super) fn stack_args(
     slots: &[Slot],
     owners: &[Vec<usize>],
@@ -369,7 +375,7 @@ pub(super) fn stack_args(
         .iter()
         .zip(owners)
         .filter(|(s, o)| {
-            s.kind != SlotKind::ReturnAddress
+            !matches!(s.kind, SlotKind::ReturnAddress | SlotKind::Saved { .. })
                 && s.writes > 0
                 && s.reads == 0
                 && area.contains(&s.offset)

@@ -155,8 +155,11 @@ plain!(StackPurge, 3, "stack_purge", "purge", 5, Now, false, vect_analysis::Stac
 // указатель пишут до каждого возврата); `push ecx`-резерв, который вызываемый
 // заполняет через адрес раньше любого чтения, — не вход.
 plain!(Local, 5, "local_facts", "local", 20, Now, false, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 16, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 19, Later, false, Partial<Signature>);
+// saved-not-args: Calls 17, Sig 20 — слот `Saved` (входное значение
+// сохраняемого регистра) не исходящий аргумент точки вызова, даже если его
+// не сняли (функция кончается невозвратным вызовом).
+plain!(Calls, 6, "call_facts", "calls", 17, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 20, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -300,8 +303,9 @@ impl Product for Decompile {
     /// входное значение машины); байты, которые вызываемый пишет через
     /// аргумент, определены за вызовом (`/* written by callee: N bytes */`).
     /// 37 — x86 вызов, возвращающий 8-байтное целое в EDX:EAX: одна
-    /// 8-байтная переменная результата, `eax`/`edx` — её половины.
-    const VERSION: u32 = 37;
+    /// 8-байтная переменная результата, `eax`/`edx` — её половины. 38 —
+    /// неснятый слот сохранения над аргументами — не аргумент вызова.
+    const VERSION: u32 = 38;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;
