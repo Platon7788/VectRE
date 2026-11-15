@@ -169,3 +169,31 @@ fn the_low_lane_of_a_zeroed_vector_register_is_zero() {
     assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
     assert!(!c.text.contains("__vect_unknown"), "{}", c.text);
 }
+
+/// x86 `lua_tointegerx`: `xorps xmm0, xmm0; movlpd [ecx], xmm0` where the
+/// zeroed `xmm0` also reaches a join (a call on one branch clobbers it):
+/// the variable keeps its one constant definition, and its low lane is zero.
+#[test]
+fn the_low_lane_of_a_zeroed_vector_variable_is_zero_on_x86() {
+    let ssa = common::build(32, |a| {
+        let mut skip = a.create_label();
+        a.mov(ecx, dword_ptr(esp + 4))?;
+        a.xorps(xmm0, xmm0)?;
+        a.movlpd(qword_ptr(ecx), xmm0)?;
+        a.test(ecx, ecx)?;
+        a.je(skip)?;
+        a.call(0x50_0000u64)?;
+        a.set_label(&mut skip)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let sig = infer_signature(&ssa, &frame, &abi, &[], &[], budget()).value;
+    let mut high = build_high(&ssa, &frame, &abi, &sig, &[], budget()).value;
+    simplify(&mut high, &mut Meter::new(budget())).unwrap();
+    let st = build_structure(&high, Some(&ssa), None, budget()).value;
+    let c = emit_c(&high, &st, &sig, ssa.entry_addr, 32, None);
+    assert!(!c.text.contains("__vect_unknown"), "{}", c.text);
+    assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
+}

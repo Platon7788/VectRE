@@ -388,12 +388,23 @@ fn low_lane_arguments(high: &mut HighFunc) {
 /// `SubPiece(c, k)` of a constant wider than eight bytes (`xorps xmm0, xmm0`
 /// is a 16-byte zero): the constant arena holds the value as a `u64`, so the
 /// bytes above the eighth are zero and the slice is that constant's bytes.
+///
+/// `c` may also be a variable whose only definition is one assignment of
+/// such a constant (not a φ, not a call's result): x86 `xorps xmm0, xmm0;
+/// movlpd [esp+4], xmm0` keeps `xmm0` a variable when it also reaches a
+/// join, and its low lane is still the constant everywhere.
 fn fold_constant_slices(high: &mut HighFunc) {
+    let constant = constant_vars(high);
     for i in 0..high.exprs.len() {
         let ExprKind::Op { code: OpCode::SubPiece, args, size } = &high.exprs[i] else { continue };
         let (&[c, k], size) = (&args[..], *size) else { continue };
-        let (ExprKind::Const { value, size: wide }, ExprKind::Const { value: off, .. }) =
-            (high.exprs[c.index()].clone(), high.exprs[k.index()].clone())
+        let wide_value = match high.exprs[c.index()] {
+            ExprKind::Const { value, size } => Some((value, size)),
+            ExprKind::Var(v) => constant.get(v.index()).copied().flatten(),
+            _ => None,
+        };
+        let (Some((value, wide)), ExprKind::Const { value: off, .. }) =
+            (wide_value, high.exprs[k.index()].clone())
         else {
             continue;
         };
@@ -404,4 +415,35 @@ fn fold_constant_slices(high: &mut HighFunc) {
         let mask = if size >= 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
         high.exprs[i] = ExprKind::Const { value: shifted & mask, size };
     }
+}
+
+/// For each variable defined exactly once, by an assignment of a constant
+/// wider than eight bytes, and in no other way: that constant.
+fn constant_vars(high: &HighFunc) -> Vec<Option<(u64, u16)>> {
+    let mut defs = vec![0u32; high.vars.len()];
+    let mut value = vec![None; high.vars.len()];
+    for s in high.blocks.iter().flat_map(|b| &b.stmts) {
+        match s {
+            Stmt::Assign { dst, src, .. } => {
+                let Some(n) = defs.get_mut(dst.index()) else { continue };
+                *n += 1;
+                if let ExprKind::Const { value: c, size } = high.exprs[src.index()]
+                    && size > 8
+                {
+                    value[dst.index()] = Some((c, size));
+                }
+            }
+            Stmt::Call { ret: Some(r), .. } => {
+                if let Some(n) = defs.get_mut(r.index()) {
+                    *n += 2;
+                }
+            }
+            _ => {}
+        }
+    }
+    value
+        .into_iter()
+        .enumerate()
+        .map(|(v, c)| c.filter(|_| defs[v] == 1 && !high.phi.get(v).copied().unwrap_or(false)))
+        .collect()
 }
