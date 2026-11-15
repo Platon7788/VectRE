@@ -193,6 +193,7 @@ mod sites;
 mod summary;
 mod summary_passes;
 mod varargs;
+mod x87;
 
 pub use compose::{Callee, Summary, compose};
 use entry_uses::{entry_slots, entry_uses, reads_above_the_register, slot_at, slot_of};
@@ -404,6 +405,9 @@ pub(crate) struct SiteCtx {
     /// Значение, загруженное из константной ячейки, → её адрес — при первом
     /// вопросе ([`Self::callee_key`]: `call [slot]` импорта).
     slot_loads: std::cell::OnceCell<ImageHashMap<ValueId, u64>>,
+    /// x86: читает ли значение настоящая операция сквозь `Copy` и φ — при
+    /// первом вопросе ([`x87::demanded`]: `ST0` после вызова).
+    demanded: std::cell::OnceCell<Vec<bool>>,
 }
 
 impl SiteCtx {
@@ -420,6 +424,7 @@ impl SiteCtx {
             exit_hi: std::cell::OnceCell::new(),
             hi_read: std::cell::OnceCell::new(),
             slot_loads: std::cell::OnceCell::new(),
+            demanded: std::cell::OnceCell::new(),
         }
     }
 }

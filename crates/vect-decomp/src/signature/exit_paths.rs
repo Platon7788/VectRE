@@ -110,6 +110,11 @@ pub(super) fn infer_return(
             if is_entry_of(ssa, v, ret_float) {
                 continue;
             }
+            // x86 `ST0`: a stack value an x87 pop moved there, or a callee's
+            // result passed through, is no result of this function.
+            if abi.bits == 32 && super::x87::moved_only(ssa, defs, v) {
+                continue;
+            }
             let width = width_of(ssa, defs, v, 8);
             float = Some(float.map_or(width, |w| w.max(width)));
         }
@@ -136,7 +141,13 @@ pub(super) fn infer_return(
 
     // Вызывающий, который читает результат, сильнее собственных признаков:
     // он видел, что значение кому-то нужно.
-    let from_callers = if hi_read || callers.iter().any(|c| c.ret_used == Some(ValueKind::Int)) {
+    // x86: a caller's `Float` is strict — it stores the callee's `ST0` and
+    // never reads `eax` for its value ([`super::sites`]); another caller's
+    // `Int` may be only a rebuilt `eax` slot, so `Float` wins.
+    let x87_float = abi.bits == 32 && callers.iter().any(|c| c.ret_used == Some(ValueKind::Float));
+    let from_callers = if x87_float {
+        Some(ValueKind::Float)
+    } else if hi_read || callers.iter().any(|c| c.ret_used == Some(ValueKind::Int)) {
         Some(ValueKind::Int)
     } else if callers.iter().any(|c| c.ret_used == Some(ValueKind::Float)) {
         Some(ValueKind::Float)

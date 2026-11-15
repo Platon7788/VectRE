@@ -206,6 +206,7 @@ fn the_call_model_names_the_same_slots_as_this_register_file() {
     let flags: Vec<Varnode> = win64.iter().filter(|s| s.size == 1).copied().collect();
     assert_eq!(flags, [CF, PF, AF, ZF, SF, OF]);
     assert!(!flags.contains(&DF), "DF по ABI через вызов не меняется");
+    assert!(!win64.contains(&regfile::st(0)), "Win64 x87 не использует");
     assert_eq!(win64.len(), 7 + 6 + 6);
 
     let x86 = volatile_slots(32);
@@ -215,7 +216,8 @@ fn the_call_model_names_the_same_slots_as_this_register_file() {
     }
     let xmm: Vec<Varnode> = x86.iter().filter(|s| s.size == 16).copied().collect();
     assert_eq!(xmm, (0..8).map(regfile::xmm).collect::<Vec<_>>());
-    assert_eq!(x86.len(), 3 + 8 + 6);
+    assert_eq!(x86.last(), Some(&regfile::st(0)), "ST0 — возврат x87, последним");
+    assert_eq!(x86.len(), 3 + 8 + 6 + 1);
 
     assert_eq!(stack_pointer(64), regfile::varnode_of(R::RSP).unwrap());
     assert_eq!(stack_pointer(32), regfile::varnode_of(R::ESP).unwrap());

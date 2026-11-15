@@ -4,7 +4,8 @@ use vect_ir::{RegisterLayout, Varnode};
 /// Размер регистрового файла в байтах.
 ///
 /// Шестнадцать общих регистров по восемь байт, затем флаги, затем `RIP`,
-/// затем базы `fs` и `gs`; с 256 — шестнадцать xmm по шестнадцать байт.
+/// затем базы `fs` и `gs`, затем восемь позиций стека x87 (160..224); с 256
+/// — шестнадцать xmm по шестнадцать байт.
 /// Ниже 256 ничего не сдвигалось с A2: xmm и базы сегментов легли в зазор,
 /// который для них и оставляли, и всё написанное про смещения общих
 /// регистров и флагов осталось верным.
@@ -27,6 +28,17 @@ pub const XMM_BASE: u64 = 256;
 /// он заполняет и сравнивает все шестнадцать, не зная имён iced.
 pub fn xmm(n: u8) -> Varnode {
     Varnode::reg(XMM_BASE + u64::from(n) * 16, 16)
+}
+
+/// Начало стека x87: логическая позиция `ST(k)` лежит по `X87_BASE + k * 8`.
+///
+/// Восемь байт на позицию — double, который она держит (модель — в
+/// `x87.rs`): зазор от баз сегментов до xmm, 160..224.
+pub const X87_BASE: u64 = 160;
+
+/// Варнод логической позиции `ST(k)` стека x87.
+pub fn st(k: u8) -> Varnode {
+    Varnode::reg(X87_BASE + u64::from(k) * 8, 8)
 }
 
 /// Смещение, с которого начинаются флаги.
@@ -118,6 +130,10 @@ pub fn varnode_of(reg: R) -> Option<Varnode> {
             let n = r as u32 - R::XMM0 as u32;
             u8::try_from(n).ok().filter(|n| *n < 16).map(xmm)
         }
+        // iced нумерует `ST0..ST7` подряд, как xmm.
+        r if (R::ST0 as u32..=R::ST7 as u32).contains(&(r as u32)) => {
+            u8::try_from(r as u32 - R::ST0 as u32).ok().map(st)
+        }
         _ => None,
     }
 }
@@ -172,7 +188,7 @@ pub fn is_general_purpose(reg: R) -> bool {
 
 /// Разбиение регистрового файла на слоты для SSA: шестнадцать общих по 8,
 /// семь флагов по 1 (каждый — свой слот и помечен флагом), `RIP`, базы
-/// сегментов по 8, шестнадцать xmm по 16. Всё, что `varnode_of` умеет
+/// сегментов по 8, восемь позиций стека x87 по 8, шестнадцать xmm по 16. Всё, что `varnode_of` умеет
 /// назвать, лежит целиком в одном из них — тест `regfile_test.rs` это
 /// проверяет по всем регистрам iced.
 pub fn layout() -> RegisterLayout {
@@ -180,6 +196,7 @@ pub fn layout() -> RegisterLayout {
     let flags = [CF, PF, AF, ZF, SF, OF, DF];
     slots.extend(flags);
     slots.extend([RIP, FS_BASE, GS_BASE]);
+    slots.extend((0..8).map(st));
     slots.extend((0..16).map(xmm));
     RegisterLayout::new(slots, flags.to_vec())
 }

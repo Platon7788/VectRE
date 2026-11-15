@@ -15,6 +15,7 @@ pub mod scalar_fp;
 mod shift;
 mod sse;
 mod string;
+mod x87;
 mod zero_count;
 
 use iced_x86::{Instruction, Mnemonic};
@@ -90,7 +91,10 @@ use alu::alu_result_flags;
 ///   формы, в отличие от обратной (`mov r/m, sreg`, `INTRINSIC`), нет. У
 ///   дальней формы отказывает `transfer_target` — ширина цели не
 ///   указательная. Ноль вхождений на пяти образах.
-/// - x87, MMX, AVX/ymm: таких регистров в файле нет; формы `pxor`/`movd`/
+/// - x87 кроме пересылок double, `fldz`/`fld1`, `fxch`, `fchs`/`fabs` и
+///   арифметики-интринсиков (модуль `x87`): `fild`/`fistp`, `fcom`,
+///   `fnstsw`, 80-битные `fld`/`fstp` — отказ по имени или операнду.
+/// - MMX, AVX/ymm: таких регистров в файле нет; формы `pxor`/`movd`/
 ///   `movq` с `mm` отказывают на операнде. Ноль вхождений.
 /// - `loop`/`jcxz` с 16-битным счётчиком (префикс `67` в 32-битном режиме):
 ///   `counter_of` знает только 32- и 64-битный счётчик, остальное — отказ.
@@ -369,6 +373,7 @@ impl Lifter for X86Lifter {
             | Mnemonic::Por => self.lift_sse(insn, out),
             // После всех честных веток и до отказа: что инструкция не
             // поднимается, ещё не значит, что её можно не назвать.
+            m if x87::is_x87(m) => self.lift_x87(insn, out),
             m if intrinsic::is_hint(m) => Ok(()),
             m if intrinsic::is_intrinsic(m) => self.lift_intrinsic(insn, out),
             m => Err(LiftError::Unsupported(format!("{m:?}"))),

@@ -108,8 +108,17 @@ const STATES: usize = 8;
 /// `/Od` `_alloca` кадр держит `ebp`/`rbp`, и потерь нет; под `/O2`
 /// `dynamic` и `two_pages` векторизованы в AVX-512 — Low отказан (пробел
 /// лифтера), в ворота они не входят.
+///
+/// x87 (2026-11-15): лифтер поднимает пересылки double x87 и впервые пустил
+/// в ворота функции, которые отказывал на `fld`/`fstp`. Их дисбаланс —
+/// прежние причины «смещение потеряно»: выравнивание стека `and esp, -64`
+/// (`float-x86-O2` main, `math_sqrt`, `luaO_pushvfstring`, `str_format`,
+/// `pmain`) и указатель, шагающий по локальному буферу; `check_frame` — 0
+/// расхождений: `float-x86-O2` 0 → 1, `lua-x86-O2` 19 → 23. Модель
+/// выровненного кадра вернёт их вниз.
 const UNBALANCED_CEILING: &[(&str, usize)] = &[
     ("arrays-x64-O2.exe", 2),
+    ("float-x86-O2.exe", 1),
     ("fptr-x64-O1.exe", 2),
     ("fptr-x64-O2.exe", 2),
     ("frames-x64-O1.exe", 2),
@@ -119,7 +128,7 @@ const UNBALANCED_CEILING: &[(&str, usize)] = &[
     ("goto-x64-O2.exe", 1),
     ("lua-x64-O2.exe", 133),
     ("lua-x64-Od.exe", 1),
-    ("lua-x86-O2.exe", 19),
+    ("lua-x86-O2.exe", 23),
     ("lua-x86-Od.exe", 1),
     ("recursion-x64-O2.exe", 1),
 ];

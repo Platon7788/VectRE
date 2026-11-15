@@ -60,8 +60,9 @@ pub struct Abi {
     /// Старшая половина 64-битного целого возврата на x86 (`edx:eax`).
     /// На Win64 `rax` уже держит всё целое целиком — `None`.
     pub ret_hi: Option<Varnode>,
-    /// Регистр вещественного возврата. На x86 — `None`: возврат через
-    /// `st(0)` эта стадия не моделирует.
+    /// Регистр вещественного возврата: Win64 — `xmm0`; x86 — `ST0`, вершина
+    /// стека x87 ([`ST0`], восемь байт double — модель `vect-lift`
+    /// `x86::x87`).
     pub ret_float: Option<Varnode>,
     /// Домашняя область в байтах, которую вызывающий резервирует под
     /// регистровые аргументы Win64. 32 на Win64, 0 на x86.
@@ -94,6 +95,10 @@ pub const R12: Varnode = gp(12);
 pub const R13: Varnode = gp(13);
 pub const R14: Varnode = gp(14);
 pub const R15: Varnode = gp(15);
+
+/// `ST0`, the top of the x87 stack (`vect-lift` `regfile::st(0)`): eight
+/// bytes, the double the position holds.
+pub const ST0: Varnode = Varnode { space: Space::Register, offset: 160, size: 8 };
 
 /// Linear FS base supplied by the target environment, matching the x86 lifter.
 pub const FS_BASE: Varnode = Varnode { space: Space::Register, offset: 144, size: 8 };
@@ -188,7 +193,7 @@ impl Abi {
                 float_args: &[],
                 ret_int: RAX,
                 ret_hi: Some(RDX),
-                ret_float: None,
+                ret_float: Some(ST0),
                 shadow: 0,
                 nonvolatile: &X86_NONVOLATILE,
             },

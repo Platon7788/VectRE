@@ -273,7 +273,11 @@ fn confined(
 /// assembly, slices, copies and φ only move a value: their inputs are
 /// demanded when their output is. The epilogue's `pop ecx` that discards a
 /// reservation loads it into `ecx`, where nothing reads it.
-pub(super) fn used_loads(ssa: &SsaFunc, abi: &crate::Abi, meter: &mut Meter) -> Result<Vec<bool>, Exhausted> {
+pub(super) fn used_loads(
+    ssa: &SsaFunc,
+    abi: &crate::Abi,
+    meter: &mut Meter,
+) -> Result<Vec<bool>, Exhausted> {
     let n = ssa.values.len();
     let mut used = vec![false; n];
     let mut work = Vec::new();

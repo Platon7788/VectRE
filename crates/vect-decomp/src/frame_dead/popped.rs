@@ -68,6 +68,7 @@ pub(crate) fn never_observed(
             }
         }
     }
-    let read = super::out_calls::read_later(ssa, frame, bi, oi, (lo, hi), &|_, _| false, used, meter)?;
+    let read =
+        super::out_calls::read_later(ssa, frame, bi, oi, (lo, hi), &|_, _| false, used, meter)?;
     Ok(!read)
 }

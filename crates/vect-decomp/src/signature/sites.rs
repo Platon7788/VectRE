@@ -153,9 +153,27 @@ pub(crate) fn caller_site_in(
             })
         })
     };
-    let ret_used = if used(Some(abi.ret_int)) {
+    // x86 `double` in `ST0`: a real operation takes the call's `ST0` through
+    // the x87 stack moves ([`super::x87::demanded`]), and `eax` is not read
+    // for its value — a later write of `eax` rebuilds the slot as
+    // `Piece(SubPiece(old, 4), new)`, which keeps bytes and reads nothing
+    // ([`low_bytes_read`], as for `edx`). Otherwise the integer rules stand.
+    let x87_double = abi.bits == 32 && {
+        let demanded = ctx.demanded.get_or_init(|| super::x87::demanded(ssa));
+        let low = ctx.hi_read.get_or_init(|| low_bytes_read(ssa, abi.ptr));
+        let results = || calls.get(&at).into_iter().flatten();
+        results().any(|&v| {
+            abi.ret_float.is_some_and(|f| ssa.values[v.index()].location == Location::Slot(f))
+                && demanded[v.index()]
+        }) && !results().any(|&v| {
+            ssa.values[v.index()].location == Location::Slot(abi.ret_int) && low[v.index()]
+        })
+    };
+    let ret_used = if x87_double {
+        Some(ValueKind::Float)
+    } else if used(Some(abi.ret_int)) {
         Some(ValueKind::Int)
-    } else if used(abi.ret_float) {
+    } else if abi.bits == 64 && used(abi.ret_float) {
         Some(ValueKind::Float)
     } else {
         None
@@ -591,6 +609,46 @@ pub(super) fn low_bytes_read(ssa: &SsaFunc, ptr: u16) -> Vec<bool> {
             }
         }
     }
+    // Outputs of scratch `Piece`s: value -> the `Piece`s consuming it, with
+    // their outputs, so a rebuilt slot can be followed through a narrower
+    // assembly (`lahf` writes `ah`: `Piece(ah, SubPiece(eax, 0):1)` makes
+    // `ax`, and that goes into the slot's `Piece`).
+    let mut piece_outs: Vec<SmallVec<[ValueId; 1]>> = vec![SmallVec::new(); n];
+    for op in ssa.blocks.iter().flat_map(|b| &b.ops) {
+        if op.code == OpCode::Piece
+            && let Some(out) = op.output
+        {
+            for input in &op.inputs {
+                if let Operand::Value(id) = *input {
+                    piece_outs[id.index()].push(out);
+                }
+            }
+        }
+    }
+    // Whether every use of `v` is a `Piece` assembling the slot `slot`,
+    // directly or through scratch `Piece`s (at most a few levels deep).
+    let into_slot = |v: ValueId, slot: Location| -> bool {
+        let mut work = vec![(v, 0u8)];
+        while let Some((x, depth)) = work.pop() {
+            let uses = &consumers[x.index()];
+            if uses.is_empty() || depth > 3 {
+                return false;
+            }
+            for u in uses {
+                match u {
+                    Some((OpCode::Piece, loc)) if *loc == slot => {}
+                    Some((OpCode::Piece, Location::Scratch)) => {}
+                    _ => return false,
+                }
+            }
+            for &out in &piece_outs[x.index()] {
+                if ssa.values[out.index()].location == Location::Scratch {
+                    work.push((out, depth + 1));
+                }
+            }
+        }
+        true
+    };
     let preserves = |op: &SsaOp| -> bool {
         if op.code != OpCode::SubPiece {
             return false;
@@ -602,9 +660,7 @@ pub(super) fn low_bytes_read(ssa: &SsaFunc, ptr: u16) -> Vec<bool> {
         }
         let slot = ssa.values[src.index()].location;
         let Some(out) = op.output else { return false };
-        let uses = &consumers[out.index()];
-        !uses.is_empty()
-            && uses.iter().all(|u| matches!(u, Some((OpCode::Piece, loc)) if *loc == slot))
+        into_slot(out, slot)
     };
     let mut read = vec![false; n];
     let mut work: Vec<ValueId> = Vec::new();

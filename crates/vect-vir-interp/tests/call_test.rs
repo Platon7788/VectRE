@@ -134,7 +134,11 @@ fn two_runs_agree_and_the_address_matters() {
 #[test]
 fn the_volatile_lists_follow_the_abi() {
     let win64 = volatile_slots(64);
-    let gp: Vec<u64> = win64.iter().filter(|s| s.size == 8).map(|s| s.offset / 8).collect();
+    // `ST0` стека x87 (160, восемь байт): x86 — последним; Win64 — нет.
+    let st0 = Varnode::reg(160, 8);
+    assert!(!win64.contains(&st0));
+    let gp: Vec<u64> =
+        win64.iter().filter(|s| s.size == 8 && s.offset < 128).map(|s| s.offset / 8).collect();
     assert_eq!(gp, WIN64_VOLATILE_GP);
     let xmm: Vec<u8> =
         win64.iter().filter(|s| s.size == 16).map(|s| ((s.offset - 256) / 16) as u8).collect();
@@ -144,7 +148,9 @@ fn the_volatile_lists_follow_the_abi() {
     assert!(!win64.contains(&RBX) && !win64.contains(&RSP));
 
     let x86 = volatile_slots(32);
-    let gp: Vec<u64> = x86.iter().filter(|s| s.size == 8).map(|s| s.offset / 8).collect();
+    assert_eq!(x86.last(), Some(&st0));
+    let gp: Vec<u64> =
+        x86.iter().filter(|s| s.size == 8 && s.offset < 128).map(|s| s.offset / 8).collect();
     assert_eq!(gp, X86_VOLATILE_GP);
     let xmm: Vec<u8> =
         x86.iter().filter(|s| s.size == 16).map(|s| ((s.offset - 256) / 16) as u8).collect();

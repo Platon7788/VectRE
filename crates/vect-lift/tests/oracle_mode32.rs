@@ -719,3 +719,77 @@ fn loop_and_jecxz_agree_in_32_bit_mode() {
         .unwrap_or_else(|e| panic!("jecxz, ecx = {n}: {e:?}"));
     }
 }
+
+/// x87 moves of doubles (`fld m64` / `fst`/`fstp m64`, `fldz`, `fld1`,
+/// `fld st(i)`, `fstp st(i)`, `fxch`, `fchs`, `fabs`): exact in the lifter's
+/// eight-byte model, and visible in memory, which the oracle compares with
+/// remu64's 80-bit stack.
+#[test]
+fn x87_double_moves_agree_with_the_80_bit_stack() {
+    let mut o = Oracle::new(32);
+    o.check(|a| {
+        a.fld(qword_ptr(esp + 8))?;
+        a.fstp(qword_ptr(esp + 16))
+    })
+    .expect("fld m64; fstp m64");
+    let mut o = Oracle::new(32);
+    o.check(|a| {
+        a.fldz()?;
+        a.fst(qword_ptr(esp))?;
+        a.fld1()?;
+        a.fstp(qword_ptr(esp + 8))?;
+        a.fstp(qword_ptr(esp + 16))
+    })
+    .expect("fldz; fld1");
+    let mut o = Oracle::new(32);
+    o.check(|a| {
+        a.fld(qword_ptr(esp))?;
+        a.fld(qword_ptr(esp + 8))?;
+        a.fxch(st0, st1)?;
+        a.fstp(qword_ptr(esp + 16))?;
+        a.fstp(qword_ptr(esp + 24))
+    })
+    .expect("fxch");
+    let mut o = Oracle::new(32);
+    o.check(|a| {
+        a.fld(qword_ptr(esp))?;
+        a.fld(st0)?;
+        a.fld(qword_ptr(esp + 8))?;
+        a.fstp(st2)?;
+        a.fstp(qword_ptr(esp + 16))?;
+        a.fstp(qword_ptr(esp + 24))
+    })
+    .expect("fld st(i); fstp st(i)");
+    let mut o = Oracle::new(32);
+    o.check(|a| {
+        a.fld(qword_ptr(esp))?;
+        a.fchs()?;
+        a.fstp(qword_ptr(esp + 8))?;
+        a.fld(qword_ptr(esp))?;
+        a.fabs()?;
+        a.fstp(qword_ptr(esp + 16))
+    })
+    .expect("fchs; fabs");
+}
+
+/// `fld m64` quiets a signalling NaN; a quiet NaN, an infinity and a
+/// denormal pass through `fld`/`fstp` unchanged.
+#[test]
+fn x87_fld_quiets_a_signalling_nan_like_the_hardware() {
+    for (lo, hi) in [
+        (0x0000_0001u32, 0x7FF0_0000u32), // signalling NaN
+        (0x0000_0000, 0x7FF8_0000),       // quiet NaN
+        (0xDEAD_BEEF, 0xFFF4_0000),       // negative signalling NaN with payload
+        (0x0000_0000, 0x7FF0_0000),       // +infinity
+        (0x0000_0001, 0x0000_0000),       // smallest denormal
+    ] {
+        let mut o = Oracle::new(32);
+        o.check(|a| {
+            a.mov(dword_ptr(esp + 8), lo)?;
+            a.mov(dword_ptr(esp + 12), hi)?;
+            a.fld(qword_ptr(esp + 8))?;
+            a.fstp(qword_ptr(esp + 16))
+        })
+        .unwrap_or_else(|e| panic!("{hi:08x}{lo:08x}: {e:?}"));
+    }
+}

@@ -108,11 +108,14 @@ plain!(Functions, 0, "functions", "funcs", 3, Later, true, Vec<u64>);
 // purge-infer: 4 — `SelfTerminate` и `RpcRaiseException` (см. `CfgOf`).
 // guard-between: 5 — таблица переходов, между охраной которой и переходом
 // стоят `push` (см. `CfgOf`).
-plain!(NoReturn, 2, "noreturn_functions", "noret", 5, Later, true, Vec<u64>);
+// x87: 6 — лифтер поднимает пересылки double x87 (`fld`/`fstp m64`, ...):
+// функции, отказывавшие на них, получают CFG, сводки и невозврат.
+plain!(NoReturn, 2, "noreturn_functions", "noret", 6, Later, true, Vec<u64>);
 // Задача purge-infer: 4 — `StackEffect` вместо `Option<u32>`: функция,
 // пишущая SP из памяти (`__EH_prolog3`), — не «ret 0», а `Reshapes`.
 // guard-between: 5 (см. `CfgOf`).
-plain!(StackPurge, 3, "stack_purge", "purge", 5, Now, false, vect_analysis::StackEffect);
+// x87: 6 (см. `NoReturn`).
+plain!(StackPurge, 3, "stack_purge", "purge", 6, Now, false, vect_analysis::StackEffect);
 // CS-1: версия 2 — поле `summary` (локальная сводка); CS-2: 3 — зависимости
 // регистров и транзитивные входы сводки (`deps`, `passes`); F30: 4.
 // F30c: Local 5, Calls 3, Sig 3 — сдвиг x86-пробы alloca в Low, кадр видит
@@ -160,12 +163,16 @@ plain!(StackPurge, 3, "stack_purge", "purge", 5, Now, false, vect_analysis::Stac
 // волатильный регистр без чтения (`pop ecx` перед `ret`), — не вход.
 // reservation-liveness: Local 23, Sig 23 — резерв не наблюдается, если до
 // каждого настоящего чтения на каждом пути его накрыла запись.
-plain!(Local, 5, "local_facts", "local", 23, Now, false, LocalFacts);
+// x87: Local 24, Calls 18, Sig 24 — `ST0` — вещественный возврат x86 и
+// волатильный слот вызова; вызывающий, кладущий `ST0` вызова в память и не
+// читающий `eax`, — свидетель `double`.
+plain!(Local, 5, "local_facts", "local", 24, Now, false, LocalFacts);
 // saved-not-args: Calls 17, Sig 20 — слот `Saved` (входное значение
 // сохраняемого регистра) не исходящий аргумент точки вызова, даже если его
 // не сняли (функция кончается невозвратным вызовом).
-plain!(Calls, 6, "call_facts", "calls", 17, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 23, Later, false, Partial<Signature>);
+// x87-x86: Calls 19, Sig 25 — `ST0` портит вызов только на x86.
+plain!(Calls, 6, "call_facts", "calls", 19, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 25, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -206,7 +213,8 @@ impl Product for CfgOf {
     // guard-between: 5 — охрана таблицы переходов доказывает её границу и
     // через `push` между `ja` и `jmp` (MSVC); прежде таблицу дочитывали до
     // соседней, и блок получал чужие цели.
-    const VERSION: u32 = 5;
+    // x87: 6 (см. `NoReturn`).
+    const VERSION: u32 = 6;
     const CHECK: Check = Check::Now;
     type Value = Cfg;
     fn encode(v: &Cfg) -> Option<Vec<u8>> {
@@ -230,7 +238,8 @@ impl Product for CallPurges {
     /// декорированному имени (`__thiscall`/`__stdcall` MSVC, `_Name@N`),
     /// в том числе через переходник `jmp [slot]`. 5 — guard-between (см.
     /// `CfgOf`).
-    const VERSION: u32 = 5;
+    // x87: 6 (см. `NoReturn`).
+    const VERSION: u32 = 6;
     const CHECK: Check = Check::Now;
     type Value = ImageHashMap<u64, u32>;
     fn encode(v: &Self::Value) -> Option<Vec<u8>> {
@@ -315,8 +324,10 @@ impl Product for Decompile {
     /// 40 — резерв, снятый обратно без чтения (`pop ecx`), — не вход.
     /// 41 — то же, если настоящее чтение на каждом пути идёт после записи.
     /// 42 — срез переменной с единственным определением широкой константой
-    /// (`xorps xmm0, xmm0`, дошедший до слияния) — константа.
-    const VERSION: u32 = 42;
+    /// (`xorps xmm0, xmm0`, дошедший до слияния) — константа. 43 — x87:
+    /// пересылки double подняты, `ST0` — вещественный возврат x86. 44 —
+    /// `ST0` портит вызов только на x86 (Win64 без слота x87).
+    const VERSION: u32 = 44;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

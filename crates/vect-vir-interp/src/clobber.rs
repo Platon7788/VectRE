@@ -16,9 +16,9 @@
 //!
 //! Слоты названы смещениями регистрового файла x86 (`vect-lift`'s
 //! `regfile`): общий регистр `n` — `n * 8` по 8 байт, флаги — с 128 по
-//! одному байту, `xmm{n}` — с 256 по 16. Этот крейт не зависит от
-//! `vect-lift`; что константы совпадают, проверяет тест в `vect-lift`
-//! (`regfile_test.rs`).
+//! одному байту, `ST0` стека x87 — 160 по 8, `xmm{n}` — с 256 по 16. Этот
+//! крейт не зависит от `vect-lift`; что константы совпадают, проверяет тест
+//! в `vect-lift` (`regfile_test.rs`).
 
 use vect_ir::Varnode;
 
@@ -45,6 +45,13 @@ const XMM_BASE: u64 = 256;
 /// порядку в регистровом файле. `DF` не в списке: ABI требует его сброшенным
 /// и на входе в вызываемого, и на возврате, так что вызов его не меняет.
 const VOLATILE_FLAGS: std::ops::Range<u64> = 0..6;
+/// `ST0` стека x87 — `regfile::st(0)`: вызываемый x86 возвращает в нём
+/// `double`. Только 32-битный режим: Win64 возвращает вещественное в
+/// `xmm0` и x87 не использует, а лишний слот вызова менял бы его SSA.
+/// `ST1..ST7` не в списке: соглашения требуют стек x87 пустым на вызове и
+/// возврате, их содержимое после вызова — безразличное, и обе стороны
+/// оракула оставляют его как было.
+const X87_ST0: u64 = 160;
 
 /// Слот указателя стека — `rsp`/`esp` шириной указателя режима.
 pub fn stack_pointer(bits: u32) -> Varnode {
@@ -60,18 +67,21 @@ pub fn pointer_size(bits: u32) -> u16 {
 /// регистры полным слотом по 8 байт (и под 32-битным режимом тоже — слот
 /// один, версионируется он целиком), xmm по 16, флаги по байту.
 ///
-/// Порядок фиксирован — общие, xmm, флаги — и определения `Origin::Call` в
-/// SSA идут в нём же.
+/// Порядок фиксирован — общие, xmm, флаги, `ST0` (x86) — и определения
+/// `Origin::Call` в SSA идут в нём же.
 pub fn volatile_slots(bits: u32) -> Vec<Varnode> {
     let (gp, xmm): (&[u64], std::ops::Range<u8>) = if bits == 64 {
         (&WIN64_VOLATILE_GP, WIN64_VOLATILE_XMM)
     } else {
         (&X86_VOLATILE_GP, X86_VOLATILE_XMM)
     };
-    let mut out = Vec::with_capacity(gp.len() + xmm.len() + 6);
+    let mut out = Vec::with_capacity(gp.len() + xmm.len() + 7);
     out.extend(gp.iter().map(|&n| Varnode::reg(n * 8, 8)));
     out.extend(xmm.map(|n| Varnode::reg(XMM_BASE + u64::from(n) * 16, 16)));
     out.extend(VOLATILE_FLAGS.map(|k| Varnode::reg(FLAGS_BASE + k, 1)));
+    if bits != 64 {
+        out.push(Varnode::reg(X87_ST0, 8));
+    }
     out
 }
 
