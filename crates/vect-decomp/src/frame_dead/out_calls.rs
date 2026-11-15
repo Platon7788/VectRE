@@ -86,8 +86,27 @@ pub(crate) fn dead_before_read(
         return Ok(false);
     }
     let used = used_loads(ssa, abi, meter)?;
+    let kills = |b: usize, i: usize| writing_calls.contains(&(b, i));
+    Ok(!read_later(ssa, frame, bi, oi, (lo, hi), &kills, &used, meter)?)
+}
+
+/// Whether, on some path from `ops[oi]` of block `bi`, a load of the frame
+/// bytes `lo..hi` yields a demanded value (`used`) before a store covering
+/// them, or an op `kills` says writes them (a call filling the local). Loads
+/// through a lost frame address are not seen: callers rule those out.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn read_later(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    bi: usize,
+    oi: usize,
+    (lo, hi): (i64, i64),
+    kills: &dyn Fn(usize, usize) -> bool,
+    used: &[bool],
+    meter: &mut Meter,
+) -> Result<bool, Exhausted> {
     let event = |b: usize, i: usize, o: &SsaOp, live: bool| -> bool {
-        if writing_calls.contains(&(b, i)) {
+        if kills(b, i) {
             return false;
         }
         let addr = match o.inputs.first() {
@@ -135,7 +154,7 @@ pub(crate) fn dead_before_read(
     for (i, o) in ssa.blocks[bi].ops.iter().enumerate().skip(oi + 1).rev() {
         live = event(bi, i, o, live);
     }
-    Ok(!live)
+    Ok(live)
 }
 
 /// An entry register's value, or its low bytes taken by the storing

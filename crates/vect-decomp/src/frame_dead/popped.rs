@@ -1,9 +1,11 @@
 //! A reservation nobody observes: MSVC x86 reserves a local with `push ecx`
-//! and, never writing it, pops it back (`pop ecx` before `ret`). The local's
-//! only loads go into `ecx` at a return — volatile, no result — so the
-//! caller's `ecx` is never observed and is no input of the function
-//! (lua-x86-O2 luaV_finishget was a false `thiscall`). High keeps the store
-//! and the pop: the machine does restore `ecx`.
+//! and pops it back (`pop ecx` before `ret`). Where the local is read for
+//! real, a store covering it came first on every path (lua-x86-O2 sub_410C80
+//! writes it on one branch and uses it after); elsewhere its only loads go
+//! into `ecx` at a return — volatile, no result. The caller's `ecx` is then
+//! never observed and is no input of the function (luaV_finishget was a
+//! false `thiscall`). High keeps the store and the pop: the machine does
+//! restore `ecx`.
 use super::{above_arguments, memory_range};
 use crate::frame::{Frame, Rel, SlotKind};
 use crate::{Exhausted, Meter};
@@ -12,8 +14,9 @@ use vect_ir::{OpCode, Operand, SsaFunc};
 /// Whether the store `ops[oi]` of block `bi` — an entry register's value
 /// into a balanced private local — is never observed: no escaped frame
 /// address reaches the local (`floor`, [`super::escape_floor`]), it lies
-/// above every call's arguments, and every load of it yields a value nobody
-/// demands (`used`, [`super::out_calls::used_loads`]). x86 only.
+/// above every call's arguments, and no path from the store reaches a load
+/// of it yielding a demanded value (`used`, [`super::out_calls::used_loads`])
+/// before a store covering it. x86 only.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn never_observed(
     ssa: &SsaFunc,
@@ -50,37 +53,21 @@ pub(crate) fn never_observed(
         *used = Some(super::out_calls::used_loads(ssa, abi, meter)?);
     }
     let Some(used) = used.as_deref() else { return Ok(false) };
-    let unused = |o: &vect_ir::SsaOp| o.output.is_some_and(|v| !used[v.index()]);
+    // A callee may read the local only within its arguments; a load through
+    // a lost frame address may read anything.
     for block in &ssa.blocks {
         for o in &block.ops {
             meter.spend_ops(1)?;
-            match o.code {
-                OpCode::Call | OpCode::CallInd => {
-                    if !above_arguments(frame, abi, o.addr, lo) {
-                        return Ok(false);
-                    }
-                }
-                OpCode::Load => {
-                    let rel = match o.inputs.first() {
-                        Some(Operand::Value(a)) => frame.rel.get(a.index()).copied(),
-                        _ => None,
-                    };
-                    let reads = match rel {
-                        Some(Rel::Known(_)) => match memory_range(ssa, frame, o) {
-                            Some((a, e)) => a < hi && lo < e,
-                            None => true,
-                        },
-                        Some(Rel::Indexed(k)) => k < hi,
-                        Some(Rel::Lost) => true,
-                        _ => false,
-                    };
-                    if reads && !unused(o) {
-                        return Ok(false);
-                    }
-                }
-                _ => {}
+            let lost = o.code == OpCode::Load
+                && matches!(o.inputs.first(), Some(Operand::Value(a))
+                    if frame.rel.get(a.index()) == Some(&Rel::Lost));
+            let reaching_call = matches!(o.code, OpCode::Call | OpCode::CallInd)
+                && !above_arguments(frame, abi, o.addr, lo);
+            if lost || reaching_call {
+                return Ok(false);
             }
         }
     }
-    Ok(true)
+    let read = super::out_calls::read_later(ssa, frame, bi, oi, (lo, hi), &|_, _| false, used, meter)?;
+    Ok(!read)
 }

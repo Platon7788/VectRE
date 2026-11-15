@@ -45,13 +45,14 @@ fn a_partial_overwrite_preserves_the_original_input() {
 
 #[test]
 fn an_unknown_memory_alias_prevents_the_overwrite_proof() {
-    // The slot is read back (and returned) after the overwrite, so only the
-    // overwrite proof could drop the reservation — and the unknown load in
-    // between stops it.
+    // The local's address escapes to a global, so the unknown load may read
+    // the reserved `ecx` before the overwrite, and its value is returned.
     retained(|a| {
+        a.lea(edx, dword_ptr(ebp - 4))?;
+        a.mov(dword_ptr(0x40_5000), edx)?;
         a.mov(eax, dword_ptr(esi))?;
         a.mov(dword_ptr(ebp - 4), 7)?;
-        a.mov(eax, dword_ptr(ebp - 4))
+        a.add(eax, dword_ptr(ebp - 4))
     })
 }
 
@@ -175,4 +176,35 @@ fn a_reservation_popped_back_unread_is_no_input() {
     assert_eq!(popped_into(ecx), Convention::Cdecl);
     // Popped into the result register, the caller's `ecx` is returned.
     assert_eq!(popped_into(eax), Convention::Thiscall);
+}
+
+#[test]
+fn a_reservation_overwritten_before_its_real_read_on_one_path_is_no_input() {
+    // lua-x86-O2 sub_410C80: the local is written and read back on one
+    // branch; on the other it is only popped back into `ecx` before `ret`.
+    let ssa = build(32, |a| {
+        let mut skip = a.create_label();
+        let mut done = a.create_label();
+        a.push(ecx)?;
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.test(eax, eax)?;
+        a.je(skip)?;
+        a.mov(dword_ptr(esp), eax)?;
+        a.push(eax)?;
+        a.call(0x500000u64)?;
+        a.add(esp, 4)?;
+        a.mov(eax, dword_ptr(esp))?;
+        a.jmp(done)?;
+        a.set_label(&mut skip)?;
+        a.xor(eax, eax)?;
+        a.set_label(&mut done)?;
+        a.pop(ecx)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget());
+    assert!(frame.done, "{:?}", frame.diagnostics);
+    let sig = infer_signature(&ssa, &frame.value, &abi, &[], &[], budget());
+    assert!(sig.done, "{:?}", sig.diagnostics);
+    assert_eq!(sig.value.convention, Convention::Cdecl, "{:?}", sig.value);
 }
