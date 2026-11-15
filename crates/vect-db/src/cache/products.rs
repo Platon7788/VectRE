@@ -299,7 +299,9 @@ impl Product for Decompile {
     /// адрес (`Signature::out_params`), — не параметр (`ecx` пишется как
     /// входное значение машины); байты, которые вызываемый пишет через
     /// аргумент, определены за вызовом (`/* written by callee: N bytes */`).
-    const VERSION: u32 = 36;
+    /// 37 — x86 вызов, возвращающий 8-байтное целое в EDX:EAX: одна
+    /// 8-байтная переменная результата, `eax`/`edx` — её половины.
+    const VERSION: u32 = 37;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

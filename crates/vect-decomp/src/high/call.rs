@@ -69,6 +69,10 @@ impl Builder<'_> {
             self.blocks[bi].stmts.push(Stmt::Assign { dst, src, addr: op.addr });
         }
         let ret = self.call_ret(op, &target);
+        if let Some(hi) = self.wide_ret_hi(op) {
+            self.emit_wide_call(bi, op.addr, target, args, ret, hi);
+            return;
+        }
         self.blocks[bi].stmts.push(Stmt::Call { target, args, ret, addr: op.addr });
         if let Some(dst) = ret {
             let src = self.intern(ExprKind::Var(dst));
@@ -123,5 +127,63 @@ impl Builder<'_> {
             return None;
         }
         Some(self.intern_var(v.index()))
+    }
+
+    /// x86, a callee returning an eight-byte integer (`long long`) in
+    /// EDX:EAX: the `edx` value this call defines, when something reads it.
+    /// Without it `edx` after the call was a register nobody defined in C.
+    fn wide_ret_hi(&self, op: &SsaOp) -> Option<ValueId> {
+        let abi = self.abi;
+        let hi = abi.ret_hi.filter(|_| abi.bits == 32)?;
+        let sig =
+            self.sites.callee_key(self.ssa, op).and_then(|k| self.sites.callee(self.callees, k))?;
+        let ret = sig.ret?;
+        if ret.kind != ValueKind::Int || ret.size != 2 * abi.ptr {
+            return None;
+        }
+        let v = self.sites.calls.get(&op.addr).into_iter().flatten().copied().find(
+            |&id| matches!(self.ssa.values[id.index()].location, Location::Slot(s) if s == hi),
+        )?;
+        let read = self.ssa.blocks.iter().any(|b| {
+            b.phis.iter().any(|p| p.args.iter().any(|&(_, a)| a == v))
+                || b.ops.iter().any(|o| o.inputs.contains(&Operand::Value(v)))
+                || b.live_out_candidates.iter().any(|&(_, x)| x == v)
+        });
+        read.then_some(v)
+    }
+
+    /// `r = f(...); eax = (uint32_t)r; edx = (uint32_t)(r >> 32);` — the
+    /// call's result is one eight-byte variable, each register its half.
+    fn emit_wide_call(
+        &mut self,
+        bi: usize,
+        addr: u64,
+        target: CallTarget,
+        args: Vec<ExprId>,
+        lo: Option<VarId>,
+        hi: ValueId,
+    ) {
+        let ptr = self.abi.ptr;
+        let wide = VarId(self.vars.len() as u32);
+        self.vars.push(Var {
+            id: wide,
+            name: format!("ret64_{addr:x}"),
+            hint: TypeHint::Unknown { size: 2 * ptr },
+            origin: VarOrigin::Scratch,
+        });
+        self.phi.push(false);
+        self.blocks[bi].stmts.push(Stmt::Call { target, args, ret: Some(wide), addr });
+        let hi = self.intern_var(hi.index());
+        let halves = lo.map(|v| (v, 0)).into_iter().chain([(hi, u64::from(ptr))]);
+        for (dst, offset) in halves.collect::<Vec<_>>() {
+            let whole = self.intern(ExprKind::Var(wide));
+            let at = self.intern(ExprKind::Const { value: offset, size: 1 });
+            let src = self.intern(ExprKind::Op {
+                code: OpCode::SubPiece,
+                args: [whole, at].into_iter().collect(),
+                size: ptr,
+            });
+            self.blocks[bi].stmts.push(Stmt::Assign { dst, src, addr });
+        }
     }
 }

@@ -646,7 +646,21 @@ impl<'a> Eval<'a> {
         // clobber. Перечитать с машины, как `run_ssa` пишет синтетику.
         self.refresh_clobbered(addr)?;
         if let Some(dst) = ret {
-            let vn = self.slot(dst).unwrap_or_else(|| Abi::for_bits(self.machine.bits()).ret_int);
+            let abi = Abi::for_bits(self.machine.bits());
+            let slot = self.slot(dst);
+            let size = self.high.vars.get(dst.index()).map_or(0, |v| var_size(&v.hint));
+            // x86 EDX:EAX: the eight-byte result is both registers as the
+            // machine left them ([`crate::high`] `emit_wide_call`).
+            if let (None, Some(hi), 32) = (slot, abi.ret_hi, abi.bits)
+                && size == 2 * abi.ptr
+            {
+                let word = |v: u64| u128::from(v & 0xFFFF_FFFF);
+                let lo = word(self.machine.read(&abi.ret_int)?);
+                let hi = word(self.machine.read(&hi)?);
+                self.define(dst, hi << 32 | lo)?;
+                return Ok(());
+            }
+            let vn = slot.unwrap_or(abi.ret_int);
             self.define(dst, clobber::synthetic(addr, &vn))?;
         }
         Ok(())
