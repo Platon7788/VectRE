@@ -226,6 +226,7 @@ fn a_param_is_not_refreshed_from_the_machine_after_a_call() {
         purge: 0,
         preserved: vec![],
         noreturn: false,
+        out_params: Vec::new(),
         confidence: Confidence::Confirmed,
     };
     let p = build_high(&ssa, &Frame::empty(), &abi, &sig, &[], budget());

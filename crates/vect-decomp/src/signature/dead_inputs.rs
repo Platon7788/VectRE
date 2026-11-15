@@ -17,9 +17,20 @@ pub(super) fn collect(
     ssa: &SsaFunc,
     frame: &Frame,
     abi: &Abi,
+    out_args: crate::frame_dead::OutArgs<'_>,
     meter: &mut Meter,
 ) -> Result<Ignored, Exhausted> {
-    if !frame.balanced || !frame.slots.iter().any(|s| s.kind == SlotKind::Local && s.writes > 1) {
+    if !frame.balanced {
+        return Ok(Ignored::default());
+    }
+    let rewritten = frame.slots.iter().any(|s| s.kind == SlotKind::Local && s.writes > 1);
+    // A local filled by a call through its address (`OutParam`): x86 only.
+    let filled =
+        abi.bits == 32
+            && ssa.blocks.iter().flat_map(|b| &b.ops).any(|o| {
+                matches!(o.code, OpCode::Call | OpCode::CallInd) && !out_args(o).is_empty()
+            });
+    if !rewritten && !filled {
         return Ok(Ignored::default());
     }
     let floor = crate::frame_dead::escape_floor(ssa, frame, abi);
@@ -30,7 +41,12 @@ pub(super) fn collect(
         for (oi, op) in b.ops.iter().enumerate() {
             meter.spend_ops(1)?;
             if op.code == OpCode::Store
-                && crate::frame_dead::overwritten(ssa, frame, abi, bi, oi, floor, meter)?
+                && ((rewritten
+                    && crate::frame_dead::overwritten(ssa, frame, abi, bi, oi, floor, meter)?)
+                    || (filled
+                        && crate::frame_dead::dead_before_read(
+                            ssa, frame, abi, out_args, bi, oi, meter,
+                        )?))
             {
                 out.writes.insert((bi, oi));
             }

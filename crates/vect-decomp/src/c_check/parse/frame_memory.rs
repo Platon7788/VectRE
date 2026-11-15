@@ -65,6 +65,19 @@ impl Parser {
         Some((offset..end).map(|k| self.declare(&format!("{name}[{k}]"))).collect())
     }
 
+    /// The bytes a call statement on line `no` defines through `&frame[k]`
+    /// arguments marked [`crate::c_check::WRITTEN_BY_CALLEE`].
+    pub(super) fn callee_writes(&mut self, no: u32) -> Vec<S> {
+        let Some(writes) = self.callee_writes.remove(&no) else { return Vec::new() };
+        writes
+            .into_iter()
+            .filter_map(|(name, offset, size)| {
+                let defs = self.frame_bytes(&name, &offset, size)?;
+                Some(S::MemoryStore { reads: Vec::new(), defs, line: no })
+            })
+            .collect()
+    }
+
     pub(super) fn frame_load(
         &mut self,
         text: &str,
@@ -91,4 +104,27 @@ impl Parser {
         let reads = self.reads(value, line);
         Some(S::MemoryStore { reads, defs, line })
     }
+}
+
+/// `(frame array, offset, bytes)` of each `&NAME[OFFSET] /* written by
+/// callee: N bytes */` in a raw line (before comments are stripped).
+pub(super) fn written_by_callee(line: &str) -> Vec<(String, String, usize)> {
+    let marker = crate::c_check::WRITTEN_BY_CALLEE;
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(k) = line[from..].find(marker).map(|k| k + from) {
+        from = k + marker.len();
+        let size = line[from..].split_once(" bytes */").and_then(|(n, _)| n.parse().ok());
+        let before = line[..k].trim_end();
+        let Some(inner) = before.strip_suffix(']') else { continue };
+        let Some(open) = inner.rfind('[') else { continue };
+        let name_start = inner[..open]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |i| i + 1);
+        let addressed = inner[..name_start].ends_with('&');
+        if let (Some(size), true) = (size, addressed) {
+            out.push((inner[name_start..open].to_owned(), inner[open + 1..].to_owned(), size));
+        }
+    }
+    out
 }

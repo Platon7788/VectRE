@@ -252,7 +252,8 @@ fn summarize(
     let calls_map = ssa.call_results();
     let entries = entry_values(ssa);
     let va = super::varargs::va_floor(ssa, frame, abi, &ssa.call_results(), &entry_values(ssa));
-    let used = entry_uses(ssa, frame, abi, &entry_slots(ssa), va, meter)?;
+    let used =
+        entry_uses(ssa, frame, abi, &entry_slots(ssa), va, &crate::frame_dead::no_out_args, meter)?;
     let universe = summary_registers(abi);
     let phis: ImageHashMap<ValueId, &vect_ir::Phi> =
         ssa.blocks.iter().flat_map(|b| b.phis.iter()).map(|p| (p.output, p)).collect();

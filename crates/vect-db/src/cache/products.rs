@@ -151,9 +151,12 @@ plain!(StackPurge, 3, "stack_purge", "purge", 5, Now, false, vect_analysis::Stac
 // если настоящая операция требует его именуемый байт (через φ и сборки).
 // guard-between: Local 19, Calls 15, Sig 18 — границы таблицы переходов с
 // `push` между охраной и переходом (см. `CfgOf`).
-plain!(Local, 5, "local_facts", "local", 19, Now, false, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 15, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 18, Later, false, Partial<Signature>);
+// out-params: Local 20, Calls 16, Sig 19 — `Signature::out_params` (через
+// указатель пишут до каждого возврата); `push ecx`-резерв, который вызываемый
+// заполняет через адрес раньше любого чтения, — не вход.
+plain!(Local, 5, "local_facts", "local", 20, Now, false, LocalFacts);
+plain!(Calls, 6, "call_facts", "calls", 16, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 19, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -291,8 +294,12 @@ impl Product for Decompile {
     /// аргумент вызова без сигнатуры. 34 — сигнатуры по байтовому спросу
     /// входных регистров (`signature::entry_uses`). 35 — узкий стековый
     /// параметр, положенный целым словом (`push 0` для `char`), — аргумент;
-    /// границы таблицы переходов с `push` между охраной и переходом.
-    const VERSION: u32 = 35;
+    /// границы таблицы переходов с `push` между охраной и переходом. 36 —
+    /// `push ecx`-резерв локальной, которую вызываемый заполняет через её
+    /// адрес (`Signature::out_params`), — не параметр (`ecx` пишется как
+    /// входное значение машины); байты, которые вызываемый пишет через
+    /// аргумент, определены за вызовом (`/* written by callee: N bytes */`).
+    const VERSION: u32 = 36;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

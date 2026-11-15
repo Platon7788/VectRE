@@ -731,7 +731,14 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                     // пишет, сводки не доказывают (CS-0) — чтение слота после
                     // вызова без записи в C названо проверкой определённости.
                     if stack_address(high, *a, &p.abi).is_some() {
-                        p.write(" /* may be written by callee */");
+                        let note =
+                            match high.callee_writes.iter().find(|w| (w.0, w.1) == (*addr, i)) {
+                                Some(&(.., n)) => {
+                                    format!(" {}{n} bytes */", crate::c_check::WRITTEN_BY_CALLEE)
+                                }
+                                None => " /* may be written by callee */".to_owned(),
+                            };
+                        p.write(&note);
                     }
                 }
                 p.write(");");

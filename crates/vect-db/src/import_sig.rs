@@ -109,6 +109,7 @@ pub fn import_signature(name: &str, bits: u32) -> Option<Signature> {
         purge,
         preserved: Vec::new(),
         noreturn: false,
+        out_params: Vec::new(),
         confidence: Confidence::Confirmed,
     })
 }

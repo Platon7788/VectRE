@@ -188,6 +188,7 @@ mod compose;
 mod dead_inputs;
 mod entry_uses;
 mod exit_paths;
+mod out_params;
 mod sites;
 mod summary;
 mod summary_passes;
@@ -196,6 +197,7 @@ mod varargs;
 pub use compose::{Callee, Summary, compose};
 use entry_uses::{entry_slots, entry_uses, reads_above_the_register, slot_at, slot_of};
 use exit_paths::{exits, infer_return, noreturn, preserved};
+pub use out_params::OutParam;
 use sites::{call_ops, entry_values, low_bytes_read, reaching};
 pub use sites::{caller_site, caller_sites, reaching_versions};
 pub(crate) use sites::{caller_site_in, passed_on, reaching_in, value_read};
@@ -270,6 +272,11 @@ pub struct Signature {
     /// напрямую или восстановленное из слота `Saved`.
     pub preserved: Vec<Varnode>,
     pub noreturn: bool,
+    /// Указательные параметры, через которые функция пишет до каждого
+    /// возврата и которые никуда больше не уходят ([`OutParam`]): вызывающий,
+    /// отдавший адрес своей локальной, знает, что вызов её записал.
+    #[serde(default)]
+    pub out_params: Vec<OutParam>,
     /// Минимум по соглашению, параметрам и возврату; `Unknown` у
     /// [`Signature::bottom`].
     pub confidence: Confidence,
@@ -293,6 +300,7 @@ impl Signature {
             purge: 0,
             preserved: Vec::new(),
             noreturn: false,
+            out_params: Vec::new(),
             confidence: Confidence::Unknown,
         }
     }
@@ -492,7 +500,9 @@ fn fill(
     let entries = entry_values(ssa);
     let entry_slot = entry_slots(ssa);
     let va = varargs::va_floor(ssa, frame, abi, &calls, &entries);
-    let used = entry_uses(ssa, frame, abi, &entry_slot, va, meter)?;
+    let callee_at: FxHashMap<u64, &Signature> = callees.iter().copied().collect();
+    let out_args = |op: &SsaOp| out_args_of(abi, callee_at.get(&op.addr).copied());
+    let used = entry_uses(ssa, frame, abi, &entry_slot, va, &out_args, meter)?;
     // Хвостовой переход отдаёт регистры цели, как вызов.
     let mut call_ops = call_ops(ssa);
     neighbours::add_tail_ops(ssa, frame, &mut call_ops);
@@ -574,6 +584,19 @@ fn fill(
         preserved(ssa, frame, abi, &defs, &calls, &entries, &exits.points, meter)?
     };
     signature.noreturn = noreturn(ssa, frame, meter)?;
+    // Out-parameters last: the least of the facts, it must not take the
+    // budget from the return and the preserved registers. Out of budget
+    // here, the function has none (knowing less, not wrong): the parameters
+    // stay, the diagnostic says the answer is incomplete.
+    let count = signature.params.len();
+    match out_params::out_params(ssa, frame, abi, convention, meter) {
+        Ok(out) => signature.out_params = out.into_iter().filter(|o| o.index < count).collect(),
+        Err(e) => diagnostics.push(Diagnostic {
+            kind: DiagnosticKind::BudgetExhausted,
+            addr: ssa.entry_addr,
+            message: format!("out-параметры не доказаны: {e}"),
+        }),
+    }
 
     // 5. Уверенность целиком — минимум по частям; у отказавшегося кадра
     // (пустой `rel`) её нет вовсе.
@@ -761,6 +784,17 @@ struct Exits {
     /// Выхода-`Return` не видно: считаем по хвостовым переходам, а
     /// уверенность сигнатуры ограничиваем гипотезой.
     assumed: bool,
+}
+
+/// The stack bytes a call to `callee` writes through its pointer arguments
+/// ([`crate::frame_dead::OutArgs`]): each out-parameter of the callee's
+/// signature that lies on the stack, at the entry offset the callee sees.
+pub(crate) fn out_args_of(abi: &Abi, callee: Option<&Signature>) -> Vec<(i64, u16)> {
+    let Some(sig) = callee else { return Vec::new() };
+    sig.out_params
+        .iter()
+        .filter_map(|o| Some((abi.stack_arg_offset(sig.convention, o.index)?, o.size)))
+        .collect()
 }
 
 // ── Определения значений ─────────────────────────────────────────────────

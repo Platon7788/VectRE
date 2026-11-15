@@ -180,6 +180,7 @@ fn rcx_as_a_confirmed_param_is_a0_not_scratch() {
         purge: 0,
         preserved: vec![],
         noreturn: false,
+        out_params: Vec::new(),
         confidence: Confidence::Confirmed,
     };
     let p = build_high(&ssa, &Frame::empty(), &abi, &sig, &[], budget());
@@ -241,6 +242,7 @@ fn a_direct_call_to_two_places_rcx_and_rdx_args() {
         purge: 0,
         preserved: vec![],
         noreturn: false,
+        out_params: Vec::new(),
         confidence: Confidence::Confirmed,
     };
     let p = build_high(

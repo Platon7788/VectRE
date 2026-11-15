@@ -54,6 +54,11 @@ pub enum CheckSkip {
 /// порядок, что у живости выхода из SSA (`LIVENESS_BITS`).
 pub const CHECK_BITS: u64 = 1 << 28;
 
+/// The note after `&frame[offset]` passed to a call whose callee writes the
+/// bytes before it returns ([`crate::OutParam`]), followed by `N bytes */`:
+/// those bytes are defined after the call statement.
+pub const WRITTEN_BY_CALLEE: &str = "/* written by callee: ";
+
 /// Чтения без определения на всех путях, по одному на имя (первое по
 /// тексту), в порядке строк.
 pub fn undefined_reads(text: &str) -> Result<Vec<UndefinedRead>, CheckSkip> {

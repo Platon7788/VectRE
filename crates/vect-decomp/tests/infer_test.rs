@@ -25,6 +25,7 @@ fn win64_rcx() -> Signature {
         purge: 0,
         preserved: vec![],
         noreturn: false,
+        out_params: Vec::new(),
         confidence: Confidence::Confirmed,
     }
 }

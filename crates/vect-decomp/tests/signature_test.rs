@@ -168,6 +168,7 @@ fn a_pass_through_register_is_confirmed_by_the_callee() {
         purge: 0,
         preserved: vec![],
         noreturn: false,
+        out_params: Vec::new(),
         confidence: Confidence::Confirmed,
     };
     let s = infer_signature(&ssa, &fr, &abi, &[(at, &g_sig)], &[], budget()).value;

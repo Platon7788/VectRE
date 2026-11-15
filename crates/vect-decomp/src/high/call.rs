@@ -1,0 +1,127 @@
+//! High calls: arguments from the callee's signature or the call site, the
+//! live argument registers, the result.
+use super::*;
+
+impl Builder<'_> {
+    /// В блоке `bi` после определения `arg` (или во всём блоке, если `arg`
+    /// определён не операцией этого блока) есть вызов, а `slot` —
+    /// волатильный регистр: машина его портит.
+    pub(super) fn call_clobbers_after(&self, bi: usize, arg: ValueId, slot: Varnode) -> bool {
+        let abi = self.abi;
+        if slot.offset == abi.sp.offset || abi.nonvolatile.iter().any(|n| n.offset == slot.offset) {
+            return false;
+        }
+        let ops = &self.ssa.blocks[bi].ops;
+        let from = ops.iter().position(|o| o.output == Some(arg)).map_or(0, |i| i + 1);
+        ops[from..].iter().any(|o| {
+            matches!(o.code, OpCode::Call | OpCode::CallInd)
+                && !self.ssa.call_keeps.at(o.addr).iter().any(|k| k.offset == slot.offset)
+        })
+    }
+
+    pub(super) fn emit_call(&mut self, bi: usize, oi: usize, op: &SsaOp) {
+        let target = if op.code == OpCode::Call {
+            match op.inputs.first() {
+                Some(Operand::Const { value, .. }) => CallTarget::Direct(*value),
+                Some(other) => CallTarget::Indirect(self.intern_operand(other)),
+                None => CallTarget::Direct(0),
+            }
+        } else {
+            match op.inputs.first() {
+                Some(t) => CallTarget::Indirect(self.intern_operand(t)),
+                None => CallTarget::Direct(0),
+            }
+        };
+        let places = self.call_places(bi, oi, op);
+        if let Some(sig) =
+            self.sites.callee_key(self.ssa, op).and_then(|k| self.sites.callee(self.callees, k))
+        {
+            let writes = sig.out_params.iter().filter(|o| o.index < places.len());
+            self.callee_writes.extend(writes.map(|o| (op.addr, o.index, o.size)));
+        }
+        let marked: Vec<_> = places.iter().map(|p| self.intern_place(bi, oi, *p)).collect();
+        let args: Vec<ExprId> = places
+            .iter()
+            .zip(&marked)
+            .map(|(&place, &(arg, _))| self.register_word(place, arg))
+            .collect();
+        // Регистр аргумента жив на вызове: SSA пишет слот, даже если дерево
+        // подставили в Call.args. Без Assign rdx = n-1 в ackermann не пишется.
+        for (place, &(src, resolved)) in places.iter().zip(marked.iter()) {
+            if !resolved {
+                continue;
+            }
+            let ArgPlace::Reg(slot) = *place else { continue };
+            if slot.space != Space::Register || !is_gp_or_xmm(slot.offset) {
+                continue;
+            }
+            let dst = {
+                let id = VarId(self.vars.len() as u32);
+                self.vars.push(Var {
+                    id,
+                    name: format!("arg_{}", slot.offset),
+                    hint: TypeHint::Unknown { size: slot.size },
+                    origin: VarOrigin::LiveOut { slot: slot.offset },
+                });
+                self.phi.push(false);
+                id
+            };
+            self.blocks[bi].stmts.push(Stmt::Assign { dst, src, addr: op.addr });
+        }
+        let ret = self.call_ret(op, &target);
+        self.blocks[bi].stmts.push(Stmt::Call { target, args, ret, addr: op.addr });
+        if let Some(dst) = ret {
+            let src = self.intern(ExprKind::Var(dst));
+            self.blocks[bi].stmts.push(Stmt::Assign { dst, src, addr: op.addr });
+        }
+    }
+
+    /// x86: регистровый аргумент — слово. Лифтер держит регистр в
+    /// восьмибайтном слоте, но старших байт у `ecx`/`edx` нет; аргумент из
+    /// слота целиком печатался 64-битной сборкой `Piece` из неопределённой
+    /// старшей половины.
+    pub(super) fn register_word(&mut self, place: ArgPlace, arg: ExprId) -> ExprId {
+        let ArgPlace::Reg(slot) = place else { return arg };
+        if self.abi.bits != 32
+            || slot.space != Space::Register
+            || !is_gp_or_xmm(slot.offset)
+            || slot.offset >= 128
+            || slot.size <= self.abi.ptr
+        {
+            return arg;
+        }
+        let zero = self.intern(ExprKind::Const { value: 0, size: 1 });
+        self.intern(ExprKind::Op {
+            code: OpCode::SubPiece,
+            args: [arg, zero].into_iter().collect(),
+            size: self.abi.ptr,
+        })
+    }
+
+    pub(super) fn call_ret(&mut self, op: &SsaOp, _target: &CallTarget) -> Option<VarId> {
+        // `call f` by its address, `call [slot]` of an import by its slot.
+        let known = self
+            .sites
+            .callee_key(self.ssa, op)
+            .and_then(|key| self.sites.callee(self.callees, key));
+        let slot = match known {
+            Some(sig) => match sig.ret?.kind {
+                ValueKind::Int => self.abi.ret_int,
+                ValueKind::Float => self.abi.ret_float?,
+            },
+            // No signature (an undecorated import, an unresolved indirect
+            // call): the integer return register is volatile, so a value of
+            // it the caller reads after the call is the call's result.
+            None => self.abi.ret_int,
+        };
+        let v = self.sites.calls.get(&op.addr).into_iter().flatten().copied().find(
+            |&id| matches!(self.ssa.values[id.index()].location, Location::Slot(s) if s == slot),
+        )?;
+        if known.is_none()
+            && !crate::signature::value_read(&self.sites, self.ssa, self.abi.ret_int, v)
+        {
+            return None;
+        }
+        Some(self.intern_var(v.index()))
+    }
+}

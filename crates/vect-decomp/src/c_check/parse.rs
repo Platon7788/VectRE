@@ -117,6 +117,9 @@ struct Parser {
     /// строки, `dword_X` — `(*(uint32_t *)X)`): не переменные — ни чтения,
     /// ни определения.
     macros: std::collections::HashSet<String>,
+    /// Bytes call statements define through their arguments, by line
+    /// ([`frame_memory::written_by_callee`]).
+    callee_writes: HashMap<u32, Vec<(String, String, usize)>>,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -145,6 +148,7 @@ pub(super) fn parse(text: &str) -> Result<Func, CheckSkip> {
         declared: Vec::new(),
         frame_arrays: HashMap::new(),
         macros: all[..header].iter().filter_map(|l| macro_name(l)).map(str::to_owned).collect(),
+        callee_writes: HashMap::new(),
     };
     let mut entry_defs = Vec::new();
     for name in params(all[header]) {
@@ -159,6 +163,10 @@ pub(super) fn parse(text: &str) -> Result<Func, CheckSkip> {
         }
     }
     for (k, l) in all.iter().enumerate().take(end).skip(header + 1) {
+        let writes = frame_memory::written_by_callee(l);
+        if !writes.is_empty() {
+            p.callee_writes.insert(k as u32 + 1, writes);
+        }
         p.lines.push((k as u32 + 1, strip_comments(l)));
     }
     // Объявления — подряд в начале тела, отступ ровно 4.
@@ -384,6 +392,7 @@ impl Parser {
                 return Ok((out, Closer::DoWhile(cond)));
             }
             out.push(self.statement(no, t)?);
+            out.extend(self.callee_writes(no));
         }
         Ok((out, Closer::End))
     }

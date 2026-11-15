@@ -288,9 +288,10 @@ pub(super) fn entry_uses(
     abi: &Abi,
     entry_slot: &[Option<Varnode>],
     va: Option<i64>,
+    out_args: crate::frame_dead::OutArgs<'_>,
     meter: &mut Meter,
 ) -> Result<ImageHashSet<Varnode>, Exhausted> {
-    let ignored = dead_inputs::collect(ssa, frame, abi, meter)?;
+    let ignored = dead_inputs::collect(ssa, frame, abi, out_args, meter)?;
     let demand = demanded_bytes(ssa, meter, &ignored)?;
     let carry = Carry::of(ssa);
     let mut used = ImageHashSet::default();

@@ -3,6 +3,9 @@ use crate::frame::{Frame, Rel, SlotKind};
 use crate::{Exhausted, Meter};
 use vect_ir::{OpCode, Operand, SsaFunc, SsaOp};
 
+mod out_calls;
+pub(crate) use out_calls::{OutArgs, dead_before_read, no_out_args};
+
 /// At most 64 following operations, in this block only. Unknown aliases,
 /// intrinsics and control flow stop the proof. A partial overwrite does not
 /// suffice. The written slot must be a balanced private local.
