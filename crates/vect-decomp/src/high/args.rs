@@ -512,12 +512,33 @@ impl Builder<'_> {
         oi: usize,
         place: ArgPlace,
     ) -> Option<VarId> {
-        let ArgPlace::Reg(slot) = place else { return None };
-        let (index, _) = self.sig_param_reg(slot)?;
-        let block = self.ssa.blocks[bi].id;
-        if !reaching_in(&self.sites, self.ssa, block, oi, slot).is_empty() {
-            return None;
-        }
+        let (index, size) = match place {
+            ArgPlace::Reg(slot) => {
+                let (index, _) = self.sig_param_reg(slot)?;
+                let block = self.ssa.blocks[bi].id;
+                if !reaching_in(&self.sites, self.ssa, block, oi, slot).is_empty() {
+                    return None;
+                }
+                (index, slot.size)
+            }
+            // The function's own stack parameter, its slot never written: an
+            // x86 tail jump hands it on as is (`jmp [strstr]` in a thunk).
+            ArgPlace::Frame { offset, size } => {
+                let param = self.self_sig.params.iter().find(|p| {
+                    matches!(p.loc, ParamLoc::Stack { offset: o } if o == offset) && p.size == size
+                })?;
+                let written = self.frame.slots.iter().any(|s| {
+                    s.offset < offset + i64::from(size)
+                        && offset < s.offset + i64::from(s.size)
+                        && s.writes > 0
+                });
+                if written {
+                    return None;
+                }
+                (param.index, size)
+            }
+            ArgPlace::Unknown => return None,
+        };
         let known = self.vars.iter().find(|v| v.origin == VarOrigin::Param { index });
         if let Some(v) = known {
             return Some(v.id);
@@ -526,7 +547,7 @@ impl Builder<'_> {
         self.vars.push(Var {
             id,
             name: format!("a{index}"),
-            hint: TypeHint::Unknown { size: slot.size },
+            hint: TypeHint::Unknown { size },
             origin: VarOrigin::Param { index },
         });
         self.phi.push(false);

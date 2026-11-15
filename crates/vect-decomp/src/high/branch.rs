@@ -87,9 +87,7 @@ impl Builder<'_> {
         key: u64,
         call: CallTarget,
     ) -> Option<Stmt> {
-        if !self.frame.tails.iter().any(|&(at, _)| at == op.addr) {
-            return None;
-        }
+        let tail_sp = self.frame.tails.iter().find(|&&(at, _)| at == op.addr).map(|&(_, sp)| sp)?;
         let sig = match self.sites.callee(self.callees, key) {
             Some(s) if s.confidence != Confidence::Unknown => s.clone(),
             // An import without a declaration (a C name): what the jump hands
@@ -99,15 +97,20 @@ impl Builder<'_> {
         };
         match (self.self_sig.ret, sig.ret) {
             (None, _) => {}
-            (Some(a), Some(b)) if a.kind == ValueKind::Int && b.kind == ValueKind::Int => {}
+            (Some(a), Some(b)) if a.kind == b.kind => {}
             _ => return None,
         }
+        // A stack parameter is read at the target's incoming offsets — with
+        // the SP at the jump known, those are this frame's slots.
         let mut places: Vec<ArgPlace> = sig
             .params
             .iter()
-            .map(|p| match p.loc {
-                ParamLoc::Reg(r) => Some(ArgPlace::Reg(r)),
-                ParamLoc::Stack { .. } => None,
+            .map(|p| match (p.loc, tail_sp) {
+                (ParamLoc::Reg(r), _) => Some(ArgPlace::Reg(r)),
+                (ParamLoc::Stack { offset }, crate::frame::Rel::Known(sp)) => {
+                    Some(ArgPlace::Frame { offset: sp.checked_add(offset)?, size: p.size })
+                }
+                (ParamLoc::Stack { .. }, _) => None,
             })
             .collect::<Option<_>>()?;
         // A trailing hypothesis nothing puts in its register — or only a call's
@@ -163,13 +166,17 @@ impl Builder<'_> {
     /// another call's leftover is not written; no vector register written
     /// (its kind would be a guess). The function's own result passes through.
     ///
-    /// Win64 only, and with a register left over: x86 imports take their
-    /// arguments on the stack — at the jump they are the caller's own
-    /// incoming ones, which no register shows — and with all four registers
-    /// written a fifth argument could be on the stack too.
+    /// Win64: with a register left over — with all four registers written a
+    /// fifth argument could be on the stack too.
+    ///
+    /// x86: imports take their arguments on the stack, and at the jump those
+    /// are the function's own incoming ones (a thunk `jmp [strstr]`): the
+    /// import takes this function's own stack parameters, each as its slot
+    /// holds it at the jump. Not when the function writes `ecx`/`edx` before
+    /// the jump — the import might take them, which nothing shows.
     fn placed_at_jump(&mut self, bi: usize, oi: usize) -> Option<Signature> {
         if self.abi.bits != 64 {
-            return None;
+            return self.x86_passed_through(bi, oi);
         }
         let block = self.ssa.blocks[bi].id;
         let written = |b: &mut Self, r: Varnode| {
@@ -208,6 +215,29 @@ impl Builder<'_> {
         }
         sig.ret = self.self_sig.ret;
         sig.confidence = Confidence::Hypothesis;
+        Some(sig)
+    }
+
+    /// x86: the signature of an undeclared import an x86 tail jump enters —
+    /// this function's own stack parameters, when no register argument
+    /// (`ecx`, `edx`) is written before the jump ([`Self::placed_at_jump`]).
+    fn x86_passed_through(&mut self, bi: usize, oi: usize) -> Option<Signature> {
+        if self.self_sig.confidence == Confidence::Unknown
+            || self.self_sig.params.iter().any(|p| !matches!(p.loc, ParamLoc::Stack { .. }))
+        {
+            return None;
+        }
+        let block = self.ssa.blocks[bi].id;
+        let written = self.abi.fastcall_args.iter().any(|&r| {
+            reaching_in(&self.sites, self.ssa, block, oi, r)
+                .iter()
+                .any(|&v| matches!(self.ssa.values[v.index()].origin, Origin::Op | Origin::Phi))
+        });
+        if written {
+            return None;
+        }
+        let mut sig = self.self_sig.clone();
+        sig.out_params.clear();
         Some(sig)
     }
 }

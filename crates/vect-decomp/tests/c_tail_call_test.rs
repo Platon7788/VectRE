@@ -143,3 +143,52 @@ fn an_x86_import_tail_jump_stays_a_transfer() {
         high.blocks
     );
 }
+
+/// An x86 import thunk `jmp [__imp_strstr]` (lua-x86-O2 0x42c41c): at the
+/// jump the import's stack arguments are the thunk's own incoming ones, so
+/// it passes its two stack parameters through — `return strstr(a0, a1);`.
+#[test]
+fn an_x86_import_thunk_passes_its_stack_parameters_through() {
+    const SLOT32: u64 = common::ORIGIN32 + 0x2000;
+    let mut a = CodeAssembler::new(32).unwrap();
+    a.jmp(dword_ptr(SLOT32)).unwrap();
+    let bytes = a.assemble(origin(32)).unwrap();
+    let code = Slice { base: origin(32), bytes };
+    let dis = Disassembler::new(32).unwrap();
+    let cfg = recover_cfg(&code, &dis, code.base, None);
+    let lifter = X86Lifter::new(32);
+    let low = lift_function(&code, &dis, &cfg, &lifter);
+    let mut ssa = build_ssa(&low, &cfg, &lifter.layout()).unwrap();
+    run_passes(&mut ssa);
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    // The thunk's signature as its callers show it: cdecl, two words.
+    let mut sig = Signature::bottom(&abi);
+    sig.convention = vect_decomp::Convention::Cdecl;
+    sig.convention_confidence = Confidence::Confirmed;
+    for index in 0..2 {
+        sig.params.push(Param {
+            index,
+            loc: ParamLoc::Stack { offset: 4 + 4 * index as i64 },
+            kind: ValueKind::Int,
+            size: 4,
+            confidence: Confidence::Confirmed,
+        });
+    }
+    sig.ret = Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Confirmed });
+    sig.confidence = Confidence::Confirmed;
+    let mut high = build_high(&ssa, &frame, &abi, &sig, &[], budget()).value;
+    assert!(
+        high.blocks.iter().flat_map(|b| &b.stmts).any(|s| matches!(
+            s,
+            Stmt::Call { target: CallTarget::TailInd(_), args, .. } if args.len() == 2
+        )),
+        "{:?}",
+        high.blocks
+    );
+    simplify(&mut high, &mut Meter::new(budget())).unwrap();
+    let st = build_structure(&high, Some(&ssa), None, budget()).value;
+    let c = emit_c(&high, &st, &sig, code.base, 32, None);
+    assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
+    assert!(c.text.contains("(a0, a1)"), "{}", c.text);
+}

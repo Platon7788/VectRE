@@ -328,7 +328,10 @@ impl Product for Decompile {
     /// пересылки double подняты, `ST0` — вещественный возврат x86. 44 —
     /// `ST0` портит вызов только на x86 (Win64 без слота x87). 45 — слот
     /// стека x87 держит double целиком: не «шире регистра», имя `st0..st7`.
-    const VERSION: u32 = 45;
+    /// 46 — x86 хвостовой переход в импорт без объявления (переходник
+    /// `jmp [strstr]`) передаёт свои стековые параметры: `return strstr(a0,
+    /// a1);`; стековый параметр цели читается в слоте кадра у перехода.
+    const VERSION: u32 = 46;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

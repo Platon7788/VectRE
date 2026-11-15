@@ -1,6 +1,15 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (x87 double moves and ST0 returns, 2026-11-15) — stack arguments of tail calls (2026-11-15):
+#   lua-x64-O2 copied 7908->7912, bytes 1449980->1450216 (codearith copied 14->15: `return sub_140006D70(a0, v109,
+#   a2, a3, a4, a5);` — the fifth and sixth arguments are the stack slots at the jump, a transfer before); x86 rows
+#   unchanged (the newly complete x86 functions are thunks below the listing thresholds). Cause: a tail call takes a
+#   stack parameter of its target from the frame slot at the jump when the SP there is known; an x86 tail jump into
+#   an undeclared import (thunk `jmp [__imp_strstr]`) passes the function's own stack parameters through (`return
+#   strstr(a0, a1);`) unless `ecx`/`edx` are written before it; results of the same kind agree (float too).
+#   lua-x86 census partial: O2 277 -> 227, Od 214 -> 162. oracle 2' / 2'' diverged 0; oracle 3 zero.
+#
 # Net change vs the previous record (constant vector variables sliced, 2026-11-15) — x87 double moves and ST0 returns (2026-11-15):
 #   lua-x86-O2 goto 177->194, copied 8596->8912, bytes 1203050->1295854; lua-x86-Od goto 114->130, copied 6994->7369,
 #   bytes 1761505->1921794; lua-x64-Od bytes 2705229->2705235 (no row); lua-x64-O2 unchanged. Growth is functions
@@ -336,7 +345,7 @@
 #   a later call clobbers the slot): whole functions that were partial or cut at a chunk boundary are now
 #   complete and printed whole (lua-x64-O2 High partial 563 -> 24 of 830), so more C and more gotos are
 #   counted, not worse C for the same code.
-lua-x64-O2.exe	*	279	7908	1449980	
+lua-x64-O2.exe	*	279	7912	1450216	
 lua-x64-O2.exe	addliteral	8	58	14543	BuilderLimit
 lua-x64-O2.exe	arith	6	0	3371	BuilderLimit
 lua-x64-O2.exe	basicgetobjname	0	159	10936	
@@ -345,7 +354,7 @@ lua-x64-O2.exe	checkHeader	1	16	6411	BuilderLimit
 lua-x64-O2.exe	check_readonly	5	37	3158	BuilderLimit
 lua-x64-O2.exe	checktab	3	53	3486	BuilderLimit
 lua-x64-O2.exe	close_func	1	10	3811	BuilderLimit
-lua-x64-O2.exe	codearith	2	14	1337	BuilderLimit
+lua-x64-O2.exe	codearith	2	15	1381	BuilderLimit
 lua-x64-O2.exe	codeorder	9	19	6416	BuilderLimit
 lua-x64-O2.exe	constfolding	0	70	7177	
 lua-x64-O2.exe	constructor	2	30	7107	BuilderLimit
