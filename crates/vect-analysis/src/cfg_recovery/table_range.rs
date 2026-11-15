@@ -18,15 +18,16 @@ pub(super) fn guard(
     insns: &BTreeMap<u64, Insn>,
     jump: u64,
 ) -> Option<vect_disasm::GuardedTable> {
+    // cmp, ja, up to MAX_BETWEEN scheduled instructions, a load, the jump.
     let tail: Vec<_> = insns
         .range(..=jump)
         .rev()
-        .take(4)
+        .take(vect_disasm::TABLE_GUARD_MAX_BETWEEN + 4)
         .map(|(&a, i)| Some((a, code.bytes_at(a, usize::from(i.len))?)))
         .collect::<Option<Vec<_>>>()?;
     let packed: Vec<_> = tail.iter().rev().map(|(a, b)| (*a, b.as_ref())).collect();
-    dis.guarded_jump_table(&packed)
-        .or_else(|| dis.guarded_jump_table(packed.get(packed.len().checked_sub(3)?..)?))
+    // The shortest window starting at a guard.
+    (3..=packed.len()).find_map(|k| dis.guarded_jump_table(&packed[packed.len() - k..]))
 }
 
 pub(super) fn guarded_slots(

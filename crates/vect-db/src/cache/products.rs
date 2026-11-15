@@ -106,10 +106,13 @@ plain!(Functions, 0, "functions", "funcs", 3, Later, true, Vec<u64>);
 // F30c: 3 — отчёт о сбое /GS с наблюдённым rdex невозвратом — затравка
 // точки (`crt_noreturn`); x86-проба alloca сдвигает `esp` в Low.
 // purge-infer: 4 — `SelfTerminate` и `RpcRaiseException` (см. `CfgOf`).
-plain!(NoReturn, 2, "noreturn_functions", "noret", 4, Later, true, Vec<u64>);
+// guard-between: 5 — таблица переходов, между охраной которой и переходом
+// стоят `push` (см. `CfgOf`).
+plain!(NoReturn, 2, "noreturn_functions", "noret", 5, Later, true, Vec<u64>);
 // Задача purge-infer: 4 — `StackEffect` вместо `Option<u32>`: функция,
 // пишущая SP из памяти (`__EH_prolog3`), — не «ret 0», а `Reshapes`.
-plain!(StackPurge, 3, "stack_purge", "purge", 4, Now, false, vect_analysis::StackEffect);
+// guard-between: 5 (см. `CfgOf`).
+plain!(StackPurge, 3, "stack_purge", "purge", 5, Now, false, vect_analysis::StackEffect);
 // CS-1: версия 2 — поле `summary` (локальная сводка); CS-2: 3 — зависимости
 // регистров и транзитивные входы сводки (`deps`, `passes`); F30: 4.
 // F30c: Local 5, Calls 3, Sig 3 — сдвиг x86-пробы alloca в Low, кадр видит
@@ -146,9 +149,11 @@ plain!(StackPurge, 3, "stack_purge", "purge", 4, Now, false, vect_analysis::Stac
 // байты, снятые сразу за ним (`frame_dead::arguments_window`).
 // byte-demand: Local 18, Calls 14, Sig 17 — входной регистр читается, только
 // если настоящая операция требует его именуемый байт (через φ и сборки).
-plain!(Local, 5, "local_facts", "local", 18, Now, false, LocalFacts);
-plain!(Calls, 6, "call_facts", "calls", 14, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 17, Later, false, Partial<Signature>);
+// guard-between: Local 19, Calls 15, Sig 18 — границы таблицы переходов с
+// `push` между охраной и переходом (см. `CfgOf`).
+plain!(Local, 5, "local_facts", "local", 19, Now, false, LocalFacts);
+plain!(Calls, 6, "call_facts", "calls", 15, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 18, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -186,7 +191,10 @@ impl Product for CfgOf {
     // F30c: 3 — то же для отчёта о сбое /GS (`crt_noreturn`).
     // purge-infer: 4 — `TerminateProcess` своего процесса и
     // `RpcRaiseException` кончают блок (`SelfTerminate`).
-    const VERSION: u32 = 4;
+    // guard-between: 5 — охрана таблицы переходов доказывает её границу и
+    // через `push` между `ja` и `jmp` (MSVC); прежде таблицу дочитывали до
+    // соседней, и блок получал чужие цели.
+    const VERSION: u32 = 5;
     const CHECK: Check = Check::Now;
     type Value = Cfg;
     fn encode(v: &Cfg) -> Option<Vec<u8>> {
@@ -208,8 +216,9 @@ impl Product for CallPurges {
     /// 3 — purge-infer: снятия импортов и `call reg` выводятся из баланса
     /// стека (только доказанные, `purge_infer_gate`). 4 — снятие импорта по
     /// декорированному имени (`__thiscall`/`__stdcall` MSVC, `_Name@N`),
-    /// в том числе через переходник `jmp [slot]`.
-    const VERSION: u32 = 4;
+    /// в том числе через переходник `jmp [slot]`. 5 — guard-between (см.
+    /// `CfgOf`).
+    const VERSION: u32 = 5;
     const CHECK: Check = Check::Now;
     type Value = ImageHashMap<u64, u32>;
     fn encode(v: &Self::Value) -> Option<Vec<u8>> {
@@ -280,8 +289,10 @@ impl Product for Decompile {
     /// вызов без сигнатуры, чей регистр возврата читают, — с результатом;
     /// остаток регистра возврата, который прошлый вызов не возвращает, — не
     /// аргумент вызова без сигнатуры. 34 — сигнатуры по байтовому спросу
-    /// входных регистров (`signature::entry_uses`).
-    const VERSION: u32 = 34;
+    /// входных регистров (`signature::entry_uses`). 35 — узкий стековый
+    /// параметр, положенный целым словом (`push 0` для `char`), — аргумент;
+    /// границы таблицы переходов с `push` между охраной и переходом.
+    const VERSION: u32 = 35;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

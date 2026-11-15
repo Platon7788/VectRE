@@ -1,6 +1,13 @@
 //! Proven local range of a directly indexed, unsigned-guarded jump table.
 use crate::Disassembler;
-use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{
+    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
+    OpKind, Register,
+};
+
+/// Most instructions between the guard and the jump (`push ebx; push esi`
+/// MSVC schedules there).
+pub const MAX_BETWEEN: usize = 4;
 
 /// A range proven by the immediate fall-through of an unsigned range guard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,9 +23,14 @@ pub struct GuardedTable {
 }
 
 impl Disassembler {
-    /// Recognize `cmp selector,k; ja[e] default; [mov index,selector]; jmp [table+index*ptr]`.
-    /// Only adjacent instructions with an unchanged register/frame selector qualify.
-    /// The caller must additionally reject other entries into the admitted path.
+    /// Recognize `cmp selector,k; ja[e] default; [between…]; [mov index,selector];
+    /// jmp [table+index*ptr]`. Only adjacent instructions with an unchanged
+    /// register/frame selector qualify. Up to [`MAX_BETWEEN`] instructions may
+    /// sit after the guard (`cmp ecx,0Ah; ja L; push ebx; push esi; jmp
+    /// [ecx*4+T]`): they fall through and write neither the index nor the
+    /// selector register; a frame-slot selector admits none (a push moves the
+    /// slot). The caller must additionally reject other entries into the
+    /// admitted path.
     pub fn guarded_jump_table(&self, bytes: &[(u64, &[u8])]) -> Option<GuardedTable> {
         let mut v = Vec::new();
         for &(addr, raw) in bytes {
@@ -38,11 +50,33 @@ impl Disassembler {
         {
             return None;
         }
-        let (cmp, branch, load) = match v.as_slice() {
-            [cmp, branch, jump] if jump.ip() == j.ip() => (cmp, branch, None),
-            [cmp, branch, load, _] => (cmp, branch, Some(load)),
-            _ => return None,
+        let [cmp, branch, rest @ .., _] = v.as_slice() else { return None };
+        // The last instruction before the jump loads the index from the
+        // selector, or the selector is the index itself.
+        let loads = |i: &Instruction| {
+            i.mnemonic() == Mnemonic::Mov
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register() == j.memory_index()
+                && match (cmp.op0_kind(), i.op1_kind()) {
+                    (OpKind::Register, OpKind::Register) => cmp.op0_register() == i.op1_register(),
+                    (OpKind::Memory, OpKind::Memory) => same_frame_slot(cmp, i),
+                    _ => false,
+                }
         };
+        let (between, load) = match rest {
+            [between @ .., load] if loads(load) => (between, Some(load)),
+            _ => (rest, None),
+        };
+        if between.len() > MAX_BETWEEN
+            || (!between.is_empty() && cmp.op0_kind() != OpKind::Register)
+            || between.iter().any(|i| {
+                i.flow_control() != FlowControl::Next
+                    || writes(i, j.memory_index())
+                    || writes(i, cmp.op0_register())
+            })
+        {
+            return None;
+        }
         if v.windows(2).any(|w| w[0].next_ip() != w[1].ip())
             || cmp.mnemonic() != Mnemonic::Cmp
             || !matches!(branch.mnemonic(), Mnemonic::Ja | Mnemonic::Jae)
@@ -51,20 +85,8 @@ impl Disassembler {
         {
             return None;
         }
-        let selector_matches = if let Some(load) = load {
-            load.mnemonic() == Mnemonic::Mov
-                && load.op0_kind() == OpKind::Register
-                && load.op0_register() == j.memory_index()
-                && match (cmp.op0_kind(), load.op1_kind()) {
-                    (OpKind::Register, OpKind::Register) => {
-                        cmp.op0_register() == load.op1_register()
-                    }
-                    (OpKind::Memory, OpKind::Memory) => same_frame_slot(cmp, load),
-                    _ => false,
-                }
-        } else {
-            cmp.op0_kind() == OpKind::Register && cmp.op0_register() == j.memory_index()
-        };
+        let selector_matches = load.is_some()
+            || (cmp.op0_kind() == OpKind::Register && cmp.op0_register() == j.memory_index());
         let width = match cmp.op0_kind() {
             OpKind::Register => cmp.op0_register().size(),
             OpKind::Memory => cmp.memory_size().size(),
@@ -85,6 +107,21 @@ impl Disassembler {
             fall: branch.next_ip(),
         })
     }
+}
+
+/// Whether `i` may write any part of `reg` (`Register::None`: never).
+fn writes(i: &Instruction, reg: Register) -> bool {
+    if reg == Register::None {
+        return false;
+    }
+    let mut factory = InstructionInfoFactory::new();
+    factory.info(i).used_registers().iter().any(|u| {
+        u.register().full_register() == reg.full_register()
+            && matches!(
+                u.access(),
+                OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+            )
+    })
 }
 
 fn same_frame_slot(a: &Instruction, b: &Instruction) -> bool {

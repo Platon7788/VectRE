@@ -252,7 +252,8 @@ pub(super) fn operand_at_place(
             let private = offset.checked_add(i64::from(size)).is_some_and(|end| end <= floor);
             let crossable =
                 |at: u64| private && crate::frame_dead::above_arguments(frame, abi, at, offset);
-            stored_at(ssa, frame, bi, oi, offset, size, private, &crossable, meter)
+            let word = Slot { offset, size, word: abi.ptr };
+            stored_at(ssa, frame, bi, oi, word, private, &crossable, meter)
         }
         ArgPlace::Unknown => None,
     }
@@ -302,7 +303,20 @@ fn escape_floor(ssa: &SsaFunc, frame: &Frame, abi: &Abi) -> i64 {
     })
 }
 
-/// Every predecessor must provide the same full-width store. Unknown aliases
+/// An outgoing stack argument: its offset, the bytes the callee reads, and
+/// the stack word it sits in.
+#[derive(Clone, Copy)]
+struct Slot {
+    offset: i64,
+    size: u16,
+    word: u16,
+}
+
+/// Every predecessor must provide the same store of the argument: of its
+/// own width, or of the whole stack word starting at it — a narrow parameter
+/// passed in a word (`push 0` for a `char`), whose low bytes the callee reads
+/// on a little-endian stack; the argument is that word, as a register
+/// argument is ([`super::Builder::register_word`]). Unknown aliases
 /// and loops remain unresolved; the bounded walk never assumes a zero. A call
 /// is crossed only when `crossable` proves it cannot reach the slot: no
 /// escaped frame address covers it and it lies above the call's arguments
@@ -313,12 +327,12 @@ fn stored_at(
     frame: &Frame,
     bi: usize,
     oi: usize,
-    offset: i64,
-    size: u16,
+    slot: Slot,
     private: bool,
     crossable: &dyn Fn(u64) -> bool,
     meter: &mut Meter,
 ) -> Option<Operand> {
+    let Slot { offset, size, word } = slot;
     if size == 0 {
         return None;
     }
@@ -372,7 +386,7 @@ fn stored_at(
             };
             let stored_end = address.checked_add(i64::from(width))?;
             if address < end && offset < stored_end {
-                if address != offset || width != size {
+                if address != offset || (width != size && (width < size || width > word)) {
                     return None;
                 }
                 found = Some(value);
