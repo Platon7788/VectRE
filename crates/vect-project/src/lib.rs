@@ -510,7 +510,8 @@ impl Project {
     }
 
     fn init_empty(file: std::fs::File, dir: PathBuf) -> Result<Self, Error> {
-        let db = Database::builder().create_file(file).map_err(Error::from_redb)?;
+        let backend = redb::backends::FileBackend::new(file).map_err(Error::from_redb)?;
+        let db = Database::builder().create_with_backend(backend).map_err(Error::from_redb)?;
         let created =
             SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let txn = db.begin_write().map_err(Error::from_redb)?;
