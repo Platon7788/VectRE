@@ -1,7 +1,7 @@
 # VectRE
 
 ## Stack
-Rust 2024 (edition 2024, toolchain: stable, MSRV 1.99 — the same as `../remu64`). Salsa 2026 for the
+Rust 2024 (edition 2024, toolchain: stable, MSRV 1.100 — the same as `../remu64`). Salsa 2026 for the
 incremental DB, egui 0.36.2 (`winit` + `egui-wgpu`) for the shell, redb
 for the `.vectre` project journal. Three binaries: `vect-ui` (GUI, one
 instance per installation and user, `--new-instance` for a second window;

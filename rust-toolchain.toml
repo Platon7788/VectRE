@@ -6,7 +6,7 @@
 # remu64 with an older compiler as soon as stable moves, and the first time
 # remu64 raised its MSRV this workspace would stop building.
 #
-# The MSRV is `rust-version` in Cargo.toml (1.99 — the same floor as remu64)
+# The MSRV is `rust-version` in Cargo.toml (1.100 — the same floor as remu64)
 # and moves only when remu64's does. Cost of `stable`: a new release can bring
 # clippy lints that turn `cargo xtask check` red without a change here.
 [toolchain]
