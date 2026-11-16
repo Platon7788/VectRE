@@ -153,8 +153,17 @@ impl Builder<'_> {
             &mut self.meter,
         )
         .is_some()
-            || matches!(place, ArgPlace::Reg(r)
-                if args::merged_versions(self.ssa, &self.sites, bi, oi, r).is_some())
+            || args::merged_at_place(
+                self.ssa,
+                self.frame,
+                self.abi,
+                bi,
+                oi,
+                place,
+                &self.sites,
+                &mut self.meter,
+            )
+            .is_some()
             || self.passed_on_param(bi, oi, place).is_some()
     }
 

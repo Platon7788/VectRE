@@ -335,7 +335,9 @@ impl Product for Decompile {
     /// `jmp [strstr]`) передаёт свои стековые параметры: `return strstr(a0,
     /// a1);`; стековый параметр цели читается в слоте кадра у перехода.
     /// 47 — стековый параметр шире слова накрывает следующее слово.
-    const VERSION: u32 = 47;
+    /// 48 — стековый аргумент, записанный по-разному на путях до вызова
+    /// (`push 1` / `push 2`), — переменная слияния, как регистровый.
+    const VERSION: u32 = 48;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

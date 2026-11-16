@@ -44,11 +44,14 @@ pub(super) fn collect_uses(
                         operand_at_place(ssa, frame, abi, bi, oi, place, sites, meter)
                     {
                         add(&mut uses, v, bi, oi, false);
-                    } else if let ArgPlace::Reg(r) = place {
-                        // A merged argument reads each version at the end of
+                    } else {
+                        // A merged argument reads each value at the end of
                         // its predecessor (`Builder::merged_arg`).
-                        for (p, v) in merged_versions(ssa, sites, bi, oi, r).into_iter().flatten() {
-                            add(&mut uses, v, p, ssa.blocks[p].ops.len(), false);
+                        let merged = merged_at_place(ssa, frame, abi, bi, oi, place, sites, meter);
+                        for (p, v) in merged.into_iter().flatten() {
+                            if let Operand::Value(v) = v {
+                                add(&mut uses, v, p, ssa.blocks[p].ops.len(), false);
+                            }
                         }
                     }
                 }

@@ -246,17 +246,100 @@ pub(super) fn operand_at_place(
             _ => None,
         },
         ArgPlace::Frame { offset, size } => {
-            let floor = *sites.escape_floor.get_or_init(|| escape_floor(ssa, frame, abi));
-            // Слот целиком ниже всех утёкших адресов кадра — запись по
-            // чужому указателю его не касается.
-            let private = offset.checked_add(i64::from(size)).is_some_and(|end| end <= floor);
+            let (slot, private) = frame_slot(ssa, frame, abi, sites, offset, size);
             let crossable =
                 |at: u64| private && crate::frame_dead::above_arguments(frame, abi, at, offset);
-            let word = Slot { offset, size, word: abi.ptr };
-            stored_at(ssa, frame, bi, oi, word, private, &crossable, meter)
+            stored_at(ssa, frame, bi, oi, slot, private, &crossable, meter)
         }
         ArgPlace::Unknown => None,
     }
+}
+
+/// The outgoing stack slot at `offset` and whether it is private: wholly
+/// below every escaped frame address, so no store through a foreign pointer
+/// touches it.
+fn frame_slot(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    sites: &SiteCtx,
+    offset: i64,
+    size: u16,
+) -> (Slot, bool) {
+    let floor = *sites.escape_floor.get_or_init(|| escape_floor(ssa, frame, abi));
+    let private = offset.checked_add(i64::from(size)).is_some_and(|end| end <= floor);
+    (Slot { offset, size, word: abi.ptr }, private)
+}
+
+/// The value of `place` leaving each predecessor of block `bi`, when paths
+/// joining before the call at `oi` set it differently and no one operand
+/// reaches it ([`operand_at_place`]): a register ([`merged_versions`]) or an
+/// outgoing stack slot ([`stack_merge`]). High writes a variable at the end
+/// of each predecessor, as a φ's edge writes are (`Builder::merged_arg`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn merged_at_place(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    bi: usize,
+    oi: usize,
+    place: ArgPlace,
+    sites: &SiteCtx,
+    meter: &mut Meter,
+) -> Option<Vec<(usize, Operand)>> {
+    match place {
+        ArgPlace::Reg(r) => Some(
+            merged_versions(ssa, sites, bi, oi, r)?
+                .into_iter()
+                .map(|(p, v)| (p, Operand::Value(v)))
+                .collect(),
+        ),
+        ArgPlace::Frame { offset, size } => {
+            stack_merge(ssa, frame, abi, bi, oi, offset, size, sites, meter)
+        }
+        ArgPlace::Unknown => None,
+    }
+}
+
+/// The store of an outgoing stack argument leaving each predecessor of
+/// block `bi`, when they differ: x86 `f(c ? 1 : 2)` compiled as a `push` on
+/// each branch before one `call`. The ops of `bi` before `oi` leave the slot
+/// alone, and every predecessor has its own unique store ([`stored_at`],
+/// with the same rules for aliases and crossed calls); at least two of them
+/// differ (one store on every path is [`operand_at_place`]'s answer).
+#[allow(clippy::too_many_arguments)]
+fn stack_merge(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    bi: usize,
+    oi: usize,
+    offset: i64,
+    size: u16,
+    sites: &SiteCtx,
+    meter: &mut Meter,
+) -> Option<Vec<(usize, Operand)>> {
+    let block = ssa.blocks.get(bi)?;
+    if size == 0 || block.id == ssa.entry || block.preds.len() < 2 {
+        return None;
+    }
+    let (slot, private) = frame_slot(ssa, frame, abi, sites, offset, size);
+    let crossable = |at: u64| private && crate::frame_dead::above_arguments(frame, abi, at, offset);
+    if !matches!(scan_block(ssa, frame, block, oi, slot, private, &crossable, meter), Scan::Clear) {
+        return None;
+    }
+    let mut out: Vec<(usize, Operand)> = Vec::new();
+    for &pred in &block.preds {
+        let p = pred.index();
+        if p == bi || out.iter().any(|&(q, _)| q == p) {
+            continue;
+        }
+        let end = ssa.blocks.get(p)?.ops.len();
+        let value = stored_at(ssa, frame, p, end, slot, private, &crossable, meter)?;
+        out.push((p, value));
+    }
+    let first = out.first()?.1;
+    out.iter().any(|&(_, v)| v != first).then_some(out)
 }
 
 /// The version of `slot` leaving each predecessor of block `bi`, when
@@ -332,11 +415,9 @@ fn stored_at(
     crossable: &dyn Fn(u64) -> bool,
     meter: &mut Meter,
 ) -> Option<Operand> {
-    let Slot { offset, size, word } = slot;
-    if size == 0 {
+    if slot.size == 0 {
         return None;
     }
-    let end = offset.checked_add(i64::from(size))?;
     let mut pending = vec![(bi, oi, false)];
     let mut active = HashSet::new();
     let mut proven = HashSet::new();
@@ -355,44 +436,11 @@ fn stored_at(
             return None;
         }
         let block = ssa.blocks.get(bi)?;
-        let mut found = None;
-        for op in block.ops.get(..oi)?.iter().rev() {
-            meter.spend_ops(1).ok()?;
-            if matches!(op.code, OpCode::Call | OpCode::CallInd) && crossable(op.addr) {
-                continue;
-            }
-            if matches!(op.code, OpCode::Call | OpCode::CallInd | OpCode::Intrinsic(_)) {
-                return None;
-            }
-            if op.code != OpCode::Store {
-                continue;
-            }
-            let address = match op.inputs.first()? {
-                Operand::Value(v) => match frame.rel.get(v.index())? {
-                    Rel::Known(k) => *k,
-                    // Не от SP, и адрес кадра не утекал — не наш слот.
-                    Rel::Top if private => continue,
-                    _ => return None,
-                },
-                // Absolute stores cannot be proven disjoint from the stack —
-                // unless no frame address ever escaped.
-                Operand::Const { .. } if private => continue,
-                Operand::Const { .. } => return None,
-            };
-            let value = *op.inputs.get(1)?;
-            let width = match value {
-                Operand::Value(v) => ssa.values.get(v.index())?.size,
-                Operand::Const { size, .. } => size,
-            };
-            let stored_end = address.checked_add(i64::from(width))?;
-            if address < end && offset < stored_end {
-                if address != offset || (width != size && (width < size || width > word)) {
-                    return None;
-                }
-                found = Some(value);
-                break;
-            }
-        }
+        let found = match scan_block(ssa, frame, block, oi, slot, private, crossable, meter) {
+            Scan::Found(value) => Some(value),
+            Scan::Clear => None,
+            Scan::Blocked => return None,
+        };
         if let Some(value) = found {
             if result.is_some_and(|old| old != value) {
                 return None;
@@ -420,6 +468,76 @@ fn stored_at(
         }
     }
     result
+}
+
+/// What the ops of `block` before `oi` say about `slot`, read backwards.
+enum Scan {
+    /// The last store covering the slot, of an accepted width ([`stored_at`]).
+    Found(Operand),
+    /// Nothing touches the slot: the answer is in the predecessors.
+    Clear,
+    /// An alias, a barrier or a partial store: no answer.
+    Blocked,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_block(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    block: &vect_ir::SsaBlock,
+    oi: usize,
+    slot: Slot,
+    private: bool,
+    crossable: &dyn Fn(u64) -> bool,
+    meter: &mut Meter,
+) -> Scan {
+    let Slot { offset, size, word } = slot;
+    let Some(end) = offset.checked_add(i64::from(size)) else { return Scan::Blocked };
+    let Some(ops) = block.ops.get(..oi) else { return Scan::Blocked };
+    for op in ops.iter().rev() {
+        if meter.spend_ops(1).is_err() {
+            return Scan::Blocked;
+        }
+        if matches!(op.code, OpCode::Call | OpCode::CallInd) && crossable(op.addr) {
+            continue;
+        }
+        if matches!(op.code, OpCode::Call | OpCode::CallInd | OpCode::Intrinsic(_)) {
+            return Scan::Blocked;
+        }
+        if op.code != OpCode::Store {
+            continue;
+        }
+        let address = match op.inputs.first() {
+            Some(Operand::Value(v)) => match frame.rel.get(v.index()) {
+                Some(Rel::Known(k)) => *k,
+                // Не от SP, и адрес кадра не утекал — не наш слот.
+                Some(Rel::Top) if private => continue,
+                _ => return Scan::Blocked,
+            },
+            // Absolute stores cannot be proven disjoint from the stack —
+            // unless no frame address ever escaped.
+            Some(Operand::Const { .. }) if private => continue,
+            _ => return Scan::Blocked,
+        };
+        let Some(&value) = op.inputs.get(1) else { return Scan::Blocked };
+        let width = match value {
+            Operand::Value(v) => match ssa.values.get(v.index()) {
+                Some(v) => v.size,
+                None => return Scan::Blocked,
+            },
+            Operand::Const { size, .. } => size,
+        };
+        let Some(stored_end) = address.checked_add(i64::from(width)) else {
+            return Scan::Blocked;
+        };
+        if address < end && offset < stored_end {
+            if address != offset || (width != size && (width < size || width > word)) {
+                return Scan::Blocked;
+            }
+            return Scan::Found(value);
+        }
+    }
+    Scan::Clear
 }
 
 impl Builder<'_> {
@@ -460,8 +578,17 @@ impl Builder<'_> {
                     || leftover_register(ssa, abi, &self.sites, bi, oi, p, own(p))
                     || (operand_at_place(ssa, frame, abi, bi, oi, p, &self.sites, &mut self.meter)
                         .is_none()
-                        && !matches!(p, ArgPlace::Reg(r)
-                            if merged_versions(ssa, &self.sites, bi, oi, r).is_some()))
+                        && merged_at_place(
+                            ssa,
+                            frame,
+                            abi,
+                            bi,
+                            oi,
+                            p,
+                            &self.sites,
+                            &mut self.meter,
+                        )
+                        .is_none())
             })
         {
             places.pop();
@@ -600,24 +727,31 @@ impl Builder<'_> {
         (self.intern(ExprKind::Var(id)), false)
     }
 
-    /// A register argument merged from several paths ([`merged_versions`]):
-    /// a variable written at the end of each predecessor with the version
+    /// An argument merged from several paths ([`merged_at_place`]): a
+    /// variable written at the end of each predecessor with the value
     /// leaving it, as a φ's edge writes are — not the value of one path.
     fn merged_arg(&mut self, bi: usize, oi: usize, place: ArgPlace) -> Option<ExprId> {
-        let ArgPlace::Reg(slot) = place else { return None };
-        let leaving = merged_versions(self.ssa, &self.sites, bi, oi, slot)?;
+        let (ssa, frame, abi) = (self.ssa, self.frame, self.abi);
+        let leaving =
+            merged_at_place(ssa, frame, abi, bi, oi, place, &self.sites, &mut self.meter)?;
         let id = VarId(self.vars.len() as u32);
-        let size = if self.abi.bits == 32 && slot.offset < 128 {
-            slot.size.min(self.abi.ptr)
-        } else {
-            slot.size
+        let (name, size, origin) = match place {
+            ArgPlace::Reg(slot) => {
+                let size = if abi.bits == 32 && slot.offset < 128 {
+                    slot.size.min(abi.ptr)
+                } else {
+                    slot.size
+                };
+                let name = format!("merged_{}_{}", slot.offset, id.0);
+                (name, size, VarOrigin::LiveOut { slot: slot.offset })
+            }
+            ArgPlace::Frame { offset, size } => {
+                let name = format!("merged_arg_{}_{}", offset.unsigned_abs(), id.0);
+                (name, size, VarOrigin::Scratch)
+            }
+            ArgPlace::Unknown => return None,
         };
-        self.vars.push(Var {
-            id,
-            name: format!("merged_{}_{}", slot.offset, id.0),
-            hint: TypeHint::Unknown { size },
-            origin: VarOrigin::LiveOut { slot: slot.offset },
-        });
+        self.vars.push(Var { id, name, hint: TypeHint::Unknown { size }, origin });
         self.phi.push(false);
         self.merge_writes.extend(leaving.into_iter().map(|(p, v)| (p, id, v)));
         Some(self.intern(ExprKind::Var(id)))
@@ -628,7 +762,7 @@ impl Builder<'_> {
     /// after its φ edge writes.
     pub(super) fn place_merge_writes(&mut self) {
         for (p, dst, v) in std::mem::take(&mut self.merge_writes) {
-            let src = self.intern_operand(&Operand::Value(v));
+            let src = self.intern_operand(&v);
             let stmts = &self.blocks[p].stmts;
             let at = stmts
                 .iter()

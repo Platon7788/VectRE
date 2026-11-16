@@ -56,8 +56,10 @@ fn a_stack_store_in_the_predecessor_reaches_the_call() {
     assert_eq!(call_arg(&high.value), &ExprKind::Const { value: 7, size: 4 });
 }
 
+/// Different stores on the two paths are merged, not resolved to one of
+/// them nor to zero: a variable assigned 7 on one path and 9 on the other.
 #[test]
-fn conflicting_predecessor_stores_do_not_invent_zero() {
+fn conflicting_predecessor_stores_merge_without_inventing_zero() {
     let ssa = build(64, |a| {
         let mut alternate = a.create_label();
         let mut call = a.create_label();
@@ -74,9 +76,25 @@ fn conflicting_predecessor_stores_do_not_invent_zero() {
         a.ret()
     });
     let high = argument(&ssa);
-    assert!(!high.done, "conflicting arguments must remain partial");
-    assert!(matches!(call_arg(&high.value), ExprKind::Var(_)));
-    assert!(!high.diagnostics.is_empty());
+    assert!(high.done, "{:?}", high.diagnostics);
+    let &ExprKind::Var(v) = call_arg(&high.value) else {
+        panic!("the argument is no variable: {:#?}", high.value.blocks)
+    };
+    let mut written: Vec<u64> = high
+        .value
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .filter_map(|s| match s {
+            Stmt::Assign { dst, src, .. } if *dst == v => match high.value.expr(*src) {
+                ExprKind::Const { value, .. } => Some(*value),
+                other => panic!("{other:?}"),
+            },
+            _ => None,
+        })
+        .collect();
+    written.sort_unstable();
+    assert_eq!(written, [7, 9], "{:#?}", high.value.blocks);
 }
 
 #[test]

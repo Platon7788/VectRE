@@ -40,7 +40,7 @@ use remap::*;
 mod stack;
 mod store;
 
-use args::{ArgPlace, arg_places, merged_versions, operand_at_place};
+use args::{ArgPlace, arg_places, merged_at_place, operand_at_place};
 
 /// Индекс выражения в [`HighFunc::exprs`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -482,9 +482,9 @@ struct Builder<'a> {
     /// Нижняя граница утёкших адресов кадра ([`crate::frame_dead::escape_floor`]).
     escape_floor: Option<i64>,
     /// Edge writes of merged call arguments ([`Builder::merged_arg`]):
-    /// `(predecessor, merge variable, version leaving it)`, placed once every
+    /// `(predecessor, merge variable, value leaving it)`, placed once every
     /// block is built.
-    merge_writes: Vec<(usize, VarId, ValueId)>,
+    merge_writes: Vec<(usize, VarId, Operand)>,
     /// [`HighFunc::callee_writes`].
     callee_writes: Vec<(u64, usize, u16)>,
 }
