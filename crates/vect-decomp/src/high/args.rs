@@ -105,7 +105,7 @@ fn placed_by_call(frame: &Frame, abi: &Abi, sites: &SiteCtx, at: u64, place: Arg
 /// A register place whose value at the call is only another call's leftover
 /// (a volatile register the earlier call clobbered): the caller put nothing
 /// there, so a hypothesis position on it is no argument of this call (R17 —
-/// the one exception is a result passed on as is, [`passed_on`]).
+/// the one exception is a result passed on as is, [`crate::signature::passed_on`]).
 ///
 /// A path on which the register still holds its entry value counts as
 /// nothing placed too, when the register is not the caller's own parameter

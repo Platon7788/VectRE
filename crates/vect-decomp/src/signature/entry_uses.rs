@@ -54,7 +54,7 @@ pub(super) fn reads_above_the_register(abi: &Abi, slot: Varnode, op: &SsaOp, inp
 /// non-assembly op is demanded whole; a φ hands its demand to every argument
 /// (φ here are not made by reads — the builder snapshots every slot of every
 /// block, so a φ appears at joins where nobody needs the register); an
-/// assembly ([`assembles`]) hands each input exactly the bytes it supplies —
+/// assembly ([`assembles_slot`]) hands each input exactly the bytes it supplies —
 /// `SubPiece(x, k)` shifts the demand up by `k`, `Piece(hi, lo)` splits it at
 /// `lo`'s width. A loop rewriting `dl` (`mov dl, [m]; and dl, 0FCh`) joins
 /// whole register versions in φs; read through them only `dl` is demanded,

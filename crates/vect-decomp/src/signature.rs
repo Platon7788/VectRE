@@ -361,7 +361,7 @@ pub struct CallerSite {
 }
 
 /// Старшая половина возврата (`edx` на x86) у вызывающего после вызова —
-/// свидетельство ширины возврата цели ([`exit_paths::infer_return`]).
+/// свидетельство ширины возврата цели (`exit_paths::infer_return`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HighHalf {
     /// Не читает и дальше не отдаёт: для этого вызывающего возврат — слово.
@@ -505,7 +505,7 @@ fn fill(
     let entries = entry_values(ssa);
     let entry_slot = entry_slots(ssa);
     let va = varargs::va_floor(ssa, frame, abi, &calls, &entries);
-    let callee_at: FxHashMap<u64, &Signature> = callees.iter().copied().collect();
+    let callee_at: ImageHashMap<u64, &Signature> = callees.iter().copied().collect();
     let out_args = |op: &SsaOp| out_args_of(callee_at.get(&op.addr).copied());
     let used = entry_uses(ssa, frame, abi, &entry_slot, va, &out_args, meter)?;
     // Хвостовой переход отдаёт регистры цели, как вызов.

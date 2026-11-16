@@ -2,12 +2,12 @@
 //! print or evaluate it.
 //!
 //! The lifter keeps these instructions as `INTRINSIC` nodes numbered by their
-//! exact encoding ([`super::intrinsic`]). A consumer that wants their value —
+//! exact encoding (`super::intrinsic`). A consumer that wants their value —
 //! the C printer, which writes `double` arithmetic for them — asks here by
 //! that number instead of keeping its own table of encodings: the numbers are
 //! iced's, and this crate is the one that knows them.
 //!
-//! Node shape (see [`super::intrinsic`]): inputs are what the instruction
+//! Node shape (see `super::intrinsic`): inputs are what the instruction
 //! reads — the destination lane first when it is read, then the source — and
 //! the output is the destination lane. Every operation here except the
 //! two-operand arithmetic ignores the destination lane's old value, but the

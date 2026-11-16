@@ -188,9 +188,8 @@ fn all_signatures(db: &Database, img: ImageInput) -> Vec<(u64, Partial<Signature
 ///   точек вызова `main`, кроме первой, `placed` содержал позиции 0..3, и
 ///   `count()` у `one`/`two`/`three` держался на четырёх.
 ///
-/// У `main` `count()` — 3 при `confirmed_count()` 2, и это не пол, а факт:
-/// CRT зовёт `main(argc, argv, envp)` тремя аргументами, а читает `main`
-/// два. Свидетельство вызывающего по контракту ядра — `Hypothesis`.
+/// У `main` два параметра, как в исходнике: CRT кладёт и `envp` (`r8`), но
+/// полностью видимая функция, которая регистр не читает, его не берёт.
 #[test]
 fn signatures_of_calls_x64_od_match_the_source() {
     let c = open_corpus("calls-x64-Od.exe");
@@ -217,9 +216,8 @@ fn signatures_of_calls_x64_od_match_the_source() {
         assert_eq!(s.value.confirmed_count(), arity, "{name}: {:?}", s.value.params);
         assert_eq!(s.value.count(), arity, "{name}: {:?}", s.value.params);
     }
-    // `main(argc, argv, envp)` — CRT кладёт три, читает `main` два.
     let m = c.sig("main");
-    assert_eq!((m.value.count(), m.value.confirmed_count()), (3, 2), "{:?}", m.value.params);
+    assert_eq!((m.value.count(), m.value.confirmed_count()), (2, 2), "{:?}", m.value.params);
 
     // Пятый и шестой параметры `six` — на стеке, по смещениям Win64, и
     // подтверждены: `six` их читает.
@@ -368,10 +366,10 @@ fn the_three_x86_conventions_of_conv_are_read_off_the_stack_purge() {
     assert_eq!(unused_first.value.count(), 2, "{:?}", unused_first.value.params);
     assert_eq!(unused_first.value.params[0].confidence, Confidence::Hypothesis);
     assert_eq!(unused_first.value.params[1].confidence, Confidence::Confirmed);
-    // x87 в `main` лифтер не поднимает — отказ, а не сигнатура.
+    // x87 в `main` поднимается: сигнатура полная, `argv` не читается.
     let main = c.sig("main");
-    assert!(!main.done, "{:?}", main.diagnostics);
-    assert_eq!(main.value.convention, Convention::Unknown);
+    assert!(main.done, "{:?}", main.diagnostics);
+    assert_eq!(main.value.count(), 1, "{:?}", main.value.params);
 }
 
 /// `conv-x64-Od.exe`: на Win64 `__stdcall`/`__fastcall` компилятор
