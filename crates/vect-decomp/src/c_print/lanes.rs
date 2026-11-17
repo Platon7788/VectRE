@@ -8,24 +8,24 @@
 //! every read takes only its low bytes (`SubPiece(v, 0)` of at most `W`), the
 //! upper bytes are never observed: the variable is the `W`-byte value itself.
 //! Anything else — a φ that is read, an entry value, a direct whole-register
-//! read, a call result — keeps the variable as it is. On Win64 a vector
-//! variable passed to a call or returned is a scalar (`__m128` goes by
-//! reference): that read takes the low lane only. A φ nobody reads (the
-//! builder merging `xmm0` with a call's clobber at a join) does not count.
+//! read, a call result — keeps the variable as it is. A vector variable
+//! passed to a call or returned is a scalar: Win64 and x86 `__vectorcall`
+//! (the only register conventions with vector registers here) pass `__m128`
+//! by reference, so that read takes the low lane only. A φ nobody reads
+//! (the builder merging `xmm0` with a call's clobber at a join) does not
+//! count.
 use super::*;
 use smallvec::SmallVec;
 
 /// Upper bound on visited expression nodes (bounded like the other passes).
 const MAX_NODES: usize = 1 << 18;
 
-pub(super) fn project(high: &mut HighFunc, st: &Structured, bits: u32) {
+pub(super) fn project(high: &mut HighFunc, st: &Structured) {
     fold_constant_slices(high);
-    if bits == 64 {
-        low_lane_arguments(high);
-    }
+    low_lane_arguments(high);
     let n = high.vars.len();
-    // Win64 call results in a vector register (`xmm0`): scalars, narrowed by
-    // the width of their low-lane reads.
+    // Call results in a vector register (`xmm0`: Win64, x86 `__vectorcall`):
+    // scalars, narrowed by the width of their low-lane reads.
     let mut vector_ret = vec![false; n];
     // Width of the zero-extended source of every definition; `None` once a
     // definition of another shape is seen.
@@ -35,16 +35,16 @@ pub(super) fn project(high: &mut HighFunc, st: &Structured, bits: u32) {
     // builder's copies of a vector register into argument and φ variables)
     // reads nothing that matters.
     let mut assign_srcs: Vec<(VarId, ExprId)> = Vec::new();
-    // Win64 passes and returns only scalars in vector registers (`__m128`
-    // goes by reference): a whole vector variable as a call argument or a
+    // Win64 and `__vectorcall` pass and return only scalars in vector
+    // registers (`__m128` goes by reference): a whole vector variable as a call argument or a
     // returned value is read for its low lane alone.
     let mut scalar_roots: HashSet<ExprId> = HashSet::new();
     let mut disqualify = vec![false; n];
     for (v, _) in &high.entry_values {
-        // A Win64 floating parameter arrives as a scalar in its vector
-        // register: like a zero-extended definition, its lane is 8 bytes.
-        if bits == 64
-            && expr_var_size(high, *v) == 16
+        // A floating parameter in a vector register (Win64, x86
+        // `__vectorcall`) arrives as a scalar: like a zero-extended
+        // definition, its lane is 8 bytes.
+        if expr_var_size(high, *v) == 16
             && matches!(high.vars[v.index()].origin, VarOrigin::Param { .. })
         {
             width[v.index()] = Some(Some(8));
@@ -75,7 +75,7 @@ pub(super) fn project(high: &mut HighFunc, st: &Structured, bits: u32) {
                 Stmt::Store { addr, val, .. } => roots.extend([*addr, *val]),
                 Stmt::Call { target, args, ret, .. } => {
                     if let Some(v) = ret {
-                        if bits == 64 && expr_var_size(high, *v) == 16 && !vector_ret[v.index()] {
+                        if expr_var_size(high, *v) == 16 && !vector_ret[v.index()] {
                             vector_ret[v.index()] = true;
                         } else if let Some(d) = disqualify.get_mut(v.index()) {
                             *d = true;
@@ -85,16 +85,12 @@ pub(super) fn project(high: &mut HighFunc, st: &Structured, bits: u32) {
                         roots.push(*e);
                     }
                     roots.extend(args.iter().copied());
-                    if bits == 64 {
-                        scalar_roots.extend(args.iter().copied());
-                    }
+                    scalar_roots.extend(args.iter().copied());
                 }
                 Stmt::Branch { cond, .. } => roots.extend(*cond),
                 Stmt::Return { val, .. } => {
                     roots.extend(*val);
-                    if bits == 64 {
-                        scalar_roots.extend(*val);
-                    }
+                    scalar_roots.extend(*val);
                 }
                 Stmt::JumpInd { target, .. } => roots.push(*target),
             }
@@ -113,9 +109,7 @@ pub(super) fn project(high: &mut HighFunc, st: &Structured, bits: u32) {
             Region::Switch { val, .. } => roots.push(*val),
             Region::Return { val: Some(e) } => {
                 roots.push(*e);
-                if bits == 64 {
-                    scalar_roots.insert(*e);
-                }
+                scalar_roots.insert(*e);
             }
             Region::JumpInd { target } => roots.push(*target),
             _ => {}
@@ -183,8 +177,8 @@ pub(super) fn project(high: &mut HighFunc, st: &Structured, bits: u32) {
             disqualify[i] = true;
         }
     }
-    // A root that is the variable itself reads all of it — except a Win64
-    // scalar argument or return value of a vector variable.
+    // A root that is the variable itself reads all of it — except a scalar
+    // argument or return value of a vector variable.
     for &r in &roots {
         if scalar_roots.contains(&r)
             && let ExprKind::Var(v) = high.expr(r)
@@ -344,7 +338,7 @@ fn expr_var_size(high: &HighFunc, v: VarId) -> u16 {
     }
 }
 
-/// Win64: a call argument or a returned value built as `Piece(hi, lo)` —
+/// A call argument or a returned value built as `Piece(hi, lo)` —
 /// `mulsd xmm0, x` keeps `xmm0`'s upper lane and replaces the low one — is
 /// its low lane `lo`: a vector register carries a scalar there.
 fn low_lane_arguments(high: &mut HighFunc) {

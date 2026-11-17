@@ -178,7 +178,11 @@ plain!(StackPurge, 3, "stack_purge", "purge", 6, Now, false, vect_analysis::Stac
 // утечки: размер режется по покрытию в точках утечки; аргумент, который
 // функция переписывает своим же значением (`luaL_buffinit` перед хвостом),
 // остаётся параметром.
-plain!(Local, 5, "local_facts", "local", 27, Now, false, LocalFacts);
+// crt-imports: Local 28, Sig 30 — функция из одного `jmp [слот]`
+// (переходник импорта) берёт сигнатуру импорта; объявления C-рантайма по
+// имени (`floor`, `_time64`, `__libm_sse2_sin_precise` — `__vectorcall`,
+// `double` в `xmm0`).
+plain!(Local, 5, "local_facts", "local", 28, Now, false, LocalFacts);
 // saved-not-args: Calls 17, Sig 20 — слот `Saved` (входное значение
 // сохраняемого регистра) не исходящий аргумент точки вызова, даже если его
 // не сняли (функция кончается невозвратным вызовом).
@@ -188,7 +192,7 @@ plain!(Local, 5, "local_facts", "local", 27, Now, false, LocalFacts);
 // решает спрос по графу вызывающих (`ret_demand`), остаток `void`-вызова у
 // выхода — не признак, вызов, сохраняющий `eax` (/GS), прозрачен.
 plain!(Calls, 6, "call_facts", "calls", 20, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 29, Later, false, Partial<Signature>);
+plain!(Sig, 7, "signature", "sig", 30, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -358,7 +362,10 @@ impl Product for Decompile {
     /// (`luaL_buffinit`); локал, который вызываемый заполняет целиком, —
     /// одна память в C, а не отдельные скаляры; проверка C принимает запись
     /// вызываемого любой длины.
-    const VERSION: u32 = 51;
+    /// 52 — объявления импортов C-рантайма и переходников к ним; x86
+    /// `double` в `xmm0` (`__vectorcall`) — параметр `double` и скаляр в
+    /// младшей полосе, как на Win64.
+    const VERSION: u32 = 52;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

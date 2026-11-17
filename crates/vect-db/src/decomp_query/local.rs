@@ -80,8 +80,12 @@ fn local_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) 
         ),
         Err(e) => super::ssa_refused(LocalSummary::bottom(fingerprint), entry, &t.low, e),
     };
-    let signature = match &t.ssa {
-        Ok(ssa) => with_frame_diagnostics(
+    let thunk = t.ssa.as_ref().ok().and_then(|ssa| {
+        super::signature_query::thunk_signature(db, img, ssa).map(Partial::complete)
+    });
+    let signature = match (&t.ssa, thunk) {
+        (_, Some(sig)) => sig,
+        (Ok(ssa), None) => with_frame_diagnostics(
             infer_signature(
                 ssa,
                 &fr.value,
@@ -93,7 +97,7 @@ fn local_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) 
             &fr,
             entry,
         ),
-        Err(e) => super::ssa_refused(Signature::bottom(&abi), entry, &t.low, e),
+        (Err(e), None) => super::ssa_refused(Signature::bottom(&abi), entry, &t.low, e),
     };
     LocalFacts { frame, signature, summary }
 }

@@ -298,6 +298,8 @@ fn our_convention(c: Convention) -> Option<PdbConvention> {
         Convention::Stdcall => Some(PdbConvention::NearStd),
         Convention::Fastcall => Some(PdbConvention::NearFast),
         Convention::Thiscall => Some(PdbConvention::ThisCall),
+        // `CV_call_e::NEAR_VECTOR`.
+        Convention::Vectorcall => Some(PdbConvention::Other(0x18)),
         Convention::Unknown => None,
     }
 }

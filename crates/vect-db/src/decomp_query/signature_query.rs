@@ -229,6 +229,9 @@ pub(crate) fn signature_compute<'db>(
         Ok(ssa) => ssa,
         Err(e) => return super::ssa_refused(Signature::bottom(&abi), entry, &t.low, e),
     };
+    if let Some(sig) = thunk_signature(db, img, ssa) {
+        return Partial::complete(sig);
+    }
     let fr = t.frame(db, img, f);
     // x86: whether the integer return is needed, over the callers' graph
     // (`ret_demand`, no signatures read); x64 reads the sites as before.
@@ -582,7 +585,36 @@ pub(super) fn slot_tails_of(ssa: &SsaFunc) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// The signature of the import a slot names, from its decorated name.
+/// A function whose whole body is `jmp [slot]` — an import thunk (the
+/// CRT's `__libm_sse2_sin_precise` entry, an `/INCREMENTAL` stub): its
+/// signature is the import's. Inferred from the body it would be `void ()`:
+/// the jump reads nothing the function can see, so every caller's argument
+/// and every read of the result after the call was lost.
+///
+/// Nothing but the slot's load may happen first: a register written before
+/// the jump (`mov ecx, …; jmp [slot]`) would make the thunk's contract its
+/// own, not the import's.
+pub(super) fn thunk_signature(db: &dyn Db, img: ImageInput, ssa: &SsaFunc) -> Option<Signature> {
+    let [b] = ssa.blocks.as_slice() else { return None };
+    let temp = |op: &vect_ir::SsaOp| {
+        op.output.is_some_and(|v| {
+            matches!(ssa.values[v.index()].location,
+                vect_ir::Location::Slot(s) if s.space == vect_ir::Space::Temp)
+        })
+    };
+    let plain = b.ops.iter().all(|op| match op.code {
+        OpCode::Copy | OpCode::Load => temp(op),
+        OpCode::BranchInd => true,
+        _ => false,
+    });
+    if !b.succs.is_empty() || !b.phis.is_empty() || !plain {
+        return None;
+    }
+    let [(_, slot)] = slot_tails_of(ssa)[..] else { return None };
+    import_slot_signature(db, img, slot)
+}
+
+/// The signature of the import a slot names, from its declaration.
 pub(super) fn import_slot_signature(db: &dyn Db, img: ImageInput, slot: u64) -> Option<Signature> {
     let token = crate::iat_query::iat_name(db, img, slot).ok()?.token;
     let name = token.rsplit_once('!').map_or(token.as_str(), |(_, n)| n);

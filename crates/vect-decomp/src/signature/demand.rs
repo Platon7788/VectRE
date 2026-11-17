@@ -28,7 +28,7 @@ pub enum Demand {
 }
 
 /// x86: что база знает о возврате функции сверх её SSA и точек вызова —
-/// [`infer_signature_with`].
+/// [`infer_signature_with`](super::infer_signature_with).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReturnHints {
     /// Спрос по графу вызывающих ([`Demand`]).

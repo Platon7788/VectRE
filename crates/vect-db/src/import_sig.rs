@@ -8,17 +8,22 @@
 //! these arguments — `this` included, even when the caller's `ecx` arrives
 //! untouched from its own entry. A name that leaves a size open (a class by
 //! value, a class return, a pointer to member) gives no signature at all.
+//! An undecorated C runtime name takes its declaration from a table
+//! ([`crt`]).
+mod crt;
+
 use rdex::facts::{Builtin, CallingConvention, MemberKind, MsvcSymbol, MsvcType};
 use vect_decomp::{Abi, Confidence, Convention, Param, ParamLoc, Return, Signature, ValueKind};
 
 use crate::import_purge::{import_purge, is_float, stack_size};
 
 /// The signature of an import named `name` in a `bits`-bit image; `None`
-/// when the name is not a decorated function or leaves a size open.
+/// when the name is neither a decorated function nor a listed C runtime
+/// function, or leaves a size open.
 #[must_use]
 pub fn import_signature(name: &str, bits: u32) -> Option<Signature> {
     if !name.starts_with('?') {
-        return None;
+        return crt::signature(name, bits);
     }
     let answer = rdex::facts::msvc_structured(name).ok()?;
     let Ok(MsvcSymbol::Function(f)) = answer.structure else { return None };
@@ -115,9 +120,10 @@ pub fn import_signature(name: &str, bits: u32) -> Option<Signature> {
 }
 
 /// The return of type `t`: an integer or pointer in `eax`/`rax` (`edx:eax`
-/// for a 64-bit integer on x86), a float in `xmm0` on x64. x86 floats come
-/// back in `st(0)`, which this stage does not model; a class return has a
-/// hidden pointer whose placement depends on the class — both give `None`.
+/// for a 64-bit integer on x86), a float in `xmm0` on x64, a `double` in
+/// `st(0)` on x86. An x86 `float` (`st(0)` holding a widened value) and a
+/// class return (a hidden pointer whose placement depends on the class)
+/// give `None`.
 fn return_of(t: &MsvcType, abi: &Abi) -> Option<Return> {
     let (kind, size) = match t {
         MsvcType::Builtin { kind, .. } => match kind {
@@ -129,8 +135,8 @@ fn return_of(t: &MsvcType, abi: &Abi) -> Option<Return> {
             }
             Builtin::Int64 | Builtin::UnsignedInt64 => (ValueKind::Int, 8),
             Builtin::Float if abi.bits == 64 => (ValueKind::Float, 4),
-            Builtin::Double | Builtin::LongDouble if abi.bits == 64 => (ValueKind::Float, 8),
-            Builtin::Float | Builtin::Double | Builtin::LongDouble => return None,
+            Builtin::Double | Builtin::LongDouble => (ValueKind::Float, 8),
+            Builtin::Float => return None,
             Builtin::Void | Builtin::Auto | Builtin::DecltypeAuto => return None,
             _ => (ValueKind::Int, 4),
         },

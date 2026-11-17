@@ -581,7 +581,13 @@ fn fill(
     // другое приходит из кадра и потому обрезается потолком.
     let mut count = evidence.count();
     if abi.bits == 32
-        && matches!(convention, Convention::Stdcall | Convention::Fastcall | Convention::Thiscall)
+        && matches!(
+            convention,
+            Convention::Stdcall
+                | Convention::Fastcall
+                | Convention::Thiscall
+                | Convention::Vectorcall
+        )
     {
         let on_stack = purge as usize / usize::from(abi.ptr);
         let total = evidence.cap(on_stack + regs);

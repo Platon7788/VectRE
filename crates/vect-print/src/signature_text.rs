@@ -40,6 +40,7 @@ fn convention_word(c: Convention) -> &'static str {
         Convention::Stdcall => "stdcall",
         Convention::Fastcall => "fastcall",
         Convention::Thiscall => "thiscall",
+        Convention::Vectorcall => "vectorcall",
         Convention::Unknown => "unknown",
     }
 }

@@ -622,7 +622,7 @@ impl Builder<'_> {
         };
         let returned = sig.ret.map(|r| match r.kind {
             ValueKind::Int => Some(self.abi.ret_int),
-            ValueKind::Float => self.abi.ret_float,
+            ValueKind::Float => self.abi.ret_float_of(sig.convention),
         });
         returned != Some(Some(slot))
     }

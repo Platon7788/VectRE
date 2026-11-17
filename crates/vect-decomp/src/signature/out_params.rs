@@ -32,7 +32,8 @@
 //!   no parameter in that register. Returned in a result register, `p`
 //!   leaves after every write (`strcpy` gives `dst` back): no cut.
 use super::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
+use vect_ir::ImageHashSet;
 
 /// See the module documentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -137,9 +138,9 @@ fn kept_slots(
     abi: &Abi,
     defs: &[Option<(usize, usize)>],
     meter: &mut Meter,
-) -> Result<FxHashSet<i64>, Exhausted> {
+) -> Result<ImageHashSet<i64>, Exhausted> {
     let ptr = i64::from(abi.ptr);
-    let mut out = FxHashSet::default();
+    let mut out = ImageHashSet::default();
     for slot in &frame.slots {
         let k = slot.offset;
         if !matches!(slot.kind, SlotKind::Arg { .. }) || slot.writes == 0 || slot.indexed {

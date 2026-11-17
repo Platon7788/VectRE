@@ -238,7 +238,7 @@ fn emit_c_impl(
     let mut projected = high.clone();
     fp::normalize(&mut projected);
     fp::split_compares(&mut projected);
-    lanes::project(&mut projected, st, bits);
+    lanes::project(&mut projected, st);
     if bits == 32 {
         return_bits::project_gp32(&mut projected, st, &abi);
     }
@@ -349,7 +349,7 @@ fn ret_slot(sig: &Signature, abi: &Abi) -> Option<Varnode> {
             Some(Varnode { size, ..abi.ret_int })
         }
         ValueKind::Int => Some(abi.ret_int),
-        ValueKind::Float => abi.ret_float,
+        ValueKind::Float => abi.ret_float_of(sig.convention),
     }
 }
 

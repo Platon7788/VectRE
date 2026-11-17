@@ -47,7 +47,7 @@ impl Builder<'_> {
             .collect();
         // Регистр аргумента жив на вызове: SSA пишет слот, даже если дерево
         // подставили в Call.args. Без Assign rdx = n-1 в ackermann не пишется.
-        for (place, &(src, resolved)) in places.iter().zip(marked.iter()) {
+        for ((place, &(src, resolved)), &arg) in places.iter().zip(marked.iter()).zip(&args) {
             if !resolved {
                 continue;
             }
@@ -55,6 +55,10 @@ impl Builder<'_> {
             if slot.space != Space::Register || !is_gp_or_xmm(slot.offset) {
                 continue;
             }
+            // A vector register carries the scalar argument in its low lane
+            // ([`Builder::register_word`]): the live value is that lane.
+            let (src, slot) =
+                if is_xmm(slot) { (arg, Varnode { size: 8, ..slot }) } else { (src, slot) };
             let dst = {
                 let id = VarId(self.vars.len() as u32);
                 self.vars.push(Var {
@@ -84,8 +88,21 @@ impl Builder<'_> {
     /// восьмибайтном слоте, но старших байт у `ecx`/`edx` нет; аргумент из
     /// слота целиком печатался 64-битной сборкой `Piece` из неопределённой
     /// старшей половины.
+    ///
+    /// A vector register argument is a scalar `double`/`float` in its low
+    /// lane (a register parameter is never wider than eight bytes — Win64,
+    /// x86 `__vectorcall`): the argument is the low eight bytes, not the
+    /// sixteen-byte register (`movsd xmm0, m64` zero-extends into it).
     pub(super) fn register_word(&mut self, place: ArgPlace, arg: ExprId) -> ExprId {
         let ArgPlace::Reg(slot) = place else { return arg };
+        if slot.space == Space::Register && is_xmm(slot) {
+            let zero = self.intern(ExprKind::Const { value: 0, size: 1 });
+            return self.intern(ExprKind::Op {
+                code: OpCode::SubPiece,
+                args: [arg, zero].into_iter().collect(),
+                size: 8,
+            });
+        }
         if self.abi.bits != 32
             || slot.space != Space::Register
             || !is_gp_or_xmm(slot.offset)
@@ -111,7 +128,7 @@ impl Builder<'_> {
         let slot = match known {
             Some(sig) => match sig.ret?.kind {
                 ValueKind::Int => self.abi.ret_int,
-                ValueKind::Float => self.abi.ret_float?,
+                ValueKind::Float => self.abi.ret_float_of(sig.convention)?,
             },
             // No signature (an undecorated import, an unresolved indirect
             // call): the integer return register is volatile, so a value of
@@ -194,4 +211,9 @@ impl Builder<'_> {
             self.blocks[bi].stmts.push(Stmt::Assign { dst, src, addr });
         }
     }
+}
+
+/// A whole vector register slot (`xmm0..xmm15`, sixteen bytes from 256).
+fn is_xmm(slot: Varnode) -> bool {
+    slot.size == 16 && slot.offset >= 256
 }

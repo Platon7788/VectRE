@@ -352,11 +352,13 @@ pub(super) fn split_compares(high: &mut HighFunc) {
 
 // ── Win64 floating parameters ────────────────────────────────────────────
 
-/// A parameter printed as `double`: Win64 passes it in its vector register,
-/// so the C caller puts it in the same place. x86 passes floats on the stack
-/// through x87 loads, which may quiet a signalling NaN: refused there.
+/// A parameter printed as `double`: Win64 (and x86 `__vectorcall`) passes
+/// it in its vector register, so the C caller puts it in the same place.
+/// x86 passes floats on the stack through x87 loads, which may quiet a
+/// signalling NaN: refused there.
 pub(super) fn float_param(p: &Printer, param: &crate::signature::Param) -> bool {
-    p.abi.bits == 64 && param.kind == ValueKind::Float && param.size == 8
+    let in_register = p.abi.bits == 64 || matches!(param.loc, crate::signature::ParamLoc::Reg(_));
+    in_register && param.kind == ValueKind::Float && param.size == 8
 }
 
 /// At entry, each `double` parameter's bits become the `uint64_t` the body
