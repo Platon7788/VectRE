@@ -19,7 +19,22 @@ pub fn caller_sites(
     abi: &Abi,
     ats: &[u64],
 ) -> Vec<Option<CallerSite>> {
-    let ctx = SiteCtx::new(ssa);
+    caller_sites_kept(ssa, frame, abi, ats, &[])
+}
+
+/// [`caller_sites`], где вызовы `kept` (по возрастанию) доказанно сохраняют
+/// `eax` ([`ReturnHints::kept`]): результат вызова, который доходит до
+/// выхода через такой вызов, отдан дальше (`return f(x)` перед проверкой
+/// куки /GS).
+pub fn caller_sites_kept(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    ats: &[u64],
+    kept: &[u64],
+) -> Vec<Option<CallerSite>> {
+    let mut ctx = SiteCtx::new(ssa);
+    ctx.kept_ret = kept.to_vec();
     ats.iter().map(|&at| caller_site_in(&ctx, ssa, frame, abi, at)).collect()
 }
 
@@ -169,9 +184,14 @@ pub(crate) fn caller_site_in(
             ssa.values[v.index()].location == Location::Slot(abi.ret_int) && low[v.index()]
         })
     };
+    // x86: the integer result is used only when an operation reads its low
+    // bytes, or the caller's own integer return takes it ([`low_half`]); a
+    // later write of `eax` rebuilds the slot and reads nothing.
+    let ret_lo = if abi.bits == 32 { low_half(ctx, ssa, abi, at) } else { HighHalf::Unused };
+    let int_used = if abi.bits == 32 { ret_lo == HighHalf::Read } else { used(Some(abi.ret_int)) };
     let ret_used = if x87_double {
         Some(ValueKind::Float)
-    } else if used(Some(abi.ret_int)) {
+    } else if int_used {
         Some(ValueKind::Int)
     } else if abi.bits == 64 && used(abi.ret_float) {
         Some(ValueKind::Float)
@@ -189,6 +209,7 @@ pub(crate) fn caller_site_in(
         cleanup: site.map_or(0, |c| c.cleanup),
         ret_used,
         ret_hi,
+        ret_lo,
     })
 }
 
@@ -572,6 +593,115 @@ fn high_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64, hi: Varnode) -> H
     });
     if results.iter().any(|v| exits.contains(v)) {
         return HighHalf::Forwarded;
+    }
+    HighHalf::Unused
+}
+
+/// x86: the `eax` versions reaching the function's `Return`s and their
+/// leaves behind φs ([`low_half`]).
+pub(crate) struct ExitLo {
+    versions: ImageHashSet<ValueId>,
+    /// Some leaf is the function's own operation: it returns an integer it
+    /// computed on some path.
+    own_op: bool,
+}
+
+fn exit_lo<'a>(ctx: &'a SiteCtx, ssa: &SsaFunc, lo: Varnode) -> &'a ExitLo {
+    ctx.exit_lo.get_or_init(|| {
+        let phi_args = super::neighbours::phi_args(ssa);
+        let mut work: Vec<ValueId> = Vec::new();
+        for (bi, b) in ssa.blocks.iter().enumerate() {
+            for (oi, op) in b.ops.iter().enumerate() {
+                if op.code == OpCode::Return {
+                    work.extend(reaching(ssa, &ctx.calls, &ctx.entries, bi, oi, lo));
+                }
+            }
+        }
+        let mut versions = ImageHashSet::default();
+        let mut own_op = false;
+        while let Some(v) = work.pop() {
+            if !versions.insert(v) {
+                continue;
+            }
+            match ssa.values[v.index()].origin {
+                Origin::Phi => work
+                    .extend(phi_args.get(&v).into_iter().flat_map(|a| a.iter().map(|&(_, x)| x))),
+                Origin::Op => own_op = true,
+                // A call keeping `eax` passes the value before it.
+                Origin::Call { at } if ctx.kept_ret.binary_search(&at).is_ok() => {
+                    if let Some(&(bi, oi)) = ctx.call_ops.get(&at) {
+                        work.extend(reaching(ssa, &ctx.calls, &ctx.entries, bi, oi, lo));
+                    }
+                }
+                Origin::Call { .. } | Origin::Entry => {}
+            }
+        }
+        ExitLo { versions, own_op }
+    })
+}
+
+/// x86: the calls whose `eax` result is a leaf at one of the function's
+/// `Return`s (behind φs) while `eax` before them is not the entry value —
+/// the only calls whose keeping `eax` ([`ReturnHints::kept`]) can change
+/// what reaches an exit: `mov eax, 1` or `return f(x)` before the /GS
+/// cookie check. By address, ascending. The base asks the callees'
+/// summaries about these alone (a chain `call next; ret` asks none).
+pub fn kept_candidates(ssa: &SsaFunc, abi: &Abi) -> Vec<u64> {
+    if abi.bits != 32 {
+        return Vec::new();
+    }
+    let ctx = SiteCtx::new(ssa);
+    let lo = abi.ret_int;
+    let mut out: Vec<u64> = exit_lo(&ctx, ssa, lo)
+        .versions
+        .iter()
+        .filter_map(|&v| match ssa.values[v.index()].origin {
+            Origin::Call { at } => Some(at),
+            _ => None,
+        })
+        .filter(|at| {
+            ctx.call_ops.get(at).is_some_and(|&(bi, oi)| {
+                reaching(ssa, &ctx.calls, &ctx.entries, bi, oi, lo)
+                    .iter()
+                    .any(|&v| !matches!(ssa.values[v.index()].origin, Origin::Entry))
+            })
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Whether `v` (an `eax` version) reaches one of the function's `Return`s,
+/// directly or through φs.
+pub(crate) fn reaches_exit(ctx: &SiteCtx, ssa: &SsaFunc, lo: Varnode, v: ValueId) -> bool {
+    exit_lo(ctx, ssa, lo).versions.contains(&v)
+}
+
+/// x86: what the caller does with the `eax` of the call at `at`
+/// ([`CallerSite::ret_lo`]).
+///
+/// Passed to its own exit where it computes an integer on some path too
+/// (`return c ? f(x) : y`, or `return y` at another `Return`) is a read: the
+/// caller returns an integer, and on this path it is the call's — the
+/// callee must return one (`luaL_addlstring` with `memcpy` in the tail).
+fn low_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64) -> HighHalf {
+    let lo = abi.ret_int;
+    let results: SmallVec<[ValueId; 2]> = ctx
+        .calls
+        .get(&at)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|&v| ssa.values[v.index()].location == Location::Slot(lo))
+        .collect();
+    let read = ctx.hi_read.get_or_init(|| low_bytes_read(ssa, abi.ptr));
+    if results.iter().any(|&v| read.get(v.index()).copied().unwrap_or(false)) {
+        return HighHalf::Read;
+    }
+    let exits = exit_lo(ctx, ssa, lo);
+    if results.iter().any(|v| exits.versions.contains(v)) {
+        return if exits.own_op { HighHalf::Read } else { HighHalf::Forwarded };
     }
     HighHalf::Unused
 }

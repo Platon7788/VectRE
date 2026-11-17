@@ -40,7 +40,9 @@ pub(super) fn infer_return(
     points: &[(usize, usize)],
     callers: &[CallerSite],
     callees: &[(u64, &Signature)],
+    hints: &ReturnHints,
 ) -> Option<Return> {
+    let demand = hints.demand;
     // `edx` после вызова — это порча волатильного регистра, а не старшая
     // половина возврата, если только вызываемая сама не возвращает больше
     // слова (`return __alldiv(..)`). Неизвестная цель — не свидетель.
@@ -87,6 +89,47 @@ pub(super) fn infer_return(
         }
         true
     };
+    // x86: an `eax` leaf at an exit is the function's own integer when an
+    // operation computed it, or a call whose callee returns an integer or
+    // is not known; a call to a callee without an integer return leaves
+    // only its clobber there (`void_leaf`), which is no result.
+    let x86 = abi.bits == 32;
+    let callee_ret = |at: u64| callees.iter().find(|&&(a, _)| a == at).map(|&(_, sig)| sig.ret);
+    let call_at = if x86 && !hints.kept.is_empty() { call_ops(ssa) } else { Default::default() };
+    let (mut op_leaf, mut void_leaf) = (false, false);
+    let mut own_int = |v: ValueId| -> bool {
+        if !x86 {
+            return true;
+        }
+        let (mut counts, mut stack, mut seen) = (false, vec![v], ImageHashSet::default());
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            match ssa.values[x.index()].origin {
+                Origin::Phi => stack
+                    .extend(phi_args.get(&x).into_iter().flat_map(|a| a.iter().map(|&(_, y)| y))),
+                Origin::Op => {
+                    op_leaf = true;
+                    counts = true;
+                }
+                Origin::Call { at } => match callee_ret(at) {
+                    Some(Some(r)) if r.kind == ValueKind::Int => counts = true,
+                    // A callee keeping `eax` (the /GS cookie check after
+                    // `mov eax, 1`): the leaf is the value before the call.
+                    _ if hints.kept.binary_search(&at).is_ok() => {
+                        if let Some(&(bi, oi)) = call_at.get(&at) {
+                            stack.extend(reaching(ssa, calls, entries, bi, oi, abi.ret_int));
+                        }
+                    }
+                    Some(_) => void_leaf = true,
+                    None => counts = true,
+                },
+                Origin::Entry => {}
+            }
+        }
+        counts
+    };
     // Own evidence for EDX:EAX holds only when it holds at every exit.
     let mut wide_everywhere = abi.ret_hi.is_some();
     let mut int: Option<u16> = None;
@@ -94,7 +137,7 @@ pub(super) fn infer_return(
     for &(block, index) in points {
         // Целое: версия `rax`/`eax`, доходящая до выхода.
         for v in reaching(ssa, calls, entries, block, index, abi.ret_int) {
-            if is_entry_of(ssa, v, abi.ret_int) {
+            if is_entry_of(ssa, v, abi.ret_int) || !own_int(v) {
                 continue;
             }
             let width = width_of(ssa, defs, v, abi.ptr);
@@ -145,15 +188,32 @@ pub(super) fn infer_return(
     // never reads `eax` for its value ([`super::sites`]); another caller's
     // `Int` may be only a rebuilt `eax` slot, so `Float` wins.
     let x87_float = abi.bits == 32 && callers.iter().any(|c| c.ret_used == Some(ValueKind::Float));
+    // x86: the integer demand is resolved over the callers' graph
+    // ([`Demand`]): a caller passing the result to its own exit counts as
+    // much as its own result is needed.
+    let int_read = if x86 {
+        demand == Demand::Read
+    } else {
+        callers.iter().any(|c| c.ret_used == Some(ValueKind::Int))
+    };
     let from_callers = if x87_float {
         Some(ValueKind::Float)
-    } else if hi_read || callers.iter().any(|c| c.ret_used == Some(ValueKind::Int)) {
+    } else if hi_read || int_read {
         Some(ValueKind::Int)
     } else if callers.iter().any(|c| c.ret_used == Some(ValueKind::Float)) {
         Some(ValueKind::Float)
     } else {
         None
     };
+    // x86 without a reading caller: nobody needs an integer (`Unused`), or
+    // nobody is known to and every integer the exits carry is a void
+    // callee's clobber — no own operation computed one.
+    if x86
+        && from_callers.is_none()
+        && (demand == Demand::Unused || (demand == Demand::Unknown && void_leaf && !op_leaf))
+    {
+        int = None;
+    }
     let width = |kind: ValueKind| match kind {
         ValueKind::Int => int.unwrap_or(abi.ptr),
         ValueKind::Float => float.unwrap_or(8),

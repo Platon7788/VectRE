@@ -91,6 +91,26 @@ fn live_call_sites(ssa: &SsaFunc) -> Vec<(u64, u64, Vec<Varnode>)> {
     out
 }
 
+/// Адреса прямых вызовов `calls` (адрес, цель) функции `caller`, чей
+/// вызываемый доказанно сохраняет `slot` — правило [`keeps_for`], по
+/// возрастанию (`ReturnHints::kept`: `eax` за проверкой куки /GS).
+pub(crate) fn calls_keeping(
+    db: &dyn Db,
+    img: ImageInput,
+    caller: u64,
+    calls: &[(u64, u64)],
+    slot: Varnode,
+) -> Vec<u64> {
+    let sites: Vec<(u64, u64, Vec<Varnode>)> =
+        calls.iter().map(|&(at, target)| (at, target, vec![slot])).collect();
+    let keeps = keeps_for(db, img, caller, &sites);
+    let mut out: Vec<u64> =
+        calls.iter().map(|&(at, _)| at).filter(|&at| keeps.keeps(at, slot)).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Таблица для точек `sites` (адрес, цель, слоты): по точке на известного
 /// вызываемого — правило [`summary`] (`callee_verdict`), — из её слотов те
 /// волатильные, что его полная сводка **доказанно** сохраняет

@@ -121,8 +121,16 @@ impl Builder<'_> {
         let v = self.sites.calls.get(&op.addr).into_iter().flatten().copied().find(
             |&id| matches!(self.ssa.values[id.index()].location, Location::Slot(s) if s == slot),
         )?;
+        // Or, x86, its value reaches this function's own integer return:
+        // `return import(x)` returns what the import returned.
+        let returned = || {
+            self.abi.bits == 32
+                && self.self_sig.ret.is_some_and(|r| r.kind == ValueKind::Int)
+                && crate::signature::reaches_exit(&self.sites, self.ssa, self.abi.ret_int, v)
+        };
         if known.is_none()
             && !crate::signature::value_read(&self.sites, self.ssa, self.abi.ret_int, v)
+            && !returned()
         {
             return None;
         }

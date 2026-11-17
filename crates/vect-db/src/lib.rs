@@ -173,7 +173,7 @@ pub use call_budget::{
     CALLERS_MAX, CLOSURE_MAX, DEPTH_BAND, SCC_MAX, SSA_OPS_MAX, SccMap, SccOf, call_sccs,
     depth_band,
 };
-pub use calls_query::{CallGraph, call_graph, call_sites, direct_calls};
+pub use calls_query::{CallGraph, call_graph, call_sites, direct_calls, jump_callers, jump_sites};
 pub use cancel::{QueryStop, job_cancel, job_flag, unwind_cancelled};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
 pub use class_query::{

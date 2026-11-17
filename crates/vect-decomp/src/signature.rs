@@ -186,6 +186,7 @@ mod neighbours;
 pub use neighbours::tail_targets;
 mod compose;
 mod dead_inputs;
+mod demand;
 mod entry_uses;
 mod exit_paths;
 mod out_params;
@@ -196,12 +197,13 @@ mod varargs;
 mod x87;
 
 pub use compose::{Callee, Summary, compose};
+pub use demand::{Demand, ReturnHints};
 use entry_uses::{entry_slots, entry_uses, reads_above_the_register, slot_at, slot_of};
 use exit_paths::{exits, infer_return, noreturn, preserved};
 pub use out_params::OutParam;
 use sites::{call_ops, entry_values, low_bytes_read, reaching};
-pub use sites::{caller_site, caller_sites, reaching_versions};
-pub(crate) use sites::{caller_site_in, passed_on, reaching_in, value_read};
+pub use sites::{caller_site, caller_sites, caller_sites_kept, kept_candidates, reaching_versions};
+pub(crate) use sites::{caller_site_in, passed_on, reaches_exit, reaching_in, value_read};
 pub use summary::{
     CallPass, Kept, KeptHow, LocalSummary, PASSES_MAX, Proof, RegDeps, SITES_MAX, SummaryCall,
     WriteBy, Written, local_summary, summary_registers,
@@ -358,6 +360,12 @@ pub struct CallerSite {
     /// x86: что вызывающий делает со старшей половиной `edx:eax` после
     /// вызова ([`HighHalf`]). На x64 — всегда [`HighHalf::Unused`].
     pub ret_hi: HighHalf,
+    /// x86: что вызывающий делает с `eax` вызова ([`HighHalf`], как с
+    /// `edx`): читает операцией его младшие байты, отдаёт как есть в свой
+    /// выход или ни то ни другое. Новая запись `eax` пересобирает слот
+    /// (`Piece(SubPiece(старый, 4), новое)`) и результата не читает. На x64
+    /// — всегда [`HighHalf::Unused`].
+    pub ret_lo: HighHalf,
 }
 
 /// Старшая половина возврата (`edx` на x86) у вызывающего после вызова —
@@ -399,6 +407,12 @@ pub(crate) struct SiteCtx {
     /// x86: версии `edx`, доходящие до `Return`, — при первом вопросе
     /// ([`HighHalf::Forwarded`]).
     exit_hi: std::cell::OnceCell<ImageHashSet<ValueId>>,
+    /// x86: версии `eax` у выходов и их листья за φ — при первом вопросе
+    /// ([`CallerSite::ret_lo`]).
+    exit_lo: std::cell::OnceCell<sites::ExitLo>,
+    /// x86: вызовы, сохраняющие `eax` ([`ReturnHints::kept`]), по
+    /// возрастанию.
+    kept_ret: Vec<u64>,
     /// x86: читает ли операция младшие (архитектурные) байты значения —
     /// при первом вопросе ([`HighHalf::Read`]).
     hi_read: std::cell::OnceCell<Vec<bool>>,
@@ -422,6 +436,8 @@ impl SiteCtx {
             escape_floor: std::cell::OnceCell::new(),
             writes: std::cell::OnceCell::new(),
             exit_hi: std::cell::OnceCell::new(),
+            exit_lo: std::cell::OnceCell::new(),
+            kept_ret: Vec::new(),
             hi_read: std::cell::OnceCell::new(),
             slot_loads: std::cell::OnceCell::new(),
             demanded: std::cell::OnceCell::new(),
@@ -445,6 +461,22 @@ pub fn infer_signature(
     callers: &[CallerSite],
     budget: Budget,
 ) -> Partial<Signature> {
+    let hints = ReturnHints { demand: Demand::from_sites(callers), kept: Vec::new() };
+    infer_signature_with(ssa, frame, abi, callees, callers, &hints, budget)
+}
+
+/// [`infer_signature`] с тем, что база знает о возврате ([`ReturnHints`]:
+/// спрос по графу вызывающих, вызовы, сохраняющие `eax`). Читается только
+/// на x86.
+pub fn infer_signature_with(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    callees: &[(u64, &Signature)],
+    callers: &[CallerSite],
+    hints: &ReturnHints,
+    budget: Budget,
+) -> Partial<Signature> {
     let mut meter = Meter::new(budget);
     let mut diagnostics = Vec::new();
     if !frame.balanced {
@@ -462,7 +494,7 @@ pub fn infer_signature(
     // остаётся в ответе, если бюджет кончится на следующем шаге.
     let mut signature = Signature::bottom(abi);
     if let Err(e) =
-        fill(ssa, frame, abi, callees, callers, &mut meter, &mut signature, &mut diagnostics)
+        fill(ssa, frame, abi, callees, callers, hints, &mut meter, &mut signature, &mut diagnostics)
     {
         // Список параметров — единственное, что нельзя отдать наполовину:
         // позиция без части свидетельств — это не «знаем меньше», а «знаем
@@ -496,6 +528,7 @@ fn fill(
     abi: &Abi,
     callees: &[(u64, &Signature)],
     callers: &[CallerSite],
+    hints: &ReturnHints,
     meter: &mut Meter,
     signature: &mut Signature,
     diagnostics: &mut Vec<Diagnostic>,
@@ -596,7 +629,7 @@ fn fill(
     // 4. Выход: `Return`, а при их отсутствии — хвосты (выход предположен).
     let exits = exits(ssa, frame, meter)?;
     signature.ret =
-        infer_return(ssa, abi, &defs, &calls, &entries, &exits.points, callers, callees);
+        infer_return(ssa, abi, &defs, &calls, &entries, &exits.points, callers, callees, hints);
     signature.preserved = if exits.assumed {
         Vec::new()
     } else {

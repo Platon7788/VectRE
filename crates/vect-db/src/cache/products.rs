@@ -174,8 +174,12 @@ plain!(Local, 5, "local_facts", "local", 25, Now, false, LocalFacts);
 // сохраняемого регистра) не исходящий аргумент точки вызова, даже если его
 // не сняли (функция кончается невозвратным вызовом).
 // x87-x86: Calls 19, Sig 25 — `ST0` портит вызов только на x86.
-plain!(Calls, 6, "call_facts", "calls", 19, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 26, Later, false, Partial<Signature>);
+// x86-void: Calls 20, Sig 27 — точка вызова говорит, что вызывающий делает
+// с `eax` (`CallerSite::ret_lo`: читает, отдаёт в свой выход, нет); возврат
+// решает спрос по графу вызывающих (`ret_demand`), остаток `void`-вызова у
+// выхода — не признак, вызов, сохраняющий `eax` (/GS), прозрачен.
+plain!(Calls, 6, "call_facts", "calls", 20, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 27, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -337,7 +341,9 @@ impl Product for Decompile {
     /// 47 — стековый параметр шире слова накрывает следующее слово.
     /// 48 — стековый аргумент, записанный по-разному на путях до вызова
     /// (`push 1` / `push 2`), — переменная слияния, как регистровый.
-    const VERSION: u32 = 48;
+    /// 49 — x86 `void` по спросу вызывающих; результат неизвестного вызова,
+    /// отданный в свой целый выход, связан (`return import(x)`).
+    const VERSION: u32 = 49;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

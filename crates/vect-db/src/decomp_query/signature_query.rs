@@ -2,7 +2,8 @@
 
 use vect_decomp::frame::Frame;
 use vect_decomp::signature::{
-    CallerSite, Signature, caller_sites as caller_sites_at, infer_signature,
+    CallerSite, Demand, ReturnHints, Signature, caller_sites_kept, infer_signature_with,
+    kept_candidates,
 };
 use vect_decomp::{Budget, Diagnostic, DiagnosticKind, Partial, Profile};
 use vect_ir::{OpCode, Operand, SsaFunc};
@@ -229,12 +230,25 @@ pub(crate) fn signature_compute<'db>(
         Err(e) => return super::ssa_refused(Signature::bottom(&abi), entry, &t.low, e),
     };
     let fr = t.frame(db, img, f);
-    let p = infer_signature(
+    // x86: whether the integer return is needed, over the callers' graph
+    // (`ret_demand`, no signatures read); x64 reads the sites as before.
+    // Calls proven to keep `eax` (the /GS cookie check): the value before
+    // them reaches the exits (summaries are L1 and read no signature).
+    let hints = if abi.bits == 32 {
+        ReturnHints {
+            demand: *super::demand_query::ret_demand(db, img, f),
+            kept: kept_calls(db, img, entry, ssa, &abi, calls),
+        }
+    } else {
+        ReturnHints { demand: Demand::from_sites(&callers), kept: Vec::new() }
+    };
+    let p = infer_signature_with(
         ssa,
         &fr.value,
         &abi,
         &callees,
         &callers,
+        &hints,
         Budget::deterministic(Profile::Default),
     );
     let mut p = with_frame_diagnostics(p, &fr, entry);
@@ -326,8 +340,31 @@ pub(super) fn with_frame_diagnostics(
     p
 }
 
+/// x86: calls of `caller` proven to keep `eax` (`ReturnHints::kept`) —
+/// asked only of the calls that can matter ([`kept_candidates`]), so the
+/// callees' summaries are read for the /GS epilogue and not for every call.
+fn kept_calls(
+    db: &dyn Db,
+    img: ImageInput,
+    caller: u64,
+    ssa: &SsaFunc,
+    abi: &vect_decomp::Abi,
+    calls: &[(u64, u64)],
+) -> Vec<u64> {
+    let candidates = kept_candidates(ssa, abi);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let asked: Vec<(u64, u64)> =
+        calls.iter().copied().filter(|(at, _)| candidates.binary_search(at).is_ok()).collect();
+    super::calls_keeping(db, img, caller, &asked, abi.ret_int)
+}
+
 /// Точки вызова `caller` на функцию `entry` — в порядке блоков его SSA.
-fn sites_for(sites: &[(u64, CallerSite)], entry: u64) -> impl Iterator<Item = CallerSite> + '_ {
+pub(super) fn sites_for(
+    sites: &[(u64, CallerSite)],
+    entry: u64,
+) -> impl Iterator<Item = CallerSite> + '_ {
     let i = sites.partition_point(|(target, _)| *target < entry);
     sites[i..].iter().take_while(move |(target, _)| *target == entry).map(|(_, s)| s.clone())
 }
@@ -390,9 +427,13 @@ fn call_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -
         return CallFacts { calls: Ok(calls), sites: Vec::new(), tails };
     }
     let ats: Vec<u64> = calls.iter().map(|&(at, _)| at).collect();
+    let abi = abi_of(db, img);
+    // x86: a callee's result passed to the exit through a call that keeps
+    // `eax` (the /GS cookie check) is forwarded (`CallerSite::ret_lo`).
+    let kept = kept_calls(db, img, f.entry(db), ssa, &abi, &calls);
     let mut sites: Vec<(u64, CallerSite)> = calls
         .iter()
-        .zip(caller_sites_at(ssa, &fr.value, &abi_of(db, img), &ats))
+        .zip(caller_sites_kept(ssa, &fr.value, &abi, &ats, &kept))
         .filter_map(|(&(_, target), site)| site.map(|s| (target, s)))
         .collect();
     sites.sort_by_key(|&(target, _)| target);

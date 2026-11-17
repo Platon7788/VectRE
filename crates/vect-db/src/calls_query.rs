@@ -79,6 +79,48 @@ pub fn call_graph(db: &dyn Db, img: ImageInput) -> CallGraph {
 /// у [`direct_calls`]: цель есть и это не следующая инструкция.
 #[salsa::tracked(returns(ref))]
 pub fn call_sites<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Vec<(u64, u64)> {
+    flow_sites(db, img, f, |flow| flow == Flow::Call)
+}
+
+/// Места прямых переходов функции `f` (`jmp`/`jcc`) на вход другой
+/// найденной функции: `(адрес перехода, цель)` по возрастанию цели. Это
+/// хвостовой вызов или его кандидат — переходящий отдаёт результат цели как
+/// есть (спрос на возврат, `ret_demand`).
+#[salsa::tracked(returns(ref))]
+pub fn jump_sites<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Vec<(u64, u64)> {
+    let found = functions(db, img);
+    let entry = f.entry(db);
+    let mut out = flow_sites(db, img, f, |flow| matches!(flow, Flow::Jump | Flow::CondJump));
+    out.retain(|&(_, target)| target != entry && found.binary_search(&target).is_ok());
+    out
+}
+
+/// Кто переходит на вход функции прямым `jmp`/`jcc` ([`jump_sites`]) —
+/// по цели, переходящие по возрастанию, без дублей; свёртка по
+/// `functions`, как [`call_graph`].
+#[salsa::tracked(returns(ref))]
+pub fn jump_callers(db: &dyn Db, img: ImageInput) -> BTreeMap<u64, Vec<u64>> {
+    let mut out: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for &from in functions(db, img) {
+        crate::cancel::poll(db);
+        let mut targets: Vec<u64> =
+            jump_sites(db, img, Function::new(db, from)).iter().map(|&(_, t)| t).collect();
+        targets.dedup();
+        for t in targets {
+            out.entry(t).or_default().push(from);
+        }
+    }
+    out
+}
+
+/// Места переходов функции `f`, чей род `keep` принимает: `(адрес, цель)`
+/// по возрастанию цели, затем места; цель — не следующая инструкция.
+fn flow_sites<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+    keep: impl Fn(Flow) -> bool,
+) -> Vec<(u64, u64)> {
     let dis = disassembler(img.parsed(db).bits());
     let src = PageSource::new(db, img);
     let mut out = Vec::new();
@@ -94,7 +136,7 @@ pub fn call_sites<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Ve
             let want = dis.max_insn_len().min((block.end - at) as usize);
             let Some(bytes) = (1..=want).rev().find_map(|n| src.bytes_at(at, n)) else { break };
             let d = dis.decode_insn(&bytes, at);
-            if d.flow == Flow::Call
+            if keep(d.flow)
                 && let Some(target) = d.target
                 && target != d.next_addr()
             {
