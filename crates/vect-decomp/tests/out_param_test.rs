@@ -40,8 +40,8 @@ fn a_pointer_written_when_not_null_is_an_out_parameter() {
         a.ret()
     });
     assert_eq!(out, vec![OutParam { index: 0, size: 4 }]);
-    // The same, returning the pointer: the caller gets an alias of its
-    // object back — no fact.
+    // The same, returning the pointer (`strcpy` gives `dst` back): it
+    // leaves after the write — the fact stands.
     let returned = out_params_of(|a| {
         let mut skip = a.create_label();
         a.mov(eax, dword_ptr(esp + 4))?;
@@ -51,11 +51,11 @@ fn a_pointer_written_when_not_null_is_an_out_parameter() {
         a.set_label(&mut skip)?;
         a.ret()
     });
-    assert_eq!(returned, vec![]);
+    assert_eq!(returned, vec![OutParam { index: 0, size: 4 }]);
 }
 
 #[test]
-fn a_pointer_read_first_escaping_or_written_on_one_path_is_not() {
+fn a_pointer_read_first_leaked_first_or_written_on_one_path_is_not() {
     // `*p` read before the write: the caller's value is observed.
     let read = out_params_of(|a| {
         a.mov(eax, dword_ptr(esp + 4))?;
@@ -65,14 +65,24 @@ fn a_pointer_read_first_escaping_or_written_on_one_path_is_not() {
         a.ret()
     });
     assert_eq!(read, vec![]);
-    // The pointer is stored to a global: someone else may read through it.
+    // The pointer is stored to a global before the write: someone else may
+    // read the caller's value through it.
     let escaped = out_params_of(|a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.mov(dword_ptr(0x40_5000), eax)?;
+        a.mov(dword_ptr(eax), 1)?;
+        a.ret()
+    });
+    assert_eq!(escaped, vec![]);
+    // Stored there after the write: whoever reads through it sees the
+    // written bytes.
+    let after = out_params_of(|a| {
         a.mov(eax, dword_ptr(esp + 4))?;
         a.mov(dword_ptr(eax), 1)?;
         a.mov(dword_ptr(0x40_5000), eax)?;
         a.ret()
     });
-    assert_eq!(escaped, vec![]);
+    assert_eq!(after, vec![OutParam { index: 0, size: 4 }]);
     // Written only when the second parameter is non-zero.
     let maybe = out_params_of(|a| {
         let mut skip = a.create_label();
@@ -200,4 +210,35 @@ fn the_filled_local_is_defined_after_the_call_in_c() {
         "{:?}\n{t}",
         c.diagnostics
     );
+}
+
+/// The printed C: a callee filling a whole structure (`luaL_buffinit`, 16
+/// bytes) defines every byte of it, not only a scalar's width.
+#[test]
+fn a_structure_filled_by_the_callee_is_defined_after_the_call_in_c() {
+    // `luaL_Buffer b; luaL_buffinit(&b); return b.n;`
+    let ssa = ssa_of(|a| {
+        a.sub(esp, 16)?;
+        a.lea(eax, dword_ptr(esp))?;
+        a.push(eax)?;
+        a.call(F32)?;
+        a.add(esp, 4)?;
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.add(esp, 16)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let mut f = callee(&abi, true);
+    f.out_params = vec![OutParam { index: 0, size: 16 }];
+    let sig = infer_signature(&ssa, &frame, &abi, &[(call_at(&ssa), &f)], &[], budget()).value;
+    let high = build_high(&ssa, &frame, &abi, &sig, &[(F32, f)], budget());
+    assert!(high.done, "{:?}", high.diagnostics);
+    let st = build_structure(&high.value, Some(&ssa), None, budget());
+    let c = emit_c(&high.value, &st.value, &sig, ssa.entry_addr, 32, None);
+    let t = &c.text;
+    assert!(t.contains("/* written by callee: 16 bytes */"), "{t}");
+    // `b.n` is read from the storage the call fills, not a separate scalar.
+    assert!(t.contains("__vect_frame_load4(__vect_frame_s_m16, 8)"), "{t}");
+    assert!(undefined_reads(t).unwrap().is_empty(), "{t}");
 }

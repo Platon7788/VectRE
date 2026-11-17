@@ -115,3 +115,113 @@ fn a_pointer_left_in_edx_of_a_word_return_is_no_return() {
     });
     assert_eq!(out_params(&ssa, &[]), vec![OutParam { index: 0, size: 4 }]);
 }
+
+/// `luaL_buffinit`-like: `B->b = &B->init; B->n = 0;` then `B` handed to
+/// an unknown callee; `before` writes `B->n` only after the call.
+fn filled_then_leaked(before: bool) -> SsaFunc {
+    build(32, |a| {
+        a.mov(ecx, dword_ptr(esp + 4))?;
+        a.lea(eax, dword_ptr(ecx + 8))?;
+        a.mov(dword_ptr(ecx), eax)?;
+        if before {
+            a.mov(dword_ptr(ecx + 4), 0)?;
+        }
+        a.push(ecx)?;
+        a.call(G)?;
+        a.add(esp, 4)?;
+        if !before {
+            a.mov(ecx, dword_ptr(esp + 4))?;
+            a.mov(dword_ptr(ecx + 4), 0)?;
+        }
+        a.xor(eax, eax)?;
+        a.ret()
+    })
+}
+
+#[test]
+fn a_pointer_leaked_after_the_prefix_is_written_keeps_the_prefix() {
+    let ssa = filled_then_leaked(true);
+    assert_eq!(out_params(&ssa, &[]), vec![OutParam { index: 0, size: 8 }]);
+}
+
+#[test]
+fn a_leak_cuts_the_prefix_to_what_was_written_before_it() {
+    let ssa = filled_then_leaked(false);
+    assert_eq!(out_params(&ssa, &[]), vec![OutParam { index: 0, size: 4 }]);
+}
+
+/// `g(p)` with `p` in `ecx`, then `*p = 0`.
+fn in_a_register() -> SsaFunc {
+    build(32, |a| {
+        a.mov(ecx, dword_ptr(esp + 4))?;
+        a.call(G)?;
+        a.mov(edx, dword_ptr(esp + 4))?;
+        a.mov(dword_ptr(edx), 0)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    })
+}
+
+#[test]
+fn a_pointer_in_an_argument_register_at_a_call_leaks_there() {
+    let ssa = in_a_register();
+    assert_eq!(out_params(&ssa, &[]), vec![]);
+}
+
+#[test]
+fn a_callee_taking_nothing_in_the_register_does_not_read_it() {
+    let ssa = in_a_register();
+    let mut g = Signature::bottom(&Abi::for_bits(32));
+    g.convention = Convention::Cdecl;
+    g.convention_confidence = Confidence::Confirmed;
+    g.confidence = Confidence::Confirmed;
+    assert_eq!(out_params(&ssa, &[(call_at(&ssa), &g)]), vec![OutParam { index: 0, size: 4 }]);
+}
+
+/// `f(L, B)`: fills `B`, swaps the arguments in place for a tail call
+/// (`mov [esp+8], ecx` with `ecx` loaded from `[esp+8]`), then leaks `B`
+/// into `*L` and returns it in `eax`; `other` writes a different value into
+/// `B`'s slot instead.
+fn swapped_for_a_tail(other: bool) -> SsaFunc {
+    build(32, |a| {
+        a.mov(ecx, dword_ptr(esp + 8))?;
+        a.mov(edx, dword_ptr(esp + 4))?;
+        a.mov(dword_ptr(ecx), 0)?;
+        if other {
+            a.mov(dword_ptr(esp + 8), edx)?;
+        } else {
+            a.mov(dword_ptr(esp + 8), ecx)?;
+        }
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.mov(dword_ptr(edx), eax)?;
+        a.ret()
+    })
+}
+
+#[test]
+fn an_argument_written_back_with_its_own_value_stays_the_parameter() {
+    let ssa = swapped_for_a_tail(false);
+    assert_eq!(
+        out_params(&ssa, &[]),
+        vec![OutParam { index: 0, size: 4 }, OutParam { index: 1, size: 4 }]
+    );
+    let ssa = swapped_for_a_tail(true);
+    assert_eq!(out_params(&ssa, &[]), vec![]);
+}
+
+#[test]
+fn a_pointer_pushed_before_the_fields_leaks_at_the_call() {
+    // `luaL_buffinitsize`: `push B`, then `B->a = 0; B->b = 1;`, then
+    // `g(B)` — the callee sees the pushed slot only at the call.
+    let ssa = build(32, |a| {
+        a.mov(ecx, dword_ptr(esp + 4))?;
+        a.push(ecx)?;
+        a.mov(dword_ptr(ecx), 0)?;
+        a.mov(dword_ptr(ecx + 4), 1)?;
+        a.call(G)?;
+        a.add(esp, 4)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert_eq!(out_params(&ssa, &[]), vec![OutParam { index: 0, size: 8 }]);
+}

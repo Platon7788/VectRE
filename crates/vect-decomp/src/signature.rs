@@ -642,7 +642,8 @@ fn fill(
     // stay, the diagnostic says the answer is incomplete.
     let count = signature.params.len();
     let callee_sig = |at: u64| callee_at.get(&at).copied();
-    match out_params::out_params(ssa, frame, abi, convention, signature.ret, &callee_sig, meter) {
+    let seen = out_params::Seen { calls: &calls, entries: &entries, callee: &callee_sig };
+    match out_params::out_params(ssa, frame, abi, convention, &seen, meter) {
         // `out_params` names a position; the parameter there keeps its index.
         Ok(out) => {
             signature.out_params = out

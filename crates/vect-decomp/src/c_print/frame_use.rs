@@ -143,11 +143,20 @@ impl FrameUse {
                 }
                 self.walk(high, abi, *val);
             }
-            Stmt::Call { target, args, .. } => {
+            Stmt::Call { target, args, addr, .. } => {
                 if let CallTarget::Indirect(e) = target {
                     self.walk(high, abi, *e);
                 }
-                for &a in args {
+                for (i, &a) in args.iter().enumerate() {
+                    // A callee filling `n` bytes through `&slot` (`OutParam`):
+                    // the slot spans them, so the bytes read later are the
+                    // same storage the call writes, not separate scalars.
+                    if let Some(k) = stack_address(high, a, abi)
+                        && let Some(&(.., n)) =
+                            high.callee_writes.iter().find(|w| (w.0, w.1) == (*addr, i))
+                    {
+                        self.slots.entry(k).and_modify(|s| *s = (*s).max(n)).or_insert(n);
+                    }
                     self.walk(high, abi, a);
                 }
             }

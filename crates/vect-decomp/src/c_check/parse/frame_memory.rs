@@ -54,12 +54,23 @@ impl Parser {
         Some(S::MemoryStore { reads: Vec::new(), defs, line })
     }
 
+    /// The bytes of a `__vect_frame_load/storeN` access: `N` is a scalar
+    /// width.
     fn frame_bytes(&mut self, name: &str, offset: &str, size: usize) -> Option<Vec<usize>> {
+        if !matches!(size, 1 | 2 | 4 | 8) {
+            return None;
+        }
+        self.frame_range(name, offset, size)
+    }
+
+    /// The bytes `[offset, offset + size)` of a frame array, any length (a
+    /// callee fills a whole `luaL_Buffer`, 16 bytes).
+    fn frame_range(&mut self, name: &str, offset: &str, size: usize) -> Option<Vec<usize>> {
         let name = name.trim();
         let offset: usize = offset.trim().parse().ok()?;
         let capacity = *self.frame_arrays.get(name)?;
         let end = offset.checked_add(size)?;
-        if end > capacity || !matches!(size, 1 | 2 | 4 | 8) {
+        if end > capacity || size == 0 {
             return None;
         }
         Some((offset..end).map(|k| self.declare(&format!("{name}[{k}]"))).collect())
@@ -72,7 +83,7 @@ impl Parser {
         writes
             .into_iter()
             .filter_map(|(name, offset, size)| {
-                let defs = self.frame_bytes(&name, &offset, size)?;
+                let defs = self.frame_range(&name, &offset, size)?;
                 Some(S::MemoryStore { reads: Vec::new(), defs, line: no })
             })
             .collect()
