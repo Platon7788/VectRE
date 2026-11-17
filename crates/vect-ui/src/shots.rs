@@ -4,7 +4,7 @@
 //! Настоящий [`App`] (пул, воркер, писатель проекта; хост MCP выключен,
 //! настройки — умолчания, не `VectRE.app` пользователя) на потоке теста:
 //! кадр `App::ui` тем же `run_frame`, что у окна, с той же темой и шрифтами
-//! (`vect_theme::install_fonts`, `NXT_DARK`, иконки Material), рисуется
+//! (`vect_theme::install_window_fonts`, `NXT_DARK`, иконки Material), рисуется
 //! `egui_wgpu` в текстуру (`gpu`) и пишется в PNG. Окна ОС нет ни на одном
 //! шаге — ни видимого, ни скрытого.
 //!
@@ -12,7 +12,7 @@
 //! Общая стартовая точка всех сцен — проект из двух образов корпуса
 //! (`lua-x64-O2.exe` сохранён, `strings-x64-Od.exe` с несохранённым
 //! индексом функций), текущая — первая, в Функциях выбрана точка входа.
-//! Шрифты системы — тот же провайдер, что у окна (`egui_host::fonts`),
+//! Шрифты системы — тот же провайдер, что у окна (`vect_theme::window_font_set`),
 //! подключённый до первой сцены. Чего здесь нет: масштаба экрана — кадр
 //! всегда 1600 × 1000 при `pixels_per_point = 1`.
 
@@ -189,13 +189,10 @@ impl Stage {
     fn new(corpus: &Path, work: &Path) -> Result<Self> {
         let gpu = gpu::Offscreen::new(SIZE)?;
         let ctx = egui::Context::default();
-        vect_theme::install_fonts(&ctx);
+        // The window's set (`vect_theme::window_font_set`): the system fonts
+        // through the same provider, so the shot shows the window's glyphs.
+        vect_theme::install_window_fonts(&ctx);
         crate::theme::install(&ctx, &crate::theme::startup_tokens());
-        egui_icons::install(&ctx);
-        // Шрифты системы — тем же провайдером, что у окна: первый
-        // недостающий знак ждёт перечисления шрифтов ОС, снимок от этого
-        // только детерминированнее.
-        egui_host::fonts::install(&ctx);
 
         let project = work.join("shots.vectre");
         let (lua, strings, calls) = {

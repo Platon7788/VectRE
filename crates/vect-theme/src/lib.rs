@@ -13,7 +13,10 @@ pub mod semantic;
 pub mod style;
 pub mod tokens;
 
-pub use fonts::{UI_STRONG, install as install_fonts};
+pub use fonts::{
+    font_set, install as install_fonts, install_window as install_window_fonts, ui_strong,
+    window_font_set,
+};
 pub use semantic::{LevelColors, Semantic, lift};
 pub use style::apply;
 pub use tokens::{NXT_DARK, Rgba8, Tokens};

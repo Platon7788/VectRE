@@ -1345,6 +1345,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-fonts"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-icons",
+ "egui_system_font_provider",
+ "skrifa",
+]
+
+[[package]]
 name = "egui-graph"
 version = "0.1.0"
 dependencies = [
@@ -1389,15 +1399,13 @@ name = "egui-host"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "egui-fonts",
  "egui-mods-core",
  "egui-wgpu",
  "egui-winit",
- "egui_system_font_provider",
- "fontique",
  "ico",
  "pollster 1.0.1",
  "raw-window-handle",
- "skrifa",
  "tracing",
  "tray-icon",
  "wgpu",
@@ -6204,6 +6212,8 @@ name = "vect-theme"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "egui-fonts",
+ "egui-icons",
  "egui-theme",
  "egui-theme-night-rider",
 ]

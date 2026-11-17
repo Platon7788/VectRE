@@ -12,6 +12,12 @@ egui.workspace = true
 # Источник палитры для `NXT_DARK` и мостов виджетных тем.
 egui-theme.workspace = true
 egui-theme-night-rider.workspace = true
+# Шрифты интерфейса (`fonts`): Noto Sans и Noto Sans Arabic из каталога,
+# значки `egui-icons` и системные шрифты последним запасом окна.
+egui-fonts = { workspace = true, features = ["ui-noto-sans", "script-arabic", "icons", "system-fonts"] }
+
+[dev-dependencies]
+egui-icons.workspace = true
 
 [lints]
 workspace = true

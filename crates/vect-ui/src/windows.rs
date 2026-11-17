@@ -13,7 +13,7 @@
 //! навсегда, забываются (`WindowPanel::forget`). Отличаются окна только
 //! [`WindowSpec`]: геометрией и флагами.
 
-use egui::{FontFamily, FontId, Ui};
+use egui::{FontId, Ui};
 use egui_icons::Icon;
 use egui_window::{WindowLabels, WindowPanel, WindowResponse};
 
@@ -147,7 +147,7 @@ pub(crate) fn tool_window<'a>(
         // `Proportional` (`egui_icons::initialize`), которым
         // крейт и рисует иконку.
         .icon(icon.codepoint)
-        .title_font(FontId::new(TITLE_TEXT_SIZE, FontFamily::Name(vect_theme::UI_STRONG.into())))
+        .title_font(FontId::new(TITLE_TEXT_SIZE, vect_theme::ui_strong()))
         .theme(crate::theme::window_theme())
         .labels(window_labels(locale))
         .open(open)

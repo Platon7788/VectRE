@@ -37,16 +37,9 @@ impl VectreApp {
         instance: Option<Listener>,
     ) -> Self {
         let ctx = cc.egui_ctx;
-        // Noto first (multilingual UI), then theme, then Material icons as a
-        // lowest-priority proportional fallback for nav / console glyphs.
-        vect_theme::install_fonts(ctx);
+        // Fonts (Noto, Arabic, Material icons, the system fallback) are
+        // installed by the host before this (`HostConfig::fonts`).
         crate::theme::install(ctx, &crate::theme::startup_tokens());
-        egui_icons::install(ctx);
-        // EGUI-37: всё остальное письмо (symbols, emoji, CJK, …) — с системы
-        // по требованию, официальным провайдером egui 0.37: перечисление
-        // шрифтов ОС — в фоне, файлы отображаются в память, провайдер
-        // переживает `set_fonts`. На старте — только встроенные.
-        egui_host::fonts::install(ctx);
         // Ответ пула будит цикл; разбор — в кадре или в `background`.
         let mut app = App::new({
             let waker = cc.waker.clone();

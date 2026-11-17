@@ -106,7 +106,10 @@ fn config() -> Result<HostConfig> {
         .clear_color(crate::theme::ground())
         .chrome(ChromeConfig { shadow: true, dark_mode: true, round_corners: true })
         .tray(tray.quit_confirms(true))
-        .pacing(PacingConfig { background_interval: BACKGROUND_INTERVAL }))
+        .pacing(PacingConfig { background_interval: BACKGROUND_INTERVAL })
+        // Noto, Arabic, Material icons and the system fonts on demand —
+        // before the first frame (`vect_theme::window_font_set`).
+        .fonts(vect_theme::window_font_set()))
 }
 
 /// Release Windows has no console (`windows_subsystem = "windows"`).

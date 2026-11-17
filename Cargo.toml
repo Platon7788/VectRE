@@ -47,7 +47,7 @@ egui-listing = { path = "../egui-custom-mods/egui-listing" }
 # кадров, трей, DWM-рамка, пробуждения из потоков). Без умолчаний: трей,
 # доступность (AccessKit → UI Automation) и системные шрифты по требованию
 # (`fonts::install`, официальный провайдер egui 0.37) — явно.
-egui-host = { path = "../egui-custom-mods/egui-host", default-features = false, features = ["tray", "accesskit", "system-fonts"] }
+egui-host = { path = "../egui-custom-mods/egui-host", default-features = false, features = ["tray", "accesskit", "fonts"] }
 egui-tabs    = { path = "../egui-custom-mods/egui-tabs" }
 # UI-M1: главное меню в заголовке окна — данные вместо колбэков, «…» при
 # нехватке места, Alt/F10, единственный владелец глобальных сочетаний.
@@ -57,6 +57,9 @@ egui-nav     = { path = "../egui-custom-mods/egui-nav" }
 # ICONS-1: значки Material Symbols Rounded (рейл, чипы, кнопки) — шрифт через
 # FontProvider egui 0.37 (переживает `set_fonts`), вместо egui_material_icons.
 egui-icons   = { path = "../egui-custom-mods/egui-icons" }
+# Менеджер шрифтов (`vect-theme::fonts`): какие шрифты встроены — фичи
+# зависимости у `vect-theme`; окно ставит набор через `HostConfig::fonts`.
+egui-fonts   = { path = "../egui-custom-mods/egui-fonts" }
 # RV-H H7: hex-панель образа (источник с дырками, регионы секций, goto).
 egui-hex     = { path = "../egui-custom-mods/egui-hex" }
 # UI-POP: всплывающие слои в одном скине (`egui_mods_core::overlay::OverlaySkin`,
