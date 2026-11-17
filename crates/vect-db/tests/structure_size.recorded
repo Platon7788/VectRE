@@ -1,6 +1,11 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (C runtime import declarations, 2026-11-17) — realigned x86 frames (2026-11-17):
+#   lua-x86-O2 copied 9807->9857, bytes 1420421->1434962; goto and every other binary unchanged. Growth is functions entering
+#   the comparison (g_write, f_write, io_write, luaU_dump, loadFunction, luaO_arith). Cause: `and esp, -N` is the lower bound
+#   of the realigned SP, locals under it are frame slots instead of "offset lost".
+#
 # Net change vs the previous record (out-parameters with a leak after the prefix, 2026-11-17) — C runtime import declarations (2026-11-17):
 #   lua-x86-O2 copied 9751->9807, bytes 1406918->1420421; lua-x86-Od goto 130->131, copied 7486->7390, bytes 1959853->1972022;
 #   lua-x64-O2 copied 7912->7883, bytes 1450439->1444924; lua-x64-Od copied 4160->4157, bytes 2705235->2701820. x86 growth is
@@ -561,7 +566,7 @@ lua-x64-Od.exe	tmove	3	8	6904	BuilderLimit
 lua-x64-Od.exe	trymt	2	0	2071	BuilderLimit
 lua-x64-Od.exe	txtToken	3	0	2389	BuilderLimit
 lua-x64-Od.exe	utf8_decode	1	19	6277	BuilderLimit
-lua-x86-O2.exe	*	220	9807	1420421	
+lua-x86-O2.exe	*	220	9857	1434962	
 lua-x86-O2.exe	addliteral	3	71	24155	BuilderLimit
 lua-x86-O2.exe	adjust_assign	1	82	2049	BuilderLimit
 lua-x86-O2.exe	arith	4	34	2678	BuilderLimit

@@ -178,9 +178,11 @@ use crate::{Budget, Diagnostic, DiagnosticKind, Exhausted, Meter, Partial};
 
 mod calls;
 mod consts;
+mod realign;
 mod stack_slots;
 
 use calls::call_sites;
+pub use realign::Realign;
 pub(crate) use stack_slots::frame_escapes;
 use stack_slots::{slots, stack_args};
 
@@ -266,6 +268,9 @@ pub struct Frame {
     /// `rbp` выход известен, а доступы под выравниванием просто не слоты —
     /// об этом говорит диагностика, не этот флаг.
     pub balanced: bool,
+    /// Выровненный кадр (`and esp, -64`): `Known` выведенных из него
+    /// значений отсчитан от нижней границы выровненного SP ([`Realign`]).
+    pub realign: Option<Realign>,
 }
 
 impl Frame {
@@ -281,6 +286,7 @@ impl Frame {
             tails: Vec::new(),
             purge: None,
             balanced: false,
+            realign: None,
         }
     }
 }
@@ -390,7 +396,16 @@ pub fn analyze_frame_with(
     let mut meter = Meter::new(budget);
     let mut diagnostics = Vec::new();
     let mut rel = initial(ssa, abi);
-    if let Err(e) = fixpoint(ssa, abi, &mut rel, &mut meter) {
+    let mut realign = None;
+    let fixed = fixpoint_with(ssa, abi, &mut rel, None, &mut meter).and_then(|()| {
+        // Выровненный кадр — второй проход с маской как нижней границей SP.
+        if let Some((next, r)) = realign::apply(ssa, abi, &rel, &mut meter)? {
+            rel = next;
+            realign = Some(r);
+        }
+        Ok(())
+    });
+    if let Err(e) = fixed {
         diagnostics.push(Diagnostic {
             kind: DiagnosticKind::BudgetExhausted,
             addr: ssa.entry_addr,
@@ -407,7 +422,7 @@ pub fn analyze_frame_with(
     for (i, c) in calls.iter_mut().enumerate() {
         c.stack_args = stack_args(&slots, &owners, i, c, abi, &escapes);
     }
-    let frame = Frame { rel, slots, calls, returns, tails, purge, balanced };
+    let frame = Frame { rel, slots, calls, returns, tails, purge, balanced, realign };
     if balanced && diagnostics.is_empty() {
         Partial::complete(frame)
     } else {
@@ -432,7 +447,13 @@ pub fn check_frame(
         .filter_map(|(i, r)| {
             let k = r.known()?;
             let x = (*values.get(i)?)?;
-            let expected = entry_sp.wrapping_add(k as u64) & mask;
+            // Выровненный кадр: от выровненного SP, не от SP входа.
+            let expected = frame
+                .realign
+                .as_ref()
+                .and_then(|a| a.value_of(i, k, entry_sp))
+                .unwrap_or_else(|| entry_sp.wrapping_add(k as u64))
+                & mask;
             let actual = (x as u64) & mask;
             (expected != actual).then_some(FrameMismatch { value: i, expected, actual })
         })
@@ -597,7 +618,16 @@ fn derived(rel: &[Rel], op: &SsaOp) -> Rel {
 /// бы то же самое), но раунд не пересчитывает всю функцию ради одного
 /// изменившегося значения, и последний «проверочный» проход не нужен.
 /// Правило `Bottom` не тронуто: пересчёт — тот же [`transfer`].
-fn fixpoint(ssa: &SsaFunc, abi: &Abi, rel: &mut [Rel], meter: &mut Meter) -> Result<(), Exhausted> {
+///
+/// `fixed` — значение, чьё отношение задано, а не выведено (маска
+/// выравнивания, [`realign`]).
+fn fixpoint_with(
+    ssa: &SsaFunc,
+    abi: &Abi,
+    rel: &mut [Rel],
+    fixed: Option<(ValueId, Rel)>,
+    meter: &mut Meter,
+) -> Result<(), Exhausted> {
     let consts = consts::values(ssa);
     // Узлы в порядке полного прохода: φ блока, затем его операции с выходом.
     enum Node {
@@ -656,7 +686,10 @@ fn fixpoint(ssa: &SsaFunc, abi: &Abi, rel: &mut [Rel], meter: &mut Meter) -> Res
                 Node::Op(bi, oi) => {
                     let op = &ssa.blocks[bi].ops[oi];
                     let Some(out) = op.output else { continue };
-                    (out, transfer(ssa, abi, rel, &consts, op, out))
+                    match fixed {
+                        Some((v, r)) if v == out => (out, r),
+                        _ => (out, transfer(ssa, abi, rel, &consts, op, out)),
+                    }
                 }
             };
             if update(rel, out, new) {

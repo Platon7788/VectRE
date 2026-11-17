@@ -182,7 +182,10 @@ plain!(StackPurge, 3, "stack_purge", "purge", 6, Now, false, vect_analysis::Stac
 // (переходник импорта) берёт сигнатуру импорта; объявления C-рантайма по
 // имени (`floor`, `_time64`, `__libm_sse2_sin_precise` — `__vectorcall`,
 // `double` в `xmm0`).
-plain!(Local, 5, "local_facts", "local", 28, Now, false, LocalFacts);
+// realign: Local 29, Calls 21, Sig 31 — выровненный кадр (`and esp, -64`):
+// локальные под выровненным SP — слоты от нижней границы выровненного SP,
+// а не «смещение потеряно».
+plain!(Local, 5, "local_facts", "local", 29, Now, false, LocalFacts);
 // saved-not-args: Calls 17, Sig 20 — слот `Saved` (входное значение
 // сохраняемого регистра) не исходящий аргумент точки вызова, даже если его
 // не сняли (функция кончается невозвратным вызовом).
@@ -191,8 +194,8 @@ plain!(Local, 5, "local_facts", "local", 28, Now, false, LocalFacts);
 // с `eax` (`CallerSite::ret_lo`: читает, отдаёт в свой выход, нет); возврат
 // решает спрос по графу вызывающих (`ret_demand`), остаток `void`-вызова у
 // выхода — не признак, вызов, сохраняющий `eax` (/GS), прозрачен.
-plain!(Calls, 6, "call_facts", "calls", 20, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 30, Later, false, Partial<Signature>);
+plain!(Calls, 6, "call_facts", "calls", 21, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 31, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -365,7 +368,9 @@ impl Product for Decompile {
     /// 52 — объявления импортов C-рантайма и переходников к ним; x86
     /// `double` в `xmm0` (`__vectorcall`) — параметр `double` и скаляр в
     /// младшей полосе, как на Win64.
-    const VERSION: u32 = 52;
+    /// 53 — выровненный кадр x86 (`and esp, -64`): локальные под
+    /// выравниванием — слоты.
+    const VERSION: u32 = 53;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

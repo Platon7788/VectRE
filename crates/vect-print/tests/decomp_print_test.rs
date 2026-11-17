@@ -157,6 +157,7 @@ fn a_frame() -> Frame {
         tails: Vec::new(),
         purge: Some(0),
         balanced: true,
+        realign: None,
     }
 }
 
