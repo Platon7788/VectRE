@@ -126,19 +126,19 @@ fn partial_and_truncated_states_show_above_the_text() {
 }
 
 #[test]
-fn a_c_line_click_highlights_its_listing_addresses_and_keeps_the_c_line() {
+fn a_c_line_click_highlights_its_listing_addresses_and_leaves_the_listing() {
     let mut app = app_with_c(4);
     app.on_c_frame(ID, CEvents { clicked_line: Some(0), ..CEvents::default() });
     // Строка 1 тела — `void f(void) {` — без спана: ничего не подсвечено.
     assert!(app.view.highlighted_listing_addrs().is_empty());
     app.on_c_frame(ID, CEvents { clicked_line: Some(1), ..CEvents::default() });
     assert_eq!(app.view.highlighted_listing_addrs(), &[F + 4]);
-    assert_eq!(app.tables[&ID].pending_goto, Some(F + 4), "the listing goes to it");
-    assert_eq!(app.tables[&ID].c_pane.skip, Some(F + 4), "and the C line stays");
+    let goto = app.tables.get(&ID).and_then(|t| t.pending_goto);
+    assert_eq!(goto, None, "the listing does not jump");
 }
 
 #[test]
-fn the_listing_cursor_brings_its_c_line_unless_the_c_click_put_it_there() {
+fn the_listing_cursor_brings_its_c_line() {
     let mut app = app_with_c(40);
     let rig = c_rig();
     rig.set_size(egui::vec2(900.0, 300.0));
@@ -156,13 +156,6 @@ fn the_listing_cursor_brings_its_c_line_unless_the_c_click_put_it_there() {
     c_settle(&rig, &mut app);
     assert_eq!(app.tables[&ID].c_pane.editor.cursor().0, 32, "line of v29");
     assert_eq!(app.tables[&ID].c_pane.editor.visible_line_range(), window, "no scroll");
-    // Курсор листинга от клика по строке C — строка C не прыгает.
-    app.tables.get_mut(&ID).unwrap().c_pane.skip = Some(F + 4);
-    app.tables.get_mut(&ID).unwrap().listing.cursor =
-        Some(Cursor { line: 0, address: Some(F + 4) });
-    c_settle(&rig, &mut app);
-    assert_eq!(app.tables[&ID].c_pane.editor.cursor().0, 32);
-    assert_eq!(app.tables[&ID].c_pane.skip, None, "spent");
 }
 
 #[test]

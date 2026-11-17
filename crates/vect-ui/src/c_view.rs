@@ -131,10 +131,6 @@ pub(crate) struct CPane {
     pub editor: CodeEditor,
     pub model: CModel,
     pub synced: Option<u64>,
-    /// Курсор листинга, который поставил клик по строке C: на него строку C
-    /// не подводим (у адреса могут быть и другие строки C — выбранная
-    /// пользователем остаётся под курсором).
-    pub skip: Option<u64>,
     /// Адреса строк в колонке gutter (пункт контекстного меню).
     pub show_addr: bool,
     /// Список перекрёстков (`X`), открытый в панели.
@@ -155,7 +151,6 @@ impl Default for CPane {
             editor: new_editor(),
             model: CModel::default(),
             synced: None,
-            skip: None,
             show_addr: false,
             xrefs: None,
             targets: Vec::new(),
@@ -181,7 +176,6 @@ impl CPane {
         self.fallback = 0;
         self.keys = LayerKeys::default();
         self.synced = None;
-        self.skip = None;
         self.xrefs = None;
     }
 
@@ -475,16 +469,14 @@ fn refresh_layers(f: &CFrame<'_>, pane: &mut CPane, snap: &FunctionSnapshot) {
 }
 
 /// Курсор листинга сменился — каретка C на строку его адреса; прокрутка —
-/// только если строка вне окна (`reveal_line`). Курсор, поставленный
-/// кликом по строке C, строку не двигает.
+/// только если строка вне окна (`reveal_line`). Клик в C листинг не
+/// двигает, поэтому курсор листинга всегда чужой и строку C ведёт.
 fn sync_listing_cursor(f: &CFrame<'_>, pane: &mut CPane) {
     if pane.synced == f.listing_cursor {
         return;
     }
     pane.synced = f.listing_cursor;
-    if f.listing_cursor.is_some() && pane.skip == f.listing_cursor {
-        pane.skip = None;
-    } else if let Some(line) = f.listing_cursor.and_then(|a| pane.model.line_of_addr(a)) {
+    if let Some(line) = f.listing_cursor.and_then(|a| pane.model.line_of_addr(a)) {
         pane.editor.set_cursor(line, 0);
         pane.editor.reveal_line(line);
     }

@@ -284,7 +284,8 @@ impl App {
     }
 
     /// События панели C за кадр: клик по строке — подсветка её адресов в
-    /// листинге; переход по имени — функция или адрес; по импорту — экспорт
+    /// листинге, сам листинг на месте (клик или выделение текста в C не
+    /// уводят листинг); переход по имени — функция или адрес; по импорту — экспорт
     /// модуля проекта, иначе ячейка IAT; `N` — диалог имени функции, `;` —
     /// диалог комментария инструкции; `X` — перекрёстки у воркера.
     pub(crate) fn on_c_frame(&mut self, image_id: u64, ev: crate::c_view::CEvents) {
@@ -323,14 +324,12 @@ impl App {
     /// Клик по строке C: подсветка листинга — адреса её спанов, курсор
     /// листинга — на первый из них. Сама строка C от этого не прыгает:
     /// курсор листинга, пришедший с этого клика, панель C не подводит.
+    /// The line's addresses are highlighted in the listing; the listing does
+    /// not move: a click inside the C text (placing the caret, starting a
+    /// selection to copy) is not a navigation. Going to an address stays an
+    /// explicit act (a name, `X`, the listing itself).
     fn select_c_line(&mut self, line: u32) {
-        let addrs = self.view.select_c_line(line);
-        if let Some(first) = addrs.iter().copied().min() {
-            if let Some(id) = self.view.current_tab() {
-                self.tables.entry(id).or_default().c_pane.skip = Some(first);
-            }
-            self.listing_goto(first);
-        }
+        self.view.select_c_line(line);
     }
 
     pub(super) fn show_hex(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
