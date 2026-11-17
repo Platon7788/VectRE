@@ -9,17 +9,21 @@
 //! [`OutParam`] `{ index, size }` holds when, for a non-null pointer `p` in
 //! parameter `index`:
 //!
-//! - every return is reached only after a store of at least `size` bytes at
-//!   `*p` (offset 0) on each path — the edge a null test of `p` takes when
-//!   `p` is null is no path for a non-null `p`;
-//! - no load reads those bytes at `*p` before they are written;
+//! - every return is reached only after the bytes `[0, size)` at `*p` are
+//!   written on each path — by stores at `p + k`, or by a call this function
+//!   passes `p + k` to where the callee's own fact says it writes them (x86:
+//!   `luaL_checklstring` hands `len` to `lua_tolstring`); the edge a null
+//!   test of `p` takes when `p` is null is no path for a non-null `p`;
+//! - no load reads those bytes before they are written (a field read first
+//!   is left out of the prefix, not the whole fact);
 //! - `p` goes nowhere else: it is used only as the address of loads and
-//!   stores at offset 0, compared with zero, and moved through copies,
-//!   register assembly and φ. A pointer stored, passed to a call, offset or
+//!   stores at `p + k` (`0 ≤ k <` [`SPAN`]), as such an argument of a call,
+//!   compared with zero, and moved through copies, register assembly and φ.
+//!   A pointer stored, passed to any other call, offset otherwise or
 //!   returned may reach the caller's object in ways this function does not
 //!   see, so it gets no fact.
 use super::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// See the module documentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -38,11 +42,20 @@ enum Root {
     Stack(i64),
 }
 
-pub(super) fn out_params(
+/// Bytes from `*p` the analysis tracks: one bit each in a `u64`.
+const SPAN: u64 = 64;
+
+/// A call this function passes `p + k` to, writing `[k, k + size)` (the
+/// callee's [`OutParam`]): the op position of the call, `k`, `size`.
+type CallWrite = (usize, usize, u8, u16);
+
+pub(super) fn out_params<'s>(
     ssa: &SsaFunc,
     frame: &Frame,
     abi: &Abi,
     convention: Convention,
+    ret: Option<Return>,
+    callee: &dyn Fn(u64) -> Option<&'s Signature>,
     meter: &mut Meter,
 ) -> Result<Vec<OutParam>, Exhausted> {
     if !frame.balanced || frame.rel.is_empty() {
@@ -71,10 +84,12 @@ pub(super) fn out_params(
             Root::Stack(k) => abi.stack_arg_index(convention, k),
         };
         let Some(index) = index else { continue };
-        if !confined(ssa, abi, &uses, &exact, meter)? {
+        let offsets = offsets_of(ssa, abi, &exact, meter)?;
+        let (passes, writes) = passed_to_calls(ssa, frame, abi, &offsets, callee, meter)?;
+        if !confined(ssa, abi, ret, &uses, &exact, &offsets, &passes, meter)? {
             continue;
         }
-        if let Some(size) = written_on_return(ssa, &defs, &exact, meter)? {
+        if let Some(size) = written_on_return(ssa, &defs, &exact, &offsets, &writes, meter)? {
             out.push(OutParam { index, size });
         }
     }
@@ -143,6 +158,116 @@ fn root_of(
     None
 }
 
+/// The offset from the pointer parameter each value holds exactly: `Some(0)`
+/// for the parameter and its copies, `Some(k)` for `p + k` below [`SPAN`].
+fn offsets_of(
+    ssa: &SsaFunc,
+    abi: &Abi,
+    exact: &[bool],
+    meter: &mut Meter,
+) -> Result<Vec<Option<u8>>, Exhausted> {
+    let mut off: Vec<Option<u8>> = exact.iter().map(|&e| e.then_some(0)).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for op in ssa.blocks.iter().flat_map(|b| &b.ops) {
+            meter.spend_ops(1)?;
+            let Some(o) = op.output else { continue };
+            if off[o.index()].is_some() || ssa.values[o.index()].size != abi.ptr {
+                continue;
+            }
+            let k = match (op.code, op.inputs.as_slice()) {
+                (OpCode::Copy, [Operand::Value(a)]) => off[a.index()],
+                (OpCode::IntAdd, [Operand::Value(a), Operand::Const { value, .. }])
+                | (OpCode::IntAdd, [Operand::Const { value, .. }, Operand::Value(a)]) => off
+                    [a.index()]
+                .and_then(|x| u64::from(x).checked_add(*value))
+                .filter(|&k| k < SPAN)
+                .map(|k| k as u8),
+                _ => None,
+            };
+            if k.is_some() {
+                off[o.index()] = k;
+                changed = true;
+            }
+        }
+    }
+    Ok(off)
+}
+
+/// x86: stores of `p + k` into an argument slot of the next call of their
+/// block, where the callee's own [`OutParam`] says it writes through that
+/// argument, and no store overwrites the slot before the call. Returns
+/// those stores (allowed uses of the pointer in [`confined`]) and the writes
+/// they make at the calls ([`written_on_return`]).
+#[allow(clippy::type_complexity)]
+fn passed_to_calls<'s>(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    offsets: &[Option<u8>],
+    callee: &dyn Fn(u64) -> Option<&'s Signature>,
+    meter: &mut Meter,
+) -> Result<(FxHashSet<(usize, usize)>, Vec<CallWrite>), Exhausted> {
+    let mut passes = FxHashSet::default();
+    let mut writes = Vec::new();
+    if abi.bits != 32 {
+        return Ok((passes, writes));
+    }
+    let ptr = i64::from(abi.ptr);
+    for (bi, b) in ssa.blocks.iter().enumerate() {
+        for (oi, op) in b.ops.iter().enumerate() {
+            meter.spend_ops(1)?;
+            let (OpCode::Store, [Operand::Value(addr), Operand::Value(v)]) =
+                (op.code, op.inputs.as_slice())
+            else {
+                continue;
+            };
+            let Some(k) = offsets.get(v.index()).copied().flatten() else { continue };
+            let Some(&Rel::Known(slot)) = frame.rel.get(addr.index()) else { continue };
+            let Some(ci) = b.ops[oi + 1..]
+                .iter()
+                .position(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
+                .map(|i| oi + 1 + i)
+            else {
+                continue;
+            };
+            // Nothing writes the slot between the store and the call.
+            let overwritten = b.ops[oi + 1..ci].iter().any(|o| {
+                o.code == OpCode::Store
+                    && matches!(o.inputs.first(), Some(Operand::Value(a))
+                        if !matches!(frame.rel.get(a.index()), Some(Rel::Known(x)) if (*x - slot).abs() >= ptr))
+            });
+            if overwritten {
+                continue;
+            }
+            let call = &b.ops[ci];
+            let Some(sp) = frame.calls.iter().find(|c| c.at == call.addr).and_then(|c| c.sp) else {
+                continue;
+            };
+            let rel = slot - sp;
+            if rel < 0 || rel % ptr != 0 {
+                continue;
+            }
+            let Some(sig) = callee(call.addr) else { continue };
+            let at = rel + ptr;
+            let Some(param) = sig
+                .params
+                .iter()
+                .find(|p| matches!(p.loc, ParamLoc::Stack { offset } if offset == at))
+            else {
+                continue;
+            };
+            let Some(o) = sig.out_params.iter().find(|o| o.index == param.index) else {
+                continue;
+            };
+            passes.insert((bi, oi));
+            writes.push((bi, ci, k, o.size));
+        }
+    }
+    Ok((passes, writes))
+}
+
 /// A read of a value: `(block, op, input)`, `(block, usize::MAX, phi)` for a
 /// φ argument.
 type Use = (usize, usize, usize);
@@ -177,17 +302,29 @@ fn uses_of(ssa: &SsaFunc, meter: &mut Meter) -> Result<Vec<Vec<Use>>, Exhausted>
 /// Whether the pointer stays in this function: every value carrying it (the
 /// exact copies, register assemblies holding it in their low bytes, φ of
 /// those) is only an access address at offset 0, a null test, or moved on.
+#[allow(clippy::too_many_arguments)]
 fn confined(
     ssa: &SsaFunc,
     abi: &Abi,
+    ret: Option<Return>,
     uses: &[Vec<Use>],
     exact: &[bool],
+    offsets: &[Option<u8>],
+    passes: &FxHashSet<(usize, usize)>,
     meter: &mut Meter,
 ) -> Result<bool, Exhausted> {
+    let tracked = |v: usize| offsets.get(v).copied().flatten().is_some();
     let mut carrier = exact.to_vec();
     let mut work: Vec<usize> = (0..exact.len()).filter(|&v| exact[v]).collect();
+    // A result register is a return only of a function returning there:
+    // `eax` of an integer return, `edx` of one wider than a word (x86 Od
+    // leaves the pointer in `edx` after `mov edx, [ebp+10h]; mov [edx], ecx`
+    // of a word-returning function).
+    let int_ret = ret.filter(|r| r.kind == ValueKind::Int);
     let returned = |slot: Varnode| {
-        slot.offset == abi.ret_int.offset || abi.ret_hi.is_some_and(|r| r.offset == slot.offset)
+        (int_ret.is_some() && slot.offset == abi.ret_int.offset)
+            || (int_ret.is_some_and(|r| r.size > abi.ptr)
+                && abi.ret_hi.is_some_and(|r| r.offset == slot.offset))
     };
     while let Some(v) = work.pop() {
         meter.spend_ops(1)?;
@@ -207,8 +344,14 @@ fn confined(
             }
             let op = &block.ops[oi];
             match op.code {
-                OpCode::Load | OpCode::Store if i == 0 && exact[v] => {}
+                OpCode::Load | OpCode::Store if i == 0 && tracked(v) => {}
+                // `p + k` handed to a call that writes through it.
+                OpCode::Store if i == 1 && passes.contains(&(bi, oi)) => {}
                 OpCode::Copy => carry(op.output.expect("copy has an output"), &mut work),
+                // `p + k`: tracked by its offset.
+                OpCode::IntAdd if op.output.is_some_and(|o| tracked(o.index())) => {
+                    carry(op.output.expect("checked"), &mut work)
+                }
                 // The pointer in the low bytes of a register assembly.
                 OpCode::Piece if i == 1 => {
                     if let Some(o) = op.output {
@@ -311,13 +454,19 @@ fn written_on_return(
     ssa: &SsaFunc,
     defs: &[Option<(usize, usize)>],
     exact: &[bool],
+    offsets: &[Option<u8>],
+    writes: &[CallWrite],
     meter: &mut Meter,
 ) -> Result<Option<u16>, Exhausted> {
     const TOP: u64 = u64::MAX;
     let n = ssa.blocks.len();
     let index: FxHashMap<vect_ir::BlockId, usize> =
         ssa.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    let is_exact = |o: &Operand| matches!(o, Operand::Value(v) if exact.get(v.index()).copied().unwrap_or(false));
+    // The offset `k` of an access address `p + k`.
+    let at = |o: Option<&Operand>| match o {
+        Some(Operand::Value(v)) => offsets.get(v.index()).copied().flatten(),
+        _ => None,
+    };
     let width = |op: &SsaOp| -> u16 {
         if op.code == OpCode::Store {
             match op.inputs.get(1) {
@@ -330,6 +479,22 @@ fn written_on_return(
         }
     };
     let mask = |w: u16| if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+    let bits = |k: u8, w: u16| if u64::from(k) >= SPAN { 0 } else { mask(w) << k };
+    // What one op writes at `*p` (a store, a call writing through `p + k`).
+    let wrote = |bi: usize, oi: usize, op: &SsaOp| -> u64 {
+        let mut m = 0;
+        if op.code == OpCode::Store
+            && let Some(k) = at(op.inputs.first())
+        {
+            m |= bits(k, width(op));
+        }
+        for &(wb, wo, k, size) in writes {
+            if (wb, wo) == (bi, oi) {
+                m |= bits(k, size);
+            }
+        }
+        m
+    };
     // Successors of each block that a non-null pointer may take.
     let mut feasible: Vec<Vec<usize>> = Vec::with_capacity(n);
     for b in &ssa.blocks {
@@ -354,10 +519,8 @@ fn written_on_return(
     }
     let Some(entry) = index.get(&ssa.entry).copied() else { return Ok(None) };
     let transfer = |bi: usize, mut m: u64| {
-        for op in &ssa.blocks[bi].ops {
-            if op.code == OpCode::Store && op.inputs.first().is_some_and(is_exact) {
-                m |= mask(width(op));
-            }
+        for (oi, op) in ssa.blocks[bi].ops.iter().enumerate() {
+            m |= wrote(bi, oi, op);
         }
         m
     };
@@ -391,20 +554,18 @@ fn written_on_return(
         }
     }
     let mut written = TOP;
+    let mut read_first = 0u64;
     let mut returns = 0usize;
     for bi in (0..n).filter(|&b| reached[b]) {
         meter.spend_ops(1)?;
         let mut m = inp[bi];
-        for op in &ssa.blocks[bi].ops {
-            match op.code {
-                OpCode::Load if op.inputs.first().is_some_and(is_exact) => {
-                    if mask(width(op)) & !m != 0 {
-                        return Ok(None);
-                    }
-                }
-                OpCode::Store if op.inputs.first().is_some_and(is_exact) => m |= mask(width(op)),
-                _ => {}
+        for (oi, op) in ssa.blocks[bi].ops.iter().enumerate() {
+            if op.code == OpCode::Load
+                && let Some(k) = at(op.inputs.first())
+            {
+                read_first |= bits(k, width(op)) & !m;
             }
+            m |= wrote(bi, oi, op);
         }
         let b = &ssa.blocks[bi];
         match b.ops.last().map(|o| o.code) {
@@ -420,6 +581,6 @@ fn written_on_return(
     if returns == 0 {
         return Ok(None);
     }
-    let size = written.trailing_ones();
+    let size = (written & !read_first).trailing_ones();
     Ok((size > 0).then(|| u16::try_from(size).unwrap_or(u16::MAX)))
 }
