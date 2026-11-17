@@ -205,6 +205,7 @@ impl App {
         self.show_imports(ui, tokens);
         self.show_exports(ui, tokens);
         self.show_vftables(ui);
+        self.show_classes(ui);
         self.show_types(ui, tokens);
         self.show_strings(ui);
         self.show_heaps(ui);

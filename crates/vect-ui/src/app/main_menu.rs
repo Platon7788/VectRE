@@ -160,6 +160,7 @@ pub(crate) fn menus(loc: Locale, s: MenuState) -> Vec<Menu<MenuAction>> {
         .item(window(loc, WindowItem::Imports, s.tab))
         .item(window(loc, WindowItem::Exports, s.tab))
         .item(window(loc, WindowItem::Vftables, s.tab))
+        .item(window(loc, WindowItem::Classes, s.tab))
         .item(window(loc, WindowItem::Diagnostics, s.tab))
         .item(window(loc, WindowItem::Debug, s.tab && s.dump))
         .item(window(loc, WindowItem::Console, true))
@@ -277,8 +278,8 @@ mod tests {
             }
             // Все глобальные клавиши — в меню (они больше нигде не ловятся):
             // Ctrl+S, Ctrl+Shift+S, Ctrl+R, F2, Ctrl+Shift+W, Alt+←/→,
-            // Ctrl+F, F3–F6, Ctrl+Shift+H/I/E/V/D/M, `, F11.
-            assert_eq!(shortcuts.len(), 20, "{shortcuts:?}");
+            // Ctrl+F, F3–F6, Ctrl+Shift+H/I/E/V/L/D/M, `, F11.
+            assert_eq!(shortcuts.len(), 21, "{shortcuts:?}");
         }
     }
 

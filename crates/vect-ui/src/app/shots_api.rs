@@ -69,6 +69,7 @@ impl App {
         self.imports_open = false;
         self.exports_open = false;
         self.vftables_open = false;
+        self.classes_open = false;
         self.types_open = false;
         self.search_open = false;
         self.rename = None;

@@ -303,6 +303,8 @@ pub struct ImageTables {
     pub imports_tree: ImportsTree,
     /// Окно «Vftable»: таблицы модуля, фильтр, дерево — свои у вкладки.
     pub(crate) vftables: crate::vftables_window::VftablesWindow,
+    /// Окно «Классы»: фильтр и дерево (данные — у `vftables`).
+    pub(crate) classes: crate::classes_window::ClassesWindow,
     /// Позиция листинга, под которую уже подведено выделение Сегментов —
     /// подводится при смене, не каждый кадр (иначе стрелки в таблице не
     /// работали бы).
@@ -408,6 +410,7 @@ impl Default for ImageTables {
             heaps: crate::heaps_window::HeapsWindow::default(),
             imports_tree: ImportsTree::default(),
             vftables: crate::vftables_window::VftablesWindow::default(),
+            classes: crate::classes_window::ClassesWindow::default(),
             synced_pos: None,
             synced_rva: None,
             selected_type: None,

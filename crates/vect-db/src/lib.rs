@@ -125,6 +125,7 @@ mod calls_query;
 mod cancel;
 mod census_query;
 mod class_query;
+mod class_rows;
 mod crt_query;
 mod data_map_query;
 mod data_query;
@@ -180,6 +181,7 @@ pub use class_query::{
     ModuleTypes, class_key_hex, module_types, module_types_answer, type_diagnostics, types_near,
     virtual_call, virtual_slot,
 };
+pub use class_rows::{ClassRow, ClassSource, class_rows};
 pub use crt_query::{CrtFacts, CrtShift, call_sp_effects, crt_facts, crt_helpers, crt_noreturn};
 pub use data_map_query::{
     DataTypeRow, DataTypes, PROOFS_SHOWN, data_map_diagnostics, data_types_near, dump_module_set,

@@ -679,6 +679,7 @@ pub(super) fn vtables_of(
     let m = vect_db::ModuleBase::new(&slot.db, base);
     let types = vect_db::module_types_answer(&slot.db, slot.img, m);
     let rows = types.types.as_deref().map(vect_db::vtable_rows).unwrap_or_default();
+    let classes = types.types.as_deref().map(vect_db::class_rows).unwrap_or_default();
     if types.types.is_none()
         && let Some(why) = types.diagnostics.first()
     {
@@ -689,6 +690,7 @@ pub(super) fn vtables_of(
         end,
         module,
         rows,
+        classes,
         diagnostics: types.diagnostics.clone(),
     })
 }

@@ -184,6 +184,16 @@ macro_rules! table_keys {
         VftPartial => ("слоты обрезаны: страницы нет в дампе", "slots cut: the page is not in the dump"),
         VftTipTable => ("{addr}: Enter или двойной клик — таблица в листинге", "{addr}: Enter or double-click — the table in the listing"),
         VftTipSlot => ("слот {index} → {addr}: Enter или двойной клик — переход", "slot {index} → {addr}: Enter or double-click to go there"),
+        /// Окно «Классы»: классы модуля деревом наследования (rdex).
+        PaneClasses => ("Классы", "Classes"),
+        ClassesEmpty => ("rdex не нашёл классов в этом модуле", "rdex found no classes in this module"),
+        ClassesHeader => ("{module}: классов {count}", "{module}: {count} classes"),
+        ColBases => ("БАЗЫ", "BASES"),
+        ClsTipClass => ("{addr}: Enter или двойной клик — его vftable в листинге", "{addr}: Enter or double-click — its vftable in the listing"),
+        ClsTipNoTable => ("у класса нет vftable в этом модуле", "the class has no vftable in this module"),
+        ClsAlsoUnder => ("раскрыт под первой базой: {base}", "expanded under its first base: {base}"),
+        ClsTables => ("vftable: {count}", "vftables: {count}"),
+        ClsDerived => ("прямых наследников: {count}", "direct derived classes: {count}"),
             }
     };
 }

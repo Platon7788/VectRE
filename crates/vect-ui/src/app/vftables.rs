@@ -18,7 +18,7 @@ const VFTABLES_WINDOW: WindowSpec =
 impl App {
     /// Адрес, модуль под которым показывает окно: у PE — база образа, у
     /// дампа — позиция листинга (`None` — позиции нет).
-    fn vftables_position(&self, image_id: u64) -> Option<u64> {
+    pub(super) fn vftables_position(&self, image_id: u64) -> Option<u64> {
         if self.is_dump_tab(image_id) {
             return self.listing_position();
         }
@@ -26,7 +26,7 @@ impl App {
     }
 
     /// Спросить таблицы модуля позиции, если окно их ещё не знает.
-    fn request_vftables(&mut self, image_id: u64) {
+    pub(super) fn request_vftables(&mut self, image_id: u64) {
         if !self.view.is_slot_open(image_id) {
             return;
         }

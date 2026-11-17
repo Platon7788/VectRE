@@ -54,6 +54,7 @@ pub(crate) enum Surface {
     Debug,
     Heaps,
     Vftables,
+    Classes,
     /// RGN-3: образец целиком (вкладка, а не её окно).
     Sample,
 }
@@ -75,6 +76,7 @@ impl Surface {
             Self::Listing => Key::SurfaceListing,
             Self::Hex => Key::SurfaceHex,
             Self::Vftables => Key::PaneVftables,
+            Self::Classes => Key::PaneClasses,
             Self::Graph => Key::SurfaceGraph,
             Self::Xrefs => Key::SurfaceXrefs,
             Self::Strings => Key::SurfaceStrings,

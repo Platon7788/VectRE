@@ -46,7 +46,9 @@ pub(crate) const COL_SECTION: usize = 4;
 /// Слотов печатается до четырёх десятичных цифр.
 const SLOT_DIGITS: usize = 4;
 
-/// Таблицы модуля — ответ воркера на `Job::LoadVtables`.
+/// Типы модуля — ответ воркера на `Job::LoadVtables`: таблицы для окна
+/// «Vftable» и классы для окна «Классы» ([`crate::classes_window`]) — одни
+/// факты rdex, один запрос.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VtablesAnswer {
     /// Модуль: база, конец (не включая), имя файла.
@@ -54,6 +56,8 @@ pub(crate) struct VtablesAnswer {
     pub end: u64,
     pub module: String,
     pub rows: Vec<VtableRow>,
+    /// Классы модуля ([`vect_db::class_rows`]).
+    pub classes: Vec<vect_db::ClassRow>,
     /// Что rdex сказал о типах модуля (не `Note`): строки окна «Диагностики».
     pub diagnostics: Vec<String>,
 }

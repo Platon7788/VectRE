@@ -34,6 +34,7 @@ pub(crate) const DEBUG: &str = "vect_debug_v1";
 pub(crate) const IMPORTS: &str = "vect_imports_v1";
 pub(crate) const EXPORTS: &str = "vect_exports_v1";
 pub(crate) const VFTABLES: &str = "vect_vftables_v1";
+pub(crate) const CLASSES: &str = "vect_classes_v1";
 pub(crate) const TYPES: &str = "vect_types_v1";
 pub(crate) const SEARCH: &str = "vect_search_v1";
 pub(crate) const XREFS: &str = "vect_xrefs_v1";
@@ -53,6 +54,7 @@ pub(crate) const PERSISTED: &[(&str, &str)] = &[
     ("imports", IMPORTS),
     ("exports", EXPORTS),
     ("vftables", VFTABLES),
+    ("classes", CLASSES),
     ("types", TYPES),
     ("search", SEARCH),
     ("xrefs", XREFS),

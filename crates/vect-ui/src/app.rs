@@ -197,6 +197,8 @@ pub struct App {
     exports_open: bool,
     /// Окно «Vftable» (таблицы модуля текущей вкладки).
     vftables_open: bool,
+    /// Окно «Классы» (классы модуля текущей вкладки).
+    classes_open: bool,
     types_open: bool,
     pub(crate) search_open: bool,
     /// Hold `LoadFunctions` until the open-sample modal is dismissed.
@@ -525,6 +527,7 @@ impl App {
             imports_open: false,
             exports_open: false,
             vftables_open: false,
+            classes_open: false,
             types_open: false,
             search_open: false,
             hold_functions_load: false,
@@ -800,6 +803,7 @@ mod agent;
 pub(crate) use agent::color_of;
 mod annotations;
 mod autoanalyze;
+mod classes;
 mod context_menus;
 mod diagnostics;
 mod drop;

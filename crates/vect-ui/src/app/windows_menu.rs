@@ -23,6 +23,8 @@ pub(crate) enum WindowItem {
     Exports,
     /// Таблицы виртуальных методов модуля (rdex).
     Vftables,
+    /// Классы модуля деревом наследования (rdex).
+    Classes,
     Diagnostics,
     /// Только у минидампа — на вкладке PE пункта нет.
     Debug,
@@ -32,10 +34,11 @@ pub(crate) enum WindowItem {
 
 impl WindowItem {
     /// Все пункты в порядке меню.
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Imports,
         Self::Exports,
         Self::Vftables,
+        Self::Classes,
         Self::Diagnostics,
         Self::Debug,
         Self::Search,
@@ -49,6 +52,7 @@ impl WindowItem {
             Self::Imports => KeyboardShortcut::new(CTRL_SHIFT, Key::I),
             Self::Exports => KeyboardShortcut::new(CTRL_SHIFT, Key::E),
             Self::Vftables => KeyboardShortcut::new(CTRL_SHIFT, Key::V),
+            Self::Classes => KeyboardShortcut::new(CTRL_SHIFT, Key::L),
             Self::Diagnostics => KeyboardShortcut::new(CTRL_SHIFT, Key::D),
             Self::Debug => KeyboardShortcut::new(CTRL_SHIFT, Key::M),
             Self::Search => KeyboardShortcut::new(Modifiers::COMMAND, Key::F),
@@ -70,6 +74,7 @@ impl WindowItem {
             Self::Imports => K::PaneImports,
             Self::Exports => K::PaneExports,
             Self::Vftables => K::PaneVftables,
+            Self::Classes => K::PaneClasses,
             Self::Diagnostics => K::PaneDiagnostics,
             Self::Debug => K::PaneDebug,
             Self::Search => K::SearchTitle,
@@ -95,6 +100,7 @@ impl App {
             WindowItem::Imports => self.imports_open,
             WindowItem::Exports => self.exports_open,
             WindowItem::Vftables => self.vftables_open,
+            WindowItem::Classes => self.classes_open,
             WindowItem::Diagnostics => {
                 self.view.current_tab().is_some_and(|id| self.diagnostics_window_open(id))
             }
@@ -112,6 +118,7 @@ impl App {
             WindowItem::Imports => self.imports_open = !self.imports_open,
             WindowItem::Exports => self.exports_open = !self.exports_open,
             WindowItem::Vftables => self.vftables_open = !self.vftables_open,
+            WindowItem::Classes => self.classes_open = !self.classes_open,
             WindowItem::Diagnostics => {
                 let _ = self.open_diagnostics_window();
             }

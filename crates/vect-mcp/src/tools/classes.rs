@@ -5,8 +5,6 @@
 //! — стадия CLS: до неё получатель неизвестен, и ответ всегда открыт.
 //! Ключ класса — `PersistableClassKey::key_bytes()` (hex), никогда индекс.
 
-use std::collections::BTreeMap;
-
 use rdex::facts::{Completeness, ProofStep, TypeInfo, VirtualTarget};
 
 use super::args::{
@@ -45,75 +43,24 @@ fn module_base(image: &vect_image::Image, module: Option<&str>) -> Result<u64, M
         .ok_or_else(|| invalid(format!("no module {m:?} in this minidump (see `modules`)")))
 }
 
-/// Ключ класса или его отказ.
-fn key_of(rtti: Option<&str>, member: Option<&str>) -> (Option<String>, Option<String>) {
-    match vect_db::class_key_hex(rtti, member) {
-        Ok(k) => (Some(k), None),
-        Err(e) => (None, Some(e)),
-    }
-}
-
-/// Классы модуля: RTTI и P2, сливая одноимённые.
+/// Классы модуля: RTTI и P2, сливая одноимённые ([`vect_db::class_rows`],
+/// та же форма, что у окна «Классы» GUI).
 fn classes_of(types: &TypeInfo) -> Vec<ClassOut> {
-    let vt_va: Vec<u64> = types.vtables.iter().map(|v| v.va).collect();
-    let mut keys: Vec<String> = Vec::with_capacity(types.classes.len());
-    let mut out: Vec<ClassOut> = types
-        .classes
-        .iter()
-        .map(|c| {
-            let (class_key, key_refusal) = key_of(Some(&c.raw_name), None);
-            keys.push(class_key.clone().unwrap_or_else(|| c.name.clone()));
-            ClassOut {
-                class_key,
-                key_refusal,
-                name: c.name.clone(),
-                raw_name: Some(c.raw_name.clone()),
-                tier: "proven".to_owned(),
-                source: "rtti".to_owned(),
-                abi: Some(rdex_word(&format!("{:?}", c.abi))),
-                vtables: c
-                    .vtables
-                    .iter()
-                    .filter_map(|id| vt_va.get(id.0 as usize).copied())
-                    .collect(),
-                bases: Vec::new(),
-                derived: types.hierarchy.derived_of(c.id).len(),
-            }
+    let rows = vect_db::class_rows(types);
+    rows.iter()
+        .map(|c| ClassOut {
+            class_key: c.key.clone(),
+            key_refusal: c.key_refusal.clone(),
+            name: c.name.clone(),
+            raw_name: c.raw_name.clone(),
+            tier: c.tier.clone(),
+            source: c.source.word().to_owned(),
+            abi: c.abi.clone(),
+            vtables: c.vtables.clone(),
+            bases: c.bases.iter().map(|&b| rows[b].key_or_name().to_owned()).collect(),
+            derived: c.derived.len(),
         })
-        .collect();
-    for (c, out) in types.classes.iter().zip(out.iter_mut()) {
-        out.bases = c.bases.iter().filter_map(|b| keys.get(b.base.0 as usize).cloned()).collect();
-    }
-    let mut by_name: BTreeMap<String, usize> =
-        out.iter().enumerate().map(|(i, c)| (c.name.clone(), i)).collect();
-    for v in &types.rttiless {
-        for name in &v.classes {
-            let i = *by_name.entry(name.clone()).or_insert_with(|| {
-                let (class_key, key_refusal) = key_of(None, v.symbols.first().map(String::as_str));
-                out.push(ClassOut {
-                    class_key,
-                    key_refusal,
-                    name: name.clone(),
-                    raw_name: None,
-                    tier: v.tier.name().to_owned(),
-                    source: "rttiless".to_owned(),
-                    abi: None,
-                    vtables: Vec::new(),
-                    bases: Vec::new(),
-                    derived: 0,
-                });
-                out.len() - 1
-            });
-            let c = &mut out[i];
-            if !c.vtables.contains(&v.va) {
-                c.vtables.push(v.va);
-            }
-            if c.source == "rtti" {
-                c.source = "rtti+rttiless".to_owned();
-            }
-        }
-    }
-    out
+        .collect()
 }
 
 fn tier_rank(t: &str) -> u8 {

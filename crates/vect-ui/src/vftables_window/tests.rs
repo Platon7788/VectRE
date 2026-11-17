@@ -37,6 +37,7 @@ fn answer() -> Arc<VtablesAnswer> {
                 section: ".rdata".into(),
             },
         ],
+        classes: Vec::new(),
         diagnostics: Vec::new(),
     })
 }

@@ -19,6 +19,7 @@ mod c_view;
 mod catalog_rows;
 mod chrome;
 mod chunk_build;
+mod classes_window;
 mod confirm;
 mod console;
 mod console_mcp;
