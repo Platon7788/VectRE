@@ -126,13 +126,16 @@ const STATES: usize = 8;
 /// замера: `lua-x64-O2` 133 → 5 (`.pdata`-фрагменты сшиты раньше),
 /// `arrays-x64-O2`, `fptr-x64-*`, `goto-x64-O2`, `recursion-x64-O2`,
 /// `lua-x64-Od`, `lua-x86-Od` → 0.
+/// Выбор адреса и шаг по буферу (2026-11-18, `frame::choice`,
+/// `frame::induction`): `lua-x86-O2` 15 → 9, `lua-x64-O2` 5 → 1 (остаток —
+/// указатель, шагающий вниз, `dumpSize`, и сдвиг SP перед `ret`).
 const UNBALANCED_CEILING: &[(&str, usize)] = &[
     ("frames-x64-O1.exe", 2),
     ("frames-x64-O2.exe", 1),
     ("frames-x86-O1.exe", 1),
     ("frames-x86-O2.exe", 1),
-    ("lua-x64-O2.exe", 5),
-    ("lua-x86-O2.exe", 15),
+    ("lua-x64-O2.exe", 1),
+    ("lua-x86-O2.exe", 9),
 ];
 
 fn ceiling_of(name: &str) -> usize {

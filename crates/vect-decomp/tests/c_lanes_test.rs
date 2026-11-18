@@ -197,3 +197,119 @@ fn the_low_lane_of_a_zeroed_vector_variable_is_zero_on_x86() {
     assert!(!c.text.contains("__vect_unknown"), "{}", c.text);
     assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
 }
+
+/// C of a function without calls (`bits` 64 or 32).
+fn c_of(
+    bits: u32,
+    f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+) -> (String, Vec<String>) {
+    let (ssa, base) = if bits == 64 {
+        ssa_of(f)
+    } else {
+        let ssa = common::build(32, f);
+        let base = ssa.entry_addr;
+        (ssa, base)
+    };
+    let abi = Abi::for_bits(bits);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let sig = infer_signature(&ssa, &frame, &abi, &[], &[], budget()).value;
+    let mut high = build_high(&ssa, &frame, &abi, &sig, &[], budget()).value;
+    simplify(&mut high, &mut Meter::new(budget())).unwrap();
+    let st = build_structure(&high, Some(&ssa), None, budget()).value;
+    let c = emit_c(&high, &st, &sig, base, bits, None);
+    (c.text, c.diagnostics.iter().map(|d| d.message.clone()).collect())
+}
+
+/// `fabs` (`math_abs`): `movsd xmm0, [rcx]; andps xmm0, [rdx]; movsd [rcx],
+/// xmm0` — the 16-byte `and` is read only through its low eight bytes, so
+/// it is an 8-byte `and` of the scalar and the mask's low half.
+#[test]
+fn a_low_lane_of_a_vector_and_is_a_scalar_and() {
+    let (text, diags) = c_of(64, |a| {
+        a.movsd_2(xmm0, qword_ptr(rcx))?;
+        a.andps(xmm0, xmmword_ptr(rdx))?;
+        a.movsd_2(qword_ptr(rcx), xmm0)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains('&'), "{text}");
+}
+
+/// x86 negation through a sign mask at a constant address, then `orps` with
+/// a zeroed register: nested bitwise operations narrow together.
+#[test]
+fn nested_vector_bitwise_ops_on_x86_narrow_to_the_low_lane() {
+    let (text, diags) = c_of(32, |a| {
+        a.mov(ecx, dword_ptr(esp + 4))?;
+        a.movsd_2(xmm0, qword_ptr(ecx))?;
+        a.xorps(xmm1, xmm1)?;
+        a.xorps(xmm0, xmmword_ptr(0x0050_0000u64))?;
+        a.orps(xmm0, xmm1)?;
+        a.movsd_2(qword_ptr(ecx), xmm0)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains('^'), "{text}");
+}
+
+/// The `and` defines a variable read twice through its low lane: the
+/// variable takes the width of its reads, and the definition is the 8-byte
+/// `and`.
+#[test]
+fn a_vector_and_kept_in_a_variable_narrows_by_its_reads() {
+    let (text, diags) = c_of(64, |a| {
+        a.movsd_2(xmm0, qword_ptr(rcx))?;
+        a.andps(xmm0, xmmword_ptr(rdx))?;
+        a.movsd_2(qword_ptr(rcx), xmm0)?;
+        a.movsd_2(qword_ptr(rcx + 8), xmm0)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains('&'), "{text}");
+}
+
+/// A double parameter in `xmm1` (Win64: the second slot is `xmm1`, not
+/// `rdx`) negated by a sign mask at `r8` and passed on: the parameter
+/// narrows in the round after the `xor` does.
+#[test]
+fn a_negated_double_parameter_passed_on_is_the_scalar() {
+    let callee = takes_double_in_xmm1();
+    let (text, diags) = c_with_callee(&callee, |a| {
+        let mut f = a.create_label();
+        a.sub(rsp, 0x28)?;
+        a.xorps(xmm1, xmmword_ptr(r8))?;
+        a.call(f)?;
+        a.xor(eax, eax)?;
+        a.add(rsp, 0x28)?;
+        a.ret()?;
+        a.set_label(&mut f)?;
+        a.ret()
+    });
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains('^'), "{text}");
+}
+
+/// `double f(double *p, mask *m, float *out)`: the `and` is read for four
+/// bytes by the store and returned whole — the return keeps eight.
+#[test]
+fn a_returned_vector_and_keeps_the_whole_scalar() {
+    let (ssa, base) = ssa_of(|a| {
+        a.movsd_2(xmm0, qword_ptr(rcx))?;
+        a.andps(xmm0, xmmword_ptr(rdx))?;
+        a.movd(dword_ptr(r8), xmm0)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let mut sig = infer_signature(&ssa, &frame, &abi, &[], &[], budget()).value;
+    sig.ret = Some(Return { kind: ValueKind::Float, size: 8, confidence: Confidence::Confirmed });
+    let mut high = build_high(&ssa, &frame, &abi, &sig, &[], budget()).value;
+    simplify(&mut high, &mut Meter::new(budget())).unwrap();
+    let st = build_structure(&high, Some(&ssa), None, budget()).value;
+    let c = emit_c(&high, &st, &sig, base, 64, None);
+    assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
+    assert!(!c.text.contains("uint32_t v"), "{}", c.text);
+}

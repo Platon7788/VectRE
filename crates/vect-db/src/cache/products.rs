@@ -376,7 +376,10 @@ impl Product for Decompile {
     /// выравниванием — слоты.
     /// 54 — выбор между местом кадра и чужой памятью (`cmov`, φ) и
     /// указатель, шагающий по локальному буферу, — не «смещение потеряно».
-    const VERSION: u32 = 54;
+    /// 55 — младшая полоса побитовой операции над `xmm` (`andps`/`xorps`/
+    /// `orps`) — та же операция над младшими байтами; непрочитанная
+    /// векторная переменная — 8 байт.
+    const VERSION: u32 = 55;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;
