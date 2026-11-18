@@ -32,10 +32,15 @@ use super::*;
 /// The widest lane a group narrows to.
 const LANE: u16 = 8;
 
-struct UnionFind(Vec<usize>);
+pub(super) struct UnionFind(Vec<usize>);
 
 impl UnionFind {
-    fn find(&mut self, mut i: usize) -> usize {
+    /// Every element its own class.
+    pub(super) fn new(n: usize) -> Self {
+        UnionFind((0..n).collect())
+    }
+
+    pub(super) fn find(&mut self, mut i: usize) -> usize {
         while self.0[i] != i {
             self.0[i] = self.0[self.0[i]];
             i = self.0[i];
@@ -43,7 +48,7 @@ impl UnionFind {
         i
     }
 
-    fn union(&mut self, a: usize, b: usize) {
+    pub(super) fn union(&mut self, a: usize, b: usize) {
         let (a, b) = (self.find(a), self.find(b));
         if a != b {
             self.0[a] = b;
@@ -66,7 +71,7 @@ pub(super) fn narrow_groups(high: &mut HighFunc, st: &Structured, ret: Option<u6
         .map(|&(_, _, v)| v)
         .collect();
     let Some(live) = live_vars(high, &roots, &assigns, &returned) else { return false };
-    let mut uf = UnionFind((0..n).collect());
+    let mut uf = UnionFind::new(n);
     let mut bad = vec![false; n];
     // A floating parameter: eight bytes.
     let mut eight = vec![false; n];
@@ -192,11 +197,7 @@ pub(super) fn narrow_groups(high: &mut HighFunc, st: &Structured, ret: Option<u6
             }
             _ => None,
         };
-        let children: SmallVec<[ExprId; 4]> = match high.expr(e) {
-            ExprKind::Op { args, .. } => args.iter().copied().collect(),
-            ExprKind::Load { addr, .. } => [*addr].into_iter().collect(),
-            ExprKind::Var(_) | ExprKind::Const { .. } => SmallVec::new(),
-        };
+        let children = children(high, e);
         for (i, &c) in children.iter().enumerate() {
             match high.expr(c) {
                 ExprKind::Var(v) if is_wide(*v) => match low {
@@ -322,7 +323,7 @@ fn pick(allowed: u8, need: u16) -> Option<u16> {
 }
 
 /// φs whose `phi_args` miss an incoming edge of their block.
-fn uncovered_phis(high: &HighFunc) -> Vec<VarId> {
+pub(super) fn uncovered_phis(high: &HighFunc) -> Vec<VarId> {
     let preds: HashMap<BlockId, &[BlockId]> =
         high.blocks.iter().map(|b| (b.id, b.preds.as_slice())).collect();
     let mut args: HashMap<VarId, HashSet<BlockId>> = HashMap::new();
@@ -406,17 +407,17 @@ fn vars_in(high: &HighFunc, e: ExprId, out: &mut Vec<VarId>) {
 }
 
 /// What the function's statements and regions read.
-struct Uses {
+pub(super) struct Uses {
     /// Every expression read other than an assignment's source.
-    roots: Vec<ExprId>,
+    pub(super) roots: Vec<ExprId>,
     /// Call arguments and returned values: a whole vector variable there is
     /// a scalar lane.
-    scalar_roots: HashSet<ExprId>,
+    pub(super) scalar_roots: HashSet<ExprId>,
     /// Assignments (block, statement, destination, source), except `v = v`.
-    assigns: Vec<(usize, usize, VarId, ExprId)>,
+    pub(super) assigns: Vec<(usize, usize, VarId, ExprId)>,
 }
 
-fn uses(high: &HighFunc, st: &Structured) -> Uses {
+pub(super) fn uses(high: &HighFunc, st: &Structured) -> Uses {
     let mut u = Uses { roots: Vec::new(), scalar_roots: HashSet::new(), assigns: Vec::new() };
     for (bi, b) in high.blocks.iter().enumerate() {
         for (si, s) in b.stmts.iter().enumerate() {
@@ -443,26 +444,35 @@ fn uses(high: &HighFunc, st: &Structured) -> Uses {
             }
         }
     }
-    for r in &st.regions {
-        match r {
-            Region::If { cond, .. } | Region::While { cond, .. } | Region::DoWhile { cond, .. } => {
-                u.roots.push(*cond);
-            }
-            Region::For { init, cond, step, .. } => {
-                u.roots.extend(*init);
-                u.roots.push(*cond);
-                u.roots.extend(*step);
-            }
-            Region::Switch { val, .. } => u.roots.push(*val),
-            Region::Return { val: Some(e) } => {
-                u.roots.push(*e);
-                u.scalar_roots.insert(*e);
-            }
-            Region::JumpInd { target } => u.roots.push(*target),
-            _ => {}
+    for (e, scalar) in region_roots(st) {
+        u.roots.push(e);
+        if scalar {
+            u.scalar_roots.insert(e);
         }
     }
     u
+}
+
+/// The expressions the structured regions read; `true`: a returned value.
+pub(super) fn region_roots(st: &Structured) -> Vec<(ExprId, bool)> {
+    let mut out = Vec::new();
+    for r in &st.regions {
+        match r {
+            Region::If { cond, .. } | Region::While { cond, .. } | Region::DoWhile { cond, .. } => {
+                out.push((*cond, false));
+            }
+            Region::For { init, cond, step, .. } => {
+                out.extend(init.map(|e| (e, false)));
+                out.push((*cond, false));
+                out.extend(step.map(|e| (e, false)));
+            }
+            Region::Switch { val, .. } => out.push((*val, false)),
+            Region::Return { val: Some(e) } => out.push((*e, true)),
+            Region::JumpInd { target } => out.push((*target, false)),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Every variable something live reads: the roots and returned values,
@@ -471,7 +481,7 @@ fn uses(high: &HighFunc, st: &Structured) -> Uses {
 /// copies of a vector register into argument and φ variables) and a φ
 /// nobody reads (`xmm0` merged with a call's clobber at a join) read
 /// nothing that matters.
-fn live_vars(
+pub(super) fn live_vars(
     high: &HighFunc,
     roots: &[ExprId],
     assigns: &[(usize, usize, VarId, ExprId)],

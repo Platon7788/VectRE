@@ -384,7 +384,9 @@ impl Product for Decompile {
     /// 57 — группы векторных переменных (φ, копии, `Piece`), чью старшую
     /// полосу никто не читает, сужаются вместе; `cvtdq2pd`/`cvtps2pd` —
     /// скалярное преобразование младшей полосы.
-    const VERSION: u32 = 57;
+    /// 58 — 16-байтные значения, которые только перемещаются (загрузка,
+    /// запись, копия, φ), делятся на две 8-байтные половины.
+    const VERSION: u32 = 58;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

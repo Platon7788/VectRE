@@ -11,15 +11,19 @@
 //! convert of a packed one). A 128-by-64 division of extended 8-byte values
 //! is the 8-byte division ([`mod@divide`]). A narrowed definition exposes its
 //! operands' low slices, so the narrowing repeats until nothing changes.
+//! What stays 16 bytes and is only moved — loaded, stored, copied, merged —
+//! splits into two 8-byte halves ([`mod@split`]).
 use super::*;
 use divide::narrow_divisions;
 use group::narrow_groups;
 use slice::{SLICE_DEPTH, push_low_slices, slice_of, sliceable};
 use smallvec::SmallVec;
+use split::{SplitGroup, split_moves};
 
 mod divide;
 mod group;
 mod slice;
+mod split;
 
 /// Upper bound on visited expression nodes (bounded like the other passes).
 const MAX_NODES: usize = 1 << 18;
@@ -29,9 +33,58 @@ const MAX_NODES: usize = 1 << 18;
 /// (`v77 = v67 & mask` — then the call result `v67`).
 const MAX_ROUNDS: usize = 4;
 
+/// The projections of the printer's High ([`fp`], [`project`],
+/// [`return_bits::project_gp32`], [`wide_return`]) and out of SSA on the
+/// result; `true`: the x86 `EDX:EAX` return is composed. A group split into
+/// halves ([`mod@split`]) whose register out of SSA lowered a φ of by the
+/// slot model is kept whole, and everything runs again: after two such
+/// rounds, every split group with a register is kept whole, so the loop
+/// ends by the fourth round.
+pub(super) fn lower(
+    high: &HighFunc,
+    st: &Structured,
+    sig: &Signature,
+    abi: &Abi,
+    addr: u64,
+) -> (out_of_ssa::OutOfSsa, bool) {
+    let ret = ret_slot(sig, abi);
+    let mut keep: HashSet<VarId> = HashSet::new();
+    let mut round = 0;
+    loop {
+        let mut projected = high.clone();
+        fp::normalize(&mut projected);
+        fp::split_compares(&mut projected);
+        let groups = project(&mut projected, st, ret.map(|r| r.offset), abi, &keep);
+        if abi.bits == 32 {
+            return_bits::project_gp32(&mut projected, st, abi);
+        }
+        let wide_ret = wide_return::compose(&mut projected, sig, abi);
+        let lowered = out_of_ssa::out_of_ssa(&projected, st, abi, ret, addr);
+        let slots: HashSet<u64> = lowered.slot_phi_slots.iter().copied().collect();
+        let fell = |g: &&SplitGroup| g.slots.iter().any(|s| slots.contains(s));
+        if !groups.iter().any(|g| fell(&g)) {
+            return (lowered, wide_ret);
+        }
+        let drop: Vec<&SplitGroup> = if round < 2 {
+            groups.iter().filter(fell).collect()
+        } else {
+            groups.iter().filter(|g| !g.slots.is_empty()).collect()
+        };
+        keep.extend(drop.into_iter().flat_map(|g| g.members.iter().copied()));
+        round += 1;
+    }
+}
+
 /// `ret`: the slot of the returned value (`ret_values` lists every register
-/// at a return; only this one is read).
-pub(super) fn project(high: &mut HighFunc, st: &Structured, ret: Option<u64>) {
+/// at a return; only this one is read). Groups holding a variable in `keep`
+/// stay 16 bytes; the result lists the groups split into halves.
+fn project(
+    high: &mut HighFunc,
+    st: &Structured,
+    ret: Option<u64>,
+    abi: &Abi,
+    keep: &HashSet<VarId>,
+) -> Vec<SplitGroup> {
     for _ in 0..MAX_ROUNDS {
         narrow_divisions(high);
         push_low_slices(high);
@@ -40,6 +93,16 @@ pub(super) fn project(high: &mut HighFunc, st: &Structured, ret: Option<u64>) {
         if !narrow_groups(high, st, ret) {
             break;
         }
+    }
+    split_moves(high, st, ret, abi, keep)
+}
+
+/// The operands of `e`: arguments of an operation, the address of a load.
+fn children(high: &HighFunc, e: ExprId) -> SmallVec<[ExprId; 4]> {
+    match high.expr(e) {
+        ExprKind::Op { args, .. } => args.iter().copied().collect(),
+        ExprKind::Load { addr, .. } => [*addr].into_iter().collect(),
+        ExprKind::Var(_) | ExprKind::Const { .. } => SmallVec::new(),
     }
 }
 

@@ -176,24 +176,58 @@ fn addressable_frame_variables_are_not_treated_as_immutable_copies() {
     check(&f.print(vec![body]), 0, 1);
 }
 
+/// `Piece(1, 0)`: the low half is zero, the upper bytes are not. A call
+/// reading the whole value keeps it 16 bytes (`c_print::lanes::split`
+/// leaves it whole), so the store is the explicit 16-byte boundary.
 #[test]
 fn a_zero_low_piece_does_not_hide_unknown_or_nonzero_upper_bytes() {
     let mut f = Fixture::new();
+    let piece = zero_low_piece(&mut f);
+    let read = Stmt::Call {
+        target: vect_decomp::high::CallTarget::Direct(0x2000),
+        args: vec![f.ex],
+        ret: None,
+        addr: 0x1002,
+    };
+    let body = vec![f.assign(f.x, piece), f.store(f.ex), read];
+    check(&f.print(vec![body]), 0, 1);
+}
+
+/// The same value only moved: it splits into 8-byte halves, and the
+/// nonzero upper half is stored as such — still no `memset`.
+#[test]
+fn a_moved_zero_low_piece_stores_its_nonzero_upper_half() {
+    let mut f = Fixture::new();
+    let piece = zero_low_piece(&mut f);
+    let body = vec![f.assign(f.x, piece), f.store(f.ex)];
+    let c = f.print(vec![body]);
+    assert_eq!(c.text.matches("memset(").count(), 0, "{}", c.text);
+    assert!(!c.text.contains("__vect_unknown_frame_store16("), "{}", c.text);
+    assert!(c.text.contains("x_hi = 1;") && c.text.contains("= x_hi;"), "{}", c.text);
+}
+
+fn zero_low_piece(f: &mut Fixture) -> ExprId {
     let low = f.high.intern(ExprKind::Const { value: 0, size: 8 });
     let high = f.high.intern(ExprKind::Const { value: 1, size: 8 });
-    let piece = f.high.intern(ExprKind::Op {
+    f.high.intern(ExprKind::Op {
         code: OpCode::Piece,
         args: [high, low].into_iter().collect(),
         size: 16,
-    });
-    let body = vec![f.assign(f.x, piece), f.store(f.ex)];
-    check(&f.print(vec![body]), 0, 1);
+    })
 }
 
 #[test]
 fn a_zero_on_one_branch_is_not_a_zero_at_the_join() {
     let f = Fixture::new();
-    let blocks = vec![vec![], vec![f.assign(f.x, f.zero)], vec![], vec![f.store(f.ex)]];
+    // A call reading `x` whole keeps it 16 bytes (`c_print::lanes::split`
+    // would otherwise move it as halves), so the store stays the boundary.
+    let read = Stmt::Call {
+        target: vect_decomp::high::CallTarget::Direct(0x2000),
+        args: vec![f.ex],
+        ret: None,
+        addr: 0x1032,
+    };
+    let blocks = vec![vec![], vec![f.assign(f.x, f.zero)], vec![], vec![f.store(f.ex), read]];
     let c = f.print_with(blocks, |high, tree| {
         let Region::Seq(leaves) = tree.region(tree.root.unwrap()).clone() else { panic!() };
         let ids: Vec<_> = high.blocks.iter().map(|b| b.id).collect();

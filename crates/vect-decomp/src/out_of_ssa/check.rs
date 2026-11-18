@@ -166,6 +166,7 @@ impl<'a> Cx<'a> {
             undef_sites: Vec::new(),
             diagnostics: Vec::new(),
             stats: OutOfSsaStats::default(),
+            slot_phi_slots: Vec::new(),
         }
     }
 
@@ -316,6 +317,7 @@ impl<'a> Cx<'a> {
             undef_sites,
             diagnostics: self.diagnostics,
             stats: self.stats,
+            slot_phi_slots: self.slot_phi_slots,
         }
     }
 }

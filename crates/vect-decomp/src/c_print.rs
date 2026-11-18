@@ -235,15 +235,7 @@ fn emit_c_impl(
     // into Scratch locals, which must never be narrowed based on width alone.
     // A vector register carrying only a narrow scalar is that scalar
     // ([`lanes`]); on x86 a GPR is its low word ([`return_bits::project_gp32`]).
-    let mut projected = high.clone();
-    fp::normalize(&mut projected);
-    fp::split_compares(&mut projected);
-    lanes::project(&mut projected, st, ret_slot(sig, &abi).map(|r| r.offset));
-    if bits == 32 {
-        return_bits::project_gp32(&mut projected, st, &abi);
-    }
-    let wide_ret = wide_return::compose(&mut projected, sig, &abi);
-    let mut lowered = out_of_ssa::out_of_ssa(&projected, st, &abi, ret_slot(sig, &abi), addr);
+    let (mut lowered, wide_ret) = lanes::lower(high, st, sig, &abi, addr);
     return_bits::project(&mut lowered.high, &lowered.returns, sig, st);
     return_bits::store_slice::fold(&mut lowered.high, st, &lowered.returns, &lowered.prologue);
     let high = &lowered.high;

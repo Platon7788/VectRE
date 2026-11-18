@@ -87,6 +87,7 @@ impl<'a> Cx<'a> {
         // Остальное — модель «последняя запись слота» (High без связи с SSA:
         // деобфускатор, ручной High; φ, чей аргумент не переменная).
         let mut slots: Vec<u64> = slot_phis.iter().map(|p| p.2).collect();
+        self.slot_phi_slots = slots.clone();
         if let Some(r) = ret.filter(|_| !slot_returns.is_empty()) {
             slots.push(r.offset);
         }

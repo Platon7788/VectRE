@@ -410,7 +410,8 @@ fn a_double_merged_at_a_join_is_the_scalar() {
 }
 
 /// The same group stored whole (`movups`): the upper lane is observed, so
-/// nothing narrows and C still refuses the 16-byte value.
+/// nothing narrows; the group is only moved (a load, a `Piece` keeping the
+/// upper lane, a φ, a store), so it splits into two 8-byte halves.
 #[test]
 fn a_double_group_stored_whole_keeps_its_upper_lane() {
     let (text, diags) = c_of(64, |a| {
@@ -424,7 +425,11 @@ fn a_double_group_stored_whole_keeps_its_upper_lane() {
         a.xor(eax, eax)?;
         a.ret()
     });
-    assert!(diags.iter().any(|d| d.contains("width 16")), "{diags:?}\n{text}");
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains("_hi"), "{text}");
+    // `movsd` zero-extends: the upper half is zero, stored eight bytes on.
+    assert!(text.contains("v2_hi = 0;"), "{text}");
+    assert!(text.contains("*(uint64_t *)(a0 + 8) = v2_hi;"), "{text}");
 }
 
 /// `cvtdq2pd` of an `int` (MSVC's `(double)i` in `os_clock`): the low lane

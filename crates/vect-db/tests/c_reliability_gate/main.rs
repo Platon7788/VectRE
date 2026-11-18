@@ -349,6 +349,30 @@ fn shared_memory_and_float_helpers_link_in_one_translation_unit() {
     }
 }
 
+/// `movdqu xmm0, [rcx]; movdqu [rdx], xmm0`: a 16-byte value that is only
+/// moved is two 8-byte copies. The parameters' inferred 16-byte types have
+/// no C layout (byte storage), so the upper halves address raw bytes.
+#[test]
+fn a_vector_copy_prints_as_two_8_byte_copies() {
+    let pe = machine(|a| {
+        a.movdqu(xmm0, xmmword_ptr(rcx))?;
+        a.movdqu(xmmword_ptr(rdx), xmm0)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    let (db, img) = open(&pe).unwrap();
+    let c = decompile(&db, img, Function::new(&db, ENTRY));
+    let text = &c.value.text;
+    assert!(
+        !c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal),
+        "{:?}\n{text}",
+        c.diagnostics
+    );
+    assert!(!text.contains("__vect_unknown_"), "{text}");
+    assert_eq!(text.matches("*(uint64_t *)").count(), 4, "{text}");
+    assert!(text.contains("(uint8_t *)a0 + 8") && text.contains("(uint8_t *)a1 + 8"), "{text}");
+}
+
 #[test]
 fn unsupported_fp_and_cpuid_have_explicit_unknown_boundaries() {
     for name in ["fp", "cpuid", "vector"] {
@@ -370,8 +394,12 @@ fn unsupported_fp_and_cpuid_have_explicit_unknown_boundaries() {
                 a.pop(rbx)?;
                 a.ret()
             }
+            // A lane shuffle: C has no 16-byte value to hold its result (a
+            // plain copy splits into 8-byte halves:
+            // `a_vector_copy_prints_as_two_8_byte_copies`).
             "vector" => {
                 a.movdqu(xmm0, xmmword_ptr(rcx))?;
+                a.pshufd(xmm0, xmm0, 0x1b)?;
                 a.movdqu(xmmword_ptr(rdx), xmm0)?;
                 a.xor(eax, eax)?;
                 a.ret()

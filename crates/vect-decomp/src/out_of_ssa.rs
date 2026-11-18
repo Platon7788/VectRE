@@ -201,6 +201,11 @@ pub struct OutOfSsa {
     pub diagnostics: Vec<Diagnostic>,
     /// Счётчики для ворот и отчёта.
     pub stats: OutOfSsaStats,
+    /// Slots of the φs lowered by the slot model (the slot's last write)
+    /// rather than by copies on their SSA edges. The C printer's split of
+    /// 16-byte moves (`c_print::lanes::split`) keeps a group whole when one
+    /// of its registers is here.
+    pub slot_phi_slots: Vec<u64>,
 }
 
 /// Точка `var = ⊥` (см. [`OutOfSsa::undef_sites`]).
@@ -411,6 +416,8 @@ struct Cx<'a> {
     parent: Vec<u32>,
     returns: FxHashMap<BlockId, VarId>,
     lowered_phi: FxHashSet<VarId>,
+    /// [`OutOfSsa::slot_phi_slots`].
+    slot_phi_slots: Vec<u64>,
     /// Блоки с `Return`, где регистр возврата не пишется ни на одном пути.
     void_returns: FxHashSet<BlockId>,
     /// Входы сливающих чтений без значения: слот испорчен вызовом или не
@@ -501,6 +508,7 @@ impl<'a> Cx<'a> {
             parent: (0..n as u32).collect(),
             returns: FxHashMap::default(),
             lowered_phi: FxHashSet::default(),
+            slot_phi_slots: Vec::new(),
             void_returns: FxHashSet::default(),
             poison: Vec::new(),
             bot_of: FxHashMap::default(),

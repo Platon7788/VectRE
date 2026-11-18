@@ -249,14 +249,16 @@ pub(super) fn try_emit_typed_mem(
     let Some(&sid) = p.param_ty.get(&index) else {
         return false;
     };
-    if p.invalid_types.contains(&sid) {
-        return false;
-    }
+    // A layout C cannot spell is byte storage: no fields, but the raw
+    // offset below still addresses bytes (not `a0 + k` scaled by the
+    // struct's size).
+    let fields = !p.invalid_types.contains(&sid);
     let Some(store) = p.types else {
         return false;
     };
     let base = format!("a{index}");
-    if let Some(aggregate) = store.get(sid).aggregate()
+    if fields
+        && let Some(aggregate) = store.get(sid).aggregate()
         && let Some((field_index, f)) = aggregate.fields.iter().enumerate().find(|(_, f)| {
             f.offset == offset
                 && type_size_of(store, f.ty) == Some(size)
