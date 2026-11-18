@@ -3,15 +3,32 @@ use super::*;
 
 /// Срез арены: структуры параметров этой функции и их поля, не весь TPI.
 /// Циклы (`node.next` → тот же id) сохраняются: placeholder intern, затем set.
-pub fn types_for_func(high: &HighFunc, store: &TypeStore) -> TypeStore {
+///
+/// `proto` — объявленный прототип функции из PDB (`TypeStore::prototype_at`
+/// по RVA её начала). Срез несёт его дальше (`TypeStore::function`) с
+/// типами его параметров и возврата, а печать по сигнатуре решает, какой
+/// параметр декомпилятора — какой аргумент PDB (по месту, которое ему даёт
+/// соглашение о вызове). Параметр, которого прототип не касается, может
+/// получить только `T_N`, выведенный по его собственным доступам. Структура
+/// PDB, чьи поля лишь совпали по смещениям с доступами, параметру не
+/// назначается: это не доказательство.
+pub fn types_for_func(high: &HighFunc, store: &TypeStore, proto: Option<&Prototype>) -> TypeStore {
     let aliases = crate::infer::param_hints(high);
-    let bound = bind_params(high, store, &aliases);
-    let roots: Vec<TypeId> = bound.values().copied().collect();
-    let ids = used_structs(store, &roots);
-    slice_store(store, &ids)
+    let mut roots: Vec<TypeId> = inferred_params(high, store, &aliases).into_values().collect();
+    if let Some(proto) = proto {
+        roots.extend(proto.params.iter().copied());
+        roots.extend(proto.ret);
+    }
+    let (mut out, map) = slice_store(store, &roots);
+    out.set_function(proto.map(|proto| Prototype {
+        params: proto.params.iter().map(|id| map[id]).collect(),
+        ret: proto.ret.map(|id| map[&id]),
+        ..proto.clone()
+    }));
+    out
 }
 
-fn slice_store(store: &TypeStore, roots: &[TypeId]) -> TypeStore {
+fn slice_store(store: &TypeStore, roots: &[TypeId]) -> (TypeStore, HashMap<TypeId, TypeId>) {
     let mut needed = Vec::new();
     let mut stack = roots.to_vec();
     let mut seen = HashSet::new();
@@ -36,7 +53,7 @@ fn slice_store(store: &TypeStore, roots: &[TypeId]) -> TypeStore {
     for &id in &needed {
         out.set(map[&id], remap_into(store.get(id), &map));
     }
-    out
+    (out, map)
 }
 
 fn remap_into(ty: &Type, map: &HashMap<TypeId, TypeId>) -> Type {
@@ -67,31 +84,47 @@ fn remap_into(ty: &Type, map: &HashMap<TypeId, TypeId>) -> Type {
     }
 }
 
+/// Параметр → структура, на которую он указывает. Только доказанное:
+/// объявленный прототип функции (`proto`) — для параметра на месте его
+/// аргумента ([`super::param_proof`]); параметру, которого прототип не
+/// касается, — `T_N`, выведенный по его собственным доступам (имена полей —
+/// смещения, `f8`, ничего сверх доступов они не утверждают). Указатель на
+/// структуру — только у целого параметра шириной в указатель.
 pub(super) fn bind_params(
     high: &HighFunc,
     store: &TypeStore,
     aliases: &crate::infer::ParamAliases,
+    proto: Option<&Prototype>,
+    sig: &Signature,
+    ptr: u16,
 ) -> HashMap<usize, TypeId> {
-    let accesses = collect_param_accesses(high, aliases);
-    let mut cands: BTreeMap<usize, Vec<TypeId>> = BTreeMap::new();
-    for (idx, acc) in &accesses {
+    let (mut out, claimed) = match proto {
+        Some(proto) => super::param_proof::declared(store, proto, sig, ptr),
+        None => Default::default(),
+    };
+    for (idx, id) in inferred_params(high, store, aliases) {
+        if !claimed.contains(&idx) {
+            out.entry(idx).or_insert(id);
+        }
+    }
+    out.retain(|index, _| {
+        sig.params.iter().any(|q| q.index == *index && q.size == ptr && q.kind == ValueKind::Int)
+    });
+    out
+}
+
+/// `T_N` каждого параметра, чьи доступы он покрывает.
+fn inferred_params(
+    high: &HighFunc,
+    store: &TypeStore,
+    aliases: &crate::infer::ParamAliases,
+) -> HashMap<usize, TypeId> {
+    let mut out = HashMap::new();
+    for (idx, acc) in collect_param_accesses(high, aliases) {
         if acc.is_empty() {
             continue;
         }
-        let cs = struct_candidates(store, *idx, acc);
-        if !cs.is_empty() {
-            cands.insert(*idx, cs);
-        }
-    }
-    let mut freq: HashMap<TypeId, usize> = HashMap::new();
-    for ids in cands.values() {
-        for &id in ids {
-            *freq.entry(id).or_insert(0) += 1;
-        }
-    }
-    let mut out = HashMap::new();
-    for (idx, ids) in cands {
-        if let Some(id) = pick_struct(store, &ids, &freq) {
+        if let Some(id) = inferred_struct(store, idx, &acc) {
             out.insert(idx, id);
         }
     }
@@ -143,57 +176,18 @@ fn param_base(
     crate::infer::peel_param(high, addr, aliases)
 }
 
-fn struct_candidates(store: &TypeStore, idx: usize, acc: &BTreeMap<u32, u16>) -> Vec<TypeId> {
+/// `T_N` параметра `N` из вывода, если он покрывает доступы параметра.
+fn inferred_struct(store: &TypeStore, idx: usize, acc: &BTreeMap<u32, u16>) -> Option<TypeId> {
     let t_name = format!("T_{idx}");
-    let mut out = Vec::new();
-    for (id, ty) in store.iter() {
-        let Some(aggregate) = ty.aggregate() else { continue };
-        let (name, fields) = (aggregate.name, aggregate.fields);
-        if name != t_name && (is_inferred_name(name) || !is_user_struct_name(name)) {
-            continue;
-        }
-        if fields_cover(store, fields, acc) {
-            out.push(id);
-        }
-    }
-    out
+    store.iter().find_map(|(id, ty)| {
+        let aggregate = ty.aggregate()?;
+        (aggregate.name == t_name && fields_cover(store, aggregate.fields, acc)).then_some(id)
+    })
 }
 
 fn fields_cover(store: &TypeStore, fields: &[Field], acc: &BTreeMap<u32, u16>) -> bool {
     acc.iter().all(|(&off, &sz)| {
         fields.iter().any(|f| f.offset == off && type_size_of(store, f.ty) == Some(sz))
-    })
-}
-
-fn is_inferred_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("T_") else {
-        return false;
-    };
-    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_user_struct_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_alphabetic()
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !is_inferred_name(name)
-}
-
-fn pick_struct(store: &TypeStore, ids: &[TypeId], freq: &HashMap<TypeId, usize>) -> Option<TypeId> {
-    ids.iter().copied().min_by_key(|&id| {
-        let inferred = match store.get(id) {
-            Type::Struct { name, .. } | Type::Union { name, .. } if is_inferred_name(name) => 1u8,
-            _ => 0u8,
-        };
-        let nfields = match store.get(id) {
-            Type::Struct { fields, .. } | Type::Union { fields, .. } => fields.len(),
-            _ => usize::MAX,
-        };
-        let rare = usize::MAX - freq.get(&id).copied().unwrap_or(0);
-        (inferred, rare, nfields, id.0)
     })
 }
 

@@ -28,7 +28,7 @@ mod identity;
 mod tpi;
 pub use function_symbols::pdb_function_symbols;
 pub use identity::{PdbIdentity, pdb_identity};
-pub use tpi::{TpiField, TpiGraph, TpiRec, pdb_tpi};
+pub use tpi::{TpiField, TpiGraph, TpiProto, TpiRec, pdb_tpi};
 
 /// Функция, как её описывает PDB.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -95,6 +95,22 @@ impl ParamAliases {
         self.by_var.get(&var).copied()
     }
 
+    /// `var` is parameter `index` everywhere it is read (proven by the caller).
+    pub(crate) fn insert_var(&mut self, var: VarId, index: usize) {
+        self.by_var.entry(var).or_insert(index);
+    }
+
+    /// The frame slot `[offset, offset + width)` no longer holds the
+    /// parameter it was hinted to: no shape hint reads through it.
+    pub(crate) fn forget_frame_hint(&mut self, high: &HighFunc, offset: i64, width: i64) {
+        let Some(hints) = self.hints.as_deref_mut() else { return };
+        let inside = |o: i64| (offset..offset + width).contains(&o);
+        hints.by_frame.retain(|&o, _| !inside(o));
+        hints.by_var.retain(|v, _| {
+            !matches!(high.vars[v.index()].origin, VarOrigin::Frame { offset: o } if inside(o))
+        });
+    }
+
     pub(crate) fn of_frame(&self, offset: i64) -> Option<usize> {
         self.by_frame.get(&offset).copied()
     }

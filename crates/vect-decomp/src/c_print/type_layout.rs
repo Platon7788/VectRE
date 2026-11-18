@@ -124,10 +124,16 @@ pub(super) fn scalar_size(store: &TypeStore, mut id: TypeId) -> Option<u32> {
     None
 }
 
+/// C declaration of `name` with type `id`. A pointer whose pointee has no C
+/// spelling (a function — TPI `LF_PROCEDURE` is `Unknown { size: 0 }` —, an
+/// opaque or unsized type) is still a pointer-sized field: it is declared a
+/// pointer to `void` at that level, never dropped and never guessed.
 fn declaration(p: &Printer, mut id: TypeId, name: &str) -> Option<String> {
     let store = p.types?;
     let mut name = name.to_owned();
     let mut seen = HashSet::new();
+    // The declarator just past the innermost pointer: `void` completes it.
+    let mut opaque: Option<String> = None;
     for _ in 0..TYPE_DEPTH {
         if !seen.insert(id) {
             return None;
@@ -137,6 +143,7 @@ fn declaration(p: &Printer, mut id: TypeId, name: &str) -> Option<String> {
                 if usize::from(*size) != usize::from(p.abi.ptr) {
                     return None;
                 }
+                opaque = Some(format!("*{name}"));
                 name = if matches!(
                     store.get(*pointee),
                     Type::Array { .. } | Type::Unknown { size: 1.. }
@@ -162,9 +169,12 @@ fn declaration(p: &Printer, mut id: TypeId, name: &str) -> Option<String> {
             Type::Unknown { size } if *size > 0 => return Some(format!("uint8_t {name}[{size}]")),
             ty if ty.aggregate().is_some() => {
                 let a = ty.aggregate()?;
-                format!("{} {}", kind(a.kind), p.type_tags.get(&id)?)
+                match p.type_tags.get(&id) {
+                    Some(tag) => format!("{} {tag}", kind(a.kind)),
+                    None => return opaque.map(|name| format!("void {name}")),
+                }
             }
-            _ => return None,
+            _ => return opaque.map(|name| format!("void {name}")),
         };
         return Some(format!("{base} {name}"));
     }

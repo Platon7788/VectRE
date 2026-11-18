@@ -13,7 +13,7 @@ use vect_decomp::{
     Span, Structured, SwitchArm, ValueKind, emit_c, infer, types_for_func,
 };
 use vect_ir::{CfgBuilder, OpCode};
-use vect_types::{Field, Type, TypeStore};
+use vect_types::{Field, Prototype, Type, TypeStore};
 
 const GOLD: &str = "\
 #include <stdint.h>
@@ -367,11 +367,30 @@ fn intern_inferred(store: &mut TypeStore, name: &str, fields: &[(u32, &str, u16)
     store.intern(Type::Struct { name: name.to_owned(), size: end, fields: layout });
 }
 
+/// The PDB prototype whose parameters point to exactly these aggregates
+/// (`manhattan(const struct point *, const struct point *)`).
+fn prototype_of(store: &TypeStore, pointees: &[&str]) -> Prototype {
+    let matches = |proto: &Prototype| {
+        proto.params.len() == pointees.len()
+            && proto.params.iter().zip(pointees).all(|(&id, name)| match store.get(id) {
+                Type::Ptr { pointee, .. } => {
+                    store.get(*pointee).aggregate().is_some_and(|a| a.name == *name)
+                }
+                _ => false,
+            })
+    };
+    let found: Vec<_> = store.prototypes().filter(|(_, p)| matches(p)).collect();
+    assert_eq!(found.len(), 1, "{pointees:?}: {found:?}");
+    found[0].1.clone()
+}
+
 #[test]
 fn point_from_structs_pdb_prints_struct_and_field_access() {
     let store = TypeStore::from_pdb(&corpus_pdb("structs-x64-Od.pdb")).unwrap();
     let (h, st, sig) = a_point_x_minus_y();
-    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64, Some(&store));
+    let proto = prototype_of(&store, &["point", "point"]);
+    let sliced = types_for_func(&h, &store, Some(&proto));
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64, Some(&sliced));
     assert!(d.text.contains(GOLD_POINT), "{}", d.text);
     assert!(d.text.contains("struct point *"), "{}", d.text);
     assert!(d.text.contains("a0->x"), "{}", d.text);
@@ -398,7 +417,9 @@ fn pdb_struct_wins_over_inferred_t_n_on_conflict() {
     intern_inferred(&mut store, "T_0", &[(0, "f0", 4)]);
     intern_inferred(&mut store, "T_1", &[(4, "f4", 4)]);
     let (h, st, sig) = a_point_x_minus_y();
-    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64, Some(&store));
+    let proto = prototype_of(&store, &["point", "point"]);
+    let sliced = types_for_func(&h, &store, Some(&proto));
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64, Some(&sliced));
     assert!(d.text.contains(GOLD_POINT), "{}", d.text);
     assert!(d.text.contains("a0->x"), "{}", d.text);
     assert!(d.text.contains("a1->y"), "{}", d.text);
@@ -444,7 +465,8 @@ fn a_node_value_and_next() -> (HighFunc, Structured, Signature) {
 fn types_for_func_keeps_recursive_node_and_prints_fields() {
     let store = TypeStore::from_pdb(&corpus_pdb("structs-x64-Od.pdb")).unwrap();
     let (h, st, sig) = a_node_value_and_next();
-    let sliced = types_for_func(&h, &store);
+    let proto = prototype_of(&store, &["node"]);
+    let sliced = types_for_func(&h, &store, Some(&proto));
     let id = sliced.struct_named("node").expect("node dropped by slice_store");
     let Type::Struct { fields, size, .. } = sliced.get(id) else {
         panic!("{:?}", sliced.get(id));

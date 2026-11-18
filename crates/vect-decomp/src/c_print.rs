@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use vect_ir::{BlockId, OpCode, Varnode};
 
-use vect_types::{Field, Type, TypeId, TypeStore};
+use vect_types::{Field, Prototype, Type, TypeId, TypeStore};
 
 use crate::abi::Abi;
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
@@ -55,6 +55,7 @@ mod lanes;
 mod liveness;
 mod memory;
 mod param_copies;
+mod param_proof;
 mod printer;
 mod return_bits;
 mod saves;
@@ -273,11 +274,11 @@ fn emit_c_impl(
     control::declare_unknown_return(&mut p, sig, high, st);
     if let Some(store) = types {
         // Типы параметров — по High до выхода из SSA: слияние может
-        // переименовать псевдоним параметра, а подбор структуры тот же, что
-        // у [`types_for_func`].
-        p.param_ty = bind_params(orig, store, &crate::infer::param_hints(orig));
+        // переименовать псевдоним параметра. Прототип среза — по месту
+        // аргумента в сигнатуре, иначе `T_N` вывода ([`bind_params`]).
+        let hints = crate::infer::param_hints(orig);
+        p.param_ty = bind_params(orig, store, &hints, store.function(), sig, p.abi.ptr);
         p.param_alias = crate::infer::param_aliases(high);
-        emit_struct_defs(&mut p);
     }
     p.frame = FrameUse::find(high, st, &p.abi);
     p.frame.bind_params(high, &p.abi, sig);
@@ -287,9 +288,16 @@ fn emit_c_impl(
     // A local that is a parameter prints under its name ([`param_copies`]).
     let aliases =
         param_copies::find(&p, &lowered.high, st, &lowered.returns, &lowered.prologue, sig);
-    for (v, name) in aliases {
+    for (v, name, index) in aliases {
         lowered.high.vars[v.index()].name = name;
         p.elided_vars.insert(v);
+        // The local is the parameter: an address on it is an address on the
+        // parameter, and a declared struct type names its fields.
+        p.param_alias.insert_var(v, index);
+    }
+    if types.is_some() {
+        param_proof::drop_redefined(&mut p, &lowered.high, &lowered.prologue, sig);
+        emit_struct_defs(&mut p);
     }
     let high = &lowered.high;
     p.used_vars = reachable_print_vars(high, st, &p.abi, &p.frame);

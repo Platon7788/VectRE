@@ -33,7 +33,8 @@
 //!
 //! [`types`] — арена типов функции (C). Цикла нет: читает [`high`] и
 //! sidecar PDB из [`ImageInput::pdb`]. Нет PDB — [`infer`], `done` как у High.
-//! PDB есть — `from_pdb` побеждает вывод (правило печати задачи 5). Битый
+//! PDB есть — `from_pdb` побеждает вывод (правило печати задачи 5), а типы
+//! параметров — только из прототипа процедуры PDB по RVA функции. Битый
 //! PDB — `PdbTypes`, арена как без PDB.
 //!
 //! `high`, `structure`, `types` и `decompile` — самые тяжёлые мемо базы
@@ -491,7 +492,13 @@ pub(crate) fn types_value<'db>(
         Some(store) => merge_pdb_over_infer(store, &inferred),
         None => inferred,
     };
-    let value = types_for_func(&h.value, &merged);
+    // Прототип — правда PDB о параметрах этой функции: процедура, что
+    // начинается по её RVA. Нет — типы параметров только из вывода.
+    let proto = entry
+        .checked_sub(img.parsed(db).base())
+        .and_then(|rva| u32::try_from(rva).ok())
+        .and_then(|rva| pdb.value.as_ref()?.prototype_at(rva));
+    let value = types_for_func(&h.value, &merged, proto);
     let mut p = Partial::complete(value);
     inherit(&mut p, h);
     inherit(&mut p, pdb);

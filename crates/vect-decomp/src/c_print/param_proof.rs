@@ -1,0 +1,255 @@
+//! Which decompiler parameter a declared PDB argument is: the one at the
+//! place the PDB's calling convention puts that argument (register or stack
+//! offset), never the one at the same position. A hidden return buffer
+//! (an aggregate returned by value) takes a slot the prototype does not
+//! list; an argument wider than a word on x86 takes two. When the place is
+//! not certain — an unhandled convention, an unsure return buffer, an
+//! argument of unknown size before it — the prototype binds nothing there.
+use super::*;
+use crate::abi::{RCX, RDX, xmm};
+use crate::signature::{Param, ParamLoc};
+use vect_types::{CallConv, ThisArg};
+
+/// Where the convention puts one declared argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArgLoc {
+    /// Register slot offset (`Varnode::offset` in the register space).
+    Reg(u64),
+    /// Frame offset above the return address, as [`ParamLoc::Stack`].
+    Stack(i64),
+}
+
+/// Declared struct pointers by decompiler parameter index, and every
+/// decompiler parameter the prototype speaks for (bound or not): `T_N`
+/// inference is left only to the parameters the prototype does not place.
+pub(super) fn declared(
+    store: &TypeStore,
+    proto: &Prototype,
+    sig: &Signature,
+    ptr: u16,
+) -> (HashMap<usize, TypeId>, HashSet<usize>) {
+    let mut bound = HashMap::new();
+    let mut claimed = HashSet::new();
+    let Some(locs) = arg_locations(store, proto, ptr) else {
+        return (bound, claimed);
+    };
+    for (pos, (&id, loc)) in proto.params.iter().zip(locs).enumerate() {
+        let Some(loc) = loc else { continue };
+        let Some(q) = sig.params.iter().find(|q| at(q, loc, ptr)) else { continue };
+        claimed.insert(q.index);
+        // A shifted `this` points into the object, not at the class start.
+        if pos == 0 && proto.this == ThisArg::Adjusted {
+            continue;
+        }
+        if let Type::Ptr { pointee, size } = store.get(id)
+            && *size == ptr
+            && store.get(*pointee).aggregate().is_some_and(|a| a.size > 0)
+            && q.kind == ValueKind::Int
+            && q.size == ptr
+        {
+            bound.insert(q.index, *pointee);
+        }
+    }
+    (bound, claimed)
+}
+
+/// Whether decompiler parameter `q` lives at `loc`. A Win64 home slot
+/// (`8 + 8k`) holds register argument `k`, as [`Abi::stack_arg_index`] says.
+fn at(q: &Param, loc: ArgLoc, ptr: u16) -> bool {
+    match (q.loc, loc) {
+        (ParamLoc::Reg(v), ArgLoc::Reg(offset)) => {
+            v.space == vect_ir::Space::Register && v.offset == offset
+        }
+        (ParamLoc::Stack { offset }, ArgLoc::Stack(o)) => offset == o,
+        (ParamLoc::Stack { offset }, ArgLoc::Reg(o))
+            if ptr == 8 && (8..40).contains(&offset) && offset % 8 == 0 =>
+        {
+            let k = ((offset - 8) / 8) as usize;
+            Abi::for_bits(64).int_args[k].offset == o || xmm(k as u8).offset == o
+        }
+        _ => false,
+    }
+}
+
+/// Whether the function returns through a hidden buffer pointer:
+/// `Some(true)` yes, `Some(false)` no, `None` not certain. MSVC returns an
+/// aggregate in registers only when it is 1, 2, 4 or 8 bytes and C-like
+/// ([`Prototype::ret_pod`]) from a free function; `cxxreturnudt` says it is
+/// not. Not certain: an unrecorded return type (`T_NOTYPE`), an aggregate
+/// of unknown size (an unresolved forward declaration), a vector type
+/// (`__m128`, returned in `xmm0`), a member function's small aggregate.
+fn hidden_return(store: &TypeStore, proto: &Prototype) -> Option<bool> {
+    let ret = proto.ret?;
+    match store.get(ret) {
+        Type::Void | Type::Int { .. } | Type::Ptr { .. } | Type::Float { .. } => Some(false),
+        ty => {
+            let size = ty.aggregate()?.size;
+            if size == 0 || vector(ty) {
+                None
+            } else if proto.cxx_return_udt || !matches!(size, 1 | 2 | 4 | 8) {
+                Some(true)
+            } else if proto.this == ThisArg::None && proto.ret_pod {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// An MSVC vector type (`__m64`, `__m128`, `__m128i`, `__m256d`, ...): its
+/// TPI record is an intrinsic aggregate, kept in a vector register.
+fn vector(ty: &Type) -> bool {
+    ty.aggregate().is_some_and(|a| a.name.starts_with("__m"))
+}
+
+/// The place of each declared argument, in order. `None` as a whole: the
+/// convention is not handled or the return buffer is not certain; `None`
+/// for one argument: its place is not known (an argument before it has no
+/// known size).
+fn arg_locations(store: &TypeStore, proto: &Prototype, ptr: u16) -> Option<Vec<Option<ArgLoc>>> {
+    let sret = hidden_return(store, proto)?;
+    // The buffer pointer comes after `this` (MSVC), else first.
+    let sret_at = usize::from(proto.this != ThisArg::None);
+    if ptr == 8 {
+        return win64(store, proto, sret.then_some(sret_at));
+    }
+    x86(store, proto, sret.then_some(sret_at))
+}
+
+/// Win64: every argument is one slot; slot `k < 4` is `rcx rdx r8 r9` or
+/// `xmm{k}` for a floating value, the rest on the stack from `+40`.
+fn win64(store: &TypeStore, proto: &Prototype, sret: Option<usize>) -> Option<Vec<Option<ArgLoc>>> {
+    if !matches!(
+        proto.convention,
+        CallConv::NearC | CallConv::NearStd | CallConv::NearFast | CallConv::ThisCall
+    ) {
+        return None;
+    }
+    let ints = Abi::for_bits(64).int_args;
+    let mut slot = 0usize;
+    let mut out = Vec::with_capacity(proto.params.len());
+    for (pos, &id) in proto.params.iter().enumerate() {
+        if sret == Some(pos) {
+            slot += 1;
+        }
+        let loc = match (slot, store.get(id)) {
+            (k @ 0..4, Type::Float { .. }) => ArgLoc::Reg(xmm(k as u8).offset),
+            (k @ 0..4, _) => ArgLoc::Reg(ints[k].offset),
+            (k, _) => ArgLoc::Stack(40 + 8 * (k as i64 - 4)),
+        };
+        out.push(Some(loc));
+        slot += 1;
+    }
+    Some(out)
+}
+
+/// x86: cdecl/stdcall push every argument, rounded up to words, from `+4`;
+/// thiscall passes `this` in `ecx`; fastcall the first two integer
+/// arguments of at most a word in `ecx`, `edx`. A vector argument
+/// (`__m128`, passed in `xmm0`-`xmm2`) has no known stack size; while
+/// fastcall registers remain, an argument of unknown type may be in one.
+fn x86(store: &TypeStore, proto: &Prototype, sret: Option<usize>) -> Option<Vec<Option<ArgLoc>>> {
+    let mut regs: &[u64] = match proto.convention {
+        CallConv::NearC | CallConv::NearStd => &[],
+        CallConv::ThisCall if proto.this != ThisArg::None => &[RCX.offset],
+        // Where fastcall puts the buffer pointer is not certain here.
+        CallConv::NearFast if sret.is_none() => &[RCX.offset, RDX.offset],
+        _ => return None,
+    };
+    let mut offset = 4i64;
+    let mut known = true;
+    let mut out = Vec::with_capacity(proto.params.len());
+    for (pos, &id) in proto.params.iter().enumerate() {
+        if sret == Some(pos) {
+            offset += 4;
+        }
+        let ty = store.get(id);
+        let word = matches!(ty, Type::Int { size: 1..=4, .. } | Type::Ptr { size: 4, .. });
+        if let Some((&reg, rest)) = regs.split_first() {
+            if word {
+                regs = rest;
+                out.push(known.then_some(ArgLoc::Reg(reg)));
+                continue;
+            }
+            // `ecx` for `this` is taken first; an aggregate while fastcall
+            // registers remain is not certain.
+            if ty.aggregate().is_some() {
+                return None;
+            }
+            // Past here only an 8-byte integer or a float has a stack size;
+            // any other type (unknown) may have taken a register, so
+            // `known` falls below and no later register is placed either.
+        }
+        let size = match ty {
+            Type::Int { size, .. } | Type::Float { size } | Type::Ptr { size, .. }
+                if matches!(size, 1 | 2 | 4 | 8) =>
+            {
+                Some(i64::from(*size).max(4))
+            }
+            ty if vector(ty) => None,
+            ty => ty.aggregate().map(|a| i64::from(a.size.div_ceil(4)) * 4).filter(|&s| s > 0),
+        };
+        out.push(known.then_some(ArgLoc::Stack(offset)));
+        match size {
+            Some(size) => offset += size,
+            None => known = false,
+        }
+    }
+    Some(out)
+}
+
+/// A declared struct type on a parameter the body reassigns would print
+/// `a0 = <integer>` against a struct pointer: such a parameter keeps its
+/// integer type. Runs after out-of-SSA, on the printed variables.
+///
+/// A stack parameter is also reassigned when anything writes its argument
+/// slot (`p += 8` through `[ebp+8]` at `/Od`, a spill into a dead argument
+/// slot at `/O2`), or a callee may (the slot's address leaves in a call):
+/// the decompiler names every full read of the slot as the parameter. A
+/// Win64 register parameter stays in its register, but a reload of its home
+/// slot so written is no longer it: the slot leaves the shape hints.
+pub(super) fn drop_redefined(p: &mut Printer, high: &HighFunc, prologue: &[Stmt], sig: &Signature) {
+    if p.param_ty.is_empty() {
+        return;
+    }
+    let index_of = |v: VarId| match high.vars[v.index()].origin {
+        VarOrigin::Param { index } => Some(index),
+        _ => None,
+    };
+    let mut redefined = HashSet::new();
+    for s in high.blocks.iter().flat_map(|b| &b.stmts).chain(prologue) {
+        match s {
+            Stmt::Assign { dst, src, .. } => {
+                let Some(k) = index_of(*dst) else { continue };
+                let same = matches!(high.expr(*src), ExprKind::Var(v) if index_of(*v) == Some(k));
+                if !same {
+                    redefined.insert(k);
+                }
+            }
+            Stmt::Call { ret: Some(dst), .. } => redefined.extend(index_of(*dst)),
+            _ => {}
+        }
+    }
+    let untouched = super::param_copies::untouched_arg_slots(high, prologue, &p.abi, sig);
+    for q in &sig.params {
+        if !p.param_ty.contains_key(&q.index) {
+            continue;
+        }
+        match q.loc {
+            ParamLoc::Stack { offset } if !untouched(offset) => {
+                redefined.insert(q.index);
+            }
+            ParamLoc::Reg(_) => {
+                let home = (8..40)
+                    .step_by(8)
+                    .find(|&o| super::frame_slots::param_index_at(o, &p.abi, sig) == Some(q.index));
+                if let Some(home) = home.filter(|&o| !untouched(o)) {
+                    p.param_alias.forget_frame_hint(high, home, i64::from(p.abi.ptr));
+                }
+            }
+            ParamLoc::Stack { .. } => {}
+        }
+    }
+    p.param_ty.retain(|k, _| !redefined.contains(k));
+}

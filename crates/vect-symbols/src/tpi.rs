@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use pdb2::{
-    FallibleIterator, Indirection, MachineType, PDB, PrimitiveKind, PrimitiveType, TypeData,
-    TypeFinder, TypeIndex,
+    ClassKind, FallibleIterator, Indirection, MachineType, PDB, PrimitiveKind, PrimitiveType,
+    SymbolData, TypeData, TypeFinder, TypeIndex, TypeProperties,
 };
 
 use crate::SymbolsError;
@@ -36,15 +36,58 @@ pub enum TpiRec {
     /// Указатель на `pointee` (индекс TPI).
     Ptr { pointee: u32, size: u16 },
     /// Структура. `forward` — неполное определение (size 0, полей нет).
-    Struct { name: String, size: u32, fields: Vec<TpiField>, forward: bool },
+    /// `unique_name` — декорированное имя (`.?AUpoint@@`), если компилятор
+    /// его записал: одноимённые типы разных областей им различаются.
+    /// `plain` — запись сама по себе C-подобна (как у [`TpiRec::Union`]).
+    Struct {
+        name: String,
+        unique_name: Option<String>,
+        size: u32,
+        fields: Vec<TpiField>,
+        forward: bool,
+        plain: bool,
+    },
     /// Union keeps overlapping member identity independently of structures.
-    Union { name: String, size: u32, fields: Vec<TpiField>, forward: bool },
+    /// `plain`: the record itself is C-like — `LF_STRUCTURE`/`LF_UNION` (not
+    /// `LF_CLASS`/`LF_INTERFACE`), no constructor/destructor, overloaded
+    /// assignment, cast or operator, not an intrinsic (`__m128`), no base
+    /// class, no vfptr, no private/protected or reference member. The
+    /// members' own types are not looked at here.
+    Union {
+        name: String,
+        unique_name: Option<String>,
+        size: u32,
+        fields: Vec<TpiField>,
+        forward: bool,
+        plain: bool,
+    },
     /// Массив: `byte_len` — размер в байтах, как в PDB, не число элементов.
     Array { elem: u32, byte_len: u32 },
     /// `const`/`volatile`/typedef/enum/bitfield — смотреть `underlying`.
     Alias { underlying: u32 },
     /// Не разобрали.
     Unknown { size: u16 },
+}
+
+/// Объявленный прототип процедуры: типы аргументов по порядку, как их
+/// записал компилятор (`LF_PROCEDURE` / `LF_MFUNCTION`, у метода первым —
+/// `this`). Многоточие — не аргумент, а `variadic`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TpiProto {
+    /// `TypeIndex` аргументов по порядку.
+    pub args: Vec<u32>,
+    /// Список кончается `T_NOTYPE` (`...`).
+    pub variadic: bool,
+    /// `TypeIndex` возвращаемого типа; `None` — `T_NOTYPE` (не записан).
+    pub ret: Option<u32>,
+    /// `CV_call_e` записи: 0x00 near C, 0x04 near fast, 0x07 near std,
+    /// 0x0b thiscall, 0x18 near vector, прочие — как есть.
+    pub call: u8,
+    /// `CV_funcattr_t::cxxreturnudt`: агрегат возвращается по-C++ (через
+    /// скрытый указатель на буфер возврата), каким бы ни был его размер.
+    pub cxx_return_udt: bool,
+    /// Метод: `this` — первый из `args`, со сдвигом `this_adjustment`.
+    pub this_adjustment: Option<u32>,
 }
 
 /// Граф TPI: индекс → запись. Примитивы, на которые есть ссылки, тоже здесь.
@@ -57,6 +100,7 @@ pub enum TpiRec {
 pub struct TpiGraph {
     ptr_width: u16,
     records: BTreeMap<u32, TpiRec>,
+    prototypes: BTreeMap<u32, TpiProto>,
 }
 
 impl TpiGraph {
@@ -73,6 +117,22 @@ impl TpiGraph {
     /// Все пары (индекс, запись) по возрастанию индекса.
     pub fn iter(&self) -> impl Iterator<Item = (u32, &TpiRec)> {
         self.records.iter().map(|(k, v)| (*k, v))
+    }
+
+    /// Граф без PDB (синтетический вход, тесты): записи и прототипы как есть.
+    pub fn from_parts(
+        ptr_width: u16,
+        records: BTreeMap<u32, TpiRec>,
+        prototypes: BTreeMap<u32, TpiProto>,
+    ) -> Self {
+        Self { ptr_width, records, prototypes }
+    }
+
+    /// Прототипы процедур по RVA начала (`S_GPROC32`/`S_LPROC32` и их
+    /// `type_index`). Две процедуры одного RVA с разными прототипами (ICF)
+    /// не дают ни одного: какой из них у кода — PDB не говорит.
+    pub fn prototypes(&self) -> impl Iterator<Item = (u32, &TpiProto)> {
+        self.prototypes.iter().map(|(k, v)| (*k, v))
     }
 }
 
@@ -103,9 +163,15 @@ pub fn pdb_tpi(pdb_bytes: &[u8]) -> Result<TpiGraph, SymbolsError> {
     // собираются один раз, а дальше — только у добавленных записей. Каждый
     // индекс добавляется не больше одного раза, так что цикл конечен и без
     // потолка на глубину.
+    let prototypes = procedure_prototypes(&mut pdb, &finder);
     let mut work: Vec<u32> = Vec::new();
     for rec in records.values() {
         push_refs(rec, &mut work);
+    }
+    // Аргументы прототипов (`char *` — примитив вне потока) тоже материализуются.
+    for proto in prototypes.values() {
+        work.extend(proto.args.iter().copied());
+        work.extend(proto.ret);
     }
     while let Some(idx) = work.pop() {
         if records.contains_key(&idx) {
@@ -119,7 +185,106 @@ pub fn pdb_tpi(pdb_bytes: &[u8]) -> Result<TpiGraph, SymbolsError> {
         records.insert(idx, rec);
     }
 
-    Ok(TpiGraph { ptr_width, records })
+    Ok(TpiGraph { ptr_width, records, prototypes })
+}
+
+/// `S_LPROC32_ID`, `S_GPROC32_ID`, `S_LPROC32_DPC_ID`: их `type_index` —
+/// номер записи IPI (`LF_FUNC_ID`), не TPI; читать его как тип TPI нельзя.
+const PROC_ID_KINDS: [u16; 3] = [0x1146, 0x1147, 0x1156];
+
+/// Прототипы процедур всех модулей и глобального потока по RVA. Лучшее из
+/// возможного: битый модуль или поток символов даёт меньше прототипов, но
+/// не отказ всей загрузки типов PDB — прототипы лишь уточняют параметры.
+fn procedure_prototypes<'s, S: pdb2::Source<'s> + 's>(
+    pdb: &mut PDB<'s, S>,
+    finder: &TypeFinder<'_>,
+) -> BTreeMap<u32, TpiProto> {
+    let Ok(map) = pdb.address_map() else { return BTreeMap::new() };
+    // ICF is best-effort: folded procedures with different prototypes cancel
+    // each other only when the PDB lists each at the shared RVA; a folded twin
+    // without a procedure record of its own (a module without symbols) leaves
+    // the other's prototype standing.
+    let mut found: BTreeMap<u32, Option<TpiProto>> = BTreeMap::new();
+    let mut add = |mut symbols: pdb2::SymbolIter<'_>| {
+        // Ошибка разбора потока — конец этого потока, найденное остаётся.
+        while let Ok(Some(symbol)) = symbols.next() {
+            if PROC_ID_KINDS.contains(&symbol.raw_kind()) {
+                continue;
+            }
+            // Незнакомый вид символа — не повод бросать модуль.
+            let Ok(SymbolData::Procedure(p)) = symbol.parse() else { continue };
+            let Some(rva) = p.offset.to_rva(&map) else { continue };
+            let Some(proto) = prototype(p.type_index, finder) else { continue };
+            match found.get(&rva.0) {
+                Some(Some(old)) if *old != proto => {
+                    found.insert(rva.0, None);
+                }
+                Some(_) => {}
+                None => {
+                    found.insert(rva.0, Some(proto));
+                }
+            }
+        }
+    };
+    if let Ok(dbi) = pdb.debug_information()
+        && let Ok(mut modules) = dbi.modules()
+    {
+        while let Ok(Some(module)) = modules.next() {
+            if let Ok(Some(info)) = pdb.module_info(&module)
+                && let Ok(symbols) = info.symbols()
+            {
+                add(symbols);
+            }
+        }
+    }
+    if let Ok(globals) = pdb.global_symbols() {
+        add(globals.iter());
+    }
+    found.into_iter().filter_map(|(rva, proto)| Some((rva, proto?))).collect()
+}
+
+/// Аргументы типа процедуры. `None` — тип не процедура, список не
+/// разобран или `T_NOTYPE` стоит не последним: прототипа нет.
+fn prototype(type_index: TypeIndex, finder: &TypeFinder<'_>) -> Option<TpiProto> {
+    let (list, this, ret, attributes, this_adjustment) =
+        match finder.find(type_index).ok()?.parse().ok()? {
+            TypeData::Procedure(p) => (p.argument_list, None, p.return_type, p.attributes, None),
+            TypeData::MemberFunction(m) => (
+                m.argument_list,
+                m.this_pointer_type,
+                Some(m.return_type),
+                m.attributes,
+                m.this_pointer_type.map(|_| m.this_adjustment),
+            ),
+            _ => return None,
+        };
+    let TypeData::ArgumentList(list) = finder.find(list).ok()?.parse().ok()? else {
+        return None;
+    };
+    let mut args: Vec<u32> = this.map(|t| t.0).into_iter().collect();
+    let mut variadic = false;
+    for (i, &arg) in list.arguments.iter().enumerate() {
+        let ellipsis = matches!(
+            finder.find(arg).and_then(|t| t.parse()),
+            Ok(TypeData::Primitive(pt)) if pt.indirection.is_none() && pt.kind == PrimitiveKind::NoType
+        );
+        if ellipsis {
+            if i + 1 != list.arguments.len() {
+                return None;
+            }
+            variadic = true;
+        } else {
+            args.push(arg.0);
+        }
+    }
+    Some(TpiProto {
+        args,
+        variadic,
+        ret: ret.map(|t| t.0).filter(|&t| t != 0),
+        call: attributes.calling_convention(),
+        cxx_return_udt: attributes.cxx_return_udt(),
+        this_adjustment,
+    })
 }
 
 fn push_refs(rec: &TpiRec, out: &mut Vec<u32>) {
@@ -148,26 +313,36 @@ fn rec_from_data(idx: u32, data: TypeData<'_>, finder: &TypeFinder<'_>, ptr_widt
         TypeData::Bitfield(b) => TpiRec::Alias { underlying: b.underlying_type.0 },
         TypeData::Class(c) => {
             let forward = c.properties.forward_reference();
-            let fields = if forward {
-                Vec::new()
+            let (fields, plain_members) = if forward {
+                (Vec::new(), false)
             } else {
-                c.fields.map(|i| collect_fields(finder, i)).unwrap_or_default()
+                c.fields.map(|i| collect_fields(finder, i)).unwrap_or((Vec::new(), true))
             };
+            let plain = plain_members
+                && c.kind == ClassKind::Struct
+                && c.derived_from.is_none()
+                && c.vtable_shape.is_none()
+                && plain_properties(c.properties);
             TpiRec::Struct {
                 name: c.name.to_string().into_owned(),
+                unique_name: c.unique_name.map(|n| n.to_string().into_owned()),
                 size: if forward { 0 } else { trunc_u32(c.size) },
                 fields,
                 forward,
+                plain,
             }
         }
         TypeData::Union(u) => {
             let forward = u.properties.forward_reference();
-            let fields = if forward { Vec::new() } else { collect_fields(finder, u.fields) };
+            let (fields, plain_members) =
+                if forward { (Vec::new(), false) } else { collect_fields(finder, u.fields) };
             TpiRec::Union {
                 name: u.name.to_string().into_owned(),
+                unique_name: u.unique_name.map(|n| n.to_string().into_owned()),
                 size: if forward { 0 } else { trunc_u32(u.size) },
                 fields,
                 forward,
+                plain: plain_members && plain_properties(u.properties),
             }
         }
         TypeData::Array(a) => {
@@ -193,26 +368,52 @@ fn primitive_rec(idx: u32, pt: PrimitiveType, ptr_width: u16) -> TpiRec {
     }
 }
 
-fn collect_fields(finder: &TypeFinder<'_>, start: TypeIndex) -> Vec<TpiField> {
+/// No `CV_prop_t` bit that makes MSVC treat the record as a C++ class:
+/// constructor/destructor, overloaded assignment, cast or operators, or an
+/// intrinsic (`__m128`, returned in a vector register).
+fn plain_properties(p: TypeProperties) -> bool {
+    !(p.constructors()
+        || p.overloaded_assignment()
+        || p.overloaded_casting()
+        || p.overloaded_operators()
+        || p.intrinsic_type())
+}
+
+/// Data members, and whether the list is C-like: no base class, no vfptr,
+/// no private/protected or reference member, nothing left unread.
+fn collect_fields(finder: &TypeFinder<'_>, start: TypeIndex) -> (Vec<TpiField>, bool) {
     let mut out = Vec::new();
+    let mut plain = true;
     let mut current = Some(start);
     for _ in 0..64 {
         let Some(idx) = current else { break };
         let Ok(TypeData::FieldList(list)) = finder.find(idx).and_then(|t| t.parse()) else {
+            plain = false;
             break;
         };
         for field in list.fields {
-            if let TypeData::Member(m) = field {
-                out.push(TpiField {
-                    name: m.name.to_string().into_owned(),
-                    offset: trunc_u32(m.offset),
-                    ty: m.field_type.0,
-                });
+            match field {
+                TypeData::Member(m) => {
+                    let reference = matches!(
+                        finder.find(m.field_type).and_then(|t| t.parse()),
+                        Ok(TypeData::Pointer(pt)) if pt.attributes.is_reference()
+                    );
+                    plain &= !reference && !matches!(m.attributes.access(), 1 | 2);
+                    out.push(TpiField {
+                        name: m.name.to_string().into_owned(),
+                        offset: trunc_u32(m.offset),
+                        ty: m.field_type.0,
+                    });
+                }
+                TypeData::BaseClass(_)
+                | TypeData::VirtualBaseClass(_)
+                | TypeData::VirtualFunctionTablePointer(_) => plain = false,
+                _ => {}
             }
         }
         current = list.continuation;
     }
-    out
+    (out, plain && current.is_none())
 }
 
 fn trunc_u32(v: u64) -> u32 {

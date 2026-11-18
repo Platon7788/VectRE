@@ -281,3 +281,74 @@ fn inferred_wide_x86_contracts_remain_partial_until_native_width_is_selected() {
     let c = emit_c(&high, &st, &sig, 0x401000, 32, None);
     assert!(c.diagnostics.is_empty(), "{c:?}");
 }
+
+/// `luaL_Reg { const char *name; lua_CFunction func; }`: TPI gives a function
+/// pointer as a pointer to `Unknown { size: 0 }` (`LF_PROCEDURE`). It is still
+/// a pointer-sized field — `void *func` — and the layout stays representable.
+#[test]
+fn a_function_pointer_field_is_a_void_pointer_and_keeps_the_layout() {
+    for bits in [32, 64] {
+        let ptr = (bits / 8) as u16;
+        let mut s = TypeStore::new();
+        let ch = s.intern(Type::Int { signed: true, size: 1 });
+        let name = s.intern(Type::Ptr { pointee: ch, size: ptr });
+        let function = s.intern(Type::Unknown { size: 0 });
+        let func = s.intern(Type::Ptr { pointee: function, size: ptr });
+        let func_ptr = s.intern(Type::Ptr { pointee: func, size: ptr });
+        s.intern(Type::Struct {
+            name: "T_0".into(),
+            size: u32::from(ptr) * 3,
+            fields: vec![
+                field("name", 0, name),
+                field("func", u32::from(ptr), func),
+                field("table", u32::from(ptr) * 2, func_ptr),
+            ],
+        });
+        let c = read(&s, 0, ptr, bits);
+        assert!(c.text.contains("    void *func;\n"), "{}", c.text);
+        assert!(c.text.contains("    void **table;\n"), "{}", c.text);
+        assert!(c.text.contains("int8_t *name;"), "{}", c.text);
+        assert!(c.text.contains("a0->name"), "{}", c.text);
+        assert!(!c.text.contains("__vect_storage"), "{}", c.text);
+        assert!(c.diagnostics.is_empty(), "{:?}", c.diagnostics);
+        artifact(&format!("function-pointer-{bits}"), &c);
+    }
+}
+
+/// `union Value { GCObject *gc; void *p; lua_CFunction f; ... }` inside
+/// `TValue`: the function-pointer member no longer makes the union — and every
+/// aggregate holding it — byte storage.
+#[test]
+fn a_union_with_a_function_pointer_member_and_its_parent_are_representable() {
+    let mut s = TypeStore::new();
+    let byte = s.intern(Type::Int { signed: false, size: 1 });
+    let quad = s.intern(Type::Int { signed: true, size: 8 });
+    let double = s.intern(Type::Float { size: 8 });
+    let void = s.intern(Type::Void);
+    let p = s.intern(Type::Ptr { pointee: void, size: 8 });
+    let function = s.intern(Type::Unknown { size: 0 });
+    let f = s.intern(Type::Ptr { pointee: function, size: 8 });
+    let value = s.intern(Type::Union {
+        name: "Value".into(),
+        size: 8,
+        fields: vec![
+            field("p", 0, p),
+            field("f", 0, f),
+            field("i", 0, quad),
+            field("n", 0, double),
+            field("ub", 0, byte),
+        ],
+    });
+    s.intern(Type::Struct {
+        name: "T_0".into(),
+        size: 16,
+        fields: vec![field("value_", 0, value), field("tt_", 8, byte)],
+    });
+    let c = read(&s, 8, 1, 64);
+    assert!(c.text.contains("union Value {\n    void *p;\n    void *f;\n"), "{}", c.text);
+    assert!(c.text.contains("union Value value_;"), "{}", c.text);
+    assert!(c.text.contains("a0->tt_"), "{}", c.text);
+    assert!(c.text.contains("offsetof(struct T_0, tt_) == 8"), "{}", c.text);
+    assert!(!c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::PdbTypes), "{}", c.text);
+    artifact("union-function-pointer", &c);
+}

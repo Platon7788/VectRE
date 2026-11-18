@@ -6,7 +6,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use vect_symbols::{TpiGraph, TpiRec};
 
@@ -77,6 +78,77 @@ impl Type {
     }
 }
 
+/// Объявленный прототип функции: типы параметров по порядку, как их записал
+/// компилятор. Это правда о параметрах — в отличие от подбора структуры по
+/// форме доступов, который правдой не является. Где лежит каждый параметр,
+/// решает соглашение о вызове ([`CallConv`]) и скрытый буфер возврата
+/// (агрегат, возвращаемый по значению) — `params` его не содержат.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Prototype {
+    /// Типы параметров по порядку (у метода первым — `this`).
+    pub params: Vec<TypeId>,
+    /// Прототип кончается многоточием.
+    pub variadic: bool,
+    /// Возвращаемый тип; `None` — не записан (`T_NOTYPE`).
+    pub ret: Option<TypeId>,
+    /// Соглашение о вызове, как его записал компилятор.
+    pub convention: CallConv,
+    /// `cxxreturnudt`: агрегат возвращается через скрытый указатель при
+    /// любом размере.
+    pub cxx_return_udt: bool,
+    /// Первый из `params` — `this` метода.
+    pub this: ThisArg,
+    /// Возвращаемый агрегат C-подобен вглубь (`plain` у записи TPI и у
+    /// агрегатов-членов): только такой MSVC отдаёт в `eax`/`rax`, если он в
+    /// 1, 2, 4 или 8 байт. `false` — не C-подобен или не известно.
+    pub ret_pod: bool,
+}
+
+/// Соглашение о вызове записи PDB (`CV_call_e`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CallConv {
+    /// `__cdecl` (x86); на x64 — единственное соглашение Win64.
+    #[default]
+    NearC,
+    /// `__stdcall`.
+    NearStd,
+    /// `__fastcall`.
+    NearFast,
+    /// `__thiscall`.
+    ThisCall,
+    /// `__vectorcall`.
+    Vector,
+    /// Иное значение `CV_call_e`, как есть.
+    Other(u8),
+}
+
+impl CallConv {
+    /// По байту `CV_call_e`.
+    pub fn from_cv(call: u8) -> Self {
+        match call {
+            0x00 => Self::NearC,
+            0x04 => Self::NearFast,
+            0x07 => Self::NearStd,
+            0x0b => Self::ThisCall,
+            0x18 => Self::Vector,
+            other => Self::Other(other),
+        }
+    }
+}
+
+/// `this` метода в прототипе.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThisArg {
+    /// Не метод (или статический): `this` нет.
+    #[default]
+    None,
+    /// `this` — первый параметр и указывает на начало объекта.
+    Plain,
+    /// `this` сдвинут (`this_adjustment != 0`, метод базы при множественном
+    /// наследовании): адрес — не начало объявленного класса.
+    Adjusted,
+}
+
 /// Почему PDB не стал [`TypeStore`].
 #[derive(Debug, thiserror::Error)]
 pub enum TypesError {
@@ -90,6 +162,11 @@ pub enum TypesError {
 pub struct TypeStore {
     types: Vec<Type>,
     by_name: HashMap<String, TypeId>,
+    /// Прототипы процедур PDB по RVA начала. `Arc`: арена клонируется на
+    /// каждую функцию (слияние с выводом), карта прототипов — нет.
+    prototypes: Arc<BTreeMap<u32, Prototype>>,
+    /// Прототип функции, для которой нарезана эта арена (срез одной функции).
+    function: Option<Prototype>,
 }
 
 impl TypeStore {
@@ -137,6 +214,33 @@ impl TypeStore {
         self.types.iter().enumerate().map(|(i, ty)| (TypeId(i as u32), ty))
     }
 
+    /// Прототип процедуры PDB, начинающейся по этому RVA.
+    pub fn prototype_at(&self, rva: u32) -> Option<&Prototype> {
+        self.prototypes.get(&rva)
+    }
+
+    /// Прототипы процедур PDB по возрастанию RVA.
+    pub fn prototypes(&self) -> impl Iterator<Item = (u32, &Prototype)> {
+        self.prototypes.iter().map(|(rva, proto)| (*rva, proto))
+    }
+
+    /// Записывает прототип процедуры по RVA; его [`TypeId`] — из этой арены.
+    pub fn set_prototype(&mut self, rva: u32, proto: Prototype) {
+        Arc::make_mut(&mut self.prototypes).insert(rva, proto);
+    }
+
+    /// Объявленный прототип функции, для которой нарезана эта арена. Есть —
+    /// типы параметров берутся только из него; нет — PDB о параметрах
+    /// ничего не доказал.
+    pub fn function(&self) -> Option<&Prototype> {
+        self.function.as_ref()
+    }
+
+    /// Задаёт прототип функции этой арены; его [`TypeId`] — из этой арены.
+    pub fn set_function(&mut self, proto: Option<Prototype>) {
+        self.function = proto;
+    }
+
     /// Заменяет тип по уже выделенному [`TypeId`]. Циклы (`node.next` → тот же
     /// id): сначала placeholder через [`Self::intern`], потом это.
     pub fn set(&mut self, id: TypeId, ty: Type) {
@@ -152,22 +256,29 @@ impl TypeStore {
         }
     }
 
-    fn from_tpi(tpi: &TpiGraph) -> Self {
+    /// Типы из уже разобранного TPI ([`vect_symbols::pdb_tpi`] или
+    /// [`TpiGraph::from_parts`]).
+    pub fn from_tpi(tpi: &TpiGraph) -> Self {
         let mut store = Self::new();
         let mut map: HashMap<u32, TypeId> = HashMap::new();
 
-        let mut complete: HashMap<(bool, String), u32> = HashMap::new();
+        let mut complete = Complete::default();
         for (idx, rec) in tpi.iter() {
-            let (TpiRec::Struct { name, fields, forward: false, .. }
-            | TpiRec::Union { name, fields, forward: false, .. }) = rec
+            let (TpiRec::Struct { name, unique_name, fields, forward: false, .. }
+            | TpiRec::Union { name, unique_name, fields, forward: false, .. }) = rec
             else {
                 continue;
             };
             if anonymous_name(name) {
                 continue;
             }
-            let key = (matches!(rec, TpiRec::Union { .. }), name.clone());
-            match complete.get(&key) {
+            let union = matches!(rec, TpiRec::Union { .. });
+            if let Some(unique) = unique_name {
+                // Одно уникальное имя — один тип: первое полное определение.
+                complete.by_unique.entry((union, unique.clone())).or_insert(idx);
+            }
+            let key = (union, name.clone());
+            match complete.by_name.get(&key) {
                 Some(&old) => {
                     let old_n = match tpi.get(old) {
                         Some(TpiRec::Struct { fields, .. } | TpiRec::Union { fields, .. }) => {
@@ -176,11 +287,11 @@ impl TypeStore {
                         _ => 0,
                     };
                     if fields.len() > old_n {
-                        complete.insert(key, idx);
+                        complete.by_name.insert(key, idx);
                     }
                 }
                 None => {
-                    complete.insert(key, idx);
+                    complete.by_name.insert(key, idx);
                 }
             }
         }
@@ -211,7 +322,9 @@ impl TypeStore {
                 TpiRec::Ptr { pointee, size } => Type::Ptr { pointee: resolve(pointee), size },
                 TpiRec::Array { elem, byte_len } => {
                     let elem_id = resolve(elem);
-                    let count = tpi_size(tpi, elem).and_then(|sz| {
+                    // Элемент — typedef неполного объявления (`jmp_buf` x64:
+                    // `_JBTYPE` → forward `_SETJMP_FLOAT128`): размер — у полного.
+                    let count = tpi_size(tpi, canonical(tpi, &complete, elem)).and_then(|sz| {
                         if sz > 0 && byte_len % sz == 0 { Some(byte_len / sz) } else { None }
                     });
                     Type::Array { elem: elem_id, count }
@@ -236,20 +349,75 @@ impl TypeStore {
             };
             store.set(id, ty);
         }
+        for (rva, proto) in tpi.prototypes() {
+            let params = proto
+                .args
+                .iter()
+                .map(|&ti| resolve_id(ti, tpi, &complete, &mut map, &mut store))
+                .collect();
+            let ret = proto.ret.map(|ti| resolve_id(ti, tpi, &complete, &mut map, &mut store));
+            let ret_pod = proto.ret.is_some_and(|ti| tpi_pod(tpi, &complete, ti, 0));
+            let this = match proto.this_adjustment {
+                None => ThisArg::None,
+                Some(0) => ThisArg::Plain,
+                Some(_) => ThisArg::Adjusted,
+            };
+            let proto = Prototype {
+                params,
+                variadic: proto.variadic,
+                ret,
+                convention: CallConv::from_cv(proto.call),
+                cxx_return_udt: proto.cxx_return_udt,
+                this,
+                ret_pod,
+            };
+            Arc::make_mut(&mut store.prototypes).insert(rva, proto);
+        }
         store
     }
 }
 
-fn canonical(tpi: &TpiGraph, complete: &HashMap<(bool, String), u32>, mut idx: u32) -> u32 {
+/// Полные определения агрегатов: по уникальному (декорированному) имени и
+/// по имени.
+#[derive(Default)]
+struct Complete {
+    by_unique: HashMap<(bool, String), u32>,
+    by_name: HashMap<(bool, String), u32>,
+}
+
+impl Complete {
+    /// Полное определение для неполного объявления. Есть уникальное имя —
+    /// по нему; по простому имени — лишь определение без уникального имени:
+    /// одноимённые типы разных областей (`A::Node`, `B::Node`) не сливаются.
+    fn get(&self, tpi: &TpiGraph, union: bool, name: &str, unique: Option<&String>) -> Option<u32> {
+        if let Some(unique) = unique
+            && let Some(&c) = self.by_unique.get(&(union, unique.clone()))
+        {
+            return Some(c);
+        }
+        let c = *self.by_name.get(&(union, name.to_owned()))?;
+        let defined_unique = matches!(
+            tpi.get(c),
+            Some(
+                TpiRec::Struct { unique_name: Some(_), .. }
+                    | TpiRec::Union { unique_name: Some(_), .. }
+            )
+        );
+        (unique.is_none() || !defined_unique).then_some(c)
+    }
+}
+
+fn canonical(tpi: &TpiGraph, complete: &Complete, mut idx: u32) -> u32 {
     for _ in 0..32 {
         match tpi.get(idx) {
             Some(TpiRec::Alias { underlying }) => idx = *underlying,
             Some(
-                rec @ (TpiRec::Struct { name, forward: true, .. }
-                | TpiRec::Union { name, forward: true, .. }),
+                rec @ (TpiRec::Struct { name, unique_name, forward: true, .. }
+                | TpiRec::Union { name, unique_name, forward: true, .. }),
             ) if !anonymous_name(name) => {
-                match complete.get(&(matches!(rec, TpiRec::Union { .. }), name.clone())) {
-                    Some(&c) if c != idx => idx = c,
+                let union = matches!(rec, TpiRec::Union { .. });
+                match complete.get(tpi, union, name, unique_name.as_ref()) {
+                    Some(c) if c != idx => idx = c,
                     _ => break,
                 }
             }
@@ -262,7 +430,7 @@ fn canonical(tpi: &TpiGraph, complete: &HashMap<(bool, String), u32>, mut idx: u
 fn resolve_id(
     ti: u32,
     tpi: &TpiGraph,
-    complete: &HashMap<(bool, String), u32>,
+    complete: &Complete,
     map: &mut HashMap<u32, TypeId>,
     store: &mut TypeStore,
 ) -> TypeId {
@@ -277,6 +445,30 @@ fn resolve_id(
     map.insert(c, id);
     map.insert(ti, id);
     id
+}
+
+/// The aggregate at `idx` (through typedefs and forward declarations) is
+/// C-like all the way down: it and every aggregate member are `plain`. A
+/// non-aggregate is trivially so; anything unresolved or too deep is not.
+fn tpi_pod(tpi: &TpiGraph, complete: &Complete, idx: u32, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match tpi.get(canonical(tpi, complete, idx)) {
+        Some(
+            TpiRec::Struct { plain, fields, forward: false, .. }
+            | TpiRec::Union { plain, fields, forward: false, .. },
+        ) => *plain && fields.iter().all(|f| tpi_pod(tpi, complete, f.ty, depth + 1)),
+        Some(TpiRec::Array { elem, .. }) => tpi_pod(tpi, complete, *elem, depth + 1),
+        Some(TpiRec::Void | TpiRec::Int { .. } | TpiRec::Float { .. } | TpiRec::Ptr { .. }) => true,
+        Some(
+            TpiRec::Struct { .. }
+            | TpiRec::Union { .. }
+            | TpiRec::Alias { .. }
+            | TpiRec::Unknown { .. },
+        )
+        | None => false,
+    }
 }
 
 fn tpi_size(tpi: &TpiGraph, idx: u32) -> Option<u32> {

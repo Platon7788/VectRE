@@ -58,11 +58,7 @@ pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
         return;
     }
     match high.expr(id) {
-        ExprKind::Var(vid) => {
-            p.write(&var_c_name(&high.vars[vid.index()]));
-            let ty = p.var_ty(high, *vid);
-            p.set_out(ty, Shape::Atom);
-        }
+        ExprKind::Var(vid) => emit_var(p, high, *vid),
         ExprKind::Const { value, size } => {
             let v = const_in_width(*value, *size);
             let ty = if data_names::emit_string(p, v) {
@@ -101,6 +97,30 @@ pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
         ExprKind::Op { .. } if fp::emit_flag(p, high, id) => {}
         ExprKind::Op { code, args, size } => emit_op(p, high, *code, args, *size),
     }
+}
+
+/// A variable. Out of line: [`emit_expr_inner`] recurses per tree level, and
+/// its frame must stay small (DEC-1, deep trees on a small stack).
+#[inline(never)]
+fn emit_var(p: &mut Printer, high: &HighFunc, vid: VarId) {
+    let name = var_c_name(&high.vars[vid.index()]);
+    // A parameter declared a struct pointer (or a local printed under its
+    // name, `param_copies`) outside a typed field access is its address as
+    // an integer: `a0 + 12` is bytes, never scaled by the struct's size.
+    let declared = match high.vars[vid.index()].origin {
+        VarOrigin::Param { index } => Some(index),
+        _ if p.elided_vars.contains(&vid) => p.param_alias.of(high, vid),
+        _ => None,
+    };
+    if declared.is_some_and(|k| p.param_ty.contains_key(&k)) {
+        let ty = tname(&p.abi, false, p.abi.ptr);
+        p.write(&format!("({ty}){name}"));
+        p.set_out(CTy::U(tw(&p.abi, p.abi.ptr)), Shape::Other);
+        return;
+    }
+    p.write(&name);
+    let ty = p.var_ty(high, vid);
+    p.set_out(ty, Shape::Atom);
 }
 
 /// Значение оператора целиком (правая часть присваивания, записи, `return`,

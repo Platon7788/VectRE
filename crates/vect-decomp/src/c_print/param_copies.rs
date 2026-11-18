@@ -11,7 +11,7 @@
 use super::*;
 
 /// After out-of-SSA, once the frame binds parameter slots: each local that
-/// is a parameter, with the parameter's C name.
+/// is a parameter, with the parameter's C name and index.
 pub(in crate::c_print) fn find(
     p: &Printer,
     high: &HighFunc,
@@ -19,7 +19,7 @@ pub(in crate::c_print) fn find(
     returns: &rustc_hash::FxHashMap<BlockId, VarId>,
     prologue: &[Stmt],
     sig: &Signature,
-) -> Vec<(VarId, String)> {
+) -> Vec<(VarId, String, usize)> {
     let abi = &p.abi;
     let mut out = Vec::new();
     let Some(entry) = high.entry.and_then(|id| high.blocks.iter().position(|b| b.id == id)) else {
@@ -28,7 +28,7 @@ pub(in crate::c_print) fn find(
     let Some((_, defs)) = return_bits::store_slice::uses(high, st, returns, prologue) else {
         return out;
     };
-    let untouched = untouched_arg_slots(high, prologue, abi);
+    let untouched = untouched_arg_slots(high, prologue, abi, sig);
     for (si, s) in high.blocks[entry].stmts.iter().enumerate() {
         let Stmt::Assign { dst, src, .. } = s else { continue };
         let var = &high.vars[dst.index()];
@@ -62,7 +62,7 @@ pub(in crate::c_print) fn find(
         if earlier.into_iter().any(|s| stmt_reads(high, s, *dst)) {
             continue;
         }
-        out.push((*dst, name));
+        out.push((*dst, name, index));
     }
     out
 }
@@ -106,24 +106,40 @@ fn parameter_of(high: &HighFunc, src: ExprId, abi: &Abi) -> Option<Source> {
 
 /// Whether the stack argument slot at a frame offset keeps its entry value:
 /// no store anywhere reaches it, and no frame address in the argument area
-/// leaves in a call argument (a callee could write through it).
-fn untouched_arg_slots(
+/// leaves in a call argument (a callee could write through it). A Win64
+/// register parameter's entry value spilled whole into its own home slot
+/// keeps that slot's meaning (`mov [rsp+8], rcx`).
+pub(super) fn untouched_arg_slots(
     high: &HighFunc,
     prologue: &[Stmt],
     abi: &Abi,
+    sig: &Signature,
 ) -> impl Fn(i64) -> bool + use<> {
     let ptr = i64::from(abi.ptr);
     let mut stored: Vec<(i64, i64)> = Vec::new();
     let mut escapes = false;
+    let own_spill = |off: i64, val: ExprId, size: u16| {
+        let ExprKind::Var(v) = *high.expr(val) else { return false };
+        let VarOrigin::Param { index } = high.vars[v.index()].origin else { return false };
+        size == abi.ptr
+            && super::frame_slots::param_index_at(off, abi, sig) == Some(index)
+            && sig
+                .params
+                .iter()
+                .any(|q| q.index == index && matches!(q.loc, crate::signature::ParamLoc::Reg(_)))
+    };
     for s in high.blocks.iter().flat_map(|b| &b.stmts).chain(prologue) {
         match s {
-            Stmt::Store { addr, size, class, .. } => match frame_slot(high, *addr, *class, abi) {
-                Some(off) => stored.push((off, off + i64::from(*size))),
-                // A store whose target is not a known frame slot but is
-                // computed from the stack pointer could reach any slot.
-                None if stack_address(high, *addr, abi).is_some() => escapes = true,
-                None => {}
-            },
+            Stmt::Store { addr, size, class, val, .. } => {
+                match frame_slot(high, *addr, *class, abi) {
+                    Some(off) if own_spill(off, *val, *size) => {}
+                    Some(off) => stored.push((off, off + i64::from(*size))),
+                    // A store whose target is not a known frame slot but is
+                    // computed from the stack pointer could reach any slot.
+                    None if stack_address(high, *addr, abi).is_some() => escapes = true,
+                    None => {}
+                }
+            }
             Stmt::Call { args, .. } => {
                 escapes |=
                     args.iter().any(|&a| stack_address(high, a, abi).is_some_and(|o| o >= ptr));
