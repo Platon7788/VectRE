@@ -494,7 +494,7 @@ pub(super) fn load_catalog(
         None => Ok(Vec::new()),
         Some(bytes) => match vect_db::validate_pdb(&image, Some(&bytes)) {
             vect_db::PdbStatus::Rejected(message) => Err(message),
-            _ => match vect_types::TypeStore::from_pdb(&bytes) {
+            _ => match vect_types::TypeStore::from_pdb_types(&bytes) {
                 Ok(store) => Ok(vect_print::local_type_entries(&store)
                     .into_iter()
                     .map(|(id, name, size, definition)| TypeRow {

@@ -108,7 +108,8 @@ fn parameter_of(high: &HighFunc, src: ExprId, abi: &Abi) -> Option<Source> {
 /// no store anywhere reaches it, and no frame address in the argument area
 /// leaves in a call argument (a callee could write through it). A Win64
 /// register parameter's entry value spilled whole into its own home slot
-/// keeps that slot's meaning (`mov [rsp+8], rcx`).
+/// keeps that slot's meaning (`mov [rsp+8], rcx`) — unless the body
+/// reassigns that parameter, so the spilled value may be another.
 pub(super) fn untouched_arg_slots(
     high: &HighFunc,
     prologue: &[Stmt],
@@ -118,10 +119,25 @@ pub(super) fn untouched_arg_slots(
     let ptr = i64::from(abi.ptr);
     let mut stored: Vec<(i64, i64)> = Vec::new();
     let mut escapes = false;
+    // A parameter the body reassigns may hold another value when spilled.
+    let mut reassigned = HashSet::new();
+    for s in high.blocks.iter().flat_map(|b| &b.stmts).chain(prologue) {
+        match s {
+            Stmt::Assign { dst, src, .. } if !matches!(high.expr(*src), ExprKind::Var(v) if v == dst) =>
+            {
+                reassigned.insert(*dst);
+            }
+            Stmt::Call { ret: Some(dst), .. } => {
+                reassigned.insert(*dst);
+            }
+            _ => {}
+        }
+    }
     let own_spill = |off: i64, val: ExprId, size: u16| {
         let ExprKind::Var(v) = *high.expr(val) else { return false };
         let VarOrigin::Param { index } = high.vars[v.index()].origin else { return false };
-        size == abi.ptr
+        !reassigned.contains(&v)
+            && size == abi.ptr
             && super::frame_slots::param_index_at(off, abi, sig) == Some(index)
             && sig
                 .params
@@ -187,5 +203,57 @@ fn hint_size(hint: &TypeHint) -> u16 {
         | TypeHint::Signed { size }
         | TypeHint::Pointer { size }
         | TypeHint::Unknown { size } => size,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::high::HighBlock;
+    use crate::signature::{Confidence, Param, ParamLoc};
+
+    /// Win64 `[rsp+8] = a0` keeps the home slot `a0`'s entry value only
+    /// while `a0` is never reassigned (`a0 = 7` or a call result into it).
+    #[test]
+    fn a_spill_of_a_reassigned_register_parameter_touches_its_home_slot() {
+        let abi = Abi::for_bits(64);
+        let mut sig = Signature::bottom(&abi);
+        sig.convention = crate::Convention::Win64;
+        sig.params.push(Param {
+            index: 0,
+            loc: ParamLoc::Reg(crate::abi::RCX),
+            kind: ValueKind::Int,
+            size: 8,
+            confidence: Confidence::Confirmed,
+        });
+        for redefine in ["none", "assign", "call", "self"] {
+            let mut h = HighFunc::empty();
+            let hint = TypeHint::Pointer { size: 8 };
+            let a0 = h.intern_var("a0".into(), hint, VarOrigin::Param { index: 0 });
+            let param = h.intern(ExprKind::Var(a0));
+            let slot = h.intern(ExprKind::Const { value: 0, size: 8 });
+            let class = AliasClass::Frame { offset: 8 };
+            let mut stmts =
+                vec![Stmt::Store { addr: slot, val: param, size: 8, class, addr_insn: 0 }];
+            match redefine {
+                "assign" => {
+                    let seven = h.intern(ExprKind::Const { value: 7, size: 8 });
+                    stmts.push(Stmt::Assign { dst: a0, src: seven, addr: 1 });
+                }
+                "call" => stmts.push(Stmt::Call {
+                    target: CallTarget::Direct(0x2000),
+                    args: vec![],
+                    ret: Some(a0),
+                    addr: 1,
+                }),
+                "self" => stmts.push(Stmt::Assign { dst: a0, src: param, addr: 1 }),
+                _ => {}
+            }
+            let id = vect_ir::CfgBuilder::new(0).add_block(0, 8);
+            h.entry = Some(id);
+            h.blocks.push(HighBlock { id, start: 0, end: 8, succs: vec![], preds: vec![], stmts });
+            let untouched = untouched_arg_slots(&h, &[], &abi, &sig);
+            assert_eq!(untouched(8), matches!(redefine, "none" | "self"), "{redefine}");
+        }
     }
 }

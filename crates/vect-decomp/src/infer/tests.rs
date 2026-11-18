@@ -293,8 +293,11 @@ fn exhausted_reverse_chain_hints_do_not_weaken_linear_identity_proofs() {
     assert_eq!(param_aliases(&h).of(&h, last.unwrap()), None);
 }
 
+/// `cursor = a0; cursor = cursor + 1`: some reads of `cursor` are not the
+/// parameter, so not even a shape hint (a cast of the current value) names a
+/// field of the parameter's struct through it.
 #[test]
-fn a_mutable_pointer_view_retains_the_current_base_expression() {
+fn a_mutable_pointer_takes_no_parameter_view() {
     let (mut h, _, e) = fixture();
     let var = h.intern_var("cursor".into(), TypeHint::Pointer { size: 8 }, VarOrigin::Scratch);
     assign(&mut h, var, e);
@@ -305,5 +308,5 @@ fn a_mutable_pointer_view_retains_the_current_base_expression() {
     assign(&mut h, var, next);
     let aliases = param_aliases(&h);
     assert_eq!(peel_param(&h, current, &aliases), None);
-    assert_eq!(typed_base(&h, current, &aliases), Some((0, 0, Some(current))));
+    assert_eq!(typed_base(&h, current, &aliases), None);
 }

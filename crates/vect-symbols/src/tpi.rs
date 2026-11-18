@@ -136,8 +136,20 @@ impl TpiGraph {
     }
 }
 
-/// Один проход TPI плюс добор примитивов по ссылкам.
+/// Один проход TPI плюс добор примитивов по ссылкам и прототипы процедур
+/// ([`TpiGraph::prototypes`]).
 pub fn pdb_tpi(pdb_bytes: &[u8]) -> Result<TpiGraph, SymbolsError> {
+    read_tpi(pdb_bytes, true)
+}
+
+/// [`pdb_tpi`] without procedure prototypes: the type records alone, for a
+/// type listing that never binds parameters (no pass over the symbol
+/// streams of every module).
+pub fn pdb_tpi_types(pdb_bytes: &[u8]) -> Result<TpiGraph, SymbolsError> {
+    read_tpi(pdb_bytes, false)
+}
+
+fn read_tpi(pdb_bytes: &[u8], with_prototypes: bool) -> Result<TpiGraph, SymbolsError> {
     let mut pdb = PDB::open(Cursor::new(pdb_bytes))?;
     let ptr_width: u16 = match pdb.debug_information()?.machine_type()? {
         MachineType::Amd64 => 8,
@@ -163,7 +175,8 @@ pub fn pdb_tpi(pdb_bytes: &[u8]) -> Result<TpiGraph, SymbolsError> {
     // собираются один раз, а дальше — только у добавленных записей. Каждый
     // индекс добавляется не больше одного раза, так что цикл конечен и без
     // потолка на глубину.
-    let prototypes = procedure_prototypes(&mut pdb, &finder);
+    let prototypes =
+        if with_prototypes { procedure_prototypes(&mut pdb, &finder) } else { BTreeMap::new() };
     let mut work: Vec<u32> = Vec::new();
     for rec in records.values() {
         push_refs(rec, &mut work);
@@ -201,9 +214,10 @@ fn procedure_prototypes<'s, S: pdb2::Source<'s> + 's>(
 ) -> BTreeMap<u32, TpiProto> {
     let Ok(map) = pdb.address_map() else { return BTreeMap::new() };
     // ICF is best-effort: folded procedures with different prototypes cancel
-    // each other only when the PDB lists each at the shared RVA; a folded twin
-    // without a procedure record of its own (a module without symbols) leaves
-    // the other's prototype standing.
+    // each other when the PDB lists each at the shared RVA, and a body that
+    // two public function names share (the linker kept one procedure record,
+    // the twin is only an `S_PUB32`) has no prototype either. A folded static
+    // twin with neither record leaves the other's prototype standing.
     let mut found: BTreeMap<u32, Option<TpiProto>> = BTreeMap::new();
     let mut add = |mut symbols: pdb2::SymbolIter<'_>| {
         // Ошибка разбора потока — конец этого потока, найденное остаётся.
@@ -237,10 +251,42 @@ fn procedure_prototypes<'s, S: pdb2::Source<'s> + 's>(
             }
         }
     }
+    let mut publics: Vec<(u32, String)> = Vec::new();
     if let Ok(globals) = pdb.global_symbols() {
         add(globals.iter());
+        let mut symbols = globals.iter();
+        while let Ok(Some(symbol)) = symbols.next() {
+            if let Ok(SymbolData::Public(p)) = symbol.parse()
+                && p.function
+                && let Some(rva) = p.offset.to_rva(&map)
+                && found.contains_key(&rva.0)
+            {
+                publics.push((rva.0, p.name.to_string().into_owned()));
+            }
+        }
     }
-    found.into_iter().filter_map(|(rva, proto)| Some((rva, proto?))).collect()
+    let mut found: BTreeMap<u32, TpiProto> =
+        found.into_iter().filter_map(|(rva, proto)| Some((rva, proto?))).collect();
+    drop_shared_bodies(&mut found, publics);
+    found
+}
+
+/// Removes the prototype of every procedure whose RVA more than one distinct
+/// public function name reaches: identical-code folding gave that body to
+/// several functions, and the PDB does not say whose declaration it obeys.
+fn drop_shared_bodies(found: &mut BTreeMap<u32, TpiProto>, publics: Vec<(u32, String)>) {
+    let mut names: BTreeMap<u32, String> = BTreeMap::new();
+    for (rva, name) in publics {
+        match names.get(&rva) {
+            Some(old) if *old != name => {
+                found.remove(&rva);
+            }
+            Some(_) => {}
+            None => {
+                names.insert(rva, name);
+            }
+        }
+    }
 }
 
 /// Аргументы типа процедуры. `None` — тип не процедура, список не
@@ -305,6 +351,11 @@ fn rec_from_data(idx: u32, data: TypeData<'_>, finder: &TypeFinder<'_>, ptr_widt
         TypeData::Pointer(pt) => {
             let size = pt.attributes.size();
             let size = if size == 0 { ptr_width } else { u16::from(size) };
+            // A pointer to member (`CV_PTR_MODE_PMEM`/`PMFUNC`) is an offset
+            // or a member-function record, not an address of its pointee.
+            if pt.containing_class.is_some() {
+                return TpiRec::Unknown { size };
+            }
             TpiRec::Ptr { pointee: pt.underlying_type.0, size }
         }
         TypeData::Modifier(m) => TpiRec::Alias { underlying: m.underlying_type.0 },
@@ -454,5 +505,36 @@ pub(crate) fn indirection_width(ind: Indirection, ptr_width: u32) -> u32 {
         Indirection::Near64 => 8,
         Indirection::Near128 => 16,
         _ => ptr_width,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proto(ret: u32) -> TpiProto {
+        TpiProto {
+            args: Vec::new(),
+            variadic: false,
+            ret: Some(ret),
+            call: 0,
+            cxx_return_udt: false,
+            this_adjustment: None,
+        }
+    }
+
+    /// `0x10` is one function under one name (listed twice); `0x20` is a body
+    /// two functions share after ICF: its prototype is dropped.
+    #[test]
+    fn a_body_reached_by_two_public_names_has_no_prototype() {
+        let mut found = BTreeMap::from([(0x10, proto(0x74)), (0x20, proto(0x74))]);
+        let publics = vec![
+            (0x10, "lua_gettop".to_owned()),
+            (0x10, "lua_gettop".to_owned()),
+            (0x20, "luaH_new".to_owned()),
+            (0x20, "luaF_newproto".to_owned()),
+        ];
+        drop_shared_bodies(&mut found, publics);
+        assert_eq!(found.keys().copied().collect::<Vec<_>>(), [0x10]);
     }
 }

@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use vect_symbols::{TpiGraph, TpiRec};
@@ -180,6 +180,13 @@ impl TypeStore {
         Ok(Self::from_tpi(&vect_symbols::pdb_tpi(bytes)?))
     }
 
+    /// [`Self::from_pdb`] without procedure prototypes
+    /// ([`Self::prototype_at`] is always `None`): a listing of the PDB's
+    /// types that skips the pass over every module's symbols.
+    pub fn from_pdb_types(bytes: &[u8]) -> Result<Self, TypesError> {
+        Ok(Self::from_tpi(&vect_symbols::pdb_tpi_types(bytes)?))
+    }
+
     /// Тип по идентификатору. Паникует, если `id` не из этой арены.
     pub fn get(&self, id: TypeId) -> &Type {
         &self.types[id.0 as usize]
@@ -264,8 +271,8 @@ impl TypeStore {
 
         let mut complete = Complete::default();
         for (idx, rec) in tpi.iter() {
-            let (TpiRec::Struct { name, unique_name, fields, forward: false, .. }
-            | TpiRec::Union { name, unique_name, fields, forward: false, .. }) = rec
+            let (TpiRec::Struct { name, unique_name, forward: false, .. }
+            | TpiRec::Union { name, unique_name, forward: false, .. }) = rec
             else {
                 continue;
             };
@@ -277,17 +284,20 @@ impl TypeStore {
                 // Одно уникальное имя — один тип: первое полное определение.
                 complete.by_unique.entry((union, unique.clone())).or_insert(idx);
             }
+            // C records carry no unique name, so one name may be two types
+            // (`struct state` of two translation units). A name whose
+            // complete definitions differ resolves to neither: its forward
+            // references stay incomplete. Identical copies (a header in
+            // many units) are one type.
             let key = (union, name.clone());
+            if complete.ambiguous.contains(&key) {
+                continue;
+            }
             match complete.by_name.get(&key) {
                 Some(&old) => {
-                    let old_n = match tpi.get(old) {
-                        Some(TpiRec::Struct { fields, .. } | TpiRec::Union { fields, .. }) => {
-                            fields.len()
-                        }
-                        _ => 0,
-                    };
-                    if fields.len() > old_n {
-                        complete.by_name.insert(key, idx);
+                    if !same_layout(tpi.get(old), rec) {
+                        complete.by_name.remove(&key);
+                        complete.ambiguous.insert(key);
                     }
                 }
                 None => {
@@ -349,6 +359,8 @@ impl TypeStore {
             };
             store.set(id, ty);
         }
+        // Many prototypes return the same type: its POD answer once.
+        let mut pod: HashMap<u32, bool> = HashMap::new();
         for (rva, proto) in tpi.prototypes() {
             let params = proto
                 .args
@@ -356,7 +368,9 @@ impl TypeStore {
                 .map(|&ti| resolve_id(ti, tpi, &complete, &mut map, &mut store))
                 .collect();
             let ret = proto.ret.map(|ti| resolve_id(ti, tpi, &complete, &mut map, &mut store));
-            let ret_pod = proto.ret.is_some_and(|ti| tpi_pod(tpi, &complete, ti, 0));
+            let ret_pod = proto
+                .ret
+                .is_some_and(|ti| *pod.entry(ti).or_insert_with(|| tpi_pod(tpi, &complete, ti, 0)));
             let this = match proto.this_adjustment {
                 None => ThisArg::None,
                 Some(0) => ThisArg::Plain,
@@ -383,6 +397,20 @@ impl TypeStore {
 struct Complete {
     by_unique: HashMap<(bool, String), u32>,
     by_name: HashMap<(bool, String), u32>,
+    /// Names with complete definitions of different layouts.
+    ambiguous: HashSet<(bool, String)>,
+}
+
+/// Two complete aggregate records describe the same layout: size and every
+/// member's name and offset.
+fn same_layout(a: Option<&TpiRec>, b: &TpiRec) -> bool {
+    let layout = |rec: &TpiRec| match rec {
+        TpiRec::Struct { size, fields, .. } | TpiRec::Union { size, fields, .. } => {
+            Some((*size, fields.iter().map(|f| (f.name.clone(), f.offset)).collect::<Vec<_>>()))
+        }
+        _ => None,
+    };
+    a.and_then(layout).is_some_and(|a| Some(a) == layout(b))
 }
 
 impl Complete {

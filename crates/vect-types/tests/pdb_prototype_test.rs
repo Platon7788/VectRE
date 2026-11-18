@@ -185,3 +185,37 @@ fn lua_c_structs_are_plain_records() {
         }
     }
 }
+
+/// Two C translation units each define their own `struct node`; neither has
+/// a unique name. A `struct node *` parameter could be either, so it stays a
+/// pointer to the incomplete declaration (size 0) — the parameter binder
+/// refuses that — rather than taking the other unit's layout. Two identical
+/// definitions (one header in many units) are one type and still resolve.
+#[test]
+fn a_c_struct_name_with_two_different_layouts_resolves_to_neither() {
+    for identical in [false, true] {
+        let second: &[(&str, u32, u32)] =
+            if identical { &[("a", 0, INT)] } else { &[("b", 0, INT), ("c", 4, INT)] };
+        let records = BTreeMap::from([
+            (0x03, TpiRec::Void),
+            (INT, TpiRec::Int { signed: true, size: 4 }),
+            (0x1010, forward("node", None)),
+            (0x1011, TpiRec::Ptr { pointee: 0x1010, size: 8 }),
+            (0x1012, record("node", None, &[("a", 0, INT)], true)),
+            (0x1013, record("node", None, second, true)),
+        ]);
+        let proto = TpiProto { args: vec![0x1011], ..returning(0x03) };
+        let tpi = TpiGraph::from_parts(8, records, BTreeMap::from([(0x10, proto)]));
+        let store = TypeStore::from_tpi(&tpi);
+        let param = store.prototype_at(0x10).unwrap().params[0];
+        let Type::Ptr { pointee, .. } = store.get(param) else { panic!("{:?}", store.get(param)) };
+        let aggregate = store.get(*pointee).aggregate().expect("struct node");
+        assert_eq!(aggregate.name, "node");
+        if identical {
+            assert_eq!((aggregate.size, aggregate.fields.len()), (4, 1));
+            assert_eq!(aggregate.fields[0].name, "a");
+        } else {
+            assert_eq!((aggregate.size, aggregate.fields.len()), (0, 0));
+        }
+    }
+}

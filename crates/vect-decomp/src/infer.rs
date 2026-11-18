@@ -88,6 +88,9 @@ pub(crate) struct ParamAliases {
     /// Weak shape evidence may choose a checked cast of the current base,
     /// but is never consulted by identity queries.
     hints: Option<Box<ParamAliases>>,
+    /// Frame slot of each frame variable in `by_var`, as built: printing
+    /// later renames a snapshot of backed frame memory into a local.
+    frame_vars: HashMap<VarId, i64>,
 }
 
 impl ParamAliases {
@@ -102,13 +105,12 @@ impl ParamAliases {
 
     /// The frame slot `[offset, offset + width)` no longer holds the
     /// parameter it was hinted to: no shape hint reads through it.
-    pub(crate) fn forget_frame_hint(&mut self, high: &HighFunc, offset: i64, width: i64) {
+    pub(crate) fn forget_frame_hint(&mut self, offset: i64, width: i64) {
         let Some(hints) = self.hints.as_deref_mut() else { return };
         let inside = |o: i64| (offset..offset + width).contains(&o);
         hints.by_frame.retain(|&o, _| !inside(o));
-        hints.by_var.retain(|v, _| {
-            !matches!(high.vars[v.index()].origin, VarOrigin::Frame { offset: o } if inside(o))
-        });
+        let frames = &hints.frame_vars;
+        hints.by_var.retain(|v, _| !frames.get(v).is_some_and(|&o| inside(o)));
     }
 
     pub(crate) fn of_frame(&self, offset: i64) -> Option<usize> {
@@ -248,11 +250,23 @@ pub(crate) fn param_hints(high: &HighFunc) -> ParamAliases {
     // `m`: параметр или `dst` другой пары. Остальные на любом проходе
     // пропускались бы, так что результат тот же.
     let mut assigns: Vec<(VarId, VarId)> = Vec::new();
+    // Every definition of every variable: `Some(src)` for a copy of `src`,
+    // `None` for anything else (computed value, call result). After out of
+    // SSA a local may have several (`p = a0; loop { …; p = p + 8; }`,
+    // `v = a0; if (!v) v = g;`); its reads are then not all the parameter.
+    let mut defs: HashMap<VarId, Vec<Option<VarId>>> = HashMap::new();
     for b in &high.blocks {
         for s in &b.stmts {
-            let Stmt::Assign { dst, src, .. } = s else { continue };
-            if let Some(v) = expr_param_var(high, *src) {
-                assigns.push((*dst, v));
+            match s {
+                Stmt::Assign { dst, src, .. } => {
+                    let v = expr_param_var(high, *src);
+                    if let Some(v) = v {
+                        assigns.push((*dst, v));
+                    }
+                    defs.entry(*dst).or_default().push(v);
+                }
+                Stmt::Call { ret: Some(dst), .. } => defs.entry(*dst).or_default().push(None),
+                _ => {}
             }
         }
     }
@@ -285,6 +299,29 @@ pub(crate) fn param_hints(high: &HighFunc) -> ParamAliases {
                     m.insert(*dst, idx);
                     changed = true;
                 }
+            }
+        }
+    }
+    // A copy names the parameter only if every definition of it copies the
+    // same parameter. Removal cascades to copies of the removed variable.
+    // Parameters themselves are left to the reassignment checks of binding.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (dst, sources) in &defs {
+            if matches!(high.vars[dst.index()].origin, VarOrigin::Param { .. }) {
+                continue;
+            }
+            let Some(&idx) = m.get(dst) else { continue };
+            if remaining < sources.len() {
+                return ParamAliases::default();
+            }
+            remaining -= sources.len();
+            let phi = high.phi.get(dst.index()).copied().unwrap_or(false);
+            if phi || sources.iter().any(|s| s.and_then(|s| m.get(&s)) != Some(&idx)) {
+                m.remove(dst);
+                poison.insert(*dst);
+                changed = true;
             }
         }
     }
@@ -337,7 +374,7 @@ pub(crate) fn param_hints(high: &HighFunc) -> ParamAliases {
     for v in &high.vars {
         let VarOrigin::Frame { offset } = v.origin else { continue };
         let Some(idx) = param_at(offset) else { continue };
-        if !params.contains(&idx) {
+        if !params.contains(&idx) || poison.contains(&v.id) {
             continue;
         }
         m.entry(v.id).or_insert(idx);
@@ -361,7 +398,14 @@ pub(crate) fn param_hints(high: &HighFunc) -> ParamAliases {
             }
         }
     }
-    ParamAliases { by_var: m, by_frame, ..ParamAliases::default() }
+    let frame_vars = m
+        .keys()
+        .filter_map(|&v| match high.vars[v.index()].origin {
+            VarOrigin::Frame { offset } => Some((v, offset)),
+            _ => None,
+        })
+        .collect();
+    ParamAliases { by_var: m, by_frame, frame_vars, ..ParamAliases::default() }
 }
 
 fn home_index(offset: i64, ptr: u16) -> Option<usize> {

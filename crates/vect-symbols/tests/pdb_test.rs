@@ -291,3 +291,28 @@ fn a_base_near_the_top_of_the_address_space_skips_what_overflows() {
     // Та же база, что обычно, — те же функции, что до правки.
     assert!(!pdb_functions(&pdb, BASE).unwrap().is_empty());
 }
+
+/// `/OPT:ICF` folds the CRT's identical stubs (`__acrt_initialize`,
+/// `__vcrt_initialize`, `__scrt_stub_for_acrt_initialize`: `return 1;`)
+/// into one body whose RVA several public names reach; the PDB keeps a
+/// procedure record for one of them. Whose declaration the body obeys is
+/// unknown, so it has no prototype.
+#[test]
+fn a_body_folded_by_icf_has_no_prototype() {
+    let bytes = corpus_pdb("traps-x86-Od.pdb");
+    let tpi = vect_symbols::pdb_tpi(&bytes).unwrap();
+    let functions = pdb_functions(&bytes, 0).unwrap();
+    let folded = ["__scrt_stub_for_acrt_initialize", "__scrt_stub_for_acrt_thread_attach"];
+    let rvas: Vec<u32> = functions
+        .iter()
+        .filter(|f| folded.contains(&f.name.as_str()))
+        .map(|f| u32::try_from(f.addr).unwrap())
+        .collect();
+    assert!(!rvas.is_empty(), "no procedure record of a folded CRT stub");
+    for rva in rvas {
+        assert!(!tpi.prototypes().any(|(r, _)| r == rva), "{rva:#x}");
+    }
+    // An unfolded procedure keeps its prototype.
+    let main = functions.iter().find(|f| f.name == "main").unwrap();
+    assert!(tpi.prototypes().any(|(r, _)| u64::from(r) == main.addr));
+}

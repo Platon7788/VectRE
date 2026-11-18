@@ -245,7 +245,7 @@ pub(super) fn drop_redefined(p: &mut Printer, high: &HighFunc, prologue: &[Stmt]
                     .step_by(8)
                     .find(|&o| super::frame_slots::param_index_at(o, &p.abi, sig) == Some(q.index));
                 if let Some(home) = home.filter(|&o| !untouched(o)) {
-                    p.param_alias.forget_frame_hint(high, home, i64::from(p.abi.ptr));
+                    p.param_alias.forget_frame_hint(home, i64::from(p.abi.ptr));
                 }
             }
             ParamLoc::Stack { .. } => {}

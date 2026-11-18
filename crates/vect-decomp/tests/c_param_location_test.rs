@@ -588,3 +588,116 @@ fn a_foreign_write_to_a_home_slot_names_no_field_through_its_reload() {
         assert_eq!(has(&c, "->y"), !foreign, "{}", c.text);
     }
 }
+
+/// x64 `f(struct point *p)` with a local `v = p` read as `*(v + 4)`. Only a
+/// local whose every definition copies `p` is `p`: a loop stride
+/// (`v = v + 8`), a conditional reassignment (`v = g`) or a call result
+/// stored into it means some reads of `v` are not `p`, so no field is named.
+#[test]
+fn a_local_with_another_definition_besides_the_parameter_copy_names_no_field() {
+    let t = types(8);
+    let proto = Prototype { params: vec![t.point_ptr], ..void_fn(&t) };
+    let params = [int(reg(RCX), 8)];
+    let sig = signature(64, Convention::Win64, &params);
+    for case in ["single", "stride", "reassign", "call"] {
+        let mut h = HighFunc::empty();
+        let hint = TypeHint::Pointer { size: 8 };
+        let p0 = h.intern_var("p0".into(), hint, VarOrigin::Param { index: 0 });
+        let v = h.intern_var("v".into(), hint, VarOrigin::Scratch);
+        let param = h.intern(ExprKind::Var(p0));
+        let base = h.intern(ExprKind::Var(v));
+        let mut stmts = vec![Stmt::Assign { dst: v, src: param, addr: ENTRY }];
+        match case {
+            "stride" => {
+                let eight = h.intern(ExprKind::Const { value: 8, size: 8 });
+                let step = h.intern(ExprKind::Op {
+                    code: OpCode::IntAdd,
+                    args: [base, eight].into(),
+                    size: 8,
+                });
+                stmts.push(Stmt::Assign { dst: v, src: step, addr: ENTRY + 1 });
+            }
+            "reassign" => {
+                let g = h.intern(ExprKind::Const { value: 0x50_1000, size: 8 });
+                stmts.push(Stmt::Assign { dst: v, src: g, addr: ENTRY + 1 });
+            }
+            "call" => {
+                let target = vect_decomp::high::CallTarget::Direct(0x40_2000);
+                stmts.push(Stmt::Call { target, args: vec![], ret: Some(v), addr: ENTRY + 1 });
+            }
+            _ => {}
+        }
+        // `p` stays live, so `v` is not printed as `p` itself.
+        let keep = h.intern(ExprKind::Const { value: 0x50_0008, size: 8 });
+        let class = AliasClass::Unknown;
+        stmts.push(Stmt::Store { addr: keep, val: param, size: 8, class, addr_insn: ENTRY + 2 });
+        let st = body(&mut h, base, stmts, 8);
+        let sliced = types_for_func(&h, &t.store, Some(&proto));
+        let c = emit_c(&h, &st, &sig, ENTRY, 64, Some(&sliced));
+        assert_eq!(has(&c, "->y"), case == "single", "{case}: {}", c.text);
+    }
+}
+
+/// [`a_foreign_write_to_a_home_slot_names_no_field_through_its_reload`] with
+/// the home slot read as a frame variable (`VarOrigin::Frame`), not a load.
+#[test]
+fn a_foreign_write_to_a_home_slot_names_no_field_through_its_frame_variable() {
+    let t = types(8);
+    let proto = Prototype { params: vec![t.point_ptr], ..void_fn(&t) };
+    let params = [int(reg(RCX), 8)];
+    let sig = signature(64, Convention::Win64, &params);
+    for foreign in [true, false] {
+        let mut h = HighFunc::empty();
+        let hint = TypeHint::Pointer { size: 8 };
+        let p0 = h.intern_var("p0".into(), hint, VarOrigin::Param { index: 0 });
+        let home = h.intern_var("s8".into(), hint, VarOrigin::Frame { offset: 8 });
+        let val = if foreign {
+            h.intern(ExprKind::Const { value: 7, size: 8 })
+        } else {
+            h.intern(ExprKind::Var(p0))
+        };
+        let spill = store_to_frame(&mut h, 8, val, 8);
+        let slot = h.intern(ExprKind::Const { value: 0, size: 8 });
+        let class = AliasClass::Frame { offset: 8 };
+        let reload = h.intern(ExprKind::Load { addr: slot, size: 8, class });
+        let fill = Stmt::Assign { dst: home, src: reload, addr: ENTRY + 2 };
+        let base = h.intern(ExprKind::Var(home));
+        let st = body(&mut h, base, vec![spill, fill], 8);
+        let sliced = types_for_func(&h, &t.store, Some(&proto));
+        let c = emit_c(&h, &st, &sig, ENTRY, 64, Some(&sliced));
+        assert_eq!(has(&c, "->y"), !foreign, "{}", c.text);
+    }
+}
+
+/// A local printed as the struct-typed parameter (x86 `v = [esp+4]`, the
+/// argument slot of `p`, elided) in plain arithmetic is the parameter's
+/// address as an integer, as `a0` is.
+#[test]
+fn an_elided_copy_of_a_struct_parameter_in_arithmetic_is_byte_arithmetic() {
+    let t = types(4);
+    let proto = Prototype { params: vec![t.point_ptr], ..void_fn(&t) };
+    let params = [int(stack(4), 4)];
+    let sig = signature(32, Convention::Cdecl, &params);
+    let mut h = HighFunc::empty();
+    let hint = TypeHint::Pointer { size: 4 };
+    h.intern_var("p0".into(), hint, VarOrigin::Param { index: 0 });
+    // An integer local: only the parameter's struct type calls for the cast.
+    let v = h.intern_var("v".into(), TypeHint::Unsigned { size: 4 }, VarOrigin::Scratch);
+    let slot = h.intern(ExprKind::Const { value: 0, size: 4 });
+    let class = AliasClass::Frame { offset: 4 };
+    let reload = h.intern(ExprKind::Load { addr: slot, size: 4, class });
+    let copy = Stmt::Assign { dst: v, src: reload, addr: ENTRY };
+    let local = h.intern(ExprKind::Var(v));
+    let twelve = h.intern(ExprKind::Const { value: 12, size: 4 });
+    let sum =
+        h.intern(ExprKind::Op { code: OpCode::IntAdd, args: [local, twelve].into(), size: 4 });
+    let out = h.intern(ExprKind::Const { value: 0x50_0008, size: 4 });
+    let class = AliasClass::Unknown;
+    let keep = Stmt::Store { addr: out, val: sum, size: 4, class, addr_insn: ENTRY + 1 };
+    let st = body(&mut h, local, vec![copy, keep], 4);
+    let sliced = types_for_func(&h, &t.store, Some(&proto));
+    let c = emit_c(&h, &st, &sig, ENTRY, 32, Some(&sliced));
+    assert!(has(&c, "struct point * a0"), "{}", c.text);
+    assert!(!has(&c, "v = "), "the copy is elided: {}", c.text);
+    assert!(has(&c, "(uint32_t)a0 + 12"), "{}", c.text);
+}

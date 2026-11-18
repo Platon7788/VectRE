@@ -177,12 +177,13 @@ fn param_base(
 }
 
 /// `T_N` параметра `N` из вывода, если он покрывает доступы параметра.
+/// The arena's aggregate of that name is the one interned last (the
+/// inference goes in after the PDB); one that does not cover the accesses
+/// (a PDB record that happens to be called `T_0`) binds nothing.
 fn inferred_struct(store: &TypeStore, idx: usize, acc: &BTreeMap<u32, u16>) -> Option<TypeId> {
-    let t_name = format!("T_{idx}");
-    store.iter().find_map(|(id, ty)| {
-        let aggregate = ty.aggregate()?;
-        (aggregate.name == t_name && fields_cover(store, aggregate.fields, acc)).then_some(id)
-    })
+    let id = store.struct_named(&format!("T_{idx}"))?;
+    let aggregate = store.get(id).aggregate()?;
+    fields_cover(store, aggregate.fields, acc).then_some(id)
 }
 
 fn fields_cover(store: &TypeStore, fields: &[Field], acc: &BTreeMap<u32, u16>) -> bool {
