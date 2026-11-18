@@ -197,8 +197,11 @@ fn unresolved_intrinsic_keeps_opcode_inputs_and_refusal() {
 
 #[test]
 fn absorbing_identity_cannot_hide_an_unresolved_operation() {
-    for code in [OpCode::Intrinsic(IntrinsicId(173)), OpCode::IntAdd] {
-        let input_width = if code == OpCode::IntAdd { 16 } else { 1 };
+    // A 16-byte division of plain 16-byte values (not extensions of 8-byte
+    // ones) stays unresolved; a 16-byte `+` no longer is — its low byte is
+    // the 1-byte sum.
+    for code in [OpCode::Intrinsic(IntrinsicId(173)), OpCode::IntDiv] {
+        let input_width = if code == OpCode::IntDiv { 16 } else { 1 };
         let (mut high, args, sig) = params(&[input_width, input_width], 1);
         let unresolved = op(&mut high, code, &args, input_width);
         let zero = high.intern(ExprKind::Const { value: 0, size: 1 });

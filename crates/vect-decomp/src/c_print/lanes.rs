@@ -21,9 +21,11 @@
 //! the low bytes ([`mod@slice`]). That exposes its operands' low slices, so the
 //! narrowing repeats until nothing changes.
 use super::*;
-use slice::{SLICE_DEPTH, is_wide_bitwise, narrow_unread, push_low_slices, slice_of, sliceable};
+use divide::narrow_divisions;
+use slice::{SLICE_DEPTH, is_wide_low_op, narrow_unread, push_low_slices, slice_of, sliceable};
 use smallvec::SmallVec;
 
+mod divide;
 mod slice;
 
 /// Upper bound on visited expression nodes (bounded like the other passes).
@@ -36,6 +38,7 @@ const MAX_ROUNDS: usize = 4;
 
 pub(super) fn project(high: &mut HighFunc, st: &Structured) {
     for _ in 0..MAX_ROUNDS {
+        narrow_divisions(high);
         push_low_slices(high);
         narrow_unread(high, st);
         fold_constant_slices(high);
@@ -103,7 +106,7 @@ fn narrow_once(high: &mut HighFunc, st: &Structured) -> bool {
                     assign_srcs.push((*dst, *src));
                     let w = zext_source_width(high, *src);
                     if w.is_none()
-                        && is_wide_bitwise(high, *src)
+                        && is_wide_low_op(high, *src)
                         && sliceable(high, *src, 8, SLICE_DEPTH)
                         && let Some(b) = bitwise.get_mut(dst.index())
                     {
@@ -315,7 +318,7 @@ fn narrow_once(high: &mut HighFunc, st: &Structured) -> bool {
             assign_srcs
                 .iter()
                 .filter(|&&(d, src)| d.index() == i && zext_source_width(high, src).is_none())
-                .all(|&(_, src)| is_wide_bitwise(high, src) && sliceable(high, src, w, SLICE_DEPTH))
+                .all(|&(_, src)| is_wide_low_op(high, src) && sliceable(high, src, w, SLICE_DEPTH))
         };
         match w {
             Some(w) if fits(w) => width[i] = Some(Some(w)),
@@ -359,7 +362,7 @@ fn narrow_once(high: &mut HighFunc, st: &Structured) -> bool {
         .filter_map(|(bi, si, src, w)| {
             let inner = match low_part(high, src) {
                 Some(inner) => inner,
-                None if is_wide_bitwise(high, src) => slice_of(high, src, w),
+                None if is_wide_low_op(high, src) => slice_of(high, src, w),
                 None => return None,
             };
             Some((bi, si, inner))
@@ -393,8 +396,8 @@ fn target(
     (expr_var_size(high, v) > w).then_some(w)
 }
 
-/// `IntZExt(x)` to more than eight bytes from at most eight, or `Piece(hi,
-/// x)` of that width (an instruction that replaces only the low lane,
+/// `IntZExt(x)`/`IntSExt(x)` to more than eight bytes from at most eight,
+/// or `Piece(hi, x)` of that width (an instruction that replaces only the low lane,
 /// `movlpd`/`mulsd`): the width of `x`. Either way the low bytes are `x`.
 fn zext_source_width(high: &HighFunc, src: ExprId) -> Option<u16> {
     let low = low_part(high, src)?;
@@ -402,10 +405,12 @@ fn zext_source_width(high: &HighFunc, src: ExprId) -> Option<u16> {
     matches!(w, 1 | 2 | 4 | 8).then_some(w)
 }
 
-/// The low part `x` of a wide `IntZExt(x)` or `Piece(hi, x)`.
+/// The low part `x` of a wide `IntZExt(x)`, `IntSExt(x)` or `Piece(hi, x)`.
 fn low_part(high: &HighFunc, src: ExprId) -> Option<ExprId> {
     match high.expr(src) {
-        ExprKind::Op { code: OpCode::IntZExt, args, size } if args.len() == 1 && *size > 8 => {
+        ExprKind::Op { code: OpCode::IntZExt | OpCode::IntSExt, args, size }
+            if args.len() == 1 && *size > 8 =>
+        {
             Some(args[0])
         }
         ExprKind::Op { code: OpCode::Piece, args, size } if args.len() == 2 && *size > 8 => {

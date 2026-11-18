@@ -1,6 +1,11 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (low lanes of SSE bitwise operations, 2026-11-18) — 128-by-64 divisions (2026-11-18):
+#   bytes only, goto and copied unchanged: lua-x64-O2 1500795->1496047 (forprep, loadFunction), lua-x64-Od
+#   2700304->2693851 (forprep, genstep, hash_search, math_fmod). Cause: `cqo; idiv`/`xor edx, edx; div` of 8-byte values
+#   print as the 8-byte `/` and `%` instead of 16-byte helpers; low lanes of 16-byte `+`, `-`, `*`.
+#
 # Net change vs the previous record (address choices in frames, 2026-11-18) — low lanes of SSE bitwise operations (2026-11-18):
 #   bytes only, goto and copied unchanged: lua-x64-O2 1501154->1500795, lua-x64-Od 2701440->2700304, lua-x86-O2
 #   1453372->1452572, lua-x86-Od 1967975->1966747 (lua_strx2number, num2straux, math_log). Cause: `andps`/`xorps` with a
@@ -401,7 +406,7 @@
 #   a later call clobbers the slot): whole functions that were partial or cut at a chunk boundary are now
 #   complete and printed whole (lua-x64-O2 High partial 563 -> 24 of 830), so more C and more gotos are
 #   counted, not worse C for the same code.
-lua-x64-O2.exe	*	286	8086	1500795	
+lua-x64-O2.exe	*	286	8086	1496047	
 lua-x64-O2.exe	addliteral	8	58	14506	BuilderLimit
 lua-x64-O2.exe	arith	6	0	3371	BuilderLimit
 lua-x64-O2.exe	basicgetobjname	0	159	10936	
@@ -418,7 +423,7 @@ lua-x64-O2.exe	db_gethook	1	1	4606	BuilderLimit
 lua-x64-O2.exe	db_getinfo	1	17	15265	BuilderLimit
 lua-x64-O2.exe	exp2reg	1	11	4249	BuilderLimit
 lua-x64-O2.exe	findfield	1	21	1987	BuilderLimit
-lua-x64-O2.exe	forprep	2	101	16107	BuilderLimit
+lua-x64-O2.exe	forprep	2	101	15572	BuilderLimit
 lua-x64-O2.exe	funcnamefromcall	0	88	6565	
 lua-x64-O2.exe	funcstat	5	36	6815	BuilderLimit
 lua-x64-O2.exe	g_read	1	25	8990	BuilderLimit
@@ -430,7 +435,7 @@ lua-x64-O2.exe	io_popen	5	0	2052	BuilderLimit
 lua-x64-O2.exe	jumponcond	2	7	4228	BuilderLimit
 lua-x64-O2.exe	l_str2int	3	50	7249	BuilderLimit
 lua-x64-O2.exe	llex	1	1	5466	BuilderLimit
-lua-x64-O2.exe	loadFunction	3	30	9048	BuilderLimit
+lua-x64-O2.exe	loadFunction	3	30	8614	BuilderLimit
 lua-x64-O2.exe	localstat	12	27	12746	BuilderLimit
 lua-x64-O2.exe	luaB_auxwrap	1	17	1566	BuilderLimit
 lua-x64-O2.exe	luaB_close	1	0	1294	BuilderLimit
@@ -498,7 +503,7 @@ lua-x64-O2.exe	test_then_block	9	69	7661	BuilderLimit
 lua-x64-O2.exe	tmove	3	76	4526	BuilderLimit
 lua-x64-O2.exe	utflen	2	207	6962	BuilderLimit
 lua-x64-O2.exe	warnfon	1	23	4543	BuilderLimit
-lua-x64-Od.exe	*	142	4157	2700304	
+lua-x64-Od.exe	*	142	4157	2693851	
 lua-x64-Od.exe	add_value	1	19	4298	BuilderLimit
 lua-x64-Od.exe	addliteral	1	0	8527	BuilderLimit
 lua-x64-Od.exe	adjust_assign	1	17	5802	BuilderLimit
@@ -513,11 +518,11 @@ lua-x64-Od.exe	collectargs	1	56	15005	BuilderLimit
 lua-x64-Od.exe	db_getinfo	1	8	21625	BuilderLimit
 lua-x64-Od.exe	discharge2reg	1	18	9390	BuilderLimit
 lua-x64-Od.exe	exp2reg	1	9	7853	BuilderLimit
-lua-x64-Od.exe	forprep	1	12	14156	BuilderLimit
+lua-x64-Od.exe	forprep	1	12	13535	BuilderLimit
 lua-x64-Od.exe	funcnamefromcode	0	110	8782	
-lua-x64-Od.exe	genstep	1	0	5867	BuilderLimit
+lua-x64-Od.exe	genstep	1	0	5232	BuilderLimit
 lua-x64-Od.exe	getoption	0	65	10013	
-lua-x64-Od.exe	hash_search	1	2	5215	BuilderLimit
+lua-x64-Od.exe	hash_search	1	2	4769	BuilderLimit
 lua-x64-Od.exe	inclinenumber	2	17	5313	BuilderLimit
 lua-x64-Od.exe	io_popen	3	11	5021	BuilderLimit
 lua-x64-Od.exe	isSCnumber	1	4	2790	BuilderLimit
@@ -557,7 +562,7 @@ lua-x64-Od.exe	lua_resume	1	10	10264	BuilderLimit
 lua-x64-Od.exe	lua_strx2number	3	13	13992	BuilderLimit
 lua-x64-Od.exe	lua_upvalueid	2	0	2847	BuilderLimit
 lua-x64-Od.exe	mainpositionTV	1	8	13519	BuilderLimit
-lua-x64-Od.exe	math_fmod	1	13	3198	BuilderLimit
+lua-x64-Od.exe	math_fmod	1	13	2765	BuilderLimit
 lua-x64-Od.exe	math_log	1	0	2904	BuilderLimit
 lua-x64-Od.exe	math_random	1	2	4192	BuilderLimit
 lua-x64-Od.exe	num2straux	6	0	13103	BuilderLimit

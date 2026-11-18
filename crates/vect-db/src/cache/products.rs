@@ -379,7 +379,9 @@ impl Product for Decompile {
     /// 55 — младшая полоса побитовой операции над `xmm` (`andps`/`xorps`/
     /// `orps`) — та же операция над младшими байтами; непрочитанная
     /// векторная переменная — 8 байт.
-    const VERSION: u32 = 55;
+    /// 56 — деление 128/64 над расширениями 8-байтных значений (`cqo; idiv`,
+    /// `xor edx, edx; div`) — 8-байтное деление; младшая полоса `+`/`-`/`*`.
+    const VERSION: u32 = 56;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

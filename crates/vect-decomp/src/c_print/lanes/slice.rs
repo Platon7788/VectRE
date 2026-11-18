@@ -120,12 +120,14 @@ pub(super) fn narrow_unread(high: &mut HighFunc, st: &Structured) {
     }
 }
 
-/// How deep [`slice_of`] follows a bitwise tree.
+/// How deep [`slice_of`] follows an operation tree.
 pub(super) const SLICE_DEPTH: usize = 16;
 
-/// `SubPiece(e, 0)` of `W ≤ 8` bytes over a 16-byte bitwise `e` is the same
+/// `SubPiece(e, 0)` of `W ≤ 8` bytes over a 16-byte `e` whose low bytes
+/// depend only on its operands' low bytes ([`is_wide_low_op`]) is the same
 /// operation on the low `W` bytes of its operands: bitwise operations do not
-/// carry between bytes. `andps xmm0, [mask]` (`fabs`: `xmm0 = zext(x) &
+/// carry between bytes, and addition, subtraction, multiplication and
+/// negation carry only upward (`adc` chains, `luaV_idiv`). `andps xmm0, [mask]` (`fabs`: `xmm0 = zext(x) &
 /// load16(mask)`, then `movsd [dst], xmm0`) becomes `x & load8(mask)`; the
 /// vector variable under it is then read only through its low slice, and
 /// [`super::project`] narrows it. A slice of a 16-byte load is a load of `W`
@@ -138,7 +140,7 @@ pub(super) fn push_low_slices(high: &mut HighFunc) {
         let (&[e, _], w) = (&args[..], *size) else { continue };
         if !matches!(w, 1 | 2 | 4 | 8)
             || semantic::subpiece_offset(high, &args[..]) != Some(0)
-            || !is_wide_bitwise(high, e)
+            || !(is_wide_low_op(high, e) || is_wide_extension(high, e))
             || !sliceable(high, e, w, SLICE_DEPTH)
         {
             continue;
@@ -148,11 +150,34 @@ pub(super) fn push_low_slices(high: &mut HighFunc) {
     }
 }
 
-pub(super) fn is_wide_bitwise(high: &HighFunc, e: ExprId) -> bool {
+/// A 16-byte operation whose low bytes are the same operation on its
+/// operands' low bytes: bitwise, `+`, `-`, `*`, negation, complement.
+pub(super) fn is_wide_low_op(high: &HighFunc, e: ExprId) -> bool {
+    match high.expr(e) {
+        ExprKind::Op {
+            code:
+                OpCode::IntAnd
+                | OpCode::IntOr
+                | OpCode::IntXor
+                | OpCode::IntAdd
+                | OpCode::IntSub
+                | OpCode::IntMult,
+            args,
+            size,
+        } => args.len() == 2 && *size > 8,
+        ExprKind::Op { code: OpCode::IntNegate | OpCode::IntNot, args, size } => {
+            args.len() == 1 && *size > 8
+        }
+        _ => false,
+    }
+}
+
+/// A widening to more than eight bytes: `IntZExt`, `IntSExt`, `Piece`.
+fn is_wide_extension(high: &HighFunc, e: ExprId) -> bool {
     matches!(
         high.expr(e),
-        ExprKind::Op { code: OpCode::IntAnd | OpCode::IntOr | OpCode::IntXor, args, size }
-            if args.len() == 2 && *size > 8
+        ExprKind::Op { code: OpCode::IntZExt | OpCode::IntSExt | OpCode::Piece, size, .. }
+            if *size > 8
     )
 }
 
@@ -167,7 +192,7 @@ pub(super) fn sliceable(high: &HighFunc, e: ExprId, w: u16, depth: usize) -> boo
     }
     match high.expr(e) {
         ExprKind::Const { .. } | ExprKind::Var(_) | ExprKind::Load { .. } => true,
-        ExprKind::Op { code: OpCode::IntZExt, args, .. } if args.len() == 1 => {
+        ExprKind::Op { code: OpCode::IntZExt | OpCode::IntSExt, args, .. } if args.len() == 1 => {
             expr_size(high, args[0]) <= w || sliceable(high, args[0], w, depth - 1)
         }
         ExprKind::Op { code: OpCode::Piece, args, .. } if args.len() == 2 => {
@@ -178,7 +203,7 @@ pub(super) fn sliceable(high: &HighFunc, e: ExprId, w: u16, depth: usize) -> boo
         {
             sliceable(high, args[0], w, depth - 1)
         }
-        ExprKind::Op { .. } if is_wide_bitwise(high, e) => {
+        ExprKind::Op { .. } if is_wide_low_op(high, e) => {
             let ExprKind::Op { args, .. } = high.expr(e) else { return false };
             args.iter().all(|&a| sliceable(high, a, w, depth - 1))
         }
@@ -198,20 +223,18 @@ pub(super) fn slice_of(high: &mut HighFunc, e: ExprId, w: u16) -> ExprId {
         }
         ExprKind::Load { addr, class, .. } => high.intern(ExprKind::Load { addr, size: w, class }),
         ExprKind::Var(_) => low_subpiece(high, e, w),
-        ExprKind::Op { code: OpCode::IntZExt, args, .. } if expr_size(high, args[0]) < w => {
-            high.intern(ExprKind::Op { code: OpCode::IntZExt, args, size: w })
+        ExprKind::Op { code: code @ (OpCode::IntZExt | OpCode::IntSExt), args, .. }
+            if expr_size(high, args[0]) < w =>
+        {
+            high.intern(ExprKind::Op { code, args, size: w })
         }
-        ExprKind::Op { code: OpCode::IntZExt | OpCode::SubPiece, args, .. } => {
-            slice_of(high, args[0], w)
-        }
-        ExprKind::Op { code: OpCode::Piece, args, .. } => slice_of(high, args[1], w),
         ExprKind::Op {
-            code: code @ (OpCode::IntAnd | OpCode::IntOr | OpCode::IntXor),
-            args,
-            ..
-        } if args.len() == 2 => {
-            let (a, b) = (slice_of(high, args[0], w), slice_of(high, args[1], w));
-            high.intern(ExprKind::Op { code, args: smallvec::smallvec![a, b], size: w })
+            code: OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece, args, ..
+        } => slice_of(high, args[0], w),
+        ExprKind::Op { code: OpCode::Piece, args, .. } => slice_of(high, args[1], w),
+        ExprKind::Op { code, args, .. } if is_wide_low_op(high, e) => {
+            let args = args.iter().map(|&a| slice_of(high, a, w)).collect();
+            high.intern(ExprKind::Op { code, args, size: w })
         }
         // Not reached after `sliceable`; the plain slice keeps the value.
         ExprKind::Op { .. } => low_subpiece(high, e, w),

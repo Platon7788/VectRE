@@ -313,3 +313,55 @@ fn a_returned_vector_and_keeps_the_whole_scalar() {
     assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
     assert!(!c.text.contains("uint32_t v"), "{}", c.text);
 }
+
+/// `luaV_mod`: `cqo; idiv r9` divides the sign-extended `rdx:rax` — the
+/// 8-byte `%` of the arguments, not a 16-byte helper.
+#[test]
+fn a_signed_128_by_64_remainder_is_the_8_byte_remainder() {
+    let (text, diags) = c_of(64, |a| {
+        a.mov(rax, rcx)?;
+        a.mov(r9, rdx)?;
+        a.cqo()?;
+        a.idiv(r9)?;
+        a.mov(rax, rdx)?;
+        a.ret()
+    });
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains('%'), "{text}");
+}
+
+/// `xor edx, edx; div r9`, quotient and remainder both stored: the
+/// zero-extended dividend divides as eight bytes.
+#[test]
+fn an_unsigned_128_by_64_division_is_the_8_byte_division() {
+    let (text, diags) = c_of(64, |a| {
+        a.mov(rax, rcx)?;
+        a.mov(r9, rdx)?;
+        a.xor(edx, edx)?;
+        a.div(r9)?;
+        a.mov(qword_ptr(r8), rax)?;
+        a.mov(qword_ptr(r8 + 8), rdx)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    assert!(!text.contains("__vect_unknown"), "{text}");
+    assert!(text.contains('/') && text.contains('%'), "{text}");
+}
+
+/// `luaV_idiv`'s floor: `q + (-1) + (r < 1)` summed as 16 bytes and read
+/// low — addition carries only upward, so it is the 8-byte sum.
+#[test]
+fn a_signed_division_with_a_carry_chain_is_8_byte_arithmetic() {
+    let (text, diags) = c_of(64, |a| {
+        a.mov(rax, rcx)?;
+        a.mov(r9, rdx)?;
+        a.cqo()?;
+        a.idiv(r9)?;
+        a.cmp(rdx, 1)?;
+        a.adc(rax, -1)?;
+        a.ret()
+    });
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    assert!(!text.contains("__vect_unknown"), "{text}");
+}
