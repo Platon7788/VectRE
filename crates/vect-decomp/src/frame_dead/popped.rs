@@ -42,7 +42,7 @@ pub(crate) fn never_observed(
     }
     let local = frame.slots.iter().any(|s| {
         s.kind == SlotKind::Local
-            && !s.indexed
+            && !s.opaque()
             && s.offset <= lo
             && s.offset.checked_add(i64::from(s.size)).is_some_and(|end| hi <= end)
     });

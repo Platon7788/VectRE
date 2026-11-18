@@ -380,10 +380,13 @@ pub(super) fn merged_versions(
 /// C не определена). Утечки нет — `i64::MAX`; смещение потеряно (`Lost`) —
 /// `i64::MIN`, граница не известна.
 fn escape_floor(ssa: &SsaFunc, frame: &Frame, abi: &Abi) -> i64 {
-    crate::frame::frame_escapes(ssa, abi, &frame.rel).iter().fold(i64::MAX, |m, e| match *e {
-        Rel::Known(k) | Rel::Indexed(k) => m.min(k),
-        _ => i64::MIN,
-    })
+    crate::frame::frame_escapes(ssa, abi, &frame.rel, &frame.choices).iter().fold(
+        i64::MAX,
+        |m, e| match *e {
+            Rel::Known(k) | Rel::Indexed(k) => m.min(k),
+            _ => i64::MIN,
+        },
+    )
 }
 
 /// An outgoing stack argument: its offset, the bytes the callee reads, and

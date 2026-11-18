@@ -119,6 +119,7 @@ fn a_frame() -> Frame {
                 reads: 1,
                 writes: 1,
                 indexed: true,
+                maybe: false,
             },
             Slot {
                 offset: -8,
@@ -127,6 +128,7 @@ fn a_frame() -> Frame {
                 reads: 1,
                 writes: 1,
                 indexed: false,
+                maybe: false,
             },
             Slot {
                 offset: 0,
@@ -135,6 +137,7 @@ fn a_frame() -> Frame {
                 reads: 0,
                 writes: 0,
                 indexed: false,
+                maybe: false,
             },
             Slot {
                 offset: 8,
@@ -143,6 +146,7 @@ fn a_frame() -> Frame {
                 reads: 1,
                 writes: 1,
                 indexed: false,
+                maybe: false,
             },
         ],
         calls: vec![CallSite {
@@ -158,6 +162,7 @@ fn a_frame() -> Frame {
         purge: Some(0),
         balanced: true,
         realign: None,
+        choices: Vec::new(),
     }
 }
 

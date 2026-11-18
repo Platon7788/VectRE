@@ -533,6 +533,7 @@ fn a_parameter_position_past_the_ceiling_is_dropped_with_a_diagnostic() {
             reads: 1,
             writes: 0,
             indexed: false,
+            maybe: false,
         }],
         calls: Vec::new(),
         returns: vec![(at, Rel::Known(4))],
@@ -540,6 +541,7 @@ fn a_parameter_position_past_the_ceiling_is_dropped_with_a_diagnostic() {
         purge: Some(0),
         balanced: true,
         realign: None,
+        choices: Vec::new(),
     };
     let p = infer_signature(&ssa, &far, &abi, &[], &[], budget());
     assert!(p.value.count() <= 64, "потолок: {}", p.value.count());

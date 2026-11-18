@@ -1,5 +1,7 @@
 //! Шаги 3 и 6 кадра: доступы к стеку, слоты и аргументы вызовов на стеке.
 
+use smallvec::{SmallVec, smallvec};
+
 use super::*;
 
 // ── Шаги 3 и 6: доступы и слоты ──────────────────────────────────────────
@@ -13,6 +15,8 @@ struct Access {
     stored: Option<ValueId>,
     /// Адрес был `Indexed`: база `offset`, протяжённость неизвестна.
     indexed: bool,
+    /// Возможный доступ через выбор ([`Choice`]).
+    maybe: bool,
     /// Индекс в `Frame::calls` той точки вызова, которой **принадлежит**
     /// эта запись: первый `Call`/`CallInd` того же блока после неё. `None`
     /// — чтение или запись, за которой в блоке вызова нет.
@@ -42,6 +46,7 @@ fn call_owners(b: &SsaBlock, index_of: &ImageHashMap<u64, usize>) -> Vec<Option<
 fn accesses(
     ssa: &SsaFunc,
     rel: &[Rel],
+    choices: &[Choice],
     calls: &[CallSite],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Access> {
@@ -64,9 +69,14 @@ fn accesses(
             {
                 continue;
             }
-            let (offset, indexed) = match value_in(op, 0).map(|a| rel_of(rel, a)) {
+            let addr = value_in(op, 0);
+            let choice = addr.and_then(|a| choice_of(choices, a.index()));
+            let (offset, indexed) = match addr.map(|a| rel_of(rel, a)) {
                 Some(Rel::Known(k)) => (k, false),
                 Some(Rel::Indexed(k)) => (k, true),
+                // Одно из известных мест кадра или чужая память: возможный
+                // доступ в каждый слот-кандидат — ниже, вместо диагностики.
+                Some(Rel::Lost) if choice.is_some() => (0, false),
                 // Кадр, который ядро не может назвать, — это и есть потеря SP.
                 Some(Rel::Lost) => {
                     diagnostics.push(Diagnostic {
@@ -88,8 +98,31 @@ fn accesses(
                 (op.output.and_then(|o| size_of(ssa, o)), None)
             };
             let Some(size) = size else { continue };
+            if let Some(c) = choice {
+                // Возможная запись ничьей точке вызова не принадлежит и
+                // ничего определённого в слот не кладёт: ни аргументом, ни
+                // сохранением регистра слот из-за неё не станет.
+                out.extend(c.offsets.iter().map(|&(offset, indexed)| Access {
+                    offset,
+                    size: u32::from(size),
+                    write,
+                    stored: None,
+                    indexed,
+                    maybe: true,
+                    owner: None,
+                }));
+                continue;
+            }
             let owner = if write { owners[i] } else { None };
-            out.push(Access { offset, size: u32::from(size), write, stored, indexed, owner });
+            out.push(Access {
+                offset,
+                size: u32::from(size),
+                write,
+                stored,
+                indexed,
+                maybe: false,
+                owner,
+            });
         }
     }
     out
@@ -117,11 +150,12 @@ pub(super) fn slots(
     ssa: &SsaFunc,
     abi: &Abi,
     rel: &[Rel],
+    choices: &[Choice],
     defs: &[Option<(usize, usize)>],
     calls: &[CallSite],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Slots {
-    let mut accesses = accesses(ssa, rel, calls, diagnostics);
+    let mut accesses = accesses(ssa, rel, choices, calls, diagnostics);
     accesses.sort_by_key(|a| (a.offset, a.size));
     let mut building: Vec<Building> = Vec::new();
     for a in accesses {
@@ -132,6 +166,7 @@ pub(super) fn slots(
                 let last_end = last.slot.offset.saturating_add(i64::from(last.slot.size));
                 last.slot.size = (end.max(last_end) - last.slot.offset) as u32;
                 last.slot.indexed |= a.indexed;
+                last.slot.maybe |= a.maybe;
                 if a.write {
                     last.slot.writes += 1;
                     last.stored.push(a.stored);
@@ -149,6 +184,7 @@ pub(super) fn slots(
                         reads: u32::from(!a.write),
                         writes: u32::from(a.write),
                         indexed: a.indexed,
+                        maybe: a.maybe,
                     },
                     stored: if a.write { vec![a.stored] } else { Vec::new() },
                     owners: Vec::new(),
@@ -300,14 +336,25 @@ fn outgoing_area(c: &CallSite, abi: &Abi) -> std::ops::Range<i64> {
 /// регистре, кроме SP и указателя кадра (вызываемый читает регистры сам).
 /// Грубо, в безопасную сторону: `lea rax, [rsp+…]` под адресацию — тоже
 /// утечка. Пусто — на кадр не указывает ничто, кроме SP и FP.
-pub(crate) fn frame_escapes(ssa: &SsaFunc, abi: &Abi, rel: &[Rel]) -> Vec<Rel> {
-    let framed = |i: usize| match rel.get(i) {
-        Some(r @ (Rel::Known(_) | Rel::Indexed(_) | Rel::Lost)) => Some(*r),
-        _ => None,
+///
+/// `Lost` с кандидатами ([`Choice`]) утекает своими кандидатами, а не
+/// `Lost`; и каждый доступ по такому адресу — тоже утечка его кандидатов:
+/// граница утёкших адресов не выше ни одного места, которое функция могла
+/// задеть через чужой указатель.
+pub(crate) fn frame_escapes(ssa: &SsaFunc, abi: &Abi, rel: &[Rel], choices: &[Choice]) -> Vec<Rel> {
+    let framed = |i: usize| -> SmallVec<[Rel; 2]> {
+        match rel.get(i) {
+            Some(Rel::Lost) => match choice_of(choices, i) {
+                Some(c) => c.rels().collect(),
+                None => smallvec![Rel::Lost],
+            },
+            Some(r @ (Rel::Known(_) | Rel::Indexed(_))) => smallvec![*r],
+            _ => SmallVec::new(),
+        }
     };
     let of = |o: &Operand| match o {
         Operand::Value(v) => framed(v.index()),
-        Operand::Const { .. } => None,
+        Operand::Const { .. } => SmallVec::new(),
     };
     let mut out = Vec::new();
     for (i, def) in ssa.values.iter().enumerate() {
@@ -321,11 +368,17 @@ pub(crate) fn frame_escapes(ssa: &SsaFunc, abi: &Abi, rel: &[Rel]) -> Vec<Rel> {
     }
     for op in ssa.blocks.iter().flat_map(|b| &b.ops) {
         match op.code {
-            OpCode::Store => out.extend(op.inputs.get(1).and_then(of)),
+            OpCode::Store => out.extend(op.inputs.get(1).map(of).unwrap_or_default()),
             OpCode::Call | OpCode::CallInd | OpCode::Intrinsic(_) => {
-                out.extend(op.inputs.iter().filter_map(of));
+                out.extend(op.inputs.iter().flat_map(of));
             }
             _ => {}
+        }
+        if matches!(op.code, OpCode::Load | OpCode::Store)
+            && let Some(Operand::Value(a)) = op.inputs.first()
+            && let Some(c) = choice_of(choices, a.index())
+        {
+            out.extend(c.rels());
         }
     }
     out

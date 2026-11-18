@@ -28,7 +28,11 @@
 //!    `Known(a)`, в теле — `Indexed(a)`, и на входе витка это по-прежнему
 //!    «база `a`, протяжённость неизвестна», не потеря), `Top ⊔ Top` — `Top`,
 //!    всё остальное — `Lost` (расходящиеся смещения, SP на одном пути и
-//!    не-SP на другом). Операция — аффинные правила по коду,
+//!    не-SP на другом). Аргумент, который сам φ плюс неотрицательная
+//!    константа (указатель, шагающий по локальному буферу), вносит
+//!    `Indexed` базы φ (модуль `frame::induction`); значение `Lost`, на деле
+//!    выбирающее одно из мест кадра или чужую память, описано сбоку
+//!    ([`Choice`]). Операция — аффинные правила по коду,
 //!    сдвигающие `Known` и `Indexed` и пропускающие `Lost`/`Top` как есть:
 //!    `Copy` → `rel(in0)`; `IntAdd(v, Const c)`/
 //!    `IntAdd(Const c, v)` → `Known(k + sext(c))`, `IntSub(v, Const c)` →
@@ -177,11 +181,14 @@ use crate::abi::{Abi, Convention};
 use crate::{Budget, Diagnostic, DiagnosticKind, Exhausted, Meter, Partial};
 
 mod calls;
+mod choice;
 mod consts;
+mod induction;
 mod realign;
 mod stack_slots;
 
 use calls::call_sites;
+pub use choice::Choice;
 pub use realign::Realign;
 pub(crate) use stack_slots::frame_escapes;
 use stack_slots::{slots, stack_args};
@@ -271,6 +278,9 @@ pub struct Frame {
     /// Выровненный кадр (`and esp, -64`): `Known` выведенных из него
     /// значений отсчитан от нижней границы выровненного SP ([`Realign`]).
     pub realign: Option<Realign>,
+    /// Значения с `Lost`, которые на деле — одно из известных мест кадра
+    /// или адрес не в кадр ([`Choice`]), по возрастанию `value`.
+    pub choices: Vec<Choice>,
 }
 
 impl Frame {
@@ -287,8 +297,18 @@ impl Frame {
             purge: None,
             balanced: false,
             realign: None,
+            choices: Vec::new(),
         }
     }
+
+    /// Кандидаты значения `index` с `Lost` ([`Choice`]), если они есть.
+    pub fn choice(&self, index: usize) -> Option<&Choice> {
+        choice_of(&self.choices, index)
+    }
+}
+
+fn choice_of(choices: &[Choice], index: usize) -> Option<&Choice> {
+    choices.binary_search_by_key(&index, |c| c.value).ok().map(|i| &choices[i])
 }
 
 /// Слот кадра: объединение пересекающихся доступов по одному смещению.
@@ -303,6 +323,19 @@ pub struct Slot {
     /// (`[rsp + rcx*4 + offset]`): `size` — ширина одного элемента, не
     /// массива.
     pub indexed: bool,
+    /// Хотя бы один доступ сюда — возможный: адрес выбирает между местами
+    /// кадра или чужой памятью ([`Choice`]), и что он попал именно сюда —
+    /// не доказано. Счётчики `reads`/`writes` его учитывают.
+    pub maybe: bool,
+}
+
+impl Slot {
+    /// Не каждый доступ в слот назван точным адресом (`indexed` или
+    /// `maybe`): доказательства, которые перебирают записи по `Known`
+    /// адресам («другой записи в слот нет»), здесь не работают.
+    pub fn opaque(&self) -> bool {
+        self.indexed || self.maybe
+    }
 }
 
 /// Род слота — по первому подошедшему правилу шага 6.
@@ -397,11 +430,15 @@ pub fn analyze_frame_with(
     let mut diagnostics = Vec::new();
     let mut rel = initial(ssa, abi);
     let mut realign = None;
+    let mut choices = Vec::new();
     let fixed = fixpoint_with(ssa, abi, &mut rel, None, &mut meter).and_then(|()| {
         // Выровненный кадр — второй проход с маской как нижней границей SP.
         if let Some((next, r)) = realign::apply(ssa, abi, &rel, &mut meter)? {
             rel = next;
             realign = Some(r);
+        } else {
+            // Кандидаты — только в одной системе отсчёта.
+            choices = choice::choices(ssa, abi, &rel, &mut meter)?;
         }
         Ok(())
     });
@@ -417,12 +454,12 @@ pub fn analyze_frame_with(
     let mut calls = call_sites(ssa, abi, &rel, &defs);
     let Exits { returns, tails, purge, balanced } =
         exits(ssa, abi, &rel, &defs, noreturn_calls, &mut diagnostics);
-    let Slots { slots, owners } = slots(ssa, abi, &rel, &defs, &calls, &mut diagnostics);
-    let escapes = frame_escapes(ssa, abi, &rel);
+    let Slots { slots, owners } = slots(ssa, abi, &rel, &choices, &defs, &calls, &mut diagnostics);
+    let escapes = frame_escapes(ssa, abi, &rel, &choices);
     for (i, c) in calls.iter_mut().enumerate() {
         c.stack_args = stack_args(&slots, &owners, i, c, abi, &escapes);
     }
-    let frame = Frame { rel, slots, calls, returns, tails, purge, balanced, realign };
+    let frame = Frame { rel, slots, calls, returns, tails, purge, balanced, realign, choices };
     if balanced && diagnostics.is_empty() {
         Partial::complete(frame)
     } else {
@@ -432,7 +469,9 @@ pub fn analyze_frame_with(
 
 /// Значения `ValueId` из `run_ssa_values` против `rel`: несовпадения
 /// «SP + k». Сравнение по ширине `bits`: на x86 значение — младшие четыре
-/// байта восьмибайтового слота.
+/// байта восьмибайтового слота. Выбор ([`Choice`]) без «не в кадр» и без
+/// индекса сверяется тоже: значение обязано быть одним из «SP + k»; с
+/// `expected` — по первому кандидату.
 pub fn check_frame(
     frame: &Frame,
     values: &[Option<u128>],
@@ -440,7 +479,20 @@ pub fn check_frame(
     bits: u32,
 ) -> Vec<FrameMismatch> {
     let mask: u64 = if bits == 32 { 0xFFFF_FFFF } else { !0 };
-    frame
+    // Выбор без «не в кадр» и без индекса: значение — одно из `SP + k`.
+    let chosen = frame.choices.iter().filter_map(|c| {
+        if c.foreign || c.offsets.iter().any(|&(_, indexed)| indexed) {
+            return None;
+        }
+        let actual = ((*values.get(c.value)?)? as u64) & mask;
+        let at = |k: i64| entry_sp.wrapping_add(k as u64) & mask;
+        (!c.offsets.iter().any(|&(k, _)| at(k) == actual)).then(|| FrameMismatch {
+            value: c.value,
+            expected: at(c.offsets[0].0),
+            actual,
+        })
+    });
+    let mut out: Vec<FrameMismatch> = frame
         .rel
         .iter()
         .enumerate()
@@ -457,7 +509,9 @@ pub fn check_frame(
             let actual = (x as u64) & mask;
             (expected != actual).then_some(FrameMismatch { value: i, expected, actual })
         })
-        .collect()
+        .collect();
+    out.extend(chosen);
+    out
 }
 
 // ── Шаги 1–2: отношение к SP ─────────────────────────────────────────────
@@ -539,14 +593,7 @@ fn transfer(
     out: ValueId,
 ) -> Rel {
     let ptr = abi.ptr;
-    // Слагаемое: операнд-константа или значение, равное константе, —
-    // знаково по своей ширине, как `const_in`.
-    let addend = |i: usize| {
-        const_in(op, i).or_else(|| {
-            let v = value_in(op, i)?;
-            Some(sext((*consts.get(v.index())?)?, size_of(ssa, v)?))
-        })
-    };
+    let addend = |i: usize| induction::addend(ssa, consts, op, i);
     let affine = match op.code {
         OpCode::Copy => value_in(op, 0).map(|v| rel_of(rel, v)),
         OpCode::IntAdd => {
@@ -629,6 +676,7 @@ fn fixpoint_with(
     meter: &mut Meter,
 ) -> Result<(), Exhausted> {
     let consts = consts::values(ssa);
+    let steps = induction::steps(ssa, abi, &consts);
     // Узлы в порядке полного прохода: φ блока, затем его операции с выходом.
     enum Node {
         Phi(usize, usize),
@@ -679,9 +727,7 @@ fn fixpoint_with(
             let (out, new) = match nodes[n as usize] {
                 Node::Phi(bi, pi) => {
                     let phi = &ssa.blocks[bi].phis[pi];
-                    let new =
-                        phi.args.iter().fold(Rel::Bottom, |acc, (_, a)| acc.join(rel_of(rel, *a)));
-                    (phi.output, new)
+                    (phi.output, induction::phi_rel(rel, phi, steps.get(&(bi, pi))))
                 }
                 Node::Op(bi, oi) => {
                     let op = &ssa.blocks[bi].ops[oi];

@@ -49,7 +49,7 @@ pub(crate) fn overwritten(
         .and_then(|i| frame.slots.get(i));
     if !slot.is_some_and(|s| {
         s.kind == SlotKind::Local
-            && !s.indexed
+            && !s.opaque()
             && s.offset.checked_add(i64::from(s.size)).is_some_and(|end| hi <= end)
     }) {
         return Ok(false);
@@ -126,7 +126,7 @@ pub(crate) fn arguments_window(call: &crate::frame::CallSite, abi: &crate::Abi) 
 /// address with a lost offset escapes and may point anywhere in the frame.
 pub(crate) fn escape_floor(ssa: &SsaFunc, frame: &Frame, abi: &crate::Abi) -> Option<i64> {
     let mut floor = i64::MAX;
-    for e in crate::frame::frame_escapes(ssa, abi, &frame.rel) {
+    for e in crate::frame::frame_escapes(ssa, abi, &frame.rel, &frame.choices) {
         match e {
             Rel::Known(k) | Rel::Indexed(k) => floor = floor.min(k),
             Rel::Lost => return None,
@@ -181,7 +181,7 @@ pub(crate) fn store_dead(
         .and_then(|i| frame.slots.get(i))
         .is_some_and(|s| {
             s.kind == SlotKind::Outgoing
-                && !s.indexed
+                && !s.opaque()
                 && s.offset.checked_add(i64::from(s.size)).is_some_and(|e| hi <= e)
         })
 }

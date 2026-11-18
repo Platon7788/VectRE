@@ -143,7 +143,7 @@ fn kept_slots(
     let mut out = ImageHashSet::default();
     for slot in &frame.slots {
         let k = slot.offset;
-        if !matches!(slot.kind, SlotKind::Arg { .. }) || slot.writes == 0 || slot.indexed {
+        if !matches!(slot.kind, SlotKind::Arg { .. }) || slot.writes == 0 || slot.opaque() {
             continue;
         }
         let mut ok = true;
@@ -230,8 +230,8 @@ fn root_of(
                 return (slot.offset == k
                     && matches!(slot.kind, SlotKind::Arg { .. })
                     && (slot.writes == 0 || kept(k))
-                    && !slot.indexed)
-                    .then_some(Root::Stack(k));
+                    && !slot.opaque())
+                .then_some(Root::Stack(k));
             }
             _ => return None,
         }
