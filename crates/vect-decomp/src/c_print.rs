@@ -238,7 +238,7 @@ fn emit_c_impl(
     let mut projected = high.clone();
     fp::normalize(&mut projected);
     fp::split_compares(&mut projected);
-    lanes::project(&mut projected, st);
+    lanes::project(&mut projected, st, ret_slot(sig, &abi).map(|r| r.offset));
     if bits == 32 {
         return_bits::project_gp32(&mut projected, st, &abi);
     }

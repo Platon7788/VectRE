@@ -381,7 +381,10 @@ impl Product for Decompile {
     /// векторная переменная — 8 байт.
     /// 56 — деление 128/64 над расширениями 8-байтных значений (`cqo; idiv`,
     /// `xor edx, edx; div`) — 8-байтное деление; младшая полоса `+`/`-`/`*`.
-    const VERSION: u32 = 56;
+    /// 57 — группы векторных переменных (φ, копии, `Piece`), чью старшую
+    /// полосу никто не читает, сужаются вместе; `cvtdq2pd`/`cvtps2pd` —
+    /// скалярное преобразование младшей полосы.
+    const VERSION: u32 = 57;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

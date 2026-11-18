@@ -124,9 +124,35 @@ pub fn scalar_fp(id: IntrinsicId) -> Option<FpOp> {
     })
 }
 
+/// A packed convert whose low lane is a scalar convert of its source's low
+/// lane: `cvtdq2pd` (two `int32` to two `double`) and `cvtps2pd` (two
+/// `float` to two `double`). Returns the number of that scalar operation — a
+/// [`scalar_fp`] node without its destination input (it ignores the
+/// destination lane) — and the width of the source lane. Both conversions
+/// are exact, so the low lane is the scalar result in any rounding mode.
+pub fn packed_low_lane(id: IntrinsicId) -> Option<(IntrinsicId, u16)> {
+    let code = Code::try_from(usize::try_from(id.0).ok()?).ok()?;
+    let scalar = match code {
+        Code::Cvtdq2pd_xmm_xmmm64 => Code::Cvtsi2sd_xmm_rm32,
+        Code::Cvtps2pd_xmm_xmmm64 => Code::Cvtss2sd_xmm_xmmm32,
+        _ => return None,
+    };
+    Some((IntrinsicId(scalar as u32), 4))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_packed_convert_names_its_scalar_lane() {
+        let id = |c: Code| IntrinsicId(c as u32);
+        let (s, w) = packed_low_lane(id(Code::Cvtdq2pd_xmm_xmmm64)).unwrap();
+        assert_eq!((scalar_fp(s), w), (Some(FpOp::FromInt { int_width: 4, width: 8 }), 4));
+        let (s, w) = packed_low_lane(id(Code::Cvtps2pd_xmm_xmmm64)).unwrap();
+        assert_eq!((scalar_fp(s), w), (Some(FpOp::Widen), 4));
+        assert_eq!(packed_low_lane(id(Code::Cvtdq2ps_xmm_xmmm128)), None);
+    }
 
     #[test]
     fn the_number_is_the_encoding() {

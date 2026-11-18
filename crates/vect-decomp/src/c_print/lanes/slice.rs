@@ -1,124 +1,9 @@
-//! The low lane of a 16-byte bitwise operation (`andps`/`xorps`/`orps`):
-//! the same operation on the operands' low bytes, and a vector variable
-//! nobody reads narrowed to its scalar lane.
+//! The low lane of a 16-byte operation: the same operation on the
+//! operands' low bytes (`andps`/`xorps`/`orps`, `+`, `-`, `*`), or the
+//! scalar convert of a packed one (`cvtdq2pd`, `cvtps2pd`).
 use super::*;
-
-/// A vector variable nothing reads — `andps xmm0, [mask]` leaves the whole
-/// register in `xmm0` while the store took the low lane inline — whose every
-/// definition is an assignment [`sliceable`] to eight bytes: its upper lane
-/// is never observed, so it is an 8-byte variable. Its statement survives
-/// simplification only because the source loads memory; narrowed, it no
-/// longer asks C for a 16-byte integer. Any occurrence of the variable in
-/// any expression, a φ, an entry or call value keeps it as it is.
-pub(super) fn narrow_unread(high: &mut HighFunc, st: &Structured) {
-    const LANE: u16 = 8;
-    let n = high.vars.len();
-    let mut keep = vec![false; n];
-    for &(p, _, a) in &high.phi_args {
-        for v in [p, a] {
-            if let Some(k) = keep.get_mut(v.index()) {
-                *k = true;
-            }
-        }
-    }
-    // `ret_values`: the returned value, read by out of SSA.
-    let returned = high.ret_values.iter().map(|&(_, _, v)| (v, 0));
-    for (v, _) in high.entry_values.iter().chain(&high.call_values).copied().chain(returned) {
-        if let Some(k) = keep.get_mut(v.index()) {
-            *k = true;
-        }
-    }
-    let mut roots: Vec<ExprId> = Vec::new();
-    let mut defs: Vec<(usize, usize, VarId, ExprId)> = Vec::new();
-    for (bi, b) in high.blocks.iter().enumerate() {
-        for (si, s) in b.stmts.iter().enumerate() {
-            match s {
-                Stmt::Assign { dst, src, .. } => {
-                    roots.push(*src);
-                    defs.push((bi, si, *dst, *src));
-                }
-                Stmt::Store { addr, val, .. } => roots.extend([*addr, *val]),
-                Stmt::Call { target, args, ret, .. } => {
-                    if let Some(r) = ret
-                        && let Some(k) = keep.get_mut(r.index())
-                    {
-                        *k = true;
-                    }
-                    if let CallTarget::Indirect(e) = target {
-                        roots.push(*e);
-                    }
-                    roots.extend(args.iter().copied());
-                }
-                Stmt::Branch { cond, .. } => roots.extend(*cond),
-                Stmt::Return { val, .. } => roots.extend(*val),
-                Stmt::JumpInd { target, .. } => roots.push(*target),
-            }
-        }
-    }
-    for r in &st.regions {
-        match r {
-            Region::If { cond, .. } | Region::While { cond, .. } | Region::DoWhile { cond, .. } => {
-                roots.push(*cond);
-            }
-            Region::For { init, cond, step, .. } => {
-                roots.extend(*init);
-                roots.push(*cond);
-                roots.extend(*step);
-            }
-            Region::Switch { val, .. } => roots.push(*val),
-            Region::Return { val: Some(e) } => roots.push(*e),
-            Region::JumpInd { target } => roots.push(*target),
-            _ => {}
-        }
-    }
-    let mut seen = HashSet::new();
-    while let Some(e) = roots.pop() {
-        if seen.len() >= MAX_NODES {
-            return;
-        }
-        if !seen.insert(e) {
-            continue;
-        }
-        match high.expr(e) {
-            ExprKind::Var(v) => {
-                if let Some(k) = keep.get_mut(v.index()) {
-                    *k = true;
-                }
-            }
-            ExprKind::Op { args, .. } => roots.extend(args.iter().copied()),
-            ExprKind::Load { addr, .. } => roots.push(*addr),
-            ExprKind::Const { .. } => {}
-        }
-    }
-    let wide = |high: &HighFunc, v: VarId| expr_var_size(high, v) > LANE;
-    let mut ok: Vec<bool> = (0..n)
-        .map(|i| {
-            let v = VarId(i as u32);
-            !keep[i] && wide(high, v) && !high.phi.get(i).copied().unwrap_or(false)
-        })
-        .collect();
-    let mut defined = vec![false; n];
-    for &(_, _, d, src) in &defs {
-        let i = d.index();
-        if i < n {
-            defined[i] = true;
-            ok[i] &= sliceable(high, src, LANE, SLICE_DEPTH);
-        }
-    }
-    for (bi, si, d, src) in defs {
-        let i = d.index();
-        if i >= n || !ok[i] || !defined[i] {
-            continue;
-        }
-        let low = slice_of(high, src, LANE);
-        if let Stmt::Assign { src, .. } = &mut high.blocks[bi].stmts[si] {
-            *src = low;
-        }
-    }
-    for i in (0..n).filter(|&i| ok[i] && defined[i]) {
-        high.vars[i].hint = TypeHint::Unknown { size: LANE };
-    }
-}
+use vect_ir::IntrinsicId;
+use vect_lift::x86::scalar_fp::packed_low_lane;
 
 /// How deep [`slice_of`] follows an operation tree.
 pub(super) const SLICE_DEPTH: usize = 16;
@@ -140,7 +25,9 @@ pub(super) fn push_low_slices(high: &mut HighFunc) {
         let (&[e, _], w) = (&args[..], *size) else { continue };
         if !matches!(w, 1 | 2 | 4 | 8)
             || semantic::subpiece_offset(high, &args[..]) != Some(0)
-            || !(is_wide_low_op(high, e) || is_wide_extension(high, e))
+            || !(is_wide_low_op(high, e)
+                || is_wide_extension(high, e)
+                || packed_convert(high, e).is_some())
             || !sliceable(high, e, w, SLICE_DEPTH)
         {
             continue;
@@ -152,7 +39,7 @@ pub(super) fn push_low_slices(high: &mut HighFunc) {
 
 /// A 16-byte operation whose low bytes are the same operation on its
 /// operands' low bytes: bitwise, `+`, `-`, `*`, negation, complement.
-pub(super) fn is_wide_low_op(high: &HighFunc, e: ExprId) -> bool {
+fn is_wide_low_op(high: &HighFunc, e: ExprId) -> bool {
     match high.expr(e) {
         ExprKind::Op {
             code:
@@ -169,6 +56,17 @@ pub(super) fn is_wide_low_op(high: &HighFunc, e: ExprId) -> bool {
             args.len() == 1 && *size > 8
         }
         _ => false,
+    }
+}
+
+/// A packed convert of one source ([`packed_low_lane`]): its scalar
+/// operation, the width of the source lane and the source.
+pub(super) fn packed_convert(high: &HighFunc, e: ExprId) -> Option<(IntrinsicId, u16, ExprId)> {
+    match high.expr(e) {
+        ExprKind::Op { code: OpCode::Intrinsic(id), args, .. } if args.len() == 1 => {
+            packed_low_lane(*id).map(|(scalar, lane)| (scalar, lane, args[0]))
+        }
+        _ => None,
     }
 }
 
@@ -207,6 +105,9 @@ pub(super) fn sliceable(high: &HighFunc, e: ExprId, w: u16, depth: usize) -> boo
             let ExprKind::Op { args, .. } = high.expr(e) else { return false };
             args.iter().all(|&a| sliceable(high, a, w, depth - 1))
         }
+        // The low lane is eight bytes; a narrower slice is a slice of it.
+        ExprKind::Op { .. } if w <= 8 => packed_convert(high, e)
+            .is_some_and(|(_, lane, src)| sliceable(high, src, lane, depth - 1)),
         _ => false,
     }
 }
@@ -215,6 +116,12 @@ pub(super) fn sliceable(high: &HighFunc, e: ExprId, w: u16, depth: usize) -> boo
 pub(super) fn slice_of(high: &mut HighFunc, e: ExprId, w: u16) -> ExprId {
     if expr_size(high, e) == w {
         return e;
+    }
+    if let Some((scalar, lane, src)) = packed_convert(high, e) {
+        let low = slice_of(high, src, lane);
+        let args = smallvec::smallvec![low];
+        let lane = high.intern(ExprKind::Op { code: OpCode::Intrinsic(scalar), args, size: 8 });
+        return if w == 8 { lane } else { low_subpiece(high, lane, w) };
     }
     match high.expr(e).clone() {
         ExprKind::Const { value, .. } => {

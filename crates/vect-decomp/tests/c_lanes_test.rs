@@ -365,3 +365,144 @@ fn a_signed_division_with_a_carry_chain_is_8_byte_arithmetic() {
     assert!(diags.is_empty(), "{diags:?}\n{text}");
     assert!(!text.contains("__vect_unknown"), "{text}");
 }
+
+/// `double s = 0; do s += *p++; while (--n); *out = s;` on x86: `xmm0` is
+/// a φ of `xorps` zero and `addsd` (which carries the upper lane along).
+/// Nobody reads the upper lane, so the φ group is the scalar.
+#[test]
+fn a_loop_carried_double_on_x86_is_the_scalar() {
+    let (text, diags) = c_of(32, |a| {
+        let mut top = a.create_label();
+        a.mov(ecx, dword_ptr(esp + 4))?;
+        a.mov(edx, dword_ptr(esp + 8))?;
+        a.xorps(xmm0, xmm0)?;
+        a.set_label(&mut top)?;
+        a.addsd(xmm0, qword_ptr(ecx))?;
+        a.add(ecx, 8)?;
+        a.dec(edx)?;
+        a.jnz(top)?;
+        a.mov(eax, dword_ptr(esp + 12))?;
+        a.movsd_2(qword_ptr(eax), xmm0)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains("addsd"), "{text}");
+}
+
+/// A join of a loaded double and its product (`movsd`, then `mulsd` on one
+/// path): the φ and both definitions narrow together on x64.
+#[test]
+fn a_double_merged_at_a_join_is_the_scalar() {
+    let (text, diags) = c_of(64, |a| {
+        let mut skip = a.create_label();
+        a.movsd_2(xmm0, qword_ptr(rcx))?;
+        a.test(r8, r8)?;
+        a.je(skip)?;
+        a.mulsd(xmm0, qword_ptr(rdx))?;
+        a.set_label(&mut skip)?;
+        a.movsd_2(qword_ptr(rcx), xmm0)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains("mulsd"), "{text}");
+}
+
+/// The same group stored whole (`movups`): the upper lane is observed, so
+/// nothing narrows and C still refuses the 16-byte value.
+#[test]
+fn a_double_group_stored_whole_keeps_its_upper_lane() {
+    let (text, diags) = c_of(64, |a| {
+        let mut skip = a.create_label();
+        a.movsd_2(xmm0, qword_ptr(rcx))?;
+        a.test(r8, r8)?;
+        a.je(skip)?;
+        a.mulsd(xmm0, qword_ptr(rdx))?;
+        a.set_label(&mut skip)?;
+        a.movups(xmmword_ptr(rcx), xmm0)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert!(diags.iter().any(|d| d.contains("width 16")), "{diags:?}\n{text}");
+}
+
+/// `cvtdq2pd` of an `int` (MSVC's `(double)i` in `os_clock`): the low lane
+/// is `cvtsi2sd` of the integer, on x86 and x64.
+#[test]
+fn a_packed_int_convert_read_low_is_the_scalar_convert() {
+    let (text, diags) = c_of(64, |a| {
+        a.movd(xmm1, edx)?;
+        a.cvtdq2pd(xmm0, xmm1)?;
+        a.movsd_2(qword_ptr(rcx), xmm0)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains("cvtsi322sd"), "{text}");
+    let (text, diags) = c_of(32, |a| {
+        a.mov(ecx, dword_ptr(esp + 4))?;
+        a.movd(xmm1, dword_ptr(esp + 8))?;
+        a.cvtdq2pd(xmm0, xmm1)?;
+        a.mulsd(xmm0, qword_ptr(ecx))?;
+        a.movsd_2(qword_ptr(ecx), xmm0)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains("cvtsi322sd"), "{text}");
+}
+
+/// `cvtps2pd` of a `float`: the low lane is `cvtss2sd`.
+#[test]
+fn a_packed_float_widening_read_low_is_cvtss2sd() {
+    let (text, diags) = c_of(64, |a| {
+        a.movss(xmm1, dword_ptr(rdx))?;
+        a.cvtps2pd(xmm0, xmm1)?;
+        a.movsd_2(qword_ptr(rcx), xmm0)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains("cvtss2sd"), "{text}");
+}
+
+/// An `int` function that copies a double on one path: at the return, the
+/// φ of `xmm0` (entry value or the loaded double) is listed among the
+/// registers live there, but only `eax` is returned — the copy narrows.
+#[test]
+fn a_vector_phi_at_the_return_of_an_int_function_is_no_read() {
+    let (text, diags) = c_of(32, |a| {
+        let mut skip = a.create_label();
+        a.mov(ecx, dword_ptr(esp + 4))?;
+        a.test(ecx, ecx)?;
+        a.je(skip)?;
+        a.movsd_2(xmm0, qword_ptr(ecx))?;
+        a.movsd_2(qword_ptr(ecx + 8), xmm0)?;
+        a.set_label(&mut skip)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    assert!(!text.contains("__vect_unknown"), "{text}");
+}
+
+/// Single precision: `movss`, then `mulss` on one path, stored with
+/// `movss`. `mulss` replaces only the low four bytes (`Piece(hi12, lo4)`),
+/// so the group narrows to the `float`, not to eight bytes.
+#[test]
+fn a_float_merged_at_a_join_narrows_to_four_bytes() {
+    let (text, diags) = c_of(64, |a| {
+        let mut skip = a.create_label();
+        a.movss(xmm0, dword_ptr(rcx))?;
+        a.test(r8, r8)?;
+        a.je(skip)?;
+        a.mulss(xmm0, dword_ptr(rdx))?;
+        a.set_label(&mut skip)?;
+        a.movss(dword_ptr(rcx), xmm0)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains("mulss"), "{text}");
+}
