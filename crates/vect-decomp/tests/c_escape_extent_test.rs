@@ -455,11 +455,17 @@ fn a_computed_frame_address_keeps_a_bookkeeping_store() {
         a.ret()
     });
     let t = &c.text;
-    // rsp = entry − 56; the slot rsp + 40 = −16. The bare `rsp` stored
-    // there widens nothing (the call's return-address slot −64 shares its
-    // array).
-    assert!(t.contains("s_m16 = (uint64_t)&__vect_frame_s_m64[8];"), "{t}");
-    assert!(!t.contains("/* frame top: "), "{t}");
+    // rsp = entry − 56; the slot rsp + 40 = −16. The store is printed. The
+    // x64 `rsp` after `sub` is a High temporary, which after copy
+    // propagation is no different from an `lea` of a local: it escapes, and
+    // the frame from −64 up is one array.
+    assert!(
+        t.contains(
+            "__vect_frame_store8(__vect_frame_s_m64, 48, (uint64_t)&__vect_frame_s_m64[8]);"
+        ),
+        "{t}"
+    );
+    assert!(t.contains("uint8_t __vect_frame_s_m64[64]; /* frame top: 0 */"), "{t}");
 }
 
 /// M2 from below: an 8-byte read at `[rsp+28]` overlaps the slot

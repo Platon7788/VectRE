@@ -9,6 +9,10 @@ pub(super) struct Area {
     pub size: u64,
     /// The area holds an escaped local address and reaches up to this frame
     /// offset, the top of the local area above it ([`Memory::escape_tops`]).
+    /// Of several escaped addresses in one area, the lowest top: the check
+    /// defines the bytes up to it after a call ([`crate::c_check::FRAME_TOP`]),
+    /// and no byte past a lower escape's top may be claimed written. With
+    /// any extent-only escape in the area, none.
     pub top: Option<i64>,
     /// The area holds an escaped address without a known top and reaches the
     /// highest byte the function accesses above it ([`Top::Extent`]).
@@ -31,7 +35,7 @@ pub(super) enum Top {
 }
 
 impl Top {
-    fn offset(self) -> i64 {
+    pub(super) fn offset(self) -> i64 {
         match self {
             Top::Frame(t) | Top::Extent(t) => t,
         }
@@ -78,12 +82,16 @@ impl Memory {
     }
 
     pub(super) fn build(&mut self, slots: &BTreeMap<i64, u16>, taken: &BTreeSet<i64>) {
-        // (start, end, backed, real top, extent-widened)
-        type Group = (i64, i128, bool, Option<i64>, bool);
+        // (start, end, backed, lowest real top, highest real top,
+        // extent-widened)
+        type Group = (i64, i128, bool, Option<i64>, Option<i64>, bool);
         let close = |group: Option<Group>, areas: &mut Vec<Area>| {
-            if let Some((a, b, true, top, extent)) = group {
+            if let Some((a, b, true, top, _, extent)) = group {
                 let size = (b - i128::from(a)) as u64;
-                areas.push(Area { start: a, size, top, extent: extent && top.is_none() });
+                // A callee getting an extent-only address may write past any
+                // top: the area claims none.
+                let top = top.filter(|_| !extent);
+                areas.push(Area { start: a, size, top, extent });
             }
         };
         let mut group: Option<Group> = None;
@@ -103,18 +111,22 @@ impl Memory {
             match &mut group {
                 // A slot that starts right at an escaped object's top (the
                 // save slot it stops under) is not part of it.
-                Some((_, last, needed, group_top, group_extent))
+                Some((_, last, needed, low_top, high_top, group_extent))
                     if i128::from(start) < *last
-                        || (i128::from(start) == *last && *group_top != Some(start)) =>
+                        || (i128::from(start) == *last && *high_top != Some(start)) =>
                 {
                     *needed |= backed || i128::from(start) < *last;
                     *last = (*last).max(end);
-                    *group_top = (*group_top).max(top);
+                    *low_top = match (*low_top, top) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    *high_top = (*high_top).max(top);
                     *group_extent |= extent;
                 }
                 _ => {
                     close(group.take(), &mut self.areas);
-                    group = Some((start, end, backed, top, extent));
+                    group = Some((start, end, backed, top, top, extent));
                 }
             }
         }
@@ -194,6 +206,16 @@ pub(super) fn declare_helpers(p: &mut Printer, sig: &Signature) {
 pub(super) const EXTENT_NOTE: &str = "/* extent: highest accessed byte */";
 
 pub(super) fn declarations(p: &mut Printer) {
+    if let Some(k) = p.frame.va_start {
+        p.diagnostics.push(Diagnostic {
+            kind: DiagnosticKind::Refusal,
+            addr: p.func_addr,
+            message: format!(
+                "печать C: адрес области регистровых аргументов (смещение {k}) уходит, как у \
+                 va_start: вызываемый читает и аргументы стека вызывающего, которых нет в C"
+            ),
+        });
+    }
     let areas = p.frame.memory.areas.clone();
     for area in areas {
         // The top an escaped address's object reaches: the check defines the

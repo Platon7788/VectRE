@@ -62,6 +62,7 @@ pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
         emit_stack_address(p, k);
         return;
     }
+    frame_slots::refuse_leaving_region(p, high, id);
     match high.expr(id) {
         ExprKind::Var(vid) => emit_var(p, high, *vid),
         ExprKind::Const { value, size } => {

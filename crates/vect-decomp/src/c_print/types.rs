@@ -35,7 +35,9 @@ pub fn types_for_func(high: &HighFunc, store: &TypeStore, proto: Option<&Prototy
 
 fn slice_store(store: &TypeStore, roots: &[TypeId]) -> (TypeStore, HashMap<TypeId, TypeId>) {
     let mut needed = Vec::new();
-    let mut stack = roots.to_vec();
+    // Reversed: the stack pops the first root first, so the slice's ids —
+    // the declaration order — follow the roots' (parameter) order.
+    let mut stack: Vec<TypeId> = roots.iter().rev().copied().collect();
     let mut seen = HashSet::new();
     while let Some(id) = stack.pop() {
         if !seen.insert(id) {

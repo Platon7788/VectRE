@@ -233,7 +233,8 @@ pub(super) fn drop_redefined(p: &mut Printer, high: &HighFunc, prologue: &[Stmt]
             _ => {}
         }
     }
-    let untouched = super::param_copies::untouched_arg_slots(high, prologue, &p.abi, sig);
+    let untouched =
+        super::param_copies::untouched_arg_slots(high, prologue, &p.abi, sig, &p.frame.escaped);
     for q in &sig.params {
         if !p.param_ty.contains_key(&q.index) {
             continue;
@@ -264,8 +265,16 @@ pub(super) fn drop_redefined(p: &mut Printer, high: &HighFunc, prologue: &[Stmt]
 /// `S`: the parameter itself (`mov [rsp+8], rcx`), or a field of type `S *`
 /// read through the parameter or through that slot (`p = p->next`). By
 /// induction the slot then always holds an `S *` (or garbage before the
-/// first write, as an untouched slot does): its shape hint stays. No frame
-/// address may leave, and no other store may overlap the slot.
+/// first write, as an untouched slot does): its shape hint stays. No escaped
+/// frame address may reach the slot ([`super::frame_use::Escaped::reaches`]:
+/// the slot lies in an escaped object, or some escape has no proven offset),
+/// no store may go to a computed frame address (`[rsp+rax*8+8]`, a select:
+/// [`super::frame_use::may_point_into_frame`]), and no
+/// other store may overlap the slot.
+///
+/// `S` must be a struct, and a link field `S *` at `c` counts only if no
+/// other member overlaps `[c, c + ptr)` (a flattened anonymous union could
+/// put a non-pointer there).
 fn holds_own_struct(
     p: &Printer,
     high: &HighFunc,
@@ -275,16 +284,31 @@ fn holds_own_struct(
 ) -> bool {
     let (Some(store), Some(&sid)) = (p.types, p.param_ty.get(&index)) else { return false };
     let Some(aggregate) = store.get(sid).aggregate() else { return false };
+    if aggregate.kind != vect_types::AggregateKind::Struct {
+        return false;
+    }
     let abi = &p.abi;
     let ptr = i64::from(abi.ptr);
-    let links: HashSet<u32> = aggregate
-        .fields
-        .iter()
-        .filter(|f| match *store.get(f.ty) {
-            Type::Ptr { pointee, size } => pointee == sid && size == abi.ptr,
-            _ => false,
+    let fields = aggregate.fields;
+    // No other member overlaps `[f.offset, f.offset + ptr)`; a member of
+    // unknown size may.
+    let alone = |i: usize| {
+        let c = u64::from(fields[i].offset);
+        fields.iter().enumerate().filter(|&(j, _)| j != i).all(|(_, g)| {
+            let size = super::type_layout::scalar_size(store, g.ty);
+            let o = u64::from(g.offset);
+            size.is_some_and(|n| o + u64::from(n) <= c || c + u64::from(abi.ptr) <= o)
         })
-        .map(|f| f.offset)
+    };
+    let links: HashSet<u32> = fields
+        .iter()
+        .enumerate()
+        .filter(|&(i, f)| {
+            matches!(*store.get(f.ty), Type::Ptr { pointee, size }
+                if pointee == sid && size == abi.ptr)
+                && alone(i)
+        })
+        .map(|(_, f)| f.offset)
         .collect();
     if links.is_empty() {
         return false;
@@ -316,27 +340,20 @@ fn holds_own_struct(
             _ => false,
         }
     };
+    if p.frame.escaped.reaches(home, ptr) {
+        return false;
+    }
     for s in high.blocks.iter().flat_map(|b| &b.stmts).chain(prologue) {
-        match s {
-            Stmt::Store { addr, size, class, val, .. } => {
-                match frame_slot(high, *addr, *class, abi) {
-                    Some(off) if off < home + ptr && home < off + i64::from(*size) => {
-                        if off != home || i64::from(*size) != ptr || !(is_param(*val) || link(*val))
-                        {
-                            return false;
-                        }
-                    }
-                    Some(_) => {}
-                    None if stack_address(high, *addr, abi).is_some() => return false,
-                    None => {}
+        let Stmt::Store { addr, size, class, val, .. } = s else { continue };
+        match frame_slot(high, *addr, *class, abi) {
+            Some(off) if off < home + ptr && home < off + i64::from(*size) => {
+                if off != home || i64::from(*size) != ptr || !(is_param(*val) || link(*val)) {
+                    return false;
                 }
             }
-            Stmt::Call { args, .. }
-                if args.iter().any(|&a| stack_address(high, a, abi).is_some_and(|o| o >= ptr)) =>
-            {
-                return false;
-            }
-            _ => {}
+            Some(_) => {}
+            None if super::frame_use::may_point_into_frame(high, abi, *addr) => return false,
+            None => {}
         }
     }
     true

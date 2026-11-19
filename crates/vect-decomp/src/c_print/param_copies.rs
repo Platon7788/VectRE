@@ -8,6 +8,7 @@
 //! the local reads the parameter's value — the local is the parameter: it
 //! prints under the parameter's name and its copy is neither declared nor
 //! assigned (`*(uint32_t *)(a1 + 88)`, `return a0;`).
+use super::frame_use::{Escaped, may_point_into_frame};
 use super::*;
 
 /// After out-of-SSA, once the frame binds parameter slots: each local that
@@ -28,7 +29,7 @@ pub(in crate::c_print) fn find(
     let Some((_, defs)) = return_bits::store_slice::uses(high, st, returns, prologue) else {
         return out;
     };
-    let untouched = untouched_arg_slots(high, prologue, abi, sig);
+    let untouched = untouched_arg_slots(high, prologue, abi, sig, &p.frame.escaped);
     for (si, s) in high.blocks[entry].stmts.iter().enumerate() {
         let Stmt::Assign { dst, src, .. } = s else { continue };
         let var = &high.vars[dst.index()];
@@ -105,20 +106,25 @@ fn parameter_of(high: &HighFunc, src: ExprId, abi: &Abi) -> Option<Source> {
 }
 
 /// Whether the stack argument slot at a frame offset keeps its entry value:
-/// no store anywhere reaches it, and no frame address in the argument area
-/// leaves in a call argument (a callee could write through it). A Win64
-/// register parameter's entry value spilled whole into its own home slot
-/// keeps that slot's meaning (`mov [rsp+8], rcx`) — unless the body
-/// reassigns that parameter, so the spilled value may be another.
+/// no store anywhere reaches it — a store to a known slot overlapping it, or
+/// one to a computed frame address (`[rsp+rax*8+8]`, a `cmov`-selected
+/// `&a`: [`may_point_into_frame`]), which could reach any slot — and no escaped frame address reaches it ([`Escaped::reaches`]: the
+/// frame-use analysis' escape set, however the address leaves — a call
+/// argument, a store to memory, a `cmov` select — whose object the slot lies
+/// in, or one with no proven offset). A Win64 register parameter's entry
+/// value spilled whole into its own home slot keeps that slot's meaning
+/// (`mov [rsp+8], rcx`) — unless the body reassigns that parameter, so the
+/// spilled value may be another.
 pub(super) fn untouched_arg_slots(
     high: &HighFunc,
     prologue: &[Stmt],
     abi: &Abi,
     sig: &Signature,
+    escaped: &Escaped,
 ) -> impl Fn(i64) -> bool + use<> {
     let ptr = i64::from(abi.ptr);
     let mut stored: Vec<(i64, i64)> = Vec::new();
-    let mut escapes = false;
+    let mut computed = false;
     // A parameter the body reassigns may hold another value when spilled.
     let mut reassigned = HashSet::new();
     for s in high.blocks.iter().flat_map(|b| &b.stmts).chain(prologue) {
@@ -145,25 +151,20 @@ pub(super) fn untouched_arg_slots(
                 .any(|q| q.index == index && matches!(q.loc, crate::signature::ParamLoc::Reg(_)))
     };
     for s in high.blocks.iter().flat_map(|b| &b.stmts).chain(prologue) {
-        match s {
-            Stmt::Store { addr, size, class, val, .. } => {
-                match frame_slot(high, *addr, *class, abi) {
-                    Some(off) if own_spill(off, *val, *size) => {}
-                    Some(off) => stored.push((off, off + i64::from(*size))),
-                    // A store whose target is not a known frame slot but is
-                    // computed from the stack pointer could reach any slot.
-                    None if stack_address(high, *addr, abi).is_some() => escapes = true,
-                    None => {}
-                }
-            }
-            Stmt::Call { args, .. } => {
-                escapes |=
-                    args.iter().any(|&a| stack_address(high, a, abi).is_some_and(|o| o >= ptr));
-            }
-            _ => {}
+        let Stmt::Store { addr, size, class, val, .. } = s else { continue };
+        match frame_slot(high, *addr, *class, abi) {
+            Some(off) if own_spill(off, *val, *size) => {}
+            Some(off) => stored.push((off, off + i64::from(*size))),
+            None if may_point_into_frame(high, abi, *addr) => computed = true,
+            None => {}
         }
     }
-    move |off: i64| !escapes && !stored.iter().any(|&(lo, hi)| lo < off + ptr && off < hi)
+    let escaped = escaped.clone();
+    move |off: i64| {
+        !computed
+            && !escaped.reaches(off, ptr)
+            && !stored.iter().any(|&(lo, hi)| lo < off + ptr && off < hi)
+    }
 }
 
 fn stmt_reads(high: &HighFunc, s: &Stmt, v: VarId) -> bool {
@@ -252,7 +253,7 @@ mod tests {
             let id = vect_ir::CfgBuilder::new(0).add_block(0, 8);
             h.entry = Some(id);
             h.blocks.push(HighBlock { id, start: 0, end: 8, succs: vec![], preds: vec![], stmts });
-            let untouched = untouched_arg_slots(&h, &[], &abi, &sig);
+            let untouched = untouched_arg_slots(&h, &[], &abi, &sig, &Escaped::default());
             assert_eq!(untouched(8), matches!(redefine, "none" | "self"), "{redefine}");
         }
     }

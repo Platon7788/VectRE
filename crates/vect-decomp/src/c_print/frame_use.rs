@@ -18,10 +18,12 @@
 //! косметика, печать записи верна всегда. Записи в память вне кадра
 //! печатаются всегда.
 use super::*;
+mod carry;
+pub(super) use carry::may_point_into_frame;
 
 /// A frame-slot store: `(slot, width, a stack address is written, its
-/// offset when proven)`.
-type Store = (i64, u16, bool, Option<i64>);
+/// offset when proven, it is the bare stack pointer)`.
+type Store = (i64, u16, bool, Option<i64>, bool);
 
 /// Слоты кадра печатаемого C и служебные записи. Считается до печати, по
 /// тем же правилам, что печать ([`emit_leaf`], [`emit_expr_inner`]).
@@ -47,11 +49,24 @@ pub(super) struct FrameUse {
     /// widening, but the value is out of this analysis' sight, so no store
     /// is elided.
     computed: BTreeSet<i64>,
+    /// An escaping value whose frame offset is not proven exactly
+    /// ([`Escaped::wild`]).
+    wild: bool,
+    /// Variables assigned once → the value ([`carry::single_defs`]): the
+    /// mask of a lifted `cmov` select, an address difference.
+    defs: HashMap<VarId, ExprId>,
+    /// The escape set of the printed C ([`Escaped`]): the objects others may
+    /// write, and whether some escape has no proven offset.
+    pub escaped: Escaped,
     /// Слоты, в которые пишутся только служебные адреса стека (не читаются,
     /// адрес не взят, ни один адрес кадра не ушёл).
     dead_address_slots: HashSet<i64>,
     /// Слоты сохранения callee-saved ([`saves::Saves`]).
     pub saves: saves::Saves,
+    /// An escaped Win64 home offset of the `va_start` shape ([`va_start`]):
+    /// the callee reads on into the caller's stack arguments, which the C
+    /// array does not hold, so the printer refuses ([`memory::declarations`]).
+    pub va_start: Option<i64>,
     /// Переменные, чистые присваивания которых C не читает ([`dead::find`]).
     pub dead: HashSet<VarId>,
     /// Все записи в слоты кадра: `(смещение, ширина)`.
@@ -60,6 +75,37 @@ pub(super) struct FrameUse {
     /// параметра: печать пишет `aN`, без слота-копии
     /// ([`FrameUse::bind_params`]).
     pub params: HashMap<i64, usize>,
+}
+
+/// The escape set of the printed C, computed once by [`FrameUse::find`]:
+/// the C arrays are widened by it ([`memory::Memory::escape_tops`]), and a
+/// parameter slot it reaches keeps no entry value
+/// ([`super::param_copies::untouched_arg_slots`],
+/// [`super::param_proof`] `holds_own_struct`) — one analysis, however the
+/// address is carried (a `cmov` select, a store to memory, a call argument).
+#[derive(Clone, Debug, Default)]
+pub(super) struct Escaped {
+    /// Escaped offset → how far its object reaches ([`escape_tops`]).
+    pub objects: BTreeMap<i64, memory::Top>,
+    /// Some escaping value has no exactly proven frame offset: a stack
+    /// variable without a proven offset, or an address moved by an unknown
+    /// amount (`&buf[i]`, a non-select `x & m`, a sum of two values). Its base
+    /// object is widened as usual, but whoever gets it may reach any slot.
+    pub wild: bool,
+}
+
+impl Escaped {
+    /// Whether a callee may write a byte of `[off, off + size)` through an
+    /// escaped address: the bytes lie in an escaped object, or some escape's
+    /// offset is not proven ([`Self::wild`]).
+    pub(super) fn reaches(&self, off: i64, size: i64) -> bool {
+        let end = off.saturating_add(size.max(1));
+        self.wild
+            || self
+                .objects
+                .iter()
+                .any(|(&e, top)| e < end && off < top.offset().max(e.saturating_add(1)))
+    }
 }
 
 /// Адрес стека с доказанным смещением от SP на входе: `(uintN_t)&слот`.
@@ -97,23 +143,33 @@ pub(crate) fn frame_address_store(high: &HighFunc, s: &Stmt, abi: &Abi) -> Optio
 /// it. Counting the saved SP as an escape would make every `__try` function
 /// one byte array from the frame bottom up to the nearest save.
 ///
-/// The value is a variable the frame proved a stack address that is the SP
-/// register's own version or a High temporary without a register (x64
-/// `v1 = rsp - 56`, the SP after `sub rsp`); an `lea` of a local lands in its
-/// destination register (`LiveOut { rax }`) or stays an expression.
+/// Only the SP register's own version qualifies (`LiveOut { sp }`, the x86
+/// `esp` of `mov [ebp-18h], esp`). A High temporary without a register is
+/// as often the address of a local (`v6 = v5 + 8` of [`crate::high`]
+/// `close_over_assigns`, an x64 `lea` copy) as the SP after `sub rsp`, and
+/// after copy propagation nothing tells the two apart: it escapes. And the
+/// exemption holds only while the slot it is stored into lies outside every
+/// escaped object ([`FrameUse::find`]): stored inside one, the callee reaches
+/// the saved pointer through that object.
 fn bare_stack_pointer(high: &HighFunc, val: ExprId, abi: &Abi) -> bool {
     let ExprKind::Var(v) = *high.expr(val) else { return false };
     high.is_stack_var(v, abi)
-        && high.vars.get(v.index()).is_some_and(|x| match x.origin {
-            VarOrigin::LiveOut { slot } => slot == abi.sp.offset,
-            VarOrigin::Scratch => true,
-            VarOrigin::Param { .. } | VarOrigin::Frame { .. } => false,
-        })
+        && high.vars.get(v.index()).is_some_and(
+            |x| matches!(x.origin, VarOrigin::LiveOut { slot } if slot == abi.sp.offset),
+        )
 }
 
 impl FrameUse {
-    pub(super) fn find(high: &HighFunc, st: &Structured, abi: &Abi, returns: &[VarId]) -> FrameUse {
-        let mut fu = FrameUse::default();
+    /// `variadic`: the PDB prototype's `...`, when there is one
+    /// ([`va_start`]).
+    pub(super) fn find(
+        high: &HighFunc,
+        st: &Structured,
+        abi: &Abi,
+        returns: &[VarId],
+        variadic: Option<bool>,
+    ) -> FrameUse {
+        let mut fu = FrameUse { defs: carry::single_defs(high), ..FrameUse::default() };
         let Some(root) = st.root else { return fu };
         // (слот, ширина, пишется адрес стека, его смещение)
         let mut stores: Vec<Store> = Vec::new();
@@ -177,29 +233,54 @@ impl FrameUse {
         };
         let elide = fu.escapes.is_empty()
             && fu.computed.is_empty()
-            && !stores.iter().any(|&(k, size, address, _)| address && live(k, size));
+            && !stores.iter().any(|&(k, size, address, ..)| address && live(k, size));
         let mut escapes = fu.escapes.clone();
-        for &(k, _, _, value) in stores.iter().filter(|s| s.2) {
+        // Bare stack pointers stored: `(slot, value)`, escaping only into an
+        // escaped object (below) — or when the C reads the slot back: the
+        // value read is then out of this analysis' sight (`p = saved; g(p)`).
+        // Restoring SP from it (`mov esp, [ebp-18h]`) prints nothing and
+        // reads no slot ([`FrameUse::stmt`]).
+        let read_back = |k: i64, size: u16| {
+            let end = k.saturating_add(i64::from(size.max(1)));
+            fu.read.iter().any(|(&o, &w)| o < end && k < o.saturating_add(i64::from(w.max(1))))
+        };
+        let mut bare = Vec::new();
+        for &(k, size, _, value, is_bare) in stores.iter().filter(|s| s.2) {
             match value {
                 _ if elide => _ = fu.dead_address_slots.insert(k),
+                Some(v) if is_bare && !read_back(k, size) => bare.push((k, v)),
                 Some(v) => _ = escapes.insert(v),
                 None => {}
             }
         }
         fu.stored = stores.iter().map(|&(k, size, ..)| (k, size)).collect();
-        for (k, size, address, _) in stores {
+        for (k, size, address, ..) in stores {
             if address && fu.dead_address_slots.contains(&k) {
                 continue;
             }
             fu.slots.entry(k).and_modify(|s| *s = (*s).max(size)).or_insert(size);
             fu.memory.access(k, size);
         }
-        let objects = escape_tops(high, abi, &escapes, &fu.saves, &fu.slots);
+        let spilled = own_spills(high, abi);
+        fu.va_start = va_start(abi, &escapes, &spilled, &fu.read, variadic);
+        // A bare stack pointer stored into an escaped object is reachable
+        // through it: it escapes too, and its own object may take in more
+        // slots — until no stored one lies inside an object.
+        let objects = loop {
+            let objects = escape_tops(high, abi, &escapes, &fu.saves, &fu.slots, &spilled);
+            let inside = |k: i64| objects.iter().any(|(&e, top)| e <= k && k < top.offset());
+            let before = escapes.len();
+            escapes.extend(bare.iter().filter(|&&(k, _)| inside(k)).map(|&(_, v)| v));
+            if escapes.len() == before {
+                break objects;
+            }
+        };
         for var in &high.vars {
             if let VarOrigin::Frame { offset } = var.origin {
                 fu.memory.snapshot(offset);
             }
         }
+        fu.escaped = Escaped { objects: objects.clone(), wild: fu.wild };
         fu.memory.escape_tops(objects);
         fu.memory.build(&fu.slots, &fu.taken);
         fu
@@ -217,16 +298,17 @@ impl FrameUse {
                     Some(k) if expr_is_sp_fp(high, *val, abi) => {
                         // `&слот` of the value: taken (printed if the store
                         // is), an escape only if the store is printed — and
-                        // never the bare stack pointer ([`bare_stack_pointer`]).
+                        // the bare stack pointer ([`bare_stack_pointer`])
+                        // only stored into an escaped object.
                         let value = stack_address(high, *val, abi);
-                        let escape = value.filter(|_| !bare_stack_pointer(high, *val, abi));
-                        stores.push((k, *size, true, escape));
+                        let bare = bare_stack_pointer(high, *val, abi);
+                        stores.push((k, *size, true, value, bare));
                         if let Some(v) = value {
                             self.take(v, abi, false);
                             return;
                         }
                     }
-                    Some(k) => stores.push((k, *size, false, None)),
+                    Some(k) => stores.push((k, *size, false, None, false)),
                     None => self.walk(high, abi, *addr, false),
                 }
                 self.walk(high, abi, *val, true);
@@ -268,7 +350,7 @@ impl FrameUse {
     /// operand of arithmetic or a dereferenced address does not.
     ///
     /// An escaping value computed from a stack address by pointer-preserving
-    /// arithmetic ([`carried_pointer`]: `&buf[i]` = `sp + 16 + i * 4`, an
+    /// arithmetic ([`carry::carried_pointer`]: `&buf[i]` = `sp + 16 + i * 4`, an
     /// over-aligned local `(sp + 63) & -64`, the low part of the address)
     /// is still that address: its stack base escapes and is widened up to
     /// its top like `&buf` itself. An `and` mask may round the address down
@@ -279,12 +361,13 @@ impl FrameUse {
     /// of the widened object.
     fn walk(&mut self, high: &HighFunc, abi: &Abi, id: ExprId, escaping: bool) {
         // (node, its value reaches others, bytes an `and` mask may round
-        // its address down)
-        let mut stack = vec![(id, escaping, 0u64)];
+        // its address down, an operation on the way moved it by an unknown
+        // amount)
+        let mut stack = vec![(id, escaping, 0u64, false)];
         let mut seen = HashSet::new();
         let mut operands = Vec::new();
-        while let Some((e, escaping, slack)) = stack.pop() {
-            if !seen.insert((e, escaping, slack)) {
+        while let Some(node @ (e, escaping, slack, moved)) = stack.pop() {
+            if !seen.insert(node) {
                 continue;
             }
             if let Some(k) = stack_address(high, e, abi) {
@@ -295,20 +378,41 @@ impl FrameUse {
                 if !escaping {
                     self.computed.insert(k);
                 }
+                self.wild |= escaping && moved;
                 continue;
             }
             match *high.expr(e) {
-                ExprKind::Const { .. } | ExprKind::Var(_) => {}
+                ExprKind::Const { .. } => {}
+                // A stack variable without a proven offset reaches others,
+                // but which slot it points at is not known.
+                ExprKind::Var(v) => self.wild |= escaping && high.is_stack_var(v, abi),
                 ExprKind::Op { code, ref args, size } => {
+                    // A lifted `cmov` select is exactly one of its arms.
+                    if escaping
+                        && let Some((x, y, m)) = carry::select_arms(high, &self.defs, code, args)
+                    {
+                        let arms = [(x, true, slack, moved), (y, true, slack, moved)];
+                        stack.extend(arms.into_iter().chain([(m, false, 0, false)]));
+                        continue;
+                    }
                     liveness::printed_operands(high, e, abi, &mut operands);
                     for o in operands.drain(..) {
                         let carried = escaping
-                            .then(|| carried_pointer(high, abi, code, args, size, o))
+                            .then(|| carry::carried_pointer(high, abi, code, args, size, o))
                             .flatten();
-                        stack.push(match carried {
-                            Some(more) => (o, true, slack.saturating_add(more)),
-                            None => (o, false, 0),
-                        });
+                        let Some(more) = carried else {
+                            stack.push((o, false, 0, false));
+                            continue;
+                        };
+                        let moved = moved || !carry::moves_exactly(high, code, args, o);
+                        // `y + ((x - y) & m)`: a select by the difference of
+                        // two addresses, either of which is the result.
+                        if let Some(pair) =
+                            carry::masked_difference(high, abi, &self.defs, (code, args), o)
+                        {
+                            stack.extend(pair.map(|a| (a, true, slack, moved)));
+                        }
+                        stack.push((o, true, slack.saturating_add(more), moved));
                     }
                 }
                 ExprKind::Load { addr, size, class } => match frame_slot(high, addr, class, abi) {
@@ -317,7 +421,7 @@ impl FrameUse {
                         self.memory.access(o, size);
                         self.slots.entry(o).and_modify(|s| *s = (*s).max(size)).or_insert(size);
                     }
-                    None => stack.push((addr, false, 0)),
+                    None => stack.push((addr, false, 0, false)),
                 },
             }
         }
@@ -357,49 +461,6 @@ impl FrameUse {
     }
 }
 
-/// Largest alignment slack of an `and` mask that still keeps an escaping
-/// address a stack address ([`carried_pointer`]): page alignment.
-const MAX_ALIGN_SLACK: u64 = 0xfff;
-
-/// Operand `o` of `code(args)` carries the result's address — the result is
-/// that address moved by an offset, a part of it or rounded — and by how
-/// many bytes the operation may move it down (an `and` mask). `None`: the
-/// result is no address of `o` (`cookie ^ rsp`, `*`, `/`, shifts,
-/// comparisons, `stack - stack`, the subtrahend of `-`, the high part of a
-/// `piece`, a mask that is no alignment).
-fn carried_pointer(
-    high: &HighFunc,
-    abi: &Abi,
-    code: OpCode,
-    args: &[ExprId],
-    size: u16,
-    o: ExprId,
-) -> Option<u64> {
-    let first = args.first() == Some(&o);
-    match code {
-        OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::IntAdd | OpCode::IntOr => {
-            Some(0)
-        }
-        // A difference of two stack addresses is an integer.
-        OpCode::IntSub => {
-            (first && !args.get(1).is_some_and(|&b| expr_is_sp_fp(high, b, abi))).then_some(0)
-        }
-        OpCode::SubPiece => {
-            (first && args.get(1).and_then(|&k| as_const(high, k)) == Some(0)).then_some(0)
-        }
-        // `piece(high, low)`: the address is the low part.
-        OpCode::Piece => (args.get(1) == Some(&o)).then_some(0),
-        OpCode::IntAnd => {
-            let mask = as_const(high, args.iter().copied().find(|&a| a != o)?)?;
-            let bits = u32::from(size).saturating_mul(8);
-            let width = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
-            let slack = !mask & width;
-            (slack <= MAX_ALIGN_SLACK).then_some(slack)
-        }
-        _ => None,
-    }
-}
-
 /// Top of the C object above each escaped offset `k`
 /// ([`memory::Top`]).
 ///
@@ -425,12 +486,21 @@ fn carried_pointer(
 /// the call for it ([`crate::c_check::FRAME_TOP`] is not printed). Bytes the
 /// callee may write above the extent (saves, the return address, a caller's
 /// frame) are bytes the C never reads.
+///
+/// A home slot holding its own register's spilled entry value (`mov
+/// [rsp+16], rdx`) is a parameter, or the start of the `...` that `va_start`
+/// hands on together with the caller's stack arguments above the home area
+/// (`spilled`, [`own_spills`]): its object is no local ending at the home
+/// area's end, so it gets no real top either. The aligned region of a
+/// realigned frame includes its end [`HighFunc::aligned_end`] itself (one
+/// past its top array, [`var_stack_offset`]).
 fn escape_tops(
     high: &HighFunc,
     abi: &Abi,
     escaped: &BTreeSet<i64>,
     saves: &saves::Saves,
     slots: &BTreeMap<i64, u16>,
+    spilled: &BTreeSet<i64>,
 ) -> BTreeMap<i64, memory::Top> {
     let ptr = i64::from(abi.ptr);
     let home = ptr..ptr + abi.shadow;
@@ -440,12 +510,12 @@ fn escape_tops(
         .map(|&k| {
             // (end of the region above `k`, it is a real top)
             let (end, real) = match k {
-                _ if high.aligned_end.is_some_and(|a| k < a) => {
-                    (high.aligned_end.unwrap_or(0), false)
+                _ if high.aligned_end.is_some_and(|a| k <= a) => {
+                    (high.aligned_end.unwrap_or(0).saturating_add(1), false)
                 }
                 ..0 => (0, known),
                 _ if k < ptr => (ptr, false),
-                _ if home.contains(&k) => (home.end, known),
+                _ if home.contains(&k) => (home.end, known && !spilled.contains(&k)),
                 _ => (i64::MAX, false),
             };
             let end = saves.nearest_above(k).map_or(end, |s| s.min(end));
@@ -458,4 +528,76 @@ fn escape_tops(
             (k, top)
         })
         .collect()
+}
+
+/// The escaped Win64 home offset `k` of a `va_start`, whose callee reads on
+/// past the home area into the caller's stack arguments — bytes no C array
+/// here holds: every home slot from `k` to the area's end holds its own
+/// register's spilled entry value ([`own_spills`]: the variadic registers),
+/// and nothing says the function is not variadic.
+///
+/// The PDB prototype says: not variadic (`Some(false)`) — the escape is a
+/// named parameter's address (`basicgetobjname(p, &pc, ...)`), whose object
+/// is the parameter, widened like any home slot ([`escape_tops`]); variadic
+/// (`Some(true)`) — the shape is `va_start`. Without a prototype a named
+/// parameter at or above `k` is read directly by the C (`[rsp+k]`,
+/// `reads`); `va_start` points past the last named parameter, and the
+/// variadic slots are read only through the `va_list`. Even `k` = 8 (the
+/// first home slot) stays refusable: `f(fmt)` passing `&fmt` to a callee
+/// that walks on past it reads the same caller's arguments.
+fn va_start(
+    abi: &Abi,
+    escapes: &BTreeSet<i64>,
+    spilled: &BTreeSet<i64>,
+    reads: &BTreeMap<i64, u16>,
+    variadic: Option<bool>,
+) -> Option<i64> {
+    let home_end = i64::from(abi.ptr) + abi.shadow;
+    let named_above = |k: i64| {
+        reads.iter().any(|(&o, &w)| k < o.saturating_add(i64::from(w.max(1))) && o < home_end)
+    };
+    escapes.iter().copied().find(|&k| {
+        variadic != Some(false)
+            && spilled.contains(&k)
+            && (k..home_end).step_by(usize::from(abi.ptr)).all(|o| spilled.contains(&o))
+            && (variadic == Some(true) || !named_above(k))
+    })
+}
+
+/// Win64 home slots holding their own register's spilled entry value (`mov
+/// [rsp+8], rcx`, the `va_start` spills `mov [rsp+16], rdx`): stores into the
+/// slot of the entry value of the integer or float register whose home it is
+/// ([`crate::signature`] `varargs` sees the same shape in SSA).
+fn own_spills(high: &HighFunc, abi: &Abi) -> BTreeSet<i64> {
+    let ptr = i64::from(abi.ptr);
+    let mut out = BTreeSet::new();
+    if abi.shadow == 0 {
+        return out;
+    }
+    for s in high.blocks.iter().flat_map(|b| &b.stmts) {
+        let Stmt::Store { addr, val, class, .. } = s else { continue };
+        let Some(k) = frame_slot(high, *addr, *class, abi) else { continue };
+        if !(ptr..ptr + abi.shadow).contains(&k) || k % ptr != 0 {
+            continue;
+        }
+        let i = (k / ptr - 1) as usize;
+        let mut e = *val;
+        for _ in 0..MAX_CHAIN {
+            e = match high.expr(e) {
+                ExprKind::Op { code: OpCode::Copy | OpCode::IntZExt, args, .. } => args[0],
+                ExprKind::Op { code: OpCode::SubPiece, args, .. }
+                    if args.get(1).and_then(|&c| as_const(high, c)) == Some(0) =>
+                {
+                    args[0]
+                }
+                _ => break,
+            };
+        }
+        let ExprKind::Var(v) = *high.expr(e) else { continue };
+        let owners = [abi.int_args.get(i), abi.float_args.get(i)];
+        if owners.iter().flatten().any(|r| high.entry_values.contains(&(v, r.offset))) {
+            out.insert(k);
+        }
+    }
+    out
 }

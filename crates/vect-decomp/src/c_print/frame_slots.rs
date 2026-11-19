@@ -123,11 +123,39 @@ pub(super) fn as_const(high: &HighFunc, id: ExprId) -> Option<u64> {
 /// стековой (`as_const` видит только `Const` за расширениями), так что
 /// обход линеен.
 pub(crate) fn stack_offset(high: &HighFunc, addr: ExprId, abi: &Abi) -> Option<i64> {
+    let (v, acc) = stack_chain(high, addr)?;
+    var_stack_offset(high, v, abi, acc)
+}
+
+/// The printed value `id` is a frame-proven stack variable moved by a
+/// constant out of its own region of a realigned frame ([`var_stack_offset`]):
+/// no slot names it, and the `&slot + c` printed instead points outside the
+/// C object — a refusal.
+pub(super) fn refuse_leaving_region(p: &mut Printer, high: &HighFunc, id: ExprId) {
+    let leaves = high.aligned_end.is_some()
+        && stack_chain(high, id).is_some_and(|(v, acc)| {
+            matches!(high.stack_rel(v), Some(Some(_)))
+                && var_stack_offset(high, v, &p.abi, acc).is_none()
+        });
+    if leaves {
+        p.diagnostics.push(Diagnostic {
+            kind: DiagnosticKind::Refusal,
+            addr: p.func_addr,
+            message: "печать C: адрес стека выходит из выровненной области кадра — \
+                      смещение между областями не известно"
+                .into(),
+        });
+    }
+}
+
+/// `addr` as `(variable, constant added)` along the chain of
+/// [`stack_offset`].
+fn stack_chain(high: &HighFunc, addr: ExprId) -> Option<(VarId, i64)> {
     let mut e = addr;
     let mut acc = 0i64;
     for _ in 0..MAX_CHAIN {
         e = match high.expr(e) {
-            ExprKind::Var(v) => return var_stack_offset(high, *v, abi, acc),
+            ExprKind::Var(v) => return Some((*v, acc)),
             ExprKind::Op {
                 code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt, args, ..
             } => *args.first()?,
@@ -159,16 +187,27 @@ pub(crate) fn stack_offset(high: &HighFunc, addr: ExprId, abi: &Abi) -> Option<i
 
 /// `v + acc` as an offset from SP at entry, when the frame proved `v` a
 /// stack address ([`stack_offset`]).
+///
+/// In a realigned frame ([`HighFunc::aligned_end`] `a`) offsets up to `a`
+/// count from the aligned SP, those above it from SP at entry, and the
+/// distance between the two is not known: `v + acc` on the other side of
+/// `a` from `v` names no slot (`None`). `a` itself is the aligned region's
+/// end, one past its top array (`f(begin, end)` stays one array).
 pub(crate) fn var_stack_offset(high: &HighFunc, v: VarId, abi: &Abi, acc: i64) -> Option<i64> {
     let base = match high.stack_rel(v) {
         Some(k) => k,
         None if high.stack.is_empty() && high.entry_values.contains(&(v, abi.sp.offset)) => Some(0),
         None => None,
     };
+    let base = base?;
     // Адрес — в ширине указателя: на x86 `ebp + 4294967280` — это
     // `ebp - 16`, не слот за 4 ГиБ.
-    let k = base?.wrapping_add(acc);
-    Some(if abi.bits == 32 { i64::from(k as i32) } else { k })
+    let wrap = |k: i64| if abi.bits == 32 { i64::from(k as i32) } else { k };
+    let k = wrap(base.wrapping_add(acc));
+    match high.aligned_end {
+        Some(a) if (wrap(base) <= a) != (k <= a) => None,
+        _ => Some(k),
+    }
 }
 
 pub(super) fn frame_slot(

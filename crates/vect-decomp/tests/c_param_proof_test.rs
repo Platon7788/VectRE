@@ -258,3 +258,48 @@ fn a_struct_parameter_in_arithmetic_is_byte_arithmetic() {
     assert!(c.text.contains("struct point * a0"), "{}", c.text);
     assert!(c.text.contains("(uint64_t)a0 + 12"), "{}", c.text);
 }
+
+/// Two parameters with inferred struct types: `T_0` (parameter 0) is
+/// declared before `T_1` — even with `T_1` first in the arena — and the
+/// text is the same on every run.
+#[test]
+fn inferred_struct_types_are_declared_in_parameter_order() {
+    let mut store = TypeStore::new();
+    let int = store.intern(Type::Int { signed: true, size: 4 });
+    let long = store.intern(Type::Int { signed: true, size: 8 });
+    store.intern(Type::Struct {
+        name: "T_1".into(),
+        size: 16,
+        fields: vec![
+            Field { name: "f0".into(), offset: 0, ty: long },
+            Field { name: "f8".into(), offset: 8, ty: int },
+        ],
+    });
+    store.intern(Type::Struct {
+        name: "T_0".into(),
+        size: 8,
+        fields: vec![
+            Field { name: "f0".into(), offset: 0, ty: int },
+            Field { name: "f4".into(), offset: 4, ty: int },
+        ],
+    });
+    let accesses = [(1, 0, 8), (1, 8, 4), (0, 0, 4), (0, 4, 4)];
+    let c = decompile(64, 2, &accesses, &store, None);
+    let t = &c.text;
+    let first = t.find("struct T_0").unwrap_or_else(|| {
+        panic!(
+            "no T_0:
+{t}"
+        )
+    });
+    let second = t.find("struct T_1").unwrap_or_else(|| {
+        panic!(
+            "no T_1:
+{t}"
+        )
+    });
+    assert!(first < second, "{t}");
+    for _ in 0..4 {
+        assert_eq!(decompile(64, 2, &accesses, &store, None).text, *t);
+    }
+}

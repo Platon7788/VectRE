@@ -281,7 +281,8 @@ fn emit_c_impl(
         p.param_alias = crate::infer::param_aliases(high);
     }
     let returns: Vec<VarId> = lowered.returns.values().copied().collect();
-    p.frame = FrameUse::find(high, st, &p.abi, &returns);
+    let variadic = types.and_then(TypeStore::function).map(|proto| proto.variadic);
+    p.frame = FrameUse::find(high, st, &p.abi, &returns, variadic);
     p.frame.bind_params(high, &p.abi, sig);
     p.frame.dead = dead::find(high, st, &p.abi, &p.frame, &lowered.prologue, &returns);
     memory::snapshots(&mut lowered.high, &p.frame.memory);

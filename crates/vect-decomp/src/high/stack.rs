@@ -35,7 +35,10 @@ pub(super) fn of_frame(
     let mut lost: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     for (i, v) in var_of.iter().enumerate() {
         let Some(v) = *v else { continue };
-        let rel = frame.rel.get(i).copied().unwrap_or(Rel::Top);
+        let rel = match frame.rel.get(i).copied().unwrap_or(Rel::Top) {
+            Rel::Known(k) if !in_own_region(frame, i, k) => Rel::Lost,
+            rel => rel,
+        };
         if rel == Rel::Lost {
             lost.insert(v.0);
         }
@@ -70,6 +73,22 @@ pub(super) fn of_frame(
             (all && keep).then_some((VarId(v), k))
         })
         .collect()
+}
+
+/// A realigned frame ([`crate::frame::Realign`]) counts values derived from
+/// the aligned SP from its lower bound `top = base - align`, the others from
+/// SP at entry; the frame proves only the aligned ones' accesses below `top`
+/// and the others' at or above `base`. A value never dereferenced may still
+/// leave its region: an aligned `lea` past the aligned locals (`k > top`), an
+/// entry-counted one below the aligned SP (`k <= top`). Its address is then
+/// in the other region, at a distance the frame does not know: a stack
+/// address whose offset is lost, never a slot of the other region. `k ==
+/// top` is the aligned region's own end (one past its top array).
+fn in_own_region(frame: &Frame, value: usize, k: i64) -> bool {
+    let Some(r) = &frame.realign else { return true };
+    let top = r.base - r.align;
+    let aligned = r.aligned.get(value).copied().unwrap_or(false);
+    aligned == (k <= top)
 }
 
 impl HighFunc {
