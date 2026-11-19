@@ -204,7 +204,7 @@ fn x86_an_address_selected_by_a_masked_difference_escapes() {
 /// other, with no downward slack — a variable mask rounding below the base
 /// is not modelled (the accepted risk of a negative index) — and, its
 /// offset no longer exact, it touches every parameter slot: the parameter
-/// read after the call is no alias.
+/// read after the call is its slot, not the parameter.
 #[test]
 fn x86_an_address_under_a_variable_mask_escapes_from_its_base_only() {
     let c = c_of(32, |a| {
@@ -224,7 +224,10 @@ fn x86_an_address_under_a_variable_mask_escapes_from_its_base_only() {
     // The base, `esp + 8` = SP at entry − 20, reaches the return address;
     // `esp + 4` (−24) below it stays a separate slot.
     assert!(t.contains("uint8_t __vect_frame_s_m20[20]; /* frame top: 0 */"), "{t}");
-    assert!(!t.contains("+ a0;") && !t.contains("a0 +"), "{t}");
+    // The stack parameter (`a1`; `a0` is `ecx`, the mask) is read after the
+    // call through its own slot, not bound to the parameter's name.
+    assert!(t.contains("uint32_t s4 = a1;"), "{t}");
+    assert!(t.contains("(v53 + s4)"), "{t}");
     honest(&c);
 }
 
@@ -249,5 +252,95 @@ fn x86_a_branch_selected_parameter_address_is_honest() {
         a.ret()
     });
     assert!(!c.text.contains("return a1;"), "{}", c.text);
+    honest(&c);
+}
+
+/// `masked difference` select of `a` (`esp`) and `b` (`esp + 48`) by `op`
+/// (`sub; neg; sbb; and; add` or `xor; neg; sbb; and; xor`), `g(p)`, then
+/// `a`'s neighbour and the stack parameter `a0` read after the call.
+fn difference_select(xor: bool) -> Decompiled {
+    c_of(32, |a| {
+        a.sub(esp, 64)?;
+        a.mov(dword_ptr(esp + 4), 5)?;
+        a.lea(edx, dword_ptr(esp))?;
+        a.lea(eax, dword_ptr(esp + 48))?;
+        if xor {
+            a.xor(edx, eax)?
+        } else {
+            a.sub(edx, eax)?
+        }
+        a.neg(ecx)?;
+        a.sbb(ecx, ecx)?;
+        a.and(ecx, edx)?;
+        if xor {
+            a.xor(ecx, eax)?
+        } else {
+            a.add(ecx, eax)?
+        }
+        a.push(ecx)?;
+        a.call(0x40_2000)?;
+        a.add(esp, 4)?;
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.add(eax, dword_ptr(esp + 68))?;
+        a.add(esp, 64)?;
+        a.ret()
+    })
+}
+
+/// `y ^ ((x ^ y) & m)` (`xor; and; xor`) is the same select as `y + ((x -
+/// y) & m)`: either address is the result. The outer `^` alone carries no
+/// address (`cookie ^ rsp`), so the select is recognized at it — `a`'s
+/// neighbour read after the call is a byte of `a`'s array.
+#[test]
+fn x86_an_address_selected_by_a_masked_xor_difference_escapes() {
+    let c = difference_select(true);
+    let t = &c.text;
+    assert!(t.contains("uint8_t __vect_frame_s_m72[72]; /* frame top: 0 */"), "{t}");
+    assert!(t.contains("__vect_frame_load4(__vect_frame_s_m72, 12)"), "{t}");
+    honest(&c);
+}
+
+/// The mask of both difference selects is a predicate (`neg; sbb r, r`: `0
+/// - (c != 0)`): the result is exactly `a` or `b`, no escape is wild, and
+/// the stack parameter above the return address — outside both objects —
+/// keeps its entry value: the read after the call is `a1`.
+#[test]
+fn x86_a_difference_select_by_a_predicate_mask_is_exact() {
+    for xor in [false, true] {
+        let c = difference_select(xor);
+        assert!(
+            c.text.contains("+ a1)"),
+            "xor {xor}
+{}",
+            c.text
+        );
+        honest(&c);
+    }
+}
+
+/// `g(c ? &local : q)` by `cmove`, then `return b` with `b` a stack
+/// parameter kept in `esi` from the entry. The select is exactly one of its
+/// arms: `&local`'s object ends at the return address, so `b`'s slot keeps
+/// its entry value and the copy in `esi` is `a1`. Without the select
+/// recognized the escape would be wild and `b` no alias.
+#[test]
+fn x86_a_cmov_select_leaves_an_unrelated_parameter_the_parameter() {
+    let c = c_of(32, |a| {
+        a.push(esi)?;
+        a.mov(esi, dword_ptr(esp + 12))?;
+        a.sub(esp, 8)?;
+        a.lea(eax, dword_ptr(esp))?;
+        a.mov(edx, dword_ptr(esp + 24))?;
+        a.test(esi, esi)?;
+        a.cmove(eax, edx)?;
+        a.push(eax)?;
+        a.call(0x40_2000)?;
+        a.add(esp, 4)?;
+        a.mov(eax, esi)?;
+        a.add(esp, 8)?;
+        a.pop(esi)?;
+        a.ret()
+    });
+    assert!(c.text.contains("return a1;"), "{}", c.text);
     honest(&c);
 }

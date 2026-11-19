@@ -357,10 +357,12 @@ fn x64_a_local_address_stored_and_reloaded_for_a_call_escapes() {
 }
 
 /// `/Od` spills of all four register parameters; `addr` goes to the call in
-/// `rdx`, the home slots `reads` are read after it.
+/// `rdx`, the home slots `before` are passed in `r8`, `r9` with it and the
+/// home slots `reads` are read after it.
 fn od_four_spills(
     proto: Option<&(TypeStore, Prototype)>,
     addr: i32,
+    before: &'static [i32],
     reads: &'static [i32],
 ) -> Decompiled {
     printed_with(64, proto, move |a| {
@@ -369,6 +371,9 @@ fn od_four_spills(
         a.mov(qword_ptr(rsp + 16), rdx)?;
         a.mov(qword_ptr(rsp + 8), rcx)?;
         a.sub(rsp, 40)?;
+        for (&k, r) in before.iter().zip([r8, r9]) {
+            a.mov(r, qword_ptr(rsp + 40 + k))?;
+        }
         a.mov(rcx, qword_ptr(rsp + 48))?;
         a.lea(rdx, qword_ptr(rsp + 40 + addr))?;
         a.call(0x1_4000_2000)?;
@@ -383,13 +388,14 @@ fn od_four_spills(
 
 /// `getobjname(p, lastpc, reg, name)` at `/Od` (lua-x64-Od `ldebug.c`):
 /// every register parameter spilled, `basicgetobjname(p, &lastpc, ...)`,
-/// then `lastpc`, `reg` and `name` read from their home slots. Not
-/// variadic: the escape is the named parameter's address, its object widened
-/// up to the highest home byte read; no refusal, and the reads after the call
-/// are bytes of the array the callee got.
+/// `reg` and `name` passed on with it (read before the call), then
+/// `lastpc`, `reg` and `name` read from their home slots. Not variadic: the
+/// named parameters above the escaped one are read before the escape, its
+/// object is widened up to the highest home byte read; no refusal, and the
+/// reads after the call are bytes of the array the callee got.
 #[test]
 fn x64_od_the_address_of_a_named_parameter_read_later_is_not_va_start() {
-    let c = od_four_spills(None, 16, &[16, 24, 32]);
+    let c = od_four_spills(None, 16, &[24, 32], &[16, 24, 32]);
     let t = &c.text;
     assert!(!va_start_refused(&c), "{:?}\n{t}", c.diagnostics);
     // The home slots touch: one array from `p`'s slot, `lastpc` at 8.
@@ -404,7 +410,7 @@ fn x64_od_the_address_of_a_named_parameter_read_later_is_not_va_start() {
 /// `fmt` (below it) are read directly. The variadic shape is refused.
 #[test]
 fn x64_od_va_start_after_two_named_parameters_is_refused() {
-    let c = od_four_spills(None, 24, &[8, 16]);
+    let c = od_four_spills(None, 24, &[], &[8, 16]);
     assert!(va_start_refused(&c), "{:?}\n{}", c.diagnostics, c.text);
     assert!(
         c.diagnostics.iter().any(|d| d.message.contains("(смещение 24)")),
@@ -420,7 +426,7 @@ fn x64_od_va_start_after_two_named_parameters_is_refused() {
 #[test]
 fn x64_a_pdb_prototype_without_ellipsis_is_not_va_start() {
     let proto = prototype(4, false);
-    let c = od_four_spills(Some(&proto), 24, &[8, 16]);
+    let c = od_four_spills(Some(&proto), 24, &[], &[8, 16]);
     let t = &c.text;
     assert!(!va_start_refused(&c), "{:?}\n{t}", c.diagnostics);
     assert!(!t.contains("/* frame top: "), "{t}");
@@ -437,7 +443,7 @@ fn x64_a_pdb_prototype_without_ellipsis_is_not_va_start() {
 #[test]
 fn x64_a_pdb_variadic_prototype_refuses_va_start() {
     let proto = prototype(2, true);
-    let c = od_four_spills(Some(&proto), 24, &[8, 16, 32]);
+    let c = od_four_spills(Some(&proto), 24, &[], &[8, 16, 32]);
     assert!(va_start_refused(&c), "{:?}\n{}", c.diagnostics, c.text);
 }
 

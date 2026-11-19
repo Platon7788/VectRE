@@ -325,3 +325,65 @@ fn a_store_through_a_selected_home_address_forgets_the_struct() {
         next_link(a)
     });
 }
+
+/// x86 `int f(struct node *p)` (PDB) with `p` on the stack at `[esp+4]`:
+/// `p->v` read, then `g(arg)` and `p->v` read again from the reloaded slot.
+/// `arg` is `p` itself (`escape` false) or the slot's address `&p` — then
+/// `g` may rewrite the slot: the parameter keeps no struct type.
+fn x86_stack_struct(escape: bool) -> Decompiled {
+    let ssa = build(32, |a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.mov(ecx, dword_ptr(eax + 4))?;
+        if escape {
+            a.lea(edx, dword_ptr(esp + 4))?;
+            a.push(edx)?;
+        } else {
+            a.push(eax)?;
+        }
+        a.call(0x40_2000)?;
+        a.add(esp, 4)?;
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.mov(eax, dword_ptr(eax + 4))?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let mut sig = Signature::bottom(&abi);
+    sig.params.push(Param {
+        index: 0,
+        loc: ParamLoc::Stack { offset: 4 },
+        kind: ValueKind::Int,
+        size: 4,
+        confidence: Confidence::Confirmed,
+    });
+    sig.ret = Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Confirmed });
+    sig.confidence = Confidence::Confirmed;
+    let high = build_high(&ssa, &frame, &abi, &sig, &[], budget()).value;
+    let st = build_structure(&high, Some(&ssa), None, budget());
+    let mut s = TypeStore::new();
+    let int = s.intern(Type::Int { signed: true, size: 4 });
+    let node_id = TypeId(s.len() as u32 + 1);
+    let next = s.intern(Type::Ptr { pointee: node_id, size: 4 });
+    let node = s.intern(Type::Struct {
+        name: "node".into(),
+        size: 8,
+        fields: vec![
+            Field { name: "next".into(), offset: 0, ty: next },
+            Field { name: "v".into(), offset: 4, ty: int },
+        ],
+    });
+    assert_eq!(node, node_id, "node id prediction");
+    let node_ptr = s.intern(Type::Ptr { pointee: node, size: 4 });
+    let proto = Prototype { params: vec![node_ptr], ret: Some(int), ..Prototype::default() };
+    let types = types_for_func(&high, &s, Some(&proto));
+    emit_c(&high, &st.value, &sig, ssa.entry_addr, 32, Some(&types))
+}
+
+#[test]
+fn x86_a_stack_parameter_slot_reached_by_an_escape_keeps_no_struct_type() {
+    let c = x86_stack_struct(false);
+    assert!(c.text.contains("struct node * a0"), "{}", c.text);
+    let c = x86_stack_struct(true);
+    assert!(!c.text.contains("struct node * a0"), "{}", c.text);
+    assert!(!c.text.contains("->v"), "{}", c.text);
+}

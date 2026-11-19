@@ -18,10 +18,10 @@ pub(super) const MAX_ALIGN_SLACK: u64 = 0xfff;
 /// C variable the callee may overwrite (wrong C), one assumed costs only a
 /// wider array.
 ///
-/// A lifted `cmov` select `(x & m) | (y & ~m)` is recognized before this
-/// ([`select_arms`]). A non-constant `and` reaching here is a select of
-/// another shape (`neg; sbb; and`: `c ? &a : 0`) or a mask computed at run
-/// time: it carries with no slack — a variable mask rounding an address
+/// A select — a lifted `cmov` `(x & m) | (y & ~m)`, `y + ((x - y) & m)`,
+/// `y ^ ((x ^ y) & m)` — is recognized before this ([`select`]).
+/// A non-constant `and` reaching here is a select of another shape (`neg;
+/// sbb; and`: `c ? &a : 0`) or a mask computed at run time: it carries with no slack — a variable mask rounding an address
 /// down below its base is not modelled (an accepted risk, like a negative
 /// index) — and the escape is [`Escaped::wild`] ([`moves_exactly`]).
 pub(super) fn carried_pointer(
@@ -91,26 +91,34 @@ pub(super) fn moves_exactly(high: &HighFunc, code: OpCode, args: &[ExprId], o: E
     }
 }
 
-/// `(x - y) & m` with `x`, `y` stack values and a non-constant mask `m`:
-/// the select `y + ((x - y) & m)` (`sbb eax, eax; and eax, ecx; add eax,
-/// edx`) gives exactly `x` or `y`, so both escape although their
-/// difference alone is an integer ([`carried_pointer`]). The difference may
-/// sit in a variable assigned once ([`single_defs`]).
+/// `(x - y) & m` with `x`, `y` stack values and a non-constant mask `m`,
+/// reached as an `and` whose result escapes outside a [`select`] — kept in
+/// a variable assigned once and added later, or added to another value
+/// (`z + ((x - y) & m)`): it is `0` or the difference, so either address
+/// may be in whatever it is added to, although the difference alone is an
+/// integer ([`carried_pointer`]). The pair, and whether `m` is a predicate
+/// mask ([`predicate_mask`]: the and moves neither address by an unknown
+/// amount; the sum it goes into decides the rest). The difference may sit
+/// in a variable assigned once ([`single_defs`]).
 pub(super) fn masked_difference(
     high: &HighFunc,
     abi: &Abi,
     defs: &HashMap<VarId, ExprId>,
     (code, args): (OpCode, &[ExprId]),
     o: ExprId,
-) -> Option<[ExprId; 2]> {
-    if code != OpCode::IntAnd || args.iter().any(|&a| a != o && as_const(high, a).is_some()) {
+) -> Option<([ExprId; 2], bool)> {
+    if code != OpCode::IntAnd || args.len() != 2 {
+        return None;
+    }
+    let m = args.iter().copied().find(|&a| a != o)?;
+    if as_const(high, m).is_some() {
         return None;
     }
     match high.expr(through_var(high, defs, o)) {
         ExprKind::Op { code: OpCode::IntSub | OpCode::IntXor, args: d, .. }
             if d.len() == 2 && d.iter().all(|&a| expr_is_sp_fp(high, a, abi)) =>
         {
-            Some([d[0], d[1]])
+            Some(([d[0], d[1]], predicate_mask(high, defs, m)))
         }
         _ => None,
     }
@@ -120,7 +128,7 @@ pub(super) fn masked_difference(
 /// (`vect_lift` x86 `select`), `m` a predicate mask (`0` or `-1`,
 /// [`predicate_mask`]): `(x, y, m)`. The result is exactly `x` or `y`, so
 /// each carries the address with no slack and its offset stays exact.
-pub(super) fn select_arms(
+fn select_arms(
     high: &HighFunc,
     defs: &HashMap<VarId, ExprId>,
     code: OpCode,
@@ -157,14 +165,94 @@ pub(super) fn select_arms(
     None
 }
 
+/// A select recognized at its outer node ([`select`]): the result is one
+/// of `arms`, chosen by `mask`.
+pub(super) struct Select {
+    pub arms: [ExprId; 2],
+    pub mask: ExprId,
+    /// `mask` is a predicate mask (`0` or `-1`, [`predicate_mask`]): the
+    /// result is exactly one arm, its offset unchanged. Otherwise the bits of
+    /// the arms are mixed by a mask computed at run time: either arm's base
+    /// escapes, by an unknown amount ([`Escaped::wild`]).
+    pub exact: bool,
+}
+
+/// A select at the node `code(args)` whose value escapes:
+/// - the lifted `cmov` `(x & m) | (y & ~m)` ([`select_arms`]), always exact;
+/// - a select by the difference of the arms, `y + ((x - y) & m)` (`neg;
+///   sbb; and; add`) or `y ^ ((x ^ y) & m)` (`xor; and; xor`), the
+///   difference and the mask in any operand order, the difference possibly
+///   in a variable assigned once ([`single_defs`]). The outer `^` alone
+///   carries no address (`cookie ^ rsp`, [`carried_pointer`]), so the xor
+///   select is only seen here, before the operands are split.
+pub(super) fn select(
+    high: &HighFunc,
+    defs: &HashMap<VarId, ExprId>,
+    code: OpCode,
+    args: &[ExprId],
+) -> Option<Select> {
+    if let Some((x, y, m)) = select_arms(high, defs, code, args) {
+        return Some(Select { arms: [x, y], mask: m, exact: true });
+    }
+    let diff = match code {
+        OpCode::IntAdd => OpCode::IntSub,
+        OpCode::IntXor => OpCode::IntXor,
+        _ => return None,
+    };
+    if args.len() != 2 {
+        return None;
+    }
+    let same = |a: ExprId, b: ExprId| {
+        peel_copies(high, a) == peel_copies(high, b)
+            || through_var(high, defs, a) == through_var(high, defs, b)
+    };
+    for (y, and) in [(args[0], args[1]), (args[1], args[0])] {
+        let ExprKind::Op { code: OpCode::IntAnd, args: a, .. } =
+            high.expr(through_var(high, defs, and))
+        else {
+            continue;
+        };
+        if a.len() != 2 {
+            continue;
+        }
+        for (d, m) in [(a[0], a[1]), (a[1], a[0])] {
+            if as_const(high, m).is_some() {
+                continue;
+            }
+            let ExprKind::Op { code: c, args: d, .. } = high.expr(through_var(high, defs, d))
+            else {
+                continue;
+            };
+            if *c != diff || d.len() != 2 {
+                continue;
+            }
+            // `x - y`: the subtrahend is the outer `y`; `x ^ y` either way.
+            let x = if same(d[1], y) {
+                d[0]
+            } else if diff == OpCode::IntXor && same(d[0], y) {
+                d[1]
+            } else {
+                continue;
+            };
+            return Some(Select { arms: [x, y], mask: m, exact: predicate_mask(high, defs, m) });
+        }
+    }
+    None
+}
+
 /// A store address that may point into the frame though it names no slot:
 /// a stack address or a stack variable reached through operations that carry
-/// an address ([`carried_pointer`], a masked difference) — `[rsp+rax*8+8]`,
-/// a `cmov` select of `&a` and a foreign pointer. Such a store may write any
-/// slot (the stores' own checks of [`super::super::param_copies`] and
-/// [`super::super::param_proof`]).
-pub(in crate::c_print) fn may_point_into_frame(high: &HighFunc, abi: &Abi, addr: ExprId) -> bool {
-    let no_defs = HashMap::new();
+/// an address ([`carried_pointer`], a select by [`select`], a masked
+/// difference) — `[rsp+rax*8+8]`, a `cmov` select of `&a` and a foreign
+/// pointer, `y ^ ((&a ^ y) & m)`. Such a store may write any slot (the
+/// stores' own checks of [`super::super::param_copies`] and
+/// [`super::super::param_proof`]). `defs`: [`single_defs`] of the same High.
+pub(in crate::c_print) fn may_point_into_frame(
+    high: &HighFunc,
+    abi: &Abi,
+    defs: &HashMap<VarId, ExprId>,
+    addr: ExprId,
+) -> bool {
     let mut stack = vec![addr];
     let mut seen = HashSet::new();
     while let Some(e) = stack.pop() {
@@ -177,12 +265,19 @@ pub(in crate::c_print) fn may_point_into_frame(high: &HighFunc, abi: &Abi, addr:
         match *high.expr(e) {
             ExprKind::Var(v) if high.is_stack_var(v, abi) => return true,
             ExprKind::Op { code, ref args, size } => {
+                if let Some(sel) = select(high, defs, code, args) {
+                    stack.extend(sel.arms);
+                    if !sel.exact {
+                        stack.push(sel.mask);
+                    }
+                    continue;
+                }
                 for &o in args {
                     if carried_pointer(high, abi, code, args, size, o).is_some() {
                         stack.push(o);
                     }
-                    let pair = masked_difference(high, abi, &no_defs, (code, args), o);
-                    stack.extend(pair.into_iter().flatten());
+                    let pair = masked_difference(high, abi, defs, (code, args), o);
+                    stack.extend(pair.into_iter().flat_map(|(p, _)| p));
                 }
             }
             _ => {}
@@ -208,12 +303,18 @@ fn predicate_mask(high: &HighFunc, defs: &HashMap<VarId, ExprId>, m: ExprId) -> 
     mask_expr(high, through_var(high, defs, m))
 }
 
-/// `-(zext(p))`, `p` a predicate (a comparison, a flag, a boolean op).
+/// `-(zext(p))` or `0 - zext(p)` (`neg; sbb r, r`: `(r - r) - zext(cf)`),
+/// `p` a predicate (a comparison, a flag, a boolean op).
 fn mask_expr(high: &HighFunc, m: ExprId) -> bool {
-    let ExprKind::Op { code: OpCode::IntNegate, args, .. } = high.expr(peel_copies(high, m)) else {
-        return false;
+    let z = match high.expr(peel_copies(high, m)) {
+        ExprKind::Op { code: OpCode::IntNegate, args, .. } if args.len() == 1 => args[0],
+        ExprKind::Op { code: OpCode::IntSub, args, .. }
+            if args.len() == 2 && zero(high, args[0]) =>
+        {
+            args[1]
+        }
+        _ => return false,
     };
-    let Some(&z) = args.first() else { return false };
     let ExprKind::Op { code: OpCode::IntZExt, args, .. } = high.expr(peel_copies(high, z)) else {
         return false;
     };
@@ -223,12 +324,31 @@ fn mask_expr(high: &HighFunc, m: ExprId) -> bool {
     })
 }
 
+/// `0`, or `r - r` / `r ^ r` (the `sbb r, r` / `xor r, r` idiom).
+fn zero(high: &HighFunc, e: ExprId) -> bool {
+    match high.expr(peel_copies(high, e)) {
+        ExprKind::Op { code: OpCode::IntSub | OpCode::IntXor, args, .. } if args.len() == 2 => {
+            peel_copies(high, args[0]) == peel_copies(high, args[1])
+        }
+        _ => as_const(high, e) == Some(0),
+    }
+}
+
 /// Variables assigned exactly once (and by no call) → the value: High keeps
 /// the mask of a `cmov` in a variable read by both arms, and the difference
-/// of a masked-difference select in another.
-pub(super) fn single_defs(high: &HighFunc) -> HashMap<VarId, ExprId> {
+/// of a masked-difference select in another. The prologue's copies
+/// ([`crate::out_of_ssa::OutOfSsa::prologue`]) are definitions too, and a
+/// variable with an implicit definition — a parameter, an entry value
+/// ([`HighFunc::entry_values`]), a value the machine sets at a call
+/// ([`HighFunc::call_values`]) — has another value besides any assignment.
+pub(in crate::c_print) fn single_defs(
+    high: &HighFunc,
+    prologue: &[Stmt],
+) -> HashMap<VarId, ExprId> {
+    let implicit: HashSet<VarId> =
+        high.entry_values.iter().chain(&high.call_values).map(|&(v, _)| v).collect();
     let mut defs: HashMap<VarId, Option<ExprId>> = HashMap::new();
-    for s in high.blocks.iter().flat_map(|b| &b.stmts) {
+    for s in high.blocks.iter().flat_map(|b| &b.stmts).chain(prologue) {
         let (dst, src) = match s {
             Stmt::Assign { dst, src, .. } => (*dst, Some(*src)),
             Stmt::Call { ret: Some(dst), .. } => (*dst, None),
@@ -236,7 +356,13 @@ pub(super) fn single_defs(high: &HighFunc) -> HashMap<VarId, ExprId> {
         };
         defs.entry(dst).and_modify(|d| *d = None).or_insert(src);
     }
-    defs.into_iter().filter_map(|(v, d)| Some((v, d?))).collect()
+    let param = |v: VarId| {
+        high.vars.get(v.index()).is_some_and(|x| matches!(x.origin, VarOrigin::Param { .. }))
+    };
+    defs.into_iter()
+        .filter(|&(v, _)| !implicit.contains(&v) && !param(v))
+        .filter_map(|(v, d)| Some((v, d?)))
+        .collect()
 }
 
 /// `e`, or the single definition of the variable `e` is ([`single_defs`]).

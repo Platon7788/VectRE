@@ -19,7 +19,9 @@
 //! печатаются всегда.
 use super::*;
 mod carry;
-pub(super) use carry::may_point_into_frame;
+mod va;
+pub(super) use carry::{may_point_into_frame, single_defs};
+pub(super) use va::Declared;
 
 /// A frame-slot store: `(slot, width, a stack address is written, its
 /// offset when proven, it is the bare stack pointer)`.
@@ -63,9 +65,10 @@ pub(super) struct FrameUse {
     dead_address_slots: HashSet<i64>,
     /// Слоты сохранения callee-saved ([`saves::Saves`]).
     pub saves: saves::Saves,
-    /// An escaped Win64 home offset of the `va_start` shape ([`va_start`]):
-    /// the callee reads on into the caller's stack arguments, which the C
-    /// array does not hold, so the printer refuses ([`memory::declarations`]).
+    /// An escaped incoming-argument offset of the `va_start` shape
+    /// ([`va::va_start`]): the callee reads on into the caller's stack
+    /// arguments, which the C does not hold, so the printer refuses
+    /// ([`memory::declarations`]).
     pub va_start: Option<i64>,
     /// Переменные, чистые присваивания которых C не читает ([`dead::find`]).
     pub dead: HashSet<VarId>,
@@ -81,16 +84,32 @@ pub(super) struct FrameUse {
 /// the C arrays are widened by it ([`memory::Memory::escape_tops`]), and a
 /// parameter slot it reaches keeps no entry value
 /// ([`super::param_copies::untouched_arg_slots`],
-/// [`super::param_proof`] `holds_own_struct`) — one analysis, however the
-/// address is carried (a `cmov` select, a store to memory, a call argument).
+/// [`super::param_proof`] `holds_own_struct`, [`FrameUse::bind_params`]) —
+/// one analysis, however the address is carried (a select, a store to
+/// memory, a call argument).
 #[derive(Clone, Debug, Default)]
 pub(super) struct Escaped {
     /// Escaped offset → how far its object reaches ([`escape_tops`]).
     pub objects: BTreeMap<i64, memory::Top>,
     /// Some escaping value has no exactly proven frame offset: a stack
     /// variable without a proven offset, or an address moved by an unknown
-    /// amount (`&buf[i]`, a non-select `x & m`, a sum of two values). Its base
-    /// object is widened as usual, but whoever gets it may reach any slot.
+    /// amount (`&buf[i]`, a non-select `x & m`, a sum of two values, a select
+    /// by a mask that is no predicate).
+    ///
+    /// One rule: whoever gets it may reach any slot, so no slot keeps its
+    /// entry value past it — every consumer that names a slot's value by a
+    /// parameter asks [`Self::reaches`]: [`FrameUse::bind_params`],
+    /// [`super::param_copies::untouched_arg_slots`], [`super::param_proof`]
+    /// `holds_own_struct`. The C layout follows C's object rules instead:
+    /// its base object is widened as usual ([`escape_tops`]) and no other
+    /// slot joins an array for it — `&buf[i]` stays inside `buf`, and a
+    /// callee stepping out of the base object is the accepted risk of a
+    /// negative index ([`FrameUse::walk`]). For the same reason a wild escape
+    /// does not feed the bare-stack-pointer fixpoint of [`FrameUse::find`]: a
+    /// saved SP outside every escaped object is reached only by stepping out
+    /// of one. A stack variable without a proven offset has no slot name at
+    /// all: the printer names its value as lost (an undefined read,
+    /// [`super::defined`]), not as a slot.
     pub wild: bool,
 }
 
@@ -160,16 +179,19 @@ fn bare_stack_pointer(high: &HighFunc, val: ExprId, abi: &Abi) -> bool {
 }
 
 impl FrameUse {
-    /// `variadic`: the PDB prototype's `...`, when there is one
-    /// ([`va_start`]).
+    /// `prologue`: the copies run once at entry
+    /// ([`crate::out_of_ssa::OutOfSsa::prologue`]); `sig` and `declared`
+    /// (the PDB prototype) tell the named parameters ([`va::va_start`]).
     pub(super) fn find(
         high: &HighFunc,
         st: &Structured,
         abi: &Abi,
         returns: &[VarId],
-        variadic: Option<bool>,
+        prologue: &[Stmt],
+        sig: &Signature,
+        declared: Declared,
     ) -> FrameUse {
-        let mut fu = FrameUse { defs: carry::single_defs(high), ..FrameUse::default() };
+        let mut fu = FrameUse { defs: single_defs(high, prologue), ..FrameUse::default() };
         let Some(root) = st.root else { return fu };
         // (слот, ширина, пишется адрес стека, его смещение)
         let mut stores: Vec<Store> = Vec::new();
@@ -261,8 +283,8 @@ impl FrameUse {
             fu.slots.entry(k).and_modify(|s| *s = (*s).max(size)).or_insert(size);
             fu.memory.access(k, size);
         }
-        let spilled = own_spills(high, abi);
-        fu.va_start = va_start(abi, &escapes, &spilled, &fu.read, variadic);
+        let spilled = va::own_spills(high, abi);
+        fu.va_start = va::va_start(high, abi, &escapes, &spilled, sig, prologue, declared);
         // A bare stack pointer stored into an escaped object is reachable
         // through it: it escapes too, and its own object may take in more
         // slots — until no stored one lies inside an object.
@@ -387,12 +409,14 @@ impl FrameUse {
                 // but which slot it points at is not known.
                 ExprKind::Var(v) => self.wild |= escaping && high.is_stack_var(v, abi),
                 ExprKind::Op { code, ref args, size } => {
-                    // A lifted `cmov` select is exactly one of its arms.
-                    if escaping
-                        && let Some((x, y, m)) = carry::select_arms(high, &self.defs, code, args)
-                    {
-                        let arms = [(x, true, slack, moved), (y, true, slack, moved)];
-                        stack.extend(arms.into_iter().chain([(m, false, 0, false)]));
+                    // A select (a lifted `cmov`, `y + ((x - y) & m)`, `y ^
+                    // ((x ^ y) & m)`) is one of its arms: exactly, by a
+                    // predicate mask; otherwise moved by an unknown amount,
+                    // and the mask's bits are in the result too.
+                    if escaping && let Some(sel) = carry::select(high, &self.defs, code, args) {
+                        let moved = moved || !sel.exact;
+                        stack.extend(sel.arms.map(|a| (a, true, slack, moved)));
+                        stack.push((sel.mask, !sel.exact, 0, moved));
                         continue;
                     }
                     liveness::printed_operands(high, e, abi, &mut operands);
@@ -404,14 +428,17 @@ impl FrameUse {
                             stack.push((o, false, 0, false));
                             continue;
                         };
-                        let moved = moved || !carry::moves_exactly(high, code, args, o);
-                        // `y + ((x - y) & m)`: a select by the difference of
-                        // two addresses, either of which is the result.
-                        if let Some(pair) =
+                        // `(x - y) & m` not under a `select` (kept in a
+                        // variable, or `z + ...`): `0` or the difference, so
+                        // either address may be in the result — exactly, by
+                        // a predicate mask, as far as this node goes.
+                        if let Some((pair, exact)) =
                             carry::masked_difference(high, abi, &self.defs, (code, args), o)
                         {
+                            let moved = moved || !exact;
                             stack.extend(pair.map(|a| (a, true, slack, moved)));
                         }
+                        let moved = moved || !carry::moves_exactly(high, code, args, o);
                         stack.push((o, true, slack.saturating_add(more), moved));
                     }
                 }
@@ -490,7 +517,7 @@ impl FrameUse {
 /// A home slot holding its own register's spilled entry value (`mov
 /// [rsp+16], rdx`) is a parameter, or the start of the `...` that `va_start`
 /// hands on together with the caller's stack arguments above the home area
-/// (`spilled`, [`own_spills`]): its object is no local ending at the home
+/// (`spilled`, [`va::own_spills`]): its object is no local ending at the home
 /// area's end, so it gets no real top either. The aligned region of a
 /// realigned frame includes its end [`HighFunc::aligned_end`] itself (one
 /// past its top array, [`var_stack_offset`]).
@@ -530,74 +557,5 @@ fn escape_tops(
         .collect()
 }
 
-/// The escaped Win64 home offset `k` of a `va_start`, whose callee reads on
-/// past the home area into the caller's stack arguments — bytes no C array
-/// here holds: every home slot from `k` to the area's end holds its own
-/// register's spilled entry value ([`own_spills`]: the variadic registers),
-/// and nothing says the function is not variadic.
-///
-/// The PDB prototype says: not variadic (`Some(false)`) — the escape is a
-/// named parameter's address (`basicgetobjname(p, &pc, ...)`), whose object
-/// is the parameter, widened like any home slot ([`escape_tops`]); variadic
-/// (`Some(true)`) — the shape is `va_start`. Without a prototype a named
-/// parameter at or above `k` is read directly by the C (`[rsp+k]`,
-/// `reads`); `va_start` points past the last named parameter, and the
-/// variadic slots are read only through the `va_list`. Even `k` = 8 (the
-/// first home slot) stays refusable: `f(fmt)` passing `&fmt` to a callee
-/// that walks on past it reads the same caller's arguments.
-fn va_start(
-    abi: &Abi,
-    escapes: &BTreeSet<i64>,
-    spilled: &BTreeSet<i64>,
-    reads: &BTreeMap<i64, u16>,
-    variadic: Option<bool>,
-) -> Option<i64> {
-    let home_end = i64::from(abi.ptr) + abi.shadow;
-    let named_above = |k: i64| {
-        reads.iter().any(|(&o, &w)| k < o.saturating_add(i64::from(w.max(1))) && o < home_end)
-    };
-    escapes.iter().copied().find(|&k| {
-        variadic != Some(false)
-            && spilled.contains(&k)
-            && (k..home_end).step_by(usize::from(abi.ptr)).all(|o| spilled.contains(&o))
-            && (variadic == Some(true) || !named_above(k))
-    })
-}
-
-/// Win64 home slots holding their own register's spilled entry value (`mov
-/// [rsp+8], rcx`, the `va_start` spills `mov [rsp+16], rdx`): stores into the
-/// slot of the entry value of the integer or float register whose home it is
-/// ([`crate::signature`] `varargs` sees the same shape in SSA).
-fn own_spills(high: &HighFunc, abi: &Abi) -> BTreeSet<i64> {
-    let ptr = i64::from(abi.ptr);
-    let mut out = BTreeSet::new();
-    if abi.shadow == 0 {
-        return out;
-    }
-    for s in high.blocks.iter().flat_map(|b| &b.stmts) {
-        let Stmt::Store { addr, val, class, .. } = s else { continue };
-        let Some(k) = frame_slot(high, *addr, *class, abi) else { continue };
-        if !(ptr..ptr + abi.shadow).contains(&k) || k % ptr != 0 {
-            continue;
-        }
-        let i = (k / ptr - 1) as usize;
-        let mut e = *val;
-        for _ in 0..MAX_CHAIN {
-            e = match high.expr(e) {
-                ExprKind::Op { code: OpCode::Copy | OpCode::IntZExt, args, .. } => args[0],
-                ExprKind::Op { code: OpCode::SubPiece, args, .. }
-                    if args.get(1).and_then(|&c| as_const(high, c)) == Some(0) =>
-                {
-                    args[0]
-                }
-                _ => break,
-            };
-        }
-        let ExprKind::Var(v) = *high.expr(e) else { continue };
-        let owners = [abi.int_args.get(i), abi.float_args.get(i)];
-        if owners.iter().flatten().any(|r| high.entry_values.contains(&(v, r.offset))) {
-            out.insert(k);
-        }
-    }
-    out
-}
+#[cfg(test)]
+mod tests;

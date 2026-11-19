@@ -44,7 +44,9 @@ pub(super) fn emit_frame_slots(p: &mut Printer, high: &HighFunc, sig: &Signature
 impl FrameUse {
     /// Слоты стековых параметров, которые C только читает: ни одной записи
     /// в их байты, адрес не взят, не байтовое хранилище и не сохранение
-    /// регистра, ширина слота — ширина параметра, других доступов внахлёст
+    /// регистра, ни один ушедший адрес кадра до него не достаёт
+    /// ([`super::frame_use::Escaped::reaches`], и уход без доказанного
+    /// смещения), ширина слота — ширина параметра, других доступов внахлёст
     /// нет, High не завёл по нему переменную. Такой слот на всём пути равен
     /// параметру — печать пишет `aN` вместо `uintN_t sK = aN;` и копий.
     pub(super) fn bind_params(&mut self, high: &HighFunc, abi: &Abi, sig: &Signature) {
@@ -59,6 +61,7 @@ impl FrameUse {
             let clean = !self.memory.backed(k)
                 && !self.taken.contains(&k)
                 && !self.saves.has(k)
+                && !self.escaped.reaches(k, i64::from(size))
                 && !self.stored.iter().any(|&(o, s)| overlaps(o, s, k, size))
                 && !self.slots.iter().any(|(&o, &s)| o != k && overlaps(o, s, k, size))
                 && !high.vars.iter().any(|v| v.origin == VarOrigin::Frame { offset: k });

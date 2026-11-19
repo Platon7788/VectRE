@@ -8,7 +8,7 @@
 //! the local reads the parameter's value — the local is the parameter: it
 //! prints under the parameter's name and its copy is neither declared nor
 //! assigned (`*(uint32_t *)(a1 + 88)`, `return a0;`).
-use super::frame_use::{Escaped, may_point_into_frame};
+use super::frame_use::{Escaped, may_point_into_frame, single_defs};
 use super::*;
 
 /// After out-of-SSA, once the frame binds parameter slots: each local that
@@ -108,10 +108,12 @@ fn parameter_of(high: &HighFunc, src: ExprId, abi: &Abi) -> Option<Source> {
 /// Whether the stack argument slot at a frame offset keeps its entry value:
 /// no store anywhere reaches it — a store to a known slot overlapping it, or
 /// one to a computed frame address (`[rsp+rax*8+8]`, a `cmov`-selected
-/// `&a`: [`may_point_into_frame`]), which could reach any slot — and no escaped frame address reaches it ([`Escaped::reaches`]: the
+/// `&a`: [`may_point_into_frame`]), which could reach any slot — and no
+/// escaped frame address reaches it ([`Escaped::reaches`]: the
 /// frame-use analysis' escape set, however the address leaves — a call
 /// argument, a store to memory, a `cmov` select — whose object the slot lies
-/// in, or one with no proven offset). A Win64 register parameter's entry
+/// in, or one with no proven offset), over the parameter's bytes at that
+/// slot (its declared size, at least a word). A Win64 register parameter's entry
 /// value spilled whole into its own home slot keeps that slot's meaning
 /// (`mov [rsp+8], rcx`) — unless the body reassigns that parameter, so the
 /// spilled value may be another.
@@ -150,20 +152,37 @@ pub(super) fn untouched_arg_slots(
                 .iter()
                 .any(|q| q.index == index && matches!(q.loc, crate::signature::ParamLoc::Reg(_)))
     };
+    let defs = single_defs(high, prologue);
     for s in high.blocks.iter().flat_map(|b| &b.stmts).chain(prologue) {
         let Stmt::Store { addr, size, class, val, .. } = s else { continue };
         match frame_slot(high, *addr, *class, abi) {
             Some(off) if own_spill(off, *val, *size) => {}
             Some(off) => stored.push((off, off + i64::from(*size))),
-            None if may_point_into_frame(high, abi, *addr) => computed = true,
+            None if may_point_into_frame(high, abi, &defs, *addr) => computed = true,
             None => {}
         }
     }
+    // The bytes of the parameter at each slot: its declared size (an x86
+    // `double` or `int64_t` takes two words), at least a word.
+    let sizes: HashMap<i64, i64> = sig
+        .params
+        .iter()
+        .filter_map(|q| {
+            let off = match q.loc {
+                crate::signature::ParamLoc::Stack { offset } => offset,
+                crate::signature::ParamLoc::Reg(_) => (8..40)
+                    .step_by(8)
+                    .find(|&o| super::frame_slots::param_index_at(o, abi, sig) == Some(q.index))?,
+            };
+            Some((off, i64::from(q.size).max(ptr)))
+        })
+        .collect();
     let escaped = escaped.clone();
     move |off: i64| {
+        let size = sizes.get(&off).copied().unwrap_or(ptr);
         !computed
-            && !escaped.reaches(off, ptr)
-            && !stored.iter().any(|&(lo, hi)| lo < off + ptr && off < hi)
+            && !escaped.reaches(off, size)
+            && !stored.iter().any(|&(lo, hi)| lo < off + size && off < hi)
     }
 }
 
@@ -256,5 +275,36 @@ mod tests {
             let untouched = untouched_arg_slots(&h, &[], &abi, &sig, &Escaped::default());
             assert_eq!(untouched(8), matches!(redefine, "none" | "self"), "{redefine}");
         }
+    }
+
+    /// x86 stack parameters `a0` (`double`, slot `[4, 12)`) and `a1` (`[12,
+    /// 16)`), no store at all: a slot keeps its entry value unless an
+    /// escape reaches its bytes — any slot for an escape with no proven
+    /// offset, the parameter's whole declared size for an escaped object.
+    #[test]
+    fn an_escape_reaching_a_parameter_slot_touches_it() {
+        use super::super::memory::Top;
+        let abi = Abi::for_bits(32);
+        let mut sig = Signature::bottom(&abi);
+        for (index, offset, size) in [(0, 4, 8), (1, 12, 4)] {
+            sig.params.push(Param {
+                index,
+                loc: ParamLoc::Stack { offset },
+                kind: ValueKind::Int,
+                size,
+                confidence: Confidence::Confirmed,
+            });
+        }
+        let h = HighFunc::empty();
+        let check =
+            |escaped: Escaped, slot: i64| untouched_arg_slots(&h, &[], &abi, &sig, &escaped)(slot);
+        assert!(check(Escaped::default(), 4));
+        assert!(!check(Escaped { wild: true, ..Escaped::default() }, 12));
+        let object = |k: i64, top: Top| Escaped { objects: [(k, top)].into(), wild: false };
+        assert!(!check(object(12, Top::Frame(40)), 12));
+        assert!(!check(object(4, Top::Extent(8)), 4));
+        // The high word of the `double` (`[8, 12)`) is `a0`'s too.
+        assert!(!check(object(8, Top::Extent(12)), 4));
+        assert!(check(object(8, Top::Extent(12)), 12));
     }
 }
