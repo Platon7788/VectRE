@@ -127,21 +127,7 @@ pub(crate) fn stack_offset(high: &HighFunc, addr: ExprId, abi: &Abi) -> Option<i
     let mut acc = 0i64;
     for _ in 0..MAX_CHAIN {
         e = match high.expr(e) {
-            ExprKind::Var(v) => {
-                let base = match high.stack_rel(*v) {
-                    Some(k) => k,
-                    None if high.stack.is_empty()
-                        && high.entry_values.contains(&(*v, abi.sp.offset)) =>
-                    {
-                        Some(0)
-                    }
-                    None => None,
-                };
-                // Адрес — в ширине указателя: на x86 `ebp + 4294967280` —
-                // это `ebp - 16`, не слот за 4 ГиБ.
-                let k = base?.wrapping_add(acc);
-                return Some(if abi.bits == 32 { i64::from(k as i32) } else { k });
-            }
+            ExprKind::Var(v) => return var_stack_offset(high, *v, abi, acc),
             ExprKind::Op {
                 code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt, args, ..
             } => *args.first()?,
@@ -169,6 +155,20 @@ pub(crate) fn stack_offset(high: &HighFunc, addr: ExprId, abi: &Abi) -> Option<i
         };
     }
     None
+}
+
+/// `v + acc` as an offset from SP at entry, when the frame proved `v` a
+/// stack address ([`stack_offset`]).
+pub(crate) fn var_stack_offset(high: &HighFunc, v: VarId, abi: &Abi, acc: i64) -> Option<i64> {
+    let base = match high.stack_rel(v) {
+        Some(k) => k,
+        None if high.stack.is_empty() && high.entry_values.contains(&(v, abi.sp.offset)) => Some(0),
+        None => None,
+    };
+    // Адрес — в ширине указателя: на x86 `ebp + 4294967280` — это
+    // `ebp - 16`, не слот за 4 ГиБ.
+    let k = base?.wrapping_add(acc);
+    Some(if abi.bits == 32 { i64::from(k as i32) } else { k })
 }
 
 pub(super) fn frame_slot(

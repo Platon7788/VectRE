@@ -280,9 +280,9 @@ fn emit_c_impl(
         p.param_ty = bind_params(orig, store, &hints, store.function(), sig, p.abi.ptr);
         p.param_alias = crate::infer::param_aliases(high);
     }
-    p.frame = FrameUse::find(high, st, &p.abi);
-    p.frame.bind_params(high, &p.abi, sig);
     let returns: Vec<VarId> = lowered.returns.values().copied().collect();
+    p.frame = FrameUse::find(high, st, &p.abi, &returns);
+    p.frame.bind_params(high, &p.abi, sig);
     p.frame.dead = dead::find(high, st, &p.abi, &p.frame, &lowered.prologue, &returns);
     memory::snapshots(&mut lowered.high, &p.frame.memory);
     // A local that is a parameter prints under its name ([`param_copies`]).
@@ -727,9 +727,9 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                         p.write(", ");
                     }
                     emit_top(p, high, *a);
-                    // Адрес локала уходит в вызов: что вызываемый в него
-                    // пишет, сводки не доказывают (CS-0) — чтение слота после
-                    // вызова без записи в C названо проверкой определённости.
+                    // Адрес локала уходит в вызов: по пометке проверка
+                    // считает байты `[d, верх)` массива определёнными после
+                    // вызова (`c_check::parse::frame_memory`, CS-0).
                     if stack_address(high, *a, &p.abi).is_some() {
                         let note =
                             match high.callee_writes.iter().find(|w| (w.0, w.1) == (*addr, i)) {

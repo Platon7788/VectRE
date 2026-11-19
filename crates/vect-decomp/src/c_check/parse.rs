@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use super::CheckSkip;
 mod frame_memory;
+pub(super) use frame_memory::escaped_to_callee;
 
 /// Чтение: (номер имени, строка).
 pub(super) type Reads = Vec<(usize, u32)>;
@@ -120,6 +121,12 @@ struct Parser {
     /// Bytes call statements define through their arguments, by line
     /// ([`frame_memory::written_by_callee`]).
     callee_writes: HashMap<u32, Vec<(String, String, usize)>>,
+    /// Frame arrays whose address a call statement passes, by line
+    /// ([`frame_memory::escaped_to_callee`]).
+    callee_escapes: HashMap<u32, Vec<(String, usize)>>,
+    /// Frame array → the frame offset its declaration says it reaches
+    /// ([`crate::c_check::FRAME_TOP`]).
+    frame_tops: HashMap<String, i64>,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -149,6 +156,8 @@ pub(super) fn parse(text: &str) -> Result<Func, CheckSkip> {
         frame_arrays: HashMap::new(),
         macros: all[..header].iter().filter_map(|l| macro_name(l)).map(str::to_owned).collect(),
         callee_writes: HashMap::new(),
+        callee_escapes: HashMap::new(),
+        frame_tops: HashMap::new(),
     };
     let mut entry_defs = Vec::new();
     for name in params(all[header]) {
@@ -166,6 +175,13 @@ pub(super) fn parse(text: &str) -> Result<Func, CheckSkip> {
         let writes = frame_memory::written_by_callee(l);
         if !writes.is_empty() {
             p.callee_writes.insert(k as u32 + 1, writes);
+        }
+        if let Some((name, top)) = frame_memory::frame_top(l) {
+            p.frame_tops.insert(name, top);
+        }
+        let escapes = frame_memory::escaped_to_callee(l);
+        if !escapes.is_empty() {
+            p.callee_escapes.insert(k as u32 + 1, escapes);
         }
         p.lines.push((k as u32 + 1, strip_comments(l)));
     }

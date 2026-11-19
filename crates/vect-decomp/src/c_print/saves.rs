@@ -129,6 +129,12 @@ impl Saves {
         Saves { slots }
     }
 
+    /// The lowest save slot above `k`: no local object starting at or below
+    /// `k` reaches it.
+    pub(super) fn nearest_above(&self, k: i64) -> Option<i64> {
+        self.slots.keys().copied().filter(|&s| s > k).min()
+    }
+
     /// Слот `k` — слот сохранения.
     pub(super) fn has(&self, k: i64) -> bool {
         self.slots.contains_key(&k)

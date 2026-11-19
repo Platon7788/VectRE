@@ -12,8 +12,16 @@
 //!
 //! Определения: параметры, объявления с инициализатором
 //! (`uint32_t s4 = a0;`, `uint64_t v7 = __vect_fs_base();`), присваивание
-//! `x = …;` (после чтений правой части). Чтение — любое имя объявленной
-//! локальной или параметра в выражении, кроме поля после `->`/`.`.
+//! `x = …;` (после чтений правой части); массив кадра, чей адрес
+//! `&__vect_frame_…[d]` — прямой аргумент вызова, который сам есть весь
+//! оператор (пометка печати `/* may be written by callee */`; не под `&&`,
+//! `||`, `?:`), — его байты `[d, top)` после этого оператора, где `top` —
+//! верх кадра из объявления массива ([`FRAME_TOP`]), и только если массив
+//! его покрывает: вызываемый пишет в тот же объект C или не пишет ничего,
+//! и тогда исходная программа читает те же неопределённые байты (байты ниже
+//! `d`, за `top` и соседний массив так не определяются). Чтение — любое имя
+//! объявленной локальной или параметра в выражении, кроме поля после
+//! `->`/`.`.
 //! Недостижимый код (после `return`/`goto` без метки) не судится. Анализ
 //! не различает коррелированные ветви: чтение, определённое только при
 //! совпадении условий двух `if`, — «может быть неопределённым», как и у
@@ -58,6 +66,23 @@ pub const CHECK_BITS: u64 = 1 << 28;
 /// bytes before it returns ([`crate::OutParam`]), followed by `N bytes */`:
 /// those bytes are defined after the call statement.
 pub const WRITTEN_BY_CALLEE: &str = "/* written by callee: ";
+
+/// The note after a frame array declaration whose storage holds an escaped
+/// local address, followed by `T */`: the array reaches frame offset `T`
+/// (the return address or the nearest save slot above the escaped byte).
+/// A call argument `&array[d]` defines bytes `[d, T - start)` only when the
+/// declaration says so and covers them. An array widened only up to the
+/// highest byte the function accesses (no known top: a realigned frame, an
+/// incoming argument) carries a different note, and a call defines none of
+/// its bytes.
+pub const FRAME_TOP: &str = "/* frame top: ";
+
+/// Frame arrays of `text` whose address some call statement passes as an
+/// argument (the printer's call-argument note): bytes `[d, top)` of such an
+/// array are defined after that call ([`undefined_reads`]).
+pub(crate) fn arrays_passed_to_calls(text: &str) -> std::collections::HashSet<String> {
+    text.lines().flat_map(parse::escaped_to_callee).map(|(name, _)| name).collect()
+}
 
 /// Чтения без определения на всех путях, по одному на имя (первое по
 /// тексту), в порядке строк.

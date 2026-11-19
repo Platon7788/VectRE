@@ -242,3 +242,40 @@ fn a_structure_filled_by_the_callee_is_defined_after_the_call_in_c() {
     assert!(t.contains("__vect_frame_load4(__vect_frame_s_m16, 8)"), "{t}");
     assert!(undefined_reads(t).unwrap().is_empty(), "{t}");
 }
+
+/// A callee summarised as writing 4 bytes through `&local` while the local's
+/// C object reaches the frame top: the declaration names the top, the
+/// argument keeps its `written by callee: 4 bytes` note, the array spans
+/// both (4 written bytes ≤ 16 up to the top), and a read past the summarised
+/// 4 bytes but under the top is defined after the call.
+#[test]
+fn a_callee_written_note_and_the_frame_top_agree() {
+    let ssa = ssa_of(|a| {
+        a.sub(esp, 16)?;
+        a.lea(eax, dword_ptr(esp))?;
+        a.push(eax)?;
+        a.call(F32)?;
+        a.add(esp, 4)?;
+        a.mov(eax, dword_ptr(esp + 12))?;
+        a.add(esp, 16)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let f = callee(&abi, true);
+    let sig = infer_signature(&ssa, &frame, &abi, &[(call_at(&ssa), &f)], &[], budget()).value;
+    let high = build_high(&ssa, &frame, &abi, &sig, &[(F32, f)], budget());
+    assert!(high.done, "{:?}", high.diagnostics);
+    let st = build_structure(&high.value, Some(&ssa), None, budget());
+    let c = emit_c(&high.value, &st.value, &sig, ssa.entry_addr, 32, None);
+    let t = &c.text;
+    assert!(t.contains("&__vect_frame_s_m16[0] /* written by callee: 4 bytes */"), "{t}");
+    assert!(t.contains("uint8_t __vect_frame_s_m16[16]; /* frame top: 0 */"), "{t}");
+    assert!(t.contains("__vect_frame_load4(__vect_frame_s_m16, 12)"), "{t}");
+    assert!(undefined_reads(t).unwrap().is_empty(), "{t}");
+    assert!(
+        !c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::UndefinedRead),
+        "{:?}\n{t}",
+        c.diagnostics
+    );
+}

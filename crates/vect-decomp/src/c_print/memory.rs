@@ -7,10 +7,39 @@ mod tests;
 pub(super) struct Area {
     pub start: i64,
     pub size: u64,
+    /// The area holds an escaped local address and reaches up to this frame
+    /// offset, the top of the local area above it ([`Memory::escape_tops`]).
+    pub top: Option<i64>,
+    /// The area holds an escaped address without a known top and reaches the
+    /// highest byte the function accesses above it ([`Top::Extent`]).
+    pub extent: bool,
+}
+
+/// How far the C object of an escaped frame address reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Top {
+    /// The top of the local area above it: no object reaches past it, so
+    /// the check defines the array's bytes up to it after a call that gets
+    /// the address ([`crate::c_check::FRAME_TOP`]).
+    Frame(i64),
+    /// No top is known (a realigned frame, an incoming argument): the end of
+    /// the highest slot the function itself accesses above the address in
+    /// its region. Every byte the function touches there is in the array,
+    /// but the callee may write past it, so the check defines nothing after
+    /// the call.
+    Extent(i64),
+}
+
+impl Top {
+    fn offset(self) -> i64 {
+        match self {
+            Top::Frame(t) | Top::Extent(t) => t,
+        }
+    }
 }
 
 impl Area {
-    fn name(&self) -> String {
+    pub(super) fn name(&self) -> String {
         format!("__vect_frame_{}", slot_c_name(self.start))
     }
 }
@@ -19,6 +48,8 @@ impl Area {
 pub(super) struct Memory {
     widths: BTreeMap<i64, BTreeSet<u16>>,
     snapshots: BTreeSet<i64>,
+    /// Escaped offset → how far its object reaches.
+    tops: BTreeMap<i64, Top>,
     pub areas: Vec<Area>,
 }
 
@@ -32,30 +63,62 @@ impl Memory {
         }
     }
 
+    /// A local whose address escapes (`&слот` passed to a call, stored,
+    /// returned; not one only computed with, `cookie ^ rsp`) is a C object
+    /// the callee may write past every byte
+    /// this function touches: `lua_getinfo(L, "Sl", &ar)` fills the whole
+    /// `lua_Debug`, while the function reads two fields. Its storage then
+    /// spans from the escaped offset up to `top` — the return address, or
+    /// the nearest callee-saved save slot above it — so the callee's writes
+    /// stay inside the one C array. Without a known top the storage reaches
+    /// the highest byte the function accesses above it ([`Top::Extent`]).
+    /// Set before [`Memory::build`].
+    pub(super) fn escape_tops(&mut self, tops: BTreeMap<i64, Top>) {
+        self.tops = tops;
+    }
+
     pub(super) fn build(&mut self, slots: &BTreeMap<i64, u16>, taken: &BTreeSet<i64>) {
-        let mut group: Option<(i64, i128, bool)> = None;
+        // (start, end, backed, real top, extent-widened)
+        type Group = (i64, i128, bool, Option<i64>, bool);
+        let close = |group: Option<Group>, areas: &mut Vec<Area>| {
+            if let Some((a, b, true, top, extent)) = group {
+                let size = (b - i128::from(a)) as u64;
+                areas.push(Area { start: a, size, top, extent: extent && top.is_none() });
+            }
+        };
+        let mut group: Option<Group> = None;
         for (&start, &size) in slots {
-            let end = i128::from(start) + i128::from(size);
+            let reach = self.tops.get(&start).copied().filter(|t| t.offset() > start);
+            let top = reach.and_then(|t| match t {
+                Top::Frame(t) => Some(t),
+                Top::Extent(_) => None,
+            });
+            let extent = matches!(reach, Some(Top::Extent(_)));
+            let end = (i128::from(start) + i128::from(size))
+                .max(reach.map_or(i128::MIN, |t| i128::from(t.offset())));
             let backed = size > 8
                 || taken.contains(&start)
                 || self.snapshots.contains(&start)
                 || self.widths.get(&start).is_some_and(|w| w.len() > 1);
             match &mut group {
-                Some((_, last, needed)) if i128::from(start) <= *last => {
+                // A slot that starts right at an escaped object's top (the
+                // save slot it stops under) is not part of it.
+                Some((_, last, needed, group_top, group_extent))
+                    if i128::from(start) < *last
+                        || (i128::from(start) == *last && *group_top != Some(start)) =>
+                {
                     *needed |= backed || i128::from(start) < *last;
                     *last = (*last).max(end);
+                    *group_top = (*group_top).max(top);
+                    *group_extent |= extent;
                 }
                 _ => {
-                    if let Some((a, b, true)) = group.take() {
-                        self.areas.push(Area { start: a, size: (b - i128::from(a)) as u64 });
-                    }
-                    group = Some((start, end, backed));
+                    close(group.take(), &mut self.areas);
+                    group = Some((start, end, backed, top, extent));
                 }
             }
         }
-        if let Some((a, b, true)) = group {
-            self.areas.push(Area { start: a, size: (b - i128::from(a)) as u64 });
-        }
+        close(group, &mut self.areas);
     }
 
     fn at(&self, offset: i64, size: u16) -> Option<(&Area, u64)> {
@@ -65,6 +128,11 @@ impl Memory {
             return None;
         }
         Some((area, (i128::from(offset) - i128::from(area.start)) as u64))
+    }
+
+    /// The area named `name` (`__vect_frame_s_m24`).
+    pub(super) fn area_named(&self, name: &str) -> Option<&Area> {
+        self.areas.iter().find(|a| a.name() == name)
     }
 
     pub(super) fn backed(&self, offset: i64) -> bool {
@@ -120,10 +188,25 @@ pub(super) fn declare_helpers(p: &mut Printer, sig: &Signature) {
     }
 }
 
+/// Note on a frame array widened only up to the highest byte the function
+/// accesses ([`Top::Extent`]); unlike [`crate::c_check::FRAME_TOP`] the
+/// check reads nothing from it.
+pub(super) const EXTENT_NOTE: &str = "/* extent: highest accessed byte */";
+
 pub(super) fn declarations(p: &mut Printer) {
     let areas = p.frame.memory.areas.clone();
     for area in areas {
-        p.write(&format!("    uint8_t {}[{}];\n", area.name(), area.size));
+        // The top an escaped address's object reaches: the check defines the
+        // bytes up to it after a call that gets the address, and only if the
+        // array covers it (`crate::c_check::FRAME_TOP`).
+        // An extent-only widening ([`Top::Extent`]) names no top: the check
+        // must not define its bytes after the call.
+        let top = match area.top {
+            Some(t) => format!(" {}{t} */", crate::c_check::FRAME_TOP),
+            None if area.extent => format!(" {EXTENT_NOTE}"),
+            None => String::new(),
+        };
+        p.write(&format!("    uint8_t {}[{}];{top}\n", area.name(), area.size));
     }
 }
 

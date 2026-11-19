@@ -14,7 +14,12 @@ use super::*;
 /// назначается: это не доказательство.
 pub fn types_for_func(high: &HighFunc, store: &TypeStore, proto: Option<&Prototype>) -> TypeStore {
     let aliases = crate::infer::param_hints(high);
-    let mut roots: Vec<TypeId> = inferred_params(high, store, &aliases).into_values().collect();
+    // By parameter index: the slice interns in root order, and its ids order
+    // the printed declarations (a hash order differed per recomputation).
+    let mut inferred: Vec<(usize, TypeId)> =
+        inferred_params(high, store, &aliases).into_iter().collect();
+    inferred.sort_unstable_by_key(|&(index, _)| index);
+    let mut roots: Vec<TypeId> = inferred.into_iter().map(|(_, id)| id).collect();
     if let Some(proto) = proto {
         roots.extend(proto.params.iter().copied());
         roots.extend(proto.ret);

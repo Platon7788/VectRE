@@ -298,3 +298,100 @@ fn address_of_is_not_a_read() {
 ";
     assert!(names(t).is_empty());
 }
+
+/// A frame array whose address `&a[d]` is a call argument (the printer's
+/// note) and whose declaration names the frame top it reaches has bytes
+/// `[d, top)` defined after that call statement, on the paths through it.
+#[test]
+fn an_array_passed_to_a_call_is_defined_after_the_call_on_paths_through_it() {
+    let c = "uint32_t f(uint32_t a0) {
+    uint32_t v1;
+    uint8_t __vect_frame_s_m40[8];
+    uint8_t __vect_frame_s_m24[24]; /* frame top: 0 */
+    v1 = g((uint64_t)&__vect_frame_s_m24[4] /* may be written by callee */);
+    return __vect_frame_load4(__vect_frame_s_m24, 4) + __vect_frame_load4(__vect_frame_s_m24, 20);
+}
+";
+    assert!(names(c).is_empty(), "{:?}", names(c));
+    // Below the escaped byte: not reached through the pointer.
+    let below = c.replace("load4(__vect_frame_s_m24, 4)", "load4(__vect_frame_s_m24, 0)");
+    assert_eq!(names(&below).len(), 4);
+    // No declared top, or a top past the array: nothing defined.
+    for decl in
+        ["uint8_t __vect_frame_s_m24[24];", "uint8_t __vect_frame_s_m24[24]; /* frame top: 8 */"]
+    {
+        let unbounded = c.replace("uint8_t __vect_frame_s_m24[24]; /* frame top: 0 */", decl);
+        assert_eq!(names(&unbounded).len(), 8, "{decl}");
+    }
+    // A top below the escaped byte defines nothing either.
+    let low = c.replace("/* frame top: 0 */", "/* frame top: -24 */");
+    assert_eq!(names(&low).len(), 8);
+    // Not a call argument (no note): an assigned address defines nothing.
+    let stored = c.replace(" /* may be written by callee */", "");
+    assert_eq!(names(&stored).len(), 8);
+    // The read in the same statement precedes the callee.
+    let same = c.replace(
+        "/* may be written by callee */);",
+        "/* may be written by callee */, __vect_frame_load4(__vect_frame_s_m24, 4));",
+    );
+    assert_eq!(names(&same).len(), 4);
+    // The neighbouring array and a byte past the extent stay undefined.
+    let other = c.replace("load4(__vect_frame_s_m24, 4)", "load4(__vect_frame_s_m40, 0)");
+    assert_eq!(names(&other).len(), 4);
+    let past = c.replace("load4(__vect_frame_s_m24, 20)", "load4(__vect_frame_s_m24, 22)");
+    assert_eq!(names(&past), ["__vect_frame_s_m24"]);
+    // In a branch or a loop body that may not run: undefined after it.
+    for (open, close) in [("if (a0) {", "}"), ("while (a0) {", "}")] {
+        let guarded = c.replace("    v1 = g(", &format!("    {open}\n        v1 = g("));
+        let guarded = guarded.replacen("callee */);\n", &format!("callee */);\n    {close}\n"), 1);
+        assert_eq!(names(&guarded).len(), 8, "{guarded}");
+    }
+    // Read inside the loop after the call: defined there.
+    let in_loop = "uint32_t f(uint32_t a0) {
+    uint32_t v1;
+    uint8_t __vect_frame_s_m24[24]; /* frame top: 0 */
+    while (a0) {
+        v1 = g((uint64_t)&__vect_frame_s_m24[0] /* may be written by callee */);
+        a0 = __vect_frame_load4(__vect_frame_s_m24, 0);
+    }
+    return a0;
+}
+";
+    assert!(names(in_loop).is_empty(), "{:?}", names(in_loop));
+}
+
+/// Only a call that is the whole statement defines the bytes behind
+/// `&a[d]`: under `&&`, `||` or `?:` it may not run, nested in another call
+/// or expression it is no statement-level call — the bytes stay undefined.
+/// The same holds for an explicit `written by callee: N bytes` note.
+#[test]
+fn an_array_passed_to_a_call_that_may_not_run_stays_undefined() {
+    let decl = "    uint8_t __vect_frame_s_m24[24]; /* frame top: 0 */";
+    let reads =
+        "__vect_frame_load4(__vect_frame_s_m24, 4) + __vect_frame_load4(__vect_frame_s_m24, 20)";
+    let with = |stmt: &str| {
+        format!(
+            "uint32_t f(uint32_t a0) {{\n    uint32_t v1;\n{decl}\n    {stmt}\n    return {reads};\n}}\n"
+        )
+    };
+    for note in ["/* may be written by callee */", "/* written by callee: 4 bytes */"] {
+        let arg = format!("(uint64_t)&__vect_frame_s_m24[4] {note}");
+        // The statement-level call: defined (positive control).
+        let whole = with(&format!("v1 = g({arg});"));
+        assert!(names(&whole).is_empty(), "{whole}\n{:?}", names(&whole));
+        let plain = with(&format!("g(a0, {arg});"));
+        assert!(names(&plain).is_empty(), "{plain}\n{:?}", names(&plain));
+        for stmt in [
+            format!("v1 = a0 && g({arg});"),
+            format!("v1 = a0 || g({arg});"),
+            format!("v1 = a0 ? g({arg}) : 0;"),
+            format!("v1 = a0 ? 0 : g({arg});"),
+            format!("v1 = h(g({arg}));"),
+            format!("v1 = g({arg}) + 1;"),
+            format!("v1 = g(a0 ? {arg} : 0);"),
+        ] {
+            let c = with(&stmt);
+            assert_eq!(names(&c).len(), 8, "{c}");
+        }
+    }
+}

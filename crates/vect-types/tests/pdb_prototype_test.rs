@@ -219,3 +219,64 @@ fn a_c_struct_name_with_two_different_layouts_resolves_to_neither() {
         }
     }
 }
+
+/// Same member names and offsets, same size, but a member of another type
+/// is another layout: `{int i; float f;}` / `{int i; unsigned f;}`, a
+/// bitfield at another bit (its own `LF_BITFIELD` record), and `struct outer
+/// { struct inner in; }` whose one (merged) record names a forward `inner`
+/// that two units define differently. Each name resolves to neither.
+#[test]
+fn same_named_records_with_different_member_types_resolve_to_neither() {
+    const FLOAT: u32 = 0x40;
+    const UINT: u32 = 0x75;
+    let base = || {
+        BTreeMap::from([
+            (0x03, TpiRec::Void),
+            (INT, TpiRec::Int { signed: true, size: 4 }),
+            (UINT, TpiRec::Int { signed: false, size: 4 }),
+            (FLOAT, TpiRec::Float { size: 4 }),
+            // Two `LF_BITFIELD`s of `unsigned`: different position/width.
+            (0x1020, TpiRec::Alias { underlying: UINT }),
+            (0x1021, TpiRec::Alias { underlying: UINT }),
+            (0x1010, forward("node", None)),
+            (0x1011, TpiRec::Ptr { pointee: 0x1010, size: 8 }),
+        ])
+    };
+    type Members = [(&'static str, u32, u32); 2];
+    let cases: [(&str, Members, Members); 2] = [
+        ("float vs unsigned", [("i", 0, INT), ("f", 4, FLOAT)], [("i", 0, INT), ("f", 4, UINT)]),
+        ("bitfields", [("i", 0, INT), ("b", 4, 0x1020)], [("i", 0, INT), ("b", 4, 0x1021)]),
+    ];
+    let bound = |records: BTreeMap<u32, TpiRec>| {
+        let proto = TpiProto { args: vec![0x1011], ..returning(0x03) };
+        let store =
+            TypeStore::from_tpi(&TpiGraph::from_parts(8, records, BTreeMap::from([(0x10, proto)])));
+        let param = store.prototype_at(0x10).unwrap().params[0];
+        let Type::Ptr { pointee, .. } = store.get(param) else { panic!("{:?}", store.get(param)) };
+        let aggregate = store.get(*pointee).aggregate().expect("struct node");
+        (aggregate.size, aggregate.fields.len())
+    };
+    for (what, a, b) in cases {
+        let mut records = base();
+        records.insert(0x1012, record("node", None, &a, true));
+        records.insert(0x1013, record("node", None, &b, true));
+        assert_eq!(bound(records), (0, 0), "{what}");
+        // The same member type index in both copies is one type.
+        let mut records = base();
+        records.insert(0x1012, record("node", None, &a, true));
+        records.insert(0x1013, record("node", None, &a, true));
+        assert_eq!(bound(records), (8, 2), "{what}: identical");
+    }
+
+    // `struct node { struct inner in; }`: one record, `inner` ambiguous.
+    for inner_differs in [true, false] {
+        let mut records = base();
+        records.insert(0x1030, forward("inner", None));
+        records.insert(0x1031, record("inner", None, &[("x", 0, INT)], true));
+        let other = if inner_differs { FLOAT } else { INT };
+        records.insert(0x1032, record("inner", None, &[("x", 0, other)], true));
+        records.insert(0x1012, record("node", None, &[("in", 0, 0x1030)], true));
+        let want = if inner_differs { (0, 0) } else { (4, 1) };
+        assert_eq!(bound(records), want, "nested, inner differs: {inner_differs}");
+    }
+}

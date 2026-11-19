@@ -305,6 +305,7 @@ impl TypeStore {
                 }
             }
         }
+        complete.spread_ambiguity(tpi);
 
         for (idx, _) in tpi.iter() {
             let c = canonical(tpi, &complete, idx);
@@ -402,18 +403,71 @@ struct Complete {
 }
 
 /// Two complete aggregate records describe the same layout: size and every
-/// member's name and offset.
+/// member's name, offset and type index. The linker merges identical type
+/// records, so the same member type of two units is one index; a bitfield's
+/// position and width live in its own `LF_BITFIELD` record, so they are
+/// compared too.
 fn same_layout(a: Option<&TpiRec>, b: &TpiRec) -> bool {
     let layout = |rec: &TpiRec| match rec {
-        TpiRec::Struct { size, fields, .. } | TpiRec::Union { size, fields, .. } => {
-            Some((*size, fields.iter().map(|f| (f.name.clone(), f.offset)).collect::<Vec<_>>()))
-        }
+        TpiRec::Struct { size, fields, .. } | TpiRec::Union { size, fields, .. } => Some((
+            *size,
+            fields.iter().map(|f| (f.name.clone(), f.offset, f.ty)).collect::<Vec<_>>(),
+        )),
         _ => None,
     };
     a.and_then(layout).is_some_and(|a| Some(a) == layout(b))
 }
 
+/// The member type `ty` holds, by value (through typedefs, modifiers and
+/// arrays), a forward reference to an aggregate name that is ambiguous.
+/// Such a member is spelled with the same (merged) forward record in every
+/// unit while meaning a different layout in each.
+fn embeds_ambiguous(tpi: &TpiGraph, ambiguous: &HashSet<(bool, String)>, mut ty: u32) -> bool {
+    for _ in 0..32 {
+        match tpi.get(ty) {
+            Some(TpiRec::Alias { underlying }) => ty = *underlying,
+            Some(TpiRec::Array { elem, .. }) => ty = *elem,
+            Some(
+                rec @ (TpiRec::Struct { name, forward: true, .. }
+                | TpiRec::Union { name, forward: true, .. }),
+            ) => {
+                let union = matches!(rec, TpiRec::Union { .. });
+                return ambiguous.contains(&(union, name.clone()));
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 impl Complete {
+    /// A C name whose complete definition holds, by value, a member of an
+    /// ambiguous aggregate name is ambiguous as well: `struct outer { struct
+    /// inner in; }` is one record when `inner` differs per unit, yet two
+    /// layouts. Repeated until nothing changes (nesting goes deeper).
+    fn spread_ambiguity(&mut self, tpi: &TpiGraph) {
+        loop {
+            let spread: Vec<(bool, String)> = self
+                .by_name
+                .iter()
+                .filter(|(_, idx)| match tpi.get(**idx) {
+                    Some(TpiRec::Struct { fields, .. } | TpiRec::Union { fields, .. }) => {
+                        fields.iter().any(|f| embeds_ambiguous(tpi, &self.ambiguous, f.ty))
+                    }
+                    _ => false,
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            if spread.is_empty() {
+                return;
+            }
+            for key in spread {
+                self.by_name.remove(&key);
+                self.ambiguous.insert(key);
+            }
+        }
+    }
+
     /// Полное определение для неполного объявления. Есть уникальное имя —
     /// по нему; по простому имени — лишь определение без уникального имени:
     /// одноимённые типы разных областей (`A::Node`, `B::Node`) не сливаются.

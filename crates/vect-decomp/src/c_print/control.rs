@@ -24,7 +24,13 @@ pub(super) fn emit_return(
         if let Some(helper) = float_bits {
             p.write(helper);
         }
-        p.write(&var_c_name(&high.vars[v.index()]));
+        // A returned stack address: its assignment is not printed, the
+        // value is `&слот` ([`FrameUse::find`] counts it taken).
+        if let Some(k) = var_stack_offset(high, v, &p.abi, 0) {
+            emit_stack_address(p, k);
+        } else {
+            p.write(&var_c_name(&high.vars[v.index()]));
+        }
         if float_bits.is_some() {
             p.write(")");
         }

@@ -208,7 +208,9 @@ fn x86(store: &TypeStore, proto: &Prototype, sret: Option<usize>) -> Option<Vec<
 /// slot at `/O2`), or a callee may (the slot's address leaves in a call):
 /// the decompiler names every full read of the slot as the parameter. A
 /// Win64 register parameter stays in its register, but a reload of its home
-/// slot so written is no longer it: the slot leaves the shape hints.
+/// slot so written is no longer it: the slot leaves the shape hints — unless
+/// every write keeps a pointer to the same struct there
+/// ([`holds_own_struct`]).
 pub(super) fn drop_redefined(p: &mut Printer, high: &HighFunc, prologue: &[Stmt], sig: &Signature) {
     if p.param_ty.is_empty() {
         return;
@@ -244,7 +246,10 @@ pub(super) fn drop_redefined(p: &mut Printer, high: &HighFunc, prologue: &[Stmt]
                 let home = (8..40)
                     .step_by(8)
                     .find(|&o| super::frame_slots::param_index_at(o, &p.abi, sig) == Some(q.index));
-                if let Some(home) = home.filter(|&o| !untouched(o)) {
+                let typed = |o: i64| {
+                    !redefined.contains(&q.index) && holds_own_struct(p, high, prologue, o, q.index)
+                };
+                if let Some(home) = home.filter(|&o| !untouched(o) && !typed(o)) {
                     p.param_alias.forget_frame_hint(home, i64::from(p.abi.ptr));
                 }
             }
@@ -252,4 +257,87 @@ pub(super) fn drop_redefined(p: &mut Printer, high: &HighFunc, prologue: &[Stmt]
         }
     }
     p.param_ty.retain(|k, _| !redefined.contains(k));
+}
+
+/// Every write of the Win64 home slot `[home, home + ptr)` of register
+/// parameter `index` stores a pointer to the parameter's own declared struct
+/// `S`: the parameter itself (`mov [rsp+8], rcx`), or a field of type `S *`
+/// read through the parameter or through that slot (`p = p->next`). By
+/// induction the slot then always holds an `S *` (or garbage before the
+/// first write, as an untouched slot does): its shape hint stays. No frame
+/// address may leave, and no other store may overlap the slot.
+fn holds_own_struct(
+    p: &Printer,
+    high: &HighFunc,
+    prologue: &[Stmt],
+    home: i64,
+    index: usize,
+) -> bool {
+    let (Some(store), Some(&sid)) = (p.types, p.param_ty.get(&index)) else { return false };
+    let Some(aggregate) = store.get(sid).aggregate() else { return false };
+    let abi = &p.abi;
+    let ptr = i64::from(abi.ptr);
+    let links: HashSet<u32> = aggregate
+        .fields
+        .iter()
+        .filter(|f| match *store.get(f.ty) {
+            Type::Ptr { pointee, size } => pointee == sid && size == abi.ptr,
+            _ => false,
+        })
+        .map(|f| f.offset)
+        .collect();
+    if links.is_empty() {
+        return false;
+    }
+    let is_param = |e: ExprId| match *high.expr(e) {
+        ExprKind::Var(v) => high.vars[v.index()].origin == VarOrigin::Param { index },
+        _ => false,
+    };
+    let is_slot = |e: ExprId| {
+        matches!(*high.expr(e), ExprKind::Load { class: AliasClass::Frame { offset }, size, .. }
+            if offset == home && size == abi.ptr)
+    };
+    let base = |e: ExprId| is_param(e) || is_slot(e);
+    let link = |val: ExprId| {
+        let ExprKind::Load { addr, size, .. } = *high.expr(val) else { return false };
+        if size != abi.ptr {
+            return false;
+        }
+        match high.expr(addr) {
+            _ if base(addr) => links.contains(&0),
+            ExprKind::Op { code: OpCode::IntAdd, args, size }
+                if args.len() == 2 && *size == abi.ptr =>
+            {
+                let (b, c) = if base(args[0]) { (args[0], args[1]) } else { (args[1], args[0]) };
+                base(b)
+                    && matches!(*high.expr(c), ExprKind::Const { value, size: cs }
+                        if cs == abi.ptr && u32::try_from(value).is_ok_and(|o| links.contains(&o)))
+            }
+            _ => false,
+        }
+    };
+    for s in high.blocks.iter().flat_map(|b| &b.stmts).chain(prologue) {
+        match s {
+            Stmt::Store { addr, size, class, val, .. } => {
+                match frame_slot(high, *addr, *class, abi) {
+                    Some(off) if off < home + ptr && home < off + i64::from(*size) => {
+                        if off != home || i64::from(*size) != ptr || !(is_param(*val) || link(*val))
+                        {
+                            return false;
+                        }
+                    }
+                    Some(_) => {}
+                    None if stack_address(high, *addr, abi).is_some() => return false,
+                    None => {}
+                }
+            }
+            Stmt::Call { args, .. }
+                if args.iter().any(|&a| stack_address(high, a, abi).is_some_and(|o| o >= ptr)) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
 }

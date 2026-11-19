@@ -264,6 +264,16 @@ pub struct HighFunc {
     /// (the callee's [`crate::OutParam`]): `(call address, argument index,
     /// bytes)`. The printer marks such an argument `/* written by callee */`.
     pub callee_writes: Vec<(u64, usize, u16)>,
+    /// Offsets in [`Self::stack`] count from SP at entry, so a local object
+    /// ends at or below the return address (offset 0): false without a frame
+    /// or for a realigned one (`and esp, -64`), whose offsets count from the
+    /// aligned SP. The printer bounds an escaped local's C object by it.
+    pub frame_top_known: bool,
+    /// A realigned frame: offsets below this (`base - align` of
+    /// [`crate::frame::Realign`]) count from the aligned SP, those at or above it
+    /// from SP at entry. The printer bounds an escaped address's C object
+    /// within one of the two regions.
+    pub aligned_end: Option<i64>,
 }
 
 impl HighFunc {
@@ -286,6 +296,8 @@ impl HighFunc {
             ret_values: Vec::new(),
             stack: Vec::new(),
             callee_writes: Vec::new(),
+            frame_top_known: false,
+            aligned_end: None,
         }
     }
 
@@ -437,6 +449,8 @@ pub fn build_high(
         ret_values,
         stack,
         callee_writes: b.callee_writes,
+        frame_top_known: frame.realign.is_none(),
+        aligned_end: frame.realign.as_ref().map(|r| r.base - r.align),
     };
     // Без сведений кадра печать судит по имени регистра — не смешивать.
     if !high.stack.is_empty() {

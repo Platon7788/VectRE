@@ -38,6 +38,18 @@ pub(super) fn emit_expr(p: &mut Printer, high: &HighFunc, id: ExprId) {
     p.expr_depth -= 1;
 }
 
+/// `(uintN_t)&слот` of the frame offset `k` (CS-0).
+pub(super) fn emit_stack_address(p: &mut Printer, k: i64) {
+    p.write("(");
+    p.write(tname(&p.abi, false, p.abi.ptr));
+    p.write(")");
+    if !memory::emit_address(p, k) {
+        p.write("&");
+        p.write(&slot_c_name(k));
+    }
+    p.set_out(CTy::U(tw(&p.abi, p.abi.ptr)), Shape::Other);
+}
+
 pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
     if matches!(high.expr(id), ExprKind::Var(_) | ExprKind::Load { .. }) {
         semantic::representation_width(p, expr_size(high, id));
@@ -47,14 +59,7 @@ pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
     }
     // Адрес стека, смещение которого доказал кадр, — адрес слота (CS-0).
     if let Some(k) = stack_address(high, id, &p.abi) {
-        p.write("(");
-        p.write(tname(&p.abi, false, p.abi.ptr));
-        p.write(")");
-        if !memory::emit_address(p, k) {
-            p.write("&");
-            p.write(&slot_c_name(k));
-        }
-        p.set_out(CTy::U(tw(&p.abi, p.abi.ptr)), Shape::Other);
+        emit_stack_address(p, k);
         return;
     }
     match high.expr(id) {
