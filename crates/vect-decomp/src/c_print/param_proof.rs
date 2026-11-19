@@ -56,11 +56,13 @@ pub(super) fn declared(
 /// A lower bound of the end (frame offset) of the last named argument's
 /// incoming slot by the prototype, for a variadic one
 /// ([`super::frame_use::Declared`]): the `...` starts there. Win64: one
-/// 8-byte slot per argument from `+8`; x86: every argument pushed, rounded
-/// up to words, from `+4` (a variadic MSVC function is cdecl, `this`
-/// included). A hidden return buffer counts as nothing and an argument of
-/// unknown size as a word: the bound only gets lower, refusing more
-/// ([`super::frame_use`] `va_start`).
+/// 8-byte slot per argument from `+8` (an aggregate wider than 8 bytes goes
+/// by reference); x86: every argument pushed, rounded up to words, from `+4`
+/// (a variadic MSVC function is cdecl, `this` included). A hidden return
+/// buffer takes one slot when certain ([`hidden_return`]), none otherwise;
+/// an argument of unknown size ([`Type::Unknown`] of size 0) takes a word:
+/// the bound only gets lower, refusing more ([`super::frame_use`]
+/// `va_start`), never higher than the real end.
 pub(super) fn named_args_end(store: &TypeStore, proto: &Prototype, ptr: u16) -> i64 {
     let word = i64::from(ptr);
     let slot = |id: TypeId| {
@@ -68,14 +70,16 @@ pub(super) fn named_args_end(store: &TypeStore, proto: &Prototype, ptr: u16) -> 
             return 8;
         }
         let size = match store.get(id) {
-            Type::Int { size, .. } | Type::Float { size } | Type::Ptr { size, .. } => {
-                i64::from(*size)
-            }
+            Type::Int { size, .. }
+            | Type::Float { size }
+            | Type::Ptr { size, .. }
+            | Type::Unknown { size } => i64::from(*size),
             ty => ty.aggregate().map_or(0, |a| i64::from(a.size)),
         };
         (size.max(1) + word - 1) / word * word
     };
-    proto.params.iter().map(|&id| slot(id)).fold(word, i64::saturating_add)
+    let sret = if hidden_return(store, proto) == Some(true) { word } else { 0 };
+    proto.params.iter().map(|&id| slot(id)).fold(word + sret, i64::saturating_add)
 }
 
 /// Whether decompiler parameter `q` lives at `loc`. A Win64 home slot
@@ -386,3 +390,6 @@ fn holds_own_struct(
     }
     true
 }
+
+#[cfg(test)]
+mod tests;

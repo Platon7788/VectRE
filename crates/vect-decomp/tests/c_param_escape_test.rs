@@ -227,7 +227,7 @@ fn x86_an_address_under_a_variable_mask_escapes_from_its_base_only() {
     // The stack parameter (`a1`; `a0` is `ecx`, the mask) is read after the
     // call through its own slot, not bound to the parameter's name.
     assert!(t.contains("uint32_t s4 = a1;"), "{t}");
-    assert!(t.contains("(v53 + s4)"), "{t}");
+    assert!(returns_sum_with(t, "s4"), "{t}");
     honest(&c);
 }
 
@@ -253,6 +253,19 @@ fn x86_a_branch_selected_parameter_address_is_honest() {
     });
     assert!(!c.text.contains("return a1;"), "{}", c.text);
     honest(&c);
+}
+
+/// The C ends `vN = (uint32_t)(vM + operand); return vN;` — the returned
+/// sum of a local and `operand`, whatever the locals are numbered.
+fn returns_sum_with(text: &str, operand: &str) -> bool {
+    let local =
+        |s: &str| s.strip_prefix('v').is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    lines.windows(2).any(|w| {
+        let Some((dst, src)) = w[0].split_once(" = (uint32_t)(") else { return false };
+        let Some(lhs) = src.strip_suffix(&format!(" + {operand});")) else { return false };
+        local(dst) && local(lhs) && w[1] == format!("return {dst};")
+    })
 }
 
 /// `masked difference` select of `a` (`esp`) and `b` (`esp + 48`) by `op`
@@ -309,7 +322,7 @@ fn x86_a_difference_select_by_a_predicate_mask_is_exact() {
     for xor in [false, true] {
         let c = difference_select(xor);
         assert!(
-            c.text.contains("+ a1)"),
+            returns_sum_with(&c.text, "a1"),
             "xor {xor}
 {}",
             c.text

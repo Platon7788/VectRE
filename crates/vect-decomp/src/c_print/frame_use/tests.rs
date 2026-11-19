@@ -95,3 +95,50 @@ fn an_implicitly_defined_variable_has_no_single_definition() {
     let defs = single_defs(h, &stmts[2..]);
     assert_eq!(defs.keys().copied().collect::<Vec<_>>(), vec![t]);
 }
+
+/// `t = (&local - y) & m` kept in a variable, `y + t` later, `y` a variable:
+/// the `y` read in `t` may be an earlier value of `y` (assigned again in
+/// between), so the select is no longer exact — `&local` escapes, wild.
+/// The same select inline, one tree, stays exact.
+#[test]
+fn a_difference_select_through_a_variable_is_exact_only_for_the_same_value() {
+    let mut s = shape();
+    let h = &mut s.high;
+    let y = h.intern_var("y".into(), TypeHint::Pointer { size: 4 }, VarOrigin::Scratch);
+    let y = h.intern(ExprKind::Var(y));
+    let d = h.intern(ExprKind::Op { code: OpCode::IntSub, args: smallvec![s.local, y], size: 4 });
+    let and = h.intern(ExprKind::Op { code: OpCode::IntAnd, args: smallvec![d, s.mask], size: 4 });
+    let inline = h.intern(ExprKind::Op { code: OpCode::IntAdd, args: smallvec![y, and], size: 4 });
+    let t = h.intern_var("t".into(), TypeHint::Unsigned { size: 4 }, VarOrigin::Scratch);
+    let tv = h.intern(ExprKind::Var(t));
+    let late = h.intern(ExprKind::Op { code: OpCode::IntAdd, args: smallvec![y, tv], size: 4 });
+    let abi = Abi::for_bits(32);
+    let mut fu = FrameUse::default();
+    fu.walk(&s.high, &abi, inline, true);
+    assert!(fu.escapes.contains(&-16), "{:?}", fu.escapes);
+    assert!(!fu.wild);
+    let mut fu = FrameUse { defs: HashMap::from([(t, and)]), ..FrameUse::default() };
+    fu.walk(&s.high, &abi, late, true);
+    assert!(fu.escapes.contains(&-16), "{:?}", fu.escapes);
+    assert!(fu.wild);
+}
+
+/// `z ^ ((&local ^ q) & m)` with `z` no arm of the difference: no select
+/// shape, yet `&local` may be in the result — it escapes, wild. A store
+/// through it may write any slot.
+#[test]
+fn an_unrecognized_xor_select_still_escapes_its_stack_value() {
+    let mut s = shape();
+    let h = &mut s.high;
+    let z = h.intern_var("a2".into(), TypeHint::Pointer { size: 4 }, VarOrigin::Param { index: 2 });
+    let z = h.intern(ExprKind::Var(z));
+    let d = h.intern(ExprKind::Op { code: OpCode::IntXor, args: smallvec![s.local, s.q], size: 4 });
+    let and = h.intern(ExprKind::Op { code: OpCode::IntAnd, args: smallvec![d, s.mask], size: 4 });
+    let e = h.intern(ExprKind::Op { code: OpCode::IntXor, args: smallvec![z, and], size: 4 });
+    let abi = Abi::for_bits(32);
+    let mut fu = FrameUse::default();
+    fu.walk(&s.high, &abi, e, true);
+    assert!(fu.escapes.contains(&-16), "{:?}", fu.escapes);
+    assert!(fu.wild);
+    assert!(may_point_into_frame(&s.high, &abi, &HashMap::new(), e));
+}

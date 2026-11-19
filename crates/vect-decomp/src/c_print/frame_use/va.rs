@@ -2,7 +2,6 @@
 //! reads on past the named parameters, into the caller's stack arguments —
 //! bytes no C object here holds ([`va_start`]).
 use super::*;
-use crate::high::HighBlock;
 use crate::signature::{Confidence, ParamLoc};
 
 /// What a PDB prototype says about the incoming arguments.
@@ -27,9 +26,11 @@ pub(in crate::c_print) struct Declared {
 ///   of the last named argument's slot (`va_start(ap, fmt)` hands on
 ///   `&fmt + 1`) — on Win64 in the home area or above it (`&[entry+40]` after
 ///   four named arguments), on x86 the cdecl stack (`lea eax, [ebp+0Ch]`).
-/// - A prototype without (`Some(false)`): never; the escape is a named
-///   parameter's address (`basicgetobjname(p, &pc, ...)`), its object widened
-///   like any other ([`escape_tops`]).
+/// - A prototype without (`Some(false)`), or none and a callee-cleanup
+///   purge (`ret N`, [`Signature::purge`]: stdcall, fastcall, thiscall — a
+///   variadic function cannot pop arguments it does not know): never; the
+///   escape is a named parameter's address (`basicgetobjname(p, &pc, ...)`),
+///   its object widened like any other ([`escape_tops`]).
 /// - No prototype: `k` at or above the end of every parameter known named
 ///   ([`named_end`]). In the Win64 home area only in the `va_start` shape:
 ///   every home slot from `k` to the area's end holds its own register's
@@ -42,6 +43,9 @@ pub(in crate::c_print) struct Declared {
 /// walking on past it through the caller's arguments (`vlog(&fmt)`, an
 /// address of the last named parameter in an old-style variadic function)
 /// is not told apart from `g(&a)` without a prototype — an accepted risk.
+/// `escaped`: the escape set of the C ([`Escaped`]), for the stores that
+/// hand the address on ([`site`]).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn va_start(
     high: &HighFunc,
     abi: &Abi,
@@ -50,105 +54,242 @@ pub(super) fn va_start(
     sig: &Signature,
     prologue: &[Stmt],
     declared: Declared,
+    escaped: &Escaped,
 ) -> Option<i64> {
     let ptr = i64::from(abi.ptr);
     let home_end = ptr + abi.shadow;
     let incoming = |k: i64| k >= ptr && !high.aligned_end.is_some_and(|a| k <= a);
-    escapes.iter().copied().filter(|&k| incoming(k)).find(|&k| match declared.variadic {
+    let variadic = declared.variadic.or((sig.purge > 0).then_some(false));
+    escapes.iter().copied().filter(|&k| incoming(k)).find(|&k| match variadic {
         Some(true) => k >= declared.named_end,
         Some(false) => false,
         None => {
             let shape = k >= home_end
                 || (k..home_end).step_by(usize::from(abi.ptr)).all(|o| spilled.contains(&o));
-            shape && k >= named_end(high, abi, sig, prologue, k)
+            shape && k >= named_end(high, abi, sig, prologue, k, escaped)
         }
     })
 }
 
+/// The end of the pointer-sized incoming slot holding the last byte of
+/// `[o, o + w)`: a byte read at `+5` names the slot `[4, 8)`, not `[4, 12)`.
+fn slot_end(o: i64, w: i64, ptr: i64) -> i64 {
+    let end = o.saturating_add(w.max(1));
+    end.saturating_add(ptr - 1) / ptr * ptr
+}
+
 /// Without a prototype, the end (frame offset) of the parameters known
-/// named when the address `k` escapes: the incoming slots the function
-/// reads before the escape on some path ([`reads_before`]), and the stack
-/// parameters the signature confirms ([`ParamLoc::Stack`],
-/// [`Confidence::Confirmed`]: not a hypothesis from the stack arguments
-/// callers push, which for a variadic function are its `...`), each slot
-/// rounded up to a pointer. A read of a slot only after the escape is no evidence:
-/// an inlined `va_arg` reads the same slots (`lea rdx, [rsp+16]; call
-/// vlog; mov eax, [rsp+16]`). A Win64 register parameter is no evidence
-/// either: callers passing the variadic registers make the signature infer
-/// them (`lua_pushfstring(L, fmt, a, b)` gives `r8`, `r9`). On x86 the
-/// signature confirms every stack slot the function reads, after the escape
-/// too: an inlined `va_arg` after the call is missed there — the accepted
-/// risk of [`va_start`].
-fn named_end(high: &HighFunc, abi: &Abi, sig: &Signature, prologue: &[Stmt], k: i64) -> i64 {
+/// named when the address `k` escapes, each slot to its pointer-sized end
+/// ([`slot_end`]):
+/// - the incoming slots read where no escape of `k` has run yet
+///   ([`Sites::before`]). A read that may run after an escape is no
+///   evidence: an inlined `va_arg` reads the same slots (`lea rdx,
+///   [rsp+16]; call vlog; mov eax, [rsp+16]`), on a path around the call or
+///   in the next round of a loop too;
+/// - the stack parameters the signature confirms ([`ParamLoc::Stack`],
+///   [`Confidence::Confirmed`]: not a hypothesis from the stack arguments
+///   callers push, which for a variadic function are its `...`) — unless the
+///   function reads the slot only where an escape may have run: the
+///   signature confirms every slot read, after the escape too;
+/// - the incoming slots written on every path from the entry to every
+///   escape site, before it ([`written_before`]): a local reusing an
+///   argument slot (`va_start` never writes the `...` area), so every slot
+///   below it is named too.
+///
+/// A Win64 register parameter is no evidence: callers passing the variadic
+/// registers make the signature infer them (`lua_pushfstring(L, fmt, a, b)`
+/// gives `r8`, `r9`).
+fn named_end(
+    high: &HighFunc,
+    abi: &Abi,
+    sig: &Signature,
+    prologue: &[Stmt],
+    k: i64,
+    escaped: &Escaped,
+) -> i64 {
     let ptr = i64::from(abi.ptr);
-    let round = |o: i64, w: i64| o.saturating_add((w.max(ptr) + ptr - 1) / ptr * ptr);
+    let sites = Sites::new(high, abi, k, escaped);
+    let mut before = Vec::new();
+    for s in prologue {
+        slot_reads(high, abi, s, &mut before);
+    }
+    let mut all = before.clone();
+    for (bi, b) in high.blocks.iter().enumerate() {
+        for (si, s) in b.stmts.iter().enumerate() {
+            slot_reads(high, abi, s, &mut all);
+            if sites.before(bi, si) {
+                slot_reads(high, abi, s, &mut before);
+            }
+        }
+    }
+    before.retain(|&(o, _)| o >= ptr);
+    all.retain(|&(o, _)| o >= ptr);
+    let overlaps = |set: &[(i64, u16)], o: i64, w: i64| {
+        let end = o.saturating_add(w.max(1));
+        set.iter().any(|&(a, b)| a < end && o < a.saturating_add(i64::from(b.max(1))))
+    };
     let params = sig.params.iter().filter_map(|q| match q.loc {
-        ParamLoc::Stack { offset } if q.confidence == Confidence::Confirmed => {
-            Some(round(offset, i64::from(q.size)))
+        ParamLoc::Stack { offset }
+            if q.confidence == Confidence::Confirmed
+                && (overlaps(&before, offset, i64::from(q.size))
+                    || !overlaps(&all, offset, i64::from(q.size))) =>
+        {
+            Some(slot_end(offset, i64::from(q.size), ptr))
         }
         _ => None,
     });
-    let reads =
-        reads_before(high, abi, prologue, k).into_iter().map(|(o, w)| round(o, i64::from(w)));
-    params.chain(reads).fold(ptr, i64::max)
+    let reads = before.iter().map(|&(o, w)| slot_end(o, i64::from(w), ptr));
+    let written = written_before(high, abi, prologue, &sites);
+    let written = written.into_iter().map(|b| slot_end(b, 1, ptr));
+    params.chain(reads).chain(written).fold(ptr, i64::max)
 }
 
-/// Incoming-slot reads (`(offset, width)`, above the return address) that
-/// run before the escape of `k` on some path: in the prologue, in a block
-/// the entry reaches without passing an escape site of `k` ([`site`]), or
-/// in such a site itself or before it in its block (a call's arguments are
-/// read before the call). No site found at all: only the prologue's reads —
-/// the refusal is the safe side.
-fn reads_before(high: &HighFunc, abi: &Abi, prologue: &[Stmt], k: i64) -> Vec<(i64, u16)> {
-    let ptr = i64::from(abi.ptr);
-    let mut out = Vec::new();
-    for s in prologue {
-        slot_reads(high, abi, s, &mut out);
-    }
-    let Some(entry) = high.entry.and_then(|id| high.blocks.iter().position(|b| b.id == id)) else {
-        return out;
-    };
-    // Frame slots the address is stored into (`ap = &fmt + 1`, an outgoing
-    // argument pushed): a call reading one passes the address on.
-    let carriers: BTreeSet<i64> = high
-        .blocks
-        .iter()
-        .flat_map(|b| &b.stmts)
-        .filter_map(|s| match s {
-            Stmt::Store { addr, val, class, .. } if holds(high, abi, *val, k, &BTreeSet::new()) => {
-                frame_slot(high, *addr, *class, abi)
+/// The escape sites of `k` ([`site`]) and the statements that may run
+/// after one.
+struct Sites {
+    /// Block index → the first site in the block.
+    first: Vec<Option<usize>>,
+    /// Blocks a site's successors reach: every statement may run after an
+    /// escape (a path around the site joins, a loop comes round).
+    after: Vec<bool>,
+    /// Blocks the entry reaches.
+    live: Vec<bool>,
+    /// Block index of the entry.
+    entry: Option<usize>,
+}
+
+impl Sites {
+    fn new(high: &HighFunc, abi: &Abi, k: i64, escaped: &Escaped) -> Sites {
+        let n = high.blocks.len();
+        let index: HashMap<BlockId, usize> =
+            high.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        // Frame slots the address is stored into (`ap = &fmt + 1`, an
+        // outgoing argument pushed): a call reading one passes the address on.
+        let carriers: BTreeSet<i64> = high
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .filter_map(|s| match s {
+                Stmt::Store { addr, val, class, .. }
+                    if holds(high, abi, *val, k, &BTreeSet::new()) =>
+                {
+                    frame_slot(high, *addr, *class, abi)
+                }
+                _ => None,
+            })
+            .collect();
+        let first: Vec<Option<usize>> = high
+            .blocks
+            .iter()
+            .map(|b| b.stmts.iter().position(|s| site(high, abi, s, k, &carriers, escaped)))
+            .collect();
+        let succs = |bi: usize| {
+            high.blocks[bi].succs.iter().filter_map(|s| index.get(s).copied()).collect::<Vec<_>>()
+        };
+        let reach = |mut work: Vec<usize>| {
+            let mut seen = vec![false; n];
+            while let Some(bi) = work.pop() {
+                if !std::mem::replace(&mut seen[bi], true) {
+                    work.extend(succs(bi));
+                }
             }
-            _ => None,
-        })
-        .collect();
-    let sites = |b: &HighBlock| b.stmts.iter().position(|s| site(high, abi, s, k, &carriers));
-    if !high.blocks.iter().any(|b| sites(b).is_some()) {
-        out.retain(|&(o, _)| o >= ptr);
-        return out;
+            seen
+        };
+        let entry = high.entry.and_then(|id| index.get(&id).copied());
+        let live = reach(entry.into_iter().collect());
+        let from_sites = (0..n).filter(|&bi| first[bi].is_some()).flat_map(succs).collect();
+        Sites { after: reach(from_sites), first, live, entry }
     }
-    let mut seen = vec![false; high.blocks.len()];
-    let mut work = vec![entry];
-    seen[entry] = true;
-    while let Some(bi) = work.pop() {
-        let b = &high.blocks[bi];
-        let site = sites(b);
-        let upto = site.map_or(b.stmts.len(), |i| i + 1);
-        for s in &b.stmts[..upto] {
-            slot_reads(high, abi, s, &mut out);
+
+    /// Some site exists. None found at all: no statement counts as run
+    /// before the escape, only the prologue — the refusal is the safe side.
+    fn any(&self) -> bool {
+        self.first.iter().any(Option::is_some)
+    }
+
+    /// Statement `si` of block `bi` runs only before every escape: the entry
+    /// reaches the block, no site's successors do, and it is no later than
+    /// the block's first site (a call's arguments are read before the call).
+    fn before(&self, bi: usize, si: usize) -> bool {
+        self.any() && self.live[bi] && !self.after[bi] && self.first[bi].is_none_or(|f| si <= f)
+    }
+}
+
+/// Incoming bytes (frame offsets above the return address) written on every
+/// path from the entry to every escape site, before it: a must-write
+/// dataflow over the blocks the entry reaches, the prologue's stores at the
+/// entry. Not counted: a Win64 home slot's own register spilled into it
+/// ([`own_spill`], the `va_start` spills themselves). No site, or no fixed
+/// point within the bound: nothing — the refusal is the safe side.
+fn written_before(high: &HighFunc, abi: &Abi, prologue: &[Stmt], sites: &Sites) -> BTreeSet<i64> {
+    const MAX_WIDTH: i64 = 64;
+    let ptr = i64::from(abi.ptr);
+    let Some(entry) = sites.entry.filter(|_| sites.any()) else { return BTreeSet::new() };
+    let writes = |s: &Stmt, set: &mut BTreeSet<i64>| {
+        let Stmt::Store { addr, size, class, .. } = s else { return };
+        let Some(o) = frame_slot(high, *addr, *class, abi) else { return };
+        let incoming = o >= ptr && !high.aligned_end.is_some_and(|a| o <= a);
+        if incoming && own_spill(high, abi, s).is_none() {
+            set.extend(o..o.saturating_add(i64::from(*size).clamp(1, MAX_WIDTH)));
         }
-        if site.is_some() {
+    };
+    let n = high.blocks.len();
+    let index: HashMap<BlockId, usize> =
+        high.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let mut preds = vec![Vec::new(); n];
+    for (bi, b) in high.blocks.iter().enumerate().filter(|&(bi, _)| sites.live[bi]) {
+        for s in b.succs.iter().filter_map(|s| index.get(s).copied()) {
+            preds[s].push(bi);
+        }
+    }
+    let mut at_entry = BTreeSet::new();
+    for s in prologue {
+        writes(s, &mut at_entry);
+    }
+    let meet = |acc: Option<BTreeSet<i64>>, x: &BTreeSet<i64>| match acc {
+        None => Some(x.clone()),
+        Some(a) => Some(a.intersection(x).copied().collect()),
+    };
+    // `None`: not reached yet (every byte, the meet's identity).
+    let mut ins: Vec<Option<BTreeSet<i64>>> = vec![None; n];
+    let mut outs: Vec<Option<BTreeSet<i64>>> = vec![None; n];
+    let mut converged = false;
+    for _ in 0..n.saturating_mul(4).saturating_add(8) {
+        let mut changed = false;
+        for bi in (0..n).filter(|&bi| sites.live[bi]) {
+            let seed = (bi == entry).then(|| at_entry.clone());
+            let inn = preds[bi].iter().filter_map(|&p| outs[p].as_ref()).fold(seed, meet);
+            let Some(inn) = inn else { continue };
+            let mut out = inn.clone();
+            for s in &high.blocks[bi].stmts {
+                writes(s, &mut out);
+            }
+            ins[bi] = Some(inn);
+            if outs[bi].as_ref() != Some(&out) {
+                outs[bi] = Some(out);
+                changed = true;
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return BTreeSet::new();
+    }
+    let mut common: Option<BTreeSet<i64>> = None;
+    for (bi, f) in sites.first.iter().enumerate().filter_map(|(bi, f)| Some((bi, (*f)?))) {
+        if !sites.live[bi] {
             continue;
         }
-        for succ in &b.succs {
-            if let Some(i) = high.blocks.iter().position(|x| x.id == *succ)
-                && !std::mem::replace(&mut seen[i], true)
-            {
-                work.push(i);
-            }
+        let mut w = ins[bi].clone().unwrap_or_default();
+        for s in &high.blocks[bi].stmts[..f] {
+            writes(s, &mut w);
         }
+        common = meet(common, &w);
     }
-    out.retain(|&(o, _)| o >= ptr);
-    out
+    common.unwrap_or_default()
 }
 
 /// The expression roots of a statement.
@@ -172,14 +313,25 @@ fn roots(s: &Stmt) -> Vec<ExprId> {
 /// `s` hands the address `k` to others: a call whose argument or target
 /// holds it ([`holds`]), a store of it outside the frame, a return of it.
 /// A store into a frame slot (`ap`, an outgoing argument pushed before the
-/// others are read) only makes the slot a carrier, read by the call.
-fn site(high: &HighFunc, abi: &Abi, s: &Stmt, k: i64, carriers: &BTreeSet<i64>) -> bool {
+/// others are read) only makes the slot a carrier, read by the call —
+/// unless the slot lies in an escaped object ([`Escaped::reaches`]: `s.ap =
+/// &fmt + 1; g(&s)`), whose receiver reads the address out of it.
+fn site(
+    high: &HighFunc,
+    abi: &Abi,
+    s: &Stmt,
+    k: i64,
+    carriers: &BTreeSet<i64>,
+    escaped: &Escaped,
+) -> bool {
     match s {
         Stmt::Call { .. } | Stmt::Return { .. } => {
             roots(s).into_iter().any(|e| holds(high, abi, e, k, carriers))
         }
-        Stmt::Store { addr, val, class, .. } => {
-            frame_slot(high, *addr, *class, abi).is_none() && holds(high, abi, *val, k, carriers)
+        Stmt::Store { addr, val, size, class, .. } => {
+            holds(high, abi, *val, k, carriers)
+                && frame_slot(high, *addr, *class, abi)
+                    .is_none_or(|c| escaped.reaches(c, i64::from(*size)))
         }
         Stmt::Assign { .. } | Stmt::Branch { .. } | Stmt::JumpInd { .. } => false,
     }
@@ -236,35 +388,35 @@ fn slot_reads(high: &HighFunc, abi: &Abi, s: &Stmt, out: &mut Vec<(i64, u16)>) {
 /// slot of the entry value of the integer or float register whose home it is
 /// ([`crate::signature`] `varargs` sees the same shape in SSA).
 pub(super) fn own_spills(high: &HighFunc, abi: &Abi) -> BTreeSet<i64> {
+    high.blocks.iter().flat_map(|b| &b.stmts).filter_map(|s| own_spill(high, abi, s)).collect()
+}
+
+/// The home slot `s` spills its own register's entry value into
+/// ([`own_spills`]).
+fn own_spill(high: &HighFunc, abi: &Abi, s: &Stmt) -> Option<i64> {
     let ptr = i64::from(abi.ptr);
-    let mut out = BTreeSet::new();
     if abi.shadow == 0 {
-        return out;
+        return None;
     }
-    for s in high.blocks.iter().flat_map(|b| &b.stmts) {
-        let Stmt::Store { addr, val, class, .. } = s else { continue };
-        let Some(k) = frame_slot(high, *addr, *class, abi) else { continue };
-        if !(ptr..ptr + abi.shadow).contains(&k) || k % ptr != 0 {
-            continue;
-        }
-        let i = (k / ptr - 1) as usize;
-        let mut e = *val;
-        for _ in 0..MAX_CHAIN {
-            e = match high.expr(e) {
-                ExprKind::Op { code: OpCode::Copy | OpCode::IntZExt, args, .. } => args[0],
-                ExprKind::Op { code: OpCode::SubPiece, args, .. }
-                    if args.get(1).and_then(|&c| as_const(high, c)) == Some(0) =>
-                {
-                    args[0]
-                }
-                _ => break,
-            };
-        }
-        let ExprKind::Var(v) = *high.expr(e) else { continue };
-        let owners = [abi.int_args.get(i), abi.float_args.get(i)];
-        if owners.iter().flatten().any(|r| high.entry_values.contains(&(v, r.offset))) {
-            out.insert(k);
-        }
+    let Stmt::Store { addr, val, class, .. } = s else { return None };
+    let k = frame_slot(high, *addr, *class, abi)?;
+    if !(ptr..ptr + abi.shadow).contains(&k) || k % ptr != 0 {
+        return None;
     }
-    out
+    let i = (k / ptr - 1) as usize;
+    let mut e = *val;
+    for _ in 0..MAX_CHAIN {
+        e = match high.expr(e) {
+            ExprKind::Op { code: OpCode::Copy | OpCode::IntZExt, args, .. } => args[0],
+            ExprKind::Op { code: OpCode::SubPiece, args, .. }
+                if args.get(1).and_then(|&c| as_const(high, c)) == Some(0) =>
+            {
+                args[0]
+            }
+            _ => break,
+        };
+    }
+    let ExprKind::Var(v) = *high.expr(e) else { return None };
+    let owners = [abi.int_args.get(i), abi.float_args.get(i)];
+    owners.iter().flatten().any(|r| high.entry_values.contains(&(v, r.offset))).then_some(k)
 }

@@ -8,25 +8,53 @@ mod common;
 use common::{budget, build};
 use iced_x86::code_asm::*;
 use vect_decomp::{
-    Abi, Confidence, Decompiled, DiagnosticKind, Return, Signature, ValueKind, analyze_frame,
-    build_high, build_structure, emit_c, types_for_func,
+    Abi, Confidence, Decompiled, DiagnosticKind, Param, ParamLoc, Return, Signature, ValueKind,
+    analyze_frame, build_high, build_structure, emit_c, infer_signature, types_for_func,
 };
 use vect_types::{Prototype, Type, TypeStore};
+
+/// Which signature the function gets.
+#[derive(Clone)]
+enum Sig {
+    /// [`Signature::bottom`] with an integer return: no parameters, no purge.
+    Bottom,
+    /// The production inference ([`infer_signature`]): confirmed stack
+    /// slots, the purge of `ret N`.
+    Inferred,
+    /// Given by hand.
+    Given(Signature),
+}
 
 fn printed(
     bits: u32,
     proto: Option<&(TypeStore, Prototype)>,
     f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
 ) -> Decompiled {
+    printed_with(bits, proto, Sig::Bottom, f)
+}
+
+fn printed_with(
+    bits: u32,
+    proto: Option<&(TypeStore, Prototype)>,
+    sig: Sig,
+    f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+) -> Decompiled {
     let ssa = build(bits, f);
     let abi = Abi::for_bits(bits);
     let frame = analyze_frame(&ssa, &abi, budget()).value;
-    let mut sig = Signature::bottom(&abi);
-    sig.ret = Some(Return {
-        kind: ValueKind::Int,
-        size: (bits / 8) as u16,
-        confidence: Confidence::Confirmed,
-    });
+    let sig = match sig {
+        Sig::Bottom => {
+            let mut sig = Signature::bottom(&abi);
+            sig.ret = Some(Return {
+                kind: ValueKind::Int,
+                size: (bits / 8) as u16,
+                confidence: Confidence::Confirmed,
+            });
+            sig
+        }
+        Sig::Inferred => infer_signature(&ssa, &frame, &abi, &[], &[], budget()).value,
+        Sig::Given(sig) => sig,
+    };
     let high = build_high(&ssa, &frame, &abi, &sig, &[], budget());
     assert!(high.done, "{:?}", high.diagnostics);
     let st = build_structure(&high.value, Some(&ssa), None, budget());
@@ -155,4 +183,273 @@ fn x86_the_address_of_a_named_parameter_is_not_refused() {
     assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
     let c = printed(32, Some(&prototype(32, 1, false)), body);
     assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// The Win64 `va_start` of
+/// [`x64_a_home_slot_read_only_after_the_escape_is_no_named_parameter`] with
+/// the call on one arm only (`/O2`: `if (c) vlog(&fmt + 1); return
+/// va_arg(ap, int);`): the read after the join runs after the escape on one
+/// path, so it names no parameter even though the other path bypasses the
+/// call. Refused.
+#[test]
+fn x64_a_read_after_a_join_around_the_escape_is_no_named_parameter() {
+    let c = printed(64, None, |a| {
+        let mut skip = a.create_label();
+        a.mov(qword_ptr(rsp + 16), rdx)?;
+        a.mov(qword_ptr(rsp + 24), r8)?;
+        a.mov(qword_ptr(rsp + 32), r9)?;
+        a.sub(rsp, 40)?;
+        a.test(ecx, ecx)?;
+        a.je(skip)?;
+        a.lea(rdx, qword_ptr(rsp + 56))?;
+        a.call(0x1_4000_2000)?;
+        a.set_label(&mut skip)?;
+        a.mov(eax, dword_ptr(rsp + 56))?;
+        a.add(rsp, 40)?;
+        a.ret()
+    });
+    assert!(refused_at(&c, 16), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// The same read in a loop header, the escape in the loop body: the header
+/// runs again after the call. Refused.
+#[test]
+fn x64_a_loop_header_read_again_after_the_escape_is_no_named_parameter() {
+    let c = printed(64, None, |a| {
+        let mut top = a.create_label();
+        let mut done = a.create_label();
+        a.mov(qword_ptr(rsp + 16), rdx)?;
+        a.mov(qword_ptr(rsp + 24), r8)?;
+        a.mov(qword_ptr(rsp + 32), r9)?;
+        a.sub(rsp, 40)?;
+        a.set_label(&mut top)?;
+        a.mov(eax, dword_ptr(rsp + 56))?;
+        a.test(eax, eax)?;
+        a.je(done)?;
+        a.lea(rdx, qword_ptr(rsp + 56))?;
+        a.call(0x1_4000_2000)?;
+        a.jmp(top)?;
+        a.set_label(&mut done)?;
+        a.add(rsp, 40)?;
+        a.ret()
+    });
+    assert!(refused_at(&c, 16), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// x86 without a prototype: a byte read at `[entry+5]` names the slot
+/// `[4, 8)`, not more — `&[entry+8]` handed on is past it. Refused.
+#[test]
+fn x86_an_unaligned_read_names_only_its_own_slot() {
+    let c = printed(32, None, |a| {
+        a.movzx(eax, byte_ptr(esp + 5))?;
+        a.lea(ecx, dword_ptr(esp + 8))?;
+        a.push(ecx)?;
+        a.push(eax)?;
+        a.call(0x40_2000)?;
+        a.add(esp, 8)?;
+        a.ret()
+    });
+    assert!(refused_at(&c, 8), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// x86 `g(&b)` from a function nothing tells named but its `ret 8`: a
+/// callee-cleanup function is never variadic, so the address is a named
+/// parameter's. The same body with a plain `ret` is refused.
+#[test]
+fn x86_a_callee_cleanup_function_is_not_variadic() {
+    let body = |purge: bool| {
+        move |a: &mut CodeAssembler| {
+            a.lea(eax, dword_ptr(esp + 8))?;
+            a.push(eax)?;
+            a.call(0x40_2000)?;
+            a.add(esp, 4)?;
+            if purge { a.ret_1(8) } else { a.ret() }
+        }
+    };
+    let c = printed_with(32, None, Sig::Inferred, body(true));
+    assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
+    let c = printed_with(32, None, Sig::Inferred, body(false));
+    assert!(refused_at(&c, 8), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// x86 `b = 5; g(&b)`: an incoming slot written on every path before its
+/// address escapes is a local reusing the argument slot (`va_start` never
+/// writes the `...` area) — no refusal. Written on one path only, or not at
+/// all: refused.
+#[test]
+fn x86_an_incoming_slot_written_before_the_escape_is_a_local() {
+    let c = printed(32, None, |a| {
+        a.mov(dword_ptr(esp + 8), 5)?;
+        a.lea(eax, dword_ptr(esp + 8))?;
+        a.push(eax)?;
+        a.call(0x40_2000)?;
+        a.add(esp, 4)?;
+        a.ret()
+    });
+    assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
+    let c = printed(32, None, |a| {
+        let mut skip = a.create_label();
+        a.mov(ecx, dword_ptr(esp + 4))?;
+        a.test(ecx, ecx)?;
+        a.je(skip)?;
+        a.mov(dword_ptr(esp + 8), 5)?;
+        a.set_label(&mut skip)?;
+        a.lea(eax, dword_ptr(esp + 8))?;
+        a.push(eax)?;
+        a.call(0x40_2000)?;
+        a.add(esp, 4)?;
+        a.ret()
+    });
+    assert!(refused_at(&c, 8), "{:?}\n{}", c.diagnostics, c.text);
+    let c = printed(32, None, |a| {
+        a.lea(eax, dword_ptr(esp + 8))?;
+        a.push(eax)?;
+        a.call(0x40_2000)?;
+        a.add(esp, 4)?;
+        a.ret()
+    });
+    assert!(refused_at(&c, 8), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// lua x86 `/O2` `lstop(L, ar)` (0x422e00) without the PDB: `lua_sethook(L,
+/// 0, 0, 0)`, then the unused `ar` slot reused as the `fmt` of a sibling
+/// tail jump to `luaL_error`. A store into an incoming slot followed by a
+/// tail jump hands no address on: no refusal, and nothing read undefined.
+#[test]
+fn x86_lstop_storing_a_tail_call_argument_into_an_incoming_slot_is_not_refused() {
+    let c = printed_with(32, None, Sig::Inferred, |a| {
+        a.push(0)?;
+        a.push(0)?;
+        a.push(0)?;
+        a.push(dword_ptr(esp + 0x10))?;
+        a.call(0x40_BA60)?;
+        a.add(esp, 0x10)?;
+        a.mov(dword_ptr(esp + 8), 0x43_00B4)?;
+        a.jmp(0x40_3630)
+    });
+    assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
+    assert!(
+        !c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::UndefinedRead),
+        "{:?}\n{}",
+        c.diagnostics,
+        c.text
+    );
+}
+
+/// The same `lstop` with the body of `luaL_error` reached by the jump inside
+/// the function, as the CFG of the image follows it: `lua_pushvfstring(L,
+/// fmt, &fmt + 1)` is the `va_start` of `luaL_error` itself, past the reused
+/// slot — the callee reads the caller's stack arguments. Refused at 12, the
+/// written `fmt` slot notwithstanding.
+#[test]
+fn x86_lstop_with_the_merged_variadic_sibling_is_refused() {
+    let c = printed_with(32, None, Sig::Inferred, |a| {
+        let mut error = a.create_label();
+        a.push(0)?;
+        a.push(0)?;
+        a.push(0)?;
+        a.push(dword_ptr(esp + 0x10))?;
+        a.call(0x40_BA60)?;
+        a.add(esp, 0x10)?;
+        a.mov(dword_ptr(esp + 8), 0x43_00B4)?;
+        a.jmp(error)?;
+        a.set_label(&mut error)?;
+        a.lea(eax, dword_ptr(esp + 12))?;
+        a.push(eax)?;
+        a.push(dword_ptr(esp + 12))?;
+        a.push(dword_ptr(esp + 12))?;
+        a.call(0x40_2070)?;
+        a.add(esp, 12)?;
+        a.ret()
+    });
+    assert!(refused_at(&c, 12), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// x86 `s.fmt = fmt; s.ap = &fmt + 1; g(&s); h(va_arg(ap), &fmt + 1)`: the
+/// address stored into `s`, whose address escapes, is handed on at that
+/// store — the read after it names no parameter. Refused.
+#[test]
+fn x86_an_address_stored_into_an_escaped_struct_is_handed_on_there() {
+    let c = printed(32, None, |a| {
+        a.sub(esp, 8)?;
+        a.mov(ecx, dword_ptr(esp + 12))?;
+        a.lea(eax, dword_ptr(esp + 16))?;
+        a.mov(dword_ptr(esp + 4), eax)?;
+        a.mov(dword_ptr(esp), ecx)?;
+        a.lea(edx, dword_ptr(esp))?;
+        a.push(edx)?;
+        a.call(0x40_2000)?;
+        a.add(esp, 4)?;
+        a.mov(eax, dword_ptr(esp + 16))?;
+        a.lea(ecx, dword_ptr(esp + 16))?;
+        a.push(ecx)?;
+        a.push(eax)?;
+        a.call(0x40_3000)?;
+        a.add(esp, 16)?;
+        a.ret()
+    });
+    assert!(refused_at(&c, 8), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// x86 `f(a) { g(a, &a); }` with the production signature: `a`, read
+/// before the call, is a confirmed stack parameter at the escaped slot. No
+/// refusal.
+#[test]
+fn x86_a_confirmed_parameter_at_the_escaped_slot_is_named() {
+    let c = printed_with(32, None, Sig::Inferred, |a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.lea(ecx, dword_ptr(esp + 4))?;
+        a.push(ecx)?;
+        a.push(eax)?;
+        a.call(0x40_2000)?;
+        a.add(esp, 8)?;
+        a.ret()
+    });
+    assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// x86 `vlog(&fmt); return va_arg(ap)` with the production signature: the
+/// slot read only after the escape is confirmed by the signature (it
+/// confirms every slot read), which names no parameter. Refused.
+#[test]
+fn x86_a_parameter_confirmed_only_by_a_read_after_the_escape_is_not_named() {
+    let c = printed_with(32, None, Sig::Inferred, |a| {
+        a.lea(eax, dword_ptr(esp + 4))?;
+        a.push(eax)?;
+        a.call(0x40_2000)?;
+        a.add(esp, 4)?;
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.ret()
+    });
+    assert!(refused_at(&c, 4), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// A stack parameter the signature only supposes (`Hypothesis`: callers
+/// push it, which for a variadic function is its `...`) at the escaped
+/// slot names nothing. Refused.
+#[test]
+fn x86_a_hypothesis_parameter_at_the_escaped_slot_is_not_named() {
+    let abi = Abi::for_bits(32);
+    let mut sig = Signature::bottom(&abi);
+    for (index, offset, confidence) in
+        [(0, 4, Confidence::Confirmed), (1, 8, Confidence::Hypothesis)]
+    {
+        sig.params.push(Param {
+            index,
+            loc: ParamLoc::Stack { offset },
+            kind: ValueKind::Int,
+            size: 4,
+            confidence,
+        });
+    }
+    sig.ret = Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Confirmed });
+    let c = printed_with(32, None, Sig::Given(sig), |a| {
+        a.lea(eax, dword_ptr(esp + 8))?;
+        a.push(eax)?;
+        a.push(dword_ptr(esp + 8))?;
+        a.call(0x40_2000)?;
+        a.add(esp, 8)?;
+        a.ret()
+    });
+    assert!(refused_at(&c, 8), "{:?}\n{}", c.diagnostics, c.text);
 }

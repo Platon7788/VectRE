@@ -284,7 +284,6 @@ impl FrameUse {
             fu.memory.access(k, size);
         }
         let spilled = va::own_spills(high, abi);
-        fu.va_start = va::va_start(high, abi, &escapes, &spilled, sig, prologue, declared);
         // A bare stack pointer stored into an escaped object is reachable
         // through it: it escapes too, and its own object may take in more
         // slots — until no stored one lies inside an object.
@@ -303,6 +302,8 @@ impl FrameUse {
             }
         }
         fu.escaped = Escaped { objects: objects.clone(), wild: fu.wild };
+        fu.va_start =
+            va::va_start(high, abi, &escapes, &spilled, sig, prologue, declared, &fu.escaped);
         fu.memory.escape_tops(objects);
         fu.memory.build(&fu.slots, &fu.taken);
         fu
@@ -413,7 +414,8 @@ impl FrameUse {
                     // ((x ^ y) & m)`) is one of its arms: exactly, by a
                     // predicate mask; otherwise moved by an unknown amount,
                     // and the mask's bits are in the result too.
-                    if escaping && let Some(sel) = carry::select(high, &self.defs, code, args) {
+                    if escaping && let Some(sel) = carry::select(high, abi, &self.defs, code, args)
+                    {
                         let moved = moved || !sel.exact;
                         stack.extend(sel.arms.map(|a| (a, true, slack, moved)));
                         stack.push((sel.mask, !sel.exact, 0, moved));
@@ -421,6 +423,11 @@ impl FrameUse {
                     }
                     liveness::printed_operands(high, e, abi, &mut operands);
                     for o in operands.drain(..) {
+                        // `z ^ ((&a ^ y) & m)`: a select of no known shape.
+                        if escaping {
+                            let inner = carry::xor_masked(high, abi, &self.defs, code, o);
+                            stack.extend(inner.into_iter().map(|x| (x, true, slack, true)));
+                        }
                         let carried = escaping
                             .then(|| carry::carried_pointer(high, abi, code, args, size, o))
                             .flatten();

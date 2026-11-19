@@ -185,8 +185,17 @@ pub(super) struct Select {
 ///   in a variable assigned once ([`single_defs`]). The outer `^` alone
 ///   carries no address (`cookie ^ rsp`, [`carried_pointer`]), so the xor
 ///   select is only seen here, before the operands are split.
+///
+/// The difference select is exact only when the `y` inside the difference
+/// is the outer `y`'s value: one node of the same tree (read at the same
+/// time), or a stack address of the same proven offset (the same at any
+/// time). A `y` read through a variable — the difference or the `and` kept
+/// in one, or `y` matched by its definition — may be a later value (`t =
+/// (x - y) & m` before `y` is assigned again, then `y + t`): the arms
+/// escape, by an unknown amount ([`Escaped::wild`]).
 pub(super) fn select(
     high: &HighFunc,
+    abi: &Abi,
     defs: &HashMap<VarId, ExprId>,
     code: OpCode,
     args: &[ExprId],
@@ -202,51 +211,87 @@ pub(super) fn select(
     if args.len() != 2 {
         return None;
     }
+    let ident = |a: ExprId, b: ExprId| peel_copies(high, a) == peel_copies(high, b);
     let same = |a: ExprId, b: ExprId| {
-        peel_copies(high, a) == peel_copies(high, b)
-            || through_var(high, defs, a) == through_var(high, defs, b)
+        ident(a, b) || through_var(high, defs, a) == through_var(high, defs, b)
+    };
+    let invariant = |a: ExprId, b: ExprId| {
+        stack_address(high, a, abi).is_some_and(|o| stack_address(high, b, abi) == Some(o))
     };
     for (y, and) in [(args[0], args[1]), (args[1], args[0])] {
-        let ExprKind::Op { code: OpCode::IntAnd, args: a, .. } =
-            high.expr(through_var(high, defs, and))
-        else {
+        let and_e = through_var(high, defs, and);
+        let ExprKind::Op { code: OpCode::IntAnd, args: a, .. } = high.expr(and_e) else {
             continue;
         };
         if a.len() != 2 {
             continue;
         }
-        for (d, m) in [(a[0], a[1]), (a[1], a[0])] {
+        for (dop, m) in [(a[0], a[1]), (a[1], a[0])] {
             if as_const(high, m).is_some() {
                 continue;
             }
-            let ExprKind::Op { code: c, args: d, .. } = high.expr(through_var(high, defs, d))
-            else {
+            let d_e = through_var(high, defs, dop);
+            let ExprKind::Op { code: c, args: d, .. } = high.expr(d_e) else {
                 continue;
             };
             if *c != diff || d.len() != 2 {
                 continue;
             }
             // `x - y`: the subtrahend is the outer `y`; `x ^ y` either way.
-            let x = if same(d[1], y) {
-                d[0]
+            let (x, inner) = if same(d[1], y) {
+                (d[0], d[1])
             } else if diff == OpCode::IntXor && same(d[0], y) {
-                d[1]
+                (d[1], d[0])
             } else {
                 continue;
             };
-            return Some(Select { arms: [x, y], mask: m, exact: predicate_mask(high, defs, m) });
+            let inline =
+                and_e == peel_copies(high, and) && d_e == peel_copies(high, dop) && ident(inner, y);
+            let exact = predicate_mask(high, defs, m) && (inline || invariant(inner, y));
+            return Some(Select { arms: [x, y], mask: m, exact });
         }
     }
     None
+}
+
+/// Operand `o` of an `^` no [`select`] explains, `(d) & m` with `d` an `^`
+/// or a `-` of a stack value (`z ^ ((&a ^ y) & m)`, possibly through
+/// variables assigned once): the stack values of `d`, whose addresses may be
+/// in the result moved by an unknown amount ([`Escaped::wild`]) — the `^`
+/// alone carries none ([`carried_pointer`]).
+pub(super) fn xor_masked(
+    high: &HighFunc,
+    abi: &Abi,
+    defs: &HashMap<VarId, ExprId>,
+    code: OpCode,
+    o: ExprId,
+) -> Vec<ExprId> {
+    if code != OpCode::IntXor {
+        return Vec::new();
+    }
+    let ExprKind::Op { code: OpCode::IntAnd, args, .. } = high.expr(through_var(high, defs, o))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &a in args {
+        if let ExprKind::Op { code: OpCode::IntXor | OpCode::IntSub, args: d, .. } =
+            high.expr(through_var(high, defs, a))
+        {
+            out.extend(d.iter().copied().filter(|&x| expr_is_sp_fp(high, x, abi)));
+        }
+    }
+    out
 }
 
 /// A store address that may point into the frame though it names no slot:
 /// a stack address or a stack variable reached through operations that carry
 /// an address ([`carried_pointer`], a select by [`select`], a masked
 /// difference) — `[rsp+rax*8+8]`, a `cmov` select of `&a` and a foreign
-/// pointer, `y ^ ((&a ^ y) & m)`. Such a store may write any slot (the
-/// stores' own checks of [`super::super::param_copies`] and
-/// [`super::super::param_proof`]). `defs`: [`single_defs`] of the same High.
+/// pointer, `y ^ ((&a ^ y) & m)`, `z ^ ((&a ^ y) & m)` ([`xor_masked`]).
+/// Such a store may write any slot (the stores' own checks of
+/// [`super::super::param_copies`] and [`super::super::param_proof`]).
+/// `defs`: [`single_defs`] of the same High.
 pub(in crate::c_print) fn may_point_into_frame(
     high: &HighFunc,
     abi: &Abi,
@@ -265,7 +310,7 @@ pub(in crate::c_print) fn may_point_into_frame(
         match *high.expr(e) {
             ExprKind::Var(v) if high.is_stack_var(v, abi) => return true,
             ExprKind::Op { code, ref args, size } => {
-                if let Some(sel) = select(high, defs, code, args) {
+                if let Some(sel) = select(high, abi, defs, code, args) {
                     stack.extend(sel.arms);
                     if !sel.exact {
                         stack.push(sel.mask);
@@ -273,6 +318,7 @@ pub(in crate::c_print) fn may_point_into_frame(
                     continue;
                 }
                 for &o in args {
+                    stack.extend(xor_masked(high, abi, defs, code, o));
                     if carried_pointer(high, abi, code, args, size, o).is_some() {
                         stack.push(o);
                     }
