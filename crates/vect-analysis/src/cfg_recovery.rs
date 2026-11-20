@@ -148,6 +148,9 @@ pub(crate) fn recover_cfg_and_insns(
     // Инструкции, на которых спуск оборвался по нулевой заливке
     // (`is_zero_fill`): байтов во втором проходе нет, только адреса.
     let mut zero_fill: ImageHashSet<u64> = ImageHashSet::default();
+    // Цели переходов, на которых спуск остановился как на хвостовом вызове
+    // ([`Extent::foreign`]).
+    let mut stopped: Vec<u64> = Vec::new();
 
     loop {
         while let Some(mut addr) = queue.pop() {
@@ -188,10 +191,13 @@ pub(crate) fn recover_cfg_and_insns(
                 if let Some(target) = d.target
                     && matches!(d.flow, Flow::Jump | Flow::CondJump)
                     && within(target)
-                    && !extent.foreign(target)
                 {
-                    leaders.insert(target);
-                    queue.push(target);
+                    if extent.foreign(target, d.flow == Flow::CondJump) {
+                        stopped.push(target);
+                    } else {
+                        leaders.insert(target);
+                        queue.push(target);
+                    }
                 }
 
                 if d.flow == Flow::IndirectJump {
@@ -256,6 +262,18 @@ pub(crate) fn recover_cfg_and_insns(
         for t in extra {
             leaders.insert(t);
             queue.push(t);
+        }
+    }
+    // Стоп, до которого спуск всё же дошёл своим путём — проваливанием или
+    // условным переходом (`ja default` перед таблицей `switch`), — код этой
+    // функции, а «начало» на нём — метка, названная эвристикой (слот
+    // таблицы, пролог): переход туда — дуга, а не хвост. Тело за меткой уже
+    // пройдено тем путём; не хватает только лидера, иначе безусловный `jmp`
+    // уходил бы в середину своего блока без дуги (а с лидером от
+    // проваливания — в начало блока без дуги).
+    for t in stopped {
+        if insns.contains_key(&t) {
+            leaders.insert(t);
         }
     }
 

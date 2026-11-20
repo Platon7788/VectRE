@@ -193,12 +193,14 @@ pub(crate) fn frame_of<'db>(
             );
         }
     };
-    analyze_frame_with(
+    let mut fr = analyze_frame_with(
         ssa,
         &abi_of(db, img),
         crate::queries::noreturn_calls(db, img, f),
         Budget::deterministic(Profile::Default),
-    )
+    );
+    crate::purge_query::inherit_tail_purge(db, img, f, &mut fr.value);
+    fr
 }
 
 /// VIR-High функции `f` (B2/G): SSA после проходов, кадр, сигнатура

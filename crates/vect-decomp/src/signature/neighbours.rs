@@ -93,6 +93,43 @@ pub(super) fn from_callees(
     Ok(())
 }
 
+/// Evidence from each tail jump's stack parameters. At a tail jump with the
+/// SP at its entry value (`Rel::Known(0)`) the target reads its stack
+/// parameters at this function's own incoming offsets: a parameter there is
+/// this function's parameter at the same offset — unless the function
+/// writes that slot anywhere (then the target gets the written value, as
+/// `lstop` passes its own `"interrupted!"` in its second argument slot), or
+/// the target only guesses it (a variadic callee's callers pass its `...`).
+pub(super) fn from_tail_stack(
+    frame: &Frame,
+    abi: &Abi,
+    convention: Convention,
+    callees: &[(u64, &Signature)],
+    evidence: &mut Evidence,
+) {
+    for &(at, sp) in &frame.tails {
+        if sp != Rel::Known(0) {
+            continue;
+        }
+        let Some(&(_, sig)) =
+            callees.iter().find(|&&(a, s)| a == at && s.confidence != Confidence::Unknown)
+        else {
+            continue;
+        };
+        for p in sig.params.iter().filter(|p| p.confidence != Confidence::Hypothesis) {
+            let ParamLoc::Stack { offset } = p.loc else { continue };
+            if slot_at(frame, offset).is_some_and(|s| s.writes > 0 || s.opaque()) {
+                continue;
+            }
+            if let Some(index) =
+                (0..MAX_PARAMS).find(|&i| abi.stack_arg_offset(convention, i) == Some(offset))
+            {
+                evidence.add(index, p.kind, p.confidence);
+            }
+        }
+    }
+}
+
 /// Add each caller's placements to `evidence`, except register positions the
 /// function provably never reads ([`unread_registers`]). Always as
 /// [`Confidence::Hypothesis`], never confirmed: for a variadic callee what

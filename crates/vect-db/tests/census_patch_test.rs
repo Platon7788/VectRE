@@ -64,9 +64,11 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], addr: u64, 
                 // `vir_low`/`vir_ssa_raw` — по дороге к вердикту; с задачи 3b
                 // туда же `call_purges` → `functions`/`stack_effect`: таблица
                 // снятий пересчитывается, когда меняется список функций, и
-                // откатывается по дате, если не изменилась.
-                "vir_low" | "vir_ssa_raw" | "call_purges" | "stack_effect" | "functions"
-                | "discovery_split" | "hole_functions" => {}
+                // откатывается по дате, если не изменилась. Снятие наследуется
+                // по хвостам — через `own_exits` звеньев (tail-stops), с тем же
+                // откатом по дате.
+                "vir_low" | "vir_ssa_raw" | "call_purges" | "stack_effect" | "own_exits"
+                | "functions" | "discovery_split" | "hole_functions" => {}
                 other => panic!("{other} re-executed for {entry:#x}"),
             }
         }

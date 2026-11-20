@@ -161,6 +161,7 @@ pub mod slot;
 mod ssa_census_query;
 pub(crate) mod strings_query;
 mod summary_query;
+mod tail_stops;
 mod vtable_rows;
 mod warm;
 mod working_set;
@@ -247,6 +248,7 @@ pub use strings_query::{
     FoundString, MIN_LEN, StringKind, all_strings, listing_strings, referenced_strings,
     string_at_reference, strings, strings_with_refs,
 };
+pub use tail_stops::{is_tail_stop, tail_stop_starts};
 /// Версия обнаружения для штампа индекса функций (F10).
 pub use vect_analysis::DISCOVERY_ANALYZER;
 pub use vtable_rows::{VtableRow, VtableSlot, VtableSource, rdex_word, vtable_rows};

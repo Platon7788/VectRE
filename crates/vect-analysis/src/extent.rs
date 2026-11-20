@@ -13,17 +13,44 @@
 //! вызов, а не продолжение функции. Спуск, шедший за ним, забирал тело
 //! другой функции целиком (`lua-x64-O2`: `0x140025390` → `0x140024f40` с её
 //! `jmp rcx`) — и чужие выходы становились своими.
+//!
+//! То же правило — для образа без `.pdata` (x86) и функций вне её: стопы —
+//! любые известные начала функций (`vect-db` `tail_stop_starts`: найденные
+//! функции и записи `.pdata`). `lua-x86-O2` `lstop` (`0x422e00`) кончается
+//! `jmp luaL_error`; спуск за ним забирал тело `luaL_error` с его
+//! `va_start`, и декомпиляция `lstop` отказывала на чужом `va_start`.
+//!
+//! Только **безусловный** `jmp` на известное начало: условный хвост (`jz g`
+//! на одной ветви — `lua-x64-O2` `luaT_callTM` → `luaD_call` без записи
+//! `.pdata`) High представить не может — вызова на одной ветви выхода у
+//! него нет, и стоп превращал полную декомпиляцию в частичную. Тело цели
+//! за условным переходом остаётся в CFG, как прежде (исполнить его на
+//! месте — то же, что хвостовой вызов), и кончается её же безусловным
+//! хвостом. Начало записи `.pdata` — стоп для любого прямого перехода, как
+//! было.
+//!
+//! **Метка, а не чужое начало.** Найденные начала x86 — и эвристики (слот
+//! таблицы указателей, пролог), а таблица `switch` GCC/MinGW в `.rdata`
+//! называет «функцией» метку `default`. Стоп, до которого спуск дошёл своим
+//! путём (проваливанием или условным переходом — `ja default` перед
+//! таблицей), — код этой функции: `cfg_recovery` ставит на нём лидера, и
+//! безусловный переход туда — дуга. Стоп по SP здесь не решить (CFG
+//! структурный): хвост со смещённым SP кадр называет несбалансированным,
+//! снятие и возврат такие хвосты не берут.
 
 /// Пределы спуска по одной функции: `limit` — конец первичной записи
 /// `.pdata` (`None` — не известен, спуск идёт, пока идёт поток), `chunks` —
 /// её куски по возрастанию начала, не пересекаются; `entries` — начала всех
-/// записей `.pdata` образа по возрастанию, `own` — начало этой функции.
+/// записей `.pdata` образа по возрастанию, `starts` — известные начала
+/// функций по возрастанию (стоп только безусловного `jmp`), `own` — начало
+/// этой функции.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Extent<'a> {
     limit: Option<u64>,
     chunks: &'a [(u64, u64)],
     own: u64,
     entries: &'a [u64],
+    starts: &'a [u64],
 }
 
 impl<'a> Extent<'a> {
@@ -31,7 +58,7 @@ impl<'a> Extent<'a> {
     /// пересечений — как их отдаёт [`FunctionChunks::of`]).
     #[must_use]
     pub const fn new(limit: Option<u64>, chunks: &'a [(u64, u64)]) -> Self {
-        Self { limit, chunks, own: 0, entries: &[] }
+        Self { limit, chunks, own: 0, entries: &[], starts: &[] }
     }
 
     /// Функция без кусков: только предел `limit`.
@@ -47,12 +74,27 @@ impl<'a> Extent<'a> {
         Self { own, entries, ..self }
     }
 
-    /// `target` прямого перехода — начало чужой записи `.pdata`: не своя
-    /// функция и не свой кусок.
-    pub(crate) fn foreign(&self, target: u64) -> bool {
+    /// Безусловный `jmp` на известное начало функции из `starts` (по
+    /// возрастанию) — хвостовой вызов: спуск по функции `own` за ним не идёт
+    /// (модуль: за условным — идёт).
+    #[must_use]
+    pub const fn tail_calls_at(self, own: u64, starts: &'a [u64]) -> Self {
+        Self { own, starts, ..self }
+    }
+
+    /// `target` прямого перехода (`conditional` — `jcc`) — начало чужой
+    /// функции: запись `.pdata` ([`Self::stopping_at`]) — у любого перехода,
+    /// известное начало ([`Self::tail_calls_at`]) — у безусловного. Не своя
+    /// функция, не свой кусок и не адрес внутри своей первичной записи
+    /// (`[own, limit)` — код этой функции по `.pdata`; начало, найденное
+    /// внутри него эвристикой, — метка, а не чужая функция).
+    pub(crate) fn foreign(&self, target: u64, conditional: bool) -> bool {
+        let start = self.entries.binary_search(&target).is_ok()
+            || (!conditional && self.starts.binary_search(&target).is_ok());
         target != self.own
-            && self.entries.binary_search(&target).is_ok()
+            && start
             && self.chunk_at(target).is_none()
+            && !self.limit.is_some_and(|l| (self.own..l).contains(&target))
     }
 
     /// Конец первичной записи.
@@ -244,9 +286,33 @@ mod tests {
         let chunks = FunctionChunks::new([(0x1000, 0x5000, 0x5010)])
             .with_entries([0x3000, 0x1000, 0x5000, 0x2000]);
         let e = chunks.extent(0x1000, Some(0x1100));
-        assert!(e.foreign(0x2000) && e.foreign(0x3000));
-        assert!(!e.foreign(0x1000) && !e.foreign(0x5000) && !e.foreign(0x1050));
-        assert!(!Extent::up_to(None).foreign(0x2000));
+        assert!(e.foreign(0x2000, false) && e.foreign(0x3000, true));
+        assert!(!e.foreign(0x1000, false) && !e.foreign(0x5000, false));
+        assert!(!e.foreign(0x1050, false));
+        assert!(!Extent::up_to(None).foreign(0x2000, false));
+    }
+
+    /// x86 без `.pdata`: стопы — известные начала функций. Своё начало
+    /// (петля на вход) — не стоп; адрес, которого нет среди начал, — тоже;
+    /// условный переход на известное начало — тоже (модуль).
+    #[test]
+    fn a_known_start_stops_but_not_the_own_entry_or_an_unknown_label() {
+        let stops = [0x1000, 0x2000, 0x3000];
+        let e = Extent::up_to(None).tail_calls_at(0x1000, &stops);
+        assert!(e.foreign(0x2000, false) && e.foreign(0x3000, false));
+        assert!(!e.foreign(0x1000, false), "a jump back to the own entry is a loop");
+        assert!(!e.foreign(0x2004, false), "a label that starts no function is followed");
+        assert!(!e.foreign(0x2000, true), "a conditional tail is followed");
+    }
+
+    /// Начало, найденное внутри своей первичной записи `.pdata`, — метка
+    /// этой функции, не чужая: спуск за ним идёт.
+    #[test]
+    fn a_start_inside_the_own_primary_entry_is_not_foreign() {
+        let stops = [0x1000, 0x1040, 0x2000];
+        let e = Extent::up_to(Some(0x1100)).tail_calls_at(0x1000, &stops);
+        assert!(!e.foreign(0x1040, false));
+        assert!(e.foreign(0x2000, false));
     }
 
     #[test]

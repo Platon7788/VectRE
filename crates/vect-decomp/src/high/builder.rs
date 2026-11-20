@@ -35,6 +35,7 @@ impl<'a> Builder<'a> {
             escape_floor: crate::frame_dead::escape_floor(ssa, frame, abi),
             merge_writes: Vec::new(),
             callee_writes: Vec::new(),
+            tail_arg_stores: Vec::new(),
         }
     }
 

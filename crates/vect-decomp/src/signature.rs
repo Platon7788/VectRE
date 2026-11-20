@@ -573,6 +573,7 @@ fn fill(
         meter,
         &mut evidence,
     )?;
+    neighbours::from_tail_stack(frame, abi, convention, callees, &mut evidence);
     neighbours::add(ssa, frame, abi, convention, callees, callers, &used, va, &flow, &mut evidence);
     let regs = if abi.bits == 32 { abi.reg_args(convention).len() } else { 0 };
 
@@ -635,7 +636,7 @@ fn fill(
     // 4. Выход: `Return`, а при их отсутствии — хвосты (выход предположен).
     let exits = exits(ssa, frame, meter)?;
     signature.ret =
-        infer_return(ssa, abi, &defs, &calls, &entries, &exits.points, callers, callees, hints);
+        infer_return(ssa, abi, &defs, &calls, &entries, &exits, callers, callees, hints);
     signature.preserved = if exits.assumed {
         Vec::new()
     } else {
@@ -853,6 +854,8 @@ struct Exits {
     /// Выхода-`Return` не видно: считаем по хвостовым переходам, а
     /// уверенность сигнатуры ограничиваем гипотезой.
     assumed: bool,
+    /// Адреса хвостовых переходов с SP входа (`Rel::Known(0)`), по возрастанию.
+    balanced_tails: Vec<u64>,
 }
 
 /// The stack bytes a call to `callee` writes through its pointer arguments

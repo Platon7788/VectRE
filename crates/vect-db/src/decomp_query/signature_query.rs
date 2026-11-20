@@ -185,10 +185,13 @@ pub(crate) fn signature_compute<'db>(
     let unknown = Signature::bottom(&abi);
     let mut into_excluded: Vec<&crate::RegionVerdict> = Vec::new();
     let mut callees: Vec<(u64, &Signature)> = Vec::with_capacity(calls.len());
+    // Неполная сигнатура вызываемого (`done == false`) — по месту в `callees`.
+    let mut partial_callee: Vec<Option<&Partial<Signature>>> = Vec::with_capacity(calls.len());
     for &(at, target) in calls.iter().chain(&facts.tails) {
         if let Some(region) = excluded_region(db, img, target) {
             into_excluded.push(region);
             callees.push((at, &unknown));
+            partial_callee.push(None);
             continue;
         }
         let g = Function::new(db, target);
@@ -207,6 +210,7 @@ pub(crate) fn signature_compute<'db>(
         };
         let sig = if local { local_signature(db, img, g) } else { signature_memo(db, img, g) };
         callees.push((at, &sig.value));
+        partial_callee.push((!sig.done).then_some(sig));
     }
 
     // Вызывающие: их точки вызова (по их SSA и кадру), не их сигнатура (см.
@@ -232,6 +236,9 @@ pub(crate) fn signature_compute<'db>(
     if let Some(sig) = thunk_signature(db, img, ssa) {
         return Partial::complete(sig);
     }
+    if let Some(i) = jump_thunk_signature(ssa, &callees) {
+        return thunk_of(callees[i].1, partial_callee[i], entry);
+    }
     let fr = t.frame(db, img, f);
     // x86: whether the integer return is needed, over the callers' graph
     // (`ret_demand`, no signatures read); x64 reads the sites as before.
@@ -255,6 +262,12 @@ pub(crate) fn signature_compute<'db>(
         Budget::deterministic(Profile::Default),
     );
     let mut p = with_frame_diagnostics(p, &fr, entry);
+    // Невозврат по графу вызовов (`noreturn_functions`: хвост в функцию,
+    // которая не возвращается, — тоже невозврат); форма выходов одна его не
+    // видит — хвостовой переход для неё выход.
+    if crate::queries::is_noreturn(db, img, f) {
+        p.value.noreturn = true;
+    }
     let mut budget = |message: String| {
         p.done = false;
         p.push(Diagnostic { kind: DiagnosticKind::BudgetExhausted, addr: entry, message });
@@ -614,9 +627,142 @@ pub(super) fn thunk_signature(db: &dyn Db, img: ImageInput, ssa: &SsaFunc) -> Op
     import_slot_signature(db, img, slot)
 }
 
+/// A function whose whole body is `jmp g` to a found function with a known
+/// signature (an `/INCREMENTAL` stub, a forwarding wrapper the compiler
+/// reduced to its tail call): the jump hands `g` the caller's registers and
+/// stack as they are, so its signature is `g`'s — the index of that jump in
+/// `callees`. As with [`thunk_signature`], nothing may be written first.
+pub(super) fn jump_thunk_signature(ssa: &SsaFunc, callees: &[(u64, &Signature)]) -> Option<usize> {
+    let [b] = ssa.blocks.as_slice() else { return None };
+    let [jump] = b.ops.as_slice() else { return None };
+    if !b.succs.is_empty() || !b.phis.is_empty() || jump.code != OpCode::Branch {
+        return None;
+    }
+    callees.iter().position(|&(at, sig)| {
+        at == jump.addr && sig.confidence != vect_decomp::signature::Confidence::Unknown
+    })
+}
+
+/// The answer of a [`jump_thunk_signature`] thunk at `entry`: `g`'s
+/// signature with its confidence as it is, and as incomplete as `g`'s
+/// (`partial` — `g`'s own answer when it was not done): a thunk knows no more
+/// than its target.
+fn thunk_of(
+    sig: &Signature,
+    partial: Option<&Partial<Signature>>,
+    entry: u64,
+) -> Partial<Signature> {
+    let Some(g) = partial else { return Partial::complete(sig.clone()) };
+    let why = g.diagnostics.first();
+    Partial::partial(
+        sig.clone(),
+        Diagnostic {
+            kind: why.map_or(DiagnosticKind::BudgetExhausted, |d| d.kind.clone()),
+            addr: entry,
+            message: format!(
+                "сигнатура: переходник `jmp` берёт сигнатуру цели, а та неполна{}",
+                why.map_or(String::new(), |d| format!(": {}", d.message))
+            ),
+        },
+    )
+}
+
 /// The signature of the import a slot names, from its declaration.
 pub(super) fn import_slot_signature(db: &dyn Db, img: ImageInput, slot: u64) -> Option<Signature> {
     let token = crate::iat_query::iat_name(db, img, slot).ok()?.token;
     let name = token.rsplit_once('!').map_or(token.as_str(), |(_, n)| n);
     crate::import_sig::import_signature(name, img.parsed(db).bits())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use vect_analysis::{CodeSource, build_ssa, lift_function, recover_cfg, run_passes};
+    use vect_decomp::signature::{Confidence, Param, ParamLoc, Return, Signature, ValueKind};
+    use vect_decomp::{Abi, Diagnostic, DiagnosticKind, Partial};
+    use vect_lift::x86::X86Lifter;
+
+    use super::jump_thunk_signature;
+
+    const BASE: u64 = 0x40_1000;
+
+    struct Bytes(Vec<u8>);
+
+    impl CodeSource for Bytes {
+        fn bytes_at(&self, addr: u64, len: usize) -> Option<Cow<'_, [u8]>> {
+            let off = usize::try_from(addr.checked_sub(BASE)?).ok()?;
+            self.0.get(off..off.checked_add(len)?).map(Cow::Borrowed)
+        }
+
+        fn is_executable(&self, addr: u64) -> bool {
+            (BASE..BASE + self.0.len() as u64).contains(&addr)
+        }
+    }
+
+    fn ssa_of(bytes: Vec<u8>) -> vect_ir::SsaFunc {
+        let code = Bytes(bytes);
+        let dis = crate::queries::disassembler(32);
+        let cfg = recover_cfg(&code, &dis, BASE, None);
+        let lifter = X86Lifter::new(32);
+        let low = lift_function(&code, &dis, &cfg, &lifter);
+        let mut ssa = build_ssa(&low, &cfg, &lifter.layout()).unwrap();
+        run_passes(&mut ssa);
+        ssa
+    }
+
+    fn stdcall_two() -> Signature {
+        let mut s = Signature::bottom(&Abi::for_bits(32));
+        for index in 0..2 {
+            s.params.push(Param {
+                index,
+                loc: ParamLoc::Stack { offset: 4 + 4 * index as i64 },
+                kind: ValueKind::Int,
+                size: 4,
+                confidence: Confidence::Confirmed,
+            });
+        }
+        s.purge = 8;
+        s.ret = Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Confirmed });
+        s.confidence = Confidence::Confirmed;
+        s
+    }
+
+    /// `jmp g` целиком — сигнатура `g`; запись регистра до перехода или
+    /// неизвестная сигнатура цели — нет.
+    #[test]
+    fn a_whole_body_jump_takes_the_target_signature() {
+        let g = stdcall_two();
+        // E9 rel32: jmp 0x402000.
+        let thunk = ssa_of(vec![0xE9, 0xFB, 0x0F, 0x00, 0x00]);
+        let unknown = Signature::bottom(&Abi::for_bits(32));
+        assert_eq!(jump_thunk_signature(&thunk, &[(BASE - 8, &unknown), (BASE, &g)]), Some(1));
+        assert_eq!(jump_thunk_signature(&thunk, &[(BASE, &unknown)]), None);
+        assert_eq!(jump_thunk_signature(&thunk, &[]), None);
+        // mov ecx, 1; jmp 0x402000 — контракт свой, не цели.
+        let own = ssa_of(vec![0xB9, 1, 0, 0, 0, 0xE9, 0xF6, 0x0F, 0x00, 0x00]);
+        assert_eq!(jump_thunk_signature(&own, &[(BASE + 5, &g)]), None);
+    }
+
+    /// Переходник знает не больше цели: неполная сигнатура цели — неполный
+    /// ответ переходника с причиной, уверенность цели (гипотеза) — его же.
+    #[test]
+    fn a_thunk_is_as_incomplete_and_as_uncertain_as_its_target() {
+        let mut g = stdcall_two();
+        assert_eq!(super::thunk_of(&g, None, BASE), Partial::complete(g.clone()));
+        g.confidence = Confidence::Hypothesis;
+        let partial = Partial::partial(
+            g.clone(),
+            Diagnostic {
+                kind: DiagnosticKind::BudgetExhausted,
+                addr: 0x40_2000,
+                message: "budget".into(),
+            },
+        );
+        let got = super::thunk_of(&g, Some(&partial), BASE);
+        assert!(!got.done);
+        assert_eq!(got.value.confidence, Confidence::Hypothesis);
+        assert_eq!(got.diagnostics[0].kind, DiagnosticKind::BudgetExhausted);
+        assert_eq!(got.diagnostics[0].addr, BASE);
+    }
 }

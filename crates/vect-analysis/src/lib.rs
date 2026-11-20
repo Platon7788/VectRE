@@ -106,7 +106,10 @@ pub use noreturn::{
 pub use noreturn_self::{SelfTerminate, is_current_process_import, is_terminate_import};
 pub use passes::{eliminate_dead, fold_conditions, fold_slices, propagate_copies, run_passes};
 pub use prologue::{hole_starts, seedless_starts};
-pub use purge::{StackEffect, stack_effect, stack_purge};
+pub use purge::{
+    OwnExits, OwnRets, StackEffect, TAIL_CHAIN_MAX, inherit_effect, own_exits, stack_effect,
+    stack_purge,
+};
 pub use purge_infer::{InferredPurges, PurgeKind, infer_call_purges};
 pub use sp_effects::{CallSpEffects, SpShift, apply_call_sp_effects};
 pub use ssa_build::{SsaBuildError, build_ssa, build_ssa_with_keeps, build_ssa_with_purges};

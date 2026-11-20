@@ -325,6 +325,14 @@ impl FrameUse {
                     self.walk(high, abi, *src, true);
                 }
             }
+            // A store folded into a tail call's argument
+            // ([`HighFunc::tail_arg_stores`]) is not printed: its slot is no
+            // local of this function; the value is the call's argument.
+            Stmt::Store { val, addr_insn, .. }
+                if high.tail_arg_stores.binary_search(addr_insn).is_ok() =>
+            {
+                self.walk(high, abi, *val, true);
+            }
             Stmt::Store { addr, val, size, class, .. } => {
                 match frame_slot(high, *addr, *class, abi) {
                     Some(k) if expr_is_sp_fp(high, *val, abi) => {
@@ -470,10 +478,13 @@ impl FrameUse {
         }
     }
 
-    /// Запись не печатается: сохранение callee-saved или служебная запись
-    /// адреса стека в мёртвый слот кадра.
+    /// Запись не печатается: сохранение callee-saved, служебная запись
+    /// адреса стека в мёртвый слот кадра или запись, только отдающая
+    /// хвостовому вызову аргумент ([`HighFunc::tail_arg_stores`]: значение
+    /// уже напечатано аргументом вызова).
     pub(super) fn elides_store(&self, high: &HighFunc, s: &Stmt, abi: &Abi) -> bool {
-        self.saves.is_save(high, s, abi)
+        matches!(s, Stmt::Store { addr_insn, .. } if high.tail_arg_stores.binary_search(addr_insn).is_ok())
+            || self.saves.is_save(high, s, abi)
             || frame_address_store(high, s, abi)
                 .is_some_and(|k| self.dead_address_slots.contains(&k))
     }

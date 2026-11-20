@@ -2,7 +2,7 @@
 //! из [`crate::queries`] (там же и реэкспорт: пути `queries::stack_purge`,
 //! `queries::call_purges` прежние).
 
-use vect_analysis::{LiftedFunc, StackEffect, stack_effect as effect_of};
+use vect_analysis::{LiftedFunc, OwnExits, StackEffect, inherit_effect, own_exits as exits_of};
 use vect_ir::{ImageHashMap, OpCode, Space};
 
 use crate::cache::products::{CallPurges, StackPurge};
@@ -15,9 +15,56 @@ use crate::{Db, ImageInput};
 /// L1, и Low строит **транзитно** ([`lift_of`], MEM-1a «L1 не читает L2»):
 /// его спрашивают о каждом прямом вызываемом, и через мемо `vir_low` это
 /// оставляло бы L2 всех вызываемых до вытеснения.
+///
+/// Хвостовой переход `jmp g` снимает столько же, сколько `g`: снятие
+/// наследуется по цепочке хвостов ([`vect_analysis::inherit_effect`]) —
+/// по [`own_exits`] звеньев, не по `stack_effect` их самих, так что петля
+/// хвостов (`f → g → f`) — не цикл запросов.
 #[salsa::tracked(returns(copy))]
 pub fn stack_effect<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> StackEffect {
-    crate::cache::serve::<StackPurge>(db, img, f.entry(db), || effect_of(&lift_of(db, img, f)))
+    let entry = f.entry(db);
+    crate::cache::serve::<StackPurge>(db, img, entry, || {
+        let found = functions(db, img);
+        inherit_effect(entry, &|g| {
+            (g == entry || found.binary_search(&g).is_ok())
+                .then(|| own_exits(db, img, Function::new(db, g)).clone())
+        })
+    })
+}
+
+/// Свои выходы `f` ([`vect_analysis::own_exits`]): снятие по её `ret` и
+/// цели её хвостовых переходов — звено цепочки [`stack_effect`]. L1, Low
+/// транзитно ([`lift_of`], MEM-1a).
+#[salsa::tracked(returns(ref))]
+pub fn own_exits<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> OwnExits {
+    let g = crate::queries::cfg(db, img, f);
+    let starts = |a: u64| g.block_at(a).is_some_and(|id| g.block(id).start == a);
+    exits_of(&lift_of(db, img, f), &starts)
+}
+
+/// Снятие кадра без своих `Return`, сбалансированного одними хвостами (все
+/// с SP входа): снятие цели, унаследованное по цепочке хвостов
+/// ([`stack_effect`]). Кадр сам хвостам снятия не даёт
+/// ([`vect_decomp::frame::Frame::purge`]), а сигнатура берёт из него
+/// снятие, соглашение и число стековых параметров: `stdcall`-переходник
+/// `mov [esp+0Ch], 5; jmp g` (`g`: `ret 0Ch`) выходил `cdecl` со снятием 0,
+/// тогда как точки вызова его снимали 12 ([`call_purges`]). Своё снятие
+/// кадра (есть `Return`) не трогается.
+pub(crate) fn inherit_tail_purge<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+    frame: &mut vect_decomp::frame::Frame,
+) {
+    if frame.purge.is_some() || !frame.returns.is_empty() || frame.tails.is_empty() {
+        return;
+    }
+    if !frame.balanced {
+        return;
+    }
+    if let StackEffect::Purge(p) = stack_effect(db, img, f) {
+        frame.purge = Some(p);
+    }
 }
 
 /// `ret imm` функции `f`: `imm`, если все её `Return` согласны, `Some(0)`

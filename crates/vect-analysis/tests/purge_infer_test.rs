@@ -191,3 +191,58 @@ fn a_merge_that_never_reaches_a_return_does_not_bind_sp() {
         "no equation binds the calls: {got:?}"
     );
 }
+
+/// Хвосты функции, свидетели её снятия ([`vect_analysis::own_exits`]): только
+/// переходы с SP входа, доказанно. `lstop` (`lua-x86-O2` `0x422e00`):
+/// вызов, очищенный `add esp, 10h` от входа, запись в свой слот аргумента и
+/// `jmp luaL_error` — SP у перехода входной.
+#[test]
+fn a_tail_after_a_cleaned_call_witnesses_the_purge() {
+    let low = lift(|a| {
+        a.push(0u32).unwrap();
+        a.push(0u32).unwrap();
+        a.push(0u32).unwrap();
+        a.push(dword_ptr(esp + 0x10)).unwrap();
+        a.call(ecx).unwrap();
+        a.add(esp, 0x10).unwrap();
+        a.mov(dword_ptr(esp + 8), 0x43_00B4u32).unwrap();
+        a.jmp(0x40_2000u64).unwrap();
+    });
+    let exits = vect_analysis::own_exits(&low, &|t| t == ORIGIN);
+    assert_eq!(exits.tails, vec![0x40_2000]);
+    assert_eq!(exits.rets, vect_analysis::OwnRets::Absent);
+}
+
+/// `push x; jmp g` снимает со стека вызывающего на 4 меньше, чем `g`, — не
+/// свидетель; переход после вызова, чьё снятие не доказано (`call ecx` без
+/// очистки: `stdcall` или `cdecl`?), — тоже.
+#[test]
+fn an_unbalanced_or_unproven_tail_is_no_witness() {
+    let pushed = lift(|a| {
+        a.push(1u32).unwrap();
+        a.jmp(0x40_2000u64).unwrap();
+    });
+    assert!(vect_analysis::own_exits(&pushed, &|t| t == ORIGIN).tails.is_empty());
+    let unproven = lift(|a| {
+        a.push(1u32).unwrap();
+        a.call(ecx).unwrap();
+        a.jmp(0x40_2000u64).unwrap();
+    });
+    assert!(vect_analysis::own_exits(&unproven, &|t| t == ORIGIN).tails.is_empty());
+}
+
+/// `ret 4` на одном пути и `ret 8` на другом — разногласие, а не «не
+/// прочесть» ([`vect_analysis::OwnRets`]).
+#[test]
+fn disagreeing_own_returns_are_told_apart() {
+    let low = lift(|a| {
+        let mut other = a.create_label();
+        a.test(eax, eax).unwrap();
+        a.jz(other).unwrap();
+        a.ret_1(4).unwrap();
+        a.set_label(&mut other).unwrap();
+        a.ret_1(8).unwrap();
+    });
+    let exits = vect_analysis::own_exits(&low, &|_| true);
+    assert_eq!(exits.rets, vect_analysis::OwnRets::Disagree);
+}

@@ -471,3 +471,146 @@ fn zero_fill_ends_the_block_instead_of_running_to_the_end_of_the_section() {
     let entry = inside.entry().expect("one block");
     assert_eq!(inside.block(entry).end, ORIGIN + 0x10_0002);
 }
+
+/// Хвостовой вызов без `.pdata` (x86): прямой `jmp` на известное начало
+/// чужой функции кончает спуск — её тело не входит в CFG; `jmp` на метку,
+/// которая функцию не начинает, и переход на своё начало (петля) — блоки
+/// этой функции.
+#[test]
+fn a_jump_to_a_known_start_is_a_tail_call_but_a_label_and_the_own_entry_are_not() {
+    const BASE: u64 = 0x40_1000;
+    #[rustfmt::skip]
+    let bytes = vec![
+        0x85, 0xC0,       // +00: test eax, eax
+        0x74, 0x04,       // +02: jz +08
+        0x85, 0xD2,       // +04: test edx, edx
+        0x74, 0xF8,       // +06: jz +00     (own entry: a loop)
+        0x85, 0xC9,       // +08: test ecx, ecx
+        0x75, 0x02,       // +0A: jnz +0E
+        0xEB, 0x02,       // +0C: jmp +10    (a known start: tail call)
+        0xEB, 0x02,       // +0E: jmp +12    (a label: followed)
+        0xC3,             // +10: ret        (the other function)
+        0xCC,             // +11: int3
+        0x90, 0xC3,       // +12: nop; ret
+    ];
+    let code = Slice { base: BASE, bytes };
+    let dis = Disassembler::new(32).expect("valid bitness");
+    let stops = [BASE, BASE + 0x10];
+    let extent = vect_analysis::Extent::up_to(None).tail_calls_at(BASE, &stops);
+    let cfg = vect_analysis::recover_cfg_in(
+        &code,
+        &dis,
+        BASE,
+        extent,
+        &vect_analysis::AllReturn,
+        &|| false,
+    )
+    .expect("no stop");
+    let starts: Vec<u64> = cfg.blocks().map(|(_, b)| b.start - BASE).collect();
+    assert!(!starts.contains(&0x10), "the tail target's body was absorbed: {starts:x?}");
+    assert!(starts.contains(&0x12), "the label was not followed: {starts:x?}");
+    let tail = cfg.block(cfg.block_at(BASE + 0x0C).expect("the tail block"));
+    assert!(tail.succs.is_empty(), "a tail call leaves the function: {:?}", tail.succs);
+    let entry = cfg.entry().expect("entry");
+    let looped = cfg.block(cfg.block_at(BASE + 0x04).expect("the loop block"));
+    assert!(looped.succs.contains(&entry), "the jump to the own entry is a loop");
+    // Без стопов — прежнее поглощение: тело цели — блок этой функции.
+    let absorbed = recover_cfg(&code, &dis, BASE, None);
+    assert!(absorbed.block_at(BASE + 0x10).is_some());
+}
+
+/// Условный переход на известное начало без `.pdata` — не стоп: условного
+/// хвостового вызова High не представляет, тело цели остаётся в CFG, как
+/// прежде. На начало записи `.pdata` — стоп и у условного.
+#[test]
+fn a_conditional_jump_to_a_known_start_is_followed_but_not_to_a_pdata_entry() {
+    const BASE: u64 = 0x40_1000;
+    // +0: jz +4; +2: ret; +3: int3; +4: ret (the other function).
+    let code = Slice { base: BASE, bytes: vec![0x74, 0x02, 0xC3, 0xCC, 0xC3] };
+    let dis = Disassembler::new(32).expect("valid bitness");
+    let stops = [BASE, BASE + 4];
+    let walk = |extent| {
+        vect_analysis::recover_cfg_in(&code, &dis, BASE, extent, &vect_analysis::AllReturn, &|| {
+            false
+        })
+        .expect("no stop")
+    };
+    let known = walk(vect_analysis::Extent::up_to(None).tail_calls_at(BASE, &stops));
+    assert!(
+        known.block_at(BASE + 4).is_some(),
+        "a conditional tail into a known start is followed"
+    );
+    let pdata = walk(vect_analysis::Extent::up_to(None).stopping_at(BASE, &stops));
+    assert!(pdata.block_at(BASE + 4).is_none(), "a .pdata entry stops a conditional jump too");
+}
+
+/// Известное начало, до которого спуск дошёл своим путём, — метка этой
+/// функции, а не чужая: `default` таблицы `switch` GCC/MinGW (слот таблицы
+/// в `.rdata` делает его «функцией» discovery) достижим условным `ja` перед
+/// таблицей, и `jmp default` в конце ветви — дуга, а не хвостовой вызов.
+#[test]
+fn a_known_start_reached_by_a_conditional_jump_is_a_label() {
+    const BASE: u64 = 0x40_1000;
+    #[rustfmt::skip]
+    let bytes = vec![
+        0x83, 0xF8, 0x03, // +00: cmp eax, 3
+        0x77, 0x07,       // +03: ja +0C      (default, a "known start")
+        0x41,             // +05: inc ecx     (a case)
+        0xEB, 0x04,       // +06: jmp +0C     (to default: an edge)
+        0xCC, 0xCC, 0xCC, 0xCC,
+        0xC3,             // +0C: default: ret
+    ];
+    let code = Slice { base: BASE, bytes };
+    let dis = Disassembler::new(32).expect("valid bitness");
+    let stops = [BASE, BASE + 0x0C];
+    let extent = vect_analysis::Extent::up_to(None).tail_calls_at(BASE, &stops);
+    let cfg = vect_analysis::recover_cfg_in(
+        &code,
+        &dis,
+        BASE,
+        extent,
+        &vect_analysis::AllReturn,
+        &|| false,
+    )
+    .expect("no stop");
+    let default = cfg.block_at(BASE + 0x0C).expect("the default label is a block");
+    assert_eq!(cfg.block(default).start, BASE + 0x0C);
+    let case = cfg.block(cfg.block_at(BASE + 0x06).expect("the case block"));
+    assert_eq!(case.succs.as_slice(), [default], "the jump to the label is an edge");
+}
+
+/// Известное начало, в которое функция проваливается сама, — тоже метка:
+/// безусловный `jmp` туда получает дугу, а метка — свой блок (без этого
+/// переход уходил в середину блока, где лежит метка, без дуги).
+#[test]
+fn a_known_start_the_function_falls_into_is_a_label() {
+    const BASE: u64 = 0x40_1000;
+    #[rustfmt::skip]
+    let bytes = vec![
+        0x85, 0xC0,       // +00: test eax, eax
+        0x75, 0x02,       // +02: jnz +06
+        0xEB, 0x02,       // +04: jmp +08     (to S)
+        0x41,             // +06: inc ecx
+        0x90,             // +07: nop         (falls into S)
+        0xC3,             // +08: S: ret      (a "known start")
+    ];
+    let code = Slice { base: BASE, bytes };
+    let dis = Disassembler::new(32).expect("valid bitness");
+    let stops = [BASE, BASE + 0x08];
+    let extent = vect_analysis::Extent::up_to(None).tail_calls_at(BASE, &stops);
+    let cfg = vect_analysis::recover_cfg_in(
+        &code,
+        &dis,
+        BASE,
+        extent,
+        &vect_analysis::AllReturn,
+        &|| false,
+    )
+    .expect("no stop");
+    let s = cfg.block_at(BASE + 0x08).expect("S is code of the function");
+    assert_eq!(cfg.block(s).start, BASE + 0x08, "S starts its own block");
+    let jump = cfg.block(cfg.block_at(BASE + 0x04).expect("the jump block"));
+    assert_eq!(jump.succs.as_slice(), [s], "the jump to S is an edge");
+    let fall = cfg.block(cfg.block_at(BASE + 0x06).expect("the fall-through block"));
+    assert_eq!(fall.succs.as_slice(), [s], "the fall-through into S is an edge");
+}

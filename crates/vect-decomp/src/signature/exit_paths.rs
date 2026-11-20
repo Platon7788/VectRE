@@ -23,10 +23,13 @@ pub(super) fn exits(ssa: &SsaFunc, frame: &Frame, meter: &mut Meter) -> Result<E
     // «Выход предположен» — только там, где выход правда есть, но не
     // `Return`: у функции без единого выхода (`noreturn`) предполагать
     // нечего, и ограничивать её уверенность не за что.
+    let mut balanced_tails: Vec<u64> =
+        frame.tails.iter().filter(|&&(_, sp)| sp == Rel::Known(0)).map(|&(at, _)| at).collect();
+    balanced_tails.sort_unstable();
     Ok(match (returns.is_empty(), tail_points.is_empty()) {
-        (true, false) => Exits { points: tail_points, assumed: true },
-        (true, true) => Exits { points: Vec::new(), assumed: false },
-        _ => Exits { points: returns, assumed: false },
+        (true, false) => Exits { points: tail_points, assumed: true, balanced_tails },
+        (true, true) => Exits { points: Vec::new(), assumed: false, balanced_tails },
+        _ => Exits { points: returns, assumed: false, balanced_tails },
     })
 }
 
@@ -37,11 +40,12 @@ pub(super) fn infer_return(
     defs: &[Option<(usize, usize)>],
     calls: &ImageHashMap<u64, Vec<ValueId>>,
     entries: &ImageHashMap<Varnode, ValueId>,
-    points: &[(usize, usize)],
+    exits: &Exits,
     callers: &[CallerSite],
     callees: &[(u64, &Signature)],
     hints: &ReturnHints,
 ) -> Option<Return> {
+    let points = exits.points.as_slice();
     let demand = hints.demand;
     // `edx` после вызова — это порча волатильного регистра, а не старшая
     // половина возврата, если только вызываемая сама не возвращает больше
@@ -135,6 +139,24 @@ pub(super) fn infer_return(
     let mut int: Option<u16> = None;
     let mut float: Option<u16> = None;
     for &(block, index) in points {
+        // Хвостовой переход в функцию с известной сигнатурой: результат
+        // выхода — её результат (`return g(..)`), а не то, что лежит в
+        // `eax` у перехода (остаток прежнего вызова, который `g` затрёт).
+        match tail_callee_ret(ssa, callees, &exits.balanced_tails, block, index) {
+            Some(TailRet::Never) => continue,
+            Some(TailRet::Returns(r)) => {
+                match r {
+                    Some(r) if r.kind == ValueKind::Int => {
+                        int = Some(int.map_or(r.size, |w| w.max(r.size)));
+                        wide_everywhere &= r.size > abi.ptr;
+                    }
+                    Some(r) => float = Some(float.map_or(r.size, |w| w.max(r.size))),
+                    None => wide_everywhere = false,
+                }
+                continue;
+            }
+            None => {}
+        }
         // Целое: версия `rax`/`eax`, доходящая до выхода.
         for v in reaching(ssa, calls, entries, block, index, abi.ret_int) {
             if is_entry_of(ssa, v, abi.ret_int) || !own_int(v) {
@@ -395,6 +417,44 @@ pub(super) fn restores(
         }
     }
     false
+}
+
+/// Что хвостовой выход говорит о возврате ([`tail_callee_ret`]).
+enum TailRet {
+    /// Цель не возвращается: выход не возврат и о нём не говорит.
+    Never,
+    /// Возврат цели (`None` — цель ничего не возвращает).
+    Returns(Option<Return>),
+}
+
+/// Выход `(block, index)` — хвостовой переход с SP входа (`balanced` —
+/// адреса таких, по возрастанию) в функцию с **подтверждённой** сигнатурой:
+/// её возврат. Со смещённым SP цель возвращается не в вызывающего этой
+/// функции так, как вернулась бы эта; сигнатура-гипотеза (выходы цели сами
+/// предположены — переходник, — соглашение или возврат догадка, локальная
+/// сигнатура без соседей) не вправе ни назначить возврат, ни стереть его в
+/// `void`: `lua-x64-O2` `f_call` → `luaD_callnoyield` (переходник с
+/// возвратом от вызывающего, который результат лишь отдаёт дальше) выходил
+/// `Int:8` вместо `void`. `None` — не такой выход: решает прежний вывод по
+/// `eax` у перехода.
+fn tail_callee_ret(
+    ssa: &SsaFunc,
+    callees: &[(u64, &Signature)],
+    balanced: &[u64],
+    block: usize,
+    index: usize,
+) -> Option<TailRet> {
+    let op = ssa.blocks.get(block)?.ops.get(index)?;
+    if !matches!(op.code, OpCode::Branch | OpCode::CBranch)
+        || balanced.binary_search(&op.addr).is_err()
+    {
+        return None;
+    }
+    let &(_, sig) = callees.iter().find(|&&(at, _)| at == op.addr)?;
+    if sig.noreturn {
+        return Some(TailRet::Never);
+    }
+    (sig.confidence == Confidence::Confirmed).then_some(TailRet::Returns(sig.ret))
 }
 
 /// Не возвращает ли функция управление — по форме её выходов.

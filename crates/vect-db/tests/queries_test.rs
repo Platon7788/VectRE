@@ -52,10 +52,18 @@ struct Direct {
     /// `chunks`), и ячейки noreturn-импортов.
     noreturn: Vec<u64>,
     noreturn_slots: Vec<u64>,
+    /// Стопы хвостовых вызовов (`tail_stop_starts`): найденные функции и
+    /// начала записей `.pdata`, по возрастанию.
+    stops: Vec<u64>,
 }
 
 impl Direct {
-    fn of(image: &Image, chunks: &vect_analysis::FunctionChunks, noreturn: &[u64]) -> Self {
+    fn of(
+        image: &Image,
+        chunks: &vect_analysis::FunctionChunks,
+        noreturn: &[u64],
+        found: &[u64],
+    ) -> Self {
         let dis = Disassembler::new(image.bits()).unwrap();
         let bounds = image.function_bounds_slice().iter().map(|b| (b.start, b.end)).collect();
         let mut seeds: Vec<u64> = image.exports_slice().iter().map(|e| e.addr).collect();
@@ -111,6 +119,13 @@ impl Direct {
             exit,
             noreturn: noreturn.to_vec(),
             noreturn_slots,
+            stops: sorted(
+                found
+                    .iter()
+                    .copied()
+                    .chain(image.function_bounds_slice().iter().map(|b| b.start))
+                    .collect(),
+            ),
         }
     }
 
@@ -122,7 +137,7 @@ impl Direct {
     /// и по её кускам; не возвращаются noreturn-функции и импорты и
     /// `TerminateProcess` своего процесса.
     fn cfg(&self, image: &Image, entry: u64) -> vect_ir::Cfg {
-        let extent = self.chunks.extent(entry, self.limit(entry));
+        let extent = self.chunks.extent(entry, self.limit(entry)).tail_calls_at(entry, &self.stops);
         let [terminate, current_process, terminate_entries, current_entries] = &self.exit;
         let exits = NoReturnTargets {
             functions: &self.noreturn,
@@ -146,8 +161,18 @@ impl Direct {
     /// `found` поднимается заново, и её `stack_effect` — запись по адресу
     /// вызова (нули не хранятся); снятия импортов и `call reg` — доказанные
     /// выводом из баланса стека — то, что делает запрос `call_purges`.
+    ///
+    /// Цель с хвостовыми переходами (её CFG уходит прямым переходом на
+    /// адрес, который блок не начинает) снимает, как цель хвоста: это
+    /// наследование оракул не пересказывает (пересказ проверял бы код сам
+    /// собой) — берёт `stack_effect` базы как вход, а смысл наследования
+    /// судят тесты с независимыми ожидаемыми значениями (`purge.rs`,
+    /// `purge_infer_test`, `tail_call_test`). Цель без хвостов — ядро
+    /// `stack_effect` по её собственным `ret`, как прежде.
     fn purges(
         &self,
+        db: &vect_db::Database,
+        img: vect_db::ImageInput,
         image: &Image,
         lifter: &X86Lifter,
         low: &LiftedFunc,
@@ -170,7 +195,20 @@ impl Direct {
                 continue;
             }
             let cfg = self.cfg(image, t.offset);
-            match stack_effect(&lift_function(image, &self.dis, &cfg, lifter)) {
+            let callee = lift_function(image, &self.dis, &cfg, lifter);
+            let starts = |a: u64| cfg.block_at(a).is_some_and(|b| cfg.block(b).start == a);
+            let tails = callee.ir.ops().any(|(_, o)| {
+                matches!(o.code, OpCode::Branch | OpCode::CBranch)
+                    && o.inputs
+                        .first()
+                        .is_some_and(|x| x.space == Space::Const && !starts(x.offset))
+            });
+            let effect = if tails {
+                vect_db::queries::stack_effect(db, img, Function::new(db, t.offset))
+            } else {
+                stack_effect(&callee)
+            };
+            match effect {
                 StackEffect::Purge(0) => {}
                 StackEffect::Purge(p) => {
                     out.insert(at, p);
@@ -194,6 +232,7 @@ fn functions_and_bounds_agree_with_the_cores() {
             image,
             vect_db::queries::function_chunks(&db, img),
             vect_db::queries::noreturn_functions(&db, img),
+            functions(&db, img),
         );
         // F30c: тела помощников CRT rdex — затравки обнаружения (источник
         // `crt_helper`); ядро их не выводит, запрос сеет из `crt_facts`.
@@ -243,6 +282,7 @@ fn cfg_vir_low_and_vir_ssa_agree_with_the_cores_on_the_first_functions() {
             image,
             vect_db::queries::function_chunks(&db, img),
             vect_db::queries::noreturn_functions(&db, img),
+            functions(&db, img),
         );
         let lifter = X86Lifter::new(image.bits());
         let started = std::time::Instant::now();
@@ -258,7 +298,7 @@ fn cfg_vir_low_and_vir_ssa_agree_with_the_cores_on_the_first_functions() {
             let expected_low = lift_function(image, &direct.dis, &expected_cfg, &lifter);
             assert_eq!(vir_low(&db, img, f), &expected_low, "{path}: vir_low of {entry:#x}");
             // Таблица снятий (B1, задача 3b) — тот же вход у запроса и у ядра.
-            let expected_purges = direct.purges(image, &lifter, &expected_low, found);
+            let expected_purges = direct.purges(&db, img, image, &lifter, &expected_low, found);
             assert_eq!(call_purges(&db, img, f), &expected_purges, "{path}: purges of {entry:#x}");
             purged += usize::from(!expected_purges.is_empty());
             // CS-3: SSA декомпиляции строится с таблицей сохранённых слотов

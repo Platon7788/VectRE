@@ -110,12 +110,21 @@ plain!(Functions, 0, "functions", "funcs", 3, Later, true, Vec<u64>);
 // стоят `push` (см. `CfgOf`).
 // x87: 6 — лифтер поднимает пересылки double x87 (`fld`/`fstp m64`, ...):
 // функции, отказывавшие на них, получают CFG, сводки и невозврат.
-plain!(NoReturn, 2, "noreturn_functions", "noret", 6, Later, true, Vec<u64>);
+// tail-stops: 7 — безусловный `jmp` на начало известной функции (найденной или
+// записи `.pdata`) — хвостовой вызов и без `.pdata` (x86): CFG и сводка
+// выходов не забирают тело цели (`tail_stop_starts`).
+// tail-labels: 8 — начало, до которого спуск дошёл своим путём
+// (проваливанием, условным переходом), — метка, не хвост: CFG получает дугу.
+plain!(NoReturn, 2, "noreturn_functions", "noret", 8, Later, true, Vec<u64>);
 // Задача purge-infer: 4 — `StackEffect` вместо `Option<u32>`: функция,
 // пишущая SP из памяти (`__EH_prolog3`), — не «ret 0», а `Reshapes`.
 // guard-between: 5 (см. `CfgOf`).
 // x87: 6 (см. `NoReturn`).
-plain!(StackPurge, 3, "stack_purge", "purge", 6, Now, false, vect_analysis::StackEffect);
+// tail-stops: 7 — CFG без тела цели хвоста (см. `NoReturn`); снятие
+// наследуется по цепочке хвостов (`inherit_effect`).
+// tail-labels: 8 — свидетели снятия — только хвосты с SP входа, доказанным
+// по балансу; разногласие своих `ret` не перекрывается хвостом (`OwnRets`).
+plain!(StackPurge, 3, "stack_purge", "purge", 8, Now, false, vect_analysis::StackEffect);
 // CS-1: версия 2 — поле `summary` (локальная сводка); CS-2: 3 — зависимости
 // регистров и транзитивные входы сводки (`deps`, `passes`); F30: 4.
 // F30c: Local 5, Calls 3, Sig 3 — сдвиг x86-пробы alloca в Low, кадр видит
@@ -189,7 +198,15 @@ plain!(StackPurge, 3, "stack_purge", "purge", 6, Now, false, vect_analysis::Stac
 // кадра и чужой памятью (`cmov`, φ), — выбор с возможными доступами в
 // слоты-кандидаты, а не потеря; указатель, шагающий вверх по локальному
 // буферу, — `Indexed`.
-plain!(Local, 5, "local_facts", "local", 30, Now, false, LocalFacts);
+// tail-stops: Local 31, Calls 23, Sig 33 — CFG без тела цели хвоста (см.
+// `NoReturn`); возврат на хвосте — возврат цели, стековые параметры цели —
+// свои там, где функция их не пишет; `jmp g` целиком — сигнатура `g`;
+// невозврат по графу вызовов (`is_noreturn`).
+// tail-labels: Local 32, Calls 24, Sig 34 — кадр из одних хвостов берёт
+// снятие цели (`inherit_tail_purge`: снятие, соглашение, число стековых
+// параметров); возврат на хвосте — только с SP входа и от подтверждённой
+// сигнатуры цели; переходник `jmp g` неполон, как `g`.
+plain!(Local, 5, "local_facts", "local", 32, Now, false, LocalFacts);
 // saved-not-args: Calls 17, Sig 20 — слот `Saved` (входное значение
 // сохраняемого регистра) не исходящий аргумент точки вызова, даже если его
 // не сняли (функция кончается невозвратным вызовом).
@@ -198,15 +215,18 @@ plain!(Local, 5, "local_facts", "local", 30, Now, false, LocalFacts);
 // с `eax` (`CallerSite::ret_lo`: читает, отдаёт в свой выход, нет); возврат
 // решает спрос по графу вызывающих (`ret_demand`), остаток `void`-вызова у
 // выхода — не признак, вызов, сохраняющий `eax` (/GS), прозрачен.
-plain!(Calls, 6, "call_facts", "calls", 22, Now, false, CallFacts);
-plain!(Sig, 7, "signature", "sig", 32, Later, false, Partial<Signature>);
+plain!(Calls, 6, "call_facts", "calls", 24, Now, false, CallFacts);
+plain!(Sig, 7, "signature", "sig", 34, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
 plain!(Strings, 9, "all_strings", "strings", 3, Later, true, Vec<FoundString>);
 // F30c: Fingerprints 3, RefStrings 2 — список функций (затравки `crt_helper`).
-plain!(Fingerprints, 10, "fingerprints", "fprints", 3, Later, true, Vec<FunctionFingerprint>);
-plain!(RefStrings, 11, "referenced_strings", "refstr", 2, Later, true, Vec<FoundString>);
+// tail-stops: Fingerprints 4, RefStrings 3 — CFG без тела цели хвоста (см.
+// `NoReturn`).
+// tail-labels: Fingerprints 5, RefStrings 4 (см. `NoReturn`).
+plain!(Fingerprints, 10, "fingerprints", "fprints", 5, Later, true, Vec<FunctionFingerprint>);
+plain!(RefStrings, 11, "referenced_strings", "refstr", 4, Later, true, Vec<FoundString>);
 // CAS-1b: что открытие больше не считает само — карта функций rdex (имена),
 // штамп индекса функций и отказы читателей семян стоят секунды rdex на
 // большом образе (R39), а переоткрытие с кэшем их не ждёт.
@@ -241,7 +261,8 @@ impl Product for CfgOf {
     // через `push` между `ja` и `jmp` (MSVC); прежде таблицу дочитывали до
     // соседней, и блок получал чужие цели.
     // x87: 6 (см. `NoReturn`).
-    const VERSION: u32 = 6;
+    // tail-stops: 7 (см. `NoReturn`). tail-labels: 8 (см. `NoReturn`).
+    const VERSION: u32 = 8;
     const CHECK: Check = Check::Now;
     type Value = Cfg;
     fn encode(v: &Cfg) -> Option<Vec<u8>> {
@@ -266,7 +287,9 @@ impl Product for CallPurges {
     /// в том числе через переходник `jmp [slot]`. 5 — guard-between (см.
     /// `CfgOf`).
     // x87: 6 (см. `NoReturn`).
-    const VERSION: u32 = 6;
+    // tail-stops: 7 — CFG и снятия вызываемых по цепочке хвостов (см.
+    // `StackPurge`). tail-labels: 8 (см. `StackPurge`).
+    const VERSION: u32 = 8;
     const CHECK: Check = Check::Now;
     type Value = ImageHashMap<u64, u32>;
     fn encode(v: &Self::Value) -> Option<Vec<u8>> {
@@ -451,7 +474,12 @@ impl Product for Decompile {
     /// прототипа; без прототипа чтения до ухода поднимают границу `ret N`
     /// только при `N` = один слот (`ret 4` возврата структуры GCC), иначе
     /// граница — `ptr + N`.
-    const VERSION: u32 = 69;
+    /// 70 — хвостовой вызов без `.pdata` (x86): тело цели не вливается в
+    /// CFG (`tail_stop_starts`), хвост печатается вызовом цели.
+    /// 71 — метка, а не хвост; снятие кадра из одних хвостов — цели;
+    /// запись в свой слот аргумента, только отдающая аргумент хвостовому
+    /// вызову, — аргумент, а не локал (`lstop`).
+    const VERSION: u32 = 71;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

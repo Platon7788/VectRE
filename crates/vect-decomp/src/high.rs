@@ -265,6 +265,11 @@ pub struct HighFunc {
     /// (the callee's [`crate::OutParam`]): `(call address, argument index,
     /// bytes)`. The printer marks such an argument `/* written by callee */`.
     pub callee_writes: Vec<(u64, usize, u16)>,
+    /// Instruction addresses of stores that only hand a tail call its
+    /// stack argument (`crate::frame_dead::tail_arg_stores`), ascending:
+    /// High keeps them (the slot is the caller's memory), the printer folds
+    /// them into the call's argument instead of a local of their own.
+    pub tail_arg_stores: Vec<u64>,
     /// Offsets in [`Self::stack`] all count from SP at entry, so a local
     /// object ends at or below the return address (offset 0): false only for
     /// a realigned frame (`and esp, -64`), whose locals count from the
@@ -304,6 +309,7 @@ impl HighFunc {
             ret_values: Vec::new(),
             stack: Vec::new(),
             callee_writes: Vec::new(),
+            tail_arg_stores: Vec::new(),
             frame_top_known: false,
             balanced_purge: None,
             aligned_end: None,
@@ -458,6 +464,12 @@ pub fn build_high(
         ret_values,
         stack,
         callee_writes: b.callee_writes,
+        tail_arg_stores: {
+            let mut v = b.tail_arg_stores;
+            v.sort_unstable();
+            v.dedup();
+            v
+        },
         frame_top_known: frame.realign.is_none(),
         balanced_purge: frame.purge.filter(|_| frame.balanced),
         aligned_end: frame.realign.as_ref().map(|r| r.base - r.align),
@@ -511,6 +523,8 @@ struct Builder<'a> {
     merge_writes: Vec<(usize, VarId, Operand)>,
     /// [`HighFunc::callee_writes`].
     callee_writes: Vec<(u64, usize, u16)>,
+    /// [`HighFunc::tail_arg_stores`].
+    tail_arg_stores: Vec<u64>,
 }
 
 #[derive(Clone, Copy)]

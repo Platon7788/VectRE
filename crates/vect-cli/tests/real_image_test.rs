@@ -80,8 +80,9 @@ fn x86_system_dlls_yield_plausible_function_sets() {
 /// что печатала по ядру напрямую: обе строки — из той же функции печати,
 /// на входной функции notepad64, и сравниваются целиком. Прямой путь — с
 /// теми же пределами функции, что у базы ([`FunctionChunks`]): куски
-/// `.pdata` её, переход на чужое начало `.pdata` — хвост (вход notepad
-/// кончается `jmp __scrt_common_main_seh`); и на первой многоблочной.
+/// `.pdata` её, переход на начало чужой функции (найденной или записи
+/// `.pdata`) — хвост (вход notepad кончается `jmp
+/// __scrt_common_main_seh`); и на первой многоблочной.
 #[test]
 fn cfg_through_the_database_prints_what_the_direct_path_printed() {
     let path = r"C:\Windows\System32\notepad.exe";
@@ -98,9 +99,15 @@ fn cfg_through_the_database_prints_what_the_direct_path_printed() {
         FunctionChunks::new(bounds.iter().filter_map(|b| b.parent.map(|p| (p, b.start, b.end))))
             .with_entries(bounds.iter().map(|b| b.start));
     let (db, img) = vect_db::open(&file).expect("valid PE");
+    // Стопы хвостовых вызовов — найденные функции и начала `.pdata`
+    // (`tail_stop_starts`).
+    let mut stops: Vec<u64> = vect_db::queries::functions(&db, img).clone();
+    stops.extend(bounds.iter().map(|b| b.start));
+    stops.sort_unstable();
+    stops.dedup();
     let both = |start: u64| {
         let limit = bounds.iter().find(|b| b.start == start).map(|b| b.end);
-        let extent = chunks.extent(start, limit);
+        let extent = chunks.extent(start, limit).tail_calls_at(start, &stops);
         let direct =
             recover_cfg_in(&image, &dis, start, extent, &AllReturn, &|| false).expect("без отмены");
         let direct = vect_print::cfg(start, &direct);

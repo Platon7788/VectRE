@@ -137,7 +137,7 @@ pub fn infer_call_purges(
     let index: ImageHashMap<u64, usize> =
         unknown.iter().enumerate().map(|(i, &a)| (a, i)).collect();
     let guess = Guesses::of(func, &index, reshaping);
-    let mut equations = equations(func, known, &index, reshaping)?;
+    let mut equations = equations(func, known, &index, reshaping, None)?;
     // Очистка `add esp` за вызовом — факт, а не догадка: `p = 0`.
     equations.extend(
         (0..unknown.len()).filter(|&i| guess.cleaned[i]).map(|i| Expr::constant(0).add_var(i, 1)),
@@ -157,13 +157,68 @@ pub fn infer_call_purges(
     Some(out)
 }
 
+/// Цели прямых переходов функции `func`, отобранные `leaving` (уходящие из
+/// неё), у которых хоть один переход стоит с SP входа — **доказанно**: по
+/// уравнениям баланса ([`infer_call_purges`]) без догадок, со снятием
+/// каждого вызова неизвестным (тела вызываемых не читаются — звено цепочки
+/// снятий, `crate::own_exits`, само нужно снятиям вызывающих, и чтение
+/// тел замкнуло бы цикл). x64: вызовы стек не снимают. Функция, поднятая
+/// не целиком, или с вызовами сверх предела решателя — только переходы, к
+/// которым SP дошёл без неизвестных.
+pub(crate) fn balanced_tails(func: &LiftedFunc, leaving: &dyn Fn(u64) -> bool) -> Vec<u64> {
+    let x86 = func.bits != 64;
+    let mut calls: Vec<u64> = func
+        .ir
+        .ops()
+        .filter(|(_, o)| matches!(o.code, OpCode::Call | OpCode::CallInd))
+        .map(|(id, _)| func.ir.addr_of(id))
+        .collect();
+    calls.dedup();
+    let solvable = x86 && func.is_complete() && calls.len() <= MAX_UNKNOWNS;
+    let index: ImageHashMap<u64, usize> = if x86 {
+        calls.iter().enumerate().map(|(i, &a)| (a, i)).collect()
+    } else {
+        ImageHashMap::default()
+    };
+    let mut at_tails = Vec::new();
+    let Some(mut eqs) = equations(func, &ImageHashMap::default(), &index, &[], Some(&mut at_tails))
+    else {
+        return Vec::new();
+    };
+    let solved = if solvable && !index.is_empty() {
+        let guess = Guesses::of(func, &index, &[]);
+        eqs.extend(
+            (0..calls.len()).filter(|&i| guess.cleaned[i]).map(|i| Expr::constant(0).add_var(i, 1)),
+        );
+        solve(calls.len(), &eqs, &guess.purge)
+    } else {
+        None
+    };
+    at_tails
+        .into_iter()
+        .filter(|(t, e)| {
+            leaving(*t)
+                && e.terms.iter().try_fold(e.c, |acc, &(v, k)| match &solved {
+                    Some((vals, known)) if known[v] == Known::Proven => {
+                        acc.checked_add(k.checked_mul(vals[v])?)
+                    }
+                    _ => None,
+                }) == Some(0)
+        })
+        .map(|(t, _)| t)
+        .collect()
+}
+
 // ── Уравнения ────────────────────────────────────────────────────────────
 
+/// `tails` — сюда же SP у каждого прямого перехода на константу: (цель,
+/// выражение SP перед переходом).
 fn equations(
     func: &LiftedFunc,
     known: &ImageHashMap<u64, u32>,
     index: &ImageHashMap<u64, usize>,
     reshaping: &[u64],
+    mut tails: Option<&mut Vec<(u64, Expr)>>,
 ) -> Option<Vec<Expr>> {
     let sp = clobber::stack_pointer(func.bits);
     let ptr = i64::from(clobber::pointer_size(func.bits));
@@ -211,6 +266,15 @@ fn equations(
                 OpCode::Return => {
                     if let Some(e) = &insn_sp {
                         eqs.push(e.clone());
+                    }
+                }
+                OpCode::Branch | OpCode::CBranch => {
+                    if let (Some(sink), Some(e), Some(t)) = (
+                        tails.as_deref_mut(),
+                        &insn_sp,
+                        op.inputs.first().filter(|t| t.space == Space::Const),
+                    ) {
+                        sink.push((t.offset, e.clone()));
                     }
                 }
                 _ => transfer(&mut st, op),

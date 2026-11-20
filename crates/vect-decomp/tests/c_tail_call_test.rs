@@ -192,3 +192,115 @@ fn an_x86_import_thunk_passes_its_stack_parameters_through() {
     assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
     assert!(c.text.contains("(a0, a1)"), "{}", c.text);
 }
+
+/// x86 `lstop` shape (lua-x86-O2 0x422e00): the function writes its own
+/// second argument slot and jumps to a cdecl `f(a, b, c)` with the SP at its
+/// entry value. The target's confirmed stack parameters are this function's
+/// own where it leaves the slot untouched (`[esp+12]`), not where it wrote
+/// it (`[esp+8]`, that is the target's argument, not a parameter); the
+/// result is the target's (`void`), not the leftover in `eax`; C prints
+/// the call with the written value.
+#[test]
+fn an_x86_tail_jump_hands_on_its_untouched_stack_parameters_and_takes_the_result() {
+    const TARGET32: u64 = common::ORIGIN32 + 0x1000;
+    let mut a = CodeAssembler::new(32).unwrap();
+    a.mov(eax, dword_ptr(esp + 4)).unwrap();
+    a.mov(dword_ptr(esp + 8), 5).unwrap();
+    a.jmp(TARGET32).unwrap();
+    let bytes = a.assemble(origin(32)).unwrap();
+    let code = Slice { base: origin(32), bytes };
+    let dis = Disassembler::new(32).unwrap();
+    let cfg = recover_cfg(&code, &dis, code.base, None);
+    let lifter = X86Lifter::new(32);
+    let low = lift_function(&code, &dis, &cfg, &lifter);
+    let mut ssa = build_ssa(&low, &cfg, &lifter.layout()).unwrap();
+    run_passes(&mut ssa);
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let mut callee = Signature::bottom(&abi);
+    callee.convention = vect_decomp::Convention::Cdecl;
+    callee.convention_confidence = Confidence::Confirmed;
+    for index in 0..3 {
+        callee.params.push(Param {
+            index,
+            loc: ParamLoc::Stack { offset: 4 + 4 * index as i64 },
+            kind: ValueKind::Int,
+            size: 4,
+            confidence: Confidence::Confirmed,
+        });
+    }
+    callee.confidence = Confidence::Confirmed;
+    let tails = vect_decomp::tail_targets(&ssa, &frame);
+    assert_eq!(tails, vec![(tails[0].0, TARGET32)], "{:?}", frame.tails);
+    let sig = infer_signature(&ssa, &frame, &abi, &[(tails[0].0, &callee)], &[], budget()).value;
+    let offsets: Vec<_> = sig.params.iter().map(|p| (p.loc, p.confidence)).collect();
+    assert_eq!(sig.params.len(), 3, "{offsets:?}");
+    assert_eq!(sig.params[2].loc, ParamLoc::Stack { offset: 12 });
+    assert_eq!(sig.params[2].confidence, Confidence::Confirmed, "{offsets:?}");
+    assert_eq!(sig.ret, None, "the target returns nothing: {:?}", sig.ret);
+    let mut high = build_high(&ssa, &frame, &abi, &sig, &[(TARGET32, callee)], budget()).value;
+    // High keeps the store (the slot is the caller's memory); the printer
+    // folds it into the call's argument.
+    assert!(
+        high.blocks.iter().flat_map(|b| &b.stmts).any(|s| matches!(s, Stmt::Store { .. })),
+        "{:?}",
+        high.blocks
+    );
+    assert_eq!(high.tail_arg_stores.len(), 1, "{:?}", high.tail_arg_stores);
+    simplify(&mut high, &mut Meter::new(budget())).unwrap();
+    let st = build_structure(&high, Some(&ssa), None, budget()).value;
+    let c = emit_c(&high, &st, &sig, code.base, 32, None);
+    assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
+    assert!(c.text.contains(&format!("sub_{TARGET32:X}(a0, 5, a2)")), "{}", c.text);
+    assert!(!c.text.contains("__vect_transfer"), "{}", c.text);
+    // The store only hands the call its argument: no local of its own,
+    // neither assigned nor declared.
+    assert!(!c.text.contains("= 5;"), "{}", c.text);
+    assert!(!c.text.contains(" s8;"), "{}", c.text);
+}
+
+/// The same tail, but the function also reads the slot it writes: the store
+/// is no mere argument of the call — it stays.
+#[test]
+fn a_tail_argument_store_into_a_slot_read_elsewhere_stays() {
+    const TARGET32: u64 = common::ORIGIN32 + 0x1000;
+    let mut a = CodeAssembler::new(32).unwrap();
+    a.mov(eax, dword_ptr(esp + 8)).unwrap();
+    a.mov(dword_ptr(eax), 1).unwrap();
+    a.mov(dword_ptr(esp + 8), 5).unwrap();
+    a.jmp(TARGET32).unwrap();
+    let bytes = a.assemble(origin(32)).unwrap();
+    let code = Slice { base: origin(32), bytes };
+    let dis = Disassembler::new(32).unwrap();
+    let cfg = recover_cfg(&code, &dis, code.base, None);
+    let lifter = X86Lifter::new(32);
+    let low = lift_function(&code, &dis, &cfg, &lifter);
+    let mut ssa = build_ssa(&low, &cfg, &lifter.layout()).unwrap();
+    run_passes(&mut ssa);
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let mut callee = Signature::bottom(&abi);
+    callee.convention_confidence = Confidence::Confirmed;
+    for index in 0..2 {
+        callee.params.push(Param {
+            index,
+            loc: ParamLoc::Stack { offset: 4 + 4 * index as i64 },
+            kind: ValueKind::Int,
+            size: 4,
+            confidence: Confidence::Confirmed,
+        });
+    }
+    callee.confidence = Confidence::Confirmed;
+    let tails = vect_decomp::tail_targets(&ssa, &frame);
+    let sig = infer_signature(&ssa, &frame, &abi, &[(tails[0].0, &callee)], &[], budget()).value;
+    let mut high = build_high(&ssa, &frame, &abi, &sig, &[(TARGET32, callee)], budget()).value;
+    let stores = |h: &vect_decomp::high::HighFunc| {
+        h.blocks.iter().flat_map(|b| &b.stmts).filter(|s| matches!(s, Stmt::Store { .. })).count()
+    };
+    assert_eq!(stores(&high), 2, "{:?}", high.blocks);
+    assert!(high.tail_arg_stores.is_empty(), "{:?}", high.tail_arg_stores);
+    simplify(&mut high, &mut Meter::new(budget())).unwrap();
+    let st = build_structure(&high, Some(&ssa), None, budget()).value;
+    let c = emit_c(&high, &st, &sig, code.base, 32, None);
+    assert!(c.text.contains("5;"), "{}", c.text);
+}

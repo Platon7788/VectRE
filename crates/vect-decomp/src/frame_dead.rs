@@ -186,6 +186,45 @@ pub(crate) fn store_dead(
         })
 }
 
+/// Stores among `ops[..oi]` of one block (the jump at `oi` renders as a tail
+/// call) that only hand the call an argument: each the single write of an
+/// incoming-argument slot (`SlotKind::Arg`) exactly at one of `places`
+/// (offset and size at the jump), a slot the function never loads, with no
+/// frame address at or below it escaping (`floor`). After the jump nothing of
+/// this function runs, so the call's argument — the stored value — is the
+/// slot's only use. The store's instruction addresses.
+pub(crate) fn tail_arg_stores(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    ops: &[SsaOp],
+    oi: usize,
+    places: &[(i64, u16)],
+    floor: Option<i64>,
+) -> Vec<u64> {
+    if !frame.balanced {
+        return Vec::new();
+    }
+    let Some(floor) = floor else { return Vec::new() };
+    let only_use = |lo: i64, hi: i64| {
+        hi <= floor
+            && places.iter().any(|&(o, n)| o == lo && o.checked_add(i64::from(n)) == Some(hi))
+            && frame.slots.iter().any(|s| {
+                matches!(s.kind, SlotKind::Arg { .. })
+                    && s.offset == lo
+                    && s.offset.checked_add(i64::from(s.size)) == Some(hi)
+                    && s.reads == 0
+                    && s.writes == 1
+                    && !s.opaque()
+            })
+    };
+    ops[..oi.min(ops.len())]
+        .iter()
+        .filter(|op| op.code == OpCode::Store)
+        .filter(|op| memory_range(ssa, frame, op).is_some_and(|(lo, hi)| only_use(lo, hi)))
+        .map(|op| op.addr)
+        .collect()
+}
+
 fn memory_range(ssa: &SsaFunc, frame: &Frame, op: &SsaOp) -> Option<(i64, i64)> {
     let Operand::Value(addr) = op.inputs.first()? else { return None };
     let Rel::Known(lo) = *frame.rel.get(addr.index())? else { return None };

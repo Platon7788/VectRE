@@ -136,6 +136,26 @@ impl Builder<'_> {
                 self.register_word(place, arg)
             })
             .collect();
+        // A store into the function's own argument slot that only feeds the
+        // call (`lstop`: `mov [esp+8], "interrupted!"; jmp luaL_error`) prints
+        // as its argument, not as a local of its own; High keeps it — the
+        // slot is the caller's memory.
+        let frame_places: Vec<(i64, u16)> = places
+            .iter()
+            .filter_map(|&p| match p {
+                ArgPlace::Frame { offset, size } => Some((offset, size)),
+                _ => None,
+            })
+            .collect();
+        let folded = crate::frame_dead::tail_arg_stores(
+            self.ssa,
+            self.frame,
+            &self.ssa.blocks[bi].ops,
+            oi,
+            &frame_places,
+            self.escape_floor,
+        );
+        self.tail_arg_stores.extend(folded);
         Some(Stmt::Call { target: call, args, ret: None, addr: op.addr })
     }
 
