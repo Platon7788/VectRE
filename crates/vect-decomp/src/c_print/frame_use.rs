@@ -302,8 +302,17 @@ impl FrameUse {
             }
         }
         fu.escaped = Escaped { objects: objects.clone(), wild: fu.wild };
-        fu.va_start =
-            va::va_start(high, abi, &escapes, &spilled, sig, prologue, declared, &fu.escaped);
+        fu.va_start = va::va_start(
+            high,
+            abi,
+            &escapes,
+            &spilled,
+            sig,
+            prologue,
+            declared,
+            &fu.escaped,
+            &fu.defs,
+        );
         fu.memory.escape_tops(objects);
         fu.memory.build(&fu.slots, &fu.taken);
         fu

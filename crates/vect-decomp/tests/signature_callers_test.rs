@@ -8,7 +8,7 @@ use common::{ORIGIN, budget, build};
 use iced_x86::code_asm::*;
 use vect_decomp::abi::{Abi, RCX, RDX};
 use vect_decomp::frame::analyze_frame;
-use vect_decomp::{CallerSite, ParamLoc, caller_site, infer_signature};
+use vect_decomp::{CallerSite, Confidence, ParamLoc, caller_site, infer_signature};
 use vect_ir::OpCode;
 
 fn first_call(ssa: &vect_ir::SsaFunc) -> u64 {
@@ -189,4 +189,46 @@ fn a_register_written_before_an_unknown_call_is_not_seen_by_it() {
     r9_site.placed.push((3, vect_decomp::ValueKind::Int));
     let s = infer_signature(&callee, &fr, &abi, &[], &[r9_site], budget()).value;
     assert_eq!(s.count(), 4, "r9 reaches the unknown call: {:?}", s.params);
+}
+
+/// x86 cdecl `printf(fmt, a, b)`: what callers push is only ever a
+/// hypothesis of the callee's parameters — for a variadic callee it is its
+/// `...` — and `Confirmed` comes from the callee's own reads alone. The
+/// printer's `va_start` check relies on it (`c_print::frame_use::va`
+/// `named_end` takes only confirmed stack parameters as named).
+#[test]
+fn stack_arguments_callers_push_are_never_confirmed_parameters() {
+    let abi = Abi::for_bits(32);
+    let caller = build(32, |a| {
+        let mut callee = a.create_label();
+        a.push(3)?;
+        a.push(2)?;
+        a.push(1)?;
+        a.call(callee)?;
+        a.add(esp, 12)?;
+        a.ret()?;
+        a.set_label(&mut callee)?;
+        a.ret()
+    });
+    let fr = analyze_frame(&caller, &abi, budget()).value;
+    let site = caller_site(&caller, &fr, &abi, first_call(&caller)).unwrap();
+    assert_eq!(site.placed.len(), 3, "the caller pushes three: {:?}", site.placed);
+    let callee = build(32, |a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.ret()
+    });
+    let fr = analyze_frame(&callee, &abi, budget()).value;
+    let s = infer_signature(&callee, &fr, &abi, &[], &[site], budget()).value;
+    let got: Vec<(ParamLoc, Confidence)> = s.params.iter().map(|p| (p.loc, p.confidence)).collect();
+    let stack = |offset| ParamLoc::Stack { offset };
+    assert_eq!(
+        got,
+        [
+            (stack(4), Confidence::Confirmed),
+            (stack(8), Confidence::Hypothesis),
+            (stack(12), Confidence::Hypothesis),
+        ],
+        "{:?}",
+        s.params
+    );
 }

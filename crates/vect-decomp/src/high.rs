@@ -271,6 +271,11 @@ pub struct HighFunc {
     /// hand, no frame facts) also starts false. The printer bounds an escaped
     /// local's C object by it.
     pub frame_top_known: bool,
+    /// The `ret N` bytes of a balanced frame ([`crate::frame::Frame::balanced`]:
+    /// every return pops the same, every tail jump leaves SP at entry);
+    /// `None` otherwise and for a High built by hand. A foreign body merged
+    /// into the CFG may bring its own `ret N`: a disagreement unbalances.
+    pub balanced_purge: Option<u32>,
     /// A realigned frame: offsets below this (`base - align` of
     /// [`crate::frame::Realign`]) count from the aligned SP, those at or above it
     /// from SP at entry. The printer bounds an escaped address's C object
@@ -299,6 +304,7 @@ impl HighFunc {
             stack: Vec::new(),
             callee_writes: Vec::new(),
             frame_top_known: false,
+            balanced_purge: None,
             aligned_end: None,
         }
     }
@@ -452,6 +458,7 @@ pub fn build_high(
         stack,
         callee_writes: b.callee_writes,
         frame_top_known: frame.realign.is_none(),
+        balanced_purge: frame.purge.filter(|_| frame.balanced),
         aligned_end: frame.realign.as_ref().map(|r| r.base - r.align),
     };
     // Без сведений кадра печать судит по имени регистра — не смешивать.

@@ -14,6 +14,11 @@ pub(in crate::c_print) struct Declared {
     /// ([`super::super::param_proof::named_args_end`]); read only when
     /// `variadic` is `Some(true)`.
     pub named_end: i64,
+    /// An upper bound of the same end by a prototype without `...`
+    /// ([`super::super::param_proof::named_args_upper_end`]), `None` when an
+    /// argument's size is unknown; read only when `variadic` is
+    /// `Some(false)`.
+    pub named_upper: Option<i64>,
 }
 
 /// The escaped offset `k` of the incoming arguments (above the return
@@ -26,17 +31,25 @@ pub(in crate::c_print) struct Declared {
 ///   of the last named argument's slot (`va_start(ap, fmt)` hands on
 ///   `&fmt + 1`) — on Win64 in the home area or above it (`&[entry+40]` after
 ///   four named arguments), on x86 the cdecl stack (`lea eax, [ebp+0Ch]`).
-/// - A prototype without (`Some(false)`), or none and a callee-cleanup
-///   purge (`ret N`, [`Signature::purge`]: stdcall, fastcall, thiscall — a
-///   variadic function cannot pop arguments it does not know): never; the
-///   escape is a named parameter's address (`basicgetobjname(p, &pc, ...)`),
-///   its object widened like any other ([`escape_tops`]).
-/// - No prototype: `k` at or above the end of every parameter known named
-///   ([`named_end`]). In the Win64 home area only in the `va_start` shape:
-///   every home slot from `k` to the area's end holds its own register's
-///   spilled entry value ([`own_spills`]). Even `k` = 8 (the first home slot)
-///   stays refusable: `f(fmt)` passing `&fmt` to a callee that walks on past
-///   it reads the same caller's arguments.
+/// - A prototype without (`Some(false)`): every `k` at or above an upper
+///   bound of the named arguments' end ([`Declared::named_upper`], on Win64
+///   no lower than the home area's end) — nothing of the function's own lies
+///   there, yet a foreign body the CFG merged in (x86 has no `.pdata` to stop
+///   at a sibling's `jmp`: `lstop` running on into `luaL_error`) may hand it
+///   on. Below it the escape is a named parameter's address
+///   (`basicgetobjname(p, &pc, ...)`), its object widened like any other
+///   ([`escape_tops`]). No bound (an argument of unknown size): never.
+/// - A callee-cleanup purge (`ret N` of a balanced frame,
+///   [`HighFunc::balanced_purge`] agreeing with [`Signature::purge`]:
+///   stdcall, fastcall, thiscall — a variadic function cannot pop arguments
+///   it does not know): the stack arguments end exactly at `ptr + N`, so
+///   every `k` at or above it, without a prototype or below its bound.
+/// - No prototype otherwise: `k` at or above the end of every parameter
+///   known named ([`named_end`]). In the Win64 home area only in the
+///   `va_start` shape: every home slot from `k` to the area's end holds its
+///   own register's spilled entry value ([`own_spills`]). Even `k` = 8 (the
+///   first home slot) stays refusable: `f(fmt)` passing `&fmt` to a callee
+///   that walks on past it reads the same caller's arguments.
 ///
 /// A named parameter's address below that end is accepted (`g(&a)`), its
 /// object widened up to the highest byte the function accesses: a callee
@@ -44,7 +57,8 @@ pub(in crate::c_print) struct Declared {
 /// address of the last named parameter in an old-style variadic function)
 /// is not told apart from `g(&a)` without a prototype — an accepted risk.
 /// `escaped`: the escape set of the C ([`Escaped`]), for the stores that
-/// hand the address on ([`site`]).
+/// hand the address on ([`site`]); `defs`: [`single_defs`] of the same High,
+/// for the variables carrying the address to a site ([`holds`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn va_start(
     high: &HighFunc,
@@ -55,18 +69,29 @@ pub(super) fn va_start(
     prologue: &[Stmt],
     declared: Declared,
     escaped: &Escaped,
+    defs: &HashMap<VarId, ExprId>,
 ) -> Option<i64> {
     let ptr = i64::from(abi.ptr);
     let home_end = ptr + abi.shadow;
     let incoming = |k: i64| k >= ptr && !high.aligned_end.is_some_and(|a| k <= a);
-    let variadic = declared.variadic.or((sig.purge > 0).then_some(false));
-    escapes.iter().copied().filter(|&k| incoming(k)).find(|&k| match variadic {
-        Some(true) => k >= declared.named_end,
-        Some(false) => false,
+    let purged = high
+        .balanced_purge
+        .filter(|&p| p > 0 && p == sig.purge)
+        .map(|p| ptr.saturating_add(i64::from(p)));
+    // `Some(None)`: never; `Some(Some(end))`: from `end`; `None`: inferred.
+    let fixed = match declared.variadic {
+        Some(true) => Some(Some(declared.named_end)),
+        Some(false) => {
+            Some(declared.named_upper.map(|u| u.max(home_end)).into_iter().chain(purged).min())
+        }
+        None => purged.map(Some),
+    };
+    escapes.iter().copied().filter(|&k| incoming(k)).find(|&k| match fixed {
+        Some(end) => end.is_some_and(|end| k >= end),
         None => {
             let shape = k >= home_end
                 || (k..home_end).step_by(usize::from(abi.ptr)).all(|o| spilled.contains(&o));
-            shape && k >= named_end(high, abi, sig, prologue, k, escaped)
+            shape && k >= named_end(high, abi, sig, prologue, k, escaped, defs)
         }
     })
 }
@@ -81,11 +106,13 @@ fn slot_end(o: i64, w: i64, ptr: i64) -> i64 {
 /// Without a prototype, the end (frame offset) of the parameters known
 /// named when the address `k` escapes, each slot to its pointer-sized end
 /// ([`slot_end`]):
-/// - the incoming slots read where no escape of `k` has run yet
-///   ([`Sites::before`]). A read that may run after an escape is no
-///   evidence: an inlined `va_arg` reads the same slots (`lea rdx,
-///   [rsp+16]; call vlog; mov eax, [rsp+16]`), on a path around the call or
-///   in the next round of a loop too;
+/// - the incoming slots read where no escape of `k` has run yet and from
+///   where one is still to come ([`Sites::before`]). A read that may run
+///   after an escape is no evidence: an inlined `va_arg` reads the same
+///   slots (`lea rdx, [rsp+16]; call vlog; mov eax, [rsp+16]`), on a path
+///   around the call or in the next round of a loop too; nor is one on a
+///   path that never reaches an escape (`if (c) g(va_arg(ap, int)); else
+///   vprintf(fmt, ap);` at `/O2`, `ap` kept in a register on the first arm);
 /// - the stack parameters the signature confirms ([`ParamLoc::Stack`],
 ///   [`Confidence::Confirmed`]: not a hypothesis from the stack arguments
 ///   callers push, which for a variadic function are its `...`) — unless the
@@ -106,9 +133,10 @@ fn named_end(
     prologue: &[Stmt],
     k: i64,
     escaped: &Escaped,
+    defs: &HashMap<VarId, ExprId>,
 ) -> i64 {
     let ptr = i64::from(abi.ptr);
-    let sites = Sites::new(high, abi, k, escaped);
+    let sites = Sites::new(high, abi, k, escaped, defs);
     let mut before = Vec::new();
     for s in prologue {
         slot_reads(high, abi, s, &mut before);
@@ -154,12 +182,20 @@ struct Sites {
     after: Vec<bool>,
     /// Blocks the entry reaches.
     live: Vec<bool>,
+    /// Blocks from which some site is reached (a site's own block too).
+    to_site: Vec<bool>,
     /// Block index of the entry.
     entry: Option<usize>,
 }
 
 impl Sites {
-    fn new(high: &HighFunc, abi: &Abi, k: i64, escaped: &Escaped) -> Sites {
+    fn new(
+        high: &HighFunc,
+        abi: &Abi,
+        k: i64,
+        escaped: &Escaped,
+        defs: &HashMap<VarId, ExprId>,
+    ) -> Sites {
         let n = high.blocks.len();
         let index: HashMap<BlockId, usize> =
             high.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
@@ -171,7 +207,7 @@ impl Sites {
             .flat_map(|b| &b.stmts)
             .filter_map(|s| match s {
                 Stmt::Store { addr, val, class, .. }
-                    if holds(high, abi, *val, k, &BTreeSet::new()) =>
+                    if holds(high, abi, *val, k, &BTreeSet::new(), defs) =>
                 {
                     frame_slot(high, *addr, *class, abi)
                 }
@@ -181,24 +217,32 @@ impl Sites {
         let first: Vec<Option<usize>> = high
             .blocks
             .iter()
-            .map(|b| b.stmts.iter().position(|s| site(high, abi, s, k, &carriers, escaped)))
+            .map(|b| b.stmts.iter().position(|s| site(high, abi, s, k, &carriers, escaped, defs)))
             .collect();
         let succs = |bi: usize| {
             high.blocks[bi].succs.iter().filter_map(|s| index.get(s).copied()).collect::<Vec<_>>()
         };
-        let reach = |mut work: Vec<usize>| {
+        let mut preds = vec![Vec::new(); n];
+        for bi in 0..n {
+            for s in succs(bi) {
+                preds[s].push(bi);
+            }
+        }
+        let reach = |mut work: Vec<usize>, next: &dyn Fn(usize) -> Vec<usize>| {
             let mut seen = vec![false; n];
             while let Some(bi) = work.pop() {
                 if !std::mem::replace(&mut seen[bi], true) {
-                    work.extend(succs(bi));
+                    work.extend(next(bi));
                 }
             }
             seen
         };
         let entry = high.entry.and_then(|id| index.get(&id).copied());
-        let live = reach(entry.into_iter().collect());
-        let from_sites = (0..n).filter(|&bi| first[bi].is_some()).flat_map(succs).collect();
-        Sites { after: reach(from_sites), first, live, entry }
+        let live = reach(entry.into_iter().collect(), &succs);
+        let site_blocks: Vec<usize> = (0..n).filter(|&bi| first[bi].is_some()).collect();
+        let after = reach(site_blocks.iter().copied().flat_map(succs).collect(), &succs);
+        let to_site = reach(site_blocks, &|bi| preds[bi].clone());
+        Sites { after, first, live, to_site, entry }
     }
 
     /// Some site exists. None found at all: no statement counts as run
@@ -207,11 +251,16 @@ impl Sites {
         self.first.iter().any(Option::is_some)
     }
 
-    /// Statement `si` of block `bi` runs only before every escape: the entry
-    /// reaches the block, no site's successors do, and it is no later than
-    /// the block's first site (a call's arguments are read before the call).
+    /// Statement `si` of block `bi` runs only before every escape, on a way
+    /// to one: the entry reaches the block, no site's successors do, a site
+    /// is reached from it, and it is no later than the block's first site (a
+    /// call's arguments are read before the call).
     fn before(&self, bi: usize, si: usize) -> bool {
-        self.any() && self.live[bi] && !self.after[bi] && self.first[bi].is_none_or(|f| si <= f)
+        self.any()
+            && self.live[bi]
+            && !self.after[bi]
+            && self.to_site[bi]
+            && self.first[bi].is_none_or(|f| si <= f)
     }
 }
 
@@ -315,7 +364,11 @@ fn roots(s: &Stmt) -> Vec<ExprId> {
 /// A store into a frame slot (`ap`, an outgoing argument pushed before the
 /// others are read) only makes the slot a carrier, read by the call —
 /// unless the slot lies in an escaped object ([`Escaped::reaches`]: `s.ap =
-/// &fmt + 1; g(&s)`), whose receiver reads the address out of it.
+/// &fmt + 1; g(&s)`), whose receiver reads the address out of it. An
+/// assignment of it to a variable without a single definition (which
+/// [`holds`] does not follow: `t` a φ of `&fmt + 1` and another value): the
+/// variable's later uses are out of sight, so the assignment itself counts
+/// — an earlier site, the safe side.
 fn site(
     high: &HighFunc,
     abi: &Abi,
@@ -323,23 +376,38 @@ fn site(
     k: i64,
     carriers: &BTreeSet<i64>,
     escaped: &Escaped,
+    defs: &HashMap<VarId, ExprId>,
 ) -> bool {
     match s {
         Stmt::Call { .. } | Stmt::Return { .. } => {
-            roots(s).into_iter().any(|e| holds(high, abi, e, k, carriers))
+            roots(s).into_iter().any(|e| holds(high, abi, e, k, carriers, defs))
         }
         Stmt::Store { addr, val, size, class, .. } => {
-            holds(high, abi, *val, k, carriers)
+            holds(high, abi, *val, k, carriers, defs)
                 && frame_slot(high, *addr, *class, abi)
                     .is_none_or(|c| escaped.reaches(c, i64::from(*size)))
         }
-        Stmt::Assign { .. } | Stmt::Branch { .. } | Stmt::JumpInd { .. } => false,
+        Stmt::Assign { dst, src, .. } => {
+            !defs.contains_key(dst)
+                && !is_sp_fp_id(high, *dst, abi)
+                && holds(high, abi, *src, k, carriers, defs)
+        }
+        Stmt::Branch { .. } | Stmt::JumpInd { .. } => false,
     }
 }
 
 /// The value `e` holds the stack address `k` somewhere in it, or reads a
-/// frame slot of `carriers` — not as the address of a load (a read).
-fn holds(high: &HighFunc, abi: &Abi, e: ExprId, k: i64, carriers: &BTreeSet<i64>) -> bool {
+/// frame slot of `carriers` — not as the address of a load (a read) —
+/// through variables assigned once too ([`single_defs`]: `t = &fmt + 1;
+/// vprintf(fmt, t)` with `t` kept for another use).
+fn holds(
+    high: &HighFunc,
+    abi: &Abi,
+    e: ExprId,
+    k: i64,
+    carriers: &BTreeSet<i64>,
+    defs: &HashMap<VarId, ExprId>,
+) -> bool {
     let mut stack = vec![e];
     let mut seen = HashSet::new();
     while let Some(e) = stack.pop() {
@@ -356,7 +424,8 @@ fn holds(high: &HighFunc, abi: &Abi, e: ExprId, k: i64, carriers: &BTreeSet<i64>
                     return true;
                 }
             }
-            ExprKind::Var(_) | ExprKind::Const { .. } => {}
+            ExprKind::Var(v) => stack.extend(defs.get(&v).copied()),
+            ExprKind::Const { .. } => {}
         }
     }
     false

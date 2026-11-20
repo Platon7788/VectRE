@@ -340,10 +340,11 @@ fn x86_lstop_storing_a_tail_call_argument_into_an_incoming_slot_is_not_refused()
 /// the function, as the CFG of the image follows it: `lua_pushvfstring(L,
 /// fmt, &fmt + 1)` is the `va_start` of `luaL_error` itself, past the reused
 /// slot — the callee reads the caller's stack arguments. Refused at 12, the
-/// written `fmt` slot notwithstanding.
+/// written `fmt` slot notwithstanding — with the PDB prototype `lstop(L,
+/// ar)` too: no `...`, and 12 is past both its named arguments.
 #[test]
 fn x86_lstop_with_the_merged_variadic_sibling_is_refused() {
-    let c = printed_with(32, None, Sig::Inferred, |a| {
+    let body = |a: &mut CodeAssembler| {
         let mut error = a.create_label();
         a.push(0)?;
         a.push(0)?;
@@ -361,7 +362,10 @@ fn x86_lstop_with_the_merged_variadic_sibling_is_refused() {
         a.call(0x40_2070)?;
         a.add(esp, 12)?;
         a.ret()
-    });
+    };
+    let c = printed_with(32, None, Sig::Inferred, body);
+    assert!(refused_at(&c, 12), "{:?}\n{}", c.diagnostics, c.text);
+    let c = printed_with(32, Some(&prototype(32, 2, false)), Sig::Inferred, body);
     assert!(refused_at(&c, 12), "{:?}\n{}", c.diagnostics, c.text);
 }
 
@@ -448,6 +452,125 @@ fn x86_a_hypothesis_parameter_at_the_escaped_slot_is_not_named() {
         a.push(eax)?;
         a.push(dword_ptr(esp + 8))?;
         a.call(0x40_2000)?;
+        a.add(esp, 8)?;
+        a.ret()
+    });
+    assert!(refused_at(&c, 8), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// Win64 `f(a)` without `...` passing `&[entry+24]`, a home slot used as
+/// scratch: below the home area's end, which bounds the named arguments
+/// from below whatever the prototype counts. No refusal.
+#[test]
+fn x64_a_home_slot_of_a_non_variadic_function_is_not_refused() {
+    let c = printed(64, Some(&prototype(64, 1, false)), |a| {
+        a.sub(rsp, 40)?;
+        a.lea(rdx, qword_ptr(rsp + 64))?;
+        a.call(0x1_4000_2000)?;
+        a.add(rsp, 40)?;
+        a.ret()
+    });
+    assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// x86 `ret 8` without a prototype: the stack arguments end at `4 + 8`, so
+/// `&[entry+12]` handed on is past them — the caller's frame. Refused; the
+/// address of the last argument (`&[entry+8]`) is not.
+#[test]
+fn x86_an_address_past_the_purged_arguments_is_refused() {
+    let body = |k: i32| {
+        move |a: &mut CodeAssembler| {
+            a.lea(eax, dword_ptr(esp + k))?;
+            a.push(eax)?;
+            a.call(0x40_2000)?;
+            a.add(esp, 4)?;
+            a.ret_1(8)
+        }
+    };
+    let c = printed_with(32, None, Sig::Inferred, body(12));
+    assert!(refused_at(&c, 12), "{:?}\n{}", c.diagnostics, c.text);
+    let c = printed_with(32, None, Sig::Inferred, body(8));
+    assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// x86 `/O2` `f(fmt, ...)` without a prototype: `if (c) g(va_arg(ap, int));
+/// else vprintf(fmt, ap);` — the first arm reads `[entry+8]` directly, `ap`
+/// in a register, and never reaches the escape. That read names nothing:
+/// refused at 8.
+#[test]
+fn x86_a_read_on_a_path_without_the_escape_is_no_named_parameter() {
+    let c = printed(32, None, |a| {
+        let mut other = a.create_label();
+        a.mov(ecx, dword_ptr(esp + 4))?;
+        a.test(ecx, ecx)?;
+        a.je(other)?;
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.push(eax)?;
+        a.call(0x40_3000)?;
+        a.add(esp, 4)?;
+        a.ret()?;
+        a.set_label(&mut other)?;
+        a.lea(eax, dword_ptr(esp + 8))?;
+        a.push(eax)?;
+        a.push(ecx)?;
+        a.call(0x40_2000)?;
+        a.add(esp, 8)?;
+        a.ret()
+    });
+    assert!(refused_at(&c, 8), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// x86 without a prototype: `t = c == 1 ? &[entry+8] : &table` (a variable
+/// of two definitions, out of the frame's sight), `vprintf(fmt, t)`, then a
+/// read of `[entry+8]` and `g(v, &[entry+8])` pushed afresh. The assignment
+/// of the address to `t` hands it on: the read after it names nothing.
+/// Refused at 8.
+#[test]
+fn x86_an_address_assigned_to_a_variable_is_an_escape_site() {
+    let c = printed(32, None, |a| {
+        let mut call = a.create_label();
+        a.mov(ecx, dword_ptr(esp + 4))?;
+        a.lea(eax, dword_ptr(esp + 8))?;
+        a.cmp(ecx, 1)?;
+        a.je(call)?;
+        a.mov(eax, 0x43_0000)?;
+        a.set_label(&mut call)?;
+        a.push(eax)?;
+        a.push(ecx)?;
+        a.call(0x40_2000)?;
+        a.add(esp, 8)?;
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.lea(edx, dword_ptr(esp + 8))?;
+        a.push(edx)?;
+        a.push(eax)?;
+        a.call(0x40_3000)?;
+        a.add(esp, 8)?;
+        a.ret()
+    });
+    assert!(refused_at(&c, 8), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// x86 without a prototype: `t = &[entry+8] | 1` (a tagged address, no stack
+/// address itself) assigned once and pushed twice for `h`, then a read of
+/// `[entry+8]` and `g(v, &[entry+8])`. The address handed on through `t` is
+/// seen through the variable's single definition: the read after it names
+/// nothing. Refused at 8.
+#[test]
+fn x86_an_address_passed_through_a_variable_is_an_escape_site() {
+    let c = printed(32, None, |a| {
+        a.mov(ecx, dword_ptr(esp + 4))?;
+        a.lea(eax, dword_ptr(esp + 8))?;
+        a.or(eax, 1)?;
+        a.push(eax)?;
+        a.push(eax)?;
+        a.push(ecx)?;
+        a.call(0x40_2000)?;
+        a.add(esp, 12)?;
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.lea(edx, dword_ptr(esp + 8))?;
+        a.push(edx)?;
+        a.push(eax)?;
+        a.call(0x40_3000)?;
         a.add(esp, 8)?;
         a.ret()
     });

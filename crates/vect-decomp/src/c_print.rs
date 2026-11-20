@@ -288,6 +288,7 @@ fn emit_c_impl(
         |(t, proto)| frame_use::Declared {
             variadic: Some(proto.variadic),
             named_end: param_proof::named_args_end(t, proto, p.abi.ptr),
+            named_upper: param_proof::named_args_upper_end(t, proto, p.abi.ptr),
         },
     );
     p.frame = FrameUse::find(high, st, &p.abi, &returns, &lowered.prologue, sig, declared);

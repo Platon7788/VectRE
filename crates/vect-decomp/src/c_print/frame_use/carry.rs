@@ -259,6 +259,11 @@ pub(super) fn select(
 /// variables assigned once): the stack values of `d`, whose addresses may be
 /// in the result moved by an unknown amount ([`Escaped::wild`]) — the `^`
 /// alone carries none ([`carried_pointer`]).
+///
+/// Known limit: only one level under the `and` — `d` itself, not a stack
+/// value nested deeper in it (`z ^ (((&a ^ y) + c) & m)`, `z ^ ((&a ^ y) &
+/// m & n)`). Such a shape is not seen here, so its stack value escapes only
+/// if another operand carries it; no compiler pattern met so far nests it.
 pub(super) fn xor_masked(
     high: &HighFunc,
     abi: &Abi,

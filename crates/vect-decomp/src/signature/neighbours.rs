@@ -94,7 +94,10 @@ pub(super) fn from_callees(
 }
 
 /// Add each caller's placements to `evidence`, except register positions the
-/// function provably never reads ([`unread_registers`]).
+/// function provably never reads ([`unread_registers`]). Always as
+/// [`Confidence::Hypothesis`], never confirmed: for a variadic callee what
+/// callers pass is its `...`, and the printer's `va_start` check takes only
+/// confirmed stack parameters as named (`c_print::frame_use::va`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn add(
     ssa: &SsaFunc,

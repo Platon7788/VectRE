@@ -82,6 +82,44 @@ pub(super) fn named_args_end(store: &TypeStore, proto: &Prototype, ptr: u16) -> 
     proto.params.iter().map(|&id| slot(id)).fold(word + sret, i64::saturating_add)
 }
 
+/// An upper bound of the end (frame offset) of the last named argument's
+/// incoming slot by a prototype without `...` ([`super::frame_use::Declared`]):
+/// an escaped incoming address at or above it is past every argument the
+/// prototype names. Every argument counts as pushed, the register ones too
+/// (x86 `fastcall`/`thiscall` `ecx`/`edx`, `this`), and a hidden return
+/// buffer unless certainly absent ([`hidden_return`]): over-counted, never
+/// under. Win64: one 8-byte slot per argument from `+8`; x86: each argument
+/// rounded up to words from `+4`, a struct by value by its size, an array as
+/// the pointer it decays to. `None` when an argument's size is not known
+/// ([`Type::Unknown`] of size 0, `void`, an aggregate of size 0): no bound.
+///
+/// Over the real end only in the safe direction for the named arguments: an
+/// address below the bound is accepted, so `g(&a)` of any named argument
+/// is never refused; an escape between the real end and the bound (a
+/// `fastcall` function walking past its stack arguments) is missed — the
+/// prototype says the function has no `...`, so only a foreign body merged
+/// into its CFG does that.
+pub(super) fn named_args_upper_end(store: &TypeStore, proto: &Prototype, ptr: u16) -> Option<i64> {
+    let word = i64::from(ptr);
+    let slot = |id: TypeId| {
+        let size = match store.get(id) {
+            Type::Int { size, .. }
+            | Type::Float { size }
+            | Type::Ptr { size, .. }
+            | Type::Unknown { size } => i64::from(*size),
+            Type::Array { .. } => word,
+            ty => ty.aggregate().map_or(0, |a| i64::from(a.size)),
+        };
+        match size {
+            0 => None,
+            _ if ptr == 8 => Some(8),
+            _ => Some((size + word - 1) / word * word),
+        }
+    };
+    let sret = if hidden_return(store, proto) == Some(false) { 0 } else { word };
+    proto.params.iter().try_fold(word + sret, |end, &id| Some(end.saturating_add(slot(id)?)))
+}
+
 /// Whether decompiler parameter `q` lives at `loc`. A Win64 home slot
 /// (`8 + 8k`) holds register argument `k`, as [`Abi::stack_arg_index`] says.
 fn at(q: &Param, loc: ArgLoc, ptr: u16) -> bool {

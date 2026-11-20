@@ -84,3 +84,34 @@ fn an_unknown_type_counts_by_its_size() {
     let p = variadic(vec![unsized_], Some(t.int));
     assert_eq!(named_args_end(&t.store, &p, 4), 4 + 4);
 }
+
+/// The upper bound of a prototype without `...`: x86 each argument by its
+/// word-rounded size, Win64 one slot each; an unsure hidden return buffer
+/// counts (over, never under), a certainly absent one does not.
+#[test]
+fn the_upper_bound_counts_every_argument_and_an_unsure_buffer() {
+    let t = types(4);
+    let plain = |params, ret| Prototype { params, ret, ..Prototype::default() };
+    let p = plain(vec![t.int, t.big, t.double], Some(t.int));
+    assert_eq!(named_args_upper_end(&t.store, &p, 4), Some(4 + 4 + 12 + 8));
+    let t8 = types(8);
+    let p = plain(vec![t8.int, t8.big, t8.double], Some(t8.int));
+    assert_eq!(named_args_upper_end(&t8.store, &p, 8), Some(8 + 3 * 8));
+    let mut store = t.store;
+    let fields = vec![Field { name: "a".into(), offset: 0, ty: t.int64 }];
+    let small = store.intern(Type::Struct { name: "small".into(), size: 8, fields });
+    let p = Prototype { this: ThisArg::Plain, ..plain(vec![t.ptr, t.int], Some(small)) };
+    assert_eq!(hidden_return(&store, &p), None);
+    assert_eq!(named_args_upper_end(&store, &p, 4), Some(4 + 4 + 4 + 4));
+}
+
+/// An argument of unknown size gives no upper bound at all.
+#[test]
+fn an_argument_of_unknown_size_gives_no_upper_bound() {
+    let mut t = types(4);
+    let unsized_ = t.store.intern(Type::Unknown { size: 0 });
+    let p = Prototype { params: vec![t.int, unsized_], ret: Some(t.int), ..Prototype::default() };
+    assert_eq!(named_args_upper_end(&t.store, &p, 4), None);
+    let p = Prototype { params: vec![t.unknown8], ret: Some(t.int), ..Prototype::default() };
+    assert_eq!(named_args_upper_end(&t.store, &p, 4), Some(4 + 8));
+}
