@@ -90,8 +90,9 @@ pub(super) fn named_args_end(store: &TypeStore, proto: &Prototype, ptr: u16) -> 
 /// buffer unless certainly absent ([`hidden_return`]): over-counted, never
 /// under. Win64: one 8-byte slot per argument from `+8`; x86: each argument
 /// rounded up to words from `+4`, a struct by value by its size, an array as
-/// the pointer it decays to. `None` when an argument's size is not known
-/// ([`Type::Unknown`] of size 0, `void`, an aggregate of size 0): no bound.
+/// the pointer it decays to. `None` when an x86 argument's size is not known
+/// ([`Type::Unknown`] of size 0, `void`, an aggregate of size 0): no bound;
+/// on Win64 such an argument still takes its one slot.
 ///
 /// Over the real end only in the safe direction for the named arguments: an
 /// address below the bound is accepted, so `g(&a)` of any named argument
@@ -102,6 +103,10 @@ pub(super) fn named_args_end(store: &TypeStore, proto: &Prototype, ptr: u16) -> 
 pub(super) fn named_args_upper_end(store: &TypeStore, proto: &Prototype, ptr: u16) -> Option<i64> {
     let word = i64::from(ptr);
     let slot = |id: TypeId| {
+        // Win64: one slot whatever the argument, its size known or not.
+        if ptr == 8 {
+            return Some(8);
+        }
         let size = match store.get(id) {
             Type::Int { size, .. }
             | Type::Float { size }
@@ -112,7 +117,6 @@ pub(super) fn named_args_upper_end(store: &TypeStore, proto: &Prototype, ptr: u1
         };
         match size {
             0 => None,
-            _ if ptr == 8 => Some(8),
             _ => Some((size + word - 1) / word * word),
         }
     };

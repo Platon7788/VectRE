@@ -11,8 +11,9 @@ pub(in crate::c_print) struct Declared {
     pub variadic: Option<bool>,
     /// A lower bound of the end (frame offset) of the last named argument's
     /// incoming slot by the prototype
-    /// ([`super::super::param_proof::named_args_end`]); read only when
-    /// `variadic` is `Some(true)`.
+    /// ([`super::super::param_proof::named_args_end`]): the bound itself when
+    /// `variadic` is `Some(true)`; when `Some(false)`, what a callee-cleanup
+    /// purge must reach to agree with the prototype.
     pub named_end: i64,
     /// An upper bound of the same end by a prototype without `...`
     /// ([`super::super::param_proof::named_args_upper_end`]), `None` when an
@@ -42,14 +43,30 @@ pub(in crate::c_print) struct Declared {
 /// - A callee-cleanup purge (`ret N` of a balanced frame,
 ///   [`HighFunc::balanced_purge`] agreeing with [`Signature::purge`]:
 ///   stdcall, fastcall, thiscall — a variadic function cannot pop arguments
-///   it does not know): the stack arguments end exactly at `ptr + N`, so
-///   every `k` at or above it, without a prototype or below its bound.
+///   it does not know): the stack arguments end at `ptr + N` — but GCC and
+///   clang's i386 struct return (`ret 4`) pops only the hidden return
+///   pointer, the named arguments lying above it. So with a prototype
+///   without `...` the purge bounds only when it reaches the prototype's
+///   own lower bound ([`Declared::named_end`]), the lower of the two then;
+///   below it, the prototype's bound alone. Without a prototype the purge
+///   only raises the bound of the evidence ([`named_end`]): every `k` at or
+///   above both. An unbalanced frame (two `ret N` of different `N`) has no
+///   purge: the inferred bound below.
 /// - No prototype otherwise: `k` at or above the end of every parameter
 ///   known named ([`named_end`]). In the Win64 home area only in the
 ///   `va_start` shape: every home slot from `k` to the area's end holds its
 ///   own register's spilled entry value ([`own_spills`]). Even `k` = 8 (the
 ///   first home slot) stays refusable: `f(fmt)` passing `&fmt` to a callee
 ///   that walks on past it reads the same caller's arguments.
+///
+/// Known incompleteness, refused though sound C exists:
+/// - one past the end of the last by-value argument (`k` equal to the
+///   bound: `g(&a + 1)` as a bound-only pointer) is refused like `va_start`
+///   — the two hand on the same address;
+/// - without a prototype, a read on a path that never reaches the escape is
+///   no evidence ([`named_end`]): `if (a) return b; return g(&b);` is
+///   refused at `&b`, indistinguishable from the inlined `va_arg` arm of
+///   `if (c) g(va_arg(ap, int)); else vprintf(fmt, ap);`.
 ///
 /// A named parameter's address below that end is accepted (`g(&a)`), its
 /// object widened up to the highest byte the function accesses: a callee
@@ -82,16 +99,34 @@ pub(super) fn va_start(
     let fixed = match declared.variadic {
         Some(true) => Some(Some(declared.named_end)),
         Some(false) => {
-            Some(declared.named_upper.map(|u| u.max(home_end)).into_iter().chain(purged).min())
+            let upper = declared.named_upper.map(|u| u.max(home_end));
+            // A purge below the prototype's own lower bound pops less than
+            // the named arguments (GCC's `ret 4` of a struct return): the
+            // prototype's bound alone.
+            match purged.filter(|&e| e >= declared.named_end) {
+                Some(e) => Some(Some(upper.map_or(e, |u| u.min(e)))),
+                None => Some(upper),
+            }
         }
-        None => purged.map(Some),
+        None => None,
     };
     escapes.iter().copied().filter(|&k| incoming(k)).find(|&k| match fixed {
         Some(end) => end.is_some_and(|end| k >= end),
         None => {
-            let shape = k >= home_end
-                || (k..home_end).step_by(usize::from(abi.ptr)).all(|o| spilled.contains(&o));
-            shape && k >= named_end(high, abi, sig, prologue, k, escaped, defs)
+            let evidence = || named_end(high, abi, sig, prologue, k, escaped, defs);
+            match purged {
+                // The purge raises the bound, never lowers it below the
+                // evidence: GCC's struct-return `ret 4` pops only the hidden
+                // pointer, the named arguments above it read before the escape.
+                Some(e) => k >= e && k >= evidence(),
+                None => {
+                    let shape = k >= home_end
+                        || (k..home_end)
+                            .step_by(usize::from(abi.ptr))
+                            .all(|o| spilled.contains(&o));
+                    shape && k >= evidence()
+                }
+            }
         }
     })
 }
@@ -177,12 +212,14 @@ fn named_end(
 struct Sites {
     /// Block index → the first site in the block.
     first: Vec<Option<usize>>,
-    /// Blocks a site's successors reach: every statement may run after an
-    /// escape (a path around the site joins, a loop comes round).
+    /// Blocks a site's successors reach — any site's, one the entry does not
+    /// reach too (a handler flowing back into the body): every statement may
+    /// run after an escape (a path around the site joins, a loop comes round).
     after: Vec<bool>,
     /// Blocks the entry reaches.
     live: Vec<bool>,
-    /// Blocks from which some site is reached (a site's own block too).
+    /// Blocks from which some site the entry reaches is reached (a site's
+    /// own block too).
     to_site: Vec<bool>,
     /// Block index of the entry.
     entry: Option<usize>,
@@ -239,16 +276,24 @@ impl Sites {
         };
         let entry = high.entry.and_then(|id| index.get(&id).copied());
         let live = reach(entry.into_iter().collect(), &succs);
-        let site_blocks: Vec<usize> = (0..n).filter(|&bi| first[bi].is_some()).collect();
-        let after = reach(site_blocks.iter().copied().flat_map(succs).collect(), &succs);
-        let to_site = reach(site_blocks, &|bi| preds[bi].clone());
+        // Every site marks what follows it, the ones the entry does not reach
+        // too: a block the CFG leaves unreached (an SEH `__except` body) still
+        // runs, and where it flows back into the body, a read there may follow
+        // its escape. Only a site the entry reaches calls for statements
+        // before it: an unreached one is no way the body takes to an escape.
+        let sites: Vec<usize> = (0..n).filter(|&bi| first[bi].is_some()).collect();
+        let after = reach(sites.iter().copied().flat_map(succs).collect(), &succs);
+        let to_site =
+            reach(sites.into_iter().filter(|&bi| live[bi]).collect(), &|bi| preds[bi].clone());
         Sites { after, first, live, to_site, entry }
     }
 
-    /// Some site exists. None found at all: no statement counts as run
-    /// before the escape, only the prologue — the refusal is the safe side.
+    /// Some site the entry reaches exists. None found at all, or only in
+    /// blocks the entry does not reach (the escape is still there): no
+    /// statement counts as run before the escape, only the prologue — the
+    /// refusal is the safe side.
     fn any(&self) -> bool {
-        self.first.iter().any(Option::is_some)
+        self.first.iter().zip(&self.live).any(|(f, &l)| l && f.is_some())
     }
 
     /// Statement `si` of block `bi` runs only before every escape, on a way
@@ -489,3 +534,6 @@ fn own_spill(high: &HighFunc, abi: &Abi, s: &Stmt) -> Option<i64> {
     let owners = [abi.int_args.get(i), abi.float_args.get(i)];
     owners.iter().flatten().any(|r| high.entry_values.contains(&(v, r.offset))).then_some(k)
 }
+
+#[cfg(test)]
+mod tests;

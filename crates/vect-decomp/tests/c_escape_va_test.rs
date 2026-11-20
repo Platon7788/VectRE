@@ -4,86 +4,15 @@
 //! address at or above the end of the named arguments is refused, in any
 //! ABI; without one, an address above every parameter known named (read
 //! before the escape, or inferred by the signature).
+//!
+//! A callee-cleanup purge and the prototype's bounds:
+//! `c_escape_va_purge_test`.
 mod common;
-use common::{budget, build};
+#[path = "common/va.rs"]
+mod va;
 use iced_x86::code_asm::*;
-use vect_decomp::{
-    Abi, Confidence, Decompiled, DiagnosticKind, Param, ParamLoc, Return, Signature, ValueKind,
-    analyze_frame, build_high, build_structure, emit_c, infer_signature, types_for_func,
-};
-use vect_types::{Prototype, Type, TypeStore};
-
-/// Which signature the function gets.
-#[derive(Clone)]
-enum Sig {
-    /// [`Signature::bottom`] with an integer return: no parameters, no purge.
-    Bottom,
-    /// The production inference ([`infer_signature`]): confirmed stack
-    /// slots, the purge of `ret N`.
-    Inferred,
-    /// Given by hand.
-    Given(Signature),
-}
-
-fn printed(
-    bits: u32,
-    proto: Option<&(TypeStore, Prototype)>,
-    f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
-) -> Decompiled {
-    printed_with(bits, proto, Sig::Bottom, f)
-}
-
-fn printed_with(
-    bits: u32,
-    proto: Option<&(TypeStore, Prototype)>,
-    sig: Sig,
-    f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
-) -> Decompiled {
-    let ssa = build(bits, f);
-    let abi = Abi::for_bits(bits);
-    let frame = analyze_frame(&ssa, &abi, budget()).value;
-    let sig = match sig {
-        Sig::Bottom => {
-            let mut sig = Signature::bottom(&abi);
-            sig.ret = Some(Return {
-                kind: ValueKind::Int,
-                size: (bits / 8) as u16,
-                confidence: Confidence::Confirmed,
-            });
-            sig
-        }
-        Sig::Inferred => infer_signature(&ssa, &frame, &abi, &[], &[], budget()).value,
-        Sig::Given(sig) => sig,
-    };
-    let high = build_high(&ssa, &frame, &abi, &sig, &[], budget());
-    assert!(high.done, "{:?}", high.diagnostics);
-    let st = build_structure(&high.value, Some(&ssa), None, budget());
-    let types = proto.map(|(store, proto)| types_for_func(&high.value, store, Some(proto)));
-    emit_c(&high.value, &st.value, &sig, ssa.entry_addr, bits, types.as_ref())
-}
-
-/// A prototype of `n` pointer-wide integer parameters, `...` after them if
-/// `variadic`.
-fn prototype(bits: u32, n: usize, variadic: bool) -> (TypeStore, Prototype) {
-    let mut store = TypeStore::new();
-    let int = store.intern(Type::Int { signed: true, size: (bits / 8) as u16 });
-    let proto =
-        Prototype { params: vec![int; n], variadic, ret: Some(int), ..Prototype::default() };
-    (store, proto)
-}
-
-/// The refusal ([`vect_decomp`] `memory::declarations`) at offset `k`.
-fn refused_at(c: &Decompiled, k: i64) -> bool {
-    c.diagnostics.iter().any(|d| {
-        d.kind == DiagnosticKind::Refusal
-            && d.message.contains("уходит, как у va_start")
-            && d.message.contains(&format!("(смещение {k})"))
-    })
-}
-
-fn refused(c: &Decompiled) -> bool {
-    c.diagnostics.iter().any(|d| d.message.contains("уходит, как у va_start"))
-}
+use va::*;
+use vect_decomp::{Abi, Confidence, DiagnosticKind, Param, ParamLoc, Return, Signature, ValueKind};
 
 /// `va_start(ap, fmt); vlog(fmt, ap); x = va_arg(ap, int);` at `/Od`
 /// without a prototype: the variadic registers spilled, `&[rsp+16]` handed
@@ -249,26 +178,6 @@ fn x86_an_unaligned_read_names_only_its_own_slot() {
         a.add(esp, 8)?;
         a.ret()
     });
-    assert!(refused_at(&c, 8), "{:?}\n{}", c.diagnostics, c.text);
-}
-
-/// x86 `g(&b)` from a function nothing tells named but its `ret 8`: a
-/// callee-cleanup function is never variadic, so the address is a named
-/// parameter's. The same body with a plain `ret` is refused.
-#[test]
-fn x86_a_callee_cleanup_function_is_not_variadic() {
-    let body = |purge: bool| {
-        move |a: &mut CodeAssembler| {
-            a.lea(eax, dword_ptr(esp + 8))?;
-            a.push(eax)?;
-            a.call(0x40_2000)?;
-            a.add(esp, 4)?;
-            if purge { a.ret_1(8) } else { a.ret() }
-        }
-    };
-    let c = printed_with(32, None, Sig::Inferred, body(true));
-    assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
-    let c = printed_with(32, None, Sig::Inferred, body(false));
     assert!(refused_at(&c, 8), "{:?}\n{}", c.diagnostics, c.text);
 }
 
@@ -473,26 +382,6 @@ fn x64_a_home_slot_of_a_non_variadic_function_is_not_refused() {
     assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
 }
 
-/// x86 `ret 8` without a prototype: the stack arguments end at `4 + 8`, so
-/// `&[entry+12]` handed on is past them — the caller's frame. Refused; the
-/// address of the last argument (`&[entry+8]`) is not.
-#[test]
-fn x86_an_address_past_the_purged_arguments_is_refused() {
-    let body = |k: i32| {
-        move |a: &mut CodeAssembler| {
-            a.lea(eax, dword_ptr(esp + k))?;
-            a.push(eax)?;
-            a.call(0x40_2000)?;
-            a.add(esp, 4)?;
-            a.ret_1(8)
-        }
-    };
-    let c = printed_with(32, None, Sig::Inferred, body(12));
-    assert!(refused_at(&c, 12), "{:?}\n{}", c.diagnostics, c.text);
-    let c = printed_with(32, None, Sig::Inferred, body(8));
-    assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
-}
-
 /// x86 `/O2` `f(fmt, ...)` without a prototype: `if (c) g(va_arg(ap, int));
 /// else vprintf(fmt, ap);` — the first arm reads `[entry+8]` directly, `ap`
 /// in a register, and never reaches the escape. That read names nothing:
@@ -515,6 +404,32 @@ fn x86_a_read_on_a_path_without_the_escape_is_no_named_parameter() {
         a.push(ecx)?;
         a.call(0x40_2000)?;
         a.add(esp, 8)?;
+        a.ret()
+    });
+    assert!(refused_at(&c, 8), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// A known false refusal, pinned: cdecl `int f(int a, int b) { if (a)
+/// return b; return g(&b); }` without a prototype or a purge. `b` is read
+/// only on the early-return path, which never reaches the escape, so it is
+/// no evidence — the same shape as the inlined `va_arg` arm of
+/// [`x86_a_read_on_a_path_without_the_escape_is_no_named_parameter`], which
+/// nothing without a prototype tells apart. Refused at 8; sound C would
+/// need the prototype.
+#[test]
+fn x86_a_named_parameter_read_only_on_an_early_return_is_refused() {
+    let c = printed(32, None, |a| {
+        let mut call = a.create_label();
+        a.mov(ecx, dword_ptr(esp + 4))?;
+        a.test(ecx, ecx)?;
+        a.je(call)?;
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.ret()?;
+        a.set_label(&mut call)?;
+        a.lea(eax, dword_ptr(esp + 8))?;
+        a.push(eax)?;
+        a.call(0x40_2000)?;
+        a.add(esp, 4)?;
         a.ret()
     });
     assert!(refused_at(&c, 8), "{:?}\n{}", c.diagnostics, c.text);

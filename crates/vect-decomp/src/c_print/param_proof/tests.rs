@@ -115,3 +115,13 @@ fn an_argument_of_unknown_size_gives_no_upper_bound() {
     let p = Prototype { params: vec![t.unknown8], ret: Some(t.int), ..Prototype::default() };
     assert_eq!(named_args_upper_end(&t.store, &p, 4), Some(4 + 8));
 }
+
+/// Win64: an argument of unknown size still takes one 8-byte slot, so the
+/// bound stays.
+#[test]
+fn a_win64_argument_of_unknown_size_takes_one_slot() {
+    let mut t = types(8);
+    let unsized_ = t.store.intern(Type::Unknown { size: 0 });
+    let p = Prototype { params: vec![t.int, unsized_], ret: Some(t.int), ..Prototype::default() };
+    assert_eq!(named_args_upper_end(&t.store, &p, 8), Some(8 + 2 * 8));
+}
