@@ -38,7 +38,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    pub(super) fn def_op(&self, index: usize) -> Option<&'a SsaOp> {
+    fn def_op(&self, index: usize) -> Option<&'a SsaOp> {
         let (bi, oi) = (*self.defs.get(index)?)?;
         self.ssa.blocks.get(bi as usize)?.ops.get(oi as usize)
     }
@@ -61,7 +61,7 @@ impl<'a> Builder<'a> {
         id
     }
 
-    pub(super) fn classify_var(&self, index: usize) -> (String, VarOrigin, TypeHint) {
+    fn classify_var(&self, index: usize) -> (String, VarOrigin, TypeHint) {
         let def = self.ssa.values[index];
         let hint = TypeHint::Unknown { size: def.size };
         if def.origin == Origin::Entry
@@ -125,7 +125,7 @@ impl<'a> Builder<'a> {
         })
     }
 
-    pub(super) fn sig_param_stack(&self, offset: i64) -> Option<(usize, u16)> {
+    fn sig_param_stack(&self, offset: i64) -> Option<(usize, u16)> {
         self.self_sig.params.iter().find_map(|p| {
             if !param_named(p.confidence) {
                 return None;
@@ -137,7 +137,7 @@ impl<'a> Builder<'a> {
         })
     }
 
-    pub(super) fn load_frame_offset(&self, index: usize) -> Option<i64> {
+    fn load_frame_offset(&self, index: usize) -> Option<i64> {
         // Первая операция, чей выход — это значение, и она `Load`. Выход
         // SSA-значения определяет одна операция, поэтому первое определение
         // — то же, что искал прежний перебор.
@@ -154,7 +154,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    pub(super) fn is_named_frame_slot(&self, offset: i64) -> bool {
+    fn is_named_frame_slot(&self, offset: i64) -> bool {
         self.frame.slots.iter().any(|s| {
             s.offset == offset
                 && s.kind != SlotKind::ReturnAddress
@@ -257,7 +257,7 @@ impl<'a> Builder<'a> {
         self.place_merge_writes();
     }
 
-    pub(super) fn emit_block(&mut self, bi: usize, live_out: &[bool]) {
+    fn emit_block(&mut self, bi: usize, live_out: &[bool]) {
         let ops_len = self.ssa.blocks[bi].ops.len();
         let mut edge = false;
         for oi in 0..ops_len {
@@ -292,7 +292,7 @@ impl<'a> Builder<'a> {
 
     /// Запись слота φ на исходящем ребре, если аргумент сам этот слот не пишет
     /// (другой регистр после протяжки копий). До перехода: eval его исполнит.
-    pub(super) fn emit_phi_edge_writes(&mut self, bi: usize) {
+    fn emit_phi_edge_writes(&mut self, bi: usize) {
         let pred = self.ssa.blocks[bi].id;
         let succs = self.ssa.blocks[bi].succs.clone();
         let addr =
@@ -347,12 +347,12 @@ impl<'a> Builder<'a> {
         }
     }
 
-    pub(super) fn emit_return(&mut self, bi: usize, op: &SsaOp) {
+    fn emit_return(&mut self, bi: usize, op: &SsaOp) {
         let val = op.inputs.first().map(|o| self.intern_operand(o));
         self.blocks[bi].stmts.push(Stmt::Return { val, addr: op.addr });
     }
 
-    pub(super) fn emit_value(&mut self, bi: usize, op: &SsaOp, live_out: &[bool]) {
+    fn emit_value(&mut self, bi: usize, op: &SsaOp, live_out: &[bool]) {
         let expr = self.build_value_expr(op);
         let Some(out) = op.output else {
             // Интринсик без выхода — побочный эффект, прячем в Assign.
@@ -388,7 +388,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    pub(super) fn build_value_expr(&mut self, op: &SsaOp) -> ExprId {
+    fn build_value_expr(&mut self, op: &SsaOp) -> ExprId {
         match op.code {
             OpCode::Copy => match op.inputs.first() {
                 Some(o) => self.intern_operand(o),

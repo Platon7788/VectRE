@@ -54,60 +54,102 @@ pub(super) fn declared(
 }
 
 /// A lower bound of the end (frame offset) of the last named argument's
-/// incoming slot by the prototype, for a variadic one
-/// ([`super::frame_use::Declared`]): the `...` starts there. Win64: one
-/// 8-byte slot per argument from `+8` (an aggregate wider than 8 bytes goes
-/// by reference); x86: every argument pushed, rounded up to words, from `+4`
-/// (a variadic MSVC function is cdecl, `this` included). A hidden return
+/// incoming stack slot by the prototype ([`super::frame_use::Declared`]):
+/// for a variadic one the `...` starts there; for one without, a
+/// callee-cleanup purge must reach it to agree with the prototype. Win64:
+/// one 8-byte slot per argument from `+8` (an aggregate wider than 8 bytes
+/// goes by reference, a register argument has its home slot); x86: every
+/// stack argument, rounded up to words, from `+4` (a variadic MSVC function
+/// is cdecl, `this` included). An x86 argument a register may take
+/// ([`x86_arg_regs`]: fastcall `ecx`, `edx`, thiscall `this` in `ecx`)
+/// counts nothing, nor does a fastcall buffer pointer, nor a vector argument
+/// (`__m128`, perhaps in `xmm0`-`xmm2`). A hidden return
 /// buffer takes one slot when certain ([`hidden_return`]), none otherwise;
 /// an argument of unknown size ([`Type::Unknown`] of size 0) takes a word:
 /// the bound only gets lower, refusing more ([`super::frame_use`]
 /// `va_start`), never higher than the real end.
 pub(super) fn named_args_end(store: &TypeStore, proto: &Prototype, ptr: u16) -> i64 {
     let word = i64::from(ptr);
-    let slot = |id: TypeId| {
-        if ptr == 8 {
-            return 8;
+    let sret = hidden_return(store, proto) == Some(true);
+    if ptr == 8 {
+        let slots = i64::try_from(proto.params.len()).unwrap_or(i64::MAX);
+        return slots.saturating_add(i64::from(sret)).saturating_mul(8).saturating_add(8);
+    }
+    // Fastcall may pass the buffer pointer in `ecx`.
+    let sret = sret && proto.convention != CallConv::NearFast;
+    let mut regs = x86_arg_regs(proto);
+    let mut end = word + if sret { word } else { 0 };
+    for &id in &proto.params {
+        let ty = store.get(id);
+        if regs > 0 && !x86_stack_only(ty) {
+            // In a register for certain (a word) or perhaps (any other type,
+            // which leaves the registers to the later words): no stack bytes.
+            if x86_reg_word(ty) {
+                regs -= 1;
+            }
+            continue;
         }
-        let size = match store.get(id) {
+        // MSVC passes the first three vector arguments in `xmm0`-`xmm2`:
+        // perhaps no stack bytes at all.
+        if vector(ty) {
+            continue;
+        }
+        let size = match ty {
             Type::Int { size, .. }
             | Type::Float { size }
             | Type::Ptr { size, .. }
             | Type::Unknown { size } => i64::from(*size),
             ty => ty.aggregate().map_or(0, |a| i64::from(a.size)),
         };
-        (size.max(1) + word - 1) / word * word
-    };
-    let sret = if hidden_return(store, proto) == Some(true) { word } else { 0 };
-    proto.params.iter().map(|&id| slot(id)).fold(word + sret, i64::saturating_add)
+        end = end.saturating_add((size.max(1) + word - 1) / word * word);
+    }
+    end
 }
 
 /// An upper bound of the end (frame offset) of the last named argument's
-/// incoming slot by a prototype without `...` ([`super::frame_use::Declared`]):
-/// an escaped incoming address at or above it is past every argument the
-/// prototype names. Every argument counts as pushed, the register ones too
-/// (x86 `fastcall`/`thiscall` `ecx`/`edx`, `this`), and a hidden return
-/// buffer unless certainly absent ([`hidden_return`]): over-counted, never
-/// under. Win64: one 8-byte slot per argument from `+8`; x86: each argument
-/// rounded up to words from `+4`, a struct by value by its size, an array as
-/// the pointer it decays to. `None` when an x86 argument's size is not known
-/// ([`Type::Unknown`] of size 0, `void`, an aggregate of size 0): no bound;
-/// on Win64 such an argument still takes its one slot.
+/// incoming stack slot by a prototype without `...`
+/// ([`super::frame_use::Declared`]): an escaped incoming address at or
+/// above it is past every argument the prototype names. Win64: one 8-byte
+/// slot per argument from `+8`, a register argument's home slot included;
+/// such an argument of unknown size still takes its one slot. x86: each
+/// stack argument rounded up to words from `+4`, a struct by value by its
+/// size, an array as the pointer it decays to. An x86 argument counts
+/// nothing only where a register takes it for certain ([`x86_arg_regs`]: a
+/// word while `ecx`/`edx` remain, as [`x86`] places it); once an argument
+/// that may have taken one (an aggregate, an unknown type) has passed, every
+/// later one counts as pushed. A hidden return buffer counts unless
+/// certainly absent ([`hidden_return`]), and under fastcall it may take
+/// `ecx` too: over-counted, never under. `None` when an x86 stack
+/// argument's size is not known ([`Type::Unknown`] of size 0, `void`, an
+/// aggregate of size 0): no bound.
 ///
 /// Over the real end only in the safe direction for the named arguments: an
-/// address below the bound is accepted, so `g(&a)` of any named argument
-/// is never refused; an escape between the real end and the bound (a
-/// `fastcall` function walking past its stack arguments) is missed — the
-/// prototype says the function has no `...`, so only a foreign body merged
-/// into its CFG does that.
+/// address below the bound is accepted, so `g(&a)` of any named argument is
+/// never refused; an escape between the real end and the bound (where a
+/// register argument's place was not certain) is missed — the prototype
+/// says the function has no `...`, so only a foreign body merged into its
+/// CFG does that. A register argument is never counted as stack bytes
+/// where its register is certain: fastcall `f(a, b, c)` ends at `+8`, not
+/// `+16`.
 pub(super) fn named_args_upper_end(store: &TypeStore, proto: &Prototype, ptr: u16) -> Option<i64> {
     let word = i64::from(ptr);
-    let slot = |id: TypeId| {
-        // Win64: one slot whatever the argument, its size known or not.
-        if ptr == 8 {
-            return Some(8);
+    let sret = hidden_return(store, proto) != Some(false);
+    let mut end = word + if sret { word } else { 0 };
+    if ptr == 8 {
+        let slots = i64::try_from(proto.params.len()).unwrap_or(i64::MAX);
+        return Some(slots.saturating_mul(8).saturating_add(end));
+    }
+    let mut regs = x86_arg_regs(proto);
+    if sret && proto.convention == CallConv::NearFast {
+        regs = regs.saturating_sub(1);
+    }
+    for &id in &proto.params {
+        let ty = store.get(id);
+        if regs > 0 && x86_reg_word(ty) {
+            regs -= 1;
+            continue;
         }
-        let size = match store.get(id) {
+        let size = match ty {
             Type::Int { size, .. }
             | Type::Float { size }
             | Type::Ptr { size, .. }
@@ -115,13 +157,42 @@ pub(super) fn named_args_upper_end(store: &TypeStore, proto: &Prototype, ptr: u1
             Type::Array { .. } => word,
             ty => ty.aggregate().map_or(0, |a| i64::from(a.size)),
         };
-        match size {
-            0 => None,
-            _ => Some((size + word - 1) / word * word),
+        if size == 0 {
+            return None;
         }
-    };
-    let sret = if hidden_return(store, proto) == Some(false) { 0 } else { word };
-    proto.params.iter().try_fold(word + sret, |end, &id| Some(end.saturating_add(slot(id)?)))
+        if !x86_stack_only(ty) {
+            regs = 0;
+        }
+        end = end.saturating_add((size + word - 1) / word * word);
+    }
+    Some(end)
+}
+
+/// x86: how many leading word arguments the convention passes in
+/// registers — fastcall two (`ecx`, `edx`), thiscall `this` (`ecx`), none
+/// otherwise (cdecl, stdcall; vectorcall and the rest counted as pushed).
+/// None for a variadic function: MSVC makes it cdecl, `this` pushed too.
+fn x86_arg_regs(proto: &Prototype) -> usize {
+    if proto.variadic {
+        return 0;
+    }
+    match proto.convention {
+        CallConv::NearFast => 2,
+        CallConv::ThisCall if proto.this != ThisArg::None => 1,
+        _ => 0,
+    }
+}
+
+/// An x86 argument a register of [`x86_arg_regs`] takes while one remains:
+/// an integer or a pointer of at most a word.
+fn x86_reg_word(ty: &Type) -> bool {
+    matches!(ty, Type::Int { size: 1..=4, .. } | Type::Ptr { size: 4, .. })
+}
+
+/// An x86 argument pushed even while a register remains: an 8-byte integer
+/// or a float. Any other type that is no word may have taken one ([`x86`]).
+fn x86_stack_only(ty: &Type) -> bool {
+    matches!(ty, Type::Int { size: 8, .. } | Type::Float { .. })
 }
 
 /// Whether decompiler parameter `q` lives at `loc`. A Win64 home slot
@@ -216,13 +287,15 @@ fn win64(store: &TypeStore, proto: &Prototype, sret: Option<usize>) -> Option<Ve
 }
 
 /// x86: cdecl/stdcall push every argument, rounded up to words, from `+4`;
-/// thiscall passes `this` in `ecx`; fastcall the first two integer
+/// thiscall passes `this` in `ecx` (unless variadic); fastcall (likewise) the first two integer
 /// arguments of at most a word in `ecx`, `edx`. A vector argument
 /// (`__m128`, passed in `xmm0`-`xmm2`) has no known stack size; while
 /// fastcall registers remain, an argument of unknown type may be in one.
 fn x86(store: &TypeStore, proto: &Prototype, sret: Option<usize>) -> Option<Vec<Option<ArgLoc>>> {
     let mut regs: &[u64] = match proto.convention {
         CallConv::NearC | CallConv::NearStd => &[],
+        // A variadic function is cdecl: `this` pushed ([`x86_arg_regs`]).
+        CallConv::ThisCall | CallConv::NearFast if proto.variadic => &[],
         CallConv::ThisCall if proto.this != ThisArg::None => &[RCX.offset],
         // Where fastcall puts the buffer pointer is not certain here.
         CallConv::NearFast if sret.is_none() => &[RCX.offset, RDX.offset],
@@ -236,7 +309,7 @@ fn x86(store: &TypeStore, proto: &Prototype, sret: Option<usize>) -> Option<Vec<
             offset += 4;
         }
         let ty = store.get(id);
-        let word = matches!(ty, Type::Int { size: 1..=4, .. } | Type::Ptr { size: 4, .. });
+        let word = x86_reg_word(ty);
         if let Some((&reg, rest)) = regs.split_first() {
             if word {
                 regs = rest;

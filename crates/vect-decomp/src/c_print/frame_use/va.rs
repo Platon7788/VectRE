@@ -10,12 +10,13 @@ pub(in crate::c_print) struct Declared {
     /// The prototype's `...`; `None` without a prototype.
     pub variadic: Option<bool>,
     /// A lower bound of the end (frame offset) of the last named argument's
-    /// incoming slot by the prototype
+    /// incoming stack slot by the prototype, register arguments not counted
     /// ([`super::super::param_proof::named_args_end`]): the bound itself when
     /// `variadic` is `Some(true)`; when `Some(false)`, what a callee-cleanup
     /// purge must reach to agree with the prototype.
     pub named_end: i64,
-    /// An upper bound of the same end by a prototype without `...`
+    /// An upper bound of the same end by a prototype without `...`, an x86
+    /// argument a register certainly takes not counted
     /// ([`super::super::param_proof::named_args_upper_end`]), `None` when an
     /// argument's size is unknown; read only when `variadic` is
     /// `Some(false)`.
@@ -47,17 +48,24 @@ pub(in crate::c_print) struct Declared {
 ///   clang's i386 struct return (`ret 4`) pops only the hidden return
 ///   pointer, the named arguments lying above it. So with a prototype
 ///   without `...` the purge bounds only when it reaches the prototype's
-///   own lower bound ([`Declared::named_end`]), the lower of the two then;
-///   below it, the prototype's bound alone. Without a prototype the purge
+///   own lower bound ([`Declared::named_end`], stack arguments only: a
+///   fastcall or thiscall register argument pops nothing), the lower of the
+///   two then; below it, the prototype's bound alone. Without a prototype a
+///   purge of exactly one slot (`N` = `ptr`, perhaps that hidden pointer)
 ///   only raises the bound of the evidence ([`named_end`]): every `k` at or
-///   above both. An unbalanced frame (two `ret N` of different `N`) has no
-///   purge: the inferred bound below.
-/// - No prototype otherwise: `k` at or above the end of every parameter
-///   known named ([`named_end`]). In the Win64 home area only in the
-///   `va_start` shape: every home slot from `k` to the area's end holds its
-///   own register's spilled entry value ([`own_spills`]). Even `k` = 8 (the
-///   first home slot) stays refusable: `f(fmt)` passing `&fmt` to a callee
-///   that walks on past it reads the same caller's arguments.
+///   above both. Any other purge bounds alone, the evidence
+///   notwithstanding: refusing more is the safe side, and nothing the
+///   function pops lies above `ptr + N`. An unbalanced frame (two `ret N` of
+///   different `N`) has no purge: the inferred bound below.
+/// - No prototype otherwise (a plain `ret`: cdecl, GCC's i386 code with no
+///   `ret N`): `k` at or above the end of every parameter known named
+///   ([`named_end`]) — `f(a) { h(a); g(&a); }` reads `a` before the escape,
+///   so `&a` is not refused without a purge either. In the Win64 home area
+///   only in the `va_start` shape: every home slot from `k` to the area's
+///   end holds its own register's spilled entry value ([`own_spills`]).
+///   Even `k` = 8 (the first home slot) stays refusable: `f(fmt)` passing
+///   `&fmt` to a callee that walks on past it reads the same caller's
+///   arguments.
 ///
 /// Known incompleteness, refused though sound C exists:
 /// - one past the end of the last by-value argument (`k` equal to the
@@ -91,10 +99,8 @@ pub(super) fn va_start(
     let ptr = i64::from(abi.ptr);
     let home_end = ptr + abi.shadow;
     let incoming = |k: i64| k >= ptr && !high.aligned_end.is_some_and(|a| k <= a);
-    let purged = high
-        .balanced_purge
-        .filter(|&p| p > 0 && p == sig.purge)
-        .map(|p| ptr.saturating_add(i64::from(p)));
+    let purge = high.balanced_purge.filter(|&p| p > 0 && p == sig.purge);
+    let purged = purge.map(|p| ptr.saturating_add(i64::from(p)));
     // `Some(None)`: never; `Some(Some(end))`: from `end`; `None`: inferred.
     let fixed = match declared.variadic {
         Some(true) => Some(Some(declared.named_end)),
@@ -115,10 +121,14 @@ pub(super) fn va_start(
         None => {
             let evidence = || named_end(high, abi, sig, prologue, k, escaped, defs);
             match purged {
-                // The purge raises the bound, never lowers it below the
-                // evidence: GCC's struct-return `ret 4` pops only the hidden
-                // pointer, the named arguments above it read before the escape.
-                Some(e) => k >= e && k >= evidence(),
+                // One slot popped (`ret 4`, `ret 8` on Win64) may be GCC's
+                // struct return, the hidden pointer only, the named arguments
+                // read before the escape above it: the purge raises the bound
+                // of the evidence, never lowers it.
+                Some(e) if purge == Some(u32::from(abi.ptr)) => k >= e && k >= evidence(),
+                // Any other purge pops every named argument: nothing above it
+                // is one, whatever a read before the escape suggests.
+                Some(e) => k >= e,
                 None => {
                     let shape = k >= home_end
                         || (k..home_end)

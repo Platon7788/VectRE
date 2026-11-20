@@ -85,11 +85,11 @@ fn an_unknown_type_counts_by_its_size() {
     assert_eq!(named_args_end(&t.store, &p, 4), 4 + 4);
 }
 
-/// The upper bound of a prototype without `...`: x86 each argument by its
-/// word-rounded size, Win64 one slot each; an unsure hidden return buffer
-/// counts (over, never under), a certainly absent one does not.
+/// The upper bound of a cdecl prototype without `...`: x86 each stack
+/// argument by its word-rounded size, Win64 one slot each; an unsure hidden
+/// return buffer counts (over, never under), a certainly absent one does not.
 #[test]
-fn the_upper_bound_counts_every_argument_and_an_unsure_buffer() {
+fn the_upper_bound_counts_every_cdecl_stack_argument_and_an_unsure_buffer() {
     let t = types(4);
     let plain = |params, ret| Prototype { params, ret, ..Prototype::default() };
     let p = plain(vec![t.int, t.big, t.double], Some(t.int));
@@ -124,4 +124,84 @@ fn a_win64_argument_of_unknown_size_takes_one_slot() {
     let unsized_ = t.store.intern(Type::Unknown { size: 0 });
     let p = Prototype { params: vec![t.int, unsized_], ret: Some(t.int), ..Prototype::default() };
     assert_eq!(named_args_upper_end(&t.store, &p, 8), Some(8 + 2 * 8));
+}
+
+/// x86 fastcall `f(int a, int b, int c)`: `a`, `b` in `ecx`, `edx`, only
+/// `c` pushed — both bounds end at `+8`, not `+16`; an `int64` goes on the
+/// stack while the registers remain and leaves them to the words after it.
+#[test]
+fn fastcall_register_arguments_take_no_stack_bytes() {
+    let t = types(4);
+    let fast = |params| Prototype {
+        params,
+        ret: Some(t.int),
+        convention: CallConv::NearFast,
+        ..Prototype::default()
+    };
+    let p = fast(vec![t.int, t.int, t.int]);
+    assert_eq!(named_args_end(&t.store, &p, 4), 4 + 4);
+    assert_eq!(named_args_upper_end(&t.store, &p, 4), Some(4 + 4));
+    let p = fast(vec![t.int64, t.int, t.int, t.int]);
+    assert_eq!(named_args_end(&t.store, &p, 4), 4 + 8 + 4);
+    assert_eq!(named_args_upper_end(&t.store, &p, 4), Some(4 + 8 + 4));
+    // An aggregate while the registers remain may have taken one: every
+    // later word counts as pushed above, none below.
+    let p = fast(vec![t.big, t.int]);
+    assert_eq!(named_args_end(&t.store, &p, 4), 4);
+    assert_eq!(named_args_upper_end(&t.store, &p, 4), Some(4 + 12 + 4));
+    // An unsure buffer pointer may take `ecx`: one register left above.
+    let p = Prototype { ret: None, ..fast(vec![t.int, t.int, t.int]) };
+    assert_eq!(named_args_end(&t.store, &p, 4), 4 + 4);
+    assert_eq!(named_args_upper_end(&t.store, &p, 4), Some(4 + 4 + 4 + 4));
+}
+
+/// x86 thiscall `C::f(int a)`: `this` in `ecx`, only `a` pushed — both
+/// bounds end at `+8`, not `+12`.
+#[test]
+fn thiscall_this_takes_no_stack_bytes() {
+    let t = types(4);
+    let p = Prototype {
+        params: vec![t.ptr, t.int],
+        ret: Some(t.int),
+        convention: CallConv::ThisCall,
+        this: ThisArg::Plain,
+        ..Prototype::default()
+    };
+    assert_eq!(named_args_end(&t.store, &p, 4), 4 + 4);
+    assert_eq!(named_args_upper_end(&t.store, &p, 4), Some(4 + 4));
+    // The same as a cdecl member: `this` pushed.
+    let p = Prototype { convention: CallConv::NearC, ..p };
+    assert_eq!(named_args_end(&t.store, &p, 4), 4 + 8);
+    assert_eq!(named_args_upper_end(&t.store, &p, 4), Some(4 + 8));
+}
+
+/// A variadic x86 thiscall `C::log(const char *fmt, ...)`: MSVC makes it
+/// cdecl, `this` pushed — `fmt` at `+8`, the `...` from `+12`; `fmt` is
+/// placed on the stack, not `this` in `ecx`.
+#[test]
+fn a_variadic_thiscall_pushes_this() {
+    let t = types(4);
+    let p = Prototype {
+        convention: CallConv::ThisCall,
+        this: ThisArg::Plain,
+        ..variadic(vec![t.ptr, t.ptr], Some(t.int))
+    };
+    assert_eq!(named_args_end(&t.store, &p, 4), 4 + 4 + 4);
+    let locs = arg_locations(&t.store, &p, 4).expect("cdecl places every argument");
+    assert_eq!(locs, vec![Some(ArgLoc::Stack(4)), Some(ArgLoc::Stack(8))]);
+}
+
+/// x86 `void f(__m128 v, const char *fmt, ...)`: `v` in `xmm0`, `fmt` at
+/// `+4` — the lower bound counts no stack bytes for `v`, the upper bound
+/// (of the same prototype without `...`) its 16.
+#[test]
+fn an_x86_vector_argument_takes_no_stack_bytes_in_the_lower_bound() {
+    let mut t = types(4);
+    let fields =
+        (0..4).map(|i| Field { name: format!("m{i}"), offset: 4 * i, ty: t.int }).collect();
+    let m128 = t.store.intern(Type::Struct { name: "__m128".into(), size: 16, fields });
+    let p = variadic(vec![m128, t.ptr], None);
+    assert_eq!(named_args_end(&t.store, &p, 4), 4 + 4);
+    let p = Prototype { variadic: false, ret: Some(t.int), ..p };
+    assert_eq!(named_args_upper_end(&t.store, &p, 4), Some(4 + 16 + 4));
 }
