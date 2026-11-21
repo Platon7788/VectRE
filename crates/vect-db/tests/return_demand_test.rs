@@ -1,0 +1,379 @@
+//! The integer return over the callers' graph (`ret_demand`) on x64 as on
+//! x86, and a tail exit mirroring its target, on the lua corpus with its
+//! PDB as the truth (`lua-5.4.7/src`); on synthetic images, what is no
+//! evidence of a `void` result.
+
+mod common;
+#[path = "helpers/pe_fixture.rs"]
+mod pe_fixture;
+use common::corpus::corpus_dir;
+use iced_x86::code_asm::*;
+
+use vect_db::queries::{Function, functions};
+use vect_db::{Database, ImageInput, decompile, plain_function_name, signature};
+use vect_decomp::{Confidence, HighHalf, Return, ValueKind};
+
+/// The lua build `stem` with its PDB, and a name → address lookup.
+fn lua(stem: &str) -> Option<(Database, ImageInput, impl Fn(&str) -> u64)> {
+    let exe = corpus_dir().join("build").join(format!("{stem}.exe"));
+    if !exe.is_file() {
+        vect_image::test_input::missing(format_args!("{}: not built", exe.display()));
+        return None;
+    }
+    let (db, img) = vect_db::open_path_with_sidecar(&exe, &vect_image::Cancel::none()).unwrap();
+    let names: Vec<(String, u64)> =
+        functions(&db, img).iter().map(|&a| (plain_function_name(&db, img, a), a)).collect();
+    let addr = move |name: &str| {
+        names
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|&(_, a)| a)
+            .unwrap_or_else(|| panic!("no {name} in {stem}"))
+    };
+    Some((db, img, addr))
+}
+
+fn ret(db: &Database, img: ImageInput, addr: u64) -> Option<Return> {
+    signature(db, img, Function::new(db, addr)).value.ret
+}
+
+fn kind_size(r: Option<Return>) -> Option<(ValueKind, u16)> {
+    r.map(|r| (r.kind, r.size))
+}
+
+#[test]
+fn x64_a_result_only_handed_on_is_not_read() {
+    let Some((db, img, addr)) = lua("lua-x64-O2") else { return };
+    // `void lua_pushinteger` / `lua_setfield`: callers merging two calls'
+    // `rax` in a φ, or handing it to their own `Return`, read nothing
+    // (were `Int:8 Confirmed`).
+    for f in ["lua_pushinteger", "lua_setfield", "luaT_trybinTM"] {
+        assert_eq!(ret(&db, img, addr(f)), None, "{f}");
+    }
+    // `void luaD_call`: `lua_callk` hands its `rax` on beside a scratch
+    // load — no confirmation (was `Int:8 Confirmed`).
+    let r = ret(&db, img, addr("luaD_call"));
+    assert!(r.is_none_or(|r| r.confidence != Confidence::Confirmed), "{r:?}");
+}
+
+#[test]
+fn x64_a_function_that_never_returns_has_no_result() {
+    let Some((db, img, addr)) = lua("lua-x64-O2") else { return };
+    // `return luaL_error(..)` in `int` readers made the never-returning
+    // `luaL_error` / `luaL_argerror` `Int:8 Confirmed`.
+    for f in ["luaL_error", "luaL_argerror"] {
+        let s = &signature(&db, img, Function::new(&db, addr(f))).value;
+        assert!(s.noreturn, "{f}");
+        assert_eq!(s.ret, None, "{f}");
+    }
+}
+
+#[test]
+fn x64_a_tail_exit_mirrors_its_target() {
+    let Some((db, img, addr)) = lua("lua-x64-O2") else { return };
+    // `return auxgetstr(..)`, `return arith(L, LUA_OPADD, "__add")`: `int`,
+    // the targets' own `Int:4` (were `Int:8` from the leftover `rax` and
+    // `void` while the targets' signatures were hypotheses).
+    for f in ["lua_getfield", "lua_getglobal", "arith_add", "iter_auxlax", "f_flush"] {
+        assert_eq!(kind_size(ret(&db, img, addr(f))), Some((ValueKind::Int, 4)), "{f}");
+    }
+}
+
+#[test]
+fn x64_gs_functions_nobody_is_known_to_read_keep_their_int() {
+    let Some((db, img, addr)) = lua("lua-x64-O2") else { return };
+    // `lua_CFunction`s in `luaL_Reg` tables (address taken: `Unknown`
+    // demand) with the /GS epilogue: the cookie check is the `rax` leaf at
+    // the exit, and only its keeping `rax` (proven, or at least not proven
+    // otherwise) lets the value before it through — not a `void` clobber.
+    for f in ["db_getinfo", "db_getlocal", "os_time"] {
+        let r = ret(&db, img, addr(f)).unwrap_or_else(|| panic!("{f} void"));
+        assert_eq!(r.kind, ValueKind::Int, "{f}");
+    }
+}
+
+#[test]
+fn x64_od_a_convert_into_xmm0_reads_no_double() {
+    let Some((db, img, addr)) = lua("lua-x64-Od") else { return };
+    // `cvtsi2sd xmm0, ..` in `luaV_execute` once "read" the `xmm0` of every
+    // earlier call: `void luaD_call`, `luaC_step` came out `double`.
+    for f in ["luaD_call", "luaC_step", "luaT_trybinTM"] {
+        let r = ret(&db, img, addr(f));
+        assert!(r.is_none_or(|r| r.kind != ValueKind::Float), "{f}: {r:?}");
+    }
+    assert_eq!(ret(&db, img, addr("luaC_step")), None);
+}
+
+#[test]
+fn x86_a_result_handed_on_beside_scratch_is_not_confirmed() {
+    let Some((db, img, addr)) = lua("lua-x86-O2") else { return };
+    // `void luaD_call` was `Int:4 Confirmed` through `lua_callk` handing its
+    // `eax` on beside an own operation; `void lua_setfield` likewise.
+    let r = ret(&db, img, addr("luaD_call"));
+    assert!(r.is_none_or(|r| r.confidence != Confidence::Confirmed), "{r:?}");
+    assert_eq!(ret(&db, img, addr("lua_setfield")), None);
+    // `return __scrt_common_main_seh();` mirrors its `int`.
+    assert_eq!(kind_size(ret(&db, img, addr("mainCRTStartup"))), Some((ValueKind::Int, 4)));
+}
+
+#[test]
+fn lstop_hands_its_typed_state_to_lual_error_without_a_cast() {
+    let Some((db, img, addr)) = lua("lua-x86-O2") else { return };
+    let c = decompile(&db, img, Function::new(&db, addr("lstop")));
+    let text = &c.value.text;
+    assert!(c.done, "{:?}\n{text}", c.diagnostics);
+    assert!(text.contains("struct lua_State * a0"), "{text}");
+    let line =
+        text.lines().find(|l| l.contains("aInterrupted)")).unwrap_or_else(|| panic!("{text}"));
+    assert!(line.contains("(a0, aInterrupted)"), "{text}");
+}
+
+// ── Synthetic images: what is no evidence of `void` ─────────────────────
+
+const ENTRY: u64 = pe_fixture::PREFERRED_BASE_64 + pe_fixture::TEXT_RVA as u64;
+
+type Body = fn(&mut CodeAssembler, &Funcs) -> Result<(), IcedError>;
+
+/// Function addresses of a synthetic image, by offset into `.text`.
+struct Funcs(Vec<u64>);
+
+impl Funcs {
+    fn at(&self, i: usize) -> u64 {
+        self.0[i]
+    }
+}
+
+/// An x64 image: function `i` at `ENTRY + offsets[i]` (the first is the
+/// entry point) with its `.pdata` entry, the rest of `.text` `int3`;
+/// `exported` — export these.
+fn image(offsets: &[u32], bodies: &[Body], exported: &[usize]) -> Vec<u8> {
+    let funcs = Funcs(offsets.iter().map(|&o| ENTRY + u64::from(o)).collect());
+    let mut text: Vec<u8> = Vec::new();
+    let mut pdata = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        let mut a = CodeAssembler::new(64).unwrap();
+        body(&mut a, &funcs).unwrap();
+        let code = a.assemble(funcs.at(i)).unwrap();
+        let off = offsets[i] as usize;
+        assert!(text.len() <= off, "function {i} overlaps the previous one");
+        text.resize(off, 0xCC);
+        text.extend(code);
+        let begin_rva = pe_fixture::TEXT_RVA + offsets[i];
+        let end_rva = pe_fixture::TEXT_RVA + text.len() as u32;
+        pdata.push(pe_fixture::RuntimeFunction { begin_rva, end_rva });
+    }
+    const NAMES: [&str; 4] = ["f0", "f1", "f2", "f3"];
+    let exports = exported
+        .iter()
+        .map(|&i| pe_fixture::Export { name: NAMES[i], rva: pe_fixture::TEXT_RVA + offsets[i] })
+        .collect();
+    pe_fixture::x64().with_text(text).with_pdata(pdata).with_exports(exports).build()
+}
+
+fn synthetic_ret(pe: &[u8], addr: u64) -> Option<Return> {
+    let (db, img) = vect_db::open(pe).unwrap();
+    assert!(functions(&db, img).contains(&addr), "{addr:#x} not found");
+    ret(&db, img, addr)
+}
+
+/// `int find(node *n) { return n ? find(n->next) : 0; }` — the recursive
+/// call's result handed to the exit, an own `0` on the other path.
+fn find(a: &mut CodeAssembler, f: &Funcs) -> Result<(), IcedError> {
+    let mut base = a.create_label();
+    a.sub(rsp, 0x28)?;
+    a.test(rcx, rcx)?;
+    a.je(base)?;
+    a.mov(rcx, qword_ptr(rcx))?;
+    a.call(f.at(1))?;
+    a.add(rsp, 0x28)?;
+    a.ret()?;
+    a.set_label(&mut base)?;
+    a.xor(eax, eax)?;
+    a.add(rsp, 0x28)?;
+    a.ret()
+}
+
+#[test]
+fn a_recursive_int_nobody_is_known_to_read_stays_int() {
+    // Exported (`Unknown` demand). The Salsa cycle head starts at
+    // `Signature::bottom`: counted as a `void` callee, the own call erased
+    // the integer, and the next iteration saw its own `void` — `void` was
+    // the fixed point.
+    let pe = image(&[0, 0x40], &[|a, _| a.ret(), find], &[1]);
+    let r = synthetic_ret(&pe, ENTRY + 0x40).expect("int find");
+    assert_eq!(r.kind, ValueKind::Int);
+}
+
+#[test]
+fn the_entry_point_calling_itself_is_called_from_outside() {
+    // Its one known caller is itself, handing the result on: without the
+    // entry point counted as called past the graph, `Unused` → `void`.
+    let pe = image(&[0], &[find_self], &[]);
+    let r = synthetic_ret(&pe, ENTRY).expect("int entry");
+    assert_eq!(r.kind, ValueKind::Int);
+}
+
+fn find_self(a: &mut CodeAssembler, f: &Funcs) -> Result<(), IcedError> {
+    find(a, &Funcs(vec![f.at(0), f.at(0)]))
+}
+
+/// `return c ? g() : 5;` with `g` at function 2.
+fn either(a: &mut CodeAssembler, f: &Funcs) -> Result<(), IcedError> {
+    let (mut other, mut exit) = (a.create_label(), a.create_label());
+    a.sub(rsp, 0x28)?;
+    a.test(ecx, ecx)?;
+    a.je(other)?;
+    a.call(f.at(2))?;
+    a.jmp(exit)?;
+    a.set_label(&mut other)?;
+    a.mov(eax, 5)?;
+    a.set_label(&mut exit)?;
+    a.add(rsp, 0x28)?;
+    a.ret()
+}
+
+#[test]
+fn a_callee_with_a_refused_ssa_is_no_void_evidence() {
+    // `g` = `packuswb xmm0, xmm0; ret`: its lift is refused, its signature
+    // `Signature::bottom` — not a `void`.
+    let refused: Body = |a, _| {
+        a.db(&[0x66, 0x0F, 0x67, 0xC0])?;
+        a.ret()
+    };
+    let pe = image(&[0, 0x40, 0x80], &[|a, _| a.ret(), either, refused], &[1]);
+    let (db, img) = vect_db::open(&pe).unwrap();
+    let g = &signature(&db, img, Function::new(&db, ENTRY + 0x80)).value;
+    assert_eq!(g.confidence, Confidence::Unknown, "{g:?}");
+    let r = ret(&db, img, ENTRY + 0x40).expect("not void");
+    assert_eq!(r.kind, ValueKind::Int);
+    // A `g` that is known to return nothing does make it `void`.
+    let pe = image(&[0, 0x40, 0x80], &[|a, _| a.ret(), either, |a, _| a.ret()], &[1]);
+    assert_eq!(synthetic_ret(&pe, ENTRY + 0x40), None);
+}
+
+#[test]
+fn a_double_passed_straight_into_the_next_call_is_still_returned() {
+    // `use(half(x))`: `half`'s only caller reads neither `rax` nor (as an
+    // SSA input) `xmm0` — the call takes it as its first float argument.
+    // `rax` is `Unused`; the `double` is not.
+    let main: Body = |a, f| {
+        a.sub(rsp, 0x28)?;
+        a.movsd_2(xmm0, qword_ptr(rcx))?;
+        a.call(f.at(1))?;
+        a.call(f.at(2))?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    };
+    let half: Body = |a, _| {
+        a.mulsd(xmm0, xmm0)?;
+        a.ret()
+    };
+    // `use` reads its `double` and writes `rax`: `half`'s `rax` dies there
+    // (a `use` keeping it would hand it on to `main`'s exit).
+    let use_: Body = |a, _| {
+        a.cvttsd2si(eax, xmm0)?;
+        a.ret()
+    };
+    let pe = image(&[0, 0x40, 0x80], &[main, half, use_], &[]);
+    let (db, img) = vect_db::open(&pe).unwrap();
+    let sites = vect_db::caller_sites(&db, img, Function::new(&db, ENTRY));
+    let half_site = sites.iter().find(|(t, _)| *t == ENTRY + 0x40).expect("half's site");
+    assert_eq!((half_site.1.ret_lo, half_site.1.ret_used), (HighHalf::Unused, None), "{sites:?}");
+    let r = synthetic_ret(&pe, ENTRY + 0x40).expect("double half");
+    assert_eq!((r.kind, r.size), (ValueKind::Float, 8));
+}
+
+/// `mulsd xmm0, xmm0; ret` — an own `double`.
+fn half(a: &mut CodeAssembler, _: &Funcs) -> Result<(), IcedError> {
+    a.mulsd(xmm0, xmm0)?;
+    a.ret()
+}
+
+#[test]
+fn a_double_forwarded_to_a_reader_is_still_returned() {
+    // `main` reads `wrap`'s `xmm0` and writes `rax` before its exit, so
+    // nobody needs `rax` of `wrap` or `half` (`Unused`); `wrap` hands
+    // `half`'s `xmm0` on — `call half; ret`, or `jmp half`.
+    let main: Body = |a, f| {
+        a.sub(rsp, 0x28)?;
+        a.call(f.at(1))?;
+        a.movsd_2(qword_ptr(rbx), xmm0)?;
+        a.xor(eax, eax)?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    };
+    let call: Body = |a, f| {
+        a.sub(rsp, 0x28)?;
+        a.call(f.at(2))?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    };
+    let jump: Body = |a, f| a.jmp(f.at(2));
+    for (name, wrap) in [("call", call), ("jump", jump)] {
+        let pe = image(&[0, 0x40, 0x80], &[main, wrap, half], &[]);
+        for (who, at) in [("half", ENTRY + 0x80), ("wrap", ENTRY + 0x40)] {
+            let r = synthetic_ret(&pe, at).unwrap_or_else(|| panic!("{name}: {who} void"));
+            assert_eq!((r.kind, r.size), (ValueKind::Float, 8), "{name}: {who}");
+        }
+    }
+}
+
+#[test]
+fn an_indirect_call_clobber_nobody_needs_is_no_double() {
+    // `luaM_free_`: `(*g->frealloc)(..)` last — its `rax` and `xmm0` reach
+    // the exit; the one caller reads neither and passes neither on (the next
+    // call's first argument is an `rcx` it writes).
+    let main: Body = |a, f| {
+        a.sub(rsp, 0x28)?;
+        a.call(f.at(1))?;
+        a.mov(rcx, rbx)?;
+        a.call(f.at(2))?;
+        a.xor(eax, eax)?;
+        a.xorps(xmm0, xmm0)?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    };
+    let free: Body = |a, _| {
+        a.sub(rsp, 0x28)?;
+        a.call(qword_ptr(rcx))?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    };
+    let pe = image(&[0, 0x40, 0x80], &[main, free, |a, _| a.ret()], &[]);
+    assert_eq!(synthetic_ret(&pe, ENTRY + 0x40), None);
+}
+
+#[test]
+fn xmm0_left_for_a_callee_that_never_reads_it_is_no_argument() {
+    // `mainCRTStartup`: `call __security_init_cookie; jmp
+    // __scrt_common_main_seh` — `rcx` unwritten before the tail, so the
+    // cookie setup's `xmm0` (an indirect call's clobber) looked passed on as
+    // a first float argument, and the setup came out `double`. A target
+    // whose full summary never reads `xmm0` takes none.
+    let main: Body = |a, f| {
+        a.sub(rsp, 0x28)?;
+        a.call(f.at(1))?;
+        a.add(rsp, 0x28)?;
+        a.jmp(f.at(2))
+    };
+    let cookie: Body = |a, _| {
+        a.sub(rsp, 0x28)?;
+        a.call(qword_ptr(rcx))?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    };
+    let common: Body = |a, _| {
+        a.xor(eax, eax)?;
+        a.ret()
+    };
+    let pe = image(&[0, 0x40, 0x80], &[main, cookie, common], &[]);
+    assert_eq!(synthetic_ret(&pe, ENTRY + 0x40), None);
+    // A target reading `xmm0` may take it: a demand that keeps the `double`.
+    let reads: Body = |a, _| {
+        a.cvttsd2si(eax, xmm0)?;
+        a.ret()
+    };
+    let pe = image(&[0, 0x40, 0x80], &[main, cookie, reads], &[]);
+    let r = synthetic_ret(&pe, ENTRY + 0x40).expect("double kept for a reader");
+    assert_eq!(r.kind, ValueKind::Float);
+}

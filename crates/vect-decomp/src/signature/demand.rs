@@ -1,9 +1,9 @@
-//! x86: спрос на целый возврат функции и то, что база знает о возврате
+//! Спрос на целый возврат функции (x86 и x64) и то, что база знает о возврате
 //! сверх SSA и точек вызова.
 
 use super::{CallerSite, HighHalf};
 
-/// x86: нужен ли кому-нибудь целый возврат функции — по точкам вызова
+/// Нужен ли кому-нибудь целый возврат функции — по точкам вызова
 /// ([`CallerSite::ret_lo`]), без сигнатур вызывающих. `Unused < Unknown <
 /// Read`.
 ///
@@ -12,7 +12,9 @@ use super::{CallerSite, HighHalf};
 /// результат дальше в свой выход (`return f(x)`, хвостовой `jmp f`) нужен
 /// ровно настолько, насколько нужен его собственный — это решает база по
 /// графу вызывающих (`vect-db`, `ret_demand`); здесь —
-/// [`Demand::from_sites`] по одним точкам.
+/// [`Demand::from_sites`] по одним точкам. Тот же обход по `xmm0`
+/// ([`CallerSite::ret_xmm`]) — спрос на вещественный возврат x64
+/// ([`ReturnHints::float_demand`]): спрос на `rax` о `xmm0` не говорит.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Demand {
     /// Вызывающие известны все, и ни один результат не читает и не отдаёт
@@ -27,17 +29,28 @@ pub enum Demand {
     Read,
 }
 
-/// x86: что база знает о возврате функции сверх её SSA и точек вызова —
+/// Что база знает о возврате функции сверх её SSA и точек вызова —
 /// [`infer_signature_with`](super::infer_signature_with).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReturnHints {
     /// Спрос по графу вызывающих ([`Demand`]).
     pub demand: Demand,
+    /// x64: the same walk over `xmm0` ([`CallerSite::ret_xmm`]) — whether
+    /// anyone needs a float return. `demand` is the integer's (`rax`) and
+    /// says nothing of `xmm0`: only this one being `Unused` lets an own
+    /// `xmm0` value at the exits be scratch.
+    pub float_demand: Demand,
     /// Адреса вызовов этой функции, чей вызываемый доказанно сохраняет
     /// `eax` (сводка, CS-3: `__security_check_cookie` эпилога /GS). SSA
     /// сигнатуры портит вызов по ABI; у выхода за таким вызовом `eax` —
     /// значение до него. По возрастанию.
     pub kept: Vec<u64>,
+    /// Calls among the same candidates whose keeping `eax`/`rax` nobody
+    /// could prove either way (the callee unknown to the summary, its
+    /// summary incomplete): the value at an exit behind one may be the
+    /// value before it, so its callee's `void` is no evidence that the
+    /// function returns nothing. By address, ascending.
+    pub unproven: Vec<u64>,
 }
 
 impl Demand {

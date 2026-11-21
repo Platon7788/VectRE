@@ -2,8 +2,8 @@
 
 use vect_decomp::frame::Frame;
 use vect_decomp::signature::{
-    CallerSite, Demand, ReturnHints, Signature, caller_sites_kept, infer_signature_with,
-    kept_candidates,
+    CallerSite, ReturnHints, Signature, SiteHints, ValueKind, caller_sites_kept,
+    infer_signature_with, kept_candidates, xmm_pass_candidates,
 };
 use vect_decomp::{Budget, Diagnostic, DiagnosticKind, Partial, Profile};
 use vect_ir::{OpCode, Operand, SsaFunc};
@@ -240,17 +240,24 @@ pub(crate) fn signature_compute<'db>(
         return thunk_of(callees[i].1, partial_callee[i], entry);
     }
     let fr = t.frame(db, img, f);
-    // x86: whether the integer return is needed, over the callers' graph
-    // (`ret_demand`, no signatures read); x64 reads the sites as before.
-    // Calls proven to keep `eax` (the /GS cookie check): the value before
-    // them reaches the exits (summaries are L1 and read no signature).
-    let hints = if abi.bits == 32 {
-        ReturnHints {
-            demand: *super::demand_query::ret_demand(db, img, f),
-            kept: kept_calls(db, img, entry, ssa, &abi, calls),
-        }
+    // Whether the integer return is needed, over the callers' graph
+    // (`ret_demand`, no signatures read), on x86 and x64 alike. Calls proven
+    // to keep `eax`/`rax` (the /GS cookie check): the value before them
+    // reaches the exits (summaries are L1 and read no signature).
+    // A call proven neither way is no evidence of a `void` result.
+    let keeps = kept_calls(db, img, entry, ssa, &abi, calls);
+    // x64: the same walk over `xmm0` — the integer's demand says nothing
+    // of a float return.
+    let float_demand = if abi.bits == 64 {
+        *super::demand_query::float_demand(db, img, f)
     } else {
-        ReturnHints { demand: Demand::from_sites(&callers), kept: Vec::new() }
+        Default::default()
+    };
+    let hints = ReturnHints {
+        demand: *super::demand_query::ret_demand(db, img, f),
+        float_demand,
+        kept: keeps.kept,
+        unproven: keeps.unproven,
     };
     let p = infer_signature_with(
         ssa,
@@ -265,8 +272,11 @@ pub(crate) fn signature_compute<'db>(
     // Невозврат по графу вызовов (`noreturn_functions`: хвост в функцию,
     // которая не возвращается, — тоже невозврат); форма выходов одна его не
     // видит — хвостовой переход для неё выход.
+    // A function that never returns has no result either: a caller's read
+    // after the call is dead code, not demand.
     if crate::queries::is_noreturn(db, img, f) {
         p.value.noreturn = true;
+        p.value.ret = None;
     }
     let mut budget = |message: String| {
         p.done = false;
@@ -356,9 +366,10 @@ pub(super) fn with_frame_diagnostics(
     p
 }
 
-/// x86: calls of `caller` proven to keep `eax` (`ReturnHints::kept`) —
-/// asked only of the calls that can matter ([`kept_candidates`]), so the
-/// callees' summaries are read for the /GS epilogue and not for every call.
+/// Calls of `caller` proven to keep `eax`/`rax` (`ReturnHints::kept`) and
+/// those proven neither way (`ReturnHints::unproven`) — asked only of the
+/// calls that can matter ([`kept_candidates`]), so the callees' summaries
+/// are read for the /GS epilogue and not for every call.
 fn kept_calls(
     db: &dyn Db,
     img: ImageInput,
@@ -366,10 +377,10 @@ fn kept_calls(
     ssa: &SsaFunc,
     abi: &vect_decomp::Abi,
     calls: &[(u64, u64)],
-) -> Vec<u64> {
+) -> super::keeps::KeptCalls {
     let candidates = kept_candidates(ssa, abi);
     if candidates.is_empty() {
-        return Vec::new();
+        return Default::default();
     }
     let asked: Vec<(u64, u64)> =
         calls.iter().copied().filter(|(at, _)| candidates.binary_search(at).is_ok()).collect();
@@ -444,12 +455,49 @@ fn call_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -
     }
     let ats: Vec<u64> = calls.iter().map(|&(at, _)| at).collect();
     let abi = abi_of(db, img);
-    // x86: a callee's result passed to the exit through a call that keeps
-    // `eax` (the /GS cookie check) is forwarded (`CallerSite::ret_lo`).
-    let kept = kept_calls(db, img, f.entry(db), ssa, &abi, &calls);
+    // A callee's result passed to the exit through a call that keeps
+    // `eax`/`rax` (the /GS cookie check), or may keep it as far as anyone
+    // can prove, is forwarded (`CallerSite::ret_lo`).
+    let keeps = kept_calls(db, img, f.entry(db), ssa, &abi, &calls);
+    // x64: an import declared without a float first argument (`tmpfile`,
+    // `clock`) takes no `xmm0` left for it (`CallerSite::ret_xmm`).
+    // Declarations are no signatures of the fixed point: no cycle.
+    // So is a found callee that provably never reads `xmm0` at its entry
+    // (its full summary: L1 local summaries composed, no signature) —
+    // asked only where another call's `xmm0` is left for it
+    // ([`xmm_pass_candidates`]), so a chain `call next; ret` asks none.
+    let mut no_float_first: Vec<u64> = match abi.ret_float.filter(|_| abi.bits == 64) {
+        Some(xmm) => slot_calls_of(ssa)
+            .into_iter()
+            .filter(|&(_, slot)| {
+                import_slot_signature(db, img, slot)
+                    .is_some_and(|s| s.params.first().is_none_or(|p| p.kind != ValueKind::Float))
+            })
+            .map(|(at, _)| at)
+            .chain(super::keeps::calls_not_reading(
+                db,
+                img,
+                f.entry(db),
+                &{
+                    let asked = xmm_pass_candidates(ssa, &fr.value, &abi);
+                    calls
+                        .iter()
+                        .chain(&tails)
+                        .copied()
+                        .filter(|(at, _)| asked.binary_search(at).is_ok())
+                        .collect::<Vec<_>>()
+                },
+                xmm,
+            ))
+            .collect(),
+        None => Vec::new(),
+    };
+    no_float_first.sort_unstable();
+    let hints =
+        SiteHints { kept: &keeps.kept, unproven: &keeps.unproven, no_float_first: &no_float_first };
     let mut sites: Vec<(u64, CallerSite)> = calls
         .iter()
-        .zip(caller_sites_kept(ssa, &fr.value, &abi, &ats, &kept))
+        .zip(caller_sites_kept(ssa, &fr.value, &abi, &ats, &hints))
         .filter_map(|(&(_, target), site)| site.map(|s| (target, s)))
         .collect();
     sites.sort_by_key(|&(target, _)| target);

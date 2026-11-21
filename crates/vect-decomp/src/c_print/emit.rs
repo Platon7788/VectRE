@@ -353,7 +353,9 @@ pub(super) fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: 
                     if i > 0 {
                         p.write(", ");
                     }
+                    p.call_arg = true;
                     emit_top(p, high, *a);
+                    p.call_arg = false;
                     // Адрес локала уходит в вызов: по пометке проверка
                     // считает байты `[d, верх)` массива определёнными после
                     // вызова (`c_check::parse::frame_memory`, CS-0).

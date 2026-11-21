@@ -7,8 +7,8 @@ use common::{ORIGIN32, budget, build};
 use iced_x86::code_asm::*;
 use vect_decomp::high::Stmt;
 use vect_decomp::{
-    Abi, Confidence, Convention, Demand, HighHalf, Return, ReturnHints, Signature, ValueKind,
-    analyze_frame, build_high, caller_site, caller_sites_kept, infer_signature,
+    Abi, Confidence, Convention, Demand, HighHalf, Return, ReturnHints, Signature, SiteHints,
+    ValueKind, analyze_frame, build_high, caller_site, caller_sites_kept, infer_signature,
     infer_signature_with,
 };
 use vect_ir::{OpCode, SsaFunc};
@@ -84,8 +84,9 @@ fn eax_returned_as_is_is_forwarded() {
 }
 
 #[test]
-fn returned_where_another_path_returns_its_own_integer_is_read() {
-    // `return c ? g() : 5;`
+fn returned_where_another_path_returns_its_own_integer_is_forwarded() {
+    // `return c ? g() : 5;` — the own `5` may be scratch of a `void`
+    // caller: the caller's demand decides (`ret_demand`), not a read here.
     let ssa = build(32, |a| {
         let (mut other, mut exit) = (a.create_label(), a.create_label());
         a.test(ecx, ecx)?;
@@ -97,7 +98,7 @@ fn returned_where_another_path_returns_its_own_integer_is_read() {
         a.set_label(&mut exit)?;
         a.ret()
     });
-    assert_eq!(ret_lo(&ssa), HighHalf::Read);
+    assert_eq!(ret_lo(&ssa), HighHalf::Forwarded);
 }
 
 /// `g(); return;` — what `eax` holds at the exit is `g`'s.
@@ -157,9 +158,9 @@ fn nobody_needing_the_result_makes_the_function_void() {
         a.mov(eax, dword_ptr(ecx))?;
         a.ret()
     });
-    let unused = ReturnHints { demand: Demand::Unused, kept: Vec::new() };
+    let unused = ReturnHints { demand: Demand::Unused, ..Default::default() };
     assert_eq!(ret_of(&ssa, &[], &unused), None);
-    let read = ReturnHints { demand: Demand::Read, kept: Vec::new() };
+    let read = ReturnHints { demand: Demand::Read, ..Default::default() };
     let r = ret_of(&ssa, &[], &read).expect("a reading caller confirms the return");
     assert_eq!((r.kind, r.confidence), (ValueKind::Int, Confidence::Confirmed));
 }
@@ -179,7 +180,7 @@ fn a_call_keeping_eax_passes_the_value_before_it() {
     let cookie = void_sig();
     let callees = [(calls(&ssa)[0], &cookie)];
     assert_eq!(ret_of(&ssa, &callees, &ReturnHints::default()), None);
-    let kept = ReturnHints { demand: Demand::Unknown, kept: calls(&ssa) };
+    let kept = ReturnHints { demand: Demand::Unknown, kept: calls(&ssa), ..Default::default() };
     let r = ret_of(&ssa, &callees, &kept).expect("eax set before the kept call");
     assert_eq!(r.kind, ValueKind::Int);
 }
@@ -195,9 +196,33 @@ fn a_result_returned_through_a_call_keeping_eax_is_forwarded() {
     let abi = Abi::for_bits(32);
     let frame = analyze_frame(&ssa, &abi, budget()).value;
     let at = calls(&ssa);
-    let site = |kept: &[u64]| {
-        caller_sites_kept(&ssa, &frame, &abi, &at[..1], kept)[0].clone().expect("site").ret_lo
+    let site = |kept: &[u64], unproven: &[u64]| {
+        let hints = SiteHints { kept, unproven, ..Default::default() };
+        let sites = caller_sites_kept(&ssa, &frame, &abi, &at, &hints);
+        let lo = |i: usize| sites[i].clone().expect("site").ret_lo;
+        (lo(0), lo(1))
     };
-    assert_eq!(site(&[]), HighHalf::Unused);
-    assert_eq!(site(&at[1..]), HighHalf::Forwarded);
+    assert_eq!(site(&[], &[]), (HighHalf::Unused, HighHalf::Forwarded));
+    assert_eq!(site(&at[1..], &[]), (HighHalf::Forwarded, HighHalf::Unused));
+    // A check nobody proved to keep or to clobber `eax`: `g`'s result may
+    // reach the exit through it (no `void` from an unproven epilogue), and
+    // its own result reaches the exit too.
+    assert_eq!(site(&[], &at[1..]), (HighHalf::Forwarded, HighHalf::Forwarded));
+}
+
+#[test]
+fn a_call_not_proven_to_keep_eax_is_no_void_evidence() {
+    // The keep proof failed (the check's summary incomplete or its callee
+    // unknown to the summary): the check's `void` must not erase the `1`
+    // set before it — the value at `ret` may be that `1`.
+    let ssa = cookie_epilogue();
+    let cookie = void_sig();
+    let callees = [(calls(&ssa)[0], &cookie)];
+    let unproven =
+        ReturnHints { demand: Demand::Unknown, unproven: calls(&ssa), ..Default::default() };
+    let r = ret_of(&ssa, &callees, &unproven).expect("no void evidence");
+    assert_eq!(r.kind, ValueKind::Int);
+    // Still `void` when nobody needs the integer.
+    let unused = ReturnHints { demand: Demand::Unused, ..unproven };
+    assert_eq!(ret_of(&ssa, &callees, &unused), None);
 }

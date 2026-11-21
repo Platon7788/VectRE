@@ -59,7 +59,12 @@ pub(super) fn infer_return(
     // вычислили ради выхода: значение, которое функция сама читает
     // операцией (адрес, операнд, сравнение), — остаток вычисления, который
     // просто дожил до `ret` (`mov edx, [ecx+8]; mov [eax], edx; ret`).
-    let read = if abi.ret_hi.is_some() { low_bytes_read(ssa, abi.ptr) } else { Vec::new() };
+    // x64: the same question of an own `xmm0` value (`own_float` below).
+    let read = if abi.ret_hi.is_some() || abi.bits == 64 {
+        low_bytes_read(ssa, abi.ptr)
+    } else {
+        Vec::new()
+    };
     let phi_args = super::neighbours::phi_args(ssa);
     // Every leaf behind the phis must be a high half: compiled code sets EDX
     // on every path of a wide return, so a path where it is the entry value
@@ -93,18 +98,26 @@ pub(super) fn infer_return(
         }
         true
     };
-    // x86: an `eax` leaf at an exit is the function's own integer when an
+    // An `eax`/`rax` leaf at an exit is the function's own integer when an
     // operation computed it, or a call whose callee returns an integer or
     // is not known; a call to a callee without an integer return leaves
     // only its clobber there (`void_leaf`), which is no result.
-    let x86 = abi.bits == 32;
-    let callee_ret = |at: u64| callees.iter().find(|&&(a, _)| a == at).map(|&(_, sig)| sig.ret);
-    let call_at = if x86 && !hints.kept.is_empty() { call_ops(ssa) } else { Default::default() };
-    let (mut op_leaf, mut void_leaf) = (false, false);
+    // A callee nothing is known about (`Confidence::Unknown`: the
+    // `Signature::bottom` of a callee in an excluded region or with a
+    // refused SSA or frame, and every Salsa cycle head on its first
+    // iteration) is not known: its `ret: None` is no `void`. Counted as
+    // `void`, a recursive `int find(..)` nobody is known to read converged
+    // to `void` — its own call, the bottom at first, erased the integer, and
+    // the next iteration saw its own `void`.
+    let callee_ret = |at: u64| {
+        callees
+            .iter()
+            .find(|&&(a, sig)| a == at && sig.confidence != Confidence::Unknown)
+            .map(|&(_, sig)| sig.ret)
+    };
+    let call_at = if hints.kept.is_empty() { Default::default() } else { call_ops(ssa) };
+    let mut void_leaf = false;
     let mut own_int = |v: ValueId| -> bool {
-        if !x86 {
-            return true;
-        }
         let (mut counts, mut stack, mut seen) = (false, vec![v], ImageHashSet::default());
         while let Some(x) = stack.pop() {
             if !seen.insert(x) {
@@ -113,10 +126,7 @@ pub(super) fn infer_return(
             match ssa.values[x.index()].origin {
                 Origin::Phi => stack
                     .extend(phi_args.get(&x).into_iter().flat_map(|a| a.iter().map(|&(_, y)| y))),
-                Origin::Op => {
-                    op_leaf = true;
-                    counts = true;
-                }
+                Origin::Op => counts = true,
                 Origin::Call { at } => match callee_ret(at) {
                     Some(Some(r)) if r.kind == ValueKind::Int => counts = true,
                     // A callee keeping `eax` (the /GS cookie check after
@@ -126,6 +136,11 @@ pub(super) fn infer_return(
                             stack.extend(reaching(ssa, calls, entries, bi, oi, abi.ret_int));
                         }
                     }
+                    // A callee proven neither to keep `eax` nor to clobber
+                    // it: the value at the exit may be the one before the
+                    // call, so the callee's `void` is no evidence — the leaf
+                    // counts as a callee not known.
+                    _ if hints.unproven.binary_search(&at).is_ok() => counts = true,
                     Some(_) => void_leaf = true,
                     None => counts = true,
                 },
@@ -134,16 +149,77 @@ pub(super) fn infer_return(
         }
         counts
     };
+    // x64 `xmm0` leaf: an operation's value, or a call whose callee returns
+    // a float (or is not known, when a caller needs a float). A sixteen-byte block value — loaded whole
+    // (`movups xmm0, [rdx]` copying a `TValue` in `lua_gettable`) or stored
+    // whole (`xorps xmm0, xmm0; movups [rcx], xmm0` zeroing a struct) — is
+    // scratch, not a scalar result: a `double` moves by `movsd` (an 8-byte
+    // lane).
+    let own_float = |v: ValueId| -> bool {
+        let (mut stack, mut seen) = (vec![v], ImageHashSet::default());
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            match ssa.values[x.index()].origin {
+                Origin::Phi => stack
+                    .extend(phi_args.get(&x).into_iter().flat_map(|a| a.iter().map(|&(_, y)| y))),
+                Origin::Op if block_value(ssa, defs, x) => {}
+                // As an own `edx`: a value the function itself reads by an
+                // operation (directly or through a φ that is read) was
+                // computed for that read and merely survives to `ret` — the
+                // key `double` of `luaH_newkey` (`movsd xmm0, [key];
+                // ucomisd xmm0, xmm0`, the NaN check), the `TValue` lanes
+                // `reinsert` compares. A result is computed for the exit:
+                // `-Od` reloads it from its local (`movsd xmm0, [rsp+..]`)
+                // and nothing reads the reload. Counted, the leftover made
+                // `luaH_newkey` a `double`, and every caller forwarding its
+                // `xmm0` up to the exported API (`lua_seti`, `auxsort`) one.
+                Origin::Op if read.get(x.index()).copied().unwrap_or(false) => {}
+                Origin::Op => return true,
+                // Unlike `rax`, a callee nothing is known about is skipped
+                // here, not counted: no rule makes a `void` callee's `xmm0`
+                // erase a float, so the bottom cannot force a wrong `void`,
+                // while counted it made the leftover `xmm0` of every
+                // recursive function a `double` from the cycle head's first
+                // iteration on (`reallymarkobject`, then its callers).
+                Origin::Call { at } => {
+                    match callees.iter().find(|&&(a, _)| a == at).map(|&(_, sig)| sig.ret) {
+                        Some(Some(r)) if r.kind != ValueKind::Float => {}
+                        Some(Some(_)) => return true,
+                        // A callee not known (an indirect call): its `xmm0`
+                        // passed through is no own evidence — as `ST0` on x86
+                        // ([`super::x87::moved_only`]) — unless some caller is
+                        // known to need a float (`luaM_free_` came out `double`
+                        // from `frealloc`'s leftover, forwarded by callers up to
+                        // the exported API).
+                        None => {
+                            if hints.float_demand == Demand::Read {
+                                return true;
+                            }
+                        }
+                        Some(None) => {}
+                    }
+                }
+                Origin::Entry => {}
+            }
+        }
+        false
+    };
     // Own evidence for EDX:EAX holds only when it holds at every exit.
     let mut wide_everywhere = abi.ret_hi.is_some();
     let mut int: Option<u16> = None;
     let mut float: Option<u16> = None;
+    let mut never = 0usize;
     for &(block, index) in points {
         // Хвостовой переход в функцию с известной сигнатурой: результат
         // выхода — её результат (`return g(..)`), а не то, что лежит в
         // `eax` у перехода (остаток прежнего вызова, который `g` затрёт).
         match tail_callee_ret(ssa, callees, &exits.balanced_tails, block, index) {
-            Some(TailRet::Never) => continue,
+            Some(TailRet::Never) => {
+                never += 1;
+                continue;
+            }
             Some(TailRet::Returns(r)) => {
                 match r {
                     Some(r) if r.kind == ValueKind::Int => {
@@ -180,9 +256,24 @@ pub(super) fn infer_return(
             if abi.bits == 32 && super::x87::moved_only(ssa, defs, v) {
                 continue;
             }
+            // x64 `xmm0`: as for `rax`, a call whose callee returns no
+            // float leaves only its clobber there (`lua_setfield` came out
+            // `double` from a `void` callee's `xmm0` once its `rax` was
+            // known to be a clobber too).
+            if abi.bits == 64 && !own_float(v) {
+                continue;
+            }
             let width = width_of(ssa, defs, v, 8);
             float = Some(float.map_or(width, |w| w.max(width)));
         }
+    }
+
+    // Every exit is a tail into a function that never returns: this one
+    // never returns either, and has no result for a caller to read (a
+    // caller "reading" it reads dead code — `luaL_error` → `lua_error` came
+    // out `Int:8 Confirmed` through `return luaL_error(..)` in readers).
+    if !points.is_empty() && never == points.len() {
+        return None;
     }
 
     // `edx:eax`: старшая половина написана у каждого выхода — восемь байт.
@@ -210,14 +301,10 @@ pub(super) fn infer_return(
     // never reads `eax` for its value ([`super::sites`]); another caller's
     // `Int` may be only a rebuilt `eax` slot, so `Float` wins.
     let x87_float = abi.bits == 32 && callers.iter().any(|c| c.ret_used == Some(ValueKind::Float));
-    // x86: the integer demand is resolved over the callers' graph
-    // ([`Demand`]): a caller passing the result to its own exit counts as
-    // much as its own result is needed.
-    let int_read = if x86 {
-        demand == Demand::Read
-    } else {
-        callers.iter().any(|c| c.ret_used == Some(ValueKind::Int))
-    };
+    // The integer demand is resolved over the callers' graph ([`Demand`]):
+    // a caller passing the result to its own exit counts as much as its own
+    // result is needed.
+    let int_read = demand == Demand::Read;
     let from_callers = if x87_float {
         Some(ValueKind::Float)
     } else if hi_read || int_read {
@@ -227,14 +314,28 @@ pub(super) fn infer_return(
     } else {
         None
     };
-    // x86 without a reading caller: nobody needs an integer (`Unused`), or
-    // nobody is known to and every integer the exits carry is a void
-    // callee's clobber — no own operation computed one.
-    if x86
-        && from_callers.is_none()
-        && (demand == Demand::Unused || (demand == Demand::Unknown && void_leaf && !op_leaf))
+    // Without a reading caller: nobody needs an integer (`Unused`), or
+    // nobody is known to and some exit carries a void callee's clobber. An
+    // integer function cannot return a clobber on any path, so own
+    // operations at the other exits are scratch (`lua_createtable`: the
+    // `luaC_step` path beside a load left in `rax`); were the callee's
+    // `void` wrong, the integer would be a read of a clobber in C either way.
+    if from_callers.is_none()
+        && (demand == Demand::Unused || (demand == Demand::Unknown && void_leaf))
     {
         int = None;
+    }
+    // x64 `xmm0` without a reading caller while nobody needs a float
+    // (`hints.float_demand`, the walk over `xmm0`: every caller known, none
+    // reads it, passes it into a call or hands it to an exit where it is
+    // needed): an own `xmm0` value is scratch — an indirect call's clobber
+    // (`luaM_free_` through `frealloc`), a copy. Not by `demand`, the
+    // integer's: a caller forwarding `xmm0` (`double wrap(double x) {
+    // return half(x); }`) or passing it straight into the next call
+    // (`use(half(x))`: `xmm0` is also the first float argument on Win64, and
+    // an SSA call takes no register input) reads no `rax`.
+    if abi.bits == 64 && from_callers.is_none() && hints.float_demand == Demand::Unused {
+        float = None;
     }
     let width = |kind: ValueKind| match kind {
         ValueKind::Int => int.unwrap_or(abi.ptr),
@@ -292,6 +393,46 @@ fn high_half_value(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId, p
         OpCode::Copy => matches!(src_op.inputs.first(), Some(Operand::Const { .. })),
         _ => false,
     }
+}
+
+/// A sixteen-byte block value in an `xmm` register: loaded whole from
+/// memory, possibly through copies (`movups`/`movaps`/`movdqu xmm0, [m]`),
+/// computed by a packed operation, or stored whole (`movups [m], xmm0`).
+fn block_value(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId) -> bool {
+    let size = ssa.values[v.index()].size;
+    if size <= 8 {
+        return false;
+    }
+    let stored_whole = ssa.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+        op.code == OpCode::Store && matches!(op.inputs.get(1), Some(Operand::Value(x)) if *x == v)
+    });
+    if stored_whole {
+        return true;
+    }
+    let mut cur = v;
+    for _ in 0..8 {
+        let Some(op) = def_op(ssa, defs, cur) else { return false };
+        match op.code {
+            OpCode::Load => return true,
+            // A packed SSE operation's lanes (`movq xmm0, rax; punpcklqdq
+            // xmm0, xmm0` broadcasting a pointer pair in
+            // `luaT_adjustvarargs`): no scalar result. A scalar one
+            // (`mulsd`, `cvtsi2sd`) computes the low lane.
+            OpCode::Intrinsic(id) => {
+                return vect_lift::x86::scalar_fp::scalar_fp(id).is_none();
+            }
+            OpCode::Copy | OpCode::SubPiece => {
+                let whole = op.code == OpCode::Copy
+                    || matches!(op.inputs.get(1), Some(Operand::Const { value: 0, .. }));
+                match op.inputs.first().and_then(as_value) {
+                    Some(next) if whole && ssa.values[next.index()].size == size => cur = next,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Входное ли это значение того же слота — то есть «регистр не тронут».
@@ -428,15 +569,20 @@ enum TailRet {
 }
 
 /// Выход `(block, index)` — хвостовой переход с SP входа (`balanced` —
-/// адреса таких, по возрастанию) в функцию с **подтверждённой** сигнатурой:
-/// её возврат. Со смещённым SP цель возвращается не в вызывающего этой
-/// функции так, как вернулась бы эта; сигнатура-гипотеза (выходы цели сами
-/// предположены — переходник, — соглашение или возврат догадка, локальная
-/// сигнатура без соседей) не вправе ни назначить возврат, ни стереть его в
-/// `void`: `lua-x64-O2` `f_call` → `luaD_callnoyield` (переходник с
-/// возвратом от вызывающего, который результат лишь отдаёт дальше) выходил
-/// `Int:8` вместо `void`. `None` — не такой выход: решает прежний вывод по
-/// `eax` у перехода.
+/// адреса таких, по возрастанию) в функцию с известной сигнатурой: её
+/// возврат, какой бы уверенности он ни был. `return g(..)` возвращает ровно
+/// то, что `g`; `eax` у перехода — значение до `g`, которое `g` затрёт или
+/// (`void`) оставит мусором, — не свидетельство ни о чём, так что зеркало
+/// `g` не хуже никакого другого ответа, а уверенность этой функции решают
+/// её вызывающие ([`Demand`]: переходящий на вход `g` отдаёт её результат
+/// дальше, и спрос на него — спрос на `g`). Прежде только подтверждённая
+/// сигнатура цели: `lua_getfield` → `auxgetstr` (`Int:4` по своим
+/// операциям) выходил `Int:8` по остатку в `rax`, `arith_add` → `arith`
+/// — `void`; неверный `void` `f_call` → `luaD_callnoyield` чинится у
+/// источника (`luaD_callnoyield` больше не «читают» отдающие дальше).
+/// Со смещённым SP цель возвращается не в вызывающего этой функции так, как
+/// вернулась бы эта. `None` — не такой выход или сигнатура цели —
+/// незнание (`Confidence::Unknown`): решает вывод по `eax` у перехода.
 fn tail_callee_ret(
     ssa: &SsaFunc,
     callees: &[(u64, &Signature)],
@@ -454,7 +600,7 @@ fn tail_callee_ret(
     if sig.noreturn {
         return Some(TailRet::Never);
     }
-    (sig.confidence == Confidence::Confirmed).then_some(TailRet::Returns(sig.ret))
+    (sig.confidence != Confidence::Unknown).then_some(TailRet::Returns(sig.ret))
 }
 
 /// Не возвращает ли функция управление — по форме её выходов.

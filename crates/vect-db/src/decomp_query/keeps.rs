@@ -91,23 +91,84 @@ fn live_call_sites(ssa: &SsaFunc) -> Vec<(u64, u64, Vec<Varnode>)> {
     out
 }
 
-/// Адреса прямых вызовов `calls` (адрес, цель) функции `caller`, чей
-/// вызываемый доказанно сохраняет `slot` — правило [`keeps_for`], по
-/// возрастанию (`ReturnHints::kept`: `eax` за проверкой куки /GS).
-pub(crate) fn calls_keeping(
+/// x64: direct calls and tails `calls` (address, target) of `caller` whose
+/// callee provably never reads `slot` at its entry (`xmm0`): known to the
+/// summary (`callee_verdict`), its full summary complete, and `slot` none of
+/// its inputs, its own or its callees' (an unknown callee among them reads
+/// every argument register by ABI). A `xmm0` left before such a call is no
+/// first float argument of it (`CallerSite::ret_xmm`): `mainCRTStartup`
+/// "passed" `__security_init_cookie`'s leftover `xmm0` into its tail
+/// `jmp __scrt_common_main_seh`, and the cookie setup came out `double`.
+/// Ascending.
+pub(crate) fn calls_not_reading(
     db: &dyn Db,
     img: ImageInput,
     caller: u64,
     calls: &[(u64, u64)],
     slot: Varnode,
 ) -> Vec<u64> {
-    let sites: Vec<(u64, u64, Vec<Varnode>)> =
-        calls.iter().map(|&(at, target)| (at, target, vec![slot])).collect();
-    let keeps = keeps_for(db, img, caller, &sites);
-    let mut out: Vec<u64> =
-        calls.iter().map(|&(at, _)| at).filter(|&at| keeps.keeps(at, slot)).collect();
+    let mut out: Vec<u64> = calls
+        .iter()
+        .filter(|&&(_, target)| {
+            callee_verdict(db, img, caller, target) == Verdict::Known && {
+                let s = summary(db, img, Function::new(db, target));
+                s.done && !s.value.inputs.iter().any(|r| r.overlaps(&slot))
+            }
+        })
+        .map(|&(at, _)| at)
+        .collect();
     out.sort_unstable();
     out.dedup();
+    out
+}
+
+/// What the base proves about calls keeping one slot ([`calls_keeping`]):
+/// addresses by ascending order in both lists.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct KeptCalls {
+    /// The callee provably keeps the slot — the rule of [`keeps_for`].
+    pub(crate) kept: Vec<u64>,
+    /// Nothing is proven either way: the callee is not known to the
+    /// summary (`callee_verdict`), its summary is incomplete (frame
+    /// diagnostics, budget), or it keeps the slot only if its own callees
+    /// do (`Proof::AssumedCallee`). The rest — a complete summary that may
+    /// write the slot or does not keep it — clobber it.
+    pub(crate) unproven: Vec<u64>,
+}
+
+/// Прямые вызовы `calls` (адрес, цель) функции `caller`: чей вызываемый
+/// доказанно сохраняет `slot` — правило [`keeps_for`], — и о чьём не
+/// доказано ни то ни другое ([`KeptCalls`]; `ReturnHints::kept` и
+/// `unproven`: `eax` за проверкой куки /GS).
+pub(crate) fn calls_keeping(
+    db: &dyn Db,
+    img: ImageInput,
+    caller: u64,
+    calls: &[(u64, u64)],
+    slot: Varnode,
+) -> KeptCalls {
+    let mut out = KeptCalls::default();
+    for &(at, target) in calls {
+        if callee_verdict(db, img, caller, target) != Verdict::Known {
+            out.unproven.push(at);
+            continue;
+        }
+        let s = summary(db, img, Function::new(db, target));
+        if !s.done {
+            out.unproven.push(at);
+            continue;
+        }
+        match s.value.keeps(slot) {
+            _ if s.value.writes(slot) => {}
+            Some(k) if k.proof == Proof::Proven => out.kept.push(at),
+            Some(_) => out.unproven.push(at),
+            None => {}
+        }
+    }
+    for list in [&mut out.kept, &mut out.unproven] {
+        list.sort_unstable();
+        list.dedup();
+    }
     out
 }
 

@@ -63,6 +63,7 @@ impl<'a> Printer<'a> {
             var_tys: None,
             bare_next: false,
             top_bare: false,
+            call_arg: false,
             diagnostics: Vec::new(),
             func_addr: 0,
             labels_of: None,

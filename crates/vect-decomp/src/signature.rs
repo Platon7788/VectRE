@@ -189,7 +189,9 @@ mod dead_inputs;
 mod demand;
 mod entry_uses;
 mod exit_paths;
+mod float_site;
 mod out_params;
+mod reads;
 mod sites;
 mod summary;
 mod summary_passes;
@@ -200,10 +202,15 @@ pub use compose::{Callee, Summary, compose};
 pub use demand::{Demand, ReturnHints};
 use entry_uses::{entry_slots, entry_uses, reads_above_the_register, slot_at, slot_of};
 use exit_paths::{exits, infer_return, noreturn, preserved};
+pub use float_site::xmm_pass_candidates;
 pub use out_params::OutParam;
-use sites::{call_ops, entry_values, low_bytes_read, reaching};
-pub use sites::{caller_site, caller_sites, caller_sites_kept, kept_candidates, reaching_versions};
-pub(crate) use sites::{caller_site_in, passed_on, reaches_exit, reaching_in, value_read};
+use reads::low_bytes_read;
+pub(crate) use reads::value_read;
+pub use sites::{
+    SiteHints, caller_site, caller_sites, caller_sites_kept, kept_candidates, reaching_versions,
+};
+use sites::{call_ops, entry_values, reaching};
+pub(crate) use sites::{caller_site_in, passed_on, reaches_exit, reaching_in};
 pub use summary::{
     CallPass, Kept, KeptHow, LocalSummary, PASSES_MAX, Proof, RegDeps, SITES_MAX, SummaryCall,
     WriteBy, Written, local_summary, summary_registers,
@@ -360,12 +367,17 @@ pub struct CallerSite {
     /// x86: что вызывающий делает со старшей половиной `edx:eax` после
     /// вызова ([`HighHalf`]). На x64 — всегда [`HighHalf::Unused`].
     pub ret_hi: HighHalf,
-    /// x86: что вызывающий делает с `eax` вызова ([`HighHalf`], как с
+    /// Что вызывающий делает с `eax`/`rax` вызова ([`HighHalf`], как с
     /// `edx`): читает операцией его младшие байты, отдаёт как есть в свой
     /// выход или ни то ни другое. Новая запись `eax` пересобирает слот
-    /// (`Piece(SubPiece(старый, 4), новое)`) и результата не читает. На x64
-    /// — всегда [`HighHalf::Unused`].
+    /// (`Piece(SubPiece(старый, 4), новое)`) и результата не читает; φ без
+    /// читателя — не чтение.
     pub ret_lo: HighHalf,
+    /// x64: what the caller does with the call's `xmm0`, as `ret_lo` with
+    /// `rax` — read by an operation or passed straight into a later call as
+    /// its first float argument ([`HighHalf::Read`]), handed to its own
+    /// exit, or neither. x86 — always [`HighHalf::Unused`].
+    pub ret_xmm: HighHalf,
 }
 
 /// Старшая половина возврата (`edx` на x86) у вызывающего после вызова —
@@ -407,13 +419,22 @@ pub(crate) struct SiteCtx {
     /// x86: версии `edx`, доходящие до `Return`, — при первом вопросе
     /// ([`HighHalf::Forwarded`]).
     exit_hi: std::cell::OnceCell<ImageHashSet<ValueId>>,
-    /// x86: версии `eax` у выходов и их листья за φ — при первом вопросе
+    /// Версии `eax`/`rax` у выходов и их листья за φ — при первом вопросе
     /// ([`CallerSite::ret_lo`]).
     exit_lo: std::cell::OnceCell<sites::ExitLo>,
-    /// x86: вызовы, сохраняющие `eax` ([`ReturnHints::kept`]), по
+    /// x64: `xmm0` versions at the exits and into calls — at the first
+    /// question ([`CallerSite::ret_xmm`]).
+    xmm_flow: std::cell::OnceCell<float_site::XmmFlow>,
+    /// Вызовы, сохраняющие `eax`/`rax` ([`ReturnHints::kept`]), по
     /// возрастанию.
     kept_ret: Vec<u64>,
-    /// x86: читает ли операция младшие (архитектурные) байты значения —
+    /// Calls proven neither to keep nor to clobber `eax`/`rax`
+    /// ([`ReturnHints::unproven`]), ascending.
+    unproven_ret: Vec<u64>,
+    /// x64: calls whose declared first argument is not a float
+    /// ([`SiteHints::no_float_first`]), ascending.
+    no_float_first: Vec<u64>,
+    /// Читает ли операция младшие (архитектурные) байты значения —
     /// при первом вопросе ([`HighHalf::Read`]).
     hi_read: std::cell::OnceCell<Vec<bool>>,
     /// Значение, загруженное из константной ячейки, → её адрес — при первом
@@ -437,7 +458,10 @@ impl SiteCtx {
             writes: std::cell::OnceCell::new(),
             exit_hi: std::cell::OnceCell::new(),
             exit_lo: std::cell::OnceCell::new(),
+            xmm_flow: std::cell::OnceCell::new(),
             kept_ret: Vec::new(),
+            unproven_ret: Vec::new(),
+            no_float_first: Vec::new(),
             hi_read: std::cell::OnceCell::new(),
             slot_loads: std::cell::OnceCell::new(),
             demanded: std::cell::OnceCell::new(),
@@ -461,13 +485,13 @@ pub fn infer_signature(
     callers: &[CallerSite],
     budget: Budget,
 ) -> Partial<Signature> {
-    let hints = ReturnHints { demand: Demand::from_sites(callers), kept: Vec::new() };
+    let hints = ReturnHints { demand: Demand::from_sites(callers), ..Default::default() };
     infer_signature_with(ssa, frame, abi, callees, callers, &hints, budget)
 }
 
 /// [`infer_signature`] с тем, что база знает о возврате ([`ReturnHints`]:
-/// спрос по графу вызывающих, вызовы, сохраняющие `eax`). Читается только
-/// на x86.
+/// спрос по графу вызывающих, вызовы, сохраняющие `eax`/`rax`) — на обеих
+/// разрядностях.
 pub fn infer_signature_with(
     ssa: &SsaFunc,
     frame: &Frame,

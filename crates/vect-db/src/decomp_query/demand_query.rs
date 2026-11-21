@@ -1,9 +1,9 @@
-//! Спрос на целый возврат функции (x86) — по точкам вызова вызывающих, без
+//! Спрос на целый возврат функции (x86 и x64) — по точкам вызова вызывающих, без
 //! их сигнатур: ограниченный обход вверх по графу вызывающих.
 
 use std::collections::VecDeque;
 
-use vect_decomp::signature::{Demand, HighHalf};
+use vect_decomp::signature::{CallerSite, Demand, HighHalf};
 use vect_ir::ImageHashSet;
 
 use super::signature_query::{call_facts, sites_for};
@@ -36,6 +36,17 @@ pub(crate) const DEMAND_VISITS_MAX: usize = 64;
 /// - `Unused` — иначе: все вызывающие известны, и ни один результат не
 ///   читает.
 ///
+/// **Допущение «все вызывающие известны».** Граф вызовов — прямые `call` и
+/// `jmp` найденного кода (`functions`). `Unused` требует хотя бы одного
+/// известного вызывающего (или перехода) и ни одного признака вызова мимо
+/// графа: ни взятого адреса (значение в коде, указатель в данных, экспорт,
+/// точка входа, семя таблиц загрузчика и указателей), ни вызывающего в
+/// исключённой области или без SSA. Не видно и потому не учтено: прямой
+/// `call f` из кода, который обнаружение не нашло, и косвенный вызов по
+/// адресу, который образ не хранит готовым (вычисленный `база + смещение`,
+/// RVA в таблице, разобранной не как указатели). Такой вызывающий, читающий
+/// `eax`/`rax`, увидел бы `void` — на x86 и на x64 одинаково.
+///
 /// **Без сигнатур — и это рулинг**, как у `signature` (читаются только
 /// `call_facts` вызывающих: их SSA и кадр, L1): спрос не зависит ни от
 /// одной сигнатуры, поэтому новых циклов в неподвижной точке сигнатур нет.
@@ -52,6 +63,40 @@ pub(crate) const DEMAND_VISITS_MAX: usize = 64;
 /// нужен — значит, нужен и `g`.
 #[salsa::tracked]
 pub(crate) fn ret_demand<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Demand {
+    walk(db, img, f, |site| site.ret_lo, |_, _, _| false)
+}
+
+/// x64: нужен ли кому-нибудь вещественный возврат `f` — тот же обход по
+/// `xmm0` вызова (`CallerSite::ret_xmm`): читающий или передающий его
+/// прямо в следующий вызов первым вещественным аргументом — `Read`,
+/// отдающий в свой выход — нужен настолько, насколько нужен его возврат.
+/// Спрос [`ret_demand`] — о `rax`, о `xmm0` он не говорит.
+///
+/// Отдающий `xmm0` дальше, чей целый возврат читают (`ret_demand` — `Read`),
+/// возвращает целое, а не `double`: `xmm0` у его выхода — остаток, и спроса
+/// он не несёт. Обратного правила нет: [`ret_demand`] этого запроса не
+/// спрашивает — циклу между ними не из чего взяться.
+#[salsa::tracked]
+pub(crate) fn float_demand<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Demand {
+    walk(
+        db,
+        img,
+        f,
+        |site| site.ret_xmm,
+        |db, img, entry| *ret_demand(db, img, Function::new(db, entry)) == Demand::Read,
+    )
+}
+
+/// Обход [`ret_demand`] по слоту, который `pick` берёт у точки вызова;
+/// отдающий дальше, о котором `returns_other` (кроме самой `f`), спроса не
+/// несёт.
+fn walk(
+    db: &dyn Db,
+    img: ImageInput,
+    f: Function<'_>,
+    pick: fn(&CallerSite) -> HighHalf,
+    returns_other: fn(&dyn Db, ImageInput, u64) -> bool,
+) -> Demand {
     let graph = call_graph(db, img);
     let jumps = jump_callers(db, img);
     let mut demand = Demand::Unused;
@@ -63,6 +108,9 @@ pub(crate) fn ret_demand<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>
         }
         if seen.len() > DEMAND_VISITS_MAX {
             return Demand::Unknown;
+        }
+        if entry != f.entry(db) && returns_other(db, img, entry) {
+            continue;
         }
         if address_taken(db, img, entry) {
             demand = Demand::Unknown;
@@ -83,7 +131,7 @@ pub(crate) fn ret_demand<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>
             let mut sited = false;
             for site in sites_for(&facts.sites, entry) {
                 sited = true;
-                match site.ret_lo {
+                match pick(&site) {
                     HighHalf::Read => return Demand::Read,
                     HighHalf::Forwarded => work.push_back(caller),
                     HighHalf::Unused => {}
@@ -108,9 +156,19 @@ pub(crate) fn ret_demand<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>
 }
 
 /// Адрес функции взят: значение в коде (`push offset f`, `mov eax, f`),
-/// указатель в данных или экспорт — её зовут и мимо графа вызовов.
+/// указатель в данных или экспорт — её зовут и мимо графа вызовов. Так же
+/// точка входа образа и любое семя таблиц загрузчика и указателей
+/// (`Image::seed_entries`: TLS-callback, GuardCF, обработчики и фильтры
+/// SEH, слоты таблиц указателей) — их зовёт ОС или код по таблице: точка
+/// входа, которая зовёт сама себя, иначе имела бы одного известного
+/// вызывающего — себя, отдающего результат дальше, — и `Unused`.
 fn address_taken(db: &dyn Db, img: ImageInput, entry: u64) -> bool {
-    !crate::data_refs(db, img).to(entry).is_empty()
+    let image = img.parsed(db);
+    // Семена — по возрастанию адреса, без повторов (`merge_seeds`).
+    let seeded = image.seed_entries().binary_search_by_key(&entry, |s| s.addr).is_ok();
+    image.entry_point() == Some(entry)
+        || seeded
+        || !crate::data_refs(db, img).to(entry).is_empty()
         || !crate::data_pointer_refs(db, img).to(entry).is_empty()
         || crate::export_names(db, img).contains_key(&entry)
 }

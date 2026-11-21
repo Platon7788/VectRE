@@ -407,10 +407,10 @@ fn mixed_int_and_double_parameters_land_in_the_right_files_on_win64() {
     assert_eq!(single.value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Float, 4)));
 
     // `long long wide(int)` — целый возврат шириной 8; `void nothing(...)` —
-    // возврат есть и он ложный: мёртвая запись `rax` перед `ret` неотличима
-    // от настоящей (замер задачи 7, главная причина промахов колонки `ret`).
+    // `void`: мёртвую запись `rax` перед `ret` решает спрос вызывающих
+    // (`ret_demand`, и на x64): `main` (conv.c:88) результат не читает.
     assert_eq!(c.sig("wide").value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Int, 8)));
-    assert!(c.sig("nothing").value.ret.is_some(), "void, а мы отвечаем значением");
+    assert_eq!(c.sig("nothing").value.ret, None, "void: nobody reads its result");
 
     let die = c.sig("die");
     assert!(die.value.noreturn, "die: {:?}", die.value);

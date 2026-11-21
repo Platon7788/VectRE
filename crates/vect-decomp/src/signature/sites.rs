@@ -19,22 +19,40 @@ pub fn caller_sites(
     abi: &Abi,
     ats: &[u64],
 ) -> Vec<Option<CallerSite>> {
-    caller_sites_kept(ssa, frame, abi, ats, &[])
+    caller_sites_kept(ssa, frame, abi, ats, &SiteHints::default())
 }
 
-/// [`caller_sites`], где вызовы `kept` (по возрастанию) доказанно сохраняют
-/// `eax` ([`ReturnHints::kept`]): результат вызова, который доходит до
-/// выхода через такой вызов, отдан дальше (`return f(x)` перед проверкой
-/// куки /GS).
+/// What the base knows about a caller's calls beyond its SSA
+/// ([`caller_sites_kept`]); every list by address, ascending.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SiteHints<'a> {
+    /// Calls proven to keep `eax`/`rax` ([`ReturnHints::kept`]): a result
+    /// reaching the exit through one is forwarded (`return f(x)` before the
+    /// /GS cookie check), and the call's own result is no one's.
+    pub kept: &'a [u64],
+    /// Calls proven neither to keep nor to clobber it
+    /// ([`ReturnHints::unproven`]): a result may reach the exit through one
+    /// — forwarded too; the call's own result is forwarded as any other.
+    pub unproven: &'a [u64],
+    /// x64: calls and tail jumps that take no float first argument — an
+    /// import's prototype says so (`tmpfile(void)`, `clock(void)`) or the
+    /// callee provably never reads `xmm0` at its entry: `xmm0` left for one
+    /// is no argument of it ([`CallerSite::ret_xmm`]). Ascending.
+    pub no_float_first: &'a [u64],
+}
+
+/// [`caller_sites`] with what the base knows beyond the SSA ([`SiteHints`]).
 pub fn caller_sites_kept(
     ssa: &SsaFunc,
     frame: &Frame,
     abi: &Abi,
     ats: &[u64],
-    kept: &[u64],
+    hints: &SiteHints<'_>,
 ) -> Vec<Option<CallerSite>> {
     let mut ctx = SiteCtx::new(ssa);
-    ctx.kept_ret = kept.to_vec();
+    ctx.kept_ret = hints.kept.to_vec();
+    ctx.unproven_ret = hints.unproven.to_vec();
+    ctx.no_float_first = hints.no_float_first.to_vec();
     ats.iter().map(|&at| caller_site_in(&ctx, ssa, frame, abi, at)).collect()
 }
 
@@ -160,14 +178,20 @@ pub(crate) fn caller_site_in(
     placed.sort_by_key(|&(i, _)| i);
     placed.dedup_by_key(|&mut (i, _)| i);
 
-    let used = |slot: Option<Varnode>| {
-        slot.is_some_and(|slot| {
-            calls.get(&at).into_iter().flatten().any(|&v| {
-                ssa.values[v.index()].location == Location::Slot(slot)
-                    && read_by_op(ctx, ssa, abi.ret_int)[v.index()]
+    // x64 `xmm0`: read when an operation reads its low bytes. A scalar SSE
+    // write keeps the upper lane (`cvtsi2sd xmm0, eax` is `Piece(SubPiece
+    // (old, 8), new)`), which reads nothing of the old value — counted as a
+    // read, a loop-head `xmm0` φ made every call in `luaV_execute` (x64-Od)
+    // a reader of a `double` from `luaD_call`, `luaC_step`, ...
+    let used =
+        |slot: Option<Varnode>| {
+            let low = ctx.hi_read.get_or_init(|| low_bytes_read(ssa, abi.ptr));
+            slot.is_some_and(|slot| {
+                calls.get(&at).into_iter().flatten().any(|&v| {
+                    ssa.values[v.index()].location == Location::Slot(slot) && low[v.index()]
+                })
             })
-        })
-    };
+        };
     // x86 `double` in `ST0`: a real operation takes the call's `ST0` through
     // the x87 stack moves ([`super::x87::demanded`]), and `eax` is not read
     // for its value — a later write of `eax` rebuilds the slot as
@@ -184,20 +208,26 @@ pub(crate) fn caller_site_in(
             ssa.values[v.index()].location == Location::Slot(abi.ret_int) && low[v.index()]
         })
     };
-    // x86: the integer result is used only when an operation reads its low
+    // The integer result is used only when an operation reads its low
     // bytes, or the caller's own integer return takes it ([`low_half`]); a
-    // later write of `eax` rebuilds the slot and reads nothing.
-    let ret_lo = if abi.bits == 32 { low_half(ctx, ssa, abi, at) } else { HighHalf::Unused };
-    let int_used = if abi.bits == 32 { ret_lo == HighHalf::Read } else { used(Some(abi.ret_int)) };
+    // later write of `eax` rebuilds the slot and reads nothing. On x64 too:
+    // a φ of `rax` nobody reads, or the call's `rax` handed to the caller's
+    // own `Return`, is no read (`lua_callk` forwarding `luaD_callnoyield`
+    // made that `void` callee `Int:8 Confirmed`); forwarding is decided by
+    // the caller's own demand (`vect-db` `ret_demand`).
+    let ret_lo = low_half(ctx, ssa, abi, at);
+    let int_used = ret_lo == HighHalf::Read;
+    let xmm_read = abi.bits == 64 && used(abi.ret_float);
     let ret_used = if x87_double {
         Some(ValueKind::Float)
     } else if int_used {
         Some(ValueKind::Int)
-    } else if abi.bits == 64 && used(abi.ret_float) {
+    } else if xmm_read {
         Some(ValueKind::Float)
     } else {
         None
     };
+    let ret_xmm = super::float_site::ret_xmm(ctx, ssa, frame, abi, at, xmm_read);
 
     let ret_hi = abi.ret_hi.map_or(HighHalf::Unused, |hi| high_half(ctx, ssa, abi, at, hi));
 
@@ -210,6 +240,7 @@ pub(crate) fn caller_site_in(
         ret_used,
         ret_hi,
         ret_lo,
+        ret_xmm,
     })
 }
 
@@ -597,13 +628,10 @@ fn high_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64, hi: Varnode) -> H
     HighHalf::Unused
 }
 
-/// x86: the `eax` versions reaching the function's `Return`s and their
+/// The `eax`/`rax` versions reaching the function's `Return`s and their
 /// leaves behind φs ([`low_half`]).
 pub(crate) struct ExitLo {
     versions: ImageHashSet<ValueId>,
-    /// Some leaf is the function's own operation: it returns an integer it
-    /// computed on some path.
-    own_op: bool,
 }
 
 fn exit_lo<'a>(ctx: &'a SiteCtx, ssa: &SsaFunc, lo: Varnode) -> &'a ExitLo {
@@ -618,7 +646,6 @@ fn exit_lo<'a>(ctx: &'a SiteCtx, ssa: &SsaFunc, lo: Varnode) -> &'a ExitLo {
             }
         }
         let mut versions = ImageHashSet::default();
-        let mut own_op = false;
         while let Some(v) = work.pop() {
             if !versions.insert(v) {
                 continue;
@@ -626,30 +653,30 @@ fn exit_lo<'a>(ctx: &'a SiteCtx, ssa: &SsaFunc, lo: Varnode) -> &'a ExitLo {
             match ssa.values[v.index()].origin {
                 Origin::Phi => work
                     .extend(phi_args.get(&v).into_iter().flat_map(|a| a.iter().map(|&(_, x)| x))),
-                Origin::Op => own_op = true,
-                // A call keeping `eax` passes the value before it.
-                Origin::Call { at } if ctx.kept_ret.binary_search(&at).is_ok() => {
+                // A call keeping `eax` (or not proven to clobber it) passes
+                // the value before it.
+                Origin::Call { at }
+                    if ctx.kept_ret.binary_search(&at).is_ok()
+                        || ctx.unproven_ret.binary_search(&at).is_ok() =>
+                {
                     if let Some(&(bi, oi)) = ctx.call_ops.get(&at) {
                         work.extend(reaching(ssa, &ctx.calls, &ctx.entries, bi, oi, lo));
                     }
                 }
-                Origin::Call { .. } | Origin::Entry => {}
+                Origin::Op | Origin::Call { .. } | Origin::Entry => {}
             }
         }
-        ExitLo { versions, own_op }
+        ExitLo { versions }
     })
 }
 
-/// x86: the calls whose `eax` result is a leaf at one of the function's
+/// The calls whose `eax`/`rax` result is a leaf at one of the function's
 /// `Return`s (behind φs) while `eax` before them is not the entry value —
 /// the only calls whose keeping `eax` ([`ReturnHints::kept`]) can change
 /// what reaches an exit: `mov eax, 1` or `return f(x)` before the /GS
 /// cookie check. By address, ascending. The base asks the callees'
 /// summaries about these alone (a chain `call next; ret` asks none).
 pub fn kept_candidates(ssa: &SsaFunc, abi: &Abi) -> Vec<u64> {
-    if abi.bits != 32 {
-        return Vec::new();
-    }
     let ctx = SiteCtx::new(ssa);
     let lo = abi.ret_int;
     let mut out: Vec<u64> = exit_lo(&ctx, ssa, lo)
@@ -678,14 +705,25 @@ pub(crate) fn reaches_exit(ctx: &SiteCtx, ssa: &SsaFunc, lo: Varnode, v: ValueId
     exit_lo(ctx, ssa, lo).versions.contains(&v)
 }
 
-/// x86: what the caller does with the `eax` of the call at `at`
+/// What the caller does with the `eax`/`rax` of the call at `at`
 /// ([`CallerSite::ret_lo`]).
 ///
-/// Passed to its own exit where it computes an integer on some path too
-/// (`return c ? f(x) : y`, or `return y` at another `Return`) is a read: the
-/// caller returns an integer, and on this path it is the call's — the
-/// callee must return one (`luaL_addlstring` with `memcpy` in the tail).
+/// Passed to its own exit it is forwarded, even where the caller computes
+/// an integer on another path (`return c ? f(x) : y`): such an operation may
+/// be scratch left in `eax` by a `void` caller (`lua_callk` loads `L->ci`
+/// into `rax` for `adjustresults` beside `luaD_call`), so whether the
+/// callee's result is needed is the caller's own demand (`vect-db`
+/// `ret_demand`). A caller whose integer is needed makes the callee needed
+/// through it; one whose demand is unknown leaves the callee to its own
+/// evidence, and the caller then is `void` if the callee is
+/// (`exit_paths::infer_return`: a `void` callee's clobber at an exit).
 fn low_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64) -> HighHalf {
+    // A call proven to keep `eax` (the /GS cookie check) yields no result
+    // of its own: what reaches the exit through it is the value before it
+    // ([`exit_lo`]), not a demand on the callee.
+    if ctx.kept_ret.binary_search(&at).is_ok() {
+        return HighHalf::Unused;
+    }
     let lo = abi.ret_int;
     let results: SmallVec<[ValueId; 2]> = ctx
         .calls
@@ -701,198 +739,7 @@ fn low_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64) -> HighHalf {
     }
     let exits = exit_lo(ctx, ssa, lo);
     if results.iter().any(|v| exits.versions.contains(v)) {
-        return if exits.own_op { HighHalf::Read } else { HighHalf::Forwarded };
+        return HighHalf::Forwarded;
     }
     HighHalf::Unused
-}
-
-/// Потребители значения: (операция, слот её выхода); φ — `None`.
-type Consumers = SmallVec<[Option<(OpCode, Location)>; 2]>;
-
-/// Читает ли операция **значение** (сама или через φ, чей результат
-/// читают), а не пересобирает слот того же регистра. x86-регистр живёт в
-/// восьмибайтном слоте: новая запись `edx` — `Piece(SubPiece(старый, 4),
-/// новое)`, запись `dl` — `Piece(SubPiece(старый, 1), новое)`. Это
-/// сохранение прежних байт, а не чтение: компилятор пишет `dl`, не глядя на
-/// остальное. Чтением не считаются `SubPiece` старших байт (`≥ ptr`, их у
-/// регистра нет) и `SubPiece`, чей результат идёт только в `Piece` того же
-/// слота.
-pub(super) fn low_bytes_read(ssa: &SsaFunc, ptr: u16) -> Vec<bool> {
-    let n = ssa.values.len();
-    let mut consumers: Vec<Consumers> = vec![SmallVec::new(); n];
-    for block in &ssa.blocks {
-        for phi in &block.phis {
-            for &(_, arg) in &phi.args {
-                if let Some(c) = consumers.get_mut(arg.index()) {
-                    c.push(None);
-                }
-            }
-        }
-        for op in &block.ops {
-            let out = op.output.map(|o| ssa.values[o.index()].location);
-            for input in &op.inputs {
-                if let Operand::Value(id) = *input
-                    && let Some(c) = consumers.get_mut(id.index())
-                {
-                    c.push(Some((op.code, out.unwrap_or(Location::Scratch))));
-                }
-            }
-        }
-    }
-    // Outputs of scratch `Piece`s: value -> the `Piece`s consuming it, with
-    // their outputs, so a rebuilt slot can be followed through a narrower
-    // assembly (`lahf` writes `ah`: `Piece(ah, SubPiece(eax, 0):1)` makes
-    // `ax`, and that goes into the slot's `Piece`).
-    let mut piece_outs: Vec<SmallVec<[ValueId; 1]>> = vec![SmallVec::new(); n];
-    for op in ssa.blocks.iter().flat_map(|b| &b.ops) {
-        if op.code == OpCode::Piece
-            && let Some(out) = op.output
-        {
-            for input in &op.inputs {
-                if let Operand::Value(id) = *input {
-                    piece_outs[id.index()].push(out);
-                }
-            }
-        }
-    }
-    // Whether every use of `v` is a `Piece` assembling the slot `slot`,
-    // directly or through scratch `Piece`s (at most a few levels deep).
-    let into_slot = |v: ValueId, slot: Location| -> bool {
-        let mut work = vec![(v, 0u8)];
-        while let Some((x, depth)) = work.pop() {
-            let uses = &consumers[x.index()];
-            if uses.is_empty() || depth > 3 {
-                return false;
-            }
-            for u in uses {
-                match u {
-                    Some((OpCode::Piece, loc)) if *loc == slot => {}
-                    Some((OpCode::Piece, Location::Scratch)) => {}
-                    _ => return false,
-                }
-            }
-            for &out in &piece_outs[x.index()] {
-                if ssa.values[out.index()].location == Location::Scratch {
-                    work.push((out, depth + 1));
-                }
-            }
-        }
-        true
-    };
-    let preserves = |op: &SsaOp| -> bool {
-        if op.code != OpCode::SubPiece {
-            return false;
-        }
-        let Some(Operand::Value(src)) = op.inputs.first() else { return false };
-        let Some(Operand::Const { value, .. }) = op.inputs.get(1) else { return false };
-        if *value >= u64::from(ptr) {
-            return true;
-        }
-        let slot = ssa.values[src.index()].location;
-        let Some(out) = op.output else { return false };
-        into_slot(out, slot)
-    };
-    let mut read = vec![false; n];
-    let mut work: Vec<ValueId> = Vec::new();
-    for block in &ssa.blocks {
-        for op in &block.ops {
-            if preserves(op) {
-                continue;
-            }
-            for input in &op.inputs {
-                if let Operand::Value(id) = *input
-                    && let Some(r) = read.get_mut(id.index())
-                    && !*r
-                {
-                    *r = true;
-                    work.push(id);
-                }
-            }
-        }
-    }
-    let phis: ImageHashMap<ValueId, &[(BlockId, ValueId)]> = ssa
-        .blocks
-        .iter()
-        .flat_map(|b| &b.phis)
-        .map(|phi| (phi.output, phi.args.as_slice()))
-        .collect();
-    while let Some(v) = work.pop() {
-        for &(_, arg) in phis.get(&v).copied().unwrap_or_default() {
-            if let Some(r) = read.get_mut(arg.index())
-                && !*r
-            {
-                *r = true;
-                work.push(arg);
-            }
-        }
-    }
-    read
-}
-
-/// Читает ли значение операция — сама или через цепочку φ, чей результат
-/// читает операция; для всех значений одним обходом, при первом вопросе к
-/// `ctx`.
-///
-/// Вещественный φ, который никто не читает, — не чтение: волатильный
-/// `xmm0` после вызова сливается на стыке с `xmm0` другого пути, и φ без
-/// читателя иначе делал вызывающего «потребителем» вещественного
-/// результата (`lua_pushnil` в `luaB_getmetatable` x64-Od — возврат `void`
-/// выходил `double`).
-///
-/// φ слота `ret_int` (`rax`) — чтение и без читателя: так стык путей
-/// `return f(x)` и `return y` у `Return` отдаёт результат вызова дальше
-/// (`luaL_addlstring` с `memcpy` в хвосте). Без этого вызываемый выходил
-/// `void`, а модель C читала у `Return` регистр, испорченный вызовом
-/// (out_of_ssa_gate: 13 → 200 расхождений).
-/// Whether the caller reads value `v` (an op input, or through a φ of the
-/// integer return slot).
-pub(crate) fn value_read(ctx: &SiteCtx, ssa: &SsaFunc, ret_int: Varnode, v: ValueId) -> bool {
-    read_by_op(ctx, ssa, ret_int).get(v.index()).copied().unwrap_or(false)
-}
-
-fn read_by_op<'a>(ctx: &'a SiteCtx, ssa: &SsaFunc, ret_int: Varnode) -> &'a [bool] {
-    ctx.read.get_or_init(|| {
-        let mut read = vec![false; ssa.values.len()];
-        let mut work: Vec<ValueId> = Vec::new();
-        for block in &ssa.blocks {
-            for phi in &block.phis {
-                let id = phi.output;
-                if ssa.values[id.index()].location == Location::Slot(ret_int)
-                    && let Some(r) = read.get_mut(id.index())
-                    && !*r
-                {
-                    *r = true;
-                    work.push(id);
-                }
-            }
-            for op in &block.ops {
-                for input in &op.inputs {
-                    if let Operand::Value(id) = *input
-                        && let Some(r) = read.get_mut(id.index())
-                        && !*r
-                    {
-                        *r = true;
-                        work.push(id);
-                    }
-                }
-            }
-        }
-        let phis: ImageHashMap<ValueId, &[(BlockId, ValueId)]> = ssa
-            .blocks
-            .iter()
-            .flat_map(|b| &b.phis)
-            .map(|phi| (phi.output, phi.args.as_slice()))
-            .collect();
-        while let Some(v) = work.pop() {
-            for &(_, arg) in phis.get(&v).copied().unwrap_or_default() {
-                if let Some(r) = read.get_mut(arg.index())
-                    && !*r
-                {
-                    *r = true;
-                    work.push(arg);
-                }
-            }
-        }
-        read
-    })
 }

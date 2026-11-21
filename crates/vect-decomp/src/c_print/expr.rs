@@ -113,12 +113,16 @@ fn emit_var(p: &mut Printer, high: &HighFunc, vid: VarId) {
     // A parameter declared a struct pointer (or a local printed under its
     // name, `param_copies`) outside a typed field access is its address as
     // an integer: `a0 + 12` is bytes, never scaled by the struct's size.
+    // A whole call argument is handed over as is — no arithmetic to scale,
+    // and the callee's parameter is the same pointer-wide value
+    // (`luaL_error(a0, ..)` from `lstop`, not `(uint32_t)a0`).
+    let whole_arg = p.call_arg && p.top_bare;
     let declared = match high.vars[vid.index()].origin {
         VarOrigin::Param { index } => Some(index),
         _ if p.elided_vars.contains(&vid) => p.param_alias.of(high, vid),
         _ => None,
     };
-    if declared.is_some_and(|k| p.param_ty.contains_key(&k)) {
+    if !whole_arg && declared.is_some_and(|k| p.param_ty.contains_key(&k)) {
         let ty = tname(&p.abi, false, p.abi.ptr);
         p.write(&format!("({ty}){name}"));
         p.set_out(CTy::U(tw(&p.abi, p.abi.ptr)), Shape::Other);

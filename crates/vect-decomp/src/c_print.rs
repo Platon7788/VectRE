@@ -548,6 +548,10 @@ struct Printer<'a> {
     bare_next: bool,
     /// То же для текущего уровня (двуместная операция читает его первой).
     top_bare: bool,
+    /// The next [`emit_top`] is a whole call argument: a value handed over
+    /// as is, so a struct-pointer parameter needs no integer cast there
+    /// (`expr::emit_var`).
+    call_arg: bool,
     diagnostics: Vec<Diagnostic>,
     /// Адрес функции — для диагностик печати.
     func_addr: u64,

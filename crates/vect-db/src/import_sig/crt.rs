@@ -81,6 +81,8 @@ const CRT: &[(&str, &str)] = &[
     ("isxdigit", "i=i"),
     ("tolower", "i=i"),
     ("toupper", "i=i"),
+    // <errno.h>: `errno` is `(*_errno())`.
+    ("_errno", "p="),
     // <stdlib.h>
     ("free", "v=p"),
     ("getenv", "p=p"),
