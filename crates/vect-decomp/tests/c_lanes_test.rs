@@ -314,6 +314,34 @@ fn a_returned_vector_and_keeps_the_whole_scalar() {
     assert!(!c.text.contains("uint32_t v"), "{}", c.text);
 }
 
+/// `double f(double *p, __m128d b) { return (_mm_load_sd(p) + b)[0]; }`:
+/// `addpd` over a scalar lane returned as a `double` — the low lane is the
+/// scalar sum (`addsd`), not a 16-byte intrinsic.
+#[test]
+fn a_returned_packed_sum_over_a_scalar_lane_is_the_scalar_sum() {
+    let (ssa, base) = ssa_of(|a| {
+        a.movsd_2(xmm0, qword_ptr(rcx))?;
+        a.addpd(xmm0, xmm1)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let sig = infer_signature(&ssa, &frame, &abi, &[], &[], budget()).value;
+    assert_eq!(sig.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Float, 8)));
+    let mut high = build_high(&ssa, &frame, &abi, &sig, &[], budget()).value;
+    simplify(&mut high, &mut Meter::new(budget())).unwrap();
+    let st = build_structure(&high, Some(&ssa), None, budget()).value;
+    let c = emit_c(&high, &st, &sig, base, 64, None);
+    assert!(
+        c.diagnostics.is_empty(),
+        "{:?}
+{}",
+        c.diagnostics,
+        c.text
+    );
+    assert!(!c.text.contains("__vect_unknown") && c.text.contains("addsd"), "{}", c.text);
+}
+
 /// `luaV_mod`: `cqo; idiv r9` divides the sign-extended `rdx:rax` — the
 /// 8-byte `%` of the arguments, not a 16-byte helper.
 #[test]

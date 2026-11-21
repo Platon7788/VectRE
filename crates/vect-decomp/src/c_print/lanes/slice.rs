@@ -1,9 +1,11 @@
 //! The low lane of a 16-byte operation: the same operation on the
-//! operands' low bytes (`andps`/`xorps`/`orps`, `+`, `-`, `*`), or the
-//! scalar convert of a packed one (`cvtdq2pd`, `cvtps2pd`).
+//! operands' low bytes (`andps`/`xorps`/`orps`, `+`, `-`, `*`), the scalar
+//! convert of a packed one (`cvtdq2pd`, `cvtps2pd`), or the scalar
+//! arithmetic of a packed one working lane by lane (`addpd` → `addsd`,
+//! `unpcklpd` → its destination's low lane).
 use super::*;
 use vect_ir::IntrinsicId;
-use vect_lift::x86::scalar_fp::packed_low_lane;
+use vect_lift::x86::scalar_fp::{PackedLow, packed_lane_op, packed_low_lane};
 
 /// How deep [`slice_of`] follows an operation tree.
 pub(super) const SLICE_DEPTH: usize = 16;
@@ -27,7 +29,8 @@ pub(super) fn push_low_slices(high: &mut HighFunc) {
             || semantic::subpiece_offset(high, &args[..]) != Some(0)
             || !(is_wide_low_op(high, e)
                 || is_wide_extension(high, e)
-                || packed_convert(high, e).is_some())
+                || packed_convert(high, e).is_some()
+                || packed_lanes(high, e).is_some())
             || !sliceable(high, e, w, SLICE_DEPTH)
         {
             continue;
@@ -70,6 +73,19 @@ pub(super) fn packed_convert(high: &HighFunc, e: ExprId) -> Option<(IntrinsicId,
     }
 }
 
+/// A packed operation working lane by lane ([`packed_lane_op`]): its low
+/// lane and its operands.
+fn packed_lanes(high: &HighFunc, e: ExprId) -> Option<(PackedLow, [ExprId; 2])> {
+    match high.expr(e) {
+        ExprKind::Op { code: OpCode::Intrinsic(id), args, size }
+            if args.len() == 2 && *size > 8 =>
+        {
+            packed_lane_op(*id).map(|low| (low, [args[0], args[1]]))
+        }
+        _ => None,
+    }
+}
+
 /// A widening to more than eight bytes: `IntZExt`, `IntSExt`, `Piece`.
 fn is_wide_extension(high: &HighFunc, e: ExprId) -> bool {
     matches!(
@@ -106,8 +122,17 @@ pub(super) fn sliceable(high: &HighFunc, e: ExprId, w: u16, depth: usize) -> boo
             args.iter().all(|&a| sliceable(high, a, w, depth - 1))
         }
         // The low lane is eight bytes; a narrower slice is a slice of it.
-        ExprKind::Op { .. } if w <= 8 => packed_convert(high, e)
-            .is_some_and(|(_, lane, src)| sliceable(high, src, lane, depth - 1)),
+        ExprKind::Op { .. } if w <= 8 && packed_convert(high, e).is_some() => {
+            packed_convert(high, e)
+                .is_some_and(|(_, lane, src)| sliceable(high, src, lane, depth - 1))
+        }
+        ExprKind::Op { .. } if w <= 8 => match packed_lanes(high, e) {
+            Some((PackedLow::Dest, args)) => sliceable(high, args[0], w, depth - 1),
+            Some((PackedLow::Scalar(_), args)) => {
+                args.iter().all(|&a| sliceable(high, a, 8, depth - 1))
+            }
+            None => false,
+        },
         _ => false,
     }
 }
@@ -122,6 +147,15 @@ pub(super) fn slice_of(high: &mut HighFunc, e: ExprId, w: u16) -> ExprId {
         let args = smallvec::smallvec![low];
         let lane = high.intern(ExprKind::Op { code: OpCode::Intrinsic(scalar), args, size: 8 });
         return if w == 8 { lane } else { low_subpiece(high, lane, w) };
+    }
+    match packed_lanes(high, e) {
+        Some((PackedLow::Dest, args)) => return slice_of(high, args[0], w),
+        Some((PackedLow::Scalar(scalar), args)) => {
+            let args = args.iter().map(|&a| slice_of(high, a, 8)).collect();
+            let lane = high.intern(ExprKind::Op { code: OpCode::Intrinsic(scalar), args, size: 8 });
+            return if w == 8 { lane } else { low_subpiece(high, lane, w) };
+        }
+        None => {}
     }
     match high.expr(e).clone() {
         ExprKind::Const { value, .. } => {

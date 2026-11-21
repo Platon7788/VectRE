@@ -1,48 +1,96 @@
 //! What a value reaching an exit is, by its shape: its width, whether it is
-//! a high half, an `xmm` block, a load, and whether it was computed for the
-//! exit alone — for the return inference of [`super::exit_paths`].
+//! a high half, a zero, an `xmm` block, a load, stored only, and whether it
+//! was computed for the exit alone — for the return inference of
+//! [`super::exit_paths`].
 
 use super::*;
+use vect_lift::x86::scalar_fp::scalar_fp;
 
 /// What an `xmm0` leaf at an exit says of a float return (x64).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FloatLeaf {
     /// Nothing: the entry value, a block, a callee's clobber.
     None,
-    /// An own value that the function also reads by an operation: a result
-    /// where every exit has own evidence, a leftover where some has none.
+    /// A computed own value that the function also reads by an operation
+    /// other than a store of it: a result where every exit has own
+    /// evidence, a leftover where some has none.
     Read,
     /// An own value nothing reads, or a float callee's result.
     Own,
 }
 
-/// Whether `v` is a value loaded from memory, possibly through whole copies.
+/// What the `eax`/`rax` leaves behind one exit value say
+/// ([`super::exit_paths::infer_return`]'s `own_int`).
+#[derive(Default)]
+pub(super) struct IntLeaves {
+    /// Some leaf counts as an own integer.
+    pub(super) counts: bool,
+    /// Some leaf is a strong own integer.
+    pub(super) strong: bool,
+    /// Every leaf is an integer: a strong one or an integer callee's result
+    /// handed on unread.
+    pub(super) all_int: bool,
+    /// The widest leaf of a known width.
+    pub(super) width: Option<u16>,
+    /// The widest zero written (`xor eax, eax`, [`zero_written`]).
+    pub(super) zero: Option<u16>,
+    /// Some leaf is an integer callee's result narrower than a register by
+    /// a return the callee only guessed.
+    pub(super) guessed: bool,
+    /// Some leaf carries no integer of any width: an entry value, a
+    /// grounded or inferred `void` (or float) callee's clobber.
+    pub(super) skipped: bool,
+}
+
+/// `m` widened to at least `w`.
+pub(super) fn widen(m: &mut Option<u16>, w: u16) {
+    *m = Some(m.map_or(w, |m| m.max(w)));
+}
+
+/// Whether `v` is a value loaded from memory, possibly through whole copies
+/// and register moves: `Copy`, `IntZExt` (`movsd xmm1, [m]` zeroes the upper
+/// lane), the new part of a slot's `Piece` and a low `SubPiece` (`movsd
+/// xmm0, xmm1` replaces only `xmm0`'s low lane: `Piece(SubPiece(old, 8),
+/// SubPiece(xmm1, 0))`).
 pub(super) fn loaded(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId) -> bool {
     let mut cur = v;
     for _ in 0..8 {
         let Some(op) = def_op(ssa, defs, cur) else { return false };
-        match op.code {
+        let next = match op.code {
             OpCode::Load => return true,
-            OpCode::Copy | OpCode::IntZExt => match op.inputs.first().and_then(as_value) {
-                Some(next) => cur = next,
-                None => return false,
-            },
+            OpCode::Copy | OpCode::IntZExt => op.inputs.first(),
+            OpCode::Piece if op.inputs.len() == 2 => new_part(ssa, defs, cur, op),
+            OpCode::SubPiece if low_offset(op) => op.inputs.first(),
             _ => return false,
+        };
+        match next.and_then(as_value) {
+            Some(next) => cur = next,
+            None => return false,
         }
     }
     false
 }
 
 /// Per value: how many operation inputs and φ arguments name it, and
-/// whether a comparison reads it.
+/// whether an operation reads its low bytes ([`low_bytes_read`]); the
+/// addresses of the instructions that store to memory.
 pub(super) struct Uses {
     count: Vec<u32>,
-    compared: Vec<bool>,
+    read: Vec<bool>,
+    stores: ImageHashSet<u64>,
 }
 
-pub(super) fn use_counts(ssa: &SsaFunc) -> Uses {
+impl Uses {
+    /// Whether an operation reads `v` ([`low_bytes_read`]).
+    pub(super) fn read(&self, v: ValueId) -> bool {
+        self.read.get(v.index()).copied().unwrap_or(false)
+    }
+}
+
+pub(super) fn use_counts(ssa: &SsaFunc, ptr: u16) -> Uses {
     let n = ssa.values.len();
-    let mut uses = Uses { count: vec![0; n], compared: vec![false; n] };
+    let mut uses =
+        Uses { count: vec![0; n], read: low_bytes_read(ssa, ptr), stores: ImageHashSet::default() };
     for b in &ssa.blocks {
         for &(_, v) in b.phis.iter().flat_map(|phi| &phi.args) {
             if let Some(u) = uses.count.get_mut(v.index()) {
@@ -50,21 +98,12 @@ pub(super) fn use_counts(ssa: &SsaFunc) -> Uses {
             }
         }
         for op in &b.ops {
-            let compare = matches!(
-                op.code,
-                OpCode::IntEqual
-                    | OpCode::IntNotEqual
-                    | OpCode::IntLess
-                    | OpCode::IntSLess
-                    | OpCode::IntLessEqual
-                    | OpCode::IntSLessEqual
-            );
+            if op.code == OpCode::Store {
+                uses.stores.insert(op.addr);
+            }
             for v in op.inputs.iter().filter_map(as_value) {
                 if let Some(u) = uses.count.get_mut(v.index()) {
                     *u += 1;
-                }
-                if compare && let Some(c) = uses.compared.get_mut(v.index()) {
-                    *c = true;
                 }
             }
         }
@@ -77,37 +116,39 @@ pub(super) fn use_counts(ssa: &SsaFunc) -> Uses {
 /// 32-bit write), the new half of an x86 slot's `Piece` — followed while
 /// they chain. Copy propagation leaves the uses on the source, so
 /// `mov rax, [rcx+10h]; mov dword [rax+8], 0` reads the load, not `rax`:
-/// the `rax` copy is no value computed for the exit. Nor is the value of an
-/// `add`/`sub` of a constant whose operand a comparison reads: the
-/// instruction was there for its flags, which became that comparison
-/// (`sub eax, 9; je ..; dec eax; jne ..` of a `switch`: the last `dec`'s
-/// value only survives to `ret`).
+/// the `rax` copy is no value computed for the exit. Nor is, along the
+/// chain:
+/// - the value of an `add`/`sub` of a constant whose own flags became a
+///   comparison ([`flags_folded`]: `sub eax, 9; je ..; dec eax; jne ..` of
+///   a `switch` — the last `dec`'s value only survives to `ret`);
+/// - one half of a two-register result whose other half (`hi`, the
+///   `edx`/`rdx` slot) is read ([`other_half_read`]): the low half of `mul`
+///   when only `edx` is (MSVC's unsigned division by a constant: `mov eax,
+///   0CCCCCCCDh; mul ecx; shr edx, 3`), the quotient of `div`/`idiv` when
+///   only the remainder is;
+/// - a value written by an instruction that also stores to memory: the old
+///   value of `xchg [m], eax` (`InterlockedExchange` with its result
+///   ignored), of `xadd [m], eax`, the accumulator of `lock cmpxchg [m], r`
+///   (only its `ZF` used).
 pub(super) fn payload_unshared(
     ssa: &SsaFunc,
     defs: &[Option<(usize, usize)>],
     v: ValueId,
     uses: &Uses,
+    hi: Varnode,
 ) -> bool {
     let mut cur = v;
     for _ in 0..8 {
         let Some(op) = def_op(ssa, defs, cur) else { return true };
-        if matches!(op.code, OpCode::IntAdd | OpCode::IntSub)
-            && let [Operand::Value(x), Operand::Const { .. }] = op.inputs.as_slice()
-            && uses.compared.get(x.index()).copied().unwrap_or(false)
+        if uses.stores.contains(&op.addr)
+            || flags_folded(ssa, defs, cur, op)
+            || other_half_read(ssa, defs, cur, op, uses, hi)
         {
             return false;
         }
         let src = match op.code {
             OpCode::Copy | OpCode::IntZExt if op.inputs.len() == 1 => op.inputs.first(),
-            OpCode::Piece if op.inputs.len() == 2 => {
-                let loc = ssa.values[cur.index()].location;
-                let old_first = op
-                    .inputs
-                    .first()
-                    .and_then(as_value)
-                    .is_some_and(|x| is_sub_piece_of_slot(ssa, defs, x, loc));
-                op.inputs.get(if old_first { 1 } else { 0 })
-            }
+            OpCode::Piece if op.inputs.len() == 2 => new_part(ssa, defs, cur, op),
             _ => return true,
         };
         match src.and_then(as_value) {
@@ -117,6 +158,127 @@ pub(super) fn payload_unshared(
         }
     }
     true
+}
+
+/// `v = x ± c` whose own flags the condition folding turned into a
+/// comparison of its operand later in the same block: `dec eax; jne`
+/// becomes `x != 1`, `sub eax, 9; je` — `x == 9` (the operand against `c`,
+/// or `-c` for an `add`). The instruction was there for those flags. A
+/// comparison of the operand elsewhere (`if (!n) return -1; return n - 1;`)
+/// is no such fold.
+fn flags_folded(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId, op: &SsaOp) -> bool {
+    if !matches!(op.code, OpCode::IntAdd | OpCode::IntSub) {
+        return false;
+    }
+    let [Operand::Value(x), Operand::Const { value: c, size }] = op.inputs.as_slice() else {
+        return false;
+    };
+    let mask = if *size >= 8 { u64::MAX } else { (1u64 << (u32::from(*size) * 8)) - 1 };
+    let k = if op.code == OpCode::IntSub { c & mask } else { c.wrapping_neg() & mask };
+    let Some(&Some((bi, oi))) = defs.get(v.index()) else { return false };
+    ssa.blocks[bi].ops[oi + 1..].iter().any(|o| {
+        matches!(
+            o.code,
+            OpCode::IntEqual
+                | OpCode::IntNotEqual
+                | OpCode::IntLess
+                | OpCode::IntSLess
+                | OpCode::IntLessEqual
+                | OpCode::IntSLessEqual
+        ) && matches!(o.inputs.as_slice(),
+            [Operand::Value(y), Operand::Const { value, .. }] if y == x && value & mask == k)
+    })
+}
+
+/// `v` is a half of a double-width product or a quotient or remainder (a
+/// `SubPiece` of `IntMult`, `IntDiv`, `IntRem` or their signed forms), and
+/// the same instruction writes the `hi` slot with a value something reads:
+/// `mul`/`div` write `edx:eax`, and only the other half was wanted.
+fn other_half_read(
+    ssa: &SsaFunc,
+    defs: &[Option<(usize, usize)>],
+    v: ValueId,
+    op: &SsaOp,
+    uses: &Uses,
+    hi: Varnode,
+) -> bool {
+    if op.code != OpCode::SubPiece {
+        return false;
+    }
+    let wide = op.inputs.first().and_then(as_value).and_then(|w| def_op(ssa, defs, w));
+    let two_outputs = wide.is_some_and(|w| {
+        matches!(
+            w.code,
+            OpCode::IntMult | OpCode::IntDiv | OpCode::IntSDiv | OpCode::IntRem | OpCode::IntSRem
+        )
+    });
+    let Some(&Some((bi, _))) = defs.get(v.index()) else { return false };
+    two_outputs
+        && ssa.blocks[bi]
+            .ops
+            .iter()
+            .filter(|o| o.addr == op.addr)
+            .filter_map(|o| o.output)
+            .any(|o| ssa.values[o.index()].location == Location::Slot(hi) && uses.read(o))
+}
+
+/// Whether every operation reading the value computed under `v` stores it
+/// to memory: from the operation under the register writes (`mulsd`'s
+/// intrinsic under the slot's `Piece`) forward through low slices and
+/// register writes, every consumer is a `Store` of it (`movsd [m], xmm0`)
+/// and some is. A φ argument or any other read is not. `void f(double x,
+/// double *o) { *o = x * x; }` leaves the stored product in `xmm0`, and
+/// `-Od` leaves every stored temporary there.
+pub(super) fn stored_only(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId) -> bool {
+    let mut root = v;
+    for _ in 0..8 {
+        let Some(op) = def_op(ssa, defs, root) else { break };
+        let next = match op.code {
+            OpCode::Copy | OpCode::IntZExt => op.inputs.first(),
+            OpCode::Piece if op.inputs.len() == 2 => new_part(ssa, defs, root, op),
+            OpCode::SubPiece if low_offset(op) => op.inputs.first(),
+            _ => break,
+        };
+        match next.and_then(as_value) {
+            Some(next) => root = next,
+            None => break,
+        }
+    }
+    let in_phi = |x: ValueId| {
+        ssa.blocks.iter().flat_map(|b| &b.phis).any(|p| p.args.iter().any(|&(_, a)| a == x))
+    };
+    let register = |o: Option<ValueId>| {
+        o.is_some_and(|o| matches!(ssa.values[o.index()].location, Location::Slot(_)))
+    };
+    let mut stored = false;
+    let (mut stack, mut seen) = (vec![root], ImageHashSet::default());
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        if seen.len() > 32 || in_phi(x) {
+            return false;
+        }
+        for op in ssa.blocks.iter().flat_map(|b| &b.ops) {
+            let reads: Vec<usize> =
+                (0..op.inputs.len()).filter(|&i| as_value(&op.inputs[i]) == Some(x)).collect();
+            if reads.is_empty() {
+                continue;
+            }
+            match op.code {
+                OpCode::Store if reads == [1] => stored = true,
+                // The upper lanes a narrower write keeps: no read of the low one.
+                OpCode::SubPiece if matches!(op.inputs.get(1), Some(Operand::Const { value, .. }) if *value >= 8) =>
+                    {}
+                OpCode::SubPiece if low_offset(op) => stack.extend(op.output),
+                OpCode::Copy | OpCode::IntZExt | OpCode::Piece if register(op.output) => {
+                    stack.extend(op.output);
+                }
+                _ => return false,
+            }
+        }
+    }
+    stored
 }
 
 /// Своя запись `edx` — старшая половина по форме: старшее слово значения
@@ -158,8 +320,12 @@ pub(super) fn high_half_value(
 /// memory, possibly through copies (`movups`/`movaps`/`movdqu xmm0, [m]`),
 /// computed by a packed operation, or stored whole (`movups [m], xmm0`).
 pub(super) fn block_value(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId) -> bool {
+    block_at(ssa, defs, v, 0)
+}
+
+fn block_at(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId, depth: usize) -> bool {
     let size = ssa.values[v.index()].size;
-    if size <= 8 {
+    if size <= 8 || depth > 4 {
         return false;
     }
     let stored_whole = ssa.blocks.iter().flat_map(|b| &b.ops).any(|op| {
@@ -176,11 +342,24 @@ pub(super) fn block_value(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: Val
             // A packed SSE operation's lanes (`movq xmm0, rax; punpcklqdq
             // xmm0, xmm0` broadcasting a pointer pair in
             // `luaT_adjustvarargs`): no scalar result. A scalar one
-            // (`mulsd`, `cvtsi2sd`) computes the low lane, and so does a
-            // packed one lane by lane: MSVC's `(double)i` is `cvtdq2pd`
-            // (`os_clock`), its `(double)f` is `cvtps2pd`.
+            // (`mulsd`, `cvtsi2sd`) computes the low lane. A packed one
+            // working lane by lane (`low_lane_scalar`: MSVC's `(double)i` is
+            // `cvtdq2pd` (`os_clock`), its `(double)f` — `cvtps2pd`)
+            // computes a scalar only over a scalar lane: over whole blocks
+            // (`movapd xmm0, [rcx]; addpd xmm0, [rdx]`, an `__m128d` sum) it
+            // is a block too.
             OpCode::Intrinsic(id) => {
-                return !vect_lift::x86::scalar_fp::low_lane_scalar(id);
+                if scalar_fp(id).is_some() {
+                    return false;
+                }
+                if !vect_lift::x86::scalar_fp::low_lane_scalar(id) {
+                    return true;
+                }
+                return op
+                    .inputs
+                    .iter()
+                    .filter_map(as_value)
+                    .all(|x| block_at(ssa, defs, x, depth + 1));
             }
             OpCode::Copy | OpCode::SubPiece => {
                 let whole = op.code == OpCode::Copy
@@ -198,7 +377,10 @@ pub(super) fn block_value(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: Val
 
 /// Ширина значения, попавшего в слот возврата: лифтер пишет узкий регистр
 /// либо расширением (`IntZExt` на x64), либо сборкой слота из половин
-/// (`Piece` — на x86 и для `al`/`ax`). Всё остальное — `default`.
+/// (`Piece` — на x86 и для `al`/`ax`). Всё остальное — `default`. A narrow
+/// write over a slot zeroed before ([`zero_written`]: `xor eax, eax; cmp
+/// ..; setne al` of MSVC's `return a != b;`) is as wide as the zeroing: the
+/// compiler defined the whole register.
 pub(super) fn width_of(
     ssa: &SsaFunc,
     defs: &[Option<(usize, usize)>],
@@ -214,17 +396,69 @@ pub(super) fn width_of(
         OpCode::Piece => {
             // Старая половина слота приходит `SubPiece` прежней версии —
             // ширину даёт другая, новая.
-            let old_first = op.inputs.first().and_then(as_value).is_some_and(|x| {
-                is_sub_piece_of_slot(ssa, defs, x, ssa.values[v.index()].location)
-            });
-            let new = if old_first { op.inputs.get(1) } else { op.inputs.first() };
-            match operand_width(ssa, new) {
+            let w = match operand_width(ssa, new_part(ssa, defs, v, op)) {
                 Some(w) if w < default => w,
-                _ => default,
+                _ => return default,
+            };
+            let loc = ssa.values[v.index()].location;
+            let prev = op
+                .inputs
+                .first()
+                .and_then(as_value)
+                .filter(|&x| is_sub_piece_of_slot(ssa, defs, x, loc))
+                .and_then(|x| def_op(ssa, defs, x))
+                .and_then(|o| o.inputs.first())
+                .and_then(as_value);
+            match prev {
+                Some(p) if zero_written(ssa, defs, p) => width_of(ssa, defs, p, default).max(w),
+                _ => w,
             }
         }
         _ => default,
     }
+}
+
+/// Whether the register write `v` writes a zero (`xor eax, eax`, `mov eax,
+/// 0`): its written value — the source of the `IntZExt`/`Copy`, the new part
+/// of the slot's `Piece` — is the constant 0 or a copy of it. On x64 such a
+/// value says nothing of the result's width: `return NULL;` is `xor eax,
+/// eax` too.
+pub(super) fn zero_written(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId) -> bool {
+    let Some(op) = def_op(ssa, defs, v) else { return false };
+    let written = match op.code {
+        OpCode::IntZExt | OpCode::Copy if op.inputs.len() == 1 => op.inputs.first(),
+        OpCode::Piece if op.inputs.len() == 2 => new_part(ssa, defs, v, op),
+        _ => return false,
+    };
+    let zero = |o: &Operand| matches!(o, Operand::Const { value: 0, .. });
+    match written {
+        Some(o) if zero(o) => true,
+        Some(Operand::Value(w)) => def_op(ssa, defs, *w)
+            .is_some_and(|d| d.code == OpCode::Copy && d.inputs.first().is_some_and(zero)),
+        _ => false,
+    }
+}
+
+/// The written part of the slot's `Piece` `op` that defines `v`: the new
+/// half, past the old one a `SubPiece` of the slot's previous version keeps.
+fn new_part<'a>(
+    ssa: &SsaFunc,
+    defs: &[Option<(usize, usize)>],
+    v: ValueId,
+    op: &'a SsaOp,
+) -> Option<&'a Operand> {
+    let loc = ssa.values[v.index()].location;
+    let old_first = op
+        .inputs
+        .first()
+        .and_then(as_value)
+        .is_some_and(|x| is_sub_piece_of_slot(ssa, defs, x, loc));
+    op.inputs.get(if old_first { 1 } else { 0 })
+}
+
+/// A `SubPiece` at offset 0.
+fn low_offset(op: &SsaOp) -> bool {
+    op.code == OpCode::SubPiece && matches!(op.inputs.get(1), Some(Operand::Const { value: 0, .. }))
 }
 
 /// Кусок прежней версии того же слота: так лифтер сохраняет нетронутую

@@ -286,12 +286,15 @@ fn x64_a_packed_convert_low_lane_is_a_double() {
 #[test]
 fn x64_a_computed_double_the_function_also_reads_is_returned() {
     let unused_int = ReturnHints { float_demand: Demand::Unknown, ..demand(Demand::Unused) };
-    // `x = a * b; g_total = x; return x;`
+    // `x = a * b; g_total = x; return x;` — stored only, the same code as
+    // `*o = a * b;` in a `void` function: no own evidence; a caller reading
+    // `xmm0` decides.
     let stored = build(64, |a| {
         a.mulsd(xmm0, xmm1)?;
         a.movsd_2(qword_ptr(rcx), xmm0)?;
         a.ret()
     });
+    assert_eq!(ret_with(&stored, &[], &unused_int), None);
     // `d = sqrt(v); if (d > *max) *max = d; return d;`
     let compared = build(64, |a| {
         let mut skip = a.create_label();
@@ -302,18 +305,20 @@ fn x64_a_computed_double_the_function_also_reads_is_returned() {
         a.set_label(&mut skip)?;
         a.ret()
     });
-    for (name, ssa) in [("stored", &stored), ("compared", &compared)] {
-        let r = ret_with(ssa, &[], &unused_int).unwrap_or_else(|| panic!("{name}"));
-        assert_eq!((r.kind, r.size), (ValueKind::Float, 8), "{name}");
-    }
-    // The same product on one path only, the other exit leaving `xmm0` as
-    // it came: a leftover on its path (`luaH_newkey`), no `double`.
+    let r = ret_with(&compared, &[], &unused_int).expect("compared");
+    assert_eq!((r.kind, r.size), (ValueKind::Float, 8));
+    // The same compared root on one path only, the other exit leaving
+    // `xmm0` as it came: a leftover on its path (`luaH_newkey`), no
+    // `double`.
     let one_path = build(64, |a| {
-        let mut other = a.create_label();
+        let (mut other, mut skip) = (a.create_label(), a.create_label());
         a.test(r8d, r8d)?;
         a.je(other)?;
-        a.mulsd(xmm0, xmm1)?;
-        a.movsd_2(qword_ptr(rcx), xmm0)?;
+        a.sqrtsd(xmm0, xmm0)?;
+        a.comisd(xmm0, qword_ptr(rdx))?;
+        a.jbe(skip)?;
+        a.movsd_2(qword_ptr(rdx), xmm0)?;
+        a.set_label(&mut skip)?;
         a.ret()?;
         a.set_label(&mut other)?;
         a.mov(dword_ptr(rcx), 0)?;

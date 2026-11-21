@@ -140,28 +140,44 @@ pub fn packed_low_lane(id: IntrinsicId) -> Option<(IntrinsicId, u16)> {
     Some((IntrinsicId(scalar as u32), 4))
 }
 
+/// The low `double` lane of a packed operation that works lane by lane
+/// ([`packed_lane_op`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PackedLow {
+    /// The scalar operation of that number (a [`scalar_fp`] node) on the
+    /// operands' low lanes: `addpd` → `addsd`, `subpd` → `subsd`, `mulpd`
+    /// → `mulsd`.
+    Scalar(IntrinsicId),
+    /// The first operand's (the destination's) low lane: `unpcklpd`.
+    Dest,
+}
+
+/// The low lane of the packed `addpd`/`subpd`/`mulpd` (lane by lane: the
+/// scalar operation of the low lanes, rounded the same) and `unpcklpd` (the
+/// destination's low lane).
+pub fn packed_lane_op(id: IntrinsicId) -> Option<PackedLow> {
+    let code = Code::try_from(usize::try_from(id.0).ok()?).ok()?;
+    let scalar = match code {
+        Code::Addpd_xmm_xmmm128 => Code::Addsd_xmm_xmmm64,
+        Code::Subpd_xmm_xmmm128 => Code::Subsd_xmm_xmmm64,
+        Code::Mulpd_xmm_xmmm128 => Code::Mulsd_xmm_xmmm64,
+        Code::Unpcklpd_xmm_xmmm128 => return Some(PackedLow::Dest),
+        _ => return None,
+    };
+    Some(PackedLow::Scalar(IntrinsicId(scalar as u32)))
+}
+
 /// Whether the low `double` lane of the intrinsic's result is a scalar value
 /// of its operands' low lanes: a scalar operation ([`scalar_fp`]), a packed
-/// convert ([`packed_low_lane`]: MSVC's `(double)i` as `cvtdq2pd`), the
-/// packed `addpd`/`subpd`/`mulpd` (lane by lane) and `unpcklpd` (the low
-/// lane is the destination's). A consumer asking whether a 16-byte `xmm`
-/// value carries a scalar `double` (a return in `xmm0`) takes these; any
-/// other packed operation — an integer shuffle (`punpcklqdq`), `shufpd`
-/// (its immediate may pick the high lane) — computes lanes, not a scalar.
+/// convert ([`packed_low_lane`]: MSVC's `(double)i` as `cvtdq2pd`), or a
+/// packed operation working lane by lane ([`packed_lane_op`]). A consumer
+/// asking whether a 16-byte `xmm` value carries a scalar `double` (a return
+/// in `xmm0`) takes these — a packed one only over an operand that is a
+/// scalar lane, not a whole 16-byte block; any other packed operation — an
+/// integer shuffle (`punpcklqdq`), `shufpd` (its immediate may pick the high
+/// lane) — computes lanes, not a scalar.
 pub fn low_lane_scalar(id: IntrinsicId) -> bool {
-    if scalar_fp(id).is_some() || packed_low_lane(id).is_some() {
-        return true;
-    }
-    let Some(code) = usize::try_from(id.0).ok().and_then(|n| Code::try_from(n).ok()) else {
-        return false;
-    };
-    matches!(
-        code,
-        Code::Addpd_xmm_xmmm128
-            | Code::Subpd_xmm_xmmm128
-            | Code::Mulpd_xmm_xmmm128
-            | Code::Unpcklpd_xmm_xmmm128
-    )
+    scalar_fp(id).is_some() || packed_low_lane(id).is_some() || packed_lane_op(id).is_some()
 }
 
 #[cfg(test)]
@@ -197,6 +213,18 @@ mod tests {
         ] {
             assert!(!low_lane_scalar(id(c)), "{c:?}");
         }
+    }
+
+    #[test]
+    fn a_packed_lane_op_names_its_scalar_or_the_destination() {
+        let id = |c: Code| IntrinsicId(c as u32);
+        let scalar = |c: Code| Some(PackedLow::Scalar(id(c)));
+        assert_eq!(packed_lane_op(id(Code::Addpd_xmm_xmmm128)), scalar(Code::Addsd_xmm_xmmm64));
+        assert_eq!(packed_lane_op(id(Code::Subpd_xmm_xmmm128)), scalar(Code::Subsd_xmm_xmmm64));
+        assert_eq!(packed_lane_op(id(Code::Mulpd_xmm_xmmm128)), scalar(Code::Mulsd_xmm_xmmm64));
+        assert_eq!(packed_lane_op(id(Code::Unpcklpd_xmm_xmmm128)), Some(PackedLow::Dest));
+        assert_eq!(packed_lane_op(id(Code::Shufpd_xmm_xmmm128_imm8)), None);
+        assert_eq!(packed_lane_op(id(Code::Mulsd_xmm_xmmm64)), None);
     }
 
     #[test]

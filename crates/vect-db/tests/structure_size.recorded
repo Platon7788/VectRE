@@ -1,6 +1,14 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (own evidence of a return, 2026-11-21) — the shape of a value at an exit
+#   (2026-11-21): a narrow write over a zeroed register (`xor eax, eax; setne al`) is full width (lua_pushthread,
+#   lua_isstring, lua_isyieldable, __scrt_is_* Int:1 -> Int:4), the width follows a call keeping `eax` and skips a
+#   grounded `void` (x64 Int:8 -> Int:4: str_*, os_*, db_*, read_*, luaD_pcall ...), a lone zero beside a skipped
+#   leaf is a full register; byproduct halves of `mul`/`div` and memory exchanges are no strong integer; a stored-only
+#   `xmm0` is no `double`. The changed return types print: lua-x64-O2 bytes 1485021->1485024, lua-x86-O2 bytes
+#   1449309->1449310. goto and copied unchanged. Oracle 2'' diverged 0.
+#
 # Net change vs the previous record (an own `xmm0` is no return, 2026-11-21) — own evidence of a return
 #   (2026-11-21): with nobody reading the result, an integer computed for the exit (read by nothing in the function)
 #   keeps an `int` `Hypothesis` (x86-O2 luaK_code, codeAsBx, codeextraarg, exp2RK, luaK_codek, entergen,
@@ -494,7 +502,7 @@
 #   a later call clobbers the slot): whole functions that were partial or cut at a chunk boundary are now
 #   complete and printed whole (lua-x64-O2 High partial 563 -> 24 of 830), so more C and more gotos are
 #   counted, not worse C for the same code.
-lua-x64-O2.exe	*	282	8075	1485021	
+lua-x64-O2.exe	*	282	8075	1485024	
 lua-x64-O2.exe	addliteral	8	58	14343	BuilderLimit
 lua-x64-O2.exe	arith	6	0	3391	BuilderLimit
 lua-x64-O2.exe	basicgetobjname	0	159	10936	
@@ -670,7 +678,7 @@ lua-x64-Od.exe	tmove	3	8	6904	BuilderLimit
 lua-x64-Od.exe	trymt	2	0	2036	BuilderLimit
 lua-x64-Od.exe	txtToken	3	0	2389	BuilderLimit
 lua-x64-Od.exe	utf8_decode	1	19	6277	BuilderLimit
-lua-x86-O2.exe	*	217	9979	1449309	
+lua-x86-O2.exe	*	217	9979	1449310	
 lua-x86-O2.exe	addliteral	3	71	24891	BuilderLimit
 lua-x86-O2.exe	adjust_assign	1	80	2049	BuilderLimit
 lua-x86-O2.exe	arith	4	34	2697	BuilderLimit

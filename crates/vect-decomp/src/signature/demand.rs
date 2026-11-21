@@ -52,10 +52,10 @@ pub struct ReturnHints {
     /// function returns nothing. By address, ascending.
     pub unproven: Vec<u64>,
     /// Calls whose callee's `void` is grounded, not inferred: an import
-    /// declared `void`, or any callee whose integer return nobody needs (its
-    /// [`Demand`] `Unused`). Only such a call's clobber at an exit is
-    /// evidence that this function returns nothing; a callee `void` only by
-    /// its own inference is evidence neither way. By address, ascending.
+    /// declared `void` (`free`, `clearerr`). Only such a call's clobber at an
+    /// exit is evidence that this function returns nothing; a callee `void`
+    /// only by its own inference — found functions included, whatever their
+    /// callers' [`Demand`] — is evidence neither way. By address, ascending.
     pub void_grounded: Vec<u64>,
 }
 
