@@ -19,7 +19,7 @@ use crate::import_purge::{import_purge, is_float, stack_size};
 
 /// The signature of an import named `name` in a `bits`-bit image; `None`
 /// when the name is neither a decorated function nor a listed C runtime
-/// function, or leaves a size open.
+/// function, is variadic, or leaves a size open.
 #[must_use]
 pub fn import_signature(name: &str, bits: u32) -> Option<Signature> {
     if !name.starts_with('?') {
@@ -29,6 +29,13 @@ pub fn import_signature(name: &str, bits: u32) -> Option<Signature> {
     let Ok(MsvcSymbol::Function(f)) = answer.structure else { return None };
     let abi = Abi::for_bits(bits);
     let sig = &f.signature;
+    // `...`: the arguments are the call's, not the declaration's — the
+    // declared ones alone would read as the whole list (`f(...)` as
+    // `f(void)`, taking no `xmm0`), as the C runtime's variadic functions
+    // are not listed either.
+    if sig.variadic {
+        return None;
+    }
     let this = f
         .class
         .member
@@ -158,6 +165,15 @@ mod tests {
     use super::import_signature;
     use vect_decomp::abi::{RCX, RDX};
     use vect_decomp::{Convention, ParamLoc, ValueKind};
+
+    /// `int f(int, ...)` declares only its fixed arguments: no signature,
+    /// not one that reads as `int f(int)`.
+    #[test]
+    fn a_variadic_declaration_gives_no_signature() {
+        assert!(import_signature("?f@@YAHH@Z", 64).is_some());
+        assert!(import_signature("?f@@YAHHZZ", 64).is_none());
+        assert!(import_signature("?f@@YAHZZ", 64).is_none());
+    }
 
     #[test]
     fn a_thiscall_operator_takes_this_in_ecx_and_its_reference_on_the_stack() {

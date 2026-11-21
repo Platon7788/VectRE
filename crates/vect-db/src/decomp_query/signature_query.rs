@@ -2,7 +2,7 @@
 
 use vect_decomp::frame::Frame;
 use vect_decomp::signature::{
-    CallerSite, ReturnHints, Signature, SiteHints, ValueKind, caller_sites_kept,
+    CallerSite, ReturnHints, Signature, SiteHints, ValueKind, caller_sites_kept, exit_call_leaves,
     infer_signature_with, kept_candidates, xmm_pass_candidates,
 };
 use vect_decomp::{Budget, Diagnostic, DiagnosticKind, Partial, Profile};
@@ -253,11 +253,13 @@ pub(crate) fn signature_compute<'db>(
     } else {
         Default::default()
     };
+    let void_grounded = void_grounded(db, img, ssa, &abi, &keeps);
     let hints = ReturnHints {
         demand: *super::demand_query::ret_demand(db, img, f),
         float_demand,
         kept: keeps.kept,
         unproven: keeps.unproven,
+        void_grounded,
     };
     let p = infer_signature_with(
         ssa,
@@ -387,6 +389,39 @@ fn kept_calls(
     super::calls_keeping(db, img, caller, &asked, abi.ret_int)
 }
 
+/// Calls whose `eax`/`rax` result reaches an exit of the function and whose
+/// callee's `void` is grounded (`ReturnHints::void_grounded`): an import
+/// declared `void` (`free`, `clearerr`). Asked only of the calls at the exits
+/// ([`exit_call_leaves`]).
+///
+/// A found callee is never grounded here, and asking would be wasted: its
+/// result reaching this function's exit makes this function a caller that
+/// hands it on (`CallerSite::ret_lo` `Forwarded`), so the callee's own
+/// demand (`ret_demand`) is at most this function's — `Unused` only where
+/// this function's is `Unused` too, and then nothing asks for a `void`
+/// leaf (`exit_paths::infer_return`).
+fn void_grounded(
+    db: &dyn Db,
+    img: ImageInput,
+    ssa: &SsaFunc,
+    abi: &vect_decomp::Abi,
+    keeps: &super::keeps::KeptCalls,
+) -> Vec<u64> {
+    let leaves = exit_call_leaves(ssa, abi, &keeps.kept, &keeps.unproven);
+    if leaves.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<u64> = slot_calls_of(ssa)
+        .into_iter()
+        .filter(|(at, _)| leaves.binary_search(at).is_ok())
+        .filter(|&(_, slot)| import_slot_signature(db, img, slot).is_some_and(|s| s.ret.is_none()))
+        .map(|(at, _)| at)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Точки вызова `caller` на функцию `entry` — в порядке блоков его SSA.
 pub(super) fn sites_for(
     sites: &[(u64, CallerSite)],
@@ -460,7 +495,10 @@ fn call_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -
     // can prove, is forwarded (`CallerSite::ret_lo`).
     let keeps = kept_calls(db, img, f.entry(db), ssa, &abi, &calls);
     // x64: an import declared without a float first argument (`tmpfile`,
-    // `clock`) takes no `xmm0` left for it (`CallerSite::ret_xmm`).
+    // `clock`) takes no `xmm0` left for it (`CallerSite::ret_xmm`). A
+    // declaration's empty list is `(void)`: a variadic one gives no
+    // signature (`import_signature`), and an import without one is not
+    // asked here.
     // Declarations are no signatures of the fixed point: no cycle.
     // So is a found callee that provably never reads `xmm0` at its entry
     // (its full summary: L1 local summaries composed, no signature) —

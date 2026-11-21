@@ -189,6 +189,7 @@ mod dead_inputs;
 mod demand;
 mod entry_uses;
 mod exit_paths;
+mod exit_values;
 mod float_site;
 mod out_params;
 mod reads;
@@ -207,7 +208,8 @@ pub use out_params::OutParam;
 use reads::low_bytes_read;
 pub(crate) use reads::value_read;
 pub use sites::{
-    SiteHints, caller_site, caller_sites, caller_sites_kept, kept_candidates, reaching_versions,
+    SiteHints, caller_site, caller_sites, caller_sites_kept, exit_call_leaves, kept_candidates,
+    reaching_versions,
 };
 use sites::{call_ops, entry_values, reaching};
 pub(crate) use sites::{caller_site_in, passed_on, reaches_exit, reaching_in};

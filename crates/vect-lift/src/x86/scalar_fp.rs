@@ -140,6 +140,30 @@ pub fn packed_low_lane(id: IntrinsicId) -> Option<(IntrinsicId, u16)> {
     Some((IntrinsicId(scalar as u32), 4))
 }
 
+/// Whether the low `double` lane of the intrinsic's result is a scalar value
+/// of its operands' low lanes: a scalar operation ([`scalar_fp`]), a packed
+/// convert ([`packed_low_lane`]: MSVC's `(double)i` as `cvtdq2pd`), the
+/// packed `addpd`/`subpd`/`mulpd` (lane by lane) and `unpcklpd` (the low
+/// lane is the destination's). A consumer asking whether a 16-byte `xmm`
+/// value carries a scalar `double` (a return in `xmm0`) takes these; any
+/// other packed operation — an integer shuffle (`punpcklqdq`), `shufpd`
+/// (its immediate may pick the high lane) — computes lanes, not a scalar.
+pub fn low_lane_scalar(id: IntrinsicId) -> bool {
+    if scalar_fp(id).is_some() || packed_low_lane(id).is_some() {
+        return true;
+    }
+    let Some(code) = usize::try_from(id.0).ok().and_then(|n| Code::try_from(n).ok()) else {
+        return false;
+    };
+    matches!(
+        code,
+        Code::Addpd_xmm_xmmm128
+            | Code::Subpd_xmm_xmmm128
+            | Code::Mulpd_xmm_xmmm128
+            | Code::Unpcklpd_xmm_xmmm128
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +176,27 @@ mod tests {
         let (s, w) = packed_low_lane(id(Code::Cvtps2pd_xmm_xmmm64)).unwrap();
         assert_eq!((scalar_fp(s), w), (Some(FpOp::Widen), 4));
         assert_eq!(packed_low_lane(id(Code::Cvtdq2ps_xmm_xmmm128)), None);
+    }
+
+    #[test]
+    fn a_low_lane_scalar_is_a_double_lane_not_an_integer_shuffle() {
+        let id = |c: Code| IntrinsicId(c as u32);
+        for c in [
+            Code::Mulsd_xmm_xmmm64,
+            Code::Cvtdq2pd_xmm_xmmm64,
+            Code::Cvtps2pd_xmm_xmmm64,
+            Code::Addpd_xmm_xmmm128,
+            Code::Unpcklpd_xmm_xmmm128,
+        ] {
+            assert!(low_lane_scalar(id(c)), "{c:?}");
+        }
+        for c in [
+            Code::Punpcklqdq_xmm_xmmm128,
+            Code::Shufpd_xmm_xmmm128_imm8,
+            Code::Pshufd_xmm_xmmm128_imm8,
+        ] {
+            assert!(!low_lane_scalar(id(c)), "{c:?}");
+        }
     }
 
     #[test]

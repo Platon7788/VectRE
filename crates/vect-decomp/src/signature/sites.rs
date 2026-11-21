@@ -699,6 +699,28 @@ pub fn kept_candidates(ssa: &SsaFunc, abi: &Abi) -> Vec<u64> {
     out
 }
 
+/// The calls whose `eax`/`rax` result is a leaf at one of the function's
+/// `Return`s (behind φs, and behind the calls `kept` and `unproven` that
+/// pass the value before them, [`ReturnHints::kept`]) — the only calls
+/// whose callee's `void` can say anything about this function's return
+/// ([`ReturnHints::void_grounded`]). By address, ascending.
+pub fn exit_call_leaves(ssa: &SsaFunc, abi: &Abi, kept: &[u64], unproven: &[u64]) -> Vec<u64> {
+    let mut ctx = SiteCtx::new(ssa);
+    ctx.kept_ret = kept.to_vec();
+    ctx.unproven_ret = unproven.to_vec();
+    let mut out: Vec<u64> = exit_lo(&ctx, ssa, abi.ret_int)
+        .versions
+        .iter()
+        .filter_map(|&v| match ssa.values[v.index()].origin {
+            Origin::Call { at } => Some(at),
+            _ => None,
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Whether `v` (an `eax` version) reaches one of the function's `Return`s,
 /// directly or through φs.
 pub(crate) fn reaches_exit(ctx: &SiteCtx, ssa: &SsaFunc, lo: Varnode, v: ValueId) -> bool {

@@ -154,8 +154,12 @@ fn an_unknown_callee_passed_on_is_bound_by_high() {
 
 #[test]
 fn nobody_needing_the_result_makes_the_function_void() {
+    // A load the function also stores: a leftover, not a result. (One
+    // that nothing reads stays an integer `Hypothesis`:
+    // `signature_return_evidence_test`.)
     let ssa = build(32, |a| {
         a.mov(eax, dword_ptr(ecx))?;
+        a.mov(dword_ptr(edx), eax)?;
         a.ret()
     });
     let unused = ReturnHints { demand: Demand::Unused, ..Default::default() };

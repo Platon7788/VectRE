@@ -1,5 +1,9 @@
 //! Выходы функции, тип возврата, сохранённые регистры и noreturn — для вывода сигнатуры.
 
+use super::exit_values::{
+    FloatLeaf, as_value, block_value, high_half_value, loaded, payload_unshared, use_counts,
+    width_of,
+};
 use super::*;
 
 // ── Выходы, возврат, сохранённые регистры, noreturn ──────────────────────
@@ -60,11 +64,11 @@ pub(super) fn infer_return(
     // операцией (адрес, операнд, сравнение), — остаток вычисления, который
     // просто дожил до `ret` (`mov edx, [ecx+8]; mov [eax], edx; ret`).
     // x64: the same question of an own `xmm0` value (`own_float` below).
-    let read = if abi.ret_hi.is_some() || abi.bits == 64 {
-        low_bytes_read(ssa, abi.ptr)
-    } else {
-        Vec::new()
-    };
+    // The same question decides whether an own integer is strong evidence
+    // (`own_int` below).
+    let read = low_bytes_read(ssa, abi.ptr);
+    let is_read = |v: ValueId| read.get(v.index()).copied().unwrap_or(false);
+    let uses = use_counts(ssa);
     let phi_args = super::neighbours::phi_args(ssa);
     // Every leaf behind the phis must be a high half: compiled code sets EDX
     // on every path of a wide return, so a path where it is the entry value
@@ -88,7 +92,7 @@ pub(super) fn infer_return(
                 }
                 Origin::Op => {
                     def.location == Location::Slot(hi)
-                        && !read.get(v.index()).copied().unwrap_or(false)
+                        && !is_read(v)
                         && high_half_value(ssa, defs, v, abi.ptr)
                 }
             };
@@ -101,7 +105,8 @@ pub(super) fn infer_return(
     // An `eax`/`rax` leaf at an exit is the function's own integer when an
     // operation computed it, or a call whose callee returns an integer or
     // is not known; a call to a callee without an integer return leaves
-    // only its clobber there (`void_leaf`), which is no result.
+    // only its clobber there, which is no result (and, where that callee's
+    // `void` is grounded, evidence of none: `void_leaf`).
     // A callee nothing is known about (`Confidence::Unknown`: the
     // `Signature::bottom` of a callee in an excluded region or with a
     // refused SSA or frame, and every Salsa cycle head on its first
@@ -116,9 +121,24 @@ pub(super) fn infer_return(
             .map(|&(_, sig)| sig.ret)
     };
     let call_at = if hints.kept.is_empty() { Default::default() } else { call_ops(ssa) };
+    // A callee's `void` is evidence only where it is grounded
+    // ([`ReturnHints::void_grounded`]: an import declared `void`, `free`
+    // last). A callee `void` only by its own inference is neither evidence
+    // of `void` nor an integer: an inference is no ground to erase another
+    // function's result.
+    let grounded = |at: u64| hints.void_grounded.binary_search(&at).is_ok();
     let mut void_leaf = false;
-    let mut own_int = |v: ValueId| -> bool {
-        let (mut counts, mut stack, mut seen) = (false, vec![v], ImageHashSet::default());
+    // Over the leaves behind `v`: whether one counts as an own integer,
+    // whether one is a strong own integer — an operation's value (a constant
+    // included) computed for the exit: no operation of this function reads
+    // it ([`payload_unshared`]) — and whether every leaf is an integer, a
+    // strong one or an integer callee's result handed on unread (`return
+    // g(..)`). A value the function reads (an address, a stored operand, a
+    // tested call result) was computed for that read and merely survives to
+    // `ret`.
+    let mut own_int = |v: ValueId| -> (bool, bool, bool) {
+        let (mut counts, mut strong, mut all_int) = (false, false, true);
+        let (mut stack, mut seen) = (vec![v], ImageHashSet::default());
         while let Some(x) = stack.pop() {
             if !seen.insert(x) {
                 continue;
@@ -126,9 +146,17 @@ pub(super) fn infer_return(
             match ssa.values[x.index()].origin {
                 Origin::Phi => stack
                     .extend(phi_args.get(&x).into_iter().flat_map(|a| a.iter().map(|&(_, y)| y))),
-                Origin::Op => counts = true,
+                Origin::Op => {
+                    counts = true;
+                    let s = !is_read(x) && payload_unshared(ssa, defs, x, &uses);
+                    strong |= s;
+                    all_int &= s;
+                }
                 Origin::Call { at } => match callee_ret(at) {
-                    Some(Some(r)) if r.kind == ValueKind::Int => counts = true,
+                    Some(Some(r)) if r.kind == ValueKind::Int => {
+                        counts = true;
+                        all_int &= !is_read(x);
+                    }
                     // A callee keeping `eax` (the /GS cookie check after
                     // `mov eax, 1`): the leaf is the value before the call.
                     _ if hints.kept.binary_search(&at).is_ok() => {
@@ -140,14 +168,54 @@ pub(super) fn infer_return(
                     // it: the value at the exit may be the one before the
                     // call, so the callee's `void` is no evidence — the leaf
                     // counts as a callee not known.
-                    _ if hints.unproven.binary_search(&at).is_ok() => counts = true,
-                    Some(_) => void_leaf = true,
-                    None => counts = true,
+                    _ if hints.unproven.binary_search(&at).is_ok() => {
+                        counts = true;
+                        all_int = false;
+                    }
+                    _ if grounded(at) => {
+                        void_leaf = true;
+                        all_int = false;
+                    }
+                    Some(_) => all_int = false,
+                    None => {
+                        counts = true;
+                        all_int = false;
+                    }
                 },
                 Origin::Entry => {}
             }
         }
-        counts
+        (counts, strong, all_int)
+    };
+    // The width of an integer at an exit: over the leaves behind φs (`-Od`
+    // merges `return g(..)` and a reload of a local into one `Return`), an
+    // integer callee's result as wide as the callee returns it.
+    let int_width = |v: ValueId| -> u16 {
+        let (mut stack, mut seen, mut width) = (vec![v], ImageHashSet::default(), None);
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            let w = match ssa.values[x.index()].origin {
+                Origin::Phi => {
+                    stack.extend(
+                        phi_args.get(&x).into_iter().flat_map(|a| a.iter().map(|&(_, y)| y)),
+                    );
+                    continue;
+                }
+                Origin::Entry => continue,
+                // A `void` or float callee's clobber is no integer of any
+                // width; a callee not known, a full register.
+                Origin::Call { at } => match callee_ret(at) {
+                    Some(Some(r)) if r.kind == ValueKind::Int => r.size.min(abi.ptr),
+                    Some(_) => continue,
+                    None => abi.ptr,
+                },
+                Origin::Op => width_of(ssa, defs, x, abi.ptr),
+            };
+            width = Some(width.map_or(w, |m: u16| m.max(w)));
+        }
+        width.unwrap_or(abi.ptr)
     };
     // x64 `xmm0` leaf: an operation's value, or a call whose callee returns
     // a float (or is not known, when a caller needs a float). A sixteen-byte block value — loaded whole
@@ -155,8 +223,9 @@ pub(super) fn infer_return(
     // whole (`xorps xmm0, xmm0; movups [rcx], xmm0` zeroing a struct) — is
     // scratch, not a scalar result: a `double` moves by `movsd` (an 8-byte
     // lane).
-    let own_float = |v: ValueId| -> bool {
+    let own_float = |v: ValueId| -> FloatLeaf {
         let (mut stack, mut seen) = (vec![v], ImageHashSet::default());
+        let mut found = FloatLeaf::None;
         while let Some(x) = stack.pop() {
             if !seen.insert(x) {
                 continue;
@@ -166,17 +235,24 @@ pub(super) fn infer_return(
                     .extend(phi_args.get(&x).into_iter().flat_map(|a| a.iter().map(|&(_, y)| y))),
                 Origin::Op if block_value(ssa, defs, x) => {}
                 // As an own `edx`: a value the function itself reads by an
-                // operation (directly or through a φ that is read) was
-                // computed for that read and merely survives to `ret` — the
-                // key `double` of `luaH_newkey` (`movsd xmm0, [key];
-                // ucomisd xmm0, xmm0`, the NaN check), the `TValue` lanes
-                // `reinsert` compares. A result is computed for the exit:
-                // `-Od` reloads it from its local (`movsd xmm0, [rsp+..]`)
-                // and nothing reads the reload. Counted, the leftover made
-                // `luaH_newkey` a `double`, and every caller forwarding its
-                // `xmm0` up to the exported API (`lua_seti`, `auxsort`) one.
-                Origin::Op if read.get(x.index()).copied().unwrap_or(false) => {}
-                Origin::Op => return true,
+                // operation (directly or through a φ that is read) may have
+                // been computed for that read and merely survive to `ret`.
+                // Loaded, it is a value moved through `xmm0` — the key
+                // `double` of `luaH_newkey` (`movsd xmm0, [key]; ucomisd
+                // xmm0, xmm0`, the NaN check), `-Od` `lua_pushnumber`'s
+                // reload of its argument for the store — and no evidence.
+                // Computed, it is weak evidence ([`FloatLeaf::Read`]): a
+                // result is read too (`x = a * b; g_total = x; return x;`),
+                // so the exits decide.
+                // Read either as the register or as the value under it
+                // (`mulsd` writes the low lane into the slot by a `Piece`,
+                // and a `movsd [m], xmm0` stores the product itself).
+                Origin::Op if is_read(x) || !payload_unshared(ssa, defs, x, &uses) => {
+                    if !loaded(ssa, defs, x) {
+                        found = FloatLeaf::Read;
+                    }
+                }
+                Origin::Op => return FloatLeaf::Own,
                 // Unlike `rax`, a callee nothing is known about is skipped
                 // here, not counted: no rule makes a `void` callee's `xmm0`
                 // erase a float, so the bottom cannot force a wrong `void`,
@@ -186,7 +262,7 @@ pub(super) fn infer_return(
                 Origin::Call { at } => {
                     match callees.iter().find(|&&(a, _)| a == at).map(|&(_, sig)| sig.ret) {
                         Some(Some(r)) if r.kind != ValueKind::Float => {}
-                        Some(Some(_)) => return true,
+                        Some(Some(_)) => return FloatLeaf::Own,
                         // A callee not known (an indirect call): its `xmm0`
                         // passed through is no own evidence — as `ST0` on x86
                         // ([`super::x87::moved_only`]) — unless some caller is
@@ -195,7 +271,7 @@ pub(super) fn infer_return(
                         // the exported API).
                         None => {
                             if hints.float_demand == Demand::Read {
-                                return true;
+                                return FloatLeaf::Own;
                             }
                         }
                         Some(None) => {}
@@ -204,13 +280,34 @@ pub(super) fn infer_return(
                 Origin::Entry => {}
             }
         }
-        false
+        found
     };
     // Own evidence for EDX:EAX holds only when it holds at every exit.
     let mut wide_everywhere = abi.ret_hi.is_some();
     let mut int: Option<u16> = None;
     let mut float: Option<u16> = None;
     let mut never = 0usize;
+    // Every leaf at the exits is an integer (`own_int`: a strong own one or
+    // an integer callee's result handed on); some leaf is a strong one.
+    let (mut int_everywhere, mut strong_somewhere) = (true, false);
+    // A function with `Return`s takes its exits from them alone, but a tail
+    // beside them into a `void` target is an exit returning nothing too
+    // (`luaK_exp2val`: `jmp luaK_dischargevars` beside the body of
+    // `luaK_exp2anyreg` its `jne` merged in, which returns an integer).
+    if !exits.assumed && !points.is_empty() {
+        int_everywhere &= !exits.balanced_tails.iter().any(|&at| {
+            callees.iter().any(|&(a, sig)| {
+                a == at
+                    && sig.confidence != Confidence::Unknown
+                    && !sig.noreturn
+                    && sig.ret.is_none()
+            })
+        });
+    }
+    // x64: the width of the `xmm0` values this function also reads
+    // ([`FloatLeaf::Read`]), and whether some exit that is not a tail has no
+    // own `xmm0` evidence at all.
+    let (mut float_read, mut float_bare): (Option<u16>, bool) = (None, false);
     for &(block, index) in points {
         // Хвостовой переход в функцию с известной сигнатурой: результат
         // выхода — её результат (`return g(..)`), а не то, что лежит в
@@ -227,26 +324,39 @@ pub(super) fn infer_return(
                         wide_everywhere &= r.size > abi.ptr;
                     }
                     Some(r) => float = Some(float.map_or(r.size, |w| w.max(r.size))),
-                    None => wide_everywhere = false,
+                    // A `void` target: this exit returns nothing either.
+                    None => {
+                        wide_everywhere = false;
+                        int_everywhere = false;
+                    }
                 }
                 continue;
             }
             None => {}
         }
+        let tail = ssa.blocks[block].ops[index].code != OpCode::Return;
         // Целое: версия `rax`/`eax`, доходящая до выхода.
         for v in reaching(ssa, calls, entries, block, index, abi.ret_int) {
-            if is_entry_of(ssa, v, abi.ret_int) || !own_int(v) {
+            if is_entry_of(ssa, v, abi.ret_int) {
                 continue;
             }
-            let width = width_of(ssa, defs, v, abi.ptr);
+            let (counts, strong, all_int) = own_int(v);
+            int_everywhere &= all_int;
+            if !counts {
+                continue;
+            }
+            strong_somewhere |= strong;
+            let width = int_width(v);
             if let Some(hi) = abi.ret_hi {
                 let his = reaching(ssa, calls, entries, block, index, hi);
                 wide_everywhere &= !his.is_empty() && his.iter().all(|&h| wrote_hi(h, hi));
             }
             int = Some(int.map_or(width, |w| w.max(width)));
         }
+
         // Вещественное: `xmm0`, если он есть у этой разрядности.
         let Some(ret_float) = abi.ret_float else { continue };
+        let mut float_here = false;
         for v in reaching(ssa, calls, entries, block, index, ret_float) {
             if is_entry_of(ssa, v, ret_float) {
                 continue;
@@ -260,12 +370,31 @@ pub(super) fn infer_return(
             // float leaves only its clobber there (`lua_setfield` came out
             // `double` from a `void` callee's `xmm0` once its `rax` was
             // known to be a clobber too).
-            if abi.bits == 64 && !own_float(v) {
-                continue;
-            }
             let width = width_of(ssa, defs, v, 8);
+            if abi.bits == 64 {
+                match own_float(v) {
+                    FloatLeaf::None => continue,
+                    FloatLeaf::Read => {
+                        float_here = true;
+                        float_read = Some(float_read.map_or(width, |w| w.max(width)));
+                        continue;
+                    }
+                    FloatLeaf::Own => {}
+                }
+            }
+            float_here = true;
             float = Some(float.map_or(width, |w| w.max(width)));
         }
+        float_bare |= !tail && !float_here;
+    }
+    // x64: a computed `xmm0` value the function also reads is a result where
+    // every exit has own `xmm0` evidence; where some exit has none (it leaves
+    // `xmm0` as it came or as a callee left it), the read value is a
+    // leftover of its own path. Counted there, one such leftover makes the
+    // function a `double`, and every caller forwarding its `xmm0` up to the
+    // exported API one (`luaH_newkey` → `lua_seti`, `auxsort`).
+    if !float_bare && let Some(w) = float_read {
+        float = Some(float.map_or(w, |f| f.max(w)));
     }
 
     // Every exit is a tail into a function that never returns: this one
@@ -314,15 +443,30 @@ pub(super) fn infer_return(
     } else {
         None
     };
-    // Without a reading caller: nobody needs an integer (`Unused`), or
-    // nobody is known to and some exit carries a void callee's clobber. An
-    // integer function cannot return a clobber on any path, so own
-    // operations at the other exits are scratch (`lua_createtable`: the
-    // `luaC_step` path beside a load left in `rax`); were the callee's
-    // `void` wrong, the integer would be a read of a clobber in C either way.
-    if from_callers.is_none()
-        && (demand == Demand::Unused || (demand == Demand::Unknown && void_leaf))
-    {
+    // Without a reading caller, own evidence decides, and only strong own
+    // evidence stands against the callers' graph:
+    // - nobody needs the integer (`Unused`): it is erased unless some leaf
+    //   at the exits is a strong own integer — a value computed for the
+    //   exit, read by nothing in the function (`return fs->pc - 1` of
+    //   `luaK_code`, inlined into every reader but one that drops it;
+    //   `return old` of `lua_atpanic`) — and every leaf an integer, a strong
+    //   one or an integer callee's result handed on unread (`luaK_codek`:
+    //   `return luaK_codeABx(..)` beside `p` kept across `codeextraarg`), no
+    //   tail into a `void` target among the exits. Kept, it stays a
+    //   `Hypothesis`: in this image nobody reads it, the source declared it.
+    //   A leftover the function reads (`lua_createtable`'s load beside
+    //   `luaC_step`) is erased.
+    // - nobody is known to (`Unknown`) and some exit carries a grounded
+    //   `void` callee's clobber: an integer function cannot return a
+    //   clobber on any path, so own operations the function also reads are
+    //   scratch at the other exits. A strong own integer at some exit
+    //   outweighs it.
+    let erase = match demand {
+        Demand::Unused => !(strong_somewhere && int_everywhere),
+        Demand::Unknown => void_leaf && !strong_somewhere,
+        Demand::Read => false,
+    };
+    if from_callers.is_none() && erase {
         int = None;
     }
     // x64 `xmm0` without a reading caller while nobody needs a float
@@ -365,137 +509,10 @@ pub(super) fn infer_return(
     }
 }
 
-/// Своя запись `edx` — старшая половина по форме: старшее слово значения
-/// шире слова (`mul`/`imul`/`cdq` — `SubPiece(x, ≥ptr)`) или константа
-/// (`xor edx, edx`, `mov edx, -1`). x86 пишет `edx` в восьмибайтный слот
-/// `Piece(SubPiece(старый, 4), новое)` — смотрим на новое слово. Прочее
-/// (`sub edx, 2` индекса `switch`, адрес, загрузка) без вызывающего,
-/// читающего `edx`, — остаток вычисления: `lua_topointer` выходил
-/// `uint64_t` с индексом таблицы переходов в старшей половине.
-fn high_half_value(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId, ptr: u16) -> bool {
-    let Some(op) = def_op(ssa, defs, v) else { return false };
-    let word = match op.code {
-        OpCode::Piece if op.inputs.len() == 2 => &op.inputs[1],
-        OpCode::Copy | OpCode::IntZExt if op.inputs.len() == 1 => &op.inputs[0],
-        _ => return false,
-    };
-    let src = match word {
-        Operand::Const { .. } => return true,
-        Operand::Value(w) => *w,
-    };
-    let Some(src_op) = def_op(ssa, defs, src) else { return false };
-    match src_op.code {
-        OpCode::SubPiece => {
-            let wide = operand_width(ssa, src_op.inputs.first()).is_some_and(|w| w > ptr);
-            let upper = matches!(src_op.inputs.get(1), Some(Operand::Const { value, .. }) if *value >= u64::from(ptr));
-            wide && upper
-        }
-        OpCode::Copy => matches!(src_op.inputs.first(), Some(Operand::Const { .. })),
-        _ => false,
-    }
-}
-
-/// A sixteen-byte block value in an `xmm` register: loaded whole from
-/// memory, possibly through copies (`movups`/`movaps`/`movdqu xmm0, [m]`),
-/// computed by a packed operation, or stored whole (`movups [m], xmm0`).
-fn block_value(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId) -> bool {
-    let size = ssa.values[v.index()].size;
-    if size <= 8 {
-        return false;
-    }
-    let stored_whole = ssa.blocks.iter().flat_map(|b| &b.ops).any(|op| {
-        op.code == OpCode::Store && matches!(op.inputs.get(1), Some(Operand::Value(x)) if *x == v)
-    });
-    if stored_whole {
-        return true;
-    }
-    let mut cur = v;
-    for _ in 0..8 {
-        let Some(op) = def_op(ssa, defs, cur) else { return false };
-        match op.code {
-            OpCode::Load => return true,
-            // A packed SSE operation's lanes (`movq xmm0, rax; punpcklqdq
-            // xmm0, xmm0` broadcasting a pointer pair in
-            // `luaT_adjustvarargs`): no scalar result. A scalar one
-            // (`mulsd`, `cvtsi2sd`) computes the low lane.
-            OpCode::Intrinsic(id) => {
-                return vect_lift::x86::scalar_fp::scalar_fp(id).is_none();
-            }
-            OpCode::Copy | OpCode::SubPiece => {
-                let whole = op.code == OpCode::Copy
-                    || matches!(op.inputs.get(1), Some(Operand::Const { value: 0, .. }));
-                match op.inputs.first().and_then(as_value) {
-                    Some(next) if whole && ssa.values[next.index()].size == size => cur = next,
-                    _ => return false,
-                }
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
 /// Входное ли это значение того же слота — то есть «регистр не тронут».
 pub(super) fn is_entry_of(ssa: &SsaFunc, v: ValueId, slot: Varnode) -> bool {
     let def = ssa.values[v.index()];
     def.origin == Origin::Entry && def.location == Location::Slot(slot)
-}
-
-/// Ширина значения, попавшего в слот возврата: лифтер пишет узкий регистр
-/// либо расширением (`IntZExt` на x64), либо сборкой слота из половин
-/// (`Piece` — на x86 и для `al`/`ax`). Всё остальное — `default`.
-fn width_of(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId, default: u16) -> u16 {
-    let Some(op) = def_op(ssa, defs, v) else { return default };
-    match op.code {
-        OpCode::IntZExt => match operand_width(ssa, op.inputs.first()) {
-            Some(w) if w < default => w,
-            _ => default,
-        },
-        OpCode::Piece => {
-            // Старая половина слота приходит `SubPiece` прежней версии —
-            // ширину даёт другая, новая.
-            let old_first = op.inputs.first().and_then(as_value).is_some_and(|x| {
-                is_sub_piece_of_slot(ssa, defs, x, ssa.values[v.index()].location)
-            });
-            let new = if old_first { op.inputs.get(1) } else { op.inputs.first() };
-            match operand_width(ssa, new) {
-                Some(w) if w < default => w,
-                _ => default,
-            }
-        }
-        _ => default,
-    }
-}
-
-/// Кусок прежней версии того же слота: так лифтер сохраняет нетронутую
-/// половину при записи узкого регистра.
-fn is_sub_piece_of_slot(
-    ssa: &SsaFunc,
-    defs: &[Option<(usize, usize)>],
-    v: ValueId,
-    slot: Location,
-) -> bool {
-    let Some(op) = def_op(ssa, defs, v) else { return false };
-    op.code == OpCode::SubPiece
-        && op
-            .inputs
-            .first()
-            .and_then(as_value)
-            .is_some_and(|x| ssa.values[x.index()].location == slot)
-}
-
-fn as_value(operand: &Operand) -> Option<ValueId> {
-    match *operand {
-        Operand::Value(v) => Some(v),
-        Operand::Const { .. } => None,
-    }
-}
-
-fn operand_width(ssa: &SsaFunc, operand: Option<&Operand>) -> Option<u16> {
-    match operand? {
-        Operand::Value(v) => Some(ssa.values[v.index()].size),
-        Operand::Const { size, .. } => Some(*size),
-    }
 }
 
 /// Неволатильные регистры, доходящие до каждого `Return` входным значением
@@ -570,19 +587,17 @@ enum TailRet {
 
 /// Выход `(block, index)` — хвостовой переход с SP входа (`balanced` —
 /// адреса таких, по возрастанию) в функцию с известной сигнатурой: её
-/// возврат, какой бы уверенности он ни был. `return g(..)` возвращает ровно
-/// то, что `g`; `eax` у перехода — значение до `g`, которое `g` затрёт или
-/// (`void`) оставит мусором, — не свидетельство ни о чём, так что зеркало
-/// `g` не хуже никакого другого ответа, а уверенность этой функции решают
-/// её вызывающие ([`Demand`]: переходящий на вход `g` отдаёт её результат
-/// дальше, и спрос на него — спрос на `g`). Прежде только подтверждённая
-/// сигнатура цели: `lua_getfield` → `auxgetstr` (`Int:4` по своим
-/// операциям) выходил `Int:8` по остатку в `rax`, `arith_add` → `arith`
-/// — `void`; неверный `void` `f_call` → `luaD_callnoyield` чинится у
-/// источника (`luaD_callnoyield` больше не «читают» отдающие дальше).
-/// Со смещённым SP цель возвращается не в вызывающего этой функции так, как
-/// вернулась бы эта. `None` — не такой выход или сигнатура цели —
-/// незнание (`Confidence::Unknown`): решает вывод по `eax` у перехода.
+/// возврат. `return g(..)` возвращает ровно то, что `g`; `eax` у перехода —
+/// значение до `g`, которое `g` затрёт или (`void`) оставит мусором, — не
+/// свидетельство ни о чём. The target's result is mirrored whatever its
+/// confidence (`lua_getfield` → `auxgetstr` `Int:4`, `arith_add` → `arith`
+/// `Int:4` instead of `Int:8` from the leftover in `rax`): mirroring only a
+/// guessed `void` and falling back to `eax` at the jump otherwise lost more
+/// right results on lua (`arith_*`, `iter_aux*`) than it fixed (`f_call` →
+/// `luaD_callnoyield`, whose wrong `Int` is `ccall`'s). Со смещённым SP цель
+/// возвращается не в вызывающего этой функции так, как вернулась бы эта.
+/// `None` — не такой выход или сигнатура цели — незнание
+/// (`Confidence::Unknown`): решает вывод по `eax` у перехода.
 fn tail_callee_ret(
     ssa: &SsaFunc,
     callees: &[(u64, &Signature)],
@@ -600,7 +615,10 @@ fn tail_callee_ret(
     if sig.noreturn {
         return Some(TailRet::Never);
     }
-    (sig.confidence != Confidence::Unknown).then_some(TailRet::Returns(sig.ret))
+    if sig.confidence == Confidence::Unknown {
+        return None;
+    }
+    Some(TailRet::Returns(sig.ret))
 }
 
 /// Не возвращает ли функция управление — по форме её выходов.

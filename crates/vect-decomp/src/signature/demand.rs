@@ -51,6 +51,12 @@ pub struct ReturnHints {
     /// value before it, so its callee's `void` is no evidence that the
     /// function returns nothing. By address, ascending.
     pub unproven: Vec<u64>,
+    /// Calls whose callee's `void` is grounded, not inferred: an import
+    /// declared `void`, or any callee whose integer return nobody needs (its
+    /// [`Demand`] `Unused`). Only such a call's clobber at an exit is
+    /// evidence that this function returns nothing; a callee `void` only by
+    /// its own inference is evidence neither way. By address, ascending.
+    pub void_grounded: Vec<u64>,
 }
 
 impl Demand {

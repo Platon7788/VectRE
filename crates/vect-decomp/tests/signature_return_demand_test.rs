@@ -129,21 +129,47 @@ fn returned_beside_an_own_integer_is_forwarded_not_read() {
 }
 
 #[test]
-fn a_void_callee_clobber_beside_an_own_integer_makes_an_unknown_demand_void() {
-    // An integer function cannot return a clobber on one path: the own `5`
-    // is scratch (`lua_createtable` beside `luaC_step`).
+fn a_grounded_void_callee_clobber_beside_a_leftover_makes_an_unknown_demand_void() {
+    // An integer function cannot return a clobber on one path: the load the
+    // function also stores is scratch — where the callee's `void` is
+    // grounded (`ReturnHints::void_grounded`).
     for (bits, g) in [(32, G32), (64, G)] {
-        let ssa = either(bits, g);
+        let ssa = build(bits, |a| {
+            let (mut other, mut exit) = (a.create_label(), a.create_label());
+            a.test(ecx, ecx)?;
+            a.je(other)?;
+            a.call(g)?;
+            a.jmp(exit)?;
+            a.set_label(&mut other)?;
+            if bits == 32 {
+                a.mov(eax, dword_ptr(edx))?;
+                a.mov(dword_ptr(ecx), eax)?;
+            } else {
+                a.mov(eax, dword_ptr(rdx))?;
+                a.mov(dword_ptr(rcx), eax)?;
+            }
+            a.set_label(&mut exit)?;
+            a.ret()
+        });
         let at = calls(&ssa)[0];
-        // A confirmed `void` callee: its clobber is no result.
         let void = sig(bits, None);
-        assert_eq!(void.confidence, Confidence::Confirmed);
-        assert_eq!(ret_of(&ssa, bits, &[(at, &void)], Demand::Unknown), None, "{bits}");
+        let abi = Abi::for_bits(bits);
+        let frame = analyze_frame(&ssa, &abi, budget()).value;
+        let with = |hints: &ReturnHints, callee: &Signature| {
+            infer_signature_with(&ssa, &frame, &abi, &[(at, callee)], &[], hints, budget())
+                .value
+                .ret
+        };
+        let grounded =
+            ReturnHints { demand: Demand::Unknown, void_grounded: vec![at], ..Default::default() };
+        assert_eq!(with(&grounded, &void), None, "{bits}");
+        // An integer callee there: an integer.
         let int_g = sig(bits, int(4, Confidence::Hypothesis));
-        let r = ret_of(&ssa, bits, &[(at, &int_g)], Demand::Unknown).expect("int callee");
-        assert_eq!(r.kind, ValueKind::Int, "{bits}");
+        assert_eq!(with(&grounded, &int_g).map(|r| r.kind), Some(ValueKind::Int), "{bits}");
         // A reading caller still confirms it.
-        let r = ret_of(&ssa, bits, &[(at, &void)], Demand::Read).expect("read");
+        let read =
+            ReturnHints { demand: Demand::Read, void_grounded: vec![at], ..Default::default() };
+        let r = with(&read, &void).expect("read");
         assert_eq!((r.kind, r.confidence), (ValueKind::Int, Confidence::Confirmed), "{bits}");
     }
 }

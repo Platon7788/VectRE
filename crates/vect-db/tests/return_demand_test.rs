@@ -117,6 +117,45 @@ fn x86_a_result_handed_on_beside_scratch_is_not_confirmed() {
 }
 
 #[test]
+fn an_integer_computed_for_the_exit_survives_nobody_reading_it() {
+    let hyp = |r: Option<Return>| r.map(|r| (r.kind, r.size, r.confidence));
+    let int4 = Some((ValueKind::Int, 4, Confidence::Hypothesis));
+    // x86-O2: `luaK_code` is inlined into every reader but `constructor`,
+    // which drops its result; `exp2RK`'s only call left drops it too. Their
+    // own `return fs->pc - 1` / `return 1` is read by nothing in them:
+    // `int` at `Hypothesis` (were `void` by the callers' graph alone).
+    let Some((db, img, addr)) = lua("lua-x86-O2") else { return };
+    for f in ["luaK_code", "codeAsBx", "exp2RK", "luaK_codek"] {
+        assert_eq!(hyp(ret(&db, img, addr(f))), int4, "{f}");
+    }
+    // A leftover the function reads, a tail into a `void` target beside a
+    // merged integer body, a `switch` decrement there for its flags, the
+    // `xchg` leftover beside a tested call: still `void`.
+    for f in ["lua_pushboolean", "luaK_exp2val", "check_readonly", "__scrt_release_startup_lock"] {
+        assert_eq!(ret(&db, img, addr(f)), None, "{f}");
+    }
+    let Some((db, img, addr)) = lua("lua-x64-O2") else { return };
+    assert_eq!(
+        hyp(ret(&db, img, addr("lua_atpanic"))),
+        Some((ValueKind::Int, 8, Confidence::Hypothesis))
+    );
+    assert_eq!(hyp(ret(&db, img, addr("lua_gettable"))), int4);
+    // `lua_createtable` (nobody reads its result): a load it reads beside
+    // `luaC_step`'s clobber — no strong own integer.
+    for f in ["lua_pushnil", "lua_createtable", "luaH_newkey", "reinsert"] {
+        assert_eq!(ret(&db, img, addr(f)), None, "{f}");
+    }
+    // x64-Od: one `Return` merging `return luaK_codeABx(..)` with the
+    // reload of `p` — `int`, as wide as its leaves; the NaN-checked key and
+    // the reloaded argument moved through `xmm0` are no `double`.
+    let Some((db, img, addr)) = lua("lua-x64-Od") else { return };
+    assert_eq!(hyp(ret(&db, img, addr("luaK_codek"))), int4);
+    for f in ["luaH_newkey", "lua_pushnumber", "reinsert", "lua_createtable"] {
+        assert_eq!(ret(&db, img, addr(f)), None, "{f}");
+    }
+}
+
+#[test]
 fn lstop_hands_its_typed_state_to_lual_error_without_a_cast() {
     let Some((db, img, addr)) = lua("lua-x86-O2") else { return };
     let c = decompile(&db, img, Function::new(&db, addr("lstop")));
@@ -246,9 +285,13 @@ fn a_callee_with_a_refused_ssa_is_no_void_evidence() {
     assert_eq!(g.confidence, Confidence::Unknown, "{g:?}");
     let r = ret(&db, img, ENTRY + 0x40).expect("not void");
     assert_eq!(r.kind, ValueKind::Int);
-    // A `g` that is known to return nothing does make it `void`.
+    // A `g` that returns nothing by its own evidence beside the `5` that
+    // nothing reads: the own integer computed for the exit stands — `g`'s
+    // `void` is not grounded (its one caller hands the result on and is
+    // exported), and only a grounded one outweighs a leftover.
     let pe = image(&[0, 0x40, 0x80], &[|a, _| a.ret(), either, |a, _| a.ret()], &[1]);
-    assert_eq!(synthetic_ret(&pe, ENTRY + 0x40), None);
+    let r = synthetic_ret(&pe, ENTRY + 0x40).expect("strong own integer");
+    assert_eq!((r.kind, r.size), (ValueKind::Int, 4));
 }
 
 #[test]
