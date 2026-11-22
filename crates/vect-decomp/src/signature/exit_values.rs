@@ -43,6 +43,13 @@ pub(super) struct IntLeaves {
     /// Some leaf carries no integer of any width: an entry value, a
     /// grounded or inferred `void` (or float) callee's clobber.
     pub(super) skipped: bool,
+    /// Some leaf is known wider than a byte by evidence a byte does not
+    /// explain: an own value of a wider width that is neither a narrow write
+    /// over a zeroed register nor a zero extension of a byte ([`byte_fit`]),
+    /// a callee's confirmed wider return. A zero, a guess and a callee not
+    /// known are no such evidence. Callers reading only the low byte narrow
+    /// the return only without it.
+    pub(super) unfit: bool,
 }
 
 /// `m` widened to at least `w`.
@@ -358,7 +365,10 @@ pub(super) fn stored_only(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: Val
 /// `Piece(SubPiece(старый, 4), новое)` — смотрим на новое слово. Прочее
 /// (`sub edx, 2` индекса `switch`, адрес, загрузка) без вызывающего,
 /// читающего `edx`, — остаток вычисления: `lua_topointer` выходил
-/// `uint64_t` с индексом таблицы переходов в старшей половине.
+/// `uint64_t` с индексом таблицы переходов в старшей половине. A sum or
+/// difference of such a high word (`mul ecx; add edx, esi` of an inline
+/// `a * b + ((uint64_t)c << 32)`, the `adc edx, ..` of a 64-bit addition
+/// after one) is the high word of the wider sum ([`upper_word`]).
 pub(super) fn high_half_value(
     ssa: &SsaFunc,
     defs: &[Option<(usize, usize)>],
@@ -377,12 +387,45 @@ pub(super) fn high_half_value(
     };
     let Some(src_op) = def_op(ssa, defs, src) else { return false };
     match src_op.code {
+        OpCode::Copy => matches!(src_op.inputs.first(), Some(Operand::Const { .. })),
+        _ => upper_word(ssa, defs, src, ptr, 0),
+    }
+}
+
+/// `v` is the upper word of a value wider than a word (`SubPiece(x, ≥ptr)`
+/// of `mul`/`imul`/`cdq`), or a sum or difference with such a word among
+/// its operands, a few steps deep — the operand read from a register by its
+/// low word (`SubPiece(edx, 0)`) as the word written there. Not any other
+/// operation of one: `shr edx, 3` of MSVC's division by a constant is a
+/// quotient, no high word.
+fn upper_word(
+    ssa: &SsaFunc,
+    defs: &[Option<(usize, usize)>],
+    v: ValueId,
+    ptr: u16,
+    depth: u8,
+) -> bool {
+    let Some(op) = def_op(ssa, defs, v) else { return false };
+    match op.code {
+        OpCode::SubPiece if low_offset(op) && depth < 3 => {
+            // The word a register write put under the slot read here.
+            let Some(slot) = op.inputs.first().and_then(as_value) else { return false };
+            let Some(write) = def_op(ssa, defs, slot) else { return false };
+            let word = match write.code {
+                OpCode::Piece if write.inputs.len() == 2 => new_part(ssa, defs, slot, write),
+                OpCode::Copy | OpCode::IntZExt if write.inputs.len() == 1 => write.inputs.first(),
+                _ => None,
+            };
+            word.and_then(as_value).is_some_and(|w| upper_word(ssa, defs, w, ptr, depth + 1))
+        }
         OpCode::SubPiece => {
-            let wide = operand_width(ssa, src_op.inputs.first()).is_some_and(|w| w > ptr);
-            let upper = matches!(src_op.inputs.get(1), Some(Operand::Const { value, .. }) if *value >= u64::from(ptr));
+            let wide = operand_width(ssa, op.inputs.first()).is_some_and(|w| w > ptr);
+            let upper = matches!(op.inputs.get(1), Some(Operand::Const { value, .. }) if *value >= u64::from(ptr));
             wide && upper
         }
-        OpCode::Copy => matches!(src_op.inputs.first(), Some(Operand::Const { .. })),
+        OpCode::IntAdd | OpCode::IntSub if depth < 3 => {
+            op.inputs.iter().filter_map(as_value).any(|x| upper_word(ssa, defs, x, ptr, depth + 1))
+        }
         _ => false,
     }
 }
@@ -482,7 +525,8 @@ pub(super) fn width_of(
                 .and_then(|x| def_op(ssa, defs, x))
                 .and_then(|o| o.inputs.first())
                 .and_then(as_value);
-            let general = ssa.values[v.index()].size <= 8;
+            let general =
+                matches!(ssa.values[v.index()].location, Location::Slot(s) if general_register(s));
             match prev {
                 Some(p) if general && zero_written(ssa, defs, p) => {
                     width_of(ssa, defs, p, default).max(w)
@@ -492,6 +536,36 @@ pub(super) fn width_of(
         }
         _ => default,
     }
+}
+
+/// A general register's slot (`rax`..`r15`, offsets `0..128` of the
+/// register file): not an `xmm` lane, not an x87 or MMX slot, though those
+/// are eight bytes too.
+fn general_register(slot: Varnode) -> bool {
+    slot.space == vect_ir::Space::Register && slot.offset < crate::abi::R15.offset + 8
+}
+
+/// Whether the register write `v` holds no more than a byte however wide
+/// the slot it fills ([`IntLeaves::unfit`]): a byte written into it (`mov
+/// al, [m]`, `setne al` over `xor eax, eax`), a zero extension of a byte
+/// (`movzx eax, byte [m]`, `movzx eax, al`) — through whole copies, zero
+/// extensions and the new part of a slot's `Piece`.
+pub(super) fn byte_fit(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId) -> bool {
+    let mut cur = v;
+    for _ in 0..8 {
+        let Some(op) = def_op(ssa, defs, cur) else { return false };
+        let written = match op.code {
+            OpCode::IntZExt | OpCode::Copy if op.inputs.len() == 1 => op.inputs.first(),
+            OpCode::Piece if op.inputs.len() == 2 => new_part(ssa, defs, cur, op),
+            _ => return false,
+        };
+        match written {
+            Some(o) if operand_width(ssa, Some(o)).is_some_and(|w| w <= 1) => return true,
+            Some(Operand::Value(next)) => cur = *next,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Whether the register write `v` writes a zero (`xor eax, eax`, `mov eax,

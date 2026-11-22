@@ -62,6 +62,11 @@ fn read() -> ReturnHints {
     ReturnHints { demand: Demand::Read, ..Default::default() }
 }
 
+/// [`read`], with the callers given every call of the function.
+fn complete() -> ReturnHints {
+    ReturnHints { callers_complete: true, ..read() }
+}
+
 /// A caller of `G`: `if (g()) *p = 1; return 0;` with the result tested
 /// by `test al, al` (`byte`) or `test eax, eax`.
 fn tester(bits: u32, byte: bool) -> SsaFunc {
@@ -111,19 +116,23 @@ fn callers_reading_only_the_low_byte_make_a_bool() {
         assert_eq!((byte.ret_lo, byte.ret_byte), (HighHalf::Read, true), "{bits}");
         assert_eq!((dword.ret_lo, dword.ret_byte), (HighHalf::Read, false), "{bits}");
         let f = not_equal(bits);
-        let r = ret_with(bits, &f, &[], std::slice::from_ref(&byte), &read());
+        let r = ret_with(bits, &f, &[], std::slice::from_ref(&byte), &complete());
         assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Confirmed)), "{bits} byte");
-        let r = ret_with(bits, &f, &[], std::slice::from_ref(&dword), &read());
+        let r = ret_with(bits, &f, &[], std::slice::from_ref(&dword), &complete());
         assert_eq!(shape(r), Some((ValueKind::Int, 4, Confidence::Confirmed)), "{bits} dword");
         // One caller reading the whole register decides for the register.
-        let r = ret_with(bits, &f, &[], &[byte.clone(), dword], &read());
+        let r = ret_with(bits, &f, &[], &[byte.clone(), dword], &complete());
         assert_eq!(r.map(|r| r.size), Some(4), "{bits} mixed");
         // A caller handing the result on: its own width is not known here.
         let mut fwd = byte.clone();
         fwd.ret_lo = HighHalf::Forwarded;
         fwd.ret_byte = false;
-        let r = ret_with(bits, &f, &[], &[byte, fwd], &read());
+        let r = ret_with(bits, &f, &[], &[byte.clone(), fwd], &complete());
         assert_eq!(r.map(|r| r.size), Some(4), "{bits} forwarded");
+        // Callers not known to be every call (an address taken, a jump onto
+        // the entry, callers past the cap): an unseen one may read `eax`.
+        let r = ret_with(bits, &f, &[], std::slice::from_ref(&byte), &read());
+        assert_eq!(shape(r), Some((ValueKind::Int, 4, Confidence::Confirmed)), "{bits} unseen");
     }
     // `movzx ecx, al` and `mov [m], al` read a byte too; the result also
     // returned whole by the caller does not.
@@ -266,5 +275,118 @@ fn a_call_not_proven_to_keep_eax_gives_a_guessed_full_register() {
     let at = calls(&qword)[0];
     let hints = ReturnHints { unproven: vec![at], ..read() };
     let r = ret_with(64, &qword, &[(at, &void)], &[], &hints);
+    assert_eq!(shape(r), Some((ValueKind::Int, 8, Confidence::Confirmed)));
+}
+
+/// A function of `bits` whose only leaf is `leaf`.
+fn own(bits: u32, leaf: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> SsaFunc {
+    build(bits, |a| {
+        leaf(a)?;
+        a.ret()
+    })
+}
+
+#[test]
+fn byte_reading_callers_narrow_only_own_evidence_that_fits_a_byte() {
+    for bits in [64, 32] {
+        let byte = site(&tester(bits, true), bits);
+        let callers = std::slice::from_ref(&byte);
+        // A caller masking an `int` (`if (f() & 4)` is `test al, 4`) reads a
+        // byte too: an own four-byte load keeps its width.
+        let load = if bits == 64 {
+            own(bits, |a| a.mov(eax, dword_ptr(rcx + 8)))
+        } else {
+            own(bits, |a| a.mov(eax, dword_ptr(ecx + 8)))
+        };
+        let r = ret_with(bits, &load, &[], callers, &complete());
+        assert_eq!(shape(r), Some((ValueKind::Int, 4, Confidence::Confirmed)), "{bits} load");
+        // A zero-extended byte is a byte.
+        let movzx = if bits == 64 {
+            own(bits, |a| a.movzx(eax, byte_ptr(rcx)))
+        } else {
+            own(bits, |a| a.movzx(eax, byte_ptr(ecx)))
+        };
+        let r = ret_with(bits, &movzx, &[], callers, &complete());
+        assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Confirmed)), "{bits} movzx");
+    }
+}
+
+/// `return g();` with `g` at `G`.
+fn forward() -> SsaFunc {
+    build(64, |a| {
+        a.sub(rsp, 0x28)?;
+        a.call(G)?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    })
+}
+
+#[test]
+fn a_byte_the_callers_decide_over_a_guess_is_confirmed() {
+    let byte = site(&tester(64, true), 64);
+    let callers = std::slice::from_ref(&byte);
+    let ssa = forward();
+    let at = calls(&ssa)[0];
+    // `g` only guessed `Int:1`: alone it is a guessed width; every caller
+    // reading only `al` decides it.
+    let guess = sig(64, int(1, Confidence::Hypothesis), Confidence::Hypothesis);
+    let r = ret_with(64, &ssa, &[(at, &guess)], &[], &read());
+    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Hypothesis)));
+    let r = ret_with(64, &ssa, &[(at, &guess)], callers, &complete());
+    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Confirmed)));
+    // A callee not known: its width is no evidence against the byte.
+    let r = ret_with(64, &ssa, &[], callers, &complete());
+    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Confirmed)));
+    // A callee confirmed `Int:4` is.
+    let sure = sig(64, int(4, Confidence::Confirmed), Confidence::Confirmed);
+    let r = ret_with(64, &ssa, &[(at, &sure)], callers, &complete());
+    assert_eq!(shape(r), Some((ValueKind::Int, 4, Confidence::Confirmed)));
+    // The same through a tail (`jmp g`).
+    let tail = build(64, |a| a.jmp(G));
+    let frame = analyze_frame(&tail, &Abi::for_bits(64), budget()).value;
+    let at = vect_decomp::tail_targets(&tail, &frame)[0].0;
+    let r = ret_with(64, &tail, &[(at, &guess)], callers, &complete());
+    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Confirmed)), "tail guess");
+    let r = ret_with(64, &tail, &[(at, &sure)], callers, &complete());
+    assert_eq!(shape(r), Some((ValueKind::Int, 4, Confidence::Confirmed)), "tail sure");
+}
+
+#[test]
+fn a_read_through_a_phi_or_of_edx_is_no_byte_read() {
+    // `r = g(); if (c) r = 1; if ((char)r) ..`: the call's `eax` reaches
+    // `test al, al` through a phi, whose reader is not followed - wide.
+    let phi = build(64, |a| {
+        let (mut join, mut skip) = (a.create_label(), a.create_label());
+        a.sub(rsp, 0x28)?;
+        a.call(G)?;
+        a.test(ebx, ebx)?;
+        a.je(join)?;
+        a.mov(eax, 1)?;
+        a.set_label(&mut join)?;
+        a.test(al, al)?;
+        a.je(skip)?;
+        a.mov(dword_ptr(rbx), 1)?;
+        a.set_label(&mut skip)?;
+        a.xor(eax, eax)?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    });
+    let s = site(&phi, 64);
+    assert_eq!((s.ret_lo, s.ret_byte), (HighHalf::Read, false));
+    // x86: a caller reading `edx` as well reads an `edx:eax` result, however
+    // it reads `eax`.
+    let hi = build(32, |a| {
+        let mut skip = a.create_label();
+        a.call(G32)?;
+        a.test(al, al)?;
+        a.je(skip)?;
+        a.mov(dword_ptr(ebx), edx)?;
+        a.set_label(&mut skip)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    let s = site(&hi, 32);
+    assert_eq!((s.ret_lo, s.ret_byte, s.ret_hi), (HighHalf::Read, true, HighHalf::Read));
+    let r = ret_with(32, &not_equal(32), &[], std::slice::from_ref(&s), &complete());
     assert_eq!(shape(r), Some((ValueKind::Int, 8, Confidence::Confirmed)));
 }

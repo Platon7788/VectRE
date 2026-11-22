@@ -155,6 +155,34 @@ fn walk(
     demand
 }
 
+/// Whether the call sites of `f` are every call of it
+/// (`ReturnHints::callers_complete`): the checks [`walk`] makes of `f`
+/// itself — its address not taken ([`address_taken`]), known callers, no
+/// more than [`CALLERS_MAX`], none in an excluded region, each with a site
+/// for `f` — and nobody jumping onto its entry: a jump hands the result on
+/// to callers this answer does not look at, and is no site. [`ret_demand`]
+/// gives no `Read` for a function whose address is taken or whose callers
+/// pass the cap; the checks are repeated so the flag means what it says
+/// whatever the demand.
+pub(crate) fn callers_complete(db: &dyn Db, img: ImageInput, entry: u64) -> bool {
+    let callers = call_graph(db, img).callers.get(&entry).map_or(&[][..], Vec::as_slice);
+    let jumpers = jump_callers(db, img).get(&entry).map_or(0, Vec::len);
+    complete_counts(callers.len(), jumpers)
+        && !address_taken(db, img, entry)
+        && callers.iter().all(|&caller| {
+            excluded_region(db, img, caller).is_none()
+                && sites_for(&call_facts(db, img, Function::new(db, caller)).sites, entry)
+                    .next()
+                    .is_some()
+        })
+}
+
+/// [`callers_complete`] by the counts alone: some caller, no more than
+/// [`CALLERS_MAX`] (the signature reads the first so many), no jumper.
+fn complete_counts(callers: usize, jumpers: usize) -> bool {
+    (1..=CALLERS_MAX).contains(&callers) && jumpers == 0
+}
+
 /// Адрес функции взят: значение в коде (`push offset f`, `mov eax, f`),
 /// указатель в данных или экспорт — её зовут и мимо графа вызовов. Так же
 /// точка входа образа и любое семя таблиц загрузчика и указателей
@@ -171,4 +199,18 @@ fn address_taken(db: &dyn Db, img: ImageInput, entry: u64) -> bool {
         || !crate::data_refs(db, img).to(entry).is_empty()
         || !crate::data_pointer_refs(db, img).to(entry).is_empty()
         || crate::export_names(db, img).contains_key(&entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callers_past_the_cap_or_a_jumper_are_no_complete_set() {
+        assert!(complete_counts(1, 0));
+        assert!(complete_counts(CALLERS_MAX, 0));
+        assert!(!complete_counts(CALLERS_MAX + 1, 0));
+        assert!(!complete_counts(0, 0));
+        assert!(!complete_counts(1, 1));
+    }
 }

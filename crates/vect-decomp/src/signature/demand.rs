@@ -57,6 +57,14 @@ pub struct ReturnHints {
     /// only by its own inference — found functions included, whatever their
     /// callers' [`Demand`] — is evidence neither way. By address, ascending.
     pub void_grounded: Vec<u64>,
+    /// The call sites given are every call of the function: its address is
+    /// not taken (no pointer in code or data, no export, no entry point or
+    /// seed), nobody jumps onto its entry, it has known callers, no more
+    /// than the base reads, none in an excluded region and each with a
+    /// site. Only then can "every caller reads only the low byte"
+    /// ([`CallerSite::ret_byte`]) narrow the return: an unseen caller (a
+    /// vtable slot, an export's user) may read the whole register.
+    pub callers_complete: bool,
 }
 
 impl Demand {

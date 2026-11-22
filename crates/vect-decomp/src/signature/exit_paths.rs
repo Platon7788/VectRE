@@ -1,7 +1,8 @@
 //! Выходы функции, тип возврата, сохранённые регистры и noreturn — для вывода сигнатуры.
 
+use super::caller_return::OwnReturn;
 use super::exit_values::{
-    FloatLeaf, IntLeaves, as_value, block_value, hi_feeds, high_half_value, loaded,
+    FloatLeaf, IntLeaves, as_value, block_value, byte_fit, hi_feeds, high_half_value, loaded,
     payload_unshared, stored_only, use_counts, widen, width_of, zero_written,
 };
 use super::*;
@@ -50,7 +51,6 @@ pub(super) fn infer_return(
     hints: &ReturnHints,
 ) -> Option<Return> {
     let points = exits.points.as_slice();
-    let demand = hints.demand;
     // `edx` после вызова — это порча волатильного регистра, а не старшая
     // половина возврата, если только вызываемая сама не возвращает больше
     // слова (`return __alldiv(..)`). Неизвестная цель — не свидетель.
@@ -176,6 +176,7 @@ pub(super) fn infer_return(
                         widen(&mut out.zero, w);
                     } else {
                         widen(&mut out.width, w);
+                        out.unfit |= w > 1 && !byte_fit(ssa, defs, x);
                     }
                 }
                 Origin::Call { at } => match callee_ret(at) {
@@ -188,6 +189,7 @@ pub(super) fn infer_return(
                         } else {
                             widen(&mut out.width, w);
                         }
+                        out.unfit |= r.confidence == Confidence::Confirmed && w > 1;
                     }
                     // A callee keeping `eax` (the /GS cookie check after
                     // `mov eax, 1`): the leaf is the value before the call.
@@ -313,6 +315,8 @@ pub(super) fn infer_return(
     // The widest width only guessed ([`IntLeaves::guess`]): a reading caller
     // confirms the kind, not a width the guess alone decides.
     let mut int_guess: Option<u16> = None;
+    // Some leaf is known wider than a byte ([`IntLeaves::unfit`]).
+    let mut int_unfit = false;
     let mut float: Option<u16> = None;
     let mut never = 0usize;
     // Every leaf at the exits is an integer (`own_int`: a strong own one or
@@ -356,6 +360,7 @@ pub(super) fn infer_return(
                         } else {
                             widen(&mut int, r.size);
                         }
+                        int_unfit |= r.confidence == Confidence::Confirmed && r.size > 1;
                         wide_everywhere &= r.size > abi.ptr;
                     }
                     // A target without an integer result: no integer at this
@@ -386,6 +391,7 @@ pub(super) fn infer_return(
             let leaves = own_int(v);
             int_everywhere &= leaves.all_int;
             int_skipped |= leaves.skipped;
+            int_unfit |= leaves.unfit;
             if let Some(w) = leaves.guess {
                 widen(&mut int_guess, w);
             }
@@ -481,125 +487,21 @@ pub(super) fn infer_return(
         int = Some(8);
     }
 
-    // x86 `edx:eax`: вызывающие сильнее своих признаков и тут. Компилятор
-    // не читает после вызова испорченный регистр — читающий `edx` видел
-    // старшую половину возврата. Вызывающие есть, и ни один `edx` не читает
-    // и не отдаёт дальше в свой выход — возврат слово, а `edx` у выхода —
-    // остаток вычисления (`mov edx, [ecx+8]` по дороге).
-    let hi_read = callers.iter().any(|c| c.ret_hi == HighHalf::Read);
-    if abi.ret_hi.is_some() {
-        if hi_read {
-            int = Some(int.map_or(8, |w| w.max(8)));
-        } else if !callers.is_empty() && callers.iter().all(|c| c.ret_hi == HighHalf::Unused) {
-            int = int.map(|w| w.min(abi.ptr));
-        }
-    }
-
-    // Вызывающий, который читает результат, сильнее собственных признаков:
-    // он видел, что значение кому-то нужно.
-    // x86: a caller's `Float` is strict — it stores the callee's `ST0` and
-    // never reads `eax` for its value ([`super::sites`]); another caller's
-    // `Int` may be only a rebuilt `eax` slot, so `Float` wins.
-    let x87_float = abi.bits == 32 && callers.iter().any(|c| c.ret_used == Some(ValueKind::Float));
-    // The integer demand is resolved over the callers' graph ([`Demand`]):
-    // a caller passing the result to its own exit counts as much as its own
-    // result is needed.
-    let int_read = demand == Demand::Read;
-    // Every caller reading `eax` reads only its low byte
-    // ([`CallerSite::ret_byte`]: `test al, al`, `movzx ecx, al`) and none
-    // hands it on: MSVC reads a `bool` (`xor eax, eax; cmp; setne al`) so,
-    // an `int` by `test eax, eax`. A forwarding caller's own width is not
-    // known here, so it leaves the width to the own evidence.
-    let byte_read = !hi_read
-        && callers.iter().any(|c| c.ret_lo == HighHalf::Read)
-        && callers.iter().all(|c| match c.ret_lo {
-            HighHalf::Read => c.ret_byte,
-            HighHalf::Forwarded => false,
-            HighHalf::Unused => true,
-        });
-    let from_callers = if x87_float {
-        Some(ValueKind::Float)
-    } else if hi_read || int_read {
-        Some(ValueKind::Int)
-    } else if callers.iter().any(|c| c.ret_used == Some(ValueKind::Float)) {
-        Some(ValueKind::Float)
-    } else {
-        None
-    };
-    // Without a reading caller, own evidence decides, and only strong own
-    // evidence stands against the callers' graph:
-    // - nobody needs the integer (`Unused`): it is erased unless some leaf
-    //   at the exits is a strong own integer — a value computed for the
-    //   exit, read by nothing in the function (`return fs->pc - 1` of
-    //   `luaK_code`, inlined into every reader but one that drops it;
-    //   `return old` of `lua_atpanic`) — and every leaf an integer, a strong
-    //   one or an integer callee's result handed on unread (`luaK_codek`:
-    //   `return luaK_codeABx(..)` beside `p` kept across `codeextraarg`), no
-    //   tail into a `void` target among the exits. Kept, it stays a
-    //   `Hypothesis`: in this image nobody reads it, the source declared it.
-    //   A leftover the function reads (`lua_createtable`'s load beside
-    //   `luaC_step`) is erased.
-    // - nobody is known to (`Unknown`) and some exit carries a grounded
-    //   `void` callee's clobber: an integer function cannot return a
-    //   clobber on any path, so own operations the function also reads are
-    //   scratch at the other exits. A strong own integer at some exit
-    //   outweighs it.
-    let erase = match demand {
-        Demand::Unused => !(strong_somewhere && int_everywhere),
-        Demand::Unknown => void_leaf && !strong_somewhere,
-        Demand::Read => false,
-    };
-    if from_callers.is_none() && erase {
-        int = None;
-    }
-    // x64 `xmm0` without a reading caller while nobody needs a float
-    // (`hints.float_demand`, the walk over `xmm0`: every caller known, none
-    // reads it, passes it into a call or hands it to an exit where it is
-    // needed): an own `xmm0` value is scratch — an indirect call's clobber
-    // (`luaM_free_` through `frealloc`), a copy. Not by `demand`, the
-    // integer's: a caller forwarding `xmm0` (`double wrap(double x) {
-    // return half(x); }`) or passing it straight into the next call
-    // (`use(half(x))`: `xmm0` is also the first float argument on Win64, and
-    // an SSA call takes no register input) reads no `rax`.
-    if abi.bits == 64 && from_callers.is_none() && hints.float_demand == Demand::Unused {
-        float = None;
-    }
-    if byte_read && from_callers == Some(ValueKind::Int) {
-        int = Some(1);
-    }
-    // The width rests on a guess ([`IntLeaves::guess`]) where the widest
-    // guessed width is the width and exceeds every leaf known for sure: a
-    // guessed callee leaf beside an own leaf of the same width decides
-    // nothing.
-    let width_guessed = int_guess.is_some_and(|g| int == Some(g) && sure.is_none_or(|s| g > s));
-    let width = |kind: ValueKind| match kind {
-        ValueKind::Int => int.unwrap_or(abi.ptr),
-        ValueKind::Float => float.unwrap_or(8),
-    };
-    match (from_callers, int, float) {
-        (Some(kind), _, _) => {
-            let size = width(kind);
-            // A wide x86 return is confirmed only by a caller that reads EDX;
-            // a changed EDX alone is own-code evidence, and consuming EAX
-            // cannot promote that guessed width to confirmed. Nor a width
-            // that rests on a guess ([`IntLeaves::guess`]: `return g(..)` of
-            // a `Hypothesis` `Int:4`, a call not proven to keep `eax`).
-            let wide_guess = abi.bits == 32 && size > abi.ptr && !hi_read;
-            let confidence = if kind == ValueKind::Int && (wide_guess || width_guessed) {
-                Confidence::Hypothesis
-            } else {
-                Confidence::Confirmed
-            };
-            Some(Return { kind, size, confidence })
-        }
-        (None, Some(size), _) => {
-            Some(Return { kind: ValueKind::Int, size, confidence: Confidence::Hypothesis })
-        }
-        (None, None, Some(size)) => {
-            Some(Return { kind: ValueKind::Float, size, confidence: Confidence::Hypothesis })
-        }
-        (None, None, None) => None,
-    }
+    super::caller_return::decide(
+        abi,
+        callers,
+        hints,
+        OwnReturn {
+            int,
+            float,
+            sure,
+            int_guess,
+            strong_somewhere,
+            int_everywhere,
+            void_leaf,
+            byte_fit: !int_unfit,
+        },
+    )
 }
 
 /// Входное ли это значение того же слота — то есть «регистр не тронут».

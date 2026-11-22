@@ -228,12 +228,12 @@ fn signatures_of_calls_x64_od_match_the_source() {
         assert_eq!(six.value.params[i].size, 4, "int на стеке — четыре байта");
     }
 
-    // `long long three(...)` — целый возврат шириной 8. `char five(...)` —
-    // шириной 1, как в исходнике: эпилог `five` пишет слот целиком (`add
-    // eax, 61h; ret`), но единственный вызывающий (`r += five(..)`) читает
-    // у результата только `al` (`CallerSite::ret_byte`).
+    // `long long three(...)` — шириной 8. `char five(...)` — 4: эпилог
+    // `add eax, 61h; ret` — своё четырёхбайтное сложение, не байт; вызывающий,
+    // читающий только `al`, так же читает и маскируемый `int` (`test al, 4`),
+    // и сужает лишь листья, укладывающиеся в байт (`setne al`, `movzx`).
     assert_eq!(c.sig("three").value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Int, 8)));
-    assert_eq!(c.sig("five").value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Int, 1)));
+    assert_eq!(c.sig("five").value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Int, 4)));
 }
 
 /// `calls-x86-Od.exe`: соглашения x86 — **все девять функций `cdecl`**, как

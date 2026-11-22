@@ -260,6 +260,7 @@ pub(crate) fn signature_compute<'db>(
         kept: keeps.kept,
         unproven: keeps.unproven,
         void_grounded,
+        callers_complete: super::demand_query::callers_complete(db, img, entry),
     };
     let p = infer_signature_with(
         ssa,

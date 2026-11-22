@@ -119,7 +119,19 @@ fn a_half_whose_other_half_is_read_is_no_strong_integer() {
         a.add(edx, ecx)?;
         a.ret()
     });
-    assert_eq!(ret_with(32, &wide, &[], &unused).map(|r| r.kind), Some(ValueKind::Int));
+    // Nobody reads it: `edx:eax` of own evidence alone, a `Hypothesis`.
+    let r = ret_with(32, &wide, &[], &unused);
+    assert_eq!(shape(r), Some((ValueKind::Int, 8, Confidence::Hypothesis)));
+    // A shift of the high half is no high word (MSVC's division by a
+    // constant leaves its quotient so): a word.
+    let shifted = build(32, |a| {
+        a.mov(eax, ecx)?;
+        a.mul(edx)?;
+        a.shr(edx, 3)?;
+        a.ret()
+    });
+    let r = ret_with(32, &shifted, &[], &unused);
+    assert_eq!(shape(r), Some((ValueKind::Int, 4, Confidence::Hypothesis)));
     // Accepted trade-off: `*r = a % b; return a / b;` is the code of `div32`
     // above (the remainder stored, the quotient in `eax`) and loses its
     // strength — only where nobody reads the result; a reader decides.

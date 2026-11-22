@@ -420,3 +420,54 @@ fn xmm0_left_for_a_callee_that_never_reads_it_is_no_argument() {
     let r = synthetic_ret(&pe, ENTRY + 0x40).expect("double kept for a reader");
     assert_eq!(r.kind, ValueKind::Float);
 }
+
+// ── Synthetic images: callers reading only the low byte ─────────────────
+
+/// `if (f1()) *p = 1; return 0;` — `f1`'s result tested by `test al, al`.
+fn tests_al(a: &mut CodeAssembler, f: &Funcs) -> Result<(), IcedError> {
+    let mut skip = a.create_label();
+    a.sub(rsp, 0x28)?;
+    a.call(f.at(1))?;
+    a.test(al, al)?;
+    a.je(skip)?;
+    a.mov(dword_ptr(rbx), 1)?;
+    a.set_label(&mut skip)?;
+    a.xor(eax, eax)?;
+    a.add(rsp, 0x28)?;
+    a.ret()
+}
+
+/// MSVC's `bool f1(int a, int b) { return a != b; }`.
+fn not_equal(a: &mut CodeAssembler, _: &Funcs) -> Result<(), IcedError> {
+    a.xor(eax, eax)?;
+    a.cmp(ecx, edx)?;
+    a.setne(al)?;
+    a.ret()
+}
+
+#[test]
+fn only_every_call_known_reading_al_makes_a_byte_return() {
+    let f1 = ENTRY + 0x40;
+    let size = |pe: &[u8]| synthetic_ret(pe, f1).map(|r| (r.size, r.confidence));
+    // Its one caller is every call: a `bool`.
+    let pe = image(&[0, 0x40], &[tests_al, not_equal], &[]);
+    assert_eq!(size(&pe), Some((1, Confidence::Confirmed)));
+    // Exported (its address taken, as a vtable slot's): a caller nobody
+    // sees may read `eax` whole — the register.
+    let pe = image(&[0, 0x40], &[tests_al, not_equal], &[1]);
+    assert_eq!(size(&pe).map(|(s, _)| s), Some(4));
+    // `f2` jumps onto it (`return f1(..)` as a tail): `f2`'s callers are no
+    // sites of `f1`.
+    let jumps: Body = |a, f| a.jmp(f.at(1));
+    let pe = image(&[0, 0x40, 0x80], &[tests_al, not_equal, jumps], &[]);
+    assert_eq!(size(&pe), Some((4, Confidence::Confirmed)));
+    // `f2` calls it too, but its lift is refused: a caller without a site
+    // is a read nobody saw.
+    let refused: Body = |a, f| {
+        a.db(&[0x66, 0x0F, 0x67, 0xC0])?;
+        a.call(f.at(1))?;
+        a.ret()
+    };
+    let pe = image(&[0, 0x40, 0x80], &[tests_al, not_equal, refused], &[]);
+    assert_eq!(size(&pe), Some((4, Confidence::Confirmed)));
+}
