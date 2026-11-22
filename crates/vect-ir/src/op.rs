@@ -160,6 +160,29 @@ impl OpCode {
                 | OpCode::BoolNot
         )
     }
+
+    /// Знаковость целого деления или остатка (`Some(true)` — `IntSDiv`,
+    /// `IntSRem`); у прочих операций — `None`.
+    pub fn division_signedness(self) -> Option<bool> {
+        match self {
+            OpCode::IntDiv | OpCode::IntRem => Some(false),
+            OpCode::IntSDiv | OpCode::IntSRem => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Может ли операция отказать как деление (x86 `#DE`): целое деление
+    /// или остаток, делитель которого не известная константа (`divisor` —
+    /// значение и ширина), равен нулю или, у знакового, `-1` (`MIN / -1`).
+    /// Такую операцию нельзя ни выбросить, ни перенести через эффект, как
+    /// чистую: отказ — её наблюдаемый исход.
+    pub fn division_may_trap(self, divisor: Option<(u64, u16)>) -> bool {
+        let Some(signed) = self.division_signedness() else { return false };
+        let Some((value, size)) = divisor else { return true };
+        let mask = if size >= 8 { u64::MAX } else { (1u64 << (u32::from(size) * 8)) - 1 };
+        let value = value & mask;
+        value == 0 || (signed && value == mask)
+    }
 }
 
 /// Одна операция.

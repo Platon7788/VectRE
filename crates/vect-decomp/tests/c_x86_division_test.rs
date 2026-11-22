@@ -36,6 +36,9 @@ fn assert_printed(text: &str, diags: &[String], op: char) {
         text.lines().find(|l| l.contains(&format!(" {op} "))).unwrap_or_else(|| panic!("{text}"));
     // A 4-byte operation: no 64-bit cast on its line.
     assert!(!line.contains("64_t)"), "{text}");
+    // The dead twin (the other of quotient and remainder) is not printed:
+    // the kept one raises the same trap.
+    assert_eq!(text.matches(" / ").count() + text.matches(" % ").count(), 1, "{text}");
 }
 
 /// `return a / b;` (signed): `cdq; idiv ecx`, quotient in `eax`.
@@ -364,20 +367,17 @@ fn a_dropped_division_must_trap_like_the_kept_one() {
     }
 }
 
-/// A division of an earlier statement covers a dropped one only when that
-/// statement stays (its variable is read) and its operands read no memory
-/// (a store between may change it).
+/// A division of an earlier statement covers a dropped one only when its
+/// operands read no memory (a store between may change it). The earlier
+/// statement then stays even when nobody reads its variable: out of SSA
+/// keeps a dead assignment whose division no kept one covers.
 #[test]
-fn an_earlier_division_covers_only_when_it_stays_and_reads_no_memory() {
+fn an_earlier_division_covers_only_when_it_reads_no_memory_and_then_stays() {
     for (loads, read, droppable) in
-        [(false, true, true), (true, true, false), (false, false, false)]
+        [(false, true, true), (true, true, false), (false, false, true), (true, false, false)]
     {
-        let (text, diags) = c_of_high(1, |h, t| {
-            let (x, y) = if loads {
-                (load(h, 0x500000), load(h, 0x500004))
-            } else {
-                (konst(h, 7, 4), konst(h, 3, 4))
-            };
+        let (text, diags) = c_of_high(3, |h, t| {
+            let (x, y) = if loads { (load(h, 0x500000), load(h, 0x500004)) } else { (t[0], t[1]) };
             let q = op(h, OpCode::IntDiv, &[x, y], 4);
             let r = op(h, OpCode::IntRem, &[x, y], 4);
             let upper = konst(h, 0x55, 4);
@@ -385,11 +385,55 @@ fn an_earlier_division_covers_only_when_it_stays_and_reads_no_memory() {
             let four = konst(h, 4, 1);
             let dropped = op(h, OpCode::SubPiece, &[lanes, four], 4);
             let one = konst(h, 1, 4);
-            let low = if read { op(h, OpCode::IntAdd, &[t[0], one], 4) } else { one };
-            vec![q, op(h, OpCode::Piece, &[dropped, low], 8)]
+            let low = if read { op(h, OpCode::IntAdd, &[t[2], one], 4) } else { one };
+            vec![load(h, 0x500000), load(h, 0x500004), q, op(h, OpCode::Piece, &[dropped, low], 8)]
         });
         assert!(diags.is_empty(), "{diags:?}\n{text}");
         let case = format!("loads {loads} read {read}");
         assert_eq!(!text.contains(" % "), droppable, "{case}\n{text}");
+        assert!(text.contains(" / "), "{case}: the earlier division stays\n{text}");
+    }
+}
+
+/// `div ecx; mov ecx, eax; mov eax, 1`: neither quotient nor remainder is
+/// read, but the division traps on a zero divisor. Out of SSA keeps the
+/// first dead twin (the remainder, `edx`) and drops the second (`ecx`'s
+/// quotient), which the first covers.
+#[test]
+fn a_division_nobody_reads_is_kept_once() {
+    let (text, diags) = c_of(|a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.mov(ecx, dword_ptr(esp + 8))?;
+        a.xor(edx, edx)?;
+        a.div(ecx)?;
+        a.mov(ecx, eax)?;
+        a.mov(eax, 1u32)?;
+        a.ret()
+    });
+    assert!(diags.is_empty(), "{diags:?}\n{text}");
+    let divisions = text.matches(" / ").count() + text.matches(" % ").count();
+    assert_eq!(divisions, 1, "{text}");
+}
+
+/// A division by a constant that cannot trap (non-zero, not `-1` when
+/// signed) is pure: dead, it goes. A zero divisor, or `-1` for a signed
+/// division, may trap: it stays.
+#[test]
+fn only_a_division_that_may_trap_outlives_its_readers() {
+    for (code, divisor, kept) in [
+        (OpCode::IntDiv, 3u64, false),
+        (OpCode::IntDiv, 0, true),
+        (OpCode::IntSDiv, 0xFFFF_FFFF, true),
+        (OpCode::IntDiv, 0xFFFF_FFFF, false),
+        (OpCode::IntSRem, 7, false),
+    ] {
+        let (text, diags) = c_of_high(2, |h, t| {
+            let d = konst(h, divisor, 4);
+            let one = konst(h, 1, 4);
+            vec![load(h, 0x500000), op(h, code, &[t[0], d], 4), one]
+        });
+        assert!(diags.is_empty(), "{diags:?}\n{text}");
+        let printed = text.contains(" / ") || text.contains(" % ");
+        assert_eq!(printed, kept, "{code:?} {divisor:#x}\n{text}");
     }
 }

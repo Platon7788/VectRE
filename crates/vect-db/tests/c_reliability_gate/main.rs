@@ -1,5 +1,6 @@
 //! Original machine code versus compiled emitted C on permanent audit witnesses.
 //! Synthetic PE bytes are self-contained; both /Od and /O2 must agree.
+mod division_trap;
 mod operations;
 #[path = "../oracle3/mod.rs"]
 mod oracle3;

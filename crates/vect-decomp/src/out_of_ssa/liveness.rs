@@ -110,8 +110,10 @@ impl<'a> Cx<'a> {
         (live_in, reads)
     }
 
-    /// Чистая копия или присваивание (без памяти и интринсиков) — её можно
-    /// не исполнять, если назначение мертво.
+    /// Чистая копия или присваивание (без памяти, интринсиков и делений,
+    /// которые могут отказать) — её можно не исполнять, если назначение
+    /// мертво. Присваивание, оставшееся после [`Self::dce`] ради деления,
+    /// печатается и читает свои операнды.
     pub(super) fn removable_kind(&self, b: usize, ins: Ins) -> bool {
         match ins {
             Ins::Copy { .. } => true,
@@ -275,8 +277,12 @@ impl<'a> Cx<'a> {
     pub(super) fn removable(&self, b: usize, ins: Ins) -> Option<VarId> {
         match ins {
             Ins::Copy { dst, .. } => Some(dst),
+            // Деление, которое может отказать, уходит, только если равное
+            // остаётся ([`Self::dce`]).
             Ins::Stmt(si) => match &self.high.blocks[b].stmts[si as usize] {
-                Stmt::Assign { dst, src, .. } if expr_pure(self.high, *src) => Some(*dst),
+                Stmt::Assign { dst, src, .. } if expr_effect(self.high, *src) <= Effect::Traps => {
+                    Some(*dst)
+                }
                 _ => None,
             },
         }
@@ -289,12 +295,58 @@ impl<'a> Cx<'a> {
     /// повторение «убрать мёртвое, пересчитать живость» до конца, но за один
     /// анализ, а не за раунд на каждое звено цепочки мёртвых копий
     /// (`luaV_execute`: 16 раундов живости → один).
+    ///
+    /// Мёртвое присваивание с делением, которое может отказать, уходит,
+    /// только если равное деление вычисляет оставшаяся инструкция
+    /// ([`traps`]); иначе первое такое в блоке остаётся, и анализ
+    /// повторяется (оставленное держит свои операнды живыми).
     pub(super) fn dce(&mut self) {
-        let n = self.vars.len();
         let nblk = self.nb + 1;
-        let removable: Vec<Vec<bool>> = (0..nblk)
+        let mut removable: Vec<Vec<bool>> = (0..nblk)
             .map(|b| self.code[b].iter().map(|&ins| self.removable(b, ins).is_some()).collect())
             .collect();
+        let mut round = 0;
+        let keeps = loop {
+            let keeps = self.dce_keeps(&removable);
+            let pinned = self.uncovered_traps(&keeps, round >= traps::TRAP_ROUNDS);
+            if pinned.is_empty() {
+                break keeps;
+            }
+            for (b, k) in pinned {
+                removable[b][k] = false;
+            }
+            round += 1;
+        };
+        let mut removed = 0usize;
+        let mut marks = 0usize;
+        for (b, keep) in keeps.into_iter().enumerate() {
+            let code = std::mem::take(&mut self.code[b]);
+            let mut kept = Vec::with_capacity(code.len());
+            for (k, ins) in code.into_iter().enumerate() {
+                if keep[k] {
+                    kept.push(ins);
+                    continue;
+                }
+                match ins {
+                    Ins::Stmt(si) => {
+                        self.dead_stmt.insert((b as u32, si));
+                    }
+                    // Отметка `m = ⊥` — не присваивание C, не в счёт.
+                    Ins::Copy { src, .. } if self.is_bot(src) => marks += 1,
+                    Ins::Copy { .. } => {}
+                }
+                removed += 1;
+            }
+            self.code[b] = kept;
+        }
+        self.stats.dead_removed += removed - marks;
+    }
+
+    /// Какие инструкции оставить: неподвижная точка сильной живости при
+    /// удаляемых `removable`.
+    fn dce_keeps(&self, removable: &[Vec<bool>]) -> Vec<Vec<bool>> {
+        let n = self.vars.len();
+        let nblk = self.nb + 1;
         // Живость — по чтениям High: модель C выхода из SSA исполняет High
         // целиком (старшую половину `piece` тоже). Присваивание, которое
         // читает только то, чего печать не выводит, не печатается само
@@ -341,35 +393,12 @@ impl<'a> Cx<'a> {
                 }
             }
         }
-        let keeps: Vec<Vec<bool>> = (0..nblk)
+        (0..nblk)
             .map(|b| {
                 let mut keep: Vec<bool> = vec![true; self.code[b].len()];
                 let _ = scan(b, &live_in, Some(&mut keep));
                 keep
             })
-            .collect();
-        let mut removed = 0usize;
-        let mut marks = 0usize;
-        for (b, keep) in keeps.into_iter().enumerate() {
-            let code = std::mem::take(&mut self.code[b]);
-            let mut kept = Vec::with_capacity(code.len());
-            for (k, ins) in code.into_iter().enumerate() {
-                if keep[k] {
-                    kept.push(ins);
-                    continue;
-                }
-                match ins {
-                    Ins::Stmt(si) => {
-                        self.dead_stmt.insert((b as u32, si));
-                    }
-                    // Отметка `m = ⊥` — не присваивание C, не в счёт.
-                    Ins::Copy { src, .. } if self.is_bot(src) => marks += 1,
-                    Ins::Copy { .. } => {}
-                }
-                removed += 1;
-            }
-            self.code[b] = kept;
-        }
-        self.stats.dead_removed += removed - marks;
+            .collect()
     }
 }

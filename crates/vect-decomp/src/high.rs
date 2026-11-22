@@ -32,6 +32,7 @@ mod args;
 mod branch;
 mod builder;
 mod call;
+pub(crate) mod division;
 mod facts;
 pub use facts::slot_loads;
 use facts::*;
@@ -331,6 +332,17 @@ impl HighFunc {
     /// Паникует, если `id` получен от другой функции.
     pub fn expr(&self, id: ExprId) -> &ExprKind {
         &self.exprs[id.index()]
+    }
+
+    /// Операция `code(args)` может отказать как деление
+    /// ([`OpCode::division_may_trap`]): делитель (второй аргумент) — не
+    /// константа, при которой отказа нет. Одно правило для всех проходов,
+    /// которые выбрасывают или переносят выражения как чистые.
+    pub fn may_trap(&self, code: OpCode, args: &[ExprId]) -> bool {
+        code.division_may_trap(args.get(1).and_then(|&d| match self.expr(d) {
+            ExprKind::Const { value, size } => Some((*value, *size)),
+            _ => None,
+        }))
     }
 
     /// Блок по идентификатору. Построитель кладёт блоки в порядке их

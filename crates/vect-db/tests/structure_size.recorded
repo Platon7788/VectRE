@@ -1,6 +1,12 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (x86 64-by-32 division, 2026-11-22) — a division that may trap is no pure
+#   expression (2026-11-22): a dead quotient or remainder goes only when an equal division stays evaluated at the
+#   same point of the effects; lua-x64-Od computesizes keeps `v42 = v35 % v37` (the kept quotient's condition reads
+#   `*s16`, which may fault before it). lua-x64-Od bytes 2692873->2692944. goto and copied unchanged. Oracle 2''
+#   diverged 0.
+#
 # Net change vs the previous record (where the width of a return comes from, 2026-11-22) — x86 64-by-32 division
 #   (2026-11-22): `cdq; idiv` and `xor edx, edx; div` of 4-byte values print as the 4-byte `/` and `%` instead of a
 #   wide `uint64_t` division; a quotient or remainder left in the unread upper lane of a reused register slot drops
@@ -612,7 +618,7 @@ lua-x64-O2.exe	test_then_block	5	151	7533	BuilderLimit
 lua-x64-O2.exe	tmove	3	75	4526	BuilderLimit
 lua-x64-O2.exe	utflen	2	200	6983	BuilderLimit
 lua-x64-O2.exe	warnfon	1	18	1906	BuilderLimit
-lua-x64-Od.exe	*	135	4184	2692873	
+lua-x64-Od.exe	*	135	4184	2692944	
 lua-x64-Od.exe	add_value	1	19	4298	BuilderLimit
 lua-x64-Od.exe	addliteral	1	0	8529	BuilderLimit
 lua-x64-Od.exe	adjust_assign	1	16	5774	BuilderLimit

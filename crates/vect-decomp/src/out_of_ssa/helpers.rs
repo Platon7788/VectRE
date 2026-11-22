@@ -252,22 +252,47 @@ pub(super) fn printed_vars(
     out
 }
 
-/// Выражение без чтений памяти и интринсиков: его можно не вычислять.
-pub(super) fn expr_pure(high: &HighFunc, id: ExprId) -> bool {
+/// Что вычисление выражения делает сверх значения.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Effect {
+    /// Ничего: выражение можно не вычислять.
+    None,
+    /// Только деления, которые могут отказать ([`HighFunc::may_trap`]):
+    /// выражение можно не вычислять, если равное деление остаётся
+    /// ([`Cx::dce`]).
+    Traps,
+    /// Чтение памяти или интринсик: вычислять всегда.
+    Other,
+}
+
+/// [`Effect`] выражения `id`.
+pub(super) fn expr_effect(high: &HighFunc, id: ExprId) -> Effect {
     let mut stack = vec![id];
     let mut seen: FxHashSet<ExprId> = FxHashSet::default();
+    let mut effect = Effect::None;
     while let Some(e) = stack.pop() {
         if !seen.insert(e) {
             continue;
         }
         match high.expr(e) {
             ExprKind::Const { .. } | ExprKind::Var(_) => {}
-            ExprKind::Load { .. } => return false,
-            ExprKind::Op { code: OpCode::Intrinsic(_), .. } => return false,
-            ExprKind::Op { args, .. } => stack.extend(args.iter().copied()),
+            ExprKind::Load { .. } => return Effect::Other,
+            ExprKind::Op { code: OpCode::Intrinsic(_), .. } => return Effect::Other,
+            ExprKind::Op { code, args, .. } => {
+                if high.may_trap(*code, args) {
+                    effect = Effect::Traps;
+                }
+                stack.extend(args.iter().copied());
+            }
         }
     }
-    true
+    effect
+}
+
+/// Выражение без чтений памяти, интринсиков и делений, которые могут
+/// отказать: его можно не вычислять.
+pub(super) fn expr_pure(high: &HighFunc, id: ExprId) -> bool {
+    expr_effect(high, id) == Effect::None
 }
 
 /// Выражения дерева регионов: условия, значения `switch`, возвраты, цели

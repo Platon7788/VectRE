@@ -120,6 +120,9 @@ fn operand(
             (expr_size(high, args[0]) <= w.narrow).then_some(Narrow::Node(args[0]))
         }
         ExprKind::Const { value, .. } => narrow_const(*value, ext, w).map(Narrow::Const),
+        ExprKind::Op { code: OpCode::Copy, args, .. } if args.len() == 1 => {
+            operand(high, defs, args[0], ext, w, follow)
+        }
         ExprKind::Op { code: OpCode::Piece, args, .. } if args.len() == 2 => {
             let (hi, lo) = (args[0], args[1]);
             let ok = expr_size(high, lo) == w.narrow
@@ -210,19 +213,30 @@ fn half(high: &HighFunc, defs: &[Option<ExprId>], e: ExprId) -> Option<(ExprId, 
     }
 }
 
-/// A zero of any width, possibly extended or held by a variable, or `x ^
-/// x`/`x - x` (`xor edx, edx` before the lifter folds it) of a defined `x`:
-/// a parameter or a variable with a dominating definition — an undefined
-/// read must not vanish into a zero.
+/// A zero of any width, possibly copied, extended or held by a variable,
+/// or `x ^ x`/`x - x` (`xor edx, edx` before the lifter folds it) or `x &
+/// 0` ([`identities::absorbed`]) of a defined `x`: a parameter or a
+/// variable with a dominating definition — an undefined read must not
+/// vanish into a zero.
 fn is_zero(high: &HighFunc, defs: &[Option<ExprId>], e: ExprId, hops: usize) -> bool {
     match high.expr(e) {
-        ExprKind::Const { value: 0, .. } => true,
+        ExprKind::Const { value, size } => {
+            matches!(size, 1 | 2 | 4 | 8 | 16) && const_in_width(*value, *size) == 0
+        }
         ExprKind::Op { code: OpCode::IntZExt | OpCode::IntSExt, args, size }
             if args.len() == 1 && expr_size(high, args[0]) <= *size =>
         {
             is_zero(high, defs, args[0], hops)
         }
-        ExprKind::Op { code, args, .. } if identities::zero(high, *code, args) => {
+        // A copy keeps its width: one between widths is no copy.
+        ExprKind::Op { code: OpCode::Copy, args, size }
+            if args.len() == 1 && expr_size(high, args[0]) == *size =>
+        {
+            is_zero(high, defs, args[0], hops)
+        }
+        ExprKind::Op { code, args, size }
+            if identities::absorbed(high, *code, args, *size) == Some(0) =>
+        {
             defined(high, defs, e, SAME_DEPTH)
         }
         _ if hops > 0 => half(high, defs, e).is_some_and(|(x, _)| is_zero(high, defs, x, hops - 1)),
@@ -253,7 +267,10 @@ fn sign_of(
                 && semantic::subpiece_offset(high, args) == Some(u64::from(n))
                 && matches!(high.expr(args[0]),
                     ExprKind::Op { code: OpCode::IntSExt, args: inner, size }
-                        if *size == 2 * n && inner.len() == 1 && matches_lo(inner[0])) =>
+                        if *size == 2 * n
+                            && inner.len() == 1
+                            && expr_size(high, inner[0]) == n
+                            && matches_lo(inner[0])) =>
         {
             true
         }
@@ -261,6 +278,7 @@ fn sign_of(
             if args.len() == 2
                 && matches!(high.expr(args[1]), ExprKind::Const { value, .. }
                     if *value == u64::from(8 * n - 1))
+                && expr_size(high, args[0]) == n
                 && matches_lo(args[0]) =>
         {
             true

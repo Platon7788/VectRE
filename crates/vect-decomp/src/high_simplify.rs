@@ -4,6 +4,13 @@
 //! лист; `Call` — оператор блока и в граф не попадает. После `Runner` лучший терм
 //! записывается обратно, затем [`Meter::spend_egraph`] — превышение лимита не откатывает
 //! упрощение.
+//!
+//! Правило, которое выбрасывает операнд (`x * 0`, `(x + y) - y`, младшая часть
+//! `Piece`), может выбросить и деление, которое отказывает
+//! ([`crate::high::HighFunc::may_trap`]). Отказ не теряется ([`traps`]): деление,
+//! которое корень оператора вычислял безусловно, а упрощённый — нет, встаёт
+//! перед оператором присваиванием (выход из SSA уберёт его, если равное
+//! деление осталось); корень, потерявший условное деление, не упрощается.
 
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
@@ -19,6 +26,8 @@ use vect_ir::OpCode;
 
 use crate::budget::{Exhausted, Meter};
 use crate::high::{CallTarget, ExprId, ExprKind, HighFunc, Stmt, TypeHint, VarId};
+
+mod traps;
 
 egg::define_language! {
     enum HighLang {
@@ -160,19 +169,24 @@ fn simplify_with(
         }
     }
     let runner = runner.run(rules);
-    let extracted: Vec<RecExpr<HighLang>> = {
-        let extractor = Extractor::new(&runner.egraph, HighCost);
-        runner.roots.iter().map(|&id| extractor.find_best(id).1).collect()
-    };
+    let extractor = Extractor::new(&runner.egraph, HighCost);
+    let extracted: Vec<RecExpr<HighLang>> =
+        runner.roots.iter().map(|&id| extractor.find_best(id).1).collect();
     let mut map = FxHashMap::default();
-    for (root, best) in roots.iter().copied().zip(extracted) {
+    let mut lost = Vec::new();
+    for ((root, best), &class) in roots.iter().copied().zip(extracted).zip(&runner.roots) {
         // Терм, который не опускается обратно в High (не должно случаться:
         // экстрактор строит его из наших же узлов), оставляет корень как был.
-        if let Some(e) = intern_recexpr(high, &best, &ops) {
+        let Some(e) = intern_recexpr(high, &best, &ops) else { continue };
+        if let Some(l) = traps::lost(high, &runner.egraph, &extractor, &mut ops, root, class) {
             map.insert(root, e);
+            lost.push((root, l));
         }
     }
+    drop(extractor);
+    let placed = traps::placements(high, &mut map, &lost);
     remap(high, &map);
+    traps::repair(high, &placed);
     if matches!(runner.stop_reason, Some(StopReason::TimeLimit(_))) {
         return Err(Exhausted::Wall(meter.budget().wall.unwrap_or(Duration::MAX)));
     }

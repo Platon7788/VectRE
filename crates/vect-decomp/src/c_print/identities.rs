@@ -23,7 +23,8 @@ pub(super) fn absorbed(high: &HighFunc, code: OpCode, args: &[ExprId], size: u16
     pure(high, other).then_some(value)
 }
 
-/// Выражение без чтений памяти (и без интринсиков): его можно не печатать.
+/// Выражение без чтений памяти, интринсиков и делений, которые могут
+/// отказать ([`HighFunc::may_trap`]): его можно не печатать.
 pub(super) fn pure(high: &HighFunc, id: ExprId) -> bool {
     let mut stack = vec![id];
     let mut seen = HashSet::new();
@@ -38,14 +39,9 @@ pub(super) fn pure(high: &HighFunc, id: ExprId) -> bool {
             ExprKind::Const { .. } | ExprKind::Var(_) => {}
             ExprKind::Load { .. } => return false,
             ExprKind::Op { code, args, size } => {
-                if matches!(
-                    code,
-                    OpCode::Intrinsic(_)
-                        | OpCode::IntDiv
-                        | OpCode::IntSDiv
-                        | OpCode::IntRem
-                        | OpCode::IntSRem
-                ) || semantic::needs_boundary(high, *code, args, *size)
+                if matches!(code, OpCode::Intrinsic(_))
+                    || high.may_trap(*code, args)
+                    || semantic::needs_boundary(high, *code, args, *size)
                 {
                     return false;
                 }
