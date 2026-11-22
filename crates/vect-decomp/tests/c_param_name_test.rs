@@ -291,3 +291,214 @@ fn a_parameter_load_the_printer_cannot_prove_unchanged_is_a_local() {
     let refused = c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal);
     assert!(!refused, "{:?}\n{}", c.diagnostics, c.text);
 }
+
+/// x86 with an EBP frame: the loop updates the argument slot itself
+/// (`mov eax, [ebp+8]; …; mov [ebp+8], edx`). From the second iteration on
+/// the loop head's load reads the store of the previous one, and the load
+/// after the loop reads the last store: neither is `a0`. Each load is read
+/// twice, the shape High names after the parameter when it may.
+#[test]
+fn x86_a_loop_carried_write_into_the_argument_slot_is_not_the_parameter() {
+    let out = c_of(32, &[], |a| {
+        let mut top = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.mov(ecx, 10)?;
+        a.set_label(&mut top)?;
+        a.mov(eax, dword_ptr(ebp + 8))?;
+        a.mov(edx, eax)?;
+        a.add(edx, ecx)?;
+        a.add(edx, eax)?;
+        a.mov(dword_ptr(ebp + 8), edx)?;
+        a.mov(eax, ecx)?;
+        a.dec(ecx)?;
+        a.jne(top)?;
+        a.mov(edx, dword_ptr(ebp + 8))?;
+        a.mov(eax, edx)?;
+        a.imul_2(eax, edx)?;
+        a.mov(edx, ecx)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    assert_never_assigns_a_parameter(&out);
+    let t = &out.text;
+    assert_eq!(out.params, 0, "{t}");
+    // `a0` appears only as the slot's entry value, never as a value read
+    // inside or after the loop.
+    let uses: Vec<&str> = t
+        .lines()
+        .skip_while(|l| !l.starts_with("uint32_t sub_"))
+        .skip(1)
+        .filter(|l| l.contains("a0"))
+        .collect();
+    assert!(uses.iter().all(|l| l.trim_end().ends_with("s4 = a0;")), "{uses:?}\n{t}");
+    assert!(!t.contains("return a0;"), "{t}");
+}
+
+/// The printer binds a read-only argument slot to `aN` only while no
+/// variable named `aN` is assigned anything else (`FrameUse::bind_params`
+/// `reassigned`). Out of SSA keeps a parameter class whose one definition is
+/// a load (it may be the parameter's own reload), so `a0 = <global>;`
+/// reaches the printer: a later read of the slot is the slot (`s4`), not
+/// `a0`, which by then would mean the global. The assignment itself is
+/// refused ([`parameter_writes`]).
+#[test]
+fn a_reassigned_parameter_variable_keeps_its_slot_unbound() {
+    let abi = Abi::for_bits(32);
+    let mut sig = Signature::bottom(&abi);
+    sig.params.push(Param {
+        index: 0,
+        loc: ParamLoc::Stack { offset: 4 },
+        kind: ValueKind::Int,
+        size: 4,
+        confidence: Confidence::Confirmed,
+    });
+    let mut h = HighFunc::empty();
+    let hint = TypeHint::Unknown { size: 4 };
+    let a0 = h.intern_var("a0".into(), hint, VarOrigin::Param { index: 0 });
+    let addr = h.intern(ExprKind::Const { value: 0, size: 4 });
+    let slot = AliasClass::Frame { offset: 4 };
+    let load = h.intern(ExprKind::Load { addr, size: 4, class: slot });
+    let global = h.intern(ExprKind::Const { value: 0x40_5000, size: 4 });
+    let class = AliasClass::Global { addr: 0x40_5000 };
+    let other = h.intern(ExprKind::Load { addr: global, size: 4, class });
+    let read = h.intern(ExprKind::Var(a0));
+    let id = BlockId::after([]);
+    h.entry = Some(id);
+    h.blocks.push(HighBlock {
+        id,
+        start: 0x40_1000,
+        end: 0x40_1010,
+        succs: vec![],
+        preds: vec![],
+        stmts: vec![
+            Stmt::Assign { dst: a0, src: other, addr: 0x40_1000 },
+            Stmt::Call {
+                target: CallTarget::Direct(0x40_2000),
+                args: vec![load],
+                ret: None,
+                addr: 0x40_1004,
+            },
+            Stmt::Call {
+                target: CallTarget::Direct(0x40_3000),
+                args: vec![read],
+                ret: None,
+                addr: 0x40_1008,
+            },
+        ],
+    });
+    let mut tree = Structured::empty();
+    tree.root = Some(tree.intern(Region::Leaf(id)));
+    let c = emit_c(&h, &tree, &sig, 0x40_1000, 32, None);
+    let t = &c.text;
+    let first = t.lines().find(|l| l.contains("sub_402000(")).expect(t);
+    assert!(first.contains("(s4)"), "{t}");
+    let refused = c.diagnostics.iter().any(|d| {
+        d.kind == DiagnosticKind::Refusal && d.message.contains("параметру присваивается")
+    });
+    assert!(refused, "{:?}\n{t}", c.diagnostics);
+}
+
+/// A Win64 home slot read at two overlapping widths lives in byte storage:
+/// its storage is not initialised from the register parameter (the callee
+/// has not spilled into it), so both reads stay undefined.
+#[test]
+fn x64_a_memory_backed_home_slot_is_not_initialised_from_the_parameter() {
+    let out = c_of(64, &[reg_param(0, vect_decomp::abi::RCX)], |a| {
+        a.mov(rax, qword_ptr(rsp + 8))?;
+        a.movzx(edx, byte_ptr(rsp + 9))?;
+        a.add(rax, rdx)?;
+        a.ret()
+    });
+    let t = &out.text;
+    assert!(t.contains("__vect_frame_load"), "home slot must be byte storage:\n{t}");
+    assert!(!t.contains("__vect_frame_store8(__vect_frame_s8") && !t.contains(", a0)"), "{t}");
+    assert!(
+        out.diagnostics.iter().any(|d| d.kind == DiagnosticKind::UndefinedRead),
+        "{:?}\n{t}",
+        out.diagnostics
+    );
+}
+
+/// The printer's own check of a loop-carried write (`FrameUse::pristine`):
+/// High named the loop head's load `a0`, but the store at the end of the
+/// loop body reaches it through the back edge. From the second iteration on
+/// the load reads that store, so it is a local, and the call reads it —
+/// never `a0`.
+#[test]
+fn a_parameter_load_a_loop_carried_store_reaches_is_a_local() {
+    let abi = Abi::for_bits(32);
+    let mut sig = Signature::bottom(&abi);
+    sig.params.push(Param {
+        index: 0,
+        loc: ParamLoc::Stack { offset: 4 },
+        kind: ValueKind::Int,
+        size: 4,
+        confidence: Confidence::Confirmed,
+    });
+    let mut h = HighFunc::empty();
+    let hint = TypeHint::Unknown { size: 4 };
+    let a0 = h.intern_var("a0".into(), hint, VarOrigin::Param { index: 0 });
+    let more = h.intern_var("v1".into(), hint, VarOrigin::Scratch);
+    let addr = h.intern(ExprKind::Const { value: 0, size: 4 });
+    let slot = AliasClass::Frame { offset: 4 };
+    let load = h.intern(ExprKind::Load { addr, size: 4, class: slot });
+    let seven = h.intern(ExprKind::Const { value: 7, size: 4 });
+    let read = h.intern(ExprKind::Var(a0));
+    let cond = h.intern(ExprKind::Var(more));
+    let ids = [BlockId::after([])];
+    let ids = [ids[0], BlockId::after(ids)];
+    let ids = [ids[0], ids[1], BlockId::after(ids)];
+    let bodies = [
+        vec![Stmt::Branch { cond: None, taken: ids[1], fall: None, leave: None, addr: 0x40_1000 }],
+        vec![
+            Stmt::Assign { dst: a0, src: load, addr: 0x40_1010 },
+            Stmt::Call {
+                target: CallTarget::Direct(0x40_2000),
+                args: vec![read],
+                ret: Some(more),
+                addr: 0x40_1014,
+            },
+            Stmt::Store { addr, val: seven, size: 4, class: slot, addr_insn: 0x40_1018 },
+            Stmt::Branch {
+                cond: Some(cond),
+                taken: ids[1],
+                fall: Some(ids[2]),
+                leave: None,
+                addr: 0x40_101c,
+            },
+        ],
+        vec![Stmt::Return { val: None, addr: 0x40_1020 }],
+    ];
+    let edges: [(Vec<usize>, Vec<usize>); 3] =
+        [(vec![], vec![1]), (vec![0, 1], vec![1, 2]), (vec![1], vec![])];
+    for (i, stmts) in bodies.into_iter().enumerate() {
+        h.blocks.push(HighBlock {
+            id: ids[i],
+            start: 0x40_1000 + i as u64 * 16,
+            end: 0x40_100f + i as u64 * 16,
+            preds: edges[i].0.iter().map(|&j| ids[j]).collect(),
+            succs: edges[i].1.iter().map(|&j| ids[j]).collect(),
+            stmts,
+        });
+    }
+    h.entry = Some(ids[0]);
+    let mut tree = Structured::empty();
+    let head = tree.intern(Region::Leaf(ids[0]));
+    let body = tree.intern(Region::Leaf(ids[1]));
+    let looped = tree.intern(Region::DoWhile { cond, body });
+    let tail = tree.intern(Region::Leaf(ids[2]));
+    let done = tree.intern(Region::Return { val: None });
+    tree.root = Some(tree.intern(Region::Seq(vec![head, looped, tail, done])));
+    let c = emit_c(&h, &tree, &sig, 0x40_1000, 32, None);
+    let t = &c.text;
+    let writes = parameter_writes(t).expect("parses");
+    assert!(
+        writes.is_empty(),
+        "{writes:?}
+{t}"
+    );
+    let call = t.lines().find(|l| l.contains("sub_402000(")).expect(t);
+    assert!(!call.contains("(a0)"), "{t}");
+    assert!(t.lines().any(|l| l.trim().ends_with(" = s4;")), "{t}");
+}

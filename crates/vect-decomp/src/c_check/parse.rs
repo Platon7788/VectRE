@@ -20,6 +20,11 @@ pub(super) struct Func {
     /// Определены на входе: параметры (объявления с инициализатором — первые
     /// операторы `body`).
     pub entry_defs: Vec<usize>,
+    /// Parameters the body declares: a `double aN_f` of the header becomes
+    /// `uint64_t aN = __vect_f64_to_bits(aN_f);` (`c_print` `fp`), and `aN`
+    /// is the parameter's name from then on — `(name, line of that
+    /// declaration)`.
+    pub body_params: Vec<(usize, u32)>,
     pub body: Vec<S>,
 }
 
@@ -187,6 +192,7 @@ pub(super) fn parse(text: &str) -> Result<Func, CheckSkip> {
     }
     // Объявления — подряд в начале тела, отступ ровно 4.
     let mut body = Vec::new();
+    let mut body_params = Vec::new();
     while p.pos < p.lines.len() {
         let (no, ref raw) = p.lines[p.pos];
         if let Some((name, size)) = frame_memory::array_declaration(raw) {
@@ -201,6 +207,9 @@ pub(super) fn parse(text: &str) -> Result<Func, CheckSkip> {
         let init = init.map(str::to_owned);
         p.pos += 1;
         let i = p.declare(&name);
+        if init.as_deref().is_some_and(|init| float_param_entry(&name, init, &p, &entry_defs)) {
+            body_params.push((i, no));
+        }
         if let Some(init) = init {
             let reads = p.reads(&init, no);
             body.push(S::Simple { reads, def: Some(i), ends: false, line: no });
@@ -212,7 +221,20 @@ pub(super) fn parse(text: &str) -> Result<Func, CheckSkip> {
         return Err(CheckSkip::Unparsed { line: no, text });
     }
     body.extend(rest);
-    Ok(Func { names: p.names, declared: p.declared, entry_defs, body })
+    Ok(Func { names: p.names, declared: p.declared, entry_defs, body_params, body })
+}
+
+/// `NAME = __vect_f64_to_bits(NAME_f)` with `NAME_f` a header parameter and
+/// `NAME` a parameter name `aN`: the entry bits of a `double` parameter
+/// ([`Func::body_params`]).
+fn float_param_entry(name: &str, init: &str, p: &Parser, entry_defs: &[usize]) -> bool {
+    let is_param_name = name
+        .strip_prefix('a')
+        .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()));
+    let float = format!("{name}_f");
+    is_param_name
+        && init == format!("__vect_f64_to_bits({float})")
+        && p.index.get(&float).is_some_and(|i| entry_defs.contains(i))
 }
 
 /// Имена параметров: последний идентификатор каждого элемента последнего

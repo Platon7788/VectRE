@@ -419,3 +419,28 @@ fn a_parameter_assigned_anywhere_in_the_body_is_reported() {
     assert!(parameter_writes(&c.replace("            a0 = v3 + 1;\n", "")).unwrap().is_empty());
     assert!(matches!(parameter_writes("/* empty */\n"), Err(CheckSkip::NoFunction)));
 }
+
+/// A `double aN_f` parameter is read through the `uint64_t aN` its entry
+/// declaration makes: that declaration is no write, a later `aN = …` is.
+#[test]
+fn a_float_parameter_assigned_after_its_entry_bits_is_reported() {
+    let c = "uint64_t f(double a0_f, uint64_t a1) {
+    uint64_t a0 = __vect_f64_to_bits(a0_f);
+    uint64_t v3;
+    v3 = a0 + a1;
+    a0 = v3;
+    return a0;
+}
+";
+    let writes = parameter_writes(c).unwrap();
+    assert_eq!(writes, [ParameterWrite { name: "a0".into(), line: 5 }]);
+    // The entry declaration alone assigns nothing.
+    assert!(parameter_writes(&c.replace("    a0 = v3;\n", "")).unwrap().is_empty());
+    // A local initialised the same way from no header `double` is no
+    // parameter: `a2_f` is not in the header.
+    let local = c.replace("    a0 = v3;\n", "").replace(
+        "    uint64_t v3;\n",
+        "    uint64_t v3;\n    uint64_t a2 = __vect_f64_to_bits(a2_f);\n    a2 = v3;\n",
+    );
+    assert!(parameter_writes(&local).unwrap().is_empty());
+}

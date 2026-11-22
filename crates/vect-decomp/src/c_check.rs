@@ -108,14 +108,21 @@ pub fn undefined_reads(text: &str) -> Result<Vec<UndefinedRead>, CheckSkip> {
 
 /// Every statement of the printed C that assigns a parameter
 /// ([`ParameterWrite`]), in line order.
+///
+/// A parameter is a name of the header or the `uint64_t aN` the body
+/// declares from a header `double aN_f` (`aN = __vect_f64_to_bits(aN_f);`):
+/// that one initialising declaration is no write, any later definition is.
 pub fn parameter_writes(text: &str) -> Result<Vec<ParameterWrite>, CheckSkip> {
     let func = parse::parse(text)?;
+    let is_param = |d: usize, line: u32| {
+        func.entry_defs.contains(&d) || func.body_params.iter().any(|&(p, at)| p == d && at != line)
+    };
     let mut out = Vec::new();
     let mut stack: Vec<&[parse::S]> = vec![&func.body];
     while let Some(body) = stack.pop() {
         for s in body {
             match s {
-                parse::S::Simple { def: Some(d), line, .. } if func.entry_defs.contains(d) => {
+                parse::S::Simple { def: Some(d), line, .. } if is_param(*d, *line) => {
                     out.push(ParameterWrite { name: func.names[*d].clone(), line: *line });
                 }
                 parse::S::If { then, els, .. } => {
