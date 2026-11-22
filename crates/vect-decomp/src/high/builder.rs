@@ -36,6 +36,7 @@ impl<'a> Builder<'a> {
             merge_writes: Vec::new(),
             callee_writes: Vec::new(),
             tail_arg_stores: Vec::new(),
+            param_slots: ParamSlots::new(ssa, frame, abi, self_sig),
         }
     }
 
@@ -80,16 +81,21 @@ impl<'a> Builder<'a> {
         if let Some(offset) = self.load_frame_offset(index) {
             // Only a load of the whole parameter is the parameter: a byte of
             // a stack `int` (`mov cl, [ebp+0Ch]`) named `a1` would be read
-            // by eval at the parameter's width.
+            // by eval at the parameter's width. And only one no write can
+            // reach first: a reload of a spill into the dead argument slot
+            // is not the parameter ([`ParamSlots`]).
+            let unchanged = self.defs[index]
+                .is_some_and(|(b, o)| self.param_slots.pristine(offset, b as usize, o as usize));
             match self.sig_param_stack(offset) {
-                Some((i, size)) if size == def.size => {
+                Some((i, size)) if size == def.size && unchanged => {
                     return (
                         format!("a{i}"),
                         VarOrigin::Param { index: i },
                         TypeHint::Unknown { size },
                     );
                 }
-                // A part of a parameter is neither it nor a frame variable.
+                // A part of a parameter, or a load a write may reach first, is
+                // neither the parameter nor a frame variable.
                 Some(_) => {}
                 None if self.is_named_frame_slot(offset) => {
                     return (frame_var_name(offset), VarOrigin::Frame { offset }, hint);

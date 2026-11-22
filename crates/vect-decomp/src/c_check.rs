@@ -45,6 +45,21 @@ pub struct UndefinedRead {
     pub line: u32,
 }
 
+/// An assignment to a parameter in the printed C (`a0 = v5;`).
+///
+/// A parameter name means the parameter's entry value wherever it appears:
+/// the printer reads a bound argument slot as `aN`
+/// and aliases never-reassigned copies of `aN` to it. A statement that
+/// assigns `aN` gives one name two values, so the printed C never contains
+/// one — the printer refuses when it does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParameterWrite {
+    /// The parameter's name (`a0`).
+    pub name: String,
+    /// 1-based line of the assignment.
+    pub line: u32,
+}
+
 /// Почему проверка не вынесла вердикт.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckSkip {
@@ -89,4 +104,32 @@ pub(crate) fn arrays_passed_to_calls(text: &str) -> std::collections::HashSet<St
 pub fn undefined_reads(text: &str) -> Result<Vec<UndefinedRead>, CheckSkip> {
     let func = parse::parse(text)?;
     flow::check(&func)
+}
+
+/// Every statement of the printed C that assigns a parameter
+/// ([`ParameterWrite`]), in line order.
+pub fn parameter_writes(text: &str) -> Result<Vec<ParameterWrite>, CheckSkip> {
+    let func = parse::parse(text)?;
+    let mut out = Vec::new();
+    let mut stack: Vec<&[parse::S]> = vec![&func.body];
+    while let Some(body) = stack.pop() {
+        for s in body {
+            match s {
+                parse::S::Simple { def: Some(d), line, .. } if func.entry_defs.contains(d) => {
+                    out.push(ParameterWrite { name: func.names[*d].clone(), line: *line });
+                }
+                parse::S::If { then, els, .. } => {
+                    stack.push(then);
+                    stack.extend(els.as_deref());
+                }
+                parse::S::While { body, .. }
+                | parse::S::DoWhile { body, .. }
+                | parse::S::For { body, .. }
+                | parse::S::Switch { body, .. } => stack.push(body),
+                _ => {}
+            }
+        }
+    }
+    out.sort_by_key(|w| w.line);
+    Ok(out)
 }

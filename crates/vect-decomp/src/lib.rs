@@ -40,10 +40,13 @@ pub mod structure;
 mod structure_build;
 mod structure_eval;
 mod switch_sel;
+mod write_reach;
 
 pub use abi::{Abi, Convention};
 pub use budget::{Budget, Exhausted, Meter, Profile};
-pub use c_check::{CHECK_BITS, CheckSkip, UndefinedRead, undefined_reads};
+pub use c_check::{
+    CHECK_BITS, CheckSkip, ParameterWrite, UndefinedRead, parameter_writes, undefined_reads,
+};
 pub use c_print::{
     Decompiled, MAX_C_BYTES, Span, Symbol, SymbolSpan, emit_c, emit_c_capped, emit_c_full,
     emit_c_named, types_for_func,

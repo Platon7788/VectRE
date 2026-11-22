@@ -176,9 +176,7 @@ pub(super) fn declare_helpers(p: &mut Printer, sig: &Signature) {
     for &offset in p.frame.slots.keys().filter(|&&k| p.frame.memory.backed(k)) {
         if offset == 0 {
             sizes.insert(p.abi.ptr);
-        } else if let Some(i) = param_index_at(offset, &p.abi, sig)
-            && let Some(param) = sig.params.iter().find(|p| p.index == i)
-        {
+        } else if let Some(param) = stack_param_at(offset, sig) {
             sizes.insert(param.size);
         }
     }
@@ -250,12 +248,9 @@ pub(super) fn initializers(p: &mut Printer, sig: &Signature) {
         let initial = if offset == 0 {
             Some((p.abi.ptr.min(slot_size), format!("{RETURN_ADDRESS}()")))
         } else {
-            param_index_at(offset, &p.abi, sig).and_then(|i| {
-                sig.params
-                    .iter()
-                    .find(|p| p.index == i)
-                    .map(|p| (p.size.min(slot_size), format!("a{i}")))
-            })
+            // Only an incoming stack argument holds the parameter at entry;
+            // a Win64 home slot holds nothing until the callee spills.
+            stack_param_at(offset, sig).map(|q| (q.size.min(slot_size), format!("a{}", q.index)))
         };
         if let Some((size, value)) = initial.filter(|(s, _)| matches!(s, 1 | 2 | 4 | 8))
             && let Some((area, displacement)) = p.frame.memory.at(offset, size)

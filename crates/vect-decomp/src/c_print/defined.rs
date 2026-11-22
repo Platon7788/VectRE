@@ -4,7 +4,7 @@
 //! диагностикой [`DiagnosticKind::UndefinedRead`] с причиной, и ответ
 //! перестаёт быть полным.
 use super::*;
-use crate::c_check::{CheckSkip, UndefinedRead, undefined_reads};
+use crate::c_check::{CheckSkip, UndefinedRead, parameter_writes, undefined_reads};
 
 /// Причина чтения массива кадра, чей адрес `&массив[d]` передан вызову:
 /// после вызова определены байты `[d, верх)` (вызываемый пишет в тот же
@@ -144,6 +144,39 @@ pub(super) fn check(p: &mut Printer, high: &HighFunc) {
         kind: DiagnosticKind::UndefinedRead,
         addr,
         message: format!("печать C: чтение без определения на каком-то пути: {}", parts.join("; ")),
+    });
+}
+
+/// Second invariant of the printed text: no statement assigns a parameter
+/// ([`crate::ParameterWrite`]). `aN` means the entry value wherever it is
+/// printed — a bound argument slot, an alias of an unchanged copy — so an
+/// assignment would give the one name two values. Out-of-SSA and the frame
+/// never print one; if a statement does, the answer is refused rather than
+/// read with the wrong meaning.
+pub(super) fn check_parameter_writes(p: &mut Printer) {
+    if p.truncated {
+        return;
+    }
+    let Ok(writes) = parameter_writes(&p.text) else { return };
+    let Some(first) = writes.first() else { return };
+    let addr = p
+        .spans
+        .iter()
+        .find(|s| s.line == first.line)
+        .and_then(|s| s.addrs.first().copied())
+        .unwrap_or(p.func_addr);
+    let named: Vec<String> =
+        writes.iter().take(NAMED).map(|w| format!("{} (строка {})", w.name, w.line)).collect();
+    let more = writes.len().saturating_sub(NAMED);
+    let tail = if more > 0 { format!(" и ещё {more}") } else { String::new() };
+    p.diagnostics.push(Diagnostic {
+        kind: DiagnosticKind::Refusal,
+        addr,
+        message: format!(
+            "печать C: параметру присваивается значение — имя параметра значило бы и вход, \
+             и присвоенное: {}{tail}",
+            named.join(", ")
+        ),
     });
 }
 

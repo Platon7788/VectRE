@@ -293,9 +293,16 @@ fn emit_c_impl(
         },
     );
     p.frame = FrameUse::find(high, st, &p.abi, &returns, &lowered.prologue, sig, declared);
-    p.frame.bind_params(high, &p.abi, sig);
+    p.frame.bind_params(high, &p.abi, sig, &lowered.prologue);
     p.frame.dead = dead::find(high, st, &p.abi, &p.frame, &lowered.prologue, &returns);
     memory::snapshots(&mut lowered.high, &p.frame.memory);
+    frame_slots::localize_unproven_param_loads(
+        &mut lowered.high,
+        &p.frame,
+        &p.abi,
+        sig,
+        &lowered.prologue,
+    );
     // A local that is a parameter prints under its name ([`param_copies`]).
     let aliases =
         param_copies::find(&p, &lowered.high, st, &lowered.returns, &lowered.prologue, sig);
@@ -344,6 +351,7 @@ fn emit_c_impl(
     emit_region(&mut p, high, st, root, 1);
     p.write("}\n");
     defined::check(&mut p, high);
+    defined::check_parameter_writes(&mut p);
     p.finish()
 }
 

@@ -395,3 +395,27 @@ fn an_array_passed_to_a_call_that_may_not_run_stays_undefined() {
         }
     }
 }
+
+#[test]
+fn a_parameter_assigned_anywhere_in_the_body_is_reported() {
+    let c = "uint32_t f(uint32_t a0, uint32_t a1) {
+    uint32_t v3;
+    uint32_t s8 = a1;
+    v3 = a0;
+    while (1) {
+        if (v3 < 100) {
+            a0 = v3 + 1;
+        }
+        break;
+    }
+    s8 = a0;
+    return s8;
+}
+";
+    let writes = parameter_writes(c).unwrap();
+    assert_eq!(writes, [ParameterWrite { name: "a0".into(), line: 7 }]);
+    // A local copy of a parameter, a slot initialised from one and reads are
+    // no writes.
+    assert!(parameter_writes(&c.replace("            a0 = v3 + 1;\n", "")).unwrap().is_empty());
+    assert!(matches!(parameter_writes("/* empty */\n"), Err(CheckSkip::NoFunction)));
+}

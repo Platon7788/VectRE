@@ -370,10 +370,11 @@ fn a_float_parameter_never_takes_a_struct_pointer() {
     assert!(!has(&c, "struct point"), "{}", c.text);
 }
 
-/// `p += 8` in the body: a struct type on `p` would print `a0 = <integer>`
-/// against a struct pointer, so the parameter keeps its integer type.
+/// `p += 8` in the body: the C parameter is never assigned (a name means the
+/// entry value). The reassigned class is an integer local initialised from
+/// it, so `a0` keeps the struct pointer type and the local takes `+ 8`.
 #[test]
-fn a_reassigned_parameter_keeps_its_integer_type() {
+fn a_reassigned_parameter_is_an_integer_local() {
     let t = types(8);
     let proto = Prototype { params: vec![t.point_ptr], ..void_fn(&t) };
     let params = [int(reg(RCX), 8)];
@@ -381,8 +382,11 @@ fn a_reassigned_parameter_keeps_its_integer_type() {
     let sliced = types_for_func(&h, &t.store, Some(&proto));
     let sig = signature(64, Convention::Win64, &params);
     let c = emit_c(&h, &st, &sig, ENTRY, 64, Some(&sliced));
-    assert!(has(&c, "a0 = "), "{}", c.text);
-    assert!(!has(&c, "struct point"), "{}", c.text);
+    assert!(!has(&c, "a0 = "), "{}", c.text);
+    let copy = c.text.lines().map(str::trim).find(|l| l.ends_with(" = (uint64_t)a0;"));
+    let local = copy.and_then(|l| l.split(" = ").next()).expect(&c.text);
+    assert!(has(&c, &format!("uint64_t {local};")), "{}", c.text);
+    assert!(has(&c, &format!("{local} = {local} + 8;")), "{}", c.text);
     assert!(!has(&c, "a0->"), "{}", c.text);
     // Not reassigned: the same parameter is bound.
     let (h, st) = high(64, &params, &[(0, 4)], None);

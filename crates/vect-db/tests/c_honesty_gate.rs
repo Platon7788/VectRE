@@ -11,7 +11,13 @@
 //!   [`DiagnosticKind::UndefinedRead`] (инвариант печати);
 //! - строка C вне грамматики проверки (печать и проверка разошлись);
 //! - спан имени символа (C-SPAN, `Decompiled::symbols`) покрывает не то имя,
-//!   которое напечатано: `sub_…` функции или имя импорта её ячейки IAT.
+//!   которое напечатано: `sub_…` функции или имя импорта её ячейки IAT;
+//! - оператор, присваивающий параметру ([`vect_decomp::parameter_writes`]):
+//!   имя `aN` везде значит значение на входе (связанный слот аргумента,
+//!   псевдоним неизменной копии), и присваивание дало бы ему два значения —
+//!   выход из SSA делает такой класс локальной, кадр не связывает слот, печать
+//!   не пишет `aN = …` ни в одной функции, полной или нет (печать отказывает,
+//!   если напишет, но и отказ — провал ворот: регресс, не честная граница).
 //!
 //! Образы: весь корпус (`corpus/build/*.exe`) и, если задано,
 //! `VECTRE_HONESTY_IMAGES` — пути через `;` (образы владельца: reborn, lu4;
@@ -30,7 +36,9 @@ use std::path::{Path, PathBuf};
 
 use vect_db::queries::{Function, cfg, functions};
 use vect_db::{decompile, warm_closure};
-use vect_decomp::{CheckSkip, Decompiled, DiagnosticKind, Symbol, undefined_reads};
+use vect_decomp::{
+    CheckSkip, Decompiled, DiagnosticKind, Symbol, parameter_writes, undefined_reads,
+};
 
 #[derive(Default, Debug)]
 struct Tally {
@@ -56,6 +64,8 @@ struct Tally {
     symbols: usize,
     /// Спан не над своим именем — провал.
     bad_symbols: Vec<String>,
+    /// Присваивание параметру — провал.
+    param_writes: Vec<String>,
 }
 
 /// Спаны имён, текст которых — не имя их символа.
@@ -130,6 +140,20 @@ fn run(path: &Path, out_dir: Option<&Path>) -> Tally {
         t.symbols += p.value.symbols.len();
         for bad in bad_symbol_spans(&p.value, imports) {
             t.bad_symbols.push(format!("{stem} {addr:#x}: {bad}"));
+        }
+        if let Ok(writes) = parameter_writes(&p.value.text)
+            && !writes.is_empty()
+        {
+            let refused = p.diagnostics.iter().any(|d| {
+                d.kind == DiagnosticKind::Refusal && d.message.contains("параметру присваивается")
+            });
+            let what: Vec<String> =
+                writes.iter().map(|w| format!("{} (строка {})", w.name, w.line)).collect();
+            t.param_writes.push(format!(
+                "{stem} {addr:#x} done={} refused={refused}: {}",
+                p.done,
+                what.join(", ")
+            ));
         }
         let reads = match undefined_reads(&p.value.text) {
             Ok(r) => r,
@@ -235,6 +259,7 @@ fn printed_c_reads_only_defined_values() {
         total.unparsed.extend(t.unparsed.iter().cloned());
         total.symbols += t.symbols;
         total.bad_symbols.extend(t.bad_symbols.iter().cloned());
+        total.param_writes.extend(t.param_writes.iter().cloned());
         for (k, v) in &t.reasons {
             *total.reasons.entry(k.clone()).or_default() += v;
         }
@@ -258,6 +283,7 @@ fn printed_c_reads_only_defined_values() {
         total.symbols,
         total.bad_symbols.len()
     );
+    let _ = writeln!(report, "функций с присваиванием параметру: {}", total.param_writes.len());
     let _ = writeln!(report, "причины (имя в диагностике, первые 8 на функцию):");
     for (k, v) in &total.reasons {
         let _ = writeln!(report, "  {v:>6}  {k}");
@@ -271,6 +297,13 @@ fn printed_c_reads_only_defined_values() {
         "спан имени не над своим именем ({}):\n{}",
         total.bad_symbols.len(),
         show(&total.bad_symbols)
+    );
+    assert!(
+        total.param_writes.is_empty(),
+        "C присваивает параметру ({}):
+{}",
+        total.param_writes.len(),
+        show(&total.param_writes)
     );
     assert!(
         total.done_undefined.is_empty(),

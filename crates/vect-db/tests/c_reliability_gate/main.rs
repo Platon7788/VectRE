@@ -4,6 +4,7 @@ mod division_trap;
 mod operations;
 #[path = "../oracle3/mod.rs"]
 mod oracle3;
+mod param_names;
 #[path = "../helpers/pe_fixture.rs"]
 mod pe_fixture;
 mod scalar_fp;

@@ -140,6 +140,8 @@ pub(crate) use helpers::return_blocks;
 use helpers::*;
 mod liveness;
 mod lower;
+mod params;
+pub(crate) use params::integer_hint;
 mod reaching;
 use reaching::*;
 mod traps;
@@ -373,6 +375,7 @@ pub fn out_of_ssa_with(
                 limits.liveness_bits
             ),
         });
+        cx.demote_reassigned_params(false);
         cx.check_placement();
         return cx.finish();
     }
@@ -380,6 +383,7 @@ pub fn out_of_ssa_with(
     cx.coalesce(limits.interference_work);
     cx.drop_class_copies();
     cx.dce();
+    cx.demote_reassigned_params(true);
     cx.check();
     cx.finish()
 }

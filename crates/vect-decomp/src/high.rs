@@ -35,7 +35,9 @@ mod call;
 pub(crate) mod division;
 mod facts;
 pub use facts::slot_loads;
+mod param_slots;
 use facts::*;
+use param_slots::ParamSlots;
 mod provenance;
 mod remap;
 use remap::*;
@@ -537,6 +539,9 @@ struct Builder<'a> {
     callee_writes: Vec<(u64, usize, u16)>,
     /// [`HighFunc::tail_arg_stores`].
     tail_arg_stores: Vec<u64>,
+    /// Stack parameter slots and the writes reaching them: which loads are
+    /// the parameter ([`ParamSlots`]).
+    param_slots: ParamSlots,
 }
 
 #[derive(Clone, Copy)]

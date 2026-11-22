@@ -1,5 +1,7 @@
 //! Frame slots in C: SP/FP-relative addresses, slot names and declarations.
 use super::*;
+mod pristine;
+pub(super) use pristine::localize_unproven_param_loads;
 
 /// Поставщик значения слота адреса возврата (смещение 0 от SP на входе).
 pub(super) const RETURN_ADDRESS: &str = "__vect_return_address";
@@ -33,9 +35,12 @@ pub(super) fn emit_frame_slots(p: &mut Printer, high: &HighFunc, sig: &Signature
             p.write(" = ");
             p.write(RETURN_ADDRESS);
             p.write("()");
-        } else if let Some(i) = param_index_at(offset, &p.abi, sig) {
+        } else if let Some(param) = stack_param_at(offset, sig).filter(|q| size <= q.size) {
+            // The caller's argument: its low bytes when the slot is narrower.
+            // A wider slot also holds bytes the parameter does not name, and
+            // a Win64 home slot holds nothing at entry — no initializer.
             p.write(" = a");
-            p.write(&i.to_string());
+            p.write(&param.index.to_string());
         }
         p.write(";\n");
     }
@@ -49,12 +54,38 @@ impl FrameUse {
     /// смещения), ширина слота — ширина параметра, других доступов внахлёст
     /// нет, High не завёл по нему переменную. Такой слот на всём пути равен
     /// параметру — печать пишет `aN` вместо `uintN_t sK = aN;` и копий.
-    pub(super) fn bind_params(&mut self, high: &HighFunc, abi: &Abi, sig: &Signature) {
+    ///
+    /// Only an incoming stack argument: a Win64 home slot holds no value at
+    /// entry (the callee spills into it), so its read is no `aN`. And only
+    /// while no variable named `aN` is assigned anything but a load of the
+    /// slot that reads it unchanged ([`Self::pristine_param_loads`]): the
+    /// name would otherwise mean two values.
+    pub(super) fn bind_params(
+        &mut self,
+        high: &HighFunc,
+        abi: &Abi,
+        sig: &Signature,
+        prologue: &[Stmt],
+    ) {
         let overlaps =
             |a: i64, asz: u16, b: i64, bsz: u16| a < b + i64::from(bsz) && b < a + i64::from(asz);
+        self.pristine = self.pristine_param_loads(high, abi, sig, prologue);
+        let mut reassigned: HashSet<usize> = HashSet::new();
+        for s in high.blocks.iter().flat_map(|b| &b.stmts).chain(prologue) {
+            let dst = match *s {
+                Stmt::Assign { dst, .. } | Stmt::Call { ret: Some(dst), .. } => dst,
+                _ => continue,
+            };
+            if let VarOrigin::Param { index } = high.vars[dst.index()].origin
+                && !self.pristine.contains(&dst)
+            {
+                reassigned.insert(index);
+            }
+        }
         let mut params = HashMap::new();
         for (&k, &size) in &self.slots {
-            let Some(i) = (k != 0).then(|| param_index_at(k, abi, sig)).flatten() else {
+            let Some(i) = (k != 0).then(|| stack_param_at(k, sig)).flatten().map(|q| q.index)
+            else {
                 continue;
             };
             let fits = sig.params.iter().any(|p| p.index == i && p.size == size);
@@ -64,7 +95,8 @@ impl FrameUse {
                 && !self.escaped.reaches(k, i64::from(size))
                 && !self.stored.iter().any(|&(o, s)| overlaps(o, s, k, size))
                 && !self.slots.iter().any(|(&o, &s)| o != k && overlaps(o, s, k, size))
-                && !high.vars.iter().any(|v| v.origin == VarOrigin::Frame { offset: k });
+                && !high.vars.iter().any(|v| v.origin == VarOrigin::Frame { offset: k })
+                && !reassigned.contains(&i);
             if fits && clean {
                 params.insert(k, i);
             }
@@ -223,6 +255,13 @@ pub(super) fn frame_slot(
         AliasClass::Frame { offset } => Some(offset),
         _ => stack_offset(high, addr, abi),
     }
+}
+
+/// The incoming stack argument at frame offset `offset` (x86, and Win64
+/// past the home area) — a slot the caller fills before the call.
+pub(super) fn stack_param_at(offset: i64, sig: &Signature) -> Option<&crate::signature::Param> {
+    use crate::signature::ParamLoc;
+    sig.params.iter().find(|p| p.loc == ParamLoc::Stack { offset })
 }
 
 pub(super) fn param_index_at(offset: i64, abi: &Abi, sig: &Signature) -> Option<usize> {

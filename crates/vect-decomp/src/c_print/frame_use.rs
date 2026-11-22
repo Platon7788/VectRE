@@ -78,6 +78,9 @@ pub(super) struct FrameUse {
     /// параметра: печать пишет `aN`, без слота-копии
     /// ([`FrameUse::bind_params`]).
     pub params: HashMap<i64, usize>,
+    /// Stack parameter variables whose one definition reads their slot
+    /// unchanged ([`FrameUse::pristine_param_loads`]).
+    pub pristine: HashSet<VarId>,
 }
 
 /// The escape set of the printed C, computed once by [`FrameUse::find`]:
@@ -506,12 +509,16 @@ impl FrameUse {
 
     /// `aN = <read of aN's own stack slot>`: the slot is bound to the
     /// parameter ([`FrameUse::params`]), so the read prints as `aN` and the
-    /// assignment as `aN = aN;`. High names a stack parameter's load read
-    /// more than once by the parameter (`mov esi, [ebp+8]` kept in `esi`).
+    /// assignment as `aN = aN;`, or the load reads the slot before any write
+    /// can reach it ([`FrameUse::pristine`]), so `aN` already holds the
+    /// value. High names a stack parameter's load read more than once by the
+    /// parameter (`mov esi, [ebp+8]` kept in `esi`).
     fn param_reload(&self, high: &HighFunc, dst: VarId, src: ExprId, abi: &Abi) -> bool {
         let VarOrigin::Param { index } = high.vars[dst.index()].origin else { return false };
         let ExprKind::Load { addr, class, .. } = *high.expr(src) else { return false };
-        frame_slot(high, addr, class, abi).is_some_and(|off| self.params.get(&off) == Some(&index))
+        self.pristine.contains(&dst)
+            || frame_slot(high, addr, class, abi)
+                .is_some_and(|off| self.params.get(&off) == Some(&index))
     }
 }
 
