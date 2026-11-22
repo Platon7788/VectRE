@@ -64,6 +64,7 @@ mod saves;
 mod semantic;
 use liveness::{mark_expr_print_vars, mark_stmt_print_vars, reachable_print_vars};
 mod switch;
+mod traps;
 mod type_layout;
 mod types;
 mod wide_return;

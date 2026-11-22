@@ -1,4 +1,8 @@
-//! Independent controls for the local zero-high unsigned division proof.
+//! Independent controls for the zero-high unsigned division proof: an x86
+//! 64-by-32 `div` whose upper word is a proven zero (a constant, `x ^ x` of
+//! a defined `x`, or a variable whose single definition dominates its reads
+//! — in this block or a dominating one, across calls: SSA values do not
+//! change) is the 32-bit `/` or `%`.
 use super::oracle3::{compile_opt, emit_c_fn_name, find_msvc, load_coff, run_coff};
 use vect_decomp::high::{AliasClass, CallTarget, ExprKind, HighBlock, Stmt, TypeHint, VarOrigin};
 use vect_decomp::{
@@ -225,7 +229,7 @@ fn emit_operation(case: Case, operation: OpCode) -> Decompiled {
 }
 
 #[test]
-fn only_available_dominating_zero_high_and_scalar_divisor_can_be_projected() {
+fn only_dominating_zero_high_and_scalar_divisor_can_be_projected() {
     for operation in [OpCode::IntDiv, OpCode::IntRem] {
         for case in [
             Case::Proven,
@@ -247,14 +251,19 @@ fn only_available_dominating_zero_high_and_scalar_divisor_can_be_projected() {
         ] {
             let c = emit_operation(case, operation);
             let refused = c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal);
-            assert_eq!(
-                refused,
-                !matches!(case, Case::Proven | Case::ProvenIdentity),
-                "{case:?}: {:?}\n{}",
-                c.diagnostics,
-                c.text
+            // The division narrows by its own operands; the slice above it
+            // (`BadOffset`: a zero offset spelled in three bytes) reads its
+            // low word either way.
+            let proven = matches!(
+                case,
+                Case::Proven
+                    | Case::ProvenIdentity
+                    | Case::Call
+                    | Case::OtherBlock
+                    | Case::BadOffset
             );
-            if matches!(case, Case::Proven | Case::ProvenIdentity) {
+            assert_eq!(refused, !proven, "{case:?}: {:?}\n{}", c.diagnostics, c.text);
+            if proven {
                 assert!(c.diagnostics.is_empty(), "{c:?}");
             }
             if matches!(case, Case::EffectfulHigh) {

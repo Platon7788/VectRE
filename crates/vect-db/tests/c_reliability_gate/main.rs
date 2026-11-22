@@ -1,6 +1,5 @@
 //! Original machine code versus compiled emitted C on permanent audit witnesses.
 //! Synthetic PE bytes are self-contained; both /Od and /O2 must agree.
-mod low_division;
 mod operations;
 #[path = "../oracle3/mod.rs"]
 mod oracle3;
@@ -8,6 +7,7 @@ mod oracle3;
 mod pe_fixture;
 mod scalar_fp;
 mod wide_return;
+mod zero_high_division;
 
 use iced_x86::code_asm::*;
 use oracle3::{compile_opt, emit_c_fn_name, find_msvc, load_coff, run_coff, run_pe_function};

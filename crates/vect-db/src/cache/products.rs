@@ -545,7 +545,10 @@ impl Product for Decompile {
     /// 76 — форма значений у выходов (см. `Sig` 39).
     /// 77 — ширина возврата: байт по вызывающим, полоса `xmm`, гипотезы
     /// (см. `Sig` 40).
-    const VERSION: u32 = 77;
+    /// 78 — x86: деление 64/32 над расширениями 4-байтных значений (`cdq;
+    /// idiv`, `xor edx, edx; div`) — 4-байтное деление; частное в верхней
+    /// половине слота `eax` отбрасывается при остатке тех же операндов.
+    const VERSION: u32 = 78;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

@@ -8,8 +8,9 @@
 //! group of vector variables nobody reads above their low bytes narrows to
 //! those bytes ([`mod@group`]); each definition becomes its low slice
 //! ([`mod@slice`]: a lane-wise operation on the operands' low bytes, the scalar
-//! convert of a packed one). A 128-by-64 division of extended 8-byte values
-//! is the 8-byte division ([`mod@divide`]). A narrowed definition exposes its
+//! convert of a packed one). A double-width division of extended values
+//! (128-by-64 on x64, 64-by-32 on x86) is the single-width division
+//! ([`mod@divide`]). A narrowed definition exposes its
 //! operands' low slices, so the narrowing repeats until nothing changes.
 //! What stays 16 bytes and is only moved — loaded, stored, copied, merged —
 //! splits into two 8-byte halves ([`mod@split`]).
@@ -20,6 +21,7 @@ use slice::{SLICE_DEPTH, push_low_slices, slice_of, sliceable};
 use smallvec::SmallVec;
 use split::{SplitGroup, split_moves};
 
+mod defs;
 mod divide;
 mod group;
 mod slice;
@@ -86,7 +88,7 @@ fn project(
     keep: &HashSet<VarId>,
 ) -> Vec<SplitGroup> {
     for _ in 0..MAX_ROUNDS {
-        narrow_divisions(high);
+        narrow_divisions(high, abi.bits);
         push_low_slices(high);
         fold_constant_slices(high);
         low_lane_arguments(high);

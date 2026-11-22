@@ -1,9 +1,9 @@
 //! Prove a scalar projection of a zero-extended XMM value at a float return.
 use super::*;
-mod low_division;
 mod native_environment;
 mod nested_slices;
 pub(super) mod store_slice;
+mod upper_snapshot;
 
 /// The low 32 bits of a 64-bit product of extended 32-bit values equal
 /// their unsigned 32-bit product, for both sign and zero extension. Print
@@ -132,30 +132,32 @@ pub(super) fn emit_upper_word_gp32(
 
 /// The lifter stores x86 GPRs in eight-byte slots, but only their low four
 /// bytes exist architecturally. Narrow their storage, never a wide temporary
-/// used by DIV/MUL. A Piece high half may be discarded only when pure.
+/// used by DIV/MUL. A Piece half may be discarded only when pure, or when
+/// its division traps are raised anyway ([`traps::droppable`]).
 pub(super) fn project_gp32(high: &mut HighFunc, st: &Structured, abi: &Abi) {
     if abi.bits != 32 {
         return;
     }
     let mut budget = 1 << 16;
     native_environment::project(high, st, &mut budget);
-    // DIV/REM evidence needs the original slices. Nested canonicalization can
-    // change those producer widths; upper snapshots instead benefit from its
-    // cleaned operands. Both local proof passes share the same total bound.
-    low_division::project(high, &mut budget);
+    // Upper snapshots are proven on the original slices and again on the
+    // operands nested canonicalization cleans. Both local proof passes share
+    // the same total bound.
+    upper_snapshot::project(high, &mut budget);
     nested_slices::project(high, &mut budget);
-    low_division::project(high, &mut budget);
+    upper_snapshot::project(high, &mut budget);
     let mut roots = Vec::new();
     let mut stores = Vec::new();
-    for b in &high.blocks {
-        for s in &b.stmts {
+    let earlier = traps::Earlier::collect(high);
+    for (bi, b) in high.blocks.iter().enumerate() {
+        for (si, s) in b.stmts.iter().enumerate() {
             // A Store consumes exactly its declared low bytes. Its address
             // retains the original pointer expression and width.
             if let Stmt::Store { val, size, .. } = s
                 && (1..=4).contains(size)
                 && expr_size(high, *val) >= *size
             {
-                stores.push((*val, *size));
+                stores.push((*val, *size, (bi, si)));
             }
             let Stmt::Assign { dst, src, .. } = s else { continue };
             let Some(Var { origin: VarOrigin::LiveOut { slot }, .. }) = high.vars.get(dst.index())
@@ -165,19 +167,15 @@ pub(super) fn project_gp32(high: &mut HighFunc, st: &Structured, abi: &Abi) {
             if *slot >= 128 || slot % 8 != 0 {
                 continue;
             }
-            roots.push((*dst, *src));
+            roots.push((*src, 4, (bi, si)));
         }
     }
+    // Keyed by statement: what may drop depends on the statements before.
     let mut replacements = HashMap::new();
-    for (dst, src) in roots {
-        if let Some(low) = byte_slice(high, src, 0, 4, 0, &mut budget) {
-            replacements.insert((dst, src), low);
-        }
-    }
-    let mut store_replacements = HashMap::new();
-    for (source, size) in stores {
-        if let Some(low) = byte_slice(high, source, 0, size, 0, &mut budget) {
-            store_replacements.insert((source, size), low);
+    for (src, size, at) in roots.into_iter().chain(stores) {
+        if let Some(low) = slice_after(high, src, 0, size, earlier.before(at.0, at.1), &mut budget)
+        {
+            replacements.insert(at, low);
         }
     }
     for var in &mut high.vars {
@@ -201,17 +199,13 @@ pub(super) fn project_gp32(high: &mut HighFunc, st: &Structured, abi: &Abi) {
             var.hint = TypeHint::Unknown { size: 4 };
         }
     }
-    for b in &mut high.blocks {
-        for s in &mut b.stmts {
-            if let Stmt::Store { val, size, .. } = s
-                && let Some(&low) = store_replacements.get(&(*val, *size))
-            {
-                *val = low;
-            }
-            if let Stmt::Assign { dst, src, .. } = s
-                && let Some(&low) = replacements.get(&(*dst, *src))
-            {
-                *src = low;
+    for (bi, b) in high.blocks.iter_mut().enumerate() {
+        for (si, s) in b.stmts.iter_mut().enumerate() {
+            let Some(&low) = replacements.get(&(bi, si)) else { continue };
+            match s {
+                Stmt::Store { val, .. } => *val = low,
+                Stmt::Assign { src, .. } => *src = low,
+                _ => {}
             }
         }
     }
@@ -219,13 +213,39 @@ pub(super) fn project_gp32(high: &mut HighFunc, st: &Structured, abi: &Abi) {
 
 /// A bounded structural slice; no general wide arithmetic is narrowed.
 /// Splitting a Piece preserves evaluation of both retained operands. Dropping
-/// an entire operand requires purity, including supported/nontrapping ops.
+/// an entire operand requires purity, including supported/nontrapping ops,
+/// or division traps raised anyway ([`traps::droppable`]).
 fn byte_slice(
     high: &mut HighFunc,
     source: ExprId,
     offset: u16,
     size: u16,
     depth: u16,
+    budget: &mut u32,
+) -> Option<ExprId> {
+    slice_in(high, source, offset, size, depth, &[], budget)
+}
+
+/// [`byte_slice`] of a statement's value after the statements evaluating
+/// the divisions `earlier` ([`traps::Earlier`]).
+fn slice_after(
+    high: &mut HighFunc,
+    source: ExprId,
+    offset: u16,
+    size: u16,
+    earlier: &[ExprId],
+    budget: &mut u32,
+) -> Option<ExprId> {
+    slice_in(high, source, offset, size, 0, earlier, budget)
+}
+
+fn slice_in(
+    high: &mut HighFunc,
+    source: ExprId,
+    offset: u16,
+    size: u16,
+    depth: u16,
+    earlier: &[ExprId],
     budget: &mut u32,
 ) -> Option<ExprId> {
     if depth >= 128 || *budget == 0 || size == 0 {
@@ -265,7 +285,7 @@ fn byte_slice(
             }
         }
         ExprKind::Op { code: OpCode::Copy, args, .. } if args.len() == 1 => {
-            byte_slice(high, args[0], offset, size, depth + 1, budget)
+            slice_in(high, args[0], offset, size, depth + 1, earlier, budget)
         }
         ExprKind::Op { code: OpCode::IntZExt | OpCode::IntSExt, args, .. }
             if args.len() == 1
@@ -274,14 +294,14 @@ fn byte_slice(
         {
             // Only extension-generated high bits disappear. The original
             // source, including an effectful load, is retained exactly once.
-            byte_slice(high, args[0], offset, size, depth + 1, budget)
+            slice_in(high, args[0], offset, size, depth + 1, earlier, budget)
         }
         ExprKind::Op { code: OpCode::SubPiece, args, .. } if args.len() == 2 => {
             let inner = u16::try_from(semantic::subpiece_offset(high, &args)?).ok()?;
             if inner.checked_add(width)? > expr_size(high, args[0]) {
                 return None;
             }
-            byte_slice(high, args[0], inner.checked_add(offset)?, size, depth + 1, budget)
+            slice_in(high, args[0], inner.checked_add(offset)?, size, depth + 1, earlier, budget)
         }
         ExprKind::Op { code: OpCode::Piece, args, .. } if args.len() == 2 => {
             let low_width = expr_size(high, args[1]);
@@ -289,18 +309,24 @@ fn byte_slice(
                 return None;
             }
             if end <= low_width {
-                if !identities::pure(high, args[0]) {
-                    return None;
-                }
-                byte_slice(high, args[1], offset, size, depth + 1, budget)
+                let kept = slice_in(high, args[1], offset, size, depth + 1, earlier, budget)?;
+                traps::droppable(high, args[0], kept, earlier).then_some(kept)
             } else if offset >= low_width {
-                if !identities::pure(high, args[1]) {
-                    return None;
-                }
-                byte_slice(high, args[0], offset - low_width, size, depth + 1, budget)
+                let kept =
+                    slice_in(high, args[0], offset - low_width, size, depth + 1, earlier, budget)?;
+                traps::droppable(high, args[1], kept, earlier).then_some(kept)
             } else {
-                let low = byte_slice(high, args[1], offset, low_width - offset, depth + 1, budget)?;
-                let upper = byte_slice(high, args[0], 0, end - low_width, depth + 1, budget)?;
+                let low = slice_in(
+                    high,
+                    args[1],
+                    offset,
+                    low_width - offset,
+                    depth + 1,
+                    earlier,
+                    budget,
+                )?;
+                let upper =
+                    slice_in(high, args[0], 0, end - low_width, depth + 1, earlier, budget)?;
                 Some(high.intern(ExprKind::Op {
                     code: OpCode::Piece,
                     args: [upper, low].into_iter().collect(),
@@ -328,20 +354,20 @@ fn byte_slice(
             && args.len() == 2
             && args.iter().all(|&a| expr_size(high, a) == width) =>
         {
-            let left = byte_slice(high, args[0], 0, size, depth + 1, budget)?;
-            let right = byte_slice(high, args[1], 0, size, depth + 1, budget)?;
+            let left = slice_in(high, args[0], 0, size, depth + 1, earlier, budget)?;
+            let right = slice_in(high, args[1], 0, size, depth + 1, earlier, budget)?;
             Some(fold_bitwise(high, code, left, right, size))
         }
         ExprKind::Op { code: code @ (OpCode::IntNegate | OpCode::IntNot), args, .. }
             if offset == 0 && !identity && args.len() == 1 && expr_size(high, args[0]) == width =>
         {
-            let operand = byte_slice(high, args[0], 0, size, depth + 1, budget)?;
+            let operand = slice_in(high, args[0], 0, size, depth + 1, earlier, budget)?;
             Some(narrow_op(high, code, [operand], size))
         }
         ExprKind::Op { code: OpCode::IntLeft, args, .. }
             if offset == 0 && !identity && args.len() == 2 && expr_size(high, args[0]) == width =>
         {
-            let value = byte_slice(high, args[0], 0, size, depth + 1, budget)?;
+            let value = slice_in(high, args[0], 0, size, depth + 1, earlier, budget)?;
             Some(narrow_op(high, OpCode::IntLeft, [value, args[1]], size))
         }
         // An extension wider than the requested slice: the slice is the same
