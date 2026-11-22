@@ -18,6 +18,23 @@ type Consumers = SmallVec<[Option<(OpCode, Location)>; 2]>;
 /// регистра нет) и `SubPiece`, чей результат идёт только в `Piece` того же
 /// слота.
 pub(super) fn low_bytes_read(ssa: &SsaFunc, ptr: u16) -> Vec<bool> {
+    low_reads(ssa, ptr).read
+}
+
+/// Which values an operation reads ([`low_bytes_read`]), and which of them
+/// something reads beyond the low byte.
+pub(super) struct LowReads {
+    /// [`low_bytes_read`].
+    pub(super) read: Vec<bool>,
+    /// Some read takes more than the low byte: an operation other than a
+    /// low one-byte `SubPiece` (`test al, al`, `movzx ecx, al`, `mov [m],
+    /// al` read a byte; `test eax, eax` four), or a φ that is read (what
+    /// its reader takes is not followed).
+    pub(super) wide: Vec<bool>,
+}
+
+/// [`low_bytes_read`] together with [`LowReads::wide`].
+pub(super) fn low_reads(ssa: &SsaFunc, ptr: u16) -> LowReads {
     let n = ssa.values.len();
     let mut consumers: Vec<Consumers> = vec![SmallVec::new(); n];
     // A scalar SSE operation that ignores its destination lane (`cvtsi2sd`,
@@ -126,20 +143,29 @@ pub(super) fn low_bytes_read(ssa: &SsaFunc, ptr: u16) -> Vec<bool> {
         into_slot(out, slot) || dest_only(out)
     };
     let mut read = vec![false; n];
+    let mut wide = vec![false; n];
     let mut work: Vec<ValueId> = Vec::new();
+    let byte = |op: &SsaOp| {
+        op.code == OpCode::SubPiece
+            && matches!(op.inputs.get(1), Some(Operand::Const { value: 0, .. }))
+            && op.output.is_some_and(|o| ssa.values[o.index()].size == 1)
+    };
     for block in &ssa.blocks {
         for op in &block.ops {
             if preserves(op) {
                 continue;
             }
             let skip = usize::from(ignores_dest(op));
+            let narrow = byte(op);
             for input in op.inputs.iter().skip(skip) {
                 if let Operand::Value(id) = *input
                     && let Some(r) = read.get_mut(id.index())
-                    && !*r
                 {
-                    *r = true;
-                    work.push(id);
+                    wide[id.index()] |= !narrow;
+                    if !*r {
+                        *r = true;
+                        work.push(id);
+                    }
                 }
             }
         }
@@ -152,15 +178,16 @@ pub(super) fn low_bytes_read(ssa: &SsaFunc, ptr: u16) -> Vec<bool> {
         .collect();
     while let Some(v) = work.pop() {
         for &(_, arg) in phis.get(&v).copied().unwrap_or_default() {
-            if let Some(r) = read.get_mut(arg.index())
-                && !*r
-            {
-                *r = true;
-                work.push(arg);
+            if let Some(r) = read.get_mut(arg.index()) {
+                wide[arg.index()] = true;
+                if !*r {
+                    *r = true;
+                    work.push(arg);
+                }
             }
         }
     }
-    read
+    LowReads { read, wide }
 }
 
 /// Читает ли значение операция — сама или через цепочку φ, чей результат

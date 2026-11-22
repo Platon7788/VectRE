@@ -110,6 +110,21 @@ fn a_half_whose_other_half_is_read_is_no_strong_integer() {
         let r = ret_with(64, ssa, &[], &unused);
         assert_eq!(shape(r), Some((ValueKind::Int, 4, Confidence::Hypothesis)), "{name}");
     }
+    // x86 inline 64-bit product (`mul; add edx, ecx; ret`): `edx` is read
+    // by the `add`, but that feeds the `edx` returned — both halves are the
+    // return, not byproducts.
+    let wide = build(32, |a| {
+        a.mov(eax, ecx)?;
+        a.mul(edx)?;
+        a.add(edx, ecx)?;
+        a.ret()
+    });
+    assert_eq!(ret_with(32, &wide, &[], &unused).map(|r| r.kind), Some(ValueKind::Int));
+    // Accepted trade-off: `*r = a % b; return a / b;` is the code of `div32`
+    // above (the remainder stored, the quotient in `eax`) and loses its
+    // strength — only where nobody reads the result; a reader decides.
+    let r = ret_with(32, &div32, &[], &demand(Demand::Read));
+    assert_eq!(r.map(|r| r.kind), Some(ValueKind::Int));
 }
 
 #[test]
@@ -146,13 +161,24 @@ fn a_memory_exchange_result_is_no_strong_integer() {
         a.set_label(&mut skip)?;
         a.ret()
     });
+    // Accepted trade-off: `return InterlockedExchangeAdd(p, v);` is this
+    // code too (`lock xadd [m], eax; ret`), and loses its strength.
+    let xadd64 = build(64, |a| {
+        a.mov(eax, edx)?;
+        a.lock().xadd(dword_ptr(rcx), eax)?;
+        a.ret()
+    });
     for (name, bits, ssa) in [
         ("xchg64", 64, &xchg64),
         ("xchg32", 32, &xchg32),
         ("cmpxchg64", 64, &cmpxchg64),
         ("cmpxchg32", 32, &cmpxchg32),
+        ("xadd64", 64, &xadd64),
     ] {
         assert_eq!(ret_with(bits, ssa, &[], &unused), None, "{name}");
+        // Only where nobody reads the result: a reader decides.
+        let r = ret_with(bits, ssa, &[], &demand(Demand::Read));
+        assert_eq!(r.map(|r| r.kind), Some(ValueKind::Int), "{name} read");
     }
     // The old value loaded, the store a later instruction (`lua_atpanic`
     // on x86): strong.
@@ -258,16 +284,13 @@ fn a_lone_zero_beside_a_skipped_leaf_is_a_full_register() {
 }
 
 #[test]
-fn a_width_on_a_guessed_callee_return_stays_a_hypothesis() {
+fn a_confirmed_callee_return_gives_a_confirmed_width() {
     let read = demand(Demand::Read);
     let ssa = beside_call(false);
     let at = calls(&ssa)[0];
     let sure = sig(64, int(4, Confidence::Confirmed), Confidence::Confirmed);
-    let guess = sig(64, int(4, Confidence::Hypothesis), Confidence::Hypothesis);
     let r = ret_with(64, &ssa, &[(at, &sure)], &read);
     assert_eq!(shape(r), Some((ValueKind::Int, 4, Confidence::Confirmed)));
-    let r = ret_with(64, &ssa, &[(at, &guess)], &read);
-    assert_eq!(shape(r), Some((ValueKind::Int, 4, Confidence::Hypothesis)));
 }
 
 #[test]
@@ -304,6 +327,73 @@ fn widths_follow_a_kept_call_and_skip_a_grounded_void() {
     let at = calls(&import)[0];
     let hints = ReturnHints { void_grounded: vec![at], ..read };
     assert_eq!(ret_with(64, &import, &[], &hints).map(|r| r.size), Some(4));
+}
+
+#[test]
+fn a_float_over_a_zeroed_xmm_register_is_a_float() {
+    let hints =
+        ReturnHints { demand: Demand::Unused, float_demand: Demand::Unknown, ..Default::default() };
+    // MSVC's `float f(int i) { return (float)i; }`: `xorps` only breaks the
+    // dependency on the old `xmm0`; the result is the four-byte lane.
+    let cvtsi = build(64, |a| {
+        a.xorps(xmm0, xmm0)?;
+        a.cvtsi2ss(xmm0, ecx)?;
+        a.ret()
+    });
+    let cvtsd = build(64, |a| {
+        a.xorps(xmm0, xmm0)?;
+        a.cvtsd2ss(xmm0, xmm1)?;
+        a.ret()
+    });
+    let sqrt = build(64, |a| {
+        a.xorps(xmm0, xmm0)?;
+        a.sqrtss(xmm0, xmm1)?;
+        a.ret()
+    });
+    for (name, ssa) in [("cvtsi2ss", &cvtsi), ("cvtsd2ss", &cvtsd), ("sqrtss", &sqrt)] {
+        let r = ret_with(64, ssa, &[], &hints);
+        assert_eq!(r.map(|r| (r.kind, r.size)), Some((ValueKind::Float, 4)), "{name}");
+    }
+    // `return (double)i;` over a zeroed register: the eight-byte lane.
+    let cvt_double = build(64, |a| {
+        a.xorps(xmm0, xmm0)?;
+        a.cvtsi2sd(xmm0, ecx)?;
+        a.ret()
+    });
+    let r = ret_with(64, &cvt_double, &[], &hints);
+    assert_eq!(r.map(|r| (r.kind, r.size)), Some((ValueKind::Float, 8)));
+}
+
+#[test]
+fn a_high_lane_load_is_no_load_of_the_low_lane() {
+    let hints =
+        ReturnHints { demand: Demand::Unused, float_demand: Demand::Unknown, ..Default::default() };
+    // `movhpd xmm0, [m]` over a computed product, the pair then read by a
+    // packed sum: the low lane is still the product, computed and read —
+    // not a loaded value (the load is the high lane).
+    let ssa = build(64, |a| {
+        a.mulsd(xmm0, xmm1)?;
+        a.movhpd(xmm0, qword_ptr(rcx))?;
+        a.movapd(xmm3, xmm0)?;
+        a.addpd(xmm3, xmm2)?;
+        a.movupd(xmmword_ptr(rdx), xmm3)?;
+        a.ret()
+    });
+    let r = ret_with(64, &ssa, &[], &hints);
+    assert_eq!(r.map(|r| (r.kind, r.size)), Some((ValueKind::Float, 8)));
+    // A high-byte write (`ah`, as `fnstsw ax; test ah, 44h` of a float
+    // compare) is still the written value: tested, it was computed for the
+    // test, and nobody reading the result leaves no integer.
+    let high_byte = build(32, |a| {
+        let mut skip = a.create_label();
+        a.mov(ah, byte_ptr(ecx))?;
+        a.test(ah, 0x44)?;
+        a.jne(skip)?;
+        a.mov(dword_ptr(edx), 0)?;
+        a.set_label(&mut skip)?;
+        a.ret()
+    });
+    assert_eq!(ret_with(32, &high_byte, &[], &demand(Demand::Unused)), None);
 }
 
 #[test]

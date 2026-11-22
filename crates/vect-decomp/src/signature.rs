@@ -205,8 +205,8 @@ use entry_uses::{entry_slots, entry_uses, reads_above_the_register, slot_at, slo
 use exit_paths::{exits, infer_return, noreturn, preserved};
 pub use float_site::xmm_pass_candidates;
 pub use out_params::OutParam;
-use reads::low_bytes_read;
 pub(crate) use reads::value_read;
+use reads::{LowReads, low_bytes_read, low_reads};
 pub use sites::{
     SiteHints, caller_site, caller_sites, caller_sites_kept, exit_call_leaves, kept_candidates,
     reaching_versions,
@@ -380,6 +380,12 @@ pub struct CallerSite {
     /// its first float argument ([`HighHalf::Read`]), handed to its own
     /// exit, or neither. x86 — always [`HighHalf::Unused`].
     pub ret_xmm: HighHalf,
+    /// Every operation reading the call's `eax`/`rax` reads only its low
+    /// byte (`test al, al`, `movzx ecx, al`, `mov [m], al`): MSVC reads a
+    /// `bool` or `char` result so, an `int` by `test eax, eax`. Meaningful
+    /// only where [`ret_lo`](Self::ret_lo) is [`HighHalf::Read`]; a read
+    /// through a φ counts as wide.
+    pub ret_byte: bool,
 }
 
 /// Старшая половина возврата (`edx` на x86) у вызывающего после вызова —
@@ -437,8 +443,9 @@ pub(crate) struct SiteCtx {
     /// ([`SiteHints::no_float_first`]), ascending.
     no_float_first: Vec<u64>,
     /// Читает ли операция младшие (архитектурные) байты значения —
-    /// при первом вопросе ([`HighHalf::Read`]).
-    hi_read: std::cell::OnceCell<Vec<bool>>,
+    /// при первом вопросе ([`HighHalf::Read`]); and whether a read takes
+    /// more than the low byte ([`CallerSite::ret_byte`]).
+    hi_read: std::cell::OnceCell<LowReads>,
     /// Значение, загруженное из константной ячейки, → её адрес — при первом
     /// вопросе ([`Self::callee_key`]: `call [slot]` импорта).
     slot_loads: std::cell::OnceCell<ImageHashMap<ValueId, u64>>,

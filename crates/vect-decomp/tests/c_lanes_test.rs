@@ -332,13 +332,7 @@ fn a_returned_packed_sum_over_a_scalar_lane_is_the_scalar_sum() {
     simplify(&mut high, &mut Meter::new(budget())).unwrap();
     let st = build_structure(&high, Some(&ssa), None, budget()).value;
     let c = emit_c(&high, &st, &sig, base, 64, None);
-    assert!(
-        c.diagnostics.is_empty(),
-        "{:?}
-{}",
-        c.diagnostics,
-        c.text
-    );
+    assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
     assert!(!c.text.contains("__vect_unknown") && c.text.contains("addsd"), "{}", c.text);
 }
 

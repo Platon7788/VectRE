@@ -1,6 +1,12 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (the shape of a value at an exit, 2026-11-21) — where the width of a return
+#   comes from (2026-11-22): callers reading only `al` make the return a byte (x64-Od loadByte Int:4 -> Int:1,
+#   `uint8_t` prints one byte shorter); an `xmm` lane over a zeroed register keeps the lane width; guessed widths
+#   are a `Hypothesis` only where they decide. lua-x64-Od bytes 2692874->2692873. goto and copied unchanged.
+#   Oracle 2'' diverged 0.
+#
 # Net change vs the previous record (own evidence of a return, 2026-11-21) — the shape of a value at an exit
 #   (2026-11-21): a narrow write over a zeroed register (`xor eax, eax; setne al`) is full width (lua_pushthread,
 #   lua_isstring, lua_isyieldable, __scrt_is_* Int:1 -> Int:4), the width follows a call keeping `eax` and skips a
@@ -599,7 +605,7 @@ lua-x64-O2.exe	test_then_block	5	151	7533	BuilderLimit
 lua-x64-O2.exe	tmove	3	75	4526	BuilderLimit
 lua-x64-O2.exe	utflen	2	200	6983	BuilderLimit
 lua-x64-O2.exe	warnfon	1	18	1906	BuilderLimit
-lua-x64-Od.exe	*	135	4184	2692874	
+lua-x64-Od.exe	*	135	4184	2692873	
 lua-x64-Od.exe	add_value	1	19	4298	BuilderLimit
 lua-x64-Od.exe	addliteral	1	0	8529	BuilderLimit
 lua-x64-Od.exe	adjust_assign	1	16	5774	BuilderLimit

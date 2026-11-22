@@ -34,9 +34,12 @@ pub(super) struct IntLeaves {
     pub(super) width: Option<u16>,
     /// The widest zero written (`xor eax, eax`, [`zero_written`]).
     pub(super) zero: Option<u16>,
-    /// Some leaf is an integer callee's result narrower than a register by
-    /// a return the callee only guessed.
-    pub(super) guessed: bool,
+    /// The widest width only guessed: an integer callee's result narrower
+    /// than a register by a return the callee only guessed, and the full
+    /// register of a call nobody proved to keep or clobber `eax` (the value
+    /// there is the one before the call or a clobber of a width not known).
+    /// A width it decides is a `Hypothesis`.
+    pub(super) guess: Option<u16>,
     /// Some leaf carries no integer of any width: an entry value, a
     /// grounded or inferred `void` (or float) callee's clobber.
     pub(super) skipped: bool,
@@ -125,30 +128,45 @@ pub(super) fn use_counts(ssa: &SsaFunc, ptr: u16) -> Uses {
 ///   `edx`/`rdx` slot) is read ([`other_half_read`]): the low half of `mul`
 ///   when only `edx` is (MSVC's unsigned division by a constant: `mov eax,
 ///   0CCCCCCCDh; mul ecx; shr edx, 3`), the quotient of `div`/`idiv` when
-///   only the remainder is;
+///   only the remainder is — unless that half feeds an own x86 `edx` at an
+///   exit nothing reads (`feeds_hi`, [`hi_feeds`]: `mul ecx; add edx, esi;
+///   ret` of an inline 64-bit product returns both halves);
 /// - a value written by an instruction that also stores to memory: the old
 ///   value of `xchg [m], eax` (`InterlockedExchange` with its result
 ///   ignored), of `xadd [m], eax`, the accumulator of `lock cmpxchg [m], r`
 ///   (only its `ZF` used).
+///
+/// Accepted trade-offs, which matter only where nobody reads the result
+/// (`Demand::Unused`, where only a strong own integer keeps it): `*r = a %
+/// b; return a / b;` (one `idiv`, the remainder stored) and `return
+/// InterlockedExchange(p, v);` (`xchg`, `lock xadd`, `lock cmpxchg8b`) are
+/// the same code as a byproduct left in `eax`, and lose their strength.
 pub(super) fn payload_unshared(
     ssa: &SsaFunc,
     defs: &[Option<(usize, usize)>],
     v: ValueId,
     uses: &Uses,
     hi: Varnode,
+    feeds_hi: &ImageHashSet<ValueId>,
 ) -> bool {
     let mut cur = v;
     for _ in 0..8 {
         let Some(op) = def_op(ssa, defs, cur) else { return true };
         if uses.stores.contains(&op.addr)
             || flags_folded(ssa, defs, cur, op)
-            || other_half_read(ssa, defs, cur, op, uses, hi)
+            || other_half_read(ssa, defs, cur, op, uses, hi, feeds_hi)
         {
             return false;
         }
         let src = match op.code {
             OpCode::Copy | OpCode::IntZExt if op.inputs.len() == 1 => op.inputs.first(),
-            OpCode::Piece if op.inputs.len() == 2 => new_part(ssa, defs, cur, op),
+            // The written part wherever it sits: the low one, or else the
+            // high one (`fnstsw ax` writes `ah` as `Piece(status, SubPiece(
+            // eax, 0))`; `movhpd` the high lane) — the question is whether
+            // the written value is shared, not which lane it is.
+            OpCode::Piece if op.inputs.len() == 2 => {
+                new_part(ssa, defs, cur, op).or(op.inputs.first())
+            }
             _ => return true,
         };
         match src.and_then(as_value) {
@@ -193,7 +211,9 @@ fn flags_folded(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId, op: 
 /// `v` is a half of a double-width product or a quotient or remainder (a
 /// `SubPiece` of `IntMult`, `IntDiv`, `IntRem` or their signed forms), and
 /// the same instruction writes the `hi` slot with a value something reads:
-/// `mul`/`div` write `edx:eax`, and only the other half was wanted.
+/// `mul`/`div` write `edx:eax`, and only the other half was wanted. A `hi`
+/// value among `feeds_hi` ([`hi_feeds`]) is the high half of a wide return,
+/// and its reads are no sign of that.
 fn other_half_read(
     ssa: &SsaFunc,
     defs: &[Option<(usize, usize)>],
@@ -201,6 +221,7 @@ fn other_half_read(
     op: &SsaOp,
     uses: &Uses,
     hi: Varnode,
+    feeds_hi: &ImageHashSet<ValueId>,
 ) -> bool {
     if op.code != OpCode::SubPiece {
         return false;
@@ -214,12 +235,62 @@ fn other_half_read(
     });
     let Some(&Some((bi, _))) = defs.get(v.index()) else { return false };
     two_outputs
-        && ssa.blocks[bi]
-            .ops
-            .iter()
-            .filter(|o| o.addr == op.addr)
-            .filter_map(|o| o.output)
-            .any(|o| ssa.values[o.index()].location == Location::Slot(hi) && uses.read(o))
+        && ssa.blocks[bi].ops.iter().filter(|o| o.addr == op.addr).filter_map(|o| o.output).any(
+            |o| {
+                ssa.values[o.index()].location == Location::Slot(hi)
+                    && uses.read(o)
+                    && !feeds_hi.contains(&o)
+            },
+        )
+}
+
+/// x86: the values the own `edx` versions at the exits (`leaves`) are
+/// computed from, where nothing in the function reads such a version (it
+/// was computed for the exit, a wide return's high half): backward through
+/// φs, the new part of the slot's `Piece` and the operands of operations,
+/// a few steps deep. The kept high bytes of a slot (a `SubPiece` at `≥
+/// ptr`, the old part of a `Piece`) are not followed: `mov edx, 5` after a
+/// `mul` computes nothing from it.
+pub(super) fn hi_feeds(
+    ssa: &SsaFunc,
+    defs: &[Option<(usize, usize)>],
+    phi_args: &ImageHashMap<ValueId, &[(BlockId, ValueId)]>,
+    leaves: &[ValueId],
+    hi: Varnode,
+    ptr: u16,
+    uses: &Uses,
+) -> ImageHashSet<ValueId> {
+    let mut out = ImageHashSet::default();
+    let mut work: Vec<(ValueId, u8)> = Vec::new();
+    for &h in leaves {
+        let def = ssa.values[h.index()];
+        if def.location == Location::Slot(hi) && !uses.read(h) {
+            work.push((h, 0));
+        }
+    }
+    while let Some((x, depth)) = work.pop() {
+        if !out.insert(x) || depth >= 6 {
+            continue;
+        }
+        if ssa.values[x.index()].origin == Origin::Phi {
+            for &(_, a) in phi_args.get(&x).copied().unwrap_or_default() {
+                work.push((a, depth + 1));
+            }
+            continue;
+        }
+        let Some(op) = def_op(ssa, defs, x) else { continue };
+        let inputs: Vec<ValueId> = match op.code {
+            OpCode::Piece if op.inputs.len() == 2 => {
+                new_part(ssa, defs, x, op).and_then(as_value).into_iter().collect()
+            }
+            OpCode::SubPiece if matches!(op.inputs.get(1), Some(Operand::Const { value, .. }) if *value >= u64::from(ptr)) => {
+                Vec::new()
+            }
+            _ => op.inputs.iter().filter_map(as_value).collect(),
+        };
+        work.extend(inputs.into_iter().map(|i| (i, depth + 1)));
+    }
+    out
 }
 
 /// Whether every operation reading the value computed under `v` stores it
@@ -378,9 +449,11 @@ fn block_at(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId, depth: u
 /// Ширина значения, попавшего в слот возврата: лифтер пишет узкий регистр
 /// либо расширением (`IntZExt` на x64), либо сборкой слота из половин
 /// (`Piece` — на x86 и для `al`/`ax`). Всё остальное — `default`. A narrow
-/// write over a slot zeroed before ([`zero_written`]: `xor eax, eax; cmp
-/// ..; setne al` of MSVC's `return a != b;`) is as wide as the zeroing: the
-/// compiler defined the whole register.
+/// write over a general register zeroed before ([`zero_written`]: `xor eax,
+/// eax; cmp ..; setne al` of MSVC's `return a != b;`) is as wide as the
+/// zeroing: the compiler defined the whole register. Not an `xmm` lane:
+/// `xorps xmm0, xmm0; cvtsi2ss xmm0, ecx` only breaks the dependency on the
+/// old value, and the result is the `float` lane.
 pub(super) fn width_of(
     ssa: &SsaFunc,
     defs: &[Option<(usize, usize)>],
@@ -409,8 +482,11 @@ pub(super) fn width_of(
                 .and_then(|x| def_op(ssa, defs, x))
                 .and_then(|o| o.inputs.first())
                 .and_then(as_value);
+            let general = ssa.values[v.index()].size <= 8;
             match prev {
-                Some(p) if zero_written(ssa, defs, p) => width_of(ssa, defs, p, default).max(w),
+                Some(p) if general && zero_written(ssa, defs, p) => {
+                    width_of(ssa, defs, p, default).max(w)
+                }
                 _ => w,
             }
         }
@@ -439,21 +515,26 @@ pub(super) fn zero_written(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: Va
     }
 }
 
-/// The written part of the slot's `Piece` `op` that defines `v`: the new
-/// half, past the old one a `SubPiece` of the slot's previous version keeps.
+/// The written low part of the slot's `Piece` `op` that defines `v`:
+/// `Piece(high, low)` with the high part a `SubPiece` of the slot's previous
+/// version at the offset where the low part ends (`Piece(SubPiece(old, 4),
+/// new)` of `mov eax, ..` on x86, `Piece(SubPiece(old, 8), new)` of
+/// `mulsd`). Any other `Piece` writes no low part: `movhpd xmm0, [m]` is
+/// `Piece(load, SubPiece(old, 0))`, whose low lane is the old value, and
+/// judging the load there would judge the high lane.
 fn new_part<'a>(
     ssa: &SsaFunc,
     defs: &[Option<(usize, usize)>],
     v: ValueId,
     op: &'a SsaOp,
 ) -> Option<&'a Operand> {
+    let [Operand::Value(high), low] = op.inputs.as_slice() else { return None };
     let loc = ssa.values[v.index()].location;
-    let old_first = op
-        .inputs
-        .first()
-        .and_then(as_value)
-        .is_some_and(|x| is_sub_piece_of_slot(ssa, defs, x, loc));
-    op.inputs.get(if old_first { 1 } else { 0 })
+    let low_width = operand_width(ssa, Some(low))?;
+    let at_end = def_op(ssa, defs, *high).is_some_and(|d| {
+        matches!(d.inputs.get(1), Some(Operand::Const { value, .. }) if *value == u64::from(low_width))
+    });
+    (at_end && is_sub_piece_of_slot(ssa, defs, *high, loc)).then_some(low)
 }
 
 /// A `SubPiece` at offset 0.

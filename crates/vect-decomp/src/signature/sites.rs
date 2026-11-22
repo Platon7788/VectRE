@@ -185,7 +185,7 @@ pub(crate) fn caller_site_in(
     // a reader of a `double` from `luaD_call`, `luaC_step`, ...
     let used =
         |slot: Option<Varnode>| {
-            let low = ctx.hi_read.get_or_init(|| low_bytes_read(ssa, abi.ptr));
+            let low = &ctx.hi_read.get_or_init(|| low_reads(ssa, abi.ptr)).read;
             slot.is_some_and(|slot| {
                 calls.get(&at).into_iter().flatten().any(|&v| {
                     ssa.values[v.index()].location == Location::Slot(slot) && low[v.index()]
@@ -199,7 +199,7 @@ pub(crate) fn caller_site_in(
     // ([`low_bytes_read`], as for `edx`). Otherwise the integer rules stand.
     let x87_double = abi.bits == 32 && {
         let demanded = ctx.demanded.get_or_init(|| super::x87::demanded(ssa));
-        let low = ctx.hi_read.get_or_init(|| low_bytes_read(ssa, abi.ptr));
+        let low = &ctx.hi_read.get_or_init(|| low_reads(ssa, abi.ptr)).read;
         let results = || calls.get(&at).into_iter().flatten();
         results().any(|&v| {
             abi.ret_float.is_some_and(|f| ssa.values[v.index()].location == Location::Slot(f))
@@ -217,6 +217,16 @@ pub(crate) fn caller_site_in(
     // the caller's own demand (`vect-db` `ret_demand`).
     let ret_lo = low_half(ctx, ssa, abi, at);
     let int_used = ret_lo == HighHalf::Read;
+    // Read by a byte alone ([`CallerSite::ret_byte`]): every `eax` result of
+    // the call is read only through its low byte, and none also reaches
+    // the caller's own exit (handed on whole there).
+    let ret_byte = int_used && {
+        let low = ctx.hi_read.get_or_init(|| low_reads(ssa, abi.ptr));
+        calls.get(&at).into_iter().flatten().all(|&v| {
+            ssa.values[v.index()].location != Location::Slot(abi.ret_int)
+                || (!low.wide[v.index()] && !reaches_exit(ctx, ssa, abi.ret_int, v))
+        })
+    };
     let xmm_read = abi.bits == 64 && used(abi.ret_float);
     let ret_used = if x87_double {
         Some(ValueKind::Float)
@@ -241,6 +251,7 @@ pub(crate) fn caller_site_in(
         ret_hi,
         ret_lo,
         ret_xmm,
+        ret_byte,
     })
 }
 
@@ -607,7 +618,7 @@ fn high_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64, hi: Varnode) -> H
         .copied()
         .filter(|&v| ssa.values[v.index()].location == Location::Slot(hi))
         .collect();
-    let read = ctx.hi_read.get_or_init(|| low_bytes_read(ssa, abi.ptr));
+    let read = &ctx.hi_read.get_or_init(|| low_reads(ssa, abi.ptr)).read;
     if results.iter().any(|&v| read.get(v.index()).copied().unwrap_or(false)) {
         return HighHalf::Read;
     }
@@ -755,7 +766,7 @@ fn low_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64) -> HighHalf {
         .copied()
         .filter(|&v| ssa.values[v.index()].location == Location::Slot(lo))
         .collect();
-    let read = ctx.hi_read.get_or_init(|| low_bytes_read(ssa, abi.ptr));
+    let read = &ctx.hi_read.get_or_init(|| low_reads(ssa, abi.ptr)).read;
     if results.iter().any(|&v| read.get(v.index()).copied().unwrap_or(false)) {
         return HighHalf::Read;
     }

@@ -1,8 +1,8 @@
 //! Выходы функции, тип возврата, сохранённые регистры и noreturn — для вывода сигнатуры.
 
 use super::exit_values::{
-    FloatLeaf, IntLeaves, as_value, block_value, high_half_value, loaded, payload_unshared,
-    stored_only, use_counts, widen, width_of, zero_written,
+    FloatLeaf, IntLeaves, as_value, block_value, hi_feeds, high_half_value, loaded,
+    payload_unshared, stored_only, use_counts, widen, width_of, zero_written,
 };
 use super::*;
 
@@ -122,6 +122,18 @@ pub(super) fn infer_return(
             .map(|&(_, sig)| sig.ret)
     };
     let call_at = if hints.kept.is_empty() { Default::default() } else { call_ops(ssa) };
+    // x86: the values an own `edx` at an exit is computed from, where that
+    // `edx` nothing reads ([`hi_feeds`]): a `mul` whose high half feeds it
+    // (`mul ecx; add edx, esi; ret` of an inline 64-bit product) returns
+    // both halves, and its low half is no byproduct.
+    let feeds_hi = match abi.ret_hi {
+        Some(hi) => {
+            let leaves: Vec<ValueId> =
+                points.iter().flat_map(|&(b, i)| reaching(ssa, calls, entries, b, i, hi)).collect();
+            hi_feeds(ssa, defs, &phi_args, &leaves, hi, abi.ptr, &uses)
+        }
+        None => ImageHashSet::default(),
+    };
     // A callee's `void` is evidence only where it is grounded
     // ([`ReturnHints::void_grounded`]: an import declared `void`, `free`
     // last). A callee `void` only by its own inference is neither evidence
@@ -141,7 +153,7 @@ pub(super) fn infer_return(
     // `return g(..)` and a reload of a local into one `Return`), an integer
     // callee's result as wide as the callee returns it (where the callee
     // only guessed a narrow return, the width is a guess too:
-    // [`IntLeaves::guessed`]), the value before a call keeping `eax` as that
+    // [`IntLeaves::guess`]), the value before a call keeping `eax` as that
     // value; a grounded `void` or an inferred `void`/float callee's clobber
     // and an entry value carry none.
     let mut own_int = |v: ValueId| -> IntLeaves {
@@ -156,7 +168,7 @@ pub(super) fn infer_return(
                     .extend(phi_args.get(&x).into_iter().flat_map(|a| a.iter().map(|&(_, y)| y))),
                 Origin::Op => {
                     out.counts = true;
-                    let s = !is_read(x) && payload_unshared(ssa, defs, x, &uses, hi);
+                    let s = !is_read(x) && payload_unshared(ssa, defs, x, &uses, hi, &feeds_hi);
                     out.strong |= s;
                     out.all_int &= s;
                     let w = width_of(ssa, defs, x, abi.ptr);
@@ -171,8 +183,11 @@ pub(super) fn infer_return(
                         out.counts = true;
                         out.all_int &= !is_read(x);
                         let w = r.size.min(abi.ptr);
-                        out.guessed |= r.confidence != Confidence::Confirmed && w < abi.ptr;
-                        widen(&mut out.width, w);
+                        if r.confidence != Confidence::Confirmed && w < abi.ptr {
+                            widen(&mut out.guess, w);
+                        } else {
+                            widen(&mut out.width, w);
+                        }
                     }
                     // A callee keeping `eax` (the /GS cookie check after
                     // `mov eax, 1`): the leaf is the value before the call.
@@ -184,11 +199,15 @@ pub(super) fn infer_return(
                     // A callee proven neither to keep `eax` nor to clobber
                     // it: the value at the exit may be the one before the
                     // call, so the callee's `void` is no evidence — the leaf
-                    // counts as a callee not known.
+                    // counts as a callee not known. Its width is a full
+                    // register — the value before the call or a clobber of a
+                    // width nobody knows — but only a guess
+                    // ([`IntLeaves::guess`]): a reading caller confirms the
+                    // kind, not a width this leaf alone decides.
                     _ if hints.unproven.binary_search(&at).is_ok() => {
                         out.counts = true;
                         out.all_int = false;
-                        widen(&mut out.width, abi.ptr);
+                        widen(&mut out.guess, abi.ptr);
                     }
                     _ if grounded(at) => {
                         void_leaf = true;
@@ -245,7 +264,9 @@ pub(super) fn infer_return(
                 // Read either as the register or as the value under it
                 // (`mulsd` writes the low lane into the slot by a `Piece`,
                 // and a `movsd [m], xmm0` stores the product itself).
-                Origin::Op if is_read(x) || !payload_unshared(ssa, defs, x, &uses, hi) => {
+                Origin::Op
+                    if is_read(x) || !payload_unshared(ssa, defs, x, &uses, hi, &feeds_hi) =>
+                {
                     if !loaded(ssa, defs, x) && !stored_only(ssa, defs, x) {
                         found = FloatLeaf::Read;
                     }
@@ -289,9 +310,9 @@ pub(super) fn infer_return(
     // `return 0;`, and the width falls back to a full register.
     let (mut int, mut int_zero, mut int_skipped): (Option<u16>, Option<u16>, bool) =
         (None, None, false);
-    // Some narrow width came from a callee's guessed return
-    // ([`IntLeaves::guessed`]): a reading caller confirms the kind, not it.
-    let mut width_guessed = false;
+    // The widest width only guessed ([`IntLeaves::guess`]): a reading caller
+    // confirms the kind, not a width the guess alone decides.
+    let mut int_guess: Option<u16> = None;
     let mut float: Option<u16> = None;
     let mut never = 0usize;
     // Every leaf at the exits is an integer (`own_int`: a strong own one or
@@ -330,16 +351,25 @@ pub(super) fn infer_return(
             Some(TailRet::Returns(r)) => {
                 match r {
                     Some(r) if r.kind == ValueKind::Int => {
-                        widen(&mut int, r.size);
-                        width_guessed |= r.confidence != Confidence::Confirmed && r.size < abi.ptr;
+                        if r.confidence != Confidence::Confirmed && r.size < abi.ptr {
+                            widen(&mut int_guess, r.size);
+                        } else {
+                            widen(&mut int, r.size);
+                        }
                         wide_everywhere &= r.size > abi.ptr;
                     }
-                    Some(r) => widen(&mut float, r.size),
-                    // A target without a result: no integer at this exit
-                    // (and, as at a call leaf, no grounded `void`).
+                    // A target without an integer result: no integer at this
+                    // exit (and, as at a call leaf, no grounded `void`) — a
+                    // skipped leaf, as a call leaf of such a callee: a lone
+                    // zero elsewhere decides no width.
+                    Some(r) => {
+                        widen(&mut float, r.size);
+                        int_skipped = true;
+                    }
                     None => {
                         wide_everywhere = false;
                         int_everywhere = false;
+                        int_skipped = true;
                     }
                 }
                 continue;
@@ -356,7 +386,9 @@ pub(super) fn infer_return(
             let leaves = own_int(v);
             int_everywhere &= leaves.all_int;
             int_skipped |= leaves.skipped;
-            width_guessed |= leaves.guessed;
+            if let Some(w) = leaves.guess {
+                widen(&mut int_guess, w);
+            }
             if !leaves.counts {
                 continue;
             }
@@ -413,6 +445,12 @@ pub(super) fn infer_return(
         }
         float_bare |= !tail && !float_here;
     }
+    // The widths of leaves known for sure, zeros aside: a guessed width
+    // decides only where it exceeds them.
+    let sure = int;
+    if let Some(g) = int_guess {
+        widen(&mut int, g);
+    }
     if let Some(z) = int_zero {
         int = Some(match int {
             Some(w) => w.max(z),
@@ -467,6 +505,18 @@ pub(super) fn infer_return(
     // a caller passing the result to its own exit counts as much as its own
     // result is needed.
     let int_read = demand == Demand::Read;
+    // Every caller reading `eax` reads only its low byte
+    // ([`CallerSite::ret_byte`]: `test al, al`, `movzx ecx, al`) and none
+    // hands it on: MSVC reads a `bool` (`xor eax, eax; cmp; setne al`) so,
+    // an `int` by `test eax, eax`. A forwarding caller's own width is not
+    // known here, so it leaves the width to the own evidence.
+    let byte_read = !hi_read
+        && callers.iter().any(|c| c.ret_lo == HighHalf::Read)
+        && callers.iter().all(|c| match c.ret_lo {
+            HighHalf::Read => c.ret_byte,
+            HighHalf::Forwarded => false,
+            HighHalf::Unused => true,
+        });
     let from_callers = if x87_float {
         Some(ValueKind::Float)
     } else if hi_read || int_read {
@@ -514,6 +564,14 @@ pub(super) fn infer_return(
     if abi.bits == 64 && from_callers.is_none() && hints.float_demand == Demand::Unused {
         float = None;
     }
+    if byte_read && from_callers == Some(ValueKind::Int) {
+        int = Some(1);
+    }
+    // The width rests on a guess ([`IntLeaves::guess`]) where the widest
+    // guessed width is the width and exceeds every leaf known for sure: a
+    // guessed callee leaf beside an own leaf of the same width decides
+    // nothing.
+    let width_guessed = int_guess.is_some_and(|g| int == Some(g) && sure.is_none_or(|s| g > s));
     let width = |kind: ValueKind| match kind {
         ValueKind::Int => int.unwrap_or(abi.ptr),
         ValueKind::Float => float.unwrap_or(8),
@@ -524,11 +582,10 @@ pub(super) fn infer_return(
             // A wide x86 return is confirmed only by a caller that reads EDX;
             // a changed EDX alone is own-code evidence, and consuming EAX
             // cannot promote that guessed width to confirmed. Nor a width
-            // narrower than a register that rests on a callee's guessed
-            // return (`return g(..)` of a `Hypothesis` `Int:4`).
+            // that rests on a guess ([`IntLeaves::guess`]: `return g(..)` of
+            // a `Hypothesis` `Int:4`, a call not proven to keep `eax`).
             let wide_guess = abi.bits == 32 && size > abi.ptr && !hi_read;
-            let narrow_guess = width_guessed && size < abi.ptr;
-            let confidence = if kind == ValueKind::Int && (wide_guess || narrow_guess) {
+            let confidence = if kind == ValueKind::Int && (wide_guess || width_guessed) {
                 Confidence::Hypothesis
             } else {
                 Confidence::Confirmed

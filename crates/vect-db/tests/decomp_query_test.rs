@@ -229,11 +229,11 @@ fn signatures_of_calls_x64_od_match_the_source() {
     }
 
     // `long long three(...)` — целый возврат шириной 8. `char five(...)` —
-    // шириной 4, а не 1: эпилог `five` кончается `add eax, 61h; ret`, то есть
-    // записью слота возврата целиком; `al` компилятор не выделяет, и ядро
-    // честно отвечает шириной настоящей записи.
+    // шириной 1, как в исходнике: эпилог `five` пишет слот целиком (`add
+    // eax, 61h; ret`), но единственный вызывающий (`r += five(..)`) читает
+    // у результата только `al` (`CallerSite::ret_byte`).
     assert_eq!(c.sig("three").value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Int, 8)));
-    assert_eq!(c.sig("five").value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Int, 4)));
+    assert_eq!(c.sig("five").value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Int, 1)));
 }
 
 /// `calls-x86-Od.exe`: соглашения x86 — **все девять функций `cdecl`**, как
