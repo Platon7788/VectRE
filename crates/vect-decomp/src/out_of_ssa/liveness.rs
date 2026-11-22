@@ -298,8 +298,11 @@ impl<'a> Cx<'a> {
     ///
     /// Мёртвое присваивание с делением, которое может отказать, уходит,
     /// только если равное деление вычисляет оставшаяся инструкция
-    /// ([`traps`]); иначе первое такое в блоке остаётся, и анализ
-    /// повторяется (оставленное держит свои операнды живыми).
+    /// ([`traps`]); иначе остаётся — все непокрытые разом, по порядку блока
+    /// (оставленное покрывает следующие равные), — и анализ повторяется:
+    /// оставленное держит свои операнды живыми. Раундов не больше
+    /// [`traps::TRAP_ROUNDS`]; дальше остаются все такие присваивания
+    /// (консервативно), и последний анализ — окончательный.
     pub(super) fn dce(&mut self) {
         let nblk = self.nb + 1;
         let mut removable: Vec<Vec<bool>> = (0..nblk)
@@ -308,12 +311,21 @@ impl<'a> Cx<'a> {
         let mut round = 0;
         let keeps = loop {
             let keeps = self.dce_keeps(&removable);
-            let pinned = self.uncovered_traps(&keeps, round >= traps::TRAP_ROUNDS);
+            self.stats.dce_rounds += 1;
+            if round > traps::TRAP_ROUNDS {
+                // Все деления закреплены: непокрытых нет.
+                break keeps;
+            }
+            let pinned = self.uncovered_traps(&keeps);
             if pinned.is_empty() {
                 break keeps;
             }
-            for (b, k) in pinned {
-                removable[b][k] = false;
+            if round == traps::TRAP_ROUNDS {
+                self.pin_all_traps(&mut removable);
+            } else {
+                for (b, k) in pinned {
+                    removable[b][k] = false;
+                }
             }
             round += 1;
         };

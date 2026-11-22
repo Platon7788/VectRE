@@ -1,7 +1,8 @@
 //! Divisions a simplified root no longer evaluates.
 //!
 //! An e-graph rule that drops an operand (`x * 0`, `(x + y) - y`, the low
-//! part of a `Piece`) drops a division in it too. x86 keeps registers in
+//! part of a `Piece`) fires only over one that reads no memory
+//! ([`super::effects`]), but it may drop a division in it. x86 keeps registers in
 //! eight-byte slots, so the upper lane of a register often holds a value
 //! (a quotient or remainder) whose division the code evaluates elsewhere as
 //! well; reading the low lane drops it. The division still traps on the
@@ -13,6 +14,7 @@
 //! again when an equal division stays, `out_of_ssa`'s `dce`). A root that
 //! would lose a division it evaluates only under `&&`/`||`, or that some
 //! statement evaluates only there, is not simplified.
+use super::effects;
 use super::*;
 use crate::high::VarOrigin;
 use crate::high::division::divisions;
@@ -123,22 +125,11 @@ fn reached_divisions(
 }
 
 /// The key of node `Other(sym, [w, x, y])` when it is a division that may
-/// trap ([`op_symbol`] names the opcode; a constant divisor in `y`'s class
-/// decides).
+/// trap ([`effects::node_may_trap`]).
 fn division_key(egraph: &EGraph<HighLang, ()>, sym: &str, ids: &[Id]) -> Option<DivisionKey> {
-    let code = match sym {
-        "IntDiv" => OpCode::IntDiv,
-        "IntSDiv" => OpCode::IntSDiv,
-        "IntRem" => OpCode::IntRem,
-        "IntSRem" => OpCode::IntSRem,
-        _ => return None,
-    };
+    let code = effects::division_code(sym)?;
     let [_, x, y] = ids[..] else { return None };
-    let divisor = egraph[y].iter().find_map(|n| match n {
-        HighLang::Const(c) => Some((c.value, c.size)),
-        _ => None,
-    });
-    code.division_may_trap(divisor)
+    effects::node_may_trap(egraph, code, x, y)
         .then(|| (code.division_signedness().unwrap_or(false), egraph.find(x), egraph.find(y)))
 }
 

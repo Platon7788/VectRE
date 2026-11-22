@@ -46,6 +46,19 @@ fn c_of_block(
     simplified: bool,
     make: impl FnOnce(&mut HighFunc, &[VarId], &[ExprId], VarId) -> Vec<Stmt>,
 ) -> (String, Vec<String>) {
+    let (high, st) = block_high(widths, simplified, make);
+    let mut sig = Signature::bottom(&Abi::for_bits(32));
+    sig.ret = Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Confirmed });
+    let c = emit_c(&high, &st, &sig, 0x401000, 32, None);
+    (c.text, c.diagnostics.iter().map(|d| d.message.clone()).collect())
+}
+
+/// The High and structure [`c_of_block`] prints.
+fn block_high(
+    widths: &[u16],
+    simplified: bool,
+    make: impl FnOnce(&mut HighFunc, &[VarId], &[ExprId], VarId) -> Vec<Stmt>,
+) -> (HighFunc, Structured) {
     let mut high = HighFunc::empty();
     let vars: Vec<_> = widths
         .iter()
@@ -79,10 +92,7 @@ fn c_of_block(
     let leaf = st.intern(Region::Leaf(block));
     let ret = st.intern(Region::Return { val: None });
     st.root = Some(st.intern(Region::Seq(vec![leaf, ret])));
-    let mut sig = Signature::bottom(&Abi::for_bits(32));
-    sig.ret = Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Confirmed });
-    let c = emit_c(&high, &st, &sig, 0x401000, 32, None);
-    (c.text, c.diagnostics.iter().map(|d| d.message.clone()).collect())
+    (high, st)
 }
 
 fn op(high: &mut HighFunc, code: OpCode, args: &[ExprId], size: u16) -> ExprId {
@@ -347,5 +357,132 @@ fn a_copied_or_absorbed_zero_is_a_zero_upper_word() {
         });
         let refused = diags.iter().any(|d| d.contains(REFUSAL));
         assert_eq!(refused, !narrows, "{shape}: {diags:?}\n{text}");
+    }
+}
+
+/// An earlier kept division covers a later dead twin only while no write
+/// of an operand stands between — a removed one too: High, the reference,
+/// runs it. `t1 = t2` dies with the twin that reads it, yet the twin
+/// divides by the new `t1`.
+#[test]
+fn a_removed_write_between_ends_an_earlier_cover() {
+    let (text, diags) = c_of_block(&[4, 4, 4, 4], false, |h, v, t, slot| {
+        let (x, y, z) = (load(h, 0x500000), load(h, 0x500004), load(h, 0x500008));
+        let q = op(h, OpCode::IntDiv, &[t[0], t[1]], 4);
+        let r = op(h, OpCode::IntRem, &[t[0], t[1]], 4);
+        let wide = op(h, OpCode::IntZExt, &[q], 8);
+        vec![
+            assign(v[0], x, 0),
+            assign(v[1], y, 1),
+            assign(v[2], z, 2),
+            assign(slot, wide, 3),
+            assign(v[1], t[2], 4),
+            assign(v[3], r, 5),
+        ]
+    });
+    assert!(!diags.iter().any(|d| d.contains(REFUSAL)), "{diags:?}\n{text}");
+    assert!(text.contains(" % "), "the twin divides by the new t1:\n{text}");
+}
+
+/// Twenty dead divisions with nothing to cover them: out of SSA keeps all
+/// of them in one ordered pass, not one per liveness round.
+#[test]
+fn uncovered_divisions_are_pinned_in_a_bounded_number_of_rounds() {
+    const N: usize = 20;
+    let widths = vec![4u16; N + 2];
+    let (high, st) = block_high(&widths, false, |h, v, t, _| {
+        let (x, y) = (load(h, 0x500000), load(h, 0x500004));
+        let mut s = vec![assign(v[0], x, 0), assign(v[1], y, 1)];
+        for i in 0..N {
+            let k = konst(h, i as u64 + 1, 4);
+            let dividend = op(h, OpCode::IntAdd, &[t[0], k], 4);
+            let d = op(h, OpCode::IntDiv, &[dividend, t[1]], 4);
+            s.push(assign(v[i + 2], d, 2));
+        }
+        s
+    });
+    let abi = Abi::for_bits(32);
+    let o = vect_decomp::out_of_ssa::out_of_ssa(&high, &st, &abi, None, 0x401000);
+    assert!(o.stats.dce_rounds <= 4, "{} liveness rounds", o.stats.dce_rounds);
+    let (text, _) = c_of_block(&widths, false, |h, v, t, _| {
+        let (x, y) = (load(h, 0x500000), load(h, 0x500004));
+        let mut s = vec![assign(v[0], x, 0), assign(v[1], y, 1)];
+        for i in 0..N {
+            let k = konst(h, i as u64 + 1, 4);
+            let dividend = op(h, OpCode::IntAdd, &[t[0], k], 4);
+            let d = op(h, OpCode::IntDiv, &[dividend, t[1]], 4);
+            s.push(assign(v[i + 2], d, 2));
+        }
+        s
+    });
+    assert_eq!(divisions(&text), N, "{text}");
+}
+
+/// An assignment of the stack pointer is not printed: its division is no
+/// earlier evaluation a dropped lane may count on (`Earlier`).
+#[test]
+fn a_stack_pointer_assignment_evaluates_no_division() {
+    for stack in [false, true] {
+        let (text, _) = c_of_block(&[4, 4, 4], false, |h, v, t, slot| {
+            let (x, y) = (load(h, 0x500000), load(h, 0x500004));
+            let q = op(h, OpCode::IntDiv, &[t[0], t[1]], 4);
+            let r = op(h, OpCode::IntRem, &[t[0], t[1]], 4);
+            let dst = if stack {
+                let at = Abi::for_bits(32).sp.offset;
+                h.intern_var(
+                    "esp".into(),
+                    TypeHint::Unknown { size: 4 },
+                    VarOrigin::LiveOut { slot: at },
+                )
+            } else {
+                v[2]
+            };
+            let lanes = upper_lane(h, r);
+            vec![assign(v[0], x, 0), assign(v[1], y, 1), assign(dst, q, 2), assign(slot, lanes, 4)]
+        });
+        assert!(divisions(&text) >= 1, "stack {stack}: the trap is lost:\n{text}");
+    }
+}
+
+/// A store folded into a tail call's argument is not printed — unless its
+/// value divides: the division's trap must stay where it was.
+#[test]
+fn a_tail_argument_store_that_divides_is_printed() {
+    let (text, _) = c_of_block(&[4, 4], false, |h, v, t, _| {
+        let (x, y) = (load(h, 0x500000), load(h, 0x500004));
+        let q = op(h, OpCode::IntDiv, &[t[0], t[1]], 4);
+        let addr = konst(h, 0x500010, 4);
+        h.tail_arg_stores = vec![0x401003];
+        vec![
+            assign(v[0], x, 0),
+            assign(v[1], y, 1),
+            Stmt::Store { addr, val: q, size: 4, class: AliasClass::Unknown, addr_insn: 0x401003 },
+            Stmt::Call {
+                target: CallTarget::Direct(0x402000),
+                args: vec![],
+                ret: None,
+                addr: 0x401004,
+            },
+        ]
+    });
+    assert!(text.contains(" / "), "{text}");
+}
+
+/// `IntDiv(Piece(hi, lo), 3)` whose result dies: a zero upper word (`xor
+/// edx, edx`) makes the quotient fit, so it may go; an upper word of its
+/// own may overflow the quotient (`#DE`), so it stays.
+#[test]
+fn a_constant_divisor_is_safe_only_over_a_zero_upper_word() {
+    for zero in [true, false] {
+        let (text, diags) = c_of_block(&[4, 4, 8], false, |h, v, t, _| {
+            let (x, y) = (load(h, 0x500000), load(h, 0x500004));
+            let hi = if zero { konst(h, 0, 4) } else { t[1] };
+            let dividend = op(h, OpCode::Piece, &[hi, t[0]], 8);
+            let three = konst(h, 3, 8);
+            let q = op(h, OpCode::IntDiv, &[dividend, three], 8);
+            vec![assign(v[0], x, 0), assign(v[1], y, 1), assign(v[2], q, 2)]
+        });
+        let kept = text.contains(" / ") || diags.iter().any(|d| d.contains(REFUSAL));
+        assert_eq!(kept, !zero, "zero {zero}: {diags:?}\n{text}");
     }
 }

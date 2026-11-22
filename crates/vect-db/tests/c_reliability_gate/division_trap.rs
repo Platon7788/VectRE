@@ -52,3 +52,59 @@ fn x86_a_division_nobody_reads_still_traps() {
         }
     }
 }
+
+/// A division by the constant 3 traps too, when the upper word is junk:
+/// `div ecx` divides `EDX:EAX`, and `EDX ≥ 3` overflows the quotient
+/// (`#DE`). The results die (`mov ecx, eax; mov eax, 1`), so only the trap
+/// is observable: the decompiler either keeps the division, and the C
+/// traps exactly when the machine does, or refuses the function.
+#[test]
+fn x86_a_constant_divisor_over_a_junk_upper_word_still_traps() {
+    if find_msvc(32).is_none() {
+        vect_image::test_input::missing(format_args!("division trap witness requires MSVC x86"));
+        return;
+    }
+    let mut a = CodeAssembler::new(32).unwrap();
+    a.mov(eax, dword_ptr(esp + 4)).unwrap();
+    a.mov(edx, dword_ptr(esp + 8)).unwrap();
+    a.mov(ecx, 3u32).unwrap();
+    a.div(ecx).unwrap();
+    a.mov(ecx, eax).unwrap();
+    a.mov(eax, 1u32).unwrap();
+    a.ret().unwrap();
+    let pe = pe_fixture::x86().with_text(a.assemble(ENTRY32).unwrap()).build();
+    let (db, img) = open(&pe).unwrap();
+    let function = Function::new(&db, ENTRY32);
+    let sig = signature(&db, img, function);
+    let query = decompile(&db, img, function);
+    let c = &query.value.text;
+    let cases = [(7u32, 5u32), (7, 3), (7, 2), (7, 0), (u32::MAX, 0)];
+    let mut traps = 0;
+    for (dividend, upper) in cases {
+        let mut seed = states()[0].clone();
+        seed.gp[1] = u64::from(dividend);
+        seed.gp[2] = u64::from(upper);
+        traps += usize::from(run_pe_function(&pe, ENTRY32, 32, &seed).is_err());
+    }
+    assert_eq!(traps, 2, "the machine traps exactly when edx >= 3");
+    if !query.done {
+        // An honest refusal: the 64-by-32 division has no C form.
+        assert!(!query.diagnostics.is_empty(), "{c}");
+        return;
+    }
+    let coff =
+        load_coff(&compile_opt(c, 32, "/Od").unwrap_or_else(|e| panic!("{e}\n{c}"))).unwrap();
+    let entry = coff.symbol(&emit_c_fn_name(ENTRY32)).unwrap();
+    for (dividend, upper) in cases {
+        let mut seed = states()[0].clone();
+        seed.gp[1] = u64::from(dividend);
+        seed.gp[2] = u64::from(upper);
+        let original = run_pe_function(&pe, ENTRY32, 32, &seed);
+        let compiled = oracle3::physical::run_coff_signature(&coff, entry, 32, &seed, &sig.value);
+        assert_eq!(
+            original.is_err(),
+            compiled.is_err(),
+            "{dividend:#x} with edx {upper}: machine {original:?}, C {compiled:?}\n{c}"
+        );
+    }
+}

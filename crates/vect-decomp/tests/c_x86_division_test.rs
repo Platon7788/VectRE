@@ -416,24 +416,41 @@ fn a_division_nobody_reads_is_kept_once() {
 }
 
 /// A division by a constant that cannot trap (non-zero, not `-1` when
-/// signed) is pure: dead, it goes. A zero divisor, or `-1` for a signed
-/// division, may trap: it stays.
+/// signed) of a dividend that extends its low half is pure: dead, it goes.
+/// A zero divisor, `-1` for a signed division, or a dividend that may hold
+/// an upper word of its own (a variable may be x86's `EDX:EAX`: junk in
+/// `EDX` overflows the quotient) may trap: it stays.
 #[test]
 fn only_a_division_that_may_trap_outlives_its_readers() {
-    for (code, divisor, kept) in [
-        (OpCode::IntDiv, 3u64, false),
-        (OpCode::IntDiv, 0, true),
-        (OpCode::IntSDiv, 0xFFFF_FFFF, true),
-        (OpCode::IntDiv, 0xFFFF_FFFF, false),
-        (OpCode::IntSRem, 7, false),
+    for (code, divisor, extended, kept) in [
+        (OpCode::IntDiv, 3u64, true, false),
+        (OpCode::IntDiv, 3, false, true),
+        (OpCode::IntDiv, 0, true, true),
+        (OpCode::IntSDiv, u64::MAX, true, true),
+        (OpCode::IntDiv, 0xFFFF_FFFF, true, false),
+        (OpCode::IntSRem, 7, true, false),
+        (OpCode::IntSRem, 7, false, true),
     ] {
         let (text, diags) = c_of_high(2, |h, t| {
-            let d = konst(h, divisor, 4);
             let one = konst(h, 1, 4);
-            vec![load(h, 0x500000), op(h, code, &[t[0], d], 4), one]
+            let division = if extended {
+                let ext = if code.division_signedness() == Some(true) {
+                    OpCode::IntSExt
+                } else {
+                    OpCode::IntZExt
+                };
+                let wide = op(h, ext, &[t[0]], 8);
+                let d = konst(h, divisor, 8);
+                op(h, code, &[wide, d], 8)
+            } else {
+                let d = konst(h, divisor, 4);
+                op(h, code, &[t[0], d], 4)
+            };
+            vec![load(h, 0x500000), division, one]
         });
-        assert!(diags.is_empty(), "{diags:?}\n{text}");
         let printed = text.contains(" / ") || text.contains(" % ");
-        assert_eq!(printed, kept, "{code:?} {divisor:#x}\n{text}");
+        let refused = diags.iter().any(|d| d.contains(REFUSAL));
+        assert!(refused || diags.is_empty(), "{diags:?}\n{text}");
+        assert_eq!(printed || refused, kept, "{code:?} {divisor:#x} {extended}\n{text}");
     }
 }

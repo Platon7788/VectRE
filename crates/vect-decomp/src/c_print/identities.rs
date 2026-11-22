@@ -40,7 +40,7 @@ pub(super) fn pure(high: &HighFunc, id: ExprId) -> bool {
             ExprKind::Load { .. } => return false,
             ExprKind::Op { code, args, size } => {
                 if matches!(code, OpCode::Intrinsic(_))
-                    || high.may_trap(*code, args)
+                    || high.may_trap_expr(e)
                     || semantic::needs_boundary(high, *code, args, *size)
                 {
                     return false;

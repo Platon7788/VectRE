@@ -94,8 +94,14 @@ pub(super) fn narrow_divisions(high: &mut HighFunc, bits: u32) {
         };
         let x = build(high, x, ext, w);
         let y = build(high, y, ext, w);
+        let fresh = high.exprs.len();
         let op =
             high.intern(ExprKind::Op { code, args: smallvec::smallvec![x, y], size: w.narrow });
+        // A node interned before may be a double-width division of its own
+        // (`div cx`): only a new one is known narrow.
+        if op.index() >= fresh {
+            high.narrow_divisions.push(op);
+        }
         high.exprs[i] =
             ExprKind::Op { code: ext.code(), args: smallvec::smallvec![op], size: w.wide };
     }

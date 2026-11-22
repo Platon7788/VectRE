@@ -6,6 +6,8 @@ use vect_ir::{
     ValueId, Varnode,
 };
 
+mod traps;
+
 /// Живы: `Store`, передачи управления, `Load` (может дать ошибку страницы),
 /// `Intrinsic` (побочные эффекты неизвестны) — и значения нефлаговых слотов,
 /// достигающие каждой **точки выхода**: операции, которая может отдать
@@ -33,7 +35,8 @@ use vect_ir::{
 /// Операция с эффектом остаётся, даже если её выход мёртв: `Load` в
 /// значение, которое никто не читает, всё равно может отказать по странице,
 /// и оракул сравнивает отказы. Так же деление, которое может отказать
-/// (`#DE`), — если в блоке не живо равное ему.
+/// (`#DE`), — если в блоке не живо равное ему без эффекта между ними
+/// (модуль `traps`).
 ///
 /// Вызов остаётся всегда, а его значения (`Origin::Call`) — как обычные:
 /// версия волатильного слота после вызова живёт, если её кто-то читает или
@@ -84,8 +87,9 @@ pub fn eliminate_dead(f: &mut SsaFunc) -> Vec<Option<ValueId>> {
 
     // 2. Замыкание по входам операций и аргументам φ. Деление, которое может
     // отказать, — эффект, пока равное (та же знаковость, те же входы) в
-    // том же блоке не живо: `div` даёт частное и остаток, и обычно читают
-    // одно из них. Мёртвы оба — живо первое ([`trapping_division_roots`]).
+    // том же блоке не живо без эффекта между ними: `div` даёт частное и
+    // остаток, и обычно читают одно из них. Мёртвы оба — живо первое
+    // ([`traps::trapping_division_roots`]).
     let def_inputs = index_defs(f);
     loop {
         while let Some(v) = work.pop() {
@@ -93,7 +97,7 @@ pub fn eliminate_dead(f: &mut SsaFunc) -> Vec<Option<ValueId>> {
                 mark(u, &mut live, &mut work);
             }
         }
-        for v in trapping_division_roots(f, &live) {
+        for v in traps::trapping_division_roots(f, &live) {
             mark(v, &mut live, &mut work);
         }
         if work.is_empty() {
@@ -140,36 +144,6 @@ pub fn eliminate_dead(f: &mut SsaFunc) -> Vec<Option<ValueId>> {
             f.try_compact(&[]).unwrap_or_default()
         }
     }
-}
-
-/// Выходы делений, которые могут отказать ([`OpCode::division_may_trap`]) и
-/// чей отказ не вычисляет ни одно живое равное деление блока (та же
-/// знаковость и те же входы — частное и остаток одного `div`): по одному на
-/// такую группу, первое в блоке.
-fn trapping_division_roots(f: &SsaFunc, live: &[bool]) -> Vec<ValueId> {
-    let mut out = Vec::new();
-    for b in &f.blocks {
-        let mut groups: Vec<(bool, &[Operand], ValueId, bool)> = Vec::new();
-        for op in &b.ops {
-            let (Some(signed), Some(o)) = (op.code.division_signedness(), op.output) else {
-                continue;
-            };
-            let divisor = match op.inputs.get(1) {
-                Some(Operand::Const { value, size }) => Some((*value, *size)),
-                _ => None,
-            };
-            if !op.code.division_may_trap(divisor) {
-                continue;
-            }
-            let alive = live[o.index()];
-            match groups.iter_mut().find(|g| g.0 == signed && g.1 == &op.inputs[..]) {
-                Some(g) => g.3 |= alive,
-                None => groups.push((signed, &op.inputs[..], o, alive)),
-            }
-        }
-        out.extend(groups.into_iter().filter(|g| !g.3).map(|g| g.2));
-    }
-    out
 }
 
 /// Операция, которую нельзя удалить независимо от того, читают ли её выход.

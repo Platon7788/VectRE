@@ -176,12 +176,44 @@ impl OpCode {
     /// значение и ширина), равен нулю или, у знакового, `-1` (`MIN / -1`).
     /// Такую операцию нельзя ни выбросить, ни перенести через эффект, как
     /// чистую: отказ — её наблюдаемый исход.
-    pub fn division_may_trap(self, divisor: Option<(u64, u16)>) -> bool {
+    ///
+    /// x86 `div`/`idiv` делит пару `EDX:EAX` (вдвое шире делителя) и кладёт
+    /// частное в одну половину: при мусоре в старшей половине (`EDX ≥
+    /// делителя`) частное не помещается — `#DE` и при ненулевом
+    /// константном делителе. Константный делитель снимает отказ, только
+    /// если `dividend_extended`: делимое доказанно — нулевое (беззнаковое)
+    /// или знаковое (знаковое) расширение своей младшей половины; тогда
+    /// `|частное| ≤ |младшая половина|` и помещается.
+    pub fn division_may_trap(self, divisor: Option<(u64, u16)>, dividend_extended: bool) -> bool {
         let Some(signed) = self.division_signedness() else { return false };
         let Some((value, size)) = divisor else { return true };
         let mask = if size >= 8 { u64::MAX } else { (1u64 << (u32::from(size) * 8)) - 1 };
         let value = value & mask;
-        value == 0 || (signed && value == mask)
+        !dividend_extended || value == 0 || (signed && value == mask)
+    }
+
+    /// Константа `value` ширины `size` — расширение (`signed` — знаковое,
+    /// иначе нулевое) своей младшей половины: делимое, частное которого
+    /// помещается в половину ([`Self::division_may_trap`]). 16-байтная
+    /// константа хранится в `u64` со старшими байтами нуля (расширение
+    /// отрицательной константы в 16 байт ни один проход не сворачивает):
+    /// знаковому нужен сброшенный бит 63.
+    pub fn constant_dividend_extended(value: u64, size: u16, signed: bool) -> bool {
+        match size {
+            16 => !signed || (value as i64) >= 0,
+            2 | 4 | 8 => {
+                let bits = u32::from(size) * 4;
+                let full = if size == 8 { value } else { value & ((1u64 << (bits * 2)) - 1) };
+                let low = full & ((1u64 << bits) - 1);
+                let extended = if signed && low >> (bits - 1) & 1 == 1 {
+                    low | (((1u64 << bits) - 1) << bits)
+                } else {
+                    low
+                };
+                extended == full
+            }
+            _ => false,
+        }
     }
 }
 

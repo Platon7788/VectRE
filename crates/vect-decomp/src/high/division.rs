@@ -117,12 +117,105 @@ pub(crate) fn reads_var(high: &HighFunc, e: ExprId, v: VarId, depth: usize) -> b
     }
 }
 
+/// `e` (a dividend) is the zero (`signed`: sign) extension of its low half,
+/// so a quotient by a constant other than 0 (and -1) fits the half x86
+/// `div`/`idiv` writes ([`vect_ir::OpCode::division_may_trap`]): a constant
+/// that is, an extension from at most the half, or `Piece(hi, lo)` whose
+/// `hi` is zero (`xor edx, edx`) or the sign of `lo` (`cdq`, `sar edx,
+/// 31`). Anything else — a variable, a `Piece` with an upper word of its
+/// own — may hold junk above: unproven.
+pub(crate) fn dividend_extended(high: &HighFunc, e: ExprId, signed: bool) -> bool {
+    let e = bare(high, e);
+    let Some(size) = width(high, e) else { return false };
+    match high.expr(e) {
+        ExprKind::Const { value, size } => {
+            OpCode::constant_dividend_extended(*value, *size, signed)
+        }
+        ExprKind::Op { code: OpCode::IntZExt, args, .. } if !signed && args.len() == 1 => {
+            width(high, args[0]).is_some_and(|w| w * 2 <= size)
+        }
+        ExprKind::Op { code: OpCode::IntSExt, args, .. } if signed && args.len() == 1 => {
+            width(high, args[0]).is_some_and(|w| w * 2 <= size)
+        }
+        ExprKind::Op { code: OpCode::Piece, args, .. } if args.len() == 2 => {
+            let (hi, lo) = (args[0], args[1]);
+            let n = width(high, lo).unwrap_or(0);
+            n * 2 == size
+                && width(high, hi) == Some(n)
+                && if signed { sign_of(high, hi, lo, n) } else { zero(high, hi, SAME_DEPTH) }
+        }
+        _ => false,
+    }
+}
+
+/// `e` is zero: a constant, a copy, extension or low part of zero, `x ^ x`,
+/// `x - x`.
+fn zero(high: &HighFunc, e: ExprId, depth: usize) -> bool {
+    match high.expr(e) {
+        ExprKind::Const { value, size } => {
+            let mask = if *size >= 8 { u64::MAX } else { (1u64 << (u32::from(*size) * 8)) - 1 };
+            value & mask == 0
+        }
+        ExprKind::Op { code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt, args, .. }
+            if args.len() == 1 && depth > 0 =>
+        {
+            zero(high, args[0], depth - 1)
+        }
+        ExprKind::Op { code: OpCode::IntXor | OpCode::IntSub, args, .. } if args.len() == 2 => {
+            same(high, args[0], args[1], SAME_DEPTH)
+        }
+        // The low part of zero.
+        ExprKind::Op { code: OpCode::SubPiece, args, .. }
+            if args.len() == 2
+                && depth > 0
+                && matches!(high.expr(args[1]), ExprKind::Const { value: 0, .. }) =>
+        {
+            zero(high, args[0], depth - 1)
+        }
+        _ => false,
+    }
+}
+
+/// `hi` (`n` bytes) is the sign of `lo`: `IntSRight(lo, 8n - 1)` or
+/// `SubPiece(IntSExt(lo), n)`, or two constants that agree.
+fn sign_of(high: &HighFunc, hi: ExprId, lo: ExprId, n: u16) -> bool {
+    let hi = bare(high, hi);
+    let is_const =
+        |e: ExprId, v: u64| matches!(high.expr(e), ExprKind::Const { value, .. } if *value == v);
+    match high.expr(hi) {
+        ExprKind::Op { code: OpCode::IntSRight, args, .. } if args.len() == 2 => {
+            is_const(args[1], u64::from(n) * 8 - 1)
+                && width(high, args[0]) == Some(n)
+                && same(high, args[0], lo, SAME_DEPTH)
+        }
+        ExprKind::Op { code: OpCode::SubPiece, args, .. }
+            if args.len() == 2 && is_const(args[1], u64::from(n)) =>
+        {
+            matches!(high.expr(args[0]), ExprKind::Op { code: OpCode::IntSExt, args: inner, .. }
+                if inner.len() == 1
+                    && width(high, inner[0]) == Some(n)
+                    && same(high, inner[0], lo, SAME_DEPTH))
+        }
+        ExprKind::Const { value: h, .. } => {
+            let ExprKind::Const { value: l, .. } = high.expr(lo) else { return false };
+            let bits = u32::from(n) * 8;
+            if bits == 0 || bits > 32 {
+                return false;
+            }
+            let mask = (1u64 << bits) - 1;
+            let sign = if (l & mask) >> (bits - 1) & 1 == 1 { mask } else { 0 };
+            h & mask == sign
+        }
+        _ => false,
+    }
+}
+
 /// The signedness of a division or remainder that may trap
 /// ([`HighFunc::may_trap`]); `None` for anything else, a division by a
 /// constant that cannot trap included.
 pub(crate) fn trapping(high: &HighFunc, e: ExprId) -> Option<bool> {
-    let ExprKind::Op { code, args, .. } = high.expr(e) else { return None };
-    code.division_signedness().filter(|_| high.may_trap(*code, args))
+    let ExprKind::Op { code, .. } = high.expr(e) else { return None };
+    code.division_signedness().filter(|_| high.may_trap_expr(e))
 }
 
 /// `a` and `b` are divisions that trap together: the same signedness and

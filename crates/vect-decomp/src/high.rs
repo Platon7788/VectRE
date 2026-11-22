@@ -290,6 +290,12 @@ pub struct HighFunc {
     /// from SP at entry. The printer bounds an escaped address's C object
     /// within one of the two regions.
     pub aligned_end: Option<i64>,
+    /// Single-width divisions the printer's narrowing built from x86
+    /// double-width ones whose operands it proved extensions (`c_print`'s
+    /// `narrow_divisions`), ascending: the C operation of the single width,
+    /// whose quotient always fits — by a constant other than 0 (and -1) it
+    /// cannot trap ([`Self::may_trap_expr`]). Empty until printing.
+    pub narrow_divisions: Vec<ExprId>,
 }
 
 impl HighFunc {
@@ -316,6 +322,7 @@ impl HighFunc {
             frame_top_known: false,
             balanced_purge: None,
             aligned_end: None,
+            narrow_divisions: Vec::new(),
         }
     }
 
@@ -338,13 +345,36 @@ impl HighFunc {
 
     /// Операция `code(args)` может отказать как деление
     /// ([`OpCode::division_may_trap`]): делитель (второй аргумент) — не
-    /// константа, при которой отказа нет. Одно правило для всех проходов,
-    /// которые выбрасывают или переносят выражения как чистые.
+    /// константа, при которой отказа нет, или делимое (первый) не
+    /// доказанное расширение своей младшей половины
+    /// (`division::dividend_extended`: мусор в `EDX` переполняет частное).
+    /// Одно правило для всех проходов, которые выбрасывают или переносят
+    /// выражения как чистые.
     pub fn may_trap(&self, code: OpCode, args: &[ExprId]) -> bool {
-        code.division_may_trap(args.get(1).and_then(|&d| match self.expr(d) {
+        let Some(signed) = code.division_signedness() else { return false };
+        let divisor = args.get(1).and_then(|&d| match self.expr(d) {
             ExprKind::Const { value, size } => Some((*value, *size)),
             _ => None,
-        }))
+        });
+        let extended = divisor.is_some()
+            && args.first().is_some_and(|&x| division::dividend_extended(self, x, signed));
+        code.division_may_trap(divisor, extended)
+    }
+
+    /// Выражение `e` — операция, которая может отказать как деление
+    /// ([`Self::may_trap`]); деление, суженное печатью
+    /// ([`Self::narrow_divisions`]), — однословная операция C, и его
+    /// делимое расширения не требует.
+    pub fn may_trap_expr(&self, e: ExprId) -> bool {
+        let ExprKind::Op { code, args, .. } = self.expr(e) else { return false };
+        if self.narrow_divisions.binary_search_by_key(&e.0, |d| d.0).is_ok() {
+            let divisor = args.get(1).and_then(|&d| match self.expr(d) {
+                ExprKind::Const { value, size } => Some((*value, *size)),
+                _ => None,
+            });
+            return code.division_may_trap(divisor, true);
+        }
+        self.may_trap(*code, args)
     }
 
     /// Блок по идентификатору. Построитель кладёт блоки в порядке их
@@ -487,6 +517,7 @@ pub fn build_high(
         frame_top_known: frame.realign.is_none(),
         balanced_purge: frame.purge.filter(|_| frame.balanced),
         aligned_end: frame.realign.as_ref().map(|r| r.base - r.align),
+        narrow_divisions: Vec::new(),
     };
     // Без сведений кадра печать судит по имени регистра — не смешивать.
     if !high.stack.is_empty() {

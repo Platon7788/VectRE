@@ -130,6 +130,20 @@ impl Escaped {
     }
 }
 
+/// `s` is a store folded into a tail call's argument
+/// ([`HighFunc::tail_arg_stores`]) that evaluates no division that may
+/// trap: elided, the call's argument stands for the value, read at the call
+/// — past what runs between — so a division's trap would move or vanish.
+pub(super) fn tail_arg_store(high: &HighFunc, s: &Stmt) -> bool {
+    let Stmt::Store { addr, val, addr_insn, .. } = s else { return false };
+    high.tail_arg_stores.binary_search(addr_insn).is_ok()
+        && [*addr, *val].into_iter().all(|e| {
+            let mut found = Vec::new();
+            crate::high::division::divisions(high, e, true, &mut found).is_some()
+                && found.is_empty()
+        })
+}
+
 /// Адрес стека с доказанным смещением от SP на входе: `(uintN_t)&слот`.
 /// Константа и чтение памяти — не адрес (чтение слота печатается именем).
 pub(super) fn stack_address(high: &HighFunc, id: ExprId, abi: &Abi) -> Option<i64> {
@@ -329,11 +343,9 @@ impl FrameUse {
                 }
             }
             // A store folded into a tail call's argument
-            // ([`HighFunc::tail_arg_stores`]) is not printed: its slot is no
-            // local of this function; the value is the call's argument.
-            Stmt::Store { val, addr_insn, .. }
-                if high.tail_arg_stores.binary_search(addr_insn).is_ok() =>
-            {
+            // ([`tail_arg_store`]) is not printed: its slot is no local of
+            // this function; the value is the call's argument.
+            Stmt::Store { val, .. } if tail_arg_store(high, s) => {
                 self.walk(high, abi, *val, true);
             }
             Stmt::Store { addr, val, size, class, .. } => {
@@ -486,7 +498,7 @@ impl FrameUse {
     /// хвостовому вызову аргумент ([`HighFunc::tail_arg_stores`]: значение
     /// уже напечатано аргументом вызова).
     pub(super) fn elides_store(&self, high: &HighFunc, s: &Stmt, abi: &Abi) -> bool {
-        matches!(s, Stmt::Store { addr_insn, .. } if high.tail_arg_stores.binary_search(addr_insn).is_ok())
+        tail_arg_store(high, s)
             || self.saves.is_save(high, s, abi)
             || frame_address_store(high, s, abi)
                 .is_some_and(|k| self.dead_address_slots.contains(&k))

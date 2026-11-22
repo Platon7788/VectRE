@@ -6,11 +6,13 @@
 //! упрощение.
 //!
 //! Правило, которое выбрасывает операнд (`x * 0`, `(x + y) - y`, младшая часть
-//! `Piece`), может выбросить и деление, которое отказывает
-//! ([`crate::high::HighFunc::may_trap`]). Отказ не теряется ([`traps`]): деление,
-//! которое корень оператора вычислял безусловно, а упрощённый — нет, встаёт
-//! перед оператором присваиванием (выход из SSA уберёт его, если равное
-//! деление осталось); корень, потерявший условное деление, не упрощается.
+//! `Piece`), срабатывает только над операндом без `Load` (отказ страницы) и
+//! интринсиков ([`effects`]). Деление, которое может отказать
+//! ([`crate::high::HighFunc::may_trap`]), отказ не теряет ([`traps`]):
+//! деление, которое корень оператора вычислял безусловно, а упрощённый —
+//! нет, встаёт перед оператором присваиванием (выход из SSA уберёт его, если
+//! равное деление осталось); корень, потерявший условное деление, не
+//! упрощается.
 
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
@@ -27,6 +29,7 @@ use vect_ir::OpCode;
 use crate::budget::{Exhausted, Meter};
 use crate::high::{CallTarget, ExprId, ExprKind, HighFunc, Stmt, TypeHint, VarId};
 
+mod effects;
 mod traps;
 
 egg::define_language! {
@@ -200,10 +203,13 @@ fn rules() -> Vec<Rewrite<HighLang, ()>> {
         rewrite!("sub-0"; "(- ?w ?x ?c)" => "?x" if is_zero("?c")),
         rewrite!("mul-1"; "(* ?w ?x ?c)" => "?x" if is_one("?c")),
         rewrite!("mul-1-comm"; "(* ?w ?c ?x)" => "?x" if is_one("?c")),
-        rewrite!("mul-0"; "(* ?w ?x ?c)" => "?c" if is_zero("?c")),
-        rewrite!("mul-0-comm"; "(* ?w ?c ?x)" => "?c" if is_zero("?c")),
-        rewrite!("add-sub"; "(- ?w (+ ?wa ?x ?y) ?y)" => "?x"),
-        rewrite!("add-sub-comm"; "(- ?w (+ ?wa ?y ?x) ?y)" => "?x"),
+        // Правило, выбрасывающее операнд, — только над операндом без `Load`
+        // и интринсиков ([`effects::pure`]): отказ страницы — наблюдаемый
+        // исход. Выброшенное деление вычисляется заново ([`traps`]).
+        rewrite!("mul-0"; "(* ?w ?x ?c)" => "?c" if is_zero("?c") if effects::pure("?x")),
+        rewrite!("mul-0-comm"; "(* ?w ?c ?x)" => "?c" if is_zero("?c") if effects::pure("?x")),
+        rewrite!("add-sub"; "(- ?w (+ ?wa ?x ?y) ?y)" => "?x" if effects::pure("?y")),
+        rewrite!("add-sub-comm"; "(- ?w (+ ?wa ?y ?x) ?y)" => "?x" if effects::pure("?y")),
         rewrite!("subpiece-zext"; "(subpiece ?w (zext ?wz ?x) ?off)" => "?x"
             if is_zero("?off")
             if width_matches("?w", "?x")),
@@ -223,7 +229,8 @@ fn rules() -> Vec<Rewrite<HighLang, ()>> {
         // пишет младшую дорожку xmm, `movsd [m], xmm` её же и читает).
         rewrite!("subpiece-piece-low"; "(subpiece ?w (Piece ?wp ?hi ?lo) ?off)" => "?lo"
             if is_zero("?off")
-            if width_matches("?w", "?lo")),
+            if width_matches("?w", "?lo")
+            if effects::pure("?hi")),
         // Нет `IntSLess(x-y, 0) → IntSLess(x, y)`: это SF wrapping-sub, не SETL (SF⊕OF).
         rewrite!("mul-pow2"; "(* ?w ?x ?c)" => { MulPow2 { w: v("?w"), x: v("?x"), c: v("?c") } }
             if is_pow2("?c")),

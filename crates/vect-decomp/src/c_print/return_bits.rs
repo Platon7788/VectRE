@@ -148,7 +148,6 @@ pub(super) fn project_gp32(high: &mut HighFunc, st: &Structured, abi: &Abi) {
     upper_snapshot::project(high, &mut budget);
     let mut roots = Vec::new();
     let mut stores = Vec::new();
-    let earlier = traps::Earlier::collect(high);
     for (bi, b) in high.blocks.iter().enumerate() {
         for (si, s) in b.stmts.iter().enumerate() {
             // A Store consumes exactly its declared low bytes. Its address
@@ -171,11 +170,15 @@ pub(super) fn project_gp32(high: &mut HighFunc, st: &Structured, abi: &Abi) {
         }
     }
     // Keyed by statement: what may drop depends on the statements before.
+    // Roots and stores are each in statement order: one cursor apiece.
     let mut replacements = HashMap::new();
-    for (src, size, at) in roots.into_iter().chain(stores) {
-        if let Some(low) = slice_after(high, src, 0, size, earlier.before(at.0, at.1), &mut budget)
-        {
-            replacements.insert(at, low);
+    for list in [roots, stores] {
+        let mut earlier = traps::Earlier::new(abi);
+        for (src, size, at) in list {
+            let seen = earlier.before(high, at.0, at.1);
+            if let Some(low) = slice_after(high, src, 0, size, seen, &mut budget) {
+                replacements.insert(at, low);
+            }
         }
     }
     for var in &mut high.vars {

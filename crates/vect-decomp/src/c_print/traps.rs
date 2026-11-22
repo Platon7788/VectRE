@@ -22,7 +22,7 @@ const MAX_NODES: usize = 4096;
 /// How many divisions [`Earlier`] tracks at once in a block.
 const MAX_EARLIER: usize = 256;
 
-/// Divisions evaluated by the statements before each statement of a block:
+/// Divisions evaluated by the statements before a statement of a block:
 /// those of every `Assign` and `Store` since the block's start or its last
 /// `Call`, with operands that read no memory and no variable assigned
 /// since. A store between the statements may change memory; a call may
@@ -30,68 +30,76 @@ const MAX_EARLIER: usize = 256;
 /// High never assigns reads after it; a reassigned variable holds another
 /// value. Out of SSA keeps a statement whose division may trap unless an
 /// equal division stays evaluated (`out_of_ssa`'s `dce`), so whether the
-/// statement's variable is read does not matter: its trap is raised.
-pub(super) struct Earlier {
-    /// Distinct sets of divisions; a statement names one.
-    sets: Vec<Vec<ExprId>>,
-    /// Per block, per statement: the index into `sets` it sees.
-    at: Vec<Vec<usize>>,
+/// statement's variable is read does not matter: its trap is raised. An
+/// assignment of the stack or frame pointer is not printed (out of SSA's
+/// `evaluates` skips it too): it evaluates nothing.
+///
+/// A cursor, not a table: [`Self::before`] walks the block forward from
+/// the last query, so queries in increasing order cost one pass over the
+/// block and at most [`MAX_EARLIER`] divisions of memory.
+pub(super) struct Earlier<'a> {
+    abi: &'a Abi,
+    /// The block the cursor is in, and the next statement it has not seen.
+    block: usize,
+    next: usize,
+    alive: Vec<ExprId>,
 }
 
-impl Earlier {
-    pub(super) fn collect(high: &HighFunc) -> Self {
-        let mut sets: Vec<Vec<ExprId>> = vec![Vec::new()];
-        let mut at = Vec::with_capacity(high.blocks.len());
-        for b in &high.blocks {
-            let mut alive: Vec<ExprId> = Vec::new();
-            let mut current = 0;
-            let mut row = Vec::with_capacity(b.stmts.len());
-            for s in &b.stmts {
-                row.push(current);
-                let before = alive.len();
-                let mut changed = false;
-                let (roots, dst): (Vec<ExprId>, Option<VarId>) = match s {
-                    Stmt::Assign { dst, src, .. } => (vec![*src], Some(*dst)),
-                    Stmt::Store { addr, val, .. } => (vec![*addr, *val], None),
-                    Stmt::Call { ret, .. } => {
-                        changed = !alive.is_empty();
-                        alive.clear();
-                        (Vec::new(), *ret)
-                    }
-                    _ => (Vec::new(), None),
-                };
-                for e in roots {
-                    let mut found = Vec::new();
-                    if divisions(high, e, false, &mut found).is_some() {
-                        for d in found {
-                            let ExprKind::Op { args, .. } = high.expr(d) else { continue };
-                            if alive.len() < MAX_EARLIER
-                                && !alive.contains(&d)
-                                && !args.iter().any(|&a| reads_memory(high, a, SAME_DEPTH))
-                            {
-                                alive.push(d);
-                            }
-                        }
-                    }
-                }
-                if let Some(v) = dst {
-                    let kept = alive.len();
-                    alive.retain(|&d| !reads_var(high, d, v, SAME_DEPTH));
-                    changed |= alive.len() != kept;
-                }
-                if changed || alive.len() != before {
-                    sets.push(alive.clone());
-                    current = sets.len() - 1;
-                }
-            }
-            at.push(row);
-        }
-        Earlier { sets, at }
+impl<'a> Earlier<'a> {
+    pub(super) fn new(abi: &'a Abi) -> Self {
+        Earlier { abi, block: usize::MAX, next: 0, alive: Vec::new() }
     }
 
-    /// The divisions statement `stmt` of block `block` sees.
-    pub(super) fn before(&self, block: usize, stmt: usize) -> &[ExprId] {
-        &self.sets[self.at[block][stmt]]
+    /// The divisions statement `stmt` of block `block` sees. A query before
+    /// the previous one (another block, or an earlier statement) restarts
+    /// the walk at the block's start.
+    pub(super) fn before(&mut self, high: &HighFunc, block: usize, stmt: usize) -> &[ExprId] {
+        if block != self.block || stmt < self.next {
+            self.block = block;
+            self.next = 0;
+            self.alive.clear();
+        }
+        let stmts = &high.blocks[block].stmts;
+        while self.next < stmt.min(stmts.len()) {
+            self.step(high, &stmts[self.next]);
+            self.next += 1;
+        }
+        &self.alive
+    }
+
+    /// Statement `s` executes: it evaluates its divisions, a call forgets
+    /// them all, and an assignment those over its variable.
+    fn step(&mut self, high: &HighFunc, s: &Stmt) {
+        let alive = &mut self.alive;
+        let (roots, dst): (Vec<ExprId>, Option<VarId>) = match s {
+            Stmt::Assign { dst, .. } if frame_slots::is_sp_fp_id(high, *dst, self.abi) => {
+                (Vec::new(), Some(*dst))
+            }
+            Stmt::Assign { dst, src, .. } => (vec![*src], Some(*dst)),
+            Stmt::Store { addr, val, .. } => (vec![*addr, *val], None),
+            Stmt::Call { ret, .. } => {
+                alive.clear();
+                (Vec::new(), *ret)
+            }
+            _ => (Vec::new(), None),
+        };
+        for e in roots {
+            let mut found = Vec::new();
+            if divisions(high, e, false, &mut found).is_some() {
+                for d in found {
+                    let ExprKind::Op { args, .. } = high.expr(d) else { continue };
+                    if alive.len() < MAX_EARLIER
+                        && !alive.contains(&d)
+                        && !args.iter().any(|&a| reads_memory(high, a, SAME_DEPTH))
+                    {
+                        alive.push(d);
+                    }
+                }
+            }
+        }
+        if let Some(v) = dst {
+            alive.retain(|&d| !reads_var(high, d, v, SAME_DEPTH));
+        }
     }
 }
 

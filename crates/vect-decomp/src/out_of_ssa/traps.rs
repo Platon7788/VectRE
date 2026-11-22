@@ -10,34 +10,59 @@
 //! the same values), or later, with only assignments and copies between
 //! and no read that may fault — outside the frame — there or in the kept
 //! instruction, which may be a store or a call evaluating the division in
-//! its operands (the trap is not moved past a store, a call or a fault). A removed instruction never
-//! covers another: two dead twins keep the first of them ([`Cx::dce`]).
+//! its operands (the trap is not moved past a store, a call or a fault).
+//! A write between counts even when its instruction is removed: High, the
+//! reference, still runs it. A removed instruction never covers another:
+//! two dead twins keep the first of them ([`Cx::dce`]).
 use super::*;
 use crate::high::division::{SAME_DEPTH, divisions, reads_memory, same_trap};
 
-/// Rounds of [`Cx::dce`] that pin one uncovered division per block; past
-/// them every uncovered one is pinned at once.
-pub(super) const TRAP_ROUNDS: usize = 16;
+/// Rounds of [`Cx::dce`] that pin the uncovered divisions; past them every
+/// removable assignment whose division may trap is pinned
+/// ([`Cx::pin_all_traps`]) and one last analysis is final.
+pub(super) const TRAP_ROUNDS: usize = 2;
 
 /// Upper bound on the variables an operand tree may name.
 const MAX_OPERAND_VARS: usize = 64;
 
 impl<'a> Cx<'a> {
     /// Removed instructions (`keep` false) whose division no kept one
-    /// covers: the first per block, or all with `all`.
-    pub(super) fn uncovered_traps(&self, keeps: &[Vec<bool>], all: bool) -> Vec<(usize, usize)> {
+    /// covers, in one ordered pass per block: each found counts as kept
+    /// for the ones after it (two dead twins keep the first). Pinning one
+    /// never uncovers another: its write was already a write
+    /// ([`Self::division_covered`] counts removed writes), and it reads
+    /// nothing that may fault.
+    pub(super) fn uncovered_traps(&self, keeps: &[Vec<bool>]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         for (b, keep) in keeps.iter().enumerate() {
-            for (k, &kept) in keep.iter().enumerate() {
-                if !kept && !self.trap_covered(b, k, keep) {
+            let mut keep = keep.clone();
+            for k in 0..keep.len() {
+                if !keep[k] && !self.trap_covered(b, k, &keep) {
+                    keep[k] = true;
                     out.push((b, k));
-                    if !all {
-                        break;
-                    }
                 }
             }
         }
         out
+    }
+
+    /// Every removable assignment whose division may trap stays: the
+    /// conservative end of [`Cx::dce`]'s rounds.
+    pub(super) fn pin_all_traps(&self, removable: &mut [Vec<bool>]) {
+        for (b, row) in removable.iter_mut().enumerate() {
+            for (k, r) in row.iter_mut().enumerate() {
+                if *r && self.traps_at(b, k) {
+                    *r = false;
+                }
+            }
+        }
+    }
+
+    /// Instruction `k` of block `b` is an assignment whose value may trap.
+    fn traps_at(&self, b: usize, k: usize) -> bool {
+        let Ins::Stmt(si) = self.code[b][k] else { return false };
+        matches!(&self.high.blocks[b].stmts[si as usize],
+            Stmt::Assign { src, .. } if expr_effect(self.high, *src) == Effect::Traps)
     }
 
     /// Every division instruction `k` of block `b` may trap on is evaluated
@@ -68,13 +93,19 @@ impl<'a> Cx<'a> {
             self.ins_def(b, ins).is_some_and(|v| classes.contains(&self.find_ro(v).index()))
         };
         let code = &self.code[b];
+        // A removed instruction does not run in C, but it does in High, the
+        // reference: its write changes the operand `d` divides, so it ends
+        // the cover as a kept write does.
         for j in (0..k).rev() {
+            let ins = code[j];
+            // `v = v / y` divides the old `v`; an instruction after it, the new.
+            if writes(ins) {
+                break;
+            }
             if !keep[j] {
                 continue;
             }
-            let ins = code[j];
-            // `v = v / y` divides the old `v`; an instruction after it, the new.
-            if writes(ins) || self.is_call(b, ins) {
+            if self.is_call(b, ins) {
                 break;
             }
             if self.evaluates(b, ins, d) {
@@ -83,6 +114,9 @@ impl<'a> Cx<'a> {
         }
         for (j, &ins) in code.iter().enumerate().skip(k + 1) {
             if !keep[j] {
+                if writes(ins) {
+                    break;
+                }
                 continue;
             }
             let Ins::Stmt(sj) = ins else {

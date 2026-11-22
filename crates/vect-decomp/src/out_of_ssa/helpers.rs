@@ -278,8 +278,8 @@ pub(super) fn expr_effect(high: &HighFunc, id: ExprId) -> Effect {
             ExprKind::Const { .. } | ExprKind::Var(_) => {}
             ExprKind::Load { .. } => return Effect::Other,
             ExprKind::Op { code: OpCode::Intrinsic(_), .. } => return Effect::Other,
-            ExprKind::Op { code, args, .. } => {
-                if high.may_trap(*code, args) {
+            ExprKind::Op { args, .. } => {
+                if high.may_trap_expr(e) {
                     effect = Effect::Traps;
                 }
                 stack.extend(args.iter().copied());
