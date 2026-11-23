@@ -19,6 +19,7 @@
 //! печатаются всегда.
 use super::*;
 mod carry;
+mod indexed;
 mod va;
 pub(super) use carry::{may_point_into_frame, single_defs};
 pub(super) use va::Declared;
@@ -54,6 +55,12 @@ pub(super) struct FrameUse {
     /// An escaping value whose frame offset is not proven exactly
     /// ([`Escaped::wild`]).
     wild: bool,
+    /// Indexed frame accesses ([`Self::indexed_access`]): each object is
+    /// widened like an escape's.
+    indexed: Vec<indexed::Indexed>,
+    /// The base of an indexed access whose object the C does not hold
+    /// ([`Self::unbounded_index`]): the printer refuses.
+    pub unbounded_index: Option<i64>,
     /// Variables assigned once → the value ([`carry::single_defs`]): the
     /// mask of a lifted `cmov` select, an address difference.
     defs: HashMap<VarId, ExprId>,
@@ -305,7 +312,8 @@ impl FrameUse {
         // through it: it escapes too, and its own object may take in more
         // slots — until no stored one lies inside an object.
         let objects = loop {
-            let objects = escape_tops(high, abi, &escapes, &fu.saves, &fu.slots, &spilled);
+            let mut objects = escape_tops(high, abi, &escapes, &fu.saves, &fu.slots, &spilled);
+            fu.indexed_tops(high, abi, &spilled, &mut objects);
             let inside = |k: i64| objects.iter().any(|(&e, top)| e <= k && k < top.offset());
             let before = escapes.len();
             escapes.extend(bare.iter().filter(|&&(k, _)| inside(k)).map(|&(_, v)| v));
@@ -330,8 +338,9 @@ impl FrameUse {
             &fu.escaped,
             &fu.defs,
         );
-        fu.memory.escape_tops(objects);
+        fu.memory.escape_tops(objects.clone());
         fu.memory.build(&fu.slots, &fu.taken);
+        fu.unbounded_index = fu.unbounded_index(&objects);
         fu
     }
 
@@ -364,7 +373,10 @@ impl FrameUse {
                         }
                     }
                     Some(k) => stores.push((k, *size, false, None, false)),
-                    None => self.walk(high, abi, *addr, false),
+                    None => {
+                        self.indexed_access(high, abi, *addr, *size);
+                        self.walk(high, abi, *addr, false);
+                    }
                 }
                 self.walk(high, abi, *val, true);
             }
@@ -487,7 +499,10 @@ impl FrameUse {
                         self.memory.access(o, size);
                         self.slots.entry(o).and_modify(|s| *s = (*s).max(size)).or_insert(size);
                     }
-                    None => stack.push((addr, false, 0, false)),
+                    None => {
+                        self.indexed_access(high, abi, addr, size);
+                        stack.push((addr, false, 0, false));
+                    }
                 },
             }
         }

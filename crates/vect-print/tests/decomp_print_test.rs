@@ -121,6 +121,7 @@ fn a_frame() -> Frame {
                 writes: 1,
                 indexed: true,
                 maybe: false,
+                reached: false,
             },
             Slot {
                 offset: -8,
@@ -130,6 +131,7 @@ fn a_frame() -> Frame {
                 writes: 1,
                 indexed: false,
                 maybe: false,
+                reached: false,
             },
             Slot {
                 offset: 0,
@@ -139,6 +141,7 @@ fn a_frame() -> Frame {
                 writes: 0,
                 indexed: false,
                 maybe: false,
+                reached: false,
             },
             Slot {
                 offset: 8,
@@ -148,6 +151,7 @@ fn a_frame() -> Frame {
                 writes: 1,
                 indexed: false,
                 maybe: false,
+                reached: false,
             },
         ],
         calls: vec![CallSite {

@@ -143,7 +143,10 @@
 //!    кадра; `cleanup = 0` без поиска.
 //! 6. **Слоты.** Пересекающиеся интервалы доступов, отсортированные по
 //!    началу, объединяются в `Slot { offset, size, reads, writes, indexed }`;
-//!    соседние (без общих байт) — разные слоты. `kind` — первое подошедшее
+//!    соседние (без общих байт) — разные слоты. An `Indexed(k)` access also
+//!    reaches every slot above `k` up to its region's top (0, or the aligned
+//!    region's end) and below the first `Saved`/`Cookie` slot there: those
+//!    get `reached` and count it as a read or write. `kind` — первое подошедшее
 //!    правило: `offset == 0 && size == ptr` → `ReturnAddress`; `offset ≥
 //!    ptr` → `Abi::stack_arg_index` (Win64 при 64 битах, `Cdecl` при 32): на
 //!    Win64 `offset ∈ [8, 40)` → `Home { index }`, иначе `Arg { index }`
@@ -329,14 +332,18 @@ pub struct Slot {
     /// кадра или чужой памятью ([`Choice`]), и что он попал именно сюда —
     /// не доказано. Счётчики `reads`/`writes` его учитывают.
     pub maybe: bool,
+    /// An indexed access starting below reaches here (its object runs up to
+    /// the region's top, step 6): counted in `reads`/`writes` as a possible
+    /// access.
+    pub reached: bool,
 }
 
 impl Slot {
-    /// Не каждый доступ в слот назван точным адресом (`indexed` или
-    /// `maybe`): доказательства, которые перебирают записи по `Known`
+    /// Не каждый доступ в слот назван точным адресом (`indexed`, `reached`
+    /// или `maybe`): доказательства, которые перебирают записи по `Known`
     /// адресам («другой записи в слот нет»), здесь не работают.
     pub fn opaque(&self) -> bool {
-        self.indexed || self.maybe
+        self.indexed || self.reached || self.maybe
     }
 }
 
@@ -456,7 +463,8 @@ pub fn analyze_frame_with(
     let mut calls = call_sites(ssa, abi, &rel, &defs);
     let Exits { returns, tails, purge, balanced } =
         exits(ssa, abi, &rel, &defs, noreturn_calls, &mut diagnostics);
-    let Slots { slots, owners } = slots(ssa, abi, &rel, &choices, &defs, &calls, &mut diagnostics);
+    let Slots { slots, owners } =
+        slots(ssa, abi, &rel, &choices, &defs, &calls, realign.as_ref(), &mut diagnostics);
     let escapes = frame_escapes(ssa, abi, &rel, &choices);
     for (i, c) in calls.iter_mut().enumerate() {
         c.stack_args = stack_args(&slots, &owners, i, c, abi, &escapes);

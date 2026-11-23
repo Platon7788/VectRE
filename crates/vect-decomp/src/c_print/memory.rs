@@ -147,6 +147,13 @@ impl Memory {
         self.areas.iter().find(|a| a.name() == name)
     }
 
+    /// Every byte of `offsets` lies in one area.
+    pub(super) fn same_area(&self, offsets: &[i64]) -> bool {
+        let mut starts = offsets.iter().map(|&o| self.at(o, 1).map(|(a, _)| a.start));
+        let first = starts.next().flatten();
+        first.is_some() && starts.all(|s| s == first)
+    }
+
     pub(super) fn backed(&self, offset: i64) -> bool {
         self.at(offset, 1).is_some()
     }
@@ -211,6 +218,16 @@ pub(super) fn declarations(p: &mut Printer) {
             message: format!(
                 "печать C: адрес входных аргументов за именованными (смещение {k}) уходит, как \
                  у va_start: вызываемый читает и аргументы стека вызывающего, которых нет в C"
+            ),
+        });
+    }
+    if let Some(base) = p.frame.unbounded_index {
+        p.diagnostics.push(Diagnostic {
+            kind: DiagnosticKind::Refusal,
+            addr: p.func_addr,
+            message: format!(
+                "печать C: доступ к кадру с неизвестным индексом (база {base}): массив C не \
+                 держит его объект, границы не доказаны"
             ),
         });
     }

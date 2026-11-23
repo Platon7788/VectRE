@@ -146,6 +146,7 @@ impl Building {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn slots(
     ssa: &SsaFunc,
     abi: &Abi,
@@ -153,10 +154,13 @@ pub(super) fn slots(
     choices: &[Choice],
     defs: &[Option<(usize, usize)>],
     calls: &[CallSite],
+    realign: Option<&Realign>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Slots {
     let mut accesses = accesses(ssa, rel, choices, calls, diagnostics);
     accesses.sort_by_key(|a| (a.offset, a.size));
+    let indexed: Vec<(i64, bool)> =
+        accesses.iter().filter(|a| a.indexed).map(|a| (a.offset, a.write)).collect();
     let mut building: Vec<Building> = Vec::new();
     for a in accesses {
         let end = a.offset.saturating_add(i64::from(a.size));
@@ -185,6 +189,7 @@ pub(super) fn slots(
                         writes: u32::from(a.write),
                         indexed: a.indexed,
                         maybe: a.maybe,
+                        reached: false,
                     },
                     stored: if a.write { vec![a.stored] } else { Vec::new() },
                     owners: Vec::new(),
@@ -196,13 +201,65 @@ pub(super) fn slots(
             }
         }
     }
-    let mut out = Slots { slots: Vec::with_capacity(building.len()), owners: Vec::new() };
-    for mut b in building {
+    for b in &mut building {
         b.slot.kind = classify(ssa, abi, rel, defs, calls, &b.slot, &b.stored);
+    }
+    if reach_above(&mut building, &indexed, realign) {
+        for b in &mut building {
+            b.slot.kind = classify(ssa, abi, rel, defs, calls, &b.slot, &b.stored);
+        }
+    }
+    let mut out = Slots { slots: Vec::with_capacity(building.len()), owners: Vec::new() };
+    for b in building {
         out.slots.push(b.slot);
         out.owners.push(b.owners);
     }
     out
+}
+
+/// An `Indexed(k)` access (`[esp+ecx*4+k]`) touches an unknown element of
+/// the object at `k`: every slot above `k` up to the top of its region — the
+/// return address (0) for the locals, the aligned region's end in a
+/// realigned frame, none for the incoming arguments — may be the byte it
+/// reads or writes, the same bound the printer gives an escaped object
+/// (`c_print` `escape_tops`). Those slots are `reached` and count the access
+/// as a read or a write, so none of them looks unread (`Outgoing`, a dead
+/// store, a tail call's argument) or exactly written. A `Saved` or `Cookie`
+/// slot ends the object: no array runs past a callee-saved save or the /GS
+/// cookie above it. A negative index stays the accepted risk below `k`.
+/// Whether any slot changed.
+fn reach_above(
+    building: &mut [Building],
+    indexed: &[(i64, bool)],
+    realign: Option<&Realign>,
+) -> bool {
+    let mut changed = false;
+    for &(k, write) in indexed {
+        let end = match realign {
+            Some(r) if k < r.base - r.align => r.base - r.align,
+            _ if k < 0 => 0,
+            _ => i64::MAX,
+        };
+        let first = building.partition_point(|b| b.slot.offset <= k);
+        for b in &mut building[first..] {
+            if b.slot.offset >= end
+                || matches!(
+                    b.slot.kind,
+                    SlotKind::Saved { .. } | SlotKind::Cookie | SlotKind::ReturnAddress
+                )
+            {
+                break;
+            }
+            b.slot.reached = true;
+            if write {
+                b.slot.writes += 1;
+            } else {
+                b.slot.reads += 1;
+            }
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn classify(
@@ -429,6 +486,7 @@ pub(super) fn stack_args(
         .zip(owners)
         .filter(|(s, o)| {
             !matches!(s.kind, SlotKind::ReturnAddress | SlotKind::Saved { .. })
+                && !s.reached
                 && s.writes > 0
                 && s.reads == 0
                 && area.contains(&s.offset)

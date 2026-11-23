@@ -535,6 +535,7 @@ fn a_parameter_position_past_the_ceiling_is_dropped_with_a_diagnostic() {
             writes: 0,
             indexed: false,
             maybe: false,
+            reached: false,
         }],
         calls: Vec::new(),
         returns: vec![(at, Rel::Known(4))],
