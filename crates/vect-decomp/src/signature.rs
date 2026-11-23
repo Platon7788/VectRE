@@ -292,6 +292,15 @@ pub struct Signature {
     /// отдавший адрес своей локальной, знает, что вызов её записал.
     #[serde(default)]
     pub out_params: Vec<OutParam>,
+    /// The integer return's own evidence fits a byte whatever the callers
+    /// read (`exit_values::byte_fit`: no leaf known wider than a byte — a
+    /// byte written, extended or masked, a constant of a byte, a callee's
+    /// result that fits): set only with an `Int` return no wider than a
+    /// register. A caller handing this result on (`return g();`) has own
+    /// evidence that fits a byte by it even where `g` stays `Int:4` — `g`'s
+    /// forwarding caller kept `g` from narrowing, not a wider value.
+    #[serde(default)]
+    pub ret_byte_fit: bool,
     /// Минимум по соглашению, параметрам и возврату; `Unknown` у
     /// [`Signature::bottom`].
     pub confidence: Confidence,
@@ -316,6 +325,7 @@ impl Signature {
             preserved: Vec::new(),
             noreturn: false,
             out_params: Vec::new(),
+            ret_byte_fit: false,
             confidence: Confidence::Unknown,
         }
     }

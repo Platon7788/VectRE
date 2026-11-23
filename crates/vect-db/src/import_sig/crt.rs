@@ -219,6 +219,7 @@ fn declared(
         preserved: Vec::new(),
         noreturn: false,
         out_params: writes.to_vec(),
+        ret_byte_fit: false,
         confidence: Confidence::Confirmed,
     }
 }

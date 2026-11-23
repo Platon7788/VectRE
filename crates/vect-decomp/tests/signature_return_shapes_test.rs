@@ -464,3 +464,48 @@ fn x64_xmm0_values_that_are_no_own_evidence() {
     let r = ret_with(64, &scalar, &[], &hints).expect("scalar lane");
     assert_eq!((r.kind, r.size), (ValueKind::Float, 8));
 }
+
+#[test]
+fn a_high_word_moved_through_registers_or_less_a_word_is_still_a_high_word() {
+    let read = demand(Demand::Read);
+    let size = |ssa: &SsaFunc| ret_with(32, ssa, &[], &read).map(|r| r.size);
+    // `mul; mov ecx, edx; ..; mov edx, ecx`: the high word parked in `ecx`
+    // while `edx` serves something else, then put back — read by its low
+    // word from `ecx`'s slot, it is the word `mul` wrote.
+    let parked = build(32, |a| {
+        a.mov(eax, ecx)?;
+        a.mul(edx)?;
+        a.mov(ecx, edx)?;
+        a.mov(edx, dword_ptr(esp + 4))?;
+        a.add(eax, dword_ptr(edx))?;
+        a.mov(edx, ecx)?;
+        a.ret()
+    });
+    assert_eq!(size(&parked), Some(8), "parked");
+    // `mul; sub edx, esi`: the high word of a wider difference.
+    let less = build(32, |a| {
+        a.mov(eax, ecx)?;
+        a.mul(edx)?;
+        a.sub(edx, esi)?;
+        a.ret()
+    });
+    assert_eq!(size(&less), Some(8), "sub");
+    // The walk is a few steps deep: three register moves are followed, a
+    // fourth is past the cap and no evidence of a high word.
+    let hops = |n: usize| {
+        build(32, move |a| {
+            a.mov(eax, ecx)?;
+            a.mul(edx)?;
+            let regs = [ecx, esi, edi, ebx];
+            let mut from = edx;
+            for &r in &regs[..n - 1] {
+                a.mov(r, from)?;
+                from = r;
+            }
+            a.mov(edx, from)?;
+            a.ret()
+        })
+    };
+    assert_eq!(size(&hops(3)), Some(8), "three moves");
+    assert_eq!(size(&hops(4)), Some(4), "four moves");
+}

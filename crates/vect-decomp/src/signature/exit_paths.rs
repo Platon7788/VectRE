@@ -49,7 +49,7 @@ pub(super) fn infer_return(
     callers: &[CallerSite],
     callees: &[(u64, &Signature)],
     hints: &ReturnHints,
-) -> Option<Return> {
+) -> (Option<Return>, bool) {
     let points = exits.points.as_slice();
     // `edx` после вызова — это порча волатильного регистра, а не старшая
     // половина возврата, если только вызываемая сама не возвращает больше
@@ -115,11 +115,13 @@ pub(super) fn infer_return(
     // `void`, a recursive `int find(..)` nobody is known to read converged
     // to `void` — its own call, the bottom at first, erased the integer, and
     // the next iteration saw its own `void`.
+    // With it, whether the callee's own evidence fits a byte
+    // ([`Signature::ret_byte_fit`]).
     let callee_ret = |at: u64| {
         callees
             .iter()
             .find(|&&(a, sig)| a == at && sig.confidence != Confidence::Unknown)
-            .map(|&(_, sig)| sig.ret)
+            .map(|&(_, sig)| (sig.ret, sig.ret_byte_fit))
     };
     let call_at = if hints.kept.is_empty() { Default::default() } else { call_ops(ssa) };
     // x86: the values an own `edx` at an exit is computed from, where that
@@ -180,7 +182,7 @@ pub(super) fn infer_return(
                     }
                 }
                 Origin::Call { at } => match callee_ret(at) {
-                    Some(Some(r)) if r.kind == ValueKind::Int => {
+                    Some((Some(r), fit)) if r.kind == ValueKind::Int => {
                         out.counts = true;
                         out.all_int &= !is_read(x);
                         let w = r.size.min(abi.ptr);
@@ -189,7 +191,10 @@ pub(super) fn infer_return(
                         } else {
                             widen(&mut out.width, w);
                         }
-                        out.unfit |= r.confidence == Confidence::Confirmed && w > 1;
+                        // A confirmed wider return is no evidence against a
+                        // byte where the callee's own value fits one: its
+                        // width came from a caller handing it on.
+                        out.unfit |= r.confidence == Confidence::Confirmed && w > 1 && !fit;
                     }
                     // A callee keeping `eax` (the /GS cookie check after
                     // `mov eax, 1`): the leaf is the value before the call.
@@ -352,7 +357,7 @@ pub(super) fn infer_return(
                 never += 1;
                 continue;
             }
-            Some(TailRet::Returns(r)) => {
+            Some(TailRet::Returns(r, fit)) => {
                 match r {
                     Some(r) if r.kind == ValueKind::Int => {
                         if r.confidence != Confidence::Confirmed && r.size < abi.ptr {
@@ -360,7 +365,7 @@ pub(super) fn infer_return(
                         } else {
                             widen(&mut int, r.size);
                         }
-                        int_unfit |= r.confidence == Confidence::Confirmed && r.size > 1;
+                        int_unfit |= r.confidence == Confidence::Confirmed && r.size > 1 && !fit;
                         wide_everywhere &= r.size > abi.ptr;
                     }
                     // A target without an integer result: no integer at this
@@ -479,7 +484,7 @@ pub(super) fn infer_return(
     // caller "reading" it reads dead code — `luaL_error` → `lua_error` came
     // out `Int:8 Confirmed` through `return luaL_error(..)` in readers).
     if !points.is_empty() && never == points.len() {
-        return None;
+        return (None, false);
     }
 
     // `edx:eax`: старшая половина написана у каждого выхода — восемь байт.
@@ -487,7 +492,7 @@ pub(super) fn infer_return(
         int = Some(8);
     }
 
-    super::caller_return::decide(
+    let ret = super::caller_return::decide(
         abi,
         callers,
         hints,
@@ -501,7 +506,12 @@ pub(super) fn infer_return(
             void_leaf,
             byte_fit: !int_unfit,
         },
-    )
+    );
+    // Whether the own evidence fits a byte, whatever the callers decided
+    // ([`Signature::ret_byte_fit`]): only of an integer no wider than a
+    // register — an `edx:eax` result carries a high word of its own.
+    let fits = !int_unfit && ret.is_some_and(|r| r.kind == ValueKind::Int && r.size <= abi.ptr);
+    (ret, fits)
 }
 
 /// Входное ли это значение того же слота — то есть «регистр не тронут».
@@ -576,8 +586,9 @@ pub(super) fn restores(
 enum TailRet {
     /// Цель не возвращается: выход не возврат и о нём не говорит.
     Never,
-    /// Возврат цели (`None` — цель ничего не возвращает).
-    Returns(Option<Return>),
+    /// Возврат цели (`None` — цель ничего не возвращает) и то, укладываются
+    /// ли её собственные признаки в байт ([`Signature::ret_byte_fit`]).
+    Returns(Option<Return>, bool),
 }
 
 /// Выход `(block, index)` — хвостовой переход с SP входа (`balanced` —
@@ -613,7 +624,7 @@ fn tail_callee_ret(
     if sig.confidence == Confidence::Unknown {
         return None;
     }
-    Some(TailRet::Returns(sig.ret))
+    Some(TailRet::Returns(sig.ret, sig.ret_byte_fit))
 }
 
 /// Не возвращает ли функция управление — по форме её выходов.

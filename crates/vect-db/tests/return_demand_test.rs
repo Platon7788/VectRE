@@ -471,3 +471,50 @@ fn only_every_call_known_reading_al_makes_a_byte_return() {
     let pe = image(&[0, 0x40, 0x80], &[tests_al, not_equal, refused], &[]);
     assert_eq!(size(&pe), Some((4, Confidence::Confirmed)));
 }
+
+// ── Synthetic x86 images: `edx:eax` and callers ignoring `edx` ───────────
+
+const ENTRY32: u64 = pe_fixture::PREFERRED_BASE_32 + pe_fixture::TEXT_RVA as u64;
+
+/// An x86 image: the entry point calls `ENTRY32 + 0x40` and tests its
+/// `eax` whole, ignoring `edx` (zeroed before its own `ret`); at `+0x40` `return (uint64_t)a * b;`
+/// (`mul`: `edx:eax`), exported if `exported`.
+fn wide_image(exported: bool) -> Vec<u8> {
+    let f1 = ENTRY32 + 0x40;
+    let mut caller = CodeAssembler::new(32).unwrap();
+    let mut skip = caller.create_label();
+    caller.call(f1).unwrap();
+    caller.test(eax, eax).unwrap();
+    caller.je(skip).unwrap();
+    caller.mov(dword_ptr(ebx), 1).unwrap();
+    caller.set_label(&mut skip).unwrap();
+    caller.xor(eax, eax).unwrap();
+    // `edx` zeroed: left as it came, it would be handed on.
+    caller.xor(edx, edx).unwrap();
+    caller.ret().unwrap();
+    let mut text = caller.assemble(ENTRY32).unwrap();
+    let mut wide = CodeAssembler::new(32).unwrap();
+    wide.mov(eax, dword_ptr(esp + 4)).unwrap();
+    wide.mul(dword_ptr(esp + 8)).unwrap();
+    wide.ret().unwrap();
+    text.resize(0x40, 0xCC);
+    text.extend(wide.assemble(f1).unwrap());
+    let exports = if exported {
+        vec![pe_fixture::Export { name: "f1", rva: pe_fixture::TEXT_RVA + 0x40 }]
+    } else {
+        Vec::new()
+    };
+    pe_fixture::x86().with_text(text).with_exports(exports).build()
+}
+
+#[test]
+fn x86_callers_ignoring_edx_narrow_a_wide_result_only_when_every_call_is_seen() {
+    let f1 = ENTRY32 + 0x40;
+    // Every call seen, none reading `edx`: a word.
+    let r = synthetic_ret(&wide_image(false), f1).expect("int");
+    assert_eq!((r.kind, r.size, r.confidence), (ValueKind::Int, 4, Confidence::Confirmed));
+    // Exported (its address taken, as a vtable slot's or a callback's): an
+    // unseen caller may read `edx` — the eight bytes stay.
+    let r = synthetic_ret(&wide_image(true), f1).expect("int");
+    assert_eq!((r.kind, r.size), (ValueKind::Int, 8));
+}

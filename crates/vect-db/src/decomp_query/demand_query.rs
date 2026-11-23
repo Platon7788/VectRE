@@ -167,14 +167,31 @@ fn walk(
 pub(crate) fn callers_complete(db: &dyn Db, img: ImageInput, entry: u64) -> bool {
     let callers = call_graph(db, img).callers.get(&entry).map_or(&[][..], Vec::as_slice);
     let jumpers = jump_callers(db, img).get(&entry).map_or(0, Vec::len);
+    complete_set(
+        callers,
+        jumpers,
+        || address_taken(db, img, entry),
+        |caller| excluded_region(db, img, caller).is_some(),
+        |caller| {
+            sites_for(&call_facts(db, img, Function::new(db, caller)).sites, entry).next().is_some()
+        },
+    )
+}
+
+/// [`callers_complete`] over what the base says of `f`: its direct
+/// `callers`, how many jump onto it, whether its address is `taken`, which
+/// caller lies in an `excluded` region and which has a site for `f`
+/// (`sited`).
+fn complete_set(
+    callers: &[u64],
+    jumpers: usize,
+    taken: impl FnOnce() -> bool,
+    excluded: impl Fn(u64) -> bool,
+    sited: impl Fn(u64) -> bool,
+) -> bool {
     complete_counts(callers.len(), jumpers)
-        && !address_taken(db, img, entry)
-        && callers.iter().all(|&caller| {
-            excluded_region(db, img, caller).is_none()
-                && sites_for(&call_facts(db, img, Function::new(db, caller)).sites, entry)
-                    .next()
-                    .is_some()
-        })
+        && !taken()
+        && callers.iter().all(|&caller| !excluded(caller) && sited(caller))
 }
 
 /// [`callers_complete`] by the counts alone: some caller, no more than
@@ -212,5 +229,21 @@ mod tests {
         assert!(!complete_counts(CALLERS_MAX + 1, 0));
         assert!(!complete_counts(0, 0));
         assert!(!complete_counts(1, 1));
+    }
+
+    #[test]
+    fn a_caller_excluded_unsited_or_an_address_taken_is_no_complete_set() {
+        let callers = [0x10, 0x20];
+        let none = |_: u64| false;
+        let all = |_: u64| true;
+        assert!(complete_set(&callers, 0, || false, none, all));
+        // A caller in an excluded region: its read is evidence nobody
+        // looked at.
+        assert!(!complete_set(&callers, 0, || false, |c| c == 0x20, all));
+        // A caller without a site (its SSA refused).
+        assert!(!complete_set(&callers, 0, || false, none, |c| c != 0x10));
+        // The address taken: callers past the graph.
+        assert!(!complete_set(&callers, 0, || true, none, all));
+        assert!(!complete_set(&callers, 1, || false, none, all));
     }
 }

@@ -51,12 +51,18 @@ pub(super) fn decide(
     // не читает после вызова испорченный регистр — читающий `edx` видел
     // старшую половину возврата. Вызывающие есть, и ни один `edx` не читает
     // и не отдаёт дальше в свой выход — возврат слово, а `edx` у выхода —
-    // остаток вычисления (`mov edx, [ecx+8]` по дороге).
+    // остаток вычисления (`mov edx, [ecx+8]` по дороге). "Ни один" needs
+    // every call known ([`ReturnHints::callers_complete`]), as the byte rule
+    // below: the visible callers of a vtable slot or a callback ignoring
+    // `edx` say nothing of the unseen ones that may read it.
     let hi_read = callers.iter().any(|c| c.ret_hi == HighHalf::Read);
     if abi.ret_hi.is_some() {
         if hi_read {
             int = Some(int.map_or(8, |w| w.max(8)));
-        } else if !callers.is_empty() && callers.iter().all(|c| c.ret_hi == HighHalf::Unused) {
+        } else if hints.callers_complete
+            && !callers.is_empty()
+            && callers.iter().all(|c| c.ret_hi == HighHalf::Unused)
+        {
             int = int.map(|w| w.min(abi.ptr));
         }
     }

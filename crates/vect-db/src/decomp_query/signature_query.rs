@@ -280,6 +280,7 @@ pub(crate) fn signature_compute<'db>(
     if crate::queries::is_noreturn(db, img, f) {
         p.value.noreturn = true;
         p.value.ret = None;
+        p.value.ret_byte_fit = false;
     }
     let mut budget = |message: String| {
         p.done = false;

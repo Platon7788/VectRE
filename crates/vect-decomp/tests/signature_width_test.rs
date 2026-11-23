@@ -1,14 +1,17 @@
 //! x86 `edx:eax` return width: a caller reading EDX confirms it, callers that
-//! never touch EDX narrow it to a word, and an EDX the function itself
-//! consumes is a leftover, not the high half.
+//! never touch EDX narrow it to a word when they are every call, and an EDX
+//! the function itself consumes is a leftover, not the high half.
 mod common;
 use common::{ORIGIN32, budget, build, origin};
 use iced_x86::code_asm::*;
-use vect_decomp::{Abi, Confidence, ValueKind, analyze_frame, caller_site, infer_signature};
+use vect_decomp::{
+    Abi, Confidence, Demand, ReturnHints, ValueKind, analyze_frame, caller_site, infer_signature,
+    infer_signature_with,
+};
 use vect_ir::OpCode;
 
 #[test]
-fn eax_only_callers_narrow_an_own_code_edx_eax_return() {
+fn eax_only_callers_that_are_every_call_narrow_an_own_code_edx_eax_return() {
     for high_half in [0_u32, 1, 0x7FFF_FFFF, 0xFFFF_FFFF] {
         let abi = Abi::for_bits(32);
         let callee = build(32, |a| {
@@ -35,11 +38,20 @@ fn eax_only_callers_narrow_an_own_code_edx_eax_return() {
         let site = caller_site(&caller, &frame, &abi, at).unwrap();
         assert_eq!(site.ret_used, Some(ValueKind::Int));
         let frame = analyze_frame(&callee, &abi, budget()).value;
-        let result = infer_signature(&callee, &frame, &abi, &[], &[site], budget());
+        // The site given is every call of the callee: no caller reads or
+        // forwards EDX, the high half is dead.
+        let complete =
+            ReturnHints { demand: Demand::Read, callers_complete: true, ..Default::default() };
+        let sites = std::slice::from_ref(&site);
+        let result = infer_signature_with(&callee, &frame, &abi, &[], sites, &complete, budget());
         assert!(result.done);
         let ret = result.value.ret.unwrap();
         assert_eq!(ret.size, 4, "no caller reads or forwards EDX: the high half is dead");
         assert_eq!(ret.confidence, Confidence::Confirmed, "the caller reads EAX");
+        // Not known to be every call (an address taken: a vtable slot, a
+        // callback): an unseen caller may read EDX.
+        let result = infer_signature(&callee, &frame, &abi, &[], sites, budget());
+        assert_eq!(result.value.ret.map(|r| r.size), Some(8), "unseen callers");
     }
 }
 

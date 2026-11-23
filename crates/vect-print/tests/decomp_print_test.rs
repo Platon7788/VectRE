@@ -53,6 +53,7 @@ fn a_signature() -> Signature {
         preserved: vec![RBX],
         noreturn: false,
         out_params: Vec::new(),
+        ret_byte_fit: false,
         confidence: Confidence::Hypothesis,
     }
 }
