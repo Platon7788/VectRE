@@ -144,9 +144,9 @@
 //! 6. **Слоты.** Пересекающиеся интервалы доступов, отсортированные по
 //!    началу, объединяются в `Slot { offset, size, reads, writes, indexed }`;
 //!    соседние (без общих байт) — разные слоты. An `Indexed(k)` access also
-//!    reaches every slot above `k` up to its region's top (0, or the aligned
-//!    region's end) and below the first `Saved`/`Cookie` slot there: those
-//!    get `reached` and count it as a read or write. `kind` — первое подошедшее
+//!    reaches the slots of its object above `k`, and those below `k` unless
+//!    its index is proven non-negative (`stack_slots::reach`): they get
+//!    `reached` and count it as a read or write. `kind` — первое подошедшее
 //!    правило: `offset == 0 && size == ptr` → `ReturnAddress`; `offset ≥
 //!    ptr` → `Abi::stack_arg_index` (Win64 при 64 битах, `Cdecl` при 32): на
 //!    Win64 `offset ∈ [8, 40)` → `Home { index }`, иначе `Arg { index }`

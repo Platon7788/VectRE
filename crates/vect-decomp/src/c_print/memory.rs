@@ -147,6 +147,11 @@ impl Memory {
         self.areas.iter().find(|a| a.name() == name)
     }
 
+    /// Some load or store names `offset` by an exact address.
+    pub(super) fn accessed(&self, offset: i64) -> bool {
+        self.widths.contains_key(&offset)
+    }
+
     /// Every byte of `offsets` lies in one area.
     pub(super) fn same_area(&self, offsets: &[i64]) -> bool {
         let mut starts = offsets.iter().map(|&o| self.at(o, 1).map(|(a, _)| a.start));

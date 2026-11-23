@@ -197,3 +197,44 @@ fn msvc_compiled_local_arrays_indexed_by_a_parameter() {
         }
     }
 }
+
+/// MSVC x86 /O2 compiles this to `sub esp, 1Ch; push esi; push edi`: the
+/// callee-saved saves lie below the locals, and `buf[i-3]` (`buf` at
+/// `esp+0Ch`) folds its negative displacement into `[esp+edi*4]`, based at
+/// the save of `edi`, under that of `esi`. The object runs through the
+/// saves to `buf` and the frame top; ending it at the save of `esi` read
+/// `buf[i-3]` out of a four-byte array (wrong for every `i`).
+#[test]
+fn msvc_x86_o2_saves_below_the_locals_under_a_folded_negative_index() {
+    const SRC: &str = "int f(int i, int x) {\n    int buf[6];\n    volatile int a = 7;\n    \
+                       int p = x * 3, q = x ^ i, r = i * 5;\n    buf[0] = p; buf[1] = q; \
+                       buf[2] = r; buf[3] = x; buf[4] = i + 2; buf[5] = 13;\n    \
+                       return a + p * q + r + buf[i - 3] + buf[2] + (p ^ r) * q;\n}\n";
+    if find_msvc(32).is_none() {
+        vect_image::test_input::missing(format_args!("indexed frame witness requires MSVC x86"));
+        return;
+    }
+    let coff = load_coff(&compile_opt(SRC, 32, "/O2").unwrap()).unwrap();
+    let text = coff.text_bytes().unwrap();
+    let base = coff.sections.iter().find(|s| s.name.starts_with(".text")).unwrap().va;
+    let offset = coff.symbol("f").unwrap() - base;
+    // The shape this witnesses: a push after `sub esp`, before the first
+    // indexed `esp` access.
+    let mut decoder = iced_x86::Decoder::with_ip(32, &text[offset as usize..], 0, 0);
+    let (mut sub, mut pushed) = (false, false);
+    for ins in decoder.iter().take(64) {
+        use iced_x86::{Mnemonic, Register};
+        match ins.mnemonic() {
+            Mnemonic::Sub if ins.op0_register() == Register::ESP => sub = true,
+            Mnemonic::Push if sub => pushed = true,
+            _ if ins.memory_base() == Register::ESP && ins.memory_index() != Register::None => {
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(sub && pushed, "MSVC no longer pushes the saves after `sub esp`");
+    let pe = pe_fixture::x86().with_text(text).build();
+    let inputs: Vec<(u32, u32)> = (3..8).map(|i| (i, X)).collect();
+    witness("MSVC 32 /O2 saves below locals", 32, &pe, &[ENTRY32 + offset], &inputs);
+}

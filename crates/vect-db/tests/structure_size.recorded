@@ -1,6 +1,13 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (an indexed frame access, 2026-11-23) — its reach, reviewed (2026-11-23):
+#   saves below the first data slot do not end the object (MSVC x86 /O2 `sub esp; push`), an index not proven
+#   non-negative reaches the slots below the base down to the next save, so the C array starts lower and holds
+#   them (fewer separate frame arrays), a realigned frame's aligned region has a real top. Bytes only:
+#   lua-x64-O2 1479634->1479574 (checkHeader 6458->6426, str_format 35300->35272); the other binaries,
+#   goto and copied unchanged. Oracle 2'' diverged 0.
+#
 # Net change vs the previous record (a parameter name means its entry value, 2026-11-22) — an indexed frame access
 #   (2026-11-23, `[esp+ecx*4+16]`): every slot above its base up to the region top counts it (not `Outgoing`, its
 #   stores kept), and the C holds the object from the lower of the stack term and the base up to the top in one
@@ -535,12 +542,12 @@
 #   a later call clobbers the slot): whole functions that were partial or cut at a chunk boundary are now
 #   complete and printed whole (lua-x64-O2 High partial 563 -> 24 of 830), so more C and more gotos are
 #   counted, not worse C for the same code.
-lua-x64-O2.exe	*	282	8075	1479634	
+lua-x64-O2.exe	*	282	8075	1479574	
 lua-x64-O2.exe	addliteral	8	58	14343	BuilderLimit
 lua-x64-O2.exe	arith	6	0	3391	BuilderLimit
 lua-x64-O2.exe	basicgetobjname	0	159	10924	
 lua-x64-O2.exe	body	6	11	12287	BuilderLimit
-lua-x64-O2.exe	checkHeader	1	16	6458	BuilderLimit
+lua-x64-O2.exe	checkHeader	1	16	6426	BuilderLimit
 lua-x64-O2.exe	check_readonly	5	37	3055	BuilderLimit
 lua-x64-O2.exe	checktab	3	50	3296	BuilderLimit
 lua-x64-O2.exe	close_func	1	0	3781	BuilderLimit
@@ -624,7 +631,7 @@ lua-x64-O2.exe	setpath	2	26	7971	BuilderLimit
 lua-x64-O2.exe	singlestep	0	69	5943	
 lua-x64-O2.exe	singlevaraux	2	48	7757	BuilderLimit
 lua-x64-O2.exe	statement	3	70	19248	BuilderLimit
-lua-x64-O2.exe	str_format	5	50	35300	BuilderLimit
+lua-x64-O2.exe	str_format	5	50	35272	BuilderLimit
 lua-x64-O2.exe	str_gsub	2	72	9311	BuilderLimit
 lua-x64-O2.exe	str_sub	0	70	2440	
 lua-x64-O2.exe	subexpr	8	43	16587	BuilderLimit

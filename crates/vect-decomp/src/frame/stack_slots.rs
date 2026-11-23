@@ -4,6 +4,8 @@ use smallvec::{SmallVec, smallvec};
 
 use super::*;
 
+mod index_sign;
+
 // ── Шаги 3 и 6: доступы и слоты ──────────────────────────────────────────
 
 /// Один доступ к кадру: `[SP_entry + offset]`, ширина, запись ли, и что
@@ -15,6 +17,9 @@ struct Access {
     stored: Option<ValueId>,
     /// Адрес был `Indexed`: база `offset`, протяжённость неизвестна.
     indexed: bool,
+    /// An `indexed` access proven to reach only at or above `offset`
+    /// ([`index_sign`]): no byte below the base.
+    above_only: bool,
     /// Возможный доступ через выбор ([`Choice`]).
     maybe: bool,
     /// Индекс в `Frame::calls` той точки вызова, которой **принадлежит**
@@ -45,13 +50,16 @@ fn call_owners(b: &SsaBlock, index_of: &ImageHashMap<u64, usize>) -> Vec<Option<
 
 fn accesses(
     ssa: &SsaFunc,
+    abi: &Abi,
     rel: &[Rel],
+    defs: &[Option<(usize, usize)>],
     choices: &[Choice],
     calls: &[CallSite],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Access> {
     let index_of: ImageHashMap<u64, usize> =
         calls.iter().enumerate().map(|(i, c)| (c.at, i)).collect();
+    let mut sign: Option<index_sign::Sign> = None;
     let mut out = Vec::new();
     for b in &ssa.blocks {
         let owners = call_owners(b, &index_of);
@@ -98,6 +106,12 @@ fn accesses(
                 (op.output.and_then(|o| size_of(ssa, o)), None)
             };
             let Some(size) = size else { continue };
+            let above_only = indexed
+                && choice.is_none()
+                && addr.is_some_and(|a| {
+                    sign.get_or_insert_with(|| index_sign::Sign::new(ssa, abi, rel, defs))
+                        .above_only(a)
+                });
             if let Some(c) = choice {
                 // Возможная запись ничьей точке вызова не принадлежит и
                 // ничего определённого в слот не кладёт: ни аргументом, ни
@@ -108,6 +122,7 @@ fn accesses(
                     write,
                     stored: None,
                     indexed,
+                    above_only: false,
                     maybe: true,
                     owner: None,
                 }));
@@ -120,6 +135,7 @@ fn accesses(
                 write,
                 stored,
                 indexed,
+                above_only,
                 maybe: false,
                 owner,
             });
@@ -134,9 +150,27 @@ struct Building {
     slot: Slot,
     stored: Vec<Option<ValueId>>,
     owners: Vec<usize>,
+    /// Some access names the slot by an exact address (not `indexed`, not
+    /// `maybe`).
+    known: bool,
+    /// What those exact-address writes store ([`Building::save_like`]).
+    known_stored: Vec<Option<ValueId>>,
+    /// Every exact-address write stores one callee-saved register's entry
+    /// value: a save slot, whatever an indexed store merged into it.
+    save_like: bool,
 }
 
 impl Building {
+    /// A save ends no indexed object below the first data slot ([`reach`]).
+    fn save(&self) -> bool {
+        self.save_like || matches!(self.slot.kind, SlotKind::Saved { .. })
+    }
+
+    /// A slot of data — named by an exact address and no save.
+    fn data(&self) -> bool {
+        self.known && !self.save()
+    }
+
     fn own(&mut self, owner: Option<usize>) {
         if let Some(o) = owner
             && !self.owners.contains(&o)
@@ -157,13 +191,14 @@ pub(super) fn slots(
     realign: Option<&Realign>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Slots {
-    let mut accesses = accesses(ssa, rel, choices, calls, diagnostics);
+    let mut accesses = accesses(ssa, abi, rel, defs, choices, calls, diagnostics);
     accesses.sort_by_key(|a| (a.offset, a.size));
-    let indexed: Vec<(i64, bool)> =
-        accesses.iter().filter(|a| a.indexed).map(|a| (a.offset, a.write)).collect();
+    let indexed: Vec<(i64, bool, bool)> =
+        accesses.iter().filter(|a| a.indexed).map(|a| (a.offset, a.write, a.above_only)).collect();
     let mut building: Vec<Building> = Vec::new();
     for a in accesses {
         let end = a.offset.saturating_add(i64::from(a.size));
+        let known = !a.indexed && !a.maybe;
         match building.last_mut() {
             // Пересечение по байтам — тот же слот; соседство — нет.
             Some(last) if a.offset < last.slot.offset.saturating_add(i64::from(last.slot.size)) => {
@@ -171,9 +206,13 @@ pub(super) fn slots(
                 last.slot.size = (end.max(last_end) - last.slot.offset) as u32;
                 last.slot.indexed |= a.indexed;
                 last.slot.maybe |= a.maybe;
+                last.known |= known;
                 if a.write {
                     last.slot.writes += 1;
                     last.stored.push(a.stored);
+                    if known {
+                        last.known_stored.push(a.stored);
+                    }
                     last.own(a.owner);
                 } else {
                     last.slot.reads += 1;
@@ -193,6 +232,9 @@ pub(super) fn slots(
                     },
                     stored: if a.write { vec![a.stored] } else { Vec::new() },
                     owners: Vec::new(),
+                    known,
+                    known_stored: if a.write && known { vec![a.stored] } else { Vec::new() },
+                    save_like: false,
                 };
                 if a.write {
                     b.own(a.owner);
@@ -203,8 +245,9 @@ pub(super) fn slots(
     }
     for b in &mut building {
         b.slot.kind = classify(ssa, abi, rel, defs, calls, &b.slot, &b.stored);
+        b.save_like = saved_reg(ssa, abi, defs, &b.known_stored).is_some();
     }
-    if reach_above(&mut building, &indexed, realign) {
+    if reach(&mut building, &indexed, realign) {
         for b in &mut building {
             b.slot.kind = classify(ssa, abi, rel, defs, calls, &b.slot, &b.stored);
         }
@@ -218,38 +261,43 @@ pub(super) fn slots(
 }
 
 /// An `Indexed(k)` access (`[esp+ecx*4+k]`) touches an unknown element of
-/// the object at `k`: every slot above `k` up to the top of its region — the
-/// return address (0) for the locals, the aligned region's end in a
-/// realigned frame, none for the incoming arguments — may be the byte it
-/// reads or writes, the same bound the printer gives an escaped object
-/// (`c_print` `escape_tops`). Those slots are `reached` and count the access
-/// as a read or a write, so none of them looks unread (`Outgoing`, a dead
-/// store, a tail call's argument) or exactly written. A `Saved` or `Cookie`
-/// slot ends the object: no array runs past a callee-saved save or the /GS
-/// cookie above it. A negative index stays the accepted risk below `k`.
-/// Whether any slot changed.
-fn reach_above(
+/// the object at `k`: each slot it may reach counts it as a read or a write
+/// and is `reached`, so none of them looks unread (`Outgoing`, a dead store,
+/// a tail call's argument) or exactly written. `indexed`: `(k, write, the
+/// index is proven non-negative)`. Whether any slot changed.
+///
+/// Above `k` up to the top of its region — the return address (0) for the
+/// locals, the aligned region's end in a realigned frame, none for the
+/// incoming arguments — the bound the printer gives the object
+/// (`c_print` `indexed_top`). A `Cookie` or the return address ends it; so
+/// does a save slot above a slot of data ([`Building::data`]): no array
+/// runs past a callee-saved save or the /GS cookie above it. Saves before
+/// the first data slot do not: MSVC x86 /O2 pushes callee-saved registers
+/// after `sub esp, N`, below the locals, and folds a negative displacement
+/// into the base (`buf[i-2]` is `[esp+ecx*4]`), so `k` lies in or under the
+/// save area and the array above it.
+///
+/// Below `k`, unless the index is proven non-negative ([`index_sign`]):
+/// down to the region's bottom (the aligned region's end for the entry
+/// region of a realigned frame), stopping at a save, a cookie or the return
+/// address. A slot only written for a call (`Outgoing` with an owning call,
+/// a pushed argument) is skipped: no C object holds the callee's arguments.
+fn reach(
     building: &mut [Building],
-    indexed: &[(i64, bool)],
+    indexed: &[(i64, bool, bool)],
     realign: Option<&Realign>,
 ) -> bool {
     let mut changed = false;
-    for &(k, write) in indexed {
-        let end = match realign {
-            Some(r) if k < r.base - r.align => r.base - r.align,
-            _ if k < 0 => 0,
-            _ => i64::MAX,
+    let aligned_end = realign.map(|r| r.base - r.align);
+    for &(k, write, above_only) in indexed {
+        let (lo, hi) = match aligned_end {
+            Some(a) if k < a => (i64::MIN, a),
+            Some(a) if k < 0 => (a, 0),
+            Some(a) => (a, i64::MAX),
+            None if k < 0 => (i64::MIN, 0),
+            None => (i64::MIN, i64::MAX),
         };
-        let first = building.partition_point(|b| b.slot.offset <= k);
-        for b in &mut building[first..] {
-            if b.slot.offset >= end
-                || matches!(
-                    b.slot.kind,
-                    SlotKind::Saved { .. } | SlotKind::Cookie | SlotKind::ReturnAddress
-                )
-            {
-                break;
-            }
+        let mut mark = |b: &mut Building| {
             b.slot.reached = true;
             if write {
                 b.slot.writes += 1;
@@ -257,9 +305,57 @@ fn reach_above(
                 b.slot.reads += 1;
             }
             changed = true;
+        };
+        let first = building.partition_point(|b| b.slot.offset <= k);
+        let own = first.checked_sub(1);
+        let mut seen = own.is_some_and(|i| building[i].data());
+        for b in &mut building[first..] {
+            if b.slot.offset >= hi
+                || matches!(b.slot.kind, SlotKind::Cookie | SlotKind::ReturnAddress)
+            {
+                break;
+            }
+            if b.save() {
+                if seen {
+                    break;
+                }
+                continue;
+            }
+            mark(b);
+            seen = true;
+        }
+        if above_only {
+            continue;
+        }
+        for b in building[..own.unwrap_or(0)].iter_mut().rev() {
+            if b.slot.offset < lo
+                || b.save()
+                || matches!(b.slot.kind, SlotKind::Cookie | SlotKind::ReturnAddress)
+            {
+                break;
+            }
+            if b.slot.kind == SlotKind::Outgoing && !b.owners.is_empty() {
+                continue;
+            }
+            mark(b);
         }
     }
     changed
+}
+
+/// The callee-saved register every value of `stored` is the entry value
+/// of: the slot saves it ([`SlotKind::Saved`]).
+fn saved_reg(
+    ssa: &SsaFunc,
+    abi: &Abi,
+    defs: &[Option<(usize, usize)>],
+    stored: &[Option<ValueId>],
+) -> Option<Varnode> {
+    let mut saved = stored.iter().map(|s| s.and_then(|v| entry_register(ssa, abi, defs, v)));
+    match saved.next() {
+        Some(Some(reg)) if saved.all(|r| r == Some(reg)) && abi.is_nonvolatile(reg) => Some(reg),
+        _ => None,
+    }
 }
 
 fn classify(
@@ -275,15 +371,7 @@ fn classify(
     if slot.offset == 0 && i64::from(slot.size) == ptr {
         return SlotKind::ReturnAddress;
     }
-    let saved_reg = || {
-        let mut saved = stored.iter().map(|s| s.and_then(|v| entry_register(ssa, abi, defs, v)));
-        match saved.next() {
-            Some(Some(reg)) if saved.all(|r| r == Some(reg)) && abi.is_nonvolatile(reg) => {
-                Some(reg)
-            }
-            _ => None,
-        }
-    };
+    let saved_reg = || saved_reg(ssa, abi, defs, stored);
     if slot.offset >= ptr {
         // Кадр соглашения не знает: Win64 при 64 битах, `Cdecl` при 32 — для
         // `Fastcall` индексы пересчитает `signature`.
