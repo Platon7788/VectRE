@@ -341,3 +341,232 @@ fn callers_ignoring_edx_narrow_a_wide_result_only_when_they_are_every_call() {
     let r = ret_with(32, &wide, &[], callers, &complete());
     assert_eq!(shape(r), Some((ValueKind::Int, 4, Confidence::Confirmed)), "complete");
 }
+
+// ── A byte only by evidence ──────────────────────────────────────────────
+
+/// x86 `return g(..);` with `g` at `G32`, by a call or by a tail.
+fn forward32(tail: bool) -> SsaFunc {
+    build(32, |a| {
+        if tail {
+            return a.jmp(G32);
+        }
+        a.call(G32)?;
+        a.ret()
+    })
+}
+
+/// An x86 caller of `G32` reading `eax` by `op`: `if (g() <op>) *p = 1;
+/// return 0;`.
+fn reader32(op: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> SsaFunc {
+    build(32, |a| {
+        let mut skip = a.create_label();
+        a.call(G32)?;
+        op(a)?;
+        a.je(skip)?;
+        a.mov(dword_ptr(ebx), 1)?;
+        a.set_label(&mut skip)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    })
+}
+
+/// `int g(S *s) { return s->vt->get(s); }`: the result of a call nobody
+/// knows.
+fn indirect32() -> SsaFunc {
+    build(32, |a| {
+        a.mov(eax, dword_ptr(ecx))?;
+        a.push(ecx)?;
+        a.call(dword_ptr(eax))?;
+        a.add(esp, 4)?;
+        a.ret()
+    })
+}
+
+#[test]
+fn a_value_nobody_knows_is_no_byte_to_a_forwarding_caller() {
+    // `g` forwards an indirect call's result; its callers are `f`, `return
+    // g(s);`, and one comparing `cmp eax, 1000`: `g` is `Int:4 Confirmed`,
+    // and nothing of its own says a byte — the indirect callee only lacks
+    // evidence against one.
+    let f = forward32(false);
+    let fwd = site(&f, 32);
+    assert_eq!(fwd.ret_lo, HighHalf::Forwarded);
+    let cmp = site(&reader32(|a| a.cmp(eax, 1000)), 32);
+    let g = sig_with(32, &indirect32(), &[], &[fwd, cmp], &complete());
+    assert_eq!(shape(g.ret), Some((ValueKind::Int, 4, Confidence::Confirmed)));
+    assert!(!g.ret_byte_fit, "an indirect callee's result is no byte");
+    // Every caller of `f` reads `test al, 4`: `f` keeps `g`'s confirmed
+    // four bytes, by a call or by a tail.
+    let mask = site(&reader32(|a| a.test(al, 4)), 32);
+    assert!(mask.ret_byte);
+    let callers = std::slice::from_ref(&mask);
+    let at = calls(&f)[0];
+    let call = sig_with(32, &f, &[(at, &g)], callers, &complete());
+    assert_eq!(shape(call.ret), Some((ValueKind::Int, 4, Confidence::Confirmed)), "call");
+    assert!(!call.ret_byte_fit, "call");
+    let tail = forward32(true);
+    let frame = analyze_frame(&tail, &Abi::for_bits(32), budget()).value;
+    let at_tail = vect_decomp::tail_targets(&tail, &frame)[0].0;
+    let by_tail = sig_with(32, &tail, &[(at_tail, &g)], callers, &complete());
+    assert_eq!(shape(by_tail.ret), Some((ValueKind::Int, 4, Confidence::Confirmed)), "tail");
+    assert!(!by_tail.ret_byte_fit, "tail");
+}
+
+#[test]
+fn an_unknown_leaf_beside_a_fitting_one_is_no_byte() {
+    // `return c ? (bool)x : s->vt->get(s);`: one exit fits, the other is
+    // nobody's knowledge — no positive evidence at every leaf.
+    let ssa = build(32, |a| {
+        let mut other = a.create_label();
+        a.test(edx, edx)?;
+        a.je(other)?;
+        a.xor(eax, eax)?;
+        a.cmp(ecx, edx)?;
+        a.setne(al)?;
+        a.ret()?;
+        a.set_label(&mut other)?;
+        a.mov(eax, dword_ptr(ecx))?;
+        a.push(ecx)?;
+        a.call(dword_ptr(eax))?;
+        a.add(esp, 4)?;
+        a.ret()
+    });
+    let cmp = site(&reader32(|a| a.cmp(eax, 1000)), 32);
+    let s = sig_with(32, &ssa, &[], std::slice::from_ref(&cmp), &complete());
+    assert_eq!(shape(s.ret), Some((ValueKind::Int, 4, Confidence::Confirmed)));
+    assert!(!s.ret_byte_fit);
+}
+
+/// Iterate `f`'s signature against its recursive callee's, `f`'s own of the
+/// previous round, from the cycle head's bottom, as the Salsa fixpoint does: every `ret_byte_fit` on the way, the last one
+/// the fixpoint's.
+fn fixpoint32(f: &SsaFunc, callers: &[CallerSite], tail: bool) -> Vec<bool> {
+    let abi = Abi::for_bits(32);
+    let at = if tail {
+        let frame = analyze_frame(f, &abi, budget()).value;
+        vect_decomp::tail_targets(f, &frame)[0].0
+    } else {
+        calls(f)[0]
+    };
+    let mut prev = Signature::bottom(&abi);
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        let next = sig_with(32, f, &[(at, &prev)], callers, &complete());
+        seen.push(next.ret_byte_fit);
+        if next == prev {
+            return seen;
+        }
+        prev = next;
+    }
+    panic!("no fixpoint: {seen:?}");
+}
+
+/// `int f(S *s) { if (s->next) return f2(s->next); return <base>; }` with
+/// `s` in `ecx`, the recursion by a call or by a tail into `f2` at `G32`, a
+/// twin of `f` (mutual recursion: a jump to its own entry would be a loop,
+/// no tail) — [`fixpoint32`] gives `f2` the signature `f` had.
+fn recursive32(
+    tail: bool,
+    base: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+) -> SsaFunc {
+    build(32, move |a| {
+        let mut done = a.create_label();
+        a.mov(eax, dword_ptr(ecx + 4))?;
+        a.test(eax, eax)?;
+        a.je(done)?;
+        a.mov(ecx, eax)?;
+        if tail {
+            a.jmp(G32)?;
+        } else {
+            a.call(G32)?;
+            a.ret()?;
+        }
+        a.set_label(&mut done)?;
+        base(a)?;
+        a.ret()
+    })
+}
+
+#[test]
+fn a_recursive_function_settles_on_a_byte_only_by_evidence() {
+    // The base case an indirect call's result, the callers comparing `eax`:
+    // from the bottom on, no iteration sees a byte — the self call is first
+    // not known, then a confirmed `int` that fits nothing.
+    let cmp = site(&reader32(|a| a.cmp(eax, 1000)), 32);
+    let callers = std::slice::from_ref(&cmp);
+    for tail in [false, true] {
+        let f = recursive32(tail, |a| {
+            a.mov(eax, dword_ptr(ecx))?;
+            a.push(ecx)?;
+            a.call(dword_ptr(eax))?;
+            a.add(esp, 4)
+        });
+        let seen = fixpoint32(&f, callers, tail);
+        assert!(seen.iter().all(|&b| !b), "tail {tail}: {seen:?}");
+    }
+    // A base case of its own byte (`movzx eax, byte [ecx]`), the callers
+    // reading only `al`: the self call's confirmed byte is evidence, and
+    // the fixpoint climbs to a byte — from no evidence at the bottom, never
+    // down.
+    let mask = site(&reader32(|a| a.test(al, 4)), 32);
+    let callers = std::slice::from_ref(&mask);
+    for tail in [false, true] {
+        let f = recursive32(tail, |a| a.movzx(eax, byte_ptr(ecx)));
+        let seen = fixpoint32(&f, callers, tail);
+        assert!(!seen[0], "tail {tail}: the bottom is no evidence: {seen:?}");
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "tail {tail}: monotone: {seen:?}");
+        assert_eq!(seen.last(), Some(&true), "tail {tail}: {seen:?}");
+    }
+}
+
+// ── Extensions that are no extension of the low byte ─────────────────────
+
+#[test]
+fn a_zero_extended_word_of_a_sign_extended_byte_does_not_fit() {
+    for bits in [64, 32] {
+        let m = |x64: bool| if x64 { byte_ptr(rcx) } else { byte_ptr(ecx) };
+        // `0x0000FF80` for the byte `0x80`: the word is the sign extension.
+        let sext = own(bits, |a, x64| {
+            a.movsx(eax, m(x64))?;
+            a.movzx(eax, ax)
+        });
+        assert_eq!(by_byte_readers(bits, &sext), 4, "{bits} movsx; movzx ax");
+        // `0x0000FFFF` or 0.
+        let borrow = own(bits, |a, _| {
+            a.cmp(ecx, edx)?;
+            a.sbb(ax, ax)?;
+            a.movzx(eax, ax)
+        });
+        assert_eq!(by_byte_readers(bits, &borrow), 4, "{bits} sbb ax; movzx ax");
+        // `0x0000FF80`.
+        let constant = own(bits, |a, _| {
+            a.mov(ax, 0xFF80u32)?;
+            a.movzx(eax, ax)
+        });
+        assert_eq!(by_byte_readers(bits, &constant), 4, "{bits} mov ax, -128; movzx ax");
+        // The byte itself extended: a byte either way.
+        let movzx = own(bits, |a, x64| a.movzx(eax, m(x64)));
+        assert_eq!(by_byte_readers(bits, &movzx), 1, "{bits} movzx byte");
+        let movsx = own(bits, |a, x64| a.movsx(eax, m(x64)));
+        assert_eq!(by_byte_readers(bits, &movsx), 1, "{bits} movsx byte");
+    }
+}
+
+#[test]
+fn or_with_all_ones_fits_a_byte() {
+    // `return -1;` as `or eax, -1`: −1 whatever `eax` held.
+    for bits in [64, 32] {
+        let or = own(bits, |a, _| a.or(eax, -1));
+        assert_eq!(by_byte_readers(bits, &or), 1, "{bits} or eax, -1");
+        // Another constant keeps the bits of `eax` it does not set.
+        let other = own(bits, |a, _| a.or(eax, 0x80));
+        assert_eq!(by_byte_readers(bits, &other), 4, "{bits} or eax, 0x80");
+    }
+    // `or rax, -1`: all eight bytes −1, a byte by the readers of `al`.
+    let or = own(64, |a, _| a.or(rax, -1));
+    let byte = site(&tester(64, true), 64);
+    let callers = std::slice::from_ref(&byte);
+    let r = ret_with(64, &or, &[], callers, &complete());
+    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Confirmed)), "or rax, -1");
+    assert!(sig_with(64, &or, &[], callers, &read()).ret_byte_fit, "or rax, -1");
+}

@@ -44,12 +44,26 @@ pub(super) struct IntLeaves {
     /// grounded or inferred `void` (or float) callee's clobber.
     pub(super) skipped: bool,
     /// Some leaf is known wider than a byte by evidence a byte does not
-    /// explain: an own value of a wider width that is neither a narrow write
-    /// over a zeroed register nor a zero extension of a byte ([`byte_fit`]),
-    /// a callee's confirmed wider return. A zero, a guess and a callee not
-    /// known are no such evidence. Callers reading only the low byte narrow
-    /// the return only without it.
+    /// explain: an own value of a wider width that is no extension of its
+    /// low byte ([`super::byte_fit::byte_fit`]), a callee's confirmed wider
+    /// return whose own value does not fit a byte. A zero, a guess and a
+    /// callee not known are no such evidence. Callers reading only the low
+    /// byte narrow the return only without it.
     pub(super) unfit: bool,
+    /// Every leaf is positive evidence of a byte: an own value of a byte or
+    /// an extension of its low byte ([`super::byte_fit::byte_fit`]), a zero,
+    /// an integer callee's result whose own value fits a byte
+    /// ([`Signature::ret_byte_fit`]) or that is a confirmed byte. A callee
+    /// not known (an indirect call, a cycle head's bottom), a guess, a call
+    /// not proven to keep `eax`, an entry value and a skipped leaf clear it:
+    /// unlike [`IntLeaves::unfit`], which only lacks evidence against a
+    /// byte, it is what [`Signature::ret_byte_fit`] hands to callers, and a
+    /// value nobody knows is no byte to them (`int g(S *s) { return
+    /// s->vt->get(s); }` made `return g(s);` a byte by its readers of `al`).
+    /// Starting `false` at a cycle head's bottom, a recursive component
+    /// settles on it only by evidence. Meaningful with [`IntLeaves::counts`]
+    /// or [`IntLeaves::skipped`] only.
+    pub(super) fits: bool,
 }
 
 /// `m` widened to at least `w`.
@@ -545,153 +559,6 @@ fn general_register(slot: Varnode) -> bool {
     slot.space == vect_ir::Space::Register && slot.offset < crate::abi::R15.offset + 8
 }
 
-/// Whether the register write `v` holds no more than a byte however wide
-/// the slot it fills ([`IntLeaves::unfit`]): the whole value is an extension
-/// of its low byte, so a caller reading only `al` loses nothing of it. So
-/// are:
-/// - a byte written into it (`mov al, [m]`, `setne al` over `xor eax, eax`);
-/// - a zero or sign extension of a byte (`movzx eax, byte [m]`, `movzx eax,
-///   al`, MSVC's `char` load `movsx eax, byte [m]`) — a sign-extended byte
-///   is its low byte as a signed `char`;
-/// - a constant that is such an extension (`mov eax, 1`, `or eax, -1`: at
-///   most `0xFF`, or a sign-extended `i8`);
-/// - a mask by a constant of at most `0xFF` (`and eax, 1`);
-/// - the borrow mask of `sbb eax, eax` (0 or −1, [`borrow_mask`]) and its
-///   negation (`sbb eax, eax; neg eax`: 0 or 1);
-///
-/// through whole copies, zero and sign extensions, low slices and the new
-/// part of a slot's `Piece`. Not `movzx eax, word [m]`, nor a mask of
-/// `0x1FF`: their second byte carries bits of their own.
-pub(super) fn byte_fit(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId) -> bool {
-    let mut cur = v;
-    for _ in 0..8 {
-        let Some(op) = def_op(ssa, defs, cur) else { return false };
-        let written = match op.code {
-            OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy if op.inputs.len() == 1 => {
-                op.inputs.first()
-            }
-            OpCode::Piece if op.inputs.len() == 2 => new_part(ssa, defs, cur, op),
-            // A low slice of an extension of a byte is one too.
-            OpCode::SubPiece if low_offset(op) => op.inputs.first(),
-            OpCode::IntAnd if op.inputs.len() == 2 => {
-                return op.inputs.iter().any(|i| match *i {
-                    Operand::Const { value, size } => value & size_mask(size) <= 0xFF,
-                    Operand::Value(_) => false,
-                });
-            }
-            OpCode::IntNegate if op.inputs.len() == 1 => {
-                return op
-                    .inputs
-                    .first()
-                    .and_then(as_value)
-                    .is_some_and(|x| borrow_mask(ssa, defs, x));
-            }
-            OpCode::IntSub => return borrow_mask(ssa, defs, cur),
-            _ => return false,
-        };
-        match written {
-            Some(&Operand::Const { value, size }) => return const_fits_byte(value, size),
-            Some(o) if operand_width(ssa, Some(o)).is_some_and(|w| w <= 1) => return true,
-            Some(Operand::Value(next)) => cur = *next,
-            _ => return false,
-        }
-    }
-    false
-}
-
-/// All ones over `size` bytes.
-fn size_mask(size: u16) -> u64 {
-    if size >= 8 { u64::MAX } else { (1u64 << (u32::from(size) * 8)) - 1 }
-}
-
-/// A constant of `size` bytes that is a zero or sign extension of its low
-/// byte: `1`, `0xFF`, `-1`, `-128` — not `0x100`, not `-129`.
-fn const_fits_byte(value: u64, size: u16) -> bool {
-    let mask = size_mask(size);
-    let v = value & mask;
-    let low = v & 0xFF;
-    let sext = if low & 0x80 != 0 { (mask & !0xFF) | low } else { low };
-    v == low || v == sext
-}
-
-/// `v` is 0 or −1 by the shape of `sbb r, r`: the lifter computes `r - r -
-/// CF` exactly in twice the width, `SubPiece(IntSub(IntSub(zext(r),
-/// zext(r)), zext(cf)), 0)`, with the same `r` on both sides and a one-byte
-/// carry. Seen through whole copies, sign extensions (which keep 0 and
-/// −1), low slices and the new part of a slot's `Piece` — and a zero
-/// extension only where a low slice takes no more than its source back
-/// (`neg eax` on x64 reads `SubPiece(zext(mask), 0)`): what must be all
-/// zeros or all ones is the low `need` bytes, and a zero-extended −1 is no
-/// −1 above its source's width.
-fn borrow_mask(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId) -> bool {
-    let mut cur = v;
-    let mut need = ssa.values[v.index()].size;
-    for _ in 0..8 {
-        let Some(op) = def_op(ssa, defs, cur) else { return false };
-        let width = |o: Option<&Operand>| operand_width(ssa, o).unwrap_or(0);
-        let next = match op.code {
-            OpCode::Copy if op.inputs.len() == 1 => op.inputs.first(),
-            OpCode::SubPiece if low_offset(op) => op.inputs.first(),
-            OpCode::IntSExt if op.inputs.len() == 1 => {
-                need = need.min(width(op.inputs.first()));
-                op.inputs.first()
-            }
-            OpCode::IntZExt if op.inputs.len() == 1 && need <= width(op.inputs.first()) => {
-                op.inputs.first()
-            }
-            OpCode::Piece if op.inputs.len() == 2 => {
-                new_part(ssa, defs, cur, op).filter(|&low| need <= width(Some(low)))
-            }
-            OpCode::IntSub => {
-                let [Operand::Value(diff), Operand::Value(carry)] = op.inputs.as_slice() else {
-                    return false;
-                };
-                let Some(d) = def_op(ssa, defs, *diff) else { return false };
-                let same = match d.inputs.as_slice() {
-                    [Operand::Value(a), Operand::Value(b)] if d.code == OpCode::IntSub => {
-                        same_source(ssa, defs, *a) == same_source(ssa, defs, *b)
-                    }
-                    _ => false,
-                };
-                let one_byte = |x: ValueId| ssa.values[x.index()].size == 1;
-                let carry_bit = one_byte(*carry)
-                    || def_op(ssa, defs, *carry).is_some_and(|c| {
-                        c.code == OpCode::IntZExt
-                            && c.inputs.first().and_then(as_value).is_some_and(one_byte)
-                    });
-                return same && carry_bit;
-            }
-            _ => return false,
-        };
-        match next.and_then(as_value) {
-            Some(next) => cur = next,
-            None => return false,
-        }
-    }
-    false
-}
-
-/// What `v` reads, for [`borrow_mask`]'s "the same `r` on both sides": the
-/// value and width under a zero extension and a low slice (`zext(SubPiece(
-/// eax, 0))` — each read of `r` is its own slice).
-fn same_source(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId) -> (ValueId, u16) {
-    let mut cur = v;
-    if let Some(op) = def_op(ssa, defs, cur)
-        && op.code == OpCode::IntZExt
-        && let Some(x) = op.inputs.first().and_then(as_value)
-    {
-        cur = x;
-    }
-    let size = ssa.values[cur.index()].size;
-    match def_op(ssa, defs, cur) {
-        Some(op) if low_offset(op) => match op.inputs.first().and_then(as_value) {
-            Some(x) => (x, size),
-            None => (cur, size),
-        },
-        _ => (cur, size),
-    }
-}
-
 /// Whether the register write `v` writes a zero (`xor eax, eax`, `mov eax,
 /// 0`): its written value — the source of the `IntZExt`/`Copy`, the new part
 /// of the slot's `Piece` — is the constant 0 or a copy of it. On x64 such a
@@ -720,7 +587,7 @@ pub(super) fn zero_written(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: Va
 /// `mulsd`). Any other `Piece` writes no low part: `movhpd xmm0, [m]` is
 /// `Piece(load, SubPiece(old, 0))`, whose low lane is the old value, and
 /// judging the load there would judge the high lane.
-fn new_part<'a>(
+pub(super) fn new_part<'a>(
     ssa: &SsaFunc,
     defs: &[Option<(usize, usize)>],
     v: ValueId,
@@ -736,7 +603,7 @@ fn new_part<'a>(
 }
 
 /// A `SubPiece` at offset 0.
-fn low_offset(op: &SsaOp) -> bool {
+pub(super) fn low_offset(op: &SsaOp) -> bool {
     op.code == OpCode::SubPiece && matches!(op.inputs.get(1), Some(Operand::Const { value: 0, .. }))
 }
 
@@ -764,7 +631,7 @@ pub(super) fn as_value(operand: &Operand) -> Option<ValueId> {
     }
 }
 
-fn operand_width(ssa: &SsaFunc, operand: Option<&Operand>) -> Option<u16> {
+pub(super) fn operand_width(ssa: &SsaFunc, operand: Option<&Operand>) -> Option<u16> {
     match operand? {
         Operand::Value(v) => Some(ssa.values[v.index()].size),
         Operand::Const { size, .. } => Some(*size),

@@ -1,8 +1,9 @@
 //! Выходы функции, тип возврата, сохранённые регистры и noreturn — для вывода сигнатуры.
 
+use super::byte_fit::byte_fit;
 use super::caller_return::OwnReturn;
 use super::exit_values::{
-    FloatLeaf, IntLeaves, as_value, block_value, byte_fit, hi_feeds, high_half_value, loaded,
+    FloatLeaf, IntLeaves, as_value, block_value, hi_feeds, high_half_value, loaded,
     payload_unshared, stored_only, use_counts, widen, width_of, zero_written,
 };
 use super::*;
@@ -159,7 +160,7 @@ pub(super) fn infer_return(
     // value; a grounded `void` or an inferred `void`/float callee's clobber
     // and an entry value carry none.
     let mut own_int = |v: ValueId| -> IntLeaves {
-        let mut out = IntLeaves { all_int: true, ..IntLeaves::default() };
+        let mut out = IntLeaves { all_int: true, fits: true, ..IntLeaves::default() };
         let (mut stack, mut seen) = (vec![v], ImageHashSet::default());
         while let Some(x) = stack.pop() {
             if !seen.insert(x) {
@@ -178,7 +179,9 @@ pub(super) fn infer_return(
                         widen(&mut out.zero, w);
                     } else {
                         widen(&mut out.width, w);
-                        out.unfit |= w > 1 && !byte_fit(ssa, defs, x);
+                        let fit = w <= 1 || byte_fit(ssa, defs, x);
+                        out.unfit |= !fit;
+                        out.fits &= fit;
                     }
                 }
                 Origin::Call { at } => match callee_ret(at) {
@@ -195,14 +198,18 @@ pub(super) fn infer_return(
                         // byte where the callee's own value fits one: its
                         // width came from a caller handing it on.
                         out.unfit |= r.confidence == Confidence::Confirmed && w > 1 && !fit;
+                        // Positive evidence of a byte only by the callee's
+                        // own value or a byte it is confirmed to return.
+                        out.fits &= fit || (w <= 1 && r.confidence == Confidence::Confirmed);
                     }
                     // A callee keeping `eax` (the /GS cookie check after
                     // `mov eax, 1`): the leaf is the value before the call.
-                    _ if hints.kept.binary_search(&at).is_ok() => {
-                        if let Some(&(bi, oi)) = call_at.get(&at) {
+                    _ if hints.kept.binary_search(&at).is_ok() => match call_at.get(&at) {
+                        Some(&(bi, oi)) => {
                             stack.extend(reaching(ssa, calls, entries, bi, oi, abi.ret_int));
                         }
-                    }
+                        None => out.fits = false,
+                    },
                     // A callee proven neither to keep `eax` nor to clobber
                     // it: the value at the exit may be the one before the
                     // call, so the callee's `void` is no evidence — the leaf
@@ -214,24 +221,32 @@ pub(super) fn infer_return(
                     _ if hints.unproven.binary_search(&at).is_ok() => {
                         out.counts = true;
                         out.all_int = false;
+                        out.fits = false;
                         widen(&mut out.guess, abi.ptr);
                     }
                     _ if grounded(at) => {
                         void_leaf = true;
                         out.all_int = false;
                         out.skipped = true;
+                        out.fits = false;
                     }
                     Some(_) => {
                         out.all_int = false;
                         out.skipped = true;
+                        out.fits = false;
                     }
+                    // Not known: no evidence against a byte, none for one.
                     None => {
                         out.counts = true;
                         out.all_int = false;
+                        out.fits = false;
                         widen(&mut out.width, abi.ptr);
                     }
                 },
-                Origin::Entry => out.skipped = true,
+                Origin::Entry => {
+                    out.skipped = true;
+                    out.fits = false;
+                }
             }
         }
         out
@@ -320,8 +335,11 @@ pub(super) fn infer_return(
     // The widest width only guessed ([`IntLeaves::guess`]): a reading caller
     // confirms the kind, not a width the guess alone decides.
     let mut int_guess: Option<u16> = None;
-    // Some leaf is known wider than a byte ([`IntLeaves::unfit`]).
+    // Some leaf is known wider than a byte ([`IntLeaves::unfit`]); every
+    // leaf is positive evidence of one ([`IntLeaves::fits`]), and some leaf
+    // was seen at all.
     let mut int_unfit = false;
+    let (mut int_fits, mut int_fit_seen) = (true, false);
     let mut float: Option<u16> = None;
     let mut never = 0usize;
     // Every leaf at the exits is an integer (`own_int`: a strong own one or
@@ -343,6 +361,23 @@ pub(super) fn infer_return(
                     && sig.ret.is_none()
             })
         });
+        // Nor is such a tail positive evidence of a byte unless its target
+        // is ([`IntLeaves::fits`]): a target not known (a cycle head's
+        // bottom included) or one returning no byte of its own leaves the
+        // exit's value unknown — a recursive `return f(..)` by a tail beside
+        // a byte `return` would otherwise settle on the byte alone.
+        int_fits &=
+            exits.balanced_tails.iter().all(|&at| match callees.iter().find(|&&(a, _)| a == at) {
+                Some(&(_, sig)) if sig.noreturn => true,
+                Some(&(_, sig)) if sig.confidence != Confidence::Unknown => {
+                    sig.ret.is_some_and(|r| {
+                        r.kind == ValueKind::Int
+                            && (sig.ret_byte_fit
+                                || (r.size <= 1 && r.confidence == Confidence::Confirmed))
+                    })
+                }
+                _ => false,
+            });
     }
     // x64: the width of the `xmm0` values this function also reads
     // ([`FloatLeaf::Read`]), and whether some exit has no own `xmm0`
@@ -366,6 +401,8 @@ pub(super) fn infer_return(
                             widen(&mut int, r.size);
                         }
                         int_unfit |= r.confidence == Confidence::Confirmed && r.size > 1 && !fit;
+                        int_fits &= fit || (r.size <= 1 && r.confidence == Confidence::Confirmed);
+                        int_fit_seen = true;
                         wide_everywhere &= r.size > abi.ptr;
                     }
                     // A target without an integer result: no integer at this
@@ -375,11 +412,13 @@ pub(super) fn infer_return(
                     Some(r) => {
                         widen(&mut float, r.size);
                         int_skipped = true;
+                        int_fits = false;
                     }
                     None => {
                         wide_everywhere = false;
                         int_everywhere = false;
                         int_skipped = true;
+                        int_fits = false;
                     }
                 }
                 continue;
@@ -387,16 +426,24 @@ pub(super) fn infer_return(
             None => {}
         }
         let tail = ssa.blocks[block].ops[index].code != OpCode::Return;
+        // A tail whose target is not known (a cycle head's bottom
+        // included): `eax` at the jump is what the target will overwrite,
+        // no evidence of a byte — a recursive `return f(..)` by a tail would
+        // otherwise settle on its own leftover.
+        int_fits &= !tail;
         // Целое: версия `rax`/`eax`, доходящая до выхода.
         for v in reaching(ssa, calls, entries, block, index, abi.ret_int) {
             if is_entry_of(ssa, v, abi.ret_int) {
                 int_skipped = true;
+                int_fits = false;
                 continue;
             }
             let leaves = own_int(v);
             int_everywhere &= leaves.all_int;
             int_skipped |= leaves.skipped;
             int_unfit |= leaves.unfit;
+            int_fits &= leaves.fits;
+            int_fit_seen |= leaves.counts;
             if let Some(w) = leaves.guess {
                 widen(&mut int_guess, w);
             }
@@ -508,9 +555,14 @@ pub(super) fn infer_return(
         },
     );
     // Whether the own evidence fits a byte, whatever the callers decided
-    // ([`Signature::ret_byte_fit`]): only of an integer no wider than a
-    // register — an `edx:eax` result carries a high word of its own.
-    let fits = !int_unfit && ret.is_some_and(|r| r.kind == ValueKind::Int && r.size <= abi.ptr);
+    // ([`Signature::ret_byte_fit`]): positive evidence at every leaf
+    // ([`IntLeaves::fits`]), not the mere lack of a wider one that lets the
+    // callers narrow this function itself — and only of an integer no wider
+    // than a register: an `edx:eax` result carries a high word of its own.
+    let fits = int_fits
+        && int_fit_seen
+        && !int_unfit
+        && ret.is_some_and(|r| r.kind == ValueKind::Int && r.size <= abi.ptr);
     (ret, fits)
 }
 

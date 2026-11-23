@@ -184,6 +184,7 @@ use crate::{Budget, Diagnostic, DiagnosticKind, Exhausted, Meter, Partial};
 
 mod neighbours;
 pub use neighbours::tail_targets;
+mod byte_fit;
 mod caller_return;
 mod compose;
 mod dead_inputs;
@@ -293,9 +294,10 @@ pub struct Signature {
     #[serde(default)]
     pub out_params: Vec<OutParam>,
     /// The integer return's own evidence fits a byte whatever the callers
-    /// read (`exit_values::byte_fit`: no leaf known wider than a byte — a
-    /// byte written, extended or masked, a constant of a byte, a callee's
-    /// result that fits): set only with an `Int` return no wider than a
+    /// read — positive evidence at every leaf (`byte_fit::byte_fit`: a byte
+    /// written, extended or masked, a constant of a byte, a zero, a callee's
+    /// result that fits; an indirect or unknown callee, a guess, an entry
+    /// value clear it): set only with an `Int` return no wider than a
     /// register. A caller handing this result on (`return g();`) has own
     /// evidence that fits a byte by it even where `g` stays `Int:4` — `g`'s
     /// forwarding caller kept `g` from narrowing, not a wider value.
