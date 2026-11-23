@@ -45,7 +45,9 @@ fn stmt_exprs(s: &Stmt) -> Vec<ExprId> {
 /// must not replace `old` (it loses a conditional one, or a bound was hit).
 /// A division stays when the term reaches, through best nodes, a class whose
 /// best node divides with the same signedness the classes of its operands —
-/// its own class or its twin's (quotient and remainder of one `div`).
+/// its own class or its twin's (quotient and remainder of one `div`) — or
+/// when it lies in the address of a load the term still reads (an
+/// `Opaque` leaf: the e-graph does not look into it).
 pub(super) fn lost(
     high: &HighFunc,
     egraph: &EGraph<HighLang, ()>,
@@ -60,9 +62,23 @@ pub(super) fn lost(
         return Some(Vec::new());
     }
     divisions(high, old, false, &mut unconditional)?;
-    let (kept_all, kept_unconditional) = reached_divisions(egraph, extractor, root)?;
+    let (kept_all, kept_unconditional, loads) = reached_divisions(egraph, extractor, root)?;
+    // A load the term keeps (an `Opaque` leaf) keeps the divisions of its
+    // address: the address is a root of its own, simplified under the same
+    // check, so they stay evaluated there or go before its statements.
+    let (mut under_all, mut under_unconditional) = (Vec::new(), Vec::new());
+    for &(load, always) in &loads {
+        divisions(high, load, true, &mut under_all)?;
+        if always {
+            divisions(high, load, false, &mut under_unconditional)?;
+        }
+    }
     let mut out = Vec::new();
     for d in all {
+        let conditional = !unconditional.contains(&d);
+        if (if conditional { &under_all } else { &under_unconditional }).contains(&d) {
+            continue;
+        }
         let ExprKind::Op { code, args, .. } = high.expr(d) else { return None };
         let [x, y] = args[..] else { return None };
         let key = (
@@ -70,7 +86,6 @@ pub(super) fn lost(
             egraph.find(egraph.lookup_expr(&to_recexpr(high, x, ops))?),
             egraph.find(egraph.lookup_expr(&to_recexpr(high, y, ops))?),
         );
-        let conditional = !unconditional.contains(&d);
         if (if conditional { &kept_all } else { &kept_unconditional }).contains(&key) {
             continue;
         }
@@ -85,15 +100,19 @@ pub(super) fn lost(
 /// A division as the e-graph sees it: signedness and operand classes.
 type DivisionKey = (bool, Id, Id);
 
-/// The divisions that may trap which the best term of class `root`
-/// evaluates: at all, and unconditionally (not under the right side of
-/// `&&`/`||`); `None` past the bound.
+/// What the best term of class `root` reaches: the divisions that may trap
+/// it evaluates at all, those it evaluates unconditionally (not under the
+/// right side of `&&`/`||`), and the loads (`Opaque` leaves) it reads, each
+/// with whether unconditionally; `None` past the bound.
+type Reached = (FxHashSet<DivisionKey>, FxHashSet<DivisionKey>, Vec<(ExprId, bool)>);
+
 fn reached_divisions(
     egraph: &EGraph<HighLang, ()>,
     extractor: &Extractor<'_, HighCost, HighLang, ()>,
     root: Id,
-) -> Option<(FxHashSet<DivisionKey>, FxHashSet<DivisionKey>)> {
+) -> Option<Reached> {
     let (mut all, mut unconditional) = (FxHashSet::default(), FxHashSet::default());
+    let mut loads = Vec::new();
     let mut stack = vec![(egraph.find(root), true)];
     let mut seen: FxHashSet<(Id, bool)> = FxHashSet::default();
     while let Some((class, always)) = stack.pop() {
@@ -104,6 +123,9 @@ fn reached_divisions(
             continue;
         }
         let node = extractor.find_best_node(class);
+        if let HighLang::Opaque(o) = node {
+            loads.push((ExprId(o.id), always));
+        }
         if let HighLang::Other(sym, ids) = node {
             if let Some(key) = division_key(egraph, sym.as_str(), ids) {
                 all.insert(key);
@@ -121,7 +143,7 @@ fn reached_divisions(
         }
         stack.extend(node.children().iter().map(|&c| (egraph.find(c), always)));
     }
-    Some((all, unconditional))
+    Some((all, unconditional, loads))
 }
 
 /// The key of node `Other(sym, [w, x, y])` when it is a division that may

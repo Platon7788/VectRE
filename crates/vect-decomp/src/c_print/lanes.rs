@@ -61,6 +61,7 @@ pub(super) fn lower(
             return_bits::project_gp32(&mut projected, st, abi);
         }
         let wide_ret = wide_return::compose(&mut projected, sig, abi);
+        traps::pin_stack_divisions(&mut projected, abi);
         let lowered = out_of_ssa::out_of_ssa(&projected, st, abi, ret, addr);
         let slots: HashSet<u64> = lowered.slot_phi_slots.iter().copied().collect();
         let fell = |g: &&SplitGroup| g.slots.iter().any(|s| slots.contains(s));

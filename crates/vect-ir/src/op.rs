@@ -455,3 +455,27 @@ impl FuncIr {
         self.addrs.truncate(len);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::OpCode;
+
+    /// A signed divisor of `-1` (all ones at its width) traps on `MIN / -1`
+    /// even over an extended dividend; unsigned all-ones does not, and
+    /// another constant over an extended dividend does not either.
+    #[test]
+    fn a_signed_minus_one_divisor_may_trap_over_an_extended_dividend() {
+        for size in [1u16, 2, 4, 8] {
+            let ones = if size == 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
+            for code in [OpCode::IntSDiv, OpCode::IntSRem] {
+                assert!(code.division_may_trap(Some((ones, size)), true), "{code:?} {size}");
+                // Bits above the width do not hide it.
+                assert!(code.division_may_trap(Some((u64::MAX, size)), true), "{code:?} {size}");
+                assert!(!code.division_may_trap(Some((7, size)), true), "{code:?} {size}");
+            }
+            for code in [OpCode::IntDiv, OpCode::IntRem] {
+                assert!(!code.division_may_trap(Some((ones, size)), true), "{code:?} {size}");
+            }
+        }
+    }
+}

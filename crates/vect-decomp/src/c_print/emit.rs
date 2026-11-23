@@ -420,6 +420,12 @@ pub(super) fn emit_assign(
 ) {
     let var = &high.vars[dst.index()];
     if p.frame.elides_assign(high, dst, src, &p.abi) || p.elided_vars.contains(&dst) {
+        if is_sp_fp_id(high, dst, &p.abi) && super::traps::stack_assign_hides_trap(high, src) {
+            semantic::refuse(
+                p,
+                "C emission: a division that may trap is evaluated only conditionally in a stack-pointer assignment",
+            );
+        }
         return;
     }
     p.last_src.insert(dst, src);

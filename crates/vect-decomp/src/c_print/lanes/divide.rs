@@ -100,7 +100,7 @@ pub(super) fn narrow_divisions(high: &mut HighFunc, bits: u32) {
         // A node interned before may be a double-width division of its own
         // (`div cx`): only a new one is known narrow.
         if op.index() >= fresh {
-            high.narrow_divisions.push(op);
+            high.mark_narrow_division(op);
         }
         high.exprs[i] =
             ExprKind::Op { code: ext.code(), args: smallvec::smallvec![op], size: w.wide };

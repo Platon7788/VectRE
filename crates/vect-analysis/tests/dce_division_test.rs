@@ -116,3 +116,44 @@ fn a_constant_divisor_is_safe_only_over_an_extended_dividend() {
         assert_eq!(kept, usize::from(!zeroed), "zeroed {zeroed}:\n{ssa}");
     }
 }
+
+/// `cdq; idiv` by a constant whose results both die: the dividend is the
+/// sign extension of `eax`, so 7 cannot trap (both go), but `-1` traps on
+/// `INT_MIN / -1` — the first division stays.
+#[test]
+fn a_signed_minus_one_divisor_traps_over_an_extended_dividend() {
+    for (divisor, kept) in [(7u64, 0), (u64::MAX, 1)] {
+        let mut ssa = before_dce(|a| {
+            a.mov(eax, ecx)?;
+            a.cdq()?;
+            a.mov(r8d, 7u32)?;
+            a.idiv(r8d)?;
+            a.mov(eax, 1u32)?;
+            a.mov(edx, 0u32)?;
+            a.ret()
+        });
+        // The lifter divides by `sext(r8d)`, and `cdq` reaches the dividend
+        // through register slices the check does not follow: divide `cdq`'s
+        // own `sext(eax)` by the constant.
+        let sext = ssa
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .find(|op| op.code == OpCode::IntSExt)
+            .and_then(|op| op.output)
+            .expect("cdq sign-extends eax");
+        for op in ssa.blocks.iter_mut().flat_map(|b| &mut b.ops) {
+            if [OpCode::IntSDiv, OpCode::IntSRem].contains(&op.code) {
+                op.inputs[0] = Operand::Value(sext);
+                op.inputs[1] = Operand::Const { value: divisor, size: 8 };
+            }
+        }
+        eliminate_dead(&mut ssa);
+        let left = count(&ssa, &[OpCode::IntSDiv, OpCode::IntSRem]);
+        assert_eq!(
+            left, kept,
+            "divisor {divisor:#x}:
+{ssa}"
+        );
+    }
+}

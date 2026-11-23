@@ -36,7 +36,7 @@ pub(super) fn push_low_slices(high: &mut HighFunc) {
             continue;
         }
         let low = slice_of(high, e, w);
-        high.exprs[i] = high.exprs[low.index()].clone();
+        high.copy_expr(ExprId(i as u32), low);
     }
 }
 

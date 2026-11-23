@@ -17,6 +17,15 @@ struct Simplified {
 
 /// One block `eax = make(t0, t1, load)`, simplified.
 fn simplified(make: impl FnOnce(&mut HighFunc, ExprId, ExprId, ExprId) -> ExprId) -> Simplified {
+    simplified_by(simplify, make)
+}
+
+/// [`simplified`] by the simplifier `run` (the real one, or one with a
+/// rule that drops an operand regardless of what it reads).
+fn simplified_by(
+    run: fn(&mut HighFunc, &mut Meter) -> Result<(), vect_decomp::Exhausted>,
+    make: impl FnOnce(&mut HighFunc, ExprId, ExprId, ExprId) -> ExprId,
+) -> Simplified {
     let mut high = HighFunc::empty();
     let t: Vec<ExprId> = (0..2)
         .map(|i| {
@@ -46,7 +55,7 @@ fn simplified(make: impl FnOnce(&mut HighFunc, ExprId, ExprId, ExprId) -> ExprId
             Stmt::Return { val: None, addr: 0x40100f },
         ],
     });
-    simplify(&mut high, &mut Meter::new(budget())).unwrap();
+    run(&mut high, &mut Meter::new(budget())).unwrap();
     let root = high.blocks[0]
         .stmts
         .iter()
@@ -145,4 +154,86 @@ fn the_low_part_of_a_piece_keeps_a_loaded_upper_part() {
     assert!(divides(&div), "the division is no longer evaluated");
     let var = simplified(|h, t0, t1, _| piece_low(h, t1, t0));
     assert!(is_var(&var));
+}
+
+/// Assignments the simplifier put before the root (`vN_div = x / y`).
+fn repairs(s: &Simplified) -> usize {
+    s.high.blocks[0]
+        .stmts
+        .iter()
+        .filter(|st| {
+            matches!(st, Stmt::Assign { dst, .. } if s.high.vars[dst.index()].name.ends_with("_div"))
+        })
+        .count()
+}
+
+/// `p[t0 / t1]`: a load whose address divides.
+fn indexed(h: &mut HighFunc, t0: ExprId, t1: ExprId) -> ExprId {
+    let q = op(h, OpCode::IntDiv, &[t0, t1], 4);
+    h.intern(ExprKind::Load { addr: q, size: 4, class: AliasClass::Unknown })
+}
+
+/// A load the simplified root keeps keeps the division of its address:
+/// no division goes before the statement, and under `&&` the root still
+/// simplifies (`x * 1 → x`).
+#[test]
+fn a_kept_load_keeps_the_division_of_its_address() {
+    let plain = simplified(|h, t0, t1, _| {
+        let l = indexed(h, t0, t1);
+        let one = konst(h, 1, 4);
+        op(h, OpCode::IntMult, &[l, one], 4)
+    });
+    assert!(loads(&plain) && divides(&plain));
+    assert_eq!(repairs(&plain), 0, "a redundant division before the load");
+    let guarded = simplified(|h, t0, t1, _| {
+        let l = indexed(h, t0, t1);
+        let one = konst(h, 1, 4);
+        let read = op(h, OpCode::IntMult, &[l, one], 4);
+        op(h, OpCode::BoolAnd, &[t0, read], 1)
+    });
+    let mult = |k: &ExprKind| matches!(k, ExprKind::Op { code: OpCode::IntMult, .. });
+    assert!(!holds(&guarded.high, guarded.root, &mult), "the root under `&&` is not simplified");
+    assert!(loads(&guarded) && divides(&guarded));
+    assert_eq!(repairs(&guarded), 0);
+}
+
+/// A load the term really drops (a rule that drops an operand whatever it
+/// reads) drops its address's division too: it goes before the statement,
+/// and under `&&` the root stays as it was.
+#[test]
+fn a_dropped_load_loses_the_division_of_its_address() {
+    let wrong = vect_decomp::simplify_wrong_add0_to_zero;
+    let plain = simplified_by(wrong, |h, t0, t1, _| {
+        let l = indexed(h, t0, t1);
+        let zero = konst(h, 0, 4);
+        op(h, OpCode::IntAdd, &[l, zero], 4)
+    });
+    assert!(!loads(&plain), "the rule did not drop the load");
+    assert_eq!(repairs(&plain), 1, "the division of a dropped load is no longer evaluated");
+    let guarded = simplified_by(wrong, |h, t0, t1, _| {
+        let l = indexed(h, t0, t1);
+        let zero = konst(h, 0, 4);
+        let read = op(h, OpCode::IntAdd, &[l, zero], 4);
+        op(h, OpCode::BoolAnd, &[t0, read], 1)
+    });
+    assert!(loads(&guarded), "a conditional division was dropped");
+    assert_eq!(repairs(&guarded), 0);
+}
+
+/// `0 * (sext(t0) / c)` (signed, eight bytes): over the sign-extended
+/// dividend a constant 7 cannot trap, so the dropped division is gone; `-1`
+/// traps on `INT_MIN / -1`, so it is evaluated again before the statement.
+#[test]
+fn a_dropped_signed_division_by_minus_one_is_evaluated_again() {
+    for (divisor, trap) in [(7u64, false), (u64::MAX, true)] {
+        let s = simplified(|h, t0, _, _| {
+            let wide = op(h, OpCode::IntSExt, &[t0], 8);
+            let c = konst(h, divisor, 8);
+            let q = op(h, OpCode::IntSDiv, &[wide, c], 8);
+            let zero = konst(h, 0, 8);
+            op(h, OpCode::IntMult, &[zero, q], 8)
+        });
+        assert!(matches!(s.high.expr(s.root), ExprKind::Const { value: 0, .. }));
+        assert_eq!(repairs(&s), usize::from(trap), "divisor {divisor:#x}");
+    }
 }

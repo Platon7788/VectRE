@@ -486,3 +486,88 @@ fn a_constant_divisor_is_safe_only_over_a_zero_upper_word() {
         assert_eq!(kept, !zero, "zero {zero}: {diags:?}\n{text}");
     }
 }
+
+/// C of [`block_high`]'s block for a `bits`-bit target.
+fn c_of_block_bits(
+    bits: u32,
+    widths: &[u16],
+    make: impl FnOnce(&mut HighFunc, &[VarId], &[ExprId], VarId) -> Vec<Stmt>,
+) -> (String, Vec<String>) {
+    let (high, st) = block_high(widths, false, make);
+    let mut sig = Signature::bottom(&Abi::for_bits(bits));
+    sig.ret = Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Confirmed });
+    let c = emit_c(&high, &st, &sig, 0x401000, bits, None);
+    (c.text, c.diagnostics.iter().map(|d| d.message.clone()).collect())
+}
+
+/// The lifter's double-width division by a constant over an extended
+/// dividend, read through its low part (`SubPiece(q, 0)`): x86 `xor edx,
+/// edx; div` by 3, x64 `cqo; idiv` by 7. Printing narrows it to the
+/// single-width C operation, which cannot trap; the low part becomes a
+/// copy of it, still known narrow — dead, quotient and remainder go.
+#[test]
+fn a_dead_narrowed_division_by_a_constant_goes() {
+    for (bits, code) in
+        [(32, OpCode::IntDiv), (32, OpCode::IntRem), (64, OpCode::IntSDiv), (64, OpCode::IntSRem)]
+    {
+        let w: u16 = if bits == 32 { 4 } else { 8 };
+        let (text, diags) = c_of_block_bits(bits, &[w, w], |h, v, t, slot| {
+            let addr = konst(h, 0x500000, 4);
+            let x = h.intern(ExprKind::Load { addr, size: w, class: AliasClass::Unknown });
+            let (hi, divisor) = if bits == 32 {
+                let three = konst(h, 3, 4);
+                (konst(h, 0, 4), op(h, OpCode::IntZExt, &[three], 8))
+            } else {
+                let shift = konst(h, 63, 4);
+                let seven = konst(h, 7, 8);
+                (op(h, OpCode::IntSRight, &[t[0], shift], 8), op(h, OpCode::IntSExt, &[seven], 16))
+            };
+            let dividend = op(h, OpCode::Piece, &[hi, t[0]], w * 2);
+            let q = op(h, code, &[dividend, divisor], w * 2);
+            let zero = konst(h, 0, 1);
+            let low = op(h, OpCode::SubPiece, &[q, zero], w);
+            let one = konst(h, 1, 8);
+            vec![assign(v[0], x, 0), assign(v[1], low, 1), assign(slot, one, 2)]
+        });
+        assert!(diags.is_empty(), "{bits} {code:?}: {diags:?}\n{text}");
+        assert_eq!(
+            divisions(&text),
+            0,
+            "{bits} {code:?}: a dead division that cannot trap\n{text}"
+        );
+    }
+}
+
+/// A division that may trap evaluated only by an assignment of the stack
+/// pointer (which is not printed) still reaches the C, before it; one
+/// under `&&` there cannot move, and printing refuses.
+#[test]
+fn a_division_in_a_stack_pointer_assignment_still_traps() {
+    for guarded in [false, true] {
+        let (text, diags) = c_of_block(&[4, 4], false, |h, v, t, slot| {
+            let (x, y) = (load(h, 0x500000), load(h, 0x500004));
+            let at = Abi::for_bits(32).sp.offset;
+            let stack = h.intern_var(
+                "esp".into(),
+                TypeHint::Unknown { size: 4 },
+                VarOrigin::LiveOut { slot: at },
+            );
+            let q = op(h, OpCode::IntDiv, &[t[0], t[1]], 4);
+            let src = if guarded {
+                let zero = konst(h, 0, 4);
+                let nonzero = op(h, OpCode::IntNotEqual, &[q, zero], 1);
+                let both = op(h, OpCode::BoolAnd, &[t[1], nonzero], 1);
+                op(h, OpCode::IntZExt, &[both], 4)
+            } else {
+                q
+            };
+            vec![assign(v[0], x, 0), assign(v[1], y, 1), assign(stack, src, 2), assign(slot, x, 3)]
+        });
+        if guarded {
+            assert!(diags.iter().any(|d| d.contains("stack-pointer")), "{diags:?}\n{text}");
+        } else {
+            assert!(diags.is_empty(), "{diags:?}\n{text}");
+            assert_eq!(divisions(&text), 1, "the trap is lost:\n{text}");
+        }
+    }
+}

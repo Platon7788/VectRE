@@ -58,11 +58,11 @@ fn visit(high: &mut HighFunc, id: ExprId, state: &mut [u8], depth: u16, budget: 
     }
     // GPR hints still describe eight-byte lifter slots here. Preserve the
     // slice's explicit width until the later physical-register normalization.
-    let replacement = if expr_size(high, low) == size {
-        high.expr(low).clone()
+    if expr_size(high, low) == size {
+        high.copy_expr(id, low);
     } else {
-        ExprKind::Op { code: OpCode::Copy, args: [low].into_iter().collect(), size }
-    };
-    high.exprs[id.index()] = replacement;
+        high.exprs[id.index()] =
+            ExprKind::Op { code: OpCode::Copy, args: [low].into_iter().collect(), size };
+    }
     true
 }

@@ -47,12 +47,13 @@ pub(super) fn rewrite(high: &mut HighFunc, plan: &Plan) {
         } else {
             v
         };
-        high.exprs[i] = if off == 0 && size == HALF {
-            high.exprs[half.index()].clone()
+        if off == 0 && size == HALF {
+            high.copy_expr(e, half);
         } else {
             let k = high.intern(ExprKind::Const { value: off, size: 4 });
-            ExprKind::Op { code: OpCode::SubPiece, args: smallvec::smallvec![half, k], size }
-        };
+            high.exprs[i] =
+                ExprKind::Op { code: OpCode::SubPiece, args: smallvec::smallvec![half, k], size };
+        }
     }
     // Only now the members are eight bytes: `half_slice` above matched
     // them at sixteen.

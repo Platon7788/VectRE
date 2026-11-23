@@ -449,8 +449,7 @@ fn only_a_division_that_may_trap_outlives_its_readers() {
             vec![load(h, 0x500000), division, one]
         });
         let printed = text.contains(" / ") || text.contains(" % ");
-        let refused = diags.iter().any(|d| d.contains(REFUSAL));
-        assert!(refused || diags.is_empty(), "{diags:?}\n{text}");
-        assert_eq!(printed || refused, kept, "{code:?} {divisor:#x} {extended}\n{text}");
+        assert!(diags.is_empty(), "{diags:?}\n{text}");
+        assert_eq!(printed, kept, "{code:?} {divisor:#x} {extended}\n{text}");
     }
 }

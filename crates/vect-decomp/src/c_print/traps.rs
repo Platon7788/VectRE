@@ -151,3 +151,65 @@ pub(super) fn droppable(
     }
     traps.iter().all(|&t| raised.iter().any(|&r| same_trap(high, t, r)))
 }
+
+/// An assignment of the stack or frame pointer is not printed
+/// (`emit_assign`, [`Earlier`]): a division that may trap evaluated only
+/// there would vanish from the C. Each one it evaluates unconditionally
+/// goes before it as `vN_div = d` — at the same point, so over the same
+/// values — and out of SSA drops that again when an equal division stays
+/// evaluated (its `dce`). One under `&&`/`||` stays where it is, and
+/// printing refuses ([`stack_assign_hides_trap`]). Runs before out of SSA.
+pub(super) fn pin_stack_divisions(high: &mut HighFunc, abi: &Abi) {
+    for bi in 0..high.blocks.len() {
+        let pinned: Vec<(usize, Vec<ExprId>)> = high.blocks[bi]
+            .stmts
+            .iter()
+            .enumerate()
+            .filter_map(|(si, s)| {
+                let Stmt::Assign { dst, src, .. } = s else { return None };
+                if !frame_slots::is_sp_fp_id(high, *dst, abi) {
+                    return None;
+                }
+                let mut found = Vec::new();
+                divisions(high, *src, false, &mut found)?;
+                (!found.is_empty()).then_some((si, found))
+            })
+            .collect();
+        if pinned.is_empty() {
+            continue;
+        }
+        let stmts = std::mem::take(&mut high.blocks[bi].stmts);
+        let mut out = Vec::with_capacity(stmts.len() + pinned.len());
+        for (si, s) in stmts.into_iter().enumerate() {
+            if let (Some((_, found)), Stmt::Assign { addr, .. }) =
+                (pinned.iter().find(|p| p.0 == si), &s)
+            {
+                for &d in found {
+                    let ExprKind::Op { size, .. } = *high.expr(d) else { continue };
+                    let id = high.vars.len();
+                    let dst = high.intern_var(
+                        format!("v{id}_div"),
+                        TypeHint::Unknown { size },
+                        VarOrigin::Scratch,
+                    );
+                    out.push(Stmt::Assign { dst, src: d, addr: *addr });
+                }
+            }
+            out.push(s);
+        }
+        high.blocks[bi].stmts = out;
+    }
+}
+
+/// `src`, assigned to the stack or frame pointer (not printed), evaluates a
+/// division that may trap only under `&&`/`||` — [`pin_stack_divisions`]
+/// cannot move it out — or is too large to tell.
+pub(super) fn stack_assign_hides_trap(high: &HighFunc, src: ExprId) -> bool {
+    let (mut all, mut unconditional) = (Vec::new(), Vec::new());
+    if divisions(high, src, true, &mut all).is_none()
+        || divisions(high, src, false, &mut unconditional).is_none()
+    {
+        return true;
+    }
+    all.iter().any(|d| !unconditional.contains(d))
+}

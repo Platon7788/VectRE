@@ -361,6 +361,28 @@ impl HighFunc {
         code.division_may_trap(divisor, extended)
     }
 
+    /// Деление `e` — суженное печатью ([`Self::narrow_divisions`]):
+    /// вставка с сохранением порядка.
+    pub fn mark_narrow_division(&mut self, e: ExprId) {
+        if let Err(at) = self.narrow_divisions.binary_search_by_key(&e.0, |d| d.0) {
+            self.narrow_divisions.insert(at, e);
+        }
+    }
+
+    /// Узел `dst` становится копией узла `src` — с тем, что о нём известно
+    /// вне `exprs`: копия суженного деления ([`Self::narrow_divisions`])
+    /// тоже суженная. Единственный способ скопировать узел на месте.
+    pub fn copy_expr(&mut self, dst: ExprId, src: ExprId) {
+        self.exprs[dst.index()] = self.exprs[src.index()].clone();
+        let narrow = self.narrow_divisions.binary_search_by_key(&src.0, |d| d.0).is_ok();
+        if narrow {
+            self.mark_narrow_division(dst);
+        } else if let Ok(at) = self.narrow_divisions.binary_search_by_key(&dst.0, |d| d.0) {
+            // `dst` was a narrowed division; it now holds another node.
+            self.narrow_divisions.remove(at);
+        }
+    }
+
     /// Выражение `e` — операция, которая может отказать как деление
     /// ([`Self::may_trap`]); деление, суженное печатью
     /// ([`Self::narrow_divisions`]), — однословная операция C, и его
