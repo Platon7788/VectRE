@@ -220,6 +220,7 @@ fn declared(
         noreturn: false,
         out_params: writes.to_vec(),
         ret_byte_fit: false,
+        ret_pending: false,
         confidence: Confidence::Confirmed,
     }
 }

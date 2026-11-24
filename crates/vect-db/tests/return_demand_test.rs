@@ -499,7 +499,10 @@ fn a_recursive_function_forwarding_its_own_byte_fits_a_byte() {
     let pe = image(&[0, 0x40], &[tests_al, find_bool], &[]);
     let (db, img) = vect_db::open(&pe).unwrap();
     let s = &signature(&db, img, Function::new(&db, ENTRY + 0x40)).value;
-    assert_eq!(s.ret.map(|r| r.kind), Some(ValueKind::Int), "{s:?}");
+    // Its four bytes, as on x86: the self call at the bottom is no evidence
+    // of a full register (was `Int:8 Confirmed`).
+    let r = s.ret.map(|r| (r.kind, r.size, r.confidence));
+    assert_eq!(r, Some((ValueKind::Int, 4, Confidence::Confirmed)), "{s:?}");
     assert!(s.ret_byte_fit, "{s:?}");
     // A full `int` at the base case (`mov eax, [rcx+8]` in place of the
     // `bool`): no byte.
@@ -521,6 +524,68 @@ fn a_recursive_function_forwarding_its_own_byte_fits_a_byte() {
     let (db, img) = vect_db::open(&pe).unwrap();
     let s = &signature(&db, img, Function::new(&db, ENTRY + 0x40)).value;
     assert!(!s.ret_byte_fit, "{s:?}");
+}
+
+/// `f1(node *n) { return n ? g(n->next) : <base>; }` with `g` at `target`:
+/// the base MSVC's `bool` (`a != b`) or, `wide`, a full `int` (`mov eax,
+/// [rdx+8]`).
+fn find_into(a: &mut CodeAssembler, target: u64, wide: bool) -> Result<(), IcedError> {
+    let mut base = a.create_label();
+    a.sub(rsp, 0x28)?;
+    a.test(rcx, rcx)?;
+    a.je(base)?;
+    a.mov(rcx, qword_ptr(rcx))?;
+    a.call(target)?;
+    a.add(rsp, 0x28)?;
+    a.ret()?;
+    a.set_label(&mut base)?;
+    if wide {
+        a.mov(eax, dword_ptr(rdx + 8))?;
+    } else {
+        a.xor(eax, eax)?;
+        a.cmp(edx, r8d)?;
+        a.setne(al)?;
+    }
+    a.add(rsp, 0x28)?;
+    a.ret()
+}
+
+#[test]
+fn mutual_recursion_through_a_forwarder_does_not_depend_on_the_query_order() {
+    // `f1` calls `f2`, `f2` is `return f1(n);` — one component, `f0` testing
+    // `f1`'s `al`. Whichever is asked first is Salsa's cycle head: asked
+    // first, `f1` saw `f2` computed against its bottom alone and read that
+    // as `f2`'s own "no byte" — `ret_byte_fit` (and so `Sig`, `Local`,
+    // `Decompile` and the persisted products) depended on the GUI's, MCP's
+    // or prewarm's query order. Fresh databases, each order once.
+    let forwards: Body = |a, f| {
+        a.sub(rsp, 0x28)?;
+        a.call(f.at(1))?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    };
+    let (f1, f2) = (ENTRY + 0x40, ENTRY + 0x80);
+    let by_order = |pe: &[u8], first: u64| {
+        let (db, img) = vect_db::open(pe).unwrap();
+        let second = if first == f1 { f2 } else { f1 };
+        let a = signature(&db, img, Function::new(&db, first)).value.clone();
+        let b = signature(&db, img, Function::new(&db, second)).value.clone();
+        if first == f1 { (a, b) } else { (b, a) }
+    };
+    let bodies: [(Body, bool); 2] =
+        [(|a, f| find_into(a, f.at(2), false), true), (|a, f| find_into(a, f.at(2), true), false)];
+    for (find, byte) in bodies {
+        let pe = image(&[0, 0x40, 0x80], &[tests_al, find, forwards], &[]);
+        let (f_first, g_first) = (by_order(&pe, f1), by_order(&pe, f2));
+        assert_eq!(f_first, g_first, "byte {byte}");
+        let (s1, s2) = f_first;
+        assert_eq!((s1.ret_byte_fit, s2.ret_byte_fit), (byte, byte), "{s1:?} {s2:?}");
+        assert!(!s1.ret_pending && !s2.ret_pending, "{s1:?} {s2:?}");
+        // The base's four bytes, on x64 too: the call at the bottom is no
+        // evidence of a register's width.
+        let r = s1.ret.expect("int");
+        assert_eq!((r.kind, r.size), (ValueKind::Int, 4), "byte {byte}");
+    }
 }
 
 // ── Synthetic x86 images: `edx:eax` and callers ignoring `edx` ───────────

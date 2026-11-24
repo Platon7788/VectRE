@@ -50,7 +50,7 @@ pub(super) fn infer_return(
     callers: &[CallerSite],
     callees: &[(u64, &Signature)],
     hints: &ReturnHints,
-) -> (Option<Return>, bool) {
+) -> (Option<Return>, bool, bool) {
     let points = exits.points.as_slice();
     // `edx` после вызова — это порча волатильного регистра, а не старшая
     // половина возврата, если только вызываемая сама не возвращает больше
@@ -116,23 +116,35 @@ pub(super) fn infer_return(
     // `void`, a recursive `int find(..)` nobody is known to read converged
     // to `void` — its own call, the bottom at first, erased the integer, and
     // the next iteration saw its own `void`.
+    // A call or tail into this function's own component still at the
+    // fixpoint's bottom ([`ReturnHints::recursive`]): the cycle head's
+    // `Signature::bottom`, or a member whose every integer leaf is such a
+    // call ([`Signature::ret_pending`]) — the bottom handed on. No evidence
+    // of any kind ([`IntLeaves::bottom`]): counted against a byte, a
+    // recursive function forwarding its own result never settled on one;
+    // counted as a full register, it settled on that width. Read alike
+    // whether the member was computed against the head's bottom or the head
+    // itself is at it, the fixed point is the same whichever member Salsa
+    // makes the cycle head.
+    let recursive = |at: u64| hints.recursive.binary_search(&at).is_ok();
+    let bottom = |at: u64| {
+        recursive(at)
+            && callees.iter().any(|&(a, sig)| {
+                a == at && (sig.confidence == Confidence::Unknown || sig.ret_pending)
+            })
+    };
     // With it, whether the callee's own evidence fits a byte
     // ([`Signature::ret_byte_fit`]).
     let callee_ret = |at: u64| {
+        if bottom(at) {
+            return None;
+        }
         callees
             .iter()
             .find(|&&(a, sig)| a == at && sig.confidence != Confidence::Unknown)
             .map(|&(_, sig)| (sig.ret, sig.ret_byte_fit))
     };
     let call_at = if hints.kept.is_empty() { Default::default() } else { call_ops(ssa) };
-    // A call or tail into this function's own component still at the
-    // fixpoint's bottom ([`ReturnHints::recursive`]): no evidence about a
-    // byte either way ([`IntLeaves::fits`]) — counted against one, a
-    // recursive function forwarding its own result never settled on a byte.
-    let bottom = |at: u64| {
-        hints.recursive.binary_search(&at).is_ok()
-            && callees.iter().any(|&(a, sig)| a == at && sig.confidence == Confidence::Unknown)
-    };
     // x86: the values an own `edx` at an exit is computed from, where that
     // `edx` nothing reads ([`hi_feeds`]): a `mul` whose high half feeds it
     // (`mul ecx; add edx, esi; ret` of an inline 64-bit product) returns
@@ -199,7 +211,14 @@ pub(super) fn infer_return(
                         out.evidence = true;
                         out.all_int &= !is_read(x);
                         let w = r.size.min(abi.ptr);
-                        if r.confidence != Confidence::Confirmed && w < abi.ptr {
+                        // Into the own component, a guessed width stays one
+                        // at any width: the component's width is the one the
+                        // fixpoint computes, and a guess handed round the
+                        // cycle confirms nothing (an indirect base case's
+                        // full register came back `Confirmed`).
+                        let guessed =
+                            r.confidence != Confidence::Confirmed && (w < abi.ptr || recursive(at));
+                        if guessed {
                             widen(&mut out.guess, w);
                         } else {
                             widen(&mut out.width, w);
@@ -218,7 +237,7 @@ pub(super) fn infer_return(
                         Some(&(bi, oi)) => {
                             stack.extend(reaching(ssa, calls, entries, bi, oi, abi.ret_int));
                         }
-                        None => out.fits &= bottom(at),
+                        None => out.fits = false,
                     },
                     // A callee proven neither to keep `eax` nor to clobber
                     // it: the value at the exit may be the one before the
@@ -228,29 +247,42 @@ pub(super) fn infer_return(
                     // width nobody knows — but only a guess
                     // ([`IntLeaves::guess`]): a reading caller confirms the
                     // kind, not a width this leaf alone decides.
+                    // Into the own component at the bottom too: the value before
+                    // the call is none of the fixpoint's, and no byte.
                     _ if hints.unproven.binary_search(&at).is_ok() => {
                         out.counts = true;
                         out.all_int = false;
-                        out.fits &= bottom(at);
+                        out.fits = false;
                         widen(&mut out.guess, abi.ptr);
                     }
                     _ if grounded(at) => {
                         void_leaf = true;
                         out.all_int = false;
                         out.skipped = true;
-                        out.fits &= bottom(at);
+                        out.fits = false;
                     }
                     Some(_) => {
                         out.all_int = false;
                         out.skipped = true;
-                        out.fits &= bottom(at);
+                        out.fits = false;
                     }
-                    // Not known: no evidence against a byte, none for one.
+                    // Into the own component at the bottom: the value being
+                    // computed — no width, no byte either way.
+                    None if bottom(at) => {
+                        out.counts = true;
+                        out.all_int = false;
+                        out.bottom = true;
+                    }
+                    // Not known (an indirect call, an excluded or refused
+                    // callee): no evidence of a byte, and a full register of
+                    // a width nobody knows — a guess, as a call not proven to
+                    // keep `eax`: a reading caller confirms the kind, not this
+                    // width.
                     None => {
                         out.counts = true;
                         out.all_int = false;
-                        out.fits &= bottom(at);
-                        widen(&mut out.width, abi.ptr);
+                        out.fits = false;
+                        widen(&mut out.guess, abi.ptr);
                     }
                 },
                 Origin::Entry => {
@@ -350,6 +382,9 @@ pub(super) fn infer_return(
     // was seen at all.
     let mut int_unfit = false;
     let (mut int_fits, mut int_fit_seen) = (true, false);
+    // Some leaf is a call or tail into the own component at the fixpoint's
+    // bottom ([`IntLeaves::bottom`]).
+    let mut int_bottom = false;
     let mut float: Option<u16> = None;
     let mut never = 0usize;
     // Every leaf at the exits is an integer (`own_int`: a strong own one or
@@ -366,6 +401,7 @@ pub(super) fn infer_return(
         int_everywhere &= !exits.balanced_tails.iter().any(|&at| {
             callees.iter().any(|&(a, sig)| {
                 a == at
+                    && !bottom(at)
                     && sig.confidence != Confidence::Unknown
                     && !sig.noreturn
                     && sig.ret.is_none()
@@ -399,7 +435,14 @@ pub(super) fn infer_return(
         // Хвостовой переход в функцию с известной сигнатурой: результат
         // выхода — её результат (`return g(..)`), а не то, что лежит в
         // `eax` у перехода (остаток прежнего вызова, который `g` затрёт).
-        match tail_callee_ret(ssa, callees, &exits.balanced_tails, block, index) {
+        let op = &ssa.blocks[block].ops[index];
+        let tail = op.code != OpCode::Return;
+        let tail_bottom = tail && bottom(op.addr);
+        let mirrored = tail_callee_ret(ssa, callees, &exits.balanced_tails, block, index);
+        // A pending member's result is no target's result yet: as its
+        // bottom, a tail into it mirrors nothing (below).
+        let mirrored = mirrored.filter(|m| !tail_bottom || matches!(m, TailRet::Never));
+        match mirrored {
             Some(TailRet::Never) => {
                 never += 1;
                 continue;
@@ -407,7 +450,9 @@ pub(super) fn infer_return(
             Some(TailRet::Returns(r, fit)) => {
                 match r {
                     Some(r) if r.kind == ValueKind::Int => {
-                        if r.confidence != Confidence::Confirmed && r.size < abi.ptr {
+                        let guessed = r.confidence != Confidence::Confirmed
+                            && (r.size < abi.ptr || recursive(op.addr));
+                        if guessed {
                             widen(&mut int_guess, r.size);
                         } else {
                             widen(&mut int, r.size);
@@ -437,30 +482,34 @@ pub(super) fn infer_return(
             }
             None => {}
         }
-        let op = &ssa.blocks[block].ops[index];
-        let tail = op.code != OpCode::Return;
         // A tail whose target is not known: `eax` at the jump is what the
         // target will overwrite, no evidence of a byte — a recursive `return
         // f(..)` by a tail would otherwise settle on its own leftover. Into
-        // the own component at the fixpoint's bottom, no evidence against
-        // one either: the leftover decides nothing about a byte.
-        let tail_bottom = tail && bottom(op.addr);
+        // the own component at the fixpoint's bottom, no evidence at all:
+        // the leftover decides neither a byte nor a width — the exit's value
+        // is the one the fixpoint is computing ([`IntLeaves::bottom`]).
         int_fits &= !tail || tail_bottom;
+        if tail_bottom {
+            int_bottom = true;
+            int_everywhere = false;
+        }
         // Целое: версия `rax`/`eax`, доходящая до выхода.
         for v in reaching(ssa, calls, entries, block, index, abi.ret_int) {
+            if tail_bottom {
+                break;
+            }
             if is_entry_of(ssa, v, abi.ret_int) {
                 int_skipped = true;
-                int_fits &= tail_bottom;
+                int_fits = false;
                 continue;
             }
             let leaves = own_int(v);
             int_everywhere &= leaves.all_int;
             int_skipped |= leaves.skipped;
-            if !tail_bottom {
-                int_unfit |= leaves.unfit;
-                int_fits &= leaves.fits;
-                int_fit_seen |= leaves.evidence;
-            }
+            int_unfit |= leaves.unfit;
+            int_fits &= leaves.fits;
+            int_fit_seen |= leaves.evidence;
+            int_bottom |= leaves.bottom;
             if let Some(w) = leaves.guess {
                 widen(&mut int_guess, w);
             }
@@ -520,6 +569,17 @@ pub(super) fn infer_return(
         }
         float_bare |= !tail && !float_here;
     }
+    // Every integer leaf a call or tail into the own component at the
+    // fixpoint's bottom, nothing else seen ([`Signature::ret_pending`]): the
+    // own component's callers read this result as the bottom itself.
+    let pending = int_bottom
+        && int_fits
+        && !int_fit_seen
+        && !int_unfit
+        && !int_skipped
+        && int.is_none()
+        && int_zero.is_none()
+        && int_guess.is_none();
     // The widths of leaves known for sure, zeros aside: a guessed width
     // decides only where it exceeds them.
     let sure = int;
@@ -532,6 +592,12 @@ pub(super) fn infer_return(
             None if int_skipped => abi.ptr,
             None => z,
         });
+    }
+    // Only the bottom behind the integer: a register of a width the fixpoint
+    // has not found — a guess, never a confirmed width.
+    if int.is_none() && int_bottom {
+        widen(&mut int_guess, abi.ptr);
+        int = int_guess;
     }
     // x64: a computed `xmm0` value the function also reads is a result where
     // every exit has own `xmm0` evidence; where some exit has none (it leaves
@@ -548,7 +614,7 @@ pub(super) fn infer_return(
     // caller "reading" it reads dead code — `luaL_error` → `lua_error` came
     // out `Int:8 Confirmed` through `return luaL_error(..)` in readers).
     if !points.is_empty() && never == points.len() {
-        return (None, false);
+        return (None, false, false);
     }
 
     // `edx:eax`: старшая половина написана у каждого выхода — восемь байт.
@@ -583,7 +649,7 @@ pub(super) fn infer_return(
     // of an integer no wider than a register: an `edx:eax` result carries a
     // high word of its own.
     let fits = byte_fit && ret.is_some_and(|r| r.kind == ValueKind::Int && r.size <= abi.ptr);
-    (ret, fits)
+    (ret, fits, pending)
 }
 
 /// Входное ли это значение того же слота — то есть «регистр не тронут».

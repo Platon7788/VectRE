@@ -341,9 +341,10 @@ fn a_byte_the_callers_read_confirms_no_guess() {
     fitting.ret_byte_fit = true;
     let r = ret_with(64, &ssa, &[(at, &fitting)], callers, &complete());
     assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Confirmed)));
-    // A callee not known: no evidence of a byte either — the register.
+    // A callee not known: no evidence of a byte either — the register, of
+    // a width nobody knows: a guess, as a call not proven to keep `rax`.
     let r = ret_with(64, &ssa, &[], callers, &complete());
-    assert_eq!(shape(r), Some((ValueKind::Int, 8, Confidence::Confirmed)));
+    assert_eq!(shape(r), Some((ValueKind::Int, 8, Confidence::Hypothesis)));
     // A callee confirmed `Int:4` is.
     let sure = sig(64, int(4, Confidence::Confirmed), Confidence::Confirmed);
     let r = ret_with(64, &ssa, &[(at, &sure)], callers, &complete());

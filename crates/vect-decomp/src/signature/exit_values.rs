@@ -61,7 +61,7 @@ pub(super) struct IntLeaves {
     /// value nobody knows is no byte to them (`int g(S *s) { return
     /// s->vt->get(s); }` made `return g(s);` a byte by its readers of `al`).
     /// A call into the function's own component still at the fixpoint's
-    /// bottom ([`ReturnHints::recursive`]) neither keeps nor clears it: the
+    /// bottom ([`IntLeaves::bottom`]) neither keeps nor clears it: the
     /// fixpoint starts from the other leaves and keeps a byte only while the
     /// recursive result, once known, fits one too. Meaningful with
     /// [`IntLeaves::evidence`] only.
@@ -70,6 +70,12 @@ pub(super) struct IntLeaves {
     /// callee's result (a leaf clearing [`IntLeaves::fits`] decides it
     /// anyway). A recursive call at the bottom alone is none.
     pub(super) evidence: bool,
+    /// Some leaf is a call into the function's own component still at the
+    /// fixpoint's bottom ([`ReturnHints::recursive`]: the cycle head's
+    /// `Signature::bottom` or a member's [`Signature::ret_pending`]): no
+    /// evidence of any kind — no width, no byte — the value the fixpoint is
+    /// computing.
+    pub(super) bottom: bool,
 }
 
 /// `m` widened to at least `w`.

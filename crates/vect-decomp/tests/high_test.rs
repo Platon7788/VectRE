@@ -182,6 +182,7 @@ fn rcx_as_a_confirmed_param_is_a0_not_scratch() {
         noreturn: false,
         out_params: Vec::new(),
         ret_byte_fit: false,
+        ret_pending: false,
         confidence: Confidence::Confirmed,
     };
     let p = build_high(&ssa, &Frame::empty(), &abi, &sig, &[], budget());
@@ -245,6 +246,7 @@ fn a_direct_call_to_two_places_rcx_and_rdx_args() {
         noreturn: false,
         out_params: Vec::new(),
         ret_byte_fit: false,
+        ret_pending: false,
         confidence: Confidence::Confirmed,
     };
     let p = build_high(

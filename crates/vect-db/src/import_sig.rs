@@ -123,6 +123,7 @@ pub fn import_signature(name: &str, bits: u32) -> Option<Signature> {
         noreturn: false,
         out_params: Vec::new(),
         ret_byte_fit: false,
+        ret_pending: false,
         confidence: Confidence::Confirmed,
     })
 }

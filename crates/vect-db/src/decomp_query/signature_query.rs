@@ -294,6 +294,7 @@ pub(crate) fn signature_compute<'db>(
         p.value.noreturn = true;
         p.value.ret = None;
         p.value.ret_byte_fit = false;
+        p.value.ret_pending = false;
     }
     let mut budget = |message: String| {
         p.done = false;

@@ -303,6 +303,16 @@ pub struct Signature {
     /// forwarding caller kept `g` from narrowing, not a wider value.
     #[serde(default)]
     pub ret_byte_fit: bool,
+    /// Every integer leaf at the exits is a call or tail into the function's
+    /// own call-graph component still at the fixpoint's bottom (`return
+    /// f(..);` of a pure forwarder `g` while `f` is the cycle head): its
+    /// `ret` and `ret_byte_fit` rest on no evidence yet. A caller of the same
+    /// component reads it as the bottom itself (`ReturnHints::recursive`),
+    /// so the fixed point does not depend on which member Salsa makes the
+    /// cycle head; for anyone else it is a `ret` like another (never more
+    /// than a `Hypothesis` width, `ret_byte_fit` unset).
+    #[serde(default)]
+    pub ret_pending: bool,
     /// Минимум по соглашению, параметрам и возврату; `Unknown` у
     /// [`Signature::bottom`].
     pub confidence: Confidence,
@@ -328,6 +338,7 @@ impl Signature {
             noreturn: false,
             out_params: Vec::new(),
             ret_byte_fit: false,
+            ret_pending: false,
             confidence: Confidence::Unknown,
         }
     }

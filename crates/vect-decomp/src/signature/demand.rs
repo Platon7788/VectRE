@@ -69,11 +69,13 @@ pub struct ReturnHints {
     /// the fixed point (a self call included), whose callee's signature is
     /// the iteration's own: at a cycle head's first iteration it is
     /// `Signature::bottom`, the start of the iteration and no knowledge of
-    /// the callee. Such a leaf still at the bottom (`Confidence::Unknown`)
-    /// neither proves nor disproves a byte return
+    /// the callee. Such a leaf still at the bottom (`Confidence::Unknown`,
+    /// or a member computed against the bottom alone:
+    /// [`Signature::ret_pending`](super::Signature::ret_pending)) is no
+    /// evidence of a width and neither proves nor disproves a byte return
     /// ([`Signature::ret_byte_fit`](super::Signature::ret_byte_fit)), so a
-    /// recursive function handing on its own result can settle on a byte by
-    /// its other leaves — and on none where they are no byte. A callee of the
+    /// recursive function handing on its own result settles on the width and
+    /// the byte of its other leaves — whichever member is the cycle head. A callee of the
     /// component the base refused (no SSA) stays at its bottom and is not
     /// listed. By address, ascending.
     pub recursive: Vec<u64>,
