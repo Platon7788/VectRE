@@ -121,8 +121,11 @@ pub(super) fn fill(
 
     // 4. Выход: `Return`, а при их отсутствии — хвосты (выход предположен).
     let exits = exits(ssa, frame, meter)?;
-    (signature.ret, signature.ret_byte_fit, signature.ret_pending) =
-        infer_return(ssa, abi, &defs, &calls, &entries, &exits, callers, callees, hints);
+    let inferred = infer_return(ssa, abi, &defs, &calls, &entries, &exits, callers, callees, hints);
+    signature.ret = inferred.ret;
+    signature.ret_byte_fit = inferred.byte_fit;
+    signature.ret_pending = inferred.pending;
+    signature.ret_width_guessed = inferred.width_guessed;
     signature.preserved = if exits.assumed {
         Vec::new()
     } else {

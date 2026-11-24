@@ -9,8 +9,8 @@ mod common;
 use common::{ORIGIN32, budget, build};
 use iced_x86::code_asm::*;
 use vect_decomp::{
-    Abi, CallerSite, Confidence, Demand, HighHalf, Return, ReturnHints, Signature, ValueKind,
-    analyze_frame, caller_site, infer_signature_with,
+    Abi, CallerSite, Confidence, Demand, HighHalf, Partial, Return, ReturnHints, Signature,
+    ValueKind, analyze_frame, caller_site, in_fixpoint, infer_signature_with,
 };
 use vect_ir::{OpCode, SsaFunc};
 
@@ -263,42 +263,68 @@ fn a_recursive_tail_beside_another_tail_is_no_evidence_at_the_bottom() {
     // exit is a tail, and the recursive one at the bottom decides nothing
     // of a byte — the leftover `eax` at its jump is no evidence.
     for bits in [64, 32] {
-        let (g, h) = if bits == 64 { (G, G + 0x100) } else { (G32, G32 + 0x100) };
-        let f = build(bits, |a| {
-            let mut other = a.create_label();
-            if bits == 64 {
-                a.mov(rax, qword_ptr(rcx + 8))?;
-                a.test(rax, rax)?;
-                a.je(other)?;
-                a.mov(rcx, rax)?;
-            } else {
-                a.mov(eax, dword_ptr(ecx + 4))?;
-                a.test(eax, eax)?;
-                a.je(other)?;
-                a.mov(ecx, eax)?;
-            }
-            a.jmp(g)?;
-            a.set_label(&mut other)?;
-            a.jmp(h)
-        });
-        let frame = analyze_frame(&f, &Abi::for_bits(bits), budget()).value;
-        let tails = vect_decomp::tail_targets(&f, &frame);
-        let at = |target: u64| tails.iter().find(|&&(_, t)| t == target).expect("tail").0;
-        let mut byte = Signature::bottom(&Abi::for_bits(bits));
-        byte.confidence = Confidence::Confirmed;
-        byte.ret =
-            Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Confirmed });
+        let (g, h) = targets(bits);
+        let f = two_tails(bits);
+        let at = |target: u64| tail_at(bits, &f, target);
+        let mut byte = int_callee(bits, 4, Confidence::Confirmed);
         byte.ret_byte_fit = true;
         let mask = site(&reader(bits, |a| a.test(al, 4)), bits);
         let callers = std::slice::from_ref(&mask);
         let (seen, sig) = fixpoint_at(bits, &f, callers, at(g), Some((at(h), &byte)));
         assert!(seen.iter().all(|&b| b), "{bits}: {seen:?}");
         assert_eq!(shape(sig.ret), Some((ValueKind::Int, 1, Confidence::Confirmed)), "{bits}");
-        // `h` a full `int` of its own: no byte at any iteration.
+        // `h` a full `int` of its own: no byte at any iteration, and `h`'s
+        // four bytes — the leftover `rax` at the recursive jump (`mov rax,
+        // [rcx+8]`) is no width either (counted, x64 settled on a confirmed
+        // `Int:8`).
         byte.ret_byte_fit = false;
-        let (seen, _) = fixpoint_at(bits, &f, callers, at(g), Some((at(h), &byte)));
+        let (seen, sig) = fixpoint_at(bits, &f, callers, at(g), Some((at(h), &byte)));
         assert!(seen.iter().all(|&b| !b), "{bits}: {seen:?}");
+        assert_eq!(shape(sig.ret), Some((ValueKind::Int, 4, Confidence::Confirmed)), "{bits}");
     }
+}
+
+/// `g` and `h` of [`two_tails`].
+fn targets(bits: u32) -> (u64, u64) {
+    if bits == 64 { (G, G + 0x100) } else { (G32, G32 + 0x100) }
+}
+
+/// `if (s->next) return g(s->next); return h(s);` by two tails, `g` and
+/// `h` at [`targets`]: every exit a tail.
+fn two_tails(bits: u32) -> SsaFunc {
+    let (g, h) = targets(bits);
+    build(bits, |a| {
+        let mut other = a.create_label();
+        if bits == 64 {
+            a.mov(rax, qword_ptr(rcx + 8))?;
+            a.test(rax, rax)?;
+            a.je(other)?;
+            a.mov(rcx, rax)?;
+        } else {
+            a.mov(eax, dword_ptr(ecx + 4))?;
+            a.test(eax, eax)?;
+            a.je(other)?;
+            a.mov(ecx, eax)?;
+        }
+        a.jmp(g)?;
+        a.set_label(&mut other)?;
+        a.jmp(h)
+    })
+}
+
+/// The address of `f`'s tail into `target`.
+fn tail_at(bits: u32, f: &SsaFunc, target: u64) -> u64 {
+    let frame = analyze_frame(f, &Abi::for_bits(bits), budget()).value;
+    let tails = vect_decomp::tail_targets(f, &frame);
+    tails.iter().find(|&&(_, t)| t == target).expect("tail").0
+}
+
+/// A callee returning an `Int` of `size` bytes with `confidence`.
+fn int_callee(bits: u32, size: u16, confidence: Confidence) -> Signature {
+    let mut s = Signature::bottom(&Abi::for_bits(bits));
+    s.confidence = confidence;
+    s.ret = Some(Return { kind: ValueKind::Int, size, confidence });
+    s
 }
 
 // ── Mutual recursion: the same fixed point whichever member is the head ──
@@ -318,34 +344,70 @@ fn forwarder(bits: u32) -> SsaFunc {
     })
 }
 
+/// `return f(s->next);` of a pure forwarder by a tail alone (`mov rcx,
+/// [rcx+8]; jmp f`: no whole-body jump, a register written first) — its
+/// only exit a tail into the own component.
+fn tail_forwarder(bits: u32) -> SsaFunc {
+    build(bits, |a| {
+        if bits == 64 {
+            a.mov(rcx, qword_ptr(rcx + 8))?;
+            a.jmp(F)
+        } else {
+            a.mov(ecx, dword_ptr(ecx + 4))?;
+            a.jmp(F32)
+        }
+    })
+}
+
+/// One member of a two-member component for [`mutual`]: its SSA, where it
+/// calls or jumps into the other member, its callers, another callee
+/// beside, and whether its answer is incomplete (`partial`: a frame
+/// diagnostic, a call into an excluded region — `done` cleared at every
+/// iteration).
+#[derive(Clone, Copy)]
+struct Member<'a> {
+    ssa: &'a SsaFunc,
+    at: u64,
+    callers: &'a [CallerSite],
+    other: Option<(u64, &'a Signature)>,
+    partial: bool,
+}
+
+fn member<'a>(ssa: &'a SsaFunc, at: u64, callers: &'a [CallerSite]) -> Member<'a> {
+    Member { ssa, at, callers, other: None, partial: false }
+}
+
 /// The Salsa fixpoint of a two-member component `{f, g}`, `f` calling `g`
-/// at `f_at` and `g` calling `f` at `g_at`, with `head` the member queried
-/// first: it starts at `Signature::bottom`, the other member is computed
-/// against the head's value of the round, the head against it, until the
-/// head's value repeats. `(f, g)` at the fixpoint.
-fn mutual(
-    bits: u32,
-    (f, f_at, f_callers): (&SsaFunc, u64, &[CallerSite]),
-    (g, g_at, g_callers): (&SsaFunc, u64, &[CallerSite]),
-    head_f: bool,
-) -> (Signature, Signature) {
+/// at `f.at` and `g` calling `f` at `g.at`, with `head` the member queried
+/// first: it starts at `Signature::bottom` (a complete answer), the other
+/// member is computed against the head's answer of the round, the head
+/// against it, until the head's answer repeats. Each lists the other in
+/// `ReturnHints::recursive` as the base does — by `in_fixpoint` of the
+/// other's current answer, as incomplete as that member's is. `(f, g)` at
+/// the fixpoint.
+fn mutual(bits: u32, f: Member, g: Member, head_f: bool) -> (Signature, Signature) {
     let abi = Abi::for_bits(bits);
-    let f_hints = ReturnHints { recursive: vec![f_at], ..complete() };
-    let g_hints = ReturnHints { recursive: vec![g_at], ..complete() };
-    let run_f = |g_sig: &Signature| sig_with(bits, f, &[(f_at, g_sig)], f_callers, &f_hints);
-    let run_g = |f_sig: &Signature| sig_with(bits, g, &[(g_at, f_sig)], g_callers, &g_hints);
-    let mut head = Signature::bottom(&abi);
+    let run = |m: Member, callee: &Partial<Signature>| {
+        let recursive = if in_fixpoint(callee) { vec![m.at] } else { Vec::new() };
+        let hints = ReturnHints { recursive, ..complete() };
+        let callees: Vec<(u64, &Signature)> =
+            [(m.at, &callee.value)].into_iter().chain(m.other).collect();
+        let value = sig_with(bits, m.ssa, &callees, m.callers, &hints);
+        Partial { value, done: !m.partial, diagnostics: Vec::new() }
+    };
+    let mut head = Partial::complete(Signature::bottom(&abi));
     for _ in 0..8 {
         let (other, next) = if head_f {
-            let g_sig = run_g(&head);
-            let f_sig = run_f(&g_sig);
+            let g_sig = run(g, &head);
+            let f_sig = run(f, &g_sig);
             (g_sig, f_sig)
         } else {
-            let f_sig = run_f(&head);
-            let g_sig = run_g(&f_sig);
+            let f_sig = run(f, &head);
+            let g_sig = run(g, &f_sig);
             (f_sig, g_sig)
         };
         if next == head {
+            let (next, other) = (next.value, other.value);
             return if head_f { (next, other) } else { (other, next) };
         }
         head = next;
@@ -377,8 +439,16 @@ fn mutual_recursion_through_a_forwarder_does_not_depend_on_the_cycle_head() {
             (wide_base, false, int4),
             (indirect_base, false, guess),
         ];
+        // Either member's answer incomplete too (its own diagnostic, at every
+        // iteration): still a member the fixpoint computes. Listed only while
+        // `done`, it counted as recursive only at the head's bottom, and
+        // `f` saw a pending `g` as a sure `Int:8` (x64 `Int:8 Confirmed`) or
+        // as no byte — only when `f` was the head.
         for (base, byte, want) in cases {
-            for tail in [false, true] {
+            for (tail, partial) in [false, true]
+                .into_iter()
+                .flat_map(|t| [(false, false), (true, false), (false, true)].map(move |p| (t, p)))
+            {
                 let f = recursive(bits, tail, base);
                 let f_at = if tail {
                     let frame = analyze_frame(&f, &Abi::for_bits(bits), budget()).value;
@@ -391,11 +461,11 @@ fn mutual_recursion_through_a_forwarder_does_not_depend_on_the_cycle_head() {
                 // mask alone then.
                 let g_callers =
                     if tail { vec![mask.clone()] } else { vec![mask.clone(), site(&f, bits)] };
-                let fm = (&f, f_at, &f_callers[..]);
-                let gm = (&g, g_at, &g_callers[..]);
+                let fm = Member { partial: partial.0, ..member(&f, f_at, &f_callers) };
+                let gm = Member { partial: partial.1, ..member(&g, g_at, &g_callers) };
                 let (f_head, g_of_f) = mutual(bits, fm, gm, true);
                 let (f_of_g, g_head) = mutual(bits, fm, gm, false);
-                let tag = format!("{bits} tail {tail} byte {byte}");
+                let tag = format!("{bits} tail {tail} byte {byte} partial {partial:?}");
                 assert_eq!(f_head, f_of_g, "{tag}: f by the head");
                 assert_eq!(g_of_f, g_head, "{tag}: g by the head");
                 assert_eq!(f_head.ret_byte_fit, byte, "{tag}: {f_head:?}");
@@ -414,18 +484,132 @@ fn mutual_recursion_through_a_forwarder_does_not_depend_on_the_cycle_head() {
 fn two_pure_forwarders_stay_pending_and_prove_nothing() {
     // `f: return g(s);`, `g: return f(s);` — no leaf of either is evidence:
     // the same pending result whichever is the head, no byte, no confirmed
-    // width.
+    // width: a register of a width nobody found, a guess
+    // (`Signature::ret_width_guessed`) to anyone forwarding it. By calls, or
+    // by tails alone — where the leftover `edx` at the jumps is no high half
+    // either: x86 published a pending `Int:8`.
     for bits in [64, 32] {
+        let ptr = Abi::for_bits(bits).ptr;
         let mask = site(&reader(bits, |a| a.test(al, 4)), bits);
         let f = forwarder(bits);
         let at = calls(&f)[0];
-        let callers = [mask.clone(), site(&f, bits)];
-        let m = (&f, at, &callers[..]);
-        let by_f = mutual(bits, m, m, true);
-        let by_g = mutual(bits, m, m, false);
-        assert_eq!(by_f, by_g, "{bits}");
-        let (s, _) = by_f;
-        assert!(s.ret_pending && !s.ret_byte_fit, "{bits}: {s:?}");
-        assert!(s.ret.is_none_or(|r| r.confidence != Confidence::Confirmed), "{bits}: {s:?}");
+        let by_call = [mask.clone(), site(&f, bits)];
+        let t = tail_forwarder(bits);
+        let t_at = tail_at(bits, &t, if bits == 64 { F } else { F32 });
+        let by_tail = [mask.clone()];
+        for (tag, m) in [("call", member(&f, at, &by_call)), ("tail", member(&t, t_at, &by_tail))] {
+            let by_f = mutual(bits, m, m, true);
+            let by_g = mutual(bits, m, m, false);
+            assert_eq!(by_f, by_g, "{bits} {tag}");
+            let (s, _) = by_f;
+            assert!(s.ret_pending && !s.ret_byte_fit, "{bits} {tag}: {s:?}");
+            assert!(s.ret_width_guessed, "{bits} {tag}: {s:?}");
+            assert_eq!(
+                shape(s.ret),
+                Some((ValueKind::Int, ptr, Confidence::Hypothesis)),
+                "{bits} {tag}: {s:?}"
+            );
+        }
     }
+}
+
+#[test]
+fn mutual_recursion_by_tails_alone_does_not_depend_on_the_cycle_head() {
+    // `f`: `if (s->next) return g(s->next); return h(s);` by two tails, `g`:
+    // `return f(s->next);` by a tail alone, a caller testing `al` of each.
+    // Queried first, `f` is the head and `g` pending against its bottom: a
+    // tail into `g` mirrors nothing then — mirrored, `g`'s pending
+    // `Int:ptr` took `h`'s byte from `f`, only when `f` was the head.
+    for bits in [64, 32] {
+        let ptr = Abi::for_bits(bits).ptr;
+        let (g_addr, h_addr) = targets(bits);
+        let f = two_tails(bits);
+        let g = tail_forwarder(bits);
+        let f_at = tail_at(bits, &f, g_addr);
+        let g_at = tail_at(bits, &g, if bits == 64 { F } else { F32 });
+        let mask = [site(&reader(bits, |a| a.test(al, 4)), bits)];
+        let mut byte = int_callee(bits, 4, Confidence::Confirmed);
+        byte.ret_byte_fit = true;
+        // `h` an indirect call's result forwarded: a `Hypothesis` register
+        // of a guessed width.
+        let mut guess = int_callee(bits, ptr, Confidence::Hypothesis);
+        guess.ret_width_guessed = true;
+        let int1 = Some((ValueKind::Int, 1, Confidence::Confirmed));
+        let hyp = Some((ValueKind::Int, ptr, Confidence::Hypothesis));
+        for (h, fits, want) in [(&byte, true, int1), (&guess, false, hyp)] {
+            let at_h = tail_at(bits, &f, h_addr);
+            let fm = Member { other: Some((at_h, h)), ..member(&f, f_at, &mask) };
+            let gm = member(&g, g_at, &mask);
+            let (f_head, g_of_f) = mutual(bits, fm, gm, true);
+            let (f_of_g, g_head) = mutual(bits, fm, gm, false);
+            let tag = format!("{bits} fits {fits}");
+            assert_eq!(f_head, f_of_g, "{tag}: f by the head");
+            assert_eq!(g_of_f, g_head, "{tag}: g by the head");
+            assert_eq!(f_head.ret_byte_fit, fits, "{tag}: {f_head:?}");
+            assert!(!f_head.ret_pending && !g_head.ret_pending, "{tag}");
+            assert_eq!(shape(f_head.ret), want, "{tag}: {f_head:?}");
+        }
+    }
+}
+
+#[test]
+fn a_width_a_member_did_not_confirm_stays_a_guess_in_the_component() {
+    // `g: return f(s);` by a call or a tail alone, a caller comparing `eax`;
+    // `f`'s `Int:ptr` is a `Hypothesis` that only lacks a reader of its own
+    // (no guessed width). Outside the component the full register is as sure
+    // as `f`'s first reader would make it; into the own component it stays
+    // a guess — the component's width is the one the fixpoint computes.
+    for bits in [64, 32] {
+        let ptr = Abi::for_bits(bits).ptr;
+        let cmp = [site(&reader(bits, |a| a.cmp(eax, 1000)), bits)];
+        let f_sig = int_callee(bits, ptr, Confidence::Hypothesis);
+        let by_call = forwarder(bits);
+        let by_tail = tail_forwarder(bits);
+        let forms = [
+            ("call", &by_call, calls(&by_call)[0]),
+            ("tail", &by_tail, tail_at(bits, &by_tail, if bits == 64 { F } else { F32 })),
+        ];
+        for (tag, g, at) in forms {
+            let run = |recursive: Vec<u64>| {
+                let hints = ReturnHints { recursive, ..complete() };
+                shape(sig_with(bits, g, &[(at, &f_sig)], &cmp, &hints).ret)
+            };
+            let sure = Some((ValueKind::Int, ptr, Confidence::Confirmed));
+            assert_eq!(run(Vec::new()), sure, "{bits} {tag}: outside");
+            let guess = Some((ValueKind::Int, ptr, Confidence::Hypothesis));
+            assert_eq!(run(vec![at]), guess, "{bits} {tag}: in the component");
+        }
+    }
+}
+
+#[test]
+fn a_pending_member_proves_no_high_half() {
+    // x86 `f: if (n > 0) return t(n - 1); return (int64_t)n;` — `t` (an
+    // `/INCREMENTAL` stub of `f`, or `g`) pending, published as `Int:8`
+    // before the tails into the bottom proved no high half: `edx` after the
+    // call is no high half while `t` is at the bottom, so `f` is the word
+    // its other exit alone would not make wide — whichever member is the
+    // head. A known `Int:8` callee's `edx` is one.
+    let f = build(32, |a| {
+        let mut base = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jle(base)?;
+        a.dec(ecx)?;
+        a.call(G32)?;
+        a.ret()?;
+        a.set_label(&mut base)?;
+        a.mov(eax, ecx)?;
+        a.cdq()?;
+        a.ret()
+    });
+    let at = calls(&f)[0];
+    let mut pending = int_callee(32, 8, Confidence::Hypothesis);
+    pending.ret_pending = true;
+    pending.ret_width_guessed = true;
+    let hints = ReturnHints { recursive: vec![at], ..complete() };
+    let s = sig_with(32, &f, &[(at, &pending)], &[], &hints);
+    assert_eq!(s.ret.map(|r| r.size), Some(4), "{s:?}");
+    let wide = int_callee(32, 8, Confidence::Confirmed);
+    let s = sig_with(32, &f, &[(at, &wide)], &[], &complete());
+    assert_eq!(s.ret.map(|r| r.size), Some(8), "{s:?}");
 }

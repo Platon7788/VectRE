@@ -203,7 +203,7 @@ mod varargs;
 mod x87;
 
 pub use compose::{Callee, Summary, compose};
-pub use demand::{Demand, ReturnHints};
+pub use demand::{Demand, ReturnHints, in_fixpoint};
 use entry_uses::{entry_slots, entry_uses, reads_above_the_register, slot_at, slot_of};
 use exit_paths::{exits, infer_return, noreturn, preserved};
 pub use float_site::xmm_pass_candidates;
@@ -310,9 +310,21 @@ pub struct Signature {
     /// component reads it as the bottom itself (`ReturnHints::recursive`),
     /// so the fixed point does not depend on which member Salsa makes the
     /// cycle head; for anyone else it is a `ret` like another (never more
-    /// than a `Hypothesis` width, `ret_byte_fit` unset).
+    /// than a `Hypothesis` width, `ret_byte_fit` unset, and
+    /// [`ret_width_guessed`](Self::ret_width_guessed)).
     #[serde(default)]
     pub ret_pending: bool,
+    /// The integer return's width rests on a guess: the widest leaf behind
+    /// it is a width nobody proved (an indirect or unknown callee's full
+    /// register, a call not proven to keep `eax`, a callee's own guessed
+    /// width, the fixpoint's bottom) and no leaf known for sure is as wide.
+    /// Set only with an `Int` return that is not `Confirmed`. A caller
+    /// handing such a result on (`return g(s);`) has a guessed width too,
+    /// whatever its own readers: they confirm the kind, not a width only `g`
+    /// decides. A `Hypothesis` without the bit only lacks a reading caller;
+    /// its width is as sure as a confirmed one's.
+    #[serde(default)]
+    pub ret_width_guessed: bool,
     /// Минимум по соглашению, параметрам и возврату; `Unknown` у
     /// [`Signature::bottom`].
     pub confidence: Confidence,
@@ -339,6 +351,7 @@ impl Signature {
             out_params: Vec::new(),
             ret_byte_fit: false,
             ret_pending: false,
+            ret_width_guessed: false,
             confidence: Confidence::Unknown,
         }
     }

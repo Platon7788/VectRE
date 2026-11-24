@@ -412,21 +412,25 @@ fn a_value_nobody_knows_is_no_byte_to_a_forwarding_caller() {
     let cmp = site(&reader32(|a| a.cmp(eax, 1000)), 32);
     let g = sig_with(32, &indirect32(), &[], &[fwd, cmp], &complete());
     assert_eq!(shape(g.ret), Some((ValueKind::Int, 4, Confidence::Hypothesis)));
+    assert!(g.ret_width_guessed, "{g:?}");
     assert!(!g.ret_byte_fit, "an indirect callee's result is no byte");
     // Every caller of `f` reads `test al, 4`: `f` keeps `g`'s four bytes,
-    // by a call or by a tail.
+    // by a call or by a tail — a width `g` only guessed
+    // (`Signature::ret_width_guessed`), so a guess one level up too: the
+    // readers confirm the kind, not a width only `g` decides (was `Int:4
+    // Confirmed`, and `Int:8 Confirmed` on x64).
     let mask = site(&reader32(|a| a.test(al, 4)), 32);
     assert!(mask.ret_byte);
     let callers = std::slice::from_ref(&mask);
     let at = calls(&f)[0];
     let call = sig_with(32, &f, &[(at, &g)], callers, &complete());
-    assert_eq!(shape(call.ret), Some((ValueKind::Int, 4, Confidence::Confirmed)), "call");
+    assert_eq!(shape(call.ret), Some((ValueKind::Int, 4, Confidence::Hypothesis)), "call");
     assert!(!call.ret_byte_fit, "call");
     let tail = forward32(true);
     let frame = analyze_frame(&tail, &Abi::for_bits(32), budget()).value;
     let at_tail = vect_decomp::tail_targets(&tail, &frame)[0].0;
     let by_tail = sig_with(32, &tail, &[(at_tail, &g)], callers, &complete());
-    assert_eq!(shape(by_tail.ret), Some((ValueKind::Int, 4, Confidence::Confirmed)), "tail");
+    assert_eq!(shape(by_tail.ret), Some((ValueKind::Int, 4, Confidence::Hypothesis)), "tail");
     assert!(!by_tail.ret_byte_fit, "tail");
 }
 

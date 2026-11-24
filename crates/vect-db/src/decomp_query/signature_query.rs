@@ -214,8 +214,11 @@ pub(crate) fn signature_compute<'db>(
             _ => false,
         };
         let sig = if local { local_signature(db, img, g) } else { signature_memo(db, img, g) };
-        // A refused callee's bottom is no iteration's start: it stays.
-        if same && sig.done {
+        // Every member the fixpoint computes, by the call graph — not by
+        // `done`, which a member's own diagnostic clears at every iteration
+        // ([`vect_decomp::in_fixpoint`]). A refused member's bottom is no
+        // iteration's start: it stays a callee not known.
+        if same && vect_decomp::in_fixpoint(sig) {
             recursive.push(at);
         }
         callees.push((at, &sig.value));
@@ -262,7 +265,7 @@ pub(crate) fn signature_compute<'db>(
     } else {
         Default::default()
     };
-    let void_grounded = void_grounded(db, img, ssa, &abi, &keeps);
+    let (void_grounded, declared) = declared_leaves(db, img, ssa, &abi, &keeps);
     let hints = ReturnHints {
         demand: *super::demand_query::ret_demand(db, img, f),
         float_demand,
@@ -274,6 +277,7 @@ pub(crate) fn signature_compute<'db>(
             recursive.sort_unstable();
             recursive
         },
+        declared,
     };
     let p = infer_signature_with(
         ssa,
@@ -295,6 +299,7 @@ pub(crate) fn signature_compute<'db>(
         p.value.ret = None;
         p.value.ret_byte_fit = false;
         p.value.ret_pending = false;
+        p.value.ret_width_guessed = false;
     }
     let mut budget = |message: String| {
         p.done = false;
@@ -405,10 +410,12 @@ fn kept_calls(
     super::calls_keeping(db, img, caller, &asked, abi.ret_int)
 }
 
-/// Calls whose `eax`/`rax` result reaches an exit of the function and whose
-/// callee's `void` is grounded (`ReturnHints::void_grounded`): an import
-/// declared `void` (`free`, `clearerr`). Asked only of the calls at the exits
-/// ([`exit_call_leaves`]).
+/// Calls through an import slot whose `eax`/`rax` result reaches an exit of
+/// the function, by the import's declaration: those declared `void`
+/// (`free`, `clearerr`: `ReturnHints::void_grounded`) and the others' declared
+/// result (`_gmtime64`, `strlen`: `ReturnHints::declared`). Asked only of the
+/// calls at the exits ([`exit_call_leaves`]). Declarations are no signatures
+/// of the fixed point: no cycle.
 ///
 /// A found callee is never grounded here, and asking would be wasted: its
 /// result reaching this function's exit makes this function a caller that
@@ -416,26 +423,33 @@ fn kept_calls(
 /// demand (`ret_demand`) is at most this function's — `Unused` only where
 /// this function's is `Unused` too, and then nothing asks for a `void`
 /// leaf (`exit_paths::infer_return`).
-fn void_grounded(
+fn declared_leaves(
     db: &dyn Db,
     img: ImageInput,
     ssa: &SsaFunc,
     abi: &vect_decomp::Abi,
     keeps: &super::keeps::KeptCalls,
-) -> Vec<u64> {
+) -> (Vec<u64>, Vec<(u64, vect_decomp::Return)>) {
     let leaves = exit_call_leaves(ssa, abi, &keeps.kept, &keeps.unproven);
+    let (mut void, mut declared) = (Vec::new(), Vec::new());
     if leaves.is_empty() {
-        return Vec::new();
+        return (void, declared);
     }
-    let mut out: Vec<u64> = slot_calls_of(ssa)
-        .into_iter()
-        .filter(|(at, _)| leaves.binary_search(at).is_ok())
-        .filter(|&(_, slot)| import_slot_signature(db, img, slot).is_some_and(|s| s.ret.is_none()))
-        .map(|(at, _)| at)
-        .collect();
-    out.sort_unstable();
-    out.dedup();
-    out
+    for (at, slot) in slot_calls_of(ssa) {
+        if leaves.binary_search(&at).is_err() {
+            continue;
+        }
+        match import_slot_signature(db, img, slot) {
+            Some(s) if s.ret.is_none() => void.push(at),
+            Some(s) => declared.extend(s.ret.map(|r| (at, r))),
+            None => {}
+        }
+    }
+    void.sort_unstable();
+    void.dedup();
+    declared.sort_unstable_by_key(|&(at, _)| at);
+    declared.dedup_by_key(|&mut (at, _)| at);
+    (void, declared)
 }
 
 /// Точки вызова `caller` на функцию `entry` — в порядке блоков его SSA.

@@ -75,10 +75,35 @@ pub struct ReturnHints {
     /// evidence of a width and neither proves nor disproves a byte return
     /// ([`Signature::ret_byte_fit`](super::Signature::ret_byte_fit)), so a
     /// recursive function handing on its own result settles on the width and
-    /// the byte of its other leaves — whichever member is the cycle head. A callee of the
-    /// component the base refused (no SSA) stays at its bottom and is not
-    /// listed. By address, ascending.
+    /// the byte of its other leaves — whichever member is the cycle head.
+    /// Listed by the call graph, the same at every iteration
+    /// ([`in_fixpoint`]): a member whose answer is incomplete (a frame
+    /// diagnostic, a call into an excluded region, a budget) is still
+    /// computed by the fixpoint. Only a member the base knows nothing of for
+    /// good (its SSA or frame refused: [`in_fixpoint`] false) stays a callee
+    /// not known. By address, ascending.
     pub recursive: Vec<u64>,
+    /// Calls through an import slot (`call [__imp_X]`) whose import is
+    /// declared with a result (`_gmtime64`, `_time64`, `strlen`): the
+    /// declaration's `Return`, as a found callee's confirmed one. A
+    /// declaration is no signature of the fixed point. By address,
+    /// ascending. A `void` declaration is in
+    /// [`void_grounded`](Self::void_grounded).
+    pub declared: Vec<(u64, super::Return)>,
+}
+
+/// Whether a callee of the function's own call-graph component, its current
+/// answer `callee`, is computed by the fixed point
+/// ([`ReturnHints::recursive`]): every member but one the base knows nothing
+/// of for good — `Confidence::Unknown` in an incomplete answer, a refused
+/// SSA or frame, or a budget spent before the confidence was set. The cycle
+/// head's start (`Signature::bottom`, complete) is computed by it. Not by
+/// `done`: a member's own diagnostic (a frame's, an excluded region's)
+/// clears `done` at every iteration while its start does not, so the member
+/// counted as recursive only while it sat at the head's bottom, and the
+/// fixed point depended on the head again.
+pub fn in_fixpoint(callee: &crate::Partial<super::Signature>) -> bool {
+    callee.done || callee.value.confidence != super::Confidence::Unknown
 }
 
 impl Demand {

@@ -50,15 +50,38 @@ pub(super) fn infer_return(
     callers: &[CallerSite],
     callees: &[(u64, &Signature)],
     hints: &ReturnHints,
-) -> (Option<Return>, bool, bool) {
+) -> InferredReturn {
     let points = exits.points.as_slice();
+    // A call or tail into this function's own component still at the
+    // fixpoint's bottom ([`ReturnHints::recursive`]): the cycle head's
+    // `Signature::bottom`, or a member whose every integer leaf is such a
+    // call ([`Signature::ret_pending`]) — the bottom handed on. No evidence
+    // of any kind ([`IntLeaves::bottom`]): counted against a byte, a
+    // recursive function forwarding its own result never settled on one;
+    // counted as a full register, it settled on that width. Read alike
+    // whether the member was computed against the head's bottom or the head
+    // itself is at it, the fixed point is the same whichever member Salsa
+    // makes the cycle head.
+    let recursive = |at: u64| hints.recursive.binary_search(&at).is_ok();
+    let bottom = |at: u64| {
+        recursive(at)
+            && callees.iter().any(|&(a, sig)| {
+                a == at && (sig.confidence == Confidence::Unknown || sig.ret_pending)
+            })
+    };
+    // An import declared with a result ([`ReturnHints::declared`]).
+    let declared = |at: u64| {
+        hints.declared.binary_search_by_key(&at, |&(a, _)| a).ok().map(|i| hints.declared[i].1)
+    };
     // `edx` после вызова — это порча волатильного регистра, а не старшая
     // половина возврата, если только вызываемая сама не возвращает больше
-    // слова (`return __alldiv(..)`). Неизвестная цель — не свидетель.
+    // слова (`return __alldiv(..)`, `return _time64(t)` по объявлению).
+    // Неизвестная цель — не свидетель, и член своей компоненты на дне
+    // неподвижной точки тоже: его ширина — та, что ещё считается.
+    let wide = |r: Option<Return>| r.is_some_and(|r| r.kind == ValueKind::Int && r.size > abi.ptr);
     let wide_call = |at: u64| {
-        callees.iter().any(|&(a, sig)| {
-            a == at && sig.ret.is_some_and(|r| r.kind == ValueKind::Int && r.size > abi.ptr)
-        })
+        !bottom(at)
+            && (callees.iter().any(|&(a, sig)| a == at && wide(sig.ret)) || wide(declared(at)))
     };
     // Своя запись `edx` — старшая половина возврата, только если её
     // вычислили ради выхода: значение, которое функция сама читает
@@ -115,26 +138,12 @@ pub(super) fn infer_return(
     // iteration) is not known: its `ret: None` is no `void`. Counted as
     // `void`, a recursive `int find(..)` nobody is known to read converged
     // to `void` — its own call, the bottom at first, erased the integer, and
-    // the next iteration saw its own `void`.
-    // A call or tail into this function's own component still at the
-    // fixpoint's bottom ([`ReturnHints::recursive`]): the cycle head's
-    // `Signature::bottom`, or a member whose every integer leaf is such a
-    // call ([`Signature::ret_pending`]) — the bottom handed on. No evidence
-    // of any kind ([`IntLeaves::bottom`]): counted against a byte, a
-    // recursive function forwarding its own result never settled on one;
-    // counted as a full register, it settled on that width. Read alike
-    // whether the member was computed against the head's bottom or the head
-    // itself is at it, the fixed point is the same whichever member Salsa
-    // makes the cycle head.
-    let recursive = |at: u64| hints.recursive.binary_search(&at).is_ok();
-    let bottom = |at: u64| {
-        recursive(at)
-            && callees.iter().any(|&(a, sig)| {
-                a == at && (sig.confidence == Confidence::Unknown || sig.ret_pending)
-            })
-    };
+    // the next iteration saw its own `void`. Nor is a member of the own
+    // component at the fixpoint's bottom (`bottom` above).
     // With it, whether the callee's own evidence fits a byte
-    // ([`Signature::ret_byte_fit`]).
+    // ([`Signature::ret_byte_fit`]) and whether its width is a guess
+    // ([`Signature::ret_width_guessed`]), and whether it is an import's
+    // declaration: known and confirmed.
     let callee_ret = |at: u64| {
         if bottom(at) {
             return None;
@@ -142,7 +151,8 @@ pub(super) fn infer_return(
         callees
             .iter()
             .find(|&&(a, sig)| a == at && sig.confidence != Confidence::Unknown)
-            .map(|&(_, sig)| (sig.ret, sig.ret_byte_fit))
+            .map(|&(_, sig)| (sig.ret, sig.ret_byte_fit, sig.ret_width_guessed, false))
+            .or_else(|| declared(at).map(|r| (Some(r), false, false, true)))
     };
     let call_at = if hints.kept.is_empty() { Default::default() } else { call_ops(ssa) };
     // x86: the values an own `edx` at an exit is computed from, where that
@@ -206,18 +216,22 @@ pub(super) fn infer_return(
                     }
                 }
                 Origin::Call { at } => match callee_ret(at) {
-                    Some((Some(r), fit)) if r.kind == ValueKind::Int => {
+                    Some((Some(r), fit, width_guessed, import)) if r.kind == ValueKind::Int => {
                         out.counts = true;
                         out.evidence = true;
                         out.all_int &= !is_read(x);
                         let w = r.size.min(abi.ptr);
-                        // Into the own component, a guessed width stays one
-                        // at any width: the component's width is the one the
-                        // fixpoint computes, and a guess handed round the
-                        // cycle confirms nothing (an indirect base case's
-                        // full register came back `Confirmed`).
-                        let guessed =
-                            r.confidence != Confidence::Confirmed && (w < abi.ptr || recursive(at));
+                        // A declared result the function itself reads and
+                        // leaves at an exit may be the zero its test proved
+                        // (`if (!fgets(..)) return 0;` returns `rax` as it
+                        // is): the declaration's width is the result's only
+                        // where it is handed on unread (`return
+                        // _gmtime64(t);`).
+                        let guessed = if import {
+                            is_read(x)
+                        } else {
+                            guessed_width(r, abi.ptr, width_guessed, recursive(at))
+                        };
                         if guessed {
                             widen(&mut out.guess, w);
                         } else {
@@ -438,6 +452,11 @@ pub(super) fn infer_return(
         let op = &ssa.blocks[block].ops[index];
         let tail = op.code != OpCode::Return;
         let tail_bottom = tail && bottom(op.addr);
+        // The bottom proves no high half either: `wide_everywhere` is own
+        // evidence of one at every exit, and this exit has none.
+        if tail_bottom {
+            wide_everywhere = false;
+        }
         let mirrored = tail_callee_ret(ssa, callees, &exits.balanced_tails, block, index);
         // A pending member's result is no target's result yet: as its
         // bottom, a tail into it mirrors nothing (below).
@@ -447,12 +466,10 @@ pub(super) fn infer_return(
                 never += 1;
                 continue;
             }
-            Some(TailRet::Returns(r, fit)) => {
+            Some(TailRet::Returns(r, fit, width_guessed)) => {
                 match r {
                     Some(r) if r.kind == ValueKind::Int => {
-                        let guessed = r.confidence != Confidence::Confirmed
-                            && (r.size < abi.ptr || recursive(op.addr));
-                        if guessed {
+                        if guessed_width(r, abi.ptr, width_guessed, recursive(op.addr)) {
                             widen(&mut int_guess, r.size);
                         } else {
                             widen(&mut int, r.size);
@@ -599,6 +616,12 @@ pub(super) fn infer_return(
         widen(&mut int_guess, abi.ptr);
         int = int_guess;
     }
+    // The word's width rests on a guess ([`Signature::ret_width_guessed`]):
+    // the widest guess is the width and exceeds every leaf known for sure,
+    // the rule by which `caller_return::decide` confirms no width — taken
+    // before `edx:eax` widens it: a caller handing an x86 wide result on
+    // takes its low word.
+    let word_guessed = int_guess.is_some_and(|g| int == Some(g) && sure.is_none_or(|s| g > s));
     // x64: a computed `xmm0` value the function also reads is a result where
     // every exit has own `xmm0` evidence; where some exit has none (it leaves
     // `xmm0` as it came or as a callee left it), the read value is a
@@ -614,7 +637,7 @@ pub(super) fn infer_return(
     // caller "reading" it reads dead code — `luaL_error` → `lua_error` came
     // out `Int:8 Confirmed` through `return luaL_error(..)` in readers).
     if !points.is_empty() && never == points.len() {
-        return (None, false, false);
+        return InferredReturn::default();
     }
 
     // `edx:eax`: старшая половина написана у каждого выхода — восемь байт.
@@ -649,7 +672,37 @@ pub(super) fn infer_return(
     // of an integer no wider than a register: an `edx:eax` result carries a
     // high word of its own.
     let fits = byte_fit && ret.is_some_and(|r| r.kind == ValueKind::Int && r.size <= abi.ptr);
-    (ret, fits, pending)
+    let width_guessed = word_guessed
+        && ret.is_some_and(|r| r.kind == ValueKind::Int && r.confidence != Confidence::Confirmed);
+    InferredReturn { ret, byte_fit: fits, pending, width_guessed }
+}
+
+/// What [`infer_return`] says of the return: the [`Signature`] fields of
+/// the same names.
+#[derive(Default)]
+pub(super) struct InferredReturn {
+    pub(super) ret: Option<Return>,
+    /// [`Signature::ret_byte_fit`].
+    pub(super) byte_fit: bool,
+    /// [`Signature::ret_pending`].
+    pub(super) pending: bool,
+    /// [`Signature::ret_width_guessed`].
+    pub(super) width_guessed: bool,
+}
+
+/// Whether an integer callee's result `r`, by a call or a tail, gives this
+/// function only a guessed width ([`IntLeaves::guess`]): a width the callee
+/// did not confirm and only guessed (`width_guessed`,
+/// [`Signature::ret_width_guessed`]: an indirect call's full register
+/// forwarded — `return g(s)` of such a `g`, and every level above), or one
+/// narrower than a register. Into the own component (`recursive`), any
+/// width it did not confirm: the component's width is the one the fixpoint
+/// computes, and a guess handed round the cycle confirms nothing (an
+/// indirect base case's full register came back `Confirmed`). Outside it, a
+/// `Hypothesis` full register that only lacks a reading caller stays a sure
+/// width: the callee's first reader would confirm it as it is.
+fn guessed_width(r: Return, ptr: u16, width_guessed: bool, recursive: bool) -> bool {
+    r.confidence != Confidence::Confirmed && (width_guessed || r.size < ptr || recursive)
 }
 
 /// Входное ли это значение того же слота — то есть «регистр не тронут».
@@ -724,9 +777,10 @@ pub(super) fn restores(
 enum TailRet {
     /// Цель не возвращается: выход не возврат и о нём не говорит.
     Never,
-    /// Возврат цели (`None` — цель ничего не возвращает) и то, укладываются
-    /// ли её собственные признаки в байт ([`Signature::ret_byte_fit`]).
-    Returns(Option<Return>, bool),
+    /// Возврат цели (`None` — цель ничего не возвращает), то, укладываются
+    /// ли её собственные признаки в байт ([`Signature::ret_byte_fit`]), и
+    /// угадана ли её ширина ([`Signature::ret_width_guessed`]).
+    Returns(Option<Return>, bool, bool),
 }
 
 /// Выход `(block, index)` — хвостовой переход с SP входа (`balanced` —
@@ -762,7 +816,7 @@ fn tail_callee_ret(
     if sig.confidence == Confidence::Unknown {
         return None;
     }
-    Some(TailRet::Returns(sig.ret, sig.ret_byte_fit))
+    Some(TailRet::Returns(sig.ret, sig.ret_byte_fit, sig.ret_width_guessed))
 }
 
 /// Не возвращает ли функция управление — по форме её выходов.

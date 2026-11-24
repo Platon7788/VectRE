@@ -11,7 +11,7 @@ use iced_x86::code_asm::*;
 
 use vect_db::queries::{Function, functions};
 use vect_db::{Database, ImageInput, decompile, plain_function_name, signature};
-use vect_decomp::{Confidence, HighHalf, Return, ValueKind};
+use vect_decomp::{Confidence, HighHalf, Partial, Return, Signature, ValueKind};
 
 /// The lua build `stem` with its PDB, and a name → address lookup.
 fn lua(stem: &str) -> Option<(Database, ImageInput, impl Fn(&str) -> u64)> {
@@ -102,6 +102,25 @@ fn x64_od_a_convert_into_xmm0_reads_no_double() {
         assert!(r.is_none_or(|r| r.kind != ValueKind::Float), "{f}: {r:?}");
     }
     assert_eq!(ret(&db, img, addr("luaC_step")), None);
+}
+
+#[test]
+fn od_wrappers_of_declared_imports_return_the_declared_result() {
+    // `-Od` keeps the CRT's inline wrappers (`struct tm *gmtime(const time_t
+    // *t) { return _gmtime64(t); }`): the result of `call [__imp__gmtime64]`
+    // is the declaration's — a pointer, a `time_t` — not a register of a
+    // width nobody knows (they were `Hypothesis`).
+    let cases: [(&str, [(&str, u16); 4]); 2] = [
+        ("lua-x64-Od", [("gmtime", 8), ("localtime", 8), ("time", 8), ("mktime", 8)]),
+        ("lua-x86-Od", [("gmtime", 4), ("localtime", 4), ("time", 8), ("mktime", 8)]),
+    ];
+    for (stem, wrappers) in cases {
+        let Some((db, img, addr)) = lua(stem) else { continue };
+        for (f, size) in wrappers {
+            let r = ret(&db, img, addr(f)).map(|r| (r.kind, r.size, r.confidence));
+            assert_eq!(r, Some((ValueKind::Int, size, Confidence::Confirmed)), "{stem} {f}");
+        }
+    }
 }
 
 #[test]
@@ -530,8 +549,31 @@ fn a_recursive_function_forwarding_its_own_byte_fits_a_byte() {
 /// the base MSVC's `bool` (`a != b`) or, `wide`, a full `int` (`mov eax,
 /// [rdx+8]`).
 fn find_into(a: &mut CodeAssembler, target: u64, wide: bool) -> Result<(), IcedError> {
+    find_into_with(a, target, wide, false)
+}
+
+/// A store through the stack pointer masked by an unknown value (`mov rax,
+/// rsp; and rax, r9; mov byte [rax], 0`): a frame diagnostic (the offset
+/// from SP is lost) that leaves the rest of the frame, and the signature,
+/// computed — an incomplete answer, `done` false, at every iteration.
+fn lost_store(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.mov(rax, rsp)?;
+    a.and(rax, r9)?;
+    a.mov(byte_ptr(rax), 0)
+}
+
+/// [`find_into`], after the store of [`lost_store`] if `lost`.
+fn find_into_with(
+    a: &mut CodeAssembler,
+    target: u64,
+    wide: bool,
+    lost: bool,
+) -> Result<(), IcedError> {
     let mut base = a.create_label();
     a.sub(rsp, 0x28)?;
+    if lost {
+        lost_store(a)?;
+    }
     a.test(rcx, rcx)?;
     a.je(base)?;
     a.mov(rcx, qword_ptr(rcx))?;
@@ -585,6 +627,63 @@ fn mutual_recursion_through_a_forwarder_does_not_depend_on_the_query_order() {
         // evidence of a register's width.
         let r = s1.ret.expect("int");
         assert_eq!((r.kind, r.size), (ValueKind::Int, 4), "byte {byte}");
+    }
+}
+
+/// `f1`'s and `f2`'s answers on a fresh database of `pe`, `first` asked
+/// first.
+fn by_order(
+    pe: &[u8],
+    (f1, f2): (u64, u64),
+    first: u64,
+) -> (Partial<Signature>, Partial<Signature>) {
+    let (db, img) = vect_db::open(pe).unwrap();
+    let second = if first == f1 { f2 } else { f1 };
+    let a = signature(&db, img, Function::new(&db, first)).clone();
+    let b = signature(&db, img, Function::new(&db, second)).clone();
+    if first == f1 { (a, b) } else { (b, a) }
+}
+
+#[test]
+fn a_member_with_a_frame_diagnostic_does_not_make_the_query_order_matter() {
+    // As above, one member's answer incomplete at every iteration (a store
+    // through SP at a lost offset: a frame diagnostic, `done` false), the
+    // other's not. Listed in `ReturnHints::recursive` only while `done`, it
+    // counted as recursive only while it sat at the head's bottom: asked
+    // first, `f1` read the pending `f2` as a sure `Int:8` (`Int:8 Confirmed`
+    // for an `int`) or as no byte.
+    let forwards: Body = |a, f| {
+        a.sub(rsp, 0x28)?;
+        a.call(f.at(1))?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    };
+    let forwards_lost: Body = |a, f| {
+        a.sub(rsp, 0x28)?;
+        lost_store(a)?;
+        a.call(f.at(1))?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    };
+    let members = (ENTRY + 0x40, ENTRY + 0x80);
+    let cases: [(Body, Body, bool); 4] = [
+        (|a, f| find_into(a, f.at(2), false), forwards_lost, true),
+        (|a, f| find_into(a, f.at(2), true), forwards_lost, false),
+        (|a, f| find_into_with(a, f.at(2), false, true), forwards, true),
+        (|a, f| find_into_with(a, f.at(2), true, true), forwards, false),
+    ];
+    for (i, (find, fwd, byte)) in cases.into_iter().enumerate() {
+        let pe = image(&[0, 0x40, 0x80], &[tests_al, find, fwd], &[]);
+        let f_first = by_order(&pe, members, members.0);
+        let g_first = by_order(&pe, members, members.1);
+        assert_eq!(f_first, g_first, "case {i}");
+        let (p1, p2) = f_first;
+        assert!(p1.done != p2.done, "case {i}: one member incomplete: {p1:?} {p2:?}");
+        let (s1, s2) = (p1.value, p2.value);
+        assert_eq!((s1.ret_byte_fit, s2.ret_byte_fit), (byte, byte), "case {i}: {s1:?} {s2:?}");
+        assert!(!s1.ret_pending && !s2.ret_pending, "case {i}: {s1:?} {s2:?}");
+        let r = s1.ret.expect("int");
+        assert_eq!((r.kind, r.size), (ValueKind::Int, 4), "case {i}: {s1:?}");
     }
 }
 

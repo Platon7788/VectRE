@@ -34,11 +34,13 @@ pub(super) struct IntLeaves {
     pub(super) width: Option<u16>,
     /// The widest zero written (`xor eax, eax`, [`zero_written`]).
     pub(super) zero: Option<u16>,
-    /// The widest width only guessed: an integer callee's result narrower
-    /// than a register by a return the callee only guessed, and the full
-    /// register of a call nobody proved to keep or clobber `eax` (the value
-    /// there is the one before the call or a clobber of a width not known).
-    /// A width it decides is a `Hypothesis`.
+    /// The widest width only guessed: an integer callee's result whose width
+    /// the callee only guessed (`Signature::ret_width_guessed`) or did not
+    /// confirm narrower than a register, and the full register of a call
+    /// nobody proved to keep or clobber `eax` (the value there is the one
+    /// before the call or a clobber of a width not known) or nobody knows
+    /// (an indirect call, an undeclared import). A width it decides is a
+    /// `Hypothesis`.
     pub(super) guess: Option<u16>,
     /// Some leaf carries no integer of any width: an entry value, a
     /// grounded or inferred `void` (or float) callee's clobber.

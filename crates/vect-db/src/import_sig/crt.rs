@@ -221,6 +221,7 @@ fn declared(
         out_params: writes.to_vec(),
         ret_byte_fit: false,
         ret_pending: false,
+        ret_width_guessed: false,
         confidence: Confidence::Confirmed,
     }
 }

@@ -124,6 +124,7 @@ pub fn import_signature(name: &str, bits: u32) -> Option<Signature> {
         out_params: Vec::new(),
         ret_byte_fit: false,
         ret_pending: false,
+        ret_width_guessed: false,
         confidence: Confidence::Confirmed,
     })
 }
