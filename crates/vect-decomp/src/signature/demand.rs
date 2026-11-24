@@ -65,6 +65,18 @@ pub struct ReturnHints {
     /// ([`CallerSite::ret_byte`]) narrow the return: an unseen caller (a
     /// vtable slot, an export's user) may read the whole register.
     pub callers_complete: bool,
+    /// Calls and tails into this function's own call-graph component under
+    /// the fixed point (a self call included), whose callee's signature is
+    /// the iteration's own: at a cycle head's first iteration it is
+    /// `Signature::bottom`, the start of the iteration and no knowledge of
+    /// the callee. Such a leaf still at the bottom (`Confidence::Unknown`)
+    /// neither proves nor disproves a byte return
+    /// ([`Signature::ret_byte_fit`](super::Signature::ret_byte_fit)), so a
+    /// recursive function handing on its own result can settle on a byte by
+    /// its other leaves — and on none where they are no byte. A callee of the
+    /// component the base refused (no SSA) stays at its bottom and is not
+    /// listed. By address, ascending.
+    pub recursive: Vec<u64>,
 }
 
 impl Demand {

@@ -187,6 +187,9 @@ pub(crate) fn signature_compute<'db>(
     let mut callees: Vec<(u64, &Signature)> = Vec::with_capacity(calls.len());
     // Неполная сигнатура вызываемого (`done == false`) — по месту в `callees`.
     let mut partial_callee: Vec<Option<&Partial<Signature>>> = Vec::with_capacity(calls.len());
+    // Calls and tails into this function's own component under the fixed
+    // point (`ReturnHints::recursive`): their bottom is the iteration's start.
+    let mut recursive: Vec<u64> = Vec::new();
     for &(at, target) in calls.iter().chain(&facts.tails) {
         if let Some(region) = excluded_region(db, img, target) {
             into_excluded.push(region);
@@ -195,10 +198,12 @@ pub(crate) fn signature_compute<'db>(
             continue;
         }
         let g = Function::new(db, target);
+        let mut same = false;
         let local = match (me, sccs.scc_of(target)) {
             (Some(m), Some(t)) if t.id == m.id => {
                 let big = m.size > SCC_MAX;
                 in_big_scc += usize::from(big);
+                same = !big;
                 big
             }
             (Some(m), Some(t)) => {
@@ -209,6 +214,10 @@ pub(crate) fn signature_compute<'db>(
             _ => false,
         };
         let sig = if local { local_signature(db, img, g) } else { signature_memo(db, img, g) };
+        // A refused callee's bottom is no iteration's start: it stays.
+        if same && sig.done {
+            recursive.push(at);
+        }
         callees.push((at, &sig.value));
         partial_callee.push((!sig.done).then_some(sig));
     }
@@ -261,6 +270,10 @@ pub(crate) fn signature_compute<'db>(
         unproven: keeps.unproven,
         void_grounded,
         callers_complete: super::demand_query::callers_complete(db, img, entry),
+        recursive: {
+            recursive.sort_unstable();
+            recursive
+        },
     };
     let p = infer_signature_with(
         ssa,

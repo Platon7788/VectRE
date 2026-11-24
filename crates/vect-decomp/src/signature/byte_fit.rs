@@ -52,6 +52,14 @@ pub(super) fn byte_fit(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueI
         let written = match op.code {
             OpCode::Copy if op.inputs.len() == 1 => op.inputs.first(),
             OpCode::IntZExt if op.inputs.len() == 1 && x64_write => op.inputs.first(),
+            // A zero extension whose new bytes a slice above drops (x64's
+            // inner `mov ecx, eax` under `mov eax, ecx`: `zext(eax)` read
+            // back as its low four bytes) extends nothing of what is kept.
+            OpCode::IntZExt
+                if op.inputs.len() == 1 && in_width > 1 && need.is_some_and(|n| n <= in_width) =>
+            {
+                op.inputs.first()
+            }
             OpCode::IntZExt | OpCode::IntSExt if op.inputs.len() == 1 => {
                 if in_width <= 1 {
                     // A zero extension of a byte is one under any further

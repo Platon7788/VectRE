@@ -125,6 +125,14 @@ pub(super) fn infer_return(
             .map(|&(_, sig)| (sig.ret, sig.ret_byte_fit))
     };
     let call_at = if hints.kept.is_empty() { Default::default() } else { call_ops(ssa) };
+    // A call or tail into this function's own component still at the
+    // fixpoint's bottom ([`ReturnHints::recursive`]): no evidence about a
+    // byte either way ([`IntLeaves::fits`]) — counted against one, a
+    // recursive function forwarding its own result never settled on a byte.
+    let bottom = |at: u64| {
+        hints.recursive.binary_search(&at).is_ok()
+            && callees.iter().any(|&(a, sig)| a == at && sig.confidence == Confidence::Unknown)
+    };
     // x86: the values an own `edx` at an exit is computed from, where that
     // `edx` nothing reads ([`hi_feeds`]): a `mul` whose high half feeds it
     // (`mul ecx; add edx, esi; ret` of an inline 64-bit product) returns
@@ -175,6 +183,7 @@ pub(super) fn infer_return(
                     out.strong |= s;
                     out.all_int &= s;
                     let w = width_of(ssa, defs, x, abi.ptr);
+                    out.evidence = true;
                     if zero_written(ssa, defs, x) {
                         widen(&mut out.zero, w);
                     } else {
@@ -187,6 +196,7 @@ pub(super) fn infer_return(
                 Origin::Call { at } => match callee_ret(at) {
                     Some((Some(r), fit)) if r.kind == ValueKind::Int => {
                         out.counts = true;
+                        out.evidence = true;
                         out.all_int &= !is_read(x);
                         let w = r.size.min(abi.ptr);
                         if r.confidence != Confidence::Confirmed && w < abi.ptr {
@@ -208,7 +218,7 @@ pub(super) fn infer_return(
                         Some(&(bi, oi)) => {
                             stack.extend(reaching(ssa, calls, entries, bi, oi, abi.ret_int));
                         }
-                        None => out.fits = false,
+                        None => out.fits &= bottom(at),
                     },
                     // A callee proven neither to keep `eax` nor to clobber
                     // it: the value at the exit may be the one before the
@@ -221,25 +231,25 @@ pub(super) fn infer_return(
                     _ if hints.unproven.binary_search(&at).is_ok() => {
                         out.counts = true;
                         out.all_int = false;
-                        out.fits = false;
+                        out.fits &= bottom(at);
                         widen(&mut out.guess, abi.ptr);
                     }
                     _ if grounded(at) => {
                         void_leaf = true;
                         out.all_int = false;
                         out.skipped = true;
-                        out.fits = false;
+                        out.fits &= bottom(at);
                     }
                     Some(_) => {
                         out.all_int = false;
                         out.skipped = true;
-                        out.fits = false;
+                        out.fits &= bottom(at);
                     }
                     // Not known: no evidence against a byte, none for one.
                     None => {
                         out.counts = true;
                         out.all_int = false;
-                        out.fits = false;
+                        out.fits &= bottom(at);
                         widen(&mut out.width, abi.ptr);
                     }
                 },
@@ -362,13 +372,15 @@ pub(super) fn infer_return(
             })
         });
         // Nor is such a tail positive evidence of a byte unless its target
-        // is ([`IntLeaves::fits`]): a target not known (a cycle head's
-        // bottom included) or one returning no byte of its own leaves the
-        // exit's value unknown — a recursive `return f(..)` by a tail beside
-        // a byte `return` would otherwise settle on the byte alone.
+        // is ([`IntLeaves::fits`]): a target not known or one returning no
+        // byte of its own leaves the exit's value unknown. A target of the
+        // own component still at the fixpoint's bottom is no evidence either
+        // way: a recursive `return f(..)` by a tail beside a byte `return`
+        // settles on a byte while `f`'s result, once known, fits one.
         int_fits &=
             exits.balanced_tails.iter().all(|&at| match callees.iter().find(|&&(a, _)| a == at) {
                 Some(&(_, sig)) if sig.noreturn => true,
+                _ if bottom(at) => true,
                 Some(&(_, sig)) if sig.confidence != Confidence::Unknown => {
                     sig.ret.is_some_and(|r| {
                         r.kind == ValueKind::Int
@@ -425,25 +437,30 @@ pub(super) fn infer_return(
             }
             None => {}
         }
-        let tail = ssa.blocks[block].ops[index].code != OpCode::Return;
-        // A tail whose target is not known (a cycle head's bottom
-        // included): `eax` at the jump is what the target will overwrite,
-        // no evidence of a byte — a recursive `return f(..)` by a tail would
-        // otherwise settle on its own leftover.
-        int_fits &= !tail;
+        let op = &ssa.blocks[block].ops[index];
+        let tail = op.code != OpCode::Return;
+        // A tail whose target is not known: `eax` at the jump is what the
+        // target will overwrite, no evidence of a byte — a recursive `return
+        // f(..)` by a tail would otherwise settle on its own leftover. Into
+        // the own component at the fixpoint's bottom, no evidence against
+        // one either: the leftover decides nothing about a byte.
+        let tail_bottom = tail && bottom(op.addr);
+        int_fits &= !tail || tail_bottom;
         // Целое: версия `rax`/`eax`, доходящая до выхода.
         for v in reaching(ssa, calls, entries, block, index, abi.ret_int) {
             if is_entry_of(ssa, v, abi.ret_int) {
                 int_skipped = true;
-                int_fits = false;
+                int_fits &= tail_bottom;
                 continue;
             }
             let leaves = own_int(v);
             int_everywhere &= leaves.all_int;
             int_skipped |= leaves.skipped;
-            int_unfit |= leaves.unfit;
-            int_fits &= leaves.fits;
-            int_fit_seen |= leaves.counts;
+            if !tail_bottom {
+                int_unfit |= leaves.unfit;
+                int_fits &= leaves.fits;
+                int_fit_seen |= leaves.evidence;
+            }
             if let Some(w) = leaves.guess {
                 widen(&mut int_guess, w);
             }
@@ -539,6 +556,13 @@ pub(super) fn infer_return(
         int = Some(8);
     }
 
+    // Positive evidence of a byte at every leaf ([`IntLeaves::fits`]), some
+    // leaf seen: what lets the callers reading only `al` narrow this
+    // function, and what [`Signature::ret_byte_fit`] hands to its own
+    // callers. Not the mere lack of a wider leaf: a caller masking an `int`
+    // (`test al, 4`) or storing its low byte (`mov [m], al`) reads a byte
+    // of a value nobody knows (an indirect call's, a guess) as well.
+    let byte_fit = int_fits && int_fit_seen && !int_unfit;
     let ret = super::caller_return::decide(
         abi,
         callers,
@@ -551,18 +575,14 @@ pub(super) fn infer_return(
             strong_somewhere,
             int_everywhere,
             void_leaf,
-            byte_fit: !int_unfit,
+            byte_fit,
         },
     );
     // Whether the own evidence fits a byte, whatever the callers decided
-    // ([`Signature::ret_byte_fit`]): positive evidence at every leaf
-    // ([`IntLeaves::fits`]), not the mere lack of a wider one that lets the
-    // callers narrow this function itself — and only of an integer no wider
-    // than a register: an `edx:eax` result carries a high word of its own.
-    let fits = int_fits
-        && int_fit_seen
-        && !int_unfit
-        && ret.is_some_and(|r| r.kind == ValueKind::Int && r.size <= abi.ptr);
+    // ([`Signature::ret_byte_fit`]): the same positive evidence — and only
+    // of an integer no wider than a register: an `edx:eax` result carries a
+    // high word of its own.
+    let fits = byte_fit && ret.is_some_and(|r| r.kind == ValueKind::Int && r.size <= abi.ptr);
     (ret, fits)
 }
 

@@ -23,9 +23,10 @@ pub(super) struct OwnReturn {
     pub(super) int_everywhere: bool,
     /// Some exit carries a grounded `void` callee's clobber.
     pub(super) void_leaf: bool,
-    /// No leaf is known wider than a byte
-    /// ([`super::exit_values::IntLeaves::unfit`]): the own evidence leaves
-    /// room for a byte return.
+    /// Every leaf is positive evidence of a byte
+    /// ([`super::exit_values::IntLeaves::fits`]), none known wider
+    /// ([`super::exit_values::IntLeaves::unfit`]): the own evidence is a
+    /// byte return, which the callers reading only the low byte confirm.
     pub(super) byte_fit: bool,
 }
 
@@ -140,12 +141,15 @@ pub(super) fn decide(
     if abi.bits == 64 && from_callers.is_none() && hints.float_demand == Demand::Unused {
         float = None;
     }
-    // The byte read narrows only own evidence that fits a byte (`byte_fit`):
-    // a byte written or zero-extended (`xor eax, eax; setne al`, `movzx eax,
-    // byte [m]`), a zero, a guess, a callee not known. A caller masking an
-    // `int` reads a byte too (`if (f() & 4)` is `test al, 4`, `(char)f()`,
-    // a pointer's tag bit), so a wider own value (`mov eax, [ecx+8]; ret`)
-    // keeps its width.
+    // The byte read narrows only own evidence that is a byte at every leaf
+    // (`byte_fit`): a byte written or zero-extended (`xor eax, eax; setne
+    // al`, `movzx eax, byte [m]`), a zero, a callee whose own value fits one.
+    // A caller masking an `int` reads a byte too (`if (f() & 4)` is `test
+    // al, 4`, `(char)f()` stored by `mov [m], al`, a pointer's tag bit), so
+    // a wider own value (`mov eax, [ecx+8]; ret`) keeps its width — and so
+    // does a value nobody knows the width of (an indirect call's result, a
+    // guess, a call not proven to keep `eax`): merely reading its low byte
+    // proves no byte return.
     let narrowed = byte_read && byte_fit && from_callers == Some(ValueKind::Int);
     if narrowed {
         int = Some(1);

@@ -472,6 +472,57 @@ fn only_every_call_known_reading_al_makes_a_byte_return() {
     assert_eq!(size(&pe), Some((4, Confidence::Confirmed)));
 }
 
+/// `int f1(node *n) { return n ? f1(n->next) : a != b; }` — the recursive
+/// call's result handed to the exit, MSVC's `bool` on the other path.
+fn find_bool(a: &mut CodeAssembler, f: &Funcs) -> Result<(), IcedError> {
+    let mut base = a.create_label();
+    a.sub(rsp, 0x28)?;
+    a.test(rcx, rcx)?;
+    a.je(base)?;
+    a.mov(rcx, qword_ptr(rcx))?;
+    a.call(f.at(1))?;
+    a.add(rsp, 0x28)?;
+    a.ret()?;
+    a.set_label(&mut base)?;
+    a.xor(eax, eax)?;
+    a.cmp(edx, r8d)?;
+    a.setne(al)?;
+    a.add(rsp, 0x28)?;
+    a.ret()
+}
+
+#[test]
+fn a_recursive_function_forwarding_its_own_byte_fits_a_byte() {
+    // `f1`'s callers: `f0` testing `al` and `f1` itself handing the result
+    // on. The self call at the cycle head's bottom is no evidence against a
+    // byte: the fixed point keeps `f1`'s own value fitting one.
+    let pe = image(&[0, 0x40], &[tests_al, find_bool], &[]);
+    let (db, img) = vect_db::open(&pe).unwrap();
+    let s = &signature(&db, img, Function::new(&db, ENTRY + 0x40)).value;
+    assert_eq!(s.ret.map(|r| r.kind), Some(ValueKind::Int), "{s:?}");
+    assert!(s.ret_byte_fit, "{s:?}");
+    // A full `int` at the base case (`mov eax, [rcx+8]` in place of the
+    // `bool`): no byte.
+    let wide: Body = |a, f| {
+        let mut base = a.create_label();
+        a.sub(rsp, 0x28)?;
+        a.test(rcx, rcx)?;
+        a.je(base)?;
+        a.mov(rcx, qword_ptr(rcx))?;
+        a.call(f.at(1))?;
+        a.add(rsp, 0x28)?;
+        a.ret()?;
+        a.set_label(&mut base)?;
+        a.mov(eax, dword_ptr(rdx + 8))?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    };
+    let pe = image(&[0, 0x40], &[tests_al, wide], &[]);
+    let (db, img) = vect_db::open(&pe).unwrap();
+    let s = &signature(&db, img, Function::new(&db, ENTRY + 0x40)).value;
+    assert!(!s.ret_byte_fit, "{s:?}");
+}
+
 // ── Synthetic x86 images: `edx:eax` and callers ignoring `edx` ───────────
 
 const ENTRY32: u64 = pe_fixture::PREFERRED_BASE_32 + pe_fixture::TEXT_RVA as u64;

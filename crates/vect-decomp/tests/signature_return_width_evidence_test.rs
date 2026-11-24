@@ -322,21 +322,28 @@ fn forward() -> SsaFunc {
 }
 
 #[test]
-fn a_byte_the_callers_decide_over_a_guess_is_confirmed() {
+fn a_byte_the_callers_read_confirms_no_guess() {
     let byte = site(&tester(64, true), 64);
     let callers = std::slice::from_ref(&byte);
     let ssa = forward();
     let at = calls(&ssa)[0];
     // `g` only guessed `Int:1`: alone it is a guessed width; every caller
-    // reading only `al` decides it.
+    // reading only `al` confirms nothing of it — a caller masking an `int`
+    // (`test al, 4`) reads `al` as well, and a guess (its own value not
+    // known to fit a byte, `ret_byte_fit`) is no evidence of a byte.
     let guess = sig(64, int(1, Confidence::Hypothesis), Confidence::Hypothesis);
     let r = ret_with(64, &ssa, &[(at, &guess)], &[], &read());
     assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Hypothesis)));
     let r = ret_with(64, &ssa, &[(at, &guess)], callers, &complete());
+    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Hypothesis)));
+    // A guessed byte whose own value fits one: the callers confirm it.
+    let mut fitting = guess.clone();
+    fitting.ret_byte_fit = true;
+    let r = ret_with(64, &ssa, &[(at, &fitting)], callers, &complete());
     assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Confirmed)));
-    // A callee not known: its width is no evidence against the byte.
+    // A callee not known: no evidence of a byte either — the register.
     let r = ret_with(64, &ssa, &[], callers, &complete());
-    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Confirmed)));
+    assert_eq!(shape(r), Some((ValueKind::Int, 8, Confidence::Confirmed)));
     // A callee confirmed `Int:4` is.
     let sure = sig(64, int(4, Confidence::Confirmed), Confidence::Confirmed);
     let r = ret_with(64, &ssa, &[(at, &sure)], callers, &complete());
@@ -346,7 +353,9 @@ fn a_byte_the_callers_decide_over_a_guess_is_confirmed() {
     let frame = analyze_frame(&tail, &Abi::for_bits(64), budget()).value;
     let at = vect_decomp::tail_targets(&tail, &frame)[0].0;
     let r = ret_with(64, &tail, &[(at, &guess)], callers, &complete());
-    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Confirmed)), "tail guess");
+    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Hypothesis)), "tail guess");
+    let r = ret_with(64, &tail, &[(at, &fitting)], callers, &complete());
+    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Confirmed)), "tail fitting");
     let r = ret_with(64, &tail, &[(at, &sure)], callers, &complete());
     assert_eq!(shape(r), Some((ValueKind::Int, 4, Confidence::Confirmed)), "tail sure");
 }

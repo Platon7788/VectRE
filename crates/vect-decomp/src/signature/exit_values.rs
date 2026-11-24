@@ -54,16 +54,22 @@ pub(super) struct IntLeaves {
     /// an extension of its low byte ([`super::byte_fit::byte_fit`]), a zero,
     /// an integer callee's result whose own value fits a byte
     /// ([`Signature::ret_byte_fit`]) or that is a confirmed byte. A callee
-    /// not known (an indirect call, a cycle head's bottom), a guess, a call
+    /// not known (an indirect call, an excluded or refused callee), a guess, a call
     /// not proven to keep `eax`, an entry value and a skipped leaf clear it:
     /// unlike [`IntLeaves::unfit`], which only lacks evidence against a
     /// byte, it is what [`Signature::ret_byte_fit`] hands to callers, and a
     /// value nobody knows is no byte to them (`int g(S *s) { return
     /// s->vt->get(s); }` made `return g(s);` a byte by its readers of `al`).
-    /// Starting `false` at a cycle head's bottom, a recursive component
-    /// settles on it only by evidence. Meaningful with [`IntLeaves::counts`]
-    /// or [`IntLeaves::skipped`] only.
+    /// A call into the function's own component still at the fixpoint's
+    /// bottom ([`ReturnHints::recursive`]) neither keeps nor clears it: the
+    /// fixpoint starts from the other leaves and keeps a byte only while the
+    /// recursive result, once known, fits one too. Meaningful with
+    /// [`IntLeaves::evidence`] only.
     pub(super) fits: bool,
+    /// Some leaf is evidence about a byte at all: an own value or an integer
+    /// callee's result (a leaf clearing [`IntLeaves::fits`] decides it
+    /// anyway). A recursive call at the bottom alone is none.
+    pub(super) evidence: bool,
 }
 
 /// `m` widened to at least `w`.
