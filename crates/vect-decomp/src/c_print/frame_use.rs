@@ -58,6 +58,9 @@ pub(super) struct FrameUse {
     /// Indexed frame accesses ([`Self::indexed_access`]): each object is
     /// widened like an escape's.
     indexed: Vec<indexed::Indexed>,
+    /// The frame's object of each indexed load's address node
+    /// ([`indexed::load_addresses`]).
+    indexed_addrs: Vec<(usize, Option<crate::frame::IndexedObject>)>,
     /// The base of an indexed access whose object the C does not hold
     /// ([`Self::unbounded_index`]): the printer refuses.
     pub unbounded_index: Option<i64>,
@@ -215,7 +218,11 @@ impl FrameUse {
         sig: &Signature,
         declared: Declared,
     ) -> FrameUse {
-        let mut fu = FrameUse { defs: single_defs(high, prologue), ..FrameUse::default() };
+        let mut fu = FrameUse {
+            defs: single_defs(high, prologue),
+            indexed_addrs: indexed::load_addresses(high),
+            ..FrameUse::default()
+        };
         let Some(root) = st.root else { return fu };
         // (слот, ширина, пишется адрес стека, его смещение)
         let mut stores: Vec<Store> = Vec::new();
@@ -357,7 +364,7 @@ impl FrameUse {
             Stmt::Store { val, .. } if tail_arg_store(high, s) => {
                 self.walk(high, abi, *val, true);
             }
-            Stmt::Store { addr, val, size, class, .. } => {
+            Stmt::Store { addr, val, size, class, addr_insn } => {
                 match frame_slot(high, *addr, *class, abi) {
                     Some(k) if expr_is_sp_fp(high, *val, abi) => {
                         // `&слот` of the value: taken (printed if the store
@@ -374,7 +381,12 @@ impl FrameUse {
                     }
                     Some(k) => stores.push((k, *size, false, None, false)),
                     None => {
-                        self.indexed_access(high, abi, *addr, *size);
+                        self.indexed_access(
+                            high,
+                            abi,
+                            (*addr, *size),
+                            indexed::At::Store(*addr_insn),
+                        );
                         self.walk(high, abi, *addr, false);
                     }
                 }
@@ -500,7 +512,7 @@ impl FrameUse {
                         self.slots.entry(o).and_modify(|s| *s = (*s).max(size)).or_insert(size);
                     }
                     None => {
-                        self.indexed_access(high, abi, addr, size);
+                        self.indexed_access(high, abi, (addr, size), indexed::At::Load(e));
                         stack.push((addr, false, 0, false));
                     }
                 },

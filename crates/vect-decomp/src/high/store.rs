@@ -49,6 +49,9 @@ impl Builder<'_> {
             None => 0,
         };
         let class = alias_of(self.frame, op.inputs.first());
+        if let Some(o) = self.indexed_object(op.inputs.first()) {
+            self.indexed_stores.push((op.addr, o));
+        }
         self.blocks[bi].stmts.push(Stmt::Store { addr, val, size, class, addr_insn: op.addr });
     }
 }

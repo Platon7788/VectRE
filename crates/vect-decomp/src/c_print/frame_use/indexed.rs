@@ -7,14 +7,17 @@
 //! one C array must hold the printed stack term (`esp`, `ebp`), the base
 //! (`esp + 16`, `ebp - 20`) and every byte an element may be. Which bytes
 //! those are the frame decided once, slot by slot
-//! ([`crate::frame::IndexedObject`] of the base, [`HighFunc::indexed_objects`]):
+//! ([`crate::frame::IndexedObject`] of the access, [`HighFunc::indexed_loads`],
+//! [`HighFunc::indexed_stores`] — found by the access itself, never by the
+//! base the printer sums up, which may fold a constant of the index):
 //! the slots it counted the access in are the bytes of the C array, from the
 //! lowest of the term, the base and the object's low end up to its top —
 //! every known-offset neighbour in between a byte of the same array, never a
 //! separate C scalar keeping a value the store overwrote, or a load bound to
 //! a stale one. The two never judge a save, a call's argument or a region
 //! differently. Without a real top (an incoming argument, no frame counted
-//! from entry, no frame object for the base, a base outside the locals with
+//! from entry, no frame object for the access or one whose base is not the
+//! printed base, a base outside the locals with
 //! an index that may be negative, an argument below the base the frame
 //! cannot tell from a local) or with the term and the base in different C
 //! arrays the extent is not bounded, and the printer refuses
@@ -23,8 +26,69 @@ use super::*;
 use crate::frame::IndexedObject;
 
 /// An indexed frame access: `(object start, printed stack term, base, the
-/// frame's object of the base)`.
+/// frame's object of the access)`.
 pub(in crate::c_print) type Indexed = (i64, i64, i64, Option<IndexedObject>);
+
+/// Which access an indexed address belongs to: the `Load` expression, or the
+/// instruction of the `Store`.
+#[derive(Clone, Copy)]
+pub(super) enum At {
+    Load(ExprId),
+    Store(u64),
+}
+
+/// The address expression of each load of [`HighFunc::indexed_loads`] and
+/// its object, by ascending address id: a pass before printing that copies
+/// a load (`return_bits`) keeps its address node, the same value — the
+/// same access. An address two objects claim has none ([`object_of`]).
+pub(super) fn load_addresses(high: &HighFunc) -> Vec<(usize, Option<IndexedObject>)> {
+    let mut out: Vec<(usize, Option<IndexedObject>)> = high
+        .indexed_loads
+        .iter()
+        .filter_map(|&(l, o)| match high.exprs.get(l.index()) {
+            Some(ExprKind::Load { addr, .. }) => Some((addr.index(), Some(o))),
+            _ => None,
+        })
+        .collect();
+    out.sort_unstable_by_key(|&(a, _)| a);
+    out.dedup_by(|b, a| {
+        let same = a.0 == b.0;
+        if same && a.1 != b.1 {
+            a.1 = None;
+        }
+        same
+    });
+    out
+}
+
+/// The frame's object of the access `at` ([`HighFunc::indexed_loads`],
+/// [`HighFunc::indexed_stores`]): a load not listed itself by its address
+/// node ([`load_addresses`]); none without an entry, or when the
+/// instruction's indexed stores have different objects.
+fn object_of(
+    high: &HighFunc,
+    addrs: &[(usize, Option<IndexedObject>)],
+    at: At,
+) -> Option<IndexedObject> {
+    match at {
+        At::Load(e) => {
+            let loads = &high.indexed_loads;
+            if let Ok(i) = loads.binary_search_by_key(&e.index(), |(l, _)| l.index()) {
+                return Some(loads[i].1);
+            }
+            let Some(ExprKind::Load { addr, .. }) = high.exprs.get(e.index()) else { return None };
+            let i = addrs.binary_search_by_key(&addr.index(), |&(a, _)| a).ok()?;
+            addrs[i].1
+        }
+        At::Store(insn) => {
+            let stores = &high.indexed_stores;
+            let from = stores.partition_point(|&(s, _)| s < insn);
+            let mut of = stores[from..].iter().take_while(|&&(s, _)| s == insn).map(|&(_, o)| o);
+            let first = of.next()?;
+            of.all(|o| o == first).then_some(first)
+        }
+    }
+}
 
 /// `addr` as a sum of one proven stack address, constants and at least one
 /// other term: `(the stack term's offset, the base — the term plus the
@@ -75,13 +139,21 @@ fn wrap(abi: &Abi, k: i64) -> i64 {
 }
 
 impl FrameUse {
-    /// A dereferenced address `addr` of `size` bytes that names no slot: an
-    /// indexed access ([`indexed_base`]) makes the lowest of its stack term,
-    /// its base and its frame object's low end the start of the object
-    /// ([`FrameUse::indexed_tops`], [`FrameUse::find`]).
-    pub(super) fn indexed_access(&mut self, high: &HighFunc, abi: &Abi, addr: ExprId, size: u16) {
+    /// A dereferenced address `addr` of `size` bytes that names no slot,
+    /// of the access `at`: an indexed access ([`indexed_base`]) makes the
+    /// lowest of its stack term, its base and its frame object's low end the
+    /// start of the object ([`FrameUse::indexed_tops`], [`FrameUse::find`]).
+    /// The object is the frame's for this very access, and only if the
+    /// frame based it where the printer does.
+    pub(super) fn indexed_access(
+        &mut self,
+        high: &HighFunc,
+        abi: &Abi,
+        (addr, size): (ExprId, u16),
+        at: At,
+    ) {
         let Some((term, base)) = indexed_base(high, addr, abi) else { return };
-        let object = high.indexed_objects.iter().find(|o| wrap(abi, o.base) == base).copied();
+        let object = object_of(high, &self.indexed_addrs, at).filter(|o| wrap(abi, o.base) == base);
         let low = object.map_or(base, |o| wrap(abi, o.low));
         let start = term.min(base).min(low);
         self.taken.insert(start);
@@ -150,8 +222,8 @@ impl FrameUse {
     }
 
     /// The first indexed access whose object the printed C does not hold
-    /// ([`Self::indexed_access`]): the frame has no object for its base or
-    /// doubts it ([`IndexedObject::doubtful`]), its object has no real top,
+    /// ([`Self::indexed_access`]): the frame has no object for the access,
+    /// bases it elsewhere, or doubts it ([`IndexedObject::doubtful`]), its object has no real top,
     /// an index that may be negative reaches below a start at or above the
     /// return address, or the stack term, the base and the top are not one C
     /// array.

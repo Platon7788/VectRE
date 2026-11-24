@@ -291,11 +291,16 @@ pub struct HighFunc {
     /// above it from SP at entry. The printer bounds an escaped address's C
     /// object within one of the two regions.
     pub aligned_end: Option<i64>,
-    /// The frame's object of each indexed base ([`crate::frame::Frame::indexed`]):
-    /// the printer's C array of an indexed access holds the same bytes.
-    /// Empty for a High built by hand: the printer then refuses an indexed
-    /// frame access.
-    pub indexed_objects: Vec<IndexedObject>,
+    /// The frame's object ([`crate::frame::Frame::indexed`]) of each indexed
+    /// frame `Load`, by the load expression itself (a leaf the simplifier
+    /// keeps by id), ascending: the printer's C array of the access holds
+    /// the same bytes. A load without an entry — a High built by hand, an
+    /// expression a later pass made — has no object, and the printer
+    /// refuses it.
+    pub indexed_loads: Vec<(ExprId, IndexedObject)>,
+    /// The same for each indexed frame `Store`, by its instruction
+    /// ([`Stmt::Store`] `addr_insn`), ascending.
+    pub indexed_stores: Vec<(u64, IndexedObject)>,
     /// Single-width divisions the printer's narrowing built from x86
     /// double-width ones whose operands it proved extensions (`c_print`'s
     /// `narrow_divisions`), ascending: the C operation of the single width,
@@ -328,7 +333,8 @@ impl HighFunc {
             frame_top_known: false,
             balanced_purge: None,
             aligned_end: None,
-            indexed_objects: Vec::new(),
+            indexed_loads: Vec::new(),
+            indexed_stores: Vec::new(),
             narrow_divisions: Vec::new(),
         }
     }
@@ -546,7 +552,13 @@ pub fn build_high(
         frame_top_known: frame.realign.is_none(),
         balanced_purge: frame.purge.filter(|_| frame.balanced),
         aligned_end: frame.realign.as_ref().map(|r| r.base - r.align),
-        indexed_objects: frame.indexed.clone(),
+        indexed_loads: b.indexed_loads,
+        indexed_stores: {
+            let mut v = b.indexed_stores;
+            v.sort_unstable_by_key(|&(at, o)| (at, o.base));
+            v.dedup();
+            v
+        },
         narrow_divisions: Vec::new(),
     };
     // Без сведений кадра печать судит по имени регистра — не смешивать.
@@ -600,6 +612,9 @@ struct Builder<'a> {
     callee_writes: Vec<(u64, usize, u16)>,
     /// [`HighFunc::tail_arg_stores`].
     tail_arg_stores: Vec<u64>,
+    /// [`HighFunc::indexed_loads`], [`HighFunc::indexed_stores`].
+    indexed_loads: Vec<(ExprId, IndexedObject)>,
+    indexed_stores: Vec<(u64, IndexedObject)>,
     /// Stack parameter slots and the writes reaching them: which loads are
     /// the parameter ([`ParamSlots`]).
     param_slots: ParamSlots,

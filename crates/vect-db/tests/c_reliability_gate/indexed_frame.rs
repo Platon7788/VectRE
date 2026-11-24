@@ -239,6 +239,51 @@ fn msvc_x86_o2_saves_below_the_locals_under_a_folded_negative_index() {
     witness("MSVC 32 /O2 saves below locals", 32, &pe, &[ENTRY32 + offset], &inputs);
 }
 
+/// `f` and `g` of `src` compiled by MSVC x86 /O2 into one text
+/// ([`functions`]): `(text, f's offset, g's offset)`.
+fn f_and_g(src: &str) -> (Vec<u8>, u64, u64) {
+    let (text, at) = functions(src, &["f", "g"]);
+    (text, at[0], at[1])
+}
+
+/// The functions `names` of `src` compiled by MSVC x86 /O2 into one text,
+/// the first at its own offset: each callee gets a code section of its own,
+/// a page above the caller's — it is moved after the caller from 0x100 on
+/// (the fixture's `.text` holds 512 bytes) and the caller's calls
+/// retargeted. `(text, the offset of each)`.
+fn functions(src: &str, names: &[&str]) -> (Vec<u8>, Vec<u64>) {
+    let coff = load_coff(&compile_opt(src, 32, "/O2").unwrap()).unwrap();
+    let text_of = |name: &str| {
+        let at = coff.symbol(name).unwrap();
+        let s = coff.sections.iter().find(|s| s.va <= at && at < s.va + s.bytes.len() as u64);
+        (s.unwrap(), at)
+    };
+    let (f_text, f_va) = text_of(names[0]);
+    let mut text = f_text.bytes.clone();
+    let mut offsets = vec![f_va - f_text.va];
+    let mut moved = Vec::new();
+    for name in &names[1..] {
+        let (g_text, g_va) = text_of(name);
+        text.resize(text.len().max(0x100).next_multiple_of(16), 0xCC);
+        let g = text.len() as u64 + (g_va - g_text.va);
+        text.extend_from_slice(&g_text.bytes);
+        offsets.push(g);
+        moved.push((g_va, g));
+    }
+    let mut decoder = iced_x86::Decoder::with_ip(32, &f_text.bytes, f_text.va, 0);
+    for ins in decoder.iter() {
+        let target = ins.near_branch_target();
+        let Some(&(_, g)) = moved.iter().find(|&&(va, _)| va == target) else { continue };
+        if ins.mnemonic() == iced_x86::Mnemonic::Call {
+            let at = (ins.ip() - f_text.va) as usize;
+            assert_eq!(text[at], 0xE8, "a direct `call rel32`");
+            let rel = (g as i64 - (at as i64 + 5)) as i32;
+            text[at + 1..at + 5].copy_from_slice(&rel.to_le_bytes());
+        }
+    }
+    (text, offsets)
+}
+
 /// MSVC x86 /O2 compiles `g(buf[i - 4], v)` (`v` volatile) to `push ebx;
 /// push esi; push edi` after `sub esp`, the push of `v`, then the indexed
 /// `push [esp+ecx*4]` of `buf[i-4]`: its base is the pushed argument, under
@@ -256,30 +301,7 @@ fn msvc_x86_o2_a_pushed_argument_between_a_folded_index_and_the_saves() {
         vect_image::test_input::missing(format_args!("indexed frame witness requires MSVC x86"));
         return;
     }
-    let coff = load_coff(&compile_opt(SRC, 32, "/O2").unwrap()).unwrap();
-    // `g` gets a code section of its own, a page above `f`'s: move it
-    // right after `f` (the fixture's `.text` holds 512 bytes) and retarget the
-    // call.
-    let text_of = |name: &str| {
-        let at = coff.symbol(name).unwrap();
-        let s = coff.sections.iter().find(|s| s.va <= at && at < s.va + s.bytes.len() as u64);
-        (s.unwrap(), at)
-    };
-    let ((f_text, f_va), (g_text, g_va)) = (text_of("f"), text_of("g"));
-    let f = f_va - f_text.va;
-    let mut text = f_text.bytes.clone();
-    text.resize(0x100, 0xCC);
-    let g = text.len() as u64 + (g_va - g_text.va);
-    text.extend_from_slice(&g_text.bytes);
-    let mut decoder = iced_x86::Decoder::with_ip(32, &f_text.bytes, f_text.va, 0);
-    for ins in decoder.iter() {
-        if ins.mnemonic() == iced_x86::Mnemonic::Call && ins.near_branch_target() == g_va {
-            let at = (ins.ip() - f_text.va) as usize;
-            assert_eq!(text[at], 0xE8, "a direct `call rel32`");
-            let rel = (g as i64 - (at as i64 + 5)) as i32;
-            text[at + 1..at + 5].copy_from_slice(&rel.to_le_bytes());
-        }
-    }
+    let (text, f, g) = f_and_g(SRC);
     // The shape this witnesses: a callee-saved register and then an
     // argument pushed before the indexed `esp` read.
     let mut decoder = iced_x86::Decoder::with_ip(32, &text[f as usize..], 0, 0);
@@ -301,4 +323,52 @@ fn msvc_x86_o2_a_pushed_argument_between_a_folded_index_and_the_saves() {
     let pe = pe_fixture::x86().with_text(text).build();
     let inputs: Vec<(u32, u32)> = (4..8).map(|i| (i, X)).collect();
     witness("MSVC 32 /O2 pushed argument", 32, &pe, &[ENTRY32 + g, ENTRY32 + f], &inputs);
+}
+
+/// MSVC x86 /O2 compiles `g(h(x) & 1 ? buf[i - 4] : 0, k(v))` (`v`
+/// volatile) to the saves after `sub esp`, the push of `h`'s argument before
+/// the branch of the conditional, `buf[i-4]` folded into `[esp+edi*4]` on
+/// one arm (based at the lowest save), and in the join block `push; call k`
+/// with no cleanup, `push eax; push edi; call g; add esp, 0Ch`. The signed
+/// index reaches below its base the slot all three pushes write — `h`'s
+/// argument in one block, `k`'s and `g`'s in another: each is proven an
+/// argument by a call after it in its block (`k`'s by `g`'s cleanup), so the
+/// object is printed and every call keeps its argument.
+#[test]
+fn msvc_x86_o2_one_slot_pushed_for_calls_in_two_blocks() {
+    const SRC: &str = "__declspec(noinline) int g(int a, int b) { return (a - b) ^ 7; }\n\
+                       __declspec(noinline) int h(int a) { return a + 0x31; }\n\
+                       __declspec(noinline) int k(int a) { return a ^ 0x55; }\n\
+                       int f(int i, int x) {\n    int buf[4];\n    volatile int v = x ^ 5;\n    \
+                       int p = x * 3, q = x ^ i, r = i * 5;\n    buf[0] = p; buf[1] = q; \
+                       buf[2] = r; buf[3] = x + 1;\n    \
+                       return g(h(x) & 1 ? buf[i - 4] : 0, k(v)) + p * q + (p ^ r) * q;\n}\n";
+    if find_msvc(32).is_none() {
+        vect_image::test_input::missing(format_args!("indexed frame witness requires MSVC x86"));
+        return;
+    }
+    let (text, at) = functions(SRC, &["f", "g", "h", "k"]);
+    let f = at[0];
+    // The shape this witnesses: a push before the conditional branch, and
+    // after it a call followed by a push — no cleanup between.
+    let mut decoder = iced_x86::Decoder::with_ip(32, &text[f as usize..], 0, 0);
+    let (mut pushed, mut branch, mut deferred, mut call) = (false, false, false, false);
+    for ins in decoder.iter().take(96) {
+        use iced_x86::{FlowControl, Mnemonic};
+        match ins.mnemonic() {
+            Mnemonic::Push if branch && call => deferred = true,
+            Mnemonic::Push => pushed = true,
+            Mnemonic::Call => call = branch,
+            _ if ins.flow_control() == FlowControl::ConditionalBranch => branch = pushed,
+            _ => call = false,
+        }
+        if deferred {
+            break;
+        }
+    }
+    assert!(deferred, "MSVC no longer pushes across the branch with a deferred cleanup");
+    let pe = pe_fixture::x86().with_text(text).build();
+    let inputs: Vec<(u32, u32)> = (4..8).flat_map(|i| [(i, X), (i, X ^ 1)]).collect();
+    let entries = [ENTRY32 + at[1], ENTRY32 + at[2], ENTRY32 + at[3], ENTRY32 + f];
+    witness("MSVC 32 /O2 pushes in two blocks", 32, &pe, &entries, &inputs);
 }

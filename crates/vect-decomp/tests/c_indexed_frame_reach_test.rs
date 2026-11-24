@@ -491,11 +491,11 @@ fn x64_realigned_a_base_at_the_aligned_end_keeps_the_frame_lost() {
 
 /// Win64 small frame: `a[0]`, `a[1]` at `rsp+20h`, `rsp+24h`, written before
 /// `call g` and read only by `end[i]` (`[rsp+rcx*4+28h]`, `movsxd`). Both lie
-/// in the call's eight-position window; `a[1]` is at no argument position
-/// and is reached; `a[0]` may be a fifth argument or the array's element,
-/// which nothing tells apart: the printer refuses.
+/// in the bytes of the call's fifth argument position: they may be its
+/// argument (its two halves) or the array's elements, which nothing tells
+/// apart — neither is reached, and the printer refuses.
 #[test]
-fn x64_a_local_in_a_call_window_below_a_signed_index_is_reached_or_refused() {
+fn x64_a_local_in_a_call_window_below_a_signed_index_is_refused() {
     let f: Code = |a| {
         a.sub(rsp, 0x38)?;
         a.mov(dword_ptr(rsp + 0x20), 1)?;
@@ -507,7 +507,9 @@ fn x64_a_local_in_a_call_window_below_a_signed_index_is_reached_or_refused() {
         a.ret()
     };
     let frame = frame64(f);
-    assert!(at(&frame, -0x14).reached, "{:?}", at(&frame, -0x14));
+    for k in [-0x18, -0x14] {
+        assert!(!at(&frame, k).reached, "{:?}", at(&frame, k));
+    }
     assert!(frame.indexed.iter().any(|o| o.doubtful), "{:?}", frame.indexed);
     let c = printed(64, f);
     assert!(refused(&c), "{:?}\n{}", c.diagnostics, c.text);

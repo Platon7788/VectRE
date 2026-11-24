@@ -6,9 +6,11 @@ use super::*;
 
 mod index_sign;
 mod reach;
+mod roles;
 
 pub use reach::IndexedObject;
 use reach::reach;
+use roles::Role;
 
 // ── Шаги 3 и 6: доступы и слоты ──────────────────────────────────────────
 
@@ -210,15 +212,13 @@ struct Building {
     unowned: bool,
     /// Every exact-address write is a `push` ([`pushed`]).
     pushed: bool,
-    /// Written only for a call: exact-address writes, each owned by a call
-    /// whose outgoing area ([`outgoing_area`]) holds the slot, and no
-    /// exact-address read — a pushed argument, or a local the window takes
-    /// in. Never a slot of data ([`Building::data`]).
-    call_written: bool,
-    /// A call it is written for takes it as a stack argument
-    /// ([`reach::takes`]): `Some(proven)`, proven by the bytes removed after
-    /// an x86 call; `None` — no argument.
-    arg: Option<bool>,
+    /// Indexed reads and writes merged into the slot (their base lies in
+    /// it): a proven argument gives the reads back ([`reach()`]).
+    indexed_reads: u32,
+    indexed_writes: u32,
+    /// What the slot is to an indexed object's walk ([`roles::roles`]);
+    /// set only when the function has an indexed access.
+    role: Role,
 }
 
 impl Building {
@@ -227,10 +227,9 @@ impl Building {
         self.save_like || matches!(self.slot.kind, SlotKind::Saved { .. })
     }
 
-    /// A slot of data — named by an exact address, no save, not written
-    /// only for a call.
-    fn data(&self) -> bool {
-        self.known && !self.save() && !self.call_written
+    /// One past the slot's last byte.
+    fn end(&self) -> i64 {
+        self.slot.offset.saturating_add(i64::from(self.slot.size))
     }
 
     fn own(&mut self, owner: Option<usize>) {
@@ -271,6 +270,9 @@ pub(super) fn slots(
                 last.slot.indexed |= a.indexed;
                 last.slot.maybe |= a.maybe;
                 last.known |= known;
+                let direct = a.indexed && !a.maybe;
+                last.indexed_reads += u32::from(direct && !a.write);
+                last.indexed_writes += u32::from(direct && a.write);
                 if a.write {
                     last.slot.writes += 1;
                     last.stored.push(a.stored);
@@ -305,8 +307,9 @@ pub(super) fn slots(
                     known_reads: u32::from(!a.write && known),
                     unowned: a.write && known && a.owner.is_none(),
                     pushed: !(a.write && known) || a.pushed,
-                    call_written: false,
-                    arg: None,
+                    indexed_reads: u32::from(a.indexed && !a.maybe && !a.write),
+                    indexed_writes: u32::from(a.indexed && !a.maybe && a.write),
+                    role: Role::Bytes,
                 };
                 if a.write {
                     b.own(a.owner);
@@ -318,17 +321,10 @@ pub(super) fn slots(
     for b in &mut building {
         b.slot.kind = classify(ssa, abi, rel, defs, calls, &b.slot, &b.stored);
         b.save_like = saved_reg(ssa, abi, defs, &b.known_stored).is_some();
-        let (offset, size) = (b.slot.offset, b.slot.size);
-        b.call_written = b.known
-            && b.known_reads == 0
-            && !b.known_stored.is_empty()
-            && !b.unowned
-            && b.owners.iter().any(|&c| outgoing_area(&calls[c], abi).contains(&offset));
-        if b.call_written && !b.save() {
-            let pushed = b.pushed;
-            let takes = |&c: &usize| reach::takes(&calls[c], abi, escapes, (offset, size, pushed));
-            b.arg = b.owners.iter().filter_map(takes).max();
-        }
+    }
+    if !indexed.is_empty() {
+        let teardown = super::calls::teardown_cleanups(ssa, abi);
+        roles::roles(&mut building, calls, &call_blocks(ssa, calls), abi, escapes, &teardown);
     }
     let (changed, objects) = reach(&mut building, &indexed, realign);
     if changed {
@@ -341,6 +337,22 @@ pub(super) fn slots(
     for b in building {
         out.slots.push(b.slot);
         out.owners.push(b.owners);
+    }
+    out
+}
+
+/// The SSA block of each call of `calls` (by index), `usize::MAX` for one
+/// the blocks do not hold.
+fn call_blocks(ssa: &SsaFunc, calls: &[CallSite]) -> Vec<usize> {
+    let index_of: ImageHashMap<u64, usize> =
+        calls.iter().enumerate().map(|(i, c)| (c.at, i)).collect();
+    let mut out = vec![usize::MAX; calls.len()];
+    for (bi, b) in ssa.blocks.iter().enumerate() {
+        for op in b.ops.iter().filter(|o| matches!(o.code, OpCode::Call | OpCode::CallInd)) {
+            if let Some(&c) = index_of.get(&op.addr) {
+                out[c] = bi;
+            }
+        }
     }
     out
 }

@@ -58,6 +58,42 @@ pub(super) fn call_sites(
     calls
 }
 
+/// x86: the calls (`at`, ascending) whose cleanup ([`CallSite::cleanup`])
+/// may free more than their arguments: the `add esp, N` is the last
+/// instruction of its block, or the next one is the `ret`. The frame's
+/// teardown may be merged into it (`push 3; push 2; push 1; …; push eax;
+/// call f; add esp, 10h; ret` frees the pushed locals too), so it proves no
+/// argument bytes (`stack_slots` `roles`).
+pub(super) fn teardown_cleanups(ssa: &SsaFunc, abi: &Abi) -> Vec<u64> {
+    let mut out = Vec::new();
+    if abi.bits != 32 {
+        return out;
+    }
+    for b in &ssa.blocks {
+        let ret_addr = b.ops.iter().find(|o| o.code == OpCode::Return).map(|o| o.addr);
+        for (i, op) in b.ops.iter().enumerate() {
+            if !matches!(op.code, OpCode::Call | OpCode::CallInd) {
+                continue;
+            }
+            let Some(p) = pop_after(ssa, abi, &b.ops, i) else { continue };
+            let at = b.ops[p].addr;
+            // The same first SP write after the pop as `cleanup_after`.
+            let Some(n) =
+                b.ops[p + 1..].iter().position(|o| o.addr != at && writes_sp(ssa, abi, o))
+            else {
+                continue;
+            };
+            let cleanup = b.ops[p + 1 + n].addr;
+            let next = b.ops[p + 2 + n..].iter().find(|o| o.addr != cleanup).map(|o| o.addr);
+            if next.is_none() || next == ret_addr {
+                out.push(op.addr);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 /// Операция построителя за вызовом `ops[call]`: первая после него с выходом
 /// в слот SP и адресом вызова (`sp += ptr + purge`); `None`, если версия SP
 /// после вызова мертва и DCE её снял.

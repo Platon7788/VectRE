@@ -24,48 +24,12 @@ pub struct IndexedObject {
     /// Every access at `base` has an index proven non-negative
     /// (`index_sign`): nothing below `base` is reached.
     pub above_only: bool,
-    /// Below `base` the object met a slot a call may take as a stack
-    /// argument, but nothing proves it does (Win64, or no bytes removed after
-    /// the x86 call): an argument is skipped, a local in the window is a
-    /// byte the access may read. The printer refuses.
+    /// The walk met a slot it cannot place (a call may take it as a stack
+    /// argument, and nothing proves it does or does not), a
+    /// proven argument holding the base is overwritten by an indexed store,
+    /// or the object holds nothing but proven arguments: the printer
+    /// refuses.
     pub doubtful: bool,
-}
-
-/// The call `c` may take the slot `(offset, size, every write is a push)`
-/// as a stack argument: it lies in the call's argument area
-/// ([`argument_area`]) at a position (`[sp + shadow + ptr·i]`), no wider than
-/// the position or (x86) a whole number of them (a pushed `double`).
-/// `Some(proven)`, `None` — no argument.
-///
-/// On x86 an argument is pushed: a slot written otherwise (`mov [esp+4],
-/// x`, `mov [esp], x` over `sub esp` — a local as often, the frame's bytes
-/// a teardown `add esp, N` removes) is counted a local. It is proven
-/// within the bytes removed right after the call (`add esp, N` or `ret N`,
-/// as `high::args` `placed_by_call`), no argument beyond them, and only fits
-/// the window when none are removed. Win64 writes its arguments like its
-/// locals (`mov [rsp+20h], r8d`), and nothing bounds them: it only fits.
-pub(super) fn takes(
-    c: &CallSite,
-    abi: &Abi,
-    escapes: &[Rel],
-    (offset, size, pushed): (i64, u32, bool),
-) -> Option<bool> {
-    let area = argument_area(c, abi, escapes);
-    let ptr = i64::from(abi.ptr);
-    let rel = offset.checked_sub(area.start)?;
-    let size = i64::from(size);
-    let x86 = abi.bits == 32;
-    if !area.contains(&offset) || rel % ptr != 0 || (size > ptr && !(x86 && size % ptr == 0)) {
-        return None;
-    }
-    let removed = i64::from(c.cleanup.max(c.purge));
-    match removed {
-        _ if !x86 => Some(false),
-        _ if !pushed => None,
-        0 => Some(false),
-        _ if rel.saturating_add(size) <= removed => Some(true),
-        _ => None,
-    }
 }
 
 /// An `Indexed(k)` access (`[esp+ecx*4+k]`) touches an unknown element of
@@ -81,23 +45,26 @@ pub(super) fn takes(
 /// counts it (`c_print` `var_stack_offset`) — and the entry region above
 /// `a`; the incoming arguments, with no top.
 ///
-/// Above `k`, up to the region's top. A `Cookie` or the return address ends
-/// the object; so does a save slot above a slot of data ([`Building::data`]):
-/// no array runs past a callee-saved save or the /GS cookie above it. Saves
-/// before the first data slot do not: MSVC x86 /O2 pushes callee-saved
-/// registers after `sub esp, N`, below the locals, and folds a negative
-/// displacement into the base (`buf[i-2]` is `[esp+ecx*4]`), so `k` lies in
-/// or under the save area and the array above it. A slot written only for a
-/// call ([`Building::call_written`], a pushed argument under the saves:
-/// `f(a, buf[i-5])`) is no data either; before the first data slot one a
-/// call is proven to take as its argument is skipped, not reached, and
-/// stays the argument.
+/// Each slot met plays its [`Role`]. Above `k`, up to the region's top: a
+/// wall ends the object; so does a save above a slot of data — no array
+/// runs past a callee-saved save or the /GS cookie above it. Saves before
+/// the first slot of data do not: MSVC x86 /O2 pushes callee-saved registers
+/// after `sub esp, N`, below the locals, and folds a negative displacement
+/// into the base (`buf[i-2]` is `[esp+ecx*4]`), so `k` lies in or under the
+/// save area and the array above it. Below `k`, unless the index is proven
+/// non-negative ([`index_sign`]): down to the region's bottom, stopping at a
+/// save or a wall. Both ways a proven argument (`f(a, buf[i-5])`: pushed
+/// under the saves) is skipped, not reached — no C object holds the
+/// callee's arguments — and stays the argument; a doubt makes the object
+/// [`IndexedObject::doubtful`] and is skipped too.
 ///
-/// Below `k`, unless the index is proven non-negative ([`index_sign`]):
-/// down to the region's bottom, stopping at a save, a cookie or the return
-/// address. A slot a call takes as its argument ([`takes`]) is skipped — no
-/// C object holds the callee's arguments; one not proven so makes the object
-/// [`IndexedObject::doubtful`].
+/// A proven argument holding `k` (`push 9; mov eax, [esp+ecx*4]`: the base
+/// folded onto it) gives back the indexed reads merged into it, so it stays
+/// the call's argument; an indexed store into it makes the object doubtful.
+/// So does an object that, besides proven arguments at or above `k`, holds
+/// no slot of data and reaches no slot: `push 3; push 2; push 1`
+/// initialising a local array looks like the arguments a cleanup removes,
+/// and nothing then holds the array.
 pub(super) fn reach(
     building: &mut [Building],
     indexed: &[(i64, bool, bool)],
@@ -123,43 +90,62 @@ pub(super) fn reach(
             }
             changed = true;
         };
+        // The slot holding `k` (the access itself is one of its accesses).
         let first = building.partition_point(|b| b.slot.offset <= k);
         let own = first.checked_sub(1);
-        let mut seen = own.is_some_and(|i| building[i].data());
+        let own_role = own.map(|i| (building[i].role, building[i].indexed_writes));
+        let mut seen = matches!(own_role, Some((Role::Data, _)));
+        let mut doubtful = matches!(own_role, Some((Role::Doubt, _) | (Role::Arg, 1..)));
+        // A proven argument at or above `k` skipped, and some slot held.
+        let mut skipped = matches!(own_role, Some((Role::Arg, _)));
+        let mut held = seen;
         let mut top = (hi != i64::MAX).then_some(hi);
         for b in &mut building[first..] {
             if b.slot.offset >= hi {
                 break;
             }
-            let wall = matches!(b.slot.kind, SlotKind::Cookie | SlotKind::ReturnAddress);
-            if wall || (seen && b.save()) {
-                top = Some(b.slot.offset);
-                break;
+            match b.role {
+                Role::Wall => {}
+                Role::Save if seen => {}
+                Role::Save => continue,
+                Role::Arg => {
+                    skipped = true;
+                    continue;
+                }
+                Role::Doubt => {
+                    doubtful = true;
+                    continue;
+                }
+                Role::Data | Role::Bytes => {
+                    seen |= b.role == Role::Data;
+                    held = true;
+                    mark(b);
+                    continue;
+                }
             }
-            if b.save() || (!seen && b.arg == Some(true)) {
-                continue;
-            }
-            mark(b);
-            seen |= b.data();
+            top = Some(b.slot.offset);
+            break;
         }
-        let (mut low, mut doubtful) = (k, false);
+        let mut low = k;
         if !above_only {
             low = own.map_or(k, |i| building[i].slot.offset.min(k));
             for b in building[..own.unwrap_or(0)].iter_mut().rev() {
-                if b.slot.offset < lo
-                    || b.save()
-                    || matches!(b.slot.kind, SlotKind::Cookie | SlotKind::ReturnAddress)
-                {
+                if b.slot.offset < lo {
                     break;
                 }
-                if let Some(proven) = b.arg {
-                    doubtful |= !proven;
-                    continue;
+                match b.role {
+                    Role::Wall | Role::Save => break,
+                    Role::Arg => {}
+                    Role::Doubt => doubtful = true,
+                    Role::Data | Role::Bytes => {
+                        held = true;
+                        mark(b);
+                        low = b.slot.offset;
+                    }
                 }
-                mark(b);
-                low = b.slot.offset;
             }
         }
+        doubtful |= skipped && !held;
         let o = objects.entry(k).or_insert(IndexedObject {
             base: k,
             low,
@@ -170,6 +156,13 @@ pub(super) fn reach(
         o.low = o.low.min(low);
         o.above_only &= above_only;
         o.doubtful |= doubtful;
+    }
+    for b in building.iter_mut() {
+        if b.role == Role::Arg && b.indexed_writes == 0 && b.indexed_reads > 0 {
+            b.slot.reads -= b.indexed_reads;
+            b.indexed_reads = 0;
+            changed = true;
+        }
     }
     (changed, objects.into_values().collect())
 }

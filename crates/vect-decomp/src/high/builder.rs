@@ -36,8 +36,19 @@ impl<'a> Builder<'a> {
             merge_writes: Vec::new(),
             callee_writes: Vec::new(),
             tail_arg_stores: Vec::new(),
+            indexed_loads: Vec::new(),
+            indexed_stores: Vec::new(),
             param_slots: ParamSlots::new(ssa, frame, abi, self_sig),
         }
+    }
+
+    /// The frame's object of an access through `addr` when it is
+    /// `Rel::Indexed(k)` ([`HighFunc::indexed_loads`]).
+    pub(super) fn indexed_object(&self, addr: Option<&Operand>) -> Option<IndexedObject> {
+        let Some(Operand::Value(v)) = addr else { return None };
+        let Some(Rel::Indexed(k)) = self.frame.rel.get(v.index()) else { return None };
+        let objects = &self.frame.indexed;
+        objects.binary_search_by_key(k, |o| o.base).ok().map(|i| objects[i])
     }
 
     fn def_op(&self, index: usize) -> Option<&'a SsaOp> {
@@ -408,7 +419,11 @@ impl<'a> Builder<'a> {
                 };
                 let size = op.output.map(|o| self.ssa.values[o.index()].size).unwrap_or(0);
                 let class = alias_of(self.frame, op.inputs.first());
-                self.intern(ExprKind::Load { addr, size, class })
+                let load = self.intern(ExprKind::Load { addr, size, class });
+                if let Some(o) = self.indexed_object(op.inputs.first()) {
+                    self.indexed_loads.push((load, o));
+                }
+                load
             }
             code => {
                 let args: SmallVec<[ExprId; 2]> =
