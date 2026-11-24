@@ -544,6 +544,7 @@ fn a_parameter_position_past_the_ceiling_is_dropped_with_a_diagnostic() {
         balanced: true,
         realign: None,
         choices: Vec::new(),
+        indexed: Vec::new(),
     };
     let p = infer_signature(&ssa, &far, &abi, &[], &[], budget());
     assert!(p.value.count() <= 64, "потолок: {}", p.value.count());

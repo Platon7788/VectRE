@@ -193,8 +193,9 @@ mod stack_slots;
 use calls::call_sites;
 pub use choice::Choice;
 pub use realign::Realign;
+pub use stack_slots::IndexedObject;
 pub(crate) use stack_slots::frame_escapes;
-use stack_slots::{slots, stack_args};
+use stack_slots::{Slots, slots, stack_args};
 
 /// Отношение значения к SP на входе.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,6 +287,8 @@ pub struct Frame {
     /// Значения с `Lost`, которые на деле — одно из известных мест кадра
     /// или адрес не в кадр ([`Choice`]), по возрастанию `value`.
     pub choices: Vec<Choice>,
+    /// The object of each `Indexed(k)` base (step 6), by ascending `k`.
+    pub indexed: Vec<IndexedObject>,
 }
 
 impl Frame {
@@ -303,6 +306,7 @@ impl Frame {
             balanced: false,
             realign: None,
             choices: Vec::new(),
+            indexed: Vec::new(),
         }
     }
 
@@ -463,13 +467,15 @@ pub fn analyze_frame_with(
     let mut calls = call_sites(ssa, abi, &rel, &defs);
     let Exits { returns, tails, purge, balanced } =
         exits(ssa, abi, &rel, &defs, noreturn_calls, &mut diagnostics);
-    let Slots { slots, owners } =
-        slots(ssa, abi, &rel, &choices, &defs, &calls, realign.as_ref(), &mut diagnostics);
     let escapes = frame_escapes(ssa, abi, &rel, &choices);
+    let at = (calls.as_slice(), escapes.as_slice());
+    let Slots { slots, owners, indexed } =
+        slots(ssa, abi, &rel, &choices, &defs, at, realign.as_ref(), &mut diagnostics);
     for (i, c) in calls.iter_mut().enumerate() {
         c.stack_args = stack_args(&slots, &owners, i, c, abi, &escapes);
     }
-    let frame = Frame { rel, slots, calls, returns, tails, purge, balanced, realign, choices };
+    let frame =
+        Frame { rel, slots, calls, returns, tails, purge, balanced, realign, choices, indexed };
     if balanced && diagnostics.is_empty() {
         Partial::complete(frame)
     } else {
@@ -975,12 +981,4 @@ fn sp_before(ssa: &SsaFunc, abi: &Abi, rel: &[Rel], b: &SsaBlock, before: usize)
         }
     }
     sp
-}
-/// Слоты кадра и, по тому же индексу, точки вызова, которым принадлежат
-/// записи в каждый слот (R13). Отдельной парой, а не полем [`Slot`]: это
-/// внутренняя связь доступа с вызовом, а не свойство слота, о котором
-/// рассказывают наружу.
-struct Slots {
-    slots: Vec<Slot>,
-    owners: Vec<Vec<usize>>,
 }

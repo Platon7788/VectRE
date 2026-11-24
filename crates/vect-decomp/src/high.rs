@@ -23,7 +23,7 @@ use crate::Partial;
 use crate::abi::Abi;
 use crate::budget::{Budget, Meter};
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
-use crate::frame::{Frame, Rel, SlotKind};
+use crate::frame::{Frame, IndexedObject, Rel, SlotKind};
 use crate::signature::{
     Confidence, ParamLoc, Signature, SiteCtx, ValueKind, caller_site_in, reaching_in,
 };
@@ -285,11 +285,17 @@ pub struct HighFunc {
     /// `None` otherwise and for a High built by hand. A foreign body merged
     /// into the CFG may bring its own `ret N`: a disagreement unbalances.
     pub balanced_purge: Option<u32>,
-    /// A realigned frame: offsets below this (`base - align` of
-    /// [`crate::frame::Realign`]) count from the aligned SP, those at or above it
-    /// from SP at entry. The printer bounds an escaped address's C object
-    /// within one of the two regions.
+    /// A realigned frame: offsets at or below this (`base - align` of
+    /// [`crate::frame::Realign`]) count from the aligned SP — this one is the
+    /// aligned SP itself, one past the aligned region's top array — those
+    /// above it from SP at entry. The printer bounds an escaped address's C
+    /// object within one of the two regions.
     pub aligned_end: Option<i64>,
+    /// The frame's object of each indexed base ([`crate::frame::Frame::indexed`]):
+    /// the printer's C array of an indexed access holds the same bytes.
+    /// Empty for a High built by hand: the printer then refuses an indexed
+    /// frame access.
+    pub indexed_objects: Vec<IndexedObject>,
     /// Single-width divisions the printer's narrowing built from x86
     /// double-width ones whose operands it proved extensions (`c_print`'s
     /// `narrow_divisions`), ascending: the C operation of the single width,
@@ -322,6 +328,7 @@ impl HighFunc {
             frame_top_known: false,
             balanced_purge: None,
             aligned_end: None,
+            indexed_objects: Vec::new(),
             narrow_divisions: Vec::new(),
         }
     }
@@ -539,6 +546,7 @@ pub fn build_high(
         frame_top_known: frame.realign.is_none(),
         balanced_purge: frame.purge.filter(|_| frame.balanced),
         aligned_end: frame.realign.as_ref().map(|r| r.base - r.align),
+        indexed_objects: frame.indexed.clone(),
         narrow_divisions: Vec::new(),
     };
     // Без сведений кадра печать судит по имени регистра — не смешивать.

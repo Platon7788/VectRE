@@ -72,11 +72,6 @@ pub(super) struct FrameUse {
     dead_address_slots: HashSet<i64>,
     /// Слоты сохранения callee-saved ([`saves::Saves`]).
     pub saves: saves::Saves,
-    /// The save slots found with the indexed objects' starts and stack terms
-    /// untaken: the base of an indexed access in the save area
-    /// (`[esp+ecx*4]` at the lowest push) is no slot of data
-    /// ([`Self::indexed_top`]).
-    index_saves: saves::Saves,
     /// An escaped incoming-argument offset of the `va_start` shape
     /// ([`va::va_start`]): the callee reads on into the caller's stack
     /// arguments, which the C does not hold, so the printer refuses
@@ -313,12 +308,6 @@ impl FrameUse {
             fu.memory.access(k, size);
         }
         let spilled = va::own_spills(high, abi);
-        if !fu.indexed.is_empty() {
-            let starts: BTreeSet<i64> = fu.indexed.iter().flat_map(|x| [x.0, x.1]).collect();
-            let untaken = fu.taken.difference(&starts).copied().collect();
-            fu.index_saves = saves::Saves::find(high, st, abi, &untaken);
-            fu.lower_indexed(high);
-        }
         // A bare stack pointer stored into an escaped object is reachable
         // through it: it escapes too, and its own object may take in more
         // slots — until no stored one lies inside an object.

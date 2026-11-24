@@ -352,3 +352,283 @@ fn x64_an_indexed_home_area_read_is_refused_unless_the_index_is_non_negative() {
     });
     assert!(!refused(&unsigned), "{:?}\n{}", unsigned.diagnostics, unsigned.text);
 }
+
+fn frame64(f: Code) -> Frame {
+    analyze_frame(&build(64, f), &Abi::for_bits(64), budget()).value
+}
+
+/// x86 /O2 `f(a, buf[i-5])`: `sub esp, 16; push esi; push edi`, `buf[0]`
+/// at −16 and `buf[2]` at −8, then `push 9` (−28, the argument `a`) and the
+/// indexed read `[esp+ecx*4-8]` based at −36, under the pushed argument
+/// `push eax` (−32) and the saves. The pushed arguments are no data: the
+/// object runs through them and the saves to `buf`, and both stay the
+/// call's arguments.
+fn pushed_argument_under_the_saves(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.sub(esp, 16)?;
+    a.mov(dword_ptr(esp + 8), 3)?;
+    a.mov(dword_ptr(esp), 1)?;
+    a.push(esi)?;
+    a.push(edi)?;
+    a.mov(ecx, dword_ptr(esp + 28))?;
+    a.push(9)?;
+    a.mov(eax, dword_ptr(esp + ecx * 4 - 8))?;
+    a.push(eax)?;
+    a.call(0x40_2000)?;
+    a.add(esp, 8)?;
+    a.pop(edi)?;
+    a.pop(esi)?;
+    a.add(esp, 16)?;
+    a.ret()
+}
+
+#[test]
+fn x86_o2_a_pushed_argument_under_the_saves_is_no_data_of_the_object() {
+    let frame = frame32(pushed_argument_under_the_saves);
+    for k in [-16, -8] {
+        assert!(at(&frame, k).reached && at(&frame, k).reads == 1, "{:?}", at(&frame, k));
+    }
+    for k in [-32, -28] {
+        assert!(!at(&frame, k).reached, "{:?}", at(&frame, k));
+    }
+    assert_eq!(frame.calls[0].stack_args.len(), 2, "{:?}", frame.calls);
+    let c = printed(32, pushed_argument_under_the_saves);
+    let t = &c.text;
+    assert!(!refused(&c), "{:?}\n{t}", c.diagnostics);
+    assert!(t.contains("uint8_t __vect_frame_s_m36[36]; /* frame top: 0 */"), "{t}");
+}
+
+/// The same with `buf[i-4]` read right after `push 9`: the base, −28, is the
+/// pushed argument's own slot, which is no data either.
+fn based_at_a_pushed_argument(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.sub(esp, 16)?;
+    a.mov(dword_ptr(esp + 8), 3)?;
+    a.mov(dword_ptr(esp), 1)?;
+    a.push(esi)?;
+    a.push(edi)?;
+    a.mov(ecx, dword_ptr(esp + 28))?;
+    a.push(9)?;
+    a.mov(eax, dword_ptr(esp + ecx * 4))?;
+    a.push(eax)?;
+    a.call(0x40_2000)?;
+    a.add(esp, 8)?;
+    a.pop(edi)?;
+    a.pop(esi)?;
+    a.add(esp, 16)?;
+    a.ret()
+}
+
+#[test]
+fn x86_o2_a_base_at_a_pushed_argument_reaches_the_locals_above_the_saves() {
+    let frame = frame32(based_at_a_pushed_argument);
+    for k in [-16, -8] {
+        assert!(at(&frame, k).reached && at(&frame, k).reads == 1, "{:?}", at(&frame, k));
+    }
+    let c = printed(32, based_at_a_pushed_argument);
+    let t = &c.text;
+    assert!(!refused(&c), "{:?}\n{t}", c.diagnostics);
+    assert!(t.contains("/* frame top: 0 */"), "{t}");
+}
+
+/// A realigned frame (`and esp, -16`; the aligned region ends at −20) with
+/// `end[i]` based at the aligned region's end itself (`[esp+ecx*4+16]`
+/// over `buf` at −36..−20, after a call): the realignment model takes no
+/// aligned access at or above the region's end (`realign` `sound`), so the
+/// frame keeps the SP lost and says so, rather than placing the base in
+/// either region — no reach, no C object to disagree on.
+fn realigned_one_past(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.push(ebp)?;
+    a.mov(ebp, esp)?;
+    a.and(esp, -16)?;
+    a.sub(esp, 16)?;
+    a.mov(dword_ptr(esp), 1)?;
+    a.mov(dword_ptr(esp + 4), 2)?;
+    a.mov(dword_ptr(esp + 8), 3)?;
+    a.mov(dword_ptr(esp + 12), 4)?;
+    a.push(5)?;
+    a.call(0x40_2000)?;
+    a.add(esp, 4)?;
+    a.mov(ecx, dword_ptr(ebp + 8))?;
+    a.mov(eax, dword_ptr(esp + ecx * 4 + 16))?;
+    a.mov(esp, ebp)?;
+    a.pop(ebp)?;
+    a.ret()
+}
+
+fn lost_sp(bits: u32, f: Code) {
+    let frame = analyze_frame(&build(bits, f), &Abi::for_bits(bits), budget());
+    assert!(frame.value.realign.is_none(), "{:?}", frame.value);
+    assert!(
+        frame.diagnostics.iter().any(|d| d.kind == DiagnosticKind::FrameUnbalanced),
+        "{:?}",
+        frame.diagnostics
+    );
+}
+
+#[test]
+fn x86_realigned_a_base_at_the_aligned_end_keeps_the_frame_lost() {
+    lost_sp(32, realigned_one_past);
+}
+
+/// The same on x64 (`and rsp, -32`, a `movsxd` index, `buf` at −56..−40).
+#[test]
+fn x64_realigned_a_base_at_the_aligned_end_keeps_the_frame_lost() {
+    lost_sp(64, |a| {
+        a.push(rbp)?;
+        a.mov(rbp, rsp)?;
+        a.and(rsp, -32)?;
+        a.sub(rsp, 48)?;
+        a.mov(dword_ptr(rsp + 32), 1)?;
+        a.mov(dword_ptr(rsp + 36), 2)?;
+        a.mov(dword_ptr(rsp + 40), 3)?;
+        a.mov(dword_ptr(rsp + 44), 4)?;
+        a.movsxd(rcx, ecx)?;
+        a.mov(eax, dword_ptr(rsp + rcx * 4 + 48))?;
+        a.mov(rsp, rbp)?;
+        a.pop(rbp)?;
+        a.ret()
+    });
+}
+
+/// Win64 small frame: `a[0]`, `a[1]` at `rsp+20h`, `rsp+24h`, written before
+/// `call g` and read only by `end[i]` (`[rsp+rcx*4+28h]`, `movsxd`). Both lie
+/// in the call's eight-position window; `a[1]` is at no argument position
+/// and is reached; `a[0]` may be a fifth argument or the array's element,
+/// which nothing tells apart: the printer refuses.
+#[test]
+fn x64_a_local_in_a_call_window_below_a_signed_index_is_reached_or_refused() {
+    let f: Code = |a| {
+        a.sub(rsp, 0x38)?;
+        a.mov(dword_ptr(rsp + 0x20), 1)?;
+        a.mov(dword_ptr(rsp + 0x24), 2)?;
+        a.call(0x40_2000)?;
+        a.movsxd(rcx, ebx)?;
+        a.mov(eax, dword_ptr(rsp + rcx * 4 + 0x28))?;
+        a.add(rsp, 0x38)?;
+        a.ret()
+    };
+    let frame = frame64(f);
+    assert!(at(&frame, -0x14).reached, "{:?}", at(&frame, -0x14));
+    assert!(frame.indexed.iter().any(|o| o.doubtful), "{:?}", frame.indexed);
+    let c = printed(64, f);
+    assert!(refused(&c), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// x86 /O2 small frame: `a[0]`, `a[1]` at −12, −8 written before a call,
+/// read only by `end[i]` (`[esp+ecx*4+8]`). The call's `add esp, 4` proves
+/// it takes one argument (−16): the locals above it are reached, and their
+/// stores stay. Values pushed for a call with no `add esp` after it (an
+/// `ebp` frame left by `mov esp, ebp`, a `stdcall` callee whose `ret N` is
+/// not known) may be its arguments or locals a `push` allocated: below a
+/// signed index the printer refuses.
+#[test]
+fn x86_locals_in_a_call_window_below_a_signed_index_are_reached_or_refused() {
+    let proven: Code = |a| {
+        a.sub(esp, 12)?;
+        a.mov(dword_ptr(esp), 1)?;
+        a.mov(dword_ptr(esp + 4), 2)?;
+        a.push(7)?;
+        a.call(0x40_2000)?;
+        a.add(esp, 4)?;
+        a.mov(ecx, dword_ptr(esp + 16))?;
+        a.mov(eax, dword_ptr(esp + ecx * 4 + 8))?;
+        a.add(esp, 12)?;
+        a.ret()
+    };
+    let frame = frame32(proven);
+    for k in [-12, -8] {
+        let s = at(&frame, k);
+        assert!(s.reached && s.kind == SlotKind::Local, "{s:?}");
+    }
+    assert!(!at(&frame, -16).reached, "{:?}", at(&frame, -16));
+    assert_eq!(frame.calls[0].stack_args.len(), 1, "{:?}", frame.calls);
+    let c = printed(32, proven);
+    assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
+    let unproven: Code = |a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 4)?;
+        a.push(2)?;
+        a.push(1)?;
+        a.call(0x40_2000)?;
+        a.mov(ecx, dword_ptr(ebp + 8))?;
+        a.mov(eax, dword_ptr(esp + ecx * 4 + 12))?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let frame = frame32(unproven);
+    assert_eq!(frame.calls[0].cleanup, 0, "{:?}", frame.calls);
+    assert!(frame.indexed.iter().any(|o| o.doubtful), "{:?}", frame.indexed);
+    let c = printed(32, unproven);
+    assert!(refused(&c), "{:?}\n{}", c.diagnostics, c.text);
+}
+
+/// MSVC x86 with an EH frame stores the stack pointer after the saves (`mov
+/// [ebp-4], esp`, the `SavedEsp`), which takes the lowest save's address:
+/// the printer's save slots leave it out, the frame keeps it a save. An
+/// indexed read based at it (`f(x, buf[i-3])`, `[esp+ecx*4+4]` after `push
+/// edx`) is one object up to the save of `ebp` in both: `buf` at −24..−12,
+/// the saved SP at −8.
+fn saved_sp_over_the_saves(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.push(ebp)?;
+    a.mov(ebp, esp)?;
+    a.sub(esp, 20)?;
+    a.push(ebx)?;
+    a.push(esi)?;
+    a.push(edi)?;
+    a.mov(dword_ptr(ebp - 4), esp)?;
+    a.mov(dword_ptr(ebp - 20), 1)?;
+    a.mov(ecx, dword_ptr(ebp + 8))?;
+    a.mov(edx, dword_ptr(ebp + 12))?;
+    a.push(edx)?;
+    a.mov(eax, dword_ptr(esp + ecx * 4 + 4))?;
+    a.push(eax)?;
+    a.call(0x40_2000)?;
+    a.add(esp, 8)?;
+    a.pop(edi)?;
+    a.pop(esi)?;
+    a.pop(ebx)?;
+    a.mov(esp, ebp)?;
+    a.pop(ebp)?;
+    a.ret()
+}
+
+#[test]
+fn x86_a_save_whose_address_is_taken_ends_the_object_in_the_frame_and_the_c_alike() {
+    let frame = frame32(saved_sp_over_the_saves);
+    assert!(at(&frame, -24).reached, "{:?}", at(&frame, -24));
+    let top = frame.indexed.iter().find(|o| o.base == -36).and_then(|o| o.top);
+    assert_eq!(top, Some(-4), "{:?}", frame.indexed);
+    let c = printed(32, saved_sp_over_the_saves);
+    let t = &c.text;
+    assert!(!refused(&c), "{:?}\n{t}", c.diagnostics);
+    assert!(t.contains("uint8_t __vect_frame_s_m40[36];"), "{t}");
+}
+
+/// A long doubling chain (`add rcx, rcx` twenty times: each step one
+/// `IntAdd(v, v)`) under many indexed reads: the bit-width proof weighs
+/// each value once, not once per path (2^17 a read before). x86's `add ecx,
+/// ecx` goes through the register's `SubPiece` and `Piece` on every step,
+/// which the depth bound already cut to 2^8.
+#[test]
+fn x64_a_doubling_chain_under_many_indexed_reads_is_proven_in_linear_time() {
+    let f: Code = |a| {
+        a.mov(rcx, qword_ptr(rsp + 8))?;
+        for _ in 0..20 {
+            a.add(rcx, rcx)?;
+        }
+        a.xor(edx, edx)?;
+        for _ in 0..1500 {
+            a.mov(eax, dword_ptr(rsp + rcx * 4 - 64))?;
+            a.add(edx, eax)?;
+        }
+        a.mov(eax, edx)?;
+        a.ret()
+    };
+    let ssa = build(64, f);
+    let t = std::time::Instant::now();
+    let frame = analyze_frame(&ssa, &Abi::for_bits(64), budget()).value;
+    let secs = t.elapsed().as_secs_f64();
+    assert!(!frame.indexed.is_empty(), "{:?}", frame.indexed);
+    assert!(secs < 5.0, "the index proof took {secs:.1} s");
+}

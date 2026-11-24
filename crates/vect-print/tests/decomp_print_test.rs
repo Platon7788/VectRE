@@ -168,6 +168,7 @@ fn a_frame() -> Frame {
         balanced: true,
         realign: None,
         choices: Vec::new(),
+        indexed: Vec::new(),
     }
 }
 

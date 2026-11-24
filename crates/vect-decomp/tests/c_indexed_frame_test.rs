@@ -2,7 +2,7 @@
 //! escaping address) touches an unknown element of the array at its base.
 //!
 //! The frame model counts it on every slot above the base up to the region
-//! top (`frame::stack_slots` `reach_above`), so no neighbour looks unread —
+//! top (`frame::stack_slots` `reach`), so no neighbour looks unread —
 //! an `Outgoing` slot whose stores High dropped. The printer holds the
 //! array, from the lower of the printed stack term and the base up to the
 //! top, in one C byte array like an escaped object's: a known-offset

@@ -8,14 +8,17 @@
 //! stepping up from `&buf` ([`super::induction`]). Otherwise — `ecx*4` of a
 //! 32-bit `int`, `movsxd` — the index may be negative (`end[i]` with
 //! `i < 0`, `/Od`'s `neg ecx; [ebp+ecx*4-4]`), and the access reaches below
-//! `k` too ([`super::reach`]).
+//! `k` too ([`super::reach()`]).
+use std::cell::RefCell;
+
 use super::*;
 
 /// How many definitions the proof follows from one address.
 const STEPS: usize = 256;
 
 /// The proof for one function: its constant values and φ outputs, built
-/// once on the first indexed access.
+/// once on the first indexed access, and the bits of each value asked for
+/// ([`Self::bits`]).
 pub(super) struct Sign<'a> {
     ssa: &'a SsaFunc,
     abi: &'a Abi,
@@ -23,6 +26,11 @@ pub(super) struct Sign<'a> {
     defs: &'a [Option<(usize, usize)>],
     consts: Vec<Option<u64>>,
     phis: ImageHashMap<usize, (usize, usize)>,
+    /// [`Self::bits`] by value index: each value is weighed once per
+    /// function, so a shared operand (`add ecx, ecx` doubling, `imul ecx,
+    /// ecx`) costs one visit, not one per path to it — the proof is linear
+    /// in the values, however many indexed accesses ask.
+    memo: RefCell<ImageHashMap<usize, u32>>,
 }
 
 impl<'a> Sign<'a> {
@@ -38,7 +46,7 @@ impl<'a> Sign<'a> {
                 phis.insert(phi.output.index(), (bi, pi));
             }
         }
-        Sign { ssa, abi, rel, defs, consts: consts::values(ssa), phis }
+        Sign { ssa, abi, rel, defs, consts: consts::values(ssa), phis, memo: RefCell::default() }
     }
 
     /// The access at `addr` touches only `[k, …)`: each unknown term is
@@ -129,8 +137,20 @@ impl<'a> Sign<'a> {
     }
 
     /// An upper bound of the significant bits of `v` read unsigned: its
-    /// width, or less when its definition proves the top bits zero.
+    /// width, or less when its definition proves the top bits zero. Kept
+    /// per value ([`Self::memo`]): one cut at the depth bound only makes a
+    /// bound wider, never wrong.
     fn bits(&self, v: ValueId, depth: usize) -> u32 {
+        if let Some(&b) = self.memo.borrow().get(&v.index()) {
+            return b;
+        }
+        let b = self.weigh(v, depth);
+        self.memo.borrow_mut().insert(v.index(), b);
+        b
+    }
+
+    /// [`Self::bits`] from `v`'s definition.
+    fn weigh(&self, v: ValueId, depth: usize) -> u32 {
         let width = size_of(self.ssa, v).map_or(64, |s| 8 * u32::from(s));
         if depth > 16 {
             return width;

@@ -5,6 +5,10 @@ use smallvec::{SmallVec, smallvec};
 use super::*;
 
 mod index_sign;
+mod reach;
+
+pub use reach::IndexedObject;
+use reach::reach;
 
 // ── Шаги 3 и 6: доступы и слоты ──────────────────────────────────────────
 
@@ -22,6 +26,8 @@ struct Access {
     above_only: bool,
     /// Возможный доступ через выбор ([`Choice`]).
     maybe: bool,
+    /// A `push` stores it ([`pushed`]).
+    pushed: bool,
     /// Индекс в `Frame::calls` той точки вызова, которой **принадлежит**
     /// эта запись: первый `Call`/`CallInd` того же блока после неё. `None`
     /// — чтение или запись, за которой в блоке вызова нет.
@@ -124,11 +130,13 @@ fn accesses(
                     indexed,
                     above_only: false,
                     maybe: true,
+                    pushed: false,
                     owner: None,
                 }));
                 continue;
             }
             let owner = if write { owners[i] } else { None };
+            let push = addr.is_some_and(|a| pushed(ssa, abi, defs, a, op.addr));
             out.push(Access {
                 offset,
                 size: u32::from(size),
@@ -137,11 +145,49 @@ fn accesses(
                 indexed,
                 above_only,
                 maybe: false,
+                pushed: push,
                 owner,
             });
         }
     }
     out
+}
+
+/// Слоты кадра и, по тому же индексу, точки вызова, которым принадлежат
+/// записи в каждый слот (R13). Отдельной парой, а не полем [`Slot`]: это
+/// внутренняя связь доступа с вызовом, а не свойство слота, о котором
+/// рассказывают наружу. `indexed` — the object of each indexed base
+/// ([`reach()`]).
+pub(super) struct Slots {
+    pub(super) slots: Vec<Slot>,
+    pub(super) owners: Vec<Vec<usize>>,
+    pub(super) indexed: Vec<IndexedObject>,
+}
+
+/// The address `v` of a store at instruction `at` is the SP the same
+/// instruction set — a `push`: the SP version itself, or (x86) its low
+/// `SubPiece(_, 0)`, or a copy of either (`push` stores through a copy of
+/// the new SP). `mov [esp], x` stores at an older SP: no push.
+fn pushed(
+    ssa: &SsaFunc,
+    abi: &Abi,
+    defs: &[Option<(usize, usize)>],
+    mut v: ValueId,
+    at: u64,
+) -> bool {
+    for _ in 0..4 {
+        let op = def_op(ssa, defs, v);
+        if ssa.values.get(v.index()).is_some_and(|d| d.location == Location::Slot(abi.sp)) {
+            return op.is_some_and(|o| o.addr == at);
+        }
+        let Some(op) = op else { return false };
+        let low = op.code == OpCode::SubPiece && const_in(op, 1) == Some(0);
+        match value_in(op, 0) {
+            Some(w) if op.code == OpCode::Copy || low => v = w,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Слот в сборке: интервал, счётчики, что в него писали (по записи) и каким
@@ -158,17 +204,33 @@ struct Building {
     /// Every exact-address write stores one callee-saved register's entry
     /// value: a save slot, whatever an indexed store merged into it.
     save_like: bool,
+    /// Exact-address reads (not `indexed`, not `maybe`).
+    known_reads: u32,
+    /// Some exact-address write has no owning call ([`call_owners`]).
+    unowned: bool,
+    /// Every exact-address write is a `push` ([`pushed`]).
+    pushed: bool,
+    /// Written only for a call: exact-address writes, each owned by a call
+    /// whose outgoing area ([`outgoing_area`]) holds the slot, and no
+    /// exact-address read — a pushed argument, or a local the window takes
+    /// in. Never a slot of data ([`Building::data`]).
+    call_written: bool,
+    /// A call it is written for takes it as a stack argument
+    /// ([`reach::takes`]): `Some(proven)`, proven by the bytes removed after
+    /// an x86 call; `None` — no argument.
+    arg: Option<bool>,
 }
 
 impl Building {
-    /// A save ends no indexed object below the first data slot ([`reach`]).
+    /// A save ends no indexed object below the first data slot ([`reach()`]).
     fn save(&self) -> bool {
         self.save_like || matches!(self.slot.kind, SlotKind::Saved { .. })
     }
 
-    /// A slot of data — named by an exact address and no save.
+    /// A slot of data — named by an exact address, no save, not written
+    /// only for a call.
     fn data(&self) -> bool {
-        self.known && !self.save()
+        self.known && !self.save() && !self.call_written
     }
 
     fn own(&mut self, owner: Option<usize>) {
@@ -180,6 +242,8 @@ impl Building {
     }
 }
 
+/// `(calls, escapes)`: the call sites and the escaped frame addresses
+/// ([`frame_escapes`]), which bound each call's arguments ([`stack_args`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn slots(
     ssa: &SsaFunc,
@@ -187,7 +251,7 @@ pub(super) fn slots(
     rel: &[Rel],
     choices: &[Choice],
     defs: &[Option<(usize, usize)>],
-    calls: &[CallSite],
+    (calls, escapes): (&[CallSite], &[Rel]),
     realign: Option<&Realign>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Slots {
@@ -212,10 +276,13 @@ pub(super) fn slots(
                     last.stored.push(a.stored);
                     if known {
                         last.known_stored.push(a.stored);
+                        last.unowned |= a.owner.is_none();
+                        last.pushed &= a.pushed;
                     }
                     last.own(a.owner);
                 } else {
                     last.slot.reads += 1;
+                    last.known_reads += u32::from(known);
                 }
             }
             _ => {
@@ -235,6 +302,11 @@ pub(super) fn slots(
                     known,
                     known_stored: if a.write && known { vec![a.stored] } else { Vec::new() },
                     save_like: false,
+                    known_reads: u32::from(!a.write && known),
+                    unowned: a.write && known && a.owner.is_none(),
+                    pushed: !(a.write && known) || a.pushed,
+                    call_written: false,
+                    arg: None,
                 };
                 if a.write {
                     b.own(a.owner);
@@ -246,101 +318,31 @@ pub(super) fn slots(
     for b in &mut building {
         b.slot.kind = classify(ssa, abi, rel, defs, calls, &b.slot, &b.stored);
         b.save_like = saved_reg(ssa, abi, defs, &b.known_stored).is_some();
+        let (offset, size) = (b.slot.offset, b.slot.size);
+        b.call_written = b.known
+            && b.known_reads == 0
+            && !b.known_stored.is_empty()
+            && !b.unowned
+            && b.owners.iter().any(|&c| outgoing_area(&calls[c], abi).contains(&offset));
+        if b.call_written && !b.save() {
+            let pushed = b.pushed;
+            let takes = |&c: &usize| reach::takes(&calls[c], abi, escapes, (offset, size, pushed));
+            b.arg = b.owners.iter().filter_map(takes).max();
+        }
     }
-    if reach(&mut building, &indexed, realign) {
+    let (changed, objects) = reach(&mut building, &indexed, realign);
+    if changed {
         for b in &mut building {
             b.slot.kind = classify(ssa, abi, rel, defs, calls, &b.slot, &b.stored);
         }
     }
-    let mut out = Slots { slots: Vec::with_capacity(building.len()), owners: Vec::new() };
+    let mut out =
+        Slots { slots: Vec::with_capacity(building.len()), owners: Vec::new(), indexed: objects };
     for b in building {
         out.slots.push(b.slot);
         out.owners.push(b.owners);
     }
     out
-}
-
-/// An `Indexed(k)` access (`[esp+ecx*4+k]`) touches an unknown element of
-/// the object at `k`: each slot it may reach counts it as a read or a write
-/// and is `reached`, so none of them looks unread (`Outgoing`, a dead store,
-/// a tail call's argument) or exactly written. `indexed`: `(k, write, the
-/// index is proven non-negative)`. Whether any slot changed.
-///
-/// Above `k` up to the top of its region — the return address (0) for the
-/// locals, the aligned region's end in a realigned frame, none for the
-/// incoming arguments — the bound the printer gives the object
-/// (`c_print` `indexed_top`). A `Cookie` or the return address ends it; so
-/// does a save slot above a slot of data ([`Building::data`]): no array
-/// runs past a callee-saved save or the /GS cookie above it. Saves before
-/// the first data slot do not: MSVC x86 /O2 pushes callee-saved registers
-/// after `sub esp, N`, below the locals, and folds a negative displacement
-/// into the base (`buf[i-2]` is `[esp+ecx*4]`), so `k` lies in or under the
-/// save area and the array above it.
-///
-/// Below `k`, unless the index is proven non-negative ([`index_sign`]):
-/// down to the region's bottom (the aligned region's end for the entry
-/// region of a realigned frame), stopping at a save, a cookie or the return
-/// address. A slot only written for a call (`Outgoing` with an owning call,
-/// a pushed argument) is skipped: no C object holds the callee's arguments.
-fn reach(
-    building: &mut [Building],
-    indexed: &[(i64, bool, bool)],
-    realign: Option<&Realign>,
-) -> bool {
-    let mut changed = false;
-    let aligned_end = realign.map(|r| r.base - r.align);
-    for &(k, write, above_only) in indexed {
-        let (lo, hi) = match aligned_end {
-            Some(a) if k < a => (i64::MIN, a),
-            Some(a) if k < 0 => (a, 0),
-            Some(a) => (a, i64::MAX),
-            None if k < 0 => (i64::MIN, 0),
-            None => (i64::MIN, i64::MAX),
-        };
-        let mut mark = |b: &mut Building| {
-            b.slot.reached = true;
-            if write {
-                b.slot.writes += 1;
-            } else {
-                b.slot.reads += 1;
-            }
-            changed = true;
-        };
-        let first = building.partition_point(|b| b.slot.offset <= k);
-        let own = first.checked_sub(1);
-        let mut seen = own.is_some_and(|i| building[i].data());
-        for b in &mut building[first..] {
-            if b.slot.offset >= hi
-                || matches!(b.slot.kind, SlotKind::Cookie | SlotKind::ReturnAddress)
-            {
-                break;
-            }
-            if b.save() {
-                if seen {
-                    break;
-                }
-                continue;
-            }
-            mark(b);
-            seen = true;
-        }
-        if above_only {
-            continue;
-        }
-        for b in building[..own.unwrap_or(0)].iter_mut().rev() {
-            if b.slot.offset < lo
-                || b.save()
-                || matches!(b.slot.kind, SlotKind::Cookie | SlotKind::ReturnAddress)
-            {
-                break;
-            }
-            if b.slot.kind == SlotKind::Outgoing && !b.owners.is_empty() {
-                continue;
-            }
-            mark(b);
-        }
-    }
-    changed
 }
 
 /// The callee-saved register every value of `stored` is the entry value
@@ -475,6 +477,21 @@ fn outgoing_area(c: &CallSite, abi: &Abi) -> std::ops::Range<i64> {
     }
 }
 
+/// The outgoing area of `c` ([`outgoing_area`]) below every escaped address
+/// in it (condition 4 of [`stack_args`]): empty after an escape with a lost
+/// offset.
+fn argument_area(c: &CallSite, abi: &Abi, escapes: &[Rel]) -> std::ops::Range<i64> {
+    let mut area = outgoing_area(c, abi);
+    for e in escapes {
+        match *e {
+            Rel::Known(k) | Rel::Indexed(k) if area.contains(&k) => area.end = k,
+            Rel::Lost => area.end = area.start,
+            _ => {}
+        }
+    }
+    area
+}
+
 /// Куда указывают утёкшие адреса кадра: `rel` каждого значения,
 /// производного от SP (`Known`, `Indexed`, `Lost`), которое записано в
 /// память, ушло во вход вызова или встроенной операции или лежит в
@@ -559,14 +576,7 @@ pub(super) fn stack_args(
     abi: &Abi,
     escapes: &[Rel],
 ) -> Vec<StackArg> {
-    let mut area = outgoing_area(c, abi);
-    for e in escapes {
-        match *e {
-            Rel::Known(k) | Rel::Indexed(k) if area.contains(&k) => area.end = k,
-            Rel::Lost => area.end = area.start,
-            _ => {}
-        }
-    }
+    let area = argument_area(c, abi, escapes);
     let ptr = i64::from(abi.ptr);
     let base = if abi.bits == 64 { 4 } else { 0 };
     slots

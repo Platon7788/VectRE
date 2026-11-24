@@ -8,7 +8,8 @@
 //! связности графа вызовов в 20 000 функций, (h2) цепочка вызовов глубиной
 //! 200 000, (h3) веер 150 000 вызовов из одной функции и 150 000 вызывающих
 //! одной, (h4) секция из перекрывающихся инструкций, (h5) порча заголовков и
-//! кода (64 варианта по зерну). Путь каждого — как у пользователя:
+//! кода (64 варианта по зерну), (h6) a doubling chain under 20 000 indexed
+//! frame reads (the index bit-width proof). Путь каждого — как у пользователя:
 //! открытие, discovery, CFG всех функций (автоанализ), первый экран
 //! листинга (локальные итоги, имена кадра), прогрев сигнатур снизу вверх,
 //! клик по входу (прогрев замыкания, `decompile`).
@@ -17,7 +18,7 @@
 //! на 1 ГБ/с, останавливается отказом `memory_ceiling` до потолка, процесс
 //! жив и считает дальше.
 //!
-//! h1–h4 run in both PE32/x86 and PE32+/x64 with the same limits. This tests
+//! h1–h4 and h6 run in both PE32/x86 and PE32+/x64 with the same limits. This tests
 //! static analysis/ABI paths, not WOW64 context capture (a separate oracle).
 //! Release (`cargo xtask gates hostile_gate`); образы строятся в памяти, на
 //! диск ничего не пишется. Случаи — последовательно в одном тесте: пик
@@ -50,6 +51,7 @@ const H2_DEPTH: u32 = 200_000;
 const H3_FAN: u32 = 150_000;
 const H4_SEGMENTS: u32 = 320;
 const H5_VARIANTS: u64 = 64;
+const H6_READS: u32 = 20_000;
 
 /// Что прошёл образ.
 struct Outcome {
@@ -252,6 +254,9 @@ fn run() {
         if wanted("h4") {
             h4(bits64);
         }
+        if wanted("h6") {
+            h6(bits64);
+        }
     }
     if wanted("h5") {
         h5();
@@ -411,6 +416,29 @@ fn h4(bits64: bool) {
     let o = walk("h4 overlap", &h4).expect("h4 opens");
     within("h4", &o);
     kernels("h4", &h4, None);
+}
+
+/// (h6) `mov rcx, [rsp+8]`, `add rcx, rcx` 24 times (x86: `ecx`), then
+/// `H6_READS` times `mov eax, [rsp+rcx*4-64]; add edx, eax`: each read asks
+/// the frame's bit-width proof whether its index may be negative, and the
+/// doubling chain shares every operand — weighed once per value, not once
+/// per path (2^17 a read before), the click stays within its limits.
+fn h6(bits64: bool) {
+    let rex: &[u8] = if bits64 { &[0x48] } else { &[] };
+    let mut text = [rex, &[0x8B, 0x4C, 0x24, 0x08]].concat();
+    for _ in 0..24 {
+        text.extend(rex);
+        text.extend([0x01, 0xC9]);
+    }
+    text.extend([0x31, 0xD2]);
+    for _ in 0..H6_READS {
+        text.extend([0x8B, 0x44, 0x8C, 0xC0, 0x01, 0xC2]);
+    }
+    text.extend([0x89, 0xD0, 0xC3]);
+    let h6 = hostile_pe::pe(bits64, &text, 0);
+    let o = walk("h6 doubling chain", &h6).expect("h6 opens");
+    within("h6", &o);
+    kernels("h6", &h6, None);
 }
 
 fn h5() {
