@@ -4,7 +4,8 @@
 //! на обфусцированном образе (L2Reborn `L2.exe`: компонента сильной
 //! связности в 16 569 функций) неподвижная точка по всей компоненте держит
 //! в одном исполнении работу и память всей компоненты. Бюджеты здесь —
-//! **функции графа** ([`call_sccs`] от [`call_graph`]), а не порядка
+//! **функции графа** ([`call_sccs`] от [`call_graph`] и хвостовых
+//! переходов), а не порядка
 //! вызовов, часов или памяти: значение запроса остаётся функцией входов
 //! (инвариант I1), на каждом прогоне одно и то же.
 //!
@@ -27,8 +28,8 @@
 
 use vect_analysis::scc::{condensation_depths, sccs_callees_first};
 
-use crate::calls_query::call_graph;
-use crate::queries::functions;
+use crate::calls_query::{call_graph, jump_sites};
+use crate::queries::{Function, functions};
 use crate::{Db, ImageInput};
 
 // Пороги — `max(64, 4 × максимум)` (кроме `SCC_MAX`, см. у него) по замеру
@@ -87,8 +88,8 @@ pub struct SccOf {
     pub depth: u32,
 }
 
-/// Компоненты сильной связности графа прямых вызовов образа и глубины их
-/// конденсации — L1, по образу.
+/// Компоненты сильной связности графа прямых вызовов и переходов на входы
+/// функций образа и глубины их конденсации — L1, по образу.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SccMap {
     /// Найденные функции (`functions`) — по возрастанию.
@@ -156,21 +157,47 @@ impl SccMap {
     }
 }
 
-/// [`SccMap`] образа: Тарьян по [`call_graph`] (узлы — `functions` по
-/// возрастанию, рёбра — в порядке графа), высоты конденсации. Без
-/// рекурсии: цепочка в 200 000 вызовов стека не тратит.
+/// [`SccMap`] образа: Тарьян по [`call_graph`] и прямым переходам на входы
+/// найденных функций ([`jump_sites`]) — узлы `functions` по возрастанию,
+/// рёбра по возрастанию цели, — высоты конденсации. Без рекурсии: цепочка в
+/// 200 000 вызовов стека не тратит.
+///
+/// **Хвосты — тоже рёбра.** `signature` и `summary` спрашивают и цели
+/// хвостовых переходов (`jmp f` вместо `call f; ret`), так что цикл, который
+/// замыкает хвост — заглушка ILT `/INCREMENTAL` (`t: jmp f`, рекурсия `f`
+/// через `call t`), форвардер `g: ...; jmp f`, — такая же неподвижная точка
+/// salsa, как цикл вызовов. Без этих рёбер его члены стояли в разных
+/// компонентах: член своей компоненты не узнавался
+/// (`ReturnHints::recursive`), и ответ зависел от того, кого спросили первым;
+/// бюджеты `SCC_MAX` и `DEPTH_BAND` не видели ни цикла, ни глубины рекурсии
+/// запросов по хвостам. Переход сюда берётся по байтам CFG (L1, без SSA и
+/// кадра): каждый хвост на найденную функцию — такой переход; переход, который
+/// кадр хвостом не признал (`jcc` в чужой вход со смещённым SP), лишь
+/// укрупняет компоненту — член, которого запрос не спрашивает, читается
+/// неподвижной точкой (его неподтверждённая ширина — догадка), что
+/// осторожнее, а ответ остаётся функцией графа.
 #[salsa::tracked(returns(ref))]
 pub fn call_sccs(db: &dyn Db, img: ImageInput) -> SccMap {
     let _prof = prof_core::profile_scope!("db::call_sccs", category = "db");
     let entries = functions(db, img).clone();
     let graph = call_graph(db, img);
-    // Рёбра по местам в `entries`: вызываемые графа — только найденные.
+    // Рёбра по местам в `entries`: вызываемые графа и цели переходов —
+    // только найденные.
     let succ: Vec<Vec<u32>> = entries
         .iter()
-        .map(|e| {
-            graph.callees.get(e).map_or_else(Vec::new, |cs| {
-                cs.iter().filter_map(|c| entries.binary_search(c).ok()).map(|i| i as u32).collect()
-            })
+        .map(|&e| {
+            let calls = graph.callees.get(&e).map_or(&[][..], Vec::as_slice);
+            let jumps = jump_sites(db, img, Function::new(db, e));
+            let mut out: Vec<u32> = calls
+                .iter()
+                .copied()
+                .chain(jumps.iter().map(|&(_, t)| t))
+                .filter_map(|c| entries.binary_search(&c).ok())
+                .map(|i| i as u32)
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            out
         })
         .collect();
     let next = |v: usize| succ[v].iter().map(|&w| w as usize);

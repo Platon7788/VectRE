@@ -42,6 +42,10 @@ pub(super) struct IntLeaves {
     /// (an indirect call, an undeclared import). A width it decides is a
     /// `Hypothesis`.
     pub(super) guess: Option<u16>,
+    /// The calls whose integer result is a leaf (an integer callee's,
+    /// found or declared): only such a call's `edx` is a high half at this
+    /// exit.
+    pub(super) calls: Vec<u64>,
     /// Some leaf carries no integer of any width: an entry value, a
     /// grounded or inferred `void` (or float) callee's clobber.
     pub(super) skipped: bool,

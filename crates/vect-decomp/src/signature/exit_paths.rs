@@ -98,7 +98,12 @@ pub(super) fn infer_return(
     // Every leaf behind the phis must be a high half: compiled code sets EDX
     // on every path of a wide return, so a path where it is the entry value
     // or a call's leftover means the EDX at the exit is a leftover too.
-    let wrote_hi = |h: ValueId, hi: Varnode| {
+    // A wide callee's `edx` is the high half only at an exit whose `eax`
+    // leaves include that call's own result (`own_calls`,
+    // [`IntLeaves::calls`]): beside an own low word (`if (t < 0) return 0;`
+    // after `_time64`: `xor eax, eax; ret`, the call's `edx` left) it is a
+    // leftover — a 64-bit `return 0` writes `edx` itself (`xor edx, edx`).
+    let wrote_hi = |h: ValueId, hi: Varnode, own_calls: &[u64]| {
         let mut stack = vec![h];
         let mut seen = ImageHashSet::default();
         while let Some(v) = stack.pop() {
@@ -107,7 +112,7 @@ pub(super) fn infer_return(
             }
             let def = ssa.values[v.index()];
             let for_exit = match def.origin {
-                Origin::Call { at } => wide_call(at),
+                Origin::Call { at } => wide_call(at) && own_calls.contains(&at),
                 Origin::Entry => false,
                 Origin::Phi => {
                     stack.extend(
@@ -220,6 +225,7 @@ pub(super) fn infer_return(
                         out.counts = true;
                         out.evidence = true;
                         out.all_int &= !is_read(x);
+                        out.calls.push(at);
                         let w = r.size.min(abi.ptr);
                         // A declared result the function itself reads and
                         // leaves at an exit may be the zero its test proved
@@ -356,8 +362,19 @@ pub(super) fn infer_return(
                 // while counted it made the leftover `xmm0` of every
                 // recursive function a `double` from the cycle head's first
                 // iteration on (`reallymarkobject`, then its callers).
+                // An import's declaration is its callee's signature
+                // ([`ReturnHints::declared`], a `void` one
+                // [`ReturnHints::void_grounded`]): a declared `double`
+                // (`sqrt`, `strtod`) is a float result, any other's `xmm0`
+                // a clobber.
                 Origin::Call { at } => {
-                    match callees.iter().find(|&&(a, _)| a == at).map(|&(_, sig)| sig.ret) {
+                    let ret = callees
+                        .iter()
+                        .find(|&&(a, _)| a == at)
+                        .map(|&(_, sig)| sig.ret)
+                        .or_else(|| declared(at).map(Some))
+                        .or_else(|| grounded(at).then_some(None));
+                    match ret {
                         Some(Some(r)) if r.kind != ValueKind::Float => {}
                         Some(Some(_)) => return FloatLeaf::Own,
                         // A callee not known (an indirect call): its `xmm0`
@@ -469,10 +486,18 @@ pub(super) fn infer_return(
             Some(TailRet::Returns(r, fit, width_guessed)) => {
                 match r {
                     Some(r) if r.kind == ValueKind::Int => {
+                        // The word, as at a call leaf (`own_int`); an x86
+                        // `edx:eax` target's high half is `wide_everywhere`'s
+                        // below. Its eight bytes as the guess, callers
+                        // ignoring `edx` narrowed the result to the word and
+                        // the guess matched it no more: `Int:4 Confirmed` by
+                        // a tail on a width only the target's indirect call
+                        // guessed, `Hypothesis` by `call g; ret`.
+                        let w = r.size.min(abi.ptr);
                         if guessed_width(r, abi.ptr, width_guessed, recursive(op.addr)) {
-                            widen(&mut int_guess, r.size);
+                            widen(&mut int_guess, w);
                         } else {
-                            widen(&mut int, r.size);
+                            widen(&mut int, w);
                         }
                         int_unfit |= r.confidence == Confidence::Confirmed && r.size > 1 && !fit;
                         int_fits &= fit || (r.size <= 1 && r.confidence == Confidence::Confirmed);
@@ -510,9 +535,27 @@ pub(super) fn infer_return(
             int_bottom = true;
             int_everywhere = false;
         }
+        // Into a found function whose result this tail does not mirror (its
+        // signature not known — an excluded region, a refused SSA or frame —
+        // or the jump not proven balanced): the target's result, read as a
+        // call leaf of a callee not known (`own_int`) — a full register of a
+        // width nobody knows, a guess, no byte and no high half. The `eax` at
+        // the jump is no own evidence: a leftover (`lea rax, [rcx+8]`) was a
+        // sure width, the entry value a full register a reader confirmed
+        // (`Int:8 Confirmed` by `jmp h`, `Hypothesis` by `call h; ret`). A
+        // jump out of the found functions (a shared epilogue) leaves `eax`
+        // as the result: walked as at a `Return`.
+        let unknown_target =
+            tail && !tail_bottom && callees.iter().any(|&(a, sig)| a == op.addr && !sig.noreturn);
+        if unknown_target {
+            widen(&mut int_guess, abi.ptr);
+            int_fits = false;
+            int_everywhere = false;
+            wide_everywhere = false;
+        }
         // Целое: версия `rax`/`eax`, доходящая до выхода.
         for v in reaching(ssa, calls, entries, block, index, abi.ret_int) {
-            if tail_bottom {
+            if tail_bottom || unknown_target {
                 break;
             }
             if is_entry_of(ssa, v, abi.ret_int) {
@@ -536,7 +579,8 @@ pub(super) fn infer_return(
             strong_somewhere |= leaves.strong;
             if let Some(hi) = abi.ret_hi {
                 let his = reaching(ssa, calls, entries, block, index, hi);
-                wide_everywhere &= !his.is_empty() && his.iter().all(|&h| wrote_hi(h, hi));
+                wide_everywhere &=
+                    !his.is_empty() && his.iter().all(|&h| wrote_hi(h, hi, &leaves.calls));
             }
             if let Some(w) = leaves.width {
                 widen(&mut int, w);

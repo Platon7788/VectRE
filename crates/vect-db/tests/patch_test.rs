@@ -140,10 +140,12 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], patched: (u
                 // (L1) там, где сохранение меняет SSA; сводка — по локальным
                 // итогам и графу вызовов, и откатывается по дате, если не
                 // изменилась (раннее отсечение — `vir_ssa_raw` ниже судит
-                // `assert_within`).
+                // `assert_within`). Компоненты графа вызовов берут и хвосты —
+                // прямые переходы на входы функций (`jump_sites`, по CFG).
                 "summary"
                 | "local_facts"
                 | "call_sites"
+                | "jump_sites"
                 | "call_graph"
                 | "call_sccs"
                 | "functions"

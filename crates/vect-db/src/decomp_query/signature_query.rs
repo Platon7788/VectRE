@@ -217,7 +217,10 @@ pub(crate) fn signature_compute<'db>(
         // Every member the fixpoint computes, by the call graph — not by
         // `done`, which a member's own diagnostic clears at every iteration
         // ([`vect_decomp::in_fixpoint`]). A refused member's bottom is no
-        // iteration's start: it stays a callee not known.
+        // iteration's start: it stays a callee not known. The graph has the
+        // tail edges this loop follows ([`call_sccs`]): a cycle an ILT stub
+        // `t: jmp f` or a forwarder `g: ...; jmp f` closes is one component
+        // too, whichever member is asked first.
         if same && vect_decomp::in_fixpoint(sig) {
             recursive.push(at);
         }
@@ -265,7 +268,7 @@ pub(crate) fn signature_compute<'db>(
     } else {
         Default::default()
     };
-    let (void_grounded, declared) = declared_leaves(db, img, ssa, &abi, &keeps);
+    let (void_grounded, declared) = declared_leaves(db, img, ssa, &fr.value, &abi, &keeps);
     let hints = ReturnHints {
         demand: *super::demand_query::ret_demand(db, img, f),
         float_demand,
@@ -414,8 +417,10 @@ fn kept_calls(
 /// the function, by the import's declaration: those declared `void`
 /// (`free`, `clearerr`: `ReturnHints::void_grounded`) and the others' declared
 /// result (`_gmtime64`, `strlen`: `ReturnHints::declared`). Asked only of the
-/// calls at the exits ([`exit_call_leaves`]). Declarations are no signatures
-/// of the fixed point: no cycle.
+/// calls at the exits ([`exit_call_leaves`]: `rax` and x64 `xmm0` leaves at
+/// the `Return`s, or at the tails of a function without one). Declarations
+/// are no signatures of the fixed point: no cycle — the local signature
+/// reads them too ([`super::local::local_facts`], `keeps` empty).
 ///
 /// A found callee is never grounded here, and asking would be wasted: its
 /// result reaching this function's exit makes this function a caller that
@@ -423,14 +428,16 @@ fn kept_calls(
 /// demand (`ret_demand`) is at most this function's — `Unused` only where
 /// this function's is `Unused` too, and then nothing asks for a `void`
 /// leaf (`exit_paths::infer_return`).
-fn declared_leaves(
+pub(super) fn declared_leaves(
     db: &dyn Db,
     img: ImageInput,
     ssa: &SsaFunc,
+    frame: &Frame,
     abi: &vect_decomp::Abi,
     keeps: &super::keeps::KeptCalls,
 ) -> (Vec<u64>, Vec<(u64, vect_decomp::Return)>) {
-    let leaves = exit_call_leaves(ssa, abi, &keeps.kept, &keeps.unproven);
+    let tails: Vec<u64> = frame.tails.iter().map(|&(at, _)| at).collect();
+    let leaves = exit_call_leaves(ssa, abi, &keeps.kept, &keeps.unproven, &tails);
     let (mut void, mut declared) = (Vec::new(), Vec::new());
     if leaves.is_empty() {
         return (void, declared);

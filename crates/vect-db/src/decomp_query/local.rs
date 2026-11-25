@@ -5,7 +5,8 @@
 //! сверх бюджета.
 
 use vect_decomp::signature::{
-    LocalSummary, Signature, infer_signature, local_summary as summarize_local,
+    Demand, LocalSummary, ReturnHints, Signature, infer_signature_with,
+    local_summary as summarize_local,
 };
 use vect_decomp::{Budget, Partial, Profile};
 
@@ -85,18 +86,40 @@ fn local_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) 
     });
     let signature = match (&t.ssa, thunk) {
         (_, Some(sig)) => sig,
-        (Ok(ssa), None) => with_frame_diagnostics(
-            infer_signature(
+        (Ok(ssa), None) => {
+            // Import declarations are no neighbours' signatures (static
+            // tables by the IAT name, L1): the local signature reads them as
+            // the full one does — a member read locally (a component over
+            // `SCC_MAX`, another depth band) of `return strlen(s);` keeps
+            // the declared width, not a register's guess.
+            let (void_grounded, declared) = super::signature_query::declared_leaves(
+                db,
+                img,
                 ssa,
                 &fr.value,
                 &abi,
-                &[],
-                &[],
-                Budget::deterministic(Profile::Default),
-            ),
-            &fr,
-            entry,
-        ),
+                &Default::default(),
+            );
+            let hints = ReturnHints {
+                demand: Demand::from_sites(&[]),
+                void_grounded,
+                declared,
+                ..Default::default()
+            };
+            with_frame_diagnostics(
+                infer_signature_with(
+                    ssa,
+                    &fr.value,
+                    &abi,
+                    &[],
+                    &[],
+                    &hints,
+                    Budget::deterministic(Profile::Default),
+                ),
+                &fr,
+                entry,
+            )
+        }
         (Err(e), None) => super::ssa_refused(Signature::bottom(&abi), entry, &t.low, e),
     };
     LocalFacts { frame, signature, summary }
@@ -134,10 +157,11 @@ pub fn frame_facts<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> F
     local_facts(db, img, f).frame
 }
 
-/// Локальная сигнатура функции `f` (MEM-1a): [`infer_signature`] по её SSA и
-/// кадру **без** вызываемых и вызывающих — то, что листинг показывает до
-/// прогрева (с пометкой `local`), и то, что [`super::signature`] берёт за
-/// вызываемого сверх бюджета. Не циклична.
+/// Локальная сигнатура функции `f` (MEM-1a): [`infer_signature_with`] по её
+/// SSA и кадру **без** вызываемых и вызывающих (объявления импортов — не
+/// соседи, их она читает) — то, что листинг показывает до прогрева (с
+/// пометкой `local`), и то, что [`super::signature`] берёт за вызываемого
+/// сверх бюджета. Не циклична.
 pub fn local_signature<'db>(
     db: &'db dyn Db,
     img: ImageInput,
