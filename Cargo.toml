@@ -177,15 +177,14 @@ smallvec   = "1.16"
 # (`Option<&Output>` третьим аргументом) — обработчики `vect-db` его не берут.
 salsa      = "0.28.6"
 # БД проекта (стадия D). salsa сюда не входит — только входы.
-# Линия 4.x, последняя стабильная. С 4.4 `&str` получил `Value::NICHE`:
-# таблицы `images`/`ops` файлов `.vectre`, записанных на 4.3 и раньше, не
-# открываются (`TableTypeMismatch`). Миграции нет по решению владельца
-# (2026-11-15): старые проекты пересоздаются.
-# redb 5 (2026-11-18) не взят: в нём новая кодировка `Option<&str>`, а она
-# есть в строках `images`/`ops`/`op_origins` — все существующие `.vectre`
-# перестали бы открываться (`TableTypeMismatch`). Переход — `Option<Legacy<&str>>`
-# в этих строках (старая кодировка) или миграция таблиц: решение владельца.
-redb       = "4"
+# Линия 5.x, последняя стабильная. Формат файла тот же, что у 4.x, но
+# `Option<&str>` хранится по-новому (ниша `&str`): таблицы `images` / `ops` /
+# `op_origins` файлов `.vectre`, записанных redb 4, открываются только как
+# `Option<Legacy<&str>>`. По решению владельца (2026-11-25) живая схема —
+# только родные типы redb 5 (схема 7); старый файл (схемы 1–6) один раз
+# переписывается при открытии модулем `vect-project::migrate` — единственным
+# местом, где читаются старые таблицы, — с копией `<файл>.bak` рядом.
+redb       = "5"
 clap       = { version = "4.6", features = ["derive"] }
 proptest   = { version = "1.11", default-features = false, features = ["std", "bit-set"] }
 # Правда о функциях корпуса (стадия B0, задача 5): `pdb2` читает PDB, `sha2`
@@ -208,6 +207,10 @@ petgraph   = "0.8.3"
 # `mirror_test` / `gui_mirror_test`. `axum` — той же линии, что внутри `rmcp`
 # (0.8), иначе `nest_service` не сойдётся по типам; `base64` и `rand` — тех
 # же линий, что у `rmcp` (0.23 / 0.10); `proptest` 1.12 — тоже на 0.10.
+# С 3.11 `prompts/list` и `completion/complete` без объявленных возможностей
+# (`VectServer` не объявляет ни prompts, ни completions) отвечают JSON-RPC
+# -32601 «method not found» — как велит спецификация MCP; так и оставлено,
+# ответ держат `mirror_test` и `gui_mirror_test`.
 rmcp               = "3"
 tokio              = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
 tokio-util         = "0.7"

@@ -16,8 +16,7 @@ pub(crate) const ENCODING_POLICY: TableDefinition<u64, &str> =
 pub(crate) const CLASS_NAMES: TableDefinition<(u64, &str), &str> =
     TableDefinition::new("class_names");
 
-/// Таблицы схемы 5, которые заводятся явно (создание файла и миграция
-/// 4 → 5): читатель новой схемы не гадает, «нет таблицы» это или «пусто».
+/// Таблицы знаний и происхождения — явно (создание файла и миграция).
 pub(crate) fn create_tables(txn: &WriteTransaction) -> Result<(), Error> {
     txn.open_table(ENCODING_POLICY).map_err(Error::from_redb)?;
     txn.open_table(CLASS_NAMES).map_err(Error::from_redb)?;
@@ -34,14 +33,6 @@ pub(crate) fn cascade(txn: &WriteTransaction, image_id: u64) -> Result<(), Error
     classes.retain(|(id, _), _| id != image_id).map_err(Error::from_redb)?;
     let mut regions = txn.open_table(region_policy::REGION_POLICY).map_err(Error::from_redb)?;
     regions.retain_in(image_range(image_id), |_, _| false).map_err(Error::from_redb)?;
-    Ok(())
-}
-
-/// Строки образов, которых нет в `live`, — прочь (миграция 4 → 5: сборки
-/// схемы 4 не чистили `region_policy` при удалении образа).
-pub(crate) fn drop_orphans(txn: &WriteTransaction, live: &BTreeSet<u64>) -> Result<(), Error> {
-    let mut regions = txn.open_table(region_policy::REGION_POLICY).map_err(Error::from_redb)?;
-    regions.retain(|(id, _), _| live.contains(&id)).map_err(Error::from_redb)?;
     Ok(())
 }
 
@@ -68,17 +59,10 @@ impl Project {
         Ok(changed)
     }
 
-    /// Кодовая страница строк образа; нет записи / таблицы — `None`.
+    /// Кодовая страница строк образа; нет записи — `None`.
     pub fn encoding_policy(&self, image_id: u64) -> Result<Option<String>, Error> {
         let txn = self.read()?;
-        if !Self::live_ids(&txn)?.contains(&image_id) {
-            return Ok(None);
-        }
-        let table = match txn.open_table(ENCODING_POLICY) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
+        let table = txn.open_table(ENCODING_POLICY).map_err(Error::from_redb)?;
         Ok(table.get(image_id).map_err(Error::from_redb)?.map(|v| v.value().to_owned()))
     }
 
@@ -111,18 +95,10 @@ impl Project {
         Ok(changed)
     }
 
-    /// Имена классов образа: `class_key` → имя. Нет записей / таблицы —
-    /// пустая карта.
+    /// Имена классов образа: `class_key` → имя. Нет записей — пустая карта.
     pub fn class_names_of_image(&self, image_id: u64) -> Result<BTreeMap<String, String>, Error> {
         let txn = self.read()?;
-        if !Self::live_ids(&txn)?.contains(&image_id) {
-            return Ok(BTreeMap::new());
-        }
-        let table = match txn.open_table(CLASS_NAMES) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(BTreeMap::new()),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
+        let table = txn.open_table(CLASS_NAMES).map_err(Error::from_redb)?;
         let mut out = BTreeMap::new();
         let rows = match image_id.checked_add(1) {
             Some(next) => table.range((image_id, "")..(next, "")),

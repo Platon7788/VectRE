@@ -309,7 +309,7 @@ fn a_replacement_with_the_same_verified_bytes_keeps_the_index() {
 /// с тем же размером и mtime — индекс годен, пересчитывать не надо.
 #[test]
 fn a_stamp_without_a_file_id_still_serves_the_same_file() {
-    use redb::{Database, ReadableDatabase as _, TableDefinition};
+    use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition};
     const FUNCTION_INDEX: TableDefinition<u64, &str> = TableDefinition::new("function_index");
     let path = tmp("noid.vectre");
     let img = tmp("noid.dmp");

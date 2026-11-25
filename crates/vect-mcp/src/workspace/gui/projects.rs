@@ -150,7 +150,7 @@ impl Gui {
             )));
         }
         match ctx.projects.iter().find(|p| paths_eq(&p.path, path)) {
-            Some(p) => Ok(ProjectInfo { path: shown, images: p.images }),
+            Some(p) => Ok(ProjectInfo { path: shown, images: p.images, migrated: None }),
             None => Err(ProjectFailure::Gui(format!(
                 "the GUI has {} open: {verb} {shown} in the GUI",
                 open_list(&ctx)

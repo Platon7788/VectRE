@@ -233,18 +233,32 @@ pub fn remove(path: &Path) -> std::io::Result<bool> {
         Err(e) => return Err(e),
     }
     if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
-        let prefix = format!("{}.v", name.to_string_lossy());
+        let prefix = format!("{}.", name.to_string_lossy());
         if let Ok(entries) = std::fs::read_dir(dir) {
             for e in entries.flatten() {
                 let n = e.file_name();
                 let n = n.to_string_lossy();
-                if n.starts_with(&prefix) && n.ends_with(".bak") {
+                if n.strip_prefix(&prefix).is_some_and(is_backup_suffix) {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
         }
     }
     Ok(true)
+}
+
+/// Хвост имени копии миграции после `<файл>.`: `bak`, `bak2`, … (миграция
+/// в схему 7, [`crate::backup_path`]) и `v<N>.bak` (копии прежних
+/// пошаговых миграций, оставшиеся на диске).
+fn is_backup_suffix(tail: &str) -> bool {
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    match tail.strip_prefix("bak") {
+        Some(n) => digits(n),
+        None => tail
+            .strip_prefix('v')
+            .and_then(|t| t.strip_suffix(".bak"))
+            .is_some_and(|n| !n.is_empty() && digits(n)),
+    }
 }
 
 /// Открыть хранилище образца `image` по пути `path` на запись; нет файла —
@@ -316,11 +330,7 @@ impl Project {
     /// Ошибка чтения redb.
     pub fn is_sample_store(&self) -> Result<bool, Error> {
         let txn = self.read()?;
-        let meta = match txn.open_table(META) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(false),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
+        let meta = txn.open_table(META).map_err(Error::from_redb)?;
         Ok(meta.get(KEY_SAMPLE_STORE).map_err(Error::from_redb)?.is_some_and(|v| v.value() == 1))
     }
 

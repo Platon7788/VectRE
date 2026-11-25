@@ -31,11 +31,8 @@ impl Project {
             .ok_or_else(|| Error::MissingPath(format!("image id {image_id}")))?;
         let index = {
             let txn = self.read()?;
-            match txn.open_table(FUNCTION_INDEX) {
-                Ok(t) => t.get(image_id).map_err(Error::from_redb)?.map(|v| v.value().to_owned()),
-                Err(TableError::TableDoesNotExist(_)) => None,
-                Err(e) => return Err(Error::from_redb(e)),
-            }
+            let table = txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
+            table.get(image_id).map_err(Error::from_redb)?.map(|v| v.value().to_owned())
         };
         Ok(ImageBundle {
             path: path_utf8(&record.path)?.to_owned(),
@@ -89,13 +86,7 @@ impl Project {
     pub fn remove_image(&self, image_id: u64) -> Result<(), Error> {
         let txn = self.write()?;
         {
-            let mut table = match txn.open_table(IMAGES) {
-                Ok(t) => t,
-                Err(TableError::TableDoesNotExist(_)) => {
-                    return Err(Error::MissingPath(format!("image id {image_id}")));
-                }
-                Err(e) => return Err(Error::from_redb(e)),
-            };
+            let mut table = txn.open_table(IMAGES).map_err(Error::from_redb)?;
             if table.remove(image_id).map_err(Error::from_redb)?.is_none() {
                 return Err(Error::MissingPath(format!("image id {image_id}")));
             }
@@ -108,11 +99,7 @@ impl Project {
     /// Список образов, как лежит в redb. Потерянный файл на диске не стирает запись.
     pub fn images(&self) -> Result<Vec<ImageRecord>, Error> {
         let txn = self.read()?;
-        let table = match txn.open_table(IMAGES) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
+        let table = txn.open_table(IMAGES).map_err(Error::from_redb)?;
         let mut out = Vec::new();
         for entry in table.iter().map_err(Error::from_redb)? {
             let (k, v) = entry.map_err(Error::from_redb)?;
@@ -129,11 +116,7 @@ impl Project {
     /// Одна запись `images`; нет такого id — `Ok(None)`.
     pub fn image(&self, image_id: u64) -> Result<Option<ImageRecord>, Error> {
         let txn = self.read()?;
-        let table = match txn.open_table(IMAGES) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
+        let table = txn.open_table(IMAGES).map_err(Error::from_redb)?;
         let Some(guard) = table.get(image_id).map_err(Error::from_redb)? else {
             return Ok(None);
         };

@@ -9,6 +9,7 @@ use crate::worker::{Job, Msg, SeedsOutcome};
 
 impl App {
     pub(super) fn poll_worker(&mut self) {
+        self.announce_project_migrations();
         // Drain once per frame and coalesce Progress (keep the latest per task).
         // Snapshots are not coalesced: a light and a full result for the same
         // rva may share a batch, and the full one must never lose to the light.

@@ -619,3 +619,28 @@ async fn writes_check_the_address_and_the_length() {
     assert_eq!(names.len(), 1, "{names:?}");
     assert_eq!(names.values().next().map(String::as_str), Some("checked"));
 }
+
+/// REDB5: `project_open` старого `.vectre` (redb 4, схема 6) один раз
+/// переписывает его в текущую схему и говорит об этом в ответе — схема до
+/// и копия прежнего файла; второе открытие — без этого поля.
+#[tokio::test(flavor = "multi_thread")]
+async fn project_open_of_an_old_file_reports_its_migration_once() {
+    const OLD: &[u8] = include_bytes!("../../vect-project/tests/fixtures/schema6-redb4.vectre");
+    let vectre = temp_vectre("old");
+    let _g = Guard(&vectre);
+    std::fs::write(&vectre, OLD).unwrap();
+    let backup = vect_project::backup_path(&vectre);
+    let _gb = Guard(&backup);
+    let live = start().await;
+    let args = serde_json::json!({ "path": vectre.display().to_string() });
+    let opened = call(&live, "project_open", args.clone()).await;
+    let shown = text(&opened);
+    assert!(shown.contains("3 images; migrated from schema 6 to 7"), "{shown}");
+    let out = opened.structured_content.expect("structured");
+    let note = out["migrated"].as_str().expect("migrated");
+    assert!(note.contains(&backup.display().to_string()), "{note}");
+    assert_eq!(std::fs::read(&backup).unwrap(), OLD, "the backup is the old file");
+    call(&live, "project_close", serde_json::json!({})).await;
+    let again = call(&live, "project_open", args).await;
+    assert!(again.structured_content.expect("structured").get("migrated").is_none());
+}

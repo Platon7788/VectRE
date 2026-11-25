@@ -19,8 +19,9 @@
 //!
 //! **Чтение — без записи.** Задания, которые только читают (открытие
 //! проекта UI, просмотр хаба, перечитывание overlay, индекс функций),
-//! идут через [`Session::read`]: общий замок и никакой миграции старой
-//! схемы — её мигрирует (с копией `.v<N>.bak`) первая запись.
+//! идут через [`Session::read`]: общий замок, файл не меняется. Файл
+//! старой схемы первое открытие (любое) один раз мигрирует с копией
+//! `<файл>.bak` — об этом [`ProjectWriter::take_migrations`].
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -81,6 +82,10 @@ fn settled_stamp(path: &Path, revision: u64) -> Option<Stamp> {
 /// записи в проект A после пачки в B не перечитывает A заново.
 type OwnStamp = Arc<Mutex<std::collections::HashMap<PathBuf, Stamp>>>;
 
+/// REDB5: миграции старых файлов, сделанные открытиями писателя, — пока UI
+/// не заберёт их тостом ([`ProjectWriter::take_migrations`]).
+type Migrations = Arc<Mutex<Vec<(PathBuf, vect_project::Migration)>>>;
+
 /// Как открыт проект в пачке.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -96,6 +101,7 @@ pub struct Session {
     /// Функция открытия на запись (подменяется в тестах).
     opener: Opener,
     own: OwnStamp,
+    migrations: Migrations,
     /// Файл изменил кто-то другой после нашей прошлой пачки.
     foreign_change: bool,
     /// Пачка перечитала проект целиком (открытие, reload) — чужие правки
@@ -104,8 +110,8 @@ pub struct Session {
 }
 
 impl Session {
-    fn new(opener: Opener, own: OwnStamp) -> Self {
-        Self { open: None, opener, own, foreign_change: false, synced: false }
+    fn new(opener: Opener, own: OwnStamp, migrations: Migrations) -> Self {
+        Self { open: None, opener, own, migrations, foreign_change: false, synced: false }
     }
 
     /// Задание перечитало проект для UI (открытие, reload overlay): чужие
@@ -116,7 +122,7 @@ impl Session {
 
     /// Выполнить запись `f` над проектом `path`: открыть на запись (или
     /// взять уже открытый так в этой пачке), на `Locked` повторить с
-    /// паузой. Файл старой схемы мигрирует здесь (с копией `.v<N>.bak`).
+    /// паузой. Файл старой схемы мигрирует при открытии (копия `.bak`).
     /// Ошибка — текстом для тоста.
     pub fn with<T>(
         &mut self,
@@ -128,8 +134,8 @@ impl Session {
     }
 
     /// Прочитать проект `path`: открытый в этой пачке (как угодно) или
-    /// открыть только на чтение — файл не меняется, старая схема не
-    /// мигрирует.
+    /// открыть только на чтение — файл не меняется (кроме разовой миграции
+    /// старой схемы).
     pub fn read<T>(
         &mut self,
         path: &Path,
@@ -166,6 +172,8 @@ impl Session {
                     backup = %m.backup.display(),
                     "project migrated to the current schema; the old file is kept as a backup"
                 );
+                let mut all = self.migrations.lock().unwrap_or_else(PoisonError::into_inner);
+                all.push((path.to_path_buf(), m.clone()));
             }
             self.open = Some((path.to_path_buf(), mode, project));
         }
@@ -267,6 +275,7 @@ pub struct ProjectWriter {
     tx: Sender<Req>,
     thread: Option<thread::JoinHandle<()>>,
     own: OwnStamp,
+    migrations: Migrations,
 }
 
 /// Клонируемый отправитель заданий писателю.
@@ -284,14 +293,21 @@ impl ProjectWriter {
     fn spawn_with(opener: Opener) -> Self {
         let (tx, rx) = mpsc::channel();
         let own: OwnStamp = Arc::default();
-        let session = Session::new(opener, Arc::clone(&own));
+        let migrations: Migrations = Arc::default();
+        let session = Session::new(opener, Arc::clone(&own), Arc::clone(&migrations));
         // Same stack as the pool (`WORKER_STACK_SIZE`): the writer serializes
         // the project state the pool produced.
         let thread = crate::worker::analysis_thread("vect-ui-project-writer")
             .spawn(move || run(rx, session))
             .map_err(|e| tracing::error!(%e, "project writer thread not started"))
             .ok();
-        Self { tx, thread, own }
+        Self { tx, thread, own, migrations }
+    }
+
+    /// Миграции старых `.vectre` с прошлого вызова: путь файла и что
+    /// сделано (схема до, копия) — для тоста UI.
+    pub fn take_migrations(&self) -> Vec<(PathBuf, vect_project::Migration)> {
+        std::mem::take(&mut *self.migrations.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub fn handle(&self) -> WriterHandle {
@@ -677,8 +693,9 @@ mod tests {
         drop_project(&path);
     }
 
-    /// RV-D 13: чтения писателя (открытие проекта, хаб, reload) файл не
-    /// трогают — ни байта; запись в той же пачке открывает его на запись.
+    /// RV-D 13: чтения писателя (открытие проекта, хаб, reload) файл
+    /// текущей схемы не трогают — ни байта; запись в той же пачке
+    /// открывает его на запись.
     #[test]
     fn reads_leave_the_file_untouched_and_a_write_reopens_for_writing() {
         let path = tmp_project("ro");
@@ -706,6 +723,27 @@ mod tests {
         assert_eq!(b, Ok(()));
         assert_eq!(c, Ok(Some("named".into())));
         assert!(writer.shutdown(BOUND));
+        drop_project(&path);
+    }
+
+    /// REDB5: первое чтение писателем старого `.vectre` (redb 4) мигрирует
+    /// его один раз — UI узнаёт об этом ровно одной записью для тоста.
+    #[test]
+    fn a_migration_by_the_writer_is_reported_once() {
+        const OLD: &[u8] = include_bytes!("../../vect-project/tests/fixtures/schema6-redb4.vectre");
+        let path = tmp_project("old");
+        std::fs::write(&path, OLD).expect("old file");
+        let mut writer = ProjectWriter::spawn();
+        let h = writer.handle();
+        assert_eq!(h.read(path.clone(), |p| p.images().map(|v| v.len())), Ok(3));
+        assert_eq!(h.read(path.clone(), |p| p.name_of(1, 0x1000)), Ok(Some("parse_header".into())));
+        let got = writer.take_migrations();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].0.as_path(), got[0].1.from), (path.as_path(), 6));
+        assert_eq!(std::fs::read(&got[0].1.backup).expect("backup"), OLD);
+        assert!(writer.take_migrations().is_empty(), "reported once");
+        assert!(writer.shutdown(BOUND));
+        let _ = std::fs::remove_file(&got[0].1.backup);
         drop_project(&path);
     }
 

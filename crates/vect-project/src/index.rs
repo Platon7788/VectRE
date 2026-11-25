@@ -152,7 +152,7 @@ impl Project {
     /// устарел: образ удалён, sha256 образа другой, файл на диске изменился
     /// (размер/mtime другие и хеш не сошёлся), seed'ы пользователя другие,
     /// индекс посчитан другой версией обнаружения (`analyzer` — версия
-    /// читающего, F10), запись старого формата без штампа.
+    /// читающего, F10) или другой версией штампа.
     ///
     /// Сочетание [`Self::function_index_candidate`] →
     /// [`IndexCandidate::check_file`] → [`Self::confirm_function_index`] под
@@ -188,8 +188,7 @@ impl Project {
         let Some(raw) = self.function_index_raw(image_id)? else {
             return Ok(None);
         };
-        // Запись без штампа (schema 3) или со штампом прежней версии — не
-        // наша, не ошибка.
+        // Запись со штампом прежней версии — не наша, не ошибка.
         let Ok(stamped) = serde_json::from_str::<StampedIndex>(&raw) else {
             return Ok(None);
         };
@@ -230,14 +229,7 @@ impl Project {
 
     fn function_index_raw(&self, image_id: u64) -> Result<Option<String>, Error> {
         let txn = self.read()?;
-        if !Self::live_ids(&txn)?.contains(&image_id) {
-            return Ok(None);
-        }
-        let table = match txn.open_table(FUNCTION_INDEX) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
+        let table = txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
         Ok(table.get(image_id).map_err(Error::from_redb)?.map(|v| v.value().to_owned()))
     }
 }

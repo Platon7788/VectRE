@@ -553,3 +553,46 @@ async fn the_gui_host_answers_the_system_mirror_like_vectre_mcp() {
     drop(gui);
     assert!(tokio::task::block_in_place(|| harness.shutdown()), "the GUI stopped in time");
 }
+
+/// rmcp 3.11 (#1446): `prompts/list` и `completion/complete` без
+/// объявленных возможностей — JSON-RPC -32601 у GUI-хоста, как у
+/// `vectre-mcp` (`mirror_test`): ни один хост не объявляет `prompts` и
+/// `completions`, ответ — код и текст ошибки, одни и те же.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompts_and_completions_answer_method_not_found_like_vectre_mcp() {
+    use rmcp::model::{ArgumentInfo, CompleteRequestParams, ErrorCode, Reference};
+    async fn unadvertised(client: &Client) -> Vec<(i32, String)> {
+        let prompts = client.list_prompts(None).await.map(drop);
+        let complete = client
+            .complete(CompleteRequestParams::new(
+                Reference::for_prompt("any"),
+                ArgumentInfo::new("arg", ""),
+            ))
+            .await
+            .map(drop);
+        [prompts, complete]
+            .into_iter()
+            .map(|r| match r {
+                Err(rmcp::ServiceError::McpError(e)) => (e.code.0, e.message.into_owned()),
+                other => panic!("expected a JSON-RPC error, got {other:?}"),
+            })
+            .collect()
+    }
+    let (harness, url, token) = start_gui();
+    let (headless_url, guard) = common::headless().await;
+    let headless = connect(&headless_url, None).await;
+    let gui = connect(&url, token.as_deref()).await;
+    for client in [&headless, &gui] {
+        let caps = client.peer_info().expect("server info").capabilities.clone();
+        assert!(caps.prompts.is_none() && caps.completions.is_none(), "{caps:?}");
+    }
+    let want = unadvertised(&headless).await;
+    let got = unadvertised(&gui).await;
+    assert_eq!(got, want, "the GUI host answers as vectre-mcp");
+    for ((code, message), method) in got.iter().zip(["prompts/list", "completion/complete"]) {
+        assert_eq!(*code, ErrorCode::METHOD_NOT_FOUND.0, "{method}: {message}");
+        assert!(message.contains(method), "{method}: {message}");
+    }
+    drop((gui, headless, guard));
+    assert!(tokio::task::block_in_place(|| harness.shutdown()), "the GUI stopped in time");
+}

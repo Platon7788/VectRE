@@ -513,3 +513,40 @@ async fn code_regions_and_census_agree_with_the_cli() {
     assert_eq!(census.structured_content.as_ref().unwrap()["excluded_functions"], 0);
     assert_eq!(text(&census), vectre(&["census", &exe]));
 }
+
+/// rmcp 3.11 (#1446): метод возможности, которую сервер не объявил, —
+/// JSON-RPC -32601 «method not found», как велит спецификация MCP.
+/// `VectServer` не объявляет ни `prompts`, ни `completions`: `prompts/list`
+/// и `completion/complete` отказывают этим кодом (до 3.11 rmcp отвечал
+/// пустым списком). Ответ `(код, метод в тексте ошибки)` — по методу.
+async fn unadvertised_methods(client: &rmcp::Peer<rmcp::RoleClient>) -> Vec<(i32, String)> {
+    use rmcp::model::{ArgumentInfo, CompleteRequestParams, Reference};
+    let prompts = client.list_prompts(None).await.map(drop);
+    let complete = client
+        .complete(CompleteRequestParams::new(
+            Reference::for_prompt("any"),
+            ArgumentInfo::new("arg", ""),
+        ))
+        .await
+        .map(drop);
+    [prompts, complete]
+        .into_iter()
+        .map(|r| match r {
+            Err(rmcp::ServiceError::McpError(e)) => (e.code.0, e.message.into_owned()),
+            other => panic!("expected a JSON-RPC error, got {other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prompts_and_completions_are_not_advertised_and_answer_method_not_found() {
+    let live = start().await;
+    let caps = live.client.peer_info().expect("server info").capabilities.clone();
+    assert!(caps.prompts.is_none() && caps.completions.is_none(), "{caps:?}");
+    let got = unadvertised_methods(&live.client).await;
+    assert_eq!(got.len(), 2);
+    for ((code, message), method) in got.iter().zip(["prompts/list", "completion/complete"]) {
+        assert_eq!(*code, rmcp::model::ErrorCode::METHOD_NOT_FOUND.0, "{method}: {message}");
+        assert!(message.contains(method), "{method}: {message}");
+    }
+}

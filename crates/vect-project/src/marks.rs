@@ -37,7 +37,7 @@ pub struct ListingMarks {
     pub bookmarks: BTreeMap<u64, ListingBookmark>,
 }
 
-/// Таблицы схемы 6 — явно (создание файла и миграция 5 → 6).
+/// Таблицы маркеров и закладок — явно (создание файла и миграция).
 pub(crate) fn create_tables(txn: &WriteTransaction) -> Result<(), Error> {
     txn.open_table(LISTING_MARKS).map_err(Error::from_redb)?;
     txn.open_table(LISTING_BOOKMARKS).map_err(Error::from_redb)?;
@@ -104,37 +104,23 @@ impl Project {
         txn.commit().map_err(Error::from_redb)
     }
 
-    /// Маркеры и закладки образа. Нет записей / таблиц (схема до 6) —
-    /// пусто.
+    /// Маркеры и закладки образа. Нет записей — пусто.
     pub fn listing_marks_of_image(&self, image_id: u64) -> Result<ListingMarks, Error> {
         let txn = self.read()?;
         let mut out = ListingMarks::default();
-        if !Self::live_ids(&txn)?.contains(&image_id) {
-            return Ok(out);
+        let marks = txn.open_table(LISTING_MARKS).map_err(Error::from_redb)?;
+        for entry in marks.range(image_range(image_id)).map_err(Error::from_redb)? {
+            let (k, v) = entry.map_err(Error::from_redb)?;
+            let (rgba, label) = v.value();
+            let mark = ListingMark { rgba: rgba.to_be_bytes(), label: label.to_owned() };
+            out.marks.insert(k.value().1, mark);
         }
-        match txn.open_table(LISTING_MARKS) {
-            Ok(table) => {
-                for entry in table.range(image_range(image_id)).map_err(Error::from_redb)? {
-                    let (k, v) = entry.map_err(Error::from_redb)?;
-                    let (rgba, label) = v.value();
-                    let mark = ListingMark { rgba: rgba.to_be_bytes(), label: label.to_owned() };
-                    out.marks.insert(k.value().1, mark);
-                }
-            }
-            Err(TableError::TableDoesNotExist(_)) => {}
-            Err(e) => return Err(Error::from_redb(e)),
-        }
-        match txn.open_table(LISTING_BOOKMARKS) {
-            Ok(table) => {
-                for entry in table.range(image_range(image_id)).map_err(Error::from_redb)? {
-                    let (k, v) = entry.map_err(Error::from_redb)?;
-                    let (slot, label) = v.value();
-                    let bookmark = ListingBookmark { slot, label: label.to_owned() };
-                    out.bookmarks.insert(k.value().1, bookmark);
-                }
-            }
-            Err(TableError::TableDoesNotExist(_)) => {}
-            Err(e) => return Err(Error::from_redb(e)),
+        let bookmarks = txn.open_table(LISTING_BOOKMARKS).map_err(Error::from_redb)?;
+        for entry in bookmarks.range(image_range(image_id)).map_err(Error::from_redb)? {
+            let (k, v) = entry.map_err(Error::from_redb)?;
+            let (slot, label) = v.value();
+            let bookmark = ListingBookmark { slot, label: label.to_owned() };
+            out.bookmarks.insert(k.value().1, bookmark);
         }
         Ok(out)
     }

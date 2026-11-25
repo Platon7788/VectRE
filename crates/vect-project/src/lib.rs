@@ -15,9 +15,11 @@
 //! `<каталог артефактов>/samples/<sha256[0..2]>/<sha256>.vectre`.
 //!
 //! **Чтение и запись.** [`Project::open_read`] — только чтение: общий
-//! замок redb, файл не меняется (ни миграции, ни заголовка при закрытии),
-//! старая схема читается как есть. [`Project::open`] — запись: файл старой
-//! схемы сначала копируется в `<файл>.v<N>.bak`, потом мигрирует.
+//! замок redb, файл не меняется (ни записи, ни заголовка при закрытии).
+//! [`Project::open`] — запись. Живая схема одна — [`SCHEMA_VERSION`]:
+//! файл старой (1–6, redb 4) любое открытие сначала один раз переписывает
+//! в неё (модуль `migrate`, копия `<файл>.bak` рядом); обычные чтение и
+//! запись старых таблиц не знают.
 //!
 //! **Долгое — вне замка.** Пока `Project` жив, файл заперт для всех
 //! остальных (UI, `vectre-mcp`). Хеш образа ([`prepare_image`],
@@ -49,7 +51,7 @@ pub use import::ImportReport;
 pub use index::{CheckedIndex, FunctionIndex, FunctionIndexRow, IndexCandidate, IndexSource};
 pub use marks::{ListingBookmark, ListingMark, ListingMarks};
 pub use migrate::backup_path;
-use migrate::{backup_file, check_schema, migrate, schema_of, v1_names};
+use migrate::{ensure_modern, require_current};
 pub use origin::{Edit, ItemKind, Owner, Refusal, UndoReport};
 pub use paths::{
     annotation_key, annotation_va, canonical_path, input_annotation_key, is_share_or_device,
@@ -59,7 +61,7 @@ pub use sharing::{
     wait_marker_path,
 };
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -67,7 +69,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use redb::{
     Database, DatabaseError, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable,
-    TableDefinition, TableError, TableHandle, WriteTransaction,
+    TableDefinition, WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -78,7 +80,6 @@ type ImageRow = (&'static str, &'static str, Option<&'static str>, &'static [u8]
 const IMAGES: TableDefinition<u64, ImageRow> = TableDefinition::new("images");
 /// (image_id, rva) → user name. Overlay поверх export/PDB/`sub_*`; salsa не видит.
 const OVERLAY: TableDefinition<(u64, u64), &str> = TableDefinition::new("overlay");
-const OVERLAY_V1: TableDefinition<u64, &str> = TableDefinition::new("overlay");
 /// (image_id, rva) → пользовательский комментарий к строке листинга (B9a).
 /// `text = ""` в OPS-журнале означает удаление (в самой таблице удалённых
 /// записей нет: `remove` очищает ключ).
@@ -91,33 +92,21 @@ const COMMENTS: TableDefinition<(u64, u64), &str> = TableDefinition::new("commen
 const USER_FUNCTIONS: TableDefinition<(u64, u64), u8> = TableDefinition::new("user_functions");
 /// seq → (kind, image_id, rva, old, new). Append-only журнал; undo берёт last.
 type OpRow = (&'static str, u64, u64, Option<&'static str>, &'static str);
-type OpRowV1 = (&'static str, u64, Option<&'static str>, &'static str);
 const OPS: TableDefinition<u64, OpRow> = TableDefinition::new("ops");
-const OPS_V1: TableDefinition<u64, OpRowV1> = TableDefinition::new("ops");
 /// image_id → JSON `{stamp:{…}, index:{bits,base,entry,rows:[{rva,addr,name}]}}` —
 /// индекс функций (не CFG) со штампом того, из чего он посчитан
 /// (см. `index::IndexStamp`).
 const FUNCTION_INDEX: TableDefinition<u64, &str> = TableDefinition::new("function_index");
-/// Schema 4: `comments` / `user_functions` / op kinds `comment` и
-/// `user_func` (появились в 3 без поднятия версии), монотонный
-/// `meta.next_image_id`, штампованный `function_index`.
+/// Схема файла — единственная, которую знают чтение и запись.
 ///
-/// Schema 5 (SCR-1): таблицы знаний `encoding_policy` / `class_names`,
-/// таблицы происхождения (`op_origins`, `owners`) и `region_policy` —
-/// заводятся явно, и удаление образа чистит их все; штамп индекса функций
-/// с версией обнаружения (F10). Сборка схемы 4 удалила бы образ, оставив
-/// его знания сиротами, и не знает версии в штампе — файл схемы 5 она не
-/// пишет (отказ «newer than this VectRE understands»).
-///
-/// Schema 6: маркеры и закладки листинга (`listing_marks`,
-/// `listing_bookmarks`) — заводятся явно и уходят с образом; сборка схемы
-/// 5 удалила бы образ, оставив их сиротами.
-const SCHEMA_VERSION: u64 = 6;
-const SCHEMA_V5: u64 = 5;
-const SCHEMA_V4: u64 = 4;
-const SCHEMA_V3: u64 = 3;
-const SCHEMA_V2: u64 = 2;
-const SCHEMA_V1: u64 = 1;
+/// Схема 7 (REDB5, 2026-11-25): строки в родных типах redb 5 (`Option<&str>`
+/// с нишей `&str`); все таблицы заведены явно (`create_tables`); строк
+/// образа, которого нет в `images`, не бывает (запись требует образа —
+/// `require_image`, удаление чистит каскадом). Схемы 1–6 (redb 4) —
+/// только вход модуля `migrate`: он переписывает такой файл в схему 7 при
+/// первом открытии. Файл новее — отказ: сборка схемы 7 удалила бы образ,
+/// не зная его новых таблиц, и оставила бы их строки сиротами.
+pub const SCHEMA_VERSION: u64 = 7;
 const KEY_SCHEMA: &str = "schema_version";
 const KEY_CREATED: &str = "created";
 /// Следующий id образа. Только растёт: id удалённого образа не переиспользуется.
@@ -192,6 +181,10 @@ impl Error {
     fn from_redb(err: impl Into<redb::Error>) -> Self {
         match err.into() {
             redb::Error::DatabaseAlreadyOpen => Self::Locked("database already open".into()),
+            // Читатель на redb 4.3/4.4 держит файл: тоже временно.
+            redb::Error::LockProtocolMismatch => {
+                Self::Locked("held by a reader of an older redb".into())
+            }
             redb::Error::Io(e) => Self::Io(e),
             other => Self::NotAVectre(other.to_string()),
         }
@@ -296,12 +289,13 @@ enum Db {
     Read(ReadOnlyDatabase),
 }
 
-/// Что сделала миграция при открытии на запись.
+/// Что сделала миграция старого файла при этом открытии.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Migration {
     /// Схема файла до миграции.
     pub from: u64,
-    /// Копия файла до миграции — откат для старой сборки.
+    /// Копия файла до миграции байт в байт (`<файл>.bak`, занят другой
+    /// копией — `.bak2`, …) — откат для старой сборки.
     pub backup: PathBuf,
 }
 
@@ -311,8 +305,6 @@ pub struct Project {
     db: Db,
     /// Каталог `.vectre` — база для относительных путей образов.
     dir: PathBuf,
-    /// Схема файла как лежит (у открытого на запись — всегда текущая).
-    schema: u64,
     migration: Option<Migration>,
 }
 
@@ -330,14 +322,9 @@ fn next_seq(ops: &redb::Table<'_, u64, OpRow>) -> Result<u64, Error> {
 /// а образ, получивший этот id позже, её не заказывал. Проверка — в той же
 /// транзакции записи, что и сама правка.
 fn require_image(txn: &WriteTransaction, image_id: u64) -> Result<(), Error> {
-    let missing = || Error::MissingPath(format!("image id {image_id}"));
-    let table = match txn.open_table(IMAGES) {
-        Ok(t) => t,
-        Err(TableError::TableDoesNotExist(_)) => return Err(missing()),
-        Err(e) => return Err(Error::from_redb(e)),
-    };
+    let table = txn.open_table(IMAGES).map_err(Error::from_redb)?;
     if table.get(image_id).map_err(Error::from_redb)?.is_none() {
-        return Err(missing());
+        return Err(Error::MissingPath(format!("image id {image_id}")));
     }
     Ok(())
 }
@@ -368,80 +355,34 @@ impl Project {
     /// Открыть существующий `.vectre` на запись. Усечённый или чужой файл —
     /// ошибка; файл держит другой владелец — [`Error::Locked`].
     ///
-    /// Файл старой схемы мигрирует — но сначала копируется в
-    /// `<файл>.v<N>.bak` (под общим замком: никто не пишет, пока идёт
-    /// копия), см. [`Self::migration`]. Старая сборка, отказавшаяся от
-    /// файла новой схемы, открывает эту копию.
+    /// Файл старой схемы сначала один раз мигрирует (копия `<файл>.bak`,
+    /// см. [`Self::migration`]); файл новее [`SCHEMA_VERSION`] — отказ.
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let dir = project_dir(path);
-        let mut backup: Option<(u64, PathBuf)> = None;
-        // Схема файла может смениться между копией и открытием на запись
-        // (другой процесс мигрировал его сам) — тогда круг заново.
-        for _ in 0..4 {
-            // Сначала — под общим замком и без единой записи: старую схему
-            // копируем ровно такой, какой нашли (открытие на запись уже
-            // переписало бы заголовок).
-            match ReadOnlyDatabase::open(path) {
-                Ok(ro) => {
-                    let version = schema_of(&ro)?;
-                    check_schema(version)?;
-                    if version != SCHEMA_VERSION && backup.as_ref().is_none_or(|b| b.0 != version) {
-                        backup = Some((version, backup_file(path, version)?));
-                    }
-                }
-                // Не закрыт чисто: открытие на запись восстановит, и снова.
-                Err(DatabaseError::RepairAborted) => {
-                    drop(Database::open(path).map_err(|e| Error::from_redb(e).locked_at(path))?);
-                    continue;
-                }
-                Err(e) => return Err(Error::from_redb(e).locked_at(path)),
-            }
-            let db = Database::open(path).map_err(|e| Error::from_redb(e).locked_at(path))?;
-            let version = schema_of(&db)?;
-            check_schema(version)?;
-            if version == SCHEMA_VERSION {
-                return Ok(Self {
-                    db: Db::Write(db),
-                    dir,
-                    schema: SCHEMA_VERSION,
-                    migration: None,
-                });
-            }
-            if let Some((from, bak)) = backup.take_if(|b| b.0 == version) {
-                migrate(&db, version)?;
-                let migration = Some(Migration { from, backup: bak });
-                return Ok(Self { db: Db::Write(db), dir, schema: SCHEMA_VERSION, migration });
-            }
-        }
-        Err(Error::NotAVectre(format!("{}: schema kept changing while migrating", path.display())))
+        let migration = ensure_modern(path)?;
+        let db = Database::open(path).map_err(|e| Error::from_redb(e).locked_at(path))?;
+        require_current(&db, path)?;
+        Ok(Self { db: Db::Write(db), dir: project_dir(path), migration })
     }
 
     /// Открыть `.vectre` только на чтение: общий замок (другие читатели не
-    /// мешают, писатель ждёт), файл не меняется — ни миграции, ни записи
-    /// заголовка при закрытии. Старая схема (1–3) читается как есть: её
-    /// сироты (строки удалённых образов) не видны, несштампованный индекс
-    /// функций — `None`. Запись — [`Error::ReadOnly`].
+    /// мешают, писатель ждёт), файл не меняется — ни записи, ни заголовка
+    /// при закрытии. Запись — [`Error::ReadOnly`].
     ///
-    /// Файл, не закрытый чисто (сбой писателя), сначала восстанавливается
-    /// открытием на запись — без миграции.
+    /// Файл старой схемы — как у [`Self::open`]: сначала один раз мигрирует
+    /// (единственная запись, которую делает чтение). Файл, не закрытый
+    /// чисто (сбой писателя), сначала восстанавливается открытием на запись.
     pub fn open_read(path: &Path) -> Result<Self, Error> {
+        let migration = ensure_modern(path)?;
         let db = match ReadOnlyDatabase::open(path) {
             Ok(db) => db,
             Err(DatabaseError::RepairAborted) => {
-                drop(Database::open(path).map_err(|e| Error::from_redb(e).locked_at(path))?);
+                repair(path)?;
                 ReadOnlyDatabase::open(path).map_err(|e| Error::from_redb(e).locked_at(path))?
             }
             Err(e) => return Err(Error::from_redb(e).locked_at(path)),
         };
-        let schema = schema_of(&db)?;
-        check_schema(schema)?;
-        Ok(Self { db: Db::Read(db), dir: project_dir(path), schema, migration: None })
-    }
-
-    /// Схема файла как открыт (у открытого на запись — всегда текущая).
-    #[must_use]
-    pub fn schema_version(&self) -> u64 {
-        self.schema
+        require_current(&db, path)?;
+        Ok(Self { db: Db::Read(db), dir: project_dir(path), migration })
     }
 
     /// Миграция, сделанная этим открытием (схема до неё и копия файла).
@@ -463,11 +404,7 @@ impl Project {
     /// Ошибка чтения redb.
     pub fn revision(&self) -> Result<u64, Error> {
         let txn = self.read()?;
-        let meta = match txn.open_table(META) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(0),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
+        let meta = txn.open_table(META).map_err(Error::from_redb)?;
         Ok(meta.get(KEY_REVISION).map_err(Error::from_redb)?.map_or(0, |v| v.value()))
     }
 
@@ -489,48 +426,21 @@ impl Project {
         Ok(txn)
     }
 
-    /// Живые id образов: строки аннотаций других id — сироты, их чтение
-    /// прячет. Старая схема (1–3, открытая на чтение) оставляла строки
-    /// удалённых образов; схема 4 до RV-H H3 принимала запись под любым id —
-    /// вкладка без проекта (scratch, id с битом 63) писала имена и
-    /// комментарии в открытый проект. Такие строки из файла не удаляются
-    /// (чтение файл не меняет), но не видны никому; новых не бывает:
-    /// запись требует образа ([`require_image`]).
-    fn live_ids(txn: &ReadTransaction) -> Result<BTreeSet<u64>, Error> {
-        let table = match txn.open_table(IMAGES) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(BTreeSet::new()),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
-        let mut ids = BTreeSet::new();
-        for entry in table.iter().map_err(Error::from_redb)? {
-            ids.insert(entry.map_err(Error::from_redb)?.0.value());
-        }
-        Ok(ids)
-    }
-
     fn init_empty(file: std::fs::File, dir: PathBuf) -> Result<Self, Error> {
-        let backend = redb::backends::FileBackend::new(file).map_err(Error::from_redb)?;
+        let backend = redb::backends::FileBackend::new(file);
         let db = Database::builder().create_with_backend(backend).map_err(Error::from_redb)?;
         let created =
             SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let txn = db.begin_write().map_err(Error::from_redb)?;
+        create_tables(&txn)?;
         {
             let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
             meta.insert(KEY_SCHEMA, SCHEMA_VERSION).map_err(Error::from_redb)?;
             meta.insert(KEY_CREATED, created).map_err(Error::from_redb)?;
             meta.insert(KEY_NEXT_IMAGE_ID, 1).map_err(Error::from_redb)?;
         }
-        txn.open_table(IMAGES).map_err(Error::from_redb)?;
-        txn.open_table(OVERLAY).map_err(Error::from_redb)?;
-        txn.open_table(COMMENTS).map_err(Error::from_redb)?;
-        txn.open_table(USER_FUNCTIONS).map_err(Error::from_redb)?;
-        txn.open_table(OPS).map_err(Error::from_redb)?;
-        txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
-        knowledge::create_tables(&txn)?;
-        marks::create_tables(&txn)?;
         txn.commit().map_err(Error::from_redb)?;
-        Ok(Self { db: Db::Write(db), dir, schema: SCHEMA_VERSION, migration: None })
+        Ok(Self { db: Db::Write(db), dir, migration: None })
     }
 
     /// Абсолютный путь из хранимого: относительный — от каталога `.vectre`.
@@ -538,6 +448,28 @@ impl Project {
         let p = Path::new(stored);
         if p.is_absolute() || p.has_root() { p.to_path_buf() } else { self.dir.join(p) }
     }
+}
+
+/// Все таблицы схемы [`SCHEMA_VERSION`] — явно (создание файла и миграция):
+/// читатель не гадает, «нет таблицы» это или «пусто», — нет таблицы значит
+/// битый файл.
+fn create_tables(txn: &WriteTransaction) -> Result<(), Error> {
+    txn.open_table(META).map_err(Error::from_redb)?;
+    txn.open_table(IMAGES).map_err(Error::from_redb)?;
+    txn.open_table(OVERLAY).map_err(Error::from_redb)?;
+    txn.open_table(COMMENTS).map_err(Error::from_redb)?;
+    txn.open_table(USER_FUNCTIONS).map_err(Error::from_redb)?;
+    txn.open_table(OPS).map_err(Error::from_redb)?;
+    txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
+    knowledge::create_tables(txn)?;
+    marks::create_tables(txn)
+}
+
+/// Файл, не закрытый чисто (сбой писателя): открытие на запись его
+/// восстанавливает, ничего не меняя в таблицах.
+fn repair(path: &Path) -> Result<(), Error> {
+    drop(Database::open(path).map_err(|e| Error::from_redb(e).locked_at(path))?);
+    Ok(())
 }
 
 /// +1 к ревизии содержимого в транзакции записи.

@@ -218,8 +218,8 @@ pub(super) fn file_image_id(p: &Project, image_id: u64) -> Result<u64, vect_proj
     if is_scratch(image_id) { p.sample_image_id() } else { Ok(record_of(image_id)) }
 }
 
-/// [`Job::ListingMarks`] на писателе: чтение — без записи (файл старой
-/// схемы не мигрирует), запись — порция изменений виджета.
+/// [`Job::ListingMarks`] на писателе: чтение — без записи, запись —
+/// порция изменений виджета.
 fn listing_marks(
     session: &mut Session,
     project: &Path,
@@ -364,8 +364,7 @@ fn keep_knowledge(
 }
 
 fn open_project_msg(session: &mut Session, path: &Path) -> Result<Msg, String> {
-    // Только чтение: открыть проект старой схемы — не повод его мигрировать
-    // (это сделает первая запись, с копией `.v<N>.bak`).
+    // Только чтение (файл старой схемы при этом один раз мигрирует).
     let (records, overlay, comments, user_functions) = session.read(path, |project| {
         let records = project.images()?;
         let overlay = project.names()?;

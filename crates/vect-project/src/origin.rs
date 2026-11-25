@@ -1,9 +1,8 @@
 //! Происхождение правок (MCP-1, дизайн 2026-10-05 §4.4): кто — человек или
 //! какой агент — поставил имя, комментарий, seed, когда и что было до него.
 //!
-//! **Таблицы аддитивные, схема та же (4).** Сборка без них их не читает и
-//! не пишет: её правки в журнале остаются без строки происхождения и
-//! считаются правками человека (так же — всё, что записано до MCP-1).
+//! **Таблицы.** Правка журнала без строки происхождения (записанная до
+//! MCP-1) — правка человека; элемент без владельца — тоже.
 //! - `op_origins`: `seq` журнала `ops` → (происхождение, время мс,
 //!   владелец элемента до правки, его время) — второе нужно отмене: откат
 //!   правки возвращает и прежнего владельца.
@@ -25,11 +24,11 @@
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use redb::{ReadableTable, TableDefinition, TableError, WriteTransaction};
+use redb::{ReadableTable, TableDefinition, WriteTransaction};
 
 use super::{
-    COMMENTS, Error, FUNCTION_INDEX, IMAGES, KIND_COMMENT, KIND_RENAME, KIND_USER_FUNC, OPS,
-    OVERLAY, Project, USER_FUNCTIONS, next_seq, require_image,
+    COMMENTS, Error, FUNCTION_INDEX, KIND_COMMENT, KIND_RENAME, KIND_USER_FUNC, OPS, OVERLAY,
+    Project, USER_FUNCTIONS, next_seq, require_image,
 };
 
 /// Происхождение правок человека (GUI, `vectre`).
@@ -76,12 +75,12 @@ pub(crate) fn as_plain(r: Result<Result<Option<String>, Refusal>, Error>) -> Res
 
 /// `seq` → (происхождение, мс, прежний владелец, его мс).
 type OpOriginRow = (&'static str, u64, Option<&'static str>, u64);
-const OP_ORIGINS: TableDefinition<u64, OpOriginRow> = TableDefinition::new("op_origins");
+pub(crate) const OP_ORIGINS: TableDefinition<u64, OpOriginRow> = TableDefinition::new("op_origins");
 /// `(вид, образ, rva)` → (происхождение, мс).
 pub(crate) type OwnerKey = (u8, u64, u64);
-const OWNERS: TableDefinition<OwnerKey, (&str, u64)> = TableDefinition::new("owners");
+pub(crate) const OWNERS: TableDefinition<OwnerKey, (&str, u64)> = TableDefinition::new("owners");
 
-/// Завести таблицы происхождения (схема 5 заводит их явно).
+/// Завести таблицы происхождения (создание файла и миграция).
 pub(crate) fn create_tables(txn: &WriteTransaction) -> Result<(), Error> {
     txn.open_table(OP_ORIGINS).map_err(Error::from_redb)?;
     txn.open_table(OWNERS).map_err(Error::from_redb)?;
@@ -267,8 +266,7 @@ fn check(
             });
         }
     }
-    // Непустое значение без владельца — запись до MCP-1 или старой сборкой:
-    // человек.
+    // Непустое значение без владельца — запись до MCP-1: человек.
     let human = owner.is_none_or(|o| !is_agent(&o.origin));
     if let Some(cur) = current
         && is_agent(edit.origin)
@@ -401,17 +399,12 @@ impl Project {
     }
 
     /// Владельцы элементов образа `image_id`: `(вид, rva)` → владелец.
-    /// Таблицы нет (проект старой сборки) — пусто.
     pub fn owners_of_image(
         &self,
         image_id: u64,
     ) -> Result<std::collections::BTreeMap<(ItemKind, u64), Owner>, Error> {
         let txn = self.read()?;
-        let table = match txn.open_table(OWNERS) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(Default::default()),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
+        let table = txn.open_table(OWNERS).map_err(Error::from_redb)?;
         let mut out = std::collections::BTreeMap::new();
         for code in 1..=3u8 {
             let Some(kind) = ItemKind::of_code(code) else { continue };
@@ -428,14 +421,9 @@ impl Project {
     }
 
     /// Владельцы всех элементов проекта: `(образ, вид, rva)` → владелец.
-    /// Таблицы нет — пусто.
     pub fn owners(&self) -> Result<std::collections::BTreeMap<(u64, ItemKind, u64), Owner>, Error> {
         let txn = self.read()?;
-        let table = match txn.open_table(OWNERS) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(Default::default()),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
+        let table = txn.open_table(OWNERS).map_err(Error::from_redb)?;
         let mut out = std::collections::BTreeMap::new();
         for entry in table.iter().map_err(Error::from_redb)? {
             let (k, v) = entry.map_err(Error::from_redb)?;
@@ -456,11 +444,7 @@ impl Project {
         rva: u64,
     ) -> Result<Option<Owner>, Error> {
         let txn = self.read()?;
-        let table = match txn.open_table(OWNERS) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
+        let table = txn.open_table(OWNERS).map_err(Error::from_redb)?;
         let got = table.get((kind.code(), image_id, rva)).map_err(Error::from_redb)?;
         Ok(got.map(|v| {
             let (origin, at_ms) = v.value();
@@ -473,25 +457,14 @@ impl Project {
     pub fn origins(&self) -> Result<std::collections::BTreeMap<String, usize>, Error> {
         let txn = self.read()?;
         let mut out = std::collections::BTreeMap::new();
-        let ops = match txn.open_table(OPS) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(out),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
-        let rows = match txn.open_table(OP_ORIGINS) {
-            Ok(t) => Some(t),
-            Err(TableError::TableDoesNotExist(_)) => None,
-            Err(e) => return Err(Error::from_redb(e)),
-        };
+        let ops = txn.open_table(OPS).map_err(Error::from_redb)?;
+        let rows = txn.open_table(OP_ORIGINS).map_err(Error::from_redb)?;
         for entry in ops.iter().map_err(Error::from_redb)? {
             let (seq, _) = entry.map_err(Error::from_redb)?;
-            let origin = match &rows {
-                Some(t) => t
-                    .get(seq.value())
-                    .map_err(Error::from_redb)?
-                    .map_or_else(|| HUMAN.to_owned(), |v| v.value().0.to_owned()),
-                None => HUMAN.to_owned(),
-            };
+            let origin = rows
+                .get(seq.value())
+                .map_err(Error::from_redb)?
+                .map_or_else(|| HUMAN.to_owned(), |v| v.value().0.to_owned());
             *out.entry(origin).or_insert(0) += 1;
         }
         Ok(out)
@@ -503,7 +476,6 @@ impl Project {
         let txn = self.write()?;
         let mut report = UndoReport::default();
         {
-            let live = live_in(&txn)?;
             let mut list: Vec<(u64, String, u64, u64, Option<String>, String)> = Vec::new();
             {
                 let ops = txn.open_table(OPS).map_err(Error::from_redb)?;
@@ -541,9 +513,7 @@ impl Project {
                     .map_err(Error::from_redb)?
                     .remove(seq)
                     .map_err(Error::from_redb)?;
-                if live.contains(&image_id)
-                    && revert(&txn, seq, &kind, image_id, rva, old.as_deref())?.is_none()
-                {
+                if revert(&txn, seq, &kind, image_id, rva, old.as_deref())?.is_none() {
                     report.reverted += 1;
                 } else {
                     forget(&txn, seq)?;
@@ -553,15 +523,6 @@ impl Project {
         txn.commit().map_err(Error::from_redb)?;
         Ok(report)
     }
-}
-
-fn live_in(txn: &WriteTransaction) -> Result<BTreeSet<u64>, Error> {
-    let images = txn.open_table(IMAGES).map_err(Error::from_redb)?;
-    let mut ids = BTreeSet::new();
-    for entry in images.iter().map_err(Error::from_redb)? {
-        ids.insert(entry.map_err(Error::from_redb)?.0.value());
-    }
-    Ok(ids)
 }
 
 /// Строка происхождения правки `seq` — прочь (правка снята без отката).
@@ -620,8 +581,8 @@ pub(crate) fn revert(
         forget(txn, seq)?;
         return Ok(Some(Error::UnknownOp { seq, kind: kind.to_owned() }));
     };
-    // Прежний владелец — из строки происхождения правки; её нет (правка
-    // старой сборки) — владельца не трогаем.
+    // Прежний владелец — из строки происхождения правки; её нет (правка до
+    // MCP-1) — владельца не трогаем.
     let prev = {
         let mut rows = txn.open_table(OP_ORIGINS).map_err(Error::from_redb)?;
         let got = rows.remove(seq).map_err(Error::from_redb)?;

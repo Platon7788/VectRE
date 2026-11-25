@@ -152,8 +152,8 @@ impl VectServer {
             Ok(info) => info,
             Err(e) => return project_failed(e),
         };
-        let out = ProjectOut { path: info.path, images: info.images };
-        both(format!("opened {}: {} images", out.path, out.images), &out)
+        let out = ProjectOut { path: info.path, images: info.images, migrated: info.migrated };
+        both(project_line("opened", &out), &out)
     }
 
     #[tool(
@@ -183,8 +183,8 @@ impl VectServer {
             Ok(info) => info,
             Err(e) => return project_failed(e),
         };
-        let out = ProjectOut { path: info.path, images: info.images };
-        both(format!("saved {}: {} images", out.path, out.images), &out)
+        let out = ProjectOut { path: info.path, images: info.images, migrated: info.migrated };
+        both(project_line("saved", &out), &out)
     }
 
     #[tool(
@@ -212,4 +212,15 @@ impl VectServer {
         };
         both(text, &ImagesOut { images })
     }
+}
+
+/// Текст ответа `project_open` / `project_save`: `verb path: N images`, и
+/// миграция файла старой схемы, если она была.
+fn project_line(verb: &str, out: &ProjectOut) -> String {
+    let mut line = format!("{verb} {}: {} images", out.path, out.images);
+    if let Some(m) = &out.migrated {
+        line.push_str("; ");
+        line.push_str(m);
+    }
+    line
 }
