@@ -9,6 +9,10 @@
 //! machine does for indices that hit the array, the scalars above it, and
 //! the elements stored by known offsets — x86 FPO (/O2 shape), x86 EBP
 //! (/Od shape), x64, and functions MSVC itself compiled at /Od and /O2.
+//!
+//! An x86 slot pushed for a call is a proven argument only by the callee's
+//! `ret N` (`__stdcall`): those witnesses run with `__stdcall` callees, and
+//! their `cdecl` twins — whose caller cleanup proves nothing — must refuse.
 use super::*;
 
 /// Decompile `pe` at `entries` (the last one runs), compile the C at /Od and
@@ -47,6 +51,22 @@ fn witness(name: &str, bits: u32, pe: &[u8], entries: &[u64], inputs: &[(u32, u3
     }
 }
 
+/// `pe` decompiled at `entries` (the callees first): the last one refuses
+/// for an indexed access whose object the frame cannot place.
+fn refuses_index(name: &str, pe: &[u8], entries: &[u64]) {
+    let (db, img) = open(pe).unwrap();
+    for &entry in entries {
+        let _ = signature(&db, img, Function::new(&db, entry));
+    }
+    let entry = *entries.last().unwrap();
+    let query = decompile(&db, img, Function::new(&db, entry));
+    let refused = query
+        .diagnostics
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::Refusal && d.message.contains("неизвестным индексом"));
+    assert!(refused, "{name} {entry:#x}: {:?}\n{}", query.diagnostics, query.value.text);
+}
+
 fn pe32(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
     let mut a = CodeAssembler::new(32).unwrap();
     f(&mut a).unwrap();
@@ -82,7 +102,9 @@ fn x86_o2_an_indexed_store_reaches_the_scalar_above_its_array() {
 
 /// x86 FPO, the audit's F3 shape: `buf[0..4] = {1, 2, 3, 4}; g(0); return
 /// buf[i];` — the call's argument window covers `buf[1..4]`, read only by
-/// index.
+/// index. `g` is `__stdcall` (`ret 4` proves the push its argument) or
+/// `cdecl` (`add esp, 4`: the push, unproven, lies below the SP of the read
+/// — no byte of the array either way).
 #[test]
 fn x86_o2_elements_read_by_index_after_a_call_keep_their_stores() {
     if find_msvc(32).is_none() {
@@ -90,27 +112,36 @@ fn x86_o2_elements_read_by_index_after_a_call_keep_their_stores() {
         return;
     }
     let callee = ENTRY32 + 0x100;
-    let mut a = CodeAssembler::new(32).unwrap();
-    a.sub(esp, 16).unwrap();
-    for (k, v) in [(0, 1), (4, 2), (8, 3), (12, 4)] {
-        a.mov(dword_ptr(esp + k), v).unwrap();
-    }
-    a.push(0).unwrap();
-    a.call(callee).unwrap();
-    a.add(esp, 4).unwrap();
-    a.mov(eax, dword_ptr(esp + 20)).unwrap();
-    a.mov(eax, dword_ptr(esp + eax * 4)).unwrap();
-    a.add(esp, 16).unwrap();
-    a.ret().unwrap();
-    let mut text = a.assemble(ENTRY32).unwrap();
-    text.resize(0x100, 0xCC);
-    let mut g = CodeAssembler::new(32).unwrap();
-    g.xor(eax, eax).unwrap();
-    g.ret().unwrap();
-    text.extend(g.assemble(callee).unwrap());
-    let pe = pe_fixture::x86().with_text(text).build();
+    let pe = |stdcall: bool| {
+        let mut a = CodeAssembler::new(32).unwrap();
+        a.sub(esp, 16).unwrap();
+        for (k, v) in [(0, 1), (4, 2), (8, 3), (12, 4)] {
+            a.mov(dword_ptr(esp + k), v).unwrap();
+        }
+        a.push(0).unwrap();
+        a.call(callee).unwrap();
+        if !stdcall {
+            a.add(esp, 4).unwrap();
+        }
+        a.mov(eax, dword_ptr(esp + 20)).unwrap();
+        a.mov(eax, dword_ptr(esp + eax * 4)).unwrap();
+        a.add(esp, 16).unwrap();
+        a.ret().unwrap();
+        let mut text = a.assemble(ENTRY32).unwrap();
+        text.resize(0x100, 0xCC);
+        let mut g = CodeAssembler::new(32).unwrap();
+        g.xor(eax, eax).unwrap();
+        if stdcall {
+            g.ret_1(4).unwrap();
+        } else {
+            g.ret().unwrap();
+        }
+        text.extend(g.assemble(callee).unwrap());
+        pe_fixture::x86().with_text(text).build()
+    };
     let inputs: Vec<(u32, u32)> = (0..4).map(|i| (i, 0)).collect();
-    witness("x86 O2 F3", 32, &pe, &[callee, ENTRY32], &inputs);
+    witness("x86 O2 F3", 32, &pe(true), &[callee, ENTRY32], &inputs);
+    witness("x86 O2 F3 cdecl", 32, &pe(false), &[callee, ENTRY32], &inputs);
 }
 
 /// x86 EBP frame: `buf[4]` at `ebp-24` (below the frame pointer the C
@@ -287,12 +318,13 @@ fn functions(src: &str, names: &[&str]) -> (Vec<u8>, Vec<u64>) {
 /// MSVC x86 /O2 compiles `g(buf[i - 4], v)` (`v` volatile) to `push ebx;
 /// push esi; push edi` after `sub esp`, the push of `v`, then the indexed
 /// `push [esp+ecx*4]` of `buf[i-4]`: its base is the pushed argument, under
-/// the saves. The pushed argument is no data of the array — the object runs
-/// through it and the saves to `buf`; ending it at the first save left
-/// `buf`'s stores dead and read the argument area for `buf[i-4]`.
+/// the saves. The pushed argument, proven by `__stdcall` `g`'s `ret 8`, is
+/// no data of the array — the object runs through it and the saves to
+/// `buf`; ending it at the first save left `buf`'s stores dead and read the
+/// argument area for `buf[i-4]`. A `cdecl` `g` proves nothing: refused.
 #[test]
 fn msvc_x86_o2_a_pushed_argument_between_a_folded_index_and_the_saves() {
-    const SRC: &str = "__declspec(noinline) int g(int a, int b) { return (a - b) ^ 7; }\n\
+    const SRC: &str = "__declspec(noinline) int CONV g(int a, int b) { return (a - b) ^ 7; }\n\
                        int f(int i, int x) {\n    int buf[4];\n    volatile int v = x ^ 5;\n    \
                        int p = x * 3, q = x ^ i, r = i * 5;\n    buf[0] = p; buf[1] = q; \
                        buf[2] = r; buf[3] = x + 1;\n    \
@@ -301,7 +333,12 @@ fn msvc_x86_o2_a_pushed_argument_between_a_folded_index_and_the_saves() {
         vect_image::test_input::missing(format_args!("indexed frame witness requires MSVC x86"));
         return;
     }
-    let (text, f, g) = f_and_g(SRC);
+    let (text, f, g) = f_and_g(&SRC.replace("CONV", ""));
+    let pe = pe_fixture::x86().with_text(text).build();
+    refuses_index("MSVC 32 /O2 pushed argument cdecl", &pe, &[ENTRY32 + g, ENTRY32 + f]);
+    // `__stdcall` decorates `g` as `_g@8`.
+    let (text, at) = functions(&SRC.replace("CONV", "__stdcall"), &["f", "g@8"]);
+    let (f, g) = (at[0], at[1]);
     // The shape this witnesses: a callee-saved register and then an
     // argument pushed before the indexed `esp` read.
     let mut decoder = iced_x86::Decoder::with_ip(32, &text[f as usize..], 0, 0);
@@ -328,17 +365,19 @@ fn msvc_x86_o2_a_pushed_argument_between_a_folded_index_and_the_saves() {
 /// MSVC x86 /O2 compiles `g(h(x) & 1 ? buf[i - 4] : 0, k(v))` (`v`
 /// volatile) to the saves after `sub esp`, the push of `h`'s argument before
 /// the branch of the conditional, `buf[i-4]` folded into `[esp+edi*4]` on
-/// one arm (based at the lowest save), and in the join block `push; call k`
-/// with no cleanup, `push eax; push edi; call g; add esp, 0Ch`. The signed
-/// index reaches below its base the slot all three pushes write — `h`'s
-/// argument in one block, `k`'s and `g`'s in another: each is proven an
-/// argument by a call after it in its block (`k`'s by `g`'s cleanup), so the
-/// object is printed and every call keeps its argument.
+/// one arm (based at the lowest save), and in the join block `push; call
+/// k`, `push eax; push edi; call g`. The signed index reaches below its base
+/// the slot all three pushes write — `h`'s argument in one block, `k`'s and
+/// `g`'s in another. With `__stdcall` callees each is proven an argument by
+/// its callee's `ret N`; with `cdecl` ones (a deferred cleanup, `add esp,
+/// 0Ch` after `g`) none is, but each lies below the SP of the read — popped
+/// before it or pushed after it — and is no byte of the array either. Both
+/// are printed, and every call keeps its argument.
 #[test]
 fn msvc_x86_o2_one_slot_pushed_for_calls_in_two_blocks() {
-    const SRC: &str = "__declspec(noinline) int g(int a, int b) { return (a - b) ^ 7; }\n\
-                       __declspec(noinline) int h(int a) { return a + 0x31; }\n\
-                       __declspec(noinline) int k(int a) { return a ^ 0x55; }\n\
+    const SRC: &str = "__declspec(noinline) int CONV g(int a, int b) { return (a - b) ^ 7; }\n\
+                       __declspec(noinline) int CONV h(int a) { return a + 0x31; }\n\
+                       __declspec(noinline) int CONV k(int a) { return a ^ 0x55; }\n\
                        int f(int i, int x) {\n    int buf[4];\n    volatile int v = x ^ 5;\n    \
                        int p = x * 3, q = x ^ i, r = i * 5;\n    buf[0] = p; buf[1] = q; \
                        buf[2] = r; buf[3] = x + 1;\n    \
@@ -347,7 +386,12 @@ fn msvc_x86_o2_one_slot_pushed_for_calls_in_two_blocks() {
         vect_image::test_input::missing(format_args!("indexed frame witness requires MSVC x86"));
         return;
     }
-    let (text, at) = functions(SRC, &["f", "g", "h", "k"]);
+    let inputs: Vec<(u32, u32)> = (4..8).flat_map(|i| [(i, X), (i, X ^ 1)]).collect();
+    let (text, at) = functions(&SRC.replace("CONV", ""), &["f", "g", "h", "k"]);
+    let pe = pe_fixture::x86().with_text(text).build();
+    let entries = [ENTRY32 + at[1], ENTRY32 + at[2], ENTRY32 + at[3], ENTRY32 + at[0]];
+    witness("MSVC 32 /O2 pushes in two blocks cdecl", 32, &pe, &entries, &inputs);
+    let (text, at) = functions(&SRC.replace("CONV", "__stdcall"), &["f", "g@8", "h@4", "k@4"]);
     let f = at[0];
     // The shape this witnesses: a push before the conditional branch, and
     // after it a call followed by a push — no cleanup between.
@@ -366,9 +410,8 @@ fn msvc_x86_o2_one_slot_pushed_for_calls_in_two_blocks() {
             break;
         }
     }
-    assert!(deferred, "MSVC no longer pushes across the branch with a deferred cleanup");
+    assert!(deferred, "MSVC no longer pushes across the branch, then for two calls");
     let pe = pe_fixture::x86().with_text(text).build();
-    let inputs: Vec<(u32, u32)> = (4..8).flat_map(|i| [(i, X), (i, X ^ 1)]).collect();
     let entries = [ENTRY32 + at[1], ENTRY32 + at[2], ENTRY32 + at[3], ENTRY32 + f];
     witness("MSVC 32 /O2 pushes in two blocks", 32, &pe, &entries, &inputs);
 }

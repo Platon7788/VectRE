@@ -9,14 +9,16 @@
 //! - x86 arguments written with `mov [esp+N], x` (GCC, clang, mingw) are no
 //!   locals: doubtful below a signed index; a local beyond the written
 //!   argument positions is data.
-//! - The bytes a call takes are the callee's `ret N` alone, or the caller's
-//!   `add esp, N` unless the teardown may be merged into it; an object of
-//!   nothing but proven arguments is doubtful.
+//! - A pushed slot is a call's argument only by the callee's `ret N`; the
+//!   caller's cleanup proves none (a teardown or the free of pushed locals
+//!   may be merged into it), and any other pushed slot the walk meets is a
+//!   doubt; an object of nothing but proven arguments is doubtful.
 //! - An unproven argument above the base (a deferred cleanup) makes the
 //!   object doubtful, as below it; a proven argument holding the base stays
 //!   an argument.
 //! - The printer finds the frame's object by the access, not by the base it
-//!   sums up (`[ebp+edx-0x13]` with `edx = ecx - 1`).
+//!   sums up (`[ebp+edx-0x13]` with `edx = ecx - 1`), and takes it when it
+//!   holds that base.
 mod common;
 use common::{budget, build, build_with_purges};
 use iced_x86::code_asm::*;
@@ -211,10 +213,10 @@ fn x86_gcc_a_local_beyond_the_written_argument_positions_is_data() {
 
 /// C (a): `int buf[3] = {1, 2, 3}` initialised by `push 3; push 2; push 1`,
 /// `buf[i-1]` read by a signed index (based at −4), `push eax; call f; add
-/// esp, 10h; ret`: the cleanup is the frame's teardown too, so it proves no
-/// argument bytes, and the pushed locals may be `f`'s arguments — doubtful.
-/// They used to be proven arguments: `f` got `1` and `2`, the array none of
-/// its elements.
+/// esp, 10h; ret`: a caller's cleanup proves no argument (here it is the
+/// frame's teardown too), and the pushed locals may be `f`'s arguments —
+/// doubtful. They used to be proven arguments: `f` got `1` and `2`, the
+/// array none of its elements.
 fn merged_teardown(a: &mut CodeAssembler) -> Result<(), IcedError> {
     a.push(3)?;
     a.push(2)?;
@@ -235,8 +237,8 @@ fn x86_a_cleanup_merged_with_the_teardown_proves_no_argument() {
     let c = printed(32, merged_teardown);
     assert!(refused(&c), "{:?}\n{}", c.diagnostics, c.text);
     // With a scalar `x` (−4, read by its address) above the pushed array,
-    // `add esp, 14h; ret` frees all of it: the object holds `x`, and only
-    // the merged teardown leaves the pushes unproven.
+    // `add esp, 14h; ret` frees all of it: the object holds `x`, and the
+    // pushes are no proven arguments.
     let with_scalar: Code = |a| {
         a.sub(esp, 4)?;
         a.mov(dword_ptr(esp), 5)?;
@@ -258,9 +260,9 @@ fn x86_a_cleanup_merged_with_the_teardown_proves_no_argument() {
     assert!(refused(&c), "{:?}\n{}", c.diagnostics, c.text);
 }
 
-/// C (a'): the same under `push esi`, the teardown `add esp, 10h; pop esi;
-/// ret` — the cleanup proves four arguments, and the object then holds
-/// nothing but them: doubtful.
+/// C (a'): the same under `push esi`, `f` a `stdcall` callee whose `ret
+/// 10h` proves the four pushes its arguments: the object then holds nothing
+/// but them — doubtful.
 #[test]
 fn x86_an_object_of_nothing_but_proven_arguments_is_doubtful() {
     let f: Code = |a| {
@@ -272,20 +274,26 @@ fn x86_an_object_of_nothing_but_proven_arguments_is_doubtful() {
         a.mov(eax, dword_ptr(esp + ecx * 4 + 8))?;
         a.push(eax)?;
         a.call(0x40_2000)?;
-        a.add(esp, 0x10)?;
         a.pop(esi)?;
         a.ret()
     };
-    let frame = frame_of(32, f);
+    let at_call = frame_of(32, f).calls[0].at;
+    let ssa = build_with_purges(32, f, &ImageHashMap::from_iter([(at_call, 0x10u32)]));
+    let frame = analyze_frame(&ssa, &Abi::for_bits(32), budget()).value;
     assert!(doubtful(&frame), "{:?}", frame.indexed);
-    let c = printed(32, f);
+    for k in [-0x10, -0x0C, -0x08] {
+        assert!(!at(&frame, k).reached, "{:?}", at(&frame, k));
+    }
+    let c = printed_ssa(32, &ssa);
     assert!(refused(&c), "{:?}\n{}", c.diagnostics, c.text);
 }
 
 /// C (b): the callee `h` is `stdcall` (`ret 4`), and the caller's `add esp,
-/// 0Ch` after it frees the pushed locals: `h` takes four bytes, the pushed
-/// `buf` is data — reached, no argument of `h`, printed as the array. The
-/// larger of the two used to make `buf[0]` and `buf[1]` arguments.
+/// 0Ch` after it frees the pushed locals: `h` takes four bytes — its one
+/// argument stays — and the pushed `buf` is no argument of `h`; but a push
+/// nothing proves an argument is never data (a later call may take it), so
+/// the object is doubtful and the printer refuses. The larger of the two
+/// byte counts used to make `buf[0]` and `buf[1]` arguments.
 #[test]
 fn x86_a_callee_that_cleans_up_takes_only_its_ret_n_bytes() {
     let f: Code = |a| {
@@ -303,13 +311,10 @@ fn x86_a_callee_that_cleans_up_takes_only_its_ret_n_bytes() {
     let ssa = build_with_purges(32, f, &ImageHashMap::from_iter([(at_call, 4u32)]));
     let frame = analyze_frame(&ssa, &Abi::for_bits(32), budget()).value;
     assert_eq!((frame.calls[0].purge, frame.calls[0].cleanup), (4, 0x0C), "{:?}", frame.calls);
-    assert!(!doubtful(&frame), "{:?}", frame.indexed);
-    for k in [-0x0C, -0x08] {
-        assert!(at(&frame, k).reached, "{:?}", at(&frame, k));
-    }
-    assert_eq!(frame.calls[0].stack_args.len(), 1, "{:?}", frame.calls);
+    assert!(doubtful(&frame), "{:?}", frame.indexed);
+    assert!(!at(&frame, -0x10).reached, "{:?}", at(&frame, -0x10));
     let c = printed_ssa(32, &ssa);
-    assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
+    assert!(refused(&c), "{:?}\n{}", c.diagnostics, c.text);
 }
 
 /// D: `f(a, buf[i-5])` with no proof of `f`'s arguments — an `ebp` frame
@@ -317,8 +322,8 @@ fn x86_a_callee_that_cleans_up_takes_only_its_ret_n_bytes() {
 /// `9` (−32) and of the read (−36) above the base (−40) may be `f`'s
 /// arguments or locals: doubtful, and both stay `f`'s arguments — they used
 /// to be reached as locals and leave `f` with none. MSVC's deferred cleanup
-/// (`f(a, buf[i-5]); g(5); add esp, 12`) proves the bytes, with `g`'s
-/// cleanup: the object is printed and `f` keeps both.
+/// (`f(a, buf[i-5]); g(5); add esp, 12`) proves nothing either — a caller's
+/// cleanup proves no argument: doubtful, and `f` keeps both.
 #[test]
 fn x86_an_unproven_argument_above_the_base_makes_the_object_doubtful() {
     let f: Code = |a| {
@@ -371,13 +376,13 @@ fn x86_an_unproven_argument_above_the_base_makes_the_object_doubtful() {
     };
     let frame = frame_of(32, deferred);
     assert_eq!(frame.calls[0].cleanup, 0, "{:?}", frame.calls);
-    assert!(!doubtful(&frame), "{:?}", frame.indexed);
+    assert!(doubtful(&frame), "{:?}", frame.indexed);
     for k in [-32, -28] {
         assert!(!at(&frame, k).reached, "{:?}", at(&frame, k));
     }
     assert_eq!(frame.calls[0].stack_args.len(), 2, "{:?}", frame.calls);
     let c = printed(32, deferred);
-    assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
+    assert!(refused(&c), "{:?}\n{}", c.diagnostics, c.text);
 }
 
 /// D on Win64: a zero-extended index based at `rsp+1Ch`, under the fifth
@@ -403,12 +408,17 @@ fn x64_an_argument_slot_above_the_base_makes_the_object_doubtful() {
 }
 
 /// D, the base on a proven argument: `push 9; mov eax, [esp+ecx*4]; push
-/// eax; call f; add esp, 8` — the read merged into `push 9`'s slot is given
-/// back, so `f` keeps both arguments; an indexed store there instead would
-/// change the argument, and the object is doubtful.
+/// eax; call f` with `f`'s `ret 8` — the read merged into `push 9`'s slot is
+/// given back, so `f` keeps both arguments; an indexed store there instead
+/// would change the argument, and the object is doubtful. After a caller's
+/// `add esp, 8` nothing proves the argument: doubtful.
 #[test]
 fn x86_a_proven_argument_holding_the_base_stays_an_argument() {
-    fn body(a: &mut CodeAssembler, store: bool) -> Result<(), IcedError> {
+    fn stdcall(f: Code) -> SsaFunc {
+        let at_call = frame_of(32, f).calls[0].at;
+        build_with_purges(32, f, &ImageHashMap::from_iter([(at_call, 8u32)]))
+    }
+    fn body(a: &mut CodeAssembler, store: bool, cdecl: bool) -> Result<(), IcedError> {
         a.sub(esp, 16)?;
         a.mov(dword_ptr(esp + 8), 3)?;
         a.mov(dword_ptr(esp), 1)?;
@@ -424,21 +434,25 @@ fn x86_a_proven_argument_holding_the_base_stays_an_argument() {
         }
         a.push(eax)?;
         a.call(0x40_2000)?;
-        a.add(esp, 8)?;
+        if cdecl {
+            a.add(esp, 8)?;
+        }
         a.pop(edi)?;
         a.pop(esi)?;
         a.add(esp, 16)?;
         a.ret()
     }
-    let read: Code = |a| body(a, false);
-    let frame = frame_of(32, read);
+    let ssa = stdcall(|a| body(a, false, false));
+    let frame = analyze_frame(&ssa, &Abi::for_bits(32), budget()).value;
     assert!(!doubtful(&frame), "{:?}", frame.indexed);
     assert_eq!(at(&frame, -28).reads, 0, "{:?}", at(&frame, -28));
     assert_eq!(frame.calls[0].stack_args.len(), 2, "{:?}", frame.calls);
-    let c = printed(32, read);
+    let c = printed_ssa(32, &ssa);
     assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
-    let store: Code = |a| body(a, true);
-    let frame = frame_of(32, store);
+    let ssa = stdcall(|a| body(a, true, false));
+    let frame = analyze_frame(&ssa, &Abi::for_bits(32), budget()).value;
+    assert!(doubtful(&frame), "{:?}", frame.indexed);
+    let frame = frame_of(32, |a| body(a, false, true));
     assert!(doubtful(&frame), "{:?}", frame.indexed);
 }
 
@@ -503,13 +517,19 @@ fn x86_the_printer_takes_the_object_of_the_access_not_of_its_summed_base() {
     assert!(refused(&c) || held, "{:?}\n{}", c.diagnostics, c.text);
 }
 
+/// x64 sums the second read's base as −0x28, not the frame's −0x27: the
+/// read's own object (down to `x` at −0x2C) holds it, so the C is one array
+/// from the stack term up to the return address — never the first read's
+/// array from −0x28.
 #[test]
 fn x64_the_printer_takes_the_object_of_the_access_not_of_its_summed_base() {
     let frame = frame_of(64, two_bases(64));
     let bases: Vec<i64> = frame.indexed.iter().map(|o| o.base).collect();
     assert_eq!(bases, [-0x28, -0x27], "{:?}", frame.indexed);
     let c = printed_with(64, &build(64, two_bases(64)), true);
-    assert!(refused(&c), "{:?}\n{}", c.diagnostics, c.text);
+    assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
+    let array = "uint8_t __vect_frame_s_m56[56]; /* frame top: 0 */";
+    assert!(c.text.contains(array), "{}", c.text);
 }
 
 /// C for the call itself: `h` is `stdcall` (`ret 4`) and the caller's `add

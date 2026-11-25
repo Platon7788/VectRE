@@ -16,8 +16,9 @@
 //! separate C scalar keeping a value the store overwrote, or a load bound to
 //! a stale one. The two never judge a save, a call's argument or a region
 //! differently. Without a real top (an incoming argument, no frame counted
-//! from entry, no frame object for the access or one whose base is not the
-//! printed base, a base outside the locals with
+//! from entry, no frame object for the access or one that does not hold the
+//! printed base, a keyed access whose address the printer cannot sum up, a
+//! base outside the locals with
 //! an index that may be negative, an argument below the base the frame
 //! cannot tell from a local) or with the term and the base in different C
 //! arrays the extent is not bounded, and the printer refuses
@@ -90,15 +91,38 @@ fn object_of(
     }
 }
 
+/// Whether the frame keyed the access `at` as indexed ([`object_of`]), with
+/// one object or several.
+fn keyed(high: &HighFunc, addrs: &[(usize, Option<IndexedObject>)], at: At) -> bool {
+    match at {
+        At::Load(e) => {
+            high.indexed_loads.binary_search_by_key(&e.index(), |(l, _)| l.index()).is_ok()
+                || matches!(high.exprs.get(e.index()), Some(ExprKind::Load { addr, .. })
+                    if addrs.binary_search_by_key(&addr.index(), |&(a, _)| a).is_ok())
+        }
+        At::Store(insn) => high.indexed_stores.binary_search_by_key(&insn, |&(s, _)| s).is_ok(),
+    }
+}
+
 /// `addr` as a sum of one proven stack address, constants and at least one
 /// other term: `(the stack term's offset, the base — the term plus the
-/// constants)`. `None` for any other shape (no stack term, two of them, a
-/// stack term subtracted or under another operation — the walk keeps those
-/// computed, [`FrameUse::walk`]).
-pub(super) fn indexed_base(high: &HighFunc, addr: ExprId, abi: &Abi) -> Option<(i64, i64)> {
+/// constants)`. A variable of one definition ([`single_defs`]) that is
+/// itself such a sum is its value: High keeps an address used twice (`lea
+/// edx, [esp+ecx*4+4]` for a load and a store) in a variable. Any other
+/// variable is an unknown term, whatever its definition (`v = 0` is an
+/// index the C reads at run time). `None` for any other shape (no stack
+/// term, two of them, a stack term subtracted or under another operation —
+/// the walk keeps those computed, [`FrameUse::walk`]).
+pub(super) fn indexed_base(
+    high: &HighFunc,
+    addr: ExprId,
+    abi: &Abi,
+    defs: &HashMap<VarId, ExprId>,
+) -> Option<(i64, i64)> {
     let mut stack = vec![(addr, true)];
     let (mut term, mut acc, mut unknown) = (None, 0i64, false);
     let mut steps = 0usize;
+    let mut resolved: Vec<VarId> = Vec::new();
     while let Some((e, plus)) = stack.pop() {
         steps += 1;
         if steps > frame_slots::MAX_CHAIN {
@@ -111,6 +135,17 @@ pub(super) fn indexed_base(high: &HighFunc, addr: ExprId, abi: &Abi) -> Option<(
             continue;
         }
         match high.expr(e) {
+            ExprKind::Var(v)
+                if plus
+                    && term.is_none()
+                    && !resolved.contains(v)
+                    && defs.get(v).is_some_and(|&d| {
+                        indexed_base(high, d, abi, &HashMap::new()).is_some()
+                    }) =>
+            {
+                resolved.push(*v);
+                stack.push((defs[v], plus));
+            }
             ExprKind::Const { value, .. } => {
                 let v = *value as i64;
                 acc = if plus { acc.wrapping_add(v) } else { acc.wrapping_sub(v) };
@@ -143,8 +178,12 @@ impl FrameUse {
     /// of the access `at`: an indexed access ([`indexed_base`]) makes the
     /// lowest of its stack term, its base and its frame object's low end the
     /// start of the object ([`FrameUse::indexed_tops`], [`FrameUse::find`]).
-    /// The object is the frame's for this very access, and only if the
-    /// frame based it where the printer does.
+    /// The object is the frame's for this very access, and only if it holds
+    /// the printed base (`low <= base < top`): the frame bounded every byte
+    /// the address reaches, however the printer splits a constant between
+    /// the base and the index. An access the frame keyed whose address is no
+    /// such sum, nor a loop's pointer ([`super::stepped`]), refuses
+    /// ([`Self::unbounded_index`]).
     pub(super) fn indexed_access(
         &mut self,
         high: &HighFunc,
@@ -152,8 +191,19 @@ impl FrameUse {
         (addr, size): (ExprId, u16),
         at: At,
     ) {
-        let Some((term, base)) = indexed_base(high, addr, abi) else { return };
-        let object = object_of(high, &self.indexed_addrs, at).filter(|o| wrap(abi, o.base) == base);
+        let summed = indexed_base(high, addr, abi, &self.defs).or_else(|| {
+            let o = object_of(high, &self.indexed_addrs, at)?;
+            super::stepped::stepped_pointer(high, abi, &self.var_defs, addr, wrap(abi, o.base))
+        });
+        let Some((term, base)) = summed else {
+            if keyed(high, &self.indexed_addrs, at) && self.unmatched_index.is_none() {
+                let object = object_of(high, &self.indexed_addrs, at);
+                self.unmatched_index = Some(object.map_or(0, |o| wrap(abi, o.base)));
+            }
+            return;
+        };
+        let object = object_of(high, &self.indexed_addrs, at)
+            .filter(|o| wrap(abi, o.low) <= base && o.top.is_none_or(|t| base < wrap(abi, t)));
         let low = object.map_or(base, |o| wrap(abi, o.low));
         let start = term.min(base).min(low);
         self.taken.insert(start);
@@ -223,11 +273,15 @@ impl FrameUse {
 
     /// The first indexed access whose object the printed C does not hold
     /// ([`Self::indexed_access`]): the frame has no object for the access,
-    /// bases it elsewhere, or doubts it ([`IndexedObject::doubtful`]), its object has no real top,
+    /// one that does not hold the printed base, keyed one the printer cannot
+    /// sum up, or doubts it ([`IndexedObject::doubtful`]), its object has no real top,
     /// an index that may be negative reaches below a start at or above the
     /// return address, or the stack term, the base and the top are not one C
     /// array.
     pub(super) fn unbounded_index(&self, objects: &BTreeMap<i64, memory::Top>) -> Option<i64> {
+        if self.unmatched_index.is_some() {
+            return self.unmatched_index;
+        }
         self.indexed.iter().find_map(|&(start, term, base, object)| {
             let bounded = object.is_some_and(|o| !o.doubtful && (o.above_only || start < 0))
                 && match objects.get(&start) {

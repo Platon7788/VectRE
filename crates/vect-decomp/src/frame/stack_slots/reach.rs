@@ -32,12 +32,23 @@ pub struct IndexedObject {
     pub doubtful: bool,
 }
 
+/// One `Indexed(k)` access to walk ([`reach()`]).
+pub(super) struct Reach {
+    /// `k`.
+    pub(super) base: i64,
+    pub(super) write: bool,
+    /// The index is proven non-negative ([`index_sign`]).
+    pub(super) above_only: bool,
+    /// x86: a lower bound of the SP before the access
+    /// ([`super::sp_floor`]).
+    pub(super) floor: Option<i64>,
+}
+
 /// An `Indexed(k)` access (`[esp+ecx*4+k]`) touches an unknown element of
 /// the object at `k`: each slot it may reach counts it as a read or a write
 /// and is `reached`, so none of them looks unread (`Outgoing`, a dead store,
-/// a tail call's argument) or exactly written. `indexed`: `(k, write, the
-/// index is proven non-negative)`. Whether any slot changed, and the object
-/// of each `k` ([`IndexedObject`], by ascending `k`).
+/// a tail call's argument) or exactly written. Whether any slot changed,
+/// and the object of each `k` ([`IndexedObject`], by ascending `k`).
 ///
 /// Regions: the locals below the return address (0); in a realigned frame
 /// the aligned region up to its end `a = base - align` inclusive — the
@@ -58,22 +69,27 @@ pub struct IndexedObject {
 /// callee's arguments — and stays the argument; a doubt makes the object
 /// [`IndexedObject::doubtful`] and is skipped too.
 ///
+/// x86: a slot wholly below the SP at the access ([`Reach::floor`]) is no
+/// byte of the object, both ways: an argument an earlier call was passed
+/// (popped since) or one a later call will be (`mov eax, [esp+ecx*4+8];
+/// push eax; call f`) — skipped, neither reached nor doubted.
+///
 /// A proven argument holding `k` (`push 9; mov eax, [esp+ecx*4]`: the base
 /// folded onto it) gives back the indexed reads merged into it, so it stays
 /// the call's argument; an indexed store into it makes the object doubtful.
 /// So does an object that, besides proven arguments at or above `k`, holds
-/// no slot of data and reaches no slot: `push 3; push 2; push 1`
-/// initialising a local array looks like the arguments a cleanup removes,
-/// and nothing then holds the array.
+/// no slot of data and reaches no slot: an indexed read of what a callee
+/// takes by its `ret N` reads no C object.
 pub(super) fn reach(
     building: &mut [Building],
-    indexed: &[(i64, bool, bool)],
+    indexed: &[Reach],
     realign: Option<&Realign>,
 ) -> (bool, Vec<IndexedObject>) {
     let mut changed = false;
     let mut objects: BTreeMap<i64, IndexedObject> = BTreeMap::new();
     let aligned_end = realign.map(|r| r.base - r.align);
-    for &(k, write, above_only) in indexed {
+    for &Reach { base: k, write, above_only, floor } in indexed {
+        let below = |b: &Building| floor.is_some_and(|f| b.end() <= f);
         let (lo, hi) = match aligned_end {
             Some(a) if k <= a => (i64::MIN, a.saturating_add(1)),
             Some(a) if k < 0 => (a.saturating_add(1), 0),
@@ -92,7 +108,7 @@ pub(super) fn reach(
         };
         // The slot holding `k` (the access itself is one of its accesses).
         let first = building.partition_point(|b| b.slot.offset <= k);
-        let own = first.checked_sub(1);
+        let own = first.checked_sub(1).filter(|&i| !below(&building[i]));
         let own_role = own.map(|i| (building[i].role, building[i].indexed_writes));
         let mut seen = matches!(own_role, Some((Role::Data, _)));
         let mut doubtful = matches!(own_role, Some((Role::Doubt, _) | (Role::Arg, 1..)));
@@ -103,6 +119,9 @@ pub(super) fn reach(
         for b in &mut building[first..] {
             if b.slot.offset >= hi {
                 break;
+            }
+            if below(b) {
+                continue;
             }
             match b.role {
                 Role::Wall => {}
@@ -130,7 +149,7 @@ pub(super) fn reach(
         if !above_only {
             low = own.map_or(k, |i| building[i].slot.offset.min(k));
             for b in building[..own.unwrap_or(0)].iter_mut().rev() {
-                if b.slot.offset < lo {
+                if b.slot.offset < lo || below(b) {
                     break;
                 }
                 match b.role {

@@ -132,15 +132,16 @@
 //!    которого `Piece` собирает слот); `pop` нет (версия SP после вызова
 //!    мертва — `mov esp, ebp` следом) — `purge = 0`. Это запись факта для
 //!    `signature`: сам кадр ничего с ним не делает, константа построителя
-//!    уже сдвинула SP. `cleanup` — только
-//!    x86: `next` — первая после `pop` операция того же блока с выходом
-//!    в слот SP и `addr != op.addr`; `cleanup = rel(next) − rel(pop)`, если
-//!    оба `Known`, разность `> 0`, `next` считает своё значение из `pop`
-//!    (через `SubPiece`/`Piece`/сложение с константой — то есть это `add
-//!    esp, N` или `pop reg`, а не `mov esp, ebp`) и `next` — не шаг самого
-//!    `ret`. На Win64 вызывающий ничего не чистит — область исходящих
-//!    аргументов часть кадра, и первая запись SP после вызова там — снятие
-//!    кадра; `cleanup = 0` без поиска.
+//!    уже сдвинула SP. `cleanup` — только x86: the sum of the consecutive
+//!    SP raises after `pop` in its block, each the first SP write of its
+//!    instruction, `Known`, derived from the one before (`SubPiece`/`Piece`/
+//!    a constant: `add esp, N`, `lea esp, [esp+N]`, `pop` into a volatile
+//!    register or a dead value — not `mov esp, ebp`), up to the `ret`, an
+//!    SP write that lowers it, a `pop` of a callee-saved register or an
+//!    instruction between two raises (`calls::cleanup_after`). На
+//!    Win64 вызывающий ничего не чистит — область исходящих аргументов
+//!    часть кадра, и первая запись SP после вызова там — снятие кадра;
+//!    `cleanup = 0` без поиска.
 //! 6. **Слоты.** Пересекающиеся интервалы доступов, отсортированные по
 //!    началу, объединяются в `Slot { offset, size, reads, writes, indexed }`;
 //!    соседние (без общих байт) — разные слоты. An `Indexed(k)` access also
@@ -388,8 +389,9 @@ pub struct CallSite {
     /// Стековые аргументы, записанные в `[sp + shadow + ptr*i]` где-либо в
     /// функции (`index` — позиционный).
     pub stack_args: Vec<StackArg>,
-    /// x86: `add esp, N` — первая запись SP после вызова (не считая `esp +=
-    /// 4` построителя, у него `addr == at`); иначе 0. На Win64 всегда 0.
+    /// x86: the bytes the caller frees right after the call — `add esp, N`,
+    /// `pop ecx; pop ecx` (step 5); иначе 0. May include a teardown merged
+    /// into it: it proves no argument. На Win64 всегда 0.
     pub cleanup: u32,
     /// Сколько байт аргументов снял вызываемый (`ret N`) — из константы
     /// операции построителя за вызовом, минус ширина указателя; 0, если
@@ -464,11 +466,11 @@ pub fn analyze_frame_with(
         return Partial { value: Frame { rel, ..Frame::empty() }, done: false, diagnostics };
     }
     let defs = definitions(ssa);
-    let mut calls = call_sites(ssa, abi, &rel, &defs);
+    let (mut calls, pops) = call_sites(ssa, abi, &rel, &defs);
     let Exits { returns, tails, purge, balanced } =
         exits(ssa, abi, &rel, &defs, noreturn_calls, &mut diagnostics);
     let escapes = frame_escapes(ssa, abi, &rel, &choices);
-    let at = (calls.as_slice(), escapes.as_slice());
+    let at = (calls.as_slice(), escapes.as_slice(), pops.as_slice());
     let Slots { slots, owners, indexed } =
         slots(ssa, abi, &rel, &choices, &defs, at, realign.as_ref(), &mut diagnostics);
     for (i, c) in calls.iter_mut().enumerate() {

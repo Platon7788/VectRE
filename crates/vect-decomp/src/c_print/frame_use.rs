@@ -20,6 +20,7 @@
 use super::*;
 mod carry;
 mod indexed;
+mod stepped;
 mod va;
 pub(super) use carry::{may_point_into_frame, single_defs};
 pub(super) use va::Declared;
@@ -64,6 +65,12 @@ pub(super) struct FrameUse {
     /// The base of an indexed access whose object the C does not hold
     /// ([`Self::unbounded_index`]): the printer refuses.
     pub unbounded_index: Option<i64>,
+    /// A keyed indexed access whose address is no stack term plus an index
+    /// ([`indexed::indexed_base`]) nor a loop's pointer
+    /// ([`stepped::stepped_pointer`]): its frame object's base.
+    unmatched_index: Option<i64>,
+    /// Every definition of each variable ([`stepped::all_defs`]).
+    var_defs: HashMap<VarId, Option<Vec<ExprId>>>,
     /// Variables assigned once → the value ([`carry::single_defs`]): the
     /// mask of a lifted `cmov` select, an address difference.
     defs: HashMap<VarId, ExprId>,
@@ -220,6 +227,7 @@ impl FrameUse {
     ) -> FrameUse {
         let mut fu = FrameUse {
             defs: single_defs(high, prologue),
+            var_defs: stepped::all_defs(high, prologue),
             indexed_addrs: indexed::load_addresses(high),
             ..FrameUse::default()
         };

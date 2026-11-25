@@ -165,9 +165,10 @@ pub(crate) fn caller_site_in(
     }
     let site = ctx.frame_call(frame, at);
     // x86: the bytes removed right after the call bound its arguments — the
-    // callee's `ret N`, or else the caller's `add esp, N` (one after a callee
-    // that cleans up is the caller's own); a slot beyond is the next call's
-    // early push (`high::args::placed_by_call`).
+    // callee's `ret N`, or else the caller's cleanup (`add esp, N`, `pop
+    // ecx; pop ecx`; one after a callee that cleans up is the caller's own);
+    // a slot beyond is the next call's early push
+    // (`high::args::placed_by_call`).
     let removed = site.map_or(0, |c| u64::from(if c.purge > 0 { c.purge } else { c.cleanup }));
     for arg in site.iter().flat_map(|c| &c.stack_args) {
         let beyond =

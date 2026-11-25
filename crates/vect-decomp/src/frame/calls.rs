@@ -1,19 +1,24 @@
 //! Шаг 5 кадра: точки вызова — SP на вызове, снятие стека вызываемым и вызывающим.
 
-use vect_ir::{OpCode, Operand, SsaFunc, SsaOp, ValueId};
+use vect_ir::{Location, OpCode, Operand, Space, SsaFunc, SsaOp, ValueId, Varnode};
 
 use super::*;
 
 // ── Шаг 5: точки вызова ──────────────────────────────────────────────────
 
+/// The call sites, and (x86) the instructions of the `pop`s that clean up
+/// after a call ([`cleanup_after`]), ascending: what they load is the
+/// call's argument coming back, no read of the caller's (`stack_slots`
+/// `roles`).
 pub(super) fn call_sites(
     ssa: &SsaFunc,
     abi: &Abi,
     rel: &[Rel],
     defs: &[Option<(usize, usize)>],
-) -> Vec<CallSite> {
+) -> (Vec<CallSite>, Vec<u64>) {
     let ptr = i64::from(abi.ptr);
     let mut calls = Vec::new();
+    let mut pops = Vec::new();
     for b in &ssa.blocks {
         // Один раз на блок, не на вызов: блок функции-веера (100 000 вызовов,
         // MEM-1a `hostile_gate`) делал из поиска `ret` квадрат.
@@ -42,7 +47,7 @@ pub(super) fn call_sites(
                 .and_then(|p| pop_constant(ssa, defs, &b.ops[p]))
                 .map_or(0, |c| c.checked_sub(ptr).and_then(|d| u32::try_from(d).ok()).unwrap_or(0));
             let cleanup = match (abi.bits, pop) {
-                (32, Some(p)) => cleanup_after(ssa, abi, rel, defs, &b.ops, p, ret_addr),
+                (32, Some(p)) => cleanup_after(ssa, abi, rel, defs, &b.ops, p, ret_addr, &mut pops),
                 _ => 0,
             };
             calls.push(CallSite {
@@ -55,43 +60,9 @@ pub(super) fn call_sites(
             });
         }
     }
-    calls
-}
-
-/// x86: the calls (`at`, ascending) whose cleanup ([`CallSite::cleanup`])
-/// may free more than their arguments: the `add esp, N` is the last
-/// instruction of its block, or the next one is the `ret`. The frame's
-/// teardown may be merged into it (`push 3; push 2; push 1; …; push eax;
-/// call f; add esp, 10h; ret` frees the pushed locals too), so it proves no
-/// argument bytes (`stack_slots` `roles`).
-pub(super) fn teardown_cleanups(ssa: &SsaFunc, abi: &Abi) -> Vec<u64> {
-    let mut out = Vec::new();
-    if abi.bits != 32 {
-        return out;
-    }
-    for b in &ssa.blocks {
-        let ret_addr = b.ops.iter().find(|o| o.code == OpCode::Return).map(|o| o.addr);
-        for (i, op) in b.ops.iter().enumerate() {
-            if !matches!(op.code, OpCode::Call | OpCode::CallInd) {
-                continue;
-            }
-            let Some(p) = pop_after(ssa, abi, &b.ops, i) else { continue };
-            let at = b.ops[p].addr;
-            // The same first SP write after the pop as `cleanup_after`.
-            let Some(n) =
-                b.ops[p + 1..].iter().position(|o| o.addr != at && writes_sp(ssa, abi, o))
-            else {
-                continue;
-            };
-            let cleanup = b.ops[p + 1 + n].addr;
-            let next = b.ops[p + 2 + n..].iter().find(|o| o.addr != cleanup).map(|o| o.addr);
-            if next.is_none() || next == ret_addr {
-                out.push(op.addr);
-            }
-        }
-    }
-    out.sort_unstable();
-    out
+    pops.sort_unstable();
+    pops.dedup();
+    (calls, pops)
 }
 
 /// Операция построителя за вызовом `ops[call]`: первая после него с выходом
@@ -125,7 +96,20 @@ fn pop_constant(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], pop: &SsaOp) -> 
     const_in(add, 1)
 }
 
-/// x86: `add esp, N` за операцией построителя `ops[pop_at]` — см. шаг 5.
+/// x86: the caller's cleanup after the builder op `ops[pop_at]` — step 5:
+/// the bytes the consecutive SP raises after the call free: the first SP
+/// write after it (other instructions may come between, `mov ebx, eax; add
+/// esp, 8`), and each right after the one before. Each is the first SP
+/// write of its instruction and derives from the one before: `add esp, N`,
+/// `lea esp, [esp+N]`, or a `pop` into a volatile register or one whose
+/// value is dead (`pop ecx; pop ecx` frees 8 bytes; its instructions go to
+/// `pops`). The run ends at the `ret`, at an SP write that does not raise
+/// it (`push`, `call`, `mov esp, ebp`), at a `pop` that restores a
+/// callee-saved register (`pop esi`: the epilogue) and at an instruction
+/// between two raises. It may free more than the call's arguments (a
+/// teardown merged into it), never less, unless the compiler splits one
+/// call's cleanup.
+#[allow(clippy::too_many_arguments)]
 fn cleanup_after(
     ssa: &SsaFunc,
     abi: &Abi,
@@ -134,20 +118,90 @@ fn cleanup_after(
     ops: &[SsaOp],
     pop_at: usize,
     ret_addr: Option<u64>,
+    pops: &mut Vec<u64>,
 ) -> u32 {
-    let at = ops[pop_at].addr;
-    let Some(next) = ops[pop_at + 1..].iter().find(|o| o.addr != at && writes_sp(ssa, abi, o))
+    let Some(mut cur) = ops[pop_at].output else { return 0 };
+    let Rel::Known(start) = rel_of(rel, cur) else { return 0 };
+    let (mut sp, mut at) = (start, ops[pop_at].addr);
+    // An instruction after `at` that wrote no SP (yet).
+    let mut other: Option<u64> = None;
+    for (i, o) in ops.iter().enumerate().skip(pop_at + 1) {
+        if o.addr == at {
+            continue;
+        }
+        if !writes_sp(ssa, abi, o) {
+            match other {
+                Some(x) if x != o.addr && sp > start => break,
+                None => other = Some(o.addr),
+                _ => {}
+            }
+            continue;
+        }
+        if sp > start && other.is_some_and(|x| x != o.addr) {
+            break;
+        }
+        other = None;
+        let Some(v) = o.output else { break };
+        if Some(o.addr) == ret_addr || !derives_from(ssa, defs, v, cur) {
+            break;
+        }
+        let Rel::Known(n) = rel_of(rel, v) else { break };
+        if n <= sp {
+            break;
+        }
+        match popped(ssa, abi, rel, ops, i, sp) {
+            Pop::None => {}
+            Pop::Freed => pops.push(o.addr),
+            Pop::Kept => break,
+        }
+        (sp, cur, at) = (n, v, o.addr);
+    }
+    u32::try_from(sp - start).unwrap_or(0)
+}
+
+/// What the instruction of the SP write `ops[w]` loads from the old SP
+/// `sp`: nothing (`add esp, N`), a value it drops (`pop` into a volatile
+/// register or one nothing reads), or one it keeps (`pop esi`, `pop [m]`).
+enum Pop {
+    None,
+    Freed,
+    Kept,
+}
+
+fn popped(ssa: &SsaFunc, abi: &Abi, rel: &[Rel], ops: &[SsaOp], w: usize, sp: i64) -> Pop {
+    let at = ops[w].addr;
+    let lo = ops[..w].iter().rposition(|o| o.addr != at).map_or(0, |i| i + 1);
+    let hi = ops[w..].iter().position(|o| o.addr != at).map_or(ops.len(), |i| w + i);
+    let insn = &ops[lo..hi];
+    let Some(t) = insn
+        .iter()
+        .find(|o| {
+            o.code == OpCode::Load
+                && value_in(o, 0).is_some_and(|a| rel_of(rel, a) == Rel::Known(sp))
+        })
+        .and_then(|o| o.output)
     else {
-        return 0;
+        return Pop::None;
     };
-    let (Some(pop_v), Some(next_v)) = (ops[pop_at].output, next.output) else { return 0 };
-    if Some(next.addr) == ret_addr || !derives_from(ssa, defs, next_v, pop_v) {
-        return 0;
+    let register = |v: ValueId| match ssa.values.get(v.index()).map(|d| d.location) {
+        Some(Location::Slot(r)) if r.space == Space::Register && r.offset != abi.sp.offset => {
+            Some(r)
+        }
+        _ => None,
+    };
+    let kept = |r: Varnode| abi.nonvolatile.iter().any(|n| n.offset == r.offset);
+    if let Some(r) = register(t) {
+        return if kept(r) { Pop::Kept } else { Pop::Freed };
     }
-    match (rel_of(rel, next_v), rel_of(rel, pop_v)) {
-        (Rel::Known(n), Rel::Known(p)) if n > p => u32::try_from(n - p).unwrap_or(0),
-        _ => 0,
+    for o in insn {
+        if !o.inputs.iter().any(|i| matches!(i, Operand::Value(x) if *x == t)) {
+            continue;
+        }
+        if o.code == OpCode::Store || o.output.and_then(register).is_some_and(kept) {
+            return Pop::Kept;
+        }
     }
+    Pop::Freed
 }
 
 /// Считается ли `v` из `root` одной лишь арифметикой SP: `Copy`, расширения,

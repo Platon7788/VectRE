@@ -12,31 +12,52 @@
 //!   zero-extended one does not.
 //! - In a realigned frame (`and esp, -16`) the aligned region has a real
 //!   top, one past its end, for an object that lies wholly inside it.
+//! - A pushed call argument the walk meets is skipped only when the
+//!   callee's `ret N` proves it one; after a caller's `add esp, N` it may be
+//!   a pushed local the cleanup frees too, and the printer refuses.
 mod common;
-use common::{budget, build};
+use common::{budget, build, build_with_purges};
 use iced_x86::code_asm::*;
 use vect_decomp::frame::{Frame, Slot, SlotKind};
 use vect_decomp::{
     Abi, Confidence, Decompiled, DiagnosticKind, Return, Signature, ValueKind, analyze_frame,
     build_high, build_structure, emit_c,
 };
+use vect_ir::{ImageHashMap, SsaFunc};
 
 type Code = fn(&mut CodeAssembler) -> Result<(), IcedError>;
 
 fn printed(bits: u32, f: Code) -> Decompiled {
-    let ssa = build(bits, f);
+    printed_ssa(bits, &build(bits, f))
+}
+
+/// x86 `f` whose first call's callee cleans up `n` bytes (`ret n`).
+fn stdcall(f: Code, n: u32) -> SsaFunc {
+    let at = frame32(f).calls[0].at;
+    build_with_purges(32, f, &ImageHashMap::from_iter([(at, n)]))
+}
+
+fn printed_ssa(bits: u32, ssa: &SsaFunc) -> Decompiled {
     let abi = Abi::for_bits(bits);
-    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let frame = analyze_frame(ssa, &abi, budget()).value;
     let mut sig = Signature::bottom(&abi);
     sig.ret = Some(Return {
         kind: ValueKind::Int,
         size: (bits / 8) as u16,
         confidence: Confidence::Confirmed,
     });
-    let high = build_high(&ssa, &frame, &abi, &sig, &[], budget());
+    let high = build_high(ssa, &frame, &abi, &sig, &[], budget());
     assert!(high.done, "{:?}", high.diagnostics);
-    let st = build_structure(&high.value, Some(&ssa), None, budget());
+    let st = build_structure(&high.value, Some(ssa), None, budget());
     emit_c(&high.value, &st.value, &sig, ssa.entry_addr, bits, None)
+}
+
+fn frame_of(ssa: &SsaFunc) -> Frame {
+    analyze_frame(ssa, &Abi::for_bits(32), budget()).value
+}
+
+fn doubtful(frame: &Frame) -> bool {
+    frame.indexed.iter().any(|o| o.doubtful)
 }
 
 fn frame32(f: Code) -> Frame {
@@ -360,10 +381,12 @@ fn frame64(f: Code) -> Frame {
 /// x86 /O2 `f(a, buf[i-5])`: `sub esp, 16; push esi; push edi`, `buf[0]`
 /// at −16 and `buf[2]` at −8, then `push 9` (−28, the argument `a`) and the
 /// indexed read `[esp+ecx*4-8]` based at −36, under the pushed argument
-/// `push eax` (−32) and the saves. The pushed arguments are no data: the
-/// object runs through them and the saves to `buf`, and both stay the
-/// call's arguments.
-fn pushed_argument_under_the_saves(a: &mut CodeAssembler) -> Result<(), IcedError> {
+/// `push eax` (−32) and the saves. `f` is `stdcall` (`ret 8`): the pushed
+/// arguments are no data, the object runs through them and the saves to
+/// `buf`, and both stay the call's arguments. A `cdecl` `f` (`add esp, 8`):
+/// the caller's cleanup proves nothing — it may free pushed locals too — so
+/// the object is doubtful and the printer refuses; both stay arguments.
+fn pushed_argument_under_the_saves(a: &mut CodeAssembler, cdecl: bool) -> Result<(), IcedError> {
     a.sub(esp, 16)?;
     a.mov(dword_ptr(esp + 8), 3)?;
     a.mov(dword_ptr(esp), 1)?;
@@ -374,7 +397,9 @@ fn pushed_argument_under_the_saves(a: &mut CodeAssembler) -> Result<(), IcedErro
     a.mov(eax, dword_ptr(esp + ecx * 4 - 8))?;
     a.push(eax)?;
     a.call(0x40_2000)?;
-    a.add(esp, 8)?;
+    if cdecl {
+        a.add(esp, 8)?;
+    }
     a.pop(edi)?;
     a.pop(esi)?;
     a.add(esp, 16)?;
@@ -383,7 +408,9 @@ fn pushed_argument_under_the_saves(a: &mut CodeAssembler) -> Result<(), IcedErro
 
 #[test]
 fn x86_o2_a_pushed_argument_under_the_saves_is_no_data_of_the_object() {
-    let frame = frame32(pushed_argument_under_the_saves);
+    let ssa = stdcall(|a| pushed_argument_under_the_saves(a, false), 8);
+    let frame = frame_of(&ssa);
+    assert!(!doubtful(&frame), "{:?}", frame.indexed);
     for k in [-16, -8] {
         assert!(at(&frame, k).reached && at(&frame, k).reads == 1, "{:?}", at(&frame, k));
     }
@@ -391,15 +418,25 @@ fn x86_o2_a_pushed_argument_under_the_saves_is_no_data_of_the_object() {
         assert!(!at(&frame, k).reached, "{:?}", at(&frame, k));
     }
     assert_eq!(frame.calls[0].stack_args.len(), 2, "{:?}", frame.calls);
-    let c = printed(32, pushed_argument_under_the_saves);
+    let c = printed_ssa(32, &ssa);
     let t = &c.text;
     assert!(!refused(&c), "{:?}\n{t}", c.diagnostics);
     assert!(t.contains("uint8_t __vect_frame_s_m36[36]; /* frame top: 0 */"), "{t}");
+    let cdecl: Code = |a| pushed_argument_under_the_saves(a, true);
+    let frame = frame32(cdecl);
+    assert!(doubtful(&frame), "{:?}", frame.indexed);
+    for k in [-32, -28] {
+        assert!(!at(&frame, k).reached, "{:?}", at(&frame, k));
+    }
+    assert_eq!(frame.calls[0].stack_args.len(), 2, "{:?}", frame.calls);
+    let c = printed(32, cdecl);
+    assert!(refused(&c), "{:?}\n{}", c.diagnostics, c.text);
 }
 
 /// The same with `buf[i-4]` read right after `push 9`: the base, −28, is the
-/// pushed argument's own slot, which is no data either.
-fn based_at_a_pushed_argument(a: &mut CodeAssembler) -> Result<(), IcedError> {
+/// pushed argument's own slot, which is no data either — proven by `ret 8`;
+/// after a caller's `add esp, 8` the printer refuses.
+fn based_at_a_pushed_argument(a: &mut CodeAssembler, cdecl: bool) -> Result<(), IcedError> {
     a.sub(esp, 16)?;
     a.mov(dword_ptr(esp + 8), 3)?;
     a.mov(dword_ptr(esp), 1)?;
@@ -410,7 +447,9 @@ fn based_at_a_pushed_argument(a: &mut CodeAssembler) -> Result<(), IcedError> {
     a.mov(eax, dword_ptr(esp + ecx * 4))?;
     a.push(eax)?;
     a.call(0x40_2000)?;
-    a.add(esp, 8)?;
+    if cdecl {
+        a.add(esp, 8)?;
+    }
     a.pop(edi)?;
     a.pop(esi)?;
     a.add(esp, 16)?;
@@ -419,14 +458,17 @@ fn based_at_a_pushed_argument(a: &mut CodeAssembler) -> Result<(), IcedError> {
 
 #[test]
 fn x86_o2_a_base_at_a_pushed_argument_reaches_the_locals_above_the_saves() {
-    let frame = frame32(based_at_a_pushed_argument);
+    let ssa = stdcall(|a| based_at_a_pushed_argument(a, false), 8);
+    let frame = frame_of(&ssa);
     for k in [-16, -8] {
         assert!(at(&frame, k).reached && at(&frame, k).reads == 1, "{:?}", at(&frame, k));
     }
-    let c = printed(32, based_at_a_pushed_argument);
+    let c = printed_ssa(32, &ssa);
     let t = &c.text;
     assert!(!refused(&c), "{:?}\n{t}", c.diagnostics);
     assert!(t.contains("/* frame top: 0 */"), "{t}");
+    let c = printed(32, |a| based_at_a_pushed_argument(a, true));
+    assert!(refused(&c), "{:?}\n{}", c.diagnostics, c.text);
 }
 
 /// A realigned frame (`and esp, -16`; the aligned region ends at −20) with
@@ -516,34 +558,51 @@ fn x64_a_local_in_a_call_window_below_a_signed_index_is_refused() {
 }
 
 /// x86 /O2 small frame: `a[0]`, `a[1]` at −12, −8 written before a call,
-/// read only by `end[i]` (`[esp+ecx*4+8]`). The call's `add esp, 4` proves
-/// it takes one argument (−16): the locals above it are reached, and their
-/// stores stay. Values pushed for a call with no `add esp` after it (an
-/// `ebp` frame left by `mov esp, ebp`, a `stdcall` callee whose `ret N` is
-/// not known) may be its arguments or locals a `push` allocated: below a
-/// signed index the printer refuses.
+/// read only by `end[i]` (`[esp+ecx*4+8]`). The callee's `ret 4` proves it
+/// takes one argument (−16), and no more: the locals above it are reached,
+/// and their stores stay. A caller's `add esp, 4` instead bounds the
+/// argument bytes — the locals are data — and proves no argument, but the
+/// push of `7` lies below the SP of the read: no byte of any object, so the
+/// object is printed the same. Values pushed for a call with no `add esp`
+/// after it (an `ebp` frame left by `mov esp, ebp`, a `stdcall` callee
+/// whose `ret N` is not known) stay above the SP: they may be its arguments
+/// or locals a `push` allocated, and below a signed index the printer
+/// refuses.
 #[test]
 fn x86_locals_in_a_call_window_below_a_signed_index_are_reached_or_refused() {
-    let proven: Code = |a| {
+    fn small(a: &mut CodeAssembler, cdecl: bool) -> Result<(), IcedError> {
         a.sub(esp, 12)?;
         a.mov(dword_ptr(esp), 1)?;
         a.mov(dword_ptr(esp + 4), 2)?;
         a.push(7)?;
         a.call(0x40_2000)?;
-        a.add(esp, 4)?;
+        if cdecl {
+            a.add(esp, 4)?;
+        }
         a.mov(ecx, dword_ptr(esp + 16))?;
         a.mov(eax, dword_ptr(esp + ecx * 4 + 8))?;
         a.add(esp, 12)?;
         a.ret()
-    };
-    let frame = frame32(proven);
+    }
+    let ssa = stdcall(|a| small(a, false), 4);
+    let frame = frame_of(&ssa);
     for k in [-12, -8] {
         let s = at(&frame, k);
         assert!(s.reached && s.kind == SlotKind::Local, "{s:?}");
     }
     assert!(!at(&frame, -16).reached, "{:?}", at(&frame, -16));
     assert_eq!(frame.calls[0].stack_args.len(), 1, "{:?}", frame.calls);
-    let c = printed(32, proven);
+    let c = printed_ssa(32, &ssa);
+    assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
+    let cdecl: Code = |a| small(a, true);
+    let frame = frame32(cdecl);
+    for k in [-12, -8] {
+        assert!(at(&frame, k).reached, "{:?}", at(&frame, k));
+    }
+    assert!(!at(&frame, -16).reached, "{:?}", at(&frame, -16));
+    assert!(!doubtful(&frame), "{:?}", frame.indexed);
+    assert_eq!(frame.calls[0].stack_args.len(), 1, "{:?}", frame.calls);
+    let c = printed(32, cdecl);
     assert!(!refused(&c), "{:?}\n{}", c.diagnostics, c.text);
     let unproven: Code = |a| {
         a.push(ebp)?;
@@ -570,8 +629,9 @@ fn x86_locals_in_a_call_window_below_a_signed_index_are_reached_or_refused() {
 /// the printer's save slots leave it out, the frame keeps it a save. An
 /// indexed read based at it (`f(x, buf[i-3])`, `[esp+ecx*4+4]` after `push
 /// edx`) is one object up to the save of `ebp` in both: `buf` at −24..−12,
-/// the saved SP at −8.
-fn saved_sp_over_the_saves(a: &mut CodeAssembler) -> Result<(), IcedError> {
+/// the saved SP at −8 — `f`'s `ret 8` proving the pushes its arguments;
+/// after a caller's `add esp, 8` the printer refuses.
+fn saved_sp_over_the_saves(a: &mut CodeAssembler, cdecl: bool) -> Result<(), IcedError> {
     a.push(ebp)?;
     a.mov(ebp, esp)?;
     a.sub(esp, 20)?;
@@ -586,7 +646,9 @@ fn saved_sp_over_the_saves(a: &mut CodeAssembler) -> Result<(), IcedError> {
     a.mov(eax, dword_ptr(esp + ecx * 4 + 4))?;
     a.push(eax)?;
     a.call(0x40_2000)?;
-    a.add(esp, 8)?;
+    if cdecl {
+        a.add(esp, 8)?;
+    }
     a.pop(edi)?;
     a.pop(esi)?;
     a.pop(ebx)?;
@@ -597,14 +659,17 @@ fn saved_sp_over_the_saves(a: &mut CodeAssembler) -> Result<(), IcedError> {
 
 #[test]
 fn x86_a_save_whose_address_is_taken_ends_the_object_in_the_frame_and_the_c_alike() {
-    let frame = frame32(saved_sp_over_the_saves);
+    let ssa = stdcall(|a| saved_sp_over_the_saves(a, false), 8);
+    let frame = frame_of(&ssa);
     assert!(at(&frame, -24).reached, "{:?}", at(&frame, -24));
     let top = frame.indexed.iter().find(|o| o.base == -36).and_then(|o| o.top);
     assert_eq!(top, Some(-4), "{:?}", frame.indexed);
-    let c = printed(32, saved_sp_over_the_saves);
+    let c = printed_ssa(32, &ssa);
     let t = &c.text;
     assert!(!refused(&c), "{:?}\n{t}", c.diagnostics);
     assert!(t.contains("uint8_t __vect_frame_s_m40[36];"), "{t}");
+    let c = printed(32, |a| saved_sp_over_the_saves(a, true));
+    assert!(refused(&c), "{:?}\n{}", c.diagnostics, c.text);
 }
 
 /// A long doubling chain (`add rcx, rcx` twenty times: each step one

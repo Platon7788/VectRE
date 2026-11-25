@@ -7,6 +7,7 @@ use super::*;
 mod index_sign;
 mod reach;
 mod roles;
+mod sp_floor;
 
 pub use reach::IndexedObject;
 use reach::reach;
@@ -30,6 +31,11 @@ struct Access {
     maybe: bool,
     /// A `push` stores it ([`pushed`]).
     pushed: bool,
+    /// The instruction.
+    at: u64,
+    /// x86, an exact `indexed` access: a lower bound of the SP before it,
+    /// from entry ([`sp_floor`]) — no object reaches below it.
+    floor: Option<i64>,
     /// Индекс в `Frame::calls` той точки вызова, которой **принадлежит**
     /// эта запись: первый `Call`/`CallInd` того же блока после неё. `None`
     /// — чтение или запись, за которой в блоке вызова нет.
@@ -69,8 +75,10 @@ fn accesses(
         calls.iter().enumerate().map(|(i, c)| (c.at, i)).collect();
     let mut sign: Option<index_sign::Sign> = None;
     let mut out = Vec::new();
-    for b in &ssa.blocks {
+    let mut entries: Option<Vec<Option<i64>>> = None;
+    for (bi, b) in ssa.blocks.iter().enumerate() {
         let owners = call_owners(b, &index_of);
+        let mut sp: Option<Vec<Option<i64>>> = None;
         for (i, op) in b.ops.iter().enumerate() {
             let write = match op.code {
                 OpCode::Load => false,
@@ -133,12 +141,21 @@ fn accesses(
                     above_only: false,
                     maybe: true,
                     pushed: false,
+                    at: op.addr,
+                    floor: None,
                     owner: None,
                 }));
                 continue;
             }
             let owner = if write { owners[i] } else { None };
             let push = addr.is_some_and(|a| pushed(ssa, abi, defs, a, op.addr));
+            let floor = (indexed && abi.bits == 32)
+                .then(|| {
+                    let entries =
+                        entries.get_or_insert_with(|| sp_floor::sp_entries(ssa, abi, rel, defs));
+                    sp.get_or_insert_with(|| sp_floor::sp_before(ssa, abi, rel, bi, entries[bi]))[i]
+                })
+                .flatten();
             out.push(Access {
                 offset,
                 size: u32::from(size),
@@ -148,6 +165,8 @@ fn accesses(
                 above_only,
                 maybe: false,
                 pushed: push,
+                at: op.addr,
+                floor,
                 owner,
             });
         }
@@ -206,7 +225,9 @@ struct Building {
     /// Every exact-address write stores one callee-saved register's entry
     /// value: a save slot, whatever an indexed store merged into it.
     save_like: bool,
-    /// Exact-address reads (not `indexed`, not `maybe`).
+    /// Exact-address reads (not `indexed`, not `maybe`), but for a cleanup
+    /// `pop` after a call (`calls::cleanup_after`): that loads the call's
+    /// argument back, and a local it frees is read nowhere else.
     known_reads: u32,
     /// Some exact-address write has no owning call ([`call_owners`]).
     unowned: bool,
@@ -241,8 +262,9 @@ impl Building {
     }
 }
 
-/// `(calls, escapes)`: the call sites and the escaped frame addresses
-/// ([`frame_escapes`]), which bound each call's arguments ([`stack_args`]).
+/// `(calls, escapes, pops)`: the call sites, the escaped frame addresses
+/// ([`frame_escapes`]), which bound each call's arguments ([`stack_args`]),
+/// and the instructions of the cleanup `pop`s (`calls::call_sites`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn slots(
     ssa: &SsaFunc,
@@ -250,18 +272,27 @@ pub(super) fn slots(
     rel: &[Rel],
     choices: &[Choice],
     defs: &[Option<(usize, usize)>],
-    (calls, escapes): (&[CallSite], &[Rel]),
+    (calls, escapes, pops): (&[CallSite], &[Rel], &[u64]),
     realign: Option<&Realign>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Slots {
     let mut accesses = accesses(ssa, abi, rel, defs, choices, calls, diagnostics);
     accesses.sort_by_key(|a| (a.offset, a.size));
-    let indexed: Vec<(i64, bool, bool)> =
-        accesses.iter().filter(|a| a.indexed).map(|a| (a.offset, a.write, a.above_only)).collect();
+    let indexed: Vec<reach::Reach> = accesses
+        .iter()
+        .filter(|a| a.indexed)
+        .map(|a| reach::Reach {
+            base: a.offset,
+            write: a.write,
+            above_only: a.above_only,
+            floor: a.floor,
+        })
+        .collect();
     let mut building: Vec<Building> = Vec::new();
     for a in accesses {
         let end = a.offset.saturating_add(i64::from(a.size));
         let known = !a.indexed && !a.maybe;
+        let known_read = known && !a.write && pops.binary_search(&a.at).is_err();
         match building.last_mut() {
             // Пересечение по байтам — тот же слот; соседство — нет.
             Some(last) if a.offset < last.slot.offset.saturating_add(i64::from(last.slot.size)) => {
@@ -284,7 +315,7 @@ pub(super) fn slots(
                     last.own(a.owner);
                 } else {
                     last.slot.reads += 1;
-                    last.known_reads += u32::from(known);
+                    last.known_reads += u32::from(known_read);
                 }
             }
             _ => {
@@ -304,7 +335,7 @@ pub(super) fn slots(
                     known,
                     known_stored: if a.write && known { vec![a.stored] } else { Vec::new() },
                     save_like: false,
-                    known_reads: u32::from(!a.write && known),
+                    known_reads: u32::from(known_read),
                     unowned: a.write && known && a.owner.is_none(),
                     pushed: !(a.write && known) || a.pushed,
                     indexed_reads: u32::from(a.indexed && !a.maybe && !a.write),
@@ -323,8 +354,7 @@ pub(super) fn slots(
         b.save_like = saved_reg(ssa, abi, defs, &b.known_stored).is_some();
     }
     if !indexed.is_empty() {
-        let teardown = super::calls::teardown_cleanups(ssa, abi);
-        roles::roles(&mut building, calls, &call_blocks(ssa, calls), abi, escapes, &teardown);
+        roles::roles(&mut building, calls, &call_blocks(ssa, calls), abi, escapes);
     }
     let (changed, objects) = reach(&mut building, &indexed, realign);
     if changed {
