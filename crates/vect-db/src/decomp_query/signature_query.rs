@@ -589,10 +589,14 @@ pub fn caller_sites<'db>(
 ///
 /// `complete`, а не `partial`: незнание здесь — не диагностика, а точка
 /// старта итерации, и первый же настоящий проход её перезапишет. Подпись
-/// (`db`, `salsa::Id`, входы) — как у `min_initial` в `salsa/tests/cycle.rs`.
+/// (`db`, `salsa::Id`, прошлое предварительное значение, входы) — как у
+/// `min_initial` в `salsa/tests/cycle.rs` (с salsa 0.28.6). Прошлое значение
+/// (`Some`, когда участник большего цикла становится новой головой) не
+/// берётся: старт всегда с низа, иначе итог зависел бы от порядка обхода.
 fn signature_initial<'db>(
     db: &'db dyn Db,
     _id: salsa::Id,
+    _previous: Option<&Partial<Signature>>,
     img: ImageInput,
     _f: Function<'db>,
 ) -> Partial<Signature> {

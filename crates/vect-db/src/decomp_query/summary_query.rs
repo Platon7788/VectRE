@@ -147,9 +147,12 @@ pub(crate) fn callee_verdict(db: &dyn Db, img: ImageInput, caller: u64, target: 
 
 /// Голова цикла: локальная сводка при вызываемых «ничего не пишут,
 /// определяют все выходы» — верх решётки, от которого шаг только спускается.
+/// Прошлое предварительное значение (salsa 0.28.6: `Some`, когда участник
+/// большего цикла становится новой головой) не берётся — старт всегда с верха.
 fn summary_initial<'db>(
     db: &'db dyn Db,
     _id: salsa::Id,
+    _previous: Option<&Partial<Summary>>,
     img: ImageInput,
     f: Function<'db>,
 ) -> Partial<Summary> {

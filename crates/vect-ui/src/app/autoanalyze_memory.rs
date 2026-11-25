@@ -22,7 +22,7 @@ use super::{App, Phase};
 fn private_mb() -> f64 {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
     let Ok(pid) = get_current_pid() else { return 0.0 };
-    let mut s = System::new();
+    let Ok(mut s) = System::new() else { return 0.0 };
     s.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,

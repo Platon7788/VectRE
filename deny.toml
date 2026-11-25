@@ -73,6 +73,17 @@ skip = [
     # object 0.40 ← addr2line 0.27 (useful-lib prof-symbols → egui-prof);
     # rdex и наш граф на 0.41.
     { crate = "object@0.40.0", reason = "addr2line 0.27 (prof-symbols)" },
+    # cpp_demangle 0.5 ← addr2line 0.27.1 (последняя; фича `cpp_demangle` в
+    # её умолчаниях) ← prof-symbols; сам prof-symbols и rdex — на 0.6.
+    # https://github.com/gimli-rs/addr2line
+    { crate = "cpp_demangle@0.5.1", reason = "addr2line 0.27.1 (prof-symbols), https://github.com/gimli-rs/addr2line" },
+    # pdb2 0.10 ← pdb-addr2line 0.12.1 (последняя) ← prof-symbols;
+    # vect-symbols на 0.11. https://github.com/mstange/pdb-addr2line
+    { crate = "pdb2@0.10.2", reason = "pdb-addr2line 0.12.1 (prof-symbols), https://github.com/mstange/pdb-addr2line" },
+    # parking_lot 0.12 ← epaint 0.37 и wgpu 30 (последние); salsa 0.28.6 на 0.13.
+    { crate = "parking_lot@0.12.5", reason = "epaint 0.37, wgpu 30" },
+    { crate = "parking_lot_core@0.9.12", reason = "parking_lot 0.12 (epaint 0.37, wgpu 30)" },
+    { crate = "lock_api@0.4.14", reason = "parking_lot 0.12 (epaint 0.37, wgpu 30)" },
     # scroll 0.12 ← pdb2 0.10.2 (vect-symbols); minidump на 0.13.
     { crate = "scroll@0.12.0", reason = "pdb2 0.10.2" },
     # syn 2 — большая часть proc-macro апстрима; syn 3 — rmcp/async-trait.

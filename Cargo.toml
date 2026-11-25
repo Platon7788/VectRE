@@ -125,14 +125,14 @@ pollster   = "1.0.1"
 # Win32: окно сообщения, MG-7 (замок, канал), запись без замены; фичи — по
 # крейтам.
 windows-sys = "0.61"
-rfd = "0.17"
+rfd = "0.18"
 # Снимки экрана UI без окна (`vect-ui`, фича `test-harness`, `cargo xtask
 # shots`): кадр, отрисованный wgpu в текстуру, — в PNG. Та же 0.18, что уже
 # в графе.
 png = "0.18"
-# Process memory in measurement reports (tests of vect-db / vect-ui); `system` only. 0.39 is on `windows` 0.62 —
-# the same line as the rest of the graph (0.36 pulled a second, 0.61).
-sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+# Process memory in measurement reports (tests of vect-db / vect-ui); `system` only. 0.40 is on `windows` 0.62 —
+# the same line as the rest of the graph (0.36 pulled a second, 0.61). 0.40: `System::new()` returns `Result`.
+sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
 # Профайлер владельца (замена puffin): ядро `prof-core` в `../useful-lib`
 # (зоны, `sync::{Mutex, RwLock, Condvar}`, учёт памяти, `.prof`), панель
 # `egui-prof` в `../egui-custom-mods` (F11), обёртка аллокатора `prof-alloc`
@@ -173,18 +173,24 @@ postcard   = { version = "1.1", default-features = false, features = ["use-std"]
 regex      = "1.13"
 smallvec   = "1.16"
 # Единственный крейт, которому salsa виден, — `vect-db` (спек A4 §5.3).
-salsa      = "0.28.5"
+# 0.28.6: `cycle_initial` получает прошлое предварительное значение
+# (`Option<&Output>` третьим аргументом) — обработчики `vect-db` его не берут.
+salsa      = "0.28.6"
 # БД проекта (стадия D). salsa сюда не входит — только входы.
 # Линия 4.x, последняя стабильная. С 4.4 `&str` получил `Value::NICHE`:
 # таблицы `images`/`ops` файлов `.vectre`, записанных на 4.3 и раньше, не
 # открываются (`TableTypeMismatch`). Миграции нет по решению владельца
 # (2026-11-15): старые проекты пересоздаются.
+# redb 5 (2026-11-18) не взят: в нём новая кодировка `Option<&str>`, а она
+# есть в строках `images`/`ops`/`op_origins` — все существующие `.vectre`
+# перестали бы открываться (`TableTypeMismatch`). Переход — `Option<Legacy<&str>>`
+# в этих строках (старая кодировка) или миграция таблиц: решение владельца.
 redb       = "4"
 clap       = { version = "4.6", features = ["derive"] }
 proptest   = { version = "1.11", default-features = false, features = ["std", "bit-set"] }
 # Правда о функциях корпуса (стадия B0, задача 5): `pdb2` читает PDB, `sha2`
 # сверяет контрольную сумму тарбола lua в `xtask corpus`.
-pdb2       = "0.10.2"
+pdb2       = "0.11.0"
 sha2       = "0.11"
 # Разбор COFF `.obj` в оракуле 3 (B4): секции, relocs, нулевой хвост VirtualSize.
 object     = "0.41"
@@ -201,8 +207,7 @@ petgraph   = "0.8.3"
 # держится на его макросах и транспорте, поэтому `cargo update` проверяется
 # `mirror_test` / `gui_mirror_test`. `axum` — той же линии, что внутри `rmcp`
 # (0.8), иначе `nest_service` не сойдётся по типам; `base64` и `rand` — тех
-# же линий, что у `rmcp` (0.23 / 0.10). Второй `rand` (0.9) в графе всё
-# равно есть — его тянет `proptest` 1.11 (dev), не эти строки.
+# же линий, что у `rmcp` (0.23 / 0.10); `proptest` 1.12 — тоже на 0.10.
 rmcp               = "3"
 tokio              = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
 tokio-util         = "0.7"
@@ -216,9 +221,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand               = "0.10"
 # Живой watcher `.vectre`: MCP-tool в другом процессе перезаписал файл —
 # UI не ждёт Ctrl+R, `ProjectWatcher` дебаунсит events и зовёт
-# `reload_project_overlay`. `notify = 8` — актуальная стабильная линия
+# `reload_project_overlay`. `notify = 9` — актуальная стабильная линия
 # (2026): cross-platform (ReadDirectoryChangesW / inotify / FSEvents).
-notify             = "8"
+notify             = "9"
 
 [workspace.lints.rust]
 # Небезопасный код — только там, где без него нельзя (Win32 в `vect-ui` и

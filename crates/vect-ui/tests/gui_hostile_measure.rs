@@ -30,7 +30,7 @@ const LIMIT: Duration = Duration::from_secs(60 * 60);
 fn private_bytes() -> u64 {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
     let Ok(pid) = get_current_pid() else { return 0 };
-    let mut s = System::new();
+    let Ok(mut s) = System::new() else { return 0 };
     s.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
@@ -40,7 +40,7 @@ fn private_bytes() -> u64 {
 }
 
 fn gui_running() -> bool {
-    let mut s = sysinfo::System::new();
+    let Ok(mut s) = sysinfo::System::new() else { return false };
     s.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     s.processes().values().any(|p| p.name().eq_ignore_ascii_case("vect-ui.exe"))
 }
