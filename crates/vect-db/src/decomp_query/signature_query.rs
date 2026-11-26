@@ -418,7 +418,8 @@ fn kept_calls(
 /// (`free`, `clearerr`: `ReturnHints::void_grounded`) and the others' declared
 /// result (`_gmtime64`, `strlen`: `ReturnHints::declared`). Asked only of the
 /// calls at the exits ([`exit_call_leaves`]: `rax` and x64 `xmm0` leaves at
-/// the `Return`s, or at the tails of a function without one). Declarations
+/// the `Return`s and the direct tails), and of the import tails the frame
+/// takes for exits (`jmp [__imp_memcmp]`: by the jump's address). Declarations
 /// are no signatures of the fixed point: no cycle — the local signature
 /// reads them too ([`super::local::local_facts`], `keeps` empty).
 ///
@@ -439,13 +440,12 @@ pub(super) fn declared_leaves(
     let tails: Vec<u64> = frame.tails.iter().map(|&(at, _)| at).collect();
     let leaves = exit_call_leaves(ssa, abi, &keeps.kept, &keeps.unproven, &tails);
     let (mut void, mut declared) = (Vec::new(), Vec::new());
-    if leaves.is_empty() {
-        return (void, declared);
-    }
-    for (at, slot) in slot_calls_of(ssa) {
-        if leaves.binary_search(&at).is_err() {
-            continue;
-        }
+    // An import tail the frame takes for an exit (`jmp [__imp_X]`): the
+    // exit's result is the import's, keyed by the jump's address.
+    let slot_tails = slot_tails_of(ssa).into_iter().filter(|(at, _)| tails.contains(at));
+    let slot_calls =
+        slot_calls_of(ssa).into_iter().filter(|(at, _)| leaves.binary_search(at).is_ok());
+    for (at, slot) in slot_calls.chain(slot_tails) {
         match import_slot_signature(db, img, slot) {
             Some(s) if s.ret.is_none() => void.push(at),
             Some(s) => declared.extend(s.ret.map(|r| (at, r))),
@@ -709,8 +709,8 @@ pub(super) fn slot_calls_of(ssa: &SsaFunc) -> Vec<(u64, u64)> {
 }
 
 /// `jmp [slot]` out of the function (a block without successors: an import
-/// tail call): `(jump address, slot)`. Only the C printer takes these
-/// (`CallTarget::Tail`); signatures do not.
+/// tail call): `(jump address, slot)` — for the C printer
+/// (`CallTarget::Tail`) and, at an exit, for the return ([`declared_leaves`]).
 pub(super) fn slot_tails_of(ssa: &SsaFunc) -> Vec<(u64, u64)> {
     let loads = vect_decomp::high::slot_loads(ssa);
     ssa.blocks

@@ -606,11 +606,27 @@ impl<'a> Builder<'a> {
 
     /// Куда в конце концов ведёт замена: φ могла быть заменена φ, которую
     /// потом заменили тоже.
-    fn resolve(&self, mut v: ValueId) -> ValueId {
-        while let Some(&to) = self.forwarded.get(&v) {
-            v = to;
+    ///
+    /// With path compression: every φ on the way is forwarded to the end
+    /// straight away (the same end — the answer does not change). A chain
+    /// of blocks each reached from the one after it (`jmp L_n`, `L_i: jmp
+    /// L_(i-1)`) forwards the φ of each block to the next one's; walked in
+    /// full at each read of the final pass, that was quadratic in the blocks
+    /// (50 000 blocks: minutes).
+    fn resolve(&mut self, v: ValueId) -> ValueId {
+        let mut end = v;
+        while let Some(&to) = self.forwarded.get(&end) {
+            end = to;
         }
-        v
+        let mut cur = v;
+        while let Some(&to) = self.forwarded.get(&cur) {
+            if to == end {
+                break;
+            }
+            self.forwarded.insert(cur, end);
+            cur = to;
+        }
+        end
     }
 
     fn phi_ref(&self, block: BlockId, phi: ValueId) -> Option<&Phi> {

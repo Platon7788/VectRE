@@ -733,9 +733,10 @@ pub fn kept_candidates(ssa: &SsaFunc, abi: &Abi) -> Vec<u64> {
 /// `xmm0` result is — the only calls whose callee's `void` or declared
 /// result can say anything about this function's return
 /// ([`ReturnHints::void_grounded`], [`ReturnHints::declared`]). The exits
-/// are those the return is inferred at: the `Return`s, and in a function
-/// without one its tail jumps (`tails`, the frame's: `call [__imp_X]; jmp
-/// epilogue`). By address, ascending.
+/// are those the return is inferred at: the `Return`s and the direct tail
+/// jumps (`tails`, the frame's: `call [__imp_X]; jmp epilogue`), beside
+/// the `Return`s too. An indirect tail's `eax` is no leaf (its target's
+/// result is, by the jump's own declaration). By address, ascending.
 pub fn exit_call_leaves(
     ssa: &SsaFunc,
     abi: &Abi,
@@ -746,10 +747,9 @@ pub fn exit_call_leaves(
     let mut ctx = SiteCtx::new(ssa);
     ctx.kept_ret = kept.to_vec();
     ctx.unproven_ret = unproven.to_vec();
-    let returns = ssa.blocks.iter().flat_map(|b| &b.ops).any(|op| op.code == OpCode::Return);
     let is_exit = |op: &SsaOp| match op.code {
         OpCode::Return => true,
-        OpCode::Branch | OpCode::CBranch => !returns && tails.contains(&op.addr),
+        OpCode::Branch | OpCode::CBranch => tails.contains(&op.addr),
         _ => false,
     };
     let mut versions = exit_versions(&ctx, ssa, abi.ret_int, is_exit, true);

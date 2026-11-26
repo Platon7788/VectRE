@@ -105,15 +105,20 @@ pub(crate) fn above_arguments(frame: &Frame, abi: &crate::Abi, at: u64, lo: i64)
 }
 
 /// Bytes above the call's SP its arguments occupy — the callee owns them and
-/// may write them. On x86 the bytes removed right after the call (the
-/// caller's cleanup — `add esp, N`, `pop ecx; pop ecx` — or the callee's
-/// `ret N`, the larger: a window too wide only keeps a store) hold its
-/// arguments: a slot pushed beyond is a later call's early push, which the
-/// compiler may not hand to this callee. Otherwise every stack argument the
-/// frame saw at this call (`[sp + shadow + ptr*i]`), and no less than
-/// either count.
+/// may write them. On x86 the bytes removed right after the call hold its
+/// arguments: the callee's `ret N`, or else the part of the caller's cleanup
+/// that may be the call's own ([`crate::frame::CallSite::cleanup_args`]: an
+/// `add esp, N`, or a run of `pop`s — `pop ecx; pop ecx`). A slot pushed
+/// beyond is a later call's early push, which the compiler may not hand to
+/// this callee. Neither window may be widened by what the caller frees
+/// after: too wide, it keeps a store `popped::never_observed` would prove
+/// unobserved, and the stored register becomes an input — `push ecx; …;
+/// push eax; call f; add esp, 4; pop ecx` (`add esp, 4` the argument, `pop
+/// ecx` the reservation) was a false `thiscall`, as was a `pop ecx` after a
+/// `ret 4` callee. Otherwise every stack argument the frame saw at this call
+/// (`[sp + shadow + ptr*i]`), and no less than either count.
 pub(crate) fn arguments_window(call: &crate::frame::CallSite, abi: &crate::Abi) -> i64 {
-    let removed = i64::from(call.cleanup.max(call.purge));
+    let removed = i64::from(if call.purge > 0 { call.purge } else { call.cleanup_args });
     if abi.bits == 32 && removed > 0 {
         return removed;
     }

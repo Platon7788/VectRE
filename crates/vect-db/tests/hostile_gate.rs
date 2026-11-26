@@ -9,7 +9,9 @@
 //! 200 000, (h3) веер 150 000 вызовов из одной функции и 150 000 вызывающих
 //! одной, (h4) секция из перекрывающихся инструкций, (h5) порча заголовков и
 //! кода (64 варианта по зерну), (h6) a doubling chain under 20 000 indexed
-//! frame reads (the index bit-width proof). Путь каждого — как у пользователя:
+//! frame reads (the index bit-width proof), (h7) a chain of 50 000 blocks
+//! each jumping back to the one before, under one indexed frame read (the
+//! x86 SP floor's fixpoint). Путь каждого — как у пользователя:
 //! открытие, discovery, CFG всех функций (автоанализ), первый экран
 //! листинга (локальные итоги, имена кадра), прогрев сигнатур снизу вверх,
 //! клик по входу (прогрев замыкания, `decompile`).
@@ -18,7 +20,7 @@
 //! на 1 ГБ/с, останавливается отказом `memory_ceiling` до потолка, процесс
 //! жив и считает дальше.
 //!
-//! h1–h4 and h6 run in both PE32/x86 and PE32+/x64 with the same limits. This tests
+//! h1–h4, h6 and h7 run in both PE32/x86 and PE32+/x64 with the same limits. This tests
 //! static analysis/ABI paths, not WOW64 context capture (a separate oracle).
 //! Release (`cargo xtask gates hostile_gate`); образы строятся в памяти, на
 //! диск ничего не пишется. Случаи — последовательно в одном тесте: пик
@@ -52,6 +54,9 @@ const H3_FAN: u32 = 150_000;
 const H4_SEGMENTS: u32 = 320;
 const H5_VARIANTS: u64 = 64;
 const H6_READS: u32 = 20_000;
+const H7_BLOCKS: u32 = 50_000;
+/// h7: the frame of its one function, by itself.
+const H7_FRAME_MAX: Duration = Duration::from_secs(10);
 
 /// Что прошёл образ.
 struct Outcome {
@@ -257,6 +262,9 @@ fn run() {
         if wanted("h6") {
             h6(bits64);
         }
+        if wanted("h7") {
+            h7(bits64);
+        }
     }
     if wanted("h5") {
         h5();
@@ -439,6 +447,49 @@ fn h6(bits64: bool) {
     let o = walk("h6 doubling chain", &h6).expect("h6 opens");
     within("h6", &o);
     kernels("h6", &h6, None);
+}
+
+/// (h7) `mov ecx, [esp+4]; jmp L_n`, then `mov eax, [esp+ecx*4+8]; ret`
+/// and `L_i: nop; jmp L_(i-1)` (`L_1` jumps to that read) — blocks in
+/// address order, each reached only from the one above it. The x86 SP floor
+/// of the indexed read is a fixpoint over predecessors: swept in block
+/// order it moved one block a sweep (`H7_BLOCKS`² evaluations, unmetered);
+/// by a worklist, once each. The SSA builder forwards the φ of each block
+/// to the next one's: walked in full at every read, the forwarding chain
+/// was quadratic too (now compressed); and so was the structurer's walk
+/// past empty jump blocks from every block (now memoised, a minute before).
+fn h7(bits64: bool) {
+    let rex: &[u8] = if bits64 { &[0x48] } else { &[] };
+    let mut text = [rex, &[0x8B, 0x4C, 0x24, 0x04 * (1 + u8::from(bits64))]].concat();
+    let jmp_at = text.len();
+    text.extend([0xE9, 0, 0, 0, 0]);
+    let read = text.len();
+    text.extend([0x8B, 0x44, 0x8C, 0x08, 0xC3]);
+    let rel = |from: usize, to: usize| (to as i64 - (from as i64 + 5)) as i32;
+    let mut prev = read;
+    for _ in 0..H7_BLOCKS {
+        let here = text.len();
+        text.push(0x90);
+        text.push(0xE9);
+        text.extend(rel(here + 1, prev).to_le_bytes());
+        prev = here;
+    }
+    text[jmp_at + 1..jmp_at + 5].copy_from_slice(&rel(jmp_at, prev).to_le_bytes());
+    let h7 = hostile_pe::pe(bits64, &text, 0);
+    {
+        let (db, img) = vect_db::open(&h7).expect("h7 opens");
+        let f = Function::new(&db, functions(&db, img)[0]);
+        let blocks = vect_db::queries::cfg(&db, img, f).blocks().count();
+        assert!(blocks > H7_BLOCKS as usize, "h7: one function of the whole chain: {blocks}");
+        let t = Instant::now();
+        let fr = vect_db::frame(&db, img, f);
+        let secs = t.elapsed();
+        eprintln!("h7 frame: {:.1} s, done {}", secs.as_secs_f64(), fr.done);
+        assert!(secs <= H7_FRAME_MAX, "h7: frame {secs:?} > {H7_FRAME_MAX:?}");
+    }
+    let o = walk("h7 backward chain", &h7).expect("h7 opens");
+    within("h7", &o);
+    kernels("h7", &h7, None);
 }
 
 fn h5() {

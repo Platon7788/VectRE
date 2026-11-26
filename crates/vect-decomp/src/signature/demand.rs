@@ -55,7 +55,8 @@ pub struct ReturnHints {
     /// declared `void` (`free`, `clearerr`). Only such a call's clobber at an
     /// exit is evidence that this function returns nothing; a callee `void`
     /// only by its own inference — found functions included, whatever their
-    /// callers' [`Demand`] — is evidence neither way. By address, ascending.
+    /// callers' [`Demand`] — is evidence neither way. An import tail
+    /// (`jmp [__imp_free]`) by the jump's address. By address, ascending.
     pub void_grounded: Vec<u64>,
     /// The call sites given are every call of the function: its address is
     /// not taken (no pointer in code or data, no export, no entry point or
@@ -85,9 +86,10 @@ pub struct ReturnHints {
     pub recursive: Vec<u64>,
     /// Calls through an import slot (`call [__imp_X]`) whose import is
     /// declared with a result (`_gmtime64`, `_time64`, `strlen`): the
-    /// declaration's `Return`, as a found callee's confirmed one. A
-    /// declaration is no signature of the fixed point. By address,
-    /// ascending. A `void` declaration is in
+    /// declaration's `Return`, as a found callee's confirmed one; an import
+    /// tail (`jmp [__imp_memcmp]`) by the jump's address. A declaration is
+    /// no signature of the fixed point. By address, ascending. A `void`
+    /// declaration is in
     /// [`void_grounded`](Self::void_grounded).
     pub declared: Vec<(u64, super::Return)>,
 }

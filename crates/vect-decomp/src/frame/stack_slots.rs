@@ -62,6 +62,7 @@ fn call_owners(b: &SsaBlock, index_of: &ImageHashMap<u64, usize>) -> Vec<Option<
     owners
 }
 
+#[allow(clippy::too_many_arguments)]
 fn accesses(
     ssa: &SsaFunc,
     abi: &Abi,
@@ -69,6 +70,7 @@ fn accesses(
     defs: &[Option<(usize, usize)>],
     choices: &[Choice],
     calls: &[CallSite],
+    meter: &mut Meter,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Access> {
     let index_of: ImageHashMap<u64, usize> =
@@ -151,8 +153,18 @@ fn accesses(
             let push = addr.is_some_and(|a| pushed(ssa, abi, defs, a, op.addr));
             let floor = (indexed && abi.bits == 32)
                 .then(|| {
-                    let entries =
-                        entries.get_or_insert_with(|| sp_floor::sp_entries(ssa, abi, rel, defs));
+                    let entries = entries.get_or_insert_with(|| {
+                        // Out of budget: no floor — the walk goes down to
+                        // whatever lies below, the safe answer.
+                        sp_floor::sp_entries(ssa, abi, rel, defs, meter).unwrap_or_else(|e| {
+                            diagnostics.push(Diagnostic {
+                                kind: DiagnosticKind::BudgetExhausted,
+                                addr: ssa.entry_addr,
+                                message: format!("кадр: нижняя граница SP не посчитана: {e}"),
+                            });
+                            vec![None; ssa.blocks.len()]
+                        })
+                    });
                     sp.get_or_insert_with(|| sp_floor::sp_before(ssa, abi, rel, bi, entries[bi]))[i]
                 })
                 .flatten();
@@ -274,9 +286,10 @@ pub(super) fn slots(
     defs: &[Option<(usize, usize)>],
     (calls, escapes, pops): (&[CallSite], &[Rel], &[u64]),
     realign: Option<&Realign>,
+    meter: &mut Meter,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Slots {
-    let mut accesses = accesses(ssa, abi, rel, defs, choices, calls, diagnostics);
+    let mut accesses = accesses(ssa, abi, rel, defs, choices, calls, meter, diagnostics);
     accesses.sort_by_key(|a| (a.offset, a.size));
     let indexed: Vec<reach::Reach> = accesses
         .iter()

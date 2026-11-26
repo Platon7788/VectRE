@@ -26,8 +26,10 @@ use crate::structure::{Label, Region, RegionId, Structured, SwitchArm};
 use crate::structure_eval::expr_signed;
 use crate::switch_sel::{Chain, Cmp, Rel, case_key, mask, sign_ext};
 
+mod follow;
 mod init;
 mod switch_emit;
+use follow::{Ends, follow, live_succs, live_succs_by};
 use switch_emit::{arm_from_vals, coalesce_missing, read_u8, read_u32, read_u64};
 
 /// Deopt §4.1.1: пустой блок и константный `cbranch` схлопываются в ребро.
@@ -295,84 +297,6 @@ fn has_non_terminal(block: &HighBlock) -> bool {
     block.stmts.iter().any(|s| !is_terminator(s))
 }
 
-fn is_skippable(high: &HighFunc, id: BlockId) -> bool {
-    let Some(b) = high.block(id) else {
-        return false;
-    };
-    if has_non_terminal(b) {
-        return false;
-    }
-    match terminator(b) {
-        Some(Stmt::Branch { cond: None, taken, leave: None, .. }) if *taken != id => true,
-        Some(Stmt::Branch { cond: Some(c), taken, fall, leave: None, .. }) => {
-            match const_value(high, *c) {
-                Some(0) => fall.is_some_and(|f| f != id),
-                Some(_) => *taken != id,
-                None => false,
-            }
-        }
-        _ => false,
-    }
-}
-
-fn uncond_target(high: &HighFunc, id: BlockId) -> Option<BlockId> {
-    let b = high.block(id)?;
-    match terminator(b) {
-        Some(Stmt::Branch { cond: None, taken, leave: None, .. }) => Some(*taken),
-        Some(Stmt::Branch { cond: Some(c), taken, fall, leave: None, .. }) => {
-            match const_value(high, *c) {
-                Some(0) => *fall,
-                Some(_) => Some(*taken),
-                None => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-fn follow(high: &HighFunc, mut id: BlockId) -> BlockId {
-    let mut seen = FxHashSet::default();
-    while is_skippable(high, id) && seen.insert(id) {
-        match uncond_target(high, id) {
-            Some(t) if t != id => id = t,
-            _ => break,
-        }
-    }
-    id
-}
-
-fn live_succs(high: &HighFunc, id: BlockId) -> Vec<BlockId> {
-    let Some(b) = high.block(id) else {
-        return Vec::new();
-    };
-    let raw = match terminator(b) {
-        Some(Stmt::Branch { cond: Some(c), taken, fall, leave: None, .. }) => {
-            if let Some(v) = const_value(high, *c) {
-                if v != 0 { vec![*taken] } else { fall.iter().copied().collect() }
-            } else {
-                let mut s = vec![*taken];
-                if let Some(f) = *fall
-                    && f != *taken
-                {
-                    s.push(f);
-                }
-                s
-            }
-        }
-        Some(Stmt::Branch { cond: None, taken, leave: None, .. }) => vec![*taken],
-        Some(Stmt::Branch { leave: Some(_), .. }) => Vec::new(),
-        _ => b.succs.clone(),
-    };
-    let mut out = Vec::new();
-    for t in raw {
-        let t = follow(high, t);
-        if !out.contains(&t) {
-            out.push(t);
-        }
-    }
-    out
-}
-
 fn rewrite_branch(
     block: &mut HighBlock,
     cond: Option<ExprId>,
@@ -419,8 +343,9 @@ impl Overlay {
     fn new(high: &HighFunc) -> Self {
         let mut succs = FxHashMap::default();
         let mut preds: FxHashMap<BlockId, Vec<BlockId>> = FxHashMap::default();
+        let mut ends = Ends::default();
         for b in &high.blocks {
-            succs.insert(b.id, live_succs(high, b.id));
+            succs.insert(b.id, live_succs_by(high, b.id, |t| ends.end(high, t)));
             preds.entry(b.id).or_default();
         }
         for (id, ss) in &succs {

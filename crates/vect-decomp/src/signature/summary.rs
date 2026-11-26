@@ -34,7 +34,8 @@
 //! (`push ecx` … `pop ecx`) кадр слотом `Saved` не называет — он уходит в
 //! `may_write`: это консервативно и измеряется оракулом `summary_oracle`.
 
-use super::exit_paths::{is_entry_of, noreturn, restores};
+use super::exit_paths::is_entry_of;
+use super::exit_points::{noreturn, restores};
 use super::*;
 use crate::abi::xmm;
 

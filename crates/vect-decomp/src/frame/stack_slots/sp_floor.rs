@@ -53,46 +53,70 @@ fn local(
 /// ([`Local::entry`]), otherwise the lowest any predecessor leaves — the
 /// function's entry counts as one that leaves 0 — by a fixpoint from "not
 /// yet seen"; unknown if any predecessor's is.
+///
+/// A worklist over successors: a block is evaluated again only when a
+/// predecessor's exit went down. Every value only goes down (to another
+/// block's exit or to "not known"), so the fixpoint is the same in any
+/// order. Swept in block (address) order instead, a chain of blocks each
+/// jumping back to the one before moved one block a sweep — quadratic in
+/// the blocks, unmetered (`jmp L_n`, `L_i: jmp L_(i-1)`). Each evaluation
+/// is charged to the frame's `meter`; out of budget, the caller has no
+/// floor (`None`: no object is bounded below, the safe answer).
 pub(super) fn sp_entries(
     ssa: &SsaFunc,
     abi: &Abi,
     rel: &[Rel],
     defs: &[Option<(usize, usize)>],
-) -> Vec<Option<i64>> {
+    meter: &mut Meter,
+) -> Result<Vec<Option<i64>>, Exhausted> {
+    let n = ssa.blocks.len();
     // `None` — not yet seen; `Some(None)` — not known.
-    let locals: Vec<Local> =
-        (0..ssa.blocks.len()).map(|bi| local(ssa, abi, rel, defs, bi)).collect();
+    let locals: Vec<Local> = (0..n).map(|bi| local(ssa, abi, rel, defs, bi)).collect();
     let mut entry: Vec<Option<Option<i64>>> = locals.iter().map(|l| l.entry).collect();
     let start = ssa.entry.index();
     let exit = |entry: &[Option<Option<i64>>], bi: usize| locals[bi].exit.or(entry[bi]);
-    // Each round lowers some entry or settles; a value only ever goes down
-    // to another block's exit or to "not known", so rounds are bounded.
-    for _ in 0..=ssa.blocks.len().saturating_mul(2) {
-        let mut changed = false;
-        for (bi, b) in ssa.blocks.iter().enumerate() {
-            if locals[bi].entry.is_some() {
-                continue;
+    // Successors by the predecessor lists the evaluation reads.
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (bi, b) in ssa.blocks.iter().enumerate() {
+        meter.spend_ops(1 + b.preds.len() as u64)?;
+        for p in &b.preds {
+            if let Some(s) = succs.get_mut(p.index()) {
+                s.push(bi);
             }
-            // Predecessors not yet seen wait; "not known" absorbs.
-            let mut met: Option<Option<i64>> = (bi == start).then_some(Some(0));
-            for p in &b.preds {
-                let Some(x) = exit(&entry, p.index()) else { continue };
-                met = Some(match met {
-                    None => x,
-                    Some(a) => a.zip(x).map(|(a, x)| a.min(x)),
-                });
-            }
-            let met = if b.preds.is_empty() && bi != start { Some(None) } else { met };
-            if met.is_some() && met != entry[bi] {
-                entry[bi] = met;
-                changed = true;
-            }
-        }
-        if !changed {
-            return entry.into_iter().map(Option::flatten).collect();
         }
     }
-    vec![None; ssa.blocks.len()]
+    let mut queued: Vec<bool> = locals.iter().map(|l| l.entry.is_none()).collect();
+    let mut work: std::collections::VecDeque<usize> = (0..n).filter(|&bi| queued[bi]).collect();
+    while let Some(bi) = work.pop_front() {
+        queued[bi] = false;
+        let b = &ssa.blocks[bi];
+        meter.spend_ops(1 + b.preds.len() as u64)?;
+        // Predecessors not yet seen wait; "not known" absorbs.
+        let mut met: Option<Option<i64>> = (bi == start).then_some(Some(0));
+        for p in &b.preds {
+            let Some(x) = exit(&entry, p.index()) else { continue };
+            met = Some(match met {
+                None => x,
+                Some(a) => a.zip(x).map(|(a, x)| a.min(x)),
+            });
+        }
+        let met = if b.preds.is_empty() && bi != start { Some(None) } else { met };
+        if met.is_none() || met == entry[bi] {
+            continue;
+        }
+        entry[bi] = met;
+        // A block with an SP write of its own leaves the same exit.
+        if locals[bi].exit.is_some() {
+            continue;
+        }
+        for &s in &succs[bi] {
+            if locals[s].entry.is_none() && !queued[s] {
+                queued[s] = true;
+                work.push_back(s);
+            }
+        }
+    }
+    Ok(entry.into_iter().map(Option::flatten).collect())
 }
 
 /// The SP before each op of block `bi`, from `entry` (its entry, from

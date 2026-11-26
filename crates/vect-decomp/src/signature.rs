@@ -191,6 +191,7 @@ mod dead_inputs;
 mod demand;
 mod entry_uses;
 mod exit_paths;
+mod exit_points;
 mod exit_values;
 mod float_site;
 mod out_params;
@@ -205,7 +206,8 @@ mod x87;
 pub use compose::{Callee, Summary, compose};
 pub use demand::{Demand, ReturnHints, in_fixpoint};
 use entry_uses::{entry_slots, entry_uses, reads_above_the_register, slot_at, slot_of};
-use exit_paths::{exits, infer_return, noreturn, preserved};
+use exit_paths::infer_return;
+use exit_points::{exits, noreturn, preserved};
 pub use float_site::xmm_pass_candidates;
 pub use out_params::OutParam;
 use params::{Evidence, MAX_PARAMS, arg_index, fill};
@@ -594,6 +596,10 @@ struct Exits {
     /// (индекс блока, индекс операции) каждого выхода; пусто у функции, из
     /// которой выхода не видно вовсе.
     points: Vec<(usize, usize)>,
+    /// The tail jumps beside the `Return`s (`points` are the `Return`s):
+    /// exits of the result too — `if (!p) return NULL; return g(p);` by `jmp
+    /// g` — though not of the preserved registers.
+    side: Vec<(usize, usize)>,
     /// Выхода-`Return` не видно: считаем по хвостовым переходам, а
     /// уверенность сигнатуры ограничиваем гипотезой.
     assumed: bool,

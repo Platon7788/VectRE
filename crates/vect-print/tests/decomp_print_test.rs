@@ -162,6 +162,7 @@ fn a_frame() -> Frame {
             target: Some(0x1_4000_1100),
             stack_args: vec![StackArg { index: 4, size: 4 }],
             cleanup: 0,
+            cleanup_args: 0,
             purge: 0,
         }],
         returns: vec![(0x1_4000_1031, Rel::Known(8))],

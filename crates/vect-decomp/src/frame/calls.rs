@@ -46,9 +46,9 @@ pub(super) fn call_sites(
             let purge = pop
                 .and_then(|p| pop_constant(ssa, defs, &b.ops[p]))
                 .map_or(0, |c| c.checked_sub(ptr).and_then(|d| u32::try_from(d).ok()).unwrap_or(0));
-            let cleanup = match (abi.bits, pop) {
+            let (cleanup, cleanup_args) = match (abi.bits, pop) {
                 (32, Some(p)) => cleanup_after(ssa, abi, rel, defs, &b.ops, p, ret_addr, &mut pops),
-                _ => 0,
+                _ => (0, 0),
             };
             calls.push(CallSite {
                 at: op.addr,
@@ -56,6 +56,7 @@ pub(super) fn call_sites(
                 target,
                 stack_args: Vec::new(),
                 cleanup,
+                cleanup_args,
                 purge,
             });
         }
@@ -109,6 +110,12 @@ fn pop_constant(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], pop: &SsaOp) -> 
 /// between two raises. It may free more than the call's arguments (a
 /// teardown merged into it), never less, unless the compiler splits one
 /// call's cleanup.
+///
+/// With it, the bytes of the run that may be the call's own arguments
+/// ([`CallSite::cleanup_args`]): the first raise if it is an `add`/`lea esp`
+/// (no load), else the leading run of `pop`s — one call's arguments are
+/// freed by one instruction of either kind, never by an `add` and a `pop`
+/// (`add esp, 4; pop ecx` frees an argument and a `push ecx` reservation).
 #[allow(clippy::too_many_arguments)]
 fn cleanup_after(
     ssa: &SsaFunc,
@@ -119,10 +126,13 @@ fn cleanup_after(
     pop_at: usize,
     ret_addr: Option<u64>,
     pops: &mut Vec<u64>,
-) -> u32 {
-    let Some(mut cur) = ops[pop_at].output else { return 0 };
-    let Rel::Known(start) = rel_of(rel, cur) else { return 0 };
+) -> (u32, u32) {
+    let Some(mut cur) = ops[pop_at].output else { return (0, 0) };
+    let Rel::Known(start) = rel_of(rel, cur) else { return (0, 0) };
     let (mut sp, mut at) = (start, ops[pop_at].addr);
+    // The SP where the call's own arguments may end, and whether the run of
+    // `pop`s from the first raise still goes on.
+    let (mut args, mut popping) = (start, true);
     // An instruction after `at` that wrote no SP (yet).
     let mut other: Option<u64> = None;
     for (i, o) in ops.iter().enumerate().skip(pop_at + 1) {
@@ -150,13 +160,24 @@ fn cleanup_after(
             break;
         }
         match popped(ssa, abi, rel, ops, i, sp) {
-            Pop::None => {}
-            Pop::Freed => pops.push(o.addr),
+            Pop::None => {
+                if sp == start {
+                    args = n;
+                }
+                popping = false;
+            }
+            Pop::Freed => {
+                pops.push(o.addr);
+                if popping {
+                    args = n;
+                }
+            }
             Pop::Kept => break,
         }
         (sp, cur, at) = (n, v, o.addr);
     }
-    u32::try_from(sp - start).unwrap_or(0)
+    let bytes = |to: i64| u32::try_from(to - start).unwrap_or(0);
+    (bytes(sp), bytes(args))
 }
 
 /// What the instruction of the SP write `ops[w]` loads from the old SP

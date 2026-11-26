@@ -1,43 +1,12 @@
-//! Выходы функции, тип возврата, сохранённые регистры и noreturn — для вывода сигнатуры.
+//! Тип возврата функции по её выходам — для вывода сигнатуры.
 
 use super::byte_fit::byte_fit;
 use super::caller_return::OwnReturn;
 use super::exit_values::{
-    FloatLeaf, IntLeaves, as_value, block_value, hi_feeds, high_half_value, loaded,
-    payload_unshared, stored_only, use_counts, widen, width_of, zero_written,
+    FloatLeaf, IntLeaves, block_value, hi_feeds, high_half_value, loaded, payload_unshared,
+    stored_only, use_counts, widen, width_of, zero_written,
 };
 use super::*;
-
-// ── Выходы, возврат, сохранённые регистры, noreturn ──────────────────────
-
-pub(super) fn exits(ssa: &SsaFunc, frame: &Frame, meter: &mut Meter) -> Result<Exits, Exhausted> {
-    let tails: ImageHashSet<u64> = frame.tails.iter().map(|&(at, _)| at).collect();
-    let mut returns = Vec::new();
-    let mut tail_points = Vec::new();
-    for (bi, b) in ssa.blocks.iter().enumerate() {
-        for (oi, op) in b.ops.iter().enumerate() {
-            meter.spend_ops(1)?;
-            match op.code {
-                OpCode::Return => returns.push((bi, oi)),
-                OpCode::Branch | OpCode::CBranch if tails.contains(&op.addr) => {
-                    tail_points.push((bi, oi));
-                }
-                _ => {}
-            }
-        }
-    }
-    // «Выход предположен» — только там, где выход правда есть, но не
-    // `Return`: у функции без единого выхода (`noreturn`) предполагать
-    // нечего, и ограничивать её уверенность не за что.
-    let mut balanced_tails: Vec<u64> =
-        frame.tails.iter().filter(|&&(_, sp)| sp == Rel::Known(0)).map(|&(at, _)| at).collect();
-    balanced_tails.sort_unstable();
-    Ok(match (returns.is_empty(), tail_points.is_empty()) {
-        (true, false) => Exits { points: tail_points, assumed: true, balanced_tails },
-        (true, true) => Exits { points: Vec::new(), assumed: false, balanced_tails },
-        _ => Exits { points: returns, assumed: false, balanced_tails },
-    })
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn infer_return(
@@ -51,7 +20,10 @@ pub(super) fn infer_return(
     callees: &[(u64, &Signature)],
     hints: &ReturnHints,
 ) -> InferredReturn {
-    let points = exits.points.as_slice();
+    // The exits the result is inferred at: the `Return`s and the tails
+    // beside them ([`Exits::side`]), or without a `Return` its tails.
+    let points: Vec<(usize, usize)> = exits.points.iter().chain(&exits.side).copied().collect();
+    let points = points.as_slice();
     // A call or tail into this function's own component still at the
     // fixpoint's bottom ([`ReturnHints::recursive`]): the cycle head's
     // `Signature::bottom`, or a member whose every integer leaf is such a
@@ -396,8 +368,18 @@ pub(super) fn infer_return(
         }
         found
     };
-    // Own evidence for EDX:EAX holds only when it holds at every exit.
+    // Own evidence for EDX:EAX holds only when no exit is known to lack it,
+    // and some exit has it (`wide_seen`). A tail into a target returning a
+    // word is evidence neither way: the compiler tail-jumps only into a
+    // result of the same type, so beside an exit that computes `edx` its
+    // target returns `edx:eax` too, whatever its signature says of its word
+    // — a word's `Confirmed` is a reader of `eax`, which says nothing of
+    // `edx` (`luaV_shiftl`: `xor eax, eax; xor edx, edx; ret` beside `jmp
+    // __aullshr`, whose word only its own inference and a reader of `eax`
+    // gave, came out `Int:4 Confirmed`). Only the callers say no `edx` is
+    // needed (`caller_return::decide`).
     let mut wide_everywhere = abi.ret_hi.is_some();
+    let mut wide_seen = false;
     // The integer's width: the widest leaf of a known width (`int`), and the
     // widest zero written (`int_zero`, `xor eax, eax`), which decides only
     // where no leaf is skipped ([`IntLeaves::skipped`]): beside a callee's
@@ -421,60 +403,51 @@ pub(super) fn infer_return(
     // Every leaf at the exits is an integer (`own_int`: a strong own one or
     // an integer callee's result handed on); some leaf is a strong one.
     let (mut int_everywhere, mut strong_somewhere) = (true, false);
-    // A function with `Return`s takes its exits from them alone, but a tail
-    // beside them into a target without an integer return is an exit not
-    // known to return an integer (`luaK_exp2val`: `jmp luaK_dischargevars`
-    // beside the body of `luaK_exp2anyreg` its `jne` merged in, which
-    // returns an integer). Like a call leaf of an inferred `void` callee
-    // (`own_int`), it is no evidence of `void` either: only a grounded
-    // `void` is, and a target this image found is never grounded.
-    if !exits.assumed && !points.is_empty() {
-        int_everywhere &= !exits.balanced_tails.iter().any(|&at| {
-            callees.iter().any(|&(a, sig)| {
-                a == at
-                    && !bottom(at)
-                    && sig.confidence != Confidence::Unknown
-                    && !sig.noreturn
-                    && sig.ret.is_none()
-            })
-        });
-        // Nor is such a tail positive evidence of a byte unless its target
-        // is ([`IntLeaves::fits`]): a target not known or one returning no
-        // byte of its own leaves the exit's value unknown. A target of the
-        // own component still at the fixpoint's bottom is no evidence either
-        // way: a recursive `return f(..)` by a tail beside a byte `return`
-        // settles on a byte while `f`'s result, once known, fits one.
-        int_fits &=
-            exits.balanced_tails.iter().all(|&at| match callees.iter().find(|&&(a, _)| a == at) {
-                Some(&(_, sig)) if sig.noreturn => true,
-                _ if bottom(at) => true,
-                Some(&(_, sig)) if sig.confidence != Confidence::Unknown => {
-                    sig.ret.is_some_and(|r| {
-                        r.kind == ValueKind::Int
-                            && (sig.ret_byte_fit
-                                || (r.size <= 1 && r.confidence == Confidence::Confirmed))
-                    })
-                }
-                _ => false,
-            });
-    }
+    // A tail beside the `Return`s is an exit of the result as a tail
+    // without them is (the loop below): `if (!p) return NULL; return g(p);`
+    // by `jmp g` beside `xor eax, eax; ret` returns `g`'s pointer — read from
+    // the `Return`s alone, the lone own zero was a sure `Int:4 Confirmed`.
+    // Into a target without an integer return, it is an exit not known to
+    // return an integer (`luaK_exp2val`: `jmp luaK_dischargevars` beside the
+    // body of `luaK_exp2anyreg` its `jne` merged in) and no evidence of
+    // `void` either (a target this image found is never grounded); into one
+    // not known, a guessed full register, no byte. A target of the own
+    // component still at the fixpoint's bottom is no evidence either way: a
+    // recursive `return f(..)` by a tail beside a byte `return` settles on a
+    // byte while `f`'s result, once known, fits one.
     // x64: the width of the `xmm0` values this function also reads
     // ([`FloatLeaf::Read`]), and whether some exit has no own `xmm0`
     // evidence at all.
     let (mut float_read, mut float_bare): (Option<u16>, bool) = (None, false);
+    // An indirect tail into an import declared `void` (`void_leaf` of a
+    // tail; `own_int` holds that one).
+    let mut void_tail = false;
     for &(block, index) in points {
         // Хвостовой переход в функцию с известной сигнатурой: результат
         // выхода — её результат (`return g(..)`), а не то, что лежит в
         // `eax` у перехода (остаток прежнего вызова, который `g` затрёт).
         let op = &ssa.blocks[block].ops[index];
         let tail = op.code != OpCode::Return;
+        // `jmp [__imp_X]`, `jmp [rax+18h]`: the target's result, by the
+        // import's declaration ([`ReturnHints::declared`], a `void` one
+        // [`ReturnHints::void_grounded`], by the jump's address) or not
+        // known. Without the exit a wrapper `return memcmp(a, b, 16);` had
+        // no evidence, and a reading caller confirmed a full register.
+        let indirect = op.code == OpCode::BranchInd;
         let tail_bottom = tail && bottom(op.addr);
         // The bottom proves no high half either: `wide_everywhere` is own
         // evidence of one at every exit, and this exit has none.
         if tail_bottom {
             wide_everywhere = false;
         }
-        let mirrored = tail_callee_ret(ssa, callees, &exits.balanced_tails, block, index);
+        let mirrored = if indirect {
+            declared(op.addr)
+                .map(Some)
+                .or_else(|| grounded(op.addr).then_some(None))
+                .map(|r| TailRet::Returns(r, false, false))
+        } else {
+            tail_callee_ret(ssa, callees, &exits.balanced_tails, block, index)
+        };
         // A pending member's result is no target's result yet: as its
         // bottom, a tail into it mirrors nothing (below).
         let mirrored = mirrored.filter(|m| !tail_bottom || matches!(m, TailRet::Never));
@@ -502,7 +475,7 @@ pub(super) fn infer_return(
                         int_unfit |= r.confidence == Confidence::Confirmed && r.size > 1 && !fit;
                         int_fits &= fit || (r.size <= 1 && r.confidence == Confidence::Confirmed);
                         int_fit_seen = true;
-                        wide_everywhere &= r.size > abi.ptr;
+                        wide_seen |= r.size > abi.ptr;
                     }
                     // A target without an integer result: no integer at this
                     // exit (and, as at a call leaf, no grounded `void`) — a
@@ -514,6 +487,9 @@ pub(super) fn infer_return(
                         int_fits = false;
                     }
                     None => {
+                        // An import declared `void` is a grounded one, as at
+                        // a call leaf.
+                        void_tail |= indirect;
                         wide_everywhere = false;
                         int_everywhere = false;
                         int_skipped = true;
@@ -544,9 +520,11 @@ pub(super) fn infer_return(
         // sure width, the entry value a full register a reader confirmed
         // (`Int:8 Confirmed` by `jmp h`, `Hypothesis` by `call h; ret`). A
         // jump out of the found functions (a shared epilogue) leaves `eax`
-        // as the result: walked as at a `Return`.
-        let unknown_target =
-            tail && !tail_bottom && callees.iter().any(|&(a, sig)| a == op.addr && !sig.noreturn);
+        // as the result: walked as at a `Return`. An indirect tail without a
+        // declaration (an undeclared import, a vtable slot) likewise.
+        let unknown_target = tail
+            && !tail_bottom
+            && (indirect || callees.iter().any(|&(a, sig)| a == op.addr && !sig.noreturn));
         if unknown_target {
             widen(&mut int_guess, abi.ptr);
             int_fits = false;
@@ -579,8 +557,9 @@ pub(super) fn infer_return(
             strong_somewhere |= leaves.strong;
             if let Some(hi) = abi.ret_hi {
                 let his = reaching(ssa, calls, entries, block, index, hi);
-                wide_everywhere &=
-                    !his.is_empty() && his.iter().all(|&h| wrote_hi(h, hi, &leaves.calls));
+                let wrote = !his.is_empty() && his.iter().all(|&h| wrote_hi(h, hi, &leaves.calls));
+                wide_everywhere &= wrote;
+                wide_seen |= wrote;
             }
             if let Some(w) = leaves.width {
                 widen(&mut int, w);
@@ -685,7 +664,7 @@ pub(super) fn infer_return(
     }
 
     // `edx:eax`: старшая половина написана у каждого выхода — восемь байт.
-    if wide_everywhere && int.is_some() {
+    if wide_everywhere && wide_seen && int.is_some() {
         int = Some(8);
     }
 
@@ -707,7 +686,7 @@ pub(super) fn infer_return(
             int_guess,
             strong_somewhere,
             int_everywhere,
-            void_leaf,
+            void_leaf: void_leaf || void_tail,
             byte_fit,
         },
     );
@@ -755,68 +734,6 @@ pub(super) fn is_entry_of(ssa: &SsaFunc, v: ValueId, slot: Varnode) -> bool {
     def.origin == Origin::Entry && def.location == Location::Slot(slot)
 }
 
-/// Неволатильные регистры, доходящие до каждого `Return` входным значением
-/// — прямо или восстановленные из своего слота `Saved`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn preserved(
-    ssa: &SsaFunc,
-    frame: &Frame,
-    abi: &Abi,
-    defs: &[Option<(usize, usize)>],
-    calls: &ImageHashMap<u64, Vec<ValueId>>,
-    entries: &ImageHashMap<Varnode, ValueId>,
-    points: &[(usize, usize)],
-    meter: &mut Meter,
-) -> Result<Vec<Varnode>, Exhausted> {
-    if points.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for &r in abi.nonvolatile {
-        meter.spend_ops(1)?;
-        let kept = points.iter().all(|&(block, index)| {
-            reaching(ssa, calls, entries, block, index, r)
-                .iter()
-                .all(|&v| is_entry_of(ssa, v, r) || restores(ssa, frame, defs, v, r))
-        });
-        if kept {
-            out.push(r);
-        }
-    }
-    Ok(out)
-}
-
-/// Восстановлено ли значение `v` из слота `Saved { reg }`: `Load` по адресу
-/// `Known(k)` — возможно, через `Copy`, который оставляет после себя
-/// протяжка копий на `pop reg`.
-pub(super) fn restores(
-    ssa: &SsaFunc,
-    frame: &Frame,
-    defs: &[Option<(usize, usize)>],
-    v: ValueId,
-    reg: Varnode,
-) -> bool {
-    let mut cur = v;
-    for _ in 0..ssa.values.len() {
-        let Some(op) = def_op(ssa, defs, cur) else { return false };
-        match op.code {
-            OpCode::Copy => match op.inputs.first().and_then(as_value) {
-                Some(next) => cur = next,
-                None => return false,
-            },
-            OpCode::Load => {
-                let Some(addr) = op.inputs.first().and_then(as_value) else { return false };
-                let Some(Rel::Known(k)) = frame.rel.get(addr.index()).copied() else {
-                    return false;
-                };
-                return slot_at(frame, k).is_some_and(|s| s.kind == SlotKind::Saved { reg });
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
 /// Что хвостовой выход говорит о возврате ([`tail_callee_ret`]).
 enum TailRet {
     /// Цель не возвращается: выход не возврат и о нём не говорит.
@@ -861,37 +778,4 @@ fn tail_callee_ret(
         return None;
     }
     Some(TailRet::Returns(sig.ret, sig.ret_byte_fit, sig.ret_width_guessed))
-}
-
-/// Не возвращает ли функция управление — по форме её выходов.
-pub(super) fn noreturn(ssa: &SsaFunc, frame: &Frame, meter: &mut Meter) -> Result<bool, Exhausted> {
-    if !frame.tails.is_empty() {
-        return Ok(false);
-    }
-    for b in &ssa.blocks {
-        for op in &b.ops {
-            meter.spend_ops(1)?;
-            if matches!(op.code, OpCode::Return | OpCode::BranchInd) {
-                return Ok(false);
-            }
-        }
-    }
-    for b in &ssa.blocks {
-        if !b.succs.is_empty() {
-            continue;
-        }
-        // Последняя инструкция блока, а не последняя операция: за `Call`
-        // построитель кладёт ещё сдвиг SP с тем же адресом.
-        let Some(last) = b.ops.last().map(|op| op.addr) else { return Ok(false) };
-        let ends_in_call = b
-            .ops
-            .iter()
-            .rev()
-            .take_while(|op| op.addr == last)
-            .any(|op| matches!(op.code, OpCode::Call | OpCode::CallInd | OpCode::Intrinsic(_)));
-        if !ends_in_call {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }

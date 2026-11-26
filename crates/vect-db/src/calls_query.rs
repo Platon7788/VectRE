@@ -79,18 +79,28 @@ pub fn call_graph(db: &dyn Db, img: ImageInput) -> CallGraph {
 /// у [`direct_calls`]: цель есть и это не следующая инструкция.
 #[salsa::tracked(returns(ref))]
 pub fn call_sites<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Vec<(u64, u64)> {
-    flow_sites(db, img, f, |flow| flow == Flow::Call)
+    // `call $+5` pushes its own address (PIC `get_pc`): no callee.
+    flow_sites(db, img, f, |flow| flow == Flow::Call, false)
 }
 
 /// Места прямых переходов функции `f` (`jmp`/`jcc`) на вход другой
 /// найденной функции: `(адрес перехода, цель)` по возрастанию цели. Это
 /// хвостовой вызов или его кандидат — переходящий отдаёт результат цели как
 /// есть (спрос на возврат, `ret_demand`).
+///
+/// A jump to the next instruction counts too (`EB 00`, `E9 00000000`, an
+/// x64 `jcc` onto the next `.pdata` start: a forwarder laid out right before
+/// its target): the CFG stops at the found entry and the frame takes the
+/// jump for a tail, so `signature` follows it. Without its edge the jumper
+/// sat outside its target's component and was no jumper onto it
+/// ([`jump_callers`]): the target's callers looked complete, and its result
+/// was narrowed (`Int:4 Confirmed`) or erased (`void`) by its direct callers
+/// alone while the jumper's callers read it.
 #[salsa::tracked(returns(ref))]
 pub fn jump_sites<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Vec<(u64, u64)> {
     let found = functions(db, img);
     let entry = f.entry(db);
-    let mut out = flow_sites(db, img, f, |flow| matches!(flow, Flow::Jump | Flow::CondJump));
+    let mut out = flow_sites(db, img, f, |flow| matches!(flow, Flow::Jump | Flow::CondJump), true);
     out.retain(|&(_, target)| target != entry && found.binary_search(&target).is_ok());
     out
 }
@@ -114,12 +124,14 @@ pub fn jump_callers(db: &dyn Db, img: ImageInput) -> BTreeMap<u64, Vec<u64>> {
 }
 
 /// Места переходов функции `f`, чей род `keep` принимает: `(адрес, цель)`
-/// по возрастанию цели, затем места; цель — не следующая инструкция.
+/// по возрастанию цели, затем места; цель — следующая инструкция, только
+/// если `next`.
 fn flow_sites<'db>(
     db: &'db dyn Db,
     img: ImageInput,
     f: Function<'db>,
     keep: impl Fn(Flow) -> bool,
+    next: bool,
 ) -> Vec<(u64, u64)> {
     let dis = disassembler(img.parsed(db).bits());
     let src = PageSource::new(db, img);
@@ -138,7 +150,7 @@ fn flow_sites<'db>(
             let d = dis.decode_insn(&bytes, at);
             if keep(d.flow)
                 && let Some(target) = d.target
-                && target != d.next_addr()
+                && (next || target != d.next_addr())
             {
                 out.push((at, target));
             }

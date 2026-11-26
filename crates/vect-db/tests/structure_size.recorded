@@ -1,6 +1,13 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (the frame decides the indexed object, 2026-11-24) — tails are exits of
+#   the result (sound1, reviews of d6f3ae23 and a608c588, 2026-11-25): a tail beside a `Return` hands on its
+#   target's width, an indirect tail (`jmp [__imp_X]`, `jmp rax`) is an exit with the import's declared result
+#   or a guessed register; the lua-x64-O2 returns that changed (census: luaB_pcall, l_alloc, generic_reader
+#   `Int:4`->`Int:8` Hypothesis; f_close, io_close `void`->`Int:8` Hypothesis) change the printed types. Bytes only: lua-x64-O2 1479626->1479640; the other binaries, goto and
+#   copied unchanged. Oracle 2'' diverged 0.
+#
 # Net change vs the previous record (an indexed frame access's reach, 2026-11-23) — the frame decides the indexed
 #   object (review of 8f18fc1d, 2026-11-24): the printer takes the object's low end and top from the frame
 #   (`Frame::indexed`) instead of judging saves and regions itself, so the C array stops at the /GS cookie where
@@ -551,7 +558,7 @@
 #   a later call clobbers the slot): whole functions that were partial or cut at a chunk boundary are now
 #   complete and printed whole (lua-x64-O2 High partial 563 -> 24 of 830), so more C and more gotos are
 #   counted, not worse C for the same code.
-lua-x64-O2.exe	*	282	8075	1479626	
+lua-x64-O2.exe	*	282	8075	1479640	
 lua-x64-O2.exe	addliteral	8	58	14343	BuilderLimit
 lua-x64-O2.exe	arith	6	0	3391	BuilderLimit
 lua-x64-O2.exe	basicgetobjname	0	159	10924	

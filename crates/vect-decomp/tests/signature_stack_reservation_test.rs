@@ -1,8 +1,9 @@
 //! MSVC debug uses push ecx as stack allocation, not as an argument read.
 mod common;
-use common::{budget, build};
+use common::{budget, build, build_with_purges};
 use iced_x86::code_asm::*;
-use vect_decomp::{Abi, Convention, analyze_frame, infer_signature};
+use vect_decomp::{Abi, Convention, Signature, analyze_frame, infer_signature};
+use vect_ir::{ImageHashMap, OpCode, SsaFunc};
 
 fn retained(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) {
     let ssa = build(32, |a| {
@@ -207,4 +208,105 @@ fn a_reservation_overwritten_before_its_real_read_on_one_path_is_no_input() {
     let sig = infer_signature(&ssa, &frame.value, &abi, &[], &[], budget());
     assert!(sig.done, "{:?}", sig.diagnostics);
     assert_eq!(sig.value.convention, Convention::Cdecl, "{:?}", sig.value);
+}
+
+type Code = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+
+/// The x86 signature of `code`, its first call's callee taking `ret N`
+/// (`purge`, 0: cleans up nothing).
+fn signed(code: Code, purge: u32) -> Signature {
+    let first_call = |ssa: &SsaFunc| {
+        ssa.blocks.iter().flat_map(|b| &b.ops).find(|o| o.code == OpCode::Call).unwrap().addr
+    };
+    let mut ssa = build(32, code);
+    if purge > 0 {
+        let at = first_call(&ssa);
+        ssa = build_with_purges(32, code, &ImageHashMap::from_iter([(at, purge)]));
+    }
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget());
+    assert!(frame.done, "{:?}", frame.diagnostics);
+    let sig = infer_signature(&ssa, &frame.value, &abi, &[], &[], budget());
+    assert!(sig.done, "{:?}", sig.diagnostics);
+    sig.value
+}
+
+#[test]
+fn a_reservation_freed_after_the_call_cleanup_is_no_input() {
+    // MSVC /O2: `push ecx` reserves a local; the call's argument goes by
+    // `add esp, 4`, the reservation by `pop ecx` — together eight bytes, but
+    // one call's arguments go by one instruction of either kind: the window
+    // of `f`'s arguments is four bytes and `ecx` no input (summed, it was a
+    // false `thiscall`).
+    let cleanup: Code = |a| {
+        a.push(ecx)?;
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.push(eax)?;
+        a.call(0x50_0000u64)?;
+        a.add(esp, 4)?;
+        a.pop(ecx)?;
+        a.ret()
+    };
+    let s = signed(cleanup, 0);
+    assert_eq!(s.convention, Convention::Cdecl, "{s:?}");
+    assert_eq!(s.params.len(), 1, "{s:?}");
+    // `f` cleans up its own argument (`ret 4`): the caller's `pop ecx; pop
+    // ecx` frees its two reservations, no argument of `f`.
+    let stdcall: Code = |a| {
+        a.push(ecx)?;
+        a.push(ecx)?;
+        a.push(dword_ptr(esp + 0x0C))?;
+        a.call(0x50_0000u64)?;
+        a.pop(ecx)?;
+        a.pop(ecx)?;
+        a.ret()
+    };
+    let s = signed(stdcall, 4);
+    assert_eq!(s.convention, Convention::Cdecl, "{s:?}");
+    assert_eq!(s.params.len(), 1, "{s:?}");
+}
+
+#[test]
+fn a_register_pushed_as_an_argument_stays_an_input() {
+    // `ecx` pushed as `f`'s second argument: freed with the first by one
+    // `add esp, 8`, by `pop ecx; pop ecx`, or by `f`'s own `ret 8` — the
+    // caller's `ecx` reaches `f`, a real input.
+    let add: Code = |a| {
+        a.push(ecx)?;
+        a.push(5)?;
+        a.call(0x50_0000u64)?;
+        a.add(esp, 8)?;
+        a.ret()
+    };
+    let pops: Code = |a| {
+        a.push(ecx)?;
+        a.push(5)?;
+        a.call(0x50_0000u64)?;
+        a.pop(ecx)?;
+        a.pop(ecx)?;
+        a.ret()
+    };
+    let stdcall: Code = |a| {
+        a.push(ecx)?;
+        a.push(5)?;
+        a.call(0x50_0000u64)?;
+        a.ret()
+    };
+    for (name, code, purge) in [("add", add, 0), ("pops", pops, 0), ("stdcall", stdcall, 8)] {
+        let s = signed(code, purge);
+        assert_eq!(s.convention, Convention::Thiscall, "{name}: {s:?}");
+        assert!(s.params.iter().any(|p| p.index == 0), "{name}: {s:?}");
+    }
+    // A `__fastcall` forwarder to a `cdecl` `f(a, b)`: both registers.
+    let forward: Code = |a| {
+        a.push(edx)?;
+        a.push(ecx)?;
+        a.call(0x50_0000u64)?;
+        a.pop(ecx)?;
+        a.pop(ecx)?;
+        a.ret()
+    };
+    let s = signed(forward, 0);
+    assert_eq!(s.convention, Convention::Fastcall, "{s:?}");
+    assert_eq!(s.params.len(), 2, "{s:?}");
 }
